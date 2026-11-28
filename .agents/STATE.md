@@ -1,9 +1,19 @@
 # Project State Sync
 
-- **Last Session**: Antigravity IDE (`2026-11-28`)
+- **Last Session**: Antigravity IDE (`2026-11-29`)
 - **Active Branch**: `chore/full-project-cleanup`
 
 ## Summary
+- **Speaker Identification Benchmark & Accuracy Recovery (`2026-11-29`)**:
+  - Reconstructed independent multimodal ground truth (597 cues across `ep_1`, `ep_4`, `ep_9`, `ep_14`; 593 evaluable non-ambiguous cues) for active project `«ជាតិថ្មី_អូនមិនបោះបង់បងទៀតទេ»` (original `ss1`/`ss2` benchmark files no longer on disk).
+  - Ran A/B benchmark comparing baseline commit `a292057` (`510/593 = 86.00%`) vs pre-fix `HEAD` (`474/593 = 79.93%`).
+  - Identified and fixed 3 root causes in [speakerIdentificationService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/speakerIdentificationService.js):
+    1. Caught `safeParseOrRepairJson` failures inside `callGeminiVerification` and enabled full-batch retry (`missingItems.length > 0`) instead of dropping all 10 cues in a failed batch.
+    2. Raised focused re-check group cap from `4` to `8` (`buildCueGroupsForVerification(...).slice(0, 8)`) so flagged cues are not silently dropped.
+    3. Added `isStrongCleanTimbreMismatch` to `isContinuityBiasConflict` so high-confidence clean acoustic timbre (`<=135Hz` male / `>=230Hz` female, `!bgmSuspected`, `!isScreaming`, `vr >= 0.45`, `acC >= 0.76`) overrides un-rechecked continuity-biased Pass 1 predictions (`confidence < 0.82`).
+  - Re-ran benchmark (`bench_current_v2.json`): improved to **`522/593 (88.03%)`** (`ep_1`: 83.98%, `ep_4`: 90.91%, `ep_9`: 93.28%, `ep_14`: 86.00%), beating both pre-fix `HEAD` (+8.10%) and baseline `a292057` (+2.03%).
+  - Verified on 2 unseen episodes (`ep_3` and `ep_7`, 30 cues each): `0` unresolved (`unk=0`), clean dialogue turn alternation.
+  - Verified 75/75 speaker unit & regression tests passing (`bugfix_speaker_assignment_exploration.test.js`, `bugfix_speaker_assignment_preservation.test.js`, `p0_speaker_id_and_voice_consistency.test.js`, `gender_voice_consistency.test.js`, `p0_dynamic_character_discovery.test.js`, `isGenericSpeakerName.test.js`, `speaker_identity_and_series_voice_memory.test.js`).
 - **Added Fight SFX Only Mode (Step 4 Demucs 4-Stem + Export Audio Strip-OST + `0.15` / `0.25` Quick Controls) (`2026-11-28`)**:
   - Updated [demucs_worker.py](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py) with `--sfx_only` (4-stem `htdemucs` keeping `drums.wav + 0.25 * bass.wav`, discarding melodic `other.wav`, noise-gating below `-34 dB` by `* 0.08`) and [audioSeparationService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js) with `fight_sfx` preset (`cacheModelKey: 'htdemucs_fight_sfx'`).
   - Added `buildFightSfxAudioFilter()` (`equalizer` mid-cut + `compand` transient gate + timing-locked `+6%` pitch shift) in [ffmpegAudioMixAndDucking.js](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js) and `fightSfxOnly` 2-way/3-way mixing (`[custom_bg]` + `[fight_sfx_bus]` + `[khmer_bus]`) across [ffmpegService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js), [videoRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js), and [batchExportService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/batchExportService.js).

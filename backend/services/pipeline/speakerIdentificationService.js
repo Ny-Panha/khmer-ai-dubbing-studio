@@ -1094,9 +1094,17 @@ async function identifySpeakersForCues({
           : (typeof resPayload?.text === 'function'
               ? resPayload.text()
               : (resPayload?.text || resPayload?.response?.text?.() || ''));
-        const parsed = typeof resPayload === 'object' && Array.isArray(resPayload?.cues)
-          ? resPayload
-          : safeParseOrRepairJson(rawText, { fallback: { cues: [] } });
+        let parsed = { cues: [] };
+        if (typeof resPayload === 'object' && Array.isArray(resPayload?.cues)) {
+          parsed = resPayload;
+        } else if (rawText) {
+          try {
+            parsed = safeParseOrRepairJson(rawText);
+          } catch (parseErr) {
+            console.warn(`[SpeakerID] JSON parse/repair notice (speakerId_${tagSuffix}):`, parseErr.message);
+            parsed = { cues: [] };
+          }
+        }
         return Array.isArray(parsed?.cues) ? parsed.cues : [];
       };
 
@@ -1160,9 +1168,9 @@ async function identifySpeakersForCues({
           const returnedCues = await callGeminiVerification([...mediaParts, { text: promptText }], batch, `batch_${bIdx + 1}`);
           ingestReturnedCues(returnedCues, batchTargetIds);
 
-          // Strict 1:1 check: retry any omitted cues in this batch using the already-cached audio/montage
+          // Strict 1:1 check: retry any omitted cues (or full batch if JSON failed) using cached audio/montage
           const missingItems = batch.filter((it) => !mmResults.has(it.cue.sourceCueId));
-          if (missingItems.length > 0 && missingItems.length < batch.length) {
+          if (missingItems.length > 0) {
             const retryPrompt = buildVerificationPrompt({
               batchItems: missingItems,
               sliceStartSec,
@@ -1183,7 +1191,7 @@ async function identifySpeakersForCues({
       // 3b. Targeted Selective Micro-Verification ONLY for unresolved / acoustic-conflicted / suspicious-system cues
       const { suspectItems, reasonsByCueId } = findSuspectCuesForFocusedRecheck(preliminary, mmResults);
       if (suspectItems.length > 0) {
-        const recheckGroups = buildCueGroupsForVerification(suspectItems, 6, 22).slice(0, 4);
+        const recheckGroups = buildCueGroupsForVerification(suspectItems, 6, 22).slice(0, 8);
         log(`Focused re-check on ${suspectItems.length} flagged cue(s) in ${recheckGroups.length} compact group(s)`);
         const pass1Snapshot = new Map(mmResults);
 
@@ -1415,13 +1423,27 @@ async function identifySpeakersForCues({
           iqr < 60 &&
           (visGender === mm.speakerGender || /boy|girl|character on screen|visible on screen/i.test(mm.evidence || ''))
         );
-        const isContinuityBiasConflict = Boolean(
-          (!mm.rechecked || (mm.confidence < 0.72 && !/scream|panick|shout|falsetto/i.test(mm.evidence || ''))) &&
-          mm.confidence < 0.78 &&
-          /continuity/i.test(mm.evidence || '') &&
+        const isStrongCleanTimbreMismatch = Boolean(
+          !mm.rechecked &&
+          !cue.bgmSuspected &&
+          !cue.isScreaming &&
+          !hasScreamConfirm &&
+          mm.confidence < 0.82 &&
           (acGender === 'MALE' || acGender === 'FEMALE') &&
           acGender !== mm.speakerGender &&
-          acC >= 0.75
+          vr >= 0.45 &&
+          iqr < 55 &&
+          acC >= 0.76 &&
+          ((acGender === 'FEMALE' && pitch >= 230) || (acGender === 'MALE' && pitch > 0 && pitch <= 135))
+        );
+        const isContinuityBiasConflict = Boolean(
+          ((!mm.rechecked || (mm.confidence < 0.72 && !/scream|panick|shout|falsetto/i.test(mm.evidence || ''))) &&
+            mm.confidence < 0.78 &&
+            /continuity/i.test(mm.evidence || '') &&
+            (acGender === 'MALE' || acGender === 'FEMALE') &&
+            acGender !== mm.speakerGender &&
+            acC >= 0.75) ||
+          isStrongCleanTimbreMismatch
         );
         // Check severe clean-voice contradiction only when NOT already adjudicated by focused multimodal re-listening
         const cleanAudioContradiction = Boolean(
