@@ -121,6 +121,7 @@ def parse_args():
     parser.add_argument("--segment", type=float, default=None, help="Split chunk duration in seconds (default: 7.8 max for htdemucs, 10 for mdx_extra_q; safely clamped per model)")
     parser.add_argument("--jobs", "-j", type=int, default=default_cpu_jobs, help="Parallel worker jobs on CPU (auto-scaled: max(2, min(4, cpu_count // 3)))")
     parser.add_argument("--suppress_residuals", action="store_true", default=True, help="Apply second-stage cross-adaptive spectral residual suppression on no_vocals")
+    parser.add_argument("--sfx_only", action="store_true", default=False, help="Keep only fight/action SFX (drums + sub-bass), discarding melodic OST (other stem)")
     return parser.parse_args()
 
 
@@ -394,19 +395,19 @@ def main():
     temp_work_dir = tempfile.mkdtemp(prefix="demucs_work_")
 
     try:
-        # We run demucs separation using python -m demucs.separate
-        # with --two-stems=vocals so it outputs strictly:
-        # 1. vocals.wav (speech)
-        # 2. no_vocals.wav (music + ambient sfx)
+        # We run demucs separation using python -m demucs.separate.
+        # Standard mode uses --two-stems=vocals; sfx_only runs full 4-stem separation
+        # so we can keep impact/fight SFX (drums + light sub-bass) while discarding melodic OST (other).
         cmd = [
             sys.executable, "-m", "demucs.separate",
             "-n", args.model,
             "-d", device,
             "-j", str(cpu_jobs),
-            "--two-stems=vocals",
             "--shifts", str(args.shifts),
             "--overlap", str(args.overlap),
         ]
+        if not args.sfx_only:
+            cmd.insert(cmd.index("--shifts"), "--two-stems=vocals")
         if cli_segment is not None:
             cmd.extend(["--segment", str(cli_segment)])
         cmd.extend(["-o", temp_work_dir, input_audio])
@@ -512,6 +513,25 @@ def main():
 
         src_vocals = os.path.join(demucs_out_folder, "vocals.wav")
         src_no_vocals = os.path.join(demucs_out_folder, "no_vocals.wav")
+
+        if args.sfx_only:
+            src_drums = os.path.join(demucs_out_folder, "drums.wav")
+            src_bass = os.path.join(demucs_out_folder, "bass.wav")
+            if not os.path.exists(src_vocals) or not os.path.exists(src_drums):
+                found_files = [os.path.join(r, f) for r, _, fs_list in os.walk(temp_work_dir) for f in fs_list]
+                raise FileNotFoundError(f"Demucs 4-stem SFX outputs missing. Found: {found_files}")
+            drums_arr, sr_drums = sf.read(src_drums, dtype="float32")
+            sfx_mix = drums_arr.copy()
+            if os.path.exists(src_bass):
+                bass_arr, _ = sf.read(src_bass, dtype="float32")
+                min_len = min(len(sfx_mix), len(bass_arr))
+                sfx_mix[:min_len] = sfx_mix[:min_len] + (0.25 * bass_arr[:min_len])
+            # Noise-gate subtle low-level melodic bleed (< -34 dB) while keeping fight impacts intact
+            gate_thresh = np.float32(10.0 ** (-34.0 / 20.0))
+            env = np.max(np.abs(sfx_mix), axis=1, keepdims=True) if sfx_mix.ndim > 1 else np.abs(sfx_mix)
+            sfx_mix = np.where(env >= gate_thresh, sfx_mix, sfx_mix * np.float32(0.08))
+            sfx_mix = np.clip(sfx_mix, -1.0, 1.0).astype(np.float32)
+            sf.write(src_no_vocals, sfx_mix, sr_drums)
 
         if not os.path.exists(src_vocals) or not os.path.exists(src_no_vocals):
             # Check if Demucs saved with different naming or nested

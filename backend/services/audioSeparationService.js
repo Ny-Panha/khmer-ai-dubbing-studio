@@ -57,8 +57,26 @@ function computeDefaultCpuConfig(cpuCount = os.cpus().length, env = process.env,
  */
 function resolveSeparationPresetConfig(preset = 'turbo', options = {}, env = process.env) {
   const rawPreset = String(preset || options?.separationPreset || 'turbo').trim().toLowerCase();
-  const separationPreset = ['turbo', 'studio', 'ffmpeg_fast'].includes(rawPreset) ? rawPreset : 'turbo';
+  const separationPreset = ['turbo', 'studio', 'ffmpeg_fast', 'fight_sfx'].includes(rawPreset) ? rawPreset : 'turbo';
   const cpuConfig = computeDefaultCpuConfig(os.cpus().length, env, options?.jobs);
+
+  if (separationPreset === 'fight_sfx') {
+    const model = options?.model || 'htdemucs';
+    return {
+      separationPreset: 'fight_sfx',
+      engine: 'demucs',
+      model,
+      cacheModelKey: `${model}_fight_sfx`,
+      sfxOnly: true,
+      overlap: options?.overlap !== undefined && options?.overlap !== null ? Number(options.overlap) : 0.1,
+      shifts: options?.shifts !== undefined && options?.shifts !== null ? Number(options.shifts) : 0,
+      segment: options?.segment !== undefined && options?.segment !== null ? Number(options.segment) : undefined,
+      jobs: cpuConfig.cpuJobs,
+      threadsPerJob: cpuConfig.threadsPerJob,
+      usableCores: cpuConfig.usableCores,
+      totalCores: cpuConfig.totalCores,
+    };
+  }
 
   if (separationPreset === 'ffmpeg_fast') {
     return {
@@ -423,7 +441,7 @@ function findAnyCachedSeparationDir(audioPath, preferredPreset = null) {
     const cfg = resolveSeparationPresetConfig(preferredPreset);
     candidates.push(cfg.cacheModelKey);
   }
-  for (const key of ['htdemucs', 'htdemucs_studio', 'mdx_extra_q', 'ffmpeg_fast']) {
+  for (const key of ['htdemucs', 'htdemucs_fight_sfx', 'htdemucs_studio', 'mdx_extra_q', 'ffmpeg_fast']) {
     if (!candidates.includes(key)) candidates.push(key);
   }
   for (const modelKey of candidates) {
@@ -865,7 +883,9 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
     } = options;
     const model = presetConfig.model;
     const separationPreset = presetConfig.separationPreset;
-    const presetLabel = separationPreset === 'studio' ? 'Studio Quality' : 'Demucs Turbo';
+    const presetLabel = separationPreset === 'studio'
+      ? 'Studio Quality'
+      : (separationPreset === 'fight_sfx' ? 'Fight SFX Only' : 'Demucs Turbo');
 
     const initialLogs = [
       {
@@ -897,6 +917,9 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       '--model', model,
       '--device', device,
     ];
+    if (presetConfig.sfxOnly || options.sfxOnly) {
+      args.push('--sfx_only');
+    }
     if (options.shifts !== undefined && options.shifts !== null) {
       args.push('--shifts', String(options.shifts));
     } else if (presetConfig.shifts !== undefined && presetConfig.shifts !== null) {

@@ -139,6 +139,7 @@ router.post("/render-video", async (req, res) => {
       khmerVolume = 1.3,
       enableDemucs = false,
       separationPreset = "turbo",
+      fightSfxOnly = false,
       burnSubtitles = true,
       subtitleColor = "white",
       subtitleSize = "medium",
@@ -217,7 +218,7 @@ router.post("/render-video", async (req, res) => {
             console.warn(`[Render] ⚠️ Stale master audio fingerprint detected: belongs to ${sidecar.seriesId}/${sidecar.episodeId}, not ${cleanSeries}/${cleanEpisode}. Discarding.`);
             resolvedMasterAudio = null;
           }
-        } catch (_) {}
+        } catch (_) { }
       }
     }
 
@@ -247,7 +248,7 @@ router.post("/render-video", async (req, res) => {
       if (!srcDims?.width || !srcDims?.height) {
         try {
           srcDims = await getVideoMetadata(inputVideoPath);
-        } catch (_) {}
+        } catch (_) { }
       }
       if (srcDims?.width && srcDims?.height) {
         targetAspectRatio = srcDims.height > srcDims.width ? "9:16" : (srcDims.width > srcDims.height ? "16:9" : "1:1");
@@ -285,7 +286,7 @@ router.post("/render-video", async (req, res) => {
     ) {
       try {
         fs.unlinkSync(outputVideoPath);
-      } catch {}
+      } catch { }
     }
 
     console.log(
@@ -375,11 +376,11 @@ router.post("/render-video", async (req, res) => {
         req.body.voiceSettings.youtubeSafeAudio !== undefined
       )
         ? {
-            enableMirrorFlip: Boolean(req.body.voiceSettings.enableMirrorFlip),
-            zoomScale: Number(req.body.voiceSettings.zoomScale) || 1.0,
-            enableColorGrade: Boolean(req.body.voiceSettings.enableColorGrade),
-            youtubeSafeAudio: Boolean(req.body.voiceSettings.youtubeSafeAudio),
-          }
+          enableMirrorFlip: Boolean(req.body.voiceSettings.enableMirrorFlip),
+          zoomScale: Number(req.body.voiceSettings.zoomScale) || 1.0,
+          enableColorGrade: Boolean(req.body.voiceSettings.enableColorGrade),
+          youtubeSafeAudio: Boolean(req.body.voiceSettings.youtubeSafeAudio),
+        }
         : (isEpisode ? getInheritedVideoEditSettings(cleanSeries, cleanEpisode) : null)
     );
     const effectiveYoutubeTransform = normalizeYoutubeTransform(rawYoutubeTransform);
@@ -407,6 +408,12 @@ router.post("/render-video", async (req, res) => {
       });
     }
 
+    const effectiveFightSfxOnly = Boolean(
+      fightSfxOnly ||
+      req.body?.voiceSettings?.fightSfxOnly ||
+      rawYoutubeTransform?.fightSfxOnly
+    );
+
     let renderResult;
     try {
       renderResult = await renderDubbedVideoWithDucking({
@@ -418,6 +425,7 @@ router.post("/render-video", async (req, res) => {
         soundMode,
         enableDemucs: Boolean(enableDemucs),
         separationPreset,
+        fightSfxOnly: effectiveFightSfxOnly,
         bgVolume: effectiveBgVolume,
         khmerVolume: effectiveKhmerVolume,
         burnSubtitles: Boolean(burnSubtitles),
@@ -444,7 +452,7 @@ router.post("/render-video", async (req, res) => {
       });
     } finally {
       if (tempLogoFile && fs.existsSync(tempLogoFile)) {
-        try { fs.unlinkSync(tempLogoFile); } catch {}
+        try { fs.unlinkSync(tempLogoFile); } catch { }
       }
     }
 
@@ -658,7 +666,7 @@ function findSourceEpisodeIndex(existingEpisodes = [], rawVideoRef, inputVideoPa
           if (resolved && path.resolve(resolved).toLowerCase() === resolvedInputCanonical) {
             return i;
           }
-        } catch (_) {}
+        } catch (_) { }
       }
     }
 
@@ -796,13 +804,13 @@ router.post("/split-video-episodes", async (req, res) => {
 
         // Copy chunk to isolated episode video folder
         fs.copyFileSync(chunk.outputPath, epVideoDestPath);
-        try { fs.unlinkSync(chunk.outputPath); } catch (_) {}
+        try { fs.unlinkSync(chunk.outputPath); } catch (_) { }
 
         const epVideoUrl = `/uploads/projects/${cleanSeries}/episodes/${epId}/video/${epVideoFilename}`;
         const epTitle = `ភាគទី ${epDisplayNum} (EP${epDisplayNum})`;
 
         let fileStatSize = 0;
-        try { fileStatSize = fs.statSync(epVideoDestPath).size; } catch (_) {}
+        try { fileStatSize = fs.statSync(epVideoDestPath).size; } catch (_) { }
 
         const epObj = {
           id: epId,
@@ -865,7 +873,7 @@ router.post("/split-video-episodes", async (req, res) => {
         builtEpisodes.push(epObj);
       }
 
-      try { fs.rmdirSync(tempOutputDir); } catch (_) {}
+      try { fs.rmdirSync(tempOutputDir); } catch (_) { }
 
       // Construct final episodes list:
       // If source episode was found, chunks replace the source episode at its former index

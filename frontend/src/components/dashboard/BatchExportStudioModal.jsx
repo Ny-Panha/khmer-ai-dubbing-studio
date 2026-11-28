@@ -477,11 +477,13 @@ export default function BatchExportStudioModal({
                 const zoomOn = Number.isFinite(zoomRaw) && zoomRaw > 1.005;
                 const colorOn = Boolean(vs.enableColorGrade);
                 const muteOn = Boolean(vs.youtubeSafeAudio);
+                const fightSfxOn = Boolean(vs.fightSfxOnly && !muteOn);
                 const pills = [
                   mirrorOn && { label: 'Mirror Flip', color: '#38bdf8' },
                   zoomOn && { label: `Zoom ${Math.round(zoomRaw * 100)}%`, color: '#34d399' },
                   colorOn && { label: 'Color Grade', color: '#a78bfa' },
                   muteOn && { label: 'Mute OST', color: '#fb923c' },
+                  fightSfxOn && { label: 'Fight SFX Only', color: '#f59e0b' },
                 ].filter(Boolean);
                 if (pills.length === 0) return null;
                 return (

@@ -366,6 +366,58 @@ function AudioDuckingPanel({
             </div>
           )}
 
+          {/* Fight SFX Only Mode (Strip Melodic Chinese OST, Keep Action Impacts + 6% Pitch Shift) */}
+          <div style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            padding: '7px 9px',
+            marginBottom: 10,
+            borderRadius: 'var(--radius-sm)',
+            background: settings?.fightSfxOnly && !settings?.youtubeSafeAudio ? 'rgba(244, 63, 94, 0.1)' : 'rgba(255,255,255,0.03)',
+            border: `1px solid ${settings?.fightSfxOnly && !settings?.youtubeSafeAudio ? 'rgba(244, 63, 94, 0.4)' : 'var(--border-subtle)'}`,
+          }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+              <span style={{ fontSize: '11.5px', fontWeight: 700, color: settings?.fightSfxOnly && !settings?.youtubeSafeAudio ? '#FDA4AF' : 'var(--text-primary)' }}>
+                ⚔️ ទុកតែ SFX វាយគ្នា (កាត់ភ្លេងចិន)
+              </span>
+              <span style={{ fontSize: '10.5px', color: 'var(--text-dim)', lineHeight: 1.3 }}>
+                កាត់ភ្លេង OST ដើម ទុកតែសំឡេងបុក/ដាល់/ផ្ទុះ ការពារ Meta Music Rights
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="toggle-fight-sfx-only"
+              onClick={() => {
+                const next = !Boolean(settings?.fightSfxOnly && !settings?.youtubeSafeAudio);
+                if (next) {
+                  const nextVol = committedDucking > 0.30 ? 0.25 : committedDucking;
+                  onSettingChange({
+                    fightSfxOnly: true,
+                    youtubeSafeAudio: false,
+                    duckingVolume: nextVol,
+                  });
+                } else {
+                  onSettingChange('fightSfxOnly', false);
+                }
+              }}
+              style={{
+                padding: '4px 9px',
+                borderRadius: 4,
+                fontSize: '10.5px',
+                fontWeight: 700,
+                cursor: 'pointer',
+                flexShrink: 0,
+                background: settings?.fightSfxOnly && !settings?.youtubeSafeAudio ? 'rgba(244, 63, 94, 0.25)' : 'var(--bg-primary-panel)',
+                border: `1px solid ${settings?.fightSfxOnly && !settings?.youtubeSafeAudio ? 'rgba(244, 63, 94, 0.55)' : 'var(--border-subtle)'}`,
+                color: settings?.fightSfxOnly && !settings?.youtubeSafeAudio ? '#FECDD3' : 'var(--text-secondary)',
+              }}
+            >
+              {settings?.fightSfxOnly && !settings?.youtubeSafeAudio ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
           {/* Original Audio Ducking / Background Music Slider (0% - 100%, step 1%) */}
           <div style={{ marginBottom: 12, opacity: isMutedByYtSafe ? 0.55 : 1 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
@@ -389,6 +441,37 @@ function AudioDuckingPanel({
               data-testid="slider-ducking-volume"
               title="សារ៉េកម្រិតសំឡេងដើម / BGM (0% - 100%)"
             />
+            {/* Quick Volume Presets (0% | 0.15 | 0.25) */}
+            <div style={{ display: 'flex', gap: 5, marginTop: 6 }}>
+              {[
+                { label: '0% (បិទ)', value: 0 },
+                { label: '0.15 (ស្តង់ដារ)', value: 0.15 },
+                { label: '0.25 (វាយគ្នា)', value: 0.25 },
+              ].map((preset) => {
+                const isSelected = Math.abs(committedDucking - preset.value) < 0.01;
+                return (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    data-testid={`btn-bgm-preset-${preset.value}`}
+                    onClick={() => onSettingChange('duckingVolume', preset.value)}
+                    style={{
+                      flex: 1,
+                      padding: '3px 6px',
+                      borderRadius: 4,
+                      fontSize: '10px',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      background: isSelected ? 'rgba(56, 189, 248, 0.2)' : 'rgba(255,255,255,0.03)',
+                      border: `1px solid ${isSelected ? 'rgba(56, 189, 248, 0.55)' : 'var(--border-subtle)'}`,
+                      color: isSelected ? '#7DD3FC' : 'var(--text-secondary)',
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
             {duckingVal === 0 && (
               <div style={{ fontSize: '11.5px', color: '#FCA5A5', marginTop: 4 }}>
                 បិទសំឡេងដើមត្រង់ឃ្លានិយាយ រក្សាភ្លេងត្រង់ចន្លោះ Gap

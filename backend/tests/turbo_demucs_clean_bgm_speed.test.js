@@ -228,8 +228,7 @@ test('Turbo Demucs & Clean BGM Speed Optimization (Steps 1–3)', async (t) => {
     assert.match(cardsBar, /data-testid="clean-bgm-preset-bar"/);
     assert.match(cardsBar, /btn-preset-/);
     assert.match(cardsBar, /Demucs Turbo/);
-    assert.match(cardsBar, /FFmpeg 5s/);
-    assert.match(cardsBar, /Studio HQ|Studio/);
+    assert.match(cardsBar, /Fight SFX/);
 
     const modal = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx'), 'utf8');
     assert.match(modal, /dragondub_separation_preset/);

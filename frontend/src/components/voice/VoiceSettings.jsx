@@ -9,7 +9,6 @@ import ClipInspectorPanel from './ClipInspectorPanel';
 import { isVerifiedVoiceVariantHit } from '../../utils/voiceCacheUtils';
 import AudioDuckingPanel from './AudioDuckingPanel';
 import ExportSettingsPanel from './ExportSettingsPanel';
-import { DubbingStepButton } from '../../features/dubbing-runner';
 import './VoiceSettings.css';
 
 const DEFAULT_SUPPORTED_VOICES = [
@@ -1271,29 +1270,6 @@ export default function VoiceSettings({
           />
         )}
       </div>
-
-      {/* Pinned Compact Episode AI Audio Strip */}
-      {activeEpisode && (
-        <div className="inspector-sticky-footer inspector-ep-footer">
-          <span className="inspector-ep-footer-label">
-            EP{activeEpisode.episodeNumber || activeEpisode.id}:
-          </span>
-          <div className="inspector-ep-footer-actions">
-            <DubbingStepButton
-              step="voice"
-              episodes={[activeEpisode]}
-              variant="pill"
-              setupOptions={{ voiceId: settings?.voiceId }}
-            />
-            <DubbingStepButton
-              step="all3"
-              episodes={[activeEpisode]}
-              variant="pill"
-              setupOptions={{ voiceId: settings?.voiceId }}
-            />
-          </div>
-        </div>
-      )}
     </div>
   );
 }

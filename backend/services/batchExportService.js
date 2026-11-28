@@ -178,8 +178,8 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
   const resolvedVideoPath = rawVideoRef ? resolveMediaFile(rawVideoRef) : null;
   const hasVideo = Boolean(
     resolvedVideoPath &&
-      fs.existsSync(resolvedVideoPath) &&
-      isSafeUploadPath(resolvedVideoPath, uploadsDir)
+    fs.existsSync(resolvedVideoPath) &&
+    isSafeUploadPath(resolvedVideoPath, uploadsDir)
   );
 
   if (!hasVideo) {
@@ -232,7 +232,7 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
         ) {
           resolvedMasterAudio = null;
         }
-      } catch (_) {}
+      } catch (_) { }
     }
   }
 
@@ -595,7 +595,7 @@ async function runBatchExportWorker({
         const meta = await getVideoMetadata(firstEp.inputVideoPath);
         w = meta?.width || 0;
         h = meta?.height || 0;
-      } catch (_) {}
+      } catch (_) { }
     }
     if (w && h) {
       batchForcedAspectRatio = h > w ? "9:16" : (w > h ? "16:9" : "1:1");
@@ -620,6 +620,7 @@ async function runBatchExportWorker({
   const subtitleColor = exportSettings.subtitleColor || "white";
   const subtitleStyle = exportSettings.subtitleStyle || "banner";
   const enableDemucs = Boolean(exportSettings.enableDemucs);
+  const fightSfxOnly = Boolean(exportSettings.fightSfxOnly);
   const antiTheft = exportSettings.antiTheft || effectiveGlobalCustomize.antiTheft || null;
   const cornerMask = exportSettings.cornerMask || null || effectiveGlobalCustomize.cornerMask;
   const youtubeTransform = normalizeYoutubeTransform(
@@ -641,6 +642,7 @@ async function runBatchExportWorker({
     effectiveBgVolume,
     effectiveKhmerVolume,
     enableDemucs,
+    fightSfxOnly,
     burnSubtitles,
     verticalStyle,
   });
@@ -680,7 +682,7 @@ async function runBatchExportWorker({
           const meta = await getVideoMetadata(epPlan.inputVideoPath);
           w = meta?.width || 0;
           h = meta?.height || 0;
-        } catch (_) {}
+        } catch (_) { }
       }
       epAspectRatio = w && h ? (h > w ? "9:16" : (w > h ? "16:9" : "1:1")) : "16:9";
     }
@@ -689,8 +691,8 @@ async function runBatchExportWorker({
       epAspectRatio === "9:16"
         ? " [9-16 TikTok Reels]"
         : epAspectRatio === "1:1"
-        ? " [1-1 Square]"
-        : "";
+          ? " [1-1 Square]"
+          : "";
 
     const audioTag = epPlan.useOriginalAudio ? "_OriginalAudio" : "_Khmer_Dubbed";
     const epOutputFilename = `${seriesTitle}_EP${epPlan.episodeNumber}${audioTag}${ratioSuffix}.mp4`;
@@ -729,7 +731,7 @@ async function runBatchExportWorker({
         if (!renderInvalidatedAt || Number(sidecarMeta?.renderedAt || 0) > renderInvalidatedAt) {
           previous = sidecarMeta;
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     if (previous && renderInvalidatedAt > 0 && Number(previous.renderedAt || 0) <= renderInvalidatedAt) {
       previous = null;
@@ -751,7 +753,7 @@ async function runBatchExportWorker({
         if (stat.size > 2 * 1024 * 1024 && sameBurn) {
           alreadyRenderedOnDisk = true;
         }
-      } catch (_) {}
+      } catch (_) { }
     }
 
     let renderRes = null;
@@ -776,7 +778,7 @@ async function runBatchExportWorker({
       if (!expectedDur) {
         try {
           expectedDur = await getMediaDuration(epPlan.inputVideoPath);
-        } catch (_) {}
+        } catch (_) { }
       }
 
       const hasPreSeparatedBgm = Boolean(epPlan.separatedBgAudioPath && fs.existsSync(epPlan.separatedBgAudioPath));
@@ -793,6 +795,8 @@ async function runBatchExportWorker({
           soundMode,
           enableDemucs: epPlan.hasVoice && !youtubeSafeAudio ? (enableDemucs || hasPreSeparatedBgm) : false,
           separatedBgAudioPath: epPlan.hasVoice && !youtubeSafeAudio && hasPreSeparatedBgm ? epPlan.separatedBgAudioPath : null,
+          fightSfxOnly: epPlan.hasVoice && !youtubeSafeAudio ? fightSfxOnly : false,
+          separationPreset: fightSfxOnly ? 'fight_sfx' : (exportSettings.separationPreset || 'turbo'),
           bgVolume: effectiveBgVolume,
           khmerVolume: effectiveKhmerVolume,
           burnSubtitles: epPlan.hasVoice ? burnSubtitles : false,
@@ -856,7 +860,7 @@ async function runBatchExportWorker({
 
     try {
       fs.writeFileSync(sidecarMetaPath, JSON.stringify(renderedMetaPayload), "utf8");
-    } catch (_) {}
+    } catch (_) { }
 
     // Update episode metadata in series.json atomically under per-series mutex
     try {
@@ -951,14 +955,14 @@ async function runBatchExportWorker({
         batchForcedAspectRatio === "9:16"
           ? " [9-16 TikTok Reels]"
           : batchForcedAspectRatio === "1:1"
-          ? " [1-1 Square]"
-          : "";
+            ? " [1-1 Square]"
+            : "";
       const mergedFilename = `${seriesTitle}_Full_${rangeTag}_Khmer_Dubbed${mergeRatioSuffix}.mp4`;
       const mergedOutputPath = path.join(exportsDir, mergedFilename);
       mergedTempOrTargetPath = mergedOutputPath;
 
       if (fs.existsSync(mergedOutputPath)) {
-        try { fs.unlinkSync(mergedOutputPath); } catch (_) {}
+        try { fs.unlinkSync(mergedOutputPath); } catch (_) { }
       }
 
       job.currentEpisodeId = null;
@@ -1057,7 +1061,7 @@ async function runBatchExportWorker({
       job.stage = "🛑 បានបញ្ឈប់ការ Export (Cancelled)";
       job.error = null;
       if (mergedTempOrTargetPath && fs.existsSync(mergedTempOrTargetPath)) {
-        try { fs.unlinkSync(mergedTempOrTargetPath); } catch (_) {}
+        try { fs.unlinkSync(mergedTempOrTargetPath); } catch (_) { }
       }
     } else {
       job.status = "failed";
@@ -1070,12 +1074,12 @@ async function runBatchExportWorker({
   } finally {
     for (const tmpP of pendingTempPaths) {
       if (tmpP && fs.existsSync(tmpP)) {
-        try { fs.unlinkSync(tmpP); } catch (_) {}
+        try { fs.unlinkSync(tmpP); } catch (_) { }
       }
     }
     batchJobControllers.delete(job.jobId);
     if (tempLogoFile && fs.existsSync(tempLogoFile)) {
-      try { fs.unlinkSync(tempLogoFile); } catch (_) {}
+      try { fs.unlinkSync(tempLogoFile); } catch (_) { }
     }
   }
 }
@@ -1104,7 +1108,7 @@ function cancelBatchExportJob(jobId, seriesId = null) {
   const job = batchExportJobs.get(targetId);
   const controller = batchJobControllers.get(targetId);
   if (controller) {
-    try { controller.abort(); } catch (_) {}
+    try { controller.abort(); } catch (_) { }
   }
   cancelJobRenderProcess(targetId);
 
@@ -1123,7 +1127,7 @@ function cancelBatchExportJob(jobId, seriesId = null) {
 
 function cancelAllBatchExportJobs() {
   for (const jobId of Array.from(batchJobControllers.keys())) {
-    try { cancelBatchExportJob(jobId); } catch (_) {}
+    try { cancelBatchExportJob(jobId); } catch (_) { }
   }
 }
 

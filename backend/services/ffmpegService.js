@@ -37,6 +37,7 @@ const {
   applyInnerThoughtAudioEffect,
   mergeTimeIntervals,
   buildDynamicDuckingFilter,
+  buildFightSfxAudioFilter,
   extractAudio,
   extractValidTimestamp,
   resolveSegmentStartSec,
@@ -103,9 +104,9 @@ function cancelJobRenderProcess(jobId) {
         reg.cancelled = true;
         reg.proc.kill("SIGTERM");
         cancelledAny = true;
-      } catch (_) {}
+      } catch (_) { }
       if (reg.tempOutputPath && fs.existsSync(reg.tempOutputPath)) {
-        try { fs.unlinkSync(reg.tempOutputPath); } catch (_) {}
+        try { fs.unlinkSync(reg.tempOutputPath); } catch (_) { }
       }
     }
   }
@@ -126,9 +127,9 @@ function pauseJobRenderProcess(jobId) {
         reg.paused = true;
         reg.proc.kill("SIGTERM");
         pausedAny = true;
-      } catch (_) {}
+      } catch (_) { }
       if (reg.tempOutputPath && fs.existsSync(reg.tempOutputPath)) {
-        try { fs.unlinkSync(reg.tempOutputPath); } catch (_) {}
+        try { fs.unlinkSync(reg.tempOutputPath); } catch (_) { }
       }
     }
   }
@@ -204,6 +205,7 @@ function renderDubbedVideoWithDucking(options = {}) {
   const logoSettings = options.logoSettings || null;
   const youtubeTransform = normalizeYoutubeTransform(options.youtubeTransform || null);
   const youtubeSafeAudio = Boolean(youtubeTransform.youtubeSafeAudio || options.youtubeSafeAudio);
+  const fightSfxOnly = Boolean(options.fightSfxOnly && !youtubeSafeAudio);
   const customBgmPath = (options.enableCustomBgm && options.customBgmPath && fs.existsSync(options.customBgmPath))
     ? options.customBgmPath
     : null;
@@ -224,15 +226,17 @@ function renderDubbedVideoWithDucking(options = {}) {
       fs.mkdirSync(outDir, { recursive: true });
     }
 
-    // AI Vocal Separation (Demucs): If enabled (and not overridden by Custom BGM or YouTube Safe Audio), separate audio first
-    let separatedBgAudioPath = (youtubeSafeAudio || hasCustomBgm) ? null : (options.separatedBgAudioPath || null);
-    if (options.enableDemucs && !separatedBgAudioPath && !youtubeSafeAudio && !hasCustomBgm) {
-      console.log(`[FFmpegService] 🧠 AI Vocal Separation (Demucs) is active for: ${inputVideoPath}`);
+    // AI Vocal Separation (Demucs): If enabled (and not overridden by YouTube Safe Audio; or when fightSfxOnly keeps action SFX under Custom BGM), separate audio first
+    const shouldKeepOriginalBgTrack = !youtubeSafeAudio && (!hasCustomBgm || fightSfxOnly);
+    let separatedBgAudioPath = shouldKeepOriginalBgTrack ? (options.separatedBgAudioPath || null) : null;
+    if (options.enableDemucs && !separatedBgAudioPath && shouldKeepOriginalBgTrack) {
+      const effectiveSepPreset = options.separationPreset || (fightSfxOnly ? 'fight_sfx' : 'turbo');
+      console.log(`[FFmpegService] 🧠 AI Vocal Separation (Demucs: ${effectiveSepPreset}) is active for: ${inputVideoPath}`);
       try {
         const sepRes = await audioSeparationService.separateAudio({
           audioPath: inputVideoPath,
-          separationPreset: options.separationPreset || 'turbo',
-          model: options.separationModel || (options.separationPreset === 'ffmpeg_fast' ? 'ffmpeg_fast' : undefined),
+          separationPreset: effectiveSepPreset,
+          model: options.separationModel || (effectiveSepPreset === 'ffmpeg_fast' ? 'ffmpeg_fast' : undefined),
           jobId: options.jobId || `render_demucs_${Date.now()}`,
         });
         if (!sepRes || !sepRes.noVocalsPath || !fs.existsSync(sepRes.noVocalsPath)) {
@@ -268,7 +272,7 @@ function renderDubbedVideoWithDucking(options = {}) {
     // Windows CLI Length Guard: If no master audio is pre-rendered and segment count > 20,
     // auto-assemble master narration audio using bounded hierarchical batching (BATCH_SIZE = 40)
     // to strictly prevent Windows CreateProcessW 32,767 character command-line overflow!
-    if (!isOriginalPassthrough && !hasValidMasterAudio && (validSegments.length > 20 || options.enableDemucs || hasCustomBgm)) {
+    if (!isOriginalPassthrough && !hasValidMasterAudio && (validSegments.length > 20 || options.enableDemucs || hasCustomBgm || Boolean(separatedBgAudioPath))) {
       console.log(`[FFmpegService] ⚠️ Master audio track not pre-rendered for ${validSegments.length} segments. Auto-assembling master narration track...`);
       const autoMasterAudioPath = path.join(
         outDir,
@@ -283,16 +287,16 @@ function renderDubbedVideoWithDucking(options = {}) {
             fullAudioPath: builtPath,
           })
             .then((res) => {
-              try { if (fs.existsSync(builtPath)) fs.unlinkSync(builtPath); } catch (_) {}
+              try { if (fs.existsSync(builtPath)) fs.unlinkSync(builtPath); } catch (_) { }
               resolve(res);
             })
             .catch((err) => {
-              try { if (fs.existsSync(builtPath)) fs.unlinkSync(builtPath); } catch (_) {}
+              try { if (fs.existsSync(builtPath)) fs.unlinkSync(builtPath); } catch (_) { }
               reject(err);
             });
         })
         .catch((autoSyncErr) => {
-          try { if (fs.existsSync(autoMasterAudioPath)) fs.unlinkSync(autoMasterAudioPath); } catch (_) {}
+          try { if (fs.existsSync(autoMasterAudioPath)) fs.unlinkSync(autoMasterAudioPath); } catch (_) { }
           reject(new Error(`Failed to auto-assemble master narration audio for render: ${autoSyncErr.message}`));
         });
       return;
@@ -317,7 +321,7 @@ function renderDubbedVideoWithDucking(options = {}) {
     if (isOriginalPassthrough || onProgress || hasCustomBgm) {
       try {
         probedMeta = await getVideoMetadata(inputVideoPath);
-      } catch (_) {}
+      } catch (_) { }
     }
     const effectiveExpectedDur = expectedDurationSec > 0
       ? expectedDurationSec
@@ -348,58 +352,79 @@ function renderDubbedVideoWithDucking(options = {}) {
     } else if (hasValidMasterAudio) {
       // 🚀 Fast Path: streamlined render using pre-synchronized master Khmer narration audio
       args.push("-i", getSafeCliPath(activeMasterAudio));
+      const safeBgVol = Number.isFinite(Number(bgVolume)) ? Math.max(0, Math.min(1, Number(bgVolume))) : 0.15;
+      const effectiveBgDuck = safeBgVol <= 0.005 ? 0 : safeBgVol;
+      const effectiveBgNormal = safeBgVol <= 0.005
+        ? 0
+        : Math.min(1.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3)));
+      const buildBgGainFilter = (duckVol = effectiveBgDuck, normalVol = effectiveBgNormal) => (
+        safeBgVol <= 0.005
+          ? "volume=0.0"
+          : ((validSegments.length > 0 && soundMode === "ducking")
+              ? buildDynamicDuckingFilter(validSegments, duckVol, normalVol, validClips)
+              : `volume=${duckVol.toFixed(3)}`)
+      );
 
       if (hasCustomBgm) {
         // Custom Loop BGM Mode (Anti-Copyright User Music):
-        // Input 0 = Video (original audio ignored/muted 100%)
+        // Input 0 = Video
         // Input 1 = Khmer Master Narration
         // Input 2 = Looped Custom BGM (-stream_loop -1) trimmed to video duration & ducked under Khmer speech
         args.push("-stream_loop", "-1", "-i", getSafeCliPath(customBgmPath));
-        const safeBgVol = Number.isFinite(Number(bgVolume)) ? Math.max(0, Math.min(1, Number(bgVolume))) : 0.15;
-        const effectiveBgDuck = safeBgVol <= 0.005 ? 0 : safeBgVol;
-        const effectiveBgNormal = safeBgVol <= 0.005
-          ? 0
-          : Math.min(1.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3)));
-        const bgFilter = safeBgVol <= 0.005
-          ? "volume=0.0"
-          : ((validSegments.length > 0 && soundMode === "ducking")
-              ? buildDynamicDuckingFilter(validSegments, effectiveBgDuck, effectiveBgNormal, validClips)
-              : `volume=${effectiveBgDuck.toFixed(3)}`);
+        const bgFilter = buildBgGainFilter();
         const trimPrefix = targetAudioDurSec > 0
           ? `atrim=0:${targetAudioDurSec.toFixed(3)},asetpts=PTS-STARTPTS,`
           : "";
-        console.log(`[FFmpegService] 🎵 Mixing Looped Custom BGM (${path.basename(customBgmPath)}, duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
-        const amixOrder = targetAudioDurSec > 0 ? "[custom_bg][khmer_bus]" : "[khmer_bus][custom_bg]";
-        filterComplexParts.push(
-          `[2:a]${trimPrefix}aformat=sample_rates=44100:channel_layouts=stereo,${bgFilter}[custom_bg]`,
-          `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
-          `${amixOrder}amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
-        );
+        const hasSeparatedSfx = Boolean(separatedBgAudioPath && fs.existsSync(separatedBgAudioPath));
+        const videoHasAudio = !probedMeta || probedMeta.hasAudio !== false;
+
+        if (fightSfxOnly && safeBgVol > 0.005 && (hasSeparatedSfx || videoHasAudio)) {
+          let sfxInputLabel = "[0:a]";
+          if (hasSeparatedSfx) {
+            args.push("-i", getSafeCliPath(separatedBgAudioPath));
+            sfxInputLabel = "[3:a]";
+          }
+          const sfxDuck = Math.min(1.0, Number((effectiveBgDuck * 1.15).toFixed(3)));
+          const sfxNormal = Math.min(1.0, Number((effectiveBgNormal * 1.15).toFixed(3)));
+          const sfxGainFilter = buildBgGainFilter(sfxDuck, sfxNormal);
+          const amix3Order = targetAudioDurSec > 0
+            ? "[custom_bg][fight_sfx_bus][khmer_bus]"
+            : "[fight_sfx_bus][custom_bg][khmer_bus]";
+          console.log(`[FFmpegService] ⚔️ Mixing Looped Custom BGM (${path.basename(customBgmPath)}) + Fight SFX Only (${hasSeparatedSfx ? path.basename(separatedBgAudioPath) : '0:a'}, duck: ${sfxDuck.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
+          filterComplexParts.push(
+            `[2:a]${trimPrefix}aformat=sample_rates=44100:channel_layouts=stereo,${bgFilter}[custom_bg]`,
+            `${sfxInputLabel}${buildFightSfxAudioFilter()},${sfxGainFilter}[fight_sfx_bus]`,
+            `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
+            `${amix3Order}amix=inputs=3:duration=first:dropout_transition=2147483647,volume=3,alimiter=limit=0.95[final_audio]`
+          );
+        } else {
+          console.log(`[FFmpegService] 🎵 Mixing Looped Custom BGM (${path.basename(customBgmPath)}, duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
+          const amixOrder = targetAudioDurSec > 0 ? "[custom_bg][khmer_bus]" : "[khmer_bus][custom_bg]";
+          filterComplexParts.push(
+            `[2:a]${trimPrefix}aformat=sample_rates=44100:channel_layouts=stereo,${bgFilter}[custom_bg]`,
+            `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
+            `${amixOrder}amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
+          );
+        }
       } else if (!youtubeSafeAudio && separatedBgAudioPath && fs.existsSync(separatedBgAudioPath)) {
         // AI Vocal Separation Mode (Demucs):
         // Input 0 = Video
         // Input 1 = Khmer Master Narration
         // Input 2 = no_vocals.wav (Clean BGM & Sound Effects, Chinese dialogue stripped)
         args.push("-i", getSafeCliPath(separatedBgAudioPath));
-        const safeBgVol = Number.isFinite(Number(bgVolume)) ? Math.max(0, Math.min(1, Number(bgVolume))) : 0.15;
-        const effectiveBgDuck = safeBgVol <= 0.005 ? 0 : safeBgVol;
-        const effectiveBgNormal = safeBgVol <= 0.005
-          ? 0
-          : Math.min(1.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3)));
-        const bgFilter = safeBgVol <= 0.005
-          ? "volume=0.0"
-          : ((validSegments.length > 0 && soundMode === "ducking")
-              ? buildDynamicDuckingFilter(validSegments, effectiveBgDuck, effectiveBgNormal, validClips)
-              : `volume=${effectiveBgDuck.toFixed(3)}`);
-        console.log(`[FFmpegService] 🎚️ Mixing Demucs separated BGM (duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
+        const bgFilter = buildBgGainFilter();
+        const preFilter = (fightSfxOnly && safeBgVol > 0.005)
+          ? `${buildFightSfxAudioFilter()},`
+          : "aformat=sample_rates=44100:channel_layouts=stereo,";
+        console.log(`[FFmpegService] ${fightSfxOnly ? '⚔️ Mixing Demucs + Fight SFX Only' : '🎚️ Mixing Demucs separated BGM'} (duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
         filterComplexParts.push(
-          `[2:a]aformat=sample_rates=44100:channel_layouts=stereo,${bgFilter}[clean_bg]`,
+          `[2:a]${preFilter}${bgFilter}[clean_bg]`,
           `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
           `[clean_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
         );
       } else {
-        const effectiveBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(1.0, Number((bgVolume * 1.5).toFixed(2)));
-        const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, effectiveBgNormal, validClips);
+        const rawBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(1.0, Number((bgVolume * 1.5).toFixed(2)));
+        const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, rawBgNormal, validClips);
         if (soundMode === "replace" || bgVolume <= 0.01 || youtubeSafeAudio) {
           if (youtubeSafeAudio) {
             console.log(`[FFmpegService] 🛡️ YouTube Safe Audio active: muting original drama OST completely (volume=0.0)`);
@@ -410,8 +435,14 @@ function renderDubbedVideoWithDucking(options = {}) {
             `[muted_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
           );
         } else {
+          const preFilter = fightSfxOnly
+            ? `${buildFightSfxAudioFilter()},`
+            : "aformat=sample_rates=44100:channel_layouts=stereo,";
+          if (fightSfxOnly) {
+            console.log(`[FFmpegService] ⚔️ Fight SFX Only active on original audio (strip OST + keep impacts, duck: ${Number(bgVolume).toFixed(2)})`);
+          }
           filterComplexParts.push(
-            `[0:a]aformat=sample_rates=44100:channel_layouts=stereo,${duckFilter}[ducked_bg]`,
+            `[0:a]${preFilter}${duckFilter}[ducked_bg]`,
             `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
             `[ducked_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
           );
@@ -441,7 +472,7 @@ function renderDubbedVideoWithDucking(options = {}) {
               const effOff = rawOff >= probed ? 0 : Math.max(0, rawOff);
               segDur = Math.max(0.05, parseFloat((probed - effOff).toFixed(3)));
             }
-          } catch (_) {}
+          } catch (_) { }
         }
         const rawOffset = typeof seg.audioOffset === "number" && !isNaN(seg.audioOffset) ? seg.audioOffset : 0;
         const audioOffset = (trimDur && rawOffset >= trimDur) ? 0 : Math.max(0, rawOffset);
@@ -502,9 +533,12 @@ function renderDubbedVideoWithDucking(options = {}) {
         );
       } else {
         const effectiveBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(1.0, Number((bgVolume * 1.5).toFixed(2)));
-      const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, effectiveBgNormal);
+        const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, effectiveBgNormal);
+        const preFilter = fightSfxOnly
+          ? `${buildFightSfxAudioFilter()},`
+          : "aformat=sample_rates=44100:channel_layouts=stereo,";
         filterComplexParts.push(
-          `[0:a]aformat=sample_rates=44100:channel_layouts=stereo,${duckFilter}[ducked_bg]`,
+          `[0:a]${preFilter}${duckFilter}[ducked_bg]`,
           `[ducked_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
         );
       }
@@ -951,12 +985,12 @@ function renderDubbedVideoWithDucking(options = {}) {
       try {
         console.log("[FFmpegService] 🛑 Aborting previous FFmpeg render process before starting new render...");
         activeRenderProcess.kill("SIGTERM");
-      } catch (_) {}
+      } catch (_) { }
     }
     const cliLength = args.map((a) => (a.includes(" ") ? `"${a}"` : a)).join(" ").length;
     console.log(`[FFmpegService] 📏 Total CLI command length: ${cliLength} characters (Windows max: 32,767)`);
     args.forEach((a, idx) => {
-      if (a.length > 200) console.log(`[FFmpegService] ⚠️ Large Arg [${idx}] (${args[idx-1] || ''}): len=${a.length}, start=${a.slice(0, 100)}`);
+      if (a.length > 200) console.log(`[FFmpegService] ⚠️ Large Arg [${idx}] (${args[idx - 1] || ''}): len=${a.length}, start=${a.slice(0, 100)}`);
     });
     let proc;
     try {
@@ -967,10 +1001,10 @@ function renderDubbedVideoWithDucking(options = {}) {
     } catch (spawnErr) {
       console.error(`[FFmpegService] ❌ Failed to spawn FFmpeg process:`, spawnErr);
       if (tempAssPath && fs.existsSync(tempAssPath)) {
-        try { fs.unlinkSync(tempAssPath); } catch (_) {}
+        try { fs.unlinkSync(tempAssPath); } catch (_) { }
       }
       if (tempFilterScriptPath && fs.existsSync(tempFilterScriptPath)) {
-        try { fs.unlinkSync(tempFilterScriptPath); } catch (_) {}
+        try { fs.unlinkSync(tempFilterScriptPath); } catch (_) { }
       }
       return reject(new Error(`FFmpeg Spawn Failed: ${spawnErr.message}`));
     }
@@ -982,9 +1016,9 @@ function renderDubbedVideoWithDucking(options = {}) {
 
     if (options.signal) {
       if (options.signal.aborted) {
-        try { proc.kill("SIGTERM"); } catch (_) {}
+        try { proc.kill("SIGTERM"); } catch (_) { }
         if (fs.existsSync(tempOutputVideoPath)) {
-          try { fs.unlinkSync(tempOutputVideoPath); } catch (_) {}
+          try { fs.unlinkSync(tempOutputVideoPath); } catch (_) { }
         }
         if (jobId) unregisterJobRenderRecord(jobId, regRecord);
         const abortErr = new Error("Render cancelled via AbortSignal");
@@ -999,9 +1033,9 @@ function renderDubbedVideoWithDucking(options = {}) {
             regRecord.interrupted = true;
             regRecord.cancelled = true;
             proc.kill("SIGTERM");
-          } catch (_) {}
+          } catch (_) { }
           if (fs.existsSync(tempOutputVideoPath)) {
-            try { fs.unlinkSync(tempOutputVideoPath); } catch (_) {}
+            try { fs.unlinkSync(tempOutputVideoPath); } catch (_) { }
           }
           if (jobId) unregisterJobRenderRecord(jobId, regRecord);
         },
@@ -1016,7 +1050,7 @@ function renderDubbedVideoWithDucking(options = {}) {
         console.error(`[FFmpegService] ⚠️ Render watchdog timeout (no activity for 120s) - killing hanging FFmpeg process...`);
         try {
           proc.kill("SIGKILL");
-        } catch (_) {}
+        } catch (_) { }
       }
     }, 10000);
 
@@ -1038,7 +1072,7 @@ function renderDubbedVideoWithDucking(options = {}) {
           const pct = Math.max(1, Math.min(99, Math.round((timeSec / effectiveExpectedDur) * 100)));
           try {
             onProgress({ percent: pct, timeSec, timeStr });
-          } catch (_) {}
+          } catch (_) { }
         }
       }
     });
@@ -1049,15 +1083,15 @@ function renderDubbedVideoWithDucking(options = {}) {
       if (activeRenderProcess === proc) activeRenderProcess = null;
 
       if (tempAssPath && fs.existsSync(tempAssPath)) {
-        try { fs.unlinkSync(tempAssPath); } catch (_) {}
+        try { fs.unlinkSync(tempAssPath); } catch (_) { }
       }
       if (tempFilterScriptPath && fs.existsSync(tempFilterScriptPath)) {
-        try { fs.unlinkSync(tempFilterScriptPath); } catch (_) {}
+        try { fs.unlinkSync(tempFilterScriptPath); } catch (_) { }
       }
 
       if (regRecord.paused || regRecord.cancelled || regRecord.interrupted) {
         if (fs.existsSync(tempOutputVideoPath)) {
-          try { fs.unlinkSync(tempOutputVideoPath); } catch (_) {}
+          try { fs.unlinkSync(tempOutputVideoPath); } catch (_) { }
         }
         const err = new Error(regRecord.paused ? "Render paused by user" : "Render cancelled by user");
         err.name = regRecord.paused ? "PauseError" : "AbortError";
@@ -1067,18 +1101,18 @@ function renderDubbedVideoWithDucking(options = {}) {
       if (code === 0 && fs.existsSync(tempOutputVideoPath)) {
         const stat = fs.statSync(tempOutputVideoPath);
         if (stat.size < 1000) {
-          try { fs.unlinkSync(tempOutputVideoPath); } catch (_) {}
+          try { fs.unlinkSync(tempOutputVideoPath); } catch (_) { }
           return reject(new Error("Rendered video file is invalid or too small (partial output)"));
         }
 
         if (fs.existsSync(outputVideoPath)) {
-          try { fs.unlinkSync(outputVideoPath); } catch (_) {}
+          try { fs.unlinkSync(outputVideoPath); } catch (_) { }
         }
         try {
           fs.renameSync(tempOutputVideoPath, outputVideoPath);
         } catch (_) {
           fs.copyFileSync(tempOutputVideoPath, outputVideoPath);
-          try { fs.unlinkSync(tempOutputVideoPath); } catch (_) {}
+          try { fs.unlinkSync(tempOutputVideoPath); } catch (_) { }
         }
 
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -1090,7 +1124,7 @@ function renderDubbedVideoWithDucking(options = {}) {
         });
       } else {
         if (fs.existsSync(tempOutputVideoPath)) {
-          try { fs.unlinkSync(tempOutputVideoPath); } catch (_) {}
+          try { fs.unlinkSync(tempOutputVideoPath); } catch (_) { }
         }
         const errorLines = stderrLog
           .split(/\r?\n/)
@@ -1109,13 +1143,13 @@ function renderDubbedVideoWithDucking(options = {}) {
       if (jobId) unregisterJobRenderRecord(jobId, regRecord);
       if (activeRenderProcess === proc) activeRenderProcess = null;
       if (fs.existsSync(tempOutputVideoPath)) {
-        try { fs.unlinkSync(tempOutputVideoPath); } catch (_) {}
+        try { fs.unlinkSync(tempOutputVideoPath); } catch (_) { }
       }
       if (tempAssPath && fs.existsSync(tempAssPath)) {
-        try { fs.unlinkSync(tempAssPath); } catch (_) {}
+        try { fs.unlinkSync(tempAssPath); } catch (_) { }
       }
       if (tempFilterScriptPath && fs.existsSync(tempFilterScriptPath)) {
-        try { fs.unlinkSync(tempFilterScriptPath); } catch (_) {}
+        try { fs.unlinkSync(tempFilterScriptPath); } catch (_) { }
       }
       reject(new Error(`FFmpeg Spawn Error: ${err.message}`));
     });
@@ -1170,16 +1204,16 @@ async function mergeVideosConcat({
     const tmpSingle = path.join(outDir, `.tmp_merge_single_${safeJobId}_${Date.now()}.mp4`);
     fs.copyFileSync(validInputs[0], tmpSingle);
     if (fs.existsSync(outputVideoPath)) {
-      try { fs.unlinkSync(outputVideoPath); } catch (_) {}
+      try { fs.unlinkSync(outputVideoPath); } catch (_) { }
     }
     try {
       fs.renameSync(tmpSingle, outputVideoPath);
     } catch (_) {
       fs.copyFileSync(tmpSingle, outputVideoPath);
-      try { fs.unlinkSync(tmpSingle); } catch (_) {}
+      try { fs.unlinkSync(tmpSingle); } catch (_) { }
     }
     if (typeof onProgress === "function") {
-      try { onProgress({ percent: 100, timeSec: 0, timeStr: "00:00:00.00" }); } catch (_) {}
+      try { onProgress({ percent: 100, timeSec: 0, timeStr: "00:00:00.00" }); } catch (_) { }
     }
     return {
       success: true,
@@ -1269,7 +1303,7 @@ async function mergeVideosConcat({
           regRecord.interrupted = true;
           regRecord.cancelled = true;
           proc.kill("SIGTERM");
-        } catch (_) {}
+        } catch (_) { }
       };
       if (signal) {
         signal.addEventListener("abort", onAbort, { once: true });
@@ -1291,19 +1325,19 @@ async function mergeVideosConcat({
           const timeStr = `${timeMatch[1]}:${timeMatch[2]}:${timeMatch[3]}`;
           try {
             onProgress({ percent: pct, timeSec, timeStr });
-          } catch (_) {}
+          } catch (_) { }
         }
       });
 
       proc.on("close", (code) => {
         if (signal) {
-          try { signal.removeEventListener("abort", onAbort); } catch (_) {}
+          try { signal.removeEventListener("abort", onAbort); } catch (_) { }
         }
         if (jobId) unregisterJobRenderRecord(jobId, regRecord);
 
         if (regRecord.paused || regRecord.cancelled || regRecord.interrupted) {
           if (fs.existsSync(tempOutPath)) {
-            try { fs.unlinkSync(tempOutPath); } catch (_) {}
+            try { fs.unlinkSync(tempOutPath); } catch (_) { }
           }
           const err = new Error("Merge cancelled by user");
           err.name = "AbortError";
@@ -1313,13 +1347,13 @@ async function mergeVideosConcat({
         if (code === 0 && fs.existsSync(tempOutPath)) {
           const stat = fs.statSync(tempOutPath);
           if (stat.size < 1000) {
-            try { fs.unlinkSync(tempOutPath); } catch (_) {}
+            try { fs.unlinkSync(tempOutPath); } catch (_) { }
             return reject(new Error("Merged video file is invalid or too small"));
           }
           resolve(tempOutPath);
         } else {
           if (fs.existsSync(tempOutPath)) {
-            try { fs.unlinkSync(tempOutPath); } catch (_) {}
+            try { fs.unlinkSync(tempOutPath); } catch (_) { }
           }
           const errLines = stderrLog
             .split(/\r?\n/)
@@ -1332,11 +1366,11 @@ async function mergeVideosConcat({
 
       proc.on("error", (err) => {
         if (signal) {
-          try { signal.removeEventListener("abort", onAbort); } catch (_) {}
+          try { signal.removeEventListener("abort", onAbort); } catch (_) { }
         }
         if (jobId) unregisterJobRenderRecord(jobId, regRecord);
         if (fs.existsSync(tempOutPath)) {
-          try { fs.unlinkSync(tempOutPath); } catch (_) {}
+          try { fs.unlinkSync(tempOutPath); } catch (_) { }
         }
         reject(err);
       });
@@ -1345,16 +1379,16 @@ async function mergeVideosConcat({
   // Helper to commit temp output atomically
   const finalizeOutput = (tmpPath, fastCopyUsed) => {
     if (fs.existsSync(outputVideoPath)) {
-      try { fs.unlinkSync(outputVideoPath); } catch (_) {}
+      try { fs.unlinkSync(outputVideoPath); } catch (_) { }
     }
     try {
       fs.renameSync(tmpPath, outputVideoPath);
     } catch (_) {
       fs.copyFileSync(tmpPath, outputVideoPath);
-      try { fs.unlinkSync(tmpPath); } catch (_) {}
+      try { fs.unlinkSync(tmpPath); } catch (_) { }
     }
     if (typeof onProgress === "function") {
-      try { onProgress({ percent: 100, timeSec: totalDurationSec, timeStr: "done" }); } catch (_) {}
+      try { onProgress({ percent: 100, timeSec: totalDurationSec, timeStr: "done" }); } catch (_) { }
     }
     const elapsed = Number(((Date.now() - startTime) / 1000).toFixed(1));
     console.log(`[FFmpegService] ✅ Merged ${validInputs.length} videos (${fastCopyUsed ? "fast stream copy" : "normalized re-encode"}) in ${elapsed}s ➜ ${outputVideoPath}`);
@@ -1398,11 +1432,11 @@ async function mergeVideosConcat({
       if (fastErr?.name === "AbortError") throw fastErr;
       console.warn(`[FFmpegService] Fast concat copy fallback triggered (${fastErr.message}). Re-encoding cleanly...`);
       if (fs.existsSync(tempFastOut)) {
-        try { fs.unlinkSync(tempFastOut); } catch (_) {}
+        try { fs.unlinkSync(tempFastOut); } catch (_) { }
       }
     } finally {
       if (fs.existsSync(listPath)) {
-        try { fs.unlinkSync(listPath); } catch (_) {}
+        try { fs.unlinkSync(listPath); } catch (_) { }
       }
     }
   }
@@ -1483,7 +1517,7 @@ async function mergeVideosConcat({
       );
     } finally {
       if (fs.existsSync(chunkListPath)) {
-        try { fs.unlinkSync(chunkListPath); } catch (_) {}
+        try { fs.unlinkSync(chunkListPath); } catch (_) { }
       }
     }
 
@@ -1491,7 +1525,7 @@ async function mergeVideosConcat({
   } finally {
     for (const cp of intermediateChunks) {
       if (fs.existsSync(cp)) {
-        try { fs.unlinkSync(cp); } catch (_) {}
+        try { fs.unlinkSync(cp); } catch (_) { }
       }
     }
   }
@@ -1506,7 +1540,7 @@ async function renderDubbedVideoWithAdsAssembly(options = {}) {
 
   let storyDur = Number(options.expectedDurationSec) || 0;
   if (!storyDur && inputVideoPath && fs.existsSync(inputVideoPath)) {
-    try { storyDur = await getMediaDuration(inputVideoPath); } catch (_) {}
+    try { storyDur = await getMediaDuration(inputVideoPath); } catch (_) { }
   }
 
   const { videoClips: effectiveClips, segments: effectiveSegments } = applyPlacementAdToTimeline({
@@ -1632,7 +1666,7 @@ async function renderDubbedVideoWithAdsAssembly(options = {}) {
     };
   } finally {
     for (const f of tempFiles) {
-      try { if (f && fs.existsSync(f)) fs.unlinkSync(f); } catch (_) {}
+      try { if (f && fs.existsSync(f)) fs.unlinkSync(f); } catch (_) { }
     }
   }
 }

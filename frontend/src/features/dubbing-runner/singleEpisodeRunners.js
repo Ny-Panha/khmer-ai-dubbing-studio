@@ -574,8 +574,12 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   const separationPreset = norm.separationPreset || 'turbo';
   const presetLabel = separationPreset === 'ffmpeg_fast'
     ? '⚡ FFmpeg Instant (5s)'
-    : (separationPreset === 'studio' ? '🎧 Studio Quality' : '⚡ Demucs Turbo');
-  const displayModel = separationPreset === 'ffmpeg_fast' ? 'ffmpeg_fast' : (options.model || 'htdemucs');
+    : (separationPreset === 'fight_sfx'
+      ? '⚔️ Fight SFX Only (កាត់ភ្លេងចិន)'
+      : (separationPreset === 'studio' ? '🎧 Studio Quality' : '⚡ Demucs Turbo'));
+  const displayModel = separationPreset === 'ffmpeg_fast'
+    ? 'ffmpeg_fast'
+    : (separationPreset === 'fight_sfx' ? 'htdemucs (4-stem SFX)' : (options.model || 'htdemucs'));
 
   markEpisodeActive(ep.id);
   updateRunnerState('clean_bgm', {

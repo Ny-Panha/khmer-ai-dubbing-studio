@@ -28,20 +28,12 @@ const SEPARATION_PRESET_OPTIONS = [
     activeColor: '#6EE7B7',
   },
   {
-    id: 'ffmpeg_fast',
-    label: 'FFmpeg 5s',
-    title: 'FFmpeg Instant (កាត់សំឡេងចិនកណ្តាល ~3–5 វិនាទី/ភាគ រក្សាបាស BGM សម្រាប់ Batch រហ័ស)',
-    activeBg: 'rgba(245, 158, 11, 0.22)',
-    activeBorder: 'rgba(245, 158, 11, 0.55)',
-    activeColor: '#FDE68A',
-  },
-  {
-    id: 'studio',
-    label: 'Studio HQ',
-    title: 'Studio Quality (Demucs htdemucs overlap 0.25 + shifts 1 គុណភាពខ្ពស់បំផុត)',
-    activeBg: 'rgba(56, 189, 248, 0.22)',
-    activeBorder: 'rgba(56, 189, 248, 0.55)',
-    activeColor: '#7DD3FC',
+    id: 'fight_sfx',
+    label: 'Fight SFX',
+    title: 'ទុកតែសំឡេងវាយគ្នា/បុក/ផ្ទុះ (Demucs 4-Stem Drums+Bass) កាត់ភ្លេងចិនដើមចេញ ការពារ Copyright',
+    activeBg: 'rgba(244, 63, 94, 0.22)',
+    activeBorder: 'rgba(244, 63, 94, 0.55)',
+    activeColor: '#FDA4AF',
   },
 ];
 
@@ -67,7 +59,7 @@ export default function DubbingStepCardsBar({
   const [localSepPreset, setLocalSepPreset] = React.useState(() => {
     try {
       const saved = typeof window !== 'undefined' ? window.localStorage?.getItem('dragondub_separation_preset') : null;
-      return ['turbo', 'studio', 'ffmpeg_fast'].includes(saved) ? saved : 'turbo';
+      return ['turbo', 'fight_sfx'].includes(saved) ? saved : 'turbo';
     } catch (_) {
       return 'turbo';
     }

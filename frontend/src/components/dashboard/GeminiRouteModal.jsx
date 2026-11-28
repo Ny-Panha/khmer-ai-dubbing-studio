@@ -190,7 +190,7 @@ export default function GeminiRouteModal({
   const [separationPreset, setSeparationPreset] = useState(() => {
     try {
       const saved = typeof window !== 'undefined' ? window.localStorage?.getItem('dragondub_separation_preset') : null;
-      return ['turbo', 'studio', 'ffmpeg_fast'].includes(saved) ? saved : 'turbo';
+      return ['turbo', 'fight_sfx'].includes(saved) ? saved : 'turbo';
     } catch (_) {
       return 'turbo';
     }
