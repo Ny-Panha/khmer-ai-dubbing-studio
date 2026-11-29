@@ -755,10 +755,11 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
         return createStepResult({ status: STEP_STATUS.COMPLETED, count: 0, reason: 'already_voiced' });
       }
     } else if (stepType === 'clean_bgm') {
+      const targetSepPreset = options.separationPreset || 'turbo';
       if (options.force) {
         queue = candidates;
       } else {
-        queue = candidates.filter((ep) => !checkEpisodeHasDemucsReady(ep, null, null));
+        queue = candidates.filter((ep) => !checkEpisodeHasDemucsReady(ep, null, null, targetSepPreset));
       }
 
       if (queue.length === 0) {
@@ -790,7 +791,9 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
     }
 
     const targetSeriesId = originSeriesId;
-    const queuedEpIds = queue.map((e) => e.id);
+    const initialRemainingIds = queue.slice(1).map((e) => e.id);
+    const completedEpIds = [];
+    const failedEpIds = [];
 
     // One abort controller + immutable origin payload per (series, step) running job.
     const controller = new AbortController();
@@ -806,7 +809,7 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
       jobId: '',
       controller,
       token,
-      queuedEpIds,
+      queuedEpIds: initialRemainingIds,
       isSingle: false,
     });
     jobRegistryRef.current.set(registryKey, buildRegistryEntry(queue[0]));
@@ -826,7 +829,10 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
       currentEpIndex: 1,
       totalEps: queue.length,
       currentEpId: queue[0]?.id || null,
-      queuedEpIds,
+      queuedEpIds: initialRemainingIds,
+      completedEpIds: [],
+      failedEpIds: [],
+      force: Boolean(options.force),
       progress: 0,
       message: `ចាប់ផ្តើមរត់ 1-by-1 លើ ${queue.length} ភាគ...`,
     });
@@ -839,18 +845,25 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
           break;
         }
         const currentEp = queue[idx];
+        const remainingEpIds = queue.slice(idx + 1).map((e) => e.id);
 
         markEpisodeActiveForSeries(targetSeriesId, currentEp.id);
         claimJobToken(targetSeriesId, stepType, currentEp.id, token);
         claimJobToken(targetSeriesId, liveStatsType, currentEp.id, token);
         refreshOwnEntry(currentEp);
+        const activeEntry = jobRegistryRef.current.get(registryKey);
+        if (activeEntry && activeEntry.token === token) {
+          activeEntry.queuedEpIds = remainingEpIds;
+        }
         updateRunnerState({
           seriesId: targetSeriesId,
           status: 'running',
           currentEpIndex: idx + 1,
           totalEps: queue.length,
           currentEpId: currentEp.id,
-          queuedEpIds,
+          queuedEpIds: remainingEpIds,
+          completedEpIds: [...completedEpIds],
+          failedEpIds: [...failedEpIds],
           message: `កំពុងរត់ EP${currentEp.episodeNumber || currentEp.id} (${idx + 1}/${queue.length})...`,
         });
 
@@ -906,10 +919,24 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
           break;
         }
         if (stepResult && !stepResult.success && !stepResult.skipped) {
+          failedEpIds.push(currentEp.id);
+          updateRunnerState({
+            queuedEpIds: queue.slice(idx + 1).map((e) => e.id),
+            completedEpIds: [...completedEpIds],
+            failedEpIds: [...failedEpIds],
+          });
           throw new Error(stepResult?.error?.message || stepResult?.error || `Episode ${stepType} step failed`);
         }
 
+        if (!completedEpIds.includes(currentEp.id)) {
+          completedEpIds.push(currentEp.id);
+        }
         markEpisodeInactiveForSeries(targetSeriesId, currentEp.id);
+        updateRunnerState({
+          queuedEpIds: queue.slice(idx + 1).map((e) => e.id),
+          completedEpIds: [...completedEpIds],
+          failedEpIds: [...failedEpIds],
+        });
 
         await refreshOriginSeries();
       }

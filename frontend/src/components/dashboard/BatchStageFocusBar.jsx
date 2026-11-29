@@ -75,7 +75,7 @@ const SEPARATION_PRESET_OPTIONS = [
 export function checkEpisodeDoneForStage(
   ep,
   stageKey,
-  { completedTtsEpIds, ttsLiveStats, completedDemucsEpIds, demucsLiveStats, isEpisodeFullyDone } = {}
+  { completedTtsEpIds, ttsLiveStats, completedDemucsEpIds, demucsLiveStats, separationPreset, isEpisodeFullyDone } = {}
 ) {
   if (!ep) return false;
   if (stageKey === 'translate') {
@@ -91,7 +91,7 @@ export function checkEpisodeDoneForStage(
     return Boolean(checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats) && checkEpisodeHasAutoFitReady(ep));
   }
   if (stageKey === 'demucs') {
-    return Boolean(checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats));
+    return Boolean(checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset || null));
   }
   return typeof isEpisodeFullyDone === 'function' ? isEpisodeFullyDone(ep) : false;
 }
@@ -155,18 +155,20 @@ export default function BatchStageFocusBar({
     return episodes;
   }, [episodes, selectedEpIds]);
 
+  const activeDemucsPreset = separationPreset || 'turbo';
+
   // Scope target episodes by stageStatusFilter ('todo' -> only incomplete episodes for this stage, 'done' -> only completed)
   const effectiveTargetEpisodes = React.useMemo(() => {
     let list = targetEpisodes;
     if (cardStageView && cardStageView !== 'all') {
       if (stageStatusFilter === 'todo') {
-        list = targetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, cardStageView));
+        list = targetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, cardStageView, { separationPreset: activeDemucsPreset }));
       } else if (stageStatusFilter === 'done') {
-        list = targetEpisodes.filter((ep) => checkEpisodeDoneForStage(ep, cardStageView));
+        list = targetEpisodes.filter((ep) => checkEpisodeDoneForStage(ep, cardStageView, { separationPreset: activeDemucsPreset }));
       }
     }
     return list;
-  }, [targetEpisodes, cardStageView, stageStatusFilter]);
+  }, [targetEpisodes, cardStageView, stageStatusFilter, activeDemucsPreset]);
 
   const brokenTextCount = React.useMemo(() => {
     return effectiveTargetEpisodes.reduce((sum, ep) => sum + (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0), 0);
@@ -790,15 +792,15 @@ export default function BatchStageFocusBar({
                     type="button"
                     data-testid="top-btn-run-demucs"
                     onClick={async () => {
-                      const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'demucs'));
+                      const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'demucs', { separationPreset: activeDemucsPreset }));
                       if (todoInTarget.length === 0) {
                         if (typeof openStudioDialog === 'function') {
                           await openStudioDialog({
                             showCancel: false,
                             variant: 'info',
                             badge: 'CLEAN BGM READY',
-                            title: 'គ្រប់ភាគទាំងអស់មាន Clean BGM រួចរាល់ 100% ហើយ',
-                            message: `គ្រប់ភាគទាំងអស់ (${effectiveTargetEpisodes.length} ភាគ) បានបំបែកសំឡេង Clean BGM រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បំបែកឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
+                            title: `គ្រប់ភាគទាំងអស់មាន Clean BGM (${activeDemucsPreset === 'fight_sfx' ? 'Fight SFX' : 'Turbo'}) រួចរាល់ 100% ហើយ`,
+                            message: `គ្រប់ភាគទាំងអស់ (${effectiveTargetEpisodes.length} ភាគ) បានបំបែកសំឡេង (${activeDemucsPreset}) រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បំបែកឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
                             confirmLabel: 'យល់ព្រម',
                           });
                         }

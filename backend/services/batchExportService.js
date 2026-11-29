@@ -276,8 +276,10 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
   ).length;
   const hasVoice = hasValidMasterAudio || validVoiceSegmentsCount > 0;
 
-  // 4. Check Demucs clean BGM availability inside uploadsDir
-  const rawBgmRef = override?.cleanBgmPath || ep.cleanBgmPath || ep.bgmAudioUrl || null;
+  // 4. Check Demucs clean BGM availability inside uploadsDir (prefer preset-specific artifact if available)
+  const targetPreset = options?.fightSfxOnly ? 'fight_sfx' : 'turbo';
+  const presetArt = ep.separationArtifacts?.[targetPreset] || null;
+  const rawBgmRef = override?.cleanBgmPath || presetArt?.cleanBgmPath || presetArt?.bgmAudioUrl || ep.cleanBgmPath || ep.bgmAudioUrl || null;
   let resolvedBgmPath = rawBgmRef ? resolveMediaFile(rawBgmRef) : null;
   if (resolvedBgmPath && (!fs.existsSync(resolvedBgmPath) || !isSafeUploadPath(resolvedBgmPath, uploadsDir))) {
     resolvedBgmPath = null;
@@ -781,9 +783,11 @@ async function runBatchExportWorker({
         } catch (_) { }
       }
 
-      const presetMatchesBatch = !fightSfxOnly
+      const targetPreset = fightSfxOnly ? 'fight_sfx' : 'turbo';
+      const hasArtifactForPreset = Boolean(epPlan.rawEpisode?.separationArtifacts?.[targetPreset]?.cleanBgmPath || epPlan.rawEpisode?.separationArtifacts?.[targetPreset]?.bgmAudioUrl);
+      const presetMatchesBatch = hasArtifactForPreset || (!fightSfxOnly
         ? (epPlan.rawEpisode?.separationPreset !== 'fight_sfx')
-        : (epPlan.rawEpisode?.separationPreset === 'fight_sfx');
+        : (epPlan.rawEpisode?.separationPreset === 'fight_sfx'));
       const hasPreSeparatedBgm = Boolean(presetMatchesBatch && epPlan.separatedBgAudioPath && fs.existsSync(epPlan.separatedBgAudioPath));
 
       try {

@@ -721,11 +721,15 @@ function BatchEpisodeCard({
           const isRunnerAll3 = runnerStates?.all3?.status === 'running';
           const isCurrentVoiceRunnerEp = (isRunnerVoice && runnerStates?.voice?.currentEpId === ep.id) ||
             (isRunnerAll3 && runnerStates?.all3?.currentEpId === ep.id);
-          const isQueuedVoiceRunnerEp = (isRunnerVoice && runnerStates?.voice?.queuedEpIds?.includes(ep.id) && !isCurrentVoiceRunnerEp) ||
-            (isRunnerAll3 && runnerStates?.all3?.queuedEpIds?.includes(ep.id) && !isCurrentVoiceRunnerEp);
+          const isCompletedVoiceRunnerEp = (isRunnerVoice && runnerStates?.voice?.completedEpIds?.includes(ep.id)) ||
+            (isRunnerAll3 && runnerStates?.all3?.completedEpIds?.includes(ep.id));
+          const isQueuedVoiceRunnerEp = !isCompletedVoiceRunnerEp && (
+            (isRunnerVoice && runnerStates?.voice?.queuedEpIds?.includes(ep.id) && !isCurrentVoiceRunnerEp) ||
+            (isRunnerAll3 && runnerStates?.all3?.queuedEpIds?.includes(ep.id) && !isCurrentVoiceRunnerEp)
+          );
 
           const isCurrentRunning = (isGeneratingBatchTTS && activeTtsEpisodeId === ep.id) || isCurrentVoiceRunnerEp;
-          const isTtsQueued = (isGeneratingBatchTTS && activeTtsEpisodeIds.has(ep.id) && activeTtsEpisodeId !== ep.id) || isQueuedVoiceRunnerEp;
+          const isTtsQueued = ((isGeneratingBatchTTS && activeTtsEpisodeIds.has(ep.id) && activeTtsEpisodeId !== ep.id) || isQueuedVoiceRunnerEp) && !isCompletedVoiceRunnerEp;
 
           const effectiveLiveStats = ttsLiveStats[ep.id] || runnerLiveStats?.tts?.[ep.id] || (isCurrentRunning ? {
             percent: runnerStates?.voice?.progress || 15,

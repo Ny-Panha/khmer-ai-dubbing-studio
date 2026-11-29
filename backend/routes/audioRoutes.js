@@ -1391,33 +1391,46 @@ router.post("/audio/separate", async (req, res) => {
     }
 
     // Auto-persist Clean BGM into series.json under per-series mutex for episode tracking
-    try {
-      const match = inputVideoPath.match(/projects[/\\]([^/\\]+)[/\\]episodes[/\\]([^/\\]+)/);
-      const pSeriesId = (match && match[1]) || req.body.seriesId;
-      const pEpisodeId = (match && match[2]) || req.body.episodeId;
-      if (pSeriesId && pEpisodeId) {
-        const cleanPSeries = sanitizeProjectName(pSeriesId);
-        const cleanPEp = sanitizeEpisodeId(pEpisodeId);
-        const metaPath = path.join(uploadsDir, "projects", cleanPSeries, "series.json");
+    const match = inputVideoPath.match(/projects[/\\]([^/\\]+)[/\\]episodes[/\\]([^/\\]+)/);
+    const pSeriesId = (match && match[1]) || req.body.seriesId;
+    const pEpisodeId = (match && match[2]) || req.body.episodeId;
+    if (pSeriesId && pEpisodeId) {
+      const cleanPSeries = sanitizeProjectName(pSeriesId);
+      const cleanPEp = sanitizeEpisodeId(pEpisodeId);
+      const metaPath = path.join(uploadsDir, "projects", cleanPSeries, "series.json");
+      if (fs.existsSync(metaPath)) {
+        let persistedOk = false;
         await withSeriesMetadataLock(cleanPSeries, () => {
-          if (!fs.existsSync(metaPath)) return;
           updateSeriesMetadata(cleanPSeries, (sMeta) => {
             const targetEp = (sMeta?.episodes || []).find(
               (e) => sanitizeEpisodeId(e.id) === cleanPEp || String(e.id) === String(pEpisodeId)
             );
             if (!targetEp) return false;
+            if (!targetEp.separationArtifacts || typeof targetEp.separationArtifacts !== 'object') {
+              targetEp.separationArtifacts = {};
+            }
+            targetEp.separationArtifacts[resolvedPreset] = {
+              bgmAudioUrl: noVocalsUrl,
+              cleanBgmPath: sepRes.noVocalsPath,
+              model: sepRes.model || null,
+              cacheModelKey: sepRes.cacheModelKey || null,
+              jobId: sepRes.jobId || sepOptions.jobId || null,
+              updatedAt: Date.now(),
+            };
             targetEp.bgmAudioUrl = noVocalsUrl;
             targetEp.cleanBgmPath = sepRes.noVocalsPath;
             targetEp.isDemucsDone = true;
             targetEp.hasDemucs = true;
             targetEp.separationPreset = resolvedPreset;
+            persistedOk = true;
             console.log(`[AudioSeparation] ✅ Auto-persisted clean BGM (${resolvedPreset}) into series.json for episode ${cleanPEp}`);
             return true;
           });
         });
+        if (!persistedOk) {
+          throw new Error(`Failed to persist separated ${resolvedPreset} metadata for episode ${cleanPEp}`);
+        }
       }
-    } catch (saveErr) {
-      console.warn("[AudioSeparation] Could not auto-persist to series.json:", saveErr.message);
     }
 
     if (!res.writableEnded && !res.destroyed) {

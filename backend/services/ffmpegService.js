@@ -378,7 +378,12 @@ function renderDubbedVideoWithDucking(options = {}) {
         const hasSeparatedSfx = Boolean(separatedBgAudioPath && fs.existsSync(separatedBgAudioPath));
         const videoHasAudio = !probedMeta || probedMeta.hasAudio !== false;
 
-        if (fightSfxOnly && safeBgVol > 0.005 && (hasSeparatedSfx || videoHasAudio)) {
+        if (fightSfxOnly && safeBgVol > 0.005) {
+          if (options.enableDemucs && !hasSeparatedSfx) {
+            return reject(new Error("AI Vocal Separation (Fight SFX) stem is missing. Rendering cancelled to prevent original Chinese dialogue leak."));
+          }
+        }
+        if (fightSfxOnly && safeBgVol > 0.005 && (hasSeparatedSfx || (!options.enableDemucs && videoHasAudio))) {
           let sfxInputLabel = "[0:a]";
           if (hasSeparatedSfx) {
             args.push("-i", getSafeCliPath(separatedBgAudioPath));
@@ -423,6 +428,9 @@ function renderDubbedVideoWithDucking(options = {}) {
           `[clean_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
         );
       } else {
+        if (options.enableDemucs && !youtubeSafeAudio && soundMode !== "replace" && safeBgVol > 0.01) {
+          return reject(new Error("AI Vocal Separation (Demucs) stem is missing. Rendering cancelled to prevent original Chinese dialogue leak."));
+        }
         const rawBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(1.0, Number((bgVolume * 1.5).toFixed(2)));
         const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, rawBgNormal, validClips);
         if (soundMode === "replace" || bgVolume <= 0.01 || youtubeSafeAudio) {

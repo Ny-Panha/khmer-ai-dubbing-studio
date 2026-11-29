@@ -421,12 +421,13 @@ router.post("/render-video", async (req, res) => {
     const effectiveSeparationPreset = explicitSepPreset
       ? String(explicitSepPreset)
       : (effectiveFightSfxOnly ? "fight_sfx" : epFallbackPreset);
-    const rawEpBgmRef = epMetaForBgm?.cleanBgmPath || epMetaForBgm?.bgmAudioUrl || null;
+    const artifactEntry = epMetaForBgm?.separationArtifacts?.[effectiveSeparationPreset] || null;
+    const rawEpBgmRef = artifactEntry?.cleanBgmPath || artifactEntry?.bgmAudioUrl || epMetaForBgm?.cleanBgmPath || epMetaForBgm?.bgmAudioUrl || null;
     const resolvedEpBgmPath = rawEpBgmRef ? resolveMediaFile(rawEpBgmRef) : null;
     const epBgmMatchesPreset = Boolean(
       resolvedEpBgmPath &&
       fs.existsSync(resolvedEpBgmPath) &&
-      (epMetaForBgm?.separationPreset || "turbo") === effectiveSeparationPreset
+      (artifactEntry || (epMetaForBgm?.separationPreset || "turbo") === effectiveSeparationPreset)
     );
 
     let renderResult;

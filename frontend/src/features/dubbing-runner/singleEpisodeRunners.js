@@ -566,12 +566,11 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'no_video' });
   }
 
-  const hasDemucs = checkEpisodeHasDemucsReady(ep, null, null);
+  const separationPreset = norm.separationPreset || 'turbo';
+  const hasDemucs = checkEpisodeHasDemucsReady(ep, null, null, separationPreset);
   if (hasDemucs && !norm.force) {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_demucs' });
   }
-
-  const separationPreset = norm.separationPreset || 'turbo';
   const sepJobId = `sep_${ep.id}_${separationPreset}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const presetLabel = separationPreset === 'ffmpeg_fast'
     ? '⚡ FFmpeg Instant (5s)'

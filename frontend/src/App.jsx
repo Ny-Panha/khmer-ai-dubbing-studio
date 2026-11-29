@@ -13,6 +13,7 @@ import BatchExportStudioModal from './components/dashboard/BatchExportStudioModa
 import MediaLibrary from './components/media/MediaLibrary';
 import VideoPlayerPreview from './components/player/VideoPlayerPreview';
 import VoiceSettings from './components/voice/VoiceSettings';
+import { resolveEpisodeBgmForPreset } from './components/dashboard/geminiRouteHelpers';
 
 // Skip re-rendering closed modals completely on 5Hz playback currentTime ticks (prevents heavy series scans while closed)
 const MemoJobDashboardModal = React.memo(JobDashboardModal, (prev, next) => !prev.isOpen && !next.isOpen);
@@ -633,6 +634,12 @@ export default function App() {
       'videoZoom', 'videoPanX', 'videoPanY', 'verticalBg',
     ].map(key => [key, readNormalizedSettingVal(combined, key)]));
   }, [voiceSettings, globalLogoSettings]);
+  const desiredStudioPreset = (voiceSettings?.fightSfxOnly && !voiceSettings?.youtubeSafeAudio)
+    ? 'fight_sfx'
+    : (series.activeEpisode?.separationPreset && series.activeEpisode.separationPreset !== 'fight_sfx'
+      ? series.activeEpisode.separationPreset
+      : 'turbo');
+  const resolvedStudioBgm = resolveEpisodeBgmForPreset(series.activeEpisode, desiredStudioPreset);
   const proxy = useProxyPreview({
     seriesId: series.seriesId, episodeId: series.episodeId, videoUrl: media.selectedVideo?.videoUrl,
     clips: media.videoClips, segments: scriptData?.segments, settings: proxySettings,
@@ -640,7 +647,7 @@ export default function App() {
     logo: globalLogoSettings, aspectRatio: currentAspectRatio, active: !isHomeRoute,
     stem: (voiceSettings?.enableCustomBgm && (voiceSettings?.customBgmUrl || voiceSettings?.customBgmPath))
       ? (voiceSettings.customBgmUrl || voiceSettings.customBgmPath)
-      : (series.activeEpisode?.cleanBgmPath || series.activeEpisode?.bgmAudioUrl),
+      : (resolvedStudioBgm?.cleanBgmPath || resolvedStudioBgm?.bgmAudioUrl || null),
   });
   const sourceProxy = useSourceProxy({
     seriesId: series.seriesId,
@@ -1678,8 +1685,8 @@ export default function App() {
                 onVideoSelected={handleVideoSelected}
                 seriesId={series.seriesId}
                 episodeId={series.episodeId}
-                bgmAudioUrl={series.activeEpisode?.bgmAudioUrl || series.activeEpisode?.cleanBgmUrl || null}
-                isDemucsDone={Boolean(series.activeEpisode?.isDemucsDone || series.activeEpisode?.hasDemucs || series.activeEpisode?.bgmAudioUrl)}
+                bgmAudioUrl={resolvedStudioBgm?.bgmAudioUrl || null}
+                isDemucsDone={Boolean(resolvedStudioBgm)}
               />
             </ErrorBoundary>
           </div>

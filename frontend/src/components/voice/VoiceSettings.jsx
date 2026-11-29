@@ -9,6 +9,7 @@ import ClipInspectorPanel from './ClipInspectorPanel';
 import { isVerifiedVoiceVariantHit } from '../../utils/voiceCacheUtils';
 import AudioDuckingPanel from './AudioDuckingPanel';
 import ExportSettingsPanel from './ExportSettingsPanel';
+import { resolveEpisodeBgmForPreset } from '../dashboard/geminiRouteHelpers';
 import './VoiceSettings.css';
 
 const DEFAULT_SUPPORTED_VOICES = [
@@ -574,7 +575,11 @@ export default function VoiceSettings({
 
   const voiceUrl = previewAudioUrl;
   const customBgmCandidate = (settings?.enableCustomBgm && settings?.customBgmUrl) ? settings.customBgmUrl : null;
-  const cleanBgmCandidate = activeEpisode?.bgmAudioUrl || activeEpisode?.cleanBgmUrl || null;
+  const desiredCleanPreset = (settings?.fightSfxOnly && !settings?.youtubeSafeAudio)
+    ? 'fight_sfx'
+    : (activeEpisode?.separationPreset && activeEpisode.separationPreset !== 'fight_sfx' ? activeEpisode.separationPreset : 'turbo');
+  const resolvedCleanBgm = resolveEpisodeBgmForPreset(activeEpisode, desiredCleanPreset);
+  const cleanBgmCandidate = resolvedCleanBgm?.bgmAudioUrl || null;
   const bgUrl = customBgmCandidate || cleanBgmCandidate || (selectedVideo ? selectedVideo.videoUrl : null);
   const latestSettingsRef = useRef(settings);
   latestSettingsRef.current = settings;

@@ -102,9 +102,51 @@ export function checkEpisodeHasAudioReady(ep, completedTtsEpIds = null, ttsLiveS
   return Boolean(completedTtsEpIds && typeof completedTtsEpIds.has === 'function' && completedTtsEpIds.has(ep.id));
 }
 
-export function checkEpisodeHasDemucsReady(ep, completedDemucsEpIds = null, demucsLiveStats = null) {
+export function resolveEpisodeBgmForPreset(ep, expectedPreset = null) {
+  if (!ep) return null;
+  const preset = expectedPreset ? String(expectedPreset).toLowerCase() : null;
+  if (preset && ep.separationArtifacts && typeof ep.separationArtifacts === 'object') {
+    const art = ep.separationArtifacts[preset];
+    if (art && (art.bgmAudioUrl || art.cleanBgmPath)) {
+      return {
+        bgmAudioUrl: art.bgmAudioUrl || null,
+        cleanBgmPath: art.cleanBgmPath || null,
+        separationPreset: preset,
+      };
+    }
+  }
+  const activePreset = String(ep.separationPreset || 'turbo').toLowerCase();
+  if (!preset || activePreset === preset) {
+    const url = ep.bgmAudioUrl || ep.cleanBgmUrl || null;
+    const pathVal = ep.cleanBgmPath || null;
+    if (url || pathVal) {
+      return {
+        bgmAudioUrl: url,
+        cleanBgmPath: pathVal,
+        separationPreset: activePreset,
+      };
+    }
+  }
+  return null;
+}
+
+export function checkEpisodeHasDemucsReady(ep, completedDemucsEpIds = null, demucsLiveStats = null, expectedPreset = null) {
   if (!ep) return false;
-  if (demucsLiveStats && demucsLiveStats[ep.id]?.isDone) return true;
+  const preset = expectedPreset ? String(expectedPreset).toLowerCase() : null;
+  if (demucsLiveStats && demucsLiveStats[ep.id]?.isDone) {
+    const livePreset = demucsLiveStats[ep.id]?.separationPreset ? String(demucsLiveStats[ep.id].separationPreset).toLowerCase() : null;
+    if (!preset || !livePreset || livePreset === preset) return true;
+  }
+  if (preset) {
+    if (resolveEpisodeBgmForPreset(ep, preset)) return true;
+    if (
+      (ep.hasDemucs || ep.isDemucsDone) &&
+      String(ep.separationPreset || 'turbo').toLowerCase() === preset
+    ) {
+      return true;
+    }
+    return false;
+  }
   return Boolean(
     ep.bgmAudioUrl ||
     ep.cleanBgmPath ||

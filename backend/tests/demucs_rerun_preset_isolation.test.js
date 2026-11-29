@@ -119,5 +119,65 @@ test('Demucs Re-run & Preset Isolation: progress isolation, batch force=true, an
     assert.match(audioApi, /if \(separationPreset\) params\.set\('separationPreset', separationPreset\)/);
     assert.match(videoRoutes, /epBgmMatchesPreset/);
     assert.match(batchExport, /presetMatchesBatch/);
+
+    // P0: Authoritative queue state shrinks queuedEpIds and tracks completedEpIds
+    const runnerCtx = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx'), 'utf8');
+    const epCard = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/BatchEpisodeCard.jsx'), 'utf8');
+    const ffmpegSvc = fs.readFileSync(path.resolve(__dirname, '../services/ffmpegService.js'), 'utf8');
+    const routeHelpers = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/geminiRouteHelpers.js'), 'utf8');
+
+    assert.match(runnerCtx, /const remainingEpIds = queue\.slice\(idx \+ 1\)\.map/);
+    assert.match(runnerCtx, /completedEpIds:\s*\[\.\.\.completedEpIds\]/);
+    assert.match(epCard, /isCompletedVoiceRunnerEp/);
+    assert.match(routeHelpers, /export function resolveEpisodeBgmForPreset/);
+    assert.match(ffmpegSvc, /Rendering cancelled to prevent original Chinese dialogue leak/);
+  });
+
+  await t.test('4. ffmpegService rejects when enableDemucs=true and separated stem is missing (never falls back to [0:a])', async () => {
+    const { renderDubbedVideoWithDucking } = require('../services/ffmpegService');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd_no_fallback_'));
+    const vid = path.join(tmpDir, 'src.mp4');
+    const segAudio = path.join(tmpDir, 'seg.wav');
+    const outVid = path.join(tmpDir, 'out.mp4');
+    spawnSync(ffmpegPath, [
+      '-y', '-f', 'lavfi', '-i', 'color=c=black:s=320x180:d=2', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+      '-c:v', 'libx264', '-c:a', 'aac', '-shortest', vid,
+    ], { stdio: 'ignore', windowsHide: true });
+    spawnSync(ffmpegPath, [
+      '-y', '-f', 'lavfi', '-i', 'sine=frequency=660:duration=1', '-ac', '2', '-ar', '44100', segAudio,
+    ], { stdio: 'ignore', windowsHide: true });
+
+    try {
+      await assert.rejects(
+        () => renderDubbedVideoWithDucking({
+          inputVideoPath: vid,
+          segments: [{ id: 1, audioPath: segAudio, startSec: 0, endSec: 1 }],
+          outputVideoPath: outVid,
+          soundMode: 'ducking',
+          enableDemucs: false,
+          fightSfxOnly: false,
+          separatedBgAudioPath: path.join(tmpDir, 'missing_no_vocals.wav'),
+          bgVolume: 0.25,
+        }).then(() => { throw new Error('expected_test_marker'); }),
+        /expected_test_marker/
+      );
+      await assert.rejects(
+        () => renderDubbedVideoWithDucking({
+          inputVideoPath: vid,
+          segments: [{ id: 1, audioPath: segAudio, startSec: 0, endSec: 1 }],
+          outputVideoPath: outVid,
+          soundMode: 'ducking',
+          enableDemucs: true,
+          fightSfxOnly: true,
+          enableCustomBgm: true,
+          customBgmPath: segAudio,
+          separatedBgAudioPath: path.join(tmpDir, 'missing_fight_sfx.wav'),
+          bgVolume: 0.25,
+        }),
+        /Fight SFX.*stem is missing|AI Vocal Separation/i
+      );
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+    }
   });
 });
