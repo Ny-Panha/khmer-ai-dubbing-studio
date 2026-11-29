@@ -8,6 +8,7 @@ const {
   isNonChineseAsrHallucination,
   scanEpisodeBrokenSegments,
   EXPRESSIVE_KHMER_DUBBING_RULES,
+  KHMER_SEMANTIC_FIDELITY_RULES,
 } = require('../utils/translationQuality');
 const {
   getSeriesMetadata,
@@ -111,11 +112,12 @@ function buildBatchTranslationPrompt(inputLines) {
 1. 1 Segment = 1 Translation: ឃ្លានីមួយៗត្រូវបកប្រែដាច់ដោយឡែកពីគ្នា ស្របតាម "sourceChineseToTranslate" របស់វា។
 2. "prevContext" / "nextContext" (បើមាន) គឺសម្រាប់តែជាបរិបទជួយយល់ន័យឱ្យកាន់តែច្បាស់ប៉ុណ្ណោះ។ ហាមដាច់ខាតកុំយកបរិបទមកបកប្រែជំនួស "sourceChineseToTranslate"!
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
-3. កំហិតពាក្យខ្មែរយ៉ាងតឹងរ៉ឹងតាម "maxKhmerWords": ត្រូវបកប្រែឱ្យខ្លី ចំខ្លឹមសារ មិនលើសពីចំនួន "maxKhmerWords" ឡើយ។
+${KHMER_SEMANTIC_FIDELITY_RULES}
+3. "maxKhmerWords" គឺជាគោលដៅណែនាំទន់ (SOFT TARGET) ប៉ុណ្ណោះ — ត្រូវបកប្រែអត្ថន័យដើមឱ្យពេញលេញ និងត្រឹមត្រូវជាមុន ហាមកាត់ន័យ ឬទុកតែលេខ/សញ្ញាវណ្ណយុត្តិឡើយ។
 4. ហាមដាច់ខាតកុំប្រើពាក្យបំពេញទទេដូចជា "សន្ទនា", "សូមរង់ចាំ", "សូមរង់..." ឬ "..." ឱ្យសោះ!
 5. ហាមដាច់ខាតកុំបកប្រែចេញអត្ថបទខ្មែរដូចគ្នាលើបន្ទាត់ដែលប្រយោគចិនខុសគ្នា!
 6. ហាមមានតួអក្សរចិន (\u4E00-\u9FFF), តួអក្សរថៃ ឬភាសាផ្សេង (ដូចជា វៀតណាម) នៅក្នុង "khmerText" ដាច់ខាត (100% Khmer Script Only)!
-7. ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ ឬមានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា "។", "!", "?")! គ្រប់ id ទាំងអស់ (រួមទាំងឃ្លា OCR ខ្លីៗ ឃ្លាកំហឹង ឬជេរប្រមាថក្នុងសាច់រឿង ដូចជា "都滚蛋吧" -> "នាំគ្នាចេញទៅឱ្យអស់ទៅ!", "滚蛋" -> "ចេញទៅ!") ត្រូវតែមានពាក្យខ្មែរពិតប្រាកដដែលអាចអានជាសំឡេងបាន ១០០%។
+7. ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ មានតែលេខ ឬមានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា ",០០០", "៤៧", "! 47 !", "។", "!", "?") នៅពេលឃ្លាចិនដើមជាប្រយោគសន្ទនា! គ្រប់ id ទាំងអស់ត្រូវតែមានពាក្យខ្មែរពិតប្រាកដដែលអាចអានជាសំឡេងបាន ១០០%។
 
 បញ្ជីប្រយោគត្រូវបកប្រែ៖
 ${JSON.stringify(inputLines, null, 2)}
@@ -134,6 +136,7 @@ function buildSingleLineRepairPrompt(line) {
 - 100% Khmer Script Only (ហាមភាសាថៃ ឬវៀតណាមដាច់ខាត)
 - ឧទាហរណ៍៖ "都滚蛋吧" -> "នាំគ្នាចេញទៅឱ្យអស់ទៅ!"
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
+${KHMER_SEMANTIC_FIDELITY_RULES}
 
 ឃ្លាត្រូវជួសជុល (#${line.id}):
 - sourceChineseToTranslate: ${JSON.stringify(line.sourceChineseToTranslate)}

@@ -36,6 +36,12 @@ const EXPLICIT_FILLER_SET = new Set(EXPLICIT_FILLER_KHMERS);
 const EXPLICIT_FILLER_REGEX = /^សូមរង់(?:ចា(?:ំ)?)?[\s.…។!?,:;~'"«»()\-–—]*$/u;
 const CHINESE_HANZI_REGEX = /[\u3400-\u4dbf\u4e00-\u9fa5]/;
 const FOREIGN_SCRIPT_LEAK_REGEX = /[\u3400-\u4dbf\u4e00-\u9fff\u0590-\u06FF\u0900-\u0DFF\u0E00-\u0EFF\u1000-\u109F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF\u1E00-\u1EFF]/;
+const KHMER_LETTER_REGEX = /[\u1780-\u17B3]/;
+const KHMER_LETTER_GLOBAL_REGEX = /[\u1780-\u17B3]/g;
+const ANY_DIGIT_REGEX = /[0-9\u17E0-\u17E9\uFF10-\uFF19]/;
+const NUMERIC_AND_PUNCT_ONLY_REGEX = /^[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,!?;:\-–—…%$€¥£+*/=()\[\]{}"'«»។៕៖ៗ៘~～、，。！？：；]+$/u;
+const MALFORMED_NUMERIC_FRAGMENT_REGEX = /^\s*[,،.]+\s*[0-9\u17E0-\u17E9\uFF10-\uFF19]+|^[\s!?;:។៕]+[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,]+[\s!?;:។៕]+$/u;
+const LATIN_WORD_REGEX = /[A-Za-z]{2,}/g;
 const EXPRESSIVE_CHINESE_VOCALIZATION_REGEX =
   /^(?:[\s啊哦嗯哈呵呀哇哎咦哼咳嘘嘿嘎呜唉呃唔呐嘛嗨哟喂嗷嘶哧咻嗚]+|[\s呢]{2,})[啊哦嗯哈呵呀哇哎咦哼咳嘘嘿嘎呜唉呃唔呐嘛嗨哟喂嗷嘶哧咻嗚呢\s!！?？.。…~～、，,\-—]*$/u;
 const EXPRESSIVE_LATIN_VOCALIZATION_REGEX =
@@ -78,6 +84,67 @@ export function containsChineseHanzi(text = '') {
 
 export function containsForeignScriptLeak(text = '') {
   return FOREIGN_SCRIPT_LEAK_REGEX.test(String(text || '').normalize('NFC'));
+}
+
+export function isNumericOnlySource(sourceText = '') {
+  const norm = String(sourceText || '').normalize('NFC').trim();
+  if (!norm) return false;
+  if (containsChineseHanzi(norm)) return false;
+  if (/[A-Za-z]{2,}/.test(norm)) return false;
+  return ANY_DIGIT_REGEX.test(norm) && NUMERIC_AND_PUNCT_ONLY_REGEX.test(norm);
+}
+
+export function validateKhmerTranslationQuality(khmerText = '', sourceText = '') {
+  const km = String(khmerText || '').normalize('NFC').trim();
+  const cn = String(sourceText || '').normalize('NFC').trim();
+
+  if (!km) {
+    return { valid: false, code: 'EMPTY_TRANSLATION', reason: 'Empty Khmer translation' };
+  }
+  if (!stripPunctuationForSpeech(km)) {
+    return { valid: false, code: 'PUNCTUATION_ONLY', reason: 'Punctuation-only translation' };
+  }
+  if (isExplicitFillerKhmer(km)) {
+    return { valid: false, code: 'EXPLICIT_FILLER', reason: 'Explicit filler placeholder' };
+  }
+  if (containsForeignScriptLeak(km)) {
+    return { valid: false, code: 'FOREIGN_SCRIPT_LEAK', reason: 'Foreign script leak detected' };
+  }
+  if (cn && isExpressiveVocalizationSource(cn) && isPureDescriptiveSoundLabel(km)) {
+    return { valid: false, code: 'DESCRIPTIVE_SOUND_LABEL', reason: 'Descriptive sound label used for vocalization' };
+  }
+
+  const hasKhmerLetters = KHMER_LETTER_REGEX.test(km);
+  const sourceHasHanzi = containsChineseHanzi(cn);
+  const sourceIsNumericOnly = isNumericOnlySource(cn);
+  const isNumericOrPunctOnly = NUMERIC_AND_PUNCT_ONLY_REGEX.test(km);
+
+  if (!hasKhmerLetters && isNumericOrPunctOnly) {
+    if (MALFORMED_NUMERIC_FRAGMENT_REGEX.test(km)) {
+      return { valid: false, code: 'MALFORMED_NUMERIC_FRAGMENT', reason: 'Malformed numeric/punctuation fragment' };
+    }
+    if (sourceHasHanzi || (cn && !sourceIsNumericOnly)) {
+      return { valid: false, code: 'NUMERIC_ONLY_FOR_DIALOGUE', reason: 'Numeric-only output for non-numeric dialogue source' };
+    }
+  }
+
+  if (!hasKhmerLetters && sourceHasHanzi) {
+    return { valid: false, code: 'NO_KHMER_LETTERS_FOR_DIALOGUE', reason: 'Translation contains no Khmer letters for Chinese dialogue' };
+  }
+
+  if (sourceHasHanzi && !isExpressiveVocalizationSource(cn)) {
+    const latinWords = km.match(LATIN_WORD_REGEX) || [];
+    if (latinWords.length >= 3) {
+      return { valid: false, code: 'FOREIGN_LATIN_LEAK', reason: 'Multi-word non-Khmer Latin text in translation' };
+    }
+    const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
+    const khmerLetterCount = (km.match(KHMER_LETTER_GLOBAL_REGEX) || []).length;
+    if (hanziCount >= 4 && khmerLetterCount <= 1) {
+      return { valid: false, code: 'MEANINGLESS_FRAGMENT', reason: 'Meaningless single-character Khmer fragment for full dialogue' };
+    }
+  }
+
+  return { valid: true, code: null, reason: null };
 }
 
 export function getSegmentKhmerText(seg) {
@@ -178,14 +245,8 @@ export function isNonChineseAsrHallucination(seg) {
 export function isSegmentTextBroken(seg, repeatedJunkSet = null) {
   if (!seg || typeof seg !== 'object') return true;
   const km = getSegmentKhmerText(seg);
-  if (!km) return true;
-  if (!stripPunctuationForSpeech(km)) return true;
-  if (isExplicitFillerKhmer(km)) return true;
-  if (containsForeignScriptLeak(km)) return true;
   const cn = getSegmentChineseText(seg);
-  if (cn && isExpressiveVocalizationSource(cn) && isPureDescriptiveSoundLabel(km)) {
-    return true;
-  }
+  if (!validateKhmerTranslationQuality(km, cn).valid) return true;
   if (repeatedJunkSet && repeatedJunkSet.has(km)) return true;
   return false;
 }

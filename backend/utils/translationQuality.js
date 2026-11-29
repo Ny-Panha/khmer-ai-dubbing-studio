@@ -79,6 +79,12 @@ const EXPLICIT_FILLER_SET = new Set(EXPLICIT_FILLER_KHMERS);
 const EXPLICIT_FILLER_REGEX = /^សូមរង់(?:ចា(?:ំ)?)?[\s.…។!?,:;~'"«»()\-–—]*$/u;
 const CHINESE_HANZI_REGEX = /[\u3400-\u4dbf\u4e00-\u9fa5]/;
 const FOREIGN_SCRIPT_LEAK_REGEX = /[\u3400-\u4dbf\u4e00-\u9fff\u0590-\u06FF\u0900-\u0DFF\u0E00-\u0EFF\u1000-\u109F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF\u1E00-\u1EFF]/;
+const KHMER_LETTER_REGEX = /[\u1780-\u17B3]/;
+const KHMER_LETTER_GLOBAL_REGEX = /[\u1780-\u17B3]/g;
+const ANY_DIGIT_REGEX = /[0-9\u17E0-\u17E9\uFF10-\uFF19]/;
+const NUMERIC_AND_PUNCT_ONLY_REGEX = /^[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,!?;:\-–—…%$€¥£+*/=()\[\]{}"'«»។៕៖ៗ៘~～、，。！？：；]+$/u;
+const MALFORMED_NUMERIC_FRAGMENT_REGEX = /^\s*[,،.]+\s*[0-9\u17E0-\u17E9\uFF10-\uFF19]+|^[\s!?;:។៕]+[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,]+[\s!?;:។៕]+$/u;
+const LATIN_WORD_REGEX = /[A-Za-z]{2,}/g;
 
 function containsChineseHanzi(text = '') {
   return CHINESE_HANZI_REGEX.test(String(text || '').normalize('NFC'));
@@ -86,6 +92,71 @@ function containsChineseHanzi(text = '') {
 
 function containsForeignScriptLeak(text = '') {
   return FOREIGN_SCRIPT_LEAK_REGEX.test(String(text || '').normalize('NFC'));
+}
+
+function isNumericOnlySource(sourceText = '') {
+  const norm = String(sourceText || '').normalize('NFC').trim();
+  if (!norm) return false;
+  if (containsChineseHanzi(norm)) return false;
+  if (/[A-Za-z]{2,}/.test(norm)) return false;
+  return ANY_DIGIT_REGEX.test(norm) && NUMERIC_AND_PUNCT_ONLY_REGEX.test(norm);
+}
+
+/**
+ * Shared source-aware Khmer translation validation policy used across
+ * generation, cache, checkpoint, Stage 7 validation, 1:1 mapping, persistence and repair.
+ */
+function validateKhmerTranslationQuality(khmerText = '', sourceText = '') {
+  const km = String(khmerText || '').normalize('NFC').trim();
+  const cn = String(sourceText || '').normalize('NFC').trim();
+
+  if (!km) {
+    return { valid: false, code: 'EMPTY_TRANSLATION', reason: 'Empty Khmer translation' };
+  }
+  if (!stripPunctuationForSpeech(km)) {
+    return { valid: false, code: 'PUNCTUATION_ONLY', reason: 'Punctuation-only translation' };
+  }
+  if (isExplicitFillerKhmer(km)) {
+    return { valid: false, code: 'EXPLICIT_FILLER', reason: 'Explicit filler placeholder' };
+  }
+  if (containsForeignScriptLeak(km)) {
+    return { valid: false, code: 'FOREIGN_SCRIPT_LEAK', reason: 'Foreign script leak detected' };
+  }
+  if (cn && isExpressiveVocalizationSource(cn) && isPureDescriptiveSoundLabel(km)) {
+    return { valid: false, code: 'DESCRIPTIVE_SOUND_LABEL', reason: 'Descriptive sound label used for vocalization' };
+  }
+
+  const hasKhmerLetters = KHMER_LETTER_REGEX.test(km);
+  const sourceHasHanzi = containsChineseHanzi(cn);
+  const sourceIsNumericOnly = isNumericOnlySource(cn);
+  const isNumericOrPunctOnly = NUMERIC_AND_PUNCT_ONLY_REGEX.test(km);
+
+  if (!hasKhmerLetters && isNumericOrPunctOnly) {
+    if (MALFORMED_NUMERIC_FRAGMENT_REGEX.test(km)) {
+      return { valid: false, code: 'MALFORMED_NUMERIC_FRAGMENT', reason: 'Malformed numeric/punctuation fragment' };
+    }
+    if (sourceHasHanzi || (cn && !sourceIsNumericOnly)) {
+      return { valid: false, code: 'NUMERIC_ONLY_FOR_DIALOGUE', reason: 'Numeric-only output for non-numeric dialogue source' };
+    }
+  }
+
+  if (!hasKhmerLetters && sourceHasHanzi) {
+    return { valid: false, code: 'NO_KHMER_LETTERS_FOR_DIALOGUE', reason: 'Translation contains no Khmer letters for Chinese dialogue' };
+  }
+
+  if (sourceHasHanzi && !isExpressiveVocalizationSource(cn)) {
+    const latinWords = km.match(LATIN_WORD_REGEX) || [];
+    if (latinWords.length >= 3) {
+      return { valid: false, code: 'FOREIGN_LATIN_LEAK', reason: 'Multi-word non-Khmer Latin text in translation' };
+    }
+    const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
+    const khmerLetterCount = (km.match(KHMER_LETTER_GLOBAL_REGEX) || []).length;
+    if (hanziCount >= 4 && khmerLetterCount <= 1) {
+      return { valid: false, code: 'MEANINGLESS_FRAGMENT', reason: 'Meaningless single-character Khmer fragment for full dialogue' };
+    }
+  }
+
+  return { valid: true, code: null, reason: null };
 }
 
 function getSegmentKhmerText(seg) {
@@ -193,19 +264,13 @@ function isNonChineseAsrHallucination(seg) {
 }
 
 /**
- * Returns true when a segment has empty, punctuation-only, or filler/junk Khmer text.
+ * Returns true when a segment has empty, punctuation-only, numeric/fragment-only for dialogue, or filler/junk Khmer text.
  */
 function isSegmentTextBroken(seg, repeatedJunkSet = null) {
   if (!seg || typeof seg !== 'object') return true;
   const km = getSegmentKhmerText(seg);
-  if (!km) return true;
-  if (!stripPunctuationForSpeech(km)) return true;
-  if (isExplicitFillerKhmer(km)) return true;
-  if (containsForeignScriptLeak(km)) return true;
   const cn = getSegmentChineseText(seg);
-  if (cn && isExpressiveVocalizationSource(cn) && isPureDescriptiveSoundLabel(km)) {
-    return true;
-  }
+  if (!validateKhmerTranslationQuality(km, cn).valid) return true;
   if (repeatedJunkSet && repeatedJunkSet.has(km)) return true;
   return false;
 }
@@ -339,6 +404,7 @@ const KHMER_TRANSLATION_POLICY_VERSION = 'v4_semantic_fidelity';
 const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY FIRST (mandatory; overrides all timing and brevity targets):
 - បកប្រែអត្ថន័យដើមឱ្យពេញលេញ មុនគិតពីប្រវែងសំឡេង។ រក្សាអ្នកធ្វើសកម្មភាព អ្នកទទួលសកម្មភាព សកម្មភាព កម្មវត្ថុ ពេលវេលា ទីកន្លែង ទំនាក់ទំនង ការបដិសេធ លក្ខខណ្ឌ កម្រិត បរិមាណ និងបំណងនៃប្រយោគ។
 - Preserve every meaningful proposition, participant, action, object, time, place, relationship, negation, condition, degree, quantity, name, title, emotional sound and question/request/command intent expressed in this source cue. Use neighboring cues only to resolve context, not to add or borrow content.
+- Preserve exact numerical values, units, and scale (e.g. Chinese 万 = 10,000 / ម៉ឺន, 亿 = 100,000,000 / រយលាន, 70亿 = 7 billion = ៧ ពាន់លាន, NOT 70 million). Preserve incomplete source clauses naturally (e.g. ending with "...") without inventing missing destinations or endings.
 - Use natural spoken Khmer; remove only genuinely redundant wording, not meaning. Do not summarize the source or replace a specific action with a vague one.
 - maxKhmerWords, maxKhmerChars, durationSec and lip-sync pacing are SOFT TARGETS, never hard limits. If a faithful translation cannot fit, return the complete natural translation even when longer. Never omit meaning to fit TTS.
 - Before returning each cue, compare the Khmer against its own original source and restore any missing meaning. Keep cue identifiers and boundaries unchanged.`;
@@ -349,11 +415,13 @@ function isSuspiciouslyShortKhmerTranslation(source = '', khmer = '') {
   const cn = String(source || '');
   if (isExpressiveVocalizationSource(cn)) return false;
   const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
-  const khmerLetterCount = (String(khmer || '').match(/[\u1780-\u17B3]/g) || []).length;
-  return hanziCount >= 12 && khmerLetterCount > 0 && khmerLetterCount <= 5;
+  const khmerLetterCount = (String(khmer || '').match(KHMER_LETTER_GLOBAL_REGEX) || []).length;
+  return hanziCount >= 12 && khmerLetterCount <= 5;
 }
 
 module.exports = {
+  isNumericOnlySource,
+  validateKhmerTranslationQuality,
   isSuspiciouslyShortKhmerTranslation,
   KHMER_TRANSLATION_POLICY_VERSION,
   KHMER_SEMANTIC_FIDELITY_RULES,

@@ -2,11 +2,7 @@
  * Canonical Types, Constants, and Schema Definitions for Khmer AI Dubbing Pipeline
  */
 const {
-  stripPunctuationForSpeech,
-  isExplicitFillerKhmer,
-  containsForeignScriptLeak,
-  isExpressiveVocalizationSource,
-  isPureDescriptiveSoundLabel,
+  validateKhmerTranslationQuality,
 } = require('../../utils/translationQuality');
 
 const PIPELINE_STAGES = Object.freeze([
@@ -216,12 +212,8 @@ function validateStrictSourceCueMapping(sourceCues = [], outputSegments = []) {
     }
     const isKhmerInvalid = Boolean(
       cn && (
-        !kh ||
         seg.translationStatus === 'review_needed' ||
-        isExplicitFillerKhmer(kh) ||
-        !stripPunctuationForSpeech(kh) ||
-        containsForeignScriptLeak(kh) ||
-        (isExpressiveVocalizationSource(cn) && isPureDescriptiveSoundLabel(kh))
+        !validateKhmerTranslationQuality(kh, cn).valid
       )
     );
     if (isKhmerInvalid) {

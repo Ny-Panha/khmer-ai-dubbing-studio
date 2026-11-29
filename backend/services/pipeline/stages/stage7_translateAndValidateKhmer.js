@@ -6,6 +6,7 @@ const {
   containsForeignScriptLeak,
   isExpressiveVocalizationSource,
   isPureDescriptiveSoundLabel,
+  validateKhmerTranslationQuality,
 } = require('../../../utils/translationQuality');
 const { validateStrictSourceCueMapping } = require('../pipelineTypes');
 const {
@@ -81,8 +82,9 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
       isExpressiveVocalizationSource(origChinese) &&
       isPureDescriptiveSoundLabel(khmerText)
     );
-    const hasAnyKhmerChar = /[\u1780-\u17FF]/.test(khmerText);
-    if (isPlaceholderKhmer || isPunctuationOnlyKhmer || (hasChineseLeak && !hasAnyKhmerChar)) {
+    const hasAnyKhmerLetter = /[\u1780-\u17B3]/.test(khmerText);
+    const qualityCheck = validateKhmerTranslationQuality(khmerText, origChinese);
+    if (isPlaceholderKhmer || isPunctuationOnlyKhmer || (hasChineseLeak && !hasAnyKhmerLetter)) {
       khmerText = '';
     }
 
@@ -128,6 +130,14 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
       seg.translationStatus = 'review_needed';
       seg.reviewNeeded = true;
       errors.push(`ប្រើពាក្យពណ៌នា "${khmerText}" ជំនួសសំឡេងពិត "${origChinese}" (ត្រូវបកប្រែជាសំឡេងខ្មែរធម្មជាតិសម្រាប់ TTS)`);
+    } else if (!qualityCheck.valid) {
+      missingTranslationCount++;
+      missingCueIds.push(seg.sourceCueId || seg.segmentId || idx + 1);
+      seg.translationStatus = 'review_needed';
+      seg.reviewNeeded = true;
+      errors.push(
+        `អត្ថបទបកប្រែមិនត្រឹមត្រូវ "${khmerText}" (${qualityCheck.code || 'INVALID_TRANSLATION'} — ត្រូវបកប្រែជាភាសាខ្មែរពេញលេញឡើងវិញ)`
+      );
     } else {
       translatedCount++;
       seg.translationStatus = seg.translationStatus === 'review_needed' ? 'translated' : (seg.translationStatus || 'translated');

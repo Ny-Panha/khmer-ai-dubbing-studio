@@ -9,6 +9,7 @@ const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
   KHMER_TRANSLATION_POLICY_VERSION,
   isSuspiciouslyShortKhmerTranslation,
+  validateKhmerTranslationQuality,
   stripPunctuationForSpeech,
   isExplicitFillerKhmer,
   containsChineseHanzi,
@@ -148,15 +149,7 @@ function createStage6AbortError(message = 'Stage 6 translation aborted by user s
 }
 
 function isPlaceholderTranslationText(text = '', chineseSource = '') {
-  const cleaned = String(text || '').trim();
-  if (!cleaned) return true;
-  if (isExplicitFillerKhmer(cleaned)) return true;
-  if (!stripPunctuationForSpeech(cleaned)) return true;
-  if (containsForeignScriptLeak(cleaned)) return true;
-  if (chineseSource && isExpressiveVocalizationSource(chineseSource) && isPureDescriptiveSoundLabel(cleaned)) {
-    return true;
-  }
-  return false;
+  return !validateKhmerTranslationQuality(text, chineseSource).valid;
 }
 
 /**
@@ -434,7 +427,7 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
   const origChinese = String(raw.originalChineseText || raw.chineseText || raw.originalText || '').trim();
   const rawKhmer = String(raw.khmerTranslatedText || raw.khmerText || raw.khmer || '').trim();
   const cleanedKhmer = cleanKhmerSpokenText(rawKhmer);
-  const khmerText = isPlaceholderTranslationText(cleanedKhmer) ? '' : cleanedKhmer;
+  const khmerText = isPlaceholderTranslationText(cleanedKhmer, origChinese) ? '' : cleanedKhmer;
   const startSec = Math.max(0, typeof raw.startSec === 'number' ? raw.startSec : 0);
   const endSec = typeof raw.endSec === 'number' ? raw.endSec : startSec + 2.0;
   const dur = parseFloat(Math.max(0.6, endSec - startSec).toFixed(2));
@@ -641,11 +634,12 @@ function hasManualTextOverride(seg) {
     seg.voiceOverride ||
     seg.voiceAssignmentSource === 'manual'
   );
+  const segChinese = String(seg.originalChineseText || seg.chineseText || seg.originalText || '').trim();
   return Boolean(
     seg.userOverridden &&
     !isSpeakerOrVoiceOnlyOverride &&
     seg.khmerTranslatedText &&
-    !isPlaceholderTranslationText(seg.khmerTranslatedText)
+    !isPlaceholderTranslationText(seg.khmerTranslatedText, segChinese)
   );
 }
 
@@ -662,31 +656,32 @@ function hasManualSpeakerOrVoiceOverride(seg) {
 function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOcrMode = false, castRegistry = [], forceRetranslate = false } = {}) {
   if (!targetSeg || !t) return false;
 
+  const targetChinese = String(targetSeg.originalChineseText || targetSeg.chineseText || targetSeg.originalText || '').trim();
   const candidateKhmerRaw = t.khmerText || t.khmerTranslatedText || t.khmer || t.khmer_dialogue || '';
   const rawTranslated = cleanKhmerSpokenText(candidateKhmerRaw);
-  const usableTranslated = isPlaceholderTranslationText(rawTranslated) ? '' : rawTranslated;
+  const usableTranslated = isPlaceholderTranslationText(rawTranslated, targetChinese) ? '' : rawTranslated;
   const condensed = usableTranslated ? condenseKhmerDialogue(usableTranslated, maxWords) : '';
-  const finalTranslated = !isPlaceholderTranslationText(condensed)
+  const finalTranslated = !isPlaceholderTranslationText(condensed, targetChinese)
     ? condensed
-    : (!isPlaceholderTranslationText(usableTranslated) ? usableTranslated : '');
+    : (!isPlaceholderTranslationText(usableTranslated, targetChinese) ? usableTranslated : '');
 
   if (hasManualSpeakerOrVoiceOverride(targetSeg)) {
     // Manual speaker/character/voice override keeps speaker/gender/voice untouched,
     // while still populating missing translations or allowing non-manual-text retranslation.
     const textLocked = hasManualTextOverride(targetSeg) && !forceRetranslate;
-    if (!textLocked || isPlaceholderTranslationText(targetSeg.khmerTranslatedText)) {
+    if (!textLocked || isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese)) {
       if (finalTranslated) {
         targetSeg.khmerTranslatedText = finalTranslated;
         targetSeg.khmerText = finalTranslated;
         targetSeg.khmer = finalTranslated;
         targetSeg.translationStatus = 'translated';
-      } else if (isPlaceholderTranslationText(targetSeg.khmerTranslatedText)) {
+      } else if (isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese)) {
         targetSeg.khmerTranslatedText = '';
         targetSeg.reviewNeeded = true;
         targetSeg.translationStatus = 'review_needed';
       }
     }
-    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText);
+    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
   }
 
   targetSeg.khmerTranslatedText = finalTranslated;
@@ -723,7 +718,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
     targetSeg.speakerName = NARRATOR_SPEAKER_LABEL;
     targetSeg.speakerId = NARRATOR_SPEAKER_ID;
     targetSeg.characterId = NARRATOR_SPEAKER_ID;
-    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText);
+    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
   }
 
   const cleanSpk = ((hasLockedStep1Speaker || isStep1ReviewNeeded) && targetSeg.speaker)
@@ -762,7 +757,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
       targetSeg.khmerVoiceId = targetSeg.khmerVoiceId || vMetaRev.khmerVoiceId;
       targetSeg.voice = targetSeg.voice || vMetaRev.voice;
       targetSeg.speakerId = targetSeg.speakerId || buildSafeSpeakerId(cleanSpk, 'unknown', segIdx);
-      return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText);
+      return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
     }
     if (hasLockedStep1Speaker && (targetSeg.voiceGender === 'female' || targetSeg.voiceGender === 'male')) {
       const vMetaLocked = deriveVoiceFromGender(targetSeg.voiceGender);
@@ -772,7 +767,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
       targetSeg.khmerVoiceId = targetSeg.khmerVoiceId || vMetaLocked.khmerVoiceId;
       targetSeg.voice = targetSeg.voice || vMetaLocked.voice;
       targetSeg.speakerId = targetSeg.speakerId || buildSafeSpeakerId(cleanSpk, targetSeg.voiceGender, segIdx);
-      return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText);
+      return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
     }
     // Standard Mode: explicit unambiguous speaker title beats noisy un-isolated YIN pitch;
     // generic/neutral characters still follow real acoustic pitch, visual gender, or AI dialogue context.
@@ -809,9 +804,9 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
     targetSeg.gender = vMeta.gender;
     targetSeg.speakerGender = vMeta.speakerGender;
     targetSeg.isFallback = Boolean(vMeta.isFallback);
-    targetSeg.reviewNeeded = Boolean(vMeta.reviewNeeded);
+    targetSeg.reviewNeeded = Boolean(targetSeg.reviewNeeded || vMeta.reviewNeeded);
     targetSeg.speakerId = targetSeg.speakerId || buildSafeSpeakerId(cleanSpk, targetSeg.voiceGender, segIdx);
-    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText);
+    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
   }
 
   // Fast OCR ('ocr_only') Mode: prioritize Step 1 Multimodal verified speaker -> visual+acoustic evidence -> explicit role title (NEVER translate-text guess over verified Step 1 speakers!)
@@ -877,7 +872,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
     targetSeg.speakerGender = targetSeg.gender === 'female' ? 'FEMALE' : (targetSeg.gender === 'male' ? 'MALE' : 'UNKNOWN');
     targetSeg.speakerId = targetSeg.speakerId || buildSafeSpeakerId(cleanSpk, targetSeg.voiceGender, segIdx);
   }
-  return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText);
+  return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
 }
 
 /**
