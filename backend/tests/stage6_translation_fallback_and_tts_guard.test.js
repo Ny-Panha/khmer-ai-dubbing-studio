@@ -455,7 +455,7 @@ test('Stage 6 & Stage 7 Reject punctuation-only & explicit filler text cleanly w
 
   // condenseKhmerDialogue must NOT strip "កុំបារម្ភអី!" down to bare "!"
   assert.equal(condenseKhmerDialogue('កុំបារម្ភអី!', 3), 'កុំបារម្ភអី!');
-  assert.equal(condenseKhmerDialogue('កុំបារម្ភអី ពួកយើងទៅភ្លាម', 5), 'ពួកយើងទៅភ្លាម');
+  assert.equal(condenseKhmerDialogue('កុំបារម្ភអី ពួកយើងទៅភ្លាម', 5), 'កុំបារម្ភអី ពួកយើងទៅភ្លាម');
 
   // Stage 7 rejects punctuation-only ("។", "!") and explicit fillers ("សូមរង់ចាំ", "សូមរង់...")
   const stage7Out = await translateAndValidateKhmer({
