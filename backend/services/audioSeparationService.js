@@ -111,11 +111,11 @@ function resolveSeparationPresetConfig(preset = 'turbo', options = {}, env = pro
     };
   }
 
-  // Default: 'turbo'
+  // Default: 'turbo' (mdx_extra preserves narrow-stereo drama BGM/piano/strings/ambience ~10-16dB better than htdemucs)
   const allowedFastModels = ['htdemucs', 'mdx_extra_q', 'mdx_extra', 'htdemucs_ft'];
   const envFastModel = env?.DEMUCS_FAST_MODEL && allowedFastModels.includes(String(env.DEMUCS_FAST_MODEL).trim())
     ? String(env.DEMUCS_FAST_MODEL).trim()
-    : 'htdemucs';
+    : 'mdx_extra';
   const model = options?.model || envFastModel;
   const defaultSegment = model.toLowerCase().includes('htdemucs') ? undefined : 10;
 
@@ -463,7 +463,7 @@ function findAnyCachedSeparationDir(audioPath, preferredPreset = null, options =
     const cfg = resolveSeparationPresetConfig(preferredPreset);
     candidates.push(cfg.cacheModelKey);
   }
-  for (const key of ['htdemucs', 'htdemucs_fight_sfx', 'htdemucs_studio', 'mdx_extra_q', 'ffmpeg_fast']) {
+  for (const key of ['mdx_extra', 'htdemucs', 'htdemucs_fight_sfx', 'htdemucs_studio', 'mdx_extra_q', 'ffmpeg_fast']) {
     if (!candidates.includes(key)) candidates.push(key);
   }
   for (const modelKey of candidates) {

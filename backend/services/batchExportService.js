@@ -279,7 +279,7 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
   // 4. Check Demucs clean BGM availability inside uploadsDir (strictly matched to requested preset)
   const targetPreset = exportOptions?.fightSfxOnly
     ? 'fight_sfx'
-    : (exportOptions?.separationPreset || 'turbo');
+    : (exportOptions?.separationPreset || ep.separationPreset || 'turbo');
   const presetArt = ep.separationArtifacts?.[targetPreset] || null;
   const activeEpPreset = String(ep.separationPreset || 'turbo').toLowerCase();
   let rawBgmRef = null;
@@ -805,7 +805,9 @@ async function runBatchExportWorker({
         } catch (_) { }
       }
 
-      const targetPreset = fightSfxOnly ? 'fight_sfx' : (exportSettings.separationPreset || 'turbo');
+      const targetPreset = fightSfxOnly
+        ? 'fight_sfx'
+        : (exportSettings.separationPreset || epPlan.rawEpisode?.separationPreset || 'turbo');
       const presetMatchesBatch = Boolean(epPlan.separatedBgPreset === targetPreset);
       const hasPreSeparatedBgm = Boolean(presetMatchesBatch && epPlan.separatedBgAudioPath && fs.existsSync(epPlan.separatedBgAudioPath));
 
@@ -822,7 +824,7 @@ async function runBatchExportWorker({
           enableDemucs: epPlan.hasVoice && !youtubeSafeAudio ? (enableDemucs || hasPreSeparatedBgm) : false,
           separatedBgAudioPath: epPlan.hasVoice && !youtubeSafeAudio && hasPreSeparatedBgm ? epPlan.separatedBgAudioPath : null,
           fightSfxOnly: epPlan.hasVoice && !youtubeSafeAudio ? fightSfxOnly : false,
-          separationPreset: fightSfxOnly ? 'fight_sfx' : (exportSettings.separationPreset || 'turbo'),
+          separationPreset: targetPreset,
           bgVolume: effectiveBgVolume,
           khmerVolume: effectiveKhmerVolume,
           burnSubtitles: epPlan.hasVoice ? burnSubtitles : false,

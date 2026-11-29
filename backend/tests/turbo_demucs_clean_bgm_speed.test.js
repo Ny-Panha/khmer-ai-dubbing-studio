@@ -128,7 +128,7 @@ test('Turbo Demucs & Clean BGM Speed Optimization (Steps 1–3)', async (t) => {
     const turbo = resolveSeparationPresetConfig('turbo', {}, {});
     assert.equal(turbo.separationPreset, 'turbo');
     assert.equal(turbo.engine, 'demucs');
-    assert.equal(turbo.model, 'htdemucs');
+    assert.equal(turbo.model, 'mdx_extra');
     assert.equal(turbo.overlap, 0.1);
     assert.equal(turbo.shifts, 0);
     assert.ok(turbo.jobs >= 2);

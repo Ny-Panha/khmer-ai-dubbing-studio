@@ -45,7 +45,7 @@ test('Fight SFX Only Mode & Separation Preset E2E', async (t) => {
     const fightDir = findAnyCachedSeparationDir(samplePath, 'fight_sfx');
     const turboDir = findAnyCachedSeparationDir(samplePath, 'turbo');
     assert.strictEqual(fightDir.modelKey, 'htdemucs_fight_sfx');
-    assert.strictEqual(turboDir.modelKey, 'htdemucs');
+    assert.strictEqual(turboDir.modelKey, 'mdx_extra');
     assert.notStrictEqual(fightDir.cacheDir, turboDir.cacheDir, 'fight_sfx cache dir must not collide with turbo cache dir');
   });
 
