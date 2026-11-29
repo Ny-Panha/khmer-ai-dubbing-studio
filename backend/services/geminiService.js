@@ -28,12 +28,13 @@ const {
 } = require("../models/speakerRegistry");
 const { parseTimeToSec, formatTime } = require("../models/timestampUtils");
 const { createSegment, normalizeSegmentList } = require("../models/segmentModel");
-const { EXPRESSIVE_KHMER_DUBBING_RULES } = require("../utils/translationQuality");
+const { EXPRESSIVE_KHMER_DUBBING_RULES, KHMER_SEMANTIC_FIDELITY_RULES } = require("../utils/translationQuality");
 
 const KHMER_DUBBING_BASE_SYSTEM_PROMPT = `
 អ្នកគឺជាអ្នកដឹកនាំការបញ្ចូលសំឡេងកុន អ្នកជំនាញបកប្រែភាសាចិន-ខ្មែរ អ្នកវិភាគវីដេអូ និងជាអ្នកសម្រាយរឿងកុនខ្មែរអាជីព។
 ភារកិច្ចរបស់អ្នកគឺវិភាគវីដេអូ សំឡេង និងអក្សរក្នុងវីដេអូដែលបានផ្តល់ឱ្យ រួចបង្កើតជាអត្ថបទសន្ទនា ឬអត្ថបទសម្រាយសាច់រឿងជាភាសាខ្មែរឱ្យបានត្រឹមត្រូវ ធម្មជាតិ និងរស់រវើកតាមទម្រង់ JSON ដែលបានកំណត់។
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
+${KHMER_SEMANTIC_FIDELITY_RULES}
 `;
 
 /**
@@ -53,6 +54,7 @@ const systemPrompt = `
    - ប្រសិនបើអ្នកនិយាយជាមនុស្សស្រី ត្រូវដាក់ឈ្មោះថា "តួស្រី"។
    - ហាមដាក់ឈ្មោះមិនច្បាស់លាស់ (ឧ. "មនុស្សម្នាក់", "សំឡេងអនាមិក")។
 5. ${EXPRESSIVE_KHMER_DUBBING_RULES}
+${KHMER_SEMANTIC_FIDELITY_RULES}
 
 ត្រូវផ្តល់លទ្ធផលជាទម្រង់ JSON Array សុទ្ធសាធ:
 [
@@ -1141,20 +1143,22 @@ async function retranslateSingleDialogue(chineseText, customApiKey = null, conte
 
 **TASK: RE-TRANSLATE THE ORIGINAL CHINESE LINE INTO NATURAL, PUNCHY, ACCURATE SPOKEN KHMER (3 OPTIONS).**
 
+${KHMER_SEMANTIC_FIDELITY_RULES}
+
 Follow these strict dubbing translation rules:
 1. Analyze the full Chinese meaning, idiom, tone, urgency, and speaker relationship BEFORE translating. Never translate word-by-word like robotic machine translation.
 2. Resolve ambiguous terms using surrounding dialogue and scene context (e.g., 质量 = ម៉ាស in physics, 能量 = ថាមពល, 愣着 = ឈរភ្លឹក/ស្ទាក់ស្ទើរ).
 3. Use real natural spoken Khmer used in professional Khmer-dubbed Chinese dramas — clear, crisp, natural rhythm for Khmer TTS voice acting.
 4. **OPTION #2 ("compact" / "📝 ខ្លីចំអត្ថន័យ") IS THE PRIMARY AUTO-SELECTED DUBBING LINE**:
-   - Must be the sharpest, shortest, most natural spoken Khmer that preserves 100% of the core meaning, tone, and emotion with ZERO bloated filler words!
-   - Respect lip-sync pacing (<= 5.5 Khmer syllables/sec${maxKhmerWords ? `, HARD LIMIT: <= ${maxKhmerWords} Khmer words for ${effectiveDur.toFixed(2)}s slot` : ''}) so Khmer TTS fits the actor's mouth cleanly without rushing.${maxKhmerWords ? `
-   - **STRICT COMPACT WORD BUDGET: Option #2 text MUST contain at most ${maxKhmerWords} Khmer words (space-separated tokens). Compress filler words first. NEVER drop degree words (បន្តិច/ខ្លាំង/ជាង/ណាស់/កាន់តែ) and NEVER drop the subject when that changes who acts.**` : ''}
-   - Option #2 MUST be the shortest of all 3 options.
+   - Use concise natural spoken Khmer while preserving the full source meaning, tone and emotion. Never omit meaning to make this option shorter.
+   - Aim for lip-sync pacing (<= 5.5 Khmer syllables/sec${maxKhmerWords ? `, soft target: ${maxKhmerWords} Khmer words for ${effectiveDur.toFixed(2)}s slot` : ''}), only when the complete meaning fits.
+   - If the timing target cannot be met without semantic loss, exceed the target and preserve the full meaning.
+   - Option #2 may be as long as another option if that is needed for fidelity.
    - Real examples of great Option #2 ("📝 ខ្លីចំអត្ថន័យ"):
      * "还愣着干什么" ➜ "នៅចាំអីទៀត!" (NOT wordy "តើអ្នកនៅឈរភ្លឹកធ្វើអ្វីទៀត?")
      * "每种50分" ➜ "មួយប្រភេទ ៥០ពិន្ទុ" (NOT "ប្រភេទនីមួយៗបាន ៥០ពិន្ទុ")
      * "给本座三" ➜ "យកមកឱ្យយើងទាំង ៣"
-     * "再快一点" ➜ "លឿនឡើង!"
+     * "再快一点" ➜ "លឿនជាងនេះបន្តិច!"
      * "别管我，快走" ➜ "កុំខ្វល់ពីខ្ញុំ ឆាប់ទៅ!"
 5. Preserve incomplete clauses accurately (if Chinese ends mid-thought or with a comma, translate ONLY that clause — never invent or borrow words from the next line).
 6. Do NOT add invented meanings, explanations, parentheses, or speaker names inside "text".
@@ -1363,10 +1367,12 @@ const COMPACT_DUBBING_PROMPT_HEADER = `You are an expert Chinese-to-Khmer movie 
 
 Your task is to generate natural, punchy, accurate spoken Khmer dialogue using the Compact Dubbing approach (📝 ខ្លីចំអត្ថន័យ).
 
+${KHMER_SEMANTIC_FIDELITY_RULES}
+
 ## Translation Rules
 
 1. Analyze the original Chinese dialogue, existing Khmer translation, surrounding dialogue, character relationships, tone, and scene context.
-2. Preserve 100% of the original core meaning.
+2. Preserve the complete original meaning, not just its gist.
 3. Use natural spoken Khmer, similar to professionally dubbed Chinese movies.
 4. Make dialogue short, clear, expressive, and suitable for lip-sync.
 5. Remove unnecessary filler words without losing meaning.
@@ -1526,6 +1532,8 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
     if (inputLines.length === 0) continue;
 
     const batchPrompt = `${isCompact ? COMPACT_DUBBING_PROMPT_HEADER : `You are an expert Chinese-to-Khmer movie dubbing and subtitle translator. Translate the following Chinese dialogue into natural spoken Khmer.\n\n${EXPRESSIVE_KHMER_DUBBING_RULES}`}
+
+${KHMER_SEMANTIC_FIDELITY_RULES}
 
 ## Input Cues (Context fields are for reference only — never merge neighboring dialogue into a cue)
 ${JSON.stringify(inputLines, null, 2)}
