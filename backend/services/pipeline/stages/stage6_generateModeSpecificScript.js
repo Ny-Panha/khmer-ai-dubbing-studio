@@ -14,6 +14,7 @@ const {
   EXPRESSIVE_KHMER_DUBBING_RULES,
   KHMER_SEMANTIC_FIDELITY_RULES,
   KHMER_TRANSLATION_POLICY_VERSION,
+  isSuspiciouslyShortKhmerTranslation,
 } = require('../../../utils/translationQuality');
 const {
   normalizeGenre,
@@ -245,7 +246,7 @@ async function generateModeSpecificScript({
               if (hasManualTextOverride(s)) return;
               if (s.khmerTranslatedText && !isPlaceholderTranslationText(s.khmerTranslatedText)) return;
               const entry = epCkpt.entries[getCueIdentityKey(s, idx)];
-              if (entry && entry.khmerText && !isPlaceholderTranslationText(entry.khmerText, s.originalChineseText || s.chineseText || s.originalText)) {
+              if (entry && entry.khmerText && !isPlaceholderTranslationText(entry.khmerText, s.originalChineseText || s.chineseText || s.originalText) && !isSuspiciouslyShortKhmerTranslation(s.originalChineseText || s.chineseText || s.originalText, entry.khmerText)) {
                 s.khmerTranslatedText = entry.khmerText;
                 s.khmerText = entry.khmerText;
                 s.khmer = entry.khmerText;
@@ -274,7 +275,7 @@ async function generateModeSpecificScript({
         const entries = {};
         dialogueList.forEach((s, idx) => {
           const kh = String(s?.khmerTranslatedText || '').trim();
-          if (!hasManualTextOverride(s) && kh && !isPlaceholderTranslationText(kh, s.originalChineseText || s.chineseText || s.originalText) && s?.translationStatus !== 'review_needed') {
+          if (!hasManualTextOverride(s) && kh && !isPlaceholderTranslationText(kh, s.originalChineseText || s.chineseText || s.originalText) && !isSuspiciouslyShortKhmerTranslation(s.originalChineseText || s.chineseText || s.originalText, kh) && s?.translationStatus !== 'review_needed') {
             entries[getCueIdentityKey(s, idx)] = {
               khmerText: kh,
               speaker: s.speaker || 'តួអង្គ',
