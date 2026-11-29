@@ -15,7 +15,7 @@ const {
   verifySegmentAudioIntegrity,
 } = require('../segmentLedger');
 const { detectSpeakerGender } = require('../../../models/speakerRegistry');
-const { containsChineseHanzi } = require('../../../utils/translationQuality');
+const { containsChineseHanzi, KHMER_SEMANTIC_FIDELITY_RULES } = require('../../../utils/translationQuality');
 const { isIntroductionCategory, NARRATOR_SPEAKER_LABEL, NARRATOR_SPEAKER_ID } = require('../../../utils/textEventClassifier');
 const { DUBBING_CASCADE_MODELS } = require('../../geminiModelCatalog');
 const {
@@ -38,7 +38,7 @@ function findOverflowShortenCandidates(segments = [], {
 
   for (let idx = 0; idx < segments.length; idx++) {
     const seg = segments[idx];
-    if (!seg || seg.userOverridden || seg.userCustomSpeed) continue;
+    if (!seg || seg.userOverridden || seg.userCustomSpeed || seg.manualTextOverridden || seg.translationSource === 'manual') continue;
     if (seg.ttsStatus === 'empty_text' || seg.ttsStatus === 'error' || seg.ttsStatus === 'failed') continue;
 
     const currentKhmer = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
@@ -129,11 +129,12 @@ async function autoShortenOverflowingSegments({
   }));
 
   const shortenPrompt = `អ្នកគឺជាអ្នកកែសម្រួល Script Dubbing កុនភាគខ្មែរអាជីព។ ឃ្លាខាងក្រោមមានសំឡេងអានខ្មែរវែងហួសប្រវែង slot វីដេអូ (overflow) ធ្វើឱ្យសំឡេងជាន់ឃ្លាបន្ទាប់។
-សូមសង្ខេបឃ្លាខ្មែរនីមួយៗឱ្យ «ខ្លីជាងមុន ៣០%–៥០%» ដោយគោរព "maxKhmerChars" យ៉ាងតឹងរ៉ឹង ប៉ុន្តែរក្សាអត្ថន័យស្នូល អារម្មណ៍ និងភាសានិយាយធម្មជាតិដដែល!
+សូមសម្រួលឃ្លាខ្មែរឱ្យខ្លីតែបើអាចរក្សាអត្ថន័យពេញលេញនៃអត្ថបទចិនដើមបាន។ បើមិនអាចកាត់បន្ថយដោយមិនបាត់ន័យ សូមផ្តល់ currentKhmer ដដែល។
+${KHMER_SEMANTIC_FIDELITY_RULES}
 
 ច្បាប់តឹងរ៉ឹង៖
 - ហាមមានតួអក្សរចិន (汉字) ឬតួអក្សរថៃ នៅក្នុង "khmerText" ដាច់ខាត (100% Khmer Script Only)!
-- ត្រូវខ្លីជាង "currentKhmer" ជានិច្ច (ឧ. slot 0.6s "再快一点" ➜ "លឿនឡើង!", slot 1.2s "再晚就没座位了" ➜ "យឺតអស់កន្លែងហើយ!")។
+- កុំបង្ខំកាត់បន្ថយប្រវែង។ ប្រសិនបើការកាត់បន្ថយបាត់ន័យ សូមរក្សា currentKhmer ដដែល។
 - រក្សា index និង segmentId ដូច Input ទាំងអស់។
 - EXPRESSIVE SOUNDS PROTECTION (AUTO-COMPACT): ហាមលុបចោល ឬកាត់បន្ថយសំឡេងអារម្មណ៍មានន័យ ការសើច ការយំ ការក្អក ការដកដង្ហើមធំ ការស្ទាក់ស្ទើរ ឬពាក្យឧទានខ្លីៗ (ដូចជា ហាហាហាហា!, ហេហេហេ..., អា៎! អា៎!, ខក់! ខក់!, អ៊ឹម..., ហ៊ឹស!, ហ៊ឺ...) ហើយហាមប្តូរសំឡេងទាំងនោះទៅជាពាក្យពណ៌នា "សើច", "យំ", "ក្អក", ឬ "ស្រែក" ជាដាច់ខាត!
 
@@ -198,7 +199,7 @@ Return JSON ONLY matching this schema:
     if (signal?.aborted) break;
     const segId = c.seg.segmentId || c.seg.id || (c.idx + 1);
     const rewritten = byKey.get(`idx:${c.idx + 1}`) || byKey.get(`sid:${segId}`);
-    if (!rewritten) continue;
+    if (!rewritten || isPlaceholderTranslationText(rewritten, c.seg.originalChineseText || c.seg.chineseText || c.seg.originalText)) continue;
     if (!c.hasHanzi && rewritten.length >= c.currentKhmer.length) continue;
 
     const priorAudioPath = updated[c.idx]?.audioPath || null;
