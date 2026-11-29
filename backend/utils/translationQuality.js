@@ -343,7 +343,18 @@ const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY FIRST (mandatory; overr
 - maxKhmerWords, maxKhmerChars, durationSec and lip-sync pacing are SOFT TARGETS, never hard limits. If a faithful translation cannot fit, return the complete natural translation even when longer. Never omit meaning to fit TTS.
 - Before returning each cue, compare the Khmer against its own original source and restore any missing meaning. Keep cue identifiers and boundaries unchanged.`;
 
+// Conservative review signal only: an extreme source/target length imbalance is
+// not proof of semantic loss. Never reject or truncate a translation on this alone.
+function isSuspiciouslyShortKhmerTranslation(source = '', khmer = '') {
+  const cn = String(source || '');
+  if (isExpressiveVocalizationSource(cn)) return false;
+  const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
+  const khmerLetterCount = (String(khmer || '').match(/[\u1780-\u17B3]/g) || []).length;
+  return hanziCount >= 12 && khmerLetterCount > 0 && khmerLetterCount <= 5;
+}
+
 module.exports = {
+  isSuspiciouslyShortKhmerTranslation,
   KHMER_TRANSLATION_POLICY_VERSION,
   KHMER_SEMANTIC_FIDELITY_RULES,
   EXPLICIT_FILLER_KHMERS,
