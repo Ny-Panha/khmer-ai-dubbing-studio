@@ -4,6 +4,13 @@
 - **Active Branch**: `chore/full-project-cleanup`
 
 ## Summary
+- **Speaker Identification — Generalization & Accuracy Audit (`2026-11-29`)**:
+  - **EP7 Accounting Correction**: Fixed `validate_unseen_ep3_ep7.js` so `unres` is tracked separately from `wrong` (`19` correct + `10` wrong + `1` unresolved = `30`, instead of double-counting `unres` inside `wrong: 11`).
+  - **EP7 Root-Cause Investigation**: On the 11 mismatched cues in Run 1 (`19/30`), `1` was unresolved (`id 12`), `4` (`id 4, 5, 27, 28`) had `bgmSuspected: true`, and `5` (`id 17, 18, 19, 29, 30`) actually matched both `studioG` and clean acoustic F0 (`220Hz` female for `id 17`; `96–126Hz` male for `id 18, 19, 29, 30`) — those 5 were single-pass raw-audio GT mislabels. Run 2 (`ep_3`: `28/30 = 93.33%, wrong=2, unres=0`; `ep_7`: `10/10` on labeled batch 1, `20` skipped due to GT 429).
+  - **Error Taxonomy (`v3`, 72 errors / 593 evaluable)**: `bgm_overlap=26`, `speaker_identity_other=12`, `acoustic_clean_mismatch=11`, `narrator_routing=8`, `short_or_frag=8`, `malformed_fallback=7`.
+  - **Reproducibility (`v2` vs `v3`)**: `totalFlips=45` (`v2OnlyOk=23`, `v3OnlyOk=22`, `netDiff=-1`), confirming `522/593 (88.03%)` vs `521/593 (87.86%)` is run-to-run LLM variability, not a code regression.
+  - **Visual Resolution Audit (`cue_visual_probe.py` `288x162` vs `360p` vs `720p`)**: Tested identical 8 problematic `ep_14` cues: `162p_tile_current` (`288x162`, 53 KB, `5/8`), `360p_tile` (`640x360`, 173 KB, `4/8`), `720p_tile` (`1280x720`, 478 KB, `5/8`). Zero accuracy gain at `720p` with 9x payload size — preserved `288x162` production default.
+  - **Tests**: `75/75` speaker unit & regression tests passing (`2093ms`).
 - **Speaker Identification Benchmark & EP14 Regression Repair (`2026-11-29`)**:
   - Baseline `4ff298b`: `522/593 (88.03%)`, with `ep_14` at `129/150 (86.00%, unres=8)`.
   - Root-cause analysis on `ep_14`: `id 63..70` (`8` unresolved cues) were caused by `batch_7` & `batch_7_retry` both failing JSON parse when retrying all 10 cues at once (`isStrongCleanTimbreMismatch` and `recheckGroups` cap did not cause the `ep_14` `multimodal_verified` errors, all of which had `conf >= 0.85`).
