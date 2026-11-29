@@ -12,6 +12,8 @@ const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
   stripPunctuationForSpeech,
   EXPRESSIVE_KHMER_DUBBING_RULES,
+  KHMER_SEMANTIC_FIDELITY_RULES,
+  KHMER_TRANSLATION_POLICY_VERSION,
 } = require('../../../utils/translationQuality');
 const {
   normalizeGenre,
@@ -228,7 +230,7 @@ async function generateModeSpecificScript({
     if (effectiveEpisodeId) {
       try {
         const ckptDir = path.join(__dirname, '..', '..', '..', 'uploads', 'cache', 'translation_checkpoints');
-        const sigRaw = dialogueList.map((s, idx) => getCueIdentityKey(s, idx)).join('\n') + `|${normMode}|${glossaryHash}`;
+        const sigRaw = dialogueList.map((s, idx) => getCueIdentityKey(s, idx)).join('\n') + `|${normMode}|${glossaryHash}|${KHMER_TRANSLATION_POLICY_VERSION}|${translationStyle}`;
         const sigHash = crypto.createHash('md5').update(sigRaw).digest('hex').slice(0, 12);
         const safeSeries = (effectiveSeriesId || 'standalone').replace(/[^a-zA-Z0-9_-]/g, '_');
         const safeEp = effectiveEpisodeId.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -237,13 +239,13 @@ async function generateModeSpecificScript({
           fs.unlinkSync(episodeCheckpointPath);
         } else if (!isForce && useTranslationCache && fs.existsSync(episodeCheckpointPath)) {
           const epCkpt = JSON.parse(fs.readFileSync(episodeCheckpointPath, 'utf8'));
-          if (epCkpt && epCkpt.entries && typeof epCkpt.entries === 'object') {
+          if (epCkpt && epCkpt.policyVersion === KHMER_TRANSLATION_POLICY_VERSION && epCkpt.entries && typeof epCkpt.entries === 'object') {
             let epResumedCount = 0;
             dialogueList.forEach((s, idx) => {
               if (hasManualTextOverride(s)) return;
               if (s.khmerTranslatedText && !isPlaceholderTranslationText(s.khmerTranslatedText)) return;
               const entry = epCkpt.entries[getCueIdentityKey(s, idx)];
-              if (entry && entry.khmerText && !isPlaceholderTranslationText(entry.khmerText)) {
+              if (entry && entry.khmerText && !isPlaceholderTranslationText(entry.khmerText, s.originalChineseText || s.chineseText || s.originalText)) {
                 s.khmerTranslatedText = entry.khmerText;
                 s.khmerText = entry.khmerText;
                 s.khmer = entry.khmerText;
@@ -272,7 +274,7 @@ async function generateModeSpecificScript({
         const entries = {};
         dialogueList.forEach((s, idx) => {
           const kh = String(s?.khmerTranslatedText || '').trim();
-          if (kh && !isPlaceholderTranslationText(kh) && s?.translationStatus !== 'review_needed') {
+          if (!hasManualTextOverride(s) && kh && !isPlaceholderTranslationText(kh, s.originalChineseText || s.chineseText || s.originalText) && s?.translationStatus !== 'review_needed') {
             entries[getCueIdentityKey(s, idx)] = {
               khmerText: kh,
               speaker: s.speaker || 'តួអង្គ',
@@ -280,7 +282,7 @@ async function generateModeSpecificScript({
             };
           }
         });
-        fs.writeFileSync(episodeCheckpointPath, JSON.stringify({ updatedAt: Date.now(), count: Object.keys(entries).length, entries }, null, 2), 'utf8');
+        fs.writeFileSync(episodeCheckpointPath, JSON.stringify({ policyVersion: KHMER_TRANSLATION_POLICY_VERSION, updatedAt: Date.now(), count: Object.keys(entries).length, entries }, null, 2), 'utf8');
       } catch (_) {}
     };
 
@@ -480,21 +482,23 @@ ${getGenrePromptGuidelines(effectiveGenre)}
 ${genreGlossarySection}
 ${customGlossaryPrompt}
 
+${KHMER_SEMANTIC_FIDELITY_RULES}
+
 2. MANDATORY DUBBING TRANSLATION STYLE: 📝 ខ្លីចំអត្ថន័យ (COMPACT & PUNCHY SUBTITLE STYLE):
-- ត្រូវបកប្រែជាភាសាខ្មែរ «ខ្លីបំផុត ចំខ្លឹមសារ ងាយយល់ ១០០%» (បែប Subtitle កុនចិន/ហុងកុង ទំនើប)។
+- ត្រូវបកប្រែជាភាសាខ្មែរនិយាយធម្មជាតិ ច្បាស់ និងពេញលេញតាមន័យដើម។ ប្រើឃ្លាខ្លីនៅពេលអាចរក្សាអត្ថន័យទាំងអស់បាន។
 - ហាមដាច់ខាតកុំបកប្រែវែងអន្លាយ ឬបន្ថែមពាក្យអូសបន្លាយឥតប្រយោជន៍! ឧទាហរណ៍ជាក់ស្ដែង៖
   * "每种50分" ➜ ត្រូវបក "មួយប្រភេទ ៥០ពិន្ទុ" (ហាមបកវែង "ប្រភេទនីមួយៗបាន ៥០ពិន្ទុ")
   * "给本座三" ➜ ត្រូវបក "យកមកឱ្យយើងទាំង ៣"
   * "全是合体大佬" ➜ ត្រូវបក "សុទ្ធតែកំពូលអ្នកក្បាច់គុន!"
   * "完了这次真的完了" ➜ ត្រូវបក "ចប់ហើយ លើកនេះចប់មែនទែនហើយ"
-- គោរពកំហិតពាក្យ និងចំនួនតួអក្សរខ្លីបំផុតតាម "maxKhmerWords" និង "maxKhmerChars" ដើម្បីឱ្យសំឡេង TTS ខ្មែរនិយាយទាន់មាត់តួអង្គ (Lip-sync) និងមិនហៀរជាន់ឃ្លាបន្ទាប់! (ដោយសារភាសាខ្មែរអត់ដកឃ្លា សម្រាប់ឃ្លាខ្លី <=1.5s ត្រូវគោរព "maxKhmerChars" ជាដាច់ខាត ឧ. 0.6s "再快一点" ➜ "លឿនឡើង!", 1.2s "再晚就没座位了" ➜ "យឺតអស់កន្លែងហើយ!")
+- maxKhmerWords និង maxKhmerChars ជាគោលដៅសម្រាប់ TTS ប៉ុណ្ណោះ។ បើមិនអាចបកប្រែឱ្យពេញន័យក្នុងរយៈពេលនោះ ត្រូវរក្សាអត្ថន័យពេញលេញ ទោះបីលើសគោលដៅក៏ដោយ។
 
 3. GENRE-SPECIFIC KHMER VOCABULARY & LIP-SYNC PACING RULE (<= 5.5 syllables/sec):
 - រឿងបុរាណ / រាជវាំង / គុណនិយម (ancient)៖ ប្រើរាជស័ព្ទ និងពាក្យគុណនិយមខ្មែរពិតប្រាកដ (ព្រះអង្គ, ព្រះនាង, ទូលបង្គំ, ខ្ញុំម្ចាស់, ម្ចាស់បង, សិស្សប្អូន, គ្រូពេទ្យទេព, បក្ស, ថាមពលធាតុ)។
 - រឿងសម័យទំនើប / អគ្គនាយក (ceo / modern)៖ ប្រើភាសាសន្ទនាទំនើបច្បាស់ៗ (លោកប្រធាន, អ្នកនាង, លេខា, អគ្គនាយក, បង, អូន, ខ្ញុំ)។ ហាមយកពាក្យគុណនិយមទៅប្រើក្នុងរឿងសម័យទំនើប!
 - រឿង Action / ប្រយុទ្ធ (action)៖ ប្រើឃ្លាបញ្ជាខ្លីៗ មុតមាំ (បញ្ឈប់ភ្លាម!, ថយក្រោយ!, ហ៊ានណាស់!)។
 - រឿងកំប្លែង (comedy)៖ ប្រើពាក្យសន្ទនារស់រវើក (ណ៎ា, ហ្នឹងណា, ងាប់ហើយ, ម៉េចចឹង)។
-- Strict Lip-Sync Pacing (<= 5.5 syllables/sec, ~4.5 to 5.5 Khmer words/sec max): កំហិតពាក្យខ្មែរឱ្យត្រូវតាម "maxKhmerWords" ដើម្បីឱ្យសំឡេង TTS ខ្មែរត្រូវមាត់តួអង្គក្នុងរយៈពេល (endTime - startTime) ដោយមិនបាច់បង្ខំល្បឿន atempo > 1.35x។
+- Advisory Lip-Sync Pacing (<= 5.5 syllables/sec when feasible): aim to fit the available duration without sacrificing source meaning. Timing is secondary to fidelity.
 
 3. ប្រភពអត្ថបទចិន និងបរិបទសំឡេង (SOURCE CHINESE VS AUDIO CONTEXT):
 - "sourceChineseToTranslate" គឺជាអត្ថបទចិនគោលដៅតែមួយគត់ដែលត្រូវបកប្រែសម្រាប់ Segment នេះ (THE SOLE TRANSLATION TARGET)។
@@ -505,9 +509,9 @@ ${customGlossaryPrompt}
 - រក្សាឈ្មោះតួអង្គ ទីកន្លែង ឋានៈ និងពាក្យពិសេសឱ្យស៊ីសង្វាក់គ្នាក្នុងភាគទាំងអស់នៃ Series ដដែល។
 - កុំយកវចនានុក្រមរបស់ Series មួយទៅប្រើលើ Series ផ្សេងដោយស្វ័យប្រវត្តិ។
 
-5. បកប្រែសម្រាប់សំឡេង DUBBING & កំហិតពាក្យតាម DURATIONS (STRICT WORD BUDGET FOR TTS):
+5. បកប្រែសម្រាប់សំឡេង DUBBING & កំហិតពាក្យតាម DURATIONS (ADVISORY WORD BUDGET FOR TTS):
 - ប្រើភាសាខ្មែរដែលមនុស្សនិយាយពិតៗ។ បកប្រែឱ្យខ្លី ចំខ្លឹមសារ រក្សាអត្ថន័យ អារម្មណ៍ និងទំនាក់ទំនងរបស់តួអង្គ។
-- កំហិតពាក្យខ្មែរយ៉ាងតឹងរ៉ឹងតាម "maxKhmerWords": ត្រូវបកប្រែឱ្យខ្លី ចំខ្លឹមសារ មិនលើសពីចំនួន "maxKhmerWords" ដែលបានកំណត់ឡើយ ដើម្បីការពារកុំឱ្យសំឡេង TTS អូសបន្លាយជាន់លើតួអង្គបន្ទាប់ — ប៉ុន្តែបើជិតលើសកំហិត ត្រូវកាត់ពាក្យអូសបន្លាយផ្សេងទៀតជំនួសវិញ ហាមដាច់ខាតកាត់ពាក្យកម្រិត (一点/有点/很/更) ឬប្រធានសំខាន់ចោល (មើលច្បាប់ទី 9 ខាងក្រោម)!
+- ប្រើ maxKhmerWords ជាគោលដៅ មិនមែនជាកំហិតដាច់ខាត។ ហាមលុបព័ត៌មានសំខាន់ដើម្បីឱ្យសំឡេងខ្លី។
 - ប្រសិនបើឃ្លាចិនដើមជាឃ្លាមិនទាន់ចប់ន័យ (Incomplete Clause, ឧ. បញ្ចប់ដោយសញ្ញាក្បៀស ，) ត្រូវបកប្រែត្រឹមឃ្លានោះ (Incomplete Clause) ដោយរក្សាភាពស៊ីសង្វាក់ជាមួយឃ្លាបន្ទាប់ ហាមខ្ចីន័យ ឬប្រយោគពីឃ្លាបន្ទាប់មកបញ្ចប់ប្រយោគដោយខ្លួនឯងជាដាច់ខាត!
 
 6. អ្វីដែលត្រូវជៀសវាង (STRICT AVOIDANCE RULES):
@@ -655,7 +659,7 @@ Return JSON ONLY matching this schema:
               for (let sIdx = 0; sIdx < batchSlice.length; sIdx++) {
                 const segIdx = b + sIdx;
                 const seg = dialogueList[segIdx];
-                if (seg && seg.khmerTranslatedText && !isPlaceholderTranslationText(seg.khmerTranslatedText)) {
+                if (seg && !hasManualTextOverride(seg) && seg.translationStatus !== 'review_needed' && seg.khmerTranslatedText && !isPlaceholderTranslationText(seg.khmerTranslatedText)) {
                   const targetChinese = String(seg.originalChineseText || seg.chineseText || seg.originalText || '').trim();
                   const prevSeg = segIdx > 0 ? dialogueList[segIdx - 1] : null;
                   const prevContext = prevSeg ? (prevSeg.originalChineseText || prevSeg.chineseText || prevSeg.originalText || '') : '';
@@ -877,6 +881,8 @@ Return JSON ONLY matching this schema:
 - រក្សាពាក្យកម្រិត (一点/有点 ➜ បន្តិច/ល្មមៗ, 很/非常 ➜ ខ្លាំង/ណាស់, 更 ➜ កាន់តែ) ហាមកាត់ចោលដើម្បីឱ្យចុះ maxKhmerWords; បញ្ជាក់ប្រធាន (គេ/បក្ស/គាត់/ខ្ញុំ/ឯង) ឱ្យច្បាស់បើការកាត់ប្រធានធ្វើឱ្យវិលន័យ (ដូច 舍不得 = គេមិនដាច់ចិត្តចំណាយ/លះបង់); សំណួរបញ្ច្រាសចិន (难道/不是...吗) ប្រើសញ្ញាសំណួរខ្មែរតែមួយគត់ (ទេឬ? / មែនទេ?) ហាមដាក់ "ឬមួយ..." ជាន់ជាមួយ "...ឬក៏អ្វី?" ឬ "...ទេហ្ដេស?"!
 - ${EXPRESSIVE_KHMER_DUBBING_RULES}
 
+${KHMER_SEMANTIC_FIDELITY_RULES}
+
 RECOVER MISSING OR BROKEN KHMER DIALOGUE SEGMENTS (Retry Batch ${rBatchNum}/${rTotalBatches}):
 ${JSON.stringify(retryPayload, null, 2)}
 
@@ -993,6 +999,8 @@ Return JSON ONLY matching this schema:
 អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ នេះជាការបកប្រែឃ្លាសន្ទនារឿងភាគសម្រាប់ Dubbing — ទោះបីជាឃ្លាកំហឹង/ជេរប្រមាថក្នុងសាច់រឿង ពាក្យ OCR ខ្លីៗ (ឧ. ឈ្មោះទីតាំង/ជំនាញ/មុំមើល) ឬឃ្លាមិនទាន់ចប់ន័យ ក៏ត្រូវបកប្រែជាភាសាខ្មែរធម្មជាតិ ១០០% ហាមរំលង ឬទុកទទេជាដាច់ខាត។
 ច្បាប់គុណភាព៖ រក្សាពាក្យកម្រិត (一点/有点 ➜ បន្តិច/ល្មមៗ, 很/非常 ➜ ខ្លាំង/ណាស់, 更 ➜ កាន់តែ) ហាមកាត់ចោល; ដាក់ប្រធានច្បាស់ (គេ/បក្ស/គាត់/ខ្ញុំ/ឯង) បើបាត់ប្រធានធ្វើឱ្យវិលន័យ (ដូច 舍不得 = គេមិនដាច់ចិត្តចំណាយ/លះបង់); សំណួរបញ្ច្រាសចិន (难道/不是...吗) ប្រើពាក្យសួរខ្មែរតែមួយគត់ (ទេឬ? / មែនទេ?) ហាមដាក់ "ឬមួយ..." ជាន់ជាមួយ "...ឬក៏អ្វី?" / "...ទេហ្ដេស?"!
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
+
+${KHMER_SEMANTIC_FIDELITY_RULES}
 
 RECOVER SINGLE MISSING KHMER LINE (#${payloadItem.index}):
 - sourceChineseToTranslate: ${JSON.stringify(payloadItem.sourceChineseToTranslate)}
