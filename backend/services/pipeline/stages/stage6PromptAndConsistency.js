@@ -7,6 +7,7 @@ const { isAuthOrInvalidKeyError, isQuotaOrRateLimitError } = require('../../gemi
 const { DUBBING_CASCADE_MODELS } = require('../../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
+  KHMER_TRANSLATION_POLICY_VERSION,
   stripPunctuationForSpeech,
   isExplicitFillerKhmer,
   containsChineseHanzi,
@@ -35,7 +36,7 @@ function getTranslationCacheKey(chineseSource, {
   speaker = '',
   voiceGender = '',
   prevContext = '',
-  schemaVersion = 'v3_ctx',
+  schemaVersion = KHMER_TRANSLATION_POLICY_VERSION,
 } = {}) {
   const norm = String(chineseSource || '')
     .trim()
@@ -63,7 +64,7 @@ function getCachedTranslation(chineseSource, options = {}) {
   if (!fs.existsSync(cachePath)) return null;
   try {
     const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-    const expectedSchema = options.schemaVersion || 'v3_ctx';
+    const expectedSchema = options.schemaVersion || KHMER_TRANSLATION_POLICY_VERSION;
     if (
       data &&
       data.schemaVersion === expectedSchema &&
@@ -84,9 +85,9 @@ function setCachedTranslation(chineseSource, {
   glossaryHash = '',
   mode = 'dialogue',
   prevContext = '',
-  schemaVersion = 'v3_ctx',
+  schemaVersion = KHMER_TRANSLATION_POLICY_VERSION,
 } = {}) {
-  if (!chineseSource || !khmerText || isPlaceholderTranslationText(khmerText)) return;
+  if (!chineseSource || !khmerText || isPlaceholderTranslationText(khmerText, chineseSource)) return;
   const key = getTranslationCacheKey(chineseSource, {
     seriesId,
     glossaryHash,
@@ -1632,7 +1633,7 @@ function extractSingleLineRescueCandidate(parsed, expectedItem) {
 /**
  * Stage 6: Generate Mode Specific Script
  * Mode A: Line-by-line faithful Chinese-to-Khmer spoken drama dubbing with character assignment,
- * strict duration/syllable word budget, isolated series glossary, auto genre awareness, and full context window.
+ * advisory duration/syllable word budget, isolated series glossary, auto genre awareness, and full context window.
  * Mode B: Theatrical cinematic recap narration based on global context.
  * 
  * @param {object} params
@@ -1653,32 +1654,9 @@ function extractSingleLineRescueCandidate(parsed, expectedItem) {
 
 function condenseKhmerDialogue(khmerText = '', targetWordLimit = 0) {
   if (!khmerText || typeof khmerText !== 'string') return khmerText;
-  const initialClean = cleanKhmerSpokenText(khmerText);
-  let text = initialClean;
-
-  // Remove superfluous filler phrases in spoken drama to tighten duration:
-  const fillers = [
-    /គឺថា\s*/g,
-    /នោះគឺ\s*/g,
-    /ទាល់តែសោះ/g,
-    /យ៉ាងណាមិញ\s*/g,
-    /ជាការពិតណាស់\s*/g,
-    /ឯងដឹងទេថា\s*/g,
-    /កុំបារម្ភអី\s*/g,
-    /ដូច្នេះហើយ\s*/g,
-    /ពិតជាខ្លាំងណាស់/g,
-  ];
-  for (const f of fillers) {
-    text = text.replace(f, '');
-  }
-
-  // Compress repetitive spaces
-  text = text.replace(/\s+/g, ' ').trim();
-  // Never strip a valid short phrase (e.g. "កុំបារម្ភអី!") down to bare punctuation ("!") or empty string
-  if (!stripPunctuationForSpeech(text) && stripPunctuationForSpeech(initialClean)) {
-    return initialClean;
-  }
-  return text;
+  // Keep the compatibility API, but never delete lexical content to meet a timing budget.
+  // Phrases such as "កុំបារម្ភអី" and "ទាល់តែសោះ" can carry essential meaning.
+  return cleanKhmerSpokenText(khmerText);
 }
 
 module.exports = {
