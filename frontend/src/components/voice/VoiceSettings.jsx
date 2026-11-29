@@ -575,9 +575,9 @@ export default function VoiceSettings({
 
   const voiceUrl = previewAudioUrl;
   const customBgmCandidate = (settings?.enableCustomBgm && settings?.customBgmUrl) ? settings.customBgmUrl : null;
-  const desiredCleanPreset = (settings?.fightSfxOnly && !settings?.youtubeSafeAudio)
-    ? 'fight_sfx'
-    : (activeEpisode?.separationPreset && activeEpisode.separationPreset !== 'fight_sfx' ? activeEpisode.separationPreset : 'turbo');
+  const desiredCleanPreset = (!settings?.youtubeSafeAudio && activeEpisode?.separationPreset)
+    ? activeEpisode.separationPreset
+    : 'turbo';
   const resolvedCleanBgm = resolveEpisodeBgmForPreset(activeEpisode, desiredCleanPreset);
   const cleanBgmCandidate = resolvedCleanBgm?.bgmAudioUrl || null;
   const bgUrl = customBgmCandidate || cleanBgmCandidate || (selectedVideo ? selectedVideo.videoUrl : null);

@@ -417,10 +417,9 @@ router.post("/render-video", async (req, res) => {
       ? (getSeriesMetadata(cleanSeries)?.episodes || []).find((e) => sanitizeEpisodeId(e.id) === cleanEpisode || String(e.id) === String(rawEpisodeId))
       : null;
     const explicitSepPreset = req.body?.separationPreset;
-    const epFallbackPreset = epMetaForBgm?.separationPreset === "fight_sfx" ? "turbo" : (epMetaForBgm?.separationPreset || "turbo");
     const effectiveSeparationPreset = explicitSepPreset
       ? String(explicitSepPreset)
-      : (effectiveFightSfxOnly ? "fight_sfx" : epFallbackPreset);
+      : (effectiveFightSfxOnly ? "fight_sfx" : (epMetaForBgm?.separationPreset || "turbo"));
     const artifactEntry = epMetaForBgm?.separationArtifacts?.[effectiveSeparationPreset] || null;
     const rawEpBgmRef = artifactEntry?.cleanBgmPath || artifactEntry?.bgmAudioUrl || epMetaForBgm?.cleanBgmPath || epMetaForBgm?.bgmAudioUrl || null;
     const resolvedEpBgmPath = rawEpBgmRef ? resolveMediaFile(rawEpBgmRef) : null;

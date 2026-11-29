@@ -634,11 +634,9 @@ export default function App() {
       'videoZoom', 'videoPanX', 'videoPanY', 'verticalBg',
     ].map(key => [key, readNormalizedSettingVal(combined, key)]));
   }, [voiceSettings, globalLogoSettings]);
-  const desiredStudioPreset = (voiceSettings?.fightSfxOnly && !voiceSettings?.youtubeSafeAudio)
-    ? 'fight_sfx'
-    : (series.activeEpisode?.separationPreset && series.activeEpisode.separationPreset !== 'fight_sfx'
-      ? series.activeEpisode.separationPreset
-      : 'turbo');
+  const desiredStudioPreset = (!voiceSettings?.youtubeSafeAudio && series.activeEpisode?.separationPreset)
+    ? series.activeEpisode.separationPreset
+    : 'turbo';
   const resolvedStudioBgm = resolveEpisodeBgmForPreset(series.activeEpisode, desiredStudioPreset);
   const proxy = useProxyPreview({
     seriesId: series.seriesId, episodeId: series.episodeId, videoUrl: media.selectedVideo?.videoUrl,
