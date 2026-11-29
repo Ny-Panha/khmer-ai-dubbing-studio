@@ -1,5 +1,6 @@
 const {
   stripPunctuationForSpeech,
+  isSuspiciouslyShortKhmerTranslation,
   isExplicitFillerKhmer,
   containsChineseHanzi,
   containsForeignScriptLeak,
@@ -30,6 +31,7 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
   let translatedCount = 0;
   let missingTranslationCount = 0;
 
+  const semanticReviewCueIds = [];
   const missingCueIds = [];
   const invalidTimingCueIds = [];
   const seenCueIds = new Set();
@@ -134,6 +136,17 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
       }
     }
 
+    // Advisory only: length cannot prove semantic accuracy. Preserve the text and
+    // cue mapping, but expose extreme compression for review rather than silently
+    // treating it as verified meaning. Never alter user-authored translations.
+    if (!seg.manualTextOverridden && seg.translationSource !== 'manual' && !seg.userOverridden &&
+        isSuspiciouslyShortKhmerTranslation(origChinese, khmerText)) {
+      semanticReviewCueIds.push(seg.sourceCueId || seg.segmentId || idx + 1);
+      seg.reviewNeeded = true;
+      const warning = 'POTENTIAL_SEMANTIC_LOSS: អត្ថបទខ្មែរខ្លីខ្លាំងធៀបនឹងអត្ថបទចិនដើម សូមពិនិត្យអត្ថន័យ';
+      seg.validationWarnings = [...new Set([...(seg.validationWarnings || []), warning])];
+    }
+
     // Validate start/end timing invariant
     const hasValidTiming =
       typeof seg.startSec === 'number' &&
@@ -229,6 +242,8 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
       translationCompletenessPct,
       oneToOneMappingValid,
       reviewNeededCount,
+      semanticReviewCueIds,
+      semanticReviewCount: semanticReviewCueIds.length,
       mode,
     },
   };
