@@ -1,0 +1,115 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { spawnSync } = require('child_process');
+const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
+
+const audioSeparationService = require('../services/audioSeparationService');
+
+test('Demucs Re-run & Preset Isolation: progress isolation, batch force=true, and wiring checks', async (t) => {
+  await t.test('1. getSeparationProgress rejects mismatched separationPreset and jobId', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd_sep_iso_'));
+    const wavPath = path.join(tmpDir, 'ep_iso_test.wav');
+    spawnSync(ffmpegPath, [
+      '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=3',
+      '-ac', '2', '-ar', '44100', wavPath,
+    ], { stdio: 'ignore', windowsHide: true });
+
+    try {
+      const res1 = await audioSeparationService.separateAudio({
+        audioPath: wavPath,
+        seriesId: 'series_iso',
+        episodeId: 'ep_1',
+        separationPreset: 'ffmpeg_fast',
+        jobId: 'job_fast_1',
+        force: true,
+      });
+      assert.equal(res1.status, 'success');
+      assert.equal(res1.separationPreset, 'ffmpeg_fast');
+
+      const matchProg = audioSeparationService.getSeparationProgress(wavPath, {
+        seriesId: 'series_iso',
+        episodeId: 'ep_1',
+        separationPreset: 'ffmpeg_fast',
+        jobId: 'job_fast_1',
+      });
+      assert.ok(matchProg, 'Matching preset & jobId should return progress');
+      assert.equal(matchProg.status, 'completed');
+
+      const wrongPresetProg = audioSeparationService.getSeparationProgress(wavPath, {
+        seriesId: 'series_iso',
+        episodeId: 'ep_1',
+        separationPreset: 'fight_sfx',
+      });
+      assert.equal(wrongPresetProg, null, 'Mismatched separationPreset must NOT return stale completed progress');
+
+      const wrongJobProg = audioSeparationService.getSeparationProgress(wavPath, {
+        seriesId: 'series_iso',
+        episodeId: 'ep_1',
+        separationPreset: 'ffmpeg_fast',
+        jobId: 'job_other_999',
+      });
+      assert.equal(wrongJobProg, null, 'Mismatched jobId must NOT return stale completed progress');
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+    }
+  });
+
+  await t.test('2. Batch Re-run with force=true processes multiple completed episodes without skipping', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd_batch_rerun_'));
+    const epPaths = ['ep_1', 'ep_2'].map((id) => {
+      const p = path.join(tmpDir, `${id}.wav`);
+      spawnSync(ffmpegPath, [
+        '-y', '-f', 'lavfi', '-i', 'sine=frequency=330:duration=2.5',
+        '-ac', '2', '-ar', '44100', p,
+      ], { stdio: 'ignore', windowsHide: true });
+      return { id, p };
+    });
+
+    try {
+      // Initial run (creates cache)
+      for (const ep of epPaths) {
+        const r = await audioSeparationService.separateAudio({
+          audioPath: ep.p,
+          seriesId: 'series_batch_rerun',
+          episodeId: ep.id,
+          separationPreset: 'ffmpeg_fast',
+          force: false,
+        });
+        assert.equal(r.status, 'success');
+      }
+      // Re-run with force=true must NOT return isCached: true
+      for (const ep of epPaths) {
+        const r = await audioSeparationService.separateAudio({
+          audioPath: ep.p,
+          seriesId: 'series_batch_rerun',
+          episodeId: ep.id,
+          separationPreset: 'ffmpeg_fast',
+          force: true,
+        });
+        assert.equal(r.status, 'success');
+        assert.equal(r.isCached, false, `${ep.id} with force=true must re-run instead of returning cache`);
+      }
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+    }
+  });
+
+  await t.test('3. Frontend & Backend wiring preserves preset isolation, Re-run all selected, and metadata refresh', () => {
+    const focusBar = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/BatchStageFocusBar.jsx'), 'utf8');
+    const runner = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/singleEpisodeRunners.js'), 'utf8');
+    const audioApi = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/services/api/audioApi.js'), 'utf8');
+    const videoRoutes = fs.readFileSync(path.resolve(__dirname, '../routes/videoRoutes.js'), 'utf8');
+    const batchExport = fs.readFileSync(path.resolve(__dirname, '../services/batchExportService.js'), 'utf8');
+
+    assert.match(focusBar, /data-testid="top-btn-reclean-bgm"[\s\S]*?runSequentialStep\('clean_bgm', effectiveTargetEpisodes, \{ \.\.\.effectiveSetupOptions, force: true \}\)/);
+    assert.match(runner, /getSeparationProgressApi\(videoRef,[\s\S]*?separationPreset,[\s\S]*?jobId: sepJobId/);
+    assert.match(runner, /getSeparationStatusApi\(videoRef,[\s\S]*?separationPreset/);
+    assert.match(runner, /await refreshSeries\(\)/);
+    assert.match(audioApi, /if \(separationPreset\) params\.set\('separationPreset', separationPreset\)/);
+    assert.match(videoRoutes, /epBgmMatchesPreset/);
+    assert.match(batchExport, /presetMatchesBatch/);
+  });
+});

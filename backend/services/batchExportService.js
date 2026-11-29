@@ -781,7 +781,10 @@ async function runBatchExportWorker({
         } catch (_) { }
       }
 
-      const hasPreSeparatedBgm = Boolean(epPlan.separatedBgAudioPath && fs.existsSync(epPlan.separatedBgAudioPath));
+      const presetMatchesBatch = !fightSfxOnly
+        ? (epPlan.rawEpisode?.separationPreset !== 'fight_sfx')
+        : (epPlan.rawEpisode?.separationPreset === 'fight_sfx');
+      const hasPreSeparatedBgm = Boolean(presetMatchesBatch && epPlan.separatedBgAudioPath && fs.existsSync(epPlan.separatedBgAudioPath));
 
       try {
         renderRes = await renderDubbedVideoWithDucking({

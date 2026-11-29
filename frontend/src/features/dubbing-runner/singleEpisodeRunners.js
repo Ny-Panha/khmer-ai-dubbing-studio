@@ -556,7 +556,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
  * 3. Clean BGM (Demucs AI Vocal Separation) for a Single Episode
  */
 export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {}) {
-  const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive } = ctx;
+  const { activeSeries, seriesId: originSeriesId, refreshSeries, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const norm = normalizeDubbingOptions(ep, 'clean_bgm', options, { activeSeries, seriesId: originSeriesId });
   const seriesId = norm.seriesId;
@@ -572,6 +572,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   }
 
   const separationPreset = norm.separationPreset || 'turbo';
+  const sepJobId = `sep_${ep.id}_${separationPreset}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const presetLabel = separationPreset === 'ffmpeg_fast'
     ? '⚡ FFmpeg Instant (5s)'
     : (separationPreset === 'fight_sfx'
@@ -617,8 +618,17 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
 
   const pollDemucs = async () => {
     try {
-      const prog = await getSeparationProgressApi(videoRef, { seriesId, episodeId: ep.id, signal }).catch(() => null);
+      const prog = await getSeparationProgressApi(videoRef, {
+        seriesId,
+        episodeId: ep.id,
+        separationPreset,
+        jobId: sepJobId,
+        signal,
+      }).catch(() => null);
       if (prog) {
+        const presetMatches = !prog.separationPreset || prog.separationPreset === separationPreset;
+        const jobMatches = !prog.jobId || prog.jobId === sepJobId;
+        if (!presetMatches || !jobMatches) return;
         const pct = Math.min(100, Math.max(0, Number(prog.progress || prog.percent || 0)));
         if (pct > 0) {
           updateRunnerState('clean_bgm', {
@@ -689,6 +699,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
       episodeId: ep.id,
       separationPreset,
       force: norm.force,
+      jobId: sepJobId,
       ...(options.model ? { model: options.model } : {}),
       signal,
     });
@@ -710,12 +721,18 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
 
     const tryRecoverCompletedStemFromDisk = async () => {
       if (norm.force && !hadProgress) return null;
-      const diskStatus = await getSeparationStatusApi(videoRef, { seriesId, episodeId: ep.id, signal }).catch(() => null);
+      const diskStatus = await getSeparationStatusApi(videoRef, {
+        seriesId,
+        episodeId: ep.id,
+        separationPreset,
+        signal,
+      }).catch(() => null);
       if (diskStatus?.available && diskStatus?.noVocalsUrl) {
         return {
           success: true,
           noVocalsUrl: diskStatus.noVocalsUrl,
           noVocalsPath: diskStatus.noVocalsPath,
+          separationPreset,
           recoveredFromDisk: true,
         };
       }
@@ -725,25 +742,38 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     while (!signal?.aborted) {
       await new Promise((r) => setTimeout(r, 1500));
       if (signal?.aborted) {
-        await killSeparationApi({ videoPath: videoRef, jobId: videoRef, seriesId, episodeId: ep.id }).catch(() => {});
+        await killSeparationApi({ videoPath: videoRef, jobId: sepJobId, seriesId, episodeId: ep.id }).catch(() => {});
         throw new Error('Demucs separation aborted by user');
       }
 
-      const prog = await getSeparationProgressApi(videoRef, { seriesId, episodeId: ep.id, signal }).catch(() => null);
+      const prog = await getSeparationProgressApi(videoRef, {
+        seriesId,
+        episodeId: ep.id,
+        separationPreset,
+        jobId: sepJobId,
+        signal,
+      }).catch(() => null);
       if (prog) {
         unreachableCount = 0;
+        const presetMatches = !prog.separationPreset || prog.separationPreset === separationPreset;
+        const jobMatches = !prog.jobId || prog.jobId === sepJobId;
+        if (!presetMatches || !jobMatches) continue;
         const pct = Math.min(100, Math.max(0, Number(prog.progress || prog.percent || 0)));
         if (pct > 0) hadProgress = true;
         updateRunnerState('clean_bgm', { progress: pct });
 
         const isFinished = Boolean(
-          prog.status === 'completed' ||
-          (prog.isDone && prog.noVocalsUrl) ||
-          (pct >= 100 && prog.noVocalsUrl)
+          prog.noVocalsUrl &&
+          (prog.status === 'completed' || prog.isDone || pct >= 100)
         );
 
         if (isFinished) {
-          sepRes = { success: true, noVocalsUrl: prog.noVocalsUrl, noVocalsPath: prog.noVocalsPath };
+          sepRes = {
+            success: true,
+            noVocalsUrl: prog.noVocalsUrl,
+            noVocalsPath: prog.noVocalsPath,
+            separationPreset: prog.separationPreset || separationPreset,
+          };
           break;
         }
         if (prog.status === 'error' || prog.isFailed) {
@@ -779,8 +809,17 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     }
   }
 
-  // 3. Mark 100% completed
-  console.log(`[Clean BGM 🔇] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់!`);
+  // 3. Validate output & preset before marking 100% completed, then refresh episode metadata
+  if (!sepRes?.success || !sepRes?.noVocalsUrl) {
+    throw new Error(sepRes?.error || 'Demucs separation did not produce a valid Clean BGM output');
+  }
+  if (sepRes.separationPreset && sepRes.separationPreset !== separationPreset) {
+    throw new Error(`Separation preset mismatch: expected "${separationPreset}" but got "${sepRes.separationPreset}"`);
+  }
+  if (typeof refreshSeries === 'function') {
+    await refreshSeries();
+  }
+  console.log(`[Clean BGM 🔇] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់ (${separationPreset})!`);
   setRunnerLiveStats((prev) => ({
     ...prev,
     demucs: {

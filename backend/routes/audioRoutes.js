@@ -1318,6 +1318,7 @@ router.post("/audio/separate", async (req, res) => {
       separationPreset = 'turbo',
       model,
       force = false,
+      jobId = null,
     } = req.body;
     const rawVideoRef = videoPath || videoId || videoFileName;
     const inputVideoPath = resolveMediaFile(rawVideoRef);
@@ -1367,6 +1368,7 @@ router.post("/audio/separate", async (req, res) => {
       episodeId,
       separationPreset,
       force: Boolean(force),
+      ...(jobId ? { jobId: String(jobId) } : {}),
     };
     if (model) {
       sepOptions.model = model;
@@ -1440,9 +1442,14 @@ router.post("/audio/separate", async (req, res) => {
 
 router.get("/audio/separation-progress", (req, res) => {
   try {
-    const { videoPath, videoFileName, videoId, seriesId, episodeId } = req.query;
+    const { videoPath, videoFileName, videoId, seriesId, episodeId, separationPreset, jobId } = req.query;
     const rawVideoRef = videoPath || videoId || videoFileName;
-    const progressData = audioSeparationService.getSeparationProgress(rawVideoRef, { seriesId, episodeId });
+    const progressData = audioSeparationService.getSeparationProgress(rawVideoRef, {
+      seriesId,
+      episodeId,
+      ...(separationPreset ? { separationPreset: String(separationPreset) } : {}),
+      ...(jobId ? { jobId: String(jobId) } : {}),
+    });
     const scopedView = Boolean(rawVideoRef || seriesId || episodeId);
     const activeMedia = scopedView
       ? (progressData?.mediaBase || null)

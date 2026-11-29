@@ -212,10 +212,13 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
 /**
  * Trigger AI Vocal Separation (Demucs Turbo / Studio / FFmpeg Instant Clean BGM) for a single episode or video
  */
-export async function separateAudioApi({ videoPath, seriesId = null, episodeId = null, twoStems = 'vocals', model, separationPreset = 'turbo', force = false, signal } = {}) {
+export async function separateAudioApi({ videoPath, seriesId = null, episodeId = null, twoStems = 'vocals', model, separationPreset = 'turbo', force = false, jobId = null, signal } = {}) {
   const payload = { videoPath, seriesId, episodeId, twoStems, separationPreset, force: Boolean(force) };
   if (model) {
     payload.model = model;
+  }
+  if (jobId) {
+    payload.jobId = jobId;
   }
   const res = await fetch('/api/audio/separate', {
     method: 'POST',
@@ -229,10 +232,12 @@ export async function separateAudioApi({ videoPath, seriesId = null, episodeId =
 /**
  * Poll AI Vocal Separation progress for a given videoPath
  */
-export async function getSeparationProgressApi(videoPath, { seriesId = null, episodeId = null, signal } = {}) {
+export async function getSeparationProgressApi(videoPath, { seriesId = null, episodeId = null, separationPreset = null, jobId = null, signal } = {}) {
   const params = new URLSearchParams({ videoPath: videoPath || '' });
   if (seriesId) params.set('seriesId', seriesId);
   if (episodeId) params.set('episodeId', episodeId);
+  if (separationPreset) params.set('separationPreset', separationPreset);
+  if (jobId) params.set('jobId', jobId);
   const res = await fetch(`/api/audio/separation-progress?${params.toString()}`, { signal });
   return await parseResponseJson(res, 'Failed to get separation progress');
 }
@@ -240,11 +245,11 @@ export async function getSeparationProgressApi(videoPath, { seriesId = null, epi
 /**
  * Check AI Vocal Separation final status for a given videoPath
  */
-export async function getSeparationStatusApi(videoPath, { seriesId = null, episodeId = null, signal } = {}) {
+export async function getSeparationStatusApi(videoPath, { seriesId = null, episodeId = null, separationPreset = null, signal } = {}) {
   const res = await fetch('/api/audio/separation-status', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ videoPath, seriesId, episodeId }),
+    body: JSON.stringify({ videoPath, seriesId, episodeId, ...(separationPreset ? { separationPreset } : {}) }),
     signal,
   });
   return await parseResponseJson(res, 'Failed to check separation status');

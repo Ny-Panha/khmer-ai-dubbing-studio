@@ -413,6 +413,20 @@ router.post("/render-video", async (req, res) => {
       req.body?.voiceSettings?.fightSfxOnly ||
       rawYoutubeTransform?.fightSfxOnly
     );
+    const epMetaForBgm = isEpisode
+      ? (getSeriesMetadata(cleanSeries)?.episodes || []).find((e) => sanitizeEpisodeId(e.id) === cleanEpisode || String(e.id) === String(rawEpisodeId))
+      : null;
+    const explicitSepPreset = req.body?.separationPreset;
+    const effectiveSeparationPreset = explicitSepPreset
+      ? String(explicitSepPreset)
+      : (effectiveFightSfxOnly ? "fight_sfx" : (epMetaForBgm?.separationPreset || "turbo"));
+    const rawEpBgmRef = epMetaForBgm?.cleanBgmPath || epMetaForBgm?.bgmAudioUrl || null;
+    const resolvedEpBgmPath = rawEpBgmRef ? resolveMediaFile(rawEpBgmRef) : null;
+    const epBgmMatchesPreset = Boolean(
+      resolvedEpBgmPath &&
+      fs.existsSync(resolvedEpBgmPath) &&
+      (epMetaForBgm?.separationPreset || "turbo") === effectiveSeparationPreset
+    );
 
     let renderResult;
     try {
@@ -424,7 +438,8 @@ router.post("/render-video", async (req, res) => {
         outputVideoPath,
         soundMode,
         enableDemucs: Boolean(enableDemucs),
-        separationPreset,
+        separationPreset: effectiveSeparationPreset,
+        ...(epBgmMatchesPreset ? { separatedBgAudioPath: resolvedEpBgmPath } : {}),
         fightSfxOnly: effectiveFightSfxOnly,
         bgVolume: effectiveBgVolume,
         khmerVolume: effectiveKhmerVolume,

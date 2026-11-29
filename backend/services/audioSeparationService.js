@@ -244,6 +244,17 @@ function logSeparationProgressMismatch(mismatchKey, jobScope, extra = {}) {
 function getSeparationProgress(mediaRef, scope = {}) {
   const requestedSeriesId = scope && scope.seriesId ? String(scope.seriesId) : null;
   const requestedEpisodeId = scope && scope.episodeId ? String(scope.episodeId) : null;
+  const requestedPreset = scope && scope.separationPreset ? String(scope.separationPreset) : null;
+  const requestedJobId = scope && scope.jobId ? String(scope.jobId) : null;
+  const progressMatchesRequest = (progress, cleanKey) => {
+    if (!progress) return false;
+    const jobScope = getSeparationJobScope(cleanKey);
+    const activePreset = progress.separationPreset || jobScope?.separationPreset || null;
+    const activeJobId = progress.jobId || jobScope?.jobId || null;
+    if (requestedPreset && activePreset && activePreset !== requestedPreset) return false;
+    if (requestedJobId && activeJobId && activeJobId !== requestedJobId) return false;
+    return true;
+  };
   const scopeMatches = (cleanKey) => {
     const jobScope = getSeparationJobScope(cleanKey);
     if (!jobScope) return true;
@@ -278,11 +289,13 @@ function getSeparationProgress(mediaRef, scope = {}) {
       }
       return null;
     }
-    if (!scopeMatches(cleanKey)) {
+    if (!scopeMatches(cleanKey) || !progressMatchesRequest(exact, cleanKey)) {
       logSeparationProgressMismatch(`scope:${requestedSeriesId}:${requestedEpisodeId}->${cleanKey}`, getSeparationJobScope(cleanKey), {
         requestedSeriesId,
         requestedEpisodeId,
-        reason: 'active-job-in-other-scope',
+        requestedPreset,
+        requestedJobId,
+        reason: 'active-job-in-other-scope-or-preset',
       });
       return null;
     }
@@ -1034,6 +1047,8 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
             status: 'separating',
             message: `Demucs Separation: ${pct}%`,
             model,
+            separationPreset,
+            jobId,
             logs: curLogs.slice(-60),
           });
           console.log(`[AudioSeparation] ⏳ Demucs Progress: ${pct}%`);
@@ -1051,6 +1066,8 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
         error: err.message,
         message: err.message,
         model,
+        separationPreset,
+        jobId,
       });
       scheduleUnrefTimeout(() => {
         if (activeSeparationProgress.get(cleanKey)?.status === 'error') {
@@ -1085,6 +1102,8 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
           error: errMsg,
           message: errMsg,
           model,
+          separationPreset,
+          jobId,
         });
         scheduleUnrefTimeout(() => {
           if (activeSeparationProgress.get(cleanKey)?.status === 'error') {
@@ -1209,9 +1228,22 @@ async function separateAudio(options = {}) {
     ...derivedScope,
     seriesId: options.seriesId || derivedScope.seriesId,
     episodeId: options.episodeId || derivedScope.episodeId,
+    separationPreset,
   };
   jobScope.mediaBase = derivedScope.mediaBase;
   separationJobScope.set(cleanKey, jobScope);
+  const existingProg = activeSeparationProgress.get(cleanKey);
+  if (force || (existingProg && existingProg.separationPreset && existingProg.separationPreset !== separationPreset)) {
+    activeSeparationProgress.set(cleanKey, {
+      progress: 1,
+      status: 'starting',
+      message: `Starting ${separationPreset} separation...`,
+      model,
+      separationPreset,
+      jobId,
+      logs: [],
+    });
+  }
   console.log(formatSeparationLog('▶️ separation-request', jobScope, { preset: separationPreset, force }));
 
   // 1. Instant Cache Hit Check (Strict validation: both stems must exist, be decodable & duration > 0.1s)

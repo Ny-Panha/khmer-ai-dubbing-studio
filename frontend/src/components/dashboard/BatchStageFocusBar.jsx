@@ -820,27 +820,7 @@ export default function BatchStageFocusBar({
                   <button
                     type="button"
                     data-testid="top-btn-reclean-bgm"
-                    onClick={async () => {
-                      const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'demucs'));
-                      const doneInTarget = effectiveTargetEpisodes.filter((ep) => checkEpisodeDoneForStage(ep, 'demucs'));
-
-                      if (doneInTarget.length > 0 && todoInTarget.length > 0) {
-                        const confirmed = typeof openStudioDialog === 'function'
-                          ? await openStudioDialog({
-                              variant: 'warning',
-                              badge: 'RE-DEMUCS',
-                              title: 'បំបែក Clean BGM ឡើងវិញ?',
-                              message: `មាន ${doneInTarget.length} ភាគបាន Clean BGM រួចរាល់ហើយ។ តើអ្នកចង់បំបែកឡើងវិញតែលើ ${todoInTarget.length} ភាគដែលមិនទាន់មាន BGM មែនទេ?`,
-                              confirmLabel: `បំបែកតែភាគមិនទាន់មាន (${todoInTarget.length} ភាគ)`,
-                              cancelLabel: 'បោះបង់',
-                            })
-                          : true;
-                        if (confirmed) {
-                          runSequentialStep('clean_bgm', todoInTarget, { ...effectiveSetupOptions, force: true });
-                        }
-                        return;
-                      }
-
+                    onClick={() => {
                       runSequentialStep('clean_bgm', effectiveTargetEpisodes, { ...effectiveSetupOptions, force: true });
                     }}
                     style={{
