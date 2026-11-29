@@ -8,6 +8,7 @@ const { DUBBING_CASCADE_MODELS } = require('../../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
   KHMER_TRANSLATION_POLICY_VERSION,
+  isSuspiciouslyShortKhmerTranslation,
   stripPunctuationForSpeech,
   isExplicitFillerKhmer,
   containsChineseHanzi,
@@ -69,7 +70,8 @@ function getCachedTranslation(chineseSource, options = {}) {
       data &&
       data.schemaVersion === expectedSchema &&
       data.khmerText &&
-      !isPlaceholderTranslationText(data.khmerText, chineseSource)
+      !isPlaceholderTranslationText(data.khmerText, chineseSource) &&
+      !isSuspiciouslyShortKhmerTranslation(chineseSource, data.khmerText)
     ) {
       return data;
     }
@@ -87,7 +89,7 @@ function setCachedTranslation(chineseSource, {
   prevContext = '',
   schemaVersion = KHMER_TRANSLATION_POLICY_VERSION,
 } = {}) {
-  if (!chineseSource || !khmerText || isPlaceholderTranslationText(khmerText, chineseSource)) return;
+  if (!chineseSource || !khmerText || isPlaceholderTranslationText(khmerText, chineseSource) || isSuspiciouslyShortKhmerTranslation(chineseSource, khmerText)) return;
   const key = getTranslationCacheKey(chineseSource, {
     seriesId,
     glossaryHash,
