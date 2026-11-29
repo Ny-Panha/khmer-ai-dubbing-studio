@@ -441,34 +441,6 @@ export default function BatchExportStudioModal({
                 </button>
               </div>
 
-              {/* (c) Allow Original Audio Checkbox */}
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm)',
-                  background: allowOriginalAudio ? 'rgba(56, 189, 248, 0.12)' : 'var(--bg-elevated-panel)',
-                  border: allowOriginalAudio ? '1px solid rgba(56, 189, 248, 0.4)' : '1px solid var(--border-subtle)',
-                  fontSize: 'var(--text-sm)',
-                  fontWeight: 600,
-                  color: 'var(--text-primary)',
-                  cursor: isBatchRunning ? 'not-allowed' : 'pointer',
-                  userSelect: 'none',
-                }}
-              >
-                <input
-                  type="checkbox"
-                  data-testid="export-studio-allow-original-audio"
-                  checked={Boolean(allowOriginalAudio)}
-                  disabled={isBatchRunning}
-                  onChange={(e) => onChangeAllowOriginalAudio?.(e.target.checked)}
-                  style={{ margin: 0, accentColor: '#38BDF8' }}
-                />
-                <span>ប្រើសំឡេងដើមបើគ្មានសំឡេង AI</span>
-              </label>
-
               {/* (c2) Video Edit Settings Snapshot — read-only summary for batch */}
               {(() => {
                 const vs = voiceSettings || {};
