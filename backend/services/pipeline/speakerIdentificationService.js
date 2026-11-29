@@ -1168,19 +1168,23 @@ async function identifySpeakersForCues({
           const returnedCues = await callGeminiVerification([...mediaParts, { text: promptText }], batch, `batch_${bIdx + 1}`);
           ingestReturnedCues(returnedCues, batchTargetIds);
 
-          // Strict 1:1 check: retry any omitted cues (or full batch if JSON failed) using cached audio/montage
+          // Strict 1:1 check: retry any omitted cues in chunks of 5 so large malformed JSON batches recover cleanly
           const missingItems = batch.filter((it) => !mmResults.has(it.cue.sourceCueId));
           if (missingItems.length > 0) {
-            const retryPrompt = buildVerificationPrompt({
-              batchItems: missingItems,
-              sliceStartSec,
-              contextBefore,
-              contextAfter,
-              knownCastList: Array.from(new Map(Array.from(castIndex.values()).map((c) => [c.speakerId, c])).values()),
-            });
-            const missingIds = new Set(missingItems.map((it) => it.cue.sourceCueId));
-            const retryCues = await callGeminiVerification([...mediaParts, { text: retryPrompt }], missingItems, `batch_${bIdx + 1}_retry`);
-            ingestReturnedCues(retryCues, missingIds);
+            const RETRY_CHUNK_SIZE = 5;
+            for (let s = 0; s < missingItems.length; s += RETRY_CHUNK_SIZE) {
+              const retryChunk = missingItems.slice(s, s + RETRY_CHUNK_SIZE);
+              const retryPrompt = buildVerificationPrompt({
+                batchItems: retryChunk,
+                sliceStartSec,
+                contextBefore,
+                contextAfter,
+                knownCastList: Array.from(new Map(Array.from(castIndex.values()).map((c) => [c.speakerId, c])).values()),
+              });
+              const missingIds = new Set(retryChunk.map((it) => it.cue.sourceCueId));
+              const retryCues = await callGeminiVerification([...mediaParts, { text: retryPrompt }], retryChunk, `batch_${bIdx + 1}_retry_${Math.floor(s / RETRY_CHUNK_SIZE) + 1}`);
+              ingestReturnedCues(retryCues, missingIds);
+            }
           }
         } catch (batchErr) {
           if (batchErr?.name === 'AbortError' || signal?.aborted) throw batchErr;
