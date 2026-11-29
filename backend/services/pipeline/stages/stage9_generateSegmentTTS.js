@@ -15,7 +15,7 @@ const {
   verifySegmentAudioIntegrity,
 } = require('../segmentLedger');
 const { detectSpeakerGender } = require('../../../models/speakerRegistry');
-const { containsChineseHanzi, KHMER_SEMANTIC_FIDELITY_RULES } = require('../../../utils/translationQuality');
+const { containsChineseHanzi, KHMER_SEMANTIC_FIDELITY_RULES, isSuspiciouslyShortKhmerTranslation } = require('../../../utils/translationQuality');
 const { isIntroductionCategory, NARRATOR_SPEAKER_LABEL, NARRATOR_SPEAKER_ID } = require('../../../utils/textEventClassifier');
 const { DUBBING_CASCADE_MODELS } = require('../../geminiModelCatalog');
 const {
@@ -199,7 +199,8 @@ Return JSON ONLY matching this schema:
     if (signal?.aborted) break;
     const segId = c.seg.segmentId || c.seg.id || (c.idx + 1);
     const rewritten = byKey.get(`idx:${c.idx + 1}`) || byKey.get(`sid:${segId}`);
-    if (!rewritten || isPlaceholderTranslationText(rewritten, c.seg.originalChineseText || c.seg.chineseText || c.seg.originalText)) continue;
+    const sourceChinese = c.seg.originalChineseText || c.seg.chineseText || c.seg.originalText;
+    if (!rewritten || isPlaceholderTranslationText(rewritten, sourceChinese) || isSuspiciouslyShortKhmerTranslation(sourceChinese, rewritten)) continue;
     if (!c.hasHanzi && rewritten.length >= c.currentKhmer.length) continue;
 
     const priorAudioPath = updated[c.idx]?.audioPath || null;
