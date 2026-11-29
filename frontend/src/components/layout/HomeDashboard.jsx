@@ -2,8 +2,6 @@ import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react'
 import {
   Film,
   Layers,
-  Activity,
-  Download,
   ArrowRight,
   ArrowLeft,
   Check,
@@ -35,36 +33,7 @@ import {
 } from '../dashboard/geminiRouteHelpers';
 import './HomeDashboard.css';
 
-const STUDIO_WORKSPACES = [
-  {
-    path: '/studio',
-    title: 'Studio Editor',
-    khmerSub: 'កាត់តវីដេអូ · Subtitle · Timeline',
-    icon: Film,
-    accentClass: 'ws-cyan',
-  },
-  {
-    path: '/batch',
-    title: 'Batch Studio',
-    khmerSub: 'ផលិតច្រើនភាគ · Script · Voice · BGM',
-    icon: Layers,
-    accentClass: 'ws-amber',
-  },
-  {
-    path: '/quota',
-    title: 'Keys & Quota',
-    khmerSub: 'ត្រួតពិនិត្យ API Keys Pool & RPM',
-    icon: Activity,
-    accentClass: 'ws-emerald',
-  },
-  {
-    path: '/export',
-    title: 'Export Studio',
-    khmerSub: 'Render MP4 ច្រើនភាគ & បូកជារឿងពេញ',
-    icon: Download,
-    accentClass: 'ws-sky',
-  },
-];
+const READINESS_TOOLTIP = 'គិតពីភាគដែលរួចរាល់ Step 1 (Script), Step 2 (Voice) និង Step 4 (Clean BGM)';
 
 function formatSeriesDisplayTitle(rawTitle, fallbackId = '') {
   if (!rawTitle || typeof rawTitle !== 'string') return fallbackId || 'DragonDub Drama Series';
@@ -630,22 +599,26 @@ export default function HomeDashboard({
         <section data-testid="home-dashboard-header" className="home-project-bar">
           <div className="home-project-top">
             <div className="home-project-identity">
-              <span className="home-project-tag">ACTIVE FOLDER</span>
-              <h1 className="home-project-title" title={activeSeries?.title || ''}>
+              <FolderOpen size={18} className="home-project-folder-icon" />
+              <h1 className="home-project-title" title={activeSeries?.title || seriesDisplayTitle}>
                 {seriesDisplayTitle}
               </h1>
               <span className="home-project-ep-count">{totalEps} ភាគ</span>
-              <span className={`home-project-ready-pill ${overallReadyPct === 100 && totalEps > 0 ? 'is-complete' : ''}`}>
-                {overallReadyPct}% រួចរាល់ (1·2·4)
+              <span
+                className={`home-project-ready-pill ${overallReadyPct === 100 && totalEps > 0 ? 'is-complete' : ''}`}
+                title={READINESS_TOOLTIP}
+              >
+                {overallReadyPct}% ត្រៀមរួច
               </span>
             </div>
 
-            <div className="home-project-actions">
+            <div data-testid="home-route-directory" className="home-project-actions">
               <button
                 type="button"
+                data-testid="home-route-row-batch"
                 onClick={() => handleGoToRoute('/batch')}
                 className="home-btn-secondary"
-                title="បើក Batch Studio (/batch)"
+                title="បើក Batch Studio"
               >
                 <Layers size={14} />
                 <span>Batch Studio</span>
@@ -655,7 +628,7 @@ export default function HomeDashboard({
                 data-testid="btn-home-open-studio"
                 onClick={() => handleGoToRoute('/studio')}
                 className="home-btn-primary"
-                title="ចូលផ្ទាំងកាត់ត (Open Studio — /studio)"
+                title="បើកផ្ទាំងកាត់ត Studio"
               >
                 <Film size={14} />
                 <span>
@@ -668,67 +641,37 @@ export default function HomeDashboard({
             </div>
           </div>
 
-          {/* 5 Accurate Stage Metric Pills */}
+          {/* 5 Compact Stage Metrics */}
           <div className="home-metrics-strip">
-            <div className="home-metric-pill">
+            <div className="home-metric-pill" title="Step 1: Script ខ្មែរ">
               <span className="home-metric-dot dot-cyan" />
-              <span className="home-metric-label">1. Script ខ្មែរ</span>
+              <span className="home-metric-label">Script</span>
               <span className="home-metric-val">{activeMetrics.scripted}/{totalEps}</span>
             </div>
-            <div className="home-metric-pill">
+            <div className="home-metric-pill" title="Step 2: សំឡេង AI">
               <span className="home-metric-dot dot-pink" />
-              <span className="home-metric-label">2. សំឡេង AI</span>
+              <span className="home-metric-label">Voice</span>
               <span className="home-metric-val">{activeMetrics.voiced}/{totalEps}</span>
             </div>
-            <div className="home-metric-pill">
+            <div className="home-metric-pill" title="Step 3: Auto-Fit">
               <span className="home-metric-dot dot-amber" />
-              <span className="home-metric-label">3. Auto-Fit</span>
+              <span className="home-metric-label">Auto-Fit</span>
               <span className="home-metric-val">{activeMetrics.autofitted}/{totalEps}</span>
             </div>
-            <div className="home-metric-pill">
+            <div className="home-metric-pill" title="Step 4: Clean BGM">
               <span className="home-metric-dot dot-emerald" />
-              <span className="home-metric-label">4. Clean BGM</span>
+              <span className="home-metric-label">Clean BGM</span>
               <span className="home-metric-val">{activeMetrics.cleanBgm}/{totalEps}</span>
             </div>
-            <div className="home-metric-pill">
+            <div className="home-metric-pill" title="Export MP4">
               <span className="home-metric-dot dot-sky" />
-              <span className="home-metric-label">Export MP4</span>
+              <span className="home-metric-label">MP4</span>
               <span className="home-metric-val">{activeMetrics.rendered}/{totalEps}</span>
             </div>
           </div>
         </section>
 
-        {/* 2. Slim 4-Tile Workspace Launch Strip */}
-        <section
-          data-testid="home-route-directory"
-          className="home-quick-routes"
-          aria-label="Studio Workspaces"
-        >
-          {STUDIO_WORKSPACES.map((ws) => {
-            const IconComp = ws.icon;
-            const routeId = ws.path.replace('/', '');
-            return (
-              <button
-                key={ws.path}
-                type="button"
-                data-testid={`home-route-row-${routeId}`}
-                onClick={() => handleGoToRoute(ws.path)}
-                className={`home-route-tile ${ws.accentClass}`}
-              >
-                <div className="home-route-tile-icon">
-                  <IconComp size={16} />
-                </div>
-                <div className="home-route-tile-text">
-                  <span className="home-route-tile-title">{ws.title}</span>
-                  <span className="home-route-tile-sub">{ws.khmerSub}</span>
-                </div>
-                <ArrowRight size={14} className="home-route-tile-arrow" />
-              </button>
-            );
-          })}
-        </section>
-
-        {/* 3. Series Folder Explorer -> Episodes Inside Folder */}
+        {/* 2. Series Folder Explorer -> Episodes Inside Folder */}
         <section data-testid="home-episodes-list" className="home-episodes-section">
           {!openedFolderSummary ? (
             <>
@@ -736,9 +679,8 @@ export default function HomeDashboard({
               <div className="home-episodes-toolbar">
                 <div className="home-folder-header-left">
                   <Folder size={16} className="home-folder-header-icon" />
-                  <span className="home-folder-header-title">បញ្ជី Folder រឿងទាំងអស់</span>
-                  <span className="home-folder-count-badge">{allSeriesFolders.length} រឿង</span>
-                  <span className="home-folder-hint">ចុចលើ Folder រឿង ដើម្បីបើកមើលភាគនៅខាងក្នុង</span>
+                  <span className="home-folder-header-title">Folder រឿង</span>
+                  <span className="home-folder-count-badge">{allSeriesFolders.length}</span>
                 </div>
 
                 <div className="home-toolbar-right">
@@ -761,9 +703,10 @@ export default function HomeDashboard({
                       setCreateFolderError(null);
                     }}
                     className="home-btn-new-folder"
+                    title="បង្កើត Folder រឿងថ្មី"
                   >
                     <FolderPlus size={14} />
-                    <span>+ បង្កើត Folder រឿងថ្មី</span>
+                    <span>Folder ថ្មី</span>
                   </button>
                   <button
                     type="button"
@@ -774,10 +717,10 @@ export default function HomeDashboard({
                       folderUploadInputRef.current?.click();
                     }}
                     className="home-btn-upload-folder"
-                    title="ជ្រើសរើស Folder ពីកុំព្យូទ័រដែលមានវីដេអូភាគស្រាប់"
+                    title="នាំចូល Folder វីដេអូពីកុំព្យូទ័រ"
                   >
                     <Upload size={14} />
-                    <span>{isUploadingFolder ? 'កំពុង Upload...' : 'Upload Folder វីដេអូ'}</span>
+                    <span>{isUploadingFolder ? 'កំពុងនាំចូល...' : 'Import Folder'}</span>
                   </button>
                   <input
                     ref={folderUploadInputRef}
@@ -927,13 +870,13 @@ export default function HomeDashboard({
                             ) : (
                               <div className="home-folder-title-col">
                                 <div className="home-folder-title-line">
-                                  <span className="home-folder-name">{displayTitle}</span>
+                                  <span className="home-folder-name" title={displayTitle}>{displayTitle}</span>
                                   {isCurrentActive && (
                                     <span className="home-folder-active-pill">កំពុងប្រើ</span>
                                   )}
                                 </div>
                                 <span className="home-folder-sub">
-                                  {metrics.totalEps} ភាគនៅក្នុង Folder នេះ
+                                  {metrics.totalEps} ភាគ
                                 </span>
                               </div>
                             )}
@@ -948,6 +891,7 @@ export default function HomeDashboard({
                               onClick={(e) => handleStartRenameFolder(e, folderItem)}
                               className="home-folder-icon-btn"
                               title="ប្តូរឈ្មោះ Folder រឿង"
+                              aria-label="ប្តូរឈ្មោះ Folder រឿង"
                             >
                               <Edit2 size={13} />
                             </button>
@@ -958,6 +902,7 @@ export default function HomeDashboard({
                                 onClick={(e) => handleDeleteFolder(e, folderItem)}
                                 className="home-folder-icon-btn btn-danger"
                                 title="លុប Folder រឿងនេះ"
+                                aria-label="លុប Folder រឿងនេះ"
                               >
                                 <Trash2 size={13} />
                               </button>
@@ -966,9 +911,9 @@ export default function HomeDashboard({
                         </div>
 
                         {/* Progress Bar inside Folder Card */}
-                        <div className="home-folder-progress-wrap">
+                        <div className="home-folder-progress-wrap" title={READINESS_TOOLTIP}>
                           <div className="home-folder-progress-labels">
-                            <span>វឌ្ឍនភាពផលិត (1·2·4)</span>
+                            <span>វឌ្ឍនភាព</span>
                             <strong className={metrics.readyPct === 100 && metrics.totalEps > 0 ? 'text-emerald' : ''}>
                               {metrics.ready124}/{metrics.totalEps} ភាគ ({metrics.readyPct}%)
                             </strong>
@@ -981,31 +926,22 @@ export default function HomeDashboard({
                           </div>
                         </div>
 
-                        {/* 5 Stage Summary Chips inside Folder Card */}
+                        {/* 5 Compact Stage Indicators inside Folder Card */}
                         <div className="home-folder-stage-chips">
                           <span className={`home-ep-chip ${metrics.scripted === metrics.totalEps && metrics.totalEps > 0 ? 'chip-script-ok' : 'chip-idle'}`}>
-                            1.Script {metrics.scripted}/{metrics.totalEps}
+                            Script {metrics.scripted}/{metrics.totalEps}
                           </span>
                           <span className={`home-ep-chip ${metrics.voiced === metrics.totalEps && metrics.totalEps > 0 ? 'chip-voice-ok' : 'chip-idle'}`}>
-                            2.Voice {metrics.voiced}/{metrics.totalEps}
+                            Voice {metrics.voiced}/{metrics.totalEps}
                           </span>
                           <span className={`home-ep-chip ${metrics.autofitted > 0 ? 'chip-fit-ok' : 'chip-idle'}`}>
-                            3.Fit {metrics.autofitted}/{metrics.totalEps}
+                            Fit {metrics.autofitted}/{metrics.totalEps}
                           </span>
                           <span className={`home-ep-chip ${metrics.cleanBgm === metrics.totalEps && metrics.totalEps > 0 ? 'chip-bgm-ok' : 'chip-idle'}`}>
-                            4.BGM {metrics.cleanBgm}/{metrics.totalEps}
+                            BGM {metrics.cleanBgm}/{metrics.totalEps}
                           </span>
                           <span className={`home-ep-chip ${metrics.rendered > 0 ? 'chip-render-ok' : 'chip-idle'}`}>
                             MP4 {metrics.rendered}/{metrics.totalEps}
-                          </span>
-                        </div>
-
-                        {/* Folder Card Footer */}
-                        <div className="home-folder-card-footer">
-                          <span className="home-folder-open-cta">
-                            <FolderOpen size={13} />
-                            <span>បើកមើលភាគក្នុង Folder ({metrics.totalEps})</span>
-                            <ArrowRight size={13} />
                           </span>
                         </div>
                       </div>
@@ -1024,10 +960,10 @@ export default function HomeDashboard({
                     data-testid="btn-home-back-to-folders"
                     onClick={handleBackToFolders}
                     className="home-btn-back-folders"
-                    title="ត្រឡប់ទៅបញ្ជី Folder រឿងទាំងអស់"
+                    title="ត្រឡប់ទៅ Folder រឿង"
                   >
                     <ArrowLeft size={13} />
-                    <span>Folder រឿងទាំងអស់</span>
+                    <span>Folder រឿង</span>
                   </button>
 
                   <span className="home-breadcrumb-sep">/</span>
@@ -1038,7 +974,7 @@ export default function HomeDashboard({
                       className="home-opened-folder-select"
                       value={String(openedFolderSummary.id)}
                       onChange={(e) => handleOpenFolder(e.target.value)}
-                      title="ជ្រើសរើស Folder រឿងផ្សេងទៀត (Switch Folder)"
+                      title="ប្តូរ Folder រឿង"
                       aria-label="Select Series Folder"
                     >
                       {allSeriesFolders.map((f) => (
@@ -1062,8 +998,9 @@ export default function HomeDashboard({
                       type="button"
                       onClick={() => setFilterTab('incomplete')}
                       className={`home-filter-tab tab-warn ${filterTab === 'incomplete' ? 'active' : ''}`}
+                      title={READINESS_TOOLTIP}
                     >
-                      មិនទាន់ចប់ 1·2·4 ({openedMetrics.incomplete124})
+                      មិនទាន់រួច ({openedMetrics.incomplete124})
                     </button>
                     <button
                       type="button"
@@ -1076,8 +1013,9 @@ export default function HomeDashboard({
                       type="button"
                       onClick={() => setFilterTab('ready')}
                       className={`home-filter-tab tab-success ${filterTab === 'ready' ? 'active' : ''}`}
+                      title={READINESS_TOOLTIP}
                     >
-                      រួចរាល់ 1·2·4 ({openedMetrics.ready124})
+                      ត្រៀមរួច ({openedMetrics.ready124})
                     </button>
                     <button
                       type="button"
@@ -1153,19 +1091,19 @@ export default function HomeDashboard({
                         <div className="home-ep-card-chips">
                           <span className={`home-ep-chip ${hasScript ? 'chip-script-ok' : brokenTextCount > 0 ? 'chip-warn' : 'chip-idle'}`}>
                             {hasScript ? <Check size={10} /> : brokenTextCount > 0 ? <AlertTriangle size={10} /> : <Clock size={10} />}
-                            1.Script
+                            Script
                           </span>
                           <span className={`home-ep-chip ${hasVoice ? 'chip-voice-ok' : 'chip-idle'}`}>
                             {hasVoice ? <Check size={10} /> : <Clock size={10} />}
-                            2.Voice
+                            Voice
                           </span>
                           <span className={`home-ep-chip ${hasAutoFit ? 'chip-fit-ok' : 'chip-idle'}`}>
                             {hasAutoFit ? <Check size={10} /> : <Zap size={10} />}
-                            3.Fit
+                            Fit
                           </span>
                           <span className={`home-ep-chip ${hasBgm ? 'chip-bgm-ok' : 'chip-idle'}`}>
                             {hasBgm ? <Check size={10} /> : <Clock size={10} />}
-                            4.BGM
+                            BGM
                           </span>
                           {hasRender && (
                             <span className="home-ep-chip chip-render-ok">
@@ -1186,7 +1124,7 @@ export default function HomeDashboard({
                         <th>ភាគ</th>
                         <th>ចំណងជើង</th>
                         <th>រយៈពេល / ឃ្លា</th>
-                        <th>ដំណាក់កាលផលិត (1 · 2 · 3 · 4 · MP4)</th>
+                        <th title="Script · Voice · Auto-Fit · Clean BGM · MP4">ស្ថានភាព</th>
                         <th style={{ textAlign: 'right' }}>សកម្មភាព</th>
                       </tr>
                     </thead>
@@ -1205,7 +1143,7 @@ export default function HomeDashboard({
                                 EP {String(epNum).padStart(2, '0')}
                               </span>
                             </td>
-                            <td className="home-ep-title-cell">{cleanTitle}</td>
+                            <td className="home-ep-title-cell" title={cleanTitle}>{cleanTitle}</td>
                             <td className="home-ep-seg-cell">
                               {ep.duration > 0 ? `${formatTimecode(ep.duration)} · ` : ''}
                               {segCount > 0 ? `${segCount} ឃ្លា` : 'មិនទាន់មាន'}
@@ -1214,19 +1152,19 @@ export default function HomeDashboard({
                               <div className="home-ep-badges-row">
                                 <span className={`home-ep-chip ${hasScript ? 'chip-script-ok' : 'chip-idle'}`}>
                                   {hasScript ? <Check size={10} /> : <Clock size={10} />}
-                                  1.Script
+                                  Script
                                 </span>
                                 <span className={`home-ep-chip ${hasVoice ? 'chip-voice-ok' : 'chip-idle'}`}>
                                   {hasVoice ? <Check size={10} /> : <Clock size={10} />}
-                                  2.Voice
+                                  Voice
                                 </span>
                                 <span className={`home-ep-chip ${hasAutoFit ? 'chip-fit-ok' : 'chip-idle'}`}>
                                   {hasAutoFit ? <Check size={10} /> : <Zap size={10} />}
-                                  3.Auto-Fit
+                                  Fit
                                 </span>
                                 <span className={`home-ep-chip ${hasBgm ? 'chip-bgm-ok' : 'chip-idle'}`}>
                                   {hasBgm ? <Check size={10} /> : <Clock size={10} />}
-                                  4.BGM
+                                  BGM
                                 </span>
                                 {hasRender && (
                                   <span className="home-ep-chip chip-render-ok">
@@ -1283,7 +1221,7 @@ export default function HomeDashboard({
                   </div>
                   <div className="home-delete-modal-heading-col">
                     <h3 id="home-delete-modal-title" className="home-delete-modal-title">
-                      លុប Folder រឿង (Delete Folder)
+                      លុប Folder រឿង
                     </h3>
                     <span className="home-delete-modal-sub">
                       សកម្មភាពនេះមិនអាចត្រឡប់វិញបានទេ
@@ -1325,7 +1263,7 @@ export default function HomeDashboard({
                   disabled={isDeletingFolder}
                   className="home-btn-secondary"
                 >
-                  បោះបង់ (Cancel)
+                  បោះបង់
                 </button>
                 <button
                   ref={confirmDeleteBtnRef}
@@ -1335,7 +1273,7 @@ export default function HomeDashboard({
                   onClick={handleConfirmDeleteFolder}
                   disabled={isDeletingFolder}
                   className="home-btn-danger-confirm"
-                  title="ចុច Enter ដើម្បីលុប (Press Enter to delete)"
+                  title="ចុច Enter ដើម្បីលុប"
                 >
                   <Trash2 size={14} />
                   <span>{isDeletingFolder ? 'កំពុងលុប...' : 'លុប Folder ចោល'}</span>
