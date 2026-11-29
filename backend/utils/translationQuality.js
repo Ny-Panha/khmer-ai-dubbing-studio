@@ -333,7 +333,19 @@ function scanSeriesBrokenSegments(episodes = [], { checkAudioFileFn = null } = {
   };
 }
 
+// Shared policy for every Chinese-to-Khmer dubbing translation path.
+// Bump the revision when translation semantics change; do not reuse older automatic cache entries.
+const KHMER_TRANSLATION_POLICY_VERSION = 'v4_semantic_fidelity';
+const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY FIRST (mandatory; overrides all timing and brevity targets):
+- បកប្រែអត្ថន័យដើមឱ្យពេញលេញ មុនគិតពីប្រវែងសំឡេង។ រក្សាអ្នកធ្វើសកម្មភាព អ្នកទទួលសកម្មភាព សកម្មភាព កម្មវត្ថុ ពេលវេលា ទីកន្លែង ទំនាក់ទំនង ការបដិសេធ លក្ខខណ្ឌ កម្រិត បរិមាណ និងបំណងនៃប្រយោគ។
+- Preserve every meaningful proposition, participant, action, object, time, place, relationship, negation, condition, degree, quantity, name, title, emotional sound and question/request/command intent expressed in this source cue. Use neighboring cues only to resolve context, not to add or borrow content.
+- Use natural spoken Khmer; remove only genuinely redundant wording, not meaning. Do not summarize the source or replace a specific action with a vague one.
+- maxKhmerWords, maxKhmerChars, durationSec and lip-sync pacing are SOFT TARGETS, never hard limits. If a faithful translation cannot fit, return the complete natural translation even when longer. Never omit meaning to fit TTS.
+- Before returning each cue, compare the Khmer against its own original source and restore any missing meaning. Keep cue identifiers and boundaries unchanged.`;
+
 module.exports = {
+  KHMER_TRANSLATION_POLICY_VERSION,
+  KHMER_SEMANTIC_FIDELITY_RULES,
   EXPLICIT_FILLER_KHMERS,
   EXPRESSIVE_KHMER_DUBBING_RULES,
   isExpressiveVocalizationSource,
