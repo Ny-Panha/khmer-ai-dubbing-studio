@@ -1991,37 +1991,6 @@ function ExportSettingsPanel({
                     </span>
                   </div>
                 </label>
-
-                {/* 5. Keep Fight SFX Only (Strip Melodic OST, Keep Action Impacts) */}
-                <label className="checkbox-container" style={{ margin: 0, alignItems: 'flex-start' }}>
-                  <input
-                    type="checkbox"
-                    data-testid="toggle-export-fight-sfx-only"
-                    checked={Boolean(settings?.fightSfxOnly && !ytSafeAudioOn)}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      if (next) {
-                        const curVol = Number(settings?.duckingVolume ?? 0.15);
-                        onSettingChange({
-                          fightSfxOnly: true,
-                          youtubeSafeAudio: false,
-                          ...(curVol > 0.30 ? { duckingVolume: 0.25 } : {}),
-                        });
-                      } else {
-                        onSettingChange('fightSfxOnly', false);
-                      }
-                    }}
-                    style={{ accentColor: '#f43f5e', marginTop: 2 }}
-                  />
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-                    <span style={{ fontSize: '0.74rem', color: 'var(--text-primary)', fontWeight: 600 }}>
-                      ⚔️ ទុកតែ SFX វាយគ្នា (កាត់ភ្លេងចិនដើម)
-                    </span>
-                    <span style={{ fontSize: '0.64rem', color: settings?.fightSfxOnly && !ytSafeAudioOn ? '#fda4af' : 'var(--text-dim)' }}>
-                      កាត់ភ្លេងចិន ទុកតែសំឡេងបុក/ដាល់/ផ្ទុះ (+6% Pitch) ការពារ Meta Music Rights
-                    </span>
-                  </div>
-                </label>
               </div>
             )}
           </div>
