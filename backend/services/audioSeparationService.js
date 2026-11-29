@@ -845,6 +845,14 @@ function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig)
           progress: 100,
           message: `🎉 FFmpeg Instant Clean BGM 100% Complete in ${processingTimeSec}s!`,
         });
+        try {
+          fs.writeFileSync(path.join(targetDir, 'provenance.json'), JSON.stringify({
+            jobId,
+            separationPreset: 'ffmpeg_fast',
+            cacheModelKey: presetConfig.cacheModelKey,
+            updatedAt: Date.now(),
+          }));
+        } catch (_) {}
         activeSeparationProgress.set(cleanKey, {
           progress: 100,
           status: 'completed',
@@ -1167,6 +1175,14 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
             progress: 100,
             message: '🎉 Demucs Separation 100% Complete (Clean BGM Ready)',
           });
+          try {
+            fs.writeFileSync(path.join(targetDir, 'provenance.json'), JSON.stringify({
+              jobId,
+              separationPreset,
+              cacheModelKey: presetConfig.cacheModelKey,
+              updatedAt: Date.now(),
+            }));
+          } catch (_) {}
           activeSeparationProgress.set(cleanKey, {
             progress: 100,
             status: 'completed',

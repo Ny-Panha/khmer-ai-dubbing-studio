@@ -46,6 +46,7 @@ function BatchEpisodeCard({
   poolTotalKeys,
   keyThemeCount,
   cardStageView,
+  separationPreset = null,
   runnerStates,
   runnerLiveStats,
   runnerStopStep,
@@ -117,7 +118,7 @@ function BatchEpisodeCard({
   const epBrokenScan = getEpisodeBrokenSummary(ep);
   const isFullyDone = isEpisodeFullyDone(ep);
   const isAudioReady = checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats);
-  const isDemucsReady = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats);
+  const isDemucsReady = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset);
   const isAutoFitted = Boolean(isAudioReady && checkEpisodeHasAutoFitReady(ep));
   const isAudioOutdated = Boolean(ep.audioOutdated && !isAudioReady);
   const isCompactDone = Boolean(checkEpisodeHasCompactReady(ep));

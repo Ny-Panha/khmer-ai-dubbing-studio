@@ -1093,10 +1093,10 @@ export default function GeminiRouteModal({
   const unAudioCount = Math.max(0, episodes.length - completedAudioCount);
   const audioPercent = computeClampedStagePercent(completedAudioCount, episodes.length);
 
-  // Total completed Demucs (Clean BGM) across all episodes
+  // Total completed Demucs (Clean BGM) across all episodes for the active separationPreset
   const completedDemucsCount = useMemo(() => {
-    return selectCompletedDemucsCount(episodes, completedDemucsEpIds, demucsLiveStats);
-  }, [episodes, completedDemucsEpIds, demucsLiveStats]);
+    return selectCompletedDemucsCount(episodes, completedDemucsEpIds, demucsLiveStats, separationPreset);
+  }, [episodes, completedDemucsEpIds, demucsLiveStats, separationPreset]);
 
   const unDemucsCount = Math.max(0, episodes.length - completedDemucsCount);
   const demucsPercent = computeClampedStagePercent(completedDemucsCount, episodes.length);
@@ -1116,10 +1116,10 @@ export default function GeminiRouteModal({
   const isAll1To3Done = isTranslateAllDone && isAudioAllDone && isDemucsAllDone;
   const is1And2Done = isTranslateAllDone && isAudioAllDone && !isDemucsAllDone;
 
-  // Selected episodes that still need Demucs separation
+  // Selected episodes that still need Demucs separation for the active separationPreset
   const unDemucsSelectedEpisodes = useMemo(() => {
-    return selectUnDemucsEpisodes(episodes, selectedEpIds, completedDemucsEpIds, demucsLiveStats);
-  }, [episodes, selectedEpIds, completedDemucsEpIds, demucsLiveStats]);
+    return selectUnDemucsEpisodes(episodes, selectedEpIds, completedDemucsEpIds, demucsLiveStats, separationPreset);
+  }, [episodes, selectedEpIds, completedDemucsEpIds, demucsLiveStats, separationPreset]);
 
   const allSelectedDemucsCompleted = useMemo(() => {
     if (selectedEpIds.size === 0) return false;
@@ -3237,6 +3237,7 @@ export default function GeminiRouteModal({
                   poolTotalKeys={poolTotalKeys}
                   keyThemeCount={keyThemeCount}
                   cardStageView={cardStageView}
+                  separationPreset={separationPreset}
                   runnerStates={runnerStates}
                   runnerLiveStats={runnerLiveStats}
                   runnerStopStep={runnerStopStep}

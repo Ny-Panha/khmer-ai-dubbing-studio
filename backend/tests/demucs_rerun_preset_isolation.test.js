@@ -131,6 +131,55 @@ test('Demucs Re-run & Preset Isolation: progress isolation, batch force=true, an
     assert.match(epCard, /isCompletedVoiceRunnerEp/);
     assert.match(routeHelpers, /export function resolveEpisodeBgmForPreset/);
     assert.match(ffmpegSvc, /Rendering cancelled to prevent original Chinese dialogue leak/);
+
+    const selectors = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/features/gemini-route/utils/geminiRouteSelectors.js'), 'utf8');
+    const modal = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/GeminiRouteModal.jsx'), 'utf8');
+    assert.match(selectors, /selectCompletedDemucsCount\(episodes = \[\], completedDemucsEpIds = null, demucsLiveStats = null, separationPreset = null\)/);
+    assert.match(modal, /selectCompletedDemucsCount\(episodes, completedDemucsEpIds, demucsLiveStats, separationPreset\)/);
+  });
+
+  await t.test('5. analyzeBatchExportPlan executes without ReferenceError and resolves distinct preset stems', () => {
+    const { analyzeBatchExportPlan } = require('../services/batchExportService');
+    const uploadsDir = path.resolve(__dirname, '../uploads');
+    const tmpDir = fs.mkdtempSync(path.join(uploadsDir, '_tmp_batch_plan_test_'));
+    const vid = path.join(tmpDir, 'ep1.mp4');
+    const master = path.join(tmpDir, 'master.mp3');
+    const turboStem = path.join(tmpDir, 'turbo_no_vocals.wav');
+    const fightStem = path.join(tmpDir, 'fight_no_vocals.wav');
+    fs.writeFileSync(vid, 'v');
+    fs.writeFileSync(master, 'm');
+    fs.writeFileSync(turboStem, 't');
+    fs.writeFileSync(fightStem, 'f');
+
+    try {
+      const relUrl = (p) => '/uploads/' + path.relative(uploadsDir, p).replace(/\\/g, '/');
+      const series = {
+        id: 'test_batch_plan_iso',
+        episodes: [
+          {
+            id: 'ep_1',
+            episodeNumber: 1,
+            videoFile: relUrl(vid),
+            fullAudioUrl: relUrl(master),
+            separationPreset: 'turbo',
+            cleanBgmPath: turboStem,
+            separationArtifacts: {
+              turbo: { cleanBgmPath: turboStem },
+              fight_sfx: { cleanBgmPath: fightStem },
+            },
+          },
+        ],
+      };
+      const planTurbo = analyzeBatchExportPlan({ series, episodeIds: ['ep_1'], allowOriginalAudio: true, exportOptions: { fightSfxOnly: false, separationPreset: 'turbo' } });
+      const planFight = analyzeBatchExportPlan({ series, episodeIds: ['ep_1'], allowOriginalAudio: true, exportOptions: { fightSfxOnly: true, separationPreset: 'fight_sfx' } });
+      assert.equal(planTurbo.eligible.length, 1);
+      assert.equal(planFight.eligible.length, 1);
+      assert.equal(planTurbo.eligible[0].separatedBgPreset, 'turbo');
+      assert.equal(planFight.eligible[0].separatedBgPreset, 'fight_sfx');
+      assert.notEqual(planTurbo.eligible[0].separatedBgAudioPath, planFight.eligible[0].separatedBgAudioPath);
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+    }
   });
 
   await t.test('4. ffmpegService rejects when enableDemucs=true and separated stem is missing (never falls back to [0:a])', async () => {

@@ -161,7 +161,7 @@ function isWithinDirectory(candidatePath, dirPath) {
 /**
  * Inspect an episode's video + Khmer audio readiness with strict episode isolation.
  */
-function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, override = null) {
+function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, override = null, exportOptions = {}) {
   const cleanEpisode = sanitizeEpisodeId(ep.id || `ep_${ep.episodeNumber || indexFallback + 1}`);
   const episodeNumber = Number(ep.episodeNumber) || indexFallback + 1;
   const epTitle = ep.displayTitle || ep.title || `ភាគទី ${episodeNumber} (EP${episodeNumber})`;
@@ -276,13 +276,28 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
   ).length;
   const hasVoice = hasValidMasterAudio || validVoiceSegmentsCount > 0;
 
-  // 4. Check Demucs clean BGM availability inside uploadsDir (prefer preset-specific artifact if available)
-  const targetPreset = options?.fightSfxOnly ? 'fight_sfx' : 'turbo';
+  // 4. Check Demucs clean BGM availability inside uploadsDir (strictly matched to requested preset)
+  const targetPreset = exportOptions?.fightSfxOnly
+    ? 'fight_sfx'
+    : (exportOptions?.separationPreset || 'turbo');
   const presetArt = ep.separationArtifacts?.[targetPreset] || null;
-  const rawBgmRef = override?.cleanBgmPath || presetArt?.cleanBgmPath || presetArt?.bgmAudioUrl || ep.cleanBgmPath || ep.bgmAudioUrl || null;
+  const activeEpPreset = String(ep.separationPreset || 'turbo').toLowerCase();
+  let rawBgmRef = null;
+  let resolvedBgmPreset = null;
+  if (override?.cleanBgmPath) {
+    rawBgmRef = override.cleanBgmPath;
+    resolvedBgmPreset = targetPreset;
+  } else if (presetArt?.cleanBgmPath || presetArt?.bgmAudioUrl) {
+    rawBgmRef = presetArt.cleanBgmPath || presetArt.bgmAudioUrl;
+    resolvedBgmPreset = targetPreset;
+  } else if (activeEpPreset === targetPreset && (ep.cleanBgmPath || ep.bgmAudioUrl)) {
+    rawBgmRef = ep.cleanBgmPath || ep.bgmAudioUrl;
+    resolvedBgmPreset = targetPreset;
+  }
   let resolvedBgmPath = rawBgmRef ? resolveMediaFile(rawBgmRef) : null;
   if (resolvedBgmPath && (!fs.existsSync(resolvedBgmPath) || !isSafeUploadPath(resolvedBgmPath, uploadsDir))) {
     resolvedBgmPath = null;
+    resolvedBgmPreset = null;
   }
 
   return {
@@ -297,6 +312,7 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
     preparedSegments,
     videoClips: Array.isArray(override?.videoClips) ? override.videoClips : (ep.videoClips || []),
     separatedBgAudioPath: resolvedBgmPath,
+    separatedBgPreset: resolvedBgmPreset,
     videoMetaWidth: Number(ep.metadata?.width || ep.video?.width) || 0,
     videoMetaHeight: Number(ep.metadata?.height || ep.video?.height) || 0,
     durationSec: Number(ep.duration || ep.metadata?.durationSec || ep.video?.durationSec) || 0,
@@ -315,6 +331,7 @@ function analyzeBatchExportPlan({
   episodeIds = null,
   allowOriginalAudio = false,
   episodeOverrides = {},
+  exportOptions = {},
 }) {
   const cleanSeries = sanitizeProjectName(series.id);
   const allEpisodes = Array.isArray(series.episodes) ? [...series.episodes] : [];
@@ -336,7 +353,7 @@ function analyzeBatchExportPlan({
 
   targetEpisodes.forEach((ep, idx) => {
     const override = episodeOverrides && ep.id ? episodeOverrides[ep.id] : null;
-    const plan = inspectEpisodeExportReadiness(cleanSeries, ep, idx, override);
+    const plan = inspectEpisodeExportReadiness(cleanSeries, ep, idx, override, exportOptions);
     if (!plan.hasVideo) {
       skipped.push({
         episodeId: plan.episodeId,
@@ -459,11 +476,16 @@ async function startBatchExportJob({
     throw err;
   }
 
+  const effectivePlanFightSfx = Boolean(exportSettings?.fightSfxOnly && !(exportSettings?.youtubeTransform?.youtubeSafeAudio || exportSettings?.youtubeSafeAudio));
   const plan = analyzeBatchExportPlan({
     series,
     episodeIds,
     allowOriginalAudio: Boolean(allowOriginalAudio),
     episodeOverrides,
+    exportOptions: {
+      fightSfxOnly: effectivePlanFightSfx,
+      separationPreset: effectivePlanFightSfx ? 'fight_sfx' : (exportSettings?.separationPreset || 'turbo'),
+    },
   });
 
   if (plan.selectedCount === 0) {
@@ -783,11 +805,8 @@ async function runBatchExportWorker({
         } catch (_) { }
       }
 
-      const targetPreset = fightSfxOnly ? 'fight_sfx' : 'turbo';
-      const hasArtifactForPreset = Boolean(epPlan.rawEpisode?.separationArtifacts?.[targetPreset]?.cleanBgmPath || epPlan.rawEpisode?.separationArtifacts?.[targetPreset]?.bgmAudioUrl);
-      const presetMatchesBatch = hasArtifactForPreset || (!fightSfxOnly
-        ? (epPlan.rawEpisode?.separationPreset !== 'fight_sfx')
-        : (epPlan.rawEpisode?.separationPreset === 'fight_sfx'));
+      const targetPreset = fightSfxOnly ? 'fight_sfx' : (exportSettings.separationPreset || 'turbo');
+      const presetMatchesBatch = Boolean(epPlan.separatedBgPreset === targetPreset);
       const hasPreSeparatedBgm = Boolean(presetMatchesBatch && epPlan.separatedBgAudioPath && fs.existsSync(epPlan.separatedBgAudioPath));
 
       try {

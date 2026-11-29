@@ -44,9 +44,9 @@ export function selectCompletedAudioCount(episodes = [], completedTtsEpIds = nul
  * @param {Object|null} demucsLiveStats
  * @returns {number}
  */
-export function selectCompletedDemucsCount(episodes = [], completedDemucsEpIds = null, demucsLiveStats = null) {
+export function selectCompletedDemucsCount(episodes = [], completedDemucsEpIds = null, demucsLiveStats = null, separationPreset = null) {
   const safeEpisodes = Array.isArray(episodes) ? episodes : [];
-  return safeEpisodes.filter((ep) => checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats)).length;
+  return safeEpisodes.filter((ep) => checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset)).length;
 }
 
 /**
@@ -55,12 +55,13 @@ export function selectCompletedDemucsCount(episodes = [], completedDemucsEpIds =
  * @param {Set|null} selectedEpIds
  * @param {Set|null} completedDemucsEpIds
  * @param {Object|null} demucsLiveStats
+ * @param {string|null} separationPreset
  * @returns {Array}
  */
-export function selectUnDemucsEpisodes(episodes = [], selectedEpIds = null, completedDemucsEpIds = null, demucsLiveStats = null) {
+export function selectUnDemucsEpisodes(episodes = [], selectedEpIds = null, completedDemucsEpIds = null, demucsLiveStats = null, separationPreset = null) {
   const safeEpisodes = Array.isArray(episodes) ? episodes : [];
   return safeEpisodes.filter((ep) => {
-    const isDone = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats);
+    const isDone = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset);
     const matchesSelection = selectedEpIds ? selectedEpIds.has(ep.id) : true;
     return matchesSelection && !isDone;
   });

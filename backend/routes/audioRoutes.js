@@ -1270,6 +1270,14 @@ router.post("/audio/separation-status", async (req, res) => {
       ? audioSeparationService.validateDemucsStems(found.cacheDir)
       : fs.existsSync(noVocalsPath);
     if (stemsValid && fs.existsSync(noVocalsPath)) {
+      let artifactJobId = null;
+      try {
+        const provPath = path.join(found.cacheDir, "provenance.json");
+        if (fs.existsSync(provPath)) {
+          const prov = JSON.parse(fs.readFileSync(provPath, "utf8"));
+          if (prov?.jobId) artifactJobId = String(prov.jobId);
+        }
+      } catch (_) {}
       const relPath = path.relative(uploadsDir, noVocalsPath).replace(/\\/g, "/");
       return res.json({
         success: true,
@@ -1279,6 +1287,7 @@ router.post("/audio/separation-status", async (req, res) => {
         model: found.modelKey,
         cacheModelKey: found.modelKey,
         separationPreset: found.separationPreset || separationPreset || "turbo",
+        jobId: artifactJobId,
       });
     }
     return res.json({

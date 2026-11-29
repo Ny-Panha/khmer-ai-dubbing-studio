@@ -626,7 +626,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
       }).catch(() => null);
       if (prog) {
         const presetMatches = !prog.separationPreset || prog.separationPreset === separationPreset;
-        const jobMatches = !prog.jobId || prog.jobId === sepJobId;
+        const jobMatches = norm.force ? (prog.jobId === sepJobId) : (!prog.jobId || prog.jobId === sepJobId);
         if (!presetMatches || !jobMatches) return;
         const pct = Math.min(100, Math.max(0, Number(prog.progress || prog.percent || 0)));
         if (pct > 0) {
@@ -729,13 +729,15 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
       if (
         diskStatus?.available &&
         diskStatus?.noVocalsUrl &&
-        (!diskStatus.separationPreset || diskStatus.separationPreset === separationPreset)
+        (!diskStatus.separationPreset || diskStatus.separationPreset === separationPreset) &&
+        (!norm.force || (diskStatus.jobId && diskStatus.jobId === sepJobId))
       ) {
         return {
           success: true,
           noVocalsUrl: diskStatus.noVocalsUrl,
           noVocalsPath: diskStatus.noVocalsPath,
           separationPreset: diskStatus.separationPreset || separationPreset,
+          jobId: diskStatus.jobId || null,
           recoveredFromDisk: true,
         };
       }
@@ -759,7 +761,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
       if (prog) {
         unreachableCount = 0;
         const presetMatches = !prog.separationPreset || prog.separationPreset === separationPreset;
-        const jobMatches = !prog.jobId || prog.jobId === sepJobId;
+        const jobMatches = norm.force ? (prog.jobId === sepJobId) : (!prog.jobId || prog.jobId === sepJobId);
         if (!presetMatches || !jobMatches) continue;
         const pct = Math.min(100, Math.max(0, Number(prog.progress || prog.percent || 0)));
         if (pct > 0) hadProgress = true;
