@@ -586,7 +586,7 @@ function buildFightSfxAudioFilter() {
     "aformat=sample_rates=44100:channel_layouts=stereo",
     "equalizer=f=900:t=q:w=1.1:g=-9",
     "equalizer=f=2400:t=q:w=1.1:g=-8",
-    "compand=attacks=0.005:decays=0.14:points=-70/-70|-26/-45|-16/-18|0/-2",
+    "compand=attacks=0.005:decays=0.14:points=-70/-70|-32/-38|-20/-20|0/-2",
     "asetrate=44100*1.06",
     "atempo=0.943396",
     "aresample=44100",

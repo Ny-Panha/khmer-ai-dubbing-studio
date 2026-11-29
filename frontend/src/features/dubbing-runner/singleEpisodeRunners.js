@@ -727,12 +727,16 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
         separationPreset,
         signal,
       }).catch(() => null);
-      if (diskStatus?.available && diskStatus?.noVocalsUrl) {
+      if (
+        diskStatus?.available &&
+        diskStatus?.noVocalsUrl &&
+        (!diskStatus.separationPreset || diskStatus.separationPreset === separationPreset)
+      ) {
         return {
           success: true,
           noVocalsUrl: diskStatus.noVocalsUrl,
           noVocalsPath: diskStatus.noVocalsPath,
-          separationPreset,
+          separationPreset: diskStatus.separationPreset || separationPreset,
           recoveredFromDisk: true,
         };
       }
@@ -815,6 +819,9 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   }
   if (sepRes.separationPreset && sepRes.separationPreset !== separationPreset) {
     throw new Error(`Separation preset mismatch: expected "${separationPreset}" but got "${sepRes.separationPreset}"`);
+  }
+  if (sepRes.jobId && sepRes.jobId !== sepJobId) {
+    throw new Error(`Separation job mismatch: expected "${sepJobId}" but got "${sepRes.jobId}"`);
   }
   if (typeof refreshSeries === 'function') {
     await refreshSeries();

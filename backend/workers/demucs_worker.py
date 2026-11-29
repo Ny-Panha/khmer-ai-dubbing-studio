@@ -526,10 +526,10 @@ def main():
                 bass_arr, _ = sf.read(src_bass, dtype="float32")
                 min_len = min(len(sfx_mix), len(bass_arr))
                 sfx_mix[:min_len] = sfx_mix[:min_len] + (0.25 * bass_arr[:min_len])
-            # Noise-gate subtle low-level melodic bleed (< -34 dB) while keeping fight impacts intact
-            gate_thresh = np.float32(10.0 ** (-34.0 / 20.0))
+            # Gentle noise-gate only for ultra-quiet residual bleed (< -42 dB) while preserving combat impacts & footsteps
+            gate_thresh = np.float32(10.0 ** (-42.0 / 20.0))
             env = np.max(np.abs(sfx_mix), axis=1, keepdims=True) if sfx_mix.ndim > 1 else np.abs(sfx_mix)
-            sfx_mix = np.where(env >= gate_thresh, sfx_mix, sfx_mix * np.float32(0.08))
+            sfx_mix = np.where(env >= gate_thresh, sfx_mix, sfx_mix * np.float32(0.25))
             sfx_mix = np.clip(sfx_mix, -1.0, 1.0).astype(np.float32)
             sf.write(src_no_vocals, sfx_mix, sr_drums)
 

@@ -1263,10 +1263,13 @@ router.post("/audio/separation-status", async (req, res) => {
       return res.json({ success: true, available: false, cached: false, inProgress: false });
     }
     const found = typeof audioSeparationService.findAnyCachedSeparationDir === "function"
-      ? audioSeparationService.findAnyCachedSeparationDir(inputVideoPath, separationPreset || null)
-      : { cacheDir: audioSeparationService.getSeparationCacheDir(inputVideoPath), modelKey: "htdemucs" };
+      ? audioSeparationService.findAnyCachedSeparationDir(inputVideoPath, separationPreset || null, { strict: Boolean(separationPreset) })
+      : { cacheDir: audioSeparationService.getSeparationCacheDir(inputVideoPath), modelKey: "htdemucs", separationPreset: "turbo" };
     const noVocalsPath = path.join(found.cacheDir, "no_vocals.wav");
-    if (fs.existsSync(noVocalsPath)) {
+    const stemsValid = typeof audioSeparationService.validateDemucsStems === "function"
+      ? audioSeparationService.validateDemucsStems(found.cacheDir)
+      : fs.existsSync(noVocalsPath);
+    if (stemsValid && fs.existsSync(noVocalsPath)) {
       const relPath = path.relative(uploadsDir, noVocalsPath).replace(/\\/g, "/");
       return res.json({
         success: true,
@@ -1274,6 +1277,8 @@ router.post("/audio/separation-status", async (req, res) => {
         noVocalsUrl: `/uploads/${relPath}`,
         noVocalsPath,
         model: found.modelKey,
+        cacheModelKey: found.modelKey,
+        separationPreset: found.separationPreset || separationPreset || "turbo",
       });
     }
     return res.json({
@@ -1378,6 +1383,12 @@ router.post("/audio/separate", async (req, res) => {
     const relPath = path.relative(uploadsDir, sepRes.noVocalsPath).replace(/\\/g, "/");
     const noVocalsUrl = `/uploads/${relPath}`;
     const resolvedPreset = sepRes.separationPreset || separationPreset || 'turbo';
+    if (separationPreset && resolvedPreset !== separationPreset) {
+      throw new Error(`Separation preset mismatch: requested "${separationPreset}" but produced "${resolvedPreset}"`);
+    }
+    if (jobId && sepRes.jobId && String(sepRes.jobId) !== String(jobId)) {
+      throw new Error(`Separation job provenance mismatch: expected "${jobId}" but got "${sepRes.jobId}"`);
+    }
 
     // Auto-persist Clean BGM into series.json under per-series mutex for episode tracking
     try {
@@ -1417,6 +1428,8 @@ router.post("/audio/separate", async (req, res) => {
         isCached: sepRes.isCached,
         model: sepRes.model,
         separationPreset: resolvedPreset,
+        cacheModelKey: sepRes.cacheModelKey || null,
+        jobId: sepRes.jobId || sepOptions.jobId || null,
         processingTimeSec: sepRes.processingTimeSec,
       }));
     }

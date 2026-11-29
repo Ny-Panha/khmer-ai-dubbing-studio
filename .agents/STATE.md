@@ -4,6 +4,13 @@
 - **Active Branch**: `chore/full-project-cleanup`
 
 ## Summary
+- **Audited `790ebb6` — Strict Disk Recovery, Provenance, Export Stems & Fight SFX Gating (`2026-11-29`)**:
+  - Updated [audioSeparationService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js), [audioRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js), and [singleEpisodeRunners.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js):
+    - Added `{ strict: true }` to `findAnyCachedSeparationDir` so explicit `separationPreset` disk recovery NEVER falls back to another preset; validated stem files before returning `available: true`.
+    - Returned and validated `cacheModelKey`, `separationPreset`, and `jobId` provenance across `separateAudio`, `executeFfmpegFastSeparation`, `getSeparationProgress` (including global view), `/audio/separation-status`, and `/audio/separate`.
+  - Updated [videoRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js) so non-`fightSfxOnly` exports (Telegram) never inherit a leftover `fight_sfx` preset from episode metadata.
+  - Softened excessive double-gating on Fight SFX in [demucs_worker.py](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py) (`-42 dB * 0.25`) and [ffmpegAudioMixAndDucking.js](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js) (`compand` `-32/-38|-20/-20|0/-2`), raising `ep_1` `0-15s` impact/foley preservation from `-61.8 dB` to `-53.0 dB` mean / `-16.5 dB` max while suppressing melodic OST by `13.1 dB` vs Turbo (`-39.9 dB` mean / `-13.5 dB` max).
+  - Verified **24/24** audio/Demucs tests + `vite build` (`840ms`) pass.
 - **Fixed Demucs Turbo, Fight SFX, and Re-run ("ធ្វើឡើងវិញ") Preset Isolation (`2026-11-29`)**:
   - Updated [BatchStageFocusBar.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchStageFocusBar.jsx) (`top-btn-reclean-bgm`): clicking "ធ្វើឡើងវិញ" now re-runs ALL `effectiveTargetEpisodes` (including previously completed episodes) with `force: true` instead of skipping completed episodes when mixed with todo episodes.
   - Updated [audioApi.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/audioApi.js), [singleEpisodeRunners.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js), [audioRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js), and [audioSeparationService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js):

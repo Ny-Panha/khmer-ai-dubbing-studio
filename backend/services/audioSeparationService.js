@@ -303,9 +303,9 @@ function getSeparationProgress(mediaRef, scope = {}) {
     return withJobScope(cleanKey, exact);
   }
 
-  // Global view (no mediaRef): keeps the modal auto-reconnect "any active" behavior, optionally narrowed to a series/episode.
+  // Global view (no mediaRef): keeps the modal auto-reconnect "any active" behavior, optionally narrowed to a series/episode/preset/jobId.
   if (activeSeparationProgress.size > 0) {
-    const entries = Array.from(activeSeparationProgress.entries()).filter(([key]) => scopeMatches(key));
+    const entries = Array.from(activeSeparationProgress.entries()).filter(([key, val]) => scopeMatches(key) && progressMatchesRequest(val, key));
     if (entries.length === 0) {
       if (requestedSeriesId || requestedEpisodeId) {
         logSeparationProgressMismatch(`active-scope:${requestedSeriesId}:${requestedEpisodeId}`, getSeparationJobScope(normalizeSeparationKey(currentDemucsMedia)), {
@@ -448,7 +448,16 @@ function getSeparationCacheDir(audioPath, model = 'htdemucs') {
  * Find any existing valid Clean BGM separation cache directory across presets
  * (checks preferred preset first, then htdemucs, htdemucs_studio, mdx_extra_q, ffmpeg_fast).
  */
-function findAnyCachedSeparationDir(audioPath, preferredPreset = null) {
+function findAnyCachedSeparationDir(audioPath, preferredPreset = null, options = {}) {
+  const strict = Boolean(options?.strict && preferredPreset);
+  if (strict) {
+    const cfg = resolveSeparationPresetConfig(preferredPreset);
+    return {
+      cacheDir: getSeparationCacheDir(audioPath, cfg.cacheModelKey),
+      modelKey: cfg.cacheModelKey,
+      separationPreset: cfg.separationPreset,
+    };
+  }
   const candidates = [];
   if (preferredPreset) {
     const cfg = resolveSeparationPresetConfig(preferredPreset);
@@ -460,11 +469,15 @@ function findAnyCachedSeparationDir(audioPath, preferredPreset = null) {
   for (const modelKey of candidates) {
     const dir = getSeparationCacheDir(audioPath, modelKey);
     if (fs.existsSync(path.join(dir, 'no_vocals.wav'))) {
-      return { cacheDir: dir, modelKey };
+      const presetForKey = modelKey === 'htdemucs_fight_sfx'
+        ? 'fight_sfx'
+        : (modelKey === 'ffmpeg_fast' ? 'ffmpeg_fast' : (modelKey === 'htdemucs_studio' ? 'studio' : 'turbo'));
+      return { cacheDir: dir, modelKey, separationPreset: presetForKey };
     }
   }
   const fallbackKey = candidates[0] || 'htdemucs';
-  return { cacheDir: getSeparationCacheDir(audioPath, fallbackKey), modelKey: fallbackKey };
+  const fallbackPreset = preferredPreset ? resolveSeparationPresetConfig(preferredPreset).separationPreset : 'turbo';
+  return { cacheDir: getSeparationCacheDir(audioPath, fallbackKey), modelKey: fallbackKey, separationPreset: fallbackPreset };
 }
 
 /**
@@ -838,6 +851,8 @@ function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig)
           message: `⚡ FFmpeg Instant BGM រួចរាល់ (${processingTimeSec}s)`,
           model: 'ffmpeg_fast',
           separationPreset: 'ffmpeg_fast',
+          cacheModelKey: presetConfig.cacheModelKey,
+          jobId,
           noVocalsPath: destNoVocals,
           processingTimeSec,
           logs: curLogs.slice(-60),
@@ -853,6 +868,8 @@ function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig)
           status: 'success',
           model: 'ffmpeg_fast',
           separationPreset: 'ffmpeg_fast',
+          cacheModelKey: presetConfig.cacheModelKey,
+          jobId,
           device: 'cpu',
           jobs: presetConfig.jobs,
           processingTimeSec,
@@ -1156,6 +1173,8 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
             message: 'Separation Completed 100%',
             model,
             separationPreset,
+            cacheModelKey: presetConfig.cacheModelKey,
+            jobId,
             noVocalsPath: parsed.noVocalsPath,
             processingTimeSec: parsed.processingTimeSec,
             logs: curLogs.slice(-60),
@@ -1170,6 +1189,8 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
           resolve({
             ...parsed,
             separationPreset,
+            cacheModelKey: presetConfig.cacheModelKey,
+            jobId,
             vocalsDuration: validation.vocalsDuration,
             noVocalsDuration: validation.noVocalsDuration,
             isCached: false,
@@ -1265,6 +1286,8 @@ async function separateAudio(options = {}) {
         message: 'Clean BGM រួចរាល់ 100%',
         model,
         separationPreset,
+        cacheModelKey: presetConfig.cacheModelKey,
+        jobId,
         noVocalsPath: cachedNoVocals,
       });
       return {
@@ -1272,6 +1295,8 @@ async function separateAudio(options = {}) {
         isCached: true,
         model,
         separationPreset,
+        cacheModelKey: presetConfig.cacheModelKey,
+        jobId,
         vocalsPath: cachedVocals,
         noVocalsPath: cachedNoVocals,
         vocalsSizeBytes: validation.vocalsSizeBytes,

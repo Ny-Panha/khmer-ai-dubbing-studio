@@ -52,6 +52,14 @@ test('Demucs Re-run & Preset Isolation: progress isolation, batch force=true, an
         jobId: 'job_other_999',
       });
       assert.equal(wrongJobProg, null, 'Mismatched jobId must NOT return stale completed progress');
+      assert.equal(res1.cacheModelKey, 'ffmpeg_fast', 'Result must return actual cacheModelKey provenance');
+      assert.equal(res1.jobId, 'job_fast_1', 'Result must return actual jobId provenance');
+
+      // Strict disk recovery must NEVER fall back to another preset when explicit preset is missing
+      const strictMissing = audioSeparationService.findAnyCachedSeparationDir(wavPath, 'fight_sfx', { strict: true });
+      assert.equal(strictMissing.modelKey, 'htdemucs_fight_sfx');
+      assert.equal(strictMissing.separationPreset, 'fight_sfx');
+      assert.equal(fs.existsSync(path.join(strictMissing.cacheDir, 'no_vocals.wav')), false, 'Strict fight_sfx lookup must not fall back to cached ffmpeg_fast/turbo');
     } finally {
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
     }
