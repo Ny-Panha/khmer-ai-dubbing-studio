@@ -1392,8 +1392,8 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 12. Do not shorten dialogue unnecessarily when it is already natural and compact.
 13. Expressive Sounds & Emotional Vocalizations (AUTO-COMPACT SAFE):
    - NEVER skip short vocalizations or interjections merely because they contain few characters, and NEVER strip meaningful emotional sounds during compact dubbing.
-   - Translate ALL interjections, repeated sounds, hesitation, laughter, coughing, crying, screaming, sighing, stuttering, and emotional vocalizations into natural, pronounceable Khmer phonetic expressions suitable for Edge TTS.
-   - NEVER output descriptive sound words like "សើច", "យំ", "ក្អក", or "ស្រែក" unless those exact words are actually spoken as dialogue.
+   - Translate meaningful spoken interjections and hesitation. For pure coughs, sneezes, breathing, or laughter return a Khmer sound label, not phonetic imitation. For mixed dialogue, translate only spoken words.
+   - Use descriptive sound labels only for pure non-speech, not actual dialogue.
    - Match the original cue duration as closely as possible and never leave untranslated Chinese or English vocalizations.
 
 ## Translation Examples
@@ -1409,7 +1409,7 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 - 呵呵 / hehehe → ហេហេហេ...
 - 啊啊啊 → អា៎! អា៎! អា៎!
 - 啊呃啊 → អា៎... អឺ... អា៎!
-- 咳咳咳 → ខក់! ខក់! ខក់!
+- 咳咳咳 → សំឡេងក្អក (skip TTS)
 - 嗯嗯嗯 → អ៊ឹម... អ៊ឹម...
 - 哼 → ហ៊ឹស!
 - 唉 → ហ៊ឺ...
