@@ -113,6 +113,9 @@ function validateKhmerTranslationQuality(khmerText = '', sourceText = '') {
   if (!km) {
     return { valid: false, code: 'EMPTY_TRANSLATION', reason: 'Empty Khmer translation' };
   }
+  if (/ហ[្]?[តដ]េស\s*[?？!។…]*$/u.test(km)) {
+    return { valid: false, code: 'UNNATURAL_QUESTION_ENDING', reason: 'Use a natural Khmer question ending' };
+  }
   if (!stripPunctuationForSpeech(km)) {
     return { valid: false, code: 'PUNCTUATION_ONLY', reason: 'Punctuation-only translation' };
   }
@@ -410,7 +413,7 @@ function scanSeriesBrokenSegments(episodes = [], { checkAudioFileFn = null } = {
 // Shared policy for every Chinese-to-Khmer dubbing translation path.
 // Bump the revision when translation semantics change. Targeted known-error guards
 // revalidate V5 cache entries on read without invalidating unrelated valid cues.
-const KHMER_TRANSLATION_POLICY_VERSION = 'v6_compact_spoken_fidelity';
+const KHMER_TRANSLATION_POLICY_VERSION = 'v7_natural_question_endings';
 const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY & COMPACT SPOKEN KHMER (mandatory; single-pass internal tightening):
 - បកប្រែអត្ថន័យដើមឱ្យពេញលេញ មុនគិតពីប្រវែងសំឡេង។ រក្សាអ្នកធ្វើសកម្មភាព អ្នកទទួលសកម្មភាព សកម្មភាព កម្មវត្ថុ ពេលវេលា ទីកន្លែង ទំនាក់ទំនង ការបដិសេធ លក្ខខណ្ឌ កម្រិត បរិមាណ និងបំណងនៃប្រយោគ។
 - Preserve every meaningful proposition, participant, action, object, time, place, relationship, negation, condition, degree, quantity, name, title, emotional sound and question/request/command intent expressed in this source cue. Use neighboring cues only to resolve context, not to add or borrow content.
@@ -424,6 +427,7 @@ const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY & COMPACT SPOKEN KHMER 
 - maxKhmerWords, maxKhmerChars, durationSec and lip-sync pacing are SOFT TARGETS, never hard limits. Prefer concise natural phrasing that fits the cue window; only exceed the target when no shorter wording can preserve the full meaning. Never omit meaning to fit TTS.
 - Before returning each cue, compare the tightened Khmer against its own original Chinese source and restore any missing meaning. Keep cue identifiers and boundaries unchanged.
 - Write dialogue as a Cambodian voice actor would actually speak it, not as an explanation or a formal written summary. Prefer idiomatic short verbs and natural particles over literal Chinese syntax. Preserve meaningful emphasis such as 才, 就, 又, 还, 已经 and the speaker's actual intent; never shorten by dropping a marriage/legal status, time, negation, or other plot fact.
+- For Chinese yes/no and concern questions (吗, 吧, 没事吧), use one natural Cambodian question ending such as «ទេឬ?» or «មែនទេ?»; preserve the relationship and avoid invented particles or stacked question endings. Example: 你没事吧 -> មិនអីទេឬ? (or បងមិនអីទេមែនទេ? when the relationship supports បង). A concerned question is not an assertion.
 - Treat existing Khmer as a draft, never the source of truth; correct mistranslations even when the previous draft is already short. Do an internal meaning check and a natural-speech read-through before returning the final line. Do not output that analysis.
   * 才领证一天就来离 -> ទើបចុះសំបុត្ររៀបការបានមួយថ្ងៃ មកលែងលះហើយ? (when spoken as a surprised question; preserve both the registration and the one-day interval).
   * 轮不到你 -> មិនដល់វេនឯងទេ!
