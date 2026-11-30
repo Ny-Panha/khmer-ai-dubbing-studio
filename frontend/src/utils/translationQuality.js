@@ -15,21 +15,21 @@ export const EXPLICIT_FILLER_KHMERS = Object.freeze([
 export const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS & NATURAL DUBBING RULES:
 - Understand the original audio emotion, speaker tone, character relationship, and surrounding dialogue before translating.
 - Choose EXACTLY ONE final, natural, concise Khmer line per sourceCueId (balancing natural spoken dialogue, lip-sync pacing, and emotional delivery — never output multiple alternatives).
-- Translate ALL spoken dialogue, interjections, repeated sounds, hesitation, laughter, coughing, crying, screaming, sighing, stuttering, and emotional vocalizations into context-aware, pronounceable Khmer phonetic expressions suitable for Edge TTS (adapt to actual emotion/context, NOT rigid fixed replacements).
-- Preserve meaningful repetitions, hesitation, and emotional intensity (NEVER skip short vocalizations or interjections merely because they contain few characters).
-- NEVER translate audible sounds into descriptive words like "សើច", "យំ", "ក្អក", or "ស្រែក" unless those words are actually spoken as dialogue.
+- Translate spoken dialogue, meaningful interjections and hesitation into natural Khmer. For standalone non-speech coughs, sneezes, breathing and pure laughter, return the corresponding Khmer sound label (not a phonetic imitation); these cues must not be synthesized. For mixed dialogue and sound effects, translate only the spoken words.
+- Preserve meaningful spoken repetitions, hesitation, and emotional intensity. Do not imitate standalone non-speech effects.
+- Use descriptive sound labels only for standalone non-speech cues, never for actual spoken dialogue.
 - Context-aware examples (adapt tone & intensity to scene):
-  * 哈哈哈 / hahaha -> ហាហាហា! / ហាហាហាហា!
+  * 哈哈哈 -> សំឡេងសើច (pure laughter; skip TTS)
   * 呵呵 / hehehe -> ហេហេហេ... / ហ៊ីហ៊ី...
   * 呢呢呢 -> អឹ... អឺ... / នែ... នែ... (តាមបរិបទស្ទាក់ស្ទើរ/អង្វរ)
   * 啊 / 呀啊 -> អា៎! / យ៉ា៎! / អូយ! (តាមអារម្មណ៍ភ្ញាក់ផ្អើល ឬឈឺចាប់)
   * 啊啊啊 -> អា៎! អា៎! អា៎!
   * 啊呃啊 -> អា៎... អឺ... អា៎!
-  * 咳咳咳 -> ខក់! ខក់! ខក់!
+  * 咳咳咳 -> សំឡេងក្អក (non-speech; skip TTS)
   * 嗯嗯嗯 -> អ៊ឹម... អ៊ឹម...
   * 哼 -> ហ៊ឹស!
   * 唉 -> ហ៊ឺ...
-- Do NOT leave untranslated Chinese, Thai, Lao, or English vocalizations (e.g. hahaha, hehehe, hmm, 哼, 唉).
+- Do not leave untranslated foreign words in spoken Khmer dialogue.
 - Preserve strict 1:1 sourceCueId mapping, character identity, and assigned voice; match original cue duration closely.`;
 
 const EXPLICIT_FILLER_SET = new Set(EXPLICIT_FILLER_KHMERS);
@@ -58,6 +58,22 @@ const DESCRIPTIVE_SOUND_LABELS = new Set([
   'ដកដង្ហើមធំ',
   'ថ្ងូរ',
 ]);
+
+export function getNonSpeechLabel(source = '') {
+  const raw = String(source || '').normalize('NFC').trim();
+  const s = raw.replace(/[\s，。！？、,.!?…~～\-—【】()[\]（）]+/gu, '');
+  if (/^(?:咳[咳嗽]*|咳嗽声|咳嗽聲|cough(?:ing)?|ahem|សំឡេងក្អក)$/iu.test(s)) return 'សំឡេងក្អក';
+  if (/^(?:打喷嚏声|打噴嚏聲|喷嚏声|噴嚏聲|阿嚏|啊嚏|sneeze|sneezing|សំឡេងកណ្ដាស់)$/iu.test(s)) return 'សំឡេងកណ្ដាស់';
+  if (/^(?:喘息声|喘息聲|呼吸声|呼吸聲|breathing|សំឡេងដកដង្ហើម)$/iu.test(s)) return 'សំឡេងដកដង្ហើម';
+  if (/^(?:哈{2,}|呵{3,}|笑声|笑聲|laughter|(?:ha){2,}|សំឡេងសើច)$/iu.test(s)) return 'សំឡេងសើច';
+  return '';
+}
+
+export function shouldSkipNonSpeechTts(seg = {}) {
+  if (!seg || typeof seg !== 'object' || seg.userAdded || seg.manualTextOverridden || seg.translationSource === 'manual') return false;
+  const source = getSegmentChineseText(seg) || String(seg.spokenAudioText || '').trim();
+  return Boolean(getNonSpeechLabel(source));
+}
 
 export function isExpressiveVocalizationSource(text = '') {
   const norm = String(text || '').normalize('NFC').trim();
@@ -229,6 +245,7 @@ export function findRepeatedJunkKhmerSet(segments = [], { maxLen = 40, minCount 
 }
 
 export function isNonChineseAsrHallucination(seg) {
+  if (shouldSkipNonSpeechTts(seg)) return false;
   if (!seg || typeof seg !== 'object') return false;
   if (seg.userOverridden || seg.voiceAssignmentSource === 'manual') return false;
 
@@ -252,6 +269,7 @@ export function isNonChineseAsrHallucination(seg) {
 }
 
 export function isSegmentTextBroken(seg, repeatedJunkSet = null) {
+  if (shouldSkipNonSpeechTts(seg)) return false;
   if (!seg || typeof seg !== 'object') return true;
   const km = getSegmentKhmerText(seg);
   const cn = getSegmentChineseText(seg);
@@ -261,6 +279,7 @@ export function isSegmentTextBroken(seg, repeatedJunkSet = null) {
 }
 
 export function isSegmentVoiceBroken(seg, { repeatedJunkSet = null, audioExistsOnDisk = null } = {}) {
+  if (shouldSkipNonSpeechTts(seg)) return false;
   if (!seg || typeof seg !== 'object') return false;
   if (isSegmentTextBroken(seg, repeatedJunkSet)) return false;
 
