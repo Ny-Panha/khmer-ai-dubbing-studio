@@ -1874,8 +1874,9 @@ function ExportSettingsPanel({
                   data-testid="btn-youtube-safe-preset"
                   onClick={() => {
                     if (isYoutubePresetActive) {
-                      // OFF: reset only the preset-controlled keys; keep user's Mirror & custom Zoom
+                      // OFF: reset all 4 YouTube Safe Edit keys cleanly (ideal for Telegram / clean uploads)
                       onSettingChange({
+                        enableMirrorFlip: false,
                         zoomScale: 1.0,
                         enableColorGrade: false,
                         youtubeSafeAudio: false,

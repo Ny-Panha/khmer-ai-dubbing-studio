@@ -185,12 +185,7 @@ export function saveGlobalVideoEditSettings(settings, { updatedAt = Date.now() }
 export function resolveEffectiveVideoEditSettings({
   episode = null,
   series = null,
-  globalRecord = null,
 } = {}) {
-  const glob = globalRecord || loadGlobalVideoEditSettingsRecord();
-  const globVe = glob?.initialized && glob?.settings ? glob.settings : null;
-  const globAt = Number(glob?.updatedAt || 0);
-
   const folderVe = series?.videoEditSettings && typeof series.videoEditSettings === 'object'
     ? series.videoEditSettings
     : null;
@@ -201,14 +196,11 @@ export function resolveEffectiveVideoEditSettings({
     : null;
   const epAt = Number(epVe?.updatedAt || 0);
 
-  if (epVe && epVe.scope === 'episode' && epAt >= folderAt && epAt >= globAt) {
+  if (epVe && epVe.scope === 'episode' && epAt >= folderAt) {
     return normalizeVideoEditSettings(epVe);
   }
-  if (folderVe && folderAt >= globAt) {
+  if (folderVe) {
     return normalizeVideoEditSettings(folderVe);
-  }
-  if (globVe) {
-    return normalizeVideoEditSettings(globVe);
   }
   if (epVe) {
     return normalizeVideoEditSettings(epVe);
@@ -1877,15 +1869,15 @@ export function addNewEpisodeToSeries(seriesId, customTitle = null) {
   const nextNum = getNextAvailableEpisodeNumber(existing);
   const safeTitle = (typeof customTitle === 'string' && customTitle.trim()) ? customTitle.trim() : null;
   const newEp = createDefaultEpisode(nextNum, safeTitle || `ភាគទី ${nextNum} (EP${nextNum})`, null, existing);
-  const inheritedVe = series.videoEditSettings || resolveEffectiveVideoEditSettings({ series });
-  if (series.videoEditSettings || loadGlobalVideoEditSettingsRecord().initialized) {
+  if (series.videoEditSettings) {
+    const inheritedVe = normalizeVideoEditSettings(series.videoEditSettings);
     newEp.videoEditSettings = {
-      ...normalizeVideoEditSettings(inheritedVe),
-      updatedAt: Number(series.videoEditSettings?.updatedAt || loadGlobalVideoEditSettingsRecord().updatedAt || Date.now()),
-      scope: series.videoEditSettings ? 'folder' : 'global',
+      ...inheritedVe,
+      updatedAt: Number(series.videoEditSettings?.updatedAt || Date.now()),
+      scope: 'folder',
     };
     newEp.voiceSettings = {
-      ...normalizeVideoEditSettings(inheritedVe),
+      ...inheritedVe,
     };
   }
 
