@@ -114,6 +114,7 @@ export function validateKhmerTranslationQuality(khmerText = '', sourceText = '')
   const km = String(khmerText || '').normalize('NFC').trim();
   const cn = String(sourceText || '').normalize('NFC').trim();
 
+  if (getNonSpeechLabel(cn) && km === getNonSpeechLabel(cn)) return { valid: true, code: null };
   if (!km) {
     return { valid: false, code: 'EMPTY_TRANSLATION', reason: 'Empty Khmer translation' };
   }
