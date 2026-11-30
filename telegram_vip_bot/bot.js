@@ -18,18 +18,31 @@ const bot = new TelegramBot(token, { polling: true });
 const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID ? String(process.env.ADMIN_CHAT_ID).trim() : null;
 let VIP_CHANNEL_ID = process.env.VIP_CHANNEL_ID ? String(process.env.VIP_CHANNEL_ID).trim() : null;
 const PLAN_NAME = process.env.PLAN_NAME || 'Dragon Town VIP 1 Month';
-const PRICE_USD = process.env.SUBSCRIPTION_PRICE_USD || '2.50';
-const PRICE_KHR = process.env.SUBSCRIPTION_PRICE_KHR || '10,000';
+const PRICE_USD = (process.env.SUBSCRIPTION_PRICE_USD || '1.00').trim();
+const PRICE_KHR = (process.env.SUBSCRIPTION_PRICE_KHR || '').trim();
 const DURATION_DAYS = parseInt(process.env.SUBSCRIPTION_DAYS || '30', 10);
 const BANK_NAME = process.env.BANK_NAME || 'ABA Bank';
-const ACCOUNT_NAME = process.env.ACCOUNT_NAME || 'PANHA NY';
+const ACCOUNT_NAME = process.env.ACCOUNT_NAME || 'NY PANHA';
 const ACCOUNT_USD = process.env.ACCOUNT_USD || '007 830 386';
-const ACCOUNT_KHR = process.env.ACCOUNT_KHR || '009 858 816';
-const KHQR_IMAGE_PATH = process.env.KHQR_IMAGE_PATH || 'assets/khqr.jpg';
+const ACCOUNT_KHR = (process.env.ACCOUNT_KHR || '').trim();
+const HAS_KHR = Boolean(PRICE_KHR && ACCOUNT_KHR);
+const KHQR_IMAGE_PATH = (process.env.KHQR_IMAGE_PATH || '').trim() || 'assets/khqr.png';
+
+function resolveKhqrPath() {
+  const configured = path.resolve(__dirname, KHQR_IMAGE_PATH);
+  if (fs.existsSync(configured)) return configured;
+  // Backward compatibility for deployments still using the old bundled filename.
+  if (configured === path.resolve(__dirname, 'assets/khqr.jpg')) {
+    const bundled = path.resolve(__dirname, 'assets/khqr.png');
+    if (fs.existsSync(bundled)) return bundled;
+  }
+  return null;
+}
 
 console.log('🤖 Dragon Town Member Bot is running...');
 console.log(`📌 Admin Chat ID: ${ADMIN_CHAT_ID || 'NOT SET'}`);
 console.log(`📌 VIP Channel ID: ${VIP_CHANNEL_ID || 'NOT SET'}`);
+console.log(`[KHQR] ${resolveKhqrPath() ? 'Image ready' : 'Image missing'} (${KHQR_IMAGE_PATH})`);
 
 // Helper: Escape HTML
 function escapeHTML(str) {
@@ -123,28 +136,37 @@ bot.onText(/\/start/, async (msg) => {
       );
     }
 
-    // Welcome message with payment information
-    const welcomeText = `🎬 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(PLAN_NAME)}!</b>\n\n` +
-      `ទស្សនារឿងភាគចិន/Anime បញ្ចូលសំឡេងខ្មែរ ច្បាស់ត្រជាក់ភ្នែក គ្មានពាណិជ្ជកម្មរំខាន ភាគថ្មីៗមុនគេ!\n\n` +
-      `💎 <b>តម្លៃសមាជិក VIP:</b>\n` +
-      `- រយៈពេល៖ <b>${DURATION_DAYS} ថ្ងៃ (១ ខែ)</b>\n` +
-      `- តម្លៃ៖ <b>$${PRICE_USD}</b> ឬ <b>${PRICE_KHR} ៛</b>\n\n` +
-      `💳 <b>ព័ត៌មានបង់ប្រាក់:</b>\n` +
-      `- ធនាគារ៖ <b>${escapeHTML(BANK_NAME)}</b>\n` +
-      `- ឈ្មោះគណនី៖ <b>${escapeHTML(ACCOUNT_NAME)}</b>\n` +
-      `- USD Account: <code>${escapeHTML(ACCOUNT_USD)}</code>\n` +
-      `- KHR Account: <code>${escapeHTML(ACCOUNT_KHR)}</code>\n\n` +
-      `📩 <b>របៀបភ្ជាប់ VIP:</b>\n` +
-      `1. ផ្ទេរប្រាក់តាមគណនីខាងលើ (ឬស្កេន KHQR)\n` +
-      `2. <b>ផ្ញើរូបភាពវិក្កយបត្រ (Payment Slip/Screenshot)</b> ចូលមកក្នុង Chat នេះ\n` +
-      `3. ប្រព័ន្ធនឹងផ្ទៀងផ្ទាត់ និងផ្ញើ <b>Link ចូល VIP ជូនភ្លាមៗ!</b>`;
+    // USD is the primary plan; KHR is shown only when both optional settings exist.
+    const price = `<b>$${escapeHTML(PRICE_USD)}</b>` + (HAS_KHR ? ` / <b>${escapeHTML(PRICE_KHR)} ៛</b>` : '');
+    const paymentInfo = `🎬 <b>${escapeHTML(PLAN_NAME)}</b>\n` +
+      `រឿងចិន និង Anime បញ្ចូលសំឡេងខ្មែរ\n\n` +
+      `💎 ${price} · <b>${DURATION_DAYS} ថ្ងៃ</b>\n\n` +
+      `💳 <b>ព័ត៌មានបង់ប្រាក់</b>\n` +
+      `${escapeHTML(BANK_NAME)} · ${escapeHTML(ACCOUNT_NAME)}\n` +
+      `USD: <code>${escapeHTML(ACCOUNT_USD)}</code>\n` +
+      (HAS_KHR ? `KHR: <code>${escapeHTML(ACCOUNT_KHR)}</code>\n` : '') +
+      `\n`;
+    const paymentSteps = `📩 <b>របៀបចូល VIP</b>\n` +
+      `1. ផ្ញើរូបវិក្កយបត្រមកក្នុង Chat នេះ។\n` +
+      `2. រង់ចាំ Admin ផ្ទៀងផ្ទាត់ការបង់ប្រាក់។\n` +
+      `3. ទទួល Link ចូលក្រុម VIP។`;
 
-    const khqrPath = path.resolve(__dirname, KHQR_IMAGE_PATH);
-    if (fs.existsSync(khqrPath)) {
-      await bot.sendPhoto(chatId, khqrPath, { caption: welcomeText, parse_mode: 'HTML' });
+    const khqrPath = resolveKhqrPath();
+    if (khqrPath) {
+      try {
+        await bot.sendPhoto(chatId, khqrPath, {
+          caption: paymentInfo + `ស្កេន KHQR (USD) ឬផ្ទេរតាមគណនីខាងលើ។\n\n` + paymentSteps,
+          parse_mode: 'HTML',
+        });
+        return;
+      } catch (err) {
+        console.warn('[KHQR] sendPhoto failed:', err.code || 'unknown');
+      }
     } else {
-      await bot.sendMessage(chatId, welcomeText, { parse_mode: 'HTML' });
+      console.warn(`[KHQR] Image not found: ${KHQR_IMAGE_PATH}`);
     }
+    // Keep payment instructions usable if the image cannot be sent.
+    await bot.sendMessage(chatId, paymentInfo + `សូមផ្ទេរតាមគណនីខាងលើ (QR មិនអាចបង្ហាញបាន)។\n\n` + paymentSteps, { parse_mode: 'HTML' });
   } catch (err) {
     console.error('Error in /start:', err.message);
   }
