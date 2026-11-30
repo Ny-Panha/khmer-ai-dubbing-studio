@@ -212,6 +212,7 @@ async function buildBatchMontageAndAudio({
   padBeforeSec = 0.5,
   padAfterSec = 0.5,
   audioBitrate = '48k',
+  temporalVideoPath = null,
   signal = null,
 }) {
   const batchDir = path.join(workDir, `batch_${batchIndex}`);
@@ -227,11 +228,41 @@ async function buildBatchMontageAndAudio({
     ? Math.max(0, minStart - startOffsetSec)
     : minStart;
 
+  // Recheck only suspect multi-face cues using three ordered frames from the
+  // original video. Audio remains the primary evidence; strips are advisory.
+  const temporalPaths = new Map();
+  if (temporalVideoPath && fs.existsSync(temporalVideoPath)) {
+    const sampleTimes = new Map();
+    for (const it of batchItems) {
+      if (Number(it.visual?.faceCount || 0) < 2) continue;
+      const start = Number(it.cue.startSec || 0);
+      const end = Number(it.cue.endSec || start);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end - start < 0.25) continue;
+      sampleTimes.set(it.cue.sourceCueId, [0.2, 0.5, 0.8].map(r => Number((start + (end - start) * r).toFixed(2))));
+    }
+    if (sampleTimes.size) {
+      try {
+        const frameDir = path.join(batchDir, 'temporal');
+        fs.mkdirSync(frameDir, { recursive: true });
+        const times = [...new Set([...sampleTimes.values()].flat())];
+        const frames = await extractFramesAtTimestamps(temporalVideoPath, times, frameDir, { signal });
+        const frameMap = new Map((frames || []).filter(x => x?.filePath && Number.isFinite(x.timestampSec)).map(x => [Number(x.timestampSec).toFixed(2), x.filePath]));
+        for (const [id, ts] of sampleTimes) {
+          const files = ts.map(t => frameMap.get(t.toFixed(2))).filter(Boolean);
+          if (files.length === ts.length && new Set(files).size === files.length) temporalPaths.set(id, files);
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+        console.warn('[SpeakerID] Temporal frames unavailable:', err.message);
+      }
+    }
+  }
   const montagePayload = batchItems.map((it, slotIdx) => {
     const relStart = Math.max(0, Number(it.cue.startSec || 0) - minStart);
     const relEnd = Math.max(relStart, Number(it.cue.endSec || relStart + 1) - minStart);
     return {
       thumbPath: it.visual?.thumbPath || null,
+      samplePaths: temporalPaths.get(it.cue.sourceCueId) || [],
       label: `#${slotIdx + 1} ${relStart.toFixed(1)}-${relEnd.toFixed(1)}s`,
     };
   });
@@ -239,12 +270,12 @@ async function buildBatchMontageAndAudio({
 
   const workerPath = path.resolve(__dirname, '../../workers/cue_visual_probe.py');
   const montagePromise = (async () => {
-    if (fs.existsSync(workerPath) && batchItems.some((it) => it.visual?.thumbPath && fs.existsSync(it.visual.thumbPath))) {
+    if (fs.existsSync(workerPath) && montagePayload.some(it => it.samplePaths.length || (it.thumbPath && fs.existsSync(it.thumbPath)))) {
       try {
         const pyBin = resolvePythonBinary();
         const proc = await spawnAsync(
           pyBin,
-          [workerPath, '--mode', 'montage', '--cues', montageJson, '--output', montageOut, '--cols', '3'],
+          [workerPath, '--mode', 'montage', '--cues', montageJson, '--output', montageOut, '--cols', '3', ...(temporalPaths.size ? ['--cell_w', '480', '--cell_h', '810'] : [])],
           { timeoutMs: 25000, signal }
         );
         return proc.code === 0 && fs.existsSync(montageOut) && fs.statSync(montageOut).size > 200;
@@ -293,7 +324,7 @@ async function buildBatchMontageAndAudio({
   };
 }
 
-const CHARACTER_RECOGNITION_VERSION = 'v3_dynamic_uncontaminated';
+const CHARACTER_RECOGNITION_VERSION = 'v4_active_speaker';
 
 function isUnnamedCharacterId(id = '') {
   const s = String(id || '').trim().toLowerCase();
@@ -472,7 +503,7 @@ function buildVerificationPrompt({ batchItems, sliceStartSec, contextBefore, con
       const vis = it.visual;
       const clusterTag = (!c.bgmSuspected && c.acousticClusterId) ? c.acousticClusterId : 'none';
       const audioHint = formatAuxAudioHint(c, vis);
-      return `${slotIdx + 1}. sourceCueId="${c.sourceCueId}" | sceneTime=${relStart}s-${relEnd}s (dur=${durSec}s) | frameCell=#${slotIdx + 1} | faces=${vis ? vis.faceCount : '?'} | shotCut=${vis?.sceneCutFromPrev ? 'YES' : 'no'} | audioHint=${audioHint} | voiceCluster=${clusterTag} | zh="${c.chineseText}"`;
+      return `${slotIdx + 1}. sourceCueId="${c.sourceCueId}" | sceneTime=${relStart}s-${relEnd}s (dur=${durSec}s) | frameCell=#${it.frameCell || slotIdx + 1} | faces=${vis ? vis.faceCount : '?'} | shotCut=${vis?.sceneCutFromPrev ? 'YES' : 'no'} | audioHint=${audioHint} | voiceCluster=${clusterTag} | zh="${c.chineseText}"`;
     })
     .join('\n');
 
@@ -561,7 +592,7 @@ function buildFocusedRecheckPrompt({ batchItems, sliceStartSec, contextBefore, c
     .join('\n');
 
   return `FOCUSED SECOND-OPINION CHARACTER & SPEAKER VERIFICATION (TARGETED AUDIT).
-Re-listen VERY CAREFULLY to the crisp audio clip (scene_audio.mp3 starting at 0.00s) and inspect frames_grid.jpg together with the surrounding turns below to resolve ONLY these flagged cues.
+Re-listen VERY CAREFULLY to the crisp audio clip (scene_audio.mp3 starting at 0.00s) and inspect frames_grid.jpg together with the surrounding turns below to resolve ONLY these flagged cues. Some numbered cells contain three ordered frames (top to bottom: early, middle, late). Compare the mouth/jaw changes of each visible person across those frames against the actual voice. A silent listener, a larger face, a person being addressed, or camera movement is NOT proof of the speaker. If the evidence is unclear, return UNKNOWN/isAmbiguous rather than a confident guess.
 
 KNOWN CAST:
 ${castLines}
@@ -626,6 +657,15 @@ function findSuspectCuesForFocusedRecheck(preliminary = [], mmResults = new Map(
     if (!mm || mm.isAmbiguous || mm.speakerGender === 'UNKNOWN' || mm.confidence < 0.65) {
       flaggedIndices.add(i);
       reasonsByCueId.set(c.sourceCueId, !mm ? 'missing_pass1' : `unresolved_or_low_conf(${mm.speakerGender},${mm.confidence})`);
+      continue;
+    }
+
+    if (Number(item.visual?.faceCount || 0) >= 2 &&
+        (mm.confidence < 0.85 || Number(mm.voiceGenderConfidence ?? mm.confidence) < 0.85 ||
+         Number(mm.characterIdentityConfidence ?? mm.confidence) < 0.85 ||
+         (normalizeGenderToken(c.acousticGender) !== 'UNKNOWN' && normalizeGenderToken(c.acousticGender) !== mm.speakerGender))) {
+      flaggedIndices.add(i);
+      reasonsByCueId.set(c.sourceCueId, 'multiple_visible_faces_uncertain_active_speaker');
       continue;
     }
 
@@ -789,7 +829,7 @@ function buildCueGroupsForVerification(indexedItems = [], maxBatchSize = 18, max
  * Step 1 Multimodal Speaker Identification & Verification.
  * Preserves strict 1:1 cue mapping (never adds, removes, or merges cues).
  */
-const SPEAKER_ID_CACHE_VERSION = 'v1';
+const SPEAKER_ID_CACHE_VERSION = 'v2_active_speaker';
 const SPEAKER_ID_BATCH_CONCURRENCY = 5;
 const SPEAKER_ID_CACHED_FIELDS = Object.freeze([
   'speaker',
@@ -1031,6 +1071,7 @@ async function identifySpeakersForCues({
     const castIndex = buildKnownCastIndex(seriesSpeakerMap, castRegistry, { seriesId });
     const clusterVerifiedCounts = new Map();
     const mmResults = new Map();
+    const multiFaceRecheckRequired = new Set();
     const preliminary = workingCues.map((cue, idx) => {
       const visual = visualMap.get(cue.sourceCueId) || null;
       const isManual = Boolean(cue.userOverridden || cue.voiceAssignmentSource === 'manual' || cue.voiceOverride);
@@ -1102,7 +1143,7 @@ async function identifySpeakersForCues({
           if (!cid || (targetIds && !targetIds.has(cid))) continue;
           const mmGender = normalizeGenderToken(rc.speakerGender || rc.gender);
           const mmCharGender = normalizeGenderToken(rc.characterGender || rc.speakerGender || rc.gender);
-          const mmConf = typeof rc.confidence === 'number' ? Math.max(0, Math.min(1, rc.confidence)) : (mmGender === 'UNKNOWN' ? 0.45 : 0.85);
+          const mmConf = Number.isFinite(rc.confidence) ? Math.max(0, Math.min(1, rc.confidence)) : 0.45;
           const voiceGenderConfidence = typeof rc.voiceGenderConfidence === 'number'
             ? Math.max(0, Math.min(1, rc.voiceGenderConfidence))
             : mmConf;
@@ -1183,7 +1224,8 @@ async function identifySpeakersForCues({
             !isGenericSpeakerName(resolvedName) &&
             !isEpisodicRoleSpeakerName(resolvedName) &&
             mmGender !== 'UNKNOWN' &&
-            mmConf >= 0.75 &&
+            mmConf >= 0.75 && voiceGenderConfidence >= 0.75 && characterIdentityConfidence >= 0.75 &&
+            (isRecheck || Number(preliminary.find(it => it.cue.sourceCueId === cid)?.visual?.faceCount || 0) < 2) &&
             !rc.isAmbiguous
           ) {
             const aliasKey = normalizeCharacterAliasKey(resolvedName);
@@ -1335,7 +1377,7 @@ async function identifySpeakersForCues({
             for (let s = 0; s < missingItems.length; s += RETRY_CHUNK_SIZE) {
               const retryChunk = missingItems.slice(s, s + RETRY_CHUNK_SIZE);
               const retryPrompt = buildVerificationPrompt({
-                batchItems: retryChunk,
+                batchItems: retryChunk.map(it => ({ ...it, frameCell: batch.indexOf(it) + 1 })),
                 sliceStartSec,
                 contextBefore,
                 contextAfter,
@@ -1375,6 +1417,9 @@ async function identifySpeakersForCues({
 
       // 3b. Targeted Selective Micro-Verification ONLY for unresolved / acoustic-conflicted / suspicious-system cues
       const { suspectItems, reasonsByCueId } = findSuspectCuesForFocusedRecheck(preliminary, mmResults);
+      for (const item of suspectItems) {
+        if (Number(item.visual?.faceCount || 0) >= 2) multiFaceRecheckRequired.add(item.cue.sourceCueId);
+      }
       if (suspectItems.length > 0) {
         const recheckGroups = buildCueGroupsForVerification(suspectItems, 6, 22).slice(0, 8);
         log(`Focused re-check on ${suspectItems.length} flagged cue(s) in ${recheckGroups.length} compact group(s)`);
@@ -1416,6 +1461,7 @@ async function identifySpeakersForCues({
             padBeforeSec: 2.0,
             padAfterSec: 2.0,
             audioBitrate: '64k',
+            temporalVideoPath: videoPath,
             signal,
           });
 
@@ -1700,6 +1746,22 @@ async function identifySpeakersForCues({
         }
       }
 
+      // Never lock a visible listener as the speaker after a failed/omitted
+      // focused recheck. Do not use a face-only or name-only fallback in a
+      // multi-person shot. Keep uncertain assignments explicitly unresolved.
+      const multiFace = Number(visual?.faceCount || 0) >= 2;
+      if (!localMatch && multiFace && (
+        !mm || mm.isAmbiguous || mm.speakerGender === 'UNKNOWN' ||
+        Number(mm.voiceGenderConfidence ?? mm.confidence) < 0.75 ||
+        Number(mm.characterIdentityConfidence ?? mm.confidence) < 0.75 ||
+        (multiFaceRecheckRequired.has(cue.sourceCueId) && (!mm.rechecked || mm.confidence < 0.75))
+      )) {
+        finalGender = 'UNKNOWN';
+        confidence = 0.45;
+        candidateName = '';
+        resolvedSource = 'review_needed';
+        reason = 'Active speaker uncertain in multi-face shot';
+      }
       const isVerified = finalGender === 'MALE' || finalGender === 'FEMALE';
       const voiceGender = isVerified ? finalGender.toLowerCase() : 'unknown';
       const speakerName = normalizeSpeakerName(candidateName || 'តួអង្គ', voiceGender);
@@ -2155,6 +2217,7 @@ async function rescanEpisodeOrSeriesCharacters({
       episodeId: ep.id,
       seriesSpeakerMap: runningSeriesMap,
       castRegistry: clearStaleRegistry ? manualGlossaryChars : (seriesMeta.glossary?.characters || []),
+      forceSpeakerId: true,
       signal,
       geminiGenerateFn,
       visualProbeFn,
@@ -2178,7 +2241,8 @@ async function rescanEpisodeOrSeriesCharacters({
 
       const oldVoice = String(origSeg.voiceOverride || origSeg.khmerVoiceId || origSeg.voiceId || origSeg.voice || '').trim();
       const discoveredVoice = String(freshCue.khmerVoiceId || freshCue.voiceId || oldVoice || getDefaultVoiceForGender(freshCue.speakerGender)).trim();
-      const nextVoice = origSeg.voiceOverride ? String(origSeg.voiceOverride).trim() : discoveredVoice;
+      // An unresolved re-scan must not replace existing audio with a guessed fallback voice.
+      const nextVoice = origSeg.voiceOverride ? String(origSeg.voiceOverride).trim() : (freshCue.speakerReviewNeeded && oldVoice ? oldVoice : discoveredVoice);
       const voiceChanged = Boolean(oldVoice && nextVoice && oldVoice !== nextVoice);
 
       if (voiceChanged) {
