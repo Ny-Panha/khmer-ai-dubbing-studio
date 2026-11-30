@@ -1503,15 +1503,18 @@ function resolveBatchTranslationMatches(translations = [], expectedItems = []) {
   return matches;
 }
 
-function applyBatchTranslations({ batchSlice, dialogueList, dialoguePayload, batchOffset, parsed, isFastOcrMode }) {
+function applyBatchTranslations({ batchSlice, dialogueList, dialoguePayload, batchOffset, globalIndices = null, parsed, isFastOcrMode }) {
   const translations = extractSegmentsFromParsedResponse(parsed);
   const castRegistry = Array.isArray(parsed?.castRegistry) ? parsed.castRegistry : [];
-  const expectedItems = batchSlice.map((seg, i) => ({
-    index: batchOffset + i + 1,
-    segmentId: dialoguePayload[i]?.segmentId ?? (batchOffset + i + 1),
-    id: dialoguePayload[i]?.segmentId ?? (batchOffset + i + 1),
-    ...(seg?.sourceCueId ? { sourceCueId: seg.sourceCueId } : {}),
-  }));
+  const expectedItems = batchSlice.map((seg, i) => {
+    const gIdx = Array.isArray(globalIndices) ? globalIndices[i] : (batchOffset + i);
+    return {
+      index: gIdx + 1,
+      segmentId: dialoguePayload[i]?.segmentId ?? (gIdx + 1),
+      id: dialoguePayload[i]?.segmentId ?? (gIdx + 1),
+      ...(seg?.sourceCueId ? { sourceCueId: seg.sourceCueId } : {}),
+    };
+  });
   const matchedTranslations = resolveBatchTranslationMatches(translations, expectedItems);
 
   let appliedCount = 0;
@@ -1519,18 +1522,20 @@ function applyBatchTranslations({ batchSlice, dialogueList, dialoguePayload, bat
 
   for (let i = 0; i < batchSlice.length; i++) {
     const t = matchedTranslations[i];
-    const targetSeg = dialogueList[batchOffset + i];
+    const gIdx = Array.isArray(globalIndices) ? globalIndices[i] : (batchOffset + i);
+    const localIdx = gIdx - batchOffset;
+    const targetSeg = dialogueList[gIdx];
     if (!targetSeg) continue;
     if (t) {
       const maxWords = dialoguePayload[i]?.maxKhmerWords || 10;
-      const ok = applyTranslatedSegmentResult(targetSeg, t, maxWords, batchOffset + i, { isFastOcrMode, castRegistry });
+      const ok = applyTranslatedSegmentResult(targetSeg, t, maxWords, gIdx, { isFastOcrMode, castRegistry });
       if (ok) {
         appliedCount++;
       } else {
-        missingLocalIndices.push(i);
+        missingLocalIndices.push(localIdx);
       }
     } else {
-      missingLocalIndices.push(i);
+      missingLocalIndices.push(localIdx);
     }
   }
 

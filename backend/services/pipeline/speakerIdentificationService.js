@@ -783,6 +783,131 @@ function buildCueGroupsForVerification(indexedItems = [], maxBatchSize = 18, max
  * Step 1 Multimodal Speaker Identification & Verification.
  * Preserves strict 1:1 cue mapping (never adds, removes, or merges cues).
  */
+const SPEAKER_ID_CACHE_VERSION = 'v1';
+const SPEAKER_ID_BATCH_CONCURRENCY = 3;
+const SPEAKER_ID_CACHED_FIELDS = Object.freeze([
+  'speaker',
+  'speakerName',
+  'speakerId',
+  'characterId',
+  'speakerGender',
+  'voiceGender',
+  'gender',
+  'characterGender',
+  'voiceActorTimbre',
+  'voiceId',
+  'khmerVoiceId',
+  'voice',
+  'speakerConfidence',
+  'recognitionConfidence',
+  'genderConfidence',
+  'voiceGenderConfidence',
+  'characterIdentityConfidence',
+  'characterNameConfidence',
+  'hasVerifiedName',
+  'nameEvidence',
+  'deliveryType',
+  'voiceAssignmentSource',
+  'speakerSource',
+  'speakerStatus',
+  'speakerVerified',
+  'speakerReviewNeeded',
+  'unverifiedSpeaker',
+  'aliases',
+  'visualAppearance',
+  'voiceTimbreDesc',
+  'speakerEvidence',
+  'recognitionEvidence',
+  'pitchHz',
+  'pitchIqr',
+  'acousticGender',
+  'acousticConfidence',
+  'acousticClusterId',
+  'bgmSuspected',
+  'voicedRatio',
+  'internalSpeakerTurns',
+  'hasMultipleSpeakers',
+]);
+
+function getSpeakerIdCachePath({ sourceMediaFingerprint, videoPath, startOffsetSec = 0, durationSec = 0, mode = 'dialogue', narratorGender = 'male', cues = [] }) {
+  const mediaKey = String(sourceMediaFingerprint || videoPath || '').trim();
+  if (!mediaKey || !Array.isArray(cues) || cues.length === 0) return null;
+  const cueSig = cues.map((c) => `${c.sourceCueId}::${c.chineseText || ''}`).join('\n');
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${SPEAKER_ID_CACHE_VERSION}__${mediaKey}__${startOffsetSec}__${durationSec}__${mode}__${narratorGender}__${cueSig}`)
+    .digest('hex')
+    .slice(0, 20);
+  const cacheDir = path.join(__dirname, '..', '..', 'uploads', 'cache', 'speaker_id');
+  return path.join(cacheDir, `spkid_${hash}.json`);
+}
+
+function loadSpeakerIdCache(cachePath, workingCues = []) {
+  if (!cachePath || !fs.existsSync(cachePath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    if (
+      !parsed ||
+      parsed.version !== SPEAKER_ID_CACHE_VERSION ||
+      !Array.isArray(parsed.cues) ||
+      parsed.cues.length !== workingCues.length
+    ) {
+      return null;
+    }
+    const mergedCues = workingCues.map((cue, idx) => {
+      const cached = parsed.cues[idx];
+      if (!cached || String(cached.sourceCueId) !== String(cue.sourceCueId)) return null;
+      const isManual = Boolean(cue.userOverridden || cue.manualCharacterOverridden || cue.voiceAssignmentSource === 'manual' || cue.voiceOverride);
+      if (isManual) return cue;
+      const patch = {};
+      for (const field of SPEAKER_ID_CACHED_FIELDS) {
+        if (cached[field] !== undefined) patch[field] = cached[field];
+      }
+      return { ...cue, ...patch };
+    });
+    if (mergedCues.some((c) => !c)) return null;
+    return {
+      cues: mergedCues,
+      castRegistry: Array.isArray(parsed.castRegistry) ? parsed.castRegistry : [],
+      geminiCallsCount: 0,
+      fromCache: true,
+      stats: {
+        totalCues: mergedCues.length,
+        resolvedCount: mergedCues.filter((c) => c.speakerVerified === true || c.speakerStatus === 'verified').length,
+        reviewNeededCount: mergedCues.filter((c) => c.speakerReviewNeeded === true).length,
+        geminiCallsCount: 0,
+        visualProbedCount: 0,
+        fromCache: true,
+      },
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveSpeakerIdCache(cachePath, finalCues = [], castRegistry = []) {
+  if (!cachePath || !Array.isArray(finalCues) || finalCues.length === 0) return;
+  try {
+    const dir = path.dirname(cachePath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const compactCues = finalCues.map((c) => {
+      const out = { sourceCueId: c.sourceCueId };
+      for (const field of SPEAKER_ID_CACHED_FIELDS) {
+        if (c[field] !== undefined) out[field] = c[field];
+      }
+      return out;
+    });
+    fs.writeFileSync(
+      cachePath,
+      JSON.stringify({ version: SPEAKER_ID_CACHE_VERSION, updatedAt: Date.now(), count: compactCues.length, cues: compactCues, castRegistry }, null, 2),
+      'utf8'
+    );
+  } catch (_) {}
+}
+
+/**
+ * Full Step 1 Multimodal Speaker & Gender Identification entry point.
+ */
 async function identifySpeakersForCues({
   cues = [],
   videoPath = null,
@@ -799,6 +924,7 @@ async function identifySpeakersForCues({
   castRegistry = [],
   narratorGender = 'male',
   includeGroundTruthValidation = false,
+  forceSpeakerId = false,
   signal = null,
   aiClient = null,
   visualProbeFn = null,
@@ -820,6 +946,19 @@ async function identifySpeakersForCues({
       chineseText,
     };
   });
+
+  // 0. Reuse valid episode-level Speaker ID disk cache (0 Gemini calls, ~2ms) when not forced or mocked in tests
+  const canUseSpeakerCache = Boolean(!forceSpeakerId && !geminiGenerateFn && !visualProbeFn && !includeGroundTruthValidation && (sourceMediaFingerprint || videoPath));
+  const speakerCachePath = canUseSpeakerCache
+    ? getSpeakerIdCachePath({ sourceMediaFingerprint, videoPath, startOffsetSec, durationSec, mode, narratorGender, cues: workingCues })
+    : null;
+  if (speakerCachePath) {
+    const cachedResult = loadSpeakerIdCache(speakerCachePath, workingCues);
+    if (cachedResult) {
+      log(`⚡ Reused verified Speaker ID cache (${cachedResult.cues.length} cues, 0 Gemini calls)`);
+      return cachedResult;
+    }
+  }
 
   // 1. Local Acoustic Analysis + Diarization Clustering FIRST (zero Gemini API calls)
   // Note: enrichCuesWithAcousticPitch extracts full 0..end if startOffsetSec=0 on full videoPath
@@ -1108,7 +1247,7 @@ async function identifySpeakersForCues({
         return Array.isArray(parsed?.cues) ? parsed.cues : [];
       };
 
-      for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+      const runPass1Batch = async (bIdx, knownCastSnapshot) => {
         if (signal?.aborted) throw createAbortError('Speaker identification aborted');
         const batch = batches[bIdx];
         const firstIdx = batch[0].idx;
@@ -1142,7 +1281,7 @@ async function identifySpeakersForCues({
           sliceStartSec,
           contextBefore,
           contextAfter,
-          knownCastList: Array.from(new Map(Array.from(castIndex.values()).map((c) => [c.speakerId, c])).values()),
+          knownCastList: knownCastSnapshot,
         });
 
         try {
@@ -1166,10 +1305,11 @@ async function identifySpeakersForCues({
 
           const batchTargetIds = new Set(batch.map((it) => it.cue.sourceCueId));
           const returnedCues = await callGeminiVerification([...mediaParts, { text: promptText }], batch, `batch_${bIdx + 1}`);
-          ingestReturnedCues(returnedCues, batchTargetIds);
+          const returnedIds = new Set(returnedCues.map((rc) => String(rc?.sourceCueId || '').trim()).filter(Boolean));
 
-          // Strict 1:1 check: retry any omitted cues in chunks of 5 so large malformed JSON batches recover cleanly
-          const missingItems = batch.filter((it) => !mmResults.has(it.cue.sourceCueId));
+          // Strict 1:1 check: retry ONLY omitted cues in chunks of 5
+          const retryReturnedAll = [];
+          const missingItems = batch.filter((it) => !returnedIds.has(it.cue.sourceCueId));
           if (missingItems.length > 0) {
             const RETRY_CHUNK_SIZE = 5;
             for (let s = 0; s < missingItems.length; s += RETRY_CHUNK_SIZE) {
@@ -1179,16 +1319,37 @@ async function identifySpeakersForCues({
                 sliceStartSec,
                 contextBefore,
                 contextAfter,
-                knownCastList: Array.from(new Map(Array.from(castIndex.values()).map((c) => [c.speakerId, c])).values()),
+                knownCastList: knownCastSnapshot,
               });
-              const missingIds = new Set(retryChunk.map((it) => it.cue.sourceCueId));
               const retryCues = await callGeminiVerification([...mediaParts, { text: retryPrompt }], retryChunk, `batch_${bIdx + 1}_retry_${Math.floor(s / RETRY_CHUNK_SIZE) + 1}`);
-              ingestReturnedCues(retryCues, missingIds);
+              retryReturnedAll.push({ cues: retryCues, targetIds: new Set(retryChunk.map((it) => it.cue.sourceCueId)) });
             }
           }
+          return { returnedCues, batchTargetIds, retryReturnedAll };
         } catch (batchErr) {
           if (batchErr?.name === 'AbortError' || signal?.aborted) throw batchErr;
           console.warn(`[SpeakerID] Batch ${bIdx + 1} Gemini fallback notice:`, batchErr.message);
+          return null;
+        }
+      };
+
+      // Execute Pass 1 batches in bounded parallel waves (3x faster wall time, 0 extra requests, deterministic cast propagation)
+      const pass1Concurrency = geminiGenerateFn ? 1 : SPEAKER_ID_BATCH_CONCURRENCY;
+      for (let wStart = 0; wStart < batches.length; wStart += pass1Concurrency) {
+        if (signal?.aborted) throw createAbortError('Speaker identification aborted');
+        const knownCastSnapshot = Array.from(new Map(Array.from(castIndex.values()).map((c) => [c.speakerId, c])).values());
+        const waveEnd = Math.min(batches.length, wStart + pass1Concurrency);
+        const wavePromises = [];
+        for (let bIdx = wStart; bIdx < waveEnd; bIdx++) {
+          wavePromises.push(runPass1Batch(bIdx, knownCastSnapshot));
+        }
+        const waveResults = await Promise.all(wavePromises);
+        for (const res of waveResults) {
+          if (!res) continue;
+          ingestReturnedCues(res.returnedCues, res.batchTargetIds);
+          for (const retryRes of res.retryReturnedAll) {
+            ingestReturnedCues(retryRes.cues, retryRes.targetIds);
+          }
         }
       }
 
@@ -1706,9 +1867,14 @@ async function identifySpeakersForCues({
       };
     });
 
+    const finalCastRegistry = Array.from(outCastMap.values());
+    if (speakerCachePath && finalCues.length > 0) {
+      saveSpeakerIdCache(speakerCachePath, finalCues, finalCastRegistry);
+    }
+
     return {
       cues: finalCues,
-      castRegistry: Array.from(outCastMap.values()),
+      castRegistry: finalCastRegistry,
       geminiCallsCount,
       ...(dualAccuracyProvided ? {
         dualAccuracyProvided: true,
@@ -2071,6 +2237,9 @@ async function rescanEpisodeOrSeriesCharacters({
 
 module.exports = {
   identifySpeakersForCues,
+  getSpeakerIdCachePath,
+  loadSpeakerIdCache,
+  saveSpeakerIdCache,
   buildVerifiedSeriesSpeakerMapPatch,
   rescanEpisodeOrSeriesCharacters,
   normalizeCharacterAliasKey,

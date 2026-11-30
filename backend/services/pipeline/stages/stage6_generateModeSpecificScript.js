@@ -361,20 +361,28 @@ async function generateModeSpecificScript({
         throw createStage6AbortError(`Stage 6 Mode A aborted before batch ${batchNum}/${totalBatches}`);
       }
 
-      // If all segments in this batch are already validly translated (from cache, prior pass, or manual text edit), skip Gemini call.
-      // Never let automatic speaker verification or voice/character-only overrides block missing translations!
-      const batchNeedsTranslation = batchSlice.some((s) =>
-        (!s.khmerTranslatedText || isPlaceholderTranslationText(s.khmerTranslatedText, s.originalChineseText || s.chineseText || s.originalText || '')) ||
-        (isForce && !hasManualTextOverride(s))
-      );
-      if (!batchNeedsTranslation) {
+      // Only send cues that actually need translation (never re-translate completed valid cached/resumed/manual cues)
+      const pendingBatchEntries = [];
+      for (let idx = 0; idx < batchSlice.length; idx++) {
+        const s = batchSlice[idx];
+        const segCn = s?.originalChineseText || s?.chineseText || s?.originalText || '';
+        const needsTranslation =
+          !s?.khmerTranslatedText ||
+          isPlaceholderTranslationText(s.khmerTranslatedText, segCn) ||
+          (isForce && !hasManualTextOverride(s));
+        if (needsTranslation) {
+          pendingBatchEntries.push({ seg: s, globalIdx: b + idx });
+        }
+      }
+      if (pendingBatchEntries.length === 0) {
         console.log(`[Stage 6 Mode A] ⚡ Batch ${batchNum}/${totalBatches} already 100% translated (Reusing verified cache).`);
         return true;
       }
 
-      console.log(`[Stage 6 Mode A] ⏳ កំពុងបកប្រែ Batch ទី ${batchNum}/${totalBatches} (បន្ទាត់ ${b + 1} -> ${Math.min(dialogueList.length, b + TRANSLATION_BATCH)})...`);
-      const dialoguePayload = batchSlice.map((s, idx) => {
-        const globalIdx = b + idx;
+      const pendingSlice = pendingBatchEntries.map((e) => e.seg);
+      const pendingGlobalIndices = pendingBatchEntries.map((e) => e.globalIdx);
+      console.log(`[Stage 6 Mode A] ⏳ កំពុងបកប្រែ Batch ទី ${batchNum}/${totalBatches} (${pendingSlice.length}/${batchSlice.length} ឃ្លាត្រូវបកប្រែ, បន្ទាត់ ${b + 1} -> ${Math.min(dialogueList.length, b + TRANSLATION_BATCH)})...`);
+      const dialoguePayload = pendingBatchEntries.map(({ seg: s, globalIdx }) => {
         const nextSeg = dialogueList[globalIdx + 1];
         const rawDur = typeof s.duration === 'number' && s.duration > 0
           ? s.duration
@@ -632,15 +640,16 @@ Return JSON ONLY matching this schema:
 
             const parsed = parseJsonResponseText(resp);
             const { appliedCount, missingLocalIndices } = applyBatchTranslations({
-              batchSlice,
+              batchSlice: pendingSlice,
               dialogueList,
               dialoguePayload,
               batchOffset: b,
+              globalIndices: pendingGlobalIndices,
               parsed,
               isFastOcrMode,
             });
 
-            if (appliedCount === 0 && batchSlice.length > 0) {
+            if (appliedCount === 0 && pendingSlice.length > 0) {
               throw new Error(`Model '${candidateModel}' returned 0 usable Khmer translations for Batch ${batchNum}`);
             }
 
