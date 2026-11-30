@@ -581,7 +581,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     const models = [];
     const aiClient = { models: { generateContent: async ({ model, contents }) => {
       models.push(model);
-      const input = JSON.parse(contents[0].split('\\n').at(-1));
+      const input = JSON.parse(contents[0].split('\n').at(-1));
       sizes.push(input.length);
       return { text: JSON.stringify(input.map(s => ({ id: s.id, sourceCueId: s.sourceCueId, decision: s.mustFix ? 'fix' : 'keep', ...(s.mustFix ? { khmerText: 'មិនអីទេឬ?' } : {}) }))) };
     } } };
