@@ -5,6 +5,8 @@ const {
   containsChineseHanzi,
   containsForeignScriptLeak,
   isExpressiveVocalizationSource,
+  getNonSpeechLabel,
+  shouldSkipNonSpeechTts,
   isPureDescriptiveSoundLabel,
   validateKhmerTranslationQuality,
 } = require('../../../utils/translationQuality');
@@ -50,6 +52,11 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
     }
     const origChinese = String(seg.originalChineseText || seg.originalText || '').trim();
     let khmerText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
+    if (shouldSkipNonSpeechTts(seg)) {
+      khmerText = getNonSpeechLabel(origChinese || seg.spokenAudioText);
+      seg.skipTTS = true;
+      seg.ttsStatus = 'skipped_non_speech';
+    }
     const hadThaiOrLaoBeforeClean = /[\u0E00-\u0EFF]/.test(khmerText);
 
     // Purge any accidental Thai/Lao characters or loanwords from Khmer translation
@@ -77,7 +84,7 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
     const hasChineseLeak = Boolean(khmerText) && containsChineseHanzi(khmerText);
     const hasForeignLeak = Boolean(khmerText) && containsForeignScriptLeak(khmerText);
     const isDescriptiveSoundSubstitution = Boolean(
-      origChinese &&
+      !shouldSkipNonSpeechTts(seg) && origChinese &&
       khmerText &&
       isExpressiveVocalizationSource(origChinese) &&
       isPureDescriptiveSoundLabel(khmerText)
