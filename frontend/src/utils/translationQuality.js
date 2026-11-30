@@ -114,6 +114,15 @@ export function validateKhmerTranslationQuality(khmerText = '', sourceText = '')
     return { valid: false, code: 'DESCRIPTIVE_SOUND_LABEL', reason: 'Descriptive sound label used for vocalization' };
   }
 
+
+  // Narrow regression guard: this idiomatic challenge asks whether someone
+  // concedes/is convinced, not whether something is necessary. Do not
+  // prescribe a single Khmer rendering or reject unrelated dialogue.
+  const normalizedIdiomSource = cn.replace(/[\s，。！？、,.!?]/g, '');
+  if (/^(?:服气了[没嗎吗]|服氣了[沒嗎吗])$/.test(normalizedIdiomSource) && /ចាំបាច់/.test(km)) {
+    return { valid: false, code: 'KNOWN_IDIOM_MEANING_MISMATCH', reason: '服气 asks about acceptance/concession, not necessity' };
+  }
+
   const hasKhmerLetters = KHMER_LETTER_REGEX.test(km);
   const sourceHasHanzi = containsChineseHanzi(cn);
   const sourceIsNumericOnly = isNumericOnlySource(cn);

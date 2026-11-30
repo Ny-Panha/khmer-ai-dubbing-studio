@@ -126,6 +126,15 @@ function validateKhmerTranslationQuality(khmerText = '', sourceText = '') {
     return { valid: false, code: 'DESCRIPTIVE_SOUND_LABEL', reason: 'Descriptive sound label used for vocalization' };
   }
 
+
+  // Narrow regression guard: this idiomatic challenge asks whether someone
+  // concedes/is convinced, not whether something is necessary. Do not
+  // prescribe a single Khmer rendering or reject unrelated dialogue.
+  const normalizedIdiomSource = cn.replace(/[\s，。！？、,.!?]/g, '');
+  if (/^(?:服气了[没嗎吗]|服氣了[沒嗎吗])$/.test(normalizedIdiomSource) && /ចាំបាច់/.test(km)) {
+    return { valid: false, code: 'KNOWN_IDIOM_MEANING_MISMATCH', reason: '服气 asks about acceptance/concession, not necessity' };
+  }
+
   const hasKhmerLetters = KHMER_LETTER_REGEX.test(km);
   const sourceHasHanzi = containsChineseHanzi(cn);
   const sourceIsNumericOnly = isNumericOnlySource(cn);
@@ -399,12 +408,14 @@ function scanSeriesBrokenSegments(episodes = [], { checkAudioFileFn = null } = {
 }
 
 // Shared policy for every Chinese-to-Khmer dubbing translation path.
-// Bump the revision when translation semantics change; do not reuse older automatic cache entries.
+// Bump the revision when translation semantics change. Targeted known-error guards
+// revalidate V5 cache entries on read without invalidating unrelated valid cues.
 const KHMER_TRANSLATION_POLICY_VERSION = 'v5_compact_fidelity';
 const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY & COMPACT SPOKEN KHMER (mandatory; single-pass internal tightening):
 - បកប្រែអត្ថន័យដើមឱ្យពេញលេញ មុនគិតពីប្រវែងសំឡេង។ រក្សាអ្នកធ្វើសកម្មភាព អ្នកទទួលសកម្មភាព សកម្មភាព កម្មវត្ថុ ពេលវេលា ទីកន្លែង ទំនាក់ទំនង ការបដិសេធ លក្ខខណ្ឌ កម្រិត បរិមាណ និងបំណងនៃប្រយោគ។
 - Preserve every meaningful proposition, participant, action, object, time, place, relationship, negation, condition, degree, quantity, name, title, emotional sound and question/request/command intent expressed in this source cue. Use neighboring cues only to resolve context, not to add or borrow content.
 - Preserve exact numerical values, units, and scale (e.g. Chinese 万 = 10,000 / ម៉ឺន, 亿 = 100,000,000 / រយលាន, 70亿 = 7 billion = ៧ ពាន់លាន, NOT 70 million). Preserve incomplete source clauses naturally (e.g. ending with "...") without inventing missing destinations or endings.
+- Interpret Chinese idioms, colloquial questions and implied subjects by their communicative intent BEFORE shortening. Use nearby Chinese dialogue to disambiguate, never translate that context as part of the target. Do not substitute an unrelated meaning merely because it is short. Example: "服气了没" asks if the listener is convinced or admits defeat: "ព្រមចាញ់នៅ?" in a challenge or "ព្រមទទួលស្គាល់នៅ?" in an acknowledgment context; it never means "ចាំបាច់ហើយឬនៅ?".
 - Produce the SHORTEST natural spoken Khmer sentence that preserves 100% of the original meaning. Before returning each cue, internally remove redundant wording and unnecessary filler connectors (e.g. avoid wordy "និងត្រូវ...", "ថែមទាំង...របាយការណ៍...", "ដែលមាន...") while verifying zero meaning is lost.
   * Compact-fidelity examples:
     - "另外每人300字检讨" -> "ម្នាក់ៗសរសេរសារភាពកំហុស ៣០០ អក្សរទៀត។"

@@ -407,6 +407,13 @@ async function generateModeSpecificScript({
         const audioTranscript = String(s.spokenAudioText || '').trim();
         const targetToTranslate = segmentChinese || audioTranscript;
         const audioContext = (audioTranscript && audioTranscript !== targetToTranslate) ? audioTranscript : null;
+        // Short colloquial cues are especially context-dependent. Include their
+        // immediate Chinese neighbors even when those neighbors are cache hits
+        // and therefore absent from this request's translation targets.
+        const hanziCount = (targetToTranslate.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
+        const shortContext = hanziCount > 0 && hanziCount <= 10
+          ? buildRetrySegmentPayload(dialogueList, globalIdx)
+          : null;
 
         const hasRealAcousticPitch = Boolean((s.pitchHz && s.pitchHz > 0) || (s.acousticF0 && s.acousticF0 > 0));
         const pitchVal = s.pitchHz || s.acousticF0 || null;
@@ -430,6 +437,8 @@ async function generateModeSpecificScript({
           maxKhmerWords: maxWords,
           maxKhmerChars: maxChars,
           sourceChineseToTranslate: targetToTranslate,
+          ...(shortContext?.prevContext ? { prevContext: shortContext.prevContext } : {}),
+          ...(shortContext?.nextContext ? { nextContext: shortContext.nextContext } : {}),
           surroundingAudioContext: audioContext,
           ocrSubtitleText: s.ocrSubtitleText || '',
           originalChineseText: s.originalChineseText || '',
@@ -520,6 +529,7 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 
 3. ប្រភពអត្ថបទចិន និងបរិបទសំឡេង (SOURCE CHINESE VS AUDIO CONTEXT):
 - "sourceChineseToTranslate" គឺជាអត្ថបទចិនគោលដៅតែមួយគត់ដែលត្រូវបកប្រែសម្រាប់ Segment នេះ (THE SOLE TRANSLATION TARGET)។
+- "prevContext" and "nextContext" are reference-only neighboring Chinese lines, including already translated/cache-hit cues. Resolve short idioms, speaker intent and implied subjects from them; translate ONLY sourceChineseToTranslate. Never copy a neighbor's meaning.
 - "surroundingAudioContext" (បើមាន) គឺសម្រាប់តែជាបរិបទជួយយល់ន័យឱ្យកាន់តែច្បាស់ប៉ុណ្ណោះ។ ហាមដាច់ខាតកុំយក "surroundingAudioContext" ទាំងមូលមកបកប្រែជំនួស "sourceChineseToTranslate"!
 - ហាមដាច់ខាតកុំបកប្រែប្រយោគផ្សំ ASR ពេញលេញមួយ ដដែលៗលើ Segment ជាច្រើនដែលជាឃ្លាតូចៗនៃប្រយោគនោះ។
 

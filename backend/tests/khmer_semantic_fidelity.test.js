@@ -6,6 +6,7 @@ const {
   KHMER_TRANSLATION_POLICY_VERSION,
   KHMER_SEMANTIC_FIDELITY_RULES,
   isSuspiciouslyShortKhmerTranslation,
+  validateKhmerTranslationQuality,
 } = require('../utils/translationQuality');
 const {
   condenseKhmerDialogue,
@@ -89,4 +90,58 @@ test('all generation and retranslation paths reference the shared fidelity polic
   assert.doesNotMatch(gemini, /HARD LIMIT|STRICT COMPACT WORD BUDGET/);
   assert.doesNotMatch(stage9, /៣០%–៥០%/);
   assert.match(stage6, /epCkpt\.policyVersion === KHMER_TRANSLATION_POLICY_VERSION/);
+});
+
+
+test('known 服气 question meaning mismatch is rejected without banning legitimate necessity translations', () => {
+  for (const source of ['服气了没', '服气了没？', '服氣了沒', '服气了吗']) {
+    const result = validateKhmerTranslationQuality('ចាំបាច់ហើយឬនៅ?', source);
+    assert.equal(result.valid, false);
+    assert.equal(result.code, 'KNOWN_IDIOM_MEANING_MISMATCH');
+    assert.equal(validateKhmerTranslationQuality('ព្រមចាញ់នៅ?', source).valid, true);
+    assert.equal(validateKhmerTranslationQuality('ព្រមទទួលស្គាល់នៅ?', source).valid, true);
+  }
+  assert.equal(validateKhmerTranslationQuality('ចាំបាច់ទេ?', '有必要吗').valid, true);
+});
+
+test('Stage 6 retranslates the known bad idiom with adjacent context in one pending-only request', async () => {
+  const { generateModeSpecificScript } = require('../services/pipeline/stages/stage6_generateModeSpecificScript');
+  const cues = [
+    { sourceCueId: 'before', startSec: 0, endSec: 2, duration: 2, originalChineseText: '你输了', khmerTranslatedText: 'ឯងចាញ់ហើយ។', speaker: 'តួអង្គ', voiceGender: 'female' },
+    { sourceCueId: 'idiom', startSec: 2, endSec: 3.5, duration: 1.5, originalChineseText: '服气了没', khmerTranslatedText: 'ចាំបាច់ហើយឬនៅ?', speaker: 'តួអង្គ', voiceGender: 'female' },
+    { sourceCueId: 'after', startSec: 3.5, endSec: 5, duration: 1.5, originalChineseText: '我认输', khmerTranslatedText: 'ខ្ញុំសុំចាញ់។', speaker: 'តួអង្គ', voiceGender: 'male' },
+  ];
+  const requests = [];
+  const fakeAiClient = { models: { generateContent: async ({ contents }) => {
+    const prompt = String(contents[0] || '');
+    const match = prompt.match(/INPUT SEGMENTS TO TRANSLATE[^\n]*\n(\[[\s\S]*?\])\n\nReturn JSON ONLY/);
+    assert.ok(match, 'Expected initial batch request');
+    const payload = JSON.parse(match[1]);
+    requests.push(payload);
+    assert.deepEqual(payload.map(p => p.sourceCueId), ['idiom']);
+    assert.equal(payload[0].prevContext, '你输了');
+    assert.equal(payload[0].nextContext, '我认输');
+    return { text: JSON.stringify({ summary: 'ok', detectedGenre: 'modern', segments: payload.map(p => ({
+      index: p.index, segmentId: p.segmentId, sourceCueId: p.sourceCueId,
+      speaker: 'តួអង្គ', gender: 'female', khmerText: 'ព្រមចាញ់នៅ?',
+    })) }) };
+  } } };
+  const res = await generateModeSpecificScript({
+    mode: 'dialogue', generationMode: 'fast_ocr', reconciledSegments: cues,
+    durationSec: 5, aiClient: fakeAiClient, useTranslationCache: false,
+    retryDelayMs: 0, concurrency: 1,
+  });
+  assert.equal(requests.length, 1);
+  assert.deepEqual(res.scriptSegments.map(s => s.sourceCueId), cues.map(s => s.sourceCueId));
+  assert.deepEqual(res.scriptSegments.map(s => s.khmerText), ['ឯងចាញ់ហើយ។', 'ព្រមចាញ់នៅ?', 'ខ្ញុំសុំចាញ់។']);
+});
+
+test('Stage 7 flags known semantic mismatch while preserving cue identity and text', async () => {
+  const input = [{ sourceCueId: 'idiom', startSec: 2, endSec: 3.5,
+    originalChineseText: '服气了没', khmerText: 'ចាំបាច់ហើយឬនៅ?' }];
+  const result = await translateAndValidateKhmer({ scriptSegments: input });
+  assert.equal(result.validatedSegments[0].sourceCueId, 'idiom');
+  assert.equal(result.validatedSegments[0].khmerText, input[0].khmerText);
+  assert.equal(result.validatedSegments[0].reviewNeeded, true);
+  assert.equal(result.validatedSegments[0].translationStatus, 'review_needed');
 });
