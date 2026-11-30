@@ -3,6 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 const {
   generateSingleSegmentSpeech,
+  markNonSpeechSkipped,
   cleanTextForTts,
   isPlaceholderOrEmptyTtsText,
   speedToEdgeRate,
@@ -15,7 +16,7 @@ const {
   verifySegmentAudioIntegrity,
 } = require('../segmentLedger');
 const { detectSpeakerGender } = require('../../../models/speakerRegistry');
-const { containsChineseHanzi, KHMER_SEMANTIC_FIDELITY_RULES, isSuspiciouslyShortKhmerTranslation } = require('../../../utils/translationQuality');
+const { shouldSkipNonSpeechTts, containsChineseHanzi, KHMER_SEMANTIC_FIDELITY_RULES, isSuspiciouslyShortKhmerTranslation } = require('../../../utils/translationQuality');
 const { isIntroductionCategory, NARRATOR_SPEAKER_LABEL, NARRATOR_SPEAKER_ID } = require('../../../utils/textEventClassifier');
 const { DUBBING_CASCADE_MODELS } = require('../../geminiModelCatalog');
 const {
@@ -38,7 +39,7 @@ function findOverflowShortenCandidates(segments = [], {
 
   for (let idx = 0; idx < segments.length; idx++) {
     const seg = segments[idx];
-    if (!seg || seg.userOverridden || seg.userCustomSpeed || seg.manualTextOverridden || seg.translationSource === 'manual') continue;
+    if (!seg || shouldSkipNonSpeechTts(seg) || seg.userOverridden || seg.userCustomSpeed || seg.manualTextOverridden || seg.translationSource === 'manual') continue;
     if (seg.ttsStatus === 'empty_text' || seg.ttsStatus === 'error' || seg.ttsStatus === 'failed') continue;
 
     const currentKhmer = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
@@ -344,6 +345,7 @@ async function generateSegmentTTS({
   let reusedCount = 0;
   let failedCount = 0;
   let skippedEmptyCount = 0;
+  let skippedNonSpeechCount = 0;
   let currentIndex = 0;
   let isInterrupted = false;
 
@@ -365,6 +367,11 @@ async function generateSegmentTTS({
 
       const idx = currentIndex++;
       const seg = { ...segments[idx] };
+      if (shouldSkipNonSpeechTts(seg)) {
+        results[idx] = markNonSpeechSkipped(seg);
+        skippedNonSpeechCount++;
+        continue;
+      }
       const rawKhmer = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '');
       const khmerText = cleanTextForTts ? cleanTextForTts(rawKhmer) : rawKhmer.trim();
 
@@ -803,6 +810,7 @@ async function generateSegmentTTS({
       failedCount,
       failedSegmentIds,
       skippedEmptyCount,
+      skippedNonSpeechCount,
       autoShortenedCount,
       autoShortenedIds,
     },
