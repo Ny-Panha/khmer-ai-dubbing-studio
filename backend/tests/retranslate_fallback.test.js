@@ -601,4 +601,15 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     assert.ok(output.every(s => s.khmerText === km && s.translationStyle === 'compact'));
   });
 
+  await t.test('16. Natural question endings reject unwanted particles and normalize manual retranslation', () => {
+    const { validateKhmerTranslationQuality } = require('../utils/translationQuality');
+    const { sanitizeKhmerDialogue } = require('../services/geminiService');
+    for (const bad of ['បងមិនអីទេហ្ដេស?', 'បងមិនអីទេហ្តេស?']) {
+      assert.equal(validateKhmerTranslationQuality(bad, '你没事吧').code, 'UNNATURAL_QUESTION_ENDING');
+      assert.equal(sanitizeKhmerDialogue(bad, '你没事吧'), 'បងមិនអីទេឬ?');
+    }
+    assert.equal(validateKhmerTranslationQuality('បងមិនអីទេមែនទេ?', '你没事吧').valid, true);
+    assert.equal(sanitizeKhmerDialogue('បងមិនអីទេមែនទេ?', '你没事吧'), 'បងមិនអីទេមែនទេ?');
+  });
+
 });
