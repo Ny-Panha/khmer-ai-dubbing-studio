@@ -332,8 +332,8 @@ async function extractChineseSubtitles({
       return true;
     }
 
-    // (a) Change-point frames & dual-read frames (use full dual-read when Hybrid local OCR is active)
-    const scheduleMidpointOnly = fastOcrActive && !effectiveEnableLocalOcr;
+    // (a) Change-point frames & dual-read frames (in fast_ocr mode, read midpoint + second sample for cues >= 1.2s to avoid 2x redundant OCR on static cues)
+    const scheduleMidpointOnly = Boolean(fastOcrActive);
     if (scheduleMidpointOnly && cueStates.length > 0) {
       for (const cs of cueStates) {
         const midSec = Number(((cs.startSec + cs.endSec) / 2).toFixed(2));
@@ -796,8 +796,10 @@ async function extractChineseSubtitles({
               });
               localVerifiedCount++;
             } else if ((!loc.hasText || !locHasHanzi) && (loc.confidence || 0) >= 0.70) {
-              // Independent supporting evidence: verify empty ONLY if surrounded by verified empty frames
-              // within a static window where max subtitle difference is < 1.0 (subDiff < 1.0)
+              // Clean-background empty read (edge_ratio <= 0.035 => confidence >= 0.75 after bottom+top+side scans)
+              // or neighbor-confirmed empty read within 1.5s avoids wasting Gemini Vision calls on empty gaps,
+              // while busy-background / uncertain empty reads (confidence 0.40-0.50) still escalate to Gemini Vision.
+              const isCleanUniformEmpty = !loc.hasText && (loc.confidence || 0) >= 0.75;
               const prevVerified = Array.from(completedMap.values())
                 .filter((o) => o.timestampSec < t && o.isVerifiedEmpty)
                 .pop();
@@ -806,8 +808,11 @@ async function extractChineseSubtitles({
                 Math.abs(t - prevVerified.timestampSec) <= 1.5 &&
                 getMaxSubtitleDiffBetween(prevVerified.timestampSec, t) < 1.0
               );
+              const hasNeighborEmptyLocal = !isCleanUniformEmpty && !hasIndependentEmptyContext && Array.from(localMap.values()).some(
+                (other) => other !== loc && !other.hasText && (other.confidence || 0) >= 0.70 && Math.abs((other.timestampSec || 0) - t) <= 1.5
+              );
 
-              if (hasIndependentEmptyContext) {
+              if (isCleanUniformEmpty || hasIndependentEmptyContext || hasNeighborEmptyLocal) {
                 completedMap.set(t, {
                   timestampSec: t,
                   reportedSec: t,
@@ -1166,33 +1171,73 @@ async function extractChineseSubtitles({
       const roundedT = parseFloat(Number(targetT).toFixed(2));
       return completedMap.has(roundedT) || unresolvedMap.has(roundedT);
     };
-    const useMidpointOnlyEvaluation = isFastOcr && !effectiveEnableLocalOcr && cueStates.length > 0 && cueStates.every(
-      (cs) => !hasSampleObservation(cs.sampleASec) && !hasSampleObservation(cs.sampleBSec)
-    );
+    const useMidpointOnlyEvaluation = Boolean(scheduleMidpointOnly && cueStates.length > 0);
 
     if (useMidpointOnlyEvaluation) {
       for (const cs of cueStates) {
         const midSec = Number(((cs.startSec + cs.endSec) / 2).toFixed(2));
         const secondSec = cs.duration >= 1.2 ? Number((cs.startSec + cs.duration * 0.75).toFixed(2)) : null;
-        const obs = getObservation(midSec) || getObservation(cs.sampleASec) || (secondSec ? getObservation(secondSec) : null);
-        if (obs && obs.hasText && obs.chineseText && hasChineseHanzi(obs.chineseText)) {
+        const obs1 = getObservation(midSec) || getObservation(cs.sampleASec);
+        const obs2 = secondSec ? getObservation(secondSec) : null;
+        const has1 = Boolean(obs1 && obs1.hasText && obs1.chineseText && hasChineseHanzi(obs1.chineseText));
+        const has2 = Boolean(obs2 && obs2.hasText && obs2.chineseText && hasChineseHanzi(obs2.chineseText));
+        if (has1 && has2 && !sameSubtitleText(obs1.chineseText, obs2.chineseText)) {
+          const splitSec = parseFloat(((midSec + secondSec) / 2).toFixed(2));
           evaluatedCueStates.push({
             ...cs,
-            textZh: obs.chineseText,
-            originalChineseText: obs.chineseText,
-            chineseText: obs.chineseText,
-            position: obs.position || 'bottom_subtitle',
-            ocrConfidence: obs.reviewNeeded ? 'medium' : 'high',
-            reviewNeeded: Boolean(obs.reviewNeeded),
+            endSec: splitSec,
+            duration: parseFloat(Math.max(0.2, splitSec - cs.startSec).toFixed(2)),
+            textZh: obs1.chineseText,
+            originalChineseText: obs1.chineseText,
+            chineseText: obs1.chineseText,
+            position: obs1.position || 'bottom_subtitle',
+            ocrConfidence: obs1.reviewNeeded ? 'medium' : 'high',
+            reviewNeeded: Boolean(obs1.reviewNeeded),
             ocrDisagreement: false,
-            uncertainOcr: Boolean(obs.uncertainOcr),
-            visualGender: obs.visualGender || obs.speakerGender || 'unknown',
-            speakerVisualHint: obs.speakerVisualHint || '',
-            deliveryType: obs.deliveryType || 'dialogue',
-            genderVotes: {
-              [obs.visualGender || obs.speakerGender || 'unknown']: 1,
-            },
+            uncertainOcr: Boolean(obs1.uncertainOcr),
+            visualGender: obs1.visualGender || obs1.speakerGender || 'unknown',
+            speakerVisualHint: obs1.speakerVisualHint || '',
+            deliveryType: obs1.deliveryType || 'dialogue',
+            genderVotes: { [obs1.visualGender || obs1.speakerGender || 'unknown']: 1 },
           });
+          evaluatedCueStates.push({
+            ...cs,
+            startSec: splitSec,
+            duration: parseFloat(Math.max(0.2, cs.endSec - splitSec).toFixed(2)),
+            textZh: obs2.chineseText,
+            originalChineseText: obs2.chineseText,
+            chineseText: obs2.chineseText,
+            position: obs2.position || 'bottom_subtitle',
+            ocrConfidence: obs2.reviewNeeded ? 'medium' : 'high',
+            reviewNeeded: Boolean(obs2.reviewNeeded),
+            ocrDisagreement: false,
+            uncertainOcr: Boolean(obs2.uncertainOcr),
+            visualGender: obs2.visualGender || obs2.speakerGender || 'unknown',
+            speakerVisualHint: obs2.speakerVisualHint || '',
+            deliveryType: obs2.deliveryType || 'dialogue',
+            genderVotes: { [obs2.visualGender || obs2.speakerGender || 'unknown']: 1 },
+          });
+        } else {
+          const obs = has1 ? obs1 : (has2 ? obs2 : null);
+          if (obs) {
+            evaluatedCueStates.push({
+              ...cs,
+              textZh: obs.chineseText,
+              originalChineseText: obs.chineseText,
+              chineseText: obs.chineseText,
+              position: obs.position || 'bottom_subtitle',
+              ocrConfidence: obs.reviewNeeded ? 'medium' : 'high',
+              reviewNeeded: Boolean(obs.reviewNeeded),
+              ocrDisagreement: false,
+              uncertainOcr: Boolean(obs.uncertainOcr),
+              visualGender: obs.visualGender || obs.speakerGender || 'unknown',
+              speakerVisualHint: obs.speakerVisualHint || '',
+              deliveryType: obs.deliveryType || 'dialogue',
+              genderVotes: {
+                [obs.visualGender || obs.speakerGender || 'unknown']: 1,
+              },
+            });
+          }
         }
       }
     } else if (cueStates.length > 0) {

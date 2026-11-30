@@ -238,46 +238,52 @@ async function buildBatchMontageAndAudio({
   fs.writeFileSync(montageJson, JSON.stringify(montagePayload), 'utf8');
 
   const workerPath = path.resolve(__dirname, '../../workers/cue_visual_probe.py');
-  let hasMontage = false;
-  if (fs.existsSync(workerPath) && batchItems.some((it) => it.visual?.thumbPath && fs.existsSync(it.visual.thumbPath))) {
-    try {
-      const pyBin = resolvePythonBinary();
-      const proc = await spawnAsync(
-        pyBin,
-        [workerPath, '--mode', 'montage', '--cues', montageJson, '--output', montageOut, '--cols', '3'],
-        { timeoutMs: 25000, signal }
-      );
-      hasMontage = proc.code === 0 && fs.existsSync(montageOut) && fs.statSync(montageOut).size > 200;
-    } catch (err) {
-      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+  const montagePromise = (async () => {
+    if (fs.existsSync(workerPath) && batchItems.some((it) => it.visual?.thumbPath && fs.existsSync(it.visual.thumbPath))) {
+      try {
+        const pyBin = resolvePythonBinary();
+        const proc = await spawnAsync(
+          pyBin,
+          [workerPath, '--mode', 'montage', '--cues', montageJson, '--output', montageOut, '--cols', '3'],
+          { timeoutMs: 25000, signal }
+        );
+        return proc.code === 0 && fs.existsSync(montageOut) && fs.statSync(montageOut).size > 200;
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      }
     }
-  }
+    return false;
+  })();
 
-  let hasAudio = false;
-  if (mediaSourcePath && fs.existsSync(mediaSourcePath)) {
-    try {
-      const ffmpegBin = ffmpegInstaller.path;
-      const proc = await spawnAsync(
-        ffmpegBin,
-        [
-          '-y',
-          '-ss', localSeek.toFixed(2),
-          '-t', sliceDur.toFixed(2),
-          '-i', mediaSourcePath,
-          '-vn',
-          '-ac', '1',
-          '-ar', '16000',
-          '-c:a', 'libmp3lame',
-          '-b:a', audioBitrate,
-          audioOut,
-        ],
-        { timeoutMs: 30000, signal }
-      );
-      hasAudio = proc.code === 0 && fs.existsSync(audioOut) && fs.statSync(audioOut).size > 300;
-    } catch (err) {
-      if (err?.name === 'AbortError' || signal?.aborted) throw err;
+  const audioPromise = (async () => {
+    if (mediaSourcePath && fs.existsSync(mediaSourcePath)) {
+      try {
+        const ffmpegBin = ffmpegInstaller.path;
+        const proc = await spawnAsync(
+          ffmpegBin,
+          [
+            '-y',
+            '-ss', localSeek.toFixed(2),
+            '-t', sliceDur.toFixed(2),
+            '-i', mediaSourcePath,
+            '-vn',
+            '-ac', '1',
+            '-ar', '16000',
+            '-c:a', 'libmp3lame',
+            '-b:a', audioBitrate,
+            audioOut,
+          ],
+          { timeoutMs: 30000, signal }
+        );
+        return proc.code === 0 && fs.existsSync(audioOut) && fs.statSync(audioOut).size > 300;
+      } catch (err) {
+        if (err?.name === 'AbortError' || signal?.aborted) throw err;
+      }
     }
-  }
+    return false;
+  })();
+
+  const [hasMontage, hasAudio] = await Promise.all([montagePromise, audioPromise]);
 
   return {
     montagePath: hasMontage ? montageOut : null,
@@ -784,7 +790,7 @@ function buildCueGroupsForVerification(indexedItems = [], maxBatchSize = 18, max
  * Preserves strict 1:1 cue mapping (never adds, removes, or merges cues).
  */
 const SPEAKER_ID_CACHE_VERSION = 'v1';
-const SPEAKER_ID_BATCH_CONCURRENCY = 3;
+const SPEAKER_ID_BATCH_CONCURRENCY = 5;
 const SPEAKER_ID_CACHED_FIELDS = Object.freeze([
   'speaker',
   'speakerName',
@@ -964,13 +970,16 @@ async function identifySpeakersForCues({
   // Note: enrichCuesWithAcousticPitch extracts full 0..end if startOffsetSec=0 on full videoPath
   const mediaForAudio = (audioPath && fs.existsSync(audioPath)) ? audioPath : videoPath;
   const needsAcoustic = workingCues.some((c) => !c.acousticClusterId && (c.pitchHz === undefined || c.voicedRatio === undefined));
-  if (needsAcoustic && mediaForAudio && fs.existsSync(mediaForAudio)) {
-    const absOffset = (audioPath && fs.existsSync(audioPath)) ? startOffsetSec : 0;
-    await enrichCuesWithAcousticPitch(mediaForAudio, workingCues, { startOffsetSec: absOffset, durationSec: absOffset > 0 ? durationSec : 0, signal });
-  }
+  const runAcoustic = async () => {
+    if (needsAcoustic && mediaForAudio && fs.existsSync(mediaForAudio)) {
+      const absOffset = (audioPath && fs.existsSync(audioPath)) ? startOffsetSec : 0;
+      await enrichCuesWithAcousticPitch(mediaForAudio, workingCues, { startOffsetSec: absOffset, durationSec: absOffset > 0 ? durationSec : 0, signal });
+    }
+  };
 
   // Recap mode is single-narrator by definition, but keeps acoustic telemetry & 1:1 sourceCueId
   if (mode === 'recap') {
+    await runAcoustic();
     const resolvedGender = normalizeGenderToken(narratorGender) === 'FEMALE' ? 'FEMALE' : 'MALE';
     const voiceId = voiceForGender(resolvedGender);
     const out = workingCues.map((c) => ({
@@ -1011,10 +1020,13 @@ async function identifySpeakersForCues({
   let geminiCallsCount = 0;
 
   try {
-    // 2. Local Visual Face/Shot Context Extraction
-    const visualMap = typeof visualProbeFn === 'function'
-      ? await visualProbeFn({ videoPath, cues: workingCues, workDir, signal })
-      : await runCueVisualProbe({ videoPath, cues: workingCues, workDir, signal });
+    // 1 & 2. Run Local Acoustic Analysis and Visual Face/Shot Context Extraction concurrently (zero Gemini API calls)
+    const [, visualMap] = await Promise.all([
+      runAcoustic(),
+      typeof visualProbeFn === 'function'
+        ? visualProbeFn({ videoPath, cues: workingCues, workDir, signal })
+        : runCueVisualProbe({ videoPath, cues: workingCues, workDir, signal }),
+    ]);
 
     const castIndex = buildKnownCastIndex(seriesSpeakerMap, castRegistry, { seriesId });
     const clusterVerifiedCounts = new Map();
@@ -1077,9 +1089,10 @@ async function identifySpeakersForCues({
     const itemsToVerify = preliminary.filter((item) => item.needsMm && item.cue.chineseText.length > 0);
 
     if (hasGemini && itemsToVerify.length > 0) {
-      const batches = buildCueGroupsForVerification(itemsToVerify, 10, 35);
+      const batches = buildCueGroupsForVerification(itemsToVerify, 15, 45);
       const client = aiClient || (apiKey ? createSmartGenAIClient(apiKey) : null);
       const activeModel = await resolveValidModelName(modelName || DEFAULT_MODELS.FAST || 'gemini-3.5-flash-lite', client);
+      let strongAudioModelDemoted = false;
 
       log(`Verifying ${itemsToVerify.length}/${workingCues.length} uncertain cues in ${batches.length} multimodal scene batch(es) (model=${activeModel})`);
 
@@ -1205,10 +1218,14 @@ async function identifySpeakersForCues({
 
       const callGeminiVerification = async (promptParts, targetBatch, tagSuffix, { preferStrongAudio = false } = {}) => {
         geminiCallsCount++;
-        const primaryForCall = preferStrongAudio ? 'gemini-3.8-flash' : activeModel;
-        const modelsForCall = preferStrongAudio
-          ? AUDIO_MULTIMODAL_FALLBACK_MODELS
-          : [activeModel, ...AUDIO_MULTIMODAL_FALLBACK_MODELS.filter((m) => m !== activeModel)];
+        const useStrongAudio = Boolean(preferStrongAudio && !strongAudioModelDemoted && (geminiGenerateFn || activeModel === 'gemini-3.8-flash'));
+        const primaryForCall = useStrongAudio ? 'gemini-3.8-flash' : activeModel;
+        const fallbackPool = strongAudioModelDemoted
+          ? AUDIO_MULTIMODAL_FALLBACK_MODELS.filter((m) => m !== 'gemini-3.8-flash')
+          : AUDIO_MULTIMODAL_FALLBACK_MODELS;
+        const modelsForCall = useStrongAudio
+          ? fallbackPool
+          : [activeModel, ...fallbackPool.filter((m) => m !== activeModel)];
         const geminiRes = geminiGenerateFn
           ? await geminiGenerateFn({ client, model: primaryForCall, parts: promptParts, batch: targetBatch, signal })
           : await generateContentWithModelFallback(
@@ -1224,9 +1241,12 @@ async function identifySpeakersForCues({
               {
                 models: modelsForCall,
                 logTag: `speakerId_${tagSuffix}`,
-                timeoutMs: preferStrongAudio ? 20000 : 25000,
+                timeoutMs: useStrongAudio ? 12000 : 25000,
               }
             );
+        if (useStrongAudio && !geminiGenerateFn && geminiRes?.modelUsed && geminiRes.modelUsed !== 'gemini-3.8-flash') {
+          strongAudioModelDemoted = true;
+        }
         const resPayload = geminiRes?.response || geminiRes;
         const rawText = typeof resPayload === 'string'
           ? resPayload
@@ -1360,7 +1380,7 @@ async function identifySpeakersForCues({
         log(`Focused re-check on ${suspectItems.length} flagged cue(s) in ${recheckGroups.length} compact group(s)`);
         const pass1Snapshot = new Map(mmResults);
 
-        for (let rIdx = 0; rIdx < recheckGroups.length; rIdx++) {
+        const runRecheckGroup = async (rIdx, knownCastSnapshot) => {
           if (signal?.aborted) throw createAbortError('Speaker identification aborted');
           const rGroup = recheckGroups[rIdx];
           const firstIdx = rGroup[0].idx;
@@ -1404,7 +1424,7 @@ async function identifySpeakersForCues({
             sliceStartSec,
             contextBefore,
             contextAfter,
-            knownCastList: Array.from(new Map(Array.from(castIndex.values()).map((c) => [c.speakerId, c])).values()),
+            knownCastList: knownCastSnapshot,
             reasonsByCueId,
             pass1ByCueId: pass1Snapshot,
           });
@@ -1429,10 +1449,27 @@ async function identifySpeakersForCues({
             }
             const targetIds = new Set(rGroup.map((it) => it.cue.sourceCueId));
             const returned = await callGeminiVerification([...mediaParts, { text: recheckPrompt }], rGroup, `recheck_${rIdx + 1}`, { preferStrongAudio: true });
-            ingestReturnedCues(returned, targetIds, { isRecheck: true });
+            return { returned, targetIds };
           } catch (recheckErr) {
             if (recheckErr?.name === 'AbortError' || signal?.aborted) throw recheckErr;
             console.warn(`[SpeakerID] Focused recheck ${rIdx + 1} notice:`, recheckErr.message);
+            return null;
+          }
+        };
+
+        const recheckConcurrency = geminiGenerateFn ? 1 : SPEAKER_ID_BATCH_CONCURRENCY;
+        for (let wStart = 0; wStart < recheckGroups.length; wStart += recheckConcurrency) {
+          if (signal?.aborted) throw createAbortError('Speaker identification aborted');
+          const knownCastSnapshot = Array.from(new Map(Array.from(castIndex.values()).map((c) => [c.speakerId, c])).values());
+          const waveEnd = Math.min(recheckGroups.length, wStart + recheckConcurrency);
+          const wavePromises = [];
+          for (let rIdx = wStart; rIdx < waveEnd; rIdx++) {
+            wavePromises.push(runRecheckGroup(rIdx, knownCastSnapshot));
+          }
+          const waveResults = await Promise.all(wavePromises);
+          for (const res of waveResults) {
+            if (!res) continue;
+            ingestReturnedCues(res.returned, res.targetIds, { isRecheck: true });
           }
         }
       }

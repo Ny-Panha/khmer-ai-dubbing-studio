@@ -523,6 +523,70 @@ async function runLocalChineseOcr({
     : (Number(process.env.RAPIDOCR_DET_LIMIT_SIDE_LEN) || 320);
   const BATCH_SIZE = Math.min(100, Math.max(10, options.batchSize || 60));
 
+  // 0. Parallel multi-worker fast path for large cold-cache frame sets on multi-core CPUs
+  const requestedWorkers = Number(options.workerCount || process.env.RAPIDOCR_WORKERS || 0);
+  const autoWorkers = Math.min(6, Math.max(1, Math.floor((os.cpus()?.length || 2) / 2)));
+  const parallelWorkerCount = requestedWorkers > 0
+    ? Math.min(6, requestedWorkers)
+    : (frames.length >= 90 ? autoWorkers : 1);
+
+  if (parallelWorkerCount > 1 && !options._isParallelSlice) {
+    const sliceSize = Math.ceil(frames.length / parallelWorkerCount);
+    const slices = [];
+    for (let w = 0; w < parallelWorkerCount; w++) {
+      const sl = frames.slice(w * sliceSize, (w + 1) * sliceSize);
+      if (sl.length > 0) slices.push(sl);
+    }
+    const perWorkerCompleted = new Array(slices.length).fill(0);
+    const sliceRuns = await Promise.all(
+      slices.map((sl, wIdx) =>
+        runLocalChineseOcr({
+          frames: sl,
+          options: { ...options, workerCount: 1, intraOpNumThreads: 1, _isParallelSlice: true },
+          signal,
+          onBatchComplete,
+          onProgress: (p) => {
+            perWorkerCompleted[wIdx] = p?.completed || 0;
+            if (typeof onProgress === 'function') {
+              const totalDone = perWorkerCompleted.reduce((a, b) => a + b, 0);
+              onProgress({
+                completed: totalDone,
+                total: frames.length,
+                percent: parseFloat(((totalDone / frames.length) * 100).toFixed(1)),
+                elapsedSec: parseFloat(((Date.now() - overallStartTime) / 1000).toFixed(1)),
+              });
+            }
+          },
+        })
+      )
+    );
+    const mergedResults = sliceRuns.flatMap((r) => r.results || []);
+    const totalWallMs = Date.now() - overallStartTime;
+    const totalActual = sliceRuns.reduce((sum, r) => sum + (r.actualOcrFramesCount || 0), 0);
+    const totalDeduped = sliceRuns.reduce((sum, r) => sum + (r.dedupedFramesCount || 0), 0);
+    const totalDecodeMs = sliceRuns.reduce((sum, r) => sum + (r.imageDecodeMs || 0), 0);
+    const totalInferMs = sliceRuns.reduce((sum, r) => sum + (r.inferenceMs || 0), 0);
+    const totalCpuMs = sliceRuns.reduce((sum, r) => sum + (r.workerCpuMs || 0), 0);
+    const maxRssMb = sliceRuns.reduce((mx, r) => (r.workerPeakRssMb != null ? Math.max(mx ?? 0, r.workerPeakRssMb) : mx), null);
+    return {
+      success: true,
+      results: mergedResults,
+      totalFrames: frames.length,
+      actualOcrFramesCount: totalActual,
+      dedupedFramesCount: totalDeduped,
+      workerStartupMs: Math.max(...sliceRuns.map((r) => r.workerStartupMs || 0)),
+      rapidOcrInitMs: Math.max(...sliceRuns.map((r) => r.rapidOcrInitMs || 0)),
+      wallTimeMs: totalWallMs,
+      avgMsPerFrame: frames.length > 0 ? parseFloat((totalWallMs / frames.length).toFixed(1)) : 0,
+      imageDecodeMs: totalDecodeMs,
+      inferenceMs: totalInferMs,
+      avgInferenceMs: totalActual > 0 ? totalInferMs / totalActual : 0,
+      workerCpuMs: totalCpuMs,
+      workerPeakRssMb: maxRssMb,
+      engine: 'rapidocr-onnxruntime',
+    };
+  }
+
   const allResults = [];
   let actualOcrFramesCount = 0;
   let dedupedFramesCount = 0;
