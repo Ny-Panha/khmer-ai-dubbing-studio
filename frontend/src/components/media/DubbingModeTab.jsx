@@ -117,7 +117,7 @@ export default function DubbingModeTab({
   const executeAutoCompact = async () => {
     const segments = scriptData?.segments || [];
     if (isAutoCompacting || segments.length === 0) return;
-    const translatable = segments.filter((s) => Boolean(String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim()));
+    const translatable = segments.filter((s) => !s.userAdded && Boolean(String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim()));
     const count = translatable.length;
     if (!count) return;
 
@@ -125,10 +125,11 @@ export default function DubbingModeTab({
     setCompactProgress({ current: 0, total: count });
     setCompactBanner(null);
 
-    const BATCH_CHUNK = 25;
+    const BATCH_CHUNK = 45;
     let currentSegments = [...segments];
     let failedCount = 0;
     let validatedCount = 0;
+    let fixedCount = 0;
 
     try {
       for (let i = 0; i < count; i += BATCH_CHUNK) {
@@ -139,10 +140,10 @@ export default function DubbingModeTab({
             segments: slice,
             seriesId: resolvedSeriesId,
             episodeId,
-            options: { style: 'compact' },
+            options: { style: 'compact', smartReview: true },
             apiKey: apiKey || undefined,
           });
-          if (!res?.success || !Array.isArray(res.segments) || res.segments.length !== slice.length || res.segments.some((s, idx) => String(s.id) !== String(slice[idx].id) || s.translationStyle !== 'compact' || !String(s.khmerTranslatedText || s.khmerText || s.khmer || '').trim())) {
+          if (!res?.success || !Array.isArray(res.segments) || res.segments.length !== slice.length || res.segments.some((s, idx) => String(s.id) !== String(slice[idx].id) || s.compactReviewVersion !== 'v8' || s.translationStyle !== 'compact' || !String(s.khmerTranslatedText || s.khmerText || s.khmer || '').trim())) {
             throw new Error('Compact response did not validate all requested cues');
           }
           {
@@ -159,6 +160,7 @@ export default function DubbingModeTab({
               });
             }
           }
+          fixedCount += res.segments.filter((s, idx) => String(s.khmerTranslatedText || s.khmerText || s.khmer || '') !== String(slice[idx].khmerTranslatedText || slice[idx].khmerText || slice[idx].khmer || '')).length;
           validatedCount += slice.length;
         } catch (sliceErr) {
           console.warn(`[DubbingModeTab AutoCompact] Batch ${i}-${i + BATCH_CHUNK} failed:`, sliceErr);
@@ -170,7 +172,7 @@ export default function DubbingModeTab({
       setCompactBanner({
         type: failedCount === 0 ? 'success' : 'partial',
         text: failedCount === 0
-          ? `✅ បានបម្លែងគ្រប់ Script ទាំង ${count} ទៅជា «ខ្លីចំអត្ថន័យ» រួចរាល់ 100%! (អ្នកអាចចុច Re-TTS ដើម្បីបង្កើតសំឡេងថ្មីបាន)`
+          ? `✅ បានពិនិត្យ ${count}/${count} ឃ្លា · រក្សា ${count - fixedCount} · កែ ${fixedCount} ឃ្លា`
           : `⚠️ បានផ្ទៀងផ្ទាត់ ${validatedCount}/${count} ឃ្លា (បរាជ័យ ${failedCount} batch) — សូមចុចបម្លែងម្ដងទៀត`,
       });
     } catch (err) {
