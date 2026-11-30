@@ -313,58 +313,17 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     assert.match(singleRunnerSrc, /await refreshSeries\(\)/);
     assert.match(routesSrc, /freshTargetEp\.scriptData\.autoCompacted = true/);
 
-    // Dynamic test of checkEpisodeHasCompactReady logic
-    const { checkEpisodeHasCompactReady } = (() => {
-      // Inline evaluator of checkEpisodeHasCompactReady logic
-      return {
-        checkEpisodeHasCompactReady: (ep) => {
-          if (!ep) return false;
-          if (ep.autoCompacted || ep.scriptData?.autoCompacted) return true;
-          const segments = Array.isArray(ep.segments) ? ep.segments : (ep.scriptData?.segments || []);
-          if (!Array.isArray(segments) || segments.length === 0) return false;
-          const translatableSegs = segments.filter((s) => {
-            const src = String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim();
-            return Boolean(src) && !s.userAdded;
-          });
-          if (translatableSegs.length === 0) {
-            return segments.some((s) => s.translationStyle === 'compact');
-          }
-          const compactCount = translatableSegs.filter((s) => s.translationStyle === 'compact').length;
-          return compactCount === translatableSegs.length || (compactCount / translatableSegs.length >= 0.9);
-        }
-      };
-    })();
-
-    // Scenario A: EP5 case (77 compact translatable segments + 2 manual userAdded exclamations with empty source)
-    const ep5Mock = {
-      id: 'ep_5',
-      scriptData: {
-        segments: [
-          ...Array.from({ length: 77 }, (_, i) => ({
-            id: `seg_${i}`,
-            originalChineseText: '你好',
-            translationStyle: 'compact',
-          })),
-          { id: 'seg_user_1', userAdded: true, originalChineseText: '', khmer: 'អែង' },
-          { id: 'seg_user_2', userAdded: true, originalChineseText: '', khmer: 'ម៉ាក់' },
-        ],
-      },
-    };
-    assert.equal(checkEpisodeHasCompactReady(ep5Mock), true, '77/77 translatable segments compacted must be considered done');
-
-    // Scenario B: Explicit autoCompacted flag
-    assert.equal(checkEpisodeHasCompactReady({ scriptData: { autoCompacted: true } }), true);
-
-    // Scenario C: Less than 90% compacted must return false
-    const epIncompleteMock = {
-      scriptData: {
-        segments: [
-          ...Array.from({ length: 50 }, (_, i) => ({ id: `s_${i}`, originalChineseText: '话', translationStyle: 'compact' })),
-          ...Array.from({ length: 50 }, (_, i) => ({ id: `s_${i + 50}`, originalChineseText: '话', translationStyle: undefined })),
-        ],
-      },
-    };
-    assert.equal(checkEpisodeHasCompactReady(epIncompleteMock), false, '50% compacted should return false');
+    // Evaluate the actual helper, not a duplicate implementation.
+    const helper = helpersSrc.slice(helpersSrc.indexOf('export function checkEpisodeHasCompactReady'), helpersSrc.indexOf('export function getEpisodeSegmentCount'));
+    const { checkEpisodeHasCompactReady } = require('node:vm').runInNewContext(helper.replace('export function', 'function') + '; ({ checkEpisodeHasCompactReady });', {
+      getStoredEpisodeSegments: ep => ep.segments || ep.scriptData?.segments || [],
+    });
+    const reviewed = { originalChineseText: '你好', khmer: 'សួស្តី!', compactReviewVersion: 'v8', compactReviewedSource: '你好', compactReviewedText: 'សួស្តី!' };
+    const ep = { scriptData: { segments: [reviewed, { userAdded: true, khmer: 'ម៉ាក់' }] } };
+    assert.equal(checkEpisodeHasCompactReady(ep), true);
+    assert.equal(checkEpisodeHasCompactReady({ scriptData: { autoCompacted: true } }), false);
+    assert.equal(checkEpisodeHasCompactReady({ scriptData: { autoCompacted: true, segments: [reviewed, { ...reviewed, khmer: 'ប្ដូរអត្ថបទ' }] } }), false);
+    assert.equal(checkEpisodeHasCompactReady({ scriptData: { segments: [reviewed, { ...reviewed, compactReviewVersion: undefined }] } }), false);
   });
 
   await t.test('10. Compact Khmer Dubbing enforces Option #2 prompt, 1:1 cue/sourceCueId/timestamp preservation, and rejects foreign script/mismatch', async () => {
@@ -610,6 +569,44 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     }
     assert.equal(validateKhmerTranslationQuality('បងមិនអីទេមែនទេ?', '你没事吧').valid, true);
     assert.equal(sanitizeKhmerDialogue('បងមិនអីទេមែនទេ?', '你没事吧'), 'បងមិនអីទេមែនទេ?');
+  });
+
+  await t.test('17. Smart Compact V8 reviews 106 cues in 45/45/16 batches and fixes only defective text', async () => {
+    const cues = Array.from({ length: 106 }, (_, i) => ({
+      id: i + 1, sourceCueId: 'cue_' + (i + 1),
+      originalChineseText: '你没事吧', khmer: i === 7 ? 'បងមិនអីទេហ្ដេស?' : 'មិនអីទេឬ?',
+      startSec: i * 3, endSec: i * 3 + 2, audioOutdated: false, audioPath: 'audio/' + i + '.mp3',
+    }));
+    const sizes = [];
+    const models = [];
+    const aiClient = { models: { generateContent: async ({ model, contents }) => {
+      models.push(model);
+      const input = JSON.parse(contents[0].split('\\n').at(-1));
+      sizes.push(input.length);
+      return { text: JSON.stringify(input.map(s => ({ id: s.id, sourceCueId: s.sourceCueId, decision: s.mustFix ? 'fix' : 'keep', ...(s.mustFix ? { khmerText: 'មិនអីទេឬ?' } : {}) }))) };
+    } } };
+    const options = { aiClient, smartReview: true, fallbackModels: ['gemini-3.5-flash-lite', 'gemini-3.5-flash'], timeoutMs: 2000 };
+    const output = await retranslateBatchDialogues(cues, null, options);
+    assert.deepEqual(sizes, [45, 45, 16]);
+    assert.ok(models.every(m => m === 'gemini-3.5-flash'));
+    assert.deepEqual(output.map(s => [s.id, s.sourceCueId, s.startSec, s.endSec, s.audioPath]), cues.map(s => [s.id, s.sourceCueId, s.startSec, s.endSec, s.audioPath]));
+    assert.equal(output.filter(s => s.compactReviewDecision === 'fixed').length, 1);
+    assert.equal(output.filter(s => s.audioOutdated).length, 1);
+    assert.equal(output[7].khmer, 'មិនអីទេឬ?');
+    assert.equal(output[0].khmer, cues[0].khmer);
+    await retranslateBatchDialogues(output, null, options);
+    assert.deepEqual(sizes, [45, 45, 16], 'Already-reviewed unchanged cues must use zero requests');
+    const edited = output.map((s, i) => i === 0 ? { ...s, khmer: 'មិនអីទេមែនទេ?' } : s);
+    await retranslateBatchDialogues(edited, null, options);
+    assert.deepEqual(sizes, [45, 45, 16, 1]);
+  });
+
+  await t.test('18. Smart Compact V8 rejects incomplete and invalid KEEP output', async () => {
+    const cues = [{ id: 1, sourceCueId: 'a', originalChineseText: '你没事吧', khmer: 'មិនអីទេហ្ដេស?' }];
+    for (const response of [[], [{ id: 1, sourceCueId: 'a', decision: 'keep' }], [{ id: 1, sourceCueId: 'wrong', decision: 'fix', khmerText: 'មិនអីទេឬ?' }]]) {
+      const aiClient = { models: { generateContent: async () => ({ text: JSON.stringify(response) }) } };
+      await assert.rejects(() => retranslateBatchDialogues(cues, null, { aiClient, smartReview: true, fallbackModels: ['gemini-3.5-flash'], timeoutMs: 2000 }), /Smart compact/);
+    }
   });
 
 });
