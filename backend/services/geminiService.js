@@ -1490,8 +1490,94 @@ function validateCompactBatchOutput(inputLines, parsed) {
 /**
  * ✨ Batch AI Re-Translation for All Segments (Cinema Drama Mode)
  */
+// Smart Compact V8: review each source/translation pair, rewrite only defective cues.
+const SMART_COMPACT_VERSION = 'v8';
+const smartSource = (s) => String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim();
+const smartText = (s) => String(s.khmerTranslatedText || s.khmerText || s.khmer || '');
+function isSmartCompactReviewed(s) {
+  return s.compactReviewVersion === SMART_COMPACT_VERSION &&
+    s.compactReviewedSource === smartSource(s) &&
+    s.compactReviewedText === smartText(s) &&
+    !FORBIDDEN_DIALOGUE_SCRIPT_RE.test(smartText(s)) &&
+    validateKhmerTranslationQuality(smartText(s), smartSource(s)).valid;
+}
+
+async function reviewCompactDialogues(segments, customApiKey = null, options = {}) {
+  const result = segments.map(s => ({ ...s }));
+  const pending = [];
+  const ids = new Set();
+  for (let i = 0; i < result.length; i++) {
+    const s = result[i];
+    if (!smartSource(s) || s.userAdded) continue;
+    if (s.id == null || ids.has(String(s.id))) throw new Error('Smart compact: missing or duplicate input id');
+    ids.add(String(s.id));
+    if (isSmartCompactReviewed(s)) continue;
+    const quality = validateKhmerTranslationQuality(smartText(s), smartSource(s));
+    pending.push({ index: i, id: s.id, sourceCueId: s.sourceCueId ?? null,
+      sourceChinese: smartSource(s), existingKhmer: smartText(s),
+      mustFix: !quality.valid || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(smartText(s)),
+      speaker: s.speaker || s.speakerName || '', gender: s.gender || '',
+      durationSec: Math.max(0, Number(s.endSec || 0) - Number(s.startSec || 0)),
+      previousContext: i > 0 ? smartSource(result[i - 1]) : '',
+      nextContext: i + 1 < result.length ? smartSource(result[i + 1]) : '' });
+  }
+  if (!pending.length) return result;
+  const ai = options.aiClient || getGeminiClient(customApiKey);
+  const configured = Array.isArray(options.fallbackModels) ? options.fallbackModels : DEFAULT_MODELS;
+  const flashModels = configured.filter(m => /flash/i.test(m) && !/lite/i.test(m) && isUsableDubbingModel(m));
+  if (!flashModels.length) throw new Error('Smart compact: no Flash review model configured');
+  const primary = flashModels.includes(options.modelName) ? options.modelName : flashModels[0];
+
+  for (let i = 0; i < pending.length; i += 45) {
+    const batch = pending.slice(i, i + 45);
+    const prompt = [
+      'Act as a strict bilingual Chinese-Khmer dubbing quality reviewer, not a full retranslator.',
+      KHMER_SEMANTIC_FIDELITY_RULES,
+      'Review EVERY cue against its own Chinese source. Neighboring context is reference only.',
+      'KEEP a correct, natural, concise existing Khmer line exactly as it is. Do not paraphrase good lines merely for variety.',
+      'FIX only an incorrect, incomplete, unnatural, overly verbose, or mustFix=true line. Preserve names, numbers, negation, speaker relationship and emotion.',
+      'For FIX, generate the shortest natural spoken Khmer that preserves all meaning; check it again before returning. If uncertain, return review instead of guessing.',
+      'Return only a JSON array with exactly one object per input id, preserving sourceCueId (including null).',
+      'Schema: {"id":1,"sourceCueId":"cue_1","decision":"keep|fix|review","khmerText":"only for fix"}',
+      'For keep or review, omit khmerText. Never change source identifiers, speaker or timing.',
+      JSON.stringify(batch.map(({ index, ...cue }) => cue))
+    ].join('\n');
+    const { response } = await generateContentWithModelFallback(ai, primary, () => ({
+      contents: [prompt], config: { temperature: 0.1, responseMimeType: 'application/json' }
+    }), { models: flashModels, logTag: 'smartCompactReview', timeoutMs: options.timeoutMs ?? 60000 });
+    const parsed = safeParseOrRepairJson(typeof response?.text === 'function' ? response.text() : response?.text || '');
+    if (!Array.isArray(parsed) || parsed.length !== batch.length) throw new Error('Smart compact: incomplete review output');
+    const byId = new Map();
+    for (const item of parsed) {
+      if (!item || item.id == null || byId.has(String(item.id))) throw new Error('Smart compact: duplicate or missing review id');
+      byId.set(String(item.id), item);
+    }
+    for (const cue of batch) {
+      const item = byId.get(String(cue.id));
+      if (!item || String(item.sourceCueId ?? '') !== String(cue.sourceCueId ?? '')) throw new Error('Smart compact: review cue mismatch');
+      if (item.decision !== 'keep' && item.decision !== 'fix') throw new Error('Smart compact: cue ' + cue.id + ' requires manual review');
+      if (cue.mustFix && item.decision === 'keep') throw new Error('Smart compact: invalid keep for cue ' + cue.id);
+      const text = item.decision === 'keep' ? cue.existingKhmer : typeof item.khmerText === 'string' ? item.khmerText.trim() : '';
+      if (!text || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(text) || !validateKhmerTranslationQuality(text, cue.sourceChinese).valid) throw new Error('Smart compact: invalid reviewed text for cue ' + cue.id);
+      const s = result[cue.index];
+      const changed = text !== cue.existingKhmer;
+      result[cue.index] = {
+        ...s,
+        ...(changed ? { originalKhmerText: s.originalKhmerText || cue.existingKhmer, khmerTranslatedText: text, khmerText: text, khmer: text, textStatus: 'retranslated', audioOutdated: true } : {}),
+        translationStyle: 'compact',
+        compactReviewVersion: SMART_COMPACT_VERSION,
+        compactReviewedSource: cue.sourceChinese,
+        compactReviewedText: text,
+        compactReviewDecision: changed ? 'fixed' : 'kept',
+      };
+    }
+  }
+  return result;
+}
+
 async function retranslateBatchDialogues(segments, customApiKey = null, options = {}) {
   if (!Array.isArray(segments) || segments.length === 0) return segments;
+  if (options.smartReview === true) return reviewCompactDialogues(segments, customApiKey, options);
 
   const ai = options.aiClient || getGeminiClient(customApiKey);
   const modelToUse = resolveValidModelName(options.modelName);
