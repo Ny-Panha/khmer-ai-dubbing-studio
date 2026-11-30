@@ -558,4 +558,47 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     assert.equal(result[0].khmerText, 'នៅប៊ីនជាំងមានក្រុមអាថ៌កំបាំង');
     assert.equal(result[1].khmerText, 'អ្នកភូមិសម្រុកទៅចំណតក្រោមដី');
   });
+  await t.test('14. Compact rescue retries only a known mistranslated idiom or punctuation-only output', async () => {
+    const cues = [
+      { id: 31, sourceCueId: 'cue_31', originalChineseText: '服气了没', startSec: 0, endSec: 2 },
+      { id: 32, sourceCueId: 'cue_32', originalChineseText: '全家都知道了', startSec: 2, endSec: 4 },
+      { id: 33, sourceCueId: 'cue_33', originalChineseText: '结束了', startSec: 4, endSec: 5 },
+    ];
+    let calls = 0;
+    const aiClient = { models: { generateContent: async () => {
+      calls++;
+      return { text: JSON.stringify(calls === 1 ? [
+        { id: 31, sourceCueId: 'cue_31', khmerText: 'ចាំបាច់ហើយឬនៅ?' },
+        { id: 32, sourceCueId: 'cue_32', khmerText: 'អ្នកផ្ទះដឹងអស់ហើយ។' },
+        { id: 33, sourceCueId: 'cue_33', khmerText: '។' },
+      ] : [
+        { id: 31, sourceCueId: 'cue_31', khmerText: 'ព្រមចាញ់នៅ?' },
+        { id: 33, sourceCueId: 'cue_33', khmerText: 'ចប់ហើយ។' },
+      ]) };
+    } } };
+    const output = await retranslateBatchDialogues(cues, null, { aiClient, style: 'compact', timeoutMs: 2000 });
+    assert.equal(calls, 2);
+    assert.deepEqual(output.map(s => s.khmerText), ['ព្រមចាញ់នៅ?', 'អ្នកផ្ទះដឹងអស់ហើយ។', 'ចប់ហើយ។']);
+    assert.deepEqual(output.map(s => s.sourceCueId), cues.map(s => s.sourceCueId));
+  });
+
+  await t.test('15. Compact 130-cue batch preserves exact identifiers, timings and count', async () => {
+    const cues = Array.from({ length: 130 }, (_, i) => ({
+      id: i + 1, sourceCueId: 'cue_' + (i + 1),
+      originalChineseText: '才领证一天就来离', startSec: i * 3, endSec: i * 3 + 2,
+    }));
+    let calls = 0;
+    const km = 'ទើបចុះសំបុត្ររៀបការបានមួយថ្ងៃ មកលែងលះហើយ?';
+    const aiClient = { models: { generateContent: async () => {
+      const batch = cues.slice(calls * 25, (calls + 1) * 25);
+      calls++;
+      return { text: JSON.stringify(batch.map(s => ({ id: s.id, sourceCueId: s.sourceCueId, khmerText: km }))) };
+    } } };
+    const output = await retranslateBatchDialogues(cues, null, { aiClient, style: 'compact', timeoutMs: 2000 });
+    assert.equal(calls, 6);
+    assert.equal(output.length, 130);
+    assert.deepEqual(output.map(s => [s.id, s.sourceCueId, s.startSec, s.endSec]), cues.map(s => [s.id, s.sourceCueId, s.startSec, s.endSec]));
+    assert.ok(output.every(s => s.khmerText === km && s.translationStyle === 'compact'));
+  });
+
 });
