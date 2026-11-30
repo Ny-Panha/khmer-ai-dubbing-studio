@@ -421,16 +421,25 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
 
     // If seriesId and episodeId provided, atomically update series.json on disk
     if (seriesId && episodeId) {
-      await withSeriesMetadataLock(seriesId, () =>
+      const persisted = await withSeriesMetadataLock(seriesId, () =>
         updateSeriesMetadata(seriesId, (freshSeries) => {
           const freshTargetEp = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
-          if (!freshTargetEp || !freshTargetEp.scriptData) return false;
+          if (!freshTargetEp || !freshTargetEp.scriptData) throw new Error("Compact persistence failed: episode not found");
 
+          const sourceText = (s) => String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || "").trim();
           const segmentMap = new Map();
-          updated.forEach((s) => segmentMap.set(String(s.id || s.index), s));
+          updated.filter(sourceText).forEach((s) => segmentMap.set(String(s.id ?? s.index), s));
+          const freshSegments = freshTargetEp.scriptData.segments || [];
+          for (const [id, match] of segmentMap) {
+            const matches = freshSegments.filter((s) => String(s.id ?? s.index) === id);
+            const current = matches[0];
+            if (matches.length !== 1 || String(current.sourceCueId ?? "") !== String(match.sourceCueId ?? "") || current.startSec !== match.startSec || current.endSec !== match.endSec || sourceText(current) !== sourceText(match)) {
+              throw new Error(`Compact persistence failed: stale or missing cue ${id}`);
+            }
+          }
 
           freshTargetEp.scriptData.segments = (freshTargetEp.scriptData.segments || []).map((orig) => {
-            const match = segmentMap.get(String(orig.id || orig.index));
+            const match = segmentMap.get(String(orig.id ?? orig.index));
             if (!match) return orig;
             const preservedOriginalKhmer = orig.originalKhmerText
               || orig.khmerTranslatedText
@@ -468,6 +477,7 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
           return true;
         })
       );
+      if (!persisted) throw new Error("Compact persistence failed: series not found");
     }
 
     res.json({ success: true, segments: updated, count: updated.length });
