@@ -428,12 +428,15 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
 
           const sourceText = (s) => String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || "").trim();
           const segmentMap = new Map();
-          updated.filter(sourceText).forEach((s) => segmentMap.set(String(s.id ?? s.index), s));
+          updated.filter((s) => sourceText(s) && (!targetOptions.smartReview || !s.userAdded)).forEach((s) => segmentMap.set(String(s.id ?? s.index), s));
+          const inputById = new Map(segments.map(s => [String(s.id ?? s.index), s]));
           const freshSegments = freshTargetEp.scriptData.segments || [];
           for (const [id, match] of segmentMap) {
             const matches = freshSegments.filter((s) => String(s.id ?? s.index) === id);
             const current = matches[0];
-            if (matches.length !== 1 || String(current.sourceCueId ?? "") !== String(match.sourceCueId ?? "") || current.startSec !== match.startSec || current.endSec !== match.endSec || sourceText(current) !== sourceText(match)) {
+            const input = inputById.get(id);
+            const textOf = s => String(s?.khmerTranslatedText || s?.khmerText || s?.khmer || "");
+            if (matches.length !== 1 || String(current.sourceCueId ?? "") !== String(match.sourceCueId ?? "") || current.startSec !== match.startSec || current.endSec !== match.endSec || sourceText(current) !== sourceText(match) || (targetOptions.smartReview && textOf(current) !== textOf(input))) {
               throw new Error(`Compact persistence failed: stale or missing cue ${id}`);
             }
           }
@@ -441,6 +444,20 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
           freshTargetEp.scriptData.segments = (freshTargetEp.scriptData.segments || []).map((orig) => {
             const match = segmentMap.get(String(orig.id ?? orig.index));
             if (!match) return orig;
+            if (targetOptions.smartReview) {
+              const currentText = String(orig.khmerTranslatedText || orig.khmerText || orig.khmer || "");
+              const reviewedText = String(match.khmerTranslatedText || match.khmerText || match.khmer || "");
+              const changed = currentText !== reviewedText;
+              return {
+                ...orig,
+                ...(changed ? { originalKhmerText: orig.originalKhmerText || currentText, khmerTranslatedText: reviewedText, khmerText: reviewedText, khmer: reviewedText, textStatus: "retranslated", audioOutdated: true } : {}),
+                translationStyle: "compact",
+                compactReviewVersion: match.compactReviewVersion,
+                compactReviewedSource: match.compactReviewedSource,
+                compactReviewedText: match.compactReviewedText,
+                compactReviewDecision: match.compactReviewDecision,
+              };
+            }
             const preservedOriginalKhmer = orig.originalKhmerText
               || orig.khmerTranslatedText
               || orig.khmerText
@@ -467,10 +484,16 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
           if (targetOptions.style === 'compact') {
             const allCompacted = freshTargetEp.scriptData.segments.every((seg) => {
               const hasSource = Boolean(String(seg.originalChineseText || seg.chineseText || seg.originalText || seg.spokenAudioText || '').trim());
+              if (targetOptions.smartReview) {
+                const text = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || "");
+                return !sourceText(seg) || seg.userAdded || (seg.compactReviewVersion === "v8" && seg.compactReviewedSource === sourceText(seg) && seg.compactReviewedText === text && Boolean(text.trim()));
+              }
               return !hasSource || seg.translationStyle === 'compact';
             });
             if (allCompacted) {
               freshTargetEp.scriptData.autoCompacted = true;
+            } else if (targetOptions.smartReview) {
+              freshTargetEp.scriptData.autoCompacted = false;
             }
           }
           freshTargetEp.scriptData.updatedAt = Date.now();
