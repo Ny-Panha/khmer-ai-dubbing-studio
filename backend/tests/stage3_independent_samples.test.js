@@ -10,7 +10,9 @@ test('Stage 3 reads both static samples, resumes local batches and retries only 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stage3-independent-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const videoPath = path.join(dir, 'fixture.mp4');
-  fs.writeFileSync(videoPath, 'mock frame bytes');
+  fs.writeFileSync(videoPath, 'mock video bytes');
+  const framePath = path.join(dir, 'fixture.ppm');
+  fs.writeFileSync(framePath, Buffer.concat([Buffer.from('P6\n64 40\n255\n'), Buffer.alloc(64 * 40 * 3, 128)]));
   const cues = [
     { cueIndex: 1, startSec: 0, endSec: 1.5, duration: 1.5, sampleASec: 0.12, sampleBSec: 0.75, sampleTieSec: 1.1 },
     { cueIndex: 2, startSec: 1.5, endSec: 2.3, duration: 0.8, sampleASec: 1.62, sampleBSec: 1.9, sampleTieSec: 2.1 },
@@ -21,7 +23,7 @@ test('Stage 3 reads both static samples, resumes local batches and retries only 
   const decoded = [];
   t.mock.method(ffmpeg, 'extractFramesAtTimestamps', async (_video, times) => {
     decoded.push([...times]);
-    return times.map(timestampSec => ({ timestampSec, filePath: videoPath }));
+    return times.map(timestampSec => ({ timestampSec, filePath: framePath }));
   });
   t.mock.method(ocr, 'isLocalChineseOcrAvailable', async () => true);
   const inferred = [];

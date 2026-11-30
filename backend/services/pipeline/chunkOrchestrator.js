@@ -13,7 +13,7 @@ const {
   areChineseTextsEquivalent,
   deduplicateFastOcrCues,
 } = require('./stages/stage3_extractChineseSubtitles');
-const { isCrossChunkOriginPair } = require('./stages/stage3VisionBatchRunner');
+const { isCrossChunkOriginPair, OCR_SCOPE_VERSION, isBottomDialogueOcrCue } = require('./stages/stage3VisionBatchRunner');
 const { analyzeDialogueAudio, enrichCuesWithAcousticPitch } = require('./stages/stage4_analyzeDialogueAudio');
 const { reconcileTimelineEvidence } = require('./stages/stage5_reconcileTimelineEvidence');
 const { generateModeSpecificScript } = require('./stages/stage6_generateModeSpecificScript');
@@ -286,7 +286,7 @@ async function runChunkedDubbingPipeline({
       seriesGlossary?.characters || []
     );
     const chunkHash = crypto.createHash('md5')
-      .update(`${effectiveSeriesId}::${effectiveEpisodeId}::${videoPath}${videoSignature}_${chunk.startSec}_${chunk.endSec}_${effectiveModelName}_${mode}_${resolvedOcrMode}_${CHARACTER_RECOGNITION_VERSION}_${chunkRegistryRevision}`)
+      .update(`${effectiveSeriesId}::${effectiveEpisodeId}::${videoPath}${videoSignature}_${chunk.startSec}_${chunk.endSec}_${effectiveModelName}_${mode}_${resolvedOcrMode}_${OCR_SCOPE_VERSION}_${CHARACTER_RECOGNITION_VERSION}_${chunkRegistryRevision}`)
       .digest('hex');
     const chunkFile = path.join(chunkCacheDir, `chunk_${chunkHash}.json`);
 
@@ -316,6 +316,7 @@ async function runChunkedDubbingPipeline({
           cachedChunk.seriesId === effectiveSeriesId &&
           cachedChunk.episodeId === effectiveEpisodeId &&
           cachedChunk.videoSignature === videoSignature &&
+          cachedChunk.ocrScopeVersion === OCR_SCOPE_VERSION &&
           cachedChunk.characterRecognitionVersion === CHARACTER_RECOGNITION_VERSION &&
           cachedChunk.registryRevision === chunkRegistryRevision
         );
@@ -432,9 +433,9 @@ async function runChunkedDubbingPipeline({
 
         const ocrCuesCount = Array.isArray(ocrResult?.visualSegments) ? ocrResult.visualSegments.length : 0;
         const chunkHasUnresolvedOcr = hasUnresolvedOcr;
-        const needsSelectiveAsrFallback = mode === GENERATION_MODES.FAST_OCR && (ocrCuesCount === 0 || chunkHasUnresolvedOcr);
-
-        if (mode === GENERATION_MODES.FAST_OCR && !needsSelectiveAsrFallback) {
+        // Fast OCR is subtitle-only: a verified empty region is a gap, not an
+        // invitation to create extra ASR-only cues. Unresolved OCR stays review_needed.
+        if (mode === GENERATION_MODES.FAST_OCR) {
           console.log(`[ChunkOrchestrator] ⚡ Fast OCR Mode: Skipping Stage 4 (ASR) & Stage 5 (Reconcile) for Chunk ${cIdx + 1}`);
           chunkSegments = deduplicateFastOcrCues(ocrResult.visualSegments || [], narratorGender);
           visualOnlyCount = chunkSegments.length;
@@ -499,9 +500,6 @@ async function runChunkedDubbingPipeline({
             console.warn(`[ChunkOrchestrator] ⚠️ WARNING: Fast OCR 1:1 rule mismatch! cues detected: ${ocrCuesCount} -> segments stored: ${chunkSegments.length} (${ocrCuesCount} != ${chunkSegments.length})`);
           }
         } else {
-          if (needsSelectiveAsrFallback) {
-            console.warn(`[ChunkOrchestrator] 🎙️ Fast OCR selective ASR fallback triggered for Chunk ${cIdx + 1} (visualCues=${ocrCuesCount}, unresolvedFrames=${ocrResult?.ocrMeta?.unresolvedFramesCount || 0}).`);
-          }
           // 2. Stage 4 Audio Diarization for this chunk
           report(
             'chunkASR',
@@ -603,6 +601,7 @@ async function runChunkedDubbingPipeline({
             endSec: chunk.endSec,
             seriesId: effectiveSeriesId,
             episodeId: effectiveEpisodeId,
+            ocrScopeVersion: OCR_SCOPE_VERSION,
             characterRecognitionVersion: CHARACTER_RECOGNITION_VERSION,
             registryRevision: chunkRegistryRevision,
             segments: chunkSegments,
@@ -705,7 +704,7 @@ async function runChunkedDubbingPipeline({
   // 4. Global Stitching and Boundary Deduplication
   report('stitching', 72, 'កំពុងផ្គុំ និងផ្ទៀងផ្ទាត់ព្រំប្រទល់ Chunk ទាំងអស់ (Global Timeline Stitching)...');
   const stitchedSegments = mode === GENERATION_MODES.FAST_OCR
-    ? deduplicateFastOcrCues(allChunkSegments, narratorGender)
+    ? deduplicateFastOcrCues(allChunkSegments.filter(isBottomDialogueOcrCue), narratorGender)
     : stitchAndDeduplicateSegments(allChunkSegments);
   console.log(`[ChunkOrchestrator] Global stitching complete: ${stitchedSegments.length} total unified segments.`);
 

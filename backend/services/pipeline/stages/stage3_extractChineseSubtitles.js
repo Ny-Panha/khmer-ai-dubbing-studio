@@ -44,6 +44,8 @@ const {
   parseVisionResponseFrames,
   buildVisionBatchContents,
   executeSingleVisionBatch: runSingleVisionBatch,
+  isBottomDialogueOcrCue,
+  scopeBottomOcrObservation,
   deduplicateFastOcrCues,
 } = require('./stage3VisionBatchRunner');
 const {
@@ -1157,10 +1159,10 @@ async function extractChineseSubtitles({
     function getObservation(targetT) {
       const roundedT = parseFloat(Number(targetT).toFixed(2));
       if (completedMap.has(roundedT)) {
-        return completedMap.get(roundedT);
+        return scopeBottomOcrObservation(completedMap.get(roundedT));
       }
       if (unresolvedMap.has(roundedT)) {
-        return unresolvedMap.get(roundedT);
+        return scopeBottomOcrObservation(unresolvedMap.get(roundedT));
       }
       return { timestampSec: targetT, hasText: false, chineseText: '', isVerified: false, ocrStatus: 'missing', ocrFailed: true };
     }
@@ -1575,7 +1577,7 @@ async function extractChineseSubtitles({
     }
 
     rawObservations.length = 0;
-    rawObservations.push(...Array.from(completedMap.values()), ...Array.from(unresolvedMap.values()));
+    rawObservations.push(...Array.from(completedMap.values(), scopeBottomOcrObservation), ...Array.from(unresolvedMap.values(), scopeBottomOcrObservation));
     rawObservations.sort((a, b) => a.timestampSec - b.timestampSec);
     const hasUnresolvedFrames = unresolvedMap.size > 0;
     const isComplete = !hasUnresolvedFrames;
@@ -1959,13 +1961,9 @@ async function extractChineseSubtitles({
     }
   }
 
-  // Consolidate continuous on-screen introduction/title events (vertical fragments, OCR blur fluctuations)
-  // BEFORE assigning immutable sourceCueId values, while keeping repeated spoken dialogue completely intact.
-  const consolidatedVisualSegments = consolidateContinuousIntroductionCues(visualSegments, {
-    rawObservations,
-    maxGapSec: 0.75,
-    dropNonSpokenMetadata: true,
-  });
+  // Enforce bottom-only dialogue before minting immutable sourceCueIds.
+  // Do not reconstruct introduction cards from observations or pass them to translation.
+  const consolidatedVisualSegments = visualSegments.filter(isBottomDialogueOcrCue);
 
   // Finalize segments with immutable sourceCueId, timecodes, gender resolution, and minimum duration 0.35s
   const chunkOffsetTag = Math.round(Math.max(0, Number(startOffsetSec) || 0) * 100);

@@ -13,6 +13,10 @@ const {
   getOcrCachePath,
   getOcrCheckpointPath,
   parseVisionResponseFrames,
+  buildVisionBatchContents,
+  isBottomDialogueOcrCue,
+  scopeBottomOcrObservation,
+  OCR_SCOPE_VERSION,
 } = require('../services/pipeline/stages/stage3VisionBatchRunner');
 
 function renderChineseTestPng(outPath, commands) {
@@ -137,9 +141,57 @@ test('Gemini Vision parser rejects title_card, vertical, and non-bottom regions 
     fs.writeFileSync(f, 'x');
     const cPath = getOcrCachePath(f, 0, 300, 'gemini-3.5-flash-lite', tmpDir, 'hybrid');
     const ckPath = getOcrCheckpointPath(f, 0, 300, tmpDir);
-    assert.ok(path.basename(cPath).includes('v3_bottom30'), `Cache path must include v3_bottom30: ${cPath}`);
-    assert.ok(path.basename(ckPath).includes('v3_bottom30'), `Checkpoint path must include v3_bottom30: ${ckPath}`);
+    assert.ok(path.basename(cPath).includes(OCR_SCOPE_VERSION), `Cache path must include the current OCR scope version: ${cPath}`);
+    assert.ok(path.basename(ckPath).includes(OCR_SCOPE_VERSION), `Checkpoint path must include the current OCR scope version: ${ckPath}`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Vision OCR sends physical full-width bottom 30% JPEG, not the original frame', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bottom_vision_crop_'));
+  try {
+    const sourcePath = path.join(dir, 'source.ppm');
+    const width = 64, height = 40;
+    const rgb = Buffer.alloc(width * height * 3);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        rgb[(y * width + x) * 3 + (y < 28 ? 0 : 1)] = 255;
+      }
+    }
+    const original = Buffer.concat([Buffer.from('P6\n64 40\n255\n'), rgb]);
+    fs.writeFileSync(sourcePath, original);
+    const parts = await buildVisionBatchContents([{ filePath: sourcePath, timestampSec: 12.59 }]);
+    const cropped = Buffer.from(parts.find(p => p.inlineData).inlineData.data, 'base64');
+    const decoded = execFileSync(require('@ffmpeg-installer/ffmpeg').path, [
+      '-hide_banner', '-loglevel', 'error', '-threads', '1', '-filter_threads', '1',
+      '-f', 'image2pipe', '-i', 'pipe:0', '-frames:v', '1', '-f', 'rawvideo',
+      '-pix_fmt', 'rgb24', 'pipe:1',
+    ], { input: cropped, windowsHide: true });
+    assert.equal(decoded.length, width * 12 * 3);
+    for (let i = 0; i < decoded.length; i += 3) {
+      assert.ok(decoded[i] < 15 && decoded[i + 1] > 240, 'Only bottom green pixels may reach Vision OCR');
+    }
+    assert.deepEqual(fs.readFileSync(sourcePath), original, 'Full-frame source must remain unchanged');
+    await assert.rejects(buildVisionBatchContents([{ filePath: path.join(dir, 'missing.jpg'), timestampSec: 1 }]));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Final OCR scope excludes vertical and introduction metadata without rejecting off-center dialogue', () => {
+  const dialogue = { chineseText: '放心什么都没有发生', position: 'bottom_subtitle', orientation: 'horizontal' };
+  for (const textRegion of ['left_bottom', 'center_bottom', 'right_bottom']) {
+    assert.equal(isBottomDialogueOcrCue({ ...dialogue, textRegion }), true);
+  }
+  assert.equal(isBottomDialogueOcrCue({ ...dialogue, chineseText: '女主·姜薇', orientation: 'vertical' }), false);
+  assert.equal(isBottomDialogueOcrCue({ ...dialogue, position: 'title_card' }), false);
+  assert.equal(isBottomDialogueOcrCue({ ...dialogue, textRegion: 'top_center' }), false);
+  const scoped = scopeBottomOcrObservation({ ...dialogue, chineseText: '女主·姜薇', position: 'title_card',
+    hasText: true, isVerified: true, secondaryCard: { chineseText: '姜薇' } });
+  assert.equal(scoped.hasText, false);
+  assert.equal(scoped.chineseText, '');
+  assert.equal(scoped.ocrStatus, 'verified_empty');
+  assert.equal(scoped.secondaryCard, undefined);
+  assert.equal(isBottomDialogueOcrCue({ ...dialogue, chineseText: '嗯' }), true);
 });

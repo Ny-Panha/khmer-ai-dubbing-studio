@@ -1,5 +1,9 @@
 const fs = require('fs');
 const path = require('path');
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
+const execFileAsync = promisify(execFile);
 const { formatSecondsToTimecode } = require('../pipelineTypes');
 const { createAbortError } = require('../../../utils/asyncSemaphore');
 const { VISION_CASCADE_MODELS } = require('../../geminiModelCatalog');
@@ -32,7 +36,55 @@ function sleepOrAbort(ms, signal) {
 }
 
 const defaultCacheDir = path.resolve(__dirname, '../../../uploads/cache');
-const OCR_SCOPE_VERSION = 'v3_bottom30';
+const OCR_SCOPE_VERSION = 'v4_bottom30_physical';
+
+// A final scope check for automatic OCR observations/cues. Missing legacy metadata
+// is tolerated only within the versioned, physically cropped OCR pipeline.
+function isBottomDialogueOcrCue(cue = {}) {
+  const position = String(cue.position || '').trim().toLowerCase();
+  const orientation = String(cue.orientation || '').trim().toLowerCase();
+  const region = String(cue.textRegion || '').trim().toLowerCase();
+  const text = String(cue.originalChineseText || cue.chineseText || cue.textZh || '').trim();
+  if (!text || (position && position !== 'bottom_subtitle') ||
+      (orientation && orientation !== 'horizontal') ||
+      (region && !/(?:^|_)bottom(?:_|$)/.test(region))) return false;
+  const category = classifyTextEvent({
+    text, textCategory: cue.textCategory, position: 'bottom_subtitle',
+    orientation: 'horizontal', textRegion: region, deliveryType: cue.deliveryType,
+  });
+  return !isNonSpokenMetadataCategory(category) && !isIntroductionCategory(category) &&
+    !['time_card', 'story_lore'].includes(category);
+}
+
+function scopeBottomOcrObservation(obs) {
+  if (!obs) return obs;
+  const { secondaryCard, ...scoped } = obs;
+  if (!scoped.hasText || isBottomDialogueOcrCue(scoped)) return scoped;
+  const verified = scoped.isVerified === true && !scoped.ocrFailed;
+  return {
+    ...scoped, hasText: false, textZh: '', chineseText: '', originalChineseText: '',
+    position: 'bottom_subtitle', orientation: 'horizontal', textRegion: 'center_bottom',
+    textCategory: 'dialogue', isVerifiedEmpty: verified,
+    ocrStatus: verified ? 'verified_empty' : scoped.ocrStatus,
+  };
+}
+
+// Cloud OCR sees only the same physical ROI as RapidOCR. Keep the original
+// extracted image unchanged for Speaker ID and other full-frame consumers.
+async function cropBottomOcrJpeg(filePath, signal) {
+  if (signal?.aborted) throw createAbortError('Stage 3 OCR aborted');
+  const { stdout } = await execFileAsync(ffmpegInstaller.path, [
+    '-hide_banner', '-loglevel', 'error', '-nostdin', '-threads', '1', '-filter_threads', '1',
+    '-i', filePath, '-vf', 'crop=w=iw:h=ih-ceil(ih*0.70):x=0:y=ceil(ih*0.70):exact=1',
+    '-frames:v', '1', '-an', '-c:v', 'mjpeg', '-pix_fmt', 'yuvj444p', '-q:v', '3',
+    '-f', 'image2pipe', 'pipe:1',
+  ], { encoding: 'buffer', maxBuffer: 4 * 1024 * 1024, timeout: 10000, windowsHide: true,
+    ...(signal ? { signal } : {}) });
+  if (!stdout || stdout.length < 4 || stdout[0] !== 0xff || stdout[1] !== 0xd8) {
+    throw new Error('Stage 3 OCR bottom crop failed: no JPEG output');
+  }
+  return stdout;
+}
 
 function getOcrCachePath(videoPath, startOffsetSec = 0, durationSec = 0, modelName = '', cacheDir = defaultCacheDir, ocrEngineMode = '') {
   try {
@@ -811,33 +863,32 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
  */
 
 // Helper: Build Vision OCR prompt contents for a batch of frames
-function buildVisionBatchContents(batch) {
+async function buildVisionBatchContents(batch, { signal } = {}) {
   const contents = [];
   for (const item of batch) {
-    if (fs.existsSync(item.filePath)) {
-      const imgBuffer = fs.readFileSync(item.filePath);
-      contents.push({
-        text: `[FRAME_TIMESTAMP: ${item.timestampSec.toFixed(2)}s | Timecode: ${formatSecondsToTimecode(item.timestampSec)}]`,
-      });
-      contents.push({
-        inlineData: {
-          mimeType: 'image/jpeg',
-          data: imgBuffer.toString('base64'),
-        },
-      });
-    }
+    // Fail closed on missing/undecodable input; never send an uncropped frame.
+    const imgBuffer = await cropBottomOcrJpeg(item.filePath, signal);
+    contents.push({
+      text: `[FRAME_TIMESTAMP: ${item.timestampSec.toFixed(2)}s | Timecode: ${formatSecondsToTimecode(item.timestampSec)}]`,
+    });
+    contents.push({
+      inlineData: {
+        mimeType: 'image/jpeg',
+        data: imgBuffer.toString('base64'),
+      },
+    });
   }
   if (contents.length === 0) return null;
 
   contents.push({
-    text: `You are an expert Chinese Video & Drama Multimodal OCR + Visual Speaker Analysis engine.
-Analyze these ${batch.length} sequential video frames at the specified timestamps.
+    text: `You are an expert Chinese dialogue subtitle OCR engine.
+Analyze these ${batch.length} sequential bottom-region image crops at the specified timestamps.
 
 TASK:
-Detect ONLY horizontal burned-in Chinese spoken/inner-thought dialogue subtitles located in the BOTTOM 30% region of each frame (Y: 70%–100% of video height, X: 0%–100% of video width).
+Detect ONLY horizontal burned-in Chinese spoken/inner-thought dialogue subtitles. Each input image has ALREADY been physically cropped to Y: 70%–100%, X: 0%–100% of the original frame.
 
 RULES:
-1. BOTTOM-ONLY SUBTITLE REGION: Examine ONLY the bottom 30% of the frame (left-aligned, centered, or right-aligned horizontal dialogue subtitles, including 1–2 line stacked bottom subtitles).
+1. BOTTOM-ONLY SUBTITLE REGION: Examine the ENTIRE supplied crop. Do NOT crop it again. Accept left-aligned, centered, right-aligned and stacked horizontal dialogue subtitles.
 2. STRICTLY IGNORE EVERYTHING OUTSIDE BOTTOM DIALOGUE:
    - IGNORE vertical character nameplates & introduction cards (e.g., "女主·姜薇").
    - IGNORE top-center titles, location banners, and time cards.
@@ -850,8 +901,8 @@ RULES:
 6. "textRegion": "center_bottom" | "left_bottom" | "right_bottom"
 7. "position": "bottom_subtitle"
 8. "isSharp": true if crisply readable, false if motion-blurred or mid-fade.
-9. "visualGender" (and "speakerGender"): Inspect the visible speaking character's face/hair/costume/mouth for dialogue ("male" | "female" | "unknown").
-10. "speakerVisualHint": Short visual archetype tag for spoken lines.
+9. "visualGender" and "speakerGender": return "unknown"; full-frame speaker identification is a separate stage.
+10. "speakerVisualHint": return an empty string; do not infer speaker identity from a subtitle crop.
 11. "deliveryType": "dialogue" | "inner_thought" | "narration".
 12. "genderConfidence": Number between 0.0 and 1.0.
 13. Preserve exact recognized Chinese characters in the bottom subtitle zone. Never invent text or skip real spoken bottom dialogue.
@@ -869,11 +920,11 @@ Return JSON ONLY matching this schema:
   "orientation": "horizontal",
   "textRegion": "center_bottom",
   "isSharp": true,
-  "visualGender": "female",
-  "speakerGender": "female",
-  "speakerVisualHint": "female_lead_white_robe",
+  "visualGender": "unknown",
+  "speakerGender": "unknown",
+  "speakerVisualHint": "",
   "deliveryType": "dialogue",
-  "genderConfidence": 0.9
+  "genderConfidence": 0.5
 }
   ]
 }`,
@@ -894,7 +945,8 @@ async function executeSingleVisionBatch(batchFrames, {
   fastOcrActive = false,
 } = {}) {
   if (typeof checkAbort === 'function') checkAbort();
-  const contents = buildVisionBatchContents(batchFrames);
+  const contents = await buildVisionBatchContents(batchFrames, { signal });
+  if (typeof checkAbort === 'function') checkAbort();
   if (!contents) return [];
 
   if (geminiRequestedTimes) {
@@ -1191,6 +1243,9 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
 }
 
 module.exports = {
+  OCR_SCOPE_VERSION,
+  isBottomDialogueOcrCue,
+  scopeBottomOcrObservation,
   sleepOrAbort,
   defaultCacheDir,
   getOcrCachePath,
