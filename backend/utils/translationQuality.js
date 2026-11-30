@@ -400,14 +400,18 @@ function scanSeriesBrokenSegments(episodes = [], { checkAudioFileFn = null } = {
 
 // Shared policy for every Chinese-to-Khmer dubbing translation path.
 // Bump the revision when translation semantics change; do not reuse older automatic cache entries.
-const KHMER_TRANSLATION_POLICY_VERSION = 'v4_semantic_fidelity';
-const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY FIRST (mandatory; overrides all timing and brevity targets):
+const KHMER_TRANSLATION_POLICY_VERSION = 'v5_compact_fidelity';
+const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY & COMPACT SPOKEN KHMER (mandatory; single-pass internal tightening):
 - បកប្រែអត្ថន័យដើមឱ្យពេញលេញ មុនគិតពីប្រវែងសំឡេង។ រក្សាអ្នកធ្វើសកម្មភាព អ្នកទទួលសកម្មភាព សកម្មភាព កម្មវត្ថុ ពេលវេលា ទីកន្លែង ទំនាក់ទំនង ការបដិសេធ លក្ខខណ្ឌ កម្រិត បរិមាណ និងបំណងនៃប្រយោគ។
 - Preserve every meaningful proposition, participant, action, object, time, place, relationship, negation, condition, degree, quantity, name, title, emotional sound and question/request/command intent expressed in this source cue. Use neighboring cues only to resolve context, not to add or borrow content.
 - Preserve exact numerical values, units, and scale (e.g. Chinese 万 = 10,000 / ម៉ឺន, 亿 = 100,000,000 / រយលាន, 70亿 = 7 billion = ៧ ពាន់លាន, NOT 70 million). Preserve incomplete source clauses naturally (e.g. ending with "...") without inventing missing destinations or endings.
-- Use natural spoken Khmer; remove only genuinely redundant wording, not meaning. Do not summarize the source or replace a specific action with a vague one.
-- maxKhmerWords, maxKhmerChars, durationSec and lip-sync pacing are SOFT TARGETS, never hard limits. If a faithful translation cannot fit, return the complete natural translation even when longer. Never omit meaning to fit TTS.
-- Before returning each cue, compare the Khmer against its own original source and restore any missing meaning. Keep cue identifiers and boundaries unchanged.`;
+- Produce the SHORTEST natural spoken Khmer sentence that preserves 100% of the original meaning. Before returning each cue, internally remove redundant wording and unnecessary filler connectors (e.g. avoid wordy "និងត្រូវ...", "ថែមទាំង...របាយការណ៍...", "ដែលមាន...") while verifying zero meaning is lost.
+  * Compact-fidelity examples:
+    - "另外每人300字检讨" -> "ម្នាក់ៗសរសេរសារភាពកំហុស ៣០០ អក្សរទៀត។"
+    - "全市公开通报" -> "ប្រកាសជាសាធារណៈទូទាំងក្រុង។"
+    - "預估47分鐘" -> "ប៉ាន់ស្មានថាសល់ ៤៧ នាទី។"
+- maxKhmerWords, maxKhmerChars, durationSec and lip-sync pacing are SOFT TARGETS, never hard limits. Prefer concise natural phrasing that fits the cue window; only exceed the target when no shorter wording can preserve the full meaning. Never omit meaning to fit TTS.
+- Before returning each cue, compare the tightened Khmer against its own original Chinese source and restore any missing meaning. Keep cue identifiers and boundaries unchanged.`;
 
 // Conservative review signal only: an extreme source/target length imbalance is
 // not proof of semantic loss. Never reject or truncate a translation on this alone.

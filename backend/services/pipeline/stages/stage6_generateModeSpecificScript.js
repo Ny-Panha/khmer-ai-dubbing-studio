@@ -300,6 +300,10 @@ async function generateModeSpecificScript({
         if (!s.khmerTranslatedText || isPlaceholderTranslationText(s.khmerTranslatedText, targetChinese)) {
           const prevSeg = i > 0 ? dialogueList[i - 1] : null;
           const prevContext = prevSeg ? (prevSeg.originalChineseText || prevSeg.chineseText || prevSeg.originalText || '') : '';
+          const segDur = Number.isFinite(Number(s.duration)) && Number(s.duration) > 0
+            ? Number(s.duration)
+            : Math.max(0.6, (Number(s.endSec) || 0) - (Number(s.startSec) || 0));
+          const segBudget = computeKhmerSlotBudget(Math.min(segDur, 4.5));
           const cached = getCachedTranslation(targetChinese, {
             seriesId: effectiveSeriesId,
             glossaryHash,
@@ -307,6 +311,9 @@ async function generateModeSpecificScript({
             speaker: s.speaker || '',
             voiceGender: s.voiceGender || s.visualGender || '',
             prevContext,
+            translationStyle,
+            durationSec: segDur,
+            maxKhmerChars: segBudget.maxKhmerChars,
           });
           if (cached && cached.khmerText && !isPlaceholderTranslationText(cached.khmerText, targetChinese)) {
             s.khmerTranslatedText = cached.khmerText;
@@ -487,13 +494,14 @@ ${customGlossaryPrompt}
 ${KHMER_SEMANTIC_FIDELITY_RULES}
 
 2. MANDATORY DUBBING TRANSLATION STYLE: 📝 ខ្លីចំអត្ថន័យ (COMPACT & PUNCHY SUBTITLE STYLE):
-- ត្រូវបកប្រែជាភាសាខ្មែរនិយាយធម្មជាតិ ច្បាស់ និងពេញលេញតាមន័យដើម។ ប្រើឃ្លាខ្លីនៅពេលអាចរក្សាអត្ថន័យទាំងអស់បាន។
-- ហាមដាច់ខាតកុំបកប្រែវែងអន្លាយ ឬបន្ថែមពាក្យអូសបន្លាយឥតប្រយោជន៍! ឧទាហរណ៍ជាក់ស្ដែង៖
-  * "每种50分" ➜ ត្រូវបក "មួយប្រភេទ ៥០ពិន្ទុ" (ហាមបកវែង "ប្រភេទនីមួយៗបាន ៥០ពិន្ទុ")
-  * "给本座三" ➜ ត្រូវបក "យកមកឱ្យយើងទាំង ៣"
-  * "全是合体大佬" ➜ ត្រូវបក "សុទ្ធតែកំពូលអ្នកក្បាច់គុន!"
-  * "完了这次真的完了" ➜ ត្រូវបក "ចប់ហើយ លើកនេះចប់មែនទែនហើយ"
-- maxKhmerWords និង maxKhmerChars ជាគោលដៅសម្រាប់ TTS ប៉ុណ្ណោះ។ បើមិនអាចបកប្រែឱ្យពេញន័យក្នុងរយៈពេលនោះ ត្រូវរក្សាអត្ថន័យពេញលេញ ទោះបីលើសគោលដៅក៏ដោយ។
+- បង្កើតប្រយោគខ្មែរនិយាយធម្មជាតិដែល **ខ្លីបំផុត** ប៉ុន្តែរក្សាអត្ថន័យដើមពេញលេញ ១០០% ក្នុងការបកប្រែលើកដំបូងតែម្តង (single-pass internal tightening)។
+- មុននឹងបញ្ចេញ JSON សម្រាប់ឃ្លានីមួយៗ ត្រូវកាត់ពាក្យអូសបន្លាយ/ពាក្យតភ្ជាប់ឥតប្រយោជន៍ចេញ (ឧ. "និងត្រូវ...", "ថែមទាំង...របាយការណ៍...", "ដែលមាន...") ហើយផ្ទៀងផ្ទាត់ឡើងវិញថាអត្ថន័យដើមមិនបាត់បង់ឡើយ៖
+  * "另外每人300字检讨" ➜ "ម្នាក់ៗសរសេរសារភាពកំហុស ៣០០ អក្សរទៀត។"
+  * "全市公开通报" ➜ "ប្រកាសជាសាធារណៈទូទាំងក្រុង។"
+  * "預估47分鐘" ➜ "ប៉ាន់ស្មានថាសល់ ៤៧ នាទី។"
+  * "每种50分" ➜ "មួយប្រភេទ ៥០ពិន្ទុ" (ហាមបកវែង "ប្រភេទនីមួយៗបាន ៥០ពិន្ទុ")
+  * "全是合体大佬" ➜ "សុទ្ធតែកំពូលអ្នកក្បាច់គុន!"
+- maxKhmerWords និង maxKhmerChars ជាគោលដៅសម្រាប់ TTS (SOFT TARGETS)។ ព្យាយាមបកប្រែឱ្យខ្លីស្អាតសមនឹងរយៈពេលឃ្លា; អនុញ្ញាតឱ្យលើសគោលដៅតែពេលគ្មានពាក្យខ្លីជាងនេះដែលអាចរក្សាន័យពេញលេញបាន។
 
 3. GENRE-SPECIFIC KHMER VOCABULARY & LIP-SYNC PACING RULE (<= 5.5 syllables/sec):
 - រឿងបុរាណ / រាជវាំង / គុណនិយម (ancient)៖ ប្រើរាជស័ព្ទ និងពាក្យគុណនិយមខ្មែរពិតប្រាកដ (ព្រះអង្គ, ព្រះនាង, ទូលបង្គំ, ខ្ញុំម្ចាស់, ម្ចាស់បង, សិស្សប្អូន, គ្រូពេទ្យទេព, បក្ស, ថាមពលធាតុ)។
@@ -666,6 +674,9 @@ Return JSON ONLY matching this schema:
                 if (seg && !hasManualTextOverride(seg) && seg.translationStatus !== 'review_needed' && seg.khmerTranslatedText && !isPlaceholderTranslationText(seg.khmerTranslatedText, targetChinese)) {
                   const prevSeg = segIdx > 0 ? dialogueList[segIdx - 1] : null;
                   const prevContext = prevSeg ? (prevSeg.originalChineseText || prevSeg.chineseText || prevSeg.originalText || '') : '';
+                  const segDur = Number.isFinite(Number(seg.duration)) && Number(seg.duration) > 0
+                    ? Number(seg.duration)
+                    : Math.max(0.6, (Number(seg.endSec) || 0) - (Number(seg.startSec) || 0));
                   setCachedTranslation(targetChinese, {
                     khmerText: seg.khmerTranslatedText,
                     speaker: seg.speaker,
@@ -674,6 +685,8 @@ Return JSON ONLY matching this schema:
                     seriesId: effectiveSeriesId,
                     glossaryHash,
                     mode: isFastOcrMode ? 'fast_ocr' : 'dialogue',
+                    translationStyle,
+                    durationSec: segDur,
                   });
                 }
               }
@@ -1059,6 +1072,9 @@ Return ONE JSON object ONLY (no array, no extra commentary):
                   if (canUseCache) {
                     const prevSeg = globalIdx > 0 ? dialogueList[globalIdx - 1] : null;
                     const prevContext = prevSeg ? (prevSeg.originalChineseText || prevSeg.chineseText || prevSeg.originalText || '') : '';
+                    const rescueDur = Number.isFinite(Number(targetSeg.duration)) && Number(targetSeg.duration) > 0
+                      ? Number(targetSeg.duration)
+                      : Math.max(0.6, (Number(targetSeg.endSec) || 0) - (Number(targetSeg.startSec) || 0));
                     setCachedTranslation(payloadItem.sourceChineseToTranslate, {
                       khmerText: targetSeg.khmerTranslatedText,
                       speaker: targetSeg.speaker,
@@ -1067,6 +1083,8 @@ Return ONE JSON object ONLY (no array, no extra commentary):
                       seriesId: effectiveSeriesId,
                       glossaryHash,
                       mode: isFastOcrMode ? 'fast_ocr' : 'dialogue',
+                      translationStyle,
+                      durationSec: rescueDur,
                     });
                   }
                   lineRescued = true;

@@ -9,6 +9,7 @@ const {
 } = require('../utils/translationQuality');
 const {
   condenseKhmerDialogue,
+  getCueDurationBucket,
   getTranslationCacheKey,
 } = require('../services/pipeline/stages/stage6PromptAndConsistency');
 const { translateAndValidateKhmer } = require('../services/pipeline/stages/stage7_translateAndValidateKhmer');
@@ -59,6 +60,22 @@ test('old cache revision cannot match the current default cache key', () => {
   const opts = { seriesId: 'test_series', speaker: 'test', voiceGender: 'female' };
   assert.equal(getTranslationCacheKey(source, opts), getTranslationCacheKey(source, { ...opts, schemaVersion: KHMER_TRANSLATION_POLICY_VERSION }));
   assert.notEqual(getTranslationCacheKey(source, opts), getTranslationCacheKey(source, { ...opts, schemaVersion: 'v3_ctx' }));
+  assert.notEqual(getTranslationCacheKey(source, opts), getTranslationCacheKey(source, { ...opts, schemaVersion: 'v4_semantic_fidelity' }));
+});
+
+test('cache key isolates translationStyle and cue duration buckets to prevent verbose reuse in short windows', () => {
+  const base = { seriesId: 'test_series', speaker: 'តួអង្គ', voiceGender: 'male' };
+  assert.equal(getCueDurationBucket(1.2), 'short');
+  assert.equal(getCueDurationBucket(2.5), 'medium');
+  assert.equal(getCueDurationBucket(4.2), 'long');
+  assert.equal(getCueDurationBucket(null), 'any');
+
+  const shortCompact = getTranslationCacheKey('全市公开通报', { ...base, translationStyle: 'compact', durationSec: 1.2 });
+  const longCompact = getTranslationCacheKey('全市公开通报', { ...base, translationStyle: 'compact', durationSec: 4.5 });
+  const shortNormal = getTranslationCacheKey('全市公开通报', { ...base, translationStyle: 'normal', durationSec: 1.2 });
+
+  assert.notEqual(shortCompact, longCompact);
+  assert.notEqual(shortCompact, shortNormal);
 });
 
 test('all generation and retranslation paths reference the shared fidelity policy', () => {

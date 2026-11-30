@@ -31,6 +31,14 @@ function getTranslationCacheDir() {
   return dir;
 }
 
+function getCueDurationBucket(durationSec = null) {
+  const d = Number(durationSec);
+  if (!Number.isFinite(d) || d <= 0) return 'any';
+  if (d <= 1.8) return 'short';
+  if (d <= 3.5) return 'medium';
+  return 'long';
+}
+
 function getTranslationCacheKey(chineseSource, {
   seriesId = 'default',
   glossaryHash = '',
@@ -38,6 +46,8 @@ function getTranslationCacheKey(chineseSource, {
   speaker = '',
   voiceGender = '',
   prevContext = '',
+  translationStyle = 'compact',
+  durationSec = null,
   schemaVersion = KHMER_TRANSLATION_POLICY_VERSION,
 } = {}) {
   const norm = String(chineseSource || '')
@@ -47,6 +57,8 @@ function getTranslationCacheKey(chineseSource, {
   const sId = String(seriesId || 'default').trim();
   const spk = String(speaker || '').trim().toLowerCase();
   const gen = String(voiceGender || '').trim().toLowerCase();
+  const style = String(translationStyle || 'compact').trim().toLowerCase();
+  const durBucket = getCueDurationBucket(durationSec);
   const prevNorm = String(prevContext || '')
     .trim()
     .replace(/\s+/g, '')
@@ -54,7 +66,7 @@ function getTranslationCacheKey(chineseSource, {
     .substring(0, 32);
 
   return crypto.createHash('sha256')
-    .update(`${schemaVersion}__${norm}__${sId}__${glossaryHash}__${mode}__${spk}__${gen}__${prevNorm}`)
+    .update(`${schemaVersion}__${norm}__${sId}__${glossaryHash}__${mode}__${style}__${durBucket}__${spk}__${gen}__${prevNorm}`)
     .digest('hex')
     .substring(0, 16);
 }
@@ -67,10 +79,16 @@ function getCachedTranslation(chineseSource, options = {}) {
   try {
     const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
     const expectedSchema = options.schemaVersion || KHMER_TRANSLATION_POLICY_VERSION;
+    const requestedMaxChars = Number(options.maxKhmerChars);
+    const exceedsShortWindow =
+      Number.isFinite(requestedMaxChars) &&
+      requestedMaxChars > 0 &&
+      String(data?.khmerText || '').length > Math.max(requestedMaxChars * 1.6, requestedMaxChars + 18);
     if (
       data &&
       data.schemaVersion === expectedSchema &&
       data.khmerText &&
+      !exceedsShortWindow &&
       !isPlaceholderTranslationText(data.khmerText, chineseSource) &&
       !isSuspiciouslyShortKhmerTranslation(chineseSource, data.khmerText)
     ) {
@@ -88,6 +106,8 @@ function setCachedTranslation(chineseSource, {
   glossaryHash = '',
   mode = 'dialogue',
   prevContext = '',
+  translationStyle = 'compact',
+  durationSec = null,
   schemaVersion = KHMER_TRANSLATION_POLICY_VERSION,
 } = {}) {
   if (!chineseSource || !khmerText || isPlaceholderTranslationText(khmerText, chineseSource) || isSuspiciouslyShortKhmerTranslation(chineseSource, khmerText)) return;
@@ -98,12 +118,16 @@ function setCachedTranslation(chineseSource, {
     speaker,
     voiceGender,
     prevContext,
+    translationStyle,
+    durationSec,
     schemaVersion,
   });
   const cachePath = path.join(getTranslationCacheDir(), `tr_${key}.json`);
   try {
     fs.writeFileSync(cachePath, JSON.stringify({
       schemaVersion,
+      translationStyle: String(translationStyle || 'compact').trim().toLowerCase(),
+      durationBucket: getCueDurationBucket(durationSec),
       chineseSource,
       khmerText,
       speaker: speaker || 'តួអង្គ',
@@ -1658,6 +1682,7 @@ function condenseKhmerDialogue(khmerText = '', targetWordLimit = 0) {
 
 module.exports = {
   getTranslationCacheDir,
+  getCueDurationBucket,
   getTranslationCacheKey,
   getCachedTranslation,
   setCachedTranslation,
