@@ -992,7 +992,8 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
   const seriesId = norm.seriesId;
   const epId = ep.id;
 
-  const segments = ep?.scriptData?.segments || [];
+  const allSegments = ep?.scriptData?.segments || [];
+  const segments = Array.isArray(allSegments) ? allSegments.filter((s) => Boolean(String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || "").trim())) : [];
   if (!Array.isArray(segments) || segments.length === 0) {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'no_segments_to_compact' });
   }
@@ -1008,6 +1009,7 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
   const count = segments.length;
   let failedBatches = 0;
   let lastBatchError = null;
+  let validatedCount = 0;
 
   try {
     for (let i = 0; i < count; i += BATCH_CHUNK) {
@@ -1016,8 +1018,8 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
       }
 
       const slice = segments.slice(i, i + BATCH_CHUNK);
-      const currentDone = Math.min(i + slice.length, count);
-      const progressPercent = Math.min(95, Math.round((currentDone / count) * 100));
+      const currentDone = validatedCount;
+      const progressPercent = Math.min(95, Math.floor((currentDone / count) * 100));
 
       setRunnerLiveStats?.((prev) => ({
         ...prev,
@@ -1031,13 +1033,24 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
       }));
 
       try {
-        await retranslateAllSegmentsApi({
+        const result = await retranslateAllSegmentsApi({
           segments: slice,
           seriesId,
           episodeId: epId,
           options: { style: 'compact' },
           signal,
         });
+        if (!result?.success || !Array.isArray(result.segments) || result.segments.length !== slice.length || result.segments.some((s, idx) => String(s.id) !== String(slice[idx].id) || s.translationStyle !== 'compact' || !String(s.khmerTranslatedText || s.khmerText || s.khmer || '').trim())) {
+          throw new Error('Compact response did not validate all requested cues');
+        }
+        validatedCount += slice.length;
+        setRunnerLiveStats?.((prev) => ({
+          ...prev,
+          compact: { ...(prev?.compact || {}), [epId]: {
+            percent: Math.min(99, Math.floor(validatedCount / count * 100)),
+            stageMessage: `បានផ្ទៀងផ្ទាត់ ${validatedCount}/${count} ឃ្លា`,
+          } },
+        }));
       } catch (sliceErr) {
         if (signal?.aborted) {
           return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
@@ -1054,8 +1067,8 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
         compact: {
           ...(prev?.compact || {}),
           [epId]: {
-            percent: 0,
-            stageMessage: `បរាជ័យការផ្ទៀងផ្ទាត់ (${failedBatches} batch): ${lastBatchError || 'Invalid output'}`,
+            percent: Math.floor(validatedCount / count * 100),
+            stageMessage: `បានផ្ទៀងផ្ទាត់ ${validatedCount}/${count} ឃ្លា — បរាជ័យ ${failedBatches} batch: ${lastBatchError || 'Invalid output'}`,
           },
         },
       }));
@@ -1080,8 +1093,9 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
     if (ep.scriptData) {
       ep.scriptData.autoCompacted = true;
       if (Array.isArray(ep.scriptData.segments)) {
+        const translatedIds = new Set(segments.map((s) => String(s.id)));
         ep.scriptData.segments.forEach((s) => {
-          s.translationStyle = 'compact';
+          if (translatedIds.has(String(s.id))) s.translationStyle = 'compact';
         });
       }
     }
