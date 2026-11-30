@@ -80,6 +80,8 @@ function VideoPlayerPreview({
   onToggleAutoNextEpisode = null,
   playbackRate = 1,
   onChangePlaybackRate = null,
+  bgmAudioUrl = null,
+  separationPreset = 'turbo',
 }) {
   const [videoMeta, setVideoMeta] = useState({ width: 0, height: 0, ratio: 1 });
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -190,6 +192,8 @@ function VideoPlayerPreview({
     audioOutdated,
     fullAudioUrl,
     voiceSettings,
+    bgmAudioUrl,
+    separationPreset,
     videoClips,
     setAudioDriftMs,
     fpsFrameTimestampsRef,
@@ -288,7 +292,7 @@ function VideoPlayerPreview({
           return;
         }
         const clamped = Math.min(1.0, Math.max(0, value));
-        const isDemucs = Boolean(cfg.voiceSettings?.enableDemucs && cleanBgAudioRef.current);
+        const isDemucs = Boolean((cfg.voiceSettings?.enableDemucs || bgmAudioUrl) && cleanBgAudioRef.current);
         if (isDemucs && cleanBgAudioRef.current) {
           cleanBgAudioRef.current.muted = clamped <= 0.001;
           cleanBgAudioRef.current.volume = clamped;
@@ -1328,7 +1332,7 @@ function VideoPlayerPreview({
               {/* Clean Demucs BGM or Custom Loop BGM Audio Element (Zero Chinese speech during Live Preview) */}
               {(!renderedVideo || (renderedVideo?.isProxyPreview && !isFreshProxy)) &&
                 ((voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl) ||
-                  (!voiceSettings?.youtubeSafeAudio && voiceSettings?.enableDemucs && cleanBgAudioUrl)) && (
+                  (!voiceSettings?.youtubeSafeAudio && (voiceSettings?.enableDemucs || bgmAudioUrl) && cleanBgAudioUrl)) && (
                 <audio
                   ref={cleanBgAudioRef}
                   src={(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl) ? voiceSettings.customBgmUrl : cleanBgAudioUrl}

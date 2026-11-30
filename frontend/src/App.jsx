@@ -1524,6 +1524,8 @@ export default function App() {
                   onToggleAutoNextEpisode={handleToggleAutoNextEpisode}
                   playbackRate={playback.playbackRate}
                   onChangePlaybackRate={playback.setPlaybackRate}
+                  bgmAudioUrl={resolvedStudioBgm?.bgmAudioUrl || null}
+                  separationPreset={desiredStudioPreset}
                 />
               </ErrorBoundary>
             </div>

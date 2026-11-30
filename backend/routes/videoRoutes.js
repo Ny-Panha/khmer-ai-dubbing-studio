@@ -429,6 +429,10 @@ router.post("/render-video", async (req, res) => {
       (artifactEntry || (epMetaForBgm?.separationPreset || "turbo") === effectiveSeparationPreset)
     );
 
+    const effectiveEnableDemucs = Boolean(
+      !effectiveYoutubeTransform.youtubeSafeAudio && (enableDemucs || epBgmMatchesPreset)
+    );
+
     let renderResult;
     try {
       renderResult = await renderDubbedVideoWithDucking({
@@ -438,7 +442,7 @@ router.post("/render-video", async (req, res) => {
         segments: preparedSegments,
         outputVideoPath,
         soundMode,
-        enableDemucs: Boolean(enableDemucs),
+        enableDemucs: effectiveEnableDemucs,
         separationPreset: effectiveSeparationPreset,
         ...(epBgmMatchesPreset ? { separatedBgAudioPath: resolvedEpBgmPath } : {}),
         fightSfxOnly: effectiveFightSfxOnly,

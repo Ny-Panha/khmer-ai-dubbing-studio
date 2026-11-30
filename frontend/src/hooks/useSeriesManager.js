@@ -384,15 +384,20 @@ export function useSeriesManager({
         cleanRv && isRenderedYoutubeTransformMismatch(cleanRv, resolvedVe) ? null : cleanRv
       );
     }
+    const epHasCleanBgm = Boolean(
+      (ep.isDemucsDone || ep.hasDemucs) &&
+      (ep.cleanBgmPath || ep.bgmAudioUrl || ep.separationArtifacts?.[ep.separationPreset || 'turbo']?.bgmAudioUrl)
+    );
     if (cb.setVoiceSettings) {
-      cb.setVoiceSettings((prev) =>
-        resolveStickyVoiceSettings({
+      cb.setVoiceSettings((prev) => ({
+        ...resolveStickyVoiceSettings({
           prevSettings: prev,
           savedGlobalSettings: loadSavedVoiceSettings(),
           episodeVoiceSettings: ep.voiceSettings || null,
           resolvedVideoEditSettings: resolvedVe,
-        })
-      );
+        }),
+        enableDemucs: epHasCleanBgm,
+      }));
     }
     if (cb.setMediaAssets) {
       if (ep.video) {
@@ -1189,6 +1194,10 @@ export function useSeriesManager({
   // 8. Server-truth sync: manual or triggered refresh from backend disk
   const refreshSeriesFromServer = useCallback(async () => {
     const seq = switchSeriesSeqRef.current;
+    // Snapshot previous active episode BEFORE fetchAllSeriesFromServer mutates seriesList/latestSeriesListRef
+    const preFetchSeries = (latestSeriesListRef.current || []).find((s) => s.id === activeSeriesIdState);
+    const preFetchActiveEp = (preFetchSeries?.episodes || []).find((e) => e.id === activeEpisodeIdRef.current);
+
     // Refresh full series list from disk so newly created series are available.
     await fetchAllSeriesFromServer();
     if (seq !== switchSeriesSeqRef.current || activeSeriesIdRef.current !== activeSeriesIdState) return;
@@ -1200,12 +1209,13 @@ export function useSeriesManager({
       if (data?.success && data.series) {
         if (seq !== switchSeriesSeqRef.current || activeSeriesIdRef.current !== activeSeriesIdState) return;
         const [healedSeries] = sanitizeAndHealSeriesList([data.series]) || [data.series];
-        const prevSeries = (latestSeriesListRef.current || []).find((s) => s.id === healedSeries.id);
-        const prevActiveEp = (prevSeries?.episodes || []).find((e) => e.id === activeEpisodeIdRef.current);
+        const prevActiveEp = preFetchActiveEp || ((latestSeriesListRef.current || []).find((s) => s.id === healedSeries.id)?.episodes || []).find((e) => e.id === activeEpisodeIdRef.current);
         const prevSegLen = Array.isArray(prevActiveEp?.scriptData?.segments) ? prevActiveEp.scriptData.segments.length : 0;
         const prevUpdatedAt = Number(prevActiveEp?.scriptData?.updatedAt || 0);
-        const workspaceSegLen = Array.isArray(latestScriptDataRef.current?.segments) ? latestScriptDataRef.current.segments.length : 0;
+        const workspaceSegs = Array.isArray(latestScriptDataRef.current?.segments) ? latestScriptDataRef.current.segments : [];
+        const workspaceSegLen = workspaceSegs.length;
         const workspaceUpdatedAt = Number(latestScriptDataRef.current?.updatedAt || 0);
+        const workspaceAudioCount = workspaceSegs.filter((s) => Boolean(s?.audioUrl || s?.audioFile || s?.audioPath)).length;
 
         setSeriesList((prevList) => {
           const listToUpdate = Array.isArray(prevList) && prevList.length > 0 ? prevList : [healedSeries];
@@ -1220,9 +1230,13 @@ export function useSeriesManager({
         });
 
         const currentActiveEp = (healedSeries.episodes || []).find((e) => e.id === activeEpisodeIdRef.current);
-        const nextSegLen = Array.isArray(currentActiveEp?.scriptData?.segments) ? currentActiveEp.scriptData.segments.length : 0;
+        const serverSegs = Array.isArray(currentActiveEp?.scriptData?.segments) ? currentActiveEp.scriptData.segments : [];
+        const nextSegLen = serverSegs.length;
+        const serverAudioCount = serverSegs.filter((s) => Boolean(s?.audioUrl || s?.audioFile || s?.audioPath)).length;
         const nextUpdatedAt = Number(currentActiveEp?.scriptData?.updatedAt || 0);
+        const workspaceMissingServerAudio = serverAudioCount !== workspaceAudioCount && serverAudioCount > 0;
         const serverOlderThanWorkspace =
+          !workspaceMissingServerAudio &&
           Boolean(currentActiveEp?.scriptData) &&
           workspaceUpdatedAt > nextUpdatedAt &&
           nextUpdatedAt > 0 &&
@@ -1242,9 +1256,13 @@ export function useSeriesManager({
         );
         const audioOrBgmChanged = Boolean(
           currentActiveEp && (
+            workspaceMissingServerAudio ||
             Boolean(currentActiveEp.audioGenerated) !== Boolean(prevActiveEp?.audioGenerated) ||
             Boolean(currentActiveEp.audioOutdated) !== Boolean(prevActiveEp?.audioOutdated) ||
+            Boolean(currentActiveEp.isDemucsDone) !== Boolean(prevActiveEp?.isDemucsDone) ||
             (currentActiveEp.fullAudioUrl || null) !== (prevActiveEp?.fullAudioUrl || null) ||
+            (currentActiveEp.cleanBgmPath || null) !== (prevActiveEp?.cleanBgmPath || null) ||
+            (currentActiveEp.separationPreset || null) !== (prevActiveEp?.separationPreset || null) ||
             serverRvUrl !== prevRvUrl ||
             (currentActiveEp.bgmAudioUrl && currentActiveEp.bgmAudioUrl !== prevActiveEp?.bgmAudioUrl)
           )

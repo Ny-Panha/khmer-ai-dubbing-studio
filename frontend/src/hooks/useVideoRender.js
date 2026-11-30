@@ -535,6 +535,10 @@ export function useVideoRender({
         }
       }
 
+      const epHasCleanBgm = Boolean(
+        (activeEpisode?.isDemucsDone || activeEpisode?.hasDemucs) &&
+        (activeEpisode?.cleanBgmPath || activeEpisode?.bgmAudioUrl || activeEpisode?.separationArtifacts?.[activeEpisode?.separationPreset || 'turbo']?.bgmAudioUrl)
+      );
       const result = await renderVideoApi({
         videoId: selectedVideo.videoId,
         projectName: dramaName,
@@ -546,7 +550,7 @@ export function useVideoRender({
         fullAudioPath,
         duckingVolume: activeSettings.duckingVolume,
         khmerVolume: activeSettings.khmerVolume,
-        enableDemucs: Boolean(activeSettings.enableDemucs),
+        enableDemucs: Boolean(!activeSettings.youtubeSafeAudio && (activeSettings.enableDemucs || epHasCleanBgm)),
         fightSfxOnly: false,
         enableCustomBgm: Boolean(activeSettings.enableCustomBgm && (activeSettings.customBgmPath || activeSettings.customBgmUrl)),
         customBgmPath: activeSettings.customBgmPath || null,
