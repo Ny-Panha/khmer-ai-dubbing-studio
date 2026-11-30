@@ -7,6 +7,11 @@ const crypto = require("crypto");
 const { autoStretchTtsAudio, applyExactAudioSpeed, trimTtsSilence, getMediaDuration, applyInnerThoughtAudioEffect } = require("./ffmpegService");
 const { parseTimeToSec } = require("../models/timestampUtils");
 const { detectSpeakerGender } = require("../models/speakerRegistry");
+const { shouldSkipNonSpeechTts } = require("../utils/translationQuality");
+
+function markNonSpeechSkipped(segment) {
+  return { ...segment, skipTTS: true, ttsStatus: "skipped_non_speech", status: "skipped_non_speech", audioUrl: null, audioPath: null, audioFile: null, audioFileName: null, rawAudioPath: null, rawAudioFile: null, audioGenerated: false, audioOutdated: false, audioFileMissing: false, audioDuration: 0, audioDurationSec: 0, error: null, _failed: false, _wasNewlySynthesized: false };
+}
 
 /**
  * Check if a TTS error is transient (temporary network/rate-limit issue)
@@ -857,6 +862,7 @@ function resolvePriorSegmentAudioPath(segment = {}, uploadsDir = "") {
  * 3. បង្កើតសំឡេងសម្រាប់ឃ្លាមួយ (Single Segment) រួមជាមួយ Auto Time-Stretch (atempo)
  */
 async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
+  if (shouldSkipNonSpeechTts(segment)) return markNonSpeechSkipped(segment);
   const { autoStretch = true, maxSpeed = 1.50, pitch = "+0Hz" } = options;
 
   if (!fs.existsSync(uploadsDir)) {
@@ -1947,6 +1953,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     total: segments.length,
     completed: 0,
     skippedEmpty: 0,
+    skippedNonSpeech: 0,
     failed: 0,
     lastFile: null,
     stage: 'synthesizing',
@@ -1958,6 +1965,12 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
   const pendingIndices = [];
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
+    if (shouldSkipNonSpeechTts(seg)) {
+      results[i] = markNonSpeechSkipped(seg);
+      jobState.skippedNonSpeech++;
+      jobState.completed++;
+      continue;
+    }
     const text = seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || "";
     const cleanedTextToSpeak = cleanTextForTts(text);
     if (!cleanedTextToSpeak || isPlaceholderOrEmptyTtsText(text)) {
@@ -2157,6 +2170,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     newlySynthesizedCount,
     reusedCount,
     skippedEmptyCount: jobState.skippedEmpty,
+    skippedNonSpeechCount: jobState.skippedNonSpeech,
     activeConcurrency: baseConcurrency,
     availableProviders: getAvailableTtsProviders(),
   };
@@ -2270,6 +2284,7 @@ async function generateSingleSegmentSpeech(segment, outputDir, options = {}) {
 }
 
 module.exports = {
+  markNonSpeechSkipped,
   SUPPORTED_VOICES,
   getSupportedVoices,
   validateVoiceId,
