@@ -590,7 +590,9 @@ function ScriptReviewTab({
 
   const executeAutoCompact = async () => {
     if (isAutoCompacting || !totalSegments.length) return;
-    const count = totalSegments.length;
+    const translatable = totalSegments.filter((s) => Boolean(String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim()));
+    const count = translatable.length;
+    if (!count) return;
 
     setIsAutoCompacting(true);
     setCompactProgress({ current: 0, total: count });
@@ -599,10 +601,11 @@ function ScriptReviewTab({
     const BATCH_CHUNK = 25;
     let currentSegments = [...totalSegments];
     let failedCount = 0;
+    let validatedCount = 0;
 
     try {
       for (let i = 0; i < count; i += BATCH_CHUNK) {
-        const slice = currentSegments.slice(i, i + BATCH_CHUNK);
+        const slice = translatable.slice(i, i + BATCH_CHUNK);
         try {
           const res = await retranslateAllSegmentsApi({
             segments: slice,
@@ -611,7 +614,10 @@ function ScriptReviewTab({
             options: { style: 'compact' },
             apiKey: apiKey || undefined,
           });
-          if (res?.success && Array.isArray(res.segments)) {
+          if (!res?.success || !Array.isArray(res.segments) || res.segments.length !== slice.length || res.segments.some((s, idx) => String(s.id) !== String(slice[idx].id) || s.translationStyle !== 'compact' || !String(s.khmerTranslatedText || s.khmerText || s.khmer || '').trim())) {
+            throw new Error('Compact response did not validate all requested cues');
+          }
+          {
             const resultMap = new Map();
             res.segments.forEach((s) => resultMap.set(String(s.id || s.index), s));
             currentSegments = currentSegments.map((orig) => {
@@ -625,11 +631,12 @@ function ScriptReviewTab({
               });
             }
           }
+          validatedCount += slice.length;
         } catch (sliceErr) {
           console.warn(`[AutoCompact] Batch ${i}-${i + BATCH_CHUNK} failed:`, sliceErr);
           failedCount++;
         }
-        setCompactProgress({ current: Math.min(i + BATCH_CHUNK, count), total: count });
+        setCompactProgress({ current: validatedCount, total: count });
       }
 
       if (typeof onRefreshSeries === 'function') {
@@ -640,7 +647,7 @@ function ScriptReviewTab({
         type: failedCount === 0 ? 'success' : 'partial',
         text: failedCount === 0
           ? `✅ បានបម្លែងគ្រប់ Script ទាំង ${count} ទៅជា «ខ្លីចំអត្ថន័យ» រួចរាល់ 100%! (អ្នកអាចចុច Re-TTS ដើម្បីបង្កើតសំឡេងថ្មីបាន)`
-          : `⚠️ បម្លែងបានភាគច្រើន (មាន ${failedCount} batch ជួបបញ្ហា network/quota) — សូមពិនិត្យ ឬចុចបម្លែងម្ដងទៀត`,
+          : `⚠️ បានផ្ទៀងផ្ទាត់ ${validatedCount}/${count} ឃ្លា (បរាជ័យ ${failedCount} batch) — សូមពិនិត្យ ឬចុចបម្លែងម្ដងទៀត`,
       });
     } catch (err) {
       setCompactBanner({
