@@ -181,6 +181,28 @@ def build_montage(items, montage_out, cols=4, cell_w=288, cell_h=162):
         else:
             cell = np.full((cell_h, cell_w, 3), 24, dtype=np.uint8)
 
+        # For a multi-face cue, show temporally ordered frames instead of one
+        # still. Never infer an active speaker solely from visible face size.
+        sample_paths = item.get("samplePaths") or []
+        samples = []
+        for sample_path in sample_paths:
+            sample = cv2.imread(sample_path) if sample_path and os.path.exists(sample_path) else None
+            if sample is not None:
+                samples.append(sample)
+        if len(samples) >= 2:
+            # Three full-width frames are stacked vertically, preserving aspect
+            # ratio; a larger montage cell is selected by the JS caller.
+            cell = np.zeros((cell_h, cell_w, 3), dtype=np.uint8)
+            band_h = cell_h // len(samples)
+            for j, sample in enumerate(samples):
+                h, w = sample.shape[:2]
+                scale = min(cell_w / w, band_h / h)
+                sw, sh = max(1, int(w * scale)), max(1, int(h * scale))
+                x = (cell_w - sw) // 2
+                y = j * band_h + (band_h - sh) // 2
+                cell[y:y+sh, x:x+sw] = cv2.resize(sample, (sw, sh), interpolation=cv2.INTER_AREA)
+                cv2.putText(cell, str(j + 1), (5, j * band_h + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+
         label = str(item.get("label") or f"#{i + 1}")
         cv2.rectangle(cell, (0, 0), (min(cell_w, 12 * len(label) + 14), 22), (0, 0, 0), -1)
         cv2.putText(cell, label, (5, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 255), 1, cv2.LINE_AA)
@@ -283,13 +305,15 @@ if __name__ == "__main__":
     parser.add_argument("--output", required=True)
     parser.add_argument("--model", default=None)
     parser.add_argument("--cols", type=int, default=4)
+    parser.add_argument("--cell_w", type=int, default=288)
+    parser.add_argument("--cell_h", type=int, default=162)
     args = parser.parse_args()
 
     with open(args.cues, "r", encoding="utf-8") as f:
         payload = json.load(f)
 
     if args.mode == "montage":
-        out = build_montage(payload, args.output, cols=args.cols)
+        out = build_montage(payload, args.output, cols=args.cols, cell_w=args.cell_w, cell_h=args.cell_h)
         print(json.dumps({"success": True, "montagePath": out}))
     elif args.mode == "images":
         res = run_probe_on_images(payload, model_path=args.model)
