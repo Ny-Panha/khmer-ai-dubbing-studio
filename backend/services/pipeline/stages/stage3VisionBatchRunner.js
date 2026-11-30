@@ -32,6 +32,7 @@ function sleepOrAbort(ms, signal) {
 }
 
 const defaultCacheDir = path.resolve(__dirname, '../../../uploads/cache');
+const OCR_SCOPE_VERSION = 'v3_bottom30';
 
 function getOcrCachePath(videoPath, startOffsetSec = 0, durationSec = 0, modelName = '', cacheDir = defaultCacheDir, ocrEngineMode = '') {
   try {
@@ -43,7 +44,7 @@ function getOcrCachePath(videoPath, startOffsetSec = 0, durationSec = 0, modelNa
     const safeBase = path.basename(videoPath).replace(/[^a-zA-Z0-9_-]/g, '_');
     const signature = `${stat.size}_${Math.round(stat.mtimeMs)}`;
     const modeTag = ocrEngineMode ? `_${String(ocrEngineMode).replace(/[^a-zA-Z0-9_-]/g, '_')}` : '';
-    return path.join(cacheDir, `ocr_${safeBase}_${signature}_${Math.round(startOffsetSec)}_${Math.round(durationSec)}_${modelName}${modeTag}.json`);
+    return path.join(cacheDir, `ocr_${OCR_SCOPE_VERSION}_${safeBase}_${signature}_${Math.round(startOffsetSec)}_${Math.round(durationSec)}_${modelName}${modeTag}.json`);
   } catch (_) {
     return null;
   }
@@ -58,7 +59,7 @@ function getOcrCheckpointPath(videoPath, startOffsetSec = 0, durationSec = 0, ca
     const stat = fs.statSync(videoPath);
     const safeBase = path.basename(videoPath).replace(/[^a-zA-Z0-9_-]/g, '_');
     const signature = `${stat.size}_${Math.round(stat.mtimeMs)}`;
-    return path.join(checkpointDir, `ocr_ckpt_${safeBase}_${signature}_${Math.round(startOffsetSec)}_${Math.round(durationSec)}.json`);
+    return path.join(checkpointDir, `ocr_ckpt_${OCR_SCOPE_VERSION}_${safeBase}_${signature}_${Math.round(startOffsetSec)}_${Math.round(durationSec)}.json`);
   } catch (_) {
     return null;
   }
@@ -693,54 +694,29 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
         ? Math.min(1.0, Math.max(0.0, f.genderConfidence))
         : (validGender === 'unknown' ? 0.5 : 0.85);
       const speakerVisualHint = String(f.speakerVisualHint || '').trim();
-      const rawOrientation = String(f.orientation || (f.position === 'title_card' ? 'vertical' : 'horizontal')).toLowerCase();
+      const rawOrientation = String(f.orientation || 'horizontal').toLowerCase();
       const validOrientation = rawOrientation === 'vertical' ? 'vertical' : 'horizontal';
-      const validTextRegion = String(f.textRegion || (f.position === 'title_card' ? 'full_center' : 'center_bottom')).trim();
-      const classifiedCategory = hasCleanText
+      const validTextRegion = String(f.textRegion || 'center_bottom').trim().toLowerCase();
+      const isNonBottomRegion = ['top_center', 'left_vertical', 'right_vertical', 'full_center', 'corner'].includes(validTextRegion);
+      const isTitleOrVertical = f.position === 'title_card' || validOrientation === 'vertical' || isNonBottomRegion;
+      const classifiedCategory = (hasCleanText && !isTitleOrVertical)
         ? classifyTextEvent({
             text: cText,
             textCategory: f.textCategory,
-            position: f.position || 'bottom_subtitle',
-            orientation: validOrientation,
+            position: 'bottom_subtitle',
+            orientation: 'horizontal',
             textRegion: validTextRegion,
             deliveryType: f.deliveryType || 'dialogue',
           })
         : 'dialogue';
-      const isNonSpokenMeta = hasCleanText && isNonSpokenMetadataCategory(classifiedCategory);
+      const isNonSpokenMeta = hasCleanText && (isTitleOrVertical || isNonSpokenMetadataCategory(classifiedCategory) || isIntroductionCategory(classifiedCategory) || ['time_card', 'story_lore'].includes(classifiedCategory));
       const effectiveHasText = hasCleanText && !isNonSpokenMeta;
-      const effectivePos = (isIntroductionCategory(classifiedCategory) || ['time_card', 'story_lore'].includes(classifiedCategory))
-        ? 'title_card'
-        : (f.position || 'bottom_subtitle');
-      const rawDelivery = String(f.deliveryType || (isIntroductionCategory(classifiedCategory) ? 'narration' : 'dialogue')).toLowerCase();
-      const validDelivery = isIntroductionCategory(classifiedCategory)
-        ? 'narration'
-        : (['dialogue', 'inner_thought', 'narration'].includes(rawDelivery) ? rawDelivery : 'dialogue');
+      const effectivePos = 'bottom_subtitle';
+      const rawDelivery = String(f.deliveryType || 'dialogue').toLowerCase();
+      const validDelivery = ['dialogue', 'inner_thought', 'narration'].includes(rawDelivery) ? rawDelivery : 'dialogue';
 
       const ocrStatus = effectiveHasText ? 'verified_text' : (isVerifiedEmpty || isNonSpokenMeta ? 'verified_empty' : (hasExplicitHasText ? 'verified_empty' : 'missing'));
       const isVerified = ocrStatus === 'verified_text' || ocrStatus === 'verified_empty';
-
-      const secondaryCardRaw = f.secondaryCard && typeof f.secondaryCard === 'object' ? f.secondaryCard : null;
-      const secText = secondaryCardRaw ? stripDecorativeSubtitleNoise(secondaryCardRaw.chineseText || secondaryCardRaw.textZh || '') : '';
-      const secCat = secText
-        ? classifyTextEvent({
-            text: secText,
-            textCategory: secondaryCardRaw.textCategory,
-            position: 'title_card',
-            orientation: secondaryCardRaw.orientation || 'vertical',
-            textRegion: secondaryCardRaw.textRegion || 'left_vertical',
-          })
-        : null;
-      const validSecondaryCard = (secText && secCat && !isNonSpokenMetadataCategory(secCat) && secCat !== 'dialogue')
-        ? {
-            chineseText: secText,
-            textZh: secText,
-            textCategory: secCat,
-            orientation: secondaryCardRaw.orientation || 'vertical',
-            textRegion: secondaryCardRaw.textRegion || 'left_vertical',
-            position: 'title_card',
-            deliveryType: 'narration',
-          }
-        : null;
 
       batchObservations.push({
         timestampSec: targetTime,
@@ -748,11 +724,10 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
         hasText: effectiveHasText,
         textZh: effectiveHasText ? cText : '',
         chineseText: effectiveHasText ? cText : '',
-        position: effectiveHasText ? effectivePos : 'bottom_subtitle',
+        position: effectivePos,
         textCategory: effectiveHasText ? classifiedCategory : 'dialogue',
-        orientation: effectiveHasText ? validOrientation : 'horizontal',
+        orientation: 'horizontal',
         textRegion: effectiveHasText ? validTextRegion : 'center_bottom',
-        ...(validSecondaryCard ? { secondaryCard: validSecondaryCard } : {}),
         isSharp: f.isSharp !== false,
         visualGender: validGender,
         speakerGender: validGender,
@@ -859,31 +834,27 @@ function buildVisionBatchContents(batch) {
 Analyze these ${batch.length} sequential video frames at the specified timestamps.
 
 TASK:
-Detect all burned-in Chinese text in each frame — BOTH center-bottom spoken dialogue subtitles AND meaningful on-screen introduction/lore cards — while classifying text type, orientation, and region accurately.
+Detect ONLY horizontal burned-in Chinese spoken/inner-thought dialogue subtitles located in the BOTTOM 30% region of each frame (Y: 70%–100% of video height, X: 0%–100% of video width).
 
 RULES:
-1. Examine center-bottom dialogue area AND side/top/full-screen calligraphy or title cards in each frame.
-2. VERTICAL TEXT READING ORDER: When Chinese text is arranged vertically (top-to-bottom calligraphy columns), read EVERY character in top-to-bottom order within each column (and right-to-left across multiple vertical columns) as ONE complete phrase! Do NOT emit only a clipped bottom character or red seal stamp.
-3. Classify "textCategory" accurately into ONE of:
-   - "dialogue": spoken or inner-thought actor subtitle in the center-bottom zone
-   - "character_introduction": character nameplate, title, sect, or rank card
-   - "monster_introduction": creature, beast, spirit, or boss rank/name card
-   - "location_introduction": place, sect, realm, city, or map banner
-   - "time_card": temporal transition card (relative duration / date)
-   - "story_lore": world-building, history, power-system, or legend explanation block
-   - "system_announcement": game/system/broadcast overlay banner
-   - "watermark" or "decorative": channel handles, creator watermarks, corner seals/stamps, props
-4. "orientation": "horizontal" or "vertical".
-5. "textRegion": "center_bottom" | "left_vertical" | "right_vertical" | "top_center" | "full_center" | "corner".
-6. "position": "bottom_subtitle" (for spoken dialogue) or "title_card" (for introduction/monster/location/lore/time/system cards).
-7. STRICT DIALOGUE-ONLY ISOLATION (SIMULTANEOUS DIALOGUE + INTRODUCTION PRESERVATION): When BOTH centered spoken bottom dialogue AND a side/corner introduction/time card appear in the same frame, NEVER concatenate the card onto the spoken line! Put the spoken dialogue in the main fields ("textCategory": "dialogue", "position": "bottom_subtitle") and optionally put any meaningful unspoken intro card into "secondaryCard": {"chineseText": "...", "textCategory": "...", "orientation": "...", "textRegion": "..."}.
-8. Exclude watermarks/channel handles/red stamps completely ("hasText": false if ONLY watermark/decorative logo is visible).
-9. "isSharp": true if crisply readable, false if motion-blurred or mid-fade.
-10. "visualGender" (and "speakerGender"): Inspect the visible speaking character's face/hair/costume/mouth for dialogue ("male" | "female" | "unknown"). For unspoken introduction/lore cards set "deliveryType": "narration" and "visualGender": "unknown".
-11. "speakerVisualHint": Short visual archetype tag for spoken lines (or "narrator_card" for introductions).
-12. "deliveryType": "dialogue" | "inner_thought" | "narration".
-13. "genderConfidence": Number between 0.0 and 1.0.
-14. Preserve exact recognized Chinese characters across all genres. Never invent text or skip real spoken dialogue or meaningful lore/monster/character introductions.
+1. BOTTOM-ONLY SUBTITLE REGION: Examine ONLY the bottom 30% of the frame (left-aligned, centered, or right-aligned horizontal dialogue subtitles, including 1–2 line stacked bottom subtitles).
+2. STRICTLY IGNORE EVERYTHING OUTSIDE BOTTOM DIALOGUE:
+   - IGNORE vertical character nameplates & introduction cards (e.g., "女主·姜薇").
+   - IGNORE top-center titles, location banners, and time cards.
+   - IGNORE right-side/left-side vertical disclaimers (e.g., "内容虚构切勿带进现实").
+   - IGNORE watermarks, channel handles, corner IDs, red seals, and non-dialogue overlays.
+   - IGNORE vertical text fragments protruding into the bottom region.
+3. If the bottom 30% dialogue region has NO horizontal Chinese dialogue subtitle (even if vertical nameplates or side disclaimers exist elsewhere in the frame), you MUST return "hasText": false, "textZh": "", "chineseText": "".
+4. "textCategory": "dialogue"
+5. "orientation": "horizontal"
+6. "textRegion": "center_bottom" | "left_bottom" | "right_bottom"
+7. "position": "bottom_subtitle"
+8. "isSharp": true if crisply readable, false if motion-blurred or mid-fade.
+9. "visualGender" (and "speakerGender"): Inspect the visible speaking character's face/hair/costume/mouth for dialogue ("male" | "female" | "unknown").
+10. "speakerVisualHint": Short visual archetype tag for spoken lines.
+11. "deliveryType": "dialogue" | "inner_thought" | "narration".
+12. "genderConfidence": Number between 0.0 and 1.0.
+13. Preserve exact recognized Chinese characters in the bottom subtitle zone. Never invent text or skip real spoken bottom dialogue.
 
 Return JSON ONLY matching this schema:
 {

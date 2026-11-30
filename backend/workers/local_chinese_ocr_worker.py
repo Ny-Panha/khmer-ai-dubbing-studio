@@ -49,10 +49,10 @@ def parse_args():
     parser.add_argument("--input_json", default="", help="Path to input JSON file containing frames to process")
     parser.add_argument("--output_json", default="", help="Path to write output JSON results")
     parser.add_argument("--det_limit_side_len", type=int, default=320, help="Max detection side length (default 320 for accuracy & speed balance)")
-    parser.add_argument("--roi_ymin", type=float, default=0.72, help="Normalized Y min for subtitle safe zone")
-    parser.add_argument("--roi_ymax", type=float, default=0.98, help="Normalized Y max for subtitle safe zone")
-    parser.add_argument("--roi_xmin", type=float, default=0.10, help="Normalized X min for subtitle safe zone")
-    parser.add_argument("--roi_xmax", type=float, default=0.90, help="Normalized X max for subtitle safe zone")
+    parser.add_argument("--roi_ymin", type=float, default=0.70, help="Normalized Y min for bottom subtitle safe zone")
+    parser.add_argument("--roi_ymax", type=float, default=1.00, help="Normalized Y max for bottom subtitle safe zone")
+    parser.add_argument("--roi_xmin", type=float, default=0.00, help="Normalized X min for bottom subtitle safe zone")
+    parser.add_argument("--roi_xmax", type=float, default=1.00, help="Normalized X max for bottom subtitle safe zone")
     parser.add_argument("--intra_op_num_threads", type=int, default=2, help="ONNXRuntime intra_op_num_threads (default 2 for optimal CPU performance)")
     return parser.parse_args()
 
@@ -119,12 +119,8 @@ def is_corner_watermark_item(it: dict) -> bool:
     # while preserving confident single-character Chinese dialogue replies (e.g. 一, 嗯, 谁).
     if len(txt) == 1 and (it.get("conf", 0.0) < 0.80 or (not has_hanzi and not it.get("is_centered"))):
         return True
-    # Reject isolated far-right-edge background signs/monitors/stamps completely outside center subtitle band
-    # (Chinese subtitles are centered or left-aligned, never isolated in the far-right 22% corner like security monitors)
-    if it["x_min"] >= 0.78 and not it.get("is_centered"):
-        return True
     in_extreme_x_corner = it["x_min"] >= 0.78 or it["x_max"] <= 0.22
-    in_extreme_y_corner = it["y_min"] >= 0.72 or it["y_max"] <= 0.22
+    in_extreme_y_corner = it["y_min"] >= 0.68 or it["y_max"] <= 0.22
     if in_extreme_x_corner and in_extreme_y_corner:
         if CORNER_ID_WATERMARK_RE.match(txt) or re.search(r"[A-Za-z0-9@]", txt):
             return True
@@ -208,6 +204,9 @@ def filter_dialogue_ocr_results(ocr_res, roi_w: int, roi_h: int):
             "is_centered": is_centered,
         }
         if is_corner_watermark_item(it):
+            continue
+        # Bottom-only dialogue OCR: reject vertical text fragments protruding into the bottom ROI
+        if it["is_vertical"]:
             continue
         items.append(it)
 
@@ -635,16 +634,8 @@ def process_frames_batch(frames, engine, args, roi_ymin, roi_ymax, roi_xmin, roi
                 finally:
                     inference_sec += time.perf_counter() - infer_start
                 ocr_out = read_ocr_result(roi, ocr_res)
-                if not ocr_out["hasText"] and roi_ymin >= 0.50:
-                    top_infer_start = time.perf_counter()
-                    try:
-                        top_hit = detect_top_center_subtitle(img, engine, top_empty_cache=top_empty_cache)
-                        if not top_hit:
-                            top_hit = detect_vertical_side_card(img, engine, side_empty_cache=side_empty_cache)
-                    finally:
-                        inference_sec += time.perf_counter() - top_infer_start
-                    if top_hit:
-                        ocr_out = top_hit
+                # Bottom-only dialogue OCR: never fall back to top-center or full-frame vertical/side cards
+                # when the bottom subtitle ROI is empty.
                 ocr_out_clean = {
                     "id": item_id,
                     "timestampSec": timestamp_sec,

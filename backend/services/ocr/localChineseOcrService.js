@@ -113,10 +113,10 @@ class PersistentChineseOcrWorker {
       this.workerPath,
       '--persistent',
       '--det_limit_side_len', String(this.options.detLimitSideLen || Number(process.env.RAPIDOCR_DET_LIMIT_SIDE_LEN) || 320),
-      '--roi_ymin', String(this.options.roiYMin ?? 0.72),
-      '--roi_ymax', String(this.options.roiYMax ?? 0.98),
-      '--roi_xmin', String(this.options.roiXMin ?? 0.10),
-      '--roi_xmax', String(this.options.roiXMax ?? 0.90),
+      '--roi_ymin', String(this.options.roiYMin ?? 0.70),
+      '--roi_ymax', String(this.options.roiYMax ?? 1.00),
+      '--roi_xmin', String(this.options.roiXMin ?? 0.00),
+      '--roi_xmax', String(this.options.roiXMax ?? 1.00),
       '--intra_op_num_threads', String(this.options.intraOpNumThreads || process.env.RAPIDOCR_INTRA_OP_THREADS || 2),
     ];
 
@@ -514,10 +514,10 @@ async function runLocalChineseOcr({
   const pythonBin = resolvePythonBinary();
   const workerPath = path.resolve(__dirname, '../../workers/local_chinese_ocr_worker.py');
 
-  const roiYMin = typeof options.roiYMin === 'number' ? options.roiYMin : 0.72;
-  const roiYMax = typeof options.roiYMax === 'number' ? options.roiYMax : 0.98;
-  const roiXMin = typeof options.roiXMin === 'number' ? options.roiXMin : 0.10;
-  const roiXMax = typeof options.roiXMax === 'number' ? options.roiXMax : 0.90;
+  const roiYMin = typeof options.roiYMin === 'number' ? options.roiYMin : 0.70;
+  const roiYMax = typeof options.roiYMax === 'number' ? options.roiYMax : 1.00;
+  const roiXMin = typeof options.roiXMin === 'number' ? options.roiXMin : 0.00;
+  const roiXMax = typeof options.roiXMax === 'number' ? options.roiXMax : 1.00;
   const detLimitSideLen = typeof options.detLimitSideLen === 'number'
     ? options.detLimitSideLen
     : (Number(process.env.RAPIDOCR_DET_LIMIT_SIDE_LEN) || 320);

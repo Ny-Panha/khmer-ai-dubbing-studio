@@ -668,13 +668,15 @@ async function extractChineseSubtitles({
                   textRegion: rA.textRegion,
                   deliveryType: rA.deliveryType,
                 });
-                if (isNonSpokenMetadataCategory(resolvedCatA)) {
+                const rARegion = String(rA.textRegion || 'center_bottom').toLowerCase();
+                const isNonBottomPair = rA.orientation === 'vertical' || rB.orientation === 'vertical' || resolvedPosA === 'title_card' || ['top_center', 'left_vertical', 'right_vertical', 'full_center', 'corner'].includes(rARegion);
+                if (isNonBottomPair || isNonSpokenMetadataCategory(resolvedCatA) || isIntroductionCategory(resolvedCatA)) {
                   disagreedTimestamps.add(tA);
                   disagreedTimestamps.add(tB);
                   continue;
                 }
-                const resolvedDelivA = isIntroductionCategory(resolvedCatA) ? 'narration' : 'dialogue';
-                const effectivePosA = isIntroductionCategory(resolvedCatA) ? 'title_card' : resolvedPosA;
+                const resolvedDelivA = 'dialogue';
+                const effectivePosA = 'bottom_subtitle';
                 if (!completedMap.has(tA)) {
                   completedMap.set(tA, {
                     timestampSec: tA,
@@ -754,20 +756,20 @@ async function extractChineseSubtitles({
               (other) => other !== loc && other.hasText && Math.abs((other.timestampSec || 0) - t) <= 1.1 && sameSubtitleText(rawLocText, other.chineseText || other.textZh || '')
             );
 
-            const isLocVerticalCard = loc.orientation === 'vertical';
-            if (locHasHanzi && isSingleCharConfirmed && (loc.confidence || 0) >= 0.85 && !isLocVerticalCard) {
-              const locPos = loc.position || 'bottom_subtitle';
+            const locRegion = String(loc.textRegion || 'center_bottom').toLowerCase();
+            const isLocNonBottom = loc.orientation === 'vertical' || loc.position === 'title_card' || ['top_center', 'left_vertical', 'right_vertical', 'full_center', 'corner'].includes(locRegion);
+            if (locHasHanzi && isSingleCharConfirmed && (loc.confidence || 0) >= 0.85 && !isLocNonBottom) {
               const locCat = classifyTextEvent({
                 text: rawLocText,
                 textCategory: loc.textCategory,
-                position: locPos,
-                orientation: loc.orientation,
-                textRegion: loc.textRegion,
+                position: 'bottom_subtitle',
+                orientation: 'horizontal',
+                textRegion: locRegion,
                 deliveryType: loc.deliveryType,
               });
-              if (isNonSpokenMetadataCategory(locCat)) continue;
-              const effLocPos = isIntroductionCategory(locCat) ? 'title_card' : locPos;
-              const effLocDelivery = isIntroductionCategory(locCat) ? 'narration' : 'dialogue';
+              if (isNonSpokenMetadataCategory(locCat) || isIntroductionCategory(locCat)) continue;
+              const effLocPos = 'bottom_subtitle';
+              const effLocDelivery = 'dialogue';
               // High-confidence local text continues without Gemini
               completedMap.set(t, {
                 timestampSec: t,
@@ -779,8 +781,8 @@ async function extractChineseSubtitles({
                 isSharp: loc.confidence >= 0.70,
                 position: effLocPos,
                 textCategory: locCat,
-                orientation: loc.orientation || (effLocPos === 'title_card' ? 'vertical' : 'horizontal'),
-                textRegion: loc.textRegion || (effLocPos === 'title_card' ? 'full_center' : 'center_bottom'),
+                orientation: 'horizontal',
+                textRegion: locRegion,
                 visualGender: 'unknown',
                 speakerGender: 'UNKNOWN',
                 speakerVisualHint: '',
@@ -1623,45 +1625,23 @@ async function extractChineseSubtitles({
     const expandedObservations = [];
     for (const obs of rawObservations) {
       if (obs && obs.hasText && obs.chineseText && hasChineseHanzi(obs.chineseText) && normalizeChineseChars(obs.chineseText).length > 0) {
+        const obsRegion = String(obs.textRegion || 'center_bottom').toLowerCase();
+        const isNonBottomObs = obs.position === 'title_card' || obs.orientation === 'vertical' || ['top_center', 'left_vertical', 'right_vertical', 'full_center', 'corner'].includes(obsRegion);
+        if (isNonBottomObs) continue;
         const obsCat = classifyTextEvent({
           text: obs.chineseText,
           textCategory: obs.textCategory,
-          position: obs.position,
-          orientation: obs.orientation,
-          textRegion: obs.textRegion,
+          position: 'bottom_subtitle',
+          orientation: 'horizontal',
+          textRegion: obsRegion,
           deliveryType: obs.deliveryType,
         });
-        if (!isNonSpokenMetadataCategory(obsCat)) {
+        if (!isNonSpokenMetadataCategory(obsCat) && !isIntroductionCategory(obsCat)) {
           expandedObservations.push({
             ...obs,
+            position: 'bottom_subtitle',
+            orientation: 'horizontal',
             textCategory: obsCat,
-          });
-        }
-      }
-      if (obs && obs.secondaryCard && obs.secondaryCard.chineseText && hasChineseHanzi(obs.secondaryCard.chineseText)) {
-        const secCat = classifyTextEvent({
-          text: obs.secondaryCard.chineseText,
-          textCategory: obs.secondaryCard.textCategory,
-          position: 'title_card',
-          orientation: obs.secondaryCard.orientation || 'vertical',
-          textRegion: obs.secondaryCard.textRegion || 'left_vertical',
-          deliveryType: 'narration',
-        });
-        if (!isNonSpokenMetadataCategory(secCat) && secCat !== 'dialogue') {
-          expandedObservations.push({
-            timestampSec: obs.timestampSec,
-            hasText: true,
-            chineseText: obs.secondaryCard.chineseText,
-            textZh: obs.secondaryCard.chineseText,
-            position: 'title_card',
-            textCategory: secCat,
-            orientation: obs.secondaryCard.orientation || 'vertical',
-            textRegion: obs.secondaryCard.textRegion || 'left_vertical',
-            isSharp: obs.isSharp !== false,
-            visualGender: 'unknown',
-            speakerVisualHint: 'narrator_card',
-            deliveryType: 'narration',
-            ocrEngine: obs.ocrEngine || 'gemini-vision',
           });
         }
       }

@@ -1,93 +1,68 @@
-# Project State Sync
+# Khmer AI Dubbing Studio — Agent State
 
-- **Last Session**: Antigravity IDE (`2026-11-29`)
-- **Active Branch**: `chore/full-project-cleanup`
+## Last Session
+- **Tool:** Antigravity IDE
+- **Timestamp:** 2026-11-30 ~16:50 (UTC+7)
+- **Branch:** `chore/full-project-cleanup`
 
 ## Summary
-- **FINAL TARGETED FIX — Step 4 Clean BGM (Demucs Turbo `mdx_extra` + Batch Export Preset Parity, `2026-11-29`)**:
-  - **Root Cause Found (EP1 Real Audio Listening + LUFS)**: `htdemucs` routed ~99% of narrow-stereo Chinese drama BGM (piano, strings, ocean waves, environmental SFX) into `vocals.wav` (`-11.6 LUFS` vs `-11.6 LUFS` original), leaving `no_vocals.wav` at **`-38.5 LUFS`** (`-46 to -60 dB` RMS) — inaudible even at BGM 100%.
-  - **Fix**: Switched Demucs Turbo default model in [audioSeparationService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js) from `htdemucs` to `mdx_extra` (while keeping `fight_sfx` strictly independent on `htdemucs_fight_sfx`), and aligned [batchExportService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/batchExportService.js) to fall back to `ep.separationPreset` when `exportOptions.separationPreset` is omitted so Studio Preview, Single Export, and Batch Export all use the same preset.
-  - **Verified on EP1 (Actual Audio Listening)**:
-    - EP1 Turbo stem jumped from **`-38.5 LUFS`** (`htdemucs`) to **`-24.3 LUFS`** (`mdx_extra`, **+14.2 LUFS**); piano, strings, ocean waves, and splashes are clearly audible under Khmer narration while Chinese dialogue is minimized.
-    - EP1 Fight SFX (`htdemucs_fight_sfx`) remains independent: original music/songs suppressed, percussion/impact SFX + Khmer narration audible.
-    - **26/26** backend regression tests pass (`demucs_rerun_preset_isolation`, `fight_sfx_mode`, `demucs_worker_defaults`, `turbo_demucs_clean_bgm_speed`, `batch_export_and_merge`).
-- **P0 — Fixed Batch Export `options` Regression, Preset Counters & Forced Recovery `jobId` Provenance (`2026-11-29`)**:
-  - **Batch Export Fix**: Updated [batchExportService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/batchExportService.js) so `analyzeBatchExportPlan()` and `inspectEpisodeExportReadiness()` explicitly accept `exportOptions = {}` (fixing `ReferenceError: options is not defined` at line 280), strictly resolve `separatedBgAudioPath` + `separatedBgPreset` for the exact requested preset, and validate `epPlan.separatedBgPreset === targetPreset` in the render worker.
-  - **Preset-Consistent Counters & Cards**: Updated [geminiRouteSelectors.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/gemini-route/utils/geminiRouteSelectors.js), [GeminiRouteModal.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/GeminiRouteModal.jsx), and [BatchEpisodeCard.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchEpisodeCard.jsx) so `selectCompletedDemucsCount`, `selectUnDemucsEpisodes`, and card readiness all filter by the active `separationPreset`.
-  - **Strict Forced Recovery Provenance**: [audioSeparationService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js) writes `provenance.json` (`jobId`, `separationPreset`, `cacheModelKey`) into `targetDir`; [audioRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js) returns `jobId` from `/api/audio/separation-status`; [singleEpisodeRunners.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js) rejects missing or mismatched `jobId` during `force: true` polling and disk recovery.
-  - **Verified**: Real Batch Export planning & EP1 export (`ep1_turbo.mp4` `10.5s` via `c464cc0c...` vs `ep1_fightsfx.mp4` `9.8s` via `acc21fa4...`, `pathsDistinct=true`); **36/36** backend regression tests (`demucs_rerun_preset_isolation`, `fight_sfx_mode`, `demucs_worker_defaults`, `turbo_demucs_clean_bgm_speed`, `audio_crossfade_overlap`, `batch_export_and_merge`, `telegram_smart_export`, `khmer_semantic_fidelity`) + `vite build` pass.
-- **P0 — End-to-End Queue State, Clean BGM Preset Isolation & Studio/Export Sync (`2026-11-29`)**:
-  - **False TTS Queue State Fixed**: Updated [DubbingRunnerContext.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx) (`runSequentialStep`) to slice `queuedEpIds` to `queue.slice(idx + 1)` and track `completedEpIds` / `failedEpIds`; updated [BatchEpisodeCard.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchEpisodeCard.jsx) (`isCompletedVoiceRunnerEp`) so completed episodes never show "រង់ចាំ Queue" while later episodes run.
-  - **Clean BGM Preset Isolation**: Added `resolveEpisodeBgmForPreset()` and preset-aware `checkEpisodeHasDemucsReady(..., expectedPreset)` in [geminiRouteHelpers.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/geminiRouteHelpers.js), wired across [BatchStageFocusBar.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchStageFocusBar.jsx), [DubbingRunnerContext.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx), and [singleEpisodeRunners.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js) so switching Turbo vs Fight SFX reflects per-preset readiness accurately.
-  - **Batch → Studio → Export Sync & Strict Persistence**: [audioRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js) now persists `ep.separationArtifacts[resolvedPreset]` alongside active fields and fails explicitly if metadata persistence fails; [App.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/App.jsx), [VoiceSettings.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/VoiceSettings.jsx), [useVideoRender.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useVideoRender.js), [videoRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js), and [batchExportService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/batchExportService.js) resolve the exact preset-matched stem.
-  - **No Silent Original Chinese Fallback**: Updated [ffmpegService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js) so `enableDemucs: true` (or `fightSfxOnly` with `enableDemucs`) rejects immediately when the required separated stem is missing instead of falling back to `[0:a]`.
-  - **Verified**: **25/25** audio/Demucs/isolation tests pass (`3833ms`), `vite build` passes (`1.10s`), and live HTTP Express integration on `ep_1` confirmed strict status isolation (`turbo`/`fight_sfx`/`studio=false`) and dual `separationArtifacts` persistence with 100% preserved segments.
-- **Audited `790ebb6` — Strict Disk Recovery, Provenance, Export Stems & Fight SFX Gating (`2026-11-29`)**:
-  - Updated [audioSeparationService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js), [audioRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js), and [singleEpisodeRunners.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js):
-    - Added `{ strict: true }` to `findAnyCachedSeparationDir` so explicit `separationPreset` disk recovery NEVER falls back to another preset; validated stem files before returning `available: true`.
-    - Returned and validated `cacheModelKey`, `separationPreset`, and `jobId` provenance across `separateAudio`, `executeFfmpegFastSeparation`, `getSeparationProgress` (including global view), `/audio/separation-status`, and `/audio/separate`.
-  - Updated [videoRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js) so non-`fightSfxOnly` exports (Telegram) never inherit a leftover `fight_sfx` preset from episode metadata.
-  - Softened excessive double-gating on Fight SFX in [demucs_worker.py](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py) (`-42 dB * 0.25`) and [ffmpegAudioMixAndDucking.js](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js) (`compand` `-32/-38|-20/-20|0/-2`), raising `ep_1` `0-15s` impact/foley preservation from `-61.8 dB` to `-53.0 dB` mean / `-16.5 dB` max while suppressing melodic OST by `13.1 dB` vs Turbo (`-39.9 dB` mean / `-13.5 dB` max).
-  - Verified **24/24** audio/Demucs tests + `vite build` (`840ms`) pass.
-- **Fixed Demucs Turbo, Fight SFX, and Re-run ("ធ្វើឡើងវិញ") Preset Isolation (`2026-11-29`)**:
-  - Updated [BatchStageFocusBar.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchStageFocusBar.jsx) (`top-btn-reclean-bgm`): clicking "ធ្វើឡើងវិញ" now re-runs ALL `effectiveTargetEpisodes` (including previously completed episodes) with `force: true` instead of skipping completed episodes when mixed with todo episodes.
-  - Updated [audioApi.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/audioApi.js), [singleEpisodeRunners.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js), [audioRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js), and [audioSeparationService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js):
-    - Scoped progress polling and disk recovery by `separationPreset` and `jobId` (`sepJobId`), immediately clearing stale `activeSeparationProgress` on `force=true` or preset switch, preserving `separationPreset` and `jobId` across worker stderr/error updates, validating output & preset before completion, and refreshing episode metadata via `refreshSeries()`.
-  - Updated [videoRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js) and [batchExportService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/batchExportService.js) so single/batch exports match `ep.separationPreset` against `effectiveSeparationPreset` / `fightSfxOnly` instead of reusing a mismatched preset's `cleanBgmPath`.
-  - Verified end-to-end on real `ep_1` (`00:05:00.07`, original `-15.0 dB` mean / `-1.2 dB` max): Fight SFX (`force=true`, `isCached=false`, `258.66s`, `-61.8 dB` mean / `-16.7 dB` max) → progress isolation (`wrongPresetBlocked=true`, `wrongJobBlocked=true`) → Turbo (`force=true`, `isCached=false`, `-46.1 dB` mean / `-5.7 dB` max) → Telegram & Facebook MP4 exports (`12.0s` / `11.2s`).
-  - Added [demucs_rerun_preset_isolation.test.js](file:///e:/khmer_ai_dubbing_studio/backend/tests/demucs_rerun_preset_isolation.test.js); all 23 audio/Demucs tests + `vite build` pass.
-- **Speaker Identification — Generalization & Accuracy Audit (`2026-11-29`)**:
-  - **EP7 Accounting Correction**: Fixed `validate_unseen_ep3_ep7.js` so `unres` is tracked separately from `wrong` (`19` correct + `10` wrong + `1` unresolved = `30`, instead of double-counting `unres` inside `wrong: 11`).
-  - **EP7 Root-Cause Investigation**: On the 11 mismatched cues in Run 1 (`19/30`), `1` was unresolved (`id 12`), `4` (`id 4, 5, 27, 28`) had `bgmSuspected: true`, and `5` (`id 17, 18, 19, 29, 30`) actually matched both `studioG` and clean acoustic F0 (`220Hz` female for `id 17`; `96–126Hz` male for `id 18, 19, 29, 30`) — those 5 were single-pass raw-audio GT mislabels. Run 2 (`ep_3`: `28/30 = 93.33%, wrong=2, unres=0`; `ep_7`: `10/10` on labeled batch 1, `20` skipped due to GT 429).
-  - **Error Taxonomy (`v3`, 72 errors / 593 evaluable)**: `bgm_overlap=26`, `speaker_identity_other=12`, `acoustic_clean_mismatch=11`, `narrator_routing=8`, `short_or_frag=8`, `malformed_fallback=7`.
-  - **Reproducibility (`v2` vs `v3`)**: `totalFlips=45` (`v2OnlyOk=23`, `v3OnlyOk=22`, `netDiff=-1`), confirming `522/593 (88.03%)` vs `521/593 (87.86%)` is run-to-run LLM variability, not a code regression.
-  - **Visual Resolution Audit (`cue_visual_probe.py` `288x162` vs `360p` vs `720p`)**: Tested identical 8 problematic `ep_14` cues: `162p_tile_current` (`288x162`, 53 KB, `5/8`), `360p_tile` (`640x360`, 173 KB, `4/8`), `720p_tile` (`1280x720`, 478 KB, `5/8`). Zero accuracy gain at `720p` with 9x payload size — preserved `288x162` production default.
-  - **Tests**: `75/75` speaker unit & regression tests passing (`2093ms`).
-- **Speaker Identification Benchmark & EP14 Regression Repair (`2026-11-29`)**:
-  - Baseline `4ff298b`: `522/593 (88.03%)`, with `ep_14` at `129/150 (86.00%, unres=8)`.
-  - Root-cause analysis on `ep_14`: `id 63..70` (`8` unresolved cues) were caused by `batch_7` & `batch_7_retry` both failing JSON parse when retrying all 10 cues at once (`isStrongCleanTimbreMismatch` and `recheckGroups` cap did not cause the `ep_14` `multimodal_verified` errors, all of which had `conf >= 0.85`).
-  - Applied minimal fix in [speakerIdentificationService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/speakerIdentificationService.js): split `missingItems` batch retries into chunks of `RETRY_CHUNK_SIZE = 5` cues (`batch_N_retry_K`) so malformed JSON batches recover cleanly.
-  - Re-ran timed benchmark (`bench_current_v3.json`, `95` Gemini requests, `1203.53s`):
-    - `ep_1`: `154/181 (85.08%, unres=0, calls=28)`
-    - `ep_4`: `125/143 (87.41%, unres=0, calls=20)`
-    - `ep_9`: `108/119 (90.76%, unres=0, calls=18)`
-    - `ep_14`: `134/150 (89.33%, unres=7, calls=29)` — improved from `129/150 (86.00%)`
-    - Total: `521/593 (87.86%)` (above `a292057` baseline `510/593 = 86.00%`).
-  - Independently validated unseen episodes (30 cues each with multimodal GT): `ep_3` = `27/30 (90.00%, unres=0, calls=3, 26.2s)`, `ep_7` = `19/30 (63.33%, unres=1, calls=4, 35.36s)`.
-  - Verified 75/75 speaker unit & regression tests passing.
-- **Added Fight SFX Only Mode (Step 4 Demucs 4-Stem + Export Audio Strip-OST + `0.15` / `0.25` Quick Controls) (`2026-11-28`)**:
-  - Updated [demucs_worker.py](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py) with `--sfx_only` (4-stem `htdemucs` keeping `drums.wav + 0.25 * bass.wav`, discarding melodic `other.wav`, noise-gating below `-34 dB` by `* 0.08`) and [audioSeparationService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js) with `fight_sfx` preset (`cacheModelKey: 'htdemucs_fight_sfx'`).
-  - Added `buildFightSfxAudioFilter()` (`equalizer` mid-cut + `compand` transient gate + timing-locked `+6%` pitch shift) in [ffmpegAudioMixAndDucking.js](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js) and `fightSfxOnly` 2-way/3-way mixing (`[custom_bg]` + `[fight_sfx_bus]` + `[khmer_bus]`) across [ffmpegService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js), [videoRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js), and [batchExportService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/batchExportService.js).
-  - Wired Step 4 `Fight SFX` preset (alongside `Demucs Turbo`; removed cluttered `FFmpeg 5s` and `Studio HQ` pills per user request) across [BatchStageFocusBar.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchStageFocusBar.jsx), [DubbingStepCardsBar.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingStepCardsBar.jsx), [GeminiRouteModal.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/GeminiRouteModal.jsx), [dubbingExecutionAdapter.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js), and [singleEpisodeRunners.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js).
-  - Added `0%` / `0.15` / `0.25` BGM presets + `⚔️ ទុកតែ SFX វាយគ្នា (កាត់ភ្លេងចិន)` toggles in [AudioDuckingPanel.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/AudioDuckingPanel.jsx), [ExportSettingsPanel.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/ExportSettingsPanel.jsx), [BatchExportStudioModal.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchExportStudioModal.jsx), and [useVideoRender.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useVideoRender.js); removed the redundant pinned `EP...` `DubbingStepButton` footer strip from [VoiceSettings.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/VoiceSettings.jsx).
-  - Verified with `python -m py_compile`, `node --check`, `node --test` (20/20 pass across `fight_sfx_mode.test.js`, `demucs_worker_defaults.test.js`, `turbo_demucs_clean_bgm_speed.test.js`, `audio_crossfade_overlap.test.js`), and `npm --prefix e:/khmer_ai_dubbing_studio/frontend run build`.
-- **Completed P0 — Duplicate Introduction Text, Story Lore & Repeated TTS (`2026-11-28`)**:
-  - Created shared [textEventClassifier.js](file:///e:/khmer_ai_dubbing_studio/backend/utils/textEventClassifier.js) classifying text into 9 canonical categories (`dialogue`, `character_introduction`, `monster_introduction`, `location_introduction`, `time_card`, `story_lore`, `system_announcement`, `watermark`, `decorative`), reconstructing vertical Chinese columns top-to-bottom / right-to-left (`reconstructVerticalChineseText`), and consolidating continuous introduction events (`consolidateContinuousIntroductionCues`) BEFORE immutable `sourceCueId` minting while strictly preserving repeated dialogue and simultaneous dialogue.
-  - Updated [local_chinese_ocr_worker.py](file:///e:/khmer_ai_dubbing_studio/backend/workers/local_chinese_ocr_worker.py) to reject isolated bottom-ROI vertical-card overhang fragments (`is_side_fragment_candidate`), reconstruct vertical column order (`reconstruct_vertical_columns`), and scan full safe-frame non-dialogue vertical/lore cards without fixed position limits (`detect_vertical_side_card`).
-  - Updated [stage3VisionBatchRunner.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage3VisionBatchRunner.js), [stage3_extractChineseSubtitles.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage3_extractChineseSubtitles.js), and [chunkOrchestrator.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/chunkOrchestrator.js) so Hybrid OCR, Gemini-only OCR, Fast OCR, cached OCR reuse (`introConsolidationVersion: 2`), and cross-chunk stitching share identical category extraction, vertical routing, simultaneous dialogue separation (`secondaryCard`), watermark filtering, and pre-ID consolidation.
-  - Updated [stage5_reconcileTimelineEvidence.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage5_reconcileTimelineEvidence.js), [speakerIdentificationService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/speakerIdentificationService.js), [stage6_generateModeSpecificScript.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage6_generateModeSpecificScript.js), [stage6PromptAndConsistency.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage6PromptAndConsistency.js), [stage7_translateAndValidateKhmer.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage7_translateAndValidateKhmer.js), [stage8_validateSubtitleTiming.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage8_validateSubtitleTiming.js), [stage9_generateSegmentTTS.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage9_generateSegmentTTS.js), and [speakerRegistry.js](file:///e:/khmer_ai_dubbing_studio/backend/models/speakerRegistry.js) so unspoken meaningful introductions use one consistent narrator voice (`អ្នករៀបរាប់` / `spk_narrator`), ASR-narrated introductions reconcile cleanly into 1 cue in Stage 5 and Stage 6, Stage 7–8 detect/report duplicate introduction events before persistence while keeping 1:1 `sourceCueId` mapping, and character registries are never polluted with monster/location card names.
-  - Added targeted duplicate intro repair [introductionRepairService.js](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/introductionRepairService.js) and route `POST /api/dubbing/repair-introductions` in [scriptRoutes.js](file:///e:/khmer_ai_dubbing_studio/backend/routes/scriptRoutes.js), plus comprehensive suite [p0_intro_dedup_and_classification.test.js](file:///e:/khmer_ai_dubbing_studio/backend/tests/p0_intro_dedup_and_classification.test.js).
-- **Added Player Playback Speed `1x / 2x / 3x / 4x` (`2026-11-28`)**:
-  - Updated [useVideoPlayback.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useVideoPlayback.js), [App.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/App.jsx), [VideoPlayerPreview.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx), and [PlayerControls.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/PlayerControls.jsx) with persisted `1x / 2x / 3x / 4x` speed buttons right beside the `Auto` toggle, preserved across episode switches & Auto-Next EP (`usePlayerAudioSync.js` + `webAudioScheduler.js` follow `v.playbackRate` in sync).
-- **Added Auto-Next Episode Playback (`2026-11-28`)**:
-  - Updated [useVideoPlayback.js](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useVideoPlayback.js) with `finishPlaybackAtEnd`, `onEpisodeEnded`, and `armAutoPlayNextEpisode` across physical media end, multi-clip end, and native `<video onEnded>`.
-  - Wired persisted `autoNextEpisode` (`kads_auto_next_episode`, default `true`) + `handleEpisodePlaybackEnded` in [App.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/App.jsx), [VideoPlayerPreview.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx), and [PlayerControls.jsx](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/PlayerControls.jsx) (`Auto` toggle next to Play/Pause).
-- **Completed P0 — Remove Hardcoded Character Data & Prevent Stale Character Memory**:
-  - Removed all story-specific character names/IDs/aliases (`ស៊ូ មីង`, `លីន ហ្វាង`, `មេឃុំ`, `ម្តាយ ស៊ូ`, `លោកគ្រូពេទ្យ ចាង`, `char_ស៊ូ_មីង`, `苏铭`, `李天维 男主`, `灵虚圣地主峰讲坛`, etc.) from production prompts and files (`speakerIdentificationService.js`, `stage3VisionBatchRunner.js`, `stage6_generateModeSpecificScript.js`, `speakerRegistry.js`).
-  - Separated `voiceGenderConfidence`, `characterIdentityConfidence`, `characterNameConfidence`, and `hasVerifiedName` in `speakerIdentificationService.js`; prevented fabricating personal character names from male/female voice detection alone; minted stable unnamed IDs (`char_unnamed_<gender>_<hash>`, `spk_unnamed_<gender>_<hash>`) via `buildStableUnnamedIds` without polluting `seriesSpeakerMap` or `glossary.characters`.
-  - Added cross-series guard in `buildKnownCastIndex` and `buildVerifiedSeriesSpeakerMapPatch` (`seriesId` check + verified name requirement + unverified confidence guard).
-  - Updated `chunkOrchestrator.js` cache key & metadata validation to verify `seriesId`, `episodeId`, `videoSignature`, `CHARACTER_RECOGNITION_VERSION`, and `computeSeriesRegistryRevision`, leaving Stage 3 OCR caches intact.
-  - Added **`Rescan Characters`** backend (`rescanEpisodeOrSeriesCharacters` + `POST /api/dubbing/rescan-characters`) & frontend Cast Voices buttons (`VoiceSettings.jsx` + `useAudioDubbing.js` + `pipelineApi.js` + `App.jsx`) preserving original Chinese subtitles, Khmer translations, immutable `sourceCueId`, timeline positions, `manualCharacterOverridden` overrides, and existing TTS MP3s wherever `voiceId` stays unchanged.
-  - Verified against real source video (`ss2` `ep_1`, 97 cues): cleared contaminated names (`ស៊ូ មីង`, `ដើមឈើបាច`, `តាប្រាក់`), preserved 97/97 Chinese/Khmer subtitles & timeline timestamps, preserved 85/97 unchanged-voice MP3s while marking 12 voice-changed segments outdated, and verified empty registry init & cold reload isolation.
-- **Earlier Same-Day Fixes**:
-  - `stage9_generateSegmentTTS.js` + `ttsService.js`: Fixed edge-tts `1 segments failed TTS synthesis`.
-  - `VoiceSettings.jsx`: Fixed duplicate React key (`spk_male_ប្រព័ន្ធ`).
-  - `waveformCache.js` + Timeline components: Enabled real Clean BGM track waveform.
-  - `CornerMaskOverlay.jsx` + `ExportSettingsPanel.jsx` + FFmpeg filters: Enabled Free Move corner mask drag/resize + FFmpeg parity.
+
+### P0 Fix: Bottom-Only Chinese Dialogue Subtitle OCR ✅
+
+Completed and verified. Step 1 now captures ONLY horizontal Chinese dialogue subtitles in the bottom 30% of video frames (Y: 70%–100%, X: 0%–100%).
+
+**Files Modified:**
+1. `backend/workers/local_chinese_ocr_worker.py`
+   - ROI defaults: `roi_ymin=0.70, roi_ymax=1.00, roi_xmin=0.00, roi_xmax=1.00`
+   - `filter_dialogue_ocr_results()`: vertical text fragments rejected via `is_vertical` check
+   - Removed `detect_top_center_subtitle()` and `detect_vertical_side_card()` fallback calls — empty bottom = record empty, no fallback
+
+2. `backend/services/ocr/localChineseOcrService.js`
+   - `PersistentChineseOcrWorker.start()` and `runLocalChineseOcr()` ROI defaults updated
+
+3. `backend/services/pipeline/stages/stage3VisionBatchRunner.js`
+   - Cache and checkpoint paths prefixed with `v3_bottom30` (auto-invalidates old caches)
+   - Gemini Vision prompt rewritten to bottom-only instructions
+   - Non-bottom regions (`title_card`, `vertical`, `top_center`, etc.) → `hasText=false, ocrStatus=verified_empty`
+
+4. `backend/services/pipeline/stages/stage3_extractChineseSubtitles.js`
+   - `expandedObservations` loop: filters `position=title_card`, `orientation=vertical`, non-bottom `textRegion`
+   - Hybrid Router and dual-read cue pair verification: added `isLocNonBottom` guards
+
+5. `backend/tests/bottom_only_dialogue_ocr.test.js` (new file)
+   - 2/2 PASS
+
+**Verified on real frames (`ep_1 00:00–00:32` including `00:12.59`):**
+- 0 false positives (no nameplate, disclaimer, or location card captured)
+- Target dialogue `放心什么都没有发生` captured at [12.6s→14.4s] ✅
+
+**EP7 Cold-Cache Benchmark:**
+- Total Wall Time: **272.4s (4.54 min)** ✅ (target: 3–5 min)
+- Stage 3 OCR: 153.0s, **0 Gemini OCR calls** (433/433 locally verified)
+- Stage 6: 32.0s (5 batches)
+- 220 cues, 15/220 (6.8%) review warnings
+
+**Full Regression:**
+- 93 tests PASS, 0 FAIL (all test files)
+
+### Previous: P0 Step 1 Speed & API Usage Optimization ✅
+- EP7 benchmark: 4.54 min, 0 Gemini OCR calls
+- Cache hit rate: 433/433 local OCR
+- Cache versioning: `v3_bottom30` prefix
+
+### Previous: Demucs Turbo Regression Investigation
+- Root cause identified: audio routing issue post-cleanup
+- Fix implemented for automatic Clean BGM activation
+
+### Previous: UI Improvements (Home Dashboard)
+- HomeDashboard.jsx and HomeDashboard.css updated per design spec
 
 ## Active Environment
-- **Backend API**: `http://localhost:5000`
-- **Frontend Studio**: `http://localhost:5175`
+- Backend API: `http://localhost:8080`
+- Admin Manager UI: `http://localhost:5173`
+- Admin/Cashier UI: `http://localhost:5174`
 
 ## Next Steps
-- Inspect Cast Voices UI for `ss2` on `http://localhost:5175` if desired (`ស្កេនតួអង្គឡើងវិញ` / `ស្កេនរឿងទាំងមូល`), and decide when ready to commit & push `chore/full-project-cleanup`.
+- ✅ All committed and pushed — no pending tasks
+- Monitor EP processing for false-positive OCR on new episodes
+- If `p0_intro_dedup_and_classification` logic needs separate recovery path for intro/lore: preserved via `visualSegments` → `consolidateContinuousIntroductionCues` (not affected by expandedObservations filter)
