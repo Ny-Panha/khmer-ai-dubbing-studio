@@ -1111,6 +1111,9 @@ function sanitizeKhmerDialogue(str = "", fallbackSource = "") {
     .replace(/\s{2,}/g, " ")
     .trim();
 
+  // Normalize only the unwanted sentence-final question particle, not dialogue content.
+  cleaned = cleaned.replace(/ហ[្]?[តដ]េស\s*[?？!។…]*$/u, "ឬ?");
+
   if (!cleaned && fallbackSource) {
     cleaned = String(fallbackSource).trim();
   }
