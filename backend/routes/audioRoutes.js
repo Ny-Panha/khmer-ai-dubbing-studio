@@ -17,6 +17,7 @@ const {
   cleanTextForTts,
   isPlaceholderOrEmptyTtsText,
   generateSingleSegmentAudio,
+  markNonSpeechSkipped,
   generateBatchSegmentsAudio,
   getTtsJobProgress,
   resolvePriorSegmentAudioPath,
@@ -32,6 +33,7 @@ const {
   hasProvenanceVerifiedSegmentCache,
 } = require("../services/ttsService");
 const { detectSpeakerGender } = require("../models/speakerRegistry");
+const { shouldSkipNonSpeechTts } = require("../utils/translationQuality");
 const { createSynchronizedNarrationAudio, parseTimeToSec, autoStretchTtsAudio, getMediaDuration } = require("../services/ffmpegService");
 const audioSeparationService = require("../services/audioSeparationService");
 const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata } = require("../services/episodeService");
@@ -59,14 +61,14 @@ function countUniqueSegmentMp3s(mp3s = []) {
 
 function isSpokenSegment(seg) {
   if (!seg || typeof seg !== "object") return false;
-  if (seg.ttsStatus === "empty_text") return false;
+  if (shouldSkipNonSpeechTts(seg) || seg.ttsStatus === "empty_text") return false;
   const raw = seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || "";
   return Boolean(typeof raw === "string" && raw.trim() && cleanTextForTts(raw) && !isPlaceholderOrEmptyTtsText(raw));
 }
 
 function doesSegmentNeedTts(seg, audioDir, batchSpeedInfo = null, batchExplicitCustom = false) {
   if (!seg || typeof seg !== "object") return false;
-  if (seg.ttsStatus === "empty_text") return false;
+  if (shouldSkipNonSpeechTts(seg) || seg.ttsStatus === "empty_text") return false;
   const raw = seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || "";
   if (typeof raw !== "string" || !raw.trim() || !cleanTextForTts(raw) || isPlaceholderOrEmptyTtsText(raw)) return false;
 
@@ -403,7 +405,7 @@ router.post("/generate-audio", async (req, res) => {
     const rawProjectName = projectName || segment?.projectName || (videoId ? path.basename(videoId, path.extname(videoId)).replace(/_source$/, "") : (extractedSeries || "drama_project"));
 
     // Guard empty or untranslated placeholder single-segment text BEFORE ensureProjectDirs so rejected 400 calls never create empty project/drama_project dirs
-    if (segment && typeof segment === "object") {
+    if (segment && typeof segment === "object" && !shouldSkipNonSpeechTts(segment)) {
       const earlyRawText = segment.khmer || segment.khmerText || segment.khmerTranslatedText || segment.text || "";
       const earlyTextToSpeak = typeof earlyRawText === "string" ? cleanTextForTts(earlyRawText) : "";
       if (!earlyTextToSpeak || isPlaceholderOrEmptyTtsText(earlyRawText)) {
@@ -426,6 +428,28 @@ router.post("/generate-audio", async (req, res) => {
     }
 
     const { audioDir, cleanName, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(rawProjectName, rawEpisodeId, rawSeriesId);
+
+    if (segment && shouldSkipNonSpeechTts(segment)) {
+      const skipped = markNonSpeechSkipped(segment);
+      if (isEpisode && cleanSeries && cleanEpisode) {
+        await withSeriesMetadataLock(cleanSeries, () => updateSeriesMetadata(cleanSeries, (meta) => {
+          const ep = (meta?.episodes || []).find(e => String(e.id) === String(cleanEpisode));
+          const stored = ep?.scriptData?.segments;
+          if (!Array.isArray(stored)) return false;
+          const idx = stored.findIndex(s => String(s.id) === String(segment.id));
+          if (idx < 0 || !shouldSkipNonSpeechTts(stored[idx])) return false;
+          stored[idx] = markNonSpeechSkipped(stored[idx]);
+          ep.scriptData.updatedAt = Date.now();
+          ep.audioOutdated = true;
+          ep.fullAudioUrl = null;
+          ep.fullAudioPath = null;
+          ep.masterAudioSignature = null;
+          ep.renderedVideo = null;
+          return true;
+        }));
+      }
+      return res.json({ success: true, skippedNonSpeech: true, segment: skipped, fullAudioUrl: null });
+    }
 
     // ករណីទី 1: Single Segment Regeneration (1-Click Inspector)
     if (segment && typeof segment === "object") {
@@ -695,7 +719,7 @@ router.post("/generate-audio", async (req, res) => {
           const fullAudioPath = path.join(audioDir, fullAudioFilename);
           const syncSegments = req.body.allSegments
             .map((s) => (s.id === updatedSegment.id ? updatedSegment : s))
-            .filter((s) => s.audioPath && fs.existsSync(s.audioPath));
+            .filter((s) => !shouldSkipNonSpeechTts(s) && s.audioPath && fs.existsSync(s.audioPath));
           if (syncSegments.length > 0) {
             await createSynchronizedNarrationAudio(syncSegments, fullAudioPath);
             fullAudioUrl = isEpisode
@@ -789,7 +813,7 @@ router.post("/generate-audio", async (req, res) => {
 
       const hasAnyText = segments.some((s) => {
         const raw = s.khmer || s.khmerText || s.khmerTranslatedText || s.text || "";
-        return typeof raw === "string" && !isPlaceholderOrEmptyTtsText(raw);
+        return shouldSkipNonSpeechTts(s) || (typeof raw === "string" && !isPlaceholderOrEmptyTtsText(raw));
       });
 
       if (!hasAnyText) {
@@ -861,7 +885,7 @@ router.post("/generate-audio", async (req, res) => {
       }
       const isFastMasterSigValid = Boolean(currentFastMasterSig && recordedMasterSig && recordedMasterSig === currentFastMasterSig);
 
-      if (!forceRegen && !needsAnySegmentWork && fs.existsSync(fullAudioPath) && fs.statSync(fullAudioPath).size > 1000 && isFastMasterSigValid) {
+      if (!forceRegen && !segments.some(s => shouldSkipNonSpeechTts(s) && (s.ttsStatus !== "skipped_non_speech" || s.audioPath || s.audioUrl || s.audioFile)) && !needsAnySegmentWork && fs.existsSync(fullAudioPath) && fs.statSync(fullAudioPath).size > 1000 && isFastMasterSigValid) {
         const relAudioUrl = isEpisode
           ? `/uploads/projects/${cleanSeries}/episodes/${cleanEpisode}/audio/${fullAudioFilename}`
           : `/uploads/projects/${cleanName}/audio/${fullAudioFilename}`;
@@ -886,6 +910,7 @@ router.post("/generate-audio", async (req, res) => {
         }
         const uploadsRoot = path.resolve(__dirname, "..", "uploads");
         const mappedSegments = segments.map((s) => {
+          if (shouldSkipNonSpeechTts(s)) return markNonSpeechSkipped(s);
           const raw = s.khmer || s.khmerText || s.khmerTranslatedText || s.text || "";
           if (!raw.trim() || s.ttsStatus === "empty_text" || isPlaceholderOrEmptyTtsText(raw)) {
             return {
@@ -918,7 +943,8 @@ router.post("/generate-audio", async (req, res) => {
           };
         });
         const skippedEmptyCount = mappedSegments.filter((s) => s.ttsStatus === "empty_text").length;
-        const validCount = mappedSegments.length - skippedEmptyCount;
+        const skippedNonSpeechCount = mappedSegments.filter(shouldSkipNonSpeechTts).length;
+        const validCount = mappedSegments.length - skippedEmptyCount - skippedNonSpeechCount;
         return res.json({
           success: true,
           alreadyCompleted: true,
@@ -931,6 +957,7 @@ router.post("/generate-audio", async (req, res) => {
           fullAudioPath,
           segments: mappedSegments,
           skippedEmptyCount,
+          skippedNonSpeechCount,
           validCount,
           summaryMessage: skippedEmptyCount > 0 ? `✅ សំឡេងខ្មែរមានរួចរាល់ ${validCount} ឃ្លា (រក្សាទុកដើម, រំលង ${skippedEmptyCount} ឃ្លា គ្មានអត្ថបទ)` : `✅ សំឡេងខ្មែរមានរួចរាល់ ${validCount} ឃ្លា (រក្សាទុកដើម)`,
           telemetry: {
@@ -1054,7 +1081,7 @@ router.post("/generate-audio", async (req, res) => {
         }
 
         const syncSegments = updatedSegments
-          .filter((s) => s.audioPath && s.ttsStatus !== "empty_text" && fs.existsSync(s.audioPath))
+          .filter((s) => !shouldSkipNonSpeechTts(s) && s.audioPath && s.ttsStatus !== "empty_text" && fs.existsSync(s.audioPath))
           .map((s, idx) => ({
             ...s,
             audioPath: s.audioPath,
@@ -1169,9 +1196,10 @@ router.post("/generate-audio", async (req, res) => {
       }
 
       const skippedEmptyCount = updatedSegments.filter(
-        (s) => s.ttsStatus === 'empty_text' || isPlaceholderOrEmptyTtsText(s.khmer || s.khmerText || s.khmerTranslatedText || s.text || '')
+        (s) => !shouldSkipNonSpeechTts(s) && (s.ttsStatus === 'empty_text' || isPlaceholderOrEmptyTtsText(s.khmer || s.khmerText || s.khmerTranslatedText || s.text || ''))
       ).length;
-      const validGeneratedCount = updatedSegments.length - skippedEmptyCount - (failedSegments ? failedSegments.length : 0);
+      const skippedNonSpeechCount = updatedSegments.filter(shouldSkipNonSpeechTts).length;
+      const validGeneratedCount = updatedSegments.length - skippedEmptyCount - skippedNonSpeechCount - (failedSegments ? failedSegments.length : 0);
       const summaryMessage = (failedSegments && failedSegments.length > 0)
         ? `⚠️ បង្កើតសំឡេងបាន ${validGeneratedCount} ឃ្លា (បរាជ័យ ${failedSegments.length} ឃ្លា - សូមចុច Generate ម្តងទៀត)`
         : (skippedEmptyCount > 0
@@ -1189,6 +1217,7 @@ router.post("/generate-audio", async (req, res) => {
         fullAudioPath: fs.existsSync(fullAudioPath) ? fullAudioPath : null,
         segments: updatedSegments,
         skippedEmptyCount,
+        skippedNonSpeechCount,
         validCount: validGeneratedCount,
         failedCount: failedSegments ? failedSegments.length : 0,
         summaryMessage,
@@ -1566,7 +1595,7 @@ router.post("/sync-audio", async (req, res) => {
     const { audioDir, cleanName, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(rawProjectName, rawEpisodeId, rawSeriesId);
 
     const syncSegs = segments
-      .filter((s) => !s.muted && !s.isMuted)
+      .filter((s) => !shouldSkipNonSpeechTts(s) && !s.muted && !s.isMuted)
       .map((s, idx) => {
         const foundAudioPath = resolveMediaFile(s.audioFile || s.audioPath || (s.audioUrl ? path.basename(s.audioUrl) : null));
         if (!foundAudioPath || !fs.existsSync(foundAudioPath)) return null;
@@ -1973,7 +2002,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
         const fullAudioPath = path.join(audioDir, fullAudioFilename);
 
         const syncSegs = updatedSegments
-          .filter((s) => !s.muted && !s.isMuted)
+          .filter((s) => !shouldSkipNonSpeechTts(s) && !s.muted && !s.isMuted)
           .map((s) => {
             const foundPath = resolveMediaFile(s.audioFile || s.audioPath || (s.audioUrl ? path.basename(s.audioUrl) : null));
             if (!foundPath || !fs.existsSync(foundPath)) return null;
