@@ -28,7 +28,7 @@ const {
 } = require("../models/speakerRegistry");
 const { parseTimeToSec, formatTime } = require("../models/timestampUtils");
 const { createSegment, normalizeSegmentList } = require("../models/segmentModel");
-const { EXPRESSIVE_KHMER_DUBBING_RULES, KHMER_SEMANTIC_FIDELITY_RULES } = require("../utils/translationQuality");
+const { EXPRESSIVE_KHMER_DUBBING_RULES, KHMER_SEMANTIC_FIDELITY_RULES, validateKhmerTranslationQuality } = require("../utils/translationQuality");
 
 const KHMER_DUBBING_BASE_SYSTEM_PROMPT = `
 អ្នកគឺជាអ្នកដឹកនាំការបញ្ចូលសំឡេងកុន អ្នកជំនាញបកប្រែភាសាចិន-ខ្មែរ អ្នកវិភាគវីដេអូ និងជាអ្នកសម្រាយរឿងកុនខ្មែរអាជីព។
@@ -1470,6 +1470,10 @@ function validateCompactBatchOutput(inputLines, parsed) {
       throw new Error(`Invalid compact dubbing output: non-Khmer script detected in cue id "${idKey}"`);
     }
 
+    const quality = validateKhmerTranslationQuality(rawKhmer, expected.sourceChinese);
+    if (!quality.valid) {
+      throw new Error(`Invalid compact dubbing output: quality check failed (${quality.code}) for cue id "${idKey}"`);
+    }
     validatedById.set(idKey, rawKhmer);
   }
 
@@ -1577,7 +1581,7 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
         const isRecoverableScriptLeak =
           Array.isArray(parsed) &&
           parsed.length === inputLines.length &&
-          /non-Khmer script detected|empty khmerText/i.test(String(valErr?.message || ""));
+          /non-Khmer script detected|empty khmerText|quality check failed/i.test(String(valErr?.message || ""));
 
         if (!isRecoverableScriptLeak) {
           throw valErr;
@@ -1590,6 +1594,10 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
             parsedById.set(String(item.id), item);
           }
         }
+        // Do not let a quality rescue hide duplicate or unexpected response IDs.
+        if (parsedById.size !== inputLines.length || inputLines.some((inp) => !parsedById.has(String(inp.id)))) {
+          throw valErr;
+        }
         const validMap = new Map();
         const offendingInputs = [];
         for (const inp of inputLines) {
@@ -1600,6 +1608,7 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
             outItem &&
             kh &&
             !FORBIDDEN_DIALOGUE_SCRIPT_RE.test(kh) &&
+            validateKhmerTranslationQuality(kh, inp.sourceChinese).valid &&
             (!inp.sourceCueId || outItem.sourceCueId === undefined || outItem.sourceCueId === null || String(outItem.sourceCueId) === String(inp.sourceCueId))
           ) {
             validMap.set(idKey, kh);
@@ -1620,7 +1629,7 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
         const rescuePrompt = `${isCompact ? COMPACT_DUBBING_PROMPT_HEADER : KHMER_DUBBING_BASE_SYSTEM_PROMPT}
 
 ## STRICT CORRECTION REQUIRED
-Your previous translation contained forbidden Chinese, English/Latin, Thai, or Lao characters.
+Your previous translation failed a quality check (empty, placeholder, incorrect idiom, malformed numeric fragment, or forbidden script). Re-translate from the original source, preserving all meaning in natural compact spoken Khmer.
 You MUST rewrite EVERY cue below using 100% PURE KHMER SCRIPT ONLY (Unicode U+1780–U+17FF + punctuation/digits).
 - Transliterate ALL place names, character names, and terms into Khmer script (e.g. 滨江 -> ប៊ីនជាំង, 地下停车场 -> ចំណតឡានក្រោមដី, B1 -> ជាន់ក្រោមទី១).
 - ZERO Chinese characters, ZERO English/Latin letters (A-Z, a-z), ZERO Thai/Lao characters.
