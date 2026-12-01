@@ -1296,7 +1296,7 @@ All three options must express exactly the same facts, names, relationships and 
       const repairModels = flashModels.length ? flashModels : configured;
       const repaired = await generateContentWithModelFallback(ai, repairModels[0] || modelToUse, () => ({
         contents: [repairPrompt],
-        config: { systemInstruction: systemPrompt, temperature: 0.1, responseMimeType: "application/json", responseSchema: RETRANSLATE_SCHEMA }
+        config: { systemInstruction: systemPrompt + "\nFor this repair request, return ONLY the requested styles; do not regenerate already accepted options.", temperature: 0.1, responseMimeType: "application/json", responseSchema: RETRANSLATE_SCHEMA }
       }), { models: repairModels, logTag: "retranslateSingleDialogue:qualityRepair", timeoutMs: context.timeoutMs ?? 25000 });
       const repairedParsed = ingest(repaired.response, new Set(missing.map(s => s.style)));
       if (!parsed) parsed = repairedParsed;
@@ -1527,8 +1527,8 @@ function validateCompactBatchOutput(inputLines, parsed) {
 /**
  * ✨ Batch AI Re-Translation for All Segments (Cinema Drama Mode)
  */
-// Smart Compact V8: review each source/translation pair, rewrite only defective cues.
-const SMART_COMPACT_VERSION = 'v8';
+// Smart Compact V10: review each source/translation pair, rewrite only defective cues.
+const SMART_COMPACT_VERSION = 'v10_context_fidelity';
 const smartSource = (s) => String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim();
 const smartText = (s) => String(s.khmerTranslatedText || s.khmerText || s.khmer || '');
 function isSmartCompactReviewed(s) {
