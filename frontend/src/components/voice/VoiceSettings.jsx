@@ -103,6 +103,10 @@ export default function VoiceSettings({
   const [isPlayingTest, setIsPlayingTest] = useState(false);
   const [playingSegmentId, setPlayingSegmentId] = useState(null);
   const [regeneratingId, setRegeneratingId] = useState(null);
+  const singleRegenInFlightRef = useRef(new Set());
+  const activeRegenScopeRef = useRef('');
+  const regenScope = JSON.stringify([seriesId, episodeId, selectedVideo?.fileName]);
+  activeRegenScopeRef.current = regenScope;
   const [copiedCaption, setCopiedCaption] = useState(false);
   const [livePlaybackSegId, setLivePlaybackSegId] = useState(null);
   const segmentsRef = useRef(scriptData?.segments || []);
@@ -241,6 +245,10 @@ export default function VoiceSettings({
   const editingOriginalTextRef = useRef({});
   const debounceTimerRef = useRef({});
   const [regenStatusMap, setRegenStatusMap] = useState({}); // { [segKey]: 'text_updated' | 'generating' | 'voice_updated' | 'error' | 'ready' }
+  useEffect(() => {
+    setRegeneratingId(null);
+    setRegenStatusMap({});
+  }, [regenScope]);
   const [autoplayBlockedId, setAutoplayBlockedId] = useState(null);
   const [playbackErrorMap, setPlaybackErrorMap] = useState({});
 
@@ -879,6 +887,10 @@ export default function VoiceSettings({
     if (!onRegenerateSegment && !onUpdateSegmentText) return;
     const effectiveIndex = typeof targetIndex === 'number' ? targetIndex : selectedSegmentIndex;
     const segKey = String(segId);
+    const requestKey = JSON.stringify([regenScope, segKey]);
+    if (singleRegenInFlightRef.current.has(requestKey)) return;
+    singleRegenInFlightRef.current.add(requestKey);
+    const sameScope = () => activeRegenScopeRef.current === regenScope;
     setRegeneratingId(segId);
     setRegenStatusMap((prev) => ({ ...prev, [segKey]: 'generating' }));
     try {
@@ -892,17 +904,18 @@ export default function VoiceSettings({
           : (seg?.khmer || seg?.khmerText || '');
         res = await onUpdateSegmentText(segId, text, true, effectiveIndex);
       }
+      if (!sameScope()) return;
       if (res && (res.audioUrl || res.audioPath || res.audioFile)) {
         setRegenStatusMap((prev) => ({ ...prev, [segKey]: 'voice_updated' }));
         if (selectedSegment && (String(selectedSegment.id) === segKey || selectedSegmentIndex === effectiveIndex)) {
           selectedSegment.textStatus = 'voice_updated';
           delete selectedSegment.regenError;
         }
-        if (res.audioUrl) {
+        if (res.audioUrl && !isPlaying) {
           playSegmentAudio(res.audioUrl, segId);
         }
         setTimeout(() => {
-          setRegenStatusMap((prev) => prev[segKey] === 'voice_updated' ? { ...prev, [segKey]: 'ready' } : prev);
+          if (sameScope()) setRegenStatusMap((prev) => prev[segKey] === 'voice_updated' ? { ...prev, [segKey]: 'ready' } : prev);
         }, 4000);
       } else {
         setRegenStatusMap((prev) => ({ ...prev, [segKey]: 'error' }));
@@ -913,13 +926,15 @@ export default function VoiceSettings({
         }
       }
     } catch (err) {
+      if (!sameScope()) return;
       console.error('Manual regenerate error:', err);
       setRegenStatusMap((prev) => ({ ...prev, [segKey]: 'error' }));
       if (selectedSegment && (String(selectedSegment.id) === segKey || selectedSegmentIndex === effectiveIndex)) {
         selectedSegment.regenError = err?.message || 'បង្កើតសំឡេងបរាជ័យ';
       }
     } finally {
-      setRegeneratingId(null);
+      singleRegenInFlightRef.current.delete(requestKey);
+      if (sameScope()) setRegeneratingId(prev => String(prev) === segKey ? null : prev);
     }
   };
 
