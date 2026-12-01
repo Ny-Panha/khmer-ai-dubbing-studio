@@ -28,7 +28,7 @@ const {
 } = require("../models/speakerRegistry");
 const { parseTimeToSec, formatTime } = require("../models/timestampUtils");
 const { createSegment, normalizeSegmentList } = require("../models/segmentModel");
-const { EXPRESSIVE_KHMER_DUBBING_RULES, KHMER_SEMANTIC_FIDELITY_RULES, validateKhmerTranslationQuality, verifiedDialogueGender } = require("../utils/translationQuality");
+const { EXPRESSIVE_KHMER_DUBBING_RULES, KHMER_SEMANTIC_FIDELITY_RULES, validateKhmerTranslationQuality, verifiedDialogueGender, getNonSpeechLabel, shouldSkipNonSpeechTts } = require("../utils/translationQuality");
 
 const KHMER_DUBBING_BASE_SYSTEM_PROMPT = `
 អ្នកគឺជាអ្នកដឹកនាំការបញ្ចូលសំឡេងកុន អ្នកជំនាញបកប្រែភាសាចិន-ខ្មែរ អ្នកវិភាគវីដេអូ និងជាអ្នកសម្រាយរឿងកុនខ្មែរអាជីព។
@@ -1130,6 +1130,15 @@ async function retranslateSingleDialogue(chineseText, customApiKey = null, conte
     throw new Error("អត្ថបទចិនមិនអាចទទេបានឡើយ (Chinese text cannot be empty)");
   }
 
+  const soundLabel = getNonSpeechLabel(cleanChinese);
+  if (soundLabel) {
+    return {
+      chinese: cleanChinese,
+      options: ['classical', 'compact', 'dramatic'].map(style => ({ style, label: 'រំលង TTS', text: soundLabel })),
+      note: 'សំឡេងមិនមែនពាក្យនិយាយ — មិនបង្កើតសំឡេង AI',
+      skipTTS: true, modelUsed: 'local_non_speech',
+    };
+  }
   const ai = context.aiClient || getGeminiClient(customApiKey);
   const modelToUse = resolveValidModelName(context.modelName);
 
@@ -1549,6 +1558,16 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
     if (!smartSource(s) || s.userAdded) continue;
     if (s.id == null || ids.has(String(s.id))) throw new Error('Smart compact: missing or duplicate input id');
     ids.add(String(s.id));
+    if (shouldSkipNonSpeechTts(s)) {
+      const text = getNonSpeechLabel(smartSource(s));
+      const changed = smartText(s) !== text;
+      result[i] = { ...s, khmerTranslatedText: text, khmerText: text, khmer: text,
+        skipTTS: true, translationStyle: 'compact',
+        compactReviewVersion: SMART_COMPACT_VERSION, compactReviewedSource: smartSource(s),
+        compactReviewedText: text, compactReviewDecision: changed ? 'fixed' : 'kept',
+        ...(changed || s.audioPath || s.audioUrl || s.audioFile ? { audioOutdated: true } : {}) };
+      continue;
+    }
     if (isSmartCompactReviewed(s)) continue;
     const quality = validateKhmerTranslationQuality(smartText(s), smartSource(s), s);
     pending.push({ index: i, id: s.id, sourceCueId: s.sourceCueId ?? null,
@@ -1617,7 +1636,7 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
   if (!Array.isArray(segments) || segments.length === 0) return segments;
   if (options.smartReview === true) return reviewCompactDialogues(segments, customApiKey, options);
 
-  const ai = options.aiClient || getGeminiClient(customApiKey);
+  let ai = options.aiClient || null;
   const modelToUse = resolveValidModelName(options.modelName);
 
   const BATCH_SIZE = Number.isInteger(options.batchSize) && options.batchSize > 0 ? options.batchSize : 25;
@@ -1628,7 +1647,15 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
 
   for (let i = 0; i < segments.length; i += BATCH_SIZE) {
     const batch = segments.slice(i, i + BATCH_SIZE);
+    batch.forEach((s, idx) => {
+      if (!shouldSkipNonSpeechTts(s)) return;
+      const text = getNonSpeechLabel(smartSource(s));
+      updatedSegments[i + idx] = { ...s, khmerTranslatedText: text, khmerText: text, khmer: text,
+        skipTTS: true, translationStyle, audioOutdated: Boolean(s.audioPath || s.audioUrl || s.audioFile || s.audioOutdated) };
+      completedIds.add(String(s.id));
+    });
     const inputLines = batch.map((s, idx) => {
+      if (shouldSkipNonSpeechTts(s)) return null;
       const globalIdx = i + idx;
       const prevSeg = globalIdx > 0 ? segments[globalIdx - 1] : null;
       const nextSeg = globalIdx + 1 < segments.length ? segments[globalIdx + 1] : null;
@@ -1658,9 +1685,10 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
         ...(prevChinese ? { prevDialogueContextOnly: prevChinese } : {}),
         ...(nextChinese ? { nextDialogueContextOnly: nextChinese } : {}),
       };
-    }).filter(item => Boolean(item.sourceChinese.trim()));
+    }).filter(item => Boolean(item?.sourceChinese.trim()));
 
     if (inputLines.length === 0) continue;
+    ai ||= getGeminiClient(customApiKey);
 
     const batchPrompt = `${isCompact ? COMPACT_DUBBING_PROMPT_HEADER : `You are an expert Chinese-to-Khmer movie dubbing and subtitle translator. Translate the following Chinese dialogue into natural spoken Khmer.\n\n${EXPRESSIVE_KHMER_DUBBING_RULES}`}
 
