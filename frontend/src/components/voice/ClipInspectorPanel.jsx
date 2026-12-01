@@ -6,7 +6,7 @@ import {
   Volume2, VolumeX, RefreshCw, Trash2, AlertCircle, Pause,
   Copy, Check, User, UserCheck, Play, Film, MessageSquare
 } from 'lucide-react';
-import { verifiedDialogueGender } from '../../utils/translationQuality';
+import { verifiedDialogueGender, shouldSkipNonSpeechTts, getNonSpeechLabel } from '../../utils/translationQuality';
 import { retranslateSegmentApi } from '../../services/api';
 import { isVerifiedVoiceVariantHit } from '../../utils/voiceCacheUtils';
 
@@ -276,6 +276,8 @@ export default function ClipInspectorPanel({
     return null;
   }
 
+  const isNonSpeech = shouldSkipNonSpeechTts(selectedSegment);
+  const nonSpeechLabel = isNonSpeech ? getNonSpeechLabel(originalChinese || selectedSegment.spokenAudioText) : '';
   const isKhmerEmpty = !localKhmerText?.trim();
   const isGenerating = regeneratingId === (selectedSegment.id || selectedSegmentIndex) || regenStatus === 'generating' || selectedSegment.textStatus === 'generating';
   const isVoiceUpdated = !isGenerating && (regenStatus === 'voice_updated' || (selectedSegment.textStatus === 'voice_updated' && regenStatus !== 'error'));
@@ -404,7 +406,7 @@ export default function ClipInspectorPanel({
   // ✨ AI In-App Re-Translation handler (generates 3 options & auto-applies Option #2 "📝 ខ្លីចំអត្ថន័យ")
   const handleAiRetranslate = async () => {
     const textToTranslate = (localChineseText || originalChinese || '').trim();
-    if (!textToTranslate || isRetranslating) return;
+    if (isNonSpeech || !textToTranslate || isRetranslating) return;
     setIsRetranslating(true);
     setRetranslateError(null);
     setRetranslateData(null);
@@ -450,6 +452,7 @@ export default function ClipInspectorPanel({
   // ✨ One-Click AI Translation Remedy for Missing-Text Segments
   const handleTranslateThisLine = async () => {
     const textToTranslate = (localChineseText || originalChinese || selectedSegment?.chineseText || selectedSegment?.originalText || selectedSegment?.original || '').trim();
+    if (isNonSpeech) return;
     if (!textToTranslate || isRetranslating) {
       if (!textToTranslate) {
         alert('មិនមានអត្ថបទចិនដើមសម្រាប់បកប្រែឡើយ!');
@@ -543,6 +546,7 @@ export default function ClipInspectorPanel({
     }
   };
   const handleApplyOption = (newText) => {
+    if (isNonSpeech) return;
     const cleanText = cleanKhmerText(newText);
     if (!cleanText) return;
     setRetranslateError(null);
@@ -616,7 +620,7 @@ export default function ClipInspectorPanel({
                 type="button"
                 data-testid="btn-ai-retranslate"
                 onClick={handleAiRetranslate}
-                disabled={isRetranslating}
+                disabled={isRetranslating || isNonSpeech}
                 className="btn-secondary"
                 style={{
                   minHeight: 26,
@@ -693,7 +697,7 @@ export default function ClipInspectorPanel({
             <button
               type="button"
               onClick={handleAiRetranslate}
-              disabled={isRetranslating}
+              disabled={isRetranslating || isNonSpeech}
               className="btn-danger"
               style={{ minHeight: 24, padding: '2px 8px', fontSize: '11px', flexShrink: 0 }}
             >
@@ -900,7 +904,7 @@ export default function ClipInspectorPanel({
             </span>
             <button
               type="button"
-              disabled={isRetranslating}
+              disabled={isRetranslating || isNonSpeech}
               onClick={handleTranslateThisLine}
               className="btn-primary"
               style={{ minHeight: 28, padding: '3px 10px', fontSize: '12px' }}
@@ -944,7 +948,7 @@ export default function ClipInspectorPanel({
           <button
             type="button"
             onClick={() => onSingleRegen(selectedSegment.id || selectedSegmentIndex, selectedSegmentIndex, localKhmerText)}
-            disabled={isGenerating}
+            disabled={isGenerating || isNonSpeech}
             className="btn-primary"
             style={{ width: '100%', minHeight: 34, fontSize: 'var(--text-sm)' }}
           >
@@ -983,7 +987,7 @@ export default function ClipInspectorPanel({
               if (!isThought) return; // Same-mode fast no-op
               onToggleDeliveryType && onToggleDeliveryType(selectedSegment.id || selectedSegmentIndex, 'out_loud', true, selectedSegmentIndex);
             }}
-            disabled={isGenerating}
+            disabled={isGenerating || isNonSpeech}
             style={{
               height: 30,
               fontSize: 'var(--text-sm)',
@@ -1010,7 +1014,7 @@ export default function ClipInspectorPanel({
               if (isThought) return; // Same-mode fast no-op
               onToggleDeliveryType && onToggleDeliveryType(selectedSegment.id || selectedSegmentIndex, 'inner_thought', true, selectedSegmentIndex);
             }}
-            disabled={isGenerating}
+            disabled={isGenerating || isNonSpeech}
             style={{
               height: 30,
               fontSize: 'var(--text-sm)',
@@ -1047,7 +1051,9 @@ export default function ClipInspectorPanel({
           <span style={{ fontSize: '12px', color: 'var(--text-secondary)', fontWeight: 600 }}>
             តួសំឡេង (Voice)
           </span>
-          {(isGenerating || switchingVoiceTarget !== null) ? (
+          {isNonSpeech ? (
+            <span data-testid="segment-audio-status-badge" style={{fontSize: '11px', color: 'var(--text-secondary)'}}>{nonSpeechLabel} · រំលង TTS</span>
+          ) : (isGenerating || switchingVoiceTarget !== null) ? (
             <span data-testid="segment-audio-status-badge" style={{ fontSize: '11px', color: 'var(--primary-accent)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <Loader2 size={11} className="animate-spin" /> កំពុងបង្កើតសំឡេង... (Generating)
             </span>
@@ -1088,7 +1094,7 @@ export default function ClipInspectorPanel({
                 }
               }
             }}
-            disabled={regeneratingId === (selectedSegment.id || selectedSegmentIndex) || switchingVoiceTarget !== null}
+            disabled={isNonSpeech || regeneratingId === (selectedSegment.id || selectedSegmentIndex) || switchingVoiceTarget !== null}
             style={{
               height: 36,
               padding: '0 8px',
@@ -1135,7 +1141,7 @@ export default function ClipInspectorPanel({
                 }
               }
             }}
-            disabled={regeneratingId === (selectedSegment.id || selectedSegmentIndex) || switchingVoiceTarget !== null}
+            disabled={isNonSpeech || regeneratingId === (selectedSegment.id || selectedSegmentIndex) || switchingVoiceTarget !== null}
             style={{
               height: 36,
               padding: '0 8px',
@@ -1340,7 +1346,7 @@ export default function ClipInspectorPanel({
                 onPlaySegmentAudio(selectedSegment.audioUrl, selectedSegment.id || selectedSegmentIndex, true);
               }
             }}
-            disabled={!selectedSegment.audioUrl || isGenerating}
+            disabled={isNonSpeech || !selectedSegment.audioUrl || isGenerating}
             className="btn-secondary"
             style={{
               minHeight: 34,
@@ -1371,11 +1377,13 @@ export default function ClipInspectorPanel({
             )}
           </button>
 
-          {isKhmerEmpty ? (
+          {isNonSpeech ? (
+            <span style={{fontSize: '12px', color: 'var(--text-secondary)', alignSelf: 'center'}}>រំលង TTS</span>
+          ) : isKhmerEmpty ? (
             <button
               type="button"
               onClick={handleTranslateThisLine}
-              disabled={isRetranslating}
+              disabled={isRetranslating || isNonSpeech}
               className="btn-primary"
               style={{ minHeight: 34, fontSize: 'var(--text-sm)', justifyContent: 'center' }}
             >
@@ -1388,7 +1396,7 @@ export default function ClipInspectorPanel({
               <button
                 type="button"
                 onClick={() => onSingleRegen(selectedSegment.id || selectedSegmentIndex, selectedSegmentIndex, localKhmerText)}
-                disabled={isRegenerating}
+                disabled={isNonSpeech || isRegenerating}
                 className={selectedSegment.audioUrl ? 'btn-secondary' : 'btn-primary'}
                 style={{ minHeight: 34, fontSize: 'var(--text-sm)', justifyContent: 'center' }}
                 title="បង្កើតសំឡេង AI សម្រាប់ឃ្លានេះឡើងវិញ"
