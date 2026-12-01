@@ -347,6 +347,10 @@ export class AudioBufferLRUCache {
       return this.inflight.get(url);
     }
 
+    // Shared cap across playback, active cue and voice-variant preload callers.
+    // Keep two HTTP connections for speech decoding, leaving capacity for video/BGM.
+    if (this.inflight.size >= 2) return null;
+
     const lastFail = this.failedAt.get(url);
     if (lastFail && (performance.now() - lastFail) < 2000) {
       return null;
