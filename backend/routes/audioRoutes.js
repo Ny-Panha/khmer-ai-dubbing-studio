@@ -50,6 +50,19 @@ const activeSyncJobs = new Map();
 const activeBatchStages = new Map();
 const autoFitProgressMap = new Map();
 
+const interactiveSingleJobs = new Map();
+function singleFlightInteractiveTts(key, generate) {
+  const existing = interactiveSingleJobs.get(key);
+  if (existing) return existing;
+  const promise = Promise.resolve().then(generate);
+  interactiveSingleJobs.set(key, promise);
+  const clear = () => {
+    if (interactiveSingleJobs.get(key) === promise) interactiveSingleJobs.delete(key);
+  };
+  promise.then(clear, clear);
+  return promise;
+}
+
 function countUniqueSegmentMp3s(mp3s = []) {
   const uniqueSegIds = new Set();
   for (const f of mp3s) {
@@ -635,7 +648,7 @@ router.post("/generate-audio", async (req, res) => {
       }
 
       console.log(`[TTS] Regenerating single segment #${segment.id} [${deliveryType}] with voice ${targetVoice}, rate=${resolvedRate} (requestedSpeed=${requestedSpeedRaw ?? "default"}, userCustomSpeed=${hasExplicitUserSpeed})${cleanEpisode ? ` [Episode: ${cleanEpisode}]` : ""}...`);
-      const updatedSegment = await generateSingleSegmentAudio(
+      const generateClip = () => generateSingleSegmentAudio(
         {
           ...segment,
           ...resolvedVoiceMeta,
@@ -668,6 +681,10 @@ router.post("/generate-audio", async (req, res) => {
           ...(speedInfo.provided && !speedInfo.valid ? { _suppressInvalidSpeedLog: true } : {}),
         }
       );
+      const jobKey = req.body.interactive === true
+        ? crypto.createHash("sha256").update(JSON.stringify([audioDir, targetVoice, resolvedRate, req.body])).digest("hex")
+        : null;
+      const updatedSegment = { ...(await (jobKey ? singleFlightInteractiveTts(jobKey, generateClip) : generateClip())) };
 
       const rawSingleTxt = updatedSegment.khmer || updatedSegment.khmerText || updatedSegment.khmerTranslatedText || updatedSegment.text || "";
       const singleSig = computeSegmentAudioSignature(rawSingleTxt, targetVoice, updatedSegment.speed ?? updatedSegment.rate, updatedSegment.pitch);
