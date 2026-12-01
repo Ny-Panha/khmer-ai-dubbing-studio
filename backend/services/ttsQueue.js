@@ -6,9 +6,17 @@ function createTtsQueue({
   now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
   getCooldownError = () => null, onTiming = () => {},
   maxPending = 32, interactiveWaitMs = 8000, batchWaitMs = 120000,
+  concurrency = 4, recoverySuccesses = 5, isNetworkError = () => false,
 } = {}) {
   const pending = [];
-  let active = false;
+  const requested = Number(concurrency);
+  const maxConcurrency = Number.isFinite(requested) && requested > 0 ? Math.max(1, Math.min(6, Math.floor(requested))) : 4;
+  let limit = maxConcurrency;
+  let active = 0;
+  let successes = 0;
+  let networkErrors = 0;
+  let pressureEpoch = 0;
+  let rateLimited = false;
   let wake = null;
   const busy = () => Object.assign(new Error('TTS queue busy'), { code: 'TTS_BUSY', status: 503, retryAfterSec: 2 });
   const cancelled = () => Object.assign(new Error('TTS job cancelled'), { code: 'TTS_CANCELLED' });
@@ -30,38 +38,69 @@ function createTtsQueue({
   };
   function drain() {
     if (wake !== null) { clearTimer(wake); wake = null; }
-    if (active || !pending.length) return;
+    if (!pending.length) return;
     const cooldown = getCooldownError();
     if (cooldown) {
       for (const job of pending.slice()) {
         if (job.interactive) { remove(job); finish(job, cooldown); }
       }
-      if (pending.length) wake = setTimer(drain, Math.max(1, cooldown.retryAfterSec * 1000));
+      if (pending.length) wake = setTimer(drain, Math.max(1, Math.min(2147483647, cooldown.retryAfterSec * 1000)));
       return;
     }
-    const job = pending.shift();
-    if (job.done || job.signal?.aborted || now() >= job.deadline) {
-      finish(job, job.signal?.aborted ? cancelled() : busy());
-      drain();
-      return;
+    while (active < limit && pending.length) {
+      const job = pending.shift();
+      if (job.done || job.signal?.aborted || now() >= job.deadline) {
+        finish(job, job.signal?.aborted ? cancelled() : busy());
+        continue;
+      }
+      // Only this scheduler owns provider slots. A provider that timed out
+      // can defer release until its actual socket/process has settled.
+      active++;
+      const epoch = pressureEpoch;
+      const holds = [];
+      const holdUntil = promise => { holds.push(Promise.resolve(promise).catch(() => {})); };
+      const started = now();
+      const queueMs = started - job.queuedAt;
+      Promise.resolve().then(() => job.work({ holdUntil })).then(value => {
+        // Old in-flight successes must not undo a newer throttling event.
+        if (epoch === pressureEpoch && !getCooldownError()) {
+          networkErrors = 0;
+          if (++successes >= recoverySuccesses) {
+            limit = Math.min(maxConcurrency, limit + 1);
+            successes = 0;
+            if (limit === maxConcurrency) rateLimited = false;
+          }
+        }
+        finish(job, null, value);
+      }, err => {
+        const is429 = err?.code === 'TTS_RATE_LIMIT' || Number(err?.status || err?.statusCode) === 429;
+        if (is429) {
+          limit = 1;
+          rateLimited = true;
+          successes = 0;
+          networkErrors = 0;
+          pressureEpoch++;
+        } else if (isNetworkError(err)) {
+          successes = 0;
+          pressureEpoch++;
+          if (++networkErrors >= 2) limit = Math.min(limit, 2);
+        } else {
+          successes = 0;
+        }
+        // A batch gets one confirmed-429 retry through the same shared gate.
+        if (!job.interactive && is429 && job.retries === 0 &&
+            !job.done && !job.signal?.aborted && now() + (err.retryAfterSec || 0) * 1000 < job.deadline) {
+          job.retries++;
+          job.queuedAt = now();
+          insert(job);
+        } else finish(job, err);
+      }).finally(async () => {
+        if (holds.length) await Promise.allSettled(holds);
+        active--;
+        try { onTiming({ interactive: job.interactive, queueMs, providerMs: now() - started, retryCount: job.retries, active, limit, maxConcurrency, rateLimited }); } catch (_) {}
+        drain();
+      });
     }
-    active = true;
-    const started = now();
-    const queueMs = started - job.queuedAt;
-    Promise.resolve().then(job.work).then(value => finish(job, null, value), err => {
-      // Batch jobs get one bounded retry, through the same gate. Interactive
-      // confirmed 429s are returned to the editor's existing countdown.
-      if (!job.interactive && err?.code === 'TTS_RATE_LIMIT' && job.retries === 0 &&
-          !job.done && !job.signal?.aborted && now() + (err.retryAfterSec || 0) * 1000 < job.deadline) {
-        job.retries++;
-        job.queuedAt = now();
-        insert(job);
-      } else finish(job, err);
-    }).finally(() => {
-      active = false;
-      try { onTiming({ interactive: job.interactive, queueMs, providerMs: now() - started, retryCount: job.retries }); } catch (_) {}
-      drain();
-    });
   }
   function run(work, { interactive = true, signal } = {}) {
     if (signal?.aborted) return Promise.reject(cancelled());
@@ -83,7 +122,7 @@ function createTtsQueue({
       drain();
     });
   }
-  return { run, stats: () => ({ active: Number(active), pending: pending.length }) };
+  return { run, stats: () => ({ active, pending: pending.length, limit, maxConcurrency }) };
 }
 
 module.exports = { createTtsQueue };
