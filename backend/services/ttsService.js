@@ -571,6 +571,7 @@ function resolveSegmentSpeed(segment = {}, options = {}) {
 
 let cachedEdgeTtsCliAvailable = null;
 let edgeTtsRateLimitCooldownUntil = 0;
+let interactiveEdgeActive = false;
 
 function isEdgeTtsCliAvailable() {
   if (cachedEdgeTtsCliAvailable !== null) {
@@ -664,6 +665,84 @@ async function synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch,
   }
 }
 
+// All Edge clients share the upstream rate limit. Never try another Edge
+// transport immediately after a 429. Honor Retry-After when available.
+function createEdgeCooldownError(now = Date.now()) {
+  const retryAfterSec = Math.max(1, Math.ceil((edgeTtsRateLimitCooldownUntil - now) / 1000));
+  return Object.assign(new Error('Edge TTS rate limited'), { code: 'TTS_RATE_LIMIT', status: 429, retryAfterSec });
+}
+function registerEdgeRateLimit(err, now = Date.now()) {
+  const headers = err?.response?.headers || err?.headers;
+  const raw = headers?.get?.('retry-after') ?? headers?.['retry-after'] ?? headers?.['Retry-After'];
+  const seconds = raw == null || raw === '' ? NaN : Number(raw);
+  const date = Number.isFinite(seconds) ? NaN : Date.parse(raw);
+  const delay = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 :
+    Number.isFinite(date) ? Math.max(0, date - now) : 60000;
+  edgeTtsRateLimitCooldownUntil = Math.max(edgeTtsRateLimitCooldownUntil, now + Math.max(1000, delay));
+  return createEdgeCooldownError(now);
+}
+function normalizeEdgeError(err) {
+  if (isRateLimit429Error(err)) return registerEdgeRateLimit(err);
+  const message = String(err?.message || err || '');
+  if (err?.code === 'TTS_TIMEOUT' || /timed?\s*out|timeout|ETIMEDOUT/i.test(message)) {
+    return Object.assign(new Error('Edge TTS connection or synthesis timed out'), { code: 'TTS_TIMEOUT', status: 504 });
+  }
+  return err instanceof Error ? err : new Error(message);
+}
+
+// Prefer the existing node-edge-tts transport (same selected neural voice).
+// Separate temp file and a hard deadline prevent a late provider result from
+// replacing the published clip. Do not race a second provider on timeout.
+async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, pitch, options = {}) {
+  if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
+  if (interactiveEdgeActive) {
+    throw Object.assign(new Error('Another clip is generating voice'), { code: 'TTS_BUSY', status: 503, retryAfterSec: 2 });
+  }
+  interactiveEdgeActive = true;
+  const tempPath = path.join(path.dirname(outputPath), '.tmp_preferred_' + crypto.randomBytes(12).toString('hex') + '.mp3');
+  let timer, expired = false, pending = null;
+  try {
+    const started = Date.now();
+    const tts = new EdgeTTS({ voice: voiceId, rate: rate || '+0%', pitch: pitch || '+0Hz', timeout: 14000 });
+    pending = (async () => {
+      await tts.ttsPromise(text, tempPath);
+      if (!expired) await validateTtsAudioFile(tempPath);
+    })();
+    try {
+      await Promise.race([pending, new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          expired = true;
+          reject(Object.assign(new Error('Edge TTS timed out'), { code: 'TTS_TIMEOUT' }));
+        }, 16000);
+      })]);
+      atomicCommitFile(tempPath, outputPath);
+      if (options._synthesisMeta) options._synthesisMeta.actualVoiceId = voiceId;
+      return outputPath;
+    } catch (err) {
+      const normalized = normalizeEdgeError(err);
+      // Rate limit and timeouts are not an invitation to start another socket.
+      if (normalized.code === 'TTS_RATE_LIMIT' || normalized.code === 'TTS_TIMEOUT') throw normalized;
+      const remaining = 24000 - (Date.now() - started);
+      if (!isTransientTtsError(normalized) || remaining < 2000) throw normalized;
+      if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
+      try {
+        return await synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch,
+          { ...options, interactiveBudgetMs: Math.min(remaining, 8000) });
+      } catch (fallbackError) {
+        throw normalizeEdgeError(fallbackError);
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+    cleanupTempFile(tempPath);
+    if (expired && pending) {
+      // Do not open another socket until the timed-out provider settles.
+      const release = () => { cleanupTempFile(tempPath); interactiveEdgeActive = false; };
+      pending.then(release, release);
+    } else interactiveEdgeActive = false;
+  }
+}
+
 async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%", pitch = "+0Hz", options = {}) {
   const cleanText = cleanTextForTts(text);
   if (!cleanText) {
@@ -675,7 +754,7 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
     fs.mkdirSync(outDir, { recursive: true });
   }
 
-  if (options.interactive === true) return synthesizeInteractiveEdge(cleanText, voiceId, outputPath, rate, pitch, options);
+  if (options.interactive === true) return synthesizeInteractivePreferred(cleanText, voiceId, outputPath, rate, pitch, options);
 
   const maxRetries = Number.isInteger(options.maxRetries) ? options.maxRetries : 3;
   let lastError = null;
@@ -685,6 +764,7 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
     const waitMs = edgeTtsRateLimitCooldownUntil - Date.now();
     if (waitMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, Math.min(waitMs, 6000)));
+      if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
     }
 
     const randTag = crypto.randomBytes(4).toString("hex");
@@ -714,8 +794,7 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
       attemptErrors.push(err1);
       lastError = err1;
       if (isRateLimit429Error(err1)) {
-        const cooldownMs = Math.min(6000, 1500 * (attempt + 1) + Math.floor(Math.random() * 500));
-        edgeTtsRateLimitCooldownUntil = Math.max(edgeTtsRateLimitCooldownUntil, Date.now() + cooldownMs);
+        throw registerEdgeRateLimit(err1);
       }
       console.warn(`[TTSService] ⚠️ node-edge-tts warning (${err1.message}), attempt ${attempt + 1}/${maxRetries + 1}...`);
     }
@@ -748,8 +827,7 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
         attemptErrors.push(err2);
         lastError = err2;
         if (isRateLimit429Error(err2)) {
-          const cooldownMs = Math.min(6000, 1800 * (attempt + 1) + Math.floor(Math.random() * 500));
-          edgeTtsRateLimitCooldownUntil = Math.max(edgeTtsRateLimitCooldownUntil, Date.now() + cooldownMs);
+          throw registerEdgeRateLimit(err2);
         }
         console.warn(`[TTSService] ⚠️ msedge-tts warning (${err2.message}), attempt ${attempt + 1}/${maxRetries + 1}...`);
       } finally {
@@ -1322,7 +1400,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
             actualVoiceId = synthMeta.actualVoiceId || voiceId;
           }
         } catch (edgeErr) {
-          if (options.interactive === true) throw edgeErr;
+          if (options.interactive === true || isRateLimit429Error(edgeErr)) throw edgeErr;
           console.warn(`[TTSService] ⚠️ Edge TTS failed for raw thought base #${segment.id}, using Google TTS: ${edgeErr.message}`);
           await synthesizeWithGoogleFallback(textToSpeak, rawFilePath, { _synthesisMeta: synthMeta });
           actualVoiceId = "google-km-standard";
@@ -1466,7 +1544,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
             actualVoiceId = synthMeta.actualVoiceId || voiceId;
           }
         } catch (edgeErr) {
-          if (options.interactive === true) throw edgeErr;
+          if (options.interactive === true || isRateLimit429Error(edgeErr)) throw edgeErr;
           console.warn(`[TTSService] ⚠️ Edge TTS failed for segment #${segment.id}, using Google TTS: ${edgeErr.message}`);
           await synthesizeWithGoogleFallback(textToSpeak, outputPath, { _synthesisMeta: synthMeta });
           actualVoiceId = "google-km-standard";
@@ -2426,6 +2504,8 @@ module.exports = {
   cleanupTempFile,
   synthesizeWithEdgeNeural,
   synthesizeInteractiveEdge,
+  synthesizeInteractivePreferred,
+  normalizeEdgeError,
   synthesizeWithGoogleFallback,
   generateSingleSegmentAudio,
   generateBatchSegmentsAudio,
