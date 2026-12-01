@@ -122,11 +122,41 @@ function isNumericOnlySource(sourceText = '') {
  * Shared source-aware Khmer translation validation policy used across
  * generation, cache, checkpoint, Stage 7 validation, 1:1 mapping, persistence and repair.
  */
-function validateKhmerTranslationQuality(khmerText = '', sourceText = '') {
+function verifiedDialogueGender(segment = {}) {
+  if (!segment || segment.speakerReviewNeeded || segment.unverifiedSpeaker || segment.characterVoiceConflict || segment.speakerStatus === 'review_needed') return '';
+  const explicit = segment.verifiedSpeakerGender;
+  const verified = explicit || segment.speakerVerified === true || segment.speakerStatus === 'verified' ||
+    segment.manualCharacterOverridden || segment.userOverridden || segment.voiceAssignmentSource === 'manual' ||
+    segment.voiceAssignmentSource === 'series_glossary' || segment.voiceAssignmentSource === 'multimodal_verified';
+  if (!verified) return '';
+  const g = String(explicit || segment.speakerGender || segment.voiceGender || segment.gender || '').toLowerCase();
+  return g === 'male' || g === 'female' ? g : '';
+}
+
+// Only inspect standalone acknowledgments, not sentences quoting these words.
+function validateKhmerAcknowledgment(khmerText = '', sourceText = '', speaker = {}) {
+  const km = String(khmerText || '').normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF។៕!?？！，,.\u2026៖:;]+/gu, '');
+  const cn = String(sourceText || '').replace(/[\s，。！？、,.!?…~～]/gu, '');
+  const male = 'បាទ', female = 'ចាស';
+  const femaleAlt = 'ចា៎ស';
+  if (/^(?:(?:បាទ)(?:ចាស|ចា៎ស)|(?:ចាស|ចា៎ស)(?:បាទ))+(?:បាន|ល្អ|អូខេ)?$/u.test(km)) {
+    return { valid: false, code: 'MIXED_ACKNOWLEDGMENT', reason: 'Choose one response, never both បាទ and ចាស' };
+  }
+  const isAckSource = /^(?:[哎诶欸嗯哦啊]?(?:好(?:的|啊|吧|呀|了)?|行(?:啊|吧|的)?|可以|是(?:的)?|对(?:的)?|知道了|明白了)|[嗯哦])$/u.test(cn);
+  const g = verifiedDialogueGender(speaker);
+  if (isAckSource && ((g === 'male' && (km === female || km === femaleAlt)) || (g === 'female' && km === male))) {
+    return { valid: false, code: 'ACKNOWLEDGMENT_GENDER_MISMATCH', reason: 'Use the verified speaker response or a natural gender-neutral response' };
+  }
+  return { valid: true, code: null };
+}
+
+function validateKhmerTranslationQuality(khmerText = '', sourceText = '', speaker = {}) {
   const km = String(khmerText || '').normalize('NFC').trim();
   const cn = String(sourceText || '').normalize('NFC').trim();
 
   if (getNonSpeechLabel(cn) && km === getNonSpeechLabel(cn)) return { valid: true, code: null };
+  const acknowledgment = validateKhmerAcknowledgment(km, cn, speaker);
+  if (!acknowledgment.valid) return acknowledgment;
   if (!km) {
     return { valid: false, code: 'EMPTY_TRANSLATION', reason: 'Empty Khmer translation' };
   }
@@ -321,7 +351,7 @@ function isSegmentTextBroken(seg, repeatedJunkSet = null) {
   if (!seg || typeof seg !== 'object') return true;
   const km = getSegmentKhmerText(seg);
   const cn = getSegmentChineseText(seg);
-  if (!validateKhmerTranslationQuality(km, cn).valid) return true;
+  if (!validateKhmerTranslationQuality(km, cn, seg).valid) return true;
   if (repeatedJunkSet && repeatedJunkSet.has(km)) return true;
   return false;
 }
@@ -453,7 +483,7 @@ function scanSeriesBrokenSegments(episodes = [], { checkAudioFileFn = null } = {
 // Shared policy for every Chinese-to-Khmer dubbing translation path.
 // Bump the revision when translation semantics change. Targeted known-error guards
 // revalidate V5 cache entries on read without invalidating unrelated valid cues.
-const KHMER_TRANSLATION_POLICY_VERSION = 'v10_context_fidelity';
+const KHMER_TRANSLATION_POLICY_VERSION = 'v11_natural_acknowledgments';
 const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY & COMPACT SPOKEN KHMER (mandatory; single-pass internal tightening):
 - បកប្រែអត្ថន័យដើមឱ្យពេញលេញ មុនគិតពីប្រវែងសំឡេង។ រក្សាអ្នកធ្វើសកម្មភាព អ្នកទទួលសកម្មភាព សកម្មភាព កម្មវត្ថុ ពេលវេលា ទីកន្លែង ទំនាក់ទំនង ការបដិសេធ លក្ខខណ្ឌ កម្រិត បរិមាណ និងបំណងនៃប្រយោគ។
 - Preserve every meaningful proposition, participant, action, object, time, place, relationship, negation, condition, degree, quantity, name, title, emotional sound and question/request/command intent expressed in this source cue. Use neighboring cues only to resolve context, not to add or borrow content.
@@ -469,6 +499,7 @@ const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY & COMPACT SPOKEN KHMER 
 - Write dialogue as a Cambodian voice actor would actually speak it, not as an explanation or a formal written summary. Prefer idiomatic short verbs and natural particles over literal Chinese syntax. Preserve meaningful emphasis such as 才, 就, 又, 还, 已经 and the speaker's actual intent; never shorten by dropping a marriage/legal status, time, negation, or other plot fact.
 - For Chinese yes/no and concern questions (吗, 吧, 没事吧), prefer one natural audible Cambodian question ending, e.g. «មែនទេ?» when seeking confirmation or «ទេ?» when asking an open yes/no question; choose according to intent. Avoid a bare final «ឬ?» where an equally accurate natural phrase is available, because it can be difficult for Khmer TTS to pronounce. Preserve «ឬ» / «ឬក៏» when it expresses a genuine alternative. Never remove negation or stack question markers. Example: 你没事吧 -> មិនអីទេមែនទេ? (add បង or អូន only if the relationship supports it). A concerned question is not an assertion.
 - RELATIONSHIPS AND REGISTER: Match the scene, not a generic historical style. 阿姨 = មីង/អ្នកមីង; 姨媽 = ម្តាយមីង; 伯母 = អ៊ំស្រី; names plus 姨 denote a familiar older woman, not a noble title. Do not invent a title such as លោកជំទាវ without source evidence. All three styles must preserve the same relationship; historical vocabulary is allowed ONLY in genuinely historical scenes.
+- NATURAL ACKNOWLEDGMENTS: A single response such as 哎好 / 好的 / 嗯好 / 行 must be ONE actual spoken Khmer response, never a list of alternatives. Use បាទ for a verified male speaker or ចាស for a verified female speaker only when polite acknowledgment fits the scene. If the speaker is unknown, use a natural neutral response such as បាន or អូ បាន; choose based on tone. Never combine បាទ and ចាស in the same acknowledgment, never output a slash-separated choice, and do not invent politeness or infer gender from the reply itself.
 - MEANING FIRST: Identify who acts, who receives the action, polarity, modality, time and location. Preserve every source fact in every option. Never invent a name, gender, honorific, destination, or event to fill a short cue. If a name is present, use established Khmer transliteration or transliterate the actual source name; do not substitute an unrelated person. Never output Latin words in Khmer dialogue.
 - Examples: 阿姨对我挺好的 -> អ្នកមីងល្អចំពោះខ្ញុំណាស់។; 我上辈子肯定欠她的 -> ជាតិមុនខ្ញុំច្បាស់ជាជំពាក់នាងហើយ។; 那就好有事别拿我撒气 -> អ៊ីចឹងល្អហើយ មានរឿងអីកុំមកបញ្ចេញកំហឹងដាក់ខ្ញុំ។; 在楼下等你 -> កំពុងចាំអ្នកនៅជាន់ក្រោម។ Preserve the name if one precedes this phrase.
 - Treat existing Khmer as a draft, never the source of truth; correct mistranslations even when the previous draft is already short. Do an internal meaning check and a natural-speech read-through before returning the final line. Do not output that analysis.
@@ -493,6 +524,8 @@ module.exports = {
   shouldSkipNonSpeechTts,
   isNumericOnlySource,
   validateKhmerTranslationQuality,
+  verifiedDialogueGender,
+  validateKhmerAcknowledgment,
   isSuspiciouslyShortKhmerTranslation,
   KHMER_TRANSLATION_POLICY_VERSION,
   KHMER_SEMANTIC_FIDELITY_RULES,
