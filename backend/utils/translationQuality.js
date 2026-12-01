@@ -135,7 +135,7 @@ function verifiedDialogueGender(segment = {}) {
 
 // Only inspect standalone acknowledgments, not sentences quoting these words.
 function validateKhmerAcknowledgment(khmerText = '', sourceText = '', speaker = {}) {
-  const km = String(khmerText || '').normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF។៕!?？！，,.\u2026៖:;]+/gu, '');
+  const km = String(khmerText || '').normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF។៕!?？！，,.\u2026៖:;\/|]+/gu, '');
   const cn = String(sourceText || '').replace(/[\s，。！？、,.!?…~～]/gu, '');
   const male = 'បាទ', female = 'ចាស';
   const femaleAlt = 'ចា៎ស';
