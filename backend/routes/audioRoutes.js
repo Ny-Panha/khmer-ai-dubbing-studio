@@ -661,6 +661,7 @@ router.post("/generate-audio", async (req, res) => {
           deliveryOverride,
           effectConfig,
           forceRegen: Boolean(forceRegen),
+          interactive: req.body.interactive === true,
           ...(req.body.preserveTrim !== undefined ? { preserveTrim: Boolean(req.body.preserveTrim) } : {}),
           episodeId: cleanEpisode,
           sharedAudioPaths: singleSharedAudioPaths,
@@ -1255,6 +1256,7 @@ router.post("/generate-audio", async (req, res) => {
     res.status(400).json({ success: false, error: "សូមបញ្ជូន segment ឬ segments!" });
   } catch (err) {
     console.error("TTS Error:", err);
+    if (err.code === "TTS_TIMEOUT") return res.status(504).json({ success: false, code: err.code, error: "សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកឃ្លានេះម្ដងទៀត" });
     if (err.message && (err.message.includes("Empty text") || err.message.includes("ទទេ"))) {
       return res.status(400).json({ success: false, error: err.message, message: err.message });
     }
