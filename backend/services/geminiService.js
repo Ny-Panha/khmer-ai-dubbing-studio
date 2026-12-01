@@ -28,7 +28,7 @@ const {
 } = require("../models/speakerRegistry");
 const { parseTimeToSec, formatTime } = require("../models/timestampUtils");
 const { createSegment, normalizeSegmentList } = require("../models/segmentModel");
-const { EXPRESSIVE_KHMER_DUBBING_RULES, KHMER_SEMANTIC_FIDELITY_RULES, validateKhmerTranslationQuality } = require("../utils/translationQuality");
+const { EXPRESSIVE_KHMER_DUBBING_RULES, KHMER_SEMANTIC_FIDELITY_RULES, validateKhmerTranslationQuality, verifiedDialogueGender } = require("../utils/translationQuality");
 
 const KHMER_DUBBING_BASE_SYSTEM_PROMPT = `
 អ្នកគឺជាអ្នកដឹកនាំការបញ្ចូលសំឡេងកុន អ្នកជំនាញបកប្រែភាសាចិន-ខ្មែរ អ្នកវិភាគវីដេអូ និងជាអ្នកសម្រាយរឿងកុនខ្មែរអាជីព។
@@ -1135,7 +1135,8 @@ async function retranslateSingleDialogue(chineseText, customApiKey = null, conte
 
   const previousTranslation = (context.previousTranslation || context.previous_translation || "").trim();
   const surroundingContext = (context.context || context.surroundingContext || "").trim();
-  const speakerInfo = context.speaker ? `${context.speaker}${context.gender ? ` (${context.gender})` : ""}` : "";
+  const verifiedGender = verifiedDialogueGender(context);
+  const speakerInfo = [context.speaker, verifiedGender ? `verified speaker gender: ${verifiedGender}` : "speaker gender unverified; prefer neutral acknowledgments"].filter(Boolean).join(" | ");
   const rawDur = Number(context.durationSec ?? context.duration ?? 0);
   const effectiveDur = Number.isFinite(rawDur) && rawDur > 0 ? Math.max(0.4, Math.min(rawDur, 4.5)) : null;
   const maxKhmerWords = effectiveDur
@@ -1272,7 +1273,7 @@ All three options must express exactly the same facts, names, relationships and 
         // Reject leaked text BEFORE sanitation; deleting foreign characters
         // can silently remove a name or important words.
         const text = sanitizeKhmerDialogue(raw, "");
-        const quality = validateKhmerTranslationQuality(text, cleanChinese);
+        const quality = validateKhmerTranslationQuality(text, cleanChinese, context);
         if (!raw || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(raw) || !quality.valid) {
           rejected.set(opt.style, quality.code || "FORBIDDEN_SCRIPT");
           continue;
@@ -1510,7 +1511,7 @@ function validateCompactBatchOutput(inputLines, parsed) {
       throw new Error(`Invalid compact dubbing output: non-Khmer script detected in cue id "${idKey}"`);
     }
 
-    const quality = validateKhmerTranslationQuality(rawKhmer, expected.sourceChinese);
+    const quality = validateKhmerTranslationQuality(rawKhmer, expected.sourceChinese, expected);
     if (!quality.valid) {
       throw new Error(`Invalid compact dubbing output: quality check failed (${quality.code}) for cue id "${idKey}"`);
     }
@@ -1536,7 +1537,7 @@ function isSmartCompactReviewed(s) {
     s.compactReviewedSource === smartSource(s) &&
     s.compactReviewedText === smartText(s) &&
     !FORBIDDEN_DIALOGUE_SCRIPT_RE.test(smartText(s)) &&
-    validateKhmerTranslationQuality(smartText(s), smartSource(s)).valid;
+    validateKhmerTranslationQuality(smartText(s), smartSource(s), s).valid;
 }
 
 async function reviewCompactDialogues(segments, customApiKey = null, options = {}) {
@@ -1549,11 +1550,11 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
     if (s.id == null || ids.has(String(s.id))) throw new Error('Smart compact: missing or duplicate input id');
     ids.add(String(s.id));
     if (isSmartCompactReviewed(s)) continue;
-    const quality = validateKhmerTranslationQuality(smartText(s), smartSource(s));
+    const quality = validateKhmerTranslationQuality(smartText(s), smartSource(s), s);
     pending.push({ index: i, id: s.id, sourceCueId: s.sourceCueId ?? null,
       sourceChinese: smartSource(s), existingKhmer: smartText(s),
       mustFix: !quality.valid || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(smartText(s)),
-      speaker: s.speaker || s.speakerName || '', gender: s.gender || '',
+      speaker: s.speaker || s.speakerName || '', verifiedSpeakerGender: verifiedDialogueGender(s) || 'unknown',
       durationSec: Math.max(0, Number(s.endSec || 0) - Number(s.startSec || 0)),
       previousContext: i > 0 ? smartSource(result[i - 1]) : '',
       nextContext: i + 1 < result.length ? smartSource(result[i + 1]) : '' });
@@ -1595,7 +1596,7 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
       if (item.decision !== 'keep' && item.decision !== 'fix') throw new Error('Smart compact: cue ' + cue.id + ' requires manual review');
       if (cue.mustFix && item.decision === 'keep') throw new Error('Smart compact: invalid keep for cue ' + cue.id);
       const text = item.decision === 'keep' ? cue.existingKhmer : typeof item.khmerText === 'string' ? item.khmerText.trim() : '';
-      if (!text || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(text) || !validateKhmerTranslationQuality(text, cue.sourceChinese).valid) throw new Error('Smart compact: invalid reviewed text for cue ' + cue.id);
+      if (!text || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(text) || !validateKhmerTranslationQuality(text, cue.sourceChinese, cue).valid) throw new Error('Smart compact: invalid reviewed text for cue ' + cue.id);
       const s = result[cue.index];
       const changed = text !== cue.existingKhmer;
       result[cue.index] = {
@@ -1652,7 +1653,7 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
         sourceChinese: targetToTranslate,
         existingKhmer: s.khmerTranslatedText || s.khmerText || s.khmer || "",
         speaker: s.speaker || s.speakerName || "តួអង្គ",
-        ...(s.gender ? { gender: s.gender } : {}),
+        verifiedSpeakerGender: verifiedDialogueGender(s) || 'unknown',
         durationSec: parseFloat(effectiveDur.toFixed(2)),
         ...(prevChinese ? { prevDialogueContextOnly: prevChinese } : {}),
         ...(nextChinese ? { nextDialogueContextOnly: nextChinese } : {}),
@@ -1734,7 +1735,7 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
             outItem &&
             kh &&
             !FORBIDDEN_DIALOGUE_SCRIPT_RE.test(kh) &&
-            validateKhmerTranslationQuality(kh, inp.sourceChinese).valid &&
+            validateKhmerTranslationQuality(kh, inp.sourceChinese, inp).valid &&
             (!inp.sourceCueId || outItem.sourceCueId === undefined || outItem.sourceCueId === null || String(outItem.sourceCueId) === String(inp.sourceCueId))
           ) {
             validMap.set(idKey, kh);
