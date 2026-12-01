@@ -31,7 +31,7 @@ test('interactive frontend coalesces identical requests and clears failed reques
 test('interactive frontend abort does not retry POST', async () => {
   let calls = 0, deadline;
   const request = vm.runInNewContext(extract(read('frontend/src/services/api/audioApi.js'), 'const interactiveTtsInFlight', '/**') + '\nrequestInteractiveTts;', {
-    AbortController, setTimeout: (cb, ms) => { assert.equal(ms, 15000); deadline = cb; return 1; }, clearTimeout: () => {},
+    AbortController, setTimeout: (cb, ms) => { assert.equal(ms, 30000); deadline = cb; return 1; }, clearTimeout: () => {},
     fetch: async (_url, {signal}) => { calls++; await new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(Error('abort'), {name:'AbortError'})))); },
   });
   const pending = request('payload');
@@ -84,4 +84,34 @@ test('single clip regeneration uses verified cache, preserves trim and avoids ea
   assert.match(source,/updatedSeg\.audioEndSec/);
   assert.match(source,/if \(!\(seriesId && episodeId\)/);
   assert.match(source,/if \(!isCurrent\(\)\)/);
+});
+
+test('interactive rate limit blocks repeated POSTs during cooldown', async () => {
+  let calls = 0, now = 1000;
+  const request = vm.runInNewContext(extract(read('frontend/src/services/api/audioApi.js'), 'const interactiveTtsInFlight', '/**') + '\nrequestInteractiveTts;', {
+    Date: {now:()=>now}, AbortController, setTimeout, clearTimeout,
+    fetch: async () => {calls++;return {};},
+    parseResponseJson: async () => {throw Object.assign(Error('rate limited'),{status:429,data:{code:'TTS_RATE_LIMIT',retryAfterSec:30}});}
+  });
+  await assert.rejects(request('a'), {status:429});
+  await assert.rejects(request('b'), {code:'TTS_RATE_LIMIT',retryAfterSec:30});
+  assert.equal(calls,1);
+  now+=31000;
+  await assert.rejects(request('b'), {status:429});
+  assert.equal(calls,2);
+});
+test('preferred provider honors Retry-After and never cascades on rate limit', async () => {
+  const source=read('backend/services/ttsService.js');
+  let now=1000, calls=0, fallbacks=0;
+  const make=vm.runInNewContext('let edgeTtsRateLimitCooldownUntil=0, interactiveEdgeActive=false;\n'+extract(source,'function isRateLimit429Error(', '/**')+'\n'+extract(source,'function createEdgeCooldownError(', 'async function synthesizeWithEdgeNeural(')+'\nsynthesizeInteractivePreferred;',{
+    Date:{now:()=>now,parse:Date.parse}, path, crypto:{randomBytes:()=>Buffer.from('test')}, setTimeout, clearTimeout,
+    EdgeTTS:class {async ttsPromise(){calls++;throw Object.assign(Error('429'),{headers:{'retry-after':'45'}});}},
+    synthesizeInteractiveEdge:async()=>{fallbacks++;},cleanupTempFile:()=>{},validateTtsAudioFile:async()=>{},atomicCommitFile:()=>{}
+  });
+  await assert.rejects(make('text','voice','/tmp/target.mp3','+0%','+0Hz'),{code:'TTS_RATE_LIMIT',retryAfterSec:45});
+  await assert.rejects(make('text','voice','/tmp/target.mp3','+0%','+0Hz'),{code:'TTS_RATE_LIMIT',retryAfterSec:45});
+  assert.equal(calls,1);assert.equal(fallbacks,0);
+  now+=46000;
+  await assert.rejects(make('text','voice','/tmp/target.mp3','+0%','+0Hz'),{code:'TTS_RATE_LIMIT'});
+  assert.equal(calls,2);
 });
