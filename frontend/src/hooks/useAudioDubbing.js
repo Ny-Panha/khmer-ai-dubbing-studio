@@ -21,6 +21,30 @@ import {
   isVerifiedSegmentAudioForVoice,
 } from '../utils/voiceCacheUtils';
 
+// Retry only a confirmed 429 rejection, never an ambiguous network timeout.
+// The pending request belongs to one text revision and one episode.
+export async function retryEditedClipTts(generate, { isCurrent, onCooldown = () => {}, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now } = {}) {
+  try {
+    if (!isCurrent()) return null;
+    try { return await generate(); }
+    catch (err) {
+      if (!isCurrent()) return null;
+      const rateLimited = err?.code === 'TTS_RATE_LIMIT' || (err?.status === 429 && err?.data?.code === 'TTS_RATE_LIMIT');
+      const seconds = Number(err?.retryAfterSec ?? err?.data?.retryAfterSec ?? 60);
+      if (!rateLimited || !Number.isFinite(seconds) || seconds < 0 || seconds > 120) throw err;
+      const deadline = now() + Math.max(1000, seconds * 1000) + 250;
+      onCooldown(deadline);
+      while (now() < deadline) {
+        if (!isCurrent()) return null;
+        await sleep(Math.min(250, Math.max(1, deadline - now())));
+      }
+      if (!isCurrent()) return null;
+      onCooldown(null);
+      return await generate();
+    }
+  } finally { onCooldown(null); }
+}
+
 const isCustomClipSpeed = (spd) => {
   if (spd === undefined || spd === null || spd === '') return false;
   if (typeof spd === 'string') {
@@ -118,6 +142,10 @@ export function useAudioDubbing({
   const speakerRegenSeqRef = useRef({});
   const activeTtsEpisodeRef = useRef(episodeId);
   activeTtsEpisodeRef.current = episodeId;
+  const regenScope = JSON.stringify([seriesId, episodeId, selectedVideo?.videoId || selectedVideo?.videoUrl || selectedVideo?.fileName]);
+  const activeRegenScopeRef = useRef(regenScope);
+  activeRegenScopeRef.current = regenScope;
+  useEffect(() => { activeRegenScopeRef.current = regenScope; return () => { activeRegenScopeRef.current = null; }; }, [regenScope]);
   const scriptDataRef = useRef(scriptData);
   scriptDataRef.current = scriptData;
 
@@ -1793,18 +1821,21 @@ const FALLBACK_VOICE_CATALOG = {
 
   // Update an individual segment's Khmer subtitle text with optional auto-regeneration
   const handleUpdateSegmentText = async (segIdOrIndex, newText, autoRegen = false, targetIndex = null) => {
-    if (!scriptData?.segments) return null;
-    const segIdx = typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < scriptData.segments.length
+    const currentScript = scriptDataRef.current || scriptData;
+    if (!currentScript?.segments) return null;
+    const segIdx = typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < currentScript.segments.length
       ? targetIndex
-      : scriptData.segments.findIndex((s, idx) => 
+      : currentScript.segments.findIndex((s, idx) => 
           s.id === segIdOrIndex || idx === segIdOrIndex || 
           String(s.id) === String(segIdOrIndex) || String(idx) === String(segIdOrIndex)
         );
     if (segIdx === -1) return null;
 
-    const targetSeg = scriptData.segments[segIdx];
+    const targetSeg = currentScript.segments[segIdx];
     const segKey = String(targetSeg?.id ?? segIdx);
     const cleanText = (newText || '').trim();
+    const previousText = String(targetSeg.khmer ?? targetSeg.khmerText ?? targetSeg.khmerTranslatedText ?? '');
+    if (!autoRegen && previousText === String(newText ?? '')) return targetSeg;
 
     // Sequence token to prevent stale out-of-order in-flight responses from overwriting newer edits
     const currentSeq = (segmentRegenSeqRef.current[segKey] || 0) + 1;
@@ -1819,6 +1850,7 @@ const FALLBACK_VOICE_CATALOG = {
       textStatus: autoRegen ? 'generating' : 'text_updated',
     };
 
+    scriptDataRef.current = { ...currentScript, segments: currentScript.segments.map((s, i) => i === segIdx ? updatedSeg : s) };
     setScriptData((prev) => {
       if (!prev?.segments) return prev;
       const idx = typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < prev.segments.length
@@ -1878,7 +1910,7 @@ const FALLBACK_VOICE_CATALOG = {
           ? (regenerated.audioUrl.includes('?t=') ? regenerated.audioUrl : `${regenerated.audioUrl}?t=${Date.now()}`)
           : null;
 
-        const currentItem = (scriptData?.segments && scriptData.segments[segIdx]) || targetSeg;
+        const currentItem = (scriptData?.segments && currentScript.segments[segIdx]) || targetSeg;
         const isTextStillCurrent = (currentItem?.khmer || '').trim() === cleanText;
 
         const curDeliv = currentItem?.deliveryType || 'out_loud';
@@ -2409,17 +2441,18 @@ const FALLBACK_VOICE_CATALOG = {
   };
 
   // Regenerate Audio for a Single Segment
-  const handleRegenerateSingleSegment = async (segId, overrideSpeed = null, targetIndex = null, overrideText = null) => {
-    if (!scriptData?.segments) return null;
-    const segIdx = typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < scriptData.segments.length
+  const handleRegenerateSingleSegment = async (segId, overrideSpeed = null, targetIndex = null, overrideText = null, onCooldown = () => {}) => {
+    const currentScript = scriptDataRef.current || scriptData;
+    if (!currentScript?.segments) return null;
+    const segIdx = typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < currentScript.segments.length
       ? targetIndex
-      : scriptData.segments.findIndex((s, idx) => 
+      : currentScript.segments.findIndex((s, idx) => 
           s.id === segId || idx === segId || 
           String(s.id) === String(segId) || String(idx) === String(segId)
         );
     if (segIdx === -1) return null;
 
-    const baseSeg = scriptData.segments[segIdx];
+    const baseSeg = currentScript.segments[segIdx];
     const segNum = baseSeg.index || baseSeg.episodeNumber || (segIdx + 1);
 
     // Compute textToUse FIRST
@@ -2451,8 +2484,8 @@ const FALLBACK_VOICE_CATALOG = {
     }
 
     const segKey = String(baseSeg?.id ?? segIdx);
-    const episodeAtStart = episodeId;
-    const isCurrent = () => activeTtsEpisodeRef.current === episodeAtStart && segmentRegenSeqRef.current[segKey] === currentSeq;
+    const scopeAtStart = regenScope;
+    const isCurrent = () => activeRegenScopeRef.current === scopeAtStart && segmentRegenSeqRef.current[segKey] === currentSeq;
     const matchesSegment = (item, index) => baseSeg.id != null ? String(item.id) === String(baseSeg.id) : index === segIdx;
 
     const currentSeq = (segmentRegenSeqRef.current[segKey] || 0) + 1;
@@ -2465,6 +2498,16 @@ const FALLBACK_VOICE_CATALOG = {
       khmerTranslatedText: textToUse,
     };
 
+    // Save the exact edited text before the network request. A provider failure
+    // must not discard the edit or mark an old MP3 as matching the new text.
+    const beforeText = String(baseSeg.khmer ?? baseSeg.khmerText ?? baseSeg.khmerTranslatedText ?? '').trim();
+    if (beforeText !== textToUse) {
+      const edited = { ...targetSeg, audioOutdated: true, textStatus: 'text_updated', regenError: null };
+      scriptDataRef.current = { ...currentScript, segments: currentScript.segments.map((s,i) => matchesSegment(s,i) ? edited : s) };
+      setScriptData(prev => prev?.segments ? { ...prev, segments: prev.segments.map((s,i) => matchesSegment(s,i) ? { ...s, khmer: textToUse, khmerText: textToUse, khmerTranslatedText: textToUse, audioOutdated: true, textStatus: 'text_updated', regenError: null } : s), updatedAt: Date.now() } : prev);
+      setAudioOutdated(true);
+      invalidateRendered();
+    }
     const targetVoiceId = targetSeg.voiceOverride || targetSeg.khmerVoiceId || targetSeg.voiceId || targetSeg.voice || (targetSeg.speakerGender === 'FEMALE' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural');
     const activeSpeed = overrideSpeed !== null
       ? overrideSpeed
@@ -2474,7 +2517,7 @@ const FALLBACK_VOICE_CATALOG = {
       const dramaName = getProjectName();
       const videoId = getVideoId();
 
-      const updatedSeg = await generateSingleSegmentAudio(targetSeg, {
+      const generate = () => generateSingleSegmentAudio(targetSeg, {
         speed: activeSpeed,
         userCustomSpeed: overrideSpeed !== null ? isCustomClipSpeed(overrideSpeed) : Boolean(targetSeg.userCustomSpeed),
         voiceId: targetVoiceId,
@@ -2486,6 +2529,8 @@ const FALLBACK_VOICE_CATALOG = {
         episodeId,
         seriesId,
       });
+      const updatedSeg = await retryEditedClipTts(generate, { isCurrent: () => isCurrent() && scriptDataRef.current?.segments?.some((s,i) => matchesSegment(s,i) && String(s.khmer ?? s.khmerText ?? s.khmerTranslatedText ?? '').trim() === textToUse), onCooldown });
+      if (!updatedSeg || !isCurrent()) return { cancelled: true };
 
       if (!isCurrent()) {
         console.log(`[Regen] Discarding stale audio response for segment #${segKey}`);
@@ -2609,7 +2654,7 @@ const FALLBACK_VOICE_CATALOG = {
 
       return merged;
     } catch (err) {
-      if (!isCurrent()) return null;
+      if (!isCurrent()) return { cancelled: true };
       console.error('Failed to regenerate single segment:', err);
       setScriptData((prev) => {
         if (!prev?.segments || !isCurrent()) return prev;
