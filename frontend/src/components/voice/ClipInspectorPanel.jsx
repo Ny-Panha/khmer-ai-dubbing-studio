@@ -23,6 +23,7 @@ export default function ClipInspectorPanel({
   onTranslateSegment,
   regeneratingId,
   regenStatus,
+  regenRetryAt = null,
   onSplitSegment,
   onClipVoiceChange,
   onClipSpeedChange,
@@ -47,6 +48,13 @@ export default function ClipInspectorPanel({
   onSegmentChineseChange = null,
 }) {
   const [copiedChinese, setCopiedChinese] = useState(false);
+  const [cooldownNow, setCooldownNow] = useState(Date.now);
+  React.useEffect(() => {
+    if (!regenRetryAt) return;
+    setCooldownNow(Date.now());
+    const timer = setInterval(() => setCooldownNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [regenRetryAt]);
   const [draftClipSpeed, setDraftClipSpeed] = useState(null);
   const [switchingVoiceTarget, setSwitchingVoiceTarget] = useState(null);
   const [isRetranslating, setIsRetranslating] = useState(false);
@@ -278,6 +286,7 @@ export default function ClipInspectorPanel({
 
   const isNonSpeech = shouldSkipNonSpeechTts(selectedSegment);
   const nonSpeechLabel = isNonSpeech ? getNonSpeechLabel(originalChinese || selectedSegment.spokenAudioText) : '';
+  const retrySeconds = regenRetryAt ? Math.max(0, Math.ceil((regenRetryAt - cooldownNow) / 1000)) : 0;
   const isKhmerEmpty = !localKhmerText?.trim();
   const isGenerating = regeneratingId === (selectedSegment.id || selectedSegmentIndex) || regenStatus === 'generating' || selectedSegment.textStatus === 'generating';
   const isVoiceUpdated = !isGenerating && (regenStatus === 'voice_updated' || (selectedSegment.textStatus === 'voice_updated' && regenStatus !== 'error'));
@@ -719,7 +728,7 @@ export default function ClipInspectorPanel({
             {isGenerating && (
               <span style={{ fontSize: '11px', color: '#7DD3FC', background: 'rgba(56, 189, 248, 0.14)', border: '1px solid rgba(56, 189, 248, 0.35)', padding: '1px 7px', borderRadius: 'var(--radius-xs)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                 <Loader2 size={11} className="animate-spin" />
-                <span>កំពុងបង្កើត...</span>
+                <span>{regenRetryAt ? 'រង់ចាំ Edge TTS ' + retrySeconds + 's' : 'កំពុងបង្កើត...'}</span>
               </span>
             )}
             {isVoiceUpdated && (
@@ -915,6 +924,11 @@ export default function ClipInspectorPanel({
           </div>
         )}
 
+        {regenRetryAt && (
+          <div role="status" style={{ padding: '8px 10px', border: '1px solid rgba(245,158,11,.35)', color: '#FDE68A', borderRadius: 'var(--radius-xs)', fontSize: 12 }}>
+            អត្ថបទថ្មីបានរក្សាទុក។ Edge TTS កំណត់ Request — សាកបង្កើតសំឡេងម្ដងទៀតដោយស្វ័យប្រវត្តិក្រោយ {retrySeconds} វិនាទី។
+          </div>
+        )}
         {/* Audio Regen Error Banner */}
         {isError && !isKhmerEmpty && (
           <div style={{
@@ -933,7 +947,8 @@ export default function ClipInspectorPanel({
             </span>
             <button
               type="button"
-              onClick={() => onSingleRegen(selectedSegment.id || selectedSegmentIndex, selectedSegmentIndex, localKhmerText)}
+              onClick={() => { flushPendingCommit(); onSingleRegen(selectedSegment.id || selectedSegmentIndex, selectedSegmentIndex, localKhmerTextRef.current); }}
+              disabled={isGenerating || isNonSpeech || Boolean(regenRetryAt)}
               className="btn-danger"
               style={{ minHeight: 24, padding: '2px 8px', fontSize: '11px' }}
             >
@@ -947,7 +962,7 @@ export default function ClipInspectorPanel({
         {(selectedSegment.audioOutdated || isTextUpdated) && !isError && !isKhmerEmpty && (
           <button
             type="button"
-            onClick={() => onSingleRegen(selectedSegment.id || selectedSegmentIndex, selectedSegmentIndex, localKhmerText)}
+            onClick={() => { flushPendingCommit(); onSingleRegen(selectedSegment.id || selectedSegmentIndex, selectedSegmentIndex, localKhmerTextRef.current); }}
             disabled={isGenerating || isNonSpeech}
             className="btn-primary"
             style={{ width: '100%', minHeight: 34, fontSize: 'var(--text-sm)' }}
@@ -1395,7 +1410,7 @@ export default function ClipInspectorPanel({
             return (
               <button
                 type="button"
-                onClick={() => onSingleRegen(selectedSegment.id || selectedSegmentIndex, selectedSegmentIndex, localKhmerText)}
+                onClick={() => { flushPendingCommit(); onSingleRegen(selectedSegment.id || selectedSegmentIndex, selectedSegmentIndex, localKhmerTextRef.current); }}
                 disabled={isNonSpeech || isRegenerating}
                 className={selectedSegment.audioUrl ? 'btn-secondary' : 'btn-primary'}
                 style={{ minHeight: 34, fontSize: 'var(--text-sm)', justifyContent: 'center' }}
