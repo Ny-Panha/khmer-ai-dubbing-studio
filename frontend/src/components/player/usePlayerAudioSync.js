@@ -130,6 +130,7 @@ export function usePlayerAudioSync({
   const isPlayPendingRef = useRef(false);
   const playStartTimeRef = useRef(0);
   const lastBgmSeekMsRef = useRef(0);
+  const videoBufferingRef = useRef(false);
 
   // ConCaT-inspired Web Audio scheduling & bounded buffer LRU cache
   const webAudioSchedulerRef = useRef(null);
@@ -462,6 +463,7 @@ export function usePlayerAudioSync({
       if (!narrationAudioRef.current.paused) narrationAudioRef.current.pause();
       narrationAudioRef.current.playbackRate = 1.0;
     }
+    videoBufferingRef.current = false;
   }, [episodeId, seriesId, stopAllSegmentAudios]);
 
   // Component unmount: cancel all pending recovery timers, audio pool, Web Audio scheduler & probe AudioContext
@@ -878,11 +880,17 @@ export function usePlayerAudioSync({
 
     let animId;
     let lastSyncPerf = 0;
+    let lastDiagnosticsPerf = 0;
+    let lastFrameCount = null;
     const syncLoop = () => {
       const nowPerf = performance.now();
-      if (nowPerf - lastSyncPerf >= 14) {
+      if (nowPerf - lastSyncPerf >= 32) {
         lastSyncPerf = nowPerf;
         const v = videoRef?.current;
+        if (!v || v.paused || v.seeking || v.readyState < 3 || videoBufferingRef.current) {
+          animId = requestAnimationFrame(syncLoop);
+          return;
+        }
         const { videoClips: vc, hasSegmentAudios: curHsa, voiceSettings: vs, cleanBgAudioUrl: bgUrl, scriptData: sd } = segAudioConfigRef.current;
 
         if (curHsa) {
@@ -908,36 +916,29 @@ export function usePlayerAudioSync({
               // Auto-fallback to HTMLAudio pool when browser keeps AudioContext suspended during active playback
               syncSegmentAudiosAtTime(tlNow, { allowFallbackFromWebAudio: true });
             }
-            const diag = scheduler.getDiagnostics();
-            if (diag && Number.isFinite(diag.lastDriftMs)) {
-              setAudioDriftMs(diag.lastDriftMs);
+            if (nowPerf - lastDiagnosticsPerf >= 500) {
+              const diag = scheduler.getDiagnostics();
+              if (diag && Number.isFinite(diag.lastDriftMs)) setAudioDriftMs(diag.lastDriftMs);
             }
           } else {
             syncSegmentAudiosAtTime(tlNow);
           }
         }
 
-        // Measure real FPS and dropped frames for Diagnostics panel
-        const tsNow = performance.now();
-        const timestamps = fpsFrameTimestampsRef.current;
-        timestamps.push(tsNow);
-        while (timestamps.length > 0 && (tsNow - timestamps[0]) > 1000) {
-          timestamps.shift();
-        }
-        if (timestamps.length >= 4) {
-          const windowSec = (tsNow - timestamps[0]) / 1000;
-          if (windowSec > 0.25) {
-            const fps = Math.round((timestamps.length - 1) / windowSec);
-            setMeasuredFps(fps);
-          }
-        }
-        if (v && v.getVideoPlaybackQuality) {
+        // Read actual presented-frame counters at 2Hz; RAF frequency is not video FPS.
+        if (nowPerf - lastDiagnosticsPerf >= 500) {
           try {
-            const q = v.getVideoPlaybackQuality();
-            if (q && typeof q.droppedVideoFrames === 'number') {
+            const q = v.getVideoPlaybackQuality?.();
+            if (q && Number.isFinite(q.totalVideoFrames) && Number.isFinite(q.droppedVideoFrames)) {
+              const frameCount = q.totalVideoFrames - q.droppedVideoFrames;
+              if (lastFrameCount !== null && frameCount >= lastFrameCount && lastDiagnosticsPerf > 0) {
+                setMeasuredFps(Math.round((frameCount - lastFrameCount) * 1000 / (nowPerf - lastDiagnosticsPerf)));
+              }
+              lastFrameCount = frameCount;
               setDroppedVideoFrames(q.droppedVideoFrames);
             }
           } catch (_) {}
+          lastDiagnosticsPerf = nowPerf;
         }
 
         // Authoritative Demucs BGM / Custom Loop BGM sync (0.20s drift threshold + 500ms cooldown avoids re-seeking large streams on minor jitter)
@@ -1069,6 +1070,7 @@ export function usePlayerAudioSync({
     };
 
     const handleSync = () => {
+      if (v.paused || v.seeking || v.readyState < 3 || videoBufferingRef.current) return;
       // Clean Demucs BGM / Custom Loop BGM play resumption; authoritative seeking is delegated to syncLoop
       const { voiceSettings: vs, cleanBgAudioUrl: bgUrl, isAudioBaked: ab } = segAudioConfigRef.current;
       const bg = cleanBgAudioRef.current;
@@ -1126,8 +1128,9 @@ export function usePlayerAudioSync({
     };
 
     const handlePlay = () => {
-      // If video is currently seeking, defer audio synchronization to handleSeeked once video frames decode
-      if (v.seeking) {
+      // Defer speech until video has enough data to advance its clock.
+      if (v.seeking || v.readyState < 3 || videoBufferingRef.current) {
+        if (!v.paused) videoBufferingRef.current = true;
         return;
       }
 
@@ -1171,6 +1174,7 @@ export function usePlayerAudioSync({
     };
 
     const handlePause = () => {
+      if (v.paused) videoBufferingRef.current = false;
       isPlayPendingRef.current = false;
       stopAllSegmentAudios();
       const bg = cleanBgAudioRef.current;
@@ -1203,7 +1207,7 @@ export function usePlayerAudioSync({
       const bg = cleanBgAudioRef.current;
       const isLoopBgm = Boolean(vs?.enableCustomBgm && vs?.customBgmUrl);
       const hasExtBg = isLoopBgm || Boolean((vs?.enableDemucs || bgUrl) && bgUrl);
-      if (bg && !ab && hasExtBg && !v.paused) {
+      if (bg && !ab && hasExtBg && !v.paused && v.readyState >= 3 && !videoBufferingRef.current) {
         if (Number.isFinite(v.currentTime)) {
           bg.currentTime = (isLoopBgm && Number.isFinite(bg.duration) && bg.duration > 0)
             ? (v.currentTime % bg.duration)
@@ -1217,7 +1221,7 @@ export function usePlayerAudioSync({
         preloadSegmentsAroundTime(tlNow);
         const scheduler = webAudioSchedulerRef.current;
         const useWebAudio = effectiveUseWebAudioRef.current && scheduler?.isSupported();
-        if (!v.paused && !useWebAudio) {
+        if (!v.paused && v.readyState >= 3 && !videoBufferingRef.current && !useWebAudio) {
           syncSegmentAudiosAtTime(tlNow);
         }
       }
@@ -1269,8 +1273,22 @@ export function usePlayerAudioSync({
       }
     };
 
+    // Web Audio uses its own clock: when video runs out of data, stop scheduled
+    // voices and BGM once, then re-anchor to video time when playback resumes.
+    const handleWaiting = () => {
+      if (v.paused || videoBufferingRef.current) return;
+      videoBufferingRef.current = true;
+      handlePause();
+    };
+    const handlePlaying = () => {
+      if (!videoBufferingRef.current) return;
+      videoBufferingRef.current = false;
+      if (!v.paused && !v.seeking) handlePlay();
+    };
     // Single idempotent play listener (avoids play/playing race conditions)
     v.addEventListener('play', handlePlay);
+    v.addEventListener('waiting', handleWaiting);
+    v.addEventListener('playing', handlePlaying);
     v.addEventListener('timeupdate', handleSync);
     v.addEventListener('seeking', handleSeeking);
     v.addEventListener('seeked', handleSeeked);
@@ -1282,6 +1300,8 @@ export function usePlayerAudioSync({
     return () => {
       isPlayPendingRef.current = false;
       v.removeEventListener('play', handlePlay);
+      v.removeEventListener('waiting', handleWaiting);
+      v.removeEventListener('playing', handlePlaying);
       v.removeEventListener('timeupdate', handleSync);
       v.removeEventListener('seeking', handleSeeking);
       v.removeEventListener('seeked', handleSeeked);
