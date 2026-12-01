@@ -136,7 +136,8 @@ export default function ClipInspectorPanel({
       lastCommittedChineseRef.current = originalChinese;
       prevPropChineseTextRef.current = originalChinese;
 
-      setRetranslateData(retranslateCacheRef.current[currentSegKey] || null);
+      const cached = retranslateCacheRef.current[currentSegKey];
+      setRetranslateData(cached?.chinese === originalChinese.trim() ? cached : null);
       setRetranslateError(null);
     }
   }, [currentSegKey, flushPendingCommit]);
@@ -383,34 +384,34 @@ export default function ClipInspectorPanel({
     );
   };
 
+  // Neighboring Chinese is evidence; old Khmer translations are not.
+  const getChineseDialogueContext = () => {
+    const allSegs = scriptData?.segments || [];
+    const segIdx = allSegs.findIndex(s =>
+      (selectedSegment?.id != null && s.id === selectedSegment.id) ||
+      (selectedSegment?._uid != null && s._uid === selectedSegment._uid) ||
+      (selectedSegment?.sourceCueId != null && s.sourceCueId === selectedSegment.sourceCueId)
+    );
+    if (segIdx < 0) return '';
+    const source = s => String(s?.originalChineseText || s?.chineseText || s?.originalText || s?.original || '').trim();
+    return [
+      ...allSegs.slice(Math.max(0, segIdx - 2), segIdx).map(s => ({ position: 'before', chinese: source(s) })),
+      ...allSegs.slice(segIdx + 1, segIdx + 3).map(s => ({ position: 'after', chinese: source(s) })),
+    ].filter(s => s.chinese).map(s => JSON.stringify(s)).join('\n');
+  };
+
   // ✨ AI In-App Re-Translation handler (generates 3 options & auto-applies Option #2 "📝 ខ្លីចំអត្ថន័យ")
   const handleAiRetranslate = async () => {
     const textToTranslate = (localChineseText || originalChinese || '').trim();
     if (!textToTranslate || isRetranslating) return;
     setIsRetranslating(true);
     setRetranslateError(null);
+    setRetranslateData(null);
+    delete retranslateCacheRef.current[currentSegKey];
     try {
       // Context enrichment: previous translation + surrounding dialogue context + time slot duration
       const previousTranslation = (localKhmerText || selectedSegment?.khmerText || selectedSegment?.khmerTranslatedText || selectedSegment?.khmer || '').trim();
-      const allSegs = scriptData?.segments || [];
-      const segIdx = allSegs.findIndex(s => s.id === selectedSegment?.id || s._uid === selectedSegment?._uid);
-      let surroundingContext = '';
-      if (segIdx >= 0) {
-        const prevSeg = segIdx > 0 ? allSegs[segIdx - 1] : null;
-        const nextSeg = segIdx < allSegs.length - 1 ? allSegs[segIdx + 1] : null;
-        const parts = [];
-        if (prevSeg) {
-          const prevCn = prevSeg.originalChineseText || prevSeg.chineseText || prevSeg.originalText || prevSeg.original || '';
-          const prevKh = prevSeg.khmerTranslatedText || prevSeg.khmerText || prevSeg.text || '';
-          if (prevCn || prevKh) parts.push(`[មុន]: ${prevCn} ➜ ${prevKh}`);
-        }
-        if (nextSeg) {
-          const nextCn = nextSeg.originalChineseText || nextSeg.chineseText || nextSeg.originalText || nextSeg.original || '';
-          const nextKh = nextSeg.khmerTranslatedText || nextSeg.khmerText || nextSeg.text || '';
-          if (nextCn || nextKh) parts.push(`[បន្ទាប់]: ${nextCn} ➜ ${nextKh}`);
-        }
-        surroundingContext = parts.join(' | ');
-      }
+      const surroundingContext = getChineseDialogueContext();
 
       const rawStart = Number(selectedSegment?.startSec ?? selectedSegment?.startTime ?? 0);
       const rawEnd = Number(selectedSegment?.endSec ?? selectedSegment?.endTime ?? 0);
@@ -478,6 +479,7 @@ export default function ClipInspectorPanel({
           speaker: selectedSegment?.speaker,
           gender: selectedSegment?.gender || selectedSegment?.speakerGender,
           previousTranslation,
+          context: getChineseDialogueContext(),
           durationSec: segDurationSec,
         });
         if (res && Array.isArray(res.options) && res.options.length > 0) {
