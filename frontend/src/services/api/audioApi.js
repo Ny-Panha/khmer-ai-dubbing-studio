@@ -111,7 +111,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     ? (isObj ? options.speed : options)
     : (segment?.userCustomSpeed && segment?.speed !== undefined && segment?.speed !== null && segment?.speed !== '' ? segment.speed : undefined);
   const userCustomSpeed = isObj && options.userCustomSpeed !== undefined ? Boolean(options.userCustomSpeed) : undefined;
-  const voiceId = isObj ? (options.voiceId || 'km-KH-PisethNeural') : 'km-KH-PisethNeural';
+  const voiceId = (isObj && options.voiceId) || segment?.voiceOverride || segment?.khmerVoiceId || segment?.voiceId || segment?.voice || 'km-KH-PisethNeural';
   const projectName = isObj ? (options.projectName || segment.projectName) : segment.projectName;
   const videoId = isObj ? (options.videoId || segment.videoId) : segment.videoId;
   const seriesId = isObj ? (options.seriesId || segment.seriesId) : segment.seriesId;
@@ -128,6 +128,11 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
   const sharedAudioFiles = isObj && Array.isArray(options.sharedAudioFiles) ? options.sharedAudioFiles : undefined;
   const speakerUpdate = isObj && options.speakerUpdate && typeof options.speakerUpdate === 'object' ? options.speakerUpdate : undefined;
 
+  // Re-generating text, speed or delivery must not silently become a manual
+  // character-voice override. Explicit switches still request forceVoice.
+  const forceVoice = Boolean((isObj && options.forceVoice === true) || speakerUpdate ||
+    segment?.voiceOverride || segment?.userOverridden || segment?.manualCharacterOverridden ||
+    segment?.voiceAssignmentSource === 'manual');
   const payload = JSON.stringify({
     segment: {
       ...segment,
@@ -149,7 +154,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     ...(sharedAudioFiles ? { sharedAudioFiles } : {}),
     ...(speakerUpdate ? { speakerUpdate } : {}),
     voiceId,
-    forceVoice: true,
+    forceVoice,
     deliveryType,
     audioEffect,
     deliveryOverride,
