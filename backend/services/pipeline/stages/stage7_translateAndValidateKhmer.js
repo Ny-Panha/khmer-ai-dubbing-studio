@@ -92,7 +92,7 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
       isPureDescriptiveSoundLabel(khmerText)
     );
     const hasAnyKhmerLetter = /[\u1780-\u17B3]/.test(khmerText);
-    const qualityCheck = validateKhmerTranslationQuality(khmerText, origChinese);
+    const qualityCheck = validateKhmerTranslationQuality(khmerText, origChinese, seg);
     if (isPlaceholderKhmer || isPunctuationOnlyKhmer || (hasChineseLeak && !hasAnyKhmerLetter)) {
       khmerText = '';
     }
