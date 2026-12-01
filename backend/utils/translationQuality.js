@@ -22,7 +22,7 @@ const EXPLICIT_FILLER_KHMERS = Object.freeze([
 const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS & NATURAL DUBBING RULES:
 - Understand the original audio emotion, speaker tone, character relationship, and surrounding dialogue before translating.
 - Choose EXACTLY ONE final, natural, concise Khmer line per sourceCueId (balancing natural spoken dialogue, lip-sync pacing, and emotional delivery — never output multiple alternatives).
-- Translate spoken dialogue, meaningful interjections and hesitation into natural Khmer. For standalone non-speech coughs, sneezes, breathing and pure laughter, return the corresponding Khmer sound label (not a phonetic imitation); these cues must not be synthesized. For mixed dialogue and sound effects, translate only the spoken words.
+- Translate spoken dialogue, meaningful interjections and hesitation into natural Khmer. For a cue containing only sounds (including 嗯咳咳, 呃咳咳, cough with sniffing, sneezing, breathing, crying, yawning, groaning, or explicit environmental sound labels), use the local non-speech category, never phonetic imitation or spoken narration. Do not remove genuine replies such as 嗯, 哦, 啊, 哼, 喂, or 嗯好. For mixed cues like 咳咳，我没事, omit the cough and translate the actual dialogue; preserve negation and every spoken fact. For standalone non-speech coughs, sneezes, breathing and pure laughter, return the corresponding Khmer sound label (not a phonetic imitation); these cues must not be synthesized. For mixed dialogue and sound effects, translate only the spoken words.
 - Preserve meaningful spoken repetitions, hesitation, and emotional intensity. Do not imitate standalone non-speech effects.
 - Use descriptive sound labels only for standalone non-speech cues, never for actual spoken dialogue.
 - Context-aware examples (adapt tone & intensity to scene):
@@ -56,13 +56,50 @@ const DESCRIPTIVE_SOUND_LABELS = new Set([
   'ថ្ងូរ',
 ]);
 
+// Match whole sound-only cues, not substrings of real dialogue.
+// Keep the backend/frontend rules in sync (parity covered by regression tests).
+const NON_SPEECH_RULES = [
+  ['សំឡេងក្អក', /^(?:[嗯呃唔啊哦哎欸诶]*(?:咳+|咳嗽(?:声|聲)?|清嗓(?:子)?(?:声|聲)?|干咳|乾咳|轻咳|輕咳|咳嗽声|咳嗽聲)[嗯呃唔]*(?:咳+)?|cough(?:ing)?|ahem|សំឡេងក្អក)$/iu],
+  ['សំឡេងកណ្ដាស់', /^(?:[嗯呃]*(?:打)?[喷噴]嚏(?:声|聲)?|阿嚏+|啊嚏+|sneeze|sneezing|សំឡេងកណ្ដាស់)$/iu],
+  ['សំឡេងដកដង្ហើម', /^(?:喘息(?:声|聲)?|喘气声|喘氣聲|呼吸声|呼吸聲|倒吸一口凉气|倒吸一口涼氣|breathing|សំឡេងដកដង្ហើម)$/iu],
+  ['សំឡេងសើច', /^(?:哈{2,}|呵{3,}|嘿嘿嘿+|笑声|笑聲|大笑声|大笑聲|轻笑声|輕笑聲|laughter|(?:ha){2,}|សំឡេងសើច)$/iu],
+  ['សំឡេងយំ', /^(?:哭声|哭聲|抽泣(?:声|聲)?|啜泣(?:声|聲)?|呜咽(?:声|聲)?|嗚咽(?:声|聲)?|[呜嗚]{2,}|crying|sobbing|សំឡេងយំ)$/iu],
+  ['សំឡេងដកដង្ហើមធំ', /^(?:叹气声|嘆氣聲|叹息声|嘆息聲|sighing|សំឡេងដកដង្ហើមធំ)$/iu],
+  ['សំឡេងស្រូបសំបោរ', /^(?:吸鼻涕(?:声|聲)?|吸鼻子(?:声|聲)?|抽鼻子(?:声|聲)?|擤鼻涕(?:声|聲)?|sniffing|សំឡេងស្រូបសំបោរ)$/iu],
+  ['សំឡេងស្ងាប', /^(?:打哈欠(?:声|聲)?|打呵欠(?:声|聲)?|哈欠声|哈欠聲|yawning|សំឡេងស្ងាប)$/iu],
+  ['សំឡេងថ្ងូរ', /^(?:呻吟声|呻吟聲|groaning|សំឡេងថ្ងូរ)$/iu],
+  ['សំឡេងបរិយាកាស', /^(?:敲门声|敲門聲|门铃声|門鈴聲|电话铃声|電話鈴聲|脚步声|腳步聲|掌声|掌聲|鼓掌声|鼓掌聲|犬吠声|犬吠聲|狗叫声|狗叫聲|雷声|雷聲|雨声|雨聲|风声|風聲|爆炸声|爆炸聲|枪声|槍聲|玻璃碎裂声|玻璃碎裂聲|背景音乐|背景音樂|音效|សំឡេងបរិយាកាស)$/iu],
+];
+const BRACKETED_SOUND_RULES = [
+  ['សំឡេងដកដង្ហើមធំ', /^(?:叹气|嘆氣|叹息|嘆息)$/u],
+  ['សំឡេងដកដង្ហើម', /^(?:喘气|喘氣|深呼吸|呼吸|喘息)$/u],
+  ['សំឡេងសើច', /^(?:笑|大笑|轻笑|輕笑|冷笑|苦笑)$/u],
+  ['សំឡេងយំ', /^(?:哭|哭泣|哭笑|大哭)$/u],
+  ['សំឡេងថ្ងូរ', /^(?:呻吟|痛苦呻吟)$/u],
+  ['សំឡេងបរិយាកាស', /^(?:敲门|敲門|门铃|門鈴|电话铃响|電話鈴響|鼓掌|狗叫|雷鸣|雷鳴|音乐|音樂|玻璃碎裂|沉默|安静|安靜)$/u],
+];
+
 function getNonSpeechLabel(source = '') {
-  const raw = String(source || '').normalize('NFC').trim();
-  const s = raw.replace(/[\s，。！？、,.!?…~～\-—【】()[\]（）]+/gu, '');
-  if (/^(?:咳[咳嗽]*|咳嗽声|咳嗽聲|cough(?:ing)?|ahem|សំឡេងក្អក)$/iu.test(s)) return 'សំឡេងក្អក';
-  if (/^(?:打喷嚏声|打噴嚏聲|喷嚏声|噴嚏聲|阿嚏|啊嚏|sneeze|sneezing|សំឡេងកណ្ដាស់)$/iu.test(s)) return 'សំឡេងកណ្ដាស់';
-  if (/^(?:喘息声|喘息聲|呼吸声|呼吸聲|breathing|សំឡេងដកដង្ហើម)$/iu.test(s)) return 'សំឡេងដកដង្ហើម';
-  if (/^(?:哈{2,}|呵{3,}|笑声|笑聲|laughter|(?:ha){2,}|សំឡេងសើច)$/iu.test(s)) return 'សំឡេងសើច';
+  const raw = String(source || '').normalize('NFKC').trim();
+  if (!raw) return '';
+  const bracketed = /^(?:\[.*\]|\(.*\)|【.*】)$/su.test(raw);
+  const inner = raw.replace(/[\[\]【】()]/gu, '');
+  const compact = value => value.replace(/[\s，。！？、,.!?…~～\-—：:；;]+/gu, '');
+  const classify = value => {
+    const s = compact(value);
+    if (!s) return '';
+    return NON_SPEECH_RULES.find(([, re]) => re.test(s))?.[0] ||
+      (bracketed ? BRACKETED_SOUND_RULES.find(([, re]) => re.test(s))?.[0] : '') || '';
+  };
+  // The entire cue must be recognized as a sound. Never skip just because
+  // a sentence contains a sound word, e.g. 你怎么咳嗽了 or 咳咳我没事.
+  const direct = classify(inner);
+  if (direct) return direct;
+  const parts = inner.split(/[\s，。！？、,.!?…~～\-—：:；;]+/u).filter(Boolean);
+  if (parts.length > 1) {
+    const labels = parts.map(classify);
+    if (labels.every(Boolean)) return labels[0];
+  }
   return '';
 }
 
@@ -483,7 +520,7 @@ function scanSeriesBrokenSegments(episodes = [], { checkAudioFileFn = null } = {
 // Shared policy for every Chinese-to-Khmer dubbing translation path.
 // Bump the revision when translation semantics change. Targeted known-error guards
 // revalidate V5 cache entries on read without invalidating unrelated valid cues.
-const KHMER_TRANSLATION_POLICY_VERSION = 'v11_natural_acknowledgments';
+const KHMER_TRANSLATION_POLICY_VERSION = 'v12_sound_only';
 const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY & COMPACT SPOKEN KHMER (mandatory; single-pass internal tightening):
 - បកប្រែអត្ថន័យដើមឱ្យពេញលេញ មុនគិតពីប្រវែងសំឡេង។ រក្សាអ្នកធ្វើសកម្មភាព អ្នកទទួលសកម្មភាព សកម្មភាព កម្មវត្ថុ ពេលវេលា ទីកន្លែង ទំនាក់ទំនង ការបដិសេធ លក្ខខណ្ឌ កម្រិត បរិមាណ និងបំណងនៃប្រយោគ។
 - Preserve every meaningful proposition, participant, action, object, time, place, relationship, negation, condition, degree, quantity, name, title, emotional sound and question/request/command intent expressed in this source cue. Use neighboring cues only to resolve context, not to add or borrow content.
