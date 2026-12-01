@@ -115,3 +115,42 @@ test('preferred provider honors Retry-After and never cascades on rate limit', a
   await assert.rejects(make('text','voice','/tmp/target.mp3','+0%','+0Hz'),{code:'TTS_RATE_LIMIT'});
   assert.equal(calls,2);
 });
+
+
+test('edited clip retries confirmed 429 once and succeeds without a second click', async () => {
+  const src=read('frontend/src/hooks/useAudioDubbing.js');
+  const retry=vm.runInNewContext(extract(src,'export async function retryEditedClipTts(', 'const isCustomClipSpeed').replace('export async function','async function')+'\nretryEditedClipTts;');
+  let now=0, calls=0, deadlines=[];
+  const result=await retry(async()=>{
+    calls++;
+    if(calls===1) throw Object.assign(Error('rate limit'),{status:429,data:{code:'TTS_RATE_LIMIT',retryAfterSec:2}});
+    return {audioUrl:'/new.mp3'};
+  },{isCurrent:()=>true, onCooldown:v=>deadlines.push(v), now:()=>now,sleep:async ms=>{now+=ms;}});
+  assert.equal(result.audioUrl,'/new.mp3');
+  assert.equal(calls,2);
+  assert.equal(now,2250);
+  assert.equal(deadlines[0],2250);
+  assert.equal(deadlines.at(-1),null);
+});
+test('edited clip cancels stale queued work and never retries ambiguous timeout', async () => {
+  const retry=vm.runInNewContext(extract(read('frontend/src/hooks/useAudioDubbing.js'),'export async function retryEditedClipTts(', 'const isCustomClipSpeed').replace('export async function','async function')+'\nretryEditedClipTts;');
+  let now=0,calls=0,current=true;
+  const rate=()=>{calls++;throw Object.assign(Error('rate limit'),{code:'TTS_RATE_LIMIT',retryAfterSec:60});};
+  const result=await retry(rate,{isCurrent:()=>current,now:()=>now,sleep:async ms=>{now+=ms;current=false;}});
+  assert.equal(result,null);
+  assert.equal(calls,1);
+  calls=0;
+  await assert.rejects(retry(()=>{calls++;throw Object.assign(Error('timeout'),{code:'TTS_TIMEOUT'});},{isCurrent:()=>true}),{code:'TTS_TIMEOUT'});
+  assert.equal(calls,1);
+});
+test('edited clip stops after the second confirmed rejection or long cooldown', async () => {
+  const retry=vm.runInNewContext(extract(read('frontend/src/hooks/useAudioDubbing.js'),'export async function retryEditedClipTts(', 'const isCustomClipSpeed').replace('export async function','async function')+'\nretryEditedClipTts;');
+  let now=0,calls=0;
+  const rate=seconds=>()=>{calls++;throw Object.assign(Error('rate limit'),{code:'TTS_RATE_LIMIT',retryAfterSec:seconds});};
+  const options={isCurrent:()=>true,now:()=>now,sleep:async ms=>{now+=ms;}};
+  await assert.rejects(retry(rate(1),options),{code:'TTS_RATE_LIMIT'});
+  assert.equal(calls,2);
+  calls=0;
+  await assert.rejects(retry(rate(180),options),{code:'TTS_RATE_LIMIT'});
+  assert.equal(calls,1);
+});
