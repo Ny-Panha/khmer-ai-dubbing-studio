@@ -913,6 +913,14 @@ function syncSegmentsWithSpeakerRegistry(segments = [], customSpeakerVoiceMap = 
     const isRegManual = Boolean(reg.userOverridden) || reg.voiceAssignmentSource === "manual";
     const isManualOverride = isSegManual || isRegManual;
 
+    // A verified identity-level decision or explicit conflict must survive
+    // downstream registry enrichment. Only a real manual character assignment
+    // for that exact character may supersede it.
+    if (!isSegManual && (seg.characterVoiceLocked || seg.characterVoiceConflict) &&
+        !(isRegManual && reg.manualCharacterOverridden && reg.characterId === seg.characterId)) {
+      return { ...seg };
+    }
+
     // Selection priority:
     // 1. Explicit manual segment voice override
     // 2. Explicit manual character voice assignment
