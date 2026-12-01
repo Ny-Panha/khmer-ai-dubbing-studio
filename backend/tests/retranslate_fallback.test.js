@@ -79,7 +79,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
           return {
             text: JSON.stringify({
               chinese: '你好',
-              options: [{ style: 'classical', label: '🎭 សម្ដីកុនបុរាណ', text: 'សួស្តី!' }],
+              options: ['classical','compact','dramatic'].map(style => ({ style, label: style, text: 'សួស្តី!' })),
               note: '',
             }),
           };
@@ -318,7 +318,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     const { checkEpisodeHasCompactReady } = require('node:vm').runInNewContext(helper.replace('export function', 'function') + '; ({ checkEpisodeHasCompactReady });', {
       getStoredEpisodeSegments: ep => ep.segments || ep.scriptData?.segments || [],
     });
-    const reviewed = { originalChineseText: '你好', khmer: 'សួស្តី!', compactReviewVersion: 'v8', compactReviewedSource: '你好', compactReviewedText: 'សួស្តី!' };
+    const reviewed = { originalChineseText: '你好', khmer: 'សួស្តី!', compactReviewVersion: 'v10_context_fidelity', compactReviewedSource: '你好', compactReviewedText: 'សួស្តី!' };
     const ep = { scriptData: { segments: [reviewed, { userAdded: true, khmer: 'ម៉ាក់' }] } };
     assert.equal(checkEpisodeHasCompactReady(ep), true);
     assert.equal(checkEpisodeHasCompactReady({ scriptData: { autoCompacted: true } }), false);
@@ -607,6 +607,45 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
       const aiClient = { models: { generateContent: async () => ({ text: JSON.stringify(response) }) } };
       await assert.rejects(() => retranslateBatchDialogues(cues, null, { aiClient, smartReview: true, fallbackModels: ['gemini-3.5-flash'], timeoutMs: 2000 }), /Smart compact/);
     }
+  });
+
+  await t.test('V10 rejects title inflation, Latin leaks and lost source meaning', () => {
+    const { validateKhmerTranslationQuality: check } = require('../utils/translationQuality');
+    const cases = [
+      ['阿姨对我挺好的', 'លោកជំទាវល្អចំពោះខ្ញុំណាស់។', 'អ្នកមីងល្អចំពោះខ្ញុំណាស់។'],
+      ['我上辈子肯定欠她的', 'ខ្ញុំធ្លាប់ស្គាល់នាង។', 'ជាតិមុនខ្ញុំច្បាស់ជាជំពាក់នាងហើយ។'],
+      ['那就好有事别拿我撒气', 'ល្អហើយ Koman ដាក់ខ្ញុំ។', 'អ៊ីចឹងល្អហើយ មានរឿងអីកុំមកជះកំហឹងដាក់ខ្ញុំ។'],
+      ['雪姨在楼下等你', 'មីងស្វេកំពុងចាំនៅទីនេះ។', 'មីងស្វេកំពុងចាំអ្នកនៅជាន់ក្រោម។'],
+    ];
+    for (const [source, bad, good] of cases) {
+      assert.equal(check(bad, source).valid, false, bad);
+      assert.equal(check(good, source).valid, true, good);
+    }
+    assert.equal(check('មានរឿង Koman។', '有事').code, 'FOREIGN_LATIN_LEAK');
+    assert.equal(check('លោកជំទាវមកដល់ហើយ។', '夫人到了').valid, true);
+  });
+  await t.test('V10 manual translation retries only invalid styles and preserves good compact text', async () => {
+    let calls = 0;
+    const source = '阿姨对我挺好的';
+    const aiClient = { models: { generateContent: async ({ contents }) => {
+      calls++;
+      if (calls === 1) return { text: JSON.stringify({ chinese: source, options: [
+        { style: 'classical', text: 'លោកជំទាវល្អចំពោះខ្ញុំ។' },
+        { style: 'compact', text: 'អ្នកមីងល្អចំពោះខ្ញុំណាស់។' },
+        { style: 'dramatic', text: 'អ្នកមីង Koman ល្អចំពោះខ្ញុំ។' },
+      ] }) };
+      assert.match(contents[0], /KINSHIP_TITLE_MISMATCH/);
+      assert.match(contents[0], /FOREIGN_LATIN_LEAK/);
+      return { text: JSON.stringify({ chinese: source, options: [
+        { style: 'classical', text: 'អ្នកមីងល្អចំពោះខ្ញុំណាស់។' },
+        { style: 'compact', text: 'កុំប្ដូរឃ្លាល្អ។' },
+        { style: 'dramatic', text: 'អ្នកមីងពិតជាល្អចំពោះខ្ញុំមែន។' },
+      ] }) };
+    } } };
+    const result = await retranslateSingleDialogue(source, null, { aiClient, fallbackModels: ['gemini-3.5-flash-lite', 'gemini-3.5-flash'], timeoutMs: 2000 });
+    assert.equal(calls, 2);
+    assert.deepEqual(result.options.map(o => o.style), ['classical', 'compact', 'dramatic']);
+    assert.equal(result.options[1].text, 'អ្នកមីងល្អចំពោះខ្ញុំណាស់។');
   });
 
 });
