@@ -3,6 +3,7 @@ import {
   Sparkles, BookOpen, Loader2, AlertCircle, ArrowRight, CheckCircle2, Mic, Volume2, Film, RefreshCw, ChevronDown, Settings2, FileText, Check, Terminal, Zap, Layers, MessageSquare, Crown, Briefcase, UserCheck, Building2, Smile, X
 } from 'lucide-react';
 import { importSubtitlesApi, retranslateAllSegmentsApi } from '../../services/api';
+import { shouldSkipNonSpeechTts } from '../../utils/translationQuality';
 import { DubbingStepButton } from '../../features/dubbing-runner';
 import {
   GENRE_OPTIONS,
@@ -185,9 +186,9 @@ export default function DubbingModeTab({
     }
   };
   const hasExistingScript = Boolean(scriptData?.segments && scriptData.segments.length > 0);
-  const hasExistingAudio = Boolean(scriptData?.segments?.some(s => s.audioUrl || s.audioPath || s.audioFile));
+  const hasExistingAudio = Boolean(scriptData?.segments?.some(s => !shouldSkipNonSpeechTts(s) && (s.audioUrl || s.audioPath || s.audioFile)));
   const validTextSegments = (scriptData?.segments || []).filter((s) =>
-    Boolean((s.khmer || s.khmerText || s.khmerTranslatedText || s.text || '').trim())
+    !shouldSkipNonSpeechTts(s) && Boolean((s.khmer || s.khmerText || s.khmerTranslatedText || s.text || '').trim())
   );
   const pendingOrOutdatedCount = validTextSegments.filter((s) =>
     Boolean(s.audioOutdated) ||
