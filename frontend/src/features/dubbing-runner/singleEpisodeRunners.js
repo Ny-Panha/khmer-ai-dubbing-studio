@@ -18,6 +18,7 @@ import {
   checkEpisodeHasDemucsReady,
   getEpisodeBrokenSummary,
 } from '../../components/dashboard/geminiRouteHelpers';
+import { shouldSkipNonSpeechTts } from '../../utils/translationQuality';
 import {
   STEP_STATUS,
   normalizeDubbingOptions,
@@ -326,6 +327,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   }
 
   const hasUnresolvedSpokenSegments = segments.some((s) => {
+    if (shouldSkipNonSpeechTts(s)) return false;
     const isSpoken = s && (s.isSpoken !== false) && Boolean(s.khmer || s.khmerText || s.khmerTranslatedText || s.text);
     if (!isSpoken) return false;
     const statusLower = String(s.ttsStatus || s.status || '').toLowerCase();
@@ -339,7 +341,8 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   });
 
   const hasAudio = checkEpisodeHasAudioReady(ep, null, null);
-  if (hasAudio && !ep.audioOutdated && !hasUnresolvedSpokenSegments && !norm.force) {
+  const needsNonSpeechCleanup = segments.some(s => shouldSkipNonSpeechTts(s) && (s.ttsStatus !== 'skipped_non_speech' || s.audioUrl || s.audioPath || s.audioFile));
+  if (hasAudio && !ep.audioOutdated && !hasUnresolvedSpokenSegments && !needsNonSpeechCleanup && !norm.force) {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_audio' });
   }
 
