@@ -54,7 +54,7 @@ test('interactive Python path uses the shared gate and leaves batch transport in
   const start=src.indexOf('async function synthesizeWithEdgeNeural(');
   const end=src.indexOf('\n/**',start);
   let python=0,node=0,queued=0;
-  const run=new Function('cleanTextForTts','fs','path','edgeQueue','synthesizeEditedTextWithPython','synthesizeInteractivePreferred','let edgeRateLimitStreak=0;\n'+src.slice(start,end)+'\nreturn synthesizeWithEdgeNeural;')(
+  const run=new Function('cleanTextForTts','fs','path','edgeQueue','synthesizeEditedTextWithPython','synthesizeInteractivePreferred','let edgeRateLimitStreak=0, edgeTtsRateLimitCooldownUntil=0;\n'+src.slice(start,end)+'\nreturn synthesizeWithEdgeNeural;')(
     s=>s,{mkdirSync:()=>{}},path,{run:async fn=>{queued++;return fn();}},
     async()=>{python++;return 'python';},async()=>{node++;return 'node';});
   assert.equal(await run('test','voice','/tmp/out.mp3','+0%','+0Hz',{interactive:true}),'python');
@@ -67,7 +67,7 @@ test('Python synthesized file is validated before publication and scratch is alw
   const start=src.indexOf('async function synthesizeEditedTextWithPython(');
   const end=src.indexOf('async function synthesizeWithEdgeNeural(',start);
   let calls=[],fail=false;
-  const run=new Function('createTtsTempWorkspace','runPythonEdgeTts','validateTtsAudioFile','atomicCommitFile','normalizeEdgeError','console','let interactiveEdgeActive=false;\n'+src.slice(start,end)+'\nreturn synthesizeEditedTextWithPython;')(
+  const run=new Function('createTtsTempWorkspace','runPythonEdgeTts','validateTtsAudioFile','atomicCommitFile','normalizeEdgeError','console','let edgeTtsRateLimitCooldownUntil=0;\n'+src.slice(start,end)+'\nreturn synthesizeEditedTextWithPython;')(
     ()=>({tempPath:'/tmp/private.mp3',cleanup:()=>calls.push('cleanup')}),
     async()=>{calls.push('python');if(fail)throw Error('429');},
     async()=>calls.push('validate'),()=>calls.push('publish'),e=>e,{log:()=>{}});
