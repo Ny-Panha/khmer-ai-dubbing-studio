@@ -410,6 +410,26 @@ function normalizePhoneticsForTts(text = "") {
 
   let result = text;
 
+  // TTS-only pronunciation repair for final question particle "ឬ".
+  // Do not change the stored subtitle, internal alternatives, or non-question text.
+  // Prefer a natural confirmation ending for known phrases; use a phonetic
+  // spelling for other final particles so the original question intent survives.
+  const finalQuestion = result.match(/^(.*?)[ \t]*ឬ([ \t]*[?？]+[ \t]*[»”"']?[ \t]*)$/su);
+  if (finalQuestion) {
+    const stem = finalQuestion[1].trimEnd();
+    const punctuation = finalQuestion[2];
+    if (stem && !stem.includes('ឬ') && /[\u1780-\u17B3]/u.test(stem)) {
+      if (stem.endsWith('មែន')) {
+        result = stem + 'ទេ' + punctuation;
+      } else if (/(?:ពិត|អ៊ីចឹង|អញ្ចឹង)$/u.test(stem) ||
+        (/(?:មិន|អត់|ពុំ)[^។!?？\n]*ទេ$/u.test(stem))) {
+        result = stem + 'មែនទេ' + punctuation;
+      } else {
+        result = stem + 'រឺ' + punctuation;
+      }
+    }
+  }
+
   // 1. Specific Rank / Grade / Level patterns: កម្រិត A, ថ្នាក់ A, លំដាប់ A, Rank A, Level A, Class A
   result = result.replace(
     /(កម្រិត|កំរិត|ថ្នាក់|លំដាប់|ចំណាត់ថ្នាក់|Rank|rank|Level|level|Class|class)\s*A(?=[\s\u1780-\u17FF.,!?+«»"“”'()]|$)/g,
