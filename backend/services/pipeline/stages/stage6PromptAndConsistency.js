@@ -8,6 +8,7 @@ const { DUBBING_CASCADE_MODELS } = require('../../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
   KHMER_TRANSLATION_POLICY_VERSION,
+  shouldSkipNonSpeechTts,
   isSuspiciouslyShortKhmerTranslation,
   validateKhmerTranslationQuality,
   stripPunctuationForSpeech,
@@ -243,6 +244,8 @@ function detectDuplicateTranslations(segments = []) {
   for (let i = 1; i < segments.length; i++) {
     const prev = segments[i - 1];
     const curr = segments[i];
+
+    if (shouldSkipNonSpeechTts(prev) || shouldSkipNonSpeechTts(curr)) continue;
 
     const prevKhmer = String(prev.khmerTranslatedText || prev.khmerText || prev.khmer || '').trim();
     const currKhmer = String(curr.khmerTranslatedText || curr.khmerText || curr.khmer || '').trim();
