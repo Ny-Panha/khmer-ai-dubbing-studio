@@ -24,6 +24,7 @@ const {
   isPlaceholderSpeakerName,
   isPositionalSpeakerId,
   buildCharacterId,
+  reconcileCharacterVoices,
 } = require('../../models/speakerRegistry');
 const { enrichCuesWithAcousticPitch } = require('./stages/stage4_analyzeDialogueAudio');
 const {
@@ -752,6 +753,33 @@ function findSuspectCuesForFocusedRecheck(preliminary = [], mmResults = new Map(
     }
   }
 
+  // Named character gender contradictions across non-adjacent scenes:
+  // re-listen to minority assignments rather than blindly trusting the last cue.
+  const identityGroups = new Map();
+  for (let i = 0; i < preliminary.length; i++) {
+    const item = preliminary[i];
+    const mm = mmResults.get(item.cue.sourceCueId);
+    if (!item.needsMm || !mm || mm.hasVerifiedName !== true || mm.isAmbiguous ||
+        !['MALE','FEMALE'].includes(mm.speakerGender)) continue;
+    const name = mm.speakerName;
+    if (!name || isPlaceholderSpeakerName(name) || isGenericSpeakerName(name) || isEpisodicRoleSpeakerName(name)) continue;
+    const key = normalizeCharacterAliasKey(name);
+    if (!identityGroups.has(key)) identityGroups.set(key, []);
+    identityGroups.get(key).push({ i, mm });
+  }
+  for (const group of identityGroups.values()) {
+    const male = group.filter(x => x.mm.speakerGender === 'MALE');
+    const female = group.filter(x => x.mm.speakerGender === 'FEMALE');
+    if (!male.length || !female.length) continue;
+    const majority = male.length > female.length ? male : female;
+    const minority = male.length > female.length ? female : male;
+    const suspects = majority.length >= 2 && majority.length / group.length >= .75 ? minority : group;
+    for (const { i } of suspects) {
+      flaggedIndices.add(i);
+      if (!reasonsByCueId.has(preliminary[i].cue.sourceCueId)) reasonsByCueId.set(preliminary[i].cue.sourceCueId, 'character_voice_conflict');
+    }
+  }
+
   // 2b. Multi-cue consecutive female-band acoustic conflict (2+ adjacent cues with clean female voice where Pass 1 said MALE)
   for (let i = 0; i < preliminary.length - 1; i++) {
     const a = preliminary[i];
@@ -829,7 +857,7 @@ function buildCueGroupsForVerification(indexedItems = [], maxBatchSize = 18, max
  * Step 1 Multimodal Speaker Identification & Verification.
  * Preserves strict 1:1 cue mapping (never adds, removes, or merges cues).
  */
-const SPEAKER_ID_CACHE_VERSION = 'v2_active_speaker';
+const SPEAKER_ID_CACHE_VERSION = 'v3_character_voice';
 const SPEAKER_ID_BATCH_CONCURRENCY = 5;
 const SPEAKER_ID_CACHED_FIELDS = Object.freeze([
   'speaker',
@@ -873,6 +901,8 @@ const SPEAKER_ID_CACHED_FIELDS = Object.freeze([
   'voicedRatio',
   'internalSpeakerTurns',
   'hasMultipleSpeakers',
+  'characterVoiceLocked',
+  'characterVoiceConflict',
 ]);
 
 function getSpeakerIdCachePath({ sourceMediaFingerprint, videoPath, startOffsetSec = 0, durationSec = 0, mode = 'dialogue', narratorGender = 'male', cues = [] }) {
@@ -1530,7 +1560,7 @@ async function identifySpeakersForCues({
     let gtBenchmarkCorrect = 0;
     let gtAcousticCorrect = 0;
 
-    const finalCues = preliminary.map(({ idx, cue, visual, localMatch }) => {
+    let finalCues = preliminary.map(({ idx, cue, visual, localMatch }) => {
       const mm = mmResults.get(cue.sourceCueId) || null;
       const isManual = Boolean(cue.userOverridden || cue.manualCharacterOverridden || cue.voiceAssignmentSource === 'manual' || cue.voiceOverride);
 
@@ -1966,7 +1996,14 @@ async function identifySpeakersForCues({
       };
     });
 
-    const finalCastRegistry = Array.from(outCastMap.values());
+    const reconciled = reconcileCharacterVoices(finalCues, seriesSpeakerMap);
+    finalCues = reconciled.segments;
+    resolvedCount = finalCues.filter(s => s.speakerVerified === true && !s.speakerReviewNeeded).length;
+    reviewNeededCount = finalCues.filter(s => s.speakerReviewNeeded === true).length;
+    const finalCastRegistry = Array.from(outCastMap.values()).filter(entry =>
+      finalCues.some(s => s.characterId === entry.characterId && s.speakerVerified === true && !s.speakerReviewNeeded &&
+        normalizeGenderToken(s.voiceGender) === normalizeGenderToken(entry.gender || entry.voiceGender || entry.speakerGender))
+    );
     if (speakerCachePath && finalCues.length > 0) {
       saveSpeakerIdCache(speakerCachePath, finalCues, finalCastRegistry);
     }
@@ -2064,6 +2101,8 @@ function buildVerifiedSeriesSpeakerMapPatch(segments = [], speakerRegistry = {},
 
     const existing = nextMap[spkId] || (!isGeneric ? nextMap[cleanName] : null) || {};
     if (existing.userOverridden && !isManual) return;
+    // A conflicting automatic observation cannot overwrite a verified series voice.
+    if (!isManual && existing.characterId === charId && existing.voiceId && existing.voiceId !== voiceId && existing.hasVerifiedName === true) return;
 
     const record = {
       id: spkId,
@@ -2243,7 +2282,8 @@ async function rescanEpisodeOrSeriesCharacters({
       const discoveredVoice = String(freshCue.khmerVoiceId || freshCue.voiceId || oldVoice || getDefaultVoiceForGender(freshCue.speakerGender)).trim();
       // An unresolved re-scan must not replace existing audio with a guessed fallback voice.
       const nextVoice = origSeg.voiceOverride ? String(origSeg.voiceOverride).trim() : (freshCue.speakerReviewNeeded && oldVoice ? oldVoice : discoveredVoice);
-      const voiceChanged = Boolean(oldVoice && nextVoice && oldVoice !== nextVoice);
+      const actualOldVoice = origSeg.actualVoiceId || origSeg.rawVoiceId || oldVoice;
+      const voiceChanged = Boolean(!freshCue.speakerReviewNeeded && nextVoice && ((oldVoice && oldVoice !== nextVoice) || (actualOldVoice && actualOldVoice !== nextVoice)));
 
       if (voiceChanged) {
         changedVoiceCuesCount++;
@@ -2278,6 +2318,8 @@ async function rescanEpisodeOrSeriesCharacters({
         hasVerifiedName: freshCue.hasVerifiedName,
         ...(freshCue.unnamedEntityKey ? { unnamedEntityKey: freshCue.unnamedEntityKey } : {}),
         ...(freshCue.nameEvidence ? { nameEvidence: freshCue.nameEvidence } : {}),
+        characterVoiceLocked: Boolean(freshCue.characterVoiceLocked),
+        characterVoiceConflict: Boolean(freshCue.characterVoiceConflict),
         speakerVerified: freshCue.speakerVerified,
         speakerStatus: freshCue.speakerStatus,
         speakerReviewNeeded: freshCue.speakerReviewNeeded,
