@@ -155,6 +155,26 @@ function validateKhmerTranslationQuality(khmerText = '', sourceText = '') {
     return { valid: false, code: 'KNOWN_IDIOM_MEANING_MISMATCH', reason: '服气 asks about acceptance/concession, not necessity' };
   }
 
+  // Narrow, source-grounded semantic regressions; never globally replace titles.
+  if (/(?:阿姨|姨妈|姨媽|姨母|雪姨)/u.test(cn) &&
+      !/(?:夫人|太太|贵夫人|貴夫人|诰命|誥命)/u.test(cn) &&
+      /លោកជំទាវ/u.test(km)) {
+    return { valid: false, code: 'KINSHIP_TITLE_MISMATCH', reason: 'Aunt/address term does not imply a noble title' };
+  }
+  if (/^(?:我上辈子肯定欠她的|我上輩子肯定欠她的)$/u.test(normalizedIdiomSource) &&
+      (!/(?:ជាតិមុន|អតីតជាតិ|ជាតិមួយមុន|ពីជាតិមុន|ជាតិមុនៗ)/u.test(km) ||
+       !/(?:ជំពាក់|បំណុល|សងគុណ|ជាប់បំណុល)/u.test(km))) {
+    return { valid: false, code: 'PAST_LIFE_DEBT_MISMATCH', reason: 'Preserve past-life debt metaphor, not ordinary past time' };
+  }
+  if (/拿我撒气|拿我撒氣/u.test(cn) &&
+      !/(?:កំហឹង|ខឹង|អារម្មណ៍|បញ្ចេញកំហឹង|ជះកំហឹង)/u.test(km)) {
+    return { valid: false, code: 'ANGER_TARGET_MISMATCH', reason: 'Preserve taking anger out on the speaker' };
+  }
+  if (/在楼下等你|在樓下等你/u.test(cn) &&
+      (!/(?:ចាំ|រង់ចាំ)/u.test(km) || !/(?:ក្រោម|ខាងក្រោម)/u.test(km))) {
+    return { valid: false, code: 'WAIT_LOCATION_MISMATCH', reason: 'Preserve waiting for the listener downstairs' };
+  }
+
   const hasKhmerLetters = KHMER_LETTER_REGEX.test(km);
   const sourceHasHanzi = containsChineseHanzi(cn);
   const sourceIsNumericOnly = isNumericOnlySource(cn);
@@ -175,8 +195,8 @@ function validateKhmerTranslationQuality(khmerText = '', sourceText = '') {
 
   if (sourceHasHanzi && !isExpressiveVocalizationSource(cn)) {
     const latinWords = km.match(LATIN_WORD_REGEX) || [];
-    if (latinWords.length >= 3) {
-      return { valid: false, code: 'FOREIGN_LATIN_LEAK', reason: 'Multi-word non-Khmer Latin text in translation' };
+    if (latinWords.length > 0) {
+      return { valid: false, code: 'FOREIGN_LATIN_LEAK', reason: 'Latin word in Khmer dialogue; transliterate into Khmer' };
     }
     const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
     const khmerLetterCount = (km.match(KHMER_LETTER_GLOBAL_REGEX) || []).length;
@@ -433,7 +453,7 @@ function scanSeriesBrokenSegments(episodes = [], { checkAudioFileFn = null } = {
 // Shared policy for every Chinese-to-Khmer dubbing translation path.
 // Bump the revision when translation semantics change. Targeted known-error guards
 // revalidate V5 cache entries on read without invalidating unrelated valid cues.
-const KHMER_TRANSLATION_POLICY_VERSION = 'v9_audible_questions';
+const KHMER_TRANSLATION_POLICY_VERSION = 'v10_context_fidelity';
 const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY & COMPACT SPOKEN KHMER (mandatory; single-pass internal tightening):
 - បកប្រែអត្ថន័យដើមឱ្យពេញលេញ មុនគិតពីប្រវែងសំឡេង។ រក្សាអ្នកធ្វើសកម្មភាព អ្នកទទួលសកម្មភាព សកម្មភាព កម្មវត្ថុ ពេលវេលា ទីកន្លែង ទំនាក់ទំនង ការបដិសេធ លក្ខខណ្ឌ កម្រិត បរិមាណ និងបំណងនៃប្រយោគ។
 - Preserve every meaningful proposition, participant, action, object, time, place, relationship, negation, condition, degree, quantity, name, title, emotional sound and question/request/command intent expressed in this source cue. Use neighboring cues only to resolve context, not to add or borrow content.
@@ -448,6 +468,9 @@ const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY & COMPACT SPOKEN KHMER 
 - Before returning each cue, compare the tightened Khmer against its own original Chinese source and restore any missing meaning. Keep cue identifiers and boundaries unchanged.
 - Write dialogue as a Cambodian voice actor would actually speak it, not as an explanation or a formal written summary. Prefer idiomatic short verbs and natural particles over literal Chinese syntax. Preserve meaningful emphasis such as 才, 就, 又, 还, 已经 and the speaker's actual intent; never shorten by dropping a marriage/legal status, time, negation, or other plot fact.
 - For Chinese yes/no and concern questions (吗, 吧, 没事吧), prefer one natural audible Cambodian question ending, e.g. «មែនទេ?» when seeking confirmation or «ទេ?» when asking an open yes/no question; choose according to intent. Avoid a bare final «ឬ?» where an equally accurate natural phrase is available, because it can be difficult for Khmer TTS to pronounce. Preserve «ឬ» / «ឬក៏» when it expresses a genuine alternative. Never remove negation or stack question markers. Example: 你没事吧 -> មិនអីទេមែនទេ? (add បង or អូន only if the relationship supports it). A concerned question is not an assertion.
+- RELATIONSHIPS AND REGISTER: Match the scene, not a generic historical style. 阿姨 = មីង/អ្នកមីង; 姨媽 = ម្តាយមីង; 伯母 = អ៊ំស្រី; names plus 姨 denote a familiar older woman, not a noble title. Do not invent a title such as លោកជំទាវ without source evidence. All three styles must preserve the same relationship; historical vocabulary is allowed ONLY in genuinely historical scenes.
+- MEANING FIRST: Identify who acts, who receives the action, polarity, modality, time and location. Preserve every source fact in every option. Never invent a name, gender, honorific, destination, or event to fill a short cue. If a name is present, use established Khmer transliteration or transliterate the actual source name; do not substitute an unrelated person. Never output Latin words in Khmer dialogue.
+- Examples: 阿姨对我挺好的 -> អ្នកមីងល្អចំពោះខ្ញុំណាស់។; 我上辈子肯定欠她的 -> ជាតិមុនខ្ញុំច្បាស់ជាជំពាក់នាងហើយ។; 那就好有事别拿我撒气 -> អ៊ីចឹងល្អហើយ មានរឿងអីកុំមកបញ្ចេញកំហឹងដាក់ខ្ញុំ។; 在楼下等你 -> កំពុងចាំអ្នកនៅជាន់ក្រោម។ Preserve the name if one precedes this phrase.
 - Treat existing Khmer as a draft, never the source of truth; correct mistranslations even when the previous draft is already short. Do an internal meaning check and a natural-speech read-through before returning the final line. Do not output that analysis.
   * 才领证一天就来离 -> ទើបចុះសំបុត្ររៀបការបានមួយថ្ងៃ មកលែងលះហើយ? (when spoken as a surprised question; preserve both the registration and the one-day interval).
   * 轮不到你 -> មិនដល់វេនឯងទេ!
