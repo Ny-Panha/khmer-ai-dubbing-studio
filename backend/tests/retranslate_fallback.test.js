@@ -317,6 +317,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     const helper = helpersSrc.slice(helpersSrc.indexOf('export function checkEpisodeHasCompactReady'), helpersSrc.indexOf('export function getEpisodeSegmentCount'));
     const { checkEpisodeHasCompactReady } = require('node:vm').runInNewContext(helper.replace('export function', 'function') + '; ({ checkEpisodeHasCompactReady });', {
       getStoredEpisodeSegments: ep => ep.segments || ep.scriptData?.segments || [],
+      validateKhmerAcknowledgment: require("../utils/translationQuality").validateKhmerAcknowledgment,
     });
     const reviewed = { originalChineseText: '你好', khmer: 'សួស្តី!', compactReviewVersion: 'v10_context_fidelity', compactReviewedSource: '你好', compactReviewedText: 'សួស្តី!' };
     const ep = { scriptData: { segments: [reviewed, { userAdded: true, khmer: 'ម៉ាក់' }] } };
