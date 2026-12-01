@@ -55,3 +55,20 @@ test('focused recheck detects non-adjacent named-character voice conflict', () =
   assert.deepEqual(result.suspectItems.map(i=>i.cue.sourceCueId), ['cue_4']);
   assert.equal(result.reasonsByCueId.get('cue_4'),'character_voice_conflict');
 });
+
+
+test('registry enrichment does not overwrite an identity-level voice decision', () => {
+  const { syncSegmentsWithSpeakerRegistry } = require('../models/speakerRegistry');
+  const input = reconcileCharacterVoices([cue(1), cue(2), cue(3, 'female', .65)]).segments;
+  const result = syncSegmentsWithSpeakerRegistry(input, { spk_林川: FEMALE }, {});
+  assert.equal(result.segments[2].voiceId, MALE);
+  assert.equal(result.segments[2].audioOutdated, true);
+});
+test('unresolved identity conflict blocks TTS provider but explicit manual selection is allowed', () => {
+  const { hasUnresolvedCharacterVoiceConflict } = require('../services/ttsService');
+  const conflict = cue(4, 'female', .95, { characterVoiceConflict: true });
+  assert.equal(hasUnresolvedCharacterVoiceConflict(conflict), true);
+  assert.equal(hasUnresolvedCharacterVoiceConflict(conflict, { forceVoice: true }), false);
+  assert.equal(hasUnresolvedCharacterVoiceConflict({ ...conflict, voiceOverride: FEMALE }), false);
+  assert.equal(hasUnresolvedCharacterVoiceConflict(cue(1)), false);
+});
