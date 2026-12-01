@@ -18,6 +18,7 @@ import {
   findRepeatedJunkKhmerSet,
   isSegmentTextBroken,
   isSegmentVoiceBroken,
+  shouldSkipNonSpeechTts,
   scanEpisodeBrokenSegments,
 } from '../../utils/translationQuality';
 import { resolveVoiceMeta, resolveSegmentGender } from '../../utils/voiceCatalog';
@@ -103,6 +104,7 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
         : seg.audioDurationSec));
   const isOverflow = (typeof naturalAudioDur === 'number' && naturalAudioDur > (segDuration + 0.3)) || Boolean(seg.audioTrimmed);
 
+  const isNonSpeech = shouldSkipNonSpeechTts(seg);
   const isTextEmpty = isSegmentTextBroken(seg, repeatedJunkSet);
   const isVoiceBroken = !isTextEmpty && isSegmentVoiceBroken(seg, { repeatedJunkSet });
   const isReviewNeeded = Boolean(seg.reviewNeeded || seg.uncertainOcr || seg.ocrDisagreement || isTextEmpty || isVoiceBroken);
@@ -224,7 +226,9 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
           </span>
 
           {/* Essential Status Indicator Only (Broken / Generating / Outdated / Ready Dot) */}
-          {seg.textStatus === 'generating' ? (
+          {isNonSpeech ? (
+            <span style={{fontSize: '11px', color: 'var(--text-muted)'}} title="សំឡេងដើម មិនបង្កើត TTS">រំលង TTS</span>
+          ) : seg.textStatus === 'generating' ? (
             <Loader2 size={11} className="animate-spin" color="var(--primary-accent)" />
           ) : isTextEmpty ? (
             <span
@@ -336,10 +340,10 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
           {onRegenerateSegment && (
             <button
               type="button"
-              disabled={isTextEmpty}
+              disabled={isTextEmpty || isNonSpeech}
               onClick={(e) => {
                 e.stopPropagation();
-                if (isTextEmpty) return;
+                if (isTextEmpty || isNonSpeech) return;
                 onRegenerateSegment(seg.id || idx);
               }}
               className={`icon-action-btn ${isTextEmpty ? 'disabled' : ''}`}
@@ -350,7 +354,7 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
                 cursor: isTextEmpty ? 'not-allowed' : 'pointer',
                 opacity: isTextEmpty ? 0.35 : 1,
               }}
-              title={isTextEmpty ? 'គ្មានអត្ថបទខ្មែរ' : 'បង្កើតសំឡេងឃ្លានេះឡើងវិញ'}
+              title={isNonSpeech ? 'សំឡេងមិនមែនពាក្យនិយាយ — រំលង TTS' : isTextEmpty ? 'គ្មានអត្ថបទខ្មែរ' : 'បង្កើតសំឡេងឃ្លានេះឡើងវិញ'}
             >
               <RefreshCw size={12} />
             </button>
