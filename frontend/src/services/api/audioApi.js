@@ -5,6 +5,37 @@
 
 import { parseResponseJson } from './client.js';
 
+const interactiveTtsInFlight = new Map();
+
+// Single-flight for an identical request. One deadline includes response-body
+// parsing; never retry a POST automatically after an ambiguous timeout.
+function requestInteractiveTts(payload) {
+  const existing = interactiveTtsInFlight.get(payload);
+  if (existing) return existing;
+  const request = (async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch('/api/generate-audio', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, signal: controller.signal,
+      });
+      const data = await parseResponseJson(res, 'Failed to generate single audio segment');
+      return data.segment;
+    } catch (err) {
+      if (controller.signal.aborted || err.name === 'AbortError') {
+        throw Object.assign(new Error('សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកម្ដងទៀត (15s)'), { code: 'TTS_TIMEOUT' });
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeout);
+    }
+  })();
+  interactiveTtsInFlight.set(payload, request);
+  const clear = () => { if (interactiveTtsInFlight.get(payload) === request) interactiveTtsInFlight.delete(payload); };
+  request.then(clear, clear);
+  return request;
+}
+
 /**
  * Fetch verified supported TTS voices from backend
  */
@@ -122,6 +153,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
   const effectConfig = isObj ? (options.effectConfig || segment.effectConfig) : segment.effectConfig;
   const forceRegen = isObj && options.forceRegen !== undefined ? Boolean(options.forceRegen) : false;
   const preserveTrim = isObj && options.preserveTrim !== undefined ? Boolean(options.preserveTrim) : undefined;
+  const interactive = isObj && options.interactive === true;
   const timeoutMs = isObj && typeof options.timeoutMs === 'number' ? options.timeoutMs : 30000;
   const maxAttempts = isObj && typeof options.maxAttempts === 'number' ? options.maxAttempts : 2;
   const skipPeerDiskScan = isObj ? Boolean(options.skipPeerDiskScan) : false;
@@ -151,6 +183,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     ...(userCustomSpeed !== undefined ? { userCustomSpeed } : {}),
     ...(skipPeerDiskScan ? { skipPeerDiskScan: true } : {}),
     ...(preserveTrim !== undefined ? { preserveTrim } : {}),
+    ...(interactive ? { interactive: true } : {}),
     ...(sharedAudioFiles ? { sharedAudioFiles } : {}),
     ...(speakerUpdate ? { speakerUpdate } : {}),
     voiceId,
@@ -165,6 +198,8 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     episodeId,
     forceRegen,
   });
+
+  if (interactive) return requestInteractiveTts(payload);
 
   // Safe retry for transient 502 / ECONNRESET during server reload with configurable timeout
   let res = null;
