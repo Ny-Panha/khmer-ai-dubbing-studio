@@ -1123,7 +1123,7 @@ function reconcileCharacterVoices(segments = [], seriesMap = {}) {
   const stableKey = s => {
     const id = String(s.characterId || '').trim();
     const name = String(s.speakerName || s.speaker || s.name || '').trim();
-    if (!id || /^(?:spk_review_|char_review_|spk_ocr_|char_ocr_|char_unnamed_|spk_unnamed_)/i.test(id)) return '';
+    if (!id || /^(?:spk_review_|char_review_|spk_ocr_|char_ocr_|char_unnamed_|spk_unnamed_|char_unidentified$|char_unknown(?:_|$)|char_generic(?:_|$))/i.test(id)) return '';
     if (!name || isPlaceholderSpeakerName(name) || isGenericSpeakerName(name) || isEpisodicRoleSpeakerName(name)) return '';
     if (s.hasMultipleSpeakers || s.deliveryType === 'narration') return '';
     return id;
@@ -1143,7 +1143,7 @@ function reconcileCharacterVoices(segments = [], seriesMap = {}) {
   for (const [key, group] of groups) {
     const trusted = Object.values(seriesMap || {}).filter(s => s && stableKey(s) === key &&
       (!s.seriesId || group.every(c => !c.seriesId || String(c.seriesId) === String(s.seriesId))) &&
-      gender(s) && voice(s) && (s.manualCharacterOverridden || (s.voiceAssignmentSource === 'series_glossary' && s.hasVerifiedName === true && confidence(s) >= .85 && identity(s) >= .85)));
+      gender(s) && voice(s) && (s.manualCharacterOverridden || (['series_glossary', 'multimodal_verified'].includes(s.voiceAssignmentSource) && s.hasVerifiedName === true && confidence(s) >= .85 && identity(s) >= .85 && !s.speakerReviewNeeded)));
     const trustedVoices = new Set(trusted.map(voice));
     const trustedGenders = new Set(trusted.map(gender));
     const votes = { male: 0, female: 0 };
