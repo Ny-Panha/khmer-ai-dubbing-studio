@@ -2,11 +2,12 @@ const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("fs");
 const path = require("path");
+const { createUploadWorkspace } = require("../utils/uploadWorkspace");
 const { generateSingleSegmentAudio } = require("../services/ttsService");
 
 test("Instant Voice Switching: Male -> Female -> Male Cache-First Architecture", async () => {
-  const tmpDir = path.join(__dirname, "../uploads/temp_test_instant_" + Date.now());
-  fs.mkdirSync(tmpDir, { recursive: true });
+  const workspace = createUploadWorkspace("tests");
+  const tmpDir = workspace.dir;
 
   try {
     const text = "សូមស្វាគមន៍មកកាន់ការសាកល្បងសំឡេងខ្មែរ";
@@ -175,6 +176,6 @@ test("Instant Voice Switching: Male -> Female -> Male Cache-First Architecture",
     assert.strictEqual(backendCallCount, 1, "Only 1 backend call across the entire Male->Female->Male cycle!");
 
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    workspace.cleanup();
   }
 });
