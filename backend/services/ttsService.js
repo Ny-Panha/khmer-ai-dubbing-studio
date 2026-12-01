@@ -5,6 +5,7 @@ const { spawn, spawnSync } = require("child_process");
 const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
 const crypto = require("crypto");
 const { createTtsQueue } = require("./ttsQueue");
+const { runPythonEdgeTts } = require("./pythonEdgeTts");
 const { createTtsTempWorkspace } = require("../utils/uploadWorkspace");
 const { autoStretchTtsAudio, applyExactAudioSpeed, trimTtsSilence, getMediaDuration, applyInnerThoughtAudioEffect } = require("./ffmpegService");
 const { parseTimeToSec } = require("../models/timestampUtils");
@@ -754,12 +755,35 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
   }
 }
 
+// Only the edited-text interactive path uses Python. Batch and other
+// callers retain their current transport. Both share the same rate gate.
+async function synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, pitch, options = {}) {
+  if (interactiveEdgeActive) {
+    throw Object.assign(new Error('Previous Edge TTS request still active'), { code: 'TTS_BUSY', status: 503, retryAfterSec: 2 });
+  }
+  const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
+  try {
+    await runPythonEdgeTts({ text, voiceId, outputPath: tempPath, rate, pitch });
+    await validateTtsAudioFile(tempPath);
+    atomicCommitFile(tempPath, outputPath);
+    if (options._synthesisMeta) options._synthesisMeta.actualVoiceId = voiceId;
+    console.log('[TTS] Python edge-tts: ' + voiceId);
+    return outputPath;
+  } catch (err) {
+    throw normalizeEdgeError(err);
+  } finally {
+    cleanup();
+  }
+}
+
 async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%", pitch = "+0Hz", options = {}) {
   const cleanText = cleanTextForTts(text);
   if (!cleanText) throw new Error("អត្ថបទសម្រាប់បង្កើតសំឡេងទទេ (Empty text)!");
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   return edgeQueue.run(async () => {
-    const result = await synthesizeInteractivePreferred(cleanText, voiceId, outputPath, rate, pitch, options);
+    const result = options.interactive === true && options.batch !== true
+      ? await synthesizeEditedTextWithPython(cleanText, voiceId, outputPath, rate, pitch, options)
+      : await synthesizeInteractivePreferred(cleanText, voiceId, outputPath, rate, pitch, options);
     edgeRateLimitStreak = 0;
     return result;
   }, { interactive: options.batch !== true, signal: options.signal });
@@ -1221,6 +1245,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           } else {
             await synthesizeWithEdgeNeural(textToSpeak, voiceId, rawFilePath, "+0%", pitchStr, {
               requestedSpeed: speedInfo.requested,
+              interactive: options.interactive === true,
               batch: options.batch === true,
               signal: options.signal,
               _synthesisMeta: synthMeta,
@@ -1363,6 +1388,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           } else {
             await synthesizeWithEdgeNeural(textToSpeak, voiceId, outputPath, "+0%", pitchStr, {
               requestedSpeed: speedInfo.requested,
+              interactive: options.interactive === true,
               batch: options.batch === true,
               signal: options.signal,
               _synthesisMeta: synthMeta,
