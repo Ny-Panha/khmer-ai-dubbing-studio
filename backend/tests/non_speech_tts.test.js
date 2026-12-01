@@ -37,3 +37,24 @@ test('batch and force single skip before invoking any speech provider', async ()
   assert.equal(single.skipTTS, true);
   assert.equal(single.audioUrl, null);
 });
+
+
+test('episode readiness rejects stale generated effects and accepts cleaned skipped cues', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const source = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/geminiRouteHelpers.js'), 'utf8');
+  const start = source.indexOf('export function checkEpisodeHasAudioReady(');
+  const end = source.indexOf('export function resolveEpisodeBgmForPreset(', start);
+  assert.ok(start >= 0 && end > start);
+  const check = vm.runInNewContext(source.slice(start, end).replace('export function', 'function') + '\ncheckEpisodeHasAudioReady;', {
+    shouldSkipNonSpeechTts,
+    scanEpisodeBrokenSegments,
+    getStoredEpisodeSegments: ep => ep.scriptData?.segments || [],
+  });
+  const cue = { id: 1, originalChineseText: '咳咳', khmer: 'ខក់! ខក់!', ttsStatus: 'ready', audioUrl: '/old.mp3' };
+  const episode = { audioGenerated: true, scriptData: { segments: [cue] } };
+  assert.equal(check(episode), false);
+  episode.scriptData.segments[0] = { ...cue, ttsStatus: 'skipped_non_speech', audioUrl: null, audioOutdated: false };
+  assert.equal(check(episode), true);
+});
