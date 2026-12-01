@@ -30,7 +30,7 @@ function clock() {
   };
 }
 test('single and batch share one provider slot; interactive takes priority over waiting batch', async () => {
-  const q = createTtsQueue(clock());
+  const q = createTtsQueue({...clock(),concurrency:1});
   const order = [];
   let release;
   const a = q.run(() => { order.push('active batch'); return new Promise(r => release = r); }, {interactive:false});
@@ -38,12 +38,12 @@ test('single and batch share one provider slot; interactive takes priority over 
   const c = q.run(() => { order.push('interactive'); return 'single'; });
   await flush();
   assert.deepEqual(order, ['active batch']);
-  assert.deepEqual(q.stats(), {active:1,pending:2});
+  assert.deepEqual(q.stats(), {active:1,pending:2,limit:1,maxConcurrency:1});
   release('done');
   assert.deepEqual(await Promise.all([a,b,c]), ['done','batch','single']);
   await flush();
   assert.deepEqual(order, ['active batch','interactive','waiting batch']);
-  assert.deepEqual(q.stats(), {active:0,pending:0});
+  assert.deepEqual(q.stats(), {active:0,pending:0,limit:1,maxConcurrency:1});
 });
 
 test('batch retries one confirmed 429 after shared cooldown and interactive never opens a socket during it', async () => {
@@ -66,7 +66,7 @@ test('batch retries one confirmed 429 after shared cooldown and interactive neve
 
 test('queued cancellation and timeout never start discarded work', async () => {
   const time = clock();
-  const q = createTtsQueue({...time,interactiveWaitMs:8000});
+  const q = createTtsQueue({...time,concurrency:1,interactiveWaitMs:8000});
   let release,calls=0;
   const active=q.run(()=>new Promise(r=>release=r),{interactive:false});
   const aborter=new AbortController();
@@ -104,5 +104,93 @@ test('workspace recreation after deleting uploads and private cleanup never remo
     assert.equal(fs.existsSync(second.dir),false);
   } finally {
     fs.rmSync(parent,{recursive:true,force:true});
+  }
+});
+
+test('four real scheduler slots with interactive priority; never exceed the configured cap', async () => {
+  const q=createTtsQueue({...clock(),concurrency:4});
+  const order=[],releases=[];
+  const batch=Array.from({length:4},(_,i)=>q.run(()=>{order.push(i);return new Promise(r=>releases[i]=r);},{interactive:false}));
+  const waiting=q.run(()=>{order.push('batch');return 'batch';},{interactive:false});
+  const single=q.run(()=>{order.push('single');return 'single';});
+  await flush();
+  assert.deepEqual(order,[0,1,2,3]);
+  assert.equal(q.stats().active,4);
+  releases[0](0);
+  assert.equal(await single,'single');
+  await flush();
+  assert.deepEqual(order,[0,1,2,3,'single','batch']);
+  for(let i=1;i<4;i++) releases[i](i);
+  await Promise.all([...batch,waiting]);
+  await flush();
+  assert.equal(q.stats().active,0);
+});
+
+test('429 drops shared limit to one, ignores stale in-flight successes, and recovers one slot per five successes', async () => {
+  const time=clock();
+  let until=0,calls=0,fail;
+  const remaining=[];
+  const q=createTtsQueue({...time,concurrency:4,getCooldownError:()=>until>time.now()?Object.assign(Error('429'),{code:'TTS_RATE_LIMIT',retryAfterSec:Math.ceil((until-time.now())/1000)}):null});
+  const first=q.run(()=>new Promise((_,reject)=>{fail=reject;}));
+  const check=assert.rejects(first,{code:'TTS_RATE_LIMIT'});
+  const running=Array.from({length:3},()=>q.run(()=>new Promise(r=>remaining.push(r)),{interactive:false}));
+  const next=q.run(()=>{calls++;return 'ok';},{interactive:false});
+  await flush();
+  until=10000;
+  fail(Object.assign(Error('429'),{code:'TTS_RATE_LIMIT',retryAfterSec:10}));
+  await check;
+  await flush();
+  assert.equal(q.stats().limit,1);
+  for(const release of remaining) release('old');
+  await Promise.all(running);
+  await flush();
+  assert.equal(q.stats().limit,1);
+  assert.equal(calls,0);
+  await time.advance(9999);
+  assert.equal(calls,0);
+  await time.advance(1);
+  assert.equal(await next,'ok');
+  for(let i=0;i<4;i++) await q.run(()=> 'ok');
+  await flush();
+  assert.equal(q.stats().limit,2);
+  for(let i=0;i<5;i++) await q.run(()=> 'ok');
+  await flush();
+  assert.equal(q.stats().limit,3);
+  for(let i=0;i<5;i++) await q.run(()=> 'ok');
+  await flush();
+  assert.equal(q.stats().limit,4);
+});
+
+test('two network errors lower concurrency to two; one slot is recovered after five successes', async()=>{
+  const q=createTtsQueue({...clock(),concurrency:4,isNetworkError:err=>err.code==='ECONNRESET'});
+  for(let i=0;i<2;i++) await assert.rejects(q.run(()=>{throw Object.assign(Error('network'),{code:'ECONNRESET'});}),{code:'ECONNRESET'});
+  await flush();
+  assert.equal(q.stats().limit,2);
+  for(let i=0;i<5;i++) await q.run(()=> 'ok');
+  await flush();
+  assert.equal(q.stats().limit,3);
+});
+
+test('timed-out transport retains its provider slot until actual settlement', async()=>{
+  const q=createTtsQueue({...clock(),concurrency:1});
+  let release,calls=0;
+  const first=q.run(({holdUntil})=>{
+    holdUntil(new Promise(r=>release=r));
+    throw Object.assign(Error('timeout'),{code:'TTS_TIMEOUT'});
+  });
+  const second=q.run(()=>{calls++;return 'ok';},{interactive:false});
+  await assert.rejects(first,{code:'TTS_TIMEOUT'});
+  await flush();
+  assert.equal(q.stats().active,1);
+  assert.equal(calls,0);
+  release();
+  assert.equal(await second,'ok');
+  await flush();
+  assert.equal(q.stats().active,0);
+});
+
+test('configured provider cap accepts 1 through 6 and safely clamps invalid inputs',()=>{
+  for(const [input,expected] of [[1,1],[2,2],[3,3],[4,4],[6,6],[99,6],[0,4],['bad',4],[3.8,3]]){
+    assert.equal(createTtsQueue({...clock(),concurrency:input}).stats().limit,expected);
   }
 });
