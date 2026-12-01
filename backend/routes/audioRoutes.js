@@ -1023,7 +1023,7 @@ router.post("/generate-audio", async (req, res) => {
       try {
         activeBatchStages.set(batchKey, { stage: "synthesizing", total: segments.length });
         updatedSegments = await generateBatchSegmentsAudio(segments, audioDir, {
-          concurrency: 4,
+          concurrency: req.body.concurrency ?? process.env.EDGE_TTS_CONCURRENCY ?? 4,
           autoStretch,
           maxSpeed,
           speed: hasBodySpeed ? rawBodySpeed : undefined,
