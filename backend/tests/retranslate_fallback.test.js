@@ -650,3 +650,22 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
   });
 
 });
+
+
+test('acknowledgments are single responses and respect only verified speaker gender', () => {
+  const { validateKhmerAcknowledgment: check, validateKhmerTranslationQuality } = require('../utils/translationQuality');
+  const male = { verifiedSpeakerGender: 'male' };
+  const female = { verifiedSpeakerGender: 'female' };
+  for (const text of ['បាទ ចាស។', 'បាទ/ចាស', 'ចាស បាទ!', 'បាទចាស']) {
+    assert.equal(check(text, '哎好').code, 'MIXED_ACKNOWLEDGMENT');
+    assert.equal(validateKhmerTranslationQuality(text, '哎好').valid, false);
+  }
+  assert.equal(check('បាទ។', '哎好', male).valid, true);
+  assert.equal(check('ចាស។', '好的', female).valid, true);
+  assert.equal(check('ចាស។', '哎好', male).code, 'ACKNOWLEDGMENT_GENDER_MISMATCH');
+  assert.equal(check('បាទ។', '好的', female).code, 'ACKNOWLEDGMENT_GENDER_MISMATCH');
+  assert.equal(check('បាន។', '哎好', male).valid, true);
+  assert.equal(check('អូ បាន។', '哎好', {}).valid, true);
+  assert.equal(check('ចាស។', '好的', { voiceGender: 'male', speakerReviewNeeded: true }).valid, true);
+  assert.equal(check('ពាក្យបាទ និងចាស។', '这两个词').valid, true);
+});
