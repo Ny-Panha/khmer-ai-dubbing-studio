@@ -6,15 +6,20 @@
 import { parseResponseJson } from './client.js';
 
 const interactiveTtsInFlight = new Map();
+let interactiveCooldownUntil = 0;
 
 // Single-flight for an identical request. One deadline includes response-body
 // parsing; never retry a POST automatically after an ambiguous timeout.
 function requestInteractiveTts(payload) {
   const existing = interactiveTtsInFlight.get(payload);
   if (existing) return existing;
+  if (interactiveCooldownUntil > Date.now()) {
+    const seconds = Math.ceil((interactiveCooldownUntil - Date.now()) / 1000);
+    return Promise.reject(Object.assign(new Error('Microsoft Edge TTS កំណត់ចំនួន Request — សូមសាកម្ដងទៀតក្រោយ ' + seconds + ' វិនាទី'), { code: 'TTS_RATE_LIMIT', status: 429, retryAfterSec: seconds }));
+  }
   const request = (async () => {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
+    const timeout = setTimeout(() => controller.abort(), 30000);
     try {
       const res = await fetch('/api/generate-audio', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, signal: controller.signal,
@@ -23,7 +28,11 @@ function requestInteractiveTts(payload) {
       return data.segment;
     } catch (err) {
       if (controller.signal.aborted || err.name === 'AbortError') {
-        throw Object.assign(new Error('សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកម្ដងទៀត (15s)'), { code: 'TTS_TIMEOUT' });
+        throw Object.assign(new Error('សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកម្ដងទៀត (30s)'), { code: 'TTS_TIMEOUT' });
+      }
+      if (err.status === 429 && err.data?.code === 'TTS_RATE_LIMIT') {
+        const seconds = Math.max(1, Number(err.data.retryAfterSec) || 60);
+        interactiveCooldownUntil = Math.max(interactiveCooldownUntil, Date.now() + seconds * 1000);
       }
       throw err;
     } finally {
