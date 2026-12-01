@@ -34,7 +34,7 @@ const {
   hasProvenanceVerifiedSegmentCache,
 } = require("../services/ttsService");
 const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
-const { shouldSkipNonSpeechTts } = require("../utils/translationQuality");
+const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText } = require("../utils/translationQuality");
 const { createSynchronizedNarrationAudio, parseTimeToSec, autoStretchTtsAudio, getMediaDuration } = require("../services/ffmpegService");
 const audioSeparationService = require("../services/audioSeparationService");
 const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata } = require("../services/episodeService");
@@ -79,6 +79,7 @@ function doesSegmentNeedTts(seg, audioDir, batchSpeedInfo = null, batchExplicitC
     audioDir = (typeof batchSpeedInfo === 'string' && batchSpeedInfo.includes(path.sep)) ? batchSpeedInfo : path.dirname(seg?.audioPath || '');
   }
 
+  if (!validateKhmerAcknowledgment(raw, getSegmentChineseText(seg), seg).valid) return true;
   if (hasUnresolvedCharacterVoiceConflict(seg)) return true;
   if (seg.audioOutdated || seg.force || seg.forceRegen) return true;
   if (seg.ttsStatus === "pending" || seg.ttsStatus === "error" || seg.status === "tts_error") return true;
@@ -458,6 +459,8 @@ router.post("/generate-audio", async (req, res) => {
     if (segment && typeof segment === "object") {
       const rawText = segment.khmer || segment.khmerText || segment.khmerTranslatedText || segment.text || "";
       const textToSpeak = typeof rawText === "string" ? rawText.trim() : "";
+      const acknowledgment = validateKhmerAcknowledgment(rawText, getSegmentChineseText(segment), segment);
+      if (!acknowledgment.valid) return res.status(422).json({ success: false, code: acknowledgment.code, error: "ពាក្យឆ្លើយតបមិនត្រឹមត្រូវ — សូមបកប្រែឃ្លានេះឡើងវិញ" });
 
       const normKnownGender = (g) => {
         const s = String(g || "").trim().toLowerCase();
@@ -1095,7 +1098,7 @@ router.post("/generate-audio", async (req, res) => {
         }
 
         const syncSegments = updatedSegments
-          .filter((s) => !shouldSkipNonSpeechTts(s) && !hasUnresolvedCharacterVoiceConflict(s) && s.audioPath && s.ttsStatus !== "empty_text" && fs.existsSync(s.audioPath))
+          .filter((s) => !shouldSkipNonSpeechTts(s) && !hasUnresolvedCharacterVoiceConflict(s) && validateKhmerAcknowledgment(s.khmer || s.khmerText || s.khmerTranslatedText || s.text || "", getSegmentChineseText(s), s).valid && s.audioPath && s.ttsStatus !== "empty_text" && fs.existsSync(s.audioPath))
           .map((s, idx) => ({
             ...s,
             audioPath: s.audioPath,
