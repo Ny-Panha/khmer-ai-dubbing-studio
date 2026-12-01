@@ -172,8 +172,8 @@ function createStage6AbortError(message = 'Stage 6 translation aborted by user s
   return abortErr;
 }
 
-function isPlaceholderTranslationText(text = '', chineseSource = '') {
-  return !validateKhmerTranslationQuality(text, chineseSource).valid;
+function isPlaceholderTranslationText(text = '', chineseSource = '', speaker = {}) {
+  return !validateKhmerTranslationQuality(text, chineseSource, speaker).valid;
 }
 
 /**
@@ -683,29 +683,29 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
   const targetChinese = String(targetSeg.originalChineseText || targetSeg.chineseText || targetSeg.originalText || '').trim();
   const candidateKhmerRaw = t.khmerText || t.khmerTranslatedText || t.khmer || t.khmer_dialogue || '';
   const rawTranslated = cleanKhmerSpokenText(candidateKhmerRaw);
-  const usableTranslated = isPlaceholderTranslationText(rawTranslated, targetChinese) ? '' : rawTranslated;
+  const usableTranslated = isPlaceholderTranslationText(rawTranslated, targetChinese, targetSeg) ? '' : rawTranslated;
   const condensed = usableTranslated ? condenseKhmerDialogue(usableTranslated, maxWords) : '';
-  const finalTranslated = !isPlaceholderTranslationText(condensed, targetChinese)
+  const finalTranslated = !isPlaceholderTranslationText(condensed, targetChinese, targetSeg)
     ? condensed
-    : (!isPlaceholderTranslationText(usableTranslated, targetChinese) ? usableTranslated : '');
+    : (!isPlaceholderTranslationText(usableTranslated, targetChinese, targetSeg) ? usableTranslated : '');
 
   if (hasManualSpeakerOrVoiceOverride(targetSeg)) {
     // Manual speaker/character/voice override keeps speaker/gender/voice untouched,
     // while still populating missing translations or allowing non-manual-text retranslation.
     const textLocked = hasManualTextOverride(targetSeg) && !forceRetranslate;
-    if (!textLocked || isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese)) {
+    if (!textLocked || isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese, targetSeg)) {
       if (finalTranslated) {
         targetSeg.khmerTranslatedText = finalTranslated;
         targetSeg.khmerText = finalTranslated;
         targetSeg.khmer = finalTranslated;
         targetSeg.translationStatus = 'translated';
-      } else if (isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese)) {
+      } else if (isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese, targetSeg)) {
         targetSeg.khmerTranslatedText = '';
         targetSeg.reviewNeeded = true;
         targetSeg.translationStatus = 'review_needed';
       }
     }
-    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
+    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese, targetSeg);
   }
 
   targetSeg.khmerTranslatedText = finalTranslated;
@@ -742,7 +742,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
     targetSeg.speakerName = NARRATOR_SPEAKER_LABEL;
     targetSeg.speakerId = NARRATOR_SPEAKER_ID;
     targetSeg.characterId = NARRATOR_SPEAKER_ID;
-    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
+    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese, targetSeg);
   }
 
   const cleanSpk = ((hasLockedStep1Speaker || isStep1ReviewNeeded) && targetSeg.speaker)
@@ -781,7 +781,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
       targetSeg.khmerVoiceId = targetSeg.khmerVoiceId || vMetaRev.khmerVoiceId;
       targetSeg.voice = targetSeg.voice || vMetaRev.voice;
       targetSeg.speakerId = targetSeg.speakerId || buildSafeSpeakerId(cleanSpk, 'unknown', segIdx);
-      return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
+      return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese, targetSeg);
     }
     if (hasLockedStep1Speaker && (targetSeg.voiceGender === 'female' || targetSeg.voiceGender === 'male')) {
       const vMetaLocked = deriveVoiceFromGender(targetSeg.voiceGender);
@@ -791,7 +791,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
       targetSeg.khmerVoiceId = targetSeg.khmerVoiceId || vMetaLocked.khmerVoiceId;
       targetSeg.voice = targetSeg.voice || vMetaLocked.voice;
       targetSeg.speakerId = targetSeg.speakerId || buildSafeSpeakerId(cleanSpk, targetSeg.voiceGender, segIdx);
-      return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
+      return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese, targetSeg);
     }
     // Standard Mode: explicit unambiguous speaker title beats noisy un-isolated YIN pitch;
     // generic/neutral characters still follow real acoustic pitch, visual gender, or AI dialogue context.
@@ -830,7 +830,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
     targetSeg.isFallback = Boolean(vMeta.isFallback);
     targetSeg.reviewNeeded = Boolean(targetSeg.reviewNeeded || vMeta.reviewNeeded);
     targetSeg.speakerId = targetSeg.speakerId || buildSafeSpeakerId(cleanSpk, targetSeg.voiceGender, segIdx);
-    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
+    return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese, targetSeg);
   }
 
   // Fast OCR ('ocr_only') Mode: prioritize Step 1 Multimodal verified speaker -> visual+acoustic evidence -> explicit role title (NEVER translate-text guess over verified Step 1 speakers!)
@@ -896,7 +896,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
     targetSeg.speakerGender = targetSeg.gender === 'female' ? 'FEMALE' : (targetSeg.gender === 'male' ? 'MALE' : 'UNKNOWN');
     targetSeg.speakerId = targetSeg.speakerId || buildSafeSpeakerId(cleanSpk, targetSeg.voiceGender, segIdx);
   }
-  return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese);
+  return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese, targetSeg);
 }
 
 /**
