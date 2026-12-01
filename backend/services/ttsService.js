@@ -768,72 +768,42 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
 /**
  * 2. បង្កើតសំឡេងតាមរយៈ Google Translate TTS Khmer (Fallback)
  */
-function synthesizeWithGoogleFallback(text, outputPath, options = {}) {
-  if (options._synthesisMeta && typeof options._synthesisMeta === "object" && !options._synthesisMeta.actualVoiceId) {
-    options._synthesisMeta.actualVoiceId = "google-km-standard";
+async function synthesizeWithGoogleFallback(text, outputPath, options = {}) {
+  const cleanText = cleanTextForTts(text).slice(0, 200);
+  if (!cleanText) throw new Error("អត្ថបទសម្រាប់បង្កើតសំឡេងទទេ (Empty text)!");
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
+  let request, response, writer, timer;
+  try {
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(cleanText)}&tl=km&client=tw-ob`;
+    const deadline = Object.assign(new Error("Google TTS request timed out"), { code: "TTS_TIMEOUT" });
+    timer = setTimeout(() => {
+      request?.destroy(deadline);
+      response?.destroy(deadline);
+      writer?.destroy(deadline);
+    }, 12000);
+    response = await new Promise((resolve, reject) => {
+      request = https.get(url, {
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+      }, resolve);
+      request.once("error", reject);
+    });
+    if (response.statusCode !== 200) {
+      response.destroy();
+      throw new Error(`Google TTS HTTP Status ${response.statusCode}`);
+    }
+    writer = fs.createWriteStream(tempPath);
+    await require("node:stream/promises").pipeline(response, writer);
+    clearTimeout(timer);
+    await validateTtsAudioFile(tempPath);
+    atomicCommitFile(tempPath, outputPath);
+    if (options._synthesisMeta) options._synthesisMeta.actualVoiceId = "google-km-standard";
+    return outputPath;
+  } finally {
+    clearTimeout(timer);
+    if (writer && !writer.closed) writer.once("close", cleanup);
+    else cleanup();
   }
-  return new Promise((resolve, reject) => {
-    const cleanText = cleanTextForTts(text).slice(0, 200);
-    if (!cleanText) {
-      return reject(new Error("អត្ថបទសម្រាប់បង្កើតសំឡេងទទេ (Empty text)!"));
-    }
-    const outDir = path.dirname(outputPath);
-    if (!fs.existsSync(outDir)) {
-      fs.mkdirSync(outDir, { recursive: true });
-    }
-
-    const randTag = crypto.randomBytes(4).toString("hex");
-    const tempFileName = `.tmp_gtts_${Date.now()}_${randTag}.mp3`;
-    const tempPath = path.join(outDir, tempFileName);
-
-    const encodedText = encodeURIComponent(cleanText);
-    const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodedText}&tl=km&client=tw-ob`;
-
-    const fileStream = fs.createWriteStream(tempPath);
-    const req = https
-      .get(
-        url,
-        {
-          headers: {
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          },
-          timeout: 12000,
-        },
-        (response) => {
-          if (response.statusCode !== 200) {
-            fileStream.close();
-            cleanupTempFile(tempPath);
-            return reject(new Error(`Google TTS HTTP Status ${response.statusCode}`));
-          }
-          response.pipe(fileStream);
-          fileStream.on("finish", async () => {
-            fileStream.close();
-            try {
-              await validateTtsAudioFile(tempPath);
-              atomicCommitFile(tempPath, outputPath);
-              resolve(outputPath);
-            } catch (valErr) {
-              cleanupTempFile(tempPath);
-              reject(valErr);
-            }
-          });
-        }
-      );
-
-    req.on("error", (err) => {
-      fileStream.close();
-      cleanupTempFile(tempPath);
-      reject(err);
-    });
-
-    req.on("timeout", () => {
-      req.destroy();
-      fileStream.close();
-      cleanupTempFile(tempPath);
-      reject(new Error("Google TTS request timed out"));
-    });
-  });
 }
 
 function resolvePriorSegmentAudioPath(segment = {}, uploadsDir = "") {
