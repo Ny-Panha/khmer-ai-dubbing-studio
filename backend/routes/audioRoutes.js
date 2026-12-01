@@ -32,7 +32,7 @@ const {
   verifyAudioFileProvenance,
   hasProvenanceVerifiedSegmentCache,
 } = require("../services/ttsService");
-const { detectSpeakerGender } = require("../models/speakerRegistry");
+const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
 const { shouldSkipNonSpeechTts } = require("../utils/translationQuality");
 const { createSynchronizedNarrationAudio, parseTimeToSec, autoStretchTtsAudio, getMediaDuration } = require("../services/ffmpegService");
 const audioSeparationService = require("../services/audioSeparationService");
@@ -358,7 +358,7 @@ router.post("/generate-audio", async (req, res) => {
   try {
     const {
       segment,
-      segments,
+      segments: inputSegments,
       voiceId: rawBodyVoiceId,
       speed: rawBodySpeed,
       rate: rawBodyRate,
@@ -372,6 +372,7 @@ router.post("/generate-audio", async (req, res) => {
       seriesId,
       episodeId,
     } = req.body;
+    let segments = inputSegments;
     const hasBodySpeed = rawBodySpeed !== undefined && rawBodySpeed !== null && rawBodySpeed !== "";
     const hasBodyRate = rawBodyRate !== undefined && rawBodyRate !== null && rawBodyRate !== "";
     const speed = hasBodySpeed ? rawBodySpeed : (hasBodyRate ? rawBodyRate : "normal");
@@ -477,7 +478,8 @@ router.post("/generate-audio", async (req, res) => {
         "unknown";
       const requestedVoice = rawBodyVoiceId || null;
       const isSegManual = Boolean(segment.userOverridden || segment.voiceAssignmentSource === "manual" || segment.voiceOverride);
-      const isManual = Boolean(req.body.forceVoice || requestedVoice || isSegManual);
+      // A normal re-TTS request includes the current voice, not a manual override.
+      const isManual = Boolean(req.body.forceVoice === true || (req.body.forceVoice === undefined && requestedVoice) || isSegManual);
       const derivedGenderVoice = segGender === "female"
         ? "km-KH-SreymomNeural"
         : (segGender === "male" ? "km-KH-PisethNeural" : null);
@@ -808,6 +810,11 @@ router.post("/generate-audio", async (req, res) => {
 
     // ករណីទី 2: Batch Generation សម្រាប់គ្រប់ឃ្លា
     if (Array.isArray(segments) && segments.length > 0) {
+      const seriesMeta = isEpisode && cleanSeries ? getSeriesMetadata(cleanSeries) : null;
+      const seriesSpeakerMap = seriesMeta?.seriesSpeakerMap || {};
+      // Normalize BEFORE the fast path so wrong-voice audio cannot be declared complete.
+      const reconciliation = reconcileCharacterVoices(segments, seriesSpeakerMap);
+      segments = reconciliation.segments;
       const fullAudioFilename = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanName}_narration_khmer.mp3`;
       const fullAudioPath = path.join(audioDir, fullAudioFilename);
 
@@ -995,6 +1002,7 @@ router.post("/generate-audio", async (req, res) => {
           rate: hasBodyRate ? rawBodyRate : undefined,
           userCustomSpeed: rawBodyUserCustomSpeed !== undefined ? Boolean(rawBodyUserCustomSpeed) : undefined,
           speakerMap,
+          seriesSpeakerMap,
           seriesId: cleanSeries,
           episodeId: cleanEpisode,
           forceRegen: Boolean(forceRegen),
