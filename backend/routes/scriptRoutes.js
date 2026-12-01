@@ -452,6 +452,7 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
               return {
                 ...orig,
                 ...(changed ? { originalKhmerText: orig.originalKhmerText || currentText, khmerTranslatedText: reviewedText, khmerText: reviewedText, khmer: reviewedText, textStatus: "retranslated", audioOutdated: true } : {}),
+                ...(match.skipTTS ? { skipTTS: true, audioOutdated: Boolean(orig.audioPath || orig.audioUrl || orig.audioFile || orig.audioOutdated) } : {}),
                 translationStyle: "compact",
                 compactReviewVersion: match.compactReviewVersion,
                 compactReviewedSource: match.compactReviewedSource,
