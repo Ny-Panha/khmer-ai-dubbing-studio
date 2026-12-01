@@ -18,6 +18,7 @@ const {
   isPlaceholderOrEmptyTtsText,
   generateSingleSegmentAudio,
   markNonSpeechSkipped,
+  hasUnresolvedCharacterVoiceConflict,
   generateBatchSegmentsAudio,
   getTtsJobProgress,
   resolvePriorSegmentAudioPath,
@@ -78,6 +79,7 @@ function doesSegmentNeedTts(seg, audioDir, batchSpeedInfo = null, batchExplicitC
     audioDir = (typeof batchSpeedInfo === 'string' && batchSpeedInfo.includes(path.sep)) ? batchSpeedInfo : path.dirname(seg?.audioPath || '');
   }
 
+  if (hasUnresolvedCharacterVoiceConflict(seg)) return true;
   if (seg.audioOutdated || seg.force || seg.forceRegen) return true;
   if (seg.ttsStatus === "pending" || seg.ttsStatus === "error" || seg.status === "tts_error") return true;
 
@@ -480,6 +482,9 @@ router.post("/generate-audio", async (req, res) => {
       const isSegManual = Boolean(segment.userOverridden || segment.voiceAssignmentSource === "manual" || segment.voiceOverride);
       // A normal re-TTS request includes the current voice, not a manual override.
       const isManual = Boolean(req.body.forceVoice === true || (req.body.forceVoice === undefined && requestedVoice) || isSegManual);
+      if (hasUnresolvedCharacterVoiceConflict(segment, { forceVoice: isManual })) {
+        return res.status(409).json({ success: false, code: 'CHARACTER_VOICE_CONFLICT', error: 'ភេទតួអង្គមិនទាន់ច្បាស់ — សូមពិនិត្យតួអង្គ ឬជ្រើសសំឡេងដោយដៃសិន' });
+      }
       const derivedGenderVoice = segGender === "female"
         ? "km-KH-SreymomNeural"
         : (segGender === "male" ? "km-KH-PisethNeural" : null);
@@ -559,6 +564,7 @@ router.post("/generate-audio", async (req, res) => {
         avatar: isFemaleVoice ? "👩" : (isUnknownVoice ? "👤" : "👨"),
         badgeColor: isFemaleVoice ? "#ec4899" : (isUnknownVoice ? "#64748b" : "#38bdf8"),
         voiceAssignmentSource: isManual ? "manual" : (isUnknownVoice ? "fallback" : (segment.voiceAssignmentSource || "automatic")),
+        ...(isManual ? { characterVoiceConflict: false } : {}),
         userOverridden: isManual ? true : Boolean(segment.userOverridden),
         isFallback: isUnknownVoice,
         reviewNeeded: isUnknownVoice || Boolean(segment.reviewNeeded),
@@ -1089,7 +1095,7 @@ router.post("/generate-audio", async (req, res) => {
         }
 
         const syncSegments = updatedSegments
-          .filter((s) => !shouldSkipNonSpeechTts(s) && s.audioPath && s.ttsStatus !== "empty_text" && fs.existsSync(s.audioPath))
+          .filter((s) => !shouldSkipNonSpeechTts(s) && !hasUnresolvedCharacterVoiceConflict(s) && s.audioPath && s.ttsStatus !== "empty_text" && fs.existsSync(s.audioPath))
           .map((s, idx) => ({
             ...s,
             audioPath: s.audioPath,
