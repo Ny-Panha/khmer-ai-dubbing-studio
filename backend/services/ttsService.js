@@ -7,7 +7,7 @@ const crypto = require("crypto");
 const { autoStretchTtsAudio, applyExactAudioSpeed, trimTtsSilence, getMediaDuration, applyInnerThoughtAudioEffect } = require("./ffmpegService");
 const { parseTimeToSec } = require("../models/timestampUtils");
 const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
-const { shouldSkipNonSpeechTts } = require("../utils/translationQuality");
+const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText } = require("../utils/translationQuality");
 
 function markNonSpeechSkipped(segment) {
   return { ...segment, skipTTS: true, ttsStatus: "skipped_non_speech", status: "skipped_non_speech", audioUrl: null, audioPath: null, audioFile: null, audioFileName: null, rawAudioPath: null, rawAudioFile: null, audioGenerated: false, audioOutdated: false, audioFileMissing: false, audioDuration: 0, audioDurationSec: 0, error: null, _failed: false, _wasNewlySynthesized: false };
@@ -904,6 +904,12 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
   const effectiveAutoStretch = Boolean(autoStretch) && !hasExplicitUserSpeed;
 
   const rawText = segment.khmer || segment.khmerText || segment.khmerTranslatedText || segment.text || "";
+  const acknowledgment = validateKhmerAcknowledgment(rawText, getSegmentChineseText(segment), segment);
+  if (!acknowledgment.valid) {
+    const err = new Error(acknowledgment.reason);
+    err.code = acknowledgment.code;
+    throw err;
+  }
   const textToSpeak = cleanTextForTts(rawText);
   if (!textToSpeak || isPlaceholderOrEmptyTtsText(rawText)) {
     throw new Error(
@@ -2014,6 +2020,13 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
       continue;
     }
     const text = seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || "";
+    const acknowledgment = validateKhmerAcknowledgment(text, getSegmentChineseText(seg), seg);
+    if (!acknowledgment.valid) {
+      results[i] = { ...seg, audioOutdated: true, ttsStatus: "error", status: "tts_error", error: acknowledgment.reason, _failed: true, _wasNewlySynthesized: false };
+      jobState.failed++;
+      jobState.completed++;
+      continue;
+    }
     const cleanedTextToSpeak = cleanTextForTts(text);
     if (!cleanedTextToSpeak || isPlaceholderOrEmptyTtsText(text)) {
       results[i] = {
