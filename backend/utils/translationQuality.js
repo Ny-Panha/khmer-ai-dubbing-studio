@@ -83,13 +83,18 @@ function getNonSpeechLabel(source = '') {
   const raw = String(source || '').normalize('NFKC').trim();
   if (!raw) return '';
   const bracketed = /^(?:\[.*\]|\(.*\)|【.*】)$/su.test(raw);
-  const inner = raw.replace(/[\[\]【】()]/gu, '');
+  const inner = raw.replace(/[\]】)]\s*[\[【(]/gu, ' ').replace(/[\[\]【】()]/gu, '');
   const compact = value => value.replace(/[\s，。！？、,.!?…~～\-—：:；;]+/gu, '');
   const classify = value => {
     const s = compact(value);
     if (!s) return '';
-    return NON_SPEECH_RULES.find(([, re]) => re.test(s))?.[0] ||
+    const direct = NON_SPEECH_RULES.find(([, re]) => re.test(s))?.[0] ||
       (bracketed ? BRACKETED_SOUND_RULES.find(([, re]) => re.test(s))?.[0] : '') || '';
+    if (direct || !bracketed) return direct;
+    // SDH labels may name the person making the sound, e.g. [小明的笑聲].
+    // Only allow this suffix match inside an explicitly bracketed cue.
+    const named = s.match(/^[\p{L}\p{M}\p{N}]{1,12}的(咳嗽声|咳嗽聲|笑声|笑聲|哭声|哭聲|呼吸声|呼吸聲|脚步声|腳步聲|喷嚏声|噴嚏聲)$/u);
+    return named ? NON_SPEECH_RULES.find(([, re]) => re.test(named[1]))?.[0] || '' : '';
   };
   // The entire cue must be recognized as a sound. Never skip just because
   // a sentence contains a sound word, e.g. 你怎么咳嗽了 or 咳咳我没事.
