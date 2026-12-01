@@ -2,13 +2,11 @@ import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { mapTimelineToSourceTime, mapSourceToTimelineTime, resolveForwardPlaybackTransition } from '../utils/timelineUtils';
 import { isAdClip } from '../utils/timelineOps';
 
-function getUnfreezeTime(curT, maxDur) {
-  const safeCur = Number.isFinite(curT) ? curT : 0;
-  const safeMax = Number.isFinite(maxDur) && maxDur > 0 ? maxDur : safeCur + 1;
-  if (safeCur >= safeMax - 0.03) {
-    return Math.max(0, safeCur - 0.005);
-  }
-  return curT + 0.005;
+// Buffering is a normal media state, not a reason to move the playhead.
+// Only retry an explicitly pending seek after a prolonged lack of progress.
+export function shouldRecoverHungSeek(video, pendingTarget, elapsedMs, attempts) {
+  return Boolean(video && !video.paused && !video.ended && video.seeking &&
+    Number.isFinite(pendingTarget) && elapsedMs >= 8000 && attempts < 1);
 }
 
 /**
@@ -509,10 +507,8 @@ export function useVideoPlayback({
     }
   }, [videoClips, isPlaying]);
 
-  // Bounded stall/hung-seek watchdog:
-  // Monitors video element during playback and paused seeks.
-  // 1. During active playback: if seeking or readyState < 3 for >= 1200ms, nudge forward to abort stalled range request.
-  // 2. While paused: if stuck in seeking for >= 400ms without progress, unfreeze by re-asserting latest seek target.
+  // A normal buffer underrun must be allowed to refill without a new seek.
+  // A genuinely hung explicit seek gets one retry at the same target.
   useEffect(() => {
     if (renderedVideo?.isProxyPreview) return undefined;
     const v = videoRef?.current;
@@ -564,15 +560,11 @@ export function useVideoPlayback({
         return;
       }
 
-      // Active playback stall recovery:
-      // If video is actively playing (!v.paused) but stuck in seeking or readyState < 3 for >= 3500ms,
-      // nudge forward to abort stalled socket and resume.
-      const isActiveStalled = !v.paused && (v.seeking || v.readyState < 3);
-      if (isActiveStalled && (nowMs - stuckSinceMs) >= 3500 && stallRecoveryCountRef.current < 3) {
+      if (shouldRecoverHungSeek(v, pendingSeekTargetRef.current, nowMs - stuckSinceMs, stallRecoveryCountRef.current)) {
         stallRecoveryCountRef.current += 1;
         stuckSinceMs = nowMs;
         const maxDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : (duration || curT + 1);
-        const unfreezeTarget = getUnfreezeTime(curT, maxDur);
+        const unfreezeTarget = Math.max(0, Math.min(maxDur, pendingSeekTargetRef.current));
         hasSeekedRef.current = true;
         pendingSeekTargetRef.current = unfreezeTarget;
         pendingSeekStartedMsRef.current = nowMs;
