@@ -372,7 +372,7 @@ export function usePlayerAudioSync({
 
     // Keep preload window compact & bounded so segment audio fetches never saturate the 6-connection HTTP/1.1 pool
     const activeVideo = videoRef?.current;
-    if (activeVideo && (activeVideo.seeking || activeVideo.readyState < 3)) return;
+    if (activeVideo && (activeVideo.seeking || activeVideo.readyState < 3 || videoBufferingRef.current)) return;
 
     const lookAheadSec = 6;
     const maxClips = 6;
@@ -1001,9 +1001,10 @@ export function usePlayerAudioSync({
     }
 
     const v = videoRef?.current;
+    const canAdvance = Boolean(isPlaying && v && !v.paused && !v.seeking && v.readyState >= 3 && !videoBufferingRef.current);
     const isLoopBgm = Boolean(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl);
     const hasExtBg = isLoopBgm || Boolean(cleanBgAudioUrl && effectiveDemucsEnabled);
-    if (isPlaying) {
+    if (canAdvance) {
       if (cleanBgAudioRef.current && hasExtBg) {
         const bg = cleanBgAudioRef.current;
         if (v && Number.isFinite(v.currentTime)) {
@@ -1027,7 +1028,7 @@ export function usePlayerAudioSync({
     const a = narrationAudioRef.current;
     if (!a || !audioGenerated || !fullAudioUrl || hasSegmentAudios) return;
 
-    if (isPlaying) {
+    if (canAdvance) {
       const targetTime = (v && Array.isArray(videoClips) && videoClips.length > 0)
         ? (mapSourceToTimelineTime(v.currentTime || 0, videoClips) ?? currentTimeRef.current)
         : currentTimeRef.current;
@@ -1279,6 +1280,9 @@ export function usePlayerAudioSync({
       if (v.paused || videoBufferingRef.current) return;
       videoBufferingRef.current = true;
       handlePause();
+      webAudioSchedulerRef.current?.lruCache.cancelPending();
+      for (const probe of leadingSilenceInflightRef.current.values()) probe.abort();
+      leadingSilenceInflightRef.current.clear();
     };
     const handlePlaying = () => {
       if (!videoBufferingRef.current) return;
