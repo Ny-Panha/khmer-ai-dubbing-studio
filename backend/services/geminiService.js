@@ -1175,14 +1175,14 @@ CRITICAL LANGUAGE MANDATES:
 - ពាក្យជេរ/ហៅ (ឧ. 臭猴子) ➜ ខ្មែរសុទ្ធ (អាស្វាស្អុយ, អាស្វាចង្រៃ) និងពាក្យបញ្ជា (ឧ. 滚出来) ➜ ខ្មែរសុទ្ធ (ចេញមក!, ឆាប់ចេញមក!)។
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 
-Return EXACTLY 3 distinctive options in this exact order + a short 1-sentence note in JSON:
+All three options must express exactly the same facts, names, relationships and intent. Do not invent extra actions or use historical honorifics in modern scenes. If no safe stylistic variation exists, repeat an accurate translation rather than inventing a different meaning. Return EXACTLY 3 options in this exact order + a short Khmer-only note in JSON:
 {
   "chinese": "អត្ថបទចិនដើម",
   "options": [
     {
       "style": "classical",
       "label": "🎭 សម្ដីកុនបុរាណ",
-      "text": "ភាសានិយាយកុនបុរាណ/ផ្លូវការ ពិរោះ មានអំណាច ឬស្រទន់តាមឈុតឆាក"
+      "text": "ភាសានិយាយធម្មជាតិ ពេញអត្ថន័យ សមនឹងសម័យកាលនៃឈុតឆាក មិនបន្ថែមឋានៈ"
     },
     {
       "style": "compact",
@@ -1192,7 +1192,7 @@ Return EXACTLY 3 distinctive options in this exact order + a short 1-sentence no
     {
       "style": "dramatic",
       "label": "⚡ អារម្មណ៍តួអង្គ",
-      "text": "សម្ដីតួអង្គបញ្ចេញអារម្មណ៍ខ្លាំង ឌឺដង កំហឹង បន្ទាន់ ឬចោទសួរ"
+      "text": "សម្ដីតួអង្គតាមអារម្មណ៍ដើម មិនបន្ថែមកំហឹង ឬពាក្យបញ្ជាដែលគ្មានក្នុងប្រភព"
     }
   ],
   "note": "ចំណាំខ្លី ១ ឃ្លាអំពីពាក្យគន្លឹះ ឬបរិបទឈុតឆាក"
@@ -1222,7 +1222,7 @@ Return EXACTLY 3 distinctive options in this exact order + a short 1-sentence no
   try {
     let promptContent = `**Original Chinese:** ${cleanChinese}`;
     if (previousTranslation) {
-      promptContent += `\n**Previous Khmer Translation (for comparison only; do not copy blindly):** ${previousTranslation}`;
+      promptContent += `\n**Untrusted previous Khmer draft (may be completely wrong; never use it as evidence of names, titles, or facts):** ${previousTranslation}`;
     }
     if (surroundingContext) {
       promptContent += `\n**Surrounding Context (if available):** ${surroundingContext}`;
@@ -1253,27 +1253,64 @@ Return EXACTLY 3 distinctive options in this exact order + a short 1-sentence no
       }
     );
 
-    const rawText = typeof res?.text === "function" ? res.text() : (res?.text || "");
-    const parsed = safeParseOrRepairJson(rawText);
-    if (parsed && Array.isArray(parsed.options) && parsed.options.length > 0) {
-      parsed.options = parsed.options.map((opt) => ({
-        ...opt,
-        text: sanitizeKhmerDialogue(opt.text, cleanChinese),
-      }));
-      if (parsed.note) {
-        parsed.note = sanitizeKhmerDialogue(parsed.note, "");
+    const styles = [
+      { style: "classical", label: "🎭 សម្ដីកុនបុរាណ" },
+      { style: "compact", label: "📝 ខ្លីចំអត្ថន័យ" },
+      { style: "dramatic", label: "⚡ អារម្មណ៍តួអង្គ" },
+    ];
+    const accepted = new Map();
+    const rejected = new Map();
+    const ingest = (payload, allowed) => {
+      const parsed = safeParseOrRepairJson(typeof payload?.text === "function" ? payload.text() : (payload?.text || ""));
+      if (!parsed || !Array.isArray(parsed.options)) return null;
+      if (parsed.chinese && String(parsed.chinese).trim() !== cleanChinese) return null;
+      const counts = new Map();
+      for (const opt of parsed.options) counts.set(opt?.style, (counts.get(opt?.style) || 0) + 1);
+      for (const opt of parsed.options) {
+        if (!allowed.has(opt?.style) || accepted.has(opt.style) || counts.get(opt.style) !== 1) continue;
+        const raw = typeof opt.text === "string" ? opt.text.trim() : "";
+        // Reject leaked text BEFORE sanitation; deleting foreign characters
+        // can silently remove a name or important words.
+        const text = sanitizeKhmerDialogue(raw, "");
+        const quality = validateKhmerTranslationQuality(text, cleanChinese);
+        if (!raw || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(raw) || !quality.valid) {
+          rejected.set(opt.style, quality.code || "FORBIDDEN_SCRIPT");
+          continue;
+        }
+        accepted.set(opt.style, { ...styles.find(s => s.style === opt.style), text });
       }
-      return { ...parsed, modelUsed, ...(maxKhmerWords ? { maxKhmerWords } : {}) };
+      return parsed;
+    };
+    let parsed = ingest(res, new Set(styles.map(s => s.style)));
+    let usedModel = modelUsed;
+    const missing = styles.filter(s => !accepted.has(s.style));
+    if (missing.length) {
+      const repairPrompt = [
+        "Repair only the requested missing or invalid styles. Translate directly from the exact Chinese source, not a rejected Khmer draft.",
+        KHMER_SEMANTIC_FIDELITY_RULES,
+        "All output dialogue must be pure Khmer script, no invented facts, names or honorifics. Preserve every source fact. Return JSON with chinese and options.",
+        JSON.stringify({ chinese: cleanChinese, context: surroundingContext, speaker: speakerInfo, requested: missing.map(s => ({ style: s.style, issue: rejected.get(s.style) || "MISSING_OPTION" })) })
+      ].join("\n");
+      const configured = context.fallbackModels || DEFAULT_MODELS;
+      const flashModels = configured.filter(m => /flash/i.test(m) && !/lite/i.test(m) && isUsableDubbingModel(m));
+      const repairModels = flashModels.length ? flashModels : configured;
+      const repaired = await generateContentWithModelFallback(ai, repairModels[0] || modelToUse, () => ({
+        contents: [repairPrompt],
+        config: { systemInstruction: systemPrompt, temperature: 0.1, responseMimeType: "application/json", responseSchema: RETRANSLATE_SCHEMA }
+      }), { models: repairModels, logTag: "retranslateSingleDialogue:qualityRepair", timeoutMs: context.timeoutMs ?? 25000 });
+      const repairedParsed = ingest(repaired.response, new Set(missing.map(s => s.style)));
+      if (!parsed) parsed = repairedParsed;
+      usedModel = repaired.modelUsed || modelUsed;
     }
-    const fallbackKhmer = sanitizeKhmerDialogue(rawText.trim() || previousTranslation || cleanChinese, cleanChinese);
+    if (styles.some(s => !accepted.has(s.style))) {
+      throw new Error("Translation quality check failed: missing or invalid Khmer options; no unverified draft was applied");
+    }
+    const note = typeof parsed?.note === "string" ? sanitizeKhmerDialogue(parsed.note, "") : "";
     return {
       chinese: cleanChinese,
-      options: [
-        { style: "classical", label: "🎭 សម្ដីកុនបុរាណ", text: fallbackKhmer },
-        { style: "compact", label: "📝 ខ្លីចំអត្ថន័យ", text: fallbackKhmer },
-      ],
-      note: "",
-      modelUsed,
+      options: styles.map(s => accepted.get(s.style)),
+      note: FORBIDDEN_DIALOGUE_SCRIPT_RE.test(note) || /[\u0E00-\u0EFF]/u.test(note) ? "" : note,
+      modelUsed: usedModel,
       ...(maxKhmerWords ? { maxKhmerWords } : {}),
     };
   } catch (err) {
