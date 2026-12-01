@@ -574,11 +574,12 @@ function resolveSegmentSpeed(segment = {}, options = {}) {
 
 let cachedEdgeTtsCliAvailable = null;
 let edgeTtsRateLimitCooldownUntil = 0;
-let interactiveEdgeActive = false;
 let edgeRateLimitStreak = 0;
 const edgeQueue = createTtsQueue({
+  concurrency: process.env.EDGE_TTS_CONCURRENCY || 4,
+  isNetworkError: err => err?.code !== 'TTS_BUSY' && err?.code !== 'TTS_CANCELLED' && isTransientTtsError(err),
   getCooldownError: () => edgeTtsRateLimitCooldownUntil > Date.now() ? createEdgeCooldownError() : null,
-  onTiming: ({ interactive, queueMs, providerMs, retryCount }) => console.log(`[TTS timing] ${interactive ? 'single' : 'batch'} queue=${queueMs}ms provider=${providerMs}ms retry=${retryCount}`),
+  onTiming: ({ interactive, queueMs, providerMs, retryCount, active, limit, maxConcurrency }) => console.log(`[TTS timing] ${interactive ? 'single' : 'batch'} queue=${queueMs}ms provider=${providerMs}ms retry=${retryCount} active=${active} limit=${limit}/${maxConcurrency}`),
 });
 
 function isEdgeTtsCliAvailable() {
@@ -682,10 +683,13 @@ function registerEdgeRateLimit(err, now = Date.now()) {
   const raw = headers?.get?.('retry-after') ?? headers?.['retry-after'] ?? headers?.['Retry-After'];
   const seconds = raw == null || raw === '' ? NaN : Number(raw);
   const date = Number.isFinite(seconds) ? NaN : Date.parse(raw);
-  edgeRateLimitStreak = Math.min(edgeRateLimitStreak + 1, 4);
+  // Concurrent 429 responses belong to one pressure event; don't multiply the
+  // fallback delay per worker. A new rejection after cooldown escalates it.
+  if (edgeTtsRateLimitCooldownUntil <= now) edgeRateLimitStreak = Math.min(edgeRateLimitStreak + 1, 4);
   const fallbackMs = Math.min(60000, 10000 * 2 ** (edgeRateLimitStreak - 1));
   const delay = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 :
-    Number.isFinite(date) ? Math.max(0, date - now) : fallbackMs;
+    Number.isFinite(date) ? Math.max(0, date - now) :
+    edgeTtsRateLimitCooldownUntil > now ? edgeTtsRateLimitCooldownUntil - now : fallbackMs;
   edgeTtsRateLimitCooldownUntil = Math.max(edgeTtsRateLimitCooldownUntil, now + Math.max(1000, delay));
   return createEdgeCooldownError(now);
 }
@@ -704,11 +708,7 @@ function normalizeEdgeError(err) {
 // replacing the published clip. Do not race a second provider on timeout.
 async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, pitch, options = {}) {
   if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
-  if (interactiveEdgeActive) {
-    throw Object.assign(new Error('Another clip is generating voice'), { code: 'TTS_BUSY', status: 503, retryAfterSec: 2 });
-  }
   const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
-  interactiveEdgeActive = true;
   let timer, expired = false, pending = null;
   try {
     const started = Date.now();
@@ -746,11 +746,10 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
     clearTimeout(timer);
     if (expired && pending) {
       // Keep the private workspace until the late provider settles.
-      const release = () => { cleanup(); interactiveEdgeActive = false; };
-      pending.then(release, release);
+      const settling = pending.then(cleanup, cleanup);
+      options.holdUntil?.(settling);
     } else {
       cleanup();
-      interactiveEdgeActive = false;
     }
   }
 }
@@ -758,9 +757,7 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
 // Only the edited-text interactive path uses Python. Batch and other
 // callers retain their current transport. Both share the same rate gate.
 async function synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, pitch, options = {}) {
-  if (interactiveEdgeActive) {
-    throw Object.assign(new Error('Previous Edge TTS request still active'), { code: 'TTS_BUSY', status: 503, retryAfterSec: 2 });
-  }
+  if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
   const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
   try {
     await runPythonEdgeTts({ text, voiceId, outputPath: tempPath, rate, pitch });
@@ -780,11 +777,13 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
   const cleanText = cleanTextForTts(text);
   if (!cleanText) throw new Error("អត្ថបទសម្រាប់បង្កើតសំឡេងទទេ (Empty text)!");
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  return edgeQueue.run(async () => {
+  return edgeQueue.run(async ({ holdUntil } = {}) => {
+    const started = Date.now();
+    const providerOptions = { ...options, holdUntil };
     const result = options.interactive === true && options.batch !== true
-      ? await synthesizeEditedTextWithPython(cleanText, voiceId, outputPath, rate, pitch, options)
-      : await synthesizeInteractivePreferred(cleanText, voiceId, outputPath, rate, pitch, options);
-    edgeRateLimitStreak = 0;
+      ? await synthesizeEditedTextWithPython(cleanText, voiceId, outputPath, rate, pitch, providerOptions)
+      : await synthesizeInteractivePreferred(cleanText, voiceId, outputPath, rate, pitch, providerOptions);
+    if (edgeTtsRateLimitCooldownUntil <= started) edgeRateLimitStreak = 0;
     return result;
   }, { interactive: options.batch !== true, signal: options.signal });
 }
@@ -2034,13 +2033,12 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
 
   // Base concurrency: 4 if pending >= 8, else 3 (bounded between 1 and 6)
   const userRequestedConcurrency = Number(options.concurrency);
-  const baseConcurrency = !isNaN(userRequestedConcurrency) && userRequestedConcurrency > 0
-    ? Math.max(1, Math.min(6, userRequestedConcurrency))
-    : (pendingIndices.length >= 8 ? 4 : 3);
-
-  let activeConcurrency = baseConcurrency;
-  let consecutiveErrors = 0;
-  let consecutiveSuccesses = 0;
+  const baseConcurrency = Math.min(edgeQueue.stats().maxConcurrency,
+    Number.isFinite(userRequestedConcurrency) && userRequestedConcurrency > 0
+      ? Math.max(1, Math.min(6, Math.floor(userRequestedConcurrency)))
+      : (pendingIndices.length >= 8 ? 4 : 3));
+  // The shared queue owns all upstream concurrency/backoff. Workers may still
+  // perform cache lookup and local audio processing in parallel.
 
   console.log(
     `[TTSService] 🎙️ ចាប់ផ្តើមបង្កើតសំឡេងខ្មែរចំនួន ${segments.length} ឃ្លា (${pendingIndices.length} pending, Concurrency: ${baseConcurrency}, Job: ${jobKey}, BatchRate: ${batchSpeedInfo.valid ? batchSpeedInfo.rate : 'INVALID'})...`
@@ -2054,12 +2052,6 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
       if (jobState.aborted || options.signal?.aborted) {
         console.log(`[TTSService] 🛑 TTS Generation stopped/killed for ${jobKey}`);
         break;
-      }
-
-      // If concurrency was backed off due to network errors, let higher-index workers yield
-      if (workerId >= activeConcurrency) {
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        if (workerId >= activeConcurrency) continue;
       }
 
       const currentQueuePos = nextPendingIndex++;
@@ -2126,32 +2118,14 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
 
         const wasNewlySynth = Boolean(results[idx]?._wasNewlySynthesized);
         if (wasNewlySynth) {
-          consecutiveSuccesses++;
-          consecutiveErrors = 0;
-          if (consecutiveSuccesses >= 5 && activeConcurrency < baseConcurrency) {
-            activeConcurrency = baseConcurrency;
-          }
-          // Small pacing delay between network Edge TTS requests to avoid bursting WebSocket
-          const pacingDelay = consecutiveErrors > 0 ? 250 : 35;
-          await new Promise((resolve) => setTimeout(resolve, pacingDelay));
+          await new Promise((resolve) => setTimeout(resolve, 35));
         }
 
         const completedCount = jobState.completed;
         const pct = Math.round((completedCount / segments.length) * 100);
         console.log(`[TTSService] 🎙️ [${completedCount}/${segments.length}] (${pct}%) Seg #${seg.id || idx + 1}: "${cleanedTextToSpeak.substring(0, 30)}..." [${results[idx]?.voiceId || 'Neural'}, rate=${perSegOptions.rate || '+0%'}, fit=${perSegOptions.autoStretch}${wasNewlySynth ? '' : ' (cached)'}]`);
       } catch (err) {
-        consecutiveErrors++;
-        consecutiveSuccesses = 0;
         const is429 = isRateLimit429Error(err);
-        // Adaptive bounded concurrency backoff on 429 / network errors
-        if (is429 && activeConcurrency > 1) {
-          console.warn(`[TTSService] ⚠️ Edge TTS 429 rate limit detected — throttling concurrency to 1 with backoff`);
-          activeConcurrency = 1;
-          // The shared queue owns the provider cooldown; do not extend it here.
-        } else if (consecutiveErrors >= 2 && activeConcurrency > 2) {
-          console.warn(`[TTSService] ⚠️ Network pressure detected (${consecutiveErrors} consecutive errors) — backing off concurrency to 2`);
-          activeConcurrency = 2;
-        }
 
         const isEmptyErr = err.message && (err.message.includes("Empty text") || err.message.includes("ទទេ"));
         if (isEmptyErr) {
