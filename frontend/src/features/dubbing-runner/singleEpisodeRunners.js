@@ -1045,7 +1045,7 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
           options: { style: 'compact', smartReview: true },
           signal,
         });
-        if (!result?.success || !Array.isArray(result.segments) || result.segments.length !== slice.length || result.segments.some((s, idx) => String(s.id) !== String(slice[idx].id) || s.compactReviewVersion !== 'v8' || s.translationStyle !== 'compact' || !String(s.khmerTranslatedText || s.khmerText || s.khmer || '').trim())) {
+        if (!result?.success || !Array.isArray(result.segments) || result.segments.length !== slice.length || result.segments.some((s, idx) => String(s.id) !== String(slice[idx].id) || s.compactReviewVersion !== 'v10_context_fidelity' || s.translationStyle !== 'compact' || !String(s.khmerTranslatedText || s.khmerText || s.khmer || '').trim())) {
           throw new Error('Compact response did not validate all requested cues');
         }
         result.segments.forEach((s, idx) => {
