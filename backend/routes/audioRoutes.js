@@ -32,6 +32,7 @@ const {
   writeAudioProvenance,
   verifyAudioFileProvenance,
   hasProvenanceVerifiedSegmentCache,
+  normalizeEdgeError,
 } = require("../services/ttsService");
 const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
 const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText } = require("../utils/translationQuality");
@@ -1273,7 +1274,16 @@ router.post("/generate-audio", async (req, res) => {
     res.status(400).json({ success: false, error: "សូមបញ្ជូន segment ឬ segments!" });
   } catch (err) {
     console.error("TTS Error:", err);
-    if (err.code === "TTS_TIMEOUT") return res.status(504).json({ success: false, code: err.code, error: "សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកឃ្លានេះម្ដងទៀត" });
+    const upstream = ['TTS_RATE_LIMIT', 'TTS_BUSY', 'TTS_TIMEOUT'].includes(err.code) ? err : normalizeEdgeError(err);
+    if (upstream.code === 'TTS_RATE_LIMIT' || upstream.code === 'TTS_BUSY') {
+      const retryAfterSec = upstream.retryAfterSec || 2;
+      res.set('Retry-After', String(retryAfterSec));
+      const message = upstream.code === 'TTS_RATE_LIMIT'
+        ? 'Microsoft Edge TTS កំណត់ចំនួន Request — សូមសាកម្ដងទៀតក្រោយ ' + retryAfterSec + ' វិនាទី'
+        : 'កំពុងបង្កើតសំឡេងឃ្លាផ្សេង — សូមសាកម្ដងទៀតក្រោយ ' + retryAfterSec + ' វិនាទី';
+      return res.status(upstream.status).json({ success: false, code: upstream.code, retryAfterSec, error: message });
+    }
+    if (upstream.code === "TTS_TIMEOUT") return res.status(504).json({ success: false, code: upstream.code, error: "សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកឃ្លានេះម្ដងទៀត" });
     if (err.message && (err.message.includes("Empty text") || err.message.includes("ទទេ"))) {
       return res.status(400).json({ success: false, error: err.message, message: err.message });
     }
