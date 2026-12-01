@@ -26,16 +26,17 @@ function buildBody(videoUrl, clips, segments, settings, aspectRatio, logo, stem,
   });
 }
 
-export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments, settings, logo, framing, keyframes, aspectRatio, stem, active }) {
+// Pin the source AND its audio/mapping status together for a playback session.
+export function selectProxyPlaybackSnapshot(previous, candidate, playing) {
+  return playing && previous?.sourceKey === candidate.sourceKey && previous?.base === candidate.base
+    ? previous : candidate;
+}
+
+export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments, settings, logo, framing, keyframes, aspectRatio, stem, active, videoRef }) {
   const [result, setResult] = useState(null);
   const [epoch, setEpoch] = useState(0);
-  const prevEpRef = useRef(null);
-  const lastValidProxyUrlRef = useRef(null);
+  const publishedRef = useRef(null);
   const sourceKey = JSON.stringify([seriesId, episodeId, videoUrl]);
-  if (prevEpRef.current !== sourceKey) {
-    prevEpRef.current = sourceKey;
-    lastValidProxyUrlRef.current = proxyCache.get(sourceKey)?.value?.url || null;
-  }
 
   const invalidate = useCallback(() => {
     proxyCache.delete(sourceKey);
@@ -65,8 +66,8 @@ export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments
     async function check(revision) {
       try {
         const isPlayingLive = typeof window !== 'undefined' && Boolean(window.__timelineIsPlaying);
-        if (!revision && isPlayingLive) {
-          timer = setTimeout(() => check(null), 3000);
+        if (isPlayingLive || (videoRef?.current && !videoRef.current.paused)) {
+          timer = setTimeout(() => check(revision), revision ? 12000 : 3000);
           return;
         }
         const body = revision ? null : getBody();
@@ -111,21 +112,24 @@ export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments
       }
     }
     const cached = proxyCache.get(sourceKey);
-    const cachedRevision = cached?.epoch === epoch ? cached.value?.revision : null;
+    const cachedRevision = cached?.epoch === epoch && cached.spec === spec ? cached.value?.revision : null;
     // A transient navigation target should never enqueue a full timeline render.
     timer = setTimeout(() => check(cachedRevision || null), cachedRevision ? 2500 : 1200);
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [base, sourceKey, spec, epoch]);
+  }, [base, sourceKey, spec, epoch, videoRef]);
 
   const cachedEntry = proxyCache.get(sourceKey);
   const value = result?.sourceKey === sourceKey && result.base === base
     ? (result.spec === spec && result.epoch === epoch ? result.value : { state: 'queued', queuedSeconds: 0 })
-    : (cachedEntry && cachedEntry.epoch === epoch ? cachedEntry.value : null);
-  if (value?.state === 'fresh' && value?.url) {
-    lastValidProxyUrlRef.current = value.url;
-  }
-  const effectiveProxyUrl = value?.state === 'fresh' ? value.url : lastValidProxyUrlRef.current;
+    : (cachedEntry && cachedEntry.epoch === epoch && cachedEntry.spec === spec ? cachedEntry.value : null);
+  // An outdated proxy is not a valid live source after an edit; use the raw
+  // preview until the requested revision is fresh. While playing, keep the
+  // entire previous snapshot rather than mixing old video and new audio mode.
+  const effectiveProxyUrl = base && value?.state === 'fresh' ? value.url : null;
   const media = useMemo(() => effectiveProxyUrl
     ? { outputVideoUrl: effectiveProxyUrl, aspectRatio, isProxyPreview: true } : null, [effectiveProxyUrl, aspectRatio]);
-  return { value, media, invalidate };
+  const playing = Boolean(videoRef?.current && !videoRef.current.paused && !videoRef.current.ended);
+  const snapshot = selectProxyPlaybackSnapshot(publishedRef.current, { sourceKey, base, value: base ? value : null, media }, playing);
+  publishedRef.current = snapshot;
+  return { value: snapshot.value, media: snapshot.media, invalidate };
 }
