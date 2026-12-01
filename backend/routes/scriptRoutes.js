@@ -1,4 +1,5 @@
 const express = require("express");
+const { validateKhmerAcknowledgment } = require("../utils/translationQuality");
 const fs = require("fs");
 const path = require("path");
 const { uploadsDir, getFileSha256, resolveMediaFile } = require("../utils/pathUtils");
@@ -486,7 +487,7 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
               const hasSource = Boolean(String(seg.originalChineseText || seg.chineseText || seg.originalText || seg.spokenAudioText || '').trim());
               if (targetOptions.smartReview) {
                 const text = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || "");
-                return !sourceText(seg) || seg.userAdded || (seg.compactReviewVersion === "v10_context_fidelity" && seg.compactReviewedSource === sourceText(seg) && seg.compactReviewedText === text && Boolean(text.trim()));
+                return !sourceText(seg) || seg.userAdded || (seg.compactReviewVersion === "v10_context_fidelity" && seg.compactReviewedSource === sourceText(seg) && seg.compactReviewedText === text && Boolean(text.trim()) && validateKhmerAcknowledgment(text, sourceText(seg), seg).valid);
               }
               return !hasSource || seg.translationStyle === 'compact';
             });
