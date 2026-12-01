@@ -103,6 +103,7 @@ export default function VoiceSettings({
   const [isPlayingTest, setIsPlayingTest] = useState(false);
   const [playingSegmentId, setPlayingSegmentId] = useState(null);
   const [regeneratingId, setRegeneratingId] = useState(null);
+  const [regenCooldownMap, setRegenCooldownMap] = useState({});
   const singleRegenInFlightRef = useRef(new Set());
   const activeRegenScopeRef = useRef('');
   const regenScope = JSON.stringify([seriesId, episodeId, selectedVideo?.fileName]);
@@ -248,6 +249,7 @@ export default function VoiceSettings({
   useEffect(() => {
     setRegeneratingId(null);
     setRegenStatusMap({});
+    setRegenCooldownMap({});
   }, [regenScope]);
   const [autoplayBlockedId, setAutoplayBlockedId] = useState(null);
   const [playbackErrorMap, setPlaybackErrorMap] = useState({});
@@ -896,7 +898,9 @@ export default function VoiceSettings({
     try {
       let res = null;
       if (onRegenerateSegment) {
-        res = await onRegenerateSegment(segId, null, effectiveIndex, overrideText);
+        res = await onRegenerateSegment(segId, null, effectiveIndex, overrideText, deadline => {
+          if (sameScope()) setRegenCooldownMap(prev => ({ ...prev, [segKey]: deadline }));
+        });
       } else if (onUpdateSegmentText) {
         const seg = scriptData?.segments?.[effectiveIndex];
         const text = (typeof overrideText === 'string' && overrideText.trim())
@@ -905,6 +909,10 @@ export default function VoiceSettings({
         res = await onUpdateSegmentText(segId, text, true, effectiveIndex);
       }
       if (!sameScope()) return;
+      if (res?.cancelled) {
+        setRegenStatusMap(prev => ({ ...prev, [segKey]: 'text_updated' }));
+        return;
+      }
       if (res && (res.audioUrl || res.audioPath || res.audioFile)) {
         setRegenStatusMap((prev) => ({ ...prev, [segKey]: 'voice_updated' }));
         if (selectedSegment && (String(selectedSegment.id) === segKey || selectedSegmentIndex === effectiveIndex)) {
@@ -1034,6 +1042,7 @@ export default function VoiceSettings({
             onSingleRegen={handleSingleRegen}
             onTranslateSegment={onTranslateSegment}
             regeneratingId={regeneratingId}
+            regenRetryAt={regenCooldownMap[String(selectedSegment?.id ?? selectedSegmentIndex)] || null}
             regenStatus={regenStatusMap[String(selectedSegment?.id ?? selectedSegmentIndex)] || selectedSegment?.textStatus}
             onSplitSegment={onSplitSegment}
             onClipVoiceChange={handleClipVoiceChange}
