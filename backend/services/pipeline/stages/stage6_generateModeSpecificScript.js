@@ -11,6 +11,9 @@ const { isAuthOrInvalidKeyError, isQuotaOrRateLimitError } = require('../../gemi
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
   stripPunctuationForSpeech,
+  getNonSpeechLabel,
+  shouldSkipNonSpeechTts,
+  getSegmentChineseText,
   EXPRESSIVE_KHMER_DUBBING_RULES,
   KHMER_SEMANTIC_FIDELITY_RULES,
   KHMER_TRANSLATION_POLICY_VERSION,
@@ -288,6 +291,14 @@ async function generateModeSpecificScript({
       } catch (_) {}
     };
 
+    // Resolve sound-only cues locally before cache lookup and every model batch.
+    for (const s of dialogueList) {
+      if (hasManualTextOverride(s) || !shouldSkipNonSpeechTts(s)) continue;
+      const label = getNonSpeechLabel(getSegmentChineseText(s) || s.spokenAudioText);
+      Object.assign(s, { khmerTranslatedText: label, khmerText: label, khmer: label,
+        translationStatus: 'translated', skipTTS: true });
+    }
+
     // Smart Translation Cache: reuse verified translations for unchanged Chinese dialogue
     let cachedHitsCount = 0;
     if (canUseCache) {
@@ -365,6 +376,7 @@ async function generateModeSpecificScript({
       const pendingBatchEntries = [];
       for (let idx = 0; idx < batchSlice.length; idx++) {
         const s = batchSlice[idx];
+        if (shouldSkipNonSpeechTts(s) && !hasManualTextOverride(s)) continue;
         const segCn = s?.originalChineseText || s?.chineseText || s?.originalText || '';
         const needsTranslation =
           !s?.khmerTranslatedText ||
