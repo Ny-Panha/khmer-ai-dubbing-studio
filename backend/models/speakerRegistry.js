@@ -1110,7 +1110,91 @@ function getVoiceForGender(gender = "male") {
   return "km-KH-PisethNeural"; // សំឡេងពិសិដ្ឋ
 }
 
+// Identity-scoped voice consistency. Never merge generic roles or infer a
+// character solely from pitch, gender, a neighboring cue, or a display name.
+function reconcileCharacterVoices(segments = [], seriesMap = {}) {
+  const out = segments.map(s => ({ ...s }));
+  const manual = s => Boolean(s.userOverridden || s.manualCharacterOverridden || s.voiceOverride || s.voiceAssignmentSource === 'manual');
+  const gender = s => {
+    const g = String(s.voiceGender || s.speakerGender || s.gender || '').toLowerCase();
+    return g === 'male' || g === 'female' ? g : '';
+  };
+  const voice = s => s.voiceOverride || s.khmerVoiceId || s.voiceId || s.voice || '';
+  const stableKey = s => {
+    const id = String(s.characterId || '').trim();
+    const name = String(s.speakerName || s.speaker || s.name || '').trim();
+    if (!id || /^(?:spk_review_|char_review_|spk_ocr_|char_ocr_|char_unnamed_|spk_unnamed_)/i.test(id)) return '';
+    if (!name || isPlaceholderSpeakerName(name) || isGenericSpeakerName(name) || isEpisodicRoleSpeakerName(name)) return '';
+    if (s.hasMultipleSpeakers || s.deliveryType === 'narration') return '';
+    return id;
+  };
+  const verified = s => !s.speakerReviewNeeded && !s.unverifiedSpeaker &&
+    (s.speakerVerified === true || s.speakerStatus === 'verified' || s.voiceAssignmentSource === 'multimodal_verified' || s.voiceAssignmentSource === 'series_glossary');
+  const confidence = s => Number(s.voiceGenderConfidence ?? s.speakerConfidence ?? s.genderConfidence ?? 0);
+  const identity = s => Number(s.characterIdentityConfidence ?? 0);
+  const groups = new Map();
+  for (const s of out) {
+    const key = stableKey(s);
+    if (!key) continue;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(s);
+  }
+  let changedCount = 0, conflictCount = 0;
+  for (const [key, group] of groups) {
+    const trusted = Object.values(seriesMap || {}).filter(s => s && stableKey(s) === key &&
+      (!s.seriesId || group.every(c => !c.seriesId || String(c.seriesId) === String(s.seriesId))) &&
+      gender(s) && voice(s) && (s.manualCharacterOverridden || (s.voiceAssignmentSource === 'series_glossary' && s.hasVerifiedName === true && confidence(s) >= .85 && identity(s) >= .85)));
+    const trustedVoices = new Set(trusted.map(voice));
+    const trustedGenders = new Set(trusted.map(gender));
+    const votes = { male: 0, female: 0 };
+    for (const s of group) {
+      if (!manual(s) && verified(s) && gender(s) && confidence(s) >= .85 && identity(s) >= .8) votes[gender(s)]++;
+    }
+    const total = votes.male + votes.female;
+    const majority = votes.male > votes.female ? 'male' : 'female';
+    const anchor = trustedVoices.size === 1 && trustedGenders.size === 1 ? trusted[0] : null;
+    const winner = anchor ? gender(anchor) : total >= 2 && votes[majority] / total >= .75 ? majority : '';
+    const contradictory = votes.male > 0 && votes.female > 0;
+    for (const s of group) {
+      if (manual(s)) continue;
+      const g = gender(s);
+      // Strong conflicting evidence might mean a wrong character ID. Preserve
+      // existing assignment and flag it for focused review instead of forcing it.
+      const conflict = (anchor && g && g !== winner) || (contradictory && (!winner || (g && g !== winner))) ||
+        (trustedVoices.size > 1 || trustedGenders.size > 1);
+      if (conflict && (identity(s) < .8 || confidence(s) >= .8 || !verified(s) || !winner || trustedVoices.size > 1 || trustedGenders.size > 1)) {
+        s.characterVoiceConflict = true;
+        s.speakerReviewNeeded = true;
+        s.speakerVerified = false;
+        s.speakerStatus = 'review_needed';
+        s.unverifiedSpeaker = true;
+        s.reviewNeeded = true;
+        conflictCount++;
+        continue;
+      }
+      if (!winner || !verified(s) || identity(s) < .8) continue;
+      const target = anchor ? voice(anchor) : getDefaultVoiceForGender(winner);
+      const old = voice(s);
+      const actual = s.actualVoiceId || s.rawVoiceId || old;
+      if (old !== target || (actual && actual !== target)) {
+        changedCount++;
+        s.audioOutdated = true;
+        s.ttsStatus = 'outdated';
+      }
+      const profile = getVoiceProfile(winner, target);
+      Object.assign(s, {
+        voiceGender: winner, gender: winner, speakerGender: winner.toUpperCase(),
+        voiceId: target, khmerVoiceId: target, voice: target,
+        voiceLabel: profile.voiceLabel, avatar: profile.avatar, badgeColor: profile.badgeColor,
+        characterVoiceLocked: true, characterVoiceConflict: false,
+      });
+    }
+  }
+  return { segments: out, changedCount, conflictCount };
+}
+
 module.exports = {
+  reconcileCharacterVoices,
   FEMALE_KEYWORDS,
   MALE_KEYWORDS,
   KHMER_FEMALE_PRONOUNS,
