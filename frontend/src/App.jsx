@@ -638,11 +638,20 @@ export default function App() {
     ? series.activeEpisode.separationPreset
     : 'turbo';
   const resolvedStudioBgm = resolveEpisodeBgmForPreset(series.activeEpisode, desiredStudioPreset);
+  const playbackEffectiveRenderedVideo = (
+    isRenderedRatioMismatch(prevRawRendered, currentAspectRatio, { width: srcW, height: srcH }) ||
+    isRenderedYoutubeTransformMismatch(prevRawRendered, voiceSettings)
+  )
+    ? null
+    : prevRawRendered;
+  const previewMode = previewChoice === 'live' || previewChoice === 'proxy' ? previewChoice :
+    playbackEffectiveRenderedVideo ? 'rendered' : 'proxy';
   const proxy = useProxyPreview({
     seriesId: series.seriesId, episodeId: series.episodeId, videoUrl: media.selectedVideo?.videoUrl,
     clips: media.videoClips, segments: scriptData?.segments, settings: proxySettings,
     framing: scriptData?.framingOverrides, keyframes: scriptData?.framingKeyframes,
-    logo: globalLogoSettings, aspectRatio: currentAspectRatio, active: !isHomeRoute,
+    logo: globalLogoSettings, aspectRatio: currentAspectRatio,
+    active: !isHomeRoute && previewMode === 'proxy', videoRef,
     stem: (voiceSettings?.enableCustomBgm && (voiceSettings?.customBgmUrl || voiceSettings?.customBgmPath))
       ? (voiceSettings.customBgmUrl || voiceSettings.customBgmPath)
       : (resolvedStudioBgm?.cleanBgmPath || resolvedStudioBgm?.bgmAudioUrl || null),
@@ -653,14 +662,6 @@ export default function App() {
     videoUrl: media.selectedVideo?.videoUrl,
     active: !isHomeRoute,
   });
-  const playbackEffectiveRenderedVideo = (
-    isRenderedRatioMismatch(prevRawRendered, currentAspectRatio, { width: srcW, height: srcH }) ||
-    isRenderedYoutubeTransformMismatch(prevRawRendered, voiceSettings)
-  )
-    ? null
-    : prevRawRendered;
-  const previewMode = previewChoice === 'live' || previewChoice === 'proxy' ? previewChoice :
-    playbackEffectiveRenderedVideo ? 'rendered' : 'proxy';
   const playingProxy = previewMode === 'proxy' && Boolean(proxy.media);
   const invalidateProxy = proxy.invalidate;
 
