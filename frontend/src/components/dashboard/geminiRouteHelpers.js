@@ -1,6 +1,7 @@
 import {
   scanEpisodeBrokenSegments,
   scanSeriesBrokenSegments,
+  shouldSkipNonSpeechTts,
 } from '../../utils/translationQuality.js';
 import { detectSpeakerGender } from '../../utils/speakerUtils.js';
 
@@ -92,6 +93,7 @@ export function checkEpisodeHasAudioReady(ep, completedTtsEpIds = null, ttsLiveS
 
   // Segment-level truth: episode-level flags (hasAudio/Master) NEVER override broken segments
   if (segments.length > 0) {
+    if (segments.some(s => shouldSkipNonSpeechTts(s) && (s.ttsStatus !== 'skipped_non_speech' || s.audioPath || s.audioUrl || s.audioFile))) return false;
     const brokenScan = scanEpisodeBrokenSegments(ep);
     if (brokenScan.totalBrokenCount > 0) return false;
   }
