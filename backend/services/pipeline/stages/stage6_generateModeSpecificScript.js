@@ -245,9 +245,9 @@ async function generateModeSpecificScript({
             dialogueList.forEach((s, idx) => {
               if (hasManualTextOverride(s)) return;
               const segCn = s.originalChineseText || s.chineseText || s.originalText || '';
-              if (s.khmerTranslatedText && !isPlaceholderTranslationText(s.khmerTranslatedText, segCn)) return;
+              if (s.khmerTranslatedText && !isPlaceholderTranslationText(s.khmerTranslatedText, segCn, s)) return;
               const entry = epCkpt.entries[getCueIdentityKey(s, idx)];
-              if (entry && entry.khmerText && !isPlaceholderTranslationText(entry.khmerText, segCn) && !isSuspiciouslyShortKhmerTranslation(segCn, entry.khmerText)) {
+              if (entry && entry.khmerText && !isPlaceholderTranslationText(entry.khmerText, segCn, s) && !isSuspiciouslyShortKhmerTranslation(segCn, entry.khmerText)) {
                 s.khmerTranslatedText = entry.khmerText;
                 s.khmerText = entry.khmerText;
                 s.khmer = entry.khmerText;
@@ -297,7 +297,7 @@ async function generateModeSpecificScript({
         const targetChinese = String(s.originalChineseText || s.chineseText || s.originalText || '').trim();
         if (!targetChinese) continue;
 
-        if (!s.khmerTranslatedText || isPlaceholderTranslationText(s.khmerTranslatedText, targetChinese)) {
+        if (!s.khmerTranslatedText || isPlaceholderTranslationText(s.khmerTranslatedText, targetChinese, s)) {
           const prevSeg = i > 0 ? dialogueList[i - 1] : null;
           const prevContext = prevSeg ? (prevSeg.originalChineseText || prevSeg.chineseText || prevSeg.originalText || '') : '';
           const segDur = Number.isFinite(Number(s.duration)) && Number(s.duration) > 0
@@ -315,7 +315,7 @@ async function generateModeSpecificScript({
             durationSec: segDur,
             maxKhmerChars: segBudget.maxKhmerChars,
           });
-          if (cached && cached.khmerText && !isPlaceholderTranslationText(cached.khmerText, targetChinese)) {
+          if (cached && cached.khmerText && !isPlaceholderTranslationText(cached.khmerText, targetChinese, s)) {
             s.khmerTranslatedText = cached.khmerText;
             const hasStep1State = Boolean(s.speakerStatus === 'verified' || s.speakerStatus === 'review_needed' || s.speakerVerified || s.voiceAssignmentSource === 'multimodal_verified' || s.voiceAssignmentSource === 'series_glossary');
             if (!hasStep1State && cached.speaker && (!s.speaker || s.speaker === 'តួអង្គ')) s.speaker = cached.speaker;
@@ -368,7 +368,7 @@ async function generateModeSpecificScript({
         const segCn = s?.originalChineseText || s?.chineseText || s?.originalText || '';
         const needsTranslation =
           !s?.khmerTranslatedText ||
-          isPlaceholderTranslationText(s.khmerTranslatedText, segCn) ||
+          isPlaceholderTranslationText(s.khmerTranslatedText, segCn, s) ||
           (isForce && !hasManualTextOverride(s));
         if (needsTranslation) {
           pendingBatchEntries.push({ seg: s, globalIdx: b + idx });
@@ -672,7 +672,7 @@ Return JSON ONLY matching this schema:
             for (const missIdx of missingLocalIndices) {
               const targetSeg = dialogueList[b + missIdx];
               const targetCn = targetSeg ? (targetSeg.originalChineseText || targetSeg.chineseText || targetSeg.originalText || '') : '';
-              if (targetSeg && isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetCn)) {
+              if (targetSeg && isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetCn, targetSeg)) {
                 targetSeg.khmerTranslatedText = '';
                 targetSeg.reviewNeeded = true;
                 targetSeg.translationStatus = 'review_needed';
@@ -690,7 +690,7 @@ Return JSON ONLY matching this schema:
                 const segIdx = b + sIdx;
                 const seg = dialogueList[segIdx];
                 const targetChinese = seg ? String(seg.originalChineseText || seg.chineseText || seg.originalText || '').trim() : '';
-                if (seg && !hasManualTextOverride(seg) && seg.translationStatus !== 'review_needed' && seg.khmerTranslatedText && !isPlaceholderTranslationText(seg.khmerTranslatedText, targetChinese)) {
+                if (seg && !hasManualTextOverride(seg) && seg.translationStatus !== 'review_needed' && seg.khmerTranslatedText && !isPlaceholderTranslationText(seg.khmerTranslatedText, targetChinese, seg)) {
                   const prevSeg = segIdx > 0 ? dialogueList[segIdx - 1] : null;
                   const prevContext = prevSeg ? (prevSeg.originalChineseText || prevSeg.chineseText || prevSeg.originalText || '') : '';
                   const segDur = Number.isFinite(Number(seg.duration)) && Number(seg.duration) > 0
@@ -785,7 +785,7 @@ Return JSON ONLY matching this schema:
       for (let i = 0; i < batchSlice.length; i++) {
         const targetSeg = dialogueList[b + i];
         const targetCn = targetSeg ? (targetSeg.originalChineseText || targetSeg.chineseText || targetSeg.originalText || '') : '';
-        if (targetSeg && isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetCn)) {
+        if (targetSeg && isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetCn, targetSeg)) {
           targetSeg.khmerTranslatedText = '';
           targetSeg.reviewNeeded = true;
           targetSeg.translationStatus = 'review_needed';
@@ -818,7 +818,7 @@ Return JSON ONLY matching this schema:
       }
     }
 
-    const translatedSegmentsCount = dialogueList.filter((s) => !isPlaceholderTranslationText(s.khmerTranslatedText, s.originalChineseText || s.chineseText || s.originalText || '')).length;
+    const translatedSegmentsCount = dialogueList.filter((s) => !isPlaceholderTranslationText(s.khmerTranslatedText, s.originalChineseText || s.chineseText || s.originalText || '', s)).length;
     const untranslatedCount = dialogueList.length - translatedSegmentsCount;
     const failedRatio = dialogueList.length > 0 ? untranslatedCount / dialogueList.length : 0;
 
@@ -868,7 +868,7 @@ Return JSON ONLY matching this schema:
     const missingRetryIndices = [];
     for (let idx = 0; idx < dialogueList.length; idx++) {
       const s = dialogueList[idx];
-      if (isPlaceholderTranslationText(s?.khmerTranslatedText, s?.originalChineseText || s?.chineseText || s?.originalText || '')) {
+      if (isPlaceholderTranslationText(s?.khmerTranslatedText, s?.originalChineseText || s?.chineseText || s?.originalText || '', s)) {
         missingRetryIndices.push(idx);
       }
     }
@@ -906,7 +906,7 @@ Return JSON ONLY matching this schema:
           }
           pendingSlice = pendingSlice.filter((globalIdx) => {
             const s = dialogueList[globalIdx];
-            return isPlaceholderTranslationText(s?.khmerTranslatedText, s?.originalChineseText || s?.chineseText || s?.originalText || '');
+            return isPlaceholderTranslationText(s?.khmerTranslatedText, s?.originalChineseText || s?.chineseText || s?.originalText || '', s);
           });
           if (pendingSlice.length === 0) break;
 
@@ -1013,7 +1013,7 @@ Return JSON ONLY matching this schema:
       for (let idx = 0; idx < dialogueList.length; idx++) {
         const s = dialogueList[idx];
         const srcCn = String(s?.originalChineseText || s?.chineseText || s?.originalText || s?.spokenAudioText || '').trim();
-        if (!s || !isPlaceholderTranslationText(s.khmerTranslatedText, srcCn)) continue;
+        if (!s || !isPlaceholderTranslationText(s.khmerTranslatedText, srcCn, s)) continue;
         if (!srcCn) continue;
         if (s.translationWarning === 'TRANSLATION_FAILED') {
           stillMissingFailed.push(idx);
@@ -1156,7 +1156,7 @@ Return ONE JSON object ONLY (no array, no extra commentary):
     const consistencySummary = consistencyRes.stats;
 
     const scriptSegments = dialogueList.map((s, idx) => createCanonicalSegment(s, idx, normMode));
-    const finalTranslatedCount = scriptSegments.filter((s) => !isPlaceholderTranslationText(s.khmerTranslatedText, s.originalChineseText || s.chineseText || s.originalText || '') && s.translationStatus !== 'review_needed').length;
+    const finalTranslatedCount = scriptSegments.filter((s) => !isPlaceholderTranslationText(s.khmerTranslatedText, s.originalChineseText || s.chineseText || s.originalText || '', s) && s.translationStatus !== 'review_needed').length;
     const finalUntranslatedCount = scriptSegments.length - finalTranslatedCount;
     const verifiedSourceCuesCount = reconciledSegments.length;
     const mappingBaseline = (reconciledSegments.every((s) => Boolean(s?.sourceCueId)) && (isFastOcrMode || dialogueList.length === reconciledSegments.length))
@@ -1170,7 +1170,7 @@ Return ONE JSON object ONLY (no array, no extra commentary):
     const missingCueIds = strictMapping
       ? [...new Set([...strictMapping.missingSourceCueIds, ...strictMapping.invalidTranslationCueIds])]
       : scriptSegments
-          .filter((s) => isPlaceholderTranslationText(s.khmerTranslatedText, s.originalChineseText || s.chineseText || s.originalText || '') || s.translationStatus === 'review_needed')
+          .filter((s) => isPlaceholderTranslationText(s.khmerTranslatedText, s.originalChineseText || s.chineseText || s.originalText || '', s) || s.translationStatus === 'review_needed')
           .map((s) => s.sourceCueId || s.segmentId);
 
     const translationCompletenessPct = verifiedSourceCuesCount > 0
