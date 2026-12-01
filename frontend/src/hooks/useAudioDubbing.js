@@ -2451,6 +2451,9 @@ const FALLBACK_VOICE_CATALOG = {
     }
 
     const segKey = String(baseSeg?.id ?? segIdx);
+    const episodeAtStart = episodeId;
+    const isCurrent = () => activeTtsEpisodeRef.current === episodeAtStart && segmentRegenSeqRef.current[segKey] === currentSeq;
+    const matchesSegment = (item, index) => baseSeg.id != null ? String(item.id) === String(baseSeg.id) : index === segIdx;
 
     const currentSeq = (segmentRegenSeqRef.current[segKey] || 0) + 1;
     segmentRegenSeqRef.current[segKey] = currentSeq;
@@ -2462,7 +2465,7 @@ const FALLBACK_VOICE_CATALOG = {
       khmerTranslatedText: textToUse,
     };
 
-    const targetVoiceId = targetSeg.voiceId || (targetSeg.speakerGender === 'FEMALE' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural');
+    const targetVoiceId = targetSeg.voiceOverride || targetSeg.khmerVoiceId || targetSeg.voiceId || targetSeg.voice || (targetSeg.speakerGender === 'FEMALE' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural');
     const activeSpeed = overrideSpeed !== null
       ? overrideSpeed
       : (targetSeg.userCustomSpeed ? targetSeg.speed : (voiceSettings.speed || 'normal'));
@@ -2475,14 +2478,16 @@ const FALLBACK_VOICE_CATALOG = {
         speed: activeSpeed,
         userCustomSpeed: overrideSpeed !== null ? isCustomClipSpeed(overrideSpeed) : Boolean(targetSeg.userCustomSpeed),
         voiceId: targetVoiceId,
-        forceRegen: true,
+        forceRegen: false,
+        preserveTrim: true,
+        interactive: true,
         projectName: dramaName,
         videoId: videoId,
         episodeId,
         seriesId,
       });
 
-      if (segmentRegenSeqRef.current[segKey] !== currentSeq) {
+      if (!isCurrent()) {
         console.log(`[Regen] Discarding stale audio response for segment #${segKey}`);
         return null;
       }
@@ -2492,12 +2497,18 @@ const FALLBACK_VOICE_CATALOG = {
         : (typeof targetSeg.startSec === 'number' && !isNaN(targetSeg.startSec) ? targetSeg.startSec : 0);
       const effAudioStart = typeof updatedSeg.audioStartSec === 'number' ? updatedSeg.audioStartSec : rawStart;
       const effAudioDur = typeof updatedSeg.audioDurationSec === 'number' ? updatedSeg.audioDurationSec : (targetSeg.audioDurationSec || 2.5);
-      const effAudioEnd = parseFloat((effAudioStart + effAudioDur).toFixed(2));
+      const effAudioEnd = typeof updatedSeg.audioEndSec === 'number' ? updatedSeg.audioEndSec : parseFloat((effAudioStart + effAudioDur).toFixed(2));
       const cacheBustedUrl = updatedSeg?.audioUrl
         ? (updatedSeg.audioUrl.includes('?t=') ? updatedSeg.audioUrl : `${updatedSeg.audioUrl}?t=${Date.now()}`)
         : null;
 
-      const currentItem = (scriptData?.segments && scriptData.segments[segIdx]) || baseSeg || targetSeg;
+      const currentItem = scriptDataRef.current?.segments?.find(matchesSegment);
+      if (!currentItem) return null;
+      const currentText = String(currentItem.khmer || currentItem.khmerText || currentItem.khmerTranslatedText || '').trim();
+      const originalText = String(baseSeg.khmer || baseSeg.khmerText || baseSeg.khmerTranslatedText || '').trim();
+      if (currentText !== originalText && currentText !== textToUse) return null;
+      if (!updatedSeg?.audioUrl && !updatedSeg?.audioPath && !updatedSeg?.audioFile) return null;
+      const committedVoiceId = updatedSeg.actualVoiceId || updatedSeg.voiceId || targetVoiceId;
       const curDeliv = updatedSeg?.deliveryType || currentItem?.deliveryType || 'out_loud';
       const curEff = updatedSeg?.audioEffect || currentItem?.audioEffect || (curDeliv === 'inner_thought' ? 'inner_thought_reverb' : 'none');
       const prevTxt = (baseSeg.khmer || baseSeg.khmerText || baseSeg.khmerTranslatedText || '').trim();
@@ -2509,9 +2520,9 @@ const FALLBACK_VOICE_CATALOG = {
       const updatedVariants = {
         ...currentItemVariants,
         ...(updatedSeg?.voiceAudioVariants || {}),
-        [targetVoiceId]: {
-          voiceId: targetVoiceId,
-          actualVoiceId: updatedSeg?.actualVoiceId || targetVoiceId,
+        [committedVoiceId]: {
+          voiceId: committedVoiceId,
+          actualVoiceId: committedVoiceId,
           audioUrl: cacheBustedUrl,
           audioFile: updatedSeg.audioFile,
           audioPath: updatedSeg.audioPath,
@@ -2532,9 +2543,9 @@ const FALLBACK_VOICE_CATALOG = {
       const merged = {
         ...currentItem,
         ...updatedSeg,
-        audioOffset: 0,
-        audioTrimmed: false,
-        userTrimmed: false,
+        audioOffset: updatedSeg.audioOffset ?? currentItem.audioOffset ?? 0,
+        audioTrimmed: updatedSeg.audioTrimmed ?? currentItem.audioTrimmed ?? false,
+        userTrimmed: updatedSeg.userTrimmed ?? currentItem.userTrimmed ?? false,
         khmer: textToUse,
         khmerText: textToUse,
         khmerTranslatedText: textToUse,
@@ -2542,7 +2553,7 @@ const FALLBACK_VOICE_CATALOG = {
         audioStartSec: effAudioStart,
         audioEndSec: effAudioEnd,
         audioDurationSec: effAudioDur,
-        voiceId: targetVoiceId,
+        voiceId: committedVoiceId,
         speed: activeSpeed,
         userCustomSpeed: overrideSpeed !== null ? isCustomClipSpeed(overrideSpeed) : Boolean(targetSeg.userCustomSpeed),
         voiceAudioVariants: updatedVariants,
@@ -2552,10 +2563,8 @@ const FALLBACK_VOICE_CATALOG = {
       delete merged.regenError;
 
       setScriptData((prev) => {
-        if (!prev?.segments) return prev;
-        const idx = typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < prev.segments.length
-          ? targetIndex
-          : prev.segments.findIndex((s, i) => s.id === segId || i === segId || String(s.id) === String(segId) || String(i) === String(segId));
+        if (!prev?.segments || !isCurrent()) return prev;
+        const idx = prev.segments.findIndex(matchesSegment);
         if (idx === -1) return prev;
 
         const nextSegs = [...prev.segments];
@@ -2569,18 +2578,21 @@ const FALLBACK_VOICE_CATALOG = {
       setAudioGenerated(true);
       invalidateRendered();
 
-      const allUpdatedSegments = (scriptData?.segments || []).map((s, i) => {
-        if (s.id === segId || i === segIdx || String(s.id) === String(segId)) {
+      const allUpdatedSegments = (scriptDataRef.current?.segments || []).map((s, i) => {
+        if (matchesSegment(s, i)) {
           return merged;
         }
         return s;
       });
 
-      if (allUpdatedSegments && allUpdatedSegments.some((s) => s.audioFile || s.audioPath || s.audioUrl)) {
-        // Trigger non-blocking background timeline audio sync to keep UI lightning fast (<1.5s)
+      // The episode route already persists this clip and invalidates the old master.
+      // Rebuild on export, not on every edit; standalone projects retain existing sync.
+      setFullAudioUrl(null);
+      setFullAudioPath(null);
+      if (!(seriesId && episodeId) && allUpdatedSegments.some((s) => s.audioFile || s.audioPath || s.audioUrl)) {
         syncTimelineAudioApi(allUpdatedSegments, dramaName, videoId, episodeId, seriesId)
           .then((syncRes) => {
-            if (syncRes?.fullAudioUrl) {
+            if (isCurrent() && syncRes?.fullAudioUrl) {
               const cacheBusted = `${syncRes.fullAudioUrl.split('?')[0]}?t=${Date.now()}`;
               setFullAudioUrl(cacheBusted);
               setFullAudioPath(syncRes.fullAudioPath);
@@ -2597,10 +2609,11 @@ const FALLBACK_VOICE_CATALOG = {
 
       return merged;
     } catch (err) {
+      if (!isCurrent()) return null;
       console.error('Failed to regenerate single segment:', err);
       setScriptData((prev) => {
-        if (!prev?.segments) return prev;
-        const idx = prev.segments.findIndex((s, i) => s.id === segId || i === segId || String(s.id) === String(segId) || String(i) === String(segId));
+        if (!prev?.segments || !isCurrent()) return prev;
+        const idx = prev.segments.findIndex(matchesSegment);
         if (idx === -1) return prev;
         const nextSegs = [...prev.segments];
         nextSegs[idx] = {
