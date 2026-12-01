@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { formatSecondsToTimecode } = require('../pipelineTypes');
-const { detectSpeakerGender } = require('../../../models/speakerRegistry');
+const { detectSpeakerGender, reconcileCharacterVoices } = require('../../../models/speakerRegistry');
 const { isAuthOrInvalidKeyError, isQuotaOrRateLimitError } = require('../../geminiKeyManager');
 const { DUBBING_CASCADE_MODELS } = require('../../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
@@ -1143,9 +1143,12 @@ function enforceEpisodeCharacterConsistency(segments = [], { defaultGender = 'ma
     }
   }
 
+  const reconciled = reconcileCharacterVoices(updated);
   return {
-    segments: updated,
+    segments: reconciled.segments,
     stats: {
+      characterVoiceCorrectedCount: reconciled.changedCount,
+      characterVoiceConflictCount: reconciled.conflictCount,
       namedCharactersCount: characterSummary.length,
       characters: characterSummary,
       genericCount: genericIndices.length,
