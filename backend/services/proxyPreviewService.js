@@ -70,7 +70,7 @@ function status(seriesId, episodeId, id) {
       clearTimeout(job.timer);
       job.timer = null;
       pending.set(dir, job);
-      busy = false;
+      // Never release another active drain's mutex from a status request.
       setImmediate(() => void drain());
     }
   }
@@ -149,8 +149,17 @@ async function drain() {
         pending.delete(dir);
         wanted.state = 'fresh';
         delete wanted.input;
-        for (const old of fs.readdirSync(dir)) {
-          if (/^proxy-[a-f0-9]{64}\.mp4$/.test(old) && old !== filename) {
+        // A browser can still be streaming a previously published immutable
+        // revision. Keep the two latest revisions plus a 24-hour grace window.
+        // Cleanup is best-effort and must never delete a just-published file.
+        const previous = (await fs.promises.readdir(dir))
+          .filter(old => /^proxy-[a-f0-9]{64}\.mp4$/.test(old) && old !== filename);
+        const stats = (await Promise.all(previous.map(async old => {
+          try { return { old, mtime: (await fs.promises.stat(path.join(dir, old))).mtimeMs }; }
+          catch { return null; }
+        }))).filter(Boolean).sort((a, b) => b.mtime - a.mtime);
+        for (const { old, mtime } of stats.slice(1)) {
+          if (Date.now() - mtime > 24 * 60 * 60 * 1000) {
             await fs.promises.unlink(path.join(dir, old)).catch(() => {});
           }
         }
