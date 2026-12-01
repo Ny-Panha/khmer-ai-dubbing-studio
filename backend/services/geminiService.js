@@ -1376,6 +1376,8 @@ function detectDuplicateTranslations(segments = []) {
     const prev = segments[i - 1];
     const curr = segments[i];
 
+    if (shouldSkipNonSpeechTts(prev) || shouldSkipNonSpeechTts(curr)) continue;
+
     const prevKhmer = String(prev.khmerTranslatedText || prev.khmerText || prev.khmer || '').trim();
     const currKhmer = String(curr.khmerTranslatedText || curr.khmerText || curr.khmer || '').trim();
 
@@ -1439,7 +1441,7 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 12. Do not shorten dialogue unnecessarily when it is already natural and compact.
 13. Expressive Sounds & Emotional Vocalizations (AUTO-COMPACT SAFE):
    - NEVER skip short vocalizations or interjections merely because they contain few characters, and NEVER strip meaningful emotional sounds during compact dubbing.
-   - Translate meaningful spoken interjections and hesitation. For pure coughs, sneezes, breathing, or laughter return a Khmer sound label, not phonetic imitation. For mixed dialogue, translate only spoken words.
+   - Translate meaningful spoken interjections and hesitation. For pure sound-only cues (cough with hesitation, sneeze, breathing, sniffing, yawning, crying, laughter, groaning, or environmental sound), return a descriptive Khmer label, not phonetic imitation. For mixed dialogue, translate only the spoken words.
    - Use descriptive sound labels only for pure non-speech, not actual dialogue.
    - Match the original cue duration as closely as possible and never leave untranslated Chinese or English vocalizations.
 
