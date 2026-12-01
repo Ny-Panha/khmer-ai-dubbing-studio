@@ -6,6 +6,7 @@ const {
   containsForeignScriptLeak,
   isExpressiveVocalizationSource,
   getNonSpeechLabel,
+  getSegmentChineseText,
   shouldSkipNonSpeechTts,
   isPureDescriptiveSoundLabel,
   validateKhmerTranslationQuality,
@@ -50,12 +51,13 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
         seenCueIds.add(cid);
       }
     }
-    const origChinese = String(seg.originalChineseText || seg.originalText || '').trim();
+    const origChinese = getSegmentChineseText(seg);
     let khmerText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
     if (shouldSkipNonSpeechTts(seg)) {
       khmerText = getNonSpeechLabel(origChinese || seg.spokenAudioText);
       seg.skipTTS = true;
-      seg.ttsStatus = 'skipped_non_speech';
+      // Do not mark legacy synthesized sound effects as already cleaned.
+      if (!(seg.audioPath || seg.audioUrl || seg.audioFile)) seg.ttsStatus = 'skipped_non_speech';
     }
     const hadThaiOrLaoBeforeClean = /[\u0E00-\u0EFF]/.test(khmerText);
 
