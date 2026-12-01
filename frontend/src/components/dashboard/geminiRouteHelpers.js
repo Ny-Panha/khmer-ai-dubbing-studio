@@ -180,7 +180,7 @@ export function checkEpisodeHasCompactReady(ep) {
   const translatable = segments.filter(s => sourceOf(s) && !s.userAdded);
   return translatable.length > 0 && translatable.every(s => {
     const text = String(s.khmerTranslatedText || s.khmerText || s.khmer || '');
-    return s.compactReviewVersion === 'v8' && s.compactReviewedSource === sourceOf(s) &&
+    return s.compactReviewVersion === 'v10_context_fidelity' && s.compactReviewedSource === sourceOf(s) &&
       s.compactReviewedText === text && Boolean(text.trim());
   });
 }
