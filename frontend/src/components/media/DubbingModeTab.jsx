@@ -144,7 +144,7 @@ export default function DubbingModeTab({
             options: { style: 'compact', smartReview: true },
             apiKey: apiKey || undefined,
           });
-          if (!res?.success || !Array.isArray(res.segments) || res.segments.length !== slice.length || res.segments.some((s, idx) => String(s.id) !== String(slice[idx].id) || s.compactReviewVersion !== 'v8' || s.translationStyle !== 'compact' || !String(s.khmerTranslatedText || s.khmerText || s.khmer || '').trim())) {
+          if (!res?.success || !Array.isArray(res.segments) || res.segments.length !== slice.length || res.segments.some((s, idx) => String(s.id) !== String(slice[idx].id) || s.compactReviewVersion !== 'v10_context_fidelity' || s.translationStyle !== 'compact' || !String(s.khmerTranslatedText || s.khmerText || s.khmer || '').trim())) {
             throw new Error('Compact response did not validate all requested cues');
           }
           {
