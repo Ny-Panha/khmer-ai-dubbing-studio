@@ -2,6 +2,7 @@ import {
   scanEpisodeBrokenSegments,
   scanSeriesBrokenSegments,
   shouldSkipNonSpeechTts,
+  validateKhmerAcknowledgment,
 } from '../../utils/translationQuality.js';
 import { detectSpeakerGender } from '../../utils/speakerUtils.js';
 
@@ -181,7 +182,7 @@ export function checkEpisodeHasCompactReady(ep) {
   return translatable.length > 0 && translatable.every(s => {
     const text = String(s.khmerTranslatedText || s.khmerText || s.khmer || '');
     return s.compactReviewVersion === 'v10_context_fidelity' && s.compactReviewedSource === sourceOf(s) &&
-      s.compactReviewedText === text && Boolean(text.trim());
+      s.compactReviewedText === text && Boolean(text.trim()) && validateKhmerAcknowledgment(text, sourceOf(s), s).valid;
   });
 }
 
