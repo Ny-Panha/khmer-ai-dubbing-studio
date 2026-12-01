@@ -4,6 +4,8 @@ const https = require("https");
 const { spawn, spawnSync } = require("child_process");
 const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
 const crypto = require("crypto");
+const { createTtsQueue } = require("./ttsQueue");
+const { createTtsTempWorkspace } = require("../utils/uploadWorkspace");
 const { autoStretchTtsAudio, applyExactAudioSpeed, trimTtsSilence, getMediaDuration, applyInnerThoughtAudioEffect } = require("./ffmpegService");
 const { parseTimeToSec } = require("../models/timestampUtils");
 const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
@@ -572,6 +574,11 @@ function resolveSegmentSpeed(segment = {}, options = {}) {
 let cachedEdgeTtsCliAvailable = null;
 let edgeTtsRateLimitCooldownUntil = 0;
 let interactiveEdgeActive = false;
+let edgeRateLimitStreak = 0;
+const edgeQueue = createTtsQueue({
+  getCooldownError: () => edgeTtsRateLimitCooldownUntil > Date.now() ? createEdgeCooldownError() : null,
+  onTiming: ({ interactive, queueMs, providerMs, retryCount }) => console.log(`[TTS timing] ${interactive ? 'single' : 'batch'} queue=${queueMs}ms provider=${providerMs}ms retry=${retryCount}`),
+});
 
 function isEdgeTtsCliAvailable() {
   if (cachedEdgeTtsCliAvailable !== null) {
@@ -611,16 +618,14 @@ function isRateLimit429Error(err) {
  * 1. បង្កើតសំឡេងតាមរយៈ Microsoft Edge Neural TTS
  * ស្រទាប់ទី 1: node-edge-tts (verified & stable)
  * ស្រទាប់ទី 2: msedge-tts stream
- * ស្រទាប់ទី 3: edge-tts CLI (only if installed on PATH — probed once)
- * ស្រទាប់ទី 4: Google Translate TTS Fallback
+ * Both single and batch use one bounded provider path; Google is explicit only.
  */
-// Interactive requests have a short synthesis budget. The existing batch
-// fallback/retry policy remains untouched. Use a private temporary file so a
+// Requests share a bounded provider path. Use a private temporary file so a
 // timed-out stream cannot publish or replace a valid cached clip.
 async function synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch, options = {}) {
   const budgetMs = Math.max(100, Math.min(11000, Number(options.interactiveBudgetMs) || 11000));
-  const tempPath = path.join(path.dirname(outputPath), '.tmp_interactive_' + crypto.randomBytes(12).toString('hex') + '.mp3');
   const tts = new MsEdgeTTS();
+  const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
   let audioStream, writeStream, timer, expired = false;
   const close = () => {
     try { audioStream?.destroy?.(); } catch (_) {}
@@ -659,9 +664,9 @@ async function synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch,
   } finally {
     clearTimeout(timer);
     close();
-    cleanupTempFile(tempPath);
     // On Windows the file handle may close asynchronously after destroy().
-    if (writeStream && !writeStream.closed) writeStream.once('close', () => cleanupTempFile(tempPath));
+    if (writeStream && !writeStream.closed) writeStream.once('close', cleanup);
+    else cleanup();
   }
 }
 
@@ -676,12 +681,15 @@ function registerEdgeRateLimit(err, now = Date.now()) {
   const raw = headers?.get?.('retry-after') ?? headers?.['retry-after'] ?? headers?.['Retry-After'];
   const seconds = raw == null || raw === '' ? NaN : Number(raw);
   const date = Number.isFinite(seconds) ? NaN : Date.parse(raw);
+  edgeRateLimitStreak = Math.min(edgeRateLimitStreak + 1, 4);
+  const fallbackMs = Math.min(60000, 10000 * 2 ** (edgeRateLimitStreak - 1));
   const delay = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 :
-    Number.isFinite(date) ? Math.max(0, date - now) : 60000;
+    Number.isFinite(date) ? Math.max(0, date - now) : fallbackMs;
   edgeTtsRateLimitCooldownUntil = Math.max(edgeTtsRateLimitCooldownUntil, now + Math.max(1000, delay));
   return createEdgeCooldownError(now);
 }
 function normalizeEdgeError(err) {
+  if (err?.code === 'TTS_RATE_LIMIT') return err;
   if (isRateLimit429Error(err)) return registerEdgeRateLimit(err);
   const message = String(err?.message || err || '');
   if (err?.code === 'TTS_TIMEOUT' || /timed?\s*out|timeout|ETIMEDOUT/i.test(message)) {
@@ -698,8 +706,8 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
   if (interactiveEdgeActive) {
     throw Object.assign(new Error('Another clip is generating voice'), { code: 'TTS_BUSY', status: 503, retryAfterSec: 2 });
   }
+  const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
   interactiveEdgeActive = true;
-  const tempPath = path.join(path.dirname(outputPath), '.tmp_preferred_' + crypto.randomBytes(12).toString('hex') + '.mp3');
   let timer, expired = false, pending = null;
   try {
     const started = Date.now();
@@ -723,7 +731,7 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
       const normalized = normalizeEdgeError(err);
       // Rate limit and timeouts are not an invitation to start another socket.
       if (normalized.code === 'TTS_RATE_LIMIT' || normalized.code === 'TTS_TIMEOUT') throw normalized;
-      const remaining = 24000 - (Date.now() - started);
+      const remaining = 20000 - (Date.now() - started);
       if (!isTransientTtsError(normalized) || remaining < 2000) throw normalized;
       if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
       try {
@@ -735,179 +743,26 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
     }
   } finally {
     clearTimeout(timer);
-    cleanupTempFile(tempPath);
     if (expired && pending) {
-      // Do not open another socket until the timed-out provider settles.
-      const release = () => { cleanupTempFile(tempPath); interactiveEdgeActive = false; };
+      // Keep the private workspace until the late provider settles.
+      const release = () => { cleanup(); interactiveEdgeActive = false; };
       pending.then(release, release);
-    } else interactiveEdgeActive = false;
+    } else {
+      cleanup();
+      interactiveEdgeActive = false;
+    }
   }
 }
 
 async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%", pitch = "+0Hz", options = {}) {
   const cleanText = cleanTextForTts(text);
-  if (!cleanText) {
-    throw new Error("អត្ថបទសម្រាប់បង្កើតសំឡេងទទេ (Empty text)!");
-  }
-
-  const outDir = path.dirname(outputPath);
-  if (!fs.existsSync(outDir)) {
-    fs.mkdirSync(outDir, { recursive: true });
-  }
-
-  if (options.interactive === true) return synthesizeInteractivePreferred(cleanText, voiceId, outputPath, rate, pitch, options);
-
-  const maxRetries = Number.isInteger(options.maxRetries) ? options.maxRetries : 3;
-  let lastError = null;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    // Respect shared Edge TTS 429 cooldown across concurrent workers
-    const waitMs = edgeTtsRateLimitCooldownUntil - Date.now();
-    if (waitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(waitMs, 6000)));
-      if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
-    }
-
-    const randTag = crypto.randomBytes(4).toString("hex");
-    const tempFileName = `.tmp_tts_${Date.now()}_${randTag}.mp3`;
-    const tempPath = path.join(outDir, tempFileName);
-
-    let succeeded = false;
-    const attemptErrors = [];
-
-    // Layer 1: node-edge-tts (លឿន និងមានស្ថេរភាពខ្ពស់បំផុត)
-    try {
-      const tts = new EdgeTTS({
-        voice: voiceId,
-        rate: rate || "+0%",
-        pitch: pitch || "+0Hz",
-      });
-      await tts.ttsPromise(cleanText, tempPath);
-      await validateTtsAudioFile(tempPath);
-      atomicCommitFile(tempPath, outputPath);
-      if (options._synthesisMeta && typeof options._synthesisMeta === "object") {
-        options._synthesisMeta.actualVoiceId = voiceId;
-      }
-      succeeded = true;
-      return outputPath;
-    } catch (err1) {
-      cleanupTempFile(tempPath);
-      attemptErrors.push(err1);
-      lastError = err1;
-      if (isRateLimit429Error(err1)) {
-        throw registerEdgeRateLimit(err1);
-      }
-      console.warn(`[TTSService] ⚠️ node-edge-tts warning (${err1.message}), attempt ${attempt + 1}/${maxRetries + 1}...`);
-    }
-
-    // Layer 2: msedge-tts stream
-    if (!succeeded) {
-      let tts = null;
-      try {
-        tts = new MsEdgeTTS();
-        await tts.setMetadata(voiceId, OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3);
-        const { audioStream } = tts.toStream(cleanText, { rate, pitch });
-
-        await new Promise((resolve, reject) => {
-          const writeStream = fs.createWriteStream(tempPath);
-          audioStream.pipe(writeStream);
-          writeStream.on("finish", resolve);
-          writeStream.on("error", reject);
-          audioStream.on("error", reject);
-        });
-
-        await validateTtsAudioFile(tempPath);
-        atomicCommitFile(tempPath, outputPath);
-        if (options._synthesisMeta && typeof options._synthesisMeta === "object") {
-          options._synthesisMeta.actualVoiceId = voiceId;
-        }
-        succeeded = true;
-        return outputPath;
-      } catch (err2) {
-        cleanupTempFile(tempPath);
-        attemptErrors.push(err2);
-        lastError = err2;
-        if (isRateLimit429Error(err2)) {
-          throw registerEdgeRateLimit(err2);
-        }
-        console.warn(`[TTSService] ⚠️ msedge-tts warning (${err2.message}), attempt ${attempt + 1}/${maxRetries + 1}...`);
-      } finally {
-        try { tts?.close?.(); } catch (_) { }
-      }
-    }
-
-    // Layer 3: edge-tts CLI (only spawn when probed available on PATH — never repeatedly spawn ENOENT)
-    if (!succeeded && isEdgeTtsCliAvailable()) {
-      try {
-        await new Promise((resolve, reject) => {
-          const args = [
-            "--voice", voiceId,
-            "--text", cleanText,
-            `--rate=${rate}`,
-            `--pitch=${pitch}`,
-            "--write-media", tempPath,
-          ];
-          const proc = spawn("edge-tts", args, { windowsHide: true });
-          proc.on("close", (code) => {
-            if (code === 0) {
-              resolve(tempPath);
-            } else {
-              reject(new Error(`Edge TTS CLI exited with code ${code}`));
-            }
-          });
-          proc.on("error", (err) => reject(err));
-        });
-
-        await validateTtsAudioFile(tempPath);
-        atomicCommitFile(tempPath, outputPath);
-        if (options._synthesisMeta && typeof options._synthesisMeta === "object") {
-          options._synthesisMeta.actualVoiceId = voiceId;
-        }
-        succeeded = true;
-        return outputPath;
-      } catch (err3) {
-        cleanupTempFile(tempPath);
-        attemptErrors.push(err3);
-        if (isRateLimit429Error(err3)) throw registerEdgeRateLimit(err3);
-        if (err3.code === "ENOENT") {
-          cachedEdgeTtsCliAvailable = false;
-        }
-        // Preserve upstream transient/network error instead of clobbering it with missing optional CLI ENOENT
-        if (err3.code !== "ENOENT" || !lastError) {
-          lastError = err3;
-        }
-        console.warn(`[TTSService] ⚠️ edge-tts CLI warning (${err3.message}), attempt ${attempt + 1}/${maxRetries + 1}...`);
-      }
-    }
-
-    const retryError = pickAttemptRetryError(attemptErrors);
-    if (retryError) {
-      lastError = retryError;
-    }
-
-    // Check if any layer error is transient and eligible for backoff retry
-    if (attempt < maxRetries) {
-      if (isTransientTtsError(retryError)) {
-        console.warn(`[TTSService] ⏳ Transient error detected (${retryError.message}). Retrying with jittered exponential backoff...`);
-        await sleepWithJitter(attempt);
-        continue;
-      } else {
-        console.warn(`[TTSService] 🛑 Non-transient error detected (${retryError?.message}). Skipping further Edge TTS retries.`);
-        break;
-      }
-    }
-  }
-
-  // Layer 4: Fallback ទៅកាន់ Google Translate TTS
-  if (rate && rate !== "+0%") {
-    console.warn(`[TTS] ⚠️ Requested rate ${rate} (speed=${options.requestedSpeed ?? rate}) cannot be applied on Google Translate TTS Fallback`);
-  }
-  console.warn(`[TTSService] ⚠️ Edge TTS attempts exhausted (${lastError?.message}), using Google Translate TTS Fallback...`);
-  if (options._synthesisMeta && typeof options._synthesisMeta === "object") {
-    options._synthesisMeta.actualVoiceId = "google-km-standard";
-    options._synthesisMeta.usedGoogleFallback = true;
-  }
-  return await synthesizeWithGoogleFallback(cleanText, outputPath, options);
+  if (!cleanText) throw new Error("អត្ថបទសម្រាប់បង្កើតសំឡេងទទេ (Empty text)!");
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  return edgeQueue.run(async () => {
+    const result = await synthesizeInteractivePreferred(cleanText, voiceId, outputPath, rate, pitch, options);
+    edgeRateLimitStreak = 0;
+    return result;
+  }, { interactive: options.batch !== true, signal: options.signal });
 }
 
 /**
@@ -1396,16 +1251,14 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           } else {
             await synthesizeWithEdgeNeural(textToSpeak, voiceId, rawFilePath, "+0%", pitchStr, {
               requestedSpeed: speedInfo.requested,
-              interactive: options.interactive === true,
+              batch: options.batch === true,
+              signal: options.signal,
               _synthesisMeta: synthMeta,
             });
             actualVoiceId = synthMeta.actualVoiceId || voiceId;
           }
         } catch (edgeErr) {
-          if (options.interactive === true || isRateLimit429Error(edgeErr)) throw edgeErr;
-          console.warn(`[TTSService] ⚠️ Edge TTS failed for raw thought base #${segment.id}, using Google TTS: ${edgeErr.message}`);
-          await synthesizeWithGoogleFallback(textToSpeak, rawFilePath, { _synthesisMeta: synthMeta });
-          actualVoiceId = "google-km-standard";
+          throw edgeErr; // Never silently substitute a different neural voice.
         }
         voiceMatchesRequested = actualVoiceId === voiceId;
 
@@ -1540,16 +1393,14 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           } else {
             await synthesizeWithEdgeNeural(textToSpeak, voiceId, outputPath, "+0%", pitchStr, {
               requestedSpeed: speedInfo.requested,
-              interactive: options.interactive === true,
+              batch: options.batch === true,
+              signal: options.signal,
               _synthesisMeta: synthMeta,
             });
             actualVoiceId = synthMeta.actualVoiceId || voiceId;
           }
         } catch (edgeErr) {
-          if (options.interactive === true || isRateLimit429Error(edgeErr)) throw edgeErr;
-          console.warn(`[TTSService] ⚠️ Edge TTS failed for segment #${segment.id}, using Google TTS: ${edgeErr.message}`);
-          await synthesizeWithGoogleFallback(textToSpeak, outputPath, { _synthesisMeta: synthMeta });
-          actualVoiceId = "google-km-standard";
+          throw edgeErr; // Never silently substitute a different neural voice.
         }
         voiceMatchesRequested = actualVoiceId === voiceId;
 
@@ -2271,7 +2122,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
           };
         }
 
-        results[idx] = await generateFn(seg, uploadsDir, perSegOptions);
+        results[idx] = await generateFn(seg, uploadsDir, { ...perSegOptions, batch: true });
         jobState.completed++;
         if (results[idx]?.audioFileName) {
           jobState.lastFile = results[idx].audioFileName;
@@ -2300,7 +2151,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
         if (is429 && activeConcurrency > 1) {
           console.warn(`[TTSService] ⚠️ Edge TTS 429 rate limit detected — throttling concurrency to 1 with backoff`);
           activeConcurrency = 1;
-          edgeTtsRateLimitCooldownUntil = Math.max(edgeTtsRateLimitCooldownUntil, Date.now() + 2500);
+          // The shared queue owns the provider cooldown; do not extend it here.
         } else if (consecutiveErrors >= 2 && activeConcurrency > 2) {
           console.warn(`[TTSService] ⚠️ Network pressure detected (${consecutiveErrors} consecutive errors) — backing off concurrency to 2`);
           activeConcurrency = 2;
@@ -2314,7 +2165,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
           console.error(`[TTSService] ❌ បរាជ័យឃ្លា #${seg.id || idx + 1}:`, err.message);
           jobState.failed++;
           // Pause after error before next attempt (longer on 429)
-          await new Promise((resolve) => setTimeout(resolve, is429 ? 1200 : 300));
+          if (!is429) await new Promise((resolve) => setTimeout(resolve, 300));
         }
         jobState.completed++;
         results[idx] = {
@@ -2396,10 +2247,13 @@ async function generateVoicePreview(voiceId = "km-KH-PisethNeural", customText =
       ? "សួស្តី! នាងខ្ញុំឈ្មោះស្រីមុំ ជាសំឡេងបញ្ចូលកុនភាគខ្មែរដោយស្វ័យប្រវត្តិ។"
       : "សួស្តី! ខ្ញុំបាទឈ្មោះពិសិដ្ឋ ជាសំឡេងសម្រាយរឿង និងបញ្ចូលសំឡេងកុនភាគខ្មែរ។");
 
-  const previewFileName = `preview_${resolvedVoice}.mp3`;
-  const previewPath = path.join(uploadsDir, previewFileName);
+  const previewDir = path.join(uploadsDir, 'cache', 'tts-previews');
+  fs.mkdirSync(previewDir, { recursive: true });
+  const previewHash = crypto.createHash('sha256').update(sampleText).digest('hex').slice(0, 16);
+  const previewFileName = `preview_${resolvedVoice}_${previewHash}.mp3`;
+  const previewPath = path.join(previewDir, previewFileName);
 
-  if (!fs.existsSync(previewPath) || customText) {
+  if (!fs.existsSync(previewPath)) {
     if (resolvedVoice === "google-km-standard") {
       await synthesizeWithGoogleFallback(sampleText, previewPath);
     } else {
@@ -2409,7 +2263,7 @@ async function generateVoicePreview(voiceId = "km-KH-PisethNeural", customText =
 
   return {
     voiceId: resolvedVoice,
-    audioUrl: `/uploads/${previewFileName}`,
+    audioUrl: `/uploads/cache/tts-previews/${previewFileName}`,
     audioPath: previewPath,
   };
 }
