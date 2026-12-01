@@ -24,7 +24,7 @@ function markNonSpeechSkipped(segment) {
 function isTransientTtsError(err) {
   if (!err) return false;
   const msg = (err.message || String(err)).toLowerCase();
-  const code = (err.code || "").toUpperCase();
+  const code = String(err.code || "").toUpperCase();
   const status = Number(err.statusCode || err.status || 0);
 
   // 429 Too Many Requests, 502 Bad Gateway, 503 Service Unavailable, 504 Gateway Timeout
@@ -2185,7 +2185,8 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     reusedCount,
     skippedEmptyCount: jobState.skippedEmpty,
     skippedNonSpeechCount: jobState.skippedNonSpeech,
-    activeConcurrency: baseConcurrency,
+    activeConcurrency: Math.min(baseConcurrency, edgeQueue.stats().limit),
+    configuredConcurrency: baseConcurrency,
     availableProviders: getAvailableTtsProviders(),
   };
 
