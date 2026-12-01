@@ -1,0 +1,87 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { EventEmitter } = require('node:events');
+const read = p => fs.readFileSync(path.resolve(__dirname, '../..', p), 'utf8');
+function extract(source, start, end) {
+  const a = source.indexOf(start), b = source.indexOf(end, a);
+  assert.ok(a >= 0 && b > a, start);
+  return source.slice(a, b);
+}
+test('interactive frontend coalesces identical requests and clears failed requests', async () => {
+  let calls = 0, fail = false, release;
+  const source = read('frontend/src/services/api/audioApi.js');
+  const request = vm.runInNewContext(extract(source, 'const interactiveTtsInFlight', '/**') + '\nrequestInteractiveTts;', {
+    AbortController, setTimeout, clearTimeout,
+    fetch: async () => { calls++; if (fail) throw Error('network'); await new Promise(r => { release = r; }); return {}; },
+    parseResponseJson: async () => ({segment:{id:1}}),
+  });
+  const first = request('payload');
+  assert.equal(first, request('payload'));
+  assert.equal(calls, 1);
+  release();
+  assert.equal((await first).id, 1);
+  fail = true;
+  await assert.rejects(request('payload'), /network/);
+  await assert.rejects(request('payload'), /network/);
+  assert.equal(calls, 3);
+});
+test('interactive frontend abort does not retry POST', async () => {
+  let calls = 0, deadline;
+  const request = vm.runInNewContext(extract(read('frontend/src/services/api/audioApi.js'), 'const interactiveTtsInFlight', '/**') + '\nrequestInteractiveTts;', {
+    AbortController, setTimeout: (cb, ms) => { assert.equal(ms, 15000); deadline = cb; return 1; }, clearTimeout: () => {},
+    fetch: async (_url, {signal}) => { calls++; await new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(Error('abort'), {name:'AbortError'})))); },
+  });
+  const pending = request('payload');
+  deadline();
+  await assert.rejects(pending, {code:'TTS_TIMEOUT'});
+  assert.equal(calls, 1);
+});
+test('server single flight shares active synthesis and allows retry after failure', async () => {
+  const run = vm.runInNewContext(extract(read('backend/routes/audioRoutes.js'), 'const interactiveSingleJobs', 'function countUniqueSegmentMp3s') + '\nsingleFlightInteractiveTts;');
+  let calls=0, release;
+  const work=()=>{calls++;return new Promise(r=>{release=r;});};
+  const a=run('clip',work), b=run('clip',work);
+  assert.equal(a,b);
+  await Promise.resolve();
+  assert.equal(calls,1);
+  release(42);
+  assert.equal(await a,42);
+  await assert.rejects(run('clip',()=>{throw Error('failed');}),/failed/);
+  assert.equal(await run('clip',()=>7),7);
+});
+test('provider timeout closes stream and never publishes a late clip', async () => {
+  let expire, finishMetadata, closed = 0, published = 0, streamed = 0;
+  class FakeTts {
+    setMetadata() {return new Promise(r=>{finishMetadata=r;});}
+    toStream(){streamed++;throw Error('late stream');}
+    close(){closed++;}
+  }
+  const source = read('backend/services/ttsService.js');
+  const generate = vm.runInNewContext(extract(source, 'async function synthesizeInteractiveEdge(', 'async function synthesizeWithEdgeNeural(') + '\nsynthesizeInteractiveEdge;', {
+    MsEdgeTTS:FakeTts, OUTPUT_FORMAT:{AUDIO_24KHZ_96KBITRATE_MONO_MP3:'mp3'}, path,
+    crypto:{randomBytes:()=>Buffer.from('unique')},
+    setTimeout:(cb,ms)=>{assert.equal(ms,11000);expire=cb;return 1;}, clearTimeout:()=>{},
+    cleanupTempFile:()=>{}, atomicCommitFile:()=>{published++;},
+    validateTtsAudioFile:async()=>{},
+  });
+  const pending=generate('សួស្តី','km-KH-PisethNeural','/tmp/target.mp3','+0%','+0Hz');
+  expire();
+  await assert.rejects(pending,{code:'TTS_TIMEOUT'});
+  finishMetadata();
+  await Promise.resolve();await Promise.resolve();
+  assert.ok(closed>0);
+  assert.equal(streamed,0);
+  assert.equal(published,0);
+});
+test('single clip regeneration uses verified cache, preserves trim and avoids eager episode mix', () => {
+  const source=extract(read('frontend/src/hooks/useAudioDubbing.js'), 'const handleRegenerateSingleSegment', '// Update Voice Settings');
+  assert.match(source,/forceRegen: false/);
+  assert.match(source,/preserveTrim: true/);
+  assert.match(source,/interactive: true/);
+  assert.match(source,/updatedSeg\.audioEndSec/);
+  assert.match(source,/if \(!\(seriesId && episodeId\)/);
+  assert.match(source,/if \(!isCurrent\(\)\)/);
+});
