@@ -2,11 +2,12 @@ const test = require("node:test");
 const assert = require("node:assert");
 const fs = require("fs");
 const path = require("path");
+const { createUploadWorkspace } = require("../utils/uploadWorkspace");
 const { generateSingleSegmentAudio } = require("../services/ttsService");
 
 test("generateSingleSegmentAudio populates and returns voiceAudioVariants", async () => {
-  const tmpDir = path.join(__dirname, "../uploads/temp_test_variants_" + Date.now());
-  fs.mkdirSync(tmpDir, { recursive: true });
+  const workspace = createUploadWorkspace("tests");
+  const tmpDir = workspace.dir;
 
   try {
     const seg = {
@@ -36,6 +37,6 @@ test("generateSingleSegmentAudio populates and returns voiceAudioVariants", asyn
     assert.ok(resSreymom.voiceAudioVariants["km-KH-SreymomNeural"], "Should have Sreymom variant");
     assert.strictEqual(resSreymom.voiceAudioVariants["km-KH-SreymomNeural"].voiceId, "km-KH-SreymomNeural");
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    workspace.cleanup();
   }
 });
