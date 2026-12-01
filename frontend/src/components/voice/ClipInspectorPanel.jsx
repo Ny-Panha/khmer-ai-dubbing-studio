@@ -6,6 +6,7 @@ import {
   Volume2, VolumeX, RefreshCw, Trash2, AlertCircle, Pause,
   Copy, Check, User, UserCheck, Play, Film, MessageSquare
 } from 'lucide-react';
+import { verifiedDialogueGender } from '../../utils/translationQuality';
 import { retranslateSegmentApi } from '../../services/api';
 import { isVerifiedVoiceVariantHit } from '../../utils/voiceCacheUtils';
 
@@ -421,7 +422,7 @@ export default function ClipInspectorPanel({
 
       const res = await retranslateSegmentApi(textToTranslate, {
         speaker: selectedSegment?.speaker,
-        gender: selectedSegment?.gender || selectedSegment?.speakerGender,
+        verifiedSpeakerGender: verifiedDialogueGender(selectedSegment) || 'unknown',
         previousTranslation,
         context: surroundingContext,
         durationSec: segDurationSec,
@@ -477,7 +478,7 @@ export default function ClipInspectorPanel({
         const previousTranslation = (localKhmerText || selectedSegment?.khmerText || selectedSegment?.khmerTranslatedText || selectedSegment?.khmer || '').trim();
         const res = await retranslateSegmentApi(textToTranslate, {
           speaker: selectedSegment?.speaker,
-          gender: selectedSegment?.gender || selectedSegment?.speakerGender,
+          verifiedSpeakerGender: verifiedDialogueGender(selectedSegment) || 'unknown',
           previousTranslation,
           context: getChineseDialogueContext(),
           durationSec: segDurationSec,
