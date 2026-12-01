@@ -110,11 +110,41 @@ export function isNumericOnlySource(sourceText = '') {
   return ANY_DIGIT_REGEX.test(norm) && NUMERIC_AND_PUNCT_ONLY_REGEX.test(norm);
 }
 
-export function validateKhmerTranslationQuality(khmerText = '', sourceText = '') {
+export function verifiedDialogueGender(segment = {}) {
+  if (!segment || segment.speakerReviewNeeded || segment.unverifiedSpeaker || segment.characterVoiceConflict || segment.speakerStatus === 'review_needed') return '';
+  const explicit = segment.verifiedSpeakerGender;
+  const verified = explicit || segment.speakerVerified === true || segment.speakerStatus === 'verified' ||
+    segment.manualCharacterOverridden || segment.userOverridden || segment.voiceAssignmentSource === 'manual' ||
+    segment.voiceAssignmentSource === 'series_glossary' || segment.voiceAssignmentSource === 'multimodal_verified';
+  if (!verified) return '';
+  const g = String(explicit || segment.speakerGender || segment.voiceGender || segment.gender || '').toLowerCase();
+  return g === 'male' || g === 'female' ? g : '';
+}
+
+// Only inspect standalone acknowledgments, not sentences quoting these words.
+export function validateKhmerAcknowledgment(khmerText = '', sourceText = '', speaker = {}) {
+  const km = String(khmerText || '').normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF។៕!?？！，,.\u2026៖:;]+/gu, '');
+  const cn = String(sourceText || '').replace(/[\s，。！？、,.!?…~～]/gu, '');
+  const male = 'បាទ', female = 'ចាស';
+  const femaleAlt = 'ចា៎ស';
+  if (/^(?:(?:បាទ)(?:ចាស|ចា៎ស)|(?:ចាស|ចា៎ស)(?:បាទ))+(?:បាន|ល្អ|អូខេ)?$/u.test(km)) {
+    return { valid: false, code: 'MIXED_ACKNOWLEDGMENT', reason: 'Choose one response, never both បាទ and ចាស' };
+  }
+  const isAckSource = /^(?:[哎诶欸嗯哦啊]?(?:好(?:的|啊|吧|呀|了)?|行(?:啊|吧|的)?|可以|是(?:的)?|对(?:的)?|知道了|明白了)|[嗯哦])$/u.test(cn);
+  const g = verifiedDialogueGender(speaker);
+  if (isAckSource && ((g === 'male' && (km === female || km === femaleAlt)) || (g === 'female' && km === male))) {
+    return { valid: false, code: 'ACKNOWLEDGMENT_GENDER_MISMATCH', reason: 'Use the verified speaker response or a natural gender-neutral response' };
+  }
+  return { valid: true, code: null };
+}
+
+export function validateKhmerTranslationQuality(khmerText = '', sourceText = '', speaker = {}) {
   const km = String(khmerText || '').normalize('NFC').trim();
   const cn = String(sourceText || '').normalize('NFC').trim();
 
   if (getNonSpeechLabel(cn) && km === getNonSpeechLabel(cn)) return { valid: true, code: null };
+  const acknowledgment = validateKhmerAcknowledgment(km, cn, speaker);
+  if (!acknowledgment.valid) return acknowledgment;
   if (!km) {
     return { valid: false, code: 'EMPTY_TRANSLATION', reason: 'Empty Khmer translation' };
   }
@@ -297,7 +327,7 @@ export function isSegmentTextBroken(seg, repeatedJunkSet = null) {
   if (!seg || typeof seg !== 'object') return true;
   const km = getSegmentKhmerText(seg);
   const cn = getSegmentChineseText(seg);
-  if (!validateKhmerTranslationQuality(km, cn).valid) return true;
+  if (!validateKhmerTranslationQuality(km, cn, seg).valid) return true;
   if (repeatedJunkSet && repeatedJunkSet.has(km)) return true;
   return false;
 }
