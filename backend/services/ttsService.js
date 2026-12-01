@@ -6,7 +6,7 @@ const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
 const crypto = require("crypto");
 const { autoStretchTtsAudio, applyExactAudioSpeed, trimTtsSilence, getMediaDuration, applyInnerThoughtAudioEffect } = require("./ffmpegService");
 const { parseTimeToSec } = require("../models/timestampUtils");
-const { detectSpeakerGender } = require("../models/speakerRegistry");
+const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
 const { shouldSkipNonSpeechTts } = require("../utils/translationQuality");
 
 function markNonSpeechSkipped(segment) {
@@ -925,7 +925,8 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
     : null;
   const registryVoice = regEntry?.voiceId || regEntry?.khmerVoiceId || mapVoice || null;
   const regIsManual = Boolean(regEntry?.userOverridden) || regEntry?.voiceAssignmentSource === "manual";
-  const isManualSegment = Boolean(segment.userOverridden || segment.voiceAssignmentSource === "manual" || segment.voiceOverride) || regIsManual;
+  const isExplicitSegmentManual = Boolean(segment.userOverridden || segment.voiceAssignmentSource === "manual" || segment.voiceOverride || segment.manualCharacterOverridden);
+  const isManualSegment = isExplicitSegmentManual || regIsManual;
 
   const hasVerifiedStep1 = Boolean(
     segment.speakerStatus === "verified" ||
@@ -947,8 +948,13 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
   let rawAssignedVoice;
   if (options.forceVoice && options.voiceId) {
     rawAssignedVoice = options.voiceId;
+  } else if (isExplicitSegmentManual) {
+    rawAssignedVoice = segment.voiceOverride || segment.khmerVoiceId || segment.voiceId || segment.voice || registryVoice || options.voiceId;
   } else if (regIsManual && registryVoice) {
     rawAssignedVoice = registryVoice;
+  } else if (segment.characterVoiceLocked || segment.characterVoiceConflict) {
+    // A stale name-keyed speakerMap must not override the identity-scoped decision.
+    rawAssignedVoice = segment.khmerVoiceId || segment.voiceId || segment.voice || registryVoice || options.voiceId;
   } else if (isManualSegment) {
     rawAssignedVoice = segment.voiceOverride || segment.khmerVoiceId || segment.voiceId || segment.voice || registryVoice || options.voiceId;
   } else if (registryVoice) {
@@ -1939,6 +1945,7 @@ function cancelTtsJob(targetKey = null) {
  * 4. បង្កើតសំឡេងសម្រាប់គ្រប់ឃ្លាទាំងអស់ (Batch Parallel Generation, Concurrency = 3 default)
  */
 async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {}) {
+  segments = reconcileCharacterVoices(segments, options.seriesSpeakerMap || {}).segments;
   const { autoStretch = true, maxSpeed = 1.50 } = options;
   const results = new Array(segments.length);
 
