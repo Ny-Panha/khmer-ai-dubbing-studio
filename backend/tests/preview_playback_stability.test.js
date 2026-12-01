@@ -68,7 +68,7 @@ test('preview modes avoid competing new encodes and preserve previous proxy revi
   const source=read('frontend/src/hooks/useSourceProxy.js');
   assert.match(source,/if \(window\.__timelineIsPlaying \|\| \(videoRef\?\.current && !videoRef\.current\.paused\)\)/);
   const server=read('backend/services/proxyPreviewService.js');
-  const watchdog=extract(server,'  // Watchdog:','  if (job.state ===');
+  const watchdog=extract(server,'  // Watchdog:',"  if (job.state === 'fresh'");
   assert.doesNotMatch(watchdog,/busy\s*=\s*false/);
   assert.match(server,/stats\.slice\(1\)/);
   assert.match(server,/24 \* 60 \* 60 \* 1000/);
