@@ -881,8 +881,17 @@ function resolvePriorSegmentAudioPath(segment = {}, uploadsDir = "") {
 /**
  * 3. បង្កើតសំឡេងសម្រាប់ឃ្លាមួយ (Single Segment) រួមជាមួយ Auto Time-Stretch (atempo)
  */
+function hasUnresolvedCharacterVoiceConflict(segment, options = {}) {
+  return Boolean(segment?.characterVoiceConflict && !options.forceVoice && !segment.userOverridden && !segment.manualCharacterOverridden && !segment.voiceOverride && segment.voiceAssignmentSource !== 'manual');
+}
+
 async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
   if (shouldSkipNonSpeechTts(segment)) return markNonSpeechSkipped(segment);
+  if (hasUnresolvedCharacterVoiceConflict(segment, options)) {
+    const err = new Error('Character voice conflict: verify the speaker or select the voice manually before re-TTS');
+    err.code = 'CHARACTER_VOICE_CONFLICT';
+    throw err;
+  }
   const { autoStretch = true, maxSpeed = 1.50, pitch = "+0Hz" } = options;
 
   if (!fs.existsSync(uploadsDir)) {
@@ -1998,6 +2007,12 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
       jobState.completed++;
       continue;
     }
+    if (hasUnresolvedCharacterVoiceConflict(seg, options)) {
+      results[i] = { ...seg, audioOutdated: true, ttsStatus: 'error', status: 'tts_error', error: 'Character voice conflict: verify speaker before re-TTS', _failed: true, _wasNewlySynthesized: false };
+      jobState.failed++;
+      jobState.completed++;
+      continue;
+    }
     const text = seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || "";
     const cleanedTextToSpeak = cleanTextForTts(text);
     if (!cleanedTextToSpeak || isPlaceholderOrEmptyTtsText(text)) {
@@ -2312,6 +2327,7 @@ async function generateSingleSegmentSpeech(segment, outputDir, options = {}) {
 
 module.exports = {
   markNonSpeechSkipped,
+  hasUnresolvedCharacterVoiceConflict,
   SUPPORTED_VOICES,
   getSupportedVoices,
   validateVoiceId,
