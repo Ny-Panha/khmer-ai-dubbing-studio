@@ -21,7 +21,7 @@ export async function prefetchSourceProxyStatus(seriesId, episodeId, videoUrl, s
   } catch (_) {}
 }
 
-export function useSourceProxy({ seriesId, episodeId, videoUrl, active = true }) {
+export function useSourceProxy({ seriesId, episodeId, videoUrl, active = true, videoRef }) {
   const key = active && seriesId && episodeId && videoUrl ? JSON.stringify([seriesId, episodeId, videoUrl]) : null;
   const [result, setResult] = useState(null);
 
@@ -32,6 +32,11 @@ export function useSourceProxy({ seriesId, episodeId, videoUrl, active = true })
     let firstCheck = true;
     const check = async (immediate = false) => {
       try {
+        // Never submit or poll a source transcode while the video decoder is active.
+        if (window.__timelineIsPlaying || (videoRef?.current && !videoRef.current.paused)) {
+          timer = setTimeout(() => check(immediate), 5000);
+          return;
+        }
         const query = new URLSearchParams({ videoUrl });
         if (immediate) query.set('immediate', 'true');
         const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/source-proxy?${query}`, { signal: controller.signal });
@@ -62,7 +67,7 @@ export function useSourceProxy({ seriesId, episodeId, videoUrl, active = true })
       controller.abort();
       clearTimeout(timer);
     };
-  }, [key, seriesId, episodeId, videoUrl]);
+  }, [key, seriesId, episodeId, videoUrl, videoRef]);
 
   const data = readyCache.get(key) || (result?.key === key ? result.value : idle);
   return { ...data, isReady: data.status === 'ready' && Boolean(data.url) };
