@@ -719,6 +719,7 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
       if (options._synthesisMeta) options._synthesisMeta.actualVoiceId = voiceId;
       return outputPath;
     } catch (err) {
+      clearTimeout(timer);
       const normalized = normalizeEdgeError(err);
       // Rate limit and timeouts are not an invitation to start another socket.
       if (normalized.code === 'TTS_RATE_LIMIT' || normalized.code === 'TTS_TIMEOUT') throw normalized;
@@ -867,6 +868,7 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
       } catch (err3) {
         cleanupTempFile(tempPath);
         attemptErrors.push(err3);
+        if (isRateLimit429Error(err3)) throw registerEdgeRateLimit(err3);
         if (err3.code === "ENOENT") {
           cachedEdgeTtsCliAvailable = false;
         }
