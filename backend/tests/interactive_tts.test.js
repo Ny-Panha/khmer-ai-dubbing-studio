@@ -64,7 +64,7 @@ test('provider timeout closes stream and never publishes a late clip', async () 
     MsEdgeTTS:FakeTts, OUTPUT_FORMAT:{AUDIO_24KHZ_96KBITRATE_MONO_MP3:'mp3'}, path,
     crypto:{randomBytes:()=>Buffer.from('unique')},
     setTimeout:(cb,ms)=>{assert.equal(ms,11000);expire=cb;return 1;}, clearTimeout:()=>{},
-    cleanupTempFile:()=>{}, atomicCommitFile:()=>{published++;},
+    createTtsTempWorkspace:()=>({tempPath:'/tmp/speech.mp3',cleanup:()=>{}}), atomicCommitFile:()=>{published++;},
     validateTtsAudioFile:async()=>{},
   });
   const pending=generate('សួស្តី','km-KH-PisethNeural','/tmp/target.mp3','+0%','+0Hz');
@@ -86,27 +86,27 @@ test('single clip regeneration uses verified cache, preserves trim and avoids ea
   assert.match(source,/if \(!isCurrent\(\)\)/);
 });
 
-test('interactive rate limit blocks repeated POSTs during cooldown', async () => {
-  let calls = 0, now = 1000;
-  const request = vm.runInNewContext(extract(read('frontend/src/services/api/audioApi.js'), 'const interactiveTtsInFlight', '/**') + '\nrequestInteractiveTts;', {
-    Date: {now:()=>now}, AbortController, setTimeout, clearTimeout,
-    fetch: async () => {calls++;return {};},
-    parseResponseJson: async () => {throw Object.assign(Error('rate limited'),{status:429,data:{code:'TTS_RATE_LIMIT',retryAfterSec:30}});}
+test('server remains authoritative for rate limits; cached audio can still be fetched', async () => {
+  let calls=0;
+  const request=vm.runInNewContext(extract(read('frontend/src/services/api/audioApi.js'),'const interactiveTtsInFlight','/**')+'\nrequestInteractiveTts;',{
+    AbortController,setTimeout,clearTimeout,
+    fetch:async()=>({index:++calls}),
+    parseResponseJson:async res=>{
+      if(res.index===1) throw Object.assign(Error('rate limited'),{status:429,data:{code:'TTS_RATE_LIMIT',retryAfterSec:30}});
+      return {segment:{audioUrl:'/cached.mp3'}};
+    }
   });
-  await assert.rejects(request('a'), {status:429});
-  await assert.rejects(request('b'), {code:'TTS_RATE_LIMIT',retryAfterSec:30});
-  assert.equal(calls,1);
-  now+=31000;
-  await assert.rejects(request('b'), {status:429});
+  await assert.rejects(request('new text'),{status:429});
+  assert.equal((await request('cached text')).audioUrl,'/cached.mp3');
   assert.equal(calls,2);
 });
 test('preferred provider honors Retry-After and never cascades on rate limit', async () => {
   const source=read('backend/services/ttsService.js');
   let now=1000, calls=0, fallbacks=0;
-  const make=vm.runInNewContext('let edgeTtsRateLimitCooldownUntil=0, interactiveEdgeActive=false;\n'+extract(source,'function isRateLimit429Error(', '/**')+'\n'+extract(source,'function createEdgeCooldownError(', 'async function synthesizeWithEdgeNeural(')+'\nsynthesizeInteractivePreferred;',{
+  const make=vm.runInNewContext('let edgeTtsRateLimitCooldownUntil=0, interactiveEdgeActive=false, edgeRateLimitStreak=0;\n'+extract(source,'function isRateLimit429Error(', '/**')+'\n'+extract(source,'function createEdgeCooldownError(', 'async function synthesizeWithEdgeNeural(')+'\nsynthesizeInteractivePreferred;',{
     Date:{now:()=>now,parse:Date.parse}, path, crypto:{randomBytes:()=>Buffer.from('test')}, setTimeout, clearTimeout,
     EdgeTTS:class {async ttsPromise(){calls++;throw Object.assign(Error('429'),{headers:{'retry-after':'45'}});}},
-    synthesizeInteractiveEdge:async()=>{fallbacks++;},cleanupTempFile:()=>{},validateTtsAudioFile:async()=>{},atomicCommitFile:()=>{}
+    synthesizeInteractiveEdge:async()=>{fallbacks++;},createTtsTempWorkspace:()=>({tempPath:'/tmp/speech.mp3',cleanup:()=>{}}),validateTtsAudioFile:async()=>{},atomicCommitFile:()=>{}
   });
   await assert.rejects(make('text','voice','/tmp/target.mp3','+0%','+0Hz'),{code:'TTS_RATE_LIMIT',retryAfterSec:45});
   await assert.rejects(make('text','voice','/tmp/target.mp3','+0%','+0Hz'),{code:'TTS_RATE_LIMIT',retryAfterSec:45});
