@@ -660,7 +660,8 @@ export default function App() {
     seriesId: series.seriesId,
     episodeId: series.episodeId,
     videoUrl: media.selectedVideo?.videoUrl,
-    active: !isHomeRoute,
+    active: !isHomeRoute && (previewMode === 'live' || (previewMode === 'proxy' && !proxy.media)),
+    videoRef,
   });
   const playingProxy = previewMode === 'proxy' && Boolean(proxy.media);
   const invalidateProxy = proxy.invalidate;
