@@ -7,6 +7,7 @@ const express = require('express');
 
 const audioRoutes = require('../routes/audioRoutes');
 const { uploadsDir } = require('../utils/pathUtils');
+const { createUploadWorkspace } = require('../utils/uploadWorkspace');
 const {
   generateSingleSegmentAudio,
   generateBatchSegmentsAudio,
@@ -461,35 +462,36 @@ test('Failed segment in batch prevents false completion and keeps episode audioO
   const { server, baseUrl } = await startTestServer();
   try {
     // 2. Unit level test with generateSingleFn throwing
-    const tmpDir = path.join(uploadsDir, `batch_fail_test_${Date.now()}`);
-    fs.mkdirSync(tmpDir, { recursive: true });
+    const workspace = createUploadWorkspace('tests');
+    const tmpDir = workspace.dir;
+    try {
 
-    const segments = [
-      { id: 1, khmer: 'សួស្តីបងប្អូន', voiceId: 'km-KH-PisethNeural' },
-      { id: 2, khmer: 'ឃ្លាបរាជ័យ', voiceId: 'km-KH-PisethNeural' },
-    ];
+      const segments = [
+        { id: 1, khmer: 'សួស្តីបងប្អូន', voiceId: 'km-KH-PisethNeural' },
+        { id: 2, khmer: 'ឃ្លាបរាជ័យ', voiceId: 'km-KH-PisethNeural' },
+      ];
 
-    const results = await generateBatchSegmentsAudio(segments, tmpDir, {
-      generateSingleFn: async (seg) => {
-        if (seg.id === 2) {
-          throw new Error('Simulated Edge TTS Network Connection Reset');
-        }
-        return {
-          ...seg,
-          audioUrl: `/uploads/ok_${seg.id}.mp3`,
-          audioPath: path.join(tmpDir, `ok_${seg.id}.mp3`),
-          audioGenerated: true,
-          ttsStatus: 'ready',
-          _wasNewlySynthesized: true,
-        };
-      },
-    });
+      const results = await generateBatchSegmentsAudio(segments, tmpDir, {
+        generateSingleFn: async (seg) => {
+          if (seg.id === 2) {
+            throw new Error('Simulated Edge TTS Network Connection Reset');
+          }
+          return {
+            ...seg,
+            audioUrl: `/uploads/ok_${seg.id}.mp3`,
+            audioPath: path.join(tmpDir, `ok_${seg.id}.mp3`),
+            audioGenerated: true,
+            ttsStatus: 'ready',
+            _wasNewlySynthesized: true,
+          };
+        },
+      });
 
-    assert.equal(results.telemetry.failedCount, 1);
-    assert.equal(results.telemetry.succeededCount, 1);
-    assert.equal(results[1]._failed, true, 'Failed segment must be explicitly flagged with _failed=true');
-    assert.equal(results[1].ttsStatus, 'error');
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+      assert.equal(results.telemetry.failedCount, 1);
+      assert.equal(results.telemetry.succeededCount, 1);
+      assert.equal(results[1]._failed, true, 'Failed segment must be explicitly flagged with _failed=true');
+      assert.equal(results[1].ttsStatus, 'error');
+    } finally { workspace.cleanup(); }
 
     // Pre-create the exact destination output path for segment 2 as a directory to trigger an unrecoverable filesystem write error (EISDIR)
     const blockingDir = path.join(epAudioDir, 'ep_ep_fail_seg_fail_invalid_id_km-KH-PisethNeural_voice_7bda5d51.mp3');
@@ -526,8 +528,8 @@ test('Failed segment in batch prevents false completion and keeps episode audioO
 });
 
 test('generateBatchSegmentsAudio returns telemetry with reusedCount and newlySynthesizedCount', async () => {
-  const tmpDir = path.join(uploadsDir, `batch_telemetry_test_${Date.now()}`);
-  fs.mkdirSync(tmpDir, { recursive: true });
+  const workspace = createUploadWorkspace('tests');
+  const tmpDir = workspace.dir;
 
   try {
     let callCount = 0;
@@ -559,15 +561,15 @@ test('generateBatchSegmentsAudio returns telemetry with reusedCount and newlySyn
     assert.equal(results.telemetry.reusedCount, 1);
     assert.equal(callCount, 2, 'generateSingleFn must only be called for non-empty segments');
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    workspace.cleanup();
   }
 });
 
 test('autoStretchTtsAudio with isPreTrimmed: true and currentDuration <= targetDuration returns immediately', async () => {
-  const dummyFile = path.join(uploadsDir, `test_pretrim_${Date.now()}.mp3`);
-  fs.writeFileSync(dummyFile, Buffer.alloc(1000, 0x55));
-
+  const workspace = createUploadWorkspace('tests');
+  const dummyFile = path.join(workspace.dir, 'pretrim.mp3');
   try {
+    fs.writeFileSync(dummyFile, Buffer.alloc(1000, 0x55));
     const res = await autoStretchTtsAudio({
       inputAudioPath: dummyFile,
       targetDuration: 3.0,
@@ -579,7 +581,7 @@ test('autoStretchTtsAudio with isPreTrimmed: true and currentDuration <= targetD
     assert.equal(res.originalDuration, 2.5);
     assert.equal(res.finalDuration, 2.5);
   } finally {
-    try { fs.unlinkSync(dummyFile); } catch (_) {}
+    workspace.cleanup();
   }
 });
 
