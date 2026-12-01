@@ -118,6 +118,9 @@ export function validateKhmerTranslationQuality(khmerText = '', sourceText = '')
   if (!km) {
     return { valid: false, code: 'EMPTY_TRANSLATION', reason: 'Empty Khmer translation' };
   }
+  if (/ហ[្]?[តដ]េស\s*[?？!។…]*$/u.test(km)) {
+    return { valid: false, code: 'UNNATURAL_QUESTION_ENDING', reason: 'Use a natural Khmer question ending' };
+  }
   if (!stripPunctuationForSpeech(km)) {
     return { valid: false, code: 'PUNCTUATION_ONLY', reason: 'Punctuation-only translation' };
   }
@@ -140,6 +143,26 @@ export function validateKhmerTranslationQuality(khmerText = '', sourceText = '')
     return { valid: false, code: 'KNOWN_IDIOM_MEANING_MISMATCH', reason: '服气 asks about acceptance/concession, not necessity' };
   }
 
+  // Narrow, source-grounded semantic regressions; never globally replace titles.
+  if (/(?:阿姨|姨妈|姨媽|姨母|雪姨)/u.test(cn) &&
+      !/(?:夫人|太太|贵夫人|貴夫人|诰命|誥命)/u.test(cn) &&
+      /លោកជំទាវ/u.test(km)) {
+    return { valid: false, code: 'KINSHIP_TITLE_MISMATCH', reason: 'Aunt/address term does not imply a noble title' };
+  }
+  if (/^(?:我上辈子肯定欠她的|我上輩子肯定欠她的)$/u.test(normalizedIdiomSource) &&
+      (!/(?:ជាតិមុន|អតីតជាតិ|ជាតិមួយមុន|ពីជាតិមុន|ជាតិមុនៗ)/u.test(km) ||
+       !/(?:ជំពាក់|បំណុល|សងគុណ|ជាប់បំណុល)/u.test(km))) {
+    return { valid: false, code: 'PAST_LIFE_DEBT_MISMATCH', reason: 'Preserve past-life debt metaphor, not ordinary past time' };
+  }
+  if (/拿我撒气|拿我撒氣/u.test(cn) &&
+      !/(?:កំហឹង|ខឹង|អារម្មណ៍|បញ្ចេញកំហឹង|ជះកំហឹង)/u.test(km)) {
+    return { valid: false, code: 'ANGER_TARGET_MISMATCH', reason: 'Preserve taking anger out on the speaker' };
+  }
+  if (/在楼下等你|在樓下等你/u.test(cn) &&
+      (!/(?:ចាំ|រង់ចាំ)/u.test(km) || !/(?:ក្រោម|ខាងក្រោម)/u.test(km))) {
+    return { valid: false, code: 'WAIT_LOCATION_MISMATCH', reason: 'Preserve waiting for the listener downstairs' };
+  }
+
   const hasKhmerLetters = KHMER_LETTER_REGEX.test(km);
   const sourceHasHanzi = containsChineseHanzi(cn);
   const sourceIsNumericOnly = isNumericOnlySource(cn);
@@ -160,8 +183,8 @@ export function validateKhmerTranslationQuality(khmerText = '', sourceText = '')
 
   if (sourceHasHanzi && !isExpressiveVocalizationSource(cn)) {
     const latinWords = km.match(LATIN_WORD_REGEX) || [];
-    if (latinWords.length >= 3) {
-      return { valid: false, code: 'FOREIGN_LATIN_LEAK', reason: 'Multi-word non-Khmer Latin text in translation' };
+    if (latinWords.length > 0) {
+      return { valid: false, code: 'FOREIGN_LATIN_LEAK', reason: 'Latin word in Khmer dialogue; transliterate into Khmer' };
     }
     const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
     const khmerLetterCount = (km.match(KHMER_LETTER_GLOBAL_REGEX) || []).length;
