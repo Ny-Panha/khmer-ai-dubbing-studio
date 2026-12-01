@@ -26,15 +26,17 @@ test('Voice Clip Drag Freeze Regression Suite', () => {
   const editorCode = fs.readFileSync(timelineEditorPath, 'utf8').replace(/\r\n/g, '\n');
   const playbackCode = fs.readFileSync(videoPlaybackPath, 'utf8').replace(/\r\n/g, '\n');
 
-  // 1. useProxyPreview: Cache retention during background renders to prevent src flapping
-  assert.ok(
-    proxyCode.includes('lastValidProxyUrlRef'),
-    'useProxyPreview must maintain lastValidProxyUrlRef'
-  );
-  assert.ok(
-    proxyCode.includes('const effectiveProxyUrl = value?.state === \'fresh\' ? value.url : lastValidProxyUrlRef.current'),
-    'useProxyPreview must keep effectiveProxyUrl valid while background proxy is queued/rendering'
-  );
+  // 1. Pin the complete active preview snapshot, not just a stale URL.
+  const selectStart = proxyCode.indexOf('export function selectProxyPlaybackSnapshot(');
+  const selectEnd = proxyCode.indexOf('export function useProxyPreview(', selectStart);
+  assert.ok(selectStart >= 0 && selectEnd > selectStart);
+  const select = new Function(proxyCode.slice(selectStart, selectEnd).replace('export function', 'function') + '\nreturn selectProxyPlaybackSnapshot;')();
+  const raw = { sourceKey: 'ep1', base: '/ep1', value: { state: 'queued' }, media: null };
+  const fresh = { ...raw, value: { state: 'fresh' }, media: { outputVideoUrl: '/new.mp4', isProxyPreview: true } };
+  assert.equal(select(raw, fresh, true), raw, 'Keep live source and mapping while playing');
+  assert.equal(select(raw, fresh, false), fresh, 'Adopt the proxy only at pause');
+  assert.equal(select(fresh, raw, true), fresh, 'Keep active proxy and baked audio status together');
+  assert.equal(select(fresh, { ...raw, sourceKey: 'ep2' }, true).sourceKey, 'ep2', 'Never carry proxy across episodes');
 
   // 2. VideoPlayerPreview: wasPlaying preservation across source switch
   assert.ok(
