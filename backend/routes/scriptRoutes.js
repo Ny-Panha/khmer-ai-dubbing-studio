@@ -486,7 +486,7 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
               const hasSource = Boolean(String(seg.originalChineseText || seg.chineseText || seg.originalText || seg.spokenAudioText || '').trim());
               if (targetOptions.smartReview) {
                 const text = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || "");
-                return !sourceText(seg) || seg.userAdded || (seg.compactReviewVersion === "v8" && seg.compactReviewedSource === sourceText(seg) && seg.compactReviewedText === text && Boolean(text.trim()));
+                return !sourceText(seg) || seg.userAdded || (seg.compactReviewVersion === "v10_context_fidelity" && seg.compactReviewedSource === sourceText(seg) && seg.compactReviewedText === text && Boolean(text.trim()));
               }
               return !hasSource || seg.translationStyle === 'compact';
             });
