@@ -194,3 +194,27 @@ test('Batch TTS Auto-Shorten Bypass Flag suppresses Gemini client invocation', (
   assert.equal(disableNormal, false);
 });
 
+test('parseSrtContent handles UTF-8 BOM, CRLF, ASS brace tags, and trailing cue settings', () => {
+  const bomSrt = '\uFEFF1\r\n00:00:00,500 --> 00:00:02,800 align:center\r\n{\\an8}<i>សួស្តីអ្នកទាំងអស់គ្នា!</i>\r\n\r\n2\r\n00:00:03,000 --> 00:00:05,250 X1:000 X2:720\r\nតោះចាប់ផ្ដើម!\r\n';
+  const result = parseSrtContent(bomSrt, undefined, { importMode: 'auto' });
+  assert.equal(result.success, true);
+  assert.equal(result.segments.length, 2);
+  assert.equal(result.segments[0].startSec, 0.5);
+  assert.equal(result.segments[0].endSec, 2.8);
+  assert.equal(result.segments[0].khmerText, 'សួស្តីអ្នកទាំងអស់គ្នា!');
+  assert.equal(result.segments[0].translationStatus, 'translated');
+  assert.equal(result.segments[1].startSec, 3.0);
+  assert.equal(result.segments[1].endSec, 5.25);
+  assert.equal(result.segments[1].khmerText, 'តោះចាប់ផ្ដើម!');
+});
+
+test('parseJsonContent strips UTF-8 BOM cleanly', () => {
+  const bomJson = '\uFEFF' + JSON.stringify([
+    { startSec: 0.5, endSec: 2.0, khmerText: 'សាកល្បង BOM JSON' },
+  ]);
+  const result = parseJsonContent(bomJson);
+  assert.equal(result.success, true);
+  assert.equal(result.segments.length, 1);
+  assert.equal(result.segments[0].khmerText, 'សាកល្បង BOM JSON');
+});
+

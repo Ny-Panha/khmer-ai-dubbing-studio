@@ -24,6 +24,8 @@ import {
   getEpisodeGenderCounts,
   getEpisodeBrokenSummary,
   getEpisodesBrokenSummary,
+  getEpisodeTranslateBucket,
+  isEpisodeOcrOnlyPending,
   isJobCompletedSegmentsMissing,
   computeSeriesTranslateSummary,
   partitionSelectedEpisodesForTranslate,
@@ -42,6 +44,8 @@ import StudioConfirmDialog from '../common/StudioConfirmDialog';
 import BatchScriptSetupPanel from './BatchScriptSetupPanel';
 import BatchEpisodeCard from './BatchEpisodeCard';
 import BatchStageFocusBar, { STAGE_FOCUS_META, checkEpisodeDoneForStage } from './BatchStageFocusBar';
+import ChatGptSrtBridgeModal from '../media/ChatGptSrtBridgeModal';
+import BatchSrtMergeModal from './BatchSrtMergeModal';
 import { DubbingStepCardsBar, useDubbingFeature } from '../../features/dubbing-runner';
 import { useEpisodeSelection } from '../../features/gemini-route/hooks/useEpisodeSelection';
 import {
@@ -172,11 +176,7 @@ export default function GeminiRouteModal({
 
   // Selection & Batch Script Setup configuration state
   const [cardStageView, setCardStageView] = useState('all'); // 'all' | 'translate' | 'tts' | 'demucs'
-  const [pipelineMode, setPipelineMode] = useState(
-    activeEpisode?.generationMode ||
-    activeEpisode?.scriptData?.generationMode ||
-    'fast_ocr'
-  );
+  const [pipelineMode, setPipelineMode] = useState('ocr_only');
   const [dubbingMode, setDubbingMode] = useState('dialogue');
   const [recapStyle, setRecapStyle] = useState('story_recap');
   const [dramaGenre, setDramaGenre] = useState(
@@ -187,6 +187,15 @@ export default function GeminiRouteModal({
   const genre = dramaGenre;
   const setGenre = setDramaGenre;
   const [narratorGender, setNarratorGender] = useState('male');
+  const [bridgeTargetEpId, setBridgeTargetEpId] = useState(null);
+  const [isBatchSrtMergeOpen, setIsBatchSrtMergeOpen] = useState(false);
+  const handleOpenChatGptBridge = useCallback((targetEp) => {
+    setBridgeTargetEpId(targetEp?.id || null);
+  }, []);
+  const bridgeTargetEp = useMemo(
+    () => (bridgeTargetEpId ? episodes.find((e) => e.id === bridgeTargetEpId) || null : null),
+    [bridgeTargetEpId, episodes]
+  );
   const [separationPreset, setSeparationPreset] = useState(() => {
     try {
       const saved = typeof window !== 'undefined' ? window.localStorage?.getItem('dragondub_separation_preset') : null;
@@ -823,18 +832,28 @@ export default function GeminiRouteModal({
 
   const stageSummary = useMemo(() => {
     if (cardStageView === 'all') {
-      return { total: episodes.length, done: 0, todo: 0, todoIds: [] };
+      return { total: episodes.length, done: 0, ocrReady: 0, todo: 0, todoIds: [] };
     }
     let done = 0;
+    let ocrReady = 0;
     const todoIds = [];
     for (const ep of episodes) {
-      if (isEpisodeDoneForStage(ep, cardStageView)) {
+      if (cardStageView === 'translate') {
+        const bucket = getEpisodeTranslateBucket(ep);
+        if (bucket === 'done') {
+          done += 1;
+        } else if (bucket === 'ocr_ready') {
+          ocrReady += 1;
+        } else {
+          todoIds.push(ep.id);
+        }
+      } else if (isEpisodeDoneForStage(ep, cardStageView)) {
         done += 1;
       } else {
         todoIds.push(ep.id);
       }
     }
-    return { total: episodes.length, done, todo: todoIds.length, todoIds };
+    return { total: episodes.length, done, ocrReady, todo: todoIds.length, todoIds };
   }, [episodes, cardStageView, isEpisodeDoneForStage]);
 
   const handleSelectStageTodoEpisodes = useCallback(() => {
@@ -847,6 +866,18 @@ export default function GeminiRouteModal({
   const visibleEpisodeEntries = useMemo(() => {
     const allEntries = episodes.map((ep, origIdx) => ({ ep, origIdx }));
     if (cardStageView !== 'all') {
+      if (cardStageView === 'translate') {
+        if (stageStatusFilter === 'todo') {
+          return allEntries.filter(({ ep }) => getEpisodeTranslateBucket(ep) === 'todo');
+        }
+        if (stageStatusFilter === 'ocr_ready') {
+          return allEntries.filter(({ ep }) => getEpisodeTranslateBucket(ep) === 'ocr_ready');
+        }
+        if (stageStatusFilter === 'done') {
+          return allEntries.filter(({ ep }) => getEpisodeTranslateBucket(ep) === 'done');
+        }
+        return allEntries;
+      }
       if (stageStatusFilter === 'todo') {
         return allEntries.filter(({ ep }) => !isEpisodeDoneForStage(ep, cardStageView));
       }
@@ -931,9 +962,12 @@ export default function GeminiRouteModal({
         await resetEpisodeStateApi({ seriesId: targetSeriesId, episodeId: ep.id, resetType: 'script' });
       } catch (_) {}
       const rawVideoRef = ep.video?.videoPath || ep.video?.videoId || ep.videoFile || ep.sourceVideoPath;
-      const effectiveMode = dubbingMode === 'recap'
-        ? 'recap'
-        : (pipelineMode === 'fast_ocr' ? 'fast_ocr' : 'dialogue');
+      const isOcrOnlyMode = pipelineMode === 'ocr_only';
+      const effectiveMode = isOcrOnlyMode
+        ? (dubbingMode === 'recap' ? 'recap' : 'dialogue')
+        : (dubbingMode === 'recap'
+          ? 'recap'
+          : (pipelineMode === 'fast_ocr' ? 'fast_ocr' : 'dialogue'));
       await startGenerationJob({
         videoId: rawVideoRef,
         videoPath: ep.video?.videoPath || ep.sourceVideoPath,
@@ -942,6 +976,7 @@ export default function GeminiRouteModal({
         mode: effectiveMode,
         dubbingMode,
         generationMode: pipelineMode,
+        ocrOnly: isOcrOnlyMode,
         recapStyle,
         customPrompt: customDirection,
         force: true,
@@ -1077,8 +1112,17 @@ export default function GeminiRouteModal({
     () => getEpisodesBrokenSummary(episodes),
     [episodes]
   );
+  // Exclude OCR-only episodes (Chinese .SRT awaiting ChatGPT) from Gemini repair badges/counters
+  const repairableSelectedTextBrokenCount = useMemo(
+    () => selectedTargetEpisodes.reduce((sum, ep) => (isEpisodeOcrOnlyPending(ep) ? sum : sum + (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0)), 0),
+    [selectedTargetEpisodes]
+  );
+  const repairableSeriesTextBrokenCount = useMemo(
+    () => episodes.reduce((sum, ep) => (isEpisodeOcrOnlyPending(ep) ? sum : sum + (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0)), 0),
+    [episodes]
+  );
   const effectiveBrokenSummary = selectedEpIds.size > 0 ? selectedBrokenSummary : seriesBrokenSummary;
-  const repairButtonCount = effectiveBrokenSummary.textBrokenCount;
+  const repairButtonCount = selectedEpIds.size > 0 ? repairableSelectedTextBrokenCount : repairableSeriesTextBrokenCount;
 
   // Truthful STEP 2 & STEP 3 DONE flags: DONE ONLY when broken count == 0 across target episodes
   const isStep2TargetDone = selectedEpIds.size > 0
@@ -1272,9 +1316,12 @@ export default function GeminiRouteModal({
         return;
       }
 
-      const effectiveMode = dubbingMode === 'recap'
-        ? 'recap'
-        : (pipelineMode === 'fast_ocr' ? 'fast_ocr' : 'dialogue');
+      const isOcrOnlyMode = pipelineMode === 'ocr_only';
+      const effectiveMode = isOcrOnlyMode
+        ? (dubbingMode === 'recap' ? 'recap' : 'dialogue')
+        : (dubbingMode === 'recap'
+          ? 'recap'
+          : (pipelineMode === 'fast_ocr' ? 'fast_ocr' : 'dialogue'));
 
       if (force === true) {
         const targetSeriesId = activeSeries?.id || seriesId || 'drama_project';
@@ -1295,6 +1342,7 @@ export default function GeminiRouteModal({
           mode: effectiveMode,
           dubbingMode,
           generationMode: pipelineMode,
+          ocrOnly: isOcrOnlyMode,
           recapStyle,
           customPrompt: customDirection,
           force: force === true,
@@ -1398,10 +1446,13 @@ export default function GeminiRouteModal({
     if (unscriptedEpisodes.length === 0) {
       setBatchError(null);
       setBatchSuccess(null);
-      const brokenTarget = targetEpisodes.filter((ep) => (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0);
+      const brokenTarget = targetEpisodes.filter((ep) => !isEpisodeOcrOnlyPending(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0);
+      const ocrReadyCount = targetEpisodes.filter((ep) => isEpisodeOcrOnlyPending(ep)).length;
       if (brokenTarget.length > 0) {
         setBatchInfo(`ភាគដែលរើសមាន Script រួច ប៉ុន្តែមាន ${brokenTarget.length} ភាគមានអក្សរខូច — កំពុងចាប់ផ្ដើមជួសជុល...`);
         handleRepairBrokenSegments(brokenTarget);
+      } else if (ocrReadyCount > 0) {
+        setBatchInfo(`ភាគដែលរើសទាំងអស់មាន SRT ចិន / Script រួចរាល់ហើយ (${ocrReadyCount} ភាគរង់ចាំបកប្រែតាម ChatGPT) — បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ"`);
       } else {
         setBatchInfo('ភាគដែលរើសទាំងអស់មាន Script រួចរាល់ 100% ហើយ — បើចង់ធ្វើឡើងវិញ សូមប្រើ Re-Translate');
       }
@@ -1440,8 +1491,9 @@ export default function GeminiRouteModal({
       return;
     }
 
-    // Filter to ONLY episodes that have at least 1 broken segment (skip 100% healthy episodes like EP1-EP4)
+    // Filter to ONLY episodes that have at least 1 genuinely broken segment (skip healthy episodes & OCR-only Chinese .SRT episodes awaiting ChatGPT)
     const targetEps = candidateEps.filter((ep) => {
+      if (isEpisodeOcrOnlyPending(ep)) return false;
       const scan = getEpisodeBrokenSummary(ep);
       return (scan?.totalBrokenCount || 0) > 0;
     });
@@ -1540,7 +1592,7 @@ export default function GeminiRouteModal({
       return;
     }
 
-    const modeLabel = `${pipelineMode === 'fast_ocr' ? '⚡ Fast OCR' : '🎯 Standard'} • ${dubbingMode === 'recap' ? 'Mode B: សម្រាយរឿង' : 'Mode A: សន្ទនាតួអង្គ'}`;
+    const modeLabel = `${pipelineMode === 'ocr_only' ? '📄 Subtitle ចិន (.SRT)' : (pipelineMode === 'fast_ocr' ? '⚡ Fast OCR' : '🎯 Standard')} • ${dubbingMode === 'recap' ? 'Mode B: សម្រាយរឿង' : 'Mode A: សន្ទនាតួអង្គ'}`;
     const confirmed = await openStudioDialog({
       variant: 'warning',
       badge: 'FORCE RE-RUN',
@@ -2228,7 +2280,7 @@ export default function GeminiRouteModal({
     }
 
     const unscripted = targetEpisodes.filter((ep) => !checkEpisodeHasScript(ep));
-    const brokenTarget = targetEpisodes.filter((ep) => (getEpisodeBrokenSummary(ep)?.totalBrokenCount || 0) > 0);
+    const brokenTarget = targetEpisodes.filter((ep) => !isEpisodeOcrOnlyPending(ep) && (getEpisodeBrokenSummary(ep)?.totalBrokenCount || 0) > 0);
 
     setBatchInfo(`🚀 កំពុងដំណើរការ Auto-Pipeline ទាំង 3 ជំហានលើ ${targetEpisodes.length} ភាគ...`);
 
@@ -2242,8 +2294,8 @@ export default function GeminiRouteModal({
       handleRepairBrokenSegments(brokenTarget);
     }
 
-    // 2. Trigger Khmer TTS for episodes with script
-    const readyForTts = targetEpisodes.filter((ep) => checkEpisodeHasScript(ep));
+    // 2. Trigger Khmer TTS for episodes with Khmer script (skip OCR-only Chinese .SRT episodes)
+    const readyForTts = targetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && !isEpisodeOcrOnlyPending(ep));
     if (readyForTts.length > 0) {
       await handleBatchGenerateTTS(readyForTts);
     }
@@ -2722,8 +2774,8 @@ export default function GeminiRouteModal({
               unAudioSeriesCount: unAudioCount,
               unDemucsSelectedCount: unDemucsSelectedEpisodes.length,
               unDemucsSeriesCount: unDemucsCount,
-              selectedTextBrokenCount: selectedBrokenSummary?.textBrokenCount,
-              seriesTextBrokenCount: seriesBrokenSummary?.textBrokenCount,
+              selectedTextBrokenCount: repairableSelectedTextBrokenCount,
+              seriesTextBrokenCount: repairableSeriesTextBrokenCount,
               incompleteEpisodesCount: incompleteEpisodes.length,
               totalEpisodesCount: episodes.length,
             });
@@ -3027,6 +3079,7 @@ export default function GeminiRouteModal({
             onSelectStageTodoEpisodes={handleSelectStageTodoEpisodes}
             onSelectStageView={handleToggleSidebarStageView}
             onExitStageFocus={handleExitStageFocus}
+            onOpenBatchSrtMerge={() => setIsBatchSrtMergeOpen(true)}
             openStudioDialog={openStudioDialog}
           />
 
@@ -3193,8 +3246,12 @@ export default function GeminiRouteModal({
               <div style={{ fontSize: 'var(--text-md)', fontWeight: 700, color: 'var(--text-primary)', textAlign: 'center' }}>
                 {cardStageView !== 'all'
                   ? (stageStatusFilter === 'todo'
-                    ? `គ្រប់ភាគទាំងអស់ (${episodes.length}/${episodes.length}) បានធ្វើ ${STAGE_FOCUS_META[cardStageView]?.label || ''} រួចរាល់ 100% ហើយ!`
-                    : `មិនទាន់មានភាគណាធ្វើ ${STAGE_FOCUS_META[cardStageView]?.label || ''} រួចនៅឡើយទេ`)
+                    ? (cardStageView === 'translate' && (stageSummary.ocrReady || 0) > 0
+                      ? `គ្រប់ភាគទាំងអស់ (${episodes.length}/${episodes.length}) មាន SRT ចិន / Script ខ្មែរ រួចរាល់ហើយ! (ចុច Tab "SRT ចិន" ដើម្បីប្រែជាខ្មែរតាម ChatGPT)`
+                      : `គ្រប់ភាគទាំងអស់ (${episodes.length}/${episodes.length}) បានធ្វើ ${STAGE_FOCUS_META[cardStageView]?.label || ''} រួចរាល់ 100% ហើយ!`)
+                    : stageStatusFilter === 'ocr_ready'
+                      ? 'មិនទាន់មានភាគណាមាន SRT ចិនរង់ចាំបកប្រែនៅឡើយទេ'
+                      : `មិនទាន់មានភាគណាធ្វើ ${STAGE_FOCUS_META[cardStageView]?.label || ''} រួចនៅឡើយទេ`)
                   : `គ្រប់ភាគទាំងអស់ (${episodes.length}/${episodes.length}) បានបញ្ចប់ជំហាន 1, 2, និង 4 រួចរាល់ 100% ហើយ!`}
               </div>
               <button
@@ -3237,6 +3294,7 @@ export default function GeminiRouteModal({
                   poolTotalKeys={poolTotalKeys}
                   keyThemeCount={keyThemeCount}
                   cardStageView={cardStageView}
+                  pipelineMode={pipelineMode}
                   separationPreset={separationPreset}
                   runnerStates={runnerStates}
                   runnerLiveStats={runnerLiveStats}
@@ -3269,6 +3327,7 @@ export default function GeminiRouteModal({
                   handleBatchGenerateTTS={handleBatchGenerateTTS}
                   handleBatchDemucsSeparation={handleBatchDemucsSeparation}
                   openStudioDialog={openStudioDialog}
+                  onOpenChatGptBridge={handleOpenChatGptBridge}
                   onSwitchEpisode={onSwitchEpisode}
                   onTabChange={onTabChange}
                   onRefreshSeries={onRefreshSeries}
@@ -3318,6 +3377,40 @@ export default function GeminiRouteModal({
         isOpen={Boolean(confirmDialog)}
         onConfirm={() => closeStudioDialog(true)}
         onCancel={() => closeStudioDialog(false)}
+      />
+
+      <ChatGptSrtBridgeModal
+        isOpen={Boolean(bridgeTargetEp)}
+        onClose={() => setBridgeTargetEpId(null)}
+        seriesId={activeSeries?.id || seriesId || 'drama_project'}
+        episodeId={bridgeTargetEp?.id || null}
+        activeSeries={activeSeries}
+        activeEpisode={bridgeTargetEp}
+        scriptData={bridgeTargetEp?.scriptData || null}
+        selectedGenre={dramaGenre}
+        narratorGender={narratorGender}
+        initialCustomDirection={customDirection}
+        onSaved={async () => {
+          if (typeof onRefreshSeries === 'function') {
+            try { await onRefreshSeries(); } catch (_) {}
+          }
+        }}
+      />
+
+      <BatchSrtMergeModal
+        isOpen={isBatchSrtMergeOpen}
+        onClose={() => setIsBatchSrtMergeOpen(false)}
+        seriesId={activeSeries?.id || seriesId || 'drama_project'}
+        activeSeries={activeSeries}
+        episodes={episodes}
+        selectedEpIds={selectedEpIds}
+        onRefreshSeries={onRefreshSeries}
+        onBatchSaved={({ savedCount }) => {
+          if (savedCount > 0) {
+            setBatchError(null);
+            setBatchSuccess(`✅ Merge All .SRT: រក្សាទុកអត្ថបទខ្មែរជោគជ័យចូល ${savedCount} ភាគ (0 Gemini API)!`);
+          }
+        }}
       />
     </div>
   );

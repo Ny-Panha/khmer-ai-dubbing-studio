@@ -44,7 +44,7 @@ img.save(${JSON.stringify(outPath)})
   execFileSync(pyBin, ['-c', script], { windowsHide: true });
 }
 
-test('Bottom-only OCR ignores vertical nameplate & side disclaimer, captures left/center/right/multiline bottom dialogue, and rejects vertical overhang', async () => {
+test('Bottom-center OCR captures centered & multiline dialogue while rejecting car license plates, side props, nameplates, and vertical overhangs', async () => {
   if (!(await isLocalChineseOcrAvailable())) return;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bottom_only_ocr_'));
   const worker = new PersistentChineseOcrWorker({ detLimitSideLen: 480 });
@@ -52,8 +52,9 @@ test('Bottom-only OCR ignores vertical nameplate & side disclaimer, captures lef
   try {
     const fEmptyWithSideAndName = path.join(dir, 'empty_bottom_nameplate.png');
     const fBothNameAndBottom = path.join(dir, 'both_nameplate_and_bottom.png');
-    const fLeftAligned = path.join(dir, 'left_aligned.png');
-    const fRightAligned = path.join(dir, 'right_aligned.png');
+    const fCarPlateRight = path.join(dir, 'car_plate_right.png');
+    const fCarPlateCenter = path.join(dir, 'car_plate_center.png');
+    const fSidePropFarRight = path.join(dir, 'side_prop_far_right.png');
     const fMultiline = path.join(dir, 'multiline.png');
     const fVerticalProtruding = path.join(dir, 'vertical_protruding.png');
 
@@ -72,12 +73,18 @@ for i, ch in enumerate("内容虚构切勿带进现实"):
 draw.text((210, 298), "放心什么都没有发生", fill=(255, 255, 255), font=font)
 `);
 
-    renderChineseTestPng(fLeftAligned, `
-draw.text((24, 300), "我先走了", fill=(255, 255, 255), font=font)
+    renderChineseTestPng(fCarPlateRight, `
+draw.rectangle([505, 285, 630, 322], fill=(20, 95, 195))
+draw.text((512, 292), "闽A·52360", fill=(255, 255, 255), font=font)
 `);
 
-    renderChineseTestPng(fRightAligned, `
-draw.text((510, 300), "司机在楼下", fill=(255, 255, 255), font=font)
+    renderChineseTestPng(fCarPlateCenter, `
+draw.rectangle([255, 288, 385, 326], fill=(20, 95, 195))
+draw.text((262, 294), "闽A·52360", fill=(255, 255, 255), font=font)
+`);
+
+    renderChineseTestPng(fSidePropFarRight, `
+draw.text((525, 300), "停车场入口", fill=(255, 255, 255), font=font)
 `);
 
     renderChineseTestPng(fMultiline, `
@@ -93,23 +100,23 @@ for i, ch in enumerate("姜薇小姐"):
     const res = await worker.processBatch([
       { id: 'empty_np', filePath: fEmptyWithSideAndName, timestampSec: 1.0, cueIndex: 1 },
       { id: 'both', filePath: fBothNameAndBottom, timestampSec: 2.0, cueIndex: 2 },
-      { id: 'left', filePath: fLeftAligned, timestampSec: 3.0, cueIndex: 3 },
-      { id: 'right', filePath: fRightAligned, timestampSec: 4.0, cueIndex: 4 },
-      { id: 'multi', filePath: fMultiline, timestampSec: 5.0, cueIndex: 5 },
-      { id: 'vert', filePath: fVerticalProtruding, timestampSec: 6.0, cueIndex: 6 },
+      { id: 'plate_right', filePath: fCarPlateRight, timestampSec: 3.0, cueIndex: 3 },
+      { id: 'plate_center', filePath: fCarPlateCenter, timestampSec: 4.0, cueIndex: 4 },
+      { id: 'side_prop', filePath: fSidePropFarRight, timestampSec: 5.0, cueIndex: 5 },
+      { id: 'multi', filePath: fMultiline, timestampSec: 6.0, cueIndex: 6 },
+      { id: 'vert', filePath: fVerticalProtruding, timestampSec: 7.0, cueIndex: 7 },
     ], 'bottom_only_suite');
 
     assert.equal(res.results[0].hasText, false, 'Empty bottom with nameplate & disclaimer must return hasText=false');
     assert.equal(res.results[1].hasText, true);
     assert.ok(res.results[1].chineseText.includes('放心什么都没有发生'), `Got: ${res.results[1].chineseText}`);
     assert.ok(!res.results[1].chineseText.includes('姜薇'), 'Nameplate must not leak into bottom dialogue');
-    assert.equal(res.results[2].hasText, true, 'Left-aligned bottom dialogue must be captured');
-    assert.ok(res.results[2].chineseText.includes('我先走了'), `Got: ${res.results[2].chineseText}`);
-    assert.equal(res.results[3].hasText, true, 'Right-aligned bottom dialogue must be captured');
-    assert.ok(res.results[3].chineseText.includes('司机在楼下'), `Got: ${res.results[3].chineseText}`);
-    assert.equal(res.results[4].hasText, true, 'Multiline bottom dialogue must be captured');
-    assert.ok(res.results[4].chineseText.includes('咱俩昨晚没发生啥吧') && res.results[4].chineseText.includes('放心什么都没有发生'), `Got: ${res.results[4].chineseText}`);
-    assert.equal(res.results[5].hasText, false, 'Vertical text protruding into bottom ROI must be rejected');
+    assert.equal(res.results[2].hasText, false, 'Car license plate on far right (闽A·52360) must be rejected');
+    assert.equal(res.results[3].hasText, false, 'Car license plate even in bottom center (闽A·52360) must be rejected');
+    assert.equal(res.results[4].hasText, false, 'Isolated far-right prop sign must be rejected');
+    assert.equal(res.results[5].hasText, true, 'Multiline bottom dialogue must be captured');
+    assert.ok(res.results[5].chineseText.includes('咱俩昨晚没发生啥吧') && res.results[5].chineseText.includes('放心什么都没有发生'), `Got: ${res.results[5].chineseText}`);
+    assert.equal(res.results[6].hasText, false, 'Vertical text protruding into bottom ROI must be rejected');
   } finally {
     await worker.stop();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -40,12 +40,15 @@ const OCR_SCOPE_VERSION = 'v4_bottom30_physical';
 
 // A final scope check for automatic OCR observations/cues. Missing legacy metadata
 // is tolerated only within the versioned, physically cropped OCR pipeline.
+const LICENSE_PLATE_OCR_RE = /^[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领军海空]?[A-Za-z][·•.\-\s]?[A-Za-z0-9]{4,7}$/;
+
 function isBottomDialogueOcrCue(cue = {}) {
   const position = String(cue.position || '').trim().toLowerCase();
   const orientation = String(cue.orientation || '').trim().toLowerCase();
   const region = String(cue.textRegion || '').trim().toLowerCase();
   const text = String(cue.originalChineseText || cue.chineseText || cue.textZh || '').trim();
-  if (!text || (position && position !== 'bottom_subtitle') ||
+  if (!text || LICENSE_PLATE_OCR_RE.test(text) ||
+      (position && position !== 'bottom_subtitle') ||
       (orientation && orientation !== 'horizontal') ||
       (region && !/(?:^|_)bottom(?:_|$)/.test(region))) return false;
   const category = classifyTextEvent({
@@ -271,6 +274,58 @@ function stripRepeatedLeadingTimeCardPrefix(cues = []) {
 function sameSubtitleText(a, b) {
   const left = normalizeChineseChars(a);
   return left.length > 0 && left === normalizeChineseChars(b);
+}
+
+const NEGATION_FLICKER_CHARS = new Set(['不', '没', '沒', '别', '別', '非', '无', '無', '未', '莫']);
+const PRONOUN_FLICKER_CHARS = new Set(['你', '我', '他', '她', '它', '咱', '谁', '誰', '哪']);
+const NUMBER_FLICKER_CHARS = new Set(['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '萬', '两', '兩']);
+const ANTONYM_FLICKER_CHARS = new Set(['上', '下', '左', '右', '前', '后', '後', '大', '小', '多', '少', '早', '晚', '男', '女']);
+
+function isPairedSemanticDifference(chA, chB) {
+  if (NEGATION_FLICKER_CHARS.has(chA) || NEGATION_FLICKER_CHARS.has(chB)) return true;
+  if (PRONOUN_FLICKER_CHARS.has(chA) && PRONOUN_FLICKER_CHARS.has(chB)) return true;
+  if (NUMBER_FLICKER_CHARS.has(chA) && NUMBER_FLICKER_CHARS.has(chB)) return true;
+  if (ANTONYM_FLICKER_CHARS.has(chA) && ANTONYM_FLICKER_CHARS.has(chB)) return true;
+  return false;
+}
+
+/**
+ * Picks the cleaner Chinese text between two 1-char OCR flicker variants
+ * (e.g. prefers "20万" over "20方", "生日" over "生目", or longer-duration cue).
+ */
+function shouldPreferFlickerReplacement(prevText = '', cueText = '', prevDur = 0, cueDur = 0) {
+  if (/\d方/.test(prevText) && /\d万/.test(cueText)) return true;
+  if (/\d万/.test(prevText) && /\d方/.test(cueText)) return false;
+  if (prevText.includes('生目') && cueText.includes('生日')) return true;
+  if (prevText.includes('生日') && cueText.includes('生目')) return false;
+  return cueDur > prevDur;
+}
+
+/**
+ * Detects a single-character OCR glyph flicker between two continuous reads of the same
+ * Chinese subtitle (e.g. "大小姐你是不是又憨了什么坏" vs "大小姐你是不是又憋了什么坏",
+ * "过生目也没什么好处" vs "过生日也没什么好处", "姐怪不得林川管你要20方" vs "姐怪不得林川管你要20万").
+ * Strictly requires identical normalized length >= 6 and exactly 1 non-semantic substitution.
+ */
+function isSingleCharOcrFlickerMatch(a = '', b = '') {
+  const normA = normalizeChineseChars(a);
+  const normB = normalizeChineseChars(b);
+  if (!normA || !normB || normA === normB) return false;
+  if (normA.length < 6 || normA.length !== normB.length) return false;
+  if (!/[\u4e00-\u9fa5]/.test(normA) || !/[\u4e00-\u9fa5]/.test(normB)) return false;
+
+  let diffIdx = -1;
+  for (let i = 0; i < normA.length; i++) {
+    if (normA[i] !== normB[i]) {
+      if (diffIdx !== -1) return false; // More than 1 char differs
+      diffIdx = i;
+    }
+  }
+  if (diffIdx === -1) return false;
+  if (isPairedSemanticDifference(normA[diffIdx], normB[diffIdx])) {
+    return false;
+  }
+  return true;
 }
 
 function isExactChineseSubtitleMatch(a = '', b = '') {
@@ -1043,16 +1098,19 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
     const prev = deduped[deduped.length - 1];
     const prevText = String(prev.originalChineseText || prev.chineseText || prev.textZh || '').trim();
     const isExactText = isExactChineseSubtitleMatch(prevText, cueText);
+    const isFlickerMatch = !isExactText && isSingleCharOcrFlickerMatch(prevText, cueText);
     const hasDistinctSourceIds = Boolean(prev.sourceCueId && cue.sourceCueId && prev.sourceCueId !== cue.sourceCueId);
     const allowCrossChunkMerge = !hasDistinctSourceIds || isCrossChunkOriginPair(prev, cue);
 
-    if (isExactText) {
+    if (isExactText || isFlickerMatch) {
       const timeDiff = cStart - prev.startSec;
       const isChunkBoundaryRepeat = (Math.abs(timeDiff) <= 0.3) || (cStart < prev.endSec);
       const gap = parseFloat((cStart - prev.endSec).toFixed(2));
       const isContinuous = gap <= 0.25;
 
       if ((!hasDistinctSourceIds && isContinuous) || (allowCrossChunkMerge && isChunkBoundaryRepeat)) {
+        const prevDur = Math.max(0, (prev.endSec || 0) - (prev.startSec || 0));
+        const cueDur = Math.max(0, cEnd - cStart);
         if (cEnd > prev.endSec) {
           prev.endSec = parseFloat(Number(cEnd).toFixed(2));
           prev.duration = parseFloat(Math.max(0.35, prev.endSec - prev.startSec).toFixed(2));
@@ -1060,7 +1118,9 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
             prev.sourceEndSec = Math.max(prev.sourceEndSec, prev.endSec);
           }
         }
-        if (cueText.length > prevText.length) {
+        const preferCueText = cueText.length > prevText.length ||
+          (isFlickerMatch && shouldPreferFlickerReplacement(prevText, cueText, prevDur, cueDur));
+        if (preferCueText) {
           prev.textZh = cue.textZh || cueText;
           prev.originalChineseText = cue.originalChineseText || cueText;
           prev.chineseText = cue.chineseText || cueText;
@@ -1260,6 +1320,8 @@ module.exports = {
   stripDecorativeSubtitleNoise,
   stripRepeatedLeadingTimeCardPrefix,
   sameSubtitleText,
+  isSingleCharOcrFlickerMatch,
+  shouldPreferFlickerReplacement,
   isExactChineseSubtitleMatch,
   areChineseTextsEquivalent,
   CASCADE_VISION_MODELS,

@@ -25,7 +25,7 @@ function isKhmerText(str = '') {
  */
 function parseSrtTimestamp(timeStr = '') {
   if (!timeStr || typeof timeStr !== 'string') return NaN;
-  const clean = timeStr.trim().replace(',', '.');
+  const clean = timeStr.trim().split(/\s+/)[0].replace(',', '.');
   const parts = clean.split(':');
   if (parts.length === 3) {
     const hours = parseFloat(parts[0]);
@@ -63,8 +63,8 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
     return { success: false, segments: [], warnings: ['SRT file is empty or invalid.'] };
   }
 
-  // Normalize line endings
-  const normalized = srtText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  // Strip UTF-8 BOM and normalize line endings
+  const normalized = srtText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const blocks = normalized.split(/\n\s*\n+/);
   const rawSegments = [];
 
@@ -113,7 +113,11 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
 
     // Text lines follow the timestamp line
     const textLines = lines.slice(timeLineIdx + 1);
-    const text = textLines.join(' ').replace(/<[^>]+>/g, '').trim(); // Strip HTML tags like <i>, <font>
+    const text = textLines
+      .join(' ')
+      .replace(/<[^>]+>/g, '') // Strip HTML tags like <i>, <font>
+      .replace(/\{\\[^}]+\}/g, '') // Strip ASS/SRT override tags like {\an8}
+      .trim();
 
     if (!text) {
       warnings.push(`Block ${bIdx + 1} skipped: text line is empty.`);
@@ -123,7 +127,7 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
     const hasKhmerChars = isKhmerText(text);
     const isKhmer = importMode === 'khmer_direct' ||
       subtitleLanguage === 'khmer' ||
-      hasKhmerChars;
+      (importMode !== 'chinese_translate' && hasKhmerChars);
 
     if (isKhmer) {
       rawSegments.push({
@@ -197,7 +201,7 @@ function parseJsonContent(jsonInput, mode = GENERATION_MODES.FAST_OCR, options =
 
   try {
     if (typeof jsonInput === 'string') {
-      const parsed = JSON.parse(jsonInput);
+      const parsed = JSON.parse(jsonInput.replace(/^\uFEFF/, ''));
       parsedArray = Array.isArray(parsed) ? parsed : (parsed.segments || parsed.subtitles || parsed.items);
     } else if (Array.isArray(jsonInput)) {
       parsedArray = jsonInput;

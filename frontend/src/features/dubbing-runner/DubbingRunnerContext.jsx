@@ -7,6 +7,7 @@ import {
   checkEpisodeHasAutoFitReady,
   checkEpisodeHasCompactReady,
   getEpisodeBrokenSummary,
+  isEpisodeOcrOnlyPending,
 } from '../../components/dashboard/geminiRouteHelpers';
 import {
   STEP_STATUS,
@@ -666,8 +667,14 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
     let queue = Array.isArray(episodesList) && episodesList.length > 0 ? [...episodesList] : [];
     const candidates = queue.length > 0 ? queue : allEpisodes;
 
+    const isOcrOnlyRun = Boolean(
+      stepType === 'translate' &&
+      (options?.ocrOnly || options?.pipelineMode === 'ocr_only' || options?.generationMode === 'ocr_only')
+    );
+
     if (stepType === 'repair') {
       queue = candidates.filter((ep) => {
+        if (isEpisodeOcrOnlyPending(ep)) return false;
         const scan = getEpisodeBrokenSummary(ep);
         return (scan?.textBrokenCount > 0 || scan?.totalBrokenCount > 0 || ep.status === 'failed');
       });
@@ -712,7 +719,7 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
     } else if (stepType === 'translate') {
       if (options.force) {
         if (options.todoOnly) {
-          queue = candidates.filter((ep) => !checkEpisodeHasScript(ep) || (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0);
+          queue = candidates.filter((ep) => !checkEpisodeHasScript(ep) || (!isEpisodeOcrOnlyPending(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0));
         } else {
           queue = candidates;
         }
@@ -720,9 +727,12 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
         const unscripted = candidates.filter((ep) => !checkEpisodeHasScript(ep));
         if (unscripted.length > 0) {
           queue = unscripted;
+        } else if (isOcrOnlyRun) {
+          // OCR Only mode never triggers Gemini text repair
+          queue = [];
         } else {
           // If all episodes have scripts but some have broken sentences, seamlessly repair them
-          const brokenTarget = candidates.filter((ep) => (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0);
+          const brokenTarget = candidates.filter((ep) => !isEpisodeOcrOnlyPending(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0);
           if (brokenTarget.length > 0) {
             return runSequentialStep('repair', brokenTarget, options, originExecCtx);
           }
@@ -826,6 +836,7 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
     updateRunnerState({
       seriesId: targetSeriesId,
       status: 'running',
+      ocrOnly: isOcrOnlyRun,
       currentEpIndex: 1,
       totalEps: queue.length,
       currentEpId: queue[0]?.id || null,
@@ -834,7 +845,9 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
       failedEpIds: [],
       force: Boolean(options.force),
       progress: 0,
-      message: `ចាប់ផ្តើមរត់ 1-by-1 លើ ${queue.length} ភាគ...`,
+      message: isOcrOnlyRun
+        ? `📄 ចាប់ផ្តើមរត់ 1-by-1 ចាប់ Subtitle ចិន (.SRT) លើ ${queue.length} ភាគ...`
+        : `ចាប់ផ្តើមរត់ 1-by-1 លើ ${queue.length} ភាគ...`,
     });
 
     try {
@@ -858,13 +871,16 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
         updateRunnerState({
           seriesId: targetSeriesId,
           status: 'running',
+          ocrOnly: isOcrOnlyRun,
           currentEpIndex: idx + 1,
           totalEps: queue.length,
           currentEpId: currentEp.id,
           queuedEpIds: remainingEpIds,
           completedEpIds: [...completedEpIds],
           failedEpIds: [...failedEpIds],
-          message: `កំពុងរត់ EP${currentEp.episodeNumber || currentEp.id} (${idx + 1}/${queue.length})...`,
+          message: isOcrOnlyRun
+            ? `📄 កំពុងចាប់ Subtitle ចិន EP${currentEp.episodeNumber || currentEp.id} (${idx + 1}/${queue.length})...`
+            : `កំពុងរត់ EP${currentEp.episodeNumber || currentEp.id} (${idx + 1}/${queue.length})...`,
         });
 
         console.log(`%c[1-by-1 Runner] 🚀 [${targetSeriesId} EP${currentEp.episodeNumber || currentEp.id}] ចាប់ផ្ដើម ${stepType.toUpperCase()} (${idx + 1}/${queue.length})...`, 'color: #38bdf8; font-weight: bold;');

@@ -6,11 +6,11 @@ function createTtsQueue({
   now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
   getCooldownError = () => null, onTiming = () => {},
   maxPending = 32, interactiveWaitMs = 8000, batchWaitMs = 120000,
-  concurrency = 4, recoverySuccesses = 5, isNetworkError = () => false,
+  concurrency = 5, recoverySuccesses = 5, isNetworkError = () => false,
 } = {}) {
   const pending = [];
   const requested = Number(concurrency);
-  const maxConcurrency = Number.isFinite(requested) && requested > 0 ? Math.max(1, Math.min(6, Math.floor(requested))) : 4;
+  const maxConcurrency = Number.isFinite(requested) && requested > 0 ? Math.max(1, Math.min(6, Math.floor(requested))) : 5;
   let limit = maxConcurrency;
   let active = 0;
   let successes = 0;

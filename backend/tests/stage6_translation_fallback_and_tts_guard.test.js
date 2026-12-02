@@ -43,24 +43,15 @@ function buildMockChineseSegments(count, offset = 0) {
   });
 }
 
-test('Stage 6 Cascade: Rescues across full 10-model cascade (down to gemini-flash-latest) on 429/404/503/504', async () => {
+test('Stage 6 Cascade: Strictly locks out flash-lite and rescues across full 7-model strong Flash cascade (down to gemini-flash-latest) on 429/404/503/504', async () => {
   const attemptedModels = [];
   const mockAiClient = {
     models: {
       generateContent: async ({ model }) => {
         attemptedModels.push(model);
-        if (
-          model === 'gemini-3.5-flash-lite' ||
-          model === 'gemini-flash-lite-latest' ||
-          model === 'gemini-3.6-flash'
-        ) {
+        if (model === 'gemini-3.6-flash') {
           const err = new Error('RESOURCE_EXHAUSTED: 429 Quota exceeded');
           err.status = 429;
-          throw err;
-        }
-        if (model === 'gemini-3.1-flash-lite') {
-          const err = new Error('404 NOT_FOUND: deprecated model');
-          err.status = 404;
           throw err;
         }
         if (model === 'gemini-3.5-flash') {
@@ -68,8 +59,12 @@ test('Stage 6 Cascade: Rescues across full 10-model cascade (down to gemini-flas
           err.status = 504;
           throw err;
         }
+        if (model === 'gemini-3.7-flash') {
+          const err = new Error('404 NOT_FOUND: temporary unavailable model');
+          err.status = 404;
+          throw err;
+        }
         if (
-          model === 'gemini-3.7-flash' ||
           model === 'gemini-3.8-flash' ||
           model === 'gemini-4-hydrogen' ||
           model === 'gemini-3-flash-preview'
@@ -102,8 +97,16 @@ test('Stage 6 Cascade: Rescues across full 10-model cascade (down to gemini-flas
     batchSize: 20,
   });
 
-  assert.equal(STAGE6_CASCADE_MODELS.length, 10, 'Stage 6 cascade must expose all 10 dubbing models');
-  assert.deepEqual(Array.from(new Set(attemptedModels)), STAGE6_CASCADE_MODELS, 'Must traverse all 10 cascade models cleanly');
+  assert.equal(STAGE6_CASCADE_MODELS.length, 7, 'Stage 6 cascade must expose all 7 strong full Flash models');
+  assert.ok(
+    STAGE6_CASCADE_MODELS.every((m) => !/flash-lite/i.test(m)),
+    'Stage 6 cascade must NEVER include any flash-lite model'
+  );
+  assert.ok(
+    attemptedModels.every((m) => !/flash-lite/i.test(m)),
+    'Stage 6 must upgrade flash-lite requests and NEVER attempt any flash-lite model'
+  );
+  assert.deepEqual(Array.from(new Set(attemptedModels)), STAGE6_CASCADE_MODELS, 'Must traverse all 7 strong cascade models cleanly');
   assert.equal(result.scriptSegments.length, 1);
   assert.equal(result.scriptSegments[0].khmerTranslatedText, 'សួស្តីសិស្សប្អូន!');
   assert.equal(result.scriptSegments[0].translationStatus, 'translated');

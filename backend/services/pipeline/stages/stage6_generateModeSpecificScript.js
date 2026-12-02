@@ -8,6 +8,7 @@ const {
 } = require('../pipelineTypes');
 const { detectSpeakerGender } = require('../../../models/speakerRegistry');
 const { isAuthOrInvalidKeyError, isQuotaOrRateLimitError } = require('../../geminiKeyManager');
+const { isFlashLiteModel } = require('../../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
   stripPunctuationForSpeech,
@@ -16,9 +17,19 @@ const {
   getSegmentChineseText,
   EXPRESSIVE_KHMER_DUBBING_RULES,
   KHMER_SEMANTIC_FIDELITY_RULES,
+  ENGLISH_BRAND_AND_PINYIN_NAME_RULES,
   KHMER_TRANSLATION_POLICY_VERSION,
   isSuspiciouslyShortKhmerTranslation,
 } = require('../../../utils/translationQuality');
+const {
+  toSpacedAsciiPinyin,
+  hasChineseCharacters,
+} = require('../../../utils/pinyinSpeakerUtils');
+const {
+  isPlaceholderSpeakerName,
+  isGenericSpeakerName,
+  isEpisodicRoleSpeakerName,
+} = require('../../../models/speakerRegistry');
 const {
   normalizeGenre,
   resolveEffectiveGenre,
@@ -65,6 +76,58 @@ const {
   computeChineseCharSimilarity,
 } = require('../../../utils/textEventClassifier');
 
+function buildStage6SeriesGlossaryPrompt(seriesGlossary = {}) {
+  let out = '';
+  const glossaryEntriesByKey = new Map();
+  const registerGlossaryChar = (entry) => {
+    if (!entry || typeof entry !== 'object') return;
+    const rawPrimary = String(entry.pinyinName || entry.name || entry.speakerName || entry.khmerName || '').trim();
+    if (!rawPrimary || isPlaceholderSpeakerName(rawPrimary) || isGenericSpeakerName(rawPrimary) || isEpisodicRoleSpeakerName(rawPrimary)) return;
+    const canonicalPinyin = toSpacedAsciiPinyin(rawPrimary);
+    if (!canonicalPinyin || isPlaceholderSpeakerName(canonicalPinyin)) return;
+    const mapKey = canonicalPinyin.toLowerCase();
+    const existing = glossaryEntriesByKey.get(mapKey) || { canonical: canonicalPinyin, aliases: new Set() };
+    const candidateAliases = [
+      entry.chineseName,
+      entry.chineseAlias,
+      entry.name,
+      entry.speakerName,
+      ...(Array.isArray(entry.aliases) ? entry.aliases : []),
+    ];
+    for (const al of candidateAliases) {
+      const cleanAl = String(al || '').trim();
+      if (cleanAl && cleanAl !== canonicalPinyin && !isPlaceholderSpeakerName(cleanAl)) {
+        existing.aliases.add(cleanAl);
+      }
+    }
+    glossaryEntriesByKey.set(mapKey, existing);
+  };
+  if (Array.isArray(seriesGlossary?.characters)) {
+    seriesGlossary.characters.forEach(registerGlossaryChar);
+  }
+  if (seriesGlossary?.seriesSpeakerMap && typeof seriesGlossary.seriesSpeakerMap === 'object') {
+    Object.values(seriesGlossary.seriesSpeakerMap).forEach(registerGlossaryChar);
+  }
+  if (glossaryEntriesByKey.size > 0) {
+    const charNames = Array.from(glossaryEntriesByKey.values())
+      .map(({ canonical, aliases }) => {
+        const cnAliases = [...aliases].filter((a) => hasChineseCharacters(a));
+        return cnAliases.length > 0
+          ? `${cnAliases.join('/')} -> "${canonical}"`
+          : `"${canonical}"`;
+      })
+      .join(', ');
+    out += `\n[SERIES CHARACTER GLOSSARY (LOCKED PINYIN — USE EXACTLY ACROSS ALL EPISODES)]: ${charNames}`;
+  }
+  if (seriesGlossary?.terms?.length > 0) {
+    const termList = seriesGlossary.terms
+      .map((t) => `${t.term || t.key}${t.khmer ? ` -> "${t.khmer}"` : ''}`)
+      .join(', ');
+    out += `\n[SERIES TERMS GLOSSARY]: ${termList}`;
+  }
+  return out;
+}
+
 async function generateModeSpecificScript({
   mode = GENERATION_MODES.MODE_A_DIALOGUE,
   generationMode = '',
@@ -95,9 +158,15 @@ async function generateModeSpecificScript({
   }
 
   const cleanReqModel = String(modelName || '').trim();
-  const resolvedInitialModel = (cleanReqModel && cleanReqModel !== 'auto')
+  const candidateInitialModel = (cleanReqModel && cleanReqModel !== 'auto')
     ? cleanReqModel
     : geminiQuotaTracker.getPreferredPrimaryModel(STAGE6_CASCADE_MODELS[0]);
+  const resolvedInitialModel = isFlashLiteModel(candidateInitialModel)
+    ? STAGE6_CASCADE_MODELS[0]
+    : candidateInitialModel;
+  if (isFlashLiteModel(candidateInitialModel)) {
+    console.log(`[Stage 6] 🔒 Upgraded weak model '${candidateInitialModel}' ➜ '${resolvedInitialModel}' (flash-lite is blocked for Stage 6 translation).`);
+  }
   const poolKeys = Array.isArray(aiClient?.pool?.keys) ? aiClient.pool.keys : [];
 
   const isFastOcrMode = generationMode === GENERATION_MODES.FAST_OCR;
@@ -418,7 +487,12 @@ async function generateModeSpecificScript({
         const segmentChinese = String(s.originalChineseText || s.chineseText || s.originalText || '').trim();
         const audioTranscript = String(s.spokenAudioText || '').trim();
         const targetToTranslate = segmentChinese || audioTranscript;
-        const audioContext = (audioTranscript && audioTranscript !== targetToTranslate) ? audioTranscript : null;
+        const isCompactAudioContext = Boolean(
+          audioTranscript &&
+          audioTranscript !== targetToTranslate &&
+          audioTranscript.length <= Math.max(targetToTranslate.length * 1.8, 22)
+        );
+        const audioContext = isCompactAudioContext ? audioTranscript : null;
         // Short colloquial cues are especially context-dependent. Include their
         // immediate Chinese neighbors even when those neighbors are cache hits
         // and therefore absent from this request's translation targets.
@@ -493,26 +567,20 @@ async function generateModeSpecificScript({
       const upcomingContext = dialogueList.slice(b + TRANSLATION_BATCH, b + TRANSLATION_BATCH + 5)
         .map((u, uIdx) => `[#${b + TRANSLATION_BATCH + uIdx + 1}] ${u.originalChineseText}`).join('\n') || '(ចុងបញ្ចប់ភាគ)';
 
-      // Series-Isolated Glossary (តួអង្គ និងពាក្យពិសេសដាច់ដោយឡែកតាមរឿង)
-      let customGlossaryPrompt = '';
-      if (seriesGlossary?.characters?.length > 0) {
-        const charNames = seriesGlossary.characters
-          .map((c) => `${c.name || c.id}${c.khmerName ? ` -> "${c.khmerName}"` : ''}`)
-          .join(', ');
-        customGlossaryPrompt += `\n[SERIES CHARACTER GLOSSARY]: ${charNames}`;
-      }
-      if (seriesGlossary?.terms?.length > 0) {
-        const termList = seriesGlossary.terms
-          .map((t) => `${t.term || t.key}${t.khmer ? ` -> "${t.khmer}"` : ''}`)
-          .join(', ');
-        customGlossaryPrompt += `\n[SERIES TERMS GLOSSARY]: ${termList}`;
-      }
+      // Series-Isolated Glossary (ចងឈ្មោះ Pinyin តួអង្គ និងពាក្យពិសេសឱ្យថេរគ្រប់ភាគក្នុង Series ដដែល)
+      let customGlossaryPrompt = buildStage6SeriesGlossaryPrompt(seriesGlossary);
 
       const genreGlossarySection = '';
 
       const modeAPrompt = `
 អ្នកគឺជាអ្នកបកប្រែ និងសម្រួលសាច់រឿងចិនទៅជាភាសាខ្មែរសម្រាប់ DragonDub AI (Master Theatrical Drama Dubbing Translator & Script Director).
 MODE A - FAITHFUL DIALOGUE TRANSLATION (ការបកប្រែពាក្យសន្ទនាតាមបន្ទាត់អក្សរចិនដើម ១០០% Line-by-Line Chinese Dialogue).
+
+0. MANDATORY OCR TYPO AUTO-CORRECTION (កែអក្សរចិន OCR ចាប់ខុសដោយស្វ័យប្រវត្តិមុនបកប្រែ — TOP PRIORITY):
+- មុននឹងបកប្រែឃ្លានីមួយៗ ត្រូវពិនិត្យមើលអក្សរចិនក្នុង "sourceChineseToTranslate" ដែលទំនងជា Stage 3 OCR ចាប់ច្រឡំរូបរាង ឬសំឡេង ដោយផ្អែកលើបរិបទប្រយោគមុខ-ក្រោយ (prevContext, nextContext, surroundingAudioContext, [Previous Lines], [Upcoming Lines Preview])។
+- កែអក្សរចិនខុសទាំងនោះក្នុងចិត្តឱ្យត្រូវជាមុនសិន រួចបកប្រែតាម **អត្ថន័យពិតត្រឹមត្រូវ** ជាភាសាខ្មែរ (ហាមដាច់ខាតបកប្រែត្រង់ៗតាមអក្សរ OCR ខុសដែលធ្វើឱ្យបាត់ន័យ ឬឆ្គង)៖
+  * ឧទាហរណ៍ OCR ខុសរូបរាង៖ "哦不我是望說" ➜ OCR ចាប់ 想 ច្រឡំជា 望 (ពាក្យពិតគឺ "哦不我是想说") ➜ បកប្រែថា "អត់ទេ ខ្ញុំចង់ថា..."
+  * ឧទាហរណ៍ OCR ខុសតួអក្សរ៖ "20方" ➜ "20万", "生目" ➜ "生日", "憨了什么坏" ➜ "憋了什么坏"។
 
 1. MANDATORY PRE-TRANSLATION CAST REGISTRY & GENRE LOCKING:
 - មុននឹងបកប្រែ "segments" អ្នកត្រូវតែកំណត់ "detectedGenre" ("ancient" | "ceo" | "modern" | "action" | "comedy") និងបង្កើត "castRegistry" (បញ្ជីតួអង្គដែលមាន speakerId, speakerLabelKh, voiceGender, roleArchetype, selfPronounKh, addressPronounKh) ដើម្បីចាក់សោភេទ (male/female) និងសព្វនាមឱ្យថេរ!
@@ -522,15 +590,17 @@ ${customGlossaryPrompt}
 
 ${KHMER_SEMANTIC_FIDELITY_RULES}
 
-2. MANDATORY DUBBING TRANSLATION STYLE: 📝 ខ្លីចំអត្ថន័យ (COMPACT & PUNCHY SUBTITLE STYLE):
-- បង្កើតប្រយោគខ្មែរនិយាយធម្មជាតិដែល **ខ្លីបំផុត** ប៉ុន្តែរក្សាអត្ថន័យដើមពេញលេញ ១០០% ក្នុងការបកប្រែលើកដំបូងតែម្តង (single-pass internal tightening)។
-- មុននឹងបញ្ចេញ JSON សម្រាប់ឃ្លានីមួយៗ ត្រូវកាត់ពាក្យអូសបន្លាយ/ពាក្យតភ្ជាប់ឥតប្រយោជន៍ចេញ (ឧ. "និងត្រូវ...", "ថែមទាំង...របាយការណ៍...", "ដែលមាន...") ហើយផ្ទៀងផ្ទាត់ឡើងវិញថាអត្ថន័យដើមមិនបាត់បង់ឡើយ៖
+2. MANDATORY DUBBING TRANSLATION STYLE: 📝 ខ្លីចំអត្ថន័យ (COMPACT & PUNCHY SUBTITLE STYLE — SHORT & NATURAL SPOKEN KHMER):
+- ត្រូវបកប្រែតាមបែប **ខ្លីចំអត្ថន័យ (Short Spoken Subtext)**៖ បកយកតែខ្លឹមសារពិតដែលតួអង្គចង់និយាយ ជាភាសាខ្មែរនិយាយធម្មជាតិខ្លីៗ ច្បាស់ ស្តាប់យល់ភ្លាម (សម្រាប់ឃ្លាសន្ទនាធម្មតា ព្យាយាមឱ្យនៅត្រឹម ៤–៨ ពាក្យខ្មែរ ក្នុងការបកប្រែលើកដំបូងតែម្តង / single-pass internal tightening)។
+- ហាមដាច់ខាតបកត្រង់ពាក្យចិនមួយទល់មួយ (Word-for-Word Literal Chinese) ឬសរសេរវែងអន្លាយ! មុននឹងបញ្ចេញ JSON សម្រាប់ឃ្លានីមួយៗ ត្រូវកាត់ពាក្យអូសបន្លាយ/ពាក្យតភ្ជាប់ឥតប្រយោជន៍ចេញ (ឧ. "និងត្រូវ...", "ថែមទាំង...របាយការណ៍...", "ដែលមាន...") ហើយផ្ទៀងផ្ទាត់ឡើងវិញថាអត្ថន័យដើមមិនបាត់បង់ឡើយ៖
+  * "你太物质了" ➜ "អ្នកឱ្យតម្លៃលុយពេកហើយ។" (ហាមបកត្រង់ពាក្យចិនថា "អ្នកសម្ភារៈពេកហើយ"!)
+  * "哦不我是望說" (OCR typo for 哦不我是想说) ➜ "អត់ទេ ខ្ញុំចង់ថា..."
   * "另外每人300字检讨" ➜ "ម្នាក់ៗសរសេរសារភាពកំហុស ៣០០ អក្សរទៀត។"
   * "全市公开通报" ➜ "ប្រកាសជាសាធារណៈទូទាំងក្រុង។"
   * "預估47分鐘" ➜ "ប៉ាន់ស្មានថាសល់ ៤៧ នាទី។"
   * "每种50分" ➜ "មួយប្រភេទ ៥០ពិន្ទុ" (ហាមបកវែង "ប្រភេទនីមួយៗបាន ៥០ពិន្ទុ")
   * "全是合体大佬" ➜ "សុទ្ធតែកំពូលអ្នកក្បាច់គុន!"
-- maxKhmerWords និង maxKhmerChars ជាគោលដៅសម្រាប់ TTS (SOFT TARGETS)។ ព្យាយាមបកប្រែឱ្យខ្លីស្អាតសមនឹងរយៈពេលឃ្លា; អនុញ្ញាតឱ្យលើសគោលដៅតែពេលគ្មានពាក្យខ្លីជាងនេះដែលអាចរក្សាន័យពេញលេញបាន។
+- maxKhmerWords និង maxKhmerChars ជាគោលដៅសម្រាប់ TTS (SOFT TARGETS)។ ព្យាយាមបកប្រែឱ្យខ្លីស្អាតសមនឹងរយៈពេលឃ្លា (ដើម្បីឱ្យ TTS អានទាន់នៅល្បឿន <= 1.18x មិនបែកសំឡេង); អនុញ្ញាតឱ្យលើសគោលដៅតែពេលគ្មានពាក្យខ្លីជាងនេះដែលអាចរក្សាន័យពេញលេញបាន។
 
 3. GENRE-SPECIFIC KHMER VOCABULARY & LIP-SYNC PACING RULE (<= 5.5 syllables/sec):
 - រឿងបុរាណ / រាជវាំង / គុណនិយម (ancient)៖ ប្រើរាជស័ព្ទ និងពាក្យគុណនិយមខ្មែរពិតប្រាកដ (ព្រះអង្គ, ព្រះនាង, ទូលបង្គំ, ខ្ញុំម្ចាស់, ម្ចាស់បង, សិស្សប្អូន, គ្រូពេទ្យទេព, បក្ស, ថាមពលធាតុ)។
@@ -545,8 +615,10 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 - "surroundingAudioContext" (បើមាន) គឺសម្រាប់តែជាបរិបទជួយយល់ន័យឱ្យកាន់តែច្បាស់ប៉ុណ្ណោះ។ ហាមដាច់ខាតកុំយក "surroundingAudioContext" ទាំងមូលមកបកប្រែជំនួស "sourceChineseToTranslate"!
 - ហាមដាច់ខាតកុំបកប្រែប្រយោគផ្សំ ASR ពេញលេញមួយ ដដែលៗលើ Segment ជាច្រើនដែលជាឃ្លាតូចៗនៃប្រយោគនោះ។
 
-4. រក្សាឈ្មោះ និងវចនានុក្រមតាមរឿងនីមួយៗ (SERIES GLOSSARY CONSISTENCY):
-- រក្សាឈ្មោះតួអង្គ ទីកន្លែង ឋានៈ និងពាក្យពិសេសឱ្យស៊ីសង្វាក់គ្នាក្នុងភាគទាំងអស់នៃ Series ដដែល។
+4. រក្សាឈ្មោះ Pinyin និងពាក្យ Brand/Tech ជា English តាមរឿងនីមួយៗ (SERIES GLOSSARY + BRAND/PINYIN RULES):
+- English Brands & Tech Terms: ឈ្មោះ App, Brand និងពាក្យបច្ចេកវិទ្យាសកល (微信 ➜ WeChat, 抖音 ➜ TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, iPhone, CCTV, ICU, DNA, GPS, ATM, SMS, Email) ត្រូវសរសេរជា English ត្រឹមត្រូវក្នុង "khmerText" (ឧ. "你加一下我的微信" ➜ "បន្ថែម WeChat ខ្ញុំផង។", "我在抖音开直播了" ➜ "ខ្ញុំបើក Live លើ TikTok ហើយ។")។
+- Character Names in Spaced Hanyu Pinyin: ឈ្មោះតួអង្គចិនទាំងអស់ក្នុង "khmerText" ត្រូវសរសេរជា Spaced Hanyu Pinyin ផ្តើមដោយអក្សរធំ (ដកឃ្លាចន្លោះនាមត្រកូលនិងឈ្មោះ ដូចជា 林峰 ➜ Lin Feng, 苏梅 ➜ Su Mei, 章菁菁 ➜ Zhang Jingjing — ហាមសរសេរជាប់ Linfeng ដើម្បីឱ្យ TTS អានច្បាស់តាមព្យាង្គ)។ ចំណែកគោរមងារ/ឋានៈ ត្រូវបកជាខ្មែរភ្ជាប់ជាមួយ Pinyin (ឧ. 林总 ➜ លោកប្រធាន Lin, 林峰哥哥 ➜ បងប្រុស Lin Feng, 师兄 ➜ សិស្សច្បង)។
+- រក្សាអក្ខរាវិរុទ្ធ Pinyin របស់តួអង្គនីមួយៗឱ្យដូចគ្នាបេះបិទគ្រប់ភាគតាម [SERIES CHARACTER GLOSSARY] (ឧ. ភាគ ១ សរសេរ Lin Feng ភាគ ២ ត្រូវតែ Lin Feng ដដែល ហាមដូរទៅ Lin Fong)!
 - កុំយកវចនានុក្រមរបស់ Series មួយទៅប្រើលើ Series ផ្សេងដោយស្វ័យប្រវត្តិ។
 
 5. បកប្រែសម្រាប់សំឡេង DUBBING & កំហិតពាក្យតាម DURATIONS (ADVISORY WORD BUDGET FOR TTS):
@@ -556,7 +628,7 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 
 6. អ្វីដែលត្រូវជៀសវាង (STRICT AVOIDANCE RULES):
 - ហាមដាច់ខាតបកប្រែពាក្យតាមពាក្យ (Literal / robotic Google Translate)។
-- ហាមដាច់ខាតកុំឱ្យសល់តួអក្សរចិន (Chinese Characters / Hanzi 汉字) នៅក្នុង "khmerText" ដាច់ខាត (100% Khmer Script Only)! រាល់ពាក្យកម្រិតថាមពល (ឧ. 金丹 ➜ ជីនតាន, 化神 ➜ ហ្វាស៊ិន, 元神 ➜ យានស៊ិន, 灵根 ➜ ឫសវិញ្ញាណ) ត្រូវតែសរសេរជាសូរសព្ទអក្សរខ្មែរ ហាមទុកតួអក្សរចិន!
+- ហាមដាច់ខាតកុំឱ្យសល់តួអក្សរចិន (Chinese Characters / Hanzi 汉字), ប្រយោគអង់គ្លេសទូទៅ (general English sentences/words), ឬអក្សរខ្មែរសរសេរឡាតាំង (Romanized Khmer ដូចជា soursdey, Koman, bong, oun) នៅក្នុង "khmerText"! អនុញ្ញាតអក្សរឡាតាំងតែ **ពាក្យ Brand/Tech ជា English** (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram...) និង **ឈ្មោះតួអង្គជា Spaced Hanyu Pinyin** (Lin Feng, Su Mei, Zhang Jingjing) ប៉ុណ្ណោះ។ ចំណែកពាក្យកម្រិតថាមពល/ក្បាច់គុន (ឧ. 金丹 ➜ ជីនតាន, 化神 ➜ ហ្វាស៊ិន, 元神 ➜ យានស៊ិន, 灵根 ➜ ឫសវិញ្ញាណ) ត្រូវសរសេរជាខ្មែរ!
 - សម្រាប់ផ្ទាំងណែនាំ និងប្រវត្តិសាច់រឿង ("textCategory": "monster_introduction" / "character_introduction" / "location_introduction" / "story_lore"): ត្រូវបកប្រែឱ្យចេញជាសំឡេងនិទានរឿងខ្មែរធម្មជាតិ (Natural Khmer Narration) ដោយរក្សាកម្រិតថាមពល ឋានៈ ឈ្មោះទីកន្លែង ឬប្រវត្តិសាច់រឿងឱ្យត្រឹមត្រូវ ១០០% ប្រើ "speaker": "អ្នករៀបរាប់" និង "speakerId": "spk_narrator" (ហាមចាត់ទុកផ្ទាំងណែនាំជាតួអង្គនិយាយ ឬប្រឌិតឈ្មោះតួអង្គក្រៅពីភស្តុតាង)!
 - សម្រាប់ពាក្យសន្ទនា ("dialogue"): រក្សាអារម្មណ៍ពិត ការសើច ការភ្ញាក់ផ្អើល ការស្ទាក់ស្ទើរ និងការស្រែកឱ្យរស់រវើកតាមបរិបទតួអង្គពិតៗ!
 - ហាមដាច់ខាតកុំឱ្យមានតួអក្សរថៃ (Thai characters) ឬពាក្យថៃណាមួយ 100%!
@@ -590,6 +662,7 @@ ${userDirection ? `User Custom Direction: ${userDirection}` : ''}
 - RULE 1 — រក្សាពាក្យកម្រិត និងបរិមាណ (KEEP DEGREE WORDS): ហាមដាច់ខាតកាត់ពាក្យកម្រិត/បរិមាណចោលដើម្បីឱ្យចុះ "maxKhmerWords"! ពាក្យកម្រិតដូចជា 一点/有点 (បន្តិច / ល្មមៗ / គ្រាន់បើបន្តិច), 很/非常 (ខ្លាំង / ណាស់ / មែនទែន), 更 (កាន់តែ), 太 (ពេក), 只/才 (ត្រឹមតែ / ទើបតែ) ត្រូវតែរក្សាទុកក្នុងអត្ថបទខ្មែរជានិច្ច។ បើប្រយោគលើសចំនួនពាក្យ ត្រូវបង្រួមពាក្យអូសបន្លាយកន្លែងផ្សេងជំនួស ហាមកាត់ពាក្យកម្រិតចោលឡើយ! (ឧ. "好一点的人" ➜ "មនុស្សគ្រាន់បើបន្តិច" ឬ "មនុស្សល្មមៗ" — ហាមកាត់ "បន្តិច/ល្មមៗ" ចោល!)
 - RULE 2 — បញ្ជាក់ប្រធានឱ្យច្បាស់ (EXPLICIT SUBJECT): ពេលការលុបប្រធាន (Subject) ចោលធ្វើឱ្យវិលន័យ ឬច្រឡំថា «អ្នកណា» ជាអ្នកធ្វើអំពើ (ឧ. 舍不得 = បក្ស/គេ/ពួកគេ «មិនដាច់ចិត្តចំណាយ/លះបង់» នរណាម្នាក់ — ហាមបក 舍不得 ថា «មិនស្ដាយ» ព្រោះវាផ្ទុយន័យទាំងស្រុង!) ប្រយោគខ្មែរត្រូវតែបញ្ចេញឈ្មោះប្រធានឱ្យច្បាស់តាមបរិបទ (គេ / បក្ស / ពួកគេ / គាត់ / ខ្ញុំ / ឯង...)។ (ឧ. "连好一点的都舍不得" ➜ "សូម្បីរបស់ល្អបន្តិច ក៏គេមិនដាច់ចិត្តចំណាយដែរ" — ហាមសរសេរ "ក៏មិនស្ដាយ"!)
 - RULE 3 — សំណួរភាសាខ្មែរធម្មជាតិ (NATURAL KHMER QUESTIONS — ONE MARKER ONLY): សំណួរបញ្ច្រាសចិន (难道...吗 / 难道...不是... / 不是...吗) ត្រូវបកជាភាសាខ្មែរនិយាយធម្មជាតិដោយ**រក្សាពាក្យបដិសេធ "មិនមែន" (不是)** និងប្រើពាក្យសួរខ្មែរ**តែមួយគត់** (ដូចជា "...ទេឬ?" ឬ "...មែនទេ?") — ហាមដាច់ខាតលុប "មិនមែន" ចោល, ហាមដាក់ពាក្យសួរជាន់គ្នា ២ ដង (ដូច "ឬមួយ..." នៅខាងដើម ហើយបូក "...ទេឬក៏អ្វី?" / "...ឬក៏អ្វី?" / "...ទេឬ?" នៅខាងចុង), និងហាមចម្លងរចនាសម្ព័ន្ធប្រយោគចិនពាក្យតាមពាក្យ! (ឧ. "难道你不是来找我的" ➜ ត្រូវបក "ឯងមិនមែនមករកខ្ញុំទេឬ?" ឬ "ឯងមិនមែនមករកខ្ញុំមែនទេ?" — ហាមដាច់ខាត "ឬមួយឯងមិនមែនមករកខ្ញុំទេឬក៏អ្វី?" ឬកាត់ "មិនមែន" ចោល!)
+- RULE 4 — សព្វនាមគូស្នេហ៍ (COUPLE PRONOUNS — បង / អូន): បើតួអង្គ ២ នាក់ជាសង្សារ ប្ដីប្រពន្ធ គូដណ្ដឹង ឬកំពុងស្រឡាញ់គ្នា ពេលចិនប្រើ 我/你 ត្រូវបកជា **"បង / អូន"** ជានិច្ច (ប្រុសទៅស្រី: ខ្លួនឯង="បង", ស្រី="អូន"; ស្រីទៅប្រុស: ខ្លួនឯង="អូន", ប្រុស="បង") — ហាមប្រើ "ខ្ញុំ / អ្នក" រវាងគូស្នេហ៍ លើកលែងតែឈុតបែកគ្នា ឬឈ្លោះគ្នាធ្ងន់ធ្ងរ (ឧ. ស្រីនិយាយទៅសង្សារប្រុស "我哪说什么了你怕啥" ➜ "អូននិយាយអីទៅ? បងខ្លាចស្អីគេ?")។
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 
 SURROUNDING NARRATIVE CONTEXT:
@@ -876,11 +949,20 @@ Return JSON ONLY matching this schema:
       throw stage6Err;
     }
 
-    // Bounded Auto-Retry for isolated omitted/broken lines (never touches already healthy segments)
+    // Bounded Auto-Retry for isolated omitted/broken or severely truncated lines (never touches already healthy segments)
+    const needsStage6AutoRetry = (seg) => {
+      if (!seg || hasManualTextOverride(seg) || shouldSkipNonSpeechTts(seg)) return false;
+      const srcCn = String(seg.originalChineseText || seg.chineseText || seg.originalText || '').trim();
+      if (!srcCn) return false;
+      return (
+        isPlaceholderTranslationText(seg.khmerTranslatedText, srcCn, seg) ||
+        isSuspiciouslyShortKhmerTranslation(srcCn, seg.khmerTranslatedText)
+      );
+    };
     const missingRetryIndices = [];
     for (let idx = 0; idx < dialogueList.length; idx++) {
       const s = dialogueList[idx];
-      if (isPlaceholderTranslationText(s?.khmerTranslatedText, s?.originalChineseText || s?.chineseText || s?.originalText || '', s)) {
+      if (needsStage6AutoRetry(s)) {
         missingRetryIndices.push(idx);
       }
     }
@@ -916,22 +998,23 @@ Return JSON ONLY matching this schema:
           if (signal?.aborted) {
             throw createStage6AbortError('Stage 6 Mode A aborted during recovery retry');
           }
-          pendingSlice = pendingSlice.filter((globalIdx) => {
-            const s = dialogueList[globalIdx];
-            return isPlaceholderTranslationText(s?.khmerTranslatedText, s?.originalChineseText || s?.chineseText || s?.originalText || '', s);
-          });
+          pendingSlice = pendingSlice.filter((globalIdx) => needsStage6AutoRetry(dialogueList[globalIdx]));
           if (pendingSlice.length === 0) break;
 
           const retryPayload = pendingSlice.map((globalIdx) => buildRetrySegmentPayload(dialogueList, globalIdx));
+          const retryGlossaryPrompt = buildStage6SeriesGlossaryPrompt(seriesGlossary);
           const retryPrompt = `
-អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ ឃ្លាខាងក្រោមត្រូវបានរំលង ឬមានអត្ថបទមិនគ្រប់លក្ខណៈពីជំហានមុន — សូមបកប្រែឃ្លានីមួយៗឡើងវិញឱ្យបានពេញលេញជាភាសាខ្មែរធម្មជាតិ ១០០%។
+អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ ឃ្លាខាងក្រោមត្រូវបានរំលង ឬមានអត្ថបទមិនគ្រប់លក្ខណៈពីជំហានមុន — សូមបកប្រែឃ្លានីមួយៗឡើងវិញបែប 📝 ខ្លីចំអត្ថន័យ (Short & Natural Spoken Khmer) ឱ្យបានពេញលេញជាភាសាខ្មែរធម្មជាតិ ១០០%។${retryGlossaryPrompt}
 
 ច្បាប់តឹងរ៉ឹង៖
+- OCR TYPO AUTO-CORRECTION: មុនបកប្រែ ត្រូវពិនិត្យអក្សរចិនដែល OCR ចាប់ខុសរូបរាង/សំឡេង (ឧ. 哦不我是望說 ➜ 哦不我是想说) ដោយផ្អែកលើ prevContext/nextContext រួចបកប្រែតាមន័យពិតត្រឹមត្រូវ។
+- ខ្លីចំអត្ថន័យ (Short Spoken Subtext): បកយកតែខ្លឹមសារពិតដែលតួអង្គនិយាយ ជាភាសាខ្មែរខ្លីៗធម្មជាតិ (ឧ. 你太物质了 ➜ អ្នកឱ្យតម្លៃលុយពេកហើយ។) ហាមបកត្រង់ពាក្យចិនមួយៗ ឬសរសេរវែងអន្លាយ។
 - 1 Segment = 1 Translation ដោយប្រើ "index" និង "segmentId" ដូចក្នុង Input ដដែល (រួមទាំងឃ្លា OCR ខ្លីៗ ឈ្មោះជំនាញ/ទិដ្ឋភាព ឬឃ្លាជេរ/កំហឹងក្នុងសាច់រឿង ហាមរំលងដាច់ខាត)។
 - ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ, មានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា "។", "!", "?") ឬប្រើពាក្យជំនួស ("សន្ទនា", "សូមរង់ចាំ", "...")!
-- ហាមមានតួអក្សរចិន ឬតួអក្សរថៃ នៅក្នុង "khmerText" ដាច់ខាត។
+- ហាមមានតួអក្សរចិន តួអក្សរថៃ ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer នៅក្នុង "khmerText" ដាច់ខាត (អនុញ្ញាតតែពាក្យ Brand/Tech ជា English ដូចជា WeChat/TikTok/WiFi/VIP/CEO/App/Live/QR និងឈ្មោះតួអង្គជា Spaced Hanyu Pinyin ដូចជា Lin Feng / Zhang Jingjing ដោយបកតែគោរមងារជាខ្មែរ)។
 - រក្សាពាក្យកម្រិត (一点/有点 ➜ បន្តិច/ល្មមៗ, 很/非常 ➜ ខ្លាំង/ណាស់, 更 ➜ កាន់តែ) ហាមកាត់ចោលដើម្បីឱ្យចុះ maxKhmerWords; បញ្ជាក់ប្រធាន (គេ/បក្ស/គាត់/ខ្ញុំ/ឯង) ឱ្យច្បាស់បើការកាត់ប្រធានធ្វើឱ្យវិលន័យ (ដូច 舍不得 = គេមិនដាច់ចិត្តចំណាយ/លះបង់); សំណួរបញ្ច្រាសចិន (难道/不是...吗) ប្រើសញ្ញាសំណួរខ្មែរតែមួយគត់ (ទេឬ? / មែនទេ?) ហាមដាក់ "ឬមួយ..." ជាន់ជាមួយ "...ឬក៏អ្វី?"!
 - ${EXPRESSIVE_KHMER_DUBBING_RULES}
+${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 
 ${KHMER_SEMANTIC_FIDELITY_RULES}
 
@@ -972,6 +1055,17 @@ Return JSON ONLY matching this schema:
               const t = matchedTranslations[k];
               const targetSeg = dialogueList[globalIdx];
               if (!t || !targetSeg) continue;
+              const srcCn = String(targetSeg.originalChineseText || targetSeg.chineseText || targetSeg.originalText || '').trim();
+              const prevKhmer = targetSeg.khmerTranslatedText;
+              const wasOnlyShort = Boolean(
+                prevKhmer &&
+                !isPlaceholderTranslationText(prevKhmer, srcCn, targetSeg) &&
+                isSuspiciouslyShortKhmerTranslation(srcCn, prevKhmer)
+              );
+              const candKhmer = cleanKhmerSpokenText(t.khmerText || t.khmerTranslatedText || t.khmer || t.khmer_dialogue || '');
+              if (wasOnlyShort && (!candKhmer || isSuspiciouslyShortKhmerTranslation(srcCn, candKhmer))) {
+                continue;
+              }
               const ok = applyTranslatedSegmentResult(targetSeg, t, payloadItem.maxKhmerWords, globalIdx, { isFastOcrMode });
               if (ok) {
                 clearRescuedSegmentFailureState(targetSeg);
@@ -1017,15 +1111,16 @@ Return JSON ONLY matching this schema:
 
       if (rescuedCount > 0) {
         console.log(`[Stage 6 Mode A] ✅ Auto-retry rescued ${rescuedCount}/${targetRetryIndices.length} missing/broken segment(s)!`);
+        saveEpisodeTranslationCheckpoint();
       }
 
-      // Stage 3 Bounded Final Rescue: isolate any remaining omitted line (1-by-1 without batch index drift)
+      // Stage 3 Bounded Final Rescue: isolate any remaining omitted or severely truncated line (1-by-1 without batch index drift)
       const stillMissingPrioritized = [];
       const stillMissingFailed = [];
       for (let idx = 0; idx < dialogueList.length; idx++) {
         const s = dialogueList[idx];
         const srcCn = String(s?.originalChineseText || s?.chineseText || s?.originalText || s?.spokenAudioText || '').trim();
-        if (!s || !isPlaceholderTranslationText(s.khmerTranslatedText, srcCn, s)) continue;
+        if (!s || !needsStage6AutoRetry(s)) continue;
         if (!srcCn) continue;
         if (s.translationWarning === 'TRANSLATION_FAILED') {
           stillMissingFailed.push(idx);
@@ -1047,8 +1142,11 @@ Return JSON ONLY matching this schema:
           if (consecAllFailedLines >= 3) break;
 
           const payloadItem = buildRetrySegmentPayload(dialogueList, globalIdx);
+          const singleGlossaryPrompt = buildStage6SeriesGlossaryPrompt(seriesGlossary);
           const singlePrompt = `
-អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ នេះជាការបកប្រែឃ្លាសន្ទនារឿងភាគសម្រាប់ Dubbing — ទោះបីជាឃ្លាកំហឹង/ជេរប្រមាថក្នុងសាច់រឿង ពាក្យ OCR ខ្លីៗ (ឧ. ឈ្មោះទីតាំង/ជំនាញ/មុំមើល) ឬឃ្លាមិនទាន់ចប់ន័យ ក៏ត្រូវបកប្រែជាភាសាខ្មែរធម្មជាតិ ១០០% ហាមរំលង ឬទុកទទេជាដាច់ខាត។
+អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ នេះជាការបកប្រែឃ្លាសន្ទនារឿងភាគសម្រាប់ Dubbing បែប 📝 ខ្លីចំអត្ថន័យ (Short & Natural Spoken Khmer) — ទោះបីជាឃ្លាកំហឹង/ជេរប្រមាថក្នុងសាច់រឿង ពាក្យ OCR ខ្លីៗ (ឧ. ឈ្មោះទីតាំង/ជំនាញ/មុំមើល) ឬឃ្លាមិនទាន់ចប់ន័យ ក៏ត្រូវបកប្រែជាភាសាខ្មែរធម្មជាតិ ១០០% ហាមរំលង ឬទុកទទេជាដាច់ខាត។${singleGlossaryPrompt}
+- OCR TYPO AUTO-CORRECTION: មុនបកប្រែ ត្រូវពិនិត្យអក្សរចិនដែល OCR ចាប់ខុសរូបរាង/សំឡេង (ឧ. 哦不我是望說 ➜ 哦不我是想说) ដោយផ្អែកលើ prevContext/nextContext រួចបកប្រែតាមន័យពិតត្រឹមត្រូវ។
+- ខ្លីចំអត្ថន័យ: បកយកតែខ្លឹមសារពិតជាភាសាខ្មែរខ្លីៗធម្មជាតិ (ឧ. 你太物质了 ➜ អ្នកឱ្យតម្លៃលុយពេកហើយ។) ហាមបកត្រង់ពាក្យចិនមួយៗ ឬសរសេរវែងអន្លាយ។
 ច្បាប់គុណភាព៖ រក្សាពាក្យកម្រិត (一点/有点 ➜ បន្តិច/ល្មមៗ, 很/非常 ➜ ខ្លាំង/ណាស់, 更 ➜ កាន់តែ) ហាមកាត់ចោល; ដាក់ប្រធានច្បាស់ (គេ/បក្ស/គាត់/ខ្ញុំ/ឯង) បើបាត់ប្រធានធ្វើឱ្យវិលន័យ (ដូច 舍不得 = គេមិនដាច់ចិត្តចំណាយ/លះបង់); សំណួរបញ្ច្រាសចិន (难道/不是...吗) ប្រើពាក្យសួរខ្មែរតែមួយគត់ (ទេឬ? / មែនទេ?) ហាមដាក់ "ឬមួយ..." ជាន់ជាមួយ "...ឬក៏អ្វី?"!
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 
@@ -1059,7 +1157,7 @@ RECOVER SINGLE MISSING KHMER LINE (#${payloadItem.index}):
 ${payloadItem.prevContext ? `- prevContext: ${JSON.stringify(payloadItem.prevContext)}` : ''}
 ${payloadItem.nextContext ? `- nextContext: ${JSON.stringify(payloadItem.nextContext)}` : ''}
 - maxKhmerWords: ${payloadItem.maxKhmerWords}
-- maxKhmerChars: ${payloadItem.maxKhmerChars} (ហាមមានតួអក្សរចិនសូម្បីតែ ១ តួ — ត្រូវបក ឬសរសេរសូរសព្ទជាអក្សរខ្មែរ ១០០%)
+- maxKhmerChars: ${payloadItem.maxKhmerChars} (ហាមមានតួអក្សរចិន/ថៃ/ប្រយោគអង់គ្លេសទូទៅ/Romanized Khmer — រក្សាពាក្យ Brand/Tech ជា English និងឈ្មោះតួអង្គជា Spaced Hanyu Pinyin, ក្រៅពីនោះជាខ្មែរ ១០០%)
 - speakerHint: ${JSON.stringify(payloadItem.speaker)}
 - detectedGender: ${JSON.stringify(payloadItem.detectedGender)}
 
@@ -1097,6 +1195,17 @@ Return ONE JSON object ONLY (no array, no extra commentary):
               const candidate = extractSingleLineRescueCandidate(parsed, payloadItem);
               const targetSeg = dialogueList[globalIdx];
               if (candidate && targetSeg) {
+                const srcCn = payloadItem.sourceChineseToTranslate;
+                const prevKh = targetSeg.khmerTranslatedText;
+                const wasOnlyShort = Boolean(
+                  prevKh &&
+                  !isPlaceholderTranslationText(prevKh, srcCn, targetSeg) &&
+                  isSuspiciouslyShortKhmerTranslation(srcCn, prevKh)
+                );
+                const candKh = cleanKhmerSpokenText(candidate.khmerText || candidate.khmerTranslatedText || candidate.khmer || candidate.khmer_dialogue || '');
+                if (wasOnlyShort && (!candKh || isSuspiciouslyShortKhmerTranslation(srcCn, candKh))) {
+                  continue;
+                }
                 const ok = applyTranslatedSegmentResult(targetSeg, candidate, payloadItem.maxKhmerWords, globalIdx, { isFastOcrMode });
                 if (ok) {
                   clearRescuedSegmentFailureState(targetSeg);

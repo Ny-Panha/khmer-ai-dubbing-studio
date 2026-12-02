@@ -7,11 +7,11 @@ import StudioConfirmDialog from '../../common/StudioConfirmDialog';
  * Dynamic 0% - 100% smooth runner, glowing coral progress bar, 4 visual milestones,
  * and collapsible Live Console Terminal Drawer for Step 2 (Khmer TTS Voice Studio).
  */
-export default function EpisodeTtsProgressCard({ liveStats, ep, onKill = null, onRequestConfirm = null }) {
+export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null, onKill = null, onRequestConfirm = null }) {
   const [internalLiveStats, setInternalLiveStats] = useState(null);
 
   useEffect(() => {
-    const sId = ep?.seriesId || 'drama_project';
+    const sId = seriesId || ep?.seriesId || 'drama_project';
     const epId = ep?.id;
     const totalSegs = ep?.scriptData?.segments?.length || ep?.scriptData?.totalSegments || 1;
     if (!epId) return;
@@ -19,26 +19,37 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, onKill = null, o
     let active = true;
     const poll = async () => {
       try {
-        const res = await fetch(`/api/tts/progress?seriesId=${sId}&episodeId=${epId}&total=${totalSegs}`);
+        const res = await fetch(`/api/tts/progress?seriesId=${encodeURIComponent(sId)}&episodeId=${encodeURIComponent(epId)}&total=${totalSegs}`);
         if (!res.ok) return;
         const data = await res.json();
         if (data && data.success && active) {
           const cur = data.current || 0;
           const tot = data.total || totalSegs;
-          const epPct = tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 0;
+          const stagePct = data.stage === 'syncing' ? 98 : (tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 0);
+          const epPct = Math.max(stagePct, Number(data.percent || 0));
           if (cur > 0 || epPct > 0) {
-            setInternalLiveStats({
-              current: cur,
-              total: tot,
-              percent: epPct,
-              message: `កំពុងសំយោគ ${cur}/${tot} ឃ្លា (${epPct}%)...`,
-              logs: [
-                {
-                  time: new Date().toLocaleTimeString(),
-                  progress: epPct,
-                  message: `🎙️ សំយោគសំឡេង: ${cur}/${tot} ឃ្លា (${epPct}%)`,
-                },
-              ],
+            setInternalLiveStats((prev) => {
+              const prevPct = Number(prev?.percent || 0);
+              const prevCur = Number(prev?.current || 0);
+              const nextCur = Math.max(prevCur, cur);
+              const nextPct = Math.max(prevPct, epPct);
+              return {
+                current: nextCur,
+                total: tot,
+                percent: nextPct,
+                message: data.stage === 'syncing'
+                  ? '🎧 FFmpeg Hierarchical Sync: កំពុងផ្គុំសំឡេងខ្មែរ Master Narration...'
+                  : `កំពុងសំយោគ ${nextCur}/${tot} ឃ្លា (${nextPct}%)...`,
+                logs: [
+                  {
+                    time: new Date().toLocaleTimeString(),
+                    progress: nextPct,
+                    message: data.stage === 'syncing'
+                      ? '🎧 FFmpeg Hierarchical Audio Sync: កំពុងតម្រឹម & ផ្គុំសំឡេងខ្មែរ Master Narration...'
+                      : `🎙️ សំយោគសំឡេង: ${nextCur}/${tot} ឃ្លា (${nextPct}%)`,
+                  },
+                ],
+              };
             });
           }
         }
@@ -51,11 +62,12 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, onKill = null, o
       active = false;
       clearInterval(timer);
     };
-  }, [ep]);
+  }, [ep, seriesId]);
 
   const currentLive = (internalLiveStats && Number(internalLiveStats.percent || 0) > Number(liveStats?.percent || 0))
     ? {
         ...internalLiveStats,
+        current: Math.max(Number(internalLiveStats.current || 0), Number(liveStats?.current || 0)),
         logs: (internalLiveStats.logs?.length || 0) >= (liveStats?.logs?.length || 0) ? internalLiveStats.logs : (liveStats?.logs || []),
       }
     : (liveStats || internalLiveStats);

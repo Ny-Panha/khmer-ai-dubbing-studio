@@ -11,9 +11,11 @@ const {
 
 const {
   detectSpeakerGender,
+  normalizeSpeakerName,
   getSpeakerId,
   getDefaultVoiceForGender,
 } = require('./speakerRegistry');
+const { hasChineseCharacters } = require('../utils/pinyinSpeakerUtils');
 
 /**
  * Create and normalize a single segment adhering to the schema
@@ -41,13 +43,11 @@ function createSegment(raw = {}, index = 0, defaultMode = 'dialogue') {
   const original = originalChineseText;
   const khmerTranslatedText = (raw.khmerTranslatedText || raw.khmer || raw.khmerText || '').trim();
   const khmer = khmerTranslatedText;
-  const speaker = (raw.speakerName || raw.speaker || '').trim() || (
+  const rawSpeaker = (raw.speakerName || raw.speaker || '').trim() || (
     mode === 'dialogue' ? 'តួអង្គ' : (
       mode === 'subtitles' || mode === 'title_translation' ? 'ចំណងជើង/Subtitle' : 'អ្នកសម្រាយរឿង'
     )
   );
-  const speakerName = raw.speakerName || speaker;
-  const speakerId = raw.speakerId || getSpeakerId(speaker);
   const explicitRawGender = String(raw.speakerGender || raw.gender || raw.voiceGender || '').trim().toLowerCase();
   const hasExplicitGender = explicitRawGender === 'female' || explicitRawGender === 'male' || explicitRawGender === 'f' || explicitRawGender === 'm';
   const explicitGenderUpper = (explicitRawGender === 'female' || explicitRawGender === 'f') ? 'FEMALE' : ((explicitRawGender === 'male' || explicitRawGender === 'm') ? 'MALE' : 'UNKNOWN');
@@ -61,12 +61,17 @@ function createSegment(raw = {}, index = 0, defaultMode = 'dialogue') {
   // Never infer speaker gender from translated Khmer text when Step 1 verified/evaluated speaker exists or over explicit verified gender
   const titleGender = isStep1Verified && hasExplicitGender
     ? explicitGenderUpper
-    : detectSpeakerGender(speaker, '', '');
+    : detectSpeakerGender(rawSpeaker, '', '');
   const speakerGender = (isManual || isStep1Verified) && hasExplicitGender
     ? explicitGenderUpper
     : ((!isManual && titleGender !== 'UNKNOWN')
         ? titleGender
-        : (hasExplicitGender ? explicitGenderUpper : detectSpeakerGender(speaker, '', '')));
+        : (hasExplicitGender ? explicitGenderUpper : detectSpeakerGender(rawSpeaker, '', '')));
+  const speaker = hasChineseCharacters(rawSpeaker)
+    ? normalizeSpeakerName(rawSpeaker, speakerGender === 'FEMALE' ? 'female' : 'male')
+    : rawSpeaker;
+  const speakerName = speaker;
+  const speakerId = raw.speakerId || getSpeakerId(speaker);
   const derivedVoice = (speakerGender === 'FEMALE' || speakerGender === 'MALE')
     ? getDefaultVoiceForGender(speakerGender)
     : null;

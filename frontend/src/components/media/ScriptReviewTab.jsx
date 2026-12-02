@@ -2,7 +2,7 @@ import React from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Search, X, Play, Pause, RefreshCw, Trash2, Subtitles, AlertCircle, AlertTriangle,
-  User, UserCheck, Volume2, Sparkles, Languages, Check, CheckCircle2,
+  User, UserCheck, Volume2, Sparkles, Languages, CheckCircle2,
   Loader2, MessageSquare, Wrench
 } from 'lucide-react';
 import { parseTimeToSeconds } from '../../utils/timestampUtils';
@@ -10,9 +10,9 @@ import { formatMinSec } from '../../utils/timestampUtils';
 import { cleanKhmerText } from '../../utils/khmerTextSplitter';
 import {
   retranslateSegmentApi,
-  retranslateAllSegmentsApi,
   startRepairBrokenJobApi,
   fetchJobStatusApi,
+  fetchJobsListApi,
 } from '../../services/api';
 import {
   findRepeatedJunkKhmerSet,
@@ -449,19 +449,13 @@ function ScriptReviewTab({
   onTranslateSegment = null,
   handleDeleteSegment,
   onToggleDeliveryType = null,
-  onUpdateScript = null,
 }) {
   const parentRef = React.useRef(null);
   const [filterMode, setFilterMode] = React.useState('all'); // 'all' | 'male' | 'female' | 'missing'
   const [isRepairingEpisode, setIsRepairingEpisode] = React.useState(false);
   const [repairJobId, setRepairJobId] = React.useState(null);
+  const [repairProgressText, setRepairProgressText] = React.useState('');
   const [repairStatusBanner, setRepairStatusBanner] = React.useState(null);
-
-  // 1-Click Auto Compact "📝 ខ្លីចំអត្ថន័យ" state
-  const [isAutoCompacting, setIsAutoCompacting] = React.useState(false);
-  const [compactProgress, setCompactProgress] = React.useState({ current: 0, total: 0 });
-  const [compactBanner, setCompactBanner] = React.useState(null);
-  const [showCompactConfirm, setShowCompactConfirm] = React.useState(false);
 
   const totalSegments = scriptData?.segments || [];
   const repeatedJunkSet = React.useMemo(
@@ -473,18 +467,41 @@ function ScriptReviewTab({
     [episodeId, scriptData]
   );
 
-  // Reset status banner & filter mode when switching episodes so stale filters never hide valid cues
+  // Reset status banner & filter mode when switching episodes, then auto-reattach any active repair job
   React.useEffect(() => {
     setFilterMode('all');
     setRepairStatusBanner(null);
     setRepairJobId(null);
+    setRepairProgressText('');
     setIsRepairingEpisode(false);
-    setCompactBanner(null);
-    setIsAutoCompacting(false);
-    setShowCompactConfirm(false);
-  }, [episodeId]);
 
-  // Poll active episode repair job until terminal status
+    if (!seriesId || !episodeId) return undefined;
+    let cancelled = false;
+    (async () => {
+      try {
+        const listRes = await fetchJobsListApi({ filter: 'active' });
+        if (cancelled) return;
+        const jobs = Array.isArray(listRes?.jobs) ? listRes.jobs : [];
+        const activeRepair = jobs.find(
+          (j) =>
+            (j.mode === 'repair_broken' || j.config?.isRepairBroken === true) &&
+            String(j.seriesId) === String(seriesId) &&
+            String(j.episodeId) === String(episodeId) &&
+            ['running', 'queued', 'recovering'].includes(j.status)
+        );
+        if (activeRepair && (activeRepair.jobId || activeRepair.id)) {
+          setRepairJobId(activeRepair.jobId || activeRepair.id);
+          setIsRepairingEpisode(true);
+          setRepairProgressText(activeRepair.stageMessage || '');
+        }
+      } catch (_) {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [seriesId, episodeId]);
+
+  // Poll active episode repair job until terminal status (with live TTS segment progress)
   React.useEffect(() => {
     if (!repairJobId) return undefined;
     let cancelled = false;
@@ -492,8 +509,27 @@ function ScriptReviewTab({
 
     const checkStatus = async () => {
       try {
-        const st = await fetchJobStatusApi(repairJobId);
+        const st = await fetchJobStatusApi(repairJobId, { seriesId, episodeId });
         if (cancelled || !st || !st.success) return;
+
+        if (!TERMINAL_STATUSES.has(st.status)) {
+          let nextMsg = st.message || '';
+          if (st.stage === 'repair_tts' && seriesId && episodeId) {
+            try {
+              const pRes = await fetch(
+                `/api/tts/progress?seriesId=${encodeURIComponent(seriesId)}&episodeId=${encodeURIComponent(episodeId)}`
+              );
+              const pData = await pRes.json();
+              if (!cancelled && pData?.success && pData.isRunning && pData.total > 0) {
+                nextMsg = `កំពុងបង្កើតសំឡេង ${pData.current}/${pData.total} ឃ្លា (${pData.percent}%)...`;
+              }
+            } catch (_) {}
+          }
+          if (!cancelled && nextMsg) {
+            setRepairProgressText(nextMsg);
+          }
+          return;
+        }
 
         if (TERMINAL_STATUSES.has(st.status)) {
           const fr = st.finalResult || {};
@@ -502,6 +538,7 @@ function ScriptReviewTab({
           const isQuota = fr.reason === 'quota' || /quota|429/i.test(String(fr.message || st.error || ''));
 
           setRepairJobId(null);
+          setRepairProgressText('');
           setIsRepairingEpisode(false);
 
           if (typeof onRefreshSeries === 'function') {
@@ -531,12 +568,12 @@ function ScriptReviewTab({
     };
 
     checkStatus();
-    const timer = setInterval(checkStatus, 1500);
+    const timer = setInterval(checkStatus, 1800);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [repairJobId, onRefreshSeries]);
+  }, [repairJobId, seriesId, episodeId, onRefreshSeries]);
 
   const handleRepairEpisodeBroken = async () => {
     if (!seriesId || !episodeId || isRepairingEpisode) return;
@@ -584,84 +621,6 @@ function ScriptReviewTab({
         type: 'error',
         text: err.message || 'ការជួសជុលឃ្លាខូចបរាជ័យ',
       });
-    }
-  };
-
-  const handleAutoCompactAllSegments = () => {
-    if (isAutoCompacting || !totalSegments.length) return;
-    setShowCompactConfirm(true);
-  };
-
-  const executeAutoCompact = async () => {
-    if (isAutoCompacting || !totalSegments.length) return;
-    const translatable = totalSegments.filter((s) => !s.userAdded && Boolean(String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim()));
-    const count = translatable.length;
-    if (!count) return;
-
-    setIsAutoCompacting(true);
-    setCompactProgress({ current: 0, total: count });
-    setCompactBanner(null);
-
-    const BATCH_CHUNK = 45;
-    let currentSegments = [...totalSegments];
-    let failedCount = 0;
-    let validatedCount = 0;
-    let fixedCount = 0;
-
-    try {
-      for (let i = 0; i < count; i += BATCH_CHUNK) {
-        const slice = translatable.slice(i, i + BATCH_CHUNK);
-        try {
-          const res = await retranslateAllSegmentsApi({
-            segments: slice,
-            seriesId,
-            episodeId,
-            options: { style: 'compact', smartReview: true },
-            apiKey: apiKey || undefined,
-          });
-          if (!res?.success || !Array.isArray(res.segments) || res.segments.length !== slice.length || res.segments.some((s, idx) => String(s.id) !== String(slice[idx].id) || s.compactReviewVersion !== 'v10_context_fidelity' || s.translationStyle !== 'compact' || !String(s.khmerTranslatedText || s.khmerText || s.khmer || '').trim())) {
-            throw new Error('Compact response did not validate all requested cues');
-          }
-          {
-            const resultMap = new Map();
-            res.segments.forEach((s) => resultMap.set(String(s.id || s.index), s));
-            currentSegments = currentSegments.map((orig) => {
-              const match = resultMap.get(String(orig.id || orig.index));
-              return match ? { ...orig, ...match } : orig;
-            });
-            if (typeof onUpdateScript === 'function') {
-              onUpdateScript({
-                ...scriptData,
-                segments: currentSegments,
-              });
-            }
-          }
-          fixedCount += res.segments.filter((s, idx) => String(s.khmerTranslatedText || s.khmerText || s.khmer || '') !== String(slice[idx].khmerTranslatedText || slice[idx].khmerText || slice[idx].khmer || '')).length;
-          validatedCount += slice.length;
-        } catch (sliceErr) {
-          console.warn(`[AutoCompact] Batch ${i}-${i + BATCH_CHUNK} failed:`, sliceErr);
-          failedCount++;
-        }
-        setCompactProgress({ current: validatedCount, total: count });
-      }
-
-      if (typeof onRefreshSeries === 'function') {
-        try { await onRefreshSeries(); } catch (_) {}
-      }
-
-      setCompactBanner({
-        type: failedCount === 0 ? 'success' : 'partial',
-        text: failedCount === 0
-          ? `✅ បានពិនិត្យ ${count}/${count} ឃ្លា · រក្សា ${count - fixedCount} · កែ ${fixedCount} ឃ្លា`
-          : `⚠️ បានផ្ទៀងផ្ទាត់ ${validatedCount}/${count} ឃ្លា (បរាជ័យ ${failedCount} batch) — សូមពិនិត្យ ឬចុចបម្លែងម្ដងទៀត`,
-      });
-    } catch (err) {
-      setCompactBanner({
-        type: 'error',
-        text: err.message || 'ការបម្លែង script បរាជ័យ',
-      });
-    } finally {
-      setIsAutoCompacting(false);
     }
   };
 
@@ -745,59 +704,70 @@ function ScriptReviewTab({
   return (
     <div className="media-tab-content" style={{ overflow: 'hidden', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
       {/* Mirrored Episode Repair Broken & Regenerate Action in Script/Subs Header */}
-      {(brokenScan.totalBrokenCount > 0 || isRepairingEpisode) && seriesId && episodeId && (
-        <div style={{ marginBottom: 8, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 5 }}>
-          <button
-            type="button"
-            data-testid="btn-script-repair-broken"
-            onClick={handleRepairEpisodeBroken}
-            disabled={isRepairingEpisode || brokenScan.totalBrokenCount === 0}
-            style={{
-              width: '100%',
-              padding: '7px 10px',
-              borderRadius: 8,
-              background: isRepairingEpisode
-                ? 'rgba(56, 189, 248, 0.16)'
-                : 'linear-gradient(135deg, rgba(251, 113, 133, 0.2) 0%, rgba(245, 158, 11, 0.28) 100%)',
-              border: isRepairingEpisode
-                ? '1px solid rgba(56, 189, 248, 0.55)'
-                : '1px solid rgba(251, 146, 60, 0.65)',
-              color: isRepairingEpisode ? '#7DD3FC' : '#FDBA74',
-              fontSize: '0.73rem',
-              fontWeight: 800,
-              cursor: isRepairingEpisode ? 'not-allowed' : 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 6,
-            }}
-            title={`អត្ថបទខូច: ${brokenScan.textBrokenCount} ឃ្លា • សំឡេងខ្វះ: ${brokenScan.voiceBrokenCount} ឃ្លា`}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-              {isRepairingEpisode ? (
-                <Loader2 size={13} className="animate-spin" color="#38BDF8" />
-              ) : (
-                <Wrench size={13} color="#FB923C" />
-              )}
-              <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                {isRepairingEpisode
-                  ? 'កំពុងជួសជុលឃ្លាខូច & បង្កើតសំឡេង...'
-                  : `ជួសជុលឃ្លាខូច & បង្កើតឡើងវិញ (${brokenScan.totalBrokenCount})`}
+      {(brokenScan.totalBrokenCount > 0 || isRepairingEpisode) && seriesId && episodeId && (() => {
+        const isVoiceOnlyPending = brokenScan.textBrokenCount === 0 && brokenScan.voiceBrokenCount > 0;
+        return (
+          <div style={{ marginBottom: 8, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <button
+              type="button"
+              data-testid="btn-script-repair-broken"
+              onClick={handleRepairEpisodeBroken}
+              disabled={isRepairingEpisode || brokenScan.totalBrokenCount === 0}
+              style={{
+                width: '100%',
+                padding: '7px 10px',
+                borderRadius: 8,
+                background: isRepairingEpisode || isVoiceOnlyPending
+                  ? 'rgba(56, 189, 248, 0.14)'
+                  : 'linear-gradient(135deg, rgba(251, 113, 133, 0.2) 0%, rgba(245, 158, 11, 0.28) 100%)',
+                border: isRepairingEpisode || isVoiceOnlyPending
+                  ? '1px solid rgba(56, 189, 248, 0.5)'
+                  : '1px solid rgba(251, 146, 60, 0.65)',
+                color: isRepairingEpisode || isVoiceOnlyPending ? '#7DD3FC' : '#FDBA74',
+                fontSize: '0.73rem',
+                fontWeight: 800,
+                cursor: isRepairingEpisode ? 'not-allowed' : 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 6,
+              }}
+              title={isVoiceOnlyPending
+                ? `អត្ថបទខ្មែររួចរាល់ 100% — ចុចដើម្បីបង្កើតសំឡេង AI (TTS) សម្រាប់ ${brokenScan.voiceBrokenCount} ឃ្លា`
+                : `អត្ថបទខូច: ${brokenScan.textBrokenCount} ឃ្លា • សំឡេងខ្វះ: ${brokenScan.voiceBrokenCount} ឃ្លា`}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                {isRepairingEpisode ? (
+                  <Loader2 size={13} className="animate-spin" color="#38BDF8" />
+                ) : isVoiceOnlyPending ? (
+                  <Volume2 size={13} color="#38BDF8" />
+                ) : (
+                  <Wrench size={13} color="#FB923C" />
+                )}
+                <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {isRepairingEpisode
+                    ? (repairProgressText || (isVoiceOnlyPending ? 'កំពុងបង្កើតសំឡេង AI (TTS)...' : 'កំពុងជួសជុលឃ្លាខូច & បង្កើតសំឡេង...'))
+                    : (isVoiceOnlyPending
+                      ? `បង្កើតសំឡេង AI (TTS) (${brokenScan.voiceBrokenCount} ឃ្លា)`
+                      : `ជួសជុលឃ្លាខូច & បង្កើតឡើងវិញ (${brokenScan.totalBrokenCount})`)}
+                </span>
               </span>
-            </span>
-            <span style={{
-              fontSize: '0.62rem',
-              fontWeight: 800,
-              padding: '1px 6px',
-              borderRadius: 9999,
-              background: 'rgba(0, 0, 0, 0.25)',
-              flexShrink: 0,
-            }}>
-              អត្ថបទ {brokenScan.textBrokenCount} • សំឡេង {brokenScan.voiceBrokenCount}
-            </span>
-          </button>
-        </div>
-      )}
+              <span style={{
+                fontSize: '0.62rem',
+                fontWeight: 800,
+                padding: '1px 6px',
+                borderRadius: 9999,
+                background: 'rgba(0, 0, 0, 0.25)',
+                flexShrink: 0,
+              }}>
+                {isVoiceOnlyPending
+                  ? `អត្ថបទ OK • រង់ចាំ TTS ${brokenScan.voiceBrokenCount}`
+                  : `អត្ថបទ ${brokenScan.textBrokenCount} • សំឡេង ${brokenScan.voiceBrokenCount}`}
+              </span>
+            </button>
+          </div>
+        );
+      })()}
 
       {repairStatusBanner && (
         <div
@@ -834,51 +804,6 @@ function ScriptReviewTab({
           <button
             type="button"
             onClick={() => setRepairStatusBanner(null)}
-            style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 1 }}
-          >
-            <X size={12} />
-          </button>
-        </div>
-      )}
-
-      {compactBanner && (
-        <div
-          data-testid="script-compact-status-banner"
-          style={{
-            marginBottom: 8,
-            padding: '6px 9px',
-            borderRadius: 7,
-            fontSize: '0.71rem',
-            fontWeight: 700,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 6,
-            flexShrink: 0,
-            background: compactBanner.type === 'success'
-              ? 'rgba(16, 185, 129, 0.14)'
-              : compactBanner.type === 'partial'
-              ? 'rgba(245, 158, 11, 0.14)'
-              : 'rgba(239, 68, 68, 0.14)',
-            border: compactBanner.type === 'success'
-              ? '1px solid rgba(16, 185, 129, 0.4)'
-              : compactBanner.type === 'partial'
-              ? '1px solid rgba(245, 158, 11, 0.4)'
-              : '1px solid rgba(239, 68, 68, 0.4)',
-            color: compactBanner.type === 'success'
-              ? '#6EE7B7'
-              : compactBanner.type === 'partial'
-              ? '#FDE68A'
-              : '#FCA5A5',
-          }}
-        >
-          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <Sparkles size={12} color="var(--primary-accent)" />
-            <span>{compactBanner.text}</span>
-          </span>
-          <button
-            type="button"
-            onClick={() => setCompactBanner(null)}
             style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 1 }}
           >
             <X size={12} />
@@ -988,82 +913,42 @@ function ScriptReviewTab({
           );
         })}
 
-        <button
-          type="button"
-          onClick={() => setFilterMode(filterMode === 'missing' ? 'all' : 'missing')}
-          style={{
-            height: 28,
-            padding: '0 9px',
-            fontSize: '12px',
-            borderRadius: 'var(--radius-sm)',
-            border: '1px solid',
-            borderColor: filterMode === 'missing' ? 'rgba(239, 68, 68, 0.6)' : (missingTextCount > 0 ? 'rgba(239, 68, 68, 0.35)' : 'var(--border-subtle)'),
-            background: filterMode === 'missing' ? 'rgba(239, 68, 68, 0.2)' : (missingTextCount > 0 ? 'rgba(239, 68, 68, 0.08)' : 'var(--bg-secondary-panel)'),
-            color: filterMode === 'missing' || missingTextCount > 0 ? '#FCA5A5' : 'var(--text-secondary)',
-            cursor: 'pointer',
-            fontWeight: 600,
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 4,
-          }}
-          title="ឃ្លាខូច/ខ្វះសំឡេង"
-        >
-          <AlertCircle size={11} />
-          <span>ខូច/ខ្វះ</span>
-          <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', fontWeight: 700 }}>{missingTextCount}</span>
-        </button>
+        {(() => {
+          const isVoiceOnlyMissing = brokenScan.textBrokenCount === 0 && brokenScan.voiceBrokenCount > 0;
+          const pillTone = isVoiceOnlyMissing ? '245, 158, 11' : '239, 68, 68';
+          const pillTextColor = isVoiceOnlyMissing ? '#FCD34D' : '#FCA5A5';
+          return (
+            <button
+              type="button"
+              onClick={() => setFilterMode(filterMode === 'missing' ? 'all' : 'missing')}
+              style={{
+                height: 28,
+                padding: '0 9px',
+                fontSize: '12px',
+                borderRadius: 'var(--radius-sm)',
+                border: '1px solid',
+                borderColor: filterMode === 'missing'
+                  ? `rgba(${pillTone}, 0.6)`
+                  : (missingTextCount > 0 ? `rgba(${pillTone}, 0.35)` : 'var(--border-subtle)'),
+                background: filterMode === 'missing'
+                  ? `rgba(${pillTone}, 0.2)`
+                  : (missingTextCount > 0 ? `rgba(${pillTone}, 0.08)` : 'var(--bg-secondary-panel)'),
+                color: filterMode === 'missing' || missingTextCount > 0 ? pillTextColor : 'var(--text-secondary)',
+                cursor: 'pointer',
+                fontWeight: 600,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+              }}
+              title={isVoiceOnlyMissing ? 'អត្ថបទពេញលេញ — មិនទាន់បង្កើតសំឡេង AI (TTS)' : 'ឃ្លាខូច/ខ្វះសំឡេង'}
+            >
+              {isVoiceOnlyMissing ? <Volume2 size={11} /> : <AlertCircle size={11} />}
+              <span>{isVoiceOnlyMissing ? 'ខ្វះសំឡេង' : 'ខូច/ខ្វះ'}</span>
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', fontWeight: 700 }}>{missingTextCount}</span>
+            </button>
+          );
+        })()}
       </div>
-
-      {/* ── Row 2: Flat Darkroom Auto-Compact Action Button (Zero Purple Slop / Zero Truncation) ── */}
-      {totalSegments.length > 0 && (
-        <div style={{ marginBottom: 8, flexShrink: 0 }}>
-          <button
-            type="button"
-            data-testid="btn-script-auto-compact"
-            onClick={handleAutoCompactAllSegments}
-            disabled={isAutoCompacting}
-            className="btn-secondary"
-            style={{
-              width: '100%',
-              minHeight: 32,
-              padding: '5px 10px',
-              justifyContent: 'space-between',
-              borderColor: isAutoCompacting ? 'rgba(56, 189, 248, 0.45)' : 'var(--border-subtle)',
-              background: isAutoCompacting ? 'rgba(56, 189, 248, 0.12)' : 'var(--bg-secondary-panel)',
-              color: isAutoCompacting ? 'var(--primary-accent)' : 'var(--text-primary)',
-              fontSize: 'var(--text-sm)',
-              fontWeight: 600,
-            }}
-            title={`បំព្រួញឃ្លាទាំង ${totalSegments.length} ឱ្យខ្លីចំអត្ថន័យ និងត្រូវមាត់តួអង្គ`}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-              {isAutoCompacting ? (
-                <Loader2 size={13} className="animate-spin" color="var(--primary-accent)" />
-              ) : (
-                <Sparkles size={13} color="var(--primary-accent)" />
-              )}
-              <span>
-                {isAutoCompacting
-                  ? `កំពុងបំព្រួញឃ្លា (${compactProgress.current}/${compactProgress.total})...`
-                  : 'បំព្រួញឃ្លាទាំងអស់ឱ្យខ្លីស្អាត'}
-              </span>
-            </span>
-            <span style={{
-              fontFamily: 'var(--font-mono)',
-              fontSize: '10.5px',
-              fontWeight: 700,
-              color: 'var(--primary-accent)',
-              background: 'rgba(56, 189, 248, 0.12)',
-              border: '1px solid rgba(56, 189, 248, 0.3)',
-              padding: '1px 6px',
-              borderRadius: 'var(--radius-xs)',
-              flexShrink: 0,
-            }}>
-              {isAutoCompacting ? `${Math.round((compactProgress.current / (compactProgress.total || 1)) * 100)}%` : 'Compact'}
-            </span>
-          </button>
-        </div>
-      )}
 
       {/* Search Bar */}
       {scriptData?.segments && scriptData.segments.length > 3 && (
@@ -1205,132 +1090,6 @@ function ScriptReviewTab({
           </div>
         )}
       </div>
-
-      {/* ── Custom Studio Auto-Compact Confirmation Modal ── */}
-      {showCompactConfirm && (
-        <div
-          data-testid="modal-auto-compact-confirm"
-          style={{
-            position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            background: 'rgba(0, 0, 0, 0.78)',
-            backdropFilter: 'blur(8px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 99999,
-            padding: 16,
-          }}
-          onClick={() => !isAutoCompacting && setShowCompactConfirm(false)}
-        >
-          <div
-            style={{
-              background: 'linear-gradient(180deg, #181428 0%, #0f121d 100%)',
-              border: '1px solid rgba(168, 85, 247, 0.45)',
-              borderRadius: 12,
-              padding: '22px 24px',
-              maxWidth: 460,
-              width: '100%',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 14,
-              boxShadow: '0 24px 50px rgba(0, 0, 0, 0.8), 0 0 25px rgba(168, 85, 247, 0.2)',
-              color: '#f1f5f9',
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Modal Header */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', paddingBottom: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.92rem', fontWeight: 800, color: '#f3e8ff' }}>
-                <Sparkles size={18} color="#c084fc" />
-                <span>បម្លែងគ្រប់ Script ជា «ខ្លីចំអត្ថន័យ» (Auto Compact)</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowCompactConfirm(false)}
-                style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 2 }}
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            {/* Modal Body */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: '0.80rem', color: '#cbd5e1', lineHeight: 1.55 }}>
-              <div style={{ background: 'rgba(168, 85, 247, 0.1)', border: '1px solid rgba(168, 85, 247, 0.25)', borderRadius: 8, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ fontWeight: 700, color: '#e9d5ff', fontSize: '0.84rem' }}>
-                  តើអ្នកចង់បម្លែងគ្រប់ Script ទាំង {totalSegments.length} ឃ្លា?
-                </div>
-                <div style={{ color: '#d8b4fe', fontSize: '0.76rem' }}>
-                  AI នឹងបកប្រែឡើងវិញជាភាសា Subtitle ខ្លី ចំខ្លឹមសារ ១០០% (បែបកុនចិន/ហុងកុង ទំនើប)
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingLeft: 4 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />
-                  <span><strong>ខ្លី ចំអត្ថន័យ ១០០%៖</strong> កាត់បន្ថយពាក្យសម្ដីវែងអូសបន្លាយឥតប្រយោជន៍</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />
-                  <span><strong>Lip-sync ត្រូវមាត់៖</strong> ជួយឱ្យសំឡេង AI និយាយរលូន មិនហៀរជាន់ឃ្លាបន្ទាប់</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />
-                  <span><strong>Auto-Save៖</strong> រក្សាទុកទិន្នន័យដោយស្វ័យប្រវត្តក្នុង project</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Modal Actions */}
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 4, paddingTop: 10, borderTop: '1px solid rgba(255, 255, 255, 0.08)' }}>
-              <button
-                type="button"
-                onClick={() => setShowCompactConfirm(false)}
-                style={{
-                  padding: '8px 16px',
-                  borderRadius: 6,
-                  border: '1px solid rgba(255, 255, 255, 0.12)',
-                  background: 'transparent',
-                  color: '#94a3b8',
-                  fontSize: '0.78rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
-              >
-                បោះបង់ (Cancel)
-              </button>
-              <button
-                type="button"
-                data-testid="btn-confirm-compact-now"
-                onClick={() => {
-                  setShowCompactConfirm(false);
-                  executeAutoCompact();
-                }}
-                style={{
-                  padding: '8px 18px',
-                  borderRadius: 6,
-                  border: '1px solid rgba(168, 85, 247, 0.7)',
-                  background: 'linear-gradient(135deg, #9333ea 0%, #7c3aed 100%)',
-                  color: '#ffffff',
-                  fontSize: '0.78rem',
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  boxShadow: '0 2px 10px rgba(147, 51, 234, 0.4)',
-                }}
-              >
-                <Sparkles size={14} />
-                <span>បម្លែងទាំងអស់ឥឡូវនេះ (Start Auto Compact)</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

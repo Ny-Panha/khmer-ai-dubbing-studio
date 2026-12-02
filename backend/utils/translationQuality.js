@@ -12,12 +12,51 @@
  *        OR audio file does not exist on disk.
  */
 
+const {
+  stripPinyinDiacritics,
+  isValidPinyinWord,
+  toSpacedAsciiPinyin,
+  hasChineseCharacters,
+} = require('./pinyinSpeakerUtils');
+
 const EXPLICIT_FILLER_KHMERS = Object.freeze([
   'សូមរង់ចាំ',
   'សូមរង់ចា',
   'សូមរង់',
   'សន្ទនា',
 ]);
+
+// Universal English Brand / App / Tech / Acronym whitelist allowed inside spoken Khmer dialogue
+const ALLOWED_ENGLISH_BRAND_TECH_TERMS = new Set([
+  'wechat', 'tiktok', 'douyin', 'wifi', 'wi-fi', 'vip', 'svip',
+  'ceo', 'cfo', 'coo', 'cto', 'hr', 'pr', 'app', 'apps',
+  'live', 'livestream', 'qr', 'facebook', 'youtube', 'telegram',
+  'instagram', 'whatsapp', 'line', 'messenger', 'zoom', 'netflix',
+  'google', 'apple', 'iphone', 'ipad', 'macbook', 'android',
+  'alipay', 'taobao', 'qq', 'weibo', 'bilibili', 'xiaohongshu',
+  'email', 'e-mail', 'sms', 'gps', 'cctv', 'dna', 'icu', 'mri', 'ct',
+  'id', 'pin', 'atm', 'usb', 'pdf', 'ai', 'vr', 'ar', '3g', '4g', '5g',
+  'ktv', 'tv', 'mv', 'dj', 'mc', 'sim', 'bluetooth',
+  'bmw', 'benz', 'mercedes', 'ferrari', 'porsche', 'audi', 'tesla',
+  'gucci', 'chanel', 'hermes', 'dior', 'lv', 'prada', 'rolex', 'cartier',
+  'starbucks', 'kfc', 'shopee', 'lazada', 'grab', 'uber',
+  'b1', 'b2', 'b3', 'f1', 'v1', 'v2', 'ss', 'sss', 'sr', 'ssr', 'ur', 'npc', 'pk', 'ko',
+]);
+
+// Common standalone English / Romanized-Khmer words that happen to overlap 1 Pinyin syllable
+const STANDALONE_NON_PINYIN_STOPWORDS = new Set([
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'she', 'me', 'we',
+  'can', 'did', 'has', 'had', 'was', 'yes', 'no', 'man', 'men', 'run',
+  'die', 'lie', 'tie', 'pie', 'big', 'bit', 'sit', 'hit', 'win', 'sin',
+  'bin', 'pen', 'ten', 'hen', 'den', 'ban', 'bat', 'chas',
+  'koman', 'soursdey', 'bong', 'oun', 'khnhom', 'tver',
+]);
+
+const ENGLISH_BRAND_AND_PINYIN_NAME_RULES = `ENGLISH BRAND/TECH TERMS & HANYU PINYIN CHARACTER NAMES (MANDATORY):
+- English Brands & Tech Terms: Keep universal App, Brand, and Tech terms in proper English inside khmerText (e.g., 微信 -> WeChat, 抖音 -> TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, iPhone, CCTV, ICU, DNA, GPS, ATM, SMS, Email). Example: "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។".
+- Chinese Character Names in Spaced Hanyu Pinyin: Write ALL Chinese character names in capitalized Spaced Hanyu Pinyin (space between surname and given name so TTS pronounces every syllable cleanly: 林峰 -> Lin Feng, 苏梅 -> Su Mei, 章菁菁 -> Zhang Jingjing; NEVER glue like "Linfeng"). Translate honorifics/titles into natural Khmer attached to the Pinyin name (e.g., 林总 -> លោកប្រធាន Lin, 林峰哥哥 -> បងប្រុស Lin Feng, 师兄 -> សិស្សច្បង).
+- SERIES GLOSSARY PINYIN LOCK: Always keep the EXACT same Pinyin spelling for every character across ALL episodes per SERIES GLOSSARY (never drift e.g. Lin Feng -> Lin Fong).
+- STRICT PROHIBITIONS RETAINED: Still strictly FORBID general English sentences/words, Chinese characters (\\u4E00-\\u9FFF), Thai/Lao/Greek/Vietnamese script, and Romanized Khmer (e.g. soursdey, Koman, bong, oun) inside khmerText.`;
 
 const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS & NATURAL DUBBING RULES:
 - Understand the original audio emotion, speaker tone, character relationship, and surrounding dialogue before translating.
@@ -36,7 +75,8 @@ const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS & NATUR
   * 嗯嗯嗯 -> អ៊ឹម... អ៊ឹម...
   * 哼 -> ហ៊ឹស!
   * 唉 -> ហ៊ឺ...
-- Do not leave untranslated foreign words in spoken Khmer dialogue.
+- Do not leave untranslated general English sentences, Chinese Hanzi, Thai/Lao script, or Romanized Khmer in spoken Khmer dialogue (ONLY whitelisted English Brand/Tech terms like WeChat/TikTok/WiFi/VIP/CEO/App/Live/QR/Facebook/YouTube/Telegram and capitalized Spaced Hanyu Pinyin character names like Lin Feng / Zhang Jingjing are allowed).
+- ROMANTIC / COUPLE PRONOUN RULE (សព្វនាមសង្សារ/ប្ដីប្រពន្ធ/មនុស្សស្រឡាញ់គ្នា): When two characters are lovers, dating, engaged, married, or speaking affectionately as a romantic couple in Chinese (我/你), ALWAYS use natural Khmer "បង / អូន" (male ➜ female: self="បង", partner="អូន"; female ➜ male: self="អូន", partner="បង"). NEVER use generic/cold "ខ្ញុំ / អ្នក" between lovers unless the scene is an explicit breakup, cold estrangement, or bitter fight (e.g. female to boyfriend "我哪说什么了你怕啥" ➜ "អូននិយាយអីទៅ? បងខ្លាចស្អីគេ?").
 - Preserve strict 1:1 sourceCueId mapping, character identity, and assigned voice; match original cue duration closely.`;
 
 const EXPRESSIVE_CHINESE_VOCALIZATION_REGEX =
@@ -136,13 +176,146 @@ function isPureDescriptiveSoundLabel(khmerText = '') {
 const EXPLICIT_FILLER_SET = new Set(EXPLICIT_FILLER_KHMERS);
 const EXPLICIT_FILLER_REGEX = /^សូមរង់(?:ចា(?:ំ)?)?[\s.…។!?,:;~'"«»()\-–—]*$/u;
 const CHINESE_HANZI_REGEX = /[\u3400-\u4dbf\u4e00-\u9fa5]/;
-const FOREIGN_SCRIPT_LEAK_REGEX = /[\u3400-\u4dbf\u4e00-\u9fff\u0590-\u06FF\u0900-\u0DFF\u0E00-\u0EFF\u1000-\u109F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF\u1E00-\u1EFF]/;
+const FOREIGN_SCRIPT_LEAK_REGEX = /[\u3400-\u4dbf\u4e00-\u9fff\u0370-\u03FF\u1F00-\u1FFF\u0590-\u06FF\u0900-\u0DFF\u0E00-\u0EFF\u1000-\u109F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF\u1E00-\u1EFF]/;
 const KHMER_LETTER_REGEX = /[\u1780-\u17B3]/;
 const KHMER_LETTER_GLOBAL_REGEX = /[\u1780-\u17B3]/g;
 const ANY_DIGIT_REGEX = /[0-9\u17E0-\u17E9\uFF10-\uFF19]/;
 const NUMERIC_AND_PUNCT_ONLY_REGEX = /^[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,!?;:\-–—…%$€¥£+*/=()\[\]{}"'«»។៕៖ៗ៘~～、，。！？：；]+$/u;
 const MALFORMED_NUMERIC_FRAGMENT_REGEX = /^\s*[,،.]+\s*[0-9\u17E0-\u17E9\uFF10-\uFF19]+|^[\s!?;:។៕]+[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,]+[\s!?;:។៕]+$/u;
-const LATIN_WORD_REGEX = /[A-Za-z]{2,}/g;
+const LATIN_WORD_REGEX = /[A-Za-z\u00C0-\u024F0-9]+(?:-[A-Za-z\u00C0-\u024F0-9]+)*/g;
+
+function isAllowedBrandOrTechTerm(token = '') {
+  const clean = stripPinyinDiacritics(String(token || '').trim()).toLowerCase();
+  if (!clean) return false;
+  return ALLOWED_ENGLISH_BRAND_TECH_TERMS.has(clean);
+}
+
+/**
+ * Extracts known character Pinyin/alias tokens from optional speaker/glossary context.
+ */
+function extractAllowedContextNameTokens(speaker = {}) {
+  const allowed = new Set();
+  if (!speaker || typeof speaker !== 'object') return allowed;
+  const rawNames = [
+    speaker.speaker,
+    speaker.speakerName,
+    ...(Array.isArray(speaker.aliases) ? speaker.aliases : []),
+    ...(Array.isArray(speaker.allowedNames) ? speaker.allowedNames : []),
+  ];
+  for (const name of rawNames) {
+    if (!name) continue;
+    const ascii = hasChineseCharacters(name) ? toSpacedAsciiPinyin(name) : stripPinyinDiacritics(String(name));
+    for (const part of ascii.split(/[^A-Za-z]+/).filter((p) => p.length >= 2)) {
+      allowed.add(part.toLowerCase());
+    }
+  }
+  return allowed;
+}
+
+/**
+ * Returns an array of disallowed Latin tokens inside khmerText.
+ * Allows:
+ *  - English Brand / Tech whitelist terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, ...)
+ *  - Capitalized Hanyu Pinyin character name tokens (e.g. "Lin Feng", "Su Mei", "Zhang Jingjing", "Lin")
+ *  - Known character name tokens from speaker/glossary context
+ * Rejects:
+ *  - General English words/sentences ("Hello", "sorry", "world", "please", "She", "You", ...)
+ *  - Romanized Khmer ("soursdey", "Koman", "bong", "oun", ...)
+ */
+function findDisallowedLatinWords(khmerText = '', sourceText = '', speaker = {}) {
+  const km = String(khmerText || '').normalize('NFC');
+  const rawMatches = [...km.matchAll(LATIN_WORD_REGEX)];
+  if (rawMatches.length === 0) return [];
+
+  const contextTokens = extractAllowedContextNameTokens(speaker);
+
+  // Build token metadata with positions so we can detect multi-word Capitalized Pinyin name pairs (e.g. "Lin Feng", "Su Man")
+  const tokens = [];
+  for (const m of rawMatches) {
+    const raw = m[0];
+    const ascii = stripPinyinDiacritics(raw);
+    // Ignore pure digits or single Latin letters (e.g. rank "A", "S", "B", "47")
+    const lettersOnly = ascii.replace(/[^A-Za-z]/g, '');
+    if (lettersOnly.length < 2) continue;
+    const isBrand = isAllowedBrandOrTechTerm(ascii);
+    const isCapitalized = /^[A-Z]/.test(ascii) && !/^[A-Z]{2,}$/.test(ascii);
+    const isValidPy = isCapitalized && isValidPinyinWord(ascii);
+    const lower = ascii.toLowerCase();
+    const inContext = isCapitalized && contextTokens.has(lower);
+    tokens.push({
+      raw,
+      ascii,
+      lower,
+      start: m.index,
+      end: m.index + raw.length,
+      isBrand,
+      isCapitalized,
+      isValidPy,
+      inContext,
+      isStopword: STANDALONE_NON_PINYIN_STOPWORDS.has(lower),
+    });
+  }
+
+  if (tokens.length === 0) return [];
+
+  // Mark tokens that belong to an adjacent Capitalized Pinyin pair (separated only by spaces)
+  const inPinyinPair = new Array(tokens.length).fill(false);
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const a = tokens[i];
+    const b = tokens[i + 1];
+    const between = km.slice(a.end, b.start);
+    if (/^\s+$/.test(between) && a.isValidPy && b.isValidPy) {
+      // Both must not be English stopwords at the same time (e.g. "You Can", "She Ran")
+      if (!(a.isStopword && b.isStopword)) {
+        inPinyinPair[i] = true;
+        inPinyinPair[i + 1] = true;
+      }
+    }
+  }
+
+  const disallowed = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.isBrand || t.inContext) continue;
+    if (inPinyinPair[i]) continue;
+    if (t.isValidPy && !t.isStopword) continue;
+    disallowed.push(t.raw);
+  }
+  return disallowed;
+}
+
+const NON_NAME_SENTENCE_HANZI_REGEX = /[我你他她它们們吗嗎呢吧的了不没沒这這什什么麼怎谁誰]/u;
+
+/**
+ * Checks whether a Khmer-less translation for a short Chinese cue is legitimately
+ * a pure English Brand/Tech term (e.g., "微信" -> "WeChat", "WiFi") or a pure
+ * Spaced Hanyu Pinyin character-name callout (e.g., "沈念" -> "Shen Nian",
+ * "林峰！" -> "Lin Feng!", "章菁菁" -> "Zhang Jingjing").
+ * Still rejects romanized dialogue sentences ("你好吗" -> "Ni Hao Ma") or long lines (> 6 Hanzi).
+ */
+function isValidPureAllowedLatinCue(khmerText = '', sourceText = '', speaker = {}) {
+  const km = String(khmerText || '').normalize('NFC').trim();
+  const cn = String(sourceText || '').normalize('NFC').trim();
+  if (!km || !cn) return false;
+
+  const rawMatches = [...km.matchAll(LATIN_WORD_REGEX)];
+  const meaningfulTokens = rawMatches
+    .map((m) => stripPinyinDiacritics(m[0]))
+    .filter((tok) => tok.replace(/[^A-Za-z]/g, '').length >= 2);
+  if (meaningfulTokens.length === 0) return false;
+
+  if (findDisallowedLatinWords(km, cn, speaker).length > 0) return false;
+
+  const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
+  if (meaningfulTokens.every((tok) => isAllowedBrandOrTechTerm(tok))) {
+    return hanziCount <= 6;
+  }
+
+  if (hanziCount > 6) return false;
+  if (NON_NAME_SENTENCE_HANZI_REGEX.test(cn)) return false;
+  if (meaningfulTokens.length > 6) return false;
+  return true;
+}
 
 function containsChineseHanzi(text = '') {
   return CHINESE_HANZI_REGEX.test(String(text || '').normalize('NFC'));
@@ -261,18 +434,26 @@ function validateKhmerTranslationQuality(khmerText = '', sourceText = '', speake
     }
   }
 
-  if (!hasKhmerLetters && sourceHasHanzi) {
+  const pureAllowedLatinCue = !hasKhmerLetters && sourceHasHanzi && !isNumericOrPunctOnly
+    ? isValidPureAllowedLatinCue(km, cn, speaker)
+    : false;
+
+  if (!hasKhmerLetters && sourceHasHanzi && !pureAllowedLatinCue) {
     return { valid: false, code: 'NO_KHMER_LETTERS_FOR_DIALOGUE', reason: 'Translation contains no Khmer letters for Chinese dialogue' };
   }
 
   if (sourceHasHanzi && !isExpressiveVocalizationSource(cn)) {
-    const latinWords = km.match(LATIN_WORD_REGEX) || [];
-    if (latinWords.length > 0) {
-      return { valid: false, code: 'FOREIGN_LATIN_LEAK', reason: 'Latin word in Khmer dialogue; transliterate into Khmer' };
+    const disallowedLatin = findDisallowedLatinWords(km, cn, speaker);
+    if (disallowedLatin.length > 0) {
+      return {
+        valid: false,
+        code: 'FOREIGN_LATIN_LEAK',
+        reason: `Disallowed Latin word(s) in Khmer dialogue (${disallowedLatin.join(', ')}); keep only whitelisted English Brand/Tech terms and Spaced Hanyu Pinyin character names`,
+      };
     }
     const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
     const khmerLetterCount = (km.match(KHMER_LETTER_GLOBAL_REGEX) || []).length;
-    if (hanziCount >= 4 && khmerLetterCount <= 1) {
+    if (hanziCount >= 4 && khmerLetterCount <= 1 && !pureAllowedLatinCue) {
       return { valid: false, code: 'MEANINGLESS_FRAGMENT', reason: 'Meaningless single-character Khmer fragment for full dialogue' };
     }
   }
@@ -525,8 +706,11 @@ function scanSeriesBrokenSegments(episodes = [], { checkAudioFileFn = null } = {
 // Shared policy for every Chinese-to-Khmer dubbing translation path.
 // Bump the revision when translation semantics change. Targeted known-error guards
 // revalidate V5 cache entries on read without invalidating unrelated valid cues.
-const KHMER_TRANSLATION_POLICY_VERSION = 'v12_sound_only';
-const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY & COMPACT SPOKEN KHMER (mandatory; single-pass internal tightening):
+const KHMER_TRANSLATION_POLICY_VERSION = 'v14_brand_english_pinyin_names';
+const KHMER_SEMANTIC_FIDELITY_RULES = `OCR TYPO AUTO-CORRECTION & COMPACT SPOKEN KHMER (mandatory; single-pass internal healing + tightening):
+- OCR AUTO-HEAL BEFORE TRANSLATING: Before translating any cue, inspect the Chinese text for likely OCR character misreads (visually or phonetically similar characters) using surrounding context (prevContext, nextContext, surroundingAudioContext). Mentally correct the misread Chinese first, then translate the true intended meaning into Khmer (e.g. "哦不我是望說" is OCR error for "哦不我是想说" -> "អត់ទេ ខ្ញុំចង់ថា..."; "20方" -> "20万"; "生目" -> "生日"). Never translate garbled OCR typos literally.
+- SHORT SPOKEN SUBTEXT (ខ្លីចំអត្ថន័យ): Translate the speaker's true communicative intent into short, natural spoken Khmer (typically 4–8 Khmer words for ordinary short dialogue lines). NEVER translate Chinese word-for-word literally or write stiff, verbose sentences (e.g. "你太物质了" -> "អ្នកឱ្យតម្លៃលុយពេកហើយ។", NEVER literal "អ្នកសម្ភារៈពេកហើយ").
+${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 - បកប្រែអត្ថន័យដើមឱ្យពេញលេញ មុនគិតពីប្រវែងសំឡេង។ រក្សាអ្នកធ្វើសកម្មភាព អ្នកទទួលសកម្មភាព សកម្មភាព កម្មវត្ថុ ពេលវេលា ទីកន្លែង ទំនាក់ទំនង ការបដិសេធ លក្ខខណ្ឌ កម្រិត បរិមាណ និងបំណងនៃប្រយោគ។
 - Preserve every meaningful proposition, participant, action, object, time, place, relationship, negation, condition, degree, quantity, name, title, emotional sound and question/request/command intent expressed in this source cue. Use neighboring cues only to resolve context, not to add or borrow content.
 - Preserve exact numerical values, units, and scale (e.g. Chinese 万 = 10,000 / ម៉ឺន, 亿 = 100,000,000 / រយលាន, 70亿 = 7 billion = ៧ ពាន់លាន, NOT 70 million). Preserve incomplete source clauses naturally (e.g. ending with "...") without inventing missing destinations or endings.
@@ -542,7 +726,7 @@ const KHMER_SEMANTIC_FIDELITY_RULES = `SEMANTIC FIDELITY & COMPACT SPOKEN KHMER 
 - For Chinese yes/no and concern questions (吗, 吧, 没事吧), prefer one natural audible Cambodian question ending, e.g. «មែនទេ?» when seeking confirmation or «ទេ?» when asking an open yes/no question; choose according to intent. Avoid a bare final «ឬ?» where an equally accurate natural phrase is available, because it can be difficult for Khmer TTS to pronounce. Preserve «ឬ» / «ឬក៏» when it expresses a genuine alternative. Never remove negation or stack question markers. Example: 你没事吧 -> មិនអីទេមែនទេ? (add បង or អូន only if the relationship supports it). A concerned question is not an assertion.
 - RELATIONSHIPS AND REGISTER: Match the scene, not a generic historical style. 阿姨 = មីង/អ្នកមីង; 姨媽 = ម្តាយមីង; 伯母 = អ៊ំស្រី; names plus 姨 denote a familiar older woman, not a noble title. Do not invent a title such as លោកជំទាវ without source evidence. All three styles must preserve the same relationship; historical vocabulary is allowed ONLY in genuinely historical scenes.
 - NATURAL ACKNOWLEDGMENTS: A single response such as 哎好 / 好的 / 嗯好 / 行 must be ONE actual spoken Khmer response, never a list of alternatives. Use បាទ for a verified male speaker or ចាស for a verified female speaker only when polite acknowledgment fits the scene. If the speaker is unknown, use a natural neutral response such as បាន or អូ បាន; choose based on tone. Never combine បាទ and ចាស in the same acknowledgment, never output a slash-separated choice, and do not invent politeness or infer gender from the reply itself.
-- MEANING FIRST: Identify who acts, who receives the action, polarity, modality, time and location. Preserve every source fact in every option. Never invent a name, gender, honorific, destination, or event to fill a short cue. If a name is present, use established Khmer transliteration or transliterate the actual source name; do not substitute an unrelated person. Never output Latin words in Khmer dialogue.
+- MEANING FIRST: Identify who acts, who receives the action, polarity, modality, time and location. Preserve every source fact in every option. Never invent a name, gender, honorific, destination, or event to fill a short cue. Keep universal English Brand/Tech terms in English (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) and Chinese character names in capitalized Spaced Hanyu Pinyin matching SERIES GLOSSARY (e.g. Lin Feng, Zhang Jingjing); translate titles/kinship into Khmer (e.g. លោកប្រធាន Lin, បងប្រុស Lin Feng). Never output general English sentences, Chinese Hanzi, Thai/Lao script, or Romanized Khmer.
 - Examples: 阿姨对我挺好的 -> អ្នកមីងល្អចំពោះខ្ញុំណាស់។; 我上辈子肯定欠她的 -> ជាតិមុនខ្ញុំច្បាស់ជាជំពាក់នាងហើយ។; 那就好有事别拿我撒气 -> អ៊ីចឹងល្អហើយ មានរឿងអីកុំមកបញ្ចេញកំហឹងដាក់ខ្ញុំ។; 在楼下等你 -> កំពុងចាំអ្នកនៅជាន់ក្រោម។ Preserve the name if one precedes this phrase.
 - Treat existing Khmer as a draft, never the source of truth; correct mistranslations even when the previous draft is already short. Do an internal meaning check and a natural-speech read-through before returning the final line. Do not output that analysis.
   * 才领证一天就来离 -> ទើបចុះសំបុត្ររៀបការបានមួយថ្ងៃ មកលែងលះហើយ? (when spoken as a surprised question; preserve both the registration and the one-day interval).
@@ -557,8 +741,23 @@ function isSuspiciouslyShortKhmerTranslation(source = '', khmer = '') {
   const cn = String(source || '');
   if (isExpressiveVocalizationSource(cn)) return false;
   const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
-  const khmerLetterCount = (String(khmer || '').match(KHMER_LETTER_GLOBAL_REGEX) || []).length;
-  return hanziCount >= 12 && khmerLetterCount <= 5;
+  const kmStr = String(khmer || '');
+  const khmerLetterCount = (kmStr.match(KHMER_LETTER_GLOBAL_REGEX) || []).length;
+  // Count valid English Brand/Tech & Pinyin name tokens toward speakable content so lines like
+  // "បន្ថែម WeChat Lin Feng" are not falsely flagged as suspiciously short.
+  const latinMatches = kmStr.match(LATIN_WORD_REGEX) || [];
+  const disallowedSet = new Set(findDisallowedLatinWords(kmStr, cn));
+  let allowedLatinBonus = 0;
+  for (const w of latinMatches) {
+    const letters = stripPinyinDiacritics(w).replace(/[^A-Za-z]/g, '');
+    if (letters.length >= 2 && !disallowedSet.has(w)) {
+      allowedLatinBonus += 3;
+    }
+  }
+  const effectiveSpeakableCount = khmerLetterCount + allowedLatinBonus;
+  if (hanziCount >= 12 && effectiveSpeakableCount <= 8) return true;
+  if (hanziCount >= 8 && effectiveSpeakableCount <= 6) return true;
+  return false;
 }
 
 module.exports = {
@@ -569,6 +768,11 @@ module.exports = {
   verifiedDialogueGender,
   validateKhmerAcknowledgment,
   isSuspiciouslyShortKhmerTranslation,
+  ALLOWED_ENGLISH_BRAND_TECH_TERMS,
+  ENGLISH_BRAND_AND_PINYIN_NAME_RULES,
+  isAllowedBrandOrTechTerm,
+  findDisallowedLatinWords,
+  isValidPureAllowedLatinCue,
   KHMER_TRANSLATION_POLICY_VERSION,
   KHMER_SEMANTIC_FIDELITY_RULES,
   EXPLICIT_FILLER_KHMERS,

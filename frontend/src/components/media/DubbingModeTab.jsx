@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
-  Sparkles, BookOpen, Loader2, AlertCircle, ArrowRight, CheckCircle2, Mic, Volume2, Film, RefreshCw, ChevronDown, Settings2, FileText, Check, Terminal, Zap, Layers, MessageSquare, Crown, Briefcase, UserCheck, Building2, Smile, X
+  Sparkles, BookOpen, Loader2, AlertCircle, ArrowRight, CheckCircle2, Mic, Volume2, Film, RefreshCw, ChevronDown, Settings2, FileText, Check, Terminal, Zap, Layers, MessageSquare, Crown, Briefcase, UserCheck, Building2, Smile, X, Upload
 } from 'lucide-react';
-import { importSubtitlesApi, retranslateAllSegmentsApi } from '../../services/api';
+import { importSubtitlesApi } from '../../services/api';
 import { shouldSkipNonSpeechTts } from '../../utils/translationQuality';
 import { DubbingStepButton } from '../../features/dubbing-runner';
+import ChatGptSrtBridgeModal from './ChatGptSrtBridgeModal';
 import {
   GENRE_OPTIONS,
   SMART_PROMPT_CHIPS,
@@ -52,6 +53,7 @@ export default function DubbingModeTab({
   activeSeries = null,
   activeEpisode = null,
   onUpdateScript = null,
+  onRefreshSeries = null,
   apiKey = null,
 }) {
   const [generationMode, setGenerationMode] = useState(
@@ -64,6 +66,8 @@ export default function DubbingModeTab({
   const [subtitleImportMode, setSubtitleImportMode] = useState('auto');
   const [importErrors, setImportErrors] = useState([]);
   const [importSuccess, setImportSuccess] = useState(null);
+  const [pendingImportFile, setPendingImportFile] = useState(null);
+  const [showChatGptBridge, setShowChatGptBridge] = useState(false);
   const fileInputRef = useRef(null);
 
   const [narratorGender, setNarratorGender] = useState('male');
@@ -103,88 +107,6 @@ export default function DubbingModeTab({
   const [isCleanBgReady, setIsCleanBgReady] = useState(false);
   const [separationError, setSeparationError] = useState(null);
 
-  // 1-Click Auto Compact "📝 ខ្លីចំអត្ថន័យ" state
-  const [isAutoCompacting, setIsAutoCompacting] = useState(false);
-  const [compactProgress, setCompactProgress] = useState({ current: 0, total: 0 });
-  const [compactBanner, setCompactBanner] = useState(null);
-  const [showCompactConfirm, setShowCompactConfirm] = useState(false);
-
-  const handleAutoCompactAll = () => {
-    const segments = scriptData?.segments || [];
-    if (isAutoCompacting || segments.length === 0) return;
-    setShowCompactConfirm(true);
-  };
-
-  const executeAutoCompact = async () => {
-    const segments = scriptData?.segments || [];
-    if (isAutoCompacting || segments.length === 0) return;
-    const translatable = segments.filter((s) => !s.userAdded && Boolean(String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim()));
-    const count = translatable.length;
-    if (!count) return;
-
-    setIsAutoCompacting(true);
-    setCompactProgress({ current: 0, total: count });
-    setCompactBanner(null);
-
-    const BATCH_CHUNK = 45;
-    let currentSegments = [...segments];
-    let failedCount = 0;
-    let validatedCount = 0;
-    let fixedCount = 0;
-
-    try {
-      for (let i = 0; i < count; i += BATCH_CHUNK) {
-        const slice = translatable.slice(i, i + BATCH_CHUNK);
-        try {
-          const resolvedSeriesId = seriesId || activeSeries?.id || activeEpisode?.seriesId || episodeId;
-          const res = await retranslateAllSegmentsApi({
-            segments: slice,
-            seriesId: resolvedSeriesId,
-            episodeId,
-            options: { style: 'compact', smartReview: true },
-            apiKey: apiKey || undefined,
-          });
-          if (!res?.success || !Array.isArray(res.segments) || res.segments.length !== slice.length || res.segments.some((s, idx) => String(s.id) !== String(slice[idx].id) || s.compactReviewVersion !== 'v10_context_fidelity' || s.translationStyle !== 'compact' || !String(s.khmerTranslatedText || s.khmerText || s.khmer || '').trim())) {
-            throw new Error('Compact response did not validate all requested cues');
-          }
-          {
-            const resultMap = new Map();
-            res.segments.forEach((s) => resultMap.set(String(s.id || s.index), s));
-            currentSegments = currentSegments.map((orig) => {
-              const match = resultMap.get(String(orig.id || orig.index));
-              return match ? { ...orig, ...match } : orig;
-            });
-            if (typeof onUpdateScript === 'function') {
-              onUpdateScript({
-                ...scriptData,
-                segments: currentSegments,
-              });
-            }
-          }
-          fixedCount += res.segments.filter((s, idx) => String(s.khmerTranslatedText || s.khmerText || s.khmer || '') !== String(slice[idx].khmerTranslatedText || slice[idx].khmerText || slice[idx].khmer || '')).length;
-          validatedCount += slice.length;
-        } catch (sliceErr) {
-          console.warn(`[DubbingModeTab AutoCompact] Batch ${i}-${i + BATCH_CHUNK} failed:`, sliceErr);
-          failedCount++;
-        }
-        setCompactProgress({ current: validatedCount, total: count });
-      }
-
-      setCompactBanner({
-        type: failedCount === 0 ? 'success' : 'partial',
-        text: failedCount === 0
-          ? `✅ បានពិនិត្យ ${count}/${count} ឃ្លា · រក្សា ${count - fixedCount} · កែ ${fixedCount} ឃ្លា`
-          : `⚠️ បានផ្ទៀងផ្ទាត់ ${validatedCount}/${count} ឃ្លា (បរាជ័យ ${failedCount} batch) — សូមចុចបម្លែងម្ដងទៀត`,
-      });
-    } catch (err) {
-      setCompactBanner({
-        type: 'error',
-        text: err.message || 'ការបម្លែង script បរាជ័យ',
-      });
-    } finally {
-      setIsAutoCompacting(false);
-    }
-  };
   const hasExistingScript = Boolean(scriptData?.segments && scriptData.segments.length > 0);
   const hasExistingAudio = Boolean(scriptData?.segments?.some(s => !shouldSkipNonSpeechTts(s) && (s.audioUrl || s.audioPath || s.audioFile)));
   const validTextSegments = (scriptData?.segments || []).filter((s) =>
@@ -208,30 +130,47 @@ export default function DubbingModeTab({
     }
   }, [activeEpisode?.generationMode, activeEpisode?.scriptData?.generationMode, scriptData?.generationMode]);
 
-  const handleImportSubtitleFile = async (file) => {
+  const handleSelectSubtitleFile = (file) => {
     if (!file) return;
+    if (hasExistingScript) {
+      setPendingImportFile(file);
+      return;
+    }
+    handleImportSubtitleFile(file, subtitleImportMode);
+  };
+
+  const handleImportSubtitleFile = async (file, modeOverride = null) => {
+    if (!file) return;
+    const effectiveMode = modeOverride || subtitleImportMode;
     setImportErrors([]);
     setImportSuccess(null);
     setIsImportingSubtitles(true);
 
     try {
       const reader = new FileReader();
+      reader.onerror = () => {
+        setImportErrors(['Failed to read subtitle file']);
+        setIsImportingSubtitles(false);
+      };
       reader.onload = async (e) => {
         try {
           const content = e.target.result;
           const ext = file.name.split('.').pop().toLowerCase();
           const fileType = ext === 'json' ? 'json' : 'srt';
+          const resolvedSeriesId = seriesId || activeSeries?.id || activeEpisode?.seriesId || 'drama_project';
+          const resolvedEpisodeId = episodeId || activeEpisode?.id || 'ep_1';
 
           const res = await importSubtitlesApi({
             fileContent: content,
             fileType,
-            seriesId: seriesId || 'drama_project',
-            episodeId: episodeId || 'ep_1',
+            seriesId: resolvedSeriesId,
+            episodeId: resolvedEpisodeId,
             defaultGender: narratorGender,
+            apiKey: apiKey || undefined,
             force: true,
             confirmed: true,
-            importMode: subtitleImportMode,
-            skipTranslation: subtitleImportMode === 'import_only',
+            importMode: effectiveMode,
+            skipTranslation: effectiveMode === 'import_only',
           });
 
           if (res.success && res.segments) {
@@ -240,11 +179,23 @@ export default function DubbingModeTab({
               : `Import ជោគជ័យ ${res.count || res.segments.length} ឃ្លា!`;
             setImportSuccess(successMsg);
             setGenerationMode('fast_ocr');
-            if (onUpdateScript) {
+            setShowRegenerateForm(false);
+
+            let syncedFromServer = false;
+            if (res.persisted && typeof onRefreshSeries === 'function') {
+              try {
+                await onRefreshSeries();
+                syncedFromServer = true;
+              } catch (_) {}
+            }
+            if (!syncedFromServer && onUpdateScript) {
               onUpdateScript({
                 ...(scriptData || {}),
                 mode: 'fast_ocr',
                 generationMode: 'fast_ocr',
+                source: res.isKhmerDirect ? 'imported_khmer_subtitles' : 'imported_subtitles',
+                subtitleLanguage: res.isKhmerDirect ? 'khmer' : 'auto',
+                importMode: effectiveMode,
                 segments: res.segments,
               });
             }
@@ -272,6 +223,9 @@ export default function DubbingModeTab({
     const curEpId = activeEpisode?.id || episodeId;
     if (prevEpRef.current !== curEpId) {
       prevEpRef.current = curEpId;
+      setImportSuccess(null);
+      setImportErrors([]);
+      setPendingImportFile(null);
       const nextGenre = normalizeGenre(
         scriptData?.genre ||
         scriptData?.detectedGenre ||
@@ -557,6 +511,19 @@ export default function DubbingModeTab({
 
   return (
     <div className="media-tab-content">
+      {/* Shared hidden .srt / .json file input accessible in both Script Ready (State A) and Form (State B) */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".srt,.json"
+        data-testid="input-dubbing-srt-file"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) handleSelectSubtitleFile(file);
+          e.target.value = '';
+        }}
+      />
       {!selectedVideo ? (
         <div 
           className="motion-lift"
@@ -673,7 +640,22 @@ export default function DubbingModeTab({
 
             {/* Badges */}
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
-              {generationMode === 'fast_ocr' ? (
+              {scriptData?.translationSource === 'chatgpt_srt_bridge' || scriptData?.source === 'chatgpt_srt_bridge' ? (
+                <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(16, 185, 129, 0.14)', color: '#34d399', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(52, 211, 153, 0.32)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <Sparkles size={11} />
+                  <span>ChatGPT SRT</span>
+                </span>
+              ) : scriptData?.source === 'imported_khmer_subtitles' || scriptData?.source === 'imported_subtitles' ? (
+                <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(16, 185, 129, 0.12)', color: '#34d399', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(52, 211, 153, 0.3)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <Upload size={11} />
+                  <span>SRT Import</span>
+                </span>
+              ) : generationMode === 'ocr_only' || scriptData?.ocrOnly || scriptData?.source === 'ocr_only_srt' ? (
+                <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(16, 185, 129, 0.14)', color: '#34d399', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(52, 211, 153, 0.32)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <FileText size={11} />
+                  <span>SRT ចិន (10-Step)</span>
+                </span>
+              ) : generationMode === 'fast_ocr' ? (
                 <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(234, 179, 8, 0.12)', color: '#eab308', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(234, 179, 8, 0.28)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   <Zap size={11} />
                   <span>Fast OCR</span>
@@ -721,20 +703,20 @@ export default function DubbingModeTab({
               <ArrowRight size={14} color="var(--text-dim)" style={{ flexShrink: 0 }} />
             </button>
 
-            {/* 1-Click Auto Compact Action (Flat Darkroom Console — Zero Purple Slop) */}
+            {/* 1-Click Import .SRT Subtitle Button */}
             <button
               type="button"
-              data-testid="btn-dubbing-auto-compact"
-              onClick={handleAutoCompactAll}
-              disabled={isAutoCompacting || !scriptData?.segments?.length}
+              data-testid="btn-dubbing-import-srt"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={isImportingSubtitles}
               style={{
                 width: '100%',
                 minHeight: 34,
                 marginTop: 6,
                 padding: '7px 12px',
                 borderRadius: 6,
-                border: '1px solid var(--border-subtle)',
-                background: 'var(--bg-elevated-panel)',
+                border: '1px solid rgba(52, 211, 153, 0.32)',
+                background: 'rgba(16, 185, 129, 0.08)',
                 color: 'var(--text-primary)',
                 fontSize: '11.5px',
                 fontWeight: 600,
@@ -742,38 +724,85 @@ export default function DubbingModeTab({
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 gap: 8,
-                cursor: isAutoCompacting ? 'not-allowed' : 'pointer',
+                cursor: isImportingSubtitles ? 'not-allowed' : 'pointer',
               }}
-              title="បំព្រួញគ្រប់ឃ្លាទាំងអស់ឱ្យខ្លីចំអត្ថន័យ និងត្រូវចង្វាក់មាត់"
+              title="បញ្ចូល File Subtitle (.srt ឬ .json) — ស្វ័យប្រវត្តិស្គាល់ភាសាខ្មែរ (0 API) ឬ បកប្រែចិន ➜ ខ្មែរ"
             >
               <span style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                {isAutoCompacting ? (
-                  <Loader2 size={13} className="animate-spin" color="var(--primary-accent)" style={{ flexShrink: 0 }} />
+                {isImportingSubtitles ? (
+                  <Loader2 size={13} className="animate-spin" color="#34d399" style={{ flexShrink: 0 }} />
                 ) : (
-                  <Sparkles size={13} color="var(--primary-accent)" style={{ flexShrink: 0 }} />
+                  <Upload size={13} color="#34d399" style={{ flexShrink: 0 }} />
                 )}
                 <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {isAutoCompacting
-                    ? `កំពុងបំព្រួញឃ្លា (${compactProgress.current}/${compactProgress.total})...`
-                    : `បំព្រួញឃ្លាទាំងអស់ឱ្យខ្លីស្អាត (1..${scriptData.segments.length})`}
+                  {isImportingSubtitles
+                    ? 'កំពុងបញ្ចូល File SRT...'
+                    : 'បញ្ចូល File SRT (Import .srt)'}
                 </span>
               </span>
               <span style={{
                 fontSize: '10px',
                 fontFamily: 'var(--font-mono)',
-                background: 'rgba(56, 189, 248, 0.14)',
-                color: 'var(--primary-accent)',
+                background: 'rgba(16, 185, 129, 0.16)',
+                color: '#34d399',
+                border: '1px solid rgba(52, 211, 153, 0.3)',
                 padding: '2px 6px',
                 borderRadius: 4,
                 fontWeight: 700,
                 flexShrink: 0,
               }}>
-                Compact
+                .SRT
               </span>
             </button>
 
-            {compactBanner && (
+            {/* ChatGPT 1-Click SRT Bridge Button (Free ChatGPT Web · 0 Gemini API) */}
+            <button
+              type="button"
+              data-testid="btn-open-chatgpt-bridge"
+              onClick={() => setShowChatGptBridge(true)}
+              style={{
+                width: '100%',
+                minHeight: 34,
+                marginTop: 6,
+                padding: '7px 12px',
+                borderRadius: 6,
+                border: '1px solid rgba(56, 189, 248, 0.32)',
+                background: 'rgba(56, 189, 248, 0.08)',
+                color: 'var(--text-primary)',
+                fontSize: '11.5px',
+                fontWeight: 600,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                cursor: 'pointer',
+              }}
+              title="កាត់ SRT ជាដុំ ៨០–១០០ ឃ្លា ភ្ជាប់ Master Prompt ដើម្បី Copy ប្រែតាម ChatGPT Web (ហ្វ្រី & 0 Gemini API)"
+            >
+              <span style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                <Sparkles size={13} color="#38bdf8" style={{ flexShrink: 0 }} />
+                <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  ChatGPT 1-Click SRT Bridge
+                </span>
+              </span>
+              <span style={{
+                fontSize: '10px',
+                fontFamily: 'var(--font-mono)',
+                background: 'rgba(56, 189, 248, 0.15)',
+                color: '#38bdf8',
+                border: '1px solid rgba(56, 189, 248, 0.3)',
+                padding: '2px 6px',
+                borderRadius: 4,
+                fontWeight: 700,
+                flexShrink: 0,
+              }}>
+                0 API
+              </span>
+            </button>
+
+            {importSuccess && (
               <div
+                data-testid="dubbing-srt-import-success"
                 style={{
                   marginTop: 6,
                   padding: '6px 9px',
@@ -784,31 +813,50 @@ export default function DubbingModeTab({
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   gap: 6,
-                  background: compactBanner.type === 'success'
-                    ? 'rgba(16, 185, 129, 0.14)'
-                    : compactBanner.type === 'partial'
-                    ? 'rgba(245, 158, 11, 0.14)'
-                    : 'rgba(239, 68, 68, 0.14)',
-                  border: compactBanner.type === 'success'
-                    ? '1px solid rgba(16, 185, 129, 0.35)'
-                    : compactBanner.type === 'partial'
-                    ? '1px solid rgba(245, 158, 11, 0.35)'
-                    : '1px solid rgba(239, 68, 68, 0.35)',
-                  color: compactBanner.type === 'success'
-                    ? '#6EE7B7'
-                    : compactBanner.type === 'partial'
-                    ? '#FDE68A'
-                    : '#FCA5A5',
+                  background: 'rgba(16, 185, 129, 0.14)',
+                  border: '1px solid rgba(16, 185, 129, 0.35)',
+                  color: '#6EE7B7',
                 }}
               >
-                <span>{compactBanner.text}</span>
+                <span>✓ {importSuccess}</span>
                 <button
                   type="button"
-                  onClick={() => setCompactBanner(null)}
+                  onClick={() => setImportSuccess(null)}
                   style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 1 }}
                 >
                   <X size={12} />
                 </button>
+              </div>
+            )}
+
+            {importErrors.length > 0 && (
+              <div
+                data-testid="dubbing-srt-import-errors"
+                style={{
+                  marginTop: 6,
+                  padding: '6px 9px',
+                  borderRadius: 6,
+                  fontSize: '10.5px',
+                  background: 'rgba(239, 68, 68, 0.12)',
+                  border: '1px solid rgba(239, 68, 68, 0.32)',
+                  color: '#FCA5A5',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 3 }}>
+                  <span style={{ fontWeight: 700 }}>⚠️ បញ្ហា / ការព្រមានពេល Import SRT:</span>
+                  <button
+                    type="button"
+                    onClick={() => setImportErrors([])}
+                    style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 1 }}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+                <ul style={{ margin: 0, paddingLeft: 16 }}>
+                  {importErrors.map((err, i) => (
+                    <li key={i}>{err}</li>
+                  ))}
+                </ul>
               </div>
             )}
           </div>
@@ -1163,6 +1211,48 @@ export default function DubbingModeTab({
                   OCR + Visual Speaker Gender + Direct Translate
                 </div>
               </button>
+
+              <button
+                type="button"
+                data-testid="ocr-only-toggle"
+                onClick={() => setGenerationMode('ocr_only')}
+                style={{
+                  gridColumn: '1 / -1',
+                  padding: '7px 10px',
+                  borderRadius: 6,
+                  border: generationMode === 'ocr_only' ? '1.5px solid #10b981' : '1px solid rgba(255, 255, 255, 0.08)',
+                  background: generationMode === 'ocr_only' ? 'rgba(16, 185, 129, 0.16)' : 'rgba(15, 23, 42, 0.6)',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  transition: 'all 0.15s ease',
+                  textAlign: 'left',
+                }}
+                title="រត់ 10-Step ចាប់ Subtitle ចិន + សំឡេង SenseVoice ASR + Reconcile + តួអង្គ/ភេទ រួច Save ជា .SRT (រំលង Gemini បកប្រែខ្មែរ — រួចរាល់សម្រាប់ ChatGPT)"
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '11.5px', fontWeight: 700, color: generationMode === 'ocr_only' ? '#34d399' : '#e2e8f0' }}>
+                    <FileText size={13} />
+                    <span>Subtitle ចិន (.SRT)</span>
+                  </span>
+                  <span
+                    style={{
+                      padding: '1.5px 6px',
+                      borderRadius: 3,
+                      fontSize: '9px',
+                      fontWeight: 700,
+                      background: generationMode === 'ocr_only' ? 'rgba(16, 185, 129, 0.22)' : 'rgba(255, 255, 255, 0.06)',
+                      color: generationMode === 'ocr_only' ? '#6ee7b7' : '#94a3b8',
+                      border: generationMode === 'ocr_only' ? '1px solid rgba(52, 211, 153, 0.35)' : '1px solid rgba(255, 255, 255, 0.08)',
+                    }}
+                  >
+                    10-Step OCR+ASR · ChatGPT (Skip Translate)
+                  </span>
+                </div>
+                {generationMode === 'ocr_only' && <Check size={13} color="#34d399" />}
+              </button>
             </div>
 
             {/* Import .srt / .json Button with Mode Selector */}
@@ -1190,19 +1280,9 @@ export default function DubbingModeTab({
                 </select>
               </div>
               <div>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".srt,.json"
-                  style={{ display: 'none' }}
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) handleImportSubtitleFile(file);
-                    e.target.value = '';
-                  }}
-                />
                 <button
                   type="button"
+                  data-testid="btn-dubbing-import-srt-form"
                   disabled={isImportingSubtitles}
                   onClick={() => fileInputRef.current?.click()}
                   style={{
@@ -1219,10 +1299,43 @@ export default function DubbingModeTab({
                     gap: 5,
                   }}
                 >
-                  {isImportingSubtitles ? <Loader2 size={11} className="spin" /> : <FileText size={11} />}
+                  {isImportingSubtitles ? <Loader2 size={11} className="animate-spin" /> : <Upload size={11} />}
                   <span>{subtitleImportMode === 'khmer_direct' ? 'Import Khmer .srt (0 API)' : 'Import .srt / .json'}</span>
                 </button>
               </div>
+            </div>
+
+            {/* ChatGPT 1-Click SRT Bridge Quick Launch (State B / Empty Episode) */}
+            <div style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                data-testid="btn-open-chatgpt-bridge-form"
+                onClick={() => setShowChatGptBridge(true)}
+                style={{
+                  width: '100%',
+                  padding: '6px 10px',
+                  borderRadius: 6,
+                  fontSize: '11px',
+                  fontWeight: 600,
+                  background: 'rgba(56, 189, 248, 0.1)',
+                  color: '#7DD3FC',
+                  border: '1px solid rgba(56, 189, 248, 0.32)',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 6,
+                }}
+                title="ផ្ទុក File .SRT កាត់ជាដុំ ៨០–១០០ ឃ្លា ភ្ជាប់ Master Prompt ប្រែតាម ChatGPT Web ដោយ 0 Gemini API"
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Sparkles size={12} color="#38bdf8" />
+                  <span>ChatGPT 1-Click SRT Bridge (ប្រែតាម ChatGPT Web)</span>
+                </span>
+                <span style={{ fontSize: '9.5px', fontFamily: 'var(--font-mono)', background: 'rgba(16, 185, 129, 0.16)', color: '#34d399', padding: '1px 6px', borderRadius: 4, fontWeight: 700 }}>
+                  0 API
+                </span>
+              </button>
             </div>
 
             {/* Import Feedback */}
@@ -1862,9 +1975,11 @@ export default function DubbingModeTab({
               <>
                 <Sparkles size={14} />
                 <span>
-                  {dubbingMode === 'dialogue'
-                    ? 'បកប្រែ Script សន្ទនា (Generate)'
-                    : 'បង្កើត Script សម្រាយរឿង (Generate)'}
+                  {generationMode === 'ocr_only'
+                    ? 'ចាប់ Subtitle ចិន 10-Step (.SRT · Skip Translate)'
+                    : (dubbingMode === 'dialogue'
+                      ? 'បកប្រែ Script សន្ទនា (Generate)'
+                      : 'បង្កើត Script សម្រាយរឿង (Generate)')}
                 </span>
               </>
             )}
@@ -2046,132 +2161,6 @@ export default function DubbingModeTab({
         </div>
       )}
 
-      {/* ── Custom Studio Auto-Compact Confirmation Modal ── */}
-      {showCompactConfirm && (
-        <div
-          data-testid="modal-dubbing-compact-confirm"
-          style={{
-            position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            background: 'rgba(0, 0, 0, 0.78)',
-            backdropFilter: 'blur(8px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 99999,
-            padding: 16,
-          }}
-          onClick={() => !isAutoCompacting && setShowCompactConfirm(false)}
-        >
-          <div
-            style={{
-              background: 'linear-gradient(180deg, #181428 0%, #0f121d 100%)',
-              border: '1px solid rgba(168, 85, 247, 0.45)',
-              borderRadius: 12,
-              padding: '22px 24px',
-              maxWidth: 460,
-              width: '100%',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 14,
-              boxShadow: '0 24px 50px rgba(0, 0, 0, 0.8), 0 0 25px rgba(168, 85, 247, 0.2)',
-              color: '#f1f5f9',
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Modal Header */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', paddingBottom: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.92rem', fontWeight: 800, color: '#f3e8ff' }}>
-                <Sparkles size={18} color="#c084fc" />
-                <span>បម្លែងគ្រប់ Script ជា «ខ្លីចំអត្ថន័យ» (Auto Compact)</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowCompactConfirm(false)}
-                style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 2 }}
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            {/* Modal Body */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: '0.80rem', color: '#cbd5e1', lineHeight: 1.55 }}>
-              <div style={{ background: 'rgba(168, 85, 247, 0.1)', border: '1px solid rgba(168, 85, 247, 0.25)', borderRadius: 8, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ fontWeight: 700, color: '#e9d5ff', fontSize: '0.84rem' }}>
-                  តើអ្នកចង់បម្លែងគ្រប់ Script ទាំង {scriptData?.segments?.length || 0} ឃ្លា?
-                </div>
-                <div style={{ color: '#d8b4fe', fontSize: '0.76rem' }}>
-                  AI នឹងបកប្រែឡើងវិញជាភាសា Subtitle ខ្លី ចំខ្លឹមសារ ១០០% (បែបកុនចិន/ហុងកុង ទំនើប)
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingLeft: 4 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />
-                  <span><strong>ខ្លី ចំអត្ថន័យ ១០០%៖</strong> កាត់បន្ថយពាក្យសម្ដីវែងអូសបន្លាយឥតប្រយោជន៍</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />
-                  <span><strong>Lip-sync ត្រូវមាត់៖</strong> ជួយឱ្យសំឡេង AI និយាយរលូន មិនហៀរជាន់ឃ្លាបន្ទាប់</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />
-                  <span><strong>Auto-Save៖</strong> រក្សាទុកទិន្នន័យដោយស្វ័យប្រវត្តក្នុង project</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Modal Actions */}
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 4, paddingTop: 10, borderTop: '1px solid rgba(255, 255, 255, 0.08)' }}>
-              <button
-                type="button"
-                onClick={() => setShowCompactConfirm(false)}
-                style={{
-                  padding: '8px 16px',
-                  borderRadius: 6,
-                  border: '1px solid rgba(255, 255, 255, 0.12)',
-                  background: 'transparent',
-                  color: '#94a3b8',
-                  fontSize: '0.78rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
-              >
-                បោះបង់ (Cancel)
-              </button>
-              <button
-                type="button"
-                data-testid="btn-confirm-compact-now-dubbing"
-                onClick={() => {
-                  setShowCompactConfirm(false);
-                  executeAutoCompact();
-                }}
-                style={{
-                  padding: '8px 18px',
-                  borderRadius: 6,
-                  border: '1px solid rgba(168, 85, 247, 0.7)',
-                  background: 'linear-gradient(135deg, #9333ea 0%, #7c3aed 100%)',
-                  color: '#ffffff',
-                  fontSize: '0.78rem',
-                  fontWeight: 700,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  boxShadow: '0 2px 10px rgba(147, 51, 234, 0.4)',
-                }}
-              >
-                <Sparkles size={14} />
-                <span>បម្លែងទាំងអស់ឥឡូវនេះ (Start Auto Compact)</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Re-TTS Confirmation Modal (Prevents accidental 500-segment overwrite) */}
       {showConfirmReTts && (
         <div
@@ -2279,131 +2268,186 @@ export default function DubbingModeTab({
         </div>
       )}
 
-      {/* ── Custom Studio Auto-Compact Confirmation Modal ── */}
-      {showCompactConfirm && (
+      {/* Import SRT Overwrite Confirmation Modal */}
+      {pendingImportFile && (
         <div
-          data-testid="modal-dubbing-compact-confirm"
+          data-testid="modal-dubbing-import-srt-confirm"
           style={{
             position: 'fixed',
             top: 0,
             left: 0,
             right: 0,
             bottom: 0,
-            background: 'rgba(0, 0, 0, 0.78)',
-            backdropFilter: 'blur(8px)',
+            background: 'rgba(0, 0, 0, 0.75)',
+            backdropFilter: 'blur(4px)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            zIndex: 99999,
+            zIndex: 9999,
             padding: 16,
           }}
-          onClick={() => !isAutoCompacting && setShowCompactConfirm(false)}
+          onClick={() => !isImportingSubtitles && setPendingImportFile(null)}
         >
           <div
             style={{
-              background: 'linear-gradient(180deg, #181428 0%, #0f121d 100%)',
-              border: '1px solid rgba(168, 85, 247, 0.45)',
-              borderRadius: 12,
-              padding: '22px 24px',
-              maxWidth: 460,
+              background: 'var(--bg-secondary-panel, #12141d)',
+              border: '1px solid rgba(52, 211, 153, 0.35)',
+              borderRadius: 10,
+              padding: '18px 20px',
+              maxWidth: 440,
               width: '100%',
               display: 'flex',
               flexDirection: 'column',
-              gap: 14,
-              boxShadow: '0 24px 50px rgba(0, 0, 0, 0.8), 0 0 25px rgba(168, 85, 247, 0.2)',
-              color: '#f1f5f9',
+              gap: 12,
+              boxShadow: '0 20px 40px rgba(0,0,0,0.65)',
+              color: 'var(--text-primary, #f8fafc)',
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Modal Header */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid rgba(255, 255, 255, 0.08)', paddingBottom: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.92rem', fontWeight: 800, color: '#f3e8ff' }}>
-                <Sparkles size={18} color="#c084fc" />
-                <span>បម្លែងគ្រប់ Script ជា «ខ្លីចំអត្ថន័យ» (Auto Compact)</span>
-              </div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: '14px', fontWeight: 700, color: 'var(--text-primary, #f8fafc)' }}>
+                <Upload size={16} color="#34d399" />
+                <span>បញ្ចូល File SRT (Import Subtitle)</span>
+              </h3>
               <button
                 type="button"
-                onClick={() => setShowCompactConfirm(false)}
-                style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 2 }}
+                onClick={() => setPendingImportFile(null)}
+                style={{ background: 'none', border: 'none', color: 'var(--text-dim, #94a3b8)', cursor: 'pointer', padding: 2 }}
               >
-                <X size={16} />
+                <X size={15} />
               </button>
             </div>
 
-            {/* Modal Body */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: '0.80rem', color: '#cbd5e1', lineHeight: 1.55 }}>
-              <div style={{ background: 'rgba(168, 85, 247, 0.1)', border: '1px solid rgba(168, 85, 247, 0.25)', borderRadius: 8, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ fontWeight: 700, color: '#e9d5ff', fontSize: '0.84rem' }}>
-                  តើអ្នកចង់បម្លែងគ្រប់ Script ទាំង {scriptData?.segments?.length || 0} ឃ្លា?
-                </div>
-                <div style={{ color: '#d8b4fe', fontSize: '0.76rem' }}>
-                  AI នឹងបកប្រែឡើងវិញជាភាសា Subtitle ខ្លី ចំខ្លឹមសារ ១០០% (បែបកុនចិន/ហុងកុង ទំនើប)
-                </div>
-              </div>
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingLeft: 4 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />
-                  <span><strong>ខ្លី ចំអត្ថន័យ ១០០%៖</strong> កាត់បន្ថយពាក្យសម្ដីវែងអូសបន្លាយឥតប្រយោជន៍</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />
-                  <span><strong>Lip-sync ត្រូវមាត់៖</strong> ជួយឱ្យសំឡេង AI និយាយរលូន មិនហៀរជាន់ឃ្លាបន្ទាប់</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />
-                  <span><strong>Auto-Save៖</strong> រក្សាទុកទិន្នន័យដោយស្វ័យប្រវត្តក្នុង project</span>
-                </div>
-              </div>
+            <div style={{
+              padding: '8px 10px',
+              borderRadius: 6,
+              background: 'rgba(16, 185, 129, 0.08)',
+              border: '1px solid rgba(52, 211, 153, 0.25)',
+              fontSize: '12px',
+              fontFamily: 'var(--font-mono)',
+              color: '#6EE7B7',
+              wordBreak: 'break-all',
+            }}>
+              📄 {pendingImportFile.name}
             </div>
 
-            {/* Modal Actions */}
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, marginTop: 4, paddingTop: 10, borderTop: '1px solid rgba(255, 255, 255, 0.08)' }}>
+            <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-secondary, #a8b5c8)', lineHeight: 1.55 }}>
+              ភាគនេះមាន Script ចាស់រួចហើយ (<strong>{scriptData?.segments?.length || 0} ឃ្លា</strong>)។ ការបញ្ចូល File SRT ថ្មីនឹង Auto-Backup Script ចាស់ទុកមុនជំនួស។
+            </p>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <label style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-secondary, #a8b5c8)' }}>
+                របៀបបញ្ចូល (Import Mode):
+              </label>
+              <select
+                data-testid="select-dubbing-import-srt-mode"
+                value={subtitleImportMode}
+                onChange={(e) => setSubtitleImportMode(e.target.value)}
+                style={{
+                  height: 34,
+                  padding: '0 10px',
+                  borderRadius: 6,
+                  background: 'var(--bg-elevated-panel, #171a26)',
+                  color: 'var(--text-primary, #f8fafc)',
+                  border: '1px solid var(--border-subtle, rgba(255,255,255,0.12))',
+                  fontSize: '12px',
+                  cursor: 'pointer',
+                }}
+              >
+                <option value="auto">⚡ ស្វ័យប្រវត្តិ (Auto-Detect: ខ្មែរ 0 API / ចិន ➜ ខ្មែរ)</option>
+                <option value="khmer_direct">🇰🇭 Khmer SRT (0 Gemini API · បកប្រែរួច)</option>
+                <option value="chinese_translate">🇨🇳 Chinese SRT (Gemini AI · បកប្រែចិន ➜ ខ្មែរ)</option>
+                <option value="import_only">📁 Import Only (មិនបកប្រែ)</option>
+              </select>
+            </div>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
               <button
                 type="button"
-                onClick={() => setShowCompactConfirm(false)}
+                onClick={() => setPendingImportFile(null)}
                 style={{
-                  padding: '8px 16px',
+                  height: 34,
+                  padding: '0 14px',
                   borderRadius: 6,
-                  border: '1px solid rgba(255, 255, 255, 0.12)',
+                  border: '1px solid var(--border-subtle, rgba(255,255,255,0.12))',
                   background: 'transparent',
-                  color: '#94a3b8',
-                  fontSize: '0.78rem',
-                  fontWeight: 600,
+                  color: 'var(--text-secondary, #a8b5c8)',
                   cursor: 'pointer',
+                  fontSize: '12px',
+                  fontWeight: 600,
                 }}
               >
                 បោះបង់ (Cancel)
               </button>
               <button
                 type="button"
-                data-testid="btn-confirm-compact-now-dubbing"
+                data-testid="btn-confirm-import-srt"
                 onClick={() => {
-                  setShowCompactConfirm(false);
-                  executeAutoCompact();
+                  const fileToImport = pendingImportFile;
+                  setPendingImportFile(null);
+                  handleImportSubtitleFile(fileToImport, subtitleImportMode);
                 }}
                 style={{
-                  padding: '8px 18px',
+                  height: 34,
+                  padding: '0 16px',
                   borderRadius: 6,
-                  border: '1px solid rgba(168, 85, 247, 0.7)',
-                  background: 'linear-gradient(135deg, #9333ea 0%, #7c3aed 100%)',
+                  border: 'none',
+                  background: '#059669',
                   color: '#ffffff',
-                  fontSize: '0.78rem',
-                  fontWeight: 700,
                   cursor: 'pointer',
-                  display: 'flex',
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  display: 'inline-flex',
                   alignItems: 'center',
                   gap: 6,
-                  boxShadow: '0 2px 10px rgba(147, 51, 234, 0.4)',
                 }}
               >
-                <Sparkles size={14} />
-                <span>បម្លែងទាំងអស់ឥឡូវនេះ (Start Auto Compact)</span>
+                <Upload size={13} />
+                <span>បញ្ចូល SRT ឥឡូវនេះ</span>
               </button>
             </div>
           </div>
         </div>
       )}
+
+      {/* ChatGPT 1-Click SRT Bridge Modal */}
+      <ChatGptSrtBridgeModal
+        isOpen={showChatGptBridge}
+        onClose={() => setShowChatGptBridge(false)}
+        seriesId={seriesId}
+        episodeId={episodeId}
+        activeSeries={activeSeries}
+        activeEpisode={activeEpisode}
+        scriptData={scriptData}
+        selectedGenre={selectedGenre}
+        narratorGender={narratorGender}
+        initialCustomDirection={customText}
+        onSaved={async (res, mergedSegments) => {
+          setImportErrors([]);
+          setImportSuccess(
+            res?.message ||
+            `រក្សាទុក Script ពី ChatGPT SRT Bridge ជោគជ័យ (${res?.translatedCount || mergedSegments?.length || 0} ឃ្លា · 0 API)!`
+          );
+          setGenerationMode('fast_ocr');
+          setShowRegenerateForm(false);
+          let syncedFromServer = false;
+          if (res?.persisted && typeof onRefreshSeries === 'function') {
+            try {
+              await onRefreshSeries();
+              syncedFromServer = true;
+            } catch (_) {}
+          }
+          if (!syncedFromServer && onUpdateScript && Array.isArray(res?.segments || mergedSegments)) {
+            onUpdateScript({
+              ...(scriptData || {}),
+              mode: 'fast_ocr',
+              generationMode: scriptData?.generationMode || 'fast_ocr',
+              translationSource: 'chatgpt_srt_bridge',
+              segments: res?.segments || mergedSegments,
+            });
+          }
+        }}
+      />
 
     </div>
   );

@@ -7,8 +7,11 @@ const path = require('path');
 const { generateSingleSegmentAudio } = require('../services/ttsService');
 const { detectSpeechBounds, getMediaDuration } = require('../services/ffmpegService');
 
-test('audioSyncUtils: findLeadingSilenceFromChannels detects Edge TTS silence while preserving aspirated consonant cushion', async () => {
-  const { findLeadingSilenceFromChannels } = await import('../../frontend/src/utils/audioSyncUtils.js');
+test('audioSyncUtils: findLeadingSilenceFromChannels detects Edge TTS silence while preserving 45ms Khmer aspirated consonant cushion', async () => {
+  const {
+    findLeadingSilenceFromChannels,
+    findTrailingSilenceFromChannels,
+  } = await import('../../frontend/src/utils/audioSyncUtils.js');
 
   const sampleRate = 24000;
   // Case 1: 210ms digital silence followed by speech burst
@@ -18,12 +21,19 @@ test('audioSyncUtils: findLeadingSilenceFromChannels detects Edge TTS silence wh
   for (let i = 0; i < onsetSample1; i++) buf1[i] = 0.0003; // faint padding noise below threshold
   for (let i = onsetSample1; i < len1; i++) buf1[i] = 0.35;
   const skip1 = findLeadingSilenceFromChannels([buf1], sampleRate);
-  assert.equal(skip1, 0.185, 'Expected 0.210s - 0.025s cushion = 0.185s skip');
+  assert.equal(skip1, 0.165, 'Expected 0.210s - 0.045s Khmer acoustic safety cushion = 0.165s skip');
+
+  // Case 1b: Trailing silence also preserves 45ms (>=35ms) acoustic safety cushion
+  const bufTail = new Float32Array(len1);
+  const speechEndSample = Math.round(0.750 * sampleRate);
+  for (let i = 0; i < speechEndSample; i++) bufTail[i] = 0.30;
+  const trailingTrim = findTrailingSilenceFromChannels([bufTail], sampleRate);
+  assert.ok(trailingTrim >= 0.200 && trailingTrim <= 0.210, `Expected trailing dead-silence trim ~0.205s (0.250s - 0.045s cushion), got ${trailingTrim}s`);
 
   // Case 2: Already trimmed clip (40ms silence) -> returns 0
   const buf2 = new Float32Array(sampleRate);
   for (let i = Math.round(0.040 * sampleRate); i < buf2.length; i++) buf2[i] = 0.25;
-  assert.equal(findLeadingSilenceFromChannels([buf2], sampleRate), 0, 'Clips with <=55ms silence must not be skipped');
+  assert.equal(findLeadingSilenceFromChannels([buf2], sampleRate), 0, 'Clips with <=75ms silence must not be skipped');
 
   // Case 3: Excessive 500ms silence -> clamped to 0.35s safety cap
   const buf3 = new Float32Array(sampleRate);

@@ -283,7 +283,7 @@ router.get("/tts/progress", async (req, res) => {
           episodeId: cleanEpisode,
         });
       }
-      const rawCurrent = activeJob ? activeJob.completed : 0;
+      const rawCurrent = activeJob ? activeJob.completed : (Number(batchStage?.completed) || 0);
       const current = effTotal > 0 ? Math.min(effTotal, rawCurrent) : rawCurrent;
       const percent = effTotal > 0 ? Math.min(99, Math.round((current / effTotal) * 100)) : 0;
       return res.json({
@@ -381,7 +381,7 @@ router.post("/generate-audio", async (req, res) => {
       rate: rawBodyRate,
       userCustomSpeed: rawBodyUserCustomSpeed,
       autoStretch = true,
-      maxSpeed = 1.50,
+      maxSpeed = 1.18,
       speakerMap = {},
       projectName,
       videoId,
@@ -617,38 +617,44 @@ router.post("/generate-audio", async (req, res) => {
       let prePersistPromise = Promise.resolve();
       if (isEpisode && cleanSeries && cleanEpisode && isManual && !hasCachedTargetVoice) {
         const metaPathPre = path.join(uploadsDir, "projects", cleanSeries, "series.json");
-        prePersistPromise = withSeriesMetadataLock(cleanSeries, () => {
-          if (!fs.existsSync(metaPathPre)) return;
-          updateSeriesMetadata(cleanSeries, (seriesMeta) => {
-            const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
-            if (!targetEp || !targetEp.scriptData || !Array.isArray(targetEp.scriptData.segments)) {
-              return false;
-            }
-            const segIdx = targetEp.scriptData.segments.findIndex((s) => String(s.id) === String(segment.id));
-            if (segIdx !== -1) {
-              targetEp.scriptData.segments[segIdx] = {
-                ...targetEp.scriptData.segments[segIdx],
-                ...resolvedVoiceMeta,
-                audioOutdated: true,
-              };
-            }
-            if (req.body.speakerUpdate && req.body.speakerUpdate.key && req.body.speakerUpdate.entry) {
-              const spkKey = String(req.body.speakerUpdate.key);
-              targetEp.speakerRegistry = {
-                ...(targetEp.speakerRegistry || {}),
-                [spkKey]: {
-                  ...((targetEp.speakerRegistry && targetEp.speakerRegistry[spkKey]) || {}),
-                  ...req.body.speakerUpdate.entry,
-                },
-              };
-            }
-            targetEp.scriptData.updatedAt = Date.now();
-            return true;
-          }, { skipHydration: true, useStatCache: true, skipSanitize: true });
-        }).catch(() => {});
+        prePersistPromise = new Promise((resolve) => setImmediate(resolve))
+          .then(() => withSeriesMetadataLock(cleanSeries, () => {
+            if (!fs.existsSync(metaPathPre)) return;
+            updateSeriesMetadata(cleanSeries, (seriesMeta) => {
+              const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
+              if (!targetEp || !targetEp.scriptData || !Array.isArray(targetEp.scriptData.segments)) {
+                return false;
+              }
+              const segIdx = targetEp.scriptData.segments.findIndex((s) => String(s.id) === String(segment.id));
+              if (segIdx !== -1) {
+                targetEp.scriptData.segments[segIdx] = {
+                  ...targetEp.scriptData.segments[segIdx],
+                  ...resolvedVoiceMeta,
+                  audioOutdated: true,
+                };
+              }
+              if (req.body.speakerUpdate && req.body.speakerUpdate.key && req.body.speakerUpdate.entry) {
+                const spkKey = String(req.body.speakerUpdate.key);
+                targetEp.speakerRegistry = {
+                  ...(targetEp.speakerRegistry || {}),
+                  [spkKey]: {
+                    ...((targetEp.speakerRegistry && targetEp.speakerRegistry[spkKey]) || {}),
+                    ...req.body.speakerUpdate.entry,
+                  },
+                };
+              }
+              targetEp.scriptData.updatedAt = Date.now();
+              return true;
+            }, { skipHydration: true, useStatCache: true, skipSanitize: true });
+          }))
+          .catch(() => {});
       }
 
-      console.log(`[TTS] Regenerating single segment #${segment.id} [${deliveryType}] with voice ${targetVoice}, rate=${resolvedRate} (requestedSpeed=${requestedSpeedRaw ?? "default"}, userCustomSpeed=${hasExplicitUserSpeed})${cleanEpisode ? ` [Episode: ${cleanEpisode}]` : ""}...`);
+      // Single-segment /api/generate-audio defaults to interactive fast-lane (Node WebSocket first, Python fallback)
+      // unless explicitly marked batch=true or interactive=false.
+      const isInteractiveSingle = req.body.batch !== true && req.body.interactive !== false;
+
+      console.log(`[TTS] Regenerating single segment #${segment.id} [${deliveryType}] with voice ${targetVoice}, rate=${resolvedRate} (requestedSpeed=${requestedSpeedRaw ?? "default"}, userCustomSpeed=${hasExplicitUserSpeed}, interactive=${isInteractiveSingle})${cleanEpisode ? ` [Episode: ${cleanEpisode}]` : ""}...`);
       const generateClip = () => generateSingleSegmentAudio(
         {
           ...segment,
@@ -675,15 +681,25 @@ router.post("/generate-audio", async (req, res) => {
           deliveryOverride,
           effectConfig,
           forceRegen: Boolean(forceRegen),
-          interactive: req.body.interactive === true,
+          interactive: isInteractiveSingle,
+          batch: req.body.batch === true,
           ...(req.body.preserveTrim !== undefined ? { preserveTrim: Boolean(req.body.preserveTrim) } : {}),
           episodeId: cleanEpisode,
           sharedAudioPaths: singleSharedAudioPaths,
           ...(speedInfo.provided && !speedInfo.valid ? { _suppressInvalidSpeedLog: true } : {}),
         }
       );
-      const jobKey = req.body.interactive === true
-        ? crypto.createHash("sha256").update(JSON.stringify([audioDir, targetVoice, resolvedRate, req.body])).digest("hex")
+      const jobKey = isInteractiveSingle
+        ? crypto.createHash("sha256").update(JSON.stringify([
+            audioDir,
+            String(segment.id ?? ""),
+            textToSpeak,
+            targetVoice,
+            resolvedRate,
+            deliveryType,
+            audioEffect,
+            Boolean(forceRegen),
+          ])).digest("hex")
         : null;
       const updatedSegment = { ...(await (jobKey ? singleFlightInteractiveTts(jobKey, generateClip) : generateClip())) };
 
@@ -1023,7 +1039,7 @@ router.post("/generate-audio", async (req, res) => {
       try {
         activeBatchStages.set(batchKey, { stage: "synthesizing", total: segments.length });
         updatedSegments = await generateBatchSegmentsAudio(segments, audioDir, {
-          concurrency: req.body.concurrency ?? process.env.EDGE_TTS_CONCURRENCY ?? 4,
+          concurrency: req.body.concurrency ?? process.env.EDGE_TTS_CONCURRENCY ?? 5,
           autoStretch,
           maxSpeed,
           speed: hasBodySpeed ? rawBodySpeed : undefined,
@@ -1035,6 +1051,9 @@ router.post("/generate-audio", async (req, res) => {
           episodeId: cleanEpisode,
           forceRegen: Boolean(forceRegen),
         });
+
+        const synthesizedCompleted = (updatedSegments || []).filter((s) => s && (s.audioGenerated || s.ttsStatus === "empty_text" || s.ttsStatus === "skipped_non_speech" || s._failed)).length;
+        activeBatchStages.set(batchKey, { stage: "shortening", completed: synthesizedCompleted, total: segments.length });
 
         // Post-TTS Auto-Shorten Pass: condense only segments still overflowing slot (>0.15s) or containing Hanzi leaks
         // Allows skipping Gemini AI auto-shorten for Zero-Gemini workflows (e.g. imported Khmer subtitles)
@@ -1058,6 +1077,7 @@ router.post("/generate-audio", async (req, res) => {
                     seriesId: cleanSeries,
                     episodeId: cleanEpisode,
                     speakerMap,
+                    autoShortenTimeoutMs: 20000,
                   },
                 });
                 if (shortenRes.shortenedCount > 0) {
@@ -1274,20 +1294,35 @@ router.post("/generate-audio", async (req, res) => {
     res.status(400).json({ success: false, error: "សូមបញ្ជូន segment ឬ segments!" });
   } catch (err) {
     console.error("TTS Error:", err);
-    const upstream = ['TTS_RATE_LIMIT', 'TTS_BUSY', 'TTS_TIMEOUT'].includes(err.code) ? err : normalizeEdgeError(err);
-    if (upstream.code === 'TTS_RATE_LIMIT' || upstream.code === 'TTS_BUSY') {
+    if (res.headersSent || res.writableEnded) {
+      return;
+    }
+    const errCode = err?.code;
+    const errMsg = err?.message || String(err || "TTS generation failed");
+    const upstream = ['TTS_RATE_LIMIT', 'TTS_BUSY', 'TTS_TIMEOUT', 'TTS_EMPTY_STREAM'].includes(errCode) ? err : normalizeEdgeError(err);
+    if (upstream?.code === 'TTS_RATE_LIMIT' || upstream?.code === 'TTS_BUSY') {
       const retryAfterSec = upstream.retryAfterSec || 2;
+      const statusCode = Number(upstream.status) || (upstream.code === 'TTS_RATE_LIMIT' ? 429 : 503);
       res.set('Retry-After', String(retryAfterSec));
       const message = upstream.code === 'TTS_RATE_LIMIT'
         ? 'Microsoft Edge TTS កំណត់ចំនួន Request — សូមសាកម្ដងទៀតក្រោយ ' + retryAfterSec + ' វិនាទី'
         : 'កំពុងបង្កើតសំឡេងឃ្លាផ្សេង — សូមសាកម្ដងទៀតក្រោយ ' + retryAfterSec + ' វិនាទី';
-      return res.status(upstream.status).json({ success: false, code: upstream.code, retryAfterSec, error: message });
+      return res.status(statusCode).json({ success: false, code: upstream.code, retryAfterSec, error: message });
     }
-    if (upstream.code === "TTS_TIMEOUT") return res.status(504).json({ success: false, code: upstream.code, error: "សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកឃ្លានេះម្ដងទៀត" });
-    if (err.message && (err.message.includes("Empty text") || err.message.includes("ទទេ"))) {
-      return res.status(400).json({ success: false, error: err.message, message: err.message });
+    if (upstream?.code === "TTS_EMPTY_STREAM") {
+      res.set('Retry-After', '2');
+      return res.status(503).json({
+        success: false,
+        code: upstream.code,
+        retryAfterSec: 2,
+        error: "Microsoft Edge TTS បានផ្ដាច់ការតភ្ជាប់ (1006) — សូមសាកឃ្លានេះម្ដងទៀត",
+      });
     }
-    res.status(500).json({ success: false, error: err.message });
+    if (upstream?.code === "TTS_TIMEOUT") return res.status(504).json({ success: false, code: upstream.code, error: "សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកឃ្លានេះម្ដងទៀត" });
+    if (errMsg && (errMsg.includes("Empty text") || errMsg.includes("ទទេ"))) {
+      return res.status(400).json({ success: false, error: errMsg, message: errMsg });
+    }
+    res.status(500).json({ success: false, error: errMsg });
   }
 });
 
@@ -1852,17 +1887,18 @@ router.post("/sync-audio", async (req, res) => {
 });
 
 /**
- * 7. Auto-Fit Speech Speed (1.05x - 1.50x)
- * Speeds up overflowing / red / trimmed segments so they fit their subtitle slot without cutting off words.
+ * 7. Auto-Fit Speech Speed (1.05x - 1.20x max — prevents metallic distortion on 24kHz Edge TTS MP3)
+ * Speeds up overflowing / red / trimmed segments cleanly in a single pass without stacking atempo.
  */
 router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
   const {
     seriesId,
     episodeId,
-    maxSpeed = 1.50,
+    maxSpeed = 1.18,
     targetSegmentIds = null,
     segments: clientSegments = null,
   } = req.body;
+  const cappedMaxSpeed = Math.min(1.20, Math.max(1.0, Number(maxSpeed) || 1.18));
 
   const progressKey = `${seriesId}:${episodeId}`;
 
@@ -1939,10 +1975,35 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
       const isRedOrTrimmed = overSec >= 0.10 || Boolean(seg.audioTrimmed);
 
       if (isRedOrTrimmed) {
+        // Prevent double speed-up stacking: if an unstretched 1.0x base exists, stretch once from 1.0x;
+        // otherwise respect remaining safe cumulative tempo budget (<= 1.20x total).
+        const priorAppliedSpeed = Math.max(1.0, Number(seg.appliedSpeed || 1.0));
+        const cleanBasePath = (seg.rawAudioPath && fs.existsSync(seg.rawAudioPath))
+          ? seg.rawAudioPath
+          : null;
+        let baseSpeedForStretch = priorAppliedSpeed;
+        let durationForStretch = currentDur;
+        if (cleanBasePath && path.resolve(cleanBasePath) !== path.resolve(resolvedAudio) && priorAppliedSpeed > 1.01) {
+          try {
+            fs.copyFileSync(cleanBasePath, resolvedAudio);
+            const rawDur = await getMediaDuration(resolvedAudio);
+            if (rawDur && rawDur > 0) {
+              durationForStretch = rawDur;
+              baseSpeedForStretch = 1.0;
+            }
+          } catch (_) {}
+        }
+
+        const remainingSafeSpeed = Math.max(1.0, parseFloat((cappedMaxSpeed / baseSpeedForStretch).toFixed(4)));
+        if (remainingSafeSpeed <= 1.01) {
+          // Already at or above the 1.20x safe clarity ceiling — never stack a second atempo pass!
+          continue;
+        }
+
         // Target slot duration with safe margin (e.g. 50ms)
         const safeTarget = Math.max(0.25, parseFloat((slotDur - 0.05).toFixed(3)));
-        const ratio = currentDur / safeTarget;
-        const speedToApply = Math.min(Number(maxSpeed || 1.50), Math.max(1.05, ratio));
+        const ratio = durationForStretch / safeTarget;
+        const speedToApply = Math.min(remainingSafeSpeed, Math.max(1.05, ratio));
 
         try {
           const stretchRes = await autoStretchTtsAudio({
@@ -1954,6 +2015,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
           });
 
           const newDur = stretchRes.finalDuration;
+          const cumulativeSpeed = Math.min(cappedMaxSpeed, parseFloat((baseSpeedForStretch * stretchRes.appliedSpeed).toFixed(2)));
           seg.audioDurationSec = newDur;
           seg.audioDuration = newDur;
           seg.finalAudioDuration = newDur;
@@ -1963,8 +2025,8 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
           seg.audioEndSec = parseFloat((slotStart + newDur).toFixed(2));
           seg.audioTrimmed = false;
           seg.userTrimmed = false;
-          seg.speed = parseFloat(stretchRes.appliedSpeed.toFixed(2));
-          seg.appliedSpeed = parseFloat(stretchRes.appliedSpeed.toFixed(2));
+          seg.speed = cumulativeSpeed;
+          seg.appliedSpeed = cumulativeSpeed;
           seg.userCustomSpeed = false;
           seg.audioOutdated = false;
 
@@ -2102,7 +2164,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
       totalCount: segments.length,
       segments: updatedSegments,
       logs: finalLogs,
-      message: `⚡ បានពន្លឿន ${fittedCount} ឃ្លា (1.05x - ${maxSpeed}x) ឱ្យនិយាយទាន់ និងចប់គ្រប់អក្សរដោយជោគជ័យ!`
+      message: `⚡ បានពន្លឿន ${fittedCount} ឃ្លា (1.05x - ${cappedMaxSpeed}x) ឱ្យនិយាយទាន់ និងចប់គ្រប់អក្សរដោយជោគជ័យ!`
     });
   } catch (error) {
     console.error("[Auto-Fit Speed] Error:", error);

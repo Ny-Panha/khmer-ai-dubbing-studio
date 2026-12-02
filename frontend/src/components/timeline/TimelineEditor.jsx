@@ -2118,10 +2118,22 @@ function TimelineEditor({
         setZoom(saved.zoom);
       }
     } else {
+      const container = timelineBodyRef.current;
+      const startSec = Number.isFinite(currentTimeRef.current) ? Math.max(0, currentTimeRef.current) : 0;
+      const targetScroll = container && container.clientWidth > 0 && startSec > 0
+        ? computeTimelineScrollForTime(startSec, ppsRef.current, container.clientWidth, TRACK_HEADER_WIDTH)
+        : 0;
+      if (container) container.scrollLeft = targetScroll;
+      if (playheadRef.current) {
+        playheadRef.current.style.transform = `translate3d(${startSec * ppsRef.current}px, 0, 0)`;
+      }
+      if (playheadTimeTextRef.current) {
+        playheadTimeTextRef.current.textContent = formatMinSec(startSec);
+      }
       pendingRestoreViewRef.current = null;
       restoredEpisodeKeyRef.current = episodeViewKey;
       prevPpsRef.current = ppsRef.current;
-      prevRevealedTimeRef.current = currentTimeRef.current;
+      prevRevealedTimeRef.current = startSec;
     }
   }, [episodeViewKey, seriesId, episodeId]);
 

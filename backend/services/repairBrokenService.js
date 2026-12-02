@@ -9,7 +9,17 @@ const {
   scanEpisodeBrokenSegments,
   EXPRESSIVE_KHMER_DUBBING_RULES,
   KHMER_SEMANTIC_FIDELITY_RULES,
+  ENGLISH_BRAND_AND_PINYIN_NAME_RULES,
 } = require('../utils/translationQuality');
+const {
+  toSpacedAsciiPinyin,
+  hasChineseCharacters,
+} = require('../utils/pinyinSpeakerUtils');
+const {
+  isPlaceholderSpeakerName,
+  isGenericSpeakerName,
+  isEpisodicRoleSpeakerName,
+} = require('../models/speakerRegistry');
 const {
   getSeriesMetadata,
   updateSeriesMetadata,
@@ -31,6 +41,7 @@ const {
 } = require('./geminiService');
 const {
   generateBatchSegmentsAudio,
+  getTtsJobProgress,
 } = require('./ttsService');
 const {
   createSynchronizedNarrationAudio,
@@ -104,19 +115,48 @@ function buildSpeakerMap(ep, series) {
   return speakerMap;
 }
 
-function buildBatchTranslationPrompt(inputLines) {
+function buildSeriesGlossaryPromptForRepair(seriesMeta = null) {
+  if (!seriesMeta || typeof seriesMeta !== 'object') return '';
+  const entries = new Map();
+  const addEntry = (item) => {
+    if (!item || typeof item !== 'object') return;
+    const raw = String(item.pinyinName || item.name || item.speakerName || item.khmerName || '').trim();
+    if (!raw || isPlaceholderSpeakerName(raw) || isGenericSpeakerName(raw) || isEpisodicRoleSpeakerName(raw)) return;
+    const canonical = toSpacedAsciiPinyin(raw);
+    if (!canonical || isPlaceholderSpeakerName(canonical)) return;
+    const key = canonical.toLowerCase();
+    const cur = entries.get(key) || { canonical, cnAliases: new Set() };
+    for (const al of [item.chineseName, item.chineseAlias, item.name, item.speakerName, ...(Array.isArray(item.aliases) ? item.aliases : [])]) {
+      const s = String(al || '').trim();
+      if (s && hasChineseCharacters(s)) cur.cnAliases.add(s);
+    }
+    entries.set(key, cur);
+  };
+  if (Array.isArray(seriesMeta.glossary?.characters)) seriesMeta.glossary.characters.forEach(addEntry);
+  if (seriesMeta.seriesSpeakerMap && typeof seriesMeta.seriesSpeakerMap === 'object') {
+    Object.values(seriesMeta.seriesSpeakerMap).forEach(addEntry);
+  }
+  if (entries.size === 0) return '';
+  const list = Array.from(entries.values())
+    .map(({ canonical, cnAliases }) => (cnAliases.size > 0 ? `${[...cnAliases].join('/')} -> "${canonical}"` : `"${canonical}"`))
+    .join(', ');
+  return `\n[SERIES CHARACTER GLOSSARY (LOCKED PINYIN)]: ${list}`;
+}
+
+function buildBatchTranslationPrompt(inputLines, glossaryPrompt = '') {
   return `អ្នកគឺជាអ្នកដឹកនាំការបញ្ចូលសំឡេង និងជាអ្នកជំនាញបកប្រែកុនភាគចិន-ខ្មែរអាជីព។
-សូមបកប្រែប្រយោគចិនទាំងអស់ខាងក្រោមនេះជាភាសាខ្មែរសម្រាប់បញ្ចូលសំឡេងកុនភាគ (Cinema Drama Spoken Khmer) ឱ្យបានត្រឹមត្រូវន័យដើម ១០០% (ហាមបកខុសចំនួនលេខ, ហាមច្រឡំអត្ថន័យ) ស្របតាមបរិបទជាក់ស្តែងនៃសាច់រឿង។
+សូមបកប្រែប្រយោគចិនទាំងអស់ខាងក្រោមនេះជាភាសាខ្មែរសម្រាប់បញ្ចូលសំឡេងកុនភាគ (Cinema Drama Spoken Khmer) ឱ្យបានត្រឹមត្រូវន័យដើម ១០០% (ហាមបកខុសចំនួនលេខ, ហាមច្រឡំអត្ថន័យ) ស្របតាមបរិបទជាក់ស្តែងនៃសាច់រឿង។${glossaryPrompt}
 
 ច្បាប់តឹងរ៉ឹង៖
 1. 1 Segment = 1 Translation: ឃ្លានីមួយៗត្រូវបកប្រែដាច់ដោយឡែកពីគ្នា ស្របតាម "sourceChineseToTranslate" របស់វា។
 2. "prevContext" / "nextContext" (បើមាន) គឺសម្រាប់តែជាបរិបទជួយយល់ន័យឱ្យកាន់តែច្បាស់ប៉ុណ្ណោះ។ ហាមដាច់ខាតកុំយកបរិបទមកបកប្រែជំនួស "sourceChineseToTranslate"!
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${KHMER_SEMANTIC_FIDELITY_RULES}
+${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 3. "maxKhmerWords" គឺជាគោលដៅណែនាំទន់ (SOFT TARGET) ប៉ុណ្ណោះ — ត្រូវបកប្រែអត្ថន័យដើមឱ្យពេញលេញ និងត្រឹមត្រូវជាមុន ហាមកាត់ន័យ ឬទុកតែលេខ/សញ្ញាវណ្ណយុត្តិឡើយ។
 4. ហាមដាច់ខាតកុំប្រើពាក្យបំពេញទទេដូចជា "សន្ទនា", "សូមរង់ចាំ", "សូមរង់..." ឬ "..." ឱ្យសោះ!
 5. ហាមដាច់ខាតកុំបកប្រែចេញអត្ថបទខ្មែរដូចគ្នាលើបន្ទាត់ដែលប្រយោគចិនខុសគ្នា!
-6. ហាមមានតួអក្សរចិន (\u4E00-\u9FFF), តួអក្សរថៃ ឬភាសាផ្សេង (ដូចជា វៀតណាម) នៅក្នុង "khmerText" ដាច់ខាត (100% Khmer Script Only)!
+6. ហាមមានតួអក្សរចិន (\u4E00-\u9FFF), តួអក្សរថៃ/ឡាវ/វៀតណាម, ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer (ដូចជា soursdey) នៅក្នុង "khmerText" ដាច់ខាត! អនុញ្ញាតអក្សរឡាតាំងតែ **ពាក្យ Brand/Tech ជា English** (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និង **ឈ្មោះតួអង្គជា Spaced Hanyu Pinyin** (Lin Feng, Su Mei, Zhang Jingjing) ប៉ុណ្ណោះ។
 7. ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ មានតែលេខ ឬមានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា ",០០០", "៤៧", "! 47 !", "។", "!", "?") នៅពេលឃ្លាចិនដើមជាប្រយោគសន្ទនា! គ្រប់ id ទាំងអស់ត្រូវតែមានពាក្យខ្មែរពិតប្រាកដដែលអាចអានជាសំឡេងបាន ១០០%។
 
 បញ្ជីប្រយោគត្រូវបកប្រែ៖
@@ -131,12 +171,13 @@ ${JSON.stringify(inputLines, null, 2)}
 ]`;
 }
 
-function buildSingleLineRepairPrompt(line) {
-  return `អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ នេះជាការបកប្រែឃ្លាសន្ទនារឿងភាគសម្រាប់ Dubbing — ទោះបីជាឃ្លាកំហឹង/ជេរប្រមាថក្នុងរឿង ពាក្យ OCR ខ្លីៗ ឬឃ្លាមិនទាន់ចប់ន័យ ក៏ត្រូវបកប្រែជាភាសាខ្មែរធម្មជាតិ ១០០% ហាមរំលង ឬទុកទទេជាដាច់ខាត។
-- 100% Khmer Script Only (ហាមភាសាថៃ ឬវៀតណាមដាច់ខាត)
-- ឧទាហរណ៍៖ "都滚蛋吧" -> "នាំគ្នាចេញទៅឱ្យអស់ទៅ!"
+function buildSingleLineRepairPrompt(line, glossaryPrompt = '') {
+  return `អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ នេះជាការបកប្រែឃ្លាសន្ទនារឿងភាគសម្រាប់ Dubbing — ទោះបីជាឃ្លាកំហឹង/ជេរប្រមាថក្នុងរឿង ពាក្យ OCR ខ្លីៗ ឬឃ្លាមិនទាន់ចប់ន័យ ក៏ត្រូវបកប្រែជាភាសាខ្មែរធម្មជាតិ ១០០% ហាមរំលង ឬទុកទទេជាដាច់ខាត។${glossaryPrompt}
+- រក្សាពាក្យ Brand/Tech ជា English (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និងឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin (Lin Feng, Zhang Jingjing) ដោយបកតែគោរមងារជាខ្មែរ (លោកប្រធាន Lin, បងប្រុស Lin Feng) — ហាមអក្សរចិន ថៃ ឡាវ វៀតណាម ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer!
+- ឧទាហរណ៍៖ "都滚蛋吧" -> "នាំគ្នាចេញទៅឱ្យអស់ទៅ!" | "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។"
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${KHMER_SEMANTIC_FIDELITY_RULES}
+${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 
 ឃ្លាត្រូវជួសជុល (#${line.id}):
 - sourceChineseToTranslate: ${JSON.stringify(line.sourceChineseToTranslate)}
@@ -404,6 +445,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
   let quotaErrorMessage = null;
 
   // ── PHASE A: Re-translate ONLY TEXT-BROKEN segments ──
+  const repairGlossaryPrompt = buildSeriesGlossaryPromptForRepair(seriesMeta);
   if (initialScan.textBrokenIndices.length > 0) {
     const transientKey = deps.transientApiKey || null;
     const aiClient =
@@ -484,7 +526,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
         if (typeof deps.translateBatchFn === 'function') {
           parsedItems = await deps.translateBatchFn(inputLines, { batchIndex: b, totalBatches, signal: abortSignal });
         } else {
-          const prompt = buildBatchTranslationPrompt(inputLines);
+          const prompt = buildBatchTranslationPrompt(inputLines, repairGlossaryPrompt);
           const { response: res } = await generateContentWithModelFallback(
             aiClient,
             primaryModel,
@@ -609,7 +651,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
                   signal: abortSignal,
                 });
               } else {
-                const retryPrompt = buildBatchTranslationPrompt(retrySlice);
+                const retryPrompt = buildBatchTranslationPrompt(retrySlice, repairGlossaryPrompt);
                 const { response: retryRes } = await generateContentWithModelFallback(
                   aiClient,
                   primaryModel,
@@ -665,7 +707,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
                     signal: abortSignal,
                   });
                 } else {
-                  const singlePrompt = buildSingleLineRepairPrompt(singleLine);
+                  const singlePrompt = buildSingleLineRepairPrompt(singleLine, repairGlossaryPrompt);
                   const { response: singleRes } = await generateContentWithModelFallback(
                     aiClient,
                     primaryModel,
@@ -750,23 +792,50 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     const speakerMap = buildSpeakerMap(targetEp, seriesMeta);
     const batchTtsFn = deps.generateBatchTtsFn || generateBatchSegmentsAudio;
 
-    const voicedSubset = await batchTtsFn(voiceSubset, epDirInfo.audioDir, {
-      concurrency: 3,
-      seriesId,
-      episodeId,
-      speakerMap,
-      signal: abortSignal,
-      ...(deps.generateSingleTtsFn ? { generateSingleFn: deps.generateSingleTtsFn } : {}),
-    });
+    const totalVoiceTarget = postTextScan.voiceBrokenIndices.length;
+    const progressPollTimer = setInterval(() => {
+      try {
+        const p = getTtsJobProgress(seriesId, episodeId);
+        if (p && !p.aborted && p.total > 0) {
+          const doneNow = Math.min(totalVoiceTarget, Number(p.completed || 0));
+          const subPct = Math.min(100, Math.round((doneNow / Math.max(1, totalVoiceTarget)) * 100));
+          const jobPct = 62 + Math.round((subPct / 100) * 24);
+          reportProgress(
+            jobPct,
+            'repair_tts',
+            `🎙️ កំពុងបង្កើតសំឡេងខ្មែរ AI: ${doneNow}/${totalVoiceTarget} ឃ្លា (${subPct}%)...`
+          );
+        }
+      } catch (_) {}
+    }, 2000);
+    progressPollTimer.unref?.();
+
+    let voicedSubset;
+    try {
+      voicedSubset = await batchTtsFn(voiceSubset, epDirInfo.audioDir, {
+        concurrency: Number(process.env.EDGE_TTS_CONCURRENCY) || 5,
+        seriesId,
+        episodeId,
+        speakerMap,
+        signal: abortSignal,
+        ...(deps.generateSingleTtsFn ? { generateSingleFn: deps.generateSingleTtsFn } : {}),
+      });
+    } finally {
+      clearInterval(progressPollTimer);
+    }
 
     if (abortSignal?.aborted) {
       throw createAbortError();
     }
 
+    const failedPositions = [];
     for (let k = 0; k < postTextScan.voiceBrokenIndices.length; k++) {
       const targetIdx = postTextScan.voiceBrokenIndices[k];
       const voicedSeg = voicedSubset[k];
-      if (!voicedSeg) continue;
+      if (!voicedSeg) {
+        failedPositions.push(k);
+        continue;
+      }
       const merged = {
         ...workingSegments[targetIdx],
         ...voicedSeg,
@@ -774,9 +843,55 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
       if (merged.audioUrl && !merged.error && merged.ttsStatus !== 'error') {
         delete merged.audioFileMissing;
         merged.audioOutdated = false;
+        merged._failed = false;
+        merged.error = null;
         voiceFixed += 1;
+      } else {
+        failedPositions.push(k);
       }
       workingSegments[targetIdx] = merged;
+    }
+
+    // Automatic single retry pass for any transient Edge TTS failures (1006 / timeout)
+    // so one click completes 100% instead of stopping at partial (e.g. 125/133).
+    if (failedPositions.length > 0 && failedPositions.length < totalVoiceTarget && !abortSignal?.aborted) {
+      reportProgress(
+        86,
+        'repair_tts',
+        `🔄 កំពុងព្យាយាមបង្កើតសំឡេងឡើងវិញ ${failedPositions.length} ឃ្លាដែលបរាជ័យបណ្ដោះអាសន្ន...`
+      );
+      const retrySubset = failedPositions.map((k) => {
+        const targetIdx = postTextScan.voiceBrokenIndices[k];
+        return { ...workingSegments[targetIdx], error: null, _failed: false };
+      });
+      const retried = await batchTtsFn(retrySubset, epDirInfo.audioDir, {
+        concurrency: 2,
+        seriesId,
+        episodeId,
+        speakerMap,
+        signal: abortSignal,
+        ...(deps.generateSingleTtsFn ? { generateSingleFn: deps.generateSingleTtsFn } : {}),
+      });
+      if (abortSignal?.aborted) {
+        throw createAbortError();
+      }
+      for (let r = 0; r < failedPositions.length; r++) {
+        const targetIdx = postTextScan.voiceBrokenIndices[failedPositions[r]];
+        const retriedSeg = retried[r];
+        if (!retriedSeg) continue;
+        const merged = {
+          ...workingSegments[targetIdx],
+          ...retriedSeg,
+        };
+        if (merged.audioUrl && !merged.error && merged.ttsStatus !== 'error') {
+          delete merged.audioFileMissing;
+          merged.audioOutdated = false;
+          merged._failed = false;
+          merged.error = null;
+          voiceFixed += 1;
+        }
+        workingSegments[targetIdx] = merged;
+      }
     }
   }
 
@@ -832,14 +947,15 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
           ep.scriptData.updatedAt = Date.now();
           ep.lastModified = Date.now();
 
+          if (narrationSynced && (voiceFixed > 0 || finalScan.totalBrokenCount === 0)) {
+            ep.hasAudio = true;
+            ep.fullAudioUrl = relAudioUrl;
+            ep.fullAudioPath = fullAudioPath;
+          }
           if (finalScan.totalBrokenCount === 0 && workingSegments.length > 0) {
             ep.audioGenerated = true;
             ep.hasAudio = true;
             ep.audioOutdated = false;
-            if (narrationSynced) {
-              ep.fullAudioUrl = relAudioUrl;
-              ep.fullAudioPath = fullAudioPath;
-            }
           } else if (finalScan.voiceBrokenCount > 0) {
             ep.audioOutdated = true;
           }

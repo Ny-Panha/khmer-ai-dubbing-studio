@@ -143,17 +143,23 @@ router.patch("/:seriesId/speaker-identity", async (req, res) => {
     const {
       getSpeakerId,
       buildCharacterId,
+      normalizeSpeakerName,
+      detectSpeakerGender,
       isPlaceholderSpeakerName,
       isGenericSpeakerName,
       isEpisodicRoleSpeakerName,
       buildSpeakerRegistry,
     } = require("../models/speakerRegistry");
+    const { hasChineseCharacters } = require("../utils/pinyinSpeakerUtils");
     const { buildVerifiedSeriesSpeakerMapPatch } = require("../services/pipeline/speakerIdentificationService");
 
     let updatedSegments = null;
     let updatedRegistry = null;
     let updatedSeriesMap = null;
     let updatedCount = 0;
+    let finalResolvedSpeakerId = String(targetKey || "");
+    let finalResolvedCharacterId = targetCharacterId || null;
+    let finalResolvedName = cleanNewName;
 
     await withSeriesMetadataLock(cleanSeries, () =>
       updateSeriesMetadata(cleanSeries, (freshSeries) => {
@@ -164,44 +170,63 @@ router.patch("/:seriesId/speaker-identity", async (req, res) => {
         if (episodeId && !targetEp) return false;
 
         const targetEpisodes = targetEp ? [targetEp] : (freshSeries.episodes || []);
+        const rawNameGender = cleanNewName ? detectSpeakerGender(cleanNewName, "", "") : "UNKNOWN";
         const inferredVoiceGender = newVoiceId
           ? (String(newVoiceId).toLowerCase().includes("sreymom") ? "female" : "male")
           : (String(newGender || "").toLowerCase() === "female"
               ? "female"
-              : (String(newGender || "").toLowerCase() === "male" ? "male" : null));
+              : (String(newGender || "").toLowerCase() === "male"
+                  ? "male"
+                  : (rawNameGender === "FEMALE" ? "female" : (rawNameGender === "MALE" ? "male" : null))));
 
-        const nextSpeakerId = cleanNewName && !isPlaceholderSpeakerName(cleanNewName)
-          ? getSpeakerId(cleanNewName, inferredVoiceGender || "unknown")
+        const normalizedNewName = cleanNewName && hasChineseCharacters(cleanNewName)
+          ? normalizeSpeakerName(cleanNewName, inferredVoiceGender || "male")
+          : cleanNewName;
+
+        const nextSpeakerId = normalizedNewName && !isPlaceholderSpeakerName(normalizedNewName)
+          ? getSpeakerId(normalizedNewName, inferredVoiceGender || "unknown")
           : String(targetKey);
-        const nextCharacterId = cleanNewName && !isPlaceholderSpeakerName(cleanNewName)
-          ? buildCharacterId(cleanNewName, nextSpeakerId, {
-              isGeneric: isGenericSpeakerName(cleanNewName),
-              isEpisodic: isEpisodicRoleSpeakerName(cleanNewName),
+        const nextCharacterId = normalizedNewName && !isPlaceholderSpeakerName(normalizedNewName)
+          ? buildCharacterId(normalizedNewName, nextSpeakerId, {
+              isGeneric: isGenericSpeakerName(normalizedNewName),
+              isEpisodic: isEpisodicRoleSpeakerName(normalizedNewName),
             })
           : (targetCharacterId || `char_${nextSpeakerId.replace(/^spk_/, "")}`);
+
+        finalResolvedSpeakerId = nextSpeakerId;
+        finalResolvedCharacterId = nextCharacterId;
+        finalResolvedName = normalizedNewName;
 
         const matchesCue = (seg) => {
           if (!seg) return false;
           if (targetKey && String(seg.speakerId || "") === String(targetKey)) return true;
           if (targetCharacterId && String(seg.characterId || "") === String(targetCharacterId)) return true;
+          if (targetKey && !String(targetKey).startsWith("spk_") && !String(targetKey).startsWith("char_")) {
+            const segNm = String(seg.speaker || seg.speakerName || "").trim();
+            if (segNm && segNm === String(targetKey)) return true;
+          }
           return false;
         };
 
         for (const ep of targetEpisodes) {
           if (!ep?.scriptData?.segments || !Array.isArray(ep.scriptData.segments)) continue;
           let epChanged = false;
+          const supersededNames = new Set();
           const nextSegs = ep.scriptData.segments.map((seg) => {
             if (!matchesCue(seg)) return seg;
             epChanged = true;
             if (targetEp && String(ep.id) === String(targetEp.id)) updatedCount++;
 
+            const oldSegName = String(seg.speaker || seg.speakerName || "").trim();
+            if (oldSegName) supersededNames.add(oldSegName);
+
             const resolvedVoice = newVoiceId || seg.khmerVoiceId || seg.voiceId || seg.voice || "km-KH-PisethNeural";
             const isFemVoice = String(resolvedVoice).toLowerCase().includes("sreymom");
             const effectiveGender = inferredVoiceGender || (seg.voiceGender === "female" || seg.voiceGender === "male" ? seg.voiceGender : (isFemVoice ? "female" : "male"));
             const effectiveSpkGender = effectiveGender === "female" ? "FEMALE" : "MALE";
-            const finalName = cleanNewName || seg.speakerName || seg.speaker || "តួអង្គ";
-            const finalSpkId = cleanNewName ? nextSpeakerId : (seg.speakerId || nextSpeakerId);
-            const finalCharId = cleanNewName ? nextCharacterId : (seg.characterId || nextCharacterId);
+            const finalName = normalizedNewName || seg.speakerName || seg.speaker || "តួអង្គ";
+            const finalSpkId = normalizedNewName ? nextSpeakerId : (seg.speakerId || nextSpeakerId);
+            const finalCharId = normalizedNewName ? nextCharacterId : (seg.characterId || nextCharacterId);
 
             return {
               ...seg,
@@ -209,7 +234,11 @@ router.patch("/:seriesId/speaker-identity", async (req, res) => {
               speakerName: finalName,
               speakerId: finalSpkId,
               characterId: finalCharId,
-              aliases: Array.from(new Set([...(Array.isArray(seg.aliases) ? seg.aliases : []), finalName].filter((a) => a && !isPlaceholderSpeakerName(a)))),
+              aliases: Array.from(new Set([
+                ...(Array.isArray(seg.aliases) ? seg.aliases : []),
+                ...(cleanNewName && cleanNewName !== finalName ? [cleanNewName] : []),
+                finalName,
+              ].filter((a) => a && !isPlaceholderSpeakerName(a)))),
               voiceId: resolvedVoice,
               khmerVoiceId: resolvedVoice,
               voice: resolvedVoice,
@@ -235,9 +264,21 @@ router.patch("/:seriesId/speaker-identity", async (req, res) => {
           if (epChanged) {
             ep.scriptData.segments = nextSegs;
             ep.scriptData.updatedAt = Date.now();
-            const rebuilt = buildSpeakerRegistry(nextSegs, ep.speakerRegistry || {});
+            const baseRegistry = { ...(ep.speakerRegistry || {}) };
+            if (normalizedNewName) {
+              const anyStillUsingOldKey = targetKey && nextSegs.some((s) => String(s.speakerId || "") === String(targetKey));
+              if (targetKey && String(targetKey) !== nextSpeakerId && !anyStillUsingOldKey) {
+                delete baseRegistry[targetKey];
+              }
+              for (const oldNm of supersededNames) {
+                if (oldNm !== normalizedNewName && baseRegistry[oldNm] && !nextSegs.some((s) => String(s.speaker || s.speakerName || "").trim() === oldNm)) {
+                  delete baseRegistry[oldNm];
+                }
+              }
+            }
+            const rebuilt = buildSpeakerRegistry(nextSegs, baseRegistry);
             // Clean superseded positional key when renamed cleanly
-            if (cleanNewName && targetKey && String(targetKey) !== nextSpeakerId && rebuilt[targetKey]) {
+            if (normalizedNewName && targetKey && String(targetKey) !== nextSpeakerId && rebuilt[targetKey]) {
               const anyStillUsingOld = nextSegs.some((s) => String(s.speakerId || "") === String(targetKey));
               if (!anyStillUsingOld) delete rebuilt[targetKey];
             }
@@ -250,7 +291,7 @@ router.patch("/:seriesId/speaker-identity", async (req, res) => {
           }
         }
 
-        if (applyAcrossSeries && cleanNewName && !isPlaceholderSpeakerName(cleanNewName)) {
+        if (applyAcrossSeries && normalizedNewName && !isPlaceholderSpeakerName(normalizedNewName)) {
           const patchSourceSegs = updatedSegments || [];
           const patchReg = updatedRegistry || {};
           updatedSeriesMap = buildVerifiedSeriesSpeakerMapPatch(
@@ -268,6 +309,9 @@ router.patch("/:seriesId/speaker-identity", async (req, res) => {
     res.json({
       success: true,
       updatedCount,
+      speakerId: finalResolvedSpeakerId,
+      characterId: finalResolvedCharacterId,
+      speakerName: finalResolvedName,
       segments: updatedSegments,
       speakerRegistry: updatedRegistry,
       seriesSpeakerMap: updatedSeriesMap,

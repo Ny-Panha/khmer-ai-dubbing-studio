@@ -67,3 +67,27 @@ export async function importSubtitlesApi({
   return await parseResponseJson(res, 'Failed to import subtitles');
 }
 
+/**
+ * ChatGPT 1-Click SRT Bridge — Save translated Khmer segments directly (0 Gemini API calls)
+ */
+export async function applyBridgeScriptApi({
+  seriesId,
+  episodeId,
+  segments,
+  sourceMode = 'episode',
+  defaultGender = 'male',
+}) {
+  const res = await fetch('/api/dubbing/apply-bridge-script', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      seriesId,
+      episodeId,
+      segments,
+      sourceMode,
+      defaultGender,
+    }),
+  });
+  return await parseResponseJson(res, 'Failed to apply ChatGPT Bridge script');
+}
+

@@ -160,10 +160,12 @@ function MediaLibrary({
   const handleTriggerScript = (options = {}) => {
     if (!selectedVideo?.videoId) return;
     const targetGenMode = options?.generationMode || (dubbingMode === 'fast_ocr' ? 'fast_ocr' : 'standard');
+    const isOcrOnly = Boolean(options?.ocrOnly || targetGenMode === 'ocr_only');
     onGenerateScript({
       videoId: selectedVideo.videoId,
       mode: targetGenMode === 'fast_ocr' ? 'fast_ocr' : dubbingMode,
       generationMode: targetGenMode,
+      ocrOnly: isOcrOnly,
       recapStyle: dubbingMode === 'dialogue' ? 'standard' : (recapStyle || 'story_recap'),
       narratorGender: options?.narratorGender || 'male',
       genre: options?.genre || 'auto',
@@ -470,6 +472,7 @@ function MediaLibrary({
           activeSeries={activeSeries}
           activeEpisode={activeEpisode}
           onUpdateScript={onUpdateScript}
+          onRefreshSeries={onRefreshSeries}
           apiKey={apiKey}
         />
       )}
@@ -497,7 +500,6 @@ function MediaLibrary({
           onTranslateSegment={onTranslateSegment}
           handleDeleteSegment={handleDeleteSegment}
           onToggleDeliveryType={onToggleDeliveryType}
-          onUpdateScript={onUpdateScript}
         />
       )}
 

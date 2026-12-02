@@ -82,6 +82,8 @@ function serializeJobForList(job) {
     seriesId: job.seriesId,
     episodeId: job.episodeId,
     mode: job.mode,
+    generationMode: job.config?.generationMode || null,
+    ocrOnly: Boolean(job.config?.ocrOnly || job.config?.generationMode === "ocr_only"),
     priority: job.priority,
     videoPath: job.videoPath,
     totalDurationSec: job.totalDurationSec,
@@ -130,11 +132,13 @@ function serializeJobForList(job) {
 
 function serializeJobDetail(job) {
   if (!job || typeof job !== "object") return job;
+  const ocrOnly = Boolean(job.config?.ocrOnly || job.config?.generationMode === "ocr_only");
+  const generationMode = job.config?.generationMode || null;
   if (job.config && Object.prototype.hasOwnProperty.call(job.config, "apiKey")) {
     const { apiKey: _strippedApiKey, ...safeCfg } = job.config;
-    return { ...job, config: safeCfg };
+    return { ...job, ocrOnly, generationMode, config: safeCfg };
   }
-  return job;
+  return { ...job, ocrOnly, generationMode };
 }
 
 function closeAllJobStreams() {
@@ -169,11 +173,22 @@ router.post("/generate", async (req, res) => {
       overlapSec = 2,
     } = req.body;
 
-    const generationMode = rawGenMode || (pipelineMode === 'fast_ocr' ? 'fast_ocr' : null) || (rawMode === 'fast_ocr' ? 'fast_ocr' : 'standard');
+    const isOcrOnly = Boolean(
+      req.body.ocrOnly === true ||
+      req.body.ocrOnly === 'true' ||
+      rawGenMode === 'ocr_only' ||
+      pipelineMode === 'ocr_only' ||
+      rawMode === 'ocr_only'
+    );
+    const generationMode = isOcrOnly
+      ? 'ocr_only'
+      : (rawGenMode || (pipelineMode === 'fast_ocr' ? 'fast_ocr' : null) || (rawMode === 'fast_ocr' ? 'fast_ocr' : 'standard'));
     const effectiveDubbingMode = rawDubbingMode || (rawMode === 'recap' ? 'recap' : 'dialogue');
-    const mode = effectiveDubbingMode === 'recap'
-      ? GENERATION_MODES.MODE_B_RECAP
-      : (generationMode === 'fast_ocr' ? GENERATION_MODES.FAST_OCR : rawMode);
+    const mode = isOcrOnly
+      ? (effectiveDubbingMode === 'recap' ? GENERATION_MODES.MODE_B_RECAP : GENERATION_MODES.MODE_A_DIALOGUE)
+      : (effectiveDubbingMode === 'recap'
+        ? GENERATION_MODES.MODE_B_RECAP
+        : (generationMode === 'fast_ocr' ? GENERATION_MODES.FAST_OCR : rawMode));
 
     const isForce = req.body.force === true || req.body.force === 'true' || req.body.confirmed === true || req.body.confirmed === 'true';
 
@@ -259,10 +274,10 @@ router.post("/generate", async (req, res) => {
     }
 
     const availableKeys = extractAllGeminiKeys(apiKey);
-    if (availableKeys.length === 0) {
+    if (!isOcrOnly && availableKeys.length === 0) {
       return res.status(400).json({ success: false, error: "Gemini API Key មិនទាន់បានកំណត់ទេ" });
     }
-    const keyToUse = availableKeys.join(",");
+    const keyToUse = availableKeys.length > 0 ? availableKeys.join(",") : null;
 
     const durSec = await getMediaDuration(resolvedVideoPath).catch(() => 0);
 
@@ -325,6 +340,7 @@ router.post("/generate", async (req, res) => {
       config: {
         mode,
         generationMode,
+        ocrOnly: isOcrOnly,
         modelName: modelName || process.env.GEMINI_MODEL || null,
         customPrompt,
         narratorGender,

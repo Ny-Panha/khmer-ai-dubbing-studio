@@ -1179,8 +1179,9 @@ Follow these strict dubbing translation rules:
 8. Check every option for fluent Khmer grammar, correct spelling, natural punctuation (! / ?), and 100% semantic accuracy.
 
 CRITICAL LANGUAGE MANDATES:
-- ហាមដាច់ខាតកុំឱ្យសល់តួអក្សរចិន (Chinese Hanzi \\u4E00-\\u9FFF) ឬអក្សរអង់គ្លេសនៅក្នុងអត្ថបទបកប្រែខ្មែរ "text" (100% Khmer Script Only)! ពាក្យកម្រិតថាមពល/ក្បាច់គុន (ឧ. 金丹 ➜ ជីនតាន, 化神 ➜ ហ្វាស៊ិន, 元神 ➜ យានស៊ិន) ត្រូវសរសេរជាសូរសព្ទអក្សរខ្មែរ!
-- ហាមដាច់ខាត ១០០% កុំបញ្ចេញតួអក្សរថៃ (Thai Script \\u0E00-\\u0E7F) ឬឡាវសូម្បី ១ តួអក្សរ! ត្រូវប្រើអក្សរខ្មែរសុទ្ធ ១០០%!
+- រក្សាពាក្យ Brand/Tech សកលជា English (微信 ➜ WeChat, 抖音 ➜ TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និងឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin ផ្តើមដោយអក្សរធំ (ឧ. 林峰 ➜ Lin Feng, 章菁菁 ➜ Zhang Jingjing) ដោយបកតែគោរមងារជាខ្មែរ (ឧ. 林总 ➜ លោកប្រធាន Lin, 师兄 ➜ សិស្សច្បង)។
+- ហាមដាច់ខាតកុំឱ្យសល់តួអក្សរចិន (Chinese Hanzi \\u4E00-\\u9FFF), ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer (ដូចជា soursdey, Koman) នៅក្នុងអត្ថបទបកប្រែខ្មែរ "text"! ពាក្យកម្រិតថាមពល/ក្បាច់គុន (ឧ. 金丹 ➜ ជីនតាន, 化神 ➜ ហ្វាស៊ិន, 元神 ➜ យានស៊ិន) ត្រូវសរសេរជាសូរសព្ទអក្សរខ្មែរ!
+- ហាមដាច់ខាត ១០០% កុំបញ្ចេញតួអក្សរថៃ (Thai Script \\u0E00-\\u0E7F) ឬឡាវសូម្បី ១ តួអក្សរ!
 - ត្រូវគោរពចំនួនលេខឱ្យត្រឹមត្រូវ ១០០% (ឧ. 三 = ៣ ហាមបកជា ២)!
 - ពាក្យជេរ/ហៅ (ឧ. 臭猴子) ➜ ខ្មែរសុទ្ធ (អាស្វាស្អុយ, អាស្វាចង្រៃ) និងពាក្យបញ្ជា (ឧ. 滚出来) ➜ ខ្មែរសុទ្ធ (ចេញមក!, ឆាប់ចេញមក!)។
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
@@ -1298,7 +1299,7 @@ All three options must express exactly the same facts, names, relationships and 
       const repairPrompt = [
         "Repair only the requested missing or invalid styles. Translate directly from the exact Chinese source, not a rejected Khmer draft.",
         KHMER_SEMANTIC_FIDELITY_RULES,
-        "All output dialogue must be pure Khmer script, no invented facts, names or honorifics. Preserve every source fact. Return JSON with chinese and options.",
+        "Keep whitelisted English Brand/Tech terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) in English and Chinese character names in Spaced Hanyu Pinyin (Lin Feng, Zhang Jingjing) with Khmer titles; all other dialogue must be natural Khmer script with zero Hanzi, Thai/Lao, general English sentences, or Romanized Khmer. Return JSON with chinese and options.",
         JSON.stringify({ chinese: cleanChinese, context: surroundingContext, speaker: speakerInfo, requested: missing.map(s => ({ style: s.style, issue: rejected.get(s.style) || "MISSING_OPTION" })) })
       ].join("\n");
       const configured = context.fallbackModels || DEFAULT_MODELS;
@@ -1413,7 +1414,9 @@ function detectDuplicateTranslations(segments = []) {
   return segments;
 }
 
-const FORBIDDEN_DIALOGUE_SCRIPT_RE = /[\u4E00-\u9FFF\u3400-\u4DBFA-Za-z\u0E00-\u0E7F\u0E80-\u0EFF]/;
+// Truly forbidden scripts (Chinese Hanzi, Thai, Lao); Latin tokens are validated by validateKhmerTranslationQuality()
+// so whitelisted English Brand/Tech terms and Spaced Hanyu Pinyin character names pass cleanly.
+const FORBIDDEN_DIALOGUE_SCRIPT_RE = /[\u4E00-\u9FFF\u3400-\u4DBF\u0E00-\u0E7F\u0E80-\u0EFF]/;
 
 const COMPACT_DUBBING_PROMPT_HEADER = `You are an expert Chinese-to-Khmer movie dubbing and subtitle translator.
 
@@ -1436,7 +1439,7 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
    - Enemies: អញ, ឯង, ហ្អែង
    - Formal: ខ្ញុំ, លោក, អ្នក
 9. Output Khmer dialogue only. Preserve required identifiers and JSON structure outside the dialogue fields.
-10. Never include Chinese, English, Thai, or Lao characters inside Khmer dialogue.
+10. Keep whitelisted English Brand/Tech terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) in English and Chinese character names in capitalized Spaced Hanyu Pinyin (e.g. Lin Feng, Zhang Jingjing) with Khmer titles (លោកប្រធាន Lin, បងប្រុស Lin Feng). Never include Chinese Hanzi, Thai, Lao, general English sentences, or Romanized Khmer inside Khmer dialogue.
 11. Never add information that does not exist in the original Chinese dialogue.
 12. Do not shorten dialogue unnecessarily when it is already natural and compact.
 13. Expressive Sounds & Emotional Vocalizations (AUTO-COMPACT SAFE):
@@ -1524,6 +1527,9 @@ function validateCompactBatchOutput(inputLines, parsed) {
 
     const quality = validateKhmerTranslationQuality(rawKhmer, expected.sourceChinese, expected);
     if (!quality.valid) {
+      if (quality.code === "FOREIGN_LATIN_LEAK" || quality.code === "FOREIGN_SCRIPT_LEAK") {
+        throw new Error(`Invalid compact dubbing output: non-Khmer script detected (${quality.code}) in cue id "${idKey}"`);
+      }
       throw new Error(`Invalid compact dubbing output: quality check failed (${quality.code}) for cue id "${idKey}"`);
     }
     validatedById.set(idKey, rawKhmer);
@@ -1787,9 +1793,9 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
 
 ## STRICT CORRECTION REQUIRED
 Your previous translation failed a quality check (empty, placeholder, incorrect idiom, malformed numeric fragment, or forbidden script). Re-translate from the original source, preserving all meaning in natural compact spoken Khmer.
-You MUST rewrite EVERY cue below using 100% PURE KHMER SCRIPT ONLY (Unicode U+1780–U+17FF + punctuation/digits).
-- Transliterate ALL place names, character names, and terms into Khmer script (e.g. 滨江 -> ប៊ីនជាំង, 地下停车场 -> ចំណតឡានក្រោមដី, B1 -> ជាន់ក្រោមទី១).
-- ZERO Chinese characters, ZERO English/Latin letters (A-Z, a-z), ZERO Thai/Lao characters.
+You MUST rewrite EVERY cue below in natural Khmer script (Unicode U+1780–U+17FF + punctuation/digits), allowing ONLY whitelisted English Brand/Tech terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) and capitalized Spaced Hanyu Pinyin character names (e.g. Lin Feng, Zhang Jingjing).
+- Translate honorifics/titles into Khmer (e.g. 林总 -> លោកប្រធាន Lin, 地下停车场 -> ចំណតឡានក្រោមដី).
+- ZERO Chinese characters, ZERO Thai/Lao characters, ZERO general English sentences, ZERO Romanized Khmer (e.g. soursdey, Koman).
 
 ## Input Cues to Fix (${rescueLines.length} cue(s))
 ${JSON.stringify(rescueLines, null, 2)}

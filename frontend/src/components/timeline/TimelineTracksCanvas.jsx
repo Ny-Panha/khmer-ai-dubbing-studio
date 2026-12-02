@@ -357,14 +357,20 @@ function TimelineTracksCanvas({
       const clientWidth = container.clientWidth || 1200;
       const safePps = pps > 0 ? pps : 45;
 
-      // Buffer ~8 seconds or 35% of viewport width for zero pop-in during 60fps playback
-      const bufferSec = Math.max(8.0, (clientWidth * 0.35) / safePps);
-      const start = Math.max(0, (scrollLeft / safePps) - bufferSec);
-      const end = ((scrollLeft + clientWidth) / safePps) + bufferSec;
+      // Generous overscan + hysteresis avoids frequent React DOM/filmstrip re-renders during zoomed 60fps playback
+      const viewStart = scrollLeft / safePps;
+      const viewEnd = (scrollLeft + clientWidth) / safePps;
+      const bufferSec = Math.max(8.0, (clientWidth * 0.65) / safePps);
+      const start = Math.max(0, viewStart - bufferSec);
+      const end = viewEnd + bufferSec;
 
       setVisibleRange((prev) => {
-        // 2.0s hysteresis prevents continuous canvas DOM re-renders while playhead scrolls during playback
-        if (Math.abs(prev.start - start) < 2.0 && Math.abs(prev.end - end) < 2.0) {
+        const margin = Math.max(2.0, bufferSec * 0.25);
+        const stillComfortablyCovered =
+          prev.end > prev.start &&
+          (prev.start <= 0.01 || viewStart >= prev.start + margin) &&
+          viewEnd <= prev.end - margin;
+        if (stillComfortablyCovered || (Math.abs(prev.start - start) < 2.0 && Math.abs(prev.end - end) < 2.0)) {
           return prev;
         }
         return { start, end };
@@ -614,12 +620,13 @@ function TimelineTracksCanvas({
     const pendingMarker = isGeneratingVoice ? ' • ⏳ កំពុងបង្កើត...' : (!hasAudio ? ' • គ្មានសំឡេង' : '');
     const khmerPreview = (seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || '').trim();
     const speakerGenderLabel = isFemale ? 'ស្រី' : 'ប្រុស';
+    const cleanFallbackRoleLabel = isFemale ? 'តួស្រី' : 'តួប្រុស';
     const clipSpeakerLabel = !isPlaceholderName
       ? `${speakerName} (${speakerGenderLabel})${isReviewNeeded ? ' ⚠' : ''}`
-      : `មិនស្គាល់:${shortUnknownId} (${speakerGenderLabel}) ⚠`;
+      : `${cleanFallbackRoleLabel} (${speakerGenderLabel})${seg.speakerReviewNeeded ? ' ⚠' : ''}`;
     const speakerTooltipLabel = !isPlaceholderName
       ? `${speakerName}${isReviewNeeded ? ' ⚠️ ត្រូវការពិនិត្យ' : ''}`
-      : `មិនស្គាល់ [${seg.characterId || seg.speakerId || shortUnknownId}] (${speakerGenderLabel})`;
+      : `${cleanFallbackRoleLabel} (${speakerGenderLabel})`;
 
     // Responsive Clip Label Rendering based on calculated clip pixel width (clipWidthPx = audioWidth):
     // - clipWidthPx < 48px: compact badge "#6" centered, hiding speaker details so it never clips awkwardly

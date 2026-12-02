@@ -1,9 +1,13 @@
 import { parseTimeToSeconds } from './timestampUtils.js';
 
+export const ACOUSTIC_SAFETY_CUSHION_SEC = 0.045; // 45ms acoustic safety cushion (within 35ms–50ms)
+export const MIN_ACOUSTIC_SAFETY_CUSHION_SEC = 0.035; // 35ms hard floor protecting Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
+
 /**
  * Scan decoded Web Audio PCM channel buffers to locate the exact leading silence
- * duration (dead Edge TTS padding) while preserving an acoustic cushion so
- * initial aspirated Khmer consonants (ក ខ ច ឆ ត ថ ប ផ ស) never clip.
+ * duration (dead Edge TTS padding) while preserving an acoustic safety cushion
+ * (default 45ms, floor >= 35ms) so initial aspirated Khmer consonants
+ * (ក ខ ច ឆ ត ថ ប ផ ស) never clip or sound choppy.
  *
  * @param {Array<Float32Array|Array<number>>} channels
  * @param {number} sampleRate
@@ -12,10 +16,10 @@ import { parseTimeToSeconds } from './timestampUtils.js';
  */
 export function findLeadingSilenceFromChannels(channels, sampleRate, options = {}) {
   const {
-    threshold = 0.0045,
+    threshold = 0.003,
     maxScanSec = 0.65,
-    minSilenceSec = 0.055,
-    cushionSec = 0.025,
+    minSilenceSec = 0.075,
+    cushionSec = ACOUSTIC_SAFETY_CUSHION_SEC,
     maxSkipSec = 0.35,
   } = options;
 
@@ -44,11 +48,63 @@ export function findLeadingSilenceFromChannels(channels, sampleRate, options = {
 
   if (firstSoundIdx === -1) return 0;
 
+  const safeCushion = Math.max(MIN_ACOUSTIC_SAFETY_CUSHION_SEC, Number(cushionSec) || ACOUSTIC_SAFETY_CUSHION_SEC);
   const onsetSec = firstSoundIdx / sampleRate;
   if (onsetSec <= minSilenceSec) return 0;
 
-  const skip = Math.min(maxSkipSec, Math.max(0, onsetSec - cushionSec));
+  const skip = Math.min(maxSkipSec, Math.max(0, onsetSec - safeCushion));
   return parseFloat(skip.toFixed(3));
+}
+
+/**
+ * Scan decoded Web Audio PCM channel buffers from the end to find trailing dead silence
+ * while preserving an acoustic safety cushion (default 45ms, floor >= 35ms) so final
+ * Khmer syllables and tail consonants never cut off abruptly.
+ *
+ * @param {Array<Float32Array|Array<number>>} channels
+ * @param {number} sampleRate
+ * @param {Object} [options]
+ * @returns {number} Trailing dead silence seconds safe to trim (0 if within cushion)
+ */
+export function findTrailingSilenceFromChannels(channels, sampleRate, options = {}) {
+  const {
+    threshold = 0.003,
+    maxScanSec = 1.2,
+    minSilenceSec = 0.090,
+    cushionSec = ACOUSTIC_SAFETY_CUSHION_SEC,
+  } = options;
+
+  if (!Array.isArray(channels) || channels.length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) {
+    return 0;
+  }
+
+  let totalLen = Infinity;
+  for (let c = 0; c < channels.length; c++) {
+    const ch = channels[c];
+    if (!ch || typeof ch.length !== 'number') return 0;
+    if (ch.length < totalLen) totalLen = ch.length;
+  }
+  if (!Number.isFinite(totalLen) || totalLen <= 0) return 0;
+
+  const scanStart = Math.max(0, totalLen - Math.floor(sampleRate * maxScanSec));
+  let lastSoundIdx = -1;
+  for (let i = totalLen - 1; i >= scanStart; i--) {
+    for (let c = 0; c < channels.length; c++) {
+      if (Math.abs(channels[c][i]) >= threshold) {
+        lastSoundIdx = i;
+        break;
+      }
+    }
+    if (lastSoundIdx !== -1) break;
+  }
+
+  if (lastSoundIdx === -1) return 0;
+
+  const safeCushion = Math.max(MIN_ACOUSTIC_SAFETY_CUSHION_SEC, Number(cushionSec) || ACOUSTIC_SAFETY_CUSHION_SEC);
+  const trailingSec = (totalLen - 1 - lastSoundIdx) / sampleRate;
+  if (trailingSec <= minSilenceSec) return 0;
+
+  return parseFloat(Math.max(0, trailingSec - safeCushion).toFixed(3));
 }
 
 /**

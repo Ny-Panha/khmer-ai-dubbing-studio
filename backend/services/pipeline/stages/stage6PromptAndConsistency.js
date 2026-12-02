@@ -3,8 +3,9 @@ const path = require('path');
 const crypto = require('crypto');
 const { formatSecondsToTimecode } = require('../pipelineTypes');
 const { detectSpeakerGender, reconcileCharacterVoices } = require('../../../models/speakerRegistry');
+const { toAsciiPinyinSlug } = require('../../../utils/pinyinSpeakerUtils');
 const { isAuthOrInvalidKeyError, isQuotaOrRateLimitError } = require('../../geminiKeyManager');
-const { DUBBING_CASCADE_MODELS } = require('../../geminiModelCatalog');
+const { TRANSLATION_CASCADE_MODELS, isFlashLiteModel } = require('../../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
   KHMER_TRANSLATION_POLICY_VERSION,
@@ -140,8 +141,8 @@ function setCachedTranslation(chineseSource, {
   } catch (_) {}
 }
 
-// Full Gemini cascade matching Shared Catalog (all 10 usable dubbing models)
-const STAGE6_CASCADE_MODELS = DUBBING_CASCADE_MODELS;
+// Stage 6 Translation Cascade: strictly strong full Flash models only (never falls back to flash-lite)
+const STAGE6_CASCADE_MODELS = TRANSLATION_CASCADE_MODELS;
 
 function sanitizeStage6ErrorMsg(err) {
   return String(err?.message || err || 'Unknown error')
@@ -194,6 +195,8 @@ function cleanKhmerSpokenText(str = '') {
     .replace(/กู/g, 'អញ')
     .replace(/[\u0E00-\u0E7F]+/g, '')
     .replace(/[\u0E80-\u0EFF]+/g, '')
+    .replace(/([A-Za-z\u00C0-\u024F])([\u1780-\u17D3\u17DD\u17E0-\u17E9])/g, '$1 $2')
+    .replace(/([\u1780-\u17D3\u17DD\u17E0-\u17E9])([A-Za-z\u00C0-\u024F])/g, '$1 $2')
     .replace(/\s{2,}/g, ' ')
     .trim();
 }
@@ -439,7 +442,8 @@ function deriveVoiceFromGender(gender = 'unknown') {
 }
 
 function buildSafeSpeakerId(speakerName = '', voiceGender = 'unknown', fallbackIndex = 0) {
-  const cleanName = String(speakerName || '').trim()
+  const rawTrim = String(speakerName || '').trim();
+  const cleanName = toAsciiPinyinSlug(rawTrim) || rawTrim
     .replace(/[^\p{L}\p{M}\p{N}]+/gu, '_')
     .replace(/^_+|_+$/g, '')
     .toLowerCase();
@@ -1253,12 +1257,15 @@ function isTimeoutLikeError(err) {
   );
 }
 
-function buildStage6OrderedModels(preferredModel = 'gemini-3.5-flash-lite', fallbackModels = STAGE6_CASCADE_MODELS, retiredModels = null, quotaDemotedModels = null, poolKeys = []) {
+function buildStage6OrderedModels(preferredModel = STAGE6_CASCADE_MODELS[0], fallbackModels = STAGE6_CASCADE_MODELS, retiredModels = null, quotaDemotedModels = null, poolKeys = []) {
   const seen = new Set();
   const list = [];
-  for (const m of [preferredModel, ...(Array.isArray(fallbackModels) ? fallbackModels : STAGE6_CASCADE_MODELS)]) {
+  const rawFallbacks = Array.isArray(fallbackModels) ? fallbackModels : STAGE6_CASCADE_MODELS;
+  for (const m of [preferredModel, ...rawFallbacks, ...STAGE6_CASCADE_MODELS]) {
     const cleanM = String(m || '').trim();
     if (!cleanM || seen.has(cleanM)) continue;
+    // Strictly forbid flash-lite models in Stage 6 translation (weak Khmer & narrative context)
+    if (isFlashLiteModel(cleanM)) continue;
     if (retiredModels && retiredModels.has(cleanM)) continue;
     seen.add(cleanM);
     list.push(cleanM);

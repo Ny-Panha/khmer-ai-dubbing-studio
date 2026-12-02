@@ -36,6 +36,7 @@ const { ensurePipelineWorkerRegistered } = require("./services/pipeline/jobWorke
 // Middlewares & Modular Route Handlers
 const { registerLiveDotenvFiles } = require("./services/geminiKeyManager.js");
 const { killAllProcesses } = require("./utils/processRegistry.js");
+const { shutdownPersistentWorker } = require("./services/pythonEdgeTts.js");
 const { cancelAllBatchExportJobs } = require("./services/batchExportService.js");
 const { validateJsonBodyEnvelope } = require("./middleware/validateRequest.js");
 const mediaStreamMiddleware = require("./middleware/mediaStream.js");
@@ -152,6 +153,10 @@ if (require.main === module) {
 
     try {
       cancelAllBatchExportJobs();
+    } catch (_) {}
+
+    try {
+      shutdownPersistentWorker();
     } catch (_) {}
 
     try {

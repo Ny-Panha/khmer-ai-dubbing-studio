@@ -566,6 +566,8 @@ export class WebAudioScheduler {
     this.suspendedSinceMs = null;
 
     this.lastVideoTime = timelineNow;
+    // Follow ONLY the global video timeline clock (1.0x normal preview) — NEVER multiply
+    // per-segment speed/appliedSpeed here because FFmpeg atempo is already baked once into the clip MP3.
     const effectiveRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1.0;
     this.lastPlaybackRate = effectiveRate;
 

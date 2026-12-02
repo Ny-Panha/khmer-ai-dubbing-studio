@@ -309,9 +309,9 @@ export async function killSeparationApi({ videoPath = '', jobId = '', seriesId =
 }
 
 /**
- * Auto-Fit Speech Speed (1.05x - 1.50x) for red/overflowing/trimmed clips
+ * Auto-Fit Speech Speed (1.05x - 1.20x max) for red/overflowing/trimmed clips
  */
-export async function autoFitSpeechSpeedApi({ seriesId, episodeId, maxSpeed = 1.50, targetSegmentIds = null, segments = null } = {}) {
+export async function autoFitSpeechSpeedApi({ seriesId, episodeId, maxSpeed = 1.18, targetSegmentIds = null, segments = null } = {}) {
   const res = await fetch('/api/audio/autofit-speed', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

@@ -51,8 +51,8 @@ def parse_args():
     parser.add_argument("--det_limit_side_len", type=int, default=320, help="Max detection side length (default 320 for accuracy & speed balance)")
     parser.add_argument("--roi_ymin", type=float, default=0.70, help="Normalized Y min for bottom subtitle safe zone")
     parser.add_argument("--roi_ymax", type=float, default=1.00, help="Normalized Y max for bottom subtitle safe zone")
-    parser.add_argument("--roi_xmin", type=float, default=0.00, help="Normalized X min for bottom subtitle safe zone")
-    parser.add_argument("--roi_xmax", type=float, default=1.00, help="Normalized X max for bottom subtitle safe zone")
+    parser.add_argument("--roi_xmin", type=float, default=0.08, help="Normalized X min for bottom-center subtitle safe zone")
+    parser.add_argument("--roi_xmax", type=float, default=0.92, help="Normalized X max for bottom-center subtitle safe zone")
     parser.add_argument("--intra_op_num_threads", type=int, default=2, help="ONNXRuntime intra_op_num_threads (default 2 for optimal CPU performance)")
     return parser.parse_args()
 
@@ -102,19 +102,29 @@ WATERMARK_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 CORNER_ID_WATERMARK_RE = re.compile(r"^[\u4e00-\u9fa5A-Za-z_-]{1,8}\d{3,}$")
+# Chinese vehicle license plates (e.g. 闽A·52360, 京A88888, 粤B-D12345, or OCR-dropped province A-52360)
+LICENSE_PLATE_RE = re.compile(
+    r"^[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领军海空]?[A-Za-z][·•.\-\s]?[A-Za-z0-9]{4,7}$"
+)
+PURE_LATIN_ALNUM_PROP_RE = re.compile(r"^[A-Za-z0-9·•.\-_/:+#@\s]+$")
 
 
 def is_corner_watermark_item(it: dict) -> bool:
-    """Reject platform watermarks, pure-numeric HUD counters, and extreme-corner props/creator IDs."""
+    """Reject platform watermarks, license plates, pure-numeric/Latin props, and extreme-corner artifacts."""
     txt = it.get("text", "")
     if not txt:
         return True
     if WATERMARK_TEXT_RE.search(txt):
         return True
-    # Pure numbers/decimal HUD counters (e.g. "587.46") are never Chinese dialogue
+    # Reject Chinese car license plates anywhere in the frame (e.g. 闽A·52360, A-52360)
+    if LICENSE_PLATE_RE.match(txt.strip()):
+        return True
+    # Pure numbers/decimal HUD counters (e.g. "587.46") or zero-Hanzi Latin/code props (e.g. "A-52360", "EXIT")
     if re.match(r"^[\d.,:%+\-/\s|]+$", txt):
         return True
     has_hanzi = bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fa5]", txt))
+    if not has_hanzi and PURE_LATIN_ALNUM_PROP_RE.match(txt.strip()):
+        return True
     # Reject low-confidence 1-char noise or off-center 1-char non-Hanzi artifacts,
     # while preserving confident single-character Chinese dialogue replies (e.g. 一, 嗯, 谁).
     if len(txt) == 1 and (it.get("conf", 0.0) < 0.80 or (not has_hanzi and not it.get("is_centered"))):
@@ -124,9 +134,9 @@ def is_corner_watermark_item(it: dict) -> bool:
     if in_extreme_x_corner and in_extreme_y_corner:
         if CORNER_ID_WATERMARK_RE.match(txt) or re.search(r"[A-Za-z0-9@]", txt):
             return True
-    # Reject isolated low-ROI side-edge overhang fragments (1-2 chars belonging to a vertical side card
-    # protruding slightly into the bottom dialogue crop without any horizontal dialogue context)
-    if len(txt) <= 2 and (it["x_max"] <= 0.25 or it["x_min"] >= 0.75) and not it.get("is_centered"):
+    # Mark isolated far-left / far-right non-centered text (shop signs, car plates, side cards)
+    # for removal unless a centered horizontal dialogue neighbor shares the same subtitle row.
+    if (it["x_max"] <= 0.30 or it["x_min"] >= 0.70) and not it.get("is_centered"):
         it["is_side_fragment_candidate"] = True
     return False
 

@@ -32,6 +32,8 @@ const {
   stripDecorativeSubtitleNoise,
   stripRepeatedLeadingTimeCardPrefix,
   sameSubtitleText,
+  isSingleCharOcrFlickerMatch,
+  shouldPreferFlickerReplacement,
   isExactChineseSubtitleMatch,
   areChineseTextsEquivalent,
   CASCADE_VISION_MODELS,
@@ -128,17 +130,20 @@ async function extractChineseSubtitles({
   isFastOcrMode = false,
   generationMode = null,
   strictOcrReviewGate = false,
+  ocrOnly = false,
 }) {
   const fastOcrActive = Boolean(
     isFastOcrMode ||
+    ocrOnly ||
     generationMode === 'fast_ocr' ||
+    generationMode === 'ocr_only' ||
     process.env.FAST_OCR_MODE === 'true'
   );
   const isFastOcr = fastOcrActive;
-  const ocrEngineMode = resolveOcrEngineMode({ ocrMode, enableLocalOcr });
-  const effectiveEnableLocalOcr = ocrEngineMode === OCR_ENGINE_MODES.HYBRID;
+  const ocrEngineMode = ocrOnly ? OCR_ENGINE_MODES.HYBRID : resolveOcrEngineMode({ ocrMode, enableLocalOcr });
+  const effectiveEnableLocalOcr = ocrOnly || ocrEngineMode === OCR_ENGINE_MODES.HYBRID;
   let activeWorkingModel = modelName || geminiQuotaTracker.getPreferredPrimaryModel(CASCADE_VISION_MODELS[0]);
-  const effectiveModel = activeWorkingModel;
+  const effectiveModel = (ocrOnly && !aiClient) ? 'rapidocr-local-only' : activeWorkingModel;
   const checkAbort = () => {
     if (signal?.aborted) {
       throw createAbortError('Stage 3 OCR aborted');
@@ -150,7 +155,7 @@ async function extractChineseSubtitles({
   if (!videoPath || !fs.existsSync(videoPath)) {
     throw new Error(`[Stage 3 Extract Subtitles] Video file not found: ${videoPath}`);
   }
-  if (!aiClient) {
+  if (!aiClient && !ocrOnly) {
     throw new Error('[Stage 3 Extract Subtitles] Gemini AI client is required');
   }
 
@@ -872,6 +877,42 @@ async function extractChineseSubtitles({
     // 3. Adaptive Batch Scheduler with Per-Batch Checkpointing & Concurrency Backoff
     const INITIAL_BATCH_SIZE = fastOcrActive ? 10 : 15;
 
+    // Local-only fallback when ocrOnly has no Gemini client configured;
+    // when aiClient IS present in ocrOnly mode, Gemini Vision verifies uncertain Chinese subtitle frames normally.
+    if (ocrOnly && !aiClient) {
+      for (const f of framesToAnalyze) {
+        const t = parseFloat(f.timestampSec.toFixed(2));
+        if (completedMap.has(t)) continue;
+        const localRow = localReads.get(t);
+        const rawTxt = localRow?.hasText ? stripDecorativeSubtitleNoise(localRow.chineseText || localRow.textZh || '') : '';
+        const hasHanzi = Boolean(rawTxt && hasChineseHanzi(rawTxt));
+        completedMap.set(t, {
+          timestampSec: t,
+          reportedSec: t,
+          hasText: hasHanzi,
+          textZh: hasHanzi ? rawTxt : '',
+          chineseText: hasHanzi ? rawTxt : '',
+          confidence: localRow?.confidence || (hasHanzi ? 0.8 : 0.7),
+          isSharp: true,
+          position: localRow?.position || 'bottom_subtitle',
+          visualGender: 'unknown',
+          speakerGender: 'UNKNOWN',
+          speakerVisualHint: '',
+          deliveryType: 'dialogue',
+          genderConfidence: 0.5,
+          ocrStatus: hasHanzi ? 'verified_local' : 'verified_empty',
+          isVerified: true,
+          isVerifiedEmpty: !hasHanzi,
+          ocrFailed: false,
+          reviewNeeded: false,
+          uncertainOcr: false,
+          ocrEngine: 'rapidocr-local',
+        });
+        unresolvedMap.delete(t);
+        localVerifiedCount++;
+      }
+    }
+
     // Filter candidate frames against completed observations from checkpoint / local OCR
     const pendingFrames = framesToAnalyze.filter((f) => {
       const t = parseFloat(f.timestampSec.toFixed(2));
@@ -1128,6 +1169,41 @@ async function extractChineseSubtitles({
       }
     }
     geminiVerificationMs = Date.now() - geminiBatchStart;
+
+    // In Chinese-SRT-only mode, if any Gemini Vision batch failed (e.g. brief quota exhaustion),
+    // gracefully recover from local RapidOCR reads so no subtitle cues are dropped.
+    if (ocrOnly && unresolvedMap.size > 0) {
+      for (const [t] of Array.from(unresolvedMap.entries())) {
+        const localRow = localReads.get(t);
+        if (!localRow) continue;
+        const rawTxt = localRow.hasText ? stripDecorativeSubtitleNoise(localRow.chineseText || localRow.textZh || '') : '';
+        const hasHanzi = Boolean(rawTxt && hasChineseHanzi(rawTxt));
+        completedMap.set(t, {
+          timestampSec: t,
+          reportedSec: t,
+          hasText: hasHanzi,
+          textZh: hasHanzi ? rawTxt : '',
+          chineseText: hasHanzi ? rawTxt : '',
+          confidence: localRow.confidence || (hasHanzi ? 0.78 : 0.7),
+          isSharp: true,
+          position: localRow.position || 'bottom_subtitle',
+          visualGender: 'unknown',
+          speakerGender: 'UNKNOWN',
+          speakerVisualHint: '',
+          deliveryType: 'dialogue',
+          genderConfidence: 0.5,
+          ocrStatus: hasHanzi ? 'verified_local_fallback' : 'verified_empty',
+          isVerified: true,
+          isVerifiedEmpty: !hasHanzi,
+          ocrFailed: false,
+          reviewNeeded: false,
+          uncertainOcr: false,
+          ocrEngine: 'rapidocr-local-fallback',
+        });
+        unresolvedMap.delete(t);
+        localVerifiedCount++;
+      }
+    }
 
     // Account for all candidate frames:
     for (const c of candidateTimestamps) {
@@ -1798,15 +1874,21 @@ async function extractChineseSubtitles({
       const prev = visualSegments[visualSegments.length - 1];
       const gap = parseFloat((cue.startSec - prev.endSec).toFixed(2));
       const isAdjacent = gap <= 0.25;
-      const isEquivalent = isExactChineseSubtitleMatch(prev.originalChineseText, cue.originalChineseText);
+      const isExact = isExactChineseSubtitleMatch(prev.originalChineseText, cue.originalChineseText);
+      const isFlicker = !isExact && isSingleCharOcrFlickerMatch(prev.originalChineseText, cue.originalChineseText);
+      const isEquivalent = isExact || isFlicker;
       const hasInterveningEmpty = gap > 0.05 && rawObservations.some(
         (o) => o.isVerifiedEmpty && o.timestampSec > prev.endSec + 0.02 && o.timestampSec < cue.startSec - 0.02
       );
 
       if (isAdjacent && isEquivalent && !hasInterveningEmpty) {
+        const prevDur = Math.max(0, (prev.endSec || 0) - (prev.startSec || 0));
+        const cueDur = Math.max(0, (cue.endSec || 0) - (cue.startSec || 0));
         prev.endSec = Math.max(prev.endSec, cue.endSec);
         prev.duration = parseFloat((prev.endSec - prev.startSec).toFixed(2));
-        if (cue.originalChineseText.length > prev.originalChineseText.length) {
+        const preferCueText = cue.originalChineseText.length > prev.originalChineseText.length ||
+          (isFlicker && shouldPreferFlickerReplacement(prev.originalChineseText, cue.originalChineseText, prevDur, cueDur));
+        if (preferCueText) {
           prev.originalChineseText = cue.originalChineseText;
           prev.chineseText = cue.originalChineseText;
           prev.textZh = cue.originalChineseText;

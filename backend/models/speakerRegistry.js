@@ -3,6 +3,13 @@
  * Multi-character drama dialogue voice assignments & Majority-Vote consistency
  */
 
+const {
+  chineseNameToPinyin,
+  stripPinyinDiacritics,
+  toAsciiPinyinSlug,
+  hasChineseCharacters,
+} = require("../utils/pinyinSpeakerUtils");
+
 const FEMALE_KEYWORDS = [
   // ភាសាខ្មែរ (ងារ, តួនាទី, សាច់ញាតិ)
   "ស្រី", "នារី", "ស្ត្រី", "កញ្ញា", "អ្នកនាង", "អ្នកនាងតូច", "អ្នកស្រី", "លោកស្រី", "ជំទាវ",
@@ -21,6 +28,13 @@ const FEMALE_KEYWORDS = [
   "姐姐", "妹妹", "姐", "妹", "女儿", "妻子", "老婆", "闺蜜", "媳妇", "公主", "皇后", "皇太后", "太后",
   "王妃", "妃", "贵妃", "娘娘", "丫鬟", "婢女", "师姐", "师妹", "师太", "仙子", "仙女", "侍女", "医女",
   "臣妾", "奴婢", "本宫", "本妃",
+  // Pinyin Titles / Kinship Cues (matched after diacritic stripping)
+  "xiaojie", "xiao jie", "daxiaojie", "da xiao jie", "furen", "fu ren", "taitai", "tai tai",
+  "jiejie", "jie jie", "meimei", "mei mei", "mama", "ayi", "a yi", "nainai", "nai nai",
+  "waipo", "wai po", "popo", "po po", "gugu", "gu gu", "gongzhu", "gong zhu",
+  "huanghou", "huang hou", "taihou", "tai hou", "wangfei", "wang fei", "guifei", "gui fei",
+  "niangniang", "niang niang", "guniang", "gu niang", "yahuan", "ya huan",
+  "shijie", "shi jie", "shimei", "shi mei", "nuzhu", "nvzhu", "nu zhu", "nv zhu", "nushi", "nvshi",
   // ភាសាអង់គ្លេស (English Cues)
   "female", "woman", "girl", "lady", "miss", "ms", "mrs", "madam", "ma'am",
   "mother", "mom", "mum", "grandma", "grandmother", "aunt", "sister", "daughter",
@@ -43,6 +57,14 @@ const MALE_KEYWORDS = [
   "哥哥", "弟弟", "大哥", "哥", "弟", "儿子", "丈夫", "老公", "殿下", "太子", "皇上", "皇帝", "王爷", "陛下",
   "将军", "侍卫", "保镖", "师兄", "师弟", "师尊", "师父", "大师", "旁白", "太监", "掌柜", "刺客", "大人",
   "朕", "本王", "本尊", "本座", "微臣", "老夫",
+  // Pinyin Titles / Kinship Cues (matched after diacritic stripping)
+  "xiansheng", "xian sheng", "zongcai", "zong cai", "laoban", "lao ban", "dongshizhang",
+  "shaoye", "shao ye", "gongzi", "gong zi", "wangye", "wang ye", "huangshang", "huang shang",
+  "huangdi", "huang di", "taizi", "tai zi", "gege", "ge ge", "didi", "di di", "dage", "da ge",
+  "baba", "shushu", "shu shu", "yeye", "ye ye", "waigong", "wai gong", "bofu", "bo fu",
+  "jiangjun", "jiang jun", "daren", "da ren", "shiwei", "shi wei",
+  "shixiong", "shi xiong", "shidi", "shi di", "shifu", "shi fu", "shizun", "shi zun",
+  "nanzhu", "nan zhu", "laoye", "lao ye",
   // ភាសាអង់គ្លេស (English Cues)
   "male", "man", "boy", "gentleman", "mr", "sir", "boss", "ceo", "president", "chairman",
   "father", "dad", "grandpa", "grandfather", "uncle", "brother", "son", "husband",
@@ -278,18 +300,27 @@ function detectSpeakerGender(speakerName = "", explicitGender = "", khmerText = 
 
   const cleanName = String(speakerName || "").toLowerCase().trim();
   if (cleanName) {
+    const foldedName = stripPinyinDiacritics(cleanName);
     // 1. ពិនិត្យពាក្យគន្លឹះភេទស្រីមុនគេ (ការពារពាក្យ "លោកស្រី" ឬ "ម្ចាស់បងស្រី" កុំឱ្យច្រឡំជាមួយ "លោក" ឬ "ម្ចាស់បង")
     for (const kw of FEMALE_KEYWORDS) {
-      if (matchesSpeakerKeyword(cleanName, kw)) {
+      if (matchesSpeakerKeyword(cleanName, kw) || (foldedName !== cleanName && matchesSpeakerKeyword(foldedName, kw))) {
         return "FEMALE";
       }
+    }
+    // Tone-specific Pinyin kinship suffix (e.g. "Chén Jiě" from 陈姐, avoids "Lǐ Jié" 李杰)
+    if (/(?:^|\s)jiě$/u.test(cleanName)) {
+      return "FEMALE";
     }
 
     // 2. ពិនិត្យពាក្យគន្លឹះភេទប្រុស
     for (const kw of MALE_KEYWORDS) {
-      if (matchesSpeakerKeyword(cleanName, kw)) {
+      if (matchesSpeakerKeyword(cleanName, kw) || (foldedName !== cleanName && matchesSpeakerKeyword(foldedName, kw))) {
         return "MALE";
       }
+    }
+    // Tone-specific Pinyin title/kinship suffix (e.g. "Lù Zǒng" 陆总, "Zhāng Gē" 张哥, "Wú Shū" 吴叔)
+    if (/(?:^|\s)(?:zǒng|gē|shū)$/u.test(cleanName)) {
+      return "MALE";
     }
   }
 
@@ -354,7 +385,14 @@ function normalizeSpeakerName(rawSpeaker = "", gender = "male") {
     "小姐": "កញ្ញា",
   };
 
-  return mapDict[trimmed.toLowerCase()] || mapDict[trimmed] || trimmed;
+  const mapped = mapDict[trimmed.toLowerCase()] || mapDict[trimmed];
+  if (mapped) return mapped;
+
+  // Universal Chinese character name -> Tone-marked Pinyin (e.g. "林川" -> "Lín Chuān", "章菁菁" -> "Zhāng Jīngjīng")
+  if (hasChineseCharacters(trimmed)) {
+    return chineseNameToPinyin(trimmed);
+  }
+  return trimmed;
 }
 
 /**
@@ -394,7 +432,7 @@ function buildCharacterId(speakerName = "", speakerId = "", { isGeneric = false,
   const cleanName = String(speakerName || "").trim();
   const isUnresolved = !cleanName || isPlaceholderSpeakerName(cleanName);
   if (!isUnresolved && !isGeneric && !isEpisodic) {
-    const safeSlug = cleanName
+    const safeSlug = toAsciiPinyinSlug(cleanName) || cleanName
       .replace(/[^\p{L}\p{M}\p{N}]+/gu, "_")
       .replace(/^_+|_+$/g, "")
       .toLowerCase();
@@ -533,8 +571,10 @@ function syncSegmentsWithSpeakerRegistry(segments = [], customSpeakerVoiceMap = 
       
       // Generic/broadcast identities (ប្រព័ន្ធ, narrators, system announcements) & placeholders ('តួអង្គ', spk_ocr_*)
       // must NOT inherit gender/voice blindly from bare-name or positional series map entries.
-      const compactSpeakerName = speakerName.replace(/\s+/g, "").toLowerCase();
-      const compactRawName = rawSpeaker.replace(/\s+/g, "").toLowerCase();
+      const compactSpeakerName = stripPinyinDiacritics(speakerName).replace(/\s+/g, "").toLowerCase();
+      const compactRawName = stripPinyinDiacritics(rawSpeaker).replace(/\s+/g, "").toLowerCase();
+      const speakerPinyinSlug = toAsciiPinyinSlug(speakerName);
+      const rawPinyinSlug = toAsciiPinyinSlug(rawSpeaker);
       const segCharId = String(seg.characterId || "").trim();
       const isValidSeriesEntry = (entry) => {
         if (!entry || typeof entry !== "object") return false;
@@ -548,19 +588,26 @@ function syncSegmentsWithSpeakerRegistry(segments = [], customSpeakerVoiceMap = 
             if (!isValidSeriesEntry(entry)) return false;
             if (isGenericSpeakerName(entry.name || entry.speakerName)) return false;
             if (segCharId && entry.characterId && entry.characterId === segCharId) return true;
-            const candidates = [entry.name, entry.speakerName, entry.khmerName, ...(Array.isArray(entry.aliases) ? entry.aliases : [])]
-              .filter(Boolean)
-              .map((v) => String(v).replace(/\s+/g, "").toLowerCase());
-            return candidates.includes(compactSpeakerName) || candidates.includes(compactRawName);
+            const rawCandidates = [entry.name, entry.speakerName, entry.khmerName, entry.chineseName, ...(Array.isArray(entry.aliases) ? entry.aliases : [])].filter(Boolean);
+            const candidates = rawCandidates.map((v) => stripPinyinDiacritics(v).replace(/\s+/g, "").toLowerCase());
+            if (candidates.includes(compactSpeakerName) || candidates.includes(compactRawName)) return true;
+            if (speakerPinyinSlug || rawPinyinSlug) {
+              const slugCandidates = rawCandidates.map((v) => toAsciiPinyinSlug(v)).filter(Boolean);
+              if ((speakerPinyinSlug && slugCandidates.includes(speakerPinyinSlug)) || (rawPinyinSlug && slugCandidates.includes(rawPinyinSlug))) {
+                return true;
+              }
+            }
+            return false;
           })
         : null;
       
       // Only match explicit gender-qualified generic IDs (e.g. spk_female_ប្រព័ន្ធ), never bare 'ប្រព័ន្ធ' or positional spk_ocr_*
       const isGenderQualifiedGenericId = isGenericSpeakerName(speakerName) && /^spk_(?:female|male)_/i.test(spkKey);
+      const canonicalSpkSlugId = (!isGenericName && !isPlaceholderRaw) ? getSpeakerId(speakerName) : null;
       let seriesEntry = null;
       if (!isPlaceholderRaw && !isPositionalId) {
         if (!isGenericName) {
-          const directCand = seriesMap[spkKey] || seriesMap[speakerName] || seriesMap[rawSpeaker] || seriesAliasMatch;
+          const directCand = seriesMap[spkKey] || (canonicalSpkSlugId ? seriesMap[canonicalSpkSlugId] : null) || seriesMap[speakerName] || seriesMap[rawSpeaker] || seriesAliasMatch;
           seriesEntry = isValidSeriesEntry(directCand) ? directCand : null;
         } else if (isGenderQualifiedGenericId) {
           const qualifiedCand = seriesMap[spkKey];
@@ -571,12 +618,13 @@ function syncSegmentsWithSpeakerRegistry(segments = [], customSpeakerVoiceMap = 
       const isSeriesSource = Boolean(seriesEntry && (seriesEntry.khmerVoiceId || seriesEntry.voiceId));
       const customVoice =
         customMap[spkKey] ||
-        (!isGenericName ? customMap[speakerName] : null) ||
+        (canonicalSpkSlugId ? customMap[canonicalSpkSlugId] : null) ||
+        (!isGenericName ? (customMap[speakerName] || customMap[rawSpeaker]) : null) ||
         (isSeriesSource ? (seriesEntry.khmerVoiceId || seriesEntry.voiceId) : null) ||
         (!isSegUserOverridden && seg.voiceAssignmentSource === "manual" ? (seg.khmerVoiceId || seg.voiceId || seg.voice) : null) ||
         (!isSegUserOverridden && seg.voiceOverride ? seg.voiceOverride : null);
 
-      const isManual = Boolean((!isSegUserOverridden && (seg.voiceAssignmentSource === "manual" || seg.voiceOverride)) || customMap[spkKey] || (!isGenericName && customMap[speakerName]));
+      const isManual = Boolean((!isSegUserOverridden && (seg.voiceAssignmentSource === "manual" || seg.voiceOverride)) || customMap[spkKey] || (canonicalSpkSlugId && customMap[canonicalSpkSlugId]) || (!isGenericName && (customMap[speakerName] || customMap[rawSpeaker])));
       const assignmentSource = isManual ? "manual" : (isSeriesSource ? (seriesEntry.voiceAssignmentSource || "series_glossary") : "automatic");
       
       // BUGFIX: Generic identities should NOT inherit seriesGender - must be classified per-scene
@@ -735,6 +783,9 @@ function syncSegmentsWithSpeakerRegistry(segments = [], customSpeakerVoiceMap = 
 
   const finalizedRegistry = {};
   const speakersList = [];
+  let unnamedMaleCounter = 0;
+  let unnamedFemaleCounter = 0;
+  let unnamedOtherCounter = 0;
 
   for (const [spkKey, stats] of speakerStatsMap.entries()) {
     let resolvedGender = "unknown";
@@ -782,13 +833,37 @@ function syncSegmentsWithSpeakerRegistry(segments = [], customSpeakerVoiceMap = 
     const isUnknown = resolvedGender === "unknown";
     const finalSource = stats.assignmentSource || (isManual ? "manual" : (isUnknown ? "fallback" : "automatic"));
 
+    const rawDisplayName = stats.name;
+    let displayName = rawDisplayName;
+    if (hasChineseCharacters(displayName)) {
+      displayName = chineseNameToPinyin(displayName);
+    } else if (isPlaceholderSpeakerName(displayName) && /^spk_unnamed_/i.test(spkKey)) {
+      if (resolvedGender === "female") {
+        unnamedFemaleCounter += 1;
+        displayName = `តួស្រី ${unnamedFemaleCounter}`;
+      } else if (resolvedGender === "male") {
+        unnamedMaleCounter += 1;
+        displayName = `តួប្រុស ${unnamedMaleCounter}`;
+      } else {
+        unnamedOtherCounter += 1;
+        displayName = `តួអង្គ ${unnamedOtherCounter}`;
+      }
+    }
+    const mergedAliases = Array.from(new Set([
+      ...(Array.isArray(stats.aliases) ? stats.aliases : []),
+      ...(hasChineseCharacters(rawDisplayName) ? [rawDisplayName] : []),
+      displayName,
+    ].filter((a) => a && !isPlaceholderSpeakerName(a))));
+
     const speakerRecord = {
       id: spkKey,
       speakerId: spkKey,
-      characterId: stats.characterId || buildCharacterId(stats.name, spkKey, { isGeneric: isGenericSpeakerName(stats.name), isEpisodic: isEpisodicRoleSpeakerName(stats.name) }),
-      name: stats.name,
-      speaker: stats.name,
-      aliases: Array.isArray(stats.aliases) ? stats.aliases : [],
+      characterId: stats.characterId || buildCharacterId(displayName, spkKey, { isGeneric: isGenericSpeakerName(displayName), isEpisodic: isEpisodicRoleSpeakerName(displayName) }),
+      name: displayName,
+      speaker: displayName,
+      speakerName: displayName,
+      ...(hasChineseCharacters(rawDisplayName) ? { chineseName: rawDisplayName } : {}),
+      aliases: mergedAliases,
       voiceGender: resolvedGender,
       gender: effectiveGender,
       speakerGender: resolvedGender === "female" ? "FEMALE" : (resolvedGender === "male" ? "MALE" : "UNKNOWN"),
@@ -814,13 +889,15 @@ function syncSegmentsWithSpeakerRegistry(segments = [], customSpeakerVoiceMap = 
     finalizedRegistry[spkKey] = speakerRecord;
     const isPlaceholderOrPositional = isPlaceholderSpeakerName(stats.name) || isPositionalSpeakerId(spkKey);
     if (!isGeneric && !isPlaceholderOrPositional) {
-      const existingNamed = finalizedRegistry[stats.name];
-      if (
-        !existingNamed ||
-        (isManual && existingNamed.voiceAssignmentSource !== "manual") ||
-        (stats.lineCount > existingNamed.lineCount && existingNamed.voiceAssignmentSource !== "manual")
-      ) {
-        finalizedRegistry[stats.name] = speakerRecord;
+      for (const lookupName of new Set([displayName, stats.name].filter(Boolean))) {
+        const existingNamed = finalizedRegistry[lookupName];
+        if (
+          !existingNamed ||
+          (isManual && existingNamed.voiceAssignmentSource !== "manual") ||
+          (stats.lineCount > existingNamed.lineCount && existingNamed.voiceAssignmentSource !== "manual")
+        ) {
+          finalizedRegistry[lookupName] = speakerRecord;
+        }
       }
     }
     speakersList.push(speakerRecord);
@@ -918,6 +995,18 @@ function syncSegmentsWithSpeakerRegistry(segments = [], customSpeakerVoiceMap = 
     // for that exact character may supersede it.
     if (!isSegManual && (seg.characterVoiceLocked || seg.characterVoiceConflict) &&
         !(isRegManual && reg.manualCharacterOverridden && reg.characterId === seg.characterId)) {
+      const lockedRawName = String(seg.speaker || seg.speakerName || "").trim();
+      if (hasChineseCharacters(lockedRawName)) {
+        const normalizedLocked = normalizeSpeakerName(lockedRawName, seg.voiceGender || seg.gender || "male");
+        if (normalizedLocked && normalizedLocked !== lockedRawName) {
+          return {
+            ...seg,
+            speaker: normalizedLocked,
+            speakerName: normalizedLocked,
+            aliases: Array.from(new Set([...(Array.isArray(seg.aliases) ? seg.aliases : []), lockedRawName, normalizedLocked].filter(Boolean))),
+          };
+        }
+      }
       return { ...seg };
     }
 
@@ -1031,7 +1120,7 @@ function getSpeakerId(speakerName = "") {
   if (clean === "អ្នកសម្រាយរឿង" || clean === "អ្នករៀបរាប់" || clean.toLowerCase() === "narrator" || clean === "旁白") {
     return "spk_narrator";
   }
-  const safe = clean
+  const safe = toAsciiPinyinSlug(clean) || clean
     .replace(/[^\p{L}\p{M}\p{N}]+/gu, "_")
     .replace(/^_+|_+$/g, "")
     .toLowerCase();
@@ -1060,6 +1149,7 @@ function buildSpeakerRegistry(segments = [], existingRegistry = {}) {
       characterId: spk.characterId || existing.characterId || buildCharacterId(spk.speaker, id, { isGeneric: isGenericSpeakerName(spk.speaker), isEpisodic: isEpisodicRoleSpeakerName(spk.speaker) }),
       name: spk.speaker,
       speaker: spk.speaker,
+      speakerName: spk.speaker,
       aliases: Array.isArray(spk.aliases) && spk.aliases.length > 0 ? spk.aliases : (existing.aliases || []),
       voiceGender: spk.voiceGender || existing.voiceGender || "unknown",
       gender: spk.gender || existing.gender || "unknown",

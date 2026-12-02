@@ -69,6 +69,7 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
         episodeId: ep.id,
         pipelineMode: norm.pipelineMode,
         generationMode: norm.generationMode,
+        ocrOnly: Boolean(norm.ocrOnly),
         dubbingMode: norm.dubbingMode,
         recapStyle: norm.recapStyle,
         genre: norm.genre,
@@ -108,13 +109,17 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
       ...prev.translate,
       [ep.id]: {
         percent: 5,
-        stageMessage: 'ចាប់ផ្ដើមបកប្រែ Script (Gemini AI)...',
-        message: 'ចាប់ផ្ដើមបកប្រែ Script (Gemini AI)...',
+        ocrOnly: Boolean(norm.ocrOnly),
+        generationMode: norm.generationMode,
+        stageMessage: norm.ocrOnly ? '📄 Subtitle ចិន 10-Step (.SRT · OCR + SenseVoice ASR)...' : 'ចាប់ផ្ដើមបកប្រែ Script (Gemini AI)...',
+        message: norm.ocrOnly ? '📄 Subtitle ចិន 10-Step (.SRT · OCR + SenseVoice ASR)...' : 'ចាប់ផ្ដើមបកប្រែ Script (Gemini AI)...',
         logs: [
           {
             time: new Date().toLocaleTimeString(),
             progress: 5,
-            message: `📝 ចាប់ផ្ដើមវិភាគវីដេអូ & បកប្រែ Script [EP${ep.episodeNumber || ep.id}]...`,
+            message: norm.ocrOnly
+              ? `📄 ចាប់ផ្ដើមចាប់ Subtitle ចិន 10-Step (.SRT · OCR + SenseVoice ASR) [EP${ep.episodeNumber || ep.id}]...`
+              : `📝 ចាប់ផ្ដើមវិភាគវីដេអូ & បកប្រែ Script [EP${ep.episodeNumber || ep.id}]...`,
           },
         ],
         isDone: false,
@@ -168,8 +173,10 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
           ...prev.translate,
           [ep.id]: {
             percent: progress,
-            stageMessage: stageMsg || `Gemini Translation: ${progress}%`,
-            message: stageMsg || `Gemini Translation: ${progress}%`,
+            ocrOnly: Boolean(norm.ocrOnly),
+            generationMode: norm.generationMode,
+            stageMessage: stageMsg || (norm.ocrOnly ? `📄 Subtitle ចិន (.SRT): ${progress}%` : `Gemini Translation: ${progress}%`),
+            message: stageMsg || (norm.ocrOnly ? `📄 Subtitle ចិន (.SRT): ${progress}%` : `Gemini Translation: ${progress}%`),
             logs: mergedLogs,
             isDone: curStatus === 'completed',
             isFailed: curStatus === 'failed',
@@ -192,9 +199,11 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
           [ep.id]: {
             ...(prev.translate?.[ep.id] || {}),
             percent: 100,
+            ocrOnly: Boolean(norm.ocrOnly),
+            generationMode: norm.generationMode,
             isDone: true,
-            stageMessage: 'បកប្រែ Script រួចរាល់ 100%',
-            message: 'បកប្រែ Script រួចរាល់ 100%',
+            stageMessage: norm.ocrOnly ? '📄 ចាប់ Chinese .SRT រួចរាល់ 100%' : 'បកប្រែ Script រួចរាល់ 100%',
+            message: norm.ocrOnly ? '📄 ចាប់ Chinese .SRT រួចរាល់ 100%' : 'បកប្រែ Script រួចរាល់ 100%',
           },
         },
       }));
@@ -202,7 +211,10 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
     }
     if (curStatus === 'failed' || curStatus === 'review_needed') {
       const isReview = curStatus === 'review_needed';
-      const rawErr = st?.error || st?.job?.error || (isReview ? 'OCR requires review' : 'Translation failed');
+      const rawErr =
+        st?.error ||
+        st?.job?.error ||
+        (isReview ? (stageMsg || 'Translation / OCR requires review') : (stageMsg || 'Translation failed'));
       console.error(`[Translate 📝] ❌ EP${ep.episodeNumber || ep.id} ${isReview ? 'ត្រូវការផ្ទៀងផ្ទាត់ (Review Needed)' : 'បរាជ័យ'}:`, rawErr);
       setRunnerLiveStats((prev) => ({
         ...prev,
@@ -390,15 +402,23 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   console.log(`[Voice 🎙️] EP${ep.episodeNumber || ep.id}: កំពុងបង្កើតសំឡេង AI (${segments.length} ឃ្លា)...`);
 
   let lastReportedCurrent = 0;
+  let lastReportedPct = 10;
   pollTimer = setInterval(async () => {
     try {
-      const pRes = await fetch(`/api/tts/progress?seriesId=${seriesId}&episodeId=${ep.id}&total=${segments.length}`);
+      const pRes = await fetch(`/api/tts/progress?seriesId=${encodeURIComponent(seriesId)}&episodeId=${encodeURIComponent(ep.id)}&total=${segments.length}`);
       const pData = await pRes.json();
       if (pData?.success) {
-        const cur = pData.current || 0;
+        const cur = Math.max(lastReportedCurrent, pData.current || 0);
         const tot = pData.total || segments.length;
-        const pct = tot > 0 ? Math.min(95, Math.max(10, Math.round((cur / tot) * 100))) : 15;
-        updateRunnerState('voice', { progress: pct, message: `[EP${ep.episodeNumber || ep.id}] សំយោគ ${cur}/${tot} ឃ្លា (${pct}%)...` });
+        const rawPct = pData.stage === 'syncing'
+          ? 96
+          : (tot > 0 ? Math.min(95, Math.max(10, Math.round((cur / tot) * 100))) : 15);
+        const pct = Math.max(lastReportedPct, rawPct);
+        lastReportedPct = pct;
+        const stageText = pData.stage === 'syncing'
+          ? `[EP${ep.episodeNumber || ep.id}] ផ្គុំ Master Narration (${pct}%)...`
+          : `[EP${ep.episodeNumber || ep.id}] សំយោគ ${cur}/${tot} ឃ្លា (${pct}%)...`;
+        updateRunnerState('voice', { progress: pct, message: stageText });
         setRunnerLiveStats((prev) => {
           const prevStats = prev.tts?.[ep.id] || { logs: [] };
           const currentLogs = [...(prevStats.logs || [])];
@@ -418,7 +438,9 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
                 current: cur,
                 total: tot,
                 percent: pct,
-                message: `កំពុងសំយោគ ${cur}/${tot} ឃ្លា (${pct}%)...`,
+                message: pData.stage === 'syncing'
+                  ? '🎧 FFmpeg Hierarchical Sync: កំពុងផ្គុំសំឡេងខ្មែរ Master Narration...'
+                  : `កំពុងសំយោគ ${cur}/${tot} ឃ្លា (${pct}%)...`,
                 logs: currentLogs,
                 isDone: false,
                 isFailed: false,
@@ -908,7 +930,7 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
     const res = await autoFitSpeechSpeedApi({
       seriesId,
       episodeId: epId,
-      maxSpeed: options.maxSpeed || 1.50,
+      maxSpeed: Math.min(1.20, Number(options.maxSpeed) || 1.18),
     });
 
     if (res?.success) {

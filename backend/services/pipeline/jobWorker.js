@@ -98,9 +98,10 @@ function createPipelineWorkerHandler(queue = productionJobQueue, deps = {}) {
       throw err;
     }
 
+    const isOcrOnly = Boolean(cfg.ocrOnly || cfg.generationMode === 'ocr_only' || job.mode === 'ocr_only');
     const transientKey = getTransientJobApiKey(job.jobId);
     const availableKeys = resolveKeys(transientKey);
-    if (!availableKeys || availableKeys.length === 0) {
+    if (!isOcrOnly && (!availableKeys || availableKeys.length === 0)) {
       const err = new Error('Gemini API Key មិនទាន់បានកំណត់ទេ');
       err.nonRetryable = true;
       throw err;
@@ -111,7 +112,7 @@ function createPipelineWorkerHandler(queue = productionJobQueue, deps = {}) {
       mode: job.mode || cfg.mode || 'dialogue',
       seriesId: job.seriesId || 'series_default',
       episodeId: job.episodeId || 'ep_1',
-      apiKey: availableKeys.join(','),
+      apiKey: availableKeys && availableKeys.length > 0 ? availableKeys.join(',') : null,
       modelName: cfg.modelName || process.env.GEMINI_MODEL,
       customPrompt: cfg.customPrompt || '',
       narratorGender: cfg.narratorGender || 'male',
@@ -120,6 +121,7 @@ function createPipelineWorkerHandler(queue = productionJobQueue, deps = {}) {
       jobId: job.jobId,
       force: Boolean(cfg.force || job.force || cfg.forceRegen),
       ocrMode: cfg.ocrMode || job.ocrMode || null,
+      ocrOnly: isOcrOnly,
       signal: abortSignal,
     });
 

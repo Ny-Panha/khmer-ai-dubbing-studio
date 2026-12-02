@@ -12,6 +12,102 @@ export const EXPLICIT_FILLER_KHMERS = Object.freeze([
   'សន្ទនា',
 ]);
 
+// Universal English Brand / App / Tech / Acronym whitelist allowed inside spoken Khmer dialogue
+export const ALLOWED_ENGLISH_BRAND_TECH_TERMS = new Set([
+  'wechat', 'tiktok', 'douyin', 'wifi', 'wi-fi', 'vip', 'svip',
+  'ceo', 'cfo', 'coo', 'cto', 'hr', 'pr', 'app', 'apps',
+  'live', 'livestream', 'qr', 'facebook', 'youtube', 'telegram',
+  'instagram', 'whatsapp', 'line', 'messenger', 'zoom', 'netflix',
+  'google', 'apple', 'iphone', 'ipad', 'macbook', 'android',
+  'alipay', 'taobao', 'qq', 'weibo', 'bilibili', 'xiaohongshu',
+  'email', 'e-mail', 'sms', 'gps', 'cctv', 'dna', 'icu', 'mri', 'ct',
+  'id', 'pin', 'atm', 'usb', 'pdf', 'ai', 'vr', 'ar', '3g', '4g', '5g',
+  'ktv', 'tv', 'mv', 'dj', 'mc', 'sim', 'bluetooth',
+  'bmw', 'benz', 'mercedes', 'ferrari', 'porsche', 'audi', 'tesla',
+  'gucci', 'chanel', 'hermes', 'dior', 'lv', 'prada', 'rolex', 'cartier',
+  'starbucks', 'kfc', 'shopee', 'lazada', 'grab', 'uber',
+  'b1', 'b2', 'b3', 'f1', 'v1', 'v2', 'ss', 'sss', 'sr', 'ssr', 'ur', 'npc', 'pk', 'ko',
+]);
+
+// Common standalone English / Romanized-Khmer words that happen to overlap 1 Pinyin syllable
+const STANDALONE_NON_PINYIN_STOPWORDS = new Set([
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'she', 'me', 'we',
+  'can', 'did', 'has', 'had', 'was', 'yes', 'no', 'man', 'men', 'run',
+  'die', 'lie', 'tie', 'pie', 'big', 'bit', 'sit', 'hit', 'win', 'sin',
+  'bin', 'pen', 'ten', 'hen', 'den', 'ban', 'bat', 'chas',
+  'koman', 'soursdey', 'bong', 'oun', 'khnhom', 'tver',
+]);
+
+// Complete official Mandarin Hanyu Pinyin syllable table (incl. nv/lv ASCII forms for nü/lü)
+export const VALID_PINYIN_SYLLABLES = new Set([
+  'a','ai','an','ang','ao',
+  'ba','bai','ban','bang','bao','bei','ben','beng','bi','bian','biao','bie','bin','bing','bo','bu',
+  'ca','cai','can','cang','cao','ce','cen','ceng','cha','chai','chan','chang','chao','che','chen','cheng','chi','chong','chou','chu','chua','chuai','chuan','chuang','chui','chun','chuo','ci','cong','cou','cu','cuan','cui','cun','cuo',
+  'da','dai','dan','dang','dao','de','dei','den','deng','di','dia','dian','diao','die','ding','diu','dong','dou','du','duan','dui','dun','duo',
+  'e','ei','en','eng','er',
+  'fa','fan','fang','fei','fen','feng','fiao','fo','fou','fu',
+  'ga','gai','gan','gang','gao','ge','gei','gen','geng','gong','gou','gu','gua','guai','guan','guang','gui','gun','guo',
+  'ha','hai','han','hang','hao','he','hei','hen','heng','hong','hou','hu','hua','huai','huan','huang','hui','hun','huo',
+  'ji','jia','jian','jiang','jiao','jie','jin','jing','jiong','jiu','ju','juan','jue','jun',
+  'ka','kai','kan','kang','kao','ke','kei','ken','keng','kong','kou','ku','kua','kuai','kuan','kuang','kui','kun','kuo',
+  'la','lai','lan','lang','lao','le','lei','leng','li','lia','lian','liang','liao','lie','lin','ling','liu','lo','long','lou','lu','lv','luan','lue','lve','lun','luo',
+  'ma','mai','man','mang','mao','me','mei','men','meng','mi','mian','miao','mie','min','ming','miu','mo','mou','mu',
+  'na','nai','nan','nang','nao','ne','nei','nen','neng','ni','nian','niang','niao','nie','nin','ning','niu','nong','nou','nu','nv','nuan','nue','nve','nuo',
+  'o','ou',
+  'pa','pai','pan','pang','pao','pei','pen','peng','pi','pian','piao','pie','pin','ping','po','pou','pu',
+  'qi','qia','qian','qiang','qiao','qie','qin','qing','qiong','qiu','qu','quan','que','qun',
+  'ran','rang','rao','re','ren','reng','ri','rong','rou','ru','rua','ruan','rui','run','ruo',
+  'sa','sai','san','sang','sao','se','sen','seng','sha','shai','shan','shang','shao','she','shei','shen','sheng','shi','shou','shu','shua','shuai','shuan','shuang','shui','shun','shuo','si','song','sou','su','suan','sui','sun','suo',
+  'ta','tai','tan','tang','tao','te','tei','teng','ti','tian','tiao','tie','ting','tong','tou','tu','tuan','tui','tun','tuo',
+  'wa','wai','wan','wang','wei','wen','weng','wo','wu',
+  'xi','xia','xian','xiang','xiao','xie','xin','xing','xiong','xiu','xu','xuan','xue','xun',
+  'ya','yan','yang','yao','ye','yi','yin','ying','yo','yong','you','yu','yuan','yue','yun',
+  'za','zai','zan','zang','zao','ze','zei','zen','zeng','zha','zhai','zhan','zhang','zhao','zhe','zhei','zhen','zheng','zhi','zhong','zhou','zhu','zhua','zhuai','zhuan','zhuang','zhui','zhun','zhuo','zi','zong','zou','zu','zuan','zui','zun','zuo',
+]);
+
+export function stripPinyinDiacritics(text = '') {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+/**
+ * Checks whether a single Latin word (plain or tone-marked, e.g. "Lin", "Feng",
+ * "Jingjing", "Zhāng", "Ouyang") cleanly segments into 1..4 valid Mandarin Hanyu Pinyin syllables.
+ * Rejects non-Pinyin words like "Koman", "Hello", "Soursdey", "Bong", "World".
+ */
+export function isValidPinyinWord(rawToken = '') {
+  const cleaned = stripPinyinDiacritics(String(rawToken || '').trim())
+    .replace(/ü/gi, 'v')
+    .replace(/'/g, '')
+    .toLowerCase();
+  if (!cleaned || cleaned.length > 20 || !/^[a-z]+$/.test(cleaned)) return false;
+
+  const n = cleaned.length;
+  const dp = new Array(n + 1).fill(Infinity);
+  dp[0] = 0;
+  for (let i = 0; i < n; i++) {
+    if (dp[i] >= 4) continue;
+    const maxLen = Math.min(6, n - i);
+    for (let len = 1; len <= maxLen; len++) {
+      const sub = cleaned.slice(i, i + len);
+      if (len === 1 && (sub === 'm' || sub === 'n')) continue;
+      if (VALID_PINYIN_SYLLABLES.has(sub)) {
+        if (dp[i] + 1 < dp[i + len]) {
+          dp[i + len] = dp[i] + 1;
+        }
+      }
+    }
+  }
+  return dp[n] <= 4;
+}
+
+export const ENGLISH_BRAND_AND_PINYIN_NAME_RULES = `ENGLISH BRAND/TECH TERMS & HANYU PINYIN CHARACTER NAMES (MANDATORY):
+- English Brands & Tech Terms: Keep universal App, Brand, and Tech terms in proper English inside khmerText (e.g., 微信 -> WeChat, 抖音 -> TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, iPhone, CCTV, ICU, DNA, GPS, ATM, SMS, Email). Example: "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។".
+- Chinese Character Names in Spaced Hanyu Pinyin: Write ALL Chinese character names in capitalized Spaced Hanyu Pinyin (space between surname and given name so TTS pronounces every syllable cleanly: 林峰 -> Lin Feng, 苏梅 -> Su Mei, 章菁菁 -> Zhang Jingjing; NEVER glue like "Linfeng"). Translate honorifics/titles into natural Khmer attached to the Pinyin name (e.g., 林总 -> លោកប្រធាន Lin, 林峰哥哥 -> បងប្រុស Lin Feng, 师兄 -> សិស្សច្បង).
+- SERIES GLOSSARY PINYIN LOCK: Always keep the EXACT same Pinyin spelling for every character across ALL episodes per SERIES GLOSSARY (never drift e.g. Lin Feng -> Lin Fong).
+- STRICT PROHIBITIONS RETAINED: Still strictly FORBID general English sentences/words, Chinese characters (\\u4E00-\\u9FFF), Thai/Lao/Greek/Vietnamese script, and Romanized Khmer (e.g. soursdey, Koman, bong, oun) inside khmerText.`;
+
 export const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS & NATURAL DUBBING RULES:
 - Understand the original audio emotion, speaker tone, character relationship, and surrounding dialogue before translating.
 - Choose EXACTLY ONE final, natural, concise Khmer line per sourceCueId (balancing natural spoken dialogue, lip-sync pacing, and emotional delivery — never output multiple alternatives).
@@ -29,19 +125,142 @@ export const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS 
   * 嗯嗯嗯 -> អ៊ឹម... អ៊ឹម...
   * 哼 -> ហ៊ឹស!
   * 唉 -> ហ៊ឺ...
-- Do not leave untranslated foreign words in spoken Khmer dialogue.
+- Do not leave untranslated general English sentences, Chinese Hanzi, Thai/Lao script, or Romanized Khmer in spoken Khmer dialogue (ONLY whitelisted English Brand/Tech terms like WeChat/TikTok/WiFi/VIP/CEO/App/Live/QR/Facebook/YouTube/Telegram and capitalized Spaced Hanyu Pinyin character names like Lin Feng / Zhang Jingjing are allowed).
+- ROMANTIC / COUPLE PRONOUN RULE (សព្វនាមសង្សារ/ប្ដីប្រពន្ធ/មនុស្សស្រឡាញ់គ្នា): When two characters are lovers, dating, engaged, married, or speaking affectionately as a romantic couple in Chinese (我/你), ALWAYS use natural Khmer "បង / អូន" (male ➜ female: self="បង", partner="អូន"; female ➜ male: self="អូន", partner="បង"). NEVER use generic/cold "ខ្ញុំ / អ្នក" between lovers unless the scene is an explicit breakup, cold estrangement, or bitter fight (e.g. female to boyfriend "我哪说什么了你怕啥" ➜ "អូននិយាយអីទៅ? បងខ្លាចស្អីគេ?").
 - Preserve strict 1:1 sourceCueId mapping, character identity, and assigned voice; match original cue duration closely.`;
 
 const EXPLICIT_FILLER_SET = new Set(EXPLICIT_FILLER_KHMERS);
 const EXPLICIT_FILLER_REGEX = /^សូមរង់(?:ចា(?:ំ)?)?[\s.…។!?,:;~'"«»()\-–—]*$/u;
 const CHINESE_HANZI_REGEX = /[\u3400-\u4dbf\u4e00-\u9fa5]/;
-const FOREIGN_SCRIPT_LEAK_REGEX = /[\u3400-\u4dbf\u4e00-\u9fff\u0590-\u06FF\u0900-\u0DFF\u0E00-\u0EFF\u1000-\u109F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF\u1E00-\u1EFF]/;
+const FOREIGN_SCRIPT_LEAK_REGEX = /[\u3400-\u4dbf\u4e00-\u9fff\u0370-\u03FF\u1F00-\u1FFF\u0590-\u06FF\u0900-\u0DFF\u0E00-\u0EFF\u1000-\u109F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF\u1E00-\u1EFF]/;
 const KHMER_LETTER_REGEX = /[\u1780-\u17B3]/;
 const KHMER_LETTER_GLOBAL_REGEX = /[\u1780-\u17B3]/g;
 const ANY_DIGIT_REGEX = /[0-9\u17E0-\u17E9\uFF10-\uFF19]/;
 const NUMERIC_AND_PUNCT_ONLY_REGEX = /^[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,!?;:\-–—…%$€¥£+*/=()\[\]{}"'«»។៕៖ៗ៘~～、，。！？：；]+$/u;
 const MALFORMED_NUMERIC_FRAGMENT_REGEX = /^\s*[,،.]+\s*[0-9\u17E0-\u17E9\uFF10-\uFF19]+|^[\s!?;:។៕]+[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,]+[\s!?;:។៕]+$/u;
-const LATIN_WORD_REGEX = /[A-Za-z]{2,}/g;
+const LATIN_WORD_REGEX = /[A-Za-z\u00C0-\u024F0-9]+(?:-[A-Za-z\u00C0-\u024F0-9]+)*/g;
+const NON_NAME_SENTENCE_HANZI_REGEX = /[我你他她它们們吗嗎呢吧的了不没沒这這什什么麼怎谁誰]/u;
+
+export function isAllowedBrandOrTechTerm(token = '') {
+  const clean = stripPinyinDiacritics(String(token || '').trim()).toLowerCase();
+  if (!clean) return false;
+  return ALLOWED_ENGLISH_BRAND_TECH_TERMS.has(clean);
+}
+
+/**
+ * Extracts known character Pinyin/alias tokens from optional speaker/glossary context.
+ */
+function extractAllowedContextNameTokens(speaker = {}) {
+  const allowed = new Set();
+  if (!speaker || typeof speaker !== 'object') return allowed;
+  const rawNames = [
+    speaker.speaker,
+    speaker.speakerName,
+    ...(Array.isArray(speaker.aliases) ? speaker.aliases : []),
+    ...(Array.isArray(speaker.allowedNames) ? speaker.allowedNames : []),
+  ];
+  for (const name of rawNames) {
+    if (!name) continue;
+    const ascii = stripPinyinDiacritics(String(name));
+    for (const part of ascii.split(/[^A-Za-z]+/).filter((p) => p.length >= 2)) {
+      allowed.add(part.toLowerCase());
+    }
+  }
+  return allowed;
+}
+
+/**
+ * Returns an array of disallowed Latin tokens inside khmerText.
+ * Mirrors backend/utils/translationQuality.js findDisallowedLatinWords() exactly.
+ */
+export function findDisallowedLatinWords(khmerText = '', sourceText = '', speaker = {}) {
+  const km = String(khmerText || '').normalize('NFC');
+  const rawMatches = [...km.matchAll(LATIN_WORD_REGEX)];
+  if (rawMatches.length === 0) return [];
+
+  const contextTokens = extractAllowedContextNameTokens(speaker);
+
+  const tokens = [];
+  for (const m of rawMatches) {
+    const raw = m[0];
+    const ascii = stripPinyinDiacritics(raw);
+    const lettersOnly = ascii.replace(/[^A-Za-z]/g, '');
+    if (lettersOnly.length < 2) continue;
+    const isBrand = isAllowedBrandOrTechTerm(ascii);
+    const isCapitalized = /^[A-Z]/.test(ascii) && !/^[A-Z]{2,}$/.test(ascii);
+    const isValidPy = isCapitalized && isValidPinyinWord(ascii);
+    const lower = ascii.toLowerCase();
+    const inContext = isCapitalized && contextTokens.has(lower);
+    tokens.push({
+      raw,
+      ascii,
+      lower,
+      start: m.index,
+      end: m.index + raw.length,
+      isBrand,
+      isCapitalized,
+      isValidPy,
+      inContext,
+      isStopword: STANDALONE_NON_PINYIN_STOPWORDS.has(lower),
+    });
+  }
+
+  if (tokens.length === 0) return [];
+
+  const inPinyinPair = new Array(tokens.length).fill(false);
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const a = tokens[i];
+    const b = tokens[i + 1];
+    const between = km.slice(a.end, b.start);
+    if (/^\s+$/.test(between) && a.isValidPy && b.isValidPy) {
+      if (!(a.isStopword && b.isStopword)) {
+        inPinyinPair[i] = true;
+        inPinyinPair[i + 1] = true;
+      }
+    }
+  }
+
+  const disallowed = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.isBrand || t.inContext) continue;
+    if (inPinyinPair[i]) continue;
+    if (t.isValidPy && !t.isStopword) continue;
+    disallowed.push(t.raw);
+  }
+  return disallowed;
+}
+
+/**
+ * Checks whether a Khmer-less translation for a short Chinese cue is legitimately
+ * a pure English Brand/Tech term (e.g., "微信" -> "WeChat", "WiFi") or a pure
+ * Spaced Hanyu Pinyin character-name callout (e.g., "沈念" -> "Shen Nian",
+ * "林峰！" -> "Lin Feng!", "章菁菁" -> "Zhang Jingjing").
+ * Mirrors backend/utils/translationQuality.js isValidPureAllowedLatinCue() exactly.
+ */
+export function isValidPureAllowedLatinCue(khmerText = '', sourceText = '', speaker = {}) {
+  const km = String(khmerText || '').normalize('NFC').trim();
+  const cn = String(sourceText || '').normalize('NFC').trim();
+  if (!km || !cn) return false;
+
+  const rawMatches = [...km.matchAll(LATIN_WORD_REGEX)];
+  const meaningfulTokens = rawMatches
+    .map((m) => stripPinyinDiacritics(m[0]))
+    .filter((tok) => tok.replace(/[^A-Za-z]/g, '').length >= 2);
+  if (meaningfulTokens.length === 0) return false;
+
+  if (findDisallowedLatinWords(km, cn, speaker).length > 0) return false;
+
+  const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
+  if (meaningfulTokens.every((tok) => isAllowedBrandOrTechTerm(tok))) {
+    return hanziCount <= 6;
+  }
+
+  if (hanziCount > 6) return false;
+  if (NON_NAME_SENTENCE_HANZI_REGEX.test(cn)) return false;
+  if (meaningfulTokens.length > 6) return false;
+  return true;
+}
 const EXPRESSIVE_CHINESE_VOCALIZATION_REGEX =
   /^(?:[\s啊哦嗯哈呵呀哇哎咦哼咳嘘嘿嘎呜唉呃唔呐嘛嗨哟喂嗷嘶哧咻嗚]+|[\s呢]{2,})[啊哦嗯哈呵呀哇哎咦哼咳嘘嘿嘎呜唉呃唔呐嘛嗨哟喂嗷嘶哧咻嗚呢\s!！?？.。…~～、，,\-—]*$/u;
 const EXPRESSIVE_LATIN_VOCALIZATION_REGEX =
@@ -249,18 +468,26 @@ export function validateKhmerTranslationQuality(khmerText = '', sourceText = '',
     }
   }
 
-  if (!hasKhmerLetters && sourceHasHanzi) {
+  const pureAllowedLatinCue = !hasKhmerLetters && sourceHasHanzi && !isNumericOrPunctOnly
+    ? isValidPureAllowedLatinCue(km, cn, speaker)
+    : false;
+
+  if (!hasKhmerLetters && sourceHasHanzi && !pureAllowedLatinCue) {
     return { valid: false, code: 'NO_KHMER_LETTERS_FOR_DIALOGUE', reason: 'Translation contains no Khmer letters for Chinese dialogue' };
   }
 
   if (sourceHasHanzi && !isExpressiveVocalizationSource(cn)) {
-    const latinWords = km.match(LATIN_WORD_REGEX) || [];
-    if (latinWords.length > 0) {
-      return { valid: false, code: 'FOREIGN_LATIN_LEAK', reason: 'Latin word in Khmer dialogue; transliterate into Khmer' };
+    const disallowedLatin = findDisallowedLatinWords(km, cn, speaker);
+    if (disallowedLatin.length > 0) {
+      return {
+        valid: false,
+        code: 'FOREIGN_LATIN_LEAK',
+        reason: `Disallowed Latin word(s) in Khmer dialogue (${disallowedLatin.join(', ')}); keep only whitelisted English Brand/Tech terms and Spaced Hanyu Pinyin character names`,
+      };
     }
     const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
     const khmerLetterCount = (km.match(KHMER_LETTER_GLOBAL_REGEX) || []).length;
-    if (hanziCount >= 4 && khmerLetterCount <= 1) {
+    if (hanziCount >= 4 && khmerLetterCount <= 1 && !pureAllowedLatinCue) {
       return { valid: false, code: 'MEANINGLESS_FRAGMENT', reason: 'Meaningless single-character Khmer fragment for full dialogue' };
     }
   }
@@ -486,5 +713,28 @@ export function scanSeriesBrokenSegments(episodes = [], { checkAudioFileFn = nul
     brokenEpisodes,
     perEpisode,
   };
+}
+
+export const KHMER_TRANSLATION_POLICY_VERSION = 'v14_brand_english_pinyin_names';
+
+export function isSuspiciouslyShortKhmerTranslation(source = '', khmer = '') {
+  const cn = String(source || '');
+  if (isExpressiveVocalizationSource(cn)) return false;
+  const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
+  const kmStr = String(khmer || '');
+  const khmerLetterCount = (kmStr.match(KHMER_LETTER_GLOBAL_REGEX) || []).length;
+  const latinMatches = kmStr.match(LATIN_WORD_REGEX) || [];
+  const disallowedSet = new Set(findDisallowedLatinWords(kmStr, cn));
+  let allowedLatinBonus = 0;
+  for (const w of latinMatches) {
+    const letters = stripPinyinDiacritics(w).replace(/[^A-Za-z]/g, '');
+    if (letters.length >= 2 && !disallowedSet.has(w)) {
+      allowedLatinBonus += 3;
+    }
+  }
+  const effectiveSpeakableCount = khmerLetterCount + allowedLatinBonus;
+  if (hanziCount >= 12 && effectiveSpeakableCount <= 8) return true;
+  if (hanziCount >= 8 && effectiveSpeakableCount <= 6) return true;
+  return false;
 }
 

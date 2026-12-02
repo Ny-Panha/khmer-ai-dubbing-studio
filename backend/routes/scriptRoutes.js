@@ -16,7 +16,7 @@ const {
 } = require("../services/geminiService");
 const { runDubbingPipeline } = require("../services/pipeline");
 const { productionJobQueue } = require("../services/pipeline/productionJobQueue");
-const { GENERATION_MODES } = require("../services/pipeline/pipelineTypes");
+const { GENERATION_MODES, createCanonicalSegment } = require("../services/pipeline/pipelineTypes");
 const {
   getSeriesMetadata,
   saveSeriesMetadata,
@@ -685,6 +685,7 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
 
     // 4. Batch Translate Chinese Text to Khmer (Skip if Khmer direct, import only, or skipTranslation is true)
     let finalizedSegments = dedupedCues;
+    const importWarnings = [...(parseResult.warnings || [])];
     const hasKhmerCues = dedupedCues.some((s) => /[\u1780-\u17FF]/.test(String(s.khmerTranslatedText || s.khmerText || s.khmer || '')));
     const isKhmerDirect = importMode === 'khmer_direct' || subtitleLanguage === 'khmer' || (importMode === 'auto' && hasKhmerCues);
     const isImportOnly = importMode === 'import_only';
@@ -696,13 +697,46 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
 
     if (shouldTranslate && keyToUse) {
       try {
-        finalizedSegments = await retranslateBatchDialogues(dedupedCues, keyToUse, {
+        const translatedList = await retranslateBatchDialogues(dedupedCues, keyToUse, {
           narratorGender: defaultGender,
+        });
+        finalizedSegments = translatedList.map((seg) => {
+          const kmText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
+          return kmText
+            ? {
+                ...seg,
+                khmerTranslatedText: kmText,
+                khmerText: kmText,
+                khmer: kmText,
+                translationStatus: 'translated',
+                status: 'translated',
+                audioOutdated: true,
+              }
+            : seg;
         });
         geminiCallsCount = 1;
       } catch (transErr) {
         console.warn(`[SubtitleImport] Batch translation warning: ${transErr.message}. Keeping raw segments.`);
+        if (Array.isArray(transErr?.partialSegments) && transErr.partialSegments.length === dedupedCues.length) {
+          finalizedSegments = transErr.partialSegments.map((seg) => {
+            const kmText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
+            return kmText
+              ? {
+                  ...seg,
+                  khmerTranslatedText: kmText,
+                  khmerText: kmText,
+                  khmer: kmText,
+                  translationStatus: 'translated',
+                  status: 'translated',
+                  audioOutdated: true,
+                }
+              : seg;
+          });
+        }
+        importWarnings.push(`AI translation warning: ${transErr.message}`);
       }
+    } else if (shouldTranslate && !keyToUse) {
+      importWarnings.push("មិនមាន Gemini API Key — បាន Import អត្ថបទដើមដោយមិនទាន់បកប្រែ។");
     } else if (isKhmerDirect) {
       // Ensure all segments have translated status and proper Khmer text fields
       finalizedSegments = dedupedCues.map((seg) => {
@@ -714,11 +748,14 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
           khmer: kmText,
           translationStatus: 'translated',
           status: 'translated',
+          audioOutdated: true,
         };
       });
     }
 
     // 5. Persist to Episode & series.json under per-series mutex (re-reading latest disk state after async translation)
+    const updatedAt = Date.now();
+    let persisted = false;
     await withSeriesMetadataLock(seriesId, () =>
       updateSeriesMetadata(seriesId, (freshSeries) => {
         const freshTargetEp = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
@@ -732,10 +769,16 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
           segments: finalizedSegments,
           hasScript: finalizedSegments.length > 0,
           totalSegments: finalizedSegments.length,
-          updatedAt: Date.now(),
+          updatedAt,
         };
         freshTargetEp.generationMode = 'fast_ocr';
         freshTargetEp.status = 'translated';
+        freshTargetEp.audioGenerated = false;
+        freshTargetEp.hasAudio = false;
+        freshTargetEp.audioOutdated = true;
+        freshTargetEp.fullAudioUrl = null;
+        freshTargetEp.fullAudioPath = null;
+        persisted = true;
         return true;
       })
     );
@@ -749,8 +792,10 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
       segments: finalizedSegments,
       isKhmerDirect: Boolean(isKhmerDirect),
       geminiCallsCount,
-      validationErrors: parseResult.warnings || [],
-      warnings: parseResult.warnings || [],
+      persisted,
+      updatedAt,
+      validationErrors: importWarnings,
+      warnings: importWarnings,
     });
   } catch (err) {
     console.error("[API] /api/dubbing/import-subtitles error:", err);
@@ -758,6 +803,209 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
       success: false,
       error: `Import Subtitle បរាជ័យ: ${err.message}`,
       validationErrors: [err.message],
+    });
+  }
+});
+
+/**
+ * ChatGPT 1-Click SRT Bridge — Lossless Zero-API Save Endpoint
+ * Saves Khmer translations pasted from ChatGPT Web directly into the target episode:
+ * - sourceMode='episode': merges Khmer text 1:1 onto existing segments (preserving speakers, voices, timestamps)
+ * - sourceMode='external_srt': creates canonical Khmer segments ready for Edge TTS (0 Gemini API calls)
+ */
+router.post("/dubbing/apply-bridge-script", async (req, res) => {
+  try {
+    const {
+      seriesId = "series_default",
+      episodeId = "ep_1",
+      segments = [],
+      sourceMode = "episode",
+      defaultGender = "male",
+    } = req.body || {};
+
+    if (!Array.isArray(segments) || segments.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: "មិនមានទិន្នន័យឃ្លា Subtitle សម្រាប់រក្សាទុកទេ!",
+      });
+    }
+
+    const defVoiceGender = String(defaultGender || "male").toLowerCase() === "female" ? "female" : "male";
+    const defVoiceId = defVoiceGender === "female" ? "km-KH-SreymomNeural" : "km-KH-PisethNeural";
+
+    const seriesMeta = getSeriesMetadata(seriesId);
+    const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(episodeId));
+
+    // Backup existing script before replacing
+    if (targetEp?.scriptData?.segments?.length > 0) {
+      try {
+        const seriesCleanId = String(seriesId).replace(/[/\\?%*:|"<>]/g, "_");
+        const episodeCleanId = String(episodeId).replace(/[/\\?%*:|"<>]/g, "_");
+        const seriesDir = path.join(uploadsDir, "projects", seriesCleanId);
+        const episodeDir = path.join(seriesDir, "episodes", episodeCleanId);
+        const backupsDir = path.join(episodeDir, "backups");
+        if (!fs.existsSync(backupsDir)) {
+          fs.mkdirSync(backupsDir, { recursive: true });
+        }
+        const now = Date.now();
+        fs.writeFileSync(
+          path.join(backupsDir, `script_backup_bridge_${now}.json`),
+          JSON.stringify(targetEp.scriptData, null, 2),
+          "utf8"
+        );
+        const seriesJsonPath = path.join(seriesDir, "series.json");
+        if (fs.existsSync(seriesJsonPath)) {
+          fs.copyFileSync(seriesJsonPath, path.join(seriesDir, `series.json.backup_${now}`));
+        }
+      } catch (backupErr) {
+        return res.status(500).json({
+          success: false,
+          error: `Bridge Safety Error: Could not create backup (${backupErr.message}).`,
+        });
+      }
+    }
+
+    const buildNormalizedSegments = (existingSegments = []) => {
+      const canMergeExisting =
+        sourceMode === "episode" &&
+        Array.isArray(existingSegments) &&
+        existingSegments.length === segments.length;
+
+      if (canMergeExisting) {
+        return existingSegments.map((orig, idx) => {
+          const incoming = segments[idx] || {};
+          const nextKhmer = String(incoming.khmerTranslatedText || incoming.khmerText || incoming.khmer || "").trim();
+          if (!nextKhmer) return { ...orig };
+          const prevKhmer = String(orig.khmerTranslatedText || orig.khmerText || orig.khmer || "").trim();
+          const changed = nextKhmer !== prevKhmer;
+          return {
+            ...orig,
+            khmerTranslatedText: nextKhmer,
+            khmerText: nextKhmer,
+            khmer: nextKhmer,
+            translationStatus: "translated",
+            status: "translated",
+            translationSource: "chatgpt_srt_bridge",
+            reviewNeeded: false,
+            uncertainOcr: false,
+            ocrDisagreement: false,
+            audioOutdated: changed ? true : Boolean(orig.audioOutdated),
+          };
+        });
+      }
+
+      return segments.map((seg, idx) => {
+        const kmText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || "").trim();
+        const origText = String(seg.originalChineseText || seg.chineseText || seg.text || kmText).trim();
+        const isTranslated = Boolean(kmText) && (/[\u1780-\u17FF]/.test(kmText) || seg.translationStatus === "translated");
+        const segGender = String(seg.voiceGender || seg.gender || "").toLowerCase() === "female"
+          ? "female"
+          : (String(seg.voiceGender || seg.gender || "").toLowerCase() === "male" ? "male" : defVoiceGender);
+        const segVoiceId = seg.voiceId || seg.khmerVoiceId || (segGender === "female" ? "km-KH-SreymomNeural" : defVoiceId);
+
+        const canonical = createCanonicalSegment(
+          {
+            ...seg,
+            startSec: Number.isFinite(Number(seg.startSec)) ? Number(seg.startSec) : idx * 2,
+            endSec: Number.isFinite(Number(seg.endSec)) ? Number(seg.endSec) : idx * 2 + 2,
+            originalChineseText: origText,
+            chineseText: origText,
+            text: isTranslated ? kmText : origText,
+            khmerTranslatedText: isTranslated ? kmText : "",
+            khmerText: isTranslated ? kmText : "",
+            khmer: isTranslated ? kmText : "",
+            voiceGender: segGender,
+            voiceId: segVoiceId,
+            khmerVoiceId: segVoiceId,
+            source: "chatgpt_srt_bridge",
+            translationSource: "chatgpt_srt_bridge",
+            translationStatus: isTranslated ? "translated" : "review_needed",
+            status: isTranslated ? "translated" : "needs_translation",
+          },
+          idx,
+          GENERATION_MODES.FAST_OCR
+        );
+        return {
+          ...canonical,
+          id: idx + 1,
+          segmentId: idx + 1,
+          voiceGender: segGender,
+          voiceId: segVoiceId,
+          khmerVoiceId: segVoiceId,
+          voice: segVoiceId,
+          audioOutdated: true,
+        };
+      });
+    };
+
+    const updatedAt = Date.now();
+    let persisted = false;
+    let finalSegments = buildNormalizedSegments(targetEp?.scriptData?.segments || []);
+
+    await withSeriesMetadataLock(seriesId, () =>
+      updateSeriesMetadata(seriesId, (freshSeries) => {
+        const freshTargetEp = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
+        if (!freshTargetEp) return false;
+
+        finalSegments = buildNormalizedSegments(freshTargetEp?.scriptData?.segments || []);
+        const anyChanged = finalSegments.some((s) => Boolean(s.audioOutdated));
+
+        const prevGenMode = freshTargetEp.scriptData?.generationMode;
+        const resolvedGenMode = (!prevGenMode || prevGenMode === "ocr_only") ? "fast_ocr" : prevGenMode;
+        const prevSource = freshTargetEp.scriptData?.source;
+        const resolvedSource = (sourceMode === "external_srt" || prevSource === "ocr_only_srt")
+          ? "chatgpt_srt_bridge"
+          : (prevSource || "chatgpt_srt_bridge");
+
+        freshTargetEp.scriptData = {
+          ...(freshTargetEp.scriptData || {}),
+          mode: GENERATION_MODES.FAST_OCR,
+          generationMode: resolvedGenMode,
+          ocrOnly: false,
+          source: resolvedSource,
+          translationSource: "chatgpt_srt_bridge",
+          segments: finalSegments,
+          hasScript: finalSegments.length > 0,
+          totalSegments: finalSegments.length,
+          updatedAt,
+        };
+        freshTargetEp.generationMode = (!freshTargetEp.generationMode || freshTargetEp.generationMode === "ocr_only")
+          ? "fast_ocr"
+          : freshTargetEp.generationMode;
+        freshTargetEp.status = "translated";
+        if (sourceMode === "external_srt") {
+          freshTargetEp.audioGenerated = false;
+          freshTargetEp.hasAudio = false;
+          freshTargetEp.audioOutdated = true;
+          freshTargetEp.fullAudioUrl = null;
+          freshTargetEp.fullAudioPath = null;
+        } else if (anyChanged) {
+          freshTargetEp.audioOutdated = true;
+          freshTargetEp.fullAudioUrl = null;
+          freshTargetEp.fullAudioPath = null;
+        }
+        persisted = true;
+        return true;
+      })
+    );
+
+    const translatedCount = finalSegments.filter((s) => Boolean(String(s.khmerTranslatedText || s.khmerText || s.khmer || "").trim())).length;
+
+    return res.json({
+      success: true,
+      message: `រក្សាទុក Script ពី ChatGPT SRT Bridge ជោគជ័យ! (${translatedCount}/${finalSegments.length} ឃ្លា · 0 Gemini API)`,
+      count: finalSegments.length,
+      translatedCount,
+      segments: finalSegments,
+      geminiCallsCount: 0,
+      persisted,
+      updatedAt,
+    });
+  } catch (err) {
+    console.error("[API] /api/dubbing/apply-bridge-script error:", err);
+    return res.status(500).json({
+      success: false,
+      error: `រក្សាទុក ChatGPT SRT Bridge បរាជ័យ: ${err.message}`,
     });
   }
 });

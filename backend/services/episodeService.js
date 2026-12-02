@@ -867,6 +867,7 @@ async function persistEpisodeScriptData({
       if (Object.keys(mergedSpeakerMap).length > 0) {
         freshSeries.seriesSpeakerMap = mergedSpeakerMap;
         const { isPlaceholderSpeakerName, isPositionalSpeakerId } = require('../models/speakerRegistry');
+        const { toSpacedAsciiPinyin, hasChineseCharacters } = require('../utils/pinyinSpeakerUtils');
         const existingChars = Array.isArray(freshSeries.glossary?.characters)
           ? freshSeries.glossary.characters.filter((c) => {
               if (!c) return false;
@@ -886,8 +887,14 @@ async function persistEpisodeScriptData({
           }
         }
         for (const entry of uniqueVerified.values()) {
+          const canonicalPinyin = toSpacedAsciiPinyin(entry.name);
           const idx = existingChars.findIndex(
-            (c) => c && (c.id === entry.speakerId || (entry.characterId && c.characterId === entry.characterId) || String(c.name || '').trim() === entry.name)
+            (c) => c && (
+              c.id === entry.speakerId ||
+              (entry.characterId && c.characterId === entry.characterId) ||
+              String(c.name || '').trim() === entry.name ||
+              (canonicalPinyin && String(c.pinyinName || '').toLowerCase() === canonicalPinyin.toLowerCase())
+            )
           );
           if (idx === -1) {
             existingChars.push({
@@ -895,6 +902,7 @@ async function persistEpisodeScriptData({
               speakerId: entry.speakerId,
               characterId: entry.characterId || null,
               name: entry.name,
+              pinyinName: canonicalPinyin || entry.name,
               khmerName: entry.name,
               aliases: Array.isArray(entry.aliases) ? entry.aliases : [entry.name],
               gender: entry.gender,
@@ -910,11 +918,16 @@ async function persistEpisodeScriptData({
               manualCharacterOverridden: Boolean(entry.manualCharacterOverridden),
             });
           } else if (!existingChars[idx].userOverridden && !existingChars[idx].manualCharacterOverridden) {
+            const upgradedName = (hasChineseCharacters(existingChars[idx].name) && !hasChineseCharacters(entry.name))
+              ? entry.name
+              : (existingChars[idx].name || entry.name);
             existingChars[idx] = {
               ...existingChars[idx],
               id: entry.speakerId,
               speakerId: entry.speakerId,
               characterId: entry.characterId || existingChars[idx].characterId || null,
+              name: upgradedName,
+              pinyinName: existingChars[idx].pinyinName || canonicalPinyin || upgradedName,
               aliases: Array.from(new Set([...(existingChars[idx].aliases || []), ...(entry.aliases || [])])),
               gender: entry.gender,
               characterGender: entry.characterGender || existingChars[idx].characterGender || entry.gender,

@@ -42,25 +42,29 @@ SERIES GLOSSARY (follow exactly in every clip; never invent a different spelling
 {GLOSSARY}
 1. "chinese": transcribe the exact Simplified Chinese dialogue.
 2. First translate the Chinese into natural, concise English in "english". Romanize every Chinese name and proper noun in standard Hanyu Pinyin, not by literal meaning (for example Lin Feng for the name written with the characters Lin + Feng). Keep Pinyin spelling consistent and follow the SERIES GLOSSARY.
-3. Generate "khmer" from that English bridge, not by translating the Chinese independently. Translate Asian honorifics/titles into natural Khmer equivalents, for example Gege -> បងប្រុស, Shixiong -> សិស្សច្បង, and Laoban -> ថៅកែ. Transliterate Pinyin names phonetically into clean Khmer script, exactly as listed in the SERIES GLOSSARY.
-4. "khmer" must use Khmer Unicode U+1780-U+17FF, spaces, and punctuation only. Strictly forbid Thai characters U+0E00-U+0E7F and Chinese characters U+4E00-U+9FFF in this field, as well as Latin letters, pinyin, numerals, Lao, Burmese, or romanized Khmer. Write numbers as Khmer words.
+3. Generate "khmer" from that English bridge, not by translating the Chinese independently. Translate Asian honorifics/titles into natural Khmer equivalents (for example 林总 -> លោកប្រធាន Lin, 林峰哥哥 -> បងប្រុស Lin Feng, 师兄 -> សិស្សច្បង, 老板 -> ថៅកែ). Keep Chinese character names in capitalized Spaced Hanyu Pinyin (space between surname and given name, e.g. Lin Feng, Su Mei, Zhang Jingjing — never glued like Linfeng) matching the SERIES GLOSSARY identically across every episode. Keep universal English Brand/App/Tech terms in English (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram; e.g. 你加一下我的微信 -> បន្ថែម WeChat ខ្ញុំផង។).
+4. "khmer" must use natural spoken Khmer (Unicode U+1780-U+17FF), allowing ONLY whitelisted English Brand/Tech terms and capitalized Spaced Hanyu Pinyin character names. Strictly forbid general English sentences/words, Chinese characters U+4E00-U+9FFF, Thai U+0E00-U+0E7F, Lao, Burmese, and romanized Khmer (e.g. soursdey).
 5. Keep Khmer short enough for the line duration: maxKhmerWords = ceil((end-start)*2.5), minimum 2, maximum 14. If a line is over budget, compress filler words first - never drop degree words (rule 8).
 6. "start"/"end": exact elapsed seconds from 0.0s at the START OF THIS AUDIO CLIP. Do not guess timestamps or drift forward during background music, action sound effects, or pauses. Every timestamp must strictly be within this audio clip and end must be greater than start.
 7. One spoken sentence = one entry. Never merge two sentences or two speakers into one entry. If a speech span is longer than about 6 seconds, split it at natural sentence boundaries into multiple entries with their own timestamps. Do not invent dialogue; skip music and sound effects.
 8. Meaning fidelity: (a) never drop degree/quantity words - a little/slightly must stay បន្តិច/ល្មមៗ, very must stay ខ្លាំង/ណាស់, more must stay ជាង/ទៀត; (b) if dropping the subject would change WHO does the action, name the subject explicitly in Khmer; (c) Chinese rhetorical questions become natural Khmer questions with ONE question marker only - never stack two question markers in one line.
 9. "speaker": exactly one of grandpa, grandma, man, woman, boy, girl (judge by pitch and tone of the SPEAKER, never by who is being spoken to). "speakerName": the character's Pinyin name if identifiable from context or the glossary, otherwise "unknown" - keep the same name for the same character across all entries.
-Before answering, verify the fields are in the specified order, the output is a pure JSON array, and every "khmer" value contains no Thai or Chinese characters and only Khmer script, spaces, and punctuation.
+Before answering, verify the fields are in the specified order, the output is a pure JSON array, and every "khmer" value contains no Thai, Chinese, general English sentences, or romanized Khmer (only Khmer script, whitelisted English Brand/Tech terms, and Spaced Hanyu Pinyin character names).
 """
 
 # ----------------------------------------------------------------------------
 # Sanitizer (defense-in-depth, mirrors the Studio's sanitizeKhmerDialogue)
 # ----------------------------------------------------------------------------
 _FORBIDDEN = re.compile(r"[\u0E00-\u0E7F\u4E00-\u9FFF]")
+_KHMER_TO_LATIN = re.compile(r"([\u1780-\u17D3\u17DD\u17E0-\u17E9])([A-Za-z])")
+_LATIN_TO_KHMER = re.compile(r"([A-Za-z])([\u1780-\u17D3\u17DD\u17E0-\u17E9])")
 _SPACES = re.compile(r"\s+")
 
 
 def sanitize_khmer(text: str) -> str:
     cleaned = _FORBIDDEN.sub("", text or "")
+    cleaned = _KHMER_TO_LATIN.sub(r"\1 \2", cleaned)
+    cleaned = _LATIN_TO_KHMER.sub(r"\1 \2", cleaned)
     return _SPACES.sub(" ", cleaned).strip()
 
 

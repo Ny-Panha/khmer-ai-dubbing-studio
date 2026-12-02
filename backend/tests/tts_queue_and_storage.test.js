@@ -190,7 +190,7 @@ test('timed-out transport retains its provider slot until actual settlement', as
 });
 
 test('configured provider cap accepts 1 through 6 and safely clamps invalid inputs',()=>{
-  for(const [input,expected] of [[1,1],[2,2],[3,3],[4,4],[6,6],[99,6],[0,4],['bad',4],[3.8,3]]){
+  for(const [input,expected] of [[1,1],[2,2],[3,3],[4,4],[5,5],[6,6],[99,6],[0,5],['bad',5],[3.8,3]]){
     assert.equal(createTtsQueue({...clock(),concurrency:input}).stats().limit,expected);
   }
 });

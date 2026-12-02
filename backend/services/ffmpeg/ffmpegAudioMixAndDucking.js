@@ -11,6 +11,13 @@ const {
 } = require("./ffmpegProbeAndFrames");
 
 
+const DEFAULT_AUTO_STRETCH_MAX_SPEED = 1.18;
+const HARD_MAX_AUTO_STRETCH_SPEED = 1.20;
+const DEFAULT_LEAD_IN_CUSHION_SEC = 0.045;  // 45ms acoustic safety cushion protects Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
+const DEFAULT_LEAD_OUT_CUSHION_SEC = 0.060; // 60ms trailing decay cushion protects final syllable & tail consonants
+const MIN_ACOUSTIC_CUSHION_SEC = 0.035;     // 35ms hard floor so silence trimming never clips aspirated onsets/endings
+const TTS_AUDIO_NORMALIZE_FILTER = "aresample=44100:async=1,aformat=sample_rates=44100:channel_layouts=stereo";
+
 function buildAtempoFilter(speedFactor) {
   const filters = [];
   let remaining = speedFactor;
@@ -109,16 +116,16 @@ function detectSpeechBounds(filePath, noiseThreshold = "-50dB", minSilenceDurati
 
 /**
  * Strip dead leading & trailing Edge TTS padding silence from any generated TTS clip
- * while preserving a crisp 25ms acoustic cushion for initial aspirated Khmer consonants
- * (ក ខ ច ឆ ត ថ ប ផ ស) and 60ms trailing decay.
+ * while preserving a 45ms acoustic safety cushion (floor >= 35ms) for initial aspirated
+ * Khmer consonants (ក ខ ច ឆ ត ថ ប ផ ស) and 60ms trailing decay, and normalizing to 44.1kHz stereo.
  */
 async function trimTtsSilence(
   inputAudioPath,
   {
-    leadInCushionSec = 0.025,
-    leadOutCushionSec = 0.060,
+    leadInCushionSec = DEFAULT_LEAD_IN_CUSHION_SEC,
+    leadOutCushionSec = DEFAULT_LEAD_OUT_CUSHION_SEC,
     microFadeMs = 8,
-    minLeadingSilenceToTrimSec = 0.060,
+    minLeadingSilenceToTrimSec = 0.080,
     minTrailingSilenceToTrimSec = 0.140,
     noiseThreshold = "-45dB",
   } = {}
@@ -126,6 +133,9 @@ async function trimTtsSilence(
   if (!inputAudioPath || !fs.existsSync(inputAudioPath)) {
     throw new Error(`រកមិនឃើញ File សំឡេង TTS៖ ${inputAudioPath}`);
   }
+
+  const safeLeadInCushion = Math.max(MIN_ACOUSTIC_CUSHION_SEC, Number(leadInCushionSec) || DEFAULT_LEAD_IN_CUSHION_SEC);
+  const safeLeadOutCushion = Math.max(MIN_ACOUSTIC_CUSHION_SEC, Number(leadOutCushionSec) || DEFAULT_LEAD_OUT_CUSHION_SEC);
 
   const bounds = await detectSpeechBounds(inputAudioPath, noiseThreshold, 0.02);
   const totalDur = bounds.totalDur || (await getMediaDuration(inputAudioPath));
@@ -142,12 +152,12 @@ async function trimTtsSilence(
 
   let safeStart = 0;
   if (bounds.leadingSilence > minLeadingSilenceToTrimSec) {
-    safeStart = Math.max(0, parseFloat((bounds.leadingSilence - leadInCushionSec).toFixed(3)));
+    safeStart = Math.max(0, parseFloat((bounds.leadingSilence - safeLeadInCushion).toFixed(3)));
   }
 
   let safeEnd = totalDur;
   if (bounds.tailSilence > safeStart + 0.15 && (totalDur - bounds.tailSilence) > minTrailingSilenceToTrimSec) {
-    safeEnd = Math.min(totalDur, parseFloat((bounds.tailSilence + leadOutCushionSec).toFixed(3)));
+    safeEnd = Math.min(totalDur, parseFloat((bounds.tailSilence + safeLeadOutCushion).toFixed(3)));
   }
 
   const needsTrim = (safeStart > 0.015 || safeEnd < totalDur - 0.050) && (safeEnd > safeStart + 0.20);
@@ -175,7 +185,9 @@ async function trimTtsSilence(
     const trimArgs = [
       "-y",
       "-i", getSafeCliPath(inputAudioPath),
-      "-af", `atrim=start=${safeStart.toFixed(3)}:end=${safeEnd.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeSec},afade=t=out:st=${fadeOutStart}:d=${fadeSec}`,
+      "-af", `${TTS_AUDIO_NORMALIZE_FILTER},atrim=start=${safeStart.toFixed(3)}:end=${safeEnd.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeSec},afade=t=out:st=${fadeOutStart}:d=${fadeSec}`,
+      "-ar", "44100",
+      "-ac", "2",
       "-c:a", "libmp3lame",
       "-q:a", "2",
       getSafeCliPath(tempTrimPath),
@@ -232,20 +244,20 @@ async function trimTtsSilence(
 }
 
 /**
- * Auto Time-Stretch TTS Audio to fit timeline segment duration.
- * PRESERVES 100% of the initial consonant and syllable:
- * - Guarantees a 25ms+ acoustic lead-in cushion before speech onset.
- * - If natural leading silence <= 60ms, does NOT trim the start at all.
- * - Trims excessive trailing dead silence (Edge TTS tail silence) with a 60ms decay cushion.
- * - Applies atempo only if required, maintaining timeline sync and zero audio clipping.
+ * Auto Time-Stretch TTS Audio to fit timeline segment duration cleanly without distortion:
+ * - Hard-caps automatic tempo at <= 1.20x (default 1.18x) to prevent metallic artifacts on 24kHz Edge TTS MP3.
+ * - Normalizes/resamples TTS audio to 44100Hz Stereo with aresample=async=1 BEFORE atempo.
+ * - Guarantees a 45ms acoustic lead-in cushion (floor >= 35ms) and 60ms trailing cushion so initial
+ *   aspirated Khmer consonants (ក ខ ច ឆ ត ថ ប ផ ស) and final syllables never clip.
+ * - If natural leading silence <= 80ms, does NOT trim the start at all.
  */
 async function autoStretchTtsAudio({
   inputAudioPath,
   targetDuration,
-  maxSpeed = 1.50,
+  maxSpeed = DEFAULT_AUTO_STRETCH_MAX_SPEED,
   minSpeed = 0.95,
-  leadInCushionSec = 0.025,  // 25ms lead-in: eliminates Edge TTS +220ms lag while protecting Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
-  leadOutCushionSec = 0.060, // 60ms decay cushion protects final syllable and tail consonants
+  leadInCushionSec = DEFAULT_LEAD_IN_CUSHION_SEC,  // 45ms lead-in cushion protects Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
+  leadOutCushionSec = DEFAULT_LEAD_OUT_CUSHION_SEC, // 60ms decay cushion protects final syllable and tail consonants
   microFadeMs = 8,           // 8ms micro-fade within silence cushion to eliminate boundary clicks
   allowSlowdown = false,     // Only allow stretching down if explicitly requested (e.g. for mouth sync, never when fitting slot)
   isPreTrimmed = false,
@@ -254,6 +266,10 @@ async function autoStretchTtsAudio({
   if (!fs.existsSync(inputAudioPath)) {
     throw new Error(`រកមិនឃើញ File សំឡេង TTS៖ ${inputAudioPath}`);
   }
+
+  const safeMaxSpeed = Math.min(HARD_MAX_AUTO_STRETCH_SPEED, Math.max(1.0, Number(maxSpeed) || DEFAULT_AUTO_STRETCH_MAX_SPEED));
+  const safeLeadInCushion = Math.max(MIN_ACOUSTIC_CUSHION_SEC, Number(leadInCushionSec) || DEFAULT_LEAD_IN_CUSHION_SEC);
+  const safeLeadOutCushion = Math.max(MIN_ACOUSTIC_CUSHION_SEC, Number(leadOutCushionSec) || DEFAULT_LEAD_OUT_CUSHION_SEC);
 
   const dir = path.dirname(inputAudioPath);
   const ext = path.extname(inputAudioPath);
@@ -274,15 +290,15 @@ async function autoStretchTtsAudio({
     const totalDur = bounds.totalDur || (await getMediaDuration(inputAudioPath));
     leadingSilence = bounds.leadingSilence || 0;
 
-    // Determine safe trim boundaries that strictly PRESERVE speech onset:
-    if (bounds.leadingSilence > 0.060) {
-      safeStart = Math.max(0, parseFloat((bounds.leadingSilence - leadInCushionSec).toFixed(3)));
+    // Determine safe trim boundaries that strictly PRESERVE speech onset (>= 35-50ms cushion):
+    if (bounds.leadingSilence > 0.080) {
+      safeStart = Math.max(0, parseFloat((bounds.leadingSilence - safeLeadInCushion).toFixed(3)));
     }
 
     // Trim trailing dead silence while keeping leadOutCushionSec of room decay
     let safeEnd = totalDur;
-    if (bounds.tailSilence > 0 && totalDur - bounds.tailSilence > 0.12) {
-      safeEnd = Math.min(totalDur, bounds.tailSilence + leadOutCushionSec);
+    if (bounds.tailSilence > 0 && totalDur - bounds.tailSilence > 0.14) {
+      safeEnd = Math.min(totalDur, bounds.tailSilence + safeLeadOutCushion);
     }
 
     const needsTrim = safeStart > 0.02 || (safeEnd > 0 && safeEnd < totalDur - 0.05);
@@ -292,7 +308,9 @@ async function autoStretchTtsAudio({
         const trimArgs = [
           "-y",
           "-i", getSafeCliPath(inputAudioPath),
-          "-af", `atrim=start=${safeStart.toFixed(3)}:end=${safeEnd.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${(microFadeMs / 1000).toFixed(3)},afade=t=out:st=${Math.max(0, (safeEnd - safeStart) - (microFadeMs / 1000)).toFixed(3)}:d=${(microFadeMs / 1000).toFixed(3)}`,
+          "-af", `${TTS_AUDIO_NORMALIZE_FILTER},atrim=start=${safeStart.toFixed(3)}:end=${safeEnd.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${(microFadeMs / 1000).toFixed(3)},afade=t=out:st=${Math.max(0, (safeEnd - safeStart) - (microFadeMs / 1000)).toFixed(3)}:d=${(microFadeMs / 1000).toFixed(3)}`,
+          "-ar", "44100",
+          "-ac", "2",
           "-c:a", "libmp3lame",
           "-q:a", "2",
           getSafeCliPath(trimmedPath),
@@ -329,13 +347,11 @@ async function autoStretchTtsAudio({
     };
   }
 
-  // 2. Compute speed ratio to fit targetDuration
-  // 2. Compute speed ratio to fit targetDuration (No silent 5% deadband)
+  // 2. Compute speed ratio to fit targetDuration (strictly capped at safeMaxSpeed <= 1.20x)
   let appliedSpeed = 1.0;
   if (actualDuration > targetDuration) {
     const rawRatio = actualDuration / targetDuration;
-    // Accelerate immediately whenever audio exceeds slot (up to maxSpeed 1.35x)
-    appliedSpeed = Math.min(rawRatio, maxSpeed);
+    appliedSpeed = Math.min(rawRatio, safeMaxSpeed);
   } else if (allowSlowdown && actualDuration < targetDuration * 0.85) {
     const rawRatio = actualDuration / targetDuration;
     appliedSpeed = Math.max(rawRatio, minSpeed);
@@ -358,14 +374,16 @@ async function autoStretchTtsAudio({
     };
   }
 
-  // 3. Apply FFmpeg atempo filter
+  // 3. Resample/normalize to 44100Hz Stereo BEFORE applying FFmpeg atempo (crisp WSOLA time-stretching)
   const atempoFilter = buildAtempoFilter(appliedSpeed);
 
   await new Promise((resolve, reject) => {
     const stretchArgs = [
       "-y",
       "-i", getSafeCliPath(activeSourcePath),
-      "-filter:a", atempoFilter,
+      "-filter:a", `${TTS_AUDIO_NORMALIZE_FILTER},${atempoFilter}`,
+      "-ar", "44100",
+      "-ac", "2",
       "-c:a", "libmp3lame",
       "-q:a", "2",
       getSafeCliPath(stretchedPath),
@@ -443,7 +461,9 @@ async function applyExactAudioSpeed(inputAudioPath, speedFactor = 1.0) {
     const args = [
       "-y",
       "-i", getSafeCliPath(inputAudioPath),
-      "-filter:a", atempoFilter,
+      "-filter:a", `${TTS_AUDIO_NORMALIZE_FILTER},${atempoFilter}`,
+      "-ar", "44100",
+      "-ac", "2",
       "-c:a", "libmp3lame",
       "-q:a", "2",
       getSafeCliPath(scaledPath),
@@ -1029,14 +1049,16 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
       if (dur > 0 && (seg0.audioTrimmed || seg0.userTrimmed || audioOffset > 0)) {
         trimPrefix = `atrim=start=${audioOffset}:duration=${dur},asetpts=PTS-STARTPTS,`;
       }
-      const filters = startMs > 0 ? [`${trimPrefix}adelay=${startMs}|${startMs}`] : (trimPrefix ? [`${trimPrefix}anull`] : ["anull"]);
+      const filters = startMs > 0
+        ? [`${TTS_AUDIO_NORMALIZE_FILTER},${trimPrefix}adelay=${startMs}|${startMs}`]
+        : (trimPrefix ? [`${TTS_AUDIO_NORMALIZE_FILTER},${trimPrefix}anull`] : [TTS_AUDIO_NORMALIZE_FILTER]);
       return ffmpeg()
         .input(getSafeCliPath(validSegs[0].audioPath))
         .audioFilters(filters)
         .audioCodec("libmp3lame")
         .audioFrequency(44100)
         .audioChannels(2)
-        .audioBitrate("128k")
+        .audioBitrate("192k")
         .output(safeTempPath)
         .on("end", () => {
           finalizeAtomicSwap();
@@ -1182,7 +1204,7 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
             command.input(getSafeCliPath(seg.audioPath));
             const startMs = Math.max(0, Math.round(seg.startSec * 1000));
             const filterChain = buildSegmentMixFilterChain(seg, null, startMs, null);
-            filterParts.push(`[${idx}:a]${filterChain}[a${idx}]`);
+            filterParts.push(`[${idx}:a]${TTS_AUDIO_NORMALIZE_FILTER},${filterChain}[a${idx}]`);
             mixInputs.push(`[a${idx}]`);
           });
 
@@ -1191,9 +1213,9 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
           command.complexFilter(filterStr);
 
           if (isWav) {
-            command.outputOptions(["-map [outa]", "-threads 0", "-c:a pcm_s16le", "-f wav"]);
+            command.outputOptions(["-map [outa]", "-threads 0", "-ar 44100", "-ac 2", "-c:a pcm_s16le", "-f wav"]);
           } else {
-            command.outputOptions(["-map [outa]", "-threads 0", "-q:a 4"]);
+            command.outputOptions(["-map [outa]", "-threads 0", "-ar 44100", "-ac 2", "-q:a 2"]);
             command.audioCodec("libmp3lame");
           }
 
@@ -1247,15 +1269,21 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
         return reject(new Error("No valid audio batches remained during synchronization"));
       }
 
-      // Final mix of intermediate batch WAVs into single MP3
+      // Final mix of intermediate batch WAVs into single 44.1kHz stereo MP3
       await new Promise((resFinal, rejFinal) => {
         try {
           const finalCmd = ffmpeg();
-          intermediateChunkPaths.forEach((p) => finalCmd.input(getSafeCliPath(p)));
+          const normParts = [];
+          const normLabels = [];
+          intermediateChunkPaths.forEach((p, bIdx) => {
+            finalCmd.input(getSafeCliPath(p));
+            normParts.push(`[${bIdx}:a]${TTS_AUDIO_NORMALIZE_FILTER}[b${bIdx}]`);
+            normLabels.push(`[b${bIdx}]`);
+          });
           const M = intermediateChunkPaths.length;
-          const mixFilter = `amix=inputs=${M}:duration=longest:dropout_transition=2147483647,volume=${M},alimiter=limit=0.95[outa]`;
+          const mixFilter = `${normParts.join(";")};${normLabels.join("")}amix=inputs=${M}:duration=longest:dropout_transition=2147483647,volume=${M},alimiter=limit=0.95[outa]`;
           finalCmd.complexFilter(mixFilter);
-          finalCmd.outputOptions(["-map [outa]", "-threads 0", "-q:a 4"]);
+          finalCmd.outputOptions(["-map [outa]", "-threads 0", "-ar 44100", "-ac 2", "-q:a 2"]);
           finalCmd.audioCodec("libmp3lame")
             .output(safeTempPath)
             .on("end", () => resFinal())
@@ -1346,7 +1374,9 @@ async function applyInnerThoughtAudioEffect({
     const proc = spawn(FFMPEG_PATH, [
       "-y",
       "-i", safeInput,
-      "-af", echoFilter,
+      "-af", `${TTS_AUDIO_NORMALIZE_FILTER},${echoFilter}`,
+      "-ar", "44100",
+      "-ac", "2",
       "-c:a", "libmp3lame",
       "-q:a", "2",
       safeTemp,
@@ -1406,6 +1436,12 @@ async function applyInnerThoughtAudioEffect({
 
 
 module.exports = {
+  DEFAULT_AUTO_STRETCH_MAX_SPEED,
+  HARD_MAX_AUTO_STRETCH_SPEED,
+  DEFAULT_LEAD_IN_CUSHION_SEC,
+  DEFAULT_LEAD_OUT_CUSHION_SEC,
+  MIN_ACOUSTIC_CUSHION_SEC,
+  TTS_AUDIO_NORMALIZE_FILTER,
   parseTimeToSec,
   toSrtTime,
   buildAtempoFilter,

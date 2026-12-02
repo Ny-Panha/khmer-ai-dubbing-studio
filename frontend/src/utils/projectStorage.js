@@ -1344,17 +1344,35 @@ function uniqueKeys(values = []) {
   return [...new Set((Array.isArray(values) ? values : []).map(String))];
 }
 
-/** Update local episode state immediately for a delete or undo/redo without a stale full-series sync. */
-export function saveTimelineOperationToLocalStorage({
-  seriesId,
-  episodeId,
-  operation = 'delete',
-  track = null,
-  items = null,
-  deletedItem = null,
-  segments = null,
-  videoClips = null,
-}) {
+/** Update local episode state immediately for a delete, segment edit, or undo/redo without a stale full-series sync. */
+export function saveTimelineOperationToLocalStorage(arg1, arg2, arg3) {
+  let params = arg1;
+  // Support legacy 3-argument calls: saveTimelineOperationToLocalStorage(seriesId, episodeId, { segments, speakerRegistry, ... })
+  if (typeof arg1 === 'string') {
+    const payload = (arg3 && typeof arg3 === 'object') ? arg3 : {};
+    params = {
+      seriesId: arg1,
+      episodeId: arg2,
+      operation: payload.operation || 'update_segments',
+      track: payload.track || null,
+      items: payload.items || null,
+      deletedItem: payload.deletedItem || null,
+      segments: payload.segments || null,
+      videoClips: payload.videoClips || null,
+      speakerRegistry: payload.speakerRegistry || null,
+    };
+  }
+  const {
+    seriesId,
+    episodeId,
+    operation = 'delete',
+    track = null,
+    items = null,
+    deletedItem = null,
+    segments = null,
+    videoClips = null,
+    speakerRegistry = null,
+  } = params || {};
   if (!seriesId || !episodeId) return null;
   const list = loadSeriesList();
   const series = list.find((entry) => entry.id === seriesId);
@@ -1445,11 +1463,15 @@ export function saveTimelineOperationToLocalStorage({
     episode.scriptData = {
       ...(episode.scriptData || {}),
       segments,
+      ...(speakerRegistry && typeof speakerRegistry === 'object' ? { speakerRegistry } : {}),
       hasScript: segments.length > 0,
       totalSegments: segments.length,
       explicitClear: segments.length === 0,
       updatedAt,
     };
+    if (speakerRegistry && typeof speakerRegistry === 'object') {
+      episode.speakerRegistry = speakerRegistry;
+    }
     timestamps.updatedAt = updatedAt;
   } else {
     return null;

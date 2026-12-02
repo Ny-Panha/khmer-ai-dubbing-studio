@@ -342,6 +342,50 @@ function computePipelineCompletenessReport({
   };
 }
 
+/**
+ * Build Chinese-only `ocr_ready` segments for the 10-Step SRT mode (keeps Chinese + Speaker/Gender, skips Khmer translation).
+ */
+function buildOcrOnlySegments(segments = [], narratorGender = 'male') {
+  const defGender = String(narratorGender || 'male').toLowerCase() === 'female' ? 'female' : 'male';
+  return (Array.isArray(segments) ? segments : []).map((seg, idx) => {
+    const gender = (seg?.acousticGender === 'female' || seg?.voiceGender === 'female')
+      ? 'female'
+      : ((seg?.acousticGender === 'male' || seg?.voiceGender === 'male') ? 'male' : defGender);
+    const defaultVoiceId = gender === 'female' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural';
+    const rawVoiceId = String(seg?.voiceId || seg?.khmerVoiceId || seg?.voice || '').trim();
+    const voiceId = rawVoiceId && ((gender === 'female' && /Sreymom/i.test(rawVoiceId)) || (gender === 'male' && /Piseth/i.test(rawVoiceId)))
+      ? rawVoiceId
+      : defaultVoiceId;
+    const origZh = String(seg?.originalChineseText || seg?.chineseText || seg?.textZh || seg?.text || '').trim();
+    const rawSpeaker = String(seg?.speakerName || seg?.speaker || '').trim();
+    const hasNamedSpeaker = Boolean(rawSpeaker && !/^(?:unknown|តួអង្គ|អ្នកសម្រាយរឿង|ចំណងជើង\/Subtitle)$/i.test(rawSpeaker));
+    const fallbackSpeaker = gender === 'female' ? 'តួស្រី 1' : 'តួប្រុស 1';
+    const speakerLabel = hasNamedSpeaker ? rawSpeaker : fallbackSpeaker;
+    return {
+      ...seg,
+      id: idx + 1,
+      segmentId: idx + 1,
+      originalChineseText: origZh,
+      chineseText: origZh,
+      textZh: origZh,
+      khmerTranslatedText: '',
+      khmerText: '',
+      khmer: '',
+      voiceGender: gender,
+      gender,
+      voiceId,
+      khmerVoiceId: voiceId,
+      voice: voiceId,
+      speaker: speakerLabel,
+      speakerName: speakerLabel,
+      source: 'ocr_only_srt',
+      translationStatus: 'needs_translation',
+      status: 'ocr_ready',
+      reviewNeeded: false,
+    };
+  });
+}
+
 module.exports = {
   PIPELINE_STAGES,
   PIPELINE_STATUS,
@@ -353,4 +397,5 @@ module.exports = {
   parseTimeToSeconds,
   createCanonicalSegment,
   computePipelineCompletenessReport,
+  buildOcrOnlySegments,
 };

@@ -264,6 +264,13 @@ const DUBBING_CASCADE_MODELS = GEMINI_MODEL_CATALOG
   .filter((m) => m.usableInDubbing && m.inCascade)
   .map((m) => m.id);
 
+function isFlashLiteModel(modelId) {
+  return /flash-lite/i.test(String(modelId || '').trim());
+}
+
+// Stage 6 Translation-Locked Cascade: strictly strong full Flash models only (ZERO flash-lite fallback)
+const TRANSLATION_CASCADE_MODELS = DUBBING_CASCADE_MODELS.filter((id) => !isFlashLiteModel(id));
+
 // Stage 3 Vision OCR keeps gemini-3.8-flash immediately after 3.5-flash-lite for proven OCR accuracy + compatibility
 const VISION_CASCADE_MODELS = [
   'gemini-3.5-flash-lite',
@@ -301,8 +308,10 @@ function isUsableDubbingModel(modelId) {
 module.exports = {
   GEMINI_MODEL_CATALOG,
   DUBBING_CASCADE_MODELS,
+  TRANSLATION_CASCADE_MODELS,
   VISION_CASCADE_MODELS,
   getModelCatalogEntry,
   isUsableDubbingModel,
+  isFlashLiteModel,
 };
 

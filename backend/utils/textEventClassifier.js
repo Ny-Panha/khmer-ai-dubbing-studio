@@ -196,6 +196,7 @@ function classifyTextEvent({
   const hanzi = extractNormalizedHanzi(clean);
   if (!hanzi) {
     if (WATERMARK_PATTERNS.some((re) => re.test(clean))) return TEXT_CATEGORIES.WATERMARK;
+    if (/[\u1780-\u17FF]/.test(clean)) return TEXT_CATEGORIES.DIALOGUE;
     return TEXT_CATEGORIES.DECORATIVE;
   }
 
@@ -478,17 +479,23 @@ function consolidateContinuousIntroductionCues(cues = [], { rawObservations = []
 
   const enriched = cues
     .map((cue) => {
-      const txt = normalizeSubtitleSurface(cue.originalChineseText || cue.chineseText || cue.textZh || cue.text || '');
+      const isExternalSubtitle = cue.source === 'external_srt' || cue.source === 'external_json';
+      const txt = normalizeSubtitleSurface(
+        cue.originalChineseText || cue.chineseText || cue.textZh || cue.text ||
+        cue.khmerTranslatedText || cue.khmerText || cue.khmer || ''
+      );
       if (!txt) return null;
-      const textCategory = classifyTextEvent({
-        text: txt,
-        textCategory: cue.textCategory,
-        position: cue.position,
-        orientation: cue.orientation,
-        textRegion: cue.textRegion,
-        deliveryType: cue.deliveryType,
-      });
-      if (dropNonSpokenMetadata && isNonSpokenMetadataCategory(textCategory)) {
+      const textCategory = isExternalSubtitle
+        ? TEXT_CATEGORIES.DIALOGUE
+        : classifyTextEvent({
+            text: txt,
+            textCategory: cue.textCategory,
+            position: cue.position,
+            orientation: cue.orientation,
+            textRegion: cue.textRegion,
+            deliveryType: cue.deliveryType,
+          });
+      if (!isExternalSubtitle && dropNonSpokenMetadata && isNonSpokenMetadataCategory(textCategory)) {
         return null;
       }
       const startSec = parseFloat(Number(cue.startSec ?? cue.sourceStartSec ?? 0).toFixed(2));

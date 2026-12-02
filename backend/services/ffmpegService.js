@@ -27,6 +27,12 @@ const {
   getOrCreateVideoThumbnails,
 } = require("./ffmpeg/ffmpegProbeAndFrames");
 const {
+  DEFAULT_AUTO_STRETCH_MAX_SPEED,
+  HARD_MAX_AUTO_STRETCH_SPEED,
+  DEFAULT_LEAD_IN_CUSHION_SEC,
+  DEFAULT_LEAD_OUT_CUSHION_SEC,
+  MIN_ACOUSTIC_CUSHION_SEC,
+  TTS_AUDIO_NORMALIZE_FILTER,
   parseTimeToSec,
   toSrtTime,
   buildAtempoFilter,
@@ -340,14 +346,14 @@ function renderDubbedVideoWithDucking(options = {}) {
         const safeBgVol = Number.isFinite(Number(bgVolume)) ? Math.max(0, Math.min(1, Number(bgVolume))) : 0.15;
         const trimPrefix = targetAudioDurSec > 0 ? `atrim=0:${targetAudioDurSec.toFixed(3)},asetpts=PTS-STARTPTS,` : "";
         filterComplexParts.push(
-          `[1:a]${trimPrefix}aformat=sample_rates=44100:channel_layouts=stereo,volume=${safeBgVol.toFixed(3)}[final_audio]`
+          `[1:a]${trimPrefix}${TTS_AUDIO_NORMALIZE_FILTER},volume=${safeBgVol.toFixed(3)}[final_audio]`
         );
       } else if (probedMeta && probedMeta.hasAudio === false) {
         filterComplexParts.push(`aevalsrc=0:s=44100:c=stereo[final_audio]`);
       } else if (youtubeSafeAudio) {
-        filterComplexParts.push(`[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.0[final_audio]`);
+        filterComplexParts.push(`[0:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=0.0[final_audio]`);
       } else {
-        filterComplexParts.push(`[0:a]aformat=sample_rates=44100:channel_layouts=stereo[final_audio]`);
+        filterComplexParts.push(`[0:a]${TTS_AUDIO_NORMALIZE_FILTER}[final_audio]`);
       }
     } else if (hasValidMasterAudio) {
       // 🚀 Fast Path: streamlined render using pre-synchronized master Khmer narration audio
@@ -397,17 +403,17 @@ function renderDubbedVideoWithDucking(options = {}) {
             : "[fight_sfx_bus][custom_bg][khmer_bus]";
           console.log(`[FFmpegService] ⚔️ Mixing Looped Custom BGM (${path.basename(customBgmPath)}) + Fight SFX Only (${hasSeparatedSfx ? path.basename(separatedBgAudioPath) : '0:a'}, duck: ${sfxDuck.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
           filterComplexParts.push(
-            `[2:a]${trimPrefix}aformat=sample_rates=44100:channel_layouts=stereo,${bgFilter}[custom_bg]`,
+            `[2:a]${trimPrefix}${TTS_AUDIO_NORMALIZE_FILTER},${bgFilter}[custom_bg]`,
             `${sfxInputLabel}${buildFightSfxAudioFilter()},${sfxGainFilter}[fight_sfx_bus]`,
-            `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
+            `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
             `${amix3Order}amix=inputs=3:duration=first:dropout_transition=2147483647,volume=3,alimiter=limit=0.95[final_audio]`
           );
         } else {
           console.log(`[FFmpegService] 🎵 Mixing Looped Custom BGM (${path.basename(customBgmPath)}, duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
           const amixOrder = targetAudioDurSec > 0 ? "[custom_bg][khmer_bus]" : "[khmer_bus][custom_bg]";
           filterComplexParts.push(
-            `[2:a]${trimPrefix}aformat=sample_rates=44100:channel_layouts=stereo,${bgFilter}[custom_bg]`,
-            `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
+            `[2:a]${trimPrefix}${TTS_AUDIO_NORMALIZE_FILTER},${bgFilter}[custom_bg]`,
+            `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
             `${amixOrder}amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
           );
         }
@@ -420,11 +426,11 @@ function renderDubbedVideoWithDucking(options = {}) {
         const bgFilter = buildBgGainFilter();
         const preFilter = (fightSfxOnly && safeBgVol > 0.005)
           ? `${buildFightSfxAudioFilter()},`
-          : "aformat=sample_rates=44100:channel_layouts=stereo,";
+          : `${TTS_AUDIO_NORMALIZE_FILTER},`;
         console.log(`[FFmpegService] ${fightSfxOnly ? '⚔️ Mixing Demucs + Fight SFX Only' : '🎚️ Mixing Demucs separated BGM'} (duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
         filterComplexParts.push(
           `[2:a]${preFilter}${bgFilter}[clean_bg]`,
-          `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
+          `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
           `[clean_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
         );
       } else {
@@ -438,20 +444,20 @@ function renderDubbedVideoWithDucking(options = {}) {
             console.log(`[FFmpegService] 🛡️ YouTube Safe Audio active: muting original drama OST completely (volume=0.0)`);
           }
           filterComplexParts.push(
-            `[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.0[muted_bg]`,
-            `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
+            `[0:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=0.0[muted_bg]`,
+            `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
             `[muted_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
           );
         } else {
           const preFilter = fightSfxOnly
             ? `${buildFightSfxAudioFilter()},`
-            : "aformat=sample_rates=44100:channel_layouts=stereo,";
+            : `${TTS_AUDIO_NORMALIZE_FILTER},`;
           if (fightSfxOnly) {
             console.log(`[FFmpegService] ⚔️ Fight SFX Only active on original audio (strip OST + keep impacts, duck: ${Number(bgVolume).toFixed(2)})`);
           }
           filterComplexParts.push(
             `[0:a]${preFilter}${duckFilter}[ducked_bg]`,
-            `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
+            `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
             `[ducked_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
           );
         }
@@ -521,7 +527,7 @@ function renderDubbedVideoWithDucking(options = {}) {
         }
 
         filterComplexParts.push(
-          `[${inputIndex}:a]${trimFilter}aformat=sample_rates=44100:channel_layouts=stereo,${fadeChain}${volFilter},adelay=${delayMs}|${delayMs}[${label}]`
+          `[${inputIndex}:a]${trimFilter}${TTS_AUDIO_NORMALIZE_FILTER},${fadeChain}${volFilter},adelay=${delayMs}|${delayMs}[${label}]`
         );
         delayedVoiceLabels.push(`[${label}]`);
       });
@@ -536,7 +542,7 @@ function renderDubbedVideoWithDucking(options = {}) {
 
       if (soundMode === "replace" || bgVolume <= 0.01 || youtubeSafeAudio) {
         filterComplexParts.push(
-          `[0:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.0[muted_bg]`,
+          `[0:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=0.0[muted_bg]`,
           `[muted_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
         );
       } else {
@@ -544,7 +550,7 @@ function renderDubbedVideoWithDucking(options = {}) {
         const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, effectiveBgNormal);
         const preFilter = fightSfxOnly
           ? `${buildFightSfxAudioFilter()},`
-          : "aformat=sample_rates=44100:channel_layouts=stereo,";
+          : `${TTS_AUDIO_NORMALIZE_FILTER},`;
         filterComplexParts.push(
           `[0:a]${preFilter}${duckFilter}[ducked_bg]`,
           `[ducked_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
@@ -935,7 +941,7 @@ function renderDubbedVideoWithDucking(options = {}) {
           ? `volume=eval=frame:volume='if(${sponsorAudioGateExpr},${spVol.toFixed(2)},0)'`
           : `volume=${spVol.toFixed(2)}`;
         filterComplexParts.push(
-          `[${sponsorInputIndex}:a]aformat=sample_rates=44100:channel_layouts=stereo,${spVolFilter}[sponsor_audio]`,
+          `[${sponsorInputIndex}:a]${TTS_AUDIO_NORMALIZE_FILTER},${spVolFilter}[sponsor_audio]`,
           `[final_audio][sponsor_audio]amix=inputs=2:duration=first:dropout_transition=0,volume=2,alimiter=limit=0.95[final_audio_with_sponsor]`
         );
         audioMapArg = "[final_audio_with_sponsor]";
@@ -968,6 +974,8 @@ function renderDubbedVideoWithDucking(options = {}) {
       "192k",
       "-ar",
       "44100",
+      "-ac",
+      "2",
       "-movflags",
       "+faststart",
       "-shortest"
@@ -1692,6 +1700,12 @@ module.exports = {
   detectSubtitleChangePoints,
   getMediaDuration,
   buildAtempoFilter,
+  DEFAULT_AUTO_STRETCH_MAX_SPEED,
+  HARD_MAX_AUTO_STRETCH_SPEED,
+  DEFAULT_LEAD_IN_CUSHION_SEC,
+  DEFAULT_LEAD_OUT_CUSHION_SEC,
+  MIN_ACOUSTIC_CUSHION_SEC,
+  TTS_AUDIO_NORMALIZE_FILTER,
   trimTtsSilence,
   autoStretchTtsAudio,
   applyExactAudioSpeed,

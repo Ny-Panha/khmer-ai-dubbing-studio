@@ -7,6 +7,7 @@ import {
   checkEpisodeHasAutoFitReady,
   checkEpisodeHasCompactReady,
   getEpisodeBrokenSummary,
+  isEpisodeOcrOnlyPending,
 } from '../../components/dashboard/geminiRouteHelpers';
 
 const DEFAULT_RUNNER_STATES = {
@@ -40,6 +41,8 @@ export function useDubbingFeature(episodes = [], activeSeries = null) {
     const epList = Array.isArray(episodes) ? episodes : (activeSeries?.episodes || []);
     const total = epList.length;
     const scriptedCount = epList.filter((ep) => checkEpisodeHasScript(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) === 0).length;
+    const ocrReadyCount = epList.filter((ep) => isEpisodeOcrOnlyPending(ep)).length;
+    const stage1DoneCount = scriptedCount + ocrReadyCount;
     const voicedCount = epList.filter((ep) => checkEpisodeHasAudioReady(ep, null, null) && !ep.audioOutdated).length;
     const autofitCount = epList.filter((ep) => checkEpisodeHasAudioReady(ep, null, null) && checkEpisodeHasAutoFitReady(ep)).length;
     const cleanBgmCount = epList.filter((ep) => checkEpisodeHasDemucsReady(ep, null, null)).length;
@@ -49,12 +52,15 @@ export function useDubbingFeature(episodes = [], activeSeries = null) {
     return {
       total,
       scriptedCount,
+      ocrReadyCount,
+      stage1DoneCount,
       compactCount,
       voicedCount,
       autofitCount,
       cleanBgmCount,
       allDoneCount,
       translatePercent: total > 0 ? Math.round((scriptedCount / total) * 100) : 0,
+      stage1Percent: total > 0 ? Math.round((stage1DoneCount / total) * 100) : 0,
       compactPercent: total > 0 ? Math.min(100, Math.round((compactCount / total) * 100)) : 0,
       voicePercent: total > 0 ? Math.round((voicedCount / total) * 100) : 0,
       autofitPercent: voicedCount > 0 ? Math.round((autofitCount / voicedCount) * 100) : (total > 0 && voicedCount === 0 ? 0 : 100),

@@ -21,7 +21,7 @@ import {
   isVerifiedSegmentAudioForVoice,
 } from '../utils/voiceCacheUtils';
 
-// Retry only a confirmed 429 rejection, never an ambiguous network timeout.
+// Retry confirmed upstream 429 or transient 1006 empty-stream drops once, never an ambiguous network timeout.
 // The pending request belongs to one text revision and one episode.
 export async function retryEditedClipTts(generate, { isCurrent, onCooldown = () => {}, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now } = {}) {
   try {
@@ -29,9 +29,11 @@ export async function retryEditedClipTts(generate, { isCurrent, onCooldown = () 
     try { return await generate(); }
     catch (err) {
       if (!isCurrent()) return null;
-      const rateLimited = err?.code === 'TTS_RATE_LIMIT' || (err?.status === 429 && err?.data?.code === 'TTS_RATE_LIMIT');
-      const seconds = Number(err?.retryAfterSec ?? err?.data?.retryAfterSec ?? 60);
-      if (!rateLimited || !Number.isFinite(seconds) || seconds < 0 || seconds > 120) throw err;
+      const errCode = err?.code || err?.data?.code;
+      const rateLimited = errCode === 'TTS_RATE_LIMIT' || (err?.status === 429 && err?.data?.code === 'TTS_RATE_LIMIT');
+      const emptyStreamDrop = errCode === 'TTS_EMPTY_STREAM' || errCode === 'TTS_BUSY' || (err?.status === 503 && (err?.data?.code === 'TTS_EMPTY_STREAM' || err?.data?.code === 'TTS_BUSY'));
+      const seconds = Number(err?.retryAfterSec ?? err?.data?.retryAfterSec ?? (emptyStreamDrop ? 2 : 60));
+      if ((!rateLimited && !emptyStreamDrop) || !Number.isFinite(seconds) || seconds < 0 || seconds > 120) throw err;
       const deadline = now() + Math.max(1000, seconds * 1000) + 250;
       onCooldown(deadline);
       while (now() < deadline) {
@@ -148,6 +150,8 @@ export function useAudioDubbing({
   useEffect(() => { activeRegenScopeRef.current = regenScope; return () => { activeRegenScopeRef.current = null; }; }, [regenScope]);
   const scriptDataRef = useRef(scriptData);
   scriptDataRef.current = scriptData;
+  const speakerRegistryRef = useRef(speakerRegistry);
+  speakerRegistryRef.current = speakerRegistry;
 
   const getProjectName = () => {
     if (selectedVideo?.fileName) return selectedVideo.fileName.replace(/\.[^/.]+$/, '').trim();
@@ -229,9 +233,10 @@ const FALLBACK_VOICE_CATALOG = {
     const avatar = isFemale ? '👩' : '👨';
     const badgeColor = isFemale ? '#ec4899' : '#38bdf8';
 
-    const existing = (speakerRegistry && (
-      speakerRegistry[speakerId] ||
-      Object.values(speakerRegistry).find((r) => r && (r.speakerId === speakerId || r.id === speakerId || r.characterId === speakerId))
+    const activeReg = speakerRegistryRef.current || speakerRegistry;
+    const existing = (activeReg && (
+      activeReg[speakerId] ||
+      Object.values(activeReg).find((r) => r && (r.speakerId === speakerId || r.id === speakerId || r.characterId === speakerId))
     )) || {};
     const targetName = (existing.speakerName || existing.name || (typeof speakerId === 'string' && !speakerId.startsWith('spk_') && !speakerId.startsWith('char_') ? speakerId : '')).trim();
     const isPlaceholderOrGenericTarget = !targetName || targetName === 'តួអង្គ' || targetName === 'Unknown' || targetName.toLowerCase() === 'speaker' || targetName === 'ប្រព័ន្ធ';
@@ -262,7 +267,7 @@ const FALLBACK_VOICE_CATALOG = {
     };
 
     const newReg = {
-      ...(speakerRegistry || {}),
+      ...(activeReg || {}),
       [speakerId]: updatedSpk,
     };
     if (targetName && targetName !== speakerId && !isPlaceholderOrGenericTarget) {
@@ -687,22 +692,32 @@ const FALLBACK_VOICE_CATALOG = {
       Object.values(speakerRegistry).find((r) => r && (r.speakerId === targetKey || r.id === targetKey || r.characterId === targetKey))
     )) || {};
 
-    const cleanSlug = cleanNewName
-      .replace(/[^\p{L}\p{M}\p{N}]+/gu, '_')
-      .replace(/^_+|_+$/g, '')
-      .toLowerCase();
-    const nextSpeakerId = cleanNewName ? (cleanSlug ? `spk_${cleanSlug}` : targetKey) : targetKey;
-    const nextCharacterId = cleanNewName ? (cleanSlug ? `char_${cleanSlug}` : `char_${nextSpeakerId.replace(/^spk_/, '')}`) : (existingRegEntry.characterId || targetKey);
+    const nextSpeakerId = cleanNewName ? getSpeakerId(cleanNewName) : targetKey;
+    const nextCharacterId = cleanNewName
+      ? `char_${nextSpeakerId.replace(/^spk_/, '')}`
+      : (existingRegEntry.characterId || targetKey);
+
+    const matchesTargetSeg = (seg) => (
+      String(seg.speakerId || '') === String(targetKey) ||
+      (existingRegEntry.characterId && String(seg.characterId || '') === String(existingRegEntry.characterId)) ||
+      (!targetKey.startsWith('spk_') && !targetKey.startsWith('char_') && String(seg.speaker || seg.speakerName || '') === String(targetKey))
+    );
+
+    const firstMatchedSeg = currentSegments.find(matchesTargetSeg) || null;
+    const prevVoiceId = existingRegEntry.voiceId || existingRegEntry.khmerVoiceId || firstMatchedSeg?.khmerVoiceId || firstMatchedSeg?.voiceId || firstMatchedSeg?.voice || '';
+    const voiceActuallyChanged = Boolean(newVoiceId && prevVoiceId && newVoiceId !== prevVoiceId);
+    const detectedNameGender = cleanNewName ? detectSpeakerGender(cleanNewName, '', '') : 'UNKNOWN';
 
     const updatedSegments = currentSegments.map((seg) => {
-      const matches = String(seg.speakerId || '') === String(targetKey) ||
-        (existingRegEntry.characterId && String(seg.characterId || '') === String(existingRegEntry.characterId)) ||
-        (!targetKey.startsWith('spk_') && !targetKey.startsWith('char_') && String(seg.speaker || seg.speakerName || '') === String(targetKey));
-      if (!matches) return seg;
+      if (!matchesTargetSeg(seg)) return seg;
 
       const resolvedVoice = newVoiceId || seg.khmerVoiceId || seg.voiceId || seg.voice || 'km-KH-PisethNeural';
       const isFemVoice = String(resolvedVoice).toLowerCase().includes('sreymom');
       const finalName = cleanNewName || seg.speakerName || seg.speaker || 'តួអង្គ';
+      const resolvedGenderUpper = detectedNameGender !== 'UNKNOWN' && !voiceActuallyChanged && (!seg.speakerGender || seg.speakerGender === 'UNKNOWN')
+        ? detectedNameGender
+        : (seg.speakerGender && seg.speakerGender !== 'UNKNOWN' ? seg.speakerGender : (isFemVoice ? 'FEMALE' : 'MALE'));
+      const resolvedGenderLower = resolvedGenderUpper === 'FEMALE' ? 'female' : 'male';
       return {
         ...seg,
         speaker: finalName,
@@ -713,6 +728,9 @@ const FALLBACK_VOICE_CATALOG = {
         voiceId: resolvedVoice,
         khmerVoiceId: resolvedVoice,
         voice: resolvedVoice,
+        voiceGender: resolvedGenderLower,
+        gender: resolvedGenderLower,
+        speakerGender: resolvedGenderUpper,
         voiceLabel: isFemVoice ? 'ស្រីមុំ (Sreymom)' : 'ពិសិដ្ឋ (Piseth)',
         avatar: isFemVoice ? '👩' : '👨',
         badgeColor: isFemVoice ? '#ec4899' : '#38bdf8',
@@ -731,8 +749,16 @@ const FALLBACK_VOICE_CATALOG = {
     if (String(targetKey) !== String(nextSpeakerId)) {
       delete nextReg[targetKey];
     }
+    const prevRegName = String(existingRegEntry.speakerName || existingRegEntry.name || '').trim();
+    if (cleanNewName && prevRegName && prevRegName !== cleanNewName && nextReg[prevRegName]) {
+      delete nextReg[prevRegName];
+    }
     const baseVoice = newVoiceId || existingRegEntry.voiceId || existingRegEntry.khmerVoiceId || 'km-KH-PisethNeural';
     const isFem = String(baseVoice).toLowerCase().includes('sreymom');
+    const regGenderUpper = detectedNameGender !== 'UNKNOWN' && !voiceActuallyChanged && (!existingRegEntry.speakerGender || existingRegEntry.speakerGender === 'UNKNOWN')
+      ? detectedNameGender
+      : (existingRegEntry.speakerGender && existingRegEntry.speakerGender !== 'UNKNOWN' ? existingRegEntry.speakerGender : (isFem ? 'FEMALE' : 'MALE'));
+    const regGenderLower = regGenderUpper === 'FEMALE' ? 'female' : 'male';
     nextReg[nextSpeakerId] = {
       ...existingRegEntry,
       id: nextSpeakerId,
@@ -740,42 +766,56 @@ const FALLBACK_VOICE_CATALOG = {
       characterId: nextCharacterId,
       name: cleanNewName || existingRegEntry.name || nextSpeakerId,
       speakerName: cleanNewName || existingRegEntry.speakerName || nextSpeakerId,
+      aliases: Array.from(new Set([...(Array.isArray(existingRegEntry.aliases) ? existingRegEntry.aliases : []), ...(cleanNewName ? [cleanNewName] : [])].filter(Boolean))),
       voiceId: baseVoice,
       khmerVoiceId: baseVoice,
       voice: baseVoice,
-      gender: existingRegEntry.gender || (isFem ? 'female' : 'male'),
-      voiceGender: existingRegEntry.voiceGender || (isFem ? 'female' : 'male'),
-      speakerGender: existingRegEntry.speakerGender || (isFem ? 'FEMALE' : 'MALE'),
+      gender: regGenderLower,
+      voiceGender: regGenderLower,
+      speakerGender: regGenderUpper,
       userOverridden: true,
       manualCharacterOverridden: true,
       voiceAssignmentSource: 'manual',
       reviewNeeded: false,
     };
 
+    const optimisticUpdatedAt = Date.now();
+    speakerRegistryRef.current = nextReg;
     setSpeakerRegistry(nextReg);
     if (scriptDataRef.current) {
       scriptDataRef.current = {
         ...scriptDataRef.current,
         segments: updatedSegments,
-        updatedAt: Date.now(),
+        speakerRegistry: nextReg,
+        updatedAt: optimisticUpdatedAt,
       };
     }
     setScriptData((prev) => (prev ? {
       ...prev,
       segments: updatedSegments,
-      updatedAt: Date.now(),
+      speakerRegistry: nextReg,
+      updatedAt: optimisticUpdatedAt,
     } : prev));
 
+    let finalSegments = updatedSegments;
+    let finalRegistry = nextReg;
+    let finalSpeakerId = nextSpeakerId;
+
     if (seriesId && episodeId) {
+      suppressNextBackendSync(5000, `${seriesId}:${episodeId}`);
       try {
-        saveTimelineOperationToLocalStorage(seriesId, episodeId, {
+        saveTimelineOperationToLocalStorage({
+          seriesId,
+          episodeId,
+          operation: 'update_segments',
           segments: updatedSegments,
-          updatedAt: Date.now(),
+          speakerRegistry: nextReg,
         });
       } catch (_) {}
 
+      let patchedOnBackend = false;
       try {
-        await fetch(`/api/series/${encodeURIComponent(seriesId)}/speaker-identity`, {
+        const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/speaker-identity`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -783,19 +823,86 @@ const FALLBACK_VOICE_CATALOG = {
             targetKey,
             targetCharacterId: existingRegEntry.characterId || null,
             newName: cleanNewName || undefined,
-            newVoiceId: newVoiceId || undefined,
+            newVoiceId: voiceActuallyChanged ? newVoiceId : undefined,
             applyAcrossSeries,
           }),
         });
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data?.success) {
+            patchedOnBackend = true;
+            if (Array.isArray(data.segments) && data.segments.length > 0) {
+              finalSegments = data.segments;
+            }
+            if (data.speakerRegistry && typeof data.speakerRegistry === 'object') {
+              finalRegistry = data.speakerRegistry;
+            }
+            if (data.speakerId) {
+              finalSpeakerId = data.speakerId;
+            }
+            const syncedUpdatedAt = Math.max(Date.now(), optimisticUpdatedAt + 1);
+            speakerRegistryRef.current = finalRegistry;
+            setSpeakerRegistry(finalRegistry);
+            if (scriptDataRef.current) {
+              scriptDataRef.current = {
+                ...scriptDataRef.current,
+                segments: finalSegments,
+                speakerRegistry: finalRegistry,
+                updatedAt: syncedUpdatedAt,
+              };
+            }
+            setScriptData((prev) => (prev ? {
+              ...prev,
+              segments: finalSegments,
+              speakerRegistry: finalRegistry,
+              updatedAt: syncedUpdatedAt,
+            } : prev));
+            try {
+              saveTimelineOperationToLocalStorage({
+                seriesId,
+                episodeId,
+                operation: 'update_segments',
+                segments: finalSegments,
+                speakerRegistry: finalRegistry,
+              });
+            } catch (_) {}
+          }
+        }
       } catch (err) {
         console.warn('[SpeakerIdentity] Persist identity warning:', err?.message || err);
       }
+
+      if (!patchedOnBackend) {
+        try {
+          await persistTimelineOperationApi({
+            seriesId,
+            episodeId,
+            operation: 'update_segments',
+            segments: finalSegments,
+          });
+        } catch (fallbackErr) {
+          console.warn('[SpeakerIdentity] Fallback timeline persist warning:', fallbackErr?.message || fallbackErr);
+        }
+      }
+
+      const saveFn = onSaveEpisodeBackground || handleSaveEpisodeBackground;
+      if (saveFn) {
+        saveFn({
+          scriptData: {
+            ...(scriptDataRef.current || scriptData || {}),
+            segments: finalSegments,
+            speakerRegistry: finalRegistry,
+            updatedAt: Date.now(),
+          },
+          speakerRegistry: finalRegistry,
+        });
+      }
     }
 
-    if (newVoiceId) {
-      await handleUpdateSpeakerVoice(nextSpeakerId, newVoiceId);
+    if (voiceActuallyChanged && newVoiceId) {
+      await handleUpdateSpeakerVoice(finalSpeakerId, newVoiceId);
     }
-    return updatedSegments;
+    return finalSegments;
   };
 
   /**
@@ -933,24 +1040,27 @@ const FALLBACK_VOICE_CATALOG = {
     if (autoRegen && currentKhmerText) {
       try {
       const rawMatchesTarget = (targetSeg.rawVoiceId === targetVoiceId) && isFilenameCompatibleWithVoice(targetSeg.rawAudioPath, targetVoiceId);
-      const regenerated = await generateSingleSegmentAudio({
-        ...updatedSeg,
-        rawAudioPath: rawMatchesTarget ? targetSeg.rawAudioPath : null,
-        rawAudioFile: rawMatchesTarget ? targetSeg.rawAudioFile : null,
-        rawVoiceId: rawMatchesTarget ? targetSeg.rawVoiceId : null,
-      }, {
-        speed: normalizedSpeed,
-        userCustomSpeed: customFlag,
-        voiceId: targetVoiceId,
-        deliveryType: preservedDeliveryType,
-        audioEffect: preservedEffect,
-        forceRegen: false, // Reuses natural 1.0x audio cache of the SAME voice via FFmpeg atempo!
-        preserveTrim: true,
-        projectName: getProjectName(),
-        videoId: getVideoId(),
-        episodeId,
-        seriesId,
-      });
+      const regenerated = await retryEditedClipTts(
+        () => generateSingleSegmentAudio({
+          ...updatedSeg,
+          rawAudioPath: rawMatchesTarget ? targetSeg.rawAudioPath : null,
+          rawAudioFile: rawMatchesTarget ? targetSeg.rawAudioFile : null,
+          rawVoiceId: rawMatchesTarget ? targetSeg.rawVoiceId : null,
+        }, {
+          speed: normalizedSpeed,
+          userCustomSpeed: customFlag,
+          voiceId: targetVoiceId,
+          deliveryType: preservedDeliveryType,
+          audioEffect: preservedEffect,
+          forceRegen: false, // Reuses natural 1.0x audio cache of the SAME voice via FFmpeg atempo!
+          preserveTrim: true,
+          projectName: getProjectName(),
+          videoId: getVideoId(),
+          episodeId,
+          seriesId,
+        }),
+        { isCurrent: () => segmentRegenSeqRef.current[segKey] === currentSeq }
+      );
 
       if (segmentRegenSeqRef.current[segKey] !== currentSeq) {
         return null; // Discard stale in-flight response
@@ -1369,33 +1479,37 @@ const FALLBACK_VOICE_CATALOG = {
 
     try {
       const rawMatchesTarget = (targetSeg.rawVoiceId === newVoiceId) && isFilenameCompatibleWithVoice(targetSeg.rawAudioPath, newVoiceId);
-      const regenerated = await generateSingleSegmentAudio(
-        {
-          ...updatedSeg,
-          textStatus: 'ready',
-          audioFile: prevSegSnapshot.audioFile,
-          audioPath: prevSegSnapshot.audioPath,
-          rawAudioPath: rawMatchesTarget ? targetSeg.rawAudioPath : null,
-          rawAudioFile: rawMatchesTarget ? targetSeg.rawAudioFile : null,
-          rawVoiceId: rawMatchesTarget ? targetSeg.rawVoiceId : null,
-        },
-        {
-          speed: activeSpeed,
-          userCustomSpeed: Boolean(targetSeg.userCustomSpeed),
-          voiceId: newVoiceId,
-          forceVoice: true,
-          forceRegen: false,
-          preserveTrim: true,
-          projectName: getProjectName(),
-          videoId: getVideoId(),
-          episodeId,
-          seriesId,
-          skipPeerDiskScan: true,
-          sharedAudioFiles,
-          timeoutMs: 25000,
-          maxAttempts: 2,
-          ...(spkKey && speakerEntryPatch ? { speakerUpdate: { key: spkKey, entry: speakerEntryPatch } } : {}),
-        }
+      const regenerated = await retryEditedClipTts(
+        () => generateSingleSegmentAudio(
+          {
+            ...updatedSeg,
+            textStatus: 'ready',
+            audioFile: prevSegSnapshot.audioFile,
+            audioPath: prevSegSnapshot.audioPath,
+            rawAudioPath: rawMatchesTarget ? targetSeg.rawAudioPath : null,
+            rawAudioFile: rawMatchesTarget ? targetSeg.rawAudioFile : null,
+            rawVoiceId: rawMatchesTarget ? targetSeg.rawVoiceId : null,
+          },
+          {
+            speed: activeSpeed,
+            userCustomSpeed: Boolean(targetSeg.userCustomSpeed),
+            voiceId: newVoiceId,
+            forceVoice: true,
+            forceRegen: false,
+            preserveTrim: true,
+            interactive: true,
+            projectName: getProjectName(),
+            videoId: getVideoId(),
+            episodeId,
+            seriesId,
+            skipPeerDiskScan: true,
+            sharedAudioFiles,
+            timeoutMs: 35000,
+            maxAttempts: 1,
+            ...(spkKey && speakerEntryPatch ? { speakerUpdate: { key: spkKey, entry: speakerEntryPatch } } : {}),
+          }
+        ),
+        { isCurrent: () => segmentRegenSeqRef.current[segKey] === currentSeq }
       );
 
       // Discard stale in-flight response if a newer voice switch already occurred
@@ -1701,24 +1815,27 @@ const FALLBACK_VOICE_CATALOG = {
     if (autoRegen && currentKhmerText) {
       try {
         const rawMatchesDelivVoice = (updatedSeg.rawVoiceId === activeVoiceId) && isFilenameCompatibleWithVoice(updatedSeg.rawAudioPath, activeVoiceId);
-        const regenerated = await generateSingleSegmentAudio({
-          ...updatedSeg,
-          rawAudioPath: rawMatchesDelivVoice ? updatedSeg.rawAudioPath : null,
-          rawAudioFile: rawMatchesDelivVoice ? updatedSeg.rawAudioFile : null,
-          rawVoiceId: rawMatchesDelivVoice ? updatedSeg.rawVoiceId : null,
-        }, {
-          speed: activeSpeed,
-          voiceId: activeVoiceId,
-          deliveryType: nextDelivery,
-          audioEffect,
-          deliveryOverride: true,
-          forceRegen: false, // Reuses provenance-verified clean speech of the same voice!
-          preserveTrim: true,
-          projectName: getProjectName(),
-          videoId: getVideoId(),
-          episodeId,
-          seriesId,
-        });
+        const regenerated = await retryEditedClipTts(
+          () => generateSingleSegmentAudio({
+            ...updatedSeg,
+            rawAudioPath: rawMatchesDelivVoice ? updatedSeg.rawAudioPath : null,
+            rawAudioFile: rawMatchesDelivVoice ? updatedSeg.rawAudioFile : null,
+            rawVoiceId: rawMatchesDelivVoice ? updatedSeg.rawVoiceId : null,
+          }, {
+            speed: activeSpeed,
+            voiceId: activeVoiceId,
+            deliveryType: nextDelivery,
+            audioEffect,
+            deliveryOverride: true,
+            forceRegen: false, // Reuses provenance-verified clean speech of the same voice!
+            preserveTrim: true,
+            projectName: getProjectName(),
+            videoId: getVideoId(),
+            episodeId,
+            seriesId,
+          }),
+          { isCurrent: () => segmentRegenSeqRef.current[segKey] === currentSeq }
+        );
 
         if (segmentRegenSeqRef.current[segKey] !== currentSeq) {
           return null;

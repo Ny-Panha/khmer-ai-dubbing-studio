@@ -63,7 +63,7 @@ test('provider timeout closes stream and never publishes a late clip', async () 
   const generate = vm.runInNewContext(extract(source, 'async function synthesizeInteractiveEdge(', 'async function synthesizeWithEdgeNeural(') + '\nsynthesizeInteractiveEdge;', {
     MsEdgeTTS:FakeTts, OUTPUT_FORMAT:{AUDIO_24KHZ_96KBITRATE_MONO_MP3:'mp3'}, path,
     crypto:{randomBytes:()=>Buffer.from('unique')},
-    setTimeout:(cb,ms)=>{assert.equal(ms,11000);expire=cb;return 1;}, clearTimeout:()=>{},
+    setTimeout:(cb,ms)=>{assert.equal(ms,5000);expire=cb;return 1;}, clearTimeout:()=>{},
     createTtsTempWorkspace:()=>({tempPath:'/tmp/speech.mp3',cleanup:()=>{}}), atomicCommitFile:()=>{published++;},
     validateTtsAudioFile:async()=>{},
   });
@@ -100,20 +100,53 @@ test('server remains authoritative for rate limits; cached audio can still be fe
   assert.equal((await request('cached text')).audioUrl,'/cached.mp3');
   assert.equal(calls,2);
 });
-test('preferred provider honors Retry-After and never cascades on rate limit', async () => {
+test('preferred provider uses fast Node WebSocket primary (5s), falls back to Python on timeout/429, and honors Retry-After', async () => {
   const source=read('backend/services/ttsService.js');
-  let now=1000, calls=0, fallbacks=0;
-  const make=vm.runInNewContext('let edgeTtsRateLimitCooldownUntil=0, interactiveEdgeActive=false, edgeRateLimitStreak=0;\n'+extract(source,'function isRateLimit429Error(', '/**')+'\n'+extract(source,'function createEdgeCooldownError(', 'async function synthesizeWithEdgeNeural(')+'\nsynthesizeInteractivePreferred;',{
-    Date:{now:()=>now,parse:Date.parse}, path, crypto:{randomBytes:()=>Buffer.from('test')}, setTimeout, clearTimeout,
-    EdgeTTS:class {async ttsPromise(){calls++;throw Object.assign(Error('429'),{headers:{'retry-after':'45'}});}},
-    synthesizeInteractiveEdge:async()=>{fallbacks++;},createTtsTempWorkspace:()=>({tempPath:'/tmp/speech.mp3',cleanup:()=>{}}),validateTtsAudioFile:async()=>{},atomicCommitFile:()=>{}
+  let now=1000, wsCalls=0, pyCalls=0, wsMode='ok', pyMode='ok', pythonInstalled=true, seenBudgets=[];
+  const make=vm.runInNewContext('let edgeTtsRateLimitCooldownUntil=0, msEdgeRateLimitCooldownUntil=0, interactiveEdgeActive=false, edgeRateLimitStreak=0;\n'+extract(source,'function isRateLimit429Error(', '/**')+'\n'+extract(source,'function parseEdgeRetryAfterMs(', 'async function synthesizeEditedTextWithPython(')+'\nsynthesizeInteractivePreferred;',{
+    Date:{now:()=>now,parse:Date.parse}, path, crypto:{randomBytes:()=>Buffer.from('test')}, setTimeout, clearTimeout, console:{warn:()=>{},log:()=>{}},
+    isTransientTtsError:(e)=>Boolean(e && (e.code==='TTS_TIMEOUT'||e.code==='ECONNRESET')),
+    isEdgeTtsCliAvailable:()=>pythonInstalled,
+    synthesizeInteractiveEdge:async(_t,_v,_o,_r,_p,opts)=>{
+      wsCalls++; seenBudgets.push(opts?.interactiveBudgetMs);
+      if(wsMode==='ok') return '/tmp/node-ws.mp3';
+      if(wsMode==='429') throw Object.assign(Error('429'),{headers:{'retry-after':'45'}});
+      if(wsMode==='timeout') throw Object.assign(Error('timed out'),{code:'TTS_TIMEOUT',status:504});
+      throw Object.assign(Error('socket hang up'),{code:'ECONNRESET'});
+    },
+    synthesizeEditedTextWithPython:async(_t,_v,_o,_r,_p,opts)=>{
+      pyCalls++;
+      if(pyMode==='429') throw Object.assign(Error('429'),{headers:{'retry-after':'45'}});
+      return '/tmp/python-fallback.mp3';
+    },
+    createTtsTempWorkspace:()=>({tempPath:'/tmp/speech.mp3',cleanup:()=>{}}),validateTtsAudioFile:async()=>{},atomicCommitFile:()=>{}
   });
+  // 1. Primary path: fast Node WebSocket succeeds in 1 call with 5000ms budget (Python not touched)
+  assert.equal(await make('text','voice','/tmp/target.mp3','+0%','+0Hz'),'/tmp/node-ws.mp3');
+  assert.deepEqual([wsCalls,pyCalls,seenBudgets[0]],[1,0,5000]);
+
+  // 2. Timeout on Node WebSocket immediately falls back once to Python
+  wsMode='timeout';
+  assert.equal(await make('text','voice','/tmp/target.mp3','+0%','+0Hz'),'/tmp/python-fallback.mp3');
+  assert.deepEqual([wsCalls,pyCalls],[2,1]);
+
+  // 3. Node WebSocket 429 rescues via Python (different host) and skips Node WS during 45s cooldown
+  wsMode='429';
+  assert.equal(await make('text','voice','/tmp/target.mp3','+0%','+0Hz'),'/tmp/python-fallback.mp3');
+  assert.deepEqual([wsCalls,pyCalls],[3,2]);
+  assert.equal(await make('text','voice','/tmp/target.mp3','+0%','+0Hz'),'/tmp/python-fallback.mp3');
+  assert.deepEqual([wsCalls,pyCalls],[3,3]); // Node WS skipped while in cooldown
+
+  // 4. If Python ALSO returns 429, global cooldown activates and honors Retry-After without calling either transport
+  pyMode='429';
   await assert.rejects(make('text','voice','/tmp/target.mp3','+0%','+0Hz'),{code:'TTS_RATE_LIMIT',retryAfterSec:45});
   await assert.rejects(make('text','voice','/tmp/target.mp3','+0%','+0Hz'),{code:'TTS_RATE_LIMIT',retryAfterSec:45});
-  assert.equal(calls,1);assert.equal(fallbacks,0);
-  now+=46000;
-  await assert.rejects(make('text','voice','/tmp/target.mp3','+0%','+0Hz'),{code:'TTS_RATE_LIMIT'});
-  assert.equal(calls,2);
+  assert.deepEqual([wsCalls,pyCalls],[3,4]);
+
+  // 5. After cooldown expires and Python is unavailable, Node WS 429 enters global cooldown immediately
+  now+=46000; pythonInstalled=false;
+  await assert.rejects(make('text','voice','/tmp/target.mp3','+0%','+0Hz'),{code:'TTS_RATE_LIMIT',retryAfterSec:45});
+  assert.deepEqual([wsCalls,pyCalls],[4,4]);
 });
 
 
@@ -153,4 +186,16 @@ test('edited clip stops after the second confirmed rejection or long cooldown', 
   calls=0;
   await assert.rejects(retry(rate(180),options),{code:'TTS_RATE_LIMIT'});
   assert.equal(calls,1);
+});
+test('edited clip retries confirmed 1006 empty-stream 503 once and succeeds', async () => {
+  const retry=vm.runInNewContext(extract(read('frontend/src/hooks/useAudioDubbing.js'),'export async function retryEditedClipTts(', 'const isCustomClipSpeed').replace('export async function','async function')+'\nretryEditedClipTts;');
+  let now=0,calls=0;
+  const res=await retry(async()=>{
+    calls++;
+    if(calls===1) throw Object.assign(Error('1006'),{status:503,data:{code:'TTS_EMPTY_STREAM',retryAfterSec:2}});
+    return {audioUrl:'/ok.mp3'};
+  },{isCurrent:()=>true,now:()=>now,sleep:async ms=>{now+=ms;}});
+  assert.equal(res.audioUrl,'/ok.mp3');
+  assert.equal(calls,2);
+  assert.equal(now,2250);
 });

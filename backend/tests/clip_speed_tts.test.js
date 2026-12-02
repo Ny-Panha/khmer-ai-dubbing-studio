@@ -206,10 +206,10 @@ test('Live /api/generate-audio E2E: 1.5x, 0.75x, 1.0x normal fit, segment payloa
     assert.equal(naturalSeg.ttsRate, '+0%');
     assert.equal(naturalSeg.userCustomSpeed, false);
 
-    // Build a slot ~24% shorter than naturalDur (ratio ~1.24..1.27, inside Dubbing Policy auto-fit window 1.02..1.30)
-    const tightSlotEnd = parseFloat((naturalDur / 1.24).toFixed(2));
+    // Build a slot ~14% shorter than naturalDur (ratio ~1.14, inside distortion-free auto-fit window <=1.18x)
+    const tightSlotEnd = parseFloat((naturalDur / 1.14).toFixed(2));
 
-    // 2. Normal Generate on tight slot -> MUST still slot-fit as before
+    // 2. Normal Generate on tight slot -> MUST still slot-fit within distortion-free cap <=1.20x
     const fitRes = await postJson(baseUrl, {
       segment: { id: 102, khmer: text, startSec: 0, endSec: tightSlotEnd },
       voiceId: 'km-KH-PisethNeural',
@@ -224,8 +224,8 @@ test('Live /api/generate-audio E2E: 1.5x, 0.75x, 1.0x normal fit, segment payloa
     const fitProbed = await getMediaDuration(fitSeg.audioPath);
     assert.equal(fitSeg.userCustomSpeed, false);
     assert.equal(fitSeg.ttsRate, '+0%');
-    assert.ok(fitSeg.appliedSpeed > 1.0, `Normal tight-slot Generate should slot-fit (appliedSpeed=${fitSeg.appliedSpeed})`);
-    assert.ok(fitProbed <= tightSlotEnd && fitProbed < naturalDur * 0.90, `Expected slot-fit audio ${fitProbed}s <= slot ${tightSlotEnd}s (natural=${naturalDur}s)`);
+    assert.ok(fitSeg.appliedSpeed > 1.0 && fitSeg.appliedSpeed <= 1.20, `Normal tight-slot Generate should slot-fit within 1.0..1.20x (appliedSpeed=${fitSeg.appliedSpeed})`);
+    assert.ok(fitProbed <= tightSlotEnd && fitProbed < naturalDur * 0.92, `Expected slot-fit audio ${fitProbed}s <= slot ${tightSlotEnd}s (natural=${naturalDur}s)`);
 
     // 3. Set Clip Speed 1.5x from inspector -> log shows +50%, skips slot-fit, probed duration ~2/3 of naturalDur, OVER/duration updated
     const fastRes = await captureConsoleWarningsAndLogs(() =>
@@ -303,8 +303,8 @@ test('Live /api/generate-audio E2E: 1.5x, 0.75x, 1.0x normal fit, segment payloa
     const resetProbed = await getMediaDuration(resetSeg.audioPath);
     assert.equal(resetSeg.ttsRate, '+0%');
     assert.equal(resetSeg.userCustomSpeed, false);
-    assert.ok(resetSeg.appliedSpeed > 1.0, `Resetting to 1.0x should restore normal slot-fit behavior (appliedSpeed=${resetSeg.appliedSpeed})`);
-    assert.ok(resetProbed <= tightSlotEnd && resetProbed < naturalDur * 0.90, `Expected reset 1.0x slot-fit duration <= ${tightSlotEnd}s, got ${resetProbed}s`);
+    assert.ok(resetSeg.appliedSpeed > 1.0 && resetSeg.appliedSpeed <= 1.20, `Resetting to 1.0x should restore normal slot-fit behavior within <=1.20x (appliedSpeed=${resetSeg.appliedSpeed})`);
+    assert.ok(resetProbed <= tightSlotEnd && resetProbed < naturalDur * 0.92, `Expected reset 1.0x slot-fit duration <= ${tightSlotEnd}s, got ${resetProbed}s`);
 
     // 5b. Resetting via body.speed=1.0 on a previously 0.75x segment (without explicit body.userCustomSpeed) also returns to normal fit
     const resetFromSlowRes = await postJson(baseUrl, {
@@ -334,7 +334,7 @@ test('Live /api/generate-audio E2E: 1.5x, 0.75x, 1.0x normal fit, segment payloa
     assert.equal(absentSpeedRes.data.segment.userCustomSpeed, true);
 
     // 7. Batch-generate episode containing userCustomSpeed segments (0.75x AND explicit 1.0x userCustomSpeed) and one normal segment -> ONLY userCustomSpeed skips fit!
-    const customLongEnd = parseFloat((naturalDur / 1.24).toFixed(2));
+    const customLongEnd = parseFloat((naturalDur / 1.14).toFixed(2));
     const batchRes = await postJson(baseUrl, {
       segments: [
         { id: 201, khmer: text, startSec: 0, endSec: customLongEnd },
@@ -360,7 +360,7 @@ test('Live /api/generate-audio E2E: 1.5x, 0.75x, 1.0x normal fit, segment payloa
 
     assert.equal(bNormal.ttsRate, '+0%');
     assert.equal(bNormal.userCustomSpeed, false);
-    assert.ok(bNormal.appliedSpeed > 1.0 && bNormalDur <= customLongEnd && bNormalDur < naturalDur * 0.90, `Batch normal segment must slot-fit (dur=${bNormalDur}s, slot=${customLongEnd}s, natural=${naturalDur}s)`);
+    assert.ok(bNormal.appliedSpeed > 1.0 && bNormal.appliedSpeed <= 1.20 && bNormalDur <= customLongEnd && bNormalDur < naturalDur * 0.92, `Batch normal segment must slot-fit within <=1.20x (dur=${bNormalDur}s, slot=${customLongEnd}s, natural=${naturalDur}s)`);
 
     assert.equal(bCustomSlow.ttsRate, '-25%');
     assert.equal(bCustomSlow.userCustomSpeed, true);

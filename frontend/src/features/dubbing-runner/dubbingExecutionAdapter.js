@@ -32,22 +32,27 @@ export function normalizeDubbingOptions(ep, stepType, options = {}, context = {}
     ep?.video?.videoUrl || ep?.videoUrl || '';
   const videoId = ep?.videoId || ep?.video?.videoId || videoRef;
 
-  // Determine generation mode: 'fast_ocr' or 'standard' without silent fallback
-  const rawGenMode = options.generationMode || options.pipelineMode;
+  // Determine generation mode: 'ocr_only', 'fast_ocr', or 'standard' without silent fallback
+  const rawGenMode = options.ocrOnly ? 'ocr_only' : (options.generationMode || options.pipelineMode);
   const epSavedGenMode = ep?.generationMode || ep?.scriptData?.generationMode;
-  const generationMode = (rawGenMode === 'standard' || epSavedGenMode === 'standard') && rawGenMode !== 'fast_ocr'
-    ? 'standard'
-    : (rawGenMode === 'fast_ocr' ? 'fast_ocr' : (epSavedGenMode || 'fast_ocr'));
+  const generationMode = rawGenMode === 'ocr_only'
+    ? 'ocr_only'
+    : ((rawGenMode === 'standard' || epSavedGenMode === 'standard') && rawGenMode !== 'fast_ocr'
+      ? 'standard'
+      : (rawGenMode === 'fast_ocr' ? 'fast_ocr' : (epSavedGenMode || 'fast_ocr')));
   const pipelineMode = generationMode;
+  const ocrOnly = Boolean(options.ocrOnly || generationMode === 'ocr_only');
 
   // Determine dubbing mode: 'dialogue' or 'recap'
   const rawDubbingMode = options.dubbingMode || ep?.scriptData?.mode;
   const dubbingMode = rawDubbingMode === 'recap' ? 'recap' : 'dialogue';
 
-  // Effective mode for backend pipeline
-  const mode = dubbingMode === 'recap'
-    ? 'recap'
-    : (generationMode === 'fast_ocr' ? 'fast_ocr' : 'dialogue');
+  // Effective mode for backend pipeline (ocrOnly runs 10-step OCR+ASR+Reconcile, stopping before Stage 6 translate)
+  const mode = ocrOnly
+    ? (dubbingMode === 'recap' ? 'recap' : 'dialogue')
+    : (dubbingMode === 'recap'
+      ? 'recap'
+      : (generationMode === 'fast_ocr' ? 'fast_ocr' : 'dialogue'));
 
   const recapStyle = options.recapStyle || ep?.scriptData?.recapStyle || 'story_recap';
   const genre = options.genre || ep?.scriptData?.genre || ep?.scriptData?.detectedGenre || 'auto';
@@ -99,6 +104,7 @@ export function normalizeDubbingOptions(ep, stepType, options = {}, context = {}
     videoPath: videoRef,
     generationMode,
     pipelineMode,
+    ocrOnly,
     dubbingMode,
     mode,
     recapStyle,

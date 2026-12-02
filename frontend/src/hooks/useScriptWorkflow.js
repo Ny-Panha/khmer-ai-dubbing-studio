@@ -70,6 +70,7 @@ export function useScriptWorkflow({
     const generationMode = typeof params === 'object' && params.generationMode
       ? params.generationMode
       : (mode === 'fast_ocr' ? 'fast_ocr' : 'standard');
+    const ocrOnly = Boolean((typeof params === 'object' && params.ocrOnly) || generationMode === 'ocr_only');
     const force = typeof params === 'object' && Boolean(params.force);
     const confirmed = typeof params === 'object' && Boolean(params.confirmed);
     const recapStyle = mode === 'dialogue'
@@ -130,6 +131,7 @@ export function useScriptWorkflow({
           videoFileName: targetFileName,
           mode,
           generationMode,
+          ocrOnly,
           recapStyle,
           narratorGender,
           genre,
@@ -300,6 +302,7 @@ export function useScriptWorkflow({
           videoId: targetVideoId,
           mode,
           generationMode,
+          ocrOnly,
           recapStyle,
           narratorGender,
           genre,

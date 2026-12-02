@@ -7,10 +7,21 @@ const crypto = require("crypto");
 const { createTtsQueue } = require("./ttsQueue");
 const { runPythonEdgeTts } = require("./pythonEdgeTts");
 const { createTtsTempWorkspace } = require("../utils/uploadWorkspace");
-const { autoStretchTtsAudio, applyExactAudioSpeed, trimTtsSilence, getMediaDuration, applyInnerThoughtAudioEffect } = require("./ffmpegService");
+const {
+  autoStretchTtsAudio,
+  applyExactAudioSpeed,
+  trimTtsSilence,
+  getMediaDuration,
+  applyInnerThoughtAudioEffect,
+  DEFAULT_AUTO_STRETCH_MAX_SPEED,
+  HARD_MAX_AUTO_STRETCH_SPEED,
+  DEFAULT_LEAD_IN_CUSHION_SEC,
+  DEFAULT_LEAD_OUT_CUSHION_SEC,
+} = require("./ffmpegService");
 const { parseTimeToSec } = require("../models/timestampUtils");
 const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
 const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText, getNonSpeechLabel } = require("../utils/translationQuality");
+const { stripPinyinDiacritics } = require("../utils/pinyinSpeakerUtils");
 
 function markNonSpeechSkipped(segment) {
   const label = getNonSpeechLabel(getSegmentChineseText(segment) || segment.spokenAudioText);
@@ -33,7 +44,7 @@ function isTransientTtsError(err) {
   if (msg.includes("502") || msg.includes("503") || msg.includes("504")) return true;
 
   // Network, Socket, DNS, and Connection drops
-  if (["ETIMEDOUT", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "EPIPE"].includes(code)) return true;
+  if (["ETIMEDOUT", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "EPIPE", "TTS_EMPTY_STREAM", "TTS_TIMEOUT"].includes(code)) return true;
   if (
     msg.includes("etimedout") ||
     msg.includes("econnreset") ||
@@ -43,7 +54,10 @@ function isTransientTtsError(err) {
     msg.includes("network") ||
     msg.includes("stream error") ||
     msg.includes("disconnected") ||
-    msg.includes("connection reset")
+    msg.includes("connection reset") ||
+    msg.includes("connection closed before audio") ||
+    msg.includes("close code 1006") ||
+    msg.includes("(1006)")
   ) {
     return true;
   }
@@ -261,6 +275,9 @@ function verifyAudioFileProvenance(filePath, expected = {}, options = {}) {
     if (expected.speedCacheMode && meta.speedCacheMode !== expected.speedCacheMode) {
       return { valid: false, reason: "speed_mode_mismatch", meta };
     }
+    if (expected.speedCacheMode === "fit" && Number(meta.appliedSpeed || 1.0) > HARD_MAX_AUTO_STRETCH_SPEED + 0.005) {
+      return { valid: false, reason: "legacy_excessive_auto_tempo", meta };
+    }
     if (expected.originalSpeed !== undefined) {
       const metaOrig = Number(meta.originalSpeed ?? 1.0);
       const expOrig = Number(expected.originalSpeed ?? 1.0);
@@ -314,11 +331,11 @@ function computeMasterAudioSignature(syncSegments = []) {
 function atomicCommitFile(tempPath, targetPath) {
   try {
     if (fs.existsSync(targetPath)) {
-      fs.unlinkSync(targetPath);
+      try { fs.unlinkSync(targetPath); } catch (_) { }
     }
     fs.renameSync(tempPath, targetPath);
   } catch (err) {
-    // Cross-device link fallback or Windows file locking fallback
+    // Cross-device link fallback or Windows file locking (EBUSY/EPERM) fallback
     fs.copyFileSync(tempPath, targetPath);
     try { fs.unlinkSync(tempPath); } catch (_) { }
   }
@@ -452,11 +469,16 @@ function normalizePhoneticsForTts(text = "") {
 
 /**
  * សម្អាតអត្ថបទខ្មែរមុនពេលបញ្ជូនទៅ TTS
+ * - រក្សាពាក្យ English Brand/Tech និងឈ្មោះ Pinyin ឱ្យ TTS អានផ្ទាល់
+ * - បំបាត់សញ្ញាសំឡេង Pinyin (Lín Chuān -> Lin Chuan) ដោយមិនប៉ះអក្សរខ្មែរ
+ * - ដកឃ្លា ១ ចន្លោះរវាងអក្សរខ្មែរ និងអក្សរឡាតាំង (ឧ. បន្ថែមWeChatខ្ញុំ -> បន្ថែម WeChat ខ្ញុំ)
  */
 function cleanTextForTts(text = "") {
   const phoneticallyNormalized = normalizePhoneticsForTts(String(text));
-  return phoneticallyNormalized
+  return stripPinyinDiacritics(phoneticallyNormalized)
     .normalize("NFC")
+    .replace(/([A-Za-z])([\u1780-\u17D3\u17DD\u17E0-\u17E9])/g, "$1 $2")
+    .replace(/([\u1780-\u17D3\u17DD\u17E0-\u17E9])([A-Za-z])/g, "$1 $2")
     .replace(/[*_~`#<>[\]{}|\\]/g, " ")
     .replace(/^[\s\-–—….:,;!?«»"“”'()]+/u, "")
     .replace(/\s+/g, " ")
@@ -574,9 +596,11 @@ function resolveSegmentSpeed(segment = {}, options = {}) {
 
 let cachedEdgeTtsCliAvailable = null;
 let edgeTtsRateLimitCooldownUntil = 0;
+let msEdgeRateLimitCooldownUntil = 0;
 let edgeRateLimitStreak = 0;
 const edgeQueue = createTtsQueue({
-  concurrency: process.env.EDGE_TTS_CONCURRENCY || 4,
+  concurrency: process.env.EDGE_TTS_CONCURRENCY || 5,
+  interactiveWaitMs: 30000,
   isNetworkError: err => err?.code !== 'TTS_BUSY' && err?.code !== 'TTS_CANCELLED' && isTransientTtsError(err),
   getCooldownError: () => edgeTtsRateLimitCooldownUntil > Date.now() ? createEdgeCooldownError() : null,
   onTiming: ({ interactive, queueMs, providerMs, retryCount, active, limit, maxConcurrency }) => console.log(`[TTS timing] ${interactive ? 'single' : 'batch'} queue=${queueMs}ms provider=${providerMs}ms retry=${retryCount} active=${active} limit=${limit}/${maxConcurrency}`),
@@ -618,37 +642,42 @@ function isRateLimit429Error(err) {
 
 /**
  * 1. បង្កើតសំឡេងតាមរយៈ Microsoft Edge Neural TTS
- * ស្រទាប់ទី 1: node-edge-tts (verified & stable)
- * ស្រទាប់ទី 2: msedge-tts stream
+ * ស្រទាប់ទី 1 (Primary): Fast Node WebSocket (msedge-tts, ~0.5-1.0s, zero Python startup, 5s interactive timeout)
+ * ស្រទាប់ទី 2 (Fallback / 1 Quick Retry): Persistent Python edge-tts worker / CLI (speech.platform.bing.com + Sec-MS-GEC v2 + MUID)
  * Both single and batch use one bounded provider path; Google is explicit only.
  */
 // Requests share a bounded provider path. Use a private temporary file so a
 // timed-out stream cannot publish or replace a valid cached clip.
 async function synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch, options = {}) {
-  const budgetMs = Math.max(100, Math.min(11000, Number(options.interactiveBudgetMs) || 11000));
-  const tts = new MsEdgeTTS();
+  const defaultBudgetMs = options.batch === true ? 10000 : 5000;
+  const budgetMs = Math.max(100, Math.min(11000, Number(options.interactiveBudgetMs) || defaultBudgetMs));
+  const tts = new MsEdgeTTS({ connectionTimeoutMs: budgetMs, synthesisTimeoutMs: budgetMs });
   const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
   let audioStream, writeStream, timer, expired = false;
   const close = () => {
-    try { audioStream?.destroy?.(); } catch (_) {}
-    try { writeStream?.destroy?.(); } catch (_) {}
+    // Attach no-op error listeners before destroying so late stream errors never become uncaught.
+    try { audioStream?.on?.('error', () => {}); audioStream?.destroy?.(); } catch (_) {}
+    try { writeStream?.on?.('error', () => {}); writeStream?.destroy?.(); } catch (_) {}
     try { tts.close?.(); } catch (_) {}
   };
   try {
+    const workPromise = (async () => {
+      await tts.setMetadata(voiceId, OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3);
+      if (expired) { close(); return; }
+      ({ audioStream } = tts.toStream(text, { rate: rate || '+0%', pitch: pitch || '+0Hz' }));
+      await new Promise((resolve, reject) => {
+        writeStream = fs.createWriteStream(tempPath);
+        writeStream.once('finish', resolve);
+        writeStream.once('error', reject);
+        audioStream.once('error', reject);
+        audioStream.pipe(writeStream);
+      });
+      if (!expired) await validateTtsAudioFile(tempPath);
+    })();
+    // Prevent unhandledRejection when timeout wins Promise.race and close() aborts in-flight streams.
+    workPromise.catch(() => {});
     await Promise.race([
-      (async () => {
-        await tts.setMetadata(voiceId, OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3);
-        if (expired) { close(); return; }
-        ({ audioStream } = tts.toStream(text, { rate, pitch }));
-        await new Promise((resolve, reject) => {
-          writeStream = fs.createWriteStream(tempPath);
-          writeStream.once('finish', resolve);
-          writeStream.once('error', reject);
-          audioStream.once('error', reject);
-          audioStream.pipe(writeStream);
-        });
-        if (!expired) await validateTtsAudioFile(tempPath);
-      })(),
+      workPromise,
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           expired = true;
@@ -673,23 +702,29 @@ async function synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch,
 }
 
 // All Edge clients share the upstream rate limit. Never try another Edge
-// transport immediately after a 429. Honor Retry-After when available.
+// transport on the same host immediately after a 429. Honor Retry-After when available.
+function parseEdgeRetryAfterMs(err, now = Date.now()) {
+  const headers = err?.response?.headers || err?.headers;
+  const raw = headers?.get?.('retry-after') ?? headers?.['retry-after'] ?? headers?.['Retry-After'];
+  const seconds = raw == null || raw === '' ? NaN : Number(raw);
+  const date = Number.isFinite(seconds) ? NaN : Date.parse(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  if (Number.isFinite(date)) return Math.max(0, date - now);
+  return null;
+}
 function createEdgeCooldownError(now = Date.now()) {
   const retryAfterSec = Math.max(1, Math.ceil((edgeTtsRateLimitCooldownUntil - now) / 1000));
   return Object.assign(new Error('Edge TTS rate limited'), { code: 'TTS_RATE_LIMIT', status: 429, retryAfterSec });
 }
 function registerEdgeRateLimit(err, now = Date.now()) {
-  const headers = err?.response?.headers || err?.headers;
-  const raw = headers?.get?.('retry-after') ?? headers?.['retry-after'] ?? headers?.['Retry-After'];
-  const seconds = raw == null || raw === '' ? NaN : Number(raw);
-  const date = Number.isFinite(seconds) ? NaN : Date.parse(raw);
+  const headerDelayMs = parseEdgeRetryAfterMs(err, now);
   // Concurrent 429 responses belong to one pressure event; don't multiply the
   // fallback delay per worker. A new rejection after cooldown escalates it.
   if (edgeTtsRateLimitCooldownUntil <= now) edgeRateLimitStreak = Math.min(edgeRateLimitStreak + 1, 4);
   const fallbackMs = Math.min(60000, 10000 * 2 ** (edgeRateLimitStreak - 1));
-  const delay = Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 :
-    Number.isFinite(date) ? Math.max(0, date - now) :
-    edgeTtsRateLimitCooldownUntil > now ? edgeTtsRateLimitCooldownUntil - now : fallbackMs;
+  const delay = headerDelayMs !== null
+    ? headerDelayMs
+    : (edgeTtsRateLimitCooldownUntil > now ? edgeTtsRateLimitCooldownUntil - now : fallbackMs);
   edgeTtsRateLimitCooldownUntil = Math.max(edgeTtsRateLimitCooldownUntil, now + Math.max(1000, delay));
   return createEdgeCooldownError(now);
 }
@@ -703,64 +738,157 @@ function normalizeEdgeError(err) {
   return err instanceof Error ? err : new Error(message);
 }
 
-// Prefer the existing node-edge-tts transport (same selected neural voice).
-// Separate temp file and a hard deadline prevent a late provider result from
-// replacing the published clip. Do not race a second provider on timeout.
+// Primary: Fast Node WebSocket (msedge-tts on api.msedgeservices.com, 5s interactive timeout, zero Python startup).
+// Fallback (1 quick retry): Persistent Python edge-tts worker / CLI (speech.platform.bing.com + Sec-MS-GEC v2 + MUID).
+// If api.msedgeservices.com returns 429, park msedge-tts for its cooldown and immediately rescue via Python
+// (different upstream endpoint). Only enter global cooldown when Python also returns 429 or is unavailable.
 async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, pitch, options = {}) {
   if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
-  const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
-  let timer, expired = false, pending = null;
-  try {
-    const started = Date.now();
-    const tts = new EdgeTTS({ voice: voiceId, rate: rate || '+0%', pitch: pitch || '+0Hz', timeout: 14000 });
-    pending = (async () => {
-      await tts.ttsPromise(text, tempPath);
-      if (!expired) await validateTtsAudioFile(tempPath);
-    })();
+  const isBatch = options.batch === true;
+  const primaryBudgetMs = Number(options.interactiveBudgetMs) || (isBatch ? 10000 : 5000);
+  const fallbackTimeoutMs = isBatch ? 12000 : 5000;
+  const hasPythonFallback = isEdgeTtsCliAvailable();
+
+  // While Node WebSocket host (api.msedgeservices.com) is in brief 429 cooldown, skip straight to Python worker/CLI.
+  if (msEdgeRateLimitCooldownUntil > Date.now() && hasPythonFallback) {
     try {
-      await Promise.race([pending, new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          expired = true;
-          reject(Object.assign(new Error('Edge TTS timed out'), { code: 'TTS_TIMEOUT' }));
-        }, 16000);
-      })]);
-      atomicCommitFile(tempPath, outputPath);
-      if (options._synthesisMeta) options._synthesisMeta.actualVoiceId = voiceId;
-      return outputPath;
-    } catch (err) {
-      clearTimeout(timer);
-      const normalized = normalizeEdgeError(err);
-      // Rate limit and timeouts are not an invitation to start another socket.
-      if (normalized.code === 'TTS_RATE_LIMIT' || normalized.code === 'TTS_TIMEOUT') throw normalized;
-      const remaining = 20000 - (Date.now() - started);
-      if (!isTransientTtsError(normalized) || remaining < 2000) throw normalized;
-      if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
+      return await synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, pitch, {
+        ...options,
+        pythonMaxAttempts: isBatch ? 1 : 2,
+        pythonPerAttemptMs: fallbackTimeoutMs,
+        pythonBudgetMs: isBatch ? fallbackTimeoutMs + 2500 : fallbackTimeoutMs * 2 + 1000,
+      });
+    } catch (pyErr) {
+      const normalizedPy = normalizeEdgeError(pyErr);
+      // Bing Speech (Python) occasionally drops specific Khmer phrases with close-code 1006;
+      // if it is NOT a 429 and not cancelled, try one cross-host rescue via Node WebSocket.
+      if (normalizedPy.code === 'TTS_EMPTY_STREAM' && !options.signal?.aborted && edgeTtsRateLimitCooldownUntil <= Date.now()) {
+        try {
+          return await synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch, {
+            ...options,
+            interactiveBudgetMs: primaryBudgetMs,
+          });
+        } catch (_) {}
+      }
+      throw normalizedPy;
+    }
+  }
+
+  try {
+    return await synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch, {
+      ...options,
+      interactiveBudgetMs: primaryBudgetMs,
+    });
+  } catch (err) {
+    const is429 = err?.code === 'TTS_RATE_LIMIT' || isRateLimit429Error(err);
+    if (is429) {
+      if (!hasPythonFallback) {
+        throw registerEdgeRateLimit(err);
+      }
+      const now = Date.now();
+      const cooldownMs = Math.max(5000, parseEdgeRetryAfterMs(err, now) ?? 8000);
+      msEdgeRateLimitCooldownUntil = Math.max(msEdgeRateLimitCooldownUntil, now + cooldownMs);
+      if (options.signal?.aborted) throw normalizeEdgeError(err);
       try {
-        return await synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch,
-          { ...options, interactiveBudgetMs: Math.min(remaining, 8000) });
+        return await synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, pitch, {
+          ...options,
+          pythonMaxAttempts: 1,
+          pythonPerAttemptMs: fallbackTimeoutMs,
+          pythonBudgetMs: fallbackTimeoutMs + 1500,
+        });
+      } catch (pyErr) {
+        throw normalizeEdgeError(pyErr);
+      }
+    }
+
+    const normalized = normalizeEdgeError(err);
+    if (options.signal?.aborted || !isTransientTtsError(normalized)) {
+      throw normalized;
+    }
+    if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
+
+    // 1 quick fallback/retry: prefer persistent Python worker/CLI (different host), else 1 quick Node WS retry
+    if (hasPythonFallback) {
+      console.warn?.(`[TTS] Node WebSocket failed (${normalized.code || normalized.message}) — falling back to Python edge-tts (${fallbackTimeoutMs}ms)...`);
+      try {
+        return await synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, pitch, {
+          ...options,
+          pythonMaxAttempts: 1,
+          pythonPerAttemptMs: fallbackTimeoutMs,
+          pythonBudgetMs: fallbackTimeoutMs + 1500,
+        });
       } catch (fallbackError) {
         throw normalizeEdgeError(fallbackError);
       }
     }
-  } finally {
-    clearTimeout(timer);
-    if (expired && pending) {
-      // Keep the private workspace until the late provider settles.
-      const settling = pending.then(cleanup, cleanup);
-      options.holdUntil?.(settling);
-    } else {
-      cleanup();
+    if (!isBatch) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      if (options.signal?.aborted || edgeTtsRateLimitCooldownUntil > Date.now()) throw normalized;
+      try {
+        return await synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch, {
+          ...options,
+          interactiveBudgetMs: primaryBudgetMs,
+        });
+      } catch (retryError) {
+        throw normalizeEdgeError(retryError);
+      }
     }
+    throw normalized;
   }
 }
 
-// Only the edited-text interactive path uses Python. Batch and other
-// callers retain their current transport. Both share the same rate gate.
+// Python edge-tts transport with bounded retries for transient Microsoft
+// Edge Khmer stalls (close-code 1006 / TTS_EMPTY_STREAM / TTS_TIMEOUT).
+// Interactive single-clip defaults to 5000ms per attempt with 1 quick retry (max 2 attempts).
+// Never retries confirmed 429 rate limits or missing CLI.
 async function synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, pitch, options = {}) {
   if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
   const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
+  const isBatch = options.batch === true;
+  const perAttemptCapMs = Number(options.pythonPerAttemptMs) || (isBatch ? 12000 : 5000);
+  const maxAttempts = Number(options.pythonMaxAttempts) || (isBatch ? 3 : 2);
+  const totalBudgetMs = Number(options.pythonBudgetMs) || (isBatch ? 40000 : 11500);
+  const startedAt = Date.now();
   try {
-    await runPythonEdgeTts({ text, voiceId, outputPath: tempPath, rate, pitch });
+    let attemptText = text;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
+      const remainingMs = totalBudgetMs - (Date.now() - startedAt);
+      const attemptTimeoutMs = attempt === 1
+        ? Math.min(perAttemptCapMs, Math.max(3000, remainingMs))
+        : Math.min(perAttemptCapMs, Math.max(2500, remainingMs));
+      try {
+        await runPythonEdgeTts({ text: attemptText, voiceId, outputPath: tempPath, rate, pitch, timeoutMs: attemptTimeoutMs });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const code = String(err?.code || '').toUpperCase();
+        const msg = String(err?.message || err || '').toLowerCase();
+        const is429 = Number(err?.status || err?.statusCode) === 429 || code === 'TTS_RATE_LIMIT' || /\b429\b|too many requests|rate limit/i.test(msg);
+        const isRetryable = !is429 && code !== 'TTS_PYTHON_MISSING' && (
+          code === 'TTS_EMPTY_STREAM' ||
+          code === 'TTS_TIMEOUT' ||
+          code === 'ECONNRESET' ||
+          code === 'ETIMEDOUT' ||
+          code === 'EPIPE' ||
+          /connection closed before audio|close code 1006|timed?\s*out|econnreset|epipe|broken pipe|worker exited|socket|disconnected/i.test(msg)
+        );
+        const backoffMs = attempt === 1 ? 200 : 400;
+        const leftAfterBackoff = totalBudgetMs - (Date.now() - startedAt) - backoffMs;
+        if (!isRetryable || attempt >= maxAttempts || leftAfterBackoff < 3000 || options.signal?.aborted) {
+          throw err;
+        }
+        // On 1006 for short unpunctuated Khmer phrases, also append Khmer sentence stop (។).
+        if (code === 'TTS_EMPTY_STREAM' && !/[។!?？.,]$/u.test(attemptText)) {
+          attemptText = attemptText + '។';
+        }
+        console.warn?.(`[TTS] Python edge-tts attempt ${attempt}/${maxAttempts} failed (${code || err.message}) — retrying in ${backoffMs}ms...`);
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+      }
+    }
+    if (lastErr) throw lastErr;
     await validateTtsAudioFile(tempPath);
     atomicCommitFile(tempPath, outputPath);
     if (options._synthesisMeta) options._synthesisMeta.actualVoiceId = voiceId;
@@ -777,34 +905,136 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
   const cleanText = cleanTextForTts(text);
   if (!cleanText) throw new Error("អត្ថបទសម្រាប់បង្កើតសំឡេងទទេ (Empty text)!");
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  return edgeQueue.run(async ({ holdUntil } = {}) => {
-    const started = Date.now();
-    const providerOptions = { ...options, holdUntil };
-    const result = options.interactive === true && options.batch !== true
-      ? await synthesizeEditedTextWithPython(cleanText, voiceId, outputPath, rate, pitch, providerOptions)
-      : await synthesizeInteractivePreferred(cleanText, voiceId, outputPath, rate, pitch, providerOptions);
-    if (edgeTtsRateLimitCooldownUntil <= started) edgeRateLimitStreak = 0;
-    return result;
-  }, { interactive: options.batch !== true, signal: options.signal });
+  const isBatch = options.batch === true;
+  const batchMaxTurns = isBatch ? 3 : 1;
+  let turnText = cleanText;
+  for (let turn = 1; turn <= batchMaxTurns; turn++) {
+    try {
+      return await edgeQueue.run(async ({ holdUntil } = {}) => {
+        const started = Date.now();
+        const providerOptions = {
+          ...options,
+          holdUntil,
+          ...(isBatch ? { pythonMaxAttempts: 1, pythonBudgetMs: 14500 } : { interactiveBudgetMs: Number(options.interactiveBudgetMs) || 5000 }),
+        };
+        const result = await synthesizeInteractivePreferred(turnText, voiceId, outputPath, rate, pitch, providerOptions);
+        if (edgeTtsRateLimitCooldownUntil <= started) edgeRateLimitStreak = 0;
+        return result;
+      }, { interactive: !isBatch, signal: options.signal });
+    } catch (err) {
+      const code = String(err?.code || "").toUpperCase();
+      const is429 = Number(err?.status || err?.statusCode) === 429 || code === "TTS_RATE_LIMIT";
+      const canYieldRetry = isBatch && !is429 && turn < batchMaxTurns && !options.signal?.aborted &&
+        (code === "TTS_EMPTY_STREAM" || code === "TTS_TIMEOUT" || code === "ECONNRESET" || code === "ETIMEDOUT");
+      if (!canYieldRetry) throw err;
+      if (code === "TTS_EMPTY_STREAM" && !/[។!?？.,]$/u.test(turnText)) turnText = turnText + "។";
+      await new Promise((resolve) => setTimeout(resolve, turn === 1 ? 350 : 750));
+    }
+  }
 }
 
 /**
- * 2. បង្កើតសំឡេងតាមរយៈ Google Translate TTS Khmer (Fallback)
+ * Split Khmer/multilingual text into safe chunks for Google Translate TTS so
+ * percent-encoded UTF-8 URL length (Khmer = 9 chars/codepoint) never triggers HTTP 400/414
+ * and Khmer consonant+coeng+vowel clusters are never torn apart.
  */
-async function synthesizeWithGoogleFallback(text, outputPath, options = {}) {
-  const cleanText = cleanTextForTts(text).slice(0, 200);
-  if (!cleanText) throw new Error("អត្ថបទសម្រាប់បង្កើតសំឡេងទទេ (Empty text)!");
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
-  let request, response, writer, timer;
+function segmentKhmerGraphemes(text = "") {
+  if (!text) return [];
+  if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+    const seg = new Intl.Segmenter("km", { granularity: "grapheme" });
+    return Array.from(seg.segment(text), (s) => s.segment);
+  }
+  const chars = Array.from(text);
+  const clusters = [];
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const cp = ch.codePointAt(0);
+    const isDependent = (cp >= 0x17B6 && cp <= 0x17D3) || cp === 0x17DD;
+    const prevEndsWithCoeng = clusters.length > 0 && clusters[clusters.length - 1].endsWith("\u17D2");
+    if ((isDependent || prevEndsWithCoeng) && clusters.length > 0) {
+      clusters[clusters.length - 1] += ch;
+    } else {
+      clusters.push(ch);
+    }
+  }
+  return clusters;
+}
+
+function splitTextForGoogleTts(text = "", { maxRawChars = 180, maxEncodedLen = 450 } = {}) {
+  const cleaned = cleanTextForTts(text);
+  if (!cleaned) return [];
+  const fits = (str) => str.length <= maxRawChars && encodeURIComponent(str).length <= maxEncodedLen;
+  if (fits(cleaned)) return [cleaned];
+
+  const chunks = [];
+  const pushGraphemes = (run) => {
+    const graphemes = segmentKhmerGraphemes(run);
+    let cur = "";
+    for (const g of graphemes) {
+      const cand = cur + g;
+      if (cur && !fits(cand)) {
+        if (cur.trim()) chunks.push(cur.trim());
+        cur = g;
+      } else {
+        cur = cand;
+      }
+    }
+    if (cur.trim()) chunks.push(cur.trim());
+  };
+
+  const pushPiece = (piece) => {
+    const trimmed = piece.trim();
+    if (!trimmed) return;
+    if (fits(trimmed)) {
+      if (chunks.length > 0) {
+        const joined = `${chunks[chunks.length - 1]} ${trimmed}`;
+        if (fits(joined)) {
+          chunks[chunks.length - 1] = joined;
+          return;
+        }
+      }
+      chunks.push(trimmed);
+      return;
+    }
+    const words = trimmed.split(/[\s\u200B]+/).filter(Boolean);
+    if (words.length > 1) {
+      let cur = "";
+      for (const word of words) {
+        if (!fits(word)) {
+          if (cur) { chunks.push(cur); cur = ""; }
+          pushGraphemes(word);
+          continue;
+        }
+        const cand = cur ? `${cur} ${word}` : word;
+        if (fits(cand)) {
+          cur = cand;
+        } else {
+          if (cur) chunks.push(cur);
+          cur = word;
+        }
+      }
+      if (cur) chunks.push(cur);
+      return;
+    }
+    pushGraphemes(trimmed);
+  };
+
+  const clauses = cleaned.match(/[^។!?？.,;:\n]+[។!?？.,;:\n]*/gu) || [cleaned];
+  for (const clause of clauses) {
+    pushPiece(clause);
+  }
+  return chunks.filter(Boolean);
+}
+
+async function fetchGoogleTtsChunk(chunkText, { timeoutMs = 12000 } = {}) {
+  const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(chunkText)}&tl=km&client=tw-ob`;
+  let request, response, timer;
   try {
-    const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(cleanText)}&tl=km&client=tw-ob`;
     const deadline = Object.assign(new Error("Google TTS request timed out"), { code: "TTS_TIMEOUT" });
     timer = setTimeout(() => {
       request?.destroy(deadline);
       response?.destroy(deadline);
-      writer?.destroy(deadline);
-    }, 12000);
+    }, timeoutMs);
     response = await new Promise((resolve, reject) => {
       request = https.get(url, {
         headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
@@ -812,20 +1042,66 @@ async function synthesizeWithGoogleFallback(text, outputPath, options = {}) {
       request.once("error", reject);
     });
     if (response.statusCode !== 200) {
+      const status = response.statusCode;
       response.destroy();
-      throw new Error(`Google TTS HTTP Status ${response.statusCode}`);
+      const err = new Error(`Google TTS HTTP Status ${status}`);
+      err.status = status;
+      if (status === 429) err.code = "TTS_RATE_LIMIT";
+      throw err;
     }
-    writer = fs.createWriteStream(tempPath);
-    await require("node:stream/promises").pipeline(response, writer);
+    const contentType = String(response.headers?.["content-type"] || "").toLowerCase();
+    if (contentType && !/(audio|mpeg|octet-stream)/i.test(contentType)) {
+      response.destroy();
+      const err = new Error(`Google TTS returned non-audio content-type: ${contentType}`);
+      err.code = "TTS_INVALID_CONTENT_TYPE";
+      throw err;
+    }
+    const parts = [];
+    await new Promise((resolve, reject) => {
+      response.on("data", (d) => parts.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
+      response.once("end", resolve);
+      response.once("error", reject);
+    });
+    const buf = Buffer.concat(parts);
+    if (!buf.length) {
+      throw Object.assign(new Error("Google TTS returned empty audio body"), { code: "TTS_EMPTY_STREAM" });
+    }
+    return buf;
+  } finally {
     clearTimeout(timer);
-    await validateTtsAudioFile(tempPath);
+  }
+}
+
+/**
+ * 2. បង្កើតសំឡេងតាមរយៈ Google Translate TTS Khmer (Fallback)
+ */
+async function synthesizeWithGoogleFallback(text, outputPath, options = {}) {
+  const chunks = splitTextForGoogleTts(text, {
+    maxRawChars: options.maxRawChars || 180,
+    maxEncodedLen: options.maxEncodedLen || 450,
+  });
+  if (chunks.length === 0) throw new Error("អត្ថបទសម្រាប់បង្កើតសំឡេងទទេ (Empty text)!");
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
+  const fetchChunk = typeof options._fetchChunkFn === "function" ? options._fetchChunkFn : fetchGoogleTtsChunk;
+  const validateAudio = typeof options._validateAudioFn === "function" ? options._validateAudioFn : validateTtsAudioFile;
+  const chunkDelayMs = Number.isFinite(Number(options.chunkDelayMs)) ? Number(options.chunkDelayMs) : 120;
+  try {
+    const buffers = [];
+    for (let i = 0; i < chunks.length; i++) {
+      if (i > 0 && chunkDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, chunkDelayMs));
+      }
+      const chunkBuf = await fetchChunk(chunks[i], { timeoutMs: options.timeoutMs || 12000 });
+      buffers.push(chunkBuf);
+    }
+    fs.writeFileSync(tempPath, Buffer.concat(buffers));
+    await validateAudio(tempPath);
     atomicCommitFile(tempPath, outputPath);
     if (options._synthesisMeta) options._synthesisMeta.actualVoiceId = "google-km-standard";
     return outputPath;
   } finally {
-    clearTimeout(timer);
-    if (writer && !writer.closed) writer.once("close", cleanup);
-    else cleanup();
+    cleanup();
   }
 }
 
@@ -874,7 +1150,11 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
     err.code = 'CHARACTER_VOICE_CONFLICT';
     throw err;
   }
-  const { autoStretch = true, maxSpeed = 1.50, pitch = "+0Hz" } = options;
+  const { autoStretch = true, maxSpeed = DEFAULT_AUTO_STRETCH_MAX_SPEED, pitch = "+0Hz" } = options;
+  const safeMaxAutoSpeed = Math.min(
+    HARD_MAX_AUTO_STRETCH_SPEED,
+    Math.max(1.0, Number(maxSpeed) || DEFAULT_AUTO_STRETCH_MAX_SPEED)
+  );
 
   if (!fs.existsSync(uploadsDir)) {
     fs.mkdirSync(uploadsDir, { recursive: true });
@@ -883,7 +1163,9 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
   const speedInfo = resolveSegmentSpeed(segment, options);
   const rate = speedInfo.rate;
   const hasExplicitUserSpeed = speedInfo.hasExplicitUserSpeed;
-  const effectiveAutoStretch = Boolean(autoStretch) && !hasExplicitUserSpeed;
+  // Strictly guarantee zero double speed-up: Edge TTS ALWAYS synthesizes at "+0%" and FFmpeg atempo runs at most once.
+  const edgeSynthRate = "+0%";
+  const effectiveAutoStretch = Boolean(autoStretch) && !hasExplicitUserSpeed && edgeSynthRate === "+0%";
 
   const rawText = segment.khmer || segment.khmerText || segment.khmerTranslatedText || segment.text || "";
   const acknowledgment = validateKhmerAcknowledgment(rawText, getSegmentChineseText(segment), segment);
@@ -1256,10 +1538,10 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
         }
         voiceMatchesRequested = actualVoiceId === voiceId;
 
-        // Strip Edge TTS ~200ms leading & ~800ms trailing dead silence immediately after synthesis
+        // Strip Edge TTS ~200ms leading & ~800ms trailing dead silence immediately after synthesis (45ms lead-in cushion protects Khmer aspirated consonants)
         if (fs.existsSync(rawFilePath)) {
           try {
-            await trimTtsSilence(rawFilePath, { leadInCushionSec: 0.025, leadOutCushionSec: 0.060, microFadeMs: 8 });
+            await trimTtsSilence(rawFilePath, { leadInCushionSec: DEFAULT_LEAD_IN_CUSHION_SEC, leadOutCushionSec: DEFAULT_LEAD_OUT_CUSHION_SEC, microFadeMs: 8 });
           } catch (trimErr) {
             console.warn(`[TTSService] ⚠️ trimTtsSilence warning (thought raw): ${trimErr.message}`);
           }
@@ -1303,10 +1585,10 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           const stretchRes = await autoStretchTtsAudio({
             inputAudioPath: rawFilePath,
             targetDuration: targetDuration,
-            maxSpeed: maxSpeed,
+            maxSpeed: safeMaxAutoSpeed,
             minSpeed: 0.90,
-            leadInCushionSec: 0.025,
-            leadOutCushionSec: 0.060,
+            leadInCushionSec: DEFAULT_LEAD_IN_CUSHION_SEC,
+            leadOutCushionSec: DEFAULT_LEAD_OUT_CUSHION_SEC,
             microFadeMs: 8,
           });
           if (stretchRes?.appliedSpeed) appliedSpeed = stretchRes.appliedSpeed;
@@ -1354,6 +1636,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
     } else {
       // Normal spoken dialogue — check if clean 1.0x speech already exists in provenance-verified natural1xPath
       let reusedNatural1x = false;
+      let measuredNaturalDur = null;
       if (!options.forceRegen) {
         const natCheck = fs.existsSync(natural1xPath)
           ? verifyAudioFileProvenance(natural1xPath, natural1xExpected, { uploadsDir })
@@ -1407,14 +1690,15 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           throw new Error(`TTS audio file is missing or invalid (<200 bytes) for segment #${segment.id || 'unknown'}`);
         }
 
-        // Always trim Edge TTS dead ~200ms leading & ~800ms trailing padding before duration measurement / slot fit
+        // Always trim Edge TTS dead ~200ms leading & ~800ms trailing padding before duration measurement / slot fit (45ms cushion protects Khmer aspirated consonants)
         try {
-          await trimTtsSilence(outputPath, { leadInCushionSec: 0.025, leadOutCushionSec: 0.060, microFadeMs: 8 });
+          await trimTtsSilence(outputPath, { leadInCushionSec: DEFAULT_LEAD_IN_CUSHION_SEC, leadOutCushionSec: DEFAULT_LEAD_OUT_CUSHION_SEC, microFadeMs: 8 });
         } catch (trimErr) {
           console.warn(`[TTSService] ⚠️ trimTtsSilence warning: ${trimErr.message}`);
         }
 
         const natOutDur = await getMediaDuration(outputPath);
+        if (natOutDur && natOutDur > 0) measuredNaturalDur = natOutDur;
         // Save a clean copy of trimmed 1.0x natural speech as immutable natural1xPath ONLY when voice matches requested voiceId
         if (voiceMatchesRequested && fs.existsSync(outputPath)) {
           try {
@@ -1444,7 +1728,9 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
       }
 
       // outputPath now contains unscaled 1.0x natural speech; apply exact user speed or autoStretch
-      const naturalDuration = voiceMatchesRequested ? ((await getMediaDuration(outputPath)) || targetDuration) : 0;
+      const naturalDuration = voiceMatchesRequested
+        ? (measuredNaturalDur || (await getMediaDuration(outputPath)) || targetDuration)
+        : 0;
       naturalSpeechDuration = naturalDuration;
       originalDuration = naturalDuration;
       finalDuration = naturalDuration;
@@ -1468,7 +1754,8 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
         const safeSlotTarget = Math.max(0.20, parseFloat((availableSlotDuration - MIN_COLLISION_SAFETY_MARGIN_SEC).toFixed(3)));
 
         const ratio = naturalDuration / safeSlotTarget;
-        const maxAllowedStretchSpeed = Math.max(1.50, maxSpeed || 1.50);
+        // Strictly cap automatic tempo at <= 1.20x (default 1.18x) to prevent metallic distortion on 24kHz Edge TTS MP3
+        const maxAllowedStretchSpeed = safeMaxAutoSpeed;
         const shouldStretch = ratio > 1.02;
         const targetSpeed = Math.min(maxAllowedStretchSpeed, ratio);
 
@@ -1479,8 +1766,8 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
               targetDuration: safeSlotTarget,
               maxSpeed: targetSpeed,
               minSpeed: 1.0,
-              leadInCushionSec: 0.025,
-              leadOutCushionSec: 0.060,
+              leadInCushionSec: DEFAULT_LEAD_IN_CUSHION_SEC,
+              leadOutCushionSec: DEFAULT_LEAD_OUT_CUSHION_SEC,
               microFadeMs: 8,
               allowSlowdown: false,
               isPreTrimmed: true,
@@ -1504,8 +1791,8 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
               targetDuration: sourceSpeechDuration,
               maxSpeed: 1.0,
               minSpeed: 0.92,
-              leadInCushionSec: 0.025,
-              leadOutCushionSec: 0.060,
+              leadInCushionSec: DEFAULT_LEAD_IN_CUSHION_SEC,
+              leadOutCushionSec: DEFAULT_LEAD_OUT_CUSHION_SEC,
               microFadeMs: 8,
               allowSlowdown: true,
               isPreTrimmed: true,
@@ -1894,7 +2181,9 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
     audioSignature: computeSegmentAudioSignature(resolvedKhmer, voiceId, resolvedSpeedValue, pitchStr),
     ttsStatus: voiceMatchesRequested ? "ready" : "voice_mismatch",
     status: voiceMatchesRequested ? "audio_ready" : "tts_voice_mismatch",
-    ...(voiceMatchesRequested ? {} : { error: `Requested voice ${voiceId} fell back to mismatched voice ${actualVoiceId}` }),
+    ...(voiceMatchesRequested
+      ? { error: null, _failed: false }
+      : { error: `Requested voice ${voiceId} fell back to mismatched voice ${actualVoiceId}`, _failed: true }),
     voiceAudioVariants: updatedVariants,
     deliveryVariants: updatedDeliveryVariants,
     _wasNewlySynthesized: voiceMatchesRequested && !usedCache,
@@ -1941,11 +2230,11 @@ function cancelTtsJob(targetKey = null) {
 }
 
 /**
- * 4. បង្កើតសំឡេងសម្រាប់គ្រប់ឃ្លាទាំងអស់ (Batch Parallel Generation, Concurrency = 3 default)
+ * 4. បង្កើតសំឡេងសម្រាប់គ្រប់ឃ្លាទាំងអស់ (Batch Parallel Generation, Concurrency = 5 default)
  */
 async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {}) {
   segments = reconcileCharacterVoices(segments, options.seriesSpeakerMap || {}).segments;
-  const { autoStretch = true, maxSpeed = 1.50 } = options;
+  const { autoStretch = true, maxSpeed = DEFAULT_AUTO_STRETCH_MAX_SPEED } = options;
   const results = new Array(segments.length);
 
   const hasBatchRate = options.rate !== undefined && options.rate !== null && options.rate !== "";
@@ -2031,12 +2320,16 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     }
   }
 
-  // Base concurrency: 4 if pending >= 8, else 3 (bounded between 1 and 6)
+  // Keep 1 provider slot reserved for interactive UI clicks (voice switch / edit regen)
+  // whenever maxConcurrency > 1, so long batch runs never starve single-clip edits.
   const userRequestedConcurrency = Number(options.concurrency);
-  const baseConcurrency = Math.min(edgeQueue.stats().maxConcurrency,
+  const maxBatchSlots = edgeQueue.stats().maxConcurrency > 1
+    ? Math.max(1, edgeQueue.stats().maxConcurrency - 1)
+    : 1;
+  const baseConcurrency = Math.min(maxBatchSlots,
     Number.isFinite(userRequestedConcurrency) && userRequestedConcurrency > 0
       ? Math.max(1, Math.min(6, Math.floor(userRequestedConcurrency)))
-      : (pendingIndices.length >= 8 ? 4 : 3));
+      : (pendingIndices.length >= 8 ? 5 : 4));
   // The shared queue owns all upstream concurrency/backoff. Workers may still
   // perform cache lookup and local audio processing in parallel.
 
@@ -2164,6 +2457,11 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     }
   } finally {
     activeTtsJobs.delete(jobKey);
+  }
+
+  // Never leave undefined holes when aborted/cancelled early — preserve untouched input segments
+  for (let i = 0; i < segments.length; i++) {
+    if (!results[i]) results[i] = { ...segments[i] };
   }
 
   const succeededCount = results.filter((r) => r && r.audioUrl && r.ttsStatus !== "error" && r.ttsStatus !== "voice_mismatch").length;
@@ -2333,6 +2631,7 @@ module.exports = {
   synthesizeInteractiveEdge,
   synthesizeInteractivePreferred,
   normalizeEdgeError,
+  splitTextForGoogleTts,
   synthesizeWithGoogleFallback,
   generateSingleSegmentAudio,
   generateBatchSegmentsAudio,

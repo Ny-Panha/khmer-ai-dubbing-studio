@@ -32,10 +32,14 @@ export function useSourceProxy({ seriesId, episodeId, videoUrl, active = true, v
     let firstCheck = true;
     const check = async (immediate = false) => {
       try {
+        // Allow initial read-only cache check (immediate=false) immediately so episode switches
+        // use already-cached 480p proxies right away instead of stalling on raw 1080p source.
         // Never submit or poll a source transcode while the video decoder is active.
-        if (window.__timelineIsPlaying || (videoRef?.current && !videoRef.current.paused)) {
-          timer = setTimeout(() => check(immediate), 5000);
-          return;
+        if (immediate || !firstCheck) {
+          if (window.__timelineIsPlaying || (videoRef?.current && !videoRef.current.paused)) {
+            timer = setTimeout(() => check(immediate), 5000);
+            return;
+          }
         }
         const query = new URLSearchParams({ videoUrl });
         if (immediate) query.set('immediate', 'true');
@@ -62,7 +66,7 @@ export function useSourceProxy({ seriesId, episodeId, videoUrl, active = true, v
         if (!controller.signal.aborted) setResult({ key, value: { ...idle, status: 'error', error: err.message } });
       }
     };
-    timer = setTimeout(check, 80);
+    void check(false);
     return () => {
       controller.abort();
       clearTimeout(timer);

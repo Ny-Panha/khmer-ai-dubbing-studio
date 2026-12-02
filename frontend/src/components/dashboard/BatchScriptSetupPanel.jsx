@@ -1,7 +1,7 @@
 import React from 'react';
 import {
   Sparkles, Loader2, FileText, Settings2, ChevronDown, ChevronUp, Zap,
-  MessageSquare, Layers, Film, Mic,
+  MessageSquare, Layers, Film, Mic, Check, BookOpen,
 } from 'lucide-react';
 import {
   GENRE_OPTIONS,
@@ -57,7 +57,7 @@ function BatchScriptSetupPanel({
       const directionSummary = activeChipLabels.length > 0
         ? activeChipLabels.join(', ')
         : (String(customDirection || '').trim() ? 'Custom Direction' : 'Default Direction');
-      const summaryLine = `${pipelineMode === 'fast_ocr' ? '⚡ Fast OCR' : '🎯 Standard Mode'} • ${dubbingMode === 'dialogue' ? 'Mode A: សន្ទនាតួអង្គ' : 'Mode B: សម្រាយរឿង'} • ${selectedGenreObj.label} • ${directionSummary}`;
+      const summaryLine = `${pipelineMode === 'ocr_only' ? '📄 Subtitle ចិន 10-Step (.SRT · OCR+ASR)' : (pipelineMode === 'fast_ocr' ? '⚡ Fast OCR' : '🎯 Standard Mode')} • ${dubbingMode === 'dialogue' ? 'Mode A: សន្ទនាតួអង្គ' : 'Mode B: សម្រាយរឿង'} • ${selectedGenreObj.label} • ${directionSummary}`;
       return (
         <button
           type="button"
@@ -185,6 +185,42 @@ function BatchScriptSetupPanel({
                 (OCR + Visual Speaker Gender + Direct Translate)
               </span>
               {pipelineMode === 'fast_ocr' && <Check size={11} />}
+            </button>
+            <button
+              type="button"
+              data-testid="batch-pipeline-ocr-only"
+              onClick={() => setPipelineMode('ocr_only')}
+              style={{
+                padding: '4px 10px',
+                borderRadius: 6,
+                fontSize: '0.72rem',
+                fontWeight: pipelineMode === 'ocr_only' ? 800 : 600,
+                background: pipelineMode === 'ocr_only' ? 'rgba(16, 185, 129, 0.16)' : 'rgba(255, 255, 255, 0.03)',
+                color: pipelineMode === 'ocr_only' ? '#34D399' : '#CBD5E1',
+                border: pipelineMode === 'ocr_only' ? '1px solid rgba(52, 211, 153, 0.5)' : '1px solid transparent',
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                transition: 'all 0.15s ease',
+              }}
+              title="រត់ 10-Step ចាប់ Subtitle ចិន + សំឡេង SenseVoice ASR + Reconcile + តួអង្គ/ភេទ រួច Save ជា .SRT (រំលង Gemini បកប្រែខ្មែរ — រួចរាល់សម្រាប់ ChatGPT)"
+            >
+              <FileText size={12} />
+              <span>Subtitle ចិន (.SRT)</span>
+              <span
+                style={{
+                  fontSize: '0.64rem',
+                  opacity: 0.92,
+                  fontWeight: 700,
+                  padding: '1px 5px',
+                  borderRadius: 3,
+                  background: pipelineMode === 'ocr_only' ? 'rgba(16, 185, 129, 0.22)' : 'rgba(255, 255, 255, 0.06)',
+                }}
+              >
+                10-Step OCR+ASR · ChatGPT
+              </span>
+              {pipelineMode === 'ocr_only' && <Check size={11} />}
             </button>
           </div>
 

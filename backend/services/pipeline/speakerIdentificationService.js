@@ -26,6 +26,10 @@ const {
   buildCharacterId,
   reconcileCharacterVoices,
 } = require('../../models/speakerRegistry');
+const {
+  toAsciiPinyinSlug,
+  hasChineseCharacters,
+} = require('../../utils/pinyinSpeakerUtils');
 const { enrichCuesWithAcousticPitch } = require('./stages/stage4_analyzeDialogueAudio');
 const {
   classifyTextEvent,
@@ -63,8 +67,11 @@ function isSystemOrBroadcastLikeText(text = '') {
 }
 
 function normalizeCharacterAliasKey(name = '') {
-  return String(name || '')
-    .trim()
+  const raw = String(name || '').trim();
+  if (!raw) return '';
+  const slug = toAsciiPinyinSlug(raw);
+  if (slug) return slug.replace(/_/g, '');
+  return raw
     .toLowerCase()
     .replace(/[\s\u200b\u200c\u200d._-]+/g, '');
 }
@@ -677,25 +684,23 @@ function findSuspectCuesForFocusedRecheck(preliminary = [], mmResults = new Map(
     const p25 = Number(c.pitchP25 || 0);
     const p75 = Number(c.pitchP75 || 0);
 
-    // 1. High-precision clean-audio vs Pass-1 multimodal disagreement (triggers focused multimodal re-listen, NEVER flips by F0 alone)
+    // 1. High-precision clean-audio vs Pass-1 multimodal disagreement (triggers focused multimodal re-listen)
     const strongFemaleConflict = Boolean(
       mm.speakerGender === 'MALE' &&
       !c.bgmSuspected &&
       c.acousticGender === 'female' &&
       vr >= 0.45 &&
-      iqr < 55 &&
+      iqr <= 60 &&
       acC >= 0.80 &&
-      p25 >= 180
+      (p25 >= 180 || f0 >= 220)
     );
     const strongMaleConflict = Boolean(
       mm.speakerGender === 'FEMALE' &&
       !c.bgmSuspected &&
       c.acousticGender === 'male' &&
       vr >= 0.35 &&
-      iqr < 55 &&
-      acC >= 0.74 &&
-      p75 > 0 &&
-      p75 <= 158
+      iqr <= 55 &&
+      ((acC >= 0.74 && p75 > 0 && p75 <= 158) || (acC >= 0.68 && f0 >= 75 && f0 <= 135 && iqr <= 35))
     );
     if (strongFemaleConflict) {
       flaggedIndices.add(i);
@@ -1702,17 +1707,20 @@ async function identifySpeakersForCues({
           (visGender === mm.speakerGender || /boy|girl|character on screen|visible on screen/i.test(mm.evidence || ''))
         );
         const isStrongCleanTimbreMismatch = Boolean(
-          !mm.rechecked &&
           !cue.bgmSuspected &&
           !cue.isScreaming &&
           !hasScreamConfirm &&
-          mm.confidence < 0.82 &&
           (acGender === 'MALE' || acGender === 'FEMALE') &&
           acGender !== mm.speakerGender &&
-          vr >= 0.45 &&
-          iqr < 55 &&
-          acC >= 0.76 &&
-          ((acGender === 'FEMALE' && pitch >= 230) || (acGender === 'MALE' && pitch > 0 && pitch <= 135))
+          (
+            // Original narrow low-conf guard
+            (!mm.rechecked && mm.confidence < 0.82 && vr >= 0.45 && iqr < 55 && acC >= 0.76 &&
+              ((acGender === 'FEMALE' && pitch >= 230) || (acGender === 'MALE' && pitch > 0 && pitch <= 135))) ||
+            // Unambiguous steady deep male voice (e.g. f0=123Hz, iqr=18) vs hallucinated FEMALE
+            (acGender === 'MALE' && pitch >= 75 && pitch <= 135 && iqr <= 35 && acC >= 0.68 && !(mm.rechecked && mm.confidence >= 0.92)) ||
+            // Unambiguous high female voice (e.g. f0=231Hz, acC=0.89) vs hallucinated MALE
+            (acGender === 'FEMALE' && pitch >= 220 && pitch <= 340 && iqr <= 60 && acC >= 0.84 && !(mm.rechecked && mm.confidence >= 0.92))
+          )
         );
         const isContinuityBiasConflict = Boolean(
           ((!mm.rechecked || (mm.confidence < 0.72 && !/scream|panick|shout|falsetto/i.test(mm.evidence || ''))) &&
@@ -1872,7 +1880,8 @@ async function identifySpeakersForCues({
       const internalTurns = Array.isArray(mm?.internalTurns) && mm.internalTurns.length > 1
         ? mm.internalTurns.map((t) => {
             const tg = normalizeGenderToken(t.speakerGender);
-            const tn = String(t.speakerName || speakerName).trim();
+            const rawTn = String(t.speakerName || speakerName).trim();
+            const tn = normalizeSpeakerName(rawTn, tg.toLowerCase());
             return {
               textZh: String(t.textZh || t.text || '').trim(),
               speakerName: tn,
@@ -2055,7 +2064,23 @@ function buildVerifiedSeriesSpeakerMapPatch(segments = [], speakerRegistry = {},
     if (!isExistingManual && (v.hasVerifiedName === false || (typeof v.characterNameConfidence === 'number' && v.characterNameConfidence < 0.72))) continue;
     if (isPositionalSpeakerId(vId) && !v.manualCharacterOverridden) continue;
     if (isGenericSpeakerName(vName) && !/^spk_(?:male|female)_/i.test(k) && !v.userOverridden) continue;
-    nextMap[k] = seriesId && !v.seriesId ? { ...v, seriesId } : v;
+    const vGender = normalizeGenderToken(v.speakerGender || v.voiceGender || v.gender);
+    const normalizedVName = hasChineseCharacters(vName) ? normalizeSpeakerName(vName, vGender.toLowerCase()) : vName;
+    const normalizedEntry = (normalizedVName !== vName)
+      ? {
+          ...v,
+          ...(seriesId && !v.seriesId ? { seriesId } : {}),
+          name: normalizedVName,
+          speakerName: normalizedVName,
+          khmerName: normalizedVName,
+          chineseName: v.chineseName || vName,
+          aliases: Array.from(new Set([...(Array.isArray(v.aliases) ? v.aliases : []), vName, normalizedVName].filter((a) => a && !isPlaceholderSpeakerName(a)))),
+        }
+      : (seriesId && !v.seriesId ? { ...v, seriesId } : v);
+    const targetKey = (!/^spk_/i.test(k) && hasChineseCharacters(k)) ? normalizedVName : k;
+    if (!nextMap[targetKey] || isExistingManual) {
+      nextMap[targetKey] = normalizedEntry;
+    }
   }
 
   const addVerified = (entry) => {

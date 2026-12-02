@@ -3,8 +3,10 @@ const path = require('path');
 const crypto = require('crypto');
 const {
   GENERATION_MODES,
+  PIPELINE_STATUS,
   computePipelineCompletenessReport,
   resolveOcrEngineMode,
+  buildOcrOnlySegments,
 } = require('./pipelineTypes');
 const {
   extractChineseSubtitles,
@@ -15,7 +17,10 @@ const {
 } = require('./stages/stage3_extractChineseSubtitles');
 const { isCrossChunkOriginPair, OCR_SCOPE_VERSION, isBottomDialogueOcrCue } = require('./stages/stage3VisionBatchRunner');
 const { analyzeDialogueAudio, enrichCuesWithAcousticPitch } = require('./stages/stage4_analyzeDialogueAudio');
-const { reconcileTimelineEvidence } = require('./stages/stage5_reconcileTimelineEvidence');
+const {
+  reconcileTimelineEvidence,
+  corroborateOcrCuesWithAsr,
+} = require('./stages/stage5_reconcileTimelineEvidence');
 const { generateModeSpecificScript } = require('./stages/stage6_generateModeSpecificScript');
 const { translateAndValidateKhmer } = require('./stages/stage7_translateAndValidateKhmer');
 const { validateSubtitleTiming } = require('./stages/stage8_validateSubtitleTiming');
@@ -183,7 +188,11 @@ async function runChunkedDubbingPipeline({
   force = false,
   forceRegen = false,
   ocrMode = null,
+  ocrOnly = false,
 }) {
+  const isOcrOnly = Boolean(ocrOnly || mode === 'ocr_only');
+  // 10-Step SRT mode runs full Stage 3 OCR + Stage 4 SenseVoice ASR + Stage 5 Reconcile + Pitch/Speaker ID, stopping before Stage 6 translation.
+  const effectiveChunkMode = isOcrOnly ? GENERATION_MODES.MODE_A_DIALOGUE : mode;
   const resolvedOcrMode = resolveOcrEngineMode({ ocrMode });
   const cleanRequestedModel = String(modelName || '').trim();
   const effectiveModelName = (cleanRequestedModel && cleanRequestedModel !== 'auto' && isUsableDubbingModel(cleanRequestedModel))
@@ -251,7 +260,7 @@ async function runChunkedDubbingPipeline({
   const healthyKeyCount = Array.isArray(allAvailableKeys) && allAvailableKeys.length > 0
     ? allAvailableKeys.length
     : (aiClient?.pool?.keys?.length || 4);
-  const CHUNK_CONCURRENCY = (mode === GENERATION_MODES.FAST_OCR && healthyKeyCount >= 4 && chunks.length > 1) ? 2 : 1;
+  const CHUNK_CONCURRENCY = (effectiveChunkMode === GENERATION_MODES.FAST_OCR && healthyKeyCount >= 4 && chunks.length > 1) ? 2 : 1;
   if (CHUNK_CONCURRENCY > 1) {
     console.log(`[ChunkOrchestrator] 🚀 Turbo Multi-Key: Running ${chunks.length} chunks with CHUNK_CONCURRENCY = ${CHUNK_CONCURRENCY} across ${healthyKeyCount} Gemini keys`);
   }
@@ -286,7 +295,7 @@ async function runChunkedDubbingPipeline({
       seriesGlossary?.characters || []
     );
     const chunkHash = crypto.createHash('md5')
-      .update(`${effectiveSeriesId}::${effectiveEpisodeId}::${videoPath}${videoSignature}_${chunk.startSec}_${chunk.endSec}_${effectiveModelName}_${mode}_${resolvedOcrMode}_${OCR_SCOPE_VERSION}_${CHARACTER_RECOGNITION_VERSION}_${chunkRegistryRevision}`)
+      .update(`${effectiveSeriesId}::${effectiveEpisodeId}::${videoPath}${videoSignature}_${chunk.startSec}_${chunk.endSec}_${isOcrOnly ? (aiClient ? `ocr_only_10step_gemini_${effectiveModelName}` : 'ocr_only_10step_local') : effectiveModelName}_${effectiveChunkMode}_${resolvedOcrMode}_${OCR_SCOPE_VERSION}_${CHARACTER_RECOGNITION_VERSION}_${chunkRegistryRevision}`)
       .digest('hex');
     const chunkFile = path.join(chunkCacheDir, `chunk_${chunkHash}.json`);
 
@@ -345,10 +354,14 @@ async function runChunkedDubbingPipeline({
         report(
           'chunkOCR',
           Math.min(70, Math.round(chunkPercent + (1 / chunks.length) * 15)),
-          `Chunk ${cIdx + 1}/${chunks.length}: កំពុងស្កេនអក្សរចិនលើរូបភាព (Vision OCR)...`
+          isOcrOnly
+            ? (aiClient
+              ? `Chunk ${cIdx + 1}/${chunks.length}: 📄 Subtitle ចិន (.SRT): Local OCR + Gemini ផ្ទៀងអក្សរចិន...`
+              : `Chunk ${cIdx + 1}/${chunks.length}: 📄 Subtitle ចិន (.SRT): Local OCR ចាប់អក្សរចិន...`)
+            : `Chunk ${cIdx + 1}/${chunks.length}: កំពុងស្កេនអក្សរចិនលើរូបភាព (Vision OCR)...`
         );
         const chunkOcrStart = Date.now();
-        const isFastOcr = mode === GENERATION_MODES.FAST_OCR;
+        const isFastOcr = effectiveChunkMode === GENERATION_MODES.FAST_OCR;
         const ocrResult = await extractChineseSubtitles({
           videoPath,
           durationSec: chunk.durationSec,
@@ -359,8 +372,9 @@ async function runChunkedDubbingPipeline({
           force,
           signal,
           isFastOcrMode: isFastOcr,
-          generationMode: mode,
+          generationMode: isOcrOnly ? 'ocr_only' : effectiveChunkMode,
           ocrMode: resolvedOcrMode,
+          ocrOnly: isOcrOnly,
           onProgress: (p) => {
             const batchPercent = p.totalBatches > 0
               ? Math.round(chunkPercent + (p.completedBatches / p.totalBatches) * ((1 / chunks.length) * 15))
@@ -435,13 +449,47 @@ async function runChunkedDubbingPipeline({
         const chunkHasUnresolvedOcr = hasUnresolvedOcr;
         // Fast OCR is subtitle-only: a verified empty region is a gap, not an
         // invitation to create extra ASR-only cues. Unresolved OCR stays review_needed.
-        if (mode === GENERATION_MODES.FAST_OCR) {
-          console.log(`[ChunkOrchestrator] ⚡ Fast OCR Mode: Skipping Stage 4 (ASR) & Stage 5 (Reconcile) for Chunk ${cIdx + 1}`);
+        if (effectiveChunkMode === GENERATION_MODES.FAST_OCR) {
           chunkSegments = deduplicateFastOcrCues(ocrResult.visualSegments || [], narratorGender);
           visualOnlyCount = chunkSegments.length;
           fusedCount = 0;
 
-          // Step 1: Enrich Fast OCR cues with Acoustic F0 Pitch (takes ~0.15s)
+          // Step 1A: Corroborate OCR subtitles against local SenseVoice spoken Chinese audio (skipped in fast OCR-Only mode)
+          if (!isOcrOnly && videoPath && fs.existsSync(videoPath) && chunkSegments.length > 0 && mode !== GENERATION_MODES.MODE_B_RECAP) {
+            try {
+              const asrStart = Date.now();
+              report(
+                'chunkASR',
+                Math.min(70, Math.round(chunkPercent + (1 / chunks.length) * 30)),
+                `Chunk ${cIdx + 1}/${chunks.length}: ផ្ទៀងអក្សរចិន OCR ជាមួយសំឡេងចិនដើម (SenseVoice Audio Corroboration)...`
+              );
+              const audioAnalysis = await analyzeDialogueAudio({
+                videoPath,
+                durationSec: chunk.durationSec,
+                aiClient,
+                modelName: effectiveModelName,
+                startOffsetSec: chunk.startSec,
+                force,
+                signal,
+              });
+              chunkAsrDurationMs = Date.now() - asrStart;
+              const audioSegs = Array.isArray(audioAnalysis?.audioSegments) ? audioAnalysis.audioSegments : [];
+              if (audioSegs.length > 0) {
+                const corr = corroborateOcrCuesWithAsr(chunkSegments, audioSegs);
+                chunkSegments = corr.cues;
+                fusedCount = corr.corroboratedCount;
+                visualOnlyCount = Math.max(0, chunkSegments.length - fusedCount);
+                console.log(
+                  `[ChunkOrchestrator] 🎙️ OCR+Audio Corroboration (Chunk ${cIdx + 1}): ${corr.corroboratedCount}/${chunkSegments.length} matched spoken Chinese, ${corr.healedCount} OCR typo(s) healed, ${corr.mergedFlickerCount} duplicate flicker(s) merged (${(chunkAsrDurationMs / 1000).toFixed(1)}s)`
+                );
+              }
+            } catch (asrErr) {
+              if (asrErr?.name === 'AbortError' || signal?.aborted) throw asrErr;
+              console.warn(`[ChunkOrchestrator] Fast OCR audio corroboration skipped gracefully (Chunk ${cIdx + 1}):`, asrErr.message);
+            }
+          }
+
+          // Step 1B: Enrich Fast OCR cues with Acoustic F0 Pitch (takes ~0.15s)
           if (videoPath && chunkSegments.length > 0) {
             try {
               const f0Start = Date.now();
@@ -450,7 +498,7 @@ async function runChunkedDubbingPipeline({
                 durationSec: chunk.durationSec,
                 signal,
               });
-              if (chunkSegments.length > 0 && mode !== GENERATION_MODES.MODE_B_RECAP) {
+              if (!isOcrOnly && chunkSegments.length > 0 && mode !== GENERATION_MODES.MODE_B_RECAP) {
                 const spkRes = await identifySpeakersForCues({
                   cues: chunkSegments,
                   videoPath,
@@ -548,7 +596,7 @@ async function runChunkedDubbingPipeline({
           }
           visualOnlyCount = chunkReconciliation.reconciliationMeta?.visualOnlyCount || 0;
           fusedCount = chunkReconciliation.reconciliationMeta?.fusedSegmentsCount || 0;
-          if (videoPath && chunkSegments.length > 0 && mode !== GENERATION_MODES.MODE_B_RECAP) {
+          if (videoPath && chunkSegments.length > 0 && effectiveChunkMode !== GENERATION_MODES.MODE_B_RECAP) {
             try {
               await enrichCuesWithAcousticPitch(videoPath, chunkSegments, {
                 startOffsetSec: chunk.startSec,
@@ -703,7 +751,7 @@ async function runChunkedDubbingPipeline({
 
   // 4. Global Stitching and Boundary Deduplication
   report('stitching', 72, 'កំពុងផ្គុំ និងផ្ទៀងផ្ទាត់ព្រំប្រទល់ Chunk ទាំងអស់ (Global Timeline Stitching)...');
-  const stitchedSegments = mode === GENERATION_MODES.FAST_OCR
+  const stitchedSegments = effectiveChunkMode === GENERATION_MODES.FAST_OCR
     ? deduplicateFastOcrCues(allChunkSegments.filter(isBottomDialogueOcrCue), narratorGender)
     : stitchAndDeduplicateSegments(allChunkSegments);
   console.log(`[ChunkOrchestrator] Global stitching complete: ${stitchedSegments.length} total unified segments.`);
@@ -733,6 +781,76 @@ async function runChunkedDubbingPipeline({
     } catch (_) {}
   }
 
+  // 10-Step Chinese-SRT Fast Return (stops before Stage 6 translation — saves OCR+ASR+Reconcile Chinese SRT + Speaker/Voices for ChatGPT Bridge)
+  if (isOcrOnly) {
+    const ocrOnlySegments = buildOcrOnlySegments(stitchedSegments, narratorGender);
+    const ocrSpeakerRegistry = buildSpeakerRegistry(ocrOnlySegments);
+    const ocrTotalWallMs = Date.now() - pipelineStartTime;
+    const totalOcrApiCalls = (chunkResults || []).reduce((acc, res) => acc + Number(res?.ocrPerf?.apiCallsCount || 0), 0)
+      + Number(speakerIdentificationCalls || 0);
+    const ocrFinalOutput = {
+      success: true,
+      status: PIPELINE_STATUS.COMPLETED,
+      mode: GENERATION_MODES.MODE_A_DIALOGUE,
+      generationMode: 'ocr_only',
+      source: 'ocr_only_srt',
+      ocrOnly: true,
+      genre,
+      totalSegments: ocrOnlySegments.length,
+      segments: ocrOnlySegments,
+      script: ocrOnlySegments,
+      speakers: Object.values(ocrSpeakerRegistry),
+      speakerRegistry: ocrSpeakerRegistry,
+      pipelineMeta: {
+        jobId: ingestResult.jobId,
+        seriesId: ingestResult.seriesId,
+        episodeId: ingestResult.episodeId,
+        modelUsed: aiClient ? effectiveModelName : 'rapidocr-sensevoice-local',
+        ocrEngineMode: aiClient ? 'hybrid_local_gemini_10step' : 'rapidocr-sensevoice-local',
+        usage: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0, apiCallsCount: totalOcrApiCalls },
+        verifiedChineseSrtPath,
+        fileHash: ingestResult.fileHash,
+        durationSec,
+        totalChunks: chunks.length,
+        completedAt: Date.now(),
+        pipelinePerformance: {
+          totalWallTimeMs: ocrTotalWallMs,
+          stage3OcrTotalMs: pipelineStageDurations.ocrMs,
+          stage4AsrTotalMs: pipelineStageDurations.asrMs,
+          stage5ReconcileMs: pipelineStageDurations.reconcileMs,
+        },
+      },
+    };
+    report('persistScript', 99, `កំពុងរក្សាទុក Chinese .SRT (${ocrOnlySegments.length} ឃ្លា)...`);
+    const resolvedSeriesId = ingestResult?.seriesId || jobSeriesId || seriesId;
+    const resolvedEpisodeId = ingestResult?.episodeId || jobEpisodeId || episodeId;
+    const { persistEpisodeScriptData } = require('../episodeService');
+    await persistEpisodeScriptData({
+      seriesId: resolvedSeriesId,
+      episodeId: resolvedEpisodeId,
+      expectedSeriesId: jobSeriesId || seriesId || resolvedSeriesId,
+      expectedEpisodeId: jobEpisodeId || episodeId || resolvedEpisodeId,
+      scriptData: {
+        ...ocrFinalOutput,
+        hasScript: ocrOnlySegments.length > 0,
+        updatedAt: Date.now(),
+      },
+      generationMode: 'ocr_only',
+      status: 'ocr_ready',
+      jobId: jobId || ingestResult?.jobId,
+    });
+    if (jobId) {
+      updateJob(jobId, {
+        status: PIPELINE_STATUS.COMPLETED,
+        progress: 100,
+        currentStage: PIPELINE_STATUS.COMPLETED,
+        stageMessage: `ចាប់ Subtitle ចិន 10-Step (.SRT) រួចរាល់ ${ocrOnlySegments.length} ឃ្លា (OCR + SenseVoice ASR · រួចរាល់សម្រាប់ ChatGPT)`,
+        finalResult: ocrFinalOutput,
+      });
+    }
+    return ocrFinalOutput;
+  }
+
   // 5. Stage 6: Mode-Specific Script Generation
   report(
     'generateModeSpecificScript',
@@ -743,6 +861,13 @@ async function runChunkedDubbingPipeline({
         ? '⚡ កំពុងបកប្រែពាក្យសន្ទនា Subtitle ចិន ➡️ ខ្មែរ ភ្លាមៗ (Fast OCR)...'
         : 'កំពុងបកប្រែពាក្យសន្ទនាតាមបន្ទាត់ចិនដើម ១០០% (Mode A Faithful Dialogue)...')
   );
+  const stage6Glossary = {
+    ...(seriesGlossary || {}),
+    seriesSpeakerMap: {
+      ...(seriesGlossary?.seriesSpeakerMap || {}),
+      ...(runningSeriesSpeakerMap || {}),
+    },
+  };
   const stage6Start = Date.now();
   const scriptResult = await generateModeSpecificScript({
     mode: mode === GENERATION_MODES.FAST_OCR ? GENERATION_MODES.MODE_A_DIALOGUE : mode,
@@ -753,7 +878,7 @@ async function runChunkedDubbingPipeline({
     modelName: effectiveModelName,
     userDirection: customPrompt,
     narratorGender,
-    seriesGlossary,
+    seriesGlossary: stage6Glossary,
     seriesId: ingestResult?.seriesId,
     episodeId: ingestResult?.episodeId,
     genre,

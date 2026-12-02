@@ -279,7 +279,191 @@ test('Test 5: autoShortenOverflowingSegments preserves valid fallback MP3 when r
   assert.strictEqual(fs.existsSync(origAudioPath), true, 'Original valid MP3 on disk must remain intact');
   assert.strictEqual(res.segments[0].audioPath, origAudioPath, 'Segment must retain original valid audioPath');
   assert.strictEqual(fs.existsSync(rejectedAudioPath), false, 'Rejected speculative MP3 should be cleaned up');
+  assert.strictEqual(receivedOpts?.batch, true, 'autoShortenOverflowingSegments must pass batch: true');
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('Test 6: Stage 9 deletes corrupt existing MP3 & sidecar before fresh batch synthesis', async () => {
+  const { generateSegmentTTS } = require('../services/pipeline/stages/stage9_generateSegmentTTS');
+  const { computeSegmentAudioSignature } = require('../services/ttsService');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stage9_corrupt_existing_'));
+  const audioDir = path.join(tmpDir, 'audio');
+  const cacheDir = path.join(tmpDir, 'cache');
+  fs.mkdirSync(audioDir, { recursive: true });
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  const khmerText = 'សួស្តីបងប្អូនទាំងអស់គ្នាថ្ងៃនេះ';
+  const voiceId = 'km-KH-PisethNeural';
+  const sig = computeSegmentAudioSignature(khmerText, voiceId, undefined, undefined);
+  const corruptPath = path.join(audioDir, 'seg_1_corrupt.mp3');
+  const corruptSidecar = path.join(audioDir, 'seg_1_corrupt.json');
+  // > 500 bytes of HTML/garbage so naive size-only check would falsely pass
+  fs.writeFileSync(corruptPath, '<html><body>429 Too Many Requests</body></html>'.repeat(20), 'utf8');
+  fs.writeFileSync(corruptSidecar, JSON.stringify({ text: khmerText, voiceId, audioSignature: sig }), 'utf8');
+
+  const freshPath = path.join(audioDir, 'seg_1_fresh.mp3');
+  let synthCalled = 0;
+  let receivedBatchOpt = null;
+
+  try {
+    const res = await generateSegmentTTS({
+      segments: [
+        {
+          id: 1,
+          khmerText,
+          voiceId,
+          duration: 2.0,
+          startSec: 0,
+          endSec: 2.0,
+          audioPath: corruptPath,
+          audioSignature: sig,
+          audioOutdated: false,
+        },
+      ],
+      audioDir,
+      baseUploadsDir: tmpDir,
+      cacheDirOverride: cacheDir,
+      autoShortenOverflow: false,
+      durationValidatorFn: async (p) => {
+        if (path.resolve(p) === path.resolve(corruptPath)) {
+          throw new Error('ffprobe failed: invalid data found when processing input');
+        }
+        return 1.85;
+      },
+      generateSingleFn: async (seg, _dir, opts) => {
+        synthCalled++;
+        receivedBatchOpt = opts.batch;
+        // Corrupt file & sidecar MUST already be deleted BEFORE synthesis runs
+        assert.strictEqual(fs.existsSync(corruptPath), false, 'Corrupt existing MP3 must be deleted before fresh synthesis');
+        assert.strictEqual(fs.existsSync(corruptSidecar), false, 'Corrupt sidecar JSON must be deleted before fresh synthesis');
+        fs.writeFileSync(freshPath, Buffer.alloc(1200, 0xaa));
+        return {
+          ...seg,
+          audioFile: path.basename(freshPath),
+          audioPath: freshPath,
+          audioUrl: '/uploads/audio/seg_1_fresh.mp3',
+          audioDurationSec: 1.85,
+          finalAudioDuration: 1.85,
+          actualVoiceId: voiceId,
+        };
+      },
+    });
+
+    assert.strictEqual(synthCalled, 1, 'Must synthesize fresh audio after evicting corrupt existing file');
+    assert.strictEqual(receivedBatchOpt, true, 'Stage 9 must pass batch: true to synthesis');
+    assert.strictEqual(res.ttsReport.reusedCount, 0);
+    assert.strictEqual(res.ttsReport.generatedCount, 1);
+    assert.strictEqual(res.segmentsWithAudio[0].ttsStatus, 'ready');
+    assert.strictEqual(res.segmentsWithAudio[0].audioPath, freshPath);
+    assert.strictEqual(fs.existsSync(path.join(cacheDir, `tts_${sig}.mp3`)), true, 'Validated fresh MP3 should populate disk cache');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Test 7: Stage 9 deletes corrupt disk cache MP3 & meta before synthesizing fresh', async () => {
+  const { generateSegmentTTS } = require('../services/pipeline/stages/stage9_generateSegmentTTS');
+  const { computeSegmentAudioSignature } = require('../services/ttsService');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stage9_corrupt_cache_'));
+  const audioDir = path.join(tmpDir, 'audio');
+  const cacheDir = path.join(tmpDir, 'cache');
+  fs.mkdirSync(audioDir, { recursive: true });
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  const khmerText = 'ខ្ញុំសុំទោសផងណាបង';
+  const voiceId = 'km-KH-SreymomNeural';
+  const sig = computeSegmentAudioSignature(khmerText, voiceId, undefined, undefined);
+  const corruptCacheMp3 = path.join(cacheDir, `tts_${sig}.mp3`);
+  const corruptCacheMeta = path.join(cacheDir, `tts_${sig}.json`);
+  fs.writeFileSync(corruptCacheMp3, Buffer.alloc(900, 0x00));
+  fs.writeFileSync(corruptCacheMeta, JSON.stringify({ voiceId, text: khmerText, audioDurationSec: 1.5 }), 'utf8');
+
+  const freshPath = path.join(audioDir, 'seg_2_fresh.mp3');
+  let synthCalled = 0;
+
+  try {
+    const res = await generateSegmentTTS({
+      segments: [
+        {
+          id: 2,
+          khmerText,
+          voiceId,
+          duration: 1.8,
+          startSec: 2.0,
+          endSec: 3.8,
+        },
+      ],
+      audioDir,
+      baseUploadsDir: tmpDir,
+      cacheDirOverride: cacheDir,
+      autoShortenOverflow: false,
+      durationValidatorFn: async (p) => {
+        if (path.resolve(p) === path.resolve(corruptCacheMp3)) return 0; // Indecodable / 0s
+        return 1.6;
+      },
+      generateSingleFn: async (seg) => {
+        synthCalled++;
+        assert.strictEqual(fs.existsSync(corruptCacheMp3), false, 'Corrupt disk cache MP3 must be deleted before re-synth');
+        assert.strictEqual(fs.existsSync(corruptCacheMeta), false, 'Corrupt disk cache JSON must be deleted before re-synth');
+        fs.writeFileSync(freshPath, Buffer.alloc(1400, 0xbb));
+        return {
+          ...seg,
+          audioFile: path.basename(freshPath),
+          audioPath: freshPath,
+          audioUrl: '/uploads/audio/seg_2_fresh.mp3',
+          audioDurationSec: 1.6,
+          finalAudioDuration: 1.6,
+          actualVoiceId: voiceId,
+        };
+      },
+    });
+
+    assert.strictEqual(synthCalled, 1);
+    assert.strictEqual(res.ttsReport.reusedCount, 0);
+    assert.strictEqual(res.ttsReport.generatedCount, 1);
+    assert.strictEqual(res.segmentsWithAudio[0].ttsStatus, 'ready');
+    assert.strictEqual(fs.statSync(corruptCacheMp3).size, 1400, 'Disk cache should now contain the fresh valid MP3');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Test 8: Google TTS Khmer chunker respects UTF-8 URL length limit and preserves coeng clusters', async () => {
+  const { splitTextForGoogleTts, synthesizeWithGoogleFallback } = require('../services/ttsService');
+  const longKhmer =
+    'ថ្ងៃនេះខ្ញុំពិតជាសប្បាយចិត្តខ្លាំងណាស់ដែលបានជួបអ្នកទាំងអស់គ្នានៅទីនេះ។ ' +
+    'ប្រសិនបើមានបញ្ហាអ្វីមួយកើតឡើង សូមប្រាប់ខ្ញុំភ្លាមណា ខ្ញុំនឹងជួយដោះស្រាយជូនដោយពេញចិត្តបំផុត។';
+
+  assert.ok(encodeURIComponent(longKhmer).length > 1000, 'Sample Khmer text should exceed safe single-URL length');
+
+  const chunks = splitTextForGoogleTts(longKhmer);
+  assert.ok(chunks.length >= 3, `Expected >= 3 chunks for long Khmer sentence, got ${chunks.length}`);
+  for (const ch of chunks) {
+    assert.ok(ch.length <= 180, `Chunk raw length ${ch.length} exceeds 180`);
+    assert.ok(encodeURIComponent(ch).length <= 450, `Chunk URL-encoded length ${encodeURIComponent(ch).length} exceeds 450`);
+    assert.ok(!ch.startsWith('\u17D2'), 'Chunk must never start with dangling Khmer coeng');
+    assert.ok(!ch.endsWith('\u17D2'), 'Chunk must never end with dangling Khmer coeng');
+  }
+
+  // Test synthesizeWithGoogleFallback combines chunk buffers cleanly
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'google_tts_chunks_'));
+  const outPath = path.join(tmpDir, 'google_out.mp3');
+  const fetchedChunks = [];
+  try {
+    await synthesizeWithGoogleFallback(longKhmer, outPath, {
+      chunkDelayMs: 0,
+      _fetchChunkFn: async (chunkText) => {
+        fetchedChunks.push(chunkText);
+        return Buffer.alloc(300, fetchedChunks.length);
+      },
+      _validateAudioFn: async (fp) => ({ size: fs.statSync(fp).size, duration: 3.5 }),
+    });
+    assert.strictEqual(fetchedChunks.length, chunks.length);
+    assert.strictEqual(fs.existsSync(outPath), true);
+    assert.strictEqual(fs.statSync(outPath).size, chunks.length * 300);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 

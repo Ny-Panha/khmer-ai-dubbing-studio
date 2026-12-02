@@ -60,6 +60,13 @@ export default function EpisodeTranslateProgressCard({
   const effectiveFailed = isFailed && !effectiveCancelled && !effectiveStopping;
 
   const rawMessage = activeJob?.stageMessage || activeJob?.message || '';
+  const isOcrOnlyJob = Boolean(
+    activeJob?.ocrOnly ||
+    activeJob?.config?.ocrOnly ||
+    activeJob?.generationMode === 'ocr_only' ||
+    activeJob?.config?.generationMode === 'ocr_only' ||
+    /OCR Only|Chinese\s*\.?SRT|Subtitle ចិន/i.test(rawMessage)
+  );
   const message = effectiveStopping
     ? 'កំពុងផ្ញើសញ្ញាបញ្ឈប់ និងរំលត់ដំណើរការ (Stopping...)...'
     : (stopError
@@ -68,7 +75,9 @@ export default function EpisodeTranslateProgressCard({
         ? (rawMessage || 'ការងារត្រូវបានបញ្ឈប់ (Job cancelled)')
         : (effectiveFailed
           ? (rawMessage ? rawMessage.replace(/^បរាជ័យ:\s*/, '') : 'ការងារបានបរាជ័យ')
-          : (rawMessage || (isQueued ? `ក្នុង Queue (រង់ចាំ Route Key #${assignedKeyNum})...` : 'ដំណើរការ AI Pipeline...')))));
+          : (rawMessage || (isQueued
+            ? (isOcrOnlyJob ? 'ក្នុង Queue (រង់ចាំចាប់ Subtitle ចិន .SRT)...' : `ក្នុង Queue (រង់ចាំ Route Key #${assignedKeyNum})...`)
+            : (isOcrOnlyJob ? 'កំពុងចាប់ Subtitle ចិន 10-Step (OCR + SenseVoice ASR)...' : 'ដំណើរការ AI Pipeline...'))))));
   const isDone = smoothProgress >= 100 && !effectiveFailed && !effectiveCancelled && !effectiveStopping;
 
   // Theme styling based on state
@@ -235,18 +244,18 @@ export default function EpisodeTranslateProgressCard({
               letterSpacing: '-0.01em',
             }}>
               {effectiveStopping
-                ? '🛑 1. កំពុងបញ្ឈប់ (Stopping...)'
+                ? (isOcrOnlyJob ? '🛑 1. កំពុងបញ្ឈប់ .SRT (Stopping...)' : '🛑 1. កំពុងបញ្ឈប់ (Stopping...)')
                 : (effectiveCancelled
-                  ? '🛑 1. Translate Script ត្រូវបានបញ្ឈប់ (Cancelled)'
+                  ? (isOcrOnlyJob ? '🛑 1. ចាប់ .SRT ត្រូវបានបញ្ឈប់ (Cancelled)' : '🛑 1. Translate Script ត្រូវបានបញ្ឈប់ (Cancelled)')
                   : (effectiveFailed
-                    ? '⚠️ 1. Translate Script បរាជ័យ (Stage Error)'
+                    ? (isOcrOnlyJob ? '⚠️ 1. ចាប់ .SRT បរាជ័យ (OCR Error)' : '⚠️ 1. Translate Script បរាជ័យ (Stage Error)')
                     : (isDone
-                      ? '🎉 📝 1. Translate Script ជោគជ័យ 100%'
+                      ? (isOcrOnlyJob ? '🎉 📄 1. ចាប់ Subtitle ចិន (.SRT) រួចរាល់ 100%' : '🎉 📝 1. Translate Script ជោគជ័យ 100%')
                       : (isQueued
-                        ? `⏳ 📝 1. Translate Script (រង់ចាំ Route Key #${assignedKeyNum})`
+                        ? (isOcrOnlyJob ? '⏳ 📄 1. ចាប់ Subtitle ចិន (.SRT Queue)' : `⏳ 📝 1. Translate Script (រង់ចាំ Route Key #${assignedKeyNum})`)
                         : ((activeJob?.mode === 'repair_broken' || activeJob?.type === 'repair_broken')
                           ? '✍️ 1. កំពុងជួសជុល Script...'
-                          : '📝 1. កំពុងវិភាគ & បកប្រែ...')))))}
+                          : (isOcrOnlyJob ? '📄 1. កំពុងចាប់ Subtitle ចិន (.SRT)...' : '📝 1. កំពុងវិភាគ & បកប្រែ...'))))))}
             </div>
             <div
               style={{
@@ -267,7 +276,7 @@ export default function EpisodeTranslateProgressCard({
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, marginLeft: 8 }}>
           {(effectiveFailed || effectiveCancelled) ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-              {typeof onRepair === 'function' && !effectiveCancelled && (
+              {typeof onRepair === 'function' && !effectiveCancelled && !isOcrOnlyJob && (
                 <button
                   type="button"
                   onClick={(e) => {
@@ -496,8 +505,10 @@ export default function EpisodeTranslateProgressCard({
             : (smoothProgress >= 50 && smoothProgress < 75 ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid transparent'),
         }}>
           {isFailed && smoothProgress >= 50 && smoothProgress < 100
-            ? '! Gemini'
-            : (smoothProgress >= 75 ? '✓ Gemini' : 'Gemini')}
+            ? (isOcrOnlyJob ? '! ASR+Spk' : '! Gemini')
+            : (smoothProgress >= 75
+              ? (isOcrOnlyJob ? '✓ ASR+Spk' : '✓ Gemini')
+              : (isOcrOnlyJob ? 'ASR+Spk' : 'Gemini'))}
         </div>
         <div style={{
           padding: '3px 2px',
@@ -519,7 +530,9 @@ export default function EpisodeTranslateProgressCard({
             ? '1px solid rgba(16, 185, 129, 0.4)'
             : (smoothProgress >= 75 ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid transparent'),
         }}>
-          {isDone ? '✓ Script' : 'Script'}
+          {isDone
+            ? (isOcrOnlyJob ? '✓ .SRT' : '✓ Script')
+            : (isOcrOnlyJob ? 'Save .SRT' : 'Script')}
         </div>
       </div>
 
@@ -534,7 +547,7 @@ export default function EpisodeTranslateProgressCard({
         <button
           type="button"
           onClick={() => setShowConsole(!showConsole)}
-          title={`CONSOLE LOGS (Gemini AI Key #${assignedKeyNum})`}
+          title={isOcrOnlyJob ? `CONSOLE LOGS (Chinese .SRT · OCR + Gemini Key #${assignedKeyNum})` : `CONSOLE LOGS (Gemini AI Key #${assignedKeyNum})`}
           style={{
             width: '100%',
             display: 'flex',
@@ -549,17 +562,19 @@ export default function EpisodeTranslateProgressCard({
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1 }}>
-            <Terminal size={10} color={isFailed ? '#ef4444' : '#38bdf8'} style={{ flexShrink: 0 }} />
+            <Terminal size={10} color={isFailed ? '#ef4444' : (isOcrOnlyJob ? '#34d399' : '#38bdf8')} style={{ flexShrink: 0 }} />
             <span style={{
               fontSize: '10px',
               fontWeight: 700,
-              color: '#94a3b8',
+              color: isOcrOnlyJob ? '#6ee7b7' : '#94a3b8',
               whiteSpace: 'nowrap',
               overflow: 'hidden',
               textOverflow: 'ellipsis',
               textAlign: 'left',
             }}>
-              CONSOLE LOGS (Gemini AI Key #{assignedKeyNum})
+              {isOcrOnlyJob
+                ? 'CONSOLE LOGS (10-Step ចិន .SRT · OCR+ASR)'
+                : `CONSOLE LOGS (Gemini AI Key #${assignedKeyNum})`}
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0, whiteSpace: 'nowrap' }}>
@@ -611,8 +626,41 @@ export default function EpisodeTranslateProgressCard({
               </div>
             ) : isQueued ? (
               <div style={{ color: '#fbbf24' }}>
-                [{new Date().toLocaleTimeString()}] [0%] ⏳ Enqueued: រង់ចាំ Worker Slot ទំនេរ (Gemini Key #{assignedKeyNum})...
+                [{new Date().toLocaleTimeString()}] [0%] ⏳ Enqueued: {isOcrOnlyJob
+                  ? 'រង់ចាំ Slot ចាប់ Subtitle ចិន (.SRT)...'
+                  : `រង់ចាំ Worker Slot ទំនេរ (Gemini Key #${assignedKeyNum})...`}
               </div>
+            ) : isOcrOnlyJob ? (
+              <>
+                <div style={{ color: '#64748b' }}>
+                  [{new Date().toLocaleTimeString()}] [0%] 📄 Start 10-Step Chinese .SRT pipeline (OCR + SenseVoice ASR + Reconcile)...
+                </div>
+                {smoothProgress >= 10 && (
+                  <div style={{ color: '#34d399' }}>
+                    [{new Date().toLocaleTimeString()}] [10%] 🔍 Ingest: ផ្ទៀងផ្ទាត់វីដេអូភាគ...
+                  </div>
+                )}
+                {smoothProgress >= 25 && (
+                  <div style={{ color: '#38bdf8' }}>
+                    [{new Date().toLocaleTimeString()}] [25%] 📊 Visual OCR: កំពុងចាប់ & ផ្ទៀងអក្សរចិនលើវីដេអូ...
+                  </div>
+                )}
+                {smoothProgress >= 50 && (
+                  <div style={{ color: '#38bdf8' }}>
+                    [{new Date().toLocaleTimeString()}] [50%] 🎙️ SenseVoice ASR + Reconcile + Speaker: ស្ដាប់សំឡេង & ផ្គូផ្គងតួអង្គ...
+                  </div>
+                )}
+                {smoothProgress >= 75 && (
+                  <div style={{ color: '#34d399' }}>
+                    [{new Date().toLocaleTimeString()}] [75%] 💾 Save .SRT: រក្សាទុកអក្សរចិន verified_chinese.srt (រំលង Translate)...
+                  </div>
+                )}
+                {smoothProgress >= 100 && (
+                  <div style={{ color: '#10b981' }}>
+                    [{new Date().toLocaleTimeString()}] [100%] 🎉 រួចរាល់ 100% — ចុចប៊ូតុង ChatGPT ដើម្បីប្រែខ្មែរ!
+                  </div>
+                )}
+              </>
             ) : (
               <>
                 <div style={{ color: '#64748b' }}>
@@ -656,10 +704,10 @@ export default function EpisodeTranslateProgressCard({
       <StudioConfirmDialog
         isOpen={showKillConfirm}
         variant="danger"
-        badge="KILL TRANSLATE"
-        title="បញ្ឈប់ (Kill) ដំណើរការ Translate នេះ?"
+        badge={isOcrOnlyJob ? 'STOP SRT OCR' : 'KILL TRANSLATE'}
+        title={isOcrOnlyJob ? 'បញ្ឈប់ការចាប់ .SRT នេះ?' : 'បញ្ឈប់ (Kill) ដំណើរការ Translate នេះ?'}
         subtitle={activeJob?.episodeId ? `Episode: ${activeJob.episodeId}` : ''}
-        message="តើអ្នកពិតជាចង់បញ្ឈប់ (Kill) ដំណើរការ Translate នេះមែនទេ?"
+        message={isOcrOnlyJob ? 'តើអ្នកពិតជាចង់បញ្ឈប់ការចាប់ Chinese .SRT នេះមែនទេ?' : 'តើអ្នកពិតជាចង់បញ្ឈប់ (Kill) ដំណើរការ Translate នេះមែនទេ?'}
         confirmLabel="🛑 បញ្ឈប់ (Kill)"
         cancelLabel="បន្តដំណើរការ"
         onConfirm={async () => {

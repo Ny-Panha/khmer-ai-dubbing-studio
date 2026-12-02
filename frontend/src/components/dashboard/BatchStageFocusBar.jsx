@@ -1,5 +1,5 @@
 import React from 'react';
-import { X, Play, Square, RotateCcw, Wrench, FileText, Mic, Zap, VolumeX, Sparkles } from 'lucide-react';
+import { X, Play, Square, RotateCcw, Wrench, FileText, Mic, Zap, VolumeX, Sparkles, Layers } from 'lucide-react';
 import { useDubbingFeature } from '../../features/dubbing-runner/useDubbingFeature';
 import {
   checkEpisodeHasScript,
@@ -8,6 +8,8 @@ import {
   checkEpisodeHasAutoFitReady,
   checkEpisodeHasCompactReady,
   getEpisodeBrokenSummary,
+  getEpisodeTranslateBucket,
+  isEpisodeOcrOnlyPending,
 } from './geminiRouteHelpers';
 
 export const STAGE_FOCUS_META = {
@@ -138,6 +140,7 @@ export default function BatchStageFocusBar({
   onSelectStageTodoEpisodes,
   onSelectStageView,
   onExitStageFocus,
+  onOpenBatchSrtMerge = null,
   openStudioDialog = null,
 }) {
   const feature = useDubbingFeature(episodes) || {};
@@ -157,11 +160,19 @@ export default function BatchStageFocusBar({
 
   const activeDemucsPreset = separationPreset || 'turbo';
 
-  // Scope target episodes by stageStatusFilter ('todo' -> only incomplete episodes for this stage, 'done' -> only completed)
+  // Scope target episodes by stageStatusFilter ('todo' -> only incomplete episodes for this stage, 'ocr_ready' -> Chinese .SRT awaiting ChatGPT, 'done' -> only completed)
   const effectiveTargetEpisodes = React.useMemo(() => {
     let list = targetEpisodes;
     if (cardStageView && cardStageView !== 'all') {
-      if (stageStatusFilter === 'todo') {
+      if (cardStageView === 'translate') {
+        if (stageStatusFilter === 'todo') {
+          list = targetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'todo');
+        } else if (stageStatusFilter === 'ocr_ready') {
+          list = targetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'ocr_ready');
+        } else if (stageStatusFilter === 'done') {
+          list = targetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'done');
+        }
+      } else if (stageStatusFilter === 'todo') {
         list = targetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, cardStageView, { separationPreset: activeDemucsPreset }));
       } else if (stageStatusFilter === 'done') {
         list = targetEpisodes.filter((ep) => checkEpisodeDoneForStage(ep, cardStageView, { separationPreset: activeDemucsPreset }));
@@ -171,7 +182,10 @@ export default function BatchStageFocusBar({
   }, [targetEpisodes, cardStageView, stageStatusFilter, activeDemucsPreset]);
 
   const brokenTextCount = React.useMemo(() => {
-    return effectiveTargetEpisodes.reduce((sum, ep) => sum + (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0), 0);
+    return effectiveTargetEpisodes.reduce((sum, ep) => {
+      if (isEpisodeOcrOnlyPending(ep)) return sum;
+      return sum + (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0);
+    }, 0);
   }, [effectiveTargetEpisodes]);
 
   const effectiveSetupOptions = React.useMemo(
@@ -179,10 +193,23 @@ export default function BatchStageFocusBar({
     [setupOptions, separationPreset]
   );
 
+  const scriptedForMergeCount = React.useMemo(
+    () => (Array.isArray(episodes) ? episodes.filter((ep) => checkEpisodeHasScript(ep)).length : 0),
+    [episodes]
+  );
+  const ocrReadyForMergeCount = React.useMemo(
+    () => (Array.isArray(episodes) ? episodes.filter((ep) => isEpisodeOcrOnlyPending(ep)).length : 0),
+    [episodes]
+  );
+
   // Overview Mode ('all'): Show quick 1, 2, 3, 4 stage tabs on the top bar so user can jump directly
   if (!cardStageView || cardStageView === 'all') {
     const overviewSteps = [
-      { key: 'translate', countText: `${stats.scriptedCount ?? 0}/${stats.total ?? episodes.length}` },
+      {
+        key: 'translate',
+        countText: `${(stats.ocrReadyCount ?? 0) > 0 ? (stats.stage1DoneCount ?? stats.scriptedCount ?? 0) : (stats.scriptedCount ?? 0)}/${stats.total ?? episodes.length}`,
+        extraBadge: (stats.ocrReadyCount ?? 0) > 0 ? `SRT ${stats.ocrReadyCount}` : null,
+      },
       { key: 'compact', countText: `${stats.compactCount ?? 0}/${stats.scriptedCount || stats.total || episodes.length}` },
       { key: 'tts', countText: `${stats.voicedCount ?? 0}/${stats.total ?? episodes.length}` },
       { key: 'autofit', countText: `${stats.autofitCount ?? 0}/${stats.voicedCount || stats.total || episodes.length}` },
@@ -208,7 +235,7 @@ export default function BatchStageFocusBar({
           <span style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text-dim)', whiteSpace: 'nowrap', marginRight: 2 }}>
             ជំហាន (ចុចដើម្បីមើល &amp; Run):
           </span>
-          {overviewSteps.map(({ key, countText }) => {
+          {overviewSteps.map(({ key, countText, extraBadge }) => {
             const m = STAGE_FOCUS_META[key];
             const StepIcon = m.Icon;
             return (
@@ -230,10 +257,40 @@ export default function BatchStageFocusBar({
                 <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-secondary)' }}>
                   {countText}
                 </span>
+                {extraBadge && (
+                  <span style={{
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: '10px',
+                    fontWeight: 700,
+                    padding: '1px 5px',
+                    borderRadius: 4,
+                    background: 'rgba(16, 185, 129, 0.16)',
+                    color: '#6EE7B7',
+                  }}>
+                    {extraBadge}
+                  </span>
+                )}
               </button>
             );
           })}
         </div>
+        {typeof onOpenBatchSrtMerge === 'function' && scriptedForMergeCount > 0 && (
+          <button
+            type="button"
+            data-testid="top-btn-merge-all-srt-overview"
+            onClick={() => onOpenBatchSrtMerge()}
+            style={{
+              ...ACTION_BTN_STYLE,
+              background: 'rgba(16, 185, 129, 0.16)',
+              border: '1px solid rgba(52, 211, 153, 0.45)',
+              color: '#6EE7B7',
+            }}
+            title="ផ្គុំ .SRT គ្រប់ភាគជា ១ (Copy/Download ១ ដង → Paste/Import File វិញ Auto-Split ចូលគ្រប់ភាគ)"
+          >
+            <Layers size={11} />
+            <span>Merge All .SRT ({ocrReadyForMergeCount > 0 ? ocrReadyForMergeCount : scriptedForMergeCount})</span>
+          </button>
+        )}
       </div>
     );
   }
@@ -306,6 +363,25 @@ export default function BatchStageFocusBar({
             <span>មិនទាន់ធ្វើ ({stageSummary.todo})</span>
           </button>
 
+          {cardStageView === 'translate' && ((stageSummary.ocrReady || 0) > 0 || setupOptions?.pipelineMode === 'ocr_only' || stageStatusFilter === 'ocr_ready') && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={stageStatusFilter === 'ocr_ready'}
+              data-testid="stage-filter-ocr-ready"
+              onClick={() => onChangeStageStatusFilter('ocr_ready')}
+              style={{
+                ...TAB_BASE_STYLE,
+                background: stageStatusFilter === 'ocr_ready' ? 'rgba(16, 185, 129, 0.16)' : 'var(--bg-secondary-panel)',
+                border: `1px solid ${stageStatusFilter === 'ocr_ready' ? 'rgba(52, 211, 153, 0.55)' : 'var(--border-subtle)'}`,
+                color: stageStatusFilter === 'ocr_ready' ? '#6EE7B7' : 'var(--text-secondary)',
+              }}
+              title="ភាគដែលបានចាប់ Subtitle ចិន (.SRT) រួចរាល់ — ចុច ChatGPT ដើម្បីប្រែជាខ្មែរ"
+            >
+              <span>SRT ចិន ({stageSummary.ocrReady || 0})</span>
+            </button>
+          )}
+
           <button
             type="button"
             role="tab"
@@ -353,16 +429,21 @@ export default function BatchStageFocusBar({
                   data-testid="top-btn-run-translate"
                   onClick={async () => {
                     const unscripted = effectiveTargetEpisodes.filter((ep) => !checkEpisodeHasScript(ep));
-                    const broken = effectiveTargetEpisodes.filter((ep) => (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0);
+                    const broken = effectiveTargetEpisodes.filter((ep) => !isEpisodeOcrOnlyPending(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0);
+                    const ocrReadyInTarget = effectiveTargetEpisodes.filter((ep) => isEpisodeOcrOnlyPending(ep));
 
                     if (unscripted.length === 0 && broken.length === 0) {
                       if (typeof openStudioDialog === 'function') {
                         await openStudioDialog({
                           showCancel: false,
                           variant: 'info',
-                          badge: 'SCRIPT READY',
-                          title: 'គ្រប់ភាគដែលបានជ្រើសមាន Script រួចរាល់ 100% ហើយ',
-                          message: `ភាគដែលបានជ្រើស (${effectiveTargetEpisodes.length} ភាគ) មាន Script រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បកប្រែថ្មីពីដើមឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ" (Re-Translate)។`,
+                          badge: ocrReadyInTarget.length > 0 ? 'SRT READY' : 'SCRIPT READY',
+                          title: ocrReadyInTarget.length > 0
+                            ? 'គ្រប់ភាគដែលបានជ្រើសមាន Subtitle ចិន (.SRT) រួចរាល់ហើយ'
+                            : 'គ្រប់ភាគដែលបានជ្រើសមាន Script រួចរាល់ 100% ហើយ',
+                          message: ocrReadyInTarget.length > 0
+                            ? `ភាគដែលបានជ្រើស (${effectiveTargetEpisodes.length} ភាគ) មាន .SRT / Script រួចរាល់អស់ហើយ (${ocrReadyInTarget.length} ភាគកំពុងរង់ចាំបកប្រែជាខ្មែរតាម ChatGPT)។ ចុចប៊ូតុង "ChatGPT" លើភាគនីមួយៗ ឬចុច "ធ្វើឡើងវិញ" បើចង់ចាប់ .SRT ថ្មី។`
+                            : `ភាគដែលបានជ្រើស (${effectiveTargetEpisodes.length} ភាគ) មាន Script រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បកប្រែថ្មីពីដើមឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ" (Re-Translate)។`,
                           confirmLabel: 'យល់ព្រម',
                         });
                       }
@@ -381,43 +462,50 @@ export default function BatchStageFocusBar({
                     border: '1px solid rgba(56, 189, 248, 0.42)',
                     color: '#7DD3FC',
                   }}
-                  title={stageSummary.todo === 0 ? 'គ្រប់ភាគទាំងអស់មាន Script រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់ Translate ភាគដែលមិនទាន់មាន Script (1-by-1)'}
+                  title={stageSummary.todo === 0 ? 'គ្រប់ភាគទាំងអស់មាន .SRT / Script រួចរាល់ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់ Translate / ចាប់ .SRT លើភាគដែលមិនទាន់ធ្វើ (1-by-1)'}
                 >
                   <Play size={10} fill="currentColor" />
                   <span>Run 1-by-1</span>
                 </button>
+                {typeof onOpenBatchSrtMerge === 'function' && scriptedForMergeCount > 0 && (
+                  <button
+                    type="button"
+                    data-testid="top-btn-merge-all-srt"
+                    onClick={() => onOpenBatchSrtMerge()}
+                    style={{
+                      ...ACTION_BTN_STYLE,
+                      background: 'rgba(16, 185, 129, 0.16)',
+                      border: '1px solid rgba(52, 211, 153, 0.48)',
+                      color: '#6EE7B7',
+                    }}
+                    title="ផ្គុំ .SRT គ្រប់ភាគជា ១ (Copy/Download ១ ដង → Paste/Import File វិញ Auto-Split ចូលគ្រប់ភាគ)"
+                  >
+                    <Layers size={11} />
+                    <span>Merge All .SRT ({ocrReadyForMergeCount > 0 ? ocrReadyForMergeCount : scriptedForMergeCount})</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="top-btn-retranslate"
                   onClick={async () => {
-                    const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'translate'));
-                    const doneInTarget = effectiveTargetEpisodes.filter((ep) => checkEpisodeDoneForStage(ep, 'translate'));
-
-                    // Protect completed episodes if target contains both done and todo
-                    if (doneInTarget.length > 0 && todoInTarget.length > 0) {
-                      const confirmed = typeof openStudioDialog === 'function'
-                        ? await openStudioDialog({
-                            variant: 'warning',
-                            badge: 'RE-TRANSLATE',
-                            title: 'បកប្រែ Script ឡើងវិញ?',
-                            message: `មាន ${doneInTarget.length} ភាគបានធ្វើរួចរាល់ 100% ហើយ។ ប្រព័ន្ធនឹងបកប្រែឡើងវិញតែ ${todoInTarget.length} ភាគដែលមិនទាន់រួចរាល់/ខូចប៉ុណ្ណោះ ដើម្បីការពារកុំឱ្យបាត់ភាគដែលបានធ្វើរួច។`,
-                            confirmLabel: `បកប្រែឡើងវិញតែភាគខូច/មិនទាន់ធ្វើ (${todoInTarget.length} ភាគ)`,
-                            cancelLabel: 'បោះបង់',
-                          })
-                        : true;
-                      if (confirmed) {
-                        runSequentialStep('translate', todoInTarget, { ...setupOptions, force: true });
-                      }
-                      return;
-                    }
+                    const isOcrOnly = setupOptions?.pipelineMode === 'ocr_only';
+                    const todoInTarget = effectiveTargetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'todo');
+                    const ocrReadyInTarget = effectiveTargetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'ocr_ready');
+                    const doneInTarget = effectiveTargetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'done');
+                    const alreadyDoneParts = [];
+                    if (doneInTarget.length > 0) alreadyDoneParts.push(`${doneInTarget.length} ភាគធ្វើរួច`);
+                    if (ocrReadyInTarget.length > 0) alreadyDoneParts.push(`${ocrReadyInTarget.length} ភាគមាន SRT ចិន`);
+                    const hasMixedBreakdown = todoInTarget.length > 0 && alreadyDoneParts.length > 0;
 
                     const confirmed = typeof openStudioDialog === 'function'
                       ? await openStudioDialog({
                           variant: 'warning',
-                          badge: 'RE-TRANSLATE',
-                          title: 'បកប្រែ Script ឡើងវិញ?',
-                          message: `តើអ្នកពិតជាចង់បកប្រែ Script ឡើងវិញលើ ${effectiveTargetEpisodes.length} ភាគនេះមែនទេ? Script ចាស់ និងសំឡេងដែលបានបង្កើតនឹងត្រូវលុបចេញ ដើម្បីបកប្រែថ្មីពីដើម។`,
-                          confirmLabel: 'បកប្រែឡើងវិញ',
+                          badge: isOcrOnly ? 'RE-RUN .SRT' : 'RE-TRANSLATE',
+                          title: isOcrOnly ? 'ចាប់ Subtitle ចិន (.SRT) ឡើងវិញ?' : 'បកប្រែ Script ឡើងវិញ?',
+                          message: hasMixedBreakdown
+                            ? `នឹងធ្វើឡើងវិញលើទាំង ${effectiveTargetEpisodes.length} ភាគដែលបានជ្រើស (${alreadyDoneParts.join(' + ')} + ${todoInTarget.length} ភាគមិនទាន់ធ្វើ)។ Script ចាស់នៃភាគដែលបានជ្រើសនឹងត្រូវសរសេរជាន់ឡើងវិញ។ (បើចង់ធ្វើតែ ${todoInTarget.length} ភាគមិនទាន់ធ្វើ សូមចុច "Run 1-by-1" វិញ)`
+                            : `តើអ្នកពិតជាចង់${isOcrOnly ? 'ចាប់ Subtitle ចិន (.SRT)' : 'បកប្រែ Script'}ឡើងវិញលើ ${effectiveTargetEpisodes.length} ភាគដែលបានជ្រើសមែនទេ?`,
+                          confirmLabel: `ធ្វើឡើងវិញទាំង ${effectiveTargetEpisodes.length} ភាគ`,
                           cancelLabel: 'បោះបង់',
                         })
                       : true;

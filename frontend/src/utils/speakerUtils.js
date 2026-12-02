@@ -3,11 +3,25 @@
  * Multi-character Khmer AI Dubbing voice assignment
  */
 
+const HANZI_RE = /[\u3400-\u4dbf\u4e00-\u9fff]/;
+
+export function stripPinyinDiacritics(text = '') {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
 const FEMALE_MARKERS = [
   '女', '女主', '女性', '女人', '王妃', '皇后', '公主', '娘娘', '小姐', '夫人', '侍女', '丫鬟',
   '姐姐', '妹妹', '母亲', '妈妈', '阿姨', '女士', '姑姑', '祖母', '奶奶', '郡主',
   '贵妃', '嫔妃', '女官', '医女', '师妹', '师姐', '姨母', '表妹', '表姐', '岳母',
   '系统', '系统提示',
+  'xiaojie', 'xiao jie', 'daxiaojie', 'da xiao jie', 'furen', 'fu ren', 'taitai', 'tai tai',
+  'jiejie', 'jie jie', 'meimei', 'mei mei', 'mama', 'ayi', 'a yi', 'nainai', 'nai nai',
+  'waipo', 'wai po', 'popo', 'po po', 'gugu', 'gu gu', 'gongzhu', 'gong zhu',
+  'huanghou', 'huang hou', 'taihou', 'tai hou', 'wangfei', 'wang fei', 'guifei', 'gui fei',
+  'niangniang', 'niang niang', 'guniang', 'gu niang', 'yahuan', 'ya huan',
+  'shijie', 'shi jie', 'shimei', 'shi mei', 'nuzhu', 'nvzhu', 'nu zhu', 'nv zhu', 'nushi', 'nvshi',
   'នារី', 'នារីម្នាក់', 'ស្ត្រី', 'ស្ត្រីម្នាក់', 'ស្រី', 'តួស្រី', 'តួឯកស្រី', 'នាង', 'នាងតូច', 'ម្តាយ', 'ម្ដាយ', 'ម៉ែ', 'បងស្រី', 'ប្អូនស្រី', 'យាយ', 'អ្នកមីង', 'លោកមីង',
   'ម្ចាស់ក្សត្រី', 'អ្នកម្នាង', 'ភរិយា', 'កូនស្រី', 'អ្នកស្រី', 'កញ្ញា', 'ជំទាវ', 'មេម៉ាយ', 'កុមារី', 'មាតា', 'ធីតា', 'ម្ចាស់ស្រី', 'ម្ចាស់អូន',
   'ប្រព័ន្ធ', 'ប្រព័ន្ធ ai', 'ប្រព័ន្ធជំនួយ', 'ប្រព័ន្ធណែនាំ', 'ប្រព័ន្ធសំឡេង',
@@ -19,6 +33,13 @@ const MALE_MARKERS = [
   '哥哥', '弟弟', '父亲', '爸爸', '叔叔', '先生', '伯父', '祖父', '太监', '掌柜',
   '刺客', '兄', '弟', '将军', '大人', '世子', '国公', '侯爷', '丞相', '太傅',
   '少主', '师兄', '师弟', '表哥', '表弟', '岳父', '老太爷',
+  'xiansheng', 'xian sheng', 'zongcai', 'zong cai', 'laoban', 'lao ban', 'dongshizhang',
+  'shaoye', 'shao ye', 'gongzi', 'gong zi', 'wangye', 'wang ye', 'huangshang', 'huang shang',
+  'huangdi', 'huang di', 'taizi', 'tai zi', 'gege', 'ge ge', 'didi', 'di di', 'dage', 'da ge',
+  'baba', 'shushu', 'shu shu', 'yeye', 'ye ye', 'waigong', 'wai gong', 'bofu', 'bo fu',
+  'jiangjun', 'jiang jun', 'daren', 'da ren', 'shiwei', 'shi wei',
+  'shixiong', 'shi xiong', 'shidi', 'shi di', 'shifu', 'shi fu', 'shizun', 'shi zun',
+  'nanzhu', 'nan zhu', 'laoye', 'lao ye',
   'បុរស', 'បុរសម្នាក់', 'បុរសវ័យ', 'ប្រុស', 'តួប្រុស', 'តួឯកប្រុស', 'លោក', 'លោកប្រធាន', 'ឪពុក', 'ប៉ា', 'បងប្រុស', 'ប្អូនប្រុស', 'តា', 'ពូ', 'មា',
   'ស្ដេច', 'មេទ័ព', 'ចៅហ្វាយ', 'កូនប្រុស', 'អ្នកប្រុស', 'មន្ត្រី', 'ពេទ្យ', 'ប្តី', 'ប្ដី', 'ស្វាមី', 'កំលោះ', 'យុវជន', 'កុមារា', 'ព្រះអង្គ',
   'male', 'man', 'boy', 'father', 'brother', 'king', 'prince', 'lord', 'guard', 'mr', 'sir', 'master', 'hero', 'he', 'him', 'his', 'piseth'
@@ -56,13 +77,16 @@ export function detectSpeakerGender(speakerName = '', explicitGender = '', dialo
 
   const name = String(speakerName || '').trim().toLowerCase();
   if (name) {
+    const foldedName = stripPinyinDiacritics(name);
     for (const m of FEMALE_MARKERS) {
-      if (matchesMarker(name, m)) return 'FEMALE';
+      if (matchesMarker(name, m) || (foldedName !== name && matchesMarker(foldedName, m))) return 'FEMALE';
     }
+    if (/(?:^|\s)jiě$/u.test(name)) return 'FEMALE';
 
     for (const m of MALE_MARKERS) {
-      if (matchesMarker(name, m)) return 'MALE';
+      if (matchesMarker(name, m) || (foldedName !== name && matchesMarker(foldedName, m))) return 'MALE';
     }
+    if (/(?:^|\s)(?:zǒng|gē|shū)$/u.test(name)) return 'MALE';
   }
 
   // Check unambiguous 1st-person self-references only (NOT 2nd or 3rd person words like នាង or លោក)
@@ -97,12 +121,21 @@ export function detectSpeakerGender(speakerName = '', explicitGender = '', dialo
  */
 export function getSpeakerId(speakerName = '') {
   const clean = String(speakerName || 'Speaker').trim();
-  const safe = clean
+  if (clean === 'អ្នកសម្រាយរឿង' || clean === 'អ្នករៀបរាប់' || clean.toLowerCase() === 'narrator' || clean === '旁白') {
+    return 'spk_narrator';
+  }
+  const safe = stripPinyinDiacritics(clean)
     .replace(/[^\p{L}\p{M}\p{N}]+/gu, '_')
     .replace(/^_+|_+$/g, '')
     .toLowerCase();
 
   return safe ? `spk_${safe}` : 'spk_default';
+}
+
+function normalizeSpeakerLookupKey(name = '') {
+  return stripPinyinDiacritics(name)
+    .toLowerCase()
+    .replace(/[\s\u200b\u200c\u200d._-]+/g, '');
 }
 
 /**
@@ -128,9 +161,11 @@ export function buildSpeakerRegistry(segments = [], existingRegistry = {}) {
   (segments || []).forEach((seg, idx) => {
     const rawName = (seg.speaker || seg.speakerName || 'តួអង្គ').trim();
     const isGeneric = !rawName || rawName === 'តួអង្គ' || rawName === 'តួអង្គទីទៃ' || rawName === 'តួអង្គផ្សេងៗ' || rawName.toLowerCase() === 'speaker' || rawName.toLowerCase() === 'unknown';
-    const spkId = seg.speakerId || (isGeneric ? `spk_generic_${idx + 1}` : getSpeakerId(rawName));
+    const canonicalNameId = !isGeneric ? getSpeakerId(rawName) : null;
+    const spkId = seg.speakerId || (isGeneric ? `spk_generic_${idx + 1}` : canonicalNameId);
     const knownSpkGender = (seg.speakerGender === 'FEMALE' || seg.speakerGender === 'MALE') ? seg.speakerGender : '';
-    const isManual = seg.voiceAssignmentSource === 'manual' || Boolean(seg.userOverridden) || Boolean(seg.voiceOverride) || Boolean(registry[spkId]?.userOverridden);
+    const existingForSpk = registry[spkId] || (canonicalNameId && registry[canonicalNameId]) || (!isGeneric ? registry[rawName] : null) || null;
+    const isManual = seg.voiceAssignmentSource === 'manual' || Boolean(seg.userOverridden) || Boolean(seg.voiceOverride) || Boolean(existingForSpk?.userOverridden);
     const hasStep1Verified = Boolean(
       seg.speakerStatus === 'verified' ||
       seg.voiceAssignmentSource === 'multimodal_verified' ||
@@ -146,20 +181,26 @@ export function buildSpeakerRegistry(segments = [], existingRegistry = {}) {
 
     if (!registry[spkId]) {
       const voiceId = isManual
-        ? (seg.voiceOverride || seg.khmerVoiceId || seg.voiceId || getDefaultVoiceForGender(gender))
-        : (gender !== 'UNKNOWN' ? getDefaultVoiceForGender(gender) : (seg.khmerVoiceId || seg.voiceId || getDefaultVoiceForGender(gender)));
+        ? (seg.voiceOverride || seg.khmerVoiceId || seg.voiceId || existingForSpk?.khmerVoiceId || existingForSpk?.voiceId || getDefaultVoiceForGender(gender))
+        : (gender !== 'UNKNOWN' ? getDefaultVoiceForGender(gender) : (seg.khmerVoiceId || seg.voiceId || existingForSpk?.khmerVoiceId || existingForSpk?.voiceId || getDefaultVoiceForGender(gender)));
+      const mergedAliases = Array.from(new Set([
+        ...(Array.isArray(existingForSpk?.aliases) ? existingForSpk.aliases : []),
+        ...(Array.isArray(seg.aliases) ? seg.aliases : []),
+        ...(!isGeneric ? [rawName] : []),
+      ].filter(Boolean)));
       registry[spkId] = {
+        ...(existingForSpk || {}),
         id: spkId,
         speakerId: spkId,
-        characterId: seg.characterId || (!isGeneric ? `char_${spkId.replace(/^spk_/, '')}` : `char_${spkId}`),
+        characterId: seg.characterId || existingForSpk?.characterId || (!isGeneric ? `char_${(canonicalNameId || spkId).replace(/^spk_/, '')}` : `char_${spkId}`),
         speakerName: rawName,
         name: rawName,
-        aliases: Array.isArray(seg.aliases) ? seg.aliases : (!isGeneric ? [rawName] : []),
+        aliases: mergedAliases,
         gender,
         voiceGender,
         speakerGender: gender,
-        characterGender: seg.characterGender || gender,
-        voiceActorTimbre: seg.voiceActorTimbre || gender,
+        characterGender: seg.characterGender || existingForSpk?.characterGender || gender,
+        voiceActorTimbre: seg.voiceActorTimbre || existingForSpk?.voiceActorTimbre || gender,
         genderConfidence: typeof seg.genderConfidence === 'number' ? seg.genderConfidence : (voiceGender === 'unknown' ? 0.5 : 0.85),
         recognitionConfidence: typeof seg.recognitionConfidence === 'number' ? seg.recognitionConfidence : (typeof seg.speakerConfidence === 'number' ? seg.speakerConfidence : 0.85),
         recognitionEvidence: seg.recognitionEvidence || seg.speakerEvidence || null,
@@ -167,9 +208,9 @@ export function buildSpeakerRegistry(segments = [], existingRegistry = {}) {
         khmerVoiceId: voiceId,
         voiceAssignmentSource: isManual ? 'manual' : 'automatic',
         userOverridden: isManual,
-        manualCharacterOverridden: Boolean(seg.manualCharacterOverridden),
+        manualCharacterOverridden: Boolean(seg.manualCharacterOverridden || existingForSpk?.manualCharacterOverridden),
         reviewNeeded: Boolean(isGeneric || seg.speakerReviewNeeded || gender === 'UNKNOWN'),
-        speed: seg.speed || 'normal',
+        speed: seg.speed || existingForSpk?.speed || 'normal',
         segmentCount: 1,
         count: 1,
       };
@@ -179,7 +220,27 @@ export function buildSpeakerRegistry(segments = [], existingRegistry = {}) {
       registry[spkId].count = nextCount;
       registry[spkId].speakerId = registry[spkId].speakerId || spkId;
       registry[spkId].id = registry[spkId].id || spkId;
-      registry[spkId].speakerName = registry[spkId].speakerName || rawName;
+      const prevRegName = String(registry[spkId].speakerName || registry[spkId].name || '').trim();
+      const shouldUpgradeRegName = !isGeneric && (
+        !prevRegName ||
+        prevRegName === 'តួអង្គ' ||
+        prevRegName.toLowerCase() === 'speaker' ||
+        prevRegName.toLowerCase() === 'unknown' ||
+        (HANZI_RE.test(prevRegName) && !HANZI_RE.test(rawName)) ||
+        Boolean(seg.manualCharacterOverridden)
+      );
+      if (shouldUpgradeRegName) {
+        registry[spkId].speakerName = rawName;
+        registry[spkId].name = rawName;
+        registry[spkId].aliases = Array.from(new Set([
+          ...(Array.isArray(registry[spkId].aliases) ? registry[spkId].aliases : []),
+          ...(prevRegName ? [prevRegName] : []),
+          rawName,
+        ].filter(Boolean)));
+      } else {
+        registry[spkId].speakerName = registry[spkId].speakerName || rawName;
+        registry[spkId].name = registry[spkId].name || rawName;
+      }
 
       if (isManual) {
         registry[spkId].userOverridden = true;
@@ -213,17 +274,24 @@ export function applySpeakerVoiceToSegments(segments = [], speakerRegistry = {})
   return segments.map((seg, idx) => {
     const rawName = (seg.speaker || seg.speakerName || 'តួអង្គ').trim();
     const isGeneric = !rawName || rawName === 'តួអង្គ' || rawName.toLowerCase() === 'speaker';
-    const spkId = seg.speakerId || getSpeakerId(rawName);
+    const canonicalNameId = !isGeneric ? getSpeakerId(rawName) : null;
+    const spkId = seg.speakerId || canonicalNameId || getSpeakerId(rawName);
+    const normalizedRawLookup = !isGeneric ? normalizeSpeakerLookupKey(rawName) : '';
 
-    // Look up registry entry flexibly (by spkId, by rawName, or by matching speakerName in entry)
+    // Look up registry entry flexibly (by spkId, canonical ASCII slug, characterId, rawName, or folded aliases)
     const reg = (speakerRegistry && (
       speakerRegistry[spkId] ||
+      (canonicalNameId ? speakerRegistry[canonicalNameId] : null) ||
       (!isGeneric ? speakerRegistry[rawName] : null) ||
-      Object.values(speakerRegistry).find((r) => r && (
-        (r.speakerId && (r.speakerId === spkId || r.speakerId === seg.speakerId)) ||
-        (r.id && (r.id === spkId || r.id === seg.speakerId)) ||
-        (!isGeneric && ((r.speakerName && r.speakerName === rawName) || (r.name && r.name === rawName)))
-      ))
+      Object.values(speakerRegistry).find((r) => {
+        if (!r || typeof r !== 'object') return false;
+        if (r.speakerId && (r.speakerId === spkId || r.speakerId === seg.speakerId || (canonicalNameId && r.speakerId === canonicalNameId))) return true;
+        if (r.id && (r.id === spkId || r.id === seg.speakerId || (canonicalNameId && r.id === canonicalNameId))) return true;
+        if (seg.characterId && r.characterId && r.characterId === seg.characterId) return true;
+        if (isGeneric) return false;
+        const rCandidates = [r.speakerName, r.name, r.khmerName, r.chineseName, ...(Array.isArray(r.aliases) ? r.aliases : [])].filter(Boolean);
+        return rCandidates.some((c) => c === rawName || (normalizedRawLookup && normalizeSpeakerLookupKey(c) === normalizedRawLookup));
+      })
     )) || null;
 
     const regIsManual = Boolean(reg?.userOverridden) || reg?.voiceAssignmentSource === 'manual';

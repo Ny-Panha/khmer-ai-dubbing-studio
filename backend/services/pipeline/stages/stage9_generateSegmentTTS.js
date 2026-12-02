@@ -8,6 +8,7 @@ const {
   isPlaceholderOrEmptyTtsText,
   speedToEdgeRate,
   computeSegmentAudioSignature,
+  atomicCommitFile,
 } = require('../../ttsService');
 const { getMediaDuration } = require('../../ffmpegService');
 const {
@@ -18,7 +19,7 @@ const {
 const { detectSpeakerGender } = require('../../../models/speakerRegistry');
 const { shouldSkipNonSpeechTts, containsChineseHanzi, KHMER_SEMANTIC_FIDELITY_RULES, isSuspiciouslyShortKhmerTranslation } = require('../../../utils/translationQuality');
 const { isIntroductionCategory, NARRATOR_SPEAKER_LABEL, NARRATOR_SPEAKER_ID } = require('../../../utils/textEventClassifier');
-const { DUBBING_CASCADE_MODELS } = require('../../geminiModelCatalog');
+const { TRANSLATION_CASCADE_MODELS, isFlashLiteModel } = require('../../geminiModelCatalog');
 const {
   isPlaceholderTranslationText,
   cleanKhmerSpokenText,
@@ -154,14 +155,16 @@ Return JSON ONLY matching this schema:
 }`;
 
   const modelsToTry = Array.from(
-    new Set([modelName, ...(DUBBING_CASCADE_MODELS || [])].filter(Boolean))
-  ).slice(0, 5);
+    new Set([modelName, ...(TRANSLATION_CASCADE_MODELS || [])].filter((m) => m && !isFlashLiteModel(m)))
+  ).slice(0, 2);
 
+  const perModelTimeoutMs = Math.max(3000, Number(ttsOptions?.autoShortenTimeoutMs) || 20000);
   let parsedItems = [];
   for (const candidateModel of modelsToTry) {
     if (signal?.aborted) break;
+    let timeoutTimer = null;
     try {
-      const resp = await aiClient.models.generateContent({
+      const genPromise = aiClient.models.generateContent({
         model: candidateModel,
         contents: [shortenPrompt],
         config: {
@@ -169,11 +172,17 @@ Return JSON ONLY matching this schema:
           responseMimeType: 'application/json',
         },
       });
+      const timeoutPromise = new Promise((_, reject) => {
+        timeoutTimer = setTimeout(() => reject(new Error(`Auto-shorten timeout after ${perModelTimeoutMs}ms`)), perModelTimeoutMs);
+      });
+      const resp = await Promise.race([genPromise, timeoutPromise]);
       const parsed = parseJsonResponseText(resp);
       parsedItems = extractSegmentsFromParsedResponse(parsed);
       if (parsedItems.length > 0) break;
     } catch (err) {
       console.warn(`[Stage 9 Auto-Shorten] Model '${candidateModel}' failed: ${err?.message || err}`);
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
     }
   }
 
@@ -226,10 +235,12 @@ Return JSON ONLY matching this schema:
         voiceId,
         targetDurationSec: c.slotSec,
         autoStretch: true,
-        maxSpeed: 1.50,
+        maxSpeed: 1.18,
         forceRegen: true,
         userCustomSpeed: false,
         preservePriorAudioOnDisk: true,
+        batch: true,
+        signal,
       });
 
       const newDur = Number(reTts?.finalAudioDuration || reTts?.audioDurationSec || reTts?.audioDuration || 0);
@@ -271,6 +282,63 @@ Return JSON ONLY matching this schema:
     shortenedCount,
     shortenedIds,
   };
+}
+
+const MIN_VALID_AUDIO_BYTES = 500;
+const MIN_VALID_AUDIO_DURATION_SEC = 0.10;
+
+/**
+ * Safely delete a corrupt/truncated cached MP3 and its provenance sidecar JSON
+ * before falling through to fresh TTS synthesis.
+ */
+function evictCorruptAudioFile(filePath, reason = '') {
+  if (!filePath || typeof filePath !== 'string') return false;
+  let removed = false;
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+      removed = true;
+    }
+  } catch (_) {}
+  const sidecarPath = filePath.replace(/\.[^.]+$/, '.json');
+  if (sidecarPath !== filePath) {
+    try {
+      if (fs.existsSync(sidecarPath)) {
+        fs.unlinkSync(sidecarPath);
+      }
+    } catch (_) {}
+  }
+  if (removed) {
+    console.warn(`[Stage 9 TTS] 🧹 Deleted corrupt cached audio (${reason || 'invalid'}): ${path.basename(filePath)}`);
+  }
+  return removed;
+}
+
+/**
+ * Strictly validate an audio file on disk (size >= 500 bytes + decodable ffprobe duration >= 0.10s).
+ */
+async function validateCachedAudioFile(filePath, probeDurationFn = getMediaDuration) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { valid: false, reason: 'file_missing', durationSec: 0, size: 0 };
+  }
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch (_) {
+    return { valid: false, reason: 'stat_failed', durationSec: 0, size: 0 };
+  }
+  if (!stat || stat.size < MIN_VALID_AUDIO_BYTES) {
+    return { valid: false, reason: `size_too_small:${stat?.size || 0}`, durationSec: 0, size: stat?.size || 0 };
+  }
+  try {
+    const dur = await probeDurationFn(filePath);
+    if (!Number.isFinite(dur) || dur < MIN_VALID_AUDIO_DURATION_SEC) {
+      return { valid: false, reason: `invalid_duration:${dur || 0}`, durationSec: 0, size: stat.size };
+    }
+    return { valid: true, reason: null, durationSec: dur, size: stat.size };
+  } catch (err) {
+    return { valid: false, reason: `ffprobe_failed:${err?.message || err}`, durationSec: 0, size: stat.size };
+  }
 }
 
 function getTtsAudioCacheKey(text, voiceId, durationSec) {
@@ -315,6 +383,9 @@ async function generateSegmentTTS({
   aiClient = null,
   modelName = null,
   autoShortenOverflow = true,
+  generateSingleFn = null,
+  durationValidatorFn = null,
+  cacheDirOverride = null,
 }) {
   if (signal?.aborted) {
     const abortErr = new Error('TTS generation interrupted by signal');
@@ -330,10 +401,13 @@ async function generateSegmentTTS({
     fs.mkdirSync(audioDir, { recursive: true });
   }
 
-  const cacheDir = path.join(__dirname, '../../../uploads/cache');
+  const cacheDir = cacheDirOverride || path.join(__dirname, '../../../uploads/cache');
   if (!fs.existsSync(cacheDir)) {
     fs.mkdirSync(cacheDir, { recursive: true });
   }
+
+  const synthFn = typeof generateSingleFn === 'function' ? generateSingleFn : generateSingleSegmentSpeech;
+  const probeDurationFn = typeof durationValidatorFn === 'function' ? durationValidatorFn : getMediaDuration;
 
   // Load existing durable ledger if jobId provided
   const { segments: ledger } = jobId
@@ -554,50 +628,54 @@ async function generateSegmentTTS({
           } catch (_) {}
         }
       }
-      const canReuseExisting = !forceRegen && !seg.audioOutdated && customSpeedMatchesExisting && sigMatches && existingAudioPath && fs.existsSync(existingAudioPath) && fs.statSync(existingAudioPath).size > 500;
+      const canAttemptReuseExisting = !forceRegen && !seg.audioOutdated && customSpeedMatchesExisting && sigMatches && existingAudioPath && fs.existsSync(existingAudioPath);
 
-      if (canReuseExisting) {
-        reusedCount++;
-        seg.audioPath = existingAudioPath;
-        seg.audioFile = path.basename(existingAudioPath);
-        seg.audioUrl = toPublicAudioUrl(existingAudioPath);
-        seg.audioSignature = audioSignature;
-        try {
-          const realDur = await getMediaDuration(existingAudioPath);
-          if (typeof realDur === 'number' && realDur > 0) {
-            seg.audioDurationSec = realDur;
-            seg.finalAudioDuration = realDur;
-            seg.rawAudioDur = realDur;
-            seg.originalAudioDuration = realDur;
-            const startSec = typeof seg.audioStartSec === 'number' ? seg.audioStartSec : (seg.startSec || 0);
-            seg.audioEndSec = parseFloat((startSec + realDur).toFixed(2));
+      if (canAttemptReuseExisting) {
+        const existingCheck = await validateCachedAudioFile(existingAudioPath, probeDurationFn);
+        if (existingCheck.valid) {
+          reusedCount++;
+          seg.audioPath = existingAudioPath;
+          seg.audioFile = path.basename(existingAudioPath);
+          seg.audioUrl = toPublicAudioUrl(existingAudioPath);
+          seg.audioSignature = audioSignature;
+          seg.audioDurationSec = existingCheck.durationSec;
+          seg.finalAudioDuration = existingCheck.durationSec;
+          seg.rawAudioDur = existingCheck.durationSec;
+          seg.originalAudioDuration = existingCheck.durationSec;
+          const startSec = typeof seg.audioStartSec === 'number' ? seg.audioStartSec : (seg.startSec || 0);
+          seg.audioEndSec = parseFloat((startSec + existingCheck.durationSec).toFixed(2));
+          seg.ttsStatus = 'ready';
+          seg.audioOutdated = false;
+          results[idx] = seg;
+
+          if (jobId) {
+            recordSegmentCompletion({
+              jobId,
+              seriesId,
+              episodeId,
+              segmentId: segKey,
+              segmentIndex: idx,
+              text: khmerText,
+              voiceId: chosenVoiceId,
+              targetDurationSec: effectiveTargetDuration,
+              audioPath: existingAudioPath,
+              fileSize: existingCheck.size,
+              durationSec: existingCheck.durationSec,
+              baseUploadsDir,
+            });
           }
-        } catch (_) {}
-        seg.ttsStatus = 'ready';
-        seg.audioOutdated = false;
-        results[idx] = seg;
 
-        if (jobId) {
-          recordSegmentCompletion({
-            jobId,
-            seriesId,
-            episodeId,
-            segmentId: segKey,
-            segmentIndex: idx,
-            text: khmerText,
-            voiceId: chosenVoiceId,
-            targetDurationSec: effectiveTargetDuration,
-            audioPath: existingAudioPath,
-            fileSize: fs.statSync(existingAudioPath).size,
-            durationSec: seg.duration,
-            baseUploadsDir,
-          });
+          if (typeof onSegmentCompleted === 'function') {
+            onSegmentCompleted(seg, idx, reusedCount + generatedCount);
+          }
+          continue;
         }
-
-        if (typeof onSegmentCompleted === 'function') {
-          onSegmentCompleted(seg, idx, reusedCount + generatedCount);
-        }
-        continue;
+        // Existing episode MP3 failed size/ffprobe integrity -> delete corrupt file & sidecar before re-synthesizing
+        evictCorruptAudioFile(existingAudioPath, `existing:${existingCheck.reason}`);
+        seg.audioPath = null;
+        seg.audioFile = null;
+        seg.audioFileName = null;
+        seg.audioUrl = null;
       }
 
       // 3. Check persistent disk TTS cache (Smart TTS Cache v2: keyed by audioSignature)
@@ -605,83 +683,101 @@ async function generateSegmentTTS({
       const cachedAudioPath = path.join(cacheDir, `tts_${cacheKey}.mp3`);
       const cachedMetaPath = path.join(cacheDir, `tts_${cacheKey}.json`);
 
-      if (!forceRegen && !hasCustomSegSpeed && fs.existsSync(cachedAudioPath) && fs.statSync(cachedAudioPath).size > 500) {
-        try {
-          let cachedDuration = seg.duration;
-          let cacheVoiceValid = true;
-          if (fs.existsSync(cachedMetaPath)) {
-            const meta = JSON.parse(fs.readFileSync(cachedMetaPath, 'utf8'));
-            if (meta?.audioDurationSec) cachedDuration = meta.audioDurationSec;
-            const recordedVoice = meta?.actualVoiceId || meta?.voiceId;
-            if (recordedVoice && recordedVoice !== chosenVoiceId) {
-              cacheVoiceValid = false;
+      if (!forceRegen && !hasCustomSegSpeed && fs.existsSync(cachedAudioPath)) {
+        const diskCacheCheck = await validateCachedAudioFile(cachedAudioPath, probeDurationFn);
+        if (!diskCacheCheck.valid) {
+          // Delete corrupt shared cache entry so future runs never copy broken audio
+          evictCorruptAudioFile(cachedAudioPath, `disk_cache:${diskCacheCheck.reason}`);
+        } else {
+          try {
+            let cachedDuration = diskCacheCheck.durationSec;
+            let cacheVoiceValid = true;
+            if (fs.existsSync(cachedMetaPath)) {
+              const meta = JSON.parse(fs.readFileSync(cachedMetaPath, 'utf8'));
+              const recordedVoice = meta?.actualVoiceId || meta?.voiceId;
+              if (recordedVoice && recordedVoice !== chosenVoiceId) {
+                cacheVoiceValid = false;
+              }
             }
-          }
-          if (cacheVoiceValid) {
-            const destFile = `seg_${seg.id || idx + 1}_${cacheKey.substring(0, 8)}.mp3`;
-            const destPath = path.join(audioDir, destFile);
-            fs.copyFileSync(cachedAudioPath, destPath);
+            if (cacheVoiceValid) {
+              const destFile = `seg_${seg.id || idx + 1}_${cacheKey.substring(0, 8)}.mp3`;
+              const destPath = path.join(audioDir, destFile);
+              fs.copyFileSync(cachedAudioPath, destPath);
 
-            reusedCount++;
-            seg.audioFile = destFile;
-            seg.audioPath = destPath;
-            seg.audioUrl = toPublicAudioUrl(destPath);
-            seg.audioDurationSec = cachedDuration;
-            seg.audioSignature = audioSignature;
-            seg.actualVoiceId = chosenVoiceId;
-            seg.ttsStatus = 'ready';
-            seg.audioOutdated = false;
-            results[idx] = seg;
+              reusedCount++;
+              seg.audioFile = destFile;
+              seg.audioPath = destPath;
+              seg.audioUrl = toPublicAudioUrl(destPath);
+              seg.audioDurationSec = cachedDuration;
+              seg.finalAudioDuration = cachedDuration;
+              seg.audioSignature = audioSignature;
+              seg.actualVoiceId = chosenVoiceId;
+              seg.ttsStatus = 'ready';
+              seg.audioOutdated = false;
+              results[idx] = seg;
 
-            if (jobId) {
-              recordSegmentCompletion({
-                jobId,
-                seriesId,
-                episodeId,
-                segmentId: segKey,
-                segmentIndex: idx,
-                text: khmerText,
-                voiceId: chosenVoiceId,
-                targetDurationSec: effectiveTargetDuration,
-                audioPath: destPath,
-                fileSize: fs.statSync(destPath).size,
-                durationSec: cachedDuration,
-                baseUploadsDir,
-              });
+              if (jobId) {
+                recordSegmentCompletion({
+                  jobId,
+                  seriesId,
+                  episodeId,
+                  segmentId: segKey,
+                  segmentIndex: idx,
+                  text: khmerText,
+                  voiceId: chosenVoiceId,
+                  targetDurationSec: effectiveTargetDuration,
+                  audioPath: destPath,
+                  fileSize: diskCacheCheck.size,
+                  durationSec: cachedDuration,
+                  baseUploadsDir,
+                });
+              }
+
+              if (typeof onSegmentCompleted === 'function') {
+                onSegmentCompleted(seg, idx, reusedCount + generatedCount);
+              }
+              continue;
             }
-
-            if (typeof onSegmentCompleted === 'function') {
-              onSegmentCompleted(seg, idx, reusedCount + generatedCount);
-            }
-            continue;
-          }
-        } catch (_) {}
+          } catch (_) {}
+        }
       }
 
-      // 4. Synthesize new audio via Edge TTS
+      // 4. Synthesize new audio via Edge TTS (batch mode preserves interactive fast-lane & enables yield-retries)
       try {
-        const result = await generateSingleSegmentSpeech(
+        const result = await synthFn(
           seg,
           audioDir,
           {
             voiceId: chosenVoiceId,
             targetDurationSec: effectiveTargetDuration,
-            maxSpeed: 1.35,
+            maxSpeed: 1.18,
             speed: seg.speed,
             rate: segSpeedInfo.valid ? segSpeedInfo.rate : undefined,
             userCustomSpeed: hasCustomSegSpeed,
+            batch: true,
+            signal,
           }
         );
+
+        const synthCheck = await validateCachedAudioFile(result?.audioPath, probeDurationFn);
+        if (!synthCheck.valid) {
+          evictCorruptAudioFile(result?.audioPath, `post_synth:${synthCheck.reason}`);
+          throw new Error(`Synthesized audio failed integrity check (${synthCheck.reason})`);
+        }
+
+        const verifiedDurSec = Number.isFinite(result.audioDurationSec) && result.audioDurationSec >= MIN_VALID_AUDIO_DURATION_SEC
+          ? result.audioDurationSec
+          : synthCheck.durationSec;
 
         generatedCount++;
         seg.audioFile = result.audioFile;
         seg.audioPath = result.audioPath;
         seg.audioUrl = result.audioUrl;
-        seg.audioDurationSec = result.audioDurationSec;
-        seg.audioDuration = result.audioDuration;
-        seg.finalAudioDuration = result.finalAudioDuration;
-        seg.originalAudioDuration = result.originalAudioDuration;
-        seg.rawAudioDur = result.rawAudioDur;
+        seg.audioDurationSec = verifiedDurSec;
+        seg.audioDuration = result.audioDuration ?? verifiedDurSec;
+        seg.finalAudioDuration = result.finalAudioDuration ?? verifiedDurSec;
+        seg.originalAudioDuration = result.originalAudioDuration ?? verifiedDurSec;
+        seg.rawAudioDur = result.rawAudioDur ?? verifiedDurSec;
         seg.audioEndSec = result.audioEndSec;
         seg.appliedSpeed = result.appliedSpeed;
         seg.userCustomSpeed = result.userCustomSpeed;
@@ -709,7 +805,7 @@ async function generateSegmentTTS({
               voiceId: chosenVoiceId,
               actualVoiceId: seg.actualVoiceId,
               audioSignature,
-              audioDurationSec: result.audioDurationSec,
+              audioDurationSec: verifiedDurSec,
               timestamp: Date.now(),
             }, null, 2), 'utf8');
           } catch (_) {}
@@ -727,22 +823,28 @@ async function generateSegmentTTS({
             voiceId: chosenVoiceId,
             targetDurationSec: effectiveTargetDuration,
             audioPath: result.audioPath,
-            fileSize: fs.statSync(result.audioPath).size,
-            durationSec: result.audioDurationSec,
+            fileSize: synthCheck.size,
+            durationSec: verifiedDurSec,
             baseUploadsDir,
           });
         }
 
-        // Persist to disk cache only for default-speed audio so custom-speed variants never poison +0% cache
+        // Persist to disk cache atomically only after integrity validation (default-speed audio only)
         if (!hasCustomSegSpeed && result.audioPath && fs.existsSync(result.audioPath)) {
           try {
-            fs.copyFileSync(result.audioPath, cachedAudioPath);
-            fs.writeFileSync(cachedMetaPath, JSON.stringify({
-              audioDurationSec: result.audioDurationSec,
+            const suffix = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+            const tmpCacheAudio = `${cachedAudioPath}.tmp_${suffix}`;
+            const tmpCacheMeta = `${cachedMetaPath}.tmp_${suffix}`;
+            fs.copyFileSync(result.audioPath, tmpCacheAudio);
+            atomicCommitFile(tmpCacheAudio, cachedAudioPath);
+            fs.writeFileSync(tmpCacheMeta, JSON.stringify({
+              audioDurationSec: verifiedDurSec,
               voiceId: chosenVoiceId,
+              actualVoiceId: seg.actualVoiceId,
               text: khmerText,
               timestamp: Date.now(),
             }, null, 2), 'utf8');
+            atomicCommitFile(tmpCacheMeta, cachedMetaPath);
           } catch (_) {}
         }
 
@@ -821,4 +923,6 @@ module.exports = {
   generateSegmentTTS,
   findOverflowShortenCandidates,
   autoShortenOverflowingSegments,
+  evictCorruptAudioFile,
+  validateCachedAudioFile,
 };

@@ -82,6 +82,34 @@ export function getEpisodeBrokenSummary(ep) {
   };
 }
 
+export function isEpisodeOcrOnlyPending(ep) {
+  if (!ep) return false;
+  const segments = getStoredEpisodeSegments(ep);
+  if (segments.length === 0) return false;
+  const markedOcrOnly = Boolean(
+    ep.generationMode === 'ocr_only' ||
+    ep.scriptData?.ocrOnly === true ||
+    ep.scriptData?.generationMode === 'ocr_only' ||
+    ep.scriptData?.source === 'ocr_only_srt' ||
+    ep.status === 'ocr_ready'
+  );
+  if (!markedOcrOnly) return false;
+  return (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0;
+}
+
+/**
+ * Classifies an episode for Stage 1 (1. Script ខ្មែរ / Subtitle ចិន .SRT) into 3 mutually exclusive buckets:
+ * - 'done': Has script segments and 0 broken text segments (100% valid Khmer script)
+ * - 'ocr_ready': Extracted Chinese .SRT via OCR-only mode, awaiting ChatGPT Khmer translation
+ * - 'todo': No script/.SRT yet, OR has genuinely broken Khmer translation needing repair
+ */
+export function getEpisodeTranslateBucket(ep) {
+  if (!ep || !checkEpisodeHasScript(ep)) return 'todo';
+  if (isEpisodeOcrOnlyPending(ep)) return 'ocr_ready';
+  if ((getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0) return 'todo';
+  return 'done';
+}
+
 export function getEpisodesBrokenSummary(episodes = []) {
   return scanSeriesBrokenSegments(episodes);
 }
@@ -93,8 +121,12 @@ export function checkEpisodeHasAudioReady(ep, completedTtsEpIds = null, ttsLiveS
   if (hasExplicitSegmentsArray && segments.length === 0) return false;
 
   // Segment-level truth: episode-level flags (hasAudio/Master) NEVER override broken segments
+  const epAudioClean = Boolean(ep.audioGenerated && !ep.audioOutdated && (ep.hasAudio || ep.fullAudioUrl));
   if (segments.length > 0) {
-    if (segments.some(s => shouldSkipNonSpeechTts(s) && (s.ttsStatus !== 'skipped_non_speech' || s.audioPath || s.audioUrl || s.audioFile))) return false;
+    if (segments.some(s => shouldSkipNonSpeechTts(s) && (
+      Boolean(s.audioPath || s.audioUrl || s.audioFile) ||
+      (s.ttsStatus !== 'skipped_non_speech' && !epAudioClean)
+    ))) return false;
     const brokenScan = scanEpisodeBrokenSegments(ep);
     if (brokenScan.totalBrokenCount > 0) return false;
   }

@@ -2,7 +2,12 @@ import React from 'react';
 import { createPortal } from 'react-dom';
 import { Loader2, CheckCircle2, FileText, Mic, VolumeX, Play, Square, RotateCcw, Wrench, Zap, Sparkles, Check, X } from 'lucide-react';
 import { useDubbingFeature } from './useDubbingFeature';
-import { getEpisodeBrokenSummary } from '../../components/dashboard/geminiRouteHelpers';
+import {
+  checkEpisodeHasScript,
+  getEpisodeBrokenSummary,
+  getEpisodeTranslateBucket,
+  isEpisodeOcrOnlyPending,
+} from '../../components/dashboard/geminiRouteHelpers';
 
 const STEP_BTN_BASE = {
   minHeight: 28,
@@ -94,6 +99,7 @@ export default function DubbingStepCardsBar({
   const brokenTextCount = React.useMemo(() => {
     let count = 0;
     for (const ep of targetEpisodes) {
+      if (isEpisodeOcrOnlyPending(ep)) continue;
       const scan = getEpisodeBrokenSummary ? getEpisodeBrokenSummary(ep) : null;
       count += (scan?.textBrokenCount || 0);
     }
@@ -127,6 +133,13 @@ export default function DubbingStepCardsBar({
   const isTtsActiveView = activeStageView === 'tts';
   const isAutofitActiveView = activeStageView === 'autofit';
   const isDemucsActiveView = activeStageView === 'demucs';
+  const hasOcrReadyEpisodes = (stats.ocrReadyCount ?? 0) > 0;
+  const displayStep1Count = hasOcrReadyEpisodes
+    ? (stats.stage1DoneCount ?? stats.scriptedCount ?? 0)
+    : (stats.scriptedCount ?? 0);
+  const displayStep1Percent = hasOcrReadyEpisodes
+    ? (stats.stage1Percent ?? stats.translatePercent ?? 0)
+    : (stats.translatePercent ?? 0);
   const canSelectStage = typeof onSelectStageView === 'function';
   const handleCardStageSelect = (stageKey) => {
     if (canSelectStage) onSelectStageView(stageKey);
@@ -169,15 +182,37 @@ export default function DubbingStepCardsBar({
               <Loader2 size={14} className="animate-spin" color="#38BDF8" />
             ) : stats.translatePercent === 100 ? (
               <CheckCircle2 size={14} color="#34D399" />
+            ) : displayStep1Percent === 100 ? (
+              <FileText size={14} color="#34D399" />
             ) : (
               <FileText size={14} color="#38BDF8" />
             )}
             <span style={{ fontSize: 'var(--text-sm)', fontWeight: 700, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
               1. Script ខ្មែរ:
             </span>
-            <span style={{ fontSize: 'var(--text-2xs)', fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-              {stats.scriptedCount}/{stats.total}
+            <span
+              style={{ fontSize: 'var(--text-2xs)', fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}
+              title={hasOcrReadyEpisodes ? `សរុប ${displayStep1Count}/${stats.total} ភាគ (Script ខ្មែរ ${stats.scriptedCount ?? 0} • SRT ចិន ${stats.ocrReadyCount ?? 0} • មិនទាន់ធ្វើ ${Math.max(0, (stats.total ?? 0) - displayStep1Count)})` : undefined}
+            >
+              {displayStep1Count}/{stats.total}
             </span>
+            {hasOcrReadyEpisodes && (
+              <span
+                data-testid="step1-ocr-ready-badge"
+                style={{
+                  fontSize: '9.5px',
+                  fontWeight: 700,
+                  padding: '1px 5px',
+                  borderRadius: 4,
+                  background: 'rgba(16, 185, 129, 0.16)',
+                  color: '#6EE7B7',
+                  whiteSpace: 'nowrap',
+                }}
+                title={`ក្នុងចំណោម ${displayStep1Count} ភាគ៖ មាន Subtitle ចិន (.SRT) ${stats.ocrReadyCount} ភាគ (រង់ចាំ ChatGPT) និង Script ខ្មែរ ${stats.scriptedCount ?? 0} ភាគ`}
+              >
+                SRT {stats.ocrReadyCount}
+              </span>
+            )}
             {navOnly && brokenTextCount > 0 && (
               <span style={{
                 fontSize: '9.5px',
@@ -215,12 +250,12 @@ export default function DubbingStepCardsBar({
               fontWeight: 700,
               padding: '2px 7px',
               borderRadius: 'var(--radius-xs)',
-              background: tState.status === 'failed' ? 'rgba(239, 68, 68, 0.18)' : stats.translatePercent === 100 ? 'rgba(16, 185, 129, 0.16)' : 'rgba(56, 189, 248, 0.14)',
-              color: tState.status === 'failed' ? '#FCA5A5' : stats.translatePercent === 100 ? '#6EE7B7' : '#7DD3FC',
+              background: tState.status === 'failed' ? 'rgba(239, 68, 68, 0.18)' : displayStep1Percent === 100 ? 'rgba(16, 185, 129, 0.16)' : 'rgba(56, 189, 248, 0.14)',
+              color: tState.status === 'failed' ? '#FCA5A5' : displayStep1Percent === 100 ? '#6EE7B7' : '#7DD3FC',
               flexShrink: 0,
             }}
           >
-            {tState.status === 'failed' ? 'បរាជ័យ' : isTranslateRunning ? `EP${tState.currentEpIndex}/${tState.totalEps}` : `${stats.translatePercent}%`}
+            {tState.status === 'failed' ? 'បរាជ័យ' : isTranslateRunning ? `EP${tState.currentEpIndex}/${tState.totalEps}` : `${displayStep1Percent}%`}
           </span>
         </div>
 
@@ -280,10 +315,8 @@ export default function DubbingStepCardsBar({
                 type="button"
                 data-testid="btn-bar-retranslate"
                 onClick={async () => {
-                  const unscripted = targetEpisodes.filter((ep) => !checkEpisodeHasScript(ep));
-                  const broken = targetEpisodes.filter((ep) => (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0);
-                  const todo = targetEpisodes.filter((ep) => !checkEpisodeHasScript(ep) || (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0);
-                  const done = targetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) === 0);
+                  const todo = targetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'todo');
+                  const done = targetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) !== 'todo');
 
                   if (done.length > 0 && todo.length > 0) {
                     const confirmed = typeof openStudioDialog === 'function'
@@ -351,8 +384,8 @@ export default function DubbingStepCardsBar({
           <div
             style={{
               height: '100%',
-              width: `${Math.max(isTranslateRunning ? 8 : 0, stats.translatePercent)}%`,
-              background: stats.translatePercent === 100 ? '#10B981' : '#38BDF8',
+              width: `${Math.max(isTranslateRunning ? 8 : 0, displayStep1Percent)}%`,
+              background: displayStep1Percent === 100 ? '#10B981' : '#38BDF8',
               transition: 'width 0.3s ease',
             }}
           />

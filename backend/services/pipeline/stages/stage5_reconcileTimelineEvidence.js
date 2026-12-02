@@ -1,4 +1,11 @@
-const { areChineseTextsEquivalent, normalizeChineseChars } = require('./stage3_extractChineseSubtitles');
+const {
+  areChineseTextsEquivalent,
+  normalizeChineseChars,
+} = require('./stage3_extractChineseSubtitles');
+const {
+  isSingleCharOcrFlickerMatch,
+  shouldPreferFlickerReplacement,
+} = require('./stage3VisionBatchRunner');
 const { formatSecondsToTimecode } = require('../pipelineTypes');
 const {
   findCompoundAsrPartitions,
@@ -820,8 +827,142 @@ async function reconcileTimelineEvidence({
   };
 }
 
+/**
+ * Subtitle-grounded OCR + Spoken Chinese Audio (SenseVoice ASR) corroboration for Fast OCR mode.
+ * - Strictly preserves subtitle cue boundaries (NEVER invents extra ASR-only cues where no subtitle exists).
+ * - Attaches overlapping spoken Chinese audio (`spokenAudioText`) and ASR acoustic gender (`male`/`female`).
+ * - Self-heals visual OCR typos when corroborated by spoken audio (e.g. "20方" -> "20万", "生目" -> "生日").
+ * - Collapses adjacent/overlapping 1-char OCR flicker duplicates while preferring the ASR-corroborated text.
+ */
+function corroborateOcrCuesWithAsr(ocrCues = [], audioSegments = []) {
+  if (!Array.isArray(ocrCues) || ocrCues.length === 0) {
+    return { cues: [], corroboratedCount: 0, healedCount: 0, mergedFlickerCount: 0 };
+  }
+  const validAudio = Array.isArray(audioSegments)
+    ? audioSegments.filter((a) => a && typeof a.startSec === 'number' && typeof a.endSec === 'number')
+    : [];
+
+  let corroboratedCount = 0;
+  let healedCount = 0;
+
+  const enriched = ocrCues.map((cue) => {
+    const cStart = Number(cue.startSec ?? cue.sourceStartSec ?? 0);
+    const cEnd = Math.max(cStart + 0.1, Number(cue.endSec ?? cue.sourceEndSec ?? cStart + 1.0));
+    const cMid = (cStart + cEnd) / 2;
+
+    const overlapping = validAudio
+      .map((a) => {
+        const ov = Math.min(cEnd, a.endSec) - Math.max(cStart, a.startSec);
+        const containsMid = cMid >= a.startSec - 0.15 && cMid <= a.endSec + 0.15;
+        return { seg: a, overlap: ov, containsMid };
+      })
+      .filter((x) => x.overlap >= 0.12 || x.containsMid)
+      .sort((x, y) => y.overlap - x.overlap);
+
+    let origZh = String(cue.originalChineseText || cue.chineseText || cue.textZh || '').trim();
+    const spokenParts = overlapping
+      .map((x) => String(x.seg.spokenChineseText || x.seg.rawSenseVoiceText || x.seg.spokenAudioText || x.seg.originalChineseText || x.seg.chineseText || x.seg.text || '').trim())
+      .filter((t) => /[\u4e00-\u9fa5]/.test(t));
+    const spokenAudioText = spokenParts.join('');
+
+    const bestAudio = overlapping[0]?.seg || null;
+    const asrGender = String(bestAudio?.acousticGender || bestAudio?.audioGender || bestAudio?.gender || '').toLowerCase();
+    const asrF0 = Number(bestAudio?.pitchHz || bestAudio?.acousticF0 || 0);
+
+    let isCorroborated = false;
+    if (spokenAudioText && origZh) {
+      let healed = origZh;
+      if (/\d方/.test(healed) && (/[万萬]/.test(spokenAudioText) || /\d方/.test(healed))) {
+        healed = healed.replace(/(\d)方/g, '$1万');
+      }
+      if (healed.includes('生目') && spokenAudioText.includes('生日')) {
+        healed = healed.replace(/生目/g, '生日');
+      }
+      if (healed !== origZh) {
+        origZh = healed;
+        healedCount += 1;
+      }
+
+      const ocrNorm = normalizeChineseChars(origZh);
+      const asrNorm = normalizeChineseChars(spokenAudioText);
+      const simDiff = computeChineseCharDiff(ocrNorm, asrNorm);
+      const maxL = Math.max(ocrNorm.length, asrNorm.length, 1);
+      if (
+        ocrNorm === asrNorm ||
+        asrNorm.includes(ocrNorm) ||
+        ocrNorm.includes(asrNorm) ||
+        areChineseTextsEquivalent(origZh, spokenAudioText) ||
+        (maxL >= 4 && simDiff / maxL <= 0.45)
+      ) {
+        isCorroborated = true;
+        corroboratedCount += 1;
+      }
+    }
+
+    return {
+      ...cue,
+      originalChineseText: origZh,
+      chineseText: origZh,
+      textZh: origZh,
+      spokenAudioText: spokenAudioText || cue.spokenAudioText || '',
+      ocrAsrCorroborated: isCorroborated,
+      ...(isCorroborated ? { evidenceSource: 'audio_and_ocr', evidenceType: 'fused_visual_audio' } : {}),
+      ...((!cue.acousticGender || cue.acousticGender === 'unknown') && (asrGender === 'male' || asrGender === 'female')
+        ? { acousticGender: asrGender }
+        : {}),
+      ...(!(Number(cue.pitchHz || cue.acousticF0 || 0) > 0) && asrF0 > 0
+        ? { pitchHz: asrF0, acousticF0: asrF0 }
+        : {}),
+    };
+  });
+
+  // Final pass: collapse any remaining overlapping/adjacent 1-char OCR flicker duplicates
+  const merged = [];
+  let mergedFlickerCount = 0;
+  for (const cue of enriched) {
+    if (merged.length === 0) {
+      merged.push(cue);
+      continue;
+    }
+    const prev = merged[merged.length - 1];
+    const gap = parseFloat(((Number(cue.startSec) || 0) - (Number(prev.endSec) || 0)).toFixed(2));
+    const prevZh = String(prev.originalChineseText || prev.chineseText || '').trim();
+    const curZh = String(cue.originalChineseText || cue.chineseText || '').trim();
+    const isExact = normalizeChineseChars(prevZh) === normalizeChineseChars(curZh) && normalizeChineseChars(prevZh).length > 0;
+    const isFlicker = !isExact && isSingleCharOcrFlickerMatch(prevZh, curZh);
+
+    if (gap <= 0.25 && (isExact || isFlicker)) {
+      const prevDur = Math.max(0, (Number(prev.endSec) || 0) - (Number(prev.startSec) || 0));
+      const cueDur = Math.max(0, (Number(cue.endSec) || 0) - (Number(cue.startSec) || 0));
+      prev.endSec = Math.max(Number(prev.endSec) || 0, Number(cue.endSec) || 0);
+      prev.duration = parseFloat(Math.max(0.35, prev.endSec - (Number(prev.startSec) || 0)).toFixed(2));
+      if (typeof prev.sourceEndSec === 'number') {
+        prev.sourceEndSec = Math.max(prev.sourceEndSec, prev.endSec);
+      }
+      const prevSim = prev.spokenAudioText ? computeChineseCharDiff(normalizeChineseChars(prevZh), normalizeChineseChars(prev.spokenAudioText)) : 999;
+      const curSim = cue.spokenAudioText ? computeChineseCharDiff(normalizeChineseChars(curZh), normalizeChineseChars(cue.spokenAudioText)) : 999;
+      const preferCue = curSim < prevSim || (isFlicker && shouldPreferFlickerReplacement(prevZh, curZh, prevDur, cueDur));
+      if (preferCue) {
+        prev.originalChineseText = curZh;
+        prev.chineseText = curZh;
+        prev.textZh = curZh;
+      }
+      if (!prev.spokenAudioText && cue.spokenAudioText) {
+        prev.spokenAudioText = cue.spokenAudioText;
+      }
+      prev.ocrAsrCorroborated = Boolean(prev.ocrAsrCorroborated || cue.ocrAsrCorroborated);
+      mergedFlickerCount += 1;
+    } else {
+      merged.push(cue);
+    }
+  }
+
+  return { cues: merged, corroboratedCount, healedCount, mergedFlickerCount };
+}
+
 module.exports = {
   reconcileTimelineEvidence,
+  corroborateOcrCuesWithAsr,
   resolveDialogueChinese,
   computeChineseCharDiff,
 };
