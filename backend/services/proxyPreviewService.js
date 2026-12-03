@@ -38,8 +38,21 @@ function dependencies(input) {
   return [...new Set([input.source, input.stem, ...input.voices.map(v => v.audioPath)].filter(Boolean))];
 }
 
-function stemReference(ep) {
-  return ep?.isDemucsDone || ep?.hasDemucs ? ep.cleanBgmPath || ep.bgmAudioUrl || null : null;
+function stemReference(ep, settings = {}) {
+  if (!(ep?.isDemucsDone || ep?.hasDemucs)) return null;
+  const targetPreset = String(
+    settings?.fightSfxOnly ? 'fight_sfx' : (settings?.separationPreset || ep?.separationPreset || 'turbo')
+  ).trim().toLowerCase();
+  const artifact = ep?.separationArtifacts?.[targetPreset] || null;
+  if (artifact?.cleanBgmPath || artifact?.bgmAudioUrl) {
+    return artifact.cleanBgmPath || artifact.bgmAudioUrl;
+  }
+  const activePreset = String(ep?.separationPreset || 'turbo').trim().toLowerCase();
+  // Strict preset isolation: never fall back to a Turbo stem when Fight SFX is requested (or vice-versa)
+  if (activePreset === targetPreset) {
+    return ep.cleanBgmPath || ep.bgmAudioUrl || null;
+  }
+  return null;
 }
 
 function cached(dir, id) {
@@ -230,12 +243,16 @@ function request(seriesId, episodeId, snapshot) {
   const customBgmRef = (snapshot?.settings?.enableCustomBgm && (snapshot?.settings?.customBgmPath || snapshot?.settings?.customBgmUrl))
     ? (snapshot.settings.customBgmPath || snapshot.settings.customBgmUrl)
     : null;
+  const { clips: rawClips, settings, segments } = snapshot;
+  const effectiveSeparationPreset = String(
+    settings?.fightSfxOnly ? 'fight_sfx' : (settings?.separationPreset || ep?.separationPreset || 'turbo')
+  ).trim().toLowerCase();
+  const effectiveFightSfxOnly = Boolean(!settings?.youtubeSafeAudio && !customBgmRef && (settings?.fightSfxOnly || effectiveSeparationPreset === 'fight_sfx'));
   if (customBgmRef) {
     try { stem = mediaPath(customBgmRef); } catch (e) { /* missing custom bgm is non-fatal */ }
   } else if (!snapshot?.settings?.youtubeSafeAudio) {
-    try { stem = mediaPath(stemReference(ep)); } catch (e) { /* stem missing is non-fatal */ }
+    try { stem = mediaPath(stemReference(ep, { ...settings, separationPreset: effectiveSeparationPreset, fightSfxOnly: effectiveFightSfxOnly })); } catch (e) { /* stem missing is non-fatal */ }
   }
-  const { clips: rawClips, settings, segments } = snapshot;
   if (!Array.isArray(rawClips) || !Array.isArray(segments) || !settings ||
       rawClips.some(c => !c || !Number.isFinite(c.start) || !Number.isFinite(c.end) || c.start < 0 || c.end < c.start ||
         (c.sourceStart != null && !(Number.isFinite(c.sourceStart) && c.sourceStart >= 0)))) throw new Error('Invalid proxy timeline');
@@ -250,11 +267,16 @@ function request(seriesId, episodeId, snapshot) {
     } catch { /* skip individual missing audio cleanly without aborting proxy */ }
   }
   const silentSegments = segments.filter(v => !audible(v));
-  const input = { source, stem, clips, voices, settings, editSignature: snapshot.editSignature };
+  const resolvedSettings = {
+    ...settings,
+    separationPreset: effectiveSeparationPreset,
+    fightSfxOnly: effectiveFightSfxOnly,
+  };
+  const input = { source, stem, clips, voices, settings: resolvedSettings, editSignature: snapshot.editSignature };
   if (silentSegments.length) input.silentSegments = silentSegments;
   const files = dependencies(input);
   const signature = fingerprint(files);
-  const cacheVersion = settings.youtubeSafeAudio ? 'proxy-3-ytsafe' : 'proxy-3';
+  const cacheVersion = settings.youtubeSafeAudio ? 'proxy-4-ytsafe' : `proxy-4-${effectiveSeparationPreset}`;
   const id = crypto.createHash('sha256').update(cacheVersion).update(JSON.stringify(input)).update(signature).digest('hex');
   const existing = latest.get(dir);
 

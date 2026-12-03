@@ -4,11 +4,12 @@ const os = require('os');
 const { spawn } = require('child_process');
 const { registerProcess } = require('../utils/processRegistry');
 const {
-  FFMPEG_PATH, getMediaInfo, buildDynamicDuckingFilter,
-  createSynchronizedNarrationAudio, resolveSegmentStartSec,
+  FFMPEG_PATH, getMediaInfo, buildDynamicDuckingFilter, buildFightSfxAudioFilter,
+  resolveAudioMixPolicy, createSynchronizedNarrationAudio, resolveSegmentStartSec,
   measureQuietStemMakeupFilter,
 } = require('./ffmpegService');
 const { isAdClip, resolveAdMediaPath } = require('./ffmpeg/ffmpegVideoAdsHelper');
+const { ensureCachedStemSfxRescued } = require('./audioSeparationService');
 
 // Sample the same first-covering-clip rule as timeline scrubbing. A clip named
 // Gap contains actual source footage. Only uncovered timeline space is black.
@@ -132,17 +133,32 @@ async function renderProxy(input, dir, jobId, onProgress = null) {
   }
   await fs.promises.writeFile(path.join(dir, 'parts.txt'), parts.join('\n'));
   const args = ['-f', 'concat', '-i', path.join(dir, 'parts.txt')];
-  const rawLevel = Number(settings.duckingVolume);
-  const level = Number.isFinite(rawLevel) ? Math.max(0, Math.min(2, rawLevel)) : 0.15;
-  const duck = level <= 0.005 ? 0 : level;
-  const normal = level <= 0.005 ? 0 : Math.min(2, Number((level <= 0.05 ? level : level * 1.4).toFixed(3)));
+  const mixPolicy = resolveAudioMixPolicy({
+    bgVolume: settings.duckingVolume,
+    khmerVolume: settings.khmerVolume ?? 1.3,
+    youtubeSafeAudio,
+    fightSfxOnly: Boolean(settings.fightSfxOnly),
+    separationPreset: settings.separationPreset || 'turbo',
+    isSeparatedStem: Boolean(effectiveStem && !isCustomBgm),
+    isCustomBgm,
+    videoClips: clips,
+  });
+  const level = mixPolicy.safeBgVol;
+  const duck = mixPolicy.effectiveBgDuck;
+  const normal = mixPolicy.effectiveBgNormal;
+  if (effectiveStem && !isCustomBgm && !youtubeSafeAudio && level > 0.005) {
+    await ensureCachedStemSfxRescued(effectiveStem, { sfxOnly: mixPolicy.effectiveFightSfxOnly });
+  }
   const stemMakeup = (effectiveStem && !isCustomBgm && !youtubeSafeAudio && level > 0.005)
     ? await measureQuietStemMakeupFilter(effectiveStem)
     : { gain: 1, filter: '' };
+  const fightFilter = (mixPolicy.effectiveFightSfxOnly && level > 0.005)
+    ? `${buildFightSfxAudioFilter()},`
+    : '';
   const duckSegments = voices.map(v => ({ startSeconds: resolveSegmentStartSec(v), audioDuration: v.audioDurationSec ?? v.duration }));
   const bg = (youtubeSafeAudio || level <= 0.005)
     ? 'volume=0.0'
-    : `${stemMakeup.filter}${buildDynamicDuckingFilter(duckSegments, duck, normal, clips)}`;
+    : `${fightFilter}${stemMakeup.filter}${buildDynamicDuckingFilter(duckSegments, duck, normal, mixPolicy.effectiveMutedClips)}`;
   let graph = '[0:a]' + bg + '[out]';
   if (voices.length) {
     if (typeof onProgress === 'function') {
@@ -151,7 +167,7 @@ async function renderProxy(input, dir, jobId, onProgress = null) {
     const narration = path.join(dir, 'voices.mp3');
     await createSynchronizedNarrationAudio(voices, narration);
     args.push('-i', narration);
-    graph = '[0:a]' + bg + '[bg];[1:a]volume=' + Number(settings.khmerVolume ?? 1.3) +
+    graph = '[0:a]' + bg + '[bg];[1:a]volume=' + mixPolicy.safeKhmerVol +
       '[voice];[bg][voice]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[out]';
   }
   if (typeof onProgress === 'function') {

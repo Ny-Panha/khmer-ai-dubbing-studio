@@ -122,6 +122,7 @@ def parse_args():
     parser.add_argument("--jobs", "-j", type=int, default=default_cpu_jobs, help="Parallel worker jobs on CPU (auto-scaled: max(2, min(4, cpu_count // 3)))")
     parser.add_argument("--suppress_residuals", action="store_true", default=True, help="Apply second-stage cross-adaptive spectral residual suppression on no_vocals")
     parser.add_argument("--sfx_only", action="store_true", default=False, help="Keep only fight/action SFX (drums + sub-bass), discarding melodic OST (other stem)")
+    parser.add_argument("--rescue_only", action="store_true", default=False, help="Post-process existing vocals.wav and no_vocals.wav in output_dir to rescue non-speech action/fighting SFX")
     return parser.parse_args()
 
 
@@ -138,6 +139,171 @@ def get_audio_duration(file_path):
         return float(res.stdout.strip())
     except Exception:
         return 0.0
+
+
+def extract_percussive_sfx_torch(torch_mod, x_t, sr, n_fft=2048, hop=512):
+    """
+    Extract percussive/impulsive combat SFX & footsteps (sword clashes, punches,
+    explosions, impacts, whooshes) from Demucs `other` stem while suppressing
+    sustained harmonic/melodic OST (strings, piano, synth pads) via chunked 2D
+    median Harmonic-Percussive Source Separation (HPSS).
+    """
+    F_nn = torch_mod.nn.functional
+    orig_len = x_t.shape[1]
+    if orig_len < n_fft:
+        return torch_mod.zeros_like(x_t)
+
+    win_t = torch_mod.hann_window(n_fft, dtype=torch_mod.float32, device=x_t.device)
+    out_t = torch_mod.empty_like(x_t)
+    chunk_samples = max(n_fft * 4, int(sr * 30))
+    pad_samples = max(n_fft * 2, int(sr * 0.5))
+
+    pos = 0
+    while pos < orig_len:
+        s = max(0, pos - pad_samples)
+        e = min(orig_len, pos + chunk_samples + pad_samples)
+        xc = x_t[:, s:e]
+
+        z = torch_mod.stft(xc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
+        mag = z.abs()
+        pad_t = F_nn.pad(mag, (8, 8, 0, 0), mode="reflect")
+        h_med = pad_t.unfold(-1, 17, 1).median(dim=-1).values
+        pad_f = F_nn.pad(mag, (0, 0, 8, 8), mode="reflect")
+        p_med = pad_f.unfold(-2, 17, 1).median(dim=-1).values
+
+        # Wiener percussive mask: rejects sustained harmonic OST while passing combat transients
+        p_mask = (p_med ** 2) / ((p_med ** 2) + ((h_med * 1.35) ** 2) + 1e-10)
+        rec = torch_mod.istft(z * p_mask, n_fft=n_fft, hop_length=hop, window=win_t, length=e - s)
+
+        valid_end = min(orig_len, pos + chunk_samples)
+        out_t[:, pos:valid_end] = rec[:, (pos - s):(valid_end - s)]
+        pos += chunk_samples
+    return out_t
+
+
+def _compute_speech_frame_mask_torch(torch_mod, z_voc_mono, sr, n_fft=2048):
+    """
+    Compute per-frame speech probability in [0, 1] from mono vocals STFT (1, F, T) or (F, T).
+    Separates pitched harmonic dialogue (vowels + dilated consonant/syllable margins)
+    from unpitched broadband/impulsive action & fighting SFX (punches, explosions, whooshes).
+    """
+    F_nn = torch_mod.nn.functional
+    mag = z_voc_mono.abs()
+    if mag.dim() == 3:
+        mag = mag[0]
+    freqs = torch_mod.fft.rfftfreq(n_fft, 1.0 / sr, device=mag.device)
+
+    log_mag = torch_mod.log(mag + 1e-6)
+    ceps = torch_mod.fft.irfft(log_mag, dim=0)
+    q_min = max(1, int(sr / 500))
+    q_max = max(q_min + 2, min(ceps.shape[0] - 1, int(sr / 75)))
+    pitch_pk = ceps[q_min:q_max, :].max(dim=0).values
+
+    vband = (freqs >= 160.0) & (freqs <= 3400.0)
+    vb_power = ((mag[vband, :] / (n_fft * 0.5)) ** 2).mean(dim=0)
+    vb_db = 10.0 * torch_mod.log10(vb_power + 1e-12)
+    vb_mag = mag[vband, :] + 1e-8
+    flat = torch_mod.exp(torch_mod.log(vb_mag).mean(dim=0)) / (vb_mag.mean(dim=0) + 1e-8)
+
+    voiced = (
+        ((pitch_pk > 0.078) & (vb_db > -58.0))
+        | ((pitch_pk > 0.065) & (flat < 0.30) & (vb_db > -54.0))
+    ).float()
+    # 2-of-5 frames (~58ms) rejects single-frame impact spikes while keeping every voiced syllable
+    voiced_sustained = (F_nn.avg_pool1d(voiced.view(1, 1, -1), 5, 1, 2) >= 0.39).float()
+    # +/-300ms hangover (~53 frames at 86fps) covers adjacent unvoiced consonants & micro-pauses
+    speech_hang = F_nn.max_pool1d(voiced_sustained, 53, 1, 26).view(-1)
+    speech_prob = F_nn.avg_pool1d(speech_hang.view(1, 1, -1), 9, 1, 4).view(-1)
+    return speech_prob, freqs
+
+
+def apply_non_speech_sfx_rescue(
+    nv_wav_path,
+    voc_wav_path,
+    out_wav_path,
+    sfx_only=False,
+):
+    """
+    Rescue non-speech fighting/action SFX (impacts, explosions, swords, whooshes, sub-bass)
+    that Demucs (mdx_extra / htdemucs) misrouted into vocals.wav, while keeping Chinese
+    dialogue cleanly suppressed via cepstral pitch + spectral flatness speech gating.
+    """
+    nv, sr = sf.read(nv_wav_path, dtype="float32")
+    voc, _ = sf.read(voc_wav_path, dtype="float32")
+
+    orig_len = len(nv)
+    is_1d = (nv.ndim == 1)
+    if orig_len == 0 or orig_len < 2048:
+        if os.path.abspath(nv_wav_path) != os.path.abspath(out_wav_path):
+            shutil.copy2(nv_wav_path, out_wav_path)
+        return False
+
+    if nv.ndim == 1:
+        nv = nv[:, None]
+    if voc.ndim == 1:
+        voc = voc[:, None]
+
+    if len(voc) < orig_len:
+        voc = np.pad(voc, ((0, orig_len - len(voc)), (0, 0)))
+    elif len(voc) > orig_len:
+        voc = voc[:orig_len]
+    if voc.shape[1] != nv.shape[1]:
+        voc = np.repeat(voc, nv.shape[1], axis=1) if voc.shape[1] == 1 else voc[:, :nv.shape[1]]
+
+    n_fft = 2048
+    hop = 512
+    try:
+        torch_mod = importlib.import_module("torch")
+        torch_mod.set_num_threads(compute_usable_cpu_cores())
+        with torch_mod.no_grad():
+            x_nv_t = torch_mod.from_numpy(np.ascontiguousarray(nv.T, dtype=np.float32))
+            x_voc_t = torch_mod.from_numpy(np.ascontiguousarray(voc.T, dtype=np.float32))
+            win_t = torch_mod.hann_window(n_fft, dtype=torch_mod.float32)
+
+            out_t = torch_mod.empty_like(x_nv_t)
+            chunk_samples = max(n_fft * 4, int(sr * 30))
+            # >= 1.0s overlap keeps speech hangover dilation exact across chunk boundaries
+            pad_samples = max(n_fft * 2, int(sr * 1.0))
+            base_gain = 0.90 if sfx_only else 0.85
+
+            pos = 0
+            while pos < orig_len:
+                s = max(0, pos - pad_samples)
+                e = min(orig_len, pos + chunk_samples + pad_samples)
+                xc = x_nv_t[:, s:e]
+                vc = x_voc_t[:, s:e]
+
+                z_voc_mono = torch_mod.stft(
+                    vc.mean(dim=0, keepdim=True),
+                    n_fft=n_fft,
+                    hop_length=hop,
+                    window=win_t,
+                    return_complex=True,
+                )
+                speech_prob, freqs = _compute_speech_frame_mask_torch(torch_mod, z_voc_mono, sr, n_fft)
+                non_speech_gain = base_gain * (1.0 - speech_prob)
+                mask = non_speech_gain[None, :].expand(freqs.shape[0], -1).clone()
+                # Preserve <105 Hz punch/explosion sub-bass even during speech (zero vocal intelligibility)
+                sub_band = freqs < 105.0
+                mask[sub_band, :] = torch_mod.clamp(mask[sub_band, :], min=0.80)
+
+                z_voc_st = torch_mod.stft(vc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
+                voc_sfx = torch_mod.istft(z_voc_st * mask[None, :, :], n_fft=n_fft, hop_length=hop, window=win_t, length=e - s)
+                blended = torch_mod.clamp(xc + voc_sfx, -0.99, 0.99)
+
+                valid_end = min(orig_len, pos + chunk_samples)
+                out_t[:, pos:valid_end] = blended[:, (pos - s):(valid_end - s)]
+                pos += chunk_samples
+
+            out = np.ascontiguousarray(out_t.numpy().T, dtype=np.float32)
+            if is_1d:
+                out = out[:, 0]
+            sf.write(out_wav_path, out, sr)
+            return True
+    except Exception:
+        if os.path.abspath(nv_wav_path) != os.path.abspath(out_wav_path):
+            shutil.copy2(nv_wav_path, out_wav_path)
+        return False
 
 
 def apply_cross_adaptive_residual_suppression(
@@ -216,12 +382,15 @@ def apply_cross_adaptive_residual_suppression(
 
                 z_nv = torch.stft(xc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
                 z_voc = torch.stft(vc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
+                z_voc_mono = torch.stft(vc.mean(dim=0, keepdim=True), n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
+                speech_prob, _ = _compute_speech_frame_mask_torch(torch, z_voc_mono, sr, n_fft)
 
                 mag_nv_s = z_nv[:, sb_t, :].abs()
                 mag_voc_s = z_voc[:, sb_t, :].abs()
                 voc_power = (mag_voc_s ** 2).mean(dim=1)
                 voc_db = 10.0 * torch.log10(voc_power + 1e-12)
-                vocal_act = torch.clamp((voc_db - (-45.0)) / 20.0, 0.0, 1.0)
+                # Only trigger residual suppression when vocals.wav has actual pitched speech (do not crush non-speech fighting SFX)
+                vocal_act = torch.clamp((voc_db - (-45.0)) / 20.0, 0.0, 1.0) * speech_prob[None, :]
 
                 ratio = mag_voc_s / (mag_voc_s + mag_nv_s + 1e-6)
                 act_exp = vocal_act[:, None, :]
@@ -355,6 +524,49 @@ def main():
     input_audio = os.path.abspath(args.audio)
     output_dir = os.path.abspath(args.output_dir)
     os.makedirs(output_dir, exist_ok=True)
+
+    if args.rescue_only:
+        dest_vocals = os.path.join(output_dir, "vocals.wav")
+        dest_no_vocals = os.path.join(output_dir, "no_vocals.wav")
+        marker_path = os.path.join(output_dir, ".sfx_rescued_v2")
+        if not os.path.exists(dest_vocals) or not os.path.exists(dest_no_vocals):
+            print(json.dumps({
+                "status": "error",
+                "message": "Existing vocals.wav and no_vocals.wav are required for --rescue_only"
+            }, ensure_ascii=False))
+            sys.exit(1)
+        temp_rescued = os.path.join(output_dir, f".tmp_rescued_{os.getpid()}.wav")
+        try:
+            rescued = apply_non_speech_sfx_rescue(dest_no_vocals, dest_vocals, temp_rescued, sfx_only=bool(args.sfx_only))
+            if rescued and os.path.exists(temp_rescued):
+                os.replace(temp_rescued, dest_no_vocals)
+            elif os.path.exists(temp_rescued):
+                os.unlink(temp_rescued)
+            with open(marker_path, "w", encoding="utf-8") as mf:
+                mf.write("2\n")
+            print(json.dumps({
+                "status": "success",
+                "rescueOnly": True,
+                "sfxRescued": bool(rescued),
+                "audioProcessingVersion": "v2_sfx_rescue",
+                "processingTimeSec": round(time.time() - start_time, 2),
+                "vocalsPath": dest_vocals,
+                "noVocalsPath": dest_no_vocals,
+                "noVocalsSizeBytes": os.path.getsize(dest_no_vocals),
+            }, ensure_ascii=False))
+            return
+        except Exception as e:
+            if os.path.exists(temp_rescued):
+                try:
+                    os.unlink(temp_rescued)
+                except Exception:
+                    pass
+            print(json.dumps({
+                "status": "error",
+                "message": str(e),
+                "traceback": traceback.format_exc(),
+            }, ensure_ascii=False))
+            sys.exit(1)
 
     if not os.path.exists(input_audio):
         print(json.dumps({
@@ -517,6 +729,7 @@ def main():
         if args.sfx_only:
             src_drums = os.path.join(demucs_out_folder, "drums.wav")
             src_bass = os.path.join(demucs_out_folder, "bass.wav")
+            src_other = os.path.join(demucs_out_folder, "other.wav")
             if not os.path.exists(src_vocals) or not os.path.exists(src_drums):
                 found_files = [os.path.join(r, f) for r, _, fs_list in os.walk(temp_work_dir) for f in fs_list]
                 raise FileNotFoundError(f"Demucs 4-stem SFX outputs missing. Found: {found_files}")
@@ -525,11 +738,24 @@ def main():
             if os.path.exists(src_bass):
                 bass_arr, _ = sf.read(src_bass, dtype="float32")
                 min_len = min(len(sfx_mix), len(bass_arr))
-                sfx_mix[:min_len] = sfx_mix[:min_len] + (0.25 * bass_arr[:min_len])
-            # Gentle noise-gate only for ultra-quiet residual bleed (< -42 dB) while preserving combat impacts & footsteps
-            gate_thresh = np.float32(10.0 ** (-42.0 / 20.0))
-            env = np.max(np.abs(sfx_mix), axis=1, keepdims=True) if sfx_mix.ndim > 1 else np.abs(sfx_mix)
-            sfx_mix = np.where(env >= gate_thresh, sfx_mix, sfx_mix * np.float32(0.25))
+                sfx_mix[:min_len] = sfx_mix[:min_len] + (0.35 * bass_arr[:min_len])
+            # Extract percussive/impulsive combat SFX & footsteps from `other` stem while suppressing sustained melodic OST
+            if os.path.exists(src_other):
+                try:
+                    other_arr, sr_other = sf.read(src_other, dtype="float32")
+                    torch_hpss = importlib.import_module("torch")
+                    torch_hpss.set_num_threads(compute_usable_cpu_cores())
+                    with torch_hpss.no_grad():
+                        other_2d = other_arr[:, None] if other_arr.ndim == 1 else other_arr
+                        other_t = torch_hpss.from_numpy(np.ascontiguousarray(other_2d.T, dtype=np.float32))
+                        perc_t = extract_percussive_sfx_torch(torch_hpss, other_t, sr_other)
+                        perc_arr = np.ascontiguousarray(perc_t.numpy().T, dtype=np.float32)
+                        if drums_arr.ndim == 1:
+                            perc_arr = perc_arr[:, 0]
+                        min_len = min(len(sfx_mix), len(perc_arr))
+                        sfx_mix[:min_len] = sfx_mix[:min_len] + (0.85 * perc_arr[:min_len])
+                except Exception:
+                    pass
             sfx_mix = np.clip(sfx_mix, -1.0, 1.0).astype(np.float32)
             sf.write(src_no_vocals, sfx_mix, sr_drums)
 
@@ -550,11 +776,23 @@ def main():
         shutil.copy2(src_vocals, dest_vocals)
 
         suppression_start = time.time()
+        suppressed_no_vocals = os.path.join(temp_work_dir, "no_vocals_suppressed.wav")
         if args.suppress_residuals:
-            # Apply second-stage cross-adaptive spectral residual suppression
-            apply_cross_adaptive_residual_suppression(src_no_vocals, src_vocals, dest_no_vocals)
+            # Apply second-stage speech-aware cross-adaptive spectral residual suppression
+            apply_cross_adaptive_residual_suppression(src_no_vocals, src_vocals, suppressed_no_vocals)
         else:
-            shutil.copy2(src_no_vocals, dest_no_vocals)
+            shutil.copy2(src_no_vocals, suppressed_no_vocals)
+        sfx_rescued = apply_non_speech_sfx_rescue(
+            suppressed_no_vocals,
+            src_vocals,
+            dest_no_vocals,
+            sfx_only=bool(args.sfx_only),
+        )
+        try:
+            with open(os.path.join(output_dir, ".sfx_rescued_v2"), "w", encoding="utf-8") as mf:
+                mf.write("2\n")
+        except Exception:
+            pass
         suppression_time = round(time.time() - suppression_start, 2)
 
         processing_time = round(time.time() - start_time, 2)
@@ -571,6 +809,8 @@ def main():
             "jobs": cpu_jobs,
             "threadsPerJob": threads_per_job,
             "secondStageSuppression": bool(args.suppress_residuals),
+            "sfxRescued": bool(sfx_rescued),
+            "audioProcessingVersion": "v2_sfx_rescue",
             "durationSec": round(audio_dur, 2),
             "demucsDurationSec": demucs_time,
             "suppressionDurationSec": suppression_time,

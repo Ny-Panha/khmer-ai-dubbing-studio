@@ -110,10 +110,86 @@ export function usePlayerAudioSync({
 
   const narrationAudioRef = useRef(null);
   const cleanBgAudioRef = useRef(null);
+  const bgGainGraphRef = useRef({ el: null, ctx: null, gainNode: null, limiter: null });
+  const narrationGainGraphRef = useRef({ el: null, ctx: null, gainNode: null, limiter: null });
   const videoRefName = selectedVideo?.videoUrl || selectedVideo?.filePath || selectedVideo?.fileName || selectedVideo?.name;
   const [cleanBgAudio, setCleanBgAudio] = useState(null);
+  const [cleanBgMakeupGain, setCleanBgMakeupGain] = useState(1);
+  const cleanBgMakeupGainRef = useRef(1);
+  cleanBgMakeupGainRef.current = cleanBgMakeupGain;
   const effectiveDemucsEnabled = Boolean(voiceSettings?.enableDemucs || bgmAudioUrl);
   const cleanBgAudioUrl = bgmAudioUrl || (cleanBgAudio?.videoPath === videoRefName ? cleanBgAudio?.url : null);
+
+  // Route HTMLAudioElement through a Web Audio GainNode + Peak Limiter whenever >100% amplification
+  // (200% slider or quiet-stem makeup gain) is needed, avoiding silent HTMLAudioElement.volume=1.0 clamping.
+  const applyElementGainWithLimiter = useCallback((el, graphRef, targetGain, muted = false) => {
+    if (!el) return;
+    const safeGain = muted ? 0 : Math.max(0, Math.min(16, Number(targetGain) || 0));
+    const g = graphRef.current;
+
+    if (muted || safeGain <= 0.001) {
+      if (!el.muted) el.muted = true;
+      if (el.volume !== 0) el.volume = 0;
+      if (g.gainNode && g.ctx && g.ctx.state !== 'closed') {
+        try { g.gainNode.gain.setTargetAtTime(0, g.ctx.currentTime, 0.01); } catch (_) { g.gainNode.gain.value = 0; }
+      }
+      return;
+    }
+
+    const needsBoost = safeGain > 1.001 || (g.el === el && g.gainNode);
+    if (needsBoost && typeof window !== 'undefined') {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        try {
+          if (g.el !== el || !g.gainNode || !g.ctx || g.ctx.state === 'closed') {
+            if (g.ctx && g.ctx.state !== 'closed' && typeof g.ctx.close === 'function') {
+              g.ctx.close().catch(() => {});
+            }
+            const ctx = new AudioCtx();
+            const source = ctx.createMediaElementSource(el);
+            const gainNode = ctx.createGain();
+            const limiter = ctx.createDynamicsCompressor();
+            limiter.threshold.value = -1.0;
+            limiter.knee.value = 6.0;
+            limiter.ratio.value = 20.0;
+            limiter.attack.value = 0.003;
+            limiter.release.value = 0.05;
+            source.connect(gainNode);
+            gainNode.connect(limiter);
+            limiter.connect(ctx.destination);
+            graphRef.current = { el, ctx, gainNode, limiter };
+          }
+          const active = graphRef.current;
+          if (active.ctx.state === 'suspended') {
+            active.ctx.resume().catch(() => {});
+          }
+          if (el.muted) el.muted = false;
+          if (el.volume !== 1.0) el.volume = 1.0;
+          active.gainNode.gain.setTargetAtTime(safeGain, active.ctx.currentTime, 0.015);
+          return;
+        } catch (_) {
+          // Fallback to native HTMLAudio volume below if createMediaElementSource fails
+        }
+      }
+    }
+
+    const clampedNative = Math.min(1.0, Math.max(0, safeGain));
+    if (el.muted) el.muted = false;
+    if (Math.abs(el.volume - clampedNative) > 0.001) {
+      el.volume = clampedNative;
+    }
+  }, []);
+
+  const applyCleanBgGain = useCallback((rawLevel, { isCustomBgm = false, muted = false } = {}) => {
+    const makeup = isCustomBgm ? 1 : (Number(cleanBgMakeupGainRef.current) || 1);
+    const effective = muted ? 0 : Math.max(0, Math.min(2.0, Number(rawLevel) || 0)) * makeup;
+    applyElementGainWithLimiter(cleanBgAudioRef.current, bgGainGraphRef, effective, muted || effective <= 0.001);
+  }, [applyElementGainWithLimiter]);
+
+  const applyNarrationGain = useCallback((rawKhmerVal, muted = false) => {
+    const effective = muted ? 0 : Math.max(0, Math.min(3.0, Number(rawKhmerVal) || 0));
+    applyElementGainWithLimiter(narrationAudioRef.current, narrationGainGraphRef, effective, muted || effective <= 0.001);
+  }, [applyElementGainWithLimiter]);
 
   const activeSegmentAudiosRef = useRef({});
   const segmentAudioPoolRef = useRef({});
@@ -481,17 +557,23 @@ export function usePlayerAudioSync({
         audioProbeCtxRef.current.close().catch(() => {});
       }
       audioProbeCtxRef.current = null;
+      for (const graphRef of [bgGainGraphRef, narrationGainGraphRef]) {
+        if (graphRef.current?.ctx && typeof graphRef.current.ctx.close === 'function' && graphRef.current.ctx.state !== 'closed') {
+          graphRef.current.ctx.close().catch(() => {});
+        }
+        graphRef.current = { el: null, ctx: null, gainNode: null, limiter: null };
+      }
     };
   }, [stopAllSegmentAudios]);
 
-  // 🎧 AI Vocal Separation (Demucs): Fetch separated clean BGM (no_vocals.wav) when Demucs is enabled
+  // 🎧 AI Vocal Separation (Demucs): Fetch separated clean BGM (no_vocals.wav) & quiet-stem makeup gain
   useEffect(() => {
     if (bgmAudioUrl) {
       setCleanBgAudio({ videoPath: videoRefName, url: bgmAudioUrl });
-      return;
     }
     if (!effectiveDemucsEnabled || !videoRefName) {
       setCleanBgAudio(null);
+      setCleanBgMakeupGain(1);
       return;
     }
 
@@ -511,15 +593,23 @@ export function usePlayerAudioSync({
         if (controller.signal.aborted) return;
         if (data?.success && data?.available && data?.noVocalsUrl) {
           const fullUrl = data.noVocalsUrl;
-          console.log('[VideoPlayerPreview] 🎧 Found separated clean BGM:', fullUrl);
-          setCleanBgAudio({ videoPath: videoRefName, url: fullUrl });
+          const makeup = Number.isFinite(Number(data.stemMakeupGain)) && Number(data.stemMakeupGain) > 0
+            ? Number(data.stemMakeupGain)
+            : 1;
+          setCleanBgMakeupGain(makeup);
+          if (!bgmAudioUrl) {
+            console.log('[VideoPlayerPreview] 🎧 Found separated clean BGM:', fullUrl, `(makeup=${makeup}x)`);
+            setCleanBgAudio({ videoPath: videoRefName, url: fullUrl });
+          }
         } else {
-          setCleanBgAudio(null);
+          setCleanBgMakeupGain(1);
+          if (!bgmAudioUrl) setCleanBgAudio(null);
         }
       })
       .catch((err) => {
         if (err.name === 'AbortError') return;
-        setCleanBgAudio(null);
+        setCleanBgMakeupGain(1);
+        if (!bgmAudioUrl) setCleanBgAudio(null);
       });
 
     return () => {
@@ -1412,48 +1502,41 @@ export function usePlayerAudioSync({
       }
     }
 
-    // Clean Demucs BGM playback during Live Preview (Zero Chinese Dialogue)
+    // Clean Demucs BGM playback during Live Preview (Zero Chinese Dialogue, 0-200% + quiet-stem makeup via Web Audio GainNode + limiter)
     if (cleanBgAudioRef.current) {
-      const bgAudio = cleanBgAudioRef.current;
-      if (isYoutubeSafeAudio) {
-        if (!bgAudio.muted) bgAudio.muted = true;
-        if (bgAudio.volume !== 0) bgAudio.volume = 0;
+      // Explicit mute on a non-dialogue clip still mutes BGM; auto-muted dialogue clips never mute separated BGM/SFX
+      const isExplicitBgClipMuted = !isCustomBgmActive && Array.isArray(videoClips) && videoClips.some((c) => {
+        const cStart = Number.isFinite(c.start) ? c.start : 0;
+        const cEnd = Number.isFinite(c.end) ? c.end : 0;
+        return c.isMuted && !c.isDialogue && currentTime >= (cStart - 0.02) && currentTime < cEnd;
+      });
+      if (isYoutubeSafeAudio || isExplicitBgClipMuted || duckVal <= 0.005) {
+        applyCleanBgGain(0, { isCustomBgm: isCustomBgmActive, muted: true });
       } else if (isDemucsActive) {
-        if (bgAudio.muted) bgAudio.muted = false;
         const targetBgmVol = isSpeaking
-          ? Math.min(1.0, Math.max(0, duckVal))
+          ? Math.min(2.0, Math.max(0, duckVal))
           : (speakingIntervals.length > 0 && duckVal > 0.05
-              ? Math.min(1.0, duckVal * 1.4)
-              : Math.min(1.0, Math.max(0, duckVal)));
-
-        if (Math.abs(bgAudio.volume - targetBgmVol) > 0.001) {
-          bgAudio.volume = targetBgmVol;
-        }
+              ? Math.min(2.0, duckVal * 1.4)
+              : Math.min(2.0, Math.max(0, duckVal)));
+        applyCleanBgGain(targetBgmVol, { isCustomBgm: isCustomBgmActive, muted: false });
       }
     }
 
     if (narrationAudioRef.current) {
-      // Narration audio volume is governed by khmerVolume setting.
-      // Note: The master narration track synthesized by FFmpeg already contains digital silence between segments.
-      // Therefore, narration audio is NOT muted during gaps, preventing timer jitter from silencing speech!
+      // Narration audio volume is governed by khmerVolume setting (0-200%+ via Web Audio GainNode + limiter).
       const isMutedBySetting = khmerVal <= 0.01;
       const shouldMute = isMutedBySetting || !audioGenerated || !fullAudioUrl;
-      if (narrationAudioRef.current.muted !== shouldMute) {
-        narrationAudioRef.current.muted = shouldMute;
-      }
-      const targetKhmer = shouldMute
-        ? 0
-        : Math.min(1.0, Math.max(0, khmerVal > 0 ? (khmerVal >= 1.0 ? 1.0 : khmerVal) : 0));
-      if (Math.abs(narrationAudioRef.current.volume - targetKhmer) > 0.01) {
-        narrationAudioRef.current.volume = targetKhmer;
-      }
+      applyNarrationGain(khmerVal, shouldMute);
     }
-  }, [currentTime, audioGenerated, audioOutdated, fullAudioUrl, effectiveAudioBaked, scriptData, voiceSettings, videoClips, videoRef, cleanBgAudioUrl]);
+  }, [currentTime, audioGenerated, audioOutdated, fullAudioUrl, effectiveAudioBaked, scriptData, voiceSettings, videoClips, videoRef, cleanBgAudioUrl, cleanBgMakeupGain, applyCleanBgGain, applyNarrationGain]);
 
   return {
     narrationAudioRef,
     cleanBgAudioRef,
     cleanBgAudioUrl,
+    cleanBgMakeupGain,
+    applyCleanBgGain,
+    applyNarrationGain,
     activeSegmentAudiosRef,
     currentTimeRef,
     isPlayingRef,

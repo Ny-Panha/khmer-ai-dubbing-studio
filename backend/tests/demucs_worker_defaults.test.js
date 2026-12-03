@@ -9,6 +9,7 @@ const {
   isSeparationBusy,
   getSeparationProgress,
   getScopedSeparationKey,
+  ensureCachedStemSfxRescued,
 } = require('../services/audioSeparationService');
 
 test('Demucs Worker Defaults & Service Inheritance', async (t) => {
@@ -89,6 +90,88 @@ test('Demucs Worker Defaults & Service Inheritance', async (t) => {
     assert.strictEqual(routeSrc.includes('heartbeatTimer'), true, 'must keep HTTP socket alive during long CPU runs');
     assert.strictEqual(routeSrc.includes('isSeparationBusy'), true, 'must check busy lock before sending 200 stream headers');
     assert.strictEqual(routeSrc.includes('noVocalsUrl'), true, 'progress endpoint returns recoverable noVocalsUrl');
+  });
+
+  await t.test('6. ensureCachedStemSfxRescued rescues non-speech noise/impacts without leaking tonal vocals', async () => {
+    const os = require('os');
+    const { FFMPEG_PATH } = require('../services/ffmpeg/ffmpegProbeAndFrames');
+    const { spawnSync } = require('child_process');
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dd_sfx_rescue_'));
+    const cacheDir = path.join(tmpRoot, 'cache', 'separation', 'unit_test_hash');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const vocPath = path.join(cacheDir, 'vocals.wav');
+    const nvPath = path.join(cacheDir, 'no_vocals.wav');
+    try {
+      // 0..2s tonal 440Hz sine (simulates harmonic voice) + 2..4s white noise (simulates broadband fight SFX)
+      spawnSync(FFMPEG_PATH, [
+        '-y',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2,volume=-12dB',
+        '-f', 'lavfi', '-i', 'anoisesrc=d=2:c=white:r=44100:a=0.15',
+        '-filter_complex', '[0:a][1:a]concat=n=2:v=0:a=1,aformat=sample_rates=44100:channel_layouts=stereo[a]',
+        '-map', '[a]', vocPath,
+      ], { stdio: 'ignore', windowsHide: true });
+      spawnSync(FFMPEG_PATH, [
+        '-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo:d=4', nvPath,
+      ], { stdio: 'ignore', windowsHide: true });
+
+      const firstRun = await ensureCachedStemSfxRescued(nvPath);
+      assert.strictEqual(firstRun, true, 'first upgrade must run and return true');
+      assert.strictEqual(fs.existsSync(path.join(cacheDir, '.sfx_rescued_v2')), true, 'v2 marker file must be created');
+
+      const probeMean = (ss, t) => {
+        const r = spawnSync(FFMPEG_PATH, ['-hide_banner', '-ss', String(ss), '-t', String(t), '-i', nvPath, '-af', 'volumedetect', '-f', 'null', '-'], { encoding: 'utf8', windowsHide: true });
+        const m = (r.stderr || '').match(/mean_volume:\s*([-\d.]+)\s*dB/);
+        return m ? parseFloat(m[1]) : -91;
+      };
+      const tonalDb = probeMean(0.4, 1.2);
+      const sfxDb = probeMean(2.4, 1.2);
+      assert.ok(tonalDb <= -35, `tonal speech section must stay suppressed (got ${tonalDb} dB)`);
+      assert.ok(sfxDb >= -26, `non-speech SFX noise section must be rescued loudly (got ${sfxDb} dB)`);
+
+      const secondRun = await ensureCachedStemSfxRescued(nvPath);
+      assert.strictEqual(secondRun, false, 'second call must short-circuit via .sfx_rescued_v2 marker');
+    } finally {
+      try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (_) {}
+    }
+  });
+
+  await t.test('7. Strict preset & cache isolation + shared audio mixing policy (muting, 0-200%, Live Preview gain)', () => {
+    const os = require('os');
+    const { findAnyCachedSeparationDir, getSeparationCacheDir } = require('../services/audioSeparationService');
+    const { resolveAudioMixPolicy } = require('../services/ffmpeg/ffmpegAudioMixAndDucking');
+
+    const fakeMedia = path.join(os.tmpdir(), 'p0_cache_iso_probe.mp4');
+    // 1. Turbo vs Fight SFX cache dirs & suppression configs must never collide
+    const turboSup = getSeparationCacheDir(fakeMedia, 'mdx_extra', { suppressResiduals: true });
+    const turboNoSup = getSeparationCacheDir(fakeMedia, 'mdx_extra', { suppressResiduals: false });
+    const fightSup = getSeparationCacheDir(fakeMedia, 'htdemucs_fight_sfx', { suppressResiduals: true });
+    assert.notStrictEqual(turboSup, turboNoSup, 'suppressResiduals=true and false must use distinct caches');
+    assert.notStrictEqual(turboSup, fightSup, 'turbo and fight_sfx must never share cache directories');
+    assert.strictEqual(findAnyCachedSeparationDir(fakeMedia, 'fight_sfx').modelKey, 'htdemucs_fight_sfx');
+    assert.notStrictEqual(findAnyCachedSeparationDir(fakeMedia, 'turbo').modelKey, 'htdemucs_fight_sfx');
+
+    // 2. Auto-muted dialogue clips must NOT mute separated Demucs stems; explicit non-dialogue clip mute preserved
+    const clips = [
+      { start: 0, end: 5, isDialogue: true, isMuted: true },
+      { start: 5, end: 8, isDialogue: false, isMuted: true },
+    ];
+    const sepPolicy = resolveAudioMixPolicy({
+      bgVolume: 1.6,
+      khmerVolume: 1.5,
+      separationPreset: 'fight_sfx',
+      isSeparatedStem: true,
+      videoClips: clips,
+    });
+    assert.strictEqual(sepPolicy.safeBgVol, 1.6, 'must preserve 0-200% bgVolume without 100% clamp');
+    assert.strictEqual(sepPolicy.effectiveFightSfxOnly, true, 'fight_sfx preset must auto-enable Fight SFX policy');
+    assert.strictEqual(sepPolicy.effectiveMutedClips.length, 1, 'auto-muted dialogue clip must not mute separated stem');
+    assert.strictEqual(sepPolicy.effectiveMutedClips[0].start, 5, 'explicit non-dialogue mute must stay preserved');
+
+    // 3. Frontend Live Preview Web Audio gain + volume persistence wiring
+    const syncSrc = fs.readFileSync(path.join(__dirname, '../../frontend/src/components/player/usePlayerAudioSync.js'), 'utf8');
+    const storageSrc = fs.readFileSync(path.join(__dirname, '../../frontend/src/utils/projectStorage.js'), 'utf8');
+    assert.ok(syncSrc.includes('createDynamicsCompressor') && syncSrc.includes('createMediaElementSource'), 'Live Preview must amplify >100% via Web Audio GainNode + Peak Limiter');
+    assert.ok(storageSrc.includes("'duckingVolume'") && storageSrc.includes("'khmerVolume'"), 'user volume settings must persist across episode switching');
   });
 });
 

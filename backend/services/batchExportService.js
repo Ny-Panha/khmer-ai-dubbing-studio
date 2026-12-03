@@ -484,7 +484,7 @@ async function startBatchExportJob({
     episodeOverrides,
     exportOptions: {
       fightSfxOnly: effectivePlanFightSfx,
-      separationPreset: effectivePlanFightSfx ? 'fight_sfx' : (exportSettings?.separationPreset || 'turbo'),
+      separationPreset: effectivePlanFightSfx ? 'fight_sfx' : (exportSettings?.separationPreset || null),
     },
   });
 
@@ -823,7 +823,7 @@ async function runBatchExportWorker({
           soundMode,
           enableDemucs: epPlan.hasVoice && !youtubeSafeAudio ? (enableDemucs || hasPreSeparatedBgm) : false,
           separatedBgAudioPath: epPlan.hasVoice && !youtubeSafeAudio && hasPreSeparatedBgm ? epPlan.separatedBgAudioPath : null,
-          fightSfxOnly: epPlan.hasVoice && !youtubeSafeAudio ? fightSfxOnly : false,
+          fightSfxOnly: epPlan.hasVoice && !youtubeSafeAudio ? Boolean(fightSfxOnly || targetPreset === 'fight_sfx') : false,
           separationPreset: targetPreset,
           bgVolume: effectiveBgVolume,
           khmerVolume: effectiveKhmerVolume,

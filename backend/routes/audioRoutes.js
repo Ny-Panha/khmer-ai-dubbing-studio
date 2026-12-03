@@ -42,7 +42,7 @@ const {
   computeNextClipBudgets,
   resolveAutoFitNoOverlapPlacement,
 } = require("../utils/autoFitPlacement");
-const { createSynchronizedNarrationAudio, parseTimeToSec, autoStretchTtsAudio, getMediaDuration } = require("../services/ffmpegService");
+const { createSynchronizedNarrationAudio, parseTimeToSec, autoStretchTtsAudio, getMediaDuration, measureQuietStemMakeupFilter } = require("../services/ffmpegService");
 const audioSeparationService = require("../services/audioSeparationService");
 const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata } = require("../services/episodeService");
 const { getGeminiClient } = require("../services/geminiService");
@@ -1411,6 +1411,14 @@ router.post("/audio/separation-status", async (req, res) => {
       ? audioSeparationService.validateDemucsStems(found.cacheDir)
       : fs.existsSync(noVocalsPath);
     if (stemsValid && fs.existsSync(noVocalsPath)) {
+      if (typeof audioSeparationService.ensureCachedStemSfxRescued === "function") {
+        await audioSeparationService.ensureCachedStemSfxRescued(noVocalsPath, {
+          sfxOnly: (found.separationPreset || separationPreset) === "fight_sfx",
+        });
+      }
+      const stemMakeup = typeof measureQuietStemMakeupFilter === "function"
+        ? await measureQuietStemMakeupFilter(noVocalsPath)
+        : { gain: 1, boostDb: 0, meanDb: null, maxDb: null };
       let artifactJobId = null;
       try {
         const provPath = path.join(found.cacheDir, "provenance.json");
@@ -1429,6 +1437,9 @@ router.post("/audio/separation-status", async (req, res) => {
         cacheModelKey: found.modelKey,
         separationPreset: found.separationPreset || separationPreset || "turbo",
         jobId: artifactJobId,
+        stemMakeupGain: stemMakeup.gain,
+        stemMakeupBoostDb: stemMakeup.boostDb,
+        stemMeanDb: stemMakeup.meanDb,
       });
     }
     return res.json({

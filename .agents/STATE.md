@@ -2,12 +2,32 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-03 ~17:52 (UTC+7)
+- **Timestamp:** 2026-12-03 ~20:49 (UTC+7)
 - **Branch:** `chore/full-project-cleanup`
 
 ## Summary
 
-### Fix: Playback Micro-Stutter on 288-Clip `Auto-Cut by Subs` Timelines (`mx ah nis keang keang ot smmoth tt jg?`) ✅
+### P0 Fix: Restore Original Combat SFX & Separate Telegram (Demucs Turbo) / Facebook (Fight SFX) Audio Modes ✅
+
+1. **Historical Regression Audit (`ccc0918..e8fbced`):**
+   - `9df6ad2`: Introduced `fight_sfx` using ONLY `drums + 0.25*bass` + `-34 dB * 0.08` gate (throwing away `other` & `vocals` where >95% of near-mono donghua combat SFX live) AND added `'htdemucs_fight_sfx'` into non-strict `findAnyCachedSeparationDir()` fallbacks.
+   - `ab41973`: Softened Fight SFX gate (`-42 dB * 0.25`), but still dropped `other`/`vocals` combat impacts and left non-strict fallback cross-contamination.
+   - `de680fc`: Removed Fight SFX toggle in panels; `useVideoRender.js` hardcoded `fightSfxOnly: false`.
+   - `ccedd3f` & `8cf3b90`: Switched Turbo default to `mdx_extra` and auto-activated Demucs across Live Preview/Export; on near-mono action Donghua (`ep_1`/`ep_2`), both `mdx_extra` and `htdemucs` route 98% of combat SFX into `vocals.wav`, AND `apply_cross_adaptive_residual_suppression()` further cut `250-4200 Hz` by `-14 dB` during non-speech fighting SFX.
+   - `e8fbced`: Added `measureQuietStemMakeupFilter()` and `200%` slider, but boosting an already-stripped stem didn't recover deleted SFX, Live Preview (`usePlayerAudioSync.js`) still clamped `HTMLAudioElement.volume` at `1.0`, `buildDynamicDuckingFilter` still muted separated stems on auto-muted dialogue clips (`c.isMuted`), and Proxy Preview ignored `fight_sfx`.
+2. **Separation Quality & Strict Cache Isolation:**
+   - [`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py): Added `_compute_speech_frame_mask_torch()` (cepstral pitch salience + voice-band flatness + 2-of-5 sustained filter + `±300ms` hangover), speech-gated `apply_cross_adaptive_residual_suppression()`, chunked `apply_non_speech_sfx_rescue()` (`0.85x` normal / `0.90x` `sfx_only` + `<105 Hz` sub-bass `>= 0.80x`), chunked 2D median HPSS `extract_percussive_sfx_torch()` for Mode B (`--sfx_only`: `drums + 0.35*bass + 0.85*percussive(other) + non_speech_sfx_rescue(vocals)`, removing the `-42 dB` hard gate), and `--rescue_only` + `.sfx_rescued_v2`.
+   - [`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js): Strict mode isolation in `findAnyCachedSeparationDir()` (Turbo NEVER falls back to `fight_sfx`; `fight_sfx` NEVER falls back to Turbo), versioned `getSeparationCacheDir()` (`v3_fight_sfx_hpss` for Fight SFX, `sup`/`nosup` isolation), and deduplicated `ensureCachedStemSfxRescued()` (`~0.8s` lazy upgrade for existing Turbo caches, skipping `ffmpeg_fast`).
+3. **Shared Audio Policy, Muting Separation, Live Preview >100% Gain, & Preview/Export Parity:**
+   - [`ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js): Added shared `resolveAudioMixPolicy()` (ignores auto-muted dialogue clips `c.isDialogue && c.isMuted` on separated Demucs stems while preserving explicit user background mute & non-dialogue clip mute; auto-activates `effectiveFightSfxOnly` when `separationPreset === 'fight_sfx'`), and softened `buildFightSfxAudioFilter()` EQ/compand (`g=-6/-5`, `-36/-40`).
+   - [`ffmpegService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js), [`proxyPreviewRenderer.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/proxyPreviewRenderer.js), [`proxyPreviewService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/proxyPreviewService.js), [`videoRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js), [`batchExportService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/batchExportService.js), [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js): Unified Preview & Export on `resolveAudioMixPolicy()`, strict preset stem resolution, `proxy-4-*` cache key, and `/api/audio/separation-status` returning `stemMakeupGain` + `stemMeanDb`.
+   - [`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js), [`VideoPlayerPreview.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx), [`useVideoRender.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useVideoRender.js), [`useProxyPreview.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useProxyPreview.js), [`projectStorage.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/projectStorage.js): Routed Live Preview `cleanBgAudioRef` & `narrationAudioRef` through Web Audio `GainNode -> DynamicsCompressorNode` peak limiter for `0-200%` + `stemMakeupGain`, removed hardcoded `fightSfxOnly: false`, forwarded `isDialogue` in proxy snapshots, and added `'duckingVolume'`/`'khmerVolume'` to `STICKY_CUSTOMIZE_SETTING_KEYS`.
+4. **Verification:**
+   - Real-video E2E (`ep_2` `225-272s`): Mode A Telegram Export vs Proxy `-31.4/-6.8`, `-29.6/-0.6`, `-29.6/-4.1` (`0.0-0.1 dB` parity, unaffected by `isDialogue+isMuted` clip); Mode B Facebook Export vs Proxy `-42.1/-14.4` (OST suppressed `-10.7 dB`), `-32.7/-5.1`, `-34.3/-7.3` (`+20 to +32 dB` combat SFX recovery over OLD Mode B `-59..-62 dB`).
+   - `node --check`, `oxlint --quiet` (0 errors), `vite build` (`771ms` PASS), `node --test` across 8 suites (`demucs_worker_defaults` incl. Tests 6 & 7, `turbo_demucs_clean_bgm_speed`, `demucs_rerun_preset_isolation`, `fight_sfx_mode`, `youtube_safe_transform`, `timeline_voice_cut_mute_gap_simple`, `concat_playback_and_timeline`, `preview_playback_stability`): **45/45 PASS**.
+   - Live `POST /api/audio/separation-status` on `ep_2`: **200 OK** (`stemMakeupGain: 4.22`, `stemMeanDb: -42.5 dB`).
+
+### Previous: Playback Micro-Stutter on 288-Clip `Auto-Cut by Subs` Timelines (`mx ah nis keang keang ot smmoth tt jg?`) ✅
 
 1. **Root Cause:**
    - Because `ep_1` was still playing in **Live Multi-Clip mode** (`proxy-3` cache hadn't been built while playing), every segment crossing (`0.7s–1.2s`) triggered heavy main-thread UI churn:

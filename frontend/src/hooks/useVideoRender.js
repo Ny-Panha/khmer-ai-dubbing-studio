@@ -340,7 +340,7 @@ export function useVideoRender({
         duckingVolume: activeSettings?.duckingVolume ?? 0.15,
         khmerVolume: activeSettings?.khmerVolume ?? 1.3,
         enableDemucs: Boolean(activeSettings?.enableDemucs),
-        fightSfxOnly: false,
+        fightSfxOnly: Boolean(!activeSettings?.youtubeSafeAudio && activeSettings?.fightSfxOnly),
         enableCustomBgm: Boolean(activeSettings?.enableCustomBgm && (activeSettings?.customBgmPath || activeSettings?.customBgmUrl)),
         customBgmPath: activeSettings?.customBgmPath || null,
         customBgmUrl: activeSettings?.customBgmUrl || null,
@@ -535,9 +535,17 @@ export function useVideoRender({
         }
       }
 
+      const activeSepPreset = activeEpisode?.separationPreset || 'turbo';
       const epHasCleanBgm = Boolean(
         (activeEpisode?.isDemucsDone || activeEpisode?.hasDemucs) &&
-        (activeEpisode?.cleanBgmPath || activeEpisode?.bgmAudioUrl || activeEpisode?.separationArtifacts?.[activeEpisode?.separationPreset || 'turbo']?.bgmAudioUrl)
+        (activeEpisode?.separationArtifacts?.[activeSepPreset]?.bgmAudioUrl ||
+          activeEpisode?.separationArtifacts?.[activeSepPreset]?.cleanBgmPath ||
+          activeEpisode?.cleanBgmPath ||
+          activeEpisode?.bgmAudioUrl)
+      );
+      const effectiveFightSfxOnly = Boolean(
+        !activeSettings.youtubeSafeAudio &&
+        (activeSettings.fightSfxOnly || activeSepPreset === 'fight_sfx')
       );
       const result = await renderVideoApi({
         videoId: selectedVideo.videoId,
@@ -551,7 +559,8 @@ export function useVideoRender({
         duckingVolume: activeSettings.duckingVolume,
         khmerVolume: activeSettings.khmerVolume,
         enableDemucs: Boolean(!activeSettings.youtubeSafeAudio && (activeSettings.enableDemucs || epHasCleanBgm)),
-        fightSfxOnly: false,
+        separationPreset: effectiveFightSfxOnly ? 'fight_sfx' : activeSepPreset,
+        fightSfxOnly: effectiveFightSfxOnly,
         enableCustomBgm: Boolean(activeSettings.enableCustomBgm && (activeSettings.customBgmPath || activeSettings.customBgmUrl)),
         customBgmPath: activeSettings.customBgmPath || null,
         customBgmUrl: activeSettings.customBgmUrl || null,

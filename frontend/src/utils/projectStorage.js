@@ -86,6 +86,7 @@ export const STICKY_CUSTOMIZE_SETTING_KEYS = Object.freeze([
   'marqueeTextColor', 'antiTheftSize', 'antiTheftHeight', 'antiTheftBottomPercent', 'antiTheftBgStyle', 'antiTheftBlur',
   'enableWatermark', 'watermarkText', 'watermarkPosition', 'watermarkColor',
   'enableCustomBgm', 'customBgmUrl', 'customBgmPath', 'customBgmName', 'customBgmDuration',
+  'duckingVolume', 'khmerVolume',
 ]);
 
 export function normalizeVideoEditSettings(input, fallback = DEFAULT_VIDEO_EDIT_SETTINGS) {

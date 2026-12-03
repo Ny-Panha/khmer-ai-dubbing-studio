@@ -44,6 +44,7 @@ const {
   mergeTimeIntervals,
   buildDynamicDuckingFilter,
   buildFightSfxAudioFilter,
+  resolveAudioMixPolicy,
   measureQuietStemMakeupFilter,
   extractAudio,
   extractValidTimestamp,
@@ -344,7 +345,7 @@ function renderDubbedVideoWithDucking(options = {}) {
     if (isOriginalPassthrough) {
       if (hasCustomBgm) {
         args.push("-stream_loop", "-1", "-i", getSafeCliPath(customBgmPath));
-        const safeBgVol = Number.isFinite(Number(bgVolume)) ? Math.max(0, Math.min(1, Number(bgVolume))) : 0.15;
+        const safeBgVol = Number.isFinite(Number(bgVolume)) ? Math.max(0, Math.min(2, Number(bgVolume))) : 0.15;
         const trimPrefix = targetAudioDurSec > 0 ? `atrim=0:${targetAudioDurSec.toFixed(3)},asetpts=PTS-STARTPTS,` : "";
         filterComplexParts.push(
           `[1:a]${trimPrefix}${TTS_AUDIO_NORMALIZE_FILTER},volume=${safeBgVol.toFixed(3)}[final_audio]`
@@ -359,16 +360,26 @@ function renderDubbedVideoWithDucking(options = {}) {
     } else if (hasValidMasterAudio) {
       // 🚀 Fast Path: streamlined render using pre-synchronized master Khmer narration audio
       args.push("-i", getSafeCliPath(activeMasterAudio));
-      const safeBgVol = Number.isFinite(Number(bgVolume)) ? Math.max(0, Math.min(2, Number(bgVolume))) : 0.15;
-      const effectiveBgDuck = safeBgVol <= 0.005 ? 0 : safeBgVol;
-      const effectiveBgNormal = safeBgVol <= 0.005
-        ? 0
-        : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3)));
-      const buildBgGainFilter = (duckVol = effectiveBgDuck, normalVol = effectiveBgNormal) => (
+      const isSeparatedStem = Boolean(!youtubeSafeAudio && !hasCustomBgm && separatedBgAudioPath && fs.existsSync(separatedBgAudioPath));
+      const mixPolicy = resolveAudioMixPolicy({
+        bgVolume,
+        khmerVolume,
+        youtubeSafeAudio,
+        fightSfxOnly,
+        separationPreset: options.separationPreset || (fightSfxOnly ? "fight_sfx" : "turbo"),
+        isSeparatedStem,
+        isCustomBgm: hasCustomBgm,
+        videoClips: validClips,
+      });
+      const safeBgVol = mixPolicy.safeBgVol;
+      const effectiveBgDuck = mixPolicy.effectiveBgDuck;
+      const effectiveBgNormal = mixPolicy.effectiveBgNormal;
+      const effectiveFightSfxOnly = mixPolicy.effectiveFightSfxOnly;
+      const buildBgGainFilter = (duckVol = effectiveBgDuck, normalVol = effectiveBgNormal, clipsForMute = mixPolicy.effectiveMutedClips) => (
         safeBgVol <= 0.005
           ? "volume=0.0"
           : ((validSegments.length > 0 && soundMode === "ducking")
-              ? buildDynamicDuckingFilter(validSegments, duckVol, normalVol, validClips)
+              ? buildDynamicDuckingFilter(validSegments, duckVol, normalVol, clipsForMute)
               : `volume=${duckVol.toFixed(3)}`)
       );
 
@@ -424,14 +435,17 @@ function renderDubbedVideoWithDucking(options = {}) {
         // Input 1 = Khmer Master Narration
         // Input 2 = no_vocals.wav (Clean BGM & Sound Effects, Chinese dialogue stripped)
         args.push("-i", getSafeCliPath(separatedBgAudioPath));
+        if (safeBgVol > 0.005) {
+          await audioSeparationService.ensureCachedStemSfxRescued(separatedBgAudioPath);
+        }
         const stemMakeup = safeBgVol > 0.005
           ? await measureQuietStemMakeupFilter(separatedBgAudioPath)
           : { gain: 1, filter: "" };
-        const bgFilter = buildBgGainFilter();
-        const preFilter = (fightSfxOnly && safeBgVol > 0.005)
+        const bgFilter = buildBgGainFilter(effectiveBgDuck, effectiveBgNormal, mixPolicy.effectiveMutedClips);
+        const preFilter = (effectiveFightSfxOnly && safeBgVol > 0.005)
           ? `${buildFightSfxAudioFilter()},`
           : `${TTS_AUDIO_NORMALIZE_FILTER},`;
-        console.log(`[FFmpegService] ${fightSfxOnly ? '⚔️ Mixing Demucs + Fight SFX Only' : '🎚️ Mixing Demucs separated BGM'} (duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}, stemMakeup: ${stemMakeup.gain}x) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
+        console.log(`[FFmpegService] ${effectiveFightSfxOnly ? '⚔️ Mixing Demucs + Fight SFX Only' : '🎚️ Mixing Demucs separated BGM'} (duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}, stemMakeup: ${stemMakeup.gain}x) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
         filterComplexParts.push(
           `[2:a]${preFilter}${stemMakeup.filter}${bgFilter}[clean_bg]`,
           `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
@@ -1728,6 +1742,8 @@ module.exports = {
   normalizeYoutubeTransform,
   buildYoutubeTransformVideoFilterChain,
   buildDynamicDuckingFilter,
+  buildFightSfxAudioFilter,
+  resolveAudioMixPolicy,
   measureQuietStemMakeupFilter,
   renderDubbedVideoWithDucking,
   mergeVideosConcat,

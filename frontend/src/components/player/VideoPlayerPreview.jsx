@@ -160,6 +160,8 @@ function VideoPlayerPreview({
     narrationAudioRef,
     cleanBgAudioRef,
     cleanBgAudioUrl,
+    applyCleanBgGain,
+    applyNarrationGain,
     activeSegmentAudiosRef,
     currentTimeRef,
     isPlayingRef,
@@ -286,17 +288,16 @@ function VideoPlayerPreview({
           }
           // Only mute cleanBgAudio if it's not Custom BGM (Custom BGM should keep playing)
           if (cleanBgAudioRef.current && !isCustomBgmActive) {
-            cleanBgAudioRef.current.muted = true;
-            cleanBgAudioRef.current.volume = 0;
+            applyCleanBgGain(0, { isCustomBgm: false, muted: true });
           }
           return;
         }
-        const clamped = Math.min(1.0, Math.max(0, value));
-        const isDemucs = Boolean((cfg.voiceSettings?.enableDemucs || bgmAudioUrl) && cleanBgAudioRef.current);
+        const safeBg = Math.min(2.0, Math.max(0, Number(value) || 0));
+        const isDemucs = Boolean(isCustomBgmActive || ((cfg.voiceSettings?.enableDemucs || bgmAudioUrl) && cleanBgAudioRef.current));
         if (isDemucs && cleanBgAudioRef.current) {
-          cleanBgAudioRef.current.muted = clamped <= 0.001;
-          cleanBgAudioRef.current.volume = clamped;
+          applyCleanBgGain(safeBg, { isCustomBgm: isCustomBgmActive, muted: safeBg <= 0.005 });
         } else if (videoRef?.current) {
+          const clamped = Math.min(1.0, safeBg);
           videoRef.current.muted = clamped <= 0.001;
           videoRef.current.volume = clamped;
         }
@@ -307,8 +308,7 @@ function VideoPlayerPreview({
           webAudioSchedulerRef.current.setMasterVolume(value, isMuted);
         }
         if (narrationAudioRef.current) {
-          narrationAudioRef.current.muted = isMuted;
-          narrationAudioRef.current.volume = isMuted ? 0 : clamped;
+          applyNarrationGain(value, isMuted);
         }
         const activeAudios = activeSegmentAudiosRef.current || {};
         Object.values(activeAudios).forEach((item) => {
@@ -318,7 +318,7 @@ function VideoPlayerPreview({
         });
       }
     });
-  }, [videoRef]);
+  }, [videoRef, applyCleanBgGain, applyNarrationGain]);
 
   const episodeSourceKey = `${seriesId || ''}::${episodeId || ''}::${selectedVideo?.videoId || selectedVideo?.videoUrl || ''}`;
   const prevEpisodeSourceKeyRef = useRef(episodeSourceKey);

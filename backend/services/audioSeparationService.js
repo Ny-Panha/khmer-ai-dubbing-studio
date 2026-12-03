@@ -411,8 +411,14 @@ function resolvePythonBinary(env = process.env, platform = process.platform) {
   return isWin ? 'python' : 'python3';
 }
 
-function getSeparationCacheDir(audioPath, model = 'htdemucs') {
-  const version = 'v2_suppressed';
+function getSeparationCacheDir(audioPath, model = 'htdemucs', options = {}) {
+  const suppressResiduals = options?.suppressResiduals !== false;
+  const isFightSfxModel = String(model || '').toLowerCase().includes('fight_sfx');
+  // Isolate Fight SFX v3 (4-stem HPSS + non-speech SFX rescue) from legacy broken drums-only Fight SFX caches,
+  // and isolate suppressResiduals=false from suppressResiduals=true so configs never collide.
+  const version = isFightSfxModel
+    ? (suppressResiduals ? 'v3_fight_sfx_hpss' : 'v3_fight_sfx_hpss_nosup')
+    : (suppressResiduals ? 'v2_suppressed' : 'v2_nosup');
   try {
     const stat = fs.statSync(audioPath);
 
@@ -445,39 +451,43 @@ function getSeparationCacheDir(audioPath, model = 'htdemucs') {
 }
 
 /**
- * Find any existing valid Clean BGM separation cache directory across presets
- * (checks preferred preset first, then htdemucs, htdemucs_studio, mdx_extra_q, ffmpeg_fast).
+ * Find any existing valid Clean BGM separation cache directory for the requested mode.
+ * Strict isolation guarantee:
+ * - Fight SFX (`fight_sfx` / `htdemucs_fight_sfx`) NEVER reuses Demucs Turbo/Studio/FFmpeg caches.
+ * - Demucs Turbo / Studio / default NEVER reuses Fight SFX (`htdemucs_fight_sfx`) caches.
  */
 function findAnyCachedSeparationDir(audioPath, preferredPreset = null, options = {}) {
-  const strict = Boolean(options?.strict && preferredPreset);
-  if (strict) {
-    const cfg = resolveSeparationPresetConfig(preferredPreset);
+  const normalizedPreferred = preferredPreset ? String(preferredPreset).trim().toLowerCase() : null;
+  const strict = Boolean(options?.strict && normalizedPreferred);
+  if (strict || normalizedPreferred === 'fight_sfx') {
+    const cfg = resolveSeparationPresetConfig(normalizedPreferred || 'fight_sfx', options);
     return {
-      cacheDir: getSeparationCacheDir(audioPath, cfg.cacheModelKey),
+      cacheDir: getSeparationCacheDir(audioPath, cfg.cacheModelKey, options),
       modelKey: cfg.cacheModelKey,
       separationPreset: cfg.separationPreset,
     };
   }
   const candidates = [];
-  if (preferredPreset) {
-    const cfg = resolveSeparationPresetConfig(preferredPreset);
+  if (normalizedPreferred) {
+    const cfg = resolveSeparationPresetConfig(normalizedPreferred, options);
     candidates.push(cfg.cacheModelKey);
   }
-  for (const key of ['mdx_extra', 'htdemucs', 'htdemucs_fight_sfx', 'htdemucs_studio', 'mdx_extra_q', 'ffmpeg_fast']) {
+  // Never include 'htdemucs_fight_sfx' in non-fight_sfx fallback candidates
+  for (const key of ['mdx_extra', 'htdemucs', 'htdemucs_studio', 'mdx_extra_q', 'ffmpeg_fast']) {
     if (!candidates.includes(key)) candidates.push(key);
   }
   for (const modelKey of candidates) {
-    const dir = getSeparationCacheDir(audioPath, modelKey);
+    const dir = getSeparationCacheDir(audioPath, modelKey, options);
     if (fs.existsSync(path.join(dir, 'no_vocals.wav'))) {
-      const presetForKey = modelKey === 'htdemucs_fight_sfx'
-        ? 'fight_sfx'
-        : (modelKey === 'ffmpeg_fast' ? 'ffmpeg_fast' : (modelKey === 'htdemucs_studio' ? 'studio' : 'turbo'));
+      const presetForKey = modelKey === 'ffmpeg_fast'
+        ? 'ffmpeg_fast'
+        : (modelKey === 'htdemucs_studio' ? 'studio' : 'turbo');
       return { cacheDir: dir, modelKey, separationPreset: presetForKey };
     }
   }
-  const fallbackKey = candidates[0] || 'htdemucs';
-  const fallbackPreset = preferredPreset ? resolveSeparationPresetConfig(preferredPreset).separationPreset : 'turbo';
-  return { cacheDir: getSeparationCacheDir(audioPath, fallbackKey), modelKey: fallbackKey, separationPreset: fallbackPreset };
+  const fallbackKey = candidates[0] || 'mdx_extra';
+  const fallbackPreset = normalizedPreferred ? resolveSeparationPresetConfig(normalizedPreferred, options).separationPreset : 'turbo';
+  return { cacheDir: getSeparationCacheDir(audioPath, fallbackKey, options), modelKey: fallbackKey, separationPreset: fallbackPreset };
 }
 
 /**
@@ -1252,8 +1262,18 @@ async function separateAudio(options = {}) {
   const model = presetConfig.model;
   const separationPreset = presetConfig.separationPreset;
   const force = Boolean(options.force);
-  const targetDir = options.outputDir || getSeparationCacheDir(audioPath, presetConfig.cacheModelKey);
+  const targetDir = options.outputDir || getSeparationCacheDir(audioPath, presetConfig.cacheModelKey, {
+    suppressResiduals: options.suppressResiduals,
+  });
   os_mkdir_p(targetDir);
+  if (force) {
+    for (const staleMarker of ['.sfx_rescued_v1', '.sfx_rescued_v2']) {
+      try {
+        const mp = path.join(targetDir, staleMarker);
+        if (fs.existsSync(mp)) fs.unlinkSync(mp);
+      } catch (_) {}
+    }
+  }
 
   const cachedVocals = path.join(targetDir, 'vocals.wav');
   const cachedNoVocals = path.join(targetDir, 'no_vocals.wav');
@@ -1295,7 +1315,11 @@ async function separateAudio(options = {}) {
 
     const validation = await validateDemucsStems(cachedVocals, cachedNoVocals, sourceDuration);
     if (validation.valid) {
-      console.log(formatSeparationLog('✅ separation-completed', jobScope, { preset: separationPreset, isCached: true }));
+      const upgraded = await ensureCachedStemSfxRescued(cachedNoVocals, { sfxOnly: presetConfig.sfxOnly });
+      const finalNvSize = upgraded && fs.existsSync(cachedNoVocals)
+        ? fs.statSync(cachedNoVocals).size
+        : validation.noVocalsSizeBytes;
+      console.log(formatSeparationLog('✅ separation-completed', jobScope, { preset: separationPreset, isCached: true, sfxUpgraded: upgraded }));
       activeSeparationProgress.set(cleanKey, {
         progress: 100,
         status: 'completed',
@@ -1316,7 +1340,7 @@ async function separateAudio(options = {}) {
         vocalsPath: cachedVocals,
         noVocalsPath: cachedNoVocals,
         vocalsSizeBytes: validation.vocalsSizeBytes,
-        noVocalsSizeBytes: validation.noVocalsSizeBytes,
+        noVocalsSizeBytes: finalNvSize,
         vocalsDuration: validation.vocalsDuration,
         noVocalsDuration: validation.noVocalsDuration,
       };
@@ -1535,6 +1559,84 @@ function os_mkdir_p(dir) {
   }
 }
 
+const sfxRescueInFlight = new Map();
+
+/**
+ * Upgrade an existing cached Demucs separation stem (`no_vocals.wav`) once on disk
+ * to rescue non-speech fighting/action SFX misclassified into `vocals.wav` (~0.8s).
+ * Writes `.sfx_rescued_v1` inside the cache directory so subsequent calls are O(1) stat checks.
+ */
+async function ensureCachedStemSfxRescued(noVocalsPath, options = {}) {
+  if (!noVocalsPath || typeof noVocalsPath !== 'string') return false;
+  const resolvedNv = path.resolve(noVocalsPath);
+  if (path.basename(resolvedNv).toLowerCase() !== 'no_vocals.wav' || !fs.existsSync(resolvedNv)) {
+    return false;
+  }
+  const cacheDir = path.dirname(resolvedNv);
+  const vocalsPath = path.join(cacheDir, 'vocals.wav');
+  const markerPath = path.join(cacheDir, '.sfx_rescued_v2');
+  const legacyMarkerPath = path.join(cacheDir, '.sfx_rescued_v1');
+  // Must have a sibling vocals.wav (ffmpeg_fast & custom BGM do not) and not already be upgraded
+  if (!fs.existsSync(vocalsPath) || fs.existsSync(markerPath) || fs.existsSync(legacyMarkerPath)) {
+    return false;
+  }
+  // Scope automatic in-place upgrade strictly to Demucs separation cache directories (skip ffmpeg_fast)
+  const normDir = cacheDir.replace(/\\/g, '/').toLowerCase();
+  if (!normDir.includes('/cache/separation/') || normDir.endsWith('_ffmpeg_fast') || path.basename(normDir) === 'ffmpeg_fast') {
+    return false;
+  }
+  if (sfxRescueInFlight.has(resolvedNv)) {
+    return sfxRescueInFlight.get(resolvedNv);
+  }
+
+  const workerScript = path.join(__dirname, '../workers/demucs_worker.py');
+  if (!fs.existsSync(workerScript)) return false;
+
+  const isFightSfx = Boolean(options.sfxOnly) || normDir.endsWith('_htdemucs_fight_sfx') || path.basename(normDir) === 'htdemucs_fight_sfx';
+  const pythonBin = resolvePythonBinary();
+
+  const task = new Promise((resolve) => {
+    const args = [workerScript, '--audio', resolvedNv, '--output_dir', cacheDir, '--rescue_only'];
+    if (isFightSfx) args.push('--sfx_only');
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    try {
+      const child = spawn(pythonBin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch (_) {}
+        finish(false);
+      }, 60000);
+      let stdout = '';
+      child.stdout.on('data', (d) => { stdout += d.toString(); });
+      child.on('error', () => {
+        clearTimeout(timer);
+        finish(false);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0 && fs.existsSync(markerPath)) {
+          console.log(`[AudioSeparation] ⚔️ Rescued non-speech fighting/action SFX in cached stem: ${cacheDir}`);
+          finish(true);
+        } else {
+          if (stdout) console.warn(`[AudioSeparation] ⚠️ SFX rescue exit=${code}: ${stdout.slice(-200)}`);
+          finish(false);
+        }
+      });
+    } catch (_) {
+      finish(false);
+    }
+  }).finally(() => {
+    sfxRescueInFlight.delete(resolvedNv);
+  });
+
+  sfxRescueInFlight.set(resolvedNv, task);
+  return task;
+}
+
 // Ensure any active separation workers are killed on server shutdown or nodemon restart
 const cleanupActiveSeparations = () => {
   if (activeSeparationJobs.size > 0 || isDemucsRunning) {
@@ -1562,5 +1664,6 @@ module.exports = {
   resolvePythonBinary,
   computeDefaultCpuConfig,
   resolveSeparationPresetConfig,
+  ensureCachedStemSfxRescued,
 };
 

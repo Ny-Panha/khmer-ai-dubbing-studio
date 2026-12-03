@@ -408,7 +408,7 @@ router.post("/render-video", async (req, res) => {
       });
     }
 
-    const effectiveFightSfxOnly = Boolean(
+    const requestedFightSfx = Boolean(
       fightSfxOnly ||
       req.body?.voiceSettings?.fightSfxOnly ||
       rawYoutubeTransform?.fightSfxOnly
@@ -418,8 +418,11 @@ router.post("/render-video", async (req, res) => {
       : null;
     const explicitSepPreset = req.body?.separationPreset;
     const effectiveSeparationPreset = explicitSepPreset
-      ? String(explicitSepPreset)
-      : (effectiveFightSfxOnly ? "fight_sfx" : (epMetaForBgm?.separationPreset || "turbo"));
+      ? String(explicitSepPreset).trim().toLowerCase()
+      : (requestedFightSfx ? "fight_sfx" : String(epMetaForBgm?.separationPreset || "turbo").trim().toLowerCase());
+    const effectiveFightSfxOnly = Boolean(
+      !effectiveYoutubeTransform.youtubeSafeAudio && (requestedFightSfx || effectiveSeparationPreset === "fight_sfx")
+    );
     const artifactEntry = epMetaForBgm?.separationArtifacts?.[effectiveSeparationPreset] || null;
     const rawEpBgmRef = artifactEntry?.cleanBgmPath || artifactEntry?.bgmAudioUrl || epMetaForBgm?.cleanBgmPath || epMetaForBgm?.bgmAudioUrl || null;
     const resolvedEpBgmPath = rawEpBgmRef ? resolveMediaFile(rawEpBgmRef) : null;

@@ -15,7 +15,7 @@ function buildBody(videoUrl, clips, segments, settings, aspectRatio, logo, stem,
     videoUrl,
     clips: (clips || [])
       .filter(c => c && Number.isFinite(c.start) && Number.isFinite(c.end) && c.start >= 0 && c.end > c.start)
-      .map(c => pick(c, ['start', 'end', 'sourceStart', 'sourceEnd', 'isMuted'])),
+      .map(c => pick(c, ['start', 'end', 'sourceStart', 'sourceEnd', 'isMuted', 'isDialogue'])),
     segments: (segments || []).map(v => {
       const audio = pick(v, audioFields);
       if (!audio.audioPath && !audio.audioUrl && v.audioFile) audio.audioFile = v.audioFile;

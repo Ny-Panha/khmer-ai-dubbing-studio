@@ -693,13 +693,59 @@ function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.15, bgNormalVolume
 function buildFightSfxAudioFilter() {
   return [
     "aformat=sample_rates=44100:channel_layouts=stereo",
-    "equalizer=f=900:t=q:w=1.1:g=-9",
-    "equalizer=f=2400:t=q:w=1.1:g=-8",
-    "compand=attacks=0.005:decays=0.14:points=-70/-70|-32/-38|-20/-20|0/-2",
+    "equalizer=f=900:t=q:w=1.1:g=-6",
+    "equalizer=f=2400:t=q:w=1.1:g=-5",
+    "compand=attacks=0.005:decays=0.14:points=-70/-70|-36/-40|-22/-22|0/-2",
     "asetrate=44100*1.06",
     "atempo=0.943396",
     "aresample=44100",
   ].join(",");
+}
+
+/**
+ * Shared audio mixing policy used by both Proxy Preview and Final Export so
+ * gain scaling, ducking ratios, Fight SFX activation, and clip-mute handling stay identical.
+ *
+ * Rule: Automatically muted dialogue clips (`c.isDialogue && c.isMuted`) mute ONLY the raw
+ * original Chinese video track (`[0:a]`), NEVER separated Demucs BGM/SFX tracks.
+ * Explicit user background mute (`bgVolume <= 0.005`, `youtubeSafeAudio`, or non-dialogue clip mute) is preserved.
+ */
+function resolveAudioMixPolicy({
+  bgVolume = 0.15,
+  khmerVolume = 1.3,
+  youtubeSafeAudio = false,
+  fightSfxOnly = false,
+  separationPreset = "turbo",
+  isSeparatedStem = false,
+  isCustomBgm = false,
+  videoClips = [],
+} = {}) {
+  const rawBg = Number(bgVolume);
+  const safeBgVol = Number.isFinite(rawBg) ? Math.max(0, Math.min(2.0, rawBg)) : 0.15;
+  const effectiveBgDuck = safeBgVol <= 0.005 ? 0 : safeBgVol;
+  const effectiveBgNormal = safeBgVol <= 0.005
+    ? 0
+    : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3)));
+  const rawKhmer = Number(khmerVolume);
+  const safeKhmerVol = Number.isFinite(rawKhmer) ? Math.max(0, Math.min(3.0, rawKhmer)) : 1.3;
+  const normalizedPreset = String(separationPreset || "turbo").trim().toLowerCase();
+  const effectiveFightSfxOnly = Boolean(
+    !youtubeSafeAudio && !isCustomBgm && (fightSfxOnly || normalizedPreset === "fight_sfx")
+  );
+  const clipsArr = Array.isArray(videoClips) ? videoClips : [];
+  // On separated Demucs stems, auto-muted dialogue clips must NOT mute BGM/SFX; only explicit non-dialogue clip mutes apply.
+  const effectiveMutedClips = isSeparatedStem && !isCustomBgm
+    ? clipsArr.filter((c) => c && c.isMuted && !c.isDialogue)
+    : clipsArr;
+  return {
+    safeBgVol,
+    effectiveBgDuck,
+    effectiveBgNormal,
+    safeKhmerVol,
+    separationPreset: normalizedPreset,
+    effectiveFightSfxOnly,
+    effectiveMutedClips,
+  };
 }
 
 
@@ -1604,6 +1650,7 @@ module.exports = {
   mergeTimeIntervals,
   buildDynamicDuckingFilter,
   buildFightSfxAudioFilter,
+  resolveAudioMixPolicy,
   measureQuietStemMakeupFilter,
   extractAudio,
   extractValidTimestamp,
