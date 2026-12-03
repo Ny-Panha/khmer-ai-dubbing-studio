@@ -31,6 +31,7 @@ function AudioDuckingPanel({
   isPlayingTest,
   onToggleTest,
   previewAudioUrl,
+  hasCleanBgm = false,
 }) {
   const [draftDucking, setDraftDucking] = useState(null);
   const [draftKhmer, setDraftKhmer] = useState(null);
@@ -363,6 +364,54 @@ function AudioDuckingPanel({
               lineHeight: 1.45,
             }}>
               YouTube Safe Audio កំពុងបើក — ភ្លេងដើមត្រូវបានបិទ 100%
+            </div>
+          )}
+
+          {/* Explicit Clean BGM (Demucs) vs Original Audio Switch */}
+          {!isCustomBgmLoopActive && !isMutedByYtSafe && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: '7px 9px',
+                marginBottom: 10,
+                borderRadius: 'var(--radius-sm)',
+                background: settings?.enableDemucs ? 'rgba(56, 189, 248, 0.08)' : 'var(--bg-secondary-panel)',
+                border: `1px solid ${settings?.enableDemucs ? 'rgba(56, 189, 248, 0.35)' : 'var(--border-subtle)'}`,
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                <span style={{ fontSize: '11.5px', fontWeight: 700, color: 'var(--text-primary)' }}>
+                  AI Clean BGM (Demucs)
+                </span>
+                <span style={{ fontSize: '10px', color: 'var(--text-dim)', lineHeight: 1.3 }}>
+                  {settings?.enableDemucs
+                    ? (hasCleanBgm ? 'បើក៖ ប្រើ Clean BGM + ការពារ Combat SFX' : 'បើក៖ រង់ចាំបំបែក Demucs BGM')
+                    : 'បិទ៖ ប្រើសំឡេងដើមពេញ + Smart Ducking'}
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="btn-toggle-enable-demucs"
+                onClick={() => onSettingChange('enableDemucs', !settings?.enableDemucs)}
+                style={{
+                  minWidth: 62,
+                  height: 26,
+                  padding: '0 10px',
+                  borderRadius: 4,
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: settings?.enableDemucs ? 'rgba(56, 189, 248, 0.22)' : 'rgba(255,255,255,0.04)',
+                  border: `1px solid ${settings?.enableDemucs ? 'rgba(56, 189, 248, 0.55)' : 'var(--border-subtle)'}`,
+                  color: settings?.enableDemucs ? '#7DD3FC' : 'var(--text-secondary)',
+                  flexShrink: 0,
+                }}
+              >
+                {settings?.enableDemucs ? 'បើក ON' : 'បិទ OFF'}
+              </button>
             </div>
           )}
 

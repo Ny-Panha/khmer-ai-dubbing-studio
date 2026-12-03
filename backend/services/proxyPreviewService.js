@@ -39,6 +39,7 @@ function dependencies(input) {
 }
 
 function stemReference(ep, settings = {}) {
+  if (settings?.enableDemucs === false) return null;
   if (!(ep?.isDemucsDone || ep?.hasDemucs)) return null;
   const targetPreset = String(
     settings?.fightSfxOnly ? 'fight_sfx' : (settings?.separationPreset || ep?.separationPreset || 'turbo')
@@ -92,7 +93,8 @@ function status(seriesId, episodeId, id) {
     job.checkAfter = Date.now() + 5000;
     try {
       const ep = getSeriesMetadata(seriesId)?.episodes?.find(e => String(e.id) === episodeId);
-      if (!ep || stemReference(ep) !== job.stemReference || fingerprint(job.files) !== job.fingerprint) job.state = 'stale';
+      const jobSettings = job.input?.settings || {};
+      if (!ep || stemReference(ep, jobSettings) !== job.stemReference || fingerprint(job.files) !== job.fingerprint) job.state = 'stale';
     } catch { job.state = 'stale'; }
   }
   if (job.state === 'stale') return { state: 'stale', revision: job.id };
@@ -250,7 +252,7 @@ function request(seriesId, episodeId, snapshot) {
   const effectiveFightSfxOnly = Boolean(!settings?.youtubeSafeAudio && !customBgmRef && (settings?.fightSfxOnly || effectiveSeparationPreset === 'fight_sfx'));
   if (customBgmRef) {
     try { stem = mediaPath(customBgmRef); } catch (e) { /* missing custom bgm is non-fatal */ }
-  } else if (!snapshot?.settings?.youtubeSafeAudio) {
+  } else if (!snapshot?.settings?.youtubeSafeAudio && settings?.enableDemucs !== false) {
     try { stem = mediaPath(stemReference(ep, { ...settings, separationPreset: effectiveSeparationPreset, fightSfxOnly: effectiveFightSfxOnly })); } catch (e) { /* stem missing is non-fatal */ }
   }
   if (!Array.isArray(rawClips) || !Array.isArray(segments) || !settings ||
@@ -276,7 +278,10 @@ function request(seriesId, episodeId, snapshot) {
   if (silentSegments.length) input.silentSegments = silentSegments;
   const files = dependencies(input);
   const signature = fingerprint(files);
-  const cacheVersion = settings.youtubeSafeAudio ? 'proxy-4-ytsafe' : `proxy-4-${effectiveSeparationPreset}`;
+  const demucsModeTag = customBgmRef
+    ? 'custombgm'
+    : (settings?.enableDemucs === false ? 'orig' : effectiveSeparationPreset);
+  const cacheVersion = settings.youtubeSafeAudio ? 'proxy-5-ytsafe' : `proxy-5-${demucsModeTag}`;
   const id = crypto.createHash('sha256').update(cacheVersion).update(JSON.stringify(input)).update(signature).digest('hex');
   const existing = latest.get(dir);
 

@@ -536,13 +536,6 @@ export function useVideoRender({
       }
 
       const activeSepPreset = activeEpisode?.separationPreset || 'turbo';
-      const epHasCleanBgm = Boolean(
-        (activeEpisode?.isDemucsDone || activeEpisode?.hasDemucs) &&
-        (activeEpisode?.separationArtifacts?.[activeSepPreset]?.bgmAudioUrl ||
-          activeEpisode?.separationArtifacts?.[activeSepPreset]?.cleanBgmPath ||
-          activeEpisode?.cleanBgmPath ||
-          activeEpisode?.bgmAudioUrl)
-      );
       const effectiveFightSfxOnly = Boolean(
         !activeSettings.youtubeSafeAudio &&
         (activeSettings.fightSfxOnly || activeSepPreset === 'fight_sfx')
@@ -558,7 +551,7 @@ export function useVideoRender({
         fullAudioPath,
         duckingVolume: activeSettings.duckingVolume,
         khmerVolume: activeSettings.khmerVolume,
-        enableDemucs: Boolean(!activeSettings.youtubeSafeAudio && (activeSettings.enableDemucs || epHasCleanBgm)),
+        enableDemucs: Boolean(!activeSettings.youtubeSafeAudio && activeSettings.enableDemucs),
         separationPreset: effectiveFightSfxOnly ? 'fight_sfx' : activeSepPreset,
         fightSfxOnly: effectiveFightSfxOnly,
         enableCustomBgm: Boolean(activeSettings.enableCustomBgm && (activeSettings.customBgmPath || activeSettings.customBgmUrl)),

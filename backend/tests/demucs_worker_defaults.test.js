@@ -173,5 +173,108 @@ test('Demucs Worker Defaults & Service Inheritance', async (t) => {
     assert.ok(syncSrc.includes('createDynamicsCompressor') && syncSrc.includes('createMediaElementSource'), 'Live Preview must amplify >100% via Web Audio GainNode + Peak Limiter');
     assert.ok(storageSrc.includes("'duckingVolume'") && storageSrc.includes("'khmerVolume'"), 'user volume settings must persist across episode switching');
   });
+
+  await t.test('8. Multi-model Demucs progress tracker (mdx_extra 4-model ensemble) stays strictly monotonic without 99%->1% resets', () => {
+    const { getDemucsModelPassCount, createDemucsProgressTracker } = require('../services/audioSeparationService');
+
+    assert.strictEqual(getDemucsModelPassCount('mdx_extra'), 4);
+    assert.strictEqual(getDemucsModelPassCount('mdx_extra_q'), 4);
+    assert.strictEqual(getDemucsModelPassCount('htdemucs_ft'), 4);
+    assert.strictEqual(getDemucsModelPassCount('htdemucs'), 1);
+
+    // Simulate all 4 sub-models emitting 1% -> 50% -> 99% -> 100%
+    const tracker = createDemucsProgressTracker('mdx_extra');
+    const rawSequence = [
+      1, 50, 99, 100, // Pass 1
+      1, 50, 99, 100, // Pass 2
+      1, 50, 99, 100, // Pass 3
+      1, 50, 99, 100, // Pass 4
+    ];
+    let prevPct = 0;
+    const seenPasses = new Set();
+    let lastState = null;
+    for (const raw of rawSequence) {
+      const state = tracker(raw);
+      assert.ok(state.pct >= prevPct, `Progress must never drop backwards (${prevPct}% -> ${state.pct}%)`);
+      prevPct = state.pct;
+      seenPasses.add(state.currentPass);
+      lastState = state;
+    }
+    assert.deepStrictEqual([...seenPasses], [1, 2, 3, 4]);
+    assert.strictEqual(lastState.pct, 96);
+    assert.strictEqual(lastState.currentPass, 4);
+  });
+
+  await t.test('9. Explicit enableDemucs:false is respected across backend & frontend + post-ducking limiter preserves combat peaks', async () => {
+    const os = require('os');
+    const { execFileSync } = require('child_process');
+    const { FFMPEG_PATH } = require('../services/ffmpeg/ffmpegProbeAndFrames');
+    const { renderProxy } = require('../services/proxyPreviewRenderer');
+
+    // A. Static wiring checks: no unconditional (enableDemucs || bgmAudioUrl) / (enableDemucs || epHasCleanBgm) overrides
+    const filesToCheck = [
+      ['backend/routes/videoRoutes.js', /enableDemucs\s*\|\|\s*epBgmMatchesPreset/],
+      ['backend/services/batchExportService.js', /enableDemucs\s*\|\|\s*hasPreSeparatedBgm/],
+      ['frontend/src/hooks/useVideoRender.js', /enableDemucs\s*\|\|\s*epHasCleanBgm/],
+      ['frontend/src/components/player/VideoPlayerPreview.jsx', /enableDemucs\s*\|\|\s*bgmAudioUrl/],
+      ['frontend/src/components/player/usePlayerAudioSync.js', /enableDemucs\s*\|\|\s*(bgmAudioUrl|bgUrl)/],
+      ['frontend/src/hooks/useSeriesManager.js', /enableDemucs:\s*epHasCleanBgm\b/],
+    ];
+    for (const [rel, forbiddenPattern] of filesToCheck) {
+      const content = fs.readFileSync(path.join(__dirname, '../..', rel), 'utf8');
+      assert.strictEqual(
+        forbiddenPattern.test(content),
+        false,
+        `${rel} must never force Demucs ON when user explicitly disabled enableDemucs`
+      );
+    }
+
+    const proxySvcSrc = fs.readFileSync(path.join(__dirname, '../services/proxyPreviewService.js'), 'utf8');
+    assert.ok(proxySvcSrc.includes("settings?.enableDemucs === false"), 'proxyPreviewService must return null stem when enableDemucs is false');
+
+    const duckPanelSrc = fs.readFileSync(path.join(__dirname, '../../frontend/src/components/voice/AudioDuckingPanel.jsx'), 'utf8');
+    assert.ok(duckPanelSrc.includes('btn-toggle-enable-demucs'), 'AudioDuckingPanel must expose explicit enableDemucs toggle');
+
+    const syncSrc = fs.readFileSync(path.join(__dirname, '../../frontend/src/components/player/usePlayerAudioSync.js'), 'utf8');
+    assert.ok(syncSrc.includes('[bgGainGraphRef, narrationGainGraphRef]'), 'Live Preview must resume gain-graph AudioContexts on play/seek/unlock');
+
+      // B. Real FFmpeg post-ducking limiter test:
+      // Quiet ambient stem (-48 dB) + sharp 16ms combat impact (-3.7 dB peak at t=2.0s) across 20s -> mean ~ -38 dB (makeup ~ 2.5x).
+      // With duckingVolume = 0.15 (normal = 0.21): pre-ducking limiter crushes peak to 0.89 * 0.21 = 0.187 (~6127 int16);
+      // post-ducking limiter keeps 0.65 * (0.21 * makeup) >= 0.31 (~10150+ int16)!
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd_post_duck_lim_'));
+      try {
+        const videoPath = path.join(tmpDir, 'src.mp4');
+        const stemPath = path.join(tmpDir, 'stem.wav');
+        const run = (args) => execFileSync(FFMPEG_PATH, ['-loglevel', 'error', '-nostdin', '-y', ...args], { windowsHide: true });
+
+        run([
+          '-f', 'lavfi', '-i', 'color=c=black:s=160x90:r=30:d=3.0',
+          '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo:d=3.0',
+          '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', videoPath,
+        ]);
+        run([
+          '-f', 'lavfi',
+          '-i', "aevalsrc=exprs='if(lt(abs(t-2.0),0.008),0.65*sin(2*PI*220*t),0.004*sin(2*PI*180*t))|if(lt(abs(t-2.0),0.008),0.65*sin(2*PI*220*t),0.004*sin(2*PI*180*t))':s=44100:d=20",
+          stemPath,
+        ]);
+
+        await renderProxy({
+          source: videoPath,
+          stem: stemPath,
+          clips: [],
+          voices: [],
+          settings: { aspectRatio: '16:9', duckingVolume: 0.15, youtubeSafeAudio: false, enableDemucs: true },
+        }, tmpDir, 'post-duck-limiter-test');
+
+        const outProxy = path.join(tmpDir, 'preview.mp4');
+        const pcm = run(['-ss', '1.90', '-t', '0.25', '-i', outProxy, '-vn', '-ac', '1', '-f', 's16le', '-']);
+        let maxSample = 0;
+        for (let i = 0; i < pcm.length; i += 2) maxSample = Math.max(maxSample, Math.abs(pcm.readInt16LE(i)));
+        assert.ok(maxSample > 8500, `Expected post-ducking limiter to preserve combat burst peak > 8500, got ${maxSample}`);
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+      }
+  });
 });
 

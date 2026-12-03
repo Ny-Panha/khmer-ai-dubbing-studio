@@ -433,7 +433,7 @@ router.post("/render-video", async (req, res) => {
     );
 
     const effectiveEnableDemucs = Boolean(
-      !effectiveYoutubeTransform.youtubeSafeAudio && (enableDemucs || epBgmMatchesPreset)
+      !effectiveYoutubeTransform.youtubeSafeAudio && enableDemucs
     );
 
     let renderResult;
@@ -447,7 +447,7 @@ router.post("/render-video", async (req, res) => {
         soundMode,
         enableDemucs: effectiveEnableDemucs,
         separationPreset: effectiveSeparationPreset,
-        ...(epBgmMatchesPreset ? { separatedBgAudioPath: resolvedEpBgmPath } : {}),
+        ...(effectiveEnableDemucs && epBgmMatchesPreset ? { separatedBgAudioPath: resolvedEpBgmPath } : {}),
         fightSfxOnly: effectiveFightSfxOnly,
         bgVolume: effectiveBgVolume,
         khmerVolume: effectiveKhmerVolume,

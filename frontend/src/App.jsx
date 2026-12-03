@@ -655,7 +655,7 @@ export default function App() {
     active: !isHomeRoute && previewMode === 'proxy', videoRef,
     stem: (voiceSettings?.enableCustomBgm && (voiceSettings?.customBgmUrl || voiceSettings?.customBgmPath))
       ? (voiceSettings.customBgmUrl || voiceSettings.customBgmPath)
-      : (resolvedStudioBgm?.cleanBgmPath || resolvedStudioBgm?.bgmAudioUrl || null),
+      : (voiceSettings?.enableDemucs ? (resolvedStudioBgm?.cleanBgmPath || resolvedStudioBgm?.bgmAudioUrl || null) : null),
   });
   const sourceProxy = useSourceProxy({
     seriesId: series.seriesId,

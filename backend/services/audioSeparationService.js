@@ -916,6 +916,41 @@ function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig)
   });
 }
 
+function getDemucsModelPassCount(model = 'htdemucs') {
+  const m = String(model || '').trim().toLowerCase();
+  // BagOfModels ensembles emit a separate 0%->100% tqdm bar per sub-model
+  if (m === 'mdx_extra' || m === 'mdx_extra_q' || m === 'mdx' || m === 'mdx_q' || m === 'htdemucs_ft') {
+    return 4;
+  }
+  return 1;
+}
+
+function createDemucsProgressTracker(model = 'htdemucs') {
+  const totalPasses = getDemucsModelPassCount(model);
+  let currentPass = 1;
+  let lastRawPct = 0;
+  let maxCombinedPct = 1;
+
+  return function update(rawPctInput) {
+    const rawPct = Math.min(100, Math.max(0, Number(rawPctInput) || 0));
+    if (totalPasses > 1 && lastRawPct >= 75 && rawPct <= 25 && currentPass < totalPasses) {
+      currentPass += 1;
+    }
+    lastRawPct = rawPct;
+    const rawCombined = totalPasses > 1
+      ? Math.min(96, Math.max(1, Math.round((((currentPass - 1) + rawPct / 100) / totalPasses) * 96)))
+      : Math.min(98, Math.max(1, Math.round(rawPct * 0.98)));
+    const pct = Math.max(maxCombinedPct, rawCombined);
+    maxCombinedPct = pct;
+    return {
+      pct,
+      currentPass,
+      totalPasses,
+      rawPct,
+    };
+  };
+}
+
 function executeDemucsWorker(options, targetDir, cleanKey) {
   const presetConfig = resolveSeparationPresetConfig(options.separationPreset, options);
   if (presetConfig.engine === 'ffmpeg_fast') {
@@ -1054,6 +1089,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
 
     let stdoutData = '';
     let stderrData = '';
+    const trackDemucsProgress = createDemucsProgressTracker(model);
 
     child.stdout.on('data', (d) => {
       stdoutData += d.toString('utf8');
@@ -1063,10 +1099,14 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       const chunk = d.toString('utf8');
       stderrData += chunk;
       // Demucs outputs progress percentage in stderr (e.g., "Separating track ... 45%")
+      // BagOfModels (mdx_extra / mdx_extra_q / htdemucs_ft) emits 4 separate 0->100% bars;
+      // normalize into a single smooth monotonic 1%->96% progress across all sub-models.
       if (chunk.includes('%')) {
-        const match = chunk.match(/(\d+)%/);
+        const matches = [...chunk.matchAll(/(\d+)%/g)];
+        const match = matches.length > 0 ? matches[matches.length - 1] : null;
         if (match) {
-          const pct = Math.min(99, Math.max(1, parseInt(match[1], 10)));
+          const { pct, currentPass, totalPasses } = trackDemucsProgress(parseInt(match[1], 10));
+          const passSuffix = totalPasses > 1 ? ` (Model ${currentPass}/${totalPasses})` : '';
           const existing = activeSeparationProgress.get(cleanKey);
           const curLogs = Array.isArray(existing?.logs) ? [...existing.logs] : [];
           const lastLog = curLogs[curLogs.length - 1];
@@ -1074,19 +1114,19 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
             curLogs.push({
               time: new Date().toLocaleTimeString(),
               progress: pct,
-              message: `⏳ Demucs Progress: ${pct}%`,
+              message: `⏳ Demucs Progress: ${pct}%${passSuffix}`,
             });
           }
           activeSeparationProgress.set(cleanKey, {
             progress: pct,
             status: 'separating',
-            message: `Demucs Separation: ${pct}%`,
+            message: `Demucs Separation: ${pct}%${passSuffix}`,
             model,
             separationPreset,
             jobId,
             logs: curLogs.slice(-60),
           });
-          console.log(`[AudioSeparation] ⏳ Demucs Progress: ${pct}%`);
+          console.log(`[AudioSeparation] ⏳ Demucs Progress: ${pct}%${passSuffix}`);
           if (onProgress) {
             onProgress({ phase: 'separating', progress: pct, message: chunk.trim() });
           }
@@ -1267,7 +1307,7 @@ async function separateAudio(options = {}) {
   });
   os_mkdir_p(targetDir);
   if (force) {
-    for (const staleMarker of ['.sfx_rescued_v1', '.sfx_rescued_v2']) {
+    for (const staleMarker of ['.sfx_rescued_v1', '.sfx_rescued_v2', '.sfx_rescued_v3']) {
       try {
         const mp = path.join(targetDir, staleMarker);
         if (fs.existsSync(mp)) fs.unlinkSync(mp);
@@ -1574,10 +1614,9 @@ async function ensureCachedStemSfxRescued(noVocalsPath, options = {}) {
   }
   const cacheDir = path.dirname(resolvedNv);
   const vocalsPath = path.join(cacheDir, 'vocals.wav');
-  const markerPath = path.join(cacheDir, '.sfx_rescued_v2');
-  const legacyMarkerPath = path.join(cacheDir, '.sfx_rescued_v1');
-  // Must have a sibling vocals.wav (ffmpeg_fast & custom BGM do not) and not already be upgraded
-  if (!fs.existsSync(vocalsPath) || fs.existsSync(markerPath) || fs.existsSync(legacyMarkerPath)) {
+  const markerPath = path.join(cacheDir, '.sfx_rescued_v3');
+  // Upgrade stems once to v3 (even if previously stamped with v1/v2); v3 is idempotent via existing_ratio guard.
+  if (!fs.existsSync(vocalsPath) || fs.existsSync(markerPath)) {
     return false;
   }
   // Scope automatic in-place upgrade strictly to Demucs separation cache directories (skip ffmpeg_fast)
@@ -1664,6 +1703,8 @@ module.exports = {
   resolvePythonBinary,
   computeDefaultCpuConfig,
   resolveSeparationPresetConfig,
+  getDemucsModelPassCount,
+  createDemucsProgressTracker,
   ensureCachedStemSfxRescued,
 };
 

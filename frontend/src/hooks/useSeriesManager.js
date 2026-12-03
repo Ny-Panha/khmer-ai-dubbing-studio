@@ -384,20 +384,25 @@ export function useSeriesManager({
         cleanRv && isRenderedYoutubeTransformMismatch(cleanRv, resolvedVe) ? null : cleanRv
       );
     }
-    const epHasCleanBgm = Boolean(
-      (ep.isDemucsDone || ep.hasDemucs) &&
-      (ep.cleanBgmPath || ep.bgmAudioUrl || ep.separationArtifacts?.[ep.separationPreset || 'turbo']?.bgmAudioUrl)
-    );
     if (cb.setVoiceSettings) {
-      cb.setVoiceSettings((prev) => ({
-        ...resolveStickyVoiceSettings({
+      const savedGlobal = loadSavedVoiceSettings();
+      cb.setVoiceSettings((prev) => {
+        const resolved = resolveStickyVoiceSettings({
           prevSettings: prev,
-          savedGlobalSettings: loadSavedVoiceSettings(),
+          savedGlobalSettings: savedGlobal,
           episodeVoiceSettings: ep.voiceSettings || null,
           resolvedVideoEditSettings: resolvedVe,
-        }),
-        enableDemucs: epHasCleanBgm,
-      }));
+        });
+        const hasExplicitEpDemucs = typeof ep.voiceSettings?.enableDemucs === 'boolean';
+        const hasExplicitGlobalDemucs = typeof savedGlobal?.enableDemucs === 'boolean';
+        const resolvedEnableDemucs = hasExplicitEpDemucs
+          ? ep.voiceSettings.enableDemucs
+          : (hasExplicitGlobalDemucs ? savedGlobal.enableDemucs : Boolean(resolved.enableDemucs));
+        return {
+          ...resolved,
+          enableDemucs: Boolean(resolvedEnableDemucs),
+        };
+      });
     }
     if (cb.setMediaAssets) {
       if (ep.video) {

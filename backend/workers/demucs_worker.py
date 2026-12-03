@@ -211,9 +211,9 @@ def _compute_speech_frame_mask_torch(torch_mod, z_voc_mono, sr, n_fft=2048):
     ).float()
     # 2-of-5 frames (~58ms) rejects single-frame impact spikes while keeping every voiced syllable
     voiced_sustained = (F_nn.avg_pool1d(voiced.view(1, 1, -1), 5, 1, 2) >= 0.39).float()
-    # +/-300ms hangover (~53 frames at 86fps) covers adjacent unvoiced consonants & micro-pauses
-    speech_hang = F_nn.max_pool1d(voiced_sustained, 53, 1, 26).view(-1)
-    speech_prob = F_nn.avg_pool1d(speech_hang.view(1, 1, -1), 9, 1, 4).view(-1)
+    # +/-150ms hangover (~27 frames at 86fps) covers adjacent unvoiced consonants without blanketing combat gaps
+    speech_hang = F_nn.max_pool1d(voiced_sustained, 27, 1, 13).view(-1)
+    speech_prob = F_nn.avg_pool1d(speech_hang.view(1, 1, -1), 7, 1, 3).view(-1)
     return speech_prob, freqs
 
 
@@ -281,14 +281,36 @@ def apply_non_speech_sfx_rescue(
                     return_complex=True,
                 )
                 speech_prob, freqs = _compute_speech_frame_mask_torch(torch_mod, z_voc_mono, sr, n_fft)
+
+                # 2D HPSS percussive mask on mono vocals to rescue sharp metallic clashes / impacts (>5.2 kHz)
+                # even when dialogue overlaps a fight scene, without leaking vocal formants (250-3800 Hz).
+                F_nn = torch_mod.nn.functional
+                mag3 = z_voc_mono.abs()
+                pad_t = F_nn.pad(mag3, (6, 6, 0, 0), mode="reflect")[0]
+                h_med = pad_t.unfold(-1, 13, 1).median(dim=-1).values
+                pad_f = F_nn.pad(mag3, (0, 0, 6, 6), mode="reflect")[0]
+                p_med = pad_f.unfold(-2, 13, 1).median(dim=-1).values
+                p_mask = (p_med ** 2) / ((p_med ** 2) + ((h_med * 1.5) ** 2) + 1e-10)
+
                 non_speech_gain = base_gain * (1.0 - speech_prob)
                 mask = non_speech_gain[None, :].expand(freqs.shape[0], -1).clone()
-                # Preserve <105 Hz punch/explosion sub-bass even during speech (zero vocal intelligibility)
-                sub_band = freqs < 105.0
-                mask[sub_band, :] = torch_mod.clamp(mask[sub_band, :], min=0.80)
+                # Preserve <145 Hz punch/explosion sub-bass even during speech (zero vocal intelligibility)
+                sub_band = freqs < 145.0
+                mask[sub_band, :] = torch_mod.clamp(mask[sub_band, :], min=0.85)
+                # Preserve strictly percussive high-band combat impacts (>5200 Hz: sword clashes, explosions)
+                hi_band = freqs > 5200.0
+                hi_perc_gain = torch_mod.clamp((p_mask[hi_band, :] - 0.60) / 0.25, 0.0, 1.0) * 0.72
+                mask[hi_band, :] = torch_mod.maximum(mask[hi_band, :], hi_perc_gain)
+                mask = F_nn.avg_pool1d(mask.unsqueeze(0), 3, 1, 1).squeeze(0)
 
                 z_voc_st = torch_mod.stft(vc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
-                voc_sfx = torch_mod.istft(z_voc_st * mask[None, :, :], n_fft=n_fft, hop_length=hop, window=win_t, length=e - s)
+                z_nv_st = torch_mod.stft(xc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
+                z_target_add = z_voc_st * mask[None, :, :]
+                # Idempotency guard: if no_vocals.wav already contains energy in a bin (e.g. re-upgrading a v2 cache),
+                # only add the missing shortfall so repeated rescues never double-add or clip existing SFX.
+                existing_ratio = z_nv_st.abs() / (z_target_add.abs() + 1e-6)
+                idempotent_scale = torch_mod.clamp(1.0 - existing_ratio, 0.0, 1.0)
+                voc_sfx = torch_mod.istft(z_target_add * idempotent_scale, n_fft=n_fft, hop_length=hop, window=win_t, length=e - s)
                 blended = torch_mod.clamp(xc + voc_sfx, -0.99, 0.99)
 
                 valid_end = min(orig_len, pos + chunk_samples)
@@ -528,7 +550,8 @@ def main():
     if args.rescue_only:
         dest_vocals = os.path.join(output_dir, "vocals.wav")
         dest_no_vocals = os.path.join(output_dir, "no_vocals.wav")
-        marker_path = os.path.join(output_dir, ".sfx_rescued_v2")
+        marker_path = os.path.join(output_dir, ".sfx_rescued_v3")
+        v2_marker_path = os.path.join(output_dir, ".sfx_rescued_v2")
         if not os.path.exists(dest_vocals) or not os.path.exists(dest_no_vocals):
             print(json.dumps({
                 "status": "error",
@@ -543,12 +566,14 @@ def main():
             elif os.path.exists(temp_rescued):
                 os.unlink(temp_rescued)
             with open(marker_path, "w", encoding="utf-8") as mf:
-                mf.write("2\n")
+                mf.write("3\n")
+            with open(v2_marker_path, "w", encoding="utf-8") as mf2:
+                mf2.write("2\n")
             print(json.dumps({
                 "status": "success",
                 "rescueOnly": True,
                 "sfxRescued": bool(rescued),
-                "audioProcessingVersion": "v2_sfx_rescue",
+                "audioProcessingVersion": "v3_sfx_rescue",
                 "processingTimeSec": round(time.time() - start_time, 2),
                 "vocalsPath": dest_vocals,
                 "noVocalsPath": dest_no_vocals,
@@ -789,6 +814,8 @@ def main():
             sfx_only=bool(args.sfx_only),
         )
         try:
+            with open(os.path.join(output_dir, ".sfx_rescued_v3"), "w", encoding="utf-8") as mf:
+                mf.write("3\n")
             with open(os.path.join(output_dir, ".sfx_rescued_v2"), "w", encoding="utf-8") as mf:
                 mf.write("2\n")
         except Exception:

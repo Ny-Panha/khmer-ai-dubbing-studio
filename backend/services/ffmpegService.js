@@ -436,18 +436,24 @@ function renderDubbedVideoWithDucking(options = {}) {
         // Input 2 = no_vocals.wav (Clean BGM & Sound Effects, Chinese dialogue stripped)
         args.push("-i", getSafeCliPath(separatedBgAudioPath));
         if (safeBgVol > 0.005) {
-          await audioSeparationService.ensureCachedStemSfxRescued(separatedBgAudioPath);
+          await audioSeparationService.ensureCachedStemSfxRescued(separatedBgAudioPath, { sfxOnly: effectiveFightSfxOnly });
         }
         const stemMakeup = safeBgVol > 0.005
           ? await measureQuietStemMakeupFilter(separatedBgAudioPath)
           : { gain: 1, filter: "" };
-        const bgFilter = buildBgGainFilter(effectiveBgDuck, effectiveBgNormal, mixPolicy.effectiveMutedClips);
+        const makeupGain = stemMakeup.gain > 1.001 ? stemMakeup.gain : 1;
+        const scaledDuck = Math.min(12.0, Number((effectiveBgDuck * makeupGain).toFixed(4)));
+        const scaledNormal = Math.min(12.0, Number((effectiveBgNormal * makeupGain).toFixed(4)));
+        const postDuckLimiter = makeupGain > 1.001
+          ? ",alimiter=limit=0.92:attack=5:release=50:level=disabled"
+          : "";
+        const bgFilter = `${buildBgGainFilter(scaledDuck, scaledNormal, mixPolicy.effectiveMutedClips)}${postDuckLimiter}`;
         const preFilter = (effectiveFightSfxOnly && safeBgVol > 0.005)
           ? `${buildFightSfxAudioFilter()},`
           : `${TTS_AUDIO_NORMALIZE_FILTER},`;
-        console.log(`[FFmpegService] ${effectiveFightSfxOnly ? '⚔️ Mixing Demucs + Fight SFX Only' : '🎚️ Mixing Demucs separated BGM'} (duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}, stemMakeup: ${stemMakeup.gain}x) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
+        console.log(`[FFmpegService] ${effectiveFightSfxOnly ? '⚔️ Mixing Demucs + Fight SFX Only' : '🎚️ Mixing Demucs separated BGM'} (duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}, stemMakeup: ${stemMakeup.gain}x, scaledNormal: ${scaledNormal}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
         filterComplexParts.push(
-          `[2:a]${preFilter}${stemMakeup.filter}${bgFilter}[clean_bg]`,
+          `[2:a]${preFilter}${bgFilter}[clean_bg]`,
           `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
           `[clean_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
         );

@@ -555,7 +555,7 @@ export default function VoiceSettings({
     ? activeEpisode.separationPreset
     : 'turbo';
   const resolvedCleanBgm = resolveEpisodeBgmForPreset(activeEpisode, desiredCleanPreset);
-  const cleanBgmCandidate = resolvedCleanBgm?.bgmAudioUrl || null;
+  const cleanBgmCandidate = settings?.enableDemucs ? (resolvedCleanBgm?.bgmAudioUrl || null) : null;
   const bgUrl = customBgmCandidate || cleanBgmCandidate || (selectedVideo ? selectedVideo.videoUrl : null);
   const latestSettingsRef = useRef(settings);
   latestSettingsRef.current = settings;
@@ -1232,6 +1232,7 @@ export default function VoiceSettings({
               isPlayingTest={isPlayingTest}
               onToggleTest={handleToggleTest}
               previewAudioUrl={previewAudioUrl}
+              hasCleanBgm={Boolean(resolvedCleanBgm?.bgmAudioUrl)}
             />
           </>
         )}

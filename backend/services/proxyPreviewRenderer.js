@@ -155,10 +155,16 @@ async function renderProxy(input, dir, jobId, onProgress = null) {
   const fightFilter = (mixPolicy.effectiveFightSfxOnly && level > 0.005)
     ? `${buildFightSfxAudioFilter()},`
     : '';
+  const makeupGain = stemMakeup.gain > 1.001 ? stemMakeup.gain : 1;
+  const scaledDuck = Math.min(12.0, Number((duck * makeupGain).toFixed(4)));
+  const scaledNormal = Math.min(12.0, Number((normal * makeupGain).toFixed(4)));
+  const postDuckLimiter = makeupGain > 1.001
+    ? ',alimiter=limit=0.92:attack=5:release=50:level=disabled'
+    : '';
   const duckSegments = voices.map(v => ({ startSeconds: resolveSegmentStartSec(v), audioDuration: v.audioDurationSec ?? v.duration }));
   const bg = (youtubeSafeAudio || level <= 0.005)
     ? 'volume=0.0'
-    : `${fightFilter}${stemMakeup.filter}${buildDynamicDuckingFilter(duckSegments, duck, normal, mixPolicy.effectiveMutedClips)}`;
+    : `${fightFilter}${buildDynamicDuckingFilter(duckSegments, scaledDuck, scaledNormal, mixPolicy.effectiveMutedClips)}${postDuckLimiter}`;
   let graph = '[0:a]' + bg + '[out]';
   if (voices.length) {
     if (typeof onProgress === 'function') {

@@ -117,8 +117,10 @@ export function usePlayerAudioSync({
   const [cleanBgMakeupGain, setCleanBgMakeupGain] = useState(1);
   const cleanBgMakeupGainRef = useRef(1);
   cleanBgMakeupGainRef.current = cleanBgMakeupGain;
-  const effectiveDemucsEnabled = Boolean(voiceSettings?.enableDemucs || bgmAudioUrl);
-  const cleanBgAudioUrl = bgmAudioUrl || (cleanBgAudio?.videoPath === videoRefName ? cleanBgAudio?.url : null);
+  const effectiveDemucsEnabled = Boolean(voiceSettings?.enableDemucs);
+  const cleanBgAudioUrl = effectiveDemucsEnabled
+    ? (bgmAudioUrl || (cleanBgAudio?.videoPath === videoRefName ? cleanBgAudio?.url : null))
+    : null;
 
   // Route HTMLAudioElement through a Web Audio GainNode + Peak Limiter whenever >100% amplification
   // (200% slider or quiet-stem makeup gain) is needed, avoiding silent HTMLAudioElement.volume=1.0 clamping.
@@ -433,6 +435,12 @@ export function usePlayerAudioSync({
     if (effectiveUseWebAudioRef.current && scheduler?.isSupported()) {
       scheduler.ensureContext();
     }
+    for (const graphRef of [bgGainGraphRef, narrationGainGraphRef]) {
+      const ctx = graphRef.current?.ctx;
+      if (ctx && ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+    }
   }, []);
 
   const preloadSegmentsAroundTime = useCallback((centerTime, { forcePlaying = false } = {}) => {
@@ -568,13 +576,13 @@ export function usePlayerAudioSync({
 
   // 🎧 AI Vocal Separation (Demucs): Fetch separated clean BGM (no_vocals.wav) & quiet-stem makeup gain
   useEffect(() => {
-    if (bgmAudioUrl) {
-      setCleanBgAudio({ videoPath: videoRefName, url: bgmAudioUrl });
-    }
     if (!effectiveDemucsEnabled || !videoRefName) {
       setCleanBgAudio(null);
       setCleanBgMakeupGain(1);
       return;
+    }
+    if (bgmAudioUrl) {
+      setCleanBgAudio({ videoPath: videoRefName, url: bgmAudioUrl });
     }
 
     const controller = new AbortController();
@@ -958,7 +966,7 @@ export function usePlayerAudioSync({
     }
 
     const { hasSegmentAudios: hsa, isAudioBaked: ab, voiceSettings: vs0, cleanBgAudioUrl: bgUrl0 } = segAudioConfigRef.current;
-    const hasExtBg0 = Boolean((vs0?.enableCustomBgm && vs0?.customBgmUrl) || (Boolean(vs0?.enableDemucs || bgUrl0) && bgUrl0));
+    const hasExtBg0 = Boolean((vs0?.enableCustomBgm && vs0?.customBgmUrl) || (Boolean(vs0?.enableDemucs && bgUrl0)));
     if (ab || (!hsa && !hasExtBg0)) {
       stopAllSegmentAudios();
       return;
@@ -1040,7 +1048,7 @@ export function usePlayerAudioSync({
         // Authoritative Demucs BGM / Custom Loop BGM sync (0.20s drift threshold + 500ms cooldown avoids re-seeking large streams on minor jitter)
         const bg = cleanBgAudioRef.current;
         const isLoopBgm = Boolean(vs?.enableCustomBgm && vs?.customBgmUrl);
-        const hasActiveExternalBg = isLoopBgm || Boolean((vs?.enableDemucs || bgUrl) && bgUrl);
+        const hasActiveExternalBg = isLoopBgm || Boolean(vs?.enableDemucs && bgUrl);
         if (bg && hasActiveExternalBg && v && !v.paused && !v.seeking && Number.isFinite(v.currentTime)) {
           const baseRate = v.playbackRate || 1.0;
           if (bg.playbackRate !== baseRate) bg.playbackRate = baseRate;
@@ -1172,7 +1180,7 @@ export function usePlayerAudioSync({
       // Clean Demucs BGM / Custom Loop BGM play resumption; authoritative seeking is delegated to syncLoop
       const { voiceSettings: vs, cleanBgAudioUrl: bgUrl, isAudioBaked: ab } = segAudioConfigRef.current;
       const bg = cleanBgAudioRef.current;
-      const hasExtBg = Boolean((vs?.enableCustomBgm && vs?.customBgmUrl) || (Boolean(vs?.enableDemucs || bgUrl) && bgUrl));
+      const hasExtBg = Boolean((vs?.enableCustomBgm && vs?.customBgmUrl) || Boolean(vs?.enableDemucs && bgUrl));
       if (bg && !ab && hasExtBg && !v.paused && !v.seeking) {
         if (bg.paused) bg.play().catch(() => {});
       }
@@ -1233,9 +1241,15 @@ export function usePlayerAudioSync({
       }
 
       const { voiceSettings: vs, cleanBgAudioUrl: bgUrl, isAudioBaked: ab } = segAudioConfigRef.current;
+      for (const graphRef of [bgGainGraphRef, narrationGainGraphRef]) {
+        const ctx = graphRef.current?.ctx;
+        if (ctx && ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+      }
       const bg = cleanBgAudioRef.current;
       const isLoopBgm = Boolean(vs?.enableCustomBgm && vs?.customBgmUrl);
-      const hasExtBg = isLoopBgm || Boolean((vs?.enableDemucs || bgUrl) && bgUrl);
+      const hasExtBg = isLoopBgm || Boolean(vs?.enableDemucs && bgUrl);
       if (bg && !ab && hasExtBg) {
         if (Number.isFinite(v.currentTime)) {
           bg.currentTime = (isLoopBgm && Number.isFinite(bg.duration) && bg.duration > 0)
@@ -1302,9 +1316,15 @@ export function usePlayerAudioSync({
 
     const handleSeeked = () => {
       const { voiceSettings: vs, cleanBgAudioUrl: bgUrl, isAudioBaked: ab } = segAudioConfigRef.current;
+      for (const graphRef of [bgGainGraphRef, narrationGainGraphRef]) {
+        const ctx = graphRef.current?.ctx;
+        if (ctx && ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+      }
       const bg = cleanBgAudioRef.current;
       const isLoopBgm = Boolean(vs?.enableCustomBgm && vs?.customBgmUrl);
-      const hasExtBg = isLoopBgm || Boolean((vs?.enableDemucs || bgUrl) && bgUrl);
+      const hasExtBg = isLoopBgm || Boolean(vs?.enableDemucs && bgUrl);
       if (bg && !ab && hasExtBg && !v.paused && v.readyState >= 3 && !videoBufferingRef.current) {
         if (Number.isFinite(v.currentTime)) {
           bg.currentTime = (isLoopBgm && Number.isFinite(bg.duration) && bg.duration > 0)

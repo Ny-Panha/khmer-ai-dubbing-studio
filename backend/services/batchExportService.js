@@ -809,7 +809,10 @@ async function runBatchExportWorker({
         ? 'fight_sfx'
         : (exportSettings.separationPreset || epPlan.rawEpisode?.separationPreset || 'turbo');
       const presetMatchesBatch = Boolean(epPlan.separatedBgPreset === targetPreset);
-      const hasPreSeparatedBgm = Boolean(presetMatchesBatch && epPlan.separatedBgAudioPath && fs.existsSync(epPlan.separatedBgAudioPath));
+      const effectiveEpisodeDemucs = Boolean(epPlan.hasVoice && !youtubeSafeAudio && enableDemucs);
+      const hasPreSeparatedBgm = Boolean(
+        effectiveEpisodeDemucs && presetMatchesBatch && epPlan.separatedBgAudioPath && fs.existsSync(epPlan.separatedBgAudioPath)
+      );
 
       try {
         renderRes = await renderDubbedVideoWithDucking({
@@ -821,8 +824,8 @@ async function runBatchExportWorker({
           segments: epPlan.hasVoice ? epPlan.preparedSegments : [],
           outputVideoPath: slotPendingPath,
           soundMode,
-          enableDemucs: epPlan.hasVoice && !youtubeSafeAudio ? (enableDemucs || hasPreSeparatedBgm) : false,
-          separatedBgAudioPath: epPlan.hasVoice && !youtubeSafeAudio && hasPreSeparatedBgm ? epPlan.separatedBgAudioPath : null,
+          enableDemucs: effectiveEpisodeDemucs,
+          separatedBgAudioPath: hasPreSeparatedBgm ? epPlan.separatedBgAudioPath : null,
           fightSfxOnly: epPlan.hasVoice && !youtubeSafeAudio ? Boolean(fightSfxOnly || targetPreset === 'fight_sfx') : false,
           separationPreset: targetPreset,
           bgVolume: effectiveBgVolume,

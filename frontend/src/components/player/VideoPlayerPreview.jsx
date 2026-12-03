@@ -293,7 +293,7 @@ function VideoPlayerPreview({
           return;
         }
         const safeBg = Math.min(2.0, Math.max(0, Number(value) || 0));
-        const isDemucs = Boolean(isCustomBgmActive || ((cfg.voiceSettings?.enableDemucs || bgmAudioUrl) && cleanBgAudioRef.current));
+        const isDemucs = Boolean(isCustomBgmActive || (cfg.voiceSettings?.enableDemucs && cleanBgAudioRef.current));
         if (isDemucs && cleanBgAudioRef.current) {
           applyCleanBgGain(safeBg, { isCustomBgm: isCustomBgmActive, muted: safeBg <= 0.005 });
         } else if (videoRef?.current) {
@@ -1346,7 +1346,7 @@ function VideoPlayerPreview({
               {/* Clean Demucs BGM or Custom Loop BGM Audio Element (Zero Chinese speech during Live Preview) */}
               {(!renderedVideo || (renderedVideo?.isProxyPreview && !isFreshProxy)) &&
                 ((voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl) ||
-                  (!voiceSettings?.youtubeSafeAudio && (voiceSettings?.enableDemucs || bgmAudioUrl) && cleanBgAudioUrl)) && (
+                  (!voiceSettings?.youtubeSafeAudio && Boolean(voiceSettings?.enableDemucs) && cleanBgAudioUrl)) && (
                 <audio
                   ref={cleanBgAudioRef}
                   src={(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl) ? voiceSettings.customBgmUrl : cleanBgAudioUrl}

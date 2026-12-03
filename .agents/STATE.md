@@ -2,12 +2,43 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-03 ~21:16 (UTC+7)
+- **Timestamp:** 2026-12-03 23:45 (UTC+7)
 - **Branch:** `chore/full-project-cleanup`
 
 ## Summary
 
-### P0 Fix: Repair Button Episode Scope, Text/Voice Separation, Accurate Job Polling & Dedicated Repair Progress UI ✅
+### P0 Fix: Combat SFX Missing After `1049d27` (Pending User Listening Confirmation) 🔧
+
+1. **Forensic Root Cause (Audited against commits `690b577`, `583504e`, `0411786`, `9df6ad2`, `ccedd3f`, `8cf3b90`, `1049d27` on real `ep_1` & `ep_2` of `រឿង_剑狗组合，修仙界两大毒瘤_—_SS1_ពេញ_43039_ជា_1080p_MP4`):**
+   - **Pre-Ducking Limiter Crushing in [`ffmpegService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js) & [`proxyPreviewRenderer.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/proxyPreviewRenderer.js):** `stemMakeup.filter` (`volume=4.68,alimiter=limit=0.89`) was inserted **before** `buildDynamicDuckingFilter(duck=0.15, normal=0.21)`. Combat transients (`-3.4 dB`) were boosted `+13.4 dB`, flat-limited at `-1.0 dB`, and then attenuated `-13.5 dB` to a flat `-14.5 dB` (and clipped at `0 dB` when `duckingVolume=2.0`). Moving makeup gain into `scaledDuck`/`scaledNormal` (`<= 12x`) before `buildDynamicDuckingFilter` and moving `alimiter=limit=0.92` **after** ducking preserves full combat dynamics without raising quiet-bed noise floor.
+   - **Commit `8cf3b90` Harmful `enableDemucs` Auto-Override Across 6+ Files:** `(enableDemucs || bgmAudioUrl)` and `epHasCleanBgm` silently forced cached Demucs stems even when `enableDemucs === false` (on Nov 25–27 `690b577`/`0411786`, `enableDemucs` was `false` by default, so playback/export used Original Audio + Smart Ducking with 100% original combat SFX, whereas historical `htdemucs` raw stem on this near-mono `-60.2 dB L-R` Donghua stripped combat SFX down to `-58.3 dB`!).
+   - **Over-Wide `v2` Speech Mask & Stripped High-Band Sword Clashes in [`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py):** On `ep_1` (89% dialogue density), `±300ms` hangover masked 86.4% of the episode and blocked `>105 Hz` impacts during dialogue-with-combat (`-16 dB` loss at `120–135s`). Tightened to `±150ms`, added `<145 Hz` sub-bass (`>=0.85x`) + `>5200 Hz` strictly percussive HPSS (`p_mask>0.60`, `0.72x`) for sword clashes during speech, added an idempotency guard (`idempotent_scale = clamp(1 - existing_ratio, 0, 1)`) so `--rescue_only` never double-adds audio, and wrote `.sfx_rescued_v3` alongside `.sfx_rescued_v2`.
+   - **Live Preview Suspended Gain-Graph `AudioContext` ([`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js)):** Resumed `bgGainGraphRef.current.ctx` and `narrationGainGraphRef.current.ctx` inside `unlockAudioContext()`, `handlePlay()`, and `handleSeeked()`.
+
+2. **Modified Files:**
+   - [`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py), [`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js) (v3 idempotent SFX rescue upgrade + marker)
+   - [`proxyPreviewRenderer.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/proxyPreviewRenderer.js), [`ffmpegService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js) (post-ducking `alimiter=limit=0.92` + `sfxOnly` pass-through)
+   - [`proxyPreviewService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/proxyPreviewService.js), [`videoRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js), [`batchExportService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/batchExportService.js) (`proxy-5-*` cache version, honor `enableDemucs: false`)
+   - [`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js), [`VideoPlayerPreview.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx), [`useSeriesManager.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useSeriesManager.js), [`useVideoRender.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useVideoRender.js), [`App.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/App.jsx), [`VoiceSettings.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/VoiceSettings.jsx), [`AudioDuckingPanel.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/AudioDuckingPanel.jsx) (undo `8cf3b90` override, resume gain-graph contexts, add explicit `btn-toggle-enable-demucs` toggle in Studio)
+   - [`demucs_worker_defaults.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/demucs_worker_defaults.test.js) (Test 9: `enableDemucs:false` stack audit + real FFmpeg post-ducking limiter test)
+
+3. **Real Combat Samples Generated (`ep_1` `120–155s`, NOT all 55 eps):**
+   - `C:/Users/nhastar/.gemini/antigravity/brain/709cf6ee-3a94-4c5d-b6bc-99d899270552/scratch/sfx_compare_samples/` (`01_original_ep1_120_155.mp4`, `02a_historical_nov25_original_smart_ducking.mp4`, `02b_historical_nov27_htdemucs_raw.mp4`, `03_before_1049d27_duck0_25.mp4`, `04_after_fixed_turbo_duck0_25.mp4`, `03_before_1049d27_duck2.mp4`, `04_after_fixed_turbo_duck2.mp4`, `04b_fixed_proxy_preview_turbo.mp4`, `05_fixed_fight_sfx_facebook.mp4`, `06_fixed_demucs_off_original_ducking.mp4`)
+   - Measured `ep_1` combat peaks: `125–130s` `-32.9/-16.4` → `-31.1/-14.0` (`v3` stem), `full_35s` export (`duck=0.25`) peak `-10.1` → `-7.1 dB` (`+3.0 dB` dynamic peak), pure dialogue `250–3400Hz` suppressed `28.2 dB` (`-23.4 → -51.6 dB`).
+   - Verification: `node --test` **52/52 PASS** across 8 suites (`demucs_worker_defaults`, `turbo_demucs_clean_bgm_speed`, `fight_sfx_mode`, `youtube_safe_transform`, `repair_scope_and_text_only`, `concat_playback_and_timeline`, `preview_playback_stability`, `demucs_rerun_preset_isolation`), `oxlint` **0 errors**, `vite build` **1.31s PASS**, Chrome Playwright live toggle ON/OFF test **PASS** (`pageErrors: []`). Pending **user listening confirmation** on samples.
+
+### Previous: Demucs Turbo (`mdx_extra`) 99% → 1% Progress Reset Illusion (`doch kneang vea job loooppp ?? dol 99 mk 1 vinh?`) ✅
+
+1. **Root Cause (Verified on live EP26):**
+   - EP26 did NOT loop — live `/api/audio/separation-progress` confirmed EP26 finished 100% (`🎉 Demucs Separation 100% Complete`).
+   - `Demucs Turbo` uses `mdx_extra`, a 4-model `BagOfModels` ensemble where `demucs.separate` prints a separate `0% → 100%` tqdm bar for each of the 4 sub-models.
+   - `audioSeparationService.js` previously parsed raw `(\d+)%` per sub-model, causing the UI bar to jump `99% → 1%` four times.
+2. **Fix ([`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js)):**
+   - Added `getDemucsModelPassCount(model)` (`4` for `mdx_extra`/`mdx_extra_q`/`htdemucs_ft`/`mdx`/`mdx_q`, `1` for `htdemucs`) and `createDemucsProgressTracker(model)` so all 4 sub-models roll smoothly and monotonically from `1% → 96%` with `(Model 1/4 .. 4/4)` labels before final post-processing (`100%`).
+3. **Verification:**
+   - Added Test 8 in [`demucs_worker_defaults.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/demucs_worker_defaults.test.js).
+
+### Previous: P0 Fix: Repair Button Episode Scope, Text/Voice Separation, Accurate Job Polling & Dedicated Repair Progress UI ✅
 
 1. **Backend Strict Scope & Text-Only / Voice-Only Separation:**
    - [`jobRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/jobRoutes.js): `POST /api/jobs/repair-broken` now **requires explicit `episodeIds` or `episodeId`** (returns HTTP `400` `MISSING_EPISODE_SCOPE` instead of silently scanning all scripted episodes), parses and enforces `repairText`, `repairVoice`, and `skipTts` (`repairScope`: `'text_only' | 'voice_only' | 'both'`), filters enqueued episodes strictly by effective broken target count (never enqueuing voice-only episodes during text-only repair), skips API-key requirement for voice-only repair, and returns `mode`, `config`, and `repairStats` on `GET /api/jobs/:jobId/status` and job list serialization.
