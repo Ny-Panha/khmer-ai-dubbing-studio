@@ -254,7 +254,7 @@ function request(seriesId, episodeId, snapshot) {
   if (silentSegments.length) input.silentSegments = silentSegments;
   const files = dependencies(input);
   const signature = fingerprint(files);
-  const cacheVersion = settings.youtubeSafeAudio ? 'proxy-2-ytsafe' : 'proxy-2';
+  const cacheVersion = settings.youtubeSafeAudio ? 'proxy-3-ytsafe' : 'proxy-3';
   const id = crypto.createHash('sha256').update(cacheVersion).update(JSON.stringify(input)).update(signature).digest('hex');
   const existing = latest.get(dir);
 

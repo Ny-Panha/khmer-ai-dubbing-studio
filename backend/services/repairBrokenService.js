@@ -7,6 +7,7 @@ const {
   isSegmentTextBroken,
   isNonChineseAsrHallucination,
   scanEpisodeBrokenSegments,
+  validateKhmerTranslationQuality,
   EXPRESSIVE_KHMER_DUBBING_RULES,
   KHMER_SEMANTIC_FIDELITY_RULES,
   ENGLISH_BRAND_AND_PINYIN_NAME_RULES,
@@ -31,6 +32,13 @@ const {
   createSmartGenAIClient,
   isQuotaOrRateLimitError,
 } = require('./geminiKeyManager');
+const {
+  resolveTranslationProvider,
+  createSmartOpenAIClient,
+  resolveOpenAIPrimaryModel,
+  resolveOpenAICascadeModels,
+  extractAllOpenAIKeys,
+} = require('./openaiClientService');
 const {
   DEFAULT_MODELS,
   KHMER_DUBBING_BASE_SYSTEM_PROMPT,
@@ -156,7 +164,7 @@ ${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 3. "maxKhmerWords" គឺជាគោលដៅណែនាំទន់ (SOFT TARGET) ប៉ុណ្ណោះ — ត្រូវបកប្រែអត្ថន័យដើមឱ្យពេញលេញ និងត្រឹមត្រូវជាមុន ហាមកាត់ន័យ ឬទុកតែលេខ/សញ្ញាវណ្ណយុត្តិឡើយ។
 4. ហាមដាច់ខាតកុំប្រើពាក្យបំពេញទទេដូចជា "សន្ទនា", "សូមរង់ចាំ", "សូមរង់..." ឬ "..." ឱ្យសោះ!
 5. ហាមដាច់ខាតកុំបកប្រែចេញអត្ថបទខ្មែរដូចគ្នាលើបន្ទាត់ដែលប្រយោគចិនខុសគ្នា!
-6. ហាមមានតួអក្សរចិន (\u4E00-\u9FFF), តួអក្សរថៃ/ឡាវ/វៀតណាម, ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer (ដូចជា soursdey) នៅក្នុង "khmerText" ដាច់ខាត! អនុញ្ញាតអក្សរឡាតាំងតែ **ពាក្យ Brand/Tech ជា English** (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និង **ឈ្មោះតួអង្គជា Spaced Hanyu Pinyin** (Lin Feng, Su Mei, Zhang Jingjing) ប៉ុណ្ណោះ។
+6. ហាមមានតួអក្សរចិន (\u4E00-\u9FFF), តួអក្សរថៃ/ឡាវ/វៀតណាម, ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer (ដូចជា soursdey) នៅក្នុង "khmerText" ដាច់ខាត! អនុញ្ញាតអក្សរឡាតាំងតែ **ពាក្យ Brand/Tech ក្នុង whitelist** (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និង **ឈ្មោះតួអង្គជា Spaced Hanyu Pinyin** (Lin Feng, Su Mei, Zhang Jingjing) ប៉ុណ្ណោះ។ ពាក្យបច្ចេកទេស/តួនាទីទូទៅក្រៅ whitelist (ដូចជា Hacker, Boss, System, Level, Skill) ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ (ឧ. 黑客 ➜ "ហេកឃើ" ឬ "អ្នកលួចចូលប្រព័ន្ធ", 系统 ➜ "ប្រព័ន្ធ") — ហាមទុកជាអក្សរអង់គ្លេសឡើយ! បើមាន "rejectionReason" សូមកែឱ្យផុតពីមូលហេតុនោះ ១០០%។
 7. ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ មានតែលេខ ឬមានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា ",០០០", "៤៧", "! 47 !", "។", "!", "?") នៅពេលឃ្លាចិនដើមជាប្រយោគសន្ទនា! គ្រប់ id ទាំងអស់ត្រូវតែមានពាក្យខ្មែរពិតប្រាកដដែលអាចអានជាសំឡេងបាន ១០០%។
 
 បញ្ជីប្រយោគត្រូវបកប្រែ៖
@@ -173,8 +181,8 @@ ${JSON.stringify(inputLines, null, 2)}
 
 function buildSingleLineRepairPrompt(line, glossaryPrompt = '') {
   return `អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ នេះជាការបកប្រែឃ្លាសន្ទនារឿងភាគសម្រាប់ Dubbing — ទោះបីជាឃ្លាកំហឹង/ជេរប្រមាថក្នុងរឿង ពាក្យ OCR ខ្លីៗ ឬឃ្លាមិនទាន់ចប់ន័យ ក៏ត្រូវបកប្រែជាភាសាខ្មែរធម្មជាតិ ១០០% ហាមរំលង ឬទុកទទេជាដាច់ខាត។${glossaryPrompt}
-- រក្សាពាក្យ Brand/Tech ជា English (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និងឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin (Lin Feng, Zhang Jingjing) ដោយបកតែគោរមងារជាខ្មែរ (លោកប្រធាន Lin, បងប្រុស Lin Feng) — ហាមអក្សរចិន ថៃ ឡាវ វៀតណាម ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer!
-- ឧទាហរណ៍៖ "都滚蛋吧" -> "នាំគ្នាចេញទៅឱ្យអស់ទៅ!" | "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។"
+- រក្សាពាក្យ Brand/Tech ក្នុង whitelist ជា English (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និងឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin (Lin Feng, Zhang Jingjing) ដោយបកតែគោរមងារជាខ្មែរ (លោកប្រធាន Lin, បងប្រុស Lin Feng) — ហាមអក្សរចិន ថៃ ឡាវ វៀតណាម ពាក្យអង់គ្លេសក្រៅ whitelist (ដូចជា Hacker, Boss, System, Level, Skill ត្រូវសរសេរជាខ្មែរ "ហេកឃើ/អ្នកលួចចូលប្រព័ន្ធ", "មេ", "ប្រព័ន្ធ") ឬ Romanized Khmer!
+- ឧទាហរណ៍៖ "都滚蛋吧" -> "នាំគ្នាចេញទៅឱ្យអស់ទៅ!" | "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។" | "可能有黑客进化者在监听" -> "ប្រហែលមានអ្នកវិវត្តន៍ហេកឃើកំពុងលួចស្ដាប់"
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${KHMER_SEMANTIC_FIDELITY_RULES}
 ${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
@@ -183,6 +191,7 @@ ${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 - sourceChineseToTranslate: ${JSON.stringify(line.sourceChineseToTranslate)}
 ${line.prevContext ? `- prevContext: ${JSON.stringify(line.prevContext)}` : ''}
 ${line.nextContext ? `- nextContext: ${JSON.stringify(line.nextContext)}` : ''}
+${line.rejectionReason ? `- previousAttemptRejectedBecause: ${JSON.stringify(line.rejectionReason)} (កុំឱ្យជាប់ error នេះម្ដងទៀត — បកប្រែពាក្យក្រៅ whitelist ទៅជាអក្សរខ្មែរសុទ្ធ!)` : ''}
 - speaker: ${JSON.stringify(line.speaker || 'តួអង្គ')}
 - maxKhmerWords: ${line.maxKhmerWords}
 
@@ -448,22 +457,32 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
   const repairGlossaryPrompt = buildSeriesGlossaryPromptForRepair(seriesMeta);
   if (initialScan.textBrokenIndices.length > 0) {
     const transientKey = deps.transientApiKey || null;
+    const requestedProvider = job?.config?.translationProvider || deps.translationProvider || 'auto';
+    const resolvedProvider = resolveTranslationProvider({ requestedProvider });
+    const hasOpenAI = resolvedProvider === 'openai' && extractAllOpenAIKeys().length > 0;
+    const useOpenAI = !deps.aiClient && hasOpenAI;
+
     const aiClient =
       typeof deps.translateBatchFn === 'function'
         ? null
         : deps.aiClient ||
-          (() => {
-            const availableKeys = extractAllGeminiKeys(transientKey);
-            if (!availableKeys || availableKeys.length === 0) {
-              const err = new Error('Gemini API Key មិនទាន់បានកំណត់ទេ');
-              err.nonRetryable = true;
-              throw err;
-            }
-            return createSmartGenAIClient(availableKeys.join(','));
-          })();
+          (useOpenAI
+            ? createSmartOpenAIClient()
+            : (() => {
+                const availableKeys = extractAllGeminiKeys(transientKey);
+                if (!availableKeys || availableKeys.length === 0) {
+                  const err = new Error('Gemini API Key មិនទាន់បានកំណត់ទេ');
+                  err.nonRetryable = true;
+                  throw err;
+                }
+                return createSmartGenAIClient(availableKeys.join(','));
+              })());
 
-    const primaryModel = resolveValidModelName(job?.config?.modelName || process.env.GEMINI_MODEL);
-    const fallbackModels = deps.fallbackModels || DEFAULT_MODELS;
+    const isOpenAIClient = Boolean(aiClient?.isOpenAI || aiClient?.provider === 'openai');
+    const primaryModel = isOpenAIClient
+      ? resolveOpenAIPrimaryModel(job?.config?.modelName)
+      : resolveValidModelName(job?.config?.modelName || process.env.GEMINI_MODEL);
+    const fallbackModels = deps.fallbackModels || (isOpenAIClient ? resolveOpenAICascadeModels(primaryModel) : DEFAULT_MODELS);
     const brokenIndices = initialScan.textBrokenIndices;
     const totalBatches = Math.ceil(brokenIndices.length / REPAIR_BATCH_SIZE);
 
@@ -568,6 +587,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
 
       let batchFixedCount = 0;
       const resolvedSegIndices = new Set();
+      const rejectionBySegId = new Map();
       const applyParsedRepairItems = (parsedPayload, expectedLines = inputLines) => {
         const matched = resolveRepairBatchMatches(parsedPayload, expectedLines);
         for (let i = 0; i < expectedLines.length; i++) {
@@ -598,8 +618,14 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
             khmer: cleanKhmer,
           };
 
-          // Re-verify with the junk detector: still-junk stays broken and is reported honestly
+          // Re-verify with the junk detector: still-junk stays broken and is logged with exact rejection reason
           if (isSegmentTextBroken(candidateSeg)) {
+            const qRes = validateKhmerTranslationQuality(cleanKhmer, origChinese, candidateSeg);
+            const reasonText = qRes?.reason || qRes?.code || 'TEXT_BROKEN';
+            rejectionBySegId.set(String(line.id), `${qRes?.code || 'TEXT_BROKEN'}: ${reasonText}`);
+            console.warn(
+              `[RepairBroken] ⚠️ Rejected candidate for ${seriesId}/${episodeId} seg #${line.id} (${qRes?.code || 'TEXT_BROKEN'}): "${cleanKhmer.slice(0, 80)}" — ${reasonText}`
+            );
             continue;
           }
 
@@ -629,10 +655,16 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
       // Focused retry + single-line rescue for omitted/punctuation-only lines during live AI translation (or when explicitly enabled)
       const allowRetryPass = typeof deps.translateBatchFn !== 'function' || deps.enableInJobRetry === true;
       if (allowRetryPass && !quotaExhausted) {
-        const retryLines = inputLines.filter((line) => {
-          const idx = indexBySegId.get(String(line.id));
-          return idx !== undefined && !resolvedSegIndices.has(idx);
-        });
+        const retryLines = inputLines
+          .filter((line) => {
+            const idx = indexBySegId.get(String(line.id));
+            return idx !== undefined && !resolvedSegIndices.has(idx);
+          })
+          .map((line) => (
+            rejectionBySegId.has(String(line.id))
+              ? { ...line, rejectionReason: rejectionBySegId.get(String(line.id)) }
+              : line
+          ));
         if (retryLines.length > 0) {
           const RETRY_SLICE_SIZE = 10;
           for (let rs = 0; rs < retryLines.length; rs += RETRY_SLICE_SIZE) {
@@ -685,10 +717,16 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
           }
 
           // Final 1-by-1 single-line rescue if any line in this batch STILL remained unresolved after batch retry
-          const stillUnresolved = inputLines.filter((line) => {
-            const idx = indexBySegId.get(String(line.id));
-            return idx !== undefined && !resolvedSegIndices.has(idx);
-          });
+          const stillUnresolved = inputLines
+            .filter((line) => {
+              const idx = indexBySegId.get(String(line.id));
+              return idx !== undefined && !resolvedSegIndices.has(idx);
+            })
+            .map((line) => (
+              rejectionBySegId.has(String(line.id))
+                ? { ...line, rejectionReason: rejectionBySegId.get(String(line.id)) }
+                : line
+            ));
           if (stillUnresolved.length > 0 && !quotaExhausted) {
             const singleTargets = stillUnresolved.slice(0, 15);
             for (const singleLine of singleTargets) {

@@ -1,5 +1,6 @@
 const fs = require('fs');
 const { extractAllGeminiKeys } = require('../geminiKeyManager');
+const { extractAllOpenAIKeys, resolveTranslationProvider } = require('../openaiClientService');
 const { runDubbingPipeline } = require('./dubbingPipeline');
 const { runRepairBrokenSegmentsJob } = require('../repairBrokenService');
 const { JOB_STATUS, productionJobQueue } = require('./productionJobQueue');
@@ -99,12 +100,23 @@ function createPipelineWorkerHandler(queue = productionJobQueue, deps = {}) {
     }
 
     const isOcrOnly = Boolean(cfg.ocrOnly || cfg.generationMode === 'ocr_only' || job.mode === 'ocr_only');
+    const translationProvider = cfg.translationProvider || 'auto';
     const transientKey = getTransientJobApiKey(job.jobId);
     const availableKeys = resolveKeys(transientKey);
-    if (!isOcrOnly && (!availableKeys || availableKeys.length === 0)) {
+    const hasOpenAI = resolveTranslationProvider({ requestedProvider: translationProvider }) === 'openai' && extractAllOpenAIKeys().length > 0;
+    if (!isOcrOnly && (!availableKeys || availableKeys.length === 0) && !hasOpenAI) {
       const err = new Error('Gemini API Key មិនទាន់បានកំណត់ទេ');
       err.nonRetryable = true;
       throw err;
+    }
+
+    const retryAttempt = Number(job?.retryPolicy?.retryCount || 0);
+    const requestedForce = Boolean(cfg.force || job.force || cfg.forceRegen);
+    // On auto-recovery retries (attempt >= 1), reuse Stage 3 OCR & Stage 4 ASR disk checkpoints
+    // saved by earlier attempts instead of rescanning hundreds of frames from scratch.
+    const effectiveForce = retryAttempt > 0 ? false : requestedForce;
+    if (retryAttempt > 0 && requestedForce) {
+      console.log(`[JobWorker] ♻️ Auto-retry attempt #${retryAttempt} for ${job.jobId}: clearing force=true to reuse cached OCR/ASR checkpoints.`);
     }
 
     const result = await executePipeline({
@@ -114,12 +126,14 @@ function createPipelineWorkerHandler(queue = productionJobQueue, deps = {}) {
       episodeId: job.episodeId || 'ep_1',
       apiKey: availableKeys && availableKeys.length > 0 ? availableKeys.join(',') : null,
       modelName: cfg.modelName || process.env.GEMINI_MODEL,
+      translationProvider,
       customPrompt: cfg.customPrompt || '',
       narratorGender: cfg.narratorGender || 'male',
       seriesGlossary: cfg.seriesGlossary,
       genre: cfg.genre || 'auto',
       jobId: job.jobId,
-      force: Boolean(cfg.force || job.force || cfg.forceRegen),
+      force: effectiveForce,
+      forceRegen: effectiveForce,
       ocrMode: cfg.ocrMode || job.ocrMode || null,
       ocrOnly: isOcrOnly,
       signal: abortSignal,

@@ -208,7 +208,7 @@ export default function DubbingStepCardsBar({
                   color: '#6EE7B7',
                   whiteSpace: 'nowrap',
                 }}
-                title={`ក្នុងចំណោម ${displayStep1Count} ភាគ៖ មាន Subtitle ចិន (.SRT) ${stats.ocrReadyCount} ភាគ (រង់ចាំ ChatGPT) និង Script ខ្មែរ ${stats.scriptedCount ?? 0} ភាគ`}
+                title={`ក្នុងចំណោម ${displayStep1Count} ភាគ៖ មាន Subtitle ចិន (.SRT) ${stats.ocrReadyCount} ភាគ (រង់ចាំប្រែ) និង Script ខ្មែរ ${stats.scriptedCount ?? 0} ភាគ`}
               >
                 SRT {stats.ocrReadyCount}
               </span>

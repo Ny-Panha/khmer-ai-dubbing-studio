@@ -17,6 +17,11 @@ const {
   markKeyAsInvalid,
   getGlobalInvalidKeys,
 } = require("../services/geminiKeyManager");
+const {
+  extractAllOpenAIKeys,
+  resolveOpenAIPrimaryModel,
+  resolveTranslationProvider,
+} = require("../services/openaiClientService");
 const { geminiQuotaTracker } = require("../services/geminiQuotaTracker");
 const {
   GEMINI_MODEL_CATALOG,
@@ -68,6 +73,7 @@ router.get("/health", (req, res) => {
   const keys = extractAllGeminiKeys();
   const invalidKeys = getGlobalInvalidKeys();
   const activeKeys = keys.filter((k) => !invalidKeys.has(k));
+  const openaiKeys = extractAllOpenAIKeys();
   res.json({
     status: "ok",
     app: "Khmer AI Video Dubbing Studio API",
@@ -75,6 +81,10 @@ router.get("/health", (req, res) => {
     geminiConfigured: activeKeys.length > 0,
     activeKeysCount: activeKeys.length,
     totalKeysCount: keys.length,
+    openaiConfigured: openaiKeys.length > 0,
+    openaiKeysCount: openaiKeys.length,
+    openaiModel: resolveOpenAIPrimaryModel(),
+    translationProvider: resolveTranslationProvider(),
     models: CASCADE_MODELS,
   });
 });

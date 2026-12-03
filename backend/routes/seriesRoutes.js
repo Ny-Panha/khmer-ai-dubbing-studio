@@ -1,9 +1,13 @@
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
+const zlib = require("zlib");
+const { promisify } = require("util");
+const gzipAsync = promisify(zlib.gzip);
 const { uploadsDir, sanitizeProjectName, sanitizeEpisodeId, isSafeUploadPath } = require("../utils/pathUtils");
 const {
   getSeriesMetadata,
+  getSeriesCacheStamp,
   updateSeriesMetadata,
   withSeriesMetadataLock,
   syncSeriesMetadataSafely,
@@ -23,6 +27,76 @@ const episodeEtags = new WeakMap();
 const { createHash } = require("node:crypto");
 const proxyPreview = require("../services/proxyPreviewService");
 const sourceProxy = require("../services/sourceProxyService");
+
+// Small bounded response cache (keyed by ETag derived from disk mtime+size)
+// Prevents re-running JSON.stringify + gzip on 40MB+ series payloads across repeat reads.
+const MAX_SERIALIZED_CACHE_ENTRIES = 3;
+const serializedResponseCache = new Map();
+
+function putSerializedResponseCache(key, entry) {
+  if (serializedResponseCache.has(key)) {
+    serializedResponseCache.delete(key);
+  }
+  serializedResponseCache.set(key, entry);
+  while (serializedResponseCache.size > MAX_SERIALIZED_CACHE_ENTRIES) {
+    const oldestKey = serializedResponseCache.keys().next().value;
+    serializedResponseCache.delete(oldestKey);
+  }
+}
+
+function acceptsGzip(req) {
+  const enc = String(req.headers["accept-encoding"] || "").toLowerCase();
+  return enc.includes("gzip");
+}
+
+async function sendOptimizedJson(req, res, payloadOrBuilder, { etag = null, cacheKey = null } = {}) {
+  if (etag) {
+    res.set("ETag", etag);
+    res.set("Cache-Control", "no-cache");
+    if (req.get("If-None-Match") === etag) {
+      return res.status(304).end();
+    }
+  }
+
+  const wantsGzip = acceptsGzip(req);
+  if (cacheKey && etag) {
+    const cached = serializedResponseCache.get(cacheKey);
+    if (cached && cached.etag === etag) {
+      if (wantsGzip && cached.gzBuf) {
+        res.set("Content-Type", "application/json; charset=utf-8");
+        res.set("Content-Encoding", "gzip");
+        res.set("Vary", "Accept-Encoding");
+        return res.send(cached.gzBuf);
+      }
+      if (!wantsGzip && cached.rawBuf) {
+        res.set("Content-Type", "application/json; charset=utf-8");
+        res.set("Vary", "Accept-Encoding");
+        return res.send(cached.rawBuf);
+      }
+    }
+  }
+
+  const payload = typeof payloadOrBuilder === "function" ? payloadOrBuilder() : payloadOrBuilder;
+  const rawBuf = Buffer.from(JSON.stringify(payload), "utf8");
+
+  if (wantsGzip && rawBuf.length >= 16384) {
+    const gzBuf = await gzipAsync(rawBuf, { level: 1 });
+    if (cacheKey && etag) {
+      putSerializedResponseCache(cacheKey, { etag, rawBuf, gzBuf });
+    }
+    res.set("Content-Type", "application/json; charset=utf-8");
+    res.set("Content-Encoding", "gzip");
+    res.set("Vary", "Accept-Encoding");
+    return res.send(gzBuf);
+  }
+
+  if (cacheKey && etag) {
+    putSerializedResponseCache(cacheKey, { etag, rawBuf, gzBuf: null });
+  }
+  res.set("Content-Type", "application/json; charset=utf-8");
+  res.set("Vary", "Accept-Encoding");
+  return res.send(rawBuf);
+}
 
 router.route("/:seriesId/episodes/:episodeId/source-proxy")
   .get(async (req, res) => {
@@ -61,23 +135,34 @@ router.route("/:seriesId/episodes/:episodeId/proxy-preview")
     } catch (err) { res.status(400).json({ error: err.message }); }
   });
 
-router.get("/", (req, res) => {
+router.get("/", async (req, res) => {
   try {
     const projectsDir = path.join(uploadsDir, "projects");
     if (!fs.existsSync(projectsDir)) return res.json({ success: true, series: [] });
-    const entries = fs.readdirSync(projectsDir, { withFileTypes: true });
-    const seriesList = [];
-    for (const ent of entries) {
-      if (ent.isDirectory()) {
-        try {
-          const meta = getSeriesMetadata(ent.name);
-          if (meta && meta.id) {
-            seriesList.push(meta);
-          }
-        } catch (_) {}
-      }
-    }
-    res.json({ success: true, series: seriesList });
+    const entries = fs.readdirSync(projectsDir, { withFileTypes: true })
+      .filter((ent) => ent.isDirectory())
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    const stamps = entries.map((ent) => getSeriesCacheStamp(ent.name, { projectsDir }));
+    const compositeEtag = 'W/"' + createHash("sha1").update(stamps.join("|")).digest("base64url") + '"';
+
+    await sendOptimizedJson(
+      req,
+      res,
+      () => {
+        const seriesList = [];
+        for (const ent of entries) {
+          try {
+            const meta = getSeriesMetadata(ent.name);
+            if (meta && meta.id) {
+              seriesList.push(meta);
+            }
+          } catch (_) {}
+        }
+        return { success: true, series: seriesList };
+      },
+      { etag: compositeEtag, cacheKey: `list::${projectsDir}` }
+    );
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -112,7 +197,7 @@ router.post("/", async (req, res) => {
       id: targetId,
       title: rawTitle || targetId,
     });
-    res.json({ success: true, series: saved });
+    await sendOptimizedJson(req, res, { success: true, series: saved });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -357,17 +442,24 @@ router.post("/:seriesId/video-edit-settings", async (req, res) => {
   }
 });
 
-router.get("/:seriesId", (req, res) => {
+router.get("/:seriesId", async (req, res) => {
   try {
     const { seriesId } = req.params;
-    const series = getSeriesMetadata(seriesId);
-    res.json({ success: true, series });
+    const cleanId = sanitizeProjectName(seriesId);
+    const stamp = getSeriesCacheStamp(cleanId);
+    const etag = 'W/"' + createHash("sha1").update(stamp).digest("base64url") + '"';
+    await sendOptimizedJson(
+      req,
+      res,
+      () => ({ success: true, series: getSeriesMetadata(seriesId) }),
+      { etag, cacheKey: `series::${cleanId}` }
+    );
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-router.get("/:seriesId/episodes/:episodeId", (req, res) => {
+router.get("/:seriesId/episodes/:episodeId", async (req, res) => {
   try {
     const episode = getSeriesMetadata(req.params.seriesId)?.episodes?.find((ep) => ep.id === req.params.episodeId);
     if (!episode) return res.status(404).json({ success: false, error: "Episode not found" });
@@ -378,7 +470,7 @@ router.get("/:seriesId/episodes/:episodeId", (req, res) => {
     }
     res.set("ETag", etag);
     if (req.get("If-None-Match") === etag) return res.status(304).end();
-    res.json({ success: true, episode });
+    await sendOptimizedJson(req, res, { success: true, episode });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

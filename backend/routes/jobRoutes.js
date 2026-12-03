@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const { uploadsDir, resolveMediaFile } = require("../utils/pathUtils");
 const { extractAllGeminiKeys } = require("../services/geminiKeyManager");
+const { extractAllOpenAIKeys, resolveTranslationProvider } = require("../services/openaiClientService");
 const {
   createJob,
   getJob,
@@ -168,6 +169,7 @@ router.post("/generate", async (req, res) => {
       seriesGlossary,
       apiKey,
       modelName,
+      translationProvider = "auto",
       ocrMode = null,
       chunkSizeSec = 300,
       overlapSec = 2,
@@ -274,8 +276,16 @@ router.post("/generate", async (req, res) => {
     }
 
     const availableKeys = extractAllGeminiKeys(apiKey);
-    if (!isOcrOnly && availableKeys.length === 0) {
-      return res.status(400).json({ success: false, error: "Gemini API Key មិនទាន់បានកំណត់ទេ" });
+    const openAIKeys = extractAllOpenAIKeys();
+    const resolvedProvider = resolveTranslationProvider({ requestedProvider: translationProvider });
+    const hasOpenAIForTranslate = resolvedProvider === "openai" && openAIKeys.length > 0;
+    if (!isOcrOnly && availableKeys.length === 0 && !hasOpenAIForTranslate) {
+      return res.status(400).json({
+        success: false,
+        error: resolvedProvider === "openai"
+          ? "OpenAI API Key មិនទាន់បានកំណត់ក្នុង backend/.env ទេ (OPENAI_API_KEY)"
+          : "Gemini API Key មិនទាន់បានកំណត់ទេ",
+      });
     }
     const keyToUse = availableKeys.length > 0 ? availableKeys.join(",") : null;
 
@@ -341,6 +351,7 @@ router.post("/generate", async (req, res) => {
         mode,
         generationMode,
         ocrOnly: isOcrOnly,
+        translationProvider,
         modelName: modelName || process.env.GEMINI_MODEL || null,
         customPrompt,
         narratorGender,
@@ -390,6 +401,7 @@ router.post("/repair-broken", async (req, res) => {
       episodeId = null,
       apiKey = null,
       modelName = null,
+      translationProvider = "auto",
     } = req.body || {};
 
     const seriesMeta = getSeriesMetadata(seriesId, { forceDisk: true });
@@ -445,10 +457,15 @@ router.post("/repair-broken", async (req, res) => {
     }
 
     const availableKeys = extractAllGeminiKeys(apiKey);
-    if (totalTextBrokenBefore > 0 && availableKeys.length === 0) {
+    const openAIKeys = extractAllOpenAIKeys();
+    const resolvedProvider = resolveTranslationProvider({ requestedProvider: translationProvider });
+    const hasOpenAIForRepair = resolvedProvider === "openai" && openAIKeys.length > 0;
+    if (totalTextBrokenBefore > 0 && availableKeys.length === 0 && !hasOpenAIForRepair) {
       return res.status(400).json({
         success: false,
-        error: "Gemini API Key មិនទាន់បានកំណត់ទេ (ត្រូវការសម្រាប់បកប្រែអត្ថបទខូច)",
+        error: resolvedProvider === "openai"
+          ? "OpenAI API Key មិនទាន់បានកំណត់ក្នុង backend/.env ទេ (OPENAI_API_KEY)"
+          : "Gemini API Key មិនទាន់បានកំណត់ទេ (ត្រូវការសម្រាប់បកប្រែអត្ថបទខូច)",
       });
     }
     const keyToUse = availableKeys.join(",");
@@ -470,6 +487,7 @@ router.post("/repair-broken", async (req, res) => {
           config: {
             mode: "repair_broken",
             isRepairBroken: true,
+            translationProvider,
             modelName: modelName || process.env.GEMINI_MODEL || null,
             initialTextBroken: scan.textBrokenCount,
             initialVoiceBroken: scan.voiceBrokenCount,
@@ -897,12 +915,14 @@ function executeJobCancellation({ jobId, episodeId, seriesId, all = false }) {
   if (cancelledJobIds.length === 0) {
     const targetDesc = targetEpisode ? `episode ${targetEpisode}` : (targetSeries ? `series ${targetSeries}` : "all");
     return {
-      status: 404,
+      status: 200,
       body: {
-        success: false,
-        status: "not_found",
-        error: `No active or queued job found for ${targetDesc}`,
+        success: true,
+        status: "already_stopped",
+        alreadyStopped: true,
+        message: `No active or queued job remaining for ${targetDesc}`,
         cancelledCount: 0,
+        count: 0,
         cancelledJobIds: [],
         cancelledJobs: [],
       },

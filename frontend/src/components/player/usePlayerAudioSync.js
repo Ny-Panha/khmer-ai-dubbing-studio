@@ -824,7 +824,8 @@ export function usePlayerAudioSync({
               const nowPerf = performance.now();
               const isStartupGrace = (nowPerf - (activeItem.startedAtPerf || 0)) < 650;
 
-              if (absDrift > 0.220 && !isStartupGrace && (nowPerf - (activeItem.lastSeekPerf || 0)) >= 450) {
+              const htmlSeekThreshold = Math.max(0.220, 0.18 * currentRate);
+              if (absDrift > htmlSeekThreshold && !isStartupGrace && (nowPerf - (activeItem.lastSeekPerf || 0)) >= 450) {
                 try {
                   const maxPos = Number.isFinite(audio.duration) && audio.duration > 0 ? Math.max(0, audio.duration - 0.02) : (expectedOffset + 0.015);
                   audio.currentTime = Math.max(0, Math.min(expectedOffset + 0.015, maxPos));
@@ -836,11 +837,11 @@ export function usePlayerAudioSync({
                   audio.playbackRate = currentRate;
                 } else {
                   const rateMultiplier = drift > 0 ? 1.08 : 0.92;
-                  audio.playbackRate = parseFloat((currentRate * rateMultiplier).toFixed(3));
+                  audio.playbackRate = Math.min(4.0, Math.max(0.5, parseFloat((currentRate * rateMultiplier).toFixed(3))));
                 }
-              } else if (absDrift >= 0.065) {
+              } else if (absDrift >= 0.065 && absDrift >= 0.05 * currentRate) {
                 const rateMultiplier = drift > 0 ? 1.08 : 0.92;
-                audio.playbackRate = parseFloat((currentRate * rateMultiplier).toFixed(3));
+                audio.playbackRate = Math.min(4.0, Math.max(0.5, parseFloat((currentRate * rateMultiplier).toFixed(3))));
               }
             }
           }
@@ -916,26 +917,31 @@ export function usePlayerAudioSync({
               // Auto-fallback to HTMLAudio pool when browser keeps AudioContext suspended during active playback
               syncSegmentAudiosAtTime(tlNow, { allowFallbackFromWebAudio: true });
             }
-            if (nowPerf - lastDiagnosticsPerf >= 500) {
+            if (nowPerf - lastDiagnosticsPerf >= 2000) {
               const diag = scheduler.getDiagnostics();
-              if (diag && Number.isFinite(diag.lastDriftMs)) setAudioDriftMs(diag.lastDriftMs);
+              if (diag && Number.isFinite(diag.lastDriftMs)) {
+                const roundedDrift = Math.round(diag.lastDriftMs);
+                setAudioDriftMs((prev) => (prev === roundedDrift ? prev : roundedDrift));
+              }
             }
           } else {
             syncSegmentAudiosAtTime(tlNow);
           }
         }
 
-        // Read actual presented-frame counters at 2Hz; RAF frequency is not video FPS.
-        if (nowPerf - lastDiagnosticsPerf >= 500) {
+        // Read actual presented-frame counters every 2s without forcing unnecessary 2Hz player re-renders.
+        if (nowPerf - lastDiagnosticsPerf >= 2000) {
           try {
             const q = v.getVideoPlaybackQuality?.();
             if (q && Number.isFinite(q.totalVideoFrames) && Number.isFinite(q.droppedVideoFrames)) {
               const frameCount = q.totalVideoFrames - q.droppedVideoFrames;
               if (lastFrameCount !== null && frameCount >= lastFrameCount && lastDiagnosticsPerf > 0) {
-                setMeasuredFps(Math.round((frameCount - lastFrameCount) * 1000 / (nowPerf - lastDiagnosticsPerf)));
+                const nextFps = Math.round((frameCount - lastFrameCount) * 1000 / (nowPerf - lastDiagnosticsPerf));
+                setMeasuredFps((prev) => (prev === nextFps ? prev : nextFps));
               }
               lastFrameCount = frameCount;
-              setDroppedVideoFrames(q.droppedVideoFrames);
+              const nextDropped = q.droppedVideoFrames;
+              setDroppedVideoFrames((prev) => (prev === nextDropped ? prev : nextDropped));
             }
           } catch (_) {}
           lastDiagnosticsPerf = nowPerf;
@@ -953,7 +959,8 @@ export function usePlayerAudioSync({
             : v.currentTime;
           const bgDrift = Math.abs(bg.currentTime - expectedBgTime);
           const nowMs = performance.now();
-          if (bg.readyState >= 2 && !bg.seeking && bgDrift > 0.20 && (nowMs - (lastBgmSeekMsRef.current || 0) >= 500)) {
+          const bgDriftThreshold = Math.max(0.22, 0.18 * baseRate);
+          if (bg.readyState >= 2 && !bg.seeking && bgDrift > bgDriftThreshold && (nowMs - (lastBgmSeekMsRef.current || 0) >= 500)) {
             lastBgmSeekMsRef.current = nowMs;
             bg.currentTime = expectedBgTime;
           }

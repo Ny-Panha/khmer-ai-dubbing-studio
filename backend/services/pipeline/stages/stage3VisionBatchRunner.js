@@ -948,7 +948,7 @@ RULES:
    - IGNORE vertical character nameplates & introduction cards (e.g., "女主·姜薇").
    - IGNORE top-center titles, location banners, and time cards.
    - IGNORE right-side/left-side vertical disclaimers (e.g., "内容虚构切勿带进现实").
-   - IGNORE watermarks, channel handles, corner IDs, red seals, and non-dialogue overlays.
+   - IGNORE watermarks, channel handles, corner IDs, red seals, promo/outro banners (e.g., "精美动画10分钟后续为有声小说", "下集更精彩", "点赞收藏"), and non-dialogue overlays.
    - IGNORE vertical text fragments protruding into the bottom region.
 3. If the bottom 30% dialogue region has NO horizontal Chinese dialogue subtitle (even if vertical nameplates or side disclaimers exist elsewhere in the frame), you MUST return "hasText": false, "textZh": "", "chineseText": "".
 4. "textCategory": "dialogue"

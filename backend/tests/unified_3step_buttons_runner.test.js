@@ -415,4 +415,18 @@ test('Unified 3-Step Buttons & Run 1-by-1 Invariants Suite', async (t) => {
     }
   });
 
+  await t.test('21. Partial Voice TTS returns review_needed and Run 1-by-1 continues across episodes', async () => {
+    const runnersSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/singleEpisodeRunners.js'),
+      'utf8'
+    );
+    const ctxSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx'),
+      'utf8'
+    );
+
+    assert.match(runnersSrc, /status:\s*isPartialSuccess\s*\?\s*STEP_STATUS\.REVIEW_NEEDED\s*:\s*STEP_STATUS\.FAILED/);
+    assert.match(ctxSrc, /stepType === 'translate' \|\| stepType === 'repair' \|\| stepType === 'voice'/);
+  });
+
 });

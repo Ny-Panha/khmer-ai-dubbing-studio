@@ -2423,6 +2423,15 @@ const FALLBACK_VOICE_CATALOG = {
         }, 800);
       }
 
+      const scriptTransSrc = String(scriptData?.translationSource || scriptData?.source || '').trim().toLowerCase();
+      const isZeroGeminiTts =
+        scriptTransSrc === 'chatgpt_srt_bridge' ||
+        scriptTransSrc === 'imported_khmer_subtitles' ||
+        scriptTransSrc === 'khmer_direct' ||
+        (validSegments.length > 0 && validSegments.every((s) => {
+          const src = String(s?.translationSource || s?.source || '').trim().toLowerCase();
+          return src === 'chatgpt_srt_bridge' || src === 'imported_khmer_subtitles' || src === 'khmer_direct';
+        }));
       const result = await generateAudioApi({
         segments: validSegments,
         voiceId: activeVoiceId,
@@ -2433,6 +2442,7 @@ const FALLBACK_VOICE_CATALOG = {
         seriesId: targetSeriesId,
         episodeId: targetEpisodeId,
         forceRegen,
+        ...(isZeroGeminiTts ? { disableAiAutoShorten: true, isZeroGemini: true } : {}),
       });
 
       if (audioProgressTimerRef.current) {

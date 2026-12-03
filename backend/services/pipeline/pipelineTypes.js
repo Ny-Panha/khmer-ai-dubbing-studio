@@ -4,6 +4,10 @@
 const {
   validateKhmerTranslationQuality,
 } = require('../../utils/translationQuality');
+const {
+  classifyTextEvent,
+  isNonSpokenMetadataCategory,
+} = require('../../utils/textEventClassifier');
 
 const PIPELINE_STAGES = Object.freeze([
   'ingestEpisode',
@@ -347,7 +351,20 @@ function computePipelineCompletenessReport({
  */
 function buildOcrOnlySegments(segments = [], narratorGender = 'male') {
   const defGender = String(narratorGender || 'male').toLowerCase() === 'female' ? 'female' : 'male';
-  return (Array.isArray(segments) ? segments : []).map((seg, idx) => {
+  const cleanSegments = (Array.isArray(segments) ? segments : []).filter((seg) => {
+    const origZh = String(seg?.originalChineseText || seg?.chineseText || seg?.textZh || seg?.text || '').trim();
+    if (!origZh) return false;
+    const cat = classifyTextEvent({
+      text: origZh,
+      textCategory: seg?.textCategory,
+      position: seg?.position || 'bottom_subtitle',
+      orientation: seg?.orientation || 'horizontal',
+      textRegion: seg?.textRegion || 'center_bottom',
+      deliveryType: seg?.deliveryType || 'dialogue',
+    });
+    return !isNonSpokenMetadataCategory(cat);
+  });
+  return cleanSegments.map((seg, idx) => {
     const gender = (seg?.acousticGender === 'female' || seg?.voiceGender === 'female')
       ? 'female'
       : ((seg?.acousticGender === 'male' || seg?.voiceGender === 'male') ? 'male' : defGender);

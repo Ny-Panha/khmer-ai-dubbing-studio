@@ -1,5 +1,5 @@
 import React from 'react';
-import { X, Play, Square, RotateCcw, Wrench, FileText, Mic, Zap, VolumeX, Sparkles, Layers } from 'lucide-react';
+import { X, Play, Square, RotateCcw, Wrench, FileText, Mic, Zap, VolumeX, Sparkles } from 'lucide-react';
 import { useDubbingFeature } from '../../features/dubbing-runner/useDubbingFeature';
 import {
   checkEpisodeHasScript,
@@ -140,7 +140,6 @@ export default function BatchStageFocusBar({
   onSelectStageTodoEpisodes,
   onSelectStageView,
   onExitStageFocus,
-  onOpenBatchSrtMerge = null,
   openStudioDialog = null,
 }) {
   const feature = useDubbingFeature(episodes) || {};
@@ -191,15 +190,6 @@ export default function BatchStageFocusBar({
   const effectiveSetupOptions = React.useMemo(
     () => ({ ...setupOptions, separationPreset: separationPreset || 'turbo' }),
     [setupOptions, separationPreset]
-  );
-
-  const scriptedForMergeCount = React.useMemo(
-    () => (Array.isArray(episodes) ? episodes.filter((ep) => checkEpisodeHasScript(ep)).length : 0),
-    [episodes]
-  );
-  const ocrReadyForMergeCount = React.useMemo(
-    () => (Array.isArray(episodes) ? episodes.filter((ep) => isEpisodeOcrOnlyPending(ep)).length : 0),
-    [episodes]
   );
 
   // Overview Mode ('all'): Show quick 1, 2, 3, 4 stage tabs on the top bar so user can jump directly
@@ -274,33 +264,37 @@ export default function BatchStageFocusBar({
             );
           })}
         </div>
-        {typeof onOpenBatchSrtMerge === 'function' && scriptedForMergeCount > 0 && (
-          <button
-            type="button"
-            data-testid="top-btn-merge-all-srt-overview"
-            onClick={() => onOpenBatchSrtMerge()}
-            style={{
-              ...ACTION_BTN_STYLE,
-              background: 'rgba(16, 185, 129, 0.16)',
-              border: '1px solid rgba(52, 211, 153, 0.45)',
-              color: '#6EE7B7',
-            }}
-            title="ផ្គុំ .SRT គ្រប់ភាគជា ១ (Copy/Download ១ ដង → Paste/Import File វិញ Auto-Split ចូលគ្រប់ភាគ)"
-          >
-            <Layers size={11} />
-            <span>Merge All .SRT ({ocrReadyForMergeCount > 0 ? ocrReadyForMergeCount : scriptedForMergeCount})</span>
-          </button>
-        )}
       </div>
     );
   }
 
   const meta = STAGE_FOCUS_META[cardStageView] || STAGE_FOCUS_META.translate;
+  const runnerStepKey = cardStageView === 'tts' ? 'voice' : (cardStageView === 'demucs' ? 'clean_bgm' : cardStageView);
+  const activeStepRunnerState = runnerStates?.[runnerStepKey] || {};
   const isTranslateRunning = runnerStates?.translate?.status === 'running';
   const isCompactRunning = runnerStates?.compact?.status === 'running';
   const isVoiceRunning = runnerStates?.voice?.status === 'running';
   const isAutoFitRunning = runnerStates?.autofit?.status === 'running';
   const isCleanBgmRunning = runnerStates?.clean_bgm?.status === 'running';
+
+  const triggerSequentialWithDialogFallback = async (stepKey, targetEps, opts) => {
+    const res = await runSequentialStep(stepKey, targetEps, opts).catch((err) => ({
+      success: false,
+      failed: true,
+      error: err?.message || 'Cannot start 1-by-1 runner',
+    }));
+    if (res?.failed && res?.error && typeof openStudioDialog === 'function') {
+      await openStudioDialog({
+        showCancel: false,
+        variant: 'danger',
+        badge: 'RUN 1-BY-1 ERROR',
+        title: 'មិនអាចដំណើរការ Run 1-by-1 បានទេ',
+        message: String(res.error),
+        confirmLabel: 'យល់ព្រម',
+      });
+    }
+    return res;
+  };
 
   return (
     <div
@@ -376,7 +370,7 @@ export default function BatchStageFocusBar({
                 border: `1px solid ${stageStatusFilter === 'ocr_ready' ? 'rgba(52, 211, 153, 0.55)' : 'var(--border-subtle)'}`,
                 color: stageStatusFilter === 'ocr_ready' ? '#6EE7B7' : 'var(--text-secondary)',
               }}
-              title="ភាគដែលបានចាប់ Subtitle ចិន (.SRT) រួចរាល់ — ចុច ChatGPT ដើម្បីប្រែជាខ្មែរ"
+              title="ភាគដែលបានចាប់ Subtitle ចិន (.SRT) រួចរាល់ — អាច Download .SRT ឬ Import Khmer .SRT"
             >
               <span>SRT ចិន ({stageSummary.ocrReady || 0})</span>
             </button>
@@ -442,7 +436,7 @@ export default function BatchStageFocusBar({
                             ? 'គ្រប់ភាគដែលបានជ្រើសមាន Subtitle ចិន (.SRT) រួចរាល់ហើយ'
                             : 'គ្រប់ភាគដែលបានជ្រើសមាន Script រួចរាល់ 100% ហើយ',
                           message: ocrReadyInTarget.length > 0
-                            ? `ភាគដែលបានជ្រើស (${effectiveTargetEpisodes.length} ភាគ) មាន .SRT / Script រួចរាល់អស់ហើយ (${ocrReadyInTarget.length} ភាគកំពុងរង់ចាំបកប្រែជាខ្មែរតាម ChatGPT)។ ចុចប៊ូតុង "ChatGPT" លើភាគនីមួយៗ ឬចុច "ធ្វើឡើងវិញ" បើចង់ចាប់ .SRT ថ្មី។`
+                            ? `ភាគដែលបានជ្រើស (${effectiveTargetEpisodes.length} ភាគ) មាន .SRT / Script រួចរាល់អស់ហើយ (${ocrReadyInTarget.length} ភាគមាន SRT ចិនរួចរាល់)។ ចុច Download .SRT / Import .SRT លើភាគនីមួយៗ ឬចុច "ធ្វើឡើងវិញ" បើចង់ចាប់ .SRT ថ្មី។`
                             : `ភាគដែលបានជ្រើស (${effectiveTargetEpisodes.length} ភាគ) មាន Script រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បកប្រែថ្មីពីដើមឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ" (Re-Translate)។`,
                           confirmLabel: 'យល់ព្រម',
                         });
@@ -451,9 +445,9 @@ export default function BatchStageFocusBar({
                     }
 
                     if (unscripted.length > 0) {
-                      runSequentialStep('translate', effectiveTargetEpisodes, setupOptions);
+                      triggerSequentialWithDialogFallback('translate', effectiveTargetEpisodes, setupOptions);
                     } else if (broken.length > 0) {
-                      runSequentialStep('repair', broken, setupOptions);
+                      triggerSequentialWithDialogFallback('repair', broken, setupOptions);
                     }
                   }}
                   style={{
@@ -467,23 +461,6 @@ export default function BatchStageFocusBar({
                   <Play size={10} fill="currentColor" />
                   <span>Run 1-by-1</span>
                 </button>
-                {typeof onOpenBatchSrtMerge === 'function' && scriptedForMergeCount > 0 && (
-                  <button
-                    type="button"
-                    data-testid="top-btn-merge-all-srt"
-                    onClick={() => onOpenBatchSrtMerge()}
-                    style={{
-                      ...ACTION_BTN_STYLE,
-                      background: 'rgba(16, 185, 129, 0.16)',
-                      border: '1px solid rgba(52, 211, 153, 0.48)',
-                      color: '#6EE7B7',
-                    }}
-                    title="ផ្គុំ .SRT គ្រប់ភាគជា ១ (Copy/Download ១ ដង → Paste/Import File វិញ Auto-Split ចូលគ្រប់ភាគ)"
-                  >
-                    <Layers size={11} />
-                    <span>Merge All .SRT ({ocrReadyForMergeCount > 0 ? ocrReadyForMergeCount : scriptedForMergeCount})</span>
-                  </button>
-                )}
                 <button
                   type="button"
                   data-testid="top-btn-retranslate"
@@ -963,6 +940,26 @@ export default function BatchStageFocusBar({
           <X size={12} />
         </button>
       </div>
+
+      {activeStepRunnerState?.status === 'failed' && activeStepRunnerState?.message && (
+        <div
+          role="alert"
+          data-testid="stage-focus-runner-error"
+          style={{
+            flexBasis: '100%',
+            marginTop: 4,
+            padding: '6px 10px',
+            borderRadius: 'var(--radius-xs)',
+            background: 'rgba(239, 68, 68, 0.14)',
+            border: '1px solid rgba(239, 68, 68, 0.42)',
+            color: '#FCA5A5',
+            fontSize: '11.5px',
+            fontWeight: 600,
+          }}
+        >
+          ⚠️ Run 1-by-1 បានឈប់៖ {activeStepRunnerState.message}
+        </div>
+      )}
     </div>
   );
 }

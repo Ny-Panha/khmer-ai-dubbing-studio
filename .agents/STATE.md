@@ -2,12 +2,448 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-02 ~13:38 (UTC+7)
+- **Timestamp:** 2026-12-03 ~17:52 (UTC+7)
 - **Branch:** `chore/full-project-cleanup`
 
 ## Summary
 
-### Fix: `EP1` Step 2 (`2. សំឡេង AI`) Showing `0/29` Instead of `1/29` Due to Uncleaned Non-Speech Laughter Cue ✅
+### Fix: Playback Micro-Stutter on 288-Clip `Auto-Cut by Subs` Timelines (`mx ah nis keang keang ot smmoth tt jg?`) ✅
+
+1. **Root Cause:**
+   - Because `ep_1` was still playing in **Live Multi-Clip mode** (`proxy-3` cache hadn't been built while playing), every segment crossing (`0.7s–1.2s`) triggered heavy main-thread UI churn:
+     - `VoiceSettings.jsx` called `setLivePlaybackSegId(segKey)` on every segment boundary during `isPlaying`, re-rendering the entire Inspector + `ClipInspectorPanel` mid-playback.
+     - `TimelineTracksCanvas.jsx` `computeVisibleRange` updated `visibleRange` too frequently during zoomed auto-scroll (`pps ~ 115`), remounting filmstrip `<img loading="lazy">` cells across 288 `Auto-Cut by Subs` clips while video & Web Audio decoded.
+     - `VideoPlayerPreview.jsx` ran linear scans over all 288 `videoClips` (`activeTimelineClip` & `activeFramingInfo`) at `5Hz` (`200ms`) even on `16:9` timelines without Sponsor Ads or 9:16 crop.
+2. **Fixes Applied:**
+   - [`VoiceSettings.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/VoiceSettings.jsx): Kept Inspector selection anchored while `isPlaying` is true (zero mid-playback Inspector re-renders; `TimelineEditor` still syncs the paused clip automatically when paused).
+   - [`TimelineTracksCanvas.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineTracksCanvas.jsx): Expanded playback overscan buffer (`16s` / `3.5x` viewport) and hysteresis margin (`6s` / `45%` buffer) during `window.__timelineIsPlaying`, and removed `loading="lazy"` on buffered filmstrip `<img>` cells (`decoding="async"`).
+   - [`VideoPlayerPreview.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx): Guarded `activeTimelineClip` with memoized `hasAdClips` and early-returned default framing in `activeFramingInfo` when `!is916Crop`, avoiding `5Hz` linear scans over 288 clips on `16:9`.
+3. **Verification:**
+   - `oxlint --quiet`: **0 errors** (89 pre-existing warnings); `npm --prefix frontend run build`: **PASS (`927ms`)**.
+   - `node --test backend/tests/concat_playback_and_timeline.test.js backend/tests/preview_playback_stability.test.js`: **13/13 PASS**.
+
+### Previous: Silent Background Sound After Demucs Turbo (`mx ot lue slg background jg??? nh tver ah Demucs Turbo hxx?>>>????`) ✅
+
+1. **Root Cause (Measured on `ep_1` of `រឿង_剑狗组合，修仙界两大毒瘤_—_SS1_ពេញ_43039_ជា_1080p_MP4`):**
+   - Demucs Turbo (`mdx_extra`) DID run and generate `no_vocals.wav` (`52.9 MB`), and `proxyPreviewService` / `usePlayerAudioSync` DID wire it.
+   - However, the source Donghua audio is near-mono (`L - R` diff `-58.8 dB`) with very quiet ambient/SFX bed (`mean_volume: -50.7 dB` in `no_vocals.wav`, vs `-22.7 dB` speech in `vocals.wav` and `-17.4 dB` Khmer TTS at `khmerVolume: 2`).
+   - Because both `proxyPreviewRenderer.js`, `ffmpegService.js`, and `AudioDuckingPanel.jsx` capped `duckingVolume` at `1.0` (`100%` / `+0 dB`) with zero loudness makeup for quiet separated stems, the `-50.7 dB` `no_vocals.wav` became inaudible (~33 dB below Khmer voice).
+2. **`backend/services/ffmpeg/ffmpegAudioMixAndDucking.js`:**
+   - Added cached `measureQuietStemMakeupFilter(stemPath)` (probes up to 90s via FFmpeg `volumedetect`). For ultra-quiet active stems (`-72 dB < mean_volume < -34 dB`), boosts cleanly toward `-30 dB` (capped at `+18 dB` / `~7.94x`) followed by `alimiter=limit=0.89:attack=5:release=50:level=disabled` to prevent transient SFX clipping, while leaving normal stems (`>= -34 dB`) and digital silence (`<= -72 dB`) untouched at `1x`.
+3. **`backend/services/ffmpegService.js`, `backend/services/proxyPreviewRenderer.js`, `backend/services/proxyPreviewService.js`:**
+   - Applied `measureQuietStemMakeupFilter()` on non-muted, non-YouTube-safe Demucs stems during both Proxy Preview and Final Render, raised max `duckingVolume`/`bgVolume` clamp from `1.0` → `2.0`, and bumped `proxyPreviewService` cache key (`proxy-2` → `proxy-3`) so existing episodes automatically re-render audible proxy BGM.
+4. **`frontend/src/components/voice/AudioDuckingPanel.jsx`:**
+   - Raised `ភ្លេង BGM / សំឡេងដើម` (`slider-ducking-volume`) range from `0%–100%` to `0%–200%` (`max={2.0}`).
+5. **Verification:**
+   - Added Test 7 in [`youtube_safe_transform.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/youtube_safe_transform.test.js) verifying quiet stem auto-makeup (`gain > 4x`, `peak > 800`), normal stem `1x`, and silence `1x`.
+   - `node --check` on modified backend modules: **PASS**; `oxlint`: **0 errors, 0 warnings**; `npm --prefix frontend run build`: **PASS (`747ms`)**.
+   - `node --test` across `youtube_safe_transform`, `demucs_rerun_preset_isolation`, `turbo_demucs_clean_bgm_speed`, `source_proxy`, `stability_no_phantom_restart_and_proxy_guard`: **28/28 PASS** (`proxy_preview.test.js:46,55` has 2 pre-existing `planRanges`/`isAd: false` failures unrelated to audio).
+   - Live `/api/health`: **200 OK (`status: ok`)**.
+
+### Previous: `502 Bad Gateway` Explanation, Edge TTS `1006` Trailing `'។'` / Sequential Rescue, & `Run 1-by-1` Voice Continuation (`2 segments failed TTS synthesis`) ✅
+
+1. **Root Cause (`502 Bad Gateway` + `EP1` 2-segment TTS failure):**
+   - `502 (Bad Gateway)` storm occurred during a backend restart at `1:38:34 PM` (`safeWatch.js` `PID 21736` + `server.js` `PID 20688`), causing in-flight Vite proxy `/api` & `/uploads` requests to fail until port `5000` came back up (verified live `/api/health` is now `200 OK`).
+   - On `EP1` of `រឿង_剑狗组合，修仙界两大毒瘤_—_SS1_ពេញ_43039_ជា_1080p_MP4`, `167/169` TTS segments succeeded and `#84` (`'បាទៗ ឯងគឺជា Qilin។'`) + `#167` (`'តែមិននឹកស្មានថាត្រូវឃ្លាតគ្នាជារៀងរហូតសោះ។'`) failed all 3 batch turns with `Python Edge TTS connection closed before audio (1006)` (`TTS_EMPTY_STREAM`), which then caused `runSingleVoice` (`STEP_STATUS.FAILED`) to stop the entire `Run 1-by-1` Voice queue before reaching `EP2..EP55`.
+2. **`backend/services/ttsService.js`:**
+   - Updated `synthesizeWithEdgeNeural()` batch `TTS_EMPTY_STREAM` (`1006`) retry: on Turn 1 adds `'។'` if missing punctuation, and on Turn 2+ strips trailing `'។'` when text already ends in `'។'` so Bing Speech WebSocket doesn't receive the identical rejected boundary 3 times.
+   - Added a low-pressure sequential rescue pass (`concurrency = 1`, `750ms` spacing, up to 15 segments) at the end of `generateBatchSegmentsAudio()` for transient network/`1006`/`TTS_TIMEOUT`/`ECONNRESET` drops (guarded by `!options.generateSingleFn`, `!aborted`, and cooldown check).
+3. **`frontend/src/features/dubbing-runner/singleEpisodeRunners.js` & `frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx`:**
+   - Updated `runSingleVoice()` so partial TTS success (`succeededCount > 0 && failedCount > 0`, valid audio persisted) returns `STEP_STATUS.REVIEW_NEEDED` instead of `STEP_STATUS.FAILED` (preserving `STEP_STATUS.FAILED` for 0-success total failure and preserving `runSingleEpisodeAll3()`'s `!voiceRes?.success` check).
+   - Updated `runSequentialStep()` (`Run 1-by-1`) `canContinueOnReviewNeeded` to allow `'voice'` alongside `'translate'` and `'repair'`, so `Run 1-by-1` Voice logs a warning for partial episodes and continues synthesizing `EP2..EP55`.
+4. **Verification:**
+   - Added regression tests in [`python_edge_tts.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/python_edge_tts.test.js) and [`unified_3step_buttons_runner.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/unified_3step_buttons_runner.test.js).
+   - `node --check backend/services/ttsService.js`: **PASS**.
+   - `npx --prefix frontend oxlint`: **0 errors** (18 pre-existing warnings).
+   - `npm --prefix frontend run build`: **PASS** (`dist/assets/index-Bq17eFas.js`).
+   - `node --test`: **100/101 PASS** across `python_edge_tts`, `tts_smart_skip_and_progress`, `interactive_tts`, `non_speech_tts`, `unified_3step_buttons_runner`, `smart_pipeline_all3`, `ocr_only_srt_mode`, `p0_pipeline_accuracy_audit` (the 1 failure is the pre-existing `p0_pipeline_accuracy_audit.test.js:118/135` Stage 7/8 status assertion).
+
+### Previous: `Run 1-by-1` Silent No-Op on Vite HMR & Hidden Failure State (`nh run 1by1 ot kert ?`) ✅
+
+1. **`frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx`:**
+   - Anchored `DubbingRunnerContext` on `globalThis.__DRAGONDUB_RUNNER_CONTEXT__` so Vite HMR reloads of runner/context modules never disconnect `<DubbingRunnerProvider>` from `useDubbingFeature()` (which previously caused `runSequentialStep` to silently fall back to an empty no-op).
+   - Guarded post-episode `await refreshOriginSeries().catch(...)` calls inside `runSequentialStep()` so a transient `/api/series` refresh hiccup never halts remaining queued episodes (`EP8..EP55`).
+2. **`frontend/src/features/dubbing-runner/useDubbingFeature.js`:**
+   - Replaced silent `() => ({ success: false, count: 0 })` fallbacks with `warnMissingProvider` logging + explicit `{ failed: true, error }` result if `DubbingRunnerProvider` context is ever unavailable.
+3. **`frontend/src/components/dashboard/BatchStageFocusBar.jsx`:**
+   - Added `triggerSequentialWithDialogFallback()` for top `Run 1-by-1` Translate/Repair triggers and rendered an inline alert banner (`data-testid="stage-focus-runner-error"`) whenever `runnerStates[step].status === 'failed'`, ensuring runner errors are never swallowed invisibly.
+4. **Verification:**
+   - `npm --prefix frontend run build`: **PASS (`872ms`)**; `oxlint`: **0 errors**.
+   - `node --test backend/tests/ocr_only_srt_mode.test.js backend/tests/unified_3step_buttons_runner.test.js backend/tests/kill_button_and_cancellation.test.js`: **53/53 PASS** (`reusable_1by1_dubbing_feature.test.js` has a pre-existing failure at line 94 unrelated to our edits).
+
+### Previous: Eliminate Duplicate `409 Conflict` on `POST /api/jobs/:jobId/cancel` When Stopping `Run 1-by-1` ✅
+
+1. **`frontend/src/features/dubbing-runner/singleEpisodeRunners.js`:**
+   - Added abort-aware poll sleep (wakes immediately on `signal.abort`) and checked `getJobStatus()` before sending `POST /api/jobs/:jobId/cancel` inside `runSingleTranslate()`.
+   - Because `stopStep()` already calls `POST /api/jobs/kill`, skipping `/cancel` when the backend job is already settled (`cancelled`/`completed`/`failed`/`review_needed`/`partial`) eliminates the duplicate `POST /api/jobs/.../cancel` `HTTP 409 (Conflict)` error in browser console.
+2. **Verification:**
+   - Added assertion in `backend/tests/kill_button_and_cancellation.test.js` (Test 23).
+   - `npm --prefix frontend run build`: **PASS (`2.81s`)**; `oxlint`: **0 errors**; `node --test` (`kill_button_and_cancellation`, `unified_3step_buttons_runner`): **43/43 PASS**.
+
+### Previous: Fix: `/api/jobs/kill` 404, `Run 1-by-1` Crash on EP4 `review_needed`, & Stage 6 Single-Line Rescue (`mx nh tver jes tea error jg ??`) ✅
+
+1. **`backend/routes/jobRoutes.js` & `frontend/src/components/dashboard/GeminiRouteModal.jsx`:**
+   - Updated scoped cancellation (`executeJobCancellation` Case 2 by `seriesId`/`episodeId`/`all`) to return idempotent HTTP `200` (`status: 'already_stopped', alreadyStopped: true, cancelledCount: 0`) when no active/queued jobs remain instead of `404` (while keeping explicit unknown `jobId` `404` and terminal `jobId` `409` contracts intact).
+   - Updated `handleKillTranslate()` in `GeminiRouteModal.jsx` to treat `404`/`409`/`alreadyStopped` gracefully and refresh series state without flashing false stop errors.
+2. **`frontend/src/features/dubbing-runner/singleEpisodeRunners.js` & `frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx`:**
+   - Separated `curStatus === 'review_needed'` from `'failed'` in `runSingleTranslate()` so saved `review_needed` episodes (e.g. EP4 with 97/102 translated + 5 missing cues) return `STEP_STATUS.REVIEW_NEEDED` instead of `STEP_STATUS.FAILED`.
+   - Updated `runSequentialStep()` (`Run 1-by-1`) for `'translate'` and `'repair'` to log a warning, refresh series, record `reviewEpIds`, and **continue processing the rest of the queue (EP5–EP40)** instead of aborting the whole batch on EP4 (while keeping `all3` strict before Voice TTS).
+3. **`backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`:**
+   - Passed `effectiveFallbackModels` (instead of raw `fallbackModels`) to Single-Line Final Rescue and allowed Single-Line Final Rescue to attempt recovery after a brief delay when `<= 10` isolated omitted lines remain even if batch retry hit quota/503 on the last cascade model.
+4. **Verification:**
+   - Added regression tests in `backend/tests/kill_button_and_cancellation.test.js` (Test 23) and `backend/tests/ocr_only_srt_mode.test.js`.
+   - `npm --prefix frontend run build`: **PASS (`1.01s`)**; `oxlint`: **0 errors**; `node --check`: **PASS**.
+   - `node --test` across `kill_button_and_cancellation`, `ocr_only_srt_mode`, `queue_dispatch_and_payload`, `retranslate_fallback`, `smart_pipeline_all3`, `unified_3step_buttons_runner`: **105/105 PASS**.
+
+### Previous: Default & UI for Full 10-Step Pipeline (`fix kelang nh brer tang 10step ng not only srt fix code kleang ng tang UI pg`) ✅
+
+1. **`frontend/src/components/dashboard/GeminiRouteModal.jsx`:**
+   - Changed Batch Studio `pipelineMode` default from hardcoded `'ocr_only'` to `'standard'` (**10-Step Full**: OCR + SenseVoice ASR + Subtitle-Anchored Reconcile + Speaker/Gender + Khmer Translation + Save `.SRT`) with `localStorage` persistence (`dragondub_pipeline_mode`).
+   - Updated Force Re-Run confirmation dialog `modeLabel` to display `🎯 10-Step Full (OCR+ASR+ប្រែខ្មែរ)` vs `📄 Subtitle ចិន (.SRT Only · Skip Translate)`.
+2. **`frontend/src/components/dashboard/BatchScriptSetupPanel.jsx`:**
+   - Redesigned collapsed sidebar setup header into a readable 2-line layout + added an always-visible **1-Click Pipeline Mode Switcher** (`10-Step Full` | `Fast OCR` | `.SRT Only`) right in the Batch Studio sidebar so users can see & switch modes immediately without expanding.
+   - Upgraded the `standard` option button (`batch-pipeline-standard`) to show **`10-Step Full`** + pill badge **`OCR + ASR + បកប្រែខ្មែរ`**, while clearly labeling `ocr_only` as **`Subtitle ចិន (.SRT Only)`** (`Skip Translate`).
+3. **`frontend/src/components/dashboard/BatchEpisodeCard.jsx`:**
+   - Changed default `pipelineMode` prop from `'fast_ocr'` to `'standard'`, updated card subtext (`10-Step (OCR+ASR+ប្រែខ្មែរ)`), primary action button (`បកប្រែ 10-Step`), and compact footer badge (`10-Step · K1`) when `standard` mode is active.
+4. **`frontend/src/components/media/DubbingModeTab.jsx`:**
+   - Reset Studio `generationMode` to `detectedMode || 'standard'` on episode change so switching from an old `ocr_only` episode to a fresh episode defaults cleanly to `10-Step Full`.
+   - Upgraded the `standard` mode card button (`standard-mode-toggle`), status badge (`10-Step Full`), and Generate CTA (`បកប្រែ Script 10-Step Full (OCR+ASR+ប្រែខ្មែរ)`), while marking `ocr_only` clearly as `Subtitle ចិន (.SRT Only)` / `មិនបកប្រែ (Skip Translate)`.
+5. **`frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js`, `singleEpisodeRunners.js`, `EpisodeTranslateProgressCard.jsx`:**
+   - Updated `normalizeDubbingOptions()` default fallback from `'fast_ocr'` to `'standard'` (while preserving explicit `'fast_ocr'` and `'ocr_only'` options and overriding stale episode `ocr_only` when user picks `'standard'`).
+   - Updated live runner & progress messages to distinguish `🎯 10-Step Full (OCR + SenseVoice ASR + បកប្រែខ្មែរ)` vs `⚡ Fast OCR` vs `📄 .SRT Only`.
+6. **Verification:**
+   - Added regression test in `backend/tests/ocr_only_srt_mode.test.js` verifying `standard` default, `ocr_only` override, and Batch Studio UI default/switcher.
+   - `npm --prefix frontend run build`: **PASS (`2.54s`)**; `oxlint`: **0 errors** on all 7 modified frontend files.
+   - `node --test backend/tests/ocr_only_srt_mode.test.js backend/tests/ai_detection_and_dubbing_prompt_fix.test.js backend/tests/queue_dispatch_and_payload.test.js backend/tests/unified_3step_buttons_runner.test.js`: **44/44 PASS**.
+
+### Previous: Fix: 3x / 4x Playback Speed Repeat/Loop Bug (`mx nh mer vdo 3up tv mx vdo mer again gaina jg ??`) ✅
+
+1. **`frontend/src/utils/webAudioScheduler.js`:**
+   - Scaled drift-resync threshold (`Math.max(0.11, 0.11 * effectiveRate)`) and lookahead (`Math.min(10, Math.max(lookaheadSec, 2.0 * effectiveRate))`) with a `250ms` per-clip resync cooldown (`lastResyncMs`), eliminating the fixed `90ms` drift threshold that was exceeded by every single 3x/4x video frame (`125–166ms/frame`) and caused clips to stop & replay repeatedly.
+2. **`frontend/src/hooks/useVideoPlayback.js`:**
+   - Scaled `pendingSeekTargetRef` settle tolerance (`0.25 * activeRate`) and clip-transition jump tolerance (`0.15 * activeRate`) for 3x/4x speed, and ensured `activeClipIdxRef` always advances forward across overshot short clips instead of freezing on a finished clip.
+3. **`frontend/src/components/player/usePlayerAudioSync.js`:**
+   - Scaled HTMLAudio fallback drift threshold (`Math.max(0.220, 0.18 * currentRate)`) and Demucs BGM drift threshold (`Math.max(0.22, 0.18 * baseRate)`), and clamped nudged `audio.playbackRate` to `<= 4.0` so `4x * 1.08 = 4.32` never overflows Chromium's media playback limit.
+4. **Verification:**
+   - `npm --prefix frontend run build`: **PASS (`793ms`)**; `oxlint`: **0 errors**.
+   - `node --test` across `concat_playback_and_timeline`, `playback_auto_next_episode`, `preview_playback_stability`: **15/15 PASS**.
+
+### Previous: Fix: Stage 6 1:1 `sourceChinese` Anti-Shift Lock & EP1 Translation Cleanup ✅
+
+1. **`backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`:**
+   - Reduced default `TRANSLATION_BATCH` from `45` → `25` lines for tighter alignment and higher Khmer fluency (especially during Flash-Lite emergency fallback).
+   - Added `"sourceChinese"` echo-back field into the Stage 6 JSON output schema.
+2. **`backend/services/pipeline/stages/stage6PromptAndConsistency.js`:**
+   - Added `isReturnedSourceChineseAligned()` + Pass 1.5 `sourceChinese` rescue matching in `resolveBatchTranslationMatches()` so any off-by-one row shift (e.g. AI dropping `#62` and placing `#66`'s Khmer inside `#65 我要出院`) is caught, mapped to its true Chinese cue, and the dropped line is left for targeted retry.
+3. **Tests & EP1 Cleanup:**
+   - Added regression test in `backend/tests/openai_gpt_translator.test.js` covering `#62–#66` off-by-one shift protection: **21/21 PASS** across `openai_gpt_translator`, `ocr_flicker_and_script_leak`, `gender_voice_consistency`.
+   - Fixed 10 shifted/mistranslated lines in EP1 (`#22, #29, #62, #63, #64, #65, #77, #89, #103, #111`) and re-synthesized their TTS audio (`HTTP 200`, `10/10 ok: true`).
+
+### Previous: Fix: Subtitle-Anchored Stage 5 Alignment (`Subtitle + Sound`) & Re-aligned EP1 (`0` Overlaps) ✅
+
+1. **`backend/services/pipeline/stages/stage5_reconcileTimelineEvidence.js`:**
+   - Anchored both compound-ASR partitions (`partitionMap`) and 1-to-1 OCR+ASR fused cues to burned-in visual subtitle boundaries (`visualStartSec` / `visualEndSec`): within tight lip-sync tolerance (`<= 0.35s` early / `<= 0.45s` late), refines to spoken speech onset; if raw ASR jumps >0.35s before the visual subtitle appears (e.g., EP1 `#2` jumping back to `1.57s` while `#1` was still on screen `0.80->2.80`) or overshoots >0.45s past subtitle end, clamps cleanly to the burned-in subtitle boundary.
+   - Added Step 4.5 sequential non-overlap enforcement across consecutive visual-backed cues so Step 1 outputs clean, strictly sequential speaking slots (while preserving distinct OCR-vs-ASR conflict pairs for review).
+2. **`backend/tests/stage5_reconciliation_and_recovery.test.js`:**
+   - Added Test 11 reproducing the exact EP1 `#1` (`0.80->2.80`) + `#2` (`visual 2.80->4.04`, ASR `1.57->4.04`) overlap bug.
+   - Verified `stage5_reconciliation_and_recovery`, `ocr_flicker_and_script_leak`, `ocr_only_srt_mode`, `p0_intro_dedup_and_classification`, `gender_voice_consistency` all **PASS** (`37/38` across 6 suites; 1 pre-existing failure in untouched `p0_pipeline_accuracy_audit.test.js:135`).
+3. **EP1 Live Re-alignment + Auto-Fit:**
+   - Re-aligned `44` ASR-drifted EP1 segments to EP1's exact visual OCR cache timestamps (`8` overlaps resolved) and ran `POST /api/audio/autofit-speed` (`HTTP 200`, `75` segments fitted).
+   - Verified EP1 `#1`–`#6` now align cleanly on `VOICE 1` (`row: 0`) with zero overlap: `#1 [0.80–2.56]`, `#2 [2.80–5.02]`, `#3 [5.33–7.29]`, `#4 [7.34–9.17]`, `#5 [9.22–11.70]`, `#6 [11.75–13.28]`.
+
+### Previous: Fix: Eliminate 60Hz Forced Synchronous Reflow & Duplicate Playback Re-renders on Timeline (`minh smooth lv keang keang teak teak`) ✅
+
+1. **`frontend/src/components/timeline/TimelineEditor.jsx`:**
+   - Eliminated 60Hz **forced synchronous layout reflow** (`container.scrollLeft = targetScroll` immediately followed by reading `container.scrollLeft`) inside `updatePlayheadAndScroll` RAF loop when `Auto-Center` activates past center (~`00:06`); cached `clientWidth` / `scrollWidth` and tracked `lastKnownScrollLeft` purely in JS so scroll writes are write-only integer updates with zero read-after-write layout thrash.
+   - Removed the leftover `useEffect([currentTime, ...])` that still called `setSelectedAudioId` / `setSelectedSubId` while `isPlaying` (which was bypassing our direct-DOM `.selected` optimization and re-rendering the entire 1,800-line `TimelineTracksCanvas` on every segment boundary).
+2. **`frontend/src/components/timeline/TimelineTracksCanvas.jsx`:**
+   - Increased scroll visible-range throttle from `110ms` to `260ms` during active playback (already covered by `2.25x` viewport overscan).
+3. **`frontend/src/components/player/usePlayerAudioSync.js`:**
+   - Throttled diagnostic state updates (`setAudioDriftMs`, `setMeasuredFps`, `setDroppedVideoFrames`) from `500ms` (2Hz) to `2000ms` with value-equality guards so `VideoPlayerPreview` avoids redundant full re-renders during playback.
+4. **Verification:**
+   - `npm --prefix frontend run build`: **PASS (`751ms`)**.
+   - `npx --prefix frontend oxlint TimelineEditor.jsx TimelineTracksCanvas.jsx usePlayerAudioSync.js`: **0 errors**.
+   - `node --test` across `timeline_pure_ops_r1_r4`, `timeline_voice_drag_persistence`, `timeline_voice_drag_scrub`: **27/27 PASS**.
+
+### Previous: E2E Live Test & Fixes: EP1 Stage 1 (`1. Script ខ្មែរ`) + Stage 2 (`2. សំឡេង AI`) — 100% PASS ✅
+
+Caught and fixed 4 real production bugs during live EP1 testing:
+1. **Stage 1 Hang (300s `fetch failed`) — `backend/services/geminiKeyManager.js` & `backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`:**
+   - Lowered `GoogleGenAI` `httpOptions.timeout` from `180000ms` (3 min) to `45000ms`.
+   - Added `callStage6GenerateWithTimeout()` around all Stage 6 `generateContent` calls (`45s` batch / `25s` single-line rescue) so stalled Google endpoints cascade immediately instead of hanging 5+ minutes.
+2. **Stage 1 `503 UNAVAILABLE` Failure — `backend/services/pipeline/stages/stage6PromptAndConsistency.js` & `backend/.env`:**
+   - Added `503` / `UNAVAILABLE` / `high demand` / `overloaded` / `TimeoutError` to `isTimeoutLikeError()` so Stage 6 fast-cascades on 503 without wasting duplicate retries.
+   - Kept full Flash models as Tier 1 priority in `buildStage6OrderedModels()` and appended `STAGE6_EMERGENCY_LITE_FALLBACKS` (`gemini-3.5-flash-lite`, `gemini-flash-lite-latest`) as Tier 2 emergency fallback when every full Flash model is 503 down.
+   - Updated `GEMINI_CASCADE_MODELS` in `backend/.env` to include `gemini-flash-lite-latest` and remove deprecated 404 `gemini-2.5-flash`.
+3. **Stage 2 TTS Deadlock on `Character voice conflict` (25/119 segments failed) — `backend/routes/audioRoutes.js`:**
+   - Passed `forceVoice: req.body.forceVoice !== false` into `generateBatchSegmentsAudio()` on batch `POST /api/generate-audio` so Stage 2 synthesizes conflicted-gender segments with their assigned `voiceId` instead of leaving silent gaps (while preserving `speakerReviewNeeded: true` for user review and keeping `hasUnresolvedCharacterVoiceConflict()` strict when `forceVoice` is false).
+4. **Verification (Live EP1 + Unit Tests):**
+   - Live EP1 Stage 1 (`POST /api/scripts/translate-ocr-episode`): **HTTP 200**, `119/119` Khmer segments translated, `0` errors.
+   - Live EP1 Stage 2 (`POST /api/generate-audio`): **HTTP 200**, `118/118` spoken segments synthesized (`1` `#97` `skipped_non_speech`), **`0` real errors**, `audioGenerated: true`, `audioOutdated: false`, `ep_1_narration_khmer.mp3` = `2,833 KB` verified on disk.
+   - `node --check` on all edited backend files: **PASS**.
+   - `node --test backend/tests/character_voice_lock.test.js backend/tests/openai_gpt_translator.test.js backend/tests/retranslate_fallback.test.js`: **37/37 PASS**.
+
+### Previous: Fix: Eliminate Backend Event-Loop Freeze on 42.7MB `series.json` (`mx oy tea run backend keang keang jg?`) ✅
+
+1. **`backend/services/episodeService.js`:**
+   - Added `getSeriesCacheStamp()` (`mtimeMs + size`) for instant ETag generation without reading or hashing 42MB JSON.
+   - Added `compactRedundantEpisodeScriptCopies()` in `saveSeriesMetadata()` to strip duplicate `ep.scriptData.script` mirrors whenever `ep.scriptData.segments` is populated.
+   - Switched `updateSeriesMetadata()` and `syncSeriesMetadataSafely()` from unconditional `forceDisk: true` (+ 29-episode `applySafeDiskHydration` NTFS scanning) to stat-verified (`mtimeMs + size`) in-memory cache with `skipHydration: true` and catch-invalidate safety, eliminating ~400ms+ synchronous disk re-parse freezes on every edit/auto-save while still detecting external disk edits immediately.
+2. **`backend/routes/seriesRoutes.js`:**
+   - Added async `zlib.gzip` (`level: 1`), `ETag` (`304 Not Modified`), and bounded LRU response buffer cache (`serializedResponseCache`, max 3 entries) to `GET /api/series`, `GET /api/series/:seriesId`, `POST /api/series`, and `GET /api/series/:seriesId/episodes/:episodeId`.
+3. **`frontend/src/hooks/useSeriesManager.js`:**
+   - Updated `refreshSeriesFromServer()` to reuse the active series already returned by `fetchAllSeriesFromServer()` instead of firing a redundant back-to-back `GET /api/series/:seriesId` (cutting double 42MB fetches in half).
+4. **Verification (Live Benchmark + Tests):**
+   - Live `GET /api/series` benchmark: dropped from **`444 ms / 42.73 MB`** → **`42 ms / 4.00 MB` (1st gzip)**, **`14 ms / 4.00 MB` (cached gzip)**, **`3 ms / 0.00 MB` (ETag 304)**.
+   - `node --check` on `episodeService.js` & `seriesRoutes.js`: **PASS**.
+   - `node --test` across `series_persist_and_sync`, `series_folder_naming_and_rename`, `episode_state_isolation`, `queue_dispatch_and_payload`: **27/27 PASS**.
+   - `npm --prefix frontend run build`: **PASS (`731ms`)**; `oxlint useSeriesManager.js`: **0 errors**.
+
+### Previous: Fix: Stop Re-running Full OCR 3x on Stage 6 Failure & Reject Placeholder `OPENAI_API_KEY` (`mx vea tver again?? fix code`) ✅
+
+1. **`backend/services/openaiClientService.js`:**
+   - Added `isValidOpenAIKey(rawKey)` inside `extractAllOpenAIKeys()` to reject non-ASCII / Unicode characters (`/[^\x21-\x7E]/`, e.g. Khmer placeholder `របស់បង` that crashed Node `fetch()` with `ByteString > 255`) and placeholder templates (`xxxx`, `your_openai`, `placeholder`, `<...>`) while keeping test keys (`sk-test-*`) valid. Invalid keys now log a one-time warning and cleanly fall back to Gemini (`resolveTranslationProvider() === 'gemini'`).
+2. **`backend/.env` (line 34):**
+   - Commented out the Khmer placeholder `OPENAI_API_KEY` so Stage 6 routes straight to Nha's 7 active Gemini API keys.
+3. **`backend/services/pipeline/jobWorker.js`:**
+   - On auto-recovery retries (`retryPolicy.retryCount > 0`), cleared `force` and `forceRegen` to `false` so Stage 3 OCR & Stage 4 ASR reuse the disk cache/checkpoints already saved by earlier attempts instead of rescanning all 423 frames from scratch.
+4. **`backend/services/pipeline/productionJobQueue.js`:**
+   - Added `bytestring`, `greater than 255`, `invalid_api_key`, `incorrect api key`, and `openai api key` to `isNonRetryable` so fatal config/encoding errors fail immediately instead of looping 3 full retries.
+5. **`backend/tests/openai_gpt_translator.test.js`:**
+   - Added 3 regression tests covering non-ASCII/placeholder OpenAI key rejection + Gemini fallback, `jobWorker` retry `force=false` cache reuse, and `ProductionJobQueue` fatal `ByteString` non-retry behavior.
+6. **Verification:**
+   - `node --check` on `openaiClientService.js`, `jobWorker.js`, `productionJobQueue.js`: **PASS**.
+   - `node --test backend/tests/openai_gpt_translator.test.js backend/tests/job_queue_and_shutdown.test.js backend/tests/queue_dispatch_and_payload.test.js`: **16/16 PASS**.
+
+### Previous: Polish: Re-generate Script Prompt & OCR Log Cleanliness ✅
+
+1. **`frontend/src/utils/dramaGenrePresets.js`:**
+   - Fixed stray Thai typo (`ត្រូវចังหวាក់មាត់` ➜ `ត្រូវចង្វាក់មាត់`) in `strict_lipsync` preset prompt chip.
+2. **`frontend/src/components/media/DubbingModeTab.jsx`:**
+   - Updated 100% completion console message to show `🎉 Chinese .SRT extracted successfully!` when `generationMode === 'ocr_only'`.
+3. **Verification:**
+   - Audited `DubbingModeTab.jsx`, `useScriptWorkflow.js`, `stage3VisionBatchRunner.js` (OCR prompt rules), and `stage6_generateModeSpecificScript.js` (translation prompt rules) — all clean.
+   - `npm --prefix frontend run build`: **PASS** (`✓ built in 692ms`).
+
+### Previous: Fix: Eliminate UI Freeze on Delete Voice / Move Clip (`mx nh kran delete voice keang screen del?`) ✅
+
+1. **`frontend/src/hooks/useClipOperations.js` (`handleDeleteSegment`, `handleDeleteClip`, `handleUpdateTimelineSegments`):**
+   - Added `suppressNextBackendSync(5000, ...)` on `handleDeleteSegment` and `handleDeleteClip` so `useSeriesManager`'s 400ms auto-save no longer triggers a redundant second write of the 44.6MB `series.json` on disk (which blocked Node's event loop & media streaming).
+   - Updated React timeline UI (`setScriptData` / `setVideoClips`) FIRST and deferred heavy synchronous `localStorage` serialization (`saveTimelineOperationToLocalStorage`, `recordPendingTimelinePersist`) and `buildSpeakerRegistry` by `setTimeout(..., 0)` off the click/drop paint frame (`<16ms` visual response).
+   - Debounced `syncTimelineAudioApi` inside `handleDeleteSegment` (`1800ms` via `syncAudioTimeoutRef`) instead of launching full 124-segment FFmpeg Master Narration mixing synchronously on every single delete (Live Preview's `WebAudioScheduler` already stops deleted clips immediately).
+2. **`frontend/src/hooks/useUndoRedo.js` (`pushUndoSnapshot`):**
+   - Replaced synchronous deep `structuredClone` over 800KB nested audio-variant blobs with fast shallow-element cloning (`<0.1ms` vs 20–40ms on every delete/drag).
+3. **`frontend/src/App.jsx`:**
+   - Added `const deferredScriptData = useDeferredValue(scriptData);` and passed it to `<MemoMediaLibrary>` and `<MemoVoiceSettings>` (3,800 lines) while keeping `<VideoPlayerPreview>` and `<TimelineEditor>` on immediate `scriptData` so Timeline edits paint instantaneously without waiting for heavy side panels.
+4. **Verification:**
+   - `npm --prefix frontend run build`: **PASS** (`✓ built in 880ms`).
+   - `npx --prefix frontend oxlint frontend/src/hooks/useClipOperations.js frontend/src/hooks/useUndoRedo.js frontend/src/utils/projectStorage.js frontend/src/App.jsx`: **0 errors** (74 pre-existing warnings).
+   - `node --test backend/tests/timeline_delete_persistence.test.js backend/tests/timeline_voice_drag_persistence.test.js backend/tests/timeline_voice_drag_scrub.test.js backend/tests/timeline_pure_ops_r1_r4.test.js`: **31/32 PASS** (`1` pre-existing failure in `timeline_delete_persistence.test.js:271` on untouched `projectStorage.js` `deletedSegmentKeys`).
+
+### Previous: Fix: Zero-React-Render Clip Transitions & Rock-Solid Auto-Center Playhead (`kleang ng nv tea ot smooth?`) ✅
+
+1. **`frontend/src/components/timeline/TimelineEditor.jsx`:**
+   - Replaced React `setSelectedAudioId` / `setSelectedSubId` / `onSelectClip` state updates inside `subscribePlayhead` during active playback with direct DOM `.selected` class swapping via `[data-seg-key="..."]`, eliminating full 4,300+ line `TimelineEditor` + `TimelineTracksCanvas` + `VoiceSettings` re-renders at every segment boundary (`#8 -> #9 -> #10 -> #11`); React state & Inspector sync cleanly once when playback pauses (`wasPlayingSyncRef`).
+   - Locked `renderPlayheadX` to committed `container.scrollLeft` while `Auto-Center` is actively center-scrolling (`appliedScroll + rightThreshold - TRACK_HEADER_WIDTH`), eliminating ±0.5px red playhead micro-shimmer on 100% DPI Chromium scrolling.
+2. **`frontend/src/components/timeline/TimelineTracksCanvas.jsx`:**
+   - Added `data-seg-key` to `.voice-segment-block` and `.subtitle-segment-block` for direct DOM live highlight during playback.
+   - Wrapped `setVisibleRange` in `React.startTransition` and increased overscan (`clientWidth * 2.25`) so scrolling past buffer boundaries never drops a frame.
+   - Skipped `new Audio()` metadata probing during active playback (`if (isPlaying ...)`).
+3. **Verification:**
+   - `npm --prefix frontend run build`: **PASS** (`✓ built in 684ms`).
+   - `npx --prefix frontend oxlint frontend/src/components/timeline/TimelineEditor.jsx frontend/src/components/timeline/TimelineTracksCanvas.jsx`: **0 errors** (48 pre-existing warnings).
+   - `node --test` across 7 timeline/playback suites: **27/27 PASS**.
+
+### Previous: Fix: Smooth Video Preview Scrubbing While Dragging Voice Clips (`mx pel move vea ot smooth vdo jg???`) ✅
+
+1. **`frontend/src/hooks/useVideoPlayback.js`:**
+   - Guarded `onClearSeek` with `if (v.seeking) return;` so `canplay` never prematurely unlocks `isSeekInFlightRef` mid-seek and aborts an in-flight decode.
+   - Updated `drainNextSeek` (when paused) to yield 1 `requestAnimationFrame` after `seeked` before dispatching `nextSeekTargetRef` (while keeping `isSeekInFlightRef` locked across the paint frame), ensuring Chromium actually paints each decoded scrub frame to screen instead of skipping straight to the next decode.
+2. **`frontend/src/components/timeline/TimelineEditor.jsx`:**
+   - Raised `scheduleVoiceDragScrub` video-seek deadband from `0.01s` (sub-frame 10ms spam) to `0.035s` (~1 video frame) while keeping the red playhead GPU `translate3d` smooth at 60fps.
+3. **`frontend/src/hooks/usePlaybackEngine.js`:**
+   - Notified playhead subscribers immediately inside `handleSeek` (even with `skipStateCommit: true`) so the transport timecode (`00:01:38.xx`) updates smoothly at 60fps during clip dragging.
+4. **Verification:**
+   - `npm --prefix frontend run build`: **PASS** (`✓ built in 1.95s`).
+   - `npx --prefix frontend oxlint frontend/src/hooks/useVideoPlayback.js frontend/src/hooks/usePlaybackEngine.js frontend/src/components/timeline/TimelineEditor.jsx`: **0 errors** (67 pre-existing warnings).
+   - `node --test` across 6 drag-scrub & playback suites (`timeline_voice_drag_scrub`, `playback_sync_and_deferred_source_regression`, `preview_playback_stability`, `playback_60fps_optimization`, `timeline_playback_autofollow`, `timeline_paused_selection_seek_stability`): **23/23 PASS**.
+
+### Previous: Fix: Cross-Track Drag Clipping (`contain: layout style paint` on `.track-lane`) ✅
+
+1. **`frontend/src/components/timeline/TimelineEditor.css`:**
+   - Changed `.track-lane` from `contain: layout style paint;` to `contain: style;` so dragging a voice/video/subtitle clip vertically across lanes (`translateY(...)` + `z-index: 100`) is no longer sliced in half at the bottom of `VOICE 1 A1` or buried behind `VOICE 2 A2`.
+   - Added `contain: none;` on `.is-dragging` clips so drag shadows paint cleanly above neighboring tracks.
+2. **Verification:**
+   - `npm --prefix frontend run build`: **PASS** (`✓ built in 870ms`).
+
+### Previous: Fix: Step 3 (`3. Auto-Fit Speed`) Clean Zero-Overlap Voice Fitting + Mid-Silence Compaction ✅
+
+1. **`backend/services/ffmpeg/ffmpegAudioMixAndDucking.js` (`detectSpeechBounds` & `autoStretchTtsAudio`):**
+   - Returned `internalSilences` (`dur >= 0.22s` strictly inside speech bounds) from `detectSpeechBounds`.
+   - Added opt-in `compactInternalSilence` on `autoStretchTtsAudio`: when overflowing, compacts excessive mid-sentence pauses (`> 0.24s` ➜ `0.10s`, keeping 50ms tail + 50ms onset with 8ms micro-fades in 44100Hz stereo) BEFORE applying crisp `<= 1.20x` WSOLA `atempo`, removing long dead gaps cleanly without metallic distortion.
+2. **`backend/utils/autoFitPlacement.js` (new pure helper):**
+   - Added `computeNextClipBudgets` (next-clip non-overlap deadline minus 50ms breath gap), `extractCleanAudioCandidate` / `stripUrlQuery` (strips `?t=` query params before basename lookups), `appendCacheBustParam`, and `resolveAutoFitNoOverlapPlacement`.
+   - Zero-overlap placement mirrors Nha's `#35 -> #36` example: if a clip still slightly collides into the next clip after silence compaction + `<= 1.20x` stretch, borrows free empty gap BEFORE `#N` (`maxLeftShiftSec: 0.85s`, bounded by `prevEnd + 0.05s`) so `#N` finishes cleanly right before `#(N+1)`; falls back to gentle right-nudge (`maxRightShiftSec: 0.45s`) only if left gap is full; preserves `userShifted` anchors untouched; resets `trackRow = 0` so previously staggered clips snap back onto `VOICE 1` end-to-end.
+3. **`backend/routes/audioRoutes.js` (`POST /api/audio/autofit-speed`):**
+   - Triggered fit on next-clip collisions as well as slot overflow, passed `compactInternalSilence: true`, preserved `userShifted` start positions, ran `resolveAutoFitNoOverlapPlacement` after stretching, persisted `audioUrl`/`originalAudioDuration`/`trackRow`/`audioOverrun`, updated `?t=` cache-busting on both per-segment `audioUrl` and `fullAudioUrl`, and re-synced Master Narration whenever either stretching or realignment occurred.
+4. **Verification:**
+   - Added `backend/tests/auto_fit_no_overlap_clean.test.js` (5 unit + real FFmpeg + E2E HTTP tests).
+   - `node --check` on all 3 backend files: **PASS**.
+   - `node --test backend/tests/auto_fit_no_overlap_clean.test.js backend/tests/autofit_live_console.test.js backend/tests/audio_crossfade_overlap.test.js`: **12/12 PASS**.
+   - `stage6_ocr_heal_and_tts_clarity.test.js`: `TTS Distortion Fix` & `Frontend audioSyncUtils & Pipeline Guardrails` **PASS** (1 unrelated pre-existing `v14` vs `v13` prompt version check).
+5. **Note:** Restart backend `node server.js` so `/api/audio/autofit-speed` runs the upgraded Step 3 engine, then run **Step 3 (`3. Auto-Fit Speed`)** in `/batch`!
+
+### Previous: Fix: Eliminate Timeline Playhead Sawtooth Judder & 60FPS Scroll Thrash (`ot smooth pg`) ✅
+
+1. **`frontend/src/components/timeline/TimelineEditor.jsx`:**
+   - Added playback-rate-aware deadzone to `smoothSrcTime` (`deadzoneSec = Math.max(0.065, 0.055 * rate)`, `snapThresholdSec = Math.max(0.25, 0.2 * rate)`) so 24fps/30fps video frame gaps no longer pull the 60fps–144fps playhead backward between decoded frames (`drift * 0.14` sawtooth oscillation removed).
+   - Removed `Math.round(...)` integer staircase clamping in `Auto-Center` scrolling (`targetScroll = Math.max(0, playheadAbsoluteX - rightThreshold)` with `>= 0.25` threshold) so playhead and zoomed timeline scroll stay phase-locked subpixel smoothly.
+   - Skipped 60fps `schedulePersistViewState()` timer/localStorage churn in `onScroll` and `A4` (`useEffect`) while `isPlayingRef.current` / `isPlaying` is active (saving cleanly once playback pauses/unmounts).
+   - Fixed `React.memo(TimelineEditor, ...)` comparator (`if (next.isPlaying && prev.isPlaying)`) so unchanged `currentTime` ticks during playback never force redundant tree re-renders.
+2. **`frontend/src/components/timeline/TimelineTracksCanvas.jsx`:**
+   - Throttled scroll-triggered `computeVisibleRange` updates to `110ms` (with trailing RAF timer and immediate `resize` handling) so 60fps auto-scroll no longer reads `scrollLeft`/`clientWidth` on every animation frame while keeping the `8.0s` overscan & `2.0s` hysteresis.
+3. **Verification:**
+   - `npm --prefix frontend run build`: **PASS** (`✓ built in 664ms`).
+   - `npx --prefix frontend oxlint frontend/src/components/timeline/TimelineEditor.jsx frontend/src/components/timeline/TimelineTracksCanvas.jsx`: **0 errors** (47 pre-existing warnings).
+   - `node --test` across 10 timeline/playback test suites: **42/44 PASS** (`playback_60fps_optimization`, `timeline_playback_autofollow`, `preview_playback_stability`, `timeline_view_state_persistence`, `playback_sync_and_deferred_source_regression`, `concat_playback_and_timeline`, `timeline_paused_selection_seek_stability`, `timeline_voice_drag_scrub` all PASS; the `2` failures are pre-existing static regex checks on untouched `useVideoPlayback.js`).
+
+### Previous: Polish Gemini-First Status Badge in `/batch` + Confirmed Gemini Auto-Routing ✅
+
+1. **`frontend/src/components/dashboard/BatchScriptSetupPanel.jsx`:**
+   - Replaced the always-shown yellow `OPENAI_API_KEY` warning with clean `✨ Gemini AI (N Keys)` status when `OPENAI_API_KEY` is unset (showing the OpenAI setup notice only when `OpenAI GPT` is explicitly clicked without a key).
+   - `TRANSLATION_PROVIDER=auto` continues routing automatically to Gemini (7 configured keys in `backend/.env`), and 1-click `បកប្រែ Auto` (`POST /api/scripts/translate-ocr-episode`) works with Gemini out-of-the-box.
+
+### Previous: OpenAI GPT Auto-Translation (`OPENAI_API_KEY`) Wired End-to-End Across Stage 6, Repair, SRT Import & `/batch` ✅
+
+1. **`backend/services/openaiClientService.js` + `backend/server.js` + `backend/routes/systemRoutes.js`:**
+   - Added Gemini-compatible OpenAI client (`createSmartOpenAIClient`) with native `fetch`, `.env` hot-reload (`registerOpenAIDotenvFiles`), multi-key `429`/`401`/`5xx` rotation (`OPENAI_API_KEY`, `OPENAI_API_KEYS`, `OPENAI_API_KEY_1..20`), `OPENAI_MODEL` (default `gpt-4o-mini`), `OPENAI_CASCADE_MODELS`, `OPENAI_BASE_URL`, and `TRANSLATION_PROVIDER` (`auto` | `openai` | `gemini`; `auto` routes text translation to OpenAI GPT automatically whenever `OPENAI_API_KEY` is configured).
+   - Updated `GET /api/health` to report `openaiConfigured`, `openaiKeysCount`, `openaiModel`, and `translationProvider`.
+2. **Backend Stage 6, Repair, Chinese `.SRT` Import & 1-Click OCR Translate:**
+   - `pipelineTailRunner.js`, `dubbingPipeline.js`, `chunkOrchestrator.js`, `jobWorker.js`, `jobRoutes.js`: Stage 6 auto-translation routes to OpenAI GPT when resolved provider is `openai` (keeping Stage 3 Vision/RapidOCR + Speaker ID intact), allowing non-`ocr_only` jobs & repairs to run with OpenAI keys even if Gemini keys are exhausted.
+   - `stage6_generateModeSpecificScript.js` & `stage6PromptAndConsistency.js`: skip Gemini flash-lite upgrade / `geminiQuotaTracker` priority when `aiClient.isOpenAI === true` and cascade through OpenAI models (`gpt-4o-mini`, `gpt-4.1-mini`, `gpt-4o`).
+   - `geminiService.js` (`retranslateBatchDialogues`, `retranslateSingleDialogue`), `repairBrokenService.js`, & `scriptRoutes.js`: route repair, single-line re-translate, and Chinese `.srt` import through OpenAI GPT; added `POST /api/scripts/translate-ocr-episode` for 1-click translation of existing `ocr_ready` (`10-Step .SRT`) episodes.
+3. **Frontend `/batch` UI (`GeminiRouteModal.jsx`, `BatchScriptSetupPanel.jsx`, `BatchEpisodeCard.jsx`, `subtitlesApi.js`, `jobsApi.js`, runners):**
+   - Added **AI បកប្រែ (Translate)** selector (`Auto (GPT / Gemini)` | `OpenAI GPT` | `Gemini`) + OpenAI readiness badge in `BatchScriptSetupPanel.jsx`.
+   - Added 1-click **`បកប្រែ Auto`** button (`btn-ep-auto-translate-${ep.id}`) on `ocr_ready` episode cards + `GPT` badge/status labels in `BatchEpisodeCard.jsx`.
+4. **Verification:**
+   - `node --test backend/tests/openai_gpt_translator.test.js backend/tests/ocr_only_srt_mode.test.js backend/tests/khmer_srt_zero_gemini.test.js backend/tests/clean_unified_3step_batch_pipeline.test.js backend/tests/p0_intro_dedup_and_classification.test.js`: **32/32 PASS**.
+   - `npm --prefix frontend run build`: **PASS** (`✓ built in 840ms`), `oxlint` (7 edited frontend files): **0 errors** (108 pre-existing warnings), `node --check` (all 13 backend files): **PASS**.
+5. **Next Step for User:**
+   - Add `OPENAI_API_KEY=sk-...` (and optional `OPENAI_MODEL=gpt-4o-mini`) to `backend/.env`, restart `node server.js` (to load new backend routes), refresh `/batch`, and click **`បកប្រែ Auto`** or run any episode!
+
+### Previous: Harden Clean Chinese Subtitle Capture (`local_chinese_ocr_worker.py` & `stage3_extractChineseSubtitles.js`) ✅
+
+1. **`backend/workers/local_chinese_ocr_worker.py`:**
+   - Synced `WATERMARK_TEXT_RE` & added `NON_SUBTITLE_CARD_RE` (end cards `大结局/全剧终/未完待续`, channel suffixes `剧场/影视/动漫/短剧/解说`, time cards `几个月前/三天后/...`) so non-dialogue cards are rejected right inside Python RapidOCR.
+   - Added single-item upper-sliver tiny prop guard (`y_max <= 0.22 and box_h < 0.08` without punctuation) and preserved clean lower-band side-aligned spoken clauses (`hanzi_len >= 4`, `0.28 <= y_center <= 0.88`, `box_h >= 0.11`, `conf >= 0.85`, not in extreme `<=0.20 / >=0.80` edges) while still dropping 1-char overhangs (`"兽"`).
+   - Fixed `read_ocr_result` empty confidence when all detected items were explicit rejected noise (`confidence = 0.76` instead of `0.50`) while preserving `0.50` when blurry `< 0.40` Hanzi exists so Gemini Vision still verifies real blurry text.
+   - Removed unused dead code (`detect_top_center_subtitle` and `detect_vertical_side_card`, ~200 lines).
+2. **`backend/services/pipeline/stages/stage3_extractChineseSubtitles.js` (`ocrOnly && !aiClient` offline fallback):**
+   - Applied `isLocNonBottom` + `classifyTextEvent` metadata/intro rejection before writing `completedMap` observations.
+3. **Verification:**
+   - Added unit test in `backend/tests/ocr_only_srt_mode.test.js` covering tiny upper props, promo/end-card `0.76` confidence, blurry `<0.40` `0.50` fallback, clean side dialogue preservation, and 1-char overhang rejection.
+   - `python -m py_compile backend/workers/local_chinese_ocr_worker.py` & `node --check stage3_extractChineseSubtitles.js`: **PASS**.
+   - `node --test ocr_only_srt_mode.test.js p0_intro_dedup_and_classification.test.js`: **10/10 PASS**.
+   - Stage 3 suite (`stage3_benchmark_replay`, `stage3_change_driven_double_read`, `stage3_chinese_ocr_accuracy_and_completion`, `stage3_hybrid_ocr`, `stage3_independent_samples`, `stage3_ocr_dedup_safety`, `stage3_persistent_rapidocr`): **50/51 PASS** (`1` pre-existing failure in `stage3_worker_pixels.py` from `x_max=0.066 <= 0.30` overhang rule).
+
+### Previous: Clean Up 10-Step Pipeline (`.SRT` + Promo Banner Filtering) & Direct `.SRT` Workflow in `/batch` ✅
+
+1. **Promo/Outro Banner Filtering across 10-Step Pipeline (`精美动画10分钟后续为有声小说` & Watermarks):**
+   - `backend/workers/local_chinese_ocr_worker.py` (`WATERMARK_TEXT_RE`): blocks Chinese promo/audio-novel outro banners (`精美动画`, `后续为有声小说`, `有声小说`, `下集更精彩`, `未完待续`, `敬请期待`, `一键三连`, `点赞.*收藏`, `关注.*不迷路`, `感谢观看`, `记得.*关注`).
+   - `backend/utils/textEventClassifier.js` (`WATERMARK_PATTERNS`): classifies those promo/outro banners as `TEXT_CATEGORIES.WATERMARK`.
+   - `backend/services/pipeline/stages/stage3VisionBatchRunner.js`: updated Gemini Vision OCR prompt rule #2 to ignore promo/outro banners.
+   - `backend/services/pipeline/stages/stage5_reconcileTimelineEvidence.js` (`corroborateOcrCuesWithAsr`) & `backend/services/pipeline/pipelineTypes.js` (`buildOcrOnlySegments`): strip empty and non-spoken `watermark`/`decorative` metadata cues cleanly before renumbering `id: 1..N`.
+2. **Cleaned Leftover `ChatGPT` Labels & Wired Direct `/batch` `.SRT` Workflow:**
+   - Updated status/UI strings in `pipelineTailRunner.js`, `DubbingModeTab.jsx`, `BatchStageFocusBar.jsx`, and `GeminiRouteModal.jsx`.
+   - `frontend/src/components/dashboard/GeminiRouteModal.jsx` & `BatchEpisodeCard.jsx`: preserved `pipelineMode` (`ocr_only` 10-Step) after `.srt` import, added direct per-episode **`Import`** (`.srt`/`.json`) button (`btn-ep-import-srt-${ep.id}`) right alongside **`SRT`** (Download) on each episode card in `/batch`, and surfaced import success/error messages on the `/batch` banner.
+3. **Verification:**
+   - `python -m py_compile backend/workers/local_chinese_ocr_worker.py` + watermark check: **PASS** (`PYTHON_OCR_WATERMARK_CHECK_OK`).
+   - `node --test backend/tests/ocr_only_srt_mode.test.js backend/tests/p0_intro_dedup_and_classification.test.js backend/tests/khmer_srt_zero_gemini.test.js backend/tests/clean_unified_3step_batch_pipeline.test.js backend/tests/episode_state_isolation.test.js`: **30/30 PASS**.
+   - `npm --prefix frontend run build`: **PASS** (`✓ built in 881ms`).
+   - `npx --prefix frontend oxlint` (4 edited frontend files): **0 errors** (121 pre-existing warnings).
+
+### Previous: Remove ChatGPT 1-Click SRT Bridge & Merge All .SRT UI (Keep Download/Import .SRT & `ep_1` Compatibility) ✅
+
+1. **Removed Modals & UI Entrypoints:**
+   - Deleted unused UI files: `frontend/src/components/media/ChatGptSrtBridgeModal.jsx` and `frontend/src/components/dashboard/BatchSrtMergeModal.jsx`.
+   - `frontend/src/components/dashboard/GeminiRouteModal.jsx`: removed imports/state/handlers and `<ChatGptSrtBridgeModal />` + `<BatchSrtMergeModal />` renders.
+   - `frontend/src/components/dashboard/BatchStageFocusBar.jsx`: removed `onOpenBatchSrtMerge`, `Layers` import, merge counts, and both `Merge All .SRT` buttons (`top-btn-merge-all-srt-overview`, `top-btn-merge-all-srt`).
+   - `frontend/src/components/dashboard/BatchEpisodeCard.jsx`: removed `onOpenChatGptBridge` prop & `btn-ep-chatgpt-bridge-${ep.id}` button; replaced ChatGPT badge/status strings with `Import SRT` / `រង់ចាំប្រែ`, keeping `btn-ep-download-srt-${ep.id}` (`Download .SRT`) intact.
+   - `frontend/src/components/media/DubbingModeTab.jsx`: removed `ChatGptSrtBridgeModal` import/state/render and `btn-open-chatgpt-bridge` / `btn-open-chatgpt-bridge-form` buttons, keeping `Import Khmer .srt (0 API)` / `.SRT` import intact.
+   - Updated minor ChatGPT labels in `BatchScriptSetupPanel.jsx`, `EpisodeTranslateProgressCard.jsx`, and `DubbingStepCardsBar.jsx`.
+   - Preserved `frontend/src/utils/chatgptSrtBridge.js`, `batchSrtMerge.js`, and backend `chatgpt_srt_bridge` TTS bypass compatibility for existing episodes like `ep_1`.
+2. **Verification:**
+   - `npm --prefix frontend run build`: **PASS** (`✓ built in 881ms`).
+   - `npx --prefix frontend oxlint` (7 edited files): **0 errors**.
+   - `node --test backend/tests/ocr_only_srt_mode.test.js backend/tests/khmer_srt_zero_gemini.test.js backend/tests/clean_unified_3step_batch_pipeline.test.js backend/tests/chatgpt_srt_bridge.test.js backend/tests/batch_srt_merge.test.js`: **36/36 PASS**.
+
+### Previous: Fix: Timeline 60FPS Playback Stutter & Re-Render Lag (`TimelineEditor` / `TimelineTracksCanvas`) ✅
+
+1. **`frontend/src/components/timeline/TimelineEditor.jsx`:**
+   - Replaced `+0.08s` clamping interpolation (`smoothSrcTime`) with phase-locked `dtSec` wall-clock accumulation + gentle drift blending (`14%`/frame, snap on `>0.14s` cuts, reset on pause/seek/buffering), eliminating frame-cap micro-freezes across `Auto-Cut by Subs` clips and `Gap`s.
+   - Cached `timelineBodyRef.current.clientWidth` via `ResizeObserver` (`containerClientWidthRef`) to prevent 60fps forced layout reads inside the `requestAnimationFrame` auto-center loop.
+   - Removed 60fps `playheadTimeTextRef.current.textContent` DOM writes inside `.timeline-playhead` during active playback so its `translate3d` GPU layer stays pure transform-only without compositor paint invalidations.
+2. **`frontend/src/components/timeline/TimelineTracksCanvas.jsx` & `TimelineEditor.css`:**
+   - Extracted `MemoVideoFilmstrip`, `MemoCleanBgmWaveform`, and `MemoTimelineRuler` (`React.memo`) so segment-boundary selection highlights (`selectedAudioId`/`selectedSubId`) no longer rebuild 80×`<img>` thumbnail grids, BGM SVG paths, or ruler markers during playback.
+   - Widened `visibleRange` overscan buffer (`clientWidth * 1.25`) while keeping `8.0s` min buffer & `2.0s` hysteresis.
+   - Added CSS `contain: layout style paint` on `.track-lane` and clip blocks, and `contain: layout style` on `.timeline-playhead`.
+3. **`frontend/src/hooks/usePlaybackEngine.js`:**
+   - Added O(1) current-clip index check before `clips.findIndex` inside the 60fps `requestAnimationFrame` loop.
+4. **Verification:**
+   - `npm --prefix frontend run build`: **PASS** (`✓ built in ~0.7s`), `oxlint`: **0 errors**.
+   - `playback_60fps_optimization`, `timeline_playback_autofollow`, `playback_sync_and_deferred_source_regression`, `timeline_view_state_persistence`, `timeline_voice_drag_scrub`, `preview_playback_stability`: **all PASS** (`30/32` across full timeline playback batch; the `2` failures are pre-existing static regex checks on untouched `useVideoPlayback.js`).
+
+### Previous: Fix: `ep_27` `FOREIGN_LATIN_LEAK` Repair Loop + TTS Speedup & Zero-Gemini Auto-Shorten Bypass ✅
+
+1. **`backend/services/repairBrokenService.js`:**
+   - Added explicit non-whitelisted English word rules (`Hacker`, `Boss`, `System`, `Level`, `Skill` ➜ Khmer script like `ហេកឃើ / អ្នកលួចចូលប្រព័ន្ធ`) in both `buildBatchTranslationPrompt` and `buildSingleLineRepairPrompt`.
+   - Added `validateKhmerTranslationQuality` rejection logging (`[RepairBroken] ⚠️ Rejected candidate...`) and forwarded `rejectionReason` into retry slices and 1-by-1 single-line rescue prompts when `isSegmentTextBroken(candidateSeg)` rejects a response.
+2. **`backend/routes/audioRoutes.js`, `frontend/src/features/dubbing-runner/singleEpisodeRunners.js`, `frontend/src/components/dashboard/GeminiRouteModal.jsx`, & `frontend/src/hooks/useAudioDubbing.js`:**
+   - Automatically disabled post-TTS Gemini `autoShortenOverflowingSegments` on `POST /api/generate-audio` for Zero-Gemini sources (`chatgpt_srt_bridge`, `imported_khmer_subtitles`, `khmer_direct`) unless `enableAiAutoShorten: true` / `autoShortenOverflow: true` is explicitly passed.
+   - Passed `disableAiAutoShorten: true, isZeroGemini: true` from frontend TTS runners when episode/segment translation source is ChatGPT/imported Khmer SRT.
+3. **`backend/services/ttsService.js` & `backend/.env`:**
+   - Lowered batch primary `MsEdgeTTS` WebSocket timeout from `10000ms` to `6000ms` so stalled connections fall back to the persistent Python `edge_tts` worker faster.
+   - Set `EDGE_TTS_CONCURRENCY=6` in `backend/.env` (`maxBatchSlots = 5` + `1` reserved interactive slot).
+4. **Live Project Data (`ep_27`, segment `#83`) & Tests:**
+   - Updated `ep_27` segment `#83` (`ប្រហែលមានអ្នកវិវត្តន៍ Hacker លួចស្ដាប់` ➜ `ប្រហែលមានអ្នកវិវត្តន៍ហេកឃើកំពុងលួចស្ដាប់`, keeping `ttsStatus: 'pending'`, `audioOutdated: true` for 1-clip TTS).
+   - Added regression tests in `backend/tests/repair_broken_segments.test.js` and `backend/tests/khmer_srt_zero_gemini.test.js`.
+   - Verification: `63/64` targeted tests PASS (`1` pre-existing Stage 4 `E=MC²`/`Okay` failure at `repair_broken_segments.test.js:599`); `npm --prefix frontend run build` PASS (`733ms`); `oxlint` **0 errors**.
+
+**Active Environment:**
+- Backend API: `http://127.0.0.1:5000` (running — **restart backend `node server.js` to load updated `.env` & backend JS changes**)
+- Frontend Vite Dev Server: `http://localhost:5175`
+
+**Next Steps:**
+- Restart Backend (`node server.js`), refresh Browser (`F5`), និងចុច **`ជួសជុល (1)`** លើ `ep_27` ដើម្បីបង្កើតសំឡេង 1 ឃ្លាដែលខ្វះ (#83) ឱ្យ `ep_27` ចេញ 100%។
+
+---
+
+### Previous: Checkpoint + Phase 1 Clean Code ONLY (Deduplicate Pipeline Orchestrators) ✅
+
+1. **Safety Checkpoint Commit Created (`7aa30e1`):**
+   - Committed all stable pre-cleanup work (10-Step `.SRT`, ChatGPT Bridge, TTS fixes, Batch UI fixes) on branch `chore/full-project-cleanup` (`7aa30e1`: `chore(checkpoint): stable 10-step SRT, ChatGPT bridge, TTS & UI fixes before Phase 1 cleanup`).
+2. **Phase 1 Orchestrator Deduplication (100% original behavior & exports preserved, Phase 2 untouched):**
+   - **`backend/services/pipeline/pipelineTailRunner.js` (new, 532 lines):** Extracted shared Stage 4 acoustic pitch + speaker identification (`enrichAndIdentifySpeakers`), verified Chinese SRT checkpointing (`saveVerifiedChineseSrtCheckpoint`), `ocrOnly` completion & episode persistence (`finalizeOcrOnlySrtPipeline`), and Stages 6–10 tail + job/episode persistence (`finalizeStages6To10AndPersist`).
+   - **`backend/services/pipeline/dubbingPipeline.js` (692 → 430 lines):** Delegated shared tail/checkpoint/speaker enrichment logic to `pipelineTailRunner.js`; preserved `{ runDubbingPipeline, CASCADE_MODELS }` exports.
+   - **`backend/services/pipeline/chunkOrchestrator.js` (1,149 → 796 lines):** Delegated duplicated Stage 4/5 enrichment, Chinese SRT checkpoint, `ocrOnly` completion, and Stages 6–10 tail/persistence logic to `pipelineTailRunner.js`; preserved `{ runChunkedDubbingPipeline, generateChunkPlan, stitchAndDeduplicateSegments }` exports and all chunk cache keys/validation logic.
+   - **`backend/services/pipeline/episodePipelineOrchestrator.js` & `index.js`:** Left intact with zero breaking changes.
+3. **Verification:**
+   - Syntax checks (`node --check`): `pipelineTailRunner.js`, `dubbingPipeline.js`, `chunkOrchestrator.js`, `index.js` — **all exit 0**.
+   - Targeted pipeline/SRT/isolation/character suites (`ocr_only_srt_mode`, `batch_srt_merge`, `chatgpt_srt_bridge`, `khmer_srt_zero_gemini`, `clean_unified_3step_batch_pipeline`, `episode_state_isolation`, `p0_dynamic_character_discovery`): **45/45 PASS**.
+   - Frontend production build (`npm --prefix frontend run build`): **PASS** (`vite build`, `✓ built in 773ms`).
+   - Full backend suite (`npm --prefix backend test` = `node --test tests/*.test.js`): **918 / 964 PASS, 40 FAIL** (all inspected failures are pre-existing across Stage 3/6/10/UI regex/size checks unrelated to Phase 1 orchestrators; `0` failures trace to `dubbingPipeline.js`, `chunkOrchestrator.js`, or `pipelineTailRunner.js`).
+
+**Active Environment:**
+- Backend API: `http://127.0.0.1:5000`
+- Frontend Vite Dev Server: `http://localhost:5175`
+
+**Next Steps:**
+- តេស្ត Run ភាគពិត ១ ភាគ ដើម្បីបញ្ជាក់ថា 10-Step `.SRT` និង Full Dubbing ដើរធម្មតា ១០០%។
+- ប្រសិនបើពេញចិត្ត អាច `git commit` Phase 1 ឬបន្តផលិតវីដេអូ ២៩ ភាគជាមុនសិន (មិនទាន់ប៉ះ Phase 2 ឬ `/untangle-codebase` ទេ)។
+
+---
+
+### Previous: Fix: `EP1` Step 2 (`2. សំឡេង AI`) Showing `0/29` Instead of `1/29` Due to Uncleaned Non-Speech Laughter Cue ✅
 
 **Root Cause:**
 - `ep_1` (`រឿងនេះ៖_«ឆ្លងភពដើម្បីការពារប្អូនស្រី»`) already had `127/128` spoken clips + `ep_1_narration_khmer.mp3` (`audioGenerated: true, audioOutdated: false`), with only 1 non-speech cue (`seg #108` `"ហាហាហា!"`, no audio file on disk) left as `ttsStatus: 'pending'`.

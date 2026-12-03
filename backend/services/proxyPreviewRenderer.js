@@ -6,6 +6,7 @@ const { registerProcess } = require('../utils/processRegistry');
 const {
   FFMPEG_PATH, getMediaInfo, buildDynamicDuckingFilter,
   createSynchronizedNarrationAudio, resolveSegmentStartSec,
+  measureQuietStemMakeupFilter,
 } = require('./ffmpegService');
 const { isAdClip, resolveAdMediaPath } = require('./ffmpeg/ffmpegVideoAdsHelper');
 
@@ -132,13 +133,16 @@ async function renderProxy(input, dir, jobId, onProgress = null) {
   await fs.promises.writeFile(path.join(dir, 'parts.txt'), parts.join('\n'));
   const args = ['-f', 'concat', '-i', path.join(dir, 'parts.txt')];
   const rawLevel = Number(settings.duckingVolume);
-  const level = Number.isFinite(rawLevel) ? Math.max(0, Math.min(1, rawLevel)) : 0.15;
+  const level = Number.isFinite(rawLevel) ? Math.max(0, Math.min(2, rawLevel)) : 0.15;
   const duck = level <= 0.005 ? 0 : level;
-  const normal = level <= 0.005 ? 0 : Math.min(1, Number((level <= 0.05 ? level : level * 1.4).toFixed(3)));
+  const normal = level <= 0.005 ? 0 : Math.min(2, Number((level <= 0.05 ? level : level * 1.4).toFixed(3)));
+  const stemMakeup = (effectiveStem && !isCustomBgm && !youtubeSafeAudio && level > 0.005)
+    ? await measureQuietStemMakeupFilter(effectiveStem)
+    : { gain: 1, filter: '' };
   const duckSegments = voices.map(v => ({ startSeconds: resolveSegmentStartSec(v), audioDuration: v.audioDurationSec ?? v.duration }));
   const bg = (youtubeSafeAudio || level <= 0.005)
     ? 'volume=0.0'
-    : buildDynamicDuckingFilter(duckSegments, duck, normal, clips);
+    : `${stemMakeup.filter}${buildDynamicDuckingFilter(duckSegments, duck, normal, clips)}`;
   let graph = '[0:a]' + bg + '[out]';
   if (voices.length) {
     if (typeof onProgress === 'function') {

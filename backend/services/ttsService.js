@@ -649,7 +649,7 @@ function isRateLimit429Error(err) {
 // Requests share a bounded provider path. Use a private temporary file so a
 // timed-out stream cannot publish or replace a valid cached clip.
 async function synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch, options = {}) {
-  const defaultBudgetMs = options.batch === true ? 10000 : 5000;
+  const defaultBudgetMs = options.batch === true ? 6000 : 5000;
   const budgetMs = Math.max(100, Math.min(11000, Number(options.interactiveBudgetMs) || defaultBudgetMs));
   const tts = new MsEdgeTTS({ connectionTimeoutMs: budgetMs, synthesisTimeoutMs: budgetMs });
   const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
@@ -745,7 +745,7 @@ function normalizeEdgeError(err) {
 async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, pitch, options = {}) {
   if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
   const isBatch = options.batch === true;
-  const primaryBudgetMs = Number(options.interactiveBudgetMs) || (isBatch ? 10000 : 5000);
+  const primaryBudgetMs = Number(options.interactiveBudgetMs) || (isBatch ? 6000 : 5000);
   const fallbackTimeoutMs = isBatch ? 12000 : 5000;
   const hasPythonFallback = isEdgeTtsCliAvailable();
 
@@ -927,7 +927,14 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
       const canYieldRetry = isBatch && !is429 && turn < batchMaxTurns && !options.signal?.aborted &&
         (code === "TTS_EMPTY_STREAM" || code === "TTS_TIMEOUT" || code === "ECONNRESET" || code === "ETIMEDOUT");
       if (!canYieldRetry) throw err;
-      if (code === "TTS_EMPTY_STREAM" && !/[។!?？.,]$/u.test(turnText)) turnText = turnText + "។";
+      if (code === "TTS_EMPTY_STREAM") {
+        if (!/[។!?？.,]$/u.test(turnText)) {
+          turnText = turnText + "។";
+        } else if (turn >= 2 && /។+$/u.test(turnText)) {
+          const stripped = turnText.replace(/។+$/u, "").trim();
+          if (stripped) turnText = stripped;
+        }
+      }
       await new Promise((resolve) => setTimeout(resolve, turn === 1 ? 350 : 750));
     }
   }
@@ -2339,6 +2346,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
   const startTime = Date.now();
 
   let nextPendingIndex = 0;
+  const perSegOptionsByIdx = new Map();
 
   async function worker(workerId) {
     while (nextPendingIndex < pendingIndices.length) {
@@ -2355,6 +2363,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
       const text = seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || "";
       const cleanedTextToSpeak = cleanTextForTts(text);
 
+      let perSegOptions = null;
       try {
         const generateFn = options.generateSingleFn || generateSingleSegmentAudio;
 
@@ -2365,12 +2374,12 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
         const segOwnInfo = speedToEdgeRate(segOwnRaw);
         const segHasOwnCustomSpeed = segHasUserFlag || segOwnInfo.isCustomNonDefault || Boolean(segOwnInfo.provided && !segOwnInfo.valid);
 
-        let perSegOptions;
+        let perSegOptionsInner;
         if (segHasOwnCustomSpeed) {
           if (segOwnInfo.provided && !segOwnInfo.valid) {
             console.warn(`[TTS] ⚠️ Batch Segment #${seg.id || idx + 1} requested speed ${JSON.stringify(segOwnInfo.requested)} cannot be applied (${segOwnInfo.reason})`);
           }
-          perSegOptions = {
+          perSegOptionsInner = {
             ...options,
             autoStretch: false,
             maxSpeed,
@@ -2381,7 +2390,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
             sharedAudioPaths,
           };
         } else if (batchExplicitUserSpeed || (batchSpeedInfo.provided && !batchSpeedInfo.valid)) {
-          perSegOptions = {
+          perSegOptionsInner = {
             ...options,
             autoStretch: batchExplicitUserSpeed ? false : autoStretch,
             maxSpeed,
@@ -2392,7 +2401,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
             sharedAudioPaths,
           };
         } else {
-          perSegOptions = {
+          perSegOptionsInner = {
             ...options,
             autoStretch,
             maxSpeed,
@@ -2402,6 +2411,8 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
             sharedAudioPaths,
           };
         }
+        perSegOptions = perSegOptionsInner;
+        perSegOptionsByIdx.set(idx, perSegOptions);
 
         results[idx] = await generateFn(seg, uploadsDir, { ...perSegOptions, batch: true });
         jobState.completed++;
@@ -2454,6 +2465,33 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     if (workerCount > 0) {
       const workers = Array.from({ length: workerCount }, (_, i) => worker(i));
       await Promise.all(workers);
+    }
+
+    // Sequential low-pressure rescue pass for isolated transient network/1006 drops
+    const transientFailedIndices = !options.generateSingleFn && !jobState.aborted && !options.signal?.aborted
+      ? pendingIndices.filter((i) => (
+          results[i]?._failed &&
+          /1006|TTS_EMPTY_STREAM|TTS_TIMEOUT|timed out|ECONNRESET|ETIMEDOUT|connection closed/i.test(String(results[i]?.error || ""))
+        ))
+      : [];
+    if (transientFailedIndices.length > 0 && transientFailedIndices.length <= 15 && edgeTtsRateLimitCooldownUntil <= Date.now()) {
+      console.warn(`[TTSService] 🔁 Sequential rescue pass (concurrency=1) for ${transientFailedIndices.length} transient failed segment(s)...`);
+      for (const idx of transientFailedIndices) {
+        if (jobState.aborted || options.signal?.aborted || edgeTtsRateLimitCooldownUntil > Date.now()) break;
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        if (jobState.aborted || options.signal?.aborted) break;
+        const seg = segments[idx];
+        const savedOpts = perSegOptionsByIdx.get(idx) || { ...options, sharedAudioPaths };
+        try {
+          const recovered = await generateSingleSegmentAudio(seg, uploadsDir, { ...savedOpts, batch: true, forceRegen: true });
+          results[idx] = recovered;
+          jobState.failed = Math.max(0, jobState.failed - 1);
+          console.log(`[TTSService] ✅ Sequential rescue recovered Seg #${seg.id || idx + 1}`);
+        } catch (rescueErr) {
+          results[idx] = { ...results[idx], error: rescueErr.message };
+          console.warn(`[TTSService] ⚠️ Sequential rescue still failed Seg #${seg.id || idx + 1}: ${rescueErr.message}`);
+        }
+      }
     }
   } finally {
     activeTtsJobs.delete(jobKey);

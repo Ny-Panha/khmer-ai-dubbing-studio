@@ -100,6 +100,91 @@ const MemoizedVoiceWaveformBars = React.memo(function MemoizedVoiceWaveformBars(
   );
 });
 
+const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
+  videoThumbnails,
+  clipSrcStart,
+  clipSrcEnd,
+  totalDuration,
+  clipWidth,
+}) {
+  if (!videoThumbnails || videoThumbnails.length === 0) {
+    return <div className="filmstrip-placeholder-pattern" />;
+  }
+  const getThumbUrl = (item) => (item ? (typeof item === 'string' ? item : item.url) : null);
+  const clipDur = Math.max(0.2, clipSrcEnd - clipSrcStart);
+  const safeTotalDur = Math.max(1, totalDuration || 30);
+  const frameCount = Math.max(1, Math.min(80, Math.ceil(clipWidth / 56)));
+  return Array.from({ length: frameCount }).map((_, fIdx) => {
+    const cellTime = clipSrcStart + (frameCount > 1 ? (fIdx / (frameCount - 1)) * clipDur : 0);
+    const timeRatio = Math.max(0, Math.min(0.999, cellTime / safeTotalDur));
+    const thumbIdx = Math.min(videoThumbnails.length - 1, Math.floor(timeRatio * videoThumbnails.length));
+    const thumbSrc = getThumbUrl(videoThumbnails[thumbIdx]);
+    return (
+      <div key={fIdx} className="filmstrip-thumb-cell">
+        {thumbSrc ? (
+          <img src={thumbSrc} alt="frame" className="filmstrip-img" decoding="async" />
+        ) : (
+          <div className="filmstrip-placeholder-pattern" />
+        )}
+      </div>
+    );
+  });
+});
+
+const MemoCleanBgmWaveform = React.memo(function MemoCleanBgmWaveform({ bgmPeaks }) {
+  const bgmBarCount = Array.isArray(bgmPeaks) ? bgmPeaks.length : 0;
+  const pathData = React.useMemo(() => {
+    if (!bgmBarCount) return '';
+    return bgmPeaks.map((peakVal, i) => {
+      const p = Number(peakVal) || 0;
+      const h = Math.min(100, Math.max(8, p <= 1 ? p * 100 : p));
+      return `M${4 * i},${(100 - h) / 2}h2v${h}h-2z`;
+    }).join(' ');
+  }, [bgmPeaks, bgmBarCount]);
+
+  if (bgmBarCount <= 0) {
+    return <div className="clean-bgm-baseline" />;
+  }
+  return (
+    <svg
+      className="clean-bgm-waveform-bars"
+      aria-hidden="true"
+      width="100%"
+      height="100%"
+      viewBox={`0 0 ${bgmBarCount * 4} 100`}
+      preserveAspectRatio="none"
+    >
+      <path className="waveform-bar" d={pathData} />
+    </svg>
+  );
+});
+
+const MemoTimelineRuler = React.memo(function MemoTimelineRuler({ markers, visibleStart, visibleEnd, pps }) {
+  return (
+    <div className="timeline-ruler">
+      {(markers || [])
+        .filter((m) => {
+          const sec = typeof m === 'number' ? m : m.time;
+          return sec >= (visibleStart - 5) && sec <= (visibleEnd + 5);
+        })
+        .map((m) => {
+          const sec = typeof m === 'number' ? m : m.time;
+          const isMajor = typeof m === 'object' ? m.isMajor : (sec % 2 === 0);
+          return (
+            <div
+              key={sec}
+              className={`ruler-marker ${isMajor ? 'major' : 'minor'}`}
+              style={{ left: sec * pps }}
+            >
+              <div className={`ruler-tick ${isMajor ? 'major' : 'minor'}`} />
+              {isMajor && <span className="ruler-time">{formatMinSec(sec)}</span>}
+            </div>
+          );
+        })}
+    </div>
+  );
+});
+
 function TimelineTracksCanvas({
   scrollContainerRef = null,
   totalWidth,
@@ -266,7 +351,7 @@ function TimelineTracksCanvas({
   }, [episodeId, seriesId, scriptSegments, isPlaying, visibleRange]);
 
   React.useEffect(() => {
-    if (!scriptSegments || scriptSegments.length === 0 || typeof Audio === 'undefined') return;
+    if (isPlaying || !scriptSegments || scriptSegments.length === 0 || typeof Audio === 'undefined') return;
     let cancelled = false;
 
     const scheduleFlush = () => {
@@ -352,45 +437,89 @@ function TimelineTracksCanvas({
     if (!container) return;
 
     let rafId = null;
+    let throttleTimerId = null;
+    let lastComputeMs = 0;
     const computeVisibleRange = () => {
+      rafId = null;
+      lastComputeMs = performance.now();
       const scrollLeft = container.scrollLeft || 0;
       const clientWidth = container.clientWidth || 1200;
       const safePps = pps > 0 ? pps : 45;
 
       // Generous overscan + hysteresis avoids frequent React DOM/filmstrip re-renders during zoomed 60fps playback
+      const isPlayingNow = typeof window !== 'undefined' && Boolean(window.__timelineIsPlaying);
       const viewStart = scrollLeft / safePps;
       const viewEnd = (scrollLeft + clientWidth) / safePps;
-      const bufferSec = Math.max(8.0, (clientWidth * 0.65) / safePps);
+      const bufferSec = isPlayingNow
+        ? Math.max(16.0, (clientWidth * 3.5) / safePps)
+        : Math.max(8.0, (clientWidth * 2.25) / safePps);
       const start = Math.max(0, viewStart - bufferSec);
       const end = viewEnd + bufferSec;
 
-      setVisibleRange((prev) => {
-        const margin = Math.max(2.0, bufferSec * 0.25);
-        const stillComfortablyCovered =
-          prev.end > prev.start &&
-          (prev.start <= 0.01 || viewStart >= prev.start + margin) &&
-          viewEnd <= prev.end - margin;
-        if (stillComfortablyCovered || (Math.abs(prev.start - start) < 2.0 && Math.abs(prev.end - end) < 2.0)) {
-          return prev;
-        }
-        return { start, end };
-      });
+      const commitRange = () => {
+        setVisibleRange((prev) => {
+          const margin = isPlayingNow
+            ? Math.max(6.0, bufferSec * 0.45)
+            : Math.max(3.0, bufferSec * 0.25);
+          const stillComfortablyCovered =
+            prev.end > prev.start &&
+            (prev.start <= 0.01 || viewStart >= prev.start + margin) &&
+            viewEnd <= prev.end - margin;
+          if (stillComfortablyCovered || (Math.abs(prev.start - start) < 2.0 && Math.abs(prev.end - end) < 2.0)) {
+            return prev;
+          }
+          return { start, end };
+        });
+      };
+
+      if (typeof React.startTransition === 'function') {
+        React.startTransition(commitRange);
+      } else {
+        commitRange();
+      }
     };
 
     computeVisibleRange();
 
+    const scheduleRafCompute = () => {
+      if (rafId === null) {
+        rafId = requestAnimationFrame(computeVisibleRange);
+      }
+    };
+
     const onScrollOrResize = () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(computeVisibleRange);
+      const intervalMs = (typeof window !== 'undefined' && window.__timelineIsPlaying) ? 260 : 110;
+      const elapsed = performance.now() - lastComputeMs;
+      if (elapsed >= intervalMs) {
+        if (throttleTimerId !== null) {
+          window.clearTimeout(throttleTimerId);
+          throttleTimerId = null;
+        }
+        scheduleRafCompute();
+      } else if (throttleTimerId === null) {
+        throttleTimerId = window.setTimeout(() => {
+          throttleTimerId = null;
+          scheduleRafCompute();
+        }, intervalMs - elapsed);
+      }
+    };
+
+    const onResizeImmediate = () => {
+      if (throttleTimerId !== null) {
+        window.clearTimeout(throttleTimerId);
+        throttleTimerId = null;
+      }
+      scheduleRafCompute();
     };
 
     container.addEventListener('scroll', onScrollOrResize, { passive: true });
-    window.addEventListener('resize', onScrollOrResize, { passive: true });
+    window.addEventListener('resize', onResizeImmediate, { passive: true });
 
     return () => {
-      if (rafId) cancelAnimationFrame(rafId);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (throttleTimerId !== null) window.clearTimeout(throttleTimerId);
       container.removeEventListener('scroll', onScrollOrResize);
-      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('resize', onResizeImmediate);
     };
   }, [scrollContainerRef, pps]);
 
@@ -672,6 +801,7 @@ function TimelineTracksCanvas({
             onSeek(startSec);
           }}
           data-segment-id={seg.id ?? idx}
+          data-seg-key={String(segKey)}
           data-voice-gender={isFemale ? 'female' : 'male'}
           data-voice-generating={isGeneratingVoice ? 'true' : 'false'}
           data-speaker-id={seg.speakerId || ''}
@@ -876,6 +1006,7 @@ function TimelineTracksCanvas({
             }
             onSeek(startSec);
           }}
+          data-seg-key={String(subKey)}
           className={`subtitle-segment-block ${isSelected ? 'selected' : ''} ${isLinked ? 'is-linked-clip' : ''} ${isDragging ? 'is-dragging' : ''} ${isSliver ? 'clip-sliver' : ''}`}
           style={{
             cursor: isDragging ? 'grabbing' : 'grab',
@@ -1090,32 +1221,14 @@ function TimelineTracksCanvas({
                       })}
                     </div>
                   )
-                ) : videoThumbnails && videoThumbnails.length > 0 ? (
-                  (() => {
-                    const getThumbUrl = (item) => (item ? (typeof item === 'string' ? item : item.url) : null);
-                    const clipSrcStart = typeof clip.sourceStart === 'number' ? clip.sourceStart : startSec;
-                    const clipSrcEnd = typeof clip.sourceEnd === 'number' ? clip.sourceEnd : endSec;
-                    const clipDur = Math.max(0.2, clipSrcEnd - clipSrcStart);
-                    const safeTotalDur = Math.max(1, totalDuration || 30);
-                    const frameCount = Math.max(1, Math.min(80, Math.ceil(clipWidth / 56)));
-                    return Array.from({ length: frameCount }).map((_, fIdx) => {
-                      const cellTime = clipSrcStart + (frameCount > 1 ? (fIdx / (frameCount - 1)) * clipDur : 0);
-                      const timeRatio = Math.max(0, Math.min(0.999, cellTime / safeTotalDur));
-                      const thumbIdx = Math.min(videoThumbnails.length - 1, Math.floor(timeRatio * videoThumbnails.length));
-                      const thumbSrc = getThumbUrl(videoThumbnails[thumbIdx]);
-                      return (
-                        <div key={fIdx} className="filmstrip-thumb-cell">
-                          {thumbSrc ? (
-                            <img src={thumbSrc} alt="frame" className="filmstrip-img" loading="lazy" decoding="async" />
-                          ) : (
-                            <div className="filmstrip-placeholder-pattern" />
-                          )}
-                        </div>
-                      );
-                    });
-                  })()
                 ) : (
-                  <div className="filmstrip-placeholder-pattern" />
+                  <MemoVideoFilmstrip
+                    videoThumbnails={videoThumbnails}
+                    clipSrcStart={typeof clip.sourceStart === 'number' ? clip.sourceStart : startSec}
+                    clipSrcEnd={typeof clip.sourceEnd === 'number' ? clip.sourceEnd : endSec}
+                    totalDuration={totalDuration}
+                    clipWidth={clipWidth}
+                  />
                 )}
               </div>
             </>
@@ -1153,27 +1266,12 @@ function TimelineTracksCanvas({
       }}
     >
       {/* Ruler Line (12px mono time labels spaced >= 100px, minor ticks quieter than major) */}
-      <div className="timeline-ruler">
-        {(markers || [])
-          .filter((m) => {
-            const sec = typeof m === 'number' ? m : m.time;
-            return sec >= (visibleRange.start - 5) && sec <= (visibleRange.end + 5);
-          })
-          .map((m) => {
-            const sec = typeof m === 'number' ? m : m.time;
-            const isMajor = typeof m === 'object' ? m.isMajor : (sec % 2 === 0);
-            return (
-              <div
-                key={sec}
-                className={`ruler-marker ${isMajor ? 'major' : 'minor'}`}
-                style={{ left: sec * pps }}
-              >
-                <div className={`ruler-tick ${isMajor ? 'major' : 'minor'}`} />
-                {isMajor && <span className="ruler-time">{formatMinSec(sec)}</span>}
-              </div>
-            );
-          })}
-      </div>
+      <MemoTimelineRuler
+        markers={markers}
+        visibleStart={visibleRange.start}
+        visibleEnd={visibleRange.end}
+        pps={pps}
+      />
 
       {/* Magnetic Snapping Guide Indicator Line (1px accent blue, no neon glow) */}
       <div 
@@ -1641,7 +1739,6 @@ function TimelineTracksCanvas({
         const bgmClass = isCustomBgmActive
           ? 'clean-bgm-block is-custom-bgm'
           : (isCleanBgmReady ? 'clean-bgm-block is-clean-bgm-ready' : 'clean-bgm-block is-clean-bgm-pending');
-        const bgmBarCount = Array.isArray(bgmPeaks) ? bgmPeaks.length : 0;
 
         return (
           <div 
@@ -1676,27 +1773,7 @@ function TimelineTracksCanvas({
                   </div>
                 )}
                 <div className="clip-content-row clean-bgm-content-row">
-                  {bgmBarCount > 0 ? (
-                    <svg
-                      className="clean-bgm-waveform-bars"
-                      aria-hidden="true"
-                      width="100%"
-                      height="100%"
-                      viewBox={`0 0 ${bgmBarCount * 4} 100`}
-                      preserveAspectRatio="none"
-                    >
-                      <path
-                        className="waveform-bar"
-                        d={bgmPeaks.map((peakVal, i) => {
-                          const p = Number(peakVal) || 0;
-                          const h = Math.min(100, Math.max(8, p <= 1 ? p * 100 : p));
-                          return `M${4 * i},${(100 - h) / 2}h2v${h}h-2z`;
-                        }).join(' ')}
-                      />
-                    </svg>
-                  ) : (
-                    <div className="clean-bgm-baseline" />
-                  )}
+                  <MemoCleanBgmWaveform bgmPeaks={bgmPeaks} />
                 </div>
               </div>
             ) : (

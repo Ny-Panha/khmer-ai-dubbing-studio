@@ -98,6 +98,19 @@ function detectSpeechBounds(filePath, noiseThreshold = "-50dB", minSilenceDurati
         }
       }
 
+      // Internal dead-air silence gaps strictly inside speech boundaries (e.g. long mid-sentence TTS pauses)
+      const internalSilences = silenceBlocks
+        .filter((b) =>
+          b.start > leadingSilence + 0.04 &&
+          b.end < tailSilence - 0.04 &&
+          b.dur >= 0.22
+        )
+        .map((b) => ({
+          start: Number(b.start.toFixed(3)),
+          end: Number(b.end.toFixed(3)),
+          dur: Number(b.dur.toFixed(3)),
+        }));
+
       resolve({
         totalDur: Number(totalDur.toFixed(3)),
         duration: Number(totalDur.toFixed(3)),
@@ -105,11 +118,12 @@ function detectSpeechBounds(filePath, noiseThreshold = "-50dB", minSilenceDurati
         speechStart: Number(leadingSilence.toFixed(3)),
         tailSilence: Number(tailSilence.toFixed(3)),
         speechEnd: Number(tailSilence.toFixed(3)),
+        internalSilences,
         hasSpeech: totalDur > 0 && (totalDur - leadingSilence) > 0.05,
       });
     });
     proc.on("error", () => {
-      resolve({ totalDur: 0, duration: 0, leadingSilence: 0, speechStart: 0, tailSilence: 0, speechEnd: 0, hasSpeech: false });
+      resolve({ totalDur: 0, duration: 0, leadingSilence: 0, speechStart: 0, tailSilence: 0, speechEnd: 0, internalSilences: [], hasSpeech: false });
     });
   });
 }
@@ -262,6 +276,7 @@ async function autoStretchTtsAudio({
   allowSlowdown = false,     // Only allow stretching down if explicitly requested (e.g. for mouth sync, never when fitting slot)
   isPreTrimmed = false,
   currentDuration = null,
+  compactInternalSilence = false, // Compact excessive mid-sentence pauses (>0.24s -> 0.10s) before atempo when overflowing
 }) {
   if (!fs.existsSync(inputAudioPath)) {
     throw new Error(`រកមិនឃើញ File សំឡេង TTS៖ ${inputAudioPath}`);
@@ -301,20 +316,94 @@ async function autoStretchTtsAudio({
       safeEnd = Math.min(totalDur, bounds.tailSilence + safeLeadOutCushion);
     }
 
-    const needsTrim = safeStart > 0.02 || (safeEnd > 0 && safeEnd < totalDur - 0.05);
+    const baseTrimmedDur = Math.max(0, safeEnd - safeStart);
+    const longInternalGaps = (compactInternalSilence && Number.isFinite(targetDuration) && targetDuration > 0.2 && baseTrimmedDur > targetDuration + 0.04)
+      ? (bounds.internalSilences || []).filter((g) => g.start > safeStart + 0.08 && g.end < safeEnd - 0.08 && g.dur >= 0.24)
+      : [];
+
+    const needsTrim = safeStart > 0.02 || (safeEnd > 0 && safeEnd < totalDur - 0.05) || longInternalGaps.length > 0;
 
     if (needsTrim && safeEnd > safeStart + 0.2) {
-      await new Promise((resolve) => {
-        const trimArgs = [
+      const fadeSec = (microFadeMs / 1000).toFixed(3);
+      let trimArgs;
+
+      if (longInternalGaps.length > 0) {
+        // Keep natural 100ms breathing pause (50ms tail + 50ms onset) across each long dead pause
+        // so overflowing sentences shrink cleanly BEFORE applying any tempo speed-up.
+        const keepHalfPause = 0.05;
+        const keepSpans = [];
+        let cursor = safeStart;
+        let remainingExcess = Math.max(0, baseTrimmedDur - targetDuration);
+
+        for (const gap of longInternalGaps) {
+          if (remainingExcess <= 0.02) break;
+          const cutStart = Math.min(gap.end - keepHalfPause, gap.start + keepHalfPause);
+          const cutEnd = Math.max(cutStart, gap.end - keepHalfPause);
+          const removable = cutEnd - cutStart;
+          if (removable < 0.08) continue;
+
+          // Only trim the amount needed so short pauses stay natural if not strictly required
+          const actualCut = Math.min(removable, remainingExcess);
+          const mid = (cutStart + cutEnd) / 2;
+          const trimFrom = Math.max(cursor + 0.04, mid - (actualCut / 2));
+          const trimTo = Math.min(safeEnd - 0.04, mid + (actualCut / 2));
+          if (trimTo - trimFrom >= 0.06) {
+            keepSpans.push([cursor, trimFrom]);
+            cursor = trimTo;
+            remainingExcess -= (trimTo - trimFrom);
+          }
+        }
+        if (safeEnd - cursor >= 0.04) {
+          keepSpans.push([cursor, safeEnd]);
+        }
+
+        if (keepSpans.length >= 2) {
+          const totalKeptDur = keepSpans.reduce((acc, [s, e]) => acc + Math.max(0, e - s), 0);
+          const filterParts = [];
+          const concatInputs = [];
+          keepSpans.forEach(([s, e], idx) => {
+            const spanDur = Math.max(0.02, e - s);
+            const f = Math.min(0.008, spanDur / 4);
+            const fadeInStr = idx > 0 ? `,afade=t=in:st=0:d=${f.toFixed(3)}` : `,afade=t=in:st=0:d=${fadeSec}`;
+            const fadeOutStart = Math.max(0, spanDur - (idx < keepSpans.length - 1 ? f : (microFadeMs / 1000)));
+            const fadeOutDur = idx < keepSpans.length - 1 ? f.toFixed(3) : fadeSec;
+            filterParts.push(
+              `[0:a]${TTS_AUDIO_NORMALIZE_FILTER},atrim=start=${s.toFixed(3)}:end=${e.toFixed(3)},asetpts=PTS-STARTPTS${fadeInStr},afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOutDur}[p${idx}]`
+            );
+            concatInputs.push(`[p${idx}]`);
+          });
+          filterParts.push(`${concatInputs.join('')}concat=n=${keepSpans.length}:v=0:a=1[outa]`);
+
+          if (totalKeptDur > 0.15) {
+            trimArgs = [
+              "-y",
+              "-i", getSafeCliPath(inputAudioPath),
+              "-filter_complex", filterParts.join(';'),
+              "-map", "[outa]",
+              "-ar", "44100",
+              "-ac", "2",
+              "-c:a", "libmp3lame",
+              "-q:a", "2",
+              getSafeCliPath(trimmedPath),
+            ];
+          }
+        }
+      }
+
+      if (!trimArgs) {
+        trimArgs = [
           "-y",
           "-i", getSafeCliPath(inputAudioPath),
-          "-af", `${TTS_AUDIO_NORMALIZE_FILTER},atrim=start=${safeStart.toFixed(3)}:end=${safeEnd.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${(microFadeMs / 1000).toFixed(3)},afade=t=out:st=${Math.max(0, (safeEnd - safeStart) - (microFadeMs / 1000)).toFixed(3)}:d=${(microFadeMs / 1000).toFixed(3)}`,
+          "-af", `${TTS_AUDIO_NORMALIZE_FILTER},atrim=start=${safeStart.toFixed(3)}:end=${safeEnd.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeSec},afade=t=out:st=${Math.max(0, (safeEnd - safeStart) - (microFadeMs / 1000)).toFixed(3)}:d=${fadeSec}`,
           "-ar", "44100",
           "-ac", "2",
           "-c:a", "libmp3lame",
           "-q:a", "2",
           getSafeCliPath(trimmedPath),
         ];
+      }
+
+      await new Promise((resolve) => {
         const p = spawn(FFMPEG_PATH, trimArgs);
         p.on("close", (code) => {
           if (code === 0 && fs.existsSync(trimmedPath)) {
@@ -1432,6 +1521,68 @@ async function applyInnerThoughtAudioEffect({
   };
 }
 
+const quietStemMakeupCache = new Map();
+
+/**
+ * Measure quiet Demucs BGM stems and build a bounded makeup + peak-safe limiter filter
+ * so ultra-quiet background stems (e.g. -45dB to -55dB Donghua ambience) stay audible
+ * alongside Khmer TTS without clipping loud transient SFX.
+ */
+function measureQuietStemMakeupFilter(stemPath, options = {}) {
+  return new Promise((resolve) => {
+    if (!stemPath || !fs.existsSync(stemPath)) {
+      return resolve({ gain: 1, boostDb: 0, filter: "", meanDb: null, maxDb: null });
+    }
+    let statKey = stemPath;
+    try {
+      const st = fs.statSync(stemPath);
+      statKey = `${stemPath}:${st.size}:${st.mtimeMs}`;
+      const cached = quietStemMakeupCache.get(statKey);
+      if (cached) return resolve(cached);
+    } catch (_) {}
+
+    const targetMeanDb = Number.isFinite(Number(options.targetMeanDb)) ? Number(options.targetMeanDb) : -30;
+    const minActiveMeanDb = Number.isFinite(Number(options.minActiveMeanDb)) ? Number(options.minActiveMeanDb) : -72;
+    const triggerMeanDb = Number.isFinite(Number(options.triggerMeanDb)) ? Number(options.triggerMeanDb) : -34;
+    const maxBoostDb = Number.isFinite(Number(options.maxBoostDb)) ? Number(options.maxBoostDb) : 18;
+
+    const safePath = getSafeCliPath(stemPath);
+    const proc = spawn(
+      FFMPEG_PATH,
+      ["-nostdin", "-hide_banner", "-i", safePath, "-vn", "-t", "90", "-af", "volumedetect", "-f", "null", "-"],
+      { windowsHide: true }
+    );
+    let stderr = "";
+    proc.stderr.on("data", (d) => { stderr += d.toString(); });
+    proc.on("error", () => resolve({ gain: 1, boostDb: 0, filter: "", meanDb: null, maxDb: null }));
+    proc.on("close", () => {
+      const meanMatch = stderr.match(/mean_volume:\s*([-\d.]+)\s*dB/i);
+      const maxMatch = stderr.match(/max_volume:\s*([-\d.]+)\s*dB/i);
+      const meanDb = meanMatch ? parseFloat(meanMatch[1]) : null;
+      const maxDb = maxMatch ? parseFloat(maxMatch[1]) : null;
+      let result = { gain: 1, boostDb: 0, filter: "", meanDb, maxDb };
+      if (Number.isFinite(meanDb) && meanDb > minActiveMeanDb && meanDb < triggerMeanDb) {
+        const boostDb = Math.min(maxBoostDb, Math.max(0, targetMeanDb - meanDb));
+        if (boostDb > 0.5) {
+          const gain = Number((10 ** (boostDb / 20)).toFixed(2));
+          result = {
+            gain,
+            boostDb: Number(boostDb.toFixed(1)),
+            meanDb,
+            maxDb,
+            filter: `volume=${gain}:eval=once,alimiter=limit=0.89:attack=5:release=50:level=disabled,`,
+          };
+        }
+      }
+      if (quietStemMakeupCache.size >= 64) {
+        quietStemMakeupCache.delete(quietStemMakeupCache.keys().next().value);
+      }
+      quietStemMakeupCache.set(statKey, result);
+      resolve(result);
+    });
+  });
+}
+
 
 
 
@@ -1453,6 +1604,7 @@ module.exports = {
   mergeTimeIntervals,
   buildDynamicDuckingFilter,
   buildFightSfxAudioFilter,
+  measureQuietStemMakeupFilter,
   extractAudio,
   extractValidTimestamp,
   resolveSegmentStartSec,

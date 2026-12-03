@@ -77,7 +77,7 @@ export default function EpisodeTranslateProgressCard({
           ? (rawMessage ? rawMessage.replace(/^បរាជ័យ:\s*/, '') : 'ការងារបានបរាជ័យ')
           : (rawMessage || (isQueued
             ? (isOcrOnlyJob ? 'ក្នុង Queue (រង់ចាំចាប់ Subtitle ចិន .SRT)...' : `ក្នុង Queue (រង់ចាំ Route Key #${assignedKeyNum})...`)
-            : (isOcrOnlyJob ? 'កំពុងចាប់ Subtitle ចិន 10-Step (OCR + SenseVoice ASR)...' : 'ដំណើរការ AI Pipeline...'))))));
+            : (isOcrOnlyJob ? 'កំពុងចាប់ Subtitle ចិន (.SRT Only · OCR + ASR)...' : 'កំពុងដំណើរការ 10-Step Full Pipeline...'))))));
   const isDone = smoothProgress >= 100 && !effectiveFailed && !effectiveCancelled && !effectiveStopping;
 
   // Theme styling based on state
@@ -657,7 +657,7 @@ export default function EpisodeTranslateProgressCard({
                 )}
                 {smoothProgress >= 100 && (
                   <div style={{ color: '#10b981' }}>
-                    [{new Date().toLocaleTimeString()}] [100%] 🎉 រួចរាល់ 100% — ចុចប៊ូតុង ChatGPT ដើម្បីប្រែខ្មែរ!
+                    [{new Date().toLocaleTimeString()}] [100%] 🎉 រួចរាល់ 100% — អាច Download .SRT ឬ Import Khmer .SRT បាន!
                   </div>
                 )}
               </>

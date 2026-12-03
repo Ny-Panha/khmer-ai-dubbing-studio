@@ -326,7 +326,11 @@ function VideoPlayerPreview({
   const fallbackLiveUrl = selectedVideo?.videoUrl || selectedVideo?.videoFile || (selectedVideo?.videoId ? (selectedVideo.videoId.startsWith('/') ? selectedVideo.videoId : `/uploads/${selectedVideo.videoId}`) : null);
   const effectiveLiveVideoUrl = (sourceProxy?.isReady && sourceProxy?.url) ? sourceProxy.url : fallbackLiveUrl;
 
-  const activeTimelineClip = (!renderedVideo && Array.isArray(videoClips) && videoClips.length > 0)
+  const hasAdClips = React.useMemo(
+    () => Array.isArray(videoClips) && videoClips.some(isAdClip),
+    [videoClips]
+  );
+  const activeTimelineClip = (!renderedVideo && hasAdClips && Array.isArray(videoClips) && videoClips.length > 0)
     ? videoClips.find((c) => c && (currentTime >= ((c.start ?? 0) - 0.02)) && (currentTime < ((c.end ?? 0) - 0.001)))
     : null;
   const isPlayingAdClip = Boolean(activeTimelineClip && isAdClip(activeTimelineClip) && activeTimelineClip.videoUrl);
@@ -591,6 +595,16 @@ function VideoPlayerPreview({
 
   // Active framing lookup: maps playhead time to the active scene/segment (per-segment framing)
   const activeFramingInfo = React.useMemo(() => {
+    if (!is916Crop) {
+      return {
+        type: 'default',
+        id: 'default',
+        startSec: 0,
+        endSec: duration || 1000,
+        cropX: 50,
+        cropPosition: 'center',
+      };
+    }
     const t = effectiveTimelineTime;
     const segs = indexedSegments || [];
     const allSegments = scriptData?.segments || [];
@@ -709,7 +723,7 @@ function VideoPlayerPreview({
       cropX: 50,
       cropPosition: 'center',
     };
-  }, [effectiveTimelineTime, indexedSegments, scriptData?.framingOverrides, scriptData?.segments, activeSegment, videoClips, duration]);
+  }, [is916Crop, effectiveTimelineTime, indexedSegments, scriptData?.framingOverrides, scriptData?.segments, activeSegment, videoClips, duration]);
 
   // Keyframe crop calculation (highest priority when keyframes exist)
   const keyframeCropX = React.useMemo(() => {

@@ -14,6 +14,7 @@ const {
   buildCornerBlurVideoFilterChain,
   buildAntiTheftBlurVideoFilterChain,
   renderDubbedVideoWithDucking,
+  measureQuietStemMakeupFilter,
 } = require("../services/ffmpegService");
 
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -346,6 +347,58 @@ test("6. Proxy Preview honors youtubeSafeAudio (mutes original OST + stem in ren
     assert.ok(peakAt(0.2) < 12, `Expected original OST + stem muted at t=0.2s, got peak=${peakAt(0.2)}`);
     // At t=0.85s (Khmer voice active), Khmer 880Hz voice MUST remain audible
     assert.ok(peakAt(0.85) > 500, `Expected Khmer voice audible at t=0.85s, got peak=${peakAt(0.85)}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("7. Quiet Demucs stem (~ -48 dB) receives bounded auto-makeup gain in Proxy Preview while normal stems & silence stay untouched", async () => {
+  const { renderProxy } = require("../services/proxyPreviewRenderer");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "quiet-stem-makeup-"));
+  try {
+    const source = path.join(tmpDir, "src.mp4");
+    const quietStem = path.join(tmpDir, "quiet_stem.wav");
+    const normalStem = path.join(tmpDir, "normal_stem.wav");
+    const silentStem = path.join(tmpDir, "silent_stem.wav");
+    const run = (args) => execFileSync(FFMPEG_PATH, ["-loglevel", "error", "-nostdin", "-y", ...args], { windowsHide: true });
+
+    run([
+      "-f", "lavfi", "-i", "color=c=black:s=160x90:r=30:d=1.2",
+      "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=1.2",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", source,
+    ]);
+    // Quiet ~ -49 dB sine stem (sine default 0.125 * 0.04 = 0.005 = -46 dBFS peak / -49 dBFS RMS)
+    run(["-f", "lavfi", "-i", "sine=frequency=220:duration=1.2,volume=0.04", quietStem]);
+    run(["-f", "lavfi", "-i", "sine=frequency=220:duration=1.2,volume=1.0", normalStem]);
+    run(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=1.2", silentStem]);
+
+    const quietMeta = await measureQuietStemMakeupFilter(quietStem);
+    const normalMeta = await measureQuietStemMakeupFilter(normalStem);
+    const silentMeta = await measureQuietStemMakeupFilter(silentStem);
+
+    assert.ok(quietMeta.gain > 4, `Expected makeup gain > 4x for quiet stem, got ${quietMeta.gain}`);
+    assert.ok(quietMeta.filter.includes("alimiter=limit=0.89"), "Makeup filter must clamp transient peaks safely");
+    assert.equal(normalMeta.gain, 1, "Normal volume stem must stay at 1x");
+    assert.equal(silentMeta.gain, 1, "Digital silence stem must never be boosted");
+
+    await renderProxy(
+      {
+        source,
+        stem: quietStem,
+        clips: [],
+        voices: [],
+        settings: { aspectRatio: "16:9", duckingVolume: 1.0, youtubeSafeAudio: false },
+      },
+      tmpDir,
+      "quiet-stem-proxy-test"
+    );
+
+    const outProxy = path.join(tmpDir, "preview.mp4");
+    const pcm = run(["-ss", "0.2", "-i", outProxy, "-vn", "-t", "0.3", "-ac", "1", "-f", "s16le", "-"]);
+    let maxSample = 0;
+    for (let i = 0; i < pcm.length; i += 2) maxSample = Math.max(maxSample, Math.abs(pcm.readInt16LE(i)));
+    // Raw -45 dBFS peak (~183 int16) boosted ~+18 dB (8x) + gap x1.4 should exceed 800 int16 cleanly
+    assert.ok(maxSample > 800, `Expected boosted quiet stem peak > 800 in rendered proxy, got ${maxSample}`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

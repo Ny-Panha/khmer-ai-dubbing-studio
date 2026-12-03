@@ -35,6 +35,7 @@ const { ensurePipelineWorkerRegistered } = require("./services/pipeline/jobWorke
 
 // Middlewares & Modular Route Handlers
 const { registerLiveDotenvFiles } = require("./services/geminiKeyManager.js");
+const { registerOpenAIDotenvFiles } = require("./services/openaiClientService.js");
 const { killAllProcesses } = require("./utils/processRegistry.js");
 const { shutdownPersistentWorker } = require("./services/pythonEdgeTts.js");
 const { cancelAllBatchExportJobs } = require("./services/batchExportService.js");
@@ -88,6 +89,10 @@ if (require.main === module) {
   // Enable live .env key hot-reload (when GEMINI_API_KEY* is edited in .env while server runs)
   try {
     registerLiveDotenvFiles([
+      path.join(__dirname, "..", ".env"),
+      path.join(__dirname, ".env"),
+    ]);
+    registerOpenAIDotenvFiles([
       path.join(__dirname, "..", ".env"),
       path.join(__dirname, ".env"),
     ]);

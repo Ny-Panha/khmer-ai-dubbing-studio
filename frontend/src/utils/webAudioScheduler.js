@@ -570,6 +570,10 @@ export class WebAudioScheduler {
     // per-segment speed/appliedSpeed here because FFmpeg atempo is already baked once into the clip MP3.
     const effectiveRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1.0;
     this.lastPlaybackRate = effectiveRate;
+    // Scale lookahead and drift tolerance with playbackRate so 3x/4x frame steps (125-166ms/frame)
+    // never exceed a fixed 90ms threshold and repeatedly stop/restart the same voice clip.
+    const effectiveLookahead = Math.min(10, Math.max(lookaheadSec, 2.0 * effectiveRate));
+    const driftThresholdSec = Math.max(0.11, 0.11 * effectiveRate);
 
     this.setMasterVolume(khmerVolume, isKhmerMuted);
     // masterGain already applies khmerVolume (0..2.0); per-segment gainNode applies smooth crossfade envelopes (0.0..1.0)
@@ -613,7 +617,7 @@ export class WebAudioScheduler {
         segMetaByIdx.set(idx, { key, segStart: sStart, segEnd: sEnd, durSec: effectiveDur, url: sUrl, cachedEntry, baseOffset });
 
         // Include nearby clips for O(1) chronological crossfade plan calculation
-        if (sStart <= (timelineNow + lookaheadSec + 4.0) && sEnd >= (timelineNow - 6.0)) {
+        if (sStart <= (timelineNow + effectiveLookahead + 4.0) && sEnd >= (timelineNow - 6.0)) {
           nearbyCrossfadeEntries.push({
             key,
             startSec: sStart,
@@ -636,7 +640,7 @@ export class WebAudioScheduler {
         Math.abs(activeSeg.segEnd - itemRawEnd) > 0.060 ||
         activeSeg.url !== item.url
       );
-      const isPastOrSeeked = timelineNow > (item.segEnd + 0.15) || timelineNow < (item.segStart - (lookaheadSec + 0.5));
+      const isPastOrSeeked = timelineNow > (item.segEnd + 0.15) || timelineNow < (item.segStart - (effectiveLookahead + 0.5));
 
       if (isDeletedOrMuted || isMovedOrModified || isPastOrSeeked) {
         try {
@@ -673,7 +677,7 @@ export class WebAudioScheduler {
       const { key: segKey, segStart, segEnd: effectiveSegEnd, url: rawUrl, cachedEntry, baseOffset } = meta;
 
       // Outside current lookahead window
-      if (segStart > (timelineNow + lookaheadSec) || effectiveSegEnd <= (timelineNow - 0.05)) {
+      if (segStart > (timelineNow + effectiveLookahead) || effectiveSegEnd <= (timelineNow - 0.05)) {
         continue;
       }
 
@@ -751,8 +755,9 @@ export class WebAudioScheduler {
             const driftSec = expectedPlayedSec - actualPlayedAudioSec;
             this.lastAudioDriftMs = Math.round(driftSec * 1000);
 
-            // If drift exceeds 90ms (e.g. video decoder stalled or seeked), re-align smoothly
-            if (Math.abs(driftSec) > 0.090) {
+            // Rate-aware drift re-align with cooldown so 3x/4x frame steps never thrash/replay clips
+            const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+            if (Math.abs(driftSec) > driftThresholdSec && (nowPerf - (item.lastResyncMs || 0)) >= 250) {
               try {
                 item.sourceNode.stop();
                 item.sourceNode.disconnect();
@@ -803,6 +808,7 @@ export class WebAudioScheduler {
               segEnd: playbackEnd,
               rawSegEnd: effectiveSegEnd,
               startedAtCtx: startAtCtx,
+              lastResyncMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
               crossfadeSig,
               url: rawUrl,
             });
@@ -822,6 +828,7 @@ export class WebAudioScheduler {
               segEnd: playbackEnd,
               rawSegEnd: effectiveSegEnd,
               startedAtCtx: ctx.currentTime - (elapsedSec / effectiveRate),
+              lastResyncMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
               crossfadeSig,
               url: rawUrl,
             });

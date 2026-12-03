@@ -717,16 +717,13 @@ export function useClipOperations({
     invalidateRendered();
     const updated = opResult.state.videoClips;
     const updatedSegments = opResult.state.segments;
+    const deleteClipTs = Date.now();
 
-    const localSave = saveTimelineOperationToLocalStorage({
-      seriesId,
-      episodeId,
-      operation: 'delete',
-      track: 'videoClips',
-      items: updated,
-      deletedItem: targetClip,
-      segments: updatedSegments,
-    });
+    if (seriesId && episodeId) {
+      suppressNextBackendSync(5000, `${seriesId}:${episodeId}`);
+    }
+
+    // Update UI immediately (<16ms) before running localStorage serialization
     setVideoClips(updated);
     if ((isTargetGap || isAdClip(targetClip)) && updatedSegments && setScriptData) {
       setScriptData(prev => prev ? ({
@@ -734,13 +731,25 @@ export function useClipOperations({
         segments: updatedSegments,
         ...(opResult.state.framingKeyframes !== undefined ? { framingKeyframes: opResult.state.framingKeyframes } : {}),
         ...(opResult.state.framingOverrides !== undefined ? { framingOverrides: opResult.state.framingOverrides } : {}),
-        updatedAt: Date.now(),
+        updatedAt: deleteClipTs,
       }) : null);
     }
-    if (localSave?.videoClipsUpdatedAt && setVideoClipsUpdatedAt) {
-      setVideoClipsUpdatedAt(localSave.videoClipsUpdatedAt);
+    if (setVideoClipsUpdatedAt) {
+      setVideoClipsUpdatedAt(deleteClipTs);
     }
     setActiveClipId(updated[0]?.id || null);
+
+    setTimeout(() => {
+      saveTimelineOperationToLocalStorage({
+        seriesId,
+        episodeId,
+        operation: 'delete',
+        track: 'videoClips',
+        items: updated,
+        deletedItem: targetClip,
+        segments: updatedSegments,
+      });
+    }, 0);
     try {
       await persistTimelineOperationApi({
         seriesId,
@@ -796,23 +805,15 @@ export function useClipOperations({
       window.dispatchEvent(new CustomEvent('timeline:segments-changed'));
     }
     const updated = opResult.state.segments;
+    const deleteUpdatedAt = Math.max(Date.now(), Number(scriptData?.updatedAt || 0) + 1);
 
-    const localSave = saveTimelineOperationToLocalStorage({
-      seriesId,
-      episodeId,
-      operation: 'delete',
-      track: 'segments',
-      items: updated,
-      deletedItem: targetSeg,
-    });
-    const deleteUpdatedAt = localSave?.updatedAt || Date.now();
+    if (seriesId && episodeId) {
+      suppressNextBackendSync(5000, `${seriesId}:${episodeId}`);
+    }
 
     if (syncAudioTimeoutRef?.current) clearTimeout(syncAudioTimeoutRef.current);
 
-    if (updated.length) {
-      const updatedReg = buildSpeakerRegistry(updated, speakerRegistry);
-      if (setSpeakerRegistry) setSpeakerRegistry(updatedReg);
-    }
+    // Commit UI state FIRST so deleted voice clip disappears immediately (<16ms) with zero main-thread freeze
     setScriptData(prev => prev ? ({
       ...prev,
       segments: updated,
@@ -822,6 +823,22 @@ export function useClipOperations({
       updatedAt: deleteUpdatedAt,
     }) : null);
     if (setSelectedSegmentId) setSelectedSegmentId(null);
+
+    // Defer localStorage serialization & speaker registry rebuild off the click paint frame
+    setTimeout(() => {
+      saveTimelineOperationToLocalStorage({
+        seriesId,
+        episodeId,
+        operation: 'delete',
+        track: 'segments',
+        items: updated,
+        deletedItem: targetSeg,
+      });
+      if (updated.length && setSpeakerRegistry) {
+        const updatedReg = buildSpeakerRegistry(updated, speakerRegistry);
+        setSpeakerRegistry(updatedReg);
+      }
+    }, 0);
 
     try {
       const persisted = await persistTimelineOperationApi({
@@ -847,17 +864,25 @@ export function useClipOperations({
       return;
     }
 
-    // Trigger immediate audio re-sync on delete to eliminate stale audio
+    // Debounce FFmpeg master narration re-sync so deleting clips never triggers 100% CPU spikes
+    // (Live preview uses per-segment WebAudioScheduler which stops deleted clips immediately)
     if (audioGenerated && hasAudios) {
-      try {
-        const res = await syncTimelineAudioApi(updated, getProjectName(), getVideoId(), episodeId, seriesId);
-        if (res && res.fullAudioUrl && setFullAudioUrl) {
-          const cacheBusted = `${res.fullAudioUrl.split('?')[0]}?t=${Date.now()}`;
-          setFullAudioUrl(cacheBusted);
-          if (setFullAudioPath) setFullAudioPath(res.fullAudioPath);
+      const executeDeleteSync = async () => {
+        try {
+          const res = await syncTimelineAudioApi(updated, getProjectName(), getVideoId(), episodeId, seriesId);
+          if (res && res.fullAudioUrl && setFullAudioUrl) {
+            const cacheBusted = `${res.fullAudioUrl.split('?')[0]}?t=${Date.now()}`;
+            setFullAudioUrl(cacheBusted);
+            if (setFullAudioPath) setFullAudioPath(res.fullAudioPath);
+          }
+        } catch (e) {
+          console.warn('Debounced audio re-sync on delete error:', e.message);
         }
-      } catch (e) {
-        console.warn('Immediate audio re-sync on delete error:', e.message);
+      };
+      if (syncAudioTimeoutRef) {
+        syncAudioTimeoutRef.current = setTimeout(executeDeleteSync, 1800);
+      } else {
+        executeDeleteSync();
       }
     }
   };
@@ -878,26 +903,28 @@ export function useClipOperations({
     }
     setScriptData(nextScriptData);
 
-    // Update localStorage synchronously BEFORE invalidateRendered() so no stale/trimmed segment snapshot can race to /sync
     if (seriesId && episodeId && Array.isArray(newSegments)) {
-      saveTimelineOperationToLocalStorage({
-        seriesId,
-        episodeId,
-        operation: 'update_segments',
-        segments: newSegments,
-      });
-
-      // Record in persistent pending queue for crash/reload safety
-      recordPendingTimelinePersist({
-        seriesId,
-        episodeId,
-        operation: 'update_segments',
-        segments: newSegments,
-        updatedAt: nextUpdatedAt,
-      });
-
       // Suppress redundant full-series POST /api/series/:id/sync while user is actively editing this episode
       suppressNextBackendSync(5000, `${seriesId}:${episodeId}`);
+
+      // Defer synchronous localStorage JSON serialization by 1 tick so drag drop paints immediately (<16ms)
+      setTimeout(() => {
+        saveTimelineOperationToLocalStorage({
+          seriesId,
+          episodeId,
+          operation: 'update_segments',
+          segments: newSegments,
+        });
+
+        // Record in persistent pending queue for crash/reload safety
+        recordPendingTimelinePersist({
+          seriesId,
+          episodeId,
+          operation: 'update_segments',
+          segments: newSegments,
+          updatedAt: nextUpdatedAt,
+        });
+      }, 0);
 
       // Set pending write snapshot
       pendingPersistRef.current = {

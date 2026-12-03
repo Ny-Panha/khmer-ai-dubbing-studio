@@ -5,10 +5,20 @@ const path = require("path");
 const { uploadsDir, getFileSha256, resolveMediaFile } = require("../utils/pathUtils");
 const {
   extractAllGeminiKeys,
+  createSmartGenAIClient,
   isAuthOrInvalidKeyError,
   isQuotaOrRateLimitError,
   isModelOverloadOrUnavailable,
 } = require("../services/geminiKeyManager");
+const {
+  extractAllOpenAIKeys,
+  resolveTranslationProvider,
+  createSmartOpenAIClient,
+  resolveOpenAIPrimaryModel,
+} = require("../services/openaiClientService");
+const { generateModeSpecificScript } = require("../services/pipeline/stages/stage6_generateModeSpecificScript");
+const { translateAndValidateKhmer } = require("../services/pipeline/stages/stage7_translateAndValidateKhmer");
+const { syncSegmentsWithSpeakerRegistry } = require("../models/speakerRegistry");
 const {
   generateStorytellingScript,
   retranslateSingleDialogue,
@@ -601,6 +611,7 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
       importMode = "auto",
       skipTranslation = false,
       subtitleLanguage = "auto",
+      translationProvider = "auto",
     } = req.body;
 
     if (!fileContent || typeof fileContent !== "string" || !fileContent.trim()) {
@@ -693,12 +704,15 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
 
     const availableKeys = extractAllGeminiKeys(apiKey);
     const keyToUse = availableKeys.length > 0 ? availableKeys.join(',') : undefined;
+    const resolvedImportProvider = resolveTranslationProvider({ requestedProvider: translationProvider });
+    const hasOpenAIForImport = resolvedImportProvider === 'openai' && extractAllOpenAIKeys().length > 0;
     let geminiCallsCount = 0;
 
-    if (shouldTranslate && keyToUse) {
+    if (shouldTranslate && (keyToUse || hasOpenAIForImport)) {
       try {
         const translatedList = await retranslateBatchDialogues(dedupedCues, keyToUse, {
           narratorGender: defaultGender,
+          translationProvider,
         });
         finalizedSegments = translatedList.map((seg) => {
           const kmText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
@@ -714,7 +728,7 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
               }
             : seg;
         });
-        geminiCallsCount = 1;
+        geminiCallsCount = hasOpenAIForImport ? 0 : 1;
       } catch (transErr) {
         console.warn(`[SubtitleImport] Batch translation warning: ${transErr.message}. Keeping raw segments.`);
         if (Array.isArray(transErr?.partialSegments) && transErr.partialSegments.length === dedupedCues.length) {
@@ -735,8 +749,8 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
         }
         importWarnings.push(`AI translation warning: ${transErr.message}`);
       }
-    } else if (shouldTranslate && !keyToUse) {
-      importWarnings.push("មិនមាន Gemini API Key — បាន Import អត្ថបទដើមដោយមិនទាន់បកប្រែ។");
+    } else if (shouldTranslate && !keyToUse && !hasOpenAIForImport) {
+      importWarnings.push("មិនមាន Gemini ឬ OpenAI API Key — បាន Import អត្ថបទដើមដោយមិនទាន់បកប្រែ។");
     } else if (isKhmerDirect) {
       // Ensure all segments have translated status and proper Khmer text fields
       finalizedSegments = dedupedCues.map((seg) => {
@@ -1349,6 +1363,153 @@ router.post(["/dubbing/repair-introductions", "/repair-introductions"], async (r
   } catch (err) {
     console.error("[RepairIntroductions] Error:", err);
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * Auto-Translate an existing episode's extracted Chinese .SRT (10-Step `ocr_ready` or raw segments)
+ * into natural spoken Khmer using OpenAI GPT (or Gemini) without re-running Stage 3 OCR / Stage 4 ASR.
+ */
+router.post("/scripts/translate-ocr-episode", async (req, res) => {
+  try {
+    const {
+      seriesId = "series_default",
+      episodeId = "ep_1",
+      translationProvider = "auto",
+      apiKey = null,
+      modelName = null,
+      narratorGender = null,
+      genre = null,
+      customPrompt = "",
+    } = req.body || {};
+
+    const seriesMeta = getSeriesMetadata(seriesId, { forceDisk: true });
+    if (!seriesMeta) {
+      return res.status(404).json({ success: false, error: `រកមិនឃើញ Series: ${seriesId}` });
+    }
+    const targetEp = (seriesMeta.episodes || []).find((e) => String(e.id) === String(episodeId));
+    if (!targetEp) {
+      return res.status(404).json({ success: false, error: `រកមិនឃើញភាគ: ${episodeId}` });
+    }
+    const existingSegments = Array.isArray(targetEp.scriptData?.segments) ? targetEp.scriptData.segments : [];
+    if (existingSegments.length === 0) {
+      return res.status(400).json({ success: false, error: "ភាគនេះមិនទាន់មានឃ្លា Subtitle ចិនសម្រាប់បកប្រែទេ" });
+    }
+
+    const providerUsed = resolveTranslationProvider({ requestedProvider: translationProvider });
+    let aiClient = null;
+    let resolvedModel = modelName;
+
+    if (providerUsed === "openai") {
+      const oaiKeys = extractAllOpenAIKeys();
+      if (oaiKeys.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: "OpenAI API Key មិនទាន់បានកំណត់ក្នុង backend/.env ទេ (OPENAI_API_KEY)",
+        });
+      }
+      aiClient = createSmartOpenAIClient();
+      resolvedModel = resolveOpenAIPrimaryModel(modelName);
+    } else {
+      const geminiKeys = extractAllGeminiKeys(apiKey);
+      if (geminiKeys.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: "មិនទាន់មាន OpenAI ឬ Gemini API Key សម្រាប់បកប្រែទេ",
+        });
+      }
+      aiClient = createSmartGenAIClient(geminiKeys.join(","));
+    }
+
+    const effNarratorGender = narratorGender || targetEp.narratorGender || seriesMeta.narratorGender || "male";
+    const effGenre = genre || targetEp.scriptData?.genre || seriesMeta.genre || "auto";
+    const effDurationSec = Number(targetEp.duration || targetEp.video?.duration || 0) ||
+      Math.max(...existingSegments.map((s) => Number(s.endSec || 0)), 0);
+
+    const scriptResult = await generateModeSpecificScript({
+      mode: GENERATION_MODES.MODE_A_DIALOGUE,
+      generationMode: GENERATION_MODES.FAST_OCR,
+      reconciledSegments: existingSegments,
+      durationSec: effDurationSec,
+      aiClient,
+      modelName: resolvedModel,
+      userDirection: customPrompt || targetEp.scriptData?.customPrompt || seriesMeta.customPrompt || "",
+      narratorGender: effNarratorGender,
+      seriesGlossary: {
+        ...(seriesMeta.glossary || {}),
+        seriesSpeakerMap: seriesMeta.seriesSpeakerMap || targetEp.scriptData?.seriesSpeakerMap || {},
+      },
+      seriesId,
+      episodeId,
+      genre: effGenre,
+      force: true,
+    });
+
+    const validationRes = await translateAndValidateKhmer({
+      scriptSegments: scriptResult.scriptSegments,
+      sourceCues: existingSegments,
+      mode: GENERATION_MODES.MODE_A_DIALOGUE,
+    });
+
+    const syncRes = syncSegmentsWithSpeakerRegistry(validationRes.validatedSegments, {
+      seriesSpeakerMap: seriesMeta.seriesSpeakerMap || {},
+    });
+    const finalSegments = syncRes.segments || validationRes.validatedSegments;
+    const updatedAt = Date.now();
+    const translationSource = providerUsed === "openai" ? "openai_gpt" : "gemini_stage6";
+
+    await withSeriesMetadataLock(seriesId, () =>
+      updateSeriesMetadata(seriesId, (freshSeries) => {
+        if (!freshSeries) return false;
+        const freshEp = (freshSeries.episodes || []).find((e) => String(e.id) === String(episodeId));
+        if (!freshEp) return false;
+        freshEp.scriptData = {
+          ...(freshEp.scriptData || {}),
+          ocrOnly: false,
+          hasScript: finalSegments.length > 0,
+          generationMode: "fast_ocr",
+          source: translationSource,
+          translationSource,
+          translationProvider: providerUsed,
+          modelUsed: scriptResult.modelUsed || resolvedModel,
+          segments: finalSegments,
+          script: finalSegments,
+          speakers: syncRes.speakers || freshEp.scriptData?.speakers || [],
+          speakerRegistry: syncRes.speakerRegistry || freshEp.scriptData?.speakerRegistry || {},
+          updatedAt,
+        };
+        freshEp.scriptSegments = finalSegments;
+        freshEp.speakerRegistry = syncRes.speakerRegistry || freshEp.speakerRegistry;
+        freshEp.generationMode = "fast_ocr";
+        freshEp.status = "translated";
+        freshEp.audioOutdated = true;
+        freshEp.isAudioOutdated = true;
+        freshEp.fullAudioPath = null;
+        freshEp.fullAudioUrl = null;
+        freshEp.updatedAt = updatedAt;
+        return true;
+      })
+    );
+
+    const translatedCount = finalSegments.filter((s) =>
+      Boolean(String(s.khmerTranslatedText || s.khmerText || s.khmer || "").trim())
+    ).length;
+
+    return res.json({
+      success: true,
+      providerUsed,
+      modelUsed: scriptResult.modelUsed || resolvedModel,
+      translatedCount,
+      totalSegments: finalSegments.length,
+      segments: finalSegments,
+      message: `បកប្រែស្វ័យប្រវត្តិ (${providerUsed === "openai" ? `OpenAI ${scriptResult.modelUsed || resolvedModel}` : "Gemini"}) ជោគជ័យ ${translatedCount}/${finalSegments.length} ឃ្លា!`,
+    });
+  } catch (err) {
+    console.error("[API] /api/scripts/translate-ocr-episode error:", err);
+    return res.status(500).json({
+      success: false,
+      error: `បកប្រែស្វ័យប្រវត្តិបរាជ័យ: ${err.message}`,
+    });
   }
 });
 

@@ -885,24 +885,40 @@ async function extractChineseSubtitles({
         if (completedMap.has(t)) continue;
         const localRow = localReads.get(t);
         const rawTxt = localRow?.hasText ? stripDecorativeSubtitleNoise(localRow.chineseText || localRow.textZh || '') : '';
-        const hasHanzi = Boolean(rawTxt && hasChineseHanzi(rawTxt));
+        const rawHasHanzi = Boolean(rawTxt && hasChineseHanzi(rawTxt));
+        const locRegion = String(localRow?.textRegion || 'center_bottom').toLowerCase();
+        const isLocNonBottom = localRow?.orientation === 'vertical' || localRow?.position === 'title_card' || ['top_center', 'left_vertical', 'right_vertical', 'full_center', 'corner'].includes(locRegion);
+        const locCat = rawHasHanzi && !isLocNonBottom
+          ? classifyTextEvent({
+              text: rawTxt,
+              textCategory: localRow?.textCategory,
+              position: 'bottom_subtitle',
+              orientation: 'horizontal',
+              textRegion: locRegion,
+              deliveryType: localRow?.deliveryType,
+            })
+          : 'dialogue';
+        const isValidDialogue = rawHasHanzi && !isLocNonBottom && !isNonSpokenMetadataCategory(locCat) && !isIntroductionCategory(locCat);
         completedMap.set(t, {
           timestampSec: t,
           reportedSec: t,
-          hasText: hasHanzi,
-          textZh: hasHanzi ? rawTxt : '',
-          chineseText: hasHanzi ? rawTxt : '',
-          confidence: localRow?.confidence || (hasHanzi ? 0.8 : 0.7),
+          hasText: isValidDialogue,
+          textZh: isValidDialogue ? rawTxt : '',
+          chineseText: isValidDialogue ? rawTxt : '',
+          confidence: localRow?.confidence || (isValidDialogue ? 0.8 : 0.7),
           isSharp: true,
-          position: localRow?.position || 'bottom_subtitle',
+          position: 'bottom_subtitle',
+          textCategory: isValidDialogue ? locCat : 'dialogue',
+          orientation: 'horizontal',
+          textRegion: isValidDialogue ? locRegion : 'center_bottom',
           visualGender: 'unknown',
           speakerGender: 'UNKNOWN',
           speakerVisualHint: '',
           deliveryType: 'dialogue',
           genderConfidence: 0.5,
-          ocrStatus: hasHanzi ? 'verified_local' : 'verified_empty',
+          ocrStatus: isValidDialogue ? 'verified_local' : 'verified_empty',
           isVerified: true,
-          isVerifiedEmpty: !hasHanzi,
+          isVerifiedEmpty: !isValidDialogue,
           ocrFailed: false,
           reviewNeeded: false,
           uncertainOcr: false,

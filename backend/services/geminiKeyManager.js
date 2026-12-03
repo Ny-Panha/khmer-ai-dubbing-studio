@@ -312,7 +312,7 @@ class GeminiKeyPool {
     if (!this.clientCache.has(key)) {
       const client = new GoogleGenAI({
         apiKey: key,
-        httpOptions: { timeout: 180000 },
+        httpOptions: { timeout: 45000 },
       });
       this.clientCache.set(key, client);
     }

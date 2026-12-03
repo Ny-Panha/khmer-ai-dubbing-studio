@@ -127,49 +127,15 @@ export default function VoiceSettings({
     }
   }, [selectedSegmentId, isPlaying]);
 
-  // Real-time edge-triggered Inspector auto-follow during active playback (zero App/MediaLibrary re-renders)
+  // Keep Inspector anchored during active playback (zero 2,800-line re-renders on every clip transition);
+  // TimelineEditor automatically syncs the paused segment to Inspector the moment playback pauses.
   useEffect(() => {
     liveFollowBoundsRef.current = null;
-    if (!isPlaying || typeof subscribePlayhead !== 'function') return undefined;
-
-    return subscribePlayhead((liveTime) => {
-      if (!Number.isFinite(liveTime)) return;
-      const segs = segmentsRef.current;
-      if (!segs || segs.length === 0) return;
-
-      const cached = liveFollowBoundsRef.current;
-      if (cached && liveTime >= cached.start && liveTime < cached.end) {
-        return;
-      }
-
-      const activeSeg = resolveSegmentAtTime(segs, liveTime);
-      if (activeSeg) {
-        const sStart = (typeof activeSeg.startSec === 'number' && !isNaN(activeSeg.startSec))
-          ? activeSeg.startSec
-          : (typeof activeSeg.audioStartSec === 'number' && !isNaN(activeSeg.audioStartSec) ? activeSeg.audioStartSec : 0);
-        const sEnd = (typeof activeSeg.endSec === 'number' && !isNaN(activeSeg.endSec))
-          ? activeSeg.endSec
-          : (typeof activeSeg.audioEndSec === 'number' && !isNaN(activeSeg.audioEndSec) ? activeSeg.audioEndSec : sStart + 1.0);
-        const segKey = activeSeg._uid || (activeSeg.id !== undefined && activeSeg.id !== null ? activeSeg.id : segs.indexOf(activeSeg));
-        liveFollowBoundsRef.current = { start: sStart, end: sEnd, segKey };
-
-        if (String(segKey) !== String(lastLiveSegIdRef.current)) {
-          const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
-          const typingInInspector = Boolean(
-            activeEl &&
-            (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT') &&
-            (activeEl.closest?.('.top-suite-col-right') || activeEl.closest?.('.inspector-card-group') || activeEl.closest?.('.clip-inspector-panel'))
-          );
-          if (typingInInspector) return;
-
-          lastLiveSegIdRef.current = segKey;
-          setLivePlaybackSegId(segKey);
-        }
-      } else {
-        liveFollowBoundsRef.current = null;
-      }
-    });
-  }, [isPlaying, subscribePlayhead]);
+    if (!isPlaying) {
+      lastLiveSegIdRef.current = null;
+      setLivePlaybackSegId(null);
+    }
+  }, [isPlaying]);
 
   const getSegTimeBounds = (seg) => {
     const start = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))

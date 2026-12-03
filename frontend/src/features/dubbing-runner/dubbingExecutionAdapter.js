@@ -32,14 +32,16 @@ export function normalizeDubbingOptions(ep, stepType, options = {}, context = {}
     ep?.video?.videoUrl || ep?.videoUrl || '';
   const videoId = ep?.videoId || ep?.video?.videoId || videoRef;
 
-  // Determine generation mode: 'ocr_only', 'fast_ocr', or 'standard' without silent fallback
+  // Determine generation mode: 'standard' (10-Step Full), 'fast_ocr', or 'ocr_only' (.SRT only) without silent fallback
   const rawGenMode = options.ocrOnly ? 'ocr_only' : (options.generationMode || options.pipelineMode);
   const epSavedGenMode = ep?.generationMode || ep?.scriptData?.generationMode;
   const generationMode = rawGenMode === 'ocr_only'
     ? 'ocr_only'
-    : ((rawGenMode === 'standard' || epSavedGenMode === 'standard') && rawGenMode !== 'fast_ocr'
-      ? 'standard'
-      : (rawGenMode === 'fast_ocr' ? 'fast_ocr' : (epSavedGenMode || 'fast_ocr')));
+    : (rawGenMode === 'fast_ocr'
+      ? 'fast_ocr'
+      : (rawGenMode === 'standard'
+        ? 'standard'
+        : (['standard', 'fast_ocr', 'ocr_only'].includes(epSavedGenMode) ? epSavedGenMode : 'standard')));
   const pipelineMode = generationMode;
   const ocrOnly = Boolean(options.ocrOnly || generationMode === 'ocr_only');
 
@@ -58,6 +60,7 @@ export function normalizeDubbingOptions(ep, stepType, options = {}, context = {}
   const genre = options.genre || ep?.scriptData?.genre || ep?.scriptData?.detectedGenre || 'auto';
   const narratorGender = options.narratorGender || 'male';
   const customPrompt = options.customPrompt || options.customDirection || '';
+  const translationProvider = options.translationProvider || 'auto';
 
   const force = Boolean(options.force || options.forceRegen);
   const confirmed = Boolean(options.force || options.confirmed || options.forceRegen);
@@ -110,6 +113,7 @@ export function normalizeDubbingOptions(ep, stepType, options = {}, context = {}
     recapStyle,
     genre,
     narratorGender,
+    translationProvider,
     customPrompt,
     customDirection: customPrompt,
     force,

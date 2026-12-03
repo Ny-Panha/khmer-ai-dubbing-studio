@@ -302,3 +302,44 @@ test('Test 11: Cross-sensor duplicate merger bypasses placeholder speaker mismat
   assert.equal(merged.evidenceSource, 'audio_and_ocr');
   assert.equal(merged.skipTts, false, 'Must enable TTS for corroborated dialogue');
 });
+
+test('Test 11: Early ASR onset never pulls subtitle #2 backwards into on-screen subtitle #1', async () => {
+  // Exact EP1 regression: #1 is on screen 0.80->2.80 (visual_ocr), #2 appears at 2.80->4.04,
+  // while SenseVoice ASR bundled speech starting at 1.57->4.04 matching #2's text.
+  const visualSegments = [
+    {
+      sourceCueId: 'cue_1',
+      startSec: 0.80,
+      endSec: 2.80,
+      duration: 2.00,
+      originalChineseText: '你们两派私斗内讧',
+      position: 'bottom_subtitle',
+    },
+    {
+      sourceCueId: 'cue_2',
+      startSec: 2.80,
+      endSec: 4.04,
+      duration: 1.24,
+      originalChineseText: '在市区造成巨大伤亡',
+      position: 'bottom_subtitle',
+    },
+  ];
+  const audioSegments = [
+    {
+      startSec: 1.57,
+      endSec: 4.04,
+      duration: 2.47,
+      spokenChineseText: '在市区造成巨大伤亡',
+      speakerId: 'spk_1',
+      audioGender: 'male',
+    },
+  ];
+
+  const result = await reconcileTimelineEvidence({ visualSegments, audioSegments, durationSec: 10 });
+  assert.equal(result.reconciledSegments.length, 2);
+  const [seg1, seg2] = result.reconciledSegments;
+  assert.equal(seg1.originalChineseText, '你们两派私斗内讧');
+  assert.equal(seg2.originalChineseText, '在市区造成巨大伤亡');
+  assert.ok(seg2.startSec >= 2.75, `Expected #2 to stay anchored near its visual subtitle onset (2.80s), got ${seg2.startSec}`);
+  assert.ok(seg1.endSec <= seg2.startSec + 0.01, `Expected zero overlap between #1 (end=${seg1.endSec}) and #2 (start=${seg2.startSec})`);
+});

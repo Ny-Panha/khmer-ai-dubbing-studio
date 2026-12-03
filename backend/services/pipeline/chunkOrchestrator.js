@@ -3,33 +3,21 @@ const path = require('path');
 const crypto = require('crypto');
 const {
   GENERATION_MODES,
-  PIPELINE_STATUS,
-  computePipelineCompletenessReport,
   resolveOcrEngineMode,
-  buildOcrOnlySegments,
 } = require('./pipelineTypes');
 const {
   extractChineseSubtitles,
-  saveVerifiedChineseSrt,
   isExactChineseSubtitleMatch,
   areChineseTextsEquivalent,
   deduplicateFastOcrCues,
 } = require('./stages/stage3_extractChineseSubtitles');
 const { isCrossChunkOriginPair, OCR_SCOPE_VERSION, isBottomDialogueOcrCue } = require('./stages/stage3VisionBatchRunner');
-const { analyzeDialogueAudio, enrichCuesWithAcousticPitch } = require('./stages/stage4_analyzeDialogueAudio');
+const { analyzeDialogueAudio } = require('./stages/stage4_analyzeDialogueAudio');
 const {
   reconcileTimelineEvidence,
   corroborateOcrCuesWithAsr,
 } = require('./stages/stage5_reconcileTimelineEvidence');
-const { generateModeSpecificScript } = require('./stages/stage6_generateModeSpecificScript');
-const { translateAndValidateKhmer } = require('./stages/stage7_translateAndValidateKhmer');
-const { validateSubtitleTiming } = require('./stages/stage8_validateSubtitleTiming');
-const { generateSegmentTTS } = require('./stages/stage9_generateSegmentTTS');
-const { previewAndExport } = require('./stages/stage10_previewAndExport');
-const { buildSpeakerRegistry, syncSegmentsWithSpeakerRegistry } = require('../../models/speakerRegistry');
 const {
-  identifySpeakersForCues,
-  buildVerifiedSeriesSpeakerMapPatch,
   CHARACTER_RECOGNITION_VERSION,
   computeSeriesRegistryRevision,
 } = require('./speakerIdentificationService');
@@ -40,6 +28,12 @@ const { DUBBING_CASCADE_MODELS, isUsableDubbingModel } = require('../geminiModel
 const { geminiQuotaTracker } = require('../geminiQuotaTracker');
 const { extractAllGeminiKeys } = require('../geminiKeyManager');
 const { consolidateContinuousIntroductionCues } = require('../../utils/textEventClassifier');
+const {
+  saveVerifiedChineseSrtCheckpoint,
+  enrichAndIdentifySpeakers,
+  finalizeOcrOnlySrtPipeline,
+  finalizeStages6To10AndPersist,
+} = require('./pipelineTailRunner');
 
 /**
  * Generate logical chunk plan for long videos.
@@ -189,6 +183,7 @@ async function runChunkedDubbingPipeline({
   forceRegen = false,
   ocrMode = null,
   ocrOnly = false,
+  translationProvider = 'auto',
 }) {
   const isOcrOnly = Boolean(ocrOnly || mode === 'ocr_only');
   // 10-Step SRT mode runs full Stage 3 OCR + Stage 4 SenseVoice ASR + Stage 5 Reconcile + Pitch/Speaker ID, stopping before Stage 6 translation.
@@ -489,59 +484,34 @@ async function runChunkedDubbingPipeline({
             }
           }
 
-          // Step 1B: Enrich Fast OCR cues with Acoustic F0 Pitch (takes ~0.15s)
-          if (videoPath && chunkSegments.length > 0) {
-            try {
-              const f0Start = Date.now();
-              await enrichCuesWithAcousticPitch(videoPath, chunkSegments, {
-                startOffsetSec: chunk.startSec,
-                durationSec: chunk.durationSec,
-                signal,
-              });
-              if (!isOcrOnly && chunkSegments.length > 0 && mode !== GENERATION_MODES.MODE_B_RECAP) {
-                const spkRes = await identifySpeakersForCues({
-                  cues: chunkSegments,
-                  videoPath,
-                  startOffsetSec: chunk.startSec,
-                  durationSec: chunk.durationSec,
-                  aiClient,
-                  modelName: effectiveModelName,
-                  mode,
-                  seriesId: effectiveSeriesId,
-                  episodeId: effectiveEpisodeId,
-                  sourceMediaFingerprint: videoSignature,
-                  seriesSpeakerMap: {
-                    ...(seriesGlossary?.seriesSpeakerMap || {}),
-                    ...runningSeriesSpeakerMap,
-                  },
-                  castRegistry: seriesGlossary?.characters || [],
-                  narratorGender,
-                  signal,
-                });
-                if (Array.isArray(spkRes?.cues) && spkRes.cues.length === chunkSegments.length) {
-                  chunkSegments = spkRes.cues;
-                  speakerIdentificationCalls += Number(spkRes.geminiCallsCount || 0);
-                  speakerIdentificationStats = spkRes.stats || null;
-                  runningSeriesSpeakerMap = buildVerifiedSeriesSpeakerMapPatch(
-                    chunkSegments,
-                    null,
-                    runningSeriesSpeakerMap,
-                    { seriesId: effectiveSeriesId }
-                  );
-                }
-              }
-              chunkF0DurationMs = Date.now() - f0Start;
-              const maleCount = chunkSegments.filter((s) => s.acousticGender === 'male').length;
-              const femaleCount = chunkSegments.filter((s) => s.acousticGender === 'female').length;
-              const voicedCues = chunkSegments.filter((s) => s.acousticF0 > 0);
-              const avgF0 = voicedCues.length > 0
-                ? Math.round(voicedCues.reduce((acc, c) => acc + c.acousticF0, 0) / voicedCues.length)
-                : 0;
-              console.log(`[ChunkOrchestrator] 🎙️ Fast OCR Acoustic F0 Pitch: Male=${maleCount} cues, Female=${femaleCount} cues (avg F0: ${avgF0}Hz)`);
-            } catch (pitchErr) {
-              console.warn('[ChunkOrchestrator] Notice on acoustic pitch:', pitchErr.message);
-            }
-          }
+          // Step 1B: Enrich Fast OCR cues with Acoustic F0 Pitch & Speaker ID
+          const spkEnrich = await enrichAndIdentifySpeakers({
+            cues: chunkSegments,
+            videoPath,
+            startOffsetSec: chunk.startSec,
+            durationSec: chunk.durationSec,
+            aiClient,
+            modelName: effectiveModelName,
+            mode,
+            effectiveMode: effectiveChunkMode,
+            seriesId: effectiveSeriesId,
+            episodeId: effectiveEpisodeId,
+            sourceMediaFingerprint: videoSignature,
+            seriesSpeakerMap: {
+              ...(seriesGlossary?.seriesSpeakerMap || {}),
+              ...runningSeriesSpeakerMap,
+            },
+            castRegistry: seriesGlossary?.characters || [],
+            narratorGender,
+            signal,
+            logContext: 'ChunkOrchestrator',
+            trackRunningMap: true,
+          });
+          chunkSegments = spkEnrich.cues;
+          speakerIdentificationCalls += spkEnrich.speakerIdentificationCalls;
+          speakerIdentificationStats = spkEnrich.speakerIdentificationStats || speakerIdentificationStats;
+          runningSeriesSpeakerMap = spkEnrich.runningSeriesSpeakerMap;
+          chunkF0DurationMs = spkEnrich.f0DurationMs;
 
           console.log(`[ChunkOrchestrator] Chunk ${cIdx + 1} cues detected: ${ocrCuesCount} -> segments stored: ${chunkSegments.length}`);
           if (ocrCuesCount !== chunkSegments.length) {
@@ -596,48 +566,32 @@ async function runChunkedDubbingPipeline({
           }
           visualOnlyCount = chunkReconciliation.reconciliationMeta?.visualOnlyCount || 0;
           fusedCount = chunkReconciliation.reconciliationMeta?.fusedSegmentsCount || 0;
-          if (videoPath && chunkSegments.length > 0 && effectiveChunkMode !== GENERATION_MODES.MODE_B_RECAP) {
-            try {
-              await enrichCuesWithAcousticPitch(videoPath, chunkSegments, {
-                startOffsetSec: chunk.startSec,
-                durationSec: chunk.durationSec,
-                signal,
-              });
-              const spkRes = await identifySpeakersForCues({
-                cues: chunkSegments,
-                videoPath,
-                startOffsetSec: chunk.startSec,
-                durationSec: chunk.durationSec,
-                aiClient,
-                modelName: effectiveModelName,
-                mode,
-                seriesId: effectiveSeriesId,
-                episodeId: effectiveEpisodeId,
-                sourceMediaFingerprint: videoSignature,
-                seriesSpeakerMap: {
-                  ...(seriesGlossary?.seriesSpeakerMap || {}),
-                  ...runningSeriesSpeakerMap,
-                },
-                castRegistry: seriesGlossary?.characters || [],
-                narratorGender,
-                signal,
-              });
-              if (Array.isArray(spkRes?.cues) && spkRes.cues.length === chunkSegments.length) {
-                chunkSegments = spkRes.cues;
-                speakerIdentificationCalls += Number(spkRes.geminiCallsCount || 0);
-                speakerIdentificationStats = spkRes.stats || null;
-                runningSeriesSpeakerMap = buildVerifiedSeriesSpeakerMapPatch(
-                  chunkSegments,
-                  null,
-                  runningSeriesSpeakerMap,
-                  { seriesId: effectiveSeriesId }
-                );
-              }
-            } catch (spkErr) {
-              if (spkErr?.name === 'AbortError' || signal?.aborted) throw spkErr;
-              console.warn(`[ChunkOrchestrator] Standard-mode speaker ID notice (Chunk ${cIdx + 1}):`, spkErr.message);
-            }
-          }
+          const spkEnrich = await enrichAndIdentifySpeakers({
+            cues: chunkSegments,
+            videoPath,
+            startOffsetSec: chunk.startSec,
+            durationSec: chunk.durationSec,
+            aiClient,
+            modelName: effectiveModelName,
+            mode,
+            effectiveMode: effectiveChunkMode,
+            seriesId: effectiveSeriesId,
+            episodeId: effectiveEpisodeId,
+            sourceMediaFingerprint: videoSignature,
+            seriesSpeakerMap: {
+              ...(seriesGlossary?.seriesSpeakerMap || {}),
+              ...runningSeriesSpeakerMap,
+            },
+            castRegistry: seriesGlossary?.characters || [],
+            narratorGender,
+            signal,
+            logContext: `ChunkOrchestrator Chunk ${cIdx + 1}`,
+            trackRunningMap: true,
+          });
+          chunkSegments = spkEnrich.cues;
+          speakerIdentificationCalls += spkEnrich.speakerIdentificationCalls;
+          speakerIdentificationStats = spkEnrich.speakerIdentificationStats || speakerIdentificationStats;
+          runningSeriesSpeakerMap = spkEnrich.runningSeriesSpeakerMap;
           console.log(`[ChunkOrchestrator] Chunk ${cIdx + 1} cues detected: ${ocrCuesCount} -> segments stored: ${chunkSegments.length} (Standard mode)`);
         }
 
@@ -756,247 +710,37 @@ async function runChunkedDubbingPipeline({
     : stitchAndDeduplicateSegments(allChunkSegments);
   console.log(`[ChunkOrchestrator] Global stitching complete: ${stitchedSegments.length} total unified segments.`);
 
-  // Save verified Chinese subtitle checkpoint (.srt + .json) BEFORE Stage 6 translation
-  let verifiedChineseSrtPath = null;
-  if (ingestResult?.episodeDir && Array.isArray(stitchedSegments) && stitchedSegments.length > 0) {
-    try {
-      verifiedChineseSrtPath = saveVerifiedChineseSrt(
-        stitchedSegments,
-        path.join(ingestResult.episodeDir, 'verified_chinese.srt')
-      );
-      fs.writeFileSync(
-        path.join(ingestResult.episodeDir, 'verified_chinese_cues.json'),
-        JSON.stringify({
-          updatedAt: Date.now(),
-          count: stitchedSegments.length,
-          cues: stitchedSegments.map((c) => ({
-            sourceCueId: c.sourceCueId || null,
-            startSec: c.startSec,
-            endSec: c.endSec,
-            originalChineseText: c.originalChineseText || c.chineseText || c.textZh || '',
-          })),
-        }, null, 2),
-        'utf8'
-      );
-    } catch (_) {}
-  }
+  const verifiedChineseSrtPath = saveVerifiedChineseSrtCheckpoint(ingestResult?.episodeDir, stitchedSegments);
 
-  // 10-Step Chinese-SRT Fast Return (stops before Stage 6 translation — saves OCR+ASR+Reconcile Chinese SRT + Speaker/Voices for ChatGPT Bridge)
   if (isOcrOnly) {
-    const ocrOnlySegments = buildOcrOnlySegments(stitchedSegments, narratorGender);
-    const ocrSpeakerRegistry = buildSpeakerRegistry(ocrOnlySegments);
-    const ocrTotalWallMs = Date.now() - pipelineStartTime;
-    const totalOcrApiCalls = (chunkResults || []).reduce((acc, res) => acc + Number(res?.ocrPerf?.apiCallsCount || 0), 0)
-      + Number(speakerIdentificationCalls || 0);
-    const ocrFinalOutput = {
-      success: true,
-      status: PIPELINE_STATUS.COMPLETED,
-      mode: GENERATION_MODES.MODE_A_DIALOGUE,
-      generationMode: 'ocr_only',
-      source: 'ocr_only_srt',
-      ocrOnly: true,
-      genre,
-      totalSegments: ocrOnlySegments.length,
-      segments: ocrOnlySegments,
-      script: ocrOnlySegments,
-      speakers: Object.values(ocrSpeakerRegistry),
-      speakerRegistry: ocrSpeakerRegistry,
-      pipelineMeta: {
-        jobId: ingestResult.jobId,
-        seriesId: ingestResult.seriesId,
-        episodeId: ingestResult.episodeId,
-        modelUsed: aiClient ? effectiveModelName : 'rapidocr-sensevoice-local',
-        ocrEngineMode: aiClient ? 'hybrid_local_gemini_10step' : 'rapidocr-sensevoice-local',
-        usage: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0, apiCallsCount: totalOcrApiCalls },
-        verifiedChineseSrtPath,
-        fileHash: ingestResult.fileHash,
-        durationSec,
-        totalChunks: chunks.length,
-        completedAt: Date.now(),
-        pipelinePerformance: {
-          totalWallTimeMs: ocrTotalWallMs,
-          stage3OcrTotalMs: pipelineStageDurations.ocrMs,
-          stage4AsrTotalMs: pipelineStageDurations.asrMs,
-          stage5ReconcileMs: pipelineStageDurations.reconcileMs,
-        },
-      },
-    };
-    report('persistScript', 99, `កំពុងរក្សាទុក Chinese .SRT (${ocrOnlySegments.length} ឃ្លា)...`);
-    const resolvedSeriesId = ingestResult?.seriesId || jobSeriesId || seriesId;
-    const resolvedEpisodeId = ingestResult?.episodeId || jobEpisodeId || episodeId;
-    const { persistEpisodeScriptData } = require('../episodeService');
-    await persistEpisodeScriptData({
-      seriesId: resolvedSeriesId,
-      episodeId: resolvedEpisodeId,
-      expectedSeriesId: jobSeriesId || seriesId || resolvedSeriesId,
-      expectedEpisodeId: jobEpisodeId || episodeId || resolvedEpisodeId,
-      scriptData: {
-        ...ocrFinalOutput,
-        hasScript: ocrOnlySegments.length > 0,
-        updatedAt: Date.now(),
-      },
-      generationMode: 'ocr_only',
-      status: 'ocr_ready',
-      jobId: jobId || ingestResult?.jobId,
-    });
-    if (jobId) {
-      updateJob(jobId, {
-        status: PIPELINE_STATUS.COMPLETED,
-        progress: 100,
-        currentStage: PIPELINE_STATUS.COMPLETED,
-        stageMessage: `ចាប់ Subtitle ចិន 10-Step (.SRT) រួចរាល់ ${ocrOnlySegments.length} ឃ្លា (OCR + SenseVoice ASR · រួចរាល់សម្រាប់ ChatGPT)`,
-        finalResult: ocrFinalOutput,
-      });
-    }
-    return ocrFinalOutput;
-  }
-
-  // 5. Stage 6: Mode-Specific Script Generation
-  report(
-    'generateModeSpecificScript',
-    78,
-    mode === GENERATION_MODES.MODE_B_RECAP
-      ? 'កំពុងតែងនិពន្ធសម្រាយសាច់រឿងបែបកុនភាគខ្មែរ (Mode B Recap)...'
-      : (mode === GENERATION_MODES.FAST_OCR
-        ? '⚡ កំពុងបកប្រែពាក្យសន្ទនា Subtitle ចិន ➡️ ខ្មែរ ភ្លាមៗ (Fast OCR)...'
-        : 'កំពុងបកប្រែពាក្យសន្ទនាតាមបន្ទាត់ចិនដើម ១០០% (Mode A Faithful Dialogue)...')
-  );
-  const stage6Glossary = {
-    ...(seriesGlossary || {}),
-    seriesSpeakerMap: {
-      ...(seriesGlossary?.seriesSpeakerMap || {}),
-      ...(runningSeriesSpeakerMap || {}),
-    },
-  };
-  const stage6Start = Date.now();
-  const scriptResult = await generateModeSpecificScript({
-    mode: mode === GENERATION_MODES.FAST_OCR ? GENERATION_MODES.MODE_A_DIALOGUE : mode,
-    generationMode: mode,
-    reconciledSegments: stitchedSegments,
-    durationSec,
-    aiClient,
-    modelName: effectiveModelName,
-    userDirection: customPrompt,
-    narratorGender,
-    seriesGlossary: stage6Glossary,
-    seriesId: ingestResult?.seriesId,
-    episodeId: ingestResult?.episodeId,
-    genre,
-    force: Boolean(force || forceRegen),
-    forceRegen: Boolean(forceRegen),
-    signal,
-  });
-  pipelineStageDurations.stage6ScriptMs = Date.now() - stage6Start;
-  console.log(`[ChunkOrchestrator] ⏱️ Stage 6 Script Translation Duration: ${(pipelineStageDurations.stage6ScriptMs / 1000).toFixed(1)}s for ${stitchedSegments.length} segments.`);
-
-  if (ingestResult?.seriesId) {
-    try {
-      const { withSeriesMetadataLock, updateSeriesMetadata } = require('../episodeService');
-      await withSeriesMetadataLock(ingestResult.seriesId, () => {
-        updateSeriesMetadata(ingestResult.seriesId, (series) => {
-          if (!series) return false;
-          series.genre = scriptResult.genre || genre;
-          series.detectedGenre = scriptResult.detectedGenre || scriptResult.genre || genre;
-          return true;
-        });
-      });
-    } catch (_) {}
-  }
-
-  checkAbort();
-
-  // 6. Stage 7: Translate and Validate Khmer
-  report('translateAndValidateKhmer', 85, 'កំពុងផ្ទៀងផ្ទាត់ភាសាខ្មែរ រក្សាអក្សរចិនដើម និងសម្គាល់ Review Needed...');
-  const stage7Start = Date.now();
-  const validationRes = await translateAndValidateKhmer({
-    scriptSegments: scriptResult.scriptSegments,
-    sourceCues: mode === GENERATION_MODES.MODE_B_RECAP ? null : stitchedSegments,
-    mode: scriptResult.mode,
-  });
-  pipelineStageDurations.stage7ValidationMs = Date.now() - stage7Start;
-
-  checkAbort();
-
-  // 7. Stage 8: Validate Subtitle Timing
-  report('validateSubtitleTiming', 92, 'កំពុងផ្ទៀងផ្ទាត់ Subtitle Timing (ទប់ស្កាត់ 0.01s និងចៀសវាង Overlap)...');
-  const stage8Start = Date.now();
-  const timingRes = await validateSubtitleTiming({
-    segments: validationRes.validatedSegments,
-    sourceCues: mode === GENERATION_MODES.MODE_B_RECAP ? null : stitchedSegments,
-    durationSec,
-  });
-  pipelineStageDurations.stage8TimingMs = Date.now() - stage8Start;
-
-  let finalizedSegments = timingRes.timedSegments;
-
-  // Speaker Registry Sync — single canonical pass (merge series memory + in-run chunk discoveries)
-  const effectiveSeriesMapForSync = {
-    ...(seriesGlossary?.seriesSpeakerMap || {}),
-    ...(runningSeriesSpeakerMap || {}),
-  };
-  const syncResult = syncSegmentsWithSpeakerRegistry(finalizedSegments, {
-    seriesSpeakerMap: effectiveSeriesMapForSync,
-  });
-  finalizedSegments = syncResult.segments || finalizedSegments;
-  const speakerRegistry = syncResult.speakerRegistry || {};
-  const speakers = syncResult.speakers || [];
-  const updatedSeriesSpeakerMap = buildVerifiedSeriesSpeakerMapPatch(
-    finalizedSegments,
-    speakerRegistry,
-    effectiveSeriesMapForSync,
-    { seriesId: effectiveSeriesId }
-  );
-
-  checkAbort();
-
-  // 8. Stage 9: Generate Segment TTS (Optional initial pass)
-  let ttsReport = null;
-  if (generateAudio && finalizedSegments.length > 0) {
-    report('generateSegmentTTS', 96, 'កំពុងបង្កើតសំឡេងខ្មែរ Neural TTS សម្រាប់ឃ្លានីមួយៗ...');
-    const ttsRes = await generateSegmentTTS({
-      segments: finalizedSegments,
-      audioDir: ingestResult.audioDir,
-      defaultVoiceId: 'km-KH-PisethNeural',
-      forceRegen: false,
-      signal,
+    const totalOcrApiCalls = (chunkResults || []).reduce((acc, res) => acc + Number(res?.ocrPerf?.apiCallsCount || 0), 0);
+    return await finalizeOcrOnlySrtPipeline({
+      segments: stitchedSegments,
+      narratorGender,
+      ocrApiCalls: totalOcrApiCalls,
+      speakerIdentificationCalls,
       aiClient,
       modelName: effectiveModelName,
+      verifiedChineseSrtPath,
+      ingestResult,
+      jobId,
+      jobSeriesId,
+      jobEpisodeId,
+      seriesId,
+      episodeId,
+      durationSec,
+      totalTimeMs: Date.now() - pipelineStartTime,
+      genre,
+      totalChunks: chunks.length,
+      pipelinePerformance: {
+        totalWallTimeMs: Date.now() - pipelineStartTime,
+        stage3OcrTotalMs: pipelineStageDurations.ocrMs,
+        stage4AsrTotalMs: pipelineStageDurations.asrMs,
+        stage5ReconcileMs: pipelineStageDurations.reconcileMs,
+      },
+      report,
     });
-    finalizedSegments = ttsRes.segmentsWithAudio;
-    ttsReport = ttsRes.ttsReport || null;
   }
-
-  checkAbort();
-
-  // 9. Stage 10: Preview and Export Preparation
-  report('previewAndExport', 99, 'រៀបចំ Timeline Data និងត្រៀមផ្ទៀងផ្ទាត់រក្សាទុកទិន្នន័យ...');
-  const exportPrep = await previewAndExport({
-    videoPath: ingestResult.videoPath,
-    segments: finalizedSegments,
-    episodeDir: ingestResult.episodeDir,
-    exportOptions: { renderVideo: false },
-  });
-
-  const pipelineTotalWallTimeMs = Date.now() - pipelineStartTime;
-  console.log(`[ChunkOrchestrator] 🚀 Full Pipeline Performance Telemetry:`, {
-    totalWallTimeMs: pipelineTotalWallTimeMs,
-    totalWallTimeSec: (pipelineTotalWallTimeMs / 1000).toFixed(1),
-    stage3OcrTotalMs: pipelineStageDurations.ocrMs,
-    stage4AsrTotalMs: pipelineStageDurations.asrMs,
-    stage5ReconcileTotalMs: pipelineStageDurations.reconcileMs,
-    stage6ScriptMs: pipelineStageDurations.stage6ScriptMs,
-    stage7ValidationMs: pipelineStageDurations.stage7ValidationMs,
-    stage8TimingMs: pipelineStageDurations.stage8TimingMs,
-    chunksCount: chunks.length,
-    totalCues: finalizedSegments.length,
-  });
-
-  const totalSec = (pipelineTotalWallTimeMs / 1000).toFixed(1);
-  const frameSec = ((pipelineStageDurations.ffmpegPrepassMs || 0) / 1000).toFixed(1);
-  const f0Sec = ((pipelineStageDurations.f0Ms || 0) / 1000).toFixed(1);
-  const ocrSec = (pipelineStageDurations.ocrMs / 1000).toFixed(1);
-  const transSec = (pipelineStageDurations.stage6ScriptMs / 1000).toFixed(1);
-  console.log(`[Turbo Pipeline] ✅ Script generated in ${totalSec}s (FFmpeg+Frames: ${frameSec}s, Acoustic F0: ${f0Sec}s, Stage 3 Vision OCR: ${ocrSec}s, Stage 6 Khmer Translation: ${transSec}s)`);
 
   const totalOcrFrames = chunkResults.reduce((sum, r) => sum + (r?.ocrPerf?.candidateFramesCount || 0), 0);
   const totalOcrVerifiedFrames = chunkResults.reduce((sum, r) => sum + (r?.ocrPerf?.verifiedFramesCount ?? ((r?.ocrPerf?.localVerifiedCount || 0) + (r?.ocrPerf?.geminiVerifiedCount || 0))), 0);
@@ -1005,141 +749,46 @@ async function runChunkedDubbingPipeline({
   const ocrPromptTokens = chunkResults.reduce((sum, r) => sum + (r?.ocrPerf?.geminiUsage?.promptTokens || 0), 0);
   const ocrOutputTokens = chunkResults.reduce((sum, r) => sum + (r?.ocrPerf?.geminiUsage?.outputTokens || 0), 0);
   const ocrTotalTokens = chunkResults.reduce((sum, r) => sum + (r?.ocrPerf?.geminiUsage?.totalTokens || 0), 0);
-  const transUsage = scriptResult?.usage || { requests: 0, promptTokens: 0, outputTokens: 0, totalTokens: 0 };
-  const combinedUsage = {
-    ocrRequests,
-    ocrPromptTokens,
-    ocrOutputTokens,
-    ocrTotalTokens,
-    translationRequests: transUsage.requests || 0,
-    translationPromptTokens: transUsage.promptTokens || 0,
-    translationOutputTokens: transUsage.outputTokens || 0,
-    translationTotalTokens: transUsage.totalTokens || 0,
-    speakerIdentificationRequests: speakerIdentificationCalls,
-    totalRequests: ocrRequests + (transUsage.requests || 0) + speakerIdentificationCalls,
-    totalPromptTokens: ocrPromptTokens + (transUsage.promptTokens || 0),
-    totalOutputTokens: ocrOutputTokens + (transUsage.outputTokens || 0),
-    totalTokens: ocrTotalTokens + (transUsage.totalTokens || 0),
-  };
 
-  const sourceCuesForCheck = mode === GENERATION_MODES.MODE_B_RECAP ? null : stitchedSegments;
-  const coverageReport = computePipelineCompletenessReport({
+  return await finalizeStages6To10AndPersist({
+    mode: effectiveChunkMode,
+    reconciledSegments: stitchedSegments,
     durationSec,
-    verifiedSourceCuesCount: stitchedSegments.length,
+    aiClient,
+    modelName: effectiveModelName,
+    translationProvider,
+    customPrompt,
+    narratorGender,
+    seriesGlossary,
+    runningSeriesSpeakerMap,
+    genre,
+    force,
+    forceRegen,
+    generateAudio,
+    ingestResult,
+    jobId,
+    jobSeriesId,
+    jobEpisodeId,
+    seriesId,
+    episodeId,
+    verifiedChineseSrtPath,
+    ocrUsage: { requests: ocrRequests, promptTokens: ocrPromptTokens, outputTokens: ocrOutputTokens, totalTokens: ocrTotalTokens },
     ocrTotalFrames: totalOcrFrames,
     ocrVerifiedFrames: totalOcrVerifiedFrames,
     ocrUnresolvedFrames: totalOcrUnresolvedFrames,
-    finalizedSegments,
-    sourceCues: sourceCuesForCheck,
     ocrEngineMode: resolvedOcrMode,
-    usage: combinedUsage,
+    speakerIdentificationCalls,
+    speakerIdentificationStats,
+    recoveryReportBase: { recoveredSegmentsCount: stitchedSegments.length },
+    pipelineStageDurations,
+    pipelineStartTime,
+    totalChunks: chunks.length,
+    stage6Progress: 78,
+    logContext: 'ChunkOrchestrator',
+    signal,
+    checkAbort,
+    report,
   });
-
-  const ttsHasFailures = Boolean(ttsReport && (ttsReport.failedCount > 0 || ttsReport.isComplete === false));
-  const isPipelineComplete = (mode === GENERATION_MODES.MODE_B_RECAP
-    ? ((coverageReport.ocrUnresolvedFramesCount || 0) === 0 && finalizedSegments.length > 0)
-    : Boolean(coverageReport.oneToOneMappingValid)) && !ttsHasFailures;
-  const pipelineFinalStatus = isPipelineComplete ? 'completed' : 'review_needed';
-
-  const finalOutput = {
-    success: isPipelineComplete,
-    status: pipelineFinalStatus,
-    mode: scriptResult.mode,
-    generationMode: mode,
-    genre: scriptResult.genre || genre,
-    detectedGenre: scriptResult.detectedGenre || scriptResult.genre || genre,
-    summary: scriptResult.summary,
-    totalSegments: finalizedSegments.length,
-    segments: finalizedSegments,
-    script: finalizedSegments,
-    speakers,
-    speakerRegistry,
-    seriesSpeakerMap: updatedSeriesSpeakerMap,
-    ...(speakerIdentificationStats ? { speakerIdentificationStats } : {}),
-    coverage: coverageReport,
-    recoveryReport: {
-      status: pipelineFinalStatus,
-      recoveredSegmentsCount: finalizedSegments.length,
-      totalChunksProcessed: chunks.length,
-    },
-    pipelineMeta: {
-      jobId: ingestResult.jobId,
-      seriesId: ingestResult.seriesId,
-      episodeId: ingestResult.episodeId,
-      modelUsed: effectiveModelName,
-      ocrEngineMode: resolvedOcrMode,
-      usage: combinedUsage,
-      verifiedChineseSrtPath,
-      fileHash: ingestResult.fileHash,
-      durationSec,
-      totalChunks: chunks.length,
-      completedAt: Date.now(),
-      assSubtitlePath: exportPrep.assSubtitlePath,
-      srtSubtitlePath: exportPrep.srtSubtitlePath,
-      pipelinePerformance: {
-        totalWallTimeMs: pipelineTotalWallTimeMs,
-        stage3OcrTotalMs: pipelineStageDurations.ocrMs,
-        stage4AsrTotalMs: pipelineStageDurations.asrMs,
-        stage5ReconcileTotalMs: pipelineStageDurations.reconcileMs,
-        stage6ScriptMs: pipelineStageDurations.stage6ScriptMs,
-        stage7ValidationMs: pipelineStageDurations.stage7ValidationMs,
-        stage8TimingMs: pipelineStageDurations.stage8TimingMs,
-      },
-      ...(scriptResult.translationReport ? { translationReport: scriptResult.translationReport } : {}),
-      ...(validationRes?.validationReport ? { validationReport: validationRes.validationReport } : {}),
-      ...(ttsReport ? { ttsReport } : {}),
-      ...(exportPrep?.reviewWarnings?.length ? { exportReviewWarnings: exportPrep.reviewWarnings } : {}),
-    },
-  };
-
-  // Persist completed scriptData atomically to series.json under per-series mutex + disk verification
-  report('persistScript', 99, 'កំពុងរក្សាទុក & ផ្ទៀងផ្ទាត់ទិន្នន័យ Script ចូល series.json...');
-  const resolvedSeriesId = ingestResult?.seriesId || jobSeriesId || seriesId;
-  const resolvedEpisodeId = ingestResult?.episodeId || jobEpisodeId || episodeId;
-  const { persistEpisodeScriptData } = require('../episodeService');
-  const persistRes = await persistEpisodeScriptData({
-    seriesId: resolvedSeriesId,
-    episodeId: resolvedEpisodeId,
-    expectedSeriesId: jobSeriesId || seriesId || resolvedSeriesId,
-    expectedEpisodeId: jobEpisodeId || episodeId || resolvedEpisodeId,
-    scriptData: {
-      mode: scriptResult.mode || mode,
-      generationMode: mode,
-      genre: scriptResult.genre || genre,
-      detectedGenre: scriptResult.detectedGenre || scriptResult.genre || genre,
-      summary: scriptResult.summary,
-      speakers,
-      speakerRegistry,
-      hasScript: finalizedSegments.length > 0,
-      totalSegments: finalizedSegments.length,
-      segments: finalizedSegments,
-      coverage: coverageReport,
-      recoveryReport: finalOutput.recoveryReport,
-      pipelineMeta: finalOutput.pipelineMeta,
-      updatedAt: Date.now(),
-    },
-    generationMode: mode,
-    status: isPipelineComplete ? 'translated' : 'review_needed',
-    seriesGenre: scriptResult.genre || genre,
-    seriesDetectedGenre: scriptResult.detectedGenre || scriptResult.genre || genre,
-    seriesSpeakerMap: updatedSeriesSpeakerMap,
-    jobId: jobId || ingestResult?.jobId,
-  });
-  console.log(`[ChunkOrchestrator] ✅ Persisted ${persistRes.savedCount} script segments atomically to series.json for ${persistRes.episodeId} (status=${pipelineFinalStatus})`);
-
-  if (jobId) {
-    updateJob(jobId, {
-      status: pipelineFinalStatus,
-      progress: isPipelineComplete ? 100 : 99,
-      currentStage: pipelineFinalStatus,
-      stageMessage: isPipelineComplete
-        ? `Successfully processed ${finalizedSegments.length} segments across ${chunks.length} chunks.`
-        : `Review needed: ${coverageReport.missingTranslationsCount || 0} missing/untranslated cue(s), ${coverageReport.ocrUnresolvedFramesCount || 0} unresolved OCR frame(s).`,
-      finalResult: finalOutput,
-    });
-  }
-
-  return finalOutput;
 }
 
 module.exports = {

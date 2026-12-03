@@ -23,7 +23,15 @@ import {
   runSingleAutoCompact as runSingleAutoCompactExec,
 } from './singleEpisodeRunners';
 
-const DubbingRunnerContext = createContext(null);
+const DubbingRunnerContext =
+  (typeof globalThis !== 'undefined' && globalThis.__DRAGONDUB_RUNNER_CONTEXT__) ||
+  (() => {
+    const ctx = createContext(null);
+    if (typeof globalThis !== 'undefined') {
+      globalThis.__DRAGONDUB_RUNNER_CONTEXT__ = ctx;
+    }
+    return ctx;
+  })();
 
 // Every runner is owned by (seriesId, stepType). Episode-level progress is owned by
 // (seriesId, type, episodeId). A running job registry binds the client loop + backend
@@ -804,6 +812,7 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
     const initialRemainingIds = queue.slice(1).map((e) => e.id);
     const completedEpIds = [];
     const failedEpIds = [];
+    const reviewEpIds = [];
 
     // One abort controller + immutable origin payload per (series, step) running job.
     const controller = new AbortController();
@@ -934,6 +943,27 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
         if (controller.signal.aborted || stepResult?.aborted || stepResult?.status === STEP_STATUS.CANCELLED || stepResult?.status === 'cancelled') {
           break;
         }
+        const canContinueOnReviewNeeded = Boolean(
+          stepResult?.reviewNeeded &&
+          (stepType === 'translate' || stepType === 'repair' || stepType === 'voice')
+        );
+        if (canContinueOnReviewNeeded) {
+          if (!reviewEpIds.includes(currentEp.id)) {
+            reviewEpIds.push(currentEp.id);
+          }
+          const reviewActionLabel = stepType === 'voice' ? 'Re-TTS ឃ្លាដែលខ្វះ' : 'ជួសជុល';
+          console.warn(`[1-by-1 Runner] ⚠️ [EP${currentEp.episodeNumber || currentEp.id}] មានឃ្លាត្រូវការ ${reviewActionLabel} — បន្តទៅភាគបន្ទាប់...`);
+          markEpisodeInactiveForSeries(targetSeriesId, currentEp.id);
+          updateRunnerState({
+            queuedEpIds: queue.slice(idx + 1).map((e) => e.id),
+            completedEpIds: [...completedEpIds],
+            failedEpIds: [...failedEpIds],
+          });
+          await refreshOriginSeries().catch((refErr) => {
+            console.warn('[1-by-1 Runner] Refresh after review_needed notice:', refErr?.message || refErr);
+          });
+          continue;
+        }
         if (stepResult && !stepResult.success && !stepResult.skipped) {
           failedEpIds.push(currentEp.id);
           updateRunnerState({
@@ -954,7 +984,9 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
           failedEpIds: [...failedEpIds],
         });
 
-        await refreshOriginSeries();
+        await refreshOriginSeries().catch((refErr) => {
+          console.warn('[1-by-1 Runner] Refresh after episode completion notice:', refErr?.message || refErr);
+        });
       }
 
       if (controller.signal.aborted || lastStepResult?.aborted || lastStepResult?.status === STEP_STATUS.CANCELLED || lastStepResult?.status === 'cancelled') {
@@ -962,7 +994,12 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
         return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
       }
 
-      console.log(`%c[1-by-1 Runner] 🎉 ជោគជ័យ 100% លើគ្រប់ទាំង ${queue.length} ភាគសម្រាប់ ${stepType.toUpperCase()} (series ${targetSeriesId})!`, 'color: #34d399; font-weight: bold;');
+      const reviewLabel = stepType === 'voice' ? 'Re-TTS ឃ្លាដែលខ្វះ' : 'ចុច "ជួសជុល"';
+      const finalSummaryMsg = reviewEpIds.length > 0
+        ? `រួចរាល់ ${completedEpIds.length}/${queue.length} ភាគ (${reviewEpIds.length} ភាគត្រូវការ ${reviewLabel})`
+        : 'រួចរាល់ 100%!';
+
+      console.log(`%c[1-by-1 Runner] 🎉 បញ្ចប់គ្រប់ ${queue.length} ភាគសម្រាប់ ${stepType.toUpperCase()} (${reviewEpIds.length} review needed, series ${targetSeriesId})!`, 'color: #34d399; font-weight: bold;');
 
       updateRunnerState({
         status: 'idle',
@@ -971,10 +1008,14 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
         totalEps: 0,
         queuedEpIds: [],
         progress: 100,
-        message: 'រួចរាល់ 100%!',
+        message: finalSummaryMsg,
       });
 
-      return createStepResult({ status: STEP_STATUS.COMPLETED, count: queue.length });
+      return createStepResult({
+        status: STEP_STATUS.COMPLETED,
+        count: queue.length,
+        ...(reviewEpIds.length > 0 ? { reviewCount: reviewEpIds.length } : {}),
+      });
     } catch (err) {
       if (controller.signal.aborted) {
         updateRunnerState({ status: 'idle', currentEpId: null, queuedEpIds: [], message: 'បានបញ្ឈប់ដោយអ្នកប្រើប្រាស់' });

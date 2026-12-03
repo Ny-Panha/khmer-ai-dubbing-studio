@@ -1199,16 +1199,25 @@ export function useSeriesManager({
     const preFetchActiveEp = (preFetchSeries?.episodes || []).find((e) => e.id === activeEpisodeIdRef.current);
 
     // Refresh full series list from disk so newly created series are available.
-    await fetchAllSeriesFromServer();
+    const refreshedList = await fetchAllSeriesFromServer();
     if (seq !== switchSeriesSeqRef.current || activeSeriesIdRef.current !== activeSeriesIdState) return;
 
     if (!activeSeriesIdState) return;
     try {
-      const res = await fetch(`/api/series/${encodeURIComponent(activeSeriesIdState)}`);
-      const data = await res.json();
-      if (data?.success && data.series) {
+      // Avoid a redundant second 40MB+ fetch when GET /api/series already returned the active series.
+      let targetServerSeries = Array.isArray(refreshedList)
+        ? refreshedList.find((s) => s && s.id === activeSeriesIdState)
+        : null;
+      if (!targetServerSeries) {
+        const res = await fetch(`/api/series/${encodeURIComponent(activeSeriesIdState)}`);
+        const data = await res.json();
+        if (data?.success && data.series) {
+          targetServerSeries = data.series;
+        }
+      }
+      if (targetServerSeries) {
         if (seq !== switchSeriesSeqRef.current || activeSeriesIdRef.current !== activeSeriesIdState) return;
-        const [healedSeries] = sanitizeAndHealSeriesList([data.series]) || [data.series];
+        const [healedSeries] = sanitizeAndHealSeriesList([targetServerSeries]) || [targetServerSeries];
         const prevActiveEp = preFetchActiveEp || ((latestSeriesListRef.current || []).find((s) => s.id === healedSeries.id)?.episodes || []).find((e) => e.id === activeEpisodeIdRef.current);
         const prevSegLen = Array.isArray(prevActiveEp?.scriptData?.segments) ? prevActiveEp.scriptData.segments.length : 0;
         const prevUpdatedAt = Number(prevActiveEp?.scriptData?.updatedAt || 0);

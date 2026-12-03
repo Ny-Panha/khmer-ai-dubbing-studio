@@ -98,8 +98,11 @@ def check_engine():
 
 
 WATERMARK_TEXT_RE = re.compile(
-    r"(?:bilibili|抖音|快手|小红书|西瓜视频|小饼漫播|偷了.*的视频|^@[A-Za-z0-9_.-]+$|纯虚构故事|本故事纯属虚构|请勿迷信模仿|未成年人慎看|仅供娱乐|如有雷同)",
+    r"(?:bilibili|抖音|快手|小红书|西瓜视频|小饼漫播|偷了.*的视频|^@[A-Za-z0-9_.-]+$|纯虚构故事|本故事纯属虚构|请勿迷信模仿|未成年人慎看|仅供娱乐|如有雷同|精美动画|后续为有声小说|有声小说|后续.*(?:小说|漫剧|动画)|下集更精彩|未完待续|敬请期待|一键三连|点赞.*收藏|关注.*不迷路|感谢观看|记得.*关注|(?:剧场|影视|动漫|短剧|解说)(?:号|社|君|台|TV)$)",
     re.IGNORECASE,
+)
+NON_SUBTITLE_CARD_RE = re.compile(
+    r"^(?:全剧终|大结局|本集完|未完待续|下回分解|下集预告|几个月前|数月前|几年前|数年前|一年前|两年前|三年前|半年前|几天前|数日前|三日前|三天前|三天后|几日后|数日后|片刻后|半晌后|半个时辰后|一炷香后|次日|翌日|多年后|数年后|几月后|半年后|数月后|与此同时|另一边)$"
 )
 CORNER_ID_WATERMARK_RE = re.compile(r"^[\u4e00-\u9fa5A-Za-z_-]{1,8}\d{3,}$")
 # Chinese vehicle license plates (e.g. 闽A·52360, 京A88888, 粤B-D12345, or OCR-dropped province A-52360)
@@ -110,11 +113,11 @@ PURE_LATIN_ALNUM_PROP_RE = re.compile(r"^[A-Za-z0-9·•.\-_/:+#@\s]+$")
 
 
 def is_corner_watermark_item(it: dict) -> bool:
-    """Reject platform watermarks, license plates, pure-numeric/Latin props, and extreme-corner artifacts."""
+    """Reject platform watermarks, end/time cards, license plates, pure-numeric/Latin props, and extreme-corner artifacts."""
     txt = it.get("text", "")
     if not txt:
         return True
-    if WATERMARK_TEXT_RE.search(txt):
+    if WATERMARK_TEXT_RE.search(txt) or NON_SUBTITLE_CARD_RE.match(txt.strip()):
         return True
     # Reject Chinese car license plates anywhere in the frame (e.g. 闽A·52360, A-52360)
     if LICENSE_PLATE_RE.match(txt.strip()):
@@ -170,22 +173,31 @@ def reconstruct_vertical_columns(items: list) -> str:
     return " ".join(s for s in col_strings if s).strip()
 
 
-def filter_dialogue_ocr_results(ocr_res, roi_w: int, roi_h: int):
+def _filter_dialogue_ocr_results_with_meta(ocr_res, roi_w: int, roi_h: int):
     """
-    Filter out corner watermarks, off-center side/corner time-cards (e.g. '几个月前'),
-    vertical nameplates, and upper HUD overlays when centered or off-center dialogue is present.
-    Preserves legitimate off-center dialogue subtitles and stacked 2-line centered subtitles.
+    Internal bottom-ROI subtitle filter returning (kept_items, only_rejected_noise).
+    Drops corner watermarks, time/end cards, vertical fragments, tiny upper-edge props,
+    and isolated edge overhangs while preserving valid center & lower-band dialogue.
     """
     if not ocr_res:
-        return []
+        return [], False
 
     safe_w = max(1.0, float(roi_w or 1))
     safe_h = max(1.0, float(roi_h or 1))
 
     items = []
+    rejected_explicit_noise = False
+    has_blurry_hanzi = False
+
     for box, raw_text, conf in ocr_res:
         cleaned = clean_chinese_text(raw_text)
-        if not cleaned or float(conf) < 0.40:
+        if not cleaned:
+            continue
+        conf_val = float(conf)
+        has_hanzi = bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fa5]", cleaned))
+        if conf_val < 0.40:
+            if has_hanzi:
+                has_blurry_hanzi = True
             continue
         xs = [pt[0] for pt in box] if box else [0.0]
         ys = [pt[1] for pt in box] if box else [0.0]
@@ -197,30 +209,38 @@ def filter_dialogue_ocr_results(ocr_res, roi_w: int, roi_h: int):
         y_center = (y_min + y_max) / 2.0
         box_w_px = max(1.0, max(xs) - min(xs))
         box_h_px = max(1.0, max(ys) - min(ys))
+        box_h = y_max - y_min
         is_vertical = (box_h_px > box_w_px * 1.55) and (len(cleaned) >= 2)
         is_centered = (0.30 <= x_center <= 0.70) or (x_min <= 0.46 and x_max >= 0.54)
         it = {
             "box": box,
             "text": cleaned,
-            "conf": float(conf),
+            "conf": conf_val,
             "x_min": x_min,
             "x_max": x_max,
             "y_min": y_min,
             "y_max": y_max,
             "x_center": x_center,
             "y_center": y_center,
-            "box_h": y_max - y_min,
+            "box_h": box_h,
             "is_vertical": is_vertical,
             "is_centered": is_centered,
         }
         if is_corner_watermark_item(it):
+            rejected_explicit_noise = True
             continue
         # Bottom-only dialogue OCR: reject vertical text fragments protruding into the bottom ROI
         if it["is_vertical"]:
+            rejected_explicit_noise = True
+            continue
+        # Reject tiny upper-sliver UI/prop fragments even when only 1 item appears in the bottom ROI
+        if y_max <= 0.22 and box_h < 0.08 and not re.search(r"[，。！？、…]", cleaned):
+            rejected_explicit_noise = True
             continue
         items.append(it)
 
-    # Drop isolated 1-2 char edge-overhang fragments when no horizontal center-band neighbor shares the row
+    # Drop edge overhangs unless a centered horizontal neighbor shares the row
+    # OR it is a clean multi-character spoken clause sitting squarely inside the lower dialogue band.
     non_fragment_items = []
     for it in items:
         if it.get("is_side_fragment_candidate"):
@@ -231,7 +251,17 @@ def filter_dialogue_ocr_results(ocr_res, roi_w: int, roi_h: int):
                 and abs(other["y_center"] - it["y_center"]) <= max(0.08, it["box_h"] * 0.65)
                 for other in items
             )
-            if not has_same_row_center_neighbor:
+            hanzi_len = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fa5]", it["text"]))
+            in_extreme_x = it["x_min"] >= 0.80 or it["x_max"] <= 0.20
+            is_clean_side_dialogue = (
+                hanzi_len >= 4
+                and not in_extreme_x
+                and 0.28 <= it["y_center"] <= 0.88
+                and it["box_h"] >= 0.11
+                and it["conf"] >= 0.85
+            )
+            if not has_same_row_center_neighbor and not is_clean_side_dialogue:
+                rejected_explicit_noise = True
                 continue
         non_fragment_items.append(it)
     items = non_fragment_items
@@ -281,196 +311,18 @@ def filter_dialogue_ocr_results(ocr_res, roi_w: int, roi_h: int):
 
     # Sort lines top-to-bottom, then left-to-right
     items.sort(key=lambda it: (round(it["y_min"], 2), it["x_min"]))
+    only_rejected_noise = (len(items) == 0) and rejected_explicit_noise and (not has_blurry_hanzi)
+    return items, only_rejected_noise
+
+
+def filter_dialogue_ocr_results(ocr_res, roi_w: int, roi_h: int):
+    """
+    Filter out corner watermarks, off-center side/corner time-cards (e.g. '几个月前'),
+    vertical nameplates, tiny upper HUD overlays, and non-dialogue noise.
+    Preserves legitimate off-center dialogue subtitles and stacked 2-line centered subtitles.
+    """
+    items, _ = _filter_dialogue_ocr_results_with_meta(ocr_res, roi_w, roi_h)
     return items
-
-
-def detect_top_center_subtitle(img, engine, top_empty_cache=None):
-    """
-    Fast pre-checked fallback for top-center subtitles / scene title cards (y=0.08..0.28, x=0.20..0.80)
-    when bottom ROI is empty. Runs RapidOCR only if bright centered stroke density is present (<0.5ms skip)
-    and skips repeating identical static top-banner frames (e.g. persistent disclaimers).
-    """
-    import cv2
-    if img is None or not hasattr(img, "shape"):
-        return None
-    h, w = img.shape[:2]
-    if h < 80 or w < 160:
-        return None
-    ty0, ty1 = int(h * 0.08), int(h * 0.28)
-    tx0, tx1 = int(w * 0.20), int(w * 0.80)
-    top_roi = img[ty0:ty1, tx0:tx1]
-    if top_roi.size == 0:
-        return None
-    gray = cv2.cvtColor(top_roi, cv2.COLOR_BGR2GRAY) if len(top_roi.shape) == 3 else top_roi
-    bright_ratio = float((gray >= 215).mean())
-    if bright_ratio < 0.004 or bright_ratio > 0.22:
-        return None
-    edges = cv2.Canny(gray, 80, 180)
-    edge_ratio = float(edges.mean()) / 255.0
-    if edge_ratio < 0.015:
-        return None
-    # Skip repeated static top-banner frames that already evaluated empty/watermark
-    small_sig = cv2.resize(gray, (48, 12), interpolation=cv2.INTER_AREA)
-    if top_empty_cache is not None and top_empty_cache.get("sig") is not None:
-        if float(abs(small_sig.astype("float32") - top_empty_cache["sig"].astype("float32")).mean()) < 4.0:
-            return None
-    ocr_res, _ = engine(top_roi, use_det=True, use_cls=False, use_rec=True)
-    if not ocr_res:
-        if top_empty_cache is not None:
-            top_empty_cache["sig"] = small_sig
-        return None
-    th, tw = top_roi.shape[:2]
-    items = filter_dialogue_ocr_results(ocr_res, tw, th)
-    # Require centered Chinese Hanzi (>= 2 Han chars) for top-zone capture
-    centered_cn = [
-        it for it in items
-        if it["is_centered"] and len(re.findall(r"[\u4e00-\u9fa5]", it["text"])) >= 2 and it["conf"] >= 0.70
-    ]
-    if not centered_cn:
-        if top_empty_cache is not None:
-            top_empty_cache["sig"] = small_sig
-        return None
-    text = "\n".join(it["text"] for it in centered_cn) if len(centered_cn) > 1 else centered_cn[0]["text"]
-    avg_conf = sum(it["conf"] for it in centered_cn) / len(centered_cn)
-    return {
-        "hasText": True,
-        "textZh": text,
-        "chineseText": text,
-        "confidence": round(avg_conf, 4),
-        "isSharp": avg_conf >= 0.70,
-        "position": "title_card",
-        "orientation": "horizontal",
-        "textRegion": "top_center",
-        "ocrStatus": "verified_text",
-        "bboxes": [it["box"] for it in centered_cn],
-    }
-
-
-def detect_vertical_side_card(img, engine, side_empty_cache=None):
-    """
-    Fast pre-checked full-frame fallback for vertical columns, side nameplates, or multi-line
-    story/lore cards anywhere on screen when bottom dialogue and top-center bands are empty.
-    Uses dynamic bounding-box geometry (zero fixed screen position assumptions) and fast frame
-    signature caching so unchanged or empty scenes skip in <0.5ms.
-    """
-    import cv2
-    if img is None or not hasattr(img, "shape"):
-        return None
-    h, w = img.shape[:2]
-    if h < 120 or w < 240:
-        return None
-    if side_empty_cache is None:
-        side_empty_cache = {}
-
-    sx0, sx1 = int(w * 0.02), int(w * 0.98)
-    sy0, sy1 = int(h * 0.08), int(h * 0.92)
-    frame_roi = img[sy0:sy1, sx0:sx1]
-    if frame_roi.size == 0:
-        return None
-
-    gray = cv2.cvtColor(frame_roi, cv2.COLOR_BGR2GRAY) if len(frame_roi.shape) == 3 else frame_roi
-    bright_ratio = float((gray >= 210).mean())
-    if bright_ratio < 0.002 or bright_ratio > 0.60:
-        return None
-    edges = cv2.Canny(gray, 80, 180)
-    if float(edges.mean()) / 255.0 < 0.012:
-        return None
-
-    small_sig = cv2.resize(gray, (32, 24), interpolation=cv2.INTER_AREA)
-    cached_sig = side_empty_cache.get("full_frame")
-    if cached_sig is not None:
-        if float(abs(small_sig.astype("float32") - cached_sig.astype("float32")).mean()) < 3.0:
-            return None
-
-    ocr_res, _ = engine(frame_roi, use_det=True, use_cls=False, use_rec=True)
-    if not ocr_res:
-        side_empty_cache["full_frame"] = small_sig
-        return None
-
-    sh, sw = frame_roi.shape[:2]
-    raw_items = []
-    for box, raw_text, conf in ocr_res:
-        cleaned = clean_chinese_text(raw_text)
-        if not cleaned or float(conf) < 0.58:
-            continue
-        if WATERMARK_TEXT_RE.search(cleaned):
-            continue
-        xs = [pt[0] for pt in box] if box else [0.0]
-        ys = [pt[1] for pt in box] if box else [0.0]
-        bx_min = min(xs) / max(1.0, float(sw))
-        bx_max = max(xs) / max(1.0, float(sw))
-        by_min = min(ys) / max(1.0, float(sh))
-        by_max = max(ys) / max(1.0, float(sh))
-        x_ctr = (bx_min + bx_max) / 2.0
-        y_ctr = (by_min + by_max) / 2.0
-        box_w = max(0.001, bx_max - bx_min)
-        box_h = max(0.001, by_max - by_min)
-        in_extreme_corner = (bx_max <= 0.24 or bx_min >= 0.76) and (by_max <= 0.15 or by_min >= 0.85)
-        if in_extreme_corner and (re.search(r"[A-Za-z0-9@]", cleaned) or CORNER_ID_WATERMARK_RE.match(cleaned) or by_max <= 0.14):
-            continue
-        raw_items.append({
-            "box": box,
-            "text": cleaned,
-            "conf": float(conf),
-            "x_min": bx_min,
-            "x_max": bx_max,
-            "y_min": by_min,
-            "y_max": by_max,
-            "x_center": x_ctr,
-            "y_center": y_ctr,
-            "box_h": box_h,
-            "box_w": box_w,
-            "is_vertical": box_h > box_w * 1.35,
-            "is_centered": 0.30 <= x_ctr <= 0.70,
-        })
-
-    hanzi_items = [it for it in raw_items if re.search(r"[\u3400-\u4dbf\u4e00-\u9fa5]", it["text"])]
-    if not hanzi_items:
-        side_empty_cache["full_frame"] = small_sig
-        return None
-
-    # Determine orientation dynamically from actual boxes rather than fixed x-coordinates
-    has_vertical_shape = any(it["is_vertical"] for it in hanzi_items)
-    has_stacked_column = False
-    if len(hanzi_items) >= 2 and not has_vertical_shape:
-        # Stacked single/few-char boxes aligned on x with distinct y positions indicate vertical column
-        mean_x = sum(it["x_center"] for it in hanzi_items) / len(hanzi_items)
-        max_w = max(it["box_w"] for it in hanzi_items)
-        aligned = all(abs(it["x_center"] - mean_x) <= max_w * 1.1 for it in hanzi_items)
-        y_span = max(it["y_center"] for it in hanzi_items) - min(it["y_center"] for it in hanzi_items)
-        if aligned and y_span > max_w * 1.1:
-            has_stacked_column = True
-
-    is_vertical_layout = has_vertical_shape or has_stacked_column
-    if is_vertical_layout:
-        reconstructed = reconstruct_vertical_columns(hanzi_items)
-    else:
-        hanzi_items.sort(key=lambda it: (round(it["y_min"], 2), it["x_min"]))
-        reconstructed = "\n".join(it["text"] for it in hanzi_items) if len(hanzi_items) > 1 else hanzi_items[0]["text"]
-
-    hanzi_count = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fa5]", reconstructed))
-    if hanzi_count < 2:
-        return None
-
-    avg_conf = sum(it["conf"] for it in hanzi_items) / len(hanzi_items)
-    avg_x = sum(it["x_center"] for it in hanzi_items) / len(hanzi_items)
-    if is_vertical_layout:
-        region_tag = "left_vertical" if avg_x < 0.36 else ("right_vertical" if avg_x > 0.64 else "center_vertical")
-    else:
-        region_tag = "full_center"
-
-    return {
-        "hasText": True,
-        "textZh": reconstructed,
-        "chineseText": reconstructed,
-        "confidence": round(avg_conf, 4),
-        "isSharp": avg_conf >= 0.68,
-        "position": "title_card",
-        "orientation": "vertical" if is_vertical_layout else "horizontal",
-        "textRegion": region_tag,
-        "ocrStatus": "verified_text",
-        "bboxes": [it["box"] for it in hanzi_items],
-    }
 
 
 def read_ocr_result(roi, ocr_res):
@@ -498,7 +350,7 @@ def read_ocr_result(roi, ocr_res):
         }
 
     roi_h, roi_w = roi.shape[:2] if roi is not None and hasattr(roi, "shape") else (1, 1)
-    filtered_items = filter_dialogue_ocr_results(ocr_res, roi_w, roi_h)
+    filtered_items, only_rejected_noise = _filter_dialogue_ocr_results_with_meta(ocr_res, roi_w, roi_h)
 
     valid_lines = [it["text"] for it in filtered_items]
     confidences = [it["conf"] for it in filtered_items]
@@ -518,11 +370,14 @@ def read_ocr_result(roi, ocr_res):
             "bboxes": bboxes
         }
     else:
+        # When all detections were explicitly rejected as watermarks, plates, numbers, or non-subtitle props
+        # (and no blurry <0.40 Hanzi was present), mark empty confidently so Vision API isn't wasted.
+        empty_conf = 0.76 if only_rejected_noise else 0.50
         return {
             "hasText": False,
             "textZh": "",
             "chineseText": "",
-            "confidence": 0.50,
+            "confidence": empty_conf,
             "isSharp": True,
             "position": "bottom_subtitle",
             "ocrStatus": "empty",
@@ -549,8 +404,6 @@ def process_frames_batch(frames, engine, args, roi_ymin, roi_ymax, roi_xmin, roi
     prev_res = None
     prev_cue_idx = None
     prev_ts = None
-    top_empty_cache = {}
-    side_empty_cache = {}
 
     for idx, item in enumerate(frames):
         file_path = item.get("filePath", "")

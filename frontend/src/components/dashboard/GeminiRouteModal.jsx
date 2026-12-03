@@ -10,6 +10,7 @@ import {
   startRepairBrokenJobApi,
   fetchJobStatusApi,
   importSubtitlesApi,
+  translateOcrEpisodeApi,
   resetEpisodeStateApi,
 } from '../../services/api';
 import { useGeminiQuotaMonitor } from '../../hooks/useGeminiQuotaMonitor';
@@ -44,8 +45,6 @@ import StudioConfirmDialog from '../common/StudioConfirmDialog';
 import BatchScriptSetupPanel from './BatchScriptSetupPanel';
 import BatchEpisodeCard from './BatchEpisodeCard';
 import BatchStageFocusBar, { STAGE_FOCUS_META, checkEpisodeDoneForStage } from './BatchStageFocusBar';
-import ChatGptSrtBridgeModal from '../media/ChatGptSrtBridgeModal';
-import BatchSrtMergeModal from './BatchSrtMergeModal';
 import { DubbingStepCardsBar, useDubbingFeature } from '../../features/dubbing-runner';
 import { useEpisodeSelection } from '../../features/gemini-route/hooks/useEpisodeSelection';
 import {
@@ -176,7 +175,21 @@ export default function GeminiRouteModal({
 
   // Selection & Batch Script Setup configuration state
   const [cardStageView, setCardStageView] = useState('all'); // 'all' | 'translate' | 'tts' | 'demucs'
-  const [pipelineMode, setPipelineMode] = useState('ocr_only');
+  const [pipelineMode, setPipelineMode] = useState(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? window.localStorage?.getItem('dragondub_pipeline_mode') : null;
+      return ['standard', 'fast_ocr', 'ocr_only'].includes(saved) ? saved : 'standard';
+    } catch (_) {
+      return 'standard';
+    }
+  });
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage?.setItem('dragondub_pipeline_mode', pipelineMode);
+      }
+    } catch (_) {}
+  }, [pipelineMode]);
   const [dubbingMode, setDubbingMode] = useState('dialogue');
   const [recapStyle, setRecapStyle] = useState('story_recap');
   const [dramaGenre, setDramaGenre] = useState(
@@ -187,15 +200,34 @@ export default function GeminiRouteModal({
   const genre = dramaGenre;
   const setGenre = setDramaGenre;
   const [narratorGender, setNarratorGender] = useState('male');
-  const [bridgeTargetEpId, setBridgeTargetEpId] = useState(null);
-  const [isBatchSrtMergeOpen, setIsBatchSrtMergeOpen] = useState(false);
-  const handleOpenChatGptBridge = useCallback((targetEp) => {
-    setBridgeTargetEpId(targetEp?.id || null);
-  }, []);
-  const bridgeTargetEp = useMemo(
-    () => (bridgeTargetEpId ? episodes.find((e) => e.id === bridgeTargetEpId) || null : null),
-    [bridgeTargetEpId, episodes]
-  );
+  const [translationProvider, setTranslationProvider] = useState(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? window.localStorage?.getItem('dragondub_translation_provider') : null;
+      return ['auto', 'openai', 'gemini'].includes(saved) ? saved : 'auto';
+    } catch (_) {
+      return 'auto';
+    }
+  });
+  const [translatingOcrEpId, setTranslatingOcrEpId] = useState(null);
+  const [healthAiStatus, setHealthAiStatus] = useState(null);
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage?.setItem('dragondub_translation_provider', translationProvider);
+      }
+    } catch (_) {}
+  }, [translationProvider]);
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((data) => {
+        if (!cancelled && data && typeof data === 'object') setHealthAiStatus(data);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [isOpen]);
   const [separationPreset, setSeparationPreset] = useState(() => {
     try {
       const saved = typeof window !== 'undefined' ? window.localStorage?.getItem('dragondub_separation_preset') : null;
@@ -475,6 +507,14 @@ export default function GeminiRouteModal({
 
       const data = await res.json().catch(() => ({}));
 
+      if (res.status === 404 || res.status === 409) {
+        setIsStartingBatch(false);
+        setBatchInfo(null);
+        setBatchSuccess((prev) => (isTranslateQueueEnqueueBanner(prev) ? null : prev));
+        await refreshSeriesIfOriginActive(targetSeriesId);
+        return { success: true, alreadyStopped: true, cancelledCount: 0, ...data };
+      }
+
       if (!res.ok || data.success === false) {
         const errMsg = data.error || `បរាជ័យក្នុងការបញ្ឈប់ (HTTP ${res.status})`;
         setBatchError(`⚠️ ${errMsg}`);
@@ -485,7 +525,7 @@ export default function GeminiRouteModal({
       setIsStartingBatch(false);
       setBatchInfo(null);
       setBatchSuccess((prev) => (isTranslateQueueEnqueueBanner(prev) ? null : prev));
-      setBatchError('🛑 បានបញ្ឈប់ (Kill) ដំណើរការ Translate ដោយជោគជ័យ!');
+      setBatchError(data.alreadyStopped ? null : '🛑 បានបញ្ឈប់ (Kill) ដំណើរការ Translate ដោយជោគជ័យ!');
       await refreshSeriesIfOriginActive(targetSeriesId);
       return { success: true, ...data };
     } catch (err) {
@@ -983,6 +1023,7 @@ export default function GeminiRouteModal({
         confirmed: true,
         genre: dramaGenre,
         narratorGender,
+        translationProvider,
         seriesGlossary: activeSeries?.glossary,
         apiKey: apiKey || undefined,
       });
@@ -991,14 +1032,15 @@ export default function GeminiRouteModal({
     }
   };
 
-  // Import .srt / .json subtitle file for the first selected episode (or active episode)
-  const handleImportBatchSubtitleFile = async (file, importMode = 'auto') => {
+  // Import .srt / .json subtitle file for a specific episode card (or first selected / active episode)
+  const handleImportBatchSubtitleFile = async (file, importMode = 'auto', targetEpisodeOverride = null) => {
     if (!file) return;
     setImportErrors([]);
     setImportSuccess(null);
+    setBatchError(null);
     setIsImportingSubtitles(true);
 
-    const targetEp = episodes.find((ep) => selectedEpIds.has(ep.id)) || activeEpisode || episodes[0];
+    const targetEp = targetEpisodeOverride || episodes.find((ep) => selectedEpIds.has(ep.id)) || activeEpisode || episodes[0];
     const targetEpId = targetEp?.id || episodeId || 'ep_1';
     const targetEpLabel = targetEp ? `EP${targetEp.episodeNumber || targetEp.id}` : targetEpId;
 
@@ -1020,6 +1062,7 @@ export default function GeminiRouteModal({
             confirmed: true,
             importMode,
             skipTranslation: importMode === 'import_only',
+            translationProvider,
           });
 
           if (res.success && res.segments) {
@@ -1027,24 +1070,28 @@ export default function GeminiRouteModal({
               ? `Import Subtitle ខ្មែរជោគជ័យ ${res.count || res.segments.length} ឃ្លា (⚡ 0 Gemini API · រួចរាល់សម្រាប់ Edge TTS) ចូល ${targetEpLabel}!`
               : `Import ជោគជ័យ ${res.count || res.segments.length} ឃ្លា ចូល ${targetEpLabel}!`;
             setImportSuccess(successMsg);
-            setPipelineMode('fast_ocr');
+            setBatchSuccess(successMsg);
             if (typeof onRefreshSeries === 'function') {
               try { await onRefreshSeries(); } catch (_) {}
             }
           }
           if (res.validationErrors?.length > 0) {
             setImportErrors(res.validationErrors);
+            setBatchError(res.validationErrors[0]);
           }
         } catch (err) {
           const errList = err.data?.validationErrors || [err.message || 'Import Subtitle failed'];
           setImportErrors(errList);
+          setBatchError(errList[0]);
         } finally {
           setIsImportingSubtitles(false);
         }
       };
       reader.readAsText(file, 'utf-8');
     } catch (err) {
-      setImportErrors([err.message || 'Failed to read file']);
+      const msg = err.message || 'Failed to read file';
+      setImportErrors([msg]);
+      setBatchError(msg);
       setIsImportingSubtitles(false);
     }
   };
@@ -1349,6 +1396,7 @@ export default function GeminiRouteModal({
           confirmed: force === true,
           genre: dramaGenre,
           narratorGender,
+          translationProvider,
           seriesGlossary: activeSeries?.glossary,
           apiKey: apiKey || undefined,
         });
@@ -1452,7 +1500,7 @@ export default function GeminiRouteModal({
         setBatchInfo(`ភាគដែលរើសមាន Script រួច ប៉ុន្តែមាន ${brokenTarget.length} ភាគមានអក្សរខូច — កំពុងចាប់ផ្ដើមជួសជុល...`);
         handleRepairBrokenSegments(brokenTarget);
       } else if (ocrReadyCount > 0) {
-        setBatchInfo(`ភាគដែលរើសទាំងអស់មាន SRT ចិន / Script រួចរាល់ហើយ (${ocrReadyCount} ភាគរង់ចាំបកប្រែតាម ChatGPT) — បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ"`);
+        setBatchInfo(`ភាគដែលរើសទាំងអស់មាន SRT ចិន / Script រួចរាល់ហើយ (${ocrReadyCount} ភាគរង់ចាំ Import Khmer .SRT) — បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ"`);
       } else {
         setBatchInfo('ភាគដែលរើសទាំងអស់មាន Script រួចរាល់ 100% ហើយ — បើចង់ធ្វើឡើងវិញ សូមប្រើ Re-Translate');
       }
@@ -1463,6 +1511,33 @@ export default function GeminiRouteModal({
       force: false,
       skippedScriptedCount: scriptedEpisodes.length,
     });
+  };
+
+  const handleTranslateOcrEpisode = async (targetEp) => {
+    if (!targetEp?.id || translatingOcrEpId) return;
+    setBatchError(null);
+    setBatchSuccess(null);
+    setTranslatingOcrEpId(targetEp.id);
+    try {
+      const targetSeriesId = activeSeries?.id || seriesId || 'drama_project';
+      const res = await translateOcrEpisodeApi({
+        seriesId: targetSeriesId,
+        episodeId: targetEp.id,
+        translationProvider,
+        apiKey: apiKey || undefined,
+        narratorGender,
+        genre: dramaGenre,
+        customPrompt: customDirection,
+      });
+      setBatchSuccess(res?.message || `✅ បកប្រែ EP${targetEp.episodeNumber || targetEp.id} ជោគជ័យ!`);
+      if (typeof onRefreshSeries === 'function') {
+        try { await onRefreshSeries(); } catch (_) {}
+      }
+    } catch (err) {
+      setBatchError(`❌ ${err.message || 'បកប្រែស្វ័យប្រវត្តិបរាជ័យ'}`);
+    } finally {
+      setTranslatingOcrEpId(null);
+    }
   };
 
   // One-click sweep of ONLY text-broken + voice-broken segments (never re-runs whole episodes)
@@ -1535,6 +1610,7 @@ export default function GeminiRouteModal({
         seriesId: currentSeriesId || 'drama_project',
         episodeIds: targetEps.map((ep) => ep.id),
         apiKey: apiKey || undefined,
+        translationProvider,
       });
 
       const enqueuedJobs = Array.isArray(res?.jobs) ? res.jobs : [];
@@ -1592,7 +1668,7 @@ export default function GeminiRouteModal({
       return;
     }
 
-    const modeLabel = `${pipelineMode === 'ocr_only' ? '📄 Subtitle ចិន (.SRT)' : (pipelineMode === 'fast_ocr' ? '⚡ Fast OCR' : '🎯 Standard')} • ${dubbingMode === 'recap' ? 'Mode B: សម្រាយរឿង' : 'Mode A: សន្ទនាតួអង្គ'}`;
+    const modeLabel = `${pipelineMode === 'ocr_only' ? '📄 Subtitle ចិន (.SRT Only · Skip Translate)' : (pipelineMode === 'fast_ocr' ? '⚡ Fast OCR' : '🎯 10-Step Full (OCR+ASR+ប្រែខ្មែរ)')} • ${dubbingMode === 'recap' ? 'Mode B: សម្រាយរឿង' : 'Mode A: សន្ទនាតួអង្គ'}`;
     const confirmed = await openStudioDialog({
       variant: 'warning',
       badge: 'FORCE RE-RUN',
@@ -1821,6 +1897,15 @@ export default function GeminiRouteModal({
           });
 
         // Call TTS API for this episode
+        const epTransSrc = String(serverEp?.translationSource || serverEp?.scriptData?.translationSource || ep?.translationSource || ep?.scriptData?.translationSource || '').trim().toLowerCase();
+        const isZeroGeminiTts =
+          epTransSrc === 'chatgpt_srt_bridge' ||
+          epTransSrc === 'imported_khmer_subtitles' ||
+          epTransSrc === 'khmer_direct' ||
+          (Array.isArray(segs) && segs.length > 0 && segs.every((s) => {
+            const src = String(s?.translationSource || s?.source || '').trim().toLowerCase();
+            return src === 'chatgpt_srt_bridge' || src === 'imported_khmer_subtitles' || src === 'khmer_direct';
+          }));
         try {
           const res = await fetch('/api/generate-audio', {
             method: 'POST',
@@ -1832,6 +1917,7 @@ export default function GeminiRouteModal({
               speed: 'normal',
               speakerMap,
               forceRegen: Boolean(force),
+              ...(isZeroGeminiTts ? { disableAiAutoShorten: true, isZeroGemini: true } : {}),
             }),
           });
           const data = await res.json().catch(() => ({}));
@@ -2726,6 +2812,9 @@ export default function GeminiRouteModal({
             customDirection={customDirection}
             pipelineMode={pipelineMode}
             setPipelineMode={setPipelineMode}
+            translationProvider={translationProvider}
+            setTranslationProvider={setTranslationProvider}
+            healthAiStatus={healthAiStatus}
             dubbingMode={dubbingMode}
             setDubbingMode={setDubbingMode}
             narratorGender={narratorGender}
@@ -2753,7 +2842,7 @@ export default function GeminiRouteModal({
           <DubbingStepCardsBar
             episodes={episodes}
             selectedEpIds={selectedEpIds}
-            setupOptions={{ pipelineMode, dubbingMode, genre, narratorGender, customDirection, separationPreset }}
+            setupOptions={{ pipelineMode, dubbingMode, genre, narratorGender, customDirection, separationPreset, translationProvider }}
             separationPreset={separationPreset}
             onSeparationPresetChange={setSeparationPreset}
             activeStageView={cardStageView}
@@ -3065,7 +3154,7 @@ export default function GeminiRouteModal({
           <BatchStageFocusBar
             episodes={episodes}
             selectedEpIds={selectedEpIds}
-            setupOptions={{ pipelineMode, dubbingMode, genre, narratorGender, customDirection, separationPreset }}
+            setupOptions={{ pipelineMode, dubbingMode, genre, narratorGender, customDirection, separationPreset, translationProvider }}
             separationPreset={separationPreset}
             onSeparationPresetChange={setSeparationPreset}
             cardStageView={cardStageView}
@@ -3079,7 +3168,6 @@ export default function GeminiRouteModal({
             onSelectStageTodoEpisodes={handleSelectStageTodoEpisodes}
             onSelectStageView={handleToggleSidebarStageView}
             onExitStageFocus={handleExitStageFocus}
-            onOpenBatchSrtMerge={() => setIsBatchSrtMergeOpen(true)}
             openStudioDialog={openStudioDialog}
           />
 
@@ -3327,7 +3415,10 @@ export default function GeminiRouteModal({
                   handleBatchGenerateTTS={handleBatchGenerateTTS}
                   handleBatchDemucsSeparation={handleBatchDemucsSeparation}
                   openStudioDialog={openStudioDialog}
-                  onOpenChatGptBridge={handleOpenChatGptBridge}
+                  onImportEpisodeSrt={(file, targetEp) => handleImportBatchSubtitleFile(file, 'auto', targetEp)}
+                  onTranslateOcrEpisode={handleTranslateOcrEpisode}
+                  translatingOcrEpId={translatingOcrEpId}
+                  isImportingSubtitles={isImportingSubtitles}
                   onSwitchEpisode={onSwitchEpisode}
                   onTabChange={onTabChange}
                   onRefreshSeries={onRefreshSeries}
@@ -3377,40 +3468,6 @@ export default function GeminiRouteModal({
         isOpen={Boolean(confirmDialog)}
         onConfirm={() => closeStudioDialog(true)}
         onCancel={() => closeStudioDialog(false)}
-      />
-
-      <ChatGptSrtBridgeModal
-        isOpen={Boolean(bridgeTargetEp)}
-        onClose={() => setBridgeTargetEpId(null)}
-        seriesId={activeSeries?.id || seriesId || 'drama_project'}
-        episodeId={bridgeTargetEp?.id || null}
-        activeSeries={activeSeries}
-        activeEpisode={bridgeTargetEp}
-        scriptData={bridgeTargetEp?.scriptData || null}
-        selectedGenre={dramaGenre}
-        narratorGender={narratorGender}
-        initialCustomDirection={customDirection}
-        onSaved={async () => {
-          if (typeof onRefreshSeries === 'function') {
-            try { await onRefreshSeries(); } catch (_) {}
-          }
-        }}
-      />
-
-      <BatchSrtMergeModal
-        isOpen={isBatchSrtMergeOpen}
-        onClose={() => setIsBatchSrtMergeOpen(false)}
-        seriesId={activeSeries?.id || seriesId || 'drama_project'}
-        activeSeries={activeSeries}
-        episodes={episodes}
-        selectedEpIds={selectedEpIds}
-        onRefreshSeries={onRefreshSeries}
-        onBatchSaved={({ savedCount }) => {
-          if (savedCount > 0) {
-            setBatchError(null);
-            setBatchSuccess(`✅ Merge All .SRT: រក្សាទុកអត្ថបទខ្មែរជោគជ័យចូល ${savedCount} ភាគ (0 Gemini API)!`);
-          }
-        }}
       />
     </div>
   );

@@ -27,6 +27,10 @@ const DEFAULT_RUNNER_STATES = {
 export function useDubbingFeature(episodes = [], activeSeries = null) {
   const context = useDubbingRunnerContext();
   const safeContext = context || {};
+  const warnMissingProvider = (fnName) => () => {
+    console.error(`[useDubbingFeature] ${fnName} called without active DubbingRunnerProvider (try Refresh F5).`);
+    return Promise.resolve({ success: false, failed: true, error: 'Runner context unavailable — please refresh (F5)' });
+  };
 
   const isEpisodeDone = useCallback((ep) => {
     if (!ep) return false;
@@ -72,14 +76,14 @@ export function useDubbingFeature(episodes = [], activeSeries = null) {
   const {
     runnerStates = DEFAULT_RUNNER_STATES,
     activeEpisodeIds = new Set(),
-    runSingleTranslate = async () => ({ success: false, skipped: true }),
-    runSingleAutoCompact = async () => ({ success: false, skipped: true }),
-    runSingleTextRepair = async () => ({ success: false, skipped: true }),
-    runSingleVoice = async () => ({ success: false, skipped: true }),
-    runSingleCleanBgm = async () => ({ success: false, skipped: true }),
-    runSingleAutoFitSpeed = async () => ({ success: false, skipped: true }),
-    runSingleEpisodeAll3 = async () => ({ success: false, skipped: true }),
-    runSequentialStep = async () => ({ success: false, count: 0 }),
+    runSingleTranslate = warnMissingProvider('runSingleTranslate'),
+    runSingleAutoCompact = warnMissingProvider('runSingleAutoCompact'),
+    runSingleTextRepair = warnMissingProvider('runSingleTextRepair'),
+    runSingleVoice = warnMissingProvider('runSingleVoice'),
+    runSingleCleanBgm = warnMissingProvider('runSingleCleanBgm'),
+    runSingleAutoFitSpeed = warnMissingProvider('runSingleAutoFitSpeed'),
+    runSingleEpisodeAll3 = warnMissingProvider('runSingleEpisodeAll3'),
+    runSequentialStep = warnMissingProvider('runSequentialStep'),
     stopStep = async () => {},
     ...restContext
   } = safeContext;

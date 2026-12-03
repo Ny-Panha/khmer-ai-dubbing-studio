@@ -295,11 +295,13 @@ export function useVideoPlayback({
     const srcNow = currentMediaTime;
 
     // Stale rVFC frame guard: while a forward or user seek is in flight, ignore queued pre-seek frames
-    // until mediaTime lands near pendingSeekTargetRef (or seek clears after bounded timeout).
+    // until mediaTime lands near/past pendingSeekTargetRef (rate-aware for 3x/4x speed).
+    const activeRate = Math.max(1, Number(v.playbackRate) || 1);
     const pendingTarget = pendingSeekTargetRef.current;
     if (pendingTarget !== null && Number.isFinite(pendingTarget)) {
       const elapsedMs = performance.now() - pendingSeekStartedMsRef.current;
-      if (Math.abs(srcNow - pendingTarget) <= 0.25 || (!v.seeking && elapsedMs >= 250) || elapsedMs >= 1000) {
+      const settleTol = Math.max(0.25, 0.25 * activeRate);
+      if (Math.abs(srcNow - pendingTarget) <= settleTol || (srcNow >= pendingTarget && srcNow <= pendingTarget + settleTol * 2) || (!v.seeking && elapsedMs >= 250) || elapsedMs >= 1000) {
         pendingSeekTargetRef.current = null;
       } else {
         return;
@@ -408,7 +410,8 @@ export function useVideoPlayback({
           // 2. Only seek forward if next clip (including Gap) has a genuine forward jump (>0.15s in source media).
           // 3. Contiguous clips (difference <= 0.15s) flow naturally through HTML5 video decoder with zero seek/stutter.
           // 4. Coalesce chained non-contiguous micro-slivers and enforce a seek cooldown to prevent seek storms.
-          if (nextSrcStart > srcNow + 0.15 && !v.seeking) {
+          const jumpTol = Math.max(0.15, 0.15 * activeRate);
+          if (nextSrcStart > srcNow + jumpTol && !v.seeking) {
             const seekNowMs = performance.now();
             if (seekNowMs - lastTransitionSeekMsRef.current >= 120) {
               lastTransitionSeekMsRef.current = seekNowMs;
@@ -418,8 +421,16 @@ export function useVideoPlayback({
               pendingSeekStartedMsRef.current = seekNowMs;
               v.currentTime = nextSrcStart;
             }
-          } else if (nextSrcStart >= srcNow - 0.15) {
-            activeClipIdxRef.current = nextClipIdx;
+          } else if (nextSrcStart <= srcNow + jumpTol) {
+            // At 3x/4x speed, srcNow can overshoot a short clip by >0.15s; always advance clip index forward
+            let advancedIdx = nextClipIdx;
+            for (let j = nextClipIdx; j < videoClips.length; j++) {
+              const cand = videoClips[j];
+              const candEnd = Number.isFinite(cand?.sourceEnd) ? cand.sourceEnd : (cand?.end || realDur);
+              advancedIdx = j;
+              if (srcNow < candEnd) break;
+            }
+            activeClipIdxRef.current = advancedIdx;
           }
         } else {
           // Last clip reached -> STOP at the end, never loop back (and trigger Auto-Next EP if enabled)
@@ -518,6 +529,7 @@ export function useVideoPlayback({
     let stuckSinceMs = performance.now();
 
     const onClearSeek = () => {
+      if (v.seeking) return;
       isSeekInFlightRef.current = false;
       pendingSeekTargetRef.current = null;
       pausedSeekingSinceMsRef.current = 0;
@@ -605,18 +617,39 @@ export function useVideoPlayback({
       setIsPlaying(false);
     };
 
+    let drainSeekRafId = null;
     const drainNextSeek = () => {
-      isSeekInFlightRef.current = false;
       pausedRecoveryCountRef.current = 0;
-      if (nextSeekTargetRef.current !== null) {
+      if (nextSeekTargetRef.current === null) {
+        isSeekInFlightRef.current = false;
+        return;
+      }
+
+      // Yield 1 animation frame after 'seeked' while paused so Chromium paints the freshly
+      // decoded scrub frame to screen before starting the next queued seek decode.
+      const dispatchQueuedSeek = () => {
+        drainSeekRafId = null;
         const next = nextSeekTargetRef.current;
         nextSeekTargetRef.current = null;
-        if (Math.abs((v.currentTime || 0) - next) > 0.03) {
+        if (next !== null && Math.abs((v.currentTime || 0) - next) > 0.03) {
           isSeekInFlightRef.current = true;
           pendingSeekTargetRef.current = next;
           pendingSeekStartedMsRef.current = performance.now();
-          try { v.currentTime = next; } catch (_) {}
+          try { v.currentTime = next; } catch (_) { isSeekInFlightRef.current = false; }
+        } else {
+          isSeekInFlightRef.current = false;
         }
+      };
+
+      if (v.paused && typeof requestAnimationFrame === 'function') {
+        // Keep isSeekInFlightRef locked through the 1-frame paint yield so mousemove coalesces into nextSeekTargetRef
+        isSeekInFlightRef.current = true;
+        if (drainSeekRafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(drainSeekRafId);
+        }
+        drainSeekRafId = requestAnimationFrame(dispatchQueuedSeek);
+      } else {
+        dispatchQueuedSeek();
       }
     };
 
@@ -625,6 +658,10 @@ export function useVideoPlayback({
     v.addEventListener('seeked', drainNextSeek);
 
     return () => {
+      if (drainSeekRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(drainSeekRafId);
+        drainSeekRafId = null;
+      }
       v.removeEventListener('play', onNativePlay);
       v.removeEventListener('pause', onNativePause);
       v.removeEventListener('seeked', drainNextSeek);

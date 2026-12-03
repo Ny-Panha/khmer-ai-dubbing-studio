@@ -1052,3 +1052,114 @@ test('runRepairBrokenSegmentsJob (aiClient path): resolves wrapped/string/re-ind
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('runRepairBrokenSegmentsJob: forwards FOREIGN_LATIN_LEAK rejectionReason to retry and repairs cleanly', async () => {
+  const { tmpRoot, projectsDir } = makeTempProjectsDir();
+  const seriesId = 'series_foreign_latin_retry';
+  const episodeId = 'ep_27';
+  const seriesDir = path.join(projectsDir, seriesId);
+  const epAudioDir = path.join(seriesDir, 'episodes', episodeId, 'audio');
+  fs.mkdirSync(epAudioDir, { recursive: true });
+
+  const healthyAudio = path.join(epAudioDir, 'seg_1.mp3');
+  fs.writeFileSync(healthyAudio, Buffer.from('HEALTHY_AUDIO'));
+
+  const seriesPayload = {
+    id: seriesId,
+    title: seriesId,
+    episodes: [
+      {
+        id: episodeId,
+        episodeNumber: 27,
+        audioGenerated: false,
+        audioOutdated: true,
+        scriptData: {
+          segments: [
+            {
+              id: 1,
+              startSec: 0,
+              endSec: 2.0,
+              originalChineseText: '你好',
+              khmerText: 'សួស្ដី!',
+              audioPath: healthyAudio,
+              audioFile: 'seg_1.mp3',
+              audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/seg_1.mp3`,
+              ttsStatus: 'ready',
+            },
+            {
+              id: 83,
+              startSec: 115.2,
+              endSec: 116.4,
+              originalChineseText: '可能有黑客进化者在监听',
+              khmerText: 'ប្រហែលមានអ្នកវិវត្តន៍ Hacker លួចស្ដាប់',
+              ttsStatus: 'pending',
+              audioOutdated: true,
+            },
+          ],
+        },
+      },
+    ],
+  };
+  fs.writeFileSync(path.join(seriesDir, 'series.json'), JSON.stringify(seriesPayload, null, 2));
+
+  let retryCapturedReasons = [];
+  let pass = 0;
+  const queue = new ProductionJobQueue({ maxConcurrency: 1, baseUploadsDir: tmpRoot });
+  queue.workerHandler = async (job, signal) =>
+    runRepairBrokenSegmentsJob(job, {
+      projectsDir,
+      baseUploadsDir: tmpRoot,
+      queue,
+      signal,
+      enableInJobRetry: true,
+      translateBatchFn: async (lines) => {
+        pass++;
+        if (pass === 1) {
+          return [{ id: 83, khmerText: 'ប្រហែលមានអ្នកវិវត្តន៍ Hacker លួចស្ដាប់' }];
+        }
+        retryCapturedReasons.push(lines[0]?.rejectionReason || '');
+        return [{ id: 83, khmerText: 'ប្រហែលមានអ្នកវិវត្តន៍ហេកឃើកំពុងលួចស្ដាប់' }];
+      },
+      generateBatchTtsFn: async (subset, audioDir) =>
+        subset.map((seg) => {
+          const outFile = path.join(audioDir, `ep27_${seg.id}.mp3`);
+          fs.writeFileSync(outFile, Buffer.from(`AUDIO_${seg.id}`));
+          return {
+            ...seg,
+            audioPath: outFile,
+            audioFile: path.basename(outFile),
+            audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/${path.basename(outFile)}`,
+            ttsStatus: 'ready',
+            audioGenerated: true,
+          };
+        }),
+      syncNarrationFn: async (_segs, fullAudioPath) => {
+        fs.writeFileSync(fullAudioPath, Buffer.from('MASTER_EP27'));
+      },
+    });
+
+  try {
+    const { jobData } = queue.enqueueJob({
+      seriesId,
+      episodeId,
+      mode: 'repair_broken',
+      totalSegments: 2,
+      config: { isRepairBroken: true },
+      baseUploadsDir: tmpRoot,
+    });
+    await new Promise((r) => setTimeout(r, 200));
+
+    const done = queue.getJob(jobData.jobId);
+    assert.equal(done.status, JOB_STATUS.COMPLETED);
+    assert.equal(done.finalResult.textFixed, 1);
+    assert.equal(done.finalResult.voiceFixed, 1);
+    assert.equal(done.finalResult.remainingCount, 0);
+    assert.match(retryCapturedReasons[0] || '', /FOREIGN_LATIN_LEAK/);
+
+    const diskAfter = JSON.parse(fs.readFileSync(path.join(seriesDir, 'series.json'), 'utf8'));
+    assert.equal(diskAfter.episodes[0].scriptData.segments[1].khmerText, 'ប្រហែលមានអ្នកវិវត្តន៍ហេកឃើកំពុងលួចស្ដាប់');
+    assert.equal(diskAfter.episodes[0].audioGenerated, true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

@@ -1,7 +1,7 @@
 import React from 'react';
 import {
   CheckCircle2, Check, Clock, ArrowRight, Loader2, RefreshCw, RotateCcw,
-  AlertTriangle, Zap, Circle, Wrench, Volume2, Sparkles, Download, FileText,
+  AlertTriangle, Zap, Circle, Wrench, Volume2, Sparkles, Download, Upload, FileText,
 } from 'lucide-react';
 import { segmentsToBridgeCues, cuesToSrtString } from '../../utils/chatgptSrtBridge';
 import { formatTimecode } from '../../utils/timestampUtils';
@@ -49,7 +49,7 @@ function BatchEpisodeCard({
   poolTotalKeys,
   keyThemeCount,
   cardStageView,
-  pipelineMode = 'fast_ocr',
+  pipelineMode = 'standard',
   separationPreset = null,
   runnerStates,
   runnerLiveStats,
@@ -82,7 +82,10 @@ function BatchEpisodeCard({
   handleBatchGenerateTTS,
   handleBatchDemucsSeparation,
   openStudioDialog,
-  onOpenChatGptBridge = null,
+  onImportEpisodeSrt = null,
+  onTranslateOcrEpisode = null,
+  translatingOcrEpId = null,
+  isImportingSubtitles = false,
   onSwitchEpisode,
   onTabChange,
   onRefreshSeries,
@@ -188,6 +191,12 @@ function BatchEpisodeCard({
     .replace(/^ភាគទី\s*(\d+)\s*:\s*(?=ភាគទី\s*\1\b)/i, '');
   const isOcrOnlyPending = isEpisodeOcrOnlyPending(ep);
   const isOcrOnlyModeSelected = pipelineMode === 'ocr_only';
+  const isGptApiTranslated = Boolean(
+    !isOcrOnlyPending &&
+    hasScript &&
+    epBrokenScan.textBrokenCount === 0 &&
+    (ep.scriptData?.translationSource === 'openai_gpt' || ep.scriptData?.source === 'openai_gpt' || ep.scriptData?.translationProvider === 'openai')
+  );
   const isChatGptTranslated = Boolean(
     !isOcrOnlyPending &&
     hasScript &&
@@ -201,6 +210,8 @@ function BatchEpisodeCard({
     ep.scriptData?.source?.startsWith('imported_')
   );
   const isFastOcr = !isOcrOnlyPending && (ep.scriptData?.generationMode === 'fast_ocr' || ep.scriptData?.source?.startsWith('imported_'));
+
+  const importInputRef = React.useRef(null);
 
   const handleDownloadEpisodeSrt = (e) => {
     e.stopPropagation();
@@ -351,7 +362,7 @@ function BatchEpisodeCard({
               <span>
                 {isFocusedStageDone
                   ? (cardStageView === 'translate'
-                    ? (isChatGptTranslated ? 'ChatGPT' : (isImportedKhmer ? 'Import SRT' : 'Gemini'))
+                    ? (isGptApiTranslated ? 'GPT' : ((isChatGptTranslated || isImportedKhmer) ? 'Import SRT' : 'Gemini'))
                     : 'ធ្វើរួច')
                   : (cardStageView === 'translate' && isOcrOnlyPending ? 'SRT ចិន' : 'មិនទាន់')}
               </span>
@@ -426,7 +437,7 @@ function BatchEpisodeCard({
                 color: '#6EE7B7',
                 whiteSpace: 'nowrap',
               }}
-              title="បានចាប់ Chinese .SRT រួចរាល់ — ចុច ChatGPT ដើម្បីប្រែជាខ្មែរ (0 API)"
+              title="បានចាប់ Chinese .SRT រួចរាល់ — Download .SRT ឬ Import Khmer .SRT"
             >
               SRT ចិន ({segmentCount})
             </span>
@@ -607,14 +618,20 @@ function BatchEpisodeCard({
                     <div style={{ fontSize: '11px', color: isOcrOnlyPending ? '#6EE7B7' : (epBrokenScan.textBrokenCount > 0 ? '#FCA5A5' : (isChatGptTranslated ? '#22D3EE' : 'var(--text-dim)')), whiteSpace: 'nowrap' }}>
                       {hasScript
                         ? (isOcrOnlyPending
-                          ? `SRT ចិន (${segmentCount} ឃ្លា) • រង់ចាំ ChatGPT`
+                          ? `SRT ចិន (${segmentCount} ឃ្លា) • រង់ចាំប្រែ`
                           : (epBrokenScan.textBrokenCount > 0
                             ? `ខូច ${epBrokenScan.textBrokenCount} ឃ្លា`
-                            : (isChatGptTranslated
-                              ? 'ChatGPT បកប្រែរួច 100%'
-                              : (isImportedKhmer ? 'Import SRT រួច 100%' : 'Gemini បកប្រែរួច 100%'))))
+                            : (isGptApiTranslated
+                              ? 'OpenAI GPT បកប្រែរួច 100%'
+                              : ((isChatGptTranslated || isImportedKhmer)
+                                ? 'Import SRT រួច 100%'
+                                : 'Gemini បកប្រែរួច 100%'))))
                         : (hasVideo
-                          ? (isOcrOnlyModeSelected ? 'មិនទាន់មាន .SRT' : 'មិនទាន់មាន Script')
+                          ? (isOcrOnlyModeSelected
+                            ? 'មិនទាន់មាន .SRT'
+                            : (pipelineMode === 'fast_ocr'
+                              ? 'Fast OCR • មិនទាន់មាន Script'
+                              : '10-Step (OCR+ASR+ប្រែខ្មែរ)'))
                           : 'មិនទាន់មានវីដេអូ')}
                     </div>
                   </div>
@@ -639,7 +656,7 @@ function BatchEpisodeCard({
                         cursor: (!hasVideo || isStartingBatch) ? 'not-allowed' : 'pointer',
                       }}
                     >
-                      <span>{isOcrOnlyModeSelected ? 'ចាប់ .SRT' : 'បកប្រែ'}</span>
+                      <span>{isOcrOnlyModeSelected ? 'ចាប់ .SRT' : (pipelineMode === 'fast_ocr' ? 'បកប្រែ' : 'បកប្រែ 10-Step')}</span>
                     </button>
                   ) : (
                     <>
@@ -1272,11 +1289,19 @@ function BatchEpisodeCard({
               <span style={{ color: '#FCA5A5', fontWeight: 600 }}>បរាជ័យ — សូម Retry</span>
             ) : isCompactStageMode ? (
               <span style={{
-                color: isOcrOnlyModeSelected && !hasScript ? '#34D399' : 'var(--text-dim)',
+                color: !hasScript
+                  ? (isOcrOnlyModeSelected ? '#34D399' : (pipelineMode === 'fast_ocr' ? '#FBBF24' : '#C084FC'))
+                  : 'var(--text-dim)',
                 fontFamily: 'var(--font-mono)',
                 fontSize: '10.5px',
               }}>
-                {hasScript && segmentCount > 0 ? `${segmentCount} ឃ្លា` : (isOcrOnlyModeSelected ? `SRT · K${assignedKeyNum}` : `K${assignedKeyNum}`)}
+                {hasScript && segmentCount > 0
+                  ? `${segmentCount} ឃ្លា`
+                  : (isOcrOnlyModeSelected
+                    ? `SRT · K${assignedKeyNum}`
+                    : (pipelineMode === 'fast_ocr'
+                      ? `Fast · K${assignedKeyNum}`
+                      : `10-Step · K${assignedKeyNum}`))}
               </span>
             ) : (
               <span style={{
@@ -1289,64 +1314,111 @@ function BatchEpisodeCard({
             )}
           </div>
 
-          {hasScript && (
+          {(hasScript || (hasVideo && typeof onImportEpisodeSrt === 'function')) && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-              {typeof onOpenChatGptBridge === 'function' && (
+              {hasScript && isOcrOnlyPending && typeof onTranslateOcrEpisode === 'function' && (
                 <button
                   type="button"
-                  data-testid={`btn-ep-chatgpt-bridge-${ep.id}`}
+                  data-testid={`btn-ep-auto-translate-${ep.id}`}
+                  disabled={Boolean(translatingOcrEpId) || isBatchExecutionActive}
                   onClick={(e) => {
                     e.stopPropagation();
-                    onOpenChatGptBridge(ep);
+                    onTranslateOcrEpisode(ep);
                   }}
-                  title="បើក ChatGPT 1-Click SRT Bridge (Copy ទៅ ChatGPT Web & Paste មកវិញ — 0 API)"
+                  title="បកប្រែ Subtitle ចិន (.SRT) ទៅជាខ្មែរដោយស្វ័យប្រវត្តិ (OpenAI GPT / Gemini)"
                   style={{
                     height: isCompactStageMode ? 24 : 28,
-                    padding: isCompactStageMode ? '0 7px' : '0 8px',
+                    padding: '0 7px',
                     borderRadius: 6,
-                    background: isOcrOnlyPending ? 'rgba(16, 185, 129, 0.2)' : 'rgba(16, 185, 129, 0.1)',
-                    border: '1px solid rgba(52, 211, 153, 0.42)',
+                    background: 'rgba(16, 185, 129, 0.2)',
+                    border: '1px solid rgba(52, 211, 153, 0.5)',
                     color: '#6EE7B7',
-                    fontSize: isCompactStageMode ? '10.5px' : '11px',
+                    fontSize: '10.5px',
                     fontWeight: 700,
-                    cursor: 'pointer',
+                    cursor: (translatingOcrEpId || isBatchExecutionActive) ? 'not-allowed' : 'pointer',
                     display: 'inline-flex',
                     alignItems: 'center',
                     gap: 4,
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  <Sparkles size={10} />
-                  <span>ChatGPT</span>
+                  {translatingOcrEpId === ep.id ? <Loader2 size={10} className="animate-spin" /> : <Sparkles size={10} />}
+                  <span>{translatingOcrEpId === ep.id ? 'កំពុងប្រែ...' : 'បកប្រែ Auto'}</span>
+                </button>
+              )}
+              {hasScript && (
+                <button
+                  type="button"
+                  data-testid={`btn-ep-download-srt-${ep.id}`}
+                  onClick={handleDownloadEpisodeSrt}
+                  title="ទាញយក File .SRT របស់ភាគនេះ"
+                  style={{
+                    height: isCompactStageMode ? 24 : 28,
+                    padding: '0 6px',
+                    borderRadius: 6,
+                    background: 'var(--bg-elevated-panel)',
+                    border: '1px solid var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                    fontSize: '10.5px',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 3,
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  <Download size={10} />
+                  <span>SRT</span>
                 </button>
               )}
 
-              <button
-                type="button"
-                data-testid={`btn-ep-download-srt-${ep.id}`}
-                onClick={handleDownloadEpisodeSrt}
-                title="ទាញយក File .SRT របស់ភាគនេះ"
-                style={{
-                  height: isCompactStageMode ? 24 : 28,
-                  padding: '0 6px',
-                  borderRadius: 6,
-                  background: 'var(--bg-elevated-panel)',
-                  border: '1px solid var(--border-subtle)',
-                  color: 'var(--text-secondary)',
-                  fontSize: '10.5px',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 3,
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                <Download size={10} />
-                <span>SRT</span>
-              </button>
+              {typeof onImportEpisodeSrt === 'function' && (hasScript || hasVideo) && (
+                <>
+                  <input
+                    ref={importInputRef}
+                    type="file"
+                    accept=".srt,.json"
+                    style={{ display: 'none' }}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) onImportEpisodeSrt(file, ep);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    data-testid={`btn-ep-import-srt-${ep.id}`}
+                    disabled={isImportingSubtitles || isBatchExecutionActive}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      importInputRef.current?.click();
+                    }}
+                    title="Import File .SRT / .JSON (ខ្មែរ ឬ ចិន) ផ្ទាល់ចូលភាគនេះ"
+                    style={{
+                      height: isCompactStageMode ? 24 : 28,
+                      padding: '0 6px',
+                      borderRadius: 6,
+                      background: isOcrOnlyPending ? 'rgba(16, 185, 129, 0.16)' : 'var(--bg-elevated-panel)',
+                      border: `1px solid ${isOcrOnlyPending ? 'rgba(52, 211, 153, 0.48)' : 'var(--border-subtle)'}`,
+                      color: isOcrOnlyPending ? '#6EE7B7' : 'var(--text-secondary)',
+                      fontSize: '10.5px',
+                      fontWeight: 600,
+                      cursor: (isImportingSubtitles || isBatchExecutionActive) ? 'not-allowed' : 'pointer',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 3,
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    <Upload size={10} />
+                    <span>Import</span>
+                  </button>
+                </>
+              )}
 
-              {onSwitchEpisode && (
+              {hasScript && onSwitchEpisode && (
                 <button
                   type="button"
                   onClick={(e) => {

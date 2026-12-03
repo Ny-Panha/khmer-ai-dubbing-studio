@@ -367,7 +367,7 @@ function AudioDuckingPanel({
           )}
 
           {/* Fight SFX Only Mode (Strip Melodic Chinese OST, Keep Action Impacts + 6% Pitch Shift) */}
-          {/* Original Audio Ducking / Background Music Slider (0% - 100%, step 1%) */}
+          {/* Original Audio Ducking / Background Music Slider (0% - 200%, step 1%) */}
           <div style={{ marginBottom: 12, opacity: isMutedByYtSafe ? 0.55 : 1 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
               <span className="slider-label">
@@ -380,7 +380,7 @@ function AudioDuckingPanel({
             </div>
             <SmoothRangeSlider
               min={0}
-              max={1}
+              max={2.0}
               step={0.01}
               value={committedDucking}
               previewKey="duckingVolume"
@@ -388,7 +388,7 @@ function AudioDuckingPanel({
               onCommit={(val) => onSettingChange('duckingVolume', val)}
               className="capcut-slider"
               data-testid="slider-ducking-volume"
-              title="សារ៉េកម្រិតសំឡេងដើម / BGM (0% - 100%)"
+              title="សារ៉េកម្រិតសំឡេងដើម / BGM (0% - 200%)"
             />
             {/* Quick Volume Presets (0% | 0.15 | 0.25) */}
             <div style={{ display: 'flex', gap: 5, marginTop: 6 }}>

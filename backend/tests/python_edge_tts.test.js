@@ -185,3 +185,35 @@ test('uploadWorkspace safeRmDir suppresses Windows EBUSY/EPERM without crashing'
     fs.rmSync = origRmSync;
   }
 });
+
+test('synthesizeWithEdgeNeural strips trailing Khmer khan (។) by turn 3 after repeated 1006 in batch mode', async () => {
+  const src = fs.readFileSync(path.resolve(__dirname, '../services/ttsService.js'), 'utf8');
+  const start = src.indexOf('async function synthesizeWithEdgeNeural(');
+  const end = src.indexOf('\n/**', start);
+  const seenTexts = [];
+  const run = new Function(
+    'cleanTextForTts', 'fs', 'path', 'edgeQueue', 'synthesizeEditedTextWithPython', 'synthesizeInteractivePreferred',
+    'let edgeRateLimitStreak=0, edgeTtsRateLimitCooldownUntil=0;\n' + src.slice(start, end) + '\nreturn synthesizeWithEdgeNeural;'
+  )(
+    (s) => s,
+    { mkdirSync: () => {} },
+    path,
+    { run: async (fn) => fn({}) },
+    async () => { throw new Error('unused'); },
+    async (t) => {
+      seenTexts.push(t);
+      if (t.endsWith('។')) {
+        throw Object.assign(new Error('Python Edge TTS connection closed before audio (1006)'), { code: 'TTS_EMPTY_STREAM' });
+      }
+      return '/tmp/ok.mp3';
+    }
+  );
+
+  const out = await run('បាទៗ ឯងគឺជា Qilin។', 'km-KH-PisethNeural', '/tmp/ok.mp3', '+0%', '+0Hz', { batch: true });
+  assert.equal(out, '/tmp/ok.mp3');
+  assert.deepEqual(seenTexts, [
+    'បាទៗ ឯងគឺជា Qilin។',
+    'បាទៗ ឯងគឺជា Qilin។',
+    'បាទៗ ឯងគឺជា Qilin',
+  ]);
+});

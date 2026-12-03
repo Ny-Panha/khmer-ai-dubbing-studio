@@ -11,6 +11,10 @@ const { isAuthOrInvalidKeyError, isQuotaOrRateLimitError } = require('../../gemi
 const { isFlashLiteModel } = require('../../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
+  resolveOpenAIPrimaryModel,
+  resolveOpenAICascadeModels,
+} = require('../../openaiClientService');
+const {
   stripPunctuationForSpeech,
   getNonSpeechLabel,
   shouldSkipNonSpeechTts,
@@ -75,6 +79,57 @@ const {
   areContinuousIntroductionEvents,
   computeChineseCharSimilarity,
 } = require('../../../utils/textEventClassifier');
+
+const STAGE6_BATCH_TIMEOUT_MS = Number(process.env.STAGE6_BATCH_TIMEOUT_MS) || 45000;
+const STAGE6_RESCUE_TIMEOUT_MS = Number(process.env.STAGE6_RESCUE_TIMEOUT_MS) || 25000;
+
+/**
+ * Race an AI generateContent call against a hard deadline + optional AbortSignal so a
+ * hung Google model endpoint (e.g. silent stall) cascades within seconds instead of
+ * freezing the request for 3-5 minutes.
+ */
+async function callStage6GenerateWithTimeout(aiClient, args, {
+  timeoutMs = STAGE6_BATCH_TIMEOUT_MS,
+  modelName = args?.model || 'unknown',
+  signal = null,
+} = {}) {
+  if (signal?.aborted) {
+    throw createStage6AbortError(`Stage 6 aborted before calling '${modelName}'`);
+  }
+  const safeTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : STAGE6_BATCH_TIMEOUT_MS;
+  let timer = null;
+  let onAbort = null;
+  try {
+    const reqPromise = Promise.resolve().then(() => aiClient.models.generateContent(args));
+    const racePromises = [
+      reqPromise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const timeoutErr = new Error(`Timeout: Stage 6 request on '${modelName}' exceeded ${Math.round(safeTimeoutMs / 1000)}s deadline`);
+          timeoutErr.name = 'TimeoutError';
+          timeoutErr.status = 504;
+          timeoutErr.statusCode = 504;
+          reject(timeoutErr);
+        }, safeTimeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ];
+    if (signal && typeof signal.addEventListener === 'function') {
+      racePromises.push(
+        new Promise((_, reject) => {
+          onAbort = () => reject(createStage6AbortError(`Stage 6 aborted while waiting for '${modelName}'`));
+          signal.addEventListener('abort', onAbort, { once: true });
+        })
+      );
+    }
+    return await Promise.race(racePromises);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort && typeof signal.removeEventListener === 'function') {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
 
 function buildStage6SeriesGlossaryPrompt(seriesGlossary = {}) {
   let out = '';
@@ -157,16 +212,22 @@ async function generateModeSpecificScript({
     throw createStage6AbortError();
   }
 
+  const isOpenAIClient = Boolean(aiClient?.isOpenAI || aiClient?.provider === 'openai');
   const cleanReqModel = String(modelName || '').trim();
-  const candidateInitialModel = (cleanReqModel && cleanReqModel !== 'auto')
-    ? cleanReqModel
-    : geminiQuotaTracker.getPreferredPrimaryModel(STAGE6_CASCADE_MODELS[0]);
-  const resolvedInitialModel = isFlashLiteModel(candidateInitialModel)
+  const candidateInitialModel = isOpenAIClient
+    ? resolveOpenAIPrimaryModel(cleanReqModel)
+    : ((cleanReqModel && cleanReqModel !== 'auto')
+      ? cleanReqModel
+      : geminiQuotaTracker.getPreferredPrimaryModel(STAGE6_CASCADE_MODELS[0]));
+  const resolvedInitialModel = (!isOpenAIClient && isFlashLiteModel(candidateInitialModel))
     ? STAGE6_CASCADE_MODELS[0]
     : candidateInitialModel;
-  if (isFlashLiteModel(candidateInitialModel)) {
+  if (!isOpenAIClient && isFlashLiteModel(candidateInitialModel)) {
     console.log(`[Stage 6] 🔒 Upgraded weak model '${candidateInitialModel}' ➜ '${resolvedInitialModel}' (flash-lite is blocked for Stage 6 translation).`);
   }
+  const effectiveFallbackModels = isOpenAIClient
+    ? resolveOpenAICascadeModels(resolvedInitialModel)
+    : fallbackModels;
   const poolKeys = Array.isArray(aiClient?.pool?.keys) ? aiClient.pool.keys : [];
 
   const isFastOcrMode = generationMode === GENERATION_MODES.FAST_OCR;
@@ -275,10 +336,11 @@ async function generateModeSpecificScript({
       : detectDramaGenre(sampleText, userDirection);
     if (effectiveGenre === 'ceo') effectiveGenre = 'modern';
 
-    // Process translations in turbo batches of 45 lines for high throughput and speed (configurable via batchSize)
+    // Process translations in high-fidelity batches of 25 lines (prevents off-by-one row shifts
+    // and keeps Khmer translation quality sharp even on emergency Flash-Lite fallback)
     const TRANSLATION_BATCH = Number.isInteger(batchSize) && batchSize > 0
       ? batchSize
-      : (Number.isInteger(translationBatchSize) && translationBatchSize > 0 ? translationBatchSize : 45);
+      : (Number.isInteger(translationBatchSize) && translationBatchSize > 0 ? translationBatchSize : 25);
     let overallSummary = 'ការសន្ទនាក្នុងរឿងភាគ (Faithful Drama Dubbing)';
 
     const totalBatches = Math.ceil(dialogueList.length / TRANSLATION_BATCH);
@@ -693,6 +755,7 @@ Return JSON ONLY matching this schema:
     {
       "index": ${b + 1},
       "segmentId": ${dialoguePayload[0]?.segmentId || (b + 1)},${dialoguePayload[0]?.sourceCueId ? `\n      "sourceCueId": ${JSON.stringify(dialoguePayload[0].sourceCueId)},` : ''}
+      "sourceChinese": ${JSON.stringify(dialoguePayload[0]?.sourceChineseToTranslate || '')},
       "speakerId": "spk_male_lead",
       "speaker": "តួឯកប្រុស",
       "gender": "male",
@@ -703,9 +766,9 @@ Return JSON ONLY matching this schema:
 }
 `;
 
-      let orderedBatchModels = buildStage6OrderedModels(activePrimaryModel, fallbackModels, retiredModels, quotaDemotedModels, poolKeys);
+      let orderedBatchModels = buildStage6OrderedModels(activePrimaryModel, effectiveFallbackModels, retiredModels, quotaDemotedModels, poolKeys);
       if (orderedBatchModels.length === 0) {
-        orderedBatchModels = buildStage6OrderedModels(resolvedInitialModel, fallbackModels, null, null, poolKeys);
+        orderedBatchModels = buildStage6OrderedModels(resolvedInitialModel, effectiveFallbackModels, null, null, poolKeys);
       }
 
       let recovered = false;
@@ -723,14 +786,18 @@ Return JSON ONLY matching this schema:
         const maxSameModelAttempts = 2;
         for (let attempt = 0; attempt < maxSameModelAttempts; attempt++) {
           try {
-            const resp = await aiClient.models.generateContent({
-              model: candidateModel,
-              contents: [modeAPrompt],
-              config: {
-                temperature: 0.2,
-                responseMimeType: 'application/json',
+            const resp = await callStage6GenerateWithTimeout(
+              aiClient,
+              {
+                model: candidateModel,
+                contents: [modeAPrompt],
+                config: {
+                  temperature: 0.2,
+                  responseMimeType: 'application/json',
+                },
               },
-            });
+              { timeoutMs: STAGE6_BATCH_TIMEOUT_MS, modelName: candidateModel, signal }
+            );
             recordGeminiUsage(resp, 'batch');
 
             const parsed = parseJsonResponseText(resp);
@@ -987,7 +1054,7 @@ Return JSON ONLY matching this schema:
 
         const orderedRetryModels = buildStage6OrderedModels(
           activePrimaryModel,
-          fallbackModels,
+          effectiveFallbackModels,
           retiredModels,
           quotaDemotedModels,
           poolKeys
@@ -1035,14 +1102,18 @@ Return JSON ONLY matching this schema:
 }`;
 
           try {
-            const resp = await aiClient.models.generateContent({
-              model: candidateModel,
-              contents: [retryPrompt],
-              config: {
-                temperature: 0.2,
-                responseMimeType: 'application/json',
+            const resp = await callStage6GenerateWithTimeout(
+              aiClient,
+              {
+                model: candidateModel,
+                contents: [retryPrompt],
+                config: {
+                  temperature: 0.2,
+                  responseMimeType: 'application/json',
+                },
               },
-            });
+              { timeoutMs: STAGE6_BATCH_TIMEOUT_MS, modelName: candidateModel, signal }
+            );
             recordGeminiUsage(resp, 'retry');
             const parsed = parseJsonResponseText(resp);
             const translations = extractSegmentsFromParsedResponse(parsed);
@@ -1130,7 +1201,11 @@ Return JSON ONLY matching this schema:
       }
 
       const singleLineTargets = [...stillMissingPrioritized, ...stillMissingFailed];
-      if (singleLineTargets.length > 0 && !retryQuotaAborted) {
+      const allowFinalSingleLineRescue = singleLineTargets.length > 0 && (!retryQuotaAborted || singleLineTargets.length <= 10);
+      if (allowFinalSingleLineRescue) {
+        if (retryQuotaAborted && retryDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(retryDelayMs, 1200)));
+        }
         let singleRescuedCount = 0;
         let consecAllFailedLines = 0;
         console.log(`[Stage 6 Mode A] 🎯 Single-line final rescue for ${singleLineTargets.length} remaining omitted segment(s)...`);
@@ -1170,7 +1245,7 @@ Return ONE JSON object ONLY (no array, no extra commentary):
 
           const orderedSingleModels = buildStage6OrderedModels(
             activePrimaryModel,
-            fallbackModels,
+            effectiveFallbackModels,
             retiredModels,
             quotaDemotedModels,
             poolKeys
@@ -1182,14 +1257,18 @@ Return ONE JSON object ONLY (no array, no extra commentary):
               throw createStage6AbortError('Stage 6 Mode A aborted during single-line rescue');
             }
             try {
-              const resp = await aiClient.models.generateContent({
-                model: candidateModel,
-                contents: [singlePrompt],
-                config: {
-                  temperature: 0.25,
-                  responseMimeType: 'application/json',
+              const resp = await callStage6GenerateWithTimeout(
+                aiClient,
+                {
+                  model: candidateModel,
+                  contents: [singlePrompt],
+                  config: {
+                    temperature: 0.25,
+                    responseMimeType: 'application/json',
+                  },
                 },
-              });
+                { timeoutMs: STAGE6_RESCUE_TIMEOUT_MS, modelName: candidateModel, signal }
+              );
               recordGeminiUsage(resp, 'rescue');
               const parsed = parseJsonResponseText(resp);
               const candidate = extractSingleLineRescueCandidate(parsed, payloadItem);
@@ -1380,7 +1459,7 @@ Return JSON ONLY:
     let summary = 'សម្រាយរឿងបែបកុនភាគខ្មែរ';
     let segmentsOut = [];
 
-    const modeBModels = buildStage6OrderedModels(resolvedInitialModel, fallbackModels, null, null, poolKeys);
+    const modeBModels = buildStage6OrderedModels(resolvedInitialModel, effectiveFallbackModels, null, null, poolKeys);
     let lastModeBErr = null;
 
     for (let mIdx = 0; mIdx < modeBModels.length; mIdx++) {
@@ -1389,14 +1468,18 @@ Return JSON ONLY:
       }
       const candidateModel = modeBModels[mIdx];
       try {
-        const resp = await aiClient.models.generateContent({
-          model: candidateModel,
-          contents: [modeBPrompt],
-          config: {
-            temperature: 0.3,
-            responseMimeType: 'application/json',
+        const resp = await callStage6GenerateWithTimeout(
+          aiClient,
+          {
+            model: candidateModel,
+            contents: [modeBPrompt],
+            config: {
+              temperature: 0.3,
+              responseMimeType: 'application/json',
+            },
           },
-        });
+          { timeoutMs: STAGE6_BATCH_TIMEOUT_MS, modelName: candidateModel, signal }
+        );
         recordGeminiUsage(resp, 'batch');
 
         const parsed = parseJsonResponseText(resp);

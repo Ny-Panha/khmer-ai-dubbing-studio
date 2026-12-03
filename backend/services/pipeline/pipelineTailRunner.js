@@ -1,0 +1,560 @@
+const fs = require('fs');
+const path = require('path');
+const {
+  GENERATION_MODES,
+  PIPELINE_STATUS,
+  computePipelineCompletenessReport,
+  buildOcrOnlySegments,
+} = require('./pipelineTypes');
+const { saveVerifiedChineseSrt } = require('./stages/stage3_extractChineseSubtitles');
+const { enrichCuesWithAcousticPitch } = require('./stages/stage4_analyzeDialogueAudio');
+const { generateModeSpecificScript } = require('./stages/stage6_generateModeSpecificScript');
+const { translateAndValidateKhmer } = require('./stages/stage7_translateAndValidateKhmer');
+const { validateSubtitleTiming } = require('./stages/stage8_validateSubtitleTiming');
+const { generateSegmentTTS } = require('./stages/stage9_generateSegmentTTS');
+const { previewAndExport } = require('./stages/stage10_previewAndExport');
+const { buildSpeakerRegistry, syncSegmentsWithSpeakerRegistry } = require('../../models/speakerRegistry');
+const { identifySpeakersForCues, buildVerifiedSeriesSpeakerMapPatch } = require('./speakerIdentificationService');
+const { updateJob } = require('./jobManager');
+const {
+  resolveTranslationProvider,
+  createSmartOpenAIClient,
+  resolveOpenAIPrimaryModel,
+  extractAllOpenAIKeys,
+} = require('../openaiClientService');
+
+/**
+ * Save verified Chinese subtitle checkpoint (.srt + .json) before Stage 6 translation.
+ */
+function saveVerifiedChineseSrtCheckpoint(episodeDir, segments = []) {
+  if (!episodeDir || !Array.isArray(segments) || segments.length === 0) return null;
+  try {
+    const srtPath = saveVerifiedChineseSrt(segments, path.join(episodeDir, 'verified_chinese.srt'));
+    fs.writeFileSync(
+      path.join(episodeDir, 'verified_chinese_cues.json'),
+      JSON.stringify({
+        updatedAt: Date.now(),
+        count: segments.length,
+        cues: segments.map((c) => ({
+          sourceCueId: c.sourceCueId || null,
+          startSec: c.startSec,
+          endSec: c.endSec,
+          originalChineseText: c.originalChineseText || c.chineseText || c.textZh || '',
+        })),
+      }, null, 2),
+      'utf8'
+    );
+    return srtPath;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Enrich extracted cues with acoustic F0 pitch and run multimodal Speaker ID (skipped in Mode B Recap).
+ */
+async function enrichAndIdentifySpeakers({
+  cues = [],
+  videoPath,
+  startOffsetSec = 0,
+  durationSec = 0,
+  aiClient = null,
+  apiKey = null,
+  modelName = null,
+  mode = GENERATION_MODES.MODE_A_DIALOGUE,
+  effectiveMode = GENERATION_MODES.MODE_A_DIALOGUE,
+  seriesId = 'series_default',
+  episodeId = 'ep_1',
+  sourceMediaFingerprint = null,
+  seriesSpeakerMap = {},
+  castRegistry = [],
+  narratorGender = 'male',
+  signal = null,
+  onSpeakerLog = null,
+  logContext = 'Pipeline',
+  trackRunningMap = false,
+}) {
+  let updatedCues = cues;
+  let speakerIdentificationCalls = 0;
+  let speakerIdentificationStats = null;
+  let nextSeriesSpeakerMap = seriesSpeakerMap;
+  const f0Start = Date.now();
+
+  if (!videoPath || !Array.isArray(updatedCues) || updatedCues.length === 0) {
+    return {
+      cues: updatedCues,
+      speakerIdentificationCalls,
+      speakerIdentificationStats,
+      runningSeriesSpeakerMap: nextSeriesSpeakerMap,
+      f0DurationMs: 0,
+    };
+  }
+
+  try {
+    const pitchOpts = durationSec > 0 ? { startOffsetSec, durationSec, signal } : { signal };
+    await enrichCuesWithAcousticPitch(videoPath, updatedCues, pitchOpts);
+
+    if (effectiveMode !== GENERATION_MODES.MODE_B_RECAP) {
+      const spkRes = await identifySpeakersForCues({
+        cues: updatedCues,
+        videoPath,
+        ...(startOffsetSec > 0 || durationSec > 0 ? { startOffsetSec, durationSec } : {}),
+        ...(apiKey ? { apiKey } : {}),
+        aiClient,
+        modelName,
+        mode,
+        seriesId,
+        episodeId,
+        ...(sourceMediaFingerprint ? { sourceMediaFingerprint } : {}),
+        seriesSpeakerMap,
+        castRegistry,
+        narratorGender,
+        signal,
+        ...(typeof onSpeakerLog === 'function' ? { onLog: onSpeakerLog } : {}),
+      });
+      if (Array.isArray(spkRes?.cues) && spkRes.cues.length === updatedCues.length) {
+        updatedCues = spkRes.cues;
+        speakerIdentificationCalls = Number(spkRes.geminiCallsCount || 0);
+        speakerIdentificationStats = spkRes.stats || null;
+        if (trackRunningMap) {
+          nextSeriesSpeakerMap = buildVerifiedSeriesSpeakerMapPatch(
+            updatedCues,
+            null,
+            seriesSpeakerMap,
+            { seriesId }
+          );
+        }
+      }
+    }
+
+    if (effectiveMode === GENERATION_MODES.FAST_OCR) {
+      const maleCount = updatedCues.filter((s) => s.acousticGender === 'male').length;
+      const femaleCount = updatedCues.filter((s) => s.acousticGender === 'female').length;
+      const voicedCues = updatedCues.filter((s) => s.acousticF0 > 0);
+      const avgF0 = voicedCues.length > 0
+        ? Math.round(voicedCues.reduce((acc, c) => acc + c.acousticF0, 0) / voicedCues.length)
+        : 0;
+      console.log(`[${logContext}] 🎙️ Fast OCR Acoustic F0 Pitch: Male=${maleCount} cues, Female=${femaleCount} cues (avg F0: ${avgF0}Hz)`);
+    }
+  } catch (err) {
+    if (err?.name === 'AbortError' || signal?.aborted) throw err;
+    console.warn(`[${logContext}] Speaker/Pitch notice:`, err.message);
+  }
+
+  return {
+    cues: updatedCues,
+    speakerIdentificationCalls,
+    speakerIdentificationStats,
+    runningSeriesSpeakerMap: nextSeriesSpeakerMap,
+    f0DurationMs: Date.now() - f0Start,
+  };
+}
+
+/**
+ * Persist and return the 10-Step Chinese-SRT-only (`ocr_ready`) result before Stage 6 translation.
+ */
+async function finalizeOcrOnlySrtPipeline({
+  segments = [],
+  narratorGender = 'male',
+  ocrApiCalls = 0,
+  speakerIdentificationCalls = 0,
+  aiClient = null,
+  modelName = null,
+  verifiedChineseSrtPath = null,
+  ingestResult,
+  jobId = null,
+  jobSeriesId = null,
+  jobEpisodeId = null,
+  seriesId = 'series_default',
+  episodeId = 'ep_1',
+  durationSec = 0,
+  totalTimeMs = 0,
+  genre = 'auto',
+  totalChunks = null,
+  pipelinePerformance = null,
+  report,
+}) {
+  const ocrOnlySegments = buildOcrOnlySegments(segments, narratorGender);
+  const ocrSpeakerRegistry = buildSpeakerRegistry(ocrOnlySegments);
+  const totalApiCalls = Number(ocrApiCalls || 0) + Number(speakerIdentificationCalls || 0);
+  const ocrPayload = {
+    success: true,
+    status: PIPELINE_STATUS.COMPLETED,
+    mode: GENERATION_MODES.MODE_A_DIALOGUE,
+    generationMode: 'ocr_only',
+    source: 'ocr_only_srt',
+    ocrOnly: true,
+    genre,
+    totalSegments: ocrOnlySegments.length,
+    segments: ocrOnlySegments,
+    script: ocrOnlySegments,
+    speakers: Object.values(ocrSpeakerRegistry),
+    speakerRegistry: ocrSpeakerRegistry,
+    pipelineMeta: {
+      jobId: jobId || ingestResult.jobId,
+      seriesId: ingestResult.seriesId,
+      episodeId: ingestResult.episodeId,
+      modelUsed: aiClient ? modelName : 'rapidocr-sensevoice-local',
+      ocrEngineMode: aiClient ? 'hybrid_local_gemini_10step' : 'rapidocr-sensevoice-local',
+      usage: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0, apiCallsCount: totalApiCalls },
+      verifiedChineseSrtPath,
+      fileHash: ingestResult.fileHash,
+      durationSec,
+      ...(totalChunks != null ? { totalChunks } : { totalTimeMs }),
+      completedAt: Date.now(),
+      ...(pipelinePerformance ? { pipelinePerformance } : {}),
+    },
+  };
+
+  report('persistScript', 99, `កំពុងរក្សាទុក Chinese .SRT (${ocrOnlySegments.length} ឃ្លា)...`);
+  const resolvedSeriesId = ingestResult?.seriesId || jobSeriesId || seriesId;
+  const resolvedEpisodeId = ingestResult?.episodeId || jobEpisodeId || episodeId;
+  const { persistEpisodeScriptData } = require('../episodeService');
+  await persistEpisodeScriptData({
+    seriesId: resolvedSeriesId,
+    episodeId: resolvedEpisodeId,
+    expectedSeriesId: jobSeriesId || seriesId || resolvedSeriesId,
+    expectedEpisodeId: jobEpisodeId || episodeId || resolvedEpisodeId,
+    scriptData: { ...ocrPayload, hasScript: ocrOnlySegments.length > 0, updatedAt: Date.now() },
+    generationMode: 'ocr_only',
+    status: 'ocr_ready',
+    jobId: jobId || ingestResult?.jobId,
+  });
+
+  if (jobId) {
+    updateJob(jobId, {
+      status: PIPELINE_STATUS.COMPLETED,
+      progress: 100,
+      currentStage: PIPELINE_STATUS.COMPLETED,
+      stageMessage: `ចាប់ Subtitle ចិន 10-Step (.SRT) រួចរាល់ ${ocrOnlySegments.length} ឃ្លា (OCR + SenseVoice ASR · រួចរាល់សម្រាប់ Download / Import .SRT)`,
+      finalResult: ocrPayload,
+    });
+  }
+  return ocrPayload;
+}
+
+/**
+ * Execute Stages 6 through 10 (Script Generation, Khmer Validation, Timing, Optional TTS, Export Prep)
+ * and atomically persist the completed script & job status.
+ */
+async function finalizeStages6To10AndPersist({
+  mode,
+  reconciledSegments = [],
+  durationSec = 0,
+  aiClient,
+  modelName,
+  translationProvider = 'auto',
+  openaiApiKey = null,
+  customPrompt = '',
+  narratorGender = 'male',
+  seriesGlossary = {},
+  runningSeriesSpeakerMap = {},
+  genre = 'auto',
+  force = false,
+  forceRegen = false,
+  generateAudio = false,
+  ingestResult,
+  jobId = null,
+  jobSeriesId = null,
+  jobEpisodeId = null,
+  seriesId = 'series_default',
+  episodeId = 'ep_1',
+  verifiedChineseSrtPath = null,
+  ocrUsage = { requests: 0, promptTokens: 0, outputTokens: 0, totalTokens: 0 },
+  ocrTotalFrames = 0,
+  ocrVerifiedFrames = 0,
+  ocrUnresolvedFrames = 0,
+  ocrEngineMode = 'hybrid',
+  speakerIdentificationCalls = 0,
+  speakerIdentificationStats = null,
+  recoveryReportBase = {},
+  pipelineStageDurations = null,
+  pipelineStartTime = Date.now(),
+  totalChunks = null,
+  stage6Progress = 75,
+  logContext = 'Pipeline',
+  signal = null,
+  checkAbort,
+  report,
+}) {
+  // Stage 6: Generate Mode Specific Script
+  report(
+    'generateModeSpecificScript',
+    stage6Progress,
+    mode === GENERATION_MODES.MODE_B_RECAP
+      ? 'កំពុងតែងនិពន្ធសម្រាយសាច់រឿងបែបកុនភាគខ្មែរ (Mode B Recap)...'
+      : (mode === GENERATION_MODES.FAST_OCR
+        ? '⚡ កំពុងបកប្រែពាក្យសន្ទនា Subtitle ចិន ➡️ ខ្មែរ ភ្លាមៗ (Fast OCR)...'
+        : 'កំពុងបកប្រែពាក្យសន្ទនាតាមបន្ទាត់ចិនដើម ១០០% (Mode A Faithful Dialogue)...')
+  );
+
+  const mergedSpeakerMap = {
+    ...(seriesGlossary?.seriesSpeakerMap || {}),
+    ...(runningSeriesSpeakerMap || {}),
+  };
+  const stage6Glossary = {
+    ...(seriesGlossary || {}),
+    seriesSpeakerMap: mergedSpeakerMap,
+  };
+
+  const resolvedProvider = resolveTranslationProvider({
+    requestedProvider: translationProvider,
+    openaiKeyInput: openaiApiKey,
+  });
+  const openaiKeys = extractAllOpenAIKeys(openaiApiKey);
+  const canUseOpenAI = resolvedProvider === 'openai' && openaiKeys.length > 0 && (
+    String(translationProvider || '').toLowerCase() === 'openai' ||
+    String(translationProvider || '').toLowerCase() === 'gpt' ||
+    !aiClient ||
+    Boolean(aiClient.pool)
+  );
+  if (String(translationProvider || '').toLowerCase() === 'openai' && openaiKeys.length === 0) {
+    throw new Error('OpenAI API Key មិនទាន់បានកំណត់ក្នុង backend/.env ទេ (OPENAI_API_KEY)');
+  }
+  const stage6AiClient = canUseOpenAI ? createSmartOpenAIClient(openaiApiKey) : aiClient;
+  const stage6ModelName = canUseOpenAI ? resolveOpenAIPrimaryModel(modelName) : modelName;
+  if (canUseOpenAI) {
+    console.log(`[${logContext}] 🤖 Stage 6 Auto-Translation routed to OpenAI GPT (${stage6ModelName})`);
+  }
+
+  const stage6Start = Date.now();
+  const scriptResult = await generateModeSpecificScript({
+    mode: mode === GENERATION_MODES.FAST_OCR ? GENERATION_MODES.MODE_A_DIALOGUE : mode,
+    generationMode: mode,
+    reconciledSegments,
+    durationSec,
+    aiClient: stage6AiClient,
+    modelName: stage6ModelName,
+    userDirection: customPrompt,
+    narratorGender,
+    seriesGlossary: stage6Glossary,
+    seriesId: ingestResult?.seriesId,
+    episodeId: ingestResult?.episodeId,
+    genre,
+    force: Boolean(force || forceRegen),
+    forceRegen: Boolean(forceRegen),
+    signal,
+  });
+  const stage6ScriptMs = Date.now() - stage6Start;
+
+  if (totalChunks != null) {
+    console.log(`[ChunkOrchestrator] ⏱️ Stage 6 Script Translation Duration: ${(stage6ScriptMs / 1000).toFixed(1)}s for ${reconciledSegments.length} segments.`);
+  }
+
+  checkAbort();
+
+  // Stage 7: Translate and Validate Khmer
+  report('translateAndValidateKhmer', 85, 'កំពុងផ្ទៀងផ្ទាត់ភាសាខ្មែរ រក្សាអក្សរចិនដើម និងសម្គាល់ Review Needed...');
+  const stage7Start = Date.now();
+  const validationRes = await translateAndValidateKhmer({
+    scriptSegments: scriptResult.scriptSegments,
+    sourceCues: mode === GENERATION_MODES.MODE_B_RECAP ? null : reconciledSegments,
+    mode: scriptResult.mode,
+  });
+  const stage7ValidationMs = Date.now() - stage7Start;
+
+  checkAbort();
+
+  // Stage 8: Validate Subtitle Timing
+  report('validateSubtitleTiming', 92, 'កំពុងផ្ទៀងផ្ទាត់ Subtitle Timing (ទប់ស្កាត់ 0.01s និងចៀសវាង Overlap)...');
+  const stage8Start = Date.now();
+  const timingRes = await validateSubtitleTiming({
+    segments: validationRes.validatedSegments,
+    sourceCues: mode === GENERATION_MODES.MODE_B_RECAP ? null : reconciledSegments,
+    durationSec,
+  });
+  const stage8TimingMs = Date.now() - stage8Start;
+
+  let finalizedSegments = timingRes.timedSegments;
+
+  // Canonical Speaker Registry Sync
+  const syncResult = syncSegmentsWithSpeakerRegistry(finalizedSegments, {
+    seriesSpeakerMap: mergedSpeakerMap,
+  });
+  finalizedSegments = syncResult.segments || finalizedSegments;
+  const speakerRegistry = syncResult.speakerRegistry || {};
+  const speakers = syncResult.speakers || [];
+  const updatedSeriesSpeakerMap = buildVerifiedSeriesSpeakerMapPatch(
+    finalizedSegments,
+    speakerRegistry,
+    mergedSpeakerMap,
+    { seriesId: ingestResult?.seriesId || seriesId }
+  );
+
+  checkAbort();
+
+  // Stage 9: Optional Initial Segment TTS
+  let ttsReport = null;
+  if (generateAudio && finalizedSegments.length > 0) {
+    report('generateSegmentTTS', 96, 'កំពុងបង្កើតសំឡេងខ្មែរ Neural TTS សម្រាប់ឃ្លានីមួយៗ...');
+    const ttsRes = await generateSegmentTTS({
+      segments: finalizedSegments,
+      audioDir: ingestResult.audioDir,
+      defaultVoiceId: 'km-KH-PisethNeural',
+      forceRegen: false,
+      signal,
+      aiClient,
+      modelName,
+    });
+    finalizedSegments = ttsRes.segmentsWithAudio;
+    ttsReport = ttsRes.ttsReport || null;
+  }
+
+  checkAbort();
+
+  // Stage 10: Preview and Export Preparation
+  report('previewAndExport', 99, 'រៀបចំ Timeline Data និងត្រៀមផ្ទៀងផ្ទាត់រក្សាទុកទិន្នន័យ...');
+  const exportPrep = await previewAndExport({
+    videoPath: ingestResult.videoPath,
+    segments: finalizedSegments,
+    episodeDir: ingestResult.episodeDir,
+    exportOptions: { renderVideo: false },
+  });
+
+  const totalTimeMs = Date.now() - pipelineStartTime;
+  if (pipelineStageDurations) {
+    const totalSec = (totalTimeMs / 1000).toFixed(1);
+    const frameSec = ((pipelineStageDurations.ffmpegPrepassMs || 0) / 1000).toFixed(1);
+    const f0Sec = ((pipelineStageDurations.f0Ms || 0) / 1000).toFixed(1);
+    const ocrSec = (pipelineStageDurations.ocrMs / 1000).toFixed(1);
+    const transSec = (stage6ScriptMs / 1000).toFixed(1);
+    console.log(`[Turbo Pipeline] ✅ Script generated in ${totalSec}s (FFmpeg+Frames: ${frameSec}s, Acoustic F0: ${f0Sec}s, Stage 3 Vision OCR: ${ocrSec}s, Stage 6 Khmer Translation: ${transSec}s)`);
+  }
+
+  const transUsage = scriptResult?.usage || { requests: 0, promptTokens: 0, outputTokens: 0, totalTokens: 0 };
+  const combinedUsage = {
+    ocrRequests: ocrUsage.requests || 0,
+    ocrPromptTokens: ocrUsage.promptTokens || 0,
+    ocrOutputTokens: ocrUsage.outputTokens || 0,
+    ocrTotalTokens: ocrUsage.totalTokens || 0,
+    translationRequests: transUsage.requests || 0,
+    translationPromptTokens: transUsage.promptTokens || 0,
+    translationOutputTokens: transUsage.outputTokens || 0,
+    translationTotalTokens: transUsage.totalTokens || 0,
+    speakerIdentificationRequests: speakerIdentificationCalls,
+    totalRequests: (ocrUsage.requests || 0) + (transUsage.requests || 0) + speakerIdentificationCalls,
+    totalPromptTokens: (ocrUsage.promptTokens || 0) + (transUsage.promptTokens || 0),
+    totalOutputTokens: (ocrUsage.outputTokens || 0) + (transUsage.outputTokens || 0),
+    totalTokens: (ocrUsage.totalTokens || 0) + (transUsage.totalTokens || 0),
+  };
+
+  const sourceCuesForCheck = mode === GENERATION_MODES.MODE_B_RECAP ? null : reconciledSegments;
+  const coverageReport = computePipelineCompletenessReport({
+    durationSec,
+    verifiedSourceCuesCount: reconciledSegments.length,
+    ocrTotalFrames,
+    ocrVerifiedFrames,
+    ocrUnresolvedFrames,
+    finalizedSegments,
+    sourceCues: sourceCuesForCheck,
+    ocrEngineMode,
+    usage: combinedUsage,
+  });
+
+  const ttsHasFailures = Boolean(ttsReport && (ttsReport.failedCount > 0 || ttsReport.isComplete === false));
+  const isPipelineComplete = (mode === GENERATION_MODES.MODE_B_RECAP
+    ? ((coverageReport.ocrUnresolvedFramesCount || 0) === 0 && finalizedSegments.length > 0)
+    : Boolean(coverageReport.oneToOneMappingValid)) && !ttsHasFailures;
+  const pipelineFinalStatus = isPipelineComplete ? 'completed' : 'review_needed';
+
+  const resultPayload = {
+    success: isPipelineComplete,
+    status: pipelineFinalStatus,
+    mode: scriptResult.mode,
+    generationMode: mode,
+    genre: scriptResult.genre || genre,
+    detectedGenre: scriptResult.detectedGenre || scriptResult.genre || genre,
+    summary: scriptResult.summary,
+    totalSegments: finalizedSegments.length,
+    segments: finalizedSegments,
+    script: finalizedSegments,
+    speakers,
+    speakerRegistry,
+    seriesSpeakerMap: updatedSeriesSpeakerMap,
+    ...(speakerIdentificationStats ? { speakerIdentificationStats } : {}),
+    coverage: coverageReport,
+    recoveryReport: {
+      status: pipelineFinalStatus,
+      recoveredSegmentsCount: recoveryReportBase.recoveredSegmentsCount ?? finalizedSegments.length,
+      ...(recoveryReportBase.visualObservationsCount !== undefined ? { visualObservationsCount: recoveryReportBase.visualObservationsCount } : {}),
+      ...(totalChunks != null ? { totalChunksProcessed: totalChunks } : {}),
+    },
+    pipelineMeta: {
+      jobId: jobId || ingestResult.jobId,
+      seriesId: ingestResult.seriesId,
+      episodeId: ingestResult.episodeId,
+      modelUsed: modelName,
+      ocrEngineMode,
+      usage: combinedUsage,
+      verifiedChineseSrtPath,
+      fileHash: ingestResult.fileHash,
+      durationSec,
+      ...(totalChunks != null ? { totalChunks } : { totalTimeMs }),
+      completedAt: Date.now(),
+      assSubtitlePath: exportPrep.assSubtitlePath,
+      srtSubtitlePath: exportPrep.srtSubtitlePath,
+      ...(pipelineStageDurations ? {
+        pipelinePerformance: {
+          totalWallTimeMs: totalTimeMs,
+          stage3OcrTotalMs: pipelineStageDurations.ocrMs,
+          stage4AsrTotalMs: pipelineStageDurations.asrMs,
+          stage5ReconcileTotalMs: pipelineStageDurations.reconcileMs,
+          stage6ScriptMs,
+          stage7ValidationMs,
+          stage8TimingMs,
+        },
+      } : {}),
+      ...(scriptResult.translationReport ? { translationReport: scriptResult.translationReport } : {}),
+      ...(validationRes?.validationReport ? { validationReport: validationRes.validationReport } : {}),
+      ...(ttsReport ? { ttsReport } : {}),
+      ...(exportPrep?.reviewWarnings?.length ? { exportReviewWarnings: exportPrep.reviewWarnings } : {}),
+    },
+  };
+
+  report('persistScript', 99, 'កំពុងរក្សាទុក & ផ្ទៀងផ្ទាត់ទិន្នន័យ Script ចូល series.json...');
+  const resolvedSeriesId = ingestResult?.seriesId || jobSeriesId || seriesId;
+  const resolvedEpisodeId = ingestResult?.episodeId || jobEpisodeId || episodeId;
+  const { persistEpisodeScriptData } = require('../episodeService');
+  const persistRes = await persistEpisodeScriptData({
+    seriesId: resolvedSeriesId,
+    episodeId: resolvedEpisodeId,
+    expectedSeriesId: jobSeriesId || seriesId || resolvedSeriesId,
+    expectedEpisodeId: jobEpisodeId || episodeId || resolvedEpisodeId,
+    scriptData: {
+      ...resultPayload,
+      hasScript: finalizedSegments.length > 0,
+      updatedAt: Date.now(),
+    },
+    generationMode: mode,
+    status: isPipelineComplete ? 'translated' : 'review_needed',
+    seriesGenre: scriptResult.genre || genre,
+    seriesDetectedGenre: scriptResult.detectedGenre || scriptResult.genre || genre,
+    seriesSpeakerMap: updatedSeriesSpeakerMap,
+    jobId: jobId || ingestResult?.jobId,
+  });
+  console.log(`[${logContext}] ✅ Persisted ${persistRes.savedCount} script segments atomically to series.json for ${persistRes.episodeId} (status=${pipelineFinalStatus})`);
+
+  if (jobId) {
+    const completeMsg = totalChunks != null
+      ? `Successfully processed ${finalizedSegments.length} segments across ${totalChunks} chunks.`
+      : `Pipeline completed with ${finalizedSegments.length} segments.`;
+    updateJob(jobId, {
+      status: pipelineFinalStatus,
+      progress: isPipelineComplete ? 100 : 99,
+      currentStage: pipelineFinalStatus,
+      stageMessage: isPipelineComplete
+        ? completeMsg
+        : `Review needed: ${coverageReport.missingTranslationsCount || 0} missing/untranslated cue(s), ${coverageReport.ocrUnresolvedFramesCount || 0} unresolved OCR frame(s).`,
+      finalResult: resultPayload,
+    });
+  }
+
+  return resultPayload;
+}
+
+module.exports = {
+  saveVerifiedChineseSrtCheckpoint,
+  enrichAndIdentifySpeakers,
+  finalizeOcrOnlySrtPipeline,
+  finalizeStages6To10AndPersist,
+};

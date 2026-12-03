@@ -60,9 +60,10 @@ export function useUndoRedo({
     const segsToSave = customSegments !== undefined ? customSegments : (scriptData?.segments || []);
     const activeIdToSave = customActiveClipId !== undefined ? customActiveClipId : activeClipId;
 
+    // Fast shallow element clone (<0.1ms vs 20-40ms deep structuredClone on 800KB nested audio variants)
     const snapshot = {
-      videoClips: safeClone(clipsToSave || []),
-      segments: safeClone(segsToSave || []),
+      videoClips: Array.isArray(clipsToSave) ? clipsToSave.map((c) => (c && typeof c === 'object' ? { ...c } : c)) : [],
+      segments: Array.isArray(segsToSave) ? segsToSave.map((s) => (s && typeof s === 'object' ? { ...s } : s)) : [],
       activeClipId: activeIdToSave,
     };
 

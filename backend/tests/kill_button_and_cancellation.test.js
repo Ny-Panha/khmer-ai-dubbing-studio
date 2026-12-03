@@ -742,3 +742,26 @@ test('22. File Integrity: Concurrent cancellation during JSON write ensures atom
     fs.rmdirSync(tempDir);
   } catch (_) {}
 });
+
+test('23. Idempotent Stop: scoped episode/series kill after job already entered review_needed returns 200 already_stopped without 404', () => {
+  productionJobQueue.clearMemoryForTesting();
+  const settledJob = {
+    jobId: 'job_ep4_review',
+    seriesId: 'series_idempotent',
+    episodeId: 'ep_4',
+    status: JOB_STATUS.REVIEW_NEEDED,
+  };
+  productionJobQueue.inMemoryJobs.set(settledJob.jobId, settledJob);
+
+  const res = executeJobCancellation({ seriesId: 'series_idempotent', episodeId: 'ep_4', all: false });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.success, true);
+  assert.equal(res.body.status, 'already_stopped');
+  assert.equal(res.body.alreadyStopped, true);
+  assert.equal(res.body.cancelledCount, 0);
+  productionJobQueue.clearMemoryForTesting();
+
+  // singleEpisodeRunners abort path checks backend status before firing /cancel (avoids duplicate 409 when /kill already stopped job)
+  const runnerSrc = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/singleEpisodeRunners.js'), 'utf8');
+  assert.match(runnerSrc, /stillActiveOnBackend[\s\S]*\/cancel/);
+});

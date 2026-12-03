@@ -5,7 +5,6 @@ import {
 import { importSubtitlesApi } from '../../services/api';
 import { shouldSkipNonSpeechTts } from '../../utils/translationQuality';
 import { DubbingStepButton } from '../../features/dubbing-runner';
-import ChatGptSrtBridgeModal from './ChatGptSrtBridgeModal';
 import {
   GENRE_OPTIONS,
   SMART_PROMPT_CHIPS,
@@ -67,7 +66,6 @@ export default function DubbingModeTab({
   const [importErrors, setImportErrors] = useState([]);
   const [importSuccess, setImportSuccess] = useState(null);
   const [pendingImportFile, setPendingImportFile] = useState(null);
-  const [showChatGptBridge, setShowChatGptBridge] = useState(false);
   const fileInputRef = useRef(null);
 
   const [narratorGender, setNarratorGender] = useState('male');
@@ -125,10 +123,8 @@ export default function DubbingModeTab({
       activeEpisode?.generationMode ||
       activeEpisode?.scriptData?.generationMode ||
       scriptData?.generationMode;
-    if (detectedMode) {
-      setGenerationMode(detectedMode);
-    }
-  }, [activeEpisode?.generationMode, activeEpisode?.scriptData?.generationMode, scriptData?.generationMode]);
+    setGenerationMode(detectedMode || 'standard');
+  }, [activeEpisode?.id, activeEpisode?.generationMode, activeEpisode?.scriptData?.generationMode, scriptData?.generationMode]);
 
   const handleSelectSubtitleFile = (file) => {
     if (!file) return;
@@ -643,7 +639,7 @@ export default function DubbingModeTab({
               {scriptData?.translationSource === 'chatgpt_srt_bridge' || scriptData?.source === 'chatgpt_srt_bridge' ? (
                 <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(16, 185, 129, 0.14)', color: '#34d399', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(52, 211, 153, 0.32)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   <Sparkles size={11} />
-                  <span>ChatGPT SRT</span>
+                  <span>Import SRT</span>
                 </span>
               ) : scriptData?.source === 'imported_khmer_subtitles' || scriptData?.source === 'imported_subtitles' ? (
                 <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(16, 185, 129, 0.12)', color: '#34d399', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(52, 211, 153, 0.3)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -661,9 +657,9 @@ export default function DubbingModeTab({
                   <span>Fast OCR</span>
                 </span>
               ) : (
-                <span style={{ fontSize: '11px', fontWeight: 600, background: 'var(--bg-elevated-panel)', color: 'var(--text-secondary)', padding: '2px 8px', borderRadius: 4, border: '1px solid var(--border-subtle)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(168, 85, 247, 0.14)', color: '#c084fc', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(168, 85, 247, 0.32)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   <Layers size={11} />
-                  <span>Standard</span>
+                  <span>10-Step Full</span>
                 </span>
               )}
               <span style={{ fontSize: '11px', background: 'var(--bg-elevated-panel)', color: 'var(--text-secondary)', padding: '2px 8px', borderRadius: 4, border: '1px solid var(--border-subtle)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -752,51 +748,6 @@ export default function DubbingModeTab({
                 flexShrink: 0,
               }}>
                 .SRT
-              </span>
-            </button>
-
-            {/* ChatGPT 1-Click SRT Bridge Button (Free ChatGPT Web · 0 Gemini API) */}
-            <button
-              type="button"
-              data-testid="btn-open-chatgpt-bridge"
-              onClick={() => setShowChatGptBridge(true)}
-              style={{
-                width: '100%',
-                minHeight: 34,
-                marginTop: 6,
-                padding: '7px 12px',
-                borderRadius: 6,
-                border: '1px solid rgba(56, 189, 248, 0.32)',
-                background: 'rgba(56, 189, 248, 0.08)',
-                color: 'var(--text-primary)',
-                fontSize: '11.5px',
-                fontWeight: 600,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                cursor: 'pointer',
-              }}
-              title="កាត់ SRT ជាដុំ ៨០–១០០ ឃ្លា ភ្ជាប់ Master Prompt ដើម្បី Copy ប្រែតាម ChatGPT Web (ហ្វ្រី & 0 Gemini API)"
-            >
-              <span style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                <Sparkles size={13} color="#38bdf8" style={{ flexShrink: 0 }} />
-                <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  ChatGPT 1-Click SRT Bridge
-                </span>
-              </span>
-              <span style={{
-                fontSize: '10px',
-                fontFamily: 'var(--font-mono)',
-                background: 'rgba(56, 189, 248, 0.15)',
-                color: '#38bdf8',
-                border: '1px solid rgba(56, 189, 248, 0.3)',
-                padding: '2px 6px',
-                borderRadius: 4,
-                fontWeight: 700,
-                flexShrink: 0,
-              }}>
-                0 API
               </span>
             </button>
 
@@ -1148,25 +1099,46 @@ export default function DubbingModeTab({
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 7 }}>
               <button
                 type="button"
+                data-testid="standard-mode-toggle"
                 onClick={() => setGenerationMode('standard')}
                 style={{
-                  padding: '8px 10px',
+                  padding: '7px 10px',
                   borderRadius: 6,
                   border: generationMode === 'standard' ? '1.5px solid #a855f7' : '1px solid rgba(255, 255, 255, 0.08)',
                   background: generationMode === 'standard' ? 'rgba(147, 51, 234, 0.18)' : 'rgba(15, 23, 42, 0.6)',
                   cursor: 'pointer',
                   display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
+                  flexDirection: 'column',
+                  gap: 3,
                   transition: 'all 0.15s ease',
                   textAlign: 'left',
                 }}
+                title="រត់ពេញ 10-Step (OCR + SenseVoice ASR + Reconcile + តួអង្គ/ភេទ + បកប្រែខ្មែរ + Save .SRT)"
               >
-                <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '11.5px', fontWeight: 700, color: generationMode === 'standard' ? '#c084fc' : '#e2e8f0' }}>
-                  <Layers size={13} />
-                  <span>Standard Mode</span>
-                </span>
-                {generationMode === 'standard' && <Check size={13} color="#c084fc" />}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '11.5px', fontWeight: 700, color: generationMode === 'standard' ? '#c084fc' : '#e2e8f0' }}>
+                    <Layers size={13} />
+                    <span>10-Step Full</span>
+                  </span>
+                  {generationMode === 'standard' && <Check size={13} color="#c084fc" />}
+                </div>
+                <div
+                  data-testid="standard-mode-summary-pill"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    alignSelf: 'flex-start',
+                    padding: '1.5px 5px',
+                    borderRadius: 3,
+                    fontSize: '9px',
+                    fontWeight: 600,
+                    background: generationMode === 'standard' ? 'rgba(168, 85, 247, 0.22)' : 'rgba(255, 255, 255, 0.05)',
+                    color: generationMode === 'standard' ? '#e9d5ff' : '#94a3b8',
+                    border: generationMode === 'standard' ? '1px solid rgba(168, 85, 247, 0.35)' : '1px solid rgba(255, 255, 255, 0.08)',
+                  }}
+                >
+                  OCR + ASR + Reconcile + បកប្រែខ្មែរ
+                </div>
               </button>
 
               <button
@@ -1230,12 +1202,12 @@ export default function DubbingModeTab({
                   transition: 'all 0.15s ease',
                   textAlign: 'left',
                 }}
-                title="រត់ 10-Step ចាប់ Subtitle ចិន + សំឡេង SenseVoice ASR + Reconcile + តួអង្គ/ភេទ រួច Save ជា .SRT (រំលង Gemini បកប្រែខ្មែរ — រួចរាល់សម្រាប់ ChatGPT)"
+                title="រត់ 10-Step ចាប់ Subtitle ចិន + សំឡេង SenseVoice ASR + Reconcile + តួអង្គ/ភេទ រួច Save ជា .SRT (រំលង Gemini បកប្រែខ្មែរ — អាច Download ឬ Import .SRT)"
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '11.5px', fontWeight: 700, color: generationMode === 'ocr_only' ? '#34d399' : '#e2e8f0' }}>
                     <FileText size={13} />
-                    <span>Subtitle ចិន (.SRT)</span>
+                    <span>Subtitle ចិន (.SRT Only)</span>
                   </span>
                   <span
                     style={{
@@ -1248,7 +1220,7 @@ export default function DubbingModeTab({
                       border: generationMode === 'ocr_only' ? '1px solid rgba(52, 211, 153, 0.35)' : '1px solid rgba(255, 255, 255, 0.08)',
                     }}
                   >
-                    10-Step OCR+ASR · ChatGPT (Skip Translate)
+                    មិនបកប្រែ (Skip Translate)
                   </span>
                 </div>
                 {generationMode === 'ocr_only' && <Check size={13} color="#34d399" />}
@@ -1303,39 +1275,6 @@ export default function DubbingModeTab({
                   <span>{subtitleImportMode === 'khmer_direct' ? 'Import Khmer .srt (0 API)' : 'Import .srt / .json'}</span>
                 </button>
               </div>
-            </div>
-
-            {/* ChatGPT 1-Click SRT Bridge Quick Launch (State B / Empty Episode) */}
-            <div style={{ marginTop: 6 }}>
-              <button
-                type="button"
-                data-testid="btn-open-chatgpt-bridge-form"
-                onClick={() => setShowChatGptBridge(true)}
-                style={{
-                  width: '100%',
-                  padding: '6px 10px',
-                  borderRadius: 6,
-                  fontSize: '11px',
-                  fontWeight: 600,
-                  background: 'rgba(56, 189, 248, 0.1)',
-                  color: '#7DD3FC',
-                  border: '1px solid rgba(56, 189, 248, 0.32)',
-                  cursor: 'pointer',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 6,
-                }}
-                title="ផ្ទុក File .SRT កាត់ជាដុំ ៨០–១០០ ឃ្លា ភ្ជាប់ Master Prompt ប្រែតាម ChatGPT Web ដោយ 0 Gemini API"
-              >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <Sparkles size={12} color="#38bdf8" />
-                  <span>ChatGPT 1-Click SRT Bridge (ប្រែតាម ChatGPT Web)</span>
-                </span>
-                <span style={{ fontSize: '9.5px', fontFamily: 'var(--font-mono)', background: 'rgba(16, 185, 129, 0.16)', color: '#34d399', padding: '1px 6px', borderRadius: 4, fontWeight: 700 }}>
-                  0 API
-                </span>
-              </button>
             </div>
 
             {/* Import Feedback */}
@@ -1931,7 +1870,7 @@ export default function DubbingModeTab({
                 )}
                 {smoothProgress >= 100 && (
                   <div style={{ color: '#34d399', fontWeight: 700 }}>
-                    [{new Date().toLocaleTimeString()}] [100%] 🎉 Script Khmer generated successfully!
+                    [{new Date().toLocaleTimeString()}] [100%] {generationMode === 'ocr_only' ? '🎉 Chinese .SRT extracted successfully!' : '🎉 Script Khmer generated successfully!'}
                   </div>
                 )}
                 <div ref={consoleEndRef} />
@@ -1976,9 +1915,11 @@ export default function DubbingModeTab({
                 <Sparkles size={14} />
                 <span>
                   {generationMode === 'ocr_only'
-                    ? 'ចាប់ Subtitle ចិន 10-Step (.SRT · Skip Translate)'
+                    ? 'ចាប់ Subtitle ចិន (.SRT Only · Skip Translate)'
                     : (dubbingMode === 'dialogue'
-                      ? 'បកប្រែ Script សន្ទនា (Generate)'
+                      ? (generationMode === 'fast_ocr'
+                        ? 'បកប្រែ Script សន្ទនា Fast OCR (Generate)'
+                        : 'បកប្រែ Script 10-Step Full (OCR+ASR+ប្រែខ្មែរ)')
                       : 'បង្កើត Script សម្រាយរឿង (Generate)')}
                 </span>
               </>
@@ -2409,45 +2350,6 @@ export default function DubbingModeTab({
           </div>
         </div>
       )}
-
-      {/* ChatGPT 1-Click SRT Bridge Modal */}
-      <ChatGptSrtBridgeModal
-        isOpen={showChatGptBridge}
-        onClose={() => setShowChatGptBridge(false)}
-        seriesId={seriesId}
-        episodeId={episodeId}
-        activeSeries={activeSeries}
-        activeEpisode={activeEpisode}
-        scriptData={scriptData}
-        selectedGenre={selectedGenre}
-        narratorGender={narratorGender}
-        initialCustomDirection={customText}
-        onSaved={async (res, mergedSegments) => {
-          setImportErrors([]);
-          setImportSuccess(
-            res?.message ||
-            `រក្សាទុក Script ពី ChatGPT SRT Bridge ជោគជ័យ (${res?.translatedCount || mergedSegments?.length || 0} ឃ្លា · 0 API)!`
-          );
-          setGenerationMode('fast_ocr');
-          setShowRegenerateForm(false);
-          let syncedFromServer = false;
-          if (res?.persisted && typeof onRefreshSeries === 'function') {
-            try {
-              await onRefreshSeries();
-              syncedFromServer = true;
-            } catch (_) {}
-          }
-          if (!syncedFromServer && onUpdateScript && Array.isArray(res?.segments || mergedSegments)) {
-            onUpdateScript({
-              ...(scriptData || {}),
-              mode: 'fast_ocr',
-              generationMode: scriptData?.generationMode || 'fast_ocr',
-              translationSource: 'chatgpt_srt_bridge',
-              segments: res?.segments || mergedSegments,
-            });
-          }
-        }}
-      />
 
     </div>
   );

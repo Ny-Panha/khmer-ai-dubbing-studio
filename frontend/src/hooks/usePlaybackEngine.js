@@ -68,8 +68,11 @@ export function usePlaybackEngine(params) {
           if (typeof mapped === 'number' && Number.isFinite(mapped)) {
             nextTimelineTime = Math.max(lastMappedTlTimeRef.current || 0, mapped);
             lastMappedTlTimeRef.current = nextTimelineTime;
-            const nextIdx = clips.findIndex((c) => c && nextTimelineTime >= (c.start ?? 0) - 0.01 && nextTimelineTime < (c.end ?? 0));
-            if (nextIdx !== -1) lastMappedIdxRef.current = nextIdx;
+            const curC = clips[curIdx];
+            if (!(curC && nextTimelineTime >= (curC.start ?? 0) - 0.01 && nextTimelineTime < (curC.end ?? 0))) {
+              const nextIdx = clips.findIndex((c) => c && nextTimelineTime >= (c.start ?? 0) - 0.01 && nextTimelineTime < (c.end ?? 0));
+              if (nextIdx !== -1) lastMappedIdxRef.current = nextIdx;
+            }
           }
         }
         notifySubscribers(nextTimelineTime);
@@ -94,13 +97,23 @@ export function usePlaybackEngine(params) {
     };
   }, []);
 
+  const rawHandleSeek = playback.handleSeek;
+  const handleSeek = useCallback((time, options) => {
+    if (typeof time === 'number' && Number.isFinite(time)) {
+      const clamped = Math.max(0, durationRef.current > 0 ? Math.min(durationRef.current, time) : time);
+      notifySubscribers(clamped);
+    }
+    return rawHandleSeek(time, options);
+  }, [rawHandleSeek, notifySubscribers]);
+
   return useMemo(
     () => ({
       ...playback,
+      handleSeek,
       playheadTimeRef,
       subscribePlayhead,
     }),
-    [playback, subscribePlayhead]
+    [playback, handleSeek, subscribePlayhead]
   );
 }
 

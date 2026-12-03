@@ -16,6 +16,13 @@ const {
   isUsableDubbingModel,
 } = require("./geminiModelCatalog");
 const { geminiQuotaTracker } = require("./geminiQuotaTracker");
+const {
+  resolveTranslationProvider,
+  createSmartOpenAIClient,
+  resolveOpenAIPrimaryModel,
+  resolveOpenAICascadeModels,
+  extractAllOpenAIKeys,
+} = require("./openaiClientService");
 const fs = require("fs");
 const path = require("path");
 
@@ -89,6 +96,39 @@ function getGeminiClient(customApiKey) {
   return createSmartGenAIClient(customApiKey);
 }
 
+function resolveTextAiClientAndModels(customApiKey = null, options = {}) {
+  if (options.aiClient) {
+    const isOai = Boolean(options.aiClient.isOpenAI || options.aiClient.provider === 'openai');
+    const m = isOai ? resolveOpenAIPrimaryModel(options.modelName) : resolveValidModelName(options.modelName);
+    return {
+      ai: options.aiClient,
+      modelToUse: m,
+      fallbackModels: options.fallbackModels || (isOai ? resolveOpenAICascadeModels(m) : DEFAULT_MODELS),
+      providerUsed: isOai ? 'openai' : 'gemini',
+    };
+  }
+  const reqProv = options.translationProvider || 'auto';
+  const resolved = resolveTranslationProvider({ requestedProvider: reqProv });
+  if (resolved === 'openai' && extractAllOpenAIKeys().length > 0) {
+    const m = resolveOpenAIPrimaryModel(options.modelName);
+    return {
+      ai: createSmartOpenAIClient(),
+      modelToUse: m,
+      fallbackModels: options.fallbackModels || resolveOpenAICascadeModels(m),
+      providerUsed: 'openai',
+    };
+  }
+  if (String(reqProv).toLowerCase() === 'openai' || String(reqProv).toLowerCase() === 'gpt') {
+    throw new Error('OpenAI API Key មិនទាន់បានកំណត់ក្នុង backend/.env ទេ (OPENAI_API_KEY)');
+  }
+  return {
+    ai: getGeminiClient(customApiKey),
+    modelToUse: resolveValidModelName(options.modelName),
+    fallbackModels: options.fallbackModels || DEFAULT_MODELS,
+    providerUsed: 'gemini',
+  };
+}
+
 /**
  * Checks whether an error warrants cascading to the next fallback Gemini model
  * (429 quota/rate limit, 503 overload, 504 deadline exceeded, 404 retired/missing model, network timeout).
@@ -139,7 +179,7 @@ async function generateContentWithModelFallback(
       orderedModels.push(clean);
     }
   }
-  if (models === DEFAULT_MODELS) {
+  if (!ai?.isOpenAI && models === DEFAULT_MODELS) {
     orderedModels = geminiQuotaTracker.prioritizeAvailableModels(orderedModels, extractAllGeminiKeys());
   }
 
@@ -1139,8 +1179,7 @@ async function retranslateSingleDialogue(chineseText, customApiKey = null, conte
       skipTTS: true, modelUsed: 'local_non_speech',
     };
   }
-  const ai = context.aiClient || getGeminiClient(customApiKey);
-  const modelToUse = resolveValidModelName(context.modelName);
+  const { ai, modelToUse, fallbackModels } = resolveTextAiClientAndModels(customApiKey, context);
 
   const previousTranslation = (context.previousTranslation || context.previous_translation || "").trim();
   const surroundingContext = (context.context || context.surroundingContext || "").trim();
@@ -1258,7 +1297,7 @@ All three options must express exactly the same facts, names, relationships and 
         },
       }),
       {
-        models: context.fallbackModels || DEFAULT_MODELS,
+        models: fallbackModels,
         logTag: "retranslateSingleDialogue",
         timeoutMs: context.timeoutMs ?? 25000,
       }
@@ -1476,9 +1515,15 @@ Do not generate three options, explanations, headings, or alternative translatio
  * Validate 1:1 cue mapping, identifiers, and pure Khmer script for batch retranslation.
  */
 function validateCompactBatchOutput(inputLines, parsed) {
-  if (!Array.isArray(parsed)) {
+  const normalizedList = Array.isArray(parsed)
+    ? parsed
+    : (Array.isArray(parsed?.segments)
+      ? parsed.segments
+      : (Array.isArray(parsed?.items) ? parsed.items : parsed));
+  if (!Array.isArray(normalizedList)) {
     throw new Error("Invalid compact dubbing output: expected JSON array");
   }
+  parsed = normalizedList;
   if (parsed.length !== inputLines.length) {
     throw new Error(`Invalid compact dubbing output: expected ${inputLines.length} cues, got ${parsed.length}`);
   }
@@ -1644,8 +1689,10 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
   if (!Array.isArray(segments) || segments.length === 0) return segments;
   if (options.smartReview === true) return reviewCompactDialogues(segments, customApiKey, options);
 
+  const resolvedTextAi = resolveTextAiClientAndModels(customApiKey, options);
   let ai = options.aiClient || null;
-  const modelToUse = resolveValidModelName(options.modelName);
+  const modelToUse = resolvedTextAi.modelToUse;
+  const resolvedFallbackModels = resolvedTextAi.fallbackModels;
 
   const BATCH_SIZE = Number.isInteger(options.batchSize) && options.batchSize > 0 ? options.batchSize : 25;
   const updatedSegments = segments.map((s) => ({ ...s }));
@@ -1696,7 +1743,7 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
     }).filter(item => Boolean(item?.sourceChinese.trim()));
 
     if (inputLines.length === 0) continue;
-    ai ||= getGeminiClient(customApiKey);
+    ai ||= resolvedTextAi.ai;
 
     const batchPrompt = `${isCompact ? COMPACT_DUBBING_PROMPT_HEADER : `You are an expert Chinese-to-Khmer movie dubbing and subtitle translator. Translate the following Chinese dialogue into natural spoken Khmer.\n\n${EXPRESSIVE_KHMER_DUBBING_RULES}`}
 
@@ -1728,7 +1775,7 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
           },
         }),
         {
-          models: options.fallbackModels || DEFAULT_MODELS,
+          models: resolvedFallbackModels,
           logTag: "retranslateBatchDialogues",
           timeoutMs: options.timeoutMs ?? 45000,
         }
@@ -1820,7 +1867,7 @@ Return ONLY a JSON Array with the exact same ${rescueLines.length} item(s), pres
             },
           }),
           {
-            models: options.fallbackModels || DEFAULT_MODELS,
+            models: resolvedFallbackModels,
             logTag: "retranslateBatchDialogues:khmerRescue",
             timeoutMs: options.timeoutMs ?? 45000,
           }

@@ -218,3 +218,13 @@ test('parseJsonContent strips UTF-8 BOM cleanly', () => {
   assert.equal(result.segments[0].khmerText, 'សាកល្បង BOM JSON');
 });
 
+test('audioRoutes auto-disables Gemini auto-shorten for chatgpt_srt_bridge and imported_khmer_subtitles', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const audioRoutesSrc = fs.readFileSync(path.resolve(__dirname, '../routes/audioRoutes.js'), 'utf8');
+  assert.match(audioRoutesSrc, /chatgpt_srt_bridge/);
+  assert.match(audioRoutesSrc, /imported_khmer_subtitles/);
+  assert.match(audioRoutesSrc, /isZeroGeminiSource && !explicitEnableShorten/);
+});
+
+

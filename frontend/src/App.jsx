@@ -1,4 +1,4 @@
-import React, { useRef, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useRef, useCallback, useEffect, useMemo, useState, useDeferredValue } from 'react';
 import { useProxyPreview } from './hooks/useProxyPreview';
 import { useSourceProxy } from './hooks/useSourceProxy';
 import { AlertTriangle, X } from 'lucide-react';
@@ -393,6 +393,7 @@ export default function App() {
   const clipsRef = useRef({});
   const scriptDataRef = useRef(scriptData);
   scriptDataRef.current = scriptData;
+  const deferredScriptData = useDeferredValue(scriptData);
   const voiceSettingsRef = useRef(voiceSettings);
   voiceSettingsRef.current = voiceSettings;
   const [autoNextEpisode, setAutoNextEpisode] = useState(() => {
@@ -1424,7 +1425,7 @@ export default function App() {
                   onAddClipToTimeline={handleAddClipToTimeline}
                   onVideoSelected={handleVideoSelected}
                   onRemoveVideo={handleClearVideo}
-                  scriptData={scriptData}
+                  scriptData={deferredScriptData}
                   onUpdateScript={handleUpdateScript}
                   onUpdateSegments={handleUpdateTimelineSegments}
                   onGenerateScript={handleGenerateScript}
@@ -1577,7 +1578,7 @@ export default function App() {
                   currentTime={playback.currentTime}
                   subscribePlayhead={playback.subscribePlayhead}
                   isPlaying={playback.isPlaying}
-                  scriptData={scriptData}
+                  scriptData={deferredScriptData}
                   onGenerateAudio={handleGenerateAudio}
                   isGeneratingAudio={audio.isGeneratingAudio}
                   audioProgress={audio.audioProgress}

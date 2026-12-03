@@ -1012,6 +1012,11 @@ class ProductionJobQueue {
                 msg.includes('Video file not found') ||
                 msg.includes('រកមិនឃើញ File វីដេអូ') ||
                 msg.includes('Gemini API Key') ||
+                msgLower.includes('openai api key') ||
+                msgLower.includes('invalid_api_key') ||
+                msgLower.includes('incorrect api key') ||
+                msgLower.includes('bytestring') ||
+                msgLower.includes('greater than 255') ||
                 msgLower.includes('api_key') ||
                 msgLower.includes('unauthenticated') ||
                 msgLower.includes('permission_denied') ||

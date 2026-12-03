@@ -192,13 +192,34 @@ async function reconcileTimelineEvidence({
       const audioSpeech = part.spokenAudioText;
       const resolution = resolveDialogueChinese({ audioSpeech, ocrText, position: vSeg.position });
 
+      // Anchor compound-ASR partition to burned-in subtitle boundaries so an early ASR onset
+      // (e.g. bundling a preceding line's audio tail) never pulls this cue into the previous subtitle.
+      const vStart = typeof vSeg.startSec === 'number' ? vSeg.startSec : null;
+      const vEnd = typeof vSeg.endSec === 'number' ? vSeg.endSec : null;
+      let pStart = typeof part.speechStartSec === 'number' ? part.speechStartSec : (vStart ?? 0);
+      let pEnd = typeof part.speechEndSec === 'number' ? part.speechEndSec : (vEnd ?? pStart + 1.0);
+      if (vStart !== null && pStart < vStart - 0.35) {
+        pStart = vStart;
+      }
+      if (vEnd !== null && pEnd > vEnd + 0.45) {
+        pEnd = Math.max(vEnd, pStart + 0.6);
+      }
+      if (pEnd <= pStart + 0.35) {
+        pEnd = vEnd !== null && vEnd > pStart + 0.35 ? vEnd : pStart + 0.6;
+      }
+      pStart = parseFloat(pStart.toFixed(2));
+      pEnd = parseFloat(pEnd.toFixed(2));
+      const pDur = parseFloat(Math.max(0.4, pEnd - pStart).toFixed(2));
+
       merged.push({
         ...(vSeg.sourceCueId ? { sourceCueId: vSeg.sourceCueId } : {}),
-        startSec: part.speechStartSec,
-        endSec: part.speechEndSec,
-        duration: part.speechDuration,
-        sourceStartSec: part.speechStartSec,
-        sourceEndSec: part.speechEndSec,
+        startSec: pStart,
+        endSec: pEnd,
+        duration: pDur,
+        sourceStartSec: pStart,
+        sourceEndSec: pEnd,
+        ...(vStart !== null ? { visualStartSec: vStart } : {}),
+        ...(vEnd !== null ? { visualEndSec: vEnd } : {}),
         speechStartSec: part.speechStartSec,
         speechEndSec: part.speechEndSec,
         speechDuration: part.speechDuration,
@@ -404,17 +425,35 @@ async function reconcileTimelineEvidence({
 
     if (matchedAudio && bestAudioIdx !== -1) {
       usedAudioIndices.add(bestAudioIdx);
-      // Spoken audio timing is primary for speech/lip-sync; if difference with visual subtitle is small (<= 0.3s), snap to subtitle boundary
-      const audioStart = typeof matchedAudio.startSec === 'number' ? matchedAudio.startSec : (vSeg.startSec || 0);
-      const audioEnd = typeof matchedAudio.endSec === 'number' ? matchedAudio.endSec : (vSeg.endSec || audioStart + 1);
-      const sStart = (typeof vSeg.startSec === 'number' && Math.abs(vSeg.startSec - audioStart) <= 0.3)
-        ? vSeg.startSec
-        : audioStart;
-      const sEnd = (typeof vSeg.endSec === 'number' && Math.abs(vSeg.endSec - audioEnd) <= 0.3)
-        ? Math.max(vSeg.endSec, audioEnd)
-        : audioEnd;
+      // Subtitle + Spoken Audio anchor rule:
+      // - Within tight lip-sync tolerance (<= 0.35s early / <= 0.45s late), refine to actual spoken speech onset.
+      // - If ASR starts >0.35s BEFORE the burned-in subtitle appears (or overshoots >0.45s after it disappears),
+      //   clamp to the visual subtitle boundary so this cue never invades the previous/next subtitle on screen.
+      const vStart = typeof vSeg.startSec === 'number' ? vSeg.startSec : null;
+      const vEnd = typeof vSeg.endSec === 'number' ? vSeg.endSec : null;
+      const audioStart = typeof matchedAudio.startSec === 'number' ? matchedAudio.startSec : (vStart ?? 0);
+      const audioEnd = typeof matchedAudio.endSec === 'number' ? matchedAudio.endSec : (vEnd ?? audioStart + 1);
+      let sStart;
+      if (vStart !== null && Math.abs(vStart - audioStart) <= 0.3) {
+        sStart = vStart;
+      } else if (vStart !== null && audioStart < vStart - 0.35) {
+        sStart = vStart;
+      } else {
+        sStart = audioStart;
+      }
+      let sEnd;
+      if (vEnd !== null && Math.abs(vEnd - audioEnd) <= 0.3) {
+        sEnd = Math.max(vEnd, audioEnd);
+      } else if (vEnd !== null && audioEnd > vEnd + 0.45) {
+        sEnd = Math.max(vEnd, sStart + 0.6);
+      } else {
+        sEnd = audioEnd;
+      }
+      if (sEnd <= sStart + 0.35) {
+        sEnd = vEnd !== null && vEnd > sStart + 0.35 ? vEnd : sStart + 0.6;
+      }
       const dur = Math.max(0.6, parseFloat((sEnd - sStart).toFixed(2)));
-      const hangover = Math.max(0, parseFloat(((vSeg.endSec || audioEnd) - audioEnd).toFixed(2)));
+      const hangover = Math.max(0, parseFloat(((vEnd ?? audioEnd) - audioEnd).toFixed(2)));
 
       // Ground spoken dialogue in audio evidence; use OCR subtitle to corroborate/correct recognized Hanzi
       const audioSpeech = String(matchedAudio.spokenChineseText || '').trim();
@@ -428,6 +467,8 @@ async function reconcileTimelineEvidence({
         duration: dur,
         sourceStartSec: parseFloat(sStart.toFixed(2)),
         sourceEndSec: parseFloat((sStart + dur).toFixed(2)),
+        ...(vStart !== null ? { visualStartSec: vStart } : {}),
+        ...(vEnd !== null ? { visualEndSec: vEnd } : {}),
         speechStartSec: parseFloat(audioStart.toFixed(2)),
         speechEndSec: parseFloat(audioEnd.toFixed(2)),
         speechDuration: parseFloat((audioEnd - audioStart).toFixed(2)),
@@ -789,6 +830,46 @@ async function reconcileTimelineEvidence({
     });
   }
 
+  // 4.5. Subtitle-Anchored Non-Overlap Enforcement for Sequential Visual Cues:
+  // Burned-in subtitles on screen never display two different dialogue lines at the same time.
+  // When both adjacent cues carry visual subtitle evidence (visual_ocr / audio_and_ocr) and
+  // overlap due to ASR drift or linger tail, resolve a clean non-overlapping cut boundary so
+  // Step 1 outputs exact sequential speaking slots (preserving distinct OCR vs ASR conflict pairs).
+  const hasVisualEvidence = (seg) =>
+    Boolean(seg && (seg.evidenceSource === 'visual_ocr' || seg.evidenceSource === 'audio_and_ocr' || seg.evidenceType === 'fused_visual_audio' || seg.evidenceType === 'visual_only'));
+  for (let i = 1; i < deduplicated.length; i++) {
+    const prev = deduplicated[i - 1];
+    const cur = deduplicated[i];
+    if (!hasVisualEvidence(prev) || !hasVisualEvidence(cur)) continue;
+    if (prev.endSec <= cur.startSec + 0.02) continue;
+
+    const minCueDur = 0.4;
+    const curVisualStart = typeof cur.visualStartSec === 'number' ? cur.visualStartSec : null;
+    let boundary;
+    if (curVisualStart !== null && curVisualStart >= prev.startSec + minCueDur) {
+      boundary = Math.max(cur.startSec, Math.min(curVisualStart, cur.endSec - minCueDur));
+    } else if (cur.startSec >= prev.startSec + minCueDur) {
+      boundary = cur.startSec;
+    } else {
+      boundary = parseFloat((prev.startSec + minCueDur).toFixed(2));
+    }
+
+    boundary = parseFloat(boundary.toFixed(2));
+    prev.endSec = boundary;
+    prev.sourceEndSec = boundary;
+    prev.duration = parseFloat(Math.max(minCueDur, prev.endSec - prev.startSec).toFixed(2));
+
+    if (cur.startSec < boundary) {
+      cur.startSec = boundary;
+      cur.sourceStartSec = boundary;
+      if (cur.endSec < cur.startSec + minCueDur) {
+        cur.endSec = parseFloat((cur.startSec + minCueDur).toFixed(2));
+        cur.sourceEndSec = cur.endSec;
+      }
+      cur.duration = parseFloat(Math.max(minCueDur, cur.endSec - cur.startSec).toFixed(2));
+    }
+  }
+
   // 5. Inspect for Legitimate Silence vs Suspicious Gaps
   const gaps = [];
   if (deduplicated.length > 0) {
@@ -957,7 +1038,22 @@ function corroborateOcrCuesWithAsr(ocrCues = [], audioSegments = []) {
     }
   }
 
-  return { cues: merged, corroboratedCount, healedCount, mergedFlickerCount };
+  // Drop non-spoken watermark / promo / decorative metadata cues that survived into OCR+ASR output
+  const cleanCues = merged.filter((cue) => {
+    const zh = String(cue.originalChineseText || cue.chineseText || cue.textZh || '').trim();
+    if (!zh) return false;
+    const cat = classifyTextEvent({
+      text: zh,
+      textCategory: cue.textCategory,
+      position: cue.position || 'bottom_subtitle',
+      orientation: cue.orientation || 'horizontal',
+      textRegion: cue.textRegion || 'center_bottom',
+      deliveryType: cue.deliveryType || 'dialogue',
+    });
+    return !isNonSpokenMetadataCategory(cat);
+  });
+
+  return { cues: cleanCues, corroboratedCount, healedCount, mergedFlickerCount };
 }
 
 module.exports = {

@@ -70,7 +70,8 @@ function atomicWriteSeriesJson(filePath, data) {
     `.tmp_${path.basename(filePath)}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
   );
 
-  fs.writeFileSync(tempPath, JSON.stringify(data), 'utf8');
+  const jsonStr = JSON.stringify(data);
+  fs.writeFileSync(tempPath, jsonStr, 'utf8');
 
   try {
     if (fs.existsSync(filePath)) {
@@ -88,6 +89,7 @@ function atomicWriteSeriesJson(filePath, data) {
       throw copyErr;
     }
   }
+  return jsonStr;
 }
 
 function sanitizeProjectName(name) {
@@ -655,6 +657,46 @@ function getSeriesMetadata(seriesId, options = {}) {
 }
 
 /**
+ * Return lightweight disk/cache stamp (mtimeMs + size) for instant ETag / response caching
+ * without reading or hashing multi-megabyte series.json files.
+ */
+function getSeriesCacheStamp(seriesId, options = {}) {
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const projectsDir = options.projectsDir || PROJECTS_DIR;
+  const cacheKey = buildSeriesCacheKey(cleanSeries, projectsDir);
+  const metaPath = path.join(projectsDir, cleanSeries, 'series.json');
+  try {
+    const stat = fs.statSync(metaPath);
+    return `${cleanSeries}:${Math.floor(stat.mtimeMs)}:${stat.size}`;
+  } catch (_) {
+    const cached = seriesMetadataCache.get(cacheKey);
+    if (cached) {
+      return `${cleanSeries}:${Math.floor(cached.mtimeMs || 0)}:${cached.size || 0}`;
+    }
+    return `${cleanSeries}:0:0`;
+  }
+}
+
+/**
+ * Strip duplicate scriptData.script mirror when scriptData.segments is already populated,
+ * preventing multi-megabyte double serialization in series.json.
+ */
+function compactRedundantEpisodeScriptCopies(seriesObj) {
+  if (!seriesObj || !Array.isArray(seriesObj.episodes)) return seriesObj;
+  for (const ep of seriesObj.episodes) {
+    if (
+      ep?.scriptData &&
+      Array.isArray(ep.scriptData.segments) &&
+      ep.scriptData.segments.length > 0 &&
+      Object.prototype.hasOwnProperty.call(ep.scriptData, 'script')
+    ) {
+      delete ep.scriptData.script;
+    }
+  }
+  return seriesObj;
+}
+
+/**
  * Save series metadata to series.json (Atomic write + Compact JSON + cache update)
  */
 function saveSeriesMetadata(series, options = {}) {
@@ -665,7 +707,9 @@ function saveSeriesMetadata(series, options = {}) {
   const seriesDir = path.join(projectsDir, cleanSeries);
   if (!fs.existsSync(seriesDir)) fs.mkdirSync(seriesDir, { recursive: true });
 
-  const sanitized = options.skipSanitize ? series : sanitizeSeriesEpisodes(series);
+  const sanitized = compactRedundantEpisodeScriptCopies(
+    options.skipSanitize ? series : sanitizeSeriesEpisodes(series)
+  );
   const metaPath = path.join(seriesDir, 'series.json');
   atomicWriteSeriesJson(metaPath, sanitized);
   try {
@@ -689,8 +733,9 @@ function saveSeriesMetadata(series, options = {}) {
 
 /**
  * Concurrency-safe read-modify-write helper for series.json.
- * Forces fresh disk read immediately before executing synchronous mutator,
- * preventing concurrent pipeline jobs from clobbering sibling episodes.
+ * Uses stat-verified (mtimeMs + size) in-memory cache to avoid re-reading/parsing
+ * multi-megabyte series.json + scanning all episode audio directories on every mutation,
+ * while still automatically re-reading from disk if any external write touched series.json.
  *
  * @param {string} seriesId
  * @param {Function} mutatorFn - (freshSeries) => boolean|void|object (return false to skip write)
@@ -698,10 +743,23 @@ function saveSeriesMetadata(series, options = {}) {
 function updateSeriesMetadata(seriesId, mutatorFn, options = {}) {
   if (!seriesId || typeof mutatorFn !== 'function') return false;
   const cleanSeries = sanitizeProjectName(seriesId);
-  const freshSeries = getSeriesMetadata(cleanSeries, { ...options, forceDisk: !options.useStatCache });
+  const projectsDir = options.projectsDir || PROJECTS_DIR;
+  const cacheKey = buildSeriesCacheKey(cleanSeries, projectsDir);
+  const freshSeries = getSeriesMetadata(cleanSeries, {
+    ...options,
+    forceDisk: Boolean(options.forceDisk),
+    skipHydration: options.skipHydration !== false,
+  });
   if (!freshSeries) return false;
 
-  const outcome = mutatorFn(freshSeries);
+  let outcome;
+  try {
+    outcome = mutatorFn(freshSeries);
+  } catch (err) {
+    // Invalidate cache if mutator partially mutated freshSeries before throwing
+    seriesMetadataCache.delete(cacheKey);
+    throw err;
+  }
   if (outcome === false) {
     return freshSeries;
   }
@@ -1030,7 +1088,9 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
       return saveSeriesMetadata(cleanedNewSeries, { projectsDir });
     }
 
-    const diskSeries = getSeriesMetadata(cleanSeries, { forceDisk: true, projectsDir });
+    // Stat-verified (mtimeMs + size) cache avoids re-parsing 40MB+ JSON and scanning
+    // all episode audio folders on every frontend auto-save when disk hasn't changed externally.
+    const diskSeries = getSeriesMetadata(cleanSeries, { projectsDir, skipHydration: true });
     const diskEpisodes = Array.isArray(diskSeries?.episodes) ? diskSeries.episodes : [];
     const diskEpMap = new Map(diskEpisodes.map((ep) => [sanitizeEpisodeId(ep.id), ep]));
 
@@ -2324,6 +2384,7 @@ module.exports = {
   sanitizeRenderedVideoRef,
   ensureEpisodeDirectories,
   getSeriesMetadata,
+  getSeriesCacheStamp,
   saveSeriesMetadata,
   updateSeriesMetadata,
   withSeriesMetadataLock,

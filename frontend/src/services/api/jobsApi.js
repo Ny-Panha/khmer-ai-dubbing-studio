@@ -135,6 +135,7 @@ export async function startRepairBrokenJobApi({
   episodeId = null,
   apiKey = null,
   modelName = null,
+  translationProvider = 'auto',
 } = {}) {
   const res = await fetch('/api/jobs/repair-broken', {
     method: 'POST',
@@ -145,6 +146,7 @@ export async function startRepairBrokenJobApi({
       episodeId,
       apiKey,
       modelName,
+      translationProvider,
     }),
   });
   return await parseResponseJson(res, 'Failed to enqueue repair broken job');

@@ -74,6 +74,7 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
         recapStyle: norm.recapStyle,
         genre: norm.genre,
         narratorGender: norm.narratorGender,
+        translationProvider: norm.translationProvider || 'auto',
         customPrompt: norm.customPrompt,
         seriesGlossary: norm.seriesGlossary,
         force: norm.force,
@@ -111,15 +112,25 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
         percent: 5,
         ocrOnly: Boolean(norm.ocrOnly),
         generationMode: norm.generationMode,
-        stageMessage: norm.ocrOnly ? '📄 Subtitle ចិន 10-Step (.SRT · OCR + SenseVoice ASR)...' : 'ចាប់ផ្ដើមបកប្រែ Script (Gemini AI)...',
-        message: norm.ocrOnly ? '📄 Subtitle ចិន 10-Step (.SRT · OCR + SenseVoice ASR)...' : 'ចាប់ផ្ដើមបកប្រែ Script (Gemini AI)...',
+        stageMessage: norm.ocrOnly
+          ? '📄 Subtitle ចិន (.SRT Only · OCR + SenseVoice ASR)...'
+          : (norm.generationMode === 'fast_ocr'
+            ? '⚡ ចាប់ផ្ដើមបកប្រែ Script (Fast OCR)...'
+            : '🎯 ចាប់ផ្ដើម 10-Step Full (OCR + SenseVoice ASR + បកប្រែខ្មែរ)...'),
+        message: norm.ocrOnly
+          ? '📄 Subtitle ចិន (.SRT Only · OCR + SenseVoice ASR)...'
+          : (norm.generationMode === 'fast_ocr'
+            ? '⚡ ចាប់ផ្ដើមបកប្រែ Script (Fast OCR)...'
+            : '🎯 ចាប់ផ្ដើម 10-Step Full (OCR + SenseVoice ASR + បកប្រែខ្មែរ)...'),
         logs: [
           {
             time: new Date().toLocaleTimeString(),
             progress: 5,
             message: norm.ocrOnly
-              ? `📄 ចាប់ផ្ដើមចាប់ Subtitle ចិន 10-Step (.SRT · OCR + SenseVoice ASR) [EP${ep.episodeNumber || ep.id}]...`
-              : `📝 ចាប់ផ្ដើមវិភាគវីដេអូ & បកប្រែ Script [EP${ep.episodeNumber || ep.id}]...`,
+              ? `📄 ចាប់ផ្ដើមចាប់ Subtitle ចិន (.SRT Only · OCR + SenseVoice ASR) [EP${ep.episodeNumber || ep.id}]...`
+              : (norm.generationMode === 'fast_ocr'
+                ? `⚡ ចាប់ផ្ដើម Fast OCR & បកប្រែ Script [EP${ep.episodeNumber || ep.id}]...`
+                : `🎯 ចាប់ផ្ដើម 10-Step Full (OCR + ASR + បកប្រែខ្មែរ) [EP${ep.episodeNumber || ep.id}]...`),
           },
         ],
         isDone: false,
@@ -131,16 +142,32 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
   // Poll until 100% completed on disk
   let lastLoggedProgress = -1;
   while (!signal?.aborted) {
-    await new Promise((r) => setTimeout(r, 1500));
+    await new Promise((resolve) => {
+      if (signal?.aborted) return resolve();
+      const timer = setTimeout(() => {
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, 1500);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
     if (signal?.aborted) {
       try {
-        const cancelRes = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ seriesId, episodeId: ep.id }),
-        });
-        if (!cancelRes.ok) {
-          console.warn(`[DubbingRunner] Cancellation request for job ${jobId} returned HTTP ${cancelRes.status}`);
+        const latestStatusRes = await getJobStatus(jobId, { seriesId, episodeId: ep.id }).catch(() => null);
+        const latestStatus = latestStatusRes?.status || latestStatusRes?.job?.status;
+        const stillActiveOnBackend = !latestStatus || ['running', 'queued', 'processing', 'recovering'].includes(latestStatus);
+        if (stillActiveOnBackend) {
+          const cancelRes = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ seriesId, episodeId: ep.id }),
+          });
+          if (!cancelRes.ok && cancelRes.status !== 409 && cancelRes.status !== 404) {
+            console.warn(`[DubbingRunner] Cancellation request for job ${jobId} returned HTTP ${cancelRes.status}`);
+          }
         }
       } catch (cancelErr) {
         console.error(`[DubbingRunner] Error cancelling job ${jobId}:`, cancelErr.message);
@@ -209,13 +236,34 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
       }));
       return createStepResult({ status: STEP_STATUS.COMPLETED, jobId, data: st });
     }
-    if (curStatus === 'failed' || curStatus === 'review_needed') {
-      const isReview = curStatus === 'review_needed';
-      const rawErr =
-        st?.error ||
-        st?.job?.error ||
-        (isReview ? (stageMsg || 'Translation / OCR requires review') : (stageMsg || 'Translation failed'));
-      console.error(`[Translate 📝] ❌ EP${ep.episodeNumber || ep.id} ${isReview ? 'ត្រូវការផ្ទៀងផ្ទាត់ (Review Needed)' : 'បរាជ័យ'}:`, rawErr);
+    if (curStatus === 'review_needed') {
+      const reviewMsg = stageMsg || st?.error || st?.job?.error || 'Translation / OCR requires review';
+      console.warn(`[Translate 📝] ⚠️ EP${ep.episodeNumber || ep.id} រក្សាទុករួច តែត្រូវការផ្ទៀងផ្ទាត់ (Review Needed):`, reviewMsg);
+      setRunnerLiveStats((prev) => ({
+        ...prev,
+        translate: {
+          ...prev.translate,
+          [ep.id]: {
+            ...(prev.translate?.[ep.id] || {}),
+            percent: 99,
+            isDone: true,
+            isFailed: false,
+            reviewNeeded: true,
+            stageMessage: `⚠️ ត្រូវការជួសជុល: ${reviewMsg}`,
+            message: `⚠️ ត្រូវការជួសជុល: ${reviewMsg}`,
+          },
+        },
+      }));
+      return createStepResult({
+        status: STEP_STATUS.REVIEW_NEEDED,
+        jobId,
+        data: st,
+        error: reviewMsg,
+      });
+    }
+    if (curStatus === 'failed') {
+      const rawErr = st?.error || st?.job?.error || stageMsg || 'Translation failed';
+      console.error(`[Translate 📝] ❌ EP${ep.episodeNumber || ep.id} បរាជ័យ:`, rawErr);
       setRunnerLiveStats((prev) => ({
         ...prev,
         translate: {
@@ -223,8 +271,8 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
           [ep.id]: {
             ...(prev.translate?.[ep.id] || {}),
             isFailed: true,
-            stageMessage: isReview ? `ត្រូវការផ្ទៀងផ្ទាត់: ${rawErr}` : `បរាជ័យ: ${rawErr}`,
-            message: isReview ? `ត្រូវការផ្ទៀងផ្ទាត់: ${rawErr}` : `បរាជ័យ: ${rawErr}`,
+            stageMessage: `បរាជ័យ: ${rawErr}`,
+            message: `បរាជ័យ: ${rawErr}`,
           },
         },
       }));
@@ -233,7 +281,6 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
         jobId,
         error: rawErr,
         success: false,
-        isReviewNeeded: isReview,
       });
     }
   }
@@ -266,6 +313,7 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
     seriesId,
     targetEpisodeIds: [ep.id],
     modelName: options.modelName || 'gemini-3.8-flash',
+    translationProvider: norm?.translationProvider || options?.translationProvider || 'auto',
     repairText: true,
     repairVoice: false,
     skipTts: true,
@@ -453,6 +501,15 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   }, 1200);
 
   let ttsRes;
+  const epTransSrc = String(ep?.translationSource || ep?.scriptData?.translationSource || ep?.scriptData?.source || '').trim().toLowerCase();
+  const isZeroGeminiTts =
+    epTransSrc === 'chatgpt_srt_bridge' ||
+    epTransSrc === 'imported_khmer_subtitles' ||
+    epTransSrc === 'khmer_direct' ||
+    (Array.isArray(segments) && segments.length > 0 && segments.every((s) => {
+      const src = String(s?.translationSource || s?.source || '').trim().toLowerCase();
+      return src === 'chatgpt_srt_bridge' || src === 'imported_khmer_subtitles' || src === 'khmer_direct';
+    }));
   try {
     ttsRes = await generateAudioApi({
       segments,
@@ -463,6 +520,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
       videoId,
       speakerMap,
       forceRegen: norm.forceRegen,
+      ...(isZeroGeminiTts ? { disableAiAutoShorten: true, isZeroGemini: true } : {}),
       signal,
     });
   } finally {
@@ -514,8 +572,10 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     }
   }
   if (failedCount > 0) {
+    const succeededCount = Math.max(0, segments.length - failedCount);
+    const isPartialSuccess = succeededCount > 0;
     const partialPct = segments.length > 0
-      ? Math.round(((segments.length - failedCount) / segments.length) * 100)
+      ? Math.round((succeededCount / segments.length) * 100)
       : 0;
     setRunnerLiveStats((prev) => ({
       ...prev,
@@ -539,7 +599,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
       },
     }));
     return createStepResult({
-      status: STEP_STATUS.FAILED,
+      status: isPartialSuccess ? STEP_STATUS.REVIEW_NEEDED : STEP_STATUS.FAILED,
       error: `${failedCount} segments failed TTS synthesis`,
       data: ttsRes,
     });

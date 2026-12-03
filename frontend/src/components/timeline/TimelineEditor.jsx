@@ -595,7 +595,7 @@ function TimelineEditor({
           pendingVoiceDragSeekRef.current = null;
           return;
         }
-        if (lastVoiceDragSeekRef.current !== null && Math.abs(pending.time - lastVoiceDragSeekRef.current) < 0.01) {
+        if (lastVoiceDragSeekRef.current !== null && Math.abs(pending.time - lastVoiceDragSeekRef.current) < 0.035) {
           pendingVoiceDragSeekRef.current = null;
           return;
         }
@@ -704,79 +704,26 @@ function TimelineEditor({
     );
   }, []);
 
-  // Auto-follow playhead line |: Update selected segment and Inspector when playhead moves across speaking segments
-  // Normal playback following while playing tracks segments; while PAUSED, manual click selection is authoritative
+  // Live playback clip highlight is handled with zero React re-renders inside subscribePlayhead
+  // (direct DOM `.selected` swap) and committed back to React/Inspector once on pause.
+  // Keep this effect strictly as a no-op guard during playback so 5Hz currentTime ticks never
+  // call setSelectedAudioId/setSelectedSubId and force TimelineTracksCanvas re-renders.
   useEffect(() => {
-    // While PAUSED, playback sync must never change selection or override user click
-    if (!isPlaying) return;
-
+    if (isPlaying) return;
     if (!scriptSegments || scriptSegments.length === 0 || !Number.isFinite(currentTime) || dragState || isScrubbing || isScrubbingRef.current) return;
 
-    // Preserve explicit segment selection (from "3. Subs" click or timeline clip click) across
-    // 0.01s codec seek rounding or adjacent-segment overlaps while paused at that target time.
     const lock = manualFocusLockRef.current;
     if (lock) {
       const delta = Math.abs(currentTime - lock.targetTime);
-      const withinSeekSettle = !isPlaying && Date.now() < lock.expiresAt && delta <= 0.35;
-      const parkedOnTarget = !isPlaying && delta <= 0.12;
+      const withinSeekSettle = Date.now() < lock.expiresAt && delta <= 0.35;
+      const parkedOnTarget = delta <= 0.12;
       if (withinSeekSettle || parkedOnTarget) {
         lastPlayheadSegKeyRef.current = lock.segKey;
         return;
       }
       manualFocusLockRef.current = null;
     }
-
-    const isEditingText = isEditingInspectorText();
-
-    // Resolve segment at currentTime using deterministic boundary logic
-    const activeSeg = resolveSegmentAtTime(scriptSegments, currentTime);
-
-    if (activeSeg) {
-      const segKey = activeSeg._uid || (activeSeg.id !== undefined && activeSeg.id !== null ? activeSeg.id : scriptSegments.indexOf(activeSeg));
-      const isNewSegment = String(segKey) !== String(lastPlayheadSegKeyRef.current);
-
-      if (isNewSegment) {
-        // Guard: Do not change selection if user is actively typing in a text field or textarea in the Inspector
-        if (isEditingText) {
-          followSyncSkippedDueToEditingRef.current = true;
-          return;
-        }
-
-        lastPlayheadSegKeyRef.current = segKey;
-
-        // Auto-follow playhead: Update selected segment and Inspector as dialogue plays.
-        // During active playback, track local selection so timeline tracks highlight without triggering
-        // expensive top-level React re-renders of VoiceSettings and MediaLibrary on every segment boundary.
-        // On pause, the current playhead segment is synced to onSelectSegment.
-        if (String(selectedSegmentIdRef.current) !== String(segKey)) {
-          selectedSegmentIdRef.current = segKey;
-          setSelectedAudioId(segKey);
-          setSelectedSubId(segKey);
-        }
-
-        if (!isPlaying) {
-          if (String(lastSyncedInspectorIdRef.current) !== String(segKey)) {
-            lastSyncedInspectorIdRef.current = segKey;
-            if (onSelectSegment) {
-              onSelectSegment(segKey);
-            }
-          }
-        }
-
-        // When following video cuts during playback, track active video clip (without triggering playback seek)
-        if (isPlaying && selectedClipKind === 'video' && onSelectClip && videoClips && videoClips.length > 0) {
-          const matchClip = videoClips.find(c => doesClipMatchSegment(c, activeSeg));
-          if (matchClip) {
-            onSelectClip(matchClip.id, false);
-          }
-        }
-      }
-    } else {
-      // In gaps, clear playhead anchor so when next segment begins it is recognized as a new segment
-      lastPlayheadSegKeyRef.current = null;
-    }
-    // In gaps, preserve current selection so Inspector never disappears unexpectedly
-  }, [currentTime, scriptSegments, dragState, isScrubbing, isPlaying, onSelectSegment, isEditingInspectorText]);
+  }, [currentTime, scriptSegments, dragState, isScrubbing, isPlaying]);
 
   const selectedClipKindRef = useRef(selectedClipKind);
   selectedClipKindRef.current = selectedClipKind;
@@ -822,13 +769,19 @@ function TimelineEditor({
           lastPlayheadSegKeyRef.current = segKey;
           if (String(selectedSegmentIdRef.current) !== String(segKey)) {
             selectedSegmentIdRef.current = segKey;
-            setSelectedAudioId(segKey);
-            setSelectedSubId(segKey);
-          }
-          if (selectedClipKindRef.current === 'video' && onSelectClipRef.current && videoClipsRef.current?.length > 0) {
-            const matchClip = videoClipsRef.current.find((c) => doesClipMatchSegment(c, activeSeg));
-            if (matchClip) {
-              onSelectClipRef.current(matchClip.id, false);
+            // Direct DOM class swap during active playback: zero React re-renders of 4,300+ lines
+            // at every clip boundary (React selection & Inspector sync cleanly on pause).
+            const container = timelineBodyRef.current;
+            if (container) {
+              const prevSelected = container.querySelectorAll('.voice-segment-block.selected, .subtitle-segment-block.selected');
+              for (let i = 0; i < prevSelected.length; i++) {
+                prevSelected[i].classList.remove('selected');
+              }
+              const escapedKey = String(segKey).replace(/["\\]/g, '\\$&');
+              const nextSelected = container.querySelectorAll(`[data-seg-key="${escapedKey}"]`);
+              for (let i = 0; i < nextSelected.length; i++) {
+                nextSelected[i].classList.add('selected');
+              }
             }
           }
         }
@@ -839,7 +792,7 @@ function TimelineEditor({
     });
   }, [isPlaying, subscribePlayhead, isEditingInspectorText]);
 
-  // Synchronize paused playhead segment to onSelectSegment when transitioning from playing to paused
+  // Synchronize paused playhead segment to timeline selection & Inspector when transitioning from playing to paused
   const wasPlayingSyncRef = useRef(false);
   useEffect(() => {
     if (wasPlayingSyncRef.current && !isPlaying && !dragState && !isScrubbing) {
@@ -849,9 +802,18 @@ function TimelineEditor({
         ? (activeSeg._uid || (activeSeg.id !== undefined && activeSeg.id !== null ? activeSeg.id : scriptSegments.indexOf(activeSeg)))
         : selectedSegmentIdRef.current;
       if (resolvedKey !== null && resolvedKey !== undefined) {
+        selectedSegmentIdRef.current = resolvedKey;
+        setSelectedAudioId(resolvedKey);
+        setSelectedSubId(resolvedKey);
         if (String(lastSyncedInspectorIdRef.current) !== String(resolvedKey)) {
           lastSyncedInspectorIdRef.current = resolvedKey;
           onSelectSegment?.(resolvedKey);
+        }
+        if (activeSeg && selectedClipKindRef.current === 'video' && onSelectClipRef.current && videoClipsRef.current?.length > 0) {
+          const matchClip = videoClipsRef.current.find((c) => doesClipMatchSegment(c, activeSeg));
+          if (matchClip) {
+            onSelectClipRef.current(matchClip.id, false);
+          }
         }
       }
     }
@@ -1964,29 +1926,69 @@ function TimelineEditor({
 
 
   // 1. Pure 60FPS Hardware GPU Playhead Animation & 1:1 In-Sync Smooth Center Scroll
+  const containerClientWidthRef = useRef(0);
+  useEffect(() => {
+    const el = timelineBodyRef.current;
+    if (!el) return undefined;
+    const syncWidth = () => {
+      containerClientWidthRef.current = el.clientWidth || 0;
+    };
+    syncWidth();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(syncWidth);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', syncWidth, { passive: true });
+    return () => window.removeEventListener('resize', syncWidth);
+  }, []);
+
   useEffect(() => {
     if (!isPlaying) return;
 
     let animId;
-    let lastVideoTime = videoRef?.current?.currentTime || 0;
+    const initV = videoRef?.current;
+    let smoothSrcTime = Number.isFinite(initV?.currentTime) ? initV.currentTime : 0;
     let lastPerfTime = performance.now();
+    // Cache scroll geometry once per playback start (avoid forced synchronous layout read-after-write at 60Hz)
+    const initContainer = timelineBodyRef.current;
+    let cachedClientWidth = containerClientWidthRef.current || (initContainer ? initContainer.clientWidth : 0);
+    let cachedMaxScroll = initContainer ? Math.max(0, (initContainer.scrollWidth || 0) - cachedClientWidth) : 0;
+    let lastKnownScrollLeft = initContainer ? Math.round(initContainer.scrollLeft || 0) : 0;
+    let geomRefreshCounter = 0;
+    // Reset monotonic clamp if user seeked backward before resuming play
+    const curTl = Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : 0;
+    if (curTl < (rafLastMappedTimeRef.current || 0) - 0.05) {
+      rafLastMappedTimeRef.current = curTl;
+      rafActiveClipIdxRef.current = 0;
+    }
 
     const updatePlayheadAndScroll = () => {
       try {
         const v = videoRef?.current;
         if (v && playheadRef.current) {
           const nowPerf = performance.now();
-          const srcNow = v.currentTime;
+          const dtSec = Math.min(0.05, Math.max(0, (nowPerf - lastPerfTime) / 1000));
+          lastPerfTime = nowPerf;
+          const srcNow = Number.isFinite(v.currentTime) ? v.currentTime : 0;
 
-          // Re-anchor interpolation whenever video decoder advances to new frame
-          if (Math.abs(srcNow - lastVideoTime) > 0.001) {
-            lastVideoTime = srcNow;
-            lastPerfTime = nowPerf;
+          // Smooth phase-locked wall-clock interpolation while video is actively decoding;
+          // Deadzone avoids 24fps/30fps sawtooth pull-back between video frame decodes,
+          // while resetting cleanly on pause, seek, or sustained buffer underrun.
+          if (v.paused || v.seeking || v.readyState < 2) {
+            smoothSrcTime = srcNow;
+          } else {
+            const rate = v.playbackRate || 1;
+            const deadzoneSec = Math.max(0.065, 0.055 * rate);
+            const snapThresholdSec = Math.max(0.25, 0.2 * rate);
+            smoothSrcTime += dtSec * rate;
+            const drift = srcNow - smoothSrcTime;
+            if (Math.abs(drift) > snapThresholdSec) {
+              smoothSrcTime = srcNow;
+            } else if (Math.abs(drift) > deadzoneSec) {
+              smoothSrcTime += drift * 0.05;
+            }
           }
-
-          // Sub-frame interpolation between 24/30fps decoder ticks for buttery-smooth 60fps playhead motion
-          const elapsedSinceAnchor = ((nowPerf - lastPerfTime) / 1000) * (v.playbackRate || 1);
-          const smoothSrcTime = v.paused ? srcNow : Math.min(srcNow + 0.08, lastVideoTime + Math.max(0, elapsedSinceAnchor));
 
           const currentPps = ppsRef.current || pps || 45;
           const currentClips = videoClipsRef.current || videoClips || [];
@@ -2048,37 +2050,42 @@ function TimelineEditor({
           }
 
           const currentX = tlTime * currentPps;
-
-          // Direct hardware GPU transform: silky-smooth 60 FPS without React re-render lag!
-          playheadRef.current.style.transform = `translate3d(${currentX}px, 0, 0)`;
-
-          if (playheadTimeTextRef.current) {
-            const nextPlayheadText = formatMinSec(tlTime);
-            if (playheadTimeTextRef.current.textContent !== nextPlayheadText) {
-              playheadTimeTextRef.current.textContent = nextPlayheadText;
-            }
-          }
+          let renderPlayheadX = currentX;
 
           // Smart Professional Auto-Follow Viewport Bounds (Center-Lock Style)
-          // Keeps playhead locked at 50% viewport center once it advances past the center line
+          // Pure write-only scroll updates (ZERO read-after-write forced synchronous layout reflows at 60Hz).
           if (autoCenter && timelineBodyRef.current && !isScrubbing && !dragState) {
             const container = timelineBodyRef.current;
-            const clientWidth = container.clientWidth;
-            if (clientWidth > 0) {
+            if ((geomRefreshCounter++ & 63) === 0) {
+              cachedClientWidth = containerClientWidthRef.current || container.clientWidth || cachedClientWidth;
+              cachedMaxScroll = Math.max(0, (container.scrollWidth || 0) - cachedClientWidth);
+            }
+            if (cachedClientWidth > 0) {
               const playheadAbsoluteX = currentX + TRACK_HEADER_WIDTH;
-              const rightThreshold = clientWidth / 2;
-              const screenX = playheadAbsoluteX - container.scrollLeft;
+              const rightThreshold = cachedClientWidth / 2;
+              const screenX = playheadAbsoluteX - lastKnownScrollLeft;
 
               if (screenX > rightThreshold || playheadAbsoluteX > rightThreshold) {
-                const targetScroll = Math.round(playheadAbsoluteX - rightThreshold);
-                if (Math.abs(container.scrollLeft - targetScroll) >= 1) {
-                  container.scrollLeft = targetScroll;
+                const rawTarget = Math.max(0, playheadAbsoluteX - rightThreshold);
+                const nextScroll = cachedMaxScroll > 0
+                  ? Math.min(cachedMaxScroll, Math.round(rawTarget))
+                  : Math.round(rawTarget);
+                if (nextScroll !== lastKnownScrollLeft) {
+                  container.scrollLeft = nextScroll;
+                  lastKnownScrollLeft = nextScroll;
                 }
-              } else if (container.scrollLeft > 0) {
+                if (nextScroll > 0 && Math.abs(nextScroll - rawTarget) < 2) {
+                  renderPlayheadX = nextScroll + rightThreshold - TRACK_HEADER_WIDTH;
+                }
+              } else if (lastKnownScrollLeft > 0) {
                 container.scrollLeft = 0;
+                lastKnownScrollLeft = 0;
               }
             }
           }
+
+          // Direct hardware GPU transform: silky-smooth 60 FPS without React re-render lag!
+          playheadRef.current.style.transform = `translate3d(${renderPlayheadX.toFixed(1)}px, 0, 0)`;
         }
       } catch (err) {
         console.warn('[Timeline RAF] Safe playhead error suppression:', err);
@@ -2212,7 +2219,10 @@ function TimelineEditor({
     const container = timelineBodyRef.current;
     if (!container || !episodeViewKey) return undefined;
 
-    const onScroll = () => schedulePersistViewState();
+    const onScroll = () => {
+      if (isPlayingRef.current) return;
+      schedulePersistViewState();
+    };
     const onBeforeUnload = () => flushEpisodeViewState();
 
     container.addEventListener('scroll', onScroll, { passive: true });
@@ -2231,11 +2241,11 @@ function TimelineEditor({
     };
   }, [episodeViewKey, schedulePersistViewState, flushEpisodeViewState]);
 
-  // A4. Persist whenever playhead time or zoom changes (once episode restore is complete)
+  // A4. Persist whenever playhead time or zoom changes (once episode restore is complete; deferred while playing)
   useEffect(() => {
-    if (!episodeViewKey || restoredEpisodeKeyRef.current !== episodeViewKey) return;
+    if (!episodeViewKey || restoredEpisodeKeyRef.current !== episodeViewKey || isPlaying) return;
     schedulePersistViewState();
-  }, [episodeViewKey, currentTime, zoom, schedulePersistViewState]);
+  }, [episodeViewKey, currentTime, zoom, isPlaying, schedulePersistViewState]);
 
   // C. Zoom anchors synchronously on the playhead BEFORE paint — playhead NEVER leaves the screen on zoom
   useLayoutEffect(() => {
@@ -2503,7 +2513,7 @@ function TimelineEditor({
 export default React.memo(TimelineEditor, (prev, next) => {
   // During active playback, skip heavy React tree re-renders caused solely by 5Hz currentTime ticks,
   // since subscribePlayhead already drives playhead position at silky-smooth 60fps via GPU transforms.
-  if (next.isPlaying && prev.isPlaying && prev.currentTime !== next.currentTime) {
+  if (next.isPlaying && prev.isPlaying) {
     return (
       prev.videoClips === next.videoClips &&
       prev.scriptSegments === next.scriptSegments &&

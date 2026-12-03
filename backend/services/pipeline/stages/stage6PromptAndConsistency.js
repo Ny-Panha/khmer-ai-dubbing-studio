@@ -7,6 +7,7 @@ const { toAsciiPinyinSlug } = require('../../../utils/pinyinSpeakerUtils');
 const { isAuthOrInvalidKeyError, isQuotaOrRateLimitError } = require('../../geminiKeyManager');
 const { TRANSLATION_CASCADE_MODELS, isFlashLiteModel } = require('../../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
+const { isOpenAIModel } = require('../../openaiClientService');
 const {
   KHMER_TRANSLATION_POLICY_VERSION,
   shouldSkipNonSpeechTts,
@@ -141,8 +142,9 @@ function setCachedTranslation(chineseSource, {
   } catch (_) {}
 }
 
-// Stage 6 Translation Cascade: strictly strong full Flash models only (never falls back to flash-lite)
+// Stage 6 Translation Cascade: strong full Flash models first; Flash-Lite only as last-resort emergency fallback when all Flash models are 503/429 unavailable.
 const STAGE6_CASCADE_MODELS = TRANSLATION_CASCADE_MODELS;
+const STAGE6_EMERGENCY_LITE_FALLBACKS = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest'];
 
 function sanitizeStage6ErrorMsg(err) {
   return String(err?.message || err || 'Unknown error')
@@ -1249,38 +1251,60 @@ function isTimeoutLikeError(err) {
   const status = err.status || err.statusCode;
   const msg = String(err.message || err.toString() || '').toLowerCase();
   return (
+    status === 503 ||
     status === 504 ||
+    err.name === 'TimeoutError' ||
+    msg.includes('503') ||
     msg.includes('504') ||
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
     msg.includes('deadline_exceeded') ||
     msg.includes('deadline expired') ||
-    msg.includes('gateway timeout')
+    msg.includes('gateway timeout') ||
+    msg.includes('exceeded') && msg.includes('deadline')
   );
 }
 
 function buildStage6OrderedModels(preferredModel = STAGE6_CASCADE_MODELS[0], fallbackModels = STAGE6_CASCADE_MODELS, retiredModels = null, quotaDemotedModels = null, poolKeys = []) {
+  const isOpenAIRoute = isOpenAIModel(preferredModel);
   const seen = new Set();
-  const list = [];
+  const strongList = [];
+  const liteList = [];
   const rawFallbacks = Array.isArray(fallbackModels) ? fallbackModels : STAGE6_CASCADE_MODELS;
-  for (const m of [preferredModel, ...rawFallbacks, ...STAGE6_CASCADE_MODELS]) {
+  const sourceModels = isOpenAIRoute
+    ? [preferredModel, ...rawFallbacks]
+    : [preferredModel, ...rawFallbacks, ...STAGE6_CASCADE_MODELS, ...STAGE6_EMERGENCY_LITE_FALLBACKS];
+  for (const m of sourceModels) {
     const cleanM = String(m || '').trim();
     if (!cleanM || seen.has(cleanM)) continue;
-    // Strictly forbid flash-lite models in Stage 6 translation (weak Khmer & narrative context)
-    if (isFlashLiteModel(cleanM)) continue;
+    if (isOpenAIRoute) {
+      if (!isOpenAIModel(cleanM)) continue;
+    }
     if (retiredModels && retiredModels.has(cleanM)) continue;
     seen.add(cleanM);
-    list.push(cleanM);
+    if (!isOpenAIRoute && isFlashLiteModel(cleanM)) {
+      liteList.push(cleanM);
+    } else {
+      strongList.push(cleanM);
+    }
   }
-  let ordered = list;
-  if (Array.isArray(poolKeys) && poolKeys.length > 0) {
-    ordered = geminiQuotaTracker.prioritizeAvailableModels(ordered, poolKeys);
+  let orderedStrong = strongList;
+  let orderedLite = liteList;
+  if (!isOpenAIRoute && Array.isArray(poolKeys) && poolKeys.length > 0) {
+    orderedStrong = geminiQuotaTracker.prioritizeAvailableModels(orderedStrong, poolKeys);
+    orderedLite = geminiQuotaTracker.prioritizeAvailableModels(orderedLite, poolKeys);
   }
+  // Always keep strong full Flash models ahead of emergency Flash-Lite fallbacks,
+  // unless strong models have already been demoted (503/429/504) during this run.
   if (!quotaDemotedModels || quotaDemotedModels.size === 0) {
-    return ordered;
+    return [...orderedStrong, ...orderedLite];
   }
-  return [
-    ...ordered.filter((m) => !quotaDemotedModels.has(m)),
-    ...ordered.filter((m) => quotaDemotedModels.has(m)),
-  ];
+  const healthyStrong = orderedStrong.filter((m) => !quotaDemotedModels.has(m));
+  const healthyLite = orderedLite.filter((m) => !quotaDemotedModels.has(m));
+  const demotedStrong = orderedStrong.filter((m) => quotaDemotedModels.has(m));
+  const demotedLite = orderedLite.filter((m) => quotaDemotedModels.has(m));
+  return [...healthyStrong, ...healthyLite, ...demotedStrong, ...demotedLite];
 }
 
 function extractJsonSliceFromText(text = '') {
@@ -1385,12 +1409,46 @@ function extractSegmentsFromParsedResponse(parsed) {
   return [];
 }
 
+function normalizeAlignmentChineseText(raw) {
+  return String(raw || '')
+    .replace(/[^\u4e00-\u9fff0-9a-zA-Z]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+/**
+ * Verifies that an AI-returned translation object's echoed `sourceChinese` (when provided)
+ * actually corresponds to the expected cue's Chinese text.
+ * Prevents off-by-one row shifts (e.g. AI dropping line #62 and putting #66's Khmer into #65).
+ * Returns true if `sourceChinese` was omitted (backward-compatible with mocks/models without echo).
+ */
+function isReturnedSourceChineseAligned(transItem, expectedItem) {
+  if (!transItem || !expectedItem) return true;
+  const rawReturned = transItem.sourceChinese || transItem.sourceChineseToTranslate || transItem.originalChineseText || '';
+  if (!rawReturned || typeof rawReturned !== 'string') return true;
+  const rawExpected = expectedItem.sourceChineseToTranslate || expectedItem.originalChineseText || expectedItem.chineseText || '';
+  const retNorm = normalizeAlignmentChineseText(rawReturned);
+  const expNorm = normalizeAlignmentChineseText(rawExpected);
+  if (retNorm.length < 2 || expNorm.length < 2) return true;
+  if (retNorm === expNorm || retNorm.includes(expNorm) || expNorm.includes(retNorm)) return true;
+
+  // Allow minor OCR typo correction (e.g. 20方 vs 20万, 内江 vs 内讧) via character overlap ratio
+  const retChars = new Set(retNorm.split(''));
+  const expChars = new Set(expNorm.split(''));
+  let overlap = 0;
+  for (const ch of expChars) {
+    if (retChars.has(ch)) overlap++;
+  }
+  const denom = Math.max(1, Math.min(retChars.size, expChars.size));
+  return (overlap / denom) >= 0.45;
+}
+
 function resolveBatchTranslationMatches(translations = [], expectedItems = []) {
   const items = Array.isArray(translations) ? translations.filter((t) => t && typeof t === 'object') : [];
   const matches = new Array(expectedItems.length).fill(null);
   const usedTransIndices = new Set();
 
-  // Pass 0: Exact immutable sourceCueId match if returned
+  // Pass 0: Exact immutable sourceCueId match if returned (verified against sourceChinese when echoed)
   const bySourceCueId = new Map();
   items.forEach((t, ti) => {
     if (typeof t.sourceCueId === 'string' && t.sourceCueId.trim()) {
@@ -1402,14 +1460,14 @@ function resolveBatchTranslationMatches(translations = [], expectedItems = []) {
     const expCid = typeof expectedItems[ei]?.sourceCueId === 'string' ? expectedItems[ei].sourceCueId.trim() : '';
     if (expCid && bySourceCueId.has(expCid)) {
       const ti = bySourceCueId.get(expCid);
-      if (!usedTransIndices.has(ti)) {
+      if (!usedTransIndices.has(ti) && isReturnedSourceChineseAligned(items[ti], expectedItems[ei])) {
         matches[ei] = items[ti];
         usedTransIndices.add(ti);
       }
     }
   }
 
-  // Pass 1: Strict unambiguous key match (exact index, segmentId, or id; supports numeric strings like "86")
+  // Pass 1: Strict unambiguous key match (exact index, segmentId, or id; verified against sourceChinese when echoed)
   const byKey = new Map();
   items.forEach((t, ti) => {
     if (usedTransIndices.has(ti)) return;
@@ -1434,7 +1492,26 @@ function resolveBatchTranslationMatches(translations = [], expectedItems = []) {
 
     for (const k of expKeys) {
       const ti = byKey.get(k);
-      if (ti !== undefined && !usedTransIndices.has(ti)) {
+      if (ti !== undefined && !usedTransIndices.has(ti) && isReturnedSourceChineseAligned(items[ti], exp)) {
+        matches[ei] = items[ti];
+        usedTransIndices.add(ti);
+        break;
+      }
+    }
+  }
+
+  // Pass 1.5: Rescues off-by-one shifted AI rows by matching echoed `sourceChinese` directly
+  // to the true expected Chinese segment (leaves genuinely dropped lines null for targeted retry).
+  for (let ei = 0; ei < expectedItems.length; ei++) {
+    if (matches[ei]) continue;
+    const exp = expectedItems[ei] || {};
+    const expNorm = normalizeAlignmentChineseText(exp.sourceChineseToTranslate || exp.originalChineseText || exp.chineseText || '');
+    if (expNorm.length < 2) continue;
+    for (let ti = 0; ti < items.length; ti++) {
+      if (usedTransIndices.has(ti)) continue;
+      const rawRet = items[ti]?.sourceChinese || items[ti]?.sourceChineseToTranslate || items[ti]?.originalChineseText || '';
+      if (!rawRet) continue;
+      if (isReturnedSourceChineseAligned(items[ti], exp)) {
         matches[ei] = items[ti];
         usedTransIndices.add(ti);
         break;
@@ -1473,7 +1550,7 @@ function resolveBatchTranslationMatches(translations = [], expectedItems = []) {
       if (relMap.size > 0) {
         for (const ei of unmatchedExpIndices) {
           const ti = relMap.get(ei + 1);
-          if (ti !== undefined && !usedTransIndices.has(ti)) {
+          if (ti !== undefined && !usedTransIndices.has(ti) && isReturnedSourceChineseAligned(items[ti], expectedItems[ei])) {
             matches[ei] = items[ti];
             usedTransIndices.add(ti);
           }
@@ -1503,7 +1580,7 @@ function resolveBatchTranslationMatches(translations = [], expectedItems = []) {
 
         if (allItemsPlausibleForThisSlice) {
           for (let ei = 0; ei < expectedItems.length; ei++) {
-            if (!matches[ei] && !usedTransIndices.has(ei) && items[ei]) {
+            if (!matches[ei] && !usedTransIndices.has(ei) && items[ei] && isReturnedSourceChineseAligned(items[ei], expectedItems[ei])) {
               matches[ei] = items[ei];
               usedTransIndices.add(ei);
             }

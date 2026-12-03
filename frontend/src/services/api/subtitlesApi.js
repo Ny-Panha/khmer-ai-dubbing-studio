@@ -46,6 +46,7 @@ export async function importSubtitlesApi({
   importMode = 'auto',
   skipTranslation = false,
   subtitleLanguage = 'auto',
+  translationProvider = 'auto',
 }) {
   const res = await fetch('/api/dubbing/import-subtitles', {
     method: 'POST',
@@ -62,9 +63,40 @@ export async function importSubtitlesApi({
       importMode,
       skipTranslation,
       subtitleLanguage,
+      translationProvider,
     }),
   });
   return await parseResponseJson(res, 'Failed to import subtitles');
+}
+
+/**
+ * Auto-translate an extracted Chinese .SRT (10-Step ocr_ready) episode via OpenAI GPT or Gemini
+ */
+export async function translateOcrEpisodeApi({
+  seriesId,
+  episodeId,
+  translationProvider = 'auto',
+  apiKey,
+  modelName,
+  narratorGender,
+  genre,
+  customPrompt,
+}) {
+  const res = await fetch('/api/scripts/translate-ocr-episode', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      seriesId,
+      episodeId,
+      translationProvider,
+      apiKey,
+      modelName,
+      narratorGender,
+      genre,
+      customPrompt,
+    }),
+  });
+  return await parseResponseJson(res, 'Failed to auto-translate episode subtitles');
 }
 
 /**
