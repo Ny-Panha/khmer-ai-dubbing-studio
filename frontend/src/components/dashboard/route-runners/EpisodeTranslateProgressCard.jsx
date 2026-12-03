@@ -10,6 +10,7 @@ import StudioConfirmDialog from '../../common/StudioConfirmDialog';
 export default function EpisodeTranslateProgressCard({
   activeJob,
   assignedKeyNum,
+  episodeNumber = null,
   isQueued,
   isFailed = false,
   isCancelled = false,
@@ -59,8 +60,45 @@ export default function EpisodeTranslateProgressCard({
   const effectiveCancelled = (isCancelled || activeJob?.status === 'cancelled') && !effectiveStopping;
   const effectiveFailed = isFailed && !effectiveCancelled && !effectiveStopping;
 
+  const isRepairJob = Boolean(
+    activeJob?.mode === 'repair_broken' ||
+    activeJob?.type === 'repair_broken' ||
+    activeJob?.config?.isRepairBroken === true ||
+    activeJob?.config?.mode === 'repair_broken'
+  );
+  const repairStats = activeJob?.repairStats || activeJob?.finalResult?.repairStats || null;
+  const resolvedEpNumber =
+    episodeNumber ||
+    activeJob?.episodeNumber ||
+    activeJob?.config?.episodeNumber ||
+    repairStats?.episodeNumber ||
+    null;
+  const epLabelPrefix = resolvedEpNumber ? `EP${resolvedEpNumber}` : (activeJob?.episodeId || '');
+  const repairTotalBroken = Number(
+    repairStats?.totalBroken ??
+    activeJob?.config?.initialTotalBroken ??
+    activeJob?.config?.initialTextBroken ??
+    activeJob?.totalSegments ??
+    0
+  );
+  const repairRepairedCount = Number(
+    repairStats?.repairedCount ??
+    activeJob?.finalResult?.fixedCount ??
+    activeJob?.finalResult?.textFixed ??
+    0
+  );
+  const repairRemainingBroken = Number(
+    repairStats?.remainingBroken ??
+    activeJob?.finalResult?.remainingCount ??
+    Math.max(0, repairTotalBroken - repairRepairedCount)
+  );
+  const repairStage = String(activeJob?.currentStage || activeJob?.stage || '').toLowerCase();
+  const isRepairPartial = Boolean(
+    isRepairJob && (activeJob?.status === 'partial' || activeJob?.status === 'review_needed')
+  );
+
   const rawMessage = activeJob?.stageMessage || activeJob?.message || '';
-  const isOcrOnlyJob = Boolean(
+  const isOcrOnlyJob = !isRepairJob && Boolean(
     activeJob?.ocrOnly ||
     activeJob?.config?.ocrOnly ||
     activeJob?.generationMode === 'ocr_only' ||
@@ -68,17 +106,31 @@ export default function EpisodeTranslateProgressCard({
     /OCR Only|Chinese\s*\.?SRT|Subtitle ចិន/i.test(rawMessage)
   );
   const message = effectiveStopping
-    ? 'កំពុងផ្ញើសញ្ញាបញ្ឈប់ និងរំលត់ដំណើរការ (Stopping...)...'
+    ? (isRepairJob ? 'កំពុងបញ្ឈប់ការជួសជុល (Stopping Repair...)...' : 'កំពុងផ្ញើសញ្ញាបញ្ឈប់ និងរំលត់ដំណើរការ (Stopping...)...')
     : (stopError
       ? `⚠️ ${stopError}`
       : (effectiveCancelled
-        ? (rawMessage || 'ការងារត្រូវបានបញ្ឈប់ (Job cancelled)')
+        ? (rawMessage || (isRepairJob ? 'ការជួសជុលត្រូវបានបញ្ឈប់ (Repair cancelled)' : 'ការងារត្រូវបានបញ្ឈប់ (Job cancelled)'))
         : (effectiveFailed
-          ? (rawMessage ? rawMessage.replace(/^បរាជ័យ:\s*/, '') : 'ការងារបានបរាជ័យ')
-          : (rawMessage || (isQueued
-            ? (isOcrOnlyJob ? 'ក្នុង Queue (រង់ចាំចាប់ Subtitle ចិន .SRT)...' : `ក្នុង Queue (រង់ចាំ Route Key #${assignedKeyNum})...`)
-            : (isOcrOnlyJob ? 'កំពុងចាប់ Subtitle ចិន (.SRT Only · OCR + ASR)...' : 'កំពុងដំណើរការ 10-Step Full Pipeline...'))))));
-  const isDone = smoothProgress >= 100 && !effectiveFailed && !effectiveCancelled && !effectiveStopping;
+          ? (rawMessage ? rawMessage.replace(/^បរាជ័យ:\s*/, '') : (isRepairJob ? 'ការជួសជុលបរាជ័យ' : 'ការងារបានបរាជ័យ'))
+          : (rawMessage || (isRepairJob
+            ? (isQueued
+              ? `រង់ចាំជួសជុលឃ្លាខូច (${repairTotalBroken} ឃ្លា)...`
+              : `កំពុងជួសជុលឃ្លាខូច (${repairRepairedCount}/${repairTotalBroken} ឃ្លា)...`)
+            : (isQueued
+              ? (isOcrOnlyJob ? 'ក្នុង Queue (រង់ចាំចាប់ Subtitle ចិន .SRT)...' : `ក្នុង Queue (រង់ចាំ Route Key #${assignedKeyNum})...`)
+              : (isOcrOnlyJob ? 'កំពុងចាប់ Subtitle ចិន (.SRT Only · OCR + ASR)...' : 'កំពុងដំណើរការ 10-Step Full Pipeline...')))))));
+  const isDone = (smoothProgress >= 100 || activeJob?.status === 'completed') && !effectiveFailed && !effectiveCancelled && !effectiveStopping && !isRepairPartial;
+
+  // Repair-specific 4-stage milestone resolution: Scan -> Repair -> Validate -> Save
+  const repairStageOrder = (() => {
+    if (!isRepairJob) return 0;
+    if (isDone || repairStage === 'completed') return 4;
+    if (repairStage === 'repair_save' || smoothProgress >= 90) return 3;
+    if (repairStage === 'repair_validate' || smoothProgress >= 80) return 2;
+    if (repairStage === 'repair_translate' || repairStage === 'repair_tts' || repairStage === 'repair_sync' || smoothProgress >= 20) return 1;
+    return 0;
+  })();
 
   // Theme styling based on state
   const stateColor = effectiveStopping
@@ -123,9 +175,11 @@ export default function EpisodeTranslateProgressCard({
 
   return (
     <div
+      data-testid={isRepairJob ? 'repair-progress-card' : 'translate-progress-card'}
+      data-job-mode={isRepairJob ? 'repair_broken' : (isOcrOnlyJob ? 'ocr_only' : 'translate')}
       onClick={(e) => e.stopPropagation()}
       style={{
-        background: 'rgba(56, 189, 248, 0.05)',
+        background: isRepairJob ? 'rgba(245, 158, 11, 0.06)' : 'rgba(56, 189, 248, 0.05)',
         border: `1px solid ${stateBorder}`,
         borderRadius: 6,
         padding: '8px 9px',
@@ -243,20 +297,58 @@ export default function EpisodeTranslateProgressCard({
               textOverflow: 'ellipsis',
               letterSpacing: '-0.01em',
             }}>
-              {effectiveStopping
-                ? (isOcrOnlyJob ? '🛑 1. កំពុងបញ្ឈប់ .SRT (Stopping...)' : '🛑 1. កំពុងបញ្ឈប់ (Stopping...)')
-                : (effectiveCancelled
-                  ? (isOcrOnlyJob ? '🛑 1. ចាប់ .SRT ត្រូវបានបញ្ឈប់ (Cancelled)' : '🛑 1. Translate Script ត្រូវបានបញ្ឈប់ (Cancelled)')
-                  : (effectiveFailed
-                    ? (isOcrOnlyJob ? '⚠️ 1. ចាប់ .SRT បរាជ័យ (OCR Error)' : '⚠️ 1. Translate Script បរាជ័យ (Stage Error)')
-                    : (isDone
-                      ? (isOcrOnlyJob ? '🎉 📄 1. ចាប់ Subtitle ចិន (.SRT) រួចរាល់ 100%' : '🎉 📝 1. Translate Script ជោគជ័យ 100%')
-                      : (isQueued
-                        ? (isOcrOnlyJob ? '⏳ 📄 1. ចាប់ Subtitle ចិន (.SRT Queue)' : `⏳ 📝 1. Translate Script (រង់ចាំ Route Key #${assignedKeyNum})`)
-                        : ((activeJob?.mode === 'repair_broken' || activeJob?.type === 'repair_broken')
-                          ? '✍️ 1. កំពុងជួសជុល Script...'
-                          : (isOcrOnlyJob ? '📄 1. កំពុងចាប់ Subtitle ចិន (.SRT)...' : '📝 1. កំពុងវិភាគ & បកប្រែ...'))))))}
+              {isRepairJob ? (
+                effectiveStopping
+                  ? `🛑 Repair${epLabelPrefix ? ` ${epLabelPrefix}` : ''} — កំពុងបញ្ឈប់...`
+                  : effectiveCancelled
+                    ? `🛑 Repair${epLabelPrefix ? ` ${epLabelPrefix}` : ''} — ត្រូវបានបញ្ឈប់`
+                    : effectiveFailed
+                      ? `⚠️ Repair${epLabelPrefix ? ` ${epLabelPrefix}` : ''} — បរាជ័យ`
+                      : isRepairPartial
+                        ? `⚠️ Repair${epLabelPrefix ? ` ${epLabelPrefix}` : ''} — កែបាន ${repairRepairedCount}/${repairTotalBroken}`
+                        : isDone
+                          ? `✅ Repair${epLabelPrefix ? ` ${epLabelPrefix}` : ''} — រួចរាល់ (${repairRepairedCount}/${repairTotalBroken || repairRepairedCount})`
+                          : isQueued
+                            ? `⏳ Repair${epLabelPrefix ? ` ${epLabelPrefix}` : ''} — រង់ចាំ Queue`
+                            : `🔧 Repair${epLabelPrefix ? ` ${epLabelPrefix}` : ''} — កំពុងជួសជុលឃ្លាខូច`
+              ) : (
+                effectiveStopping
+                  ? (isOcrOnlyJob ? '🛑 1. កំពុងបញ្ឈប់ .SRT (Stopping...)' : '🛑 1. កំពុងបញ្ឈប់ (Stopping...)')
+                  : (effectiveCancelled
+                    ? (isOcrOnlyJob ? '🛑 1. ចាប់ .SRT ត្រូវបានបញ្ឈប់ (Cancelled)' : '🛑 1. Translate Script ត្រូវបានបញ្ឈប់ (Cancelled)')
+                    : (effectiveFailed
+                      ? (isOcrOnlyJob ? '⚠️ 1. ចាប់ .SRT បរាជ័យ (OCR Error)' : '⚠️ 1. Translate Script បរាជ័យ (Stage Error)')
+                      : (isDone
+                        ? (isOcrOnlyJob ? '🎉 📄 1. ចាប់ Subtitle ចិន (.SRT) រួចរាល់ 100%' : '🎉 📝 1. Translate Script ជោគជ័យ 100%')
+                        : (isQueued
+                          ? (isOcrOnlyJob ? '⏳ 📄 1. ចាប់ Subtitle ចិន (.SRT Queue)' : `⏳ 📝 1. Translate Script (រង់ចាំ Route Key #${assignedKeyNum})`)
+                          : (isOcrOnlyJob ? '📄 1. កំពុងចាប់ Subtitle ចិន (.SRT)...' : '📝 1. កំពុងវិភាគ & បកប្រែ...')))))
+              )}
             </div>
+            {isRepairJob && (
+              <div
+                data-testid="repair-counts-strip"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  flexWrap: 'wrap',
+                  fontSize: '0.65rem',
+                  fontFamily: 'var(--font-mono)',
+                  color: '#cbd5e1',
+                  marginTop: 1,
+                }}
+              >
+                {resolvedEpNumber && (
+                  <span style={{ color: '#fde68a', fontWeight: 700 }}>ភាគទី {resolvedEpNumber}</span>
+                )}
+                <span>ឃ្លាខូច: <strong style={{ color: '#fca5a5' }}>{repairTotalBroken}</strong></span>
+                <span>•</span>
+                <span>ជួសជុលរួច: <strong style={{ color: '#34d399' }}>{repairRepairedCount}/{repairTotalBroken}</strong></span>
+                <span>•</span>
+                <span>នៅសល់: <strong style={{ color: repairRemainingBroken > 0 ? '#fbbf24' : '#34d399' }}>{repairRemainingBroken}</strong></span>
+              </div>
+            )}
             <div
               style={{
                 fontSize: '0.68rem',
@@ -353,11 +445,15 @@ export default function EpisodeTranslateProgressCard({
                     if (typeof onRequestConfirm === 'function') {
                       const confirmed = await onRequestConfirm({
                         variant: 'danger',
-                        badge: 'KILL TRANSLATE',
-                        title: 'បញ្ឈប់ (Kill) ដំណើរការ Translate នេះ?',
-                        subtitle: activeJob?.episodeId ? `Episode: ${activeJob.episodeId}` : '',
-                        message: 'តើអ្នកពិតជាចង់បញ្ឈប់ (Kill) ដំណើរការ Translate នេះមែនទេ?',
-                        confirmLabel: 'បញ្ឈប់ (Kill)',
+                        badge: isRepairJob ? 'STOP REPAIR' : (isOcrOnlyJob ? 'STOP SRT OCR' : 'KILL TRANSLATE'),
+                        title: isRepairJob
+                          ? 'បញ្ឈប់ការជួសជុលឃ្លាខូចនេះ?'
+                          : (isOcrOnlyJob ? 'បញ្ឈប់ការចាប់ .SRT នេះ?' : 'បញ្ឈប់ (Kill) ដំណើរការ Translate នេះ?'),
+                        subtitle: epLabelPrefix ? `Episode: ${epLabelPrefix}` : (activeJob?.episodeId ? `Episode: ${activeJob.episodeId}` : ''),
+                        message: isRepairJob
+                          ? 'តើអ្នកពិតជាចង់បញ្ឈប់ការជួសជុលឃ្លាខូចសម្រាប់ភាគនេះមែនទេ? ឃ្លាដែលបានកែរួចនឹងត្រូវរក្សាទុក។'
+                          : (isOcrOnlyJob ? 'តើអ្នកពិតជាចង់បញ្ឈប់ការចាប់ Chinese .SRT នេះមែនទេ?' : 'តើអ្នកពិតជាចង់បញ្ឈប់ (Kill) ដំណើរការ Translate នេះមែនទេ?'),
+                        confirmLabel: isRepairJob ? 'បញ្ឈប់ Repair' : 'បញ្ឈប់ (Kill)',
                         cancelLabel: 'បន្តដំណើរការ',
                       });
                       if (confirmed) {
@@ -367,7 +463,8 @@ export default function EpisodeTranslateProgressCard({
                     }
                     setShowKillConfirm(true);
                   }}
-                  title="Kill Translate Process"
+                  data-testid={isRepairJob ? 'btn-stop-repair-job' : 'btn-stop-translate-job'}
+                  title={isRepairJob ? 'Stop Repair Job' : 'Kill Translate Process'}
                   style={{
                     background: effectiveStopping ? 'rgba(245, 158, 11, 0.2)' : 'rgba(239, 68, 68, 0.16)',
                     border: effectiveStopping ? '1px solid rgba(245, 158, 11, 0.48)' : '1px solid rgba(239, 68, 68, 0.42)',
@@ -451,7 +548,49 @@ export default function EpisodeTranslateProgressCard({
       </div>
 
       {/* 4 Crisp Single-Line Milestones */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 3 }}>
+      {isRepairJob ? (
+        <div data-testid="repair-milestones" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 3 }}>
+          {[
+            { key: 'scan', label: 'Scan', stepIdx: 0 },
+            { key: 'repair', label: 'Repair', stepIdx: 1 },
+            { key: 'validate', label: 'Validate', stepIdx: 2 },
+            { key: 'save', label: 'Save', stepIdx: 3 },
+          ].map(({ key, label, stepIdx }) => {
+            const isStepDone = isDone || repairStageOrder > stepIdx;
+            const isStepActive = !isQueued && !isStepDone && repairStageOrder === stepIdx;
+            const isStepFailed = effectiveFailed && isStepActive;
+            return (
+              <div
+                key={key}
+                data-testid={`repair-stage-${key}`}
+                style={{
+                  padding: '3px 2px',
+                  borderRadius: 4,
+                  fontSize: '10px',
+                  lineHeight: 1.2,
+                  textAlign: 'center',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  background: isStepFailed
+                    ? 'rgba(239, 68, 68, 0.2)'
+                    : (isStepDone ? 'rgba(16, 185, 129, 0.14)' : (isStepActive ? 'rgba(245, 158, 11, 0.2)' : 'rgba(255, 255, 255, 0.04)')),
+                  color: isStepFailed
+                    ? '#f87171'
+                    : (isStepDone ? '#34d399' : (isStepActive ? '#fde68a' : '#64748b')),
+                  fontWeight: (isStepDone || isStepActive) ? 700 : 500,
+                  border: isStepFailed
+                    ? '1px solid rgba(239, 68, 68, 0.6)'
+                    : (isStepActive ? '1px solid rgba(245, 158, 11, 0.5)' : '1px solid transparent'),
+                }}
+              >
+                {isStepFailed ? `! ${label}` : (isStepDone ? `✓ ${label}` : label)}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+      <div data-testid="translate-milestones" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 3 }}>
         <div style={{
           padding: '3px 2px',
           borderRadius: 4,
@@ -535,6 +674,7 @@ export default function EpisodeTranslateProgressCard({
             : (isOcrOnlyJob ? 'Save .SRT' : 'Script')}
         </div>
       </div>
+      )}
 
       {/* Collapsible Live Console Terminal Drawer */}
       <div className="translate-console-drawer" style={{
@@ -546,8 +686,11 @@ export default function EpisodeTranslateProgressCard({
         {/* Console Header Toggle */}
         <button
           type="button"
+          data-testid={isRepairJob ? 'repair-console-toggle' : 'translate-console-toggle'}
           onClick={() => setShowConsole(!showConsole)}
-          title={isOcrOnlyJob ? `CONSOLE LOGS (Chinese .SRT · OCR + Gemini Key #${assignedKeyNum})` : `CONSOLE LOGS (Gemini AI Key #${assignedKeyNum})`}
+          title={isRepairJob
+            ? 'CONSOLE LOGS — REPAIR'
+            : (isOcrOnlyJob ? `CONSOLE LOGS (Chinese .SRT · OCR + Gemini Key #${assignedKeyNum})` : `CONSOLE LOGS (Gemini AI Key #${assignedKeyNum})`)}
           style={{
             width: '100%',
             display: 'flex',
@@ -562,19 +705,21 @@ export default function EpisodeTranslateProgressCard({
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1 }}>
-            <Terminal size={10} color={isFailed ? '#ef4444' : (isOcrOnlyJob ? '#34d399' : '#38bdf8')} style={{ flexShrink: 0 }} />
+            <Terminal size={10} color={isFailed ? '#ef4444' : (isRepairJob ? '#fbbf24' : (isOcrOnlyJob ? '#34d399' : '#38bdf8'))} style={{ flexShrink: 0 }} />
             <span style={{
               fontSize: '10px',
               fontWeight: 700,
-              color: isOcrOnlyJob ? '#6ee7b7' : '#94a3b8',
+              color: isRepairJob ? '#fde68a' : (isOcrOnlyJob ? '#6ee7b7' : '#94a3b8'),
               whiteSpace: 'nowrap',
               overflow: 'hidden',
               textOverflow: 'ellipsis',
               textAlign: 'left',
             }}>
-              {isOcrOnlyJob
-                ? 'CONSOLE LOGS (10-Step ចិន .SRT · OCR+ASR)'
-                : `CONSOLE LOGS (Gemini AI Key #${assignedKeyNum})`}
+              {isRepairJob
+                ? 'CONSOLE LOGS — REPAIR'
+                : (isOcrOnlyJob
+                  ? 'CONSOLE LOGS (10-Step ចិន .SRT · OCR+ASR)'
+                  : `CONSOLE LOGS (Gemini AI Key #${assignedKeyNum})`)}
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0, whiteSpace: 'nowrap' }}>
@@ -626,10 +771,24 @@ export default function EpisodeTranslateProgressCard({
               </div>
             ) : isQueued ? (
               <div style={{ color: '#fbbf24' }}>
-                [{new Date().toLocaleTimeString()}] [0%] ⏳ Enqueued: {isOcrOnlyJob
-                  ? 'រង់ចាំ Slot ចាប់ Subtitle ចិន (.SRT)...'
-                  : `រង់ចាំ Worker Slot ទំនេរ (Gemini Key #${assignedKeyNum})...`}
+                [{new Date().toLocaleTimeString()}] [0%] ⏳ Enqueued: {isRepairJob
+                  ? `រង់ចាំជួសជុលឃ្លាខូច (${repairTotalBroken} ឃ្លា)...`
+                  : (isOcrOnlyJob
+                    ? 'រង់ចាំ Slot ចាប់ Subtitle ចិន (.SRT)...'
+                    : `រង់ចាំ Worker Slot ទំនេរ (Gemini Key #${assignedKeyNum})...`)}
               </div>
+            ) : isRepairJob ? (
+              <>
+                <div style={{ color: '#fde68a' }}>
+                  រកឃើញឃ្លាខូច: {repairTotalBroken}
+                </div>
+                <div style={{ color: '#38bdf8' }}>
+                  ជួសជុលរួច: {repairRepairedCount}/{repairTotalBroken} ឃ្លា (នៅសល់: {repairRemainingBroken})
+                </div>
+                <div style={{ color: '#34d399' }}>
+                  រក្សាឃ្លាល្អដដែល
+                </div>
+              </>
             ) : isOcrOnlyJob ? (
               <>
                 <div style={{ color: '#64748b' }}>
@@ -704,11 +863,15 @@ export default function EpisodeTranslateProgressCard({
       <StudioConfirmDialog
         isOpen={showKillConfirm}
         variant="danger"
-        badge={isOcrOnlyJob ? 'STOP SRT OCR' : 'KILL TRANSLATE'}
-        title={isOcrOnlyJob ? 'បញ្ឈប់ការចាប់ .SRT នេះ?' : 'បញ្ឈប់ (Kill) ដំណើរការ Translate នេះ?'}
-        subtitle={activeJob?.episodeId ? `Episode: ${activeJob.episodeId}` : ''}
-        message={isOcrOnlyJob ? 'តើអ្នកពិតជាចង់បញ្ឈប់ការចាប់ Chinese .SRT នេះមែនទេ?' : 'តើអ្នកពិតជាចង់បញ្ឈប់ (Kill) ដំណើរការ Translate នេះមែនទេ?'}
-        confirmLabel="🛑 បញ្ឈប់ (Kill)"
+        badge={isRepairJob ? 'STOP REPAIR' : (isOcrOnlyJob ? 'STOP SRT OCR' : 'KILL TRANSLATE')}
+        title={isRepairJob
+          ? 'បញ្ឈប់ការជួសជុលឃ្លាខូចនេះ?'
+          : (isOcrOnlyJob ? 'បញ្ឈប់ការចាប់ .SRT នេះ?' : 'បញ្ឈប់ (Kill) ដំណើរការ Translate នេះ?')}
+        subtitle={epLabelPrefix ? `Episode: ${epLabelPrefix}` : (activeJob?.episodeId ? `Episode: ${activeJob.episodeId}` : '')}
+        message={isRepairJob
+          ? 'តើអ្នកពិតជាចង់បញ្ឈប់ការជួសជុលឃ្លាខូចសម្រាប់ភាគនេះមែនទេ? ឃ្លាដែលបានកែរួចនឹងត្រូវរក្សាទុក។'
+          : (isOcrOnlyJob ? 'តើអ្នកពិតជាចង់បញ្ឈប់ការចាប់ Chinese .SRT នេះមែនទេ?' : 'តើអ្នកពិតជាចង់បញ្ឈប់ (Kill) ដំណើរការ Translate នេះមែនទេ?')}
+        confirmLabel={isRepairJob ? '🛑 បញ្ឈប់ Repair' : '🛑 បញ្ឈប់ (Kill)'}
         cancelLabel="បន្តដំណើរការ"
         onConfirm={async () => {
           setShowKillConfirm(false);

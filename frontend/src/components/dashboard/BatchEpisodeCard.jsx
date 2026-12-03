@@ -95,16 +95,29 @@ function BatchEpisodeCard({
   const hasScript = checkEpisodeHasScript(ep);
   const hasVideo = Boolean(ep.video || ep.videoFile || ep.sourceVideoPath);
   const isSelected = selectedEpIds.has(ep.id);
-  const isRunnerTranslateActive = (runnerStates?.translate?.status === 'running' || runnerStates?.repair?.status === 'running' || runnerStates?.all3?.status === 'running') &&
-    (runnerStates?.translate?.currentEpId === ep.id || runnerStates?.repair?.currentEpId === ep.id || (runnerStates?.all3?.status === 'running' && runnerStates?.all3?.currentEpId === ep.id));
+  const isRunnerRepairActive = runnerStates?.repair?.status === 'running' && runnerStates?.repair?.currentEpId === ep.id;
+  const isRunnerRepairQueued = runnerStates?.repair?.status === 'running' &&
+    runnerStates?.repair?.queuedEpIds?.includes(ep.id) && !isRunnerRepairActive;
+  const isRunnerTranslateActive = (runnerStates?.translate?.status === 'running' || isRunnerRepairActive || runnerStates?.all3?.status === 'running') &&
+    (runnerStates?.translate?.currentEpId === ep.id || isRunnerRepairActive || (runnerStates?.all3?.status === 'running' && runnerStates?.all3?.currentEpId === ep.id));
   const isRunnerTranslateQueued = (runnerStates?.translate?.status === 'running' || runnerStates?.repair?.status === 'running' || runnerStates?.all3?.status === 'running') &&
-    ((runnerStates?.translate?.queuedEpIds?.includes(ep.id) || runnerStates?.repair?.queuedEpIds?.includes(ep.id) || runnerStates?.all3?.queuedEpIds?.includes(ep.id)) && !isRunnerTranslateActive);
+    ((runnerStates?.translate?.queuedEpIds?.includes(ep.id) || isRunnerRepairQueued || runnerStates?.all3?.queuedEpIds?.includes(ep.id)) && !isRunnerTranslateActive);
+
+  const isActiveRepairJob = Boolean(
+    isRunnerRepairActive ||
+    isRunnerRepairQueued ||
+    activeJob?.mode === 'repair_broken' ||
+    activeJob?.config?.isRepairBroken === true
+  );
 
   const isRunning = Boolean((activeJob && activeJob.status === 'running') || isRunnerTranslateActive);
   const isQueued = Boolean((activeJob && activeJob.status === 'queued') || isRunnerTranslateQueued);
-  const isFailed = Boolean(activeJob && activeJob.status === 'failed' && !hasScript);
+  const isFailed = Boolean(
+    (activeJob && activeJob.status === 'failed' && (!hasScript || isActiveRepairJob)) ||
+    (isActiveRepairJob && runnerLiveStats?.repair?.[ep.id]?.isFailed)
+  );
   const isCancelled = Boolean(activeJob && activeJob.status === 'cancelled');
-  const isOcrOnlyRunner = Boolean(
+  const isOcrOnlyRunner = !isActiveRepairJob && Boolean(
     activeJob?.ocrOnly ||
     activeJob?.config?.ocrOnly ||
     activeJob?.generationMode === 'ocr_only' ||
@@ -112,21 +125,40 @@ function BatchEpisodeCard({
     runnerLiveStats?.translate?.[ep.id]?.ocrOnly ||
     runnerStates?.translate?.ocrOnly
   );
-  const effectiveActiveJob = activeJob || runnerLiveStats?.translate?.[ep.id] || (isRunnerTranslateActive ? {
-    jobId: `runner-${ep.id}`,
-    episodeId: ep.id,
-    status: 'running',
-    ocrOnly: isOcrOnlyRunner,
-    generationMode: isOcrOnlyRunner ? 'ocr_only' : pipelineMode,
-    progress: runnerStates?.translate?.progress || runnerStates?.repair?.progress || 10,
-    stageMessage: runnerStates?.translate?.message || runnerStates?.repair?.message || (isOcrOnlyRunner ? '📄 កំពុងចាប់ Subtitle ចិន (.SRT)...' : 'កំពុងវិភាគ & បកប្រែ Script...'),
-    message: runnerStates?.translate?.message || runnerStates?.repair?.message || (isOcrOnlyRunner ? '📄 កំពុងចាប់ Subtitle ចិន (.SRT)...' : 'កំពុងវិភាគ & បកប្រែ Script...'),
-    logs: runnerLiveStats?.translate?.[ep.id]?.logs || [{
-      time: new Date().toLocaleTimeString(),
-      progress: runnerStates?.translate?.progress || runnerStates?.repair?.progress || 10,
-      message: runnerStates?.translate?.message || (isOcrOnlyRunner ? '📄 កំពុងចាប់ Subtitle ចិន (.SRT)...' : 'កំពុងវិភាគ & បកប្រែ Script...'),
-    }],
-  } : null);
+  const epNum = ep.episodeNumber || idx + 1;
+  const repairLiveEntry = runnerLiveStats?.repair?.[ep.id] || null;
+  const effectiveActiveJob = isActiveRepairJob
+    ? {
+        ...(repairLiveEntry || {}),
+        ...(activeJob && (activeJob.mode === 'repair_broken' || activeJob.config?.isRepairBroken) ? activeJob : {}),
+        mode: 'repair_broken',
+        episodeId: ep.id,
+        episodeNumber: epNum,
+        repairStats:
+          activeJob?.repairStats ||
+          repairLiveEntry?.repairStats ||
+          activeJob?.finalResult?.repairStats ||
+          null,
+        logs:
+          (Array.isArray(activeJob?.logs) && activeJob.logs.length > 0)
+            ? activeJob.logs
+            : (Array.isArray(repairLiveEntry?.logs) ? repairLiveEntry.logs : []),
+      }
+    : (activeJob || runnerLiveStats?.translate?.[ep.id] || (isRunnerTranslateActive ? {
+        jobId: `runner-${ep.id}`,
+        episodeId: ep.id,
+        status: 'running',
+        ocrOnly: isOcrOnlyRunner,
+        generationMode: isOcrOnlyRunner ? 'ocr_only' : pipelineMode,
+        progress: runnerStates?.translate?.progress || 10,
+        stageMessage: runnerStates?.translate?.message || (isOcrOnlyRunner ? '📄 កំពុងចាប់ Subtitle ចិន (.SRT)...' : 'កំពុងវិភាគ & បកប្រែ Script...'),
+        message: runnerStates?.translate?.message || (isOcrOnlyRunner ? '📄 កំពុងចាប់ Subtitle ចិន (.SRT)...' : 'កំពុងវិភាគ & បកប្រែ Script...'),
+        logs: runnerLiveStats?.translate?.[ep.id]?.logs || [{
+          time: new Date().toLocaleTimeString(),
+          progress: runnerStates?.translate?.progress || 10,
+          message: runnerStates?.translate?.message || (isOcrOnlyRunner ? '📄 កំពុងចាប់ Subtitle ចិន (.SRT)...' : 'កំពុងវិភាគ & បកប្រែ Script...'),
+        }],
+      } : null));
   const segmentsMissingAfterJob = Boolean(!isRunning && !isQueued && !isFailed && isJobCompletedSegmentsMissing(ep, activeJob));
   const assignedKeyNum = (idx % poolTotalKeys) + 1;
   const keyTheme = KEY_THEMES[((assignedKeyNum - 1) % keyThemeCount) + 1] || KEY_THEMES[1];
@@ -185,7 +217,6 @@ function BatchEpisodeCard({
               ? 'rgba(16, 185, 129, 0.32)'
               : 'var(--border-subtle)';
 
-  const epNum = ep.episodeNumber || idx + 1;
   const cleanTitle = (ep.title || `ភាគទី ${epNum}`)
     .trim()
     .replace(/^ភាគទី\s*(\d+)\s*:\s*(?=ភាគទី\s*\1\b)/i, '');
@@ -525,16 +556,17 @@ function BatchEpisodeCard({
                 <EpisodeTranslateProgressCard
                   activeJob={effectiveActiveJob}
                   assignedKeyNum={assignedKeyNum}
+                  episodeNumber={epNum}
                   isQueued={false}
                   isFailed={isFailed}
                   isCancelled={isCancelled}
-                  onRetry={() => handleRetryEpisode(ep)}
-                  onRepair={() => handleRepairBrokenSegments([ep])}
+                  onRetry={() => (isActiveRepairJob ? handleRepairBrokenSegments([ep], { textOnly: true }) : handleRetryEpisode(ep))}
+                  onRepair={() => handleRepairBrokenSegments([ep], { textOnly: true })}
                   onKill={async () => {
                     if (isRunnerTranslateActive) {
-                      runnerStopStep(runnerStates?.repair?.status === 'running' ? 'repair' : 'translate', { episodeId: ep.id });
+                      runnerStopStep(isRunnerRepairActive ? 'repair' : 'translate', { episodeId: ep.id });
                     }
-                    return await handleKillTranslate(activeJob || ep);
+                    return await handleKillTranslate(effectiveActiveJob || activeJob || ep);
                   }}
                   onRequestConfirm={openStudioDialog}
                 />
@@ -547,16 +579,16 @@ function BatchEpisodeCard({
                 justifyContent: 'space-between',
                 gap: 8,
               }}>
-                <span style={{ fontSize: '12px', color: isOcrOnlyRunner ? '#6EE7B7' : 'var(--text-secondary)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  <Clock size={12} color={activeJob?.mode === 'repair_broken' ? '#FBBF24' : (isOcrOnlyRunner ? '#34D399' : 'var(--primary-accent)')} />
+                <span style={{ fontSize: '12px', color: isActiveRepairJob ? '#FDE68A' : (isOcrOnlyRunner ? '#6EE7B7' : 'var(--text-secondary)'), display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Clock size={12} color={isActiveRepairJob ? '#FBBF24' : (isOcrOnlyRunner ? '#34D399' : 'var(--primary-accent)')} />
                   <span>
-                    {activeJob?.mode === 'repair_broken'
-                      ? 'ជួសជុល Script — រង់ចាំ Queue'
+                    {isActiveRepairJob
+                      ? 'ជួសជុលឃ្លាខូច — រង់ចាំ Queue'
                       : (isOcrOnlyRunner ? '1. ចាប់ Subtitle ចិន (.SRT) — រង់ចាំ Queue' : '1. បកប្រែ Script — រង់ចាំ Queue')}
                   </span>
                 </span>
-                <span style={{ fontSize: '10.5px', color: isOcrOnlyRunner ? '#34D399' : 'var(--text-dim)' }}>
-                  {activeJob?.mode === 'repair_broken' ? 'ជួសជុល' : (isOcrOnlyRunner ? '1-by-1 SRT' : 'ម្ដង ១ ភាគ')}
+                <span style={{ fontSize: '10.5px', color: isActiveRepairJob ? '#FBBF24' : (isOcrOnlyRunner ? '#34D399' : 'var(--text-dim)') }}>
+                  {isActiveRepairJob ? 'Repair' : (isOcrOnlyRunner ? '1-by-1 SRT' : 'ម្ដង ១ ភាគ')}
                 </span>
               </div>
             ) : segmentsMissingAfterJob ? (
@@ -666,7 +698,7 @@ function BatchEpisodeCard({
                           disabled={isRepairBusy || isStartingBatch}
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleRepairBrokenSegments([ep]);
+                            handleRepairBrokenSegments([ep], { textOnly: true });
                           }}
                           title="ជួសជុលតែឃ្លាដែលខូច"
                           style={{

@@ -616,7 +616,9 @@ export function isSegmentVoiceBroken(seg, { repeatedJunkSet = null, audioExistsO
     statusLower === 'failed' ||
     statusLower === 'error' ||
     statusLower === 'tts_error' ||
-    statusLower === 'missing'
+    statusLower === 'missing' ||
+    statusLower === 'outdated' ||
+    seg.audioOutdated === true
   ) {
     return true;
   }

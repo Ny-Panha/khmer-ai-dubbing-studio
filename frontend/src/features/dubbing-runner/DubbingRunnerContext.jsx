@@ -41,6 +41,7 @@ const STEP_TYPES = ['translate', 'compact', 'repair', 'voice', 'clean_bgm', 'aut
 // Which live-statistics bucket each step owns (episode progress is stored per bucket+episodeId).
 const STEP_LIVE_STATS_TYPE = {
   translate: 'translate',
+  repair: 'repair',
   compact: 'compact',
   voice: 'tts',
   clean_bgm: 'demucs',
@@ -70,7 +71,7 @@ function createSeriesRunnerStates(seriesId) {
 }
 
 function createLiveStatsBucket() {
-  return { translate: {}, compact: {}, demucs: {}, tts: {}, autofit: {} };
+  return { translate: {}, repair: {}, compact: {}, demucs: {}, tts: {}, autofit: {} };
 }
 
 const EMPTY_RUNNER_STATES = createSeriesRunnerStates(null);
@@ -681,13 +682,15 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
     );
 
     if (stepType === 'repair') {
+      // Text repair strictly targets episodes with genuinely broken Khmer text ONLY.
+      // Never silently enqueue voice-only broken episodes or failed unscripted episodes.
       queue = candidates.filter((ep) => {
         if (isEpisodeOcrOnlyPending(ep)) return false;
         const scan = getEpisodeBrokenSummary(ep);
-        return (scan?.textBrokenCount > 0 || scan?.totalBrokenCount > 0 || ep.status === 'failed');
+        return (scan?.textBrokenCount || 0) > 0;
       });
       if (queue.length === 0) {
-        updateRunnerState({ status: 'idle', message: '✅ គ្រប់ភាគទាំងអស់មានអត្ថបទត្រឹមត្រូវ (គ្មានឃ្លាខូចទេ)' });
+        updateRunnerState({ status: 'idle', message: '✅ គ្រប់ភាគទាំងអស់មានអត្ថបទត្រឹមត្រូវ (គ្មានឃ្លាអក្សរខូចទេ)' });
         return createStepResult({ status: STEP_STATUS.COMPLETED, count: 0, reason: 'no_broken_segments' });
       }
     } else if (stepType === 'autofit') {

@@ -113,6 +113,7 @@ export default function DubbingStepCardsBar({
   const cState = runnerStates?.clean_bgm || {};
 
   const isTranslateRunning = tState.status === 'running';
+  const isRepairRunning = runnerStates?.repair?.status === 'running';
   const isCompactRunning = cpState.status === 'running';
   const isVoiceRunning = vState.status === 'running';
   const isAutoFitRunning = afState.status === 'running';
@@ -259,25 +260,25 @@ export default function DubbingStepCardsBar({
           </span>
         </div>
 
-        {(!navOnly || isTranslateRunning) && (
+        {(!navOnly || isTranslateRunning || isRepairRunning) && (
         <div
           onClick={(e) => e.stopPropagation()}
           style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
         >
-          {isTranslateRunning ? (
+          {(isTranslateRunning || isRepairRunning) ? (
             <button
               type="button"
-              onClick={() => stopStep('translate')}
+              onClick={() => stopStep(isRepairRunning ? 'repair' : 'translate')}
               style={{
                 ...STEP_BTN_BASE,
                 background: 'rgba(239, 68, 68, 0.18)',
                 border: '1px solid rgba(239, 68, 68, 0.45)',
                 color: '#FCA5A5',
               }}
-              title="បញ្ឈប់ការ Translate 1-by-1"
+              title={isRepairRunning ? 'បញ្ឈប់ការជួសជុលឃ្លាខូច (Stop Repair)' : 'បញ្ឈប់ការ Translate 1-by-1'}
             >
               <Square size={10} fill="currentColor" />
-              <span>Stop</span>
+              <span>{isRepairRunning ? 'Stop Repair' : 'Stop'}</span>
             </button>
           ) : (
             <>

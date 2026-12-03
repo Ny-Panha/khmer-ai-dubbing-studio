@@ -272,6 +272,7 @@ export default function BatchStageFocusBar({
   const runnerStepKey = cardStageView === 'tts' ? 'voice' : (cardStageView === 'demucs' ? 'clean_bgm' : cardStageView);
   const activeStepRunnerState = runnerStates?.[runnerStepKey] || {};
   const isTranslateRunning = runnerStates?.translate?.status === 'running';
+  const isRepairRunning = runnerStates?.repair?.status === 'running';
   const isCompactRunning = runnerStates?.compact?.status === 'running';
   const isVoiceRunning = runnerStates?.voice?.status === 'running';
   const isAutoFitRunning = runnerStates?.autofit?.status === 'running';
@@ -401,11 +402,11 @@ export default function BatchStageFocusBar({
           style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}
         >
           {cardStageView === 'translate' && (
-            isTranslateRunning ? (
+            (isTranslateRunning || isRepairRunning) ? (
               <button
                 type="button"
-                data-testid="top-btn-stop-translate"
-                onClick={() => stopStep('translate')}
+                data-testid={isRepairRunning ? 'top-btn-stop-repair' : 'top-btn-stop-translate'}
+                onClick={() => stopStep(isRepairRunning ? 'repair' : 'translate')}
                 style={{
                   ...ACTION_BTN_STYLE,
                   background: 'rgba(239, 68, 68, 0.18)',
@@ -414,7 +415,7 @@ export default function BatchStageFocusBar({
                 }}
               >
                 <Square size={10} fill="currentColor" />
-                <span>Stop</span>
+                <span>{isRepairRunning ? 'Stop Repair' : 'Stop'}</span>
               </button>
             ) : (
               <>
@@ -503,7 +504,25 @@ export default function BatchStageFocusBar({
                 <button
                   type="button"
                   data-testid="top-btn-repair-text"
-                  onClick={() => runSequentialStep('repair', effectiveTargetEpisodes, setupOptions)}
+                  onClick={async () => {
+                    const brokenTextEps = effectiveTargetEpisodes.filter(
+                      (ep) => !isEpisodeOcrOnlyPending(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0
+                    );
+                    if (brokenTextEps.length === 0) {
+                      if (typeof openStudioDialog === 'function') {
+                        await openStudioDialog({
+                          showCancel: false,
+                          variant: 'info',
+                          badge: 'REPAIR',
+                          title: 'គ្មានឃ្លាអក្សរខូចទេ',
+                          message: 'គ្រប់ភាគដែលបានជ្រើសមានអត្ថបទខ្មែរត្រឹមត្រូវ 100% ហើយ។',
+                          confirmLabel: 'យល់ព្រម',
+                        });
+                      }
+                      return;
+                    }
+                    triggerSequentialWithDialogFallback('repair', brokenTextEps, setupOptions);
+                  }}
                   style={{
                     ...ACTION_BTN_STYLE,
                     background: brokenTextCount > 0 ? 'rgba(245, 158, 11, 0.2)' : 'var(--bg-elevated-panel)',

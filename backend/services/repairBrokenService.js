@@ -338,13 +338,35 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
   const baseUploadsDir = deps.baseUploadsDir || DEFAULT_UPLOADS_DIR;
   const abortSignal = deps.signal || null;
   const queue = deps.queue || null;
+  const cfg = job?.config || {};
 
-  const reportProgress = (progress, currentStage, stageMessage) => {
+  const skipTts = Boolean(
+    cfg.skipTts === true ||
+    cfg.skipTts === 'true' ||
+    deps.skipTts === true ||
+    cfg.repairVoice === false ||
+    deps.repairVoice === false
+  );
+  const repairText =
+    cfg.repairText !== undefined
+      ? Boolean(cfg.repairText)
+      : (deps.repairText !== undefined ? Boolean(deps.repairText) : true);
+  const repairVoice = skipTts
+    ? false
+    : (cfg.repairVoice !== undefined
+        ? Boolean(cfg.repairVoice)
+        : (deps.repairVoice !== undefined ? Boolean(deps.repairVoice) : true));
+  const isTextOnlyRepair = repairText && !repairVoice;
+  const isVoiceOnlyRepair = !repairText && repairVoice;
+  const repairScope = isTextOnlyRepair ? 'text_only' : (isVoiceOnlyRepair ? 'voice_only' : 'both');
+
+  const reportProgress = (progress, currentStage, stageMessage, repairStats = null) => {
     if (queue && job?.jobId && typeof queue.updateJob === 'function') {
       queue.updateJob(job.jobId, {
         progress,
         currentStage,
         stageMessage,
+        ...(repairStats ? { repairStats } : {}),
       });
     }
   };
@@ -360,6 +382,8 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     err.nonRetryable = true;
     throw err;
   }
+
+  const episodeNumber = cfg.episodeNumber || targetEp.episodeNumber || null;
 
   const epDirInfo =
     projectsDir === path.join(DEFAULT_UPLOADS_DIR, 'projects')
@@ -382,14 +406,20 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     { checkAudioFileFn }
   );
 
+  // Preserve stored segment count strictly during text-only / voice-only repair (never delete segments).
+  const allowHallucinationAutoDrop = repairScope === 'both' && cfg.preserveSegmentCount !== true;
   let workingSegments = [];
   let droppedJunkCount = 0;
-  for (const seg of rawWorkingSegments) {
-    if (isNonChineseAsrHallucination(seg)) {
-      droppedJunkCount += 1;
-    } else {
-      workingSegments.push(seg);
+  if (allowHallucinationAutoDrop) {
+    for (const seg of rawWorkingSegments) {
+      if (isNonChineseAsrHallucination(seg)) {
+        droppedJunkCount += 1;
+      } else {
+        workingSegments.push(seg);
+      }
     }
+  } else {
+    workingSegments = rawWorkingSegments;
   }
 
   if (droppedJunkCount > 0) {
@@ -422,40 +452,94 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     { checkAudioFileFn }
   );
 
-  if (initialScan.totalBrokenCount === 0) {
+  const isManualProtectedSegment = (seg) =>
+    Boolean(seg && (seg.userOverridden === true || seg.translationSource === 'manual') && getSegmentKhmerText(seg).length > 0);
+
+  const textTargetIndices = repairText
+    ? initialScan.textBrokenIndices.filter((idx) => !isManualProtectedSegment(workingSegments[idx]))
+    : [];
+  const voiceTargetIndicesInitial = repairVoice ? initialScan.voiceBrokenIndices : [];
+  const scopedInitialTotal = isTextOnlyRepair
+    ? textTargetIndices.length
+    : (isVoiceOnlyRepair ? voiceTargetIndicesInitial.length : initialScan.totalBrokenCount);
+  const healthyCount = Math.max(0, workingSegments.length - scopedInitialTotal);
+
+  const buildRepairStats = ({
+    repairedCount = 0,
+    remainingBroken = scopedInitialTotal,
+    textFixedCount = 0,
+    voiceFixedCount = 0,
+    remainingTextBroken = textTargetIndices.length,
+    remainingVoiceBroken = voiceTargetIndicesInitial.length,
+  } = {}) => ({
+    scope: repairScope,
+    repairText,
+    repairVoice,
+    skipTts,
+    episodeNumber,
+    totalSegments: workingSegments.length,
+    totalBroken: scopedInitialTotal,
+    repairedCount,
+    remainingBroken,
+    healthyCount,
+    textFixed: textFixedCount,
+    voiceFixed: voiceFixedCount,
+    remainingTextBroken,
+    remainingVoiceBroken,
+  });
+
+  if (scopedInitialTotal === 0) {
     const fixedFromDrop = Math.max(0, rawInitialScan.totalBrokenCount - initialScan.totalBrokenCount);
+    const doneStats = buildRepairStats({
+      repairedCount: fixedFromDrop,
+      remainingBroken: 0,
+      remainingTextBroken: isTextOnlyRepair ? 0 : initialScan.textBrokenCount,
+      remainingVoiceBroken: isVoiceOnlyRepair ? 0 : initialScan.voiceBrokenCount,
+    });
     return {
       success: true,
       status: 'completed',
       episodeId,
+      repairScope,
+      repairStats: doneStats,
       fixedCount: fixedFromDrop,
       remainingCount: 0,
       textFixed: 0,
       voiceFixed: 0,
       ...(droppedJunkCount > 0 ? { droppedJunkCount } : {}),
-      remainingTextBroken: 0,
-      remainingVoiceBroken: 0,
+      remainingTextBroken: isTextOnlyRepair ? 0 : initialScan.textBrokenCount,
+      remainingVoiceBroken: isVoiceOnlyRepair ? 0 : initialScan.voiceBrokenCount,
       remainingBroken: 0,
       message:
         droppedJunkCount > 0
           ? `✅ ជួសជុល និងលុបឃ្លាខូចមិនមែនភាសាចិនរួចរាល់ 100% (${fixedFromDrop} ឃ្លា)!`
-          : 'គ្មានឃ្លាខូចទេ — គ្រប់ឃ្លារួចរាល់ 100%!',
+          : (isTextOnlyRepair
+            ? 'គ្មានឃ្លាអក្សរខូចទេ — រក្សាឃ្លាល្អដដែល 100%!'
+            : 'គ្មានឃ្លាខូចទេ — គ្រប់ឃ្លារួចរាល់ 100%!'),
     };
   }
 
   reportProgress(
-    5,
+    10,
     'repair_scan',
-    `🔍 រកឃើញឃ្លាខូចសរុប ${initialScan.totalBrokenCount} ឃ្លា (អត្ថបទខូច: ${initialScan.textBrokenCount} • សំឡេងខ្វះ: ${initialScan.voiceBrokenCount})`
+    isTextOnlyRepair
+      ? `រកឃើញឃ្លាខូច: ${scopedInitialTotal} ឃ្លា • រក្សាឃ្លាល្អដដែល (${healthyCount} ឃ្លា)`
+      : isVoiceOnlyRepair
+        ? `រកឃើញសំឡេងខ្វះ/ចាស់: ${scopedInitialTotal} ឃ្លា • រក្សាសំឡេងល្អដដែល (${healthyCount} ឃ្លា)`
+        : `🔍 រកឃើញឃ្លាខូចសរុប ${initialScan.totalBrokenCount} ឃ្លា (អត្ថបទខូច: ${initialScan.textBrokenCount} • សំឡេងខ្វះ: ${initialScan.voiceBrokenCount})`,
+    buildRepairStats({
+      repairedCount: 0,
+      remainingBroken: scopedInitialTotal,
+    })
   );
 
   let textFixed = 0;
   let quotaExhausted = false;
   let quotaErrorMessage = null;
 
-  // ── PHASE A: Re-translate ONLY TEXT-BROKEN segments ──
+  // ── PHASE A: Re-translate ONLY TEXT-BROKEN segments (skipped completely in voice-only mode) ──
   const repairGlossaryPrompt = buildSeriesGlossaryPromptForRepair(seriesMeta);
-  if (initialScan.textBrokenIndices.length > 0) {
+  if (repairText && textTargetIndices.length > 0) {
     const transientKey = deps.transientApiKey || null;
     const requestedProvider = job?.config?.translationProvider || deps.translationProvider || 'auto';
     const resolvedProvider = resolveTranslationProvider({ requestedProvider });
@@ -483,7 +567,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
       ? resolveOpenAIPrimaryModel(job?.config?.modelName)
       : resolveValidModelName(job?.config?.modelName || process.env.GEMINI_MODEL);
     const fallbackModels = deps.fallbackModels || (isOpenAIClient ? resolveOpenAICascadeModels(primaryModel) : DEFAULT_MODELS);
-    const brokenIndices = initialScan.textBrokenIndices;
+    const brokenIndices = textTargetIndices;
     const totalBatches = Math.ceil(brokenIndices.length / REPAIR_BATCH_SIZE);
 
     for (let b = 0; b < totalBatches; b++) {
@@ -533,11 +617,21 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
 
       if (inputLines.length === 0) continue;
 
-      const pct = 10 + Math.round(((b + 0.5) / totalBatches) * 45);
+      const pct = isTextOnlyRepair
+        ? 25 + Math.round(((b + 0.5) / totalBatches) * 45)
+        : 10 + Math.round(((b + 0.5) / totalBatches) * 45);
       reportProgress(
         pct,
         'repair_translate',
-        `✨ កំពុងបកប្រែឃ្លាខូច Batch ${b + 1}/${totalBatches} (${inputLines.length} ឃ្លា)...`
+        isTextOnlyRepair
+          ? `កំពុងជួសជុលឃ្លាខូច (${textFixed}/${brokenIndices.length} ឃ្លា · Batch ${b + 1}/${totalBatches})...`
+          : `✨ កំពុងបកប្រែឃ្លាខូច Batch ${b + 1}/${totalBatches} (${inputLines.length} ឃ្លា)...`,
+        buildRepairStats({
+          repairedCount: textFixed,
+          remainingBroken: Math.max(0, scopedInitialTotal - textFixed),
+          textFixedCount: textFixed,
+          remainingTextBroken: Math.max(0, brokenIndices.length - textFixed),
+        })
       );
 
       let parsedItems = null;
@@ -630,20 +724,39 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
           }
 
           clearRepairedSegmentErrors(candidateSeg);
-          delete candidateSeg.audioFileMissing;
-          workingSegments[targetIdx] = {
-            ...candidateSeg,
-            textStatus: 'retranslated',
-            reviewNeeded: false,
-            translationStatus: 'translated',
-            // Invalidate any stale/filler audio refs so Phase B synthesizes fresh audio for this repaired line
-            audioUrl: null,
-            audioPath: null,
-            audioFile: null,
-            audioGenerated: false,
-            audioOutdated: true,
-            ttsStatus: 'pending',
-          };
+          const prevKhmer = getSegmentKhmerText(origSeg);
+          const textActuallyChanged = cleanKhmer !== prevKhmer;
+          if (isTextOnlyRepair) {
+            workingSegments[targetIdx] = {
+              ...candidateSeg,
+              textStatus: 'retranslated',
+              reviewNeeded: false,
+              translationStatus: 'translated',
+              // Mark affected audio stale ONLY when text actually changed; never wipe valid files or call TTS in text-only mode
+              ...(textActuallyChanged
+                ? {
+                    audioGenerated: false,
+                    audioOutdated: true,
+                    ttsStatus: 'outdated',
+                  }
+                : {}),
+            };
+          } else {
+            delete candidateSeg.audioFileMissing;
+            workingSegments[targetIdx] = {
+              ...candidateSeg,
+              textStatus: 'retranslated',
+              reviewNeeded: false,
+              translationStatus: 'translated',
+              // Invalidate any stale/filler audio refs so Phase B synthesizes fresh audio for this repaired line
+              audioUrl: null,
+              audioPath: null,
+              audioFile: null,
+              audioGenerated: false,
+              audioOutdated: true,
+              ttsStatus: 'pending',
+            };
+          }
           resolvedSegIndices.add(targetIdx);
           batchFixedCount += 1;
           textFixed += 1;
@@ -784,6 +897,17 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
 
       // Persist each repaired batch atomically so progress survives mid-job quota exhaustion
       if (batchFixedCount > 0) {
+        reportProgress(
+          isTextOnlyRepair ? 30 + Math.round(((b + 1) / totalBatches) * 45) : 15 + Math.round(((b + 1) / totalBatches) * 40),
+          'repair_translate',
+          `ជួសជុលរួច: ${textFixed}/${brokenIndices.length} ឃ្លា • រក្សាឃ្លាល្អដដែល`,
+          buildRepairStats({
+            repairedCount: textFixed,
+            remainingBroken: Math.max(0, scopedInitialTotal - textFixed),
+            textFixedCount: textFixed,
+            remainingTextBroken: Math.max(0, brokenIndices.length - textFixed),
+          })
+        );
         await withSeriesMetadataLock(
           seriesId,
           () =>
@@ -812,18 +936,42 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     throw createAbortError();
   }
 
-  // ── PHASE B: Generate Edge-TTS voice ONLY for VOICE-BROKEN segments ──
+  // ── PHASE B: Generate Edge-TTS voice ONLY when repairVoice is enabled and skipTts is false ──
   const postTextScan = scanEpisodeBrokenSegments(
     { id: episodeId, scriptData: { segments: workingSegments } },
     { checkAudioFileFn }
   );
 
-  let voiceFixed = 0;
-  if (postTextScan.voiceBrokenIndices.length > 0) {
+  if (isTextOnlyRepair) {
+    const remainingTextAfter = postTextScan.textBrokenIndices.filter((idx) => !isManualProtectedSegment(workingSegments[idx])).length;
     reportProgress(
-      62,
+      82,
+      'repair_validate',
+      `ផ្ទៀងផ្ទាត់ឃ្លាដែលបានកែ: ${textFixed}/${scopedInitialTotal} ឃ្លា (នៅសល់ ${remainingTextAfter} ឃ្លា)`,
+      buildRepairStats({
+        repairedCount: textFixed,
+        remainingBroken: remainingTextAfter,
+        textFixedCount: textFixed,
+        remainingTextBroken: remainingTextAfter,
+        remainingVoiceBroken: postTextScan.voiceBrokenCount,
+      })
+    );
+  }
+
+  let voiceFixed = 0;
+  if (repairVoice && !skipTts && postTextScan.voiceBrokenIndices.length > 0) {
+    reportProgress(
+      isVoiceOnlyRepair ? 25 : 62,
       'repair_tts',
-      `🎙️ កំពុងបង្កើតសំឡេងខ្មែរ AI សម្រាប់ ${postTextScan.voiceBrokenIndices.length} ឃ្លាដែលខ្វះ/ទើបកែរួច...`
+      `🎙️ កំពុងបង្កើតសំឡេងខ្មែរ AI សម្រាប់ ${postTextScan.voiceBrokenIndices.length} ឃ្លាដែលខ្វះ/ទើបកែរួច...`,
+      buildRepairStats({
+        repairedCount: textFixed,
+        remainingBroken: postTextScan.voiceBrokenIndices.length,
+        textFixedCount: textFixed,
+        voiceFixedCount: 0,
+        remainingTextBroken: postTextScan.textBrokenCount,
+        remainingVoiceBroken: postTextScan.voiceBrokenIndices.length,
+      })
     );
 
     const voiceSubset = postTextScan.voiceBrokenIndices.map((idx) => workingSegments[idx]);
@@ -939,7 +1087,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
   const relAudioUrl = `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/${narrationFilename}`;
   let narrationSynced = fs.existsSync(fullAudioPath);
 
-  if (voiceFixed > 0) {
+  if (repairVoice && !skipTts && voiceFixed > 0) {
     reportProgress(88, 'repair_sync', '🎧 កំពុងផ្គុំ Master Narration ឡើងវិញ...');
     const syncSegments = workingSegments
       .filter((s) => s && s.audioPath && s.ttsStatus !== 'empty_text' && fs.existsSync(s.audioPath))
@@ -970,6 +1118,38 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     { id: episodeId, scriptData: { segments: workingSegments } },
     { checkAudioFileFn }
   );
+  const finalRemainingTextCount = finalScan.textBrokenIndices.filter(
+    (idx) => !isManualProtectedSegment(workingSegments[idx])
+  ).length;
+
+  const fixedCount = isTextOnlyRepair
+    ? textFixed
+    : isVoiceOnlyRepair
+      ? voiceFixed
+      : Math.max(0, rawInitialScan.totalBrokenCount - finalScan.totalBrokenCount);
+  const remainingCount = isTextOnlyRepair
+    ? finalRemainingTextCount
+    : isVoiceOnlyRepair
+      ? finalScan.voiceBrokenCount
+      : finalScan.totalBrokenCount;
+
+  const finalRepairStats = buildRepairStats({
+    repairedCount: fixedCount,
+    remainingBroken: remainingCount,
+    textFixedCount: textFixed,
+    voiceFixedCount: voiceFixed,
+    remainingTextBroken: finalRemainingTextCount,
+    remainingVoiceBroken: finalScan.voiceBrokenCount,
+  });
+
+  reportProgress(
+    92,
+    'repair_save',
+    isTextOnlyRepair
+      ? `រក្សាទុកឃ្លាដែលបានកែ (${fixedCount}/${scopedInitialTotal} ឃ្លា) • រក្សាឃ្លាល្អដដែល`
+      : `រក្សាទុកលទ្ធផលជួសជុល (${fixedCount}/${scopedInitialTotal} ឃ្លា)...`,
+    finalRepairStats
+  );
 
   await withSeriesMetadataLock(
     seriesId,
@@ -985,17 +1165,23 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
           ep.scriptData.updatedAt = Date.now();
           ep.lastModified = Date.now();
 
-          if (narrationSynced && (voiceFixed > 0 || finalScan.totalBrokenCount === 0)) {
-            ep.hasAudio = true;
-            ep.fullAudioUrl = relAudioUrl;
-            ep.fullAudioPath = fullAudioPath;
-          }
-          if (finalScan.totalBrokenCount === 0 && workingSegments.length > 0) {
-            ep.audioGenerated = true;
-            ep.hasAudio = true;
-            ep.audioOutdated = false;
-          } else if (finalScan.voiceBrokenCount > 0) {
-            ep.audioOutdated = true;
+          if (isTextOnlyRepair) {
+            if (textFixed > 0) {
+              ep.audioOutdated = true;
+            }
+          } else {
+            if (narrationSynced && (voiceFixed > 0 || finalScan.totalBrokenCount === 0)) {
+              ep.hasAudio = true;
+              ep.fullAudioUrl = relAudioUrl;
+              ep.fullAudioPath = fullAudioPath;
+            }
+            if (finalScan.totalBrokenCount === 0 && workingSegments.length > 0) {
+              ep.audioGenerated = true;
+              ep.hasAudio = true;
+              ep.audioOutdated = false;
+            } else if (finalScan.voiceBrokenCount > 0) {
+              ep.audioOutdated = true;
+            }
           }
           return true;
         },
@@ -1003,9 +1189,6 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
       ),
     { projectsDir }
   );
-
-  const fixedCount = Math.max(0, rawInitialScan.totalBrokenCount - finalScan.totalBrokenCount);
-  const remainingCount = finalScan.totalBrokenCount;
 
   if (remainingCount > 0) {
     const message = quotaExhausted
@@ -1016,12 +1199,14 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
       success: true,
       status: 'partial',
       episodeId,
+      repairScope,
+      repairStats: finalRepairStats,
       fixedCount,
       remainingCount,
       textFixed,
       voiceFixed,
       ...(droppedJunkCount > 0 ? { droppedJunkCount } : {}),
-      remainingTextBroken: finalScan.textBrokenCount,
+      remainingTextBroken: finalRemainingTextCount,
       remainingVoiceBroken: finalScan.voiceBrokenCount,
       remainingBroken: remainingCount,
       reason: quotaExhausted ? 'quota' : 'incomplete',
@@ -1034,15 +1219,21 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     success: true,
     status: 'completed',
     episodeId,
+    repairScope,
+    repairStats: finalRepairStats,
     fixedCount,
     remainingCount: 0,
     textFixed,
     voiceFixed,
     ...(droppedJunkCount > 0 ? { droppedJunkCount } : {}),
-    remainingTextBroken: 0,
-    remainingVoiceBroken: 0,
+    remainingTextBroken: finalRemainingTextCount,
+    remainingVoiceBroken: finalScan.voiceBrokenCount,
     remainingBroken: 0,
-    message: `✅ ជួសជុលឃ្លាខូច & Generate សំឡេងរួចរាល់ 100% (${fixedCount} ឃ្លា)!`,
+    message: isTextOnlyRepair
+      ? `✅ ជួសជុលអត្ថបទខូចរួចរាល់ ${fixedCount}/${scopedInitialTotal} ឃ្លា!`
+      : isVoiceOnlyRepair
+        ? `✅ ជួសជុលសំឡេងរួចរាល់ ${fixedCount}/${scopedInitialTotal} ឃ្លា!`
+        : `✅ ជួសជុលឃ្លាខូច & Generate សំឡេងរួចរាល់ 100% (${fixedCount} ឃ្លា)!`,
   };
 }
 

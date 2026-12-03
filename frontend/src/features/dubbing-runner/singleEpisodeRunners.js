@@ -293,58 +293,312 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
 }
 
 /**
- * 1B. Repair Broken Text for a Single Episode (Only repairs segments with Chinese/Thai/empty text)
+ * 1B. Repair Broken Text for a Single Episode (Text-only repair: repairs ONLY genuinely broken Khmer text, skips TTS)
  */
 export async function runSingleTextRepair(ep, options = {}, signal = null, ctx = {}) {
-  const { activeSeries, seriesId: originSeriesId, updateRunnerState } = ctx;
+  const {
+    activeSeries,
+    seriesId: originSeriesId,
+    updateRunnerState = () => {},
+    setRunnerLiveStats = () => {},
+    markEpisodeActive = () => {},
+    markEpisodeInactive = () => {},
+  } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const norm = normalizeDubbingOptions(ep, 'repair', options, { activeSeries, seriesId: originSeriesId });
   const seriesId = norm.seriesId;
   const brokenScan = getEpisodeBrokenSummary(ep);
   const textBrokenCount = brokenScan?.textBrokenCount || 0;
+  const totalSegments = Array.isArray(ep?.scriptData?.segments) ? ep.scriptData.segments.length : 0;
+  const healthyCount = Math.max(0, totalSegments - textBrokenCount);
 
   if (textBrokenCount === 0) {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'no_broken_text' });
   }
 
-  updateRunnerState('repair', { message: `[EP${ep.episodeNumber || ep.id}] ជួសជុលឃ្លាអក្សរខូច (${textBrokenCount} ឃ្លា)...` });
+  markEpisodeActive(ep.id);
+  updateRunnerState('repair', {
+    status: 'running',
+    currentEpId: ep.id,
+    progress: 5,
+    message: `[EP${ep.episodeNumber || ep.id}] ជួសជុលឃ្លាអក្សរខូច (${textBrokenCount} ឃ្លា)...`,
+  });
 
-  const res = await startRepairBrokenJobApi({
-    seriesId,
-    targetEpisodeIds: [ep.id],
-    modelName: options.modelName || 'gemini-3.8-flash',
-    translationProvider: norm?.translationProvider || options?.translationProvider || 'auto',
+  const baseRepairConfig = {
+    mode: 'repair_broken',
+    isRepairBroken: true,
     repairText: true,
     repairVoice: false,
     skipTts: true,
-  });
+    repairScope: 'text_only',
+    episodeNumber: ep.episodeNumber || null,
+    initialTextBroken: textBrokenCount,
+    initialVoiceBroken: 0,
+    initialTotalBroken: textBrokenCount,
+  };
 
-  if (res?.jobId || res?.jobIds?.[0]) {
-    const jId = res.jobId || res.jobIds[0];
+  setRunnerLiveStats((prev) => ({
+    ...prev,
+    repair: {
+      ...(prev.repair || {}),
+      [ep.id]: {
+        jobId: null,
+        episodeId: ep.id,
+        episodeNumber: ep.episodeNumber || null,
+        mode: 'repair_broken',
+        status: 'running',
+        config: baseRepairConfig,
+        currentStage: 'repair_scan',
+        progress: 5,
+        percent: 5,
+        repairStats: {
+          scope: 'text_only',
+          episodeNumber: ep.episodeNumber || null,
+          totalSegments,
+          totalBroken: textBrokenCount,
+          repairedCount: 0,
+          remainingBroken: textBrokenCount,
+          healthyCount,
+        },
+        stageMessage: `រកឃើញឃ្លាខូច: ${textBrokenCount} ឃ្លា`,
+        message: `រកឃើញឃ្លាខូច: ${textBrokenCount} ឃ្លា`,
+        logs: [
+          {
+            time: new Date().toLocaleTimeString(),
+            progress: 5,
+            stage: 'repair_scan',
+            message: `រកឃើញឃ្លាខូច: ${textBrokenCount} ឃ្លា`,
+          },
+        ],
+        isDone: false,
+        isFailed: false,
+      },
+    },
+  }));
+
+  try {
+    const res = await startRepairBrokenJobApi({
+      seriesId,
+      episodeIds: [ep.id],
+      apiKey: options.apiKey || undefined,
+      modelName: options.modelName || undefined,
+      translationProvider: norm?.translationProvider || options?.translationProvider || 'auto',
+      repairText: true,
+      repairVoice: false,
+      skipTts: true,
+    });
+
+    const firstJob = Array.isArray(res?.jobs) && res.jobs[0] ? res.jobs[0] : null;
+    const firstConflict = Array.isArray(res?.conflicts) && res.conflicts[0] ? res.conflicts[0] : null;
+    const jobId =
+      firstJob?.jobId ||
+      firstJob?.id ||
+      res?.jobId ||
+      res?.jobIds?.[0] ||
+      firstConflict?.existingJobId ||
+      null;
+
+    if (!jobId) {
+      const scanTotal = Number(res?.scanBefore?.textBrokenCount ?? res?.scanBefore?.totalBrokenCount ?? -1);
+      if (res?.success && res?.enqueuedCount === 0 && scanTotal === 0) {
+        return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'no_broken_text', count: 0 });
+      }
+      const errMsg = res?.error || 'Backend did not return a repair jobId';
+      throw new Error(errMsg);
+    }
+
+    setRunnerLiveStats((prev) => ({
+      ...prev,
+      repair: {
+        ...(prev.repair || {}),
+        [ep.id]: {
+          ...(prev.repair?.[ep.id] || {}),
+          jobId,
+        },
+      },
+    }));
+
+    const pollIntervalMs = Number(options?.pollIntervalMs) > 0 ? Number(options.pollIntervalMs) : 1500;
     let lastLoggedRepair = -1;
+
     while (!signal?.aborted) {
-      await new Promise((r) => setTimeout(r, 1500));
-      if (signal?.aborted) break;
-      const statusRes = await getJobStatus(jId, { seriesId, episodeId: ep.id, signal }).catch(() => null);
+      await new Promise((resolve) => {
+        if (signal?.aborted) return resolve();
+        const timer = setTimeout(() => {
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, pollIntervalMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+      });
+
+      if (signal?.aborted) {
+        try {
+          const latestRes = await getJobStatus(jobId, { seriesId, episodeId: ep.id }).catch(() => null);
+          const latestStatus = latestRes?.status || latestRes?.job?.status;
+          const stillActiveOnBackend = !latestStatus || ['running', 'queued', 'processing', 'recovering'].includes(latestStatus);
+          if (stillActiveOnBackend) {
+            const cancelRes = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ seriesId, episodeId: ep.id }),
+            });
+            if (!cancelRes.ok && cancelRes.status !== 409 && cancelRes.status !== 404) {
+              console.warn(`[Repair 🔧] Cancellation request for job ${jobId} returned HTTP ${cancelRes.status}`);
+            }
+          }
+        } catch (cancelErr) {
+          console.error(`[Repair 🔧] Error cancelling job ${jobId}:`, cancelErr.message);
+        }
+        setRunnerLiveStats((prev) => ({
+          ...prev,
+          repair: {
+            ...(prev.repair || {}),
+            [ep.id]: {
+              ...(prev.repair?.[ep.id] || {}),
+              status: 'cancelled',
+              stageMessage: 'ការជួសជុលត្រូវបានបញ្ឈប់ (Cancelled)',
+              message: 'ការជួសជុលត្រូវបានបញ្ឈប់ (Cancelled)',
+            },
+          },
+        }));
+        return createStepResult({ status: STEP_STATUS.CANCELLED, jobId, reason: 'aborted' });
+      }
+
+      const statusRes = await getJobStatus(jobId, { seriesId, episodeId: ep.id, signal }).catch(() => null);
+      if (!statusRes) continue;
+
       const curStatus = statusRes?.status || statusRes?.job?.status;
-      const pct = Number(statusRes?.progress || statusRes?.job?.progress || 0);
+      const pct = Number(statusRes?.progress ?? statusRes?.job?.progress ?? 0);
+      const curStage = statusRes?.stage || statusRes?.currentStage || statusRes?.job?.currentStage || 'repair_translate';
+      const stageMsg = statusRes?.stageMessage || statusRes?.message || statusRes?.job?.stageMessage || '';
+      const rawLogs = statusRes?.logs || statusRes?.job?.logs || [];
+      const repairStats =
+        statusRes?.repairStats ||
+        statusRes?.finalResult?.repairStats ||
+        statusRes?.job?.repairStats ||
+        null;
+
+      updateRunnerState('repair', { progress: pct, message: stageMsg || `[EP${ep.episodeNumber || ep.id}] កំពុងជួសជុលឃ្លាខូច (${pct}%)...` });
+
+      setRunnerLiveStats((prev) => {
+        const prevEntry = prev.repair?.[ep.id] || {};
+        const prevLogs = Array.isArray(prevEntry.logs) ? prevEntry.logs : [];
+        let mergedLogs = prevLogs;
+        if (Array.isArray(rawLogs) && rawLogs.length > 0) {
+          mergedLogs = rawLogs;
+        } else if (stageMsg && (pct !== lastLoggedRepair || prevEntry.stageMessage !== stageMsg)) {
+          mergedLogs = [
+            ...prevLogs,
+            { time: new Date().toLocaleTimeString(), progress: pct, stage: curStage, message: stageMsg },
+          ];
+        }
+        return {
+          ...prev,
+          repair: {
+            ...(prev.repair || {}),
+            [ep.id]: {
+              ...prevEntry,
+              jobId,
+              episodeId: ep.id,
+              episodeNumber: ep.episodeNumber || repairStats?.episodeNumber || null,
+              mode: 'repair_broken',
+              status: curStatus || 'running',
+              config: statusRes?.config || prevEntry.config || baseRepairConfig,
+              currentStage: curStage,
+              progress: pct,
+              percent: pct,
+              repairStats: repairStats || prevEntry.repairStats,
+              stageMessage: stageMsg || prevEntry.stageMessage,
+              message: stageMsg || prevEntry.message,
+              logs: mergedLogs,
+              finalResult: statusRes?.finalResult || prevEntry.finalResult || null,
+              isDone: curStatus === 'completed',
+              isFailed: curStatus === 'failed',
+            },
+          },
+        };
+      });
 
       if (pct !== lastLoggedRepair) {
         lastLoggedRepair = pct;
-        console.log(`[Repair 🔧] EP${ep.episodeNumber || ep.id}: ${pct}% - ${statusRes?.stageMessage || 'កំពុងជួសជុល...'}`);
+        console.log(`[Repair 🔧] EP${ep.episodeNumber || ep.id}: ${pct}% - ${stageMsg || 'កំពុងជួសជុល...'}`);
       }
 
       if (curStatus === 'completed') {
-        console.log(`[Repair 🔧] ✅ EP${ep.episodeNumber || ep.id}: 100% ជួសជុលរួចរាល់!`);
-        break;
+        const fixedCount = Number(statusRes?.finalResult?.fixedCount ?? statusRes?.finalResult?.textFixed ?? textBrokenCount);
+        console.log(`[Repair 🔧] ✅ EP${ep.episodeNumber || ep.id}: 100% ជួសជុលរួចរាល់ (${fixedCount}/${textBrokenCount})!`);
+        return createStepResult({
+          status: STEP_STATUS.COMPLETED,
+          jobId,
+          count: fixedCount,
+          data: statusRes,
+        });
       }
+
+      if (curStatus === 'partial' || curStatus === 'review_needed') {
+        const partialMsg = statusRes?.finalResult?.message || stageMsg || 'ជួសជុលបានមួយផ្នែក (Partial / Review needed)';
+        console.warn(`[Repair 🔧] ⚠️ EP${ep.episodeNumber || ep.id} (${curStatus}):`, partialMsg);
+        return createStepResult({
+          status: STEP_STATUS.REVIEW_NEEDED,
+          jobId,
+          count: Number(statusRes?.finalResult?.fixedCount ?? statusRes?.finalResult?.textFixed ?? 0),
+          data: statusRes,
+          error: partialMsg,
+          reason: statusRes?.finalResult?.reason || curStatus,
+        });
+      }
+
+      if (curStatus === 'cancelled') {
+        console.log(`[Repair 🔧] 🛑 EP${ep.episodeNumber || ep.id} ត្រូវបានបញ្ឈប់ (Cancelled)`);
+        return createStepResult({
+          status: STEP_STATUS.CANCELLED,
+          jobId,
+          data: statusRes,
+          reason: 'cancelled',
+        });
+      }
+
       if (curStatus === 'failed') {
-        console.error(`[Repair 🔧] ❌ EP${ep.episodeNumber || ep.id} ជួសជុលបរាជ័យ:`, statusRes?.error);
-        throw new Error(statusRes?.error || 'Text repair failed');
+        const errMsg = statusRes?.error || statusRes?.job?.error || stageMsg || 'Text repair failed';
+        console.error(`[Repair 🔧] ❌ EP${ep.episodeNumber || ep.id} ជួសជុលបរាជ័យ:`, errMsg);
+        return createStepResult({
+          status: STEP_STATUS.FAILED,
+          jobId,
+          data: statusRes,
+          error: errMsg,
+          success: false,
+        });
       }
     }
+
+    return createStepResult({ status: STEP_STATUS.CANCELLED, jobId, reason: 'aborted' });
+  } catch (err) {
+    if (signal?.aborted) {
+      return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
+    }
+    const errMsg = err?.message || 'Text repair failed';
+    setRunnerLiveStats((prev) => ({
+      ...prev,
+      repair: {
+        ...(prev.repair || {}),
+        [ep.id]: {
+          ...(prev.repair?.[ep.id] || {}),
+          status: 'failed',
+          isFailed: true,
+          stageMessage: `បរាជ័យ: ${errMsg}`,
+          message: `បរាជ័យ: ${errMsg}`,
+        },
+      },
+    }));
+    return createStepResult({ status: STEP_STATUS.FAILED, error: errMsg, success: false });
+  } finally {
+    markEpisodeInactive(ep.id);
+    updateRunnerState('repair', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));
   }
-  return createStepResult({ status: STEP_STATUS.COMPLETED, count: textBrokenCount });
 }
 
 /**

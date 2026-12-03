@@ -2,12 +2,31 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-03 ~20:49 (UTC+7)
+- **Timestamp:** 2026-12-03 ~21:16 (UTC+7)
 - **Branch:** `chore/full-project-cleanup`
 
 ## Summary
 
-### P0 Fix: Restore Original Combat SFX & Separate Telegram (Demucs Turbo) / Facebook (Fight SFX) Audio Modes ✅
+### P0 Fix: Repair Button Episode Scope, Text/Voice Separation, Accurate Job Polling & Dedicated Repair Progress UI ✅
+
+1. **Backend Strict Scope & Text-Only / Voice-Only Separation:**
+   - [`jobRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/jobRoutes.js): `POST /api/jobs/repair-broken` now **requires explicit `episodeIds` or `episodeId`** (returns HTTP `400` `MISSING_EPISODE_SCOPE` instead of silently scanning all scripted episodes), parses and enforces `repairText`, `repairVoice`, and `skipTts` (`repairScope`: `'text_only' | 'voice_only' | 'both'`), filters enqueued episodes strictly by effective broken target count (never enqueuing voice-only episodes during text-only repair), skips API-key requirement for voice-only repair, and returns `mode`, `config`, and `repairStats` on `GET /api/jobs/:jobId/status` and job list serialization.
+   - [`repairBrokenService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/repairBrokenService.js): Respects `repairText`, `repairVoice`, and `skipTts` end-to-end; skips TTS & Master Narration sync completely during text-only repair (`skipTts: true` / `repairVoice: false`); preserves segment count, IDs, timecodes, speakers, and manual translations (never deletes stored segments during text-only/voice-only repair); marks TTS stale (`audioOutdated: true, ttsStatus: 'outdated'`) ONLY for segments whose Khmer text actually changed; keeps voice-only repair separate (zero LLM calls, reuses valid audio, regenerates only missing/invalid/stale audio); emits real repair stages (`repair_scan` -> `repair_translate` / `repair_tts` -> `repair_validate` -> `repair_save`) and `repairStats`.
+   - [`translationQuality.js`](file:///e:/khmer_ai_dubbing_studio/backend/utils/translationQuality.js) & [`translationQuality.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/translationQuality.js): Added `audioOutdated === true` / `ttsStatus === 'outdated'` detection in `isSegmentVoiceBroken` with 100% backend/frontend parity.
+2. **Frontend API, Strict Text-Only Filter & Real Job Polling:**
+   - [`jobsApi.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/jobsApi.js): Forwarded `repairText`, `repairVoice`, and `skipTts` to `POST /api/jobs/repair-broken`.
+   - [`singleEpisodeRunners.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js): Fixed `runSingleTextRepair()` to send `episodeIds: [ep.id]` + `repairText: true, repairVoice: false, skipTts: true`, extract `jobs[0].jobId` / `conflicts[0].existingJobId`, poll `getJobStatus` until terminal status (`completed`, `partial`, `review_needed`, `failed`, `cancelled`) with zero false success, stream live repair logs/stats into `runnerLiveStats.repair[ep.id]`, and cancel cleanly on abort.
+   - [`DubbingRunnerContext.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx): Added `repair` live-stats bucket and narrowed `stepType === 'repair'` filter strictly to `textBrokenCount > 0` (never silently enqueuing voice-only or failed unscripted episodes).
+3. **Dedicated Repair Progress UI & Scoped Stop Controls:**
+   - [`EpisodeTranslateProgressCard.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/route-runners/EpisodeTranslateProgressCard.jsx): Added dedicated repair progress view (`data-testid="repair-progress-card"`) with actual episode number (`EP7` / `ភាគទី 7`), broken/repaired/remaining counts, real percentage, repair milestones (`Scan` → `Repair` → `Validate` → `Save`, zero `Ingest`/`OCR`/`ASR`), `CONSOLE LOGS — REPAIR` showing real backend logs, and repair-scoped Stop confirmation.
+   - [`BatchEpisodeCard.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchEpisodeCard.jsx), [`BatchStageFocusBar.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchStageFocusBar.jsx), [`DubbingStepCardsBar.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingStepCardsBar.jsx), [`GeminiRouteModal.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/GeminiRouteModal.jsx): Wired repair live stats, top-bar `Stop Repair` button, and text-only scoping for Step 1 Repair actions so button counts and backend target counts match 1:1.
+4. **Verification:**
+   - Added [`repair_scope_and_text_only.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/repair_scope_and_text_only.test.js) covering missing `episodeIds` 400 rejection, 55-episode/5-broken-text/20-voice-only scope, zero TTS/OCR/ASR calls, stale audio marking, voice-only repair, quota partial/cancel/retry, and `runSingleTextRepair()` polling.
+   - `node --check`, `oxlint --quiet` (0 errors), `npm --prefix frontend run build` (`1.39s` PASS).
+   - `node --test` across 9 suites (`repair_scope_and_text_only`, `unified_3step_buttons_runner`, `kill_button_and_cancellation`, `clean_unified_3step_batch_pipeline`, `ai_detection_and_dubbing_prompt_fix`, `series_persist_and_sync`, `demucs_worker_defaults`, `fight_sfx_mode`, `auto_fit_no_overlap_clean`): **99/99 PASS**; plus `ocr_only_srt_mode`, `python_edge_tts`, `batch_export_series_isolation`, and `repair_broken_segments` (**28/29 PASS**; 1 pre-existing `stitchAndDeduplicateSegments` failure on untouched code).
+   - Playwright E2E on built `frontend/dist` in headless Chrome: verified 55-ep series with `ជួសជុល (5)`, payload `episodeIds: ["ep_7"]` + `repairText: true, repairVoice: false, skipTts: true`, `Scan`/`Repair`/`Validate`/`Save` milestones, zero `Ingest`/`OCR`/`ASR`, real `CONSOLE LOGS — REPAIR` logs, scoped Stop buttons, and real polling to completion (`PLAYWRIGHT_REPAIR_UI_PASS`).
+
+### Previous: P0 Fix: Restore Original Combat SFX & Separate Telegram (Demucs Turbo) / Facebook (Fight SFX) Audio Modes ✅
 
 1. **Historical Regression Audit (`ccc0918..e8fbced`):**
    - `9df6ad2`: Introduced `fight_sfx` using ONLY `drums + 0.25*bass` + `-34 dB * 0.08` gate (throwing away `other` & `vocals` where >95% of near-mono donghua combat SFX live) AND added `'htdemucs_fight_sfx'` into non-strict `findAnyCachedSeparationDir()` fallbacks.

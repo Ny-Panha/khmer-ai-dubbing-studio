@@ -56,6 +56,8 @@ function serializeFinalResultSummary(finalResult) {
     remainingTextBroken: finalResult.remainingTextBroken,
     remainingVoiceBroken: finalResult.remainingVoiceBroken,
     remainingBroken: finalResult.remainingBroken,
+    repairScope: finalResult.repairScope,
+    repairStats: finalResult.repairStats,
     reason: finalResult.reason,
     message: finalResult.message,
     coverage: finalResult.coverage,
@@ -125,6 +127,7 @@ function serializeJobForList(job) {
         }))
       : [],
     logs: Array.isArray(job.logs) ? job.logs.slice(-40) : [],
+    repairStats: job.repairStats || null,
     finalResult: lightFinalResult,
     isExecuting: productionJobQueue.isWorkerExecuting(job.jobId),
     isStopping: job.status === "cancelled" && productionJobQueue.isWorkerExecuting(job.jobId),
@@ -402,19 +405,53 @@ router.post("/repair-broken", async (req, res) => {
       apiKey = null,
       modelName = null,
       translationProvider = "auto",
+      repairText,
+      repairVoice,
+      skipTts = false,
     } = req.body || {};
+
+    const normalizedEpisodeIds = Array.isArray(episodeIds)
+      ? episodeIds.map((id) => String(id || "").trim()).filter(Boolean)
+      : [];
+    const normalizedEpisodeId =
+      episodeId !== null && episodeId !== undefined ? String(episodeId).trim() : "";
+
+    if (normalizedEpisodeIds.length === 0 && !normalizedEpisodeId) {
+      return res.status(400).json({
+        success: false,
+        code: "MISSING_EPISODE_SCOPE",
+        error: "សូមបញ្ជាក់ episodeIds ឬ episodeId សម្រាប់ជួសជុល (Explicit episodeIds or episodeId is required)",
+      });
+    }
+
+    const normalizedSkipTts = Boolean(skipTts === true || skipTts === "true");
+    const normalizedRepairText = repairText !== undefined ? Boolean(repairText) : true;
+    const normalizedRepairVoice = normalizedSkipTts
+      ? false
+      : (repairVoice !== undefined ? Boolean(repairVoice) : true);
+
+    if (!normalizedRepairText && !normalizedRepairVoice) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_REPAIR_SCOPE",
+        error: "ត្រូវជ្រើសរើសយ៉ាងហោចណាស់ repairText ឬ repairVoice (At least one repair target is required)",
+      });
+    }
+
+    const repairScope =
+      normalizedRepairText && !normalizedRepairVoice
+        ? "text_only"
+        : (!normalizedRepairText && normalizedRepairVoice ? "voice_only" : "both");
 
     const seriesMeta = getSeriesMetadata(seriesId, { forceDisk: true });
     const allEpisodes = Array.isArray(seriesMeta?.episodes) ? seriesMeta.episodes : [];
 
     let candidateEpisodes = [];
-    if (Array.isArray(episodeIds) && episodeIds.length > 0) {
-      const idSet = new Set(episodeIds.map((id) => String(id)));
+    if (normalizedEpisodeIds.length > 0) {
+      const idSet = new Set(normalizedEpisodeIds);
       candidateEpisodes = allEpisodes.filter((ep) => idSet.has(String(ep.id)));
-    } else if (episodeId) {
-      candidateEpisodes = allEpisodes.filter((ep) => String(ep.id) === String(episodeId));
     } else {
-      candidateEpisodes = allEpisodes.filter((ep) => Array.isArray(ep?.scriptData?.segments) && ep.scriptData.segments.length > 0);
+      candidateEpisodes = allEpisodes.filter((ep) => String(ep.id) === normalizedEpisodeId);
     }
 
     if (candidateEpisodes.length === 0) {
@@ -432,10 +469,19 @@ router.post("/repair-broken", async (req, res) => {
       const dirInfo = ensureEpisodeDirectories(seriesId, ep.id);
       const checkAudioFileFn = buildDiskAudioChecker(dirInfo.audioDir, uploadsDir);
       const scan = scanEpisodeBrokenSegments(ep, { checkAudioFileFn });
-      totalTextBrokenBefore += scan.textBrokenCount;
-      totalVoiceBrokenBefore += scan.voiceBrokenCount;
-      if (scan.totalBrokenCount > 0) {
-        episodesWithBroken.push({ ep, scan });
+      const effectiveTextBroken = normalizedRepairText ? scan.textBrokenCount : 0;
+      const effectiveVoiceBroken = normalizedRepairVoice ? scan.voiceBrokenCount : 0;
+      const effectiveBrokenCount = effectiveTextBroken + effectiveVoiceBroken;
+      totalTextBrokenBefore += effectiveTextBroken;
+      totalVoiceBrokenBefore += effectiveVoiceBroken;
+      if (effectiveBrokenCount > 0) {
+        episodesWithBroken.push({
+          ep,
+          scan,
+          effectiveTextBroken,
+          effectiveVoiceBroken,
+          effectiveBrokenCount,
+        });
       }
     }
 
@@ -444,6 +490,10 @@ router.post("/repair-broken", async (req, res) => {
       return res.json({
         success: true,
         seriesId,
+        repairScope,
+        repairText: normalizedRepairText,
+        repairVoice: normalizedRepairVoice,
+        skipTts: normalizedSkipTts,
         jobs: [],
         enqueuedCount: 0,
         skippedHealthyCount: candidateEpisodes.length,
@@ -452,7 +502,9 @@ router.post("/repair-broken", async (req, res) => {
           voiceBrokenCount: 0,
           totalBrokenCount: 0,
         },
-        message: "គ្រប់ឃ្លារួចរាល់ 100% — គ្មានឃ្លាខូចទេ!",
+        message: normalizedRepairText && !normalizedRepairVoice
+          ? "គ្រប់អត្ថបទខ្មែររួចរាល់ 100% — គ្មានឃ្លាអក្សរខូចទេ!"
+          : "គ្រប់ឃ្លារួចរាល់ 100% — គ្មានឃ្លាខូចទេ!",
       });
     }
 
@@ -460,7 +512,7 @@ router.post("/repair-broken", async (req, res) => {
     const openAIKeys = extractAllOpenAIKeys();
     const resolvedProvider = resolveTranslationProvider({ requestedProvider: translationProvider });
     const hasOpenAIForRepair = resolvedProvider === "openai" && openAIKeys.length > 0;
-    if (totalTextBrokenBefore > 0 && availableKeys.length === 0 && !hasOpenAIForRepair) {
+    if (normalizedRepairText && totalTextBrokenBefore > 0 && availableKeys.length === 0 && !hasOpenAIForRepair) {
       return res.status(400).json({
         success: false,
         error: resolvedProvider === "openai"
@@ -475,7 +527,7 @@ router.post("/repair-broken", async (req, res) => {
     const enqueuedJobs = [];
     const conflicts = [];
 
-    for (const { ep, scan } of episodesWithBroken) {
+    for (const { ep, effectiveTextBroken, effectiveVoiceBroken, effectiveBrokenCount } of episodesWithBroken) {
       try {
         const { jobData } = createJob({
           seriesId,
@@ -483,14 +535,20 @@ router.post("/repair-broken", async (req, res) => {
           videoPath: ep.video?.videoPath || ep.sourceVideoPath || null,
           mode: "repair_broken",
           priority: 2,
-          totalSegments: scan.totalBrokenCount,
+          totalSegments: effectiveBrokenCount,
           config: {
             mode: "repair_broken",
             isRepairBroken: true,
+            repairText: normalizedRepairText,
+            repairVoice: normalizedRepairVoice,
+            skipTts: normalizedSkipTts,
+            repairScope,
+            episodeNumber: ep.episodeNumber || null,
             translationProvider,
             modelName: modelName || process.env.GEMINI_MODEL || null,
-            initialTextBroken: scan.textBrokenCount,
-            initialVoiceBroken: scan.voiceBrokenCount,
+            initialTextBroken: effectiveTextBroken,
+            initialVoiceBroken: effectiveVoiceBroken,
+            initialTotalBroken: effectiveBrokenCount,
           },
           baseUploadsDir: uploadsDir,
         });
@@ -509,9 +567,20 @@ router.post("/repair-broken", async (req, res) => {
 
     const skippedHealthyCount = Math.max(0, candidateEpisodes.length - episodesWithBroken.length);
 
+    const summaryMsg =
+      repairScope === "text_only"
+        ? `បានដាក់ជួសជុលអត្ថបទខូច ${enqueuedJobs.length} ភាគ (${totalTextBrokenBefore} ឃ្លា)`
+        : repairScope === "voice_only"
+          ? `បានដាក់ជួសជុលសំឡេងខ្វះ ${enqueuedJobs.length} ភាគ (${totalVoiceBrokenBefore} ឃ្លា)`
+          : `បានដាក់ជួសជុលឃ្លាខូច ${enqueuedJobs.length} ភាគ (អត្ថបទខូច: ${totalTextBrokenBefore} ឃ្លា • សំឡេងខ្វះ: ${totalVoiceBrokenBefore} ឃ្លា)`;
+
     return res.json({
       success: true,
       seriesId,
+      repairScope,
+      repairText: normalizedRepairText,
+      repairVoice: normalizedRepairVoice,
+      skipTts: normalizedSkipTts,
       jobs: enqueuedJobs,
       enqueuedCount: enqueuedJobs.length,
       skippedHealthyCount,
@@ -521,7 +590,7 @@ router.post("/repair-broken", async (req, res) => {
         voiceBrokenCount: totalVoiceBrokenBefore,
         totalBrokenCount: totalBrokenBefore,
       },
-      message: `បានដាក់ជួសជុលឃ្លាខូច ${enqueuedJobs.length} ភាគ (អត្ថបទខូច: ${totalTextBrokenBefore} ឃ្លា • សំឡេងខ្វះ: ${totalVoiceBrokenBefore} ឃ្លា)`,
+      message: summaryMsg,
     });
   } catch (err) {
     console.error("[Job Repair Broken] Error:", err);
@@ -654,11 +723,17 @@ router.get("/:jobId/status", (req, res) => {
   res.json({
     success: true,
     jobId,
+    seriesId: job.seriesId,
+    episodeId: job.episodeId,
+    mode: job.mode,
+    config: serializeConfigSafe(job.config),
+    repairStats: job.repairStats || null,
     status: job.status,
     isExecuting,
     isStopping,
     progress: job.progress,
     stage: job.currentStage,
+    stageMessage: job.stageMessage,
     message: job.stageMessage,
     chunks: job.chunks,
     logs: job.logs || [],

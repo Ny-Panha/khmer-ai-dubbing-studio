@@ -127,7 +127,8 @@ export async function killBatchRenderApi({ jobId = null, seriesId = null } = {})
 }
 
 /**
- * Enqueue ONE queued repair job per episode with broken text or missing/failed audio
+ * Enqueue ONE queued repair job per episode with broken text or missing/failed audio.
+ * Supports explicit scope flags: repairText, repairVoice, skipTts.
  */
 export async function startRepairBrokenJobApi({
   seriesId,
@@ -136,18 +137,26 @@ export async function startRepairBrokenJobApi({
   apiKey = null,
   modelName = null,
   translationProvider = 'auto',
+  repairText = undefined,
+  repairVoice = undefined,
+  skipTts = undefined,
 } = {}) {
+  const payload = {
+    seriesId,
+    episodeIds,
+    episodeId,
+    apiKey,
+    modelName,
+    translationProvider,
+  };
+  if (repairText !== undefined) payload.repairText = Boolean(repairText);
+  if (repairVoice !== undefined) payload.repairVoice = Boolean(repairVoice);
+  if (skipTts !== undefined) payload.skipTts = Boolean(skipTts);
+
   const res = await fetch('/api/jobs/repair-broken', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      seriesId,
-      episodeIds,
-      episodeId,
-      apiKey,
-      modelName,
-      translationProvider,
-    }),
+    body: JSON.stringify(payload),
   });
   return await parseResponseJson(res, 'Failed to enqueue repair broken job');
 }

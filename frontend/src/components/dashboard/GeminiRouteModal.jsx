@@ -1238,7 +1238,7 @@ export default function GeminiRouteModal({
     }
 
     let cancelled = false;
-    const TERMINAL_STATUSES = new Set(['completed', 'partial', 'failed', 'cancelled']);
+    const TERMINAL_STATUSES = new Set(['completed', 'partial', 'review_needed', 'failed', 'cancelled']);
 
     const finalizeIfAllDone = async (jobSnapshots) => {
       if (cancelled) return;
@@ -1250,8 +1250,12 @@ export default function GeminiRouteModal({
       let anyQuota = false;
       let firstError = null;
 
+      let allTextOnly = jobSnapshots.length > 0;
       for (const j of jobSnapshots) {
         const fr = j.finalResult || {};
+        if (fr.repairScope !== 'text_only' && j.config?.repairScope !== 'text_only' && j.config?.skipTts !== true) {
+          allTextOnly = false;
+        }
         totalFixed += Number(fr.fixedCount || 0);
         totalRemaining += Number(fr.remainingCount ?? fr.remainingBroken ?? 0);
         if (fr.reason === 'quota' || /quota|429/i.test(String(fr.message || j.error || ''))) {
@@ -1284,7 +1288,9 @@ export default function GeminiRouteModal({
         setBatchError(null);
         setBatchInfo(null);
         setBatchSuccess(
-          `✅ ជួសជុលឃ្លាខូច & Generate សំឡេងរួចរាល់ 100% (${totalFixed} ឃ្លា)!`
+          allTextOnly
+            ? `✅ ជួសជុលអត្ថបទខូចរួចរាល់ 100% (${totalFixed} ឃ្លា)!`
+            : `✅ ជួសជុលឃ្លាខូច & Generate សំឡេងរួចរាល់ 100% (${totalFixed} ឃ្លា)!`
         );
       }
     };
@@ -1305,6 +1311,8 @@ export default function GeminiRouteModal({
               status: st.status,
               progress: st.progress,
               stageMessage: st.message,
+              config: st.config,
+              repairStats: st.repairStats,
               finalResult: st.finalResult,
               error: st.error,
             });
@@ -1540,8 +1548,8 @@ export default function GeminiRouteModal({
     }
   };
 
-  // One-click sweep of ONLY text-broken + voice-broken segments (never re-runs whole episodes)
-  const handleRepairBrokenSegments = async (episodesOverride = null) => {
+  // One-click sweep of ONLY genuinely broken segments (defaults to Text Repair Only on Step 1)
+  const handleRepairBrokenSegments = async (episodesOverride = null, repairOpts = {}) => {
     if (hasActiveTranslateQueue || isStartingBatch) {
       setBatchError(null);
       setBatchSuccess(null);
@@ -1566,36 +1574,51 @@ export default function GeminiRouteModal({
       return;
     }
 
-    // Filter to ONLY episodes that have at least 1 genuinely broken segment (skip healthy episodes & OCR-only Chinese .SRT episodes awaiting ChatGPT)
+    const textOnly = repairOpts?.textOnly !== false;
+
+    // Filter strictly to episodes matching the requested repair scope:
+    // Text-only repair (Step 1) MUST NEVER silently enqueue voice-only broken episodes.
     const targetEps = candidateEps.filter((ep) => {
       if (isEpisodeOcrOnlyPending(ep)) return false;
       const scan = getEpisodeBrokenSummary(ep);
-      return (scan?.totalBrokenCount || 0) > 0;
+      return textOnly ? (scan?.textBrokenCount || 0) > 0 : (scan?.totalBrokenCount || 0) > 0;
     });
 
     if (targetEps.length === 0) {
       setBatchError(null);
       setBatchSuccess(null);
-      setBatchInfo('គ្រប់ឃ្លារួចរាល់ 100% — គ្មានឃ្លាខូចទេ!');
+      setBatchInfo(
+        textOnly
+          ? 'គ្រប់អត្ថបទខ្មែររួចរាល់ 100% — គ្មានឃ្លាអក្សរខូចទេ!'
+          : 'គ្រប់ឃ្លារួចរាល់ 100% — គ្មានឃ្លាខូចទេ!'
+      );
       return;
     }
 
     const summary = getEpisodesBrokenSummary(targetEps);
     const n1 = summary.textBrokenCount;
-    const n2 = summary.voiceBrokenCount;
+    const n2 = textOnly ? 0 : summary.voiceBrokenCount;
+    const targetCount = textOnly ? n1 : summary.totalBrokenCount;
 
     const confirmed = await openStudioDialog({
       variant: 'repair',
-      badge: `REPAIR • ${summary.totalBrokenCount} ឃ្លា`,
-      title: 'បញ្ជាក់ការជួសជុលឃ្លាខូច & Generate ឡើងវិញ',
-      subtitle: `អត្ថបទខូច: ${n1} ឃ្លា • សំឡេងខ្វះ: ${n2} ឃ្លា (${targetEps.length} ភាគ)`,
+      badge: `REPAIR • ${targetCount} ឃ្លា`,
+      title: textOnly ? 'បញ្ជាក់ការជួសជុលអត្ថបទខូច (Text Only)' : 'បញ្ជាក់ការជួសជុលឃ្លាខូច & Generate ឡើងវិញ',
+      subtitle: textOnly
+        ? `អត្ថបទខូច: ${n1} ឃ្លា (${targetEps.length} ភាគ) • មិនរត់ OCR / មិន Generate TTS`
+        : `អត្ថបទខូច: ${n1} ឃ្លា • សំឡេងខ្វះ: ${n2} ឃ្លា (${targetEps.length} ភាគ)`,
       chips: targetEps.map((e) => `EP${e.episodeNumber || e.id}`),
-      bullets: [
-        'នឹងបកប្រែ & បង្កើតសំឡេងតែលើឃ្លាដែលខូចប៉ុណ្ណោះ (មិនប៉ះពាល់ឃ្លាដែលល្អរួចស្រាប់ទេ)។',
-        'ប្រសិនបើ Gemini Quota អស់កណ្តាលទី ប្រព័ន្ធនឹងរក្សាទុកលទ្ធផលដែលកែរួច ហើយរាយការណ៍ដើម្បីចុចបន្ត។',
-      ],
+      bullets: textOnly
+        ? [
+            'ជួសជុលតែឃ្លាអក្សរខូចប៉ុណ្ណោះ (រក្សាឃ្លាល្អដដែល មិនបកប្រែឡើងវិញ មិនរត់ OCR និងមិន Generate TTS)។',
+            'ប្រសិនបើ Quota អស់កណ្តាលទី ប្រព័ន្ធនឹងរក្សាទុកលទ្ធផលដែលកែរួច ហើយរាយការណ៍ដើម្បីចុចបន្ត។',
+          ]
+        : [
+            'នឹងបកប្រែ & បង្កើតសំឡេងតែលើឃ្លាដែលខូចប៉ុណ្ណោះ (មិនប៉ះពាល់ឃ្លាដែលល្អរួចស្រាប់ទេ)។',
+            'ប្រសិនបើ Gemini Quota អស់កណ្តាលទី ប្រព័ន្ធនឹងរក្សាទុកលទ្ធផលដែលកែរួច ហើយរាយការណ៍ដើម្បីចុចបន្ត។',
+          ],
       question: 'តើអ្នកចង់ចាប់ផ្ដើមជួសជុលឃ្លាខូចទាំងនេះឥឡូវនេះទេ?',
-      confirmLabel: `🔧 ជួសជុល (${summary.totalBrokenCount} ឃ្លា)`,
+      confirmLabel: `🔧 ជួសជុល (${targetCount} ឃ្លា)`,
       cancelLabel: 'បោះបង់',
     });
     if (!confirmed) return;
@@ -1611,6 +1634,9 @@ export default function GeminiRouteModal({
         episodeIds: targetEps.map((ep) => ep.id),
         apiKey: apiKey || undefined,
         translationProvider,
+        repairText: true,
+        repairVoice: !textOnly,
+        skipTts: textOnly,
       });
 
       const enqueuedJobs = Array.isArray(res?.jobs) ? res.jobs : [];
@@ -1623,12 +1649,18 @@ export default function GeminiRouteModal({
       if (allJobIds.length === 0) {
         setIsRepairingBroken(false);
         await refreshSeriesIfOriginActive(currentSeriesId);
-        setBatchSuccess('✅ គ្រប់ឃ្លារួចរាល់ 100% — គ្មានឃ្លាខូចទេ!');
+        setBatchSuccess(
+          textOnly
+            ? '✅ គ្រប់អត្ថបទខ្មែររួចរាល់ 100% — គ្មានឃ្លាអក្សរខូចទេ!'
+            : '✅ គ្រប់ឃ្លារួចរាល់ 100% — គ្មានឃ្លាខូចទេ!'
+        );
         return;
       }
 
       setRepairProgressSummary(
-        `🔧 កំពុងជួសជុលឃ្លាខូច ${enqueuedJobs.length || allJobIds.length} ភាគ (អត្ថបទខូច: ${n1} ឃ្លា • សំឡេងខ្វះ: ${n2} ឃ្លា)...`
+        textOnly
+          ? `🔧 កំពុងជួសជុលអត្ថបទខូច ${enqueuedJobs.length || allJobIds.length} ភាគ (${n1} ឃ្លា)...`
+          : `🔧 កំពុងជួសជុលឃ្លាខូច ${enqueuedJobs.length || allJobIds.length} ភាគ (អត្ថបទខូច: ${n1} ឃ្លា • សំឡេងខ្វះ: ${n2} ឃ្លា)...`
       );
       setTrackedRepairJobIds(allJobIds);
     } catch (err) {
@@ -2907,7 +2939,7 @@ export default function GeminiRouteModal({
                         alignItems: 'center',
                         gap: 5,
                       }}
-                      title="ជួសជុលតែឃ្លាដែលខូច (អត្ថបទខូច + សំឡេងខ្វះ)"
+                      title="ជួសជុលតែឃ្លាអក្សរខូច (Text Repair Only — មិនរត់ OCR / មិន Generate TTS)"
                     >
                       <Wrench size={12} />
                       <span>ជួសជុល ({repairBrokenCount})</span>
