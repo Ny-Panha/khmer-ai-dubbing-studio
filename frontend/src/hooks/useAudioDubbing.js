@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from 'react';
 import { 
   generateAudioApi, 
   generateSingleSegmentAudio, 
+  updateSegmentSpeedApi,
   syncTimelineAudioApi, 
   persistTimelineOperationApi,
   fetchTtsVoices,
@@ -144,6 +145,7 @@ export function useAudioDubbing({
   const syncAudioTimeoutRef = useRef(null);
   const audioProgressTimerRef = useRef(null);
   const segmentRegenSeqRef = useRef({});
+  const speedSaveTimersRef = useRef({});
   const speakerRegenSeqRef = useRef({});
   const activeTtsEpisodeRef = useRef(episodeId);
   activeTtsEpisodeRef.current = episodeId;
@@ -987,8 +989,8 @@ const FALLBACK_VOICE_CATALOG = {
     }
   };
 
-  // Override an individual segment's speaking rate and auto-regenerate its speech audio
-  const handleUpdateSegmentSpeed = async (segIdOrIndex, newSpeed, autoRegen = true, targetIndex = null) => {
+  // Existing audio uses an immediate non-destructive speed edit; clips without audio keep the TTS path.
+  const handleUpdateSegmentSpeed = async (segIdOrIndex, newSpeed, autoRegen = true, targetIndex = null, options = {}) => {
     if (!scriptData?.segments) return;
     const segIdx = typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < scriptData.segments.length
       ? targetIndex
@@ -1004,13 +1006,142 @@ const FALLBACK_VOICE_CATALOG = {
     // Manual Clip Speed ALWAYS wins over Auto-Fit (including explicit 1.0x so Auto-Fit cannot silently re-stretch it)
     const customFlag = true;
     const numericSpeed = Number(newSpeed);
-    const normalizedSpeed = Number.isFinite(numericSpeed) ? Number(numericSpeed.toFixed(4)) : newSpeed;
+    const normalizedSpeed = Number.isFinite(numericSpeed)
+      ? Number(Math.min(2.0, Math.max(0.5, numericSpeed)).toFixed(4))
+      : newSpeed;
 
     // Fast Return / No-op: Same-speed selection is a no-op, unless explicitly overriding Auto-Fit
     const prevSpeedNum = typeof targetSeg.speed === 'number' ? targetSeg.speed : (parseFloat(targetSeg.speed) || 1.0);
     const isSameSpeed = Math.abs(prevSpeedNum - normalizedSpeed) < 0.005;
-    if (isSameSpeed && targetSeg.userCustomSpeed && (targetSeg.audioUrl || targetSeg.audioPath)) {
+    const hasExistingAudio = Boolean(targetSeg.audioUrl || targetSeg.audioPath || targetSeg.audioFile);
+    const parsedAudioFileSpeed = Number(targetSeg.audioFileSpeed || targetSeg.appliedSpeed || 1.0);
+    const currentAudioFileSpeed = Number.isFinite(parsedAudioFileSpeed) && parsedAudioFileSpeed > 0
+      ? parsedAudioFileSpeed
+      : 1.0;
+    if (
+      isSameSpeed &&
+      targetSeg.userCustomSpeed &&
+      hasExistingAudio &&
+      Math.abs(currentAudioFileSpeed - normalizedSpeed) < 0.005 &&
+      !targetSeg.speedPending &&
+      !targetSeg.speedEditNeedsSave
+    ) {
       return targetSeg;
+    }
+
+    if (hasExistingAudio && Number.isFinite(numericSpeed)) {
+      const startSec = Number.isFinite(Number(targetSeg.audioStartSec))
+        ? Number(targetSeg.audioStartSec)
+        : (Number.isFinite(Number(targetSeg.startSec)) ? Number(targetSeg.startSec) : parseTimeToSeconds(targetSeg.start, 0));
+      const rawAudioDurationSec = Number(
+        targetSeg.rawAudioDurationSec ||
+        targetSeg.naturalAudioDuration ||
+        (Number(targetSeg.finalAudioDuration || targetSeg.audioDurationSec || targetSeg.audioDuration || targetSeg.rawAudioDur || 0) * currentAudioFileSpeed)
+      );
+      const effectiveDuration = rawAudioDurationSec > 0
+        ? Number((rawAudioDurationSec / normalizedSpeed).toFixed(4))
+        : Number(targetSeg.finalAudioDuration || targetSeg.audioDurationSec || targetSeg.audioDuration || 0);
+      const audioEndSec = Number((startSec + effectiveDuration).toFixed(3));
+      const nextSpoken = scriptData.segments.slice(segIdx + 1).find((segment) =>
+        segment && !segment.muted && !segment.isMuted &&
+        (segment.audioUrl || segment.audioPath || segment.audioFile || Number(segment.audioDurationSec) > 0)
+      );
+      const nextStartSec = nextSpoken
+        ? Number(nextSpoken.audioStartSec ?? nextSpoken.startSec)
+        : NaN;
+      const slotEndSec = Number.isFinite(nextStartSec) && nextStartSec > startSec + 0.15
+        ? nextStartSec - 0.04
+        : (Number.isFinite(Number(targetSeg.endSec)) ? Number(targetSeg.endSec) + 0.05 : audioEndSec);
+      const audioOverrun = audioEndSec > slotEndSec;
+      const segKey = String(targetSeg._uid || targetSeg.id || segIdx);
+      segmentRegenSeqRef.current[segKey] = (segmentRegenSeqRef.current[segKey] || 0) + 1;
+      const updatedSeg = {
+        ...targetSeg,
+        speed: normalizedSpeed,
+        appliedSpeed: normalizedSpeed,
+        audioFileSpeed: Number.isFinite(currentAudioFileSpeed) && currentAudioFileSpeed > 0 ? currentAudioFileSpeed : 1.0,
+        audioFileDurationSec: Number(targetSeg.audioFileDurationSec || targetSeg.finalAudioDuration || targetSeg.audioDurationSec || targetSeg.audioDuration || 0),
+        rawAudioDurationSec: rawAudioDurationSec > 0 ? rawAudioDurationSec : undefined,
+        audioDurationSec: effectiveDuration,
+        audioDuration: effectiveDuration,
+        finalAudioDuration: effectiveDuration,
+        audioEndSec,
+        audioOverrun,
+        userCustomSpeed: true,
+        audioOutdated: false,
+        speedPending: Math.abs(currentAudioFileSpeed - normalizedSpeed) >= 0.005,
+        speedEditNeedsSave: options.persist === false,
+        textStatus: 'ready',
+      };
+      if (!audioOverrun) delete updatedSeg.overrunRatio;
+      delete updatedSeg.waveformDuration;
+      delete updatedSeg.peaksDuration;
+      delete updatedSeg.peaks;
+      delete updatedSeg.waveform;
+
+      const newSegments = [...scriptData.segments];
+      newSegments[segIdx] = updatedSeg;
+      setScriptData((prev) => (prev ? {
+        ...prev,
+        segments: newSegments,
+        updatedAt: Date.now(),
+      } : prev));
+      invalidateRendered();
+      setAudioGenerated(true);
+      setFullAudioUrl(null);
+      setFullAudioPath(null);
+      setAudioOutdated(true);
+
+      if (options.persist !== false && seriesId && episodeId) {
+        saveTimelineOperationToLocalStorage(seriesId, episodeId, {
+          segments: newSegments,
+          updatedAt: Date.now(),
+        });
+        const timerKey = String(targetSeg._uid || targetSeg.id || segIdx);
+        if (speedSaveTimersRef.current[timerKey]) {
+          clearTimeout(speedSaveTimersRef.current[timerKey]);
+        }
+        speedSaveTimersRef.current[timerKey] = setTimeout(async () => {
+          delete speedSaveTimersRef.current[timerKey];
+          try {
+            const result = await updateSegmentSpeedApi({
+              seriesId,
+              episodeId,
+              segmentId: targetSeg.id ?? targetSeg.segmentId ?? segIdx,
+              segmentUid: targetSeg._uid,
+              speed: normalizedSpeed,
+            });
+            if (!result?.success || result.stale || !result.segment) return;
+            const latestSegments = scriptDataRef.current?.segments;
+            if (!Array.isArray(latestSegments)) return;
+            const responseIdx = latestSegments.findIndex((segment, idx) =>
+              (targetSeg._uid && String(segment._uid) === String(targetSeg._uid)) ||
+              String(segment.id ?? segment.segmentId ?? idx) === String(targetSeg.id ?? targetSeg.segmentId ?? segIdx)
+            );
+            if (responseIdx < 0 || Math.abs(Number(latestSegments[responseIdx].speed) - normalizedSpeed) >= 0.005) return;
+            const responseSegments = [...latestSegments];
+            responseSegments[responseIdx] = { ...responseSegments[responseIdx], ...result.segment };
+            saveTimelineOperationToLocalStorage(seriesId, episodeId, {
+              segments: responseSegments,
+              updatedAt: Date.now(),
+            });
+            setScriptData((prev) => {
+              if (!prev || !Array.isArray(prev.segments)) return prev;
+              const currentIdx = prev.segments.findIndex((segment, idx) =>
+                (targetSeg._uid && String(segment._uid) === String(targetSeg._uid)) ||
+                String(segment.id ?? segment.segmentId ?? idx) === String(targetSeg.id ?? targetSeg.segmentId ?? segIdx)
+              );
+              if (currentIdx < 0 || Math.abs(Number(prev.segments[currentIdx].speed) - normalizedSpeed) >= 0.005) return prev;
+              const currentSegments = [...prev.segments];
+              currentSegments[currentIdx] = { ...currentSegments[currentIdx], ...result.segment };
+              return { ...prev, segments: currentSegments, updatedAt: Date.now() };
+            });
+          } catch (persistErr) {
+            console.warn('[useAudioDubbing] Failed to persist clip speed update:', persistErr?.message || persistErr);
+          }
+        }, 300);
+      }
+      return updatedSeg;
     }
 
     const currentKhmerText = (targetSeg.khmer || targetSeg.khmerText || targetSeg.khmerTranslatedText || '').trim();

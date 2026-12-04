@@ -882,6 +882,9 @@ function trimSegmentForStorage(s) {
     ...(typeof s.audioDurationSec === 'number' ? { audioDurationSec: s.audioDurationSec } : {}),
     ...(typeof s.finalAudioDuration === 'number' ? { finalAudioDuration: s.finalAudioDuration } : {}),
     ...(typeof s.appliedSpeed === 'number' ? { appliedSpeed: s.appliedSpeed } : {}),
+    ...(typeof s.audioFileSpeed === 'number' ? { audioFileSpeed: s.audioFileSpeed } : {}),
+    ...(typeof s.audioFileDurationSec === 'number' ? { audioFileDurationSec: s.audioFileDurationSec } : {}),
+    ...(typeof s.rawAudioDurationSec === 'number' ? { rawAudioDurationSec: s.rawAudioDurationSec } : {}),
     ...(typeof s.trackRow === 'number' ? { trackRow: s.trackRow } : {}),
     ...(s.trackId ? { trackId: s.trackId } : {}),
     ...(typeof s.subTrackRow === 'number' ? { subTrackRow: s.subTrackRow } : {}),
@@ -906,6 +909,8 @@ function trimSegmentForStorage(s) {
     ...(s.audioFile ? { audioFile: s.audioFile } : {}),
     audioOutdated: Boolean(s.audioOutdated),
     speed: s.speed || 1.0,
+    userCustomSpeed: Boolean(s.userCustomSpeed),
+    speedPending: Boolean(s.speedPending),
     ttsStatus: s.ttsStatus || null,
   };
 }

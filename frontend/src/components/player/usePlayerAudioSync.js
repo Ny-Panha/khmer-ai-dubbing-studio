@@ -760,12 +760,17 @@ export function usePlayerAudioSync({
         : ((typeof sItem.audioDurationSec === 'number' && !isNaN(sItem.audioDurationSec))
           ? sItem.audioDurationSec
           : ((typeof sItem.audioDuration === 'number' && sItem.audioDuration > 0) ? sItem.audioDuration : 2.5));
+      const sourceSpeed = Number(sItem.audioFileSpeed || sItem.appliedSpeed || 1.0);
+      const desiredSpeed = Number(sItem.speed || sItem.appliedSpeed || sourceSpeed);
+      const segmentRate = Number.isFinite(desiredSpeed / sourceSpeed)
+        ? Math.min(4.0, Math.max(0.25, desiredSpeed / sourceSpeed))
+        : 1.0;
       const sTrimmed = Boolean(sItem.audioTrimmed || sItem.userTrimmed);
       const rawOff = (typeof sItem.audioOffset === 'number' && !isNaN(sItem.audioOffset)) ? sItem.audioOffset : 0;
       const leadSkip = (sUrl && rawOff === 0 && !sItem.userTrimmed) ? (leadingSilenceCacheRef.current.get(sUrl) ?? 0) : 0;
       const effectiveDur = (sTrimmed && typeof sItem.audioEndSec === 'number' && sItem.audioEndSec > sStart)
         ? Math.max(0.05, sItem.audioEndSec - sStart)
-        : (loadedDur ? Math.max(0.05, loadedDur - Math.max(0, rawOff + leadSkip)) : fallbackDur);
+        : (loadedDur ? Math.max(0.05, (loadedDur - Math.max(0, rawOff + leadSkip)) / segmentRate) : fallbackDur);
       const sEnd = sStart + effectiveDur;
       if (sEnd < (now - 4.0)) continue;
       crossfadeEntries.push({ key: sKey, startSec: sStart, endSec: sEnd, durSec: effectiveDur });
@@ -802,6 +807,12 @@ export function usePlayerAudioSync({
         ? existingAudio.duration
         : null;
       const detectedLeadSkipSec = leadingSilenceCacheRef.current.get(rawUrl) ?? 0;
+      const fileSpeed = Number(seg.audioFileSpeed || seg.appliedSpeed || 1.0);
+      const requestedSpeed = Number(seg.speed || seg.appliedSpeed || fileSpeed);
+      const relativeSpeed = Number.isFinite(requestedSpeed / fileSpeed)
+        ? Math.min(4.0, Math.max(0.25, requestedSpeed / fileSpeed))
+        : 1.0;
+      const targetPlaybackRate = Math.min(4.0, Math.max(0.5, currentRate * relativeSpeed));
 
       const syncTarget = computeSegmentAudioSyncTarget({
         seg,
@@ -809,6 +820,7 @@ export function usePlayerAudioSync({
         audioDuration: knownDuration,
         detectedLeadSkipSec,
         lookaheadSec: 0.035,
+        playbackRate: relativeSpeed,
       });
 
       const {
@@ -837,7 +849,7 @@ export function usePlayerAudioSync({
           const audio = getSegmentAudio(rawUrl, segStart);
           if (audio) {
             audio.volume = effectiveVol;
-            audio.playbackRate = currentRate;
+            audio.playbackRate = targetPlaybackRate;
 
             let cleanupMetadataListener = null;
             if (audio.readyState >= 1) {
@@ -870,7 +882,7 @@ export function usePlayerAudioSync({
                   ? (leadingSilenceCacheRef.current.get(rawUrl) ?? 0)
                   : 0;
                 const liveBase = segAudioOffset + freshSkip;
-                const liveExpected = liveBase + Math.max(0, (Number.isFinite(liveTlNow) ? liveTlNow : segStart) - segStart);
+                const liveExpected = liveBase + (Math.max(0, (Number.isFinite(liveTlNow) ? liveTlNow : segStart) - segStart) * relativeSpeed);
                 const maxPos = Number.isFinite(audio.duration) && audio.duration > 0 ? Math.max(0, audio.duration - 0.02) : liveExpected;
                 try {
                   audio.currentTime = Math.max(0, Math.min(liveExpected, maxPos));
@@ -906,6 +918,9 @@ export function usePlayerAudioSync({
           const audio = activeItem.audio;
           activeItem.segAudioEndLimit = segAudioEndLimit;
           if (audio.volume !== effectiveVol) audio.volume = effectiveVol;
+          if (Math.abs(audio.playbackRate - targetPlaybackRate) > 0.005) {
+            audio.playbackRate = targetPlaybackRate;
+          }
 
           // Check if audio finished natural sentence duration or reached the split slice end limit
           if (audio.ended || (audio.duration > 0 && audio.currentTime >= audio.duration - 0.04) || (activeItem.segAudioEndLimit && audio.currentTime >= activeItem.segAudioEndLimit - 0.02)) {
@@ -922,28 +937,28 @@ export function usePlayerAudioSync({
             if (audio.readyState >= 2 && !audio.seeking) {
               const drift = expectedOffset - audio.currentTime;
               const absDrift = Math.abs(drift);
-              const isNudged = Math.abs(audio.playbackRate - currentRate) > 0.005;
+              const isNudged = Math.abs(audio.playbackRate - targetPlaybackRate) > 0.005;
               const nowPerf = performance.now();
               const isStartupGrace = (nowPerf - (activeItem.startedAtPerf || 0)) < 650;
 
-              const htmlSeekThreshold = Math.max(0.220, 0.18 * currentRate);
+              const htmlSeekThreshold = Math.max(0.220, 0.18 * targetPlaybackRate);
               if (absDrift > htmlSeekThreshold && !isStartupGrace && (nowPerf - (activeItem.lastSeekPerf || 0)) >= 450) {
                 try {
                   const maxPos = Number.isFinite(audio.duration) && audio.duration > 0 ? Math.max(0, audio.duration - 0.02) : (expectedOffset + 0.015);
                   audio.currentTime = Math.max(0, Math.min(expectedOffset + 0.015, maxPos));
                 } catch (_) {}
                 activeItem.lastSeekPerf = nowPerf;
-                if (audio.playbackRate !== currentRate) audio.playbackRate = currentRate;
+                if (audio.playbackRate !== targetPlaybackRate) audio.playbackRate = targetPlaybackRate;
               } else if (isNudged) {
                 if (absDrift < 0.020) {
-                  audio.playbackRate = currentRate;
+                  audio.playbackRate = targetPlaybackRate;
                 } else {
                   const rateMultiplier = drift > 0 ? 1.08 : 0.92;
-                  audio.playbackRate = Math.min(4.0, Math.max(0.5, parseFloat((currentRate * rateMultiplier).toFixed(3))));
+                  audio.playbackRate = Math.min(4.0, Math.max(0.5, parseFloat((targetPlaybackRate * rateMultiplier).toFixed(3))));
                 }
               } else if (absDrift >= 0.065 && absDrift >= 0.05 * currentRate) {
                 const rateMultiplier = drift > 0 ? 1.08 : 0.92;
-                audio.playbackRate = Math.min(4.0, Math.max(0.5, parseFloat((currentRate * rateMultiplier).toFixed(3))));
+                audio.playbackRate = Math.min(4.0, Math.max(0.5, parseFloat((targetPlaybackRate * rateMultiplier).toFixed(3))));
               }
             }
           }
@@ -1003,7 +1018,14 @@ export function usePlayerAudioSync({
           const isAdAtTl = Array.isArray(vc) && vc.some((c) => isAdClip(c) && tlNow >= (c.start ?? 0) - 0.02 && tlNow < (c.end ?? 0));
 
           const scheduler = webAudioSchedulerRef.current;
-          const useWebAudio = effectiveUseWebAudioRef.current && scheduler?.isSupported();
+          const segments = sd?.segments || [];
+          const hasPendingClipSpeed = segments.some((segment) => {
+            const fileSpeed = Number(segment.audioFileSpeed || segment.appliedSpeed || 1.0);
+            const requestedSpeed = Number(segment.speed || segment.appliedSpeed || fileSpeed);
+            return segment.speedPending || segment.userCustomSpeed || Math.abs(requestedSpeed - fileSpeed) > 0.005;
+          });
+          const useWebAudio = effectiveUseWebAudioRef.current && scheduler?.isSupported() && !hasPendingClipSpeed;
+          if (hasPendingClipSpeed) scheduler?.stopAll();
           if (useWebAudio) {
             const khmerVal = vs?.khmerVolume !== undefined ? Number(vs.khmerVolume) : 1.0;
             const isKhmerMuted = khmerVal <= 0.01 || isAdAtTl;

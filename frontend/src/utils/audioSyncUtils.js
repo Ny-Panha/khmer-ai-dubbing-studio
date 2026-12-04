@@ -126,6 +126,7 @@ export function computeSegmentAudioSyncTarget({
   audioDuration = null,
   detectedLeadSkipSec = 0,
   lookaheadSec = 0.035,
+  playbackRate = 1,
 }) {
   const segStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
     ? seg.audioStartSec
@@ -141,16 +142,19 @@ export function computeSegmentAudioSyncTarget({
         ? seg.audioDurationSec
         : 2.5));
 
+  const safePlaybackRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
   const trueAudioDuration = (Number.isFinite(audioDuration) && audioDuration > 0.2)
     ? audioDuration
-    : ((typeof seg.originalAudioDuration === 'number' && seg.originalAudioDuration > 0)
-      ? seg.originalAudioDuration
-      : ((typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0) ? seg.rawAudioDur : segDur));
+    : ((typeof seg.audioFileDurationSec === 'number' && seg.audioFileDurationSec > 0)
+      ? seg.audioFileDurationSec
+      : ((typeof seg.originalAudioDuration === 'number' && seg.originalAudioDuration > 0)
+        ? seg.originalAudioDuration
+        : ((typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0) ? seg.rawAudioDur : segDur * safePlaybackRate)));
 
   const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
   const effectiveSegEnd = (isTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec))
     ? seg.audioEndSec
-    : (segStart + trueAudioDuration);
+    : (segStart + (trueAudioDuration / safePlaybackRate));
 
   const rawOffset = (typeof seg.audioOffset === 'number' && !isNaN(seg.audioOffset)) ? seg.audioOffset : 0;
   // Compare offset against real media file duration when loaded; when unloaded on a trimmed split slice,
@@ -167,13 +171,13 @@ export function computeSegmentAudioSyncTarget({
 
   const baseStartOffset = parseFloat((segAudioOffset + autoLeadTrim).toFixed(3));
   const elapsed = Math.max(0, (Number.isFinite(now) ? now : 0) - segStart);
-  const expectedOffset = parseFloat((baseStartOffset + elapsed).toFixed(3));
+  const expectedOffset = parseFloat((baseStartOffset + (elapsed * safePlaybackRate)).toFixed(3));
 
   let clipLen = null;
   if (isTrimmed && typeof seg.audioDurationSec === 'number' && !isNaN(seg.audioDurationSec) && seg.audioDurationSec > 0) {
-    clipLen = seg.audioDurationSec;
+    clipLen = seg.audioDurationSec * safePlaybackRate;
   } else if (isTrimmed && typeof seg.audioEndSec === 'number' && typeof seg.audioStartSec === 'number' && seg.audioEndSec > seg.audioStartSec) {
-    clipLen = seg.audioEndSec - seg.audioStartSec;
+    clipLen = (seg.audioEndSec - seg.audioStartSec) * safePlaybackRate;
   }
 
   const segAudioEndLimit = clipLen !== null

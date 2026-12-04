@@ -1,0 +1,151 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const audioRoutes = require('../routes/audioRoutes');
+const { getMediaDuration } = require('../services/ffmpegService');
+const { uploadsDir, ensureProjectDirs } = require('../utils/pathUtils');
+const { getSeriesMetadata } = require('../services/episodeService');
+
+function createSineWaveWav(durationSec = 2) {
+  const sampleRate = 44100;
+  const channels = 1;
+  const bitDepth = 16;
+  const sampleCount = Math.floor(sampleRate * durationSec);
+  const dataSize = sampleCount * channels * (bitDepth / 8);
+  const wav = Buffer.alloc(44 + dataSize);
+
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + dataSize, 4);
+  wav.write('WAVE', 8);
+  wav.write('fmt ', 12);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(channels, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * channels * (bitDepth / 8), 28);
+  wav.writeUInt16LE(channels * (bitDepth / 8), 32);
+  wav.writeUInt16LE(bitDepth, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < sampleCount; i++) {
+    wav.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 9000), 44 + i * 2);
+  }
+  return wav;
+}
+
+test('segment speed endpoint stretches one existing clip and marks only the master narration outdated', async () => {
+  const seriesId = `speed_edit_${Date.now()}`;
+  const episodeId = 'ep_speed_test';
+  const { audioDir } = ensureProjectDirs(seriesId, episodeId, seriesId);
+  const seriesDir = path.join(uploadsDir, 'projects', seriesId);
+  const audioPath = path.join(audioDir, 'clip_source.wav');
+  fs.writeFileSync(audioPath, createSineWaveWav());
+  const originalDuration = await getMediaDuration(audioPath);
+  const segment = {
+    id: 'clip-17',
+    _uid: 'clip-17-uid',
+    khmer: 'សំឡេងសាកល្បង',
+    audioPath,
+    rawAudioPath: audioPath,
+    audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/clip_source.wav`,
+    audioDurationSec: originalDuration,
+    finalAudioDuration: originalDuration,
+    naturalAudioDuration: originalDuration,
+    rawAudioDurationSec: originalDuration,
+    audioFileSpeed: 1,
+    appliedSpeed: 1,
+    audioStartSec: 2,
+    startSec: 2,
+    endSec: 5,
+    audioEffect: 'none',
+    deliveryType: 'out_loud',
+  };
+  fs.writeFileSync(path.join(seriesDir, 'series.json'), JSON.stringify({
+    id: seriesId,
+    episodes: [{
+      id: episodeId,
+      audioGenerated: true,
+      fullAudioUrl: '/uploads/stale-master.mp3',
+      fullAudioPath: path.join(audioDir, 'stale-master.mp3'),
+      scriptData: { segments: [segment], updatedAt: Date.now() },
+    }],
+  }));
+  try {
+    const speedRoute = audioRoutes.stack
+      .find((layer) => layer.route?.path === '/audio/segment-speed')
+      ?.route.stack[0].handle;
+    assert.equal(typeof speedRoute, 'function');
+    const response = {
+      statusCode: 200,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(data) {
+        this.data = data;
+        return this;
+      },
+    };
+    await speedRoute({
+      body: { seriesId, episodeId, segmentId: segment.id, segmentUid: segment._uid, speed: 2 },
+    }, response);
+
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.data.success, true);
+    assert.equal(response.data.segment.appliedSpeed, 2);
+    assert.equal(response.data.segment.audioFileSpeed, 2);
+    assert.ok(Math.abs(response.data.segment.audioDurationSec - originalDuration / 2) < 0.1);
+    assert.ok(fs.existsSync(response.data.segment.audioPath));
+    assert.ok(Math.abs(await getMediaDuration(audioPath) - originalDuration) < 0.02, 'source audio must remain unchanged');
+
+    const savedEpisode = getSeriesMetadata(seriesId, { forceDisk: true })
+      .episodes.find((episode) => episode.id === episodeId);
+    assert.equal(savedEpisode.audioOutdated, true);
+    assert.equal(savedEpisode.fullAudioUrl, null);
+    assert.equal(savedEpisode.scriptData.segments[0].audioOutdated, false);
+    assert.equal(savedEpisode.scriptData.segments[0].speed, 2);
+  } finally {
+    fs.rmSync(seriesDir, { recursive: true, force: true });
+  }
+});
+
+test('HTML-audio preview maps target speed to source offset and effective clip duration', async () => {
+  const { computeSegmentAudioSyncTarget } = await import('../../frontend/src/utils/audioSyncUtils.js');
+  const syncTarget = computeSegmentAudioSyncTarget({
+    seg: {
+      audioStartSec: 1,
+      audioDurationSec: 2,
+      audioFileDurationSec: 4,
+      audioFileSpeed: 1,
+      appliedSpeed: 2,
+      speed: 2,
+    },
+    now: 2,
+    audioDuration: 4,
+    playbackRate: 2,
+  });
+
+  assert.equal(syncTarget.expectedOffset, 2);
+  assert.equal(syncTarget.effectiveSegEnd, 3);
+  assert.equal(syncTarget.inRange, true);
+});
+
+test('existing-audio speed edits update local state before the TTS regeneration path', () => {
+  const hookCode = fs.readFileSync(
+    path.join(__dirname, '../../frontend/src/hooks/useAudioDubbing.js'),
+    'utf8'
+  );
+  const handlerStart = hookCode.indexOf('const handleUpdateSegmentSpeed = async');
+  const ttsPathStart = hookCode.indexOf('const currentKhmerText =', handlerStart);
+  const existingAudioPath = hookCode.slice(handlerStart, ttsPathStart);
+
+  assert.ok(handlerStart >= 0);
+  assert.ok(ttsPathStart > handlerStart);
+  assert.match(existingAudioPath, /if \(hasExistingAudio && Number\.isFinite\(numericSpeed\)\)/);
+  assert.match(existingAudioPath, /setScriptData\(/);
+  assert.match(existingAudioPath, /updateSegmentSpeedApi\(/);
+  assert.doesNotMatch(existingAudioPath, /generateSingleSegmentAudio\(/);
+  assert.doesNotMatch(existingAudioPath, /textStatus:\s*autoRegen\s*\?\s*'generating'/);
+});

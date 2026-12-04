@@ -43,6 +43,7 @@ const {
   resolveAutoFitNoOverlapPlacement,
 } = require("../utils/autoFitPlacement");
 const { createSynchronizedNarrationAudio, parseTimeToSec, autoStretchTtsAudio, getMediaDuration, measureQuietStemMakeupFilter } = require("../services/ffmpegService");
+const { createExactAudioSpeedVariant } = require("../services/segmentSpeedService");
 const audioSeparationService = require("../services/audioSeparationService");
 const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata } = require("../services/episodeService");
 const { getGeminiClient } = require("../services/geminiService");
@@ -58,6 +59,7 @@ const activeSyncJobs = new Map();
 const activeBatchStages = new Map();
 const autoFitProgressMap = new Map();
 const autoFitAbortMap = new Map();
+const segmentSpeedJobs = new Map();
 
 function publishAutoFitProgress(seriesId, episodeId, entry) {
   emitStepProgress({
@@ -238,6 +240,200 @@ router.get("/voices", (req, res) => {
 
 router.get("/tts/voices", (req, res) => {
   res.json({ success: true, ...getSupportedVoices() });
+});
+
+router.post("/audio/segment-speed", async (req, res) => {
+  const { seriesId, episodeId, segmentId, segmentUid } = req.body || {};
+  const speed = Number(req.body?.speed);
+  if (!seriesId || !episodeId || (segmentId === undefined && !segmentUid)) {
+    return res.status(400).json({ success: false, error: "seriesId, episodeId, segmentId, and speed are required" });
+  }
+  if (!Number.isFinite(speed) || speed < 0.5 || speed > 2.0) {
+    return res.status(400).json({ success: false, error: "speed must be between 0.5 and 2.0" });
+  }
+
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const cleanEpisode = sanitizeEpisodeId(episodeId);
+  const jobKey = `${cleanSeries}:${cleanEpisode}:${String(segmentUid || segmentId)}`;
+  const jobSeq = (segmentSpeedJobs.get(jobKey) || 0) + 1;
+  segmentSpeedJobs.set(jobKey, jobSeq);
+  let outputPath = null;
+
+  try {
+    const series = getSeriesMetadata(cleanSeries, { forceDisk: true });
+    const episode = (series?.episodes || []).find((item) => String(item.id) === String(cleanEpisode));
+    const segments = episode?.scriptData?.segments;
+    if (!Array.isArray(segments)) {
+      return res.status(404).json({ success: false, error: `Episode ${cleanEpisode} has no saved segments` });
+    }
+
+    const segmentIndex = segments.findIndex((segment) => (
+      (segmentUid && String(segment?._uid) === String(segmentUid)) ||
+      (segmentId !== undefined && String(segment?.id ?? segment?.segmentId) === String(segmentId))
+    ));
+    if (segmentIndex < 0) {
+      return res.status(404).json({ success: false, error: `Segment ${segmentId ?? segmentUid} was not found` });
+    }
+
+    const segment = segments[segmentIndex];
+    const existingAudioPath = resolveMediaFile(segment.audioPath || segment.audioFile || segment.audioUrl);
+    const rawAudioPath = resolveMediaFile(segment.rawAudioPath || segment.rawAudioFile);
+    const audioRoot = path.resolve(uploadsDir);
+    const isInsideUploads = (filePath) => {
+      if (!filePath || !fs.existsSync(filePath)) return false;
+      try {
+        const resolvedPath = fs.realpathSync(filePath);
+        const resolvedRoot = fs.realpathSync(audioRoot);
+        return resolvedPath === resolvedRoot || resolvedPath.startsWith(`${resolvedRoot}${path.sep}`);
+      } catch (_) {
+        return false;
+      }
+    };
+    const rawText = String(segment.khmer || segment.khmerText || segment.khmerTranslatedText || segment.text || "");
+    const requestedVoice = segment.voiceId || segment.khmerVoiceId || segment.actualVoiceId;
+    const rawProvenance = rawAudioPath
+      ? verifyAudioFileProvenance(
+          rawAudioPath,
+          {
+            ...(requestedVoice ? { voiceId: requestedVoice } : {}),
+            textHash: computeTextSha256(rawText),
+            pitch: String(segment.pitch || "+0Hz"),
+            requireUnscaledBase: true,
+          },
+          { uploadsDir }
+        )
+      : { valid: false };
+    const canUseNaturalAudio = Boolean(
+      rawAudioPath &&
+      isInsideUploads(rawAudioPath) &&
+      rawProvenance.valid &&
+      String(segment.audioEffect || "none") === "none" &&
+      (segment.deliveryType || "out_loud") === "out_loud"
+    );
+    const sourcePath = canUseNaturalAudio ? rawAudioPath : existingAudioPath;
+    if (!sourcePath || !isInsideUploads(sourcePath)) {
+      return res.status(409).json({ success: false, error: "The segment has no available audio file to retime" });
+    }
+
+    const parsedFileSpeed = Number(segment.audioFileSpeed || segment.appliedSpeed || 1.0);
+    const previousFileSpeed = Number.isFinite(parsedFileSpeed) && parsedFileSpeed > 0
+      ? Math.max(0.25, Math.min(4.0, parsedFileSpeed))
+      : 1.0;
+    const sourceSpeed = canUseNaturalAudio ? 1.0 : previousFileSpeed;
+    const relativeSpeed = speed / sourceSpeed;
+    const sourceDuration = await getMediaDuration(sourcePath);
+    const rawAudioDurationSec = canUseNaturalAudio
+      ? sourceDuration
+      : Number(segment.rawAudioDurationSec || segment.naturalAudioDuration || (sourceDuration * sourceSpeed));
+    const { audioDir } = ensureProjectDirs(cleanSeries, cleanEpisode, cleanSeries);
+    const safeSegmentId = String(segment._uid || segment.id || segment.segmentId || segmentIndex)
+      .replace(/[^a-zA-Z0-9_-]/g, "_");
+    const outputFilename = `segment_${safeSegmentId}_speed_${speed.toFixed(4)}_${Date.now()}.mp3`;
+    outputPath = path.join(audioDir, outputFilename);
+    const rendered = await createExactAudioSpeedVariant(sourcePath, outputPath, relativeSpeed);
+
+    if (segmentSpeedJobs.get(jobKey) !== jobSeq) {
+      try { fs.unlinkSync(outputPath); } catch (_) {}
+      return res.json({ success: true, stale: true });
+    }
+
+    const audioStartSec = Number.isFinite(Number(segment.audioStartSec))
+      ? Number(segment.audioStartSec)
+      : (Number.isFinite(Number(segment.startSec)) ? Number(segment.startSec) : parseTimeToSec(segment.start, 0));
+    const previousEndSec = Number(segment.audioEndSec);
+    const trimmed = Boolean(segment.audioTrimmed || segment.userTrimmed);
+    const effectiveDuration = trimmed && Number.isFinite(previousEndSec) && previousEndSec > audioStartSec
+      ? Math.min(rendered.finalDuration, (previousEndSec - audioStartSec) * previousFileSpeed / speed)
+      : rendered.finalDuration;
+    const audioEndSec = Number((audioStartSec + effectiveDuration).toFixed(3));
+    const nextSpoken = segments.slice(segmentIndex + 1).find((candidate) =>
+      candidate && !candidate.muted && !candidate.isMuted &&
+      (candidate.audioUrl || candidate.audioPath || candidate.audioFile || Number(candidate.audioDurationSec) > 0)
+    );
+    const nextStartSec = nextSpoken
+      ? Number(nextSpoken.audioStartSec ?? nextSpoken.startSec)
+      : NaN;
+    const slotEndSec = Number.isFinite(nextStartSec) && nextStartSec > audioStartSec + 0.15
+      ? nextStartSec - 0.04
+      : (Number.isFinite(Number(segment.endSec)) ? Number(segment.endSec) + 0.05 : audioEndSec);
+    const audioOverrun = audioEndSec > slotEndSec;
+    const offsetScale = previousFileSpeed / speed;
+    const updatedSegment = {
+      ...segment,
+      audioPath: outputPath,
+      audioFile: outputFilename,
+      audioUrl: `/uploads/projects/${cleanSeries}/episodes/${cleanEpisode}/audio/${outputFilename}?t=${Date.now()}`,
+      speed,
+      appliedSpeed: speed,
+      audioFileSpeed: speed,
+      rawAudioDurationSec,
+      naturalAudioDuration: rawAudioDurationSec,
+      audioFileDurationSec: rendered.finalDuration,
+      audioDurationSec: rendered.finalDuration,
+      audioDuration: rendered.finalDuration,
+      finalAudioDuration: rendered.finalDuration,
+      originalAudioDuration: rendered.finalDuration,
+      rawAudioDur: rendered.finalDuration,
+      audioStartSec,
+      audioEndSec,
+      audioOverrun,
+      audioOffset: Number.isFinite(Number(segment.audioOffset))
+        ? Number((Number(segment.audioOffset) * offsetScale).toFixed(4))
+        : segment.audioOffset,
+      audioTrimStartSec: Number.isFinite(Number(segment.audioTrimStartSec))
+        ? Number((Number(segment.audioTrimStartSec) * offsetScale).toFixed(4))
+        : segment.audioTrimStartSec,
+      audioTrimEndSec: Number.isFinite(Number(segment.audioTrimEndSec))
+        ? Number((Number(segment.audioTrimEndSec) * offsetScale).toFixed(4))
+        : segment.audioTrimEndSec,
+      audioOutdated: false,
+      speedPending: false,
+      textStatus: "ready",
+    };
+    if (!audioOverrun) delete updatedSegment.overrunRatio;
+
+    let persisted = false;
+    await withSeriesMetadataLock(cleanSeries, () => {
+      if (segmentSpeedJobs.get(jobKey) !== jobSeq) return;
+      persisted = updateSeriesMetadata(cleanSeries, (latestSeries) => {
+        const latestEpisode = (latestSeries?.episodes || []).find((item) => String(item.id) === String(cleanEpisode));
+        const latestSegments = latestEpisode?.scriptData?.segments;
+        if (!Array.isArray(latestSegments)) return false;
+        const latestIndex = latestSegments.findIndex((item) => (
+          (segmentUid && String(item?._uid) === String(segmentUid)) ||
+          (segmentId !== undefined && String(item?.id ?? item?.segmentId) === String(segmentId))
+        ));
+        if (latestIndex < 0 || segmentSpeedJobs.get(jobKey) !== jobSeq) return false;
+
+        latestSegments[latestIndex] = { ...latestSegments[latestIndex], ...updatedSegment };
+        latestEpisode.scriptData.updatedAt = Date.now();
+        latestEpisode.audioOutdated = true;
+        latestEpisode.isAudioOutdated = true;
+        latestEpisode.fullAudioUrl = null;
+        latestEpisode.fullAudioPath = null;
+        const prevRenderedAt = Number(latestEpisode.renderedVideo?.renderedAt || 0);
+        latestEpisode.renderedVideo = null;
+        latestEpisode.renderInvalidatedAt = Math.max(
+          Date.now(),
+          Number(latestEpisode.renderInvalidatedAt || 0) + 1,
+          prevRenderedAt > 0 ? prevRenderedAt + 1 : 0
+        );
+        return true;
+      });
+    });
+
+    if (!persisted) {
+      try { fs.unlinkSync(outputPath); } catch (_) {}
+      return res.json({ success: true, stale: true });
+    }
+    return res.json({ success: true, segment: updatedSegment, audioOutdated: true });
+  } catch (error) {
+    console.error(`[Audio Speed] Failed to update ${cleanSeries}/${cleanEpisode}/${segmentId ?? segmentUid}:`, error);
+    if (outputPath) {
+      try { if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath); } catch (_) {}
+    }
+    return res.status(500).json({ success: false, error: error.message || "Failed to update segment speed" });
+  }
 });
 
 /**

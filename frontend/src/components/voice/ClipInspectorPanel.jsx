@@ -1300,7 +1300,21 @@ export default function ClipInspectorPanel({
                 step={0.05}
                 value={segSpeedNum}
                 disabled={regeneratingId === (selectedSegment.id || selectedSegmentIndex)}
-                onDraftChange={setDraftClipSpeed}
+                onDraftChange={(value) => {
+                  setDraftClipSpeed(value);
+                  if (
+                    typeof value === 'number' &&
+                    (selectedSegment.audioUrl || selectedSegment.audioPath || selectedSegment.audioFile)
+                  ) {
+                    onClipSpeedChange(
+                      selectedSegment.id || selectedSegmentIndex,
+                      value,
+                      false,
+                      selectedSegmentIndex,
+                      { persist: false }
+                    );
+                  }
+                }}
                 onCommit={(val) => {
                   if (Math.abs(val - segSpeedNum) < 0.005 && selectedSegment.userCustomSpeed) {
                     setDraftClipSpeed(null);

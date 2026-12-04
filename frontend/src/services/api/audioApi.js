@@ -250,6 +250,15 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
   return data.segment;
 }
 
+export async function updateSegmentSpeedApi({ seriesId, episodeId, segmentId, segmentUid, speed }) {
+  const res = await fetch('/api/audio/segment-speed', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ seriesId, episodeId, segmentId, segmentUid, speed }),
+  });
+  return await parseResponseJson(res, 'Failed to update clip speed');
+}
+
 /**
  * Trigger AI Vocal Separation (Demucs Turbo / Studio / FFmpeg Instant Clean BGM) for a single episode or video
  */
