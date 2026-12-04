@@ -2001,12 +2001,10 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
       return res.status(400).json({ success: false, error: "seriesId is required" });
     }
 
-    const seriesMetaPath = path.join(uploadsDir, "projects", seriesId, "series.json");
-    if (!fs.existsSync(seriesMetaPath)) {
+    let seriesData = await getSeriesMetadata(seriesId);
+    if (!seriesData) {
       return res.status(404).json({ success: false, error: `Series not found: ${seriesId}` });
     }
-
-    let seriesData = JSON.parse(fs.readFileSync(seriesMetaPath, "utf8"));
     const episodes = seriesData.episodes || [];
     const epIndex = episodes.findIndex((e) => String(e.id) === String(episodeId) || Number(e.episodeNumber) === Number(episodeId));
     if (epIndex === -1) {
