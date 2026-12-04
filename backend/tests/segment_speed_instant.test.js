@@ -98,6 +98,7 @@ test('segment speed endpoint stretches one existing clip and marks only the mast
     assert.equal(response.data.segment.audioFileSpeed, 2);
     assert.ok(Math.abs(response.data.segment.audioDurationSec - originalDuration / 2) < 0.1);
     assert.ok(fs.existsSync(response.data.segment.audioPath));
+    assert.ok(fs.statSync(response.data.segment.audioPath).size > 0, 'retimed audio must be non-empty');
     assert.ok(Math.abs(await getMediaDuration(audioPath) - originalDuration) < 0.02, 'source audio must remain unchanged');
 
     const savedEpisode = getSeriesMetadata(seriesId, { forceDisk: true })
@@ -112,7 +113,11 @@ test('segment speed endpoint stretches one existing clip and marks only the mast
 });
 
 test('HTML-audio preview maps target speed to source offset and effective clip duration', async () => {
-  const { computeSegmentAudioSyncTarget } = await import('../../frontend/src/utils/audioSyncUtils.js');
+  const {
+    computeSegmentAudioSyncTarget,
+    getSegmentRelativePlaybackRate,
+    shouldUseWebAudioForSegmentPlayback,
+  } = await import('../../frontend/src/utils/audioSyncUtils.js');
   const syncTarget = computeSegmentAudioSyncTarget({
     seg: {
       audioStartSec: 1,
@@ -130,6 +135,17 @@ test('HTML-audio preview maps target speed to source offset and effective clip d
   assert.equal(syncTarget.expectedOffset, 2);
   assert.equal(syncTarget.effectiveSegEnd, 3);
   assert.equal(syncTarget.inRange, true);
+
+  const originalSegment = { audioFileSpeed: 1, appliedSpeed: 1, speed: 1 };
+  const speedEditedSegment = {
+    ...originalSegment,
+    speed: 1.8,
+    userCustomSpeed: true,
+    speedPending: true,
+  };
+  assert.equal(shouldUseWebAudioForSegmentPlayback([originalSegment], true, true), true);
+  assert.equal(shouldUseWebAudioForSegmentPlayback([speedEditedSegment], true, true), false);
+  assert.equal(getSegmentRelativePlaybackRate(speedEditedSegment.speed, speedEditedSegment.audioFileSpeed), 1.8);
 });
 
 test('existing-audio speed edits update local state before the TTS regeneration path', () => {

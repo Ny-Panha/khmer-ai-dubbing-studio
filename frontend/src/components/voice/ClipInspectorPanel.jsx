@@ -9,6 +9,7 @@ import {
 import { verifiedDialogueGender, shouldSkipNonSpeechTts, getNonSpeechLabel } from '../../utils/translationQuality';
 import { retranslateSegmentApi } from '../../services/api';
 import { isVerifiedVoiceVariantHit } from '../../utils/voiceCacheUtils';
+import { getSegmentRelativePlaybackRate } from '../../utils/audioSyncUtils';
 
 export default function ClipInspectorPanel({
   isOpen,
@@ -1372,7 +1373,14 @@ export default function ClipInspectorPanel({
             type="button"
             onClick={() => {
               if (selectedSegment.audioUrl && onPlaySegmentAudio) {
-                onPlaySegmentAudio(selectedSegment.audioUrl, selectedSegment.id || selectedSegmentIndex, true);
+                const fileSpeed = Number(selectedSegment.audioFileSpeed || selectedSegment.appliedSpeed || 1);
+                const speed = Number(selectedSegment.speed || selectedSegment.appliedSpeed || fileSpeed);
+                onPlaySegmentAudio(
+                  selectedSegment.audioUrl,
+                  selectedSegment.id || selectedSegmentIndex,
+                  true,
+                  getSegmentRelativePlaybackRate(speed, fileSpeed)
+                );
               }
             }}
             disabled={isNonSpeech || !selectedSegment.audioUrl || isGenerating}

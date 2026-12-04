@@ -7,6 +7,7 @@ import { subscribeDraftPreview } from '../../utils/sliderDraftPreview';
 import { resolveSegmentGender } from '../../utils/voiceCatalog';
 import ClipInspectorPanel from './ClipInspectorPanel';
 import { isVerifiedVoiceVariantHit } from '../../utils/voiceCacheUtils';
+import { getSegmentRelativePlaybackRate } from '../../utils/audioSyncUtils';
 import AudioDuckingPanel from './AudioDuckingPanel';
 import ExportSettingsPanel from './ExportSettingsPanel';
 import { resolveEpisodeBgmForPreset } from '../dashboard/geminiRouteHelpers';
@@ -496,7 +497,14 @@ export default function VoiceSettings({
       try {
         const res = await onUpdateSegmentSpeed(segIdOrIndex, newSpeed, true, effectiveIndex);
         if (res && res.audioUrl) {
-          playSegmentAudio(res.audioUrl, segIdOrIndex);
+          const fileSpeed = Number(res.audioFileSpeed || res.appliedSpeed || 1);
+          const speed = Number(res.speed || res.appliedSpeed || fileSpeed);
+          playSegmentAudio(
+            res.audioUrl,
+            segIdOrIndex,
+            false,
+            getSegmentRelativePlaybackRate(speed, fileSpeed)
+          );
         }
       } finally {
         setRegeneratingId(null);
@@ -785,7 +793,7 @@ export default function VoiceSettings({
     }
   };
 
-  const playSegmentAudio = (url, segId, isUserGesture = false) => {
+  const playSegmentAudio = (url, segId, isUserGesture = false, playbackRate = 1) => {
     if (!url) return;
     const segKey = String(segId);
     if (String(playingSegmentId) === segKey && segmentAudioRef.current && !segmentAudioRef.current.paused) {
@@ -812,6 +820,10 @@ export default function VoiceSettings({
     audio.preload = 'auto';
     audio.volume = 1.0;
     audio.muted = false;
+    audio.playbackRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+    if ('preservesPitch' in audio) audio.preservesPitch = true;
+    if ('mozPreservesPitch' in audio) audio.mozPreservesPitch = true;
+    if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
     audio.src = url;
     segmentAudioRef.current = audio;
     setPlayingSegmentId(segId);

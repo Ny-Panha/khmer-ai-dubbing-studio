@@ -3,6 +3,29 @@ import { parseTimeToSeconds } from './timestampUtils.js';
 export const ACOUSTIC_SAFETY_CUSHION_SEC = 0.045; // 45ms acoustic safety cushion (within 35ms–50ms)
 export const MIN_ACOUSTIC_SAFETY_CUSHION_SEC = 0.035; // 35ms hard floor protecting Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
 
+export function getSegmentRelativePlaybackRate(speed, fileSpeed = 1) {
+  const requestedSpeed = Number(speed);
+  const sourceSpeed = Number(fileSpeed);
+  if (!Number.isFinite(requestedSpeed) || requestedSpeed <= 0 ||
+      !Number.isFinite(sourceSpeed) || sourceSpeed <= 0) {
+    return 1;
+  }
+  return Math.min(4, Math.max(0.25, requestedSpeed / sourceSpeed));
+}
+
+export function shouldUseWebAudioForSegmentPlayback(segments, isEnabled, isSupported) {
+  if (!isEnabled || !isSupported) return false;
+  return !(Array.isArray(segments) && segments.some((segment) => {
+    const fileSpeed = Number(segment?.audioFileSpeed || segment?.appliedSpeed || 1);
+    const requestedSpeed = Number(segment?.speed || segment?.appliedSpeed || fileSpeed);
+    return Boolean(
+      segment?.speedPending ||
+      segment?.userCustomSpeed ||
+      Math.abs(requestedSpeed - fileSpeed) > 0.005
+    );
+  }));
+}
+
 /**
  * Scan decoded Web Audio PCM channel buffers to locate the exact leading silence
  * duration (dead Edge TTS padding) while preserving an acoustic safety cushion

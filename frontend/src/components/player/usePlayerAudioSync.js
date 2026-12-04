@@ -2,7 +2,12 @@ import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { parseTimeToSeconds } from '../../utils/timestampUtils';
 import { mapSourceToTimelineTime } from '../../utils/timelineUtils';
 import { isAdClip } from '../../utils/timelineOps';
-import { findLeadingSilenceFromChannels, computeSegmentAudioSyncTarget } from '../../utils/audioSyncUtils';
+import {
+  findLeadingSilenceFromChannels,
+  computeSegmentAudioSyncTarget,
+  getSegmentRelativePlaybackRate,
+  shouldUseWebAudioForSegmentPlayback,
+} from '../../utils/audioSyncUtils';
 import { createAudioRecoveryManager } from '../../utils/audioAutoRecovery';
 import {
   WebAudioScheduler,
@@ -468,7 +473,11 @@ export function usePlayerAudioSync({
 
     // ConCaT-inspired Web Audio lookahead preloading
     const scheduler = webAudioSchedulerRef.current;
-    if (effectiveUseWebAudioRef.current && scheduler?.isSupported()) {
+    if (shouldUseWebAudioForSegmentPlayback(
+      sd.segments,
+      effectiveUseWebAudioRef.current,
+      scheduler?.isSupported()
+    )) {
       scheduler.preloadUpcoming(sd.segments, now, lookAheadSec);
       return;
     }
@@ -676,13 +685,18 @@ export function usePlayerAudioSync({
   // Core segment audio sync logic (extracted for 60Hz RAF loop precision)
   const syncSegmentAudiosAtTime = useCallback((now, { allowFallbackFromWebAudio = false } = {}) => {
     const scheduler = webAudioSchedulerRef.current;
-    const useWebAudio = effectiveUseWebAudioRef.current && scheduler?.isSupported();
+    const { scriptData: sd } = segAudioConfigRef.current;
+    const useWebAudio = shouldUseWebAudioForSegmentPlayback(
+      sd?.segments,
+      effectiveUseWebAudioRef.current,
+      scheduler?.isSupported()
+    );
     if (useWebAudio && !allowFallbackFromWebAudio) {
       stopAllSegmentAudios();
       return;
     }
 
-    const { voiceSettings: vs, scriptData: sd, hasSegmentAudios: hsa, isAudioBaked: ab } = segAudioConfigRef.current;
+    const { voiceSettings: vs, hasSegmentAudios: hsa, isAudioBaked: ab } = segAudioConfigRef.current;
     if (ab || !hsa) {
       stopAllSegmentAudios();
       return;
@@ -809,9 +823,7 @@ export function usePlayerAudioSync({
       const detectedLeadSkipSec = leadingSilenceCacheRef.current.get(rawUrl) ?? 0;
       const fileSpeed = Number(seg.audioFileSpeed || seg.appliedSpeed || 1.0);
       const requestedSpeed = Number(seg.speed || seg.appliedSpeed || fileSpeed);
-      const relativeSpeed = Number.isFinite(requestedSpeed / fileSpeed)
-        ? Math.min(4.0, Math.max(0.25, requestedSpeed / fileSpeed))
-        : 1.0;
+      const relativeSpeed = getSegmentRelativePlaybackRate(requestedSpeed, fileSpeed);
       const targetPlaybackRate = Math.min(4.0, Math.max(0.5, currentRate * relativeSpeed));
 
       const syncTarget = computeSegmentAudioSyncTarget({
@@ -1019,13 +1031,12 @@ export function usePlayerAudioSync({
 
           const scheduler = webAudioSchedulerRef.current;
           const segments = sd?.segments || [];
-          const hasPendingClipSpeed = segments.some((segment) => {
-            const fileSpeed = Number(segment.audioFileSpeed || segment.appliedSpeed || 1.0);
-            const requestedSpeed = Number(segment.speed || segment.appliedSpeed || fileSpeed);
-            return segment.speedPending || segment.userCustomSpeed || Math.abs(requestedSpeed - fileSpeed) > 0.005;
-          });
-          const useWebAudio = effectiveUseWebAudioRef.current && scheduler?.isSupported() && !hasPendingClipSpeed;
-          if (hasPendingClipSpeed) scheduler?.stopAll();
+          const useWebAudio = shouldUseWebAudioForSegmentPlayback(
+            segments,
+            effectiveUseWebAudioRef.current,
+            scheduler?.isSupported()
+          );
+          if (!useWebAudio) scheduler?.stopAll();
           if (useWebAudio) {
             const khmerVal = vs?.khmerVolume !== undefined ? Number(vs.khmerVolume) : 1.0;
             const isKhmerMuted = khmerVal <= 0.01 || isAdAtTl;
