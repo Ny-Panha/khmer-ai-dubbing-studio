@@ -3,6 +3,7 @@ import { killSeparationApi } from '../../services/api';
 import {
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
+  checkEpisodeHasAnyVoiceAudio,
   checkEpisodeHasDemucsReady,
   checkEpisodeHasAutoFitReady,
   checkEpisodeHasCompactReady,
@@ -695,13 +696,13 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
       }
     } else if (stepType === 'autofit') {
       if (options.force) {
-        queue = candidates.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAudioReady(ep, null, null));
+        queue = candidates.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAnyVoiceAudio(ep));
       } else {
-        queue = candidates.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAudioReady(ep, null, null) && !checkEpisodeHasAutoFitReady(ep));
+        queue = candidates.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAnyVoiceAudio(ep) && !checkEpisodeHasAutoFitReady(ep));
       }
 
       if (queue.length === 0) {
-        const hasVoiced = candidates.some((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAudioReady(ep, null, null));
+        const hasVoiced = candidates.some((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAnyVoiceAudio(ep));
         updateRunnerState({
           status: 'idle',
           message: !hasVoiced
@@ -1111,6 +1112,16 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
             stopFailed = true;
             stopErrorMessage = result.error || `TTS cancellation failed (HTTP ${res.status})`;
           }
+        }
+        if (stepType === 'autofit') {
+          await fetch('/api/audio/autofit-kill', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              seriesId: targetSeriesId,
+              episodeId: currentEpId || undefined,
+            }),
+          }).catch(() => {});
         }
         if (stepType === 'translate' || stepType === 'repair' || stepType === 'all3') {
           const res = await fetch('/api/jobs/kill', {

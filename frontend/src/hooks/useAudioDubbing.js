@@ -1102,6 +1102,17 @@ const FALLBACK_VOICE_CATALOG = {
         };
 
         const finalDuration = regenerated.audioDurationSec || regenerated.audioDuration || (targetSeg.audioDurationSec / normalizedSpeed);
+        const segStartSec = targetSeg.audioStartSec ?? targetSeg.startSec ?? 0;
+        const nextSpoken = scriptData.segments
+          .slice(segIdx + 1)
+          .find((s) => s && !s.muted && !s.isMuted && (s.audioUrl || s.audioPath || s.audioFile || (s.audioDurationSec || 0) > 0));
+        const nextStartSec = nextSpoken
+          ? (typeof nextSpoken.audioStartSec === 'number' && !isNaN(nextSpoken.audioStartSec) ? nextSpoken.audioStartSec : nextSpoken.startSec)
+          : null;
+        const slotEndSec = typeof targetSeg.endSec === 'number' && !isNaN(targetSeg.endSec) ? targetSeg.endSec : (segStartSec + finalDuration);
+        const stillOverflows = (typeof nextStartSec === 'number' && Number.isFinite(nextStartSec) && nextStartSec > segStartSec + 0.15)
+          ? ((segStartSec + finalDuration) > (nextStartSec - 0.04))
+          : ((segStartSec + finalDuration) > (slotEndSec + 0.05));
 
         const committedSeg = {
           ...targetSeg,
@@ -1117,13 +1128,23 @@ const FALLBACK_VOICE_CATALOG = {
           audioDurationSec: finalDuration,
           audioDuration: finalDuration,
           finalAudioDuration: finalDuration,
-          audioStartSec: targetSeg.audioStartSec ?? targetSeg.startSec,
-          audioEndSec: parseFloat(((targetSeg.audioStartSec ?? targetSeg.startSec) + finalDuration).toFixed(2)),
+          rawAudioDur: finalDuration,
+          originalAudioDuration: finalDuration,
+          audioStartSec: segStartSec,
+          audioEndSec: parseFloat((segStartSec + finalDuration).toFixed(2)),
+          audioOverrun: stillOverflows,
           audioOutdated: false,
           textStatus: 'ready',
           voiceAudioVariants: mergedVoiceVariants,
           deliveryVariants: mergedDeliveryVariants,
         };
+        if (!stillOverflows) {
+          delete committedSeg.overrunRatio;
+        }
+        delete committedSeg.waveformDuration;
+        delete committedSeg.peaksDuration;
+        delete committedSeg.peaks;
+        delete committedSeg.waveform;
 
         const finalSegments = [...scriptData.segments];
         const matchIdx = finalSegments.findIndex((s, i) => i === segIdx || String(s.id) === String(targetSeg.id));

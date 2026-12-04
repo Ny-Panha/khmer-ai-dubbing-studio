@@ -15,6 +15,7 @@ import {
 import {
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
+  checkEpisodeHasAnyVoiceAudio,
   checkEpisodeHasDemucsReady,
   getEpisodeBrokenSummary,
 } from '../../components/dashboard/geminiRouteHelpers';
@@ -1197,18 +1198,18 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
 }
 
 /**
- * 4B. Auto-Fit Speech Speed for a Single Episode (1.05x - 1.50x)
- * Speeds up any red/overflowing/trimmed segments so they fit subtitle slots without cutting off speech
+ * 4B. Auto-Fit Speech Speed for a Single Episode (up to 2.0x)
+ * Speeds up any red/overflowing/trimmed segments so they fit non-overlapping windows without cutting off speech
  */
 export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx = {}) {
-  const { activeSeries, seriesId: originSeriesId, refreshSeries, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive } = ctx;
+  const { activeSeries, seriesId: originSeriesId, refreshSeries, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, onInvalidateRenderedPreviewRef } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const seriesId = originSeriesId || activeSeries?.id || ep.seriesId || 'drama_project';
   const epId = ep.id;
 
-  // Guard: Verify episode has audio ready before attempting speed fitting
-  const hasAudio = checkEpisodeHasAudioReady(ep, null, null);
-  if (!hasAudio && !ep.audioGenerated && !ep.fullAudioUrl && !ep.hasAudio) {
+  // Guard: Verify episode has synthesized voice audio before attempting speed fitting
+  const hasAudio = checkEpisodeHasAnyVoiceAudio(ep);
+  if (!hasAudio) {
     return createStepResult({
       status: STEP_STATUS.SKIPPED,
       reason: 'no_audio',
@@ -1244,7 +1245,7 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
     const res = await autoFitSpeechSpeedApi({
       seriesId,
       episodeId: epId,
-      maxSpeed: Math.min(1.20, Number(options.maxSpeed) || 1.18),
+      maxSpeed: Math.min(2.0, Math.max(1.0, Number(options.maxSpeed) || 2.0)),
     });
 
     if (res?.success) {
@@ -1267,11 +1268,9 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
         },
       }));
 
-      if (Array.isArray(res?.segments) && typeof syncTimelineAudioApi === 'function') {
-        try {
-          await syncTimelineAudioApi(res.segments, ep.title || `EP${ep.episodeNumber || epId}`, ep.videoId, epId, seriesId);
-        } catch (_) {}
-      }
+      try {
+        onInvalidateRenderedPreviewRef?.current?.(epId);
+      } catch (_) {}
 
       if (typeof refreshSeries === 'function') {
         await refreshSeries();

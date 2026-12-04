@@ -56,6 +56,7 @@ const router = express.Router();
 const activeSyncJobs = new Map();
 const activeBatchStages = new Map();
 const autoFitProgressMap = new Map();
+const autoFitAbortMap = new Map();
 
 const interactiveSingleJobs = new Map();
 function singleFlightInteractiveTts(key, generate) {
@@ -1929,18 +1930,18 @@ router.post("/sync-audio", async (req, res) => {
 });
 
 /**
- * 7. Auto-Fit Speech Speed (1.05x - 1.20x max — prevents metallic distortion on 24kHz Edge TTS MP3)
+ * 7. Auto-Fit Speech Speed (up to 2.0x max — trims leading/trailing silence + uses pitch-preserving atempo)
  * Speeds up overflowing / red / trimmed segments cleanly in a single pass without stacking atempo.
  */
 router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
   const {
     seriesId,
     episodeId,
-    maxSpeed = 1.18,
+    maxSpeed = 2.0,
     targetSegmentIds = null,
     segments: clientSegments = null,
   } = req.body;
-  const cappedMaxSpeed = Math.min(1.20, Math.max(1.0, Number(maxSpeed) || 1.18));
+  const cappedMaxSpeed = Math.min(2.0, Math.max(1.0, Number(maxSpeed) || 2.0));
 
   const progressKey = `${seriesId}:${episodeId}`;
 
@@ -1991,23 +1992,28 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
       ? new Set(targetSegmentIds.map(String))
       : null;
 
+    const abortState = { aborted: false };
+    autoFitAbortMap.set(progressKey, abortState);
+
     const fitTs = Date.now();
     let fittedCount = 0;
+    let clearedFlagCount = 0;
+    let processedCount = 0;
     let updatedSegments = [...segments];
     const nextClipBudgets = computeNextClipBudgets(updatedSegments, { minGapSec: 0.05 });
 
+    // 1. Pre-compute slots and batch-probe only segments lacking safe metadata or near/over budget
+    const workItems = [];
+    const probeQueue = [];
     for (let i = 0; i < updatedSegments.length; i++) {
       const seg = { ...updatedSegments[i] };
       if (targetSet && !targetSet.has(String(seg.id ?? i))) {
         continue;
       }
-
-      // Check audio file existence (strip ?t= cache-bust params before basename lookup)
       const resolvedAudio = resolveMediaFile(extractCleanAudioCandidate(seg));
       if (!resolvedAudio || !fs.existsSync(resolvedAudio)) {
         continue;
       }
-
       const budget = nextClipBudgets.get(i);
       const slotStart = budget ? budget.slotStart : (typeof seg.startSec === "number" ? seg.startSec : parseTimeToSec(seg.start, i * 4));
       const slotEnd = budget ? budget.slotEnd : (typeof seg.endSec === "number" ? seg.endSec : parseTimeToSec(seg.end, slotStart + 2.5));
@@ -2016,112 +2022,248 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
       const effectiveStart = (seg.userShifted && typeof seg.audioStartSec === "number" && Number.isFinite(seg.audioStartSec))
         ? seg.audioStartSec
         : slotStart;
+      const availableSlot = nonOverlapMaxDur !== null
+        ? nonOverlapMaxDur
+        : (slotDur > 0.30 ? Math.max(0.25, parseFloat((slotDur - 0.05).toFixed(3))) : slotDur);
 
-      const currentDur = await getMediaDuration(resolvedAudio);
-      if (!currentDur || currentDur <= 0) continue;
+      const metaDur = Number(seg.finalAudioDuration || seg.audioDurationSec || seg.audioDuration || 0);
+      const item = {
+        idx: i,
+        seg,
+        resolvedAudio,
+        slotStart,
+        slotDur,
+        availableSlot,
+        effectiveStart,
+        currentDur: metaDur > 0 ? metaDur : null,
+      };
+      workItems.push(item);
 
-      const overSec = currentDur - slotDur;
-      const collidesNext = nonOverlapMaxDur !== null && currentDur > (nonOverlapMaxDur + 0.02);
-      const isRedOrTrimmed = overSec >= 0.10 || Boolean(seg.audioTrimmed) || collidesNext;
+      // Always probe disk duration in parallel (8 workers ≈ 1-2s total) so stale series.json metadata
+      // can never hide an overflowing .mp3 file on disk.
+      probeQueue.push(item);
+    }
 
-      if (isRedOrTrimmed) {
-        // Prevent double speed-up stacking: if an unstretched 1.0x base exists, stretch once from 1.0x;
-        // otherwise respect remaining safe cumulative tempo budget (<= 1.20x total).
-        const priorAppliedSpeed = Math.max(1.0, Number(seg.appliedSpeed || 1.0));
-        const cleanBasePath = (seg.rawAudioPath && fs.existsSync(seg.rawAudioPath))
-          ? seg.rawAudioPath
-          : null;
-        let baseSpeedForStretch = priorAppliedSpeed;
-        let durationForStretch = currentDur;
-        if (cleanBasePath && path.resolve(cleanBasePath) !== path.resolve(resolvedAudio) && priorAppliedSpeed > 1.01) {
-          try {
-            fs.copyFileSync(cleanBasePath, resolvedAudio);
-            const rawDur = await getMediaDuration(resolvedAudio);
-            if (rawDur && rawDur > 0) {
-              durationForStretch = rawDur;
-              baseSpeedForStretch = 1.0;
+    // Parallel probe (concurrency 8) — cuts 176 serial ffprobes (~60s) down to ~1-2s
+    if (probeQueue.length > 0) {
+      let probeCursor = 0;
+      const PROBE_WORKERS = Math.min(8, probeQueue.length);
+      await Promise.all(
+        Array.from({ length: PROBE_WORKERS }, async () => {
+          while (probeCursor < probeQueue.length && !abortState.aborted) {
+            const item = probeQueue[probeCursor++];
+            const dur = await getMediaDuration(item.resolvedAudio).catch(() => null);
+            if (dur && dur > 0) {
+              item.currentDur = dur;
             }
-          } catch (_) {}
-        }
+          }
+        })
+      );
+    }
 
-        const remainingSafeSpeed = Math.max(1.0, parseFloat((cappedMaxSpeed / baseSpeedForStretch).toFixed(4)));
-        if (remainingSafeSpeed <= 1.01 && !collidesNext) {
-          // Already at or above the 1.20x safe clarity ceiling — never stack a second atempo pass!
-          continue;
-        }
+    // 2. Process segments with bounded concurrency (4 workers) + per-file mutex for split clips sharing a file
+    const fileLockChains = new Map();
+    const withAudioFileLock = (filePath, fn) => {
+      const normKey = path.resolve(filePath).toLowerCase();
+      const prev = fileLockChains.get(normKey) || Promise.resolve();
+      const next = prev.then(fn, fn);
+      fileLockChains.set(normKey, next.catch(() => {}));
+      return next;
+    };
 
-        // Target slot duration with safe margin (50ms), never exceeding the gap before the next clip
-        const effectiveTargetDur = nonOverlapMaxDur !== null
-          ? Math.min(slotDur, nonOverlapMaxDur)
-          : slotDur;
-        const safeTarget = Math.max(0.25, parseFloat((effectiveTargetDur - 0.05).toFixed(3)));
-        const ratio = durationForStretch / safeTarget;
-        const speedToApply = remainingSafeSpeed <= 1.01
-          ? 1.0
-          : Math.min(remainingSafeSpeed, Math.max(1.05, ratio));
+    const processWorkItem = async (item) => {
+      const { idx: i, seg, resolvedAudio, slotStart, availableSlot, effectiveStart, currentDur } = item;
+      if (!currentDur || currentDur <= 0 || abortState.aborted) return;
 
-        try {
-          const stretchRes = await autoStretchTtsAudio({
-            inputAudioPath: resolvedAudio,
-            targetDuration: safeTarget,
-            maxSpeed: speedToApply,
-            minSpeed: 1.0,
-            allowSlowdown: false,
-            compactInternalSilence: true,
-          });
+      const overflowsSlot = currentDur > (availableSlot + 0.005);
+      const needsFit = overflowsSlot || Boolean(seg.audioTrimmed);
 
-          const newDur = stretchRes.finalDuration;
-          const cumulativeSpeed = Math.min(cappedMaxSpeed, parseFloat((baseSpeedForStretch * stretchRes.appliedSpeed).toFixed(2)));
-          seg.audioDurationSec = newDur;
-          seg.audioDuration = newDur;
-          seg.finalAudioDuration = newDur;
-          seg.rawAudioDur = newDur;
-          seg.originalAudioDuration = newDur;
+      if (needsFit) {
+        if (!overflowsSlot) {
+          seg.audioDurationSec = currentDur;
+          seg.audioDuration = currentDur;
+          seg.finalAudioDuration = currentDur;
+          seg.rawAudioDur = currentDur;
+          seg.originalAudioDuration = currentDur;
           seg.audioStartSec = effectiveStart;
-          seg.audioEndSec = parseFloat((effectiveStart + newDur).toFixed(2));
+          seg.audioEndSec = parseFloat((effectiveStart + currentDur).toFixed(2));
           seg.audioTrimmed = false;
           seg.userTrimmed = false;
-          seg.speed = cumulativeSpeed;
-          seg.appliedSpeed = cumulativeSpeed;
-          seg.userCustomSpeed = false;
-          seg.audioOutdated = false;
-          if (seg.audioUrl) {
-            seg.audioUrl = appendCacheBustParam(seg.audioUrl, fitTs);
-          }
-
+          seg.audioOverrun = false;
+          delete seg.overrunRatio;
           updatedSegments[i] = seg;
-          fittedCount++;
-
-          const pEntry = autoFitProgressMap.get(progressKey);
-          if (pEntry) {
-            pEntry.current = i + 1;
-            pEntry.fittedCount = fittedCount;
-            pEntry.progress = Math.min(82, Math.round(((i + 1) / segments.length) * 77) + 5);
-            pEntry.message = `⚡ Auto-Stretch Seg #${seg.id ?? (i + 1)} (${fittedCount} ឃ្លា fit)...`;
-            pEntry.logs.push({
-              time: new Date().toLocaleTimeString(),
-              message: `⚡ Auto-Stretch: ${currentDur.toFixed(2)}s ➔ ${newDur.toFixed(2)}s (Target: ${safeTarget.toFixed(2)}s | Speed: ${stretchRes.appliedSpeed.toFixed(2)}x)`,
-            });
-            if (pEntry.logs.length > 50) pEntry.logs.shift();
-          }
-        } catch (stretchErr) {
-          console.warn(`[Auto-Fit Speed] Failed to stretch segment #${seg.id}: ${stretchErr.message}`);
-          const pEntry = autoFitProgressMap.get(progressKey);
-          if (pEntry) {
-            pEntry.logs.push({
-              time: new Date().toLocaleTimeString(),
-              message: `⚠️ Stretch warning Seg #${seg.id ?? (i + 1)}: ${stretchErr.message}`,
-            });
-          }
+          clearedFlagCount++;
+          return;
         }
+
+        await withAudioFileLock(resolvedAudio, async () => {
+          if (abortState.aborted) return;
+
+          const priorAppliedSpeed = Math.max(1.0, Number(seg.appliedSpeed || 1.0));
+          const cleanBasePath = (seg.rawAudioPath && fs.existsSync(seg.rawAudioPath))
+            ? seg.rawAudioPath
+            : null;
+          let baseSpeedForStretch = priorAppliedSpeed;
+          if (cleanBasePath && path.resolve(cleanBasePath) !== path.resolve(resolvedAudio) && priorAppliedSpeed > 1.01) {
+            try {
+              fs.copyFileSync(cleanBasePath, resolvedAudio);
+              const rawDur = await getMediaDuration(resolvedAudio);
+              if (rawDur && rawDur > 0) {
+                baseSpeedForStretch = 1.0;
+              }
+            } catch (_) {}
+          }
+
+          const remainingSafeSpeed = Math.max(1.0, parseFloat((cappedMaxSpeed / baseSpeedForStretch).toFixed(4)));
+          if (remainingSafeSpeed <= 1.005) {
+            const stillOver = currentDur > (availableSlot + 0.01);
+            if (Boolean(seg.audioOverrun) !== stillOver) {
+              seg.audioOverrun = stillOver;
+              if (!stillOver) delete seg.overrunRatio;
+              updatedSegments[i] = seg;
+              clearedFlagCount++;
+            }
+            return;
+          }
+
+          // Leave 15ms MP3 encoder padding cushion inside availableSlot so probed file stays <= availableSlot
+          const stretchTarget = availableSlot > 0.30
+            ? Math.max(0.25, parseFloat((availableSlot - 0.015).toFixed(3)))
+            : availableSlot;
+
+          try {
+            const stretchRes = await autoStretchTtsAudio({
+              inputAudioPath: resolvedAudio,
+              targetDuration: stretchTarget,
+              maxSpeed: remainingSafeSpeed,
+              hardMaxSpeed: cappedMaxSpeed,
+              minSpeed: 1.0,
+              allowSlowdown: false,
+              compactInternalSilence: true,
+            });
+
+            const newDur = stretchRes.finalDuration;
+            const cumulativeSpeed = Math.min(cappedMaxSpeed, parseFloat((baseSpeedForStretch * stretchRes.appliedSpeed).toFixed(2)));
+            seg.audioDurationSec = newDur;
+            seg.audioDuration = newDur;
+            seg.finalAudioDuration = newDur;
+            seg.rawAudioDur = newDur;
+            seg.originalAudioDuration = newDur;
+            seg.audioStartSec = effectiveStart;
+            seg.audioEndSec = parseFloat((effectiveStart + newDur).toFixed(2));
+            seg.audioTrimmed = false;
+            seg.userTrimmed = false;
+            seg.speed = cumulativeSpeed;
+            seg.appliedSpeed = cumulativeSpeed;
+            seg.userCustomSpeed = false;
+            seg.audioOutdated = false;
+            seg.ttsStatus = 'ready';
+            delete seg.waveformDuration;
+            delete seg.peaksDuration;
+            delete seg.peaks;
+            delete seg.waveform;
+            seg.audioOverrun = newDur > (availableSlot + 0.01);
+            if (!seg.audioOverrun) {
+              delete seg.overrunRatio;
+            }
+            seg._wasAutoFitted = true;
+            if (seg.audioUrl) {
+              seg.audioUrl = appendCacheBustParam(seg.audioUrl, fitTs);
+            }
+
+            updatedSegments[i] = seg;
+            fittedCount++;
+
+            const pEntry = autoFitProgressMap.get(progressKey);
+            if (pEntry) {
+              pEntry.current = processedCount;
+              pEntry.fittedCount = fittedCount;
+              pEntry.progress = Math.min(82, Math.round((processedCount / Math.max(1, workItems.length)) * 77) + 5);
+              pEntry.message = `⚡ Auto-Stretch Seg #${seg.id ?? (i + 1)} (${fittedCount} ឃ្លា fit)...`;
+              pEntry.logs.push({
+                time: new Date().toLocaleTimeString(),
+                message: `⚡ Auto-Stretch: ${currentDur.toFixed(2)}s ➔ ${newDur.toFixed(2)}s (Slot: ${availableSlot.toFixed(2)}s | Speed: ${cumulativeSpeed.toFixed(2)}x)`,
+              });
+              if (pEntry.logs.length > 50) pEntry.logs.shift();
+            }
+          } catch (stretchErr) {
+            console.warn(`[Auto-Fit Speed] Failed to stretch segment #${seg.id}: ${stretchErr.message}`);
+            const pEntry = autoFitProgressMap.get(progressKey);
+            if (pEntry) {
+              pEntry.logs.push({
+                time: new Date().toLocaleTimeString(),
+                message: `⚠️ Stretch warning Seg #${seg.id ?? (i + 1)}: ${stretchErr.message}`,
+              });
+            }
+          }
+        });
       } else {
+        let touched = false;
+        const recordedDur = Number(seg.finalAudioDuration || seg.audioDurationSec || seg.audioDuration || 0);
+        if (Math.abs(currentDur - recordedDur) > 0.015) {
+          seg.audioDurationSec = currentDur;
+          seg.audioDuration = currentDur;
+          seg.finalAudioDuration = currentDur;
+          seg.rawAudioDur = currentDur;
+          seg.originalAudioDuration = currentDur;
+          seg.audioStartSec = effectiveStart;
+          seg.audioEndSec = parseFloat((effectiveStart + currentDur).toFixed(2));
+          delete seg.waveformDuration;
+          delete seg.peaksDuration;
+          delete seg.peaks;
+          delete seg.waveform;
+          touched = true;
+        }
         if (typeof seg.audioStartSec !== "number" || isNaN(seg.audioStartSec)) {
           seg.audioStartSec = slotStart;
           seg.audioEndSec = parseFloat((slotStart + currentDur).toFixed(2));
+          touched = true;
+        }
+        if (seg.audioOverrun && currentDur <= (availableSlot + 0.01)) {
+          seg.audioOverrun = false;
+          delete seg.overrunRatio;
+          touched = true;
+        }
+        if (touched) {
+          clearedFlagCount++;
           updatedSegments[i] = seg;
         }
       }
+    };
+
+    let workCursor = 0;
+    const STRETCH_WORKERS = Math.min(4, Math.max(1, workItems.length));
+    await Promise.all(
+      Array.from({ length: STRETCH_WORKERS }, async () => {
+        while (workCursor < workItems.length && !abortState.aborted) {
+          const item = workItems[workCursor++];
+          await processWorkItem(item);
+          processedCount++;
+          const pEntry = autoFitProgressMap.get(progressKey);
+          if (pEntry && processedCount % 10 === 0) {
+            pEntry.current = processedCount;
+            pEntry.progress = Math.min(82, Math.round((processedCount / Math.max(1, workItems.length)) * 77) + 5);
+          }
+        }
+      })
+    );
+
+    if (abortState.aborted) {
+      autoFitAbortMap.delete(progressKey);
+      const cancelLogs = autoFitProgressMap.get(progressKey)?.logs || [];
+      cancelLogs.push({ time: new Date().toLocaleTimeString(), message: '🛑 បានបញ្ឈប់ Auto-Fit ដោយអ្នកប្រើប្រាស់' });
+      autoFitProgressMap.set(progressKey, {
+        status: 'cancelled',
+        progress: 0,
+        current: processedCount,
+        total: segments.length,
+        fittedCount,
+        message: '🛑 បានបញ្ឈប់ Auto-Fit',
+        logs: cancelLogs,
+      });
+      return res.status(499).json({ success: false, cancelled: true, error: 'Cancelled by user' });
     }
+    autoFitAbortMap.delete(progressKey);
 
     // Pass 2: Smart Zero-Overlap Single-Track Placement (borrow empty left gap before #N so #N ends cleanly right before #(N+1))
     let placementRes = {
@@ -2173,16 +2315,45 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
         for (const field of fitFields) {
           if (fitted[field] !== undefined) next[field] = fitted[field];
         }
+        if (!fitted.audioOverrun) {
+          delete next.overrunRatio;
+        }
+        if (fitted._wasAutoFitted) {
+          delete next.waveformDuration;
+          delete next.peaksDuration;
+          delete next.peaks;
+          delete next.waveform;
+        }
         return next;
       });
+      updatedSegments = updatedSegments.map((segment) => {
+        if (!segment || segment._wasAutoFitted === undefined) return segment;
+        const clean = { ...segment };
+        delete clean._wasAutoFitted;
+        return clean;
+      });
       latestEp.autoFitted = true;
+      latestEp.autoFitVersion = 'v2_2x';
       latestEp.scriptData.autoFitted = true;
+      latestEp.scriptData.autoFitVersion = 'v2_2x';
       latestEp.scriptData.updatedAt = Math.max(Date.now(), Number(latestEp.scriptData.updatedAt || 0) + 1);
+      if (fittedCount > 0 || placementRes.realignedCount > 0 || clearedFlagCount > 0) {
+        const prevRenderedAt = Number(latestEp.renderedVideo?.renderedAt || 0);
+        latestEp.renderedVideo = null;
+        latestEp.renderInvalidatedAt = Math.max(Date.now(), Number(latestEp.renderInvalidatedAt || 0) + 1, prevRenderedAt > 0 ? prevRenderedAt + 1 : 0);
+      }
       return true;
     }));
 
     let syncedFullAudioUrl = null;
-    if (fittedCount > 0 || placementRes.realignedCount > 0) {
+    const hasValidMasterAudioFile = Boolean(ep.fullAudioUrl && ep.fullAudioPath && fs.existsSync(ep.fullAudioPath));
+    const needsMasterSync =
+      fittedCount > 0 ||
+      placementRes.realignedCount > 0 ||
+      clearedFlagCount > 0 ||
+      !hasValidMasterAudioFile ||
+      Boolean(ep.audioOutdated || ep.isAudioOutdated);
+    if (needsMasterSync) {
       const pEntry = autoFitProgressMap.get(progressKey);
       if (pEntry) {
         pEntry.progress = 90;
@@ -2219,6 +2390,10 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
 
         if (syncSegs.length > 0) {
           await createSynchronizedNarrationAudio(syncSegs, fullAudioPath);
+          const masterSig = computeMasterAudioSignature(syncSegs);
+          if (masterSig) {
+            try { fs.writeFileSync(`${fullAudioPath}.sig`, masterSig, "utf8"); } catch (_) {}
+          }
           const relAudioUrl = isEpisode
             ? `/uploads/projects/${cleanSeries}/episodes/${cleanEpisode}/audio/${fullAudioFilename}?t=${fitTs}`
             : `/uploads/projects/${cleanSeries}/audio/${fullAudioFilename}?t=${fitTs}`;
@@ -2229,6 +2404,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
             if (!latestEp) return false;
             latestEp.fullAudioPath = fullAudioPath;
             latestEp.fullAudioUrl = relAudioUrl;
+            if (masterSig) latestEp.masterAudioSignature = masterSig;
             latestEp.audioOutdated = false;
             latestEp.isAudioOutdated = false;
             return true;
@@ -2271,11 +2447,11 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
       leftShiftedCount: placementRes.leftShiftedCount,
       rightNudgedCount: placementRes.rightNudgedCount,
       remainingOverlapsCount: placementRes.remainingOverlapsCount,
-      fullAudioUrl: syncedFullAudioUrl,
+      fullAudioUrl: syncedFullAudioUrl || ep.fullAudioUrl || null,
       totalCount: segments.length,
       segments: updatedSegments,
       logs: finalLogs,
-      message: `⚡ បានពន្លឿន ${fittedCount} ឃ្លា (1.05x - ${cappedMaxSpeed}x)${placementRes.realignedCount > 0 ? ` និងតម្រៀប ${placementRes.realignedCount} ឃ្លាមិនឱ្យជាន់គ្នា` : ""} ឱ្យនិយាយទាន់ និងចប់គ្រប់អក្សរដោយជោគជ័យ!`
+      message: `⚡ បានពន្លឿន ${fittedCount} ឃ្លា (1.0x - ${cappedMaxSpeed}x)${placementRes.realignedCount > 0 ? ` និងតម្រៀប ${placementRes.realignedCount} ឃ្លាមិនឱ្យជាន់គ្នា` : ""} ឱ្យនិយាយទាន់ និងចប់គ្រប់អក្សរដោយជោគជ័យ!`
     });
   } catch (error) {
     console.error("[Auto-Fit Speed] Error:", error);
@@ -2311,6 +2487,34 @@ router.get(["/audio/autofit-progress", "/autofit-progress"], (req, res) => {
     return res.json({ success: true, ...entry });
   } catch (err) {
     return res.json({ success: true, status: 'idle', progress: 0, logs: [] });
+  }
+});
+
+/**
+ * 7C. Auto-Fit Kill / Cancel Endpoint
+ */
+router.post(["/audio/autofit-kill", "/autofit-kill"], (req, res) => {
+  try {
+    const { seriesId, episodeId } = req.body || {};
+    let cancelled = 0;
+    if (seriesId && episodeId) {
+      const key = `${seriesId}:${episodeId}`;
+      const st = autoFitAbortMap.get(key);
+      if (st) {
+        st.aborted = true;
+        cancelled++;
+      }
+    } else if (seriesId) {
+      for (const [k, st] of autoFitAbortMap.entries()) {
+        if (k.startsWith(`${seriesId}:`)) {
+          st.aborted = true;
+          cancelled++;
+        }
+      }
+    }
+    return res.json({ success: true, cancelled });
+  } catch (err) {
+    return res.json({ success: true, cancelled: 0 });
   }
 });
 

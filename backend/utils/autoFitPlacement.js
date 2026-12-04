@@ -132,7 +132,7 @@ function computeNextClipBudgets(segments = [], { minGapSec = 0.05 } = {}) {
  * Resolve zero-overlap single-track voice placement after Step 3 Auto-Fit stretching:
  * 1. If clip #N still slightly overflows into clip #(N+1), borrow empty gap BEFORE clip #N
  *    (shift clip #N earlier up to maxLeftShiftSec, bounded by prevEnd + minGapSec) so #N ends
- *    cleanly right before #(N+1) on VOICE 1 without cutting words or raising speed > 1.20x.
+ *    cleanly right before #(N+1) on VOICE 1 without cutting words or exceeding 2.00x.
  * 2. If left gap is full and a small overlap remains, gently nudge #(N+1) right up to
  *    maxRightShiftSec if #(N+1) has spare silence before #(N+2) and is not userShifted.
  * 3. Reset trackRow = 0 on every non-colliding clip so previously staggered clips snap back
@@ -255,7 +255,8 @@ function resolveAutoFitNoOverlapPlacement(
     const finalEnd = r2(finalStart + item.dur);
 
     const overlapsPrev = Boolean(prev && finalStart < (r2(prev.start + prev.dur) - 0.01));
-    const overlapsNext = Boolean(next && finalEnd > (r2(next.start) + 0.01));
+    const overlapsNext = Boolean(next && finalEnd > (r2(next.start) - 0.01));
+    const overflowsLastSlot = Boolean(!next && finalEnd > (r2(item.slotEnd) + 0.05));
 
     if (overlapsNext) {
       remainingOverlapsCount++;
@@ -275,7 +276,10 @@ function resolveAutoFitNoOverlapPlacement(
     seg.audioStartSec = finalStart;
     seg.audioEndSec = finalEnd;
     seg.trackRow = nextTrackRow;
-    seg.audioOverrun = Boolean(overlapsNext);
+    seg.audioOverrun = Boolean(overlapsNext || overflowsLastSlot);
+    if (!seg.audioOverrun) {
+      delete seg.overrunRatio;
+    }
   }
 
   return {

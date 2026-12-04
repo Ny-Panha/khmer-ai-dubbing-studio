@@ -8,6 +8,7 @@ import { formatTimecode } from '../../utils/timestampUtils';
 import {
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
+  checkEpisodeHasAnyVoiceAudio,
   checkEpisodeHasDemucsReady,
   checkEpisodeHasAutoFitReady,
   checkEpisodeHasCompactReady,
@@ -168,8 +169,9 @@ function BatchEpisodeCard({
   const epBrokenScan = getEpisodeBrokenSummary(ep);
   const isFullyDone = isEpisodeFullyDone(ep);
   const isAudioReady = checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats);
+  const hasAnyVoiceForAutoFit = Boolean(isAudioReady || checkEpisodeHasAnyVoiceAudio(ep));
   const isDemucsReady = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset);
-  const isAutoFitted = Boolean(isAudioReady && checkEpisodeHasAutoFitReady(ep));
+  const isAutoFitted = Boolean(hasAnyVoiceForAutoFit && checkEpisodeHasAutoFitReady(ep));
   const isAudioOutdated = Boolean(ep.audioOutdated && !isAudioReady);
   const isCompactDone = Boolean(checkEpisodeHasCompactReady(ep));
   const segsForAudioCount = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
@@ -1086,14 +1088,14 @@ function BatchEpisodeCard({
                       <div style={{ fontSize: '11px', color: 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {isAutoFitted
                           ? (storedFitPctText ? `Fit ស្មើ Subtitle ${storedFitPctText}` : 'Fit ស្មើ Subtitle រួចរាល់')
-                          : (isAudioReady ? 'ពន្លឿនឃ្លាលើសឱ្យ Fit Subtitle' : 'រង់ចាំសំឡេង AI ជាមុនសិន')}
+                          : (hasAnyVoiceForAutoFit ? 'ពន្លឿនឃ្លាលើសឱ្យ Fit Subtitle (ដល់ 2.0x)' : 'រង់ចាំសំឡេង AI ជាមុនសិន')}
                       </div>
                     </div>
                   </div>
 
                   <button
                     type="button"
-                    disabled={!isAudioReady || isRunnerAutoFit}
+                    disabled={!hasAnyVoiceForAutoFit || isRunnerAutoFit}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (runSingleAutoFitSpeed) {
@@ -1105,8 +1107,8 @@ function BatchEpisodeCard({
                       background: isAutoFitted ? 'var(--bg-elevated-panel)' : 'rgba(245, 158, 11, 0.14)',
                       border: isAutoFitted ? '1px solid var(--border-subtle)' : '1px solid rgba(245, 158, 11, 0.4)',
                       color: isAutoFitted ? 'var(--text-secondary)' : '#FBBF24',
-                      opacity: (!isAudioReady || isRunnerAutoFit) ? 0.45 : 1,
-                      cursor: (!isAudioReady || isRunnerAutoFit) ? 'not-allowed' : 'pointer',
+                      opacity: (!hasAnyVoiceForAutoFit || isRunnerAutoFit) ? 0.45 : 1,
+                      cursor: (!hasAnyVoiceForAutoFit || isRunnerAutoFit) ? 'not-allowed' : 'pointer',
                     }}
                     title={isAutoFitted ? 'ពន្លឿន Auto-Fit Speed ឡើងវិញ' : 'ពន្លឿន Auto-Fit Speed'}
                   >

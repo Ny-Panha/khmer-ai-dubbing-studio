@@ -3,6 +3,7 @@ import { useDubbingRunnerContext } from './DubbingRunnerContext';
 import {
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
+  checkEpisodeHasAnyVoiceAudio,
   checkEpisodeHasDemucsReady,
   checkEpisodeHasAutoFitReady,
   checkEpisodeHasCompactReady,
@@ -48,7 +49,8 @@ export function useDubbingFeature(episodes = [], activeSeries = null) {
     const ocrReadyCount = epList.filter((ep) => isEpisodeOcrOnlyPending(ep)).length;
     const stage1DoneCount = scriptedCount + ocrReadyCount;
     const voicedCount = epList.filter((ep) => checkEpisodeHasAudioReady(ep, null, null) && !ep.audioOutdated).length;
-    const autofitCount = epList.filter((ep) => checkEpisodeHasAudioReady(ep, null, null) && checkEpisodeHasAutoFitReady(ep)).length;
+    const anyVoicedCount = epList.filter((ep) => checkEpisodeHasAnyVoiceAudio(ep)).length;
+    const autofitCount = epList.filter((ep) => checkEpisodeHasAnyVoiceAudio(ep) && checkEpisodeHasAutoFitReady(ep)).length;
     const cleanBgmCount = epList.filter((ep) => checkEpisodeHasDemucsReady(ep, null, null)).length;
     const compactCount = epList.filter((ep) => checkEpisodeHasCompactReady(ep)).length;
     const allDoneCount = epList.filter(isEpisodeDone).length;
@@ -60,6 +62,7 @@ export function useDubbingFeature(episodes = [], activeSeries = null) {
       stage1DoneCount,
       compactCount,
       voicedCount,
+      anyVoicedCount,
       autofitCount,
       cleanBgmCount,
       allDoneCount,
@@ -67,7 +70,7 @@ export function useDubbingFeature(episodes = [], activeSeries = null) {
       stage1Percent: total > 0 ? Math.round((stage1DoneCount / total) * 100) : 0,
       compactPercent: total > 0 ? Math.min(100, Math.round((compactCount / total) * 100)) : 0,
       voicePercent: total > 0 ? Math.round((voicedCount / total) * 100) : 0,
-      autofitPercent: voicedCount > 0 ? Math.round((autofitCount / voicedCount) * 100) : (total > 0 && voicedCount === 0 ? 0 : 100),
+      autofitPercent: anyVoicedCount > 0 ? Math.round((autofitCount / anyVoicedCount) * 100) : (total > 0 && anyVoicedCount === 0 ? 0 : 100),
       cleanBgmPercent: total > 0 ? Math.round((cleanBgmCount / total) * 100) : 0,
       allDonePercent: total > 0 ? Math.round((allDoneCount / total) * 100) : 0,
     };

@@ -2,12 +2,104 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-03 23:45 (UTC+7)
+- **Timestamp:** 2026-12-04 12:36 (UTC+7)
 - **Branch:** `chore/full-project-cleanup`
 
 ## Summary
 
-### P0 Fix: Combat SFX Missing After `1049d27` (Pending User Listening Confirmation) 🔧
+### Fix & Full Verification: Auto-Fit 2.0x Across Full `ep_10` (Zero Metadata Mismatch & Synced Master Narration) ✅
+
+1. **Root Cause Fixed on `ep_10` & [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js):**
+   - `ep_10` previously had stale segment metadata (`metaDur` != actual `.mp3` on disk from an earlier interrupted run) and `fullAudioUrl: null` after single-segment voice editing (`seg_62`), plus `/api/audio/autofit-speed` skipped probing segments where stale `metaDur <= availableSlot - 0.12`, skipped healing mismatched `finalAudioDuration` / `audioEndSec` in the non-stretch `else` branch, and skipped rebuilding Master Narration (`ep_10_narration_khmer.mp3`) when `fittedCount === 0 && realignedCount === 0` even if `fullAudioUrl` was `null`.
+2. **Fixes Applied in [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js):**
+   - Always batch-probe active `workItems` in parallel (8 `ffprobe` workers) so stale `series.json` durations never hide an overflowing `.mp3` on disk.
+   - Sync stale `audioDurationSec`/`audioDuration`/`finalAudioDuration`/`rawAudioDur`/`originalAudioDuration`/`audioEndSec` and clear stale waveform/peak caches in the non-stretch `else` branch whenever disk duration differs by `>15ms`.
+   - Rebuild Master Narration (`createSynchronizedNarrationAudio`) whenever `fittedCount > 0 || realignedCount > 0 || clearedFlagCount > 0 || !hasValidMasterAudioFile || audioOutdated`, returning valid `fullAudioUrl`.
+3. **Full `ep_10` (`176` segments) Live Verification (`task-407`):**
+   - `POST /api/audio/autofit-speed` (`maxSpeed: 2.0`) returned HTTP `200` (`fittedCount: 46`, `realignedCount: 6`, `leftShiftedCount: 4`, `rightNudgedCount: 1`, `remainingOverlapsCount: 1`).
+   - **Voiced segments (`174` total; `#77` & `#139` are non-speech SFX):** `173 / 174` finish cleanly with zero overlap (`metaDur` vs `diskDur` mismatches `>25ms`: `0`), `#31–#35` all clear (`+61ms` to `+1.89s` gaps), and Master Narration regenerated cleanly (`301.73s`).
+   - Only `1` segment (`#5`: `2.60s` original -> `1.298s` at `2.00x` inside `1.24s` window, `+0.058s` overflow) physically exceeds even `2.00x` and retains `audioOverrun: true` (`⚠️`).
+4. **Tests & Build Verified Post-Edit:**
+   - `node --check backend/routes/audioRoutes.js`: PASS.
+   - `node --test` across `auto_fit_no_overlap_clean.test.js` (6/6), `auto_fit_speech_speed.test.js` (1/1), `autofit_live_console.test.js` (3/3), `timeline_voice_true_extent_rendering.test.js` (8/8), `clean_unified_3step_batch_pipeline.test.js` (7/7), `unified_3step_buttons_runner.test.js` (21/21 + 1 suite): **47/47 PASS**.
+   - `oxlint --quiet frontend/src`: 0 errors (`661` warnings); `npm --prefix frontend run build`: PASS (`678ms`).
+
+## Active Environment
+- Backend (`http://localhost:5000`) via `safeWatch.js` (`PID 21736`) & Frontend (`http://localhost:5175`) via Vite (`PID 11072`) running.
+- `ep_10` fitted (`autoFitVersion: 'v2_2x'`) with valid `ep_10_narration_khmer.mp3` on disk.
+
+## Next Steps
+- User can reload Studio (`localhost:5175`) on `ep_10` to listen/test full playback (`173/174` zero-overlap; review/shorten `#5` text or leave at `2.00x`).
+
+### Previous: Speech-Region-Only Demucs Turbo Separation on EP1 (No "c s c s", 100% Untouched Combat/Music Outside Speech) ✅
+
+1. **Root Cause Fixed:**
+   - Replaced the `v4` STFT `>4500 Hz` / `160-4500 Hz` spectral rescue hacks (which resurrected Chinese `"c s c s"` sibilants and boosted `-50 dB` collapsed mono stems by `+11.6 dB`) with a strict **Speech-Region-Only** pipeline (`v5_speech_region_only`) for Demucs Turbo.
+   - Verified with `SenseVoiceSmall` (`task-325`) that some subtitle gaps (`8.72-11.60s`, `20.58-22.80s`, `31.39-33.00s`, `130.8-132.0s`) contain untranscribed Chinese speech while `135.0-141.5s` is pure combat/music (`''`).
+2. **Fixes Applied:**
+   - [`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py): Added `--speech_intervals_json`, removed `>4500 Hz` & `160-4500 Hz` hacks from Turbo, tightened `_compute_speech_frame_mask_torch` (`0.0%` false trigger on `135-140s` combat), and added `apply_speech_region_only_separation()` combining cues + acoustic VAD with 70ms cosine crossfades (keeping 100% original untouched audio outside speech, and muting near-mono collapsed speech windows `< -38 dB` cleanly instead of boosting `-50 dB` artifacts).
+   - [`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js): Added `resolveEpisodeSpeechIntervalsJson()` to pass episode `verified_chinese_cues.json` into Turbo runs and bumped `.sfx_rescued_v5`.
+   - [`ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js): Restored `measureQuietStemMakeupFilter()` defaults (`targetMeanDb: -30, triggerMeanDb: -34`) and added `hasFullScaleActivePeaks` (`maxDb >= -15`) guard so speech-masked stems keep `1x` makeup gain instead of clipping combat peaks.
+3. **EP1 Regeneration & Verification (EP1 ONLY — 54 other episodes untouched):**
+   - Regenerated EP1 `no_vocals.wav` (`52,920,364` bytes, `mdx_extra` Turbo): **14.38%** of 300.06s kept as 100% untouched original audio, **85.62%** speech-masked (`169` cues + VAD gap catch, near-mono `nvSpeechMeanDb = -50.66 dB` collapsed guardrail muted `117-125s` to `-91.0 dB` while combat `135-140s` matches `SRC` identically at `-40.7 dB` mean / `-6.6 dB` max).
+   - Exported 25s preview MP4 (`115-140s`): [`ep1_preview_115_140_v5.mp4`](file:///e:/khmer_ai_dubbing_studio/backend/uploads/projects/%E1%9E%9A%E1%9E%BF%E1%9E%84_%E5%89%91%E7%8B%97%E7%BB%84%E5%90%88%EF%BC%8C%E4%BF%AE%E4%BB%99%E7%95%8C%E4%B8%A4%E5%A4%A7%E6%AF%92%E7%98%A4_%E2%80%94_SS1_%E1%9E%96%E1%9F%81%E1%9E%89_43039_%E1%9E%87%E1%9E%B6_1080p_MP4/episodes/ep_1/ep1_preview_115_140_v5.mp4) (`stemMakeup: 1x`; Khmer dialogue `117-125s`: `-20.7 / -4.9 dB`; pure combat/music `135-140s`: `-46.3 / -12.2 dB`).
+   - Verified `node --test` across 7 backend test suites (`46/46 PASS`), `py_compile`, `oxlint` (0 errors), and `vite build` (`721ms PASS`).
+
+### Previous: Auto-Fit 4x–6x Speedup (Parallel Probe + Bounded Concurrency) & `/api/audio/autofit-kill` ✅
+
+1. **Root Cause (`fix ah ng error ah nis??? bek men`):**
+   - Terminal screenshot did NOT show an error — `[SafeWatch]` simply restarted `server.js` when `audioRoutes.js` was edited at `12:00:15`, and then `ep_10` (`176` segments) took ~2.5+ minutes (with a 59s gap while `SourceProxy` saturated CPU) because `POST /api/audio/autofit-speed` ran `getMediaDuration` (`ffprobe`) and `autoStretchTtsAudio` (`ffmpeg`) 100% sequentially 1-by-1 and lacked a cancel endpoint.
+2. **Fixes Applied:**
+   - [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js): Skipped redundant `ffprobe` on clean non-colliding segments (`metaDur <= availableSlot - 0.12`), batch-probed remaining clips with concurrency `8`, ran `autoStretchTtsAudio` with bounded concurrency `4` + per-file mutex, and added `POST /api/audio/autofit-kill` + `autoFitAbortMap`.
+   - [`DubbingRunnerContext.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx): Wired `stopStep('autofit')` to call `/api/audio/autofit-kill`.
+3. **Verification:**
+   - `node --check backend/routes/audioRoutes.js`: **PASS**; `node --test` (`auto_fit_no_overlap_clean`, `auto_fit_speech_speed`, `autofit_live_console`): **10/10 PASS** (`10.2s`); `oxlint --quiet`: **0 errors**; `npm --prefix frontend run build`: **PASS**.
+
+### Previous: Fix: `/batch` Auto-Fit Disabled/Skipped Voiced Episodes (`mx nv /batch vea tver ot kert jg`) ✅
+
+1. **Root Cause:**
+   - On `/batch`, `BatchEpisodeCard.jsx`, `DubbingRunnerContext.jsx`, `BatchStageFocusBar.jsx`, and `DubbingStepCardsBar.jsx` gated Auto-Fit on strict `checkEpisodeHasAudioReady(ep)`, which returns `false` whenever even 1 segment out of 178 has `audioOutdated: true` (`22/29` voiced episodes in the active series!), disabling per-card Auto-Fit buttons and skipping them in `Run 1-by-1` / `ធ្វើឡើងវិញ` (whereas Studio's `DubbingStepButton` allowed running on them).
+   - `checkEpisodeHasAutoFitReady(ep)` blindly returned `true` on `ep.autoFitted: true` even for episodes previously fitted at `1.20x` that still had `13–84` overlapping collisions, and `BatchStageFocusBar`'s `ធ្វើឡើងវិញ` dialog only passed `todoInTarget` instead of re-fitting all voiced episodes.
+2. **Fixes Applied:**
+   - [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js): Persisted `autoFitVersion = 'v2_2x'` on episode & `scriptData` after `/api/audio/autofit-speed`.
+   - [`geminiRouteHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/geminiRouteHelpers.js): Added `checkEpisodeHasAnyVoiceAudio(ep)` and updated `checkEpisodeHasAutoFitReady(ep)` to detect unfitted `1.20x` collisions/trims when `autoFitVersion !== 'v2_2x'`.
+   - [`BatchEpisodeCard.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchEpisodeCard.jsx), [`DubbingRunnerContext.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx), [`singleEpisodeRunners.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js), [`BatchStageFocusBar.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchStageFocusBar.jsx), [`DubbingStepCardsBar.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingStepCardsBar.jsx), [`useDubbingFeature.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/useDubbingFeature.js): Switched Auto-Fit eligibility/queue/re-run targeting to `checkEpisodeHasAnyVoiceAudio(ep)` and made `ធ្វើឡើងវិញ` re-run all voiced target episodes with `force: true`.
+3. **Verification:**
+   - `node --check backend/routes/audioRoutes.js`: **PASS**; `node --test` (`clean_unified_3step_batch_pipeline`, `unified_3step_buttons_runner`, `auto_fit_no_overlap_clean`, `autofit_live_console`): **38/38 PASS**; `oxlint --quiet`: **0 errors**; `npm --prefix frontend run build`: **PASS**.
+
+### Previous: EP1 Demucs Turbo Missing Music + Combat SFX Audit & Fix (Ready for User Listening) ✅
+
+1. **4-Step Diagnostic Findings on Real `ep_1` (`រឿង_剑狗组合，修仙界两大毒瘤_—_SS1_ពេញ_43039_ជា_1080p_MP4`):**
+   - **Check 1 (Disk `no_vocals.wav`):** Located at `E:\khmer_ai_dubbing_studio\backend\uploads\cache\separation\35648c5d86151f01da24dfa0f2207935\no_vocals.wav` (`52,920,364` bytes, `mdx_extra`, preset `turbo`, job `sep_1796312259416_l5l2t`). Because `ep_1_source.mp4` is near-mono (`L+R = -14.3 dB`, `L-R = -54.3 dB`), raw `mdx_extra --two-stems=vocals` AND raw `htdemucs` misrouted almost all music + combat SFX into `vocals.wav` (`raw_no_vocals = -50.7` to `-59.4 dB`), and `demucs_worker.py` `v3` blocked `145–5200 Hz` during speech and applied `-14 dB` residual suppression.
+   - **Check 2 (Studio Playback [`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js) & [`VideoPlayerPreview.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx)):** Default `duckingVolume: 0.15` + `-30 dB` makeup target crushed the separated stem `-30 to -48 dB` below `-19 dB` Khmer voice; also `handlePlay()` returned early on `readyState < 3` before resuming `bgGainGraphRef.current.ctx`, and `<audio ref={cleanBgAudioRef}>` lacked `preload="auto"`, `crossOrigin="anonymous"`, and `onCanPlay` play-resumption.
+   - **Check 3 (FFmpeg Export & Proxy Mix [`ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js)):** `measureQuietStemMakeupFilter()` targeted `-30 dB` (`triggerMeanDb: -34`, only `1.93x` on `ep_1`) and `resolveAudioMixPolicy()` held `effectiveBgNormal` at `0.21` (`-13.5 dB`) even in non-speech combat gaps, producing `-46` to `-68 dB` in `proxy-8cbbb5d8...mp4`.
+
+2. **Fixes Applied:**
+   - [`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py) & [`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js): Softened Turbo residual suppression (`alpha=0.30, max_att_db=-5.0`), raised non-speech rescue gain to `0.95x`, widened sub-bass `<160 Hz` (`0.90x`) & high-band `>4500 Hz` (`p_mask > 0.55`, `0.78x`), added broadband mid-band combat impact rescue (`160–4500 Hz`, `mb_flat > 0.45`, `p_mask > 0.82`) keeping pure dialogue suppressed (`29.0 dB` speech reduction on `46-60s`), and bumped marker to `.sfx_rescued_v4`.
+   - [`ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js) & [`proxyPreviewService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/proxyPreviewService.js): Raised `measureQuietStemMakeupFilter()` target to `-22 dB` (`triggerMeanDb: -24`, giving `3.8x` / `+11.6 dB` on `ep_1`), lifted separated clean-stem mix policy (`effectiveBgDuck: safeBgVol * 1.5`, `effectiveBgNormal: max(safeBgVol * 2.8, 0.50)`), and bumped proxy cache to `proxy-6-*`.
+   - [`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js) & [`VideoPlayerPreview.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx): Resumed gain-graph `AudioContext`s before early returns in `handlePlay()` and inside `syncLoop`, synced Live Preview gain curve parity with `resolveAudioMixPolicy()`, and set `crossOrigin="anonymous"`, `preload="auto"`, and `onCanPlay` on `cleanBgAudioRef`.
+
+3. **Step 4 Regeneration & Verification (EP1 ONLY — 54 other episodes untouched):**
+   - Force-regenerated EP1 `no_vocals.wav` (`52,920,364` bytes, full `meanDb: -31.8 dB, maxDb: -1.8 dB`; `75-105s`: `-29.7/-7.3 dB`; `120-140s`: `-29.2/-5.2 dB`).
+   - Exported 20s combat clip (`120s–140s`): `C:\Users\nhastar\.gemini\antigravity\brain\f7769eff-4006-4be0-8a05-dbf395717737\scratch\ep1_combat_20s_demucs_turbo_preview.mp4` (`8,029,871` bytes; `meanDb: -22.5 dB, maxDb: -5.4 dB`; combat gap `134-139.5s`: `meanDb: -36.9 dB, maxDb: -6.1 dB`, up from `-46.0 dB` in old proxy).
+   - Verified `node --test` across 7 suites (`demucs_worker_defaults`, `turbo_demucs_clean_bgm_speed`, `fight_sfx_mode`, `youtube_safe_transform`, `demucs_rerun_preset_isolation`, `preview_playback_stability`, `concat_playback_and_timeline`): **46/46 PASS**, `oxlint --quiet`: **0 errors**, `vite build`: **888ms PASS**, `py_compile demucs_worker.py`: **PASS**.
+
+### Previous: Auto-Fit Speed Cap Raised to `2.0x` + Zero-Overlap Fit (`#31–#35` Verified) ✅
+
+1. **Root Cause:**
+   - Auto-Fit was hard-capped at `1.20x` (`1.18x` default) across `ffmpegAudioMixAndDucking.js` (`HARD_MAX_AUTO_STRETCH_SPEED = 1.20`), `audioRoutes.js` (`cappedMaxSpeed = Math.min(1.20, ...)`), `singleEpisodeRunners.js` (`Math.min(1.20, ...)`), and `audioApi.js` (`maxSpeed = 1.18`), so long overflowing lines (e.g. `ep_9` `#31`, `#32`, `#33`, `#35`) stayed slow and overlapped the next clip.
+   - `audioRoutes.js` also left stale `overrunRatio` / `waveformDuration` / `peaksDuration` fields behind and did not re-check `audioOverrun` when `targetSegmentIds` was passed or when `onClipSpeedChange` manually changed speed.
+2. **Fixes Applied:**
+   - [`ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js) & [`ffmpegService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js): Added `HARD_MAX_AUTO_FIT_SPEED = 2.0`, added `hardMaxSpeed` parameter on `autoStretchTtsAudio` (keeping initial Step 2 TTS at `1.20x` while allowing Step 3 Auto-Fit up to `2.0x`), used `-46dB / 0.02s` speech bounds to trim leading/trailing dead air before computing `atempo`, and added `atomicReplaceFile` with Windows copy fallback.
+   - [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js) & [`autoFitPlacement.js`](file:///e:/khmer_ai_dubbing_studio/backend/utils/autoFitPlacement.js): Raised `/api/audio/autofit-speed` cap to `2.0x`, used strict `availableSlot = (nextStart - currentStart) - 0.05` (15ms MP3 frame cushion during stretch), cleared `audioOverrun` / `overrunRatio` / `audioTrimmed` / stale waveform peaks once fitted `<= availableSlot` (keeping `audioOverrun` only if still overflowing at `2.0x`), wrote `${fullAudioPath}.sig` + `masterAudioSignature`, and invalidated `renderedVideo`.
+   - [`audioApi.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/audioApi.js), [`singleEpisodeRunners.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js), [`DubbingModeTab.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/media/DubbingModeTab.jsx), [`useSeriesManager.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useSeriesManager.js), [`useAudioDubbing.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useAudioDubbing.js): Raised frontend Auto-Fit cap to `2.0x`, removed redundant `syncTimelineAudioApi` after `/autofit-speed`, triggered immediate preview invalidation + series refresh (`autoFitted` check), and re-evaluated `audioOverrun` + cleared stale peak metadata in `onClipSpeedChange`.
+3. **Verification:**
+   - Added Test 6 in [`auto_fit_no_overlap_clean.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/auto_fit_no_overlap_clean.test.js); updated [`stage6_ocr_heal_and_tts_clarity.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/stage6_ocr_heal_and_tts_clarity.test.js).
+   - Tested `POST /api/audio/autofit-speed` on cloned `ep_9` `#31–#35`: `#31` (`2.574s -> 2.134s @ 1.43x`, `66ms` gap), `#32` (`3.203s raw / 2.135s -> 2.054s @ 1.55x`, `76ms` gap before `#33`, `audioOverrun: false`), `#33` (`2.782s raw / 1.857s -> 1.803s @ 1.55x`, `57ms` gap before `#34`, `audioOverrun: false`), `#34` (`1.732s @ 1.00x`, `78ms` gap), `#35` (`1.745s -> 1.551s @ 1.35x`, `49ms` gap).
+   - `node --test` on `auto_fit_no_overlap_clean`, `auto_fit_speech_speed`, `autofit_live_console`, `timeline_voice_true_extent_rendering`, `tts_smart_skip_and_progress`: **29/29 PASS** (+ `stage6_ocr_heal_and_tts_clarity` TTS Distortion & Guardrails **2/2 PASS**); `oxlint --quiet`: **0 errors**; `npm --prefix frontend run build`: **2.91s PASS**.
+   - **Note:** Backend `node server.js` (`PID 28980`) is currently running in the background and should be restarted if running Auto-Fit from the live UI.
+
+### Previous: P0 Fix: Combat SFX Missing After `1049d27` (Pending User Listening Confirmation) 🔧
 
 1. **Forensic Root Cause (Audited against commits `690b577`, `583504e`, `0411786`, `9df6ad2`, `ccedd3f`, `8cf3b90`, `1049d27` on real `ep_1` & `ep_2` of `រឿង_剑狗组合，修仙界两大毒瘤_—_SS1_ពេញ_43039_ជា_1080p_MP4`):**
    - **Pre-Ducking Limiter Crushing in [`ffmpegService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js) & [`proxyPreviewRenderer.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/proxyPreviewRenderer.js):** `stemMakeup.filter` (`volume=4.68,alimiter=limit=0.89`) was inserted **before** `buildDynamicDuckingFilter(duck=0.15, normal=0.21)`. Combat transients (`-3.4 dB`) were boosted `+13.4 dB`, flat-limited at `-1.0 dB`, and then attenuated `-13.5 dB` to a flat `-14.5 dB` (and clipped at `0 dB` when `duckingVolume=2.0`). Moving makeup gain into `scaledDuck`/`scaledNormal` (`<= 12x`) before `buildDynamicDuckingFilter` and moving `alimiter=limit=0.92` **after** ducking preserves full combat dynamics without raising quiet-bed noise floor.

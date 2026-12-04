@@ -909,14 +909,14 @@ export default function DubbingModeTab({
               </button>
             )}
 
-            {/* Step 3: Auto-Fit Speed (1.05x - 1.50x) */}
+            {/* Step 3: Auto-Fit Speed (up to 2.0x) */}
             <div style={{ marginTop: 8 }}>
               <DubbingStepButton
                 step="autofit"
                 episodes={activeEpisode ? [activeEpisode] : []}
                 variant="card"
                 setupOptions={{
-                  maxSpeed: 1.50,
+                  maxSpeed: 2.0,
                 }}
                 style={{ width: '100%', minHeight: 36, padding: '8px 12px', borderRadius: 6, justifyContent: 'space-between' }}
               />

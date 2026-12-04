@@ -4,6 +4,7 @@ import { useDubbingFeature } from '../../features/dubbing-runner/useDubbingFeatu
 import {
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
+  checkEpisodeHasAnyVoiceAudio,
   checkEpisodeHasDemucsReady,
   checkEpisodeHasAutoFitReady,
   checkEpisodeHasCompactReady,
@@ -90,7 +91,7 @@ export function checkEpisodeDoneForStage(
     return Boolean(checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats) && !ep?.audioOutdated);
   }
   if (stageKey === 'autofit') {
-    return Boolean(checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats) && checkEpisodeHasAutoFitReady(ep));
+    return Boolean(checkEpisodeHasAnyVoiceAudio(ep) && checkEpisodeHasAutoFitReady(ep));
   }
   if (stageKey === 'demucs') {
     return Boolean(checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset || null));
@@ -202,7 +203,7 @@ export default function BatchStageFocusBar({
       },
       { key: 'compact', countText: `${stats.compactCount ?? 0}/${stats.scriptedCount || stats.total || episodes.length}` },
       { key: 'tts', countText: `${stats.voicedCount ?? 0}/${stats.total ?? episodes.length}` },
-      { key: 'autofit', countText: `${stats.autofitCount ?? 0}/${stats.voicedCount || stats.total || episodes.length}` },
+      { key: 'autofit', countText: `${stats.autofitCount ?? 0}/${stats.anyVoicedCount || stats.voicedCount || stats.total || episodes.length}` },
       { key: 'demucs', countText: `${stats.cleanBgmCount ?? 0}/${stats.total ?? episodes.length}` },
     ];
     return (
@@ -748,7 +749,21 @@ export default function BatchStageFocusBar({
                   type="button"
                   data-testid="top-btn-run-autofit"
                   onClick={async () => {
-                    const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'autofit'));
+                    const voicedTargets = effectiveTargetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAnyVoiceAudio(ep));
+                    const todoInTarget = voicedTargets.filter((ep) => !checkEpisodeHasAutoFitReady(ep));
+                    if (voicedTargets.length === 0) {
+                      if (typeof openStudioDialog === 'function') {
+                        await openStudioDialog({
+                          showCancel: false,
+                          variant: 'info',
+                          badge: 'NO VOICE AUDIO',
+                          title: 'មិនទាន់មានភាគដែលមានសំឡេង AI សម្រាប់ Auto-Fit ទេ',
+                          message: 'សូមបង្កើតសំឡេង AI (Step 2) ជាមុនសិន មុនពេលរត់ Auto-Fit Speed។',
+                          confirmLabel: 'យល់ព្រម',
+                        });
+                      }
+                      return;
+                    }
                     if (todoInTarget.length === 0) {
                       if (typeof openStudioDialog === 'function') {
                         await openStudioDialog({
@@ -756,13 +771,13 @@ export default function BatchStageFocusBar({
                           variant: 'info',
                           badge: 'AUTO-FIT READY',
                           title: 'គ្រប់ភាគទាំងអស់បាន Auto-Fit Speed រួចរាល់ 100% ហើយ',
-                          message: `គ្រប់ភាគទាំងអស់ (${effectiveTargetEpisodes.length} ភាគ) បាន Auto-Fit Speed រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់ Auto-Fit ឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
+                          message: `គ្រប់ភាគដែលមានសំឡេង (${voicedTargets.length} ភាគ) បាន Auto-Fit Speed រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់ Auto-Fit ឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
                           confirmLabel: 'យល់ព្រម',
                         });
                       }
                       return;
                     }
-                    runSequentialStep('autofit', effectiveTargetEpisodes, setupOptions);
+                    runSequentialStep('autofit', todoInTarget, setupOptions);
                   }}
                   style={{
                     ...ACTION_BTN_STYLE,
@@ -779,27 +794,21 @@ export default function BatchStageFocusBar({
                   type="button"
                   data-testid="top-btn-reautofit"
                   onClick={async () => {
-                    const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'autofit'));
-                    const doneInTarget = effectiveTargetEpisodes.filter((ep) => checkEpisodeDoneForStage(ep, 'autofit'));
-
-                    if (doneInTarget.length > 0 && todoInTarget.length > 0) {
-                      const confirmed = typeof openStudioDialog === 'function'
-                        ? await openStudioDialog({
-                            variant: 'warning',
-                            badge: 'RE-AUTOFIT',
-                            title: 'Auto-Fit Speed ឡើងវិញ?',
-                            message: `មាន ${doneInTarget.length} ភាគបាន Auto-Fit រួចរាល់ហើយ។ តើអ្នកចង់ Auto-Fit ឡើងវិញតែលើ ${todoInTarget.length} ភាគដែលមិនទាន់បាន Fit មែនទេ?`,
-                            confirmLabel: `Auto-Fit តែភាគមិនទាន់ធ្វើ (${todoInTarget.length} ភាគ)`,
-                            cancelLabel: 'បោះបង់',
-                          })
-                        : true;
-                      if (confirmed) {
-                        runSequentialStep('autofit', todoInTarget, { ...setupOptions, force: true });
+                    const voicedTargets = effectiveTargetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAnyVoiceAudio(ep));
+                    if (voicedTargets.length === 0) {
+                      if (typeof openStudioDialog === 'function') {
+                        await openStudioDialog({
+                          showCancel: false,
+                          variant: 'info',
+                          badge: 'NO VOICE AUDIO',
+                          title: 'មិនទាន់មានភាគដែលមានសំឡេង AI សម្រាប់ Auto-Fit ទេ',
+                          message: 'សូមបង្កើតសំឡេង AI (Step 2) ជាមុនសិន។',
+                          confirmLabel: 'យល់ព្រម',
+                        });
                       }
                       return;
                     }
-
-                    runSequentialStep('autofit', effectiveTargetEpisodes, { ...setupOptions, force: true });
+                    runSequentialStep('autofit', voicedTargets, { ...setupOptions, force: true });
                   }}
                   style={{
                     ...ACTION_BTN_STYLE,

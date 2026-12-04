@@ -1273,6 +1273,7 @@ export function useSeriesManager({
             workspaceMissingServerAudio ||
             Boolean(currentActiveEp.audioGenerated) !== Boolean(prevActiveEp?.audioGenerated) ||
             Boolean(currentActiveEp.audioOutdated) !== Boolean(prevActiveEp?.audioOutdated) ||
+            Boolean(currentActiveEp.autoFitted) !== Boolean(prevActiveEp?.autoFitted) ||
             Boolean(currentActiveEp.isDemucsDone) !== Boolean(prevActiveEp?.isDemucsDone) ||
             (currentActiveEp.fullAudioUrl || null) !== (prevActiveEp?.fullAudioUrl || null) ||
             (currentActiveEp.cleanBgmPath || null) !== (prevActiveEp?.cleanBgmPath || null) ||

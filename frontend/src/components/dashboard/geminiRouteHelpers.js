@@ -191,10 +191,44 @@ export function checkEpisodeHasDemucsReady(ep, completedDemucsEpIds = null, demu
   );
 }
 
+/**
+ * Lightweight audio check for Auto-Fit eligibility:
+ * returns true if the episode has synthesized segment/master voice audio,
+ * even when 1-2 individual clips are still flagged outdated/broken (matching Studio Auto-Fit behavior).
+ */
+export function checkEpisodeHasAnyVoiceAudio(ep) {
+  if (!ep) return false;
+  const segments = getStoredEpisodeSegments(ep);
+  if (segments.some((s) => Boolean(s && (s.audioUrl || s.audioFile || s.audioPath)))) {
+    return true;
+  }
+  return Boolean(ep.audioGenerated || ep.fullAudioUrl || ep.hasAudio);
+}
+
 export function checkEpisodeHasAutoFitReady(ep) {
   if (!ep) return false;
   const segments = getStoredEpisodeSegments(ep);
   if (!segments || segments.length === 0) return false;
+  const isV2Fit = ep.autoFitVersion === 'v2_2x' || ep.scriptData?.autoFitVersion === 'v2_2x';
+  // If episode was fitted under the old 1.20x cap and still has unfitted overlaps/trims below 2.0x,
+  // mark it as needing v2_2x Auto-Fit on /batch so Run 1-by-1 picks it up automatically.
+  if (!isV2Fit) {
+    const spoken = segments.filter((s) => s && !s.muted && !s.isMuted && Boolean(s.audioUrl || s.audioFile || s.audioPath));
+    for (let i = 0; i < spoken.length; i++) {
+      const s = spoken[i];
+      const spd = Number(s.appliedSpeed || s.speed || 1.0);
+      if (s.audioTrimmed || s.userTrimmed || s.lipSyncStatus === 'LIP_SYNC_OVERFLOW') return false;
+      if (s.audioOverrun && spd < 1.98) return false;
+      if (i + 1 < spoken.length) {
+        const curStart = Number.isFinite(Number(s.audioStartSec)) ? Number(s.audioStartSec) : Number(s.startSec || 0);
+        const curDur = Number(s.finalAudioDuration ?? s.audioDurationSec ?? s.audioDuration ?? 0);
+        const nextStart = Number.isFinite(Number(spoken[i + 1].audioStartSec)) ? Number(spoken[i + 1].audioStartSec) : Number(spoken[i + 1].startSec || 0);
+        if (nextStart > curStart + 0.15 && curDur > 0 && (curStart + curDur) > (nextStart - 0.04) && spd < 1.98) {
+          return false;
+        }
+      }
+    }
+  }
   if (ep.autoFitted || ep.scriptData?.autoFitted) return true;
   const hasOverflow = segments.some((s) => Boolean(
     (s.overflowSec && s.overflowSec > 0.05) ||

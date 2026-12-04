@@ -339,3 +339,118 @@ test('5. E2E POST /api/audio/autofit-speed fits overflowing #35 cleanly before #
   assert.equal(ep.scriptData.segments[1].audioUrl, s35.audioUrl);
   assert.equal(ep.scriptData.segments[2].trackRow, 0);
 });
+
+test('6. E2E POST /api/audio/autofit-speed raises cap to 2.0x, clears warnings when fitted, and keeps audioOverrun ONLY if still overflowing at 2.0x', async (t) => {
+  const app = express();
+  app.use(express.json({ limit: '5mb' }));
+  app.use('/api', audioRoutes);
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}/api`;
+
+  const seriesId = `series_test_autofit_2x_${Date.now()}`;
+  const seriesDir = path.join(uploadsDir, 'projects', seriesId);
+  const epAudioDir = path.join(seriesDir, 'episodes', 'ep_1', 'audio');
+  fs.mkdirSync(epAudioDir, { recursive: true });
+
+  t.after(() => {
+    server.close();
+    try { fs.rmSync(seriesDir, { recursive: true, force: true }); } catch (_) {}
+  });
+
+  const p32 = path.join(epAudioDir, 'seg_32.mp3');
+  const p33 = path.join(epAudioDir, 'seg_33.mp3');
+  const p34 = path.join(epAudioDir, 'seg_34.mp3');
+  // #32: ~3.2s speech in a 2.0s slot before #33 (needs ~1.64x -> fits cleanly <= 1.95s)
+  createMp3WithMidSilence(p32, { part1Sec: 1.55, midSilenceSec: 0.05, part2Sec: 1.60 });
+  // #33: ~4.6s speech in a 1.5s slot before #34 (even at 2.0x -> ~2.3s > 1.45s -> keeps audioOverrun = true)
+  createMp3WithMidSilence(p33, { part1Sec: 2.25, midSilenceSec: 0.05, part2Sec: 2.30 });
+  createMp3WithMidSilence(p34, { part1Sec: 0.50, midSilenceSec: 0.05, part2Sec: 0.50 });
+
+  const d32 = probeAudio(p32).duration;
+  const d33 = probeAudio(p33).duration;
+  const d34 = probeAudio(p34).duration;
+
+  const seriesMeta = {
+    id: seriesId,
+    title: 'AutoFit 2x Cap E2E',
+    episodes: [
+      {
+        id: 'ep_1',
+        episodeNumber: 1,
+        scriptData: {
+          segments: [
+            {
+              id: 32,
+              startSec: 50.0,
+              endSec: 52.0,
+              audioStartSec: 50.0,
+              audioEndSec: 52.0,
+              audioDurationSec: d32,
+              audioPath: p32,
+              audioUrl: `/uploads/projects/${seriesId}/episodes/ep_1/audio/seg_32.mp3?t=1000`,
+              khmer: 'ឃ្លាទី ៣២ វែង',
+              audioOverrun: true,
+              overrunRatio: 0.35,
+              trackRow: 0,
+            },
+            {
+              id: 33,
+              startSec: 52.0,
+              endSec: 53.5,
+              audioStartSec: 52.0,
+              audioEndSec: 53.5,
+              audioDurationSec: d33,
+              audioPath: p33,
+              audioUrl: `/uploads/projects/${seriesId}/episodes/ep_1/audio/seg_33.mp3?t=1000`,
+              khmer: 'ឃ្លាទី ៣៣ វែងខ្លាំងលើស ២ដង',
+              audioOverrun: true,
+              trackRow: 0,
+            },
+            {
+              id: 34,
+              startSec: 53.5,
+              endSec: 54.8,
+              audioStartSec: 53.5,
+              audioEndSec: parseFloat((53.5 + d34).toFixed(2)),
+              audioDurationSec: d34,
+              audioPath: p34,
+              audioUrl: `/uploads/projects/${seriesId}/episodes/ep_1/audio/seg_34.mp3?t=1000`,
+              khmer: 'ឃ្លាទី ៣៤',
+              trackRow: 0,
+            },
+          ],
+        },
+      },
+    ],
+  };
+  fs.writeFileSync(path.join(seriesDir, 'series.json'), JSON.stringify(seriesMeta, null, 2), 'utf8');
+
+  const res = await fetch(`${baseUrl}/audio/autofit-speed`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ seriesId, episodeId: 'ep_1', targetSegmentIds: [32, 33] }),
+  });
+
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.success, true);
+  assert.equal(data.fittedCount, 2);
+
+  const s32 = data.segments[0];
+  const s33 = data.segments[1];
+  const s34 = data.segments[2];
+
+  // #32 had availableSlot = 1.95s, needed > 1.5x -> fitted <= 1.95s, zero overlap with #33, warning cleared!
+  assert.ok(s32.appliedSpeed >= 1.50 && s32.appliedSpeed <= 2.0, `Expected #32 appliedSpeed in [1.50, 2.0], got ${s32.appliedSpeed}`);
+  assert.ok(s32.audioDurationSec <= 1.96, `Expected #32 effective duration <= 1.96s, got ${s32.audioDurationSec}`);
+  assert.ok(s32.audioEndSec <= s33.audioStartSec - 0.04, `#32 (${s32.audioEndSec}) must not overlap #33 (${s33.audioStartSec})`);
+  assert.equal(s32.audioOverrun, false, '#32 audioOverrun must clear once fitted <= availableSlot');
+  assert.equal(s32.overrunRatio, undefined, '#32 overrunRatio must be deleted');
+
+  // #33 still overflows 1.45s even at 2.0x -> capped at 2.0x and keeps audioOverrun = true
+  assert.equal(s33.appliedSpeed, 2.0, `Expected #33 capped at 2.0x, got ${s33.appliedSpeed}`);
+  assert.ok(s33.audioEndSec > s34.audioStartSec, '#33 still overflows #34 even at 2.0x');
+  assert.equal(s33.audioOverrun, true, '#33 must keep audioOverrun = true when still overflowing at 2.0x');
+});

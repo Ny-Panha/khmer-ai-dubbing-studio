@@ -1050,6 +1050,9 @@ export function usePlayerAudioSync({
         const isLoopBgm = Boolean(vs?.enableCustomBgm && vs?.customBgmUrl);
         const hasActiveExternalBg = isLoopBgm || Boolean(vs?.enableDemucs && bgUrl);
         if (bg && hasActiveExternalBg && v && !v.paused && !v.seeking && Number.isFinite(v.currentTime)) {
+          if (bgGainGraphRef.current?.ctx?.state === 'suspended') {
+            bgGainGraphRef.current.ctx.resume().catch(() => {});
+          }
           const baseRate = v.playbackRate || 1.0;
           if (bg.playbackRate !== baseRate) bg.playbackRate = baseRate;
           const expectedBgTime = (isLoopBgm && Number.isFinite(bg.duration) && bg.duration > 0)
@@ -1234,6 +1237,12 @@ export function usePlayerAudioSync({
     };
 
     const handlePlay = () => {
+      for (const graphRef of [bgGainGraphRef, narrationGainGraphRef]) {
+        const ctx = graphRef.current?.ctx;
+        if (ctx && ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+      }
       // Defer speech until video has enough data to advance its clock.
       if (v.seeking || v.readyState < 3 || videoBufferingRef.current) {
         if (!v.paused) videoBufferingRef.current = true;
@@ -1241,12 +1250,6 @@ export function usePlayerAudioSync({
       }
 
       const { voiceSettings: vs, cleanBgAudioUrl: bgUrl, isAudioBaked: ab } = segAudioConfigRef.current;
-      for (const graphRef of [bgGainGraphRef, narrationGainGraphRef]) {
-        const ctx = graphRef.current?.ctx;
-        if (ctx && ctx.state === 'suspended') {
-          ctx.resume().catch(() => {});
-        }
-      }
       const bg = cleanBgAudioRef.current;
       const isLoopBgm = Boolean(vs?.enableCustomBgm && vs?.customBgmUrl);
       const hasExtBg = isLoopBgm || Boolean(vs?.enableDemucs && bgUrl);
@@ -1533,11 +1536,21 @@ export function usePlayerAudioSync({
       if (isYoutubeSafeAudio || isExplicitBgClipMuted || duckVal <= 0.005) {
         applyCleanBgGain(0, { isCustomBgm: isCustomBgmActive, muted: true });
       } else if (isDemucsActive) {
-        const targetBgmVol = isSpeaking
-          ? Math.min(2.0, Math.max(0, duckVal))
-          : (speakingIntervals.length > 0 && duckVal > 0.05
-              ? Math.min(2.0, duckVal * 1.4)
-              : Math.min(2.0, Math.max(0, duckVal)));
+        const isCleanDemucsStem = !isCustomBgmActive && !voiceSettings?.fightSfxOnly && String(separationPreset || 'turbo').toLowerCase() !== 'fight_sfx';
+        let targetBgmVol;
+        if (isCleanDemucsStem && duckVal > 0.05) {
+          targetBgmVol = isSpeaking
+            ? Math.min(2.0, duckVal * 1.5)
+            : (speakingIntervals.length > 0
+                ? Math.min(2.0, Math.max(duckVal * 2.8, 0.50))
+                : Math.min(2.0, duckVal * 1.5));
+        } else {
+          targetBgmVol = isSpeaking
+            ? Math.min(2.0, Math.max(0, duckVal))
+            : (speakingIntervals.length > 0 && duckVal > 0.05
+                ? Math.min(2.0, duckVal * 1.4)
+                : Math.min(2.0, Math.max(0, duckVal)));
+        }
         applyCleanBgGain(targetBgmVol, { isCustomBgm: isCustomBgmActive, muted: false });
       }
     }
@@ -1548,7 +1561,7 @@ export function usePlayerAudioSync({
       const shouldMute = isMutedBySetting || !audioGenerated || !fullAudioUrl;
       applyNarrationGain(khmerVal, shouldMute);
     }
-  }, [currentTime, audioGenerated, audioOutdated, fullAudioUrl, effectiveAudioBaked, scriptData, voiceSettings, videoClips, videoRef, cleanBgAudioUrl, cleanBgMakeupGain, applyCleanBgGain, applyNarrationGain]);
+  }, [currentTime, audioGenerated, audioOutdated, fullAudioUrl, effectiveAudioBaked, scriptData, voiceSettings, separationPreset, videoClips, videoRef, cleanBgAudioUrl, cleanBgMakeupGain, applyCleanBgGain, applyNarrationGain]);
 
   return {
     narrationAudioRef,

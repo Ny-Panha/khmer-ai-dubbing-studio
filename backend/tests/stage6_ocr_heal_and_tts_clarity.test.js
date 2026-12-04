@@ -245,7 +245,7 @@ test('Frontend audioSyncUtils & Pipeline Guardrails: >=35ms cushion floor, no do
   assert.ok(!ttsCode.includes('Math.max(1.50'), 'ttsService.js must never force auto-stretch speed UP to 1.50x');
   assert.ok(!stage9Code.includes('maxSpeed: 1.50'), 'stage9 must not use 1.50x auto-stretch');
   assert.ok(!stage9Code.includes('maxSpeed: 1.35'), 'stage9 must not use 1.35x auto-stretch');
-  assert.match(routesCode, /cappedMaxSpeed\s*=\s*Math\.min\(1\.20/);
+  assert.match(routesCode, /cappedMaxSpeed\s*=\s*Math\.min\(2\.0/);
   assert.match(routesCode, /priorAppliedSpeed/);
   assert.match(ffmpegCode, /TTS_AUDIO_NORMALIZE_FILTER/);
 });

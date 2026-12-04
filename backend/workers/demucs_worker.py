@@ -122,7 +122,8 @@ def parse_args():
     parser.add_argument("--jobs", "-j", type=int, default=default_cpu_jobs, help="Parallel worker jobs on CPU (auto-scaled: max(2, min(4, cpu_count // 3)))")
     parser.add_argument("--suppress_residuals", action="store_true", default=True, help="Apply second-stage cross-adaptive spectral residual suppression on no_vocals")
     parser.add_argument("--sfx_only", action="store_true", default=False, help="Keep only fight/action SFX (drums + sub-bass), discarding melodic OST (other stem)")
-    parser.add_argument("--rescue_only", action="store_true", default=False, help="Post-process existing vocals.wav and no_vocals.wav in output_dir to rescue non-speech action/fighting SFX")
+    parser.add_argument("--rescue_only", action="store_true", default=False, help="Post-process existing vocals.wav and no_vocals.wav in output_dir")
+    parser.add_argument("--speech_intervals_json", default=None, help="Optional JSON file containing episode Chinese speech intervals (cues/segments) for speech-region-only separation")
     return parser.parse_args()
 
 
@@ -196,25 +197,224 @@ def _compute_speech_frame_mask_torch(torch_mod, z_voc_mono, sr, n_fft=2048):
     log_mag = torch_mod.log(mag + 1e-6)
     ceps = torch_mod.fft.irfft(log_mag, dim=0)
     q_min = max(1, int(sr / 500))
-    q_max = max(q_min + 2, min(ceps.shape[0] - 1, int(sr / 75)))
+    q_max = max(q_min + 2, min(ceps.shape[0] - 1, int(sr / 85)))
     pitch_pk = ceps[q_min:q_max, :].max(dim=0).values
 
-    vband = (freqs >= 160.0) & (freqs <= 3400.0)
+    vband = (freqs >= 220.0) & (freqs <= 3200.0)
     vb_power = ((mag[vband, :] / (n_fft * 0.5)) ** 2).mean(dim=0)
     vb_db = 10.0 * torch_mod.log10(vb_power + 1e-12)
     vb_mag = mag[vband, :] + 1e-8
     flat = torch_mod.exp(torch_mod.log(vb_mag).mean(dim=0)) / (vb_mag.mean(dim=0) + 1e-8)
 
     voiced = (
-        ((pitch_pk > 0.078) & (vb_db > -58.0))
-        | ((pitch_pk > 0.065) & (flat < 0.30) & (vb_db > -54.0))
+        ((pitch_pk > 0.075) & (vb_db > -55.0))
+        | ((pitch_pk > 0.068) & (flat < 0.25) & (vb_db > -52.0))
     ).float()
-    # 2-of-5 frames (~58ms) rejects single-frame impact spikes while keeping every voiced syllable
+    # 2-of-5 frames (~58ms) rejects single-frame impact spikes while keeping every voiced syllable & pure tones
     voiced_sustained = (F_nn.avg_pool1d(voiced.view(1, 1, -1), 5, 1, 2) >= 0.39).float()
-    # +/-150ms hangover (~27 frames at 86fps) covers adjacent unvoiced consonants without blanketing combat gaps
-    speech_hang = F_nn.max_pool1d(voiced_sustained, 27, 1, 13).view(-1)
+    # +/-130ms hangover (~23 frames at 86fps) covers adjacent consonants without triggering in pure combat/music gaps
+    speech_hang = F_nn.max_pool1d(voiced_sustained, 23, 1, 11).view(-1)
     speech_prob = F_nn.avg_pool1d(speech_hang.view(1, 1, -1), 7, 1, 3).view(-1)
     return speech_prob, freqs
+
+
+def _load_speech_intervals(json_path):
+    """Load sorted (startSec, endSec) dialogue intervals from cues/segments JSON."""
+    if not json_path or not os.path.exists(json_path):
+        return []
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    items = []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = data.get("cues") or data.get("segments") or data.get("intervals") or []
+    intervals = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_s = item.get("startSec", item.get("start"))
+        raw_e = item.get("endSec", item.get("end"))
+        try:
+            s = float(raw_s)
+            e = float(raw_e)
+            if np.isfinite(s) and np.isfinite(e) and e > s:
+                intervals.append((max(0.0, s), e))
+        except (TypeError, ValueError):
+            continue
+    intervals.sort(key=lambda pair: pair[0])
+    return intervals
+
+
+def _load_aligned_source_audio(orig_audio_path, sr, num_channels, orig_len, nv_arr, voc_arr):
+    """Load exact original audio matching (orig_len, num_channels) at sr, or reconstruct nv+voc."""
+    if orig_audio_path and os.path.exists(orig_audio_path):
+        ext = os.path.splitext(orig_audio_path)[1].lower()
+        if ext in (".wav", ".flac", ".ogg"):
+            try:
+                orig_arr, orig_sr = sf.read(orig_audio_path, dtype="float32")
+                if orig_sr == sr:
+                    if orig_arr.ndim == 1:
+                        orig_arr = orig_arr[:, None]
+                    if orig_arr.shape[1] != num_channels:
+                        orig_arr = np.repeat(orig_arr, num_channels, axis=1) if orig_arr.shape[1] == 1 else orig_arr[:, :num_channels]
+                    if len(orig_arr) < orig_len:
+                        orig_arr = np.pad(orig_arr, ((0, orig_len - len(orig_arr)), (0, 0)))
+                    elif len(orig_arr) > orig_len:
+                        orig_arr = orig_arr[:orig_len]
+                    return orig_arr
+            except Exception:
+                pass
+        try:
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", orig_audio_path,
+                "-vn", "-ar", str(sr), "-ac", str(num_channels),
+                "-f", "f32le", "pipe:1",
+            ]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            pcm = np.frombuffer(proc.stdout, dtype=np.float32)
+            if pcm.size >= num_channels:
+                orig_arr = pcm[: (pcm.size // num_channels) * num_channels].reshape(-1, num_channels).copy()
+                if len(orig_arr) < orig_len:
+                    orig_arr = np.pad(orig_arr, ((0, orig_len - len(orig_arr)), (0, 0)))
+                elif len(orig_arr) > orig_len:
+                    orig_arr = orig_arr[:orig_len]
+                return orig_arr
+        except Exception:
+            pass
+    return np.clip(nv_arr + voc_arr, -1.0, 1.0)
+
+
+def apply_speech_region_only_separation(
+    nv_wav_path,
+    voc_wav_path,
+    out_wav_path,
+    orig_audio_path=None,
+    speech_intervals_json=None,
+    crossfade_ms=70.0,
+):
+    """
+    Speech-Region-Only Chinese voice suppression for Demucs Turbo:
+    - Outside Chinese speech regions: keeps 100% original untouched audio (BGM + Combat SFX).
+    - Smooth 60-80ms cosine crossfades at every speech entry and exit.
+    - Inside Chinese speech regions ONLY:
+        * If separator stem has real energy (mean >= -38 dB), use the clean instrumental stem.
+        * Near-mono guardrail: if separator stem collapsed (< -38 dB), do NOT resurrect
+          >4500 Hz sibilants ("c s c s") or boost -50 dB noise — cleanly mute the speech window.
+    """
+    stats = {
+        "speechMaskedPct": 0.0,
+        "untouchedOriginalPct": 100.0,
+        "nvSpeechMeanDb": -120.0,
+        "nearMonoCollapsedFallback": False,
+        "cueCount": 0,
+    }
+    nv, sr = sf.read(nv_wav_path, dtype="float32")
+    voc, _ = sf.read(voc_wav_path, dtype="float32")
+
+    orig_len = len(nv)
+    is_1d = (nv.ndim == 1)
+    if orig_len == 0 or orig_len < 2048:
+        if os.path.abspath(nv_wav_path) != os.path.abspath(out_wav_path):
+            shutil.copy2(nv_wav_path, out_wav_path)
+        return False, stats
+
+    if nv.ndim == 1:
+        nv = nv[:, None]
+    if voc.ndim == 1:
+        voc = voc[:, None]
+
+    if len(voc) < orig_len:
+        voc = np.pad(voc, ((0, orig_len - len(voc)), (0, 0)))
+    elif len(voc) > orig_len:
+        voc = voc[:orig_len]
+    if voc.shape[1] != nv.shape[1]:
+        voc = np.repeat(voc, nv.shape[1], axis=1) if voc.shape[1] == 1 else voc[:, :nv.shape[1]]
+
+    same_nv_as_orig = bool(
+        orig_audio_path and os.path.abspath(orig_audio_path) == os.path.abspath(nv_wav_path)
+    )
+    orig = _load_aligned_source_audio(
+        None if same_nv_as_orig else orig_audio_path,
+        sr,
+        nv.shape[1],
+        orig_len,
+        nv,
+        voc,
+    )
+
+    intervals = _load_speech_intervals(speech_intervals_json)
+    stats["cueCount"] = len(intervals)
+    cue_mask = np.zeros(orig_len, dtype=np.float32)
+    for s_sec, e_sec in intervals:
+        i0 = max(0, min(orig_len, int(round(s_sec * sr))))
+        i1 = max(0, min(orig_len, int(round(e_sec * sr))))
+        if i1 > i0:
+            cue_mask[i0:i1] = 1.0
+
+    vad_bin = np.zeros(orig_len, dtype=np.float32)
+    n_fft = 2048
+    hop = 512
+    try:
+        torch_mod = importlib.import_module("torch")
+        torch_mod.set_num_threads(compute_usable_cpu_cores())
+        with torch_mod.no_grad():
+            voc_mono = torch_mod.from_numpy(np.ascontiguousarray(voc.mean(axis=1), dtype=np.float32)).unsqueeze(0)
+            win_t = torch_mod.hann_window(n_fft, dtype=torch_mod.float32)
+            z_voc_mono = torch_mod.stft(voc_mono, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
+            speech_prob_t, _ = _compute_speech_frame_mask_torch(torch_mod, z_voc_mono, sr, n_fft)
+            speech_prob_f = speech_prob_t.numpy().astype(np.float32)
+            if len(speech_prob_f) >= 2:
+                frame_samples = np.arange(len(speech_prob_f), dtype=np.float64) * hop
+                sample_idx = np.arange(orig_len, dtype=np.float64)
+                vad_interp = np.interp(sample_idx, frame_samples, speech_prob_f).astype(np.float32)
+                vad_bin = (vad_interp > 0.35).astype(np.float32)
+
+            raw_union = np.maximum(cue_mask, vad_bin)
+            fade_samples = max(32, int(round((crossfade_ms / 1000.0) * sr)))
+            dilate_samples = max(16, fade_samples // 3)
+            F_nn = torch_mod.nn.functional
+            raw_t = torch_mod.from_numpy(raw_union).view(1, 1, -1)
+            k_dil = dilate_samples * 2 + 1
+            dil_t = F_nn.max_pool1d(raw_t, k_dil, 1, dilate_samples)
+            k_fade = fade_samples | 1
+            pad_f = k_fade // 2
+            lin_t = F_nn.avg_pool1d(F_nn.pad(dil_t, (pad_f, pad_f), mode="replicate"), k_fade, 1)
+            lin_mask = np.clip(lin_t.view(-1).numpy()[:orig_len], 0.0, 1.0).astype(np.float32)
+            speech_mask = (0.5 * (1.0 - np.cos(np.pi * lin_mask))).astype(np.float32)
+    except Exception:
+        speech_mask = cue_mask
+
+    speech_active = speech_mask > 0.5
+    masked_pct = float(speech_active.mean() * 100.0)
+    stats["speechMaskedPct"] = round(masked_pct, 2)
+    stats["untouchedOriginalPct"] = round(100.0 - masked_pct, 2)
+
+    if np.any(speech_active):
+        nv_speech_rms = float(np.sqrt(np.mean(np.square(nv[speech_active], dtype=np.float64))))
+        nv_speech_db = float(20.0 * np.log10(max(nv_speech_rms, 1e-10)))
+    else:
+        nv_speech_db = -120.0
+    stats["nvSpeechMeanDb"] = round(nv_speech_db, 2)
+
+    if nv_speech_db < -38.0:
+        stats["nearMonoCollapsedFallback"] = True
+        speech_clean = np.zeros_like(orig)
+    else:
+        stats["nearMonoCollapsedFallback"] = False
+        speech_clean = nv
+
+    mask_col = speech_mask[:, None]
+    out = ((1.0 - mask_col) * orig) + (mask_col * speech_clean)
+    out = np.clip(out, -0.999, 0.999).astype(np.float32)
+    if is_1d:
+        out = out[:, 0]
+    sf.write(out_wav_path, out, sr)
+    return True, stats
 
 
 def apply_non_speech_sfx_rescue(
@@ -282,8 +482,8 @@ def apply_non_speech_sfx_rescue(
                 )
                 speech_prob, freqs = _compute_speech_frame_mask_torch(torch_mod, z_voc_mono, sr, n_fft)
 
-                # 2D HPSS percussive mask on mono vocals to rescue sharp metallic clashes / impacts (>5.2 kHz)
-                # even when dialogue overlaps a fight scene, without leaking vocal formants (250-3800 Hz).
+                # 2D HPSS percussive mask on mono vocals to rescue sharp metallic clashes / impacts
+                # even when dialogue overlaps a fight scene, without leaking harmonic vocal formants.
                 F_nn = torch_mod.nn.functional
                 mag3 = z_voc_mono.abs()
                 pad_t = F_nn.pad(mag3, (6, 6, 0, 0), mode="reflect")[0]
@@ -292,14 +492,26 @@ def apply_non_speech_sfx_rescue(
                 p_med = pad_f.unfold(-2, 13, 1).median(dim=-1).values
                 p_mask = (p_med ** 2) / ((p_med ** 2) + ((h_med * 1.5) ** 2) + 1e-10)
 
-                non_speech_gain = base_gain * (1.0 - speech_prob)
+                m_band = (freqs >= 200.0) & (freqs <= 4000.0)
+                mb_mag = mag3[0, m_band, :] + 1e-8
+                mb_flat = torch_mod.exp(torch_mod.log(mb_mag).mean(dim=0)) / (mb_mag.mean(dim=0) + 1e-8)
+
+                non_speech_gain = (0.90 if sfx_only else 0.95) * (1.0 - speech_prob)
                 mask = non_speech_gain[None, :].expand(freqs.shape[0], -1).clone()
-                # Preserve <145 Hz punch/explosion sub-bass even during speech (zero vocal intelligibility)
-                sub_band = freqs < 145.0
-                mask[sub_band, :] = torch_mod.clamp(mask[sub_band, :], min=0.85)
-                # Preserve strictly percussive high-band combat impacts (>5200 Hz: sword clashes, explosions)
-                hi_band = freqs > 5200.0
-                hi_perc_gain = torch_mod.clamp((p_mask[hi_band, :] - 0.60) / 0.25, 0.0, 1.0) * 0.72
+                # Preserve <160 Hz punch/explosion/bassline sub-bass even during speech (zero vocal intelligibility)
+                sub_band = freqs < (145.0 if sfx_only else 160.0)
+                mask[sub_band, :] = torch_mod.clamp(mask[sub_band, :], min=(0.85 if sfx_only else 0.90))
+                if not sfx_only:
+                    # Rescue broadband mid-band combat impacts (punches, explosions) during dialogue without leaking vowels/plosives
+                    mid_band = (freqs >= 160.0) & (freqs <= 4500.0)
+                    broadband_gate = torch_mod.clamp((mb_flat - 0.45) / 0.15, 0.0, 1.0)[None, :]
+                    mid_perc_gain = torch_mod.clamp((p_mask[mid_band, :] - 0.82) / 0.15, 0.0, 1.0) * 0.70 * broadband_gate
+                    mask[mid_band, :] = torch_mod.maximum(mask[mid_band, :], mid_perc_gain)
+                # Preserve strictly percussive high-band combat impacts (sword clashes, explosions, cymbals)
+                hi_band = freqs > (5200.0 if sfx_only else 4500.0)
+                hi_thresh = 0.60 if sfx_only else 0.55
+                hi_scale = 0.72 if sfx_only else 0.78
+                hi_perc_gain = torch_mod.clamp((p_mask[hi_band, :] - hi_thresh) / 0.25, 0.0, 1.0) * hi_scale
                 mask[hi_band, :] = torch_mod.maximum(mask[hi_band, :], hi_perc_gain)
                 mask = F_nn.avg_pool1d(mask.unsqueeze(0), 3, 1, 1).squeeze(0)
 
@@ -550,7 +762,8 @@ def main():
     if args.rescue_only:
         dest_vocals = os.path.join(output_dir, "vocals.wav")
         dest_no_vocals = os.path.join(output_dir, "no_vocals.wav")
-        marker_path = os.path.join(output_dir, ".sfx_rescued_v3")
+        marker_path = os.path.join(output_dir, ".sfx_rescued_v4")
+        v3_marker_path = os.path.join(output_dir, ".sfx_rescued_v3")
         v2_marker_path = os.path.join(output_dir, ".sfx_rescued_v2")
         if not os.path.exists(dest_vocals) or not os.path.exists(dest_no_vocals):
             print(json.dumps({
@@ -560,20 +773,31 @@ def main():
             sys.exit(1)
         temp_rescued = os.path.join(output_dir, f".tmp_rescued_{os.getpid()}.wav")
         try:
-            rescued = apply_non_speech_sfx_rescue(dest_no_vocals, dest_vocals, temp_rescued, sfx_only=bool(args.sfx_only))
+            speech_stats = {}
+            if args.sfx_only:
+                rescued = apply_non_speech_sfx_rescue(dest_no_vocals, dest_vocals, temp_rescued, sfx_only=True)
+            else:
+                rescued, speech_stats = apply_speech_region_only_separation(
+                    dest_no_vocals,
+                    dest_vocals,
+                    temp_rescued,
+                    orig_audio_path=input_audio,
+                    speech_intervals_json=args.speech_intervals_json,
+                )
             if rescued and os.path.exists(temp_rescued):
                 os.replace(temp_rescued, dest_no_vocals)
             elif os.path.exists(temp_rescued):
                 os.unlink(temp_rescued)
-            with open(marker_path, "w", encoding="utf-8") as mf:
-                mf.write("3\n")
-            with open(v2_marker_path, "w", encoding="utf-8") as mf2:
-                mf2.write("2\n")
+            for mname, mval in ((".sfx_rescued_v5", "5\n"), (marker_path, "4\n"), (v3_marker_path, "3\n"), (v2_marker_path, "2\n")):
+                mpath = mname if os.path.isabs(mname) else os.path.join(output_dir, mname)
+                with open(mpath, "w", encoding="utf-8") as mf:
+                    mf.write(mval)
             print(json.dumps({
                 "status": "success",
                 "rescueOnly": True,
                 "sfxRescued": bool(rescued),
-                "audioProcessingVersion": "v3_sfx_rescue",
+                "audioProcessingVersion": "v5_speech_region_only" if not args.sfx_only else "v4_sfx_only",
+                "speechRegionStats": speech_stats,
                 "processingTimeSec": round(time.time() - start_time, 2),
                 "vocalsPath": dest_vocals,
                 "noVocalsPath": dest_no_vocals,
@@ -802,22 +1026,39 @@ def main():
 
         suppression_start = time.time()
         suppressed_no_vocals = os.path.join(temp_work_dir, "no_vocals_suppressed.wav")
-        if args.suppress_residuals:
-            # Apply second-stage speech-aware cross-adaptive spectral residual suppression
-            apply_cross_adaptive_residual_suppression(src_no_vocals, src_vocals, suppressed_no_vocals)
+        speech_stats = {}
+        if args.sfx_only:
+            if args.suppress_residuals:
+                apply_cross_adaptive_residual_suppression(
+                    src_no_vocals,
+                    src_vocals,
+                    suppressed_no_vocals,
+                    alpha=0.65,
+                    max_att_db=-14.0,
+                )
+            else:
+                shutil.copy2(src_no_vocals, suppressed_no_vocals)
+            sfx_rescued = apply_non_speech_sfx_rescue(
+                suppressed_no_vocals,
+                src_vocals,
+                dest_no_vocals,
+                sfx_only=True,
+            )
         else:
-            shutil.copy2(src_no_vocals, suppressed_no_vocals)
-        sfx_rescued = apply_non_speech_sfx_rescue(
-            suppressed_no_vocals,
-            src_vocals,
-            dest_no_vocals,
-            sfx_only=bool(args.sfx_only),
-        )
+            # Demucs Turbo / Balanced / Quality: Speech-Region-Only separation.
+            # Outside Chinese speech regions: keeps 100% original untouched audio.
+            # Inside speech regions: uses clean separator stem (with near-mono guardrail).
+            sfx_rescued, speech_stats = apply_speech_region_only_separation(
+                src_no_vocals,
+                src_vocals,
+                dest_no_vocals,
+                orig_audio_path=input_audio,
+                speech_intervals_json=args.speech_intervals_json,
+            )
         try:
-            with open(os.path.join(output_dir, ".sfx_rescued_v3"), "w", encoding="utf-8") as mf:
-                mf.write("3\n")
-            with open(os.path.join(output_dir, ".sfx_rescued_v2"), "w", encoding="utf-8") as mf:
-                mf.write("2\n")
+            for mname, mval in ((".sfx_rescued_v5", "5\n"), (".sfx_rescued_v4", "4\n"), (".sfx_rescued_v3", "3\n"), (".sfx_rescued_v2", "2\n")):
+                with open(os.path.join(output_dir, mname), "w", encoding="utf-8") as mf:
+                    mf.write(mval)
         except Exception:
             pass
         suppression_time = round(time.time() - suppression_start, 2)
@@ -837,7 +1078,8 @@ def main():
             "threadsPerJob": threads_per_job,
             "secondStageSuppression": bool(args.suppress_residuals),
             "sfxRescued": bool(sfx_rescued),
-            "audioProcessingVersion": "v2_sfx_rescue",
+            "speechRegionStats": speech_stats,
+            "audioProcessingVersion": "v5_speech_region_only" if not args.sfx_only else "v4_sfx_only",
             "durationSec": round(audio_dur, 2),
             "demucsDurationSec": demucs_time,
             "suppressionDurationSec": suppression_time,

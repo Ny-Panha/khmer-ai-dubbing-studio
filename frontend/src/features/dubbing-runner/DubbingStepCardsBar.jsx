@@ -4,6 +4,8 @@ import { Loader2, CheckCircle2, FileText, Mic, VolumeX, Play, Square, RotateCcw,
 import { useDubbingFeature } from './useDubbingFeature';
 import {
   checkEpisodeHasScript,
+  checkEpisodeHasAnyVoiceAudio,
+  checkEpisodeHasAutoFitReady,
   getEpisodeBrokenSummary,
   getEpisodeTranslateBucket,
   isEpisodeOcrOnlyPending,
@@ -739,7 +741,7 @@ export default function DubbingStepCardsBar({
               3. Auto-Fit:
             </span>
             <span style={{ fontSize: 'var(--text-2xs)', fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-              {stats.autofitCount}/{stats.voicedCount || stats.total}
+              {stats.autofitCount}/{stats.anyVoicedCount || stats.voicedCount || stats.total}
             </span>
             {isAutofitActiveView && (
               <span style={{
@@ -800,21 +802,26 @@ export default function DubbingStepCardsBar({
                 type="button"
                 data-testid="btn-bar-run-autofit"
                 onClick={async () => {
-                  const unfitted = targetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAudioReady(ep, null, null) && !checkEpisodeHasAutoFitReady(ep));
+                  const voicedTargets = targetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAnyVoiceAudio(ep));
+                  const unfitted = voicedTargets.filter((ep) => !checkEpisodeHasAutoFitReady(ep));
                   if (unfitted.length === 0) {
                     if (typeof openStudioDialog === 'function') {
                       await openStudioDialog({
                         showCancel: false,
                         variant: 'info',
-                        badge: 'AUTO-FIT READY',
-                        title: 'គ្រប់ភាគទាំងអស់បាន Auto-Fit Speed រួចរាល់ 100% ហើយ',
-                        message: `គ្រប់ភាគទាំងអស់ (${targetEpisodes.length} ភាគ) បាន Auto-Fit Speed រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់ Auto-Fit ឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
+                        badge: voicedTargets.length === 0 ? 'NO VOICE AUDIO' : 'AUTO-FIT READY',
+                        title: voicedTargets.length === 0
+                          ? 'មិនទាន់មានភាគដែលមានសំឡេង AI សម្រាប់ Auto-Fit ទេ'
+                          : 'គ្រប់ភាគទាំងអស់បាន Auto-Fit Speed រួចរាល់ 100% ហើយ',
+                        message: voicedTargets.length === 0
+                          ? 'សូមបង្កើតសំឡេង AI (Step 2) ជាមុនសិន។'
+                          : `គ្រប់ភាគទាំងអស់ (${voicedTargets.length} ភាគ) បាន Auto-Fit Speed រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់ Auto-Fit ឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
                         confirmLabel: 'យល់ព្រម',
                       });
                     }
                     return;
                   }
-                  runSequentialStep('autofit', targetEpisodes, setupOptions);
+                  runSequentialStep('autofit', unfitted, setupOptions);
                 }}
                 style={{
                   ...STEP_BTN_BASE,
@@ -830,7 +837,7 @@ export default function DubbingStepCardsBar({
               <button
                 type="button"
                 data-testid="btn-bar-reautofit"
-                onClick={() => runSequentialStep('autofit', targetEpisodes, { ...setupOptions, force: true })}
+                onClick={() => runSequentialStep('autofit', targetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAnyVoiceAudio(ep)), { ...setupOptions, force: true })}
                 style={{
                   ...STEP_BTN_BASE,
                   background: 'var(--bg-elevated-panel)',

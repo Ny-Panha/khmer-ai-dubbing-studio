@@ -295,7 +295,9 @@ function VideoPlayerPreview({
         const safeBg = Math.min(2.0, Math.max(0, Number(value) || 0));
         const isDemucs = Boolean(isCustomBgmActive || (cfg.voiceSettings?.enableDemucs && cleanBgAudioRef.current));
         if (isDemucs && cleanBgAudioRef.current) {
-          applyCleanBgGain(safeBg, { isCustomBgm: isCustomBgmActive, muted: safeBg <= 0.005 });
+          const isCleanDemucsStem = !isCustomBgmActive && !cfg.voiceSettings?.fightSfxOnly && String(separationPreset || 'turbo').toLowerCase() !== 'fight_sfx';
+          const effectivePreviewBg = (isCleanDemucsStem && safeBg > 0.05) ? Math.min(2.0, safeBg * 1.5) : safeBg;
+          applyCleanBgGain(effectivePreviewBg, { isCustomBgm: isCustomBgmActive, muted: safeBg <= 0.005 });
         } else if (videoRef?.current) {
           const clamped = Math.min(1.0, safeBg);
           videoRef.current.muted = clamped <= 0.001;
@@ -318,7 +320,7 @@ function VideoPlayerPreview({
         });
       }
     });
-  }, [videoRef, applyCleanBgGain, applyNarrationGain]);
+  }, [videoRef, applyCleanBgGain, applyNarrationGain, separationPreset]);
 
   const episodeSourceKey = `${seriesId || ''}::${episodeId || ''}::${selectedVideo?.videoId || selectedVideo?.videoUrl || ''}`;
   const prevEpisodeSourceKeyRef = useRef(episodeSourceKey);
@@ -1351,7 +1353,8 @@ function VideoPlayerPreview({
                   ref={cleanBgAudioRef}
                   src={(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl) ? voiceSettings.customBgmUrl : cleanBgAudioUrl}
                   loop={Boolean(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl)}
-                  preload="metadata"
+                  crossOrigin="anonymous"
+                  preload="auto"
                   onLoadedMetadata={() => {
                     const v = videoRef?.current;
                     const bg = cleanBgAudioRef?.current;
@@ -1362,6 +1365,13 @@ function VideoPlayerPreview({
                         ? (rawT % bg.duration)
                         : rawT;
                       if (!v.paused) bg.play().catch(() => {});
+                    }
+                  }}
+                  onCanPlay={() => {
+                    const v = videoRef?.current;
+                    const bg = cleanBgAudioRef?.current;
+                    if (v && bg && !v.paused && bg.paused) {
+                      bg.play().catch(() => {});
                     }
                   }}
                 />

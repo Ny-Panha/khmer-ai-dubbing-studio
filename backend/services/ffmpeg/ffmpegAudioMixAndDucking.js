@@ -13,6 +13,7 @@ const {
 
 const DEFAULT_AUTO_STRETCH_MAX_SPEED = 1.18;
 const HARD_MAX_AUTO_STRETCH_SPEED = 1.20;
+const HARD_MAX_AUTO_FIT_SPEED = 2.0;
 const DEFAULT_LEAD_IN_CUSHION_SEC = 0.045;  // 45ms acoustic safety cushion protects Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
 const DEFAULT_LEAD_OUT_CUSHION_SEC = 0.060; // 60ms trailing decay cushion protects final syllable & tail consonants
 const MIN_ACOUSTIC_CUSHION_SEC = 0.035;     // 35ms hard floor so silence trimming never clips aspirated onsets/endings
@@ -33,6 +34,21 @@ function buildAtempoFilter(speedFactor) {
 
   filters.push(`atempo=${remaining.toFixed(4)}`);
   return filters.join(",");
+}
+
+function atomicReplaceFile(srcPath, destPath) {
+  try {
+    if (fs.existsSync(destPath)) {
+      fs.unlinkSync(destPath);
+    }
+    fs.renameSync(srcPath, destPath);
+  } catch (_) {
+    try {
+      fs.copyFileSync(srcPath, destPath);
+    } finally {
+      try { if (fs.existsSync(srcPath)) fs.unlinkSync(srcPath); } catch (_) {}
+    }
+  }
 }
 
 /**
@@ -233,18 +249,7 @@ async function trimTtsSilence(
     };
   }
 
-  try {
-    if (fs.existsSync(inputAudioPath)) {
-      fs.unlinkSync(inputAudioPath);
-    }
-    fs.renameSync(tempTrimPath, inputAudioPath);
-  } catch (_) {
-    try {
-      fs.copyFileSync(tempTrimPath, inputAudioPath);
-    } finally {
-      try { if (fs.existsSync(tempTrimPath)) fs.unlinkSync(tempTrimPath); } catch (_) {}
-    }
-  }
+  atomicReplaceFile(tempTrimPath, inputAudioPath);
 
   const finalDuration = (await getMediaDuration(inputAudioPath)) || totalDur;
   return {
@@ -269,6 +274,7 @@ async function autoStretchTtsAudio({
   inputAudioPath,
   targetDuration,
   maxSpeed = DEFAULT_AUTO_STRETCH_MAX_SPEED,
+  hardMaxSpeed = HARD_MAX_AUTO_STRETCH_SPEED,
   minSpeed = 0.95,
   leadInCushionSec = DEFAULT_LEAD_IN_CUSHION_SEC,  // 45ms lead-in cushion protects Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
   leadOutCushionSec = DEFAULT_LEAD_OUT_CUSHION_SEC, // 60ms decay cushion protects final syllable and tail consonants
@@ -282,7 +288,8 @@ async function autoStretchTtsAudio({
     throw new Error(`រកមិនឃើញ File សំឡេង TTS៖ ${inputAudioPath}`);
   }
 
-  const safeMaxSpeed = Math.min(HARD_MAX_AUTO_STRETCH_SPEED, Math.max(1.0, Number(maxSpeed) || DEFAULT_AUTO_STRETCH_MAX_SPEED));
+  const maxCap = Math.max(HARD_MAX_AUTO_STRETCH_SPEED, Math.min(4.0, Number(hardMaxSpeed) || HARD_MAX_AUTO_STRETCH_SPEED));
+  const safeMaxSpeed = Math.min(maxCap, Math.max(1.0, Number(maxSpeed) || DEFAULT_AUTO_STRETCH_MAX_SPEED));
   const safeLeadInCushion = Math.max(MIN_ACOUSTIC_CUSHION_SEC, Number(leadInCushionSec) || DEFAULT_LEAD_IN_CUSHION_SEC);
   const safeLeadOutCushion = Math.max(MIN_ACOUSTIC_CUSHION_SEC, Number(leadOutCushionSec) || DEFAULT_LEAD_OUT_CUSHION_SEC);
 
@@ -300,8 +307,8 @@ async function autoStretchTtsAudio({
   if (isPreTrimmed && typeof currentDuration === 'number' && currentDuration > 0) {
     actualDuration = currentDuration;
   } else {
-    // 1. Measure natural speech boundaries using conservative threshold
-    const bounds = await detectSpeechBounds(inputAudioPath, "-50dB", 0.03);
+    // 1. Measure natural speech boundaries (-46dB catches Edge TTS dead padding cleanly while keeping safety cushions)
+    const bounds = await detectSpeechBounds(inputAudioPath, "-46dB", 0.02);
     const totalDur = bounds.totalDur || (await getMediaDuration(inputAudioPath));
     leadingSilence = bounds.leadingSilence || 0;
 
@@ -422,21 +429,20 @@ async function autoStretchTtsAudio({
 
   if (!actualDuration || !targetDuration || targetDuration <= 0.2) {
     if (activeSourcePath !== inputAudioPath && fs.existsSync(trimmedPath)) {
-      try {
-        fs.renameSync(trimmedPath, inputAudioPath);
-      } catch (_) {}
+      atomicReplaceFile(trimmedPath, inputAudioPath);
     }
+    const postTrimDur = (await getMediaDuration(inputAudioPath)) || actualDuration;
     return {
       outputPath: inputAudioPath,
-      originalDuration: actualDuration,
-      finalDuration: actualDuration,
+      originalDuration: postTrimDur,
+      finalDuration: postTrimDur,
       appliedSpeed: 1.0,
       leadInSec: Number((leadingSilence - safeStart).toFixed(3)),
       effectiveLeadInCushionSec: Number((leadingSilence - safeStart).toFixed(3)),
     };
   }
 
-  // 2. Compute speed ratio to fit targetDuration (strictly capped at safeMaxSpeed <= 1.20x)
+  // 2. Compute speed ratio to fit targetDuration (up to safeMaxSpeed)
   let appliedSpeed = 1.0;
   if (actualDuration > targetDuration) {
     const rawRatio = actualDuration / targetDuration;
@@ -449,14 +455,13 @@ async function autoStretchTtsAudio({
   // Only bypass stretching if appliedSpeed is 1.0 and audio is fully within targetDuration
   if (Math.abs(appliedSpeed - 1.0) <= 0.005 && actualDuration <= targetDuration) {
     if (activeSourcePath !== inputAudioPath && fs.existsSync(trimmedPath)) {
-      try {
-        fs.renameSync(trimmedPath, inputAudioPath);
-      } catch (_) {}
+      atomicReplaceFile(trimmedPath, inputAudioPath);
     }
+    const postTrimDur = (await getMediaDuration(inputAudioPath)) || actualDuration;
     return {
       outputPath: inputAudioPath,
-      originalDuration: actualDuration,
-      finalDuration: actualDuration,
+      originalDuration: postTrimDur,
+      finalDuration: postTrimDur,
       appliedSpeed: 1.0,
       leadInSec: Number((leadingSilence - safeStart).toFixed(3)),
       effectiveLeadInCushionSec: Number((leadingSilence - safeStart).toFixed(3)),
@@ -489,12 +494,7 @@ async function autoStretchTtsAudio({
     proc.on("error", reject);
   });
 
-  try {
-    fs.renameSync(stretchedPath, inputAudioPath);
-  } catch (renameErr) {
-    fs.copyFileSync(stretchedPath, inputAudioPath);
-    try { fs.unlinkSync(stretchedPath); } catch (_) {}
-  }
+  atomicReplaceFile(stretchedPath, inputAudioPath);
   if (fs.existsSync(trimmedPath)) {
     try { fs.unlinkSync(trimmedPath); } catch (_) {}
   }
@@ -722,16 +722,25 @@ function resolveAudioMixPolicy({
 } = {}) {
   const rawBg = Number(bgVolume);
   const safeBgVol = Number.isFinite(rawBg) ? Math.max(0, Math.min(2.0, rawBg)) : 0.15;
-  const effectiveBgDuck = safeBgVol <= 0.005 ? 0 : safeBgVol;
-  const effectiveBgNormal = safeBgVol <= 0.005
-    ? 0
-    : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3)));
-  const rawKhmer = Number(khmerVolume);
-  const safeKhmerVol = Number.isFinite(rawKhmer) ? Math.max(0, Math.min(3.0, rawKhmer)) : 1.3;
   const normalizedPreset = String(separationPreset || "turbo").trim().toLowerCase();
   const effectiveFightSfxOnly = Boolean(
     !youtubeSafeAudio && !isCustomBgm && (fightSfxOnly || normalizedPreset === "fight_sfx")
   );
+  // Separated Demucs stems already have Chinese speech removed; normalize gain curve so BGM + Combat SFX
+  // stay clearly audible under Khmer voice and swell back up during non-speech combat gaps.
+  const isCleanSeparatedStem = Boolean(isSeparatedStem && !isCustomBgm && !effectiveFightSfxOnly && !youtubeSafeAudio);
+  const effectiveBgDuck = safeBgVol <= 0.005
+    ? 0
+    : (isCleanSeparatedStem && safeBgVol > 0.05
+        ? Math.min(2.0, Number((safeBgVol * 1.5).toFixed(3)))
+        : safeBgVol);
+  const effectiveBgNormal = safeBgVol <= 0.005
+    ? 0
+    : (isCleanSeparatedStem && safeBgVol > 0.05
+        ? Math.min(2.0, Number(Math.max(safeBgVol * 2.8, 0.50).toFixed(3)))
+        : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3))));
+  const rawKhmer = Number(khmerVolume);
+  const safeKhmerVol = Number.isFinite(rawKhmer) ? Math.max(0, Math.min(3.0, rawKhmer)) : 1.3;
   const clipsArr = Array.isArray(videoClips) ? videoClips : [];
   // On separated Demucs stems, auto-muted dialogue clips must NOT mute BGM/SFX; only explicit non-dialogue clip mutes apply.
   const effectiveMutedClips = isSeparatedStem && !isCustomBgm
@@ -1607,7 +1616,8 @@ function measureQuietStemMakeupFilter(stemPath, options = {}) {
       const meanDb = meanMatch ? parseFloat(meanMatch[1]) : null;
       const maxDb = maxMatch ? parseFloat(maxMatch[1]) : null;
       let result = { gain: 1, boostDb: 0, filter: "", meanDb, maxDb };
-      if (Number.isFinite(meanDb) && meanDb > minActiveMeanDb && meanDb < triggerMeanDb) {
+      const hasFullScaleActivePeaks = Number.isFinite(maxDb) && maxDb >= -15;
+      if (!hasFullScaleActivePeaks && Number.isFinite(meanDb) && meanDb > minActiveMeanDb && meanDb < triggerMeanDb) {
         const boostDb = Math.min(maxBoostDb, Math.max(0, targetMeanDb - meanDb));
         if (boostDb > 0.5) {
           const gain = Number((10 ** (boostDb / 20)).toFixed(2));
@@ -1635,6 +1645,7 @@ function measureQuietStemMakeupFilter(stemPath, options = {}) {
 module.exports = {
   DEFAULT_AUTO_STRETCH_MAX_SPEED,
   HARD_MAX_AUTO_STRETCH_SPEED,
+  HARD_MAX_AUTO_FIT_SPEED,
   DEFAULT_LEAD_IN_CUSHION_SEC,
   DEFAULT_LEAD_OUT_CUSHION_SEC,
   MIN_ACOUSTIC_CUSHION_SEC,

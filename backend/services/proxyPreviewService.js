@@ -281,7 +281,7 @@ function request(seriesId, episodeId, snapshot) {
   const demucsModeTag = customBgmRef
     ? 'custombgm'
     : (settings?.enableDemucs === false ? 'orig' : effectiveSeparationPreset);
-  const cacheVersion = settings.youtubeSafeAudio ? 'proxy-5-ytsafe' : `proxy-5-${demucsModeTag}`;
+  const cacheVersion = settings.youtubeSafeAudio ? 'proxy-6-ytsafe' : `proxy-6-${demucsModeTag}`;
   const id = crypto.createHash('sha256').update(cacheVersion).update(JSON.stringify(input)).update(signature).digest('hex');
   const existing = latest.get(dir);
 

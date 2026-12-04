@@ -1000,8 +1000,14 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       '--model', model,
       '--device', device,
     ];
-    if (presetConfig.sfxOnly || options.sfxOnly) {
+    const isFightSfx = Boolean(presetConfig.sfxOnly || options.sfxOnly);
+    if (isFightSfx) {
       args.push('--sfx_only');
+    } else {
+      const speechIntervalsJson = resolveEpisodeSpeechIntervalsJson(audioPath, options);
+      if (speechIntervalsJson) {
+        args.push('--speech_intervals_json', speechIntervalsJson);
+      }
     }
     if (options.shifts !== undefined && options.shifts !== null) {
       args.push('--shifts', String(options.shifts));
@@ -1307,7 +1313,7 @@ async function separateAudio(options = {}) {
   });
   os_mkdir_p(targetDir);
   if (force) {
-    for (const staleMarker of ['.sfx_rescued_v1', '.sfx_rescued_v2', '.sfx_rescued_v3']) {
+    for (const staleMarker of ['.sfx_rescued_v1', '.sfx_rescued_v2', '.sfx_rescued_v3', '.sfx_rescued_v4']) {
       try {
         const mp = path.join(targetDir, staleMarker);
         if (fs.existsSync(mp)) fs.unlinkSync(mp);
@@ -1601,6 +1607,24 @@ function os_mkdir_p(dir) {
 
 const sfxRescueInFlight = new Map();
 
+function resolveEpisodeSpeechIntervalsJson(audioPath, options = {}) {
+  if (options.speechIntervalsJson && typeof options.speechIntervalsJson === 'string' && fs.existsSync(options.speechIntervalsJson)) {
+    return options.speechIntervalsJson;
+  }
+  if (!audioPath || typeof audioPath !== 'string') return null;
+  let dir = path.dirname(path.resolve(audioPath));
+  for (let i = 0; i < 4; i++) {
+    const cuesPath = path.join(dir, 'verified_chinese_cues.json');
+    if (fs.existsSync(cuesPath)) {
+      return cuesPath;
+    }
+    const parent = path.dirname(dir);
+    if (!parent || parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
 /**
  * Upgrade an existing cached Demucs separation stem (`no_vocals.wav`) once on disk
  * to rescue non-speech fighting/action SFX misclassified into `vocals.wav` (~0.8s).
@@ -1614,8 +1638,8 @@ async function ensureCachedStemSfxRescued(noVocalsPath, options = {}) {
   }
   const cacheDir = path.dirname(resolvedNv);
   const vocalsPath = path.join(cacheDir, 'vocals.wav');
-  const markerPath = path.join(cacheDir, '.sfx_rescued_v3');
-  // Upgrade stems once to v3 (even if previously stamped with v1/v2); v3 is idempotent via existing_ratio guard.
+  const markerPath = path.join(cacheDir, '.sfx_rescued_v5');
+  // Upgrade stems once to v5 speech-region-only (even if previously stamped with v1..v4).
   if (!fs.existsSync(vocalsPath) || fs.existsSync(markerPath)) {
     return false;
   }
