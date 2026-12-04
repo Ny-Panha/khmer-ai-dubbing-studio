@@ -1,12 +1,12 @@
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
-const { uploadsDir, safeDecodeURI, isSafeUploadPath, resolveMediaFile } = require("../utils/pathUtils");
+const { uploadsDir, safeDecodeURI, isSafeUploadPath, resolveMediaFileAsync } = require("../utils/pathUtils");
 
 const router = express.Router();
 
 // Resilient Media Streamer for /uploads (Prevents HTTP 416 Range Not Satisfiable crashes during live playback & regeneration)
-router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, (req, res, next) => {
+router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, next) => {
   const rawParam = req.params[0] || "";
   const reqRelPath = safeDecodeURI(rawParam);
   if (!reqRelPath || reqRelPath.includes("\0")) {
@@ -20,13 +20,25 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, (req, res, next) =
   }
 
   let filePath = directPath;
-  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-    const resolved = resolveMediaFile(reqRelPath);
-    if (resolved && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+  let stat;
+  try { stat = await fs.promises.stat(filePath); } catch (err) {
+    if (err.code !== "ENOENT") return next(err);
+  }
+  if (!stat || !stat.isFile()) {
+    let resolved;
+    try { resolved = await resolveMediaFileAsync(reqRelPath); } catch (err) { return next(err); }
+    let resolvedStat = null;
+    if (resolved) {
+      try { resolvedStat = await fs.promises.stat(resolved); } catch (err) {
+        if (err.code !== "ENOENT") return next(err);
+      }
+    }
+    if (resolved && resolvedStat?.isFile()) {
       if (!isSafeUploadPath(resolved, uploadsDir)) {
         return res.status(403).send("Forbidden: Access denied");
       }
       filePath = resolved;
+      stat = resolvedStat;
     } else {
       return next();
     }
@@ -35,13 +47,6 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, (req, res, next) =
   // Canonical containment check on final file
   if (!isSafeUploadPath(filePath, uploadsDir)) {
     return res.status(403).send("Forbidden: Access denied");
-  }
-
-  let stat;
-  try {
-    stat = fs.statSync(filePath);
-  } catch (_) {
-    return next();
   }
 
   const fileSize = stat.size;
@@ -164,7 +169,7 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, (req, res, next) =
 router.use(express.static(uploadsDir));
 
 // Fallback resolver: if direct path is not found by express.static, search with resolveMediaFile
-router.get("/*", (req, res, next) => {
+router.get("/*", async (req, res, next) => {
   const rawParam = req.params[0] || "";
   const reqRelPath = safeDecodeURI(rawParam);
   if (!reqRelPath || reqRelPath.includes("\0")) return next();
@@ -174,16 +179,25 @@ router.get("/*", (req, res, next) => {
     return res.status(403).send("Forbidden: Access denied");
   }
 
-  if (fs.existsSync(directPath) && fs.statSync(directPath).isFile()) {
+  let directStat = null;
+  try { directStat = await fs.promises.stat(directPath); } catch (err) {
+    if (err.code !== "ENOENT") return next(err);
+  }
+  if (directStat?.isFile()) {
     return res.sendFile(directPath);
   }
 
-  const resolved = resolveMediaFile(reqRelPath);
+  let resolved;
+  try { resolved = await resolveMediaFileAsync(reqRelPath); } catch (err) { return next(err); }
   if (resolved) {
     if (!isSafeUploadPath(resolved, uploadsDir)) {
       return res.status(403).send("Forbidden: Access denied");
     }
-    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+    let resolvedStat = null;
+    try { resolvedStat = await fs.promises.stat(resolved); } catch (err) {
+      if (err.code !== "ENOENT") return next(err);
+    }
+    if (resolvedStat?.isFile()) {
       return res.sendFile(resolved);
     }
   }

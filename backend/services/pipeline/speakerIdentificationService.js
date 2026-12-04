@@ -14,6 +14,7 @@ const {
   DEFAULT_MODELS,
 } = require('../geminiService');
 const { createAbortError } = require('../../utils/asyncSemaphore');
+const { applyBelowNormalPriority, buildWorkerEnv } = require('../../utils/workerProcessUtils');
 const {
   detectSpeakerGender,
   normalizeSpeakerName,
@@ -93,7 +94,12 @@ function spawnAsync(bin, args, { timeoutMs = 45000, signal = null } = {}) {
     let settled = false;
     let stdout = '';
     let stderr = '';
-    const child = spawn(bin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, args, {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildWorkerEnv(),
+    });
+    applyBelowNormalPriority(child);
     const timer = timeoutMs > 0
       ? setTimeout(() => {
           if (!settled) {

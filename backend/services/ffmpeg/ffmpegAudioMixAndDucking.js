@@ -1,6 +1,7 @@
 const { spawn } = require("child_process");
 const path = require("path");
 const fs = require("fs");
+const { getSafeThreads, applyBelowNormalPriority } = require("../../utils/workerProcessUtils");
 const { createAbortError } = require("../../utils/asyncSemaphore");
 const { parseTimeToSec, toSrtTime } = require("../../models/timestampUtils");
 const {
@@ -18,6 +19,12 @@ const DEFAULT_LEAD_IN_CUSHION_SEC = 0.045;  // 45ms acoustic safety cushion prot
 const DEFAULT_LEAD_OUT_CUSHION_SEC = 0.060; // 60ms trailing decay cushion protects final syllable & tail consonants
 const MIN_ACOUSTIC_CUSHION_SEC = 0.035;     // 35ms hard floor so silence trimming never clips aspirated onsets/endings
 const TTS_AUDIO_NORMALIZE_FILTER = "aresample=44100:async=1,aformat=sample_rates=44100:channel_layouts=stereo";
+
+function spawnFfmpeg(args, options) {
+  const child = spawn(FFMPEG_PATH, args, options);
+  applyBelowNormalPriority(child);
+  return child;
+}
 
 function buildAtempoFilter(speedFactor) {
   const filters = [];
@@ -64,7 +71,7 @@ function detectSpeechBounds(filePath, noiseThreshold = "-50dB", minSilenceDurati
       return resolve({ totalDur: 0, leadingSilence: 0, tailSilence: 0, hasSpeech: false });
     }
     const safePath = getSafeCliPath(filePath);
-    const proc = spawn(FFMPEG_PATH, [
+    const proc = spawnFfmpeg([
       "-i", safePath,
       "-af", `silencedetect=noise=${noiseThreshold}:d=${minSilenceDuration}`,
       "-f", "null", "-"
@@ -222,7 +229,7 @@ async function trimTtsSilence(
       "-q:a", "2",
       getSafeCliPath(tempTrimPath),
     ];
-    const p = spawn(FFMPEG_PATH, trimArgs, {
+    const p = spawnFfmpeg(trimArgs, {
       stdio: ["ignore", "ignore", "pipe"],
       windowsHide: true,
     });
@@ -411,7 +418,7 @@ async function autoStretchTtsAudio({
       }
 
       await new Promise((resolve) => {
-        const p = spawn(FFMPEG_PATH, trimArgs);
+        const p = spawnFfmpeg(trimArgs);
         p.on("close", (code) => {
           if (code === 0 && fs.existsSync(trimmedPath)) {
             activeSourcePath = trimmedPath;
@@ -483,7 +490,7 @@ async function autoStretchTtsAudio({
       getSafeCliPath(stretchedPath),
     ];
 
-    const proc = spawn(FFMPEG_PATH, stretchArgs);
+    const proc = spawnFfmpeg(stretchArgs);
     proc.on("close", (code) => {
       if (code === 0 && fs.existsSync(stretchedPath)) {
         resolve();
@@ -557,7 +564,7 @@ async function applyExactAudioSpeed(inputAudioPath, speedFactor = 1.0) {
       "-q:a", "2",
       getSafeCliPath(scaledPath),
     ];
-    const proc = spawn(FFMPEG_PATH, args);
+    const proc = spawnFfmpeg(args);
     proc.on("close", (code) => {
       if (code === 0 && fs.existsSync(scaledPath)) {
         resolve();
@@ -1357,13 +1364,14 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
           command.complexFilter(filterStr);
 
           if (isWav) {
-            command.outputOptions(["-map [outa]", "-threads 0", "-ar 44100", "-ac 2", "-c:a pcm_s16le", "-f wav"]);
+            command.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-c:a pcm_s16le", "-f wav"]);
           } else {
-            command.outputOptions(["-map [outa]", "-threads 0", "-ar 44100", "-ac 2", "-q:a 2"]);
+            command.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-q:a 2"]);
             command.audioCodec("libmp3lame");
           }
 
-          command.output(getSafeCliPath(outPath))
+          command.on("start", function () { applyBelowNormalPriority(this.ffmpegProc); })
+            .output(getSafeCliPath(outPath))
             .on("end", () => resBatch(outPath))
             .on("error", (err) => {
               const msg = String(err?.message || "");
@@ -1427,9 +1435,10 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
           const M = intermediateChunkPaths.length;
           const mixFilter = `${normParts.join(";")};${normLabels.join("")}amix=inputs=${M}:duration=longest:dropout_transition=2147483647,volume=${M},alimiter=limit=0.95[outa]`;
           finalCmd.complexFilter(mixFilter);
-          finalCmd.outputOptions(["-map [outa]", "-threads 0", "-ar 44100", "-ac 2", "-q:a 2"]);
+          finalCmd.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-q:a 2"]);
           finalCmd.audioCodec("libmp3lame")
             .output(safeTempPath)
+            .on("start", function () { applyBelowNormalPriority(this.ffmpegProc); })
             .on("end", () => resFinal())
             .on("error", rejFinal)
             .run();
@@ -1515,7 +1524,7 @@ async function applyInnerThoughtAudioEffect({
   const safeTemp = getSafeCliPath(tempPath);
 
   await new Promise((resolve, reject) => {
-    const proc = spawn(FFMPEG_PATH, [
+    const proc = spawnFfmpeg([
       "-y",
       "-i", safeInput,
       "-af", `${TTS_AUDIO_NORMALIZE_FILTER},${echoFilter}`,
@@ -1602,8 +1611,7 @@ function measureQuietStemMakeupFilter(stemPath, options = {}) {
     const maxBoostDb = Number.isFinite(Number(options.maxBoostDb)) ? Number(options.maxBoostDb) : 18;
 
     const safePath = getSafeCliPath(stemPath);
-    const proc = spawn(
-      FFMPEG_PATH,
+    const proc = spawnFfmpeg(
       ["-nostdin", "-hide_banner", "-i", safePath, "-vn", "-t", "90", "-af", "volumedetect", "-f", "null", "-"],
       { windowsHide: true }
     );

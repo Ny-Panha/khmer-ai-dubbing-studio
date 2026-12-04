@@ -6,10 +6,12 @@ const { promisify } = require("util");
 const gzipAsync = promisify(zlib.gzip);
 const { uploadsDir, sanitizeProjectName, sanitizeEpisodeId, isSafeUploadPath } = require("../utils/pathUtils");
 const {
-  getSeriesMetadata,
-  getSeriesCacheStamp,
+  getSeriesCacheStampAsync,
+  readSeriesMetadataAsync,
+  readSeriesManifestAsync,
+  readEpisodeMetadataAsync,
   buildSeriesSummary,
-  updateSeriesMetadata,
+  updateSeriesMetadataAsync,
   withSeriesMetadataLock,
   syncSeriesMetadataSafely,
   persistEpisodeTimelineOperation,
@@ -28,6 +30,16 @@ const episodeEtags = new WeakMap();
 const { createHash } = require("node:crypto");
 const proxyPreview = require("../services/proxyPreviewService");
 const sourceProxy = require("../services/sourceProxyService");
+
+async function pathExistsAsync(targetPath) {
+  try {
+    await fs.promises.access(targetPath);
+    return true;
+  } catch (err) {
+    if (err.code === "ENOENT") return false;
+    throw err;
+  }
+}
 
 // Small bounded response cache (keyed by ETag derived from disk mtime+size)
 // Prevents re-running JSON.stringify + gzip on 40MB+ series payloads across repeat reads.
@@ -77,7 +89,7 @@ async function sendOptimizedJson(req, res, payloadOrBuilder, { etag = null, cach
     }
   }
 
-  const payload = typeof payloadOrBuilder === "function" ? payloadOrBuilder() : payloadOrBuilder;
+  const payload = typeof payloadOrBuilder === "function" ? await payloadOrBuilder() : payloadOrBuilder;
   const rawBuf = Buffer.from(JSON.stringify(payload), "utf8");
 
   if (wantsGzip && rawBuf.length >= 16384) {
@@ -139,29 +151,33 @@ router.route("/:seriesId/episodes/:episodeId/proxy-preview")
 router.get("/", async (req, res) => {
   try {
     const projectsDir = path.join(uploadsDir, "projects");
-    if (!fs.existsSync(projectsDir)) return res.json({ success: true, series: [] });
-    const entries = fs.readdirSync(projectsDir, { withFileTypes: true })
+    let entries;
+    try {
+      entries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
+    } catch (err) {
+      if (err.code === "ENOENT") return res.json({ success: true, series: [] });
+      throw err;
+    }
+    entries = entries
       .filter((ent) => ent.isDirectory())
       .sort((a, b) => a.name.localeCompare(b.name));
 
     const summaryOnly = req.query.summary === "1" || req.query.summary === "true";
-    const stamps = entries.map((ent) => getSeriesCacheStamp(ent.name, { projectsDir }));
+    const stamps = await Promise.all(entries.map((ent) => getSeriesCacheStampAsync(ent.name, { projectsDir })));
     const compositeEtag = 'W/"' + createHash("sha1").update((summaryOnly ? "summary:" : "full:") + stamps.join("|")).digest("base64url") + '"';
 
     await sendOptimizedJson(
       req,
       res,
-      () => {
-        const seriesList = [];
-        for (const ent of entries) {
-          try {
-            const meta = getSeriesMetadata(ent.name);
-            if (meta && meta.id) {
-              seriesList.push(summaryOnly ? buildSeriesSummary(meta, { includeGlossary: false }) : meta);
-            }
-          } catch (_) {}
-        }
-        return { success: true, series: seriesList };
+      async () => {
+        const seriesList = await Promise.all(entries.map(async (ent) => {
+          const meta = summaryOnly
+            ? await readSeriesManifestAsync(ent.name, { projectsDir })
+            : await readSeriesMetadataAsync(ent.name, { projectsDir });
+          if (!meta || !meta.id) return null;
+          return summaryOnly ? buildSeriesSummary(meta, { includeGlossary: false }) : meta;
+        }));
+        return { success: true, series: seriesList.filter(Boolean) };
       },
       { etag: compositeEtag, cacheKey: `${summaryOnly ? "list_summary" : "list"}::${projectsDir}` }
     );
@@ -180,7 +196,7 @@ router.post("/", async (req, res) => {
     const rawId = typeof series.id === "string" ? series.id.trim() : "";
     const rawTitle = typeof series.title === "string" ? series.title.trim() : "";
     const existingDirForRawId = rawId
-      ? fs.existsSync(path.join(projectsDir, sanitizeProjectName(rawId)))
+      ? await pathExistsAsync(path.join(projectsDir, sanitizeProjectName(rawId)))
       : false;
 
     let targetId = rawId;
@@ -249,7 +265,7 @@ router.patch("/:seriesId/speaker-identity", async (req, res) => {
     let finalResolvedName = cleanNewName;
 
     await withSeriesMetadataLock(cleanSeries, () =>
-      updateSeriesMetadata(cleanSeries, (freshSeries) => {
+      updateSeriesMetadataAsync(cleanSeries, (freshSeries) => {
         if (!freshSeries) return false;
         const targetEp = episodeId
           ? (freshSeries.episodes || []).find((e) => String(e.id) === String(episodeId))
@@ -450,7 +466,7 @@ router.get("/:seriesId", async (req, res) => {
     const cleanId = sanitizeProjectName(seriesId);
     const summaryOnly = req.query.summary === "1" || req.query.summary === "true";
     const includeGlossary = req.query.includeGlossary === "1" || req.query.includeGlossary === "true";
-    const stamp = getSeriesCacheStamp(cleanId);
+    const stamp = await getSeriesCacheStampAsync(cleanId);
     const responseVariant = summaryOnly
       ? `summary:${includeGlossary ? "glossary:" : ""}`
       : "full:";
@@ -458,8 +474,10 @@ router.get("/:seriesId", async (req, res) => {
     await sendOptimizedJson(
       req,
       res,
-      () => {
-        const meta = getSeriesMetadata(seriesId);
+      async () => {
+        const meta = summaryOnly
+          ? await readSeriesManifestAsync(seriesId)
+          : await readSeriesMetadataAsync(seriesId);
         return {
           success: true,
           series: summaryOnly ? buildSeriesSummary(meta, { includeGlossary }) : meta,
@@ -477,7 +495,7 @@ router.get("/:seriesId", async (req, res) => {
 
 router.get("/:seriesId/episodes/:episodeId", async (req, res) => {
   try {
-    const episode = getSeriesMetadata(req.params.seriesId)?.episodes?.find((ep) => ep.id === req.params.episodeId);
+    const episode = await readEpisodeMetadataAsync(req.params.seriesId, req.params.episodeId);
     if (!episode) return res.status(404).json({ success: false, error: "Episode not found" });
     let etag = episodeEtags.get(episode);
     if (!etag) {
@@ -493,31 +511,36 @@ router.get("/:seriesId/episodes/:episodeId", async (req, res) => {
 });
 
 router.route("/:seriesId/episodes/:episodeId/waveform-peaks")
-  .get((req, res) => {
+  .get(async (req, res) => {
     try {
       const cleanSeries = sanitizeProjectName(req.params.seriesId);
       const cleanEp = sanitizeEpisodeId(req.params.episodeId);
       const epDir = path.join(uploadsDir, "projects", cleanSeries, "episodes", cleanEp);
-      if (!isSafeUploadPath(epDir, uploadsDir) || !fs.existsSync(epDir)) {
+      if (!isSafeUploadPath(epDir, uploadsDir)) {
         return res.json({ success: true, peaks: {} });
       }
       const peaksPath = path.join(epDir, "waveform-peaks.json");
-      if (!fs.existsSync(peaksPath)) {
-        return res.json({ success: true, peaks: {} });
+      let raw;
+      try { raw = JSON.parse(await fs.promises.readFile(peaksPath, "utf8")); } catch (err) {
+        if (err.code === "ENOENT") return res.json({ success: true, peaks: {} });
+        throw err;
       }
-      const raw = JSON.parse(fs.readFileSync(peaksPath, "utf8"));
       return res.json({ success: true, peaks: raw && typeof raw === "object" ? raw : {} });
     } catch (err) {
-      return res.json({ success: true, peaks: {} });
+      return res.status(500).json({ success: false, error: err.message });
     }
   })
-  .post((req, res) => {
+  .post(async (req, res) => {
     try {
       const cleanSeries = sanitizeProjectName(req.params.seriesId);
       const cleanEp = sanitizeEpisodeId(req.params.episodeId);
       const epDir = path.join(uploadsDir, "projects", cleanSeries, "episodes", cleanEp);
-      if (!isSafeUploadPath(epDir, uploadsDir) || !fs.existsSync(epDir)) {
+      if (!isSafeUploadPath(epDir, uploadsDir)) {
         return res.status(404).json({ success: false, error: "Episode directory missing" });
+      }
+      try { await fs.promises.access(epDir); } catch (err) {
+        if (err.code === "ENOENT") return res.status(404).json({ success: false, error: "Episode directory missing" });
+        throw err;
       }
       const incoming = req.body?.peaks;
       if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
@@ -525,13 +548,11 @@ router.route("/:seriesId/episodes/:episodeId/waveform-peaks")
       }
       const peaksPath = path.join(epDir, "waveform-peaks.json");
       let merged = {};
-      if (fs.existsSync(peaksPath)) {
-        try {
-          const existing = JSON.parse(fs.readFileSync(peaksPath, "utf8"));
-          if (existing && typeof existing === "object" && !Array.isArray(existing)) {
-            merged = existing;
-          }
-        } catch (_) {}
+      try {
+        const existing = JSON.parse(await fs.promises.readFile(peaksPath, "utf8"));
+        if (existing && typeof existing === "object" && !Array.isArray(existing)) merged = existing;
+      } catch (err) {
+        if (err.code !== "ENOENT" && !(err instanceof SyntaxError)) throw err;
       }
       let added = 0;
       for (const [k, vals] of Object.entries(incoming)) {
@@ -547,8 +568,19 @@ router.route("/:seriesId/episodes/:episodeId/waveform-peaks")
       }
       if (added > 0) {
         const tmpPath = `${peaksPath}.tmp_${process.pid}_${Date.now()}`;
-        fs.writeFileSync(tmpPath, JSON.stringify(merged), "utf8");
-        fs.renameSync(tmpPath, peaksPath);
+        await fs.promises.writeFile(tmpPath, JSON.stringify(merged), "utf8");
+        try {
+          await fs.promises.rename(tmpPath, peaksPath);
+        } catch (renameErr) {
+          try {
+            await fs.promises.copyFile(tmpPath, peaksPath);
+            await fs.promises.unlink(tmpPath);
+          } catch (copyErr) {
+            try { await fs.promises.unlink(tmpPath); } catch (_) {}
+            copyErr.cause = renameErr;
+            throw copyErr;
+          }
+        }
       }
       return res.json({ success: true, saved: added });
     } catch (err) {
@@ -610,7 +642,7 @@ router.patch("/:seriesId/episodes/:episodeId/timeline", async (req, res) => {
     // Reject timeline operations for series whose directory no longer exists
     const cleanId = sanitizeProjectName(seriesId);
     const seriesDir = path.join(uploadsDir, "projects", cleanId);
-    if (!fs.existsSync(seriesDir)) {
+    if (!await pathExistsAsync(seriesDir)) {
       return res.status(410).json({ success: false, error: `Series "${cleanId}" has been deleted`, gone: true });
     }
     const result = await persistEpisodeTimelineOperation({
@@ -634,7 +666,7 @@ router.post("/:seriesId/sync", async (req, res) => {
     // to prevent stale frontend state from resurrecting deleted folders.
     const cleanId = sanitizeProjectName(seriesId);
     const seriesDir = path.join(uploadsDir, "projects", cleanId);
-    if (!fs.existsSync(seriesDir)) {
+    if (!await pathExistsAsync(seriesDir)) {
       return res.status(410).json({ success: false, error: `Series "${cleanId}" has been deleted`, gone: true });
     }
     const saved = await syncSeriesMetadataSafely(seriesId, series);

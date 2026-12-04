@@ -10,6 +10,7 @@ const { spawn } = require('child_process');
 const { resolvePythonBinary } = require('./audioSeparationService');
 const { registerProcess, unregisterProcess, terminateChildProcess } = require('../utils/processRegistry');
 const { createAbortError } = require('../utils/asyncSemaphore');
+const { applyBelowNormalPriority, buildWorkerEnv } = require('../utils/workerProcessUtils');
 
 /**
  * Transcribes an audio file locally using SenseVoice-Small worker.
@@ -62,7 +63,9 @@ function transcribeSenseVoice({
     const child = spawn(pythonBin, args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildWorkerEnv(),
     });
+    applyBelowNormalPriority(child);
 
     const unregister = registerProcess(child, {
       type: 'sensevoice_worker',

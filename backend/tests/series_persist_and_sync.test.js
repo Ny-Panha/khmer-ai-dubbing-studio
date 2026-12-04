@@ -6,6 +6,7 @@ const path = require('path');
 
 const {
   getSeriesMetadata,
+  readSeriesMetadataAsync,
   saveSeriesMetadata,
   deleteSeries,
   withSeriesMetadataLock,
@@ -45,7 +46,7 @@ function seedSeriesWithEpisodes(projectsDir, seriesId, episodeIds) {
   return saveSeriesMetadata({ id: seriesId, title: 'Test Series', episodes }, { projectsDir });
 }
 
-test('persistEpisodeScriptData writes exact segments to series.json and verifies disk count', async () => {
+test('persistEpisodeScriptData writes exact segments to one episode file and keeps the manifest lightweight', async () => {
   const projectsDir = makeTempProjectsDir();
   const seriesId = 'series_persist_ok';
   try {
@@ -71,10 +72,13 @@ test('persistEpisodeScriptData writes exact segments to series.json and verifies
     const disk = JSON.parse(fs.readFileSync(path.join(projectsDir, seriesId, 'series.json'), 'utf8'));
     const diskEp1 = disk.episodes.find((e) => e.id === 'ep_1');
     const diskEp2 = disk.episodes.find((e) => e.id === 'ep_2');
+    const episodeData = JSON.parse(fs.readFileSync(path.join(projectsDir, seriesId, 'episodes', 'ep_2', 'episode-data.json'), 'utf8'));
     assert.equal(diskEp1.scriptData, null);
-    assert.equal(diskEp2.scriptData.segments.length, 12);
     assert.equal(diskEp2.scriptData.totalSegments, 12);
-    assert.equal(diskEp2.scriptData.hasScript, true);
+    assert.equal(Object.hasOwn(diskEp2.scriptData, 'segments'), false);
+    assert.equal(episodeData.scriptData.segments.length, 12);
+    assert.equal(diskEp2.scriptData.totalSegments, 12);
+    assert.equal(episodeData.scriptData.hasScript, true);
     assert.equal(diskEp2.status, 'translated');
     assert.equal(disk.genre, 'modern');
   } finally {
@@ -142,11 +146,10 @@ test('persistEpisodeScriptData fails loudly with [Persist] ERROR and both IDs on
           scriptData: { segments: makeSegments(10) },
           jobId: 'job_corrupt_disk',
           projectsDir,
-          _afterWriteHook: async ({ metaPath }) => {
-            const corrupted = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-            const ep = corrupted.episodes.find((e) => e.id === 'ep_2');
-            ep.scriptData.segments = ep.scriptData.segments.slice(0, 3);
-            fs.writeFileSync(metaPath, JSON.stringify(corrupted), 'utf8');
+          _afterWriteHook: async ({ episodePath }) => {
+            const corrupted = JSON.parse(fs.readFileSync(episodePath, 'utf8'));
+            corrupted.scriptData.segments = corrupted.scriptData.segments.slice(0, 3);
+            fs.writeFileSync(episodePath, JSON.stringify(corrupted), 'utf8');
           },
         }),
       /verification mismatch/i
@@ -207,12 +210,13 @@ test('concurrent batch persists + concurrent stale /sync offloads never lost-upd
     await Promise.all([...persistPromises, ...syncPromises]);
 
     const finalDisk = JSON.parse(fs.readFileSync(path.join(projectsDir, seriesId, 'series.json'), 'utf8'));
+    const finalFull = await readSeriesMetadataAsync(seriesId, { projectsDir });
     const counts = Object.fromEntries(
-      finalDisk.episodes.map((e) => [e.id, e.scriptData?.segments?.length || 0])
+      finalDisk.episodes.map((e) => [e.id, e.scriptData?.totalSegments || 0])
     );
     assert.deepEqual(counts, { ep_1: 120, ep_2: 250, ep_3: 336, ep_4: 95 });
     assert.equal(finalDisk.episodes.find((e) => e.id === 'ep_1').audioGenerated, true);
-    assert.equal(finalDisk.episodes.find((e) => e.id === 'ep_2').bgmAudioUrl, '/uploads/ep_2_bgm.wav');
+    assert.equal(finalFull.episodes.find((e) => e.id === 'ep_2').bgmAudioUrl, '/uploads/ep_2_bgm.wav');
     assert.equal(finalDisk.title, 'Updated Title Via UI');
   } finally {
     fs.rmSync(projectsDir, { recursive: true, force: true });
@@ -1178,7 +1182,7 @@ test('frontend GeminiRouteModal active translate queue & banner helpers scope st
   assert.equal(isTranslateQueueEnqueueBanner(''), false);
 });
 
-test('deleteSeries removes series directory from disk, cleans active locks, and evicts in-memory cache', () => {
+test('deleteSeries removes series directory from disk, cleans active locks, and evicts in-memory cache', async () => {
   const projectsDir = makeTempProjectsDir();
   const seriesId = 'series_to_delete_test';
   try {
@@ -1192,13 +1196,13 @@ test('deleteSeries removes series directory from disk, cleans active locks, and 
     fs.mkdirSync(proxyWorkDir, { recursive: true });
     fs.writeFileSync(path.join(proxyWorkDir, 'dummy.mkv'), 'dummy data');
 
-    const result = deleteSeries(seriesId, { projectsDir });
+    const result = await deleteSeries(seriesId, { projectsDir });
     assert.equal(result.success, true, 'deleteSeries must succeed');
     assert.equal(result.seriesId, seriesId);
     assert.equal(fs.existsSync(seriesDir), false, 'Series directory must be removed from disk');
 
     // Idempotent delete on non-existent directory must also succeed
-    const repeatResult = deleteSeries(seriesId, { projectsDir });
+    const repeatResult = await deleteSeries(seriesId, { projectsDir });
     assert.equal(repeatResult.success, true, 'Subsequent deleteSeries calls must be idempotent');
   } finally {
     fs.rmSync(projectsDir, { recursive: true, force: true });

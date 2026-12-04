@@ -44,8 +44,7 @@ function seedSeries(projectsDir, seriesId, segments, videoClips) {
 }
 
 function readDiskEpisode(projectsDir, seriesId) {
-  const file = path.join(projectsDir, seriesId, 'series.json');
-  return JSON.parse(fs.readFileSync(file, 'utf8')).episodes[0];
+  return getSeriesMetadata(seriesId, { forceDisk: true, projectsDir }).episodes[0];
 }
 
 afterEach(() => {

@@ -13,6 +13,7 @@ const { spawn, execFile } = require('child_process');
 const { resolvePythonBinary } = require('../audioSeparationService');
 const { registerProcess, unregisterProcess, terminateChildProcess } = require('../../utils/processRegistry');
 const { createAbortError } = require('../../utils/asyncSemaphore');
+const { applyBelowNormalPriority, buildWorkerEnv } = require('../../utils/workerProcessUtils');
 
 let cachedAvailability = null;
 let lastAvailabilityCheckTime = 0;
@@ -42,7 +43,11 @@ function checkLocalChineseOcrStatus(force = false) {
         return resolve(cachedAvailability);
       }
 
-      execFile(pythonBin, [workerPath, '--check'], { timeout: 8000, windowsHide: true }, (err, stdout) => {
+      const child = execFile(pythonBin, [workerPath, '--check'], {
+        timeout: 8000,
+        windowsHide: true,
+        env: buildWorkerEnv(),
+      }, (err, stdout) => {
         if (err) {
           cachedAvailability = { available: false, engine: 'none', error: err.message };
           lastAvailabilityCheckTime = now;
@@ -62,6 +67,7 @@ function checkLocalChineseOcrStatus(force = false) {
         lastAvailabilityCheckTime = now;
         resolve(cachedAvailability);
       });
+      applyBelowNormalPriority(child);
     } catch (e) {
       cachedAvailability = { available: false, engine: 'none', error: e.message };
       lastAvailabilityCheckTime = now;
@@ -127,7 +133,9 @@ class PersistentChineseOcrWorker {
         this.child = spawn(this.pythonBin, args, {
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
+          env: buildWorkerEnv(),
         });
+        applyBelowNormalPriority(this.child);
       } catch (err) {
         return reject(new Error(`Failed to spawn persistent OCR worker: ${err.message}`));
       }
@@ -367,7 +375,9 @@ async function executeLegacyBatch({
     const child = spawn(pythonBin, batchArgs, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildWorkerEnv(),
     });
+    applyBelowNormalPriority(child);
 
     const unregister = registerProcess(child, {
       type: 'local_chinese_ocr_worker',

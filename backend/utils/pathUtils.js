@@ -238,6 +238,56 @@ function resolveMediaFile(filePathOrRel) {
   return directInUploads;
 }
 
+async function resolveMediaFileAsync(filePathOrRel) {
+  if (!filePathOrRel) return null;
+  const cleanInput = String(filePathOrRel).split("?")[0].split("#")[0];
+  const exists = async (target) => {
+    try { await fs.promises.access(target); return true; } catch (err) {
+      if (err.code === "ENOENT") return false;
+      throw err;
+    }
+  };
+  if (path.isAbsolute(cleanInput) && await exists(cleanInput)) return cleanInput;
+  const normRel = cleanInput.replace(/^[/\\]?uploads[/\\]?/i, "");
+  const directInUploads = path.join(uploadsDir, normRel);
+  if (await exists(directInUploads)) return directInUploads;
+  const rawInUploads = path.join(uploadsDir, cleanInput);
+  if (await exists(rawInUploads)) return rawInUploads;
+  const cleanBase = path.basename(cleanInput);
+  const inRoot = path.join(uploadsDir, cleanBase);
+  if (await exists(inRoot)) return inRoot;
+
+  const projectsDir = path.join(uploadsDir, "projects");
+  let items;
+  try { items = await fs.promises.readdir(projectsDir, { withFileTypes: true }); } catch (err) {
+    if (err.code === "ENOENT") return directInUploads;
+    throw err;
+  }
+  for (const item of items) {
+    if (!item.isDirectory()) continue;
+    const seriesPath = path.join(projectsDir, item.name);
+    for (const folder of ["video", "audio", "subtitles", ""]) {
+      const target = path.join(seriesPath, folder, cleanBase);
+      if (await exists(target)) return target;
+    }
+    const epSubdir = path.join(seriesPath, "episodes");
+    let epItems;
+    try { epItems = await fs.promises.readdir(epSubdir, { withFileTypes: true }); } catch (err) {
+      if (err.code === "ENOENT") continue;
+      throw err;
+    }
+    for (const epItem of epItems) {
+      if (!epItem.isDirectory()) continue;
+      const epPath = path.join(epSubdir, epItem.name);
+      for (const folder of ["video", "audio", "subtitles", ""]) {
+        const target = path.join(epPath, folder, cleanBase);
+        if (await exists(target)) return target;
+      }
+    }
+  }
+  return directInUploads;
+}
+
 /**
  * Safely decodes multipart form filenames that may have been read as Latin-1 by Multer.
  */
@@ -261,6 +311,7 @@ module.exports = {
   sanitizeEpisodeId,
   ensureProjectDirs,
   resolveMediaFile,
+  resolveMediaFileAsync,
   decodeMultipartFilename,
 };
 

@@ -1,4 +1,5 @@
 const fs = require('fs');
+const fsp = fs.promises;
 const path = require('path');
 const {
   getNextAvailableEpisodeNumber,
@@ -25,6 +26,14 @@ const {
   writeGlobalVideoEditSettings,
 } = require('./globalLogoSettingsService');
 const PROJECTS_DIR = path.join(UPLOADS_DIR, 'projects');
+const EPISODE_MANIFEST_KEYS = new Set([
+  'id', 'episodeNumber', 'title', 'displayTitle', 'status', 'duration', 'generationMode',
+  'hasVideo', 'video', 'audioGenerated', 'hasAudio', 'audioOutdated', 'autoFitted',
+  'autoFitVersion', 'isDemucsDone', 'hasDemucs', 'separationPreset', 'separationPresetsReady',
+  'renderedVideo', 'renderInvalidatedAt', 'videoEditSettings', 'lastModified', 'isSummary',
+  'summaryStats', 'scriptData', 'hasVideoClips', 'videoClipsCount', 'speakerRegistryCount',
+]);
+const EPISODE_SIDECAR_OVERRIDE_KEYS = new Set(['scriptData', 'video', 'renderedVideo', 'videoEditSettings']);
 
 // In-memory concurrency locks per series to serialize all read-modify-write operations on series.json
 const seriesCreationLocks = new Map();
@@ -61,41 +70,291 @@ function resolveLatestCompletedJobForEpisode(epJobsDir) {
   return candidates[0];
 }
 
-/**
- * Atomic JSON file write (temp file in same dir + rename with Windows copy fallback)
- * to prevent half-written or corrupted series.json under concurrent job updates.
- */
-function atomicWriteSeriesJson(filePath, data) {
+async function atomicWriteJsonAsync(filePath, data) {
   const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-
+  await fsp.mkdir(dir, { recursive: true });
   const tempPath = path.join(
     dir,
     `.tmp_${path.basename(filePath)}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
   );
-
-  const jsonStr = JSON.stringify(data);
-  fs.writeFileSync(tempPath, jsonStr, 'utf8');
-
+  await fsp.writeFile(tempPath, JSON.stringify(data), 'utf8');
   try {
-    if (fs.existsSync(filePath)) {
-      try { fs.unlinkSync(filePath); } catch (_) { }
+    await fsp.rename(tempPath, filePath);
+  } catch (renameErr) {
+    try {
+      await fsp.copyFile(tempPath, filePath);
+      await fsp.unlink(tempPath);
+    } catch (copyErr) {
+      try { await fsp.unlink(tempPath); } catch (_) {}
+      copyErr.cause = renameErr;
+      throw copyErr;
     }
+  }
+}
+
+function getEpisodeDataPath(seriesDir, episodeId) {
+  return path.join(seriesDir, 'episodes', sanitizeEpisodeId(episodeId), 'episode-data.json');
+}
+
+function extractEpisodeData(ep) {
+  const data = {};
+  for (const [key, value] of Object.entries(ep || {})) {
+    if (
+      !EPISODE_MANIFEST_KEYS.has(key) ||
+      (EPISODE_SIDECAR_OVERRIDE_KEYS.has(key) && ep.isSummary !== true)
+    ) {
+      data[key] = value;
+    }
+  }
+  return data;
+}
+
+async function ensurePhase3Backup(metaPath) {
+  const dir = path.dirname(metaPath);
+  let entries;
+  try {
+    entries = await fsp.readdir(dir);
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (!entries.includes(path.basename(metaPath))) return null;
+  const prefix = `${path.basename(metaPath)}.pre-phase3-backup-`;
+  const existing = entries.find((name) => name.startsWith(prefix));
+  if (existing) return path.join(dir, existing);
+  const backupPath = `${metaPath}.pre-phase3-backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+  await fsp.copyFile(metaPath, backupPath, fs.constants.COPYFILE_EXCL);
+  return backupPath;
+}
+
+function ensurePhase3BackupSync(metaPath) {
+  const dir = path.dirname(metaPath);
+  if (!fs.existsSync(metaPath)) return null;
+  const prefix = `${path.basename(metaPath)}.pre-phase3-backup-`;
+  const existing = fs.readdirSync(dir).find((name) => name.startsWith(prefix));
+  if (existing) return path.join(dir, existing);
+  const backupPath = `${metaPath}.pre-phase3-backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+  fs.copyFileSync(metaPath, backupPath, fs.constants.COPYFILE_EXCL);
+  return backupPath;
+}
+
+function atomicWriteJsonSync(filePath, data) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tempPath = path.join(
+    dir,
+    `.tmp_${path.basename(filePath)}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`
+  );
+  fs.writeFileSync(tempPath, JSON.stringify(data), 'utf8');
+  try {
     fs.renameSync(tempPath, filePath);
   } catch (renameErr) {
     try {
       fs.copyFileSync(tempPath, filePath);
       fs.unlinkSync(tempPath);
     } catch (copyErr) {
-      if (fs.existsSync(tempPath)) {
-        try { fs.unlinkSync(tempPath); } catch (_) { }
-      }
+      try { fs.unlinkSync(tempPath); } catch (_) {}
+      copyErr.cause = renameErr;
       throw copyErr;
     }
   }
-  return jsonStr;
+}
+
+function buildEpisodeManifest(ep) {
+  const summary = buildEpisodeSummary(ep);
+  const manifest = {};
+  for (const key of EPISODE_MANIFEST_KEYS) {
+    if (key === 'scriptData') {
+      if (summary?.scriptData !== undefined) manifest.scriptData = summary.scriptData;
+      continue;
+    }
+    if (summary?.[key] !== undefined) manifest[key] = summary[key];
+    else if (ep?.[key] !== undefined) manifest[key] = ep[key];
+  }
+  manifest.id = ep.id;
+  manifest.isSummary = true;
+  if (summary?.summaryStats) manifest.summaryStats = summary.summaryStats;
+  if (Array.isArray(ep?.videoClips)) manifest.hasVideoClips = ep.videoClips.length > 0;
+  if (ep?.speakerRegistry && typeof ep.speakerRegistry === 'object') {
+    manifest.speakerRegistryCount = Object.keys(ep.speakerRegistry).length;
+  }
+  return manifest;
+}
+
+async function readSeriesManifestAsync(seriesId, options = {}) {
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const projectsDir = options.projectsDir || PROJECTS_DIR;
+  const metaPath = path.join(projectsDir, cleanSeries, 'series.json');
+  try {
+    const raw = await fsp.readFile(metaPath, 'utf8');
+    const manifest = sanitizeSeriesEpisodes(JSON.parse(raw));
+    if (!Array.isArray(manifest.episodes)) manifest.episodes = [];
+    return manifest;
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+async function readEpisodeFromManifestAsync(seriesId, episode, options = {}) {
+  if (!episode) return null;
+  const seriesDir = path.join(options.projectsDir || PROJECTS_DIR, sanitizeProjectName(seriesId));
+  const dataPath = getEpisodeDataPath(seriesDir, episode.id);
+  try {
+    const data = JSON.parse(await fsp.readFile(dataPath, 'utf8'));
+    return { ...episode, ...data, id: episode.id, isSummary: false };
+  } catch (err) {
+    if (err.code === 'ENOENT') return episode;
+    throw err;
+  }
+}
+
+async function readSeriesMetadataAsync(seriesId, options = {}) {
+  const manifest = await readSeriesManifestAsync(seriesId, options);
+  if (!manifest || options.manifestOnly) return manifest;
+  const seriesDataPath = path.join(options.projectsDir || PROJECTS_DIR, sanitizeProjectName(seriesId), 'series-data.json');
+  let seriesData = {};
+  try {
+    seriesData = JSON.parse(await fsp.readFile(seriesDataPath, 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  const episodes = await Promise.all(
+    (manifest.episodes || []).map((ep) => readEpisodeFromManifestAsync(seriesId, ep, options))
+  );
+  return { ...manifest, ...seriesData, episodes };
+}
+
+async function readEpisodeMetadataAsync(seriesId, episodeId, options = {}) {
+  const manifest = await readSeriesManifestAsync(seriesId, options);
+  if (!manifest) return null;
+  const episode = (manifest.episodes || []).find(
+    (ep) => sanitizeEpisodeId(ep.id) === sanitizeEpisodeId(episodeId)
+  );
+  return readEpisodeFromManifestAsync(seriesId, episode, options);
+}
+
+async function ensureSplitStorageAsync(seriesId, series, options = {}) {
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const projectsDir = options.projectsDir || PROJECTS_DIR;
+  const seriesDir = path.join(projectsDir, cleanSeries);
+  const metaPath = path.join(seriesDir, 'series.json');
+  const hasLegacyEpisodeData = (series.episodes || []).some((ep) =>
+    ep && Object.keys(extractEpisodeData(ep)).length > 0
+  );
+  const hasLegacySeriesData = series.seriesSpeakerMap !== undefined;
+  if (!hasLegacyEpisodeData && !hasLegacySeriesData) return series;
+
+  await ensurePhase3Backup(metaPath);
+  const manifest = { ...series, episodes: [] };
+  for (const ep of series.episodes || []) {
+    if (!ep || !ep.id) {
+      manifest.episodes.push(ep);
+      continue;
+    }
+    const episodeData = extractEpisodeData(ep);
+    if (Object.keys(episodeData).length === 0) {
+      manifest.episodes.push(ep);
+      continue;
+    }
+    const episodePath = getEpisodeDataPath(seriesDir, ep.id);
+    try {
+      const current = JSON.parse(await fsp.readFile(episodePath, 'utf8'));
+      Object.assign(current, episodeData);
+      await atomicWriteJsonAsync(episodePath, current);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      await atomicWriteJsonAsync(episodePath, episodeData);
+    }
+    manifest.episodes.push(buildEpisodeManifest(ep));
+  }
+  if (hasLegacySeriesData) {
+    await atomicWriteJsonAsync(path.join(seriesDir, 'series-data.json'), {
+      seriesSpeakerMap: series.seriesSpeakerMap,
+    });
+    manifest.seriesSpeakerMapCount = Object.keys(series.seriesSpeakerMap || {}).length;
+    delete manifest.seriesSpeakerMap;
+  }
+  await atomicWriteJsonAsync(metaPath, manifest);
+  return manifest;
+}
+
+async function saveEpisodeDataAndManifestAsync(series, episode, options = {}) {
+  const cleanSeries = sanitizeProjectName(series.id);
+  const projectsDir = options.projectsDir || PROJECTS_DIR;
+  const seriesDir = path.join(projectsDir, cleanSeries);
+  const metaPath = path.join(seriesDir, 'series.json');
+  await fsp.mkdir(seriesDir, { recursive: true });
+  const migratedSeries = await ensureSplitStorageAsync(cleanSeries, series, { projectsDir });
+  const episodeData = extractEpisodeData(episode);
+  const episodePath = getEpisodeDataPath(seriesDir, episode.id);
+  await atomicWriteJsonAsync(episodePath, episodeData);
+  const manifest = {
+    ...migratedSeries,
+    episodes: (migratedSeries.episodes || []).map((ep) =>
+      String(ep.id) === String(episode.id) ? buildEpisodeManifest(episode) : ep
+    ),
+  };
+  await atomicWriteJsonAsync(metaPath, manifest);
+  return { manifest, episodePath, metaPath };
+}
+
+async function saveSeriesMetadataAsync(series, options = {}) {
+  if (!series || !series.id) return false;
+  const cleanSeries = sanitizeProjectName(series.id);
+  const projectsDir = options.projectsDir || PROJECTS_DIR;
+  const seriesDir = path.join(projectsDir, cleanSeries);
+  const metaPath = path.join(seriesDir, 'series.json');
+  await fsp.mkdir(seriesDir, { recursive: true });
+  await ensurePhase3Backup(metaPath);
+  const fullSeries = compactRedundantEpisodeScriptCopies(
+    options.skipSanitize ? series : sanitizeSeriesEpisodes(series)
+  );
+  const seriesData = {};
+  if (Object.prototype.hasOwnProperty.call(fullSeries, 'seriesSpeakerMap')) {
+    seriesData.seriesSpeakerMap = fullSeries.seriesSpeakerMap;
+  }
+  const manifest = { ...fullSeries };
+  if (fullSeries.seriesSpeakerMap !== undefined) {
+    manifest.seriesSpeakerMapCount = Object.keys(fullSeries.seriesSpeakerMap || {}).length;
+  }
+  delete manifest.seriesSpeakerMap;
+  const manifestEpisodes = [];
+  for (const ep of manifest.episodes || []) {
+    if (!ep || !ep.id) {
+      manifestEpisodes.push(ep);
+      continue;
+    }
+    const episodeData = extractEpisodeData(ep);
+    if (Object.keys(episodeData).length === 0) {
+      manifestEpisodes.push(ep);
+      continue;
+    }
+    if (Object.keys(episodeData).length > 0) {
+      await atomicWriteJsonAsync(getEpisodeDataPath(seriesDir, ep.id), episodeData);
+      manifestEpisodes.push(buildEpisodeManifest(ep));
+    } else {
+      manifestEpisodes.push(ep);
+    }
+  }
+  if (Object.keys(seriesData).length > 0) {
+    await atomicWriteJsonAsync(path.join(seriesDir, 'series-data.json'), seriesData);
+  }
+  const nextManifest = { ...manifest, episodes: manifestEpisodes };
+  await atomicWriteJsonAsync(metaPath, nextManifest);
+  return nextManifest;
+}
+
+async function getSeriesCacheStampAsync(seriesId, options = {}) {
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const projectsDir = options.projectsDir || PROJECTS_DIR;
+  try {
+    const stat = await fsp.stat(path.join(projectsDir, cleanSeries, 'series.json'));
+    return `${cleanSeries}:${Math.floor(stat.mtimeMs)}:${stat.size}`;
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    return `${cleanSeries}:0:0`;
+  }
 }
 
 function sanitizeProjectName(name) {
@@ -142,6 +401,30 @@ function ensureEpisodeDirectories(seriesId, episodeId) {
     videoDir,
     audioDir,
     subDir,
+    cleanSeries,
+    cleanEpisode: cleanEp,
+  };
+}
+
+async function ensureEpisodeDirectoriesAsync(seriesId, episodeId, projectsDir = PROJECTS_DIR) {
+  const dirs = ensureEpisodeDirectoryPaths(seriesId, episodeId, projectsDir);
+  await Promise.all([dirs.videoDir, dirs.audioDir, dirs.subDir].map((dir) =>
+    fsp.mkdir(dir, { recursive: true })
+  ));
+  return dirs;
+}
+
+function ensureEpisodeDirectoryPaths(seriesId, episodeId, projectsDir = PROJECTS_DIR) {
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const cleanEp = sanitizeEpisodeId(episodeId);
+  const seriesDir = path.join(projectsDir, cleanSeries);
+  const episodeDir = path.join(seriesDir, 'episodes', cleanEp);
+  return {
+    seriesDir,
+    episodeDir,
+    videoDir: path.join(episodeDir, 'video'),
+    audioDir: path.join(episodeDir, 'audio'),
+    subDir: path.join(episodeDir, 'subtitles'),
     cleanSeries,
     cleanEpisode: cleanEp,
   };
@@ -211,7 +494,7 @@ function applySafeDiskHydration(ep, cleanSeries, seriesDir, resolvedProjectsDir 
       if (ep.status === 'completed') {
         ep.status = (ep.audioGenerated && !ep.audioOutdated)
           ? 'voicing'
-          : ((ep.scriptData?.segments?.length > 0) ? 'translated' : (ep.video ? 'uploaded' : 'idle'));
+          : (((ep.scriptData?.segments?.length || ep.scriptData?.totalSegments) > 0) ? 'translated' : (ep.video ? 'uploaded' : 'idle'));
       }
       mutated = true;
     }
@@ -508,6 +791,21 @@ function getSeriesMetadata(seriesId, options = {}) {
       if (!Array.isArray(sanitized.episodes)) {
         sanitized.episodes = [];
       }
+      try {
+        const seriesData = JSON.parse(fs.readFileSync(path.join(seriesDir, 'series-data.json'), 'utf8'));
+        Object.assign(sanitized, seriesData);
+      } catch (err) {
+        if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
+      }
+      for (const ep of sanitized.episodes) {
+        if (!ep?.id) continue;
+        try {
+          const episodeData = JSON.parse(fs.readFileSync(getEpisodeDataPath(seriesDir, ep.id), 'utf8'));
+          Object.assign(ep, episodeData, { isSummary: false });
+        } catch (err) {
+          if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
+        }
+      }
 
       // Safe episode discovery & disk hydration (skipped when caller only mutates single-segment metadata)
       if (!options.skipHydration) {
@@ -548,7 +846,11 @@ function getSeriesMetadata(seriesId, options = {}) {
         for (let i = 0; i < sanitized.episodes.length; i++) {
           const ep = sanitized.episodes[i];
           const rawEp = data.episodes?.[i];
-          if (rawEp?.scriptData?.segments?.length !== ep.scriptData?.segments?.length) {
+          const rawSegmentCount = Array.isArray(rawEp?.scriptData?.segments)
+            ? rawEp.scriptData.segments.length
+            : Number(rawEp?.scriptData?.totalSegments || 0);
+          const hydratedSegmentCount = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments.length : 0;
+          if (rawSegmentCount !== hydratedSegmentCount) {
             needsSave = true;
           }
           if (applySafeDiskHydration(ep, cleanSeries, seriesDir, projectsDir)) {
@@ -572,7 +874,7 @@ function getSeriesMetadata(seriesId, options = {}) {
             }
             payloadToWrite = latestDisk;
           }
-          atomicWriteSeriesJson(metaPath, payloadToWrite);
+          saveSeriesMetadata(payloadToWrite, { ...options, projectsDir, skipSanitize: true });
           const updatedStat = fs.statSync(metaPath);
           seriesMetadataCache.set(cacheKey, {
             data: payloadToWrite,
@@ -717,7 +1019,33 @@ function saveSeriesMetadata(series, options = {}) {
     options.skipSanitize ? series : sanitizeSeriesEpisodes(series)
   );
   const metaPath = path.join(seriesDir, 'series.json');
-  atomicWriteSeriesJson(metaPath, sanitized);
+  ensurePhase3BackupSync(metaPath);
+  const manifest = { ...sanitized, episodes: [] };
+  if (sanitized.seriesSpeakerMap !== undefined) {
+    atomicWriteJsonSync(path.join(seriesDir, 'series-data.json'), {
+      seriesSpeakerMap: sanitized.seriesSpeakerMap,
+    });
+    manifest.seriesSpeakerMapCount = Object.keys(sanitized.seriesSpeakerMap || {}).length;
+    delete manifest.seriesSpeakerMap;
+  }
+  for (const ep of sanitized.episodes || []) {
+    if (!ep?.id) {
+      manifest.episodes.push(ep);
+      continue;
+    }
+    const episodeData = extractEpisodeData(ep);
+    if (Object.keys(episodeData).length === 0) {
+      manifest.episodes.push(ep);
+      continue;
+    }
+    if (Object.keys(episodeData).length > 0) {
+      atomicWriteJsonSync(getEpisodeDataPath(seriesDir, ep.id), episodeData);
+      manifest.episodes.push(buildEpisodeManifest(ep));
+    } else {
+      manifest.episodes.push(ep);
+    }
+  }
+  atomicWriteJsonSync(metaPath, manifest);
   try {
     const stat = fs.statSync(metaPath);
     seriesMetadataCache.set(cacheKey, {
@@ -774,6 +1102,24 @@ function updateSeriesMetadata(seriesId, mutatorFn, options = {}) {
   return saveSeriesMetadata(nextSeries, options);
 }
 
+async function updateSeriesMetadataAsync(seriesId, mutatorFn, options = {}) {
+  if (!seriesId || typeof mutatorFn !== 'function') return false;
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const cacheKey = buildSeriesCacheKey(cleanSeries, options.projectsDir || PROJECTS_DIR);
+  const freshSeries = await readSeriesMetadataAsync(cleanSeries, options);
+  if (!freshSeries) return false;
+  let outcome;
+  try {
+    outcome = await mutatorFn(freshSeries);
+  } catch (err) {
+    seriesMetadataCache.delete(cacheKey);
+    throw err;
+  }
+  if (outcome === false) return freshSeries;
+  const nextSeries = outcome && typeof outcome === 'object' && outcome.id ? outcome : freshSeries;
+  return saveSeriesMetadataAsync(nextSeries, options);
+}
+
 /**
  * Queued async mutex per series for all async read-modify-write operations on series.json.
  */
@@ -795,9 +1141,9 @@ async function withSeriesMetadataLock(seriesId, taskFn, options = {}) {
 }
 
 /**
- * Persist completed pipeline scriptData to series.json under the per-series mutex,
+ * Persist completed pipeline scriptData to its episode sidecar under the per-series mutex,
  * verify the exact episodeId written matches expected job IDs, and immediately re-read
- * series.json from disk to confirm segments length on disk matches finalResult count.
+ * that episode file to confirm the persisted segments match finalResult count.
  * Never swallows errors; logs loud [Persist] ERROR with both IDs on any mismatch.
  */
 async function persistEpisodeScriptData({
@@ -849,9 +1195,13 @@ async function persistEpisodeScriptData({
   return await withSeriesMetadataLock(cleanSeries, async () => {
     const seriesDir = path.join(projectsDir, cleanSeries);
     const metaPath = path.join(seriesDir, 'series.json');
-    const diskExists = fs.existsSync(metaPath);
+    let diskExists = true;
+    try { await fsp.access(metaPath); } catch (err) {
+      if (err.code === 'ENOENT') diskExists = false;
+      else throw err;
+    }
 
-    const freshSeries = getSeriesMetadata(cleanSeries, { forceDisk: true, projectsDir });
+    const freshSeries = await readSeriesManifestAsync(cleanSeries, { projectsDir });
     if (!freshSeries || !Array.isArray(freshSeries.episodes)) {
       const errMsg = `[Persist] ERROR: Unable to load series metadata! seriesId=${cleanSeries}, episodeId=${cleanEpisode}, jobId=${jobId || 'n/a'}`;
       console.error(errMsg);
@@ -860,11 +1210,11 @@ async function persistEpisodeScriptData({
       throw err;
     }
 
-    const targetEp = freshSeries.episodes.find(
+    const targetManifestEp = freshSeries.episodes.find(
       (e) => sanitizeEpisodeId(e.id) === cleanEpisode || String(e.id) === String(episodeId)
     );
 
-    if (!targetEp) {
+    if (!targetManifestEp) {
       const availableIds = freshSeries.episodes.map((e) => e.id).join(', ');
       const errMsg = `[Persist] ERROR: Target episode not found in series.json (diskExists=${diskExists})! seriesId=${cleanSeries}, episodeId=${cleanEpisode}, expectedEpisodeId=${expectedEpisodeId || episodeId}, jobId=${jobId || 'n/a'}, availableEpisodes=[${availableIds}]`;
       console.error(errMsg);
@@ -872,6 +1222,7 @@ async function persistEpisodeScriptData({
       err.nonRetryable = true;
       throw err;
     }
+    const targetEp = await readEpisodeFromManifestAsync(cleanSeries, targetManifestEp, { projectsDir });
 
     const { script: _droppedDupScript, ...restScriptData } =
       (scriptData && typeof scriptData === 'object') ? scriptData : {};
@@ -1014,35 +1365,33 @@ async function persistEpisodeScriptData({
       console.warn('[Persist] Non-fatal seriesSpeakerMap merge warning:', memErr.message);
     }
 
-    const saved = saveSeriesMetadata(freshSeries, { projectsDir });
-    if (!saved) {
+    if (!freshSeries) {
       const errMsg = `[Persist] ERROR: saveSeriesMetadata returned false! seriesId=${cleanSeries}, episodeId=${cleanEpisode}, jobId=${jobId || 'n/a'}`;
       console.error(errMsg);
       throw new Error(errMsg);
     }
 
+    const { episodePath, manifest } = await saveEpisodeDataAndManifestAsync(freshSeries, targetEp, { projectsDir });
     if (typeof _afterWriteHook === 'function') {
-      await _afterWriteHook({ metaPath, seriesId: cleanSeries, episodeId: cleanEpisode });
+      await _afterWriteHook({ metaPath, episodePath, seriesId: cleanSeries, episodeId: cleanEpisode });
     }
-
-    if (!fs.existsSync(metaPath)) {
+    try {
+      await fsp.access(episodePath);
+    } catch (verifyErr) {
       const errMsg = `[Persist] ERROR: series.json missing on disk immediately after write! seriesId=${cleanSeries}, episodeId=${cleanEpisode}, jobId=${jobId || 'n/a'}`;
       console.error(errMsg);
-      throw new Error(errMsg);
+      throw new Error(`${errMsg} (${verifyErr.message})`);
     }
 
-    let diskJson;
+    let diskEp;
     try {
-      diskJson = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      diskEp = JSON.parse(await fsp.readFile(episodePath, 'utf8'));
     } catch (parseErr) {
-      const errMsg = `[Persist] ERROR: Failed re-reading series.json for verification! seriesId=${cleanSeries}, episodeId=${cleanEpisode}, jobId=${jobId || 'n/a'}, parseError=${parseErr.message}`;
+      const errMsg = `[Persist] ERROR: Failed re-reading episode data for verification! seriesId=${cleanSeries}, episodeId=${cleanEpisode}, jobId=${jobId || 'n/a'}, parseError=${parseErr.message}`;
       console.error(errMsg);
       throw new Error(errMsg);
     }
 
-    const diskEp = (diskJson?.episodes || []).find(
-      (e) => sanitizeEpisodeId(e.id) === cleanEpisode || String(e.id) === String(episodeId)
-    );
     const diskCount = Array.isArray(diskEp?.scriptData?.segments) ? diskEp.scriptData.segments.length : -1;
 
     if (!diskEp || diskCount !== incomingSegments.length) {
@@ -1053,14 +1402,14 @@ async function persistEpisodeScriptData({
 
     loggedHydratedEpisodes.delete(`${projectsDir}::${cleanSeries}:${targetEp.id}`);
     console.log(
-      `[Persist] ✅ Verified ${diskCount} segments on disk in series.json for series=${cleanSeries}, episode=${cleanEpisode}${jobId ? ` (job=${jobId})` : ''}`
+      `[Persist] ✅ Verified ${diskCount} segments on disk in episode-data.json for series=${cleanSeries}, episode=${cleanEpisode}${jobId ? ` (job=${jobId})` : ''}`
     );
 
     return {
       seriesId: cleanSeries,
       episodeId: targetEp.id,
       savedCount: diskCount,
-      series: diskJson,
+      series: manifest,
     };
   }, { projectsDir });
 }
@@ -1077,12 +1426,17 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
   const cleanSeries = sanitizeProjectName(seriesId);
   const projectsDir = options.projectsDir || PROJECTS_DIR;
 
-  return await withSeriesMetadataLock(cleanSeries, () => {
+  return await withSeriesMetadataLock(cleanSeries, async () => {
     const seriesDir = path.join(projectsDir, cleanSeries);
     const metaPath = path.join(seriesDir, 'series.json');
 
     const incomingWithId = { ...incomingSeries, id: cleanSeries };
-    if (!fs.existsSync(metaPath)) {
+    let metaExists = true;
+    try { await fsp.access(metaPath); } catch (err) {
+      if (err.code === 'ENOENT') metaExists = false;
+      else throw err;
+    }
+    if (!metaExists) {
       const cleanedNewSeries = {
         ...incomingWithId,
         episodes: (Array.isArray(incomingWithId.episodes) ? incomingWithId.episodes : []).map((ep) =>
@@ -1091,12 +1445,12 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
             : ep
         ),
       };
-      return saveSeriesMetadata(cleanedNewSeries, { projectsDir });
+      return saveSeriesMetadataAsync(cleanedNewSeries, { projectsDir });
     }
 
     // Stat-verified (mtimeMs + size) cache avoids re-parsing 40MB+ JSON and scanning
     // all episode audio folders on every frontend auto-save when disk hasn't changed externally.
-    const diskSeries = getSeriesMetadata(cleanSeries, { projectsDir, skipHydration: true });
+    const diskSeries = await readSeriesMetadataAsync(cleanSeries, { projectsDir });
     const diskEpisodes = Array.isArray(diskSeries?.episodes) ? diskSeries.episodes : [];
     const diskEpMap = new Map(diskEpisodes.map((ep) => [sanitizeEpisodeId(ep.id), ep]));
 
@@ -1311,7 +1665,7 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
     };
     delete mergedSeries._allowRemoveEpisodes;
 
-    return saveSeriesMetadata(mergedSeries, { projectsDir });
+    return saveSeriesMetadataAsync(mergedSeries, { projectsDir });
   }, { projectsDir });
 }
 
@@ -1359,9 +1713,9 @@ async function persistEpisodeTimelineOperation({
   }
   if (!['delete', 'restore', 'update_segments'].includes(operation)) throw new Error(`Unsupported timeline operation: ${operation}`);
 
-  return await withSeriesMetadataLock(cleanSeries, () => {
+  return await withSeriesMetadataLock(cleanSeries, async () => {
     let operationTimestamps = {};
-    const saved = updateSeriesMetadata(cleanSeries, (series) => {
+    const saved = await updateSeriesMetadataAsync(cleanSeries, (series) => {
       const episode = (series.episodes || []).find(
         (ep) => sanitizeEpisodeId(ep.id) === cleanEpisode || String(ep.id) === String(episodeId)
       );
@@ -1496,7 +1850,9 @@ async function createNewEpisode(seriesId, options = {}) {
   const cleanSeries = sanitizeProjectName(seriesId);
 
   return await withSeriesMetadataLock(cleanSeries, async () => {
-    const series = getSeriesMetadata(cleanSeries, { forceDisk: true });
+    const projectsDir = options.projectsDir || PROJECTS_DIR;
+    const series = await readSeriesManifestAsync(cleanSeries, { projectsDir });
+    if (!series) throw new Error(`Series "${cleanSeries}" not found`);
     const existing = series.episodes || [];
 
     // Determine the next reliable episode number (never based only on array length)
@@ -1530,10 +1886,10 @@ async function createNewEpisode(seriesId, options = {}) {
     }
 
     // Ensure completely isolated filesystem directories exist
-    ensureEpisodeDirectories(cleanSeries, newEp.id);
+    await ensureEpisodeDirectoriesAsync(cleanSeries, newEp.id, projectsDir);
 
     series.episodes = [...existing, newEp];
-    saveSeriesMetadata(series);
+    await saveSeriesMetadataAsync(series, { projectsDir });
 
     console.log(`[EpisodeService] Created Episode #${newEp.episodeNumber} (${newEp.id}) for series "${cleanSeries}".`);
     return newEp;
@@ -1878,7 +2234,7 @@ async function renameSeries(oldSeriesId, newTitle, options = {}) {
 /**
  * Delete an entire series and remove its directory from disk atomically
  */
-function deleteSeries(seriesId, options = {}) {
+async function deleteSeries(seriesId, options = {}) {
   const cleanSeries = sanitizeProjectName(seriesId);
   const projectsDir = options.projectsDir || PROJECTS_DIR;
   const seriesDir = path.join(projectsDir, cleanSeries);
@@ -1908,14 +2264,10 @@ function deleteSeries(seriesId, options = {}) {
   }
 
   // 2. Remove series directory from disk with Windows retry and fallback
-  if (fs.existsSync(seriesDir)) {
-    try {
-      safeRemoveDirectorySync(seriesDir, 10, 100);
-    } catch (err) {
-      if (fs.existsSync(seriesDir)) {
-        return { success: false, error: err.message };
-      }
-    }
+  try {
+    await fsp.rm(seriesDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (err) {
+    return { success: false, error: err.message };
   }
 
   console.log(`[EpisodeService] 🗑️ Deleted series "${cleanSeries}" from disk.`);
@@ -1929,11 +2281,13 @@ function deleteSeries(seriesId, options = {}) {
 /**
  * Delete an episode while preserving all other episodes and assets
  */
-function deleteEpisode(seriesId, episodeId) {
+async function deleteEpisode(seriesId, episodeId, options = {}) {
   const cleanSeries = sanitizeProjectName(seriesId);
   const cleanEp = sanitizeEpisodeId(episodeId);
+  const projectsDir = options.projectsDir || PROJECTS_DIR;
+  const seriesDir = path.join(projectsDir, cleanSeries);
 
-  const series = getSeriesMetadata(cleanSeries, { forceDisk: true });
+  const series = await readSeriesManifestAsync(cleanSeries, { projectsDir });
   if (!series) {
     return { success: false, error: `Series ${cleanSeries} not found.` };
   }
@@ -1941,10 +2295,8 @@ function deleteEpisode(seriesId, episodeId) {
   const targetEp = (series.episodes || []).find((e) => String(e.id) === cleanEp);
   if (!targetEp) {
     // Idempotent: If episode already removed or not found, return clean success without 400 Bad Request
-    const epDir = path.join(PROJECTS_DIR, cleanSeries, 'episodes', cleanEp);
-    if (fs.existsSync(epDir)) {
-      try { safeRemoveDirectorySync(epDir, 5, 100); } catch (_) { }
-    }
+    const epDir = path.join(seriesDir, 'episodes', cleanEp);
+    await fsp.rm(epDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     return {
       success: true,
       alreadyDeleted: true,
@@ -1960,7 +2312,7 @@ function deleteEpisode(seriesId, episodeId) {
   if (series.episodes.length === 0) {
     const defaultEp = createEpisode(1, 'ភាគទី 1 (EP1)', null, []);
     series.episodes = [defaultEp];
-    ensureEpisodeDirectories(cleanSeries, defaultEp.id);
+    await ensureEpisodeDirectoriesAsync(cleanSeries, defaultEp.id, projectsDir);
   } else {
     // Renumber remaining episodes sequentially (1..N)
     series.episodes.forEach((ep, idx) => {
@@ -1989,12 +2341,10 @@ function deleteEpisode(seriesId, episodeId) {
     });
   }
 
-  saveSeriesMetadata(series);
+  await saveSeriesMetadataAsync(series, { projectsDir });
 
-  const epDir = path.join(PROJECTS_DIR, cleanSeries, 'episodes', cleanEp);
-  if (fs.existsSync(epDir)) {
-    try { safeRemoveDirectorySync(epDir, 5, 100); } catch (_) { }
-  }
+  const epDir = path.join(seriesDir, 'episodes', cleanEp);
+  await fsp.rm(epDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 
   console.log(`[EpisodeService] Deleted Episode ${cleanEp} from series "${cleanSeries}". Remaining episodes re-indexed sequentially (1..${series.episodes.length}).`);
   return { success: true, remainingEpisodes: series.episodes };
@@ -2022,21 +2372,25 @@ async function resetEpisodeState(seriesId, episodeId, options = {}) {
   return await withSeriesMetadataLock(cleanSeries, async () => {
     const seriesDir = path.join(projectsDir, cleanSeries);
     const metaPath = path.join(seriesDir, 'series.json');
-    if (!fs.existsSync(seriesDir) || !fs.existsSync(metaPath)) {
+    try {
+      await fsp.access(metaPath);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
       throw new Error(`Series not found: ${cleanSeries}`);
     }
 
-    const series = getSeriesMetadata(cleanSeries, { forceDisk: true, projectsDir });
+    const series = await readSeriesManifestAsync(cleanSeries, { projectsDir });
     if (!series || !Array.isArray(series.episodes)) {
       throw new Error(`Series not found: ${cleanSeries}`);
     }
 
-    const targetEp = series.episodes.find(
+    const targetManifestEp = series.episodes.find(
       (e) => sanitizeEpisodeId(e.id) === cleanEp || String(e.id) === String(episodeId)
     );
-    if (!targetEp) {
+    if (!targetManifestEp) {
       throw new Error(`Episode ${cleanEp} not found in series ${cleanSeries}`);
     }
+    const targetEp = await readEpisodeFromManifestAsync(cleanSeries, targetManifestEp, { projectsDir });
 
     const epDir = path.join(seriesDir, 'episodes', cleanEp);
     const epAudioDir = path.join(epDir, 'audio');
@@ -2045,21 +2399,16 @@ async function resetEpisodeState(seriesId, episodeId, options = {}) {
 
     // 1. Snapshot backup before any reset
     try {
-      if (!fs.existsSync(backupsDir)) {
-        fs.mkdirSync(backupsDir, { recursive: true });
-      }
+      await fsp.mkdir(backupsDir, { recursive: true });
       const now = Date.now();
       if (targetEp.scriptData) {
-        fs.writeFileSync(
+        await fsp.writeFile(
           path.join(backupsDir, `reset_${resetType}_script_${now}.json`),
           JSON.stringify(targetEp.scriptData, null, 2),
           'utf8'
         );
       }
-      const metaPath = path.join(seriesDir, 'series.json');
-      if (fs.existsSync(metaPath)) {
-        fs.copyFileSync(metaPath, path.join(seriesDir, `series.json.backup_${now}`));
-      }
+      await fsp.copyFile(metaPath, path.join(seriesDir, `series.json.backup_${now}`));
     } catch (bErr) {
       console.warn(`[ResetEpisodeState] Backup notice:`, bErr.message);
     }
@@ -2079,18 +2428,16 @@ async function resetEpisodeState(seriesId, episodeId, options = {}) {
     }
 
     // 3. Clear verified generated audio files for this episode (NEVER touch video/)
-    if (fs.existsSync(epAudioDir)) {
-      try {
-        const audioFiles = fs.readdirSync(epAudioDir);
+    try {
+      const audioFiles = await fsp.readdir(epAudioDir);
         for (const file of audioFiles) {
           // Delete only .mp3, .wav, and .meta.json files
           if (file.endsWith('.mp3') || file.endsWith('.wav') || file.endsWith('.json')) {
-            try { fs.unlinkSync(path.join(epAudioDir, file)); } catch (_) { }
+            await fsp.unlink(path.join(epAudioDir, file));
           }
         }
-      } catch (aErr) {
-        console.warn(`[ResetEpisodeState] Audio cleanup notice:`, aErr.message);
-      }
+    } catch (aErr) {
+      if (aErr.code !== 'ENOENT') console.warn(`[ResetEpisodeState] Audio cleanup notice:`, aErr.message);
     }
 
     // 4. Invalidate render cache and audio flags
@@ -2103,33 +2450,34 @@ async function resetEpisodeState(seriesId, episodeId, options = {}) {
 
     if (resetType === 'script') {
       // Clear old completed job manifests so hydration doesn't resurrect deleted script
-      if (fs.existsSync(epJobsDir)) {
-        try {
-          const jFiles = fs.readdirSync(epJobsDir).filter((f) => f.endsWith('.json'));
+      try {
+          const jFiles = (await fsp.readdir(epJobsDir)).filter((f) => f.endsWith('.json'));
           for (const jf of jFiles) {
-            try { fs.unlinkSync(path.join(epJobsDir, jf)); } catch (_) { }
+            await fsp.unlink(path.join(epJobsDir, jf));
           }
-        } catch (_) { }
+        } catch (err) {
+          if (err.code !== 'ENOENT') throw err;
       }
 
       // Clear chunk cache on disk matching this video/episode
       try {
         const chunkCacheDir = path.resolve(UPLOADS_DIR, 'cache', 'chunks');
-        if (fs.existsSync(chunkCacheDir)) {
-          const cFiles = fs.readdirSync(chunkCacheDir).filter((f) => f.startsWith('chunk_') && f.endsWith('.json'));
+        const cFiles = (await fsp.readdir(chunkCacheDir)).filter((f) => f.startsWith('chunk_') && f.endsWith('.json'));
           for (const cf of cFiles) {
-            try { fs.unlinkSync(path.join(chunkCacheDir, cf)); } catch (_) { }
+            await fsp.unlink(path.join(chunkCacheDir, cf));
           }
-        }
-      } catch (_) { }
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
 
       // Reset scriptData
       targetEp.scriptData = null;
       targetEp.status = 'uploaded';
       try {
-        const epScriptPath = path.join(epDir, 'script.json');
-        if (fs.existsSync(epScriptPath)) fs.unlinkSync(epScriptPath);
-      } catch (_) { }
+        await fsp.unlink(path.join(epDir, 'script.json'));
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
     } else {
       // Voice reset: Keep scriptData, but reset all segment audio references to pending
       if (targetEp.scriptData && Array.isArray(targetEp.scriptData.segments)) {
@@ -2157,7 +2505,8 @@ async function resetEpisodeState(seriesId, episodeId, options = {}) {
     }
 
     targetEp.lastModified = Date.now();
-    saveSeriesMetadata(series, { projectsDir });
+    series.episodes = series.episodes.map((ep) => String(ep.id) === String(targetEp.id) ? targetEp : ep);
+    await saveEpisodeDataAndManifestAsync(series, targetEp, { projectsDir });
 
     console.log(`[ResetEpisodeState] ✅ Episode ${cleanEp} in "${cleanSeries}" reset successfully (${resetType}).`);
     return {
@@ -2294,25 +2643,34 @@ async function applyScopedVideoEditSettings(seriesId, episodeId, settings, optio
       storagePath: options.videoEditStoragePath,
     });
 
-    if (fs.existsSync(projectsDir)) {
-      const entries = fs.readdirSync(projectsDir, { withFileTypes: true }).filter((e) => e.isDirectory());
+    let entries = [];
+    try {
+      entries = (await fsp.readdir(projectsDir, { withFileTypes: true })).filter((e) => e.isDirectory());
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    if (entries.length > 0) {
       for (const ent of entries) {
         const sId = ent.name;
         const metaPath = path.join(projectsDir, sId, 'series.json');
-        if (!fs.existsSync(metaPath)) continue;
-        const saved = await withSeriesMetadataLock(sId, () => {
-          return updateSeriesMetadata(sId, (freshSeries) => {
-            if (!freshSeries) return false;
-            freshSeries.videoEditSettings = { ...scopedRecord };
-            if (Array.isArray(freshSeries.episodes)) {
-              for (const ep of freshSeries.episodes) {
-                if (applyVideoEditPatchToEpisode(ep, normalizedEdit, 'global', updatedAt)) {
-                  updatedEpisodeCount++;
-                }
+        try {
+          await fsp.access(metaPath);
+        } catch (err) {
+          if (err.code === 'ENOENT') continue;
+          throw err;
+        }
+        const saved = await withSeriesMetadataLock(sId, async () => {
+          const freshSeries = await readSeriesManifestAsync(sId, { projectsDir });
+          if (!freshSeries) return false;
+          freshSeries.videoEditSettings = { ...scopedRecord };
+          if (Array.isArray(freshSeries.episodes)) {
+            for (const ep of freshSeries.episodes) {
+              if (applyVideoEditPatchToEpisode(ep, normalizedEdit, 'global', updatedAt)) {
+                updatedEpisodeCount++;
               }
             }
-            return true;
-          }, { projectsDir, skipHydration: true });
+          }
+          return saveSeriesMetadataAsync(freshSeries, { projectsDir });
         }, { projectsDir });
         if (saved) {
           updatedSeriesIds.push(saved.id || sId);
@@ -2339,8 +2697,8 @@ async function applyScopedVideoEditSettings(seriesId, episodeId, settings, optio
   }
 
   const cleanSeries = sanitizeProjectName(seriesId);
-  const savedSeries = await withSeriesMetadataLock(cleanSeries, () => {
-    return updateSeriesMetadata(cleanSeries, (freshSeries) => {
+  const savedSeries = await withSeriesMetadataLock(cleanSeries, async () => {
+    const freshSeries = await readSeriesManifestAsync(cleanSeries, { projectsDir });
       if (!freshSeries) return false;
       if (scope === 'folder') {
         freshSeries.videoEditSettings = { ...scopedRecord };
@@ -2351,7 +2709,7 @@ async function applyScopedVideoEditSettings(seriesId, episodeId, settings, optio
             }
           }
         }
-        return true;
+        return saveSeriesMetadataAsync(freshSeries, { projectsDir });
       }
 
       // scope === 'episode'
@@ -2363,8 +2721,7 @@ async function applyScopedVideoEditSettings(seriesId, episodeId, settings, optio
       if (applyVideoEditPatchToEpisode(targetEp, normalizedEdit, 'episode', updatedAt)) {
         updatedEpisodeCount++;
       }
-      return true;
-    }, { projectsDir, skipHydration: true });
+      return saveSeriesMetadataAsync(freshSeries, { projectsDir });
   }, { projectsDir });
 
   if (!savedSeries) {
@@ -2388,6 +2745,16 @@ async function applyScopedVideoEditSettings(seriesId, episodeId, settings, optio
  */
 function buildEpisodeSummary(ep) {
   if (!ep || typeof ep !== 'object') return null;
+  if (ep.isSummary && ep.summaryStats) {
+    return {
+      ...ep,
+      speakerRegistry: undefined,
+      videoClips: undefined,
+      scriptData: ep.scriptData
+        ? { totalSegments: Number(ep.scriptData.totalSegments || ep.summaryStats.n || 0), updatedAt: Number(ep.scriptData.updatedAt || 0) }
+        : null,
+    };
+  }
   const segments = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
   const segmentCount = segments.length;
   const brokenScan = scanEpisodeBrokenSegments(ep);
@@ -2609,7 +2976,9 @@ function buildSeriesSummary(series, options = {}) {
       characters: slimChars,
       terms: [],
     },
-    seriesSpeakerMapCount: series.seriesSpeakerMap ? Object.keys(series.seriesSpeakerMap).length : 0,
+    seriesSpeakerMapCount: series.seriesSpeakerMap
+      ? Object.keys(series.seriesSpeakerMap).length
+      : Number(series.seriesSpeakerMapCount || 0),
     isSummary: true,
     episodes: Array.isArray(series.episodes) ? series.episodes.map(buildEpisodeSummary).filter(Boolean) : [],
   };
@@ -2623,6 +2992,11 @@ module.exports = {
   sanitizeRenderedVideoRef,
   ensureEpisodeDirectories,
   getSeriesMetadata,
+  readSeriesMetadataAsync,
+  readSeriesManifestAsync,
+  readEpisodeMetadataAsync,
+  saveSeriesMetadataAsync,
+  getSeriesCacheStampAsync,
   getSeriesCacheStamp,
   buildEpisodeSummary,
   buildSeriesSummary,

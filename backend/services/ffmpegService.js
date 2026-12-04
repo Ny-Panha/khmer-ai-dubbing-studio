@@ -1,5 +1,6 @@
 const { spawn } = require("child_process");
 const os = require("os");
+const { getSafeThreads, applyBelowNormalPriority } = require("../utils/workerProcessUtils");
 const path = require("path");
 const fs = require("fs");
 const audioSeparationService = require("./audioSeparationService");
@@ -988,7 +989,7 @@ function renderDubbedVideoWithDucking(options = {}) {
       if (checkQsvSupport()) {
         args.push("-c:v", "h264_qsv", "-preset", "veryfast", "-async_depth", "4", "-global_quality", "25");
       } else {
-        args.push("-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-threads", "0");
+        args.push("-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-threads", String(getSafeThreads()));
       }
     }
 
@@ -1039,6 +1040,7 @@ function renderDubbedVideoWithDucking(options = {}) {
         stdio: ["ignore", "ignore", "pipe"],
         windowsHide: true,
       });
+      applyBelowNormalPriority(proc);
     } catch (spawnErr) {
       console.error(`[FFmpegService] ❌ Failed to spawn FFmpeg process:`, spawnErr);
       if (tempAssPath && fs.existsSync(tempAssPath)) {
@@ -1333,6 +1335,7 @@ async function mergeVideosConcat({
         stdio: ["ignore", "ignore", "pipe"],
         windowsHide: true,
       });
+      applyBelowNormalPriority(proc);
 
       const regRecord = { proc, tempOutputPath: tempOutPath, interrupted: false, paused: false, cancelled: false };
       if (jobId) {
@@ -1518,7 +1521,7 @@ async function mergeVideosConcat({
     if (checkQsvSupport()) {
       args.push("-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23");
     } else {
-      args.push("-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", "0");
+      args.push("-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", String(getSafeThreads()));
     }
     args.push("-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-movflags", "+faststart", getSafeCliPath(batchOutPath));
 
@@ -1612,6 +1615,7 @@ async function renderDubbedVideoWithAdsAssembly(options = {}) {
       const child = spawn(FFMPEG_PATH, ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", ...ffArgs, targetPath], {
         windowsHide: true,
       });
+      applyBelowNormalPriority(child);
       if (options.signal) attachAbortKill(child, options.signal);
       let stderr = "";
       child.stderr.on("data", (d) => { stderr = (stderr + d).slice(-1500); });

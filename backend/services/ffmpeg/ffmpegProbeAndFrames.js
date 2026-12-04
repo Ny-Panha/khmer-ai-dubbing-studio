@@ -83,7 +83,7 @@ function checkQsvSupport() {
     console.log("[FFmpegService] 🚀 Intel QuickSync (h264_qsv) Hardware Acceleration ACTIVE!");
   } catch (_) {
     isQsvSupported = false;
-    console.log("[FFmpegService] ℹ️ Intel QuickSync unavailable, using CPU multi-threading (-threads 0).");
+    console.log("[FFmpegService] ℹ️ Intel QuickSync unavailable, using bounded CPU multi-threading.");
   }
   return isQsvSupported;
 }
