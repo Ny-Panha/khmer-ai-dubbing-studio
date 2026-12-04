@@ -1,45 +1,47 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Terminal, ChevronDown, ChevronUp, CheckCircle2, Loader2, AlertCircle, Zap, Square } from 'lucide-react';
 import StudioConfirmDialog from '../../common/StudioConfirmDialog';
+import { subscribeToStepProgress } from '../../../services/stepProgressStream';
 
 /**
  * EpisodeAutoFitProgressCard:
  * Dynamic 0% - 100% smooth runner, glowing golden-amber progress bar, 4 visual milestones,
  * and collapsible Live Console Terminal Drawer for Step 3 (Auto-Fit Speech Speed).
  */
-export default function EpisodeAutoFitProgressCard({ liveStats, ep, onKill = null, onRequestConfirm = null, isCurrentRunning = true }) {
+export default function EpisodeAutoFitProgressCard({ liveStats, ep, seriesId = null, onKill = null, onRequestConfirm = null, isCurrentRunning = true }) {
   const [internalLiveStats, setInternalLiveStats] = useState(null);
 
   useEffect(() => {
     if (!isCurrentRunning) return;
-    const sId = ep?.seriesId || 'drama_project';
+    const sId = seriesId || ep?.seriesId || 'drama_project';
     const epId = ep?.id;
     if (!epId) return;
 
-    let active = true;
     const poll = async () => {
       try {
         const res = await fetch(`/api/audio/autofit-progress?seriesId=${encodeURIComponent(sId)}&episodeId=${encodeURIComponent(epId)}`);
-        if (!res.ok) return;
+        if (!res.ok) return null;
         const data = await res.json();
-        if (data && data.success && active) {
-          const pct = Math.min(100, Math.max(0, Number(data.progress || 0)));
-          if (pct > 0 || (Array.isArray(data.logs) && data.logs.length > 0)) {
-            setInternalLiveStats(data);
-          }
+        return data?.success ? data : null;
+      } catch (_) { return null; }
+    };
+
+    return subscribeToStepProgress({
+      step: 'autofit',
+      seriesId: sId,
+      episodeId: epId,
+      poll,
+      onProgress: (data) => {
+        const pct = Math.min(100, Math.max(0, Number(data.progress || 0)));
+        if (pct > 0 || (Array.isArray(data.logs) && data.logs.length > 0) || data.status === 'completed' || data.status === 'error') {
+          setInternalLiveStats(data);
         }
-      } catch (_) {}
-    };
+      },
+    });
+  }, [isCurrentRunning, ep, seriesId]);
 
-    poll();
-    const timer = setInterval(poll, 800);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [isCurrentRunning, ep]);
-
-  const currentLive = (internalLiveStats && Number(internalLiveStats.progress || 0) > Number(liveStats?.percent || 0))
+  const internalTerminal = ['completed', 'error', 'failed', 'cancelled'].includes(internalLiveStats?.status);
+  const currentLive = (internalLiveStats && (internalTerminal || Number(internalLiveStats.progress || 0) > Number(liveStats?.percent || 0)))
     ? {
         ...internalLiveStats,
         percent: internalLiveStats.progress,

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Terminal, ChevronDown, ChevronUp, CheckCircle2, Loader2, AlertCircle } from 'lucide-react';
 import StudioConfirmDialog from '../../common/StudioConfirmDialog';
+import { subscribeToStepProgress } from '../../../services/stepProgressStream';
 
 /**
  * EpisodeTtsProgressCard:
@@ -16,18 +17,34 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
     const totalSegs = ep?.scriptData?.segments?.length || ep?.scriptData?.totalSegments || 1;
     if (!epId) return;
 
-    let active = true;
     const poll = async () => {
       try {
         const res = await fetch(`/api/tts/progress?seriesId=${encodeURIComponent(sId)}&episodeId=${encodeURIComponent(epId)}&total=${totalSegs}`);
-        if (!res.ok) return;
+        if (!res.ok) return null;
         const data = await res.json();
-        if (data && data.success && active) {
+        if (data?.success) {
+          return {
+            ...data,
+            status: data.isDone || data.stage === 'completed'
+              ? 'completed'
+              : (data.isRunning ? 'running' : (data.isFailed ? 'error' : 'idle')),
+          };
+        }
+        return null;
+      } catch (_) { return null; }
+    };
+
+    return subscribeToStepProgress({
+      step: 'tts',
+      seriesId: sId,
+      episodeId: epId,
+      poll,
+      onProgress: (data) => {
           const cur = data.current || 0;
           const tot = data.total || totalSegs;
           const stagePct = data.stage === 'syncing' ? 98 : (tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 0);
-          const epPct = Math.max(stagePct, Number(data.percent || 0));
-          if (cur > 0 || epPct > 0) {
+          const epPct = Math.max(stagePct, Number(data.progress ?? data.percent ?? 0));
+          if (cur > 0 || epPct > 0 || ['completed', 'error', 'failed'].includes(data.status)) {
             setInternalLiveStats((prev) => {
               const prevPct = Number(prev?.percent || 0);
               const prevCur = Number(prev?.current || 0);
@@ -37,6 +54,9 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
                 current: nextCur,
                 total: tot,
                 percent: nextPct,
+                status: data.status,
+                isFailed: ['error', 'failed'].includes(data.status),
+                isDone: data.status === 'completed',
                 message: data.stage === 'syncing'
                   ? '🎧 FFmpeg Hierarchical Sync: កំពុងផ្គុំសំឡេងខ្មែរ Master Narration...'
                   : `កំពុងសំយោគ ${nextCur}/${tot} ឃ្លា (${nextPct}%)...`,
@@ -52,19 +72,12 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
               };
             });
           }
-        }
-      } catch (_) {}
-    };
-
-    poll();
-    const timer = setInterval(poll, 1000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
+      },
+    });
   }, [ep, seriesId]);
 
-  const currentLive = (internalLiveStats && Number(internalLiveStats.percent || 0) > Number(liveStats?.percent || 0))
+  const internalTerminal = ['completed', 'error', 'failed', 'cancelled'].includes(internalLiveStats?.status);
+  const currentLive = (internalLiveStats && (internalTerminal || Number(internalLiveStats.percent || 0) > Number(liveStats?.percent || 0)))
     ? {
         ...internalLiveStats,
         current: Math.max(Number(internalLiveStats.current || 0), Number(liveStats?.current || 0)),

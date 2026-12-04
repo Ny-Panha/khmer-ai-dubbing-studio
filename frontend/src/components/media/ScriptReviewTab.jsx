@@ -14,6 +14,7 @@ import {
   fetchJobStatusApi,
   fetchJobsListApi,
 } from '../../services/api';
+import { subscribeToJobProgress, subscribeToStepProgress } from '../../services/stepProgressStream';
 import {
   findRepeatedJunkKhmerSet,
   isSegmentTextBroken,
@@ -501,77 +502,92 @@ function ScriptReviewTab({
     };
   }, [seriesId, episodeId]);
 
-  // Poll active episode repair job until terminal status (with live TTS segment progress)
+  // Follow repair and TTS progress over the shared jobs stream.
   React.useEffect(() => {
     if (!repairJobId) return undefined;
     let cancelled = false;
     const TERMINAL_STATUSES = new Set(['completed', 'partial', 'failed', 'cancelled']);
 
-    const checkStatus = async () => {
-      try {
-        const st = await fetchJobStatusApi(repairJobId, { seriesId, episodeId });
-        if (cancelled || !st || !st.success) return;
+    const handleJobStatus = async (st) => {
+      if (cancelled || !st) return;
+      if (!TERMINAL_STATUSES.has(st.status)) {
+        const nextMsg = st.message || st.stageMessage || '';
+        if (nextMsg) setRepairProgressText(nextMsg);
+        return;
+      }
 
-        if (!TERMINAL_STATUSES.has(st.status)) {
-          let nextMsg = st.message || '';
-          if (st.stage === 'repair_tts' && seriesId && episodeId) {
-            try {
-              const pRes = await fetch(
-                `/api/tts/progress?seriesId=${encodeURIComponent(seriesId)}&episodeId=${encodeURIComponent(episodeId)}`
-              );
-              const pData = await pRes.json();
-              if (!cancelled && pData?.success && pData.isRunning && pData.total > 0) {
-                nextMsg = `កំពុងបង្កើតសំឡេង ${pData.current}/${pData.total} ឃ្លា (${pData.percent}%)...`;
-              }
-            } catch (_) {}
-          }
-          if (!cancelled && nextMsg) {
-            setRepairProgressText(nextMsg);
-          }
-          return;
-        }
+      const fr = st.finalResult || {};
+      const fixedCount = Number(fr.fixedCount || 0);
+      const remainingCount = Number(fr.remainingCount ?? fr.remainingBroken ?? 0);
+      const isQuota = fr.reason === 'quota' || /quota|429/i.test(String(fr.message || st.error || ''));
+      setRepairJobId(null);
+      setRepairProgressText('');
+      setIsRepairingEpisode(false);
 
-        if (TERMINAL_STATUSES.has(st.status)) {
-          const fr = st.finalResult || {};
-          const fixedCount = Number(fr.fixedCount || 0);
-          const remainingCount = Number(fr.remainingCount ?? fr.remainingBroken ?? 0);
-          const isQuota = fr.reason === 'quota' || /quota|429/i.test(String(fr.message || st.error || ''));
+      if (typeof onRefreshSeries === 'function') {
+        try { await onRefreshSeries(); } catch (_) {}
+      }
+      if (cancelled) return;
 
-          setRepairJobId(null);
-          setRepairProgressText('');
-          setIsRepairingEpisode(false);
-
-          if (typeof onRefreshSeries === 'function') {
-            try { await onRefreshSeries(); } catch (_) {}
-          }
-
-          if (cancelled) return;
-
-          if (remainingCount > 0) {
-            setRepairStatusBanner({
-              type: 'partial',
-              text: `កែបាន ${fixedCount} • នៅសល់ ${remainingCount}${isQuota ? ' (quota)' : ''} — ចុចម្ដងទៀតដើម្បីបន្ត`,
-            });
-          } else if (st.status === 'failed' && fixedCount === 0) {
-            setRepairStatusBanner({
-              type: 'error',
-              text: st.error || fr.message || 'ការជួសជុលឃ្លាខូចបរាជ័យ',
-            });
-          } else {
-            setRepairStatusBanner({
-              type: 'success',
-              text: `✅ ជួសជុលឃ្លាខូច & Generate សំឡេងរួចរាល់ 100% (${fixedCount} ឃ្លា)!`,
-            });
-          }
-        }
-      } catch (_) {}
+      if (remainingCount > 0) {
+        setRepairStatusBanner({
+          type: 'partial',
+          text: `កែបាន ${fixedCount} • នៅសល់ ${remainingCount}${isQuota ? ' (quota)' : ''} — ចុចម្ដងទៀតដើម្បីបន្ត`,
+        });
+      } else if (st.status === 'failed' && fixedCount === 0) {
+        setRepairStatusBanner({
+          type: 'error',
+          text: st.error || fr.message || 'ការជួសជុលឃ្លាខូចបរាជ័យ',
+        });
+      } else {
+        setRepairStatusBanner({
+          type: 'success',
+          text: `✅ ជួសជុលឃ្លាខូច & Generate សំឡេងរួចរាល់ 100% (${fixedCount} ឃ្លា)!`,
+        });
+      }
     };
 
-    checkStatus();
-    const timer = setInterval(checkStatus, 1800);
+    const pollJob = async () => {
+      try {
+        const result = await fetchJobStatusApi(repairJobId, { seriesId, episodeId });
+        return result?.success ? result : null;
+      } catch (_) {
+        return null;
+      }
+    };
+    const stopJobProgress = subscribeToJobProgress({
+      jobId: repairJobId,
+      poll: pollJob,
+      onProgress: (job) => handleJobStatus({ ...job, message: job.message || job.stageMessage }),
+    });
+    const stopTtsProgress = seriesId && episodeId
+      ? subscribeToStepProgress({
+          step: 'tts',
+          seriesId,
+          episodeId,
+          poll: async () => {
+            try {
+              const response = await fetch(`/api/tts/progress?seriesId=${encodeURIComponent(seriesId)}&episodeId=${encodeURIComponent(episodeId)}`);
+              const data = await response.json();
+              return data?.success
+                ? { ...data, status: data.isDone || data.stage === 'completed' ? 'completed' : (data.isRunning ? 'running' : 'idle') }
+                : null;
+            } catch (_) {
+              return null;
+            }
+          },
+          onProgress: (data) => {
+            if (!cancelled && data.stage === 'repair_tts' && data.total > 0) {
+              setRepairProgressText(`កំពុងបង្កើតសំឡេង ${data.current || 0}/${data.total} ឃ្លា (${data.progress || 0}%)...`);
+            }
+          },
+        })
+      : () => {};
+
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stopJobProgress();
+      stopTtsProgress();
     };
   }, [repairJobId, seriesId, episodeId, onRefreshSeries]);
 

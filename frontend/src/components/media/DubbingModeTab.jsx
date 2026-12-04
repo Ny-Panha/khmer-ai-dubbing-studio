@@ -3,6 +3,7 @@ import {
   Sparkles, BookOpen, Loader2, AlertCircle, ArrowRight, CheckCircle2, Mic, Volume2, Film, RefreshCw, ChevronDown, Settings2, FileText, Check, Terminal, Zap, Layers, MessageSquare, Crown, Briefcase, UserCheck, Building2, Smile, X, Upload
 } from 'lucide-react';
 import { importSubtitlesApi } from '../../services/api';
+import { subscribeToStepProgress, waitForStepProgress } from '../../services/stepProgressStream';
 import { shouldSkipNonSpeechTts } from '../../utils/translationQuality';
 import { DubbingStepButton } from '../../features/dubbing-runner';
 import {
@@ -274,30 +275,41 @@ export default function DubbingModeTab({
     if (!selectedVideo || isSeparatingAudio) return;
     const videoRefName = selectedVideo?.videoUrl || selectedVideo?.filePath || selectedVideo?.fileName || selectedVideo?.name;
     if (!videoRefName) return;
+    const progressSeriesId = activeSeries?.id || selectedVideo.seriesId || 'dubbing-mode';
+    const progressEpisodeId = String(activeEpisode?.id || selectedVideo.episodeId || selectedVideo.id || selectedVideo.videoId || selectedVideo.fileName || videoRefName).split(/[\\/]/).pop();
 
     setIsSeparatingAudio(true);
     setSeparationProgress(1);
     setSeparationError(null);
 
-    let pollInterval = null;
+    let unsubscribeProgress = null;
     try {
-      // Poll real-time 1% ... 99% ... 100% progress from backend Demucs AI worker
-      pollInterval = setInterval(async () => {
+      const pollDemucsProgress = async () => {
         try {
           const pRes = await fetch(`/api/audio/separation-progress?videoPath=${encodeURIComponent(videoRefName)}`);
-          const pData = await pRes.json();
-          if (pData.success && typeof pData.progress === 'number' && pData.progress > 0) {
-            setSeparationProgress(pData.progress);
-          }
-        } catch (_) {}
-      }, 700);
+          return await pRes.json();
+        } catch (_) { return null; }
+      };
+      let latestProgress = null;
+      const progressStartedAt = Date.now();
+      unsubscribeProgress = subscribeToStepProgress({
+        step: 'demucs',
+        seriesId: progressSeriesId,
+        episodeId: progressEpisodeId,
+        minUpdatedAt: progressStartedAt,
+        poll: pollDemucsProgress,
+        onProgress: (pData) => {
+          latestProgress = pData;
+          if (typeof pData.progress === 'number') setSeparationProgress(pData.progress);
+        },
+      });
 
       let resultData = null;
       try {
         const res = await fetch('/api/audio/separate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ videoPath: videoRefName }),
+          body: JSON.stringify({ videoPath: videoRefName, seriesId: progressSeriesId, episodeId: progressEpisodeId }),
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.success && data.noVocalsUrl) {
@@ -315,14 +327,25 @@ export default function DubbingModeTab({
         }
       }
 
-      // If POST connection dropped transiently while backend is still separating, keep polling until completion
+      // If POST connection dropped transiently, wait for the worker's SSE completion event.
       if (!resultData) {
         let consecutiveNetErrors = 0;
         while (!resultData) {
-          await new Promise((r) => setTimeout(r, 1500));
           try {
-            const pRes = await fetch(`/api/audio/separation-progress?videoPath=${encodeURIComponent(videoRefName)}`);
-            const pData = await pRes.json().catch(() => ({}));
+            const pData = latestProgress || await waitForStepProgress({
+              step: 'demucs',
+              seriesId: progressSeriesId,
+              episodeId: progressEpisodeId,
+              timeoutMs: 5000,
+              poll: pollDemucsProgress,
+            });
+            if (!pData) {
+              consecutiveNetErrors++;
+              if (consecutiveNetErrors >= 4) {
+                throw new Error('Backend server is temporarily unreachable. សូមផ្ទៀងផ្ទាត់ Server រួចចុចម្ដងទៀត។');
+              }
+              continue;
+            }
             consecutiveNetErrors = 0;
             if (pData.status === 'separating') {
               if (typeof pData.progress === 'number' && pData.progress > 0) {
@@ -333,6 +356,18 @@ export default function DubbingModeTab({
             if (pData.status === 'completed' && pData.noVocalsUrl) {
               resultData = { success: true, noVocalsUrl: pData.noVocalsUrl };
               break;
+            }
+            if (pData.status === 'completed') {
+              const statusRes = await fetch('/api/audio/separation-status', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ videoPath: videoRefName, separationPreset: 'turbo' }),
+              });
+              const statusData = await statusRes.json().catch(() => ({}));
+              if (statusRes.ok && statusData.success && statusData.available && statusData.noVocalsUrl) {
+                resultData = { success: true, noVocalsUrl: statusData.noVocalsUrl };
+                break;
+              }
             }
             if (pData.status === 'error') {
               throw new Error(pData.error || pData.message || 'ការបំបែកសំឡេង Demucs ជួបបញ្ហា');
@@ -374,7 +409,7 @@ export default function DubbingModeTab({
       console.error('[DubbingModeTab] Separation error:', err);
       setSeparationError(err.message || 'ការបំបែកសំឡេង Demucs ជួបបញ្ហា');
     } finally {
-      if (pollInterval) clearInterval(pollInterval);
+      if (unsubscribeProgress) unsubscribeProgress();
       setIsSeparatingAudio(false);
     }
   };

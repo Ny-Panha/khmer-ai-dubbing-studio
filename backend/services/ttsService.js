@@ -22,6 +22,7 @@ const { parseTimeToSec } = require("../models/timestampUtils");
 const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
 const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText, getNonSpeechLabel } = require("../utils/translationQuality");
 const { stripPinyinDiacritics } = require("../utils/pinyinSpeakerUtils");
+const { emitStepProgress } = require("../utils/stepProgressEvents");
 
 function markNonSpeechSkipped(segment) {
   const label = getNonSpeechLabel(getSegmentChineseText(segment) || segment.spokenAudioText);
@@ -2199,6 +2200,24 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
 
 const activeTtsJobs = new Map();
 
+function publishTtsProgress(jobState, status = 'running') {
+  if (!jobState?.seriesId || !jobState?.episodeId) return;
+  const stage = jobState.stage || 'synthesizing';
+  emitStepProgress({
+    seriesId: jobState.seriesId,
+    episodeId: jobState.episodeId,
+    step: 'tts',
+    status,
+    stage,
+    current: jobState.completed,
+    total: jobState.total,
+    progress: stage === 'syncing'
+      ? 98
+      : (jobState.total > 0 ? Math.min(99, Math.round((jobState.completed / jobState.total) * 100)) : 0),
+    message: stage === 'syncing' ? 'Master audio sync' : 'Generating voice',
+  });
+}
+
 function getTtsJobProgress(seriesId = '', episodeId = '') {
   const s = seriesId ? String(seriesId).trim() : '';
   const e = episodeId ? String(episodeId).trim() : '';
@@ -2282,6 +2301,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     startedAt: Date.now(),
   };
   activeTtsJobs.set(jobKey, jobState);
+  publishTtsProgress(jobState);
 
   // Fast pre-filter: empty/placeholder text handled immediately in 0ms
   const pendingIndices = [];
@@ -2326,6 +2346,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
       pendingIndices.push(i);
     }
   }
+  publishTtsProgress(jobState);
 
   // Keep 1 provider slot reserved for interactive UI clicks (voice switch / edit regen)
   // whenever maxConcurrency > 1, so long batch runs never starve single-clip edits.
@@ -2416,6 +2437,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
 
         results[idx] = await generateFn(seg, uploadsDir, { ...perSegOptions, batch: true });
         jobState.completed++;
+        publishTtsProgress(jobState);
         if (results[idx]?.audioFileName) {
           jobState.lastFile = results[idx].audioFileName;
         }
@@ -2442,6 +2464,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
           if (!is429) await new Promise((resolve) => setTimeout(resolve, 300));
         }
         jobState.completed++;
+        publishTtsProgress(jobState);
         results[idx] = {
           ...seg,
           audioUrl: null,
@@ -2508,6 +2531,9 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
   const reusedCount = results.filter((r) => r && r.audioGenerated && !r._wasNewlySynthesized).length;
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
   const isComplete = failedCount === 0 && jobState.skippedEmpty === 0;
+  if (!options.deferProgressCompletion) {
+    publishTtsProgress(jobState, jobState.aborted ? 'cancelled' : (failedCount > 0 ? 'error' : 'completed'));
+  }
 
   results.telemetry = {
     status: failedCount > 0 ? "incomplete" : "completed",

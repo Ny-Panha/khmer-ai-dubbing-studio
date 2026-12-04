@@ -2,12 +2,31 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-04 13:21 (UTC+7)
+- **Timestamp:** 2026-12-04 17:16 (UTC+7)
 - **Branch:** `chore/full-project-cleanup`
 
 ## Summary
 
-### Performance Phase 1 Complete: Zero-React Playback & Memoized Virtualized Timeline ✅
+### Performance Phase 4 Complete: Unified SSE Progress + Canvas Waveform Renderer ✅
+
+1. **Unified Step Progress Over SSE (`/api/jobs/stream`) & Polling Elimination:**
+   - Added [`stepProgressEvents.js`](file:///e:/khmer_ai_dubbing_studio/backend/utils/stepProgressEvents.js) (`150ms` throttled non-terminal delta emitter + immediate terminal status + scoped snapshot) and wired `step_progress` into [`jobRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/jobRoutes.js) (`GET /api/jobs/stream`), [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js) (Auto-Fit & TTS), [`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js) (Demucs), and [`ttsService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ttsService.js) (TTS batch).
+   - Added [`stepProgressStream.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/stepProgressStream.js) (`subscribeToStepProgress`, `subscribeToJobProgress`, `waitForStepProgress`) with `EventSource('/api/jobs/stream')` and `5000ms` fallback polling ONLY on SSE disconnect/error (auto-cleared on `open` or terminal status).
+   - Converted **11** `800ms–1800ms` `setInterval` HTTP polling loops to SSE across [`EpisodeAutoFitProgressCard.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/route-runners/EpisodeAutoFitProgressCard.jsx), [`EpisodeDemucsProgressCard.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/route-runners/EpisodeDemucsProgressCard.jsx), [`EpisodeTtsProgressCard.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/route-runners/EpisodeTtsProgressCard.jsx), [`DubbingModeTab.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/media/DubbingModeTab.jsx), [`ScriptReviewTab.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/media/ScriptReviewTab.jsx), [`GeminiRouteModal.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/GeminiRouteModal.jsx) (3 loops), [`singleEpisodeRunners.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js) (2 loops), and [`useAudioDubbing.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useAudioDubbing.js).
+2. **Cached `<canvas>` Waveform Renderer ([`TimelineTracksCanvas.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineTracksCanvas.jsx)):**
+   - Replaced `<svg>`/`<path>` and `<span>` bar waveforms in `MemoizedVoiceWaveformBars`, `MemoCleanBgmWaveform`, and `ad-gold-waveform` with `MemoWaveformCanvas` (`devicePixelRatio`-scaled `<canvas>`), redrawing only when `peaksArray`, `color`, `kind`, `barCount`, or `ResizeObserver` dimensions change.
+3. **Verification:**
+   - `node --check` on all 5 changed backend files: **PASS**.
+   - `node --test` (`step_progress_events.test.js` 1/1 PASS + `phase1_playback_timeline_60fps`, `demucs_worker_defaults`, `tts_smart_skip_and_progress`, `unified_3step_buttons_runner`, `kill_button_and_cancellation`, `auto_fit_no_overlap_clean`): **75/76 PASS** (1 pre-existing Phase 3 manifest-split assertion in `auto_fit_no_overlap_clean.test.js:338` reading `series.json` instead of `episode.json`).
+   - `npx oxlint --quiet frontend/src`: **0 errors** (`650` warnings); `npm --prefix frontend run build`: **PASS (`1.28s`)**.
+
+## Active Environment
+- Branch `chore/full-project-cleanup` (Phase 4 committed; not merged to `main`).
+
+## Next Steps
+- Restart `node server.js` and hard-refresh Browser (`Ctrl+Shift+R`) to verify live SSE progress & Canvas waveforms before pushing/merging `chore/full-project-cleanup`.
+
+### Previous: Performance Phase 1 Complete: Zero-React Playback & Memoized Virtualized Timeline ✅
 
 1. **Zero-React Root Playback:**
    - [`useVideoPlayback.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useVideoPlayback.js): Removed 5Hz `setCurrentTime` React state commits during active playback (`handleTimeUpdate` updates `currentTimeRef` / `lastMappedTimelineTimeRef` only when playing, committing state on pause/seek/end/native pause; `handlePlayPause` reads `currentTimeRef.current`).

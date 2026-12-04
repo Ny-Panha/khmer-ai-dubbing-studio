@@ -24,6 +24,7 @@ const { getSeriesMetadata, updateSeriesMetadata, withSeriesMetadataLock, ensureE
 const { GENERATION_MODES } = require("../services/pipeline/pipelineTypes");
 const { scanEpisodeBrokenSegments } = require("../utils/translationQuality");
 const { buildDiskAudioChecker } = require("../services/repairBrokenService");
+const { events: stepProgressEvents, getStepProgressSnapshot } = require("../utils/stepProgressEvents");
 
 const router = express.Router();
 const activeSseClients = new Set();
@@ -627,6 +628,16 @@ router.get("/stream", (req, res) => {
 
   let closed = false;
   let keepAliveTimer = null;
+  const stepFilters = {
+    seriesId: req.query.seriesId ? String(req.query.seriesId) : '',
+    episodeId: req.query.episodeId ? String(req.query.episodeId) : '',
+    step: req.query.step ? String(req.query.step) : '',
+  };
+  const matchesStepFilters = (event) => (
+    (!stepFilters.seriesId || event.seriesId === stepFilters.seriesId) &&
+    (!stepFilters.episodeId || event.episodeId === stepFilters.episodeId) &&
+    (!stepFilters.step || event.step === stepFilters.step)
+  );
 
   const cleanup = (endResponse = false) => {
     if (closed) return;
@@ -639,6 +650,7 @@ router.get("/stream", (req, res) => {
     if (productionJobQueue.events && typeof productionJobQueue.events.off === "function") {
       productionJobQueue.events.off("job_change", onJobChange);
     }
+    stepProgressEvents.off("step_progress", onStepProgress);
     if (endResponse && !res.writableEnded && !res.destroyed) {
       try {
         res.end();
@@ -665,8 +677,18 @@ router.get("/stream", (req, res) => {
       cleanup(false);
     }
   };
+  const onStepProgress = (eventPayload) => {
+    if (closed || res.writableEnded || res.destroyed) return cleanup(false);
+    if (!matchesStepFilters(eventPayload)) return;
+    try {
+      res.write(`event: step_progress\ndata: ${JSON.stringify(eventPayload)}\n\n`);
+    } catch (_) {
+      cleanup(false);
+    }
+  };
 
   activeSseClients.add(cleanup);
+  stepProgressEvents.on("step_progress", onStepProgress);
 
   // Initial event snapshot (lightweight payload)
   try {
@@ -675,6 +697,9 @@ router.get("/stream", (req, res) => {
     res.write(`event: init\ndata: ${JSON.stringify({ jobs, stats })}\n\n`);
   } catch (err) {
     console.warn("[SSE] Error sending init event:", err.message);
+  }
+  for (const event of getStepProgressSnapshot(stepFilters)) {
+    onStepProgress(event);
   }
 
   if (productionJobQueue.events && typeof productionJobQueue.events.on === "function") {

@@ -15,6 +15,7 @@ import {
 } from '../../services/api';
 import { useGeminiQuotaMonitor } from '../../hooks/useGeminiQuotaMonitor';
 import { useSharedJobQueue } from '../../context/jobQueueStore';
+import { subscribeToStepProgress, waitForStepProgress } from '../../services/stepProgressStream';
 import { formatTimecode } from '../../utils/timestampUtils';
 import { resolveDefaultAspectRatio, sanitizeAspectRatio } from '../../utils/projectStorage';
 import {
@@ -407,6 +408,7 @@ export default function GeminiRouteModal({
   const demucsCancelledBySeriesRef = useRef(new Map());
   const [isStoppingAllTranslate, setIsStoppingAllTranslate] = useState(false);
   const activeTimersRef = useRef(new Map());
+  const demucsWaitControllersRef = useRef(new Map());
   const getDemucsCancellationRef = (targetSeriesId) => {
     let cancellationRef = demucsCancelledBySeriesRef.current.get(targetSeriesId);
     if (!cancellationRef) {
@@ -453,7 +455,7 @@ export default function GeminiRouteModal({
   // Clean up timers ONLY on true unmount (e.g. app teardown or page navigation)
   useEffect(() => {
     return () => {
-      activeTimersRef.current.forEach((_, timer) => clearInterval(timer));
+      activeTimersRef.current.forEach((_, stop) => stop());
       activeTimersRef.current.clear();
       if (confirmResolverRef.current) {
         try { confirmResolverRef.current(false); } catch (_) {}
@@ -558,7 +560,7 @@ export default function GeminiRouteModal({
       }
       for (const [timer, scope] of activeTimersRef.current) {
         if (scope.seriesId === targetSeriesId && (!targetEpisodeId || scope.episodeId === targetEpisodeId)) {
-          clearInterval(timer);
+          timer();
           activeTimersRef.current.delete(timer);
         }
       }
@@ -620,6 +622,15 @@ export default function GeminiRouteModal({
         throw new Error(result.error || `Demucs cancellation failed (HTTP ${response.status})`);
       }
       getDemucsCancellationRef(targetSeriesId).current = true;
+      const progressKey = `${targetSeriesId}:${activeEp.id}`;
+      demucsWaitControllersRef.current.get(progressKey)?.abort();
+      demucsWaitControllersRef.current.delete(progressKey);
+      for (const [stop, scope] of activeTimersRef.current) {
+        if (scope.seriesId === targetSeriesId && scope.episodeId === activeEp.id) {
+          stop();
+          activeTimersRef.current.delete(stop);
+        }
+      }
       setIsSeparatingBatchDemucs(false);
       setActiveDemucsEpisodeId(null);
       setActiveDemucsEpisodeIds(new Set());
@@ -1347,7 +1358,7 @@ export default function GeminiRouteModal({
       const snapshots = [];
       for (const jid of trackedRepairJobIds) {
         const fromShared = activeJobs.find((j) => String(j.jobId || j.id) === String(jid));
-        if (fromShared && TERMINAL_STATUSES.has(fromShared.status)) {
+        if (fromShared) {
           snapshots.push(fromShared);
           continue;
         }
@@ -1383,10 +1394,8 @@ export default function GeminiRouteModal({
     };
 
     checkFromSharedOrApi();
-    const pollTimer = setInterval(checkFromSharedOrApi, 1500);
     return () => {
       cancelled = true;
-      clearInterval(pollTimer);
     };
   }, [trackedRepairJobIds, activeJobs, refreshSeriesIfOriginActive]);
 
@@ -1902,60 +1911,83 @@ export default function GeminiRouteModal({
           [ep.id]: { current: 0, total: totalExpectedSegs, percent: 0, isDone: false, logs: [initialLog] },
         }));
 
-        // Start live polling of generated audio segments with zero-blocking interval (1200ms)
+        // Subscribe to small progress deltas; the shared stream polls only while disconnected.
         let lastReportedCurrent = 0;
-        const pollTimer = setInterval(async () => {
-          try {
-            const pRes = await fetch(`/api/tts/progress?seriesId=${targetSeriesId}&episodeId=${ep.id}&total=${totalExpectedSegs}`);
-            const pData = await pRes.json();
-            if (pData && pData.success) {
-              const cur = pData.current || 0;
-              const tot = pData.total || totalExpectedSegs;
-              const epPct = tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 0;
+        const applyTtsProgress = (pData) => {
+          if (!pData || pData.success === false) return;
+          const cur = pData.current || 0;
+          const tot = pData.total || totalExpectedSegs;
+          const epPct = Number.isFinite(pData.progress)
+            ? Math.min(100, pData.progress)
+            : (tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 0);
 
-              setTtsLiveStats((prev) => {
-                const prevStats = prev[ep.id] || { logs: [] };
-                const currentLogs = [...(prevStats.logs || [])];
+          setTtsLiveStats((prev) => {
+            const prevStats = prev[ep.id] || { logs: [] };
+            const currentLogs = [...(prevStats.logs || [])];
 
-                if (cur > lastReportedCurrent) {
-                  lastReportedCurrent = cur;
-                  const lastFilename = pData.lastFile ? pData.lastFile.replace(/\.mp3$/, '') : `ឃ្លា #${cur}`;
-                  currentLogs.push({
-                    time: new Date().toLocaleTimeString(),
-                    progress: epPct,
-                    message: `⚡ សំយោគឃ្លា #${cur}/${tot} រួចរាល់ (${epPct}%) [${lastFilename}]`,
-                  });
-                }
-                if (epPct >= 95 && !pData.isDone && !currentLogs.some((l) => l.message?.includes('FFmpeg Hierarchical'))) {
-                  currentLogs.push({
-                    time: new Date().toLocaleTimeString(),
-                    progress: 95,
-                    message: `🎧 FFmpeg Hierarchical Audio Sync: កំពុងតម្រឹម & ផ្គុំសំឡេងខ្មែរ Master Narration...`,
-                  });
-                }
-                if (pData.isDone && !currentLogs.some((l) => l.message?.includes('Master Narration រួចរាល់'))) {
-                  currentLogs.push({
-                    time: new Date().toLocaleTimeString(),
-                    progress: 100,
-                    message: `✅ Master Narration រួចរាល់ ១០០% (${ep.id}_narration_khmer.mp3)`,
-                  });
-                }
-
-                return {
-                  ...prev,
-                  [ep.id]: {
-                    current: cur,
-                    total: tot,
-                    percent: epPct,
-                    isDone: Boolean(pData.isDone),
-                    logs: currentLogs.slice(-40),
-                  },
-                };
+            if (cur > lastReportedCurrent) {
+              lastReportedCurrent = cur;
+              const lastFilename = pData.lastFile ? pData.lastFile.replace(/\.mp3$/, '') : `ឃ្លា #${cur}`;
+              currentLogs.push({
+                time: new Date().toLocaleTimeString(),
+                progress: epPct,
+                message: `⚡ សំយោគឃ្លា #${cur}/${tot} រួចរាល់ (${epPct}%) [${lastFilename}]`,
               });
             }
-          } catch (_) {}
-        }, 1200);
-        activeTimersRef.current.set(pollTimer, { seriesId: targetSeriesId, episodeId: ep.id });
+            if ((pData.stage === 'syncing' || epPct >= 95) && !pData.isDone && !currentLogs.some((l) => l.message?.includes('FFmpeg Hierarchical'))) {
+              currentLogs.push({
+                time: new Date().toLocaleTimeString(),
+                progress: 95,
+                message: `🎧 FFmpeg Hierarchical Audio Sync: កំពុងតម្រឹម & ផ្គុំសំឡេងខ្មែរ Master Narration...`,
+              });
+            }
+            if ((pData.isDone || pData.status === 'completed') && !currentLogs.some((l) => l.message?.includes('Master Narration រួចរាល់'))) {
+              currentLogs.push({
+                time: new Date().toLocaleTimeString(),
+                progress: 100,
+                message: `✅ Master Narration រួចរាល់ ១០០% (${ep.id}_narration_khmer.mp3)`,
+              });
+            }
+
+            return {
+              ...prev,
+              [ep.id]: {
+                current: cur,
+                total: tot,
+                percent: epPct,
+                isDone: Boolean(pData.isDone || pData.status === 'completed'),
+                logs: currentLogs.slice(-40),
+              },
+            };
+          });
+        };
+        const pollTtsProgress = async () => {
+          try {
+            const pRes = await fetch(`/api/tts/progress?seriesId=${targetSeriesId}&episodeId=${ep.id}&total=${totalExpectedSegs}`);
+            const data = await pRes.json();
+            return {
+              ...data,
+              status: data.isDone || data.stage === 'completed'
+                ? 'completed'
+                : (data.stage === 'error' ? 'error' : (data.isRunning ? 'running' : 'idle')),
+              progress: Number.isFinite(data.progress)
+                ? data.progress
+                : (data.total > 0 ? Math.round((data.current / data.total) * 100) : 0),
+            };
+          } catch {
+            return null;
+          }
+        };
+        const ttsStartedAt = Date.now();
+        const stopTtsProgress = subscribeToStepProgress({
+          step: 'tts',
+          seriesId: targetSeriesId,
+          episodeId: ep.id,
+          minUpdatedAt: ttsStartedAt,
+          poll: pollTtsProgress,
+          onProgress: applyTtsProgress,
+        });
+        activeTimersRef.current.set(stopTtsProgress, { seriesId: targetSeriesId, episodeId: ep.id });
 
         // Build speakerMap if available (skip generic 'តួអង្គ'/'Speaker' collisions, prefer server registry when up-to-date)
         const speakerMap = {};
@@ -2000,8 +2032,8 @@ export default function GeminiRouteModal({
             }),
           });
           const data = await res.json().catch(() => ({}));
-          clearInterval(pollTimer);
-          activeTimersRef.current.delete(pollTimer);
+          stopTtsProgress();
+          activeTimersRef.current.delete(stopTtsProgress);
 
           if (res.ok && data.success) {
             newlyCompletedCount++;
@@ -2031,8 +2063,8 @@ export default function GeminiRouteModal({
             });
           }
         } catch (epErr) {
-          clearInterval(pollTimer);
-          activeTimersRef.current.delete(pollTimer);
+          stopTtsProgress();
+          activeTimersRef.current.delete(stopTtsProgress);
           console.error(`[Batch TTS] Failed for episode ${ep.id}:`, epErr);
           setTtsLiveStats((prev) => {
             const currentLogs = [...(prev[ep.id]?.logs || [])];
@@ -2174,67 +2206,59 @@ export default function GeminiRouteModal({
           [ep.id]: { percent: 5, isDone: false, logs: [initialLog], message: 'AI Deep Learning Stem Separation...', model: 'htdemucs' },
         }));
 
-        // Controlled polling loop at 1200ms with in-flight request lock for real-time Terminal parity
-        let isPolling = false;
-        const demucsPollTimer = setInterval(async () => {
-          if (cancellationRef.current) {
-            clearInterval(demucsPollTimer);
-            activeTimersRef.current.delete(demucsPollTimer);
-            return;
-          }
-          if (isPolling) return;
-          isPolling = true;
-          try {
-            const dpRes = await fetch(`/api/audio/separation-progress?videoPath=${encodeURIComponent(videoRef)}&seriesId=${encodeURIComponent(targetSeriesId)}&episodeId=${encodeURIComponent(ep.id)}`);
-            if (!dpRes.ok) return;
-            const dpData = await dpRes.json();
-            if (dpData && dpData.success && typeof dpData.progress === 'number') {
-              const dPct = Math.min(100, Math.max(5, dpData.progress));
-              setDemucsProgressPercent(dPct);
-              setDemucsLiveStats((prev) => {
-                const prevD = prev[ep.id] || { logs: [] };
-                let mergedLogs = [...(prevD.logs || [])];
-
-                // Synchronize server-side logs directly from backend Demucs process
-                if (Array.isArray(dpData.logs) && dpData.logs.length > 0) {
-                  const seen = new Set(mergedLogs.map((l) => `${l.progress}_${l.message}`));
-                  for (const sLog of dpData.logs) {
-                    const key = `${sLog.progress}_${sLog.message}`;
-                    if (!seen.has(key)) {
-                      mergedLogs.push(sLog);
-                      seen.add(key);
-                    }
-                  }
-                } else {
-                  const lastLog = mergedLogs[mergedLogs.length - 1];
-                  const lastProgress = typeof lastLog?.progress === 'number' ? lastLog.progress : 0;
-                  if (dPct > lastProgress) {
-                    mergedLogs.push({
-                      time: new Date().toLocaleTimeString(),
-                      progress: dPct,
-                      message: `⏳ Demucs Progress: ${dPct}%`,
-                    });
-                  }
-                }
-
-                return {
-                  ...prev,
-                  [ep.id]: {
-                    percent: dPct,
-                    isDone: dpData.status === 'completed' || dPct >= 100,
-                    message: dpData.message || `⏳ Demucs Progress: ${dPct}%`,
-                    model: dpData.model || 'htdemucs',
-                    logs: mergedLogs.slice(-60),
-                  },
-                };
+        const demucsStartedAt = Date.now();
+        const progressKey = `${targetSeriesId}:${ep.id}`;
+        const waitController = new AbortController();
+        demucsWaitControllersRef.current.set(progressKey, waitController);
+        let latestDemucsProgress = null;
+        const applyDemucsProgress = (dpData) => {
+          if (!dpData || typeof dpData.progress !== 'number') return;
+          const dPct = Math.min(100, Math.max(5, dpData.progress));
+          setDemucsProgressPercent(dPct);
+          setDemucsLiveStats((prev) => {
+            const prevD = prev[ep.id] || { logs: [] };
+            const mergedLogs = [...(prevD.logs || [])];
+            const message = dpData.message || `⏳ Demucs Progress: ${dPct}%`;
+            if (!mergedLogs.some((log) => log.progress === dPct && log.message === message)) {
+              mergedLogs.push({
+                time: new Date().toLocaleTimeString(),
+                progress: dPct,
+                message,
               });
             }
-          } catch (_) {}
-          finally {
-            isPolling = false;
+            return {
+              ...prev,
+              [ep.id]: {
+                percent: dPct,
+                isDone: dpData.status === 'completed' || dPct >= 100,
+                message,
+                model: dpData.model || 'htdemucs',
+                logs: mergedLogs.slice(-60),
+              },
+            };
+          });
+        };
+        const pollDemucsProgress = async () => {
+          try {
+            const dpRes = await fetch(`/api/audio/separation-progress?videoPath=${encodeURIComponent(videoRef)}&seriesId=${encodeURIComponent(targetSeriesId)}&episodeId=${encodeURIComponent(ep.id)}`);
+            if (!dpRes.ok) return null;
+            return await dpRes.json();
+          } catch {
+            return null;
           }
-        }, 1200);
-        activeTimersRef.current.set(demucsPollTimer, { seriesId: targetSeriesId, episodeId: ep.id });
+        };
+        const stopDemucsProgress = subscribeToStepProgress({
+          step: 'demucs',
+          seriesId: targetSeriesId,
+          episodeId: ep.id,
+          minUpdatedAt: demucsStartedAt,
+          poll: pollDemucsProgress,
+          onProgress: (progress) => {
+            latestDemucsProgress = progress;
+            applyDemucsProgress(progress);
+          },
+        });
+        activeTimersRef.current.set(stopDemucsProgress, { seriesId: targetSeriesId, episodeId: ep.id });
 
         try {
           let sepResult = null;
@@ -2253,7 +2277,8 @@ export default function GeminiRouteModal({
               }),
             });
             if (cancellationRef.current) {
-              clearInterval(demucsPollTimer);
+              stopDemucsProgress();
+              activeTimersRef.current.delete(stopDemucsProgress);
               break;
             }
             const data = await res.json().catch(() => ({}));
@@ -2280,11 +2305,25 @@ export default function GeminiRouteModal({
           if (!sepResult && !postErrorMsg && !cancellationRef.current) {
             let consecutiveErrors = 0;
             while (!sepResult && !postErrorMsg && !cancellationRef.current) {
-              await new Promise((r) => setTimeout(r, 2000));
-              if (cancellationRef.current) break;
               try {
-                const dpRes = await fetch(`/api/audio/separation-progress?videoPath=${encodeURIComponent(videoRef)}&seriesId=${encodeURIComponent(targetSeriesId)}&episodeId=${encodeURIComponent(ep.id)}`);
-                const dpData = await dpRes.json().catch(() => ({}));
+                const dpData = latestDemucsProgress || await waitForStepProgress({
+                  step: 'demucs',
+                  seriesId: targetSeriesId,
+                  episodeId: ep.id,
+                  timeoutMs: 5000,
+                  poll: pollDemucsProgress,
+                  minUpdatedAt: demucsStartedAt,
+                  signal: waitController.signal,
+                });
+                latestDemucsProgress = null;
+                if (cancellationRef.current) break;
+                if (!dpData) {
+                  consecutiveErrors++;
+                  if (consecutiveErrors >= 4) {
+                    postErrorMsg = 'Backend server unreachable';
+                  }
+                  continue;
+                }
                 consecutiveErrors = 0;
                 if (dpData.status === 'separating') continue;
                 if (dpData.status === 'completed' && dpData.noVocalsUrl) {
@@ -2317,7 +2356,8 @@ export default function GeminiRouteModal({
             }
           }
 
-          clearInterval(demucsPollTimer);
+          stopDemucsProgress();
+          activeTimersRef.current.delete(stopDemucsProgress);
           if (cancellationRef.current) {
             break;
           }
@@ -2368,7 +2408,7 @@ export default function GeminiRouteModal({
             }
           }
         } catch (dErr) {
-          clearInterval(demucsPollTimer);
+          stopDemucsProgress();
           console.error(`[Batch Demucs] Error for ${ep.id}:`, dErr);
           setDemucsLiveStats((prev) => ({
             ...prev,
@@ -2391,8 +2431,10 @@ export default function GeminiRouteModal({
             break;
           }
         } finally {
-          clearInterval(demucsPollTimer);
-          activeTimersRef.current.delete(demucsPollTimer);
+          stopDemucsProgress();
+          activeTimersRef.current.delete(stopDemucsProgress);
+          waitController.abort();
+          demucsWaitControllersRef.current.delete(progressKey);
           setActiveDemucsEpisodeIds((prev) => {
             const next = new Set(prev);
             next.delete(ep.id);

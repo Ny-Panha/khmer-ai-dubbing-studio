@@ -46,6 +46,7 @@ const { createSynchronizedNarrationAudio, parseTimeToSec, autoStretchTtsAudio, g
 const audioSeparationService = require("../services/audioSeparationService");
 const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata } = require("../services/episodeService");
 const { getGeminiClient } = require("../services/geminiService");
+const { emitStepProgress } = require("../utils/stepProgressEvents");
 const {
   findOverflowShortenCandidates,
   autoShortenOverflowingSegments,
@@ -57,6 +58,33 @@ const activeSyncJobs = new Map();
 const activeBatchStages = new Map();
 const autoFitProgressMap = new Map();
 const autoFitAbortMap = new Map();
+
+function publishAutoFitProgress(seriesId, episodeId, entry) {
+  emitStepProgress({
+    seriesId,
+    episodeId,
+    step: "autofit",
+    status: entry?.status || "running",
+    progress: entry?.progress,
+    current: entry?.current,
+    total: entry?.total,
+    message: entry?.message,
+  });
+}
+
+function publishTtsStepProgress(seriesId, episodeId, values) {
+  emitStepProgress({
+    seriesId,
+    episodeId,
+    step: "tts",
+    status: values.status || "running",
+    stage: values.stage,
+    progress: values.progress,
+    current: values.current,
+    total: values.total,
+    message: values.message,
+  });
+}
 
 const interactiveSingleJobs = new Map();
 function singleFlightInteractiveTts(key, generate) {
@@ -1056,6 +1084,7 @@ router.post("/generate-audio", async (req, res) => {
           seriesSpeakerMap,
           seriesId: cleanSeries,
           episodeId: cleanEpisode,
+          deferProgressCompletion: true,
           forceRegen: Boolean(forceRegen),
           // Allow batch Stage 2 TTS to synthesize conflicted-gender segments with their assigned voiceId
           // instead of leaving silent gaps (speakerReviewNeeded warning remains visible for user review).
@@ -1064,6 +1093,13 @@ router.post("/generate-audio", async (req, res) => {
 
         const synthesizedCompleted = (updatedSegments || []).filter((s) => s && (s.audioGenerated || s.ttsStatus === "empty_text" || s.ttsStatus === "skipped_non_speech" || s._failed)).length;
         activeBatchStages.set(batchKey, { stage: "shortening", completed: synthesizedCompleted, total: segments.length });
+        publishTtsStepProgress(cleanSeries, cleanEpisode, {
+          stage: "shortening",
+          progress: 95,
+          current: synthesizedCompleted,
+          total: segments.length,
+          message: "Finalizing voice segments",
+        });
 
         // Post-TTS Auto-Shorten Pass: condense only segments still overflowing slot (>0.15s) or containing Hanzi leaks
         // Allows skipping Gemini AI auto-shorten for Zero-Gemini workflows (e.g. ChatGPT bridge / imported Khmer subtitles)
@@ -1200,6 +1236,13 @@ router.post("/generate-audio", async (req, res) => {
           narrationSynced = true;
         } else if (syncSegments.length > 0) {
           activeBatchStages.set(batchKey, { stage: "syncing", total: segments.length });
+          publishTtsStepProgress(cleanSeries, cleanEpisode, {
+            stage: "syncing",
+            progress: 98,
+            current: segments.length,
+            total: segments.length,
+            message: "Master audio sync",
+          });
           const masterMergeStart = Date.now();
           try {
             await createSynchronizedNarrationAudio(syncSegments, fullAudioPath);
@@ -1294,6 +1337,14 @@ router.post("/generate-audio", async (req, res) => {
           ? `ជោគជ័យ ${validGeneratedCount} ឃ្លា (រំលង ${skippedEmptyCount} ឃ្លា គ្មានអត្ថបទ)`
           : `ជោគជ័យ ${validGeneratedCount} ឃ្លា (100%)`);
 
+      publishTtsStepProgress(cleanSeries, cleanEpisode, {
+        status: failedSegments?.length ? "error" : "completed",
+        stage: "completed",
+        progress: failedSegments?.length ? Math.round((validGeneratedCount / Math.max(1, segments.length)) * 100) : 100,
+        current: validGeneratedCount,
+        total: segments.length,
+        message: failedSegments?.length ? "TTS completed with failed segments" : "TTS complete",
+      });
       return res.json({
         success: true,
         projectName: cleanSeries,
@@ -1987,6 +2038,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
       message: `កំពុងវិភាគសំឡេង ${segments.length} ឃ្លា...`,
       logs: initialLogs,
     });
+    publishAutoFitProgress(seriesId, episodeId, autoFitProgressMap.get(progressKey));
 
     const targetSet = Array.isArray(targetSegmentIds) && targetSegmentIds.length > 0
       ? new Set(targetSegmentIds.map(String))
@@ -2185,6 +2237,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
                 message: `⚡ Auto-Stretch: ${currentDur.toFixed(2)}s ➔ ${newDur.toFixed(2)}s (Slot: ${availableSlot.toFixed(2)}s | Speed: ${cumulativeSpeed.toFixed(2)}x)`,
               });
               if (pEntry.logs.length > 50) pEntry.logs.shift();
+              publishAutoFitProgress(seriesId, episodeId, pEntry);
             }
           } catch (stretchErr) {
             console.warn(`[Auto-Fit Speed] Failed to stretch segment #${seg.id}: ${stretchErr.message}`);
@@ -2243,6 +2296,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
           if (pEntry && processedCount % 10 === 0) {
             pEntry.current = processedCount;
             pEntry.progress = Math.min(82, Math.round((processedCount / Math.max(1, workItems.length)) * 77) + 5);
+            publishAutoFitProgress(seriesId, episodeId, pEntry);
           }
         }
       })
@@ -2261,6 +2315,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
         message: '🛑 បានបញ្ឈប់ Auto-Fit',
         logs: cancelLogs,
       });
+      publishAutoFitProgress(seriesId, episodeId, autoFitProgressMap.get(progressKey));
       return res.status(499).json({ success: false, cancelled: true, error: 'Cancelled by user' });
     }
     autoFitAbortMap.delete(progressKey);
@@ -2290,6 +2345,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
             message: `🎯 Zero-Overlap: តម្រៀប ${placementRes.realignedCount} ឃ្លា (ទាញចូលចន្លោះទំនេរ ${placementRes.leftShiftedCount}, រំកិលស្តាំ ${placementRes.rightNudgedCount}) មិនឱ្យជាន់គ្នាលើ VOICE 1`,
           });
           if (pEntryAlign.logs.length > 50) pEntryAlign.logs.shift();
+          publishAutoFitProgress(seriesId, episodeId, pEntryAlign);
         }
       }
     }
@@ -2362,6 +2418,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
           time: new Date().toLocaleTimeString(),
           message: `🎙️ Hierarchical Audio Sync: Dividing ${updatedSegments.length} segments into batches of 40...`,
         });
+        publishAutoFitProgress(seriesId, episodeId, pEntry);
       }
 
       // Re-sync master narration audio
@@ -2439,6 +2496,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
       message: `✅ Auto-Fit រួចរាល់: បានពន្លឿន ${fittedCount} ឃ្លា${placementRes.realignedCount > 0 ? ` • តម្រៀប ${placementRes.realignedCount} ឃ្លា` : ""}`,
       logs: finalLogs,
     });
+    publishAutoFitProgress(seriesId, episodeId, autoFitProgressMap.get(progressKey));
 
     return res.json({
       success: true,
@@ -2463,6 +2521,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
         time: new Date().toLocaleTimeString(),
         message: `❌ បរាជ័យ: ${error.message}`,
       });
+      publishAutoFitProgress(seriesId, episodeId, pEntryErr);
     }
     return res.status(500).json({ success: false, error: error.message || "Failed to auto-fit speed" });
   }

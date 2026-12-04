@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const { spawn, execSync } = require('child_process');
 const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
 const { registerProcess, unregisterProcess } = require('../utils/processRegistry');
+const { emitStepProgress } = require('../utils/stepProgressEvents');
 
 function resolveFfmpegBinary() {
   try {
@@ -169,6 +170,20 @@ const separationQueue = [];
 // cleanKey (lowercased video basename) -> { jobId, seriesId, episodeId, mediaBase } for exact job attribution
 const separationJobScope = new Map();
 let lastProgressMismatchKey = '';
+
+function setSeparationProgress(cleanKey, progress) {
+  activeSeparationProgress.set(cleanKey, progress);
+  const scope = separationJobScope.get(cleanKey) || {};
+  emitStepProgress({
+    seriesId: scope.seriesId || progress?.seriesId,
+    episodeId: scope.episodeId || progress?.episodeId,
+    step: 'demucs',
+    status: progress?.status || 'running',
+    progress: progress?.progress,
+    message: progress?.message,
+    jobId: progress?.jobId || scope.jobId,
+  });
+}
 
 function scheduleUnrefTimeout(fn, delayMs) {
   const timer = setTimeout(fn, delayMs);
@@ -602,7 +617,7 @@ function finishDemucsWorkerAndProcessQueue() {
           preset: nextPreset.separationPreset,
           isCached: true,
         }));
-        activeSeparationProgress.set(nextJob.cleanKey, {
+        setSeparationProgress(nextJob.cleanKey, {
           progress: 100,
           status: 'completed',
           message: 'Clean BGM រួចរាល់ 100%',
@@ -664,7 +679,7 @@ function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig)
         message: '⚡ Starting FFmpeg Instant Clean BGM (Center-Vocal Cut + Stereo Bass Preservation)...',
       },
     ];
-    activeSeparationProgress.set(cleanKey, {
+    setSeparationProgress(cleanKey, {
       progress: 5,
       status: 'separating',
       message: '⚡ FFmpeg Instant Clean BGM (5s)...',
@@ -757,7 +772,7 @@ function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig)
             message: `⚡ FFmpeg Instant BGM: ${pct}%`,
           });
         }
-        activeSeparationProgress.set(cleanKey, {
+        setSeparationProgress(cleanKey, {
           progress: pct,
           status: 'separating',
           message: `⚡ FFmpeg Instant BGM: ${pct}%`,
@@ -788,7 +803,7 @@ function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig)
 
     child.on('error', (err) => {
       cleanupTemps();
-      activeSeparationProgress.set(cleanKey, {
+      setSeparationProgress(cleanKey, {
         progress: 0,
         status: 'error',
         error: err.message,
@@ -811,7 +826,7 @@ function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig)
         cleanupTemps();
         const tailLines = stderrData.trim().split(/\r?\n/).filter(Boolean).slice(-4).join(' ');
         const errMsg = `FFmpeg Instant Clean BGM exited with code ${code}${tailLines ? `: ${tailLines}` : ''}`;
-        activeSeparationProgress.set(cleanKey, {
+        setSeparationProgress(cleanKey, {
           progress: 0,
           status: 'error',
           error: errMsg,
@@ -836,7 +851,7 @@ function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig)
           try { if (fs.existsSync(destVocals)) fs.unlinkSync(destVocals); } catch (_) {}
           try { if (fs.existsSync(destNoVocals)) fs.unlinkSync(destNoVocals); } catch (_) {}
           const stemErr = `FFmpeg Instant Clean BGM stems failed validation: ${validation.reason}`;
-          activeSeparationProgress.set(cleanKey, {
+          setSeparationProgress(cleanKey, {
             progress: 0,
             status: 'error',
             error: stemErr,
@@ -863,7 +878,7 @@ function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig)
             updatedAt: Date.now(),
           }));
         } catch (_) {}
-        activeSeparationProgress.set(cleanKey, {
+        setSeparationProgress(cleanKey, {
           progress: 100,
           status: 'completed',
           message: `⚡ FFmpeg Instant BGM រួចរាល់ (${processingTimeSec}s)`,
@@ -902,7 +917,7 @@ function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig)
         });
       } catch (err) {
         cleanupTemps();
-        activeSeparationProgress.set(cleanKey, {
+        setSeparationProgress(cleanKey, {
           progress: 0,
           status: 'error',
           error: err.message,
@@ -977,7 +992,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
         message: `🎧 Starting ${presetLabel} separation (Model: ${model}, Multi-Core: ${presetConfig.jobs} jobs × ${presetConfig.threadsPerJob} threads)...`,
       },
     ];
-    activeSeparationProgress.set(cleanKey, {
+    setSeparationProgress(cleanKey, {
       progress: 1,
       status: 'separating',
       message: `Starting ${presetLabel} separation...`,
@@ -1123,7 +1138,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
               message: `⏳ Demucs Progress: ${pct}%${passSuffix}`,
             });
           }
-          activeSeparationProgress.set(cleanKey, {
+          setSeparationProgress(cleanKey, {
             progress: pct,
             status: 'separating',
             message: `Demucs Separation: ${pct}%${passSuffix}`,
@@ -1141,7 +1156,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
     });
 
     child.on('error', (err) => {
-      activeSeparationProgress.set(cleanKey, {
+      setSeparationProgress(cleanKey, {
         progress: 0,
         status: 'error',
         error: err.message,
@@ -1177,7 +1192,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
           cleanDetail = lines.slice(-4).join(' ');
         }
         const errMsg = `Demucs worker exited with code ${code}${cleanDetail ? `: ${cleanDetail}` : ''}`;
-        activeSeparationProgress.set(cleanKey, {
+        setSeparationProgress(cleanKey, {
           progress: 0,
           status: 'error',
           error: errMsg,
@@ -1214,7 +1229,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
             try { if (fs.existsSync(parsed.vocalsPath)) fs.unlinkSync(parsed.vocalsPath); } catch (_) {}
             try { if (fs.existsSync(parsed.noVocalsPath)) fs.unlinkSync(parsed.noVocalsPath); } catch (_) {}
             const stemErr = `Demucs separated stems failed validation: ${validation.reason}`;
-            activeSeparationProgress.set(cleanKey, {
+            setSeparationProgress(cleanKey, {
               progress: 0,
               status: 'error',
               error: stemErr,
@@ -1239,7 +1254,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
               updatedAt: Date.now(),
             }));
           } catch (_) {}
-          activeSeparationProgress.set(cleanKey, {
+          setSeparationProgress(cleanKey, {
             progress: 100,
             status: 'completed',
             message: 'Separation Completed 100%',
@@ -1269,7 +1284,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
           });
         } else {
           const msg = parsed.message || 'Demucs returned non-success status';
-          activeSeparationProgress.set(cleanKey, {
+          setSeparationProgress(cleanKey, {
             progress: 0,
             status: 'error',
             error: msg,
@@ -1281,7 +1296,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
         }
       } catch (parseErr) {
         const msg = `Failed to parse Demucs output: ${parseErr.message}. Output was: ${stdoutData.substring(0, 200)}`;
-        activeSeparationProgress.set(cleanKey, {
+        setSeparationProgress(cleanKey, {
           progress: 0,
           status: 'error',
           error: msg,
@@ -1337,7 +1352,7 @@ async function separateAudio(options = {}) {
   separationJobScope.set(cleanKey, jobScope);
   const existingProg = activeSeparationProgress.get(cleanKey);
   if (force || (existingProg && existingProg.separationPreset && existingProg.separationPreset !== separationPreset)) {
-    activeSeparationProgress.set(cleanKey, {
+    setSeparationProgress(cleanKey, {
       progress: 1,
       status: 'starting',
       message: `Starting ${separationPreset} separation...`,
@@ -1366,7 +1381,7 @@ async function separateAudio(options = {}) {
         ? fs.statSync(cachedNoVocals).size
         : validation.noVocalsSizeBytes;
       console.log(formatSeparationLog('✅ separation-completed', jobScope, { preset: separationPreset, isCached: true, sfxUpgraded: upgraded }));
-      activeSeparationProgress.set(cleanKey, {
+      setSeparationProgress(cleanKey, {
         progress: 100,
         status: 'completed',
         message: 'Clean BGM រួចរាល់ 100%',
@@ -1408,7 +1423,7 @@ async function separateAudio(options = {}) {
         reject,
         enqueuedAt: Date.now(),
       });
-      activeSeparationProgress.set(cleanKey, {
+      setSeparationProgress(cleanKey, {
         progress: 0,
         status: 'queued',
         message: `រង់ចាំក្នុងជួរ (Queued: លេខរៀងទី ${separationQueue.length})...`,
@@ -1522,7 +1537,7 @@ function killSeparationJob(identifier, scope = {}) {
       const cancelErr = new Error('Demucs separation aborted by user');
       cancelErr.name = 'AbortError';
       qJob.reject(cancelErr);
-      activeSeparationProgress.set(qJob.cleanKey, { status: 'cancelled', progress: 0, message: 'បានលុបចោល' });
+      setSeparationProgress(qJob.cleanKey, { status: 'cancelled', progress: 0, message: 'បានលុបចោល' });
     }
 
     // 2. Terminate all active jobs
@@ -1553,7 +1568,7 @@ function killSeparationJob(identifier, scope = {}) {
       const cancelErr = new Error('Demucs separation cancelled by user');
       cancelErr.name = 'AbortError';
       removed.reject(cancelErr);
-      activeSeparationProgress.set(removed.cleanKey, { status: 'cancelled', progress: 0, message: 'បានលុបចោល' });
+      setSeparationProgress(removed.cleanKey, { status: 'cancelled', progress: 0, message: 'បានលុបចោល' });
       // Update remaining queue positions
       separationQueue.forEach((job, idx) => {
         const p = activeSeparationProgress.get(job.cleanKey);

@@ -80,25 +80,126 @@ function resolveVoiceAudioExtent(seg, appliedSpeed, probedDuration) {
   return rawAudioExtent;
 }
 
+const MemoWaveformCanvas = React.memo(function MemoWaveformCanvas({
+  className,
+  peaksArray,
+  color,
+  kind,
+  width,
+  barCount: requestedBarCount,
+}) {
+  const canvasRef = React.useRef(null);
+
+  React.useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return undefined;
+    const draw = () => {
+      const rect = canvas.getBoundingClientRect();
+      const logicalWidth = rect.width;
+      const logicalHeight = rect.height;
+      if (!logicalWidth || !logicalHeight) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const pixelWidth = Math.max(1, Math.round(logicalWidth * dpr));
+      const pixelHeight = Math.max(1, Math.round(logicalHeight * dpr));
+      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+
+      const context = canvas.getContext('2d');
+      if (!context) return;
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+      context.clearRect(0, 0, logicalWidth, logicalHeight);
+      context.fillStyle = color;
+
+      if (kind === 'voice') {
+        const count = Math.min(400, Math.max(4, Math.floor((logicalWidth - 8) / 4)));
+        for (let i = 0; i < count; i++) {
+          const peak = Number(peaksArray[Math.floor(i * peaksArray.length / count)]) || 0;
+          const height = Math.min(100, Math.max(0, peak <= 1 ? peak * 100 : peak)) * logicalHeight / 100;
+          if (height > 0) context.fillRect(4 * i, (logicalHeight - height) / 2, 2, height);
+        }
+        return;
+      }
+
+      if (kind === 'bgm') {
+        const count = peaksArray.length;
+        const barWidth = logicalWidth / Math.max(1, count * 2);
+        for (let i = 0; i < count; i++) {
+          const peak = Number(peaksArray[i]) || 0;
+          const height = Math.min(100, Math.max(8, peak <= 1 ? peak * 100 : peak)) * logicalHeight / 100;
+          context.fillRect(i * logicalWidth / count, (logicalHeight - height) / 2, barWidth, height);
+        }
+        return;
+      }
+
+      const count = requestedBarCount || 0;
+      const gap = 2;
+      const barWidth = Math.max(1.5, Math.min(4, (logicalWidth - gap * (count - 1)) / count));
+      for (let i = 0; i < count; i++) {
+        const peak = Array.isArray(peaksArray) && peaksArray.length > 0
+          ? Number(peaksArray[i % peaksArray.length])
+          : Math.round(28 + 56 * Math.abs(Math.sin((i + 1) * 0.72) * Math.cos((i + 2) * 0.31)));
+        const height = Math.max(18, Math.min(95, Number(peak) || 0)) * logicalHeight / 100;
+        const x = i * (barWidth + gap);
+        const y = (logicalHeight - height) / 2;
+        const radius = Math.min(2, barWidth / 2, height / 2);
+        context.beginPath();
+        if (typeof context.roundRect === 'function') {
+          context.roundRect(x, y, barWidth, height, radius);
+        } else {
+          context.rect(x, y, barWidth, height);
+        }
+        context.fill();
+      }
+    };
+
+    draw();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(draw);
+    observer?.observe(canvas);
+    window.addEventListener('resize', draw);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', draw);
+    };
+  }, [color, kind, peaksArray, requestedBarCount]);
+
+  if (!peaksArray?.length && kind !== 'ad') return null;
+  return (
+    <canvas
+      ref={canvasRef}
+      className={className}
+      aria-hidden="true"
+      style={{ width: width || '100%' }}
+    />
+  );
+}, (previous, next) => (
+  previous.className === next.className &&
+  previous.color === next.color &&
+  previous.kind === next.kind &&
+  previous.width === next.width &&
+  previous.barCount === next.barCount &&
+  previous.peaksArray === next.peaksArray
+));
+
 const MemoizedVoiceWaveformBars = React.memo(function MemoizedVoiceWaveformBars({
   waveformWidthPx,
   peaksArray,
+  isFemale,
 }) {
-  if (!peaksArray?.length) return null;
-  const count = Math.min(400, Math.max(4, Math.floor((waveformWidthPx - 8) / 4)));
-  const bars = [];
-  for (let i = 0; i < count; i++) {
-    const peak = Number(peaksArray[Math.floor(i * peaksArray.length / count)]) || 0;
-    const height = Math.min(100, Math.max(0, peak <= 1 ? peak * 100 : peak));
-    if (height) bars.push(`M${4 * i},${(100 - height) / 2}h2v${height}h-2z`);
-  }
   return (
-    <svg className="voice-waveform-bars" aria-hidden="true" width={waveformWidthPx}
-      viewBox={`0 0 ${waveformWidthPx} 100`} preserveAspectRatio="none">
-      <path className="waveform-bar" d={bars.join(' ')} />
-    </svg>
+    <MemoWaveformCanvas
+      className="voice-waveform-bars"
+      width={waveformWidthPx}
+      peaksArray={peaksArray}
+      color={isFemale ? '#f472b6' : '#60a5fa'}
+      kind="voice"
+    />
   );
-});
+}, (previous, next) => (
+  previous.waveformWidthPx === next.waveformWidthPx &&
+  previous.isFemale === next.isFemale &&
+  previous.peaksArray === next.peaksArray
+));
 
 const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
   videoThumbnails,
@@ -131,31 +232,18 @@ const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
   });
 });
 
-const MemoCleanBgmWaveform = React.memo(function MemoCleanBgmWaveform({ bgmPeaks }) {
+const MemoCleanBgmWaveform = React.memo(function MemoCleanBgmWaveform({ bgmPeaks, color }) {
   const bgmBarCount = Array.isArray(bgmPeaks) ? bgmPeaks.length : 0;
-  const pathData = React.useMemo(() => {
-    if (!bgmBarCount) return '';
-    return bgmPeaks.map((peakVal, i) => {
-      const p = Number(peakVal) || 0;
-      const h = Math.min(100, Math.max(8, p <= 1 ? p * 100 : p));
-      return `M${4 * i},${(100 - h) / 2}h2v${h}h-2z`;
-    }).join(' ');
-  }, [bgmPeaks, bgmBarCount]);
-
   if (bgmBarCount <= 0) {
     return <div className="clean-bgm-baseline" />;
   }
   return (
-    <svg
+    <MemoWaveformCanvas
       className="clean-bgm-waveform-bars"
-      aria-hidden="true"
-      width="100%"
-      height="100%"
-      viewBox={`0 0 ${bgmBarCount * 4} 100`}
-      preserveAspectRatio="none"
-    >
-      <path className="waveform-bar" d={pathData} />
-    </svg>
+      peaksArray={bgmPeaks}
+      color={color}
+      kind="bgm"
+    />
   );
 });
 
@@ -374,6 +462,7 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
                     <MemoizedVoiceWaveformBars
                       waveformWidthPx={waveformWidthPx}
                       peaksArray={peaksArray}
+                      isFemale={isFemale}
                     />
                   )
                 ) : (
@@ -669,15 +758,13 @@ const MemoVideoClipItem = React.memo(function MemoVideoClipItem({
                 clip.hasAudio === false || clip.isMuted ? (
                   <div className="ad-no-audio-strip">🔇 {clip.isMuted ? 'Ad Muted' : 'No Audio'}</div>
                 ) : (
-                  <div className="ad-gold-waveform" aria-hidden="true">
-                    {Array.from({ length: Math.max(8, Math.min(72, Math.floor(clipWidth / 4))) }).map((_, wIdx) => {
-                      const peaks = Array.isArray(clip.waveformPeaks) && clip.waveformPeaks.length > 0 ? clip.waveformPeaks : null;
-                      const hPct = peaks
-                        ? Math.max(18, Math.min(95, peaks[wIdx % peaks.length]))
-                        : Math.round(28 + 56 * Math.abs(Math.sin((wIdx + 1) * 0.72) * Math.cos((wIdx + 2) * 0.31)));
-                      return <span key={wIdx} className="ad-wave-bar" style={{ height: `${hPct}%` }} />;
-                    })}
-                  </div>
+                  <MemoWaveformCanvas
+                    className="ad-gold-waveform"
+                    peaksArray={clip.waveformPeaks}
+                    color="rgba(253, 230, 138, 0.85)"
+                    kind="ad"
+                    barCount={Math.max(8, Math.min(72, Math.floor(clipWidth / 4)))}
+                  />
                 )
               ) : (
                 <MemoVideoFilmstrip
@@ -1947,7 +2034,10 @@ function TimelineTracksCanvas({
                   </div>
                 )}
                 <div className="clip-content-row clean-bgm-content-row">
-                  <MemoCleanBgmWaveform bgmPeaks={bgmPeaks} />
+                  <MemoCleanBgmWaveform
+                    bgmPeaks={bgmPeaks}
+                    color={isCustomBgmActive ? '#a78bfa' : (isCleanBgmReady ? '#34d399' : 'rgba(148, 163, 184, 0.55)')}
+                  />
                 </div>
               </div>
             ) : (

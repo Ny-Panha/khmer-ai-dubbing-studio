@@ -20,6 +20,7 @@ import {
   getEpisodeBrokenSummary,
 } from '../../components/dashboard/geminiRouteHelpers';
 import { shouldSkipNonSpeechTts } from '../../utils/translationQuality';
+import { subscribeToStepProgress, waitForStepProgress } from '../../services/stepProgressStream';
 import {
   STEP_STATUS,
   normalizeDubbingOptions,
@@ -728,16 +729,38 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
 
   let lastReportedCurrent = 0;
   let lastReportedPct = 10;
-  pollTimer = setInterval(async () => {
+  const pollTtsProgress = async () => {
     try {
       const pRes = await fetch(`/api/tts/progress?seriesId=${encodeURIComponent(seriesId)}&episodeId=${encodeURIComponent(ep.id)}&total=${segments.length}`);
-      const pData = await pRes.json();
-      if (pData?.success) {
+      const data = await pRes.json();
+      return data?.success
+        ? {
+            ...data,
+            status: data.isDone || data.stage === 'completed'
+              ? 'completed'
+              : (data.isRunning ? 'running' : (data.isFailed ? 'error' : 'idle')),
+          }
+        : null;
+    } catch (_) {
+      return null;
+    }
+  };
+  const ttsStartedAt = Date.now();
+  pollTimer = subscribeToStepProgress({
+    step: 'tts',
+    seriesId,
+    episodeId: ep.id,
+    minUpdatedAt: ttsStartedAt,
+    poll: pollTtsProgress,
+    onProgress: (pData) => {
+      if (pData) {
         const cur = Math.max(lastReportedCurrent, pData.current || 0);
         const tot = pData.total || segments.length;
-        const rawPct = pData.stage === 'syncing'
+        const rawPct = pData.status === 'completed'
+          ? 100
+          : (pData.stage === 'syncing'
           ? 96
-          : (tot > 0 ? Math.min(95, Math.max(10, Math.round((cur / tot) * 100))) : 15);
+          : (tot > 0 ? Math.min(95, Math.max(10, Math.round((cur / tot) * 100))) : 15));
         const pct = Math.max(lastReportedPct, rawPct);
         lastReportedPct = pct;
         const stageText = pData.stage === 'syncing'
@@ -763,19 +786,19 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
                 current: cur,
                 total: tot,
                 percent: pct,
+                isDone: pData.status === 'completed',
+                isFailed: ['error', 'failed'].includes(pData.status),
                 message: pData.stage === 'syncing'
                   ? '🎧 FFmpeg Hierarchical Sync: កំពុងផ្គុំសំឡេងខ្មែរ Master Narration...'
                   : `កំពុងសំយោគ ${cur}/${tot} ឃ្លា (${pct}%)...`,
                 logs: currentLogs,
-                isDone: false,
-                isFailed: false,
               },
             },
           };
         });
       }
-    } catch (_) {}
-  }, 1200);
+    },
+  });
 
   let ttsRes;
   const epTransSrc = String(ep?.translationSource || ep?.scriptData?.translationSource || ep?.scriptData?.source || '').trim().toLowerCase();
@@ -801,7 +824,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
       signal,
     });
   } finally {
-    if (pollTimer) clearInterval(pollTimer);
+    if (pollTimer) pollTimer();
   }
 
   const isTtsSuccess = Boolean(ttsRes?.success || ttsRes?.alreadyCompleted);
@@ -920,7 +943,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
 
     return createStepResult({ status: STEP_STATUS.COMPLETED, data: ttsRes, count: segments.length });
   } finally {
-    if (pollTimer) clearInterval(pollTimer);
+    if (pollTimer) pollTimer();
     markEpisodeInactive(ep.id);
     updateRunnerState('voice', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));
   }
@@ -987,20 +1010,19 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     },
   }));
 
-  // 1. Start concurrent real-time polling every 1000ms while Demucs worker is in-flight
+  // 1. Stream real-time worker updates; poll only while the shared SSE stream is disconnected.
   let pollTimer = null;
   let lastLoggedDemucsPct = -1;
 
-  const pollDemucs = async () => {
-    try {
-      const prog = await getSeparationProgressApi(videoRef, {
+  const pollDemucsProgress = () => getSeparationProgressApi(videoRef, {
         seriesId,
         episodeId: ep.id,
         separationPreset,
         jobId: sepJobId,
         signal,
       }).catch(() => null);
-      if (prog) {
+  const handleDemucsProgress = (prog) => {
+    if (prog) {
         const presetMatches = !prog.separationPreset || prog.separationPreset === separationPreset;
         const jobMatches = norm.force ? (prog.jobId === sepJobId) : (!prog.jobId || prog.jobId === sepJobId);
         if (!presetMatches || !jobMatches) return;
@@ -1059,12 +1081,17 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
           lastLoggedDemucsPct = pct;
           console.log(`[Clean BGM 🔇] EP${ep.episodeNumber || ep.id}: ${pct}% - ${prog.message || 'កំពុងបំបែកសំឡេង Demucs...'}`);
         }
-      }
-    } catch (_) {}
+    }
   };
 
-  pollDemucs();
-  pollTimer = setInterval(pollDemucs, 1000);
+  pollTimer = subscribeToStepProgress({
+    step: 'demucs',
+    seriesId,
+    episodeId: ep.id,
+    minUpdatedAt: Date.now(),
+    poll: pollDemucsProgress,
+    onProgress: handleDemucsProgress,
+  });
 
   let sepRes = null;
   try {
@@ -1084,7 +1111,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     if (isFatal) throw err;
     console.warn('[DubbingRunner] Separate audio initial POST error, checking progress:', err.message);
   } finally {
-    if (pollTimer) clearInterval(pollTimer);
+    if (pollTimer) pollTimer();
   }
 
   // 2. If separateAudioApi returned without success (e.g. transient timeout or backend reconnect),
@@ -1121,19 +1148,19 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     };
 
     while (!signal?.aborted) {
-      await new Promise((r) => setTimeout(r, 1500));
+      const prog = await waitForStepProgress({
+        step: 'demucs',
+        seriesId,
+        episodeId: ep.id,
+        timeoutMs: 5000,
+        signal,
+        poll: pollDemucsProgress,
+      });
       if (signal?.aborted) {
         await killSeparationApi({ videoPath: videoRef, jobId: sepJobId, seriesId, episodeId: ep.id }).catch(() => {});
         throw new Error('Demucs separation aborted by user');
       }
 
-      const prog = await getSeparationProgressApi(videoRef, {
-        seriesId,
-        episodeId: ep.id,
-        separationPreset,
-        jobId: sepJobId,
-        signal,
-      }).catch(() => null);
       if (prog) {
         unreachableCount = 0;
         const presetMatches = !prog.separationPreset || prog.separationPreset === separationPreset;
@@ -1143,16 +1170,26 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
         if (pct > 0) hadProgress = true;
         updateRunnerState('clean_bgm', { progress: pct });
 
+        let outputProgress = prog;
+        if (prog.status === 'completed' && !prog.noVocalsUrl) {
+          const diskStatus = await getSeparationStatusApi(videoRef, {
+            seriesId,
+            episodeId: ep.id,
+            separationPreset,
+            signal,
+          }).catch(() => null);
+          if (diskStatus?.noVocalsUrl) outputProgress = { ...prog, ...diskStatus };
+        }
         const isFinished = Boolean(
-          prog.noVocalsUrl &&
+          outputProgress.noVocalsUrl &&
           (prog.status === 'completed' || prog.isDone || pct >= 100)
         );
 
         if (isFinished) {
           sepRes = {
             success: true,
-            noVocalsUrl: prog.noVocalsUrl,
-            noVocalsPath: prog.noVocalsPath,
+            noVocalsUrl: outputProgress.noVocalsUrl,
+            noVocalsPath: outputProgress.noVocalsPath,
             separationPreset: prog.separationPreset || separationPreset,
           };
           break;

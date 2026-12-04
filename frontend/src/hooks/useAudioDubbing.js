@@ -13,6 +13,7 @@ import { getSpeakerId, detectSpeakerGender } from '../utils/speakerUtils';
 import { formatTimecode, parseTimeToSeconds } from '../utils/timestampUtils';
 import { splitKhmerTextIntoHalves } from '../utils/khmerTextSplitter';
 import { cleanKhmerText } from '../utils/khmerTextSplitter';
+import { subscribeToStepProgress } from '../services/stepProgressStream';
 import {
   normalizeVoiceSpeedKey,
   normalizeEffectConfigKey,
@@ -224,7 +225,7 @@ const FALLBACK_VOICE_CATALOG = {
       isMounted = false;
       if (retryTimer) clearTimeout(retryTimer);
       if (syncAudioTimeoutRef.current) clearTimeout(syncAudioTimeoutRef.current);
-      if (audioProgressTimerRef.current) clearInterval(audioProgressTimerRef.current);
+      if (audioProgressTimerRef.current) audioProgressTimerRef.current();
     };
   }, []);
 
@@ -2354,7 +2355,7 @@ const FALLBACK_VOICE_CATALOG = {
     setAudioStage('1/3 កំពុងរៀបចំឃ្លាសន្ទនា និង Voice Mapping...');
 
     if (audioProgressTimerRef.current) {
-      clearInterval(audioProgressTimerRef.current);
+      audioProgressTimerRef.current();
       audioProgressTimerRef.current = null;
     }
 
@@ -2429,29 +2430,51 @@ const FALLBACK_VOICE_CATALOG = {
 
       // Start live progress poller to track real percentage & segment count from backend
       if (audioProgressTimerRef.current) {
-        clearInterval(audioProgressTimerRef.current);
+        audioProgressTimerRef.current();
       }
       if (targetSeriesId && targetEpisodeId) {
-        audioProgressTimerRef.current = setInterval(async () => {
+        const pollTtsProgress = async () => {
           try {
             const pRes = await fetch(`/api/tts/progress?seriesId=${encodeURIComponent(targetSeriesId)}&episodeId=${encodeURIComponent(targetEpisodeId)}&total=${validSegments.length}`);
             const pData = await pRes.json();
-            if (pData && pData.success && typeof pData.current === 'number') {
-              const totalCount = pData.total || validSegments.length;
-              const currentCount = totalCount > 0 ? Math.min(totalCount, Math.max(0, pData.current)) : Math.max(0, pData.current);
-              if (pData.stage === 'syncing') {
-                setAudioProgress((prev) => Math.max(prev, 96));
-                setAudioStage('3/3 កំពុង Syncing Master Narration Timeline...');
-              } else {
-                const pct = totalCount > 0 ? Math.min(95, Math.max(12, Math.round((currentCount / totalCount) * 82) + 12)) : 12;
-                setAudioProgress((prev) => Math.max(prev, pct));
-                const realPct = totalCount > 0 ? Math.min(100, Math.round((currentCount / totalCount) * 100)) : 0;
-                setAudioStage(`2/3 Microsoft Edge Neural AI: [${currentCount}/${totalCount} ឃ្លា] (${realPct}%)...`);
-                console.log(`[TTS Progress] 🎙️ ${currentCount}/${totalCount} (${realPct}%) ${pData.lastFile || ''}`);
-              }
+            return pData?.success
+              ? {
+                  ...pData,
+                  status: pData.isDone || pData.stage === 'completed'
+                    ? 'completed'
+                    : (pData.isRunning ? 'running' : (pData.isFailed ? 'error' : 'idle')),
+                }
+              : null;
+          } catch (_) { return null; }
+        };
+        const progressStartedAt = Date.now();
+        audioProgressTimerRef.current = subscribeToStepProgress({
+          step: 'tts',
+          seriesId: targetSeriesId,
+          episodeId: targetEpisodeId,
+          minUpdatedAt: progressStartedAt,
+          poll: pollTtsProgress,
+          onProgress: (pData) => {
+            if (typeof pData.current !== 'number' && pData.status !== 'completed' && pData.status !== 'error') return;
+            const totalCount = pData.total || validSegments.length;
+            const currentCount = totalCount > 0 ? Math.min(totalCount, Math.max(0, pData.current || 0)) : Math.max(0, pData.current || 0);
+            if (pData.status === 'completed') {
+              setAudioProgress(100);
+              setAudioStage('3/3 សំឡេង Master Narration រួចរាល់');
+            } else if (pData.status === 'error') {
+              setAudioStage(pData.message || 'TTS generation failed');
+            } else if (pData.stage === 'syncing') {
+              setAudioProgress((prev) => Math.max(prev, 96));
+              setAudioStage('3/3 កំពុង Syncing Master Narration Timeline...');
+            } else {
+              const pct = totalCount > 0 ? Math.min(95, Math.max(12, Math.round((currentCount / totalCount) * 82) + 12)) : 12;
+              setAudioProgress((prev) => Math.max(prev, pct));
+              const realPct = totalCount > 0 ? Math.min(100, Math.round((currentCount / totalCount) * 100)) : 0;
+              setAudioStage(`2/3 Microsoft Edge Neural AI: [${currentCount}/${totalCount} ឃ្លា] (${realPct}%)...`);
+              console.log(`[TTS Progress] 🎙️ ${currentCount}/${totalCount} (${realPct}%) ${pData.lastFile || ''}`);
             }
-          } catch (_) {}
-        }, 800);
+          },
+        });
       }
 
       const scriptTransSrc = String(scriptData?.translationSource || scriptData?.source || '').trim().toLowerCase();
@@ -2477,7 +2500,7 @@ const FALLBACK_VOICE_CATALOG = {
       });
 
       if (audioProgressTimerRef.current) {
-        clearInterval(audioProgressTimerRef.current);
+        audioProgressTimerRef.current();
         audioProgressTimerRef.current = null;
       }
 
@@ -2586,13 +2609,13 @@ const FALLBACK_VOICE_CATALOG = {
         }, 3000);
       }
     } catch (err) {
-      if (audioProgressTimerRef.current) clearInterval(audioProgressTimerRef.current);
+      if (audioProgressTimerRef.current) audioProgressTimerRef.current();
       setAudioProgress(0);
       setAudioStage('');
       console.error(err);
       alert('Error generating audio: ' + err.message);
     } finally {
-      if (audioProgressTimerRef.current) clearInterval(audioProgressTimerRef.current);
+      if (audioProgressTimerRef.current) audioProgressTimerRef.current();
       setIsGeneratingAudio(false);
       setGeneratingAudioEpisodeId(null);
     }

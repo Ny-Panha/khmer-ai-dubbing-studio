@@ -1062,6 +1062,7 @@ function BatchEpisodeCard({
                   <EpisodeAutoFitProgressCard
                     liveStats={effectiveLiveStats}
                     ep={ep}
+                    seriesId={activeSeries?.id || ep?.seriesId}
                     isCurrentRunning={true}
                     onKill={handleStopAutoFit}
                     onRequestConfirm={openStudioDialog}
@@ -1186,6 +1187,7 @@ function BatchEpisodeCard({
                 <EpisodeDemucsProgressCard
                   liveStats={effectiveLiveStats}
                   ep={ep}
+                  seriesId={activeSeries?.id || ep?.seriesId}
                   isCurrentRunning={true}
                   onKill={handleStopOrKillDemucs}
                   onRequestConfirm={openStudioDialog}
