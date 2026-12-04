@@ -90,6 +90,7 @@ function BatchEpisodeCard({
   onSwitchEpisode,
   onTabChange,
   onRefreshSeries,
+  onRefreshEpisode = null,
   onClose,
 }) {
   const activeJob = jobsByEpisodeId.get(ep.id);
@@ -606,12 +607,13 @@ function BatchEpisodeCard({
                   <AlertTriangle size={13} color="#FBBF24" />
                   <span>Segments មិនទាន់ Save (ចុច Refresh)</span>
                 </span>
-                {typeof onRefreshSeries === 'function' && (
+                {(typeof onRefreshEpisode === 'function' || typeof onRefreshSeries === 'function') && (
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onRefreshSeries();
+                      if (typeof onRefreshEpisode === 'function') onRefreshEpisode();
+                      else onRefreshSeries();
                     }}
                     style={{
                       ...ROW_ACTION_BTN,

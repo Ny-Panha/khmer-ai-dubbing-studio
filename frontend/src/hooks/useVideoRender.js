@@ -39,6 +39,7 @@ export function useVideoRender({
   handleSaveEpisodeBackground = null,
   setAudioOutdated = null,
   refreshSeriesFromServer = null,
+  patchEpisodeInSeries = null,
 }) {
   const [renderedVideo, setRenderedVideo] = useState(null);
   const [isRendering, setIsRendering] = useState(false);
@@ -59,6 +60,8 @@ export function useVideoRender({
   episodeIdRef.current = episodeId;
   const refreshSeriesRef = useRef(refreshSeriesFromServer);
   refreshSeriesRef.current = refreshSeriesFromServer;
+  const patchEpisodeRef = useRef(patchEpisodeInSeries);
+  patchEpisodeRef.current = patchEpisodeInSeries;
   const internalVoiceSettingsRef = useRef(voiceSettings);
   internalVoiceSettingsRef.current = voiceSettings;
   const internalGlobalLogoSettingsRef = useRef(globalLogoSettings);
@@ -125,7 +128,40 @@ export function useVideoRender({
       }
     }
 
-    if (typeof refreshSeriesRef.current === 'function') {
+    if (Array.isArray(job?.outputs) && job.outputs.length > 0 && typeof patchEpisodeRef.current === 'function') {
+      const targetSid = seriesIdRef.current;
+      job.outputs.forEach((out) => {
+        if (!out?.episodeId) return;
+        const resolvedOutRatio =
+          sanitizeAspectRatio(out.aspectRatio) ||
+          sanitizeAspectRatio(job.exportSettings?.aspectRatio) ||
+          inferRenderedAspectRatio(out, null, sanitizeAspectRatio(getLatestVoiceSettings()?.aspectRatio) || '16:9');
+        try {
+          patchEpisodeRef.current(
+            targetSid,
+            out.episodeId,
+            {
+              renderedVideo: {
+                success: true,
+                videoUrl: out.videoUrl,
+                outputVideoUrl: out.outputVideoUrl || out.videoUrl,
+                outputFilename: out.outputFilename,
+                renderedAt: out.renderedAt || job.completedAt || Date.now(),
+                burnedSubtitleOptions: out.burnedSubtitleOptions,
+                downloadUrl: out.downloadUrl,
+                renderTimeSeconds: out.renderTimeSeconds || 0,
+                savedToDownloads: Boolean(out.savedToDownloads),
+                downloadsPath: out.downloadsPath || null,
+                aspectRatio: resolvedOutRatio,
+                youtubeTransform: out.youtubeTransform || job.exportSettings?.youtubeTransform || null,
+              },
+              renderInvalidatedAt: null,
+            },
+            { syncWorkspace: false }
+          );
+        } catch (_) {}
+      });
+    } else if (typeof refreshSeriesRef.current === 'function') {
       try {
         Promise.resolve(refreshSeriesRef.current()).catch(() => {});
       } catch (_) {}

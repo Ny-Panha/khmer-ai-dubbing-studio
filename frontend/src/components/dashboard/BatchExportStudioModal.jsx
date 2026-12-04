@@ -13,6 +13,8 @@ import {
 
 function checkEpHasVideo(ep) {
   return Boolean(
+    ep?.hasVideo ||
+    ep?.video?.hasVideo ||
     ep?.sourceVideoPath ||
     ep?.video?.videoPath ||
     ep?.video?.videoId ||

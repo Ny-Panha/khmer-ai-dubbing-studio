@@ -130,6 +130,62 @@ function prepareEpisode(ep, targetSeries) {
   return { episode: ep, script, registry: activeRegistry, epDur, clips: preparedClips };
 }
 
+function mergeServerSummarySeriesList(prevList, incomingList) {
+  const prevById = new Map((Array.isArray(prevList) ? prevList : []).filter(Boolean).map((s) => [s.id, s]));
+  return (Array.isArray(incomingList) ? incomingList : []).map((srvSeries) => {
+    if (!srvSeries) return srvSeries;
+    const prevSeries = prevById.get(srvSeries.id);
+    if (!prevSeries) return srvSeries;
+
+    const prevEpById = new Map((prevSeries.episodes || []).filter(Boolean).map((ep) => [String(ep.id), ep]));
+    const srvChars = srvSeries.glossary?.characters;
+    const prevChars = prevSeries.glossary?.characters;
+    const mergedGlossary = (Array.isArray(srvChars) && srvChars.length > 0)
+      ? srvSeries.glossary
+      : (Array.isArray(prevChars) && prevChars.length > 0 ? prevSeries.glossary : (srvSeries.glossary || prevSeries.glossary));
+
+    const mergedEpisodes = (srvSeries.episodes || []).map((srvEp) => {
+      if (!srvEp) return srvEp;
+      const prevEp = prevEpById.get(String(srvEp.id));
+      if (!prevEp) return srvEp;
+
+      // Keep already-hydrated heavy payload only when summary state matches server state cleanly
+      if (srvEp.isSummary && !prevEp.isSummary && Array.isArray(prevEp.scriptData?.segments)) {
+        const srvMod = Number(srvEp.lastModified || 0);
+        const prevMod = Number(prevEp.lastModified || 0);
+        const srvScriptAt = Number(srvEp.scriptData?.updatedAt || 0);
+        const prevScriptAt = Number(prevEp.scriptData?.updatedAt || 0);
+        const srvSegs = Number(srvEp.summaryStats?.n ?? srvEp.segmentCount ?? srvEp.scriptData?.totalSegments ?? 0);
+        const prevSegs = prevEp.scriptData.segments.length;
+        const sameFlags =
+          Boolean(srvEp.audioGenerated) === Boolean(prevEp.audioGenerated) &&
+          Boolean(srvEp.audioOutdated) === Boolean(prevEp.audioOutdated) &&
+          Boolean(srvEp.autoFitted) === Boolean(prevEp.autoFitted) &&
+          Boolean(srvEp.isDemucsDone) === Boolean(prevEp.isDemucsDone) &&
+          Boolean(srvEp.renderedVideo) === Boolean(prevEp.renderedVideo);
+        if (sameFlags && srvMod <= prevMod && srvScriptAt <= prevScriptAt && srvSegs === prevSegs) {
+          return {
+            ...prevEp,
+            status: srvEp.status || prevEp.status,
+            title: srvEp.title || prevEp.title,
+            displayTitle: srvEp.displayTitle || prevEp.displayTitle,
+            separationPreset: srvEp.separationPreset || prevEp.separationPreset,
+            separationPresetsReady: srvEp.separationPresetsReady || prevEp.separationPresetsReady,
+            isSummary: false,
+          };
+        }
+      }
+      return srvEp;
+    });
+
+    return {
+      ...srvSeries,
+      glossary: mergedGlossary,
+      episodes: mergedEpisodes,
+    };
+  });
+}
+
 const episodeEtags = new WeakMap();
 
 async function fetchEpisode(seriesId, episodeId, signal, priority, previous) {
@@ -228,7 +284,7 @@ export function useSeriesManager({
     let entry = cache.get(key);
     if (!entry || entry.record !== record || entry.glossary !== series?.glossary || fullEpisode) {
       entry = { ...prepareEpisode(fullEpisode || record, series), record, glossary: series?.glossary,
-        complete: Boolean(fullEpisode || (!compactEpisodes.current.has(record) && !(record.scriptData?.totalSegments > (record.scriptData?.segments?.length || 0)))) };
+        complete: Boolean(fullEpisode || (!record.isSummary && !compactEpisodes.current.has(record) && !(record.scriptData?.totalSegments > (record.scriptData?.segments?.length || 0)))) };
     }
     cache.delete(key);
     cache.set(key, entry);
@@ -273,7 +329,7 @@ export function useSeriesManager({
     const resolvedSeriesId = explicitSeriesId || activeSeriesIdRef.current || getActiveSeriesId();
 
     // If episode has no video yet (e.g. freshly created or reset episode), purge workspace cleanly
-    if (!ep.video) {
+    if (!ep.video && !(ep.isSummary && ep.hasVideo)) {
       if (cb.handleClearVideo) {
         cb.handleClearVideo();
       } else {
@@ -308,6 +364,11 @@ export function useSeriesManager({
           })
         );
       }
+      return;
+    }
+
+    // Wait for full episode fetch instead of overwriting workspace with incomplete summary record
+    if (ep.isSummary && !ep.video?.videoUrl && !ep.videoFile && !Array.isArray(ep.scriptData?.segments)) {
       return;
     }
 
@@ -496,9 +557,9 @@ export function useSeriesManager({
     // Recover captured edits before the initial server read so reload displays the persisted version.
     restorePendingEpisodeSyncs()
       .then(() => flushAllPendingTimelinePersists())
-      .then(() => fetch('/api/series'))
+      .then(() => fetch('/api/series?summary=1'))
       .then((res) => res.json())
-      .then((data) => {
+      .then(async (data) => {
         if (cancelled || initialSequence !== switchSeriesSeqRef.current) return;
         if (data?.success && Array.isArray(data.series)) {
           if (data.series.length === 0) {
@@ -517,10 +578,11 @@ export function useSeriesManager({
             } catch (_) {}
             applyEpisodeToWorkspace(freshSeries.episodes[0], freshSeries.id);
           } else {
-            const serverList = sanitizeAndHealSeriesList(data.series);
+            const summaryList = sanitizeAndHealSeriesList(data.series);
+            const mergedList = mergeServerSummarySeriesList(latestSeriesListRef.current, summaryList);
             const currentStoredId = getActiveSeriesId();
             const resolvedSeriesId = currentStoredId || storedSeriesId || series?.id;
-            const targetSeries = serverList.find((s) => s.id === resolvedSeriesId) || serverList[0];
+            const targetSeries = mergedList.find((s) => s.id === resolvedSeriesId) || mergedList[0];
             const userMovedOffInitial = activeEpisodeIdRef.current && activeEpisodeIdRef.current !== episode?.id;
             const preferredEpId = userMovedOffInitial
               ? activeEpisodeIdRef.current
@@ -540,13 +602,52 @@ export function useSeriesManager({
               activeEpisodeIdRef.current = targetEp.id;
             }
 
-            setSeriesList(serverList);
+            setSeriesList(mergedList);
             try {
-              saveSeriesList(serverList);
+              saveSeriesList(mergedList);
             } catch (_) {}
 
-            if (targetEp) {
+            if (targetEp && !targetEp.isSummary && Array.isArray(targetEp.scriptData?.segments)) {
               applyEpisodeToWorkspace(targetEp, targetSeries?.id);
+            }
+
+            // Hydrate active series glossary + ONLY the single active Studio episode on startup
+            if (targetSeries && targetEp) {
+              try {
+                const needGlossary = !Array.isArray(targetSeries.glossary?.characters) || targetSeries.glossary.characters.length === 0;
+                const needFullEp = Boolean(targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments));
+                const [seriesSumRes, fullEp] = await Promise.all([
+                  needGlossary
+                    ? fetch(`/api/series/${encodeURIComponent(targetSeries.id)}?summary=1&includeGlossary=1`).then((r) => r.json()).catch(() => null)
+                    : Promise.resolve(null),
+                  needFullEp
+                    ? fetchEpisode(targetSeries.id, targetEp.id, undefined, 'high', targetEp).catch(() => null)
+                    : Promise.resolve(null),
+                ]);
+                if (cancelled || initialSequence !== switchSeriesSeqRef.current) return;
+                const serverGlossary = seriesSumRes?.success && seriesSumRes.series?.glossary ? seriesSumRes.series.glossary : null;
+                if (serverGlossary || fullEp) {
+                  setSeriesList((prevList) => {
+                    const nextList = (prevList || []).map((s) => {
+                      if (s.id !== targetSeries.id) return s;
+                      return {
+                        ...s,
+                        ...(serverGlossary ? { glossary: serverGlossary } : {}),
+                        episodes: (s.episodes || []).map((item) => (
+                          item.id === targetEp.id && fullEp ? { ...fullEp, isSummary: false } : item
+                        )),
+                      };
+                    });
+                    try { saveSeriesList(nextList); } catch (_) {}
+                    return nextList;
+                  });
+                }
+                if (fullEp) {
+                  applyEpisodeToWorkspace(fullEp, targetSeries.id);
+                } else if (!targetEp.isSummary) {
+                  applyEpisodeToWorkspace(targetEp, targetSeries.id);
+                }
+              } catch (_) {}
             }
           }
         }
@@ -813,16 +914,18 @@ export function useSeriesManager({
       // 2. Resolve and load the target before publishing it as the active workspace.
       let targetSeries = (latestSeriesListRef.current || []).find((s) => s.id === targetSeriesId);
       try {
-        const res = await fetch(`/api/series/${encodeURIComponent(targetSeriesId)}`);
+        const res = await fetch(`/api/series/${encodeURIComponent(targetSeriesId)}?summary=1&includeGlossary=1`);
         const data = await res.json();
         if (switchSeriesSeqRef.current !== currentSeq) return;
         if (data?.success && data.series) {
           targetSeries = data.series;
           setSeriesList((prev) => {
+            const merged = mergeServerSummarySeriesList(prev, [data.series]);
+            const mergedTarget = merged.find((s) => s.id === data.series.id) || data.series;
             const exists = (prev || []).some((s) => s.id === data.series.id);
             const updated = exists
-              ? prev.map((s) => (s.id === data.series.id ? data.series : s))
-              : [...(prev || []), data.series];
+              ? (prev || []).map((s) => (s.id === data.series.id ? mergedTarget : s))
+              : [...(prev || []), mergedTarget];
             try { saveSeriesList(updated); } catch (_) {}
             return updated;
           });
@@ -831,15 +934,16 @@ export function useSeriesManager({
 
       if (switchSeriesSeqRef.current !== currentSeq) return;
 
-      // Refresh full list from server
+      // Refresh lightweight summary list from server
       try {
-        const allRes = await fetch('/api/series');
+        const allRes = await fetch('/api/series?summary=1');
         const allData = await allRes.json();
         if (switchSeriesSeqRef.current === currentSeq && allData?.success && Array.isArray(allData.series)) {
           const healed = sanitizeAndHealSeriesList(allData.series);
-          setSeriesList(healed);
-          try { saveSeriesList(healed); } catch (_) {}
-          targetSeries = healed.find((s) => s.id === targetSeriesId) || targetSeries;
+          const mergedAll = mergeServerSummarySeriesList(latestSeriesListRef.current, healed);
+          setSeriesList(mergedAll);
+          try { saveSeriesList(mergedAll); } catch (_) {}
+          targetSeries = mergedAll.find((s) => s.id === targetSeriesId) || targetSeries;
         }
       } catch (_) {}
 
@@ -856,7 +960,7 @@ export function useSeriesManager({
       // 3. Remember and restore the last selected episode for target series (not just index 0)
       const targetEpisodes = Array.isArray(targetSeries?.episodes) ? targetSeries.episodes : [];
       const rememberedEpId = getActiveEpisodeIdForSeries(targetSeriesId);
-      const targetEp = (rememberedEpId && targetEpisodes.find((e) => String(e.id) === String(rememberedEpId))) || targetEpisodes[0] || null;
+      let targetEp = (rememberedEpId && targetEpisodes.find((e) => String(e.id) === String(rememberedEpId))) || targetEpisodes[0] || null;
 
       if (targetEp) {
         setActiveEpisodeId(targetEp.id);
@@ -864,6 +968,24 @@ export function useSeriesManager({
         activeEpisodeIdRef.current = targetEp.id;
         activeSeriesIdRef.current = targetSeries.id;
         setActiveEpisodeIdForSeries(targetSeries.id, targetEp.id);
+        if (targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments)) {
+          try {
+            const fullEp = await fetchEpisode(targetSeries.id, targetEp.id, undefined, 'high', targetEp);
+            if (switchSeriesSeqRef.current !== currentSeq) return;
+            if (fullEp) {
+              targetEp = { ...fullEp, isSummary: false };
+              setSeriesList((prev) => {
+                const next = (prev || []).map((s) => (
+                  s.id === targetSeries.id
+                    ? { ...s, episodes: (s.episodes || []).map((e) => (e.id === targetEp.id ? targetEp : e)) }
+                    : s
+                ));
+                try { saveSeriesList(next); } catch (_) {}
+                return next;
+              });
+            }
+          } catch (_) {}
+        }
         applyEpisodeToWorkspace(targetEp, targetSeries.id);
       } else {
         setActiveEpisodeId(null);
@@ -1173,22 +1295,168 @@ export function useSeriesManager({
     applyEpisodeToWorkspace(freshSeries.episodes[0]);
   }, [applyEpisodeToWorkspace]);
 
-  // 8a. Server-truth sync: refresh full series list from backend disk
+  // 8a. Server-truth sync: merge lightweight server summaries without discarding active heavy workspace data
+  const syncActiveWorkspaceIfNeeded = useCallback((currentActiveEp, prevActiveEp) => {
+    if (!currentActiveEp) return;
+    if (currentActiveEp.isSummary && !Array.isArray(currentActiveEp.scriptData?.segments)) return;
+
+    const prevSegLen = Array.isArray(prevActiveEp?.scriptData?.segments) ? prevActiveEp.scriptData.segments.length : 0;
+    const prevUpdatedAt = Number(prevActiveEp?.scriptData?.updatedAt || 0);
+    const workspaceSegs = Array.isArray(latestScriptDataRef.current?.segments) ? latestScriptDataRef.current.segments : [];
+    const workspaceSegLen = workspaceSegs.length;
+    const workspaceUpdatedAt = Number(latestScriptDataRef.current?.updatedAt || 0);
+    const workspaceAudioCount = workspaceSegs.filter((s) => Boolean(s?.audioUrl || s?.audioFile || s?.audioPath)).length;
+
+    const serverSegs = Array.isArray(currentActiveEp?.scriptData?.segments) ? currentActiveEp.scriptData.segments : [];
+    const nextSegLen = serverSegs.length;
+    const serverAudioCount = serverSegs.filter((s) => Boolean(s?.audioUrl || s?.audioFile || s?.audioPath)).length;
+    const nextUpdatedAt = Number(currentActiveEp?.scriptData?.updatedAt || 0);
+    const workspaceMissingServerAudio = serverAudioCount !== workspaceAudioCount && serverAudioCount > 0;
+    const serverOlderThanWorkspace =
+      !workspaceMissingServerAudio &&
+      Boolean(currentActiveEp?.scriptData) &&
+      workspaceUpdatedAt > nextUpdatedAt &&
+      nextUpdatedAt > 0 &&
+      workspaceSegLen > 0;
+    const serverRv = sanitizeRenderedVideo(currentActiveEp?.renderedVideo);
+    const prevRv = sanitizeRenderedVideo(prevActiveEp?.renderedVideo);
+    const serverRvUrl = typeof serverRv === 'string' ? serverRv : (serverRv?.outputVideoUrl || serverRv?.videoUrl || null);
+    const prevRvUrl = typeof prevRv === 'string' ? prevRv : (prevRv?.outputVideoUrl || prevRv?.videoUrl || null);
+    const videoChanged = Boolean(
+      currentActiveEp && (
+        (currentActiveEp.video?.videoId || null) !== (prevActiveEp?.video?.videoId || null) ||
+        (currentActiveEp.video?.videoUrl || null) !== (prevActiveEp?.video?.videoUrl || null) ||
+        (currentActiveEp.videoFile || null) !== (prevActiveEp?.videoFile || null) ||
+        (currentActiveEp.sourceVideoPath || null) !== (prevActiveEp?.sourceVideoPath || null) ||
+        (currentActiveEp.duration && prevActiveEp?.duration && Math.abs(currentActiveEp.duration - prevActiveEp.duration) > 1)
+      )
+    );
+    const audioOrBgmChanged = Boolean(
+      currentActiveEp && (
+        workspaceMissingServerAudio ||
+        Boolean(currentActiveEp.audioGenerated) !== Boolean(prevActiveEp?.audioGenerated) ||
+        Boolean(currentActiveEp.audioOutdated) !== Boolean(prevActiveEp?.audioOutdated) ||
+        Boolean(currentActiveEp.autoFitted) !== Boolean(prevActiveEp?.autoFitted) ||
+        Boolean(currentActiveEp.isDemucsDone) !== Boolean(prevActiveEp?.isDemucsDone) ||
+        (currentActiveEp.fullAudioUrl || null) !== (prevActiveEp?.fullAudioUrl || null) ||
+        (currentActiveEp.cleanBgmPath || null) !== (prevActiveEp?.cleanBgmPath || null) ||
+        (currentActiveEp.separationPreset || null) !== (prevActiveEp?.separationPreset || null) ||
+        serverRvUrl !== prevRvUrl ||
+        (currentActiveEp.bgmAudioUrl && currentActiveEp.bgmAudioUrl !== prevActiveEp?.bgmAudioUrl)
+      )
+    );
+    if (
+      currentActiveEp &&
+      !serverOlderThanWorkspace &&
+      (nextSegLen > 0 || audioOrBgmChanged || videoChanged) &&
+      (workspaceSegLen === 0 || nextSegLen !== prevSegLen || nextUpdatedAt > prevUpdatedAt || audioOrBgmChanged || videoChanged)
+    ) {
+      applyEpisodeToWorkspace(currentActiveEp);
+    }
+  }, [applyEpisodeToWorkspace]);
+
+  // Patch a single episode in state without refetching the entire 55-episode series JSON
+  const patchEpisodeInSeries = useCallback((targetSeriesId, targetEpisodeId, patchOrUpdater, options = {}) => {
+    const sId = targetSeriesId || activeSeriesIdRef.current;
+    if (!sId || !targetEpisodeId) return null;
+
+    let prevTargetEp = null;
+    let patchedTargetEp = null;
+
+    setSeriesList((prevList) => {
+      const list = Array.isArray(prevList) ? prevList : [];
+      const nextList = list.map((s) => {
+        if (s.id !== sId) return s;
+        let changed = false;
+        const nextEpisodes = (s.episodes || []).map((ep) => {
+          if (String(ep.id) !== String(targetEpisodeId)) return ep;
+          changed = true;
+          prevTargetEp = ep;
+          const nextPatch = typeof patchOrUpdater === 'function' ? patchOrUpdater(ep) : patchOrUpdater;
+          if (!nextPatch || typeof nextPatch !== 'object') return ep;
+
+          const hasFullPatchScriptSegs = Array.isArray(nextPatch.scriptData?.segments);
+          const mergedScriptData = nextPatch.scriptData !== undefined
+            ? (nextPatch.scriptData && typeof nextPatch.scriptData === 'object'
+                ? {
+                    ...(ep.scriptData || {}),
+                    ...nextPatch.scriptData,
+                    updatedAt: nextPatch.scriptData.updatedAt || Date.now(),
+                  }
+                : nextPatch.scriptData)
+            : ep.scriptData;
+
+          const merged = {
+            ...ep,
+            ...nextPatch,
+            scriptData: mergedScriptData,
+            lastModified: Math.max(Number(ep.lastModified || 0), Number(nextPatch.lastModified || 0), Date.now()),
+          };
+
+          if (hasFullPatchScriptSegs || Array.isArray(merged.scriptData?.segments)) {
+            merged.isSummary = false;
+            delete merged.summaryStats;
+            const segLen = merged.scriptData.segments.length;
+            merged.segmentCount = segLen;
+            merged.hasScript = segLen > 0;
+            if (merged.scriptData) {
+              merged.scriptData.totalSegments = segLen;
+              merged.scriptData.hasScript = segLen > 0;
+            }
+          }
+          patchedTargetEp = merged;
+          return merged;
+        });
+        return changed ? { ...s, episodes: nextEpisodes } : s;
+      });
+      try { saveSeriesList(nextList); } catch (_) {}
+      return nextList;
+    });
+
+    if (
+      patchedTargetEp &&
+      options.syncWorkspace !== false &&
+      String(sId) === String(activeSeriesIdRef.current) &&
+      String(targetEpisodeId) === String(activeEpisodeIdRef.current)
+    ) {
+      syncActiveWorkspaceIfNeeded(patchedTargetEp, prevTargetEp);
+    }
+
+    return patchedTargetEp;
+  }, [syncActiveWorkspaceIfNeeded]);
+
+  // Fetch and patch ONLY a single episode from server (no 45MB full-series download)
+  const refreshEpisodeFromServer = useCallback(async (targetSeriesId, targetEpisodeId, options = {}) => {
+    const sId = targetSeriesId || activeSeriesIdRef.current;
+    const epId = targetEpisodeId || activeEpisodeIdRef.current;
+    if (!sId || !epId) return null;
+    try {
+      const serverEp = await fetchEpisode(sId, epId, undefined, 'high', null);
+      if (!serverEp) return null;
+      return patchEpisodeInSeries(sId, epId, { ...serverEp, isSummary: false }, options);
+    } catch (err) {
+      console.warn('[useSeriesManager] refreshEpisodeFromServer error:', err?.message || err);
+      return null;
+    }
+  }, [patchEpisodeInSeries]);
+
   const fetchAllSeriesFromServer = async (explicitList = null) => {
     if (Array.isArray(explicitList)) {
       const healed = sanitizeAndHealSeriesList(explicitList);
-      setSeriesList(healed);
-      try { saveSeriesList(healed); } catch (_) {}
-      return healed;
+      const merged = mergeServerSummarySeriesList(latestSeriesListRef.current, healed);
+      setSeriesList(merged);
+      try { saveSeriesList(merged); } catch (_) {}
+      return merged;
     }
     try {
-      const res = await fetch('/api/series');
+      const res = await fetch('/api/series?summary=1');
       const data = await res.json();
       if (data?.success && Array.isArray(data.series)) {
         const healed = sanitizeAndHealSeriesList(data.series);
-        setSeriesList(healed);
-        try { saveSeriesList(healed); } catch (_) {}
-        return healed;
+        const merged = mergeServerSummarySeriesList(latestSeriesListRef.current, healed);
+        setSeriesList(merged);
+        try { saveSeriesList(merged); } catch (_) {}
+        return merged;
       }
     } catch (err) {
       console.warn('[useSeriesManager] fetchAllSeriesFromServer error:', err);
@@ -1196,103 +1464,48 @@ export function useSeriesManager({
     return null;
   };
 
-  // 8. Server-truth sync: manual or triggered refresh from backend disk
+  // 8. Server-truth sync: lightweight summary refresh + single active episode hydration
   const refreshSeriesFromServer = useCallback(async () => {
     const seq = switchSeriesSeqRef.current;
-    // Snapshot previous active episode BEFORE fetchAllSeriesFromServer mutates seriesList/latestSeriesListRef
     const preFetchSeries = (latestSeriesListRef.current || []).find((s) => s.id === activeSeriesIdState);
     const preFetchActiveEp = (preFetchSeries?.episodes || []).find((e) => e.id === activeEpisodeIdRef.current);
 
-    // Refresh full series list from disk so newly created series are available.
     const refreshedList = await fetchAllSeriesFromServer();
     if (seq !== switchSeriesSeqRef.current || activeSeriesIdRef.current !== activeSeriesIdState) return;
 
     if (!activeSeriesIdState) return;
     try {
-      // Avoid a redundant second 40MB+ fetch when GET /api/series already returned the active series.
       let targetServerSeries = Array.isArray(refreshedList)
         ? refreshedList.find((s) => s && s.id === activeSeriesIdState)
         : null;
-      if (!targetServerSeries) {
-        const res = await fetch(`/api/series/${encodeURIComponent(activeSeriesIdState)}`);
+      if (!targetServerSeries || !targetServerSeries.glossary?.characters?.length) {
+        const res = await fetch(`/api/series/${encodeURIComponent(activeSeriesIdState)}?summary=1&includeGlossary=1`);
         const data = await res.json();
         if (data?.success && data.series) {
-          targetServerSeries = data.series;
+          const [healedSingle] = sanitizeAndHealSeriesList([data.series]) || [data.series];
+          const mergedSingle = mergeServerSummarySeriesList(latestSeriesListRef.current, [healedSingle])[0];
+          targetServerSeries = mergedSingle;
+          setSeriesList((prevList) => {
+            const next = (prevList || []).map((s) => (s.id === mergedSingle.id ? mergedSingle : s));
+            try { saveSeriesList(next); } catch (_) {}
+            return next;
+          });
         }
       }
       if (targetServerSeries) {
         if (seq !== switchSeriesSeqRef.current || activeSeriesIdRef.current !== activeSeriesIdState) return;
-        const [healedSeries] = sanitizeAndHealSeriesList([targetServerSeries]) || [targetServerSeries];
-        const prevActiveEp = preFetchActiveEp || ((latestSeriesListRef.current || []).find((s) => s.id === healedSeries.id)?.episodes || []).find((e) => e.id === activeEpisodeIdRef.current);
-        const prevSegLen = Array.isArray(prevActiveEp?.scriptData?.segments) ? prevActiveEp.scriptData.segments.length : 0;
-        const prevUpdatedAt = Number(prevActiveEp?.scriptData?.updatedAt || 0);
-        const workspaceSegs = Array.isArray(latestScriptDataRef.current?.segments) ? latestScriptDataRef.current.segments : [];
-        const workspaceSegLen = workspaceSegs.length;
-        const workspaceUpdatedAt = Number(latestScriptDataRef.current?.updatedAt || 0);
-        const workspaceAudioCount = workspaceSegs.filter((s) => Boolean(s?.audioUrl || s?.audioFile || s?.audioPath)).length;
-
-        setSeriesList((prevList) => {
-          const listToUpdate = Array.isArray(prevList) && prevList.length > 0 ? prevList : [healedSeries];
-          const exists = listToUpdate.some((s) => s.id === healedSeries.id);
-          const updated = exists
-            ? listToUpdate.map((s) => (s.id === healedSeries.id ? healedSeries : s))
-            : [...listToUpdate, healedSeries];
-          try {
-            saveSeriesList(updated);
-          } catch (_) {}
-          return updated;
-        });
-
-        const currentActiveEp = (healedSeries.episodes || []).find((e) => e.id === activeEpisodeIdRef.current);
-        const serverSegs = Array.isArray(currentActiveEp?.scriptData?.segments) ? currentActiveEp.scriptData.segments : [];
-        const nextSegLen = serverSegs.length;
-        const serverAudioCount = serverSegs.filter((s) => Boolean(s?.audioUrl || s?.audioFile || s?.audioPath)).length;
-        const nextUpdatedAt = Number(currentActiveEp?.scriptData?.updatedAt || 0);
-        const workspaceMissingServerAudio = serverAudioCount !== workspaceAudioCount && serverAudioCount > 0;
-        const serverOlderThanWorkspace =
-          !workspaceMissingServerAudio &&
-          Boolean(currentActiveEp?.scriptData) &&
-          workspaceUpdatedAt > nextUpdatedAt &&
-          nextUpdatedAt > 0 &&
-          workspaceSegLen > 0;
-        const serverRv = sanitizeRenderedVideo(currentActiveEp?.renderedVideo);
-        const prevRv = sanitizeRenderedVideo(prevActiveEp?.renderedVideo);
-        const serverRvUrl = typeof serverRv === 'string' ? serverRv : (serverRv?.outputVideoUrl || serverRv?.videoUrl || null);
-        const prevRvUrl = typeof prevRv === 'string' ? prevRv : (prevRv?.outputVideoUrl || prevRv?.videoUrl || null);
-        const videoChanged = Boolean(
-          currentActiveEp && (
-            (currentActiveEp.video?.videoId || null) !== (prevActiveEp?.video?.videoId || null) ||
-            (currentActiveEp.video?.videoUrl || null) !== (prevActiveEp?.video?.videoUrl || null) ||
-            (currentActiveEp.videoFile || null) !== (prevActiveEp?.videoFile || null) ||
-            (currentActiveEp.sourceVideoPath || null) !== (prevActiveEp?.sourceVideoPath || null) ||
-            (currentActiveEp.duration && prevActiveEp?.duration && Math.abs(currentActiveEp.duration - prevActiveEp.duration) > 1)
-          )
-        );
-        const audioOrBgmChanged = Boolean(
-          currentActiveEp && (
-            workspaceMissingServerAudio ||
-            Boolean(currentActiveEp.audioGenerated) !== Boolean(prevActiveEp?.audioGenerated) ||
-            Boolean(currentActiveEp.audioOutdated) !== Boolean(prevActiveEp?.audioOutdated) ||
-            Boolean(currentActiveEp.autoFitted) !== Boolean(prevActiveEp?.autoFitted) ||
-            Boolean(currentActiveEp.isDemucsDone) !== Boolean(prevActiveEp?.isDemucsDone) ||
-            (currentActiveEp.fullAudioUrl || null) !== (prevActiveEp?.fullAudioUrl || null) ||
-            (currentActiveEp.cleanBgmPath || null) !== (prevActiveEp?.cleanBgmPath || null) ||
-            (currentActiveEp.separationPreset || null) !== (prevActiveEp?.separationPreset || null) ||
-            serverRvUrl !== prevRvUrl ||
-            (currentActiveEp.bgmAudioUrl && currentActiveEp.bgmAudioUrl !== prevActiveEp?.bgmAudioUrl)
-          )
-        );
-        if (
-          currentActiveEp &&
-          !serverOlderThanWorkspace &&
-          (nextSegLen > 0 || audioOrBgmChanged || videoChanged) &&
-          (workspaceSegLen === 0 || nextSegLen !== prevSegLen || nextUpdatedAt > prevUpdatedAt || audioOrBgmChanged || videoChanged)
-        ) {
-          applyEpisodeToWorkspace(currentActiveEp);
+        const activeEpId = activeEpisodeIdRef.current;
+        let currentActiveEp = (targetServerSeries.episodes || []).find((e) => e.id === activeEpId);
+        if (activeEpId && currentActiveEp && (currentActiveEp.isSummary || Number(currentActiveEp.lastModified || 0) > Number(preFetchActiveEp?.lastModified || 0))) {
+          const hydrated = await refreshEpisodeFromServer(activeSeriesIdState, activeEpId, { syncWorkspace: false });
+          if (seq !== switchSeriesSeqRef.current || activeSeriesIdRef.current !== activeSeriesIdState) return;
+          if (hydrated) currentActiveEp = hydrated;
         }
+        syncActiveWorkspaceIfNeeded(currentActiveEp, preFetchActiveEp);
       }
+
     } catch (_) {}
-  }, [activeSeriesIdState, applyEpisodeToWorkspace]);
+  }, [activeSeriesIdState, refreshEpisodeFromServer, syncActiveWorkspaceIfNeeded]);
 
   // Get series glossary (characters and terms from EP1 or entire series)
   const seriesGlossary = activeSeries?.glossary || { characters: [], terms: [] };
@@ -1370,6 +1583,8 @@ export function useSeriesManager({
     seriesGlossary,
     refreshSeriesFromServer,
     fetchAllSeriesFromServer,
+    patchEpisodeInSeries,
+    refreshEpisodeFromServer,
     handleSwitchSeries,
     handleSwitchEpisode,
     handleCreateEpisode,

@@ -8,6 +8,7 @@ const { uploadsDir, sanitizeProjectName, sanitizeEpisodeId, isSafeUploadPath } =
 const {
   getSeriesMetadata,
   getSeriesCacheStamp,
+  buildSeriesSummary,
   updateSeriesMetadata,
   withSeriesMetadataLock,
   syncSeriesMetadataSafely,
@@ -143,8 +144,9 @@ router.get("/", async (req, res) => {
       .filter((ent) => ent.isDirectory())
       .sort((a, b) => a.name.localeCompare(b.name));
 
+    const summaryOnly = req.query.summary === "1" || req.query.summary === "true";
     const stamps = entries.map((ent) => getSeriesCacheStamp(ent.name, { projectsDir }));
-    const compositeEtag = 'W/"' + createHash("sha1").update(stamps.join("|")).digest("base64url") + '"';
+    const compositeEtag = 'W/"' + createHash("sha1").update((summaryOnly ? "summary:" : "full:") + stamps.join("|")).digest("base64url") + '"';
 
     await sendOptimizedJson(
       req,
@@ -155,13 +157,13 @@ router.get("/", async (req, res) => {
           try {
             const meta = getSeriesMetadata(ent.name);
             if (meta && meta.id) {
-              seriesList.push(meta);
+              seriesList.push(summaryOnly ? buildSeriesSummary(meta, { includeGlossary: false }) : meta);
             }
           } catch (_) {}
         }
         return { success: true, series: seriesList };
       },
-      { etag: compositeEtag, cacheKey: `list::${projectsDir}` }
+      { etag: compositeEtag, cacheKey: `${summaryOnly ? "list_summary" : "list"}::${projectsDir}` }
     );
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -446,13 +448,27 @@ router.get("/:seriesId", async (req, res) => {
   try {
     const { seriesId } = req.params;
     const cleanId = sanitizeProjectName(seriesId);
+    const summaryOnly = req.query.summary === "1" || req.query.summary === "true";
+    const includeGlossary = req.query.includeGlossary === "1" || req.query.includeGlossary === "true";
     const stamp = getSeriesCacheStamp(cleanId);
-    const etag = 'W/"' + createHash("sha1").update(stamp).digest("base64url") + '"';
+    const responseVariant = summaryOnly
+      ? `summary:${includeGlossary ? "glossary:" : ""}`
+      : "full:";
+    const etag = 'W/"' + createHash("sha1").update(responseVariant + stamp).digest("base64url") + '"';
     await sendOptimizedJson(
       req,
       res,
-      () => ({ success: true, series: getSeriesMetadata(seriesId) }),
-      { etag, cacheKey: `series::${cleanId}` }
+      () => {
+        const meta = getSeriesMetadata(seriesId);
+        return {
+          success: true,
+          series: summaryOnly ? buildSeriesSummary(meta, { includeGlossary }) : meta,
+        };
+      },
+      {
+        etag,
+        cacheKey: `${summaryOnly ? `series_summary${includeGlossary ? "_glossary" : ""}` : "series"}::${cleanId}`,
+      }
     );
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

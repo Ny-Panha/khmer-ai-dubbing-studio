@@ -761,6 +761,8 @@ export default function App() {
     setFullAudioUrl,
     onInvalidateRenderedPreview: invalidateRenderedPreview,
     onRefreshSeriesFromServer: series.refreshSeriesFromServer,
+    onPatchEpisode: series.patchEpisodeInSeries,
+    onRefreshEpisodeFromServer: series.refreshEpisodeFromServer,
   });
   audioRef.current = audio;
 
@@ -786,6 +788,7 @@ export default function App() {
     handleSaveEpisodeBackground: series.handleSaveEpisodeBackground,
     setAudioOutdated: audio.setAudioOutdated,
     refreshSeriesFromServer: series.refreshSeriesFromServer,
+    patchEpisodeInSeries: series.patchEpisodeInSeries,
   });
   renderRef.current = render;
 
@@ -1270,6 +1273,8 @@ export default function App() {
             <DubbingRunnerProvider
               activeSeries={series.activeSeries}
               refreshSeries={series.refreshSeriesFromServer}
+              patchEpisodeInSeries={series.patchEpisodeInSeries}
+              refreshEpisodeFromServer={series.refreshEpisodeFromServer}
               onInvalidateRenderedPreview={invalidateRenderedPreview}
             >
               <div className="capcut-app-container">
@@ -1714,6 +1719,8 @@ export default function App() {
             onSwitchEpisode={handleSwitchEpisode}
             onTabChange={setLeftTab}
             onRefreshSeries={series.refreshSeriesFromServer}
+            onPatchEpisode={series.patchEpisodeInSeries}
+            onRefreshEpisode={series.refreshEpisodeFromServer}
             apiKey={persistence.apiKey}
             voiceSettings={voiceSettings || EMPTY_OBJECT}
             currentAspectRatio={currentAspectRatio}

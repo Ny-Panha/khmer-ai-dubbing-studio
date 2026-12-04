@@ -15,7 +15,7 @@ import { detectSpeakerGender } from '../../utils/speakerUtils.js';
  */
 
 export function hasEpisodeVideo(ep) {
-  return Boolean(ep && (ep.video || ep.videoFile || ep.sourceVideoPath));
+  return Boolean(ep && (ep.hasVideo || ep.video || ep.videoFile || ep.sourceVideoPath));
 }
 
 export function getStoredEpisodeSegments(ep) {
@@ -32,11 +32,33 @@ export function getStoredEpisodeSegments(ep) {
   return [];
 }
 
+function isSummaryEpisode(ep) {
+  return Boolean(ep && ep.isSummary === true && ep.summaryStats && !Array.isArray(ep.scriptData?.segments));
+}
+
+function readStatVal(stats, shortKey, longKey) {
+  if (!stats) return 0;
+  if (stats[shortKey] !== undefined) return Number(stats[shortKey]) || 0;
+  return Number(stats[longKey]) || 0;
+}
+
 export function checkEpisodeHasScript(ep) {
+  if (isSummaryEpisode(ep)) {
+    return readStatVal(ep.summaryStats, 'n', 'segmentCount') > 0;
+  }
   return getStoredEpisodeSegments(ep).length > 0;
 }
 
 export function getEpisodeGenderCounts(ep) {
+  if (isSummaryEpisode(ep)) {
+    const maleCueCount = readStatVal(ep.summaryStats, 'mc', 'maleCueCount');
+    const femaleCueCount = readStatVal(ep.summaryStats, 'fc', 'femaleCueCount');
+    return {
+      maleCueCount,
+      femaleCueCount,
+      total: readStatVal(ep.summaryStats, 'n', 'segmentCount') || (maleCueCount + femaleCueCount),
+    };
+  }
   const segments = getStoredEpisodeSegments(ep);
   let maleCueCount = 0;
   let femaleCueCount = 0;
@@ -67,6 +89,21 @@ export function getEpisodeGenderCounts(ep) {
 }
 
 export function getEpisodeBrokenSummary(ep) {
+  if (isSummaryEpisode(ep)) {
+    const textBrokenCount = readStatVal(ep.summaryStats, 'tb', 'textBrokenCount');
+    const missingVoiceCount = readStatVal(ep.summaryStats, 'vb', 'voiceBrokenCount');
+    const totalBrokenCount = readStatVal(ep.summaryStats, 'b', 'totalBrokenCount') || (textBrokenCount + missingVoiceCount);
+    return {
+      totalSegments: readStatVal(ep.summaryStats, 'n', 'segmentCount'),
+      textBrokenCount,
+      voiceBrokenCount: missingVoiceCount,
+      missingVoiceCount,
+      totalBrokenCount,
+      hasTextBroken: textBrokenCount > 0,
+      hasMissingVoice: missingVoiceCount > 0,
+      hasBroken: totalBrokenCount > 0,
+    };
+  }
   const scan = scanEpisodeBrokenSegments(ep);
   const textBrokenCount = scan?.textBrokenCount || 0;
   const missingVoiceCount = scan?.voiceBrokenCount || 0;
@@ -84,6 +121,9 @@ export function getEpisodeBrokenSummary(ep) {
 
 export function isEpisodeOcrOnlyPending(ep) {
   if (!ep) return false;
+  if (isSummaryEpisode(ep)) {
+    return Boolean(readStatVal(ep.summaryStats, 'ocr', 'isOcrOnlyPending'));
+  }
   const segments = getStoredEpisodeSegments(ep);
   if (segments.length === 0) return false;
   const markedOcrOnly = Boolean(
@@ -116,6 +156,12 @@ export function getEpisodesBrokenSummary(episodes = []) {
 
 export function checkEpisodeHasAudioReady(ep, completedTtsEpIds = null, ttsLiveStats = null) {
   if (!ep) return false;
+  if (isSummaryEpisode(ep)) {
+    if (ttsLiveStats && ttsLiveStats[ep.id]?.isDone) return true;
+    if (ep.audioOutdated) return false;
+    if (readStatVal(ep.summaryStats, 'ar', 'hasAudioReady')) return true;
+    return Boolean(completedTtsEpIds && typeof completedTtsEpIds.has === 'function' && completedTtsEpIds.has(ep.id));
+  }
   const hasExplicitSegmentsArray = Boolean(ep.scriptData && Array.isArray(ep.scriptData.segments));
   const segments = getStoredEpisodeSegments(ep);
   if (hasExplicitSegmentsArray && segments.length === 0) return false;
@@ -174,6 +220,9 @@ export function checkEpisodeHasDemucsReady(ep, completedDemucsEpIds = null, demu
   }
   if (preset) {
     if (resolveEpisodeBgmForPreset(ep, preset)) return true;
+    if (Array.isArray(ep.separationPresetsReady) && ep.separationPresetsReady.includes(preset)) {
+      return true;
+    }
     if (
       (ep.hasDemucs || ep.isDemucsDone) &&
       String(ep.separationPreset || 'turbo').toLowerCase() === preset
@@ -187,6 +236,7 @@ export function checkEpisodeHasDemucsReady(ep, completedDemucsEpIds = null, demu
     ep.cleanBgmPath ||
     ep.hasDemucs ||
     ep.isDemucsDone ||
+    (Array.isArray(ep.separationPresetsReady) && ep.separationPresetsReady.length > 0) ||
     (completedDemucsEpIds && typeof completedDemucsEpIds.has === 'function' && completedDemucsEpIds.has(ep.id))
   );
 }
@@ -198,6 +248,9 @@ export function checkEpisodeHasDemucsReady(ep, completedDemucsEpIds = null, demu
  */
 export function checkEpisodeHasAnyVoiceAudio(ep) {
   if (!ep) return false;
+  if (isSummaryEpisode(ep)) {
+    return Boolean(readStatVal(ep.summaryStats, 'av', 'hasAnyVoiceAudio') || ep.audioGenerated || ep.fullAudioUrl || ep.hasAudio);
+  }
   const segments = getStoredEpisodeSegments(ep);
   if (segments.some((s) => Boolean(s && (s.audioUrl || s.audioFile || s.audioPath)))) {
     return true;
@@ -207,6 +260,9 @@ export function checkEpisodeHasAnyVoiceAudio(ep) {
 
 export function checkEpisodeHasAutoFitReady(ep) {
   if (!ep) return false;
+  if (isSummaryEpisode(ep)) {
+    return Boolean(readStatVal(ep.summaryStats, 'af', 'autoFitReady'));
+  }
   const segments = getStoredEpisodeSegments(ep);
   if (!segments || segments.length === 0) return false;
   const isV2Fit = ep.autoFitVersion === 'v2_2x' || ep.scriptData?.autoFitVersion === 'v2_2x';
@@ -241,6 +297,9 @@ export function checkEpisodeHasAutoFitReady(ep) {
 
 export function checkEpisodeHasCompactReady(ep) {
   if (!ep) return false;
+  if (isSummaryEpisode(ep)) {
+    return Boolean(readStatVal(ep.summaryStats, 'cm', 'compactReady'));
+  }
   const segments = getStoredEpisodeSegments(ep);
   if (!Array.isArray(segments) || !segments.length) return false;
   const sourceOf = s => String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim();
@@ -253,6 +312,9 @@ export function checkEpisodeHasCompactReady(ep) {
 }
 
 export function getEpisodeSegmentCount(ep) {
+  if (isSummaryEpisode(ep)) {
+    return readStatVal(ep.summaryStats, 'n', 'segmentCount');
+  }
   return getStoredEpisodeSegments(ep).length;
 }
 
@@ -309,7 +371,7 @@ export function computeSeriesTranslateSummary(episodes = [], jobsByEpisodeId = n
     const hasScript = checkEpisodeHasScript(ep);
     if (hasScript) {
       completedCount += 1;
-      const scan = scanEpisodeBrokenSegments(ep);
+      const scan = getEpisodeBrokenSummary(ep);
       totalTextBrokenCount += scan.textBrokenCount;
       if (scan.textBrokenCount === 0) {
         healthyScriptedCount += 1;

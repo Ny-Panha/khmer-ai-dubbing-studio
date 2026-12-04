@@ -18,6 +18,7 @@ import { useSharedJobQueue } from '../../context/jobQueueStore';
 import { formatTimecode } from '../../utils/timestampUtils';
 import { resolveDefaultAspectRatio, sanitizeAspectRatio } from '../../utils/projectStorage';
 import {
+  hasEpisodeVideo,
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
   checkEpisodeHasDemucsReady,
@@ -161,6 +162,8 @@ export default function GeminiRouteModal({
   onSwitchEpisode = null,
   onTabChange = null,
   onRefreshSeries = null,
+  onPatchEpisode = null,
+  onRefreshEpisode = null,
   apiKey = null,
   voiceSettings = {},
   currentAspectRatio = null,
@@ -370,7 +373,7 @@ export default function GeminiRouteModal({
       .catch(() => {});
 
     if (targetSeriesId) {
-      fetch(`/api/series/${targetSeriesId}`)
+      fetch(`/api/series/${targetSeriesId}?summary=1`)
         .then((res) => res.json())
         .then((data) => {
           if (cancelled) return;
@@ -600,10 +603,8 @@ export default function GeminiRouteModal({
       if (!targetSeriesId || !activeEp) {
         throw new Error('Cannot identify the active folder and episode for Demucs cancellation');
       }
-      const videoRef = activeEp.video?.videoPath || activeEp.video?.videoUrl || activeEp.videoFile || activeEp.sourceVideoPath;
-      if (!videoRef) {
-        throw new Error('Cannot identify the originating video for Demucs cancellation');
-      }
+      const hydratedKillEp = await hydrateModalEpisodeIfSummary(targetSeriesId, activeEp, { needVideo: true });
+      const videoRef = hydratedKillEp.video?.videoPath || hydratedKillEp.video?.videoUrl || hydratedKillEp.videoFile || hydratedKillEp.sourceVideoPath || activeEp.id;
       const response = await fetch('/api/audio/separate-kill', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -655,7 +656,7 @@ export default function GeminiRouteModal({
       }
 
       setBatchSuccess(`🎉 ស្កេនបែងចែកសំឡេងជោគជ័យ ភាគ ${targetEp.episodeNumber || epId}: 👨 ប្រុស ${data.maleCueCount} ឃ្លា • 👩 ស្រី ${data.femaleCueCount} ឃ្លា!`);
-      await refreshSeriesIfOriginActive(sId);
+      await refreshEpisodeIfOriginActive(sId, epId);
     } catch (err) {
       console.error('[Rescan Gender] Error:', err);
       setBatchError(`🛑 មិនអាចស្កេនសំឡេងឡើងវិញបានទេ: ${err.message}`);
@@ -729,6 +730,34 @@ export default function GeminiRouteModal({
     if (String(originSeriesId || '') !== String(activeSeriesIdRef.current || '')) return;
     try { await onRefreshSeries(); } catch (_) {}
   }, [onRefreshSeries]);
+
+  const refreshEpisodeIfOriginActive = useCallback(async (originSeriesId, targetEpId) => {
+    if (String(originSeriesId || '') !== String(activeSeriesIdRef.current || '')) return;
+    if (typeof onRefreshEpisode === 'function' && targetEpId) {
+      try {
+        await onRefreshEpisode(originSeriesId, targetEpId);
+        return;
+      } catch (_) {}
+    }
+    if (typeof onRefreshSeries === 'function') {
+      try { await onRefreshSeries(); } catch (_) {}
+    }
+  }, [onRefreshEpisode, onRefreshSeries]);
+
+  const hydrateModalEpisodeIfSummary = async (targetSeriesId, ep, { needVideo = false, needSegments = false } = {}) => {
+    if (!ep || !targetSeriesId || !ep.id) return ep;
+    const hasVidPath = Boolean(ep.video?.videoPath || ep.video?.videoUrl || ep.videoFile || ep.sourceVideoPath);
+    const hasSegs = Array.isArray(ep.scriptData?.segments) && ep.scriptData.segments.length > 0;
+    if ((!needVideo || hasVidPath || !hasEpisodeVideo(ep)) && (!needSegments || hasSegs || !checkEpisodeHasScript(ep))) {
+      return ep;
+    }
+    try {
+      const res = await fetch(`/api/series/${encodeURIComponent(targetSeriesId)}/episodes/${encodeURIComponent(ep.id)}`);
+      const data = await res.json();
+      if (data?.success && data.episode) return { ...data.episode, isSummary: false };
+    } catch (_) {}
+    return ep;
+  };
 
   // Map of latest job per episodeId for current series (tracks running, queued, completed, and failed states)
   const jobsByEpisodeId = useMemo(() => {
@@ -962,24 +991,35 @@ export default function GeminiRouteModal({
       return;
     }
 
+    const newlyCompletedEpIds = new Set();
     let hasNewlyCompleted = false;
-    for (const k of currentCompletedKeys) {
+    for (const job of activeJobs) {
+      if (!job || (job.status !== 'completed' && job.status !== 'partial')) continue;
+      if (currentSeriesId && job.seriesId && String(job.seriesId) !== String(currentSeriesId)) {
+        continue;
+      }
+      const k = `${job.jobId || job.id || job.episodeId}:${job.status}:${job.completedAt || job.updatedAt || 'done'}`;
       if (!seenCompletedJobsRef.current.has(k)) {
         seenCompletedJobsRef.current.add(k);
         hasNewlyCompleted = true;
+        if (job.episodeId) newlyCompletedEpIds.add(String(job.episodeId));
       }
     }
 
-    if (hasNewlyCompleted && typeof onRefreshSeries === 'function') {
-      try {
-        onRefreshSeries();
-      } catch (_) {}
+    if (hasNewlyCompleted) {
+      if (newlyCompletedEpIds.size > 0 && newlyCompletedEpIds.size <= 3 && typeof onRefreshEpisode === 'function' && currentSeriesId) {
+        Promise.all(Array.from(newlyCompletedEpIds).map((epId) => refreshEpisodeIfOriginActive(currentSeriesId, epId))).catch(() => {});
+      } else if (typeof onRefreshSeries === 'function') {
+        try {
+          onRefreshSeries();
+        } catch (_) {}
+      }
     }
 
     if (hasNewlyCompleted && !hasActiveTranslateQueue && !isStartingBatch) {
       setBatchSuccess((prev) => (isTranslateQueueEnqueueBanner(prev) ? null : prev));
     }
-  }, [activeJobs, isJobsLoading, currentSeriesId, onRefreshSeries, hasActiveTranslateQueue, isStartingBatch]);
+  }, [activeJobs, isJobsLoading, currentSeriesId, onRefreshSeries, onRefreshEpisode, refreshEpisodeIfOriginActive, hasActiveTranslateQueue, isStartingBatch]);
 
   // Clear stale enqueue queue banner once active translate jobs drain from > 0 to 0
   useEffect(() => {
@@ -1001,7 +1041,8 @@ export default function GeminiRouteModal({
       try {
         await resetEpisodeStateApi({ seriesId: targetSeriesId, episodeId: ep.id, resetType: 'script' });
       } catch (_) {}
-      const rawVideoRef = ep.video?.videoPath || ep.video?.videoId || ep.videoFile || ep.sourceVideoPath;
+      const hydratedEp = await hydrateModalEpisodeIfSummary(targetSeriesId, ep, { needVideo: true });
+      const rawVideoRef = hydratedEp.video?.videoPath || hydratedEp.video?.videoId || hydratedEp.videoFile || hydratedEp.sourceVideoPath;
       const isOcrOnlyMode = pipelineMode === 'ocr_only';
       const effectiveMode = isOcrOnlyMode
         ? (dubbingMode === 'recap' ? 'recap' : 'dialogue')
@@ -1010,7 +1051,7 @@ export default function GeminiRouteModal({
           : (pipelineMode === 'fast_ocr' ? 'fast_ocr' : 'dialogue'));
       await startGenerationJob({
         videoId: rawVideoRef,
-        videoPath: ep.video?.videoPath || ep.sourceVideoPath,
+        videoPath: hydratedEp.video?.videoPath || hydratedEp.sourceVideoPath,
         seriesId: targetSeriesId,
         episodeId: ep.id,
         mode: effectiveMode,
@@ -1066,13 +1107,20 @@ export default function GeminiRouteModal({
           });
 
           if (res.success && res.segments) {
+            const importSeriesId = activeSeries?.id || seriesId || 'drama_project';
             const successMsg = res.isKhmerDirect
               ? `Import Subtitle ខ្មែរជោគជ័យ ${res.count || res.segments.length} ឃ្លា (⚡ 0 Gemini API · រួចរាល់សម្រាប់ Edge TTS) ចូល ${targetEpLabel}!`
               : `Import ជោគជ័យ ${res.count || res.segments.length} ឃ្លា ចូល ${targetEpLabel}!`;
             setImportSuccess(successMsg);
             setBatchSuccess(successMsg);
-            if (typeof onRefreshSeries === 'function') {
-              try { await onRefreshSeries(); } catch (_) {}
+            if (typeof onPatchEpisode === 'function') {
+              onPatchEpisode(importSeriesId, targetEpId, {
+                scriptData: { segments: res.segments, updatedAt: Date.now() },
+                ...(res.speakerRegistry ? { speakerRegistry: res.speakerRegistry } : {}),
+                audioOutdated: true,
+              }, { syncWorkspace: true });
+            } else {
+              await refreshEpisodeIfOriginActive(importSeriesId, targetEpId);
             }
           }
           if (res.validationErrors?.length > 0) {
@@ -1387,12 +1435,14 @@ export default function GeminiRouteModal({
         );
       }
 
-      const promises = episodesToProcess.map(async (ep) => {
+      const batchTargetSeriesId = activeSeries?.id || seriesId || 'drama_project';
+      const promises = episodesToProcess.map(async (rawEp) => {
+        const ep = await hydrateModalEpisodeIfSummary(batchTargetSeriesId, rawEp, { needVideo: true });
         const rawVideoRef = ep.video?.videoPath || ep.video?.videoId || ep.videoFile || ep.sourceVideoPath;
         return startGenerationJob({
           videoId: rawVideoRef,
           videoPath: ep.video?.videoPath || ep.sourceVideoPath,
-          seriesId: activeSeries?.id || seriesId || 'drama_project',
+          seriesId: batchTargetSeriesId,
           episodeId: ep.id,
           mode: effectiveMode,
           dubbingMode,
@@ -1538,9 +1588,7 @@ export default function GeminiRouteModal({
         customPrompt: customDirection,
       });
       setBatchSuccess(res?.message || `✅ បកប្រែ EP${targetEp.episodeNumber || targetEp.id} ជោគជ័យ!`);
-      if (typeof onRefreshSeries === 'function') {
-        try { await onRefreshSeries(); } catch (_) {}
-      }
+      await refreshEpisodeIfOriginActive(targetSeriesId, targetEp.id);
     } catch (err) {
       setBatchError(`❌ ${err.message || 'បកប្រែស្វ័យប្រវត្តិបរាជ័យ'}`);
     } finally {
@@ -1747,7 +1795,7 @@ export default function GeminiRouteModal({
     // Fetch fresh server metadata to guarantee 100% accuracy on which episodes are already completed on disk
     let freshServerEpisodes = [];
     try {
-      const sRes = await fetch(`/api/series/${targetSeriesId}`);
+      const sRes = await fetch(`/api/series/${targetSeriesId}?summary=1`);
       const sData = await sRes.json();
       if (sData?.success && Array.isArray(sData.series?.episodes)) {
         freshServerEpisodes = sData.series.episodes;
@@ -1822,11 +1870,10 @@ export default function GeminiRouteModal({
           : localSegs;
         if (!Array.isArray(segs) || segs.length === 0) {
           try {
-            const sRes = await fetch(`/api/series/${targetSeriesId}`);
-            const sData = await sRes.json();
-            const sEp = (sData?.series?.episodes || []).find((e) => e.id === ep.id);
-            if (sEp?.scriptData?.segments?.length > 0) {
-              segs = sEp.scriptData.segments;
+            const epRes = await fetch(`/api/series/${encodeURIComponent(targetSeriesId)}/episodes/${encodeURIComponent(ep.id)}`);
+            const epData = await epRes.json();
+            if (epData?.episode?.scriptData?.segments?.length > 0) {
+              segs = epData.episode.scriptData.segments;
             }
           } catch (_) {}
         }
@@ -2071,7 +2118,7 @@ export default function GeminiRouteModal({
       return;
     }
 
-    const episodesWithVideo = episodesToProcess.filter((ep) => ep.video?.videoPath || ep.video?.videoId || ep.videoFile || ep.sourceVideoPath);
+    const episodesWithVideo = episodesToProcess.filter((ep) => hasEpisodeVideo(ep));
     if (episodesWithVideo.length === 0) {
       await openStudioDialog({
         showCancel: false,
@@ -2109,7 +2156,8 @@ export default function GeminiRouteModal({
           console.log('[Batch Demucs] Cancelled by user before ep:', episodesWithVideo[i].id);
           break;
         }
-        const ep = episodesWithVideo[i];
+        const rawEp = episodesWithVideo[i];
+        const ep = await hydrateModalEpisodeIfSummary(targetSeriesId, rawEp, { needVideo: true });
         const videoRef = ep.video?.videoPath || ep.video?.videoUrl || ep.videoFile || ep.sourceVideoPath;
         const titleStr = ep.displayTitle || ep.title || `EP${ep.episodeNumber || i + 1}`;
 
@@ -3454,6 +3502,7 @@ export default function GeminiRouteModal({
                   onSwitchEpisode={onSwitchEpisode}
                   onTabChange={onTabChange}
                   onRefreshSeries={onRefreshSeries}
+                  onRefreshEpisode={onRefreshEpisode ? () => onRefreshEpisode(currentSeriesId, ep.id) : onRefreshSeries}
                   onClose={onClose}
                 />
               ))}

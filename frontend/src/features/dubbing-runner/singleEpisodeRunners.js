@@ -26,6 +26,22 @@ import {
   createStepResult,
 } from './dubbingExecutionAdapter';
 
+async function hydrateSingleEpisodeIfNeeded(ep, seriesId, { needVideo = false, needSegments = false } = {}) {
+  if (!ep || !seriesId || !ep.id) return ep;
+  const hasVideoPath = Boolean(ep.video?.videoPath || ep.video?.videoUrl || ep.videoFile || ep.sourceVideoPath);
+  const hasSegments = Array.isArray(ep.scriptData?.segments) && ep.scriptData.segments.length > 0;
+  const missingVideo = needVideo && (ep.hasVideo || ep.video) && !hasVideoPath;
+  const missingSegments = needSegments && !hasSegments && (ep.isSummary || checkEpisodeHasScript(ep));
+  if (!missingVideo && !missingSegments) return ep;
+  try {
+    const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(ep.id)}`);
+    if (!res.ok) return ep;
+    const data = await res.json();
+    if (data?.episode) return { ...data.episode, isSummary: false };
+  } catch (_) {}
+  return ep;
+}
+
 /**
  * 1. Translate a Single Episode (Awaits 100% completion before resolving)
  * Skips immediately if episode already has script and options.force is not set (NO repair, NO TTS here).
@@ -33,6 +49,8 @@ import {
 export async function runSingleTranslate(ep, options = {}, signal = null, ctx = {}) {
   const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
+  const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
+  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true });
   const norm = normalizeDubbingOptions(ep, 'translate', options, { activeSeries, seriesId: originSeriesId });
   const seriesId = norm.seriesId;
   const videoRef = norm.videoPath;
@@ -310,7 +328,9 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
   const seriesId = norm.seriesId;
   const brokenScan = getEpisodeBrokenSummary(ep);
   const textBrokenCount = brokenScan?.textBrokenCount || 0;
-  const totalSegments = Array.isArray(ep?.scriptData?.segments) ? ep.scriptData.segments.length : 0;
+  const totalSegments = Array.isArray(ep?.scriptData?.segments)
+    ? ep.scriptData.segments.length
+    : (Number(ep?.summaryStats?.n || ep?.segmentCount || ep?.scriptData?.totalSegments) || 0);
   const healthyCount = Math.max(0, totalSegments - textBrokenCount);
 
   if (textBrokenCount === 0) {
@@ -611,6 +631,8 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     activeSeries,
     seriesId: originSeriesId,
     refreshSeries,
+    patchEpisode,
+    refreshEpisode,
     onInvalidateRenderedPreviewRef,
     updateRunnerState,
     setRunnerLiveStats,
@@ -811,13 +833,25 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     }
   } catch (_) {}
 
-  if (typeof refreshSeries === 'function') {
+  const failedCount = Number(ttsRes?.failedCount || 0);
+  if (typeof patchEpisode === 'function') {
+    try {
+      patchEpisode(ep.id, {
+        scriptData: { segments: finalSegments, updatedAt: Date.now() },
+        ...(ttsRes?.fullAudioUrl ? { fullAudioUrl: ttsRes.fullAudioUrl, hasAudio: failedCount === 0 } : {}),
+        ...(ttsRes?.fullAudioPath ? { fullAudioPath: ttsRes.fullAudioPath } : {}),
+        audioGenerated: failedCount === 0,
+        audioOutdated: failedCount > 0,
+      }, { syncWorkspace: true });
+    } catch (_) {}
+  } else if (typeof refreshEpisode === 'function') {
+    try { await refreshEpisode(ep.id); } catch (_) {}
+  } else if (typeof refreshSeries === 'function') {
     try {
       await refreshSeries();
     } catch (_) {}
   }
 
-  const failedCount = Number(ttsRes?.failedCount || 0);
   if (!ttsRes?.alreadyCompleted || failedCount > 0) {
     const invFn = onInvalidateRenderedPreviewRef.current || onInvalidateRenderedPreview;
     if (typeof invFn === 'function') {
@@ -896,8 +930,10 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
  * 3. Clean BGM (Demucs AI Vocal Separation) for a Single Episode
  */
 export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {}) {
-  const { activeSeries, seriesId: originSeriesId, refreshSeries, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive } = ctx;
+  const { activeSeries, seriesId: originSeriesId, refreshSeries, patchEpisode, refreshEpisode, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
+  const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
+  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true });
   const norm = normalizeDubbingOptions(ep, 'clean_bgm', options, { activeSeries, seriesId: originSeriesId });
   const seriesId = norm.seriesId;
   const videoRef = norm.videoPath;
@@ -1164,7 +1200,29 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   if (sepRes.jobId && sepRes.jobId !== sepJobId) {
     throw new Error(`Separation job mismatch: expected "${sepJobId}" but got "${sepRes.jobId}"`);
   }
-  if (typeof refreshSeries === 'function') {
+  if (typeof patchEpisode === 'function') {
+    try {
+      patchEpisode(ep.id, (prev) => ({
+        isDemucsDone: true,
+        hasDemucs: true,
+        bgmAudioUrl: sepRes.noVocalsUrl,
+        cleanBgmPath: sepRes.noVocalsPath || prev?.cleanBgmPath || null,
+        separationPreset,
+        separationPresetsReady: Array.from(new Set([...(prev?.separationPresetsReady || []), separationPreset])),
+        separationArtifacts: {
+          ...(prev?.separationArtifacts || {}),
+          [separationPreset]: {
+            bgmAudioUrl: sepRes.noVocalsUrl,
+            cleanBgmPath: sepRes.noVocalsPath || null,
+            separationPreset,
+            completedAt: Date.now(),
+          },
+        },
+      }), { syncWorkspace: true });
+    } catch (_) {}
+  } else if (typeof refreshEpisode === 'function') {
+    await refreshEpisode(ep.id);
+  } else if (typeof refreshSeries === 'function') {
     await refreshSeries();
   }
   console.log(`[Clean BGM 🔇] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់ (${separationPreset})!`);
@@ -1202,7 +1260,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
  * Speeds up any red/overflowing/trimmed segments so they fit non-overlapping windows without cutting off speech
  */
 export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx = {}) {
-  const { activeSeries, seriesId: originSeriesId, refreshSeries, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, onInvalidateRenderedPreviewRef } = ctx;
+  const { activeSeries, seriesId: originSeriesId, refreshSeries, patchEpisode, refreshEpisode, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, onInvalidateRenderedPreviewRef } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const seriesId = originSeriesId || activeSeries?.id || ep.seriesId || 'drama_project';
   const epId = ep.id;
@@ -1272,7 +1330,18 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
         onInvalidateRenderedPreviewRef?.current?.(epId);
       } catch (_) {}
 
-      if (typeof refreshSeries === 'function') {
+      if (typeof patchEpisode === 'function' && Array.isArray(res.segments) && res.segments.length > 0) {
+        patchEpisode(epId, {
+          scriptData: { segments: res.segments, updatedAt: Date.now() },
+          ...(res.fullAudioUrl ? { fullAudioUrl: res.fullAudioUrl } : {}),
+          ...(res.fullAudioPath ? { fullAudioPath: res.fullAudioPath } : {}),
+          autoFitted: true,
+          autoFitVersion: 'v2_2x',
+          audioOutdated: false,
+        }, { syncWorkspace: true });
+      } else if (typeof refreshEpisode === 'function') {
+        await refreshEpisode(epId);
+      } else if (typeof refreshSeries === 'function') {
         await refreshSeries();
       }
       return createStepResult({ status: STEP_STATUS.COMPLETED, count: res.fittedCount || 0, data: res });
@@ -1324,8 +1393,10 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
  * Calls /api/dubbing/retranslate-all in chunks of 25 segments with style='compact'.
  */
 export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx = {}) {
-  const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, refreshSeries } = ctx;
+  const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, refreshSeries, patchEpisode, refreshEpisode } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
+  const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
+  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needSegments: true });
   const norm = normalizeDubbingOptions(ep, 'translate', options, { activeSeries, seriesId: originSeriesId });
   const seriesId = norm.seriesId;
   const epId = ep.id;
@@ -1442,7 +1513,19 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
       }
     }
 
-    if (typeof refreshSeries === 'function') {
+    if (typeof patchEpisode === 'function' && Array.isArray(ep?.scriptData?.segments)) {
+      try {
+        patchEpisode(epId, {
+          scriptData: {
+            segments: ep.scriptData.segments,
+            autoCompacted: true,
+            updatedAt: Date.now(),
+          },
+        }, { syncWorkspace: true });
+      } catch (_) {}
+    } else if (typeof refreshEpisode === 'function') {
+      try { await refreshEpisode(epId); } catch (_) {}
+    } else if (typeof refreshSeries === 'function') {
       try {
         await refreshSeries();
       } catch (_) {}

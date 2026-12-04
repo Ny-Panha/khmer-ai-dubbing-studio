@@ -92,7 +92,14 @@ function createJobToken() {
   return `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, onInvalidateRenderedPreview }) {
+export function DubbingRunnerProvider({
+  children,
+  activeSeries,
+  refreshSeries,
+  patchEpisodeInSeries = null,
+  refreshEpisodeFromServer = null,
+  onInvalidateRenderedPreview,
+}) {
   const onInvalidateRenderedPreviewRef = useRef(onInvalidateRenderedPreview);
   onInvalidateRenderedPreviewRef.current = onInvalidateRenderedPreview;
 
@@ -197,6 +204,24 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
     };
   }, [refreshSeries]);
 
+  const patchEpisodeForOrigin = useCallback((originSeriesId) => {
+    if (typeof patchEpisodeInSeries !== 'function') return () => null;
+    return (episodeId, patchOrUpdater, options) => {
+      if (!episodeId || originSeriesId !== activeSeriesIdRef.current) return null;
+      return patchEpisodeInSeries(originSeriesId, episodeId, patchOrUpdater, options);
+    };
+  }, [patchEpisodeInSeries]);
+
+  const refreshEpisodeForOrigin = useCallback((originSeriesId) => {
+    if (typeof refreshEpisodeFromServer === 'function') {
+      return async (episodeId, options) => {
+        if (!episodeId || originSeriesId !== activeSeriesIdRef.current) return null;
+        return refreshEpisodeFromServer(originSeriesId, episodeId, options);
+      };
+    }
+    return refreshSeriesForOrigin(originSeriesId);
+  }, [refreshEpisodeFromServer, refreshSeriesForOrigin]);
+
   const makeRunContext = useCallback((originSeriesId, originSeriesSnapshot, jobMeta = {}) => {
     const scopedSeries = originSeriesSnapshot || (activeSeries?.id === originSeriesId ? activeSeries : null);
     const jobToken = jobMeta?.token || null;
@@ -210,6 +235,8 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
       activeSeries: scopedSeries,
       seriesId: originSeriesId,
       refreshSeries: refreshSeriesForOrigin(originSeriesId),
+      patchEpisode: patchEpisodeForOrigin(originSeriesId),
+      refreshEpisode: refreshEpisodeForOrigin(originSeriesId),
       // Only invalidate an active rendered preview when the completing job still belongs to the active folder.
       onInvalidateRenderedPreviewRef: {
         current: (epId) => {
@@ -255,7 +282,7 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
       markEpisodeActive: (epId) => markEpisodeActiveForSeries(originSeriesId, epId),
       markEpisodeInactive: (epId) => markEpisodeInactiveForSeries(originSeriesId, epId),
     };
-  }, [activeSeries, refreshSeriesForOrigin, updateRunnerStateForSeries, updateLiveStatsForSeries, markEpisodeActiveForSeries, markEpisodeInactiveForSeries]);
+  }, [activeSeries, refreshSeriesForOrigin, patchEpisodeForOrigin, refreshEpisodeForOrigin, updateRunnerStateForSeries, updateLiveStatsForSeries, markEpisodeActiveForSeries, markEpisodeInactiveForSeries]);
 
   const registerSingleJob = useCallback((originSeriesId, stepType, ep, signal, jobToken = createJobToken()) => {
     const controller = signal ? null : new AbortController();
@@ -473,7 +500,7 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
         } else {
           stepsStatus.translate = { status: 'completed' };
         }
-        await ctx.refreshSeries();
+        await ctx.refreshEpisode(ep.id);
 
         // Hydrate fresh episode from server to ensure fresh script segments reach Voice TTS
         let freshEp = ep;
@@ -544,7 +571,7 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
         } else {
           stepsStatus.voice = { status: 'completed' };
         }
-        await ctx.refreshSeries();
+        await ctx.refreshEpisode(ep.id);
 
         // 4. Step 3: Await Clean BGM if running in background
         if (effectiveSignal?.aborted) {
@@ -642,7 +669,7 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
           stepsStatus.clean_bgm = { status: options.skipCleanBgm ? 'skipped' : 'completed' };
         }
 
-        await ctx.refreshSeries();
+        await ctx.refreshEpisode(ep.id);
 
         return {
           ...createStepResult({ status: STEP_STATUS.COMPLETED }),
@@ -669,7 +696,7 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
     const originSeriesId = execCtx?.seriesId || originSeriesSnapshot?.id || FALLBACK_SERIES_ID;
     const originExecCtx = { seriesId: originSeriesId, activeSeries: originSeriesSnapshot };
     const updateRunnerState = (updates) => updateRunnerStateForSeries(originSeriesId, stepType, updates);
-    const refreshOriginSeries = refreshSeriesForOrigin(originSeriesId);
+    const refreshOriginEpisode = refreshEpisodeForOrigin(originSeriesId);
 
     const allEpisodes = Array.isArray(originSeriesSnapshot?.episodes) ? originSeriesSnapshot.episodes : [];
 
@@ -963,7 +990,7 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
             completedEpIds: [...completedEpIds],
             failedEpIds: [...failedEpIds],
           });
-          await refreshOriginSeries().catch((refErr) => {
+          await refreshOriginEpisode(currentEp.id).catch((refErr) => {
             console.warn('[1-by-1 Runner] Refresh after review_needed notice:', refErr?.message || refErr);
           });
           continue;
@@ -988,7 +1015,7 @@ export function DubbingRunnerProvider({ children, activeSeries, refreshSeries, o
           failedEpIds: [...failedEpIds],
         });
 
-        await refreshOriginSeries().catch((refErr) => {
+        await refreshOriginEpisode(currentEp.id).catch((refErr) => {
           console.warn('[1-by-1 Runner] Refresh after episode completion notice:', refErr?.message || refErr);
         });
       }

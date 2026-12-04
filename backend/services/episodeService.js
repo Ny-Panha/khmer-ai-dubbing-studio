@@ -11,6 +11,12 @@ const {
 
 const { uploadsDir: UPLOADS_DIR } = require('../utils/pathUtils');
 const {
+  scanEpisodeBrokenSegments,
+  shouldSkipNonSpeechTts,
+  validateKhmerAcknowledgment,
+} = require('../utils/translationQuality');
+const { detectSpeakerGender } = require('../models/speakerRegistry');
+const {
   stripLogoSettingsFromObject,
   VIDEO_EDIT_SETTING_KEYS,
   normalizeVideoEditSettings,
@@ -2376,6 +2382,239 @@ async function applyScopedVideoEditSettings(seriesId, episodeId, settings, optio
   };
 }
 
+/**
+ * Build a lightweight episode summary (no scriptData.segments, speakerRegistry, or videoClips)
+ * so 55-episode queue/series list payloads stay well under 30 KB instead of 45+ MB.
+ */
+function buildEpisodeSummary(ep) {
+  if (!ep || typeof ep !== 'object') return null;
+  const segments = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
+  const segmentCount = segments.length;
+  const brokenScan = scanEpisodeBrokenSegments(ep);
+
+  const hasAnyVoiceAudio = Boolean(
+    segments.some((s) => Boolean(s && (s.audioUrl || s.audioFile || s.audioPath))) ||
+    ep.audioGenerated ||
+    ep.fullAudioUrl ||
+    ep.hasAudio
+  );
+  const epAudioClean = Boolean(ep.audioGenerated && !ep.audioOutdated && (ep.hasAudio || ep.fullAudioUrl));
+  const hasNonSpeechCleanupPending =
+    segmentCount > 0 &&
+    segments.some(
+      (s) =>
+        shouldSkipNonSpeechTts(s) &&
+        (Boolean(s.audioPath || s.audioUrl || s.audioFile) ||
+          (s.ttsStatus !== 'skipped_non_speech' && !epAudioClean))
+    );
+  const hasAudioReady = Boolean(
+    segmentCount > 0 &&
+    !hasNonSpeechCleanupPending &&
+    brokenScan.totalBrokenCount === 0 &&
+    !ep.audioOutdated &&
+    (ep.audioGenerated || ep.fullAudioUrl || ep.hasAudio)
+  );
+
+  let autoFitReady = false;
+  if (segmentCount > 0) {
+    const isV2Fit = ep.autoFitVersion === 'v2_2x' || ep.scriptData?.autoFitVersion === 'v2_2x';
+    let v2Ready = true;
+    if (!isV2Fit) {
+      const spoken = segments.filter(
+        (s) => s && !s.muted && !s.isMuted && Boolean(s.audioUrl || s.audioFile || s.audioPath)
+      );
+      for (let i = 0; i < spoken.length; i++) {
+        const s = spoken[i];
+        const spd = Number(s.appliedSpeed || s.speed || 1.0);
+        if (s.audioTrimmed || s.userTrimmed || s.lipSyncStatus === 'LIP_SYNC_OVERFLOW') {
+          v2Ready = false;
+          break;
+        }
+        if (s.audioOverrun && spd < 1.98) {
+          v2Ready = false;
+          break;
+        }
+        if (i + 1 < spoken.length) {
+          const curStart = Number.isFinite(Number(s.audioStartSec)) ? Number(s.audioStartSec) : Number(s.startSec || 0);
+          const curDur = Number(s.finalAudioDuration ?? s.audioDurationSec ?? s.audioDuration ?? 0);
+          const nextStart = Number.isFinite(Number(spoken[i + 1].audioStartSec))
+            ? Number(spoken[i + 1].audioStartSec)
+            : Number(spoken[i + 1].startSec || 0);
+          if (nextStart > curStart + 0.15 && curDur > 0 && curStart + curDur > nextStart - 0.04 && spd < 1.98) {
+            v2Ready = false;
+            break;
+          }
+        }
+      }
+    }
+    if (v2Ready) {
+      if (ep.autoFitted || ep.scriptData?.autoFitted) {
+        autoFitReady = true;
+      } else {
+        const hasOverflow = segments.some((s) =>
+          Boolean(
+            (s.overflowSec && s.overflowSec > 0.05) ||
+              s.audioTrimmed ||
+              s.userTrimmed ||
+              s.lipSyncStatus === 'LIP_SYNC_OVERFLOW'
+          )
+        );
+        autoFitReady = !hasOverflow && Boolean(ep.scriptData || ep.audioGenerated);
+      }
+    }
+  }
+
+  const sourceOf = (s) =>
+    String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim();
+  const translatable = segments.filter((s) => sourceOf(s) && !s.userAdded);
+  const compactReady =
+    translatable.length > 0 &&
+    translatable.every((s) => {
+      const text = String(s.khmerTranslatedText || s.khmerText || s.khmer || '');
+      return (
+        s.compactReviewVersion === 'v10_context_fidelity' &&
+        s.compactReviewedSource === sourceOf(s) &&
+        s.compactReviewedText === text &&
+        Boolean(text.trim()) &&
+        validateKhmerAcknowledgment(text, sourceOf(s), s).valid
+      );
+    });
+
+  const markedOcrOnly = Boolean(
+    ep.generationMode === 'ocr_only' ||
+      ep.scriptData?.ocrOnly === true ||
+      ep.scriptData?.generationMode === 'ocr_only' ||
+      ep.scriptData?.source === 'ocr_only_srt' ||
+      ep.status === 'ocr_ready'
+  );
+  const isOcrOnlyPending = Boolean(markedOcrOnly && segmentCount > 0 && brokenScan.textBrokenCount > 0);
+
+  let maleCueCount = 0;
+  let femaleCueCount = 0;
+  for (const seg of segments) {
+    const voiceId = String(seg.voiceId || seg.khmerVoiceId || '').toLowerCase();
+    const explicitGender = String(
+      seg.gender || seg.voiceGender || seg.speakerGender || seg.acousticGender || ''
+    ).toLowerCase();
+    if (explicitGender === 'female' || explicitGender === 'f' || voiceId.includes('sreymom')) {
+      femaleCueCount++;
+    } else if (explicitGender === 'male' || explicitGender === 'm' || voiceId.includes('piseth')) {
+      maleCueCount++;
+    } else {
+      const detected = detectSpeakerGender(
+        seg.speaker || seg.speakerName,
+        seg.gender || seg.voiceGender,
+        seg.text || seg.khmerText || seg.khmerDialogue
+      );
+      if (detected === 'FEMALE') femaleCueCount++;
+      else maleCueCount++;
+    }
+  }
+
+  const slimVideo = ep.video || ep.videoFile || ep.sourceVideoPath
+    ? {
+        ...(ep.video?.width ? { width: ep.video.width } : {}),
+        ...(ep.video?.height ? { height: ep.video.height } : {}),
+      }
+    : null;
+
+  const separationPresetsReady = [];
+  if (ep.separationArtifacts && typeof ep.separationArtifacts === 'object') {
+    for (const [k, art] of Object.entries(ep.separationArtifacts)) {
+      if (art && (art.bgmAudioUrl || art.cleanBgmPath)) {
+        separationPresetsReady.push(k);
+      }
+    }
+  }
+  if ((ep.hasDemucs || ep.isDemucsDone || ep.bgmAudioUrl || ep.cleanBgmPath) && separationPresetsReady.length === 0) {
+    separationPresetsReady.push(String(ep.separationPreset || 'turbo').toLowerCase());
+  }
+
+  const slimRv = ep.renderedVideo
+    ? (typeof ep.renderedVideo === 'string'
+        ? { success: true, videoUrl: ep.renderedVideo }
+        : {
+            ...(ep.renderedVideo.success !== undefined ? { success: Boolean(ep.renderedVideo.success) } : {}),
+            ...(ep.renderedVideo.outputFilename ? { outputFilename: ep.renderedVideo.outputFilename } : {}),
+            ...(ep.renderedVideo.renderedAt ? { renderedAt: ep.renderedVideo.renderedAt } : {}),
+          })
+    : null;
+
+  return {
+    id: ep.id,
+    episodeNumber: ep.episodeNumber,
+    title: ep.title,
+    ...(ep.displayTitle && ep.displayTitle !== ep.title ? { displayTitle: ep.displayTitle } : {}),
+    status: ep.status || 'idle',
+    ...(ep.duration ? { duration: ep.duration } : {}),
+    ...(ep.generationMode ? { generationMode: ep.generationMode } : {}),
+    hasVideo: Boolean(slimVideo),
+    video: slimVideo,
+    ...(ep.audioGenerated ? { audioGenerated: true } : {}),
+    ...(ep.audioOutdated ? { audioOutdated: true } : {}),
+    ...(ep.autoFitted ? { autoFitted: true } : {}),
+    ...(ep.autoFitVersion ? { autoFitVersion: ep.autoFitVersion } : {}),
+    ...(ep.isDemucsDone ? { isDemucsDone: true } : {}),
+    ...(ep.separationPreset ? { separationPreset: ep.separationPreset } : {}),
+    ...(separationPresetsReady.length > 0 ? { separationPresetsReady } : {}),
+    ...(slimRv ? { renderedVideo: slimRv } : {}),
+    ...(slimRv && ep.renderInvalidatedAt ? { renderInvalidatedAt: ep.renderInvalidatedAt } : {}),
+    ...(ep.videoEditSettings?.scope === 'episode' ? { videoEditSettings: ep.videoEditSettings } : {}),
+    ...(ep.lastModified ? { lastModified: ep.lastModified } : {}),
+    isSummary: true,
+    summaryStats: {
+      n: segmentCount,
+      tb: brokenScan.textBrokenCount || 0,
+      vb: brokenScan.voiceBrokenCount || 0,
+      b: brokenScan.totalBrokenCount || 0,
+      av: hasAnyVoiceAudio ? 1 : 0,
+      ar: hasAudioReady ? 1 : 0,
+      af: autoFitReady ? 1 : 0,
+      cm: compactReady ? 1 : 0,
+      ocr: isOcrOnlyPending ? 1 : 0,
+      mc: maleCueCount,
+      fc: femaleCueCount,
+    },
+    scriptData: ep.scriptData
+      ? {
+          totalSegments: segmentCount,
+          updatedAt: ep.scriptData.updatedAt || 0,
+        }
+      : null,
+  };
+}
+
+function buildSeriesSummary(series, options = {}) {
+  if (!series || typeof series !== 'object') return null;
+  const includeGlossary = options.includeGlossary !== false;
+  const slimChars = includeGlossary && Array.isArray(series.glossary?.characters)
+    ? series.glossary.characters.slice(0, 60).map((c) => ({
+        id: c.id || c.speakerId || c.name,
+        ...(c.characterId ? { characterId: c.characterId } : {}),
+        name: c.name || c.khmerName || '',
+        ...(c.gender ? { gender: c.gender } : {}),
+        ...(c.voiceId ? { voiceId: c.voiceId } : {}),
+        ...(c.userOverridden ? { userOverridden: true } : {}),
+        ...(c.manualCharacterOverridden ? { manualCharacterOverridden: true } : {}),
+      }))
+    : [];
+  return {
+    id: series.id,
+    title: series.title,
+    ...(series.createdAt ? { createdAt: series.createdAt } : {}),
+    ...(series.genre ? { genre: series.genre } : {}),
+    ...(series.detectedGenre ? { detectedGenre: series.detectedGenre } : {}),
+    ...(series.videoEditSettings ? { videoEditSettings: series.videoEditSettings } : {}),
+    glossary: {
+      characters: slimChars,
+      terms: [],
+    },
+    seriesSpeakerMapCount: series.seriesSpeakerMap ? Object.keys(series.seriesSpeakerMap).length : 0,
+    isSummary: true,
+    episodes: Array.isArray(series.episodes) ? series.episodes.map(buildEpisodeSummary).filter(Boolean) : [],
+  };
+}
+
 module.exports = {
   getNextAvailableEpisodeNumber,
   generateUniqueEpisodeId,
@@ -2385,6 +2624,8 @@ module.exports = {
   ensureEpisodeDirectories,
   getSeriesMetadata,
   getSeriesCacheStamp,
+  buildEpisodeSummary,
+  buildSeriesSummary,
   saveSeriesMetadata,
   updateSeriesMetadata,
   withSeriesMetadataLock,

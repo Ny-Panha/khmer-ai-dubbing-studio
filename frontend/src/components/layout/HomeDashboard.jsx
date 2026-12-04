@@ -169,7 +169,7 @@ export default function HomeDashboard({
   // Always synchronize full series list from server truth on mount so folders created on disk (e.g. ss2) appear immediately
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/series')
+    fetch('/api/series?summary=1')
       .then((res) => res.json())
       .then((data) => {
         if (!cancelled && data?.success && Array.isArray(data.series)) {

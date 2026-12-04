@@ -90,6 +90,8 @@ export function useAudioDubbing({
   setFullAudioUrl: propSetFullAudioUrl,
   onInvalidateRenderedPreview = null,
   onRefreshSeriesFromServer = null,
+  onPatchEpisode = null,
+  onRefreshEpisodeFromServer = null,
 }) {
   const invalidateRendered = (targetEpId = null) => {
     if (typeof onInvalidateRenderedPreview === 'function') {
@@ -953,7 +955,15 @@ const FALLBACK_VOICE_CATALOG = {
         } catch (_) {}
       }
 
-      if (typeof onRefreshSeriesFromServer === 'function') {
+      if (normScope === 'episode' && typeof onPatchEpisode === 'function' && Array.isArray(res?.segments) && res.segments.length > 0) {
+        onPatchEpisode(seriesId, episodeId, {
+          scriptData: { segments: res.segments, updatedAt: Date.now() },
+          ...(res.speakerRegistry ? { speakerRegistry: res.speakerRegistry } : {}),
+          ...(Number(res.changedVoiceCuesCount || 0) > 0 ? { audioOutdated: true } : {}),
+        }, { syncWorkspace: false });
+      } else if (typeof onRefreshEpisodeFromServer === 'function' && normScope === 'episode') {
+        await onRefreshEpisodeFromServer(seriesId, episodeId, { syncWorkspace: false });
+      } else if (typeof onRefreshSeriesFromServer === 'function') {
         await onRefreshSeriesFromServer(seriesId, { forceDisk: true });
       }
 
