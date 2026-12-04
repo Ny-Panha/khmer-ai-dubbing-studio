@@ -8,6 +8,7 @@ const express = require('express');
 const { execFileSync } = require('child_process');
 
 const audioRoutes = require('../routes/audioRoutes');
+const { readEpisodeMetadataAsync } = require('../services/episodeService');
 const { uploadsDir } = require('../utils/pathUtils');
 const { FFMPEG_PATH, FFPROBE_PATH } = require('../services/ffmpeg/ffmpegProbeAndFrames');
 const {
@@ -331,9 +332,9 @@ test('5. E2E POST /api/audio/autofit-speed fits overflowing #35 cleanly before #
   assert.ok(!s35.audioUrl.endsWith('?t=1000'), `#35 audioUrl must get fresh cache-busting ?t=, got ${s35.audioUrl}`);
   assert.ok(s35.appliedSpeed <= 1.20, `Speed must stay <= 1.20x, got ${s35.appliedSpeed}`);
 
-  // Verify persisted series.json matches
-  const persisted = JSON.parse(fs.readFileSync(path.join(seriesDir, 'series.json'), 'utf8'));
-  const ep = persisted.episodes[0];
+  // Verify persisted episode sidecar storage matches
+  const ep = await readEpisodeMetadataAsync(seriesId, 'ep_1');
+  assert.ok(ep, 'Persisted episode must exist in split sidecar storage');
   assert.equal(ep.audioOutdated, false);
   assert.equal(ep.fullAudioUrl, data.fullAudioUrl);
   assert.equal(ep.scriptData.segments[1].audioUrl, s35.audioUrl);

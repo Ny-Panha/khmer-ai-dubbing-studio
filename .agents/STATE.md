@@ -2,7 +2,7 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-04 17:16 (UTC+7)
+- **Timestamp:** 2026-12-04 17:21 (UTC+7)
 - **Branch:** `chore/full-project-cleanup`
 
 ## Summary
@@ -17,14 +17,14 @@
    - Replaced `<svg>`/`<path>` and `<span>` bar waveforms in `MemoizedVoiceWaveformBars`, `MemoCleanBgmWaveform`, and `ad-gold-waveform` with `MemoWaveformCanvas` (`devicePixelRatio`-scaled `<canvas>`), redrawing only when `peaksArray`, `color`, `kind`, `barCount`, or `ResizeObserver` dimensions change.
 3. **Verification:**
    - `node --check` on all 5 changed backend files: **PASS**.
-   - `node --test` (`step_progress_events.test.js` 1/1 PASS + `phase1_playback_timeline_60fps`, `demucs_worker_defaults`, `tts_smart_skip_and_progress`, `unified_3step_buttons_runner`, `kill_button_and_cancellation`, `auto_fit_no_overlap_clean`): **75/76 PASS** (1 pre-existing Phase 3 manifest-split assertion in `auto_fit_no_overlap_clean.test.js:338` reading `series.json` instead of `episode.json`).
+   - `node --test` (`step_progress_events.test.js`, `phase1_playback_timeline_60fps`, `demucs_worker_defaults`, `tts_smart_skip_and_progress`, `unified_3step_buttons_runner`, `kill_button_and_cancellation`, `auto_fit_no_overlap_clean`): **76/76 PASS** (fixed `auto_fit_no_overlap_clean.test.js:338` to read persisted episode via `readEpisodeMetadataAsync`).
    - `npx oxlint --quiet frontend/src`: **0 errors** (`650` warnings); `npm --prefix frontend run build`: **PASS (`1.28s`)**.
 
 ## Active Environment
-- Branch `chore/full-project-cleanup` (Phase 4 committed; not merged to `main`).
+- Branch `chore/full-project-cleanup` (Phase 4 + test fix committed & pushed to `origin/chore/full-project-cleanup`; not merged to `main`).
 
 ## Next Steps
-- Restart `node server.js` and hard-refresh Browser (`Ctrl+Shift+R`) to verify live SSE progress & Canvas waveforms before pushing/merging `chore/full-project-cleanup`.
+- Restart `node server.js` and hard-refresh Browser (`Ctrl+Shift+R`) to verify live SSE progress & Canvas waveforms on the live UI.
 
 ### Previous: Performance Phase 1 Complete: Zero-React Playback & Memoized Virtualized Timeline ✅
 
