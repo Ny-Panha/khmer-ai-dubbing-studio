@@ -5,6 +5,11 @@ import { findAssociatedSegmentIndices, resolveSegmentIsFemale, doesClipMatchSegm
 import { isGapClip, isAdClip } from '../../utils/timelineOps';
 import { uploadVideoFile } from '../../services/api';
 import { decodedPeaks, waveformKey, storedPeaks, ensureWaveformPeaks, ensureAudioUrlPeaks } from '../../utils/waveformCache';
+import {
+  getActiveDraftPreview,
+  getSegmentSpeedDraftPreviewKey,
+  subscribeDraftPreview,
+} from '../../utils/sliderDraftPreview';
 
 // In-memory UI-only cache for audio file durations probed from segment audioUrl
 // (used for legacy episodes whose segments lack stored duration metadata; never persisted).
@@ -299,6 +304,19 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
   onVoiceClick,
 }) {
   const hasAudio = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile);
+  const speedPreviewKey = getSegmentSpeedDraftPreviewKey(seg, idx);
+  const [draftSpeed, setDraftSpeed] = React.useState(() => {
+    const activePreview = getActiveDraftPreview(speedPreviewKey);
+    return typeof activePreview === 'number' ? activePreview : null;
+  });
+  React.useEffect(() => {
+    const activePreview = getActiveDraftPreview(speedPreviewKey);
+    setDraftSpeed(typeof activePreview === 'number' ? activePreview : null);
+    return subscribeDraftPreview(speedPreviewKey, ({ value, cleared }) => {
+      const nextSpeed = !cleared && typeof value === 'number' ? value : null;
+      setDraftSpeed((previous) => previous === nextSpeed ? previous : nextSpeed);
+    });
+  }, [speedPreviewKey]);
   if (!hasAudio && !shouldRenderVoice) return null;
 
   const voiceMinY = typeof dragMinVoiceY === 'number' ? dragMinVoiceY : -(segRow * 48);
@@ -319,11 +337,21 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
     ? (seg.audioEndSec - rawStart)
     : (slotEnd > slotStart ? (slotEnd - slotStart) : 2.5);
   const slotDur = Math.max(0.1, slotEnd - slotStart);
-  const appliedSpeed = (typeof seg.appliedSpeed === 'number' && seg.appliedSpeed > 0)
+  const storedSpeed = (typeof seg.appliedSpeed === 'number' && seg.appliedSpeed > 0)
     ? seg.appliedSpeed
     : ((typeof seg.speed === 'number' && seg.speed > 0) ? seg.speed : 1.0);
 
-  const rawAudioExtent = resolveVoiceAudioExtent(seg, appliedSpeed, probedDuration);
+  const storedAudioExtent = resolveVoiceAudioExtent(seg, storedSpeed, probedDuration);
+  const rawAudioDuration = Number(seg.rawAudioDurationSec || seg.naturalAudioDuration);
+  const rawAudioExtent = draftSpeed === null
+    ? storedAudioExtent
+    : (
+      Number.isFinite(rawAudioDuration) && rawAudioDuration > 0
+        ? rawAudioDuration / draftSpeed
+        : (Number.isFinite(storedAudioExtent) && storedAudioExtent > 0
+          ? (storedAudioExtent * storedSpeed) / draftSpeed
+          : storedAudioExtent)
+    );
   const realAudioDuration = (rawAudioExtent !== null && rawAudioExtent > 0) ? rawAudioExtent : slotSpan;
 
   let renderedDuration = slotSpan;

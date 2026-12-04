@@ -493,7 +493,9 @@ export default function VoiceSettings({
   const handleClipSpeedChange = useCallback(async (segIdOrIndex, newSpeed, targetIndex = null) => {
     if (onUpdateSegmentSpeed) {
       const effectiveIndex = typeof targetIndex === 'number' ? targetIndex : selectedSegmentIndex;
-      setRegeneratingId(segIdOrIndex);
+      const segment = scriptData?.segments?.[effectiveIndex];
+      const hasExistingAudio = Boolean(segment?.audioUrl || segment?.audioPath || segment?.audioFile);
+      if (!hasExistingAudio) setRegeneratingId(segIdOrIndex);
       try {
         const res = await onUpdateSegmentSpeed(segIdOrIndex, newSpeed, true, effectiveIndex);
         if (res && res.audioUrl) {
@@ -507,10 +509,10 @@ export default function VoiceSettings({
           );
         }
       } finally {
-        setRegeneratingId(null);
+        if (!hasExistingAudio) setRegeneratingId(null);
       }
     }
-  }, [onUpdateSegmentSpeed, selectedSegmentIndex]);
+  }, [onUpdateSegmentSpeed, selectedSegmentIndex, scriptData?.segments]);
 
   // Verified voices list with safe fallback
   const allVoices = (voiceCatalog?.voices && voiceCatalog.voices.length > 0)

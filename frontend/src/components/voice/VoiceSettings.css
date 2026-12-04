@@ -357,10 +357,11 @@
 
 .capcut-slider {
   width: 100%;
-  height: 5px;
+  height: 24px;
   border-radius: var(--radius-full);
-  background: rgba(255, 255, 255, 0.12);
+  background: transparent;
   accent-color: var(--primary-accent);
+  --smooth-slider-accent: var(--primary-accent);
   cursor: pointer;
 }
 

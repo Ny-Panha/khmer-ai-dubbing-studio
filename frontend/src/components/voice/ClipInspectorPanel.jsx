@@ -10,6 +10,7 @@ import { verifiedDialogueGender, shouldSkipNonSpeechTts, getNonSpeechLabel } fro
 import { retranslateSegmentApi } from '../../services/api';
 import { isVerifiedVoiceVariantHit } from '../../utils/voiceCacheUtils';
 import { getSegmentRelativePlaybackRate } from '../../utils/audioSyncUtils';
+import { getSegmentSpeedDraftPreviewKey } from '../../utils/sliderDraftPreview';
 
 export default function ClipInspectorPanel({
   isOpen,
@@ -1298,23 +1299,15 @@ export default function ClipInspectorPanel({
               <SmoothRangeSlider
                 min={0.5}
                 max={2.0}
-                step={0.05}
+                step={0.01}
                 value={segSpeedNum}
-                disabled={regeneratingId === (selectedSegment.id || selectedSegmentIndex)}
+                previewKey={getSegmentSpeedDraftPreviewKey(selectedSegment, selectedSegmentIndex)}
+                disabled={
+                  !(selectedSegment.audioUrl || selectedSegment.audioPath || selectedSegment.audioFile) &&
+                  regeneratingId === (selectedSegment.id || selectedSegmentIndex)
+                }
                 onDraftChange={(value) => {
                   setDraftClipSpeed(value);
-                  if (
-                    typeof value === 'number' &&
-                    (selectedSegment.audioUrl || selectedSegment.audioPath || selectedSegment.audioFile)
-                  ) {
-                    onClipSpeedChange(
-                      selectedSegment.id || selectedSegmentIndex,
-                      value,
-                      false,
-                      selectedSegmentIndex,
-                      { persist: false }
-                    );
-                  }
                 }}
                 onCommit={(val) => {
                   if (Math.abs(val - segSpeedNum) < 0.005 && selectedSegment.userCustomSpeed) {
@@ -1325,7 +1318,7 @@ export default function ClipInspectorPanel({
                   onClipSpeedChange(selectedSegment.id || selectedSegmentIndex, val, selectedSegmentIndex);
                 }}
                 data-testid="slider-clip-speed"
-                style={{ flex: 1, cursor: 'pointer', accentColor: 'var(--primary-accent)', height: 4 }}
+                style={{ flex: 1, cursor: 'pointer', accentColor: 'var(--primary-accent)' }}
                 title={`ល្បឿនឃ្លានេះ: ${displaySpeedNum.toFixed(2)}x`}
               />
               <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-dim)' }}>2.0x</span>

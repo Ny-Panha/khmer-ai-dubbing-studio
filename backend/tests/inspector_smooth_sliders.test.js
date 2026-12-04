@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createSliderDragController } from '../../frontend/src/utils/sliderDraftPreview.js';
+import {
+  calculateSliderValueFromPointer,
+  createSliderDragController,
+} from '../../frontend/src/utils/sliderDraftPreview.js';
 
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', '..');
 
@@ -40,11 +43,18 @@ test('1. createSliderDragController: zero commits during pointer drag, exactly O
   assert.deepEqual(commits, [0.42, 0.43], 'Keyboard arrow change must commit immediately as a single commit');
 });
 
-test('2. Audit ALL 23 Inspector/Settings SmoothRangeSlider instances: zero raw range inputs, every slider wires onCommit + onDraftChange, and every previewKey has subscribers', () => {
+test('2. Pointer coordinates map continuously to quantized slider values and clamp at both ends', () => {
+  const trackRect = { left: 100, width: 150 };
+  assert.equal(calculateSliderValueFromPointer(188, trackRect, 0.5, 2, 0.01), 1.38);
+  assert.equal(calculateSliderValueFromPointer(20, trackRect, 0.5, 2, 0.01), 0.5);
+  assert.equal(calculateSliderValueFromPointer(260, trackRect, 0.5, 2, 0.01), 2);
+});
+
+test('3. Audit ALL 24 Inspector/Settings SmoothRangeSlider instances: zero raw range inputs, every slider wires onCommit + onDraftChange, and every previewKey has subscribers', () => {
   const sliderComponentSpec = [
     { rel: 'frontend/src/components/voice/AudioDuckingPanel.jsx', expectedCount: 2 },
     { rel: 'frontend/src/components/voice/ClipInspectorPanel.jsx', expectedCount: 1 },
-    { rel: 'frontend/src/components/voice/ExportSettingsPanel.jsx', expectedCount: 13 },
+    { rel: 'frontend/src/components/voice/ExportSettingsPanel.jsx', expectedCount: 14 },
     { rel: 'frontend/src/components/player/VideoTransformControls.jsx', expectedCount: 7 },
   ];
 
@@ -86,7 +96,7 @@ test('2. Audit ALL 23 Inspector/Settings SmoothRangeSlider instances: zero raw r
     }
     totalSmoothSliders += sliderTags.length;
   }
-  assert.equal(totalSmoothSliders, 23, `Expected all 23 audited Inspector/Settings sliders across 4 files, found ${totalSmoothSliders}`);
+  assert.equal(totalSmoothSliders, 24, `Expected all 24 audited Inspector/Settings sliders across 4 files, found ${totalSmoothSliders}`);
   assert.ok(discoveredPreviewKeys.size >= 10, `Expected previewKey coverage across visual/audio sliders, found ${discoveredPreviewKeys.size}`);
 
   for (const key of discoveredPreviewKeys) {
@@ -106,4 +116,19 @@ test('2. Audit ALL 23 Inspector/Settings SmoothRangeSlider instances: zero raw r
   assert.match(smoothSrc, /window\.addEventListener\(['"]pointerup['"]/, 'SmoothRangeSlider must listen to window pointerup so drag release outside element still commits once');
   assert.match(smoothSrc, /window\.addEventListener\(['"]pointercancel['"]/, 'SmoothRangeSlider must handle window pointercancel');
   assert.match(smoothSrc, /isDraggingRef\.current/, 'SmoothRangeSlider must track active pointer drag separately from keyboard changes');
+  assert.match(smoothSrc, /setPointerCapture/, 'SmoothRangeSlider must capture the active pointer');
+  assert.match(smoothSrc, /requestAnimationFrame/, 'Pointer drafts must be frame-batched');
+  assert.match(smoothSrc, /role="slider"/, 'The custom slider must preserve accessible slider semantics');
+
+  const inspectorSrc = fs.readFileSync(path.join(REPO_ROOT, 'frontend/src/components/voice/ClipInspectorPanel.jsx'), 'utf8');
+  const speedSlider = (inspectorSrc.match(/<SmoothRangeSlider[\s\S]*?data-testid="slider-clip-speed"[\s\S]*?\/>/) || [])[0];
+  assert.ok(speedSlider, 'Clip speed slider must remain present');
+  assert.match(speedSlider, /step=\{0\.01\}/, 'Clip speed slider must use 0.01 precision');
+  const draftHandler = speedSlider.match(/onDraftChange=\{\(value\) => \{[\s\S]*?\}\}/)?.[0] || '';
+  assert.doesNotMatch(draftHandler, /onClipSpeedChange/, 'Clip speed drafts must not trigger heavy parent updates');
+  assert.match(speedSlider, /previewKey=\{getSegmentSpeedDraftPreviewKey/, 'Clip speed drafts must update the timeline preview bus');
+
+  const timelineSrc = fs.readFileSync(path.join(REPO_ROOT, 'frontend/src/components/timeline/TimelineTracksCanvas.jsx'), 'utf8');
+  assert.match(timelineSrc, /subscribeDraftPreview\(speedPreviewKey/, 'Only the matching timeline clip should subscribe to speed drafts');
+  assert.match(timelineSrc, /rawAudioDuration \/ draftSpeed/, 'Timeline width must use the live draft speed');
 });

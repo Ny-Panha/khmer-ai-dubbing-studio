@@ -33,6 +33,32 @@ export function getActiveDraftPreview(key) {
   return activeDrafts.has(key) ? activeDrafts.get(key) : undefined;
 }
 
+export function getSegmentSpeedDraftPreviewKey(segment, index) {
+  const segmentKey = segment?._uid || (
+    segment?.id !== undefined && segment?.id !== null ? segment.id : index
+  );
+  return `segment-speed:${String(segmentKey)}`;
+}
+
+export function calculateSliderValueFromPointer(clientX, trackRect, min, max, step) {
+  const lower = Number(min);
+  const upper = Number(max);
+  const stepSize = Number(step);
+  const pointerX = Number(clientX);
+  if (!Number.isFinite(lower) || !Number.isFinite(upper) || upper <= lower ||
+      !Number.isFinite(pointerX) || !Number.isFinite(trackRect?.left) ||
+      !Number.isFinite(trackRect?.width) || trackRect.width <= 0) {
+    return Number.isFinite(lower) ? lower : 0;
+  }
+
+  const ratio = Math.max(0, Math.min(1, (pointerX - trackRect.left) / trackRect.width));
+  const rawValue = lower + ratio * (upper - lower);
+  const steppedValue = Number.isFinite(stepSize) && stepSize > 0
+    ? lower + Math.round((rawValue - lower) / stepSize) * stepSize
+    : rawValue;
+  return Number(Math.max(lower, Math.min(upper, steppedValue)).toPrecision(12));
+}
+
 export function subscribeDraftPreview(keys, handler) {
   if (typeof window === 'undefined' || typeof handler !== 'function') {
     return () => {};

@@ -1,12 +1,13 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { dispatchDraftPreview, clearDraftPreview } from '../../utils/sliderDraftPreview';
+import {
+  calculateSliderValueFromPointer,
+  dispatchDraftPreview,
+  clearDraftPreview,
+} from '../../utils/sliderDraftPreview';
+import './SmoothRangeSlider.css';
 
 /**
- * Smooth-drag range slider for Inspector & Settings panels.
- * - During pointer drag: updates local draft state + lightweight preview bus ONLY
- *   (no full-studio state commit, no localStorage write, no backend sync, no render invalidation).
- * - On drag release (pointerup/pointercancel anywhere on window): commits ONCE.
- * - Keyboard arrows / programmatic change: commits immediately as a single commit.
+ * Pointer-captured slider with local frame-batched drafts and one release commit.
  */
 export default function SmoothRangeSlider({
   value,
@@ -23,10 +24,15 @@ export default function SmoothRangeSlider({
   ...rest
 }) {
   const [draftValue, setDraftValue] = useState(null);
+  const rootRef = useRef(null);
+  const trackRef = useRef(null);
   const isDraggingRef = useRef(false);
   const dirtyRef = useRef(false);
   const latestDraftRef = useRef(null);
-  const lastDragCommitRef = useRef({ val: null, t: 0 });
+  const dragStartValueRef = useRef(null);
+  const activePointerIdRef = useRef(null);
+  const pendingDraftRef = useRef(null);
+  const animationFrameRef = useRef(null);
   const cleanupWindowRef = useRef(null);
 
   const onCommitRef = useRef(onCommit);
@@ -46,33 +52,85 @@ export default function SmoothRangeSlider({
     }
   }, []);
 
-  const finishDrag = useCallback(() => {
+  const applyDraftValue = useCallback((nextValue) => {
+    if (!Number.isFinite(nextValue)) return;
+    latestDraftRef.current = nextValue;
+    dirtyRef.current = Math.abs(nextValue - dragStartValueRef.current) > 1e-9;
+    setDraftValue(nextValue);
+    onDraftChangeRef.current?.(nextValue);
+    if (previewKeyRef.current) {
+      dispatchDraftPreview(previewKeyRef.current, nextValue);
+    }
+  }, []);
+
+  const finishDrag = useCallback((event) => {
+    if (
+      event &&
+      activePointerIdRef.current !== null &&
+      event.pointerId !== activePointerIdRef.current
+    ) {
+      return;
+    }
     detachWindowListeners();
     if (!isDraggingRef.current) return;
-    const shouldCommit = dirtyRef.current && Number.isFinite(latestDraftRef.current);
-    const finalVal = latestDraftRef.current;
 
+    if (animationFrameRef.current !== null) {
+      window.cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+    if (pendingDraftRef.current !== null) {
+      applyDraftValue(pendingDraftRef.current);
+      pendingDraftRef.current = null;
+    }
+
+    const shouldCommit = dirtyRef.current && Number.isFinite(latestDraftRef.current);
+    const finalValue = latestDraftRef.current;
+    const pointerId = activePointerIdRef.current;
     isDraggingRef.current = false;
     dirtyRef.current = false;
     latestDraftRef.current = null;
+    dragStartValueRef.current = null;
+    activePointerIdRef.current = null;
 
-    if (shouldCommit && typeof onCommitRef.current === 'function') {
-      lastDragCommitRef.current = { val: finalVal, t: Date.now() };
-      onCommitRef.current(finalVal);
+    if (pointerId !== null && rootRef.current?.hasPointerCapture?.(pointerId)) {
+      rootRef.current.releasePointerCapture(pointerId);
     }
+    if (shouldCommit) onCommitRef.current?.(finalValue);
 
     setDraftValue(null);
-    if (typeof onDraftChangeRef.current === 'function') {
-      onDraftChangeRef.current(null);
+    onDraftChangeRef.current?.(null);
+    if (previewKeyRef.current) clearDraftPreview(previewKeyRef.current);
+  }, [applyDraftValue, detachWindowListeners]);
+
+  const handlePointerMove = useCallback((event) => {
+    if (!isDraggingRef.current || event.pointerId !== activePointerIdRef.current) return;
+    if (event.cancelable) event.preventDefault();
+    const rect = trackRef.current?.getBoundingClientRect();
+    if (!rect) return;
+
+    pendingDraftRef.current = calculateSliderValueFromPointer(
+      event.clientX,
+      rect,
+      min,
+      max,
+      step
+    );
+    if (animationFrameRef.current === null) {
+      animationFrameRef.current = window.requestAnimationFrame(() => {
+        animationFrameRef.current = null;
+        const nextValue = pendingDraftRef.current;
+        pendingDraftRef.current = null;
+        if (nextValue !== null) applyDraftValue(nextValue);
+      });
     }
-    if (previewKeyRef.current) {
-      clearDraftPreview(previewKeyRef.current);
-    }
-  }, [detachWindowListeners]);
+  }, [applyDraftValue, max, min, step]);
 
   useEffect(() => {
     return () => {
       detachWindowListeners();
+      if (animationFrameRef.current !== null) {
+        window.cancelAnimationFrame(animationFrameRef.current);
+      }
       if (isDraggingRef.current && previewKeyRef.current) {
         clearDraftPreview(previewKeyRef.current);
       }
@@ -80,80 +138,130 @@ export default function SmoothRangeSlider({
     };
   }, [detachWindowListeners]);
 
-  const handlePointerDown = (e) => {
-    if (disabled) return;
-    // Only primary mouse button or touch/pen
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
+  const handlePointerDown = (event) => {
+    if (disabled || (event.pointerType === 'mouse' && event.button !== 0)) return;
+    event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
 
     detachWindowListeners();
     isDraggingRef.current = true;
     dirtyRef.current = false;
-    const numStart = Number(value);
-    latestDraftRef.current = Number.isFinite(numStart) ? numStart : Number(min) || 0;
-    setDraftValue(latestDraftRef.current);
+    const currentValue = Number(value);
+    const startValue = Number.isFinite(currentValue) ? currentValue : Number(min) || 0;
+    dragStartValueRef.current = startValue;
+    latestDraftRef.current = startValue;
+    activePointerIdRef.current = event.pointerId;
+    pendingDraftRef.current = null;
 
-    if (typeof window !== 'undefined') {
-      const onWinUp = () => finishDrag();
-      window.addEventListener('pointerup', onWinUp, { passive: true });
-      window.addEventListener('pointercancel', onWinUp, { passive: true });
-      cleanupWindowRef.current = () => {
-        window.removeEventListener('pointerup', onWinUp);
-        window.removeEventListener('pointercancel', onWinUp);
-      };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    const onWindowMove = (moveEvent) => handlePointerMove(moveEvent);
+    const onWindowUp = (upEvent) => finishDrag(upEvent);
+    const onWindowCancel = (cancelEvent) => finishDrag(cancelEvent);
+    window.addEventListener('pointermove', onWindowMove, { passive: false });
+    window.addEventListener('pointerup', onWindowUp, { passive: true });
+    window.addEventListener('pointercancel', onWindowCancel, { passive: true });
+    cleanupWindowRef.current = () => {
+      window.removeEventListener('pointermove', onWindowMove);
+      window.removeEventListener('pointerup', onWindowUp);
+      window.removeEventListener('pointercancel', onWindowCancel);
+    };
+
+    const rect = trackRef.current?.getBoundingClientRect();
+    if (rect) {
+      applyDraftValue(calculateSliderValueFromPointer(event.clientX, rect, min, max, step));
     }
   };
 
-  const handleChange = (e) => {
-    const nextVal = parseFloat(e.target.value);
-    if (!Number.isFinite(nextVal)) return;
+  const handleKeyDown = (event) => {
+    const current = Number(draftValue ?? value);
+    const lower = Number(min);
+    const upper = Number(max);
+    const stepSize = Number(step);
+    if (!Number.isFinite(current) || !Number.isFinite(lower) || !Number.isFinite(upper)) return;
 
-    if (isDraggingRef.current) {
-      dirtyRef.current = true;
-      latestDraftRef.current = nextVal;
-      setDraftValue(nextVal);
-      if (typeof onDraftChangeRef.current === 'function') {
-        onDraftChangeRef.current(nextVal);
-      }
-      if (previewKeyRef.current) {
-        dispatchDraftPreview(previewKeyRef.current, nextVal);
-      }
-    } else {
-      // Ignore trailing native change event with identical value right after pointerup commit
-      if (
-        lastDragCommitRef.current.val === nextVal &&
-        (Date.now() - lastDragCommitRef.current.t) < 80
-      ) {
-        return;
-      }
-      // Keyboard arrows or non-drag change: single direct commit
-      setDraftValue(null);
-      if (typeof onDraftChangeRef.current === 'function') {
-        onDraftChangeRef.current(null);
-      }
-      if (typeof onCommitRef.current === 'function') {
-        onCommitRef.current(nextVal);
-      }
-    }
+    let next;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') next = current - stepSize;
+    else if (event.key === 'ArrowRight' || event.key === 'ArrowUp') next = current + stepSize;
+    else if (event.key === 'PageDown') next = current - stepSize * 10;
+    else if (event.key === 'PageUp') next = current + stepSize * 10;
+    else if (event.key === 'Home') next = lower;
+    else if (event.key === 'End') next = upper;
+    else return;
+
+    event.preventDefault();
+    const nextValue = calculateSliderValueFromPointer(
+      Number.isFinite(next) ? next : current,
+      { left: lower, width: upper - lower },
+      lower,
+      upper,
+      stepSize
+    );
+    setDraftValue(null);
+    onDraftChangeRef.current?.(null);
+    if (previewKeyRef.current) clearDraftPreview(previewKeyRef.current);
+    onCommitRef.current?.(nextValue);
   };
 
-  const displayedValue = draftValue !== null ? draftValue : value;
+  const numericMin = Number(min);
+  const numericMax = Number(max);
+  const numericValue = Number(draftValue ?? value);
+  const safeValue = Number.isFinite(numericValue) ? numericValue : numericMin;
+  const ratio = Number.isFinite(numericMin) && Number.isFinite(numericMax) && numericMax > numericMin
+    ? Math.max(0, Math.min(1, (safeValue - numericMin) / (numericMax - numericMin)))
+    : 0;
+  const thumbCorrection = 7 - (14 * ratio);
+  const thumbLeft = `calc(${ratio * 100}% ${thumbCorrection < 0 ? '-' : '+'} ${Math.abs(thumbCorrection)}px)`;
+  const {
+    onKeyDown: onKeyDownProp,
+    ...sliderProps
+  } = rest;
 
   return (
-    <input
-      {...rest}
-      type="range"
-      min={min}
-      max={max}
-      step={step}
-      disabled={disabled}
-      value={displayedValue}
+    <div
+      {...sliderProps}
+      ref={rootRef}
+      role="slider"
+      tabIndex={disabled ? -1 : (rest.tabIndex ?? 0)}
+      aria-label={rest['aria-label'] || title || 'Range slider'}
+      aria-valuemin={numericMin}
+      aria-valuemax={numericMax}
+      aria-valuenow={safeValue}
+      aria-disabled={disabled || undefined}
+      aria-orientation="horizontal"
+      draggable={false}
+      onDragStart={(event) => event.preventDefault()}
+      onKeyDown={(event) => {
+        handleKeyDown(event);
+        onKeyDownProp?.(event);
+      }}
       onPointerDown={handlePointerDown}
-      onChange={handleChange}
       onPointerUp={finishDrag}
       onPointerCancel={finishDrag}
-      className={className}
-      style={style}
+      className={`smooth-range-slider ${className}`.trim()}
+      style={{
+        ...style,
+        ...(style?.accentColor ? { '--smooth-slider-accent': style.accentColor } : {}),
+        height: 24,
+        touchAction: 'none',
+        userSelect: 'none',
+        WebkitUserSelect: 'none',
+        cursor: disabled ? 'not-allowed' : 'pointer',
+        background: 'transparent',
+      }}
       title={title}
-    />
+      aria-valuetext={rest['aria-valuetext']}
+    >
+      <div ref={trackRef} className="smooth-range-slider__track" aria-hidden="true">
+        <div
+          className="smooth-range-slider__fill"
+          style={{ width: `${ratio * 100}%` }}
+        />
+      </div>
+      <div
+        className="smooth-range-slider__thumb"
+        aria-hidden="true"
+        style={{ left: thumbLeft }}
+      />
+    </div>
   );
 }
