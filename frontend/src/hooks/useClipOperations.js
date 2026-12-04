@@ -152,6 +152,7 @@ export function useClipOperations({
   setActiveClipId,
   duration,
   setDuration,
+  playheadTimeRef = null,
   selectedVideo,
   videoMetadata = null,
   videoRef,
@@ -1208,7 +1209,9 @@ export function useClipOperations({
     const currentSegs = scriptData?.segments || [];
     const insertTime = typeof options.insertTime === 'number' && Number.isFinite(options.insertTime)
       ? options.insertTime
-      : (typeof currentTime === 'number' ? currentTime : 0);
+      : (Number.isFinite(playheadTimeRef?.current)
+          ? playheadTimeRef.current
+          : (Number.isFinite(videoRef?.current?.currentTime) ? videoRef.current.currentTime : 0));
 
     const clipDefaults = {
       name: selectedVideo?.originalFilename || selectedVideo?.fileName || 'Video 1',

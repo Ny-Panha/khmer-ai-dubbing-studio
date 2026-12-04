@@ -925,8 +925,8 @@ function TimelineEditor({
     container.scrollTo({ left: targetScroll, behavior: 'smooth' });
   }, [currentTime, pps, videoRef, playheadTimeRef]);
 
-  const performScrub = useCallback((newTime) => {
-    onSeek(newTime);
+  const performScrub = useCallback((newTime, seekOptions = undefined) => {
+    onSeek(newTime, seekOptions);
   }, [onSeek]);
 
   // Playhead scrubber calculation with requestAnimationFrame batching for ultra-smooth 60fps scrubbing
@@ -944,7 +944,7 @@ function TimelineEditor({
       if (playheadTimeTextRef.current) {
         playheadTimeTextRef.current.textContent = formatMinSec(0);
       }
-      performScrub(0);
+      performScrub(0, { skipStateCommit: true });
       return;
     }
     const newTime = Math.min(totalDuration, Math.max(0, clickX / pps));
@@ -960,7 +960,7 @@ function TimelineEditor({
       scrubRafRef.current = requestAnimationFrame(() => {
         scrubRafRef.current = null;
         if (pendingScrubTimeRef.current !== null) {
-          performScrub(pendingScrubTimeRef.current);
+          performScrub(pendingScrubTimeRef.current, { skipStateCommit: true });
         }
       });
     }
@@ -2086,6 +2086,12 @@ function TimelineEditor({
 
           // Direct hardware GPU transform: silky-smooth 60 FPS without React re-render lag!
           playheadRef.current.style.transform = `translate3d(${renderPlayheadX.toFixed(1)}px, 0, 0)`;
+          if (playheadTimeTextRef.current) {
+            const nextPillText = formatMinSec(tlTime);
+            if (playheadTimeTextRef.current.textContent !== nextPillText) {
+              playheadTimeTextRef.current.textContent = nextPillText;
+            }
+          }
         }
       } catch (err) {
         console.warn('[Timeline RAF] Safe playhead error suppression:', err);

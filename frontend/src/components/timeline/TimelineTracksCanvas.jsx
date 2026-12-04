@@ -185,6 +185,531 @@ const MemoTimelineRuler = React.memo(function MemoTimelineRuler({ markers, visib
   );
 });
 
+const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
+  seg,
+  idx,
+  segRow,
+  pps,
+  voiceRowCount,
+  isFemale,
+  isSelected,
+  isLinked,
+  isDragging,
+  isAudioDragging,
+  dragMode,
+  dragOrigStart,
+  dragCurrentStart,
+  dragCurrentEnd,
+  dragCurrentY,
+  dragMinVoiceY,
+  dragMaxVoiceY,
+  clipMoveDelta,
+  probedDuration,
+  peaksArray,
+  shouldRenderVoice,
+  onVoiceMouseDown,
+  onVoiceClick,
+}) {
+  const hasAudio = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile);
+  if (!hasAudio && !shouldRenderVoice) return null;
+
+  const voiceMinY = typeof dragMinVoiceY === 'number' ? dragMinVoiceY : -(segRow * 48);
+  const voiceMaxY = typeof dragMaxVoiceY === 'number'
+    ? dragMaxVoiceY
+    : Math.max(0, (Math.max(2, voiceRowCount || 2) - 1 - segRow) * 48);
+  const safeVoiceTranslateY = (isAudioDragging && dragMode === 'move' && typeof dragCurrentY === 'number')
+    ? Math.max(voiceMinY, Math.min(voiceMaxY, dragCurrentY))
+    : null;
+  const rawStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
+    ? seg.audioStartSec
+    : ((typeof seg.startSec === 'number' && !isNaN(seg.startSec))
+      ? seg.startSec
+      : parseTimeToSeconds(seg.start, idx * 4));
+  const slotStart = (typeof seg.startSec === 'number' && !isNaN(seg.startSec)) ? seg.startSec : parseTimeToSeconds(seg.start, idx * 4);
+  const slotEnd = (typeof seg.endSec === 'number' && !isNaN(seg.endSec)) ? seg.endSec : parseTimeToSeconds(seg.end, slotStart + 3.0);
+  const slotSpan = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > rawStart)
+    ? (seg.audioEndSec - rawStart)
+    : (slotEnd > slotStart ? (slotEnd - slotStart) : 2.5);
+  const slotDur = Math.max(0.1, slotEnd - slotStart);
+  const appliedSpeed = (typeof seg.appliedSpeed === 'number' && seg.appliedSpeed > 0)
+    ? seg.appliedSpeed
+    : ((typeof seg.speed === 'number' && seg.speed > 0) ? seg.speed : 1.0);
+
+  const rawAudioExtent = resolveVoiceAudioExtent(seg, appliedSpeed, probedDuration);
+  const realAudioDuration = (rawAudioExtent !== null && rawAudioExtent > 0) ? rawAudioExtent : slotSpan;
+
+  let renderedDuration = slotSpan;
+  if (hasAudio && rawAudioExtent !== null) {
+    if (rawAudioExtent >= slotDur) {
+      renderedDuration = slotSpan;
+    } else {
+      renderedDuration = rawAudioExtent;
+      if (seg.userTrimmed && typeof seg.audioEndSec === 'number' && seg.audioEndSec > rawStart) {
+        const userTrimSpan = seg.audioEndSec - rawStart;
+        if (userTrimSpan < renderedDuration) {
+          renderedDuration = userTrimSpan;
+        }
+      }
+    }
+  }
+
+  const rawEnd = rawStart + renderedDuration;
+  const isClipMovingAssociated = clipMoveDelta !== null && clipMoveDelta !== undefined;
+  const startSec = isDragging
+    ? dragCurrentStart
+    : (isClipMovingAssociated ? Math.max(0, rawStart + clipMoveDelta) : rawStart);
+  const endSec = isDragging
+    ? (dragMode === 'move' ? (startSec + renderedDuration) : dragCurrentEnd)
+    : (isClipMovingAssociated ? Math.max(0.3, rawEnd + clipMoveDelta) : rawEnd);
+
+  const audioLeft = startSec * pps;
+  const audioWidth = Math.max(2, (endSec - startSec) * pps - 2);
+  const segKey = seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx);
+  const segmentNumber = seg.segmentId ?? seg.id ?? idx + 1;
+
+  const speakerName = (seg.speaker || seg.speakerName || '').trim();
+  const isGeneratingVoice = seg.textStatus === 'generating';
+  const isPlaceholderName = !speakerName || speakerName === 'តួអង្គ' || speakerName.toLowerCase() === 'unknown' || speakerName.toLowerCase() === 'speaker';
+  const isReviewNeeded = Boolean(seg.speakerReviewNeeded || seg.unverifiedSpeaker || seg.speakerStatus === 'review_needed' || isPlaceholderName);
+
+  const overSec = hasAudio ? parseFloat((realAudioDuration - slotDur).toFixed(2)) : 0;
+  const isOverrun = Boolean(seg.audioOverrun);
+  const isOver = isOverrun || (hasAudio && (overSec >= 0.15 || Boolean(seg.audioTrimmed && overSec > 0.05)));
+  const overrunMarker = isOverrun ? ' ⚠️' : '';
+  const overMarker = isOver ? (isOverrun ? overrunMarker : ` +${overSec.toFixed(1)}s`) : '';
+  const trimMarker = (seg.audioTrimmed || seg.userTrimmed) ? ' ✂' : '';
+  const pendingMarker = isGeneratingVoice ? ' • ⏳ កំពុងបង្កើត...' : (!hasAudio ? ' • គ្មានសំឡេង' : '');
+  const khmerPreview = (seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || '').trim();
+  const speakerGenderLabel = isFemale ? 'ស្រី' : 'ប្រុស';
+  const cleanFallbackRoleLabel = isFemale ? 'តួស្រី' : 'តួប្រុស';
+  const clipSpeakerLabel = !isPlaceholderName
+    ? `${speakerName} (${speakerGenderLabel})${isReviewNeeded ? ' ⚠' : ''}`
+    : `${cleanFallbackRoleLabel} (${speakerGenderLabel})${seg.speakerReviewNeeded ? ' ⚠' : ''}`;
+  const speakerTooltipLabel = !isPlaceholderName
+    ? `${speakerName}${isReviewNeeded ? ' ⚠️ ត្រូវការពិនិត្យ' : ''}`
+    : `${cleanFallbackRoleLabel} (${speakerGenderLabel})`;
+
+  const clipWidthPx = audioWidth;
+  const isCompactClip = clipWidthPx < 48;
+  const isWideClip = clipWidthPx >= 95;
+  const compactIdLabel = `#${segmentNumber}${isOverrun || isReviewNeeded ? '⚠' : ''}`;
+  const mediumVoiceLabel = `#${segmentNumber} ${clipSpeakerLabel}${overMarker}${trimMarker}`;
+  const fullVoiceLabel = `#${segmentNumber} ${clipSpeakerLabel}${overMarker}${trimMarker}${pendingMarker}`;
+  const voiceLabel = isCompactClip ? compactIdLabel : (isWideClip ? fullVoiceLabel : mediumVoiceLabel);
+
+  const isSliver = clipWidthPx < 5;
+  const canRenderLabel = clipWidthPx >= 18;
+  const waveformWidthPx = hasAudio && audioWidth >= 20
+    ? Math.min(audioWidth, Math.max(16, (renderedDuration * pps) - 2))
+    : 0;
+
+  return (
+    <React.Fragment>
+      {isDragging && (
+        <div
+          className="video-clip-ghost"
+          style={{
+            left: dragOrigStart * pps,
+            width: Math.max(2, (renderedDuration * pps) - 2),
+            height: 'calc(100% - 6px)',
+          }}
+        />
+      )}
+
+      <div
+        draggable={false}
+        onMouseDown={(e) => onVoiceMouseDown(e, seg, idx, 'move', rawEnd, renderedDuration)}
+        onClick={(e) => onVoiceClick(e, seg, idx, startSec)}
+        data-segment-id={seg.id ?? idx}
+        data-seg-key={String(segKey)}
+        data-voice-gender={isFemale ? 'female' : 'male'}
+        data-voice-generating={isGeneratingVoice ? 'true' : 'false'}
+        data-speaker-id={seg.speakerId || ''}
+        data-character-id={seg.characterId || ''}
+        data-speaker-review-needed={isReviewNeeded ? 'true' : 'false'}
+        className={`voice-segment-block ${isFemale ? 'voice-female' : 'voice-male'} ${!hasAudio ? 'is-pending-audio' : ''} ${isGeneratingVoice ? 'is-generating-voice' : ''} ${isSelected ? 'selected' : ''} ${isLinked ? 'is-linked-clip' : ''} ${isDragging ? 'is-dragging' : ''} ${isSliver ? 'clip-sliver' : ''} ${isCompactClip ? 'is-compact-clip' : ''} ${isOverrun ? 'has-audio-overrun' : ''}`}
+        style={{
+          cursor: isDragging ? 'grabbing' : 'grab',
+          left: audioLeft,
+          width: audioWidth,
+          zIndex: isDragging ? 100 : (isSelected ? 20 : (isLinked ? 8 : 5)),
+          transform: safeVoiceTranslateY !== null ? `translateY(${safeVoiceTranslateY}px)` : undefined,
+          transition: isDragging ? 'none !important' : undefined,
+          willChange: isDragging ? 'transform' : undefined,
+          pointerEvents: isDragging && dragMode === 'move' ? 'none' : 'auto',
+        }}
+        title={`#${segmentNumber} [${speakerTooltipLabel}] (${startSec.toFixed(1)}s - ${endSec.toFixed(1)}s)${isOverrun ? ` ⚠️ Audio Overrun (${Math.round((seg.overrunRatio || 0.4) * 100)}% cut)` : ''}\n"${khmerPreview || '(មិនទាន់មានអត្ថបទ / រង់ចាំសំឡេង)'}"`}
+      >
+        {isSelected && !isSliver && (
+          <div
+            className="clip-trim-handle left"
+            draggable={false}
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              onVoiceMouseDown(e, seg, idx, 'trim-left', rawEnd, renderedDuration);
+            }}
+            title="Drag to trim start"
+          >
+            <div className="trim-handle-grip" />
+          </div>
+        )}
+
+        {!isSliver && (
+          <>
+            <div className={`clip-label-line ${isCompactClip ? 'compact-centered' : ''}`}>
+              {canRenderLabel && (
+                <span className={`clip-label-text ${isOver ? 'is-over' : ''} ${isCompactClip ? 'clip-compact-id' : ''}`}>
+                  {voiceLabel}
+                </span>
+              )}
+            </div>
+
+            {!isCompactClip && (
+              <div className="clip-content-row voice-content-row">
+                {isWideClip && khmerPreview && (
+                  <span className="voice-khmer-dialogue-preview">{khmerPreview}</span>
+                )}
+                {hasAudio ? (
+                  waveformWidthPx > 0 && (
+                    <MemoizedVoiceWaveformBars
+                      waveformWidthPx={waveformWidthPx}
+                      peaksArray={peaksArray}
+                    />
+                  )
+                ) : (
+                  !isWideClip && audioWidth >= 24 && (
+                    <span className="voice-draft-hint">
+                      {khmerPreview || '+ សរសេរអក្សរ & Generate'}
+                    </span>
+                  )
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        {isSelected && !isSliver && (
+          <div
+            className="clip-trim-handle right"
+            draggable={false}
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              onVoiceMouseDown(e, seg, idx, 'trim-right', rawEnd, renderedDuration);
+            }}
+            title="Drag to trim end"
+          >
+            <div className="trim-handle-grip" />
+          </div>
+        )}
+      </div>
+    </React.Fragment>
+  );
+});
+
+const MemoSubtitleSegmentItem = React.memo(function MemoSubtitleSegmentItem({
+  seg,
+  idx,
+  pps,
+  isSelected,
+  isLinked,
+  isDragging,
+  dragMode,
+  dragOrigStart,
+  dragOrigEnd,
+  dragCurrentStart,
+  dragCurrentEnd,
+  dragCurrentY,
+  clipMoveDelta,
+  onSubMouseDown,
+  onSubClick,
+}) {
+  const hasVoice = Boolean(
+    seg.audioUrl ||
+    seg.audioPath ||
+    seg.rawAudioPath ||
+    seg.audioFile ||
+    seg.rawAudioFile ||
+    seg.ttsStatus === 'ready' ||
+    seg.status === 'audio_ready' ||
+    (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0) ||
+    (typeof seg.audioDuration === 'number' && seg.audioDuration > 0) ||
+    (typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0)
+  );
+
+  const rawStart = (hasVoice && typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
+    ? seg.audioStartSec
+    : ((typeof seg.startSec === 'number' && !isNaN(seg.startSec))
+      ? seg.startSec
+      : parseTimeToSeconds(seg.start, idx * 4));
+
+  const realAudioDur = hasVoice
+    ? ((typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
+      ? seg.finalAudioDuration
+      : ((typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0 && !isNaN(seg.audioDurationSec))
+        ? seg.audioDurationSec
+        : ((typeof seg.audioDuration === 'number' && seg.audioDuration > 0)
+          ? seg.audioDuration
+          : ((typeof seg.originalAudioDuration === 'number' && seg.originalAudioDuration > 0)
+            ? seg.originalAudioDuration
+            : ((typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0)
+              ? seg.rawAudioDur
+              : null)))))
+    : null;
+
+  const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
+  const rawEnd = (isTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec))
+    ? seg.audioEndSec
+    : (realAudioDur && realAudioDur > 0
+      ? (rawStart + realAudioDur)
+      : ((typeof seg.endSec === 'number' && !isNaN(seg.endSec))
+        ? seg.endSec
+        : parseTimeToSeconds(seg.end, rawStart + 2.5)));
+
+  const isClipMovingAssociated = clipMoveDelta !== null && clipMoveDelta !== undefined;
+  const startSec = isDragging
+    ? dragCurrentStart
+    : (isClipMovingAssociated ? Math.max(0, rawStart + clipMoveDelta) : rawStart);
+  const endSec = isDragging
+    ? dragCurrentEnd
+    : (isClipMovingAssociated ? Math.max(0.3, rawEnd + clipMoveDelta) : rawEnd);
+
+  const subLeft = startSec * pps;
+  const subWidth = Math.max(2, (endSec - startSec) * pps - 2);
+  const subKey = seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx);
+  const isSliver = subWidth < 5;
+  const canRenderLabel = subWidth >= 32;
+
+  return (
+    <React.Fragment>
+      {isDragging && (
+        <div
+          className="video-clip-ghost"
+          style={{
+            left: dragOrigStart * pps,
+            width: Math.max(2, (dragOrigEnd - dragOrigStart) * pps - 2),
+          }}
+        />
+      )}
+
+      <div
+        draggable={false}
+        onMouseDown={(e) => onSubMouseDown(e, seg, idx, 'move')}
+        onClick={(e) => onSubClick(e, seg, idx, startSec)}
+        data-seg-key={String(subKey)}
+        className={`subtitle-segment-block ${isSelected ? 'selected' : ''} ${isLinked ? 'is-linked-clip' : ''} ${isDragging ? 'is-dragging' : ''} ${isSliver ? 'clip-sliver' : ''}`}
+        style={{
+          cursor: isDragging ? 'grabbing' : 'grab',
+          left: subLeft,
+          width: subWidth,
+          zIndex: isDragging ? 100 : (isSelected ? 20 : (isLinked ? 8 : 5)),
+          transform: isDragging && dragMode === 'move' && typeof dragCurrentY === 'number' ? `translateY(${dragCurrentY}px)` : undefined,
+          transition: isDragging ? 'none !important' : undefined,
+          willChange: isDragging ? 'transform' : undefined,
+          pointerEvents: isDragging && dragMode === 'move' ? 'none' : 'auto',
+        }}
+        title={`[${formatMinSec(startSec)} - ${formatMinSec(endSec)}] ${seg.khmer || seg.text || ''}`}
+      >
+        {isSelected && !isSliver && (
+          <div
+            className="clip-trim-handle left"
+            draggable={false}
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              onSubMouseDown(e, seg, idx, 'trim-left');
+            }}
+            title="Drag to trim start time"
+          >
+            <div className="trim-handle-grip" />
+          </div>
+        )}
+
+        {!isSliver && (
+          <>
+            <div className="clip-label-line">
+              {canRenderLabel && (
+                <span className="clip-label-text">
+                  {seg.khmer || seg.text || ''}
+                </span>
+              )}
+            </div>
+            <div className="clip-content-row sub-content-row" />
+          </>
+        )}
+
+        {isSelected && !isSliver && (
+          <div
+            className="clip-trim-handle right"
+            draggable={false}
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              onSubMouseDown(e, seg, idx, 'trim-right');
+            }}
+            title="Drag to trim end time"
+          >
+            <div className="trim-handle-grip" />
+          </div>
+        )}
+      </div>
+    </React.Fragment>
+  );
+});
+
+const MemoVideoClipItem = React.memo(function MemoVideoClipItem({
+  clip,
+  idx,
+  pps,
+  totalDuration,
+  videoThumbnails,
+  isSelected,
+  isLinked,
+  isDragging,
+  dragMode,
+  dragOrigStart,
+  dragOrigEnd,
+  dragCurrentStart,
+  dragCurrentEnd,
+  dragCurrentY,
+  onVideoMouseDown,
+  onVideoClick,
+}) {
+  const startSec = isDragging ? dragCurrentStart : clip.start;
+  const endSec = isDragging ? dragCurrentEnd : clip.end;
+
+  const clipWidth = Math.max(2, (endSec - startSec) * pps - 2);
+  const clipLeft = startSec * pps;
+  const isAd = isAdClip(clip);
+  const clipDurSec = Math.max(0, endSec - startSec);
+  const isSliver = clipWidth < 5;
+  const canRenderLabel = clipWidth >= 22;
+  const isCompactClip = clipWidth < 52;
+  const rawCleanName = (clip.name || (isAd ? 'Sponsor Ad' : 'Video Clip'))
+    .replace(/\s*\(\d+(\.\d+)?s\)/g, '')
+    .trim();
+
+  let videoClipLabel = isAd ? `🎬 ${rawCleanName} (${clipDurSec.toFixed(1)}s)` : rawCleanName;
+  const clipDisplayNumber = clip.segmentId ?? clip.segmentIndex;
+  if (!isAd && clip.isDialogue && clipDisplayNumber) {
+    const normalizedCleanName = rawCleanName.replace(/^#\d+\b/, `#${clipDisplayNumber}`);
+    if (isCompactClip) {
+      videoClipLabel = `#${clipDisplayNumber}`;
+    } else if (clipWidth < 90) {
+      const hasFemale = normalizedCleanName.includes('ស្រី');
+      const hasMale = normalizedCleanName.includes('ប្រុស');
+      if (hasFemale) {
+        videoClipLabel = `#${clipDisplayNumber} ស្រី`;
+      } else if (hasMale) {
+        videoClipLabel = `#${clipDisplayNumber} ប្រុស`;
+      } else {
+        videoClipLabel = normalizedCleanName;
+      }
+    } else {
+      videoClipLabel = normalizedCleanName;
+    }
+  }
+
+  return (
+    <React.Fragment>
+      {isDragging && dragMode === 'move' && (
+        <div
+          className="video-clip-ghost"
+          style={{
+            left: dragOrigStart * pps,
+            width: Math.max(2, (dragOrigEnd - dragOrigStart) * pps - 2),
+          }}
+        />
+      )}
+
+      <div
+        draggable={false}
+        onMouseDown={(e) => onVideoMouseDown(e, clip, idx, 'move')}
+        onClick={(e) => onVideoClick(e, clip)}
+        className={`video-clip-block ${isAd ? 'is-sponsor-ad' : ''} ${isSelected ? 'selected' : ''} ${isLinked ? 'is-linked-clip' : ''} ${isDragging ? 'is-dragging' : ''} ${isSliver ? 'clip-sliver' : ''} ${clip.isMuted ? 'is-clip-muted' : ''}`}
+        style={{
+          cursor: isDragging ? 'grabbing' : 'grab',
+          left: clipLeft,
+          width: clipWidth,
+          zIndex: isDragging ? 100 : (isSelected ? 10 : (isLinked ? 6 : 2)),
+          transform: isDragging && dragCurrentY ? `translateY(${dragCurrentY}px)` : undefined,
+          transition: isDragging ? 'none' : undefined,
+          pointerEvents: isDragging ? 'none' : 'auto',
+        }}
+        title={`${clip.name} [${startSec.toFixed(1)}s - ${endSec.toFixed(1)}s]${clip.isMuted ? ' (Muted 🔇)' : ''}`}
+      >
+        {isSelected && !isSliver && (
+          <div
+            className="clip-trim-handle left"
+            draggable={false}
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              onVideoMouseDown(e, clip, idx, 'trim-left');
+            }}
+            title="Drag to trim start"
+          >
+            <div className="trim-handle-grip" />
+          </div>
+        )}
+
+        {!isSliver && (
+          <>
+            <div className={`clip-label-line ${isCompactClip ? 'compact-centered' : ''}`}>
+              {canRenderLabel && (
+                <span className={`clip-label-text ${isCompactClip ? 'clip-compact-id' : ''}`} title={`${rawCleanName} (${(endSec - startSec).toFixed(1)}s)`}>
+                  {videoClipLabel}
+                </span>
+              )}
+              {clip.isMuted && (
+                <span className="clip-mini-muted-badge" title="សំឡេងវីដេអូដើមត្រូវបានបិទ (Muted 🔇)">
+                  <VolumeX size={10} color="#f87171" />
+                </span>
+              )}
+            </div>
+
+            <div className={`clip-content-row ${isAd ? 'ad-waveform-content-row' : 'filmstrip-content-row'}`}>
+              {isAd ? (
+                clip.hasAudio === false || clip.isMuted ? (
+                  <div className="ad-no-audio-strip">🔇 {clip.isMuted ? 'Ad Muted' : 'No Audio'}</div>
+                ) : (
+                  <div className="ad-gold-waveform" aria-hidden="true">
+                    {Array.from({ length: Math.max(8, Math.min(72, Math.floor(clipWidth / 4))) }).map((_, wIdx) => {
+                      const peaks = Array.isArray(clip.waveformPeaks) && clip.waveformPeaks.length > 0 ? clip.waveformPeaks : null;
+                      const hPct = peaks
+                        ? Math.max(18, Math.min(95, peaks[wIdx % peaks.length]))
+                        : Math.round(28 + 56 * Math.abs(Math.sin((wIdx + 1) * 0.72) * Math.cos((wIdx + 2) * 0.31)));
+                      return <span key={wIdx} className="ad-wave-bar" style={{ height: `${hPct}%` }} />;
+                    })}
+                  </div>
+                )
+              ) : (
+                <MemoVideoFilmstrip
+                  videoThumbnails={videoThumbnails}
+                  clipSrcStart={typeof clip.sourceStart === 'number' ? clip.sourceStart : startSec}
+                  clipSrcEnd={typeof clip.sourceEnd === 'number' ? clip.sourceEnd : endSec}
+                  totalDuration={totalDuration}
+                  clipWidth={clipWidth}
+                />
+              )}
+            </div>
+          </>
+        )}
+
+        {isSelected && !isSliver && (
+          <div
+            className="clip-trim-handle right"
+            draggable={false}
+            onMouseDown={(e) => {
+              e.stopPropagation();
+              onVideoMouseDown(e, clip, idx, 'trim-right');
+            }}
+            title="Drag to trim end"
+          >
+            <div className="trim-handle-grip" />
+          </div>
+        )}
+      </div>
+    </React.Fragment>
+  );
+});
+
 function TimelineTracksCanvas({
   scrollContainerRef = null,
   totalWidth,
@@ -615,16 +1140,40 @@ function TimelineTracksCanvas({
     );
   }, [hasAnyVoiceAudio]);
 
-  const { highestUsedVoiceRow, voiceLaneIndices } = React.useMemo(() => {
+  const { highestUsedVoiceRow, voiceLaneIndices, subLaneIndices } = React.useMemo(() => {
     let highest = 0;
-    const byLane = new Map();
+    const byVoiceLane = new Map();
+    const bySubLane = new Map();
     const segs = scriptSegments || [];
     for (let idx = 0; idx < segs.length; idx++) {
       const seg = segs[idx];
+      const subRow = (typeof seg.subTrackRow === 'number' && seg.subTrackRow >= 0) ? seg.subTrackRow : 0;
+      let subList = bySubLane.get(subRow);
+      if (!subList) {
+        subList = [];
+        bySubLane.set(subRow, subList);
+      }
+      subList.push(idx);
+
       const explicitRow = (typeof seg.trackRow === 'number' && seg.trackRow >= 0) ? seg.trackRow : 0;
       if (explicitRow > highest) highest = explicitRow;
       if (!shouldRenderOnVoiceTrack(seg)) continue;
       const lane = activeSegmentRows[idx] ?? explicitRow;
+      let list = byVoiceLane.get(lane);
+      if (!list) {
+        list = [];
+        byVoiceLane.set(lane, list);
+      }
+      list.push(idx);
+    }
+    return { highestUsedVoiceRow: highest, voiceLaneIndices: byVoiceLane, subLaneIndices: bySubLane };
+  }, [scriptSegments, activeSegmentRows, shouldRenderOnVoiceTrack]);
+
+  const videoLaneIndices = React.useMemo(() => {
+    const byLane = new Map();
+    const clips = videoClips || [];
+    for (let idx = 0; idx < clips.length; idx++) {
+      const lane = clips[idx]?.trackRow || 0;
       let list = byLane.get(lane);
       if (!list) {
         list = [];
@@ -632,8 +1181,96 @@ function TimelineTracksCanvas({
       }
       list.push(idx);
     }
-    return { highestUsedVoiceRow: highest, voiceLaneIndices: byLane };
-  }, [scriptSegments, activeSegmentRows, shouldRenderOnVoiceTrack]);
+    return byLane;
+  }, [videoClips]);
+
+  const activeVideoClip = React.useMemo(
+    () => (activeClipId && videoClips?.find((c) => c.id === activeClipId && !isGapClip(c))) || null,
+    [activeClipId, videoClips]
+  );
+
+  const handlerRefs = React.useRef({});
+  handlerRefs.current = {
+    handleAudioMouseDown,
+    handleSubMouseDown,
+    handleVideoMouseDown,
+    onSelectClipKind,
+    setSelectedAudioId,
+    setSelectedSubId,
+    onSelectSegment,
+    onSelectClip,
+    onSeek,
+    videoClips,
+    scriptSegments,
+  };
+
+  const onVoiceMouseDown = React.useCallback((e, seg, idx, mode, rawEnd, renderedDuration) => {
+    handlerRefs.current.handleAudioMouseDown?.(e, { ...seg, renderedEnd: rawEnd, renderedDuration }, idx, mode);
+  }, []);
+
+  const onVoiceClick = React.useCallback((e, seg, idx, startSec) => {
+    e.stopPropagation();
+    const h = handlerRefs.current;
+    const segKey = seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx);
+    const segmentNumber = seg.segmentId ?? seg.id ?? idx + 1;
+    if (h.onSelectClipKind) h.onSelectClipKind('voice');
+    h.setSelectedAudioId(segKey);
+    h.setSelectedSubId(segKey);
+    if (h.onSelectSegment) h.onSelectSegment(segKey);
+    if (h.onSelectClip) {
+      const matchClip = h.videoClips?.find((c) => !isGapClip(c) && doesClipMatchSegment(c, seg, segmentNumber));
+      h.onSelectClip(matchClip ? matchClip.id : null);
+    }
+    h.onSeek(startSec);
+  }, []);
+
+  const onSubMouseDown = React.useCallback((e, seg, idx, mode) => {
+    handlerRefs.current.handleSubMouseDown?.(e, seg, idx, mode);
+  }, []);
+
+  const onSubClick = React.useCallback((e, seg, idx, startSec) => {
+    e.stopPropagation();
+    const h = handlerRefs.current;
+    const subKey = seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx);
+    const segmentNumber = seg.segmentId ?? seg.id ?? idx + 1;
+    if (h.onSelectClipKind) h.onSelectClipKind('subtitle');
+    h.setSelectedSubId(subKey);
+    h.setSelectedAudioId(subKey);
+    if (h.onSelectSegment) h.onSelectSegment(subKey);
+    if (h.onSelectClip) {
+      const matchClip = h.videoClips?.find((c) => !isGapClip(c) && doesClipMatchSegment(c, seg, segmentNumber));
+      h.onSelectClip(matchClip ? matchClip.id : null);
+    }
+    h.onSeek(startSec);
+  }, []);
+
+  const onVideoMouseDown = React.useCallback((e, clip, idx, mode) => {
+    handlerRefs.current.handleVideoMouseDown?.(e, clip, idx, mode);
+  }, []);
+
+  const onVideoClick = React.useCallback((e, clip) => {
+    e.stopPropagation();
+    const h = handlerRefs.current;
+    if (h.onSelectClipKind) h.onSelectClipKind('video');
+    if (h.onSelectClip) h.onSelectClip(clip.id);
+    if (isGapClip(clip)) {
+      if (h.setSelectedAudioId) h.setSelectedAudioId(null);
+      if (h.setSelectedSubId) h.setSelectedSubId(null);
+      if (h.onSelectSegment) h.onSelectSegment(null);
+      return;
+    }
+    const targetSeg = h.scriptSegments?.find((s) => doesClipMatchSegment(clip, s));
+    if (targetSeg) {
+      const segKey = targetSeg._uid || targetSeg.id;
+      if (h.setSelectedAudioId) h.setSelectedAudioId(segKey);
+      if (h.setSelectedSubId) h.setSelectedSubId(segKey);
+      if (h.onSelectSegment) h.onSelectSegment(segKey);
+    } else {
+      if (h.setSelectedAudioId) h.setSelectedAudioId(null);
+      if (h.setSelectedSubId) h.setSelectedSubId(null);
+      if (h.onSelectSegment) h.onSelectSegment(null);
+    }
+  }, []);
 
   const renderVoiceSegment = (seg, idx) => {
     const hasAudio = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile);
@@ -643,72 +1280,6 @@ function TimelineTracksCanvas({
     const isSubDragging = dragState?.itemType === 'subtitle' && dragState?.index === idx;
     const isDragging = isAudioDragging || isSubDragging;
     const segRow = activeSegmentRows[idx] ?? (typeof seg.trackRow === 'number' ? Math.max(0, seg.trackRow) : 0);
-    const voiceMinY = typeof dragState?.minVoiceY === 'number' ? dragState.minVoiceY : -(segRow * 48);
-    const voiceMaxY = typeof dragState?.maxVoiceY === 'number'
-      ? dragState.maxVoiceY
-      : Math.max(0, (Math.max(2, voiceRowCount || 2) - 1 - segRow) * 48);
-    const safeVoiceTranslateY = (isAudioDragging && dragState?.mode === 'move' && typeof dragState?.currentY === 'number')
-      ? Math.max(voiceMinY, Math.min(voiceMaxY, dragState.currentY))
-      : null;
-    const rawStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-      ? seg.audioStartSec 
-      : ((typeof seg.startSec === 'number' && !isNaN(seg.startSec))
-        ? seg.startSec
-        : parseTimeToSeconds(seg.start, idx * 4));
-    const slotStart = (typeof seg.startSec === 'number' && !isNaN(seg.startSec)) ? seg.startSec : parseTimeToSeconds(seg.start, idx * 4);
-    const slotEnd = (typeof seg.endSec === 'number' && !isNaN(seg.endSec)) ? seg.endSec : parseTimeToSeconds(seg.end, slotStart + 3.0);
-    const slotSpan = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > rawStart)
-      ? (seg.audioEndSec - rawStart)
-      : (slotEnd > slotStart ? (slotEnd - slotStart) : 2.5);
-    const slotDur = Math.max(0.1, slotEnd - slotStart);
-    const appliedSpeed = (typeof seg.appliedSpeed === 'number' && seg.appliedSpeed > 0)
-      ? seg.appliedSpeed
-      : ((typeof seg.speed === 'number' && seg.speed > 0) ? seg.speed : 1.0);
-
-    const probedDuration = (typeof seg.audioUrl === 'string' && seg.audioUrl)
-      ? PROBED_AUDIO_DURATION_CACHE.get(seg.audioUrl)
-      : null;
-    const rawAudioExtent = resolveVoiceAudioExtent(seg, appliedSpeed, probedDuration);
-
-    const realAudioDuration = (rawAudioExtent !== null && rawAudioExtent > 0) ? rawAudioExtent : slotSpan;
-
-    // Owner's rules:
-    // 1. If the segment has NO audio yet (no waveform): keep today's slot-width box so it stays visible and selectable.
-    // 2. If audio extent >= slot duration (overrun segments): keep today's rendering exactly (slot-width box, existing red-border / scissors overrun indication unchanged).
-    // 3. Otherwise: compute clip rendered width from audio's TRUE extent -> Box = from segment's start to start + effective audio extent.
-    // 4. If user manually trimmed with userTrimmed, respect manual trim bound if tighter.
-    let renderedDuration = slotSpan;
-    if (hasAudio && rawAudioExtent !== null) {
-      if (rawAudioExtent >= slotDur) {
-        renderedDuration = slotSpan;
-      } else {
-        renderedDuration = rawAudioExtent;
-        if (seg.userTrimmed && typeof seg.audioEndSec === 'number' && seg.audioEndSec > rawStart) {
-          const userTrimSpan = seg.audioEndSec - rawStart;
-          if (userTrimSpan < renderedDuration) {
-            renderedDuration = userTrimSpan;
-          }
-        }
-      }
-    }
-
-    const rawEnd = rawStart + renderedDuration;
-
-    const isClipMovingAssociated = dragState?.itemType === 'video' && dragState?.mode === 'move' && associatedClipSegIndices.has(idx);
-    const clipMoveDelta = isClipMovingAssociated ? (dragState.currentStart - dragState.origStart) : 0;
-
-    const startSec = isDragging 
-      ? dragState.currentStart 
-      : (isClipMovingAssociated ? Math.max(0, rawStart + clipMoveDelta) : rawStart);
-    const endSec = isDragging 
-      ? (dragState?.mode === 'move' ? (startSec + renderedDuration) : dragState.currentEnd)
-      : (isClipMovingAssociated ? Math.max(0.3, rawEnd + clipMoveDelta) : rawEnd);
-
-    // 2px gap between adjacent clips
-    const audioLeft = startSec * pps;
-    const audioWidth = Math.max(2, (endSec - startSec) * pps - 2);
-    const segKey = seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx);
-    const segmentNumber = seg.segmentId ?? seg.id ?? idx + 1;
     const activeVoiceSelId = (selectedAudioId !== null && selectedAudioId !== undefined)
       ? selectedAudioId
       : selectedSegmentId;
@@ -718,8 +1289,9 @@ function TimelineTracksCanvas({
         (seg.id !== undefined && seg.id !== null ? String(activeVoiceSelId) === String(seg.id) : Number(activeVoiceSelId) === idx)
       )
     );
+    const segmentNumber = seg.segmentId ?? seg.id ?? idx + 1;
     const isAssociatedWithClip = Boolean(
-      activeClipId && videoClips?.some((c) => c.id === activeClipId && !isGapClip(c) && doesClipMatchSegment(c, seg, segmentNumber))
+      activeVideoClip && doesClipMatchSegment(activeVideoClip, seg, segmentNumber)
     );
     const isSelected = Boolean(
       (selectedClipKind === 'voice' || !selectedClipKind) && isDirectSegMatch
@@ -730,228 +1302,46 @@ function TimelineTracksCanvas({
         (selectedClipKind === 'subtitle' && isDirectSegMatch)
       )
     );
-
-    const speakerName = (seg.speaker || seg.speakerName || '').trim();
+    const isClipMovingAssociated = dragState?.itemType === 'video' && dragState?.mode === 'move' && associatedClipSegIndices.has(idx);
+    const clipMoveDelta = isClipMovingAssociated ? (dragState.currentStart - dragState.origStart) : null;
+    const probedDuration = (typeof seg.audioUrl === 'string' && seg.audioUrl)
+      ? PROBED_AUDIO_DURATION_CACHE.get(seg.audioUrl)
+      : null;
+    const peaksArray = storedPeaks(seg) || decodedPeaks.get(waveformKey(seriesId, episodeId, seg));
     const isFemale = resolveSegmentIsFemale(seg, speakerRegistry, voiceSettings?.voiceId);
-    const isGeneratingVoice = seg.textStatus === 'generating';
-    const isPlaceholderName = !speakerName || speakerName === 'តួអង្គ' || speakerName.toLowerCase() === 'unknown' || speakerName.toLowerCase() === 'speaker';
-    const isReviewNeeded = Boolean(seg.speakerReviewNeeded || seg.unverifiedSpeaker || seg.speakerStatus === 'review_needed' || isPlaceholderName);
-    const rawUnknownId = String(seg.characterId || seg.speakerId || `seg_${segmentNumber}`).replace(/^char_|^spk_/i, '');
-    const shortUnknownId = rawUnknownId.length > 10 ? rawUnknownId.slice(-8) : rawUnknownId;
-
-    // STEP 3: OVER truthfulness. overSec = realAudioDuration - (slotEnd - slotStart)
-    const overSec = hasAudio ? parseFloat((realAudioDuration - slotDur).toFixed(2)) : 0;
-    const isOverrun = Boolean(seg.audioOverrun);
-    const isOver = isOverrun || (hasAudio && (overSec >= 0.15 || Boolean(seg.audioTrimmed && overSec > 0.05)));
-    const overrunMarker = isOverrun ? ' ⚠️' : '';
-    const overMarker = isOver ? (isOverrun ? overrunMarker : ` +${overSec.toFixed(1)}s`) : '';
-    const trimMarker = (seg.audioTrimmed || seg.userTrimmed) ? ' ✂' : '';
-    const pendingMarker = isGeneratingVoice ? ' • ⏳ កំពុងបង្កើត...' : (!hasAudio ? ' • គ្មានសំឡេង' : '');
-    const khmerPreview = (seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || '').trim();
-    const speakerGenderLabel = isFemale ? 'ស្រី' : 'ប្រុស';
-    const cleanFallbackRoleLabel = isFemale ? 'តួស្រី' : 'តួប្រុស';
-    const clipSpeakerLabel = !isPlaceholderName
-      ? `${speakerName} (${speakerGenderLabel})${isReviewNeeded ? ' ⚠' : ''}`
-      : `${cleanFallbackRoleLabel} (${speakerGenderLabel})${seg.speakerReviewNeeded ? ' ⚠' : ''}`;
-    const speakerTooltipLabel = !isPlaceholderName
-      ? `${speakerName}${isReviewNeeded ? ' ⚠️ ត្រូវការពិនិត្យ' : ''}`
-      : `${cleanFallbackRoleLabel} (${speakerGenderLabel})`;
-
-    // Responsive Clip Label Rendering based on calculated clip pixel width (clipWidthPx = audioWidth):
-    // - clipWidthPx < 48px: compact badge "#6" centered, hiding speaker details so it never clips awkwardly
-    // - 48px <= clipWidthPx < 95px: "#6 ស៊ូ មីង (ប្រុស)" cleanly
-    // - clipWidthPx >= 95px: "#6 ស៊ូ មីង (ប្រុស)" on top + 1-line preview of Khmer dialogue text
-    const clipWidthPx = audioWidth;
-    const isCompactClip = clipWidthPx < 48;
-    const isWideClip = clipWidthPx >= 95;
-    const compactIdLabel = `#${segmentNumber}${isOverrun || isReviewNeeded ? '⚠' : ''}`;
-    const mediumVoiceLabel = `#${segmentNumber} ${clipSpeakerLabel}${overMarker}${trimMarker}`;
-    const fullVoiceLabel = `#${segmentNumber} ${clipSpeakerLabel}${overMarker}${trimMarker}${pendingMarker}`;
-    const voiceLabel = isCompactClip ? compactIdLabel : (isWideClip ? fullVoiceLabel : mediumVoiceLabel);
-
-    const isSliver = clipWidthPx < 5;
-    const canRenderLabel = clipWidthPx >= 18;
 
     return (
-      <React.Fragment key={`voice-wrap-${seg._uid || `${seg.id ?? idx}-${idx}`}`}>
-        {isDragging && (
-          <div 
-            className="video-clip-ghost"
-            style={{
-              left: dragState.origStart * pps,
-              width: Math.max(2, (renderedDuration * pps) - 2),
-              height: 'calc(100% - 6px)',
-            }}
-          />
-        )}
-
-        <div
-          draggable={false}
-          onMouseDown={(e) => handleAudioMouseDown(e, { ...seg, renderedEnd: rawEnd, renderedDuration }, idx, 'move')}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (onSelectClipKind) onSelectClipKind('voice');
-            setSelectedAudioId(segKey);
-            setSelectedSubId(segKey);
-            if (onSelectSegment) onSelectSegment(segKey);
-            if (onSelectClip) {
-              const matchClip = videoClips?.find(c => !isGapClip(c) && doesClipMatchSegment(c, seg, segmentNumber));
-              onSelectClip(matchClip ? matchClip.id : null);
-            }
-            onSeek(startSec);
-          }}
-          data-segment-id={seg.id ?? idx}
-          data-seg-key={String(segKey)}
-          data-voice-gender={isFemale ? 'female' : 'male'}
-          data-voice-generating={isGeneratingVoice ? 'true' : 'false'}
-          data-speaker-id={seg.speakerId || ''}
-          data-character-id={seg.characterId || ''}
-          data-speaker-review-needed={isReviewNeeded ? 'true' : 'false'}
-          className={`voice-segment-block ${isFemale ? 'voice-female' : 'voice-male'} ${!hasAudio ? 'is-pending-audio' : ''} ${isGeneratingVoice ? 'is-generating-voice' : ''} ${isSelected ? 'selected' : ''} ${isLinked ? 'is-linked-clip' : ''} ${isDragging ? 'is-dragging' : ''} ${isSliver ? 'clip-sliver' : ''} ${isCompactClip ? 'is-compact-clip' : ''} ${isOverrun ? 'has-audio-overrun' : ''}`}
-          style={{
-            cursor: isDragging ? 'grabbing' : 'grab',
-            left: audioLeft,
-            width: audioWidth,
-            zIndex: isDragging ? 100 : (isSelected ? 20 : (isLinked ? 8 : 5)),
-            transform: safeVoiceTranslateY !== null ? `translateY(${safeVoiceTranslateY}px)` : undefined,
-            transition: isDragging ? 'none !important' : undefined,
-            willChange: isDragging ? 'transform' : undefined,
-            pointerEvents: isDragging && dragState?.mode === 'move' ? 'none' : 'auto',
-          }}
-          title={`#${segmentNumber} [${speakerTooltipLabel}] (${startSec.toFixed(1)}s - ${endSec.toFixed(1)}s)${isOverrun ? ` ⚠️ Audio Overrun (${Math.round((seg.overrunRatio || 0.4) * 100)}% cut)` : ''}\n"${khmerPreview || '(មិនទាន់មានអត្ថបទ / រង់ចាំសំឡេង)'}"`}
-        >
-          {/* Left Trim Handle - visible only on selected clip */}
-          {isSelected && !isSliver && (
-            <div 
-              className="clip-trim-handle left"
-              draggable={false}
-              onMouseDown={(e) => {
-                e.stopPropagation();
-                handleAudioMouseDown(e, { ...seg, renderedEnd: rawEnd, renderedDuration }, idx, 'trim-left');
-              }}
-              title="Drag to trim start"
-            >
-              <div className="trim-handle-grip" />
-            </div>
-          )}
-
-          {!isSliver && (
-            <>
-              {/* Row 1: Responsive Label Line */}
-              <div className={`clip-label-line ${isCompactClip ? 'compact-centered' : ''}`}>
-                {canRenderLabel && (
-                  <span className={`clip-label-text ${isOver ? 'is-over' : ''} ${isCompactClip ? 'clip-compact-id' : ''}`}>
-                    {voiceLabel}
-                  </span>
-                )}
-              </div>
-
-              {/* Row 2: Content Row (1-line Khmer preview on wide clips >= 95px + waveform peaks, or draft hint) */}
-              {!isCompactClip && (
-                <div className="clip-content-row voice-content-row">
-                  {isWideClip && khmerPreview && (
-                    <span className="voice-khmer-dialogue-preview">{khmerPreview}</span>
-                  )}
-                  {hasAudio ? (
-                    audioWidth >= 20 && (() => {
-                      const waveformWidthPx = Math.min(audioWidth, Math.max(16, (renderedDuration * pps) - 2));
-                      const peaksArray = storedPeaks(seg) || decodedPeaks.get(waveformKey(seriesId, episodeId, seg));
-                      return (
-                        <MemoizedVoiceWaveformBars
-                          waveformWidthPx={waveformWidthPx}
-                          peaksArray={peaksArray}
-                        />
-                      );
-                    })()
-                  ) : (
-                    !isWideClip && audioWidth >= 24 && (
-                      <span className="voice-draft-hint">
-                        {khmerPreview || '+ សរសេរអក្សរ & Generate'}
-                      </span>
-                    )
-                  )}
-                </div>
-              )}
-            </>
-          )}
-
-          {/* Right Trim Handle - visible only on selected clip */}
-          {isSelected && !isSliver && (
-            <div 
-              className="clip-trim-handle right"
-              draggable={false}
-              onMouseDown={(e) => {
-                e.stopPropagation();
-                handleAudioMouseDown(e, { ...seg, renderedEnd: rawEnd, renderedDuration }, idx, 'trim-right');
-              }}
-              title="Drag to trim end"
-            >
-              <div className="trim-handle-grip" />
-            </div>
-          )}
-        </div>
-      </React.Fragment>
+      <MemoVoiceSegmentItem
+        key={`voice-wrap-${seg._uid || `${seg.id ?? idx}-${idx}`}`}
+        seg={seg}
+        idx={idx}
+        segRow={segRow}
+        pps={pps}
+        voiceRowCount={voiceRowCount}
+        isFemale={isFemale}
+        isSelected={isSelected}
+        isLinked={isLinked}
+        isDragging={isDragging}
+        isAudioDragging={isAudioDragging}
+        dragMode={isDragging ? dragState?.mode : null}
+        dragOrigStart={isDragging ? dragState?.origStart : 0}
+        dragCurrentStart={isDragging ? dragState?.currentStart : 0}
+        dragCurrentEnd={isDragging ? dragState?.currentEnd : 0}
+        dragCurrentY={isDragging ? dragState?.currentY : null}
+        dragMinVoiceY={isDragging ? dragState?.minVoiceY : null}
+        dragMaxVoiceY={isDragging ? dragState?.maxVoiceY : null}
+        clipMoveDelta={clipMoveDelta}
+        probedDuration={probedDuration}
+        peaksArray={peaksArray}
+        shouldRenderVoice={shouldRenderOnVoiceTrack(seg)}
+        onVoiceMouseDown={onVoiceMouseDown}
+        onVoiceClick={onVoiceClick}
+      />
     );
   };
 
   const renderSubSegment = (seg, idx) => {
     const isDragging = (dragState?.itemType === 'audio' || dragState?.itemType === 'subtitle') && dragState?.index === idx;
-    const hasVoice = Boolean(
-      seg.audioUrl ||
-      seg.audioPath ||
-      seg.rawAudioPath ||
-      seg.audioFile ||
-      seg.rawAudioFile ||
-      seg.ttsStatus === 'ready' ||
-      seg.status === 'audio_ready' ||
-      (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0) ||
-      (typeof seg.audioDuration === 'number' && seg.audioDuration > 0) ||
-      (typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0)
-    );
-
-    const rawStart = (hasVoice && typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-      ? seg.audioStartSec
-      : ((typeof seg.startSec === 'number' && !isNaN(seg.startSec))
-        ? seg.startSec
-        : parseTimeToSeconds(seg.start, idx * 4));
-
-    const realAudioDur = hasVoice
-      ? ((typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
-        ? seg.finalAudioDuration
-        : ((typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0 && !isNaN(seg.audioDurationSec))
-          ? seg.audioDurationSec
-          : ((typeof seg.audioDuration === 'number' && seg.audioDuration > 0)
-            ? seg.audioDuration
-            : ((typeof seg.originalAudioDuration === 'number' && seg.originalAudioDuration > 0)
-              ? seg.originalAudioDuration
-              : ((typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0)
-                ? seg.rawAudioDur
-                : null)))))
-      : null;
-
-    const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
-    const rawEnd = (isTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec))
-      ? seg.audioEndSec
-      : (realAudioDur && realAudioDur > 0
-        ? (rawStart + realAudioDur)
-        : ((typeof seg.endSec === 'number' && !isNaN(seg.endSec))
-          ? seg.endSec
-          : parseTimeToSeconds(seg.end, rawStart + 2.5)));
-
-    const isClipMovingAssociated = dragState?.itemType === 'video' && dragState?.mode === 'move' && associatedClipSegIndices.has(idx);
-    const clipMoveDelta = isClipMovingAssociated ? (dragState.currentStart - dragState.origStart) : 0;
-
-    const startSec = isDragging 
-      ? dragState.currentStart 
-      : (isClipMovingAssociated ? Math.max(0, rawStart + clipMoveDelta) : rawStart);
-    const endSec = isDragging 
-      ? dragState.currentEnd 
-      : (isClipMovingAssociated ? Math.max(0.3, rawEnd + clipMoveDelta) : rawEnd);
-
-    // 2px gap between adjacent clips
-    const subLeft = startSec * pps;
-    const subWidth = Math.max(2, (endSec - startSec) * pps - 2);
-    const subKey = seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx);
     const segmentNumber = seg.segmentId ?? seg.id ?? idx + 1;
     const isDirectSubMatch = Boolean(
       (selectedSubId !== null && selectedSubId !== undefined && (
@@ -964,7 +1354,7 @@ function TimelineTracksCanvas({
       ))
     );
     const isAssociatedWithClip = Boolean(
-      activeClipId && videoClips?.some((c) => c.id === activeClipId && !isGapClip(c) && doesClipMatchSegment(c, seg, segmentNumber))
+      activeVideoClip && doesClipMatchSegment(activeVideoClip, seg, segmentNumber)
     );
     const isSelected = Boolean(
       (selectedClipKind === 'subtitle' || !selectedClipKind) && isDirectSubMatch
@@ -975,109 +1365,33 @@ function TimelineTracksCanvas({
         (selectedClipKind === 'voice' && isDirectSubMatch)
       )
     );
-
-    const isSliver = subWidth < 5;
-    const canRenderLabel = subWidth >= 32;
+    const isClipMovingAssociated = dragState?.itemType === 'video' && dragState?.mode === 'move' && associatedClipSegIndices.has(idx);
+    const clipMoveDelta = isClipMovingAssociated ? (dragState.currentStart - dragState.origStart) : null;
 
     return (
-      <React.Fragment key={`sub-wrap-${seg._uid || `${seg.id ?? idx}-${idx}`}`}>
-        {isDragging && (
-          <div 
-            className="video-clip-ghost"
-            style={{
-              left: dragState.origStart * pps,
-              width: Math.max(2, (dragState.origEnd - dragState.origStart) * pps - 2),
-            }}
-          />
-        )}
-
-        <div
-          draggable={false}
-          onMouseDown={(e) => handleSubMouseDown(e, seg, idx, 'move')}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (onSelectClipKind) onSelectClipKind('subtitle');
-            setSelectedSubId(subKey);
-            setSelectedAudioId(subKey);
-            if (onSelectSegment) onSelectSegment(subKey);
-            if (onSelectClip) {
-              const matchClip = videoClips?.find(c => !isGapClip(c) && doesClipMatchSegment(c, seg, segmentNumber));
-              onSelectClip(matchClip ? matchClip.id : null);
-            }
-            onSeek(startSec);
-          }}
-          data-seg-key={String(subKey)}
-          className={`subtitle-segment-block ${isSelected ? 'selected' : ''} ${isLinked ? 'is-linked-clip' : ''} ${isDragging ? 'is-dragging' : ''} ${isSliver ? 'clip-sliver' : ''}`}
-          style={{
-            cursor: isDragging ? 'grabbing' : 'grab',
-            left: subLeft,
-            width: subWidth,
-            zIndex: isDragging ? 100 : (isSelected ? 20 : (isLinked ? 8 : 5)),
-            transform: isDragging && dragState?.mode === 'move' && typeof dragState?.currentY === 'number' ? `translateY(${dragState.currentY}px)` : undefined,
-            transition: isDragging ? 'none !important' : undefined,
-            willChange: isDragging ? 'transform' : undefined,
-            pointerEvents: isDragging && dragState?.mode === 'move' ? 'none' : 'auto',
-          }}
-          title={`[${formatMinSec(startSec)} - ${formatMinSec(endSec)}] ${seg.khmer || seg.text || ''}`}
-        >
-          {/* Left Trim Handle - only when selected */}
-          {isSelected && !isSliver && (
-            <div 
-              className="clip-trim-handle left"
-              draggable={false}
-              onMouseDown={(e) => {
-                e.stopPropagation();
-                handleSubMouseDown(e, seg, idx, 'trim-left');
-              }}
-              title="Drag to trim start time"
-            >
-              <div className="trim-handle-grip" />
-            </div>
-          )}
-
-          {!isSliver && (
-            <>
-              {/* Row 1: Label line (segment text as label line, no separate # badge) */}
-              <div className="clip-label-line">
-                {canRenderLabel && (
-                  <span className="clip-label-text">
-                    {seg.khmer || seg.text || ''}
-                  </span>
-                )}
-              </div>
-
-              {/* Row 2: Content row (flat content row) */}
-              <div className="clip-content-row sub-content-row" />
-            </>
-          )}
-
-          {/* Right Trim Handle - only when selected */}
-          {isSelected && !isSliver && (
-            <div 
-              className="clip-trim-handle right"
-              draggable={false}
-              onMouseDown={(e) => {
-                e.stopPropagation();
-                handleSubMouseDown(e, seg, idx, 'trim-right');
-              }}
-              title="Drag to trim end time"
-            >
-              <div className="trim-handle-grip" />
-            </div>
-          )}
-        </div>
-      </React.Fragment>
+      <MemoSubtitleSegmentItem
+        key={`sub-wrap-${seg._uid || `${seg.id ?? idx}-${idx}`}`}
+        seg={seg}
+        idx={idx}
+        pps={pps}
+        isSelected={isSelected}
+        isLinked={isLinked}
+        isDragging={isDragging}
+        dragMode={isDragging ? dragState?.mode : null}
+        dragOrigStart={isDragging ? dragState?.origStart : 0}
+        dragOrigEnd={isDragging ? dragState?.origEnd : 0}
+        dragCurrentStart={isDragging ? dragState?.currentStart : 0}
+        dragCurrentEnd={isDragging ? dragState?.currentEnd : 0}
+        dragCurrentY={isDragging ? dragState?.currentY : null}
+        clipMoveDelta={clipMoveDelta}
+        onSubMouseDown={onSubMouseDown}
+        onSubClick={onSubClick}
+      />
     );
   };
 
-  const renderVideoClip = (clip, idx, trackKey, rIdx) => {
+  const renderVideoClip = (clip, idx) => {
     const isDragging = dragState?.itemType === 'video' && (dragState?.id === clip.id || dragState?.index === idx);
-    const startSec = isDragging ? dragState.currentStart : clip.start;
-    const endSec = isDragging ? dragState.currentEnd : clip.end;
-
-    // 2px gap between adjacent clips
-    const clipWidth = Math.max(2, (endSec - startSec) * pps - 2);
-    const clipLeft = startSec * pps;
     const isDirectClipMatch = Boolean(activeClipId && activeClipId === clip.id);
     const isAssociatedWithSeg = Boolean(
       !isGapClip(clip) &&
@@ -1091,165 +1405,26 @@ function TimelineTracksCanvas({
       !isSelected && (selectedClipKind === 'voice' || selectedClipKind === 'subtitle') && isAssociatedWithSeg
     );
 
-    const isAd = isAdClip(clip);
-    const clipDurSec = Math.max(0, endSec - startSec);
-    const isSliver = clipWidth < 5;
-    const canRenderLabel = clipWidth >= 22;
-    const isCompactClip = clipWidth < 52;
-    const rawCleanName = (clip.name || (isAd ? 'Sponsor Ad' : 'Video Clip'))
-      .replace(/\s*\(\d+(\.\d+)?s\)/g, '')
-      .trim();
-
-    // Responsive, clean label for video clips:
-    // Narrow clips (< 52px): `#10` (clean centered badge, no truncated overflow text)
-    // Medium clips (52px - 90px): Clean gender `#10 ស្រី` or `#10 ប្រុស`
-    // Wide clips (>= 90px): Full clean name (normalized to canonical segmentId when present)
-    let videoClipLabel = isAd ? `🎬 ${rawCleanName} (${clipDurSec.toFixed(1)}s)` : rawCleanName;
-    const clipDisplayNumber = clip.segmentId ?? clip.segmentIndex;
-    if (!isAd && clip.isDialogue && clipDisplayNumber) {
-      const normalizedCleanName = rawCleanName.replace(/^#\d+\b/, `#${clipDisplayNumber}`);
-      if (isCompactClip) {
-        videoClipLabel = `#${clipDisplayNumber}`;
-      } else if (clipWidth < 90) {
-        const hasFemale = normalizedCleanName.includes('ស្រី');
-        const hasMale = normalizedCleanName.includes('ប្រុស');
-        if (hasFemale) {
-          videoClipLabel = `#${clipDisplayNumber} ស្រី`;
-        } else if (hasMale) {
-          videoClipLabel = `#${clipDisplayNumber} ប្រុស`;
-        } else {
-          videoClipLabel = normalizedCleanName;
-        }
-      } else {
-        videoClipLabel = normalizedCleanName;
-      }
-    }
-
     return (
-      <React.Fragment key={clip.id}>
-        {isDragging && dragState?.mode === 'move' && (
-          <div 
-            className="video-clip-ghost"
-            style={{
-              left: dragState.origStart * pps,
-              width: Math.max(2, (dragState.origEnd - dragState.origStart) * pps - 2),
-            }}
-          />
-        )}
-
-        <div
-          draggable={false}
-          onMouseDown={(e) => handleVideoMouseDown(e, clip, idx, 'move')}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (onSelectClipKind) onSelectClipKind('video');
-            if (onSelectClip) onSelectClip(clip.id);
-            if (isGapClip(clip)) {
-              if (setSelectedAudioId) setSelectedAudioId(null);
-              if (setSelectedSubId) setSelectedSubId(null);
-              if (onSelectSegment) onSelectSegment(null);
-              return;
-            }
-            const targetSeg = scriptSegments?.find(s => doesClipMatchSegment(clip, s));
-            if (targetSeg) {
-              const segKey = targetSeg._uid || targetSeg.id;
-              if (setSelectedAudioId) setSelectedAudioId(segKey);
-              if (setSelectedSubId) setSelectedSubId(segKey);
-              if (onSelectSegment) onSelectSegment(segKey);
-            } else {
-              if (setSelectedAudioId) setSelectedAudioId(null);
-              if (setSelectedSubId) setSelectedSubId(null);
-              if (onSelectSegment) onSelectSegment(null);
-            }
-          }}
-          className={`video-clip-block ${isAd ? 'is-sponsor-ad' : ''} ${isSelected ? 'selected' : ''} ${isLinked ? 'is-linked-clip' : ''} ${isDragging ? 'is-dragging' : ''} ${isSliver ? 'clip-sliver' : ''} ${clip.isMuted ? 'is-clip-muted' : ''}`}
-          style={{
-            cursor: isDragging ? 'grabbing' : 'grab',
-            left: clipLeft,
-            width: clipWidth,
-            zIndex: isDragging ? 100 : (isSelected ? 10 : (isLinked ? 6 : 2)),
-            transform: isDragging && dragState?.currentY ? `translateY(${dragState.currentY}px)` : undefined,
-            transition: isDragging ? 'none' : undefined,
-            pointerEvents: isDragging ? 'none' : 'auto',
-          }}
-          title={`${clip.name} [${startSec.toFixed(1)}s - ${endSec.toFixed(1)}s]${clip.isMuted ? ' (Muted 🔇)' : ''}`}
-        >
-          {/* Left Trim Handle - only when selected */}
-          {isSelected && !isSliver && (
-            <div 
-              className="clip-trim-handle left"
-              draggable={false}
-              onMouseDown={(e) => {
-                e.stopPropagation();
-                handleVideoMouseDown(e, clip, idx, 'trim-left');
-              }}
-              title="Drag to trim start"
-            >
-              <div className="trim-handle-grip" />
-            </div>
-          )}
-
-          {!isSliver && (
-            <>
-              {/* Row 1: Label line (12px, 500, single line truncate) */}
-              <div className={`clip-label-line ${isCompactClip ? 'compact-centered' : ''}`}>
-                {canRenderLabel && (
-                  <span className={`clip-label-text ${isCompactClip ? 'clip-compact-id' : ''}`} title={`${rawCleanName} (${(endSec - startSec).toFixed(1)}s)`}>
-                    {videoClipLabel}
-                  </span>
-                )}
-                {clip.isMuted && (
-                  <span className="clip-mini-muted-badge" title="សំឡេងវីដេអូដើមត្រូវបានបិទ (Muted 🔇)">
-                    <VolumeX size={10} color="#f87171" />
-                  </span>
-                )}
-              </div>
-
-              {/* Row 2: Content row (gold ad waveform OR story filmstrip tiles) */}
-              <div className={`clip-content-row ${isAd ? 'ad-waveform-content-row' : 'filmstrip-content-row'}`}>
-                {isAd ? (
-                  clip.hasAudio === false || clip.isMuted ? (
-                    <div className="ad-no-audio-strip">🔇 {clip.isMuted ? 'Ad Muted' : 'No Audio'}</div>
-                  ) : (
-                    <div className="ad-gold-waveform" aria-hidden="true">
-                      {Array.from({ length: Math.max(8, Math.min(72, Math.floor(clipWidth / 4))) }).map((_, wIdx) => {
-                        const peaks = Array.isArray(clip.waveformPeaks) && clip.waveformPeaks.length > 0 ? clip.waveformPeaks : null;
-                        const hPct = peaks
-                          ? Math.max(18, Math.min(95, peaks[wIdx % peaks.length]))
-                          : Math.round(28 + 56 * Math.abs(Math.sin((wIdx + 1) * 0.72) * Math.cos((wIdx + 2) * 0.31)));
-                        return <span key={wIdx} className="ad-wave-bar" style={{ height: `${hPct}%` }} />;
-                      })}
-                    </div>
-                  )
-                ) : (
-                  <MemoVideoFilmstrip
-                    videoThumbnails={videoThumbnails}
-                    clipSrcStart={typeof clip.sourceStart === 'number' ? clip.sourceStart : startSec}
-                    clipSrcEnd={typeof clip.sourceEnd === 'number' ? clip.sourceEnd : endSec}
-                    totalDuration={totalDuration}
-                    clipWidth={clipWidth}
-                  />
-                )}
-              </div>
-            </>
-          )}
-
-          {/* Right Trim Handle - only when selected */}
-          {isSelected && !isSliver && (
-            <div 
-              className="clip-trim-handle right"
-              draggable={false}
-              onMouseDown={(e) => {
-                e.stopPropagation();
-                handleVideoMouseDown(e, clip, idx, 'trim-right');
-              }}
-              title="Drag to trim end"
-            >
-              <div className="trim-handle-grip" />
-            </div>
-          )}
-        </div>
-      </React.Fragment>
+      <MemoVideoClipItem
+        key={clip.id}
+        clip={clip}
+        idx={idx}
+        pps={pps}
+        totalDuration={totalDuration}
+        videoThumbnails={videoThumbnails}
+        isSelected={isSelected}
+        isLinked={isLinked}
+        isDragging={isDragging}
+        dragMode={isDragging ? dragState?.mode : null}
+        dragOrigStart={isDragging ? dragState?.origStart : 0}
+        dragOrigEnd={isDragging ? dragState?.origEnd : 0}
+        dragCurrentStart={isDragging ? dragState?.currentStart : 0}
+        dragCurrentEnd={isDragging ? dragState?.currentEnd : 0}
+        dragCurrentY={isDragging ? dragState?.currentY : null}
+        onVideoMouseDown={onVideoMouseDown}
+        onVideoClick={onVideoClick}
+      />
     );
   };
 
@@ -1514,18 +1689,19 @@ function TimelineTracksCanvas({
                 <span>+ បញ្ចូលវីដេអូ ឬទម្លាក់ Video មកទីនេះ (+ Import Video)</span>
               </div>
             ) : (
-              videoClips && videoClips
-                .map((clip, realIdx) => ({ clip, realIdx }))
-                .filter(({ clip }) => (clip.trackRow || 0) === rIdx)
-                .filter(({ clip, realIdx }) => {
-                  const isDragging = dragState?.itemType === 'video' && (dragState?.id === clip.id || dragState?.index === realIdx);
-                  const isSelected = activeClipId === clip.id || (!isGapClip(clip) && selectedSegmentId !== null && doesClipMatchSegment(clip, selectedSegmentId));
-                  if (isDragging || isSelected) return true;
+              (videoLaneIndices.get(rIdx) || []).map((realIdx) => {
+                const clip = videoClips[realIdx];
+                const isDragging = dragState?.itemType === 'video' && (dragState?.id === clip.id || dragState?.index === realIdx);
+                const isSelected = activeClipId === clip.id || (!isGapClip(clip) && selectedSegmentId !== null && doesClipMatchSegment(clip, selectedSegmentId));
+                if (!isDragging && !isSelected) {
                   const cStart = clip.start || 0;
                   const cEnd = clip.end || (cStart + 1);
-                  return cEnd >= visibleRange.start && cStart <= visibleRange.end;
-                })
-                .map(({ clip, realIdx }) => renderVideoClip(clip, realIdx, trackKey, rIdx))
+                  if (cEnd < visibleRange.start || cStart > visibleRange.end) {
+                    return null;
+                  }
+                }
+                return renderVideoClip(clip, realIdx);
+              })
             )}
           </div>
         );
@@ -1603,7 +1779,7 @@ function TimelineTracksCanvas({
                 const seg = scriptSegments[idx];
                 const isDragging = (dragState?.itemType === 'audio' || dragState?.itemType === 'subtitle') && dragState?.index === idx;
                 const isSelected = Boolean(
-                  (activeClipId && videoClips?.some((c) => c.id === activeClipId && doesClipMatchSegment(c, seg, seg.segmentId ?? seg.id ?? idx + 1))) ||
+                  (activeVideoClip && doesClipMatchSegment(activeVideoClip, seg, seg.segmentId ?? seg.id ?? idx + 1)) ||
                   (selectedSegmentId !== null && selectedSegmentId !== undefined && (
                     (seg._uid && String(selectedSegmentId) === String(seg._uid)) || (seg.id !== undefined && seg.id !== null ? String(selectedSegmentId) === String(seg.id) : Number(selectedSegmentId) === idx)
                   )) ||
@@ -1694,13 +1870,11 @@ function TimelineTracksCanvas({
             {!hasSubSegments ? (
               <span className="empty-lane-placeholder-text">SUBTITLES {rIdx + 1}</span>
             ) : (
-              scriptSegments.map((seg, idx) => {
-                const subRow = (typeof seg.subTrackRow === 'number' && seg.subTrackRow >= 0) ? seg.subTrackRow : 0;
-                if (subRow !== rIdx) return null;
-
+              (subLaneIndices.get(rIdx) || []).map((idx) => {
+                const seg = scriptSegments[idx];
                 const isDragging = (dragState?.itemType === 'audio' || dragState?.itemType === 'subtitle') && dragState?.index === idx;
                 const isSelected = Boolean(
-                  (activeClipId && videoClips?.some((c) => c.id === activeClipId && doesClipMatchSegment(c, seg, seg.segmentId ?? seg.id ?? idx + 1))) ||
+                  (activeVideoClip && doesClipMatchSegment(activeVideoClip, seg, seg.segmentId ?? seg.id ?? idx + 1)) ||
                   (selectedSegmentId !== null && selectedSegmentId !== undefined && (
                     (seg._uid && String(selectedSegmentId) === String(seg._uid)) || (seg.id !== undefined && seg.id !== null ? String(selectedSegmentId) === String(seg.id) : Number(selectedSegmentId) === idx)
                   )) ||

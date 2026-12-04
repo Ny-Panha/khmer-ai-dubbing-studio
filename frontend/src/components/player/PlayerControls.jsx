@@ -104,7 +104,7 @@ function FramingCropNumberInput({ value, onChange }) {
   );
 }
 
-export function PlayerBottomBar({
+export const PlayerBottomBar = React.memo(function PlayerBottomBar({
   currentTime,
   playheadTimeRef = null,
   subscribePlayhead = null,
@@ -590,4 +590,4 @@ export function PlayerBottomBar({
       </div>
     </div>
   );
-}
+});

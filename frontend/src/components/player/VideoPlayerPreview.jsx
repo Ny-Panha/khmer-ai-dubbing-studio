@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { Video, Upload, Loader2, AlertCircle, Activity } from 'lucide-react';
 import { parseTimeToSeconds } from '../../utils/timestampUtils';
+import { getLivePagedSubtitle } from '../../utils/khmerTextSplitter';
 import { mapSourceToTimelineTime, mapTimelineToSourceTime } from '../../utils/timelineUtils';
 import { isAdClip } from '../../utils/timelineOps';
 import { uploadVideoFile } from '../../services/api';
@@ -189,6 +190,8 @@ function VideoPlayerPreview({
     isAudioBaked: Boolean(renderedVideo && (!renderedVideo.isProxyPreview || (renderedVideo.isProxyPreview && proxyStatus?.state === 'fresh'))),
     videoRef,
     currentTime,
+    playheadTimeRef,
+    subscribePlayhead,
     isPlaying,
     audioGenerated,
     audioOutdated,
@@ -328,12 +331,25 @@ function VideoPlayerPreview({
   const fallbackLiveUrl = selectedVideo?.videoUrl || selectedVideo?.videoFile || (selectedVideo?.videoId ? (selectedVideo.videoId.startsWith('/') ? selectedVideo.videoId : `/uploads/${selectedVideo.videoId}`) : null);
   const effectiveLiveVideoUrl = (sourceProxy?.isReady && sourceProxy?.url) ? sourceProxy.url : fallbackLiveUrl;
 
+  const [playbackDisplayTime, setPlaybackDisplayTime] = useState(currentTime);
+  useEffect(() => {
+    if (!isPlaying) {
+      setPlaybackDisplayTime(currentTime);
+    }
+  }, [currentTime, isPlaying]);
+
+  // Derive canonical timeline time coordinate for video and subtitle presentation.
+  // While playing, playbackDisplayTime only updates when visible overlays (subtitle page, ad clip, sponsor timing, or non-keyframe crop) change.
+  const effectiveTimelineTime = isPlaying
+    ? (Number.isFinite(playbackDisplayTime) ? playbackDisplayTime : (Number.isFinite(currentTime) ? currentTime : 0))
+    : (Number.isFinite(currentTime) ? currentTime : 0);
+
   const hasAdClips = React.useMemo(
     () => Array.isArray(videoClips) && videoClips.some(isAdClip),
     [videoClips]
   );
   const activeTimelineClip = (!renderedVideo && hasAdClips && Array.isArray(videoClips) && videoClips.length > 0)
-    ? videoClips.find((c) => c && (currentTime >= ((c.start ?? 0) - 0.02)) && (currentTime < ((c.end ?? 0) - 0.001)))
+    ? videoClips.find((c) => c && (effectiveTimelineTime >= ((c.start ?? 0) - 0.02)) && (effectiveTimelineTime < ((c.end ?? 0) - 0.001)))
     : null;
   const isPlayingAdClip = Boolean(activeTimelineClip && isAdClip(activeTimelineClip) && activeTimelineClip.videoUrl);
 
@@ -460,22 +476,6 @@ function VideoPlayerPreview({
     if (onSeeked) onSeeked(e);
   }, [onSeeked]);
 
-  // Derive canonical timeline time coordinate for video and subtitle presentation.
-  // In multi-clip draft preview with non-zero sourceStart, map HTML5 video element source time to timeline coordinate.
-  const effectiveTimelineTime = (() => {
-    const v = videoRef?.current;
-    if (v && !renderedVideo && Array.isArray(videoClips) && videoClips.length > 0) {
-      const srcTime = Number.isFinite(v.currentTime) ? v.currentTime : null;
-      if (srcTime !== null && !v.paused) {
-        const mappedTl = mapSourceToTimelineTime(srcTime, videoClips);
-        if (Number.isFinite(mappedTl)) {
-          return mappedTl;
-        }
-      }
-    }
-    return Number.isFinite(currentTime) ? currentTime : 0;
-  })();
-
   // Pre-index segment intervals once per script update for O(log N) lookup during playback
   const indexedSegments = React.useMemo(() => {
     if (!scriptData?.segments || scriptData.segments.length === 0) return [];
@@ -536,9 +536,8 @@ function VideoPlayerPreview({
   }, [scriptData?.segments]);
 
   // Fast O(log N) active segment lookup for smooth 60fps subtitle overlay
-  const activeSegment = React.useMemo(() => {
+  const findActiveSegmentAt = useCallback((t) => {
     if (!indexedSegments || indexedSegments.length === 0) return null;
-    const t = effectiveTimelineTime;
     let low = 0;
     let high = indexedSegments.length - 1;
     while (low <= high) {
@@ -554,7 +553,55 @@ function VideoPlayerPreview({
       }
     }
     return null;
-  }, [indexedSegments, effectiveTimelineTime]);
+  }, [indexedSegments]);
+
+  const activeSegment = React.useMemo(
+    () => findActiveSegmentAt(effectiveTimelineTime),
+    [findActiveSegmentAt, effectiveTimelineTime]
+  );
+
+  // Edge-triggered overlay sync during active playback:
+  // Re-renders VideoPlayerPreview ONLY when subtitle text/page, ad clip, sponsor visibility, or non-keyframe crop changes.
+  useEffect(() => {
+    if (!isPlaying || typeof subscribePlayhead !== 'function') return undefined;
+    let lastCheckMs = 0;
+    let lastSignature = '';
+    return subscribePlayhead((liveTime) => {
+      if (!Number.isFinite(liveTime)) return;
+      const nowMs = performance.now();
+      if (nowMs - lastCheckMs < 120) return;
+      lastCheckMs = nowMs;
+
+      const seg = findActiveSegmentAt(liveTime);
+      const segKey = seg ? (seg._uid || seg.id || '') : '';
+      const subText = (seg && voiceSettings?.burnSubtitles !== false && !renderedVideo)
+        ? (getLivePagedSubtitle(seg, liveTime, parseTimeToSeconds) || '')
+        : '';
+      const adId = (!renderedVideo && hasAdClips && Array.isArray(videoClips))
+        ? (videoClips.find((c) => isAdClip(c) && liveTime >= ((c.start ?? 0) - 0.02) && liveTime < ((c.end ?? 0) - 0.001))?.id || '')
+        : '';
+
+      let sponsorVis = '';
+      if (voiceSettings?.enableSponsor && voiceSettings?.sponsorVideoUrl && !renderedVideo) {
+        const mode = voiceSettings.sponsorTimingMode || 'loop';
+        if (mode === 'interval') {
+          const cycle = Math.max(5, Number(voiceSettings.sponsorIntervalSec) || 60);
+          const dur = Math.max(1, Number(voiceSettings.sponsorDurationSec) || 10);
+          sponsorVis = ((liveTime % cycle) < dur) ? '1' : '0';
+        } else if (mode === 'custom') {
+          const s = Number(voiceSettings.sponsorStartSec) || 0;
+          const e = Number(voiceSettings.sponsorEndSec) || 15;
+          sponsorVis = (liveTime >= s && liveTime <= e) ? '1' : '0';
+        }
+      }
+
+      const nextSig = `${segKey}|${subText}|${adId}|${sponsorVis}`;
+      if (nextSig !== lastSignature) {
+        lastSignature = nextSig;
+        setPlaybackDisplayTime(liveTime);
+      }
+    });
+  }, [isPlaying, subscribePlayhead, findActiveSegmentAt, voiceSettings, renderedVideo, hasAdClips, videoClips]);
 
   const toggleFullscreen = () => {
     if (!containerRef.current) return;
@@ -770,7 +817,7 @@ function VideoPlayerPreview({
 
   // Toggle Keyframe (Add or Delete diamond at current playhead)
   const handleToggleKeyframe = useCallback(async () => {
-    const t = effectiveTimelineTime;
+    const t = Number.isFinite(playheadTimeRef?.current) ? playheadTimeRef.current : effectiveTimelineTime;
     const kfs = [...(scriptData?.framingKeyframes || [])];
     const existingIdx = kfs.findIndex((k) => Math.abs(k.time - t) <= 0.35);
 
@@ -813,7 +860,7 @@ function VideoPlayerPreview({
 
   // Jump to Prev / Next Keyframe
   const handleSeekToKeyframe = useCallback((dir) => {
-    const t = effectiveTimelineTime;
+    const t = Number.isFinite(playheadTimeRef?.current) ? playheadTimeRef.current : effectiveTimelineTime;
     const kfs = (scriptData?.framingKeyframes || []).sort((a, b) => a.time - b.time);
     if (kfs.length === 0) return;
 
@@ -832,7 +879,7 @@ function VideoPlayerPreview({
 
   const keyframeSaveTimerRef = useRef(null);
   const handleUpdateActiveCrop = useCallback(async (newCropVal, posName) => {
-    const t = effectiveTimelineTime;
+    const t = Number.isFinite(playheadTimeRef?.current) ? playheadTimeRef.current : effectiveTimelineTime;
     const clampedCrop = Math.max(5, Math.min(95, Number(newCropVal)));
     const resolvedPos = posName || (clampedCrop < 35 ? 'left' : clampedCrop > 65 ? 'right' : 'center');
 
@@ -1481,7 +1528,7 @@ function VideoPlayerPreview({
                 aspectRatio={aspectRatio}
                 verticalStyle={verticalStyle}
                 videoMeta={videoMeta}
-                currentTime={currentTime}
+                currentTime={effectiveTimelineTime}
                 isPlaying={isPlaying}
                 onUpdateVoiceSettings={onUpdateVoiceSettings}
               />

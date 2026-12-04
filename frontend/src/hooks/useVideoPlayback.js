@@ -53,7 +53,9 @@ export function useVideoPlayback({
     }
   }, [playbackRate, episodeKey, renderedVideo, selectedVideo?.videoUrl, videoRef]);
   const currentTimeRef = useRef(0);
-  currentTimeRef.current = currentTime;
+  if (!isPlaying && Number.isFinite(currentTime)) {
+    currentTimeRef.current = currentTime;
+  }
   const lastMappedTimelineTimeRef = useRef(0);
   if (!isPlaying && Number.isFinite(currentTime)) {
     lastMappedTimelineTimeRef.current = currentTime;
@@ -262,13 +264,14 @@ export function useVideoPlayback({
 
     // 1. If renderedVideo is active, linear MP4
     if (renderedVideo) {
-      const now = performance.now();
-      if (!v.paused && now - lastStateUpdateTimeRef.current < 200) return;
-      lastStateUpdateTimeRef.current = now;
-      setCurrentTime(currentMediaTime);
-      if (v.paused && isPlaying) {
-        intendedPlayingRef.current = false;
-        setIsPlaying(false);
+      currentTimeRef.current = currentMediaTime;
+      lastMappedTimelineTimeRef.current = currentMediaTime;
+      if (v.paused) {
+        setCurrentTime(currentMediaTime);
+        if (isPlaying) {
+          intendedPlayingRef.current = false;
+          setIsPlaying(false);
+        }
       }
       return;
     }
@@ -281,13 +284,14 @@ export function useVideoPlayback({
 
     // 2. Draft preview with multi-clip timeline
     if (!videoClips || videoClips.length === 0) {
-      const now = performance.now();
-      if (!v.paused && now - lastStateUpdateTimeRef.current < 200) return;
-      lastStateUpdateTimeRef.current = now;
-      setCurrentTime(currentMediaTime);
-      if (v.paused && isPlaying) {
-        intendedPlayingRef.current = false;
-        setIsPlaying(false);
+      currentTimeRef.current = currentMediaTime;
+      lastMappedTimelineTimeRef.current = currentMediaTime;
+      if (v.paused) {
+        setCurrentTime(currentMediaTime);
+        if (isPlaying) {
+          intendedPlayingRef.current = false;
+          setIsPlaying(false);
+        }
       }
       return;
     }
@@ -369,12 +373,12 @@ export function useVideoPlayback({
         }
       }
       hasSeekedRef.current = false;
+      currentTimeRef.current = tlTime;
       lastMappedTimelineTimeRef.current = tlTime;
 
-      // Optimized state update (~200ms, ~5fps for React tree) while GPU playhead runs at 60fps
-      const now = performance.now();
-      if (v.paused || (now - lastStateUpdateTimeRef.current >= 200)) {
-        lastStateUpdateTimeRef.current = now;
+      // Zero-React playback: during active playback, 60fps GPU playhead + subscribePlayhead
+      // drive timecodes and playhead needle without 5Hz root App re-renders. Commit React state on pause/end/seek.
+      if (v.paused) {
         setCurrentTime(tlTime);
       }
 
@@ -436,16 +440,18 @@ export function useVideoPlayback({
           // Last clip reached -> STOP at the end, never loop back (and trigger Auto-Next EP if enabled)
           const trueMaxDur = Math.max(v.duration || 0, duration || 0, realDur || 0);
           if (videoClips.length === 1 && trueMaxDur > sEnd + 0.5) {
-            setCurrentTime(srcNow);
+            currentTimeRef.current = srcNow;
+            lastMappedTimelineTimeRef.current = srcNow;
+            if (v.paused) setCurrentTime(srcNow);
           } else {
             finishPlaybackAtEnd(Number.isFinite(cEnd) ? cEnd : null);
           }
         }
       }
     } else {
-      const now = performance.now();
-      if (v.paused || (now - lastStateUpdateTimeRef.current >= 200)) {
-        lastStateUpdateTimeRef.current = now;
+      currentTimeRef.current = srcNow;
+      lastMappedTimelineTimeRef.current = srcNow;
+      if (v.paused) {
         setCurrentTime(srcNow);
       }
     }
@@ -615,6 +621,20 @@ export function useVideoPlayback({
       if (v.seeking) return;
       intendedPlayingRef.current = false;
       setIsPlaying(false);
+      const rawNow = Number.isFinite(v.currentTime) ? v.currentTime : currentTimeRef.current;
+      let exactTl = rawNow;
+      if (!renderedVideo && Array.isArray(videoClips) && videoClips.length > 0) {
+        const mapped = mapSourceToTimelineTime(rawNow, videoClips, activeClipIdxRef.current);
+        if (typeof mapped === 'number' && Number.isFinite(mapped)) {
+          exactTl = Math.max(lastMappedTimelineTimeRef.current || 0, mapped);
+        }
+      }
+      if (Number.isFinite(exactTl)) {
+        const rounded = parseFloat(exactTl.toFixed(2));
+        currentTimeRef.current = rounded;
+        lastMappedTimelineTimeRef.current = rounded;
+        setCurrentTime(rounded);
+      }
     };
 
     let drainSeekRafId = null;
@@ -755,12 +775,13 @@ export function useVideoPlayback({
       // Play target priority:
       // 1. If a seek target is already queued in nextSeekTargetRef, play from it.
       // 2. Otherwise, map the current timeline currentTime to video source time.
+      const curTimeVal = Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : 0;
       let playTarget = null;
       if (nextSeekTargetRef.current !== null) {
         playTarget = nextSeekTargetRef.current;
         nextSeekTargetRef.current = null;
       } else if (!renderedVideo && videoClips && videoClips.length > 0) {
-        const safeNow = Number.isFinite(currentTime) ? currentTime : 0;
+        const safeNow = curTimeVal;
         const mapping = mapTimelineToSourceTime(safeNow, videoClips);
         if (mapping.inClip && Number.isFinite(mapping.sourceTime)) {
           playTarget = mapping.sourceTime;
@@ -778,7 +799,7 @@ export function useVideoPlayback({
         (nextSeekTargetRef.current !== null && Math.abs(nextSeekTargetRef.current - playTarget) <= 0.04)
       );
 
-      if (v.ended || (totalDur > 0 && currentTime >= totalDur - 0.2)) {
+      if (v.ended || (totalDur > 0 && curTimeVal >= totalDur - 0.2)) {
         handleSeek(0);
       } else if (!alreadySeekingToTarget && playTarget !== null && Math.abs((v.currentTime || 0) - playTarget) > 0.04) {
         hasSeekedRef.current = true;
@@ -787,7 +808,7 @@ export function useVideoPlayback({
         isSeekInFlightRef.current = true;
         try { v.currentTime = playTarget; } catch (_) {}
       }
-      lastMappedTimelineTimeRef.current = currentTime;
+      lastMappedTimelineTimeRef.current = curTimeVal;
       if (!v.src && !v.currentSrc) {
         intendedPlayingRef.current = false;
         return;
@@ -845,7 +866,7 @@ export function useVideoPlayback({
       v.pause();
       setIsPlaying(false);
       // Sync exact timeline position immediately on pause so resuming Play never forces a stale backward seek
-      const rawNow = Number.isFinite(v.currentTime) ? v.currentTime : currentTime;
+      const rawNow = Number.isFinite(v.currentTime) ? v.currentTime : currentTimeRef.current;
       let exactTl = rawNow;
       if (!renderedVideo && Array.isArray(videoClips) && videoClips.length > 0) {
         const mapped = mapSourceToTimelineTime(rawNow, videoClips, activeClipIdxRef.current);
@@ -855,11 +876,12 @@ export function useVideoPlayback({
       }
       if (Number.isFinite(exactTl)) {
         const rounded = parseFloat(exactTl.toFixed(2));
+        currentTimeRef.current = rounded;
         lastMappedTimelineTimeRef.current = rounded;
         setCurrentTime(rounded);
       }
     }
-  }, [currentTime, duration, timelineDuration, renderedVideo, videoClips, handleSeek, videoRef]);
+  }, [duration, timelineDuration, renderedVideo, videoClips, handleSeek, videoRef]);
 
   const finishPlaybackAtEnd = useCallback((endTlTime = null) => {
     intendedPlayingRef.current = false;

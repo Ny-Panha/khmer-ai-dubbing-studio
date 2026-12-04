@@ -90,6 +90,8 @@ export function usePlayerAudioSync({
   isAudioBaked = null,
   videoRef,
   currentTime,
+  playheadTimeRef = null,
+  subscribePlayhead = null,
   isPlaying,
   audioGenerated,
   audioOutdated,
@@ -202,7 +204,9 @@ export function usePlayerAudioSync({
   const audioProbeCtxRef = useRef(null);
   const lastPreloadCenterRef = useRef(-Infinity);
   const currentTimeRef = useRef(currentTime);
-  currentTimeRef.current = currentTime;
+  if (!isPlaying && Number.isFinite(currentTime)) {
+    currentTimeRef.current = currentTime;
+  }
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
   const isPlayPendingRef = useRef(false);
@@ -1443,7 +1447,7 @@ export function usePlayerAudioSync({
 
 
   // Real-time Live Smart Ducking during Video Preview (O(log N) optimized)
-  useEffect(() => {
+  const syncLiveDuckingAtTime = useCallback((evalTime) => {
     const v = videoRef?.current;
     if (!v) return;
 
@@ -1456,13 +1460,14 @@ export function usePlayerAudioSync({
       return;
     }
 
+    const t = Number.isFinite(evalTime) ? evalTime : 0;
     const duckVal = voiceSettings.duckingVolume !== undefined ? Number(voiceSettings.duckingVolume) : 0.15;
     const khmerVal = voiceSettings.khmerVolume !== undefined ? Number(voiceSettings.khmerVolume) : 1.0;
 
-    const isSpeaking = findIntervalAtTime(speakingIntervals, currentTime);
+    const isSpeaking = findIntervalAtTime(speakingIntervals, t);
 
     const activeAdClip = Array.isArray(videoClips)
-      ? videoClips.find((c) => isAdClip(c) && currentTime >= ((c.start ?? 0) - 0.02) && currentTime < (c.end ?? 0))
+      ? videoClips.find((c) => isAdClip(c) && t >= ((c.start ?? 0) - 0.02) && t < (c.end ?? 0))
       : null;
 
     if (activeAdClip) {
@@ -1488,7 +1493,7 @@ export function usePlayerAudioSync({
     const isCurrentVideoClipMuted = Array.isArray(videoClips) && videoClips.some((c) => {
       const cStart = Number.isFinite(c.start) ? c.start : 0;
       const cEnd = Number.isFinite(c.end) ? c.end : 0;
-      return c.isMuted && currentTime >= (cStart - 0.02) && currentTime < cEnd;
+      return c.isMuted && t >= (cStart - 0.02) && t < cEnd;
     });
 
     const isCustomBgmActive = Boolean(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl);
@@ -1531,7 +1536,7 @@ export function usePlayerAudioSync({
       const isExplicitBgClipMuted = !isCustomBgmActive && Array.isArray(videoClips) && videoClips.some((c) => {
         const cStart = Number.isFinite(c.start) ? c.start : 0;
         const cEnd = Number.isFinite(c.end) ? c.end : 0;
-        return c.isMuted && !c.isDialogue && currentTime >= (cStart - 0.02) && currentTime < cEnd;
+        return c.isMuted && !c.isDialogue && t >= (cStart - 0.02) && t < cEnd;
       });
       if (isYoutubeSafeAudio || isExplicitBgClipMuted || duckVal <= 0.005) {
         applyCleanBgGain(0, { isCustomBgm: isCustomBgmActive, muted: true });
@@ -1561,7 +1566,31 @@ export function usePlayerAudioSync({
       const shouldMute = isMutedBySetting || !audioGenerated || !fullAudioUrl;
       applyNarrationGain(khmerVal, shouldMute);
     }
-  }, [currentTime, audioGenerated, audioOutdated, fullAudioUrl, effectiveAudioBaked, scriptData, voiceSettings, separationPreset, videoClips, videoRef, cleanBgAudioUrl, cleanBgMakeupGain, applyCleanBgGain, applyNarrationGain]);
+  }, [audioGenerated, audioOutdated, fullAudioUrl, effectiveAudioBaked, speakingIntervals, voiceSettings, separationPreset, videoClips, videoRef, cleanBgAudioUrl, cleanBgMakeupGain, effectiveDemucsEnabled, applyCleanBgGain, applyNarrationGain]);
+
+  useEffect(() => {
+    const t = (isPlaying && Number.isFinite(playheadTimeRef?.current))
+      ? playheadTimeRef.current
+      : (Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : currentTime);
+    syncLiveDuckingAtTime(t);
+  }, [currentTime, isPlaying, playheadTimeRef, syncLiveDuckingAtTime]);
+
+  useEffect(() => {
+    if (typeof subscribePlayhead !== 'function') return undefined;
+    let lastDuckSyncMs = 0;
+    return subscribePlayhead((liveTime) => {
+      if (!Number.isFinite(liveTime)) return;
+      currentTimeRef.current = liveTime;
+      if (hasSegmentAudios && Math.abs(liveTime - lastPreloadCenterRef.current) >= 2.5) {
+        preloadSegmentsAroundTime(liveTime);
+      }
+      const nowMs = performance.now();
+      if (nowMs - lastDuckSyncMs >= 120) {
+        lastDuckSyncMs = nowMs;
+        syncLiveDuckingAtTime(liveTime);
+      }
+    });
+  }, [subscribePlayhead, hasSegmentAudios, preloadSegmentsAroundTime, syncLiveDuckingAtTime]);
 
   return {
     narrationAudioRef,

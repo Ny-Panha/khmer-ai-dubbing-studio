@@ -831,7 +831,7 @@ export default function App() {
     setActiveClipId: media.setActiveClipId,
     duration: playback.duration,
     setDuration: playback.setDuration,
-    currentTime: playback.currentTime,
+    playheadTimeRef: playback.playheadTimeRef,
     selectedVideo: media.selectedVideo,
     videoRef,
     scriptData,

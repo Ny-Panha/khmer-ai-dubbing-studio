@@ -2,12 +2,32 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-04 12:36 (UTC+7)
+- **Timestamp:** 2026-12-04 13:21 (UTC+7)
 - **Branch:** `chore/full-project-cleanup`
 
 ## Summary
 
-### Fix & Full Verification: Auto-Fit 2.0x Across Full `ep_10` (Zero Metadata Mismatch & Synced Master Narration) ✅
+### Performance Phase 1 Complete: Zero-React Playback & Memoized Virtualized Timeline ✅
+
+1. **Zero-React Root Playback:**
+   - [`useVideoPlayback.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useVideoPlayback.js): Removed 5Hz `setCurrentTime` React state commits during active playback (`handleTimeUpdate` updates `currentTimeRef` / `lastMappedTimelineTimeRef` only when playing, committing state on pause/seek/end/native pause; `handlePlayPause` reads `currentTimeRef.current`).
+   - [`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js) & [`VideoPlayerPreview.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx): Moved live audio ducking (`syncLiveDuckingAtTime`), segment lookahead preloading, and overlay updates (subtitle page, ad clip, sponsor visibility) to `subscribePlayhead` edge-triggered listeners, plus `React.memo` on `PlayerBottomBar` ([`PlayerControls.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/PlayerControls.jsx)).
+   - [`useClipOperations.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useClipOperations.js) & [`App.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/App.jsx): Wired `playheadTimeRef` for live ad insertion time without root re-renders.
+2. **Memoized & Pre-Indexed Timeline Clips:**
+   - [`TimelineEditor.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineEditor.jsx): Updated `playheadTimeTextRef.current.textContent` directly in the 60fps RAF loop (`updatePlayheadAndScroll`) and deferred scrub React state commit (`{ skipStateCommit: true }`) until `mouseup`.
+   - [`TimelineTracksCanvas.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineTracksCanvas.jsx): Extracted `MemoVoiceSegmentItem`, `MemoSubtitleSegmentItem`, and `MemoVideoClipItem` wrapped in `React.memo` with stable ref-backed callbacks, and pre-indexed `videoLaneIndices` + `subLaneIndices` via `useMemo`.
+3. **Measured Impact & Verification:**
+   - `ep_10` (`176` segments / `281` video clips = `633` clip blocks total): horizontal windowing mounts **162 clip blocks** (`96` voice+sub + `66` video, **74.4% reduction**) at default zoom (`pps=45`), with **0 root `App.jsx` re-renders** during active playback.
+   - `node --test backend/tests/phase1_playback_timeline_60fps.test.js`: **4/4 PASS**; timeline/playback/autofit regression suite: **51/53 PASS** (same 2 pre-existing static-grep assertions in `playback_sync_and_deferred_source_regression.test.js` & `playback_60fps_optimization.test.js` noted in baseline).
+   - `npx oxlint --quiet frontend/src`: **0 errors**; `npm --prefix frontend run build`: **PASS**.
+
+## Active Environment
+- Branch `chore/full-project-cleanup` (Phase 1 checkpoint committed; not merged to `main`).
+
+## Next Steps
+- Await user go-ahead to execute **Phase 2** (Lightweight `/api/series?summary=1` <30 KB vs 45.05 MB + single-episode delta patching to eliminate `refreshSeriesFromServer()`).
+
+### Previous: Fix & Full Verification: Auto-Fit 2.0x Across Full `ep_10` (Zero Metadata Mismatch & Synced Master Narration) ✅
 
 1. **Root Cause Fixed on `ep_10` & [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js):**
    - `ep_10` previously had stale segment metadata (`metaDur` != actual `.mp3` on disk from an earlier interrupted run) and `fullAudioUrl: null` after single-segment voice editing (`seg_62`), plus `/api/audio/autofit-speed` skipped probing segments where stale `metaDur <= availableSlot - 0.12`, skipped healing mismatched `finalAudioDuration` / `audioEndSec` in the non-stretch `else` branch, and skipped rebuilding Master Narration (`ep_10_narration_khmer.mp3`) when `fittedCount === 0 && realignedCount === 0` even if `fullAudioUrl` was `null`.
