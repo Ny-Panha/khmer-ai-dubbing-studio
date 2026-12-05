@@ -116,7 +116,7 @@ test('HTML-audio preview maps target speed to source offset and effective clip d
   const {
     computeSegmentAudioSyncTarget,
     getSegmentRelativePlaybackRate,
-    shouldUseWebAudioForSegmentPlayback,
+    getSegmentPlaybackEnginePlan,
   } = await import('../../frontend/src/utils/audioSyncUtils.js');
   const syncTarget = computeSegmentAudioSyncTarget({
     seg: {
@@ -143,8 +143,10 @@ test('HTML-audio preview maps target speed to source offset and effective clip d
     userCustomSpeed: true,
     speedPending: true,
   };
-  assert.equal(shouldUseWebAudioForSegmentPlayback([originalSegment], true, true), true);
-  assert.equal(shouldUseWebAudioForSegmentPlayback([speedEditedSegment], true, true), false);
+  const enginePlan = getSegmentPlaybackEnginePlan([originalSegment, speedEditedSegment], true, true);
+  assert.equal(enginePlan.useWebAudio, true);
+  assert.deepEqual(enginePlan.webAudioSegments, [originalSegment]);
+  assert.deepEqual(enginePlan.htmlAudioSegments, [speedEditedSegment]);
   assert.equal(getSegmentRelativePlaybackRate(speedEditedSegment.speed, speedEditedSegment.audioFileSpeed), 1.8);
 });
 

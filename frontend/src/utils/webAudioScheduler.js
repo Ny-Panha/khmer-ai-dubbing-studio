@@ -1,4 +1,8 @@
-import { findLeadingSilenceFromChannels, computeSegmentAudioSyncTarget } from './audioSyncUtils.js';
+import {
+  findLeadingSilenceFromChannels,
+  computeSegmentAudioSyncTarget,
+  normalizeKhmerVolume,
+} from './audioSyncUtils.js';
 
 export const CROSSFADE_MIN_OVERLAP_SEC = 0.015;
 export const CROSSFADE_MAX_DURATION_SEC = 0.35;
@@ -465,7 +469,7 @@ export class WebAudioScheduler {
   setMasterVolume(volume, isMuted = false) {
     if (!this.masterGain || !this.ctx) return;
     // Allow true 0%–200% Khmer voice gain boost (matching Audio Mix slider 0.2x–2.0x)
-    const target = isMuted ? 0 : Math.min(2.0, Math.max(0, Number(volume) || 0));
+    const target = isMuted ? 0 : Math.min(2.0, normalizeKhmerVolume(volume));
     try {
       this.masterGain.gain.setValueAtTime(target, this.ctx.currentTime);
     } catch (_) {}

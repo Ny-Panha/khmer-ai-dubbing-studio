@@ -3,6 +3,12 @@ import { parseTimeToSeconds } from './timestampUtils.js';
 export const ACOUSTIC_SAFETY_CUSHION_SEC = 0.045; // 45ms acoustic safety cushion (within 35ms–50ms)
 export const MIN_ACOUSTIC_SAFETY_CUSHION_SEC = 0.035; // 35ms hard floor protecting Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
 
+export function normalizeKhmerVolume(value, fallback = 1) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const volume = Number(value);
+  return Number.isFinite(volume) ? Math.min(3, Math.max(0, volume)) : fallback;
+}
+
 export function getSegmentRelativePlaybackRate(speed, fileSpeed = 1) {
   const requestedSpeed = Number(speed);
   const sourceSpeed = Number(fileSpeed);
@@ -11,10 +17,6 @@ export function getSegmentRelativePlaybackRate(speed, fileSpeed = 1) {
     return 1;
   }
   return Math.min(4, Math.max(0.25, requestedSpeed / sourceSpeed));
-}
-
-export function shouldUseWebAudioForSegmentPlayback(segments, isEnabled, isSupported) {
-  return Boolean(isEnabled && isSupported);
 }
 
 export function requiresPitchPreservingHtmlPlayback(segment) {
@@ -30,7 +32,7 @@ export function requiresPitchPreservingHtmlPlayback(segment) {
 
 export function getSegmentPlaybackEnginePlan(segments, isEnabled, isSupported) {
   const allSegments = Array.isArray(segments) ? segments : [];
-  if (!shouldUseWebAudioForSegmentPlayback(allSegments, isEnabled, isSupported)) {
+  if (!isEnabled || !isSupported) {
     return { useWebAudio: false, webAudioSegments: [], htmlAudioSegments: allSegments };
   }
 
@@ -40,6 +42,10 @@ export function getSegmentPlaybackEnginePlan(segments, isEnabled, isSupported) {
     (requiresPitchPreservingHtmlPlayback(segment) ? htmlAudioSegments : webAudioSegments).push(segment);
   }
   return { useWebAudio: true, webAudioSegments, htmlAudioSegments };
+}
+
+export function shouldUseHtmlAudioFallback(enginePlan, audioContextState) {
+  return Boolean(!enginePlan?.useWebAudio || audioContextState !== 'running');
 }
 
 export function isSegmentPlaybackWindowActive(now, start, end, lookaheadSec = 0.035) {
