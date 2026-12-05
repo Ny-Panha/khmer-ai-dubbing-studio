@@ -43,10 +43,16 @@ export function getEpisodeAudioPlaybackPlan({
   episodeId = null,
 } = {}) {
   if (audioBaked) return { mode: 'baked', segmentAudioUrls: [] };
-  const segmentAudioUrls = (Array.isArray(segments) ? segments : [])
-    .filter((segment) => !segment?.muted && !segment?.isMuted)
+  const activeSegments = (Array.isArray(segments) ? segments : [])
+    .filter((segment) => !segment?.muted && !segment?.isMuted);
+  const hasMissingSegmentAudio = activeSegments.some((segment) => segment?.audioFileMissing);
+  const segmentAudioUrls = activeSegments
+    .filter((segment) => !segment?.audioFileMissing)
     .map((segment) => ({ segment, url: resolveSegmentAudioUrl(segment, seriesId, episodeId) }))
     .filter(({ url }) => url);
+  if (hasMissingSegmentAudio && audioGenerated && fullAudioUrl) {
+    return { mode: 'master', audioUrl: fullAudioUrl, segmentAudioUrls: [] };
+  }
   if (segmentAudioUrls.length > 0) return { mode: 'segments', segmentAudioUrls };
   if (audioGenerated && fullAudioUrl) return { mode: 'master', audioUrl: fullAudioUrl, segmentAudioUrls: [] };
   return { mode: 'silent', segmentAudioUrls: [] };

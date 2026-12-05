@@ -36,6 +36,29 @@ test('playback selects HTML audio when Web Audio is unavailable', async () => {
   assert.deepEqual(unavailablePlan.htmlAudioSegments, segments);
 });
 
+test('playback falls back to generated master narration when a segment file is marked missing', async () => {
+  const { getEpisodeAudioPlaybackPlan } = await import(pathToFileURL(sourcePath).href);
+
+  const plan = getEpisodeAudioPlaybackPlan({
+    audioGenerated: true,
+    fullAudioUrl: '/uploads/master-narration.mp3',
+    segments: [
+      { id: 109, audioUrl: '/uploads/109.mp3', ttsStatus: 'ready' },
+      {
+        id: 110,
+        audioUrl: '/uploads/missing-110.mp3',
+        audioFileMissing: true,
+        audioOverrun: true,
+        ttsStatus: 'warning',
+      },
+    ],
+  });
+
+  assert.equal(plan.mode, 'master', 'a known-missing segment must not make segment mode silently skip its audio');
+  assert.equal(plan.audioUrl, '/uploads/master-narration.mp3');
+  assert.deepEqual(plan.segmentAudioUrls, []);
+});
+
 test('segment audio URL resolver extracts uploads paths from Windows filesystem paths', async () => {
   const { resolveSegmentAudioUrl } = await import(pathToFileURL(sourcePath).href);
 
