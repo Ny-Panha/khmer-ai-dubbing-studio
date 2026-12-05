@@ -134,6 +134,8 @@ test('segment HTML playback retries on canplay and restores an unmuted element',
   assert.match(source, /if \(!rawUrl\) \{\s+const missingAudioItem = activeSegmentAudiosRef\.current\[segKey\]/);
   assert.match(source, /if \(audio\.error \|\| \(!audio\.seeking && \(stalledTooLong/);
   assert.match(source, /audio\.addEventListener\('stalled', onAudioStalled\)/);
+  assert.match(source, /audio\.addEventListener\('waiting', onAudioStalled\)/);
+  assert.match(source, /audio\.removeEventListener\('waiting', onAudioStalled\)/);
   assert.match(source, /if \(activeItem\.playbackSignature !== playbackSignature\)/);
   assert.match(source, /activeItem\.hasEnded = false/);
 });

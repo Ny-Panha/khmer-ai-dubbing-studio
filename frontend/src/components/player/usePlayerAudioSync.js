@@ -987,10 +987,12 @@ export function usePlayerAudioSync({
             };
             audio.addEventListener('error', onAudioError, { once: true });
             audio.addEventListener('stalled', onAudioStalled);
+            audio.addEventListener('waiting', onAudioStalled);
             audio.addEventListener('playing', onAudioPlaying);
             cleanupAudioHealthListeners = () => {
               audio.removeEventListener('error', onAudioError);
               audio.removeEventListener('stalled', onAudioStalled);
+              audio.removeEventListener('waiting', onAudioStalled);
               audio.removeEventListener('playing', onAudioPlaying);
             };
             if (audio.readyState < 3) {
