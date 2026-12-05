@@ -27,6 +27,8 @@ const {
   extractSegmentsFromParsedResponse,
 } = require('./stage6PromptAndConsistency');
 
+const MIN_SHORTENED_TEXT_RETENTION = 0.4;
+
 /**
  * Identify TTS-synthesized segments that STILL overflow their subtitle slot even after
  * auto-stretch, excluding user-overridden or custom-speed clips.
@@ -212,6 +214,7 @@ Return JSON ONLY matching this schema:
     const sourceChinese = c.seg.originalChineseText || c.seg.chineseText || c.seg.originalText;
     if (!rewritten || isPlaceholderTranslationText(rewritten, sourceChinese) || isSuspiciouslyShortKhmerTranslation(sourceChinese, rewritten)) continue;
     if (!c.hasHanzi && rewritten.length >= c.currentKhmer.length) continue;
+    if (!c.hasHanzi && rewritten.length < Math.ceil(c.currentKhmer.length * MIN_SHORTENED_TEXT_RETENTION)) continue;
 
     const priorAudioPath = updated[c.idx]?.audioPath || null;
     const draftSeg = {

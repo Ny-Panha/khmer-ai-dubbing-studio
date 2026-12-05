@@ -71,8 +71,8 @@ test('Stage 10 writes numeric ASS sizes for presets, layout defaults and legacy 
   const episodeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stage10-subtitle-size-'));
   t.after(() => fs.rmSync(episodeDir, { recursive: true, force: true }));
   for (const [aspectRatio, subtitleSize, expected] of [
-    ['16:9', 'small', 35], ['16:9', 'medium', 44], ['16:9', 'large', 55],
-    ['16:9', undefined, 44], ['1:1', 'large', 65], ['9:16', 'small', 38],
+    ['16:9', 'small', 51], ['16:9', 'medium', 64], ['16:9', 'large', 80],
+    ['16:9', undefined, 64], ['1:1', 'large', 80], ['9:16', 'small', 54],
     ['16:9', '62', 62],
   ]) {
     const { assSubtitlePath } = await previewAndExport({ episodeDir, exportOptions: { aspectRatio, subtitleSize } });

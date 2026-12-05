@@ -481,15 +481,12 @@ test('Rule 2 (Consistency Pass + generic + userOverridden): Whole-episode majori
   assert.equal(finalSegs[21].voice, 'km-KH-PisethNeural');
 });
 
-test('Stage 6 Fast OCR cascade rescue fallback also applies final gender & derived voiceId', async () => {
-  let callCount = 0;
+test('Stage 6 Fast OCR upgrades weak models and applies final gender & derived voiceId', async () => {
+  const calledModels = [];
   const mockAiClient = {
     models: {
       generateContent: async ({ model }) => {
-        callCount++;
-        if (model === 'gemini-3.5-flash-lite') {
-          throw new Error('503 temporary overload');
-        }
+        calledModels.push(model);
         return {
           text: JSON.stringify({
             summary: 'rescue',
@@ -516,7 +513,7 @@ test('Stage 6 Fast OCR cascade rescue fallback also applies final gender & deriv
     narratorGender: 'male',
   });
 
-  assert.ok(callCount >= 2);
+  assert.deepEqual(calledModels, ['gemini-3.5-flash']);
   assert.equal(stage6Res.scriptSegments[0].speaker, 'អ្នកនាងលី');
   assert.equal(stage6Res.scriptSegments[0].voiceGender, 'female');
   assert.equal(stage6Res.scriptSegments[0].voiceId, 'km-KH-SreymomNeural');

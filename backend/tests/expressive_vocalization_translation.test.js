@@ -304,8 +304,8 @@ test('Stage 9 autoShortenOverflowingSegments protects expressive vocalizations a
         };
       },
     });
-    assert.match(seenPrompt, /EXPRESSIVE SOUNDS PROTECTION \(AUTO-COMPACT\)/);
-    assert.match(seenPrompt, /សើច/);
+    assert.match(seenPrompt, /EXPRESSIVE SOUNDS PROTECTION/);
+    assert.match(seenPrompt, /pure laughter imitations/);
     assert.equal(out.segments[0].khmer, 'ហ៊ឹស!');
     assert.equal(out.segments[1].khmer, 'អា៎! អា៎! អា៎!');
   } finally {

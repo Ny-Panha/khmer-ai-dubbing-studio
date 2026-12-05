@@ -721,7 +721,7 @@ router.get("/stream", (req, res) => {
     keepAliveTimer.unref();
   }
 
-  req.on("close", () => cleanup(false));
+  req.on("aborted", () => cleanup(false));
   res.on("close", () => cleanup(false));
   res.on("error", () => cleanup(false));
 });

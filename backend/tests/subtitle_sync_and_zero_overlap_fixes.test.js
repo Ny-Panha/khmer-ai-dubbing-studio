@@ -1,6 +1,7 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
@@ -181,7 +182,7 @@ print(json.dumps({"mixed": res_mixed, "two_line": res_two_line, "single": res_si
     assert.equal(s7.validatedSegments[2].translationStatus, 'translated');
   });
 
-  it('Fix 3: Slot character budget (maxKhmerChars) & Post-TTS Auto-Shorten condense only overflowing clips safely', async () => {
+  it('Fix 3: Slot character budget (maxKhmerChars) & Post-TTS Auto-Shorten condense only overflowing clips safely', async (t) => {
     const bShort = computeKhmerSlotBudget(0.6);
     assert.equal(bShort.maxKhmerWords, 2);
     assert.equal(bShort.maxKhmerChars, 10);
@@ -219,6 +220,8 @@ print(json.dumps({"mixed": res_mixed, "two_line": res_two_line, "single": res_si
     const cands = findOverflowShortenCandidates(testSegs, { maxOverflowThresholdSec: 0.15 });
     assert.deepEqual(cands.map((c) => c.seg.id), [27, 28], 'Only overflowing/Hanzi non-overridden clips #27 and #28 should be selected');
 
+    const audioDir = fs.mkdtempSync(path.join(os.tmpdir(), 'subtitle-auto-shorten-'));
+    t.after(() => fs.rmSync(audioDir, { recursive: true, force: true }));
     const reSynthIds = [];
     const mockAi = {
       models: {
@@ -235,8 +238,11 @@ print(json.dumps({"mixed": res_mixed, "two_line": res_two_line, "single": res_si
     const mockSynth = async (seg) => {
       reSynthIds.push(seg.id);
       const dur = seg.id === 27 ? 0.52 : 1.28;
+      const audioPath = path.join(audioDir, `seg_${seg.id}.mp3`);
+      fs.writeFileSync(audioPath, Buffer.from('fake mp3'));
       return {
         ...seg,
+        audioPath,
         audioDurationSec: dur,
         finalAudioDuration: dur,
         overflowSec: 0,
@@ -246,7 +252,7 @@ print(json.dumps({"mixed": res_mixed, "two_line": res_two_line, "single": res_si
 
     const shortenRes = await autoShortenOverflowingSegments({
       segments: testSegs,
-      audioDir: '/tmp',
+      audioDir,
       aiClient: mockAi,
       generateSingleFn: mockSynth,
     });

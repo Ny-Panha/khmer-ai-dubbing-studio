@@ -1222,7 +1222,7 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
       if (rawVisual === 'female' || rawVisual === 'male') {
         resolvedGender = rawVisual;
       } else {
-        resolvedGender = 'unknown';
+        resolvedGender = defGen;
       }
       voiceMeta = buildVoiceMeta(resolvedGender);
       resolvedVoice = voiceMeta.voiceId;
