@@ -650,15 +650,34 @@ export default function BatchStageFocusBar({
                   onClick={async () => {
                     const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'tts'));
                     if (todoInTarget.length === 0) {
+                      const unfinishedEpisodes = Array.isArray(stageSummary.todoIds)
+                        ? episodes.filter((ep) => stageSummary.todoIds.includes(ep.id))
+                        : episodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'tts'));
+                      const completedSelectedCount = targetEpisodes.filter((ep) => checkEpisodeDoneForStage(ep, 'tts')).length;
+
+                      if (stageStatusFilter === 'todo' && unfinishedEpisodes.length > 0) {
+                        runSequentialStep('voice', unfinishedEpisodes, setupOptions);
+                        return;
+                      }
+
                       if (typeof openStudioDialog === 'function') {
-                        await openStudioDialog({
-                          showCancel: false,
-                          variant: 'info',
-                          badge: 'AI VOICE READY',
-                          title: 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ',
-                          message: `គ្រប់ភាគទាំងអស់ (${effectiveTargetEpisodes.length} ភាគ) មានសំឡេង AI រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បង្កើតសំឡេងឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ" (Re-Voice)។`,
-                          confirmLabel: 'យល់ព្រម',
+                        const hasUnfinishedEpisodes = unfinishedEpisodes.length > 0;
+                        const confirmed = await openStudioDialog({
+                          showCancel: hasUnfinishedEpisodes,
+                          variant: hasUnfinishedEpisodes ? 'warning' : 'info',
+                          badge: hasUnfinishedEpisodes ? 'EPISODES REMAIN' : 'AI VOICE READY',
+                          title: hasUnfinishedEpisodes
+                            ? `${completedSelectedCount} ភាគដែលបានជ្រើសមានសំឡេងរួចរាល់`
+                            : 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ',
+                          message: hasUnfinishedEpisodes
+                            ? `សរុប ${stageSummary.total} ភាគ៖ ${stageSummary.done} ភាគមានសំឡេង AI រួចរាល់ និង ${stageSummary.todo} ភាគនៅសល់មិនទាន់ធ្វើ។ តើចង់រត់លើភាគដែលនៅសល់ទាំង ${unfinishedEpisodes.length} ភាគទេ?`
+                            : `សរុប ${stageSummary.total} ភាគ៖ ${stageSummary.done} ភាគមានសំឡេង AI រួចរាល់ និង ${stageSummary.todo} ភាគនៅសល់មិនទាន់ធ្វើ។ មិនចាំបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បង្កើតសំឡេងឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ" (Re-Voice)។`,
+                          confirmLabel: hasUnfinishedEpisodes ? `រត់ភាគមិនទាន់ធ្វើ (${unfinishedEpisodes.length})` : 'យល់ព្រម',
+                          cancelLabel: 'បោះបង់',
                         });
+                        if (confirmed && hasUnfinishedEpisodes) {
+                          runSequentialStep('voice', unfinishedEpisodes, setupOptions);
+                        }
                       }
                       return;
                     }
