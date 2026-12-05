@@ -145,6 +145,7 @@ export function useAudioDubbing({
   const syncAudioTimeoutRef = useRef(null);
   const audioProgressTimerRef = useRef(null);
   const segmentRegenSeqRef = useRef({});
+  const segmentVoiceAbortRef = useRef({});
   const speedSaveTimersRef = useRef({});
   const speakerRegenSeqRef = useRef({});
   const activeTtsEpisodeRef = useRef(episodeId);
@@ -152,7 +153,14 @@ export function useAudioDubbing({
   const regenScope = JSON.stringify([seriesId, episodeId, selectedVideo?.videoId || selectedVideo?.videoUrl || selectedVideo?.fileName]);
   const activeRegenScopeRef = useRef(regenScope);
   activeRegenScopeRef.current = regenScope;
-  useEffect(() => { activeRegenScopeRef.current = regenScope; return () => { activeRegenScopeRef.current = null; }; }, [regenScope]);
+  useEffect(() => {
+    activeRegenScopeRef.current = regenScope;
+    return () => {
+      activeRegenScopeRef.current = null;
+      Object.values(segmentVoiceAbortRef.current).forEach((controller) => controller.abort());
+      segmentVoiceAbortRef.current = {};
+    };
+  }, [regenScope]);
   const scriptDataRef = useRef(scriptData);
   scriptDataRef.current = scriptData;
   const speakerRegistryRef = useRef(speakerRegistry);
@@ -1365,6 +1373,11 @@ const FALLBACK_VOICE_CATALOG = {
     // Sequence token to prevent race conditions & stale responses
     const currentSeq = (segmentRegenSeqRef.current[segKey] || 0) + 1;
     segmentRegenSeqRef.current[segKey] = currentSeq;
+    const isCurrentVoiceRequest = () =>
+      segmentRegenSeqRef.current[segKey] === currentSeq &&
+      activeRegenScopeRef.current === regenScope;
+    segmentVoiceAbortRef.current[segKey]?.abort();
+    delete segmentVoiceAbortRef.current[segKey];
 
     const isFemale = (newVoiceId || '').includes('Sreymom');
     const activeSpeed = targetSeg.userCustomSpeed ? targetSeg.speed : (voiceSettings.speed || 'normal');
@@ -1562,6 +1575,16 @@ const FALLBACK_VOICE_CATALOG = {
       return instantSeg;
     }
 
+    const voiceSwitchController = willRegen ? new AbortController() : null;
+    if (voiceSwitchController) {
+      segmentVoiceAbortRef.current[segKey] = voiceSwitchController;
+    }
+    const clearVoiceSwitchController = () => {
+      if (voiceSwitchController && segmentVoiceAbortRef.current[segKey] === voiceSwitchController) {
+        delete segmentVoiceAbortRef.current[segKey];
+      }
+    };
+
     // Waveform preservation: keep targetSeg.audioUrl so waveform stays visible during synthesis
     const updatedSeg = {
       ...targetSeg,
@@ -1667,16 +1690,19 @@ const FALLBACK_VOICE_CATALOG = {
             seriesId,
             skipPeerDiskScan: true,
             sharedAudioFiles,
+            signal: voiceSwitchController?.signal,
+            voiceSwitch: true,
             timeoutMs: 35000,
             maxAttempts: 1,
             ...(spkKey && speakerEntryPatch ? { speakerUpdate: { key: spkKey, entry: speakerEntryPatch } } : {}),
           }
         ),
-        { isCurrent: () => segmentRegenSeqRef.current[segKey] === currentSeq }
+        { isCurrent: isCurrentVoiceRequest }
       );
 
       // Discard stale in-flight response if a newer voice switch already occurred
-      if (segmentRegenSeqRef.current[segKey] !== currentSeq) {
+      if (!isCurrentVoiceRequest()) {
+        clearVoiceSwitchController();
         console.log(`[useAudioDubbing] Discarding stale voice response for segment #${segKey} (seq mismatch ${currentSeq} vs ${segmentRegenSeqRef.current[segKey]})`);
         return null;
       }
@@ -1767,11 +1793,14 @@ const FALLBACK_VOICE_CATALOG = {
       setFullAudioPath(null);
       setAudioGenerated(true);
       setAudioOutdated(stillOutdated);
+      clearVoiceSwitchController();
       return committedSeg;
     } catch (err) {
-      if (segmentRegenSeqRef.current[segKey] !== currentSeq) {
+      if (!isCurrentVoiceRequest()) {
+        clearVoiceSwitchController();
         return null;
       }
+      clearVoiceSwitchController();
       console.warn('Auto-regen segment audio failed — reverting voice assignment:', err);
       // Full rollback: restore previous voice, color/label, speakerRegistry, and prior audio
       let revertedSegments = null;

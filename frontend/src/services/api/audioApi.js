@@ -9,32 +9,67 @@ const interactiveTtsInFlight = new Map();
 
 // Single-flight for an identical request. One deadline includes response-body
 // parsing; never retry a POST automatically after an ambiguous timeout.
-function requestInteractiveTts(payload) {
-  const existing = interactiveTtsInFlight.get(payload);
-  if (existing) return existing;
-  // Let the backend check its verified audio cache before the upstream cooldown gate.
-  const request = (async () => {
+function requestInteractiveTts(payload, signal) {
+  const cancelledError = () => Object.assign(new Error('TTS request superseded'), { code: 'TTS_CANCELLED' });
+  if (signal?.aborted) return Promise.reject(cancelledError());
+
+  let entry = interactiveTtsInFlight.get(payload);
+  if (entry?.controller.signal.aborted) {
+    interactiveTtsInFlight.delete(payload);
+    entry = null;
+  }
+  if (!entry) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30000);
-    try {
-      const res = await fetch('/api/generate-audio', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, signal: controller.signal,
-      });
-      const data = await parseResponseJson(res, 'Failed to generate single audio segment');
-      return data.segment;
-    } catch (err) {
-      if (controller.signal.aborted || err.name === 'AbortError') {
-        throw Object.assign(new Error('សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកម្ដងទៀត (30s)'), { code: 'TTS_TIMEOUT' });
+    let timedOut = false;
+    const request = (async () => {
+      const timeout = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 30000);
+      try {
+        const res = await fetch('/api/generate-audio', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, signal: controller.signal,
+        });
+        const data = await parseResponseJson(res, 'Failed to generate single audio segment');
+        return data.segment;
+      } catch (err) {
+        if (timedOut) {
+          throw Object.assign(new Error('សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកម្ដងទៀត (30s)'), { code: 'TTS_TIMEOUT' });
+        }
+        if (controller.signal.aborted || err.name === 'AbortError') throw cancelledError();
+        throw err;
+      } finally {
+        clearTimeout(timeout);
       }
-      throw err;
-    } finally {
-      clearTimeout(timeout);
+    })();
+    entry = { controller, request, subscribers: 0, settled: false };
+    interactiveTtsInFlight.set(payload, entry);
+    const clear = () => {
+      entry.settled = true;
+      if (interactiveTtsInFlight.get(payload) === entry) interactiveTtsInFlight.delete(payload);
+    };
+    request.then(clear, clear);
+  }
+
+  entry.subscribers += 1;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      entry.subscribers -= 1;
+      if (entry.subscribers === 0 && !entry.settled) entry.controller.abort();
+      if (error) reject(error); else resolve(value);
+    };
+    const onAbort = () => finish(cancelledError());
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+      return;
     }
-  })();
-  interactiveTtsInFlight.set(payload, request);
-  const clear = () => { if (interactiveTtsInFlight.get(payload) === request) interactiveTtsInFlight.delete(payload); };
-  request.then(clear, clear);
-  return request;
+    entry.request.then((value) => finish(null, value), (error) => finish(error));
+  });
 }
 
 /**
@@ -157,6 +192,8 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
   const interactive = isObj && options.interactive === true;
   const timeoutMs = isObj && typeof options.timeoutMs === 'number' ? options.timeoutMs : 30000;
   const maxAttempts = isObj && typeof options.maxAttempts === 'number' ? options.maxAttempts : 2;
+  const signal = isObj ? options.signal : undefined;
+  const voiceSwitch = isObj && options.voiceSwitch === true;
   const skipPeerDiskScan = isObj ? Boolean(options.skipPeerDiskScan) : false;
   const sharedAudioFiles = isObj && Array.isArray(options.sharedAudioFiles) ? options.sharedAudioFiles : undefined;
   const speakerUpdate = isObj && options.speakerUpdate && typeof options.speakerUpdate === 'object' ? options.speakerUpdate : undefined;
@@ -187,6 +224,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     ...(interactive ? { interactive: true } : {}),
     ...(sharedAudioFiles ? { sharedAudioFiles } : {}),
     ...(speakerUpdate ? { speakerUpdate } : {}),
+    ...(voiceSwitch ? { voiceSwitch: true } : {}),
     voiceId,
     forceVoice,
     deliveryType,
@@ -200,7 +238,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     forceRegen,
   });
 
-  if (interactive) return requestInteractiveTts(payload);
+  if (interactive) return requestInteractiveTts(payload, signal);
 
   // Safe retry for transient 502 / ECONNRESET during server reload with configurable timeout
   let res = null;

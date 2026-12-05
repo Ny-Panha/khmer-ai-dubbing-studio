@@ -600,7 +600,7 @@ let edgeTtsRateLimitCooldownUntil = 0;
 let msEdgeRateLimitCooldownUntil = 0;
 let edgeRateLimitStreak = 0;
 const edgeQueue = createTtsQueue({
-  concurrency: process.env.EDGE_TTS_CONCURRENCY || 5,
+  concurrency: process.env.EDGE_TTS_CONCURRENCY || 3,
   interactiveWaitMs: 30000,
   isNetworkError: err => err?.code !== 'TTS_BUSY' && err?.code !== 'TTS_CANCELLED' && isTransientTtsError(err),
   getCooldownError: () => edgeTtsRateLimitCooldownUntil > Date.now() ? createEdgeCooldownError() : null,
@@ -650,11 +650,15 @@ function isRateLimit429Error(err) {
 // Requests share a bounded provider path. Use a private temporary file so a
 // timed-out stream cannot publish or replace a valid cached clip.
 async function synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch, options = {}) {
+  if (options.signal?.aborted) {
+    throw Object.assign(new Error('TTS request cancelled'), { code: 'TTS_CANCELLED' });
+  }
   const defaultBudgetMs = options.batch === true ? 6000 : 5000;
   const budgetMs = Math.max(100, Math.min(11000, Number(options.interactiveBudgetMs) || defaultBudgetMs));
   const tts = new MsEdgeTTS({ connectionTimeoutMs: budgetMs, synthesisTimeoutMs: budgetMs });
   const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
   let audioStream, writeStream, timer, expired = false;
+  let abortHandler = null;
   const close = () => {
     // Attach no-op error listeners before destroying so late stream errors never become uncaught.
     try { audioStream?.on?.('error', () => {}); audioStream?.destroy?.(); } catch (_) {}
@@ -677,7 +681,7 @@ async function synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch,
     })();
     // Prevent unhandledRejection when timeout wins Promise.race and close() aborts in-flight streams.
     workPromise.catch(() => {});
-    await Promise.race([
+    const waits = [
       workPromise,
       new Promise((_, reject) => {
         timer = setTimeout(() => {
@@ -688,13 +692,26 @@ async function synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch,
           close();
         }, budgetMs);
       })
-    ]);
+    ];
+    if (options.signal) {
+      waits.push(new Promise((_, reject) => {
+        abortHandler = () => {
+          expired = true;
+          close();
+          reject(Object.assign(new Error('TTS request cancelled'), { code: 'TTS_CANCELLED' }));
+        };
+        options.signal.addEventListener('abort', abortHandler, { once: true });
+        if (options.signal.aborted) abortHandler();
+      }));
+    }
+    await Promise.race(waits);
     if (expired) throw Object.assign(new Error('TTS provider timed out'), { code: 'TTS_TIMEOUT' });
     atomicCommitFile(tempPath, outputPath);
     if (options._synthesisMeta) options._synthesisMeta.actualVoiceId = voiceId;
     return outputPath;
   } finally {
     clearTimeout(timer);
+    if (abortHandler) options.signal?.removeEventListener('abort', abortHandler);
     close();
     // On Windows the file handle may close asynchronously after destroy().
     if (writeStream && !writeStream.closed) writeStream.once('close', cleanup);
@@ -860,7 +877,15 @@ async function synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, p
         ? Math.min(perAttemptCapMs, Math.max(3000, remainingMs))
         : Math.min(perAttemptCapMs, Math.max(2500, remainingMs));
       try {
-        await runPythonEdgeTts({ text: attemptText, voiceId, outputPath: tempPath, rate, pitch, timeoutMs: attemptTimeoutMs });
+        await runPythonEdgeTts({
+          text: attemptText,
+          voiceId,
+          outputPath: tempPath,
+          rate,
+          pitch,
+          timeoutMs: attemptTimeoutMs,
+          signal: options.signal,
+        });
         lastErr = null;
         break;
       } catch (err) {
@@ -890,7 +915,13 @@ async function synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, p
       }
     }
     if (lastErr) throw lastErr;
+    if (options.signal?.aborted) {
+      throw Object.assign(new Error('TTS request cancelled'), { code: 'TTS_CANCELLED' });
+    }
     await validateTtsAudioFile(tempPath);
+    if (options.signal?.aborted) {
+      throw Object.assign(new Error('TTS request cancelled'), { code: 'TTS_CANCELLED' });
+    }
     atomicCommitFile(tempPath, outputPath);
     if (options._synthesisMeta) options._synthesisMeta.actualVoiceId = voiceId;
     console.log('[TTS] Python edge-tts: ' + voiceId);

@@ -19,14 +19,46 @@ test('interactive frontend coalesces identical requests and clears failed reques
     parseResponseJson: async () => ({segment:{id:1}}),
   });
   const first = request('payload');
-  assert.equal(first, request('payload'));
+  const duplicate = request('payload');
   assert.equal(calls, 1);
   release();
   assert.equal((await first).id, 1);
+  assert.equal((await duplicate).id, 1);
   fail = true;
   await assert.rejects(request('payload'), /network/);
   await assert.rejects(request('payload'), /network/);
   assert.equal(calls, 3);
+});
+test('interactive frontend keeps a shared synthesis alive until every same-payload caller is superseded', async () => {
+  let calls = 0, transportSignal;
+  const request = vm.runInNewContext(
+    extract(read('frontend/src/services/api/audioApi.js'), 'const interactiveTtsInFlight', '/**') + '\nrequestInteractiveTts;',
+    {
+      AbortController, setTimeout, clearTimeout,
+      fetch: async (_url, { signal }) => {
+        calls++;
+        transportSignal = signal;
+        return new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(Object.assign(Error('aborted'), { name: 'AbortError' })));
+        });
+      },
+      parseResponseJson: async () => ({ segment: { id: 1 } }),
+    }
+  );
+  const firstCaller = new AbortController();
+  const secondCaller = new AbortController();
+  const first = request('same-payload', firstCaller.signal);
+  const second = request('same-payload', secondCaller.signal);
+  await Promise.resolve();
+  assert.equal(calls, 1);
+
+  firstCaller.abort();
+  await assert.rejects(first, { code: 'TTS_CANCELLED' });
+  assert.equal(transportSignal.aborted, false, 'A duplicate live caller must keep the shared request running');
+
+  secondCaller.abort();
+  await assert.rejects(second, { code: 'TTS_CANCELLED' });
+  assert.equal(transportSignal.aborted, true, 'The last superseded caller must abort the network request');
 });
 test('interactive frontend abort does not retry POST', async () => {
   let calls = 0, deadline;
@@ -40,7 +72,10 @@ test('interactive frontend abort does not retry POST', async () => {
   assert.equal(calls, 1);
 });
 test('server single flight shares active synthesis and allows retry after failure', async () => {
-  const run = vm.runInNewContext(extract(read('backend/routes/audioRoutes.js'), 'const interactiveSingleJobs', 'function countUniqueSegmentMp3s') + '\nsingleFlightInteractiveTts;');
+  const run = vm.runInNewContext(
+    extract(read('backend/routes/audioRoutes.js'), 'const interactiveSingleJobs', 'function countUniqueSegmentMp3s') + '\nsingleFlightInteractiveTts;',
+    { AbortController }
+  );
   let calls=0, release;
   const work=()=>{calls++;return new Promise(r=>{release=r;});};
   const a=run('clip',work), b=run('clip',work);
@@ -51,6 +86,36 @@ test('server single flight shares active synthesis and allows retry after failur
   assert.equal(await a,42);
   await assert.rejects(run('clip',()=>{throw Error('failed');}),/failed/);
   assert.equal(await run('clip',()=>7),7);
+});
+test('server single flight cancels shared synthesis only after all requesters disconnect', async () => {
+  const run = vm.runInNewContext(
+    extract(read('backend/routes/audioRoutes.js'), 'const interactiveSingleJobs', 'function countUniqueSegmentMp3s') + '\nsingleFlightInteractiveTts;',
+    { AbortController }
+  );
+  let calls = 0, release, sharedSignal;
+  const generate = (signal) => {
+    calls++;
+    sharedSignal = signal;
+    return new Promise((resolve, reject) => {
+      release = resolve;
+      signal.addEventListener('abort', () => reject(Object.assign(Error('cancelled'), { code: 'TTS_CANCELLED' })));
+    });
+  };
+  const firstRequest = new AbortController();
+  const secondRequest = new AbortController();
+  const first = run('same-job', generate, firstRequest.signal);
+  const second = run('same-job', generate, secondRequest.signal);
+  await Promise.resolve();
+  assert.equal(calls, 1);
+
+  firstRequest.abort();
+  await assert.rejects(first, { code: 'TTS_CANCELLED' });
+  assert.equal(sharedSignal.aborted, false);
+
+  release('audio');
+  assert.equal(await second, 'audio');
+  secondRequest.abort();
+  assert.equal(sharedSignal.aborted, false, 'Settled synthesis must not be aborted after success');
 });
 test('provider timeout closes stream and never publishes a late clip', async () => {
   let expire, finishMetadata, closed = 0, published = 0, streamed = 0;

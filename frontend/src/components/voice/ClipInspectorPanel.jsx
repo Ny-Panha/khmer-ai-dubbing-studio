@@ -58,7 +58,6 @@ export default function ClipInspectorPanel({
     return () => clearInterval(timer);
   }, [regenRetryAt]);
   const [draftClipSpeed, setDraftClipSpeed] = useState(null);
-  const [switchingVoiceTarget, setSwitchingVoiceTarget] = useState(null);
   const [isRetranslating, setIsRetranslating] = useState(false);
   const [retranslateData, setRetranslateData] = useState(null);
   const [retranslateError, setRetranslateError] = useState(null);
@@ -1070,7 +1069,7 @@ export default function ClipInspectorPanel({
           </span>
           {isNonSpeech ? (
             <span data-testid="segment-audio-status-badge" style={{fontSize: '11px', color: 'var(--text-secondary)'}}>{nonSpeechLabel} · រំលង TTS</span>
-          ) : (isGenerating || switchingVoiceTarget !== null) ? (
+          ) : isGenerating ? (
             <span data-testid="segment-audio-status-badge" style={{ fontSize: '11px', color: 'var(--primary-accent)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <Loader2 size={11} className="animate-spin" /> កំពុងបង្កើតសំឡេង... (Generating)
             </span>
@@ -1111,7 +1110,7 @@ export default function ClipInspectorPanel({
                 }
               }
             }}
-            disabled={isNonSpeech || regeneratingId === (selectedSegment.id || selectedSegmentIndex) || switchingVoiceTarget !== null}
+            disabled={isNonSpeech}
             style={{
               height: 36,
               padding: '0 8px',
@@ -1129,7 +1128,7 @@ export default function ClipInspectorPanel({
             }}
             title="ប្តូរទៅសំឡេងប្រុស (ពិសិដ្ឋ)"
           >
-            {switchingVoiceTarget === 'MALE' ? <Loader2 size={13} className="animate-spin" color="#38BDF8" /> : <User size={13} color={isPisethActive ? '#38BDF8' : 'currentColor'} />}
+            {isGenerating && selectedSegment.isVoiceSwitching && isPisethActive ? <Loader2 size={13} className="animate-spin" color="#38BDF8" /> : <User size={13} color={isPisethActive ? '#38BDF8' : 'currentColor'} />}
             <span>ប្រុស · ពិសិដ្ឋ</span>
           </button>
 
@@ -1158,7 +1157,7 @@ export default function ClipInspectorPanel({
                 }
               }
             }}
-            disabled={isNonSpeech || regeneratingId === (selectedSegment.id || selectedSegmentIndex) || switchingVoiceTarget !== null}
+            disabled={isNonSpeech}
             style={{
               height: 36,
               padding: '0 8px',
@@ -1176,7 +1175,7 @@ export default function ClipInspectorPanel({
             }}
             title="ប្តូរទៅសំឡេងស្រី (ស្រីមុំ)"
           >
-            {switchingVoiceTarget === 'FEMALE' ? <Loader2 size={13} className="animate-spin" color="#F472B6" /> : <UserCheck size={13} color={isSreymomActive ? '#F472B6' : 'currentColor'} />}
+            {isGenerating && selectedSegment.isVoiceSwitching && isSreymomActive ? <Loader2 size={13} className="animate-spin" color="#F472B6" /> : <UserCheck size={13} color={isSreymomActive ? '#F472B6' : 'currentColor'} />}
             <span>ស្រី · ស្រីមុំ</span>
           </button>
         </div>

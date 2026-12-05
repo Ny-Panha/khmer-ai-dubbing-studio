@@ -89,16 +89,46 @@ function publishTtsStepProgress(seriesId, episodeId, values) {
 }
 
 const interactiveSingleJobs = new Map();
-function singleFlightInteractiveTts(key, generate) {
-  const existing = interactiveSingleJobs.get(key);
-  if (existing) return existing;
-  const promise = Promise.resolve().then(generate);
-  interactiveSingleJobs.set(key, promise);
-  const clear = () => {
-    if (interactiveSingleJobs.get(key) === promise) interactiveSingleJobs.delete(key);
-  };
-  promise.then(clear, clear);
-  return promise;
+function singleFlightInteractiveTts(key, generate, signal) {
+  const cancelledError = () => Object.assign(new Error('TTS request cancelled'), { code: 'TTS_CANCELLED' });
+  if (signal?.aborted) return Promise.reject(cancelledError());
+  let entry = interactiveSingleJobs.get(key);
+  if (entry?.controller.signal.aborted) {
+    interactiveSingleJobs.delete(key);
+    entry = null;
+  }
+  if (!entry) {
+    const controller = new AbortController();
+    entry = { controller, subscribers: 0, settled: false, promise: null };
+    entry.promise = Promise.resolve().then(() => generate(controller.signal));
+    interactiveSingleJobs.set(key, entry);
+    const clear = () => {
+      entry.settled = true;
+      if (interactiveSingleJobs.get(key) === entry) interactiveSingleJobs.delete(key);
+    };
+    entry.promise.then(clear, clear);
+  }
+  if (!signal) return entry.promise;
+
+  entry.subscribers += 1;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      entry.subscribers -= 1;
+      if (entry.subscribers === 0 && !entry.settled) entry.controller.abort();
+      if (error) reject(error); else resolve(value);
+    };
+    const onAbort = () => finish(cancelledError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    entry.promise.then((value) => finish(null, value), (error) => finish(error));
+  });
 }
 
 function countUniqueSegmentMp3s(mp3s = []) {
@@ -884,9 +914,25 @@ router.post("/generate-audio", async (req, res) => {
       // Single-segment /api/generate-audio defaults to interactive fast-lane (Node WebSocket first, Python fallback)
       // unless explicitly marked batch=true or interactive=false.
       const isInteractiveSingle = req.body.batch !== true && req.body.interactive !== false;
+      const requestAbortController = new AbortController();
+      const abortDisconnectedRequest = () => {
+        if (!requestAbortController.signal.aborted) requestAbortController.abort();
+      };
+      const abortOnRequestClose = () => abortDisconnectedRequest();
+      const abortOnResponseClose = () => {
+        if (!res.writableEnded) abortDisconnectedRequest();
+      };
+      const cleanupRequestAbortListeners = () => {
+        req.removeListener("aborted", abortOnRequestClose);
+        res.removeListener("close", abortOnResponseClose);
+      };
+      req.once("aborted", abortOnRequestClose);
+      res.once("close", abortOnResponseClose);
+      res.once("finish", cleanupRequestAbortListeners);
+      if (req.aborted || res.destroyed) abortDisconnectedRequest();
 
       console.log(`[TTS] Regenerating single segment #${segment.id} [${deliveryType}] with voice ${targetVoice}, rate=${resolvedRate} (requestedSpeed=${requestedSpeedRaw ?? "default"}, userCustomSpeed=${hasExplicitUserSpeed}, interactive=${isInteractiveSingle})${cleanEpisode ? ` [Episode: ${cleanEpisode}]` : ""}...`);
-      const generateClip = () => generateSingleSegmentAudio(
+      const generateClip = (signal) => generateSingleSegmentAudio(
         {
           ...segment,
           ...resolvedVoiceMeta,
@@ -914,6 +960,7 @@ router.post("/generate-audio", async (req, res) => {
           forceRegen: Boolean(forceRegen),
           interactive: isInteractiveSingle,
           batch: req.body.batch === true,
+          signal,
           ...(req.body.preserveTrim !== undefined ? { preserveTrim: Boolean(req.body.preserveTrim) } : {}),
           episodeId: cleanEpisode,
           sharedAudioPaths: singleSharedAudioPaths,
@@ -930,9 +977,15 @@ router.post("/generate-audio", async (req, res) => {
             deliveryType,
             audioEffect,
             Boolean(forceRegen),
+            Boolean(req.body.voiceSwitch),
           ])).digest("hex")
         : null;
-      const updatedSegment = { ...(await (jobKey ? singleFlightInteractiveTts(jobKey, generateClip) : generateClip())) };
+      const updatedSegment = { ...(await (jobKey
+        ? singleFlightInteractiveTts(jobKey, generateClip, requestAbortController.signal)
+        : generateClip(requestAbortController.signal))) };
+      if (requestAbortController.signal.aborted) {
+        throw Object.assign(new Error("TTS request cancelled"), { code: "TTS_CANCELLED" });
+      }
 
       const rawSingleTxt = updatedSegment.khmer || updatedSegment.khmerText || updatedSegment.khmerTranslatedText || updatedSegment.text || "";
       const singleSig = computeSegmentAudioSignature(rawSingleTxt, targetVoice, updatedSegment.speed ?? updatedSegment.rate, updatedSegment.pitch);
@@ -987,6 +1040,9 @@ router.post("/generate-audio", async (req, res) => {
       }
 
       await prePersistPromise;
+      if (requestAbortController.signal.aborted) {
+        throw Object.assign(new Error("TTS request cancelled"), { code: "TTS_CANCELLED" });
+      }
 
       // Optionally re-sync master narration audio for Track A1 if allSegments is passed
       let fullAudioUrl = null;
@@ -1013,6 +1069,7 @@ router.post("/generate-audio", async (req, res) => {
         try {
           const metaPath = path.join(uploadsDir, "projects", cleanSeries, "series.json");
           await withSeriesMetadataLock(cleanSeries, () => {
+            if (requestAbortController.signal.aborted) return;
             if (!fs.existsSync(metaPath)) return;
             updateSeriesMetadata(cleanSeries, (seriesMeta) => {
               const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
@@ -1573,7 +1630,7 @@ router.post("/generate-audio", async (req, res) => {
     res.status(400).json({ success: false, error: "សូមបញ្ជូន segment ឬ segments!" });
   } catch (err) {
     console.error("TTS Error:", err);
-    if (res.headersSent || res.writableEnded) {
+    if (req.aborted || res.destroyed || res.headersSent || res.writableEnded || err?.code === "TTS_CANCELLED") {
       return;
     }
     const errCode = err?.code;

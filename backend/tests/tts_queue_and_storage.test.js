@@ -126,6 +126,40 @@ test('four real scheduler slots with interactive priority; never exceed the conf
   assert.equal(q.stats().active,0);
 });
 
+test('three rapid interactive clip requests queue ahead of waiting batch work without TTS_BUSY', async () => {
+  const q = createTtsQueue({ ...clock(), concurrency: 3 });
+  const order = [];
+  const releaseBatch = [];
+  const activeBatch = [1, 2].map((id) => q.run(() => {
+    order.push(`active-batch-${id}`);
+    return new Promise((resolve) => { releaseBatch[id] = resolve; });
+  }, { interactive: false }));
+  const releaseClip = {};
+  const clips = [112, 114, 115].map((id) => q.run(() => {
+    order.push(id);
+    return new Promise((resolve) => { releaseClip[id] = () => resolve(id); });
+  }, { interactive: true }));
+  const waitingBatch = q.run(() => {
+    order.push('waiting-batch');
+    return 'batch';
+  }, { interactive: false });
+
+  await flush();
+  assert.deepEqual(order, ['active-batch-1', 'active-batch-2', 112]);
+  releaseBatch[1]('done');
+  releaseBatch[2]('done');
+  await flush();
+  assert.deepEqual(order, ['active-batch-1', 'active-batch-2', 112, 114, 115]);
+  releaseClip[112]();
+  releaseClip[114]();
+  releaseClip[115]();
+  assert.deepEqual(await Promise.all(clips), [112, 114, 115]);
+  assert.equal(await waitingBatch, 'batch');
+  await Promise.all(activeBatch);
+  assert.deepEqual(order, ['active-batch-1', 'active-batch-2', 112, 114, 115, 'waiting-batch']);
+  assert.equal(q.stats().pending, 0);
+});
+
 test('429 drops shared limit to one, ignores stale in-flight successes, and recovers one slot per five successes', async () => {
   const time=clock();
   let until=0,calls=0,fail;

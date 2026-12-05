@@ -42,6 +42,22 @@ test('Python CLI propagates 429 and missing installation',async()=>{
   h.child.emit('close',1);
   await closed;
 });
+test('superseded Python CLI synthesis kills its child and returns TTS_CANCELLED', async () => {
+  const controller = new AbortController();
+  const child = new EventEmitter();
+  child.stderr = new EventEmitter();
+  let killed = 0;
+  child.kill = () => { killed++; };
+  const pending = runPythonEdgeTts({ ...input, signal: controller.signal }, {
+    executable: 'edge-tts',
+    spawnProcess: () => child,
+    setTimer: () => 1,
+    clearTimer: () => {},
+  });
+  controller.abort();
+  await assert.rejects(pending, { code: 'TTS_CANCELLED' });
+  assert.equal(killed, 1);
+});
 test('timeout kills child and waits for close before releasing provider slot',async()=>{
   const f=fixture();
   let finished=false;
@@ -89,6 +105,25 @@ test('Python synthesized file is validated before publication and scratch is alw
   calls=[];fail=true;
   await assert.rejects(run('text','voice','/tmp/out.mp3','+0%','+0Hz'),/429/);
   assert.deepEqual(calls,['python','cleanup']);
+
+  const controller = new AbortController();
+  calls = [];
+  const abortDuringValidation = new Function(
+    'createTtsTempWorkspace','runPythonEdgeTts','validateTtsAudioFile','atomicCommitFile','normalizeEdgeError','console',
+    'let edgeTtsRateLimitCooldownUntil=0;\n'+src.slice(start,end)+'\nreturn synthesizeEditedTextWithPython;'
+  )(
+    ()=>({tempPath:'/tmp/private.mp3',cleanup:()=>calls.push('cleanup')}),
+    async()=>calls.push('python'),
+    async()=>{calls.push('validate');controller.abort();},
+    ()=>calls.push('publish'),
+    e=>e,
+    {log:()=>{}}
+  );
+  await assert.rejects(
+    abortDuringValidation('text','voice','/tmp/out.mp3','+0%','+0Hz',{signal:controller.signal}),
+    {code:'TTS_CANCELLED'}
+  );
+  assert.deepEqual(calls,['python','validate','cleanup']);
 });
 test('Python transport retries punctuated Khmer on 1006/timeout within budget and never retries 429',async()=>{
   const src=fs.readFileSync(path.resolve(__dirname,'../services/ttsService.js'),'utf8');
@@ -157,16 +192,20 @@ test('persistent worker drains stderr, guards stdin EPIPE, and kills/respawns on
   assert.ok(pyWorkerSrc.includes('line_buffering=True'), 'edge_tts_worker.py must enable stdout line buffering');
   assert.ok(pyWorkerSrc.includes('asyncio.wait_for('), 'edge_tts_worker.py must enforce asyncio.wait_for timeout');
   assert.ok(pyWorkerSrc.includes('max_retries=0'), 'edge_tts_worker.py must set max_retries=0 so Python never stacks multi-second retries');
+  assert.ok(pyWorkerSrc.includes('req.get("cmd") == "cancel"'), 'edge_tts_worker.py must cancel superseded synthesis tasks');
   assert.ok(!pyWorkerSrc.includes('comm.save('), 'edge_tts_worker.py must buffer audio bytes before opening outputPath (no locked 0-byte Windows files)');
 
   // 2. Node pythonEdgeTts: stdin error guard (EPIPE), stderr draining, and kill+recycle on watchdog timeout
   assert.ok(jsWorkerSrc.includes("child.stdin?.on('error'"), 'pythonEdgeTts.js must guard child.stdin error (EPIPE)');
   assert.ok(jsWorkerSrc.includes("child.stderr?.on('data'"), 'pythonEdgeTts.js must drain child.stderr to prevent Windows pipe deadlock');
   assert.ok(jsWorkerSrc.includes('worker.recycle(timeoutErr)'), 'pythonEdgeTts.js must kill/recycle hung worker on timeout');
+  assert.ok(jsWorkerSrc.includes("JSON.stringify({ cmd: 'cancel', id })"), 'pythonEdgeTts.js must forward request cancellation to the persistent worker');
+  assert.ok(jsWorkerSrc.includes('runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, timeoutMs, signal })'), 'pythonEdgeTts.js must forward abort signals into the warm worker');
 
   // 3. audioRoutes single segment: interactive fast-lane default + safe error handling (no unhandled rejection)
   assert.ok(routeSrc.includes('const isInteractiveSingle = req.body.batch !== true && req.body.interactive !== false;'), 'Single-segment /api/generate-audio must default to interactive fast-lane');
-  assert.ok(routeSrc.includes('if (res.headersSent || res.writableEnded)'), 'audioRoutes catch block must guard against headers already sent');
+  assert.ok(routeSrc.includes('if (req.aborted || res.destroyed || res.headersSent || res.writableEnded || err?.code === "TTS_CANCELLED")'), 'audioRoutes must discard disconnected or superseded requests');
+  assert.match(routeSrc, /const generateClip = \(signal\)[\s\S]*?batch: req\.body\.batch === true,\s*signal,/, 'audioRoutes must pass the request signal to segment synthesis');
   assert.ok(routeSrc.includes('Number(upstream.status) ||'), 'audioRoutes catch block must safely default missing HTTP status');
 });
 

@@ -213,6 +213,7 @@ export default function VoiceSettings({
   const editingOriginalTextRef = useRef({});
   const debounceTimerRef = useRef({});
   const [regenStatusMap, setRegenStatusMap] = useState({}); // { [segKey]: 'text_updated' | 'generating' | 'voice_updated' | 'error' | 'ready' }
+  const voiceSwitchSeqRef = React.useRef({});
   useEffect(() => {
     setRegeneratingId(null);
     setRegenStatusMap({});
@@ -458,12 +459,17 @@ export default function VoiceSettings({
   const handleClipVoiceChange = useCallback(async (segIdOrIndex, newVoiceId, targetIndex = null) => {
     if (onUpdateSegmentVoice) {
       const effectiveIndex = typeof targetIndex === 'number' ? targetIndex : selectedSegmentIndex;
-      if (segmentAudioRef.current) {
+      const seg = scriptData?.segments?.[effectiveIndex];
+      const segKey = String(seg?.id ?? effectiveIndex);
+      const requestSeq = (voiceSwitchSeqRef.current[segKey] || 0) + 1;
+      voiceSwitchSeqRef.current[segKey] = requestSeq;
+      const isCurrentRequest = () => voiceSwitchSeqRef.current[segKey] === requestSeq;
+      const wasPlaying = String(playingSegmentId) === String(seg?.id ?? effectiveIndex);
+      if (wasPlaying && segmentAudioRef.current) {
         segmentAudioRef.current.pause();
         segmentAudioRef.current.removeAttribute('src');
         setPlayingSegmentId(null);
       }
-      const seg = scriptData?.segments?.[effectiveIndex];
       const activeSpeed = seg?.userCustomSpeed ? seg.speed : (settings?.speed || 'normal');
       const isCached = Boolean(
         seg &&
@@ -477,18 +483,31 @@ export default function VoiceSettings({
           effectConfig: seg.effectConfig || null,
         })
       );
-      if (!isCached) {
-        setRegeneratingId(segIdOrIndex);
-      }
+      setRegenStatusMap((prev) => ({ ...prev, [segKey]: isCached ? 'ready' : 'generating' }));
       try {
-        await onUpdateSegmentVoice(segIdOrIndex, newVoiceId, true, effectiveIndex);
-      } finally {
-        if (!isCached) {
-          setRegeneratingId(null);
+        const result = await onUpdateSegmentVoice(segIdOrIndex, newVoiceId, true, effectiveIndex);
+        if (isCurrentRequest()) {
+          setRegenStatusMap((prev) => ({ ...prev, [segKey]: result ? 'ready' : 'error' }));
         }
+        if (wasPlaying && result?.audioUrl && isCurrentRequest()) {
+          const fileSpeed = Number(result.audioFileSpeed || result.appliedSpeed || 1);
+          const speed = Number(result.speed || result.appliedSpeed || fileSpeed);
+          playSegmentAudio(
+            result.audioUrl,
+            segIdOrIndex,
+            false,
+            getSegmentRelativePlaybackRate(speed, fileSpeed)
+          );
+        }
+        return result;
+      } catch (error) {
+        if (isCurrentRequest()) {
+          setRegenStatusMap((prev) => ({ ...prev, [segKey]: 'error' }));
+        }
+        throw error;
       }
     }
-  }, [onUpdateSegmentVoice, selectedSegmentIndex, scriptData?.segments]);
+  }, [onUpdateSegmentVoice, selectedSegmentIndex, scriptData?.segments, settings?.speed, playingSegmentId, playSegmentAudio]);
 
   const handleClipSpeedChange = useCallback(async (segIdOrIndex, newSpeed, targetIndex = null) => {
     if (onUpdateSegmentSpeed) {

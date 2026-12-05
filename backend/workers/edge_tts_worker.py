@@ -128,8 +128,7 @@ async def handle_request(req: dict) -> None:
         write_line({
             "id": req_id,
             "ok": False,
-            "code": "TTS_TIMEOUT",
-            "status": 504,
+            "code": "TTS_CANCELLED",
             "error": "Python Edge TTS request cancelled",
         })
         raise
@@ -180,6 +179,7 @@ async def handle_request(req: dict) -> None:
 async def stdin_loop() -> None:
     loop = asyncio.get_running_loop()
     tasks: set[asyncio.Task] = set()
+    tasks_by_id: dict[str, asyncio.Task] = {}
 
     def _read_line() -> str:
         try:
@@ -205,9 +205,23 @@ async def stdin_loop() -> None:
                 continue
             if req.get("cmd") == "shutdown":
                 break
+            if req.get("cmd") == "cancel":
+                task = tasks_by_id.get(str(req.get("id")))
+                if task and not task.done():
+                    task.cancel()
+                continue
             t = asyncio.create_task(handle_request(req))
             tasks.add(t)
-            t.add_done_callback(tasks.discard)
+            req_id = req.get("id")
+            if req_id is not None:
+                tasks_by_id[str(req_id)] = t
+
+            def cleanup_task(task: asyncio.Task, task_id: str = str(req_id) if req_id is not None else "") -> None:
+                tasks.discard(task)
+                if task_id and tasks_by_id.get(task_id) is task:
+                    tasks_by_id.pop(task_id, None)
+
+            t.add_done_callback(cleanup_task)
     finally:
         for t in list(tasks):
             if not t.done():

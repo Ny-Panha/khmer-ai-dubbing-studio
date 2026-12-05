@@ -48,7 +48,65 @@ describe('Single-Segment Voice Switch Fast Path & Honest Generating Status', () 
 
   it('4. ClipInspectorPanel renders honest Generating badge during voice switch (never false Audio Ready)', () => {
     const panelSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/components/voice/ClipInspectorPanel.jsx'), 'utf8').replace(/\r\n/g, '\n');
-    assert.ok(panelSrc.includes('(isGenerating || switchingVoiceTarget !== null)'), 'Badge must check both isGenerating and switchingVoiceTarget');
+    const settingsSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/components/voice/VoiceSettings.jsx'), 'utf8').replace(/\r\n/g, '\n');
+    assert.ok(panelSrc.includes(') : isGenerating ? ('), 'Badge must use the selected segment generating state');
     assert.ok(panelSrc.includes('កំពុងបង្កើតសំឡេង... (Generating)'), 'Badge must display honest Generating text while waiting');
+    assert.ok(!panelSrc.includes('switchingVoiceTarget'), 'A switch on one clip must not lock voice buttons on another clip');
+    assert.equal((panelSrc.match(/disabled=\{isNonSpeech\}/g) || []).length, 2, 'Voice switching remains enabled while TTS is in flight');
+    const handlerStart = settingsSrc.indexOf('const handleClipVoiceChange = useCallback');
+    const handlerEnd = settingsSrc.indexOf('const handleClipSpeedChange', handlerStart);
+    const handler = settingsSrc.slice(handlerStart, handlerEnd);
+    assert.ok(handler.includes('setRegenStatusMap((prev) => ({ ...prev, [segKey]'), 'Voice switch progress must be tracked by segment key');
+    assert.ok(!handler.includes('setRegeneratingId('), 'Voice switching must not use a global generating lock');
+  });
+
+  it('5. Exact verified voice variants bypass synthesis and return before the backend call', async () => {
+    const { isVerifiedVoiceVariantHit } = await import('../../frontend/src/utils/voiceCacheUtils.js');
+    const hookSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8').replace(/\r\n/g, '\n');
+    const fnStart = hookSrc.indexOf('const handleUpdateSegmentVoice = async');
+    const cacheStart = hookSrc.indexOf('const cachedVariant = existingVariants[newVoiceId]', fnStart);
+    const cacheReturn = hookSrc.indexOf('return instantSeg;', cacheStart);
+    const backendCall = hookSrc.indexOf('const regenerated = await retryEditedClipTts(', cacheStart);
+    const variant = {
+      voiceId: 'km-KH-PisethNeural',
+      actualVoiceId: 'km-KH-PisethNeural',
+      audioUrl: '/uploads/seg_112_Piseth.mp3',
+      audioFile: 'seg_112_Piseth.mp3',
+      speed: 'normal',
+      pitch: '+0Hz',
+      deliveryType: 'out_loud',
+      audioEffect: 'none',
+      effectConfigKey: 'clean',
+      text: 'អត្ថបទសាកល្បង',
+      provenanceVerified: true,
+    };
+
+    assert.equal(isVerifiedVoiceVariantHit(variant, {
+      targetVoiceId: 'km-KH-PisethNeural',
+      currentText: 'អត្ថបទសាកល្បង',
+      speed: 'normal',
+      pitch: '+0Hz',
+      deliveryType: 'out_loud',
+      audioEffect: 'none',
+      effectConfig: null,
+    }), true);
+    assert.ok(cacheStart >= 0 && cacheReturn > cacheStart, 'A verified local variant must take the instant update branch');
+    assert.ok(backendCall > cacheReturn, 'The backend synthesis path must remain after the local-cache return');
+    assert.doesNotMatch(hookSrc.slice(cacheStart, cacheReturn), /generateSingleSegmentAudio/);
+  });
+
+  it('6. Stale same-segment voice requests are aborted while the prior audio remains schedulable', () => {
+    const hookSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8').replace(/\r\n/g, '\n');
+    const voiceStart = hookSrc.indexOf('const handleUpdateSegmentVoice = async');
+    const voiceEnd = hookSrc.indexOf('// 1-Click', voiceStart);
+    const voiceBody = hookSrc.slice(voiceStart, voiceEnd);
+    const schedulerSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/utils/webAudioScheduler.js'), 'utf8').replace(/\r\n/g, '\n');
+
+    assert.ok(voiceBody.includes('segmentVoiceAbortRef.current[segKey]?.abort()'), 'A newer switch must cancel the prior request for that segment');
+    assert.ok(voiceBody.includes('signal: voiceSwitchController?.signal'), 'The abort signal must reach the TTS API');
+    assert.ok(voiceBody.includes('previousAudioUrl'), 'The existing clip audio must remain available while synthesis runs');
+    assert.ok(voiceBody.includes('isVoiceSwitching: true'), 'Only the switched segment should show generating state');
+    assert.ok(schedulerSrc.includes('const sUrl = seg.audioUrl'), 'The timeline scheduler must continue scheduling preserved segment audio');
+    assert.ok(!schedulerSrc.includes('seg.audioOutdated'), 'Outdated master narration must not mute preserved per-segment playback');
   });
 });

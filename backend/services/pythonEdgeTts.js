@@ -19,6 +19,10 @@ function createWorkerError(msg) {
   return err;
 }
 
+function createCancelledError() {
+  return Object.assign(new Error('TTS request cancelled'), { code: 'TTS_CANCELLED' });
+}
+
 function killWorkerChild(child) {
   if (!child) return;
   try { child.stdin?.removeAllListeners?.('close'); } catch (_) {}
@@ -60,6 +64,7 @@ function shutdownPersistentWorker() {
     const shutdownErr = Object.assign(new Error('Persistent edge_tts_worker shut down'), { code: 'TTS_WORKER_SHUTDOWN' });
     for (const [, entry] of w.pending) {
       clearTimeout(entry.timer);
+      entry.signal?.removeEventListener('abort', entry.abort);
       entry.reject(shutdownErr);
     }
     w.pending.clear();
@@ -150,6 +155,7 @@ function getOrStartPersistentWorker() {
     if (!state.ready) readyReject(err);
     for (const [, entry] of pending) {
       clearTimeout(entry.timer);
+      entry.signal?.removeEventListener('abort', entry.abort);
       entry.reject(err);
     }
     pending.clear();
@@ -209,6 +215,7 @@ function getOrStartPersistentWorker() {
     if (!entry) return;
     pending.delete(msg.id);
     clearTimeout(entry.timer);
+    entry.signal?.removeEventListener('abort', entry.abort);
     if (msg.ok) {
       state.consecutiveTimeouts = 0;
       resetIdleTimer();
@@ -245,10 +252,12 @@ function getOrStartPersistentWorker() {
   return state;
 }
 
-async function runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, timeoutMs }) {
+async function runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, timeoutMs, signal }) {
+  if (signal?.aborted) throw createCancelledError();
   const worker = getOrStartPersistentWorker();
   if (!worker) return null;
   await worker.readyPromise;
+  if (signal?.aborted) throw createCancelledError();
   if (worker.dead || !worker.child.stdin || worker.child.stdin.destroyed || !worker.child.stdin.writable) {
     worker.recycle?.(new Error('Persistent edge_tts_worker stdin not writable'));
     return null;
@@ -265,6 +274,7 @@ async function runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, 
     // kill and detach it immediately so the next request spawns a fresh worker.
     const timer = setTimeout(() => {
       if (worker.pending.delete(id)) {
+        signal?.removeEventListener('abort', abort);
         const timeoutErr = Object.assign(
           new Error('Python Edge TTS timed out'),
           { code: 'TTS_TIMEOUT', status: 504 }
@@ -273,13 +283,29 @@ async function runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, 
         reject(timeoutErr);
       }
     }, timeoutMs + 1500);
-    worker.pending.set(id, { resolve, reject, timer });
+    const abort = () => {
+      if (!worker.pending.delete(id)) return;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      try {
+        worker.child.stdin.write(JSON.stringify({ cmd: 'cancel', id }) + '\n', 'utf8');
+      } catch (_) {}
+      reject(createCancelledError());
+      worker.resetIdleTimer();
+    };
+    worker.pending.set(id, { resolve, reject, timer, signal, abort });
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
 
     const payloadLine = JSON.stringify({ id, text, voiceId, rate, pitch, outputPath, timeoutMs }) + '\n';
     try {
       worker.child.stdin.write(payloadLine, 'utf8', (writeErr) => {
         if (writeErr && worker.pending.delete(id)) {
           clearTimeout(timer);
+          signal?.removeEventListener('abort', abort);
           worker.recycle(writeErr);
           reject(writeErr);
         }
@@ -287,6 +313,7 @@ async function runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, 
     } catch (writeErr) {
       if (worker.pending.delete(id)) {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         worker.recycle(writeErr);
         reject(writeErr);
       }
@@ -294,9 +321,13 @@ async function runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, 
   });
 }
 
-function runPythonEdgeTtsCli({ text, voiceId, rate = '+0%', pitch = '+0Hz', outputPath, timeoutMs = 14000 },
+function runPythonEdgeTtsCli({ text, voiceId, rate = '+0%', pitch = '+0Hz', outputPath, timeoutMs = 14000, signal },
   { spawnProcess = spawn, executable = process.env.EDGE_TTS_EXECUTABLE || 'edge-tts', setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createCancelledError());
+      return;
+    }
     const args = ['--voice', voiceId, '--rate=' + rate, '--pitch=' + pitch, '--text=' + text, '--write-media', outputPath];
     let child;
     try {
@@ -307,8 +338,14 @@ function runPythonEdgeTtsCli({ text, voiceId, rate = '+0%', pitch = '+0Hz', outp
       if (settled) return;
       settled = true;
       clearTimer(timer);
+      signal?.removeEventListener('abort', onAbort);
       if (err) reject(err); else resolve(outputPath);
     };
+    const onAbort = () => {
+      child.kill();
+      finish(createCancelledError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     child.stderr?.on('data', data => { stderr = (stderr + String(data)).slice(-8192); });
     child.stderr?.on('error', () => {});
     child.once('error', err => {
@@ -342,22 +379,23 @@ function runPythonEdgeTts(params, deps = {}) {
   const hasCustomDeps = Boolean(
     deps && (deps.spawnProcess || deps.executable || deps.setTimer || deps.clearTimer)
   );
+  if (params.signal?.aborted) return Promise.reject(createCancelledError());
   if (hasCustomDeps || process.env.EDGE_TTS_USE_WORKER === '0' || workerUnavailable) {
     return runPythonEdgeTtsCli(params, deps);
   }
-  const { text, voiceId, rate = '+0%', pitch = '+0Hz', outputPath, timeoutMs = 14000 } = params;
-  return runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, timeoutMs }).then(
+  const { text, voiceId, rate = '+0%', pitch = '+0Hz', outputPath, timeoutMs = 14000, signal } = params;
+  return runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, timeoutMs, signal }).then(
     (res) => (res ? res : runPythonEdgeTtsCli(params, deps)),
     (err) => {
-      if (err && (err.code === 'TTS_TIMEOUT' || err.code === 'TTS_EMPTY_STREAM' || Number(err.status) === 429)) {
+      if (err && (err.code === 'TTS_TIMEOUT' || err.code === 'TTS_EMPTY_STREAM' || err.code === 'TTS_CANCELLED' || Number(err.status) === 429)) {
         throw err;
       }
       // Worker pipe/exit error (e.g. EPIPE on dead worker) -> respawn fresh worker once before CLI fallback
       if (!workerUnavailable) {
-        return runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, timeoutMs }).then(
+        return runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, timeoutMs, signal }).then(
           (res) => (res ? res : runPythonEdgeTtsCli(params, deps)),
           (retryErr) => {
-            if (retryErr && (retryErr.code === 'TTS_TIMEOUT' || retryErr.code === 'TTS_EMPTY_STREAM' || Number(retryErr.status) === 429)) {
+            if (retryErr && (retryErr.code === 'TTS_TIMEOUT' || retryErr.code === 'TTS_EMPTY_STREAM' || retryErr.code === 'TTS_CANCELLED' || Number(retryErr.status) === 429)) {
               throw retryErr;
             }
             return runPythonEdgeTtsCli(params, deps);
