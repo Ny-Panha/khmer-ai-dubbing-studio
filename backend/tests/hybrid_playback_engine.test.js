@@ -100,8 +100,13 @@ test('Auto-Align preserves split source offsets and speed-aware playback beside 
   assert.equal(rightSlice.audioOffset, 3, 'two timeline seconds at 1.5x consume three source-file seconds');
   assert.equal(rightSlice.ttsStatus, 'warning');
   assert.equal(rightSlice.audioOverrun, true);
-  assert.equal(aligned.state.segments.find((segment) => segment.id === 3).audioEndSec, 281.5);
-  assert.equal(aligned.state.segments.find((segment) => segment.id === 3).ttsStatus, 'warning');
+  const warningNeighbor = aligned.state.segments.find((segment) => segment.id === 3);
+  const followingClip = aligned.state.segments.find((segment) => segment.id === 4);
+  assert.equal(warningNeighbor.audioEndSec, 282, 'warning clip keeps its full audio instead of being trimmed');
+  assert.equal(warningNeighbor.audioTrimmed, false);
+  assert.equal(followingClip.audioStartSec, 282.04, 'following clip ripples past the full warning-clip audio');
+  assert.ok(warningNeighbor.audioEndSec <= followingClip.audioStartSec);
+  assert.equal(warningNeighbor.ttsStatus, 'warning');
 
   const enginePlan = getSegmentPlaybackEnginePlan(aligned.state.segments, true, true);
   assert.ok(enginePlan.htmlAudioSegments.includes(rightSlice), 'pending speed must stay on pitch-preserving HTML audio');

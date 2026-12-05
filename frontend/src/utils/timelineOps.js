@@ -986,14 +986,13 @@ function resolveSegClipNumber(seg, fallbackIdx) {
 //  their start, end, or lane. Aligns only non-shifted clips around them.
 // ═══════════════════════════════════════════════════════════════════
 
-export function autoAlign(state, { totalDuration, options = {} }) {
+export function autoAlign(state, { options = {} }) {
   const { videoClips, segments } = state;
   if (!Array.isArray(segments) || segments.length === 0) {
     return noop(state, 'No segments to align');
   }
 
   const inputCount = segments.length;
-  const hasValidVideoEnd = Number.isFinite(totalDuration) && totalDuration > 0;
 
   // 1. Resolve sort key & canonical slot timing for every segment
   const sorted = segments
@@ -1058,7 +1057,10 @@ export function autoAlign(state, { totalDuration, options = {} }) {
   const trackLastEnds = {};
   const subTrackLastEnds = { 0: 0, 1: 0, 2: 0 };
   const aligned = [];
-  let lastAlignedLane0Idx = -1;
+  let lastAutomaticLane0End = 0;
+  const minGapSec = Number.isFinite(options.minGapSec) && options.minGapSec >= 0
+    ? options.minGapSec
+    : 0.04;
 
   const movedClipNumbers = [];
   const untouchedClipNumbers = [];
@@ -1072,7 +1074,18 @@ export function autoAlign(state, { totalDuration, options = {} }) {
 
     const fallbackSubtitleSpan = Math.max(0.35, (seg._canonicalEnd || 0) - (seg._canonicalStart || 0));
     const rawAudioDur = getSegmentAudioDuration(seg, fallbackSubtitleSpan);
-    const effectiveDur = Math.max(0.35, rawAudioDur);
+    const effectiveDur = Math.max(
+      0.35,
+      seg.userTrimmed && Number.isFinite(seg.audioDurationSec) && seg.audioDurationSec > 0
+        ? seg.audioDurationSec
+        : rawAudioDur
+    );
+    const wasAutoAlignTrimmed = Boolean(
+      !seg.userTrimmed
+      && seg.audioTrimmed
+      && Number.isFinite(seg.rawAudioDur)
+      && seg.rawAudioDur > (Number.isFinite(seg.audioDurationSec) ? seg.audioDurationSec : 0) + 0.01
+    );
 
     if (isUserShifted) {
       // Fixed anchor: NEVER modify start, end, duration, or lane of a userShifted clip
@@ -1122,17 +1135,16 @@ export function autoAlign(state, { totalDuration, options = {} }) {
       continue;
     }
 
-    // Non-shifted clip: align to canonical slot start on Lane 0 (or lowest free non-anchor lane if blocked by a userShifted anchor on Lane 0)
+    // Non-shifted clip: ripple forward on Lane 0 when an earlier clip overruns.
     let baseStart = seg._canonicalStart;
-    if (hasValidVideoEnd && baseStart >= totalDuration - 0.4) {
-      baseStart = Math.max(0, r2(totalDuration - 1.2));
-    }
-
     let targetStart = baseStart;
     let targetRow = 0;
+    if (lastAutomaticLane0End > targetStart) {
+      targetStart = r2(lastAutomaticLane0End + minGapSec);
+    }
 
     // Check if Lane 0 at targetStart is occupied by a fixed userShifted anchor
-    const projectedEnd = r2(Math.min(hasValidVideoEnd ? totalDuration : Infinity, targetStart + effectiveDur));
+    const projectedEnd = r2(targetStart + effectiveDur);
     if (overlapsAnchorOnRow(0, targetStart, projectedEnd)) {
       let freeRow = 1;
       while (overlapsAnchorOnRow(freeRow, targetStart, projectedEnd) || (trackLastEnds[freeRow] || 0) > targetStart + 0.04) {
@@ -1140,61 +1152,13 @@ export function autoAlign(state, { totalDuration, options = {} }) {
       }
       targetRow = freeRow;
       relanedClips.push({ clipNumber, lane: targetRow + 1 });
-    } else if (lastAlignedLane0Idx >= 0) {
-      // Resolve overrun on Lane 0 against the previous NON-SHIFTED Lane 0 clip (never mutates userShifted anchors!)
-      const prevLane0 = aligned[lastAlignedLane0Idx];
-      if (prevLane0 && !prevLane0.userShifted && prevLane0.audioEndSec > baseStart) {
-        const origAudioDur = getSegmentAudioDuration(
-          prevLane0,
-          Math.max(0, (prevLane0.audioEndSec || 0) - (prevLane0.audioStartSec || 0))
-        );
-        const cutDur = prevLane0.audioEndSec - baseStart;
-        const cutRatio = (origAudioDur > 0 && cutDur > 0) ? (cutDur / origAudioDur) : 0;
-
-        const clampedEnd = Math.max(
-          r2(prevLane0.audioStartSec + 0.05),
-          r2(baseStart)
-        );
-        prevLane0.audioEndSec = clampedEnd;
-        prevLane0.endSec = clampedEnd;
-        const newDur = r2(Math.max(0.05, prevLane0.audioEndSec - prevLane0.audioStartSec));
-        prevLane0.audioDurationSec = newDur;
-        prevLane0.duration = newDur;
-        prevLane0.audioTrimmed = true;
-        if (cutRatio > 0.40) {
-          prevLane0.audioOverrun = true;
-          prevLane0.overrunRatio = r2(cutRatio);
-        } else {
-          prevLane0.audioOverrun = false;
-          delete prevLane0.overrunRatio;
-        }
-        prevLane0.end = formatMinSec(prevLane0.audioEndSec);
-        prevLane0.audioEnd = formatMinSec(prevLane0.audioEndSec);
-        trackLastEnds[0] = prevLane0.audioEndSec;
-
-        if (cutDur > 0.05) {
-          const prevClipNum = resolveSegClipNumber(prevLane0, lastAlignedLane0Idx);
-          overrunMap.set(prevClipNum, {
-            clipNumber: prevClipNum,
-            overrunSec: r2(cutDur),
-            overrunRatio: r2(cutRatio),
-          });
-        }
-
-        if (clampedEnd > targetStart) {
-          targetStart = clampedEnd;
-        }
-      }
     }
 
-    const finalEndSec = r2(Math.min(
-      hasValidVideoEnd ? totalDuration : Infinity,
-      targetStart + effectiveDur
-    ));
+    const finalEndSec = r2(targetStart + effectiveDur);
     const finalDur = r2(Math.max(0.30, finalEndSec - targetStart));
 
     trackLastEnds[targetRow] = Math.max(trackLastEnds[targetRow] || 0, finalEndSec);
-    if (targetRow === 0) lastAlignedLane0Idx = aligned.length;
+    if (targetRow === 0) lastAutomaticLane0End = finalEndSec;
 
     // Subtitle track row (multi-lane collision avoidance)
     let targetSubRow = 0;
@@ -1233,6 +1197,19 @@ export function autoAlign(state, { totalDuration, options = {} }) {
     if (cleanSeg.overrunRatio === undefined) {
       delete cleanSeg.overrunRatio;
     }
+    const canonicalSlotDur = Math.max(0.35, seg._canonicalEnd - seg._canonicalStart);
+    const overrunSec = Math.max(0, rawAudioDur - canonicalSlotDur);
+    const hasAudioOverrun = Boolean(cleanSeg.audioOverrun || overrunSec > 0.05);
+    if (overrunSec > 0.05) {
+      if (cleanSeg.overrunRatio === undefined) {
+        cleanSeg.overrunRatio = r2(overrunSec / rawAudioDur);
+      }
+      overrunMap.set(clipNumber, {
+        clipNumber,
+        overrunSec: r2(overrunSec),
+        overrunRatio: cleanSeg.overrunRatio,
+      });
+    }
 
     const alignedSeg = {
       ...cleanSeg,
@@ -1246,9 +1223,8 @@ export function autoAlign(state, { totalDuration, options = {} }) {
       audioStartSec: targetStart,
       audioEndSec: finalEndSec,
       audioDurationSec: finalDur,
-      rawAudioDur: effectiveDur,
-      audioTrimmed: Boolean(cleanSeg.userTrimmed || cleanSeg.audioTrimmed),
-      audioOverrun: Boolean(cleanSeg.audioOverrun),
+      audioTrimmed: Boolean(cleanSeg.userTrimmed || (cleanSeg.audioTrimmed && !wasAutoAlignTrimmed)),
+      audioOverrun: hasAudioOverrun,
       trackRow: targetRow,
       trackId: `voice-${targetRow + 1}`,
       subTrackRow: targetSubRow,

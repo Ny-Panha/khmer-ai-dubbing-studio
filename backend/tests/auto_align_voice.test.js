@@ -62,7 +62,7 @@ test('autoAlign: perfectly aligns voice clips to subtitle onsets with multi-trac
   }
 });
 
-test('autoAlign: prevents simultaneous voice overlap on Lane 0 without deleting duplicate text (move-only)', () => {
+test('autoAlign: ripples overlong audio forward without trimming or deleting duplicate text', () => {
   // Scenario matching Nha's screenshot at 02:14:
   // Segment #20: 3.5s long narration from 133.59 to 137.09
   // Segment #21: "ម្នាក់ទៀតហើយ" at 133.75s
@@ -110,14 +110,19 @@ test('autoAlign: prevents simultaneous voice overlap on Lane 0 without deleting 
   assert.equal(aligned[1].trackRow, 0, 'Segment 1 must be on Lane 0');
   assert.equal(aligned[2].trackRow, 0, 'Segment 2 must be on Lane 0');
 
-  // 3. Overruns are clamped sequentially without overlap
-  assert.ok(aligned[0].audioEndSec <= aligned[1].audioStartSec + 0.01, 'Segment 0 must clamp before Segment 1 starts');
-  assert.ok(aligned[1].audioEndSec <= aligned[2].audioStartSec + 0.01, 'Segment 1 must clamp before Segment 2 starts');
-  assert.equal(aligned[0].audioTrimmed, true, 'Segment 0 must be marked audioTrimmed');
-  assert.equal(aligned[1].audioTrimmed, true, 'Segment 1 must be marked audioTrimmed');
+  // 3. Overruns keep their full audio; later clips ripple forward to avoid overlap
+  assert.equal(aligned[0].audioEndSec, 137.09, 'Segment 0 keeps its full audio duration');
+  assert.equal(aligned[1].audioStartSec, 137.13, 'Segment 1 moves after Segment 0 with a small gap');
+  assert.equal(aligned[1].audioEndSec, 138.38, 'Segment 1 keeps its full audio duration');
+  assert.equal(aligned[2].audioStartSec, 138.42, 'Segment 2 ripples after Segment 1');
+  assert.equal(aligned[2].audioEndSec, 139.67, 'Segment 2 keeps its full audio duration');
+  assert.ok(aligned[0].audioEndSec <= aligned[1].audioStartSec);
+  assert.ok(aligned[1].audioEndSec <= aligned[2].audioStartSec);
+  assert.equal(aligned[0].audioTrimmed, false);
+  assert.equal(aligned[1].audioTrimmed, false);
 });
 
-test('autoAlign: resolves over-long audio on Lane 0 by clamping previous audioEndSec without shifting N', () => {
+test('autoAlign: preserves full audio by rippling later clips after overrun', () => {
   // Scenario matching real episode segments #17, #18, #19:
   // #17: 39.91 to 42.02 (speech), audio is 3.69s (overrunning to 43.60)
   // #18: 42.50 to 43.60, audio is 1.25s
@@ -166,21 +171,52 @@ test('autoAlign: resolves over-long audio on Lane 0 by clamping previous audioEn
   assert.equal(aligned[1].trackRow, 0, '#18 must sit on VOICE 1 instead of dropping to VOICE 2');
   assert.equal(aligned[2].trackRow, 0, '#19 must sit on VOICE 1');
 
-  // #17 audioEndSec is clamped to #18 startSec (42.50)
-  assert.equal(aligned[0].audioEndSec, 42.50);
-  assert.equal(aligned[0].audioTrimmed, true, '#17 must be marked audioTrimmed');
+  // #17 keeps its full audio instead of being cut at #18's canonical start.
+  assert.equal(aligned[0].audioEndSec, 43.60);
+  assert.equal(aligned[0].audioDurationSec, 3.69);
+  assert.equal(aligned[0].audioTrimmed, false);
 
-  // #18 starts at exact 42.50 (never shifted forward)
-  assert.equal(aligned[1].audioStartSec, 42.50);
-  assert.equal(aligned[1].startSec, 42.50);
+  // #18 and #19 ripple forward while preserving their source audio.
+  assert.equal(aligned[1].audioStartSec, 43.64);
+  assert.equal(aligned[1].startSec, 43.64);
+  assert.equal(aligned[1].audioEndSec, 44.89);
+  assert.equal(aligned[1].audioTrimmed, false);
 
-  // #18 audioEndSec is clamped to #19 startSec (43.60)
-  assert.equal(aligned[1].audioEndSec, 43.60);
-  assert.equal(aligned[1].audioTrimmed, true, '#18 must be marked audioTrimmed');
-
-  // #19 starts at exact 43.60
-  assert.equal(aligned[2].audioStartSec, 43.60);
+  assert.equal(aligned[2].audioStartSec, 44.93);
+  assert.equal(aligned[2].audioEndSec, 48.62);
   assert.equal(aligned[2].audioTrimmed, false, '#19 is not trimmed');
+  assert.ok(aligned[0].audioEndSec <= aligned[1].audioStartSec);
+  assert.ok(aligned[1].audioEndSec <= aligned[2].audioStartSec);
+});
+
+test('autoAlign: restores full audio from a previous automatic trim without adding a trim marker', () => {
+  const segments = [
+    {
+      id: 2,
+      startSec: 10,
+      endSec: 11,
+      audioStartSec: 10,
+      audioEndSec: 11,
+      audioDurationSec: 1,
+      rawAudioDur: 1.6,
+      audioTrimmed: true,
+      userTrimmed: false,
+    },
+    { id: 3, startSec: 11.1, endSec: 12.1, audioDurationSec: 1 },
+  ];
+
+  const aligned = runAutoAlign(segments, 30);
+  assert.equal(aligned[0].audioEndSec, 11.6);
+  assert.equal(aligned[0].audioDurationSec, 1.6);
+  assert.equal(aligned[0].audioTrimmed, false);
+  assert.equal(aligned[1].audioStartSec, 11.64);
+
+  const rerun = runAutoAlign(aligned, 30);
+  assert.deepEqual(
+    rerun.map((segment) => [segment.audioStartSec, segment.audioEndSec]),
+    aligned.map((segment) => [segment.audioStartSec, segment.audioEndSec]),
+    'Auto-Align should be stable when applied again'
+  );
 });
 
 test('autoAlign reports adjacent overruns and warning clips while preserving an overrun manual anchor', () => {
@@ -206,8 +242,9 @@ test('autoAlign reports adjacent overruns and warning clips while preserving an 
   assert.equal(result.applied, true);
 
   const byId = new Map(result.state.segments.map((segment) => [segment.id, segment]));
-  assert.equal(byId.get(102).audioEndSec, byId.get(103).audioStartSec);
-  assert.equal(byId.get(103).audioEndSec, 222.3);
+  assert.ok(byId.get(102).audioEndSec <= byId.get(103).audioStartSec);
+  assert.ok(Math.abs((byId.get(103).audioEndSec - byId.get(103).audioStartSec) - 1.3) < 0.001);
+  assert.equal(byId.get(103).trackRow, 1, 'automatic clip should avoid the fixed manual-anchor interval');
   assert.equal(byId.get(103).ttsStatus, 'warning');
   assert.equal(byId.get(105).trackRow, 1, 'automatic clip should move off the occupied manual-anchor lane');
 
@@ -224,7 +261,7 @@ test('autoAlign reports adjacent overruns and warning clips while preserving an 
 });
 
 // User Requirements (a), (b), (c)
-test('Requirement (a): chain of segments with >40% overruns all land on trackRow 0 in order with clamped audioEndSec and audioOverrun: true', () => {
+test('Requirement (a): chain of overrun segments keeps full audio and ripples in order on trackRow 0', () => {
   // Chain of 4 segments where each segment's audio overruns into the next by > 40%:
   // Seg 1: start 0.0, audioDur 3.0s (ends 3.0). Next seg starts at 1.0s. Cut = 2.0s / 3.0s = 66.7% (> 40%)
   // Seg 2: start 1.0, audioDur 3.0s (ends 4.0). Next seg starts at 2.0s. Cut = 2.0s / 3.0s = 66.7% (> 40%)
@@ -246,28 +283,28 @@ test('Requirement (a): chain of segments with >40% overruns all land on trackRow
     assert.equal(aligned[i].trackRow, 0, `Segment #${aligned[i].id} must land on trackRow 0`);
   }
 
-  // Seg 1: clamped at 1.0, audioTrimmed: true, audioOverrun: true
+  // Seg 1: full audio remains, with overrun reported.
   assert.equal(aligned[0].audioStartSec, 0.0);
-  assert.equal(aligned[0].audioEndSec, 1.0);
-  assert.equal(aligned[0].audioTrimmed, true);
-  assert.equal(aligned[0].audioOverrun, true, 'Seg 1 cut > 40% must have audioOverrun=true');
+  assert.equal(aligned[0].audioEndSec, 3.0);
+  assert.equal(aligned[0].audioDurationSec, 3.0);
+  assert.equal(aligned[0].audioTrimmed, false);
+  assert.equal(aligned[0].audioOverrun, true, 'Seg 1 overrun must remain visible');
   assert.ok(aligned[0].overrunRatio > 0.40, 'overrunRatio must be > 0.40');
 
-  // Seg 2: clamped at 2.0, audioTrimmed: true, audioOverrun: true
-  assert.equal(aligned[1].audioStartSec, 1.0);
-  assert.equal(aligned[1].audioEndSec, 2.0);
-  assert.equal(aligned[1].audioTrimmed, true);
-  assert.equal(aligned[1].audioOverrun, true, 'Seg 2 cut > 40% must have audioOverrun=true');
+  assert.equal(aligned[1].audioStartSec, 3.04);
+  assert.equal(aligned[1].audioEndSec, 6.04);
+  assert.equal(aligned[1].audioDurationSec, 3.0);
+  assert.equal(aligned[1].audioTrimmed, false);
+  assert.equal(aligned[1].audioOverrun, true, 'Seg 2 overrun must remain visible');
 
-  // Seg 3: clamped at 3.0, audioTrimmed: true, audioOverrun: true
-  assert.equal(aligned[2].audioStartSec, 2.0);
-  assert.equal(aligned[2].audioEndSec, 3.0);
-  assert.equal(aligned[2].audioTrimmed, true);
-  assert.equal(aligned[2].audioOverrun, true, 'Seg 3 cut > 40% must have audioOverrun=true');
+  assert.equal(aligned[2].audioStartSec, 6.08);
+  assert.equal(aligned[2].audioEndSec, 9.08);
+  assert.equal(aligned[2].audioDurationSec, 3.0);
+  assert.equal(aligned[2].audioTrimmed, false);
+  assert.equal(aligned[2].audioOverrun, true, 'Seg 3 overrun must remain visible');
 
-  // Seg 4: not clamped
-  assert.equal(aligned[3].audioStartSec, 3.0);
-  assert.equal(aligned[3].audioEndSec, 4.5);
+  assert.equal(aligned[3].audioStartSec, 9.12);
+  assert.equal(aligned[3].audioEndSec, 10.62);
   assert.equal(aligned[3].audioTrimmed, false);
   assert.equal(aligned[3].audioOverrun, false);
 });
