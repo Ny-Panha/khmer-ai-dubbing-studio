@@ -53,6 +53,7 @@ describe('Single-Segment Voice Switch Fast Path & Honest Generating Status', () 
     assert.ok(panelSrc.includes('កំពុងបង្កើតសំឡេង... (Generating)'), 'Badge must display honest Generating text while waiting');
     assert.ok(!panelSrc.includes('switchingVoiceTarget'), 'A switch on one clip must not lock voice buttons on another clip');
     assert.equal((panelSrc.match(/disabled=\{isNonSpeech\}/g) || []).length, 2, 'Voice switching remains enabled while TTS is in flight');
+    assert.ok(settingsSrc.indexOf('function playSegmentAudio(') > settingsSrc.indexOf('const handleClipVoiceChange'), 'playSegmentAudio must be hoisted so the voice handler dependency cannot hit the temporal dead zone');
     const handlerStart = settingsSrc.indexOf('const handleClipVoiceChange = useCallback');
     const handlerEnd = settingsSrc.indexOf('const handleClipSpeedChange', handlerStart);
     const handler = settingsSrc.slice(handlerStart, handlerEnd);

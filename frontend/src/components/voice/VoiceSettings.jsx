@@ -814,7 +814,7 @@ export default function VoiceSettings({
     }
   };
 
-  const playSegmentAudio = (url, segId, isUserGesture = false, playbackRate = 1) => {
+  function playSegmentAudio(url, segId, isUserGesture = false, playbackRate = 1) {
     if (!url) return;
     const segKey = String(segId);
     if (String(playingSegmentId) === segKey && segmentAudioRef.current && !segmentAudioRef.current.paused) {
@@ -882,7 +882,7 @@ export default function VoiceSettings({
         setPlayingSegmentId(null);
       });
     }
-  };
+  }
 
   const handleSingleRegen = async (segId, targetIndex = null, overrideText = null) => {
     if (!onRegenerateSegment && !onUpdateSegmentText) return;
