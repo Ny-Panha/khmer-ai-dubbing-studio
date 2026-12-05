@@ -206,11 +206,17 @@ function cleanKhmerSpokenText(str = '') {
 function cleanKhmerDialogueText(str = '') {
   let cleaned = cleanKhmerSpokenText(str);
   const speakerPrefix = /^\s*(?:[\[({<「『【"']\s*)?(?:តួឯកប្រុស|តួឯកស្រី|តួប្រុស|តួស្រី|តួអង្គ|អ្នកនិយាយ|speaker|character|voice)(?:[\s_:#-]*(?:ទី|លេខ|#)?\s*[0-9០-៩]+)?\s*(?:[\])}>」』】"']\s*)?(?:[:：៖=|–—-]\s*|\s+|$)/iu;
+  const inlineNumberedRoleTag = /(?:[\[({<「『【"']\s*)?(?:តួឯកប្រុស|តួឯកស្រី|តួប្រុស|តួស្រី|តួអង្គ|អ្នកនិយាយ|speaker|character|voice)[\s_:#-]*(?:ទី|លេខ|#)?\s*[0-9០-៩]+\s*(?:[\])}>」』】"']\s*)?(?:[:：៖=|–—-]\s*)?/giu;
   let previous;
   do {
     previous = cleaned;
     cleaned = cleaned.replace(speakerPrefix, '').trim();
   } while (cleaned !== previous);
+  cleaned = cleaned
+    .replace(inlineNumberedRoleTag, ' ')
+    .replace(/\s+([.,!?;:។៕])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
   return cleaned;
 }
 

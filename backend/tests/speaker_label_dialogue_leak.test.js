@@ -170,3 +170,17 @@ test('Stage 9 passes sanitized spoken text to TTS even for legacy stored segment
   assert.equal(result.segmentsWithAudio[0].khmerText, 'Jiàn Ge មកហើយ!');
   assert.equal(result.segmentsWithAudio[0].speaker, 'តួប្រុស 3');
 });
+
+test('inline numbered role tags are stripped mid-sentence across EP 32-55 while natural Khmer nouns stay intact', () => {
+  const cases = [
+    ['ខ្ញុំ តួប្រុស 6 នេះក៏ស្ថិតក្នុងដំណាក់កាលស្នូលមាសដែរ!', 'ខ្ញុំ នេះក៏ស្ថិតក្នុងដំណាក់កាលស្នូលមាសដែរ!'],
+    ['អរគុណព្រះគុណ តួប្រុស 6...', 'អរគុណព្រះគុណ...'],
+    ['ហើយ តួស្រី 1 មិនត្រូវនៅបន្ទប់តែមួយជាមួយគាត់ពីរនាក់ឡើយ។', 'ហើយ មិនត្រូវនៅបន្ទប់តែមួយជាមួយគាត់ពីរនាក់ឡើយ។'],
+    ['ខ្ញុំមិនមែនជាមនុស្សប្រុសសង្ហា...', 'ខ្ញុំមិនមែនជាមនុស្សប្រុសសង្ហា...'],
+    ['ចុះបើ Chen Jian ធ្លាប់បន់ស្រន់ជាមួយ Jin Ailang វិញ?', 'ចុះបើ Chen Jian ធ្លាប់បន់ស្រន់ជាមួយ Jin Ailang វិញ?'],
+  ];
+
+  for (const [input, expected] of cases) {
+    assert.equal(cleanKhmerDialogueText(input), expected, input);
+  }
+});
