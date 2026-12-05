@@ -183,6 +183,46 @@ test('autoAlign: resolves over-long audio on Lane 0 by clamping previous audioEn
   assert.equal(aligned[2].audioTrimmed, false, '#19 is not trimmed');
 });
 
+test('autoAlign reports adjacent overruns and warning clips while preserving an overrun manual anchor', () => {
+  const segments = [
+    { id: 102, startSec: 220, endSec: 221, audioDurationSec: 1.6, audioFile: '102.mp3' },
+    { id: 103, startSec: 221, endSec: 222, audioDurationSec: 1.3, ttsStatus: 'warning' },
+    {
+      id: 104,
+      startSec: 222.5,
+      endSec: 224,
+      audioStartSec: 222.5,
+      audioEndSec: 224,
+      audioDurationSec: 1.5,
+      trackRow: 0,
+      userShifted: true,
+      audioOverrun: true,
+      overrunRatio: 0.25,
+    },
+    { id: 105, startSec: 223, endSec: 224, audioDurationSec: 0.8, audioFile: '105.mp3' },
+  ];
+
+  const result = autoAlign({ videoClips: [], segments }, { totalDuration: 300 });
+  assert.equal(result.applied, true);
+
+  const byId = new Map(result.state.segments.map((segment) => [segment.id, segment]));
+  assert.equal(byId.get(102).audioEndSec, byId.get(103).audioStartSec);
+  assert.equal(byId.get(103).audioEndSec, 222.3);
+  assert.equal(byId.get(103).ttsStatus, 'warning');
+  assert.equal(byId.get(105).trackRow, 1, 'automatic clip should move off the occupied manual-anchor lane');
+
+  assert.equal(byId.get(104).audioStartSec, 222.5);
+  assert.equal(byId.get(104).audioEndSec, 224);
+  assert.equal(byId.get(104).trackRow, 0);
+  assert.equal(byId.get(104).userShifted, true);
+  assert.deepEqual(result.report.untouchedClipNumbers, [104]);
+  assert.ok(result.report.overrunClips.some((clip) => clip.clipNumber === 104), 'manual overrun remains visible in the report');
+
+  const hookSource = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/useClipOperations.js'), 'utf8');
+  assert.match(hookSource, /No automatic clips moved/);
+  assert.match(hookSource, /Overrun flagged: \$\{overrunList\} \(use Auto-Fit Speed or extend the slot\)/);
+});
+
 // User Requirements (a), (b), (c)
 test('Requirement (a): chain of segments with >40% overruns all land on trackRow 0 in order with clamped audioEndSec and audioOverrun: true', () => {
   // Chain of 4 segments where each segment's audio overruns into the next by > 40%:

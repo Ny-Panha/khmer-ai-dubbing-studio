@@ -61,8 +61,10 @@ function buildAutoAlignToastMessage(report = {}, segmentsChanged = false) {
     parts.push(`Aligned ${alignedCount} clip${alignedCount === 1 ? '' : 's'}`);
   } else if (segmentsChanged) {
     parts.push('Aligned timeline');
+  } else if (overrunNumbers.length > 0) {
+    parts.push('No automatic clips moved');
   } else {
-    parts.push('Already aligned (0 moved)');
+    parts.push('No automatic clips needed moving');
   }
 
   if (untouchedCount > 0) {
@@ -72,7 +74,7 @@ function buildAutoAlignToastMessage(report = {}, segmentsChanged = false) {
 
   if (overrunNumbers.length > 0) {
     const overrunList = formatClipNumberSummary(overrunNumbers);
-    parts.push(`Overrun: ${overrunList} (audio longer than slot)`);
+    parts.push(`Overrun flagged: ${overrunList} (use Auto-Fit Speed or extend the slot)`);
   }
 
   const prefix = overrunNumbers.length > 0 ? '⚠️' : '✅';

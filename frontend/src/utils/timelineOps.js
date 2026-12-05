@@ -1270,10 +1270,10 @@ export function autoAlign(state, { totalDuration, options = {} }) {
     return noop(state, `Auto-Align count mismatch (in: ${inputCount}, out: ${aligned.length}). Aborted.`);
   }
 
-  // Also include any pre-flagged audioOverrun non-shifted clips in overrun report so re-running Auto-Align still names them
+  // Keep pre-flagged overruns visible even when the clip is a fixed manual anchor.
   for (let i = 0; i < aligned.length; i++) {
     const s = aligned[i];
-    if (!s.userShifted && s.audioOverrun) {
+    if (s.audioOverrun) {
       const cNum = resolveSegClipNumber(s, i);
       if (!overrunMap.has(cNum)) {
         overrunMap.set(cNum, { clipNumber: cNum, overrunRatio: s.overrunRatio ?? null });
