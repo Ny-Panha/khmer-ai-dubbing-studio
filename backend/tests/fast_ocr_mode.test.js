@@ -523,3 +523,74 @@ test('Stage 6 Fast OCR cascade rescue fallback also applies final gender & deriv
   assert.equal(stage6Res.scriptSegments[0].khmerVoiceId, 'km-KH-SreymomNeural');
   assert.equal(stage6Res.scriptSegments[0].voice, 'km-KH-SreymomNeural');
 });
+
+test('Fast OCR continues beyond 65% without an unbound fs reference', async () => {
+  const Module = require('node:module');
+  const vm = require('node:vm');
+  const pipelinePath = path.resolve(__dirname, '../services/pipeline/dubbingPipeline.js');
+  const pipelineRequire = Module.createRequire(pipelinePath);
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fast-ocr-stage5-'));
+  const videoPath = path.join(tempDir, 'episode.mp4');
+  fs.writeFileSync(videoPath, Buffer.from('video'));
+  const progress = [];
+  let finalizerArgs = null;
+  const mockModules = new Map([
+    [pipelineRequire.resolve('./stages/stage1_ingestEpisode'), {
+      ingestEpisode: async () => ({
+        videoPath,
+        seriesId: 'series_test',
+        episodeId: 'ep_1',
+        episodeDir: tempDir,
+      }),
+    }],
+    [pipelineRequire.resolve('./stages/stage2_analyzeSourceMedia'), { analyzeSourceMedia: async () => ({ durationSec: 30 }) }],
+    [pipelineRequire.resolve('./stages/stage3_extractChineseSubtitles'), {
+      extractChineseSubtitles: async () => ({
+        visualSegments: [{ startSec: 1, endSec: 2, chineseText: '你好' }],
+        rawObservations: [],
+        ocrMeta: {},
+      }),
+      deduplicateFastOcrCues: (cues) => cues,
+    }],
+    [pipelineRequire.resolve('./stages/stage4_analyzeDialogueAudio'), { analyzeDialogueAudio: async () => ({ audioSegments: [] }) }],
+    [pipelineRequire.resolve('./stages/stage5_reconcileTimelineEvidence'), {
+      reconcileTimelineEvidence: async () => ({ reconciledSegments: [], reconciliationMeta: {} }),
+      corroborateOcrCuesWithAsr: (cues) => ({ cues }),
+    }],
+    [pipelineRequire.resolve('./chunkOrchestrator'), {
+      runChunkedDubbingPipeline: async () => {
+        throw new Error('Unexpected chunk dispatch');
+      },
+    }],
+    [pipelineRequire.resolve('./pipelineTailRunner'), {
+      saveVerifiedChineseSrtCheckpoint: () => 'verified.srt',
+      enrichAndIdentifySpeakers: async ({ cues }) => ({ cues, speakerIdentificationCalls: 0 }),
+      finalizeOcrOnlySrtPipeline: async () => ({ success: true }),
+      finalizeStages6To10AndPersist: async (args) => {
+        finalizerArgs = args;
+        return { success: true, reachedFinalizer: true };
+      },
+    }],
+  ]);
+  const isolatedModule = { exports: {} };
+  const isolatedRequire = (request) => {
+    const resolvedPath = pipelineRequire.resolve(request);
+    return mockModules.get(resolvedPath) || pipelineRequire(request);
+  };
+  try {
+    const factory = vm.runInThisContext(Module.wrap(fs.readFileSync(pipelinePath, 'utf8')), { filename: pipelinePath });
+    factory(isolatedModule.exports, isolatedRequire, isolatedModule, pipelinePath, path.dirname(pipelinePath));
+    const { runDubbingPipeline } = isolatedModule.exports;
+    const result = await runDubbingPipeline({
+      videoPath,
+      mode: GENERATION_MODES.FAST_OCR,
+      onProgress: (stage, percent) => progress.push({ stage, percent }),
+    });
+
+    assert.equal(result.reachedFinalizer, true);
+    assert.ok(progress.some(({ stage, percent }) => stage === 'reconcileTimelineEvidence' && percent === 65));
+    assert.equal(finalizerArgs.reconciledSegments[0].chineseText, '你好');
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

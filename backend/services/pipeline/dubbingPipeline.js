@@ -1,3 +1,4 @@
+const fs = require('fs');
 const { createSmartGenAIClient, extractAllGeminiKeys } = require('../geminiKeyManager');
 const { DUBBING_CASCADE_MODELS, isUsableDubbingModel } = require('../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../geminiQuotaTracker');
