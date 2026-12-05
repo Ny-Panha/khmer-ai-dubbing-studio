@@ -8,7 +8,10 @@ import {
   getSegmentRelativePlaybackRate,
   getSegmentPlaybackEnginePlan,
   isSegmentPlaybackWindowActive,
+  getEpisodeAudioPlaybackPlan,
   normalizeKhmerVolume,
+  playAudioElement,
+  resolveSegmentAudioUrl,
   shouldUseHtmlAudioFallback,
 } from '../../utils/audioSyncUtils';
 import { createAudioRecoveryManager } from '../../utils/audioAutoRecovery';
@@ -264,10 +267,15 @@ export function usePlayerAudioSync({
   const effectiveVisualBaked = typeof isVisualBaked === 'boolean'
     ? isVisualBaked
     : Boolean(renderedVideo && !renderedVideo.isProxyPreview);
-  const hasSegmentAudios = Boolean(
-    !effectiveAudioBaked &&
-    scriptData?.segments?.some(s => s.audioUrl || s.audioFile || s.audioPath)
-  );
+  const episodeAudioPlan = useMemo(() => getEpisodeAudioPlaybackPlan({
+    audioBaked: effectiveAudioBaked,
+    segments: scriptData?.segments,
+    audioGenerated,
+    fullAudioUrl,
+    seriesId,
+    episodeId,
+  }), [effectiveAudioBaked, scriptData?.segments, audioGenerated, fullAudioUrl, seriesId, episodeId]);
+  const hasSegmentAudios = episodeAudioPlan.mode === 'segments';
 
   // Refs to hold latest values for RAF / preload loops without re-triggering effects
   const segAudioConfigRef = useRef({
@@ -490,7 +498,7 @@ export function usePlayerAudioSync({
     const upcoming = enginePlan.htmlAudioSegments
       .map((seg) => {
         const s = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec)) ? seg.audioStartSec : (seg.startSec || 0);
-        const rawUrl = seg.audioUrl || (seg.audioPath ? `/uploads/${seg.audioPath.replace(/\\/g, '/').replace(/^.*uploads\//, '')}` : null);
+        const rawUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
         return { seg, s, rawUrl };
       })
       .filter(({ s, rawUrl }) => rawUrl && s >= (now - 2) && s <= (now + lookAheadSec))
@@ -512,7 +520,7 @@ export function usePlayerAudioSync({
     });
 
     evictDistantSegmentAudios(now);
-  }, [getSegmentAudio, probeUrlLeadingSilence, evictDistantSegmentAudios, videoRef]);
+  }, [getSegmentAudio, probeUrlLeadingSilence, evictDistantSegmentAudios, videoRef, seriesId, episodeId]);
 
   // Preload on-demand: proactively warm upcoming clips & probe Edge TTS leading silence around playhead
   useEffect(() => {
@@ -760,7 +768,7 @@ export function usePlayerAudioSync({
           ? sItem.startSec
           : parseTimeToSeconds(sItem.audioStart ?? sItem.start, 0));
       if (sStart > (now + 4.0)) continue;
-      const sUrl = sItem.audioUrl || (sItem.audioPath ? `/uploads/${sItem.audioPath.replace(/\\/g, '/').replace(/^.*uploads\//, '')}` : null);
+      const sUrl = resolveSegmentAudioUrl(sItem, seriesId, episodeId);
       const pooled = sUrl ? segmentAudioPoolRef.current[sUrl] : null;
       const loadedDur = (pooled && Number.isFinite(pooled.duration) && pooled.duration > 0.2) ? pooled.duration : null;
       const fallbackDur = (typeof sItem.finalAudioDuration === 'number' && sItem.finalAudioDuration > 0)
@@ -797,7 +805,7 @@ export function usePlayerAudioSync({
         return;
       }
 
-      const rawUrl = seg.audioUrl || (seg.audioPath ? `/uploads/${seg.audioPath.replace(/\\/g, '/').replace(/^.*uploads\//, '')}` : null);
+      const rawUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
       if (!rawUrl) return;
 
       // If segment URL changed (regenerated clip while timeline open) or position moved, tear down stale audio handle
@@ -915,7 +923,11 @@ export function usePlayerAudioSync({
                   ? Math.max(0, audio.duration - 0.02)
                   : expected;
                 try { audio.currentTime = Math.max(0, Math.min(expected, maxPos)); } catch (_) {}
-                audio.play().catch((err) => {
+                playAudioElement(audio, {
+                  muted: false,
+                  volume: effectiveVol,
+                  playbackRate: targetPlaybackRate,
+                })?.catch((err) => {
                   if (err.name !== 'AbortError') console.warn('Segment audio canplay retry notice:', err);
                 });
               }
@@ -931,7 +943,11 @@ export function usePlayerAudioSync({
             }
 
             if (audio.paused) {
-              audio.play().catch((err) => {
+              playAudioElement(audio, {
+                muted: false,
+                volume: effectiveVol,
+                playbackRate: targetPlaybackRate,
+              })?.catch((err) => {
                 if (err.name !== 'AbortError') console.warn('Segment audio play notice:', err);
               });
             }
@@ -965,7 +981,11 @@ export function usePlayerAudioSync({
 
           if (!activeItem.hasEnded) {
             if (audio.paused) {
-              audio.play().catch(() => {});
+              playAudioElement(audio, {
+                muted: false,
+                volume: effectiveVol,
+                playbackRate: targetPlaybackRate,
+              })?.catch(() => {});
             }
 
             // Tight 3-Tier Sync (<= 65ms lock, 65-220ms hysteresis rate nudge, > 220ms debounced seek)
@@ -1010,7 +1030,7 @@ export function usePlayerAudioSync({
         }
       }
     });
-  }, [videoRef, stopAllSegmentAudios, stopHtmlSegmentAudios, getSegmentAudio, probeUrlLeadingSilence]);
+  }, [videoRef, stopAllSegmentAudios, stopHtmlSegmentAudios, getSegmentAudio, probeUrlLeadingSilence, seriesId, episodeId]);
 
   // PERF: During playback, sync segment audio & Clean Demucs BGM via ~60Hz RAF loop (bypasses React re-render)
   useEffect(() => {
@@ -1073,6 +1093,8 @@ export function usePlayerAudioSync({
                 timelineNow: tlNow,
                 playbackRate: v?.playbackRate || 1.0,
                 segments,
+                seriesId,
+                episodeId,
                 htmlAudioOnlyKeys: segments
                   .map((seg, idx) => htmlAudioOnlySet.has(seg)
                     ? String(seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx))
@@ -1157,7 +1179,13 @@ export function usePlayerAudioSync({
     if (a.duration && Number.isFinite(a.duration) && nowTime >= a.duration) return;
 
     isPlayPendingRef.current = true;
-    const p = a.play();
+    const khmerVolume = normalizeKhmerVolume(segAudioConfigRef.current.voiceSettings?.khmerVolume);
+    const isKhmerMuted = khmerVolume <= 0.01;
+    applyNarrationGain(khmerVolume, isKhmerMuted);
+    const p = playAudioElement(a, {
+      muted: isKhmerMuted,
+      playbackRate: a.playbackRate || 1.0,
+    });
     if (p && typeof p.then === 'function') {
       p.then(() => {
         isPlayPendingRef.current = false;

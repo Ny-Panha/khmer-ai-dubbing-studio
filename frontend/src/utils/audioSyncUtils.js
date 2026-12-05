@@ -9,6 +9,57 @@ export function normalizeKhmerVolume(value, fallback = 1) {
   return Number.isFinite(volume) ? Math.min(3, Math.max(0, volume)) : fallback;
 }
 
+export function resolveSegmentAudioUrl(segment, seriesId = null, episodeId = null) {
+  const ref = [segment?.audioUrl, segment?.rawAudioPath, segment?.audioPath, segment?.rawAudioFile, segment?.audioFile]
+    .find((value) => typeof value === 'string' && value.trim());
+  if (!ref) return null;
+
+  const value = ref.trim();
+  if (/^https?:\/\//i.test(value)) return value;
+
+  const normalized = value.replace(/\\/g, '/');
+  const uploadsMarker = normalized.toLowerCase().lastIndexOf('/uploads/');
+  if (uploadsMarker >= 0) return normalized.slice(uploadsMarker);
+  if (normalized.toLowerCase().startsWith('/uploads/')) return normalized;
+  if (/^[a-z]:\//i.test(normalized)) return null;
+  if (normalized.startsWith('/')) return null;
+  if (normalized.startsWith('uploads/')) return `/${normalized}`;
+
+  if (seriesId && episodeId && !normalized.includes('/')) {
+    return `/uploads/projects/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/audio/${normalized}`;
+  }
+  if (seriesId && episodeId && normalized.startsWith('audio/')) {
+    return `/uploads/projects/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/${normalized}`;
+  }
+  return `/uploads/${normalized}`;
+}
+
+export function getEpisodeAudioPlaybackPlan({
+  audioBaked = false,
+  segments = [],
+  audioGenerated = false,
+  fullAudioUrl = null,
+  seriesId = null,
+  episodeId = null,
+} = {}) {
+  if (audioBaked) return { mode: 'baked', segmentAudioUrls: [] };
+  const segmentAudioUrls = (Array.isArray(segments) ? segments : [])
+    .filter((segment) => !segment?.muted && !segment?.isMuted)
+    .map((segment) => ({ segment, url: resolveSegmentAudioUrl(segment, seriesId, episodeId) }))
+    .filter(({ url }) => url);
+  if (segmentAudioUrls.length > 0) return { mode: 'segments', segmentAudioUrls };
+  if (audioGenerated && fullAudioUrl) return { mode: 'master', audioUrl: fullAudioUrl, segmentAudioUrls: [] };
+  return { mode: 'silent', segmentAudioUrls: [] };
+}
+
+export function playAudioElement(audio, { muted = false, volume, playbackRate } = {}) {
+  if (!audio || typeof audio.play !== 'function') return null;
+  audio.muted = Boolean(muted);
+  if (Number.isFinite(volume)) audio.volume = Math.min(1, Math.max(0, volume));
+  if (Number.isFinite(playbackRate) && playbackRate > 0) audio.playbackRate = playbackRate;
+  return audio.play();
+}
+
 export function getSegmentRelativePlaybackRate(speed, fileSpeed = 1) {
   const requestedSpeed = Number(speed);
   const sourceSpeed = Number(fileSpeed);

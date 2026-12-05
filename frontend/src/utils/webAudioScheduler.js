@@ -2,6 +2,7 @@ import {
   findLeadingSilenceFromChannels,
   computeSegmentAudioSyncTarget,
   normalizeKhmerVolume,
+  resolveSegmentAudioUrl,
 } from './audioSyncUtils.js';
 
 export const CROSSFADE_MIN_OVERLAP_SEC = 0.015;
@@ -494,14 +495,14 @@ export class WebAudioScheduler {
   /**
    * Pre-warm / pre-decode upcoming segment buffers into LRU cache.
    */
-  preloadUpcoming(segments = [], now = 0, lookaheadSec = 15) {
+  preloadUpcoming(segments = [], now = 0, lookaheadSec = 15, { seriesId = null, episodeId = null } = {}) {
     const ctx = this.ensureContext();
     if (!ctx) return;
 
     const upcoming = segments
       .map((seg) => {
         const s = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec)) ? seg.audioStartSec : (seg.startSec || 0);
-        const rawUrl = seg.audioUrl || (seg.audioPath ? `/uploads/${seg.audioPath.replace(/\\/g, '/').replace(/^.*uploads\//, '')}` : null);
+        const rawUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
         return { seg, s, rawUrl };
       })
       .filter(({ seg, s, rawUrl }) => !seg.muted && !seg.isMuted && rawUrl && s >= (now - 1) && s <= (now + lookaheadSec))
@@ -549,6 +550,8 @@ export class WebAudioScheduler {
     timelineNow = 0,
     playbackRate = 1.0,
     segments = [],
+    seriesId = null,
+    episodeId = null,
     htmlAudioOnlyKeys = [],
     khmerVolume = 1.0,
     isKhmerMuted = false,
@@ -566,7 +569,7 @@ export class WebAudioScheduler {
         this.suspendedSinceMs = performance.now();
       }
       ctx.resume?.()?.catch?.(() => {});
-      this.preloadUpcoming(segments, timelineNow, lookaheadSec);
+      this.preloadUpcoming(segments, timelineNow, lookaheadSec, { seriesId, episodeId });
       return;
     }
     this.suspendedSinceMs = null;
@@ -597,7 +600,7 @@ export class WebAudioScheduler {
         const sStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
           ? seg.audioStartSec
           : (typeof seg.startSec === 'number' && !isNaN(seg.startSec) ? seg.startSec : 0);
-        const sUrl = seg.audioUrl || (seg.audioPath ? `/uploads/${seg.audioPath.replace(/\\/g, '/').replace(/^.*uploads\//, '')}` : null);
+        const sUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
         const rawDur = (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
           ? seg.finalAudioDuration
           : ((typeof seg.audioDurationSec === 'number' && !isNaN(seg.audioDurationSec))
