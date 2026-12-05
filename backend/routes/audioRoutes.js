@@ -48,6 +48,7 @@ const audioSeparationService = require("../services/audioSeparationService");
 const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata } = require("../services/episodeService");
 const { getGeminiClient } = require("../services/geminiService");
 const { emitStepProgress } = require("../utils/stepProgressEvents");
+const { getConfiguredTtsConcurrency } = require("../services/ttsQueue");
 const {
   findOverflowShortenCandidates,
   autoShortenOverflowingSegments,
@@ -1395,7 +1396,7 @@ router.post("/generate-audio", async (req, res) => {
       try {
         activeBatchStages.set(batchKey, { stage: "synthesizing", total: segments.length });
         updatedSegments = await generateBatchSegmentsAudio(segments, audioDir, {
-          concurrency: req.body.concurrency ?? process.env.EDGE_TTS_CONCURRENCY ?? 5,
+          concurrency: req.body.concurrency ?? getConfiguredTtsConcurrency(),
           autoStretch,
           maxSpeed,
           speed: hasBodySpeed ? rawBodySpeed : undefined,

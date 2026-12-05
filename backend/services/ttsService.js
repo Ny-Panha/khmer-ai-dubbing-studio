@@ -4,7 +4,7 @@ const https = require("https");
 const { spawn, spawnSync } = require("child_process");
 const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
 const crypto = require("crypto");
-const { createTtsQueue } = require("./ttsQueue");
+const { createTtsQueue, getConfiguredTtsConcurrency } = require("./ttsQueue");
 const { runPythonEdgeTts } = require("./pythonEdgeTts");
 const { createTtsTempWorkspace } = require("../utils/uploadWorkspace");
 const {
@@ -108,16 +108,15 @@ async function validateTtsAudioFile(filePath) {
 
 /**
  * Compute unique content signature for segment speech synthesis (Smart TTS Cache v2)
- * Based on normalized spoken Khmer text, voice ID, speed/rate, and pitch.
- * Changes to any of these parameters invalidate the signature, ensuring fresh synthesis.
+ * Based on normalized spoken Khmer text, voice ID, and pitch.
+ * Speed/rate is intentionally excluded so changing playback speed never triggers TTS re-generation.
  */
-function computeSegmentAudioSignature(text, voiceId, speed = 'normal', pitch = 0) {
+function computeSegmentAudioSignature(text, voiceId, _speed = 'normal', pitch = 0) {
   const clean = cleanTextForTts(text || '');
-  const speedStr = String(speed ?? 'normal');
   const pitchStr = String(pitch ?? 0);
   const voiceStr = String(voiceId || 'km-KH-PisethNeural');
   return crypto.createHash('sha256')
-    .update(`${clean}__${voiceStr}__${speedStr}__${pitchStr}`)
+    .update(`${clean}__${voiceStr}__base1x__${pitchStr}`)
     .digest('hex')
     .substring(0, 16);
 }
@@ -600,7 +599,7 @@ let edgeTtsRateLimitCooldownUntil = 0;
 let msEdgeRateLimitCooldownUntil = 0;
 let edgeRateLimitStreak = 0;
 const edgeQueue = createTtsQueue({
-  concurrency: process.env.EDGE_TTS_CONCURRENCY || 3,
+  concurrency: getConfiguredTtsConcurrency(),
   interactiveWaitMs: 30000,
   isNetworkError: err => err?.code !== 'TTS_BUSY' && err?.code !== 'TTS_CANCELLED' && isTransientTtsError(err),
   getCooldownError: () => edgeTtsRateLimitCooldownUntil > Date.now() ? createEdgeCooldownError() : null,
@@ -2387,8 +2386,8 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     : 1;
   const baseConcurrency = Math.min(maxBatchSlots,
     Number.isFinite(userRequestedConcurrency) && userRequestedConcurrency > 0
-      ? Math.max(1, Math.min(6, Math.floor(userRequestedConcurrency)))
-      : (pendingIndices.length >= 8 ? 5 : 4));
+      ? Math.max(1, Math.min(12, Math.floor(userRequestedConcurrency)))
+      : maxBatchSlots);
   // The shared queue owns all upstream concurrency/backoff. Workers may still
   // perform cache lookup and local audio processing in parallel.
 

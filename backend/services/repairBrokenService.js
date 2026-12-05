@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { getConfiguredTtsConcurrency } = require('./ttsQueue');
 const { uploadsDir: DEFAULT_UPLOADS_DIR } = require('../utils/pathUtils');
 const {
   getSegmentKhmerText,
@@ -999,7 +1000,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     let voicedSubset;
     try {
       voicedSubset = await batchTtsFn(voiceSubset, epDirInfo.audioDir, {
-        concurrency: Number(process.env.EDGE_TTS_CONCURRENCY) || 5,
+        concurrency: getConfiguredTtsConcurrency(),
         seriesId,
         episodeId,
         speakerMap,

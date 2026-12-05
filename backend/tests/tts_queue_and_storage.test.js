@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createTtsQueue } = require('../services/ttsQueue');
+const { createTtsQueue, getConfiguredTtsConcurrency } = require('../services/ttsQueue');
 const { createUploadWorkspace } = require('../utils/uploadWorkspace');
 
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
@@ -223,8 +223,47 @@ test('timed-out transport retains its provider slot until actual settlement', as
   assert.equal(q.stats().active,0);
 });
 
-test('configured provider cap accepts 1 through 6 and safely clamps invalid inputs',()=>{
-  for(const [input,expected] of [[1,1],[2,2],[3,3],[4,4],[5,5],[6,6],[99,6],[0,5],['bad',5],[3.8,3]]){
+test('configured provider cap accepts 1 through 12 and safely clamps invalid inputs',()=>{
+  for(const [input,expected] of [[1,1],[2,2],[3,3],[4,4],[5,5],[6,6],[8,8],[10,10],[12,12],[99,12],[0,10],['bad',10],[3.8,3]]){
     assert.equal(createTtsQueue({...clock(),concurrency:input}).stats().limit,expected);
   }
+});
+
+test('TTS_CONCURRENCY defaults to 10, supports the legacy env name, and takes precedence',()=>{
+  const previousTts = process.env.TTS_CONCURRENCY;
+  const previousEdgeTts = process.env.EDGE_TTS_CONCURRENCY;
+  try {
+    delete process.env.TTS_CONCURRENCY;
+    delete process.env.EDGE_TTS_CONCURRENCY;
+    assert.equal(getConfiguredTtsConcurrency(),10);
+    process.env.EDGE_TTS_CONCURRENCY='8';
+    assert.equal(getConfiguredTtsConcurrency(),8);
+    process.env.TTS_CONCURRENCY='11';
+    assert.equal(getConfiguredTtsConcurrency(),11);
+    process.env.TTS_CONCURRENCY='99';
+    assert.equal(getConfiguredTtsConcurrency(),12);
+  } finally {
+    if (previousTts === undefined) delete process.env.TTS_CONCURRENCY;
+    else process.env.TTS_CONCURRENCY=previousTts;
+    if (previousEdgeTts === undefined) delete process.env.EDGE_TTS_CONCURRENCY;
+    else process.env.EDGE_TTS_CONCURRENCY=previousEdgeTts;
+  }
+});
+
+test('default TTS queue starts ten provider calls concurrently',async()=>{
+  const q=createTtsQueue({...clock()});
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  let started=0;
+  const jobs=Array.from({length:12},()=>q.run(async()=>{
+    started++;
+    await gate;
+    return 'ok';
+  }));
+  await flush();
+  assert.equal(started,10);
+  assert.equal(q.stats().active,10);
+  assert.equal(q.stats().pending,2);
+  release();
+  assert.deepEqual(await Promise.all(jobs),Array(12).fill('ok'));
 });

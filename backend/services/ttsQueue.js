@@ -1,16 +1,29 @@
 'use strict';
 
+const DEFAULT_TTS_CONCURRENCY = 10;
+const MAX_TTS_CONCURRENCY = 12;
+
+function getConfiguredTtsConcurrency() {
+  const configured = process.env.TTS_CONCURRENCY ?? process.env.EDGE_TTS_CONCURRENCY;
+  const parsed = Number(configured);
+  return Number.isFinite(parsed) && parsed > 0
+    ? Math.max(1, Math.min(MAX_TTS_CONCURRENCY, Math.floor(parsed)))
+    : DEFAULT_TTS_CONCURRENCY;
+}
+
 // One process-wide upstream scheduler. Cache lookup happens before enqueueing.
 // Interactive jobs have priority over waiting batch jobs, not over an active socket.
 function createTtsQueue({
   now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
   getCooldownError = () => null, onTiming = () => {},
   maxPending = 32, interactiveWaitMs = 8000, batchWaitMs = 120000,
-  concurrency = 5, recoverySuccesses = 5, isNetworkError = () => false,
+  concurrency = DEFAULT_TTS_CONCURRENCY, recoverySuccesses = 5, isNetworkError = () => false,
 } = {}) {
   const pending = [];
   const requested = Number(concurrency);
-  const maxConcurrency = Number.isFinite(requested) && requested > 0 ? Math.max(1, Math.min(6, Math.floor(requested))) : 5;
+  const maxConcurrency = Number.isFinite(requested) && requested > 0
+    ? Math.max(1, Math.min(MAX_TTS_CONCURRENCY, Math.floor(requested)))
+    : DEFAULT_TTS_CONCURRENCY;
   let limit = maxConcurrency;
   let active = 0;
   let successes = 0;
@@ -125,4 +138,4 @@ function createTtsQueue({
   return { run, stats: () => ({ active, pending: pending.length, limit, maxConcurrency }) };
 }
 
-module.exports = { createTtsQueue };
+module.exports = { createTtsQueue, getConfiguredTtsConcurrency };
