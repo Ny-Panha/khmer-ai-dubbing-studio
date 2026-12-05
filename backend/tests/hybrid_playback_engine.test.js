@@ -131,6 +131,9 @@ test('segment HTML playback retries on canplay and restores an unmuted element',
   assert.match(source, /shouldUseHtmlAudioFallback\(enginePlan, audioContext\?\.state\)/);
   assert.match(source, /seriesId,\s+episodeId,\s+htmlAudioOnlyKeys:/);
   assert.match(source, /playAudioElement\(a,\s*\{\s*muted: isKhmerMuted/);
+  assert.match(source, /if \(!rawUrl\) \{\s+const missingAudioItem = activeSegmentAudiosRef\.current\[segKey\]/);
+  assert.match(source, /if \(audio\.error \|\| audio\.ended \|\| stalledTooLong/);
+  assert.match(source, /audio\.addEventListener\('stalled', onAudioStalled\)/);
 });
 
 test('steady Web Audio playback across 138 clips and a gap avoids redundant gain writes and node teardown', async () => {
@@ -202,5 +205,68 @@ test('steady Web Audio playback across 138 clips and a gap avoids redundant gain
   assert.equal(sourceStops, 1, 'only the first clip should stop once at its end');
   assert.equal(scheduler.scheduledNodes.get('clip-1')?.sourceNode, secondClipSource);
   assert.equal(scheduler.scheduledNodes.size, 1, 'the second clip should remain scheduled through the gap and playback');
+  scheduler.destroy();
+});
+
+test('Web Audio playback advances past a warning segment without audio and across overlapping clips', async () => {
+  const { WebAudioScheduler } = await import('../../frontend/src/utils/webAudioScheduler.js');
+  let sourceStarts = 0;
+  let sourceStops = 0;
+  const mockContext = {
+    currentTime: 0,
+    state: 'running',
+    destination: {},
+    createGain() {
+      return {
+        gain: {
+          cancelScheduledValues() {},
+          setValueAtTime() {},
+          setValueCurveAtTime() {},
+        },
+        connect() {},
+        disconnect() {},
+      };
+    },
+    createBufferSource() {
+      return {
+        playbackRate: { value: 1, setValueAtTime(value) { this.value = value; } },
+        connect() {},
+        disconnect() {},
+        start() { sourceStarts += 1; },
+        stop() { sourceStops += 1; },
+      };
+    },
+  };
+  const scheduler = new WebAudioScheduler();
+  scheduler.ctx = mockContext;
+  scheduler.masterGain = mockContext.createGain();
+  scheduler.isSupported = () => true;
+  const segments = [
+    { id: 'warning-clip', ttsStatus: 'warning', audioStartSec: 0.9, finalAudioDuration: 1 },
+    { id: 'clip-a', audioStartSec: 1, finalAudioDuration: 1.2, audioUrl: '/uploads/audio/a.mp3' },
+    { id: 'clip-b', audioStartSec: 2.1, finalAudioDuration: 1, audioUrl: '/uploads/audio/b.mp3' },
+  ];
+  scheduler.lruCache.set(segments[1].audioUrl, { duration: 1.2 }, 0);
+  scheduler.lruCache.set(segments[2].audioUrl, { duration: 1 }, 0);
+
+  scheduler.syncAtTimelineTime({ timelineNow: 0.8, segments, lookaheadSec: 2.2 });
+  assert.equal(scheduler.scheduledNodes.has('warning-clip'), false);
+  assert.ok(scheduler.scheduledNodes.has('clip-a'));
+  assert.ok(scheduler.scheduledNodes.has('clip-b'));
+
+  let previousTimelineTime = 0.8;
+  let clipBSource = scheduler.scheduledNodes.get('clip-b').sourceNode;
+  for (let tick = 1; tick <= 70; tick += 1) {
+    const elapsed = tick * 0.032;
+    mockContext.currentTime = elapsed;
+    const timelineNow = 0.8 + elapsed;
+    assert.ok(timelineNow > previousTimelineTime, 'timeline time must continue advancing');
+    previousTimelineTime = timelineNow;
+    scheduler.syncAtTimelineTime({ timelineNow, segments, lookaheadSec: 2.2 });
+  }
+
+  assert.equal(sourceStarts, 2, 'only playable clips should create sources');
+  assert.equal(sourceStops, 1, 'the first overlapping clip should stop once at its end');
+  assert.equal(scheduler.scheduledNodes.get('clip-b')?.sourceNode, clipBSource);
   scheduler.destroy();
 });

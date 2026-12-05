@@ -319,8 +319,11 @@ export function usePlayerAudioSync({
     if (activeKeys.length === 0) return;
     activeKeys.forEach((key) => {
       const item = activeAudios[key];
-      if (item?.cleanupReadinessListeners) {
-        try { item.cleanupReadinessListeners(); } catch (_) {}
+      if (item?.cleanupReadinessListeners || item?.cleanupAudioHealthListeners) {
+        try {
+          item.cleanupReadinessListeners?.();
+          item.cleanupAudioHealthListeners?.();
+        } catch (_) {}
       }
       if (item?.audio && !item.audio.paused) {
         item.audio.pause();
@@ -748,8 +751,11 @@ export function usePlayerAudioSync({
     Object.keys(activeSegmentAudiosRef.current).forEach((k) => {
       if (!nearbySegs.some(({ seg, idx }) => String(seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx)) === k)) {
         const item = activeSegmentAudiosRef.current[k];
-        if (item?.cleanupReadinessListeners) {
-          try { item.cleanupReadinessListeners(); } catch (_) {}
+        if (item?.cleanupReadinessListeners || item?.cleanupAudioHealthListeners) {
+          try {
+            item.cleanupReadinessListeners?.();
+            item.cleanupAudioHealthListeners?.();
+          } catch (_) {}
         }
         if (item?.audio) {
           if (!item.audio.paused) item.audio.pause();
@@ -802,6 +808,7 @@ export function usePlayerAudioSync({
         if (activeSegmentAudiosRef.current[segKey]) {
           const item = activeSegmentAudiosRef.current[segKey];
           item.cleanupReadinessListeners?.();
+          item.cleanupAudioHealthListeners?.();
           item.audio.pause();
           delete activeSegmentAudiosRef.current[segKey];
         }
@@ -809,13 +816,23 @@ export function usePlayerAudioSync({
       }
 
       const rawUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
-      if (!rawUrl) return;
+      if (!rawUrl) {
+        const missingAudioItem = activeSegmentAudiosRef.current[segKey];
+        if (missingAudioItem) {
+          missingAudioItem.cleanupReadinessListeners?.();
+          missingAudioItem.cleanupAudioHealthListeners?.();
+          if (!missingAudioItem.audio.paused) missingAudioItem.audio.pause();
+          delete activeSegmentAudiosRef.current[segKey];
+        }
+        return;
+      }
 
       // If segment URL changed (regenerated clip while timeline open) or position moved, tear down stale audio handle
       let activeItem = activeSegmentAudiosRef.current[segKey];
       const isStartMoved = activeItem?.segStart !== undefined && Math.abs(activeItem.segStart - (seg.audioStartSec ?? seg.startSec ?? 0)) > 0.025;
       if (activeItem && ((activeItem.url && activeItem.url !== rawUrl) || isStartMoved)) {
         activeItem.cleanupReadinessListeners?.();
+        activeItem.cleanupAudioHealthListeners?.();
         if (!activeItem.audio.paused) activeItem.audio.pause();
         delete activeSegmentAudiosRef.current[segKey];
         activeItem = null;
@@ -870,6 +887,7 @@ export function usePlayerAudioSync({
             audio.playbackRate = targetPlaybackRate;
 
             let cleanupReadinessListeners = null;
+            let cleanupAudioHealthListeners = null;
             let onLoadedMetadata = null;
             const getLiveTimelineTime = () => {
               const liveV = videoRef?.current;
@@ -937,6 +955,37 @@ export function usePlayerAudioSync({
               curItem.cleanupReadinessListeners?.();
               curItem.cleanupReadinessListeners = null;
             };
+            const onAudioError = () => {
+              const curItem = activeSegmentAudiosRef.current[segKey];
+              if (!curItem || curItem.url !== rawUrl || curItem.audio !== audio) return;
+              curItem.hasEnded = true;
+              if (!audio.paused) audio.pause();
+            };
+            const onAudioStalled = () => {
+              const curItem = activeSegmentAudiosRef.current[segKey];
+              if (curItem && curItem.url === rawUrl && curItem.audio === audio) {
+                curItem.stalledAtPerf = performance.now();
+                curItem.stalledAtTime = audio.currentTime;
+              }
+            };
+            const onAudioPlaying = () => {
+              const curItem = activeSegmentAudiosRef.current[segKey];
+              if (curItem && curItem.url === rawUrl && curItem.audio === audio) {
+                if (curItem.hasEnded) {
+                  if (!audio.paused) audio.pause();
+                  return;
+                }
+                curItem.stalledAtPerf = null;
+              }
+            };
+            audio.addEventListener('error', onAudioError, { once: true });
+            audio.addEventListener('stalled', onAudioStalled);
+            audio.addEventListener('playing', onAudioPlaying);
+            cleanupAudioHealthListeners = () => {
+              audio.removeEventListener('error', onAudioError);
+              audio.removeEventListener('stalled', onAudioStalled);
+              audio.removeEventListener('playing', onAudioPlaying);
+            };
             if (audio.readyState < 3) {
               audio.addEventListener('canplay', onCanPlay, { once: true });
               cleanupReadinessListeners = () => {
@@ -962,9 +1011,12 @@ export function usePlayerAudioSync({
               segEnd: effectiveSegEnd,
               segAudioEndLimit,
               hasEnded: false,
+              stalledAtPerf: null,
               startedAtPerf: performance.now(),
               lastSeekPerf: performance.now(),
+              stalledAtTime: null,
               cleanupReadinessListeners,
+              cleanupAudioHealthListeners,
             };
           }
         } else {
@@ -977,7 +1029,15 @@ export function usePlayerAudioSync({
           }
 
           // Check if audio finished natural sentence duration or reached the split slice end limit
-          if (audio.ended || (audio.duration > 0 && audio.currentTime >= audio.duration - 0.04) || (activeItem.segAudioEndLimit && audio.currentTime >= activeItem.segAudioEndLimit - 0.02)) {
+          if (activeItem.stalledAtPerf !== null && audio.currentTime > activeItem.stalledAtTime + 0.02) {
+            activeItem.stalledAtPerf = performance.now();
+            activeItem.stalledAtTime = audio.currentTime;
+          }
+          const stalledTooLong = activeItem.stalledAtPerf !== null &&
+            (performance.now() - activeItem.stalledAtPerf) >= 1200;
+          if (audio.error || audio.ended || stalledTooLong ||
+            (audio.duration > 0 && audio.currentTime >= audio.duration - 0.04) ||
+            (activeItem.segAudioEndLimit && audio.currentTime >= activeItem.segAudioEndLimit - 0.02)) {
             activeItem.hasEnded = true;
             if (!audio.paused) audio.pause();
           }
@@ -1025,6 +1085,7 @@ export function usePlayerAudioSync({
         if (activeSegmentAudiosRef.current[segKey]) {
           const item = activeSegmentAudiosRef.current[segKey];
           item.cleanupReadinessListeners?.();
+          item.cleanupAudioHealthListeners?.();
           if (!item.audio.paused) {
             item.audio.pause();
           }
