@@ -314,8 +314,11 @@ export function usePlayerAudioSync({
   ]);
 
   const stopHtmlSegmentAudios = useCallback(() => {
-    Object.keys(activeSegmentAudiosRef.current).forEach((key) => {
-      const item = activeSegmentAudiosRef.current[key];
+    const activeAudios = activeSegmentAudiosRef.current;
+    const activeKeys = Object.keys(activeAudios);
+    if (activeKeys.length === 0) return;
+    activeKeys.forEach((key) => {
+      const item = activeAudios[key];
       if (item?.cleanupReadinessListeners) {
         try { item.cleanupReadinessListeners(); } catch (_) {}
       }
@@ -492,7 +495,7 @@ export function usePlayerAudioSync({
       scheduler?.isSupported()
     );
     if (enginePlan.useWebAudio) {
-      scheduler.preloadUpcoming(enginePlan.webAudioSegments, now, lookAheadSec);
+      scheduler.preloadUpcoming(enginePlan.webAudioSegments, now, lookAheadSec, { seriesId, episodeId });
     }
 
     const upcoming = enginePlan.htmlAudioSegments
@@ -1109,7 +1112,7 @@ export function usePlayerAudioSync({
                 syncSegmentAudiosAtTime(tlNow, { allowFallbackFromWebAudio: true });
               } else if (enginePlan.htmlAudioSegments.length > 0) {
                 syncSegmentAudiosAtTime(tlNow);
-              } else {
+              } else if (Object.keys(activeSegmentAudiosRef.current).length > 0) {
                 stopHtmlSegmentAudios();
               }
             }

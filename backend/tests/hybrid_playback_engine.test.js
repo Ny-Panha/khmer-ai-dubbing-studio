@@ -132,3 +132,75 @@ test('segment HTML playback retries on canplay and restores an unmuted element',
   assert.match(source, /seriesId,\s+episodeId,\s+htmlAudioOnlyKeys:/);
   assert.match(source, /playAudioElement\(a,\s*\{\s*muted: isKhmerMuted/);
 });
+
+test('steady Web Audio playback across 138 clips and a gap avoids redundant gain writes and node teardown', async () => {
+  const { WebAudioScheduler } = await import('../../frontend/src/utils/webAudioScheduler.js');
+  const hookSource = fs.readFileSync(hookPath, 'utf8');
+  let masterGainWrites = 0;
+  let sourceStops = 0;
+  const mockContext = {
+    currentTime: 0,
+    state: 'running',
+    destination: {},
+    createGain() {
+      return {
+        gain: {
+          cancelScheduledValues() {},
+          setValueAtTime() {
+            if (this === masterGain.gain) masterGainWrites += 1;
+          },
+        },
+        connect() {},
+        disconnect() {},
+      };
+    },
+    createBufferSource() {
+      return {
+        playbackRate: { value: 1, setValueAtTime(value) { this.value = value; } },
+        connect() {},
+        disconnect() {},
+        start() {},
+        stop() { sourceStops += 1; },
+      };
+    },
+  };
+  const scheduler = new WebAudioScheduler();
+  const masterGain = mockContext.createGain();
+  scheduler.ctx = mockContext;
+  scheduler.masterGain = masterGain;
+  scheduler.isSupported = () => true;
+
+  const segments = Array.from({ length: 138 }, (_, index) => ({
+    id: `clip-${index}`,
+    audioStartSec: index === 0 ? 1 : index === 1 ? 3 : 100 + ((index - 2) * 2),
+    finalAudioDuration: 1,
+    audioUrl: `/uploads/audio/clip-${index}.mp3`,
+  }));
+  scheduler.lruCache.set(segments[0].audioUrl, { duration: 1 }, 0);
+  scheduler.lruCache.set(segments[1].audioUrl, { duration: 1 }, 0);
+
+  assert.match(
+    hookSource,
+    /scheduler\.preloadUpcoming\(enginePlan\.webAudioSegments,\s*now,\s*lookAheadSec,\s*\{\s*seriesId,\s*episodeId\s*\}\)/
+  );
+
+  scheduler.syncAtTimelineTime({ timelineNow: 0.9, segments, lookaheadSec: 2.2 });
+  const secondClipSource = scheduler.scheduledNodes.get('clip-1')?.sourceNode;
+  assert.ok(secondClipSource, 'the clip after the gap should be scheduled ahead of the playhead');
+
+  for (let tick = 1; tick <= 90; tick += 1) {
+    const elapsed = tick * 0.032;
+    mockContext.currentTime = elapsed;
+    scheduler.syncAtTimelineTime({
+      timelineNow: 0.9 + elapsed,
+      segments,
+      lookaheadSec: 2.2,
+    });
+  }
+
+  assert.equal(masterGainWrites, 1, 'unchanged master volume should not enqueue gain automation each sync tick');
+  assert.equal(sourceStops, 1, 'only the first clip should stop once at its end');
+  assert.equal(scheduler.scheduledNodes.get('clip-1')?.sourceNode, secondClipSource);
+  assert.equal(scheduler.scheduledNodes.size, 1, 'the second clip should remain scheduled through the gap and playback');
+  scheduler.destroy();
+});

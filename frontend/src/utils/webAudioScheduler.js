@@ -432,6 +432,8 @@ export class WebAudioScheduler {
     this.lastPlaybackRate = 1.0;
     this.lastAudioDriftMs = 0;
     this.suspendedSinceMs = null;
+    this.lastMasterGainParam = null;
+    this.lastMasterGainValue = null;
   }
 
   isBlockedBySuspendedContext() {
@@ -471,8 +473,12 @@ export class WebAudioScheduler {
     if (!this.masterGain || !this.ctx) return;
     // Allow true 0%–200% Khmer voice gain boost (matching Audio Mix slider 0.2x–2.0x)
     const target = isMuted ? 0 : Math.min(2.0, normalizeKhmerVolume(volume));
+    const gainParam = this.masterGain.gain;
+    if (this.lastMasterGainParam === gainParam && this.lastMasterGainValue === target) return;
     try {
-      this.masterGain.gain.setValueAtTime(target, this.ctx.currentTime);
+      gainParam.setValueAtTime(target, this.ctx.currentTime);
+      this.lastMasterGainParam = gainParam;
+      this.lastMasterGainValue = target;
     } catch (_) {}
   }
 
