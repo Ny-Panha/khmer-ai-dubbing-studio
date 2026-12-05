@@ -49,6 +49,7 @@ const {
   createStage6AbortError,
   isPlaceholderTranslationText,
   cleanKhmerSpokenText,
+  cleanKhmerDialogueText,
   condenseKhmerDialogue,
   computeKhmerSimilarity,
   detectDuplicateTranslations,
@@ -689,6 +690,7 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 - ប្រសិនបើឃ្លាចិនដើមជាឃ្លាមិនទាន់ចប់ន័យ (Incomplete Clause, ឧ. បញ្ចប់ដោយសញ្ញាក្បៀស ，) ត្រូវបកប្រែត្រឹមឃ្លានោះ (Incomplete Clause) ដោយរក្សាភាពស៊ីសង្វាក់ជាមួយឃ្លាបន្ទាប់ ហាមខ្ចីន័យ ឬប្រយោគពីឃ្លាបន្ទាប់មកបញ្ចប់ប្រយោគដោយខ្លួនឯងជាដាច់ខាត!
 
 6. អ្វីដែលត្រូវជៀសវាង (STRICT AVOIDANCE RULES):
+- SPEAKER/TEXT SEPARATION (MANDATORY): "speaker" is metadata only. Never copy a role, speaker label, speaker number, or tag (e.g. "តួប្រុស 3:", "តួស្រី 2:", "Speaker 3:") into "khmerText". Put it only in "speaker"; start "khmerText" with spoken words. Preserve actual character names such as Jiàn Ge when they are part of the spoken source dialogue.
 - ហាមដាច់ខាតបកប្រែពាក្យតាមពាក្យ (Literal / robotic Google Translate)។
 - ហាមដាច់ខាតកុំឱ្យសល់តួអក្សរចិន (Chinese Characters / Hanzi 汉字), ប្រយោគអង់គ្លេសទូទៅ (general English sentences/words), ឬអក្សរខ្មែរសរសេរឡាតាំង (Romanized Khmer ដូចជា soursdey, Koman, bong, oun) នៅក្នុង "khmerText"! អនុញ្ញាតអក្សរឡាតាំងតែ **ពាក្យ Brand/Tech ជា English** (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram...) និង **ឈ្មោះតួអង្គជា Spaced Hanyu Pinyin** (Lin Feng, Su Mei, Zhang Jingjing) ប៉ុណ្ណោះ។ ចំណែកពាក្យកម្រិតថាមពល/ក្បាច់គុន (ឧ. 金丹 ➜ ជីនតាន, 化神 ➜ ហ្វាស៊ិន, 元神 ➜ យានស៊ិន, 灵根 ➜ ឫសវិញ្ញាណ) ត្រូវសរសេរជាខ្មែរ!
 - សម្រាប់ផ្ទាំងណែនាំ និងប្រវត្តិសាច់រឿង ("textCategory": "monster_introduction" / "character_introduction" / "location_introduction" / "story_lore"): ត្រូវបកប្រែឱ្យចេញជាសំឡេងនិទានរឿងខ្មែរធម្មជាតិ (Natural Khmer Narration) ដោយរក្សាកម្រិតថាមពល ឋានៈ ឈ្មោះទីកន្លែង ឬប្រវត្តិសាច់រឿងឱ្យត្រឹមត្រូវ ១០០% ប្រើ "speaker": "អ្នករៀបរាប់" និង "speakerId": "spk_narrator" (ហាមចាត់ទុកផ្ទាំងណែនាំជាតួអង្គនិយាយ ឬប្រឌិតឈ្មោះតួអង្គក្រៅពីភស្តុតាង)!
@@ -1133,7 +1135,7 @@ Return JSON ONLY matching this schema:
                 !isPlaceholderTranslationText(prevKhmer, srcCn, targetSeg) &&
                 isSuspiciouslyShortKhmerTranslation(srcCn, prevKhmer)
               );
-              const candKhmer = cleanKhmerSpokenText(t.khmerText || t.khmerTranslatedText || t.khmer || t.khmer_dialogue || '');
+              const candKhmer = cleanKhmerDialogueText(t.khmerText || t.khmerTranslatedText || t.khmer || t.khmer_dialogue || '');
               if (wasOnlyShort && (!candKhmer || isSuspiciouslyShortKhmerTranslation(srcCn, candKhmer))) {
                 continue;
               }
@@ -1281,7 +1283,7 @@ Return ONE JSON object ONLY (no array, no extra commentary):
                   !isPlaceholderTranslationText(prevKh, srcCn, targetSeg) &&
                   isSuspiciouslyShortKhmerTranslation(srcCn, prevKh)
                 );
-                const candKh = cleanKhmerSpokenText(candidate.khmerText || candidate.khmerTranslatedText || candidate.khmer || candidate.khmer_dialogue || '');
+                const candKh = cleanKhmerDialogueText(candidate.khmerText || candidate.khmerTranslatedText || candidate.khmer || candidate.khmer_dialogue || '');
                 if (wasOnlyShort && (!candKh || isSuspiciouslyShortKhmerTranslation(srcCn, candKh))) {
                   continue;
                 }
@@ -1422,6 +1424,7 @@ Return ONE JSON object ONLY (no array, no extra commentary):
     const modeBPrompt = `
 You are a master Khmer video storytelling recap narrator (អ្នកសម្រាយរឿងបែបកុនភាគខ្មែរ).
 MODE B - CINEMATIC DRAMA RECAP (សម្រាយសាច់រឿងកុនរស់រវើក).
+Keep narrator/speaker labels in the "speaker" metadata only; never prepend a role or speaker tag to spoken "khmerText".
 
 TASK (MODE B - CINEMATIC DRAMA RECAP / NARRATION):
 Craft an engaging, dramatic, theatrical storytelling narration in Khmer covering the story progression.
@@ -1487,7 +1490,7 @@ Return JSON ONLY:
         const rawSegs = Array.isArray(parsed.segments) ? parsed.segments : [];
         segmentsOut = rawSegs.map((s) => ({
           ...s,
-          khmerText: cleanKhmerSpokenText(s.khmerText || ''),
+          khmerText: cleanKhmerDialogueText(s.khmerText || ''),
           speaker: 'អ្នកសម្រាយរឿង',
           speakerId: 'narrator',
           voiceGender: normNarratorGender,

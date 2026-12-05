@@ -203,6 +203,17 @@ function cleanKhmerSpokenText(str = '') {
     .trim();
 }
 
+function cleanKhmerDialogueText(str = '') {
+  let cleaned = cleanKhmerSpokenText(str);
+  const speakerPrefix = /^\s*(?:[\[({<「『【"']\s*)?(?:តួឯកប្រុស|តួឯកស្រី|តួប្រុស|តួស្រី|តួអង្គ|អ្នកនិយាយ|speaker|character|voice)(?:[\s_:#-]*(?:ទី|លេខ|#)?\s*[0-9០-៩]+)?\s*(?:[\])}>」』】"']\s*)?(?:[:：៖=|–—-]\s*|\s+|$)/iu;
+  let previous;
+  do {
+    previous = cleaned;
+    cleaned = cleaned.replace(speakerPrefix, '').trim();
+  } while (cleaned !== previous);
+  return cleaned;
+}
+
 /**
  * Compute string similarity (Dice-Sorensen bigram overlap)
  * Safe for Khmer, Chinese, and mixed scripts without external dependencies.
@@ -459,7 +470,7 @@ function buildSafeSpeakerId(speakerName = '', voiceGender = 'unknown', fallbackI
 function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
   const origChinese = String(raw.originalChineseText || raw.chineseText || raw.originalText || '').trim();
   const rawKhmer = String(raw.khmerTranslatedText || raw.khmerText || raw.khmer || '').trim();
-  const cleanedKhmer = cleanKhmerSpokenText(rawKhmer);
+  const cleanedKhmer = cleanKhmerDialogueText(rawKhmer);
   const khmerText = isPlaceholderTranslationText(cleanedKhmer, origChinese) ? '' : cleanedKhmer;
   const startSec = Math.max(0, typeof raw.startSec === 'number' ? raw.startSec : 0);
   const endSec = typeof raw.endSec === 'number' ? raw.endSec : startSec + 2.0;
@@ -691,7 +702,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
 
   const targetChinese = String(targetSeg.originalChineseText || targetSeg.chineseText || targetSeg.originalText || '').trim();
   const candidateKhmerRaw = t.khmerText || t.khmerTranslatedText || t.khmer || t.khmer_dialogue || '';
-  const rawTranslated = cleanKhmerSpokenText(candidateKhmerRaw);
+  const rawTranslated = cleanKhmerDialogueText(candidateKhmerRaw);
   const usableTranslated = isPlaceholderTranslationText(rawTranslated, targetChinese, targetSeg) ? '' : rawTranslated;
   const condensed = usableTranslated ? condenseKhmerDialogue(usableTranslated, maxWords) : '';
   const finalTranslated = !isPlaceholderTranslationText(condensed, targetChinese, targetSeg)
@@ -718,6 +729,8 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
   }
 
   targetSeg.khmerTranslatedText = finalTranslated;
+  targetSeg.khmerText = finalTranslated;
+  targetSeg.khmer = finalTranslated;
   if (!finalTranslated) {
     targetSeg.reviewNeeded = true;
     targetSeg.translationStatus = 'review_needed';
@@ -1788,6 +1801,7 @@ module.exports = {
   createStage6AbortError,
   isPlaceholderTranslationText,
   cleanKhmerSpokenText,
+  cleanKhmerDialogueText,
   condenseKhmerDialogue,
   computeKhmerSimilarity,
   detectDuplicateTranslations,

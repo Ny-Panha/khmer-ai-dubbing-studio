@@ -22,7 +22,7 @@ const { isIntroductionCategory, NARRATOR_SPEAKER_LABEL, NARRATOR_SPEAKER_ID } = 
 const { TRANSLATION_CASCADE_MODELS, isFlashLiteModel } = require('../../geminiModelCatalog');
 const {
   isPlaceholderTranslationText,
-  cleanKhmerSpokenText,
+  cleanKhmerDialogueText,
   parseJsonResponseText,
   extractSegmentsFromParsedResponse,
 } = require('./stage6PromptAndConsistency');
@@ -196,7 +196,7 @@ Return JSON ONLY matching this schema:
   for (const item of parsedItems) {
     if (!item || typeof item !== 'object') continue;
     const rawKh = item.khmerText || item.khmer || item.khmerTranslatedText || '';
-    const cleaned = cleanKhmerSpokenText(rawKh);
+    const cleaned = cleanKhmerDialogueText(rawKh);
     if (!cleaned || isPlaceholderTranslationText(cleaned)) continue;
     if (item.segmentId !== undefined && item.segmentId !== null) byKey.set(`sid:${item.segmentId}`, cleaned);
     if (item.index !== undefined && item.index !== null) byKey.set(`idx:${item.index}`, cleaned);
@@ -449,7 +449,10 @@ async function generateSegmentTTS({
         skippedNonSpeechCount++;
         continue;
       }
-      const rawKhmer = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '');
+      const rawKhmer = cleanKhmerDialogueText(String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || ''));
+      seg.khmerTranslatedText = rawKhmer;
+      seg.khmerText = rawKhmer;
+      seg.khmer = rawKhmer;
       const khmerText = cleanTextForTts ? cleanTextForTts(rawKhmer) : rawKhmer.trim();
 
       if (!khmerText || isPlaceholderOrEmptyTtsText(rawKhmer)) {

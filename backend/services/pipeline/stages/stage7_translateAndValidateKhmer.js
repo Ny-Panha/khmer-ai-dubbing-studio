@@ -12,6 +12,7 @@ const {
   validateKhmerTranslationQuality,
 } = require('../../../utils/translationQuality');
 const { validateStrictSourceCueMapping } = require('../pipelineTypes');
+const { cleanKhmerDialogueText } = require('./stage6PromptAndConsistency');
 const {
   classifyTextEvent,
   isIntroductionCategory,
@@ -71,6 +72,7 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
         .replace(/มึง/g, "ឯង").replace(/กู/g, "អញ").replace(/[\u0E00-\u0E7F]+/g, "").replace(/[\u0E80-\u0EFF]+/g, "").replace(/\s{2,}/g, " ")
         .trim();
     }
+    khmerText = cleanKhmerDialogueText(khmerText);
     if (seg.speaker) {
       seg.speaker = seg.speaker.replace(/អ្នក?ผู้?บรรยาย/g, "អ្នករៀបរាប់").replace(/บรรยาย/g, "រៀបរាប់").replace(/[\u0E00-\u0E7F]+/g, "").replace(/[\u0E80-\u0EFF]+/g, "").trim() || "អ្នករៀបរាប់";
     }
