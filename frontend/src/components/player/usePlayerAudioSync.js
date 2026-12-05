@@ -877,6 +877,13 @@ export function usePlayerAudioSync({
       const effectiveVol = isCrossfadeFadedOut
         ? 0
         : Math.min(1.0, Math.max(0, evalSegmentCrossfadeGainAtTime(now, crossfadePlan, targetVol)));
+      const playbackSignature = JSON.stringify([
+        segStart,
+        effectiveSegEnd,
+        segAudioOffset,
+        segAudioEndLimit,
+        targetPlaybackRate,
+      ]);
 
       if (inRange && !isCrossfadeFadedOut) {
         if (!activeItem) {
@@ -1012,6 +1019,9 @@ export function usePlayerAudioSync({
               segAudioEndLimit,
               hasEnded: false,
               stalledAtPerf: null,
+              segAudioOffset,
+              targetPlaybackRate,
+              playbackSignature,
               startedAtPerf: performance.now(),
               lastSeekPerf: performance.now(),
               stalledAtTime: null,
@@ -1028,6 +1038,35 @@ export function usePlayerAudioSync({
             audio.playbackRate = targetPlaybackRate;
           }
 
+          if (activeItem.playbackSignature !== playbackSignature) {
+            const shouldReanchor = activeItem.segAudioOffset !== segAudioOffset ||
+              activeItem.targetPlaybackRate !== targetPlaybackRate ||
+              activeItem.hasEnded ||
+              audio.ended;
+            let reanchored = false;
+            if (shouldReanchor && !audio.error && audio.readyState >= 1 && !audio.seeking) {
+              const maxPos = Number.isFinite(audio.duration) && audio.duration > 0
+                ? Math.max(0, audio.duration - 0.02)
+                : expectedOffset;
+              try {
+                audio.currentTime = Math.max(0, Math.min(expectedOffset, maxPos));
+                reanchored = true;
+                activeItem.lastSeekPerf = performance.now();
+                activeItem.startedAtPerf = performance.now();
+                if (activeItem.hasEnded && expectedOffset < maxPos - 0.02) {
+                  activeItem.hasEnded = false;
+                  activeItem.stalledAtPerf = null;
+                }
+              } catch (_) {}
+            }
+            const reanchorPending = shouldReanchor && !reanchored && !audio.error;
+            if (!reanchorPending) {
+              activeItem.playbackSignature = playbackSignature;
+              activeItem.segAudioOffset = segAudioOffset;
+              activeItem.targetPlaybackRate = targetPlaybackRate;
+            }
+          }
+
           // Check if audio finished natural sentence duration or reached the split slice end limit
           if (activeItem.stalledAtPerf !== null && audio.currentTime > activeItem.stalledAtTime + 0.02) {
             activeItem.stalledAtPerf = performance.now();
@@ -1035,9 +1074,11 @@ export function usePlayerAudioSync({
           }
           const stalledTooLong = activeItem.stalledAtPerf !== null &&
             (performance.now() - activeItem.stalledAtPerf) >= 1200;
-          if (audio.error || audio.ended || stalledTooLong ||
-            (audio.duration > 0 && audio.currentTime >= audio.duration - 0.04) ||
-            (activeItem.segAudioEndLimit && audio.currentTime >= activeItem.segAudioEndLimit - 0.02)) {
+          const reachedAudioEnd = audio.ended ||
+            (audio.duration > 0 && audio.currentTime >= audio.duration - 0.04);
+          const reachedSegmentEnd = activeItem.segAudioEndLimit &&
+            audio.currentTime >= activeItem.segAudioEndLimit - 0.02;
+          if (audio.error || (!audio.seeking && (stalledTooLong || reachedAudioEnd || reachedSegmentEnd))) {
             activeItem.hasEnded = true;
             if (!audio.paused) audio.pause();
           }

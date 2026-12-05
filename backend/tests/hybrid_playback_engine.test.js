@@ -132,8 +132,10 @@ test('segment HTML playback retries on canplay and restores an unmuted element',
   assert.match(source, /seriesId,\s+episodeId,\s+htmlAudioOnlyKeys:/);
   assert.match(source, /playAudioElement\(a,\s*\{\s*muted: isKhmerMuted/);
   assert.match(source, /if \(!rawUrl\) \{\s+const missingAudioItem = activeSegmentAudiosRef\.current\[segKey\]/);
-  assert.match(source, /if \(audio\.error \|\| audio\.ended \|\| stalledTooLong/);
+  assert.match(source, /if \(audio\.error \|\| \(!audio\.seeking && \(stalledTooLong/);
   assert.match(source, /audio\.addEventListener\('stalled', onAudioStalled\)/);
+  assert.match(source, /if \(activeItem\.playbackSignature !== playbackSignature\)/);
+  assert.match(source, /activeItem\.hasEnded = false/);
 });
 
 test('steady Web Audio playback across 138 clips and a gap avoids redundant gain writes and node teardown', async () => {
@@ -268,5 +270,84 @@ test('Web Audio playback advances past a warning segment without audio and acros
   assert.equal(sourceStarts, 2, 'only playable clips should create sources');
   assert.equal(sourceStops, 1, 'the first overlapping clip should stop once at its end');
   assert.equal(scheduler.scheduledNodes.get('clip-b')?.sourceNode, clipBSource);
+  scheduler.destroy();
+});
+
+test('active Web Audio clip reanchors once when speed, trim, offset, and duration change', async () => {
+  const { WebAudioScheduler } = await import('../../frontend/src/utils/webAudioScheduler.js');
+  let sourceStarts = 0;
+  let sourceStops = 0;
+  const mockContext = {
+    currentTime: 0,
+    state: 'running',
+    destination: {},
+    createGain() {
+      return {
+        gain: {
+          cancelScheduledValues() {},
+          setValueAtTime() {},
+          setValueCurveAtTime() {},
+        },
+        connect() {},
+        disconnect() {},
+      };
+    },
+    createBufferSource() {
+      return {
+        playbackRate: { value: 1, setValueAtTime(value) { this.value = value; } },
+        connect() {},
+        disconnect() {},
+        start(when, offset, duration) {
+          sourceStarts += 1;
+          this.started = { when, offset, duration };
+        },
+        stop() { sourceStops += 1; },
+      };
+    },
+  };
+  const scheduler = new WebAudioScheduler();
+  scheduler.ctx = mockContext;
+  scheduler.masterGain = mockContext.createGain();
+  scheduler.isSupported = () => true;
+  const segment = {
+    id: 'edited-clip',
+    audioStartSec: 9,
+    finalAudioDuration: 2,
+    audioUrl: '/uploads/audio/edited-clip.mp3',
+    speed: 1,
+    audioFileSpeed: 1,
+  };
+  scheduler.lruCache.set(segment.audioUrl, { duration: 2 }, 0);
+
+  scheduler.syncAtTimelineTime({ timelineNow: 9.5, segments: [segment] });
+  const originalSource = scheduler.scheduledNodes.get('edited-clip')?.sourceNode;
+  assert.ok(originalSource);
+  assert.equal(originalSource.started.offset, 0.5);
+
+  segment.userTrimmed = true;
+  segment.audioTrimmed = true;
+  segment.audioOffset = 0.15;
+  segment.audioEndSec = 10.4;
+  segment.finalAudioDuration = 1.4;
+  segment.speed = 1.25;
+  segment.audioFileSpeed = 1.25;
+  mockContext.currentTime = 0.1;
+  scheduler.syncAtTimelineTime({ timelineNow: 9.6, segments: [segment] });
+
+  const editedSource = scheduler.scheduledNodes.get('edited-clip')?.sourceNode;
+  assert.ok(editedSource);
+  assert.notEqual(editedSource, originalSource, 'changed timing metadata should replace the stale source');
+  assert.ok(Math.abs(editedSource.started.offset - 0.75) < 1e-9, 'the replacement should align to the edited offset and current playhead');
+  assert.ok(Math.abs(editedSource.started.duration - 0.8) < 1e-9, 'the replacement should honor the shortened segment window');
+  assert.equal(sourceStarts, 2);
+  assert.equal(sourceStops, 1);
+
+  for (let tick = 1; tick <= 20; tick += 1) {
+    const elapsed = 0.1 + (tick * 0.032);
+    mockContext.currentTime = elapsed;
+    scheduler.syncAtTimelineTime({ timelineNow: 9.6 + (tick * 0.032), segments: [segment] });
+  }
+  assert.equal(scheduler.scheduledNodes.get('edited-clip')?.sourceNode, editedSource);
+  assert.equal(sourceStarts, 2, 'steady playback after the edit should not recreate the source each tick');
   scheduler.destroy();
 });

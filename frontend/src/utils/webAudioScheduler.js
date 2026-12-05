@@ -614,6 +614,16 @@ export class WebAudioScheduler {
             : ((typeof seg.audioDuration === 'number' && seg.audioDuration > 0) ? seg.audioDuration : 2.5));
         const sTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
         const rawOffset = typeof seg.audioOffset === 'number' && !isNaN(seg.audioOffset) ? seg.audioOffset : 0;
+        const playbackSignature = JSON.stringify([
+          rawOffset,
+          sTrimmed,
+          Number.isFinite(seg.audioEndSec) ? seg.audioEndSec : null,
+          rawDur,
+          seg.speed ?? null,
+          seg.audioFileSpeed ?? null,
+          seg.appliedSpeed ?? null,
+          Boolean(seg.speedPending),
+        ]);
         const cachedEntry = sUrl ? this.lruCache.get(sUrl) : null;
         const leadSkipSec = (cachedEntry && rawOffset === 0 && !seg.userTrimmed) ? (cachedEntry.leadSkipSec || 0) : 0;
         const baseOffset = rawOffset + leadSkipSec;
@@ -628,8 +638,17 @@ export class WebAudioScheduler {
           sEnd = sStart + effectiveDur;
         }
 
-        activeKeyMap.set(key, { segStart: sStart, segEnd: sEnd, url: sUrl });
-        segMetaByIdx.set(idx, { key, segStart: sStart, segEnd: sEnd, durSec: effectiveDur, url: sUrl, cachedEntry, baseOffset });
+        activeKeyMap.set(key, { segStart: sStart, segEnd: sEnd, url: sUrl, playbackSignature });
+        segMetaByIdx.set(idx, {
+          key,
+          segStart: sStart,
+          segEnd: sEnd,
+          durSec: effectiveDur,
+          url: sUrl,
+          cachedEntry,
+          baseOffset,
+          playbackSignature,
+        });
 
         // Include nearby clips for O(1) chronological crossfade plan calculation
         if (sStart <= (timelineNow + effectiveLookahead + 4.0) && sEnd >= (timelineNow - 6.0)) {
@@ -653,6 +672,7 @@ export class WebAudioScheduler {
       const isMovedOrModified = activeSeg && (
         Math.abs(activeSeg.segStart - item.segStart) > 0.025 ||
         Math.abs(activeSeg.segEnd - itemRawEnd) > 0.060 ||
+        activeSeg.playbackSignature !== item.playbackSignature ||
         activeSeg.url !== item.url
       );
       const isPastOrSeeked = timelineNow > (item.segEnd + 0.15) || timelineNow < (item.segStart - (effectiveLookahead + 0.5));
@@ -689,7 +709,15 @@ export class WebAudioScheduler {
       const meta = segMetaByIdx.get(idx);
       if (!meta || !meta.url) continue;
 
-      const { key: segKey, segStart, segEnd: effectiveSegEnd, url: rawUrl, cachedEntry, baseOffset } = meta;
+      const {
+        key: segKey,
+        segStart,
+        segEnd: effectiveSegEnd,
+        url: rawUrl,
+        cachedEntry,
+        baseOffset,
+        playbackSignature,
+      } = meta;
 
       if (htmlAudioOnlyKeySet.has(segKey)) {
         const item = this.scheduledNodes.get(segKey);
@@ -838,6 +866,7 @@ export class WebAudioScheduler {
               startedAtCtx: startAtCtx,
               lastResyncMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
               crossfadeSig,
+              playbackSignature,
               url: rawUrl,
             });
           }
@@ -858,6 +887,7 @@ export class WebAudioScheduler {
               startedAtCtx: ctx.currentTime - (elapsedSec / effectiveRate),
               lastResyncMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
               crossfadeSig,
+              playbackSignature,
               url: rawUrl,
             });
             this.lastAudioDriftMs = 0;
