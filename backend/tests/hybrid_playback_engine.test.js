@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const fs = require('node:fs');
+const { autoAlign, splitSegment } = require('../../frontend/src/utils/timelineOps.js');
 
 const sourcePath = path.resolve(__dirname, '../../frontend/src/utils/audioSyncUtils.js');
 const hookPath = path.resolve(__dirname, '../../frontend/src/components/player/usePlayerAudioSync.js');
@@ -57,6 +58,72 @@ test('playback falls back to generated master narration when a segment file is m
   assert.equal(plan.mode, 'master', 'a known-missing segment must not make segment mode silently skip its audio');
   assert.equal(plan.audioUrl, '/uploads/master-narration.mp3');
   assert.deepEqual(plan.segmentAudioUrls, []);
+});
+
+test('Auto-Align preserves split source offsets and speed-aware playback beside warning and overrun clips', async () => {
+  const {
+    computeSegmentAudioSyncTarget,
+    getSegmentPlaybackEnginePlan,
+    getSegmentRelativePlaybackRate,
+  } = await import(pathToFileURL(sourcePath).href);
+  const initialSegments = [
+    {
+      id: 120,
+      _uid: 'split-source',
+      startSec: 277,
+      endSec: 281,
+      audioStartSec: 277,
+      audioEndSec: 281,
+      audioDurationSec: 4,
+      finalAudioDuration: 4,
+      rawAudioDur: 4,
+      audioUrl: '/uploads/120.mp3',
+      audioFileSpeed: 1,
+      speed: 1.5,
+      audioOverrun: true,
+      ttsStatus: 'warning',
+    },
+    { id: 121, startSec: 281, endSec: 282, audioDurationSec: 1, ttsStatus: 'warning' },
+    { id: 122, startSec: 281.5, endSec: 282.5, audioDurationSec: 1, audioUrl: '/uploads/122.mp3' },
+  ];
+
+  const split = splitSegment(
+    { videoClips: [], segments: initialSegments },
+    { segKey: 'split-source', splitTime: 279 }
+  );
+  assert.equal(split.applied, true);
+  const aligned = autoAlign(split.state, { totalDuration: 300 });
+  assert.equal(aligned.applied, true);
+
+  const rightSlice = aligned.state.segments.find((segment) => segment.userTrimmed && segment.audioOffset > 0);
+  assert.ok(rightSlice, 'right split slice should survive Auto-Align');
+  assert.equal(rightSlice.audioOffset, 3, 'two timeline seconds at 1.5x consume three source-file seconds');
+  assert.equal(rightSlice.ttsStatus, 'warning');
+  assert.equal(rightSlice.audioOverrun, true);
+  assert.equal(aligned.state.segments.find((segment) => segment.id === 3).audioEndSec, 281.5);
+  assert.equal(aligned.state.segments.find((segment) => segment.id === 3).ttsStatus, 'warning');
+
+  const enginePlan = getSegmentPlaybackEnginePlan(aligned.state.segments, true, true);
+  assert.ok(enginePlan.htmlAudioSegments.includes(rightSlice), 'pending speed must stay on pitch-preserving HTML audio');
+  const speed = getSegmentRelativePlaybackRate(rightSlice.speed, rightSlice.audioFileSpeed);
+  const target = computeSegmentAudioSyncTarget({
+    seg: rightSlice,
+    now: 279.5,
+    audioDuration: 4,
+    playbackRate: speed,
+  });
+  assert.equal(target.expectedOffset, 3.75);
+  assert.equal(target.segAudioEndLimit, 6);
+
+  rightSlice.speed = 1.25;
+  const updatedSpeed = getSegmentRelativePlaybackRate(rightSlice.speed, rightSlice.audioFileSpeed);
+  const updatedTarget = computeSegmentAudioSyncTarget({
+    seg: rightSlice,
+    now: 279.5,
+    audioDuration: 4,
+    playbackRate: updatedSpeed,
+  });
+  assert.equal(updatedTarget.expectedOffset, 3.625, 'speed edits should update source-time progression without resetting the split offset');
 });
 
 test('segment audio URL resolver extracts uploads paths from Windows filesystem paths', async () => {
