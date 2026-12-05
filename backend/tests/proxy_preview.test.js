@@ -39,8 +39,20 @@ test('requests coalesce, replace pending edits, and recover from a missing cache
   assert.ok(result.bytes > 0 && result.duration > 0 && result.renderSeconds > 0);
   assert.equal(fs.readdirSync(dir).filter(f => f.endsWith('.mp4')).length,1);
   assert.equal(proxyService.request(series, episode, edited).state,'fresh');
+  const laterEdit = { ...edited, settings: { aspectRatio: '1:1' } };
+  const deferred = proxyService.request(series, episode, laterEdit);
+  assert.equal(deferred.state, 'queued');
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(proxyService.status(series, episode, deferred.revision).state, 'queued',
+    'a new edit after a fresh render must remain debounced instead of rendering immediately');
+  for (let n = 0; n < 100; n++) {
+    result = proxyService.status(series, episode, deferred.revision);
+    if (result.state === 'fresh' || result.state === 'error') break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal(result.state, 'fresh', result.error);
   fs.unlinkSync(path.join(dir, path.basename(result.url)));
-  assert.equal(proxyService.status(series, episode, next.revision).state, 'stale');
+  assert.equal(proxyService.status(series, episode, deferred.revision).state, 'stale');
 });
 
 test('adjacent Gap footage coalesces, repeated source and timeline holes keep their positions', () => {
@@ -88,6 +100,11 @@ test('proxy encodes reordered source, black holes and positioned voice over Clea
   await renderProxy({ source, stem:null, clips:[], voices:[{audioPath:voice,audioStartSec:1,audioDurationSec:.4}],
     settings:{aspectRatio:'16:9',duckingVolume:.15} }, dir, 'test-original');
   assert.ok(peak(.3) > peak(1.15) * 1.3, 'original dialogue ducks inside the narration window');
+  await assert.rejects(
+    renderProxy({ source, stem: null, clips: [], voices: [], settings: { aspectRatio: '16:9' } },
+      dir, 'cancelled', null, () => true),
+    error => error.code === 'PROXY_SUPERSEDED'
+  );
 });
 
 test('immediate enqueue on open, progress reporting, and debounce stability on identical snapshots', async t => {

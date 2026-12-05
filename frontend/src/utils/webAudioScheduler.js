@@ -545,12 +545,14 @@ export class WebAudioScheduler {
     timelineNow = 0,
     playbackRate = 1.0,
     segments = [],
+    htmlAudioOnlyKeys = [],
     khmerVolume = 1.0,
     isKhmerMuted = false,
     lookaheadSec = 2.2,
   } = {}) {
     const ctx = this.ensureContext();
     if (!ctx) return;
+    const htmlAudioOnlyKeySet = new Set(htmlAudioOnlyKeys);
 
     // Guard against suspended AudioContext (e.g. autoplay policy / device suspend):
     // Do NOT schedule BufferSourceNodes while ctx.currentTime is frozen at 0 (which causes
@@ -675,6 +677,19 @@ export class WebAudioScheduler {
       if (!meta || !meta.url) continue;
 
       const { key: segKey, segStart, segEnd: effectiveSegEnd, url: rawUrl, cachedEntry, baseOffset } = meta;
+
+      if (htmlAudioOnlyKeySet.has(segKey)) {
+        const item = this.scheduledNodes.get(segKey);
+        if (item) {
+          try {
+            item.sourceNode.stop();
+            item.sourceNode.disconnect();
+            item.gainNode.disconnect();
+          } catch (_) {}
+          this.scheduledNodes.delete(segKey);
+        }
+        continue;
+      }
 
       // Outside current lookahead window
       if (segStart > (timelineNow + effectiveLookahead) || effectiveSegEnd <= (timelineNow - 0.05)) {

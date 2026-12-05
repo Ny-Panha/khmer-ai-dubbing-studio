@@ -14,16 +14,39 @@ export function getSegmentRelativePlaybackRate(speed, fileSpeed = 1) {
 }
 
 export function shouldUseWebAudioForSegmentPlayback(segments, isEnabled, isSupported) {
-  if (!isEnabled || !isSupported) return false;
-  return !(Array.isArray(segments) && segments.some((segment) => {
-    const fileSpeed = Number(segment?.audioFileSpeed || segment?.appliedSpeed || 1);
-    const requestedSpeed = Number(segment?.speed || segment?.appliedSpeed || fileSpeed);
-    return Boolean(
-      segment?.speedPending ||
-      segment?.userCustomSpeed ||
-      Math.abs(requestedSpeed - fileSpeed) > 0.005
-    );
-  }));
+  return Boolean(isEnabled && isSupported);
+}
+
+export function requiresPitchPreservingHtmlPlayback(segment) {
+  const fileSpeed = Number(segment?.audioFileSpeed ?? segment?.appliedSpeed ?? 1);
+  const requestedSpeed = Number(segment?.speed ?? segment?.appliedSpeed ?? fileSpeed);
+  return Boolean(
+    segment?.speedPending ||
+    (Number.isFinite(fileSpeed) && fileSpeed > 0 &&
+      Number.isFinite(requestedSpeed) && requestedSpeed > 0 &&
+      Math.abs(requestedSpeed - fileSpeed) > 0.005)
+  );
+}
+
+export function getSegmentPlaybackEnginePlan(segments, isEnabled, isSupported) {
+  const allSegments = Array.isArray(segments) ? segments : [];
+  if (!shouldUseWebAudioForSegmentPlayback(allSegments, isEnabled, isSupported)) {
+    return { useWebAudio: false, webAudioSegments: [], htmlAudioSegments: allSegments };
+  }
+
+  const webAudioSegments = [];
+  const htmlAudioSegments = [];
+  for (const segment of allSegments) {
+    (requiresPitchPreservingHtmlPlayback(segment) ? htmlAudioSegments : webAudioSegments).push(segment);
+  }
+  return { useWebAudio: true, webAudioSegments, htmlAudioSegments };
+}
+
+export function isSegmentPlaybackWindowActive(now, start, end, lookaheadSec = 0.035) {
+  if (![now, start, end, lookaheadSec].every(Number.isFinite) || end <= start || lookaheadSec < 0) {
+    return false;
+  }
+  return now >= start - lookaheadSec && now < end;
 }
 
 /**

@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { uploadsDir, isSafeUploadPath } = require('../utils/pathUtils');
 const { getSeriesMetadata } = require('./episodeService');
 const { renderProxy } = require('./proxyPreviewRenderer');
+const { killProcessesByJob } = require('../utils/processRegistry');
 
 const pending = new Map();
 const latest = new Map();
@@ -149,7 +150,7 @@ async function drain() {
         work = await fs.promises.mkdtemp(path.join(dir, 'proxy-work-' + process.pid + '-'));
         const measured = await renderProxy(job.input, work, job.id, (prog) => {
           job.progress = prog;
-        });
+        }, () => latest.get(dir)?.id !== job.id);
         // Undo or a rapid series switch can request this exact revision again
         // while its encoder is finishing. Publish the matching work once.
         const wanted = latest.get(dir);
@@ -179,9 +180,11 @@ async function drain() {
           }
         }
       } catch (err) {
-        job.state = 'error';
+        job.state = err.code === 'PROXY_SUPERSEDED' ? 'superseded' : 'error';
         job.error = err.message;
-        console.warn('[Proxy Preview]', err.message);
+        if (err.code !== 'PROXY_SUPERSEDED') {
+          console.warn('[Proxy Preview]', err.message);
+        }
       } finally {
         if (work && path.dirname(work) === dir) await fs.promises.rm(work, { recursive: true, force: true }).catch(() => {});
         delete job.input;
@@ -320,8 +323,13 @@ function request(seriesId, episodeId, snapshot) {
     checkAfter: now + 5000,
     state: hit ? 'fresh' : 'queued',
     queuedAt: now,
-    firstEditAt: isImmediate ? now : (existing?.firstEditAt || now),
+    firstEditAt: isImmediate || existing?.state === 'fresh'
+      ? now
+      : (existing?.firstEditAt || now),
   };
+  if (existing?.state === 'rendering' && existing.id !== id) {
+    killProcessesByJob(existing.id);
+  }
   latest.set(dir, job);
 
   if (!hit) {

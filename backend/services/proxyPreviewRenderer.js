@@ -6,7 +6,6 @@ const { registerProcess } = require('../utils/processRegistry');
 const {
   FFMPEG_PATH, getMediaInfo, buildDynamicDuckingFilter, buildFightSfxAudioFilter,
   resolveAudioMixPolicy, createSynchronizedNarrationAudio, resolveSegmentStartSec,
-  measureQuietStemMakeupFilter,
 } = require('./ffmpegService');
 const { isAdClip, resolveAdMediaPath } = require('./ffmpeg/ffmpegVideoAdsHelper');
 const { ensureCachedStemSfxRescued } = require('./audioSeparationService');
@@ -17,32 +16,56 @@ function planRanges(clips, sourceDuration) {
   if (!clips.length) return [{ start: 0, end: sourceDuration, source: 0 }];
   const ranges = [];
   const sorted = [...clips].filter(c => c && Number(c.end) > Number(c.start)).sort((a, b) => Number(a.start) - Number(b.start));
+  const appendRange = (start, end, source, isAd = false) => {
+    const safeStart = Math.round(Math.max(0, Number(start) || 0) * 1e6) / 1e6;
+    const safeEnd = Math.round(Math.min(sourceDuration, Math.max(safeStart, Number(end) || 0)) * 1e6) / 1e6;
+    if (safeEnd <= safeStart) return;
+    const prev = ranges.at(-1);
+    const prevIsSource = prev && prev.source !== null && prev.source !== undefined;
+    const nextIsSource = source !== null && source !== undefined;
+    const contiguous = prev && !prev.isAd && !isAd &&
+      Math.abs(prev.end - safeStart) < 0.001 &&
+      ((prevIsSource && nextIsSource &&
+        Math.abs(prev.source + (safeStart - prev.start) - source) < 0.0001) ||
+       (!prevIsSource && !nextIsSource));
+    if (contiguous) {
+      prev.end = safeEnd;
+      return prev;
+    } else {
+      const range = isAd ? { start: safeStart, end: safeEnd, source, isAd: true } : { start: safeStart, end: safeEnd, source };
+      ranges.push(range);
+      return range;
+    }
+  };
+  let cursor = 0;
   for (const c of sorted) {
     if (isAdClip(c)) {
       const dur = Number(c.end) - Number(c.start);
-      ranges.push({
-        start: Number(c.start),
-        end: Number(c.end),
-        source: Math.max(0, Number(c.sourceStart) || 0),
-        isAd: true,
-        adPath: resolveAdMediaPath(c),
-        adVolume: Number.isFinite(Number(c.adVolume)) ? Number(c.adVolume) : 1.0,
-        isMuted: Boolean(c.isMuted),
-        dur,
-      });
+      const start = Number(c.start);
+      const end = Math.min(sourceDuration, start + dur);
+      if (start > cursor) appendRange(cursor, start, null);
+      const adRange = appendRange(start, end, Math.max(0, Number(c.sourceStart) || 0), true);
+      if (adRange) {
+        adRange.adPath = resolveAdMediaPath(c);
+        adRange.adVolume = Number.isFinite(Number(c.adVolume)) ? Number(c.adVolume) : 1.0;
+        adRange.isMuted = Boolean(c.isMuted);
+        adRange.dur = end - start;
+      }
+      cursor = Math.max(cursor, end);
       continue;
     }
+    const clipStart = Math.round(Math.max(0, Number(c.start) || 0) * 1e6) / 1e6;
+    const clipEnd = Math.round(Math.max(clipStart, Number(c.end) || clipStart) * 1e6) / 1e6;
+    if (clipStart > cursor) appendRange(cursor, clipStart, null);
     const source = c.sourceStart ?? c.start;
     const available = Math.min(c.sourceEnd ?? sourceDuration, sourceDuration) - source;
-    const end = Math.min(c.end, c.start + Math.max(0, available));
-    if (end <= c.start) continue;
-    const prev = ranges.at(-1);
-    const contiguous = prev && !prev.isAd && prev.source !== null &&
-      Math.abs(prev.source + Number(c.start) - prev.start - source) < 0.0001 &&
-      Math.abs(prev.end - Number(c.start)) < 0.001;
-    if (contiguous) prev.end = Math.round(end * 1e6) / 1e6;
-    else ranges.push({ start: Number(c.start), end: Math.round(end * 1e6) / 1e6, source, isAd: false });
+    const end = Math.min(clipEnd, clipStart + Math.max(0, available));
+    if (end > clipStart) appendRange(clipStart, end, source);
+    if (end < clipEnd) appendRange(end, clipEnd, null);
+    cursor = Math.max(cursor, clipEnd);
   }
+  // Leave timeline after the final edited clip unexpanded; the final mux
+  // timeline is authoritative and gaps are only inserted between visible clips.
   return ranges.length > 0 ? ranges : [{ start: 0, end: sourceDuration, source: 0 }];
 }
 
@@ -62,7 +85,14 @@ function encode(args, jobId) {
   });
 }
 
-async function renderProxy(input, dir, jobId, onProgress = null) {
+async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = () => false) {
+  const throwIfCancelled = () => {
+    if (isCancelled()) {
+      const error = new Error('Proxy render superseded');
+      error.code = 'PROXY_SUPERSEDED';
+      throw error;
+    }
+  };
   const { source, stem, clips, voices, settings } = input;
   const isCustomBgm = Boolean(settings?.enableCustomBgm && stem);
   const youtubeSafeAudio = Boolean(settings?.youtubeSafeAudio && !isCustomBgm);
@@ -121,6 +151,7 @@ async function renderProxy(input, dir, jobId, onProgress = null) {
       else if (!info.streams.some(s => s.codec_type === 'audio')) { args.push(...silence); audio = '1:a:0'; }
     }
     const name = 'part-' + parts.length + '.mkv';
+    throwIfCancelled();
     await encode([...args, '-map', '0:v:0', '-map', audio, '-t', length,
       '-vf', fit + ',setsar=1,fps=30,tpad=stop_mode=clone:stop_duration=1', '-af', 'apad',
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-g', '30', '-threads', '2',
@@ -146,25 +177,16 @@ async function renderProxy(input, dir, jobId, onProgress = null) {
   const level = mixPolicy.safeBgVol;
   const duck = mixPolicy.effectiveBgDuck;
   const normal = mixPolicy.effectiveBgNormal;
-  if (effectiveStem && !isCustomBgm && !youtubeSafeAudio && level > 0.005) {
-    await ensureCachedStemSfxRescued(effectiveStem, { sfxOnly: mixPolicy.effectiveFightSfxOnly });
+  if (mixPolicy.effectiveFightSfxOnly && effectiveStem && !isCustomBgm && !youtubeSafeAudio && level > 0.005) {
+    await ensureCachedStemSfxRescued(effectiveStem, { sfxOnly: true });
   }
-  const stemMakeup = (effectiveStem && !isCustomBgm && !youtubeSafeAudio && level > 0.005)
-    ? await measureQuietStemMakeupFilter(effectiveStem)
-    : { gain: 1, filter: '' };
   const fightFilter = (mixPolicy.effectiveFightSfxOnly && level > 0.005)
     ? `${buildFightSfxAudioFilter()},`
-    : '';
-  const makeupGain = stemMakeup.gain > 1.001 ? stemMakeup.gain : 1;
-  const scaledDuck = Math.min(12.0, Number((duck * makeupGain).toFixed(4)));
-  const scaledNormal = Math.min(12.0, Number((normal * makeupGain).toFixed(4)));
-  const postDuckLimiter = makeupGain > 1.001
-    ? ',alimiter=limit=0.92:attack=5:release=50:level=disabled'
     : '';
   const duckSegments = voices.map(v => ({ startSeconds: resolveSegmentStartSec(v), audioDuration: v.audioDurationSec ?? v.duration }));
   const bg = (youtubeSafeAudio || level <= 0.005)
     ? 'volume=0.0'
-    : `${fightFilter}${buildDynamicDuckingFilter(duckSegments, scaledDuck, scaledNormal, mixPolicy.effectiveMutedClips)}${postDuckLimiter}`;
+    : `${fightFilter}${buildDynamicDuckingFilter(duckSegments, duck, normal, mixPolicy.effectiveMutedClips)}`;
   let graph = '[0:a]' + bg + '[out]';
   if (voices.length) {
     if (typeof onProgress === 'function') {
@@ -180,6 +202,7 @@ async function renderProxy(input, dir, jobId, onProgress = null) {
     onProgress({ phase: 'muxing', percent: 90 });
   }
   const output = path.join(dir, 'preview.mp4');
+  throwIfCancelled();
   await encode([...args, '-filter_complex', graph, '-map', '0:v:0', '-map', '[out]', '-c:v', 'copy',
     '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', output], jobId);
   if (typeof onProgress === 'function') {

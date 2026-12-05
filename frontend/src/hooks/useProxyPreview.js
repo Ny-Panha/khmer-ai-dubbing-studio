@@ -37,6 +37,7 @@ export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments
   const [epoch, setEpoch] = useState(0);
   const publishedRef = useRef(null);
   const sourceKey = JSON.stringify([seriesId, episodeId, videoUrl]);
+  const lastObservedSourceKeyRef = useRef(null);
 
   const invalidate = useCallback(() => {
     proxyCache.delete(sourceKey);
@@ -53,6 +54,8 @@ export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments
 
   useEffect(() => {
     if (!base) return;
+    const firstCheckForSource = lastObservedSourceKeyRef.current !== sourceKey;
+    lastObservedSourceKeyRef.current = sourceKey;
     const controller = new AbortController();
     let timer;
     let builtBody = null;
@@ -114,7 +117,8 @@ export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments
     const cached = proxyCache.get(sourceKey);
     const cachedRevision = cached?.epoch === epoch && cached.spec === spec ? cached.value?.revision : null;
     // A transient navigation target should never enqueue a full timeline render.
-    timer = setTimeout(() => check(cachedRevision || null), cachedRevision ? 2500 : 1200);
+    const delay = cachedRevision ? 2500 : (firstCheckForSource ? 1200 : 6500);
+    timer = setTimeout(() => check(cachedRevision || null), delay);
     return () => { controller.abort(); clearTimeout(timer); };
   }, [base, sourceKey, spec, epoch, videoRef]);
 
