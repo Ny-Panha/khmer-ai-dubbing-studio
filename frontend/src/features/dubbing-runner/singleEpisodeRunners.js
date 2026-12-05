@@ -72,14 +72,6 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
   });
 
   try {
-    if (norm.force) {
-      try {
-        await resetEpisodeStateApi({ seriesId, episodeId: ep.id, resetType: 'script' });
-      } catch (rErr) {
-        console.warn(`[DubbingRunner] Reset script notice for ${ep.id}:`, rErr.message);
-      }
-    }
-
     let jobRes;
     try {
       jobRes = await startGenerationJob({
@@ -102,7 +94,13 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
       });
     } catch (startErr) {
       const existingJobId = startErr.data?.existingJobId || startErr.data?.jobId;
-      if (startErr.status === 409 && existingJobId && existingJobId !== 'episode_lock') {
+      const isTrackableJob =
+        existingJobId &&
+        !startErr.data?.isVirtualLock &&
+        existingJobId !== 'episode_lock' &&
+        existingJobId !== 'active' &&
+        !String(existingJobId).startsWith('lock_');
+      if (startErr.status === 409 && isTrackableJob) {
         console.log(`[Translate 📝] Job already active (#${existingJobId}) for EP${ep.episodeNumber || ep.id}. Attaching to existing job...`);
         jobRes = { jobId: existingJobId, status: 'running' };
       } else if (startErr.status === 409 && (startErr.data?.alreadyCompleted || startErr.data?.requireConfirmation)) {

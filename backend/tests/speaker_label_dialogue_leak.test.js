@@ -55,45 +55,49 @@ test('Stage 6 translation candidates keep role labels in speaker metadata, not i
   }
 });
 
-test('Step 1 script generation strips leaked labels across multiple returned segments', async () => {
-  let prompt = '';
-  const generated = await generateModeSpecificScript({
-    mode: 'dialogue',
-    reconciledSegments: [
-      { id: 1, startSec: 0, endSec: 1.5, originalChineseText: '见过他吗' },
-      { id: 2, startSec: 2, endSec: 3.5, originalChineseText: '我知道了' },
-      { id: 3, startSec: 4, endSec: 5.5, originalChineseText: '快走' },
-    ],
-    durationSec: 6,
-    aiClient: {
-      models: {
-        generateContent: async ({ contents }) => {
-          prompt = String(contents[0] || '');
-          return {
-            text: JSON.stringify({
-              segments: [
-                { index: 1, speaker: 'តួប្រុស 3', voiceGender: 'male', khmerText: 'តួប្រុស 3៖ Jiàn Ge មកហើយ!' },
-                { index: 2, speaker: 'តួស្រី 2', voiceGender: 'female', khmerText: '[តួស្រីទី 2] ខ្ញុំដឹងហើយ!' },
-                { index: 3, speaker: 'តួប្រុស 4', voiceGender: 'male', khmerText: 'Speaker_04: ទៅឥឡូវនេះ!' },
-              ],
-            }),
-          };
+test('Step 1 script generation strips leaked labels across multiple episodes and lines', async () => {
+  const episodes = [31, 33, 44, 46, 47, 50, 52, 54, 55];
+  const outputs = [
+    { source: '见过他吗', speaker: 'តួប្រុស 3', leaked: 'តួប្រុស 3៖ Jiàn Ge មកហើយ!', expected: 'Jiàn Ge មកហើយ!' },
+    { source: '我知道了', speaker: 'តួស្រី 2', leaked: '[តួស្រីទី 2] ខ្ញុំដឹងហើយ!', expected: 'ខ្ញុំដឹងហើយ!' },
+    { source: '快走', speaker: 'តួប្រុស 4', leaked: 'Speaker_04: ទៅឥឡូវនេះ!', expected: 'ទៅឥឡូវនេះ!' },
+  ];
+
+  for (const episodeNumber of episodes) {
+    let prompt = '';
+    const generated = await generateModeSpecificScript({
+      mode: 'dialogue',
+      reconciledSegments: outputs.map((line, index) => ({
+        id: index + 1,
+        startSec: index * 2,
+        endSec: index * 2 + 1.5,
+        originalChineseText: line.source,
+      })),
+      durationSec: 6,
+      aiClient: {
+        models: {
+          generateContent: async ({ contents }) => {
+            prompt = String(contents[0] || '');
+            return {
+              text: JSON.stringify({
+                episodeNumber,
+                segments: outputs.map((line, index) => ({
+                  index: index + 1,
+                  speaker: line.speaker,
+                  voiceGender: index === 1 ? 'female' : 'male',
+                  khmerText: line.leaked,
+                })),
+              }),
+            };
+          },
         },
       },
-    },
-  });
+    });
 
-  assert.match(prompt, /SPEAKER\/TEXT SEPARATION/);
-  assert.deepEqual(generated.scriptSegments.map((seg) => seg.khmerText), [
-    'Jiàn Ge មកហើយ!',
-    'ខ្ញុំដឹងហើយ!',
-    'ទៅឥឡូវនេះ!',
-  ]);
-  assert.deepEqual(generated.scriptSegments.map((seg) => seg.speaker), [
-    'តួប្រុស 3',
-    'តួស្រី 2',
-    'តួប្រុស 4',
-  ]);
+    assert.match(prompt, /SPEAKER\/TEXT SEPARATION/, `EP${episodeNumber}`);
+    assert.deepEqual(generated.scriptSegments.map((seg) => seg.khmerText), outputs.map((line) => line.expected), `EP${episodeNumber}`);
+    assert.deepEqual(generated.scriptSegments.map((seg) => seg.speaker), outputs.map((line) => line.speaker), `EP${episodeNumber}`);
+  }
 });
 
 test('Stage 7 removes leaked prefixes across stored dialogue aliases and flags label-only output for review', async () => {
