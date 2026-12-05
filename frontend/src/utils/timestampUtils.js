@@ -200,6 +200,64 @@ export function getSegmentAudioDuration(seg, fallback = 0) {
 }
 
 /**
+ * Resolve the duration that occupies timeline time after speed and trim edits.
+ */
+export function getSegmentTimelineDuration(seg, fallback = 0) {
+  if (!seg || typeof seg !== 'object') return fallback;
+
+  const audioDurationSec = Number(seg.audioDurationSec);
+  const rawAudioDur = Number(seg.rawAudioDur);
+  const finalAudioDuration = Number(seg.finalAudioDuration);
+  const rawSourceDuration = Number(seg.rawAudioDurationSec || seg.naturalAudioDuration);
+  const requestedSpeed = Number(seg.speed ?? seg.appliedSpeed);
+  const fileSpeed = Number(seg.audioFileSpeed ?? seg.appliedSpeed ?? 1);
+
+  const isLegacyAutoAlignTrim = Boolean(
+    seg.audioTrimmed &&
+    !seg.userTrimmed &&
+    Number.isFinite(rawAudioDur) &&
+    rawAudioDur > audioDurationSec + 0.01 &&
+    (!Number.isFinite(finalAudioDuration) || finalAudioDuration >= rawAudioDur - 0.01)
+  );
+  if (isLegacyAutoAlignTrim) return parseFloat(rawAudioDur.toFixed(2));
+
+  if (seg.userTrimmed && Number.isFinite(audioDurationSec) && audioDurationSec > 0) {
+    return parseFloat(audioDurationSec.toFixed(2));
+  }
+
+  if (
+    Number.isFinite(requestedSpeed) &&
+    requestedSpeed > 0 &&
+    Number.isFinite(fileSpeed) &&
+    fileSpeed > 0 &&
+    Math.abs(requestedSpeed - fileSpeed) > 0.005
+  ) {
+    if (Number.isFinite(rawSourceDuration) && rawSourceDuration > 0) {
+      return parseFloat((rawSourceDuration / requestedSpeed).toFixed(2));
+    }
+    const fileDuration = Number(seg.audioFileDurationSec || seg.finalAudioDuration || seg.audioDurationSec);
+    if (Number.isFinite(fileDuration) && fileDuration > 0) {
+      return parseFloat((fileDuration * fileSpeed / requestedSpeed).toFixed(2));
+    }
+  }
+
+  const candidates = [
+    seg.finalAudioDuration,
+    seg.audioDurationSec,
+    seg.audioDuration,
+    seg.audioFileDurationSec,
+    seg.rawAudioDur,
+    seg.originalAudioDuration,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
+      return parseFloat(candidate.toFixed(2));
+    }
+  }
+  return fallback;
+}
+
+/**
  * Safely migrate and normalize segment timestamps to canonical representation (Schema V2)
  * Preserves source timing, legitimate gaps, and overlapping dialogue.
  * 

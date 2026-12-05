@@ -12,8 +12,10 @@ import {
   normalizeKhmerVolume,
   playAudioElement,
   resolveSegmentAudioUrl,
+  applySegmentSpeedDrafts,
   shouldUseHtmlAudioFallback,
 } from '../../utils/audioSyncUtils';
+import { getActiveDraftPreview, getSegmentSpeedDraftPreviewKey } from '../../utils/sliderDraftPreview';
 import { createAudioRecoveryManager } from '../../utils/audioAutoRecovery';
 import {
   WebAudioScheduler,
@@ -81,6 +83,17 @@ export function findIntervalAtTime(intervals, t) {
     else low = mid + 1;
   }
   return false;
+}
+
+function getLiveSpeedPreviewSegments(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) return segments;
+  const drafts = new Map();
+  segments.forEach((segment, index) => {
+    const key = getSegmentSpeedDraftPreviewKey(segment, index);
+    const speed = getActiveDraftPreview(key);
+    if (Number.isFinite(speed)) drafts.set(key, speed);
+  });
+  return applySegmentSpeedDrafts(segments, drafts);
 }
 
 /**
@@ -689,8 +702,9 @@ export function usePlayerAudioSync({
   const syncSegmentAudiosAtTime = useCallback((now, { allowFallbackFromWebAudio = false } = {}) => {
     const scheduler = webAudioSchedulerRef.current;
     const { scriptData: sd } = segAudioConfigRef.current;
+    const liveSegments = getLiveSpeedPreviewSegments(sd?.segments);
     const enginePlan = getSegmentPlaybackEnginePlan(
-      sd?.segments,
+      liveSegments,
       effectiveUseWebAudioRef.current,
       scheduler?.isSupported()
     );
@@ -707,7 +721,7 @@ export function usePlayerAudioSync({
     const isKhmerMuted = khmerVal <= 0.01;
     const targetVol = isKhmerMuted ? 0 : Math.min(1.0, Math.max(0, khmerVal));
 
-    const allSegments = sd?.segments || [];
+    const allSegments = liveSegments || [];
     const segments = enginePlan.useWebAudio && !allowFallbackFromWebAudio
       ? enginePlan.htmlAudioSegments
       : allSegments;
@@ -1180,7 +1194,7 @@ export function usePlayerAudioSync({
           const isAdAtTl = Array.isArray(vc) && vc.some((c) => isAdClip(c) && tlNow >= (c.start ?? 0) - 0.02 && tlNow < (c.end ?? 0));
 
           const scheduler = webAudioSchedulerRef.current;
-          const segments = sd?.segments || [];
+          const segments = getLiveSpeedPreviewSegments(sd?.segments || []);
           const enginePlan = getSegmentPlaybackEnginePlan(
             segments,
             effectiveUseWebAudioRef.current,

@@ -6,7 +6,7 @@ const path = require('node:path');
 const audioRoutes = require('../routes/audioRoutes');
 const { getMediaDuration } = require('../services/ffmpegService');
 const { uploadsDir, ensureProjectDirs } = require('../utils/pathUtils');
-const { getSeriesMetadata } = require('../services/episodeService');
+const { getSeriesMetadata, updateSeriesMetadata } = require('../services/episodeService');
 
 function createSineWaveWav(durationSec = 2) {
   const sampleRate = 44100;
@@ -59,6 +59,9 @@ test('segment speed endpoint stretches one existing clip and marks only the mast
     audioStartSec: 2,
     startSec: 2,
     endSec: 5,
+    trackRow: 0,
+    userShifted: false,
+    ttsStatus: 'ready',
     audioEffect: 'none',
     deliveryType: 'out_loud',
   };
@@ -88,9 +91,24 @@ test('segment speed endpoint stretches one existing clip and marks only the mast
         return this;
       },
     };
-    await speedRoute({
+    const speedRequest = speedRoute({
       body: { seriesId, episodeId, segmentId: segment.id, segmentUid: segment._uid, speed: 2 },
     }, response);
+    updateSeriesMetadata(seriesId, (series) => {
+      const currentEpisode = series.episodes.find((item) => item.id === episodeId);
+      const currentSegment = currentEpisode.scriptData.segments[0];
+      Object.assign(currentSegment, {
+        startSec: 20,
+        endSec: 23,
+        audioStartSec: 20,
+        audioEndSec: 23,
+        trackRow: 2,
+        userShifted: true,
+        ttsStatus: 'warning',
+      });
+      return true;
+    });
+    await speedRequest;
 
     assert.equal(response.statusCode, 200);
     assert.equal(response.data.success, true);
@@ -107,6 +125,11 @@ test('segment speed endpoint stretches one existing clip and marks only the mast
     assert.equal(savedEpisode.fullAudioUrl, null);
     assert.equal(savedEpisode.scriptData.segments[0].audioOutdated, false);
     assert.equal(savedEpisode.scriptData.segments[0].speed, 2);
+    assert.equal(savedEpisode.scriptData.segments[0].startSec, 20, 'retiming must not revert a concurrent timeline move');
+    assert.equal(savedEpisode.scriptData.segments[0].audioStartSec, 20);
+    assert.equal(savedEpisode.scriptData.segments[0].trackRow, 2);
+    assert.equal(savedEpisode.scriptData.segments[0].userShifted, true);
+    assert.equal(savedEpisode.scriptData.segments[0].ttsStatus, 'warning');
   } finally {
     fs.rmSync(seriesDir, { recursive: true, force: true });
   }

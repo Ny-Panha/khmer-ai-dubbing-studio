@@ -1,4 +1,5 @@
 import { parseTimeToSeconds } from './timestampUtils.js';
+import { getSegmentSpeedDraftPreviewKey } from './sliderDraftPreview.js';
 
 export const ACOUSTIC_SAFETY_CUSHION_SEC = 0.045; // 45ms acoustic safety cushion (within 35ms–50ms)
 export const MIN_ACOUSTIC_SAFETY_CUSHION_SEC = 0.035; // 35ms hard floor protecting Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
@@ -74,6 +75,68 @@ export function getSegmentRelativePlaybackRate(speed, fileSpeed = 1) {
     return 1;
   }
   return Math.min(4, Math.max(0.25, requestedSpeed / sourceSpeed));
+}
+
+export function mergeSegmentSpeedAudioResult(currentSegment, speedResult) {
+  if (!currentSegment || !speedResult) return currentSegment;
+
+  const audioFields = [
+    'audioUrl',
+    'audioPath',
+    'audioFile',
+    'audioFileName',
+    'rawAudioPath',
+    'rawAudioFile',
+    'audioFileSpeed',
+    'audioFileDurationSec',
+    'rawAudioDurationSec',
+    'naturalAudioDuration',
+    'audioDurationSec',
+    'audioDuration',
+    'finalAudioDuration',
+    'originalAudioDuration',
+    'rawAudioDur',
+    'speed',
+    'appliedSpeed',
+    'speedPending',
+    'audioOutdated',
+    'textStatus',
+  ];
+  const merged = { ...currentSegment };
+  for (const field of audioFields) {
+    if (speedResult[field] !== undefined) merged[field] = speedResult[field];
+  }
+
+  const responseStart = Number(speedResult.audioStartSec);
+  const responseEnd = Number(speedResult.audioEndSec);
+  const responseDuration = Number.isFinite(responseStart) && Number.isFinite(responseEnd) && responseEnd > responseStart
+    ? responseEnd - responseStart
+    : Number(speedResult.finalAudioDuration || speedResult.audioDurationSec || speedResult.audioDuration);
+  const currentStart = Number(currentSegment.audioStartSec ?? currentSegment.startSec);
+  if (Number.isFinite(currentStart) && Number.isFinite(responseDuration) && responseDuration > 0) {
+    merged.audioEndSec = Number((currentStart + responseDuration).toFixed(3));
+  }
+
+  const previousFileSpeed = Number(currentSegment.audioFileSpeed || currentSegment.appliedSpeed || 1);
+  const nextFileSpeed = Number(speedResult.audioFileSpeed || speedResult.appliedSpeed || previousFileSpeed);
+  const offsetScale = previousFileSpeed / nextFileSpeed;
+  for (const field of ['audioOffset', 'audioTrimStartSec', 'audioTrimEndSec']) {
+    const currentValue = Number(currentSegment[field]);
+    if (Number.isFinite(currentValue) && Number.isFinite(offsetScale) && offsetScale > 0) {
+      merged[field] = Number((currentValue * offsetScale).toFixed(4));
+    }
+  }
+
+  return merged;
+}
+
+export function applySegmentSpeedDrafts(segments, drafts) {
+  if (!Array.isArray(segments) || !(drafts instanceof Map) || drafts.size === 0) return segments;
+  return segments.map((segment, index) => {
+    const previewSpeed = drafts.get(getSegmentSpeedDraftPreviewKey(segment, index));
+    if (!Number.isFinite(previewSpeed)) return segment;
+    return { ...segment, speed: previewSpeed, speedPending: true };
+  });
 }
 
 export function requiresPitchPreservingHtmlPlayback(segment) {

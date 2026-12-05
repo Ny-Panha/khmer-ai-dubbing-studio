@@ -219,6 +219,53 @@ test('autoAlign: restores full audio from a previous automatic trim without addi
   );
 });
 
+test('autoAlign: uses effective speed-adjusted duration instead of the original source duration', () => {
+  const segments = [
+    {
+      id: 8,
+      startSec: 10,
+      endSec: 12.2,
+      audioDurationSec: 2,
+      finalAudioDuration: 2,
+      rawAudioDur: 3,
+      originalAudioDuration: 3,
+      rawAudioDurationSec: 3,
+      audioFileDurationSec: 3,
+      audioFileSpeed: 1,
+      speed: 1.5,
+      speedPending: true,
+      userCustomSpeed: true,
+    },
+    { id: 9, startSec: 12.1, endSec: 13.1, audioDurationSec: 1 },
+  ];
+
+  const aligned = runAutoAlign(segments, 30);
+  assert.equal(aligned[0].audioEndSec, 12);
+  assert.equal(aligned[1].audioStartSec, 12.1, 'source duration must not cause a false overlap and ripple');
+  assert.equal(aligned[0].audioOverrun, false);
+});
+
+test('autoAlign: preserves the effective duration of a manually trimmed speed-adjusted clip', () => {
+  const aligned = runAutoAlign([
+    {
+      id: 10,
+      startSec: 10,
+      endSec: 11,
+      audioDurationSec: 1,
+      finalAudioDuration: 1,
+      rawAudioDurationSec: 3,
+      audioFileDurationSec: 3,
+      audioFileSpeed: 1,
+      speed: 1.5,
+      userTrimmed: true,
+    },
+    { id: 11, startSec: 11.1, endSec: 12.1, audioDurationSec: 1 },
+  ], 30);
+
+  assert.equal(aligned[0].audioEndSec, 11);
+  assert.equal(aligned[1].audioStartSec, 11.1, 'manual trims must not be expanded from the full source duration');
+});
+
 test('autoAlign reports adjacent overruns and warning clips while preserving an overrun manual anchor', () => {
   const segments = [
     { id: 102, startSec: 220, endSec: 221, audioDurationSec: 1.6, audioFile: '102.mp3' },

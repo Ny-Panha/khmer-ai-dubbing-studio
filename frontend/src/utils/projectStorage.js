@@ -1,4 +1,5 @@
 import { SCHEMA_VERSION } from './timestampUtils.js';
+import { mergeSegmentSpeedAudioResult } from './audioSyncUtils.js';
 import { syncSeriesApi, deleteEpisodeApi, persistTimelineOperationApi } from '../services/api.js';
 import { stripLogoSettings, stripCustomizeSettings } from './logoSettingsStorage.js';
 
@@ -1537,6 +1538,64 @@ export function saveTimelineOperationToLocalStorage(arg1, arg2, arg3) {
   episode.lastModified = Math.max(now, Number(episode.lastModified || 0) + 1);
   saveSeriesList(list);
   return timestamps;
+}
+
+export function saveSegmentSpeedResultToLocalStorage({
+  seriesId,
+  episodeId,
+  segmentId,
+  segmentUid,
+  expectedSpeed,
+  expectedText,
+  expectedAudioRef,
+  expectedVoiceId,
+  speedResult,
+} = {}) {
+  if (!seriesId || !episodeId || !speedResult) return false;
+  const list = loadSeriesList();
+  const series = list.find((entry) => String(entry.id) === String(seriesId));
+  const episode = series?.episodes?.find((entry) => String(entry.id) === String(episodeId));
+  const segments = episode?.scriptData?.segments;
+  if (!Array.isArray(segments)) return false;
+
+  const index = segments.findIndex((segment) => (
+    (segmentUid && String(segment?._uid) === String(segmentUid)) ||
+    (segmentId !== undefined && String(segment?.id ?? segment?.segmentId) === String(segmentId))
+  ));
+  if (index < 0) return false;
+
+  const current = segments[index];
+  const currentText = String(current.khmer || current.khmerText || current.khmerTranslatedText || '').trim();
+  const currentAudioRef = current.audioUrl || current.audioPath || current.audioFile;
+  const currentVoiceId = current.voiceId || current.khmerVoiceId || current.actualVoiceId ||
+    (current.speakerGender === 'FEMALE' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural');
+  if (
+    currentText !== expectedText ||
+    currentAudioRef !== expectedAudioRef ||
+    currentVoiceId !== expectedVoiceId ||
+    Math.abs(Number(current.speed) - Number(expectedSpeed)) >= 0.005
+  ) {
+    return false;
+  }
+
+  segments[index] = mergeSegmentSpeedAudioResult(current, speedResult);
+  const now = Date.now();
+  const updatedAt = Math.max(now, Number(episode.scriptData.updatedAt || 0) + 1);
+  episode.scriptData = { ...episode.scriptData, segments, updatedAt };
+  episode.audioOutdated = true;
+  episode.isAudioOutdated = true;
+  episode.fullAudioUrl = null;
+  episode.fullAudioPath = null;
+  const prevRenderedAt = Number(episode.renderedVideo?.renderedAt || 0);
+  episode.renderedVideo = null;
+  episode.renderInvalidatedAt = Math.max(
+    now,
+    Number(episode.renderInvalidatedAt || 0) + 1,
+    prevRenderedAt > 0 ? prevRenderedAt + 1 : 0
+  );
+  episode.lastModified = Math.max(now, Number(episode.lastModified || 0) + 1);
+  saveSeriesList(list);
+  return true;
 }
 
 const _suppressBackendSyncMap = new Map();

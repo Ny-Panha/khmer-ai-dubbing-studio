@@ -320,7 +320,10 @@ router.post("/audio/segment-speed", async (req, res) => {
       }
     };
     const rawText = String(segment.khmer || segment.khmerText || segment.khmerTranslatedText || segment.text || "");
+    const rawTextHash = computeTextSha256(rawText);
     const requestedVoice = segment.voiceId || segment.khmerVoiceId || segment.actualVoiceId;
+    const initialVoiceIdentity = requestedVoice ||
+      (segment.speakerGender === "FEMALE" ? "km-KH-SreymomNeural" : "km-KH-PisethNeural");
     const rawProvenance = rawAudioPath
       ? verifyAudioFileProvenance(
           rawAudioPath,
@@ -423,6 +426,7 @@ router.post("/audio/segment-speed", async (req, res) => {
     if (!audioOverrun) delete updatedSegment.overrunRatio;
 
     let persisted = false;
+    let responseSegment = updatedSegment;
     await withSeriesMetadataLock(cleanSeries, () => {
       if (segmentSpeedJobs.get(jobKey) !== jobSeq) return;
       persisted = updateSeriesMetadata(cleanSeries, (latestSeries) => {
@@ -435,7 +439,71 @@ router.post("/audio/segment-speed", async (req, res) => {
         ));
         if (latestIndex < 0 || segmentSpeedJobs.get(jobKey) !== jobSeq) return false;
 
-        latestSegments[latestIndex] = { ...latestSegments[latestIndex], ...updatedSegment };
+        const latestSegment = latestSegments[latestIndex];
+        const latestText = String(latestSegment.khmer || latestSegment.khmerText || latestSegment.khmerTranslatedText || latestSegment.text || "");
+        const latestVoice = latestSegment.voiceId || latestSegment.khmerVoiceId || latestSegment.actualVoiceId;
+        const latestVoiceIdentity = latestVoice ||
+          (latestSegment.speakerGender === "FEMALE" ? "km-KH-SreymomNeural" : "km-KH-PisethNeural");
+        const latestSpeed = Number(latestSegment.speed || latestSegment.appliedSpeed || latestSegment.audioFileSpeed || 1);
+        const initialSpeed = Number(segment.speed || segment.appliedSpeed || segment.audioFileSpeed || 1);
+        const initialAudioRef = segment.audioUrl || segment.audioPath || segment.audioFile;
+        const latestAudioRef = latestSegment.audioUrl || latestSegment.audioPath || latestSegment.audioFile;
+        if (
+          computeTextSha256(latestText) !== rawTextHash ||
+          latestVoiceIdentity !== initialVoiceIdentity ||
+          Math.abs(latestSpeed - initialSpeed) >= 0.005 ||
+          latestAudioRef !== initialAudioRef
+        ) {
+          return false;
+        }
+
+        const speedAudioFields = [
+          "audioPath", "audioFile", "audioUrl", "speed", "appliedSpeed", "audioFileSpeed",
+          "rawAudioDurationSec", "naturalAudioDuration", "audioFileDurationSec",
+          "audioDurationSec", "audioDuration", "finalAudioDuration", "originalAudioDuration",
+          "rawAudioDur", "audioOutdated", "speedPending", "textStatus",
+        ];
+        const mergedSegment = { ...latestSegment };
+        for (const field of speedAudioFields) {
+          if (updatedSegment[field] !== undefined) mergedSegment[field] = updatedSegment[field];
+        }
+
+        const latestStartSec = Number.isFinite(Number(latestSegment.audioStartSec))
+          ? Number(latestSegment.audioStartSec)
+          : (Number.isFinite(Number(latestSegment.startSec)) ? Number(latestSegment.startSec) : audioStartSec);
+        const latestEndSec = Number(latestSegment.audioEndSec);
+        const latestTrimmed = Boolean(latestSegment.audioTrimmed || latestSegment.userTrimmed);
+        const latestDuration = latestTrimmed && Number.isFinite(latestEndSec) && latestEndSec > latestStartSec
+          ? Math.min(rendered.finalDuration, (latestEndSec - latestStartSec) * previousFileSpeed / speed)
+          : rendered.finalDuration;
+        mergedSegment.audioStartSec = latestStartSec;
+        mergedSegment.audioEndSec = Number((latestStartSec + latestDuration).toFixed(3));
+
+        const offsetScale = previousFileSpeed / speed;
+        for (const field of ["audioOffset", "audioTrimStartSec", "audioTrimEndSec"]) {
+          const currentValue = Number(latestSegment[field]);
+          if (Number.isFinite(currentValue)) {
+            mergedSegment[field] = Number((currentValue * offsetScale).toFixed(4));
+          } else if (updatedSegment[field] !== undefined) {
+            mergedSegment[field] = updatedSegment[field];
+          }
+        }
+
+        const nextSpoken = latestSegments.slice(latestIndex + 1).find((candidate) =>
+          candidate && !candidate.muted && !candidate.isMuted &&
+          (candidate.audioUrl || candidate.audioPath || candidate.audioFile || Number(candidate.audioDurationSec) > 0)
+        );
+        const nextStartSec = nextSpoken
+          ? Number(nextSpoken.audioStartSec ?? nextSpoken.startSec)
+          : NaN;
+        const slotEndSec = Number.isFinite(nextStartSec) && nextStartSec > latestStartSec + 0.15
+          ? nextStartSec - 0.04
+          : (Number.isFinite(Number(latestSegment.endSec)) ? Number(latestSegment.endSec) + 0.05 : mergedSegment.audioEndSec);
+        mergedSegment.audioOverrun = mergedSegment.audioEndSec > slotEndSec;
+        if (!mergedSegment.audioOverrun) delete mergedSegment.overrunRatio;
+
+        latestSegments[latestIndex] = mergedSegment;
+        responseSegment = mergedSegment;
         latestEpisode.scriptData.updatedAt = Date.now();
         latestEpisode.audioOutdated = true;
         latestEpisode.isAudioOutdated = true;
@@ -456,7 +524,7 @@ router.post("/audio/segment-speed", async (req, res) => {
       try { fs.unlinkSync(outputPath); } catch (_) {}
       return res.json({ success: true, stale: true });
     }
-    return res.json({ success: true, segment: updatedSegment, audioOutdated: true });
+    return res.json({ success: true, segment: responseSegment, audioOutdated: true });
   } catch (error) {
     console.error(`[Audio Speed] Failed to update ${cleanSeries}/${cleanEpisode}/${segmentId ?? segmentUid}:`, error);
     if (outputPath) {

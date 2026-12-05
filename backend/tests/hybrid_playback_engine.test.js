@@ -27,6 +27,164 @@ test('playback engine keeps ordinary clips on Web Audio and pitch-preserving spe
   assert.equal(shouldUseHtmlAudioFallback(plan, 'suspended'), true);
 });
 
+test('live speed drafts route only the edited clip through pitch-preserving playback', async () => {
+  const { applySegmentSpeedDrafts, getSegmentPlaybackEnginePlan } =
+    await import(pathToFileURL(sourcePath).href);
+  const { getSegmentSpeedDraftPreviewKey } =
+    await import(pathToFileURL(path.resolve(__dirname, '../../frontend/src/utils/sliderDraftPreview.js')).href);
+  const segments = [
+    { id: 'before', speed: 1, audioFileSpeed: 1 },
+    { id: 'draft', speed: 1, audioFileSpeed: 1 },
+    { id: 'after', speed: 1, audioFileSpeed: 1 },
+  ];
+
+  const previewSegments = applySegmentSpeedDrafts(
+    segments,
+    new Map([[getSegmentSpeedDraftPreviewKey(segments[1], 1), 1.5]])
+  );
+  const plan = getSegmentPlaybackEnginePlan(previewSegments, true, true);
+
+  assert.equal(segments[1].speed, 1, 'draft speed must not mutate persisted timeline state');
+  assert.equal(previewSegments[1].speed, 1.5);
+  assert.equal(previewSegments[1].speedPending, true);
+  assert.deepEqual(plan.webAudioSegments.map((segment) => segment.id), ['before', 'after']);
+  assert.deepEqual(plan.htmlAudioSegments.map((segment) => segment.id), ['draft']);
+});
+
+test('speed API responses merge audio fields without reverting newer timeline edits', async () => {
+  const { mergeSegmentSpeedAudioResult } = await import(pathToFileURL(sourcePath).href);
+  const current = {
+    id: 'clip-7',
+    startSec: 20,
+    endSec: 23,
+    audioStartSec: 20,
+    audioEndSec: 23,
+    duration: 3,
+    trackRow: 2,
+    userShifted: true,
+    ttsStatus: 'warning',
+    audioOffset: 1,
+    audioFileSpeed: 1,
+    speed: 2,
+    speedPending: true,
+  };
+  const staleResponse = {
+    startSec: 2,
+    endSec: 5,
+    audioStartSec: 2,
+    audioEndSec: 3,
+    trackRow: 0,
+    userShifted: false,
+    ttsStatus: 'ready',
+    audioOffset: 0.5,
+    audioFileSpeed: 2,
+    speed: 2,
+    appliedSpeed: 2,
+    audioDurationSec: 1,
+    finalAudioDuration: 1,
+    audioUrl: '/uploads/retimed.mp3',
+    speedPending: false,
+  };
+
+  const merged = mergeSegmentSpeedAudioResult(current, staleResponse);
+
+  assert.equal(merged.audioUrl, '/uploads/retimed.mp3');
+  assert.equal(merged.startSec, 20);
+  assert.equal(merged.audioStartSec, 20);
+  assert.equal(merged.audioEndSec, 21);
+  assert.equal(merged.trackRow, 2);
+  assert.equal(merged.userShifted, true);
+  assert.equal(merged.ttsStatus, 'warning');
+  assert.equal(merged.audioOffset, 0.5);
+});
+
+test('speed response updates only its audio fields in the latest local episode snapshot', async () => {
+  const projectStorage = await import(pathToFileURL(
+    path.resolve(__dirname, '../../frontend/src/utils/projectStorage.js')
+  ).href);
+  const originalStorage = global.localStorage;
+  const values = new Map();
+  global.localStorage = {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: (key) => values.delete(key),
+  };
+  const seriesId = 'speed-local-storage-test';
+  const episodeId = 'episode-1';
+  const originalAudioRef = '/uploads/original.mp3';
+  global.localStorage.setItem(projectStorage.STORAGE_ACTIVE_EPISODE_ID_KEY, episodeId);
+  global.localStorage.setItem(projectStorage.STORAGE_SERIES_LIST_KEY, JSON.stringify([{
+    id: seriesId,
+    episodes: [{
+      id: episodeId,
+      fullAudioUrl: '/uploads/master.mp3',
+      scriptData: {
+        updatedAt: 1,
+        segments: [{
+          id: 'clip-7',
+          startSec: 20,
+          endSec: 23,
+          audioStartSec: 20,
+          audioEndSec: 23,
+          audioDurationSec: 3,
+          trackRow: 2,
+          userShifted: true,
+          ttsStatus: 'warning',
+          audioUrl: originalAudioRef,
+          audioOffset: 1,
+          speed: 2,
+          audioFileSpeed: 1,
+          khmer: 'សំឡេងសាកល្បង',
+          voiceId: 'km-KH-PisethNeural',
+        }],
+      },
+    }],
+  }]));
+
+  try {
+    const saved = projectStorage.saveSegmentSpeedResultToLocalStorage({
+      seriesId,
+      episodeId,
+      segmentId: 'clip-7',
+      expectedSpeed: 2,
+      expectedText: 'សំឡេងសាកល្បង',
+      expectedAudioRef: originalAudioRef,
+      expectedVoiceId: 'km-KH-PisethNeural',
+      speedResult: {
+        audioUrl: '/uploads/retimed.mp3',
+        audioDurationSec: 1.5,
+        finalAudioDuration: 1.5,
+        speed: 2,
+        audioFileSpeed: 2,
+      },
+    });
+    assert.equal(saved, true);
+
+    const series = JSON.parse(global.localStorage.getItem(projectStorage.STORAGE_SERIES_LIST_KEY));
+    const segment = series[0].episodes[0].scriptData.segments[0];
+    assert.equal(segment.audioUrl, '/uploads/retimed.mp3');
+    assert.equal(segment.audioStartSec, 20);
+    assert.equal(segment.audioEndSec, 21.5);
+    assert.equal(segment.trackRow, 2);
+    assert.equal(segment.userShifted, true);
+    assert.equal(segment.ttsStatus, 'warning');
+    assert.equal(segment.audioOffset, 0.5);
+
+    assert.equal(projectStorage.saveSegmentSpeedResultToLocalStorage({
+      seriesId,
+      episodeId,
+      segmentId: 'clip-7',
+      expectedSpeed: 1,
+      expectedText: 'សំឡេងសាកល្បង',
+      expectedAudioRef: originalAudioRef,
+      expectedVoiceId: 'km-KH-PisethNeural',
+      speedResult: { audioUrl: '/uploads/stale.mp3' },
+    }), false, 'a stale response must not overwrite a newer local audio source');
+  } finally {
+    global.localStorage = originalStorage;
+  }
+});
+
 test('playback selects HTML audio when Web Audio is unavailable', async () => {
   const { getSegmentPlaybackEnginePlan } = await import(pathToFileURL(sourcePath).href);
   const segments = [{ id: 'voice', audioUrl: '/voice.mp3' }];

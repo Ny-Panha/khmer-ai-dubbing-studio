@@ -15,6 +15,7 @@ import {
   parseTimeToSeconds,
   formatMinSec,
   getSegmentAudioDuration,
+  getSegmentTimelineDuration,
   hasSegmentAudio,
 } from './timestampUtils.js';
 
@@ -1037,7 +1038,7 @@ export function autoAlign(state, { options = {} }) {
     const anchorRow = typeof seg.trackRow === 'number' ? Math.max(0, seg.trackRow) : 0;
     const anchorStart = seg._sortStart;
     const fallbackSpan = Math.max(0.35, seg._canonicalEnd - seg._canonicalStart);
-    const rawAudioDur = getSegmentAudioDuration(seg, fallbackSpan);
+    const rawAudioDur = getSegmentTimelineDuration(seg, fallbackSpan);
     const anchorEnd = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > anchorStart)
       ? r2(seg.audioEndSec)
       : ((typeof seg.endSec === 'number' && !isNaN(seg.endSec) && seg.endSec > anchorStart)
@@ -1073,18 +1074,14 @@ export function autoAlign(state, { options = {} }) {
     const isUserShifted = Boolean(seg.userShifted);
 
     const fallbackSubtitleSpan = Math.max(0.35, (seg._canonicalEnd || 0) - (seg._canonicalStart || 0));
-    const rawAudioDur = getSegmentAudioDuration(seg, fallbackSubtitleSpan);
-    const effectiveDur = Math.max(
-      0.35,
-      seg.userTrimmed && Number.isFinite(seg.audioDurationSec) && seg.audioDurationSec > 0
-        ? seg.audioDurationSec
-        : rawAudioDur
-    );
+    const rawAudioDur = getSegmentTimelineDuration(seg, fallbackSubtitleSpan);
+    const effectiveDur = Math.max(0.35, rawAudioDur);
     const wasAutoAlignTrimmed = Boolean(
       !seg.userTrimmed
       && seg.audioTrimmed
       && Number.isFinite(seg.rawAudioDur)
       && seg.rawAudioDur > (Number.isFinite(seg.audioDurationSec) ? seg.audioDurationSec : 0) + 0.01
+      && (!Number.isFinite(seg.finalAudioDuration) || seg.finalAudioDuration >= seg.rawAudioDur - 0.01)
     );
 
     if (isUserShifted) {

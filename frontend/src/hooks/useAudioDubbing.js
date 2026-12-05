@@ -9,12 +9,17 @@ import {
   retranslateSegmentApi,
   rescanCharactersApi,
 } from '../services/api';
-import { saveTimelineOperationToLocalStorage, suppressNextBackendSync } from '../utils/projectStorage';
+import {
+  saveSegmentSpeedResultToLocalStorage,
+  saveTimelineOperationToLocalStorage,
+  suppressNextBackendSync,
+} from '../utils/projectStorage';
 import { getSpeakerId, detectSpeakerGender } from '../utils/speakerUtils';
 import { formatTimecode, parseTimeToSeconds } from '../utils/timestampUtils';
 import { splitKhmerTextIntoHalves } from '../utils/khmerTextSplitter';
 import { cleanKhmerText } from '../utils/khmerTextSplitter';
 import { subscribeToStepProgress } from '../services/stepProgressStream';
+import { mergeSegmentSpeedAudioResult } from '../utils/audioSyncUtils';
 import {
   normalizeVoiceSpeedKey,
   normalizeEffectConfigKey,
@@ -999,17 +1004,20 @@ const FALLBACK_VOICE_CATALOG = {
 
   // Existing audio uses an immediate non-destructive speed edit; clips without audio keep the TTS path.
   const handleUpdateSegmentSpeed = async (segIdOrIndex, newSpeed, autoRegen = true, targetIndex = null, options = {}) => {
-    if (!scriptData?.segments) return;
-    const segIdx = typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < scriptData.segments.length
+    const currentScript = scriptDataRef.current || scriptData;
+    const currentSegments = currentScript?.segments;
+    if (!Array.isArray(currentSegments)) return;
+    const segIdx = typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < currentSegments.length
       ? targetIndex
-      : scriptData.segments.findIndex((s, idx) => 
+      : currentSegments.findIndex((s, idx) =>
           s.id === segIdOrIndex || idx === segIdOrIndex || 
           String(s.id) === String(segIdOrIndex) || String(idx) === String(segIdOrIndex)
         );
     if (segIdx === -1) return;
 
-    const targetSeg = scriptData.segments[segIdx];
-    const targetVoiceId = targetSeg.voiceId || (targetSeg.speakerGender === 'FEMALE' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural');
+    const targetSeg = currentSegments[segIdx];
+    const targetVoiceId = targetSeg.voiceId || targetSeg.khmerVoiceId || targetSeg.actualVoiceId ||
+      (targetSeg.speakerGender === 'FEMALE' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural');
 
     // Manual Clip Speed ALWAYS wins over Auto-Fit (including explicit 1.0x so Auto-Fit cannot silently re-stretch it)
     const customFlag = true;
@@ -1046,25 +1054,39 @@ const FALLBACK_VOICE_CATALOG = {
         targetSeg.naturalAudioDuration ||
         (Number(targetSeg.finalAudioDuration || targetSeg.audioDurationSec || targetSeg.audioDuration || targetSeg.rawAudioDur || 0) * currentAudioFileSpeed)
       );
-      const effectiveDuration = rawAudioDurationSec > 0
+      let effectiveDuration = rawAudioDurationSec > 0
         ? Number((rawAudioDurationSec / normalizedSpeed).toFixed(4))
         : Number(targetSeg.finalAudioDuration || targetSeg.audioDurationSec || targetSeg.audioDuration || 0);
-      const audioEndSec = Number((startSec + effectiveDuration).toFixed(3));
-      const nextSpoken = scriptData.segments.slice(segIdx + 1).find((segment) =>
-        segment && !segment.muted && !segment.isMuted &&
-        (segment.audioUrl || segment.audioPath || segment.audioFile || Number(segment.audioDurationSec) > 0)
-      );
-      const nextStartSec = nextSpoken
-        ? Number(nextSpoken.audioStartSec ?? nextSpoken.startSec)
-        : NaN;
-      const slotEndSec = Number.isFinite(nextStartSec) && nextStartSec > startSec + 0.15
-        ? nextStartSec - 0.04
-        : (Number.isFinite(Number(targetSeg.endSec)) ? Number(targetSeg.endSec) + 0.05 : audioEndSec);
-      const audioOverrun = audioEndSec > slotEndSec;
+      if (
+        (targetSeg.audioTrimmed || targetSeg.userTrimmed) &&
+        Number.isFinite(Number(targetSeg.audioEndSec)) &&
+        Number(targetSeg.audioEndSec) > startSec
+      ) {
+        const preservedTrimDuration = (Number(targetSeg.audioEndSec) - startSec) * currentAudioFileSpeed / normalizedSpeed;
+        effectiveDuration = Math.min(effectiveDuration, preservedTrimDuration);
+      }
       const segKey = String(targetSeg._uid || targetSeg.id || segIdx);
       segmentRegenSeqRef.current[segKey] = (segmentRegenSeqRef.current[segKey] || 0) + 1;
-      const updatedSeg = {
-        ...targetSeg,
+      const targetIdentity = String(targetSeg._uid || targetSeg.id || targetSeg.segmentId || segIdx);
+      const matchesTarget = (segment, index) => (
+        targetSeg._uid
+          ? String(segment?._uid) === String(targetSeg._uid)
+          : String(segment?.id ?? segment?.segmentId ?? index) === targetIdentity
+      );
+      const recomputeAudioOverrun = (segment, segments, index) => {
+        const segmentStart = Number(segment.audioStartSec ?? segment.startSec ?? startSec);
+        const segmentEnd = Number(segment.audioEndSec);
+        const nextSpoken = segments.slice(index + 1).find((item) =>
+          item && !item.muted && !item.isMuted &&
+          (item.audioUrl || item.audioPath || item.audioFile || Number(item.audioDurationSec) > 0)
+        );
+        const nextStart = nextSpoken ? Number(nextSpoken.audioStartSec ?? nextSpoken.startSec) : NaN;
+        const slotEnd = Number.isFinite(nextStart) && nextStart > segmentStart + 0.15
+          ? nextStart - 0.04
+          : (Number.isFinite(Number(segment.endSec)) ? Number(segment.endSec) + 0.05 : segmentEnd);
+        return segmentEnd > slotEnd;
+      };
+      const speedPatch = {
         speed: normalizedSpeed,
         appliedSpeed: normalizedSpeed,
         audioFileSpeed: Number.isFinite(currentAudioFileSpeed) && currentAudioFileSpeed > 0 ? currentAudioFileSpeed : 1.0,
@@ -1073,27 +1095,45 @@ const FALLBACK_VOICE_CATALOG = {
         audioDurationSec: effectiveDuration,
         audioDuration: effectiveDuration,
         finalAudioDuration: effectiveDuration,
-        audioEndSec,
-        audioOverrun,
         userCustomSpeed: true,
         audioOutdated: false,
         speedPending: Math.abs(currentAudioFileSpeed - normalizedSpeed) >= 0.005,
         speedEditNeedsSave: options.persist === false,
         textStatus: 'ready',
       };
-      if (!audioOverrun) delete updatedSeg.overrunRatio;
-      delete updatedSeg.waveformDuration;
-      delete updatedSeg.peaksDuration;
-      delete updatedSeg.peaks;
-      delete updatedSeg.waveform;
-
-      const newSegments = [...scriptData.segments];
-      newSegments[segIdx] = updatedSeg;
-      setScriptData((prev) => (prev ? {
+      const applySpeedPatch = (segments) => {
+        if (!Array.isArray(segments)) return segments;
+        const index = segments.findIndex(matchesTarget);
+        if (index < 0) return segments;
+        const current = segments[index];
+        const currentStart = Number(current.audioStartSec ?? current.startSec ?? startSec);
+        const audioEndSec = Number((currentStart + effectiveDuration).toFixed(3));
+        const updated = {
+          ...current,
+          ...speedPatch,
+          audioEndSec,
+          audioOverrun: false,
+        };
+        updated.audioOverrun = recomputeAudioOverrun(updated, segments, index);
+        if (!updated.audioOverrun) delete updated.overrunRatio;
+        delete updated.waveformDuration;
+        delete updated.peaksDuration;
+        delete updated.peaks;
+        delete updated.waveform;
+        const result = [...segments];
+        result[index] = updated;
+        return result;
+      };
+      const updatedAt = Date.now();
+      const latestScript = scriptDataRef.current || currentScript;
+      const newSegments = applySpeedPatch(latestScript.segments);
+      const updatedScript = { ...latestScript, segments: newSegments, updatedAt };
+      scriptDataRef.current = updatedScript;
+      setScriptData((prev) => prev ? {
         ...prev,
-        segments: newSegments,
-        updatedAt: Date.now(),
-      } : prev));
+        segments: applySpeedPatch(prev.segments),
+        updatedAt,
+      } : prev);
       invalidateRendered();
       setAudioGenerated(true);
       setFullAudioUrl(null);
@@ -1103,7 +1143,7 @@ const FALLBACK_VOICE_CATALOG = {
       if (options.persist !== false && seriesId && episodeId) {
         saveTimelineOperationToLocalStorage(seriesId, episodeId, {
           segments: newSegments,
-          updatedAt: Date.now(),
+          updatedAt,
         });
         const timerKey = String(targetSeg._uid || targetSeg.id || segIdx);
         if (speedSaveTimersRef.current[timerKey]) {
@@ -1123,33 +1163,67 @@ const FALLBACK_VOICE_CATALOG = {
             const latestSegments = scriptDataRef.current?.segments;
             if (!Array.isArray(latestSegments)) return;
             const responseIdx = latestSegments.findIndex((segment, idx) =>
-              (targetSeg._uid && String(segment._uid) === String(targetSeg._uid)) ||
-              String(segment.id ?? segment.segmentId ?? idx) === String(targetSeg.id ?? targetSeg.segmentId ?? segIdx)
+              matchesTarget(segment, idx)
             );
             if (responseIdx < 0 || Math.abs(Number(latestSegments[responseIdx].speed) - normalizedSpeed) >= 0.005) return;
-            const responseSegments = [...latestSegments];
-            responseSegments[responseIdx] = { ...responseSegments[responseIdx], ...result.segment };
-            saveTimelineOperationToLocalStorage(seriesId, episodeId, {
+            const latestSegment = latestSegments[responseIdx];
+            const sourceText = String(targetSeg.khmer || targetSeg.khmerText || targetSeg.khmerTranslatedText || '').trim();
+            const sourceAudioRef = targetSeg.audioUrl || targetSeg.audioPath || targetSeg.audioFile;
+            const isSameAudioSource = (current) => {
+              const currentText = String(current.khmer || current.khmerText || current.khmerTranslatedText || '').trim();
+              const currentAudioRef = current.audioUrl || current.audioPath || current.audioFile;
+              const currentVoiceId = current.voiceId || current.khmerVoiceId || current.actualVoiceId ||
+                (current.speakerGender === 'FEMALE' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural');
+              return currentText === sourceText &&
+                currentAudioRef === sourceAudioRef &&
+                currentVoiceId === targetVoiceId &&
+                Math.abs(Number(current.speed) - normalizedSpeed) < 0.005;
+            };
+            if (!isSameAudioSource(latestSegment)) return;
+            const applySpeedResult = (segments) => {
+              if (!Array.isArray(segments)) return segments;
+              const index = segments.findIndex(matchesTarget);
+              if (index < 0) return segments;
+              if (!isSameAudioSource(segments[index])) return segments;
+              const mergedSegment = mergeSegmentSpeedAudioResult(segments[index], result.segment);
+              mergedSegment.audioOverrun = recomputeAudioOverrun(mergedSegment, segments, index);
+              if (!mergedSegment.audioOverrun) delete mergedSegment.overrunRatio;
+              const responseSegments = [...segments];
+              responseSegments[index] = mergedSegment;
+              return responseSegments;
+            };
+            const responseSegments = applySpeedResult(latestSegments);
+            const responseUpdatedAt = Date.now();
+            scriptDataRef.current = {
+              ...(scriptDataRef.current || currentScript),
               segments: responseSegments,
-              updatedAt: Date.now(),
+              updatedAt: responseUpdatedAt,
+            };
+            saveSegmentSpeedResultToLocalStorage({
+              seriesId,
+              episodeId,
+              segmentId: targetSeg.id ?? targetSeg.segmentId ?? segIdx,
+              segmentUid: targetSeg._uid,
+              expectedSpeed: normalizedSpeed,
+              expectedText: sourceText,
+              expectedAudioRef: sourceAudioRef,
+              expectedVoiceId: targetVoiceId,
+              speedResult: result.segment,
             });
             setScriptData((prev) => {
               if (!prev || !Array.isArray(prev.segments)) return prev;
               const currentIdx = prev.segments.findIndex((segment, idx) =>
-                (targetSeg._uid && String(segment._uid) === String(targetSeg._uid)) ||
-                String(segment.id ?? segment.segmentId ?? idx) === String(targetSeg.id ?? targetSeg.segmentId ?? segIdx)
+                matchesTarget(segment, idx)
               );
               if (currentIdx < 0 || Math.abs(Number(prev.segments[currentIdx].speed) - normalizedSpeed) >= 0.005) return prev;
-              const currentSegments = [...prev.segments];
-              currentSegments[currentIdx] = { ...currentSegments[currentIdx], ...result.segment };
-              return { ...prev, segments: currentSegments, updatedAt: Date.now() };
+              return { ...prev, segments: applySpeedResult(prev.segments), updatedAt: responseUpdatedAt };
             });
           } catch (persistErr) {
             console.warn('[useAudioDubbing] Failed to persist clip speed update:', persistErr?.message || persistErr);
           }
         }, 300);
       }
-      return updatedSeg;
+      return newSegments[segIdx];
     }
 
     const currentKhmerText = (targetSeg.khmer || targetSeg.khmerText || targetSeg.khmerTranslatedText || '').trim();
