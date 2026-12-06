@@ -208,7 +208,7 @@ test('Turbo Demucs & Clean BGM Speed Optimization (Steps 1–3)', async (t) => {
   });
 
   await t.test('Step 2c & Step 3: audioRoutes.js, audioApi.js, DubbingRunnerContext, DubbingStepCardsBar & GeminiRouteModal wire Speed Mode Pill cleanly', () => {
-    const audioRoutes = fs.readFileSync(path.join(__dirname, '../routes/audioRoutes.js'), 'utf8');
+    const audioRoutes = fs.readFileSync(path.join(__dirname, '../routes/audio/audioSeparationRoutes.js'), 'utf8');
     assert.match(audioRoutes, /separationPreset\s*=\s*['"]turbo['"]/);
     assert.match(audioRoutes, /findAnyCachedSeparationDir/);
 

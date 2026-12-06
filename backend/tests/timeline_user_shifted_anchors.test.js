@@ -131,14 +131,14 @@ test('4. Reset Timing is completely deleted — zero case-insensitive hits for r
 });
 
 test('5. Backend sync-timeline-audio persists userShifted + trackRow + startSec on BOTH cache-hit and post-sync paths', () => {
-  const audioRoutesPath = path.join(ROOT_DIR, 'backend', 'routes', 'audioRoutes.js');
+  const audioRoutesPath = path.join(ROOT_DIR, 'backend', 'routes', 'audio', 'audioWaveformAndSyncRoutes.js');
   const src = fs.readFileSync(audioRoutesPath, 'utf8');
 
-  assert.match(src, /const persistSyncedSegmentsToSeriesJson = async \(\) =>/);
-  const calls = src.match(/await persistSyncedSegmentsToSeriesJson\(\);/g) || [];
+  assert.match(src, /async function persistSyncedSegmentsToSeriesJson\(/);
+  const calls = src.match(/await persistSyncedSegmentsToSeriesJson\(/g) || [];
   assert.ok(calls.length >= 2, `Expected persistSyncedSegmentsToSeriesJson to be called on cache-hit AND post-sync (found ${calls.length})`);
   assert.match(src, /userShifted:\s*Boolean\(updated\.userShifted\)/);
-  assert.match(src, /startSec:\s*typeof updated\.startSec === "number"/);
+  assert.match(src, /startSec:\s*pickNumberField\(updated\.startSec/);
 });
 
 test('6. releaseSegmentFromManual clears userShifted & trackRow for ONLY that segment, does NOT auto-align yet, and subsequent autoAlign snaps it back to slot without overlapping #2/#3', () => {

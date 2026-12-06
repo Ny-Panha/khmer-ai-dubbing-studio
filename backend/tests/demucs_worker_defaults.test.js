@@ -85,7 +85,7 @@ test('Demucs Worker Defaults & Service Inheritance', async (t) => {
   });
 
   await t.test('5. audioRoutes.js streams keep-alive headers & heartbeat on /audio/separate', () => {
-    const routeSrc = fs.readFileSync(path.join(__dirname, '../routes/audioRoutes.js'), 'utf8');
+    const routeSrc = fs.readFileSync(path.join(__dirname, '../routes/audio/audioSeparationRoutes.js'), 'utf8');
     assert.strictEqual(routeSrc.includes('res.flushHeaders'), true, 'must flush headers early to avoid net::ERR_EMPTY_RESPONSE');
     assert.strictEqual(routeSrc.includes('heartbeatTimer'), true, 'must keep HTTP socket alive during long CPU runs');
     assert.strictEqual(routeSrc.includes('isSeparationBusy'), true, 'must check busy lock before sending 200 stream headers');

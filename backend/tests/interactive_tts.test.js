@@ -73,7 +73,7 @@ test('interactive frontend abort does not retry POST', async () => {
 });
 test('server single flight shares active synthesis and allows retry after failure', async () => {
   const run = vm.runInNewContext(
-    extract(read('backend/routes/audioRoutes.js'), 'const interactiveSingleJobs', 'function countUniqueSegmentMp3s') + '\nsingleFlightInteractiveTts;',
+    extract(read('backend/routes/audio/audioHelpers.js'), 'const interactiveSingleJobs', 'function countUniqueSegmentMp3s') + '\nsingleFlightInteractiveTts;',
     { AbortController }
   );
   let calls=0, release;
@@ -89,7 +89,7 @@ test('server single flight shares active synthesis and allows retry after failur
 });
 test('server single flight cancels shared synthesis only after all requesters disconnect', async () => {
   const run = vm.runInNewContext(
-    extract(read('backend/routes/audioRoutes.js'), 'const interactiveSingleJobs', 'function countUniqueSegmentMp3s') + '\nsingleFlightInteractiveTts;',
+    extract(read('backend/routes/audio/audioHelpers.js'), 'const interactiveSingleJobs', 'function countUniqueSegmentMp3s') + '\nsingleFlightInteractiveTts;',
     { AbortController }
   );
   let calls = 0, release, sharedSignal;

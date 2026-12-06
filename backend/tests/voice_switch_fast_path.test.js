@@ -35,7 +35,11 @@ describe('Single-Segment Voice Switch Fast Path & Honest Generating Status', () 
   });
 
   it('2. Backend /api/generate-audio honors skipPeerDiskScan, persists speakerUpdate, and unlinks stale master narration', () => {
-    const routeSrc = fs.readFileSync(path.join(rootDir, 'backend/routes/audioRoutes.js'), 'utf8').replace(/\r\n/g, '\n');
+    const routeSrc = (
+      fs.readFileSync(path.join(rootDir, 'backend/routes/audio/ttsSingleSegmentHelpers.js'), 'utf8') +
+      '\n' +
+      fs.readFileSync(path.join(rootDir, 'backend/routes/audio/ttsSingleSegmentHandler.js'), 'utf8')
+    ).replace(/\r\n/g, '\n');
     assert.ok(routeSrc.includes('if (req.body.skipPeerDiskScan)'), 'Route must support skipPeerDiskScan fast path');
     assert.ok(routeSrc.includes('req.body.speakerUpdate'), 'Route must persist speakerUpdate atomically in series.json');
     assert.ok(routeSrc.includes('staleMasterPath') && routeSrc.includes('fs.promises.unlink(staleMasterPath)'), 'Route must invalidate stale master narration asynchronously');

@@ -1,0 +1,197 @@
+const fs = require("fs");
+const path = require("path");
+const {
+  hasUnresolvedCharacterVoiceConflict,
+  computeMasterAudioSignature,
+} = require("../../services/ttsService");
+const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText } = require("../../utils/translationQuality");
+const { createSynchronizedNarrationAudio, parseTimeToSec } = require("../../services/ffmpegService");
+const { withSeriesMetadataLock, updateSeriesMetadata } = require("../../services/episodeService");
+const {
+  getUploadsDir,
+  activeBatchStages,
+  publishTtsStepProgress,
+  isSpokenSegment,
+  invalidateEpisodeRenderCache,
+  getRawSegmentText,
+} = require("./audioHelpers");
+
+function readRecordedMasterSignature(fullAudioPath, isEpisode, cleanSeries, cleanEpisode) {
+  const sigPath = `${fullAudioPath}.sig`;
+  if (fs.existsSync(sigPath)) {
+    return fs.readFileSync(sigPath, "utf8").trim();
+  }
+  if (!isEpisode || !cleanSeries || !cleanEpisode) return null;
+  try {
+    const metaPath = path.join(getUploadsDir(), "projects", cleanSeries, "series.json");
+    if (!fs.existsSync(metaPath)) return null;
+    const seriesMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
+    return targetEp?.masterAudioSignature || null;
+  } catch (_err) {
+    return null;
+  }
+}
+
+function buildSyncSegmentStartSec(seg, idx) {
+  if (typeof seg.audioStartSec === "number" && !isNaN(seg.audioStartSec)) return seg.audioStartSec;
+  if (typeof seg.startSec === "number" && !isNaN(seg.startSec)) return seg.startSec;
+  return parseTimeToSec(seg.start, idx * 4);
+}
+
+async function persistImmediateBatchSegments(dirCtx, updatedSegments, hasAnyFailures) {
+  const { cleanSeries, cleanEpisode, isEpisode } = dirCtx;
+  if (!isEpisode || !cleanSeries || !cleanEpisode) return;
+  try {
+    const metaPath = path.join(getUploadsDir(), "projects", cleanSeries, "series.json");
+    await withSeriesMetadataLock(cleanSeries, () => {
+      if (!fs.existsSync(metaPath)) return;
+      updateSeriesMetadata(cleanSeries, (seriesMeta) => {
+        const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
+        if (!targetEp) return false;
+        if (!targetEp.scriptData) targetEp.scriptData = {};
+        if (Array.isArray(targetEp.scriptData.segments) && targetEp.scriptData.segments.length > updatedSegments.length) {
+          const updatedMap = new Map(updatedSegments.map((s) => [String(s.id ?? s.index), s]));
+          targetEp.scriptData.segments = targetEp.scriptData.segments.map((s) => updatedMap.get(String(s.id ?? s.index)) || s);
+        } else {
+          targetEp.scriptData.segments = updatedSegments;
+        }
+        targetEp.scriptData.hasScript = targetEp.scriptData.segments.length > 0;
+        targetEp.scriptData.totalSegments = targetEp.scriptData.segments.length;
+        targetEp.scriptData.updatedAt = Date.now();
+        targetEp.audioGenerated = !hasAnyFailures && updatedSegments.some((s) => s.audioGenerated && !s._failed);
+        targetEp.audioOutdated = hasAnyFailures;
+        targetEp.hasAudio = updatedSegments.some((s) => s.audioPath && fs.existsSync(s.audioPath));
+        invalidateEpisodeRenderCache(targetEp);
+        console.log(`[TTS] Immediately persisted ${targetEp.scriptData.segments.length} segments with audio to series.json for episode ${cleanEpisode}`);
+        return true;
+      });
+    });
+  } catch (saveErr) {
+    console.warn("[TTS] Error saving updated segments to series.json:", saveErr.message);
+  }
+}
+
+function isSegmentReadyForMasterSync(s) {
+  if (shouldSkipNonSpeechTts(s) || hasUnresolvedCharacterVoiceConflict(s)) return false;
+  if (!validateKhmerAcknowledgment(getRawSegmentText(s), getSegmentChineseText(s), s).valid) return false;
+  return Boolean(s.audioPath && s.ttsStatus !== "empty_text" && fs.existsSync(s.audioPath));
+}
+
+async function syncBatchMasterNarration(params) {
+  const { updatedSegments, fullAudioPath, dirCtx, forceRegen, hasAnyFailures, newlySynthesizedCount, reusedCount, batchKey, totalCount } = params;
+  const { cleanSeries, cleanEpisode, isEpisode } = dirCtx;
+  const syncSegments = updatedSegments.filter(isSegmentReadyForMasterSync).map((s, idx) => ({
+    ...s,
+    audioPath: s.audioPath,
+    startSec: buildSyncSegmentStartSec(s, idx),
+  }));
+  const currentMasterSig = computeMasterAudioSignature(syncSegments);
+  const recordedMasterSig = readRecordedMasterSignature(fullAudioPath, isEpisode, cleanSeries, cleanEpisode);
+  const isMasterSigValid = Boolean(currentMasterSig && recordedMasterSig === currentMasterSig);
+
+  if (!forceRegen && !hasAnyFailures && newlySynthesizedCount === 0 && fs.existsSync(fullAudioPath) && fs.statSync(fullAudioPath).size > 1000 && isMasterSigValid) {
+    console.log(`[TTS] ⚡ Master Audio Signature matched (${currentMasterSig.substring(0, 8)}) and all ${reusedCount} clips verified. Skipping redundant master audio merge.`);
+    return { narrationSynced: true, masterAudioMergeMs: 0, currentMasterSig };
+  }
+  if (syncSegments.length === 0) {
+    return { narrationSynced: false, masterAudioMergeMs: 0, currentMasterSig };
+  }
+
+  activeBatchStages.set(batchKey, { stage: "syncing", total: totalCount });
+  publishTtsStepProgress(cleanSeries, cleanEpisode, {
+    stage: "syncing",
+    progress: 98,
+    current: totalCount,
+    total: totalCount,
+    message: "Master audio sync",
+  });
+  const mergeStart = Date.now();
+  try {
+    await createSynchronizedNarrationAudio(syncSegments, fullAudioPath);
+    const narrationSynced = fs.existsSync(fullAudioPath);
+    if (narrationSynced && currentMasterSig) {
+      try {
+        fs.writeFileSync(`${fullAudioPath}.sig`, currentMasterSig, "utf8");
+      } catch (_err) {
+        // Non-fatal signature cache write
+      }
+    }
+    return { narrationSynced, masterAudioMergeMs: Date.now() - mergeStart, currentMasterSig };
+  } catch (syncErr) {
+    console.warn("[TTS] Could not build master narration audio:", syncErr.message);
+    return { narrationSynced: false, masterAudioMergeMs: 0, currentMasterSig };
+  }
+}
+
+function hasMissingOrErrorAudioState(s) {
+  if (s.audioOutdated || s.ttsStatus === "outdated" || s.ttsStatus === "error") return true;
+  if (s.status === "tts_error" || s.error || s._failed) return true;
+  return !s.audioPath || !fs.existsSync(s.audioPath);
+}
+
+function isSpokenSegmentUnhealthy(s) {
+  return isSpokenSegment(s) && hasMissingOrErrorAudioState(s);
+}
+
+function mergeUpdatedSegmentsIntoEpisode(targetEp, updatedSegments) {
+  if (!Array.isArray(updatedSegments) || updatedSegments.length === 0) return;
+  if (!Array.isArray(targetEp.scriptData?.segments)) return;
+  const segMap = new Map(updatedSegments.map((s) => [String(s.id), s]));
+  targetEp.scriptData.segments = targetEp.scriptData.segments.map((s) => {
+    const fresh = segMap.get(String(s.id));
+    return fresh ? { ...s, ...fresh } : s;
+  });
+}
+
+function applyFinalBatchMetadataToEpisode(targetEp, updatedSegments, fullAudioPath, relAudioUrl, params) {
+  const { hasAnyFailures, narrationSynced, currentMasterSig } = params;
+  mergeUpdatedSegmentsIntoEpisode(targetEp, updatedSegments);
+  targetEp.audioGenerated = !hasAnyFailures && updatedSegments.some((s) => s.audioGenerated);
+  targetEp.hasAudio = fs.existsSync(fullAudioPath);
+  if (targetEp.hasAudio) {
+    targetEp.fullAudioUrl = relAudioUrl;
+    targetEp.fullAudioPath = fullAudioPath;
+  }
+  if (narrationSynced && currentMasterSig) targetEp.masterAudioSignature = currentMasterSig;
+  const hasRemainingOutdated = Array.isArray(targetEp.scriptData?.segments) &&
+    targetEp.scriptData.segments.some(isSpokenSegmentUnhealthy);
+  targetEp.audioOutdated = !(narrationSynced && !hasRemainingOutdated && !hasAnyFailures);
+
+  // Guard double invalidation when already invalidated immediately after segment persistence
+  if (targetEp.renderedVideo !== null) {
+    const prevRenderedAt = Number(targetEp.renderedVideo?.renderedAt || 0);
+    targetEp.renderedVideo = null;
+    targetEp.renderInvalidatedAt = Math.max(Date.now(), Number(targetEp.renderInvalidatedAt || 0) + 1, prevRenderedAt > 0 ? prevRenderedAt + 1 : 0);
+  }
+}
+
+async function persistFinalBatchAudioStatus(dirCtx, updatedSegments, fullAudioPath, relAudioUrl, params) {
+  const { cleanSeries, cleanEpisode, isEpisode } = dirCtx;
+  if (!isEpisode || !cleanSeries || !cleanEpisode) return;
+
+  try {
+    const metaPath = path.join(getUploadsDir(), "projects", cleanSeries, "series.json");
+    await withSeriesMetadataLock(cleanSeries, () => {
+      if (!fs.existsSync(metaPath)) return;
+      updateSeriesMetadata(cleanSeries, (seriesMeta) => {
+        const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
+        if (!targetEp) return false;
+        applyFinalBatchMetadataToEpisode(targetEp, updatedSegments, fullAudioPath, relAudioUrl, params);
+        console.log(`[TTS] Auto-persisted audioGenerated=${targetEp.audioGenerated} (audioOutdated=${Boolean(targetEp.audioOutdated)}) in series.json for episode ${cleanEpisode}`);
+        return true;
+      });
+    });
+  } catch (saveErr) {
+    console.warn("[TTS] Could not persist audio status in series.json:", saveErr.message);
+  }
+}
+
+module.exports = {
+  readRecordedMasterSignature,
+  buildSyncSegmentStartSec,
+  persistImmediateBatchSegments,
+  syncBatchMasterNarration,
+  isSpokenSegmentUnhealthy,
+  persistFinalBatchAudioStatus,
+};

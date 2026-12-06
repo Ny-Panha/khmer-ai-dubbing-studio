@@ -394,8 +394,8 @@ test('segmentModel, ttsService & audioRoutes: System ("ប្រព័ន្ធ"
     fs.rmSync(tmpTtsDir, { recursive: true, force: true });
   }
 
-  // 3. Static guard on audioRoutes.js: never default destructured voiceId to Piseth (which falsely set isManual=true)
-  const audioRoutesCode = fs.readFileSync(path.resolve(__dirname, '../routes/audioRoutes.js'), 'utf8');
+  // 3. Static guard on audioRoutes TTS handler: never default destructured voiceId to Piseth (which falsely set isManual=true)
+  const audioRoutesCode = fs.readFileSync(path.resolve(__dirname, '../routes/audio/ttsGenerateRoutes.js'), 'utf8');
   assert.ok(audioRoutesCode.includes('voiceId: rawBodyVoiceId,'), 'audioRoutes must not default destructured voiceId to Piseth');
 });
 

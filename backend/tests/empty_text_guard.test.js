@@ -13,7 +13,6 @@ test('Empty Text Guard: Static code audit of Frontend and Backend', () => {
   const clipInspectorPath = path.resolve(__dirname, '../../frontend/src/components/voice/ClipInspectorPanel.jsx');
   const scriptReviewPath = path.resolve(__dirname, '../../frontend/src/components/media/ScriptReviewTab.jsx');
   const geminiModalPath = path.resolve(__dirname, '../../frontend/src/components/dashboard/GeminiRouteModal.jsx');
-  const audioRoutesPath = path.resolve(__dirname, '../routes/audioRoutes.js');
   const ttsServicePath = path.resolve(__dirname, '../services/ttsService.js');
   const stage9Path = path.resolve(__dirname, '../services/pipeline/stages/stage9_generateSegmentTTS.js');
 
@@ -21,7 +20,10 @@ test('Empty Text Guard: Static code audit of Frontend and Backend', () => {
   const clipInspectorCode = fs.readFileSync(clipInspectorPath, 'utf8');
   const scriptReviewCode = fs.readFileSync(scriptReviewPath, 'utf8');
   const geminiModalCode = fs.readFileSync(geminiModalPath, 'utf8');
-  const audioRoutesCode = fs.readFileSync(audioRoutesPath, 'utf8');
+  const audioRoutesCode =
+    fs.readFileSync(path.resolve(__dirname, '../routes/audio/ttsGenerateRoutes.js'), 'utf8') +
+    '\n' +
+    fs.readFileSync(path.resolve(__dirname, '../routes/audio/ttsBatchSegmentsHandler.js'), 'utf8');
   const ttsServiceCode = fs.readFileSync(ttsServicePath, 'utf8');
   const stage9Code = fs.readFileSync(stage9Path, 'utf8');
 

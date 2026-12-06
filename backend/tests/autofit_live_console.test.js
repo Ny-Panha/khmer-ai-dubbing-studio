@@ -6,7 +6,7 @@ const path = require("path");
 describe("Auto-Fit Speed Live Console & Episode Card Parity", () => {
   const cardComponentPath = path.resolve(__dirname, "../../frontend/src/components/dashboard/route-runners/EpisodeAutoFitProgressCard.jsx");
   const modalPath = path.resolve(__dirname, "../../frontend/src/components/dashboard/GeminiRouteModal.jsx");
-  const audioRoutesPath = path.resolve(__dirname, "../routes/audioRoutes.js");
+  const audioRoutesPath = path.resolve(__dirname, "../routes/audio/audioSpeedAndAutoFitRoutes.js");
 
   test("1. EpisodeAutoFitProgressCard component exists with Live Console Drawer", () => {
     assert.strictEqual(fs.existsSync(cardComponentPath), true, "EpisodeAutoFitProgressCard.jsx must exist");

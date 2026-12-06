@@ -198,7 +198,7 @@ test('Phase 2A: P0 fixes verified (batchExportService isMergeMode order, scriptR
 });
 
 test('Phase 2A: audioRoutes autofit-speed blocks arbitrary rawAudioPath outside allowed audio directories', async () => {
-  const audioSrc = fs.readFileSync(path.resolve(__dirname, '../routes/audioRoutes.js'), 'utf8');
+  const audioSrc = fs.readFileSync(path.resolve(__dirname, '../routes/audio/audioAutoFitHandler.js'), 'utf8');
   assert.match(audioSrc, /isAllowedAutoFitAudioPath\(resolvedRawCandidate\)/);
   assert.match(audioSrc, /isAllowedAutoFitAudioPath\(resolvedAudio\)/);
 

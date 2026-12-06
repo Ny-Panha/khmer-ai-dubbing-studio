@@ -48,7 +48,7 @@ describe('Instant Voice Assignment Color/Label, Mid-Gen Persistence & Failure Ro
     const canvasCode = fs.readFileSync(path.join(rootDir, 'frontend/src/components/timeline/TimelineTracksCanvas.jsx'), 'utf8');
     const dubbingCode = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8');
     const appCode = fs.readFileSync(path.join(rootDir, 'frontend/src/App.jsx'), 'utf8');
-    const routeCode = fs.readFileSync(path.join(rootDir, 'backend/routes/audioRoutes.js'), 'utf8');
+    const routeCode = fs.readFileSync(path.join(rootDir, 'backend/routes/audio/ttsSingleSegmentHandler.js'), 'utf8');
 
     assert.ok(canvasCode.includes('resolveSegmentIsFemale('), 'TimelineTracksCanvas must use resolveSegmentIsFemale');
     assert.ok(canvasCode.includes('is-generating-voice') && canvasCode.includes('data-voice-gender'), 'TimelineTracksCanvas must render subtle generating indicator keeping new voice color');

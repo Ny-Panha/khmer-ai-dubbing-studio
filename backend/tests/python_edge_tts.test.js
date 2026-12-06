@@ -185,7 +185,10 @@ test('Python transport retries punctuated Khmer on 1006/timeout within budget an
 test('persistent worker drains stderr, guards stdin EPIPE, and kills/respawns on watchdog timeout', () => {
   const pyWorkerSrc = fs.readFileSync(path.resolve(__dirname, '../workers/edge_tts_worker.py'), 'utf8');
   const jsWorkerSrc = fs.readFileSync(path.resolve(__dirname, '../services/pythonEdgeTts.js'), 'utf8');
-  const routeSrc = fs.readFileSync(path.resolve(__dirname, '../routes/audioRoutes.js'), 'utf8');
+  const routeSrc =
+    fs.readFileSync(path.resolve(__dirname, '../routes/audio/ttsSingleSegmentHandler.js'), 'utf8') +
+    '\n' +
+    fs.readFileSync(path.resolve(__dirname, '../routes/audio/ttsGenerateRoutes.js'), 'utf8');
 
   // 1. Python worker: explicit stdout flush + line buffering + in-memory buffer before writing file + max_retries=0
   assert.ok(pyWorkerSrc.includes('sys.stdout.flush()'), 'edge_tts_worker.py must flush stdout');

@@ -1,0 +1,163 @@
+const fs = require("fs");
+const path = require("path");
+const { ensureProjectDirs, resolveMediaFile } = require("../../utils/pathUtils");
+const { isSegmentMuted } = require("../../models/segmentModel");
+const { computeMasterAudioSignature } = require("../../services/ttsService");
+const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
+const { extractCleanAudioCandidate } = require("../../utils/autoFitPlacement");
+const { createSynchronizedNarrationAudio } = require("../../services/ffmpegService");
+const { withSeriesMetadataLock, updateSeriesMetadata } = require("../../services/episodeService");
+const {
+  autoFitProgressMap,
+  publishAutoFitProgress,
+  invalidateEpisodeRenderCache,
+  firstTruthy,
+} = require("./audioHelpers");
+
+const AUTOFIT_PERSIST_FIELDS = [
+  "audioStartSec", "audioEndSec", "audioDurationSec", "audioDuration",
+  "finalAudioDuration", "rawAudioDur", "originalAudioDuration", "audioUrl",
+  "audioTrimmed", "userTrimmed", "audioOverrun", "trackRow",
+  "speed", "appliedSpeed", "userCustomSpeed", "audioOutdated", "ttsStatus",
+];
+
+function clearWaveformFields(seg) {
+  delete seg.waveformDuration;
+  delete seg.peaksDuration;
+  delete seg.peaks;
+  delete seg.waveform;
+}
+
+function appendAutoFitProgressLog(progressKey, seriesId, episodeId, update) {
+  const pEntry = autoFitProgressMap.get(progressKey);
+  if (!pEntry) return;
+  if (update.current !== undefined) pEntry.current = update.current;
+  if (update.fittedCount !== undefined) pEntry.fittedCount = update.fittedCount;
+  if (update.progress !== undefined) pEntry.progress = update.progress;
+  if (update.message !== undefined) pEntry.message = update.message;
+  if (update.logMessage) {
+    pEntry.logs.push({ time: new Date().toLocaleTimeString(), message: update.logMessage });
+    if (pEntry.logs.length > 50) pEntry.logs.shift();
+  }
+  if (update.publish !== false) publishAutoFitProgress(seriesId, episodeId, pEntry);
+}
+
+function mergeFittedSegmentIntoStored(segment, fitted) {
+  const next = { ...segment };
+  for (const field of AUTOFIT_PERSIST_FIELDS) {
+    if (fitted[field] === undefined) continue;
+    if ((field === "audioUrl" || field === "audioPath") && !fitted[field] && next[field]) continue;
+    next[field] = fitted[field];
+  }
+  if (!fitted.audioOverrun) delete next.overrunRatio;
+  if (fitted._wasAutoFitted) clearWaveformFields(next);
+  return next;
+}
+
+async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments, changed) {
+  let cleanedSegments = updatedSegments;
+  await withSeriesMetadataLock(seriesId, () => updateSeriesMetadata(seriesId, (latestSeries) => {
+    const latestEp = (latestSeries.episodes || []).find((candidate) => String(candidate.id) === String(episodeId));
+    if (!latestEp?.scriptData || !Array.isArray(latestEp.scriptData.segments)) return false;
+
+    const fittedByIdentity = new Map(updatedSegments.map((segment) => [
+      String(firstTruthy(segment._uid, segment.id, segment.segmentId)),
+      segment,
+    ]));
+    latestEp.scriptData.segments = latestEp.scriptData.segments.map((segment) => {
+      const fitted = fittedByIdentity.get(String(firstTruthy(segment._uid, segment.id, segment.segmentId)));
+      return fitted ? mergeFittedSegmentIntoStored(segment, fitted) : segment;
+    });
+
+    cleanedSegments = updatedSegments.map((segment) => {
+      if (!segment || segment._wasAutoFitted === undefined) return segment;
+      const clean = { ...segment };
+      delete clean._wasAutoFitted;
+      return clean;
+    });
+    latestEp.autoFitted = true;
+    latestEp.autoFitVersion = "v2_2x";
+    latestEp.scriptData.autoFitted = true;
+    latestEp.scriptData.autoFitVersion = "v2_2x";
+    latestEp.scriptData.updatedAt = Math.max(Date.now(), Number(latestEp.scriptData.updatedAt || 0) + 1);
+    if (changed) invalidateEpisodeRenderCache(latestEp);
+    return true;
+  }));
+  return cleanedSegments;
+}
+
+function buildAutoFitSyncSegment(seg) {
+  const foundPath = resolveMediaFile(extractCleanAudioCandidate(seg));
+  if (!foundPath || !fs.existsSync(foundPath)) return null;
+  return {
+    ...seg,
+    audioPath: foundPath,
+    audioStartSec: typeof seg.audioStartSec === "number" ? seg.audioStartSec : seg.startSec,
+    startSec: typeof seg.startSec === "number" ? seg.startSec : seg.audioStartSec,
+    audioEndSec: seg.audioEndSec,
+    audioDurationSec: seg.audioDurationSec,
+    audioOffset: 0,
+    audioTrimmed: false,
+  };
+}
+
+async function resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments, fitTs, progressKey) {
+  appendAutoFitProgressLog(progressKey, seriesId, episodeId, {
+    progress: 90,
+    message: "កំពុង Sync Master Narration...",
+    logMessage: `🎙️ Hierarchical Audio Sync: Dividing ${updatedSegments.length} segments into batches of 40...`,
+  });
+
+  try {
+    const { audioDir, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(seriesId, episodeId, seriesId);
+    const fullAudioFilename = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanSeries}_narration_khmer.mp3`;
+    const fullAudioPath = path.join(audioDir, fullAudioFilename);
+
+    const syncSegs = updatedSegments
+      .filter((s) => !shouldSkipNonSpeechTts(s) && !isSegmentMuted(s))
+      .map(buildAutoFitSyncSegment)
+      .filter(Boolean);
+
+    if (syncSegs.length === 0) return null;
+
+    await createSynchronizedNarrationAudio(syncSegs, fullAudioPath);
+    const masterSig = computeMasterAudioSignature(syncSegs);
+    if (masterSig) {
+      try {
+        fs.writeFileSync(`${fullAudioPath}.sig`, masterSig, "utf8");
+      } catch (_err) {
+        // Non-fatal signature cache write error
+      }
+    }
+    const relAudioUrl = isEpisode
+      ? `/uploads/projects/${cleanSeries}/episodes/${cleanEpisode}/audio/${fullAudioFilename}?t=${fitTs}`
+      : `/uploads/projects/${cleanSeries}/audio/${fullAudioFilename}?t=${fitTs}`;
+
+    await withSeriesMetadataLock(seriesId, () => updateSeriesMetadata(seriesId, (latestSeries) => {
+      const latestEp = (latestSeries.episodes || []).find((candidate) => String(candidate.id) === String(episodeId));
+      if (!latestEp) return false;
+      latestEp.fullAudioPath = fullAudioPath;
+      latestEp.fullAudioUrl = relAudioUrl;
+      if (masterSig) latestEp.masterAudioSignature = masterSig;
+      latestEp.audioOutdated = false;
+      latestEp.isAudioOutdated = false;
+      return true;
+    }));
+
+    appendAutoFitProgressLog(progressKey, seriesId, episodeId, {
+      logMessage: `🎙️ Master Narration បាន Sync រួចរាល់ (${syncSegs.length} segments via batches)`,
+      publish: false,
+    });
+    return relAudioUrl;
+  } catch (syncErr) {
+    console.warn(`[Auto-Fit Speed] Notice re-syncing master narration: ${syncErr.message}`);
+    return null;
+  }
+}
+
+module.exports = {
+  clearWaveformFields,
+  appendAutoFitProgressLog,
+  persistAutoFitSegmentsLocked,
+  resyncAutoFitMasterNarration,
+};

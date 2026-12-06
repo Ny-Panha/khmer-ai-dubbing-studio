@@ -2,12 +2,36 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-06 14:55 (UTC+7)
+- **Timestamp:** 2026-12-06 15:18 (UTC+7)
 - **Branch:** `main`
 
 ## Summary
 
-### 2026-12-06 14:55 — Phase 3A Complete: Split `episodeService.js` God File (3,465 → 103 lines) into 14 Focused Modules ✅
+### 2026-12-06 15:18 — Phase 3B Complete: Split `audioRoutes.js` God File (3,124 → 23 lines) into 13 Focused Modules ✅
+- **Committed Phase 1–3A Checkpoint:** Git commit `31fdeef` (`refactor(audit): complete Phases 1-2B and Phase 3A`).
+- **Zero-Cycle Layered Route Architecture under [`backend/routes/audio/`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/):**
+  - **Facade:** [`backend/routes/audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js) (**23 lines**, down from 3,124) — registers all **15 endpoints** directly onto `router.stack` (preserving exact URLs, HTTP methods, middleware order, and `router.stack` compatibility) + re-exports `router.doesSegmentNeedTts`.
+  - **Layer 0 (Shared State & Helpers):** [`audioHelpers.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioHelpers.js) (328 lines) — shared in-memory state maps, `singleFlightInteractiveTts`, `doesSegmentNeedTts`, `publishAutoFitProgress`, `publishTtsStepProgress`, containment/socket/render-invalidation helpers.
+  - **Voices & Sync Sub-Router:** [`audioWaveformAndSyncRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioWaveformAndSyncRoutes.js) (287 lines) — `GET /voices`, `GET /tts/voices`, `POST /sync-audio`.
+  - **Speed & Auto-Fit Sub-Routers:** [`audioSegmentSpeedRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioSegmentSpeedRoutes.js) (437 lines, 391 code lines), [`audioAutoFitHandler.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioAutoFitHandler.js) (296 lines), [`audioAutoFitPersistence.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioAutoFitPersistence.js) (163 lines), [`audioSpeedAndAutoFitRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioSpeedAndAutoFitRoutes.js) (250 lines) — `POST /audio/segment-speed`, `POST /audio/autofit-speed`, `GET /audio/autofit-progress`, `POST /audio/autofit-kill` (preserving Phase 2A `isAllowedAutoFitAudioPath` guard).
+  - **TTS Generate Sub-Routers:** [`ttsSingleSegmentHelpers.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsSingleSegmentHelpers.js) (263 lines), [`ttsSingleSegmentHandler.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsSingleSegmentHandler.js) (276 lines), [`ttsBatchPersistence.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsBatchPersistence.js) (197 lines), [`ttsBatchSegmentsHandler.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsBatchSegmentsHandler.js) (399 lines), [`ttsGenerateRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsGenerateRoutes.js) (317 lines) — `POST /preview-voice|/tts/preview`, `GET /tts/progress`, `POST /tts/kill`, `POST /generate-audio`.
+  - **Clean BGM Separation Sub-Router:** [`audioSeparationHelpers.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioSeparationHelpers.js) (160 lines), [`audioSeparationRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioSeparationRoutes.js) (322 lines) — `POST /audio/separation-status`, `POST /audio/separate` (streaming keep-alive + 10s heartbeat), `GET /audio/separation-progress`, `POST /audio/separate-kill`.
+  - Updated static-source file paths in 13 backend tests so all existing static security/regression audits run verbatim against the extracted `backend/routes/audio/*.js` modules.
+- **Verification:**
+  - `node --check` on `backend/server.js`, `backend/routes/audioRoutes.js`, and all 13 modules in `backend/routes/audio/`: **15/15 PASS**, `Routes: 15`, `doesSegmentNeedTts: function`.
+  - Targeted Oxlint (`backend/routes/audioRoutes.js` + `backend/routes/audio/`): **0 errors, 0 warnings** (`16ms`, 14 files).
+  - Full `npm --prefix backend run lint -- --quiet`: **0 errors**, total backend warnings reduced `1,308 → 1,226` (**-82 warnings**, cumulative **-203 warnings** across Phase 3A+3B).
+  - 16 audio/TTS/speed/autofit/security/timeline suites + 3 separation/voice-switch static audits: **127/127 PASS** (after re-running transient Edge-TTS 1006 blip in `gender_voice_consistency.test.js`).
+
+## Active Environment
+- Branch: `main` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Git commit Phase 3B checkpoint, then proceed to **Phase 3C**: Split Frontend God Files (`useAudioDubbing.js` & `GeminiRouteModal.jsx`) and finish with **Phase 4** (CI Quality Gate).
+
+---
+
+### Previous: 2026-12-06 14:55 — Phase 3A Complete: Split `episodeService.js` God File (3,465 → 103 lines) into 14 Focused Modules ✅
 - **Zero-Cycle Layered Architecture under [`backend/services/episode/`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/):**
   - **Layer 0:** [`episodeLocking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeLocking.js) (245 lines) — shared singletons (`seriesCreationLocks`, `seriesMetadataCache`, `loggedHydratedEpisodes`), dynamic `getUploadsDir()`/`getProjectsDir()` (preserving test `require.cache` mocks), sanitizers, `withSeriesMetadataLock`, safe FS & lazy queue/batch accessors.
   - **Layer 1:** [`episodeSummary.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeSummary.js) (305 lines), [`episodeJsonStore.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeJsonStore.js) (125 lines), [`episodeAudioPreserve.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeAudioPreserve.js) (133 lines), [`episodeAudioRelink.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeAudioRelink.js) (358 lines).

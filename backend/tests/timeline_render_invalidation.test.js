@@ -259,7 +259,7 @@ describe('Rendered Preview Invalidation on Segment / Audio-Mix Mutations', () =>
   it('4. Static audit: DubbingRunnerContext wires onInvalidateRenderedPreview into runSingleVoice with ref and dependency array, and audioRoutes guards double invalidation', () => {
     const runnerSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'features', 'dubbing-runner', 'DubbingRunnerContext.jsx'), 'utf8');
     const appSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'App.jsx'), 'utf8');
-    const audioRoutesSrc = fs.readFileSync(path.join(ROOT, 'backend', 'routes', 'audioRoutes.js'), 'utf8');
+    const audioRoutesSrc = fs.readFileSync(path.join(ROOT, 'backend', 'routes', 'audio', 'ttsBatchPersistence.js'), 'utf8');
     const audioHookSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'hooks', 'useAudioDubbing.js'), 'utf8');
 
     // App.jsx wires onInvalidateRenderedPreview into DubbingRunnerProvider

@@ -91,7 +91,7 @@ describe('Voice Drag Move Persistence & Reload Durability Suite', () => {
   it('2. Static audit: localStorage trimmer preserves audioStartSec/trackRow/userShifted, drag commits persist immediately, errors toast visibly, and VOICE 2 is honoured', () => {
     const storageCode = fs.readFileSync(path.join(rootDir, 'frontend/src/utils/projectStorage.js'), 'utf8');
     const clipOpsCode = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useClipOperations.js'), 'utf8');
-    const audioRoutesCode = fs.readFileSync(path.join(rootDir, 'backend/routes/audioRoutes.js'), 'utf8');
+    const audioRoutesCode = fs.readFileSync(path.join(rootDir, 'backend/routes/audio/audioWaveformAndSyncRoutes.js'), 'utf8');
     const editorCode = fs.readFileSync(path.join(rootDir, 'frontend/src/components/timeline/TimelineEditor.jsx'), 'utf8');
 
     // projectStorage trimSegmentForStorage must preserve timeline/lane/anchor fields
@@ -113,7 +113,7 @@ describe('Voice Drag Move Persistence & Reload Durability Suite', () => {
 
     // Backend /sync-audio must persist segments BEFORE running FFmpeg
     const syncIdx = audioRoutesCode.indexOf('const syncPromise = (async () =>');
-    const prePersistIdx = audioRoutesCode.lastIndexOf('await persistSyncedSegmentsToSeriesJson();', syncIdx);
+    const prePersistIdx = audioRoutesCode.lastIndexOf('await persistSyncedSegmentsToSeriesJson(', syncIdx);
     assert.ok(prePersistIdx > 0 && prePersistIdx < syncIdx, '/sync-audio must persist segments to series.json BEFORE running FFmpeg');
 
     // TimelineEditor honours all stored lanes (trackRow > 0 || userShifted)
