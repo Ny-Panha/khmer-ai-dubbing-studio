@@ -15,6 +15,11 @@ const {
   handleAdminExpiryAction,
   checkBotGroupPermissions
 } = require('./expiry');
+const {
+  LEGACY_VIP_SEED_FLAG,
+  LEGACY_APPROVED_VIPS,
+  seedLegacyVipsOnce
+} = require('./legacyVipSeed');
 
 function makeTempDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-vip-test-'));
@@ -551,6 +556,79 @@ test('exp_kick kicks expired user, refuses to kick if already renewed, and exp_g
     assert.equal(gracedUser.status, 'active');
     assert.equal(gracedUser.adminNotifiedExpired, false);
     assert.equal(new Date(gracedUser.expiresAt).getTime(), now.getTime() + 3 * 86400000);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('seedLegacyVipsOnce restores 31 legacy VIPs once, respects newer expiries, and stays idempotent', () => {
+  const ctx = makeTempDb();
+  try {
+    const { db } = ctx;
+    assert.equal(LEGACY_APPROVED_VIPS.length, 31);
+
+    // Pre-existing member 5879648522 already renewed with a newer expiry (2027-02-01) -> must NOT be overwritten
+    const newerExpiry = '2027-02-01T00:00:00.000Z';
+    db.saveUser({
+      userId: '5879648522',
+      name: 'Renewed 🤝',
+      username: 'nnbbnnnnnj',
+      planId: '1m',
+      expiresAt: newerExpiry,
+      status: 'active',
+      inviteLink: 'https://t.me/+kept'
+    });
+
+    const logs = [];
+    const logger = { log: msg => logs.push(msg) };
+
+    const firstRun = seedLegacyVipsOnce({ db, logger });
+    assert.equal(firstRun.skipped, false);
+    assert.equal(firstRun.restored, 30);
+    assert.equal(firstRun.skippedNewer, 1);
+    assert.equal(firstRun.total, 31);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /\[SEED\] Restored 30 legacy VIP members into/);
+
+    assert.equal(db.getUser('5879648522').expiresAt, newerExpiry);
+    assert.equal(db.getUser('5879648522').inviteLink, 'https://t.me/+kept');
+
+    const firstSeeded = db.getUser('5889530629');
+    assert.equal(firstSeeded.status, 'active');
+    assert.equal(firstSeeded.planDays, 30);
+    assert.equal(firstSeeded.username, 'Denial_Yago');
+    assert.equal(new Date(firstSeeded.expiresAt).getTime(), Date.parse('2026-12-26T04:30:00Z'));
+
+    const emptyUsernameSeeded = db.getUser('8664259965');
+    assert.equal(emptyUsernameSeeded.username, '');
+    assert.equal(new Date(emptyUsernameSeeded.expiresAt).getTime(), Date.parse('2026-12-29T01:42:00Z'));
+
+    assert.equal(db.readDB().meta[LEGACY_VIP_SEED_FLAG], true);
+
+    // Simulate later kicking a seeded member; 2nd run MUST skip and NOT resurrect them
+    db.saveUser({ userId: '5889530629', status: 'expired', adminNotifiedExpired: true });
+    const secondRun = seedLegacyVipsOnce({ db, logger });
+    assert.equal(secondRun.skipped, true);
+    assert.equal(secondRun.restored, 0);
+    assert.equal(db.getUser('5889530629').status, 'expired');
+    assert.equal(logs.length, 1);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('seedLegacyVipsOnce inserts all 31 members on an empty database and bot.js calls it on startup', () => {
+  const ctx = makeTempDb();
+  try {
+    const { db } = ctx;
+    const logs = [];
+    const res = seedLegacyVipsOnce({ db, logger: { log: msg => logs.push(msg) } });
+    assert.equal(res.restored, 31);
+    assert.equal(db.getAllUsers().length, 31);
+    assert.match(logs[0], /\[SEED\] Restored 31 legacy VIP members into/);
+
+    const botSrc = fs.readFileSync(path.join(__dirname, 'bot.js'), 'utf8');
+    assert.match(botSrc, /seedLegacyVipsOnce/);
   } finally {
     ctx.cleanup();
   }

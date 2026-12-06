@@ -14,7 +14,8 @@ function createEmptyDB() {
       byImageHash: {}
     },
     selectedPlans: {},
-    bakongSessions: {}
+    bakongSessions: {},
+    meta: {}
   };
 }
 
@@ -34,6 +35,7 @@ function normalizeDBShape(data) {
   }
   if (!safe.selectedPlans || typeof safe.selectedPlans !== 'object') safe.selectedPlans = {};
   if (!safe.bakongSessions || typeof safe.bakongSessions !== 'object') safe.bakongSessions = {};
+  if (!safe.meta || typeof safe.meta !== 'object') safe.meta = {};
   return safe;
 }
 
@@ -581,6 +583,8 @@ function pruneOldData({
 
 module.exports = {
   initDB,
+  readDB,
+  writeDB,
   getDbPath,
   getDbStats,
   pruneOldData,

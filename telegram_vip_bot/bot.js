@@ -4,6 +4,7 @@ const cron = require('node-cron');
 const fs = require('fs');
 const path = require('path');
 const db = require('./db');
+const { seedLegacyVipsOnce } = require('./legacyVipSeed');
 const {
   DEFAULT_PLAN_ID,
   DUPLICATE_RECEIPT_MESSAGE,
@@ -131,6 +132,7 @@ function cachePhotoFileId(filePath, message) {
 
 console.log('🤖 Dragon Town Member Bot is running...');
 console.log(`📌 DB Path: ${db.getDbPath()}`);
+seedLegacyVipsOnce({ db, logger: console });
 console.log(`📌 Admin Chat ID: ${ADMIN_CHAT_ID || 'NOT SET'}`);
 console.log(`📌 Admin Contact: ${resolveAdminContactUrl(UI_CONFIG) || 'NOT SET'}`);
 console.log(`📌 VIP Channel ID: ${VIP_CHANNEL_ID || 'NOT SET'}`);
