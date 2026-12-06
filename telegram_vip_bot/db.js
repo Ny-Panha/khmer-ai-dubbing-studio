@@ -33,7 +33,8 @@ function initDB() {
     const initialData = {
       users: {},
       payments: {},
-      usedSlips: {}
+      usedSlips: {},
+      selectedPlans: {}
     };
     fs.writeFileSync(activeDbPath, JSON.stringify(initialData, null, 2), 'utf8');
     memoryDB = initialData;
@@ -49,6 +50,7 @@ function readDB() {
       if (!data.usedSlips) data.usedSlips = {};
       if (!data.users) data.users = {};
       if (!data.payments) data.payments = {};
+      if (!data.selectedPlans) data.selectedPlans = {};
       memoryDB = data;
       return data;
     }
@@ -57,7 +59,7 @@ function readDB() {
     if (memoryDB) return memoryDB;
     console.error('Error reading DB:', err.message);
   }
-  return memoryDB || { users: {}, payments: {}, usedSlips: {} };
+  return memoryDB || { users: {}, payments: {}, usedSlips: {}, selectedPlans: {} };
 }
 
 function writeDB(data) {
@@ -148,6 +150,18 @@ function hasPendingPayment(userId) {
   return payments.some(p => String(p.userId) === String(userId) && p.status === 'pending');
 }
 
+function getSelectedPlan(userId) {
+  const db = readDB();
+  return db.selectedPlans[String(userId)] || null;
+}
+
+function setSelectedPlan(userId, planId) {
+  const db = readDB();
+  db.selectedPlans[String(userId)] = String(planId);
+  writeDB(db);
+  return db.selectedPlans[String(userId)];
+}
+
 module.exports = {
   initDB,
   getUser,
@@ -157,5 +171,7 @@ module.exports = {
   getPayment,
   updatePayment,
   isSlipUsed,
-  hasPendingPayment
+  hasPendingPayment,
+  getSelectedPlan,
+  setSelectedPlan
 };

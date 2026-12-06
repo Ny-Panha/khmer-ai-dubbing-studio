@@ -4,6 +4,22 @@ const cron = require('node-cron');
 const fs = require('fs');
 const path = require('path');
 const db = require('./db');
+const {
+  DEFAULT_PLAN_ID,
+  escapeHTML,
+  formatDate,
+  normalizeAccountNumber,
+  getPlans,
+  resolvePlan,
+  resolveAdminContactUrl,
+  buildContactAdminKeyboard,
+  buildWelcomeCaption,
+  buildWelcomeKeyboard,
+  buildAdminApprovalKeyboard,
+  buildVipStatusView,
+  buildPaymentReceivedView,
+  classifyCallbackAction
+} = require('./ui');
 
 const token = process.env.BOT_TOKEN;
 if (!token) {
@@ -16,53 +32,174 @@ const bot = new TelegramBot(token, { polling: true });
 
 // Configuration variables
 const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID ? String(process.env.ADMIN_CHAT_ID).trim() : null;
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || 'ny_panha').trim().replace(/^@/, '');
 let VIP_CHANNEL_ID = process.env.VIP_CHANNEL_ID ? String(process.env.VIP_CHANNEL_ID).trim() : null;
-const PLAN_NAME = process.env.PLAN_NAME || 'Dragon Town VIP 1 Month';
+const BRAND_NAME = (process.env.BRAND_NAME || 'Dragon Town VIP').trim();
+const PLAN_NAME = (process.env.PLAN_NAME || `${BRAND_NAME} — 1 ខែ`).trim();
 const PRICE_USD = (process.env.SUBSCRIPTION_PRICE_USD || '1.00').trim();
+const PRICE_3M_USD = (process.env.SUBSCRIPTION_PRICE_3M_USD || '2.50').trim();
+const PRICE_6M_USD = (process.env.SUBSCRIPTION_PRICE_6M_USD || '4.50').trim();
 const PRICE_KHR = (process.env.SUBSCRIPTION_PRICE_KHR || '').trim();
 const DURATION_DAYS = parseInt(process.env.SUBSCRIPTION_DAYS || '30', 10);
-const BANK_NAME = process.env.BANK_NAME || 'ABA Bank';
-const ACCOUNT_NAME = process.env.ACCOUNT_NAME || 'NY PANHA';
-const ACCOUNT_USD = process.env.ACCOUNT_USD || '007 830 386';
-const ACCOUNT_KHR = (process.env.ACCOUNT_KHR || '').trim();
-const HAS_KHR = Boolean(PRICE_KHR && ACCOUNT_KHR);
-const KHQR_IMAGE_PATH = (process.env.KHQR_IMAGE_PATH || '').trim() || 'assets/khqr.png';
+const BANK_NAME = (process.env.BANK_NAME || 'ABA Bank').trim();
+const ACCOUNT_NAME = (process.env.ACCOUNT_NAME || 'NY PANHA').trim();
+const ACCOUNT_USD = normalizeAccountNumber(process.env.ACCOUNT_USD || '007830386');
+const ACCOUNT_KHR = normalizeAccountNumber(process.env.ACCOUNT_KHR || '');
+const KHQR_IMAGE_1M = (process.env.KHQR_IMAGE_1M || process.env.KHQR_IMAGE_PATH || '').trim() || 'assets/1$.png';
+const KHQR_IMAGE_3M = (process.env.KHQR_IMAGE_3M || '').trim() || 'assets/2.5$.png';
+const KHQR_IMAGE_6M = (process.env.KHQR_IMAGE_6M || '').trim() || 'assets/4.5$.png';
 
-function resolveKhqrPath() {
-  const configured = path.resolve(__dirname, KHQR_IMAGE_PATH);
+const UI_CONFIG = {
+  brandName: BRAND_NAME,
+  planName: PLAN_NAME,
+  priceUsd: PRICE_USD,
+  price1m: PRICE_USD,
+  price3m: PRICE_3M_USD,
+  price6m: PRICE_6M_USD,
+  priceKhr: PRICE_KHR,
+  durationDays: DURATION_DAYS,
+  bankName: BANK_NAME,
+  accountName: ACCOUNT_NAME,
+  accountUsd: ACCOUNT_USD,
+  accountKhr: ACCOUNT_KHR,
+  adminUsername: ADMIN_USERNAME,
+  adminChatId: ADMIN_CHAT_ID,
+  khqrImage1m: KHQR_IMAGE_1M,
+  khqrImage3m: KHQR_IMAGE_3M,
+  khqrImage6m: KHQR_IMAGE_6M
+};
+
+// Cache Telegram file_id per QR file path so in-place plan switching is instant (<150ms)
+const qrFileIdCache = new Map();
+
+function resolvePlanKhqrPath(plan) {
+  const configured = path.resolve(__dirname, plan.imagePath);
   if (fs.existsSync(configured)) return configured;
-  // Backward compatibility for deployments still using the old bundled filename.
-  if (configured === path.resolve(__dirname, 'assets/khqr.jpg')) {
-    const bundled = path.resolve(__dirname, 'assets/khqr.png');
-    if (fs.existsSync(bundled)) return bundled;
+
+  // Backward compatibility ONLY for the 1-month plan (never serve $1 QR for 3m/6m plans).
+  if (plan.id === '1m') {
+    const fallbacks = ['assets/1$.png', 'assets/khqr.png', 'assets/khqr.jpg'];
+    for (const rel of fallbacks) {
+      const candidate = path.resolve(__dirname, rel);
+      if (fs.existsSync(candidate)) return candidate;
+    }
   }
   return null;
 }
 
-console.log('🤖 Dragon Town Member Bot is running...');
-console.log(`📌 Admin Chat ID: ${ADMIN_CHAT_ID || 'NOT SET'}`);
-console.log(`📌 VIP Channel ID: ${VIP_CHANNEL_ID || 'NOT SET'}`);
-console.log(`[KHQR] ${resolveKhqrPath() ? 'Image ready' : 'Image missing'} (${KHQR_IMAGE_PATH})`);
-
-// Helper: Escape HTML
-function escapeHTML(str) {
-  if (!str) return '';
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+function cachePhotoFileId(filePath, message) {
+  const photos = message && Array.isArray(message.photo) ? message.photo : null;
+  if (photos && photos.length > 0) {
+    qrFileIdCache.set(filePath, photos[photos.length - 1].file_id);
+  }
 }
 
-// Helper: Format Date
-function formatDate(date) {
-  const d = new Date(date);
-  return d.toLocaleString('en-GB', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit'
+console.log('🤖 Dragon Town Member Bot is running...');
+console.log(`📌 Admin Chat ID: ${ADMIN_CHAT_ID || 'NOT SET'}`);
+console.log(`📌 Admin Contact: ${resolveAdminContactUrl(UI_CONFIG) || 'NOT SET'}`);
+console.log(`📌 VIP Channel ID: ${VIP_CHANNEL_ID || 'NOT SET'}`);
+for (const plan of getPlans(UI_CONFIG)) {
+  const resolved = resolvePlanKhqrPath(plan);
+  console.log(`[KHQR] ${plan.id} ($${plan.priceUsd}): ${resolved ? `ready (${path.relative(__dirname, resolved)})` : `MISSING (${plan.imagePath})`}`);
+}
+
+async function sendPaymentCard(chatId, planId = DEFAULT_PLAN_ID) {
+  const plan = resolvePlan(planId, UI_CONFIG);
+  const khqrPath = resolvePlanKhqrPath(plan);
+  if (khqrPath) {
+    try {
+      const mediaSource = qrFileIdCache.get(khqrPath) || khqrPath;
+      const sent = await bot.sendPhoto(chatId, mediaSource, {
+        caption: buildWelcomeCaption(UI_CONFIG, { planId: plan.id, withPhoto: true }),
+        parse_mode: 'HTML',
+        reply_markup: buildWelcomeKeyboard(UI_CONFIG, { selectedPlanId: plan.id })
+      });
+      cachePhotoFileId(khqrPath, sent);
+      return;
+    } catch (err) {
+      // Clear cached file_id in case it expired and retry once from disk if needed
+      if (qrFileIdCache.has(khqrPath)) {
+        qrFileIdCache.delete(khqrPath);
+        try {
+          const sent = await bot.sendPhoto(chatId, khqrPath, {
+            caption: buildWelcomeCaption(UI_CONFIG, { planId: plan.id, withPhoto: true }),
+            parse_mode: 'HTML',
+            reply_markup: buildWelcomeKeyboard(UI_CONFIG, { selectedPlanId: plan.id })
+          });
+          cachePhotoFileId(khqrPath, sent);
+          return;
+        } catch (retryErr) {
+          console.warn(`[KHQR] sendPhoto retry failed (${plan.id}):`, retryErr.code || retryErr.message || 'unknown');
+        }
+      } else {
+        console.warn(`[KHQR] sendPhoto failed (${plan.id}):`, err.code || err.message || 'unknown');
+      }
+    }
+  } else {
+    console.warn(`[KHQR] Image not found for plan ${plan.id}: ${plan.imagePath}`);
+  }
+  // Keep payment instructions usable if the image cannot be sent.
+  await bot.sendMessage(chatId, buildWelcomeCaption(UI_CONFIG, { planId: plan.id, withPhoto: false }), {
+    parse_mode: 'HTML',
+    reply_markup: buildWelcomeKeyboard(UI_CONFIG, { selectedPlanId: plan.id })
   });
+}
+
+async function switchPaymentCardPlan(query, planId) {
+  const chatId = query.message?.chat?.id || query.from.id;
+  const messageId = query.message?.message_id;
+  const plan = resolvePlan(planId, UI_CONFIG);
+
+  db.setSelectedPlan(query.from.id, plan.id);
+  await bot.answerCallbackQuery(query.id, { text: `✅ កញ្ចប់ ${plan.label} (${plan.shortPrice})` });
+
+  const khqrPath = resolvePlanKhqrPath(plan);
+  const canEditPhotoInPlace = Boolean(khqrPath && messageId && Array.isArray(query.message?.photo));
+
+  if (canEditPhotoInPlace) {
+    const caption = buildWelcomeCaption(UI_CONFIG, { planId: plan.id, withPhoto: true });
+    const replyMarkup = buildWelcomeKeyboard(UI_CONFIG, { selectedPlanId: plan.id });
+    const cachedFileId = qrFileIdCache.get(khqrPath);
+    try {
+      const edited = await bot.editMessageMedia(
+        {
+          type: 'photo',
+          media: cachedFileId || `attach://${khqrPath}`,
+          caption,
+          parse_mode: 'HTML'
+        },
+        {
+          chat_id: chatId,
+          message_id: messageId,
+          reply_markup: replyMarkup
+        }
+      );
+      cachePhotoFileId(khqrPath, edited);
+      return;
+    } catch (err) {
+      const errMsg = String(err.message || '');
+      if (errMsg.includes('message is not modified')) {
+        return;
+      }
+      qrFileIdCache.delete(khqrPath);
+      console.warn(`[KHQR] editMessageMedia fallback (${plan.id}):`, err.code || errMsg || 'unknown');
+    }
+  }
+
+  await sendPaymentCard(chatId, plan.id);
+}
+
+async function sendVipStatus(chatId, userId, firstName = '') {
+  const user = db.getUser(userId);
+  const view = buildVipStatusView({
+    user,
+    hasPendingPayment: db.hasPendingPayment(userId),
+    firstName,
+    config: UI_CONFIG
+  });
+  const options = { parse_mode: 'HTML' };
+  if (view.reply_markup) options.reply_markup = view.reply_markup;
+  await bot.sendMessage(chatId, view.text, options);
 }
 
 // Helper: Post announcement to General Topic in VIP Group
@@ -123,50 +260,12 @@ bot.onText(/\/start/, async (msg) => {
   try {
     // Check if user is already an active VIP
     if (user && user.status === 'active' && new Date(user.expiryDate) > new Date()) {
-      const daysLeft = Math.ceil((new Date(user.expiryDate) - new Date()) / (1000 * 60 * 60 * 24));
-      return bot.sendMessage(
-        chatId,
-        `👑 <b>សួស្តី ${escapeHTML(msg.from.first_name)}!</b>\n\n` +
-        `អ្នកជាសមាជិក <b>VIP សកម្ម</b> រួចហើយ៖\n\n` +
-        `- កញ្ចប់៖ <b>${escapeHTML(PLAN_NAME)}</b>\n` +
-        `- ផុតកំណត់នៅ៖ <b>${formatDate(user.expiryDate)}</b>\n` +
-        `- នៅសល់៖ <b>${daysLeft} ថ្ងៃទៀត</b>\n\n` +
-        `🎬 សូមរីករាយទស្សនារឿងភាគចិន/Anime ទាំងអស់ក្នុង VIP Group!`,
-        { parse_mode: 'HTML' }
-      );
+      await sendVipStatus(chatId, userId, msg.from.first_name || '');
+      return;
     }
 
-    // USD is the primary plan; KHR is shown only when both optional settings exist.
-    const price = `<b>$${escapeHTML(PRICE_USD)}</b>` + (HAS_KHR ? ` / <b>${escapeHTML(PRICE_KHR)} ៛</b>` : '');
-    const paymentInfo = `🎬 <b>${escapeHTML(PLAN_NAME)}</b>\n` +
-      `រឿងចិន និង Anime បញ្ចូលសំឡេងខ្មែរ\n\n` +
-      `💎 ${price} · <b>${DURATION_DAYS} ថ្ងៃ</b>\n\n` +
-      `💳 <b>ព័ត៌មានបង់ប្រាក់</b>\n` +
-      `${escapeHTML(BANK_NAME)} · ${escapeHTML(ACCOUNT_NAME)}\n` +
-      `USD: <code>${escapeHTML(ACCOUNT_USD)}</code>\n` +
-      (HAS_KHR ? `KHR: <code>${escapeHTML(ACCOUNT_KHR)}</code>\n` : '') +
-      `\n`;
-    const paymentSteps = `📩 <b>របៀបចូល VIP</b>\n` +
-      `1. ផ្ញើរូបវិក្កយបត្រមកក្នុង Chat នេះ។\n` +
-      `2. រង់ចាំ Admin ផ្ទៀងផ្ទាត់ការបង់ប្រាក់។\n` +
-      `3. ទទួល Link ចូលក្រុម VIP។`;
-
-    const khqrPath = resolveKhqrPath();
-    if (khqrPath) {
-      try {
-        await bot.sendPhoto(chatId, khqrPath, {
-          caption: paymentInfo + `ស្កេន KHQR (USD) ឬផ្ទេរតាមគណនីខាងលើ។\n\n` + paymentSteps,
-          parse_mode: 'HTML',
-        });
-        return;
-      } catch (err) {
-        console.warn('[KHQR] sendPhoto failed:', err.code || 'unknown');
-      }
-    } else {
-      console.warn(`[KHQR] Image not found: ${KHQR_IMAGE_PATH}`);
-    }
-    // Keep payment instructions usable if the image cannot be sent.
-    await bot.sendMessage(chatId, paymentInfo + `សូមផ្ទេរតាមគណនីខាងលើ (QR មិនអាចបង្ហាញបាន)។\n\n` + paymentSteps, { parse_mode: 'HTML' });
+    const selectedPlanId = db.getSelectedPlan(userId) || DEFAULT_PLAN_ID;
+    await sendPaymentCard(chatId, selectedPlanId);
   } catch (err) {
     console.error('Error in /start:', err.message);
   }
@@ -178,23 +277,9 @@ bot.onText(/\/start/, async (msg) => {
 bot.onText(/\/status/, async (msg) => {
   const chatId = msg.chat.id;
   const userId = msg.from.id;
-  const user = db.getUser(userId);
 
   try {
-    if (!user || user.status !== 'active' || new Date(user.expiryDate) <= new Date()) {
-      return bot.sendMessage(chatId, `⚠️ អ្នកមិនទាន់ជាសមាជិក VIP ឬកញ្ចប់របស់អ្នកបានផុតកំណត់ហើយ។\n\nចុច /start ដើម្បីមើលព័ត៌មានបង់ប្រាក់ចូល VIP!`);
-    }
-
-    const daysLeft = Math.ceil((new Date(user.expiryDate) - new Date()) / (1000 * 60 * 60 * 24));
-    bot.sendMessage(
-      chatId,
-      `👑 <b>ស្ថានភាព VIP របស់អ្នក:</b>\n\n` +
-      `- ស្ថានភាព៖ <b>សកម្ម (Active)</b>\n` +
-      `- ថ្ងៃចូល៖ <b>${formatDate(user.joinedAt)}</b>\n` +
-      `- ថ្ងៃផុតកំណត់៖ <b>${formatDate(user.expiryDate)}</b>\n` +
-      `- នៅសល់៖ <b>${daysLeft} ថ្ងៃ</b>`,
-      { parse_mode: 'HTML' }
-    );
+    await sendVipStatus(chatId, userId, msg.from.first_name || '');
   } catch (err) {
     console.error('Error in /status:', err.message);
   }
@@ -217,34 +302,40 @@ bot.on('photo', async (msg) => {
   // 1. Anti-Fraud: Check if this exact slip image was already submitted/used before!
   if (db.isSlipUsed(fileUniqueId)) {
     console.log(`[FRAUD PREVENTED] Duplicate slip rejected for user ${userId} (${user.first_name})`);
+    const duplicateOpts = { parse_mode: 'HTML' };
+    const contactKb = buildContactAdminKeyboard(UI_CONFIG);
+    if (contactKb) duplicateOpts.reply_markup = contactKb;
     return bot.sendMessage(
       chatId,
       `⚠️ <b>វិក្កយបត្រនេះធ្លាប់ត្រូវបានប្រើប្រាស់រួចហើយ!</b>\n\n` +
       `ប្រព័ន្ធបានរកឃើញថារូបភាពវិក្កយបត្រនេះ ធ្លាប់បានប្រើប្រាស់រួចមកហើយ។ សូមកុំផ្ញើវិក្កយបត្រចាស់ ឬដដែល។\n\n` +
       `ប្រសិនបើមានបញ្ហា ឬការយល់ច្រឡំ សូមទាក់ទងមក Admin ដោយផ្ទាល់!`,
-      { parse_mode: 'HTML' }
+      duplicateOpts
     );
   }
 
   // 2. Prevent spamming: Check if user already has a pending payment waiting for approval
   if (db.hasPendingPayment(userId)) {
+    const pendingOpts = { parse_mode: 'HTML' };
+    const contactKb = buildContactAdminKeyboard(UI_CONFIG);
+    if (contactKb) pendingOpts.reply_markup = contactKb;
     return bot.sendMessage(
       chatId,
       `⏳ <b>អ្នកមានសំណើមួយកំពុងស្ថិតក្នុងការត្រួតពិនិត្យរួចហើយ!</b>\n\n` +
-      `សូមមេត្តារង់ចាំ Admin ពិនិត្យបន្តិច ប្រព័ន្ធនឹងផ្ញើ Link ជូនភ្លាមៗនៅពេលបាន Approve។ មិនចាំបាច់ផ្ញើរូបភាពដដែលៗច្រើនដងទេ។`,
-      { parse_mode: 'HTML' }
+      `សូមមេត្តារង់ចាំ Admin ពិនិត្យ (១–៥ នាទី) ប្រព័ន្ធនឹងផ្ញើ Link ជូនភ្លាមៗនៅពេលបាន Approve។ មិនចាំបាច់ផ្ញើរូបភាពដដែលៗច្រើនដងទេ។`,
+      pendingOpts
     );
   }
 
   const paymentId = `pay_${Date.now()}`;
+  const selectedPlan = resolvePlan(db.getSelectedPlan(userId), UI_CONFIG);
 
   // Notify User
-  await bot.sendMessage(
-    chatId,
-    `✅ <b>ទទួលបានវិក្កយបត្រហើយ!</b>\n\n` +
-    `Admin កំពុងត្រួតពិនិត្យ ពេលផ្ទៀងផ្ទាត់រួច ប្រព័ន្ធនឹងផ្ញើ Link ចូល VIP ជូនអ្នកភ្លាមៗ។ សូមអរគុណ!`,
-    { parse_mode: 'HTML' }
-  );
+  const receivedView = buildPaymentReceivedView(UI_CONFIG, { planId: selectedPlan.id });
+  await bot.sendMessage(chatId, receivedView.text, {
+    parse_mode: 'HTML',
+    reply_markup: receivedView.reply_markup
+  });
 
   // If Admin is configured, forward slip for 1-Click Approval
   if (ADMIN_CHAT_ID) {
@@ -252,17 +343,15 @@ bot.on('photo', async (msg) => {
       `👤 ឈ្មោះ: <b>${escapeHTML(user.first_name || '')} ${escapeHTML(user.last_name || '')}</b>\n` +
       `🔗 Username: @${escapeHTML(user.username || 'គ្មាន')}\n` +
       `🆔 User ID: <code>${userId}</code>\n` +
-      `💰 កញ្ចប់: <b>${escapeHTML(PLAN_NAME)}</b>\n` +
+      `💰 កញ្ចប់ជ្រើសរើស: <b>${escapeHTML(selectedPlan.title)} ($${escapeHTML(selectedPlan.priceUsd)} / ${selectedPlan.days} ថ្ងៃ)</b>\n` +
       `📅 ម៉ោង: <b>${formatDate(new Date())}</b>`;
 
-    const inlineKeyboard = {
-      inline_keyboard: [
-        [
-          { text: '✅ Approve (1 ខែ)', callback_data: `approve:${userId}:${paymentId}` },
-          { text: '❌ Reject', callback_data: `reject:${userId}:${paymentId}` }
-        ]
-      ]
-    };
+    const inlineKeyboard = buildAdminApprovalKeyboard({
+      userId,
+      paymentId,
+      selectedPlanId: selectedPlan.id,
+      config: UI_CONFIG
+    });
 
     try {
       const sentMsg = await bot.sendPhoto(ADMIN_CHAT_ID, photo.file_id, {
@@ -276,6 +365,10 @@ bot.on('photo', async (msg) => {
         userId: userId,
         name: `${user.first_name || ''} ${user.last_name || ''}`.trim(),
         username: user.username || null,
+        planId: selectedPlan.id,
+        planTitle: selectedPlan.title,
+        planDays: selectedPlan.days,
+        planPriceUsd: selectedPlan.priceUsd,
         photoFileId: photo.file_id,
         fileUniqueId: fileUniqueId,
         adminMessageId: sentMsg.message_id
@@ -289,18 +382,43 @@ bot.on('photo', async (msg) => {
 });
 
 // -------------------------------------------------------------
-// 5. Handle Admin Callback (Approve / Reject)
+// 5. Handle Inline Button Callbacks (User Actions + Admin Approve/Reject)
 // -------------------------------------------------------------
 bot.on('callback_query', async (query) => {
-  const adminId = String(query.from.id);
-  const data = query.data;
+  const actorId = String(query.from.id);
+  const parsed = classifyCallbackAction(query.data);
 
-  // Security check: Only Admin can click
-  if (ADMIN_CHAT_ID && adminId !== ADMIN_CHAT_ID) {
+  // User-facing callbacks (scoped strictly to the clicking user)
+  if (parsed.scope === 'user') {
+    const chatId = query.message?.chat?.id || query.from.id;
+    try {
+      if (parsed.action === 'select_plan') {
+        await switchPaymentCardPlan(query, parsed.planId);
+      } else if (parsed.action === 'check_vip_status') {
+        await bot.answerCallbackQuery(query.id);
+        await sendVipStatus(chatId, query.from.id, query.from.first_name || '');
+      } else if (parsed.action === 'resend_qr') {
+        const selectedPlanId = db.getSelectedPlan(query.from.id) || DEFAULT_PLAN_ID;
+        await bot.answerCallbackQuery(query.id, { text: '🔄 កំពុងផ្ញើ KHQR ម្តងទៀត...' });
+        await sendPaymentCard(chatId, selectedPlanId);
+      }
+    } catch (err) {
+      console.error(`Error handling user callback ${parsed.action}:`, err.message);
+      bot.answerCallbackQuery(query.id, { text: '⚠️ មានបញ្ហាបន្តិច សូមព្យាយាមម្តងទៀត!' }).catch(() => {});
+    }
+    return;
+  }
+
+  if (parsed.scope !== 'admin') {
+    return bot.answerCallbackQuery(query.id).catch(() => {});
+  }
+
+  // Security check: Only Admin can click Approve / Reject
+  if (ADMIN_CHAT_ID && actorId !== ADMIN_CHAT_ID) {
     return bot.answerCallbackQuery(query.id, { text: '⛔ អ្នកគ្មានសិទ្ធិអនុម័តទេ!', show_alert: true });
   }
 
-  const [action, targetUserId, paymentId] = data.split(':');
+  const { action, targetUserId, paymentId, planId: requestedPlanId } = parsed;
 
   if (action === 'approve') {
     if (!VIP_CHANNEL_ID) {
@@ -338,12 +456,18 @@ bot.on('callback_query', async (query) => {
         }
       }
 
-      // 2. Calculate Expiry Date (30 Days from now)
-      const expiryDate = new Date(Date.now() + DURATION_DAYS * 24 * 60 * 60 * 1000);
+      // 2. Calculate Expiry Date based on approved plan (30 / 90 / 180 days)
+      const paymentInfo = db.getPayment(paymentId);
+      const approvedPlan = resolvePlan(requestedPlanId || paymentInfo?.planId || DEFAULT_PLAN_ID, UI_CONFIG);
+      const expiryDate = new Date(Date.now() + approvedPlan.days * 24 * 60 * 60 * 1000);
 
       // 3. Save to Database
       db.saveUser({
         userId: targetUserId,
+        name: paymentInfo?.name || undefined,
+        planId: approvedPlan.id,
+        planName: approvedPlan.title,
+        durationDays: approvedPlan.days,
         joinedAt: new Date().toISOString(),
         expiryDate: expiryDate.toISOString(),
         status: 'active',
@@ -351,12 +475,16 @@ bot.on('callback_query', async (query) => {
         reminderSent: false
       });
 
-      db.updatePayment(paymentId, { status: 'approved' });
+      db.updatePayment(paymentId, {
+        status: 'approved',
+        approvedPlanId: approvedPlan.id,
+        approvedDays: approvedPlan.days
+      });
 
-      // 4. Send the exclusive single-use link to user (Exact Match to 3SAJ VIP Format)
-      const congratText = `🎉 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(PLAN_NAME)}!</b>\n\n` +
+      // 4. Send the exclusive single-use link to user
+      const congratText = `🎉 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(approvedPlan.title)}!</b>\n\n` +
         `🌟 <b>សូមអរគុណសម្រាប់ការជាវសមាជិក VIP របស់យើងខ្ញុំ</b>\n` +
-        `⌛ <b>សុពលភាព: 1 ខែ</b> (ផុតកំណត់: ${formatDate(expiryDate)})\n` +
+        `⌛ <b>សុពលភាព: ${escapeHTML(approvedPlan.label)} (${approvedPlan.days} ថ្ងៃ)</b> (ផុតកំណត់: ${formatDate(expiryDate)})\n` +
         `🔗 <b>Link ចូលក្រុម:</b>\n` +
         `${inviteLinkObj.invite_link}\n\n` +
         `⚠️ <b>ចំណាំ: Link នេះសម្រាប់ប្រើតែ 1 នាក់ប៉ុណ្ណោះ</b>\n` +
@@ -364,12 +492,11 @@ bot.on('callback_query', async (query) => {
 
       await bot.sendMessage(targetUserId, congratText, { parse_mode: 'HTML' });
 
-      // 5. Post Announcement in # General Topic (3SAJ VIP Style!)
-      const paymentInfo = db.getPayment(paymentId);
+      // 5. Post Announcement in # General Topic
       const memberName = paymentInfo?.name || 'សមាជិកថ្មី';
-      const generalText = `🎉 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(PLAN_NAME)}!</b>\n\n` +
+      const generalText = `🎉 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(approvedPlan.title)}!</b>\n\n` +
         `👤 <b>សមាជិក:</b> ${escapeHTML(memberName)}\n` +
-        `⌛ <b>រយៈពេលសមាជិក:</b> 1 ខែ\n` +
+        `⌛ <b>រយៈពេលសមាជិក:</b> ${escapeHTML(approvedPlan.label)}\n` +
         `📅 <b>ផុតកំណត់នៅ:</b> ${formatDate(expiryDate)}\n\n` +
         `✨ <b>សូមរីករាយជាមួយការចែករំលែក និងអត្ថប្រយោជន៍ VIP!</b> ✨`;
 
@@ -377,7 +504,7 @@ bot.on('callback_query', async (query) => {
 
       // 6. Update Admin message
       await bot.editMessageCaption(
-        `${query.message.caption}\n\n✅ <b>APPROVED ដោយ Admin</b>\n🔗 Link: ${inviteLinkObj.invite_link}\n📅 ផុតកំណត់: ${formatDate(expiryDate)}`,
+        `${query.message.caption}\n\n✅ <b>APPROVED (${escapeHTML(approvedPlan.label)} • ${approvedPlan.days} ថ្ងៃ)</b>\n🔗 Link: ${inviteLinkObj.invite_link}\n📅 ផុតកំណត់: ${formatDate(expiryDate)}`,
         {
           chat_id: query.message.chat.id,
           message_id: query.message.message_id,
@@ -385,7 +512,7 @@ bot.on('callback_query', async (query) => {
         }
       );
 
-      bot.answerCallbackQuery(query.id, { text: '✅ បាន Approve និងផ្ញើ Link រួចរាល់!' });
+      bot.answerCallbackQuery(query.id, { text: `✅ បាន Approve កញ្ចប់ ${approvedPlan.label} និងផ្ញើ Link រួចរាល់!` });
     } catch (err) {
       console.error('Error creating invite link or sending to user:', err.message);
       bot.answerCallbackQuery(query.id, { text: `❌ Error: ${err.message}`, show_alert: true });
@@ -394,10 +521,13 @@ bot.on('callback_query', async (query) => {
     db.updatePayment(paymentId, { status: 'rejected' });
 
     // Inform user
+    const rejectOpts = { parse_mode: 'HTML' };
+    const contactKb = buildContactAdminKeyboard(UI_CONFIG);
+    if (contactKb) rejectOpts.reply_markup = contactKb;
     bot.sendMessage(
       targetUserId,
       `⚠️ <b>ការជូនដំណឹង៖</b>\n\nវិក្កយបត្ររបស់អ្នកមិនត្រូវបានអនុម័តទេ (អាចមកពីផ្ទេរមិនគ្រប់ ឬមិនឃើញទឹកប្រាក់ចូល)។\nសូមពិនិត្យឡើងវិញ ឬទាក់ទងមក Admin ដោយផ្ទាល់!`,
-      { parse_mode: 'HTML' }
+      rejectOpts
     );
 
     // Update Admin message
@@ -438,10 +568,11 @@ cron.schedule('0 * * * *', async () => {
 
         db.saveUser({ userId: user.userId, status: 'expired' });
 
+        const expiredDays = user.durationDays || DURATION_DAYS;
         // Inform User
         bot.sendMessage(
           user.userId,
-          `⚠️ <b>VIP Membership របស់អ្នកបានផុតកំណត់ 30 ថ្ងៃហើយ!</b>\n\n` +
+          `⚠️ <b>VIP Membership របស់អ្នកបានផុតកំណត់ ${expiredDays} ថ្ងៃហើយ!</b>\n\n` +
           `ដើម្បីបន្តទស្សនារឿងភាគថ្មីៗ សូមចុច /start ដើម្បីបង់ប្រាក់បន្តកញ្ចប់ VIP ថ្មី។ សូមអរគុណ!`,
           { parse_mode: 'HTML' }
         );
@@ -450,7 +581,7 @@ cron.schedule('0 * * * *', async () => {
         if (ADMIN_CHAT_ID) {
           bot.sendMessage(
             ADMIN_CHAT_ID,
-            `ℹ️ <b>Auto-Kick:</b> User ID <code>${user.userId}</code> (${escapeHTML(user.name || '')}) បានផុតកំណត់ 30 ថ្ងៃ ហើយ Bot បាន kick ចេញពី VIP Group រួចរាល់។`,
+            `ℹ️ <b>Auto-Kick:</b> User ID <code>${user.userId}</code> (${escapeHTML(user.name || '')}) បានផុតកំណត់ ${expiredDays} ថ្ងៃ ហើយ Bot បាន kick ចេញពី VIP Group រួចរាល់។`,
             { parse_mode: 'HTML' }
           );
         }
