@@ -647,7 +647,7 @@ export default function App() {
     ? null
     : prevRawRendered;
   const previewMode = previewChoice === 'live' || previewChoice === 'proxy' ? previewChoice :
-    playbackEffectiveRenderedVideo ? 'rendered' : 'proxy';
+    playbackEffectiveRenderedVideo ? 'rendered' : 'live';
   const proxy = useProxyPreview({
     seriesId: series.seriesId, episodeId: series.episodeId, videoUrl: media.selectedVideo?.videoUrl,
     clips: media.videoClips, segments: scriptData?.segments, settings: proxySettings,

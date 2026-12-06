@@ -167,6 +167,8 @@ async function runEpisodePipeline({
       modelName: effectiveModelName,
       baseStepSec: 0.75,
       startOffsetSec: 0,
+      seriesId: safeSeriesId,
+      episodeId: safeEpisodeId,
     }),
     analyzeDialogueAudio({
       videoPath: ingestCtx.videoPath,

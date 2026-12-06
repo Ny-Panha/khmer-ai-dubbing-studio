@@ -73,6 +73,7 @@ export function usePlayerAudioSync({
   fpsFrameTimestampsRef,
   setMeasuredFps,
   setDroppedVideoFrames,
+  showDiagnostics = false,
 }) {
   const speakingIntervals = useMemo(
     () => buildSpeakingIntervals(scriptData?.segments),
@@ -184,15 +185,17 @@ export function usePlayerAudioSync({
   }
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
+  const showDiagnosticsRef = useRef(Boolean(showDiagnostics));
+  showDiagnosticsRef.current = Boolean(showDiagnostics);
   const isPlayPendingRef = useRef(false);
   const playStartTimeRef = useRef(0);
   const lastBgmSeekMsRef = useRef(0);
   const videoBufferingRef = useRef(false);
 
-  // ConCaT-inspired Web Audio scheduling & bounded buffer LRU cache
+  // ConCaT-inspired Web Audio scheduling & bounded buffer LRU cache (160 decoded clips ~30-60MB RAM)
   const webAudioSchedulerRef = useRef(null);
   if (!webAudioSchedulerRef.current) {
-    webAudioSchedulerRef.current = new WebAudioScheduler({ maxCachedBuffers: 50 });
+    webAudioSchedulerRef.current = new WebAudioScheduler({ maxCachedBuffers: 160, maxConcurrentDecodes: 3 });
   }
   const [useWebAudioState, setUseWebAudioState] = useState(
     voiceSettings?.useWebAudioScheduler ?? false
@@ -313,6 +316,7 @@ export function usePlayerAudioSync({
   }, [stopHtmlSegmentAudios]);
 
   const abortPendingSegmentLoads = useCallback(({ releaseAudioPool = false } = {}) => {
+    webAudioSchedulerRef.current?.cancelIdlePrewarm();
     webAudioSchedulerRef.current?.lruCache.cancelPending();
     for (const probe of leadingSilenceInflightRef.current.values()) probe.abort();
     leadingSilenceInflightRef.current.clear();
@@ -339,6 +343,14 @@ export function usePlayerAudioSync({
     if (previousPreviewModeRef.current === previewMode) return;
     previousPreviewModeRef.current = previewMode;
     abortPendingSegmentLoads({ releaseAudioPool: true });
+    if (previewMode === 'proxy' || previewMode === 'rendered') {
+      if (cleanBgAudioRef.current && !cleanBgAudioRef.current.paused) {
+        cleanBgAudioRef.current.pause();
+      }
+      if (narrationAudioRef.current && !narrationAudioRef.current.paused) {
+        narrationAudioRef.current.pause();
+      }
+    }
   }, [previewMode, abortPendingSegmentLoads]);
 
   const releaseMediaElement = useCallback((el) => {
@@ -439,7 +451,7 @@ export function usePlayerAudioSync({
 
   const evictDistantSegmentAudios = useCallback((centerTime) => {
     const urls = Object.keys(segmentAudioPoolRef.current);
-    if (urls.length <= 24) return;
+    if (urls.length <= 36) return;
 
     const activeUrls = new Set(
       Object.values(activeSegmentAudiosRef.current)
@@ -453,7 +465,7 @@ export function usePlayerAudioSync({
         const meta = segmentAudioMetaRef.current.get(url);
         const segStart = meta?.segStart ?? centerTime;
         const dist = Math.abs(segStart - centerTime);
-        const outsideWindow = segStart < (centerTime - 20) || segStart > (centerTime + 60);
+        const outsideWindow = segStart < (centerTime - 30) || segStart > (centerTime + 90);
         return { url, dist, outsideWindow, lastUsedMs: meta?.lastUsedMs ?? 0 };
       })
       .filter((c) => c.outsideWindow)
@@ -461,7 +473,7 @@ export function usePlayerAudioSync({
 
     let remaining = urls.length;
     for (const c of candidates) {
-      if (remaining <= 18) break;
+      if (remaining <= 28) break;
       const audio = segmentAudioPoolRef.current[c.url];
       if (audio) {
         releaseMediaElement(audio);
@@ -485,26 +497,27 @@ export function usePlayerAudioSync({
     }
   }, []);
 
-  const preloadSegmentsAroundTime = useCallback((centerTime, { forcePlaying = false } = {}) => {
-    const { hasSegmentAudios: hsa, scriptData: sd } = segAudioConfigRef.current;
-    if (!hsa || !sd?.segments || sd.segments.length === 0) return;
+  const preloadSegmentsAroundTime = useCallback((centerTime, { forcePlaying = false, priority = false } = {}) => {
+    const { hasSegmentAudios: hsa, scriptData: sd, isAudioBaked: ab } = segAudioConfigRef.current;
+    if (ab || !hsa || !sd?.segments || sd.segments.length === 0) return;
 
     const now = Number.isFinite(centerTime) ? centerTime : (currentTimeRef.current || 0);
     lastPreloadCenterRef.current = now;
 
-    // Audio preloading is ONLY needed during active playback.
-    // While paused, video frame decoding has 100% exclusive priority on HTTP/1.1 sockets!
-    if (!forcePlaying && !isPlayingRef.current) return;
-
-    // Keep preload window compact & bounded so segment audio fetches never saturate the 6-connection HTTP/1.1 pool
+    // Never compete with an actively seeking or buffering <video> decoder
     const activeVideo = videoRef?.current;
-    if (activeVideo && (activeVideo.seeking || activeVideo.readyState < 3 || videoBufferingRef.current)) return;
+    const isPlayingNow = Boolean(forcePlaying || isPlayingRef.current);
+    if (activeVideo && (activeVideo.seeking || videoBufferingRef.current)) return;
+    if (isPlayingNow && activeVideo && activeVideo.readyState < 3) return;
+    if (!isPlayingNow && activeVideo && activeVideo.readyState < 1 && !priority) return;
 
-    const lookAheadSec = 6;
-    const maxClips = 4;
-    const maxConcurrentPreloads = 2;
+    const webAudioLookaheadSec = 45;
+    const webAudioMaxClips = 24;
+    const htmlLookaheadSec = isPlayingNow ? 20 : 45;
+    const htmlMaxClips = isPlayingNow ? 8 : 7; // active clip + next 6 clips when paused/seeked
+    const maxConcurrentPreloads = 3;
 
-    // ConCaT-inspired Web Audio lookahead preloading (only when explicitly enabled)
+    // ConCaT-inspired Web Audio 45s / 24-clip lookahead + staggered idle pre-warming (throttled <= 1/500ms, <= 3 concurrent)
     const scheduler = webAudioSchedulerRef.current;
     const enginePlan = getSegmentPlaybackEnginePlan(
       sd.segments,
@@ -512,21 +525,51 @@ export function usePlayerAudioSync({
       scheduler?.isSupported()
     );
     if (enginePlan.useWebAudio) {
-      scheduler.preloadUpcoming(enginePlan.webAudioSegments, now, lookAheadSec, { seriesId, episodeId });
+      if (priority) {
+        scheduler.preloadPriorityWindow(enginePlan.webAudioSegments, now, {
+          seriesId,
+          episodeId,
+          nextCount: 6,
+          lookaheadSec: webAudioLookaheadSec,
+        });
+      } else {
+        scheduler.preloadUpcoming(enginePlan.webAudioSegments, now, webAudioLookaheadSec, {
+          seriesId,
+          episodeId,
+          maxClips: webAudioMaxClips,
+        });
+      }
+      if (!isPlayingNow) {
+        scheduler.scheduleIdlePrewarm(enginePlan.webAudioSegments, now, {
+          seriesId,
+          episodeId,
+          batchSize: 2,
+          maxClips: webAudioMaxClips,
+          lookaheadSec: webAudioLookaheadSec,
+          shouldPause: () => Boolean(videoRef?.current?.seeking || videoBufferingRef.current || isPlayingRef.current),
+        });
+      }
     }
 
     const upcoming = enginePlan.htmlAudioSegments
       .map((seg) => {
         const s = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec)) ? seg.audioStartSec : (seg.startSec || 0);
+        const rawDur = (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
+          ? seg.finalAudioDuration
+          : ((typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0) ? seg.audioDurationSec : 2.5);
+        const e = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > s) ? seg.audioEndSec : (s + rawDur);
         const rawUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
-        return { seg, s, rawUrl };
+        const overlapsNow = s <= now && e >= (now - 0.1);
+        return { seg, s, e, rawUrl, overlapsNow };
       })
-      .filter(({ s, rawUrl }) => rawUrl && s >= (now - 2) && s <= (now + lookAheadSec))
-      .sort((a, b) => Math.abs(a.s - now) - Math.abs(b.s - now))
-      .slice(0, maxClips);
+      .filter(({ s, rawUrl, overlapsNow }) => rawUrl && (overlapsNow || (s >= (now - 2) && s <= (now + htmlLookaheadSec))))
+      .sort((a, b) => {
+        if (a.overlapsNow !== b.overlapsNow) return a.overlapsNow ? -1 : 1;
+        return a.s - b.s;
+      })
+      .slice(0, htmlMaxClips);
 
-    // Count currently downloading pooled <audio> elements so total concurrent preloads never exceed 2
-    // (protects Chrome's 6-socket HTTP/1.1 localhost budget for <video> + cleanBgAudio + audition).
+    // Count currently downloading pooled <audio> elements so total concurrent preloads never exceed 3
     let activePreloads = 0;
     for (const pooled of Object.values(segmentAudioPoolRef.current)) {
       if (pooled && !pooled.error && pooled.networkState === 2 && pooled.readyState < 3) {
@@ -547,7 +590,7 @@ export function usePlayerAudioSync({
       }
       getSegmentAudio(rawUrl, s);
       const rawOffset = (typeof seg.audioOffset === 'number' && !isNaN(seg.audioOffset)) ? seg.audioOffset : 0;
-      if (rawOffset === 0 && !seg.userTrimmed) {
+      if (!isPlayingNow && rawOffset === 0 && !seg.userTrimmed) {
         probeUrlLeadingSilence(rawUrl);
       }
     }
@@ -597,22 +640,26 @@ export function usePlayerAudioSync({
   useEffect(() => {
     if (!hasSegmentAudios || !scriptData?.segments || scriptData.segments.length === 0) return;
 
-    preloadSegmentsAroundTime(currentTimeRef.current || 0);
+    preloadSegmentsAroundTime(currentTimeRef.current || 0, { priority: true });
     const interval = setInterval(() => preloadSegmentsAroundTime(), 1500);
     return () => clearInterval(interval);
-  }, [hasSegmentAudios, scriptData?.segments, preloadSegmentsAroundTime]);
+  }, [hasSegmentAudios, scriptData?.segments, previewMode, preloadSegmentsAroundTime]);
 
-  // Immediately preload when playback starts or user scrubs to a new position (>= 2.5s jump)
+  // Immediately preload when playback starts or gently idle pre-warm on pause
   useEffect(() => {
+    if (!hasSegmentAudios) return;
     if (isPlaying) {
-      preloadSegmentsAroundTime(currentTimeRef.current || 0);
+      webAudioSchedulerRef.current?.cancelIdlePrewarm();
+      preloadSegmentsAroundTime(currentTimeRef.current || 0, { forcePlaying: true, priority: true });
+    } else {
+      preloadSegmentsAroundTime(currentTimeRef.current || 0, { priority: true });
     }
-  }, [isPlaying, preloadSegmentsAroundTime]);
+  }, [isPlaying, hasSegmentAudios, preloadSegmentsAroundTime]);
 
   useEffect(() => {
     if (!hasSegmentAudios) return;
-    if (Math.abs((currentTime || 0) - lastPreloadCenterRef.current) >= 2.5) {
-      preloadSegmentsAroundTime(currentTime || 0);
+    if (Math.abs((currentTime || 0) - lastPreloadCenterRef.current) >= 1.5) {
+      preloadSegmentsAroundTime(currentTime || 0, { priority: true });
     }
   }, [currentTime, hasSegmentAudios, preloadSegmentsAroundTime]);
 
@@ -731,6 +778,61 @@ export function usePlayerAudioSync({
     window.addEventListener('demucs-separation-ready', handleSepReady);
     return () => window.removeEventListener('demucs-separation-ready', handleSepReady);
   }, [videoRefName]);
+
+  // Immediately hot-swap single-segment regenerated audio in WebAudio/HTMLAudio caches
+  useEffect(() => {
+    const handleSegmentAudioUpdated = (e) => {
+      const detail = e?.detail;
+      if (!detail?.newAudioUrl) return;
+      if (detail.seriesId && seriesId && String(detail.seriesId) !== String(seriesId)) return;
+      if (detail.episodeId && episodeId && String(detail.episodeId) !== String(episodeId)) return;
+
+      const { segmentId, segmentUid, oldAudioUrl, newAudioUrl, audioStartSec = 0 } = detail;
+      webAudioSchedulerRef.current?.hotSwapSegmentAudio({
+        segmentId,
+        segmentUid,
+        oldAudioUrl,
+        newAudioUrl,
+      });
+
+      const oldBase = typeof oldAudioUrl === 'string' ? oldAudioUrl.split('?')[0] : null;
+      const newBase = typeof newAudioUrl === 'string' ? newAudioUrl.split('?')[0] : null;
+      const matchesReplacedUrl = (url) => {
+        if (!url || url === newAudioUrl) return false;
+        const base = url.split('?')[0];
+        return url === oldAudioUrl || (oldBase && base === oldBase) || (newBase && base === newBase);
+      };
+
+      for (const pooledUrl of Object.keys(segmentAudioPoolRef.current)) {
+        if (!matchesReplacedUrl(pooledUrl)) continue;
+        releaseMediaElement(segmentAudioPoolRef.current[pooledUrl]);
+        delete segmentAudioPoolRef.current[pooledUrl];
+        segmentAudioMetaRef.current.delete(pooledUrl);
+        leadingSilenceCacheRef.current.delete(pooledUrl);
+        leadingSilenceFailureRef.current.delete(pooledUrl);
+      }
+
+      const activeKeys = new Set(
+        [segmentUid, segmentId].filter((v) => v !== null && v !== undefined).map(String)
+      );
+      for (const [k, item] of Object.entries(activeSegmentAudiosRef.current)) {
+        if (!activeKeys.has(k) && !matchesReplacedUrl(item?.url)) continue;
+        try {
+          item?.cleanupReadinessListeners?.();
+          item?.cleanupAudioHealthListeners?.();
+          if (item?.audio && !item.audio.paused) item.audio.pause();
+        } catch (_err) {
+          // Ignore teardown errors for superseded clip audio element
+        }
+        delete activeSegmentAudiosRef.current[k];
+      }
+
+      getSegmentAudio(newAudioUrl, Number(audioStartSec) || 0);
+    };
+
+    window.addEventListener('segment-audio-updated', handleSegmentAudioUpdated);
+    return () => window.removeEventListener('segment-audio-updated', handleSegmentAudioUpdated);
+  }, [seriesId, episodeId, releaseMediaElement, getSegmentAudio]);
 
   // Keep the master narration in memory so timeline seeks never request more media ranges.
   useEffect(() => {
@@ -1347,6 +1449,14 @@ export function usePlayerAudioSync({
                 khmerVolume: khmerVal,
                 isKhmerMuted,
                 lookaheadSec: 2.2,
+                getLiveTimelineNow: () => {
+                  const liveV = videoRef?.current;
+                  const { videoClips: liveVc } = segAudioConfigRef.current;
+                  if (!liveV) return currentTimeRef.current || 0;
+                  return (Array.isArray(liveVc) && liveVc.length > 0)
+                    ? (mapSourceToTimelineTime(liveV.currentTime || 0, liveVc) ?? currentTimeRef.current)
+                    : (liveV.currentTime || 0);
+                },
               });
               if (shouldUseHtmlAudioFallback(enginePlan, scheduler.ctx?.state)) {
                 scheduler.stopAll();
@@ -1357,7 +1467,7 @@ export function usePlayerAudioSync({
                 stopHtmlSegmentAudios();
               }
             }
-            if (nowPerf - lastDiagnosticsPerf >= 2000) {
+            if (showDiagnosticsRef.current && nowPerf - lastDiagnosticsPerf >= 2000) {
               const diag = scheduler.getDiagnostics();
               if (diag && Number.isFinite(diag.lastDriftMs)) {
                 const roundedDrift = Math.round(diag.lastDriftMs);
@@ -1369,21 +1479,23 @@ export function usePlayerAudioSync({
           }
         }
 
-        // Read actual presented-frame counters every 2s without forcing unnecessary 2Hz player re-renders.
+        // Read actual presented-frame counters every 2s only when Diagnostics panel is visible (avoid unnecessary React re-renders)
         if (nowPerf - lastDiagnosticsPerf >= 2000) {
-          try {
-            const q = v.getVideoPlaybackQuality?.();
-            if (q && Number.isFinite(q.totalVideoFrames) && Number.isFinite(q.droppedVideoFrames)) {
-              const frameCount = q.totalVideoFrames - q.droppedVideoFrames;
-              if (lastFrameCount !== null && frameCount >= lastFrameCount && lastDiagnosticsPerf > 0) {
-                const nextFps = Math.round((frameCount - lastFrameCount) * 1000 / (nowPerf - lastDiagnosticsPerf));
-                setMeasuredFps((prev) => (prev === nextFps ? prev : nextFps));
+          if (showDiagnosticsRef.current) {
+            try {
+              const q = v.getVideoPlaybackQuality?.();
+              if (q && Number.isFinite(q.totalVideoFrames) && Number.isFinite(q.droppedVideoFrames)) {
+                const frameCount = q.totalVideoFrames - q.droppedVideoFrames;
+                if (lastFrameCount !== null && frameCount >= lastFrameCount && lastDiagnosticsPerf > 0) {
+                  const nextFps = Math.round((frameCount - lastFrameCount) * 1000 / (nowPerf - lastDiagnosticsPerf));
+                  setMeasuredFps((prev) => (prev === nextFps ? prev : nextFps));
+                }
+                lastFrameCount = frameCount;
+                const nextDropped = q.droppedVideoFrames;
+                setDroppedVideoFrames((prev) => (prev === nextDropped ? prev : nextDropped));
               }
-              lastFrameCount = frameCount;
-              const nextDropped = q.droppedVideoFrames;
-              setDroppedVideoFrames((prev) => (prev === nextDropped ? prev : nextDropped));
-            }
-          } catch (_) {}
+            } catch (_) {}
+          }
           lastDiagnosticsPerf = nowPerf;
         }
 
@@ -1618,17 +1730,38 @@ export function usePlayerAudioSync({
 
       if (hasSegmentAudios && !ab) {
         const tlNow = getTargetTimelineTime();
-        syncSegmentAudiosAtTime(tlNow);
         const scheduler = webAudioSchedulerRef.current;
-        const segments = segAudioConfigRef.current.scriptData?.segments || [];
+        const segments = getLiveSpeedPreviewSegments(segAudioConfigRef.current.scriptData?.segments || []);
         const enginePlan = getSegmentPlaybackEnginePlan(
           segments,
           effectiveUseWebAudioRef.current,
           scheduler?.isSupported()
         );
         const audioContext = enginePlan.useWebAudio ? scheduler.ensureContext() : null;
-        preloadSegmentsAroundTime(tlNow, { forcePlaying: true });
-        if (shouldUseHtmlAudioFallback(enginePlan, audioContext?.state)) {
+        preloadSegmentsAroundTime(tlNow, { forcePlaying: true, priority: true });
+        if (enginePlan.useWebAudio && !shouldUseHtmlAudioFallback(enginePlan, audioContext?.state)) {
+          const khmerVal = normalizeKhmerVolume(vs?.khmerVolume);
+          const htmlAudioOnlySet = new Set(enginePlan.htmlAudioSegments);
+          scheduler.syncAtTimelineTime({
+            timelineNow: tlNow,
+            playbackRate: v.playbackRate || 1.0,
+            segments,
+            seriesId,
+            episodeId,
+            htmlAudioOnlyKeys: segments
+              .map((seg, idx) => htmlAudioOnlySet.has(seg)
+                ? String(seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx))
+                : null)
+              .filter(Boolean),
+            khmerVolume: khmerVal,
+            isKhmerMuted: khmerVal <= 0.01,
+            lookaheadSec: 2.2,
+            getLiveTimelineNow: getTargetTimelineTime,
+          });
+          if (enginePlan.htmlAudioSegments.length > 0) {
+            syncSegmentAudiosAtTime(tlNow);
+          }
+        } else {
           if (enginePlan.useWebAudio) scheduler.stopAll();
           syncSegmentAudiosAtTime(tlNow, { allowFallbackFromWebAudio: enginePlan.useWebAudio });
         }
@@ -1665,7 +1798,10 @@ export function usePlayerAudioSync({
 
     const handleSeeking = () => {
       isPlayPendingRef.current = false;
-      abortPendingSegmentLoads({ releaseAudioPool: true });
+      // Stop active nodes & cancel stale in-flight decodes, while PRESERVING already-buffered
+      // audio pool elements & decoded LRU buffers so seeking back & forth triggers voice at 0ms!
+      stopAllSegmentAudios();
+      abortPendingSegmentLoads({ releaseAudioPool: false });
       const bg = cleanBgAudioRef.current;
       if (bg && !bg.paused) {
         bg.pause();
@@ -1702,10 +1838,10 @@ export function usePlayerAudioSync({
 
       if (hasSegmentAudios && !ab) {
         const tlNow = getTargetTimelineTime();
-        preloadSegmentsAroundTime(tlNow);
+        preloadSegmentsAroundTime(tlNow, { forcePlaying: !v.paused, priority: true });
         if (v.paused) prewarmSegmentAudioAtTime(tlNow);
         const scheduler = webAudioSchedulerRef.current;
-        const segments = segAudioConfigRef.current.scriptData?.segments || [];
+        const segments = getLiveSpeedPreviewSegments(segAudioConfigRef.current.scriptData?.segments || []);
         const enginePlan = getSegmentPlaybackEnginePlan(
           segments,
           effectiveUseWebAudioRef.current,
@@ -1716,8 +1852,30 @@ export function usePlayerAudioSync({
           if (shouldUseHtmlAudioFallback(enginePlan, audioContext?.state)) {
             if (enginePlan.useWebAudio) scheduler.stopAll();
             syncSegmentAudiosAtTime(tlNow, { allowFallbackFromWebAudio: enginePlan.useWebAudio });
-          } else if (enginePlan.htmlAudioSegments.length > 0) {
-            syncSegmentAudiosAtTime(tlNow);
+          } else {
+            if (enginePlan.useWebAudio) {
+              const khmerVal = normalizeKhmerVolume(vs?.khmerVolume);
+              const htmlAudioOnlySet = new Set(enginePlan.htmlAudioSegments);
+              scheduler.syncAtTimelineTime({
+                timelineNow: tlNow,
+                playbackRate: v.playbackRate || 1.0,
+                segments,
+                seriesId,
+                episodeId,
+                htmlAudioOnlyKeys: segments
+                  .map((seg, idx) => htmlAudioOnlySet.has(seg)
+                    ? String(seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx))
+                    : null)
+                  .filter(Boolean),
+                khmerVolume: khmerVal,
+                isKhmerMuted: khmerVal <= 0.01,
+                lookaheadSec: 2.2,
+                getLiveTimelineNow: getTargetTimelineTime,
+              });
+            }
+            if (enginePlan.htmlAudioSegments.length > 0) {
+              syncSegmentAudiosAtTime(tlNow);
+            }
           }
         }
       }
@@ -1815,7 +1973,7 @@ export function usePlayerAudioSync({
         narrationAudioRef.current.playbackRate = 1.0;
       }
     };
-  }, [videoRef, effectiveAudioBaked, audioGenerated, fullAudioUrl, hasSegmentAudios, videoClips, preloadSegmentsAroundTime, prewarmSegmentAudioAtTime, syncSegmentAudiosAtTime, stopAllSegmentAudios, abortPendingSegmentLoads]);
+  }, [videoRef, seriesId, episodeId, effectiveAudioBaked, audioGenerated, fullAudioUrl, hasSegmentAudios, videoClips, preloadSegmentsAroundTime, prewarmSegmentAudioAtTime, syncSegmentAudiosAtTime, stopAllSegmentAudios, abortPendingSegmentLoads]);
 
 
   // Real-time Live Smart Ducking during Video Preview (O(log N) optimized)

@@ -101,6 +101,8 @@ export function usePlaybackEngine(params) {
   const handleSeek = useCallback((time, options) => {
     if (typeof time === 'number' && Number.isFinite(time)) {
       const clamped = Math.max(0, durationRef.current > 0 ? Math.min(durationRef.current, time) : time);
+      lastMappedTlTimeRef.current = clamped;
+      lastMappedIdxRef.current = 0;
       notifySubscribers(clamped);
     }
     return rawHandleSeek(time, options);

@@ -138,18 +138,172 @@ function resolveDialogueChinese({ audioSpeech = '', ocrText = '', position = 'bo
   };
 }
 
+const LOUD_BGM_MIN_OVERLAP_SEC = 0.15;
+const LOUD_BGM_MAX_EDGE_GAP_SEC = 0.45;
+
+function isCenteredBottomSubtitleCue(seg) {
+  if (!seg) return false;
+  const pos = String(seg.position || 'bottom_subtitle').trim().toLowerCase();
+  if (pos === 'title_card') return false;
+  const ori = String(seg.orientation || 'horizontal').trim().toLowerCase();
+  if (ori === 'vertical') return false;
+  const region = String(seg.textRegion || 'center_bottom').trim().toLowerCase();
+  if (['corner', 'top_center', 'left_vertical', 'right_vertical', 'full_center'].includes(region)) {
+    return false;
+  }
+  return true;
+}
+
+function isEligibleActiveSpeechAudio(aSeg) {
+  if (!aSeg || typeof aSeg.startSec !== 'number' || typeof aSeg.endSec !== 'number') return false;
+  if (aSeg.endSec <= aSeg.startSec) return false;
+  if (aSeg.isPureBgm || aSeg.isBgmOnly || aSeg.isSinging) return false;
+  const spokenText = String(aSeg.spokenChineseText || aSeg.text || '').trim();
+  if (spokenText && isExclamationOrFiller(spokenText)) return false;
+  const hasSpokenText = normalizeChineseChars(spokenText).length > 0 || spokenText.length > 0;
+  const hasVoiceActivity = Boolean(
+    aSeg.hasSpeech ||
+    Number(aSeg.acousticF0 || aSeg.pitchHz || 0) > 0 ||
+    Number(aSeg.acousticConfidence || 0) >= 0.3 ||
+    aSeg.audioGender === 'male' ||
+    aSeg.audioGender === 'female' ||
+    aSeg.acousticGender === 'male' ||
+    aSeg.acousticGender === 'female'
+  );
+  return hasSpokenText || hasVoiceActivity;
+}
+
+function findLoudBgmSpeechMatch(vSeg, audioSegments, usedAudioIndices) {
+  const vStart = typeof vSeg.startSec === 'number' ? vSeg.startSec : 0;
+  const vEnd = typeof vSeg.endSec === 'number' ? Math.max(vStart + 0.1, vSeg.endSec) : vStart + 1.0;
+
+  let bestUnused = null;
+  let bestUsedOverlap = null;
+
+  for (let aIdx = 0; aIdx < audioSegments.length; aIdx++) {
+    const aSeg = audioSegments[aIdx];
+    if (!isEligibleActiveSpeechAudio(aSeg)) continue;
+    const overlap = Math.min(vEnd, aSeg.endSec) - Math.max(vStart, aSeg.startSec);
+    const edgeGap = Math.max(0, Math.max(vStart - aSeg.endSec, aSeg.startSec - vEnd));
+    const isUsed = usedAudioIndices.has(aIdx);
+
+    if (!isUsed) {
+      if (overlap >= LOUD_BGM_MIN_OVERLAP_SEC || edgeGap <= LOUD_BGM_MAX_EDGE_GAP_SEC) {
+        if (
+          !bestUnused ||
+          overlap > bestUnused.overlap + 0.01 ||
+          (Math.abs(overlap - bestUnused.overlap) <= 0.01 && edgeGap < bestUnused.edgeGap)
+        ) {
+          bestUnused = { aIdx, aSeg, overlap, edgeGap, reused: false };
+        }
+      }
+    } else if (overlap >= LOUD_BGM_MIN_OVERLAP_SEC) {
+      if (!bestUsedOverlap || overlap > bestUsedOverlap.overlap) {
+        bestUsedOverlap = { aIdx, aSeg, overlap, edgeGap: 0, reused: true };
+      }
+    }
+  }
+
+  return bestUnused || bestUsedOverlap;
+}
+
+function buildLoudBgmFusedSegment(vSeg, match) {
+  const { aSeg, reused } = match;
+  const vStart = typeof vSeg.startSec === 'number' ? vSeg.startSec : 0;
+  const vEnd = typeof vSeg.endSec === 'number' ? vSeg.endSec : vStart + (vSeg.duration || 1.0);
+  const audioStart = typeof aSeg.startSec === 'number' ? aSeg.startSec : vStart;
+  const audioEnd = typeof aSeg.endSec === 'number' ? aSeg.endSec : vEnd;
+
+  let sStart;
+  let sEnd;
+  if (reused) {
+    // Bundled ASR interval shared with an adjacent subtitle: anchor strictly to this visual cue
+    sStart = vStart;
+    sEnd = vEnd;
+  } else {
+    if (Math.abs(vStart - audioStart) <= 0.3 || audioStart < vStart - 0.35) {
+      sStart = vStart;
+    } else {
+      sStart = Math.min(audioStart, vEnd - 0.35);
+    }
+    if (Math.abs(vEnd - audioEnd) <= 0.3) {
+      sEnd = Math.max(vEnd, audioEnd);
+    } else if (audioEnd > vEnd + 0.45) {
+      sEnd = Math.max(vEnd, sStart + 0.6);
+    } else {
+      sEnd = Math.max(audioEnd, sStart + 0.35);
+    }
+    if (sEnd <= sStart + 0.35) {
+      sEnd = vEnd > sStart + 0.35 ? vEnd : sStart + 0.6;
+    }
+  }
+
+  const startSec = parseFloat(sStart.toFixed(2));
+  const dur = parseFloat(Math.max(0.4, sEnd - startSec).toFixed(2));
+  const endSec = parseFloat((startSec + dur).toFixed(2));
+  const ocrText = String(vSeg.originalChineseText || '').trim();
+  const audioSpeech = String(aSeg.spokenChineseText || '').trim();
+
+  return {
+    ...(vSeg.sourceCueId ? { sourceCueId: vSeg.sourceCueId } : {}),
+    startSec,
+    endSec,
+    duration: dur,
+    sourceStartSec: startSec,
+    sourceEndSec: endSec,
+    visualStartSec: vStart,
+    visualEndSec: vEnd,
+    speechStartSec: parseFloat(audioStart.toFixed(2)),
+    speechEndSec: parseFloat(audioEnd.toFixed(2)),
+    speechDuration: parseFloat(Math.max(0, audioEnd - audioStart).toFixed(2)),
+    visualHangoverSec: parseFloat(Math.max(0, vEnd - audioEnd).toFixed(2)),
+    originalChineseText: ocrText,
+    spokenAudioText: audioSpeech,
+    ocrSubtitleText: ocrText,
+    position: vSeg.position || 'bottom_subtitle',
+    speakerId: vSeg.userOverridden && vSeg.speakerId ? vSeg.speakerId : (aSeg.speakerId || vSeg.speakerId || 'spk_1'),
+    ...(vSeg.characterId ? { characterId: vSeg.characterId } : {}),
+    ...(vSeg.userOverridden ? { userOverridden: true } : {}),
+    ...(vSeg.manualCharacterOverridden ? { manualCharacterOverridden: true } : {}),
+    ...(vSeg.voiceOverride ? { voiceOverride: vSeg.voiceOverride } : {}),
+    ...(vSeg.voiceAssignmentSource === 'manual' ? { voiceAssignmentSource: 'manual' } : {}),
+    voiceGender: aSeg.audioGender || aSeg.acousticGender || vSeg.voiceGender || 'unknown',
+    genderConfidence: typeof aSeg.acousticConfidence === 'number' ? aSeg.acousticConfidence : null,
+    pitchHz: aSeg.acousticF0 || aSeg.pitchHz || null,
+    acousticF0: aSeg.acousticF0 || aSeg.pitchHz || null,
+    acousticGender: aSeg.acousticGender || aSeg.audioGender || null,
+    acousticConfidence: typeof aSeg.acousticConfidence === 'number' ? aSeg.acousticConfidence : null,
+    evidenceSource: 'audio_and_ocr',
+    evidenceType: 'fused_visual_audio',
+    resolutionSource: 'loud_bgm_ocr_speech_presence',
+    confidence: 0.90,
+    reviewNeeded: false,
+    uncertainTiming: false,
+    verifiedBoundary: true,
+    skipTts: false,
+    subtitleOnly: false,
+    isMuted: false,
+    isSilentScene: false,
+    userTtsOverride: false,
+    conflictDetected: false,
+    conflictDetails: null,
+    disagreementFlag: null,
+  };
+}
+
 /**
  * Stage 5: Reconcile Timeline Evidence
  * Fuses audio speech evidence (primary source) with visual OCR observations (optional source),
- * prioritizes spoken Chinese audio as ground truth to correct OCR mis-scans (homophones,
- * character names, specialized terminology), deduplicates overlapping text across speech events,
- * preserves legitimate silence, and flags uncertain intervals.
+ * enforces a strict Audio-Visual Dual-Evidence Gate (`1 + 1 = OK`, `1 + 0 = NO`, `0 + 1 = NO`)
+ * by default whenever BOTH visual OCR and audio ASR tracks are present (with Loud-BGM speech-presence
+ * corroboration and automatic graceful fallback when either track is empty).
  * 
  * @param {object} params
  * @param {Array} params.visualSegments
  * @param {Array} params.audioSegments
  * @param {Array} [params.rawObservations=[]]
  * @param {number} params.durationSec
+ * @param {boolean} [params.requireDualEvidence=true]
  * @returns {Promise<{ reconciledSegments: Array, reconciliationMeta: object }>}
  */
 async function reconcileTimelineEvidence({
@@ -157,9 +311,34 @@ async function reconcileTimelineEvidence({
   audioSegments = [],
   rawObservations = [],
   durationSec = 0,
+  requireDualEvidence = true,
 }) {
   const merged = [];
   const usedAudioIndices = new Set();
+  const hasVisualTrack = Array.isArray(visualSegments) && visualSegments.length > 0;
+  const hasAudioTrack = Array.isArray(audioSegments) && audioSegments.length > 0;
+  const dualEvidenceGateActive = Boolean(requireDualEvidence && hasVisualTrack && hasAudioTrack);
+  let droppedVisualOnlyCount = 0;
+  let droppedAudioOnlyCount = 0;
+  let loudBgmFallbackCount = 0;
+
+  // Count non-spoken metadata visual items (watermarks, credit screens, decorative stamps)
+  // that consolidateContinuousIntroductionCues filters out when dropNonSpokenMetadata is true.
+  const preFilteredMetadataCount = (Array.isArray(visualSegments) ? visualSegments : []).filter((vSeg) => {
+    if (!vSeg) return false;
+    const cat = classifyTextEvent({
+      text: vSeg.originalChineseText || vSeg.chineseText || vSeg.textZh || '',
+      textCategory: vSeg.textCategory,
+      position: vSeg.position,
+      orientation: vSeg.orientation,
+      textRegion: vSeg.textRegion,
+      deliveryType: vSeg.deliveryType,
+    });
+    return isNonSpokenMetadataCategory(cat);
+  }).length;
+  if (dualEvidenceGateActive) {
+    droppedVisualOnlyCount += preFilteredMetadataCount;
+  }
 
   // Consolidate continuous introduction/title events (vertical fragments, OCR blur variants)
   // while keeping simultaneous dialogue and distinct spoken dialogue lines intact.
@@ -175,7 +354,9 @@ async function reconcileTimelineEvidence({
     usedAudioIndices.add(aIdx);
   }
 
-  // 1. Correlate Visual Segments with Audio Speech Segments
+  const unmatchedVisuals = [];
+
+  // 1A. Correlate Visual Segments with Audio Speech Segments (compound partition + text/fuzzy match)
   for (let vIdx = 0; vIdx < consolidatedVisuals.length; vIdx++) {
     const vSeg = consolidatedVisuals[vIdx];
 
@@ -272,6 +453,9 @@ async function reconcileTimelineEvidence({
     });
 
     if (isNonSpokenMetadataCategory(vCategory)) {
+      if (dualEvidenceGateActive) {
+        droppedVisualOnlyCount += 1;
+      }
       continue;
     }
 
@@ -353,6 +537,12 @@ async function reconcileTimelineEvidence({
           isSilentScene: false,
           userTtsOverride: false,
         });
+        continue;
+      }
+
+      if (dualEvidenceGateActive) {
+        // 1 + 0 = NO: Unmatched title card / silent credit / intro without narration audio is dropped
+        droppedVisualOnlyCount += 1;
         continue;
       }
 
@@ -506,45 +696,67 @@ async function reconcileTimelineEvidence({
         disagreementFlag: resolution.isConflict ? 'OCR_ASR_DIVERGENCE' : null,
       });
     } else {
-      // Visual-only evidence (burned-in subtitle without speech, on-screen title card, or sign)
-      // Only genuine title_cards are muted from TTS; dialogue subtitles are voiced
-      const isTitle = vSeg.position === 'title_card';
-      merged.push({
-        ...(vSeg.sourceCueId ? { sourceCueId: vSeg.sourceCueId } : {}),
-        startSec: vSeg.startSec,
-        endSec: vSeg.endSec,
-        duration: vSeg.duration,
-        sourceStartSec: vSeg.startSec,
-        sourceEndSec: vSeg.endSec,
-        speechStartSec: null,
-        speechEndSec: null,
-        speechDuration: 0,
-        visualHangoverSec: 0,
-        originalChineseText: vSeg.originalChineseText,
-        spokenAudioText: '',
-        ocrSubtitleText: vSeg.originalChineseText,
-        position: vSeg.position || 'bottom_subtitle',
-        speakerId: vSeg.speakerId || 'spk_narrator',
-        ...(vSeg.characterId ? { characterId: vSeg.characterId } : {}),
-        ...(vSeg.userOverridden ? { userOverridden: true } : {}),
-        ...(vSeg.manualCharacterOverridden ? { manualCharacterOverridden: true } : {}),
-        ...(vSeg.voiceOverride ? { voiceOverride: vSeg.voiceOverride } : {}),
-        ...(vSeg.voiceAssignmentSource === 'manual' ? { voiceAssignmentSource: 'manual' } : {}),
-        voiceGender: vSeg.voiceGender || 'unknown',
-        genderConfidence: null,
-        evidenceSource: 'visual_ocr',
-        evidenceType: 'visual_only',
-        confidence: 0.75,
-        reviewNeeded: isTitle,
-        uncertainTiming: !vSeg.verifiedDisappearance,
-        verifiedBoundary: Boolean(vSeg.verifiedDisappearance),
-        isSilentScene: isTitle,
-        subtitleOnly: isTitle,
-        skipTts: isTitle,
-        isMuted: isTitle,
-        userTtsOverride: false,
-      });
+      unmatchedVisuals.push({ vSeg, vCategory });
     }
+  }
+
+  // 1B. Loud-BGM Speech-Presence Fallback (Still 1 + 1) & 1 + 0 Visual-Only Gate
+  for (const { vSeg, vCategory } of unmatchedVisuals) {
+    if (dualEvidenceGateActive) {
+      if (isCenteredBottomSubtitleCue(vSeg) && !isIntroductionCategory(vCategory)) {
+        const loudBgmMatch = findLoudBgmSpeechMatch(vSeg, audioSegments, usedAudioIndices);
+        if (loudBgmMatch) {
+          if (!loudBgmMatch.reused) {
+            usedAudioIndices.add(loudBgmMatch.aIdx);
+          }
+          merged.push(buildLoudBgmFusedSegment(vSeg, loudBgmMatch));
+          loudBgmFallbackCount += 1;
+          continue;
+        }
+      }
+      // 1 + 0 = NO: Drop unmatched visual_only segments (watermarks, credit screens, silent text)
+      droppedVisualOnlyCount += 1;
+      continue;
+    }
+
+    // Safe Fallback (audioSegments empty or requireDualEvidence=false): preserve visual_only cue
+    // Only genuine title_cards are muted from TTS; dialogue subtitles are voiced
+    const isTitle = vSeg.position === 'title_card';
+    merged.push({
+      ...(vSeg.sourceCueId ? { sourceCueId: vSeg.sourceCueId } : {}),
+      startSec: vSeg.startSec,
+      endSec: vSeg.endSec,
+      duration: vSeg.duration,
+      sourceStartSec: vSeg.startSec,
+      sourceEndSec: vSeg.endSec,
+      speechStartSec: null,
+      speechEndSec: null,
+      speechDuration: 0,
+      visualHangoverSec: 0,
+      originalChineseText: vSeg.originalChineseText,
+      spokenAudioText: '',
+      ocrSubtitleText: vSeg.originalChineseText,
+      position: vSeg.position || 'bottom_subtitle',
+      speakerId: vSeg.speakerId || 'spk_narrator',
+      ...(vSeg.characterId ? { characterId: vSeg.characterId } : {}),
+      ...(vSeg.userOverridden ? { userOverridden: true } : {}),
+      ...(vSeg.manualCharacterOverridden ? { manualCharacterOverridden: true } : {}),
+      ...(vSeg.voiceOverride ? { voiceOverride: vSeg.voiceOverride } : {}),
+      ...(vSeg.voiceAssignmentSource === 'manual' ? { voiceAssignmentSource: 'manual' } : {}),
+      voiceGender: vSeg.voiceGender || 'unknown',
+      genderConfidence: null,
+      evidenceSource: 'visual_ocr',
+      evidenceType: 'visual_only',
+      confidence: 0.75,
+      reviewNeeded: isTitle,
+      uncertainTiming: !vSeg.verifiedDisappearance,
+      verifiedBoundary: Boolean(vSeg.verifiedDisappearance),
+      isSilentScene: isTitle,
+      subtitleOnly: isTitle,
+      skipTts: isTitle,
+      isMuted: isTitle,
+      userTtsOverride: false,
+    });
   }
 
   // 2. Add Audio-only Dialogue Segments or Fuse with Existing Overlapping Visual Segments
@@ -617,6 +829,12 @@ async function reconcileTimelineEvidence({
         target.isMuted = false;
         target.isSilentScene = false;
       } else {
+        if (dualEvidenceGateActive) {
+          // 0 + 1 = NO: Drop unmatched audio_only segments (song lyrics, crowd chatter, unsubtitled noise)
+          droppedAudioOnlyCount += 1;
+          continue;
+        }
+
         // Evaluate unmatched audio segment with speech activity classifier:
         // Distinguishes spoken dialogue, singing, BGM, SFX, and silence.
         const classification = classifySpeechActivity({
@@ -903,6 +1121,10 @@ async function reconcileTimelineEvidence({
       fusedSegmentsCount: deduplicated.filter((s) => s.evidenceType === 'fused_visual_audio' || s.evidenceSource === 'audio_and_ocr').length,
       visualOnlyCount: deduplicated.filter((s) => s.evidenceType === 'visual_only' || s.evidenceSource === 'visual_ocr').length,
       audioOnlyCount: deduplicated.filter((s) => s.evidenceType === 'audio_only' || s.evidenceSource === 'audio_asr').length,
+      droppedVisualOnlyCount,
+      droppedAudioOnlyCount,
+      loudBgmFallbackCount,
+      dualEvidenceGateActive,
       legitimateSilencesIdentified: gaps.length,
     },
   };

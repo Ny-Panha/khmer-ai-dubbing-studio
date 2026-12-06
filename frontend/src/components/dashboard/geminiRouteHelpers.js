@@ -265,21 +265,20 @@ export function checkEpisodeHasAutoFitReady(ep) {
   }
   const segments = getStoredEpisodeSegments(ep);
   if (!segments || segments.length === 0) return false;
-  const isV2Fit = ep.autoFitVersion === 'v2_2x' || ep.scriptData?.autoFitVersion === 'v2_2x';
-  // If episode was fitted under the old 1.20x cap and still has unfitted overlaps/trims below 2.0x,
-  // mark it as needing v2_2x Auto-Fit on /batch so Run 1-by-1 picks it up automatically.
-  if (!isV2Fit) {
+  const isV3Fit = ep.autoFitVersion === 'v3_natural_ripple' || ep.scriptData?.autoFitVersion === 'v3_natural_ripple';
+  // If episode was not yet fitted with the 2-Stage 1.50x + Smart Ripple VOICE 1 engine,
+  // check for any trimmed clips, overruns, VOICE 2 staggers, or overlaps so Run 1-by-1 picks it up automatically.
+  if (!isV3Fit) {
     const spoken = segments.filter((s) => s && !s.muted && !s.isMuted && Boolean(s.audioUrl || s.audioFile || s.audioPath));
     for (let i = 0; i < spoken.length; i++) {
       const s = spoken[i];
-      const spd = Number(s.appliedSpeed || s.speed || 1.0);
-      if (s.audioTrimmed || s.userTrimmed || s.lipSyncStatus === 'LIP_SYNC_OVERFLOW') return false;
-      if (s.audioOverrun && spd < 1.98) return false;
+      if (s.audioTrimmed || s.userTrimmed || s.lipSyncStatus === 'LIP_SYNC_OVERFLOW' || s.audioOverrun) return false;
+      if (typeof s.trackRow === 'number' && s.trackRow > 0) return false;
       if (i + 1 < spoken.length) {
         const curStart = Number.isFinite(Number(s.audioStartSec)) ? Number(s.audioStartSec) : Number(s.startSec || 0);
         const curDur = Number(s.finalAudioDuration ?? s.audioDurationSec ?? s.audioDuration ?? 0);
         const nextStart = Number.isFinite(Number(spoken[i + 1].audioStartSec)) ? Number(spoken[i + 1].audioStartSec) : Number(spoken[i + 1].startSec || 0);
-        if (nextStart > curStart + 0.15 && curDur > 0 && (curStart + curDur) > (nextStart - 0.04) && spd < 1.98) {
+        if (curDur > 0 && (curStart + curDur) > (nextStart - 0.035)) {
           return false;
         }
       }

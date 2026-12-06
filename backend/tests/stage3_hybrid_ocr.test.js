@@ -134,10 +134,10 @@ test('6. Camera movement with unchanged subtitle: subDiff vs diff', () => {
 });
 
 test('7. Background text vs subtitle ROI isolation', () => {
-  // RapidOCR worker crops to yMin: 0.72, yMax: 0.98, xMin: 0.10, xMax: 0.90
-  // Background text in top-left (y: 0.05..0.20) or right watermark (x: 0.92..1.0) is clipped
+  // RapidOCR worker crops to tightened default safe zone yMin: 0.80, yMax: 0.97, xMin: 0.12, xMax: 0.88
+  // Background text in top-left (y: 0.05..0.20) or side watermark (x: 0.90..1.0) is clipped
   const topLogo = { yMin: 0.05, yMax: 0.15, xMin: 0.05, xMax: 0.20 };
-  const roiYMin = 0.72;
+  const roiYMin = 0.80;
   assert.ok(topLogo.yMax < roiYMin, 'Top logo must be completely outside subtitle ROI');
 });
 

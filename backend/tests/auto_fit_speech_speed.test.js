@@ -1,12 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const http = require('http');
 const express = require('express');
 
 const audioRoutes = require('../routes/audioRoutes');
+const { readEpisodeMetadataAsync } = require('../services/episodeService');
 const { getMediaDuration } = require('../services/ffmpegService');
 const { uploadsDir } = require('../utils/pathUtils');
 
@@ -26,7 +26,7 @@ function createTestApp() {
   });
 }
 
-test('POST /api/audio/autofit-speed speeds up overflowing speech up to 1.50x to fit subtitle slot without cutting words', async (t) => {
+test('POST /api/audio/autofit-speed speeds up overflowing speech up to 1.50x (metadata-only) to fit cleanly before next clip on VOICE 1 without cutting words', async (t) => {
   const { server, baseUrl } = await createTestApp();
   const seriesId = `series_test_autofit_${Date.now()}`;
   const seriesDir = path.join(uploadsDir, 'projects', seriesId);
@@ -37,10 +37,10 @@ test('POST /api/audio/autofit-speed speeds up overflowing speech up to 1.50x to 
     server.close();
     try {
       fs.rmSync(seriesDir, { recursive: true, force: true });
-    } catch (_) {}
+    } catch (_err) { /* cleanup */ }
   });
 
-  // 1. Generate an actual speech audio file for testing (realistic dialogue ~2.5s)
+  // 1. Generate real Khmer TTS speech (~2.1s) for seg #1
   const text = 'កុំថាឡើយការកសាងគ្រឹះរយថ្ងៃ។';
   const genRes = await fetch(`${baseUrl}/generate-audio`, {
     method: 'POST',
@@ -60,15 +60,16 @@ test('POST /api/audio/autofit-speed speeds up overflowing speech up to 1.50x to 
   assert.equal(genData.success, true);
   const segAudioPath = genData.segment.audioPath;
   const initialDur = await getMediaDuration(segAudioPath);
+  const bytesBefore = fs.readFileSync(segAudioPath);
   assert.ok(initialDur > 1.8, `Expected speech duration > 1.8s to create an overflow, got: ${initialDur}`);
 
-  // Create a series.json where this segment is placed in a tight slot of 1.8s (overflow ~0.6s)
+  // Seg #1 sits in [10.0, 11.8] right before Seg #2 at 11.8 (availableSlot = 1.76s -> needs ~1.19x <= 1.50x)
   const slotDur = 1.8;
   const initialSegments = [
     {
       id: 1,
       startSec: 10.0,
-      endSec: 10.0 + slotDur, // Slot duration: 1.8s
+      endSec: 10.0 + slotDur,
       audioStartSec: 10.0,
       audioEndSec: 10.0 + initialDur,
       audioDurationSec: initialDur,
@@ -77,8 +78,22 @@ test('POST /api/audio/autofit-speed speeds up overflowing speech up to 1.50x to 
       audioFile: path.basename(segAudioPath),
       audioPath: segAudioPath,
       audioUrl: genData.segment.audioUrl,
-      audioTrimmed: true, // Marked trimmed/red
+      audioTrimmed: true,
+      trackRow: 0,
       khmer: text,
+    },
+    {
+      id: 2,
+      startSec: 10.0 + slotDur,
+      endSec: 10.0 + slotDur + 1.5,
+      audioStartSec: 10.0 + slotDur,
+      audioEndSec: 10.0 + slotDur + 1.2,
+      audioDurationSec: 1.2,
+      audioFile: path.basename(segAudioPath),
+      audioPath: segAudioPath,
+      audioUrl: genData.segment.audioUrl,
+      trackRow: 1, // Previously pushed onto VOICE 2 due to Seg #1 overlap
+      khmer: 'បាទ យល់ហើយ។',
     },
   ];
 
@@ -112,23 +127,30 @@ test('POST /api/audio/autofit-speed speeds up overflowing speech up to 1.50x to 
   const fitData = await fitRes.json();
   assert.equal(fitData.success, true);
   assert.equal(fitData.fittedCount, 1);
+  assert.equal(fitData.remainingOverlapsCount, 0);
 
-  const fittedSeg = fitData.segments[0];
-  assert.equal(fittedSeg.audioTrimmed, false, 'audioTrimmed must be reset to false');
-  assert.equal(fittedSeg.userTrimmed, false, 'userTrimmed must be reset to false');
-  assert.ok(fittedSeg.appliedSpeed >= 1.15, `Expected appliedSpeed >= 1.15, got: ${fittedSeg.appliedSpeed}`);
+  const [fittedSeg1, fittedSeg2] = fitData.segments;
+  assert.equal(fittedSeg1.audioTrimmed, false, 'audioTrimmed must be reset to false');
+  assert.equal(fittedSeg1.userTrimmed, false, 'userTrimmed must be reset to false');
+  assert.equal(fittedSeg1.trackRow, 0, 'Seg #1 must stay on VOICE 1');
+  assert.equal(fittedSeg2.trackRow, 0, 'Seg #2 must move back onto VOICE 1');
+  assert.ok(fittedSeg1.speed >= 1.15 && fittedSeg1.speed <= 1.50, `Expected natural speed in [1.15, 1.50], got: ${fittedSeg1.speed}`);
+  assert.equal(fittedSeg1.appliedSpeed, fittedSeg1.speed);
+  assert.equal(fittedSeg1.audioFileSpeed, 1.0);
+  assert.ok(fittedSeg1.finalAudioDuration <= slotDur - 0.035, `Expected finalAudioDuration <= ${slotDur - 0.035}s, got ${fittedSeg1.finalAudioDuration}`);
+  assert.ok(fittedSeg2.audioStartSec - fittedSeg1.audioEndSec >= 0.039, 'Must preserve >= 40ms breathing gap');
 
-  // 3. Verify actual audio file on disk was sped up with atempo
-  const newDur = await getMediaDuration(segAudioPath);
-  assert.ok(newDur < initialDur, `Expected new duration (${newDur}) < initial duration (${initialDur})`);
-  assert.ok(newDur <= slotDur + 0.05, `Expected new duration to fit ~${slotDur}s slot, got: ${newDur}`);
-  assert.equal(fittedSeg.audioDurationSec, newDur);
-  assert.equal(fittedSeg.finalAudioDuration, newDur);
-  assert.equal(fittedSeg.originalAudioDuration, newDur);
+  // 3. Verify metadata-only non-destructive behavior: untouched 1.0x MP3 on disk
+  assert.deepEqual(fs.readFileSync(segAudioPath), bytesBefore, '1.0x source MP3 must remain untouched on disk');
+  assert.ok(Math.abs(fittedSeg1.baseAudioDurationSec - initialDur) < 0.02);
 
-  // 4. Verify series.json on disk was updated
-  const updatedSeries = JSON.parse(fs.readFileSync(path.join(seriesDir, 'series.json'), 'utf8'));
-  const savedSeg = updatedSeries.episodes[0].scriptData.segments[0];
+  // 4. Verify persisted episode sidecar storage matches
+  const savedEp = await readEpisodeMetadataAsync(seriesId, 'ep_1');
+  assert.ok(savedEp, 'Persisted episode must exist');
+  assert.equal(savedEp.autoFitVersion, 'v3_natural_ripple');
+  const savedSeg = savedEp.scriptData.segments[0];
   assert.equal(savedSeg.audioTrimmed, false);
-  assert.equal(savedSeg.audioDurationSec, newDur);
+  assert.equal(savedSeg.speed, fittedSeg1.speed);
+  assert.equal(savedSeg.finalAudioDuration, fittedSeg1.finalAudioDuration);
+  assert.equal(savedEp.scriptData.segments[1].trackRow, 0);
 });

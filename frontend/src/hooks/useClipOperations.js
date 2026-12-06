@@ -44,41 +44,32 @@ function formatClipNumberSummary(clipNumbers = [], maxShown = 8) {
 }
 
 /**
- * Build a visible, informative Auto-Align summary toast reporting:
- * - how many clips were aligned,
- * - how many userShifted clips were left untouched (and their clip numbers),
- * - any overrun clips whose audio exceeds their slot.
+ * Build a clean, non-destructive Auto-Align summary toast reporting how many
+ * clips were aligned onto VOICE 1 without trimming or cutting audio.
  */
 function buildAutoAlignToastMessage(report = {}, segmentsChanged = false) {
+  const totalCount = Number(report?.totalCount || 0);
   const alignedCount = Number(report?.alignedCount || 0);
-  const untouchedNumbers = Array.isArray(report?.untouchedClipNumbers) ? report.untouchedClipNumbers : [];
-  const untouchedCount = Number(report?.untouchedCount ?? untouchedNumbers.length);
-  const overrunClips = Array.isArray(report?.overrunClips) ? report.overrunClips : [];
-  const overrunNumbers = overrunClips.map((c) => c?.clipNumber ?? c).filter((n) => n !== null && n !== undefined);
+  const packedFromOtherLanesCount = Number(report?.packedFromOtherLanesCount || 0);
+  const packedNumbers = Array.isArray(report?.packedFromOtherLanes) ? report.packedFromOtherLanes : [];
 
   const parts = [];
   if (alignedCount > 0) {
-    parts.push(`Aligned ${alignedCount} clip${alignedCount === 1 ? '' : 's'}`);
+    parts.push(`Aligned ${alignedCount} clip${alignedCount === 1 ? '' : 's'} onto VOICE 1`);
   } else if (segmentsChanged) {
-    parts.push('Aligned timeline');
-  } else if (overrunNumbers.length > 0) {
-    parts.push('No automatic clips moved');
+    parts.push('Aligned timeline onto VOICE 1');
+  } else if (totalCount > 0) {
+    parts.push(`All ${totalCount} clip${totalCount === 1 ? '' : 's'} already aligned on VOICE 1`);
   } else {
-    parts.push('No automatic clips needed moving');
+    parts.push('All clips already aligned on VOICE 1');
   }
 
-  if (untouchedCount > 0) {
-    const untouchedList = formatClipNumberSummary(untouchedNumbers);
-    parts.push(`${untouchedCount} manual untouched (${untouchedList})`);
+  if (packedFromOtherLanesCount > 0) {
+    const laneList = formatClipNumberSummary(packedNumbers);
+    parts.push(`${packedFromOtherLanesCount} packed from VOICE 2+ (${laneList})`);
   }
 
-  if (overrunNumbers.length > 0) {
-    const overrunList = formatClipNumberSummary(overrunNumbers);
-    parts.push(`Overrun flagged: ${overrunList} (use Auto-Fit Speed or extend the slot)`);
-  }
-
-  const prefix = overrunNumbers.length > 0 ? '⚠️' : '✅';
-  return `${prefix} Auto-Align: ${parts.join(' • ')}`;
+  return `✅ Auto-Align: ${parts.join(' • ')}`;
 }
 
 /**
@@ -546,9 +537,11 @@ export function useClipOperations({
       seg?.trackId ?? null,
       seg?.subTrackRow ?? null,
       seg?.subTrackId ?? null,
+      seg?.audioOffset ?? 0,
       Boolean(seg?.audioTrimmed || seg?.userTrimmed),
       Boolean(seg?.audioOverrun),
       seg?.overrunRatio ?? null,
+      seg?.speed ?? null,
       seg?.playbackRate ?? null,
       Boolean(seg?.needsTimeStretch),
       Boolean(seg?.userShifted),
@@ -557,7 +550,7 @@ export function useClipOperations({
     const segmentsChanged = JSON.stringify(segmentTimelineSignature(currentSegments)) !== JSON.stringify(segmentTimelineSignature(alignedSegments));
     const report = opResult.report || {};
     const summaryMsg = buildAutoAlignToastMessage(report, segmentsChanged);
-    const toastDuration = (report?.overrunClips?.length > 0 || report?.untouchedCount > 0) ? 5500 : 3500;
+    const toastDuration = report?.packedFromOtherLanesCount > 0 ? 4500 : 3200;
 
     // Auto-Align can normalize optional metadata even when the timeline already
     // matches. Avoid autosaving that normalization, but ALWAYS show a visible summary toast.

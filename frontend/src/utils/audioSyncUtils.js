@@ -6,6 +6,32 @@ import { isSegmentMuted, isSegmentSkipTts, getSegmentKhmerText } from './canonic
 export const ACOUSTIC_SAFETY_CUSHION_SEC = 0.045; // 45ms acoustic safety cushion (within 35ms–50ms)
 export const MIN_ACOUSTIC_SAFETY_CUSHION_SEC = 0.035; // 35ms hard floor protecting Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
 
+export const CLIP_SPEED_MIN = 0.5;
+export const CLIP_SPEED_MAX = 2.0;
+export const CLIP_SPEED_STEP = 0.05;
+export const CLIP_SPEED_PRESETS = [
+  { label: '0.75x', val: 0.75 },
+  { label: '1.0x', val: 1.0 },
+  { label: '1.25x', val: 1.25 },
+  { label: '1.30x', val: 1.3 },
+  { label: '1.35x', val: 1.35 },
+  { label: '1.40x', val: 1.4 },
+  { label: '1.45x', val: 1.45 },
+  { label: '1.50x', val: 1.5 },
+  { label: '1.60x', val: 1.6 },
+  { label: '1.70x', val: 1.7 },
+  { label: '1.80x', val: 1.8 },
+];
+
+export function stepClipSpeed(currentSpeed, delta = CLIP_SPEED_STEP) {
+  const base = Number(currentSpeed);
+  const safeBase = Number.isFinite(base) && base > 0 ? base : 1.0;
+  const stepDelta = Number(delta);
+  const safeDelta = Number.isFinite(stepDelta) ? stepDelta : 0;
+  const stepped = Math.round((safeBase + safeDelta) * 100) / 100;
+  return Number(Math.min(CLIP_SPEED_MAX, Math.max(CLIP_SPEED_MIN, stepped)).toFixed(2));
+}
+
 export function normalizeKhmerVolume(value, fallback = 1) {
   if (value === null || value === undefined || value === '') return fallback;
   const volume = Number(value);

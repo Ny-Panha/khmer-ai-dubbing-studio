@@ -1583,7 +1583,8 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
             if (Number.isFinite(probed) && probed > 0.05) {
               const rawOffset = typeof item.audioOffset === "number" && !isNaN(item.audioOffset) ? item.audioOffset : 0;
               const effectiveOffset = rawOffset >= probed ? 0 : Math.max(0, rawOffset);
-              item.durSec = roundSec3(Math.max(0.05, probed - effectiveOffset));
+              const relSpeed = resolveSegmentRelativeAtempoFactor(item);
+              item.durSec = roundSec3(Math.max(0.05, (probed - effectiveOffset) / relSpeed));
             }
           } catch (_) {}
         }));

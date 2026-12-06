@@ -370,6 +370,8 @@ async function runChunkedDubbingPipeline({
           generationMode: isOcrOnly ? 'ocr_only' : effectiveChunkMode,
           ocrMode: resolvedOcrMode,
           ocrOnly: isOcrOnly,
+          seriesId: effectiveSeriesId,
+          episodeId: effectiveEpisodeId,
           onProgress: (p) => {
             const batchPercent = p.totalBatches > 0
               ? Math.round(chunkPercent + (p.completedBatches / p.totalBatches) * ((1 / chunks.length) * 15))

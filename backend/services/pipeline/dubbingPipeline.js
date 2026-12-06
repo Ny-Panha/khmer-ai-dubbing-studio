@@ -207,6 +207,8 @@ async function runDubbingPipeline({
     generationMode: isOcrOnly ? 'ocr_only' : effectivePipelineMode,
     ocrMode: resolvedOcrMode,
     ocrOnly: isOcrOnly,
+    seriesId: ingestResult.seriesId,
+    episodeId: ingestResult.episodeId,
   });
 
   checkAbort();

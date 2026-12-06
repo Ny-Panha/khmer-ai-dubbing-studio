@@ -6,12 +6,16 @@
 import { parseResponseJson } from './client.js';
 
 const interactiveTtsInFlight = new Map();
+const INTERACTIVE_TTS_SAFETY_TIMEOUT_MS = 45000;
 
 // Single-flight for an identical request. One deadline includes response-body
 // parsing; never retry a POST automatically after an ambiguous timeout.
-function requestInteractiveTts(payload, signal) {
+function requestInteractiveTts(payload, signal, timeoutMs = INTERACTIVE_TTS_SAFETY_TIMEOUT_MS) {
   const cancelledError = () => Object.assign(new Error('TTS request superseded'), { code: 'TTS_CANCELLED' });
   if (signal?.aborted) return Promise.reject(cancelledError());
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : INTERACTIVE_TTS_SAFETY_TIMEOUT_MS;
 
   let entry = interactiveTtsInFlight.get(payload);
   if (entry?.controller.signal.aborted) {
@@ -25,7 +29,7 @@ function requestInteractiveTts(payload, signal) {
       const timeout = setTimeout(() => {
         timedOut = true;
         controller.abort();
-      }, 30000);
+      }, effectiveTimeoutMs);
       try {
         const res = await fetch('/api/generate-audio', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, signal: controller.signal,
@@ -34,7 +38,11 @@ function requestInteractiveTts(payload, signal) {
         return data.segment;
       } catch (err) {
         if (timedOut) {
-          throw Object.assign(new Error('សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកម្ដងទៀត (30s)'), { code: 'TTS_TIMEOUT' });
+          const timeoutSec = Math.round(effectiveTimeoutMs / 1000);
+          throw Object.assign(
+            new Error(`សេវាបង្កើតសំឡេងឆ្លើយតបយឺត — សូមសាកម្ដងទៀត (${timeoutSec}s)`),
+            { code: 'TTS_TIMEOUT' }
+          );
         }
         if (controller.signal.aborted || err.name === 'AbortError') throw cancelledError();
         throw err;
@@ -189,7 +197,9 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
   const forceRegen = isObj && options.forceRegen !== undefined ? Boolean(options.forceRegen) : false;
   const preserveTrim = isObj && options.preserveTrim !== undefined ? Boolean(options.preserveTrim) : undefined;
   const interactive = isObj && options.interactive === true;
-  const timeoutMs = isObj && typeof options.timeoutMs === 'number' ? options.timeoutMs : 30000;
+  const timeoutMs = isObj && typeof options.timeoutMs === 'number'
+    ? options.timeoutMs
+    : INTERACTIVE_TTS_SAFETY_TIMEOUT_MS;
   const maxAttempts = isObj && typeof options.maxAttempts === 'number' ? options.maxAttempts : 2;
   const signal = isObj ? options.signal : undefined;
   const voiceSwitch = isObj && options.voiceSwitch === true;
@@ -237,7 +247,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     forceRegen,
   });
 
-  if (interactive) return requestInteractiveTts(payload, signal);
+  if (interactive) return requestInteractiveTts(payload, signal, timeoutMs);
 
   // Safe retry for transient 502 / ECONNRESET during server reload with configurable timeout
   let res = null;
@@ -355,9 +365,9 @@ export async function killSeparationApi({ videoPath = '', jobId = '', seriesId =
 }
 
 /**
- * Auto-Fit Speech Speed (up to 2.0x max) for overflowing/trimmed clips
+ * Auto-Fit Speech Speed (2-Stage: up to 1.50x natural speed + Smart Ripple on VOICE 1)
  */
-export async function autoFitSpeechSpeedApi({ seriesId, episodeId, maxSpeed = 2.0, targetSegmentIds = null, segments = null } = {}) {
+export async function autoFitSpeechSpeedApi({ seriesId, episodeId, maxSpeed = 1.5, targetSegmentIds = null, segments = null } = {}) {
   const res = await fetch('/api/audio/autofit-speed', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

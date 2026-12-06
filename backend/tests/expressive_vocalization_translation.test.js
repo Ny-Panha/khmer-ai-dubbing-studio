@@ -141,6 +141,7 @@ test('Stage 4 ASR filter and Stage 5 reconciliation preserve short vocalizations
     ],
     durationSec: 7.0,
     mode: 'dialogue',
+    requireDualEvidence: false,
   });
 
   const texts = reconciledSegments.map((s) => s.originalChineseText);

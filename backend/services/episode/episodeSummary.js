@@ -13,17 +13,17 @@ function getSegmentStartTime(seg) {
     : Number(seg.startSec || 0);
 }
 
-function hasAudioOverlapWithNext(spoken, index, spd) {
+function hasAudioOverlapWithNext(spoken, index) {
   if (index + 1 >= spoken.length) return false;
   const current = spoken[index];
   const curStart = getSegmentStartTime(current);
   const curDur = Number(current.finalAudioDuration ?? current.audioDurationSec ?? current.audioDuration ?? 0);
   const nextStart = getSegmentStartTime(spoken[index + 1]);
-  return nextStart > curStart + 0.15 && curDur > 0 && curStart + curDur > nextStart - 0.04 && spd < 1.98;
+  return curDur > 0 && curStart + curDur > nextStart - 0.035;
 }
 
 function isAutoFitV2Ready(ep, segments) {
-  if (ep.autoFitVersion === 'v2_2x' || ep.scriptData?.autoFitVersion === 'v2_2x') {
+  if (ep.autoFitVersion === 'v3_natural_ripple' || ep.scriptData?.autoFitVersion === 'v3_natural_ripple') {
     return true;
   }
   const spoken = segments.filter(
@@ -31,10 +31,10 @@ function isAutoFitV2Ready(ep, segments) {
   );
   for (let i = 0; i < spoken.length; i++) {
     const seg = spoken[i];
-    const spd = Number(seg.appliedSpeed || seg.speed || 1.0);
     if (seg.audioTrimmed || seg.userTrimmed || seg.lipSyncStatus === 'LIP_SYNC_OVERFLOW') return false;
-    if (seg.audioOverrun && spd < 1.98) return false;
-    if (hasAudioOverlapWithNext(spoken, i, spd)) return false;
+    if (seg.audioOverrun) return false;
+    if (typeof seg.trackRow === 'number' && seg.trackRow > 0) return false;
+    if (hasAudioOverlapWithNext(spoken, i)) return false;
   }
   return true;
 }

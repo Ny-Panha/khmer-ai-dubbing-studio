@@ -16,9 +16,11 @@ const {
 
 const AUTOFIT_PERSIST_FIELDS = [
   "audioStartSec", "audioEndSec", "audioDurationSec", "audioDuration",
+  "baseAudioDurationSec", "rawAudioDurationSec", "naturalAudioDuration",
+  "audioFileSpeed", "audioFileDurationSec",
   "finalAudioDuration", "rawAudioDur", "originalAudioDuration", "audioUrl",
-  "audioTrimmed", "userTrimmed", "audioOverrun", "trackRow",
-  "speed", "appliedSpeed", "userCustomSpeed", "audioOutdated", "ttsStatus",
+  "audioTrimmed", "userTrimmed", "audioOverrun", "trackRow", "trackId", "userShifted",
+  "speed", "appliedSpeed", "userCustomSpeed", "speedPending", "audioOutdated", "ttsStatus",
 ];
 
 function clearWaveformFields(seg) {
@@ -49,7 +51,10 @@ function mergeFittedSegmentIntoStored(segment, fitted) {
     if ((field === "audioUrl" || field === "audioPath") && !fitted[field] && next[field]) continue;
     next[field] = fitted[field];
   }
-  if (!fitted.audioOverrun) delete next.overrunRatio;
+  if (!fitted.audioOverrun) {
+    delete next.overrunRatio;
+    delete next.overflowSec;
+  }
   if (fitted._wasAutoFitted) clearWaveformFields(next);
   return next;
 }
@@ -76,9 +81,9 @@ async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments
       return clean;
     });
     latestEp.autoFitted = true;
-    latestEp.autoFitVersion = "v2_2x";
+    latestEp.autoFitVersion = "v3_natural_ripple";
     latestEp.scriptData.autoFitted = true;
-    latestEp.scriptData.autoFitVersion = "v2_2x";
+    latestEp.scriptData.autoFitVersion = "v3_natural_ripple";
     latestEp.scriptData.updatedAt = Math.max(Date.now(), Number(latestEp.scriptData.updatedAt || 0) + 1);
     if (changed) invalidateEpisodeRenderCache(latestEp);
     return true;
@@ -138,6 +143,8 @@ async function resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments
       if (!latestEp) return false;
       latestEp.fullAudioPath = fullAudioPath;
       latestEp.fullAudioUrl = relAudioUrl;
+      latestEp.audioGenerated = true;
+      latestEp.hasAudio = true;
       if (masterSig) latestEp.masterAudioSignature = masterSig;
       latestEp.audioOutdated = false;
       latestEp.isAudioOutdated = false;

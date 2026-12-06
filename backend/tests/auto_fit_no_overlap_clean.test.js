@@ -224,7 +224,7 @@ test('4. autoStretchTtsAudio with compactInternalSilence shrinks mid-sentence de
   }
 });
 
-test('5. E2E POST /api/audio/autofit-speed fits overflowing #35 cleanly before #36 on VOICE 1 with ?t= cache-busting', async (t) => {
+test('5. E2E POST /api/audio/autofit-speed fits overflowing #35 cleanly before #36 on VOICE 1 (v3 metadata-only + ripple)', async (t) => {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
   app.use('/api', audioRoutes);
@@ -240,20 +240,21 @@ test('5. E2E POST /api/audio/autofit-speed fits overflowing #35 cleanly before #
 
   t.after(() => {
     server.close();
-    try { fs.rmSync(seriesDir, { recursive: true, force: true }); } catch (_) {}
+    try { fs.rmSync(seriesDir, { recursive: true, force: true }); } catch (_err) { /* cleanup */ }
   });
 
   const p34 = path.join(epAudioDir, 'seg_34.mp3');
   const p35 = path.join(epAudioDir, 'seg_35.mp3');
   const p36 = path.join(epAudioDir, 'seg_36.mp3');
   createMp3WithMidSilence(p34, { part1Sec: 0.7, midSilenceSec: 0.05, part2Sec: 0.7 });
-  // #35 has a 0.65s mid pause + speech (~2.85s total) in a 2.0s slot (51.0..53.0), colliding into #36 at 53.0!
+  // #35 has ~2.85s speech in a 2.0s slot (51.0..53.0), colliding into #36 at 53.0!
   createMp3WithMidSilence(p35, { part1Sec: 1.1, midSilenceSec: 0.65, part2Sec: 1.1 });
   createMp3WithMidSilence(p36, { part1Sec: 0.6, midSilenceSec: 0.05, part2Sec: 0.6 });
 
   const d34 = probeAudio(p34).duration;
   const d35 = probeAudio(p35).duration;
   const d36 = probeAudio(p36).duration;
+  const bytes35Before = fs.readFileSync(p35);
 
   const seriesMeta = {
     id: seriesId,
@@ -324,24 +325,27 @@ test('5. E2E POST /api/audio/autofit-speed fits overflowing #35 cleanly before #
 
   const s35 = data.segments[1];
   const s36 = data.segments[2];
-  assert.ok(s35.audioEndSec <= s36.audioStartSec - 0.04, `#35 (${s35.audioEndSec}) must finish cleanly before #36 (${s36.audioStartSec})`);
+  assert.ok(s35.audioEndSec <= s36.audioStartSec - 0.039, `#35 (${s35.audioEndSec}) must finish cleanly >=40ms before #36 (${s36.audioStartSec})`);
   assert.equal(s35.trackRow, 0);
   assert.equal(s36.trackRow, 0, '#36 must snap back to VOICE 1');
   assert.equal(s35.audioTrimmed, false);
   assert.equal(s35.audioOverrun, false);
-  assert.ok(!s35.audioUrl.endsWith('?t=1000'), `#35 audioUrl must get fresh cache-busting ?t=, got ${s35.audioUrl}`);
-  assert.ok(s35.appliedSpeed <= 1.20, `Speed must stay <= 1.20x, got ${s35.appliedSpeed}`);
+  assert.equal(s35.speed, 1.2);
+  assert.equal(s35.appliedSpeed, 1.2);
+  assert.equal(s35.audioFileSpeed, 1.0);
+  assert.deepEqual(fs.readFileSync(p35), bytes35Before, 'Metadata-only Auto-Fit must preserve untouched 1.0x source MP3 on disk');
 
-  // Verify persisted episode sidecar storage matches
+  // Verify persisted episode sidecar storage matches v3_natural_ripple canonical fields
   const ep = await readEpisodeMetadataAsync(seriesId, 'ep_1');
   assert.ok(ep, 'Persisted episode must exist in split sidecar storage');
   assert.equal(ep.audioOutdated, false);
+  assert.equal(ep.autoFitVersion, 'v3_natural_ripple');
   assert.equal(ep.fullAudioUrl, data.fullAudioUrl);
-  assert.equal(ep.scriptData.segments[1].audioUrl, s35.audioUrl);
+  assert.equal(ep.scriptData.segments[1].speed, 1.2);
   assert.equal(ep.scriptData.segments[2].trackRow, 0);
 });
 
-test('6. E2E POST /api/audio/autofit-speed raises cap to 2.0x, clears warnings when fitted, and keeps audioOverrun ONLY if still overflowing at 2.0x', async (t) => {
+test('6. E2E POST /api/audio/autofit-speed enforces v3_natural_ripple (max 1.50x + Smart Ripple on VOICE 1, 0 overlaps, 0 overruns)', async (t) => {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
   app.use('/api', audioRoutes);
@@ -350,22 +354,22 @@ test('6. E2E POST /api/audio/autofit-speed raises cap to 2.0x, clears warnings w
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}/api`;
 
-  const seriesId = `series_test_autofit_2x_${Date.now()}`;
+  const seriesId = `series_test_autofit_v3_ripple_${Date.now()}`;
   const seriesDir = path.join(uploadsDir, 'projects', seriesId);
   const epAudioDir = path.join(seriesDir, 'episodes', 'ep_1', 'audio');
   fs.mkdirSync(epAudioDir, { recursive: true });
 
   t.after(() => {
     server.close();
-    try { fs.rmSync(seriesDir, { recursive: true, force: true }); } catch (_) {}
+    try { fs.rmSync(seriesDir, { recursive: true, force: true }); } catch (_err) { /* cleanup */ }
   });
 
   const p32 = path.join(epAudioDir, 'seg_32.mp3');
   const p33 = path.join(epAudioDir, 'seg_33.mp3');
   const p34 = path.join(epAudioDir, 'seg_34.mp3');
-  // #32: ~3.2s speech in a 2.0s slot before #33 (needs ~1.64x -> fits cleanly <= 1.95s)
+  // #32: ~3.2s speech in a 2.0s slot before #33 -> caps at 1.50x (~2.15s) and ripples #33 cleanly
   createMp3WithMidSilence(p32, { part1Sec: 1.55, midSilenceSec: 0.05, part2Sec: 1.60 });
-  // #33: ~4.6s speech in a 1.5s slot before #34 (even at 2.0x -> ~2.3s > 1.45s -> keeps audioOverrun = true)
+  // #33: ~4.6s speech before #34 -> caps at 1.50x (~3.08s) and ripples #34 cleanly onto VOICE 1
   createMp3WithMidSilence(p33, { part1Sec: 2.25, midSilenceSec: 0.05, part2Sec: 2.30 });
   createMp3WithMidSilence(p34, { part1Sec: 0.50, midSilenceSec: 0.05, part2Sec: 0.50 });
 
@@ -375,7 +379,7 @@ test('6. E2E POST /api/audio/autofit-speed raises cap to 2.0x, clears warnings w
 
   const seriesMeta = {
     id: seriesId,
-    title: 'AutoFit 2x Cap E2E',
+    title: 'AutoFit v3 Natural Ripple E2E',
     episodes: [
       {
         id: 'ep_1',
@@ -405,9 +409,9 @@ test('6. E2E POST /api/audio/autofit-speed raises cap to 2.0x, clears warnings w
               audioDurationSec: d33,
               audioPath: p33,
               audioUrl: `/uploads/projects/${seriesId}/episodes/ep_1/audio/seg_33.mp3?t=1000`,
-              khmer: 'ឃ្លាទី ៣៣ វែងខ្លាំងលើស ២ដង',
+              khmer: 'ឃ្លាទី ៣៣ វែងខ្លាំង',
               audioOverrun: true,
-              trackRow: 0,
+              trackRow: 1,
             },
             {
               id: 34,
@@ -419,7 +423,7 @@ test('6. E2E POST /api/audio/autofit-speed raises cap to 2.0x, clears warnings w
               audioPath: p34,
               audioUrl: `/uploads/projects/${seriesId}/episodes/ep_1/audio/seg_34.mp3?t=1000`,
               khmer: 'ឃ្លាទី ៣៤',
-              trackRow: 0,
+              trackRow: 2,
             },
           ],
         },
@@ -431,27 +435,29 @@ test('6. E2E POST /api/audio/autofit-speed raises cap to 2.0x, clears warnings w
   const res = await fetch(`${baseUrl}/audio/autofit-speed`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ seriesId, episodeId: 'ep_1', targetSegmentIds: [32, 33] }),
+    body: JSON.stringify({ seriesId, episodeId: 'ep_1', maxSpeed: 2.0 }),
   });
 
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.equal(data.success, true);
-  assert.equal(data.fittedCount, 2);
+  assert.equal(data.speedAdjustedCount, 2);
+  assert.equal(data.rippledCount, 2);
+  assert.equal(data.remainingOverlapsCount, 0, 'v3_natural_ripple must eliminate all overlaps');
 
-  const s32 = data.segments[0];
-  const s33 = data.segments[1];
-  const s34 = data.segments[2];
+  const [s32, s33, s34] = data.segments;
 
-  // #32 had availableSlot = 1.95s, needed > 1.5x -> fitted <= 1.95s, zero overlap with #33, warning cleared!
-  assert.ok(s32.appliedSpeed >= 1.50 && s32.appliedSpeed <= 2.0, `Expected #32 appliedSpeed in [1.50, 2.0], got ${s32.appliedSpeed}`);
-  assert.ok(s32.audioDurationSec <= 1.96, `Expected #32 effective duration <= 1.96s, got ${s32.audioDurationSec}`);
-  assert.ok(s32.audioEndSec <= s33.audioStartSec - 0.04, `#32 (${s32.audioEndSec}) must not overlap #33 (${s33.audioStartSec})`);
-  assert.equal(s32.audioOverrun, false, '#32 audioOverrun must clear once fitted <= availableSlot');
-  assert.equal(s32.overrunRatio, undefined, '#32 overrunRatio must be deleted');
+  // Natural cap <= 1.50x (never chipmunk 2.0x), end-to-end on VOICE 1 (trackRow = 0) with >= 40ms gap
+  assert.equal(s32.speed, 1.5);
+  assert.equal(s33.speed, 1.5);
+  assert.equal(s34.speed, 1.0);
+  assert.ok(s33.audioStartSec >= s32.audioEndSec + 0.039, `#32 (${s32.audioEndSec}) must finish >=40ms before #33 (${s33.audioStartSec})`);
+  assert.ok(s34.audioStartSec >= s33.audioEndSec + 0.039, `#33 (${s33.audioEndSec}) must finish >=40ms before #34 (${s34.audioStartSec})`);
 
-  // #33 still overflows 1.45s even at 2.0x -> capped at 2.0x and keeps audioOverrun = true
-  assert.equal(s33.appliedSpeed, 2.0, `Expected #33 capped at 2.0x, got ${s33.appliedSpeed}`);
-  assert.ok(s33.audioEndSec > s34.audioStartSec, '#33 still overflows #34 even at 2.0x');
-  assert.equal(s33.audioOverrun, true, '#33 must keep audioOverrun = true when still overflowing at 2.0x');
+  for (const seg of [s32, s33, s34]) {
+    assert.equal(seg.trackRow, 0, `Seg #${seg.id} must be on VOICE 1 (trackRow = 0)`);
+    assert.equal(seg.audioTrimmed, false, `Seg #${seg.id} must never be trimmed`);
+    assert.equal(seg.audioOverrun, false, `Seg #${seg.id} audioOverrun must clear once rippled cleanly`);
+    assert.equal(seg.overrunRatio, undefined);
+  }
 });

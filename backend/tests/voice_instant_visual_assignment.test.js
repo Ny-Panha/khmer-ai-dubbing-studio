@@ -57,6 +57,6 @@ describe('Instant Voice Assignment Color/Label, Mid-Gen Persistence & Failure Ro
     assert.ok(dubbingCode.includes('saveTimelineOperationToLocalStorage(') && dubbingCode.includes('showVoiceSwitchError('), 'useAudioDubbing must persist immediately and show error toast on rollback');
 
     assert.ok(appCode.includes('voice-switch-error-toast'), 'App.jsx must render visible error toast on voice switch failure');
-    assert.ok(routeCode.includes('prePersistPromise') && routeCode.includes('await prePersistPromise'), 'Backend must pre-persist manual voice assignment in parallel with Edge TTS');
+    assert.ok(routeCode.includes('persistSingleSegmentResult') && routeCode.includes('applySpeakerRegistryPatch'), 'Backend must persist manual voice assignment cleanly in a single metadata lock');
   });
 });

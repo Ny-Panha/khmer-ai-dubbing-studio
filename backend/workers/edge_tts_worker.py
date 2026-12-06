@@ -90,9 +90,9 @@ async def handle_request(req: dict) -> None:
     rate = str(req.get("rate") or "+0%")
     pitch = str(req.get("pitch") or "+0Hz")
     output_path = str(req.get("outputPath") or "")
-    timeout_sec = max(2.0, min(30.0, float(req.get("timeoutMs") or 10000) / 1000.0))
-    connect_timeout = max(3, min(6, int(timeout_sec)))
-    receive_timeout = max(4, min(10, int(timeout_sec)))
+    timeout_sec = max(2.0, min(30.0, float(req.get("timeoutMs") or 7000) / 1000.0))
+    connect_timeout = max(2, min(4, int(timeout_sec)))
+    receive_timeout = max(3, min(7, int(timeout_sec)))
 
     if not output_path:
         write_line({"id": req_id, "ok": False, "error": "Missing outputPath"})

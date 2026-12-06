@@ -36,7 +36,7 @@ function sleepOrAbort(ms, signal) {
 }
 
 const defaultCacheDir = path.resolve(__dirname, '../../../uploads/cache');
-const OCR_SCOPE_VERSION = 'v4_bottom30_physical';
+const OCR_SCOPE_VERSION = 'v5_bottom_safe_dual_gate';
 
 // A final scope check for automatic OCR observations/cues. Missing legacy metadata
 // is tolerated only within the versioned, physically cropped OCR pipeline.

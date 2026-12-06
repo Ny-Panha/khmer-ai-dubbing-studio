@@ -29,8 +29,8 @@ const {
 } = require('../services/ttsService');
 const { buildExportReadinessReport, previewAndExport } = require('../services/pipeline/stages/stage10_previewAndExport');
 
-test('Phase 4: Stage 5 reconciliation preserves visual sourceCueId and assigns deterministic ASR sourceCueId', async () => {
-  const { reconciledSegments } = await reconcileTimelineEvidence({
+test('Phase 4: Stage 5 reconciliation enforces 1+1 default gate and preserves sourceCueId in legacy opt-out mode', async () => {
+  const input = {
     visualSegments: [
       { sourceCueId: 'cue_v_1', startSec: 1.0, endSec: 2.5, duration: 1.5, originalChineseText: '你好吗', position: 'bottom_subtitle' },
       { sourceCueId: 'cue_v_2', startSec: 5.0, endSec: 6.5, duration: 1.5, originalChineseText: '没人接', position: 'bottom_subtitle' },
@@ -40,8 +40,15 @@ test('Phase 4: Stage 5 reconciliation preserves visual sourceCueId and assigns d
       { startSec: 10.0, endSec: 11.5, duration: 1.5, spokenChineseText: '快跑吧', speakerId: 'spk_2', audioGender: 'female', audioConfidence: 0.92 },
     ],
     durationSec: 15,
-  });
+  };
 
+  const strict = await reconcileTimelineEvidence(input);
+  assert.equal(strict.reconciledSegments.length, 1);
+  assert.equal(strict.reconciledSegments[0].sourceCueId, 'cue_v_1');
+  assert.equal(strict.reconciliationMeta.droppedVisualOnlyCount, 1);
+  assert.equal(strict.reconciliationMeta.droppedAudioOnlyCount, 1);
+
+  const { reconciledSegments } = await reconcileTimelineEvidence({ ...input, requireDualEvidence: false });
   assert.equal(reconciledSegments.length, 3);
   assert.equal(reconciledSegments[0].sourceCueId, 'cue_v_1');
   assert.equal(reconciledSegments[1].sourceCueId, 'cue_v_2');

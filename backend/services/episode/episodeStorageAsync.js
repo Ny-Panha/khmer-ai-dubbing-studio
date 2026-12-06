@@ -244,6 +244,43 @@ async function updateSeriesMetadataAsync(seriesId, mutatorFn, options = {}) {
   return saveSeriesMetadataAsync(nextSeries, options);
 }
 
+async function updateEpisodeMetadataAsync(seriesId, episodeId, mutatorFn, options = {}) {
+  if (!seriesId || !episodeId || typeof mutatorFn !== 'function') return false;
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const cleanEpisode = sanitizeEpisodeId(episodeId);
+  const projectsDir = options.projectsDir || getProjectsDir();
+  const cacheKey = buildSeriesCacheKey(cleanSeries, projectsDir);
+
+  const manifest = await readSeriesManifestAsync(cleanSeries, { ...options, projectsDir });
+  if (!manifest || !Array.isArray(manifest.episodes)) return false;
+
+  const targetManifestEp = manifest.episodes.find(
+    (ep) => sanitizeEpisodeId(ep.id) === cleanEpisode || String(ep.id) === String(episodeId)
+  );
+  if (!targetManifestEp) return false;
+
+  const targetEp = await readEpisodeFromManifestAsync(cleanSeries, targetManifestEp, {
+    ...options,
+    projectsDir,
+    skipDiskHydration: options.skipDiskHydration !== false,
+  });
+  if (!targetEp) return false;
+
+  let outcome;
+  try {
+    outcome = await mutatorFn(targetEp, manifest);
+  } catch (err) {
+    seriesMetadataCache.delete(cacheKey);
+    throw err;
+  }
+  if (outcome === false) return targetEp;
+
+  const nextEpisode = (outcome && typeof outcome === 'object' && outcome.id) ? outcome : targetEp;
+  await saveEpisodeDataAndManifestAsync(manifest, nextEpisode, { ...options, projectsDir });
+  seriesMetadataCache.delete(cacheKey);
+  return nextEpisode;
+}
+
 module.exports = {
   readSeriesManifestAsync,
   readEpisodeFromManifestAsync,
@@ -254,4 +291,5 @@ module.exports = {
   saveSeriesMetadataAsync,
   getSeriesCacheStampAsync,
   updateSeriesMetadataAsync,
+  updateEpisodeMetadataAsync,
 };

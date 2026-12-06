@@ -49,10 +49,10 @@ def parse_args():
     parser.add_argument("--input_json", default="", help="Path to input JSON file containing frames to process")
     parser.add_argument("--output_json", default="", help="Path to write output JSON results")
     parser.add_argument("--det_limit_side_len", type=int, default=320, help="Max detection side length (default 320 for accuracy & speed balance)")
-    parser.add_argument("--roi_ymin", type=float, default=0.70, help="Normalized Y min for bottom subtitle safe zone")
-    parser.add_argument("--roi_ymax", type=float, default=1.00, help="Normalized Y max for bottom subtitle safe zone")
-    parser.add_argument("--roi_xmin", type=float, default=0.08, help="Normalized X min for bottom-center subtitle safe zone")
-    parser.add_argument("--roi_xmax", type=float, default=0.92, help="Normalized X max for bottom-center subtitle safe zone")
+    parser.add_argument("--roi_ymin", type=float, default=0.80, help="Normalized Y min for bottom subtitle safe zone")
+    parser.add_argument("--roi_ymax", type=float, default=0.97, help="Normalized Y max for bottom subtitle safe zone")
+    parser.add_argument("--roi_xmin", type=float, default=0.12, help="Normalized X min for bottom-center subtitle safe zone")
+    parser.add_argument("--roi_xmax", type=float, default=0.88, help="Normalized X max for bottom-center subtitle safe zone")
     parser.add_argument("--intra_op_num_threads", type=int, default=2, help="ONNXRuntime intra_op_num_threads (default 2 for optimal CPU performance)")
     return parser.parse_args()
 
@@ -98,7 +98,11 @@ def check_engine():
 
 
 WATERMARK_TEXT_RE = re.compile(
-    r"(?:bilibili|抖音|快手|小红书|西瓜视频|小饼漫播|偷了.*的视频|^@[A-Za-z0-9_.-]+$|纯虚构故事|本故事纯属虚构|请勿迷信模仿|未成年人慎看|仅供娱乐|如有雷同|精美动画|后续为有声小说|有声小说|后续.*(?:小说|漫剧|动画)|下集更精彩|未完待续|敬请期待|一键三连|点赞.*收藏|关注.*不迷路|感谢观看|记得.*关注|(?:剧场|影视|动漫|短剧|解说)(?:号|社|君|台|TV)$)",
+    r"(?:bilibili|抖音|快手|小红书|西瓜视频|小饼漫播|偷了.*的视频|^@[A-Za-z0-9_.-]+$|纯虚构故事|本故事纯属虚构|请勿迷信模仿|未成年人慎看|仅供娱乐|如有雷同|精美动画|后续为有声小说|有声小说|后续.*(?:小说|漫剧|动画)|下集更精彩|未完待续|敬请期待|一键三连|点赞.*收藏|关注.*不迷路|感谢观看|记得.*关注|下集预告|Suno\s*AI|豆包\s*AI|(?:^|[\s|/:：·•])豆包(?:AI|生成|视频|制作|出品|配音)?(?=$|[\s|/:：·•])|(?:^|[\s|/·•])(?:总)?(?:导演|编剧|剪辑|后期|后期制作|分镜|提示词|脚本|出品|出品方|制作|制作方|监制|主题曲|片尾曲|作词|作曲|词|曲)\s*[:：]|(?:剧场|影视|动漫|短剧|解说)(?:号|社|君|台|TV|出品|制作|官方)?$)",
+    re.IGNORECASE,
+)
+STANDALONE_CREDIT_WATERMARK_RE = re.compile(
+    r"^(?:(?:总)?(?:导演|编剧|剪辑|后期|后期制作|分镜|提示词|脚本|出品|出品方|制作|制作方|监制|主题曲|片尾曲)(?:[\s·•/|-][^\u3400-\u4dbf\u4e00-\u9fa5。？！?!]*|[\s·•/|-][^\s。？！?!]{1,12})?|[^我你他她它吗呢吧呀啊哦嗯。？！?!]{0,12}(?:剧场|短剧|影视)(?:号|社|君|台|TV|出品|制作|官方)?)$",
     re.IGNORECASE,
 )
 NON_SUBTITLE_CARD_RE = re.compile(
@@ -117,7 +121,7 @@ def is_corner_watermark_item(it: dict) -> bool:
     txt = it.get("text", "")
     if not txt:
         return True
-    if WATERMARK_TEXT_RE.search(txt) or NON_SUBTITLE_CARD_RE.match(txt.strip()):
+    if WATERMARK_TEXT_RE.search(txt) or STANDALONE_CREDIT_WATERMARK_RE.match(txt.strip()) or NON_SUBTITLE_CARD_RE.match(txt.strip()):
         return True
     # Reject Chinese car license plates anywhere in the frame (e.g. 闽A·52360, A-52360)
     if LICENSE_PLATE_RE.match(txt.strip()):
@@ -210,7 +214,9 @@ def _filter_dialogue_ocr_results_with_meta(ocr_res, roi_w: int, roi_h: int):
         box_w_px = max(1.0, max(xs) - min(xs))
         box_h_px = max(1.0, max(ys) - min(ys))
         box_h = y_max - y_min
-        is_vertical = (box_h_px > box_w_px * 1.55) and (len(cleaned) >= 2)
+        is_vertical = (box_h_px > box_w_px * 1.45) and (len(cleaned) >= 2)
+        spans_center = (x_min <= 0.42 and x_max >= 0.58)
+        is_off_center_side = (x_center < 0.28 or x_center > 0.72) and not spans_center
         is_centered = (0.30 <= x_center <= 0.70) or (x_min <= 0.46 and x_max >= 0.54)
         it = {
             "box": box,
@@ -224,6 +230,8 @@ def _filter_dialogue_ocr_results_with_meta(ocr_res, roi_w: int, roi_h: int):
             "y_center": y_center,
             "box_h": box_h,
             "is_vertical": is_vertical,
+            "spans_center": spans_center,
+            "is_off_center_side": is_off_center_side,
             "is_centered": is_centered,
         }
         if is_corner_watermark_item(it):
@@ -239,28 +247,24 @@ def _filter_dialogue_ocr_results_with_meta(ocr_res, roi_w: int, roi_h: int):
             continue
         items.append(it)
 
-    # Drop edge overhangs unless a centered horizontal neighbor shares the row
-    # OR it is a clean multi-character spoken clause sitting squarely inside the lower dialogue band.
+    # Drop lone side watermarks & edge overhangs even when len(items) == 1:
+    # Any item with x_center < 0.28 or x_center > 0.72 that does not span center (0.42..0.58)
+    # is rejected unless a centered horizontal neighbor shares the same subtitle row.
     non_fragment_items = []
     for it in items:
-        if it.get("is_side_fragment_candidate"):
-            has_same_row_center_neighbor = any(
-                other is not it
-                and not other.get("is_side_fragment_candidate")
-                and (other.get("is_centered") or (0.25 < other["x_center"] < 0.75))
-                and abs(other["y_center"] - it["y_center"]) <= max(0.08, it["box_h"] * 0.65)
-                for other in items
+        if it.get("is_off_center_side") or it.get("is_side_fragment_candidate"):
+            has_same_row_center_neighbor = (
+                len(items) >= 2
+                and any(
+                    other is not it
+                    and not other.get("is_off_center_side")
+                    and not other.get("is_side_fragment_candidate")
+                    and (other.get("is_centered") or (0.28 <= other["x_center"] <= 0.72))
+                    and abs(other["y_center"] - it["y_center"]) <= max(0.08, it["box_h"] * 0.65)
+                    for other in items
+                )
             )
-            hanzi_len = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fa5]", it["text"]))
-            in_extreme_x = it["x_min"] >= 0.80 or it["x_max"] <= 0.20
-            is_clean_side_dialogue = (
-                hanzi_len >= 4
-                and not in_extreme_x
-                and 0.28 <= it["y_center"] <= 0.88
-                and it["box_h"] >= 0.11
-                and it["conf"] >= 0.85
-            )
-            if not has_same_row_center_neighbor and not is_clean_side_dialogue:
+            if not has_same_row_center_neighbor:
                 rejected_explicit_noise = True
                 continue
         non_fragment_items.append(it)

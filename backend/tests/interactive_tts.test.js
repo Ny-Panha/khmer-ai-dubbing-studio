@@ -63,7 +63,7 @@ test('interactive frontend keeps a shared synthesis alive until every same-paylo
 test('interactive frontend abort does not retry POST', async () => {
   let calls = 0, deadline;
   const request = vm.runInNewContext(extract(read('frontend/src/services/api/audioApi.js'), 'const interactiveTtsInFlight', '/**') + '\nrequestInteractiveTts;', {
-    AbortController, setTimeout: (cb, ms) => { assert.equal(ms, 30000); deadline = cb; return 1; }, clearTimeout: () => {},
+    AbortController, setTimeout: (cb, ms) => { assert.equal(ms, 45000); deadline = cb; return 1; }, clearTimeout: () => {},
     fetch: async (_url, {signal}) => { calls++; await new Promise((_, reject) => signal.addEventListener('abort', () => reject(Object.assign(Error('abort'), {name:'AbortError'})))); },
   });
   const pending = request('payload');

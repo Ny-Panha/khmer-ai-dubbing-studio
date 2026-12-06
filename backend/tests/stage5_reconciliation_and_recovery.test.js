@@ -111,7 +111,7 @@ test('Test 5: OCR/ASR conflicting evidence preservation and separation', async (
   assert.equal(res.resolutionSource, 'conflicting_dual_source');
   assert.ok(res.conflictDetails.includes('Disagreement'));
 
-  // 5B: Disparate dialogue during same time slot must not be destructively merged
+  // 5B: Under strict 1+1 default, overlapping centered bottom OCR + active speech uses Loud-BGM fallback (OCR text + audio speaker)
   const visualSegments = [{
     startSec: 10.0,
     endSec: 12.0,
@@ -128,11 +128,17 @@ test('Test 5: OCR/ASR conflicting evidence preservation and separation', async (
     audioGender: 'male',
   }];
 
-  const result = await reconcileTimelineEvidence({ visualSegments, audioSegments, durationSec: 15 });
-  // Kept as 2 distinct records: 1 visual_ocr and 1 audio_asr, neither overwrites the other
-  assert.equal(result.reconciledSegments.length, 2);
-  const visual = result.reconciledSegments.find(s => s.evidenceSource === 'visual_ocr');
-  const audio = result.reconciledSegments.find(s => s.evidenceSource === 'audio_asr');
+  const strictResult = await reconcileTimelineEvidence({ visualSegments, audioSegments, durationSec: 15 });
+  assert.equal(strictResult.reconciledSegments.length, 1);
+  assert.equal(strictResult.reconciledSegments[0].evidenceSource, 'audio_and_ocr');
+  assert.equal(strictResult.reconciledSegments[0].originalChineseText, '三只眼狗都来了');
+  assert.equal(strictResult.reconciledSegments[0].speakerId, 'spk_1');
+
+  // Legacy opt-out (requireDualEvidence: false): disparate dialogue during same slot stays 2 distinct records
+  const legacyResult = await reconcileTimelineEvidence({ visualSegments, audioSegments, durationSec: 15, requireDualEvidence: false });
+  assert.equal(legacyResult.reconciledSegments.length, 2);
+  const visual = legacyResult.reconciledSegments.find(s => s.evidenceSource === 'visual_ocr');
+  const audio = legacyResult.reconciledSegments.find(s => s.evidenceSource === 'audio_asr');
   assert.equal(visual.originalChineseText, '三只眼狗都来了');
   assert.equal(audio.originalChineseText, '狗都来了你还藏什么');
 });
@@ -155,7 +161,14 @@ test('Test 6: OCR-only and ASR-only records handling', async () => {
     audioGender: 'male',
   }];
 
-  const result = await reconcileTimelineEvidence({ visualSegments, audioSegments, durationSec: 30 });
+  // Default strict 1+1 gate drops unmatched 1+0 visual_only and 0+1 audio_only
+  const strictResult = await reconcileTimelineEvidence({ visualSegments, audioSegments, durationSec: 30 });
+  assert.equal(strictResult.reconciledSegments.length, 0);
+  assert.equal(strictResult.reconciliationMeta.droppedVisualOnlyCount, 1);
+  assert.equal(strictResult.reconciliationMeta.droppedAudioOnlyCount, 1);
+
+  // Explicit opt-out (requireDualEvidence: false) retains both legacy single-source records
+  const result = await reconcileTimelineEvidence({ visualSegments, audioSegments, durationSec: 30, requireDualEvidence: false });
   assert.equal(result.reconciledSegments.length, 2);
 
   const ocrSeg = result.reconciledSegments.find(s => s.startSec === 5.0);
@@ -241,7 +254,14 @@ test('Test 9: Duplicate segment prevention and title card separation', async () 
     speakerId: 'spk_1',
   }];
 
-  const result = await reconcileTimelineEvidence({ visualSegments, audioSegments, durationSec: 10 });
+  // Default strict 1+1 gate never merges title_card with unrelated speech and drops both unmatched items
+  const strictResult = await reconcileTimelineEvidence({ visualSegments, audioSegments, durationSec: 10 });
+  assert.equal(strictResult.reconciledSegments.length, 0);
+  assert.equal(strictResult.reconciliationMeta.droppedVisualOnlyCount, 1);
+  assert.equal(strictResult.reconciliationMeta.droppedAudioOnlyCount, 1);
+
+  // Legacy opt-out (requireDualEvidence: false) keeps title card and speech separate
+  const result = await reconcileTimelineEvidence({ visualSegments, audioSegments, durationSec: 10, requireDualEvidence: false });
   assert.equal(result.reconciledSegments.length, 2, 'Title card and speech must not be merged together');
   const title = result.reconciledSegments.find(s => s.position === 'title_card');
   const speech = result.reconciledSegments.find(s => s.position === 'dialogue_speech');

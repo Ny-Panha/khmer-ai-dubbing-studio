@@ -15,10 +15,13 @@ const {
 const { createAbortError } = require('../../../utils/asyncSemaphore');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
+  DEFAULT_OCR_ROI,
   checkLocalChineseOcrStatus,
   isLocalChineseOcrAvailable,
   runLocalChineseOcr,
 } = require('../../ocr/localChineseOcrService');
+const { resolveSubtitleOcrRoi } = require('../../ocr/ocrRoiResolver');
+const { getSeriesMetadata } = require('../../episode/episodeStorage');
 const {
   sleepOrAbort,
   defaultCacheDir,
@@ -132,7 +135,40 @@ async function extractChineseSubtitles({
   generationMode = null,
   strictOcrReviewGate = false,
   ocrOnly = false,
+  seriesId = null,
+  episodeId = null,
+  series = null,
+  episode = null,
+  blurRegion = null,
+  subtitleBlurRegion = null,
+  delogoRegion = null,
+  maskRegion = null,
+  blurRegions = null,
+  delogoRegions = null,
+  maskRegions = null,
+  roiYMin = null,
+  roiYMax = null,
+  roiXMin = null,
+  roiXMax = null,
 }) {
+  const resolvedOcrRoi = resolveSubtitleOcrRoi({
+    roiYMin,
+    roiYMax,
+    roiXMin,
+    roiXMax,
+    blurRegion,
+    subtitleBlurRegion,
+    delogoRegion,
+    maskRegion,
+    blurRegions,
+    delogoRegions,
+    maskRegions,
+    series,
+    episode,
+    seriesId,
+    episodeId,
+    loadSeriesMetadataFn: (id) => getSeriesMetadata(id, { useStatCache: true }),
+  });
   const fastOcrActive = Boolean(
     isFastOcrMode ||
     ocrOnly ||
@@ -532,6 +568,12 @@ async function extractChineseSubtitles({
           try {
             const ocrRun = await runLocalChineseOcr({
               frames: pendingForLocalOcr,
+              options: {
+                roiYMin: resolvedOcrRoi.roiYMin,
+                roiYMax: resolvedOcrRoi.roiYMax,
+                roiXMin: resolvedOcrRoi.roiXMin,
+                roiXMax: resolvedOcrRoi.roiXMax,
+              },
               onBatchComplete: (rows) => {
                 for (const row of rows) {
                   if (row.ocrStatus !== 'failed') localReads.set(row.timestampSec, row);
@@ -2172,6 +2214,7 @@ async function extractChineseSubtitles({
       independentSamples: true,
       introConsolidationVersion: 2,
       ocrEngineMode,
+      ocrRoi: resolvedOcrRoi,
       usage: performance.geminiUsage,
       totalFramesSampled: rawObservations.length,
       totalObservations: rawObservations.length,
@@ -2258,6 +2301,8 @@ async function extractChineseSubtitles({
 
 module.exports = {
   extractChineseSubtitles,
+  resolveSubtitleOcrRoi,
+  DEFAULT_OCR_ROI,
   saveVerifiedChineseSrt,
   parseVisionResponseFrames,
   normalizeChineseChars,

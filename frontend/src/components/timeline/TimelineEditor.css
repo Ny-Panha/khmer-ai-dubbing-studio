@@ -1508,6 +1508,12 @@
 }
 
 /* Trim Handles: Accent (Blue) visible ONLY on selected clip */
+.video-clip-block:not(.selected) > .clip-trim-handle,
+.voice-segment-block:not(.selected) > .clip-trim-handle,
+.subtitle-segment-block:not(.selected) > .clip-trim-handle {
+  display: none;
+}
+
 .clip-trim-handle {
   position: absolute;
   top: 0;

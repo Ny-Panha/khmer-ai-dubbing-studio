@@ -210,6 +210,7 @@ function VideoPlayerPreview({
     fpsFrameTimestampsRef,
     setMeasuredFps,
     setDroppedVideoFrames,
+    showDiagnostics,
   });
 
   const handleFileSelect = async (e) => {
@@ -461,8 +462,9 @@ function VideoPlayerPreview({
     if (prevVideoSrcRef.current && prevVideoSrcRef.current !== currentVideoSrc) {
       const wasPlaying = Boolean(isPlayingRef.current || (videoRef?.current && !videoRef.current.paused));
       if (isSameEpisodeSource) {
-        const t = Number(currentTimeRef.current);
-        if (Number.isFinite(t) && t > 0) {
+        const livePlayhead = Number(playheadTimeRef?.current);
+        const t = Number.isFinite(livePlayhead) ? livePlayhead : Number(currentTimeRef.current);
+        if (Number.isFinite(t) && t >= 0) {
           pendingSrcSwitchSeekRef.current = { timelineTime: t, applied: false, mediaTarget: t, wasPlaying, setAt: performance.now() };
         }
       }
@@ -477,7 +479,7 @@ function VideoPlayerPreview({
     }
     prevEpisodeSourceKeyRef.current = episodeSourceKey;
     prevVideoSrcRef.current = currentVideoSrc;
-  }, [currentVideoSrc, episodeSourceKey, stopAllSegmentAudios]);
+  }, [currentVideoSrc, episodeSourceKey, stopAllSegmentAudios, playheadTimeRef]);
 
   const handleVideoReady = useCallback((e) => {
     const video = e?.currentTarget || videoRef?.current;
@@ -509,7 +511,7 @@ function VideoPlayerPreview({
       }
       const maxDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : targetMediaTime;
       const clampedTarget = Math.max(0, Math.min(Math.max(0, maxDur - 0.02), targetMediaTime));
-      if (Number.isFinite(clampedTarget) && clampedTarget > 0) {
+      if (Number.isFinite(clampedTarget) && clampedTarget >= 0) {
         pendingSrcSwitchSeekRef.current.applied = true;
         pendingSrcSwitchSeekRef.current.mediaTarget = clampedTarget;
         if (Math.abs((v.currentTime || 0) - clampedTarget) > 0.03) {
@@ -1307,8 +1309,8 @@ function VideoPlayerPreview({
                   value={previewMode}
                   onChange={e => onPreviewMode(e.target.value)}
                 >
-                  <option value="proxy">Proxy Preview</option>
                   <option value="live">Live Preview</option>
+                  <option value="proxy">Proxy Preview</option>
                   {canViewRender && <option value="rendered">Rendered</option>}
                 </select>
                 <span

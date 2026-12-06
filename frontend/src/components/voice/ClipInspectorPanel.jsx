@@ -4,11 +4,20 @@ import SmoothRangeSlider from '../common/SmoothRangeSlider';
 import {
   Mic, Edit3, Sparkles, Loader2, Scissors, CheckCircle2,
   Volume2, VolumeX, RefreshCw, Trash2, AlertCircle, Pause,
-  Copy, Check, User, UserCheck, Play, Film, MessageSquare
+  Copy, Check, User, UserCheck, Play, Film, MessageSquare,
+  ChevronLeft, ChevronRight
 } from 'lucide-react';
 import { verifiedDialogueGender, shouldSkipNonSpeechTts, getNonSpeechLabel } from '../../utils/translationQuality';
 import { retranslateSegmentApi } from '../../services/api';
-import { getSegmentRelativePlaybackRate, resolveSegmentAudioUrl } from '../../utils/audioSyncUtils';
+import {
+  CLIP_SPEED_MIN,
+  CLIP_SPEED_MAX,
+  CLIP_SPEED_STEP,
+  CLIP_SPEED_PRESETS,
+  stepClipSpeed,
+  getSegmentRelativePlaybackRate,
+  resolveSegmentAudioUrl,
+} from '../../utils/audioSyncUtils';
 import { getSegmentSpeedDraftPreviewKey } from '../../utils/sliderDraftPreview';
 
 export default function ClipInspectorPanel({
@@ -1276,14 +1285,17 @@ export default function ClipInspectorPanel({
           return 'ញាប់';
         };
 
-        const clipPresets = [
-          { label: '0.75x', val: 0.75 },
-          { label: '1.0x', val: 1.0 },
-          { label: '1.25x', val: 1.25 },
-          { label: '1.5x', val: 1.5 },
-        ];
-
         const displaySpeedNum = draftClipSpeed !== null ? draftClipSpeed : segSpeedNum;
+        const targetSegKey = selectedSegment.id ?? selectedSegmentIndex;
+        const isSpeedBusy = regeneratingId === targetSegKey;
+        const canStepDown = !isSpeedBusy && displaySpeedNum > CLIP_SPEED_MIN + 0.001;
+        const canStepUp = !isSpeedBusy && displaySpeedNum < CLIP_SPEED_MAX - 0.001;
+        const handleStepSpeed = (delta) => {
+          const nextSpeed = stepClipSpeed(displaySpeedNum, delta);
+          if (Math.abs(nextSpeed - segSpeedNum) < 0.005 && selectedSegment.userCustomSpeed) return;
+          setDraftClipSpeed(null);
+          onClipSpeedChange(targetSegKey, nextSpeed, selectedSegmentIndex);
+        };
         return (
           <div style={{ padding: '9px 10px', background: 'var(--bg-secondary-panel)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
@@ -1294,6 +1306,7 @@ export default function ClipInspectorPanel({
                 data-testid="clip-speed-badge"
                 style={{
                   fontFamily: 'var(--font-mono)',
+                  fontVariantNumeric: 'tabular-nums',
                   fontSize: '11.5px',
                   color: 'var(--primary-accent)',
                   background: 'rgba(56, 189, 248, 0.12)',
@@ -1309,16 +1322,27 @@ export default function ClipInspectorPanel({
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 7 }}>
-              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-dim)' }}>0.5x</span>
+              <button
+                type="button"
+                data-testid="btn-clip-speed-step-down"
+                className="clip-speed-step-btn"
+                disabled={!canStepDown}
+                onClick={() => handleStepSpeed(-CLIP_SPEED_STEP)}
+                title="បន្ថយល្បឿន -0.05x (-5%)"
+                aria-label="បន្ថយល្បឿន -0.05x"
+              >
+                <ChevronLeft size={12} />
+                <span>-0.05</span>
+              </button>
               <SmoothRangeSlider
-                min={0.5}
-                max={2.0}
+                min={CLIP_SPEED_MIN}
+                max={CLIP_SPEED_MAX}
                 step={0.01}
                 value={segSpeedNum}
                 previewKey={getSegmentSpeedDraftPreviewKey(selectedSegment, selectedSegmentIndex)}
                 disabled={
                   !(selectedSegment.audioUrl || selectedSegment.audioPath || selectedSegment.audioFile) &&
-                  regeneratingId === (selectedSegment.id || selectedSegmentIndex)
+                  isSpeedBusy
                 }
                 onDraftChange={(value) => {
                   setDraftClipSpeed(value);
@@ -1329,39 +1353,40 @@ export default function ClipInspectorPanel({
                     return; // Same-speed fast no-op
                   }
                   setDraftClipSpeed(null);
-                  onClipSpeedChange(selectedSegment.id || selectedSegmentIndex, val, selectedSegmentIndex);
+                  onClipSpeedChange(targetSegKey, val, selectedSegmentIndex);
                 }}
                 data-testid="slider-clip-speed"
                 style={{ flex: 1, cursor: 'pointer', accentColor: 'var(--primary-accent)' }}
-                title={`ល្បឿនឃ្លានេះ: ${displaySpeedNum.toFixed(2)}x`}
+                title={`ល្បឿនឃ្លានេះ: ${displaySpeedNum.toFixed(2)}x (0.50x – 2.00x)`}
               />
-              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-dim)' }}>2.0x</span>
+              <button
+                type="button"
+                data-testid="btn-clip-speed-step-up"
+                className="clip-speed-step-btn"
+                disabled={!canStepUp}
+                onClick={() => handleStepSpeed(CLIP_SPEED_STEP)}
+                title="បង្កើនល្បឿន +0.05x (+5%)"
+                aria-label="បង្កើនល្បឿន +0.05x"
+              >
+                <span>+0.05</span>
+                <ChevronRight size={12} />
+              </button>
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
-              {clipPresets.map((p) => {
-                const isMatch = Math.abs(displaySpeedNum - p.val) < 0.03;
+              {CLIP_SPEED_PRESETS.map((p) => {
+                const isMatch = Math.abs(displaySpeedNum - p.val) < 0.005;
                 return (
                   <button
                     key={p.val}
                     type="button"
-                    disabled={regeneratingId === (selectedSegment.id || selectedSegmentIndex)}
+                    data-testid={`btn-clip-speed-preset-${p.val.toFixed(2)}`}
+                    className={`clip-speed-preset-btn${isMatch ? ' is-active' : ''}`}
+                    disabled={isSpeedBusy}
                     onClick={() => {
                       if (isMatch && selectedSegment.userCustomSpeed) return; // Same-speed fast no-op
                       setDraftClipSpeed(null);
-                      onClipSpeedChange(selectedSegment.id || selectedSegmentIndex, p.val, selectedSegmentIndex);
-                    }}
-                    style={{
-                      height: 26,
-                      fontFamily: 'var(--font-mono)',
-                      fontSize: '11px',
-                      borderRadius: 'var(--radius-xs)',
-                      border: '1px solid',
-                      borderColor: isMatch ? 'rgba(56, 189, 248, 0.5)' : 'var(--border-subtle)',
-                      background: isMatch ? 'rgba(56, 189, 248, 0.16)' : 'var(--bg-desktop)',
-                      color: isMatch ? 'var(--primary-accent)' : 'var(--text-secondary)',
-                      cursor: 'pointer',
-                      fontWeight: isMatch ? 700 : 500,
+                      onClipSpeedChange(targetSegKey, p.val, selectedSegmentIndex);
                     }}
                   >
                     {p.label}

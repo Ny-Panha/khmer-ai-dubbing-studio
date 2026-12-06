@@ -34,6 +34,8 @@ const {
   getSeriesCacheStamp,
   saveSeriesMetadata,
   updateSeriesMetadata,
+  updateSeriesMetadataAsync,
+  updateEpisodeMetadataAsync,
 } = require('./episode/episodeStorage');
 
 const {
@@ -85,6 +87,8 @@ module.exports = {
   buildSeriesSummary,
   saveSeriesMetadata,
   updateSeriesMetadata,
+  updateSeriesMetadataAsync,
+  updateEpisodeMetadataAsync,
   withSeriesMetadataLock,
   persistEpisodeScriptData,
   persistEpisodeTimelineOperation,

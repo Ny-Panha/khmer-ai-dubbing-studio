@@ -1291,8 +1291,8 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
 }
 
 /**
- * 4B. Auto-Fit Speech Speed for a Single Episode (up to 2.0x)
- * Speeds up any red/overflowing/trimmed segments so they fit non-overlapping windows without cutting off speech
+ * 4B. Auto-Fit Speech Speed for a Single Episode (2-Stage: <= 1.50x natural speed + Smart Ripple on VOICE 1)
+ * Keeps consecutive voice clips end-to-end on VOICE 1 (trackRow = 0) with >= 40ms gap and zero word cut-off
  */
 export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx = {}) {
   const { activeSeries, seriesId: originSeriesId, refreshSeries, patchEpisode, refreshEpisode, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, onInvalidateRenderedPreviewRef } = ctx;
@@ -1338,10 +1338,13 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
     const res = await autoFitSpeechSpeedApi({
       seriesId,
       episodeId: epId,
-      maxSpeed: Math.min(2.0, Math.max(1.0, Number(options.maxSpeed) || 2.0)),
+      maxSpeed: Math.min(1.5, Math.max(1.0, Number(options.maxSpeed) || 1.5)),
     });
 
     if (res?.success) {
+      const speedAdjusted = Number(res.speedAdjustedCount ?? res.fittedCount ?? 0);
+      const realigned = Number(res.realignedCount || 0);
+      const realignText = realigned > 0 ? ` • តម្រៀប ${realigned} ឃ្លាលើ VOICE 1` : '';
       setRunnerLiveStats((prev) => ({
         ...prev,
         autofit: {
@@ -1350,11 +1353,11 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
             percent: 100,
             isDone: true,
             isFailed: false,
-            message: `✅ Auto-Fit រួចរាល់: បានពន្លឿន ${res.fittedCount || 0} ឃ្លា`,
+            message: `✅ Auto-Fit រួចរាល់: បានពន្លឿន ${speedAdjusted} ឃ្លា${realignText}`,
             logs: Array.isArray(res.logs) && res.logs.length > 0 ? res.logs : [
               {
                 time: new Date().toLocaleTimeString(),
-                message: `✅ Auto-Fit Speed ជោគជ័យ: បានពន្លឿន ${res.fittedCount || 0} ឃ្លា ឱ្យ Fit ស្មើនឹង Subtitle ១០០%`,
+                message: `✅ Auto-Fit Speed ជោគជ័យ: បានពន្លឿន ${speedAdjusted} ឃ្លា${realignText}`,
               },
             ],
           },
@@ -1371,7 +1374,7 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
           ...(res.fullAudioUrl ? { fullAudioUrl: res.fullAudioUrl } : {}),
           ...(res.fullAudioPath ? { fullAudioPath: res.fullAudioPath } : {}),
           autoFitted: true,
-          autoFitVersion: 'v2_2x',
+          autoFitVersion: 'v3_natural_ripple',
           audioOutdated: false,
         }, { syncWorkspace: true });
       } else if (typeof refreshEpisode === 'function') {

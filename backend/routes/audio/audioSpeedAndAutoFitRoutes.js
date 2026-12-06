@@ -1,5 +1,5 @@
 const fs = require("fs");
-const { resolveAutoFitNoOverlapPlacement } = require("../../utils/autoFitPlacement");
+const { MAX_NATURAL_SPEED } = require("../../utils/autoFitPlacement");
 const { getSeriesMetadata } = require("../../services/episodeService");
 const {
   autoFitProgressMap,
@@ -11,10 +11,9 @@ const {
   createAllowedAutoFitAudioPathChecker,
   buildAutoFitWorkItems,
   probeAutoFitDurationsInParallel,
-  runAutoFitStretchWorkers,
+  runTwoStageAutoFitPass,
 } = require("./audioAutoFitHandler");
 const {
-  appendAutoFitProgressLog,
   persistAutoFitSegmentsLocked,
   resyncAutoFitMasterNarration,
 } = require("./audioAutoFitPersistence");
@@ -33,31 +32,6 @@ function recordAutoFitCancellation(progressKey, seriesId, episodeId, processedCo
     logs: cancelLogs,
   });
   publishAutoFitProgress(seriesId, episodeId, autoFitProgressMap.get(progressKey));
-}
-
-function runZeroOverlapPlacementPass(updatedSegments, targetSet, progressKey, seriesId, episodeId) {
-  const emptyPlacement = {
-    segments: updatedSegments,
-    realignedCount: 0,
-    leftShiftedCount: 0,
-    rightNudgedCount: 0,
-    resolvedOverlapsCount: 0,
-    remainingOverlapsCount: 0,
-  };
-  if (targetSet || updatedSegments.length <= 1) return emptyPlacement;
-
-  const placementRes = resolveAutoFitNoOverlapPlacement(updatedSegments, {
-    minGapSec: 0.05,
-    maxLeftShiftSec: 0.85,
-    maxRightShiftSec: 0.45,
-  });
-  if (placementRes.realignedCount > 0) {
-    appendAutoFitProgressLog(progressKey, seriesId, episodeId, {
-      progress: 86,
-      logMessage: `🎯 Zero-Overlap: តម្រៀប ${placementRes.realignedCount} ឃ្លា (ទាញចូលចន្លោះទំនេរ ${placementRes.leftShiftedCount}, រំកិលស្តាំ ${placementRes.rightNudgedCount}) មិនឱ្យជាន់គ្នាលើ VOICE 1`,
-    });
-  }
-  return placementRes;
 }
 
 async function resolveAutoFitInput(seriesId, episodeId, clientSegments) {
@@ -88,20 +62,20 @@ function initAutoFitProgressState(progressKey, seriesId, episodeId, ep, totalSeg
     message: `កំពុងវិភាគសំឡេង ${totalSegments} ឃ្លា...`,
     logs: [{
       time: new Date().toLocaleTimeString(),
-      message: `⚡ [EP${ep.episodeNumber || ep.id}] ចាប់ផ្តើមវិភាគសំឡេងដែលវែងលើស (${totalSegments} segments)...`,
+      message: `⚡ [EP${ep.episodeNumber || ep.id}] ចាប់ផ្តើមវិភាគសំឡេង 2-Stage Auto-Fit (${totalSegments} segments)...`,
     }],
   });
   publishAutoFitProgress(seriesId, episodeId, autoFitProgressMap.get(progressKey));
 }
 
 function finalizeAutoFitSuccessResponse(params) {
-  const { progressKey, seriesId, episodeId, ep, segments, updatedSegments, counters, placementRes, syncedFullAudioUrl, cappedMaxSpeed } = params;
+  const { progressKey, seriesId, episodeId, ep, segments, updatedSegments, placementRes, syncedFullAudioUrl, cappedMaxSpeed } = params;
   const finalLogs = autoFitProgressMap.get(progressKey)?.logs || [];
   const realignSuffix = placementRes.realignedCount > 0 ? ` និងតម្រៀប ${placementRes.realignedCount} ឃ្លា` : "";
   const bulletSuffix = placementRes.realignedCount > 0 ? ` • តម្រៀប ${placementRes.realignedCount} ឃ្លា` : "";
   finalLogs.push({
     time: new Date().toLocaleTimeString(),
-    message: `✅ Auto-Fit Speed ជោគជ័យ: បានពន្លឿន ${counters.fittedCount} ឃ្លា${realignSuffix} ឱ្យ Fit ស្មើនឹង Subtitle ១០០%`,
+    message: `✅ Auto-Fit Speed ជោគជ័យ: បានពន្លឿន ${placementRes.speedAdjustedCount} ឃ្លា${realignSuffix} លើ VOICE 1 ដោយគ្មានការជាន់ពាក្យ ឬស៊ីដាច់ពាក្យ`,
   });
 
   autoFitProgressMap.set(progressKey, {
@@ -109,17 +83,21 @@ function finalizeAutoFitSuccessResponse(params) {
     progress: 100,
     current: segments.length,
     total: segments.length,
-    fittedCount: counters.fittedCount,
+    fittedCount: placementRes.fittedCount,
+    speedAdjustedCount: placementRes.speedAdjustedCount,
+    rippledCount: placementRes.rippledCount,
     realignedCount: placementRes.realignedCount,
-    message: `✅ Auto-Fit រួចរាល់: បានពន្លឿន ${counters.fittedCount} ឃ្លា${bulletSuffix}`,
+    message: `✅ Auto-Fit រួចរាល់: បានពន្លឿន ${placementRes.speedAdjustedCount} ឃ្លា${bulletSuffix}`,
     logs: finalLogs,
   });
   publishAutoFitProgress(seriesId, episodeId, autoFitProgressMap.get(progressKey));
 
-  const noOverlapNote = placementRes.realignedCount > 0 ? ` និងតម្រៀប ${placementRes.realignedCount} ឃ្លាមិនឱ្យជាន់គ្នា` : "";
+  const noOverlapNote = placementRes.realignedCount > 0 ? ` និងតម្រៀប ${placementRes.realignedCount} ឃ្លាលើ VOICE 1` : "";
   return {
     success: true,
-    fittedCount: counters.fittedCount,
+    fittedCount: placementRes.fittedCount,
+    speedAdjustedCount: placementRes.speedAdjustedCount,
+    rippledCount: placementRes.rippledCount,
     realignedCount: placementRes.realignedCount,
     leftShiftedCount: placementRes.leftShiftedCount,
     rightNudgedCount: placementRes.rightNudgedCount,
@@ -128,7 +106,7 @@ function finalizeAutoFitSuccessResponse(params) {
     totalCount: segments.length,
     segments: updatedSegments,
     logs: finalLogs,
-    message: `⚡ បានពន្លឿន ${counters.fittedCount} ឃ្លា (1.0x - ${cappedMaxSpeed}x)${noOverlapNote} ឱ្យនិយាយទាន់ និងចប់គ្រប់អក្សរដោយជោគជ័យ!`,
+    message: `⚡ បានពន្លឿន ${placementRes.speedAdjustedCount} ឃ្លា (1.0x - ${cappedMaxSpeed.toFixed(2)}x)${noOverlapNote} មិនជាន់ពាក្យ មិនស៊ីដាច់ពាក្យ!`,
   };
 }
 
@@ -147,8 +125,8 @@ function shouldResyncAutoFitMaster(ep, anyChanged) {
 }
 
 async function handleAutoFitSpeed(req, res) {
-  const { seriesId, episodeId, maxSpeed = 2.0, targetSegmentIds = null, segments: clientSegments = null } = req.body;
-  const cappedMaxSpeed = Math.min(2.0, Math.max(1.0, Number(maxSpeed) || 2.0));
+  const { seriesId, episodeId, maxSpeed = MAX_NATURAL_SPEED, targetSegmentIds = null, segments: clientSegments = null } = req.body;
+  const cappedMaxSpeed = Math.min(MAX_NATURAL_SPEED, Math.max(1.0, Number(maxSpeed) || MAX_NATURAL_SPEED));
   const progressKey = `${seriesId}:${episodeId}`;
 
   try {
@@ -162,32 +140,28 @@ async function handleAutoFitSpeed(req, res) {
     autoFitAbortMap.set(progressKey, abortState);
 
     const fitTs = Date.now();
-    const counters = { fittedCount: 0, clearedFlagCount: 0, processedCount: 0 };
     let updatedSegments = [...segments];
     const isAllowedAutoFitAudioPath = createAllowedAutoFitAudioPathChecker(seriesId, ep.id || episodeId);
     const workItems = buildAutoFitWorkItems(updatedSegments, targetSet, isAllowedAutoFitAudioPath);
 
-    await probeAutoFitDurationsInParallel(workItems, abortState);
-    await runAutoFitStretchWorkers(workItems, {
-      abortState, cappedMaxSpeed, isAllowedAutoFitAudioPath, fitTs,
-      updatedSegments, progressKey, seriesId, episodeId, counters,
-    });
-
+    const probedMap = await probeAutoFitDurationsInParallel(workItems, abortState, isAllowedAutoFitAudioPath);
     if (abortState.aborted) {
-      recordAutoFitCancellation(progressKey, seriesId, episodeId, counters.processedCount, segments.length, counters.fittedCount);
+      recordAutoFitCancellation(progressKey, seriesId, episodeId, probedMap.size, segments.length, 0);
       return res.status(499).json({ success: false, cancelled: true, error: "Cancelled by user" });
     }
     autoFitAbortMap.delete(progressKey);
 
-    const placementRes = runZeroOverlapPlacementPass(updatedSegments, targetSet, progressKey, seriesId, episodeId);
-    const anyChanged = counters.fittedCount > 0 || placementRes.realignedCount > 0 || counters.clearedFlagCount > 0;
+    const placementRes = runTwoStageAutoFitPass(updatedSegments, probedMap, {
+      cappedMaxSpeed, targetSet, fitTs, progressKey, seriesId, episodeId,
+    });
+    const anyChanged = placementRes.changedCount > 0 || placementRes.fittedCount > 0 || placementRes.realignedCount > 0;
     updatedSegments = await persistAutoFitSegmentsLocked(seriesId, episodeId, placementRes.segments, anyChanged);
     const syncedFullAudioUrl = shouldResyncAutoFitMaster(ep, anyChanged)
       ? await resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments, fitTs, progressKey)
       : null;
 
     return res.json(finalizeAutoFitSuccessResponse({
-      progressKey, seriesId, episodeId, ep, segments, updatedSegments, counters, placementRes, syncedFullAudioUrl, cappedMaxSpeed,
+      progressKey, seriesId, episodeId, ep, segments, updatedSegments, placementRes, syncedFullAudioUrl, cappedMaxSpeed,
     }));
   } catch (error) {
     console.error("[Auto-Fit Speed] Error:", error);

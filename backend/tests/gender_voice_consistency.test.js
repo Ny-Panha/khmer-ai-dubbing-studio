@@ -275,6 +275,7 @@ test('Stage 5 Reconciliation: Propagates pitchHz, acousticGender, acousticConfid
       },
     ],
     durationSec: 10,
+    requireDualEvidence: false,
   });
 
   assert.equal(res.reconciledSegments.length, 2);

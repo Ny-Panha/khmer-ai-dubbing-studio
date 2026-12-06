@@ -1,3 +1,4 @@
+import { useRef, useEffect } from 'react';
 import {
   generateSingleSegmentAudio,
   syncTimelineAudioApi,
@@ -11,6 +12,7 @@ import {
   replaceCacheBuster,
 } from './audioDubbingHelpers';
 import { buildSingleRegenMergedSegment } from './ttsBatchHelpers';
+import { findSharedAudioFiles } from './voiceSwitchHelpers';
 
 function focusInspectorKhmerTextarea() {
   setTimeout(() => {
@@ -49,16 +51,37 @@ function resolveValidCurrentItem(segments, matchesSegment, beforeText, textToUse
   return currentItem;
 }
 
-function createSingleRegenGuards({ baseSeg, segIdx, regenScope, activeRegenScopeRef, segmentRegenSeqRef, voiceSwitchQueueRef }) {
+function createSingleRegenGuards({
+  baseSeg,
+  segIdx,
+  regenScope,
+  activeRegenScopeRef,
+  segmentRegenSeqRef,
+  voiceSwitchQueueRef,
+  segmentRegenAbortRef,
+}) {
   const segKey = String(baseSeg?.id ?? segIdx);
   const currentSeq = (segmentRegenSeqRef.current[segKey] || 0) + 1;
   segmentRegenSeqRef.current[segKey] = currentSeq;
   voiceSwitchQueueRef.current?.cancel(segKey);
+
+  // Cancel any prior in-flight regen request on this segment so rapid clicks never queue duplicates.
+  segmentRegenAbortRef.current[segKey]?.abort();
+  const abortController = new AbortController();
+  segmentRegenAbortRef.current[segKey] = abortController;
+
   const isCurrent = () =>
-    activeRegenScopeRef.current === regenScope && segmentRegenSeqRef.current[segKey] === currentSeq;
+    activeRegenScopeRef.current === regenScope &&
+    segmentRegenSeqRef.current[segKey] === currentSeq &&
+    !abortController.signal.aborted;
   const matchesSegment = (item, index) =>
     baseSeg.id != null ? String(item.id) === String(baseSeg.id) : index === segIdx;
-  return { isCurrent, matchesSegment };
+  const releaseAbortController = () => {
+    if (segmentRegenAbortRef.current[segKey] === abortController) {
+      delete segmentRegenAbortRef.current[segKey];
+    }
+  };
+  return { segKey, abortController, isCurrent, matchesSegment, releaseAbortController };
 }
 
 function resolveUserCustomSpeed(overrideSpeed, targetSeg) {
@@ -68,6 +91,42 @@ function resolveUserCustomSpeed(overrideSpeed, targetSeg) {
 function resolveCurrentScript(scriptDataRef, scriptData) {
   const currentScript = scriptDataRef.current || scriptData;
   return currentScript && Array.isArray(currentScript.segments) ? currentScript : null;
+}
+
+function resolveTargetSegmentEntry(scriptDataRef, scriptData, segId, targetIndex) {
+  const currentScript = resolveCurrentScript(scriptDataRef, scriptData);
+  if (!currentScript) return null;
+  const segIdx = resolveSegmentIndex(currentScript.segments, segId, targetIndex);
+  if (segIdx === -1) return null;
+  return { currentScript, segIdx, baseSeg: currentScript.segments[segIdx] };
+}
+
+function isAbortOrSupersededError(err, abortController) {
+  return Boolean(
+    abortController?.signal?.aborted ||
+    err?.code === 'TTS_CANCELLED' ||
+    err?.name === 'AbortError'
+  );
+}
+
+function notifySegmentAudioHotSwap({ seriesId, episodeId, oldAudioUrl, merged }) {
+  if (typeof window === 'undefined' || !merged?.audioUrl) return;
+  try {
+    window.dispatchEvent(new CustomEvent('segment-audio-updated', {
+      detail: {
+        seriesId,
+        episodeId,
+        segmentId: merged.id,
+        segmentUid: merged._uid,
+        oldAudioUrl: oldAudioUrl || null,
+        newAudioUrl: merged.audioUrl,
+        audioStartSec: merged.audioStartSec ?? merged.startSec ?? 0,
+        segment: merged,
+      },
+    }));
+  } catch (_err) {
+    // Non-fatal custom event notification guard
+  }
 }
 
 export function useSingleSegmentRegen({
@@ -90,6 +149,16 @@ export function useSingleSegmentRegen({
   getProjectName,
   getVideoId,
 }) {
+  const segmentRegenAbortRef = useRef({});
+
+  useEffect(() => {
+    const abortMapRef = segmentRegenAbortRef;
+    return () => {
+      Object.values(abortMapRef.current).forEach((controller) => controller.abort());
+      abortMapRef.current = {};
+    };
+  }, [regenScope]);
+
   const persistEditedDraftBeforeTts = (currentScript, targetSeg, textToUse, matchesSegment) => {
     const editedPatch = {
       khmer: textToUse,
@@ -134,20 +203,23 @@ export function useSingleSegmentRegen({
 
   // Regenerate Audio for a Single Segment
   const handleRegenerateSingleSegment = async (segId, overrideSpeed = null, targetIndex = null, overrideText = null, onCooldown = () => {}) => {
-    const currentScript = resolveCurrentScript(scriptDataRef, scriptData);
-    if (!currentScript) return null;
-    const segIdx = resolveSegmentIndex(currentScript.segments, segId, targetIndex);
-    if (segIdx === -1) return null;
-
-    const baseSeg = currentScript.segments[segIdx];
+    const targetEntry = resolveTargetSegmentEntry(scriptDataRef, scriptData, segId, targetIndex);
+    if (!targetEntry) return null;
+    const { currentScript, segIdx, baseSeg } = targetEntry;
     const textToUse = resolveCandidateText(baseSeg, overrideText);
     if (!textToUse) {
       handleEmptyTextGuard(baseSeg, segIdx);
       return null;
     }
 
-    const { isCurrent, matchesSegment } = createSingleRegenGuards({
-      baseSeg, segIdx, regenScope, activeRegenScopeRef, segmentRegenSeqRef, voiceSwitchQueueRef,
+    const { abortController, isCurrent, matchesSegment, releaseAbortController } = createSingleRegenGuards({
+      baseSeg,
+      segIdx,
+      regenScope,
+      activeRegenScopeRef,
+      segmentRegenSeqRef,
+      voiceSwitchQueueRef,
+      segmentRegenAbortRef,
     });
 
     const targetSeg = { ...baseSeg, khmer: textToUse, khmerText: textToUse, khmerTranslatedText: textToUse };
@@ -161,6 +233,7 @@ export function useSingleSegmentRegen({
     const dramaName = getProjectName();
     const videoId = getVideoId();
     const userCustomSpeed = resolveUserCustomSpeed(overrideSpeed, targetSeg);
+    const sharedAudioFiles = findSharedAudioFiles(currentScript.segments, baseSeg, segIdx);
 
     try {
       const generate = () =>
@@ -171,6 +244,9 @@ export function useSingleSegmentRegen({
           forceRegen: false,
           preserveTrim: true,
           interactive: true,
+          skipPeerDiskScan: true,
+          sharedAudioFiles,
+          signal: abortController.signal,
           projectName: dramaName,
           videoId,
           episodeId,
@@ -188,24 +264,48 @@ export function useSingleSegmentRegen({
       const currentItem = resolveValidCurrentItem(liveSegs, matchesSegment, beforeText, textToUse, updatedSeg);
       if (!currentItem) return null;
 
-      const merged = buildSingleRegenMergedSegment({
-        baseSeg,
-        targetSeg,
-        currentItem,
-        updatedSeg: preserveReturnedAudioEnd(updatedSeg),
-        targetVoiceId,
-        activeSpeed,
-        overrideSpeed,
-        textToUse,
+      return finalizeRegeneratedSegment({
+        baseSeg, targetSeg, currentItem, updatedSeg, targetVoiceId, activeSpeed, overrideSpeed, textToUse,
+        matchesSegment, isCurrent, dramaName, videoId,
       });
-      commitRegeneratedSegment({ merged, matchesSegment, isCurrent, dramaName, videoId });
-      return merged;
     } catch (err) {
       if (!isCurrent()) return { cancelled: true };
+      if (isAbortOrSupersededError(err, abortController)) return { cancelled: true };
       console.error('Failed to regenerate single segment:', err);
       markRegenSegmentError(matchesSegment, isCurrent, err);
       return null;
+    } finally {
+      releaseAbortController();
     }
+  };
+
+  const finalizeRegeneratedSegment = ({
+    baseSeg, targetSeg, currentItem, updatedSeg, targetVoiceId, activeSpeed, overrideSpeed, textToUse,
+    matchesSegment, isCurrent, dramaName, videoId,
+  }) => {
+    const merged = buildSingleRegenMergedSegment({
+      baseSeg,
+      targetSeg,
+      currentItem,
+      updatedSeg: preserveReturnedAudioEnd(updatedSeg),
+      targetVoiceId,
+      activeSpeed,
+      overrideSpeed,
+      textToUse,
+    });
+    const hotSwappedMerged = {
+      ...merged,
+      audioUrl: replaceCacheBuster(merged.audioUrl) || merged.audioUrl,
+    };
+    commitRegeneratedSegment({
+      merged: hotSwappedMerged,
+      oldAudioUrl: baseSeg.audioUrl,
+      matchesSegment,
+      isCurrent,
+      dramaName,
+      videoId,
+    });
+    return hotSwappedMerged;
   };
 
   const preserveReturnedAudioEnd = (updatedSeg) =>
@@ -213,19 +313,28 @@ export function useSingleSegmentRegen({
       ? { ...updatedSeg, audioEndSec: updatedSeg.audioEndSec }
       : updatedSeg;
 
-  const commitRegeneratedSegment = ({ merged, matchesSegment, isCurrent, dramaName, videoId }) => {
+  const commitRegeneratedSegment = ({ merged, oldAudioUrl, matchesSegment, isCurrent, dramaName, videoId }) => {
+    const updatedAt = Date.now();
+    const allUpdatedSegments = (scriptDataRef.current?.segments || []).map((s, i) =>
+      matchesSegment(s, i) ? { ...s, ...merged } : s
+    );
+    if (scriptDataRef.current?.segments) {
+      scriptDataRef.current = { ...scriptDataRef.current, segments: allUpdatedSegments, updatedAt };
+    }
     setScriptData((prev) => {
       if (!prev?.segments || !isCurrent()) return prev;
       const idx = prev.segments.findIndex(matchesSegment);
       if (idx === -1) return prev;
       const nextSegs = [...prev.segments];
       nextSegs[idx] = { ...nextSegs[idx], ...merged };
-      return { ...prev, segments: nextSegs, updatedAt: Date.now() };
+      return { ...prev, segments: nextSegs, updatedAt };
     });
     setAudioGenerated(true);
     invalidateRendered();
 
-    const allUpdatedSegments = (scriptDataRef.current?.segments || []).map((s, i) => (matchesSegment(s, i) ? merged : s));
+    // Immediately hot-swap clip audioUrl in WebAudio/HTMLAudio player cache without waiting for fullAudioUrl.
+    notifySegmentAudioHotSwap({ seriesId, episodeId, oldAudioUrl, merged });
+
     setFullAudioUrl(null);
     setFullAudioPath(null);
     if (!(seriesId && episodeId) && allUpdatedSegments.some((s) => s.audioFile || s.audioPath || s.audioUrl)) {

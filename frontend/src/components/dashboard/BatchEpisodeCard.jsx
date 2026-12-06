@@ -1046,7 +1046,8 @@ function BatchEpisodeCard({
             );
             if (slotDur > 0 && audioDur > 0) {
               measuredFitCount++;
-              if ((audioDur - slotDur) < 0.10 && !seg?.audioTrimmed) {
+              const fitsSlotOrRipple = (audioDur - slotDur) < 0.10 || (isAutoFitted && !seg?.audioOverrun && (seg?.trackRow ?? 0) === 0);
+              if (fitsSlotOrRipple && !seg?.audioTrimmed) {
                 fittedSegCount++;
               }
             }
@@ -1090,8 +1091,8 @@ function BatchEpisodeCard({
                       </div>
                       <div style={{ fontSize: '11px', color: 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {isAutoFitted
-                          ? (storedFitPctText ? `Fit ស្មើ Subtitle ${storedFitPctText}` : 'Fit ស្មើ Subtitle រួចរាល់')
-                          : (hasAnyVoiceForAutoFit ? 'ពន្លឿនឃ្លាលើសឱ្យ Fit Subtitle (ដល់ 2.0x)' : 'រង់ចាំសំឡេង AI ជាមុនសិន')}
+                          ? (storedFitPctText ? `Fit ស្មើ VOICE 1 (${storedFitPctText})` : 'តម្រៀប VOICE 1 រួចរាល់')
+                          : (hasAnyVoiceForAutoFit ? 'ពន្លឿនឃ្លាលើស + តម្រៀប VOICE 1 (ដល់ 1.50x)' : 'រង់ចាំសំឡេង AI ជាមុនសិន')}
                       </div>
                     </div>
                   </div>

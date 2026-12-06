@@ -295,14 +295,21 @@ export function scheduleCrossfadeGainEnvelope(
   }
 }
 
+export const DEFAULT_MAX_CACHED_BUFFERS = 160;
+export const DEFAULT_PRELOAD_LOOKAHEAD_SEC = 45;
+export const DEFAULT_PRELOAD_MAX_CLIPS = 24;
+export const DEFAULT_MAX_CONCURRENT_DECODES = 3;
+export const PRELOAD_THROTTLE_MS = 500;
+
 /**
  * ConCaT-Inspired Bounded AudioBuffer LRU Cache
- * Keeps at most `maxBuffers` decoded AudioBuffer instances in memory (~12MB for 50 clips).
- * Pre-decodes upcoming clips and calculates dead-air leading silence automatically.
+ * Keeps at most `maxBuffers` decoded AudioBuffer instances in memory (~30-60MB for 160 clips).
+ * Pre-decodes upcoming clips with bounded concurrency and calculates leading silence automatically.
  */
 export class AudioBufferLRUCache {
-  constructor(maxBuffers = 50) {
+  constructor(maxBuffers = 160, { maxConcurrent = 3 } = {}) {
     this.maxBuffers = maxBuffers;
+    this.maxConcurrent = Math.max(1, Number(maxConcurrent) || 3);
     this.cache = new Map(); // url -> { buffer, lastUsedMs, leadSkipSec }
     this.inflight = new Map();
     this.failedAt = new Map(); // url -> timestamp ms for short failure backoff
@@ -344,7 +351,7 @@ export class AudioBufferLRUCache {
     });
   }
 
-  async loadAndDecode(url, audioContext) {
+  async loadAndDecode(url, audioContext, { priority = false } = {}) {
     if (!url || !audioContext) return null;
     const existing = this.get(url);
     if (existing) return existing;
@@ -353,9 +360,11 @@ export class AudioBufferLRUCache {
       return this.inflight.get(url);
     }
 
-    // Shared cap across playback, active cue and voice-variant preload callers.
-    // Keep two HTTP connections for speech decoding, leaving capacity for video/BGM.
-    if (this.inflight.size >= 2) return null;
+    // Shared cap across playback, idle pre-warm, and variant preload callers.
+    // Never start more than `maxConcurrent` (default 3) background decodes at once;
+    // active playhead priority clips receive +1 urgent slot so they are never starved.
+    const limit = priority ? this.maxConcurrent + 1 : this.maxConcurrent;
+    if (this.inflight.size >= limit) return null;
 
     const lastFail = this.failedAt.get(url);
     if (lastFail && (performance.now() - lastFail) < 2000) {
@@ -401,6 +410,21 @@ export class AudioBufferLRUCache {
     return promise;
   }
 
+  evictByUrl(url) {
+    if (!url || typeof url !== 'string') return;
+    const baseUrl = url.split('?')[0];
+    for (const key of Array.from(this.cache.keys())) {
+      if (key === url || (baseUrl && key.split('?')[0] === baseUrl)) {
+        this.cache.delete(key);
+      }
+    }
+    for (const key of Array.from(this.failedAt.keys())) {
+      if (key === url || (baseUrl && key.split('?')[0] === baseUrl)) {
+        this.failedAt.delete(key);
+      }
+    }
+  }
+
   cancelPending() {
     this.controller.abort();
     this.controller = new AbortController();
@@ -418,23 +442,80 @@ export class AudioBufferLRUCache {
   }
 }
 
+function stopScheduledNodeItem(item) {
+  if (!item) return;
+  try {
+    item.sourceNode?.stop();
+    item.sourceNode?.disconnect();
+    item.gainNode?.disconnect();
+  } catch (_err) {
+    // Ignore stop errors on already-ended BufferSourceNodes
+  }
+}
+
+function getSegmentWindowBounds(seg) {
+  const start = (typeof seg?.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
+    ? seg.audioStartSec
+    : (typeof seg?.startSec === 'number' && !isNaN(seg.startSec) ? seg.startSec : 0);
+  const rawDur = (typeof seg?.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
+    ? seg.finalAudioDuration
+    : ((typeof seg?.audioDurationSec === 'number' && seg.audioDurationSec > 0)
+      ? seg.audioDurationSec
+      : ((typeof seg?.audioEndSec === 'number' && seg.audioEndSec > start) ? (seg.audioEndSec - start) : 2.5));
+  const end = (typeof seg?.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > start)
+    ? seg.audioEndSec
+    : (start + rawDur);
+  return { start, end };
+}
+
+function collectPreloadCandidates(segments, now, lookaheadSec, maxClips, { seriesId = null, episodeId = null } = {}) {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+  const seenUrls = new Set();
+  const list = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!seg || isSegmentMuted(seg)) continue;
+    const rawUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
+    if (!rawUrl || seenUrls.has(rawUrl)) continue;
+    const { start, end } = getSegmentWindowBounds(seg);
+    const overlapsNow = start <= now && end >= (now - 0.1);
+    const withinLookahead = start >= (now - 1) && start <= (now + lookaheadSec);
+    if (!overlapsNow && !withinLookahead) continue;
+    seenUrls.add(rawUrl);
+    list.push({ seg, s: start, e: end, rawUrl, overlapsNow });
+  }
+  list.sort((a, b) => {
+    if (a.overlapsNow !== b.overlapsNow) return a.overlapsNow ? -1 : 1;
+    return a.s - b.s;
+  });
+  return Number.isFinite(maxClips) && maxClips > 0 ? list.slice(0, maxClips) : list;
+}
+
 /**
  * ConCaT-Inspired Khmer Audio Web Audio Scheduler
  * Replaces imperative 60Hz HTMLAudioElement seek loops with sample-accurate Web Audio scheduling.
  * Video timeline serves as the authoritative master clock.
  */
 export class WebAudioScheduler {
-  constructor({ maxCachedBuffers = 50 } = {}) {
+  constructor({ maxCachedBuffers = DEFAULT_MAX_CACHED_BUFFERS, maxConcurrentDecodes = DEFAULT_MAX_CONCURRENT_DECODES } = {}) {
     this.ctx = null;
     this.masterGain = null;
-    this.lruCache = new AudioBufferLRUCache(maxCachedBuffers);
+    this.lruCache = new AudioBufferLRUCache(maxCachedBuffers, { maxConcurrent: maxConcurrentDecodes });
     this.scheduledNodes = new Map(); // segKey -> { sourceNode, gainNode, segStart, segEnd, startedAtCtx, url }
+    this.pendingAutoScheduleKeys = new Set();
     this.lastVideoTime = 0;
     this.lastPlaybackRate = 1.0;
     this.lastAudioDriftMs = 0;
     this.suspendedSinceMs = null;
     this.lastMasterGainParam = null;
     this.lastMasterGainValue = null;
+    this.lastPreloadMs = -Infinity;
+    this.isPlaybackActive = false;
+    this.lastSyncArgs = null;
+    this.lastSyncPerfMs = 0;
+    this.resumePromise = null;
+    this.idlePrewarmToken = 0;
+    this.idlePrewarmCancel = null;
   }
 
   isBlockedBySuspendedContext() {
@@ -450,10 +531,29 @@ export class WebAudioScheduler {
     return typeof window !== 'undefined' && Boolean(window.AudioContext || window.webkitAudioContext);
   }
 
+  requestContextResume(ctx) {
+    if (!ctx || ctx.state !== 'suspended' || typeof ctx.resume !== 'function') return null;
+    if (this.resumePromise) return this.resumePromise;
+    const p = Promise.resolve(ctx.resume())
+      .then(() => {
+        this.resumePromise = null;
+        if (this.isPlaybackActive && this.ctx === ctx && ctx.state === 'running' && this.lastSyncArgs) {
+          this.suspendedSinceMs = null;
+          const liveNow = this.estimateLiveTimelineNow();
+          this.syncAtTimelineTime({ ...this.lastSyncArgs, timelineNow: liveNow });
+        }
+      })
+      .catch(() => {
+        this.resumePromise = null;
+      });
+    this.resumePromise = p;
+    return p;
+  }
+
   ensureContext() {
     if (this.ctx && this.ctx.state !== 'closed') {
       if (this.ctx.state === 'suspended') {
-        this.ctx.resume?.()?.catch?.(() => {});
+        this.requestContextResume(this.ctx);
       }
       return this.ctx;
     }
@@ -465,9 +565,24 @@ export class WebAudioScheduler {
       this.masterGain.connect(this.ctx.destination);
     }
     if (this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
+      this.requestContextResume(this.ctx);
     }
     return this.ctx;
+  }
+
+  estimateLiveTimelineNow() {
+    const liveGetter = this.lastSyncArgs?.getLiveTimelineNow;
+    if (typeof liveGetter === 'function') {
+      try {
+        const measured = liveGetter();
+        if (Number.isFinite(measured) && measured >= 0) return measured;
+      } catch (_err) {
+        // Fall back to clock extrapolation below
+      }
+    }
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const elapsedWallSec = this.lastSyncPerfMs > 0 ? Math.max(0, (nowPerf - this.lastSyncPerfMs) / 1000) : 0;
+    return this.lastVideoTime + (elapsedWallSec * this.lastPlaybackRate);
   }
 
   setMasterVolume(volume, isMuted = false) {
@@ -483,17 +598,43 @@ export class WebAudioScheduler {
     } catch (_) {}
   }
 
+  hotSwapSegmentAudio({ segmentId = null, segmentUid = null, oldAudioUrl = null, newAudioUrl = null } = {}) {
+    if (oldAudioUrl) this.lruCache.evictByUrl(oldAudioUrl);
+    if (newAudioUrl) this.lruCache.evictByUrl(newAudioUrl);
+
+    const targetKeys = new Set();
+    if (segmentUid !== null && segmentUid !== undefined) targetKeys.add(String(segmentUid));
+    if (segmentId !== null && segmentId !== undefined) targetKeys.add(String(segmentId));
+    const oldBase = typeof oldAudioUrl === 'string' ? oldAudioUrl.split('?')[0] : null;
+
+    for (const [key, item] of Array.from(this.scheduledNodes.entries())) {
+      const itemBase = typeof item?.url === 'string' ? item.url.split('?')[0] : null;
+      if (targetKeys.has(key) || (oldAudioUrl && item?.url === oldAudioUrl) || (oldBase && itemBase === oldBase)) {
+        stopScheduledNodeItem(item);
+        this.scheduledNodes.delete(key);
+      }
+    }
+
+    if (newAudioUrl && this.ctx && this.ctx.state !== 'closed') {
+      void this.lruCache.loadAndDecode(newAudioUrl, this.ctx, { priority: true });
+    }
+  }
+
+  cancelIdlePrewarm() {
+    this.idlePrewarmToken += 1;
+    if (typeof this.idlePrewarmCancel === 'function') {
+      try { this.idlePrewarmCancel(); } catch (_err) {}
+    }
+    this.idlePrewarmCancel = null;
+  }
+
   stopAll() {
-    for (const [key, item] of this.scheduledNodes.entries()) {
-      try {
-        if (item.sourceNode) {
-          item.sourceNode.stop();
-          item.sourceNode.disconnect();
-        }
-        if (item.gainNode) {
-          item.gainNode.disconnect();
-        }
-      } catch (_) {}
+    this.isPlaybackActive = false;
+    this.lastSyncArgs = null;
+    this.pendingAutoScheduleKeys.clear();
+    this.cancelIdlePrewarm();
+    for (const item of this.scheduledNodes.values()) {
+      stopScheduledNodeItem(item);
     }
     this.scheduledNodes.clear();
     this.suspendedSinceMs = null;
@@ -501,24 +642,159 @@ export class WebAudioScheduler {
 
   /**
    * Pre-warm / pre-decode upcoming segment buffers into LRU cache.
+   * Throttled to at most once per 500ms (unless force=true) and bounded to max 3 concurrent decodes.
    */
-  preloadUpcoming(segments = [], now = 0, lookaheadSec = 15, { seriesId = null, episodeId = null } = {}) {
+  preloadUpcoming(
+    segments = [],
+    now = 0,
+    lookaheadSec = DEFAULT_PRELOAD_LOOKAHEAD_SEC,
+    {
+      seriesId = null,
+      episodeId = null,
+      maxClips = DEFAULT_PRELOAD_MAX_CLIPS,
+      force = false,
+      throttleMs = PRELOAD_THROTTLE_MS,
+    } = {}
+  ) {
     const ctx = this.ensureContext();
-    if (!ctx) return;
+    if (!ctx) return 0;
 
-    const upcoming = segments
-      .map((seg) => {
-        const s = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec)) ? seg.audioStartSec : (seg.startSec || 0);
-        const rawUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
-        return { seg, s, rawUrl };
-      })
-      .filter(({ seg, s, rawUrl }) => !isSegmentMuted(seg) && rawUrl && s >= (now - 1) && s <= (now + lookaheadSec))
-      .sort((a, b) => a.s - b.s);
-
-    for (const { rawUrl } of upcoming) {
-      if (this.lruCache.inflight.size >= 2) break;
-      if (!this.lruCache.has(rawUrl)) this.lruCache.loadAndDecode(rawUrl, ctx);
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!force && (nowPerf - this.lastPreloadMs) < throttleMs) {
+      return 0;
     }
+    this.lastPreloadMs = nowPerf;
+
+    const upcoming = collectPreloadCandidates(segments, now, lookaheadSec, maxClips, { seriesId, episodeId });
+    let started = 0;
+    for (const { rawUrl } of upcoming) {
+      if (this.lruCache.inflight.size >= this.lruCache.maxConcurrent) break;
+      if (!this.lruCache.has(rawUrl) && !this.lruCache.inflight.has(rawUrl)) {
+        this.lruCache.loadAndDecode(rawUrl, ctx);
+        started += 1;
+      }
+    }
+    return started;
+  }
+
+  /**
+   * Priority preload on seek, click, or episode load: immediately pre-decodes the active clip
+   * at `centerTime` plus the next `nextCount` (default 6) upcoming clips in bounded batches.
+   */
+  preloadPriorityWindow(
+    segments = [],
+    centerTime = 0,
+    { seriesId = null, episodeId = null, nextCount = 6, lookaheadSec = DEFAULT_PRELOAD_LOOKAHEAD_SEC } = {}
+  ) {
+    const ctx = this.ensureContext();
+    if (!ctx) return 0;
+    const candidates = collectPreloadCandidates(
+      segments,
+      centerTime,
+      Math.max(lookaheadSec, 60),
+      nextCount + 1,
+      { seriesId, episodeId }
+    );
+    const queue = candidates
+      .filter(({ rawUrl }) => !this.lruCache.has(rawUrl))
+      .map(({ rawUrl, overlapsNow }) => ({ rawUrl, overlapsNow }));
+
+    if (queue.length === 0) return 0;
+    this.lastPreloadMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    let cursor = 0;
+    let started = 0;
+
+    const pump = () => {
+      while (cursor < queue.length && this.lruCache.inflight.size < this.lruCache.maxConcurrent) {
+        const item = queue[cursor++];
+        if (this.lruCache.has(item.rawUrl) || this.lruCache.inflight.has(item.rawUrl)) continue;
+        const p = this.lruCache.loadAndDecode(item.rawUrl, ctx, { priority: item.overlapsNow });
+        started += 1;
+        if (p && typeof p.finally === 'function') {
+          p.finally(() => {
+            if (this.ctx === ctx && cursor < queue.length) pump();
+          });
+        }
+      }
+    };
+
+    pump();
+    return started;
+  }
+
+  /**
+   * Quietly pre-warm upcoming segment buffers in small staggered idle chunks (2-3 clips per batch)
+   * when paused or when an episode opens, without ever blocking the main UI thread.
+   */
+  scheduleIdlePrewarm(
+    segments = [],
+    centerTime = 0,
+    {
+      seriesId = null,
+      episodeId = null,
+      batchSize = 2,
+      maxClips = DEFAULT_PRELOAD_MAX_CLIPS,
+      lookaheadSec = DEFAULT_PRELOAD_LOOKAHEAD_SEC,
+      shouldPause = null,
+    } = {}
+  ) {
+    this.cancelIdlePrewarm();
+    const ctx = this.ensureContext();
+    if (!ctx || !Array.isArray(segments) || segments.length === 0) return;
+
+    const token = this.idlePrewarmToken;
+    const safeBatchSize = Math.max(1, Math.min(this.lruCache.maxConcurrent, Number(batchSize) || 2));
+    const candidates = collectPreloadCandidates(segments, centerTime, lookaheadSec, maxClips, { seriesId, episodeId })
+      .filter(({ rawUrl }) => !this.lruCache.has(rawUrl));
+    if (candidates.length === 0) return;
+
+    let cursor = 0;
+    const scheduleNext = (delayMs = 80) => {
+      if (token !== this.idlePrewarmToken || cursor >= candidates.length) {
+        this.idlePrewarmCancel = null;
+        return;
+      }
+      if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+        const idleId = window.requestIdleCallback(() => runBatch(), { timeout: Math.max(250, delayMs) });
+        this.idlePrewarmCancel = () => window.cancelIdleCallback?.(idleId);
+      } else {
+        const tid = setTimeout(() => runBatch(), delayMs);
+        if (typeof tid?.unref === 'function') tid.unref();
+        this.idlePrewarmCancel = () => clearTimeout(tid);
+      }
+    };
+
+    const runBatch = () => {
+      if (token !== this.idlePrewarmToken || !this.ctx || this.ctx.state === 'closed') return;
+      if (typeof shouldPause === 'function' && shouldPause()) {
+        scheduleNext(300);
+        return;
+      }
+
+      const promises = [];
+      let launched = 0;
+      while (cursor < candidates.length && launched < safeBatchSize && this.lruCache.inflight.size < this.lruCache.maxConcurrent) {
+        const { rawUrl } = candidates[cursor++];
+        if (this.lruCache.has(rawUrl) || this.lruCache.inflight.has(rawUrl)) continue;
+        const p = this.lruCache.loadAndDecode(rawUrl, this.ctx);
+        if (p) {
+          promises.push(p);
+          launched += 1;
+        }
+      }
+
+      if (cursor >= candidates.length) {
+        this.idlePrewarmCancel = null;
+        return;
+      }
+      if (promises.length > 0) {
+        Promise.allSettled(promises).then(() => scheduleNext(120));
+      } else {
+        scheduleNext(200);
+      }
+    };
+
+    scheduleNext(60);
   }
 
   /**
@@ -550,8 +826,101 @@ export class WebAudioScheduler {
   }
 
   /**
+   * Schedule a decoded AudioBuffer onto a fresh BufferSourceNode + GainNode crossfade envelope.
+   * Shared by both synchronous sync ticks and async decode-completion immediate auto-scheduling.
+   */
+  scheduleDecodedSegmentNode({
+    ctx,
+    audioBuffer,
+    segKey,
+    segStart,
+    playbackEnd,
+    effectiveSegEnd,
+    baseOffset,
+    timelineNow,
+    effectiveRate,
+    segmentRate,
+    segmentPlaybackRate,
+    crossfadePlan,
+    crossfadeSig,
+    targetVol,
+    playbackSignature,
+    rawUrl,
+  }) {
+    if (!ctx || !audioBuffer || !this.masterGain) return false;
+    try {
+      const sourceNode = ctx.createBufferSource();
+      sourceNode.buffer = audioBuffer;
+      sourceNode.playbackRate.setValueAtTime(segmentPlaybackRate, ctx.currentTime);
+
+      const gainNode = ctx.createGain();
+      scheduleCrossfadeGainEnvelope(gainNode.gain, {
+        ctxNow: ctx.currentTime,
+        timelineNow,
+        segStart,
+        playbackRate: effectiveRate,
+        plan: crossfadePlan,
+        targetGain: targetVol,
+      });
+
+      sourceNode.connect(gainNode);
+      gainNode.connect(this.masterGain);
+
+      const timeDelta = segStart - timelineNow;
+      if (timeDelta > 0) {
+        const startAtCtx = ctx.currentTime + (timeDelta / effectiveRate);
+        const durationLimit = Math.min(audioBuffer.duration - baseOffset, (playbackEnd - segStart) * segmentRate);
+        if (durationLimit > 0.02) {
+          sourceNode.start(startAtCtx, baseOffset, durationLimit);
+          this.scheduledNodes.set(segKey, {
+            sourceNode,
+            gainNode,
+            segStart,
+            segEnd: playbackEnd,
+            rawSegEnd: effectiveSegEnd,
+            startedAtCtx: startAtCtx,
+            lastResyncMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+            crossfadeSig,
+            playbackSignature,
+            url: rawUrl,
+          });
+          return true;
+        }
+      } else {
+        const elapsedSec = timelineNow - segStart;
+        const playOffset = baseOffset + elapsedSec * segmentRate;
+        const remainingSec = Math.min(audioBuffer.duration - playOffset, (playbackEnd - timelineNow) * segmentRate);
+        if (playOffset < audioBuffer.duration && remainingSec > 0.02) {
+          sourceNode.start(ctx.currentTime, playOffset, remainingSec);
+          this.scheduledNodes.set(segKey, {
+            sourceNode,
+            gainNode,
+            segStart,
+            segEnd: playbackEnd,
+            rawSegEnd: effectiveSegEnd,
+            startedAtCtx: ctx.currentTime - (elapsedSec / effectiveRate),
+            lastResyncMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+            crossfadeSig,
+            playbackSignature,
+            url: rawUrl,
+          });
+          this.lastAudioDriftMs = 0;
+          return true;
+        }
+      }
+      sourceNode.disconnect();
+      gainNode.disconnect();
+      return false;
+    } catch (err) {
+      console.warn('[WebAudioScheduler] schedule error:', err);
+      return false;
+    }
+  }
+
+  /**
    * Authoritative timeline sync tick (called from RAF or video timeupdate).
-   * Schedules near-future narration segments (~1.5s - 2.5s lookahead) with sample-accurate Web Audio timing.
+   * Schedules near-future narration segments (~2.2s lookahead) with sample-accurate Web Audio timing,
+   * auto-schedules late-decoded clips immediately upon decode completion, and throttles lookahead preloads.
    */
   syncAtTimelineTime({
     timelineNow = 0,
@@ -563,28 +932,46 @@ export class WebAudioScheduler {
     khmerVolume = 1.0,
     isKhmerMuted = false,
     lookaheadSec = 2.2,
+    getLiveTimelineNow = null,
   } = {}) {
     const ctx = this.ensureContext();
     if (!ctx) return;
+
+    const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const effectiveRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1.0;
+    this.isPlaybackActive = true;
+    this.lastVideoTime = timelineNow;
+    this.lastPlaybackRate = effectiveRate;
+    this.lastSyncPerfMs = nowPerf;
+    this.lastSyncArgs = {
+      timelineNow,
+      playbackRate: effectiveRate,
+      segments,
+      seriesId,
+      episodeId,
+      htmlAudioOnlyKeys,
+      khmerVolume,
+      isKhmerMuted,
+      lookaheadSec,
+      getLiveTimelineNow,
+    };
+
     const htmlAudioOnlyKeySet = new Set(htmlAudioOnlyKeys);
 
     // Guard against suspended AudioContext (e.g. autoplay policy / device suspend):
     // Do NOT schedule BufferSourceNodes while ctx.currentTime is frozen at 0 (which causes
-    // a silent 90ms drift-destroy thrash loop). Keep pre-decoding upcoming clips and wait for resume.
+    // a silent drift-destroy thrash loop). Resume cleanly (auto-triggering sync when running)
+    // and pre-decode upcoming clips in the background.
     if (ctx.state === 'suspended') {
       if (this.suspendedSinceMs === null) {
-        this.suspendedSinceMs = performance.now();
+        this.suspendedSinceMs = nowPerf;
       }
-      ctx.resume?.()?.catch?.(() => {});
-      this.preloadUpcoming(segments, timelineNow, lookaheadSec, { seriesId, episodeId });
+      this.requestContextResume(ctx);
+      this.preloadUpcoming(segments, timelineNow, DEFAULT_PRELOAD_LOOKAHEAD_SEC, { seriesId, episodeId });
       return;
     }
     this.suspendedSinceMs = null;
 
-    this.lastVideoTime = timelineNow;
-    // Keep the video timeline as the clock; each segment's relative speed is applied to its source node.
-    const effectiveRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1.0;
-    this.lastPlaybackRate = effectiveRate;
     // Scale lookahead and drift tolerance with playbackRate so 3x/4x frame steps (125-166ms/frame)
     // never exceed a fixed 90ms threshold and repeatedly stop/restart the same voice clip.
     const effectiveLookahead = Math.min(10, Math.max(lookaheadSec, 2.0 * effectiveRate));
@@ -646,12 +1033,15 @@ export class WebAudioScheduler {
         activeKeyMap.set(key, { segStart: sStart, segEnd: sEnd, url: sUrl, playbackSignature });
         segMetaByIdx.set(idx, {
           key,
+          seg,
           segStart: sStart,
           segEnd: sEnd,
           durSec: effectiveDur,
           url: sUrl,
           cachedEntry,
+          rawOffset,
           baseOffset,
+          sTrimmed,
           segmentRate,
           playbackSignature,
         });
@@ -684,11 +1074,7 @@ export class WebAudioScheduler {
       const isPastOrSeeked = timelineNow > (item.segEnd + 0.15) || timelineNow < (item.segStart - (effectiveLookahead + 0.5));
 
       if (isDeletedOrMuted || isMovedOrModified || isPastOrSeeked) {
-        try {
-          item.sourceNode.stop();
-          item.sourceNode.disconnect();
-          item.gainNode.disconnect();
-        } catch (_) {}
+        stopScheduledNodeItem(item);
         this.scheduledNodes.delete(key);
       }
     }
@@ -701,12 +1087,7 @@ export class WebAudioScheduler {
       if (isSegmentMuted(seg)) {
         const segKey = String(seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx));
         if (this.scheduledNodes.has(segKey)) {
-          const item = this.scheduledNodes.get(segKey);
-          try {
-            item.sourceNode.stop();
-            item.sourceNode.disconnect();
-            item.gainNode.disconnect();
-          } catch (_) {}
+          stopScheduledNodeItem(this.scheduledNodes.get(segKey));
           this.scheduledNodes.delete(segKey);
         }
         continue;
@@ -721,20 +1102,17 @@ export class WebAudioScheduler {
         segEnd: effectiveSegEnd,
         url: rawUrl,
         cachedEntry,
+        rawOffset,
         baseOffset,
+        sTrimmed,
         segmentRate,
         playbackSignature,
       } = meta;
       const segmentPlaybackRate = effectiveRate * segmentRate;
 
       if (htmlAudioOnlyKeySet.has(segKey)) {
-        const item = this.scheduledNodes.get(segKey);
-        if (item) {
-          try {
-            item.sourceNode.stop();
-            item.sourceNode.disconnect();
-            item.gainNode.disconnect();
-          } catch (_) {}
+        if (this.scheduledNodes.has(segKey)) {
+          stopScheduledNodeItem(this.scheduledNodes.get(segKey));
           this.scheduledNodes.delete(segKey);
         }
         continue;
@@ -754,24 +1132,12 @@ export class WebAudioScheduler {
       // Once clip has faded completely to 0% or finished playing, stop cleanly
       if (timelineNow >= playbackEnd) {
         if (this.scheduledNodes.has(segKey)) {
-          const item = this.scheduledNodes.get(segKey);
-          try {
-            item.sourceNode.stop();
-            item.sourceNode.disconnect();
-            item.gainNode.disconnect();
-          } catch (_) {}
+          stopScheduledNodeItem(this.scheduledNodes.get(segKey));
           this.scheduledNodes.delete(segKey);
         }
         continue;
       }
 
-      if (!cachedEntry) {
-        // Trigger pre-decode if not yet in cache
-        this.lruCache.loadAndDecode(rawUrl, ctx);
-        continue;
-      }
-
-      const audioBuffer = cachedEntry.buffer;
       const crossfadeSig = [
         crossfadePlan.fadeIn ? `${crossfadePlan.fadeIn.startSec.toFixed(3)}:${crossfadePlan.fadeIn.durSec.toFixed(3)}` : 'none',
         crossfadePlan.fadeOut ? `${crossfadePlan.fadeOut.startSec.toFixed(3)}:${crossfadePlan.fadeOut.durSec.toFixed(3)}` : 'none',
@@ -780,6 +1146,57 @@ export class WebAudioScheduler {
         targetVol.toFixed(3),
       ].join('|');
 
+      if (!cachedEntry) {
+        // Priority decode for active/imminent clip AND immediately auto-schedule on decode completion
+        // if playback is still running inside this clip's active window (zero missed clips!)
+        const isImmediate = segStart <= (timelineNow + 1.5);
+        const decodePromise = this.lruCache.loadAndDecode(rawUrl, ctx, { priority: isImmediate });
+        if (decodePromise && typeof decodePromise.then === 'function' && !this.pendingAutoScheduleKeys.has(segKey)) {
+          this.pendingAutoScheduleKeys.add(segKey);
+          decodePromise.then((entry) => {
+            this.pendingAutoScheduleKeys.delete(segKey);
+            if (!entry?.buffer || !this.isPlaybackActive || this.ctx !== ctx || ctx.state !== 'running') return;
+            if (this.scheduledNodes.has(segKey)) return;
+
+            const liveNow = this.estimateLiveTimelineNow();
+            const decodedLeadSkip = (rawOffset === 0 && !seg.userTrimmed) ? (entry.leadSkipSec || 0) : 0;
+            const decodedBaseOffset = rawOffset + decodedLeadSkip;
+            let decodedEnd = effectiveSegEnd;
+            if (!sTrimmed && !(typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0) &&
+                Number.isFinite(entry.buffer.duration) && entry.buffer.duration > decodedBaseOffset + 0.02) {
+              decodedEnd = segStart + Math.max(0.05, (entry.buffer.duration - decodedBaseOffset) / segmentRate);
+            }
+            const hardCappedEnd = crossfadePlan.fadeOut
+              ? Math.min(decodedEnd, crossfadePlan.fadeOut.endSec)
+              : decodedEnd;
+
+            if (liveNow >= (segStart - 0.1) && liveNow < (hardCappedEnd - 0.05)) {
+              this.scheduleDecodedSegmentNode({
+                ctx,
+                audioBuffer: entry.buffer,
+                segKey,
+                segStart,
+                playbackEnd: hardCappedEnd,
+                effectiveSegEnd: decodedEnd,
+                baseOffset: decodedBaseOffset,
+                timelineNow: liveNow,
+                effectiveRate: this.lastPlaybackRate || effectiveRate,
+                segmentRate,
+                segmentPlaybackRate: (this.lastPlaybackRate || effectiveRate) * segmentRate,
+                crossfadePlan,
+                crossfadeSig,
+                targetVol,
+                playbackSignature,
+                rawUrl,
+              });
+            }
+          });
+        }
+        continue;
+      }
+
+      const audioBuffer = cachedEntry.buffer;
+
       // If already scheduled, preserve running GainNode automation unless envelope/rate changed, and check drift
       if (this.scheduledNodes.has(segKey)) {
         const item = this.scheduledNodes.get(segKey);
@@ -787,11 +1204,7 @@ export class WebAudioScheduler {
 
         // If segment moved, trimmed, or URL changed, cancel old node and reschedule cleanly
         if (Math.abs(item.segStart - segStart) > 0.025 || Math.abs(itemRawEnd - effectiveSegEnd) > 0.060 || item.url !== rawUrl) {
-          try {
-            item.sourceNode.stop();
-            item.sourceNode.disconnect();
-            item.gainNode.disconnect();
-          } catch (_) {}
+          stopScheduledNodeItem(item);
           this.scheduledNodes.delete(segKey);
           // Fall through to schedule new BufferSourceNode below
         } else {
@@ -821,13 +1234,8 @@ export class WebAudioScheduler {
             this.lastAudioDriftMs = Math.round(driftSec * 1000);
 
             // Rate-aware drift re-align with cooldown so 3x/4x frame steps never thrash/replay clips
-            const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
             if (Math.abs(driftSec) > driftThresholdSec && (nowPerf - (item.lastResyncMs || 0)) >= 250) {
-              try {
-                item.sourceNode.stop();
-                item.sourceNode.disconnect();
-                item.gainNode.disconnect();
-              } catch (_) {}
+              stopScheduledNodeItem(item);
               this.scheduledNodes.delete(segKey);
               // Will re-schedule in the block below
             } else {
@@ -840,72 +1248,32 @@ export class WebAudioScheduler {
       }
 
       // Schedule new BufferSourceNode with sample-accurate GainNode crossfade automation
-      try {
-        const sourceNode = ctx.createBufferSource();
-        sourceNode.buffer = audioBuffer;
-        sourceNode.playbackRate.setValueAtTime(segmentPlaybackRate, ctx.currentTime);
-
-        const gainNode = ctx.createGain();
-        scheduleCrossfadeGainEnvelope(gainNode.gain, {
-          ctxNow: ctx.currentTime,
-          timelineNow,
-          segStart,
-          playbackRate: effectiveRate,
-          plan: crossfadePlan,
-          targetGain: targetVol,
-        });
-
-        sourceNode.connect(gainNode);
-        gainNode.connect(this.masterGain);
-
-        const timeDelta = segStart - timelineNow;
-
-        if (timeDelta > 0) {
-          // Starts in the near future
-          const startAtCtx = ctx.currentTime + (timeDelta / effectiveRate);
-          const durationLimit = Math.min(audioBuffer.duration - baseOffset, (playbackEnd - segStart) * segmentRate);
-          if (durationLimit > 0.02) {
-            sourceNode.start(startAtCtx, baseOffset, durationLimit);
-            this.scheduledNodes.set(segKey, {
-              sourceNode,
-              gainNode,
-              segStart,
-              segEnd: playbackEnd,
-              rawSegEnd: effectiveSegEnd,
-              startedAtCtx: startAtCtx,
-              lastResyncMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
-              crossfadeSig,
-              playbackSignature,
-              url: rawUrl,
-            });
-          }
-        } else {
-          // Segment should be actively playing right now
-          const elapsedSec = (timelineNow - segStart);
-          const playOffset = baseOffset + elapsedSec * segmentRate;
-          const remainingSec = Math.min(audioBuffer.duration - playOffset, (playbackEnd - timelineNow) * segmentRate);
-
-          if (playOffset < audioBuffer.duration && remainingSec > 0.02) {
-            sourceNode.start(ctx.currentTime, playOffset, remainingSec);
-            this.scheduledNodes.set(segKey, {
-              sourceNode,
-              gainNode,
-              segStart,
-              segEnd: playbackEnd,
-              rawSegEnd: effectiveSegEnd,
-              startedAtCtx: ctx.currentTime - (elapsedSec / effectiveRate),
-              lastResyncMs: typeof performance !== 'undefined' ? performance.now() : Date.now(),
-              crossfadeSig,
-              playbackSignature,
-              url: rawUrl,
-            });
-            this.lastAudioDriftMs = 0;
-          }
-        }
-      } catch (err) {
-        console.warn('[WebAudioScheduler] schedule error:', err);
-      }
+      this.scheduleDecodedSegmentNode({
+        ctx,
+        audioBuffer,
+        segKey,
+        segStart,
+        playbackEnd,
+        effectiveSegEnd,
+        baseOffset,
+        timelineNow,
+        effectiveRate,
+        segmentRate,
+        segmentPlaybackRate,
+        crossfadePlan,
+        crossfadeSig,
+        targetVol,
+        playbackSignature,
+        rawUrl,
+      });
     }
+
+    // Keep upcoming 45s / 24 clips smoothly pre-decoded (throttled to <= 1 call / 500ms, max 3 concurrent)
+    this.preloadUpcoming(segments, timelineNow, DEFAULT_PRELOAD_LOOKAHEAD_SEC, {
+      seriesId,
+      episodeId,
+      maxClips: DEFAULT_PRELOAD_MAX_CLIPS,
+    });
   }
 
   getDiagnostics() {

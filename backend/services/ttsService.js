@@ -91,7 +91,7 @@ function sleepWithJitter(attempt, baseMs = 600) {
  * Validate that a generated TTS audio file exists, has sufficient byte size,
  * and contains decodable audio via FFprobe
  */
-async function validateTtsAudioFile(filePath) {
+async function validateTtsAudioFile(filePath, timing = null) {
   if (!filePath || !fs.existsSync(filePath)) {
     throw new Error(`TTS audio file does not exist: ${filePath}`);
   }
@@ -99,7 +99,9 @@ async function validateTtsAudioFile(filePath) {
   if (stat.size < 250) {
     throw new Error(`TTS audio file is too small (${stat.size} bytes < 250 bytes): ${filePath}`);
   }
+  const probeStart = Date.now();
   const duration = await getMediaDuration(filePath);
+  if (timing) timing.ffprobeMs += Date.now() - probeStart;
   if (!duration || duration < 0.10) {
     throw new Error(`TTS audio duration is invalid or too short (${duration || 0}s < 0.10s): ${filePath}`);
   }
@@ -316,8 +318,14 @@ function computeMasterAudioSignature(syncSegments = []) {
         ? s.startSec.toFixed(3)
         : (typeof s.start === "number" ? s.start.toFixed(3) : '0.000'));
     const offset = (typeof s.audioOffset === "number" && !isNaN(s.audioOffset)) ? s.audioOffset.toFixed(3) : "0.000";
+    const speedToken = Number.isFinite(Number(s.speed ?? s.appliedSpeed))
+      ? Number(s.speed ?? s.appliedSpeed).toFixed(2)
+      : "1.00";
+    const fileSpeedToken = Number.isFinite(Number(s.audioFileSpeed))
+      ? Number(s.audioFileSpeed).toFixed(2)
+      : "1.00";
     const sig = s.audioSignature || '';
-    return `${segId}:${fileName}:${startSec}:${offset}:${sig}`;
+    return `${segId}:${fileName}:${startSec}:${offset}:${speedToken}/${fileSpeedToken}:${sig}`;
   });
   return crypto.createHash('sha256')
     .update(canonicalEntries.join('\n'))
@@ -600,7 +608,7 @@ let msEdgeRateLimitCooldownUntil = 0;
 let edgeRateLimitStreak = 0;
 const edgeQueue = createTtsQueue({
   concurrency: getConfiguredTtsConcurrency(),
-  interactiveWaitMs: 30000,
+  interactiveWaitMs: 7000,
   isNetworkError: err => err?.code !== 'TTS_BUSY' && err?.code !== 'TTS_CANCELLED' && isTransientTtsError(err),
   getCooldownError: () => edgeTtsRateLimitCooldownUntil > Date.now() ? createEdgeCooldownError() : null,
   onTiming: ({ interactive, queueMs, providerMs, retryCount, active, limit, maxConcurrency }) => console.log(`[TTS timing] ${interactive ? 'single' : 'batch'} queue=${queueMs}ms provider=${providerMs}ms retry=${retryCount} active=${active} limit=${limit}/${maxConcurrency}`),
@@ -653,7 +661,8 @@ async function synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch,
     throw Object.assign(new Error('TTS request cancelled'), { code: 'TTS_CANCELLED' });
   }
   const defaultBudgetMs = options.batch === true ? 6000 : 5000;
-  const budgetMs = Math.max(100, Math.min(11000, Number(options.interactiveBudgetMs) || defaultBudgetMs));
+  const maxBudgetMs = options.batch === true ? 11000 : 7000;
+  const budgetMs = Math.max(100, Math.min(maxBudgetMs, Number(options.interactiveBudgetMs) || defaultBudgetMs));
   const tts = new MsEdgeTTS({ connectionTimeoutMs: budgetMs, synthesisTimeoutMs: budgetMs });
   const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
   let audioStream, writeStream, timer, expired = false;
@@ -676,7 +685,7 @@ async function synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch,
         audioStream.once('error', reject);
         audioStream.pipe(writeStream);
       });
-      if (!expired) await validateTtsAudioFile(tempPath);
+      if (!expired) await validateTtsAudioFile(tempPath, options._timing);
     })();
     // Prevent unhandledRejection when timeout wins Promise.race and close() aborts in-flight streams.
     workPromise.catch(() => {});
@@ -763,7 +772,7 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
   if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
   const isBatch = options.batch === true;
   const primaryBudgetMs = Number(options.interactiveBudgetMs) || (isBatch ? 6000 : 5000);
-  const fallbackTimeoutMs = isBatch ? 12000 : 5000;
+  const fallbackTimeoutMs = isBatch ? 12000 : 7000;
   const hasPythonFallback = isEdgeTtsCliAvailable();
 
   // While Node WebSocket host (api.msedgeservices.com) is in brief 429 cooldown, skip straight to Python worker/CLI.
@@ -773,7 +782,7 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
         ...options,
         pythonMaxAttempts: isBatch ? 1 : 2,
         pythonPerAttemptMs: fallbackTimeoutMs,
-        pythonBudgetMs: isBatch ? fallbackTimeoutMs + 2500 : fallbackTimeoutMs * 2 + 1000,
+        pythonBudgetMs: isBatch ? fallbackTimeoutMs + 2500 : 14500,
       });
     } catch (pyErr) {
       const normalizedPy = normalizeEdgeError(pyErr);
@@ -864,7 +873,7 @@ async function synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, p
   const isBatch = options.batch === true;
   const perAttemptCapMs = Number(options.pythonPerAttemptMs) || (isBatch ? 12000 : 5000);
   const maxAttempts = Number(options.pythonMaxAttempts) || (isBatch ? 3 : 2);
-  const totalBudgetMs = Number(options.pythonBudgetMs) || (isBatch ? 40000 : 11500);
+  const totalBudgetMs = Number(options.pythonBudgetMs) || (isBatch ? 40000 : 14500);
   const startedAt = Date.now();
   try {
     let attemptText = text;
@@ -917,7 +926,7 @@ async function synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, p
     if (options.signal?.aborted) {
       throw Object.assign(new Error('TTS request cancelled'), { code: 'TTS_CANCELLED' });
     }
-    await validateTtsAudioFile(tempPath);
+    await validateTtsAudioFile(tempPath, options._timing);
     if (options.signal?.aborted) {
       throw Object.assign(new Error('TTS request cancelled'), { code: 'TTS_CANCELLED' });
     }
@@ -1189,6 +1198,13 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
     throw err;
   }
   const { autoStretch = true, maxSpeed = DEFAULT_AUTO_STRETCH_MAX_SPEED, pitch = "+0Hz" } = options;
+  const timing = options._timing && typeof options._timing === "object" ? options._timing : null;
+  const measureDuration = async (filePath) => {
+    const t0 = Date.now();
+    const dur = await getMediaDuration(filePath);
+    if (timing) timing.ffprobeMs += Date.now() - t0;
+    return dur;
+  };
   const safeMaxAutoSpeed = Math.min(
     HARD_MAX_AUTO_STRETCH_SPEED,
     Math.max(1.0, Number(maxSpeed) || DEFAULT_AUTO_STRETCH_MAX_SPEED)
@@ -1418,7 +1434,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
     try {
       const cachedDur = (typeof cacheProvMeta?.audioDurationSec === "number" && cacheProvMeta.audioDurationSec > 0)
         ? cacheProvMeta.audioDurationSec
-        : (await getMediaDuration(cacheCandidatePath));
+        : (await measureDuration(cacheCandidatePath));
       if (cachedDur && cachedDur > 0) {
         outputPath = cacheCandidatePath;
         fileName = path.basename(cacheCandidatePath);
@@ -1431,6 +1447,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
         actualVoiceId = cacheProvMeta?.actualVoiceId || voiceId;
         voiceMatchesRequested = actualVoiceId === voiceId;
         usedCache = true;
+        if (timing) timing.cacheHit = true;
         console.log(`[TTSService] ⚡ Reusing provenance-verified cached audio for segment #${segment.id || 'N/A'} (${deliveryType}, voice=${actualVoiceId}, rate=${rate}): ${fileName}`);
       }
     } catch (_) { }
@@ -1557,9 +1574,11 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
       if (options.forceRegen || !hasVerifiedThoughtBase) {
         // Always synthesize natural 1.0x speech (+0%) so exact speed is applied once via FFmpeg atempo (zero stacking/prosody drift)
         const synthMeta = {};
+        const ttsStartMs = Date.now();
+        const probeBeforeTts = timing ? timing.ffprobeMs : 0;
         try {
           if (voiceId === "google-km-standard") {
-            await synthesizeWithGoogleFallback(textToSpeak, rawFilePath, { _synthesisMeta: synthMeta });
+            await synthesizeWithGoogleFallback(textToSpeak, rawFilePath, { _synthesisMeta: synthMeta, _timing: timing });
             actualVoiceId = "google-km-standard";
           } else {
             await synthesizeWithEdgeNeural(textToSpeak, voiceId, rawFilePath, "+0%", pitchStr, {
@@ -1568,11 +1587,17 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
               batch: options.batch === true,
               signal: options.signal,
               _synthesisMeta: synthMeta,
+              _timing: timing,
             });
             actualVoiceId = synthMeta.actualVoiceId || voiceId;
           }
         } catch (edgeErr) {
           throw edgeErr; // Never silently substitute a different neural voice.
+        } finally {
+          if (timing) {
+            const probeDelta = timing.ffprobeMs - probeBeforeTts;
+            timing.ttsMs += Math.max(0, Date.now() - ttsStartMs - probeDelta);
+          }
         }
         voiceMatchesRequested = actualVoiceId === voiceId;
 
@@ -1585,7 +1610,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           }
         }
 
-        const natThoughtDur = fs.existsSync(rawFilePath) ? (await getMediaDuration(rawFilePath)) : null;
+        const natThoughtDur = fs.existsSync(rawFilePath) ? (await measureDuration(rawFilePath)) : null;
         if (voiceMatchesRequested && fs.existsSync(rawFilePath) && fs.statSync(rawFilePath).size >= 250) {
           try {
             fs.copyFileSync(rawFilePath, natural1xPath);
@@ -1642,8 +1667,8 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
 
       finalDuration = effectRes.duration;
       originalDuration = finalDuration;
-      naturalSpeechDuration = (fs.existsSync(natural1xPath) ? await getMediaDuration(natural1xPath) : null)
-        || (fs.existsSync(rawFilePath) ? await getMediaDuration(rawFilePath) : null)
+      naturalSpeechDuration = (fs.existsSync(natural1xPath) ? await measureDuration(natural1xPath) : null)
+        || (fs.existsSync(rawFilePath) ? await measureDuration(rawFilePath) : null)
         || finalDuration;
       if (voiceMatchesRequested && fs.existsSync(outputPath)) {
         writeAudioProvenance(outputPath, {
@@ -1701,9 +1726,11 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
       if (!reusedNatural1x) {
         // Synthesize natural 1.0x speech (+0%) via Edge TTS
         const synthMeta = {};
+        const ttsStartMs = Date.now();
+        const probeBeforeTts = timing ? timing.ffprobeMs : 0;
         try {
           if (voiceId === "google-km-standard") {
-            await synthesizeWithGoogleFallback(textToSpeak, outputPath, { _synthesisMeta: synthMeta });
+            await synthesizeWithGoogleFallback(textToSpeak, outputPath, { _synthesisMeta: synthMeta, _timing: timing });
             actualVoiceId = "google-km-standard";
           } else {
             await synthesizeWithEdgeNeural(textToSpeak, voiceId, outputPath, "+0%", pitchStr, {
@@ -1712,11 +1739,17 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
               batch: options.batch === true,
               signal: options.signal,
               _synthesisMeta: synthMeta,
+              _timing: timing,
             });
             actualVoiceId = synthMeta.actualVoiceId || voiceId;
           }
         } catch (edgeErr) {
           throw edgeErr; // Never silently substitute a different neural voice.
+        } finally {
+          if (timing) {
+            const probeDelta = timing.ffprobeMs - probeBeforeTts;
+            timing.ttsMs += Math.max(0, Date.now() - ttsStartMs - probeDelta);
+          }
         }
         voiceMatchesRequested = actualVoiceId === voiceId;
 
@@ -1735,7 +1768,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           console.warn(`[TTSService] ⚠️ trimTtsSilence warning: ${trimErr.message}`);
         }
 
-        const natOutDur = await getMediaDuration(outputPath);
+        const natOutDur = await measureDuration(outputPath);
         if (natOutDur && natOutDur > 0) measuredNaturalDur = natOutDur;
         // Save a clean copy of trimmed 1.0x natural speech as immutable natural1xPath ONLY when voice matches requested voiceId
         if (voiceMatchesRequested && fs.existsSync(outputPath)) {
@@ -1767,7 +1800,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
 
       // outputPath now contains unscaled 1.0x natural speech; apply exact user speed or autoStretch
       const naturalDuration = voiceMatchesRequested
-        ? (measuredNaturalDur || (await getMediaDuration(outputPath)) || targetDuration)
+        ? (measuredNaturalDur || (await measureDuration(outputPath)) || targetDuration)
         : 0;
       naturalSpeechDuration = naturalDuration;
       originalDuration = naturalDuration;
@@ -2012,11 +2045,27 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
     } : {}),
   };
 
+  // Share a single non-blocking directory listing for optional peer variant discovery
+  let cachedDirEntries = null;
+  const getAudioDirEntriesAsync = async () => {
+    if (cachedDirEntries !== null) return cachedDirEntries;
+    if (!uploadsDir) {
+      cachedDirEntries = [];
+      return cachedDirEntries;
+    }
+    try {
+      cachedDirEntries = await fs.promises.readdir(uploadsDir);
+    } catch (_err) {
+      cachedDirEntries = [];
+    }
+    return cachedDirEntries;
+  };
+
   // Auto-discover the other voice variant ONLY if its provenance sidecar passes strict verification
-  if (!updatedVariants[otherVoice]?.provenanceVerified && uploadsDir && fs.existsSync(uploadsDir)) {
+  if (!updatedVariants[otherVoice]?.provenanceVerified && uploadsDir) {
     try {
       const prefix = `${epPrefix}seg_${cleanId}_${otherVoice}_`;
-      const files = fs.readdirSync(uploadsDir);
+      const files = await getAudioDirEntriesAsync();
       for (const match of files) {
         if (!match.startsWith(prefix) || !match.endsWith(".mp3") || match.includes("_raw_") || match.includes("_base1x_")) continue;
         const otherPath = path.join(uploadsDir, match);
@@ -2057,7 +2106,9 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           break;
         }
       }
-    } catch (_) {}
+    } catch (_err) {
+      // Non-fatal optional variant discovery warning
+    }
   }
 
   // Delivery Variants Cache (Normal out_loud ↔ Inner Thought with reverb)
@@ -2090,13 +2141,13 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
   };
 
   // Auto-discover the other delivery variant ONLY if its provenance sidecar passes strict verification
-  if (!updatedDeliveryVariants[otherDelivery]?.provenanceVerified && uploadsDir && fs.existsSync(uploadsDir)) {
+  if (!updatedDeliveryVariants[otherDelivery]?.provenanceVerified && uploadsDir) {
     try {
       const otherTag = isThought ? "voice" : "thought";
       const otherEffect = otherDelivery === "inner_thought" ? "inner_thought_reverb" : "none";
       const otherEffectKey = buildEffectConfigKey(otherDelivery, otherEffect, otherDelivery === "inner_thought" ? effectConfig : null);
       const prefix = `${epPrefix}seg_${cleanId}_${voiceId}_${otherTag}_`;
-      const files = fs.readdirSync(uploadsDir);
+      const files = await getAudioDirEntriesAsync();
       for (const match of files) {
         if (!match.startsWith(prefix) || !match.endsWith(".mp3") || match.includes("_raw_") || match.includes("_base1x_")) continue;
         const otherPath = path.join(uploadsDir, match);
@@ -2116,7 +2167,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
         );
         if (otherProv.valid) {
           const otherRel = path.relative(uploadsRoot, otherPath).replace(/\\/g, "/");
-          const otherDur = otherProv.meta.audioDurationSec || (await getMediaDuration(otherPath)) || finalDuration;
+          const otherDur = otherProv.meta.audioDurationSec || (await measureDuration(otherPath)) || finalDuration;
           updatedDeliveryVariants[otherDelivery] = {
             deliveryType: otherDelivery,
             audioEffect: otherEffect,
@@ -2137,7 +2188,9 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           break;
         }
       }
-    } catch (_) {}
+    } catch (_err) {
+      // Non-fatal optional delivery variant discovery warning
+    }
   }
 
   const preservedOffset = preserveTrimFields ? Number(segment.audioOffset || 0) : 0;
@@ -2225,6 +2278,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
     voiceAudioVariants: updatedVariants,
     deliveryVariants: updatedDeliveryVariants,
     _wasNewlySynthesized: voiceMatchesRequested && !usedCache,
+    _provenanceVerified: Boolean(voiceMatchesRequested),
   };
 }
 

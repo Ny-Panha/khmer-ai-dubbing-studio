@@ -1,7 +1,8 @@
-import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo, startTransition } from 'react';
 import { ChevronDown, ChevronRight, Users, Scissors, Volume2, Sparkles } from 'lucide-react';
 import { buildSpeakingIntervals, findIntervalAtTime } from '../../utils/speechIntervals';
 import { subscribeDraftPreview } from '../../utils/sliderDraftPreview';
+import { resolveSegmentAtTime, resolveSegmentTimeBounds } from '../../utils/timelineUtils';
 
 import { resolveSegmentGender } from '../../utils/voiceCatalog';
 import ClipInspectorPanel from './ClipInspectorPanel';
@@ -12,6 +13,15 @@ import ExportSettingsPanel from './ExportSettingsPanel';
 import { resolveEpisodeBgmForPreset } from '../dashboard/geminiRouteHelpers';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
 import './VoiceSettings.css';
+
+function isTypingInInspectorElement() {
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  return Boolean(
+    activeEl &&
+    (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT') &&
+    (activeEl.closest?.('.top-suite-col-right') || activeEl.closest?.('.inspector-card-group') || activeEl.closest?.('.clip-inspector-panel'))
+  );
+}
 
 const DEFAULT_SUPPORTED_VOICES = [
   {
@@ -116,6 +126,18 @@ export default function VoiceSettings({
   segmentsRef.current = scriptData?.segments || [];
   const liveFollowBoundsRef = useRef(null);
   const lastLiveSegIdRef = useRef(null);
+  const lastLiveTimeRef = useRef(currentTime);
+  const liveFollowSkippedWhileTypingRef = useRef(false);
+
+  useEffect(() => {
+    if (!isPlaying && Number.isFinite(currentTime)) {
+      lastLiveTimeRef.current = currentTime;
+    }
+  }, [currentTime, isPlaying]);
+
+  useEffect(() => {
+    liveFollowBoundsRef.current = null;
+  }, [scriptData?.segments]);
 
   // If user explicitly clicks a different segment, sync live follow state immediately
   useEffect(() => {
@@ -129,27 +151,90 @@ export default function VoiceSettings({
     }
   }, [selectedSegmentId, isPlaying]);
 
-  // Keep Inspector anchored during active playback (zero 2,800-line re-renders on every clip transition);
-  // TimelineEditor automatically syncs the paused segment to Inspector the moment playback pauses.
+  // Real-time edge-triggered Inspector auto-follow during active playback:
+  // updates ONLY when playhead crosses into a new dialogue segment (zero App/MediaLibrary/Timeline re-renders).
   useEffect(() => {
     liveFollowBoundsRef.current = null;
+    liveFollowSkippedWhileTypingRef.current = false;
     if (!isPlaying) {
       lastLiveSegIdRef.current = null;
       setLivePlaybackSegId(null);
+      return undefined;
     }
-  }, [isPlaying]);
+    if (typeof subscribePlayhead !== 'function') return undefined;
+
+    const syncInspectorAtTime = (liveTime, { force = false } = {}) => {
+      if (!Number.isFinite(liveTime)) return;
+      lastLiveTimeRef.current = liveTime;
+      const segs = segmentsRef.current;
+      if (!segs || segs.length === 0) return;
+
+      const cached = liveFollowBoundsRef.current;
+      if (!force && cached && liveTime >= cached.start && liveTime < cached.end) return;
+
+      const activeSeg = resolveSegmentAtTime(segs, liveTime);
+      if (!activeSeg) {
+        liveFollowBoundsRef.current = null;
+        return;
+      }
+
+      const { start, end } = resolveSegmentTimeBounds(activeSeg);
+      const segKey = activeSeg._uid || (activeSeg.id !== undefined && activeSeg.id !== null ? activeSeg.id : segs.indexOf(activeSeg));
+      liveFollowBoundsRef.current = { start, end, segKey };
+
+      if (String(segKey) === String(lastLiveSegIdRef.current)) return;
+      if (isTypingInInspectorElement()) {
+        liveFollowSkippedWhileTypingRef.current = true;
+        return;
+      }
+
+      liveFollowSkippedWhileTypingRef.current = false;
+      lastLiveSegIdRef.current = segKey;
+      startTransition(() => {
+        setLivePlaybackSegId(segKey);
+      });
+    };
+
+    if (Number.isFinite(lastLiveTimeRef.current)) {
+      syncInspectorAtTime(lastLiveTimeRef.current, { force: true });
+    }
+
+    const unsubscribe = subscribePlayhead((liveTime) => {
+      syncInspectorAtTime(liveTime);
+    });
+
+    let focusOutTimer = null;
+    const handleFocusOut = (e) => {
+      const target = e.target;
+      if (!target || (target.tagName !== 'TEXTAREA' && target.tagName !== 'INPUT')) return;
+      if (!(target.closest?.('.top-suite-col-right') || target.closest?.('.inspector-card-group') || target.closest?.('.clip-inspector-panel'))) {
+        return;
+      }
+      if (focusOutTimer) clearTimeout(focusOutTimer);
+      focusOutTimer = setTimeout(() => {
+        focusOutTimer = null;
+        if (!liveFollowSkippedWhileTypingRef.current || isTypingInInspectorElement()) return;
+        liveFollowSkippedWhileTypingRef.current = false;
+        syncInspectorAtTime(lastLiveTimeRef.current, { force: true });
+      }, 50);
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('focusout', handleFocusOut);
+    }
+
+    return () => {
+      unsubscribe?.();
+      if (focusOutTimer) clearTimeout(focusOutTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('focusout', handleFocusOut);
+      }
+    };
+  }, [isPlaying, subscribePlayhead]);
 
   const getSegTimeBounds = (seg) => {
-    const start = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-      ? seg.audioStartSec
-      : (typeof seg.startSec === 'number' && !isNaN(seg.startSec) ? seg.startSec : 0);
-    const dur = (typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0)
-      ? seg.audioDurationSec
-      : (typeof seg.duration === 'number' && seg.duration > 0 ? seg.duration : 2.5);
-    const end = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec))
-      ? seg.audioEndSec
-      : (typeof seg.endSec === 'number' && !isNaN(seg.endSec) ? seg.endSec : start + dur);
-    return { start, end, dur };
+    const { start, end } = resolveSegmentTimeBounds(seg);
+    return { start, end, dur: Math.max(0.1, end - start) };
   };
 
   // Check if user is currently typing in textarea to prevent jarring cursor shifts
@@ -160,8 +245,9 @@ export default function VoiceSettings({
     document.activeElement.closest('.inspector-card-group')
   );
 
-  // During active playback, use real-time playhead segment unless user is typing in Inspector
-  const effectiveSelectedSegmentId = (isPlaying && livePlaybackSegId !== null && livePlaybackSegId !== undefined && !isEditingTextarea)
+  // During active playback, keep using the auto-followed live segment (subscribePlayhead already freezes
+  // updates while typing in Inspector, so focusing a textarea never snaps back to a stale selectedSegmentId).
+  const effectiveSelectedSegmentId = (isPlaying && livePlaybackSegId !== null && livePlaybackSegId !== undefined)
     ? livePlaybackSegId
     : selectedSegmentId;
 

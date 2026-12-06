@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-const audioFields = ['id', 'segmentId', 'audioPath', 'audioUrl', 'audioStartSec', 'startSec', 'startSeconds', 'start',
-  'endSec', 'endSeconds', 'audioEndSec', 'audioDurationSec', 'finalAudioDuration', 'duration', 'audioOffset', 'audioTrimmed',
-  'userTrimmed', 'speed', 'appliedSpeed', 'audioFileSpeed', 'isMuted', 'muted', 'trackRow', 'khmerText'];
+export const PROXY_AUDIO_FIELDS = [
+  'id', 'segmentId', 'audioPath', 'audioUrl', 'audioStartSec', 'startSec', 'startSeconds', 'start',
+  'endSec', 'endSeconds', 'audioEndSec', 'audioDurationSec', 'baseAudioDurationSec',
+  'rawAudioDurationSec', 'naturalAudioDuration', 'finalAudioDuration', 'duration', 'audioOffset',
+  'audioTrimmed', 'userTrimmed', 'speed', 'appliedSpeed', 'audioFileSpeed', 'isMuted', 'muted',
+  'trackRow', 'khmerText',
+];
+
+export const PROXY_EDIT_DEBOUNCE_MS = 2000;
 
 const proxyCache = new Map(); // sourceKey -> { spec, epoch, body, value }
 
@@ -10,14 +16,27 @@ function pick(obj, fields) {
   return Object.fromEntries(fields.filter(key => obj[key] != null).map(key => [key, obj[key]]));
 }
 
-function buildBody(videoUrl, clips, segments, settings, aspectRatio, logo, stem, framing, keyframes) {
+export function resolveProxyPreviewEndpoint({ active, seriesId, episodeId, videoUrl } = {}) {
+  if (!active || !seriesId || !episodeId || !videoUrl) return null;
+  return '/api/series/' + encodeURIComponent(seriesId) + '/episodes/' + encodeURIComponent(episodeId) + '/proxy-preview';
+}
+
+export function shouldDeferProxyPreviewRequest(videoRef = null) {
+  const isPlayingLive = typeof window !== 'undefined' && Boolean(window.__timelineIsPlaying);
+  if (isPlayingLive || (videoRef?.current && !videoRef.current.paused)) {
+    return true;
+  }
+  return false;
+}
+
+export function buildProxyPreviewBody(videoUrl, clips, segments, settings, aspectRatio, logo, stem, framing, keyframes) {
   return JSON.stringify({
     videoUrl,
     clips: (clips || [])
       .filter(c => c && Number.isFinite(c.start) && Number.isFinite(c.end) && c.start >= 0 && c.end > c.start)
       .map(c => pick(c, ['start', 'end', 'sourceStart', 'sourceEnd', 'isMuted', 'isDialogue'])),
     segments: (segments || []).map(v => {
-      const audio = pick(v, audioFields);
+      const audio = pick(v, PROXY_AUDIO_FIELDS);
       if (!audio.audioPath && !audio.audioUrl && v.audioFile) audio.audioFile = v.audioFile;
       return audio;
     }),
@@ -43,8 +62,7 @@ export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments
     proxyCache.delete(sourceKey);
     setEpoch(n => n + 1);
   }, [sourceKey]);
-  const base = active && seriesId && episodeId && videoUrl ?
-    '/api/series/' + encodeURIComponent(seriesId) + '/episodes/' + encodeURIComponent(episodeId) + '/proxy-preview' : null;
+  const base = resolveProxyPreviewEndpoint({ active, seriesId, episodeId, videoUrl });
   const spec = useMemo(
     () => ({ videoUrl, clips, segments, settings, logo, framing, keyframes, aspectRatio, stem }),
     [videoUrl, clips, segments, settings, logo, framing, keyframes, aspectRatio, stem]
@@ -53,7 +71,8 @@ export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments
   specRef.current = spec;
 
   useEffect(() => {
-    if (!base) return;
+    // Guarantee ZERO background /proxy-preview POST/GET requests when not in Proxy Preview mode
+    if (!base) return undefined;
     const firstCheckForSource = lastObservedSourceKeyRef.current !== sourceKey;
     lastObservedSourceKeyRef.current = sourceKey;
     const controller = new AbortController();
@@ -62,7 +81,7 @@ export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments
     const getBody = () => {
       if (builtBody === null) {
         const s = specRef.current;
-        builtBody = buildBody(s.videoUrl, s.clips, s.segments, s.settings, s.aspectRatio, s.logo, s.stem, s.framing, s.keyframes);
+        builtBody = buildProxyPreviewBody(s.videoUrl, s.clips, s.segments, s.settings, s.aspectRatio, s.logo, s.stem, s.framing, s.keyframes);
       }
       return builtBody;
     };
@@ -93,20 +112,20 @@ export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments
         // While queued or rendering, keep polling GET with revision (relax during active live playback to free CPU)
         if (value.state === 'queued' || value.state === 'rendering') {
           const rev = value.revision || revision;
-          const playingNow = typeof window !== 'undefined' && Boolean(window.__timelineIsPlaying);
-          timer = setTimeout(() => check(rev), playingNow ? 6000 : 1000);
+          const playingNow = shouldDeferProxyPreviewRequest(videoRef);
+          timer = setTimeout(() => check(rev), playingNow ? 6000 : 1200);
           return;
         }
 
         // Fresh or superseded: recheck every 5000ms (relax to 12000ms during active playback)
         if (value.state === 'fresh' || value.state === 'superseded') {
-          const playingNow = typeof window !== 'undefined' && Boolean(window.__timelineIsPlaying);
+          const playingNow = shouldDeferProxyPreviewRequest(videoRef);
           timer = setTimeout(() => check(value.revision || revision), playingNow ? 12000 : 5000);
           return;
         }
 
-        // Stale or error: wait before re-submitting POST
-        const retryDelay = value.state === 'error' ? 15000 : 2500;
+        // Stale or error: wait before re-submitting POST (never spam FFmpeg)
+        const retryDelay = value.state === 'error' ? 15000 : PROXY_EDIT_DEBOUNCE_MS;
         timer = setTimeout(() => check(null), retryDelay);
       } catch (error) {
         if (controller.signal.aborted) return;
@@ -116,8 +135,8 @@ export function useProxyPreview({ seriesId, episodeId, videoUrl, clips, segments
     }
     const cached = proxyCache.get(sourceKey);
     const cachedRevision = cached?.epoch === epoch && cached.spec === spec ? cached.value?.revision : null;
-    // A transient navigation target should never enqueue a full timeline render.
-    const delay = cachedRevision ? 2500 : (firstCheckForSource ? 1200 : 6500);
+    // Always enforce >= 2000ms edit debounce so rapid dragging/tweaking never spams FFmpeg renders
+    const delay = cachedRevision ? 2500 : (firstCheckForSource ? PROXY_EDIT_DEBOUNCE_MS : Math.max(PROXY_EDIT_DEBOUNCE_MS, 2500));
     timer = setTimeout(() => check(cachedRevision || null), delay);
     return () => { controller.abort(); clearTimeout(timer); };
   }, [base, sourceKey, spec, epoch, videoRef]);

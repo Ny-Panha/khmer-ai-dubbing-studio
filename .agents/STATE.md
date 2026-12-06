@@ -2,12 +2,219 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-06 17:55 (UTC+7)
+- **Timestamp:** 2026-12-06 20:45 (UTC+7)
 - **Branch:** `refactor/phase1-4-quality-gate`
 
 ## Summary
 
-### 2026-12-06 17:50 — Phase 4 Complete: Production CI Quality Gate (`.github/workflows/ci.yml`) & Local `npm run check:all` (< 8s) ✅
+### 2026-12-06 20:45 — Fixed Invisible-Wall Drag Lock on `VOICE 1` (`#59` blocked by audio-less `#60/#61`) ✅
+- **1. Skip Non-Rendered / Audio-Less Segments in Collision, Snap & Lane Layout:**
+  - [`frontend/src/utils/timelineUtils.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/timelineUtils.js): exported `isRenderedVoiceCollisionSegment` & `hasAnyRenderedVoiceAudio` and wired them into `collectTargetLaneRanges` so segments without audio (`!audioUrl && !audioPath && !audioFile`) or marked `skipTts`, `subtitleOnly`, `isSilentScene`, `muted`/`isMuted`, `hidden`, `audioFileMissing`, `hasAudio: false`, or `ttsStatus === 'empty_text'` NEVER act as invisible collision walls or snap targets.
+  - [`frontend/src/components/timeline/TimelineEditor.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineEditor.jsx): skipped non-rendered segments in `segmentRows` lane occupancy and `trim-left`/`trim-right` collision loops.
+- **2. Anti-Lock Guard When Rendered Clips Already Overlap (`prevBound > nextBound - clipDur`):**
+  - Updated `computeSameLaneBounds` in [`frontend/src/utils/timelineUtils.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/timelineUtils.js) to separate strict non-overlapping neighbors from pre-existing overlapping clips and guarantee bounds NEVER invert (`prevBound <= nextBound - clipDur`), allowing overlapped clips to drag smoothly out into any open gap.
+- **3. Tests & Verification:**
+  - Added 2 regression tests in [`backend/tests/timeline_auto_align_and_snap_fix.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/timeline_auto_align_and_snap_fix.test.js) (audio-less/skipped/muted `#60/#61` inside `#59` with both `Snap ON` & `Snap OFF`, plus inverted-overlap escape).
+  - Timeline suites: **18/18 PASS, 0 fail**; `oxlint --deny-warnings` on test file: **0 warnings, 0 errors**.
+  - `npm run check:all`: **ALL 6 GATES PASSED in `3.42s`** (`14` core offline suites, **70/70 PASS, 0 fail**).
+
+---
+
+### Previous: 2026-12-06 20:42 — Fixed Live Right-Inspector Auto-Follow During Playback, Placed-Audio Bounds & Ghost Trim Handles ✅
+- **Root Cause:** Commit `e8fbced` removed the `subscribePlayhead` listener inside `VoiceSettings.jsx`, leaving the Right Inspector (`Clip #103`) frozen on the pre-play clip while the playhead moved into `#104`/`#105` during playback. Additionally, `resolveSegmentAtTime` checked `startSec`/`endSec` before placed `audioStartSec`/speed-aware duration (missing Auto-Fit/Auto-Align shifted clips), `TimelineEditor.css` kept `.clip-trim-handle` visible on the previous clip after DOM `.selected` moved, and `usePlaybackEngine.handleSeek` did not reset `lastMappedTlTimeRef` on backward seeks while playing.
+- **Changes:**
+  - [`frontend/src/components/voice/VoiceSettings.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/VoiceSettings.jsx): restored edge-triggered `subscribePlayhead` auto-follow using `resolveSegmentAtTime` + `resolveSegmentTimeBounds` wrapped in React `startTransition` (updates ONLY on segment boundaries with zero App/MediaLibrary/Timeline re-renders), preserved Inspector typing protection with `focusout` catch-up, invalidated cached bounds on `scriptData?.segments` changes, and fixed `effectiveSelectedSegmentId` so focusing a textarea in an auto-followed clip never snaps back to the stale pre-play `selectedSegmentId`.
+  - [`frontend/src/utils/timelineUtils.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/timelineUtils.js): added `resolveSegmentTimeBounds(seg)` and updated `resolveSegmentAtTime` to prioritize placed `audioStartSec` + speed-aware `getSegmentTimelineDuration` / `audioEndSec` (falling back cleanly to `startSec`/`endSec` for text-only/pre-TTS clips).
+  - [`frontend/src/components/timeline/TimelineEditor.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineEditor.jsx) & [`frontend/src/components/timeline/TimelineEditor.css`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineEditor.css): aligned `liveFollowBoundsRef` with `resolveSegmentTimeBounds`, reset monotonic RAF clamp on backward seeks during playback, and added `:not(.selected) > .clip-trim-handle { display: none; }` to eliminate ghost trim handles on the previous clip during playback.
+  - [`frontend/src/hooks/usePlaybackEngine.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/usePlaybackEngine.js): reset `lastMappedTlTimeRef` and `lastMappedIdxRef` in `handleSeek` so backward seeks during playback immediately broadcast to all `subscribePlayhead` subscribers.
+- **Tests & Verification:**
+  - Added [`backend/tests/inspector_live_autofollow.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/inspector_live_autofollow.test.js) (4/4 PASS, strict `oxlint --deny-warnings`: 0 warnings, 0 errors) and registered in [`scripts/checkAll.js`](file:///e:/khmer_ai_dubbing_studio/scripts/checkAll.js), [`package.json`](file:///e:/khmer_ai_dubbing_studio/package.json), and [`.github/workflows/ci.yml`](file:///e:/khmer_ai_dubbing_studio/.github/workflows/ci.yml).
+  - `npm run check:all`: **ALL 6 GATES PASSED in `8.00s`** (`14` core offline suites, **68/68 PASS, 0 fail**).
+
+## Active Environment
+- Branch: `refactor/phase1-4-quality-gate` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Hard Refresh Frontend (`Ctrl + Shift + R`), play across `#103 -> #104 -> #105`, and verify the Right Inspector (`Clip #...`) + Timeline highlight auto-follow every clip smoothly (including seeking backward while playing).
+- Commit when ready.
+
+---
+
+### Previous: 2026-12-06 20:32 — Fixed Proxy Preview CPU Contention / Speed Parity & Made Live Preview Voice Trigger 0ms Without Freeze ✅
+- **Part 1 — Proxy Preview vs Live Preview Stability, CPU Pause & Speed Parity:**
+  - [`frontend/src/App.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/App.jsx#L649-L660): defaulted editing `previewMode` to `'live'` (zero FFmpeg CPU usage, instant 0ms response) while keeping `'proxy'` selectable anytime and strictly gating `useProxyPreview` on `active: !isHomeRoute && previewMode === 'proxy'`.
+  - [`frontend/src/hooks/useProxyPreview.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useProxyPreview.js): added `'baseAudioDurationSec'`, `'rawAudioDurationSec'`, `'naturalAudioDuration'` alongside `'speed'`, `'appliedSpeed'`, `'audioFileSpeed'`, `'finalAudioDuration'` in `PROXY_AUDIO_FIELDS`, enforced `PROXY_EDIT_DEBOUNCE_MS = 2000` (and deferral during `window.__timelineIsPlaying` / active video playback), guaranteed ZERO `/proxy-preview` requests when `active=false`, and exported testable helpers (`buildProxyPreviewBody`, `resolveProxyPreviewEndpoint`, `shouldDeferProxyPreviewRequest`).
+  - [`frontend/src/components/player/VideoPlayerPreview.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx): placed `Live Preview` first in mode dropdown, preserved exact `playheadTimeRef` + `wasPlaying` (including `t >= 0`) across `Live Preview` <-> `Proxy Preview` switches, and forwarded `showDiagnostics` into `usePlayerAudioSync`.
+- **Part 2 — True 0ms Voice Trigger & Zero Playback Freeze:**
+  - [`frontend/src/utils/webAudioScheduler.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/webAudioScheduler.js):
+    - Upgraded default `AudioBufferLRUCache` capacity from `50` -> `160` clips (`DEFAULT_MAX_CACHED_BUFFERS = 160`) with bounded concurrency `<= 3` (`DEFAULT_MAX_CONCURRENT_DECODES = 3`) plus +1 urgent slot when `priority: true`.
+    - Upgraded `preloadUpcoming` lookahead from `15s` -> `45s` / `24 clips`, throttled to `<= 1 call / 500ms` (`PRELOAD_THROTTLE_MS = 500`), added `preloadPriorityWindow` (active clip + next 6 clips on seek/click/episode load) and `scheduleIdlePrewarm` (staggered 2-clip idle chunks via `requestIdleCallback`/`setTimeout`).
+    - Fixed missed/delayed clips in `syncAtTimelineTime`: when `!cachedEntry`, starts priority `loadAndDecode` and **immediately auto-schedules & starts the `BufferSourceNode` at exact live offset** upon decode completion if playback is still inside `[segStart - 0.1, hardCappedEnd - 0.05]`.
+    - Guarded `AudioContext.resume()` via deduplicated `resumePromise` that immediately re-runs `syncAtTimelineTime` once `ctx.state === 'running'`.
+  - [`frontend/src/components/player/usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js):
+    - Upgraded `WebAudioScheduler` to `maxCachedBuffers: 160, maxConcurrentDecodes: 3`, retained buffered HTMLAudio pool elements across seeks (`handleSeeking` uses `releaseAudioPool: false`, evicting only distant clips `> 36` pooled) for true 0ms seek playback, enabled paused/seek priority pre-warming + idle prewarm, immediately triggered `scheduler.syncAtTimelineTime` in `handlePlay`/`handleSeeked` with live `getLiveTimelineNow`, cleanly stopped WebAudio/BGM on `previewMode` switches (zero double audio), and gated 2s diagnostics state updates behind `showDiagnosticsRef.current`.
+- **Part 3 — Tests & Verification:**
+  - Added [`backend/tests/playback_proxy_and_webaudio_0ms.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/playback_proxy_and_webaudio_0ms.test.js) (7/7 PASS, strict `oxlint --deny-warnings`: 0 warnings, 0 errors) and registered in [`scripts/checkAll.js`](file:///e:/khmer_ai_dubbing_studio/scripts/checkAll.js), [`package.json`](file:///e:/khmer_ai_dubbing_studio/package.json), and [`.github/workflows/ci.yml`](file:///e:/khmer_ai_dubbing_studio/.github/workflows/ci.yml).
+  - `npm run check:all`: **ALL 6 GATES PASSED in `4.51s`** (`13` core offline suites, **64/64 PASS, 0 fail**).
+
+## Active Environment
+- Branch: `refactor/phase1-4-quality-gate` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Hard Refresh Frontend (`Ctrl + Shift + R`), open any EP (now defaults to `Live Preview`), press Play and seek to middle/end of timeline to verify smooth playback and 0ms voice triggers.
+- Commit when ready.
+
+---
+
+### Previous: 2026-12-06 20:15 — Fixed `✨ Auto-Align` (Non-Destructive VOICE 1 Pack) & `🧲 Snap ON` (Deadzone + Strict No-Overlap) ✅
+- **Bug 1 — `✨ Auto-Align` Non-Destructive VOICE 1 Pack & Align:**
+  - [`frontend/src/utils/timelineOps.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/timelineOps.js): rewrote `autoAlign` (+ `resolveAutoAlignPlayableDuration`, `resolveAutoAlignAnchorStart`, `resolveAutoAlignCanonicalEnd`) to NEVER trim or cut clip heads/tails (`audioTrimmed = false`, `userTrimmed = false`, `audioOffset = 0`, `audioOverrun = false`, preserves `speed` and full playable `baseAudioDurationSec / speed` duration), pack ALL voice clips cleanly onto `VOICE 1` (`trackRow = 0`, `trackId = 'voice-1'`), and space colliding clips sequentially left-to-right with `0.04s` gap (`placedStart = Math.max(anchorStart, prevPlacedEnd + 0.04)`).
+  - [`frontend/src/hooks/useClipOperations.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useClipOperations.js): updated `buildAutoAlignToastMessage` to report clips aligned onto `VOICE 1` (and how many packed from `VOICE 2+`) with zero "overrun shortened" or trimming text.
+- **Bug 2 — `🧲 Snap ON` Backward Jump, Overlap & Click Guard:**
+  - [`frontend/src/utils/timelineUtils.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/timelineUtils.js): refactored `computeVoiceDragPosition` (+ `collectTargetLaneRanges`, `overlapsLaneRanges`, `computeSameLaneBounds`, `isHorizontalDragInDeadzone`, `isSnapCandidateSafe`, `pickBestSafeSnapCandidate`) to enforce:
+    1. `< 3px` horizontal deadzone/click guard (`deltaX` / `hasMovedHorizontally`) so clicks or tiny jitter never trigger magnetic snap.
+    2. Strict no-overlap candidate validation on BOTH same-lane AND cross-lane (`VOICE 2 <-> VOICE 1`) drags — rejects any candidate (`prevClip.end`, `nextClip.start - clipDur`, `playhead`, `0`) that would overlap any clip on `targetRow` or go `< 0`, and never yanks backwards when dragging away from an adjacent clip.
+    3. Playhead approach safety: snaps to `currentLiveTime` ONLY when dragging closer to the playhead AND non-overlapping on `targetRow` (prevents snapping back to playhead placed at `origStart` on mousedown).
+  - [`frontend/src/components/timeline/TimelineEditor.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineEditor.jsx): tracked `hasMovedHorizontally` (`moveDistX >= 3`) + `rawDeltaX`, forwarded both to `computeVoiceDragPosition`, switched `segmentRows` / `getSegEffectiveRange` / `handleAudioMouseDown` to speed-aware `getSegmentTimelineDuration` (prevents sped-up clips on `VOICE 1` from visually scattering onto `VOICE 2`), and re-validated `handleMouseUp` drops if `finalTargetRow` changes on the last pixel.
+- **Tests & Quality Gates:**
+  - Added [`backend/tests/timeline_auto_align_and_snap_fix.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/timeline_auto_align_and_snap_fix.test.js) (9/9 PASS) and registered in [`scripts/checkAll.js`](file:///e:/khmer_ai_dubbing_studio/scripts/checkAll.js), [`package.json`](file:///e:/khmer_ai_dubbing_studio/package.json), and [`.github/workflows/ci.yml`](file:///e:/khmer_ai_dubbing_studio/.github/workflows/ci.yml).
+  - Verified timeline suites (`timeline_auto_align_and_snap_fix`, `timeline_voice_lane_isolation`, `timeline_no_overlap_snap`): **16/16 PASS, 0 fail**.
+  - `npm run check:all`: **ALL 6 GATES PASSED in `5.91s`** (`12` core offline suites, **57/57 PASS, 0 fail**).
+
+## Active Environment
+- Branch: `refactor/phase1-4-quality-gate` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Hard Refresh Frontend (`Ctrl + Shift + R`) and test `✨ Auto-Align` and `🧲 Snap ON` (both same-lane and `VOICE 2 -> VOICE 1` drag) live in Studio.
+- Commit when ready.
+
+---
+
+### Previous: 2026-12-06 19:26 — Fixed 30s Single-Segment TTS Timeout & Made Single-Clip Regen Instant (< 1.5s) ✅
+- **1. Decoupled Full-Episode Master Narration Re-Sync from Single-Segment HTTP 200:**
+  - Created [`backend/routes/audio/singleSegmentMasterSync.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/singleSegmentMasterSync.js) with `1500ms` per-`(seriesId, episodeId)` debounce + segment coalescing + in-flight rerun guard + async `fs.promises.access` filtering (unref'd timers so processes/tests exit cleanly).
+  - Updated [`backend/routes/audio/ttsSingleSegmentHandler.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsSingleSegmentHandler.js) to return HTTP `200` immediately with cache-busted `segment.audioUrl?t=...` without awaiting `createSynchronizedNarrationAudio(...)`, scheduling `scheduleBackgroundMasterResync(...)` in the background.
+- **2. Fast-Path Single-Segment TTS, Stale-Socket Recovery & Timing Logs:**
+  - [`backend/services/pythonEdgeTts.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pythonEdgeTts.js): tightened `WORKER_BOOT_TIMEOUT_MS = 7000`, `WORKER_WATCHDOG_GRACE_MS = 1000`, kept warm persistent worker alive `300000ms` (5m, `.unref()`), recycled immediately on 1st `TTS_TIMEOUT` (`state.consecutiveTimeouts >= 1`) or 2nd `1006` drop, and bounded dead-pipe respawn retries to remaining budget.
+  - [`backend/workers/edge_tts_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/edge_tts_worker.py): defaulted `timeoutMs` to `7000`, tightened `connect_timeout <= 4s` and `receive_timeout <= 7s`.
+  - [`backend/services/ttsService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ttsService.js): tightened `edgeQueue.interactiveWaitMs` from `30000` -> `7000`, capped interactive fallback at `7000ms` (`< 15s` worst-case total), replaced 2 sync `fs.readdirSync` variant scans with 1 shared async `fs.promises.readdir`, instrumented `ttsMs` / `ffprobeMs`, and emitted `[TTS Single Timing] seg=#ID ttsMs=... ffprobeMs=... persistMs=... totalMs=...` on every single-segment request.
+- **3. Eliminated Double Metadata Lock & Sync Disk Blocking:**
+  - Added [`updateEpisodeMetadataAsync`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeStorageAsync.js) (exported via [`episodeService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episodeService.js)) so single-segment persistence reads/writes ONLY the target `episode-data.json` + tiny `series.json` manifest asynchronously instead of synchronously rewriting all episodes in the series.
+  - Removed double-lock `scheduleManualVoicePrePersist` from [`ttsSingleSegmentHandler.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsSingleSegmentHandler.js) (strictly 1 `withSeriesMetadataLock` per request), replaced sync `fs.existsSync`/`fs.statSync` peer loops with pure path normalization in [`ttsSingleSegmentHelpers.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsSingleSegmentHelpers.js), and skipped redundant SHA-256 re-hashing in `ensureSingleAudioProvenance` when already verified.
+- **4. Frontend Smoothness (Per-Segment Abort + Instant Hot-Swap + 45s Safety Net):**
+  - [`frontend/src/hooks/audio-dubbing/useSingleSegmentRegen.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useSingleSegmentRegen.js): added per-segment `AbortController` map (`segmentRegenAbortRef`) with episode/unmount cleanup, forwarded `signal` + `skipPeerDiskScan: true` + `sharedAudioFiles`, synced `scriptDataRef.current` immediately, and dispatched `segment-audio-updated` event for zero-wait playback hot-swap.
+  - [`frontend/src/utils/webAudioScheduler.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/webAudioScheduler.js) & [`frontend/src/components/player/usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js): added `evictByUrl` + `hotSwapSegmentAudio` and `segment-audio-updated` listener to evict stale buffers/HTMLAudio elements and pre-warm fresh clip URL immediately.
+  - [`frontend/src/services/api/audioApi.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/audioApi.js): raised fallback safety timeout to `45000ms` (`INTERACTIVE_TTS_SAFETY_TIMEOUT_MS`) while normal single-clip regens finish in ~0.5–1.5s.
+- **5. Tests & Verification:**
+  - Added [`backend/tests/single_segment_instant_regen.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/single_segment_instant_regen.test.js) (5/5 PASS) and registered in [`scripts/checkAll.js`](file:///e:/khmer_ai_dubbing_studio/scripts/checkAll.js), [`package.json`](file:///e:/khmer_ai_dubbing_studio/package.json), and [`.github/workflows/ci.yml`](file:///e:/khmer_ai_dubbing_studio/.github/workflows/ci.yml).
+  - Updated [`interactive_tts.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/interactive_tts.test.js) & [`voice_instant_visual_assignment.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/voice_instant_visual_assignment.test.js).
+  - `npm run check:all`: **ALL 6 GATES PASSED in `6.02s`** (`11` core offline suites, **48/48 PASS, 0 fail**).
+  - TTS & single-segment regression suites (`single_segment_instant_regen`, `interactive_tts`, `python_edge_tts`, `tts_queue_and_storage`, `voice_instant_visual_assignment`, `voice_switch_background_queue`): **47/47 PASS, 0 fail**.
+  - Strict Oxlint (`--deny-warnings`) on all touched/created route & regen hook files: **0 errors, 0 warnings**.
+
+## Active Environment
+- Branch: `refactor/phase1-4-quality-gate` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Restart Backend (`http://localhost:5000`) if running, edit/regenerate a single clip in Studio, and verify `[TTS Single Timing] seg=#... ttsMs=... ffprobeMs=... persistMs=... totalMs=...` logs sub-2s latency with instant playback hot-swap.
+- Commit when ready.
+
+---
+
+### Previous: 2026-12-06 19:02 — Implemented Stage 5 Strict `1 + 1` Dual-Evidence Gate & Tightened OCR Safe-Zone ROI / Watermark Filter ✅
+- **Part 1 — Strict Audio-Visual `1 + 1` Gate in Stage 5 ([`backend/services/pipeline/stages/stage5_reconcileTimelineEvidence.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage5_reconcileTimelineEvidence.js) & [`backend/utils/textEventClassifier.js`](file:///e:/khmer_ai_dubbing_studio/backend/utils/textEventClassifier.js)):**
+  - Enabled `requireDualEvidence = true` by default whenever BOTH `visualSegments.length > 0` AND `audioSegments.length > 0` (automatically bypassed when either array is empty for safe fallback on unsubtitled/silent videos, or when `requireDualEvidence: false` is passed).
+  - **Loud-BGM Speech-Presence Fallback (Still `1 + 1`):** Pass 1B verifies centered bottom OCR subtitles (`position !== 'title_card'`) overlapping a non-filler active speech interval (`overlap >= 0.15s` or within `±0.45s` of an unused speech interval) even when ASR misheard Hanzi under loud BGM/SFX — preserving clean OCR Chinese text with matched audio speaker/gender/timing (`resolutionSource: 'loud_bgm_ocr_speech_presence'`).
+  - **`1 + 0 = NO` & `0 + 1 = NO` Drops:** Unmatched `visual_only` segments (watermarks, credit screens, silent text) and unmatched `audio_only` segments (background song lyrics, crowd chatter) are dropped and tracked in `reconciliationMeta.droppedVisualOnlyCount`, `droppedAudioOnlyCount`, `loudBgmFallbackCount`, and `dualEvidenceGateActive`.
+- **Part 2 — Tightened Python OCR ROI, Blur-Box ROI Derivation & Single-Item Watermark/Credit Filter:**
+  - Created [`backend/services/ocr/ocrRoiResolver.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ocr/ocrRoiResolver.js) (`DEFAULT_OCR_ROI = { roiYMin: 0.80, roiYMax: 0.97, roiXMin: 0.12, roiXMax: 0.88 }`, derives padded ROI `±0.02` vertical / `±0.04` horizontal from saved bottom blur/delogo/mask regions where `y >= 0.65`, `height <= 0.30`).
+  - Updated [`backend/workers/local_chinese_ocr_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/local_chinese_ocr_worker.py) & [`backend/services/ocr/localChineseOcrService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ocr/localChineseOcrService.js) to default to `0.80 / 0.97 / 0.12 / 0.88`.
+  - Tightened `_filter_dialogue_ocr_results_with_meta()` in `local_chinese_ocr_worker.py` to drop vertical boxes and lone off-center side watermarks (`x_center < 0.28` or `x_center > 0.72` without spanning center `0.42..0.58`) even when `len(items) == 1`, and filter all 20 credit/watermark keywords (`导演`, `编剧`, `剪辑`, `后期`, `分镜`, `提示词`, `脚本`, `出品`, `制作`, `监制`, `主题曲`, `片尾曲`, `词:`, `曲:`, `Suno AI`, `豆包`, `剧场`, `短剧`, `影视`, `下集预告`) in both Python and Node without false-positiving on real spoken dialogue.
+  - Wired `resolveSubtitleOcrRoi` into [`stage3_extractChineseSubtitles.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage3_extractChineseSubtitles.js), forwarded `seriesId`/`episodeId` from [`dubbingPipeline.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/dubbingPipeline.js), [`chunkOrchestrator.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/chunkOrchestrator.js), and [`episodePipelineOrchestrator.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/episodePipelineOrchestrator.js), and bumped `OCR_SCOPE_VERSION` to `'v5_bottom_safe_dual_gate'` in [`stage3VisionBatchRunner.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage3VisionBatchRunner.js) so old cached watermark chunks automatically invalidate.
+- **Part 3 — Tests & Verification:**
+  - Added [`backend/tests/stage5_dual_evidence_and_ocr_roi.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/stage5_dual_evidence_and_ocr_roi.test.js) and registered it in [`scripts/checkAll.js`](file:///e:/khmer_ai_dubbing_studio/scripts/checkAll.js), [`package.json`](file:///e:/khmer_ai_dubbing_studio/package.json), and [`.github/workflows/ci.yml`](file:///e:/khmer_ai_dubbing_studio/.github/workflows/ci.yml).
+  - Updated legacy Stage 5/OCR tests ([`stage5_reconciliation_and_recovery.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/stage5_reconciliation_and_recovery.test.js), [`p0_pipeline_accuracy_audit.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/p0_pipeline_accuracy_audit.test.js), [`gender_voice_consistency.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/gender_voice_consistency.test.js), [`expressive_vocalization_translation.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/expressive_vocalization_translation.test.js), [`stage3_hybrid_ocr.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/stage3_hybrid_ocr.test.js)) to verify strict `1 + 1` defaults alongside `requireDualEvidence: false` opt-out and `0.80` default ROI.
+  - `bottom_only_dialogue_ocr.test.js` (4/4), `p0_intro_dedup_and_classification.test.js` (10/10), `stage5_reconciliation_and_recovery.test.js` (all pass), `gender_voice_consistency.test.js` (6/6), `stage3_hybrid_ocr.test.js` (all pass): **PASS**.
+  - Oxlint on both new files: **0 errors, 0 warnings** (`12ms`).
+  - `npm run check:all`: **ALL 6 GATES PASSED in `6.40s`** (`10` core test suites, **43/43 PASS, 0 fail**).
+
+## Active Environment
+- Branch: `refactor/phase1-4-quality-gate` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Restart Backend (`http://localhost:5000`) and re-run Step 1 extraction on an EP with watermarks/credits (`万象...`, `曲: Suno AI`) to verify live that only `1 + 1` spoken Chinese subtitles enter the dubbing timeline.
+- Commit when ready.
+
+---
+
+### Previous: 2026-12-06 18:33 — Fixed Auto-Fit Master Narration Hydration Bug (`audioGenerated`/`hasAudio`) & Updated Legacy Auto-Fit Tests to `v3_natural_ripple` ✅
+- **Real Bug Fixed ([`backend/routes/audio/audioAutoFitPersistence.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioAutoFitPersistence.js)):**
+  - `resyncAutoFitMasterNarration` previously saved `fullAudioUrl`/`fullAudioPath` without setting `latestEp.audioGenerated = true; latestEp.hasAudio = true;`, causing `episodeHydration.js` to overwrite the `?t=` cache-buster on `fullAudioUrl` when reloading via `readEpisodeMetadataAsync`. Added both flags so cache-busted Master Narration URLs persist intact.
+- **Legacy Auto-Fit Tests Updated to `v3_natural_ripple` (`<= 1.50x` + Metadata-Only + `VOICE 1` Ripple):**
+  - [`backend/tests/auto_fit_no_overlap_clean.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/auto_fit_no_overlap_clean.test.js) (Tests 5 & 6): replaced old `v2_2x` (`2.0x` + destructive overwrite + `#33` overlapping `#34`) assertions with `v3_natural_ripple` (`<= 1.50x`, untouched `1.0x` disk MP3, Smart Ripple on `VOICE 1` `trackRow = 0`, `>= 40ms` gap, `0` overlaps/overruns).
+  - [`backend/tests/auto_fit_speech_speed.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/auto_fit_speech_speed.test.js): updated to 2 consecutive clips verifying Stage 1 natural speed (`1.15x–1.50x`), untouched `1.0x` source MP3 on disk, `trackRow = 0`, `>= 40ms` gap, and persisted `v3_natural_ripple` metadata.
+- **Pre-Existing Unrelated Failures Confirmed (`clean_modular_file_structure.test.js`):**
+  - 2 assertions failed on untouched files (`ffmpegService.js` = 1,784 lines >= 1,600; `DubbingRunnerContext.jsx` = 1,306 lines >= 850; 0 lines modified by Auto-Fit changes).
+- **Verification:**
+  - All 4 Auto-Fit suites (`auto_fit_no_overlap_clean`, `auto_fit_speech_speed`, `auto_fit_two_stage_voice1`, `autofit_live_console`): **14/14 PASS (0 fail)**.
+  - `npm run check:all`: **ALL 6 GATES PASSED in `16.11s`** (Backend lint 0 errors; Frontend lint 0 errors; Frontend Vite build PASS; 6 backend entrypoints PASS; 6 Python workers PASS; **9 core test suites 38/38 PASS, 0 fail**).
+
+## Active Environment
+- Branch: `refactor/phase1-4-quality-gate` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Restart Backend (`http://localhost:5000`) if running, test `3. Auto-Fit Speed` live on an EP, and commit when ready.
+
+---
+
+### Previous: 2026-12-06 18:22 — Added 11 Clip Speed Presets (`0.75x`–`1.80x`) & `‹ -0.05` / `+0.05 ›` Step Buttons ✅
+- **Speed Presets & Stepper Logic ([`frontend/src/utils/audioSyncUtils.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/audioSyncUtils.js)):**
+  - Exported `CLIP_SPEED_MIN` (`0.5`), `CLIP_SPEED_MAX` (`2.0`), `CLIP_SPEED_STEP` (`0.05`), `CLIP_SPEED_PRESETS` (11 presets: `0.75x, 1.0x, 1.25x, 1.30x, 1.35x, 1.40x, 1.45x, 1.50x, 1.60x, 1.70x, 1.80x`), and `stepClipSpeed(currentSpeed, delta)` with exact 2-decimal rounding and `[0.5, 2.0]` clamping.
+- **Clip Inspector Speed UI ([`frontend/src/components/voice/ClipInspectorPanel.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/ClipInspectorPanel.jsx) & [`frontend/src/components/voice/VoiceSettings.css`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/VoiceSettings.css)):**
+  - Added clickable `< -0.05` (`btn-clip-speed-step-down`) and `+0.05 >` (`btn-clip-speed-step-up`) buttons flanking the speed slider (`SmoothRangeSlider` remains `step={0.01}` for fine dragging).
+  - Rendered all 11 speed presets in a clean 4-column monospace grid and tightened active preset matching from `< 0.03` to `< 0.005` so adjacent `0.05x` presets (`1.30x`, `1.35x`, `1.40x`, `1.45x`, `1.50x`) never collide or no-op.
+- **Verification:**
+  - Added unit tests in [`frontend/src/utils/audioSyncUtils.test.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/audioSyncUtils.test.js).
+  - `npm run check:all`: **ALL 6 GATES PASSED** (`18.81s`, Frontend/Backend lint 0 errors, Vite build PASS, 9 core test suites **38/38 PASS**).
+  - `backend/tests/inspector_smooth_sliders.test.js`: **3/3 PASS**.
+
+## Active Environment
+- Branch: `refactor/phase1-4-quality-gate` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Open a clip in Studio Inspector (`ល្បឿន (Speed)`) and verify the 11 presets + `< -0.05` / `+0.05 >` step buttons live.
+
+---
+
+### Previous: 2026-12-06 18:18 — Upgraded `3. Auto-Fit Speed` to 2-Stage Natural Speed (`<= 1.50x`) + Smart Ripple on `VOICE 1` (`trackRow = 0`) ✅
+- **2-Stage Sequential Auto-Fit Engine ([`backend/utils/autoFitPlacement.js`](file:///e:/khmer_ai_dubbing_studio/backend/utils/autoFitPlacement.js) & [`backend/utils/autoFitLegacyPlacement.js`](file:///e:/khmer_ai_dubbing_studio/backend/utils/autoFitLegacyPlacement.js)):**
+  - Implemented sequential left-to-right `computeTwoStageAutoFitPlacement`:
+    1. **Anchor Start:** `placedStart = Math.max(seg.startSec, prevPlacedEnd + 0.04)` (`40ms` breathing gap).
+    2. **Stage 1 (Natural Speed Fit):** scales `speed` up to `MAX_NATURAL_SPEED = 1.50` (`roundTo2Decimals(baseDur / availableSlot)`) with `finalAudioDuration = baseDur / speed`.
+    3. **Stage 2 (Smart Ripple Push):** zero word trimming (`audioTrimmed = false`, `userTrimmed = false`, `audioOverrun = false`); lets clip finish at `placedEnd = placedStart + finalAudioDuration` so `seg[i+1]` starts cleanly at `placedEnd + 0.04` unified on `VOICE 1` (`trackRow = 0`, `trackId = "voice-1"`).
+    4. **Metadata-Only / Instant Persistence:** persists canonical `speed`, `appliedSpeed`, `audioFileSpeed`, `audioFileDurationSec`, `baseAudioDurationSec`, `finalAudioDuration`, `audioStartSec`, `audioEndSec`, `trackRow = 0` without destructively rewriting `1.0x` source files on disk.
+- **Backend Handler, Routes, Persistence & FFmpeg Sync:**
+  - [`backend/routes/audio/audioAutoFitHandler.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioAutoFitHandler.js), [`backend/routes/audio/audioSpeedAndAutoFitRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioSpeedAndAutoFitRoutes.js), [`backend/routes/audio/audioAutoFitPersistence.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioAutoFitPersistence.js): enforced `MAX_NATURAL_SPEED = 1.50`, preserved Phase 2A `isAllowedAutoFitAudioPath` security checks, bumped `autoFitVersion = "v3_natural_ripple"`, and persisted all canonical speed/base-duration/trackRow fields.
+  - [`backend/services/ffmpeg/ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js): divided probed duration by `resolveSegmentRelativeAtempoFactor(item)` in `prepareSegmentsWithCrossfade` so Master Narration & Export crossfade detection matches metadata-sped clips accurately.
+  - [`backend/services/ttsService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ttsService.js) & [`backend/services/episode/episodeSummary.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeSummary.js): included speed tokens in `computeMasterAudioSignature` and updated `isAutoFitV2Ready` to check `v3_natural_ripple` + `trackRow === 0` + zero overlap.
+- **Frontend Alignment (`<= 1.50x` + `v3_natural_ripple`):**
+  - Updated [`audioApi.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/audioApi.js), [`singleEpisodeRunners.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js), [`DubbingModeTab.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/media/DubbingModeTab.jsx), [`BatchEpisodeCard.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchEpisodeCard.jsx), and [`geminiRouteHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/geminiRouteHelpers.js).
+- **Verification:**
+  - Added [`backend/tests/auto_fit_two_stage_voice1.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/auto_fit_two_stage_voice1.test.js) (Stage 1 `1.25x` `#36/#37`, Stage 2 `#29 -> #30 -> #31` Smart Ripple on `VOICE 1`, edge-case negative slot + muted skip + idempotency, and full HTTP E2E metadata-only persistence test) and registered it in [`scripts/checkAll.js`](file:///e:/khmer_ai_dubbing_studio/scripts/checkAll.js), [`package.json`](file:///e:/khmer_ai_dubbing_studio/package.json), and [`.github/workflows/ci.yml`](file:///e:/khmer_ai_dubbing_studio/.github/workflows/ci.yml).
+  - `npm run check:all`: **ALL 6 GATES PASSED in `13.68s`** (Backend lint 0 errors; Frontend lint 0 errors; Frontend Vite build PASS; 6 backend entrypoints PASS; 6 Python workers PASS; **9 core test suites 37/37 PASS**).
+  - Targeted Oxlint across all 7 touched/created backend Auto-Fit files: **0 errors, 0 warnings** (`18ms`).
+  - `autofit_live_console.test.js` (3/3), `clean_unified_3step_batch_pipeline.test.js` (7/7), `series_summary_payload.test.js` (1/1): **PASS**.
+
+## Active Environment
+- Branch: `refactor/phase1-4-quality-gate` (Restart Backend `http://localhost:5000` if already running so new 2-Stage Auto-Fit routes take effect; Frontend `http://localhost:5175`).
+
+## Next Steps
+- Restart backend (if running), open an EP in Studio/Batch, and click `3. Auto-Fit Speed` to verify clips like `#36/#37` and `#29/#30/#31` align cleanly end-to-end on `VOICE 1` (`trackRow = 0`) with zero overlap and zero cut-off.
+- Git commit the 2-Stage Auto-Fit upgrade + Phase 4 CI files when ready.
+
+---
+
+### Previous: 2026-12-06 17:50 — Phase 4 Complete: Production CI Quality Gate (`.github/workflows/ci.yml`) & Local `npm run check:all` (< 8s) ✅
 - **Committed Phase 3D Checkpoint:** Git commit `14776f5` (`refactor(dashboard): Phase 3D - split GeminiRouteModal.jsx into 17 focused modules`).
 - **GitHub Actions CI Workflow ([`.github/workflows/ci.yml`](file:///e:/khmer_ai_dubbing_studio/.github/workflows/ci.yml)):**
   - Triggers on `push` to `main` and all `pull_request`s with `concurrency` cancellation and least-privilege `permissions: contents: read`.

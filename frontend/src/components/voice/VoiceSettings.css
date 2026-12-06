@@ -409,3 +409,76 @@
   font-size: var(--text-sm);
   color: var(--text-primary);
 }
+
+/* Clip Speed ±0.05 Step & Preset Controls */
+.clip-speed-step-btn {
+  height: 24px;
+  padding: 0 6px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-desktop);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: var(--transition-fast);
+}
+
+.clip-speed-step-btn:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.12);
+  color: var(--primary-accent);
+}
+
+.clip-speed-step-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.clip-speed-step-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.clip-speed-preset-btn {
+  height: 25px;
+  padding: 0 4px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-desktop);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: var(--transition-fast);
+}
+
+.clip-speed-preset-btn:hover:not(:disabled):not(.is-active) {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: var(--bg-elevated-panel);
+  color: var(--text-primary);
+}
+
+.clip-speed-preset-btn.is-active {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--primary-accent);
+  font-weight: 700;
+}
+
+.clip-speed-preset-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

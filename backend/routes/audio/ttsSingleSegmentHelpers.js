@@ -3,14 +3,13 @@ const path = require("path");
 const {
   validateVoiceId,
   speedToEdgeRate,
-  resolvePriorSegmentAudioPath,
   computeTextSha256,
   writeAudioProvenance,
   verifyAudioFileProvenance,
 } = require("../../services/ttsService");
 const { detectSpeakerGender } = require("../../models/speakerRegistry");
-const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata } = require("../../services/episodeService");
-const { getUploadsDir, firstTruthy } = require("./audioHelpers");
+const { readEpisodeMetadataAsync } = require("../../services/episodeService");
+const { firstTruthy } = require("./audioHelpers");
 
 function normKnownGender(g) {
   const s = String(g || "").trim().toLowerCase();
@@ -119,31 +118,51 @@ function resolveSingleSegmentSpeedContext(segment, hasBodySpeed, hasBodyRate, ra
   return { requestedSpeedRaw, speedInfo, resolvedRate, hasExplicitUserSpeed, resolvedSegSpeed };
 }
 
-function resolvePeerSegmentsForSharedScan(reqBody, isEpisode, cleanSeries, cleanEpisode) {
+function addResolvedAudioRefNoStat(ref, audioDir, targetSet) {
+  if (!ref || typeof ref !== "string") return;
+  const clean = ref.split("?")[0].trim();
+  if (!clean) return;
+  if (path.isAbsolute(clean)) {
+    targetSet.add(path.resolve(clean));
+    if (audioDir) targetSet.add(path.resolve(audioDir, path.basename(clean)));
+    return;
+  }
+  if (audioDir) {
+    targetSet.add(path.resolve(audioDir, path.basename(clean)));
+  } else {
+    targetSet.add(path.resolve(clean));
+  }
+}
+
+function collectSegmentAudioRefsNoStat(seg, audioDir, targetSet) {
+  if (!seg || typeof seg !== "object") return;
+  addResolvedAudioRefNoStat(seg.audioPath, audioDir, targetSet);
+  addResolvedAudioRefNoStat(seg.audioFile, audioDir, targetSet);
+  addResolvedAudioRefNoStat(seg.audioUrl, audioDir, targetSet);
+}
+
+async function resolvePeerSegmentsForSharedScanAsync(reqBody, isEpisode, cleanSeries, cleanEpisode) {
   if (Array.isArray(reqBody.allSegments)) return reqBody.allSegments;
   if (!isEpisode || !cleanSeries || !cleanEpisode) return [];
-  const meta = getSeriesMetadata(cleanSeries);
-  const ep = (meta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
+  const ep = await readEpisodeMetadataAsync(cleanSeries, cleanEpisode, { skipDiskHydration: true });
   return Array.isArray(ep?.scriptData?.segments) ? ep.scriptData.segments : [];
 }
 
-function collectSharedAudioPathsForSingle(req, segment, audioDir, isEpisode, cleanSeries, cleanEpisode) {
+async function collectSharedAudioPathsForSingleAsync(req, segment, audioDir, isEpisode, cleanSeries, cleanEpisode) {
   const singleSharedAudioPaths = new Set();
   try {
     if (req.body.skipPeerDiskScan) {
       const sharedList = Array.isArray(req.body.sharedAudioFiles) ? req.body.sharedAudioFiles : [];
       for (const ref of sharedList) {
-        const peerPath = resolvePriorSegmentAudioPath({ audioPath: ref, audioFile: ref, audioUrl: ref }, audioDir);
-        if (peerPath) singleSharedAudioPaths.add(path.resolve(peerPath));
+        addResolvedAudioRefNoStat(ref, audioDir, singleSharedAudioPaths);
       }
       return singleSharedAudioPaths;
     }
 
-    const peerSegments = resolvePeerSegmentsForSharedScan(req.body, isEpisode, cleanSeries, cleanEpisode);
+    const peerSegments = await resolvePeerSegmentsForSharedScanAsync(req.body, isEpisode, cleanSeries, cleanEpisode);
     for (const peer of peerSegments) {
       if (!peer || String(peer.id) === String(segment.id)) continue;
-      const peerPath = resolvePriorSegmentAudioPath(peer, audioDir);
-      if (peerPath) singleSharedAudioPaths.add(path.resolve(peerPath));
+      collectSegmentAudioRefsNoStat(peer, audioDir, singleSharedAudioPaths);
     }
   } catch (_err) {
     return singleSharedAudioPaths;
@@ -161,34 +180,6 @@ function applySpeakerRegistryPatch(targetEp, speakerUpdate) {
       ...speakerUpdate.entry,
     },
   };
-}
-
-function scheduleManualVoicePrePersist(params) {
-  const { isEpisode, cleanSeries, cleanEpisode, isManual, hasCachedTargetVoice, segment, resolvedVoiceMeta, speakerUpdate } = params;
-  if (!isEpisode || !cleanSeries || !cleanEpisode || !isManual || hasCachedTargetVoice) {
-    return Promise.resolve();
-  }
-  const metaPathPre = path.join(getUploadsDir(), "projects", cleanSeries, "series.json");
-  return new Promise((resolve) => setImmediate(resolve))
-    .then(() => withSeriesMetadataLock(cleanSeries, () => {
-      if (!fs.existsSync(metaPathPre)) return;
-      updateSeriesMetadata(cleanSeries, (seriesMeta) => {
-        const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
-        if (!targetEp?.scriptData || !Array.isArray(targetEp.scriptData.segments)) return false;
-        const segIdx = targetEp.scriptData.segments.findIndex((s) => String(s.id) === String(segment.id));
-        if (segIdx !== -1) {
-          targetEp.scriptData.segments[segIdx] = {
-            ...targetEp.scriptData.segments[segIdx],
-            ...resolvedVoiceMeta,
-            audioOutdated: true,
-          };
-        }
-        applySpeakerRegistryPatch(targetEp, speakerUpdate);
-        targetEp.scriptData.updatedAt = Date.now();
-        return true;
-      }, { skipHydration: true, useStatCache: true, skipSanitize: true });
-    }))
-    .catch(() => undefined);
 }
 
 function createRequestAbortController(req, res) {
@@ -233,6 +224,7 @@ function buildSingleProvenancePayload(updatedSegment, params) {
 }
 
 function ensureSingleAudioProvenance(updatedSegment, audioDir, params) {
+  if (updatedSegment._provenanceVerified) return;
   if (!updatedSegment.audioPath || !fs.existsSync(updatedSegment.audioPath)) return;
   try {
     const provCheck = verifyAudioFileProvenance(
@@ -255,9 +247,8 @@ function ensureSingleAudioProvenance(updatedSegment, audioDir, params) {
 module.exports = {
   resolveSingleSegmentVoiceContext,
   resolveSingleSegmentSpeedContext,
-  collectSharedAudioPathsForSingle,
+  collectSharedAudioPathsForSingleAsync,
   applySpeakerRegistryPatch,
-  scheduleManualVoicePrePersist,
   createRequestAbortController,
   ensureSingleAudioProvenance,
 };

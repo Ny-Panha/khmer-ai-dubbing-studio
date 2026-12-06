@@ -14,6 +14,7 @@ const { resolvePythonBinary } = require('../audioSeparationService');
 const { registerProcess, unregisterProcess, terminateChildProcess } = require('../../utils/processRegistry');
 const { createAbortError } = require('../../utils/asyncSemaphore');
 const { applyBelowNormalPriority, buildWorkerEnv } = require('../../utils/workerProcessUtils');
+const { DEFAULT_OCR_ROI } = require('./ocrRoiResolver');
 
 let cachedAvailability = null;
 let lastAvailabilityCheckTime = 0;
@@ -119,10 +120,10 @@ class PersistentChineseOcrWorker {
       this.workerPath,
       '--persistent',
       '--det_limit_side_len', String(this.options.detLimitSideLen || Number(process.env.RAPIDOCR_DET_LIMIT_SIDE_LEN) || 320),
-      '--roi_ymin', String(this.options.roiYMin ?? 0.70),
-      '--roi_ymax', String(this.options.roiYMax ?? 1.00),
-      '--roi_xmin', String(this.options.roiXMin ?? 0.08),
-      '--roi_xmax', String(this.options.roiXMax ?? 0.92),
+      '--roi_ymin', String(this.options.roiYMin ?? DEFAULT_OCR_ROI.roiYMin),
+      '--roi_ymax', String(this.options.roiYMax ?? DEFAULT_OCR_ROI.roiYMax),
+      '--roi_xmin', String(this.options.roiXMin ?? DEFAULT_OCR_ROI.roiXMin),
+      '--roi_xmax', String(this.options.roiXMax ?? DEFAULT_OCR_ROI.roiXMax),
       '--intra_op_num_threads', String(this.options.intraOpNumThreads || process.env.RAPIDOCR_INTRA_OP_THREADS || 2),
     ];
 
@@ -473,10 +474,10 @@ async function executeLegacyBatch({
  * @param {object} params
  * @param {Array<{ filePath: string, timestampSec: number, id?: string, cueIndex?: number, isShortCue?: boolean, sceneCut?: boolean }>} params.frames
  * @param {object} [params.options={}]
- * @param {number} [params.options.roiYMin=0.72]
- * @param {number} [params.options.roiYMax=0.98]
- * @param {number} [params.options.roiXMin=0.10]
- * @param {number} [params.options.roiXMax=0.90]
+ * @param {number} [params.options.roiYMin=0.80]
+ * @param {number} [params.options.roiYMax=0.97]
+ * @param {number} [params.options.roiXMin=0.12]
+ * @param {number} [params.options.roiXMax=0.88]
  * @param {number} [params.options.detLimitSideLen=360]
  * @param {number} [params.options.batchSize=60] - Bound frames per batch to maintain low RAM & streaming progress
  * @param {AbortSignal} [params.signal=null]
@@ -524,10 +525,10 @@ async function runLocalChineseOcr({
   const pythonBin = resolvePythonBinary();
   const workerPath = path.resolve(__dirname, '../../workers/local_chinese_ocr_worker.py');
 
-  const roiYMin = typeof options.roiYMin === 'number' ? options.roiYMin : 0.70;
-  const roiYMax = typeof options.roiYMax === 'number' ? options.roiYMax : 1.00;
-  const roiXMin = typeof options.roiXMin === 'number' ? options.roiXMin : 0.08;
-  const roiXMax = typeof options.roiXMax === 'number' ? options.roiXMax : 0.92;
+  const roiYMin = typeof options.roiYMin === 'number' ? options.roiYMin : DEFAULT_OCR_ROI.roiYMin;
+  const roiYMax = typeof options.roiYMax === 'number' ? options.roiYMax : DEFAULT_OCR_ROI.roiYMax;
+  const roiXMin = typeof options.roiXMin === 'number' ? options.roiXMin : DEFAULT_OCR_ROI.roiXMin;
+  const roiXMax = typeof options.roiXMax === 'number' ? options.roiXMax : DEFAULT_OCR_ROI.roiXMax;
   const detLimitSideLen = typeof options.detLimitSideLen === 'number'
     ? options.detLimitSideLen
     : (Number(process.env.RAPIDOCR_DET_LIMIT_SIDE_LEN) || 320);
@@ -766,6 +767,7 @@ async function runLocalChineseOcr({
 }
 
 module.exports = {
+  DEFAULT_OCR_ROI,
   checkLocalChineseOcrStatus,
   isLocalChineseOcrAvailable,
   PersistentChineseOcrWorker,
