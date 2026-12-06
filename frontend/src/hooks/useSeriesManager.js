@@ -1431,7 +1431,7 @@ export function useSeriesManager({
     }
   }, [patchEpisodeInSeries]);
 
-  const fetchAllSeriesFromServer = async (explicitList = null) => {
+  const fetchAllSeriesFromServer = useCallback(async (explicitList = null) => {
     if (Array.isArray(explicitList)) {
       const healed = sanitizeAndHealSeriesList(explicitList);
       const merged = mergeServerSummarySeriesList(latestSeriesListRef.current, healed);
@@ -1453,7 +1453,7 @@ export function useSeriesManager({
       console.warn('[useSeriesManager] fetchAllSeriesFromServer error:', err);
     }
     return null;
-  };
+  }, []);
 
   // 8. Server-truth sync: lightweight summary refresh + single active episode hydration
   const refreshSeriesFromServer = useCallback(async () => {

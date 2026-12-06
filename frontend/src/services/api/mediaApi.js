@@ -55,10 +55,11 @@ export async function uploadVideoFile(file, options = {}) {
   }
 
   // Validate file type
-  const validExtensions = ['.mp4', '.mov', '.mkv', '.webm', '.avi'];
-  const ext = file.name.substring(file.name.lastIndexOf('.')).toLowerCase();
+  const validExtensions = ['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.ts', '.flv', '.wmv'];
+  const dotIdx = file.name.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? file.name.substring(dotIdx).toLowerCase() : '';
   if (!file.type.startsWith('video/') && !validExtensions.includes(ext)) {
-    throw new Error(`Unsupported file type (${ext}). Please select an MP4, MOV, MKV, or WEBM video.`);
+    throw new Error(`Unsupported file type (${ext || file.type || 'unknown'}). Please select a valid video file (MP4, MOV, MKV, WEBM, AVI, M4V, TS, FLV, WMV).`);
   }
 
   // Unlimited Video Size Support (up to 25 GB)

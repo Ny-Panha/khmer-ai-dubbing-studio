@@ -166,23 +166,28 @@ export default function HomeDashboard({
   const [folderUploadProgress, setFolderUploadProgress] = useState(null);
   const folderUploadInputRef = useRef(null);
 
-  // Always synchronize full series list from server truth on mount so folders created on disk (e.g. ss2) appear immediately
+  const onRefreshAllSeriesRef = useRef(onRefreshAllSeries);
+  onRefreshAllSeriesRef.current = onRefreshAllSeries;
+  const onRefreshSeriesRef = useRef(onRefreshSeries);
+  onRefreshSeriesRef.current = onRefreshSeries;
+
+  // Always synchronize full series list from server truth ONCE on mount (never re-trigger on callback identity)
   useEffect(() => {
     let cancelled = false;
     fetch('/api/series?summary=1')
-      .then((res) => res.json())
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!cancelled && data?.success && Array.isArray(data.series)) {
-          if (typeof onRefreshAllSeries === 'function') {
-            onRefreshAllSeries(data.series);
-          } else if (typeof onRefreshSeries === 'function') {
-            onRefreshSeries();
+          if (typeof onRefreshAllSeriesRef.current === 'function') {
+            onRefreshAllSeriesRef.current(data.series);
+          } else if (typeof onRefreshSeriesRef.current === 'function') {
+            onRefreshSeriesRef.current();
           }
         }
       })
       .catch((err) => console.warn('[HomeDashboard] Server series sync notice:', err?.message));
     return () => { cancelled = true; };
-  }, [onRefreshAllSeries, onRefreshSeries]);
+  }, []);
 
   // Ensure we always have a clean array of series folders (including activeSeries even if seriesList is temporarily stale)
   const allSeriesFolders = useMemo(() => {
@@ -311,7 +316,7 @@ export default function HomeDashboard({
     try {
       setIsCreatingFolder(true);
       setCreateFolderError(null);
-      const res = await fetch('/api/series', {
+      const createRes = await fetch('/api/series', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -324,9 +329,15 @@ export default function HomeDashboard({
           },
         }),
       });
-      const data = await res.json();
-      if (!data?.success || !data?.series?.id) {
-        throw new Error(data?.error || 'មិនអាចបង្កើត Folder រឿងបានទេ');
+      const createText = await createRes.text();
+      let data = null;
+      try {
+        data = createText ? JSON.parse(createText) : null;
+      } catch (_parseErr) {
+        data = null;
+      }
+      if (!createRes.ok || !data?.success || !data?.series?.id) {
+        throw new Error(data?.error || `មិនអាចបង្កើត Folder រឿងបានទេ (HTTP ${createRes.status})`);
       }
 
       const createdSeriesId = data.series.id;
@@ -353,6 +364,20 @@ export default function HomeDashboard({
     }
     if (rawFiles.length === 0) return;
 
+    const parseJsonSafe = async (res, fallbackMsg) => {
+      const text = await res.text();
+      let json = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch (_err) {
+        json = null;
+      }
+      if (!res.ok) {
+        throw new Error(json?.error || `${fallbackMsg} (HTTP ${res.status})`);
+      }
+      return json;
+    };
+
     const validExtensions = ['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.ts', '.flv', '.wmv'];
     const videoFiles = rawFiles.filter((file) => {
       const name = String(file?.name || '').toLowerCase();
@@ -362,12 +387,13 @@ export default function HomeDashboard({
     });
 
     if (videoFiles.length === 0) {
-      setCreateFolderError('Folder ដែលបានជ្រើសរើសមិនមាន file វីដេអូទេ! (គាំទ្រ MP4, MOV, MKV, WEBM, AVI)');
+      setCreateFolderError('Folder ដែលបានជ្រើសរើសមិនមាន file វីដេអូទេ! (គាំទ្រ MP4, MOV, MKV, WEBM, AVI, M4V, TS, FLV, WMV)');
       return;
     }
 
     const firstRel = String(videoFiles[0]?.webkitRelativePath || '');
-    const folderName = (firstRel.includes('/') ? firstRel.split('/')[0] : '').trim() || 'រឿងភាគថ្មី';
+    const relParts = firstRel.split(/[\\/]/).filter(Boolean);
+    const folderName = (relParts.length > 1 ? relParts[0] : '').trim() || 'រឿងភាគថ្មី';
 
     const exists = allSeriesFolders.some(
       (f) =>
@@ -413,7 +439,7 @@ export default function HomeDashboard({
           },
         }),
       });
-      const createData = await createRes.json();
+      const createData = await parseJsonSafe(createRes, 'មិនអាចបង្កើត Folder រឿងបានទេ');
       if (!createData?.success || !createData?.series?.id) {
         throw new Error(createData?.error || 'មិនអាចបង្កើត Folder រឿងបានទេ');
       }
@@ -442,8 +468,8 @@ export default function HomeDashboard({
             requestedNumber: epNum,
           }),
         });
-        const epData = await epRes.json();
-        if (!epRes.ok || !epData?.success) {
+        const epData = await parseJsonSafe(epRes, `មិនអាចបង្កើតភាគទី ${epNum} បានទេ`);
+        if (!epData?.success) {
           throw new Error(epData?.error || `មិនអាចបង្កើតភាគទី ${epNum} បានទេ`);
         }
 
@@ -469,7 +495,7 @@ export default function HomeDashboard({
         });
       }
 
-      await fetch(`/api/series/${encodedSeriesId}/sync`, {
+      const syncRes = await fetch(`/api/series/${encodedSeriesId}/sync`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -481,6 +507,7 @@ export default function HomeDashboard({
           },
         }),
       });
+      await parseJsonSafe(syncRes, 'មិនអាចរក្សាទុកទិន្នន័យ Folder បានទេ');
 
       if (typeof onSwitchSeries === 'function') {
         await onSwitchSeries(createdSeriesId);
@@ -506,6 +533,10 @@ export default function HomeDashboard({
           if (typeof onRefreshSeries === 'function') {
             await onRefreshSeries();
           }
+        } catch (_) {}
+      } else if (createdSeriesId && uploadedEpisodes.length === 0) {
+        try {
+          await fetch(`/api/series/${encodeURIComponent(createdSeriesId)}`, { method: 'DELETE' });
         } catch (_) {}
       }
       setCreateFolderError(err?.message || 'មានបញ្ហាក្នុងការ Upload Folder វីដេអូ');

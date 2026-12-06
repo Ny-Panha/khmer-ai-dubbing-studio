@@ -42,7 +42,7 @@ const {
 const router = express.Router();
 
 // Allowed media extensions (strictly allowlisted to block active content such as .html/.svg/.js)
-const ALLOWED_VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv"]);
+const ALLOWED_VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv", ".m4v", ".ts", ".wmv"]);
 const ALLOWED_BGM_EXTENSIONS = new Set([".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac", ".mp4", ".webm"]);
 const ALLOWED_UPLOAD_EXTENSIONS = new Set([...ALLOWED_VIDEO_EXTENSIONS, ...ALLOWED_BGM_EXTENSIONS]);
 

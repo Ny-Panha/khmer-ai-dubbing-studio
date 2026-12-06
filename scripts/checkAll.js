@@ -42,6 +42,7 @@ const CORE_TEST_FILES = [
   'backend/tests/timeline_auto_align_and_snap_fix.test.js',
   'backend/tests/inspector_live_autofollow.test.js',
   'backend/tests/playback_proxy_and_webaudio_0ms.test.js',
+  'backend/tests/home_dashboard_import_folder.test.js',
   'frontend/src/utils/audioSyncUtils.test.js',
   'frontend/src/utils/waveformCache.test.js',
 ];

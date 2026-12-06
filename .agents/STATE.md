@@ -2,12 +2,234 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-06 20:45 (UTC+7)
-- **Branch:** `refactor/phase1-4-quality-gate`
+- **Timestamp:** 2026-12-06 22:41 (UTC+7)
+- **Branch:** `main`
 
 ## Summary
 
-### 2026-12-06 20:45 — Fixed Invisible-Wall Drag Lock on `VOICE 1` (`#59` blocked by audio-less `#60/#61`) ✅
+### 2026-12-06 22:41 — Added 1-Tap Button UI (Scoped Menu Commands, Persistent Reply Keyboards, Admin Members Pagination & 7-Day Expiring View) & Verified Live ✅
+- **1. Scoped Telegram Menu & Persistent Reply Keyboards ([`telegram_vip_bot/ui.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.js), [`telegram_vip_bot/bot.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/bot.js)):**
+  - Synced `bot.setMyCommands` on startup for default users (`/start`, `/status`) and Admin chat scope (`/admin`, `/members`, `/db_stats`, `/check_permissions`, `/start`).
+  - Added `buildAdminReplyKeyboard()` (`👥 សមាជិក VIP`, `⏰ ជិតផុតកំណត់`, `💾 ស្ថានភាព DB`, `🛡️ ឆែកសិទ្ធិ Bot`, `🎬 មើល UI ភ្ញៀវ`) and `buildCustomerReplyKeyboard()` (`💎 ទិញ / បន្ត VIP`, `📊 ស្ថានភាព VIP របស់ខ្ញុំ`) with strict `isAdminActor` checks on all admin buttons and `/admin` + `/members` commands.
+- **2. Paginated Members & Expiring-Soon Views ([`ui.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.js)):**
+  - `buildAdminMembersPageView`: sorts active VIPs by soonest `expiresAt` (`10` per page, `⬅️ មុន` / `បន្ទាប់ ➡️` via `members_page:<n>`) with Cambodia `DD/MM/YYYY` formatting and days left.
+  - `buildExpiringSoonView`: lists `expired_pending_action` + active members expiring within 7 days.
+- **3. Tests, Lint & Render Live Verification:**
+  - Updated [`ui.test.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.test.js): `node --check` + `npm test` → **20/20 PASS (0 fail)**; `npx oxlint --deny-warnings telegram_vip_bot` → **0 warnings, 0 errors**.
+  - Committed ONLY `telegram_vip_bot/` (`f4ce56c`) and pushed `main -> origin/main`.
+  - Render deploy `dep-dcao3ci9lscs73ar7aj0` (`f4ce56ce`) is **LIVE** (`2026-12-06T15:39:57Z`); logs confirmed `📌 [MENU] Telegram Menu Commands synced (default + admin)`, `✅ Bot is initialized and listening for messages!`, and zero duplicate `[SEED]` re-runs across deploy.
+
+## Active Environment
+- Render Service: `telegram_vip_bot` (`srv-dc2grks0916s73a39vtg`) — **LIVE** (`dep-dcao3ci9lscs73ar7aj0`, commit `f4ce56ce`, `DB_PATH=/var/data/db.json`, `TZ=Asia/Phnom_Penh`, `AUTO_KICK_ON_EXPIRY=false`, 31 legacy VIPs persisted).
+
+## Next Steps
+- In Telegram (`@dragontown_member_bot` as Admin `@ny_panha`): tap `/admin` or `/start` once to dock the persistent bottom buttons and inspect `☰ Menu`, then tap `👥 សមាជិក VIP`, `⏰ ជិតផុតកំណត់`, `💾 ស្ថានភាព DB`, and `🛡️ ឆែកសិទ្ធិ Bot`.
+
+---
+
+### Previous: 2026-12-06 22:37 — Restored All 31 Legacy Approved VIP Members via Idempotent `seedLegacyVipsOnce` & Verified Live on Render ✅
+- **1. Created [`telegram_vip_bot/legacyVipSeed.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/legacyVipSeed.js) & Wired into Startup:**
+  - Included all 31 verified approved VIP members with exact UTC `expiresAt` timestamps (`2026-12-24` .. `2027-01-05`), `plan: '1m'`, `planName: 'Dragon Town VIP 1 Month'`, `planDays: 30`, `status: 'active'`, `warned3d: false`, `adminNotifiedExpired: false`, `name`, and `username`.
+  - Guarded by `db.meta.legacyVipsSeeded_2026_12_06 === true` in [`db.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/db.js) + per-user newer-`expiresAt` check so it runs strictly once and never overwrites newer renewals or kicked users.
+  - Invoked `seedLegacyVipsOnce({ db, logger: console })` on startup in [`bot.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/bot.js#L132-L135).
+- **2. Tests, Lint & Render Live Verification:**
+  - Added idempotency + 31-member seed tests in [`verification_and_expiry.test.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/verification_and_expiry.test.js): `node --check` + `npm test` → **18/18 PASS (0 fail)**; `npx oxlint --deny-warnings telegram_vip_bot` → **0 warnings, 0 errors**.
+  - Committed ONLY `telegram_vip_bot/` (`0da5edf`) and pushed `main -> origin/main`.
+  - Render auto-deploy `dep-dcao1k68bjmc739ggmfg` (`0da5edf5`) is **LIVE** (`2026-12-06T15:36:21Z` / `22:36:21 UTC+7`); live logs confirmed: `[SEED] Restored 31 legacy VIP members into /var/data/db.json` and `✅ Bot is initialized and listening for messages!` with zero errors.
+
+## Active Environment
+- Render Service: `telegram_vip_bot` (`srv-dc2grks0916s73a39vtg`) — **LIVE** (`dep-dcao1k68bjmc739ggmfg`, commit `0da5edf5`, `DB_PATH=/var/data/db.json`, `TZ=Asia/Phnom_Penh`, `AUTO_KICK_ON_EXPIRY=false`, 31 legacy VIPs restored).
+
+## Next Steps
+- In Telegram (`@dragontown_member_bot` as Admin `@ny_panha`): run `/db_stats` to confirm `Users: 31 (Active: 31)` stored in `/var/data/db.json`.
+
+---
+
+### Previous: 2026-12-06 22:26 — Added `TZ=Asia/Phnom_Penh` on Render & Verified Live Deploy ✅
+- Added `TZ=Asia/Phnom_Penh` via Render MCP (`update_environment_variables`, `replace: false`, `deploy: true`) on `telegram_vip_bot` (`srv-dc2grks0916s73a39vtg`) alongside `DB_PATH=/var/data/db.json` (total 12 env vars verified via `list_environment_variables`).
+- Deploy `dep-dcanslou01pc73dr7qp0` (`a59c66d7`) is **LIVE** (`2026-12-06T15:25:49Z` / `22:25:49 UTC+7`) with `📌 DB Path: /var/data/db.json`, `📌 Expiry Mode: Admin-Controlled Alert (Manual Kick)`, and `✅ Bot is initialized and listening for messages!` with zero errors.
+
+## Active Environment
+- Render Service: `telegram_vip_bot` (`srv-dc2grks0916s73a39vtg`) — **LIVE** (`dep-dcanslou01pc73dr7qp0`, commit `a59c66d7`, `DB_PATH=/var/data/db.json`, `TZ=Asia/Phnom_Penh`, `AUTO_KICK_ON_EXPIRY=false`).
+
+## Next Steps
+- In Telegram (`@dragontown_member_bot` as Admin `@ny_panha`):
+  1. Run `/check_permissions`
+  2. Run `/test_expire 8293490463 15`
+  3. Wait 15s and test clicking `🚫 ដកចេញពីក្រុម (Kick)`.
+
+---
+
+### Previous: 2026-12-06 22:24 — Upgraded `telegram_vip_bot` to Admin-Controlled Expiry Alerts + Manual Kick / Remind / 3-Day Grace & Deployed Live ✅
+- **1. Configurable `AUTO_KICK_ON_EXPIRY` (default `false`) & One-Time Admin Alert Card:**
+  - [`telegram_vip_bot/expiry.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/expiry.js): updated `runExpirySweep` (`autoKickOnExpiry = false` default) so expired members in Admin-Controlled mode are marked `status: 'expired_pending_action'` + `adminNotifiedExpired: true`, DM'd with `🔄 បន្ត VIP ឥឡូវនេះ`, and Admin receives 1 alert card (`buildAdminExpiryAlertCard`) with `🚫 ដកចេញពីក្រុម (Kick)` (`exp_kick:<userId>`), `📩 ទារបន្តម្តងទៀត` (`exp_remind:<userId>`), and `⏳ ពន្យារ 3 ថ្ងៃ` (`exp_grace3d:<userId>`). Still preserves full `banChatMember -> 1500ms -> unbanChatMember` auto-kick when `AUTO_KICK_ON_EXPIRY=true`.
+  - Added `handleAdminExpiryAction` in [`expiry.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/expiry.js) with renewal safety check on `exp_kick` (refuses to kick if `expiresAt > now && status === 'active'`), `exp_remind` DM resend, and `exp_grace3d` (`+3 days`, resets `adminNotifiedExpired: false`).
+  - [`telegram_vip_bot/ui.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.js), [`telegram_vip_bot/db.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/db.js), [`telegram_vip_bot/bot.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/bot.js), [`telegram_vip_bot/.env.example`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/.env.example): added `buildAdminExpiryAlertCard`, `buildExpiredUserNoticeText`, `exp_*` admin-scoped callback routing, `username`/`adminNotifiedExpired` persistence & reset on renewal, `AUTO_KICK_ON_EXPIRY` config, and `/test_expire` alert flow.
+- **2. Tests, Lint & Live Render Deploy:**
+  - Updated [`ui.test.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.test.js) & [`verification_and_expiry.test.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/verification_and_expiry.test.js): `node --check` + `npm test` → **16/16 PASS (0 fail)**; `npx oxlint --deny-warnings telegram_vip_bot` → **0 warnings, 0 errors**.
+  - Committed ONLY `telegram_vip_bot/` (`a59c66d`) and pushed `main -> origin/main`.
+  - Render auto-deploy `dep-dcanrfjtqb8s7389ddm0` (`a59c66d7`) is **LIVE** (`2026-12-06T15:23:15Z`); live logs confirm `📌 DB Path: /var/data/db.json`, `📌 Expiry Mode: Admin-Controlled Alert (Manual Kick)`, `✅ Bot is initialized and listening for messages!`.
+
+## Active Environment
+- Render Service: `telegram_vip_bot` (`srv-dc2grks0916s73a39vtg`) — **LIVE** (`dep-dcanrfjtqb8s7389ddm0`, commit `a59c66d7`, `DB_PATH=/var/data/db.json`, `AUTO_KICK_ON_EXPIRY=false` Admin-Controlled Alert Mode).
+
+## Next Steps
+- In Telegram (as Admin `@ny_panha`): test `/check_permissions`, `/db_stats`, and `/test_expire <testUserId> 15` on a secondary account to verify the Admin alert card + `🚫 ដកចេញពីក្រុម (Kick)`, `📩 ទារបន្តម្តងទៀត`, and `⏳ ពន្យារ 3 ថ្ងៃ` buttons live.
+
+---
+
+### Previous: 2026-12-06 22:19 — Added `DB_PATH=/var/data/db.json` on Render, Implemented `pruneOldData` + `/db_stats`, Pushed & Verified Live Deploy ✅
+- **1. Render Env Var Updated via MCP:**
+  - Added `DB_PATH=/var/data/db.json` (`replace: false`, merged with all 10 existing keys) on `telegram_vip_bot` (`srv-dc2grks0916s73a39vtg`) via `update_environment_variables`; verified 11 keys via `list_environment_variables`.
+- **2. Implemented `pruneOldData`, `getDbStats` & Admin `/db_stats`:**
+  - [`telegram_vip_bot/db.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/db.js#L417-L579): added `getDbPath()`, `getDbStats()`, and `pruneOldData()` (prunes expired `bakongSessions` >24h, `rejected` payments >30d, and stale `pending` payments/locks >7d while strictly preserving all `users` and `approved` anti-fraud locks).
+  - [`telegram_vip_bot/bot.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/bot.js): logged startup `📌 DB Path: ...`, invoked `db.pruneOldData()` in `executeExpirySweep`, and added Admin-only `/db_stats` command reporting DB path, persistent disk status, size, and counts.
+  - [`telegram_vip_bot/verification_and_expiry.test.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/verification_and_expiry.test.js): added tests for `pruneOldData`, `getDbStats`, and `/db_stats`; `node --check` on all `.js` files + `npm test`: **14/14 PASS (0 fail)**.
+- **3. Git Commit, Push & Render Live Verification:**
+  - Committed ONLY `telegram_vip_bot/` (`38194c4`) and pushed `main -> origin/main`.
+  - Render auto-deploy `dep-dcanpebbc2fs73enkn30` (`38194c4a`) finished `status: live` at `2026-12-06T15:18:50Z` (`22:18:50 UTC+7`); live logs confirmed `📌 DB Path: /var/data/db.json`, all 3 KHQR assets ready, `✅ Bot is initialized and listening for messages!`, and `⏰ [VIP Expiry] Running expiry sweep (startup)...` with zero errors.
+
+## Active Environment
+- Render Service: `telegram_vip_bot` (`srv-dc2grks0916s73a39vtg`) — **LIVE** (`dep-dcanpebbc2fs73enkn30`, commit `38194c4a`, `DB_PATH=/var/data/db.json` on 1 GB Persistent Disk `/var/data`).
+
+## Next Steps
+- In Telegram (as Admin `@ny_panha`): run `/check_permissions` and `/db_stats` in the bot chat to verify group Admin permissions (`can_invite_users` + `can_restrict_members`) and `/var/data/db.json` storage live, and optionally test `/test_expire <testUserId> 60` on a secondary test account.
+
+---
+
+### Previous: 2026-12-06 22:14 — Audited Render `telegram_vip_bot` Logs, Disk & Environment Variables via Render MCP ✅
+- **Service Status (`srv-dc2grks0916s73a39vtg`):** `background_worker` (`not_suspended`, Singapore, Node `24.22.1`, root `telegram_vip_bot/`, branch `main`). Live deploy `dep-dcangft9el5s73a2kmp0` (`commit 930d857396` — `"feat(bot): premium blockquote UI, inline buttons, and 3-plan instant QR switcher"`) went live at `2026-12-06T15:01:52Z` (`22:01 UTC+7`).
+- **Logs:** Current live instance (`srv-dc2grks0916s73a39vtg-bs7j8`) booted cleanly (`🤖 Dragon Town Member Bot is running...`, 3 KHQR plans `1m/3m/6m` ready, `✅ Bot is initialized and listening for messages!`) with zero errors after `15:01:52Z`. Earlier logs (`14:13:31Z–14:14:22Z`) showed `ETELEGRAM: 409 Conflict` polling overlaps and `14:16:37Z` `[FRAUD PREVENTED] Duplicate slip rejected`.
+- **Disk vs Env Vars Gap Found:** 1 GB persistent disk (`dsk-dcangft9el5s73a2kmfg`) is attached at `/var/data`, **but `DB_PATH` is NOT set** in Render Env Vars (currently 10 keys set: `ACCOUNT_NAME`, `ACCOUNT_USD`, `ADMIN_CHAT_ID`, `BANK_NAME`, `BOT_TOKEN`, `KHQR_IMAGE_PATH`, `PLAN_NAME`, `SUBSCRIPTION_DAYS`, `SUBSCRIPTION_PRICE_USD`, `VIP_CHANNEL_ID`). Without `DB_PATH=/var/data/db.json`, [`db.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/db.js#L52-L72) writes to ephemeral `data/db.json`.
+
+## Active Environment
+- Render Service: `telegram_vip_bot` (`srv-dc2grks0916s73a39vtg`) live on Render (`main` @ `930d857396`), Persistent Disk mounted at `/var/data` (`1 GB`).
+
+## Next Steps
+- If user approves: set `DB_PATH=/var/data/db.json` (plus any desired env vars like `ADMIN_USERNAME`, `BRAND_NAME`, `SUBSCRIPTION_PRICE_3M_USD`, `SUBSCRIPTION_PRICE_6M_USD`, `KHQR_IMAGE_1M/3M/6M`) on Render via MCP (`update_environment_variables` without `replace`).
+
+---
+
+### Previous: 2026-12-06 22:10 — Configured & Verified Render MCP Server (`~/.gemini/config/mcp_config.json`) ✅
+- Added `"render"` remote MCP server (`serverUrl: "https://mcp.render.com/mcp"`, Bearer header, `disabled: false`) in [`mcp_config.json`](file:///C:/Users/nhastar/.gemini/config/mcp_config.json) via `agy.exe mcp add` while keeping all existing servers (`Roblox_Studio`, `canva-connect`, `chrome-devtools-brave`, `figcraft`, `github`, `runpod`) intact.
+- Verified `agy.exe mcp list` (`render` enabled), MCP `initialize` + `tools/list` (`56` tools) + `list_workspaces` (`My Workspace`), and Render service discovery (`telegram_vip_bot`, `background_worker`, `not_suspended`).
+
+## Active Environment
+- Global MCP config: `C:\Users\nhastar\.gemini\config\mcp_config.json` (`render` MCP enabled; click **Refresh** in Antigravity IDE **MCP Servers** to load tools into the IDE session).
+- Render service detected: `telegram_vip_bot` (`background_worker`, `not_suspended`).
+
+## Next Steps
+- In Antigravity IDE: click **... (More Actions) → MCP Servers → Refresh**, then test `"Check my Render service telegram_vip_bot logs and env vars"`.
+- Security reminder: never commit the Render API key or `BOT_TOKEN` to GitHub; keep them only in `~/.gemini/config/mcp_config.json` and Render Environment Variables.
+
+---
+
+### Previous: 2026-12-06 22:08 — Converted `brain-search` to NTFS Folder Junctions & Moved Script (`204` folders) ✅
+- Replaced `.lnk` shortcuts with native NTFS Folder Junctions (`ReparsePoint`) so Windows Explorer, IDE file trees, and breadcrumbs show readable folder names without modifying original UUID folders in `brain\`:
+  - `C:\Users\nhastar\.gemini\antigravity\brain-search\` (**81** folder junctions + `_INDEX.md`)
+  - `C:\Users\nhastar\.gemini\antigravity-ide\brain-search\` (**123** folder junctions + `_INDEX.md`)
+- Moved generator script out of UUID `scratch\` to [`update_brain_search.py`](file:///C:/Users/nhastar/.gemini/antigravity/brain-search/update_brain_search.py) (`0` leftover `.lnk` files).
+
+---
+
+### Previous: 2026-12-06 21:54 — Fixed HomeDashboard Infinite Re-Render Freeze (`keang brave`) & `Import Folder` Upload Errors ✅
+- **1. Fixed Infinite Mount-Sync Loop Freezing Brave on Home / Import Folder:**
+  - [`frontend/src/hooks/useSeriesManager.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useSeriesManager.js#L1434-L1456): wrapped `fetchAllSeriesFromServer` in `useCallback(..., [])` instead of creating a new function reference on every render.
+  - [`frontend/src/components/layout/HomeDashboard.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/layout/HomeDashboard.jsx#L170-L190): stored `onRefreshAllSeries` and `onRefreshSeries` in refs and changed mount sync `useEffect` deps from `[onRefreshAllSeries, onRefreshSeries]` -> `[]`, eliminating the endless `fetch('/api/series?summary=1') -> setSeriesList -> saveSeriesList (localStorage) -> new callback -> re-fetch` storm that froze Brave.
+- **2. Hardened `Import Folder` & Video Extension Parity:**
+  - [`frontend/src/components/layout/HomeDashboard.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/layout/HomeDashboard.jsx#L349-L545): split `webkitRelativePath` on both `/` and `\`, safely parsed non-JSON HTTP errors, validated `POST /api/series/:id/sync` response, and automatically cleaned up empty failed folders (`DELETE /api/series/:id`) so retries aren't blocked by `"Folder ... មានរួចហើយ"`.
+  - [`frontend/src/services/api/mediaApi.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/mediaApi.js#L58) & [`backend/routes/systemRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/systemRoutes.js#L45): aligned allowed video extensions (`.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v`, `.ts`, `.flv`, `.wmv`) with `HomeDashboard.jsx`.
+- **3. Tests & Verification:**
+  - Added [`backend/tests/home_dashboard_import_folder.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/home_dashboard_import_folder.test.js) (3/3 PASS, `oxlint --deny-warnings`: 0 warnings, 0 errors) and registered in [`scripts/checkAll.js`](file:///e:/khmer_ai_dubbing_studio/scripts/checkAll.js), [`package.json`](file:///e:/khmer_ai_dubbing_studio/package.json), and [`.github/workflows/ci.yml`](file:///e:/khmer_ai_dubbing_studio/.github/workflows/ci.yml).
+  - `npm run check:all`: **ALL 6 GATES PASSED in `3.79s`** (`15` core offline suites, **73/73 PASS, 0 fail**).
+
+---
+
+### Previous: 2026-12-06 21:50 — Created Searchable `brain-search` Shortcuts & `_INDEX.md` (203 folders) ✅
+- Generated Windows `.lnk` folder shortcuts + `_INDEX.md` tables without modifying original UUID folders in `brain\`:
+  - `C:\Users\nhastar\.gemini\antigravity\brain-search\` (**80** shortcuts + `_INDEX.md`)
+  - `C:\Users\nhastar\.gemini\antigravity-ide\brain-search\` (**123** shortcuts + `_INDEX.md`)
+- Format: `YYYY-MM-DD [Project] Title (short-uuid).lnk` (powered by `ConversationService/ListConversations`, `# Conversation History` snippets, `transcript.jsonl`, and `*.md` metadata).
+
+---
+
+### 2026-12-06 21:43 — Cleaned Gemini Brain Screenshots & Temp Media (`341.49 MB` freed) ✅
+- Deleted **1,593 files** (**341.49 MB**) across `C:\Users\nhastar\.gemini\antigravity\brain` (`.system_generated\logs\media`, `tempmediaStorage`, `.tempmediaStorage`, excluding active session) and `C:\Users\nhastar\.gemini\antigravity-ide\brain` (`.tempmediaStorage`, `.user_uploaded`, `.system_generated` images, and root verify/inspect screenshots) while preserving chat transcripts and `scratch` assets.
+- Remaining sizes: `antigravity\brain` = `1,198.96 MB`, `antigravity-ide\brain` = `308.95 MB`.
+
+---
+
+### 2026-12-06 21:42 — Production Upgrade for `@dragontown_member_bot` (HTML UI + Anti-Duplicate `used_transactions` + Real Expiry Enforcement) ✅
+- **1. Premium HTML UI & 1M/3M/6M Plan Selector ([`telegram_vip_bot/ui.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.js)):**
+  - `buildWelcomeKeyboard` renders full-label plan buttons (`💎 1 ខែ — $1.00`, `🔥 3 ខែ — $2.50`, `👑 6 ខែ — $4.50` with `✅` indicator) + utility row (`📊 ពិនិត្យស្ថានភាព VIP`, `💬 ទាក់ទង Admin` → `https://t.me/ny_panha`) and optional Bakong auto-verify button when `BAKONG_API_TOKEN` + `BAKONG_ACCOUNT_ID` are set.
+  - Added `computeStackedSubscription()` so renewing early stacks `planDays` (`30 / 90 / 180`) onto existing active `expiresAt` and resets `warned3d: false`.
+- **2. Anti-Duplicate Payment Receipt Guard & Verification ([`telegram_vip_bot/db.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/db.js), [`telegram_vip_bot/paymentVerification.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/paymentVerification.js), [`telegram_vip_bot/bot.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/bot.js)):**
+  - Added `usedTransactions` (`byImageHash` SHA-256 + `byTransactionId`) in `db.js` with atomic temp-file writes: pending submissions lock against double-submits, `approved` locks permanently, and `rejected` releases the lock.
+  - Receipt handler (both `photo` and image `document`) downloads the image buffer, computes SHA-256 (`image_hash`), extracts `Trx. ID` from caption (or optional Gemini Vision OCR if `GEMINI_API_KEY` is set), and auto-rejects duplicates immediately with `❌ វិក្កយបត្រនេះត្រូវបានប្រើប្រាស់រួចហើយ! សូមផ្ញើវិក្កយបត្របង់ប្រាក់ថ្មី។` without forwarding to Admin.
+  - Added optional Bakong KHQR Open API `check_transaction_by_md5` polling (`buildBakongDynamicKhqr` + `checkBakongTransactionByMd5`) when `BAKONG_API_TOKEN` + `BAKONG_ACCOUNT_ID` are configured in `.env`.
+- **3. Verified 1-Time Invite Links, 10-Min Expiry Enforcement & Admin Commands ([`telegram_vip_bot/expiry.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/expiry.js), [`telegram_vip_bot/bot.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/bot.js)):**
+  - Enforced `member_limit: 1` and `expire_date: Math.floor(Date.now() / 1000) + 86400` (24h) on all VIP invite links.
+  - Scheduled `runExpirySweep` every 10 minutes (`*/10 * * * *`) plus once on bot startup: sends 3-day Khmer warning (`warned3d: true`) with `🔄 បន្ត VIP`, and on expiry runs `banChatMember` → `1500ms` delay → `unbanChatMember(..., { only_if_banned: true })` → marks `status: 'expired'` → DMs user with `🔄 បន្ត VIP ឥឡូវនេះ`.
+  - Added Admin-only (`@ny_panha` / `ADMIN_CHAT_ID`) commands: `/check_permissions` (`can_invite_users` & `can_restrict_members`) and `/test_expire <userId> <seconds>`.
+- **4. Tests & Verification:**
+  - Added [`telegram_vip_bot/verification_and_expiry.test.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/verification_and_expiry.test.js) and updated [`telegram_vip_bot/ui.test.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.test.js) & [`telegram_vip_bot/package.json`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/package.json).
+  - `node --check` on all 5 source modules + `npm test`: **13/13 PASS (0 fail)**.
+
+## Active Environment
+- Branch: `main` (`telegram_vip_bot` standalone Node.js bot; note live server is currently polling with the same `BOT_TOKEN`).
+
+## Next Steps
+- Commit & push `telegram_vip_bot/` to `main` so your hosting (Render/Railway) deploys the new bot code + cropped QR assets.
+- Once deployed, send `/check_permissions` to verify `can_invite_users` + `can_restrict_members`, and test `/test_expire <testUserId> 60` on a secondary account.
+
+---
+
+### Previous: 2026-12-06 21:04 — Upgraded Telegram VIP Bot to 3-Plan Instant QR Switcher (`$1.00 / $2.50 / $4.50`) ✅
+- **1. Cropped & Verified All 3 KHQR Assets (`904x988`, `0.915:1`):**
+  - [`telegram_vip_bot/assets/1$.png`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/assets/1$.png) (`$1.00` — EMV tag `54031.0`), [`telegram_vip_bot/assets/2.5$.png`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/assets/2.5$.png) (`$2.50` — EMV tag `54032.5`), [`telegram_vip_bot/assets/4.5$.png`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/assets/4.5$.png) (`$4.50` — EMV tag `54034.5`).
+  - All 3 cropped identically to `904x988` with 100% OpenCV QR payload match (`204 bytes` each) so switching plans never jumps or resizes the Telegram photo bubble.
+- **2. Instant In-Place Plan Switcher & Admin Multi-Plan Approval ([`telegram_vip_bot/ui.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.js), [`telegram_vip_bot/bot.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/bot.js), [`telegram_vip_bot/db.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/db.js)):**
+  - Added Row 1 plan selector buttons right under the QR: `[ ✅ 1 ខែ $1 ]` | `[ 3 ខែ $2.5 ]` | `[ 6 ខែ $4.5 ]` (`plan:1m`, `plan:3m`, `plan:6m`).
+  - Clicking any plan updates the QR photo, HTML `<blockquote>` caption (price, `30/90/180 ថ្ងៃ`, savings badge), and `✅` active button **in place** via `editMessageMedia` with Telegram `file_id` caching (and clean `sendPhoto` fallback).
+  - Persisted user's selected plan in `db.js` (`getSelectedPlan` / `setSelectedPlan`), forwarded selected plan on slip submission, and added Admin quick-override Approve buttons (`Approve 3 ខែ ($2.5)` + other 2 plans) that compute exact `30 / 90 / 180` day expiry and update welcome/group/auto-kick messages accurately.
+  - Updated [`telegram_vip_bot/.env.example`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/.env.example) and local `telegram_vip_bot/.env` (`KHQR_IMAGE_1M/3M/6M`).
+- **3. Tests & Verification:**
+  - Expanded [`telegram_vip_bot/ui.test.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.test.js): **9/9 PASS, 0 fail** + `node --check` on `bot.js`/`ui.js`/`db.js` + `db.js` `selectedPlans` persistence PASS.
+
+## Active Environment
+- Branch: `main` (`telegram_vip_bot` standalone Node.js bot; restart/deploy to activate live).
+
+## Next Steps
+- Start or deploy `telegram_vip_bot` (`npm start` in `telegram_vip_bot/`), test `/start`, tap `1 ខែ $1` / `3 ខែ $2.5` / `6 ខែ $4.5` to verify instant in-place QR switching, and test slip approval for 3m/6m plans.
+
+---
+
+### Previous: 2026-12-06 20:59 — Upgraded Telegram VIP Bot UI (5 Premium Improvements + Cropped KHQR + Inline Buttons) ✅
+- **1. Telegram HTML `<blockquote>` Cards, 1-Tap Copy Account & Trust Line ([`telegram_vip_bot/ui.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.js)):**
+  - Created pure UI/callback module (`ui.js`) using Telegram HTML `<blockquote>` cards for VIP pricing/benefits and ABA Bank account details, plus `១–៥ នាទី` approval trust line across `/start`, payment received, and pending status views.
+  - Enforced `normalizeAccountNumber()` so `<code>007830386</code> <i>(ចុច Copy)</i>` ALWAYS has zero spaces (even if env has `007 830 386`) for clean 1-tap paste into ABA/ACLEDA/Wing.
+- **2. Inline Buttons & Safe User/Admin Callback Routing ([`telegram_vip_bot/bot.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/bot.js)):**
+  - Attached 2-row inline keyboard under the KHQR card: Row 1 `[ 📊 ពិនិត្យស្ថានភាព VIP ]` (`check_vip_status`), Row 2 `[ 🔄 ផ្ញើ QR ម្តងទៀត ]` (`resend_qr`) | `[ 💬 ទាក់ទង Admin ]` (`https://t.me/<ADMIN_USERNAME>` via `ADMIN_USERNAME`, defaulting to `ny_panha`).
+  - Separated user-scoped callbacks (`check_vip_status`, `resend_qr`) from strict Admin-only callbacks (`approve:*`, `reject:*`) in `callback_query`.
+  - Updated [`telegram_vip_bot/.env.example`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/.env.example) and local `telegram_vip_bot/.env` (`ADMIN_USERNAME`, `PLAN_NAME`, `ACCOUNT_USD`).
+- **3. Compact Cropped KHQR Image ([`telegram_vip_bot/assets/khqr.png`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/assets/khqr.png)):**
+  - Cropped excess top/bottom margins from `907x1280` → `904x988` (`0.915:1`, near 1:1 square, `297 KB` → `213 KB`) so QR + price + steps + buttons fit cleanly on small mobile screens.
+  - Verified exact 204-byte EMV KHQR payload match via `cv2.QRCodeDetector()`.
+- **4. Tests & Verification:**
+  - Added [`telegram_vip_bot/ui.test.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.test.js) and `"test"` script in [`telegram_vip_bot/package.json`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/package.json).
+  - `node --check` on `bot.js`, `ui.js`, `db.js` + `npm test` in `telegram_vip_bot`: **7/7 PASS, 0 fail**.
+- **Note Spotted:** Untracked `telegram_vip_bot/assets/2.5$.png` and `4.5$.png` were added by user; `2.5$.png` currently duplicates the `4.50 USD` QR image (needs real `2.50 USD` QR before enabling multi-plan selector).
+
+## Active Environment
+- Branch: `main` (`telegram_vip_bot` is standalone Node.js `node-telegram-bot-api`, not currently running locally).
+
+## Next Steps
+- Restart / deploy `telegram_vip_bot` and test `/start`, `📊 ពិនិត្យស្ថានភាព VIP`, `🔄 ផ្ញើ QR ម្តងទៀត`, and `💬 ទាក់ទង Admin` in Telegram.
+- If adding 3-plan selection (`1 ខែ $1.00 • 3 ខែ $2.50 • 6 ខែ $4.50`), replace `telegram_vip_bot/assets/2.5$.png` with the real `$2.50` ABA KHQR image first.
+
+---
+
+### Previous: 2026-12-06 20:45 — Fixed Invisible-Wall Drag Lock on `VOICE 1` (`#59` blocked by audio-less `#60/#61`) ✅
 - **1. Skip Non-Rendered / Audio-Less Segments in Collision, Snap & Lane Layout:**
   - [`frontend/src/utils/timelineUtils.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/timelineUtils.js): exported `isRenderedVoiceCollisionSegment` & `hasAnyRenderedVoiceAudio` and wired them into `collectTargetLaneRanges` so segments without audio (`!audioUrl && !audioPath && !audioFile`) or marked `skipTts`, `subtitleOnly`, `isSilentScene`, `muted`/`isMuted`, `hidden`, `audioFileMissing`, `hasAudio: false`, or `ttsStatus === 'empty_text'` NEVER act as invisible collision walls or snap targets.
   - [`frontend/src/components/timeline/TimelineEditor.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineEditor.jsx): skipped non-rendered segments in `segmentRows` lane occupancy and `trim-left`/`trim-right` collision loops.
