@@ -6,6 +6,32 @@ const VALID_PLAN_IDS = new Set(['1m', '3m', '6m']);
 const DUPLICATE_RECEIPT_MESSAGE =
   '❌ វិក្កយបត្រនេះត្រូវបានប្រើប្រាស់រួចហើយ! សូមផ្ញើវិក្កយបត្របង់ប្រាក់ថ្មី។';
 
+const ADMIN_KEYBOARD_BUTTONS = {
+  MEMBERS: '👥 សមាជិក VIP',
+  EXPIRING: '⏰ ជិតផុតកំណត់',
+  DB_STATS: '💾 ស្ថានភាព DB',
+  PERMISSIONS: '🛡️ ឆែកសិទ្ធិ Bot',
+  CUSTOMER_UI: '🎬 មើល UI ភ្ញៀវ'
+};
+
+const CUSTOMER_KEYBOARD_BUTTONS = {
+  BUY_RENEW: '💎 ទិញ / បន្ត VIP',
+  MY_STATUS: '📊 ស្ថានភាព VIP របស់ខ្ញុំ'
+};
+
+const DEFAULT_MENU_COMMANDS = [
+  { command: 'start', description: '🎬 មើលកញ្ចប់ & បង់ប្រាក់ VIP' },
+  { command: 'status', description: '📊 ពិនិត្យស្ថានភាព VIP របស់ខ្ញុំ' }
+];
+
+const ADMIN_MENU_COMMANDS = [
+  { command: 'admin', description: '🎛 បើកផ្ទាំងគ្រប់គ្រង Admin' },
+  { command: 'members', description: '👥 បញ្ជីសមាជិក VIP ទាំងអស់' },
+  { command: 'db_stats', description: '💾 ស្ថានភាព Database & Disk' },
+  { command: 'check_permissions', description: '🛡️ ឆែកសិទ្ធិ Bot ក្នុងក្រុម VIP' },
+  { command: 'start', description: '🎬 មើល UI ភ្ញៀវ' }
+];
+
 function escapeHTML(str) {
   if (!str) return '';
   return String(str)
@@ -22,6 +48,16 @@ function formatDate(date) {
     year: 'numeric',
     hour: '2-digit',
     minute: '2-digit'
+  });
+}
+
+function formatDateShort(date) {
+  const d = new Date(date);
+  return d.toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    timeZone: 'Asia/Phnom_Penh'
   });
 }
 
@@ -129,6 +165,28 @@ function buildRenewVipKeyboard(config = {}, buttonLabel = '🔄 បន្ត VIP
     row.push({ text: '💬 ទាក់ទង Admin', url: adminUrl });
   }
   return { inline_keyboard: [row] };
+}
+
+function buildAdminReplyKeyboard() {
+  return {
+    keyboard: [
+      [{ text: ADMIN_KEYBOARD_BUTTONS.MEMBERS }, { text: ADMIN_KEYBOARD_BUTTONS.EXPIRING }],
+      [{ text: ADMIN_KEYBOARD_BUTTONS.DB_STATS }, { text: ADMIN_KEYBOARD_BUTTONS.PERMISSIONS }],
+      [{ text: ADMIN_KEYBOARD_BUTTONS.CUSTOMER_UI }]
+    ],
+    resize_keyboard: true,
+    is_persistent: true
+  };
+}
+
+function buildCustomerReplyKeyboard() {
+  return {
+    keyboard: [
+      [{ text: CUSTOMER_KEYBOARD_BUTTONS.BUY_RENEW }, { text: CUSTOMER_KEYBOARD_BUTTONS.MY_STATUS }]
+    ],
+    resize_keyboard: true,
+    is_persistent: true
+  };
 }
 
 function buildWelcomeCaption(config = {}, { planId = DEFAULT_PLAN_ID, withPhoto = true } = {}) {
@@ -368,7 +426,137 @@ function classifyCallbackAction(data) {
   if ((action === 'exp_kick' || action === 'exp_remind' || action === 'exp_grace3d') && targetUserId && /^\d+$/.test(targetUserId)) {
     return { scope: 'admin', action, targetUserId };
   }
+  if (action === 'members_page' && /^\d+$/.test(String(targetUserId || ''))) {
+    const pageNum = Number.parseInt(targetUserId, 10);
+    if (pageNum >= 1) {
+      return { scope: 'admin', action: 'members_page', page: pageNum };
+    }
+  }
   return { scope: 'unknown', action: '' };
+}
+
+function formatMemberHandle(user) {
+  if (user?.username) {
+    const clean = String(user.username).replace(/^@+/, '').trim();
+    if (clean) return `@${escapeHTML(clean)}`;
+  }
+  return `<code>${escapeHTML(String(user?.userId || ''))}</code>`;
+}
+
+function buildAdminMembersPageView({ users = [], page = 1, pageSize = 10, now = new Date() } = {}) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowMs = nowDate.getTime();
+
+  const activeMembers = users
+    .map(u => ({ user: u, expiresAt: getUserExpiresAt(u) }))
+    .filter(item => item.user?.status === 'active' && item.expiresAt && item.expiresAt.getTime() > nowMs)
+    .sort((a, b) => a.expiresAt.getTime() - b.expiresAt.getTime());
+
+  const total = activeMembers.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(Math.max(1, Number.parseInt(page, 10) || 1), totalPages);
+  const startIdx = (safePage - 1) * pageSize;
+  const pageItems = activeMembers.slice(startIdx, startIdx + pageSize);
+
+  if (total === 0) {
+    return {
+      page: 1,
+      totalPages: 1,
+      total: 0,
+      text: `👥 <b>បញ្ជីសមាជិក VIP សកម្ម (0 នាក់)</b>\n\n<blockquote>មិនទាន់មានសមាជិក VIP សកម្មនៅឡើយទេ។</blockquote>`,
+      reply_markup: undefined
+    };
+  }
+
+  const lines = pageItems.map((item, idx) => {
+    const num = startIdx + idx + 1;
+    const displayName = escapeHTML(item.user.name || `User ${item.user.userId}`);
+    const handle = formatMemberHandle(item.user);
+    const expiryDate = formatDateShort(item.expiresAt);
+    const daysLeft = Math.max(1, Math.ceil((item.expiresAt.getTime() - nowMs) / 86400000));
+    return `${num}. <b>${displayName}</b> (${handle}) — <code>${expiryDate}</code> (សល់ <b>${daysLeft} ថ្ងៃ</b>)`;
+  });
+
+  const navRow = [];
+  if (safePage > 1) {
+    navRow.push({ text: '⬅️ មុន', callback_data: `members_page:${safePage - 1}` });
+  }
+  if (safePage < totalPages) {
+    navRow.push({ text: 'បន្ទាប់ ➡️', callback_data: `members_page:${safePage + 1}` });
+  }
+
+  return {
+    page: safePage,
+    totalPages,
+    total,
+    text:
+      `👥 <b>បញ្ជីសមាជិក VIP សកម្ម (${total} នាក់)</b>\n` +
+      `<i>ទំព័រ ${safePage}/${totalPages} • តម្រៀបតាមថ្ងៃជិតផុតកំណត់ជាងគេ</i>\n\n` +
+      `<blockquote>${lines.join('\n')}</blockquote>`,
+    reply_markup: navRow.length > 0 ? { inline_keyboard: [navRow] } : undefined
+  };
+}
+
+function buildExpiringSoonView({ users = [], windowDays = 7, now = new Date(), maxDisplay = 25 } = {}) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowMs = nowDate.getTime();
+  const cutoffMs = nowMs + windowDays * 86400000;
+
+  const expiredPending = [];
+  const expiringSoon = [];
+
+  for (const u of users) {
+    const exp = getUserExpiresAt(u);
+    if (!exp) continue;
+    const expMs = exp.getTime();
+    if (u.status === 'expired_pending_action' || (u.status === 'active' && expMs <= nowMs)) {
+      expiredPending.push({ user: u, expiresAt: exp });
+    } else if (u.status === 'active' && expMs > nowMs && expMs <= cutoffMs) {
+      expiringSoon.push({ user: u, expiresAt: exp });
+    }
+  }
+
+  expiredPending.sort((a, b) => a.expiresAt.getTime() - b.expiresAt.getTime());
+  expiringSoon.sort((a, b) => a.expiresAt.getTime() - b.expiresAt.getTime());
+
+  const total = expiredPending.length + expiringSoon.length;
+  const header =
+    `⏰ <b>សមាជិកជិតផុតកំណត់ (${windowDays} ថ្ងៃខាងមុខ)</b>\n\n` +
+    `<blockquote>🔴 ផុតកំណត់រង់ចាំ Admin៖ <b>${expiredPending.length} នាក់</b>\n` +
+    `🟡 ជិតផុតក្នុង ${windowDays} ថ្ងៃ៖ <b>${expiringSoon.length} នាក់</b></blockquote>`;
+
+  if (total === 0) {
+    return {
+      expiredPendingCount: 0,
+      expiringSoonCount: 0,
+      total: 0,
+      text: `${header}\n\n✅ មិនមានសមាជិកផុតកំណត់ ឬជិតផុតកំណត់ក្នុង ${windowDays} ថ្ងៃខាងមុខទេ។`
+    };
+  }
+
+  const combined = [
+    ...expiredPending.map(item => ({ ...item, expired: true })),
+    ...expiringSoon.map(item => ({ ...item, expired: false }))
+  ];
+  const shown = combined.slice(0, maxDisplay).map((item, idx) => {
+    const displayName = escapeHTML(item.user.name || `User ${item.user.userId}`);
+    const handle = formatMemberHandle(item.user);
+    const expiryDate = formatDateShort(item.expiresAt);
+    const badge = item.expired
+      ? '🔴 ផុតកំណត់ហើយ'
+      : `🟡 សល់ <b>${Math.max(1, Math.ceil((item.expiresAt.getTime() - nowMs) / 86400000))} ថ្ងៃ</b>`;
+    return `${idx + 1}. <b>${displayName}</b> (${handle}) — <code>${expiryDate}</code> (${badge})`;
+  });
+  const overflowNote = combined.length > maxDisplay
+    ? `\n<i>... និង ${combined.length - maxDisplay} នាក់ទៀត</i>`
+    : '';
+
+  return {
+    expiredPendingCount: expiredPending.length,
+    expiringSoonCount: expiringSoon.length,
+    total,
+    text: `${header}\n\n<blockquote>${shown.join('\n')}${overflowNote}</blockquote>`
+  };
 }
 
 function buildExpiredUserNoticeText({ expiredDays = 30, removedFromGroup = false } = {}) {
@@ -418,8 +606,13 @@ function buildAdminExpiryAlertCard({ user = {}, expiresAt, config = {} } = {}) {
 module.exports = {
   DEFAULT_PLAN_ID,
   DUPLICATE_RECEIPT_MESSAGE,
+  ADMIN_KEYBOARD_BUTTONS,
+  CUSTOMER_KEYBOARD_BUTTONS,
+  DEFAULT_MENU_COMMANDS,
+  ADMIN_MENU_COMMANDS,
   escapeHTML,
   formatDate,
+  formatDateShort,
   normalizeAccountNumber,
   formatShortUsd,
   formatFullUsd,
@@ -428,6 +621,8 @@ module.exports = {
   resolveAdminContactUrl,
   buildContactAdminKeyboard,
   buildRenewVipKeyboard,
+  buildAdminReplyKeyboard,
+  buildCustomerReplyKeyboard,
   buildWelcomeCaption,
   buildWelcomeKeyboard,
   buildAdminApprovalKeyboard,
@@ -437,5 +632,7 @@ module.exports = {
   buildPaymentReceivedView,
   buildExpiredUserNoticeText,
   buildAdminExpiryAlertCard,
+  buildAdminMembersPageView,
+  buildExpiringSoonView,
   classifyCallbackAction
 };

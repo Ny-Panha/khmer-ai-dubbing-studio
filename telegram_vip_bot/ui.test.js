@@ -5,10 +5,14 @@ const path = require('node:path');
 
 const {
   DUPLICATE_RECEIPT_MESSAGE,
+  DEFAULT_MENU_COMMANDS,
+  ADMIN_MENU_COMMANDS,
   normalizeAccountNumber,
   getPlans,
   resolvePlan,
   resolveAdminContactUrl,
+  buildAdminReplyKeyboard,
+  buildCustomerReplyKeyboard,
   buildWelcomeCaption,
   buildWelcomeKeyboard,
   buildAdminApprovalKeyboard,
@@ -16,6 +20,8 @@ const {
   buildVipStatusView,
   buildPaymentReceivedView,
   buildAdminExpiryAlertCard,
+  buildAdminMembersPageView,
+  buildExpiringSoonView,
   classifyCallbackAction
 } = require('./ui');
 
@@ -238,4 +244,89 @@ test('all 3 KHQR asset images (1$, 2.5$, 4.5$) exist and share compact near-squa
       `Expected compact 4:5..1:1 QR for ${plan.imagePath}, got ${width}x${height}`
     );
   }
+});
+
+test('persistent admin & customer reply keyboards and scoped menu commands match spec', () => {
+  assert.deepEqual(DEFAULT_MENU_COMMANDS.map(c => c.command), ['start', 'status']);
+  assert.deepEqual(ADMIN_MENU_COMMANDS.map(c => c.command), ['admin', 'members', 'db_stats', 'check_permissions', 'start']);
+
+  const adminKb = buildAdminReplyKeyboard();
+  assert.equal(adminKb.resize_keyboard, true);
+  assert.equal(adminKb.is_persistent, true);
+  assert.deepEqual(adminKb.keyboard, [
+    [{ text: '👥 សមាជិក VIP' }, { text: '⏰ ជិតផុតកំណត់' }],
+    [{ text: '💾 ស្ថានភាព DB' }, { text: '🛡️ ឆែកសិទ្ធិ Bot' }],
+    [{ text: '🎬 មើល UI ភ្ញៀវ' }]
+  ]);
+
+  const customerKb = buildCustomerReplyKeyboard();
+  assert.equal(customerKb.resize_keyboard, true);
+  assert.equal(customerKb.is_persistent, true);
+  assert.deepEqual(customerKb.keyboard, [
+    [{ text: '💎 ទិញ / បន្ត VIP' }, { text: '📊 ស្ថានភាព VIP របស់ខ្ញុំ' }]
+  ]);
+});
+
+test('buildAdminMembersPageView paginates 10 per page sorted by soonest expiry and buildExpiringSoonView summarizes 7-day window', () => {
+  const now = new Date('2026-12-06T12:00:00Z');
+  const users = [];
+  for (let i = 1; i <= 12; i++) {
+    users.push({
+      userId: String(1000 + i),
+      name: `Member ${i}`,
+      username: i % 2 === 0 ? `user_${i}` : '',
+      status: 'active',
+      expiresAt: new Date(now.getTime() + (20 - i) * 86400000).toISOString()
+    });
+  }
+  users.push({
+    userId: '9999',
+    name: 'PendingActionUser',
+    username: 'pending_vip',
+    status: 'expired_pending_action',
+    expiresAt: new Date(now.getTime() - 3600000).toISOString()
+  });
+
+  const p1 = buildAdminMembersPageView({ users, page: 1, pageSize: 10, now });
+  assert.equal(p1.total, 12);
+  assert.equal(p1.totalPages, 2);
+  assert.equal(p1.page, 1);
+  // Soonest active is Member 12 (8 days left -> 14/12/2026)
+  assert.match(p1.text, /1\. <b>Member 12<\/b> \(@user_12\) — <code>14\/12\/2026<\/code>/);
+  assert.deepEqual(p1.reply_markup.inline_keyboard[0], [
+    { text: 'បន្ទាប់ ➡️', callback_data: 'members_page:2' }
+  ]);
+
+  const p2 = buildAdminMembersPageView({ users, page: 2, pageSize: 10, now });
+  assert.equal(p2.page, 2);
+  assert.match(p2.text, /12\. <b>Member 1<\/b> \(<code>1001<\/code>\)/);
+  assert.deepEqual(p2.reply_markup.inline_keyboard[0], [
+    { text: '⬅️ មុន', callback_data: 'members_page:1' }
+  ]);
+
+  assert.deepEqual(classifyCallbackAction('members_page:2'), {
+    scope: 'admin',
+    action: 'members_page',
+    page: 2
+  });
+
+  const soon = buildExpiringSoonView({ users, windowDays: 7, now });
+  assert.equal(soon.expiredPendingCount, 1);
+  assert.equal(soon.expiringSoonCount, 0);
+  assert.equal(soon.total, 1);
+  assert.match(soon.text, /PendingActionUser/);
+
+  // Include an active user expiring in 3 days
+  users.push({
+    userId: '8888',
+    name: 'SoonUser',
+    username: '',
+    status: 'active',
+    expiresAt: new Date(now.getTime() + 3 * 86400000).toISOString()
+  });
+  const soon2 = buildExpiringSoonView({ users, windowDays: 7, now });
+  assert.equal(soon2.expiredPendingCount, 1);
+  assert.equal(soon2.expiringSoonCount, 1);
+  assert.equal(soon2.total, 2);
+  assert.match(soon2.text, /SoonUser/);
 });

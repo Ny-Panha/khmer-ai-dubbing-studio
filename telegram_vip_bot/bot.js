@@ -8,6 +8,10 @@ const { seedLegacyVipsOnce } = require('./legacyVipSeed');
 const {
   DEFAULT_PLAN_ID,
   DUPLICATE_RECEIPT_MESSAGE,
+  ADMIN_KEYBOARD_BUTTONS,
+  CUSTOMER_KEYBOARD_BUTTONS,
+  DEFAULT_MENU_COMMANDS,
+  ADMIN_MENU_COMMANDS,
   escapeHTML,
   formatDate,
   normalizeAccountNumber,
@@ -15,12 +19,16 @@ const {
   resolvePlan,
   resolveAdminContactUrl,
   buildContactAdminKeyboard,
+  buildAdminReplyKeyboard,
+  buildCustomerReplyKeyboard,
   buildWelcomeCaption,
   buildWelcomeKeyboard,
   buildAdminApprovalKeyboard,
   computeStackedSubscription,
   buildVipStatusView,
   buildPaymentReceivedView,
+  buildAdminMembersPageView,
+  buildExpiringSoonView,
   classifyCallbackAction
 } = require('./ui');
 const {
@@ -142,6 +150,19 @@ for (const plan of getPlans(UI_CONFIG)) {
   const resolved = resolvePlanKhqrPath(plan);
   console.log(`[KHQR] ${plan.id} ($${plan.priceUsd}): ${resolved ? `ready (${path.relative(__dirname, resolved)})` : `MISSING (${plan.imagePath})`}`);
 }
+
+async function syncBotMenuCommands() {
+  try {
+    await bot.setMyCommands(DEFAULT_MENU_COMMANDS, { scope: { type: 'default' } });
+    if (ADMIN_CHAT_ID && /^\d+$/.test(ADMIN_CHAT_ID)) {
+      await bot.setMyCommands(ADMIN_MENU_COMMANDS, { scope: { type: 'chat', chat_id: ADMIN_CHAT_ID } });
+    }
+    console.log('📌 [MENU] Telegram Menu Commands synced (default + admin)');
+  } catch (err) {
+    console.warn('[MENU] Failed to sync Telegram Menu Commands:', err.message);
+  }
+}
+syncBotMenuCommands();
 
 async function createOneTimeInviteLink(targetUserId) {
   const expireUnix = Math.floor(Date.now() / 1000) + 86400; // 24 hours
@@ -696,10 +717,21 @@ bot.onText(/\/(myid|getid|id)/i, async (msg) => {
 bot.onText(/\/start/, async (msg) => {
   const chatId = msg.chat.id;
   const userId = msg.from.id;
+  const isAdmin = isAdminActor(msg.from);
   const user = db.getUser(userId);
   const existingExpiry = user ? new Date(user.expiresAt || user.expiryDate || 0) : null;
 
   try {
+    if (msg.chat.type === 'private') {
+      const dockText = isAdmin
+        ? `🎛 <b>Admin Menu Ready!</b> ប្រើប៊ូតុងខាងក្រោមសម្រាប់គ្រប់គ្រង និងមើល UI ភ្ញៀវ 👇`
+        : `👋 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(BRAND_NAME)}!</b>\nប្រើប៊ូតុងខាងក្រោមដើម្បីទិញ ឬពិនិត្យស្ថានភាព VIP បានគ្រប់ពេល 👇`;
+      await bot.sendMessage(chatId, dockText, {
+        parse_mode: 'HTML',
+        reply_markup: isAdmin ? buildAdminReplyKeyboard() : buildCustomerReplyKeyboard()
+      });
+    }
+
     if (user && user.status === 'active' && existingExpiry && existingExpiry > new Date()) {
       await sendVipStatus(chatId, userId, msg.from.first_name || '');
       return;
@@ -851,6 +883,25 @@ bot.on('callback_query', async (query) => {
     ).catch(() => {});
 
     bot.answerCallbackQuery(query.id, { text: '❌ បាន Reject សំណើនេះ' });
+  } else if (action === 'members_page') {
+    try {
+      const view = buildAdminMembersPageView({
+        users: db.getAllUsers(),
+        page: parsed.page || 1
+      });
+      await bot.answerCallbackQuery(query.id);
+      if (query.message?.message_id) {
+        await bot.editMessageText(view.text, {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML',
+          ...(view.reply_markup ? { reply_markup: view.reply_markup } : {})
+        }).catch(() => {});
+      }
+    } catch (err) {
+      console.error('Error in members_page callback:', err.message);
+      bot.answerCallbackQuery(query.id, { text: '⚠️ មិនអាចបើកទំព័របានទេ' }).catch(() => {});
+    }
   } else if (action === 'exp_kick' || action === 'exp_remind' || action === 'exp_grace3d') {
     try {
       const res = await handleAdminExpiryAction({
@@ -900,8 +951,113 @@ const startupSweepTimer = setTimeout(() => {
 if (typeof startupSweepTimer.unref === 'function') startupSweepTimer.unref();
 
 // -------------------------------------------------------------
-// 7. Admin Commands (/stats, /db_stats, /invite, /check_permissions, /test_expire)
+// 7. Admin Helpers & Commands (/admin, /members, /stats, /db_stats, /invite, /check_permissions, /test_expire)
 // -------------------------------------------------------------
+async function sendAdminPanel(chatId) {
+  const users = db.getAllUsers();
+  const soonView = buildExpiringSoonView({ users });
+  const now = new Date();
+  const activeCount = users.filter(u => u.status === 'active' && new Date(u.expiresAt || u.expiryDate || 0) > now).length;
+  const stats = db.getDbStats();
+
+  await bot.sendMessage(
+    chatId,
+    `🎛 <b>ផ្ទាំងគ្រប់គ្រង Admin — ${escapeHTML(BRAND_NAME)}</b>\n\n` +
+    `<blockquote>👥 សមាជិក VIP សកម្ម៖ <b>${activeCount} នាក់</b>\n` +
+    `⏰ ផុតកំណត់ / ជិតផុត ៧ ថ្ងៃ៖ <b>${soonView.total} នាក់</b>\n` +
+    `💾 DB Path៖ <code>${escapeHTML(stats.dbPath)}</code></blockquote>\n\n` +
+    `ចុចប៊ូតុងខាងក្រោមដើម្បីគ្រប់គ្រងភ្លាមៗ ដោយមិនបាច់វាយ <code>/</code> 👇`,
+    {
+      parse_mode: 'HTML',
+      reply_markup: buildAdminReplyKeyboard()
+    }
+  );
+}
+
+async function sendMembersPage(chatId, page = 1) {
+  const view = buildAdminMembersPageView({
+    users: db.getAllUsers(),
+    page
+  });
+  await bot.sendMessage(chatId, view.text, {
+    parse_mode: 'HTML',
+    ...(view.reply_markup ? { reply_markup: view.reply_markup } : {})
+  });
+}
+
+async function sendExpiringSoon(chatId) {
+  const view = buildExpiringSoonView({
+    users: db.getAllUsers()
+  });
+  await bot.sendMessage(chatId, view.text, { parse_mode: 'HTML' });
+}
+
+async function sendCheckPermissions(chatId) {
+  try {
+    const perm = await checkBotGroupPermissions({ bot, vipChannelId: VIP_CHANNEL_ID });
+    if (perm.error) {
+      return bot.sendMessage(chatId, `❌ <b>${escapeHTML(perm.error)}</b>`, { parse_mode: 'HTML' });
+    }
+
+    const report =
+      `🛡️ <b>Bot Group Permissions Check</b>\n\n` +
+      `<blockquote>📌 Group: <b>${escapeHTML(perm.chatTitle)}</b> (<code>${escapeHTML(perm.chatId)}</code>)\n` +
+      `🤖 Bot: @${escapeHTML(perm.botUsername || 'bot')} (<code>${escapeHTML(perm.status)}</code>)\n` +
+      `${perm.canInviteUsers ? '✅' : '❌'} <b>can_invite_users</b> (បង្កើត Link 1-Time)\n` +
+      `${perm.canRestrictMembers ? '✅' : '❌'} <b>can_restrict_members</b> (Auto-Kick &amp; Unban)</blockquote>\n\n` +
+      (perm.ok
+        ? '✅ <b>សិទ្ធិគ្រប់គ្រាន់ 100% សម្រាប់ដំណើរការ Auto-Invite &amp; Auto-Expiry!</b>'
+        : '⚠️ <b>សូមបើកសិទ្ធិ Admin ទាំង ២ ខាងលើឱ្យ Bot ក្នុង VIP Group!</b>');
+
+    await bot.sendMessage(chatId, report, { parse_mode: 'HTML' });
+  } catch (err) {
+    console.error('Error in /check_permissions:', err.message);
+    await bot.sendMessage(chatId, `❌ បរាជ័យក្នុងការពិនិត្យសិទ្ធិ: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
+  }
+}
+
+function sendDbStats(chatId) {
+  const s = db.getDbStats();
+  const sizeKb = (s.fileSizeBytes / 1024).toFixed(2);
+  const storageLabel = s.isPersistentDisk
+    ? '✅ Persistent Disk (/var/data)'
+    : s.usingCustomDbPath
+      ? '✅ Custom DB_PATH'
+      : '⚠️ Local Container Storage (Ephemeral)';
+
+  return bot.sendMessage(
+    chatId,
+    `🗄️ <b>Database Storage &amp; Stats</b>\n\n` +
+    `<blockquote>📂 Path: <code>${escapeHTML(s.dbPath)}</code>\n` +
+    `💾 Storage: <b>${storageLabel}</b>\n` +
+    `📦 Size: <b>${sizeKb} KB</b> (${s.fileSizeBytes} bytes)\n\n` +
+    `👥 Users: <b>${s.usersTotal}</b> (Active: <b>${s.activeUsers}</b> • Expired: <b>${s.expiredUsers}</b>)\n` +
+    `🧾 Payments: <b>${s.paymentsTotal}</b> (Pending: <b>${s.pendingPayments}</b> • Approved: <b>${s.approvedPayments}</b> • Rejected: <b>${s.rejectedPayments}</b>)\n` +
+    `🛡️ Fraud Locks: <b>${s.usedTransactionIds}</b> Trx IDs • <b>${s.usedImageHashes}</b> Hashes • <b>${s.usedSlips}</b> File IDs\n` +
+    `📌 Selected Plans: <b>${s.selectedPlans}</b> • Bakong Sessions: <b>${s.bakongSessions}</b></blockquote>`,
+    { parse_mode: 'HTML' }
+  );
+}
+
+bot.onText(/\/admin/, async (msg) => {
+  if (!isAdminActor(msg.from)) return;
+  try {
+    await sendAdminPanel(msg.chat.id);
+  } catch (err) {
+    console.error('Error in /admin:', err.message);
+  }
+});
+
+bot.onText(/\/members(?:\s+(\d+))?/i, async (msg, match) => {
+  if (!isAdminActor(msg.from)) return;
+  const page = match?.[1] ? Number.parseInt(match[1], 10) : 1;
+  try {
+    await sendMembersPage(msg.chat.id, page);
+  } catch (err) {
+    console.error('Error in /members:', err.message);
+  }
+});
+
 bot.onText(/\/stats/, (msg) => {
   if (!isAdminActor(msg.from)) return;
 
@@ -940,28 +1096,7 @@ bot.onText(/\/(invite|link)/i, async (msg) => {
 
 bot.onText(/\/check_permissions/, async (msg) => {
   if (!isAdminActor(msg.from)) return;
-
-  try {
-    const perm = await checkBotGroupPermissions({ bot, vipChannelId: VIP_CHANNEL_ID });
-    if (perm.error) {
-      return bot.sendMessage(msg.chat.id, `❌ <b>${escapeHTML(perm.error)}</b>`, { parse_mode: 'HTML' });
-    }
-
-    const report =
-      `🛡️ <b>Bot Group Permissions Check</b>\n\n` +
-      `<blockquote>📌 Group: <b>${escapeHTML(perm.chatTitle)}</b> (<code>${escapeHTML(perm.chatId)}</code>)\n` +
-      `🤖 Bot: @${escapeHTML(perm.botUsername || 'bot')} (<code>${escapeHTML(perm.status)}</code>)\n` +
-      `${perm.canInviteUsers ? '✅' : '❌'} <b>can_invite_users</b> (បង្កើត Link 1-Time)\n` +
-      `${perm.canRestrictMembers ? '✅' : '❌'} <b>can_restrict_members</b> (Auto-Kick &amp; Unban)</blockquote>\n\n` +
-      (perm.ok
-        ? '✅ <b>សិទ្ធិគ្រប់គ្រាន់ 100% សម្រាប់ដំណើរការ Auto-Invite &amp; Auto-Expiry!</b>'
-        : '⚠️ <b>សូមបើកសិទ្ធិ Admin ទាំង ២ ខាងលើឱ្យ Bot ក្នុង VIP Group!</b>');
-
-    await bot.sendMessage(msg.chat.id, report, { parse_mode: 'HTML' });
-  } catch (err) {
-    console.error('Error in /check_permissions:', err.message);
-    await bot.sendMessage(msg.chat.id, `❌ បរាជ័យក្នុងការពិនិត្យសិទ្ធិ: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
-  }
+  await sendCheckPermissions(msg.chat.id);
 });
 
 bot.onText(/\/test_expire(?:\s+(\S+))?(?:\s+(\d+))?/i, async (msg, match) => {
@@ -1026,27 +1161,61 @@ bot.onText(/\/test_expire(?:\s+(\S+))?(?:\s+(\d+))?/i, async (msg, match) => {
 
 bot.onText(/\/db_stats/, (msg) => {
   if (!isAdminActor(msg.from)) return;
+  sendDbStats(msg.chat.id);
+});
 
-  const s = db.getDbStats();
-  const sizeKb = (s.fileSizeBytes / 1024).toFixed(2);
-  const storageLabel = s.isPersistentDisk
-    ? '✅ Persistent Disk (/var/data)'
-    : s.usingCustomDbPath
-      ? '✅ Custom DB_PATH'
-      : '⚠️ Local Container Storage (Ephemeral)';
+// -------------------------------------------------------------
+// 8. Persistent Bottom Reply Keyboard Tap Handlers
+// -------------------------------------------------------------
+bot.on('message', async (msg) => {
+  if (msg.chat.type !== 'private') return;
+  const text = String(msg.text || '').trim();
+  if (!text || text.startsWith('/')) return;
 
-  bot.sendMessage(
-    msg.chat.id,
-    `🗄️ <b>Database Storage &amp; Stats</b>\n\n` +
-    `<blockquote>📂 Path: <code>${escapeHTML(s.dbPath)}</code>\n` +
-    `💾 Storage: <b>${storageLabel}</b>\n` +
-    `📦 Size: <b>${sizeKb} KB</b> (${s.fileSizeBytes} bytes)\n\n` +
-    `👥 Users: <b>${s.usersTotal}</b> (Active: <b>${s.activeUsers}</b> • Expired: <b>${s.expiredUsers}</b>)\n` +
-    `🧾 Payments: <b>${s.paymentsTotal}</b> (Pending: <b>${s.pendingPayments}</b> • Approved: <b>${s.approvedPayments}</b> • Rejected: <b>${s.rejectedPayments}</b>)\n` +
-    `🛡️ Fraud Locks: <b>${s.usedTransactionIds}</b> Trx IDs • <b>${s.usedImageHashes}</b> Hashes • <b>${s.usedSlips}</b> File IDs\n` +
-    `📌 Selected Plans: <b>${s.selectedPlans}</b> • Bakong Sessions: <b>${s.bakongSessions}</b></blockquote>`,
-    { parse_mode: 'HTML' }
-  );
+  const chatId = msg.chat.id;
+  const userId = msg.from.id;
+
+  try {
+    if (text === CUSTOMER_KEYBOARD_BUTTONS.BUY_RENEW) {
+      const selectedPlanId = db.getSelectedPlan(userId) || DEFAULT_PLAN_ID;
+      await sendPaymentCard(chatId, selectedPlanId);
+      return;
+    }
+
+    if (text === CUSTOMER_KEYBOARD_BUTTONS.MY_STATUS) {
+      await sendVipStatus(chatId, userId, msg.from.first_name || '');
+      return;
+    }
+
+    // All Admin reply-keyboard actions enforce strict isAdminActor()
+    if (text === ADMIN_KEYBOARD_BUTTONS.MEMBERS) {
+      if (!isAdminActor(msg.from)) return;
+      await sendMembersPage(chatId, 1);
+      return;
+    }
+    if (text === ADMIN_KEYBOARD_BUTTONS.EXPIRING) {
+      if (!isAdminActor(msg.from)) return;
+      await sendExpiringSoon(chatId);
+      return;
+    }
+    if (text === ADMIN_KEYBOARD_BUTTONS.DB_STATS) {
+      if (!isAdminActor(msg.from)) return;
+      await sendDbStats(chatId);
+      return;
+    }
+    if (text === ADMIN_KEYBOARD_BUTTONS.PERMISSIONS) {
+      if (!isAdminActor(msg.from)) return;
+      await sendCheckPermissions(chatId);
+      return;
+    }
+    if (text === ADMIN_KEYBOARD_BUTTONS.CUSTOMER_UI) {
+      if (!isAdminActor(msg.from)) return;
+      const selectedPlanId = db.getSelectedPlan(userId) || DEFAULT_PLAN_ID;
+      await sendPaymentCard(chatId, selectedPlanId);
+    }
+  } catch (err) {
+    console.error('Error handling reply keyboard button:', err.message);
+  }
 });
 
 console.log('✅ Bot is initialized and listening for messages!');
