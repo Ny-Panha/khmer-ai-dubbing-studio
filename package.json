@@ -12,7 +12,9 @@
     "lint": "npm --prefix frontend run lint && npm --prefix backend run lint",
     "lint:frontend": "npm --prefix frontend run lint",
     "lint:backend": "npm --prefix backend run lint",
-    "test": "npm --prefix backend test"
+    "test": "npm --prefix backend test",
+    "test:core": "node --test backend/tests/phase2a_security_and_p0_fixes.test.js backend/tests/phase2b_canonical_schemas.test.js backend/tests/phase3_split_storage.test.js backend/tests/segment_speed_instant.test.js backend/tests/media_stream_segment_cache.test.js backend/tests/ocr_flicker_and_script_leak.test.js frontend/src/utils/audioSyncUtils.test.js frontend/src/utils/waveformCache.test.js",
+    "check:all": "node scripts/checkAll.js"
   },
   "dependencies": {
     "playwright": "^1.65.0",

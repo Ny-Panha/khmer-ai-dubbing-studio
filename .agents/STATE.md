@@ -2,12 +2,38 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-06 17:45 (UTC+7)
-- **Branch:** `main`
+- **Timestamp:** 2026-12-06 17:55 (UTC+7)
+- **Branch:** `refactor/phase1-4-quality-gate`
 
 ## Summary
 
-### 2026-12-06 17:45 — Phase 3D Complete: Split `GeminiRouteModal.jsx` God Component (3,585 → 121 lines) into 17 Focused Modules ✅
+### 2026-12-06 17:50 — Phase 4 Complete: Production CI Quality Gate (`.github/workflows/ci.yml`) & Local `npm run check:all` (< 8s) ✅
+- **Committed Phase 3D Checkpoint:** Git commit `14776f5` (`refactor(dashboard): Phase 3D - split GeminiRouteModal.jsx into 17 focused modules`).
+- **GitHub Actions CI Workflow ([`.github/workflows/ci.yml`](file:///e:/khmer_ai_dubbing_studio/.github/workflows/ci.yml)):**
+  - Triggers on `push` to `main` and all `pull_request`s with `concurrency` cancellation and least-privilege `permissions: contents: read`.
+  - Runs 3 fast parallel jobs on `ubuntu-latest` (Node 20 + Python 3.11):
+    1. `lint-and-build`: backend `npm ci` + Oxlint (`--quiet`, 0 errors), `node --check` on 6 backend entrypoints, frontend `npm ci` + Oxlint (`--quiet`, 0 errors) + Vite build, `python3 -m py_compile backend/workers/*.py`.
+    2. `core-tests`: runs all 8 deterministic offline backend & frontend unit/security test suites (33 tests).
+    3. `sonarqube`: optional conditional `SonarSource/sonarqube-scan-action@v5` gated safely via step-level `if: ${{ env.SONAR_TOKEN != '' }}` using [`sonar-project.properties`](file:///e:/khmer_ai_dubbing_studio/sonar-project.properties) (skips cleanly with 0 failures if `SONAR_TOKEN` is unset).
+- **Local Pre-Commit / Pre-Push Quality Gate ([`package.json`](file:///e:/khmer_ai_dubbing_studio/package.json) & [`scripts/checkAll.js`](file:///e:/khmer_ai_dubbing_studio/scripts/checkAll.js)):**
+  - Added `npm run check:all` and `npm run test:core` to root `package.json`.
+  - [`scripts/checkAll.js`](file:///e:/khmer_ai_dubbing_studio/scripts/checkAll.js) executes all 6 gates in parallel (`shell: false`, 0 deprecation warnings, 0 Oxlint errors/warnings).
+- **Documentation Updated:** Added Section 7 (Phase 1 → Phase 4 transformation scorecard: Top-4 God Files `13,556 → 418` facade lines across 59 zero-cycle modules, Oxlint errors `4 → 0`, warnings burned `-377`, and usage guide) in [`CODE_AUDIT.md`](file:///e:/khmer_ai_dubbing_studio/CODE_AUDIT.md).
+- **Verification:**
+  - `npm run check:all`: **ALL 6 GATES PASSED in `7.86s`** (Backend lint 0 errors / 1,226 warnings; Frontend lint 0 errors / 1,100 warnings; Frontend Vite build PASS; 6 backend entrypoints `node --check` PASS; 6 Python workers `py_compile` PASS; 8 core offline test suites **33/33 PASS**).
+  - Targeted Oxlint on `scripts/checkAll.js`: **0 errors, 0 warnings** (`21ms`).
+  - Strict PyYAML validation on `.github/workflows/ci.yml`: **VALID** (`jobs: lint-and-build, core-tests, sonarqube`).
+
+## Active Environment
+- Branch: `main` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Git commit Phase 4 (`ci.yml`, `scripts/checkAll.js`, `package.json`, `CODE_AUDIT.md`, `.agents/STATE.md`) and push to GitHub to observe the live CI Quality Gate run.
+- Optional: connect SonarCloud / SonarQube by adding `SONAR_TOKEN` (and `SONAR_HOST_URL` if self-hosted) in GitHub Repository Secrets, or continue Phase 3E on remaining God Files (`TimelineEditor.jsx`, `ttsService.js`, `usePlayerAudioSync.js`).
+
+---
+
+### Previous: 2026-12-06 17:45 — Phase 3D Complete: Split `GeminiRouteModal.jsx` God Component (3,585 → 121 lines) into 17 Focused Modules ✅
 - **Committed Phase 3C Checkpoint:** Git commit `e82ef7f` (`refactor(hooks): Phase 3C - split useAudioDubbing.js into 15 focused modules`).
 - **Zero-Cycle 3-Layer Component/Hook Architecture under [`frontend/src/components/dashboard/gemini-route/`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/):**
   - **Thin Facade:** [`frontend/src/components/dashboard/GeminiRouteModal.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/GeminiRouteModal.jsx) (**121 lines**, down from 3,585; `< 200` target) — preserves exact default export, all 19 props, DOM `data-testid`s, and `StudioConfirmDialog` integration.

@@ -343,5 +343,51 @@ Because Node.js runs on a single event loop, synchronous disk/process I/O stalls
 5. `frontend/src/components/timeline/TimelineEditor.jsx` (2,546 -> 4 hooks/utils + shell)
 6. Continue down Top 10 (`GeminiRouteModal.jsx`, `ttsService.js`, `speakerIdentificationService.js`, `DubbingModeTab.jsx`, `stage3_extractChineseSubtitles.js`, `ExportSettingsPanel.jsx`).
 
-### Phase 4 — Automated Quality Gate (CI + Pre-Commit)
-- Wire `.github/workflows/ci.yml` + Husky pre-commit running `npm run lint`, `npm run build`, `npm test`, and `sonar-scanner` once legacy warnings are burned down.
+### Phase 4 — Automated Quality Gate (CI + Pre-Commit) ✅
+- Wired `.github/workflows/ci.yml` + local `npm run check:all` (`scripts/checkAll.js`) enforcing 0 lint errors, Vite production build, backend/Python syntax checks, deterministic offline unit/security tests, and optional `SonarSource/sonarqube-scan-action`.
+
+---
+
+## 7. Phase 1 → Phase 4 Execution Summary (Completed 2026-12-06)
+
+### 7.1 Refactored Top-4 God Files (Before vs After)
+
+| Phase | God File | Before (Lines) | After Facade (Lines) | Reduction | Extracted Modules | Peak Complexity | Targeted Oxlint | Warnings Burned | Git Commit |
+|---|---|---:|---:|---:|---:|---:|---|---:|---|
+| **3A** | `backend/services/episodeService.js` | 3,465 | **103** | -97.0% | 14 (`backend/services/episode/`) | 214 → `<= 15` | **0 err / 0 warn** | -121 | `31fdeef` |
+| **3B** | `backend/routes/audioRoutes.js` | 3,124 | **23** | -99.3% | 13 (`backend/routes/audio/`) | 391 → `<= 15` | **0 err / 0 warn** | -82 | `1c6ed81` |
+| **3C** | `frontend/src/hooks/useAudioDubbing.js` | 3,382 | **171** | -94.9% | 15 (`frontend/src/hooks/audio-dubbing/`) | 143 → `<= 15` | **0 err / 0 warn** | -50 | `e82ef7f` |
+| **3D** | `frontend/src/components/dashboard/GeminiRouteModal.jsx` | 3,585 | **121** | -96.6% | 17 (`frontend/src/components/dashboard/gemini-route/`) | 152 → `<= 15` | **0 err / 0 warn** | -124 | `14776f5` |
+| **Total** | **Top 4 God Files** | **13,556** | **418** | **-96.9%** | **59 modules (0 circular imports)** | **All `<= 15`** | **0 err / 0 warn** | **-377** | — |
+
+### 7.2 Codebase Quality Metrics (Phase 1 Baseline → Phase 4)
+
+| Metric | Phase 1 Baseline | Phase 4 Current | Delta |
+|---|---:|---:|---:|
+| Backend Oxlint Hard Errors | **4** | **0** | **-4 (100% resolved)** |
+| Frontend Oxlint Hard Errors | **0** | **0** | **0** |
+| Backend Oxlint Warnings | 1,421 *(1,429 post-2B)* | **1,226** | **-195** *(-203 vs 2B)* |
+| Frontend Oxlint Warnings | 1,269 *(1,274 post-2B)* | **1,100** | **-169** *(-174 vs 2B)* |
+| Total Oxlint Warnings | 2,690 *(2,703 post-2B)* | **2,326** | **-364** *(-377 vs 2B)* |
+| Confirmed P0 Runtime Bugs | 2 (`isMergeMode` TDZ, `req.on('close')`) | **0** | Fixed in Phase 2A |
+| CRITICAL Security / OOM Hotspots (D.1–D.4, D.7, D.11) | 4 CRITICAL + 2 HIGH | **0** | Hardened + unit tested in Phase 2A |
+| Canonical Data Schemas (`Segment`, `Episode`, `VoiceSettings`) | Ad-hoc aliases | **Unified BE/FE normalizers** | Delivered in Phase 2B |
+| Automated CI & Local Quality Gate | None | **`.github/workflows/ci.yml` + `npm run check:all`** | Delivered in Phase 4 |
+
+### 7.3 Running the Local & CI Quality Gate
+
+Run the full local quality gate before committing or pushing:
+
+```bash
+npm run check:all
+```
+
+What `npm run check:all` verifies in parallel (**< 10 seconds**):
+1. **Backend Lint:** `npm --prefix backend run lint -- --quiet` (must be **0 errors**)
+2. **Frontend Lint:** `npm --prefix frontend run lint -- --quiet` (must be **0 errors**)
+3. **Frontend Production Build:** `npm --prefix frontend run build` (Vite build must succeed)
+4. **Backend Entrypoint Syntax:** `node --check` on `server.js`, `episodeService.js`, `audioRoutes.js`, `scriptRoutes.js`, `videoRoutes.js`, `systemRoutes.js`
+5. **Python Workers Syntax:** `python -m py_compile backend/workers/*.py` (all 6 workers)
+6. **Core Offline Unit & Security Tests:** `npm run test:core` (8 deterministic suites / 33 tests: `phase2a_security_and_p0_fixes`, `phase2b_canonical_schemas`, `phase3_split_storage`, `segment_speed_instant`, `media_stream_segment_cache`, `ocr_flicker_and_script_leak`, `audioSyncUtils.test.js`, `waveformCache.test.js`)
+
+GitHub Actions (`.github/workflows/ci.yml`) enforces these exact gates automatically on every push to `main` and every pull request via 3 parallel jobs (`lint-and-build`, `core-tests`, and optional `sonarqube` when `secrets.SONAR_TOKEN` is configured).
