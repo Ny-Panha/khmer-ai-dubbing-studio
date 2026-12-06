@@ -1,8 +1,10 @@
-// Pure UI builders, VIP plan catalog & callback routing helpers for Dragon Town VIP Telegram Bot.
-// Kept side-effect free so formatting, plan selection, keyboards, and callback scopes can be unit-tested offline.
+// Pure UI builders, VIP plan catalog, subscription stacking & callback routing helpers.
+// Kept side-effect free so formatting, plan selection, keyboards, and expiry stacking can be unit-tested offline.
 
 const DEFAULT_PLAN_ID = '1m';
 const VALID_PLAN_IDS = new Set(['1m', '3m', '6m']);
+const DUPLICATE_RECEIPT_MESSAGE =
+  '❌ វិក្កយបត្រនេះត្រូវបានប្រើប្រាស់រួចហើយ! សូមផ្ញើវិក្កយបត្របង់ប្រាក់ថ្មី។';
 
 function escapeHTML(str) {
   if (!str) return '';
@@ -33,6 +35,12 @@ function formatShortUsd(priceUsd) {
   return `$${clean.replace(/\.00$/, '').replace(/(\.\d)0$/, '$1')}`;
 }
 
+function formatFullUsd(priceUsd) {
+  const num = Number.parseFloat(String(priceUsd || '0').replace(/[^0-9.]/g, ''));
+  if (!Number.isFinite(num)) return `$${String(priceUsd || '0.00').trim()}`;
+  return `$${num.toFixed(2)}`;
+}
+
 function getPlans(config = {}) {
   const brandName = (config.brandName || 'Dragon Town VIP').trim();
   const baseDays = Number.isFinite(Number(config.durationDays)) && Number(config.durationDays) > 0
@@ -45,30 +53,36 @@ function getPlans(config = {}) {
   return [
     {
       id: '1m',
+      emoji: '💎',
       label: '1 ខែ',
       title: `${brandName} — 1 ខែ`,
       priceUsd: price1m,
       shortPrice: formatShortUsd(price1m),
+      fullPrice: formatFullUsd(price1m),
       days: baseDays,
       savingsText: '',
       imagePath: (config.khqrImage1m || 'assets/1$.png').trim()
     },
     {
       id: '3m',
+      emoji: '🔥',
       label: '3 ខែ',
       title: `${brandName} — 3 ខែ`,
       priceUsd: price3m,
       shortPrice: formatShortUsd(price3m),
+      fullPrice: formatFullUsd(price3m),
       days: baseDays * 3,
       savingsText: '🔥 ចំណេញ $0.50',
       imagePath: (config.khqrImage3m || 'assets/2.5$.png').trim()
     },
     {
       id: '6m',
+      emoji: '👑',
       label: '6 ខែ',
       title: `${brandName} — 6 ខែ`,
       priceUsd: price6m,
       shortPrice: formatShortUsd(price6m),
+      fullPrice: formatFullUsd(price6m),
       days: baseDays * 6,
       savingsText: '👑 ចំណេញ $1.50',
       imagePath: (config.khqrImage6m || 'assets/4.5$.png').trim()
@@ -108,6 +122,15 @@ function buildContactAdminKeyboard(config = {}) {
   };
 }
 
+function buildRenewVipKeyboard(config = {}, buttonLabel = '🔄 បន្ត VIP') {
+  const row = [{ text: buttonLabel, callback_data: 'renew_vip' }];
+  const adminUrl = resolveAdminContactUrl(config);
+  if (adminUrl) {
+    row.push({ text: '💬 ទាក់ទង Admin', url: adminUrl });
+  }
+  return { inline_keyboard: [row] };
+}
+
 function buildWelcomeCaption(config = {}, { planId = DEFAULT_PLAN_ID, withPhoto = true } = {}) {
   const plan = resolvePlan(planId, config);
   const bankName = (config.bankName || 'ABA Bank').trim();
@@ -144,32 +167,31 @@ function buildWelcomeCaption(config = {}, { planId = DEFAULT_PLAN_ID, withPhoto 
   );
 }
 
-function buildWelcomeKeyboard(config = {}, { selectedPlanId = DEFAULT_PLAN_ID } = {}) {
+function buildWelcomeKeyboard(config = {}, { selectedPlanId = DEFAULT_PLAN_ID, hasBakongPoll = false } = {}) {
   const plans = getPlans(config);
   const activePlan = resolvePlan(selectedPlanId, config);
 
-  const planRow = plans.map(plan => ({
-    text: `${plan.id === activePlan.id ? '✅ ' : ''}${plan.label} ${plan.shortPrice}`,
+  const planRows = plans.map(plan => ([{
+    text: `${plan.id === activePlan.id ? '✅ ' : ''}${plan.emoji} ${plan.label} — ${plan.fullPrice}`,
     callback_data: `plan:${plan.id}`
-  }));
+  }]));
+
+  const rows = [...planRows];
+
+  if (hasBakongPoll) {
+    rows.push([{ text: '⚡ ពិនិត្យការបង់ប្រាក់ KHQR ស្វ័យប្រវត្តិ', callback_data: `verify_bakong:${activePlan.id}` }]);
+  }
 
   const utilityRow = [
-    { text: '🔄 ផ្ញើ QR ម្តងទៀត', callback_data: 'resend_qr' }
+    { text: '📊 ពិនិត្យស្ថានភាព VIP', callback_data: 'check_vip_status' }
   ];
   const adminUrl = resolveAdminContactUrl(config);
   if (adminUrl) {
     utilityRow.push({ text: '💬 ទាក់ទង Admin', url: adminUrl });
   }
+  rows.push(utilityRow);
 
-  return {
-    inline_keyboard: [
-      planRow,
-      [
-        { text: '📊 ពិនិត្យស្ថានភាព VIP', callback_data: 'check_vip_status' }
-      ],
-      utilityRow
-    ]
-  };
+  return { inline_keyboard: rows };
 }
 
 function buildAdminApprovalKeyboard({ userId, paymentId, selectedPlanId = DEFAULT_PLAN_ID, config = {} } = {}) {
@@ -197,26 +219,66 @@ function buildAdminApprovalKeyboard({ userId, paymentId, selectedPlanId = DEFAUL
   };
 }
 
+function getUserExpiresAt(user) {
+  if (!user) return null;
+  const raw = user.expiresAt || user.expiryDate;
+  if (!raw) return null;
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function computeStackedSubscription({ existingUser, plan, now = new Date() } = {}) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const existingExpiry = getUserExpiresAt(existingUser);
+  const isAlreadyActive = Boolean(
+    existingUser &&
+    existingUser.status === 'active' &&
+    existingExpiry &&
+    existingExpiry.getTime() > nowDate.getTime()
+  );
+
+  const baseMs = isAlreadyActive ? existingExpiry.getTime() : nowDate.getTime();
+  const planDays = Number(plan?.days) > 0 ? Number(plan.days) : 30;
+  const newExpiresAt = new Date(baseMs + planDays * 24 * 60 * 60 * 1000).toISOString();
+
+  return {
+    planId: plan.id,
+    planName: plan.title,
+    planDays,
+    durationDays: planDays,
+    joinedAt: isAlreadyActive && existingUser.joinedAt ? existingUser.joinedAt : nowDate.toISOString(),
+    expiresAt: newExpiresAt,
+    expiryDate: newExpiresAt,
+    status: 'active',
+    warned3d: false,
+    reminderSent: false,
+    stackedFromExisting: isAlreadyActive
+  };
+}
+
 function buildVipStatusView({ user, hasPendingPayment = false, firstName = '', config = {}, now = new Date() } = {}) {
   const defaultPlan = resolvePlan(DEFAULT_PLAN_ID, config);
   const planTitle = (user && user.planName) || config.planName || defaultPlan.title;
   const adminUrl = resolveAdminContactUrl(config);
+  const expiresAt = getUserExpiresAt(user);
 
-  if (user && user.status === 'active' && new Date(user.expiryDate) > now) {
-    const daysLeft = Math.ceil((new Date(user.expiryDate) - now) / (1000 * 60 * 60 * 24));
+  if (user && user.status === 'active' && expiresAt && expiresAt > now) {
+    const daysLeft = Math.max(1, Math.ceil((expiresAt - now) / (1000 * 60 * 60 * 24)));
     const greeting = firstName ? `👑 <b>សួស្តី ${escapeHTML(firstName)}!</b>` : `👑 <b>ស្ថានភាព VIP របស់អ្នក</b>`;
     const joinedLine = user.joinedAt ? `🗓 ថ្ងៃចូល៖ <b>${formatDate(user.joinedAt)}</b>\n` : '';
+    const daysMeta = user.planDays ? ` (${user.planDays} ថ្ងៃ)` : '';
+
     return {
       isActive: true,
       text:
         `${greeting}\n\n` +
         `<blockquote>✅ ស្ថានភាព៖ <b>សមាជិក VIP សកម្ម (Active)</b>\n` +
-        `💎 កញ្ចប់៖ <b>${escapeHTML(planTitle)}</b>\n` +
+        `💎 កញ្ចប់៖ <b>${escapeHTML(planTitle)}${daysMeta}</b>\n` +
         `${joinedLine}` +
-        `📅 ផុតកំណត់៖ <b>${formatDate(user.expiryDate)}</b>\n` +
+        `📅 ផុតកំណត់៖ <b>${formatDate(expiresAt)}</b>\n` +
         `⏳ នៅសល់៖ <b>${daysLeft} ថ្ងៃទៀត</b></blockquote>\n\n` +
         `🎬 សូមរីករាយទស្សនារឿងចិន &amp; Anime ទាំងអស់ក្នុង VIP Group!`,
-      reply_markup: buildContactAdminKeyboard(config)
+      reply_markup: buildRenewVipKeyboard(config, '🔄 បន្ត VIP បន្ថែម')
     };
   }
 
@@ -232,7 +294,7 @@ function buildVipStatusView({ user, hasPendingPayment = false, firstName = '', c
     };
   }
 
-  const actionRow = [{ text: '🔄 បង្ហាញ KHQR បង់ប្រាក់', callback_data: 'resend_qr' }];
+  const actionRow = [{ text: '🔄 បង្ហាញ KHQR បង់ប្រាក់', callback_data: 'renew_vip' }];
   if (adminUrl) {
     actionRow.push({ text: '💬 ទាក់ទង Admin', url: adminUrl });
   }
@@ -247,17 +309,18 @@ function buildVipStatusView({ user, hasPendingPayment = false, firstName = '', c
   };
 }
 
-function buildPaymentReceivedView(config = {}, { planId = DEFAULT_PLAN_ID } = {}) {
+function buildPaymentReceivedView(config = {}, { planId = DEFAULT_PLAN_ID, transactionId = null } = {}) {
   const plan = resolvePlan(planId, config);
   const row = [{ text: '📊 ពិនិត្យស្ថានភាព VIP', callback_data: 'check_vip_status' }];
   const adminUrl = resolveAdminContactUrl(config);
   if (adminUrl) {
     row.push({ text: '💬 ទាក់ទង Admin', url: adminUrl });
   }
+  const trxLine = transactionId ? `\n🧾 Trx. ID៖ <code>${escapeHTML(transactionId)}</code>` : '';
   return {
     text:
       `✅ <b>ទទួលបានវិក្កយបត្រហើយ!</b>\n\n` +
-      `<blockquote>💎 កញ្ចប់៖ <b>${escapeHTML(plan.title)} ($${escapeHTML(plan.priceUsd)})</b>\n` +
+      `<blockquote>💎 កញ្ចប់៖ <b>${escapeHTML(plan.title)} ($${escapeHTML(plan.priceUsd)})</b>${trxLine}\n` +
       `⏳ Admin កំពុងត្រួតពិនិត្យ (ប្រហែល <b>១–៥ នាទី</b>)\n` +
       `🔗 ពេលផ្ទៀងផ្ទាត់រួច Bot នឹងផ្ញើ <b>Link ចូលក្រុម VIP</b> ជូនអ្នកភ្លាមៗ!</blockquote>\n\n` +
       `សូមអរគុណសម្រាប់ការគាំទ្រ 🙏`,
@@ -267,13 +330,20 @@ function buildPaymentReceivedView(config = {}, { planId = DEFAULT_PLAN_ID } = {}
 
 function classifyCallbackAction(data) {
   const raw = String(data || '').trim();
-  if (raw === 'check_vip_status' || raw === 'resend_qr') {
+  if (raw === 'check_vip_status' || raw === 'resend_qr' || raw === 'renew_vip') {
     return { scope: 'user', action: raw };
   }
   if (raw.startsWith('plan:')) {
     const planId = raw.slice('plan:'.length).trim();
     if (VALID_PLAN_IDS.has(planId)) {
       return { scope: 'user', action: 'select_plan', planId };
+    }
+    return { scope: 'unknown', action: '' };
+  }
+  if (raw.startsWith('verify_bakong:')) {
+    const planId = raw.slice('verify_bakong:'.length).trim();
+    if (VALID_PLAN_IDS.has(planId)) {
+      return { scope: 'user', action: 'verify_bakong', planId };
     }
     return { scope: 'unknown', action: '' };
   }
@@ -299,17 +369,22 @@ function classifyCallbackAction(data) {
 
 module.exports = {
   DEFAULT_PLAN_ID,
+  DUPLICATE_RECEIPT_MESSAGE,
   escapeHTML,
   formatDate,
   normalizeAccountNumber,
   formatShortUsd,
+  formatFullUsd,
   getPlans,
   resolvePlan,
   resolveAdminContactUrl,
   buildContactAdminKeyboard,
+  buildRenewVipKeyboard,
   buildWelcomeCaption,
   buildWelcomeKeyboard,
   buildAdminApprovalKeyboard,
+  getUserExpiresAt,
+  computeStackedSubscription,
   buildVipStatusView,
   buildPaymentReceivedView,
   classifyCallbackAction

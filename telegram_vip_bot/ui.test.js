@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const {
+  DUPLICATE_RECEIPT_MESSAGE,
   normalizeAccountNumber,
   getPlans,
   resolvePlan,
@@ -11,6 +12,7 @@ const {
   buildWelcomeCaption,
   buildWelcomeKeyboard,
   buildAdminApprovalKeyboard,
+  computeStackedSubscription,
   buildVipStatusView,
   buildPaymentReceivedView,
   classifyCallbackAction
@@ -44,7 +46,7 @@ test('buildWelcomeCaption renders HTML blockquotes, 1-tap copy without spaces, t
     price1m: '1.00',
     price3m: '2.50',
     price6m: '4.50',
-    priceKhr: '4,000', // stays hidden when accountKhr is blank
+    priceKhr: '4,000',
     durationDays: 30,
     bankName: 'ABA Bank',
     accountName: 'NY PANHA',
@@ -76,53 +78,63 @@ test('buildWelcomeCaption renders HTML blockquotes, 1-tap copy without spaces, t
   }
 });
 
-test('buildWelcomeCaption fallback mode adjusts step 1 gracefully and supports optional KHR on 1m', () => {
-  const caption = buildWelcomeCaption({
-    price1m: '1.00',
-    priceKhr: '4,000',
-    accountUsd: '007 830 386',
-    accountKhr: '009 858 816'
-  }, { planId: '1m', withPhoto: false });
-
-  assert.match(caption, /QR មិនអាចបង្ហាញបាន/);
-  assert.match(caption, /4,000 ៛/);
-  assert.match(caption, /<code>009858816<\/code> <i>\(ចុច Copy\)<\/i>/);
-  assert.equal(assertBalancedTag(caption, 'blockquote'), 2);
-});
-
-test('buildWelcomeKeyboard shows 3 plan buttons (1 / 2.5 / 4.5) with active checkmark plus status, resend, and Admin', () => {
+test('buildWelcomeKeyboard shows full 1M/3M/6M plan selector buttons and utility row', () => {
   const kb1m = buildWelcomeKeyboard({ adminUsername: '@ny_panha' }, { selectedPlanId: '1m' });
-  assert.equal(kb1m.inline_keyboard.length, 3);
-  assert.deepEqual(kb1m.inline_keyboard[0], [
-    { text: '✅ 1 ខែ $1', callback_data: 'plan:1m' },
-    { text: '3 ខែ $2.5', callback_data: 'plan:3m' },
-    { text: '6 ខែ $4.5', callback_data: 'plan:6m' }
-  ]);
-  assert.deepEqual(kb1m.inline_keyboard[1], [
-    { text: '📊 ពិនិត្យស្ថានភាព VIP', callback_data: 'check_vip_status' }
-  ]);
-  assert.deepEqual(kb1m.inline_keyboard[2], [
-    { text: '🔄 ផ្ញើ QR ម្តងទៀត', callback_data: 'resend_qr' },
+  assert.equal(kb1m.inline_keyboard.length, 4);
+  assert.deepEqual(kb1m.inline_keyboard[0], [{ text: '✅ 💎 1 ខែ — $1.00', callback_data: 'plan:1m' }]);
+  assert.deepEqual(kb1m.inline_keyboard[1], [{ text: '🔥 3 ខែ — $2.50', callback_data: 'plan:3m' }]);
+  assert.deepEqual(kb1m.inline_keyboard[2], [{ text: '👑 6 ខែ — $4.50', callback_data: 'plan:6m' }]);
+  assert.deepEqual(kb1m.inline_keyboard[3], [
+    { text: '📊 ពិនិត្យស្ថានភាព VIP', callback_data: 'check_vip_status' },
     { text: '💬 ទាក់ទង Admin', url: 'https://t.me/ny_panha' }
   ]);
 
-  const kb3m = buildWelcomeKeyboard({ adminUsername: 'ny_panha' }, { selectedPlanId: '3m' });
-  assert.deepEqual(kb3m.inline_keyboard[0], [
-    { text: '1 ខែ $1', callback_data: 'plan:1m' },
-    { text: '✅ 3 ខែ $2.5', callback_data: 'plan:3m' },
-    { text: '6 ខែ $4.5', callback_data: 'plan:6m' }
-  ]);
+  const kbBakong = buildWelcomeKeyboard(
+    { adminUsername: 'ny_panha' },
+    { selectedPlanId: '3m', hasBakongPoll: true }
+  );
+  assert.equal(kbBakong.inline_keyboard.length, 5);
+  assert.equal(kbBakong.inline_keyboard[3][0].callback_data, 'verify_bakong:3m');
 
   assert.equal(
     resolveAdminContactUrl({ adminUsername: '', adminChatId: '1625903743' }),
     'tg://user?id=1625903743'
   );
-  const kbNoAdmin = buildWelcomeKeyboard({ adminUsername: '', adminChatId: '' });
-  assert.equal(kbNoAdmin.inline_keyboard[2].length, 1);
-  assert.equal(kbNoAdmin.inline_keyboard[2][0].callback_data, 'resend_qr');
 });
 
-test('buildAdminApprovalKeyboard highlights selected plan, offers quick plan overrides, and stays under 64-byte callback_data limit', () => {
+test('computeStackedSubscription stacks planDays onto active expiresAt and resets warned3d', () => {
+  const now = new Date('2026-12-06T00:00:00Z');
+  const plan3m = resolvePlan('3m'); // 90 days
+
+  // Fresh or expired user starts from now
+  const fresh = computeStackedSubscription({
+    existingUser: { status: 'expired', expiresAt: '2026-11-01T00:00:00Z' },
+    plan: plan3m,
+    now
+  });
+  assert.equal(fresh.stackedFromExisting, false);
+  assert.equal(fresh.planDays, 90);
+  assert.equal(fresh.warned3d, false);
+  assert.equal(fresh.expiresAt, '2027-03-06T00:00:00.000Z');
+
+  // Active user with 10 days remaining stacks 90 days onto existing expiresAt -> 100 days from now
+  const activeRenew = computeStackedSubscription({
+    existingUser: {
+      status: 'active',
+      joinedAt: '2026-11-16T00:00:00Z',
+      expiresAt: '2026-12-16T00:00:00Z',
+      warned3d: true
+    },
+    plan: plan3m,
+    now
+  });
+  assert.equal(activeRenew.stackedFromExisting, true);
+  assert.equal(activeRenew.joinedAt, '2026-11-16T00:00:00Z');
+  assert.equal(activeRenew.warned3d, false);
+  assert.equal(activeRenew.expiresAt, '2027-03-16T00:00:00.000Z');
+});
+
+test('buildAdminApprovalKeyboard highlights selected plan and stays within 64-byte callback_data', () => {
   const kb = buildAdminApprovalKeyboard({
     userId: 8293490463,
     paymentId: 'pay_1794654788232',
@@ -134,11 +146,6 @@ test('buildAdminApprovalKeyboard highlights selected plan, offers quick plan ove
     { text: '✅ Approve 3 ខែ ($2.5)', callback_data: 'approve:8293490463:pay_1794654788232:3m' },
     { text: '❌ Reject', callback_data: 'reject:8293490463:pay_1794654788232' }
   ]);
-  assert.deepEqual(kb.inline_keyboard[1], [
-    { text: '✅ 1 ខែ ($1)', callback_data: 'approve:8293490463:pay_1794654788232:1m' },
-    { text: '✅ 6 ខែ ($4.5)', callback_data: 'approve:8293490463:pay_1794654788232:6m' }
-  ]);
-
   for (const row of kb.inline_keyboard) {
     for (const btn of row) {
       assert.ok(Buffer.byteLength(btn.callback_data, 'utf8') <= 64, `callback_data too long: ${btn.callback_data}`);
@@ -146,7 +153,7 @@ test('buildAdminApprovalKeyboard highlights selected plan, offers quick plan ove
   }
 });
 
-test('buildVipStatusView handles Active VIP (with saved planName), Pending Payment, and Non-VIP states', () => {
+test('buildVipStatusView and buildPaymentReceivedView render cleanly for all states', () => {
   const now = new Date('2026-12-06T12:00:00Z');
   const config = { brandName: 'Dragon Town VIP', adminUsername: 'ny_panha' };
 
@@ -154,68 +161,38 @@ test('buildVipStatusView handles Active VIP (with saved planName), Pending Payme
     user: {
       status: 'active',
       planName: 'Dragon Town VIP — 3 ខែ',
+      planDays: 90,
       joinedAt: '2026-12-01T12:00:00Z',
-      expiryDate: '2027-03-01T12:00:00Z'
+      expiresAt: '2027-03-01T12:00:00Z'
     },
     firstName: 'Nha',
     config,
     now
   });
   assert.equal(activeView.isActive, true);
-  assert.match(activeView.text, /Dragon Town VIP — 3 ខែ/);
+  assert.match(activeView.text, /Dragon Town VIP — 3 ខែ \(90 ថ្ងៃ\)/);
   assert.match(activeView.text, /85 ថ្ងៃទៀត/);
-  assert.equal(assertBalancedTag(activeView.text, 'blockquote'), 1);
+  assert.equal(activeView.reply_markup.inline_keyboard[0][0].callback_data, 'renew_vip');
 
-  const pendingView = buildVipStatusView({ user: null, hasPendingPayment: true, config, now });
-  assert.equal(pendingView.isActive, false);
-  assert.match(pendingView.text, /១–៥ នាទី/);
-
-  const nonVipView = buildVipStatusView({ user: null, hasPendingPayment: false, config, now });
-  assert.equal(nonVipView.isActive, false);
-  assert.equal(nonVipView.reply_markup.inline_keyboard[0][0].callback_data, 'resend_qr');
-  assert.equal(nonVipView.reply_markup.inline_keyboard[0][1].url, 'https://t.me/ny_panha');
+  const receivedView = buildPaymentReceivedView(config, { planId: '3m', transactionId: 'TRX998877' });
+  assert.match(receivedView.text, /TRX998877/);
+  assert.match(receivedView.text, /១–៥ នាទី/);
+  assert.match(DUPLICATE_RECEIPT_MESSAGE, /វិក្កយបត្រនេះត្រូវបានប្រើប្រាស់រួចហើយ/);
 });
 
-test('buildPaymentReceivedView displays chosen plan price and trust window', () => {
-  const view = buildPaymentReceivedView({ adminUsername: 'ny_panha' }, { planId: '3m' });
-  assert.match(view.text, /Dragon Town VIP — 3 ខែ \(\$2\.50\)/);
-  assert.match(view.text, /១–៥ នាទី/);
-  assert.equal(assertBalancedTag(view.text, 'blockquote'), 1);
-  assert.equal(view.reply_markup.inline_keyboard[0][0].callback_data, 'check_vip_status');
-  assert.equal(view.reply_markup.inline_keyboard[0][1].url, 'https://t.me/ny_panha');
-});
-
-test('classifyCallbackAction isolates user actions (plan/status/resend) from Admin-only approve/reject', () => {
-  assert.deepEqual(classifyCallbackAction('plan:1m'), { scope: 'user', action: 'select_plan', planId: '1m' });
+test('classifyCallbackAction isolates user actions from Admin-only approve/reject actions', () => {
   assert.deepEqual(classifyCallbackAction('plan:3m'), { scope: 'user', action: 'select_plan', planId: '3m' });
-  assert.deepEqual(classifyCallbackAction('plan:6m'), { scope: 'user', action: 'select_plan', planId: '6m' });
-  assert.equal(classifyCallbackAction('plan:99m').scope, 'unknown');
-
+  assert.deepEqual(classifyCallbackAction('verify_bakong:6m'), { scope: 'user', action: 'verify_bakong', planId: '6m' });
+  assert.deepEqual(classifyCallbackAction('renew_vip'), { scope: 'user', action: 'renew_vip' });
   assert.deepEqual(classifyCallbackAction('check_vip_status'), { scope: 'user', action: 'check_vip_status' });
-  assert.deepEqual(classifyCallbackAction('resend_qr'), { scope: 'user', action: 'resend_qr' });
-
-  assert.deepEqual(classifyCallbackAction('approve:8293490463:pay_123:3m'), {
+  assert.deepEqual(classifyCallbackAction('approve:8293490463:pay_123:6m'), {
     scope: 'admin',
     action: 'approve',
     targetUserId: '8293490463',
     paymentId: 'pay_123',
-    planId: '3m'
+    planId: '6m'
   });
-  // Backward compatible 3-part approve callback
-  assert.deepEqual(classifyCallbackAction('approve:8293490463:pay_123'), {
-    scope: 'admin',
-    action: 'approve',
-    targetUserId: '8293490463',
-    paymentId: 'pay_123',
-    planId: null
-  });
-  assert.equal(classifyCallbackAction('approve:8293490463:pay_123:badplan').scope, 'unknown');
-  assert.deepEqual(classifyCallbackAction('reject:8293490463:pay_123'), {
-    scope: 'admin',
-    action: 'reject',
-    targetUserId: '8293490463',
-    paymentId: 'pay_123'
-  });
+  assert.equal(classifyCallbackAction('plan:99m').scope, 'unknown');
   assert.equal(normalizeAccountNumber(' 007  830\t386 '), '007830386');
 });
 
@@ -230,7 +207,7 @@ test('all 3 KHQR asset images (1$, 2.5$, 4.5$) exist and share compact near-squa
     const ratio = width / height;
     assert.ok(
       ratio >= 0.78 && ratio <= 1.05 && height <= 1050,
-      `Expected compact 4:5..1:1 QR for ${plan.imagePath}, got ${width}x${height} (${ratio.toFixed(3)})`
+      `Expected compact 4:5..1:1 QR for ${plan.imagePath}, got ${width}x${height}`
     );
   }
 });

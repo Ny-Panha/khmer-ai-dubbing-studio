@@ -5,7 +5,7 @@
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js",
-    "test": "node --test ui.test.js"
+    "test": "node --test ui.test.js verification_and_expiry.test.js"
   },
   "dependencies": {
     "dotenv": "^16.4.5",

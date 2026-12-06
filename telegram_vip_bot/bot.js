@@ -6,6 +6,7 @@ const path = require('path');
 const db = require('./db');
 const {
   DEFAULT_PLAN_ID,
+  DUPLICATE_RECEIPT_MESSAGE,
   escapeHTML,
   formatDate,
   normalizeAccountNumber,
@@ -16,10 +17,24 @@ const {
   buildWelcomeCaption,
   buildWelcomeKeyboard,
   buildAdminApprovalKeyboard,
+  computeStackedSubscription,
   buildVipStatusView,
   buildPaymentReceivedView,
   classifyCallbackAction
 } = require('./ui');
+const {
+  DEFAULT_BAKONG_API_URL,
+  sha256Buffer,
+  extractTransactionIdFromText,
+  downloadTelegramPhotoBuffer,
+  extractTransactionIdWithGemini,
+  buildBakongDynamicKhqr,
+  checkBakongTransactionByMd5
+} = require('./paymentVerification');
+const {
+  runExpirySweep,
+  checkBotGroupPermissions
+} = require('./expiry');
 
 const token = process.env.BOT_TOKEN;
 if (!token) {
@@ -49,6 +64,14 @@ const KHQR_IMAGE_1M = (process.env.KHQR_IMAGE_1M || process.env.KHQR_IMAGE_PATH 
 const KHQR_IMAGE_3M = (process.env.KHQR_IMAGE_3M || '').trim() || 'assets/2.5$.png';
 const KHQR_IMAGE_6M = (process.env.KHQR_IMAGE_6M || '').trim() || 'assets/4.5$.png';
 
+// Optional Bakong Open API & Receipt OCR configuration
+const BAKONG_API_TOKEN = (process.env.BAKONG_API_TOKEN || '').trim();
+const BAKONG_API_URL = (process.env.BAKONG_API_URL || DEFAULT_BAKONG_API_URL).trim();
+const BAKONG_ACCOUNT_ID = (process.env.BAKONG_ACCOUNT_ID || '').trim();
+const BAKONG_MERCHANT_CITY = (process.env.BAKONG_MERCHANT_CITY || 'Phnom Penh').trim();
+const HAS_BAKONG_API = Boolean(BAKONG_API_TOKEN && BAKONG_ACCOUNT_ID);
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+
 const UI_CONFIG = {
   brandName: BRAND_NAME,
   planName: PLAN_NAME,
@@ -71,6 +94,16 @@ const UI_CONFIG = {
 
 // Cache Telegram file_id per QR file path so in-place plan switching is instant (<150ms)
 const qrFileIdCache = new Map();
+const activeBakongPollers = new Map();
+let isExpirySweepRunning = false;
+
+function isAdminActor(from) {
+  if (!from) return false;
+  if (ADMIN_CHAT_ID) {
+    return String(from.id) === ADMIN_CHAT_ID;
+  }
+  return Boolean(ADMIN_USERNAME && from.username && from.username.toLowerCase() === ADMIN_USERNAME.toLowerCase());
+}
 
 function resolvePlanKhqrPath(plan) {
   const configured = path.resolve(__dirname, plan.imagePath);
@@ -95,36 +128,157 @@ function cachePhotoFileId(filePath, message) {
 }
 
 console.log('🤖 Dragon Town Member Bot is running...');
+console.log(`📌 DB Path: ${db.getDbPath()}`);
 console.log(`📌 Admin Chat ID: ${ADMIN_CHAT_ID || 'NOT SET'}`);
 console.log(`📌 Admin Contact: ${resolveAdminContactUrl(UI_CONFIG) || 'NOT SET'}`);
 console.log(`📌 VIP Channel ID: ${VIP_CHANNEL_ID || 'NOT SET'}`);
+console.log(`📌 Bakong Auto-Verify: ${HAS_BAKONG_API ? 'ENABLED' : 'Manual Admin Approval Mode'}`);
 for (const plan of getPlans(UI_CONFIG)) {
   const resolved = resolvePlanKhqrPath(plan);
   console.log(`[KHQR] ${plan.id} ($${plan.priceUsd}): ${resolved ? `ready (${path.relative(__dirname, resolved)})` : `MISSING (${plan.imagePath})`}`);
 }
 
+async function createOneTimeInviteLink(targetUserId) {
+  const expireUnix = Math.floor(Date.now() / 1000) + 86400; // 24 hours
+  try {
+    return await bot.createChatInviteLink(VIP_CHANNEL_ID, {
+      member_limit: 1,
+      expire_date: expireUnix,
+      name: `VIP-${targetUserId}`
+    });
+  } catch (err) {
+    if (err.response?.body?.parameters?.migrate_to_chat_id) {
+      VIP_CHANNEL_ID = String(err.response.body.parameters.migrate_to_chat_id);
+      console.log(`[AUTO-MIGRATE] Upgraded to Supergroup ID: ${VIP_CHANNEL_ID}`);
+      return await bot.createChatInviteLink(VIP_CHANNEL_ID, {
+        member_limit: 1,
+        expire_date: expireUnix,
+        name: `VIP-${targetUserId}`
+      });
+    }
+    throw err;
+  }
+}
+
+async function activateVipSubscription({
+  targetUserId,
+  plan,
+  paymentId = null,
+  memberName = null,
+  transactionId = null,
+  imageHash = null,
+  fileUniqueId = null,
+  provider = 'manual'
+} = {}) {
+  if (!VIP_CHANNEL_ID) {
+    throw new Error('VIP_CHANNEL_ID មិនទាន់ដាក់ក្នុង .env ទេ!');
+  }
+
+  // Ensure user is unbanned if previously auto-kicked on expiry
+  try {
+    await bot.unbanChatMember(VIP_CHANNEL_ID, targetUserId, { only_if_banned: true });
+  } catch {
+    // Ignore if user was not banned
+  }
+
+  const inviteLinkObj = await createOneTimeInviteLink(targetUserId);
+  const existingUser = db.getUser(targetUserId);
+  const stacked = computeStackedSubscription({ existingUser, plan, now: new Date() });
+
+  db.saveUser({
+    userId: targetUserId,
+    name: memberName || existingUser?.name || undefined,
+    planId: stacked.planId,
+    planName: stacked.planName,
+    planDays: stacked.planDays,
+    durationDays: stacked.durationDays,
+    joinedAt: stacked.joinedAt,
+    expiresAt: stacked.expiresAt,
+    expiryDate: stacked.expiryDate,
+    status: 'active',
+    inviteLink: inviteLinkObj.invite_link,
+    warned3d: false,
+    reminderSent: false
+  });
+
+  if (paymentId) {
+    db.updatePayment(paymentId, {
+      status: 'approved',
+      approvedPlanId: plan.id,
+      approvedDays: plan.days,
+      transactionId: transactionId || undefined,
+      imageHash: imageHash || undefined
+    });
+  }
+
+  if (paymentId || transactionId || imageHash || fileUniqueId) {
+    db.recordVerifiedTransaction({
+      paymentId: paymentId || `auto_${Date.now()}`,
+      userId: targetUserId,
+      transactionId,
+      imageHash,
+      fileUniqueId,
+      provider
+    });
+  }
+
+  const expiryDateObj = new Date(stacked.expiresAt);
+  const stackNotice = stacked.stackedFromExisting
+    ? `\n➕ <i>ថ្ងៃថ្មី (${plan.days} ថ្ងៃ) ត្រូវបានបូកបន្ថែមលើសុពលភាពចាស់រួចរាល់!</i>`
+    : '';
+
+  const congratText = `🎉 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(plan.title)}!</b>\n\n` +
+    `<blockquote>🌟 <b>សូមអរគុណសម្រាប់ការជាវសមាជិក VIP របស់យើងខ្ញុំ</b>\n` +
+    `⌛ <b>សុពលភាព៖ ${escapeHTML(plan.label)} (${plan.days} ថ្ងៃ)</b>\n` +
+    `📅 <b>ផុតកំណត់៖ ${formatDate(expiryDateObj)}</b>${stackNotice}</blockquote>\n\n` +
+    `🔗 <b>Link ចូលក្រុម VIP (ប្រើបាន 1 នាក់ / 24 ម៉ោង)៖</b>\n` +
+    `${inviteLinkObj.invite_link}\n\n` +
+    `⚠️ <b>ចំណាំ៖</b> Link នេះសម្រាប់ប្រើតែ <b>1 នាក់ប៉ុណ្ណោះ</b> ហើយនឹងផុតសុពលភាពភ្លាមៗពេលចុចចូលរួច!`;
+
+  await bot.sendMessage(targetUserId, congratText, { parse_mode: 'HTML' });
+
+  const displayName = memberName || existingUser?.name || 'សមាជិកថ្មី';
+  const generalText = `🎉 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(plan.title)}!</b>\n\n` +
+    `👤 <b>សមាជិក៖</b> ${escapeHTML(displayName)}\n` +
+    `⌛ <b>រយៈពេលសមាជិក៖</b> ${escapeHTML(plan.label)} (${plan.days} ថ្ងៃ)\n` +
+    `📅 <b>ផុតកំណត់នៅ៖</b> ${formatDate(expiryDateObj)}\n\n` +
+    `✨ <b>សូមរីករាយជាមួយការចែករំលែក និងអត្ថប្រយោជន៍ VIP!</b> ✨`;
+
+  await postToGeneralTopic(VIP_CHANNEL_ID, generalText);
+
+  return {
+    inviteLink: inviteLinkObj.invite_link,
+    expiresAt: expiryDateObj,
+    stackedFromExisting: stacked.stackedFromExisting
+  };
+}
+
 async function sendPaymentCard(chatId, planId = DEFAULT_PLAN_ID) {
   const plan = resolvePlan(planId, UI_CONFIG);
   const khqrPath = resolvePlanKhqrPath(plan);
+  const keyboard = buildWelcomeKeyboard(UI_CONFIG, {
+    selectedPlanId: plan.id,
+    hasBakongPoll: HAS_BAKONG_API
+  });
+
   if (khqrPath) {
     try {
       const mediaSource = qrFileIdCache.get(khqrPath) || khqrPath;
       const sent = await bot.sendPhoto(chatId, mediaSource, {
         caption: buildWelcomeCaption(UI_CONFIG, { planId: plan.id, withPhoto: true }),
         parse_mode: 'HTML',
-        reply_markup: buildWelcomeKeyboard(UI_CONFIG, { selectedPlanId: plan.id })
+        reply_markup: keyboard
       });
       cachePhotoFileId(khqrPath, sent);
       return;
     } catch (err) {
-      // Clear cached file_id in case it expired and retry once from disk if needed
       if (qrFileIdCache.has(khqrPath)) {
         qrFileIdCache.delete(khqrPath);
         try {
           const sent = await bot.sendPhoto(chatId, khqrPath, {
             caption: buildWelcomeCaption(UI_CONFIG, { planId: plan.id, withPhoto: true }),
             parse_mode: 'HTML',
-            reply_markup: buildWelcomeKeyboard(UI_CONFIG, { selectedPlanId: plan.id })
+            reply_markup: keyboard
           });
           cachePhotoFileId(khqrPath, sent);
           return;
@@ -138,10 +292,9 @@ async function sendPaymentCard(chatId, planId = DEFAULT_PLAN_ID) {
   } else {
     console.warn(`[KHQR] Image not found for plan ${plan.id}: ${plan.imagePath}`);
   }
-  // Keep payment instructions usable if the image cannot be sent.
   await bot.sendMessage(chatId, buildWelcomeCaption(UI_CONFIG, { planId: plan.id, withPhoto: false }), {
     parse_mode: 'HTML',
-    reply_markup: buildWelcomeKeyboard(UI_CONFIG, { selectedPlanId: plan.id })
+    reply_markup: keyboard
   });
 }
 
@@ -151,14 +304,17 @@ async function switchPaymentCardPlan(query, planId) {
   const plan = resolvePlan(planId, UI_CONFIG);
 
   db.setSelectedPlan(query.from.id, plan.id);
-  await bot.answerCallbackQuery(query.id, { text: `✅ កញ្ចប់ ${plan.label} (${plan.shortPrice})` });
+  await bot.answerCallbackQuery(query.id, { text: `✅ កញ្ចប់ ${plan.label} (${plan.fullPrice})` });
 
   const khqrPath = resolvePlanKhqrPath(plan);
   const canEditPhotoInPlace = Boolean(khqrPath && messageId && Array.isArray(query.message?.photo));
 
   if (canEditPhotoInPlace) {
     const caption = buildWelcomeCaption(UI_CONFIG, { planId: plan.id, withPhoto: true });
-    const replyMarkup = buildWelcomeKeyboard(UI_CONFIG, { selectedPlanId: plan.id });
+    const replyMarkup = buildWelcomeKeyboard(UI_CONFIG, {
+      selectedPlanId: plan.id,
+      hasBakongPoll: HAS_BAKONG_API
+    });
     const cachedFileId = qrFileIdCache.get(khqrPath);
     try {
       const edited = await bot.editMessageMedia(
@@ -206,12 +362,286 @@ async function sendVipStatus(chatId, userId, firstName = '') {
 async function postToGeneralTopic(chatId, text) {
   try {
     await bot.sendMessage(chatId, text, { message_thread_id: 1, parse_mode: 'HTML' });
-  } catch (err) {
+  } catch {
     try {
       await bot.sendMessage(chatId, text, { parse_mode: 'HTML' });
     } catch (e) {
       console.warn('Could not post announcement to group:', e.message);
     }
+  }
+}
+
+async function executeExpirySweep(source = 'cron') {
+  if (isExpirySweepRunning) {
+    return { skipped: true, reason: 'already_running' };
+  }
+  isExpirySweepRunning = true;
+  try {
+    console.log(`⏰ [VIP Expiry] Running expiry sweep (${source})...`);
+    const sweepRes = await runExpirySweep({
+      bot,
+      db,
+      vipChannelId: VIP_CHANNEL_ID,
+      adminChatId: ADMIN_CHAT_ID,
+      uiConfig: UI_CONFIG,
+      logger: console
+    });
+    const pruneRes = db.pruneOldData();
+    if (pruneRes.totalPruned > 0) {
+      console.log(`🧹 [DB Prune] Cleaned ${pruneRes.totalPruned} expired records (payments=${pruneRes.prunedPayments}, sessions=${pruneRes.prunedBakongSessions}, locks=${pruneRes.prunedPendingLocks})`);
+    }
+    return sweepRes;
+  } catch (err) {
+    console.error(`[VIP Expiry] Sweep error (${source}):`, err.message);
+    return { skipped: false, error: err.message };
+  } finally {
+    isExpirySweepRunning = false;
+  }
+}
+
+async function handleBakongVerifyClick(query, planId) {
+  const userId = query.from.id;
+  const chatId = query.message?.chat?.id || userId;
+  if (!HAS_BAKONG_API) {
+    await bot.answerCallbackQuery(query.id, {
+      text: 'សូមផ្ញើរូបវិក្កយបត្រ (Screenshot) មកក្នុង Chat នេះ!',
+      show_alert: true
+    });
+    return;
+  }
+
+  const plan = resolvePlan(planId, UI_CONFIG);
+  let session = db.getBakongSession(userId);
+  if (!session || session.planId !== plan.id || (Date.now() - new Date(session.createdAt || 0).getTime()) > 15 * 60 * 1000) {
+    const khqr = buildBakongDynamicKhqr({
+      bakongAccountId: BAKONG_ACCOUNT_ID,
+      merchantName: ACCOUNT_NAME,
+      merchantCity: BAKONG_MERCHANT_CITY,
+      amountUsd: plan.priceUsd,
+      billNumber: `DT${userId}`.slice(0, 20),
+      storeLabel: BRAND_NAME
+    });
+    if (!khqr) {
+      await bot.answerCallbackQuery(query.id, { text: '⚠️ មិនអាចបង្កើត Bakong KHQR បានទេ!', show_alert: true });
+      return;
+    }
+    session = db.saveBakongSession(userId, {
+      planId: plan.id,
+      amountUsd: plan.priceUsd,
+      md5: khqr.md5,
+      qrString: khqr.qrString,
+      createdAt: new Date().toISOString()
+    });
+  }
+
+  await bot.answerCallbackQuery(query.id, { text: '⚡ កំពុងផ្ទៀងផ្ទាត់ការបង់ប្រាក់ Bakong...' });
+
+  const result = await checkBakongTransactionByMd5({
+    md5: session.md5,
+    token: BAKONG_API_TOKEN,
+    apiUrl: BAKONG_API_URL
+  });
+
+  if (result.paid) {
+    const dup = db.findDuplicateTransaction({ transactionId: result.transactionId });
+    if (dup.duplicate) {
+      await bot.sendMessage(chatId, DUPLICATE_RECEIPT_MESSAGE, { parse_mode: 'HTML' });
+      return;
+    }
+
+    const paymentId = `bakong_${Date.now()}`;
+    const fullName = `${query.from.first_name || ''} ${query.from.last_name || ''}`.trim();
+    try {
+      await activateVipSubscription({
+        targetUserId: userId,
+        plan,
+        paymentId,
+        memberName: fullName,
+        transactionId: result.transactionId,
+        provider: 'bakong_md5'
+      });
+      db.clearBakongSession(userId);
+    } catch (err) {
+      console.error('[Bakong] Auto-activation error:', err.message);
+      await bot.sendMessage(chatId, '❌ មានបញ្ហាក្នុងការបង្កើត Link សូមទាក់ទង Admin!', {
+        reply_markup: buildContactAdminKeyboard(UI_CONFIG)
+      });
+    }
+    return;
+  }
+
+  // Start short background poll (every 5s up to 2 minutes) so user doesn't have to keep clicking
+  if (!activeBakongPollers.has(String(userId))) {
+    await bot.sendMessage(
+      chatId,
+      `⏳ <b>កំពុងរង់ចាំទឹកប្រាក់ Bakong KHQR...</b>\n\n` +
+      `<blockquote>💎 កញ្ចប់៖ <b>${escapeHTML(plan.title)} ($${escapeHTML(plan.priceUsd)})</b>\n` +
+      `🔑 Ref MD5៖ <code>${escapeHTML(session.md5)}</code></blockquote>\n\n` +
+      `ប្រព័ន្ធនឹងផ្ទៀងផ្ទាត់ស្វ័យប្រវត្តិ (២ នាទី) ឬអ្នកអាចផ្ញើ Screenshot មក Chat នេះបានភ្លាមៗ!`,
+      { parse_mode: 'HTML' }
+    );
+
+    let attempts = 0;
+    const poller = setInterval(async () => {
+      attempts++;
+      const latestSession = db.getBakongSession(userId);
+      if (!latestSession || attempts > 24) {
+        clearInterval(poller);
+        activeBakongPollers.delete(String(userId));
+        return;
+      }
+
+      const pollRes = await checkBakongTransactionByMd5({
+        md5: latestSession.md5,
+        token: BAKONG_API_TOKEN,
+        apiUrl: BAKONG_API_URL
+      });
+
+      if (pollRes.paid) {
+        clearInterval(poller);
+        activeBakongPollers.delete(String(userId));
+        const dup = db.findDuplicateTransaction({ transactionId: pollRes.transactionId });
+        if (dup.duplicate) return;
+
+        const targetPlan = resolvePlan(latestSession.planId, UI_CONFIG);
+        const fullName = `${query.from.first_name || ''} ${query.from.last_name || ''}`.trim();
+        try {
+          await activateVipSubscription({
+            targetUserId: userId,
+            plan: targetPlan,
+            paymentId: `bakong_${Date.now()}`,
+            memberName: fullName,
+            transactionId: pollRes.transactionId,
+            provider: 'bakong_md5'
+          });
+          db.clearBakongSession(userId);
+        } catch (err) {
+          console.error('[Bakong Poller] Activation failed:', err.message);
+        }
+      }
+    }, 5000);
+    if (typeof poller.unref === 'function') poller.unref();
+    activeBakongPollers.set(String(userId), poller);
+  }
+}
+
+async function handlePaymentReceiptSubmission({ msg, fileId, fileUniqueId, mimeType = 'image/jpeg' }) {
+  const chatId = msg.chat.id;
+  const userId = msg.from.id;
+  const user = msg.from;
+
+  // Quick pre-check before downloading file
+  if (db.isSlipUsed(fileUniqueId)) {
+    console.log(`[FRAUD PREVENTED] Duplicate file_unique_id rejected for user ${userId}`);
+    const opts = { parse_mode: 'HTML' };
+    const contactKb = buildContactAdminKeyboard(UI_CONFIG);
+    if (contactKb) opts.reply_markup = contactKb;
+    return bot.sendMessage(chatId, DUPLICATE_RECEIPT_MESSAGE, opts);
+  }
+
+  // Prevent spamming while user already has a pending payment
+  if (db.hasPendingPayment(userId)) {
+    const pendingOpts = { parse_mode: 'HTML' };
+    const contactKb = buildContactAdminKeyboard(UI_CONFIG);
+    if (contactKb) pendingOpts.reply_markup = contactKb;
+    return bot.sendMessage(
+      chatId,
+      `⏳ <b>អ្នកមានសំណើមួយកំពុងស្ថិតក្នុងការត្រួតពិនិត្យរួចហើយ!</b>\n\n` +
+      `សូមមេត្តារង់ចាំ Admin ពិនិត្យ (១–៥ នាទី) ប្រព័ន្ធនឹងផ្ញើ Link ជូនភ្លាមៗនៅពេលបាន Approve។ មិនចាំបាច់ផ្ញើរូបភាពដដែលៗច្រើនដងទេ។`,
+      pendingOpts
+    );
+  }
+
+  // Download receipt image & compute SHA-256 hash + optional Trx. ID extraction
+  let imageHash = null;
+  let transactionId = extractTransactionIdFromText(msg.caption);
+
+  try {
+    const photoBuffer = await downloadTelegramPhotoBuffer({ bot, fileId });
+    imageHash = sha256Buffer(photoBuffer);
+    if (!transactionId && GEMINI_API_KEY && photoBuffer) {
+      transactionId = await extractTransactionIdWithGemini({
+        buffer: photoBuffer,
+        mimeType,
+        apiKey: GEMINI_API_KEY
+      });
+    }
+  } catch (err) {
+    console.warn(`[Receipt Hash] Could not download/hash photo for user ${userId}: ${err.message}`);
+  }
+
+  // Check unique constraints on BOTH image_hash and transaction_id
+  const duplicateCheck = db.findDuplicateTransaction({
+    transactionId,
+    imageHash,
+    fileUniqueId
+  });
+  if (duplicateCheck.duplicate) {
+    console.log(`[FRAUD PREVENTED] Duplicate ${duplicateCheck.reason} rejected for user ${userId} (${user.first_name})`);
+    const duplicateOpts = { parse_mode: 'HTML' };
+    const contactKb = buildContactAdminKeyboard(UI_CONFIG);
+    if (contactKb) duplicateOpts.reply_markup = contactKb;
+    return bot.sendMessage(chatId, DUPLICATE_RECEIPT_MESSAGE, duplicateOpts);
+  }
+
+  const paymentId = `pay_${Date.now()}`;
+  const selectedPlan = resolvePlan(db.getSelectedPlan(userId), UI_CONFIG);
+
+  // Notify User
+  const receivedView = buildPaymentReceivedView(UI_CONFIG, {
+    planId: selectedPlan.id,
+    transactionId
+  });
+  await bot.sendMessage(chatId, receivedView.text, {
+    parse_mode: 'HTML',
+    reply_markup: receivedView.reply_markup
+  });
+
+  // Forward slip to Admin for 1-Click Approval
+  if (ADMIN_CHAT_ID) {
+    const trxLine = transactionId ? `\n🧾 Trx. ID: <code>${escapeHTML(transactionId)}</code>` : '';
+    const hashShort = imageHash ? `\n🔐 SHA-256: <code>${imageHash.slice(0, 12)}...</code>` : '';
+    const adminCaption = `📩 <b>សំណើសុំចូល VIP ថ្មី!</b>\n\n` +
+      `👤 ឈ្មោះ: <b>${escapeHTML(user.first_name || '')} ${escapeHTML(user.last_name || '')}</b>\n` +
+      `🔗 Username: @${escapeHTML(user.username || 'គ្មាន')}\n` +
+      `🆔 User ID: <code>${userId}</code>\n` +
+      `💰 កញ្ចប់ជ្រើសរើស: <b>${escapeHTML(selectedPlan.title)} ($${escapeHTML(selectedPlan.priceUsd)} / ${selectedPlan.days} ថ្ងៃ)</b>${trxLine}${hashShort}\n` +
+      `📅 ម៉ោង: <b>${formatDate(new Date())}</b>`;
+
+    const inlineKeyboard = buildAdminApprovalKeyboard({
+      userId,
+      paymentId,
+      selectedPlanId: selectedPlan.id,
+      config: UI_CONFIG
+    });
+
+    try {
+      const sentMsg = await bot.sendPhoto(ADMIN_CHAT_ID, fileId, {
+        caption: adminCaption,
+        parse_mode: 'HTML',
+        reply_markup: inlineKeyboard
+      });
+
+      db.savePendingPayment({
+        id: paymentId,
+        userId: userId,
+        name: `${user.first_name || ''} ${user.last_name || ''}`.trim(),
+        username: user.username || null,
+        planId: selectedPlan.id,
+        planTitle: selectedPlan.title,
+        planDays: selectedPlan.days,
+        planPriceUsd: selectedPlan.priceUsd,
+        transactionId: transactionId || null,
+        imageHash: imageHash || null,
+        photoFileId: fileId,
+        fileUniqueId: fileUniqueId,
+        adminMessageId: sentMsg.message_id
+      });
+    } catch (err) {
+      console.error('Error sending slip to admin:', err.message);
+    }
+  } else {
+    console.warn('⚠️ Warning: ADMIN_CHAT_ID is not configured in .env! Cannot forward slip to Admin.');
   }
 }
 
@@ -256,10 +686,10 @@ bot.onText(/\/start/, async (msg) => {
   const chatId = msg.chat.id;
   const userId = msg.from.id;
   const user = db.getUser(userId);
+  const existingExpiry = user ? new Date(user.expiresAt || user.expiryDate || 0) : null;
 
   try {
-    // Check if user is already an active VIP
-    if (user && user.status === 'active' && new Date(user.expiryDate) > new Date()) {
+    if (user && user.status === 'active' && existingExpiry && existingExpiry > new Date()) {
       await sendVipStatus(chatId, userId, msg.from.first_name || '');
       return;
     }
@@ -286,106 +716,35 @@ bot.onText(/\/status/, async (msg) => {
 });
 
 // -------------------------------------------------------------
-// 4. Handle Payment Slip (Photo upload from User)
+// 4. Handle Payment Slip (Photo or Image Document upload from User)
 // -------------------------------------------------------------
 bot.on('photo', async (msg) => {
-  const chatId = msg.chat.id;
-  const userId = msg.from.id;
-  const user = msg.from;
-
-  // Ignore photos sent in groups
   if (msg.chat.type !== 'private') return;
-
-  const photo = msg.photo[msg.photo.length - 1]; // Highest resolution
-  const fileUniqueId = photo.file_unique_id;
-
-  // 1. Anti-Fraud: Check if this exact slip image was already submitted/used before!
-  if (db.isSlipUsed(fileUniqueId)) {
-    console.log(`[FRAUD PREVENTED] Duplicate slip rejected for user ${userId} (${user.first_name})`);
-    const duplicateOpts = { parse_mode: 'HTML' };
-    const contactKb = buildContactAdminKeyboard(UI_CONFIG);
-    if (contactKb) duplicateOpts.reply_markup = contactKb;
-    return bot.sendMessage(
-      chatId,
-      `⚠️ <b>វិក្កយបត្រនេះធ្លាប់ត្រូវបានប្រើប្រាស់រួចហើយ!</b>\n\n` +
-      `ប្រព័ន្ធបានរកឃើញថារូបភាពវិក្កយបត្រនេះ ធ្លាប់បានប្រើប្រាស់រួចមកហើយ។ សូមកុំផ្ញើវិក្កយបត្រចាស់ ឬដដែល។\n\n` +
-      `ប្រសិនបើមានបញ្ហា ឬការយល់ច្រឡំ សូមទាក់ទងមក Admin ដោយផ្ទាល់!`,
-      duplicateOpts
-    );
-  }
-
-  // 2. Prevent spamming: Check if user already has a pending payment waiting for approval
-  if (db.hasPendingPayment(userId)) {
-    const pendingOpts = { parse_mode: 'HTML' };
-    const contactKb = buildContactAdminKeyboard(UI_CONFIG);
-    if (contactKb) pendingOpts.reply_markup = contactKb;
-    return bot.sendMessage(
-      chatId,
-      `⏳ <b>អ្នកមានសំណើមួយកំពុងស្ថិតក្នុងការត្រួតពិនិត្យរួចហើយ!</b>\n\n` +
-      `សូមមេត្តារង់ចាំ Admin ពិនិត្យ (១–៥ នាទី) ប្រព័ន្ធនឹងផ្ញើ Link ជូនភ្លាមៗនៅពេលបាន Approve។ មិនចាំបាច់ផ្ញើរូបភាពដដែលៗច្រើនដងទេ។`,
-      pendingOpts
-    );
-  }
-
-  const paymentId = `pay_${Date.now()}`;
-  const selectedPlan = resolvePlan(db.getSelectedPlan(userId), UI_CONFIG);
-
-  // Notify User
-  const receivedView = buildPaymentReceivedView(UI_CONFIG, { planId: selectedPlan.id });
-  await bot.sendMessage(chatId, receivedView.text, {
-    parse_mode: 'HTML',
-    reply_markup: receivedView.reply_markup
+  const photo = msg.photo[msg.photo.length - 1];
+  await handlePaymentReceiptSubmission({
+    msg,
+    fileId: photo.file_id,
+    fileUniqueId: photo.file_unique_id,
+    mimeType: 'image/jpeg'
   });
+});
 
-  // If Admin is configured, forward slip for 1-Click Approval
-  if (ADMIN_CHAT_ID) {
-    const adminCaption = `📩 <b>សំណើសុំចូល VIP ថ្មី!</b>\n\n` +
-      `👤 ឈ្មោះ: <b>${escapeHTML(user.first_name || '')} ${escapeHTML(user.last_name || '')}</b>\n` +
-      `🔗 Username: @${escapeHTML(user.username || 'គ្មាន')}\n` +
-      `🆔 User ID: <code>${userId}</code>\n` +
-      `💰 កញ្ចប់ជ្រើសរើស: <b>${escapeHTML(selectedPlan.title)} ($${escapeHTML(selectedPlan.priceUsd)} / ${selectedPlan.days} ថ្ងៃ)</b>\n` +
-      `📅 ម៉ោង: <b>${formatDate(new Date())}</b>`;
-
-    const inlineKeyboard = buildAdminApprovalKeyboard({
-      userId,
-      paymentId,
-      selectedPlanId: selectedPlan.id,
-      config: UI_CONFIG
-    });
-
-    try {
-      const sentMsg = await bot.sendPhoto(ADMIN_CHAT_ID, photo.file_id, {
-        caption: adminCaption,
-        parse_mode: 'HTML',
-        reply_markup: inlineKeyboard
-      });
-
-      db.savePendingPayment({
-        id: paymentId,
-        userId: userId,
-        name: `${user.first_name || ''} ${user.last_name || ''}`.trim(),
-        username: user.username || null,
-        planId: selectedPlan.id,
-        planTitle: selectedPlan.title,
-        planDays: selectedPlan.days,
-        planPriceUsd: selectedPlan.priceUsd,
-        photoFileId: photo.file_id,
-        fileUniqueId: fileUniqueId,
-        adminMessageId: sentMsg.message_id
-      });
-    } catch (err) {
-      console.error('Error sending slip to admin:', err.message);
-    }
-  } else {
-    console.warn('⚠️ Warning: ADMIN_CHAT_ID is not configured in .env! Cannot forward slip to Admin.');
-  }
+bot.on('document', async (msg) => {
+  if (msg.chat.type !== 'private') return;
+  const doc = msg.document;
+  if (!doc || !String(doc.mime_type || '').startsWith('image/')) return;
+  await handlePaymentReceiptSubmission({
+    msg,
+    fileId: doc.file_id,
+    fileUniqueId: doc.file_unique_id,
+    mimeType: doc.mime_type || 'image/jpeg'
+  });
 });
 
 // -------------------------------------------------------------
 // 5. Handle Inline Button Callbacks (User Actions + Admin Approve/Reject)
 // -------------------------------------------------------------
 bot.on('callback_query', async (query) => {
-  const actorId = String(query.from.id);
   const parsed = classifyCallbackAction(query.data);
 
   // User-facing callbacks (scoped strictly to the clicking user)
@@ -394,12 +753,17 @@ bot.on('callback_query', async (query) => {
     try {
       if (parsed.action === 'select_plan') {
         await switchPaymentCardPlan(query, parsed.planId);
+      } else if (parsed.action === 'verify_bakong') {
+        await handleBakongVerifyClick(query, parsed.planId);
       } else if (parsed.action === 'check_vip_status') {
         await bot.answerCallbackQuery(query.id);
         await sendVipStatus(chatId, query.from.id, query.from.first_name || '');
-      } else if (parsed.action === 'resend_qr') {
+      } else if (parsed.action === 'resend_qr' || parsed.action === 'renew_vip') {
         const selectedPlanId = db.getSelectedPlan(query.from.id) || DEFAULT_PLAN_ID;
-        await bot.answerCallbackQuery(query.id, { text: '🔄 កំពុងផ្ញើ KHQR ម្តងទៀត...' });
+        const ackText = parsed.action === 'renew_vip'
+          ? '💎 សូមជ្រើសកញ្ចប់ VIP ដើម្បីបន្ត!'
+          : '🔄 កំពុងផ្ញើ KHQR ម្តងទៀត...';
+        await bot.answerCallbackQuery(query.id, { text: ackText });
         await sendPaymentCard(chatId, selectedPlanId);
       }
     } catch (err) {
@@ -414,7 +778,7 @@ bot.on('callback_query', async (query) => {
   }
 
   // Security check: Only Admin can click Approve / Reject
-  if (ADMIN_CHAT_ID && actorId !== ADMIN_CHAT_ID) {
+  if (!isAdminActor(query.from)) {
     return bot.answerCallbackQuery(query.id, { text: '⛔ អ្នកគ្មានសិទ្ធិអនុម័តទេ!', show_alert: true });
   }
 
@@ -426,85 +790,21 @@ bot.on('callback_query', async (query) => {
     }
 
     try {
-      // 0. Ensure user is unbanned if they were previously removed or expired
-      try {
-        await bot.unbanChatMember(VIP_CHANNEL_ID, targetUserId, { only_if_banned: true });
-      } catch (e) {
-        // Ignore if user was not banned
-      }
-
-      // 1. Create a SINGLE-USE invite link (member_limit: 1, expire in 48h if unused)
-      const expireUnix = Math.floor(Date.now() / 1000) + (48 * 3600);
-      let inviteLinkObj;
-      try {
-        inviteLinkObj = await bot.createChatInviteLink(VIP_CHANNEL_ID, {
-          member_limit: 1,
-          expire_date: expireUnix,
-          name: `VIP-${targetUserId}`
-        });
-      } catch (err) {
-        if (err.response?.body?.parameters?.migrate_to_chat_id) {
-          VIP_CHANNEL_ID = String(err.response.body.parameters.migrate_to_chat_id);
-          console.log(`[AUTO-MIGRATE] Upgraded to Supergroup ID: ${VIP_CHANNEL_ID}`);
-          inviteLinkObj = await bot.createChatInviteLink(VIP_CHANNEL_ID, {
-            member_limit: 1,
-            expire_date: expireUnix,
-            name: `VIP-${targetUserId}`
-          });
-        } else {
-          throw err;
-        }
-      }
-
-      // 2. Calculate Expiry Date based on approved plan (30 / 90 / 180 days)
       const paymentInfo = db.getPayment(paymentId);
       const approvedPlan = resolvePlan(requestedPlanId || paymentInfo?.planId || DEFAULT_PLAN_ID, UI_CONFIG);
-      const expiryDate = new Date(Date.now() + approvedPlan.days * 24 * 60 * 60 * 1000);
-
-      // 3. Save to Database
-      db.saveUser({
-        userId: targetUserId,
-        name: paymentInfo?.name || undefined,
-        planId: approvedPlan.id,
-        planName: approvedPlan.title,
-        durationDays: approvedPlan.days,
-        joinedAt: new Date().toISOString(),
-        expiryDate: expiryDate.toISOString(),
-        status: 'active',
-        inviteLink: inviteLinkObj.invite_link,
-        reminderSent: false
+      const activation = await activateVipSubscription({
+        targetUserId,
+        plan: approvedPlan,
+        paymentId,
+        memberName: paymentInfo?.name || null,
+        transactionId: paymentInfo?.transactionId || null,
+        imageHash: paymentInfo?.imageHash || null,
+        fileUniqueId: paymentInfo?.fileUniqueId || null,
+        provider: 'manual'
       });
 
-      db.updatePayment(paymentId, {
-        status: 'approved',
-        approvedPlanId: approvedPlan.id,
-        approvedDays: approvedPlan.days
-      });
-
-      // 4. Send the exclusive single-use link to user
-      const congratText = `🎉 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(approvedPlan.title)}!</b>\n\n` +
-        `🌟 <b>សូមអរគុណសម្រាប់ការជាវសមាជិក VIP របស់យើងខ្ញុំ</b>\n` +
-        `⌛ <b>សុពលភាព: ${escapeHTML(approvedPlan.label)} (${approvedPlan.days} ថ្ងៃ)</b> (ផុតកំណត់: ${formatDate(expiryDate)})\n` +
-        `🔗 <b>Link ចូលក្រុម:</b>\n` +
-        `${inviteLinkObj.invite_link}\n\n` +
-        `⚠️ <b>ចំណាំ: Link នេះសម្រាប់ប្រើតែ 1 នាក់ប៉ុណ្ណោះ</b>\n` +
-        `<b>ហើយនឹងផុតសុពលភាពភ្លាមៗពេលចុចចូលរួច!</b>`;
-
-      await bot.sendMessage(targetUserId, congratText, { parse_mode: 'HTML' });
-
-      // 5. Post Announcement in # General Topic
-      const memberName = paymentInfo?.name || 'សមាជិកថ្មី';
-      const generalText = `🎉 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(approvedPlan.title)}!</b>\n\n` +
-        `👤 <b>សមាជិក:</b> ${escapeHTML(memberName)}\n` +
-        `⌛ <b>រយៈពេលសមាជិក:</b> ${escapeHTML(approvedPlan.label)}\n` +
-        `📅 <b>ផុតកំណត់នៅ:</b> ${formatDate(expiryDate)}\n\n` +
-        `✨ <b>សូមរីករាយជាមួយការចែករំលែក និងអត្ថប្រយោជន៍ VIP!</b> ✨`;
-
-      await postToGeneralTopic(VIP_CHANNEL_ID, generalText);
-
-      // 6. Update Admin message
       await bot.editMessageCaption(
-        `${query.message.caption}\n\n✅ <b>APPROVED (${escapeHTML(approvedPlan.label)} • ${approvedPlan.days} ថ្ងៃ)</b>\n🔗 Link: ${inviteLinkObj.invite_link}\n📅 ផុតកំណត់: ${formatDate(expiryDate)}`,
+        `${query.message.caption}\n\n✅ <b>APPROVED (${escapeHTML(approvedPlan.label)} • ${approvedPlan.days} ថ្ងៃ)</b>\n🔗 Link: ${activation.inviteLink}\n📅 ផុតកំណត់: ${formatDate(activation.expiresAt)}`,
         {
           chat_id: query.message.chat.id,
           message_id: query.message.message_id,
@@ -520,7 +820,6 @@ bot.on('callback_query', async (query) => {
   } else if (action === 'reject') {
     db.updatePayment(paymentId, { status: 'rejected' });
 
-    // Inform user
     const rejectOpts = { parse_mode: 'HTML' };
     const contactKb = buildContactAdminKeyboard(UI_CONFIG);
     if (contactKb) rejectOpts.reply_markup = contactKb;
@@ -528,9 +827,8 @@ bot.on('callback_query', async (query) => {
       targetUserId,
       `⚠️ <b>ការជូនដំណឹង៖</b>\n\nវិក្កយបត្ររបស់អ្នកមិនត្រូវបានអនុម័តទេ (អាចមកពីផ្ទេរមិនគ្រប់ ឬមិនឃើញទឹកប្រាក់ចូល)។\nសូមពិនិត្យឡើងវិញ ឬទាក់ទងមក Admin ដោយផ្ទាល់!`,
       rejectOpts
-    );
+    ).catch(() => {});
 
-    // Update Admin message
     bot.editMessageCaption(
       `${query.message.caption}\n\n❌ <b>REJECTED ដោយ Admin</b>`,
       {
@@ -538,89 +836,34 @@ bot.on('callback_query', async (query) => {
         message_id: query.message.message_id,
         parse_mode: 'HTML'
       }
-    );
+    ).catch(() => {});
 
     bot.answerCallbackQuery(query.id, { text: '❌ បាន Reject សំណើនេះ' });
   }
 });
 
 // -------------------------------------------------------------
-// 6. Scheduled Cron Job (Runs every hour to check expiry & auto-kick)
+// 6. Automated Expiry Cron Job (Every 10 minutes + once on startup)
 // -------------------------------------------------------------
-cron.schedule('0 * * * *', async () => {
-  console.log('⏰ Running VIP membership expiry check...');
-  if (!VIP_CHANNEL_ID) return;
+cron.schedule('*/10 * * * *', () => {
+  executeExpirySweep('cron-10m');
+});
+
+const startupSweepTimer = setTimeout(() => {
+  executeExpirySweep('startup');
+}, 1500);
+if (typeof startupSweepTimer.unref === 'function') startupSweepTimer.unref();
+
+// -------------------------------------------------------------
+// 7. Admin Commands (/stats, /db_stats, /invite, /check_permissions, /test_expire)
+// -------------------------------------------------------------
+bot.onText(/\/stats/, (msg) => {
+  if (!isAdminActor(msg.from)) return;
 
   const users = db.getAllUsers();
   const now = new Date();
-
-  for (const user of users) {
-    if (user.status !== 'active') continue;
-
-    const expiry = new Date(user.expiryDate);
-
-    // Case A: Expired -> AUTO KICK!
-    if (now >= expiry) {
-      console.log(`🚫 User ${user.userId} has expired. Kicking from VIP...`);
-      try {
-        await bot.banChatMember(VIP_CHANNEL_ID, user.userId);
-        await bot.unbanChatMember(VIP_CHANNEL_ID, user.userId);
-
-        db.saveUser({ userId: user.userId, status: 'expired' });
-
-        const expiredDays = user.durationDays || DURATION_DAYS;
-        // Inform User
-        bot.sendMessage(
-          user.userId,
-          `⚠️ <b>VIP Membership របស់អ្នកបានផុតកំណត់ ${expiredDays} ថ្ងៃហើយ!</b>\n\n` +
-          `ដើម្បីបន្តទស្សនារឿងភាគថ្មីៗ សូមចុច /start ដើម្បីបង់ប្រាក់បន្តកញ្ចប់ VIP ថ្មី។ សូមអរគុណ!`,
-          { parse_mode: 'HTML' }
-        );
-
-        // Notify Admin
-        if (ADMIN_CHAT_ID) {
-          bot.sendMessage(
-            ADMIN_CHAT_ID,
-            `ℹ️ <b>Auto-Kick:</b> User ID <code>${user.userId}</code> (${escapeHTML(user.name || '')}) បានផុតកំណត់ ${expiredDays} ថ្ងៃ ហើយ Bot បាន kick ចេញពី VIP Group រួចរាល់។`,
-            { parse_mode: 'HTML' }
-          );
-        }
-      } catch (err) {
-        console.error(`Failed to kick user ${user.userId}:`, err.message);
-      }
-    }
-    // Case B: Reminder (Within 2 days of expiry)
-    else {
-      const hoursLeft = (expiry - now) / (1000 * 60 * 60);
-      if (hoursLeft <= 48 && !user.reminderSent) {
-        console.log(`📩 Sending 48h reminder to User ${user.userId}...`);
-        try {
-          await bot.sendMessage(
-            user.userId,
-            `⏰ <b>ជម្រាបសួរ ${escapeHTML(user.name || '')}!</b>\n\n` +
-            `កញ្ចប់ VIP របស់អ្នកនឹងផុតកំណត់នៅថ្ងៃ <b>${formatDate(expiry)}</b> (សល់ ២ ថ្ងៃទៀត)។\n\n` +
-            `ដើម្បីកុំឱ្យដាច់ការទស្សនា សូមចុច /start ដើម្បីបង់ប្រាក់បន្តកញ្ចប់ជាមុន!`,
-            { parse_mode: 'HTML' }
-          );
-          db.saveUser({ userId: user.userId, reminderSent: true });
-        } catch (err) {
-          console.error(`Failed to send reminder to user ${user.userId}:`, err.message);
-        }
-      }
-    }
-  }
-});
-
-// -------------------------------------------------------------
-// 7. /stats command (Admin Only)
-// -------------------------------------------------------------
-bot.onText(/\/stats/, (msg) => {
-  const userId = String(msg.from.id);
-  if (ADMIN_CHAT_ID && userId !== ADMIN_CHAT_ID) return;
-
-  const users = db.getAllUsers();
-  const active = users.filter(u => u.status === 'active' && new Date(u.expiryDate) > new Date()).length;
-  const expired = users.filter(u => u.status === 'expired' || new Date(u.expiryDate) <= new Date()).length;
+  const active = users.filter(u => u.status === 'active' && new Date(u.expiresAt || u.expiryDate || 0) > now).length;
+  const expired = users.filter(u => u.status === 'expired' || new Date(u.expiresAt || u.expiryDate || 0) <= now).length;
 
   bot.sendMessage(
     msg.chat.id,
@@ -632,33 +875,127 @@ bot.onText(/\/stats/, (msg) => {
   );
 });
 
-// -------------------------------------------------------------
-// 8. /invite or /link command (Admin Only - Manual Invite Link Generator)
-// -------------------------------------------------------------
 bot.onText(/\/(invite|link)/i, async (msg) => {
-  const userId = String(msg.from.id);
-  if (ADMIN_CHAT_ID && userId !== ADMIN_CHAT_ID) return;
+  if (!isAdminActor(msg.from)) return;
 
   try {
-    const expireUnix = Math.floor(Date.now() / 1000) + 86400 * 7; // 7 days
-    const linkObj = await bot.createChatInviteLink(VIP_CHANNEL_ID, {
-      member_limit: 1,
-      expire_date: expireUnix,
-      name: `Admin-Gen-${Date.now()}`
-    });
-
+    const linkObj = await createOneTimeInviteLink(`admin-${Date.now()}`);
     await bot.sendMessage(
       msg.chat.id,
       `🔗 <b>Link ចូលក្រុម VIP (បង្កើតដោយ Dragon Town VIP Access):</b>\n\n` +
       `${linkObj.invite_link}\n\n` +
-      `⚠️ <b>ចំណាំ:</b> Link នេះប្រើបានតែ 1 នាក់ប៉ុណ្ណោះ និងមានសុពលភាព 7 ថ្ងៃ។ ពេលផ្ញើទៅនរណាម្នាក់ Telegram នឹងបង្ហាញថា:\n` +
-      `<i>«Dragon Town VIP Access invites you to join this group on Telegram.»</i>`,
+      `⚠️ <b>ចំណាំ:</b> Link នេះប្រើបានតែ <b>1 នាក់ប៉ុណ្ណោះ</b> និងមានសុពលភាព <b>24 ម៉ោង</b>។`,
       { parse_mode: 'HTML' }
     );
   } catch (err) {
     console.error('Error generating invite link:', err.message);
     bot.sendMessage(msg.chat.id, `❌ បរាជ័យក្នុងការបង្កើត Link: ${err.message}`);
   }
+});
+
+bot.onText(/\/check_permissions/, async (msg) => {
+  if (!isAdminActor(msg.from)) return;
+
+  try {
+    const perm = await checkBotGroupPermissions({ bot, vipChannelId: VIP_CHANNEL_ID });
+    if (perm.error) {
+      return bot.sendMessage(msg.chat.id, `❌ <b>${escapeHTML(perm.error)}</b>`, { parse_mode: 'HTML' });
+    }
+
+    const report =
+      `🛡️ <b>Bot Group Permissions Check</b>\n\n` +
+      `<blockquote>📌 Group: <b>${escapeHTML(perm.chatTitle)}</b> (<code>${escapeHTML(perm.chatId)}</code>)\n` +
+      `🤖 Bot: @${escapeHTML(perm.botUsername || 'bot')} (<code>${escapeHTML(perm.status)}</code>)\n` +
+      `${perm.canInviteUsers ? '✅' : '❌'} <b>can_invite_users</b> (បង្កើត Link 1-Time)\n` +
+      `${perm.canRestrictMembers ? '✅' : '❌'} <b>can_restrict_members</b> (Auto-Kick &amp; Unban)</blockquote>\n\n` +
+      (perm.ok
+        ? '✅ <b>សិទ្ធិគ្រប់គ្រាន់ 100% សម្រាប់ដំណើរការ Auto-Invite &amp; Auto-Expiry!</b>'
+        : '⚠️ <b>សូមបើកសិទ្ធិ Admin ទាំង ២ ខាងលើឱ្យ Bot ក្នុង VIP Group!</b>');
+
+    await bot.sendMessage(msg.chat.id, report, { parse_mode: 'HTML' });
+  } catch (err) {
+    console.error('Error in /check_permissions:', err.message);
+    await bot.sendMessage(msg.chat.id, `❌ បរាជ័យក្នុងការពិនិត្យសិទ្ធិ: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
+  }
+});
+
+bot.onText(/\/test_expire(?:\s+(\S+))?(?:\s+(\d+))?/i, async (msg, match) => {
+  if (!isAdminActor(msg.from)) return;
+
+  const targetUserId = match?.[1] ? String(match[1]).trim() : '';
+  const seconds = match?.[2] ? Number.parseInt(match[2], 10) : 60;
+
+  if (!/^\d+$/.test(targetUserId) || !Number.isFinite(seconds) || seconds < 1 || seconds > 86400) {
+    return bot.sendMessage(
+      msg.chat.id,
+      `ℹ️ <b>របៀបប្រើ៖</b> <code>/test_expire &lt;userId&gt; &lt;seconds&gt;</code>\nឧទាហរណ៍៖ <code>/test_expire 123456789 60</code>`,
+      { parse_mode: 'HTML' }
+    );
+  }
+
+  if (ADMIN_CHAT_ID && targetUserId === ADMIN_CHAT_ID) {
+    return bot.sendMessage(
+      msg.chat.id,
+      `⚠️ មិនអាចដាក់ <code>/test_expire</code> លើគណនី Admin ផ្ទាល់បានទេ សូមប្រើគណនី test ទី ២!`,
+      { parse_mode: 'HTML' }
+    );
+  }
+
+  const existing = db.getUser(targetUserId);
+  const testExpiresAt = new Date(Date.now() + seconds * 1000);
+  db.saveUser({
+    userId: targetUserId,
+    name: existing?.name || `TestUser-${targetUserId}`,
+    planId: existing?.planId || '1m',
+    planName: existing?.planName || `${BRAND_NAME} — Test`,
+    planDays: existing?.planDays || 30,
+    durationDays: existing?.durationDays || 30,
+    joinedAt: existing?.joinedAt || new Date().toISOString(),
+    expiresAt: testExpiresAt.toISOString(),
+    expiryDate: testExpiresAt.toISOString(),
+    status: 'active',
+    warned3d: true,
+    reminderSent: true
+  });
+
+  await bot.sendMessage(
+    msg.chat.id,
+    `🧪 <b>Test Expiry Scheduled!</b>\n\n` +
+    `<blockquote>👤 User ID: <code>${escapeHTML(targetUserId)}</code>\n` +
+    `⏱ នឹងផុតកំណត់ក្នុង៖ <b>${seconds} វិនាទី</b> (${formatDate(testExpiresAt)})</blockquote>\n\n` +
+    `Bot នឹងធ្វើ <b>banChatMember → 1500ms → unbanChatMember</b> ដោយស្វ័យប្រវត្តិពេលដល់ម៉ោង!`,
+    { parse_mode: 'HTML' }
+  );
+
+  const timer = setTimeout(() => {
+    executeExpirySweep(`test_expire:${targetUserId}`);
+  }, seconds * 1000 + 250);
+  if (typeof timer.unref === 'function') timer.unref();
+});
+
+bot.onText(/\/db_stats/, (msg) => {
+  if (!isAdminActor(msg.from)) return;
+
+  const s = db.getDbStats();
+  const sizeKb = (s.fileSizeBytes / 1024).toFixed(2);
+  const storageLabel = s.isPersistentDisk
+    ? '✅ Persistent Disk (/var/data)'
+    : s.usingCustomDbPath
+      ? '✅ Custom DB_PATH'
+      : '⚠️ Local Container Storage (Ephemeral)';
+
+  bot.sendMessage(
+    msg.chat.id,
+    `🗄️ <b>Database Storage &amp; Stats</b>\n\n` +
+    `<blockquote>📂 Path: <code>${escapeHTML(s.dbPath)}</code>\n` +
+    `💾 Storage: <b>${storageLabel}</b>\n` +
+    `📦 Size: <b>${sizeKb} KB</b> (${s.fileSizeBytes} bytes)\n\n` +
+    `👥 Users: <b>${s.usersTotal}</b> (Active: <b>${s.activeUsers}</b> • Expired: <b>${s.expiredUsers}</b>)\n` +
+    `🧾 Payments: <b>${s.paymentsTotal}</b> (Pending: <b>${s.pendingPayments}</b> • Approved: <b>${s.approvedPayments}</b> • Rejected: <b>${s.rejectedPayments}</b>)\n` +
+    `🛡️ Fraud Locks: <b>${s.usedTransactionIds}</b> Trx IDs • <b>${s.usedImageHashes}</b> Hashes • <b>${s.usedSlips}</b> File IDs\n` +
+    `📌 Selected Plans: <b>${s.selectedPlans}</b> • Bakong Sessions: <b>${s.bakongSessions}</b></blockquote>`,
+    { parse_mode: 'HTML' }
+  );
 });
 
 console.log('✅ Bot is initialized and listening for messages!');
