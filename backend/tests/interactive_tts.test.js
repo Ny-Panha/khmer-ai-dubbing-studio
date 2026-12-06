@@ -142,7 +142,7 @@ test('provider timeout closes stream and never publishes a late clip', async () 
   assert.equal(published,0);
 });
 test('single clip regeneration uses verified cache, preserves trim and avoids eager episode mix', () => {
-  const source=extract(read('frontend/src/hooks/useAudioDubbing.js'), 'const handleRegenerateSingleSegment', '// Update Voice Settings');
+  const source=extract(read('frontend/src/hooks/audio-dubbing/useSingleSegmentRegen.js'), 'const handleRegenerateSingleSegment', '// Update Voice Settings');
   assert.match(source,/forceRegen: false/);
   assert.match(source,/preserveTrim: true/);
   assert.match(source,/interactive: true/);
@@ -216,7 +216,7 @@ test('preferred provider uses fast Node WebSocket primary (5s), falls back to Py
 
 
 test('edited clip retries confirmed 429 once and succeeds without a second click', async () => {
-  const src=read('frontend/src/hooks/useAudioDubbing.js');
+  const src=read('frontend/src/hooks/audio-dubbing/audioDubbingHelpers.js');
   const retry=vm.runInNewContext(extract(src,'export async function retryEditedClipTts(', 'const isCustomClipSpeed').replace('export async function','async function')+'\nretryEditedClipTts;');
   let now=0, calls=0, deadlines=[];
   const result=await retry(async()=>{
@@ -231,7 +231,7 @@ test('edited clip retries confirmed 429 once and succeeds without a second click
   assert.equal(deadlines.at(-1),null);
 });
 test('edited clip cancels stale queued work and never retries ambiguous timeout', async () => {
-  const retry=vm.runInNewContext(extract(read('frontend/src/hooks/useAudioDubbing.js'),'export async function retryEditedClipTts(', 'const isCustomClipSpeed').replace('export async function','async function')+'\nretryEditedClipTts;');
+  const retry=vm.runInNewContext(extract(read('frontend/src/hooks/audio-dubbing/audioDubbingHelpers.js'),'export async function retryEditedClipTts(', 'const isCustomClipSpeed').replace('export async function','async function')+'\nretryEditedClipTts;');
   let now=0,calls=0,current=true;
   const rate=()=>{calls++;throw Object.assign(Error('rate limit'),{code:'TTS_RATE_LIMIT',retryAfterSec:60});};
   const result=await retry(rate,{isCurrent:()=>current,now:()=>now,sleep:async ms=>{now+=ms;current=false;}});
@@ -242,7 +242,7 @@ test('edited clip cancels stale queued work and never retries ambiguous timeout'
   assert.equal(calls,1);
 });
 test('edited clip stops after the second confirmed rejection or long cooldown', async () => {
-  const retry=vm.runInNewContext(extract(read('frontend/src/hooks/useAudioDubbing.js'),'export async function retryEditedClipTts(', 'const isCustomClipSpeed').replace('export async function','async function')+'\nretryEditedClipTts;');
+  const retry=vm.runInNewContext(extract(read('frontend/src/hooks/audio-dubbing/audioDubbingHelpers.js'),'export async function retryEditedClipTts(', 'const isCustomClipSpeed').replace('export async function','async function')+'\nretryEditedClipTts;');
   let now=0,calls=0;
   const rate=seconds=>()=>{calls++;throw Object.assign(Error('rate limit'),{code:'TTS_RATE_LIMIT',retryAfterSec:seconds});};
   const options={isCurrent:()=>true,now:()=>now,sleep:async ms=>{now+=ms;}};
@@ -253,7 +253,7 @@ test('edited clip stops after the second confirmed rejection or long cooldown', 
   assert.equal(calls,1);
 });
 test('edited clip retries confirmed 1006 empty-stream 503 once and succeeds', async () => {
-  const retry=vm.runInNewContext(extract(read('frontend/src/hooks/useAudioDubbing.js'),'export async function retryEditedClipTts(', 'const isCustomClipSpeed').replace('export async function','async function')+'\nretryEditedClipTts;');
+  const retry=vm.runInNewContext(extract(read('frontend/src/hooks/audio-dubbing/audioDubbingHelpers.js'),'export async function retryEditedClipTts(', 'const isCustomClipSpeed').replace('export async function','async function')+'\nretryEditedClipTts;');
   let now=0,calls=0;
   const res=await retry(async()=>{
     calls++;

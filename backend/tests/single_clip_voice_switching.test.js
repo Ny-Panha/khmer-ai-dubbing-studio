@@ -27,7 +27,10 @@ function createAudioTestServer() {
 
 describe('Single Clip Voice Switching: Reliability, Instant Cache Reuse & Waveform Safety', () => {
   it('1. Source Code Verification: Waveform safety, forceRegen=false, prevSpeakerEntry declaration, and fast return', () => {
-    const hookSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8');
+    const hookSrc =
+      fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js'), 'utf8') +
+      '\n' +
+      fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/singleClipVoiceHelpers.js'), 'utf8');
     const ttsSrc = fs.readFileSync(path.join(rootDir, 'backend/services/ttsService.js'), 'utf8');
     const apiSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/services/api/audioApi.js'), 'utf8');
 

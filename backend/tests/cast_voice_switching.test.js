@@ -33,7 +33,10 @@ describe('Cast Voice Switching: Male ↔ Female Toggle, Auto-Regen & Honest Stat
   });
 
   it('2. useAudioDubbing.js: handleUpdateSpeakerVoice auto-regenerates TTS with synchronous plan, waveform protection and concurrency control', () => {
-    const src = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8');
+    const src =
+      fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useSpeakerVoiceActions.js'), 'utf8') +
+      '\n' +
+      fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/voiceSwitchHelpers.js'), 'utf8');
 
     // Verify handleUpdateSpeakerVoice is async and auto-regenerates
     assert.ok(

@@ -210,7 +210,7 @@ test('Prior episode MP3 cleanup removes superseded same-segment hash while prese
 });
 
 test('Frontend guards: useAudioDubbing never defaults forceRegen=true & DubbingModeTab gates Re-TTS behind confirmation', () => {
-  const hookCode = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/useAudioDubbing.js'), 'utf8');
+  const hookCode = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/audio-dubbing/useBatchTtsGeneration.js'), 'utf8');
   const tabCode = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/media/DubbingModeTab.jsx'), 'utf8');
   const apiCode = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/services/api.js'), 'utf8');
 

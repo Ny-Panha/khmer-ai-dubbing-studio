@@ -169,7 +169,10 @@ test('generateBatchSegmentsAudio applies userCustomSpeed/rate per segment and pr
 });
 
 test('Frontend speed fields reset userCustomSpeed on 1.0x and do not clobber 0/segment speed in api.js', () => {
-  const hookCode = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/useAudioDubbing.js'), 'utf8');
+  const hookCode =
+    fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/audio-dubbing/audioDubbingHelpers.js'), 'utf8') +
+    '\n' +
+    fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/audio-dubbing/useClipSpeedAndAutoFit.js'), 'utf8');
   const apiCode = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/services/api.js'), 'utf8');
 
   assert.ok(hookCode.includes('isCustomClipSpeed'), 'useAudioDubbing must define isCustomClipSpeed');

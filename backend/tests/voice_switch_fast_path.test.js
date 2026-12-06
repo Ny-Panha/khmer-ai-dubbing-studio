@@ -7,7 +7,11 @@ const rootDir = path.resolve(__dirname, '../..');
 
 describe('Single-Segment Voice Switch Fast Path & Honest Generating Status', () => {
   it('1. useAudioDubbing.handleUpdateSegmentVoice avoids full-episode sync-audio and full-series /sync contention while showing honest generating status', () => {
-    const hookSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8').replace(/\r\n/g, '\n');
+    const hookSrc = (
+      fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js'), 'utf8') +
+      '\n' +
+      fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useDeliveryToggle.js'), 'utf8')
+    ).replace(/\r\n/g, '\n');
     const fnStart = hookSrc.indexOf('const handleUpdateSegmentVoice = async');
     assert.ok(fnStart > 0, 'handleUpdateSegmentVoice must exist');
     const fnEnd = hookSrc.indexOf('// 1-Click', fnStart);
@@ -67,7 +71,11 @@ describe('Single-Segment Voice Switch Fast Path & Honest Generating Status', () 
 
   it('5. Exact verified voice variants bypass synthesis and return before the backend call', async () => {
     const { isVerifiedVoiceVariantHit } = await import('../../frontend/src/utils/voiceCacheUtils.js');
-    const hookSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8').replace(/\r\n/g, '\n');
+    const hookSrc = (
+      fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js'), 'utf8') +
+      '\n' +
+      fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useDeliveryToggle.js'), 'utf8')
+    ).replace(/\r\n/g, '\n');
     const fnStart = hookSrc.indexOf('const handleUpdateSegmentVoice = async');
     const cacheStart = hookSrc.indexOf('const cachedVariant = existingVariants[newVoiceId]', fnStart);
     const cacheReturn = hookSrc.indexOf('return instantSeg;', cacheStart);
@@ -101,7 +109,11 @@ describe('Single-Segment Voice Switch Fast Path & Honest Generating Status', () 
   });
 
   it('6. Stale same-segment voice requests are aborted while the prior audio remains schedulable', () => {
-    const hookSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8').replace(/\r\n/g, '\n');
+    const hookSrc = (
+      fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js'), 'utf8') +
+      '\n' +
+      fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useDeliveryToggle.js'), 'utf8')
+    ).replace(/\r\n/g, '\n');
     const voiceStart = hookSrc.indexOf('const handleUpdateSegmentVoice = async');
     const voiceEnd = hookSrc.indexOf('// 1-Click', voiceStart);
     const voiceBody = hookSrc.slice(voiceStart, voiceEnd);

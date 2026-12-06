@@ -265,7 +265,7 @@ test('HTML-audio preview maps target speed to source offset and effective clip d
 
 test('existing-audio speed edits update local state before the TTS regeneration path', () => {
   const hookCode = fs.readFileSync(
-    path.join(__dirname, '../../frontend/src/hooks/useAudioDubbing.js'),
+    path.join(__dirname, '../../frontend/src/hooks/audio-dubbing/useClipSpeedAndAutoFit.js'),
     'utf8'
   );
   const handlerStart = hookCode.indexOf('const handleUpdateSegmentSpeed = async');
@@ -283,7 +283,7 @@ test('existing-audio speed edits update local state before the TTS regeneration 
 
 test('clip speed control persists metadata without entering a TTS regeneration path', () => {
   const hookCode = fs.readFileSync(
-    path.join(__dirname, '../../frontend/src/hooks/useAudioDubbing.js'),
+    path.join(__dirname, '../../frontend/src/hooks/audio-dubbing/useClipSpeedAndAutoFit.js'),
     'utf8'
   );
   const voiceSettingsCode = fs.readFileSync(

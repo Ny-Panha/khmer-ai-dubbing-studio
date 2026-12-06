@@ -234,7 +234,7 @@ test('Voice gender switch (handleClipVoiceChange) does not auto-play segment aud
 
 test('useAudioDubbing handleTranslateSingleSegment uses setScriptData/setAudioOutdated without undefined callbacks', () => {
   const audioDubbingCode = fs.readFileSync(
-    path.resolve(__dirname, '../../frontend/src/hooks/useAudioDubbing.js'),
+    path.resolve(__dirname, '../../frontend/src/hooks/audio-dubbing/useSegmentTextAndSplit.js'),
     'utf8'
   );
   const translateBlockMatch = audioDubbingCode.match(

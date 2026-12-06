@@ -77,7 +77,7 @@ test('1. Exact Clip Speed accuracy (<1% error): 1.05x, 1.50x, 0.75x, and explici
 });
 
 test('2. Static audit: UI reflects Auto-Fit appliedSpeed honestly, manual Clip Speed sets userCustomSpeed=true & persists immediately', () => {
-  const dubbingSrc = fs.readFileSync(path.join(REPO_ROOT, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8');
+  const dubbingSrc = fs.readFileSync(path.join(REPO_ROOT, 'frontend/src/hooks/audio-dubbing/useClipSpeedAndAutoFit.js'), 'utf8');
   const inspectorSrc = fs.readFileSync(path.join(REPO_ROOT, 'frontend/src/components/voice/ClipInspectorPanel.jsx'), 'utf8');
 
   assert.match(dubbingSrc, /const customFlag = true;/, 'Manual Clip Speed in useAudioDubbing must set userCustomSpeed=true even for 1.0x');

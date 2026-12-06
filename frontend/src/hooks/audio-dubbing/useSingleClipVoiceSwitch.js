@@ -1,0 +1,409 @@
+import { useState, useRef, useLayoutEffect } from 'react';
+import {
+  generateSingleSegmentAudio,
+  persistTimelineOperationApi,
+} from '../../services/api';
+import {
+  saveTimelineOperationToLocalStorage,
+  suppressNextBackendSync,
+} from '../../utils/projectStorage';
+import { isVerifiedSegmentAudioForVoice } from '../../utils/voiceCacheUtils';
+import {
+  createVoiceSwitchQueue,
+  VOICE_SWITCH_MAX_CONCURRENCY,
+  VOICE_SWITCH_ATTEMPT_TIMEOUT_MS,
+  VOICE_SWITCH_MAX_ATTEMPTS,
+  VOICE_SWITCH_RETRY_DELAYS_MS,
+} from '../../utils/voiceSwitchQueue';
+import {
+  firstTruthy,
+  resolveSegmentIndex,
+  resolveEffectiveDelivery,
+  resolveSegmentRawAudioFields,
+  readSegmentKhmerText,
+} from './audioDubbingHelpers';
+import {
+  buildSegmentVoiceVariantsSnapshot,
+  findSharedAudioFiles,
+} from './voiceSwitchHelpers';
+import {
+  buildVoiceSnapshot,
+  buildInstantHitSegment,
+  buildCommittedVoiceSeg,
+  buildAssignedVoiceFields,
+  assertValidVoiceSwitchResponse,
+  buildPendingSwitchSegment,
+  buildReloadSafeVoiceSegments,
+  checkLocalVoiceVariantHit,
+} from './singleClipVoiceHelpers';
+
+function persistLocalVoiceSegments(targetSeriesId, targetEpisodeId, segments) {
+  if (!targetSeriesId || !targetEpisodeId || !Array.isArray(segments)) return;
+  try {
+    saveTimelineOperationToLocalStorage(targetSeriesId, targetEpisodeId, {
+      segments,
+      updatedAt: Date.now(),
+    });
+  } catch (err) {
+    console.warn('[useAudioDubbing] Voice switch localStorage notice:', err?.message || err);
+  }
+}
+
+function persistBackendVoiceSegments(targetSeriesId, targetEpisodeId, segments, label) {
+  if (!targetSeriesId || !targetEpisodeId) return;
+  persistTimelineOperationApi({
+    seriesId: targetSeriesId,
+    episodeId: targetEpisodeId,
+    operation: 'update_segments',
+    segments,
+    updatedAt: Date.now(),
+  }).catch((err) => console.warn(`[useAudioDubbing] ${label} voice persist notice:`, err?.message || err));
+}
+
+function isAlreadyVerifiedSameVoice(targetSeg, currentVoice, newVoiceId) {
+  const isSameVoice = currentVoice === newVoiceId;
+  const readyStatuses = new Set(['ready', 'voice_updated']);
+  const isAlreadyReady = isVerifiedSegmentAudioForVoice(targetSeg, newVoiceId) && readyStatuses.has(targetSeg.textStatus);
+  if (isSameVoice && isAlreadyReady) {
+    return true;
+  }
+  return false;
+}
+
+function prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voiceSettings, speakerRegistry) {
+  const activeSpeed = targetSeg.userCustomSpeed ? targetSeg.speed : (voiceSettings.speed || 'normal');
+  const currentKhmerText = readSegmentKhmerText(targetSeg);
+  const willRegen = Boolean(autoRegen && currentKhmerText);
+  const spkKey = firstTruthy(targetSeg.speakerId, targetSeg.speaker);
+  const speakerEntryPatch = null;
+  const prevSpeakerEntry = spkKey && speakerRegistry ? speakerRegistry[spkKey] : null;
+  void prevSpeakerEntry;
+
+  const previousAudioUrl = targetSeg.audioUrl || targetSeg.previousAudioUrl || null;
+  const previousAudioFile = firstTruthy(targetSeg.audioFile, targetSeg.previousAudioFile);
+  const previousAudioPath = firstTruthy(targetSeg.audioPath, targetSeg.previousAudioPath);
+  const prevSegSnapshot = buildVoiceSnapshot(targetSeg);
+  const { voiceLabel: updatedVoiceLabel, assignedFields } = buildAssignedVoiceFields(
+    targetSeg, newVoiceId, activeSpeed, previousAudioUrl, previousAudioFile, previousAudioPath
+  );
+  const { deliveryType: currentDelivery, audioEffect: currentEffect } = resolveEffectiveDelivery(targetSeg);
+  const currentVoice = firstTruthy(targetSeg.voiceOverride, targetSeg.khmerVoiceId, targetSeg.voiceId, targetSeg.voice);
+  const existingVariants = buildSegmentVoiceVariantsSnapshot(
+    targetSeg, currentVoice || 'km-KH-PisethNeural', activeSpeed, currentKhmerText
+  );
+  const segDisplayNum = targetSeg.id ?? segIdx + 1;
+  const segKey = String(targetSeg?.id ?? segIdx);
+  return {
+    segDisplayNum, segKey, currentVoice, activeSpeed, currentKhmerText, willRegen,
+    spkKey, speakerEntryPatch, previousAudioUrl, previousAudioFile, previousAudioPath,
+    prevSegSnapshot, updatedVoiceLabel, assignedFields, currentDelivery, currentEffect, existingVariants,
+  };
+}
+
+function readLiveVoiceSegments(scriptDataRef, scriptData) {
+  const segs = firstTruthy(scriptDataRef.current?.segments, scriptData?.segments);
+  return Array.isArray(segs) ? segs : null;
+}
+
+export function useSingleClipVoiceSwitch({
+  scriptData,
+  setScriptData,
+  scriptDataRef,
+  speakerRegistry,
+  setSpeakerRegistry,
+  voiceSettings,
+  seriesId,
+  episodeId,
+  regenScope,
+  activeRegenScopeRef,
+  segmentRegenSeqRef,
+  segmentVoiceAbortRef,
+  setAudioGenerated,
+  setAudioOutdated,
+  setFullAudioUrl,
+  setFullAudioPath,
+  invalidateRendered,
+  getProjectName,
+  getVideoId,
+}) {
+  const [voiceSwitchError, setVoiceSwitchError] = useState(null);
+  const [pendingVoiceSwitches, setPendingVoiceSwitches] = useState(() => new Map());
+  const voiceSwitchQueueRef = useRef(null);
+  const voiceSwitchErrorTimerRef = useRef(null);
+
+  const ensureVoiceSwitchQueue = () => {
+    if (!voiceSwitchQueueRef.current) {
+      voiceSwitchQueueRef.current = createVoiceSwitchQueue({
+        maxConcurrency: VOICE_SWITCH_MAX_CONCURRENCY,
+        attemptTimeoutMs: VOICE_SWITCH_ATTEMPT_TIMEOUT_MS,
+        maxAttempts: VOICE_SWITCH_MAX_ATTEMPTS,
+        retryDelaysMs: VOICE_SWITCH_RETRY_DELAYS_MS,
+        onStateChange: (snapshotMap) => setPendingVoiceSwitches(snapshotMap),
+      });
+    }
+    return voiceSwitchQueueRef.current;
+  };
+
+  useLayoutEffect(() => {
+    if (!voiceSwitchQueueRef.current) {
+      voiceSwitchQueueRef.current = createVoiceSwitchQueue({
+        maxConcurrency: VOICE_SWITCH_MAX_CONCURRENCY,
+        attemptTimeoutMs: VOICE_SWITCH_ATTEMPT_TIMEOUT_MS,
+        maxAttempts: VOICE_SWITCH_MAX_ATTEMPTS,
+        retryDelaysMs: VOICE_SWITCH_RETRY_DELAYS_MS,
+        onStateChange: (snapshotMap) => setPendingVoiceSwitches(snapshotMap),
+      });
+    }
+  }, []);
+
+  const cancelAllPendingVoiceSwitches = () => {
+    voiceSwitchQueueRef.current?.cancelAll();
+    Object.values(segmentVoiceAbortRef.current).forEach((controller) => controller.abort());
+    segmentVoiceAbortRef.current = {};
+  };
+
+  const clearVoiceSwitchError = () => {
+    if (voiceSwitchErrorTimerRef.current) {
+      clearTimeout(voiceSwitchErrorTimerRef.current);
+      voiceSwitchErrorTimerRef.current = null;
+    }
+    setVoiceSwitchError(null);
+  };
+
+  const showVoiceSwitchError = (msg) => {
+    if (voiceSwitchErrorTimerRef.current) clearTimeout(voiceSwitchErrorTimerRef.current);
+    setVoiceSwitchError(msg);
+    voiceSwitchErrorTimerRef.current = setTimeout(() => {
+      voiceSwitchErrorTimerRef.current = null;
+      setVoiceSwitchError(null);
+    }, 6500);
+  };
+
+  const createSegmentPatcher = (matchesTargetSeg) => (patchOrUpdater) => {
+    let latestSegments = null;
+    const nowTs = Date.now();
+    const applyMap = (list) =>
+      list.map((s, idx) => {
+        if (!matchesTargetSeg(s, idx)) return s;
+        const patch = typeof patchOrUpdater === 'function' ? patchOrUpdater(s) : patchOrUpdater;
+        return { ...s, ...patch };
+      });
+    const baseSegs = firstTruthy(scriptDataRef.current?.segments, scriptData?.segments) || [];
+    if (Array.isArray(baseSegs) && baseSegs.length > 0) {
+      latestSegments = applyMap(baseSegs);
+      if (scriptDataRef.current) {
+        scriptDataRef.current = { ...scriptDataRef.current, segments: latestSegments, updatedAt: nowTs };
+      }
+    }
+    setScriptData((prev) => {
+      if (!prev?.segments) return prev;
+      const nextSegs = applyMap(prev.segments);
+      latestSegments = nextSegs;
+      if (scriptDataRef.current) {
+        scriptDataRef.current = { ...prev, segments: nextSegs, updatedAt: nowTs };
+      }
+      return { ...prev, segments: nextSegs, updatedAt: nowTs };
+    });
+    return latestSegments;
+  };
+
+  const commitInstantVoiceCacheHit = (p) => {
+    console.log(`[useAudioDubbing] ⚡ Client-side instant verified voice switch cache hit for seg #${p.segDisplayNum} (${p.newVoiceId})`);
+    const instantSeg = buildInstantHitSegment(p.targetSeg, p.assignedFields, p.cachedVariant, p.existingVariants, p.newVoiceId);
+    if (p.spkKey && p.speakerEntryPatch) {
+      setSpeakerRegistry((prev) => ({ ...prev, [p.spkKey]: { ...(prev[p.spkKey] || {}), ...p.speakerEntryPatch } }));
+    }
+    const instantSegments = p.patchTargetSegment(instantSeg) || p.liveSegments;
+    invalidateRendered();
+    persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, instantSegments);
+    persistBackendVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, instantSegments, 'Cache-hit');
+    setFullAudioUrl(null);
+    setFullAudioPath(null);
+    setAudioGenerated(true);
+    setAudioOutdated(instantSegments.some((s) => s.audioOutdated));
+    return instantSeg;
+  };
+
+  // Override an individual segment's voice (non-blocking per-clip background queue + automatic retry; never reverts user's chosen voice)
+  const handleUpdateSegmentVoice = async (segIdOrIndex, newVoiceId, autoRegen = true, targetIndex = null) => {
+    const liveSegments = readLiveVoiceSegments(scriptDataRef, scriptData);
+    if (!liveSegments) return null;
+    const segIdx = resolveSegmentIndex(liveSegments, segIdOrIndex, targetIndex);
+    if (segIdx === -1) return null;
+
+    clearVoiceSwitchError();
+    const targetSeg = liveSegments[segIdx];
+    const ctx = prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voiceSettings, speakerRegistry);
+    if (isAlreadyVerifiedSameVoice(targetSeg, ctx.currentVoice, newVoiceId)) return targetSeg;
+
+    const { segKey, segDisplayNum, willRegen, existingVariants } = ctx;
+    const scopeAtStart = regenScope;
+    const seriesIdAtStart = seriesId;
+    const episodeAtStart = episodeId;
+    const currentSeq = (segmentRegenSeqRef.current[segKey] || 0) + 1;
+    segmentRegenSeqRef.current[segKey] = currentSeq;
+    const isCurrentVoiceRequest = () =>
+      segmentRegenSeqRef.current[segKey] === currentSeq && activeRegenScopeRef.current === scopeAtStart;
+    segmentVoiceAbortRef.current[segKey]?.abort();
+    delete segmentVoiceAbortRef.current[segKey];
+    voiceSwitchQueueRef.current?.cancel(segKey);
+
+    if (willRegen) suppressNextBackendSync(5000);
+    const matchesTargetSeg = (item, idx) =>
+      targetSeg.id != null ? String(item?.id) === String(targetSeg.id) : idx === segIdx;
+    const patchTargetSegment = createSegmentPatcher(matchesTargetSeg);
+
+    const cachedVariant = existingVariants[newVoiceId];
+    if (checkLocalVoiceVariantHit(cachedVariant, newVoiceId, ctx, targetSeg)) {
+      const instantSeg = commitInstantVoiceCacheHit({
+        ...ctx, targetSeg, cachedVariant, newVoiceId, patchTargetSegment, liveSegments, seriesIdAtStart, episodeAtStart,
+      });
+      return instantSeg;
+    }
+
+    const updatedSeg = buildPendingSwitchSegment(targetSeg, ctx.assignedFields, existingVariants, willRegen);
+    const newSegments = patchTargetSegment(updatedSeg) || liveSegments;
+    invalidateRendered();
+
+    const reloadSafeSegments = buildReloadSafeVoiceSegments(newSegments, matchesTargetSeg, updatedSeg, ctx.prevSegSnapshot);
+    persistLocalVoiceSegments(seriesIdAtStart, episodeAtStart, reloadSafeSegments);
+    if (!willRegen) {
+      persistBackendVoiceSegments(seriesIdAtStart, episodeAtStart, reloadSafeSegments, 'Non-regen');
+      return updatedSeg;
+    }
+
+    return enqueueVoiceSwitchSynthesis({
+      ...ctx,
+      segKey,
+      segDisplayNum,
+      targetSeg,
+      updatedSeg,
+      newVoiceId,
+      currentSeq,
+      isCurrentVoiceRequest,
+      sharedAudioFiles: findSharedAudioFiles(liveSegments, targetSeg, segIdx),
+      projectNameAtStart: getProjectName(),
+      videoIdAtStart: getVideoId(),
+      episodeAtStart,
+      seriesIdAtStart,
+      patchTargetSegment,
+    });
+  };
+
+  const executeVoiceSwitchAttempt = async (p) => {
+    if (!p.isCurrentVoiceRequest()) return null;
+    const voiceSwitchController = new AbortController();
+    const forwardAbort = () => voiceSwitchController.abort();
+    p.signal.addEventListener('abort', forwardAbort, { once: true });
+    if (p.signal.aborted) voiceSwitchController.abort();
+    segmentVoiceAbortRef.current[p.segKey] = voiceSwitchController;
+
+    try {
+      const regenerated = await generateSingleSegmentAudio(
+        {
+          ...p.updatedSeg,
+          textStatus: 'ready',
+          audioFile: p.prevSegSnapshot.audioFile,
+          audioPath: p.prevSegSnapshot.audioPath,
+          ...resolveSegmentRawAudioFields(p.targetSeg, p.newVoiceId),
+        },
+        {
+          speed: p.activeSpeed,
+          userCustomSpeed: Boolean(p.targetSeg.userCustomSpeed),
+          voiceId: p.newVoiceId,
+          forceVoice: true,
+          forceRegen: false,
+          preserveTrim: true,
+          interactive: true,
+          projectName: p.projectNameAtStart,
+          videoId: p.videoIdAtStart,
+          episodeId: p.episodeAtStart,
+          seriesId: p.seriesIdAtStart,
+          skipPeerDiskScan: true,
+          sharedAudioFiles: p.sharedAudioFiles,
+          signal: voiceSwitchController?.signal,
+          voiceSwitch: true,
+          timeoutMs: VOICE_SWITCH_ATTEMPT_TIMEOUT_MS,
+          maxAttempts: 1,
+          ...(p.spkKey && p.speakerEntryPatch ? { speakerUpdate: { key: p.spkKey, entry: p.speakerEntryPatch } } : {}),
+        }
+      );
+      if (!p.isCurrentVoiceRequest()) {
+        console.log(`[useAudioDubbing] Discarding stale voice response for segment #${p.segKey} (seq mismatch ${p.currentSeq} vs ${segmentRegenSeqRef.current[p.segKey]})`);
+        return null;
+      }
+      assertValidVoiceSwitchResponse(regenerated, p.newVoiceId);
+      return regenerated;
+    } finally {
+      p.signal.removeEventListener('abort', forwardAbort);
+      if (segmentVoiceAbortRef.current[p.segKey] === voiceSwitchController) {
+        delete segmentVoiceAbortRef.current[p.segKey];
+      }
+    }
+  };
+
+  const enqueueVoiceSwitchSynthesis = (p) => {
+    ensureVoiceSwitchQueue();
+    return voiceSwitchQueueRef.current.enqueue({
+      segmentId: p.segKey,
+      targetVoiceId: p.newVoiceId,
+      requestSeq: p.currentSeq,
+      runAttempt: ({ signal }) => executeVoiceSwitchAttempt({ ...p, signal }),
+      onAttemptUpdate: (statusSnapshot) => {
+        if (!p.isCurrentVoiceRequest()) return;
+        p.patchTargetSegment({
+          textStatus: 'generating',
+          isVoiceSwitching: true,
+          voiceSwitchRetryCount: statusSnapshot.retryCount || 0,
+          voiceSwitchNextRetryAt: statusSnapshot.nextRetryAt || null,
+        });
+      },
+      onSuccess: (regenerated) => {
+        if (!regenerated || !p.isCurrentVoiceRequest()) return;
+        suppressNextBackendSync(2500);
+        const committedSeg = buildCommittedVoiceSeg({
+          targetSeg: p.targetSeg, regenerated, assignedFields: p.assignedFields, existingVariants: p.existingVariants,
+          newVoiceId: p.newVoiceId, activeSpeed: p.activeSpeed, currentDelivery: p.currentDelivery,
+          currentEffect: p.currentEffect, currentKhmerText: p.currentKhmerText,
+        });
+        const updatedSegments = p.patchTargetSegment(committedSeg);
+        const stillOutdated = Array.isArray(updatedSegments) ? updatedSegments.some((s) => s.audioOutdated) : false;
+        persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, updatedSegments);
+        setFullAudioUrl(null);
+        setFullAudioPath(null);
+        setAudioGenerated(true);
+        setAudioOutdated(stillOutdated);
+      },
+      onExhausted: (err, statusSnapshot) => {
+        if (!p.isCurrentVoiceRequest()) return;
+        console.warn(`[useAudioDubbing] Voice switch for #${p.segDisplayNum} exhausted ${statusSnapshot.maxAttempts} attempts (keeping chosen voice):`, err);
+        const errDetail = err?.message || 'មិនអាចភ្ជាប់ទៅ Backend បានទេ';
+        const keptSegments = p.patchTargetSegment({
+          ...p.assignedFields,
+          audioUrl: p.previousAudioUrl || p.targetSeg.audioUrl,
+          audioFile: p.previousAudioFile || p.targetSeg.audioFile,
+          audioPath: p.previousAudioPath || p.targetSeg.audioPath,
+          isVoiceSwitching: false,
+          audioOutdated: true,
+          textStatus: 'error',
+          voiceSwitchRetryCount: statusSnapshot.retryCount || 0,
+          voiceSwitchNextRetryAt: null,
+          regenError: `សាកល្បង ${statusSnapshot.maxAttempts} ដងមិនជោគជ័យ (${errDetail})`,
+        });
+        persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, keptSegments);
+        showVoiceSwitchError(
+          `⚠️ #${p.segDisplayNum} (${p.updatedVoiceLabel}) បង្កើតសំឡេងមិនបានក្រោយសាក ${statusSnapshot.maxAttempts} ដង — រក្សាសំឡេងដែលអ្នកជ្រើសទុកដដែល (${errDetail})`
+        );
+      },
+    });
+  };
+
+  return {
+    voiceSwitchError,
+    clearVoiceSwitchError,
+    pendingVoiceSwitches,
+    voiceSwitchQueueRef,
+    cancelAllPendingVoiceSwitches,
+    handleUpdateSegmentVoice,
+  };
+}

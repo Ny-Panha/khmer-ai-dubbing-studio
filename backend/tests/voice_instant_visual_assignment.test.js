@@ -46,7 +46,7 @@ describe('Instant Voice Assignment Color/Label, Mid-Gen Persistence & Failure Ro
 
   it('2. Static audit: instant UI update, generating indicator without reverting color, parallel pre-TTS persistence, and failure rollback + toast', () => {
     const canvasCode = fs.readFileSync(path.join(rootDir, 'frontend/src/components/timeline/TimelineTracksCanvas.jsx'), 'utf8');
-    const dubbingCode = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8');
+    const dubbingCode = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js'), 'utf8');
     const appCode = fs.readFileSync(path.join(rootDir, 'frontend/src/App.jsx'), 'utf8');
     const routeCode = fs.readFileSync(path.join(rootDir, 'backend/routes/audio/ttsSingleSegmentHandler.js'), 'utf8');
 

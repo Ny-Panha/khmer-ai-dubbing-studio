@@ -229,7 +229,11 @@ describe('Rendered Preview Invalidation on Segment / Audio-Mix Mutations', () =>
   it('3. Static audit: App.jsx wires invalidateRenderedPreview into all segment/audio-mix hooks and every mutation path invokes it', () => {
     const appSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'App.jsx'), 'utf8');
     const clipsSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'hooks', 'useClipOperations.js'), 'utf8');
-    const audioSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'hooks', 'useAudioDubbing.js'), 'utf8');
+    const audioHookDir = path.join(ROOT, 'frontend', 'src', 'hooks', 'audio-dubbing');
+    const audioSrc = [
+      fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'hooks', 'useAudioDubbing.js'), 'utf8'),
+      ...fs.readdirSync(audioHookDir).filter((f) => f.endsWith('.js')).map((f) => fs.readFileSync(path.join(audioHookDir, f), 'utf8')),
+    ].join('\n');
     const undoSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'hooks', 'useUndoRedo.js'), 'utf8');
     const scriptSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'hooks', 'useScriptWorkflow.js'), 'utf8');
 
@@ -260,7 +264,7 @@ describe('Rendered Preview Invalidation on Segment / Audio-Mix Mutations', () =>
     const runnerSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'features', 'dubbing-runner', 'DubbingRunnerContext.jsx'), 'utf8');
     const appSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'App.jsx'), 'utf8');
     const audioRoutesSrc = fs.readFileSync(path.join(ROOT, 'backend', 'routes', 'audio', 'ttsBatchPersistence.js'), 'utf8');
-    const audioHookSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'hooks', 'useAudioDubbing.js'), 'utf8');
+    const audioHookSrc = fs.readFileSync(path.join(ROOT, 'frontend', 'src', 'hooks', 'audio-dubbing', 'useBatchTtsGeneration.js'), 'utf8');
 
     // App.jsx wires onInvalidateRenderedPreview into DubbingRunnerProvider
     assert.match(appSrc, /<DubbingRunnerProvider[\s\S]*onInvalidateRenderedPreview=\{invalidateRenderedPreview\}/);

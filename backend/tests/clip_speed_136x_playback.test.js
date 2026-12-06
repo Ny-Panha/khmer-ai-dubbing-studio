@@ -138,7 +138,7 @@ test('changing a 1.18x pre-stretched clip (#94 real ep_34 case) to 1.36x compute
 test('playback sync clears stale buffering latch, avoids false stall-kill, and proxy preview includes speed fields', () => {
   const syncSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/components/player/usePlayerAudioSync.js'), 'utf8').replace(/\r\n/g, '\n');
   const proxySrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useProxyPreview.js'), 'utf8');
-  const dubSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8');
+  const dubSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useClipSpeedAndAutoFit.js'), 'utf8');
 
   assert.ok(syncSrc.includes('useWebAudioScheduler ?? false'), 'WebAudioScheduler must default to false');
   assert.ok(syncSrc.includes('if (videoBufferingRef.current) {\n          videoBufferingRef.current = false;\n        }'), 'syncLoop must clear stale videoBufferingRef once video readyState >= 3 and not seeking');

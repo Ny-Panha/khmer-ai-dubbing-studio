@@ -2,12 +2,45 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-06 15:18 (UTC+7)
+- **Timestamp:** 2026-12-06 17:05 (UTC+7)
 - **Branch:** `main`
 
 ## Summary
 
-### 2026-12-06 15:18 — Phase 3B Complete: Split `audioRoutes.js` God File (3,124 → 23 lines) into 13 Focused Modules ✅
+### 2026-12-06 17:05 — Phase 3C Complete: Split `useAudioDubbing.js` God Hook (3,382 → 171 lines) into 15 Focused Modules ✅
+- **Committed Phase 3B Checkpoint:** Git commit `1c6ed81` (`refactor(audio): Phase 3B - split audioRoutes.js into 13 focused modules`).
+- **Zero-Cycle 3-Layer Hook Architecture under [`frontend/src/hooks/audio-dubbing/`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/):**
+  - **Facade:** [`frontend/src/hooks/useAudioDubbing.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useAudioDubbing.js) (**171 lines**, down from 3,382; `< 180` target) — re-exports `retryEditedClipTts` and composes all 8 domain sub-hooks with 100% identical **32/32 return keys**, function signatures, and controlled/uncontrolled state semantics (also fixed latent `handleSaveEpisodeBackground` destructuring guard).
+  - **Layer 0 (Leaf Pure Helpers):** [`audioDubbingHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/audioDubbingHelpers.js) (315 lines) — `FALLBACK_VOICE_CATALOG`, self-contained `retryEditedClipTts`, `isCustomClipSpeed`, segment/voice/speed/cache/overrun pure helpers.
+  - **Layer 0.5 (Pure Domain Helpers):** [`clipSpeedHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/clipSpeedHelpers.js) (277 lines), [`voiceSwitchHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/voiceSwitchHelpers.js) (391 lines), [`singleClipVoiceHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/singleClipVoiceHelpers.js) (234 lines), [`speakerVoiceHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/speakerVoiceHelpers.js) (115 lines), [`segmentTextHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/segmentTextHelpers.js) (147 lines), [`ttsBatchHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/ttsBatchHelpers.js) (231 lines).
+  - **Layer 1 (Focused Domain Sub-Hooks):**
+    - [`useSingleClipVoiceSwitch.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js) (410 lines / 378 code lines) — interactive single-clip voice switch (`ប្រុស <-> ស្រី`), 0ms verified cache hit, non-blocking background queue, auto-retry, abort guard, error toast.
+    - [`useClipSpeedAndAutoFit.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useClipSpeedAndAutoFit.js) (420 lines / <= 390 code lines) — instant 0ms metadata-only clip speed edit (`updateSegmentSpeedApi`), debounced persistence, fallback TTS speed regen, CapCut-style global voice settings speed sync.
+    - [`useBatchTtsGeneration.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useBatchTtsGeneration.js) (273 lines) — batch episode TTS generation, smart-skip `forceRegen`, `skippedEmptyCount`, SSE/polling progress tracking, zero-Gemini detection, stale-episode guard.
+    - [`useSingleSegmentRegen.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useSingleSegmentRegen.js) (249 lines) — empty-text guard + inspector focus, interactive single-clip TTS regeneration via `retryEditedClipTts`.
+    - [`useSpeakerVoiceActions.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useSpeakerVoiceActions.js) (419 lines / <= 385 code lines) — voice catalog loading, cast-wide voice update (`CONCURRENCY_LIMIT = 2`), manual character identity editing.
+    - [`useCharacterRescan.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useCharacterRescan.js) (99 lines) — episode/series cast rescan with feedback state.
+    - [`useDeliveryToggle.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useDeliveryToggle.js) (313 lines) — 1-click cache-first delivery style toggle (`ធម្មតា ↔ ក្នុងចិត្ត`).
+    - [`useSegmentTextAndSplit.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useSegmentTextAndSplit.js) (306 lines) — single-segment Khmer text edit + auto-regen, segment splitting, 1-click AI translation remedy.
+  - Updated static-source file paths in 16 static-audit tests under `backend/tests/` to point to the extracted `frontend/src/hooks/audio-dubbing/*.js` modules while keeping 100% of assertions intact.
+- **Code Smell & React 19 Hygiene Cleanup:**
+  - Eliminated all **50/50** baseline Oxlint warnings in `useAudioDubbing.js`: all `react(refs)` render-time ref reads/writes (moved to `useLayoutEffect`), `react(immutability)`, `react-hooks(exhaustive-deps)`, `no-empty`, `no-unused-vars`, `max-depth`, `max-lines`, and peak complexity (`140 → <= 15`).
+  - Verified **0 circular imports** (strict 3-layer DAG across all 16 files).
+- **Verification:**
+  - Targeted Oxlint (`frontend/src/hooks/useAudioDubbing.js` + `frontend/src/hooks/audio-dubbing/`): **0 errors, 0 warnings** (`29ms`, 16 files).
+  - Full `npm --prefix frontend run lint -- --quiet`: **0 errors**, total frontend warnings reduced `1,274 → 1,224` (**-50 warnings**).
+  - `npm --prefix frontend run build`: **PASS (`711ms`, 2,075 modules transformed)**.
+  - Verified all Phase 3C / `useAudioDubbing` tests **100% PASS**: `audioSyncUtils` (3/3), `interactive_tts` (13/13 incl. 4 `retryEditedClipTts` VM tests), `segment_speed_instant` (100%), `clip_speed_136x_playback` (3/3), `clip_speed_tts` (5/5), `empty_text_guard` (3/3), `timeline_render_invalidation` (5/5), `voice_instant_visual_assignment` (2/2), `voice_switch_background_queue` (5/5), `tts_smart_skip_and_progress` (100%), `single_clip_voice_switching` Test 1 (PASS), `cast_voice_switching` Tests 2–9 (PASS), `pinyin_speaker_naming` Test 5 (PASS), `retranslate_fallback` Test 8 (PASS), `workspace_player_containment` (`handleTranslateSingleSegment` PASS), `clip_speed_exact_accuracy` Test 2 (PASS), `voice_switch_fast_path` Tests 1–5 (PASS; Test 6 fails on pre-existing `webAudioScheduler.js` assertion, all `useAudioDubbing` checks pass).
+
+## Active Environment
+- Branch: `main` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Git commit Phase 3C checkpoint, then continue Phase 3 (next God Files from `CODE_AUDIT.md`: `GeminiRouteModal.jsx`, `usePlayerAudioSync.js`, or `TimelineEditor.jsx`) or proceed to **Phase 4** (CI Quality Gate).
+
+---
+
+### Previous: 2026-12-06 15:18 — Phase 3B Complete: Split `audioRoutes.js` God File (3,124 → 23 lines) into 13 Focused Modules ✅
 - **Committed Phase 1–3A Checkpoint:** Git commit `31fdeef` (`refactor(audit): complete Phases 1-2B and Phase 3A`).
 - **Zero-Cycle Layered Route Architecture under [`backend/routes/audio/`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/):**
   - **Facade:** [`backend/routes/audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js) (**23 lines**, down from 3,124) — registers all **15 endpoints** directly onto `router.stack` (preserving exact URLs, HTTP methods, middleware order, and `router.stack` compatibility) + re-exports `router.doesSegmentNeedTts`.

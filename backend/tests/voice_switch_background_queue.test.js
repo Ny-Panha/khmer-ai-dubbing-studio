@@ -347,7 +347,7 @@ describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry
   });
 
   it('5. Integration audit: useAudioDubbing, App, VoiceSettings, ClipInspectorPanel & TimelineTracksCanvas wired cleanly', () => {
-    const hookSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8');
+    const hookSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js'), 'utf8');
     const panelSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/components/voice/ClipInspectorPanel.jsx'), 'utf8');
     const settingsSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/components/voice/VoiceSettings.jsx'), 'utf8');
     const appSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/App.jsx'), 'utf8');

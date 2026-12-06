@@ -284,7 +284,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
       'utf8'
     );
     const dubbingHookSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../frontend/src/hooks/useAudioDubbing.js'),
+      path.resolve(__dirname, '../../frontend/src/hooks/audio-dubbing/useSegmentTextAndSplit.js'),
       'utf8'
     );
     assert.match(clipSrc, /pickPreferredCompactOption/);

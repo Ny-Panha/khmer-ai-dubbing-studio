@@ -245,7 +245,7 @@ test('5. Frontend speakerUtils unifies Pinyin diacritics, detects Pinyin titles,
   assert.equal(applied[0].voiceId, 'km-KH-SreymomNeural');
 
   // Verify useAudioDubbing.js persistence & race-condition protections
-  const dubbingSrc = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/useAudioDubbing.js'), 'utf8');
+  const dubbingSrc = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/audio-dubbing/useSpeakerVoiceActions.js'), 'utf8');
   assert.ok(dubbingSrc.includes('suppressNextBackendSync(5000, `${seriesId}:${episodeId}`)'), 'handleUpdateSpeakerIdentity must suppress stale backend sync');
   assert.ok(dubbingSrc.includes('operation: \'update_segments\''), 'handleUpdateSpeakerIdentity must call saveTimelineOperationToLocalStorage with object signature');
   assert.ok(dubbingSrc.includes('if (voiceActuallyChanged && newVoiceId)'), 'handleUpdateSpeakerIdentity must not overwrite speakerRegistry via handleUpdateSpeakerVoice when only renaming');

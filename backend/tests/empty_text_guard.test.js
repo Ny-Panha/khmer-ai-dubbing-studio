@@ -16,7 +16,14 @@ test('Empty Text Guard: Static code audit of Frontend and Backend', () => {
   const ttsServicePath = path.resolve(__dirname, '../services/ttsService.js');
   const stage9Path = path.resolve(__dirname, '../services/pipeline/stages/stage9_generateSegmentTTS.js');
 
-  const audioDubbingCode = fs.readFileSync(audioDubbingPath, 'utf8');
+  const audioDubbingCode =
+    fs.readFileSync(audioDubbingPath, 'utf8') +
+    '\n' +
+    fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/audio-dubbing/useBatchTtsGeneration.js'), 'utf8') +
+    '\n' +
+    fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/audio-dubbing/useSingleSegmentRegen.js'), 'utf8') +
+    '\n' +
+    fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/audio-dubbing/useSegmentTextAndSplit.js'), 'utf8');
   const clipInspectorCode = fs.readFileSync(clipInspectorPath, 'utf8');
   const scriptReviewCode = fs.readFileSync(scriptReviewPath, 'utf8');
   const geminiModalCode = fs.readFileSync(geminiModalPath, 'utf8');
