@@ -180,6 +180,7 @@ export function useClipOperations({
   const pendingPersistRef = useRef(null);
   const persistTimeoutRef = useRef(null);
   const currentEpKeyRef = useRef(`${seriesId}:${episodeId}`);
+  const audioEditVersionRef = useRef(0);
 
   const flushPendingPersist = useCallback(async (forcedTarget = null) => {
     if (persistTimeoutRef.current) {
@@ -222,6 +223,7 @@ export function useClipOperations({
   useEffect(() => {
     const nextKey = `${seriesId}:${episodeId}`;
     if (currentEpKeyRef.current !== nextKey) {
+      audioEditVersionRef.current += 1;
       if (pendingPersistRef.current) {
         flushPendingPersist();
       }
@@ -272,6 +274,18 @@ export function useClipOperations({
 
   const getProjectName = () => selectedVideo?.projectName || selectedVideo?.title || selectedVideo?.name || selectedVideo?.fileName || '';
   const getVideoId = () => selectedVideo?.id || selectedVideo?.videoId || '';
+  const markAudioOutdated = useCallback(() => {
+    audioEditVersionRef.current += 1;
+    setAudioOutdated?.(true);
+    return audioEditVersionRef.current;
+  }, [setAudioOutdated]);
+  const markMasterAudioSynced = useCallback((res, expectedVersion = audioEditVersionRef.current) => {
+    if (!res?.fullAudioUrl || expectedVersion !== audioEditVersionRef.current) return false;
+    setFullAudioUrl?.(`${res.fullAudioUrl.split('?')[0]}?t=${Date.now()}`);
+    if (res.fullAudioPath) setFullAudioPath?.(res.fullAudioPath);
+    setAudioOutdated?.(false);
+    return true;
+  }, [setAudioOutdated, setFullAudioPath, setFullAudioUrl]);
 
   // Split Clip & Segment Tool (Scissors at Playhead)
   const handleSplitClip = (splitTime, targetId = null) => {
@@ -322,6 +336,7 @@ export function useClipOperations({
       if (segOpResult.applied) {
         pushUndoSnapshot(currentClips, segments);
         invalidateRendered();
+        const audioEditVersion = markAudioOutdated();
         setScriptData((prev) => (prev ? { ...prev, segments: segOpResult.state.segments, updatedAt: Date.now() } : null));
         if (setSelectedSegmentId && segOpResult.newSegmentId) {
           setSelectedSegmentId(segOpResult.newSegmentId);
@@ -331,10 +346,7 @@ export function useClipOperations({
         if (audioGenerated && syncTimelineAudioApi) {
           if (syncAudioTimeoutRef?.current) clearTimeout(syncAudioTimeoutRef.current);
           syncTimelineAudioApi(segOpResult.state.segments, getProjectName(), getVideoId(), episodeId, seriesId).then((res) => {
-            if (res?.fullAudioUrl && setFullAudioUrl) {
-              setFullAudioUrl(`${res.fullAudioUrl.split('?')[0]}?t=${Date.now()}`);
-              if (setFullAudioPath) setFullAudioPath(res.fullAudioPath);
-            }
+            markMasterAudioSynced(res, audioEditVersion);
           }).catch((err) => console.warn('Audio sync after segment split error:', err.message));
         }
 
@@ -466,7 +478,10 @@ export function useClipOperations({
         }
         return seg;
       });
-      setScriptData((prev) => prev ? ({ ...prev, segments: updated, updatedAt: Date.now() }) : null);
+      if (updated.some((segment, index) => segment !== scriptData.segments[index])) {
+        markAudioOutdated();
+        setScriptData((prev) => prev ? ({ ...prev, segments: updated, updatedAt: Date.now() }) : null);
+      }
     }
   };
 
@@ -563,6 +578,7 @@ export function useClipOperations({
       updatedAt: Date.now(),
     };
     invalidateRendered();
+    const audioEditVersion = markAudioOutdated();
     setScriptData(nextScriptData);
     showInAppToast(summaryMsg, toastDuration);
 
@@ -577,12 +593,7 @@ export function useClipOperations({
           episodeId,
           seriesId
         );
-        if (syncRes?.fullAudioUrl && typeof setFullAudioUrl === 'function') {
-          setFullAudioUrl(`${syncRes.fullAudioUrl.split('?')[0]}?t=${Date.now()}`);
-        }
-        if (syncRes?.fullAudioPath && typeof setFullAudioPath === 'function') {
-          setFullAudioPath(syncRes.fullAudioPath);
-        }
+        markMasterAudioSynced(syncRes, audioEditVersion);
         notifyBackendOnline();
       }
     } catch (err) {
@@ -607,6 +618,8 @@ export function useClipOperations({
     getVideoId,
     setFullAudioUrl,
     setFullAudioPath,
+    markAudioOutdated,
+    markMasterAudioSynced,
     invalidateRendered,
   ]);
 
@@ -633,6 +646,7 @@ export function useClipOperations({
     }
 
     invalidateRendered();
+    const audioEditVersion = markAudioOutdated();
     setScriptData({
       ...scriptData,
       segments: releasedSegments,
@@ -648,13 +662,14 @@ export function useClipOperations({
     try {
       const hasGeneratedAudio = releasedSegments.some((s) => s.audioFile || s.audioPath || s.audioUrl);
       if (hasGeneratedAudio || audioGenerated) {
-        await syncTimelineAudioApi(
+        const syncRes = await syncTimelineAudioApi(
           releasedSegments,
           getProjectName() || 'drama_project',
           getVideoId(),
           episodeId,
           seriesId
         );
+        markMasterAudioSynced(syncRes, audioEditVersion);
         notifyBackendOnline();
       } else if (seriesId && episodeId) {
         await persistTimelineOperationApi({
@@ -681,6 +696,10 @@ export function useClipOperations({
     getProjectName,
     getVideoId,
     invalidateRendered,
+    setFullAudioUrl,
+    setFullAudioPath,
+    markAudioOutdated,
+    markMasterAudioSynced,
   ]);
 
   // Select clip and seek playhead to its start (only seek when paused / explicit user gesture, never during continuous playback)
@@ -815,6 +834,7 @@ export function useClipOperations({
     }
 
     if (syncAudioTimeoutRef?.current) clearTimeout(syncAudioTimeoutRef.current);
+    const audioEditVersion = markAudioOutdated();
 
     // Commit UI state FIRST so deleted voice clip disappears immediately (<16ms) with zero main-thread freeze
     setScriptData(prev => prev ? ({
@@ -873,11 +893,7 @@ export function useClipOperations({
       const executeDeleteSync = async () => {
         try {
           const res = await syncTimelineAudioApi(updated, getProjectName(), getVideoId(), episodeId, seriesId);
-          if (res && res.fullAudioUrl && setFullAudioUrl) {
-            const cacheBusted = `${res.fullAudioUrl.split('?')[0]}?t=${Date.now()}`;
-            setFullAudioUrl(cacheBusted);
-            if (setFullAudioPath) setFullAudioPath(res.fullAudioPath);
-          }
+          markMasterAudioSynced(res, audioEditVersion);
         } catch (e) {
           console.warn('Debounced audio re-sync on delete error:', e.message);
         }
@@ -904,6 +920,7 @@ export function useClipOperations({
       const updatedReg = buildSpeakerRegistry(newSegments, speakerRegistry);
       if (setSpeakerRegistry) setSpeakerRegistry(updatedReg);
     }
+    const audioEditVersion = markAudioOutdated();
     setScriptData(nextScriptData);
 
     if (seriesId && episodeId && Array.isArray(newSegments)) {
@@ -960,11 +977,7 @@ export function useClipOperations({
       const executeSync = async () => {
         try {
           const res = await syncTimelineAudioApi(newSegments, getProjectName(), getVideoId(), episodeId, seriesId);
-          if (res && res.fullAudioUrl && setFullAudioUrl) {
-            const cacheBusted = `${res.fullAudioUrl.split('?')[0]}?t=${Date.now()}`;
-            setFullAudioUrl(cacheBusted);
-            if (setFullAudioPath) setFullAudioPath(res.fullAudioPath);
-          }
+          markMasterAudioSynced(res, audioEditVersion);
         } catch (e) {
           console.warn('Auto re-sync timeline audio error:', e.message);
           showInAppToast(`⚠️ បរាជ័យក្នុងការ sync សំឡេង timeline (${e?.message || 'error'})`, 4000);
@@ -1136,18 +1149,13 @@ export function useClipOperations({
       return seg;
     });
 
+    const audioEditVersion = markAudioOutdated();
     setScriptData((prev) => prev ? ({ ...prev, segments: updated, updatedAt: Date.now() }) : null);
 
     if (audioGenerated) {
       syncTimelineAudioApi(updated, getProjectName(), getVideoId(), episodeId, seriesId)
         .then((res) => {
-          if (res && res.fullAudioUrl && setFullAudioUrl) {
-            const cacheBusted = `${res.fullAudioUrl.split('?')[0]}?t=${Date.now()}`;
-            setFullAudioUrl(cacheBusted);
-          }
-          if (res && res.fullAudioPath && setFullAudioPath) {
-            setFullAudioPath(res.fullAudioPath);
-          }
+          markMasterAudioSynced(res, audioEditVersion);
         })
         .catch((err) => console.warn('Failed to sync narration after mute toggle:', err));
     }
@@ -1180,17 +1188,13 @@ export function useClipOperations({
       segmentId: idx + 1,
     }));
 
+    const audioEditVersion = markAudioOutdated();
     setScriptData((prev) => prev ? ({ ...prev, segments: reindexed, updatedAt: Date.now() }) : null);
 
     if (audioGenerated) {
       syncTimelineAudioApi(reindexed, getProjectName(), getVideoId(), episodeId, seriesId)
         .then((res) => {
-          if (res && res.fullAudioUrl && setFullAudioUrl) {
-            setFullAudioUrl(`${res.fullAudioUrl.split('?')[0]}?t=${Date.now()}`);
-          }
-          if (res && res.fullAudioPath && setFullAudioPath) {
-            setFullAudioPath(res.fullAudioPath);
-          }
+          markMasterAudioSynced(res, audioEditVersion);
         })
         .catch((err) => console.warn('Failed to sync narration after auto-split:', err));
     }

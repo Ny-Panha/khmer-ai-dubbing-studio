@@ -8,6 +8,7 @@ import { uploadVideoFile } from '../../services/api';
 import { resolveDefaultAspectRatio, inferRenderedAspectRatio, sanitizeAspectRatio } from '../../utils/projectStorage';
 import { subscribeDraftPreview } from '../../utils/sliderDraftPreview';
 import { usePlayerAudioSync } from './usePlayerAudioSync';
+import { resolveMediaUrl } from '../../utils/mediaUrls';
 
 import { PlayerBottomBar } from './PlayerControls';
 import LiveSubtitleOverlay from './LiveSubtitleOverlay';
@@ -87,10 +88,12 @@ function VideoPlayerPreview({
   const [videoMeta, setVideoMeta] = useState({ width: 0, height: 0, ratio: 1 });
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [isRecoveringVideo, setIsRecoveringVideo] = useState(false);
   const [uploadError, setUploadError] = useState(null);
   const [canvasBounds, setCanvasBounds] = useState({ width: 0, height: 0 });
   const containerRef = useRef(null);
   const canvasContainerRef = useRef(null);
+  const videoRecoveryRef = useRef(null);
 
   const srcW = Number(videoMetadata?.width || selectedVideo?.width) || videoMeta.width || 0;
   const srcH = Number(videoMetadata?.height || selectedVideo?.height) || videoMeta.height || 0;
@@ -159,10 +162,12 @@ function VideoPlayerPreview({
 
   const {
     narrationAudioRef,
+    narrationAudioSrc,
     cleanBgAudioRef,
     cleanBgAudioUrl,
     applyCleanBgGain,
     applyNarrationGain,
+    syncLiveDuckingAtTime,
     activeSegmentAudiosRef,
     currentTimeRef,
     isPlayingRef,
@@ -188,6 +193,7 @@ function VideoPlayerPreview({
     proxyStatus,
     isVisualBaked: Boolean(renderedVideo && !renderedVideo.isProxyPreview),
     isAudioBaked: Boolean(renderedVideo && (!renderedVideo.isProxyPreview || (renderedVideo.isProxyPreview && proxyStatus?.state === 'fresh'))),
+    previewMode,
     videoRef,
     currentTime,
     playheadTimeRef,
@@ -296,11 +302,9 @@ function VideoPlayerPreview({
           return;
         }
         const safeBg = Math.min(2.0, Math.max(0, Number(value) || 0));
-        const isDemucs = Boolean(isCustomBgmActive || (cfg.voiceSettings?.enableDemucs && cleanBgAudioRef.current));
+        const isDemucs = Boolean(isCustomBgmActive || (!cfg.voiceSettings?.youtubeSafeAudio && cleanBgAudioUrl && cleanBgAudioRef.current));
         if (isDemucs && cleanBgAudioRef.current) {
-          const isCleanDemucsStem = !isCustomBgmActive && !cfg.voiceSettings?.fightSfxOnly && String(separationPreset || 'turbo').toLowerCase() !== 'fight_sfx';
-          const effectivePreviewBg = (isCleanDemucsStem && safeBg > 0.05) ? Math.min(2.0, safeBg * 1.5) : safeBg;
-          applyCleanBgGain(effectivePreviewBg, { isCustomBgm: isCustomBgmActive, muted: safeBg <= 0.005 });
+          syncLiveDuckingAtTime(currentTimeRef.current, safeBg);
         } else if (videoRef?.current) {
           const clamped = Math.min(1.0, safeBg);
           videoRef.current.muted = clamped <= 0.001;
@@ -318,12 +322,13 @@ function VideoPlayerPreview({
         const activeAudios = activeSegmentAudiosRef.current || {};
         Object.values(activeAudios).forEach((item) => {
           if (item?.audio) {
+            item.audio.muted = isMuted;
             item.audio.volume = isMuted ? 0 : clamped;
           }
         });
       }
     });
-  }, [videoRef, applyCleanBgGain, applyNarrationGain, separationPreset]);
+  }, [videoRef, applyCleanBgGain, applyNarrationGain, separationPreset, syncLiveDuckingAtTime, currentTimeRef]);
 
   const episodeSourceKey = `${seriesId || ''}::${episodeId || ''}::${selectedVideo?.videoId || selectedVideo?.videoUrl || ''}`;
   const prevEpisodeSourceKeyRef = useRef(episodeSourceKey);
@@ -356,9 +361,9 @@ function VideoPlayerPreview({
   const rawVideoSrc = isPlayingAdClip
     ? activeTimelineClip.videoUrl
     : ((typeof renderedVideo === 'string' ? renderedVideo : renderedVideo?.outputVideoUrl) || effectiveLiveVideoUrl);
-  const targetVideoSrc = rawVideoSrc && renderedVideo && typeof renderedVideo === 'object' && renderedVideo.renderedAt && !isPlayingAdClip
+  const targetVideoSrc = resolveMediaUrl(rawVideoSrc && renderedVideo && typeof renderedVideo === 'object' && renderedVideo.renderedAt && !isPlayingAdClip
     ? `${rawVideoSrc}${rawVideoSrc.includes('?') ? '&' : '?'}v=${renderedVideo.renderedAt}`
-    : rawVideoSrc;
+    : rawVideoSrc);
 
   const prevPreviewModeRef = useRef(previewMode);
   const deferredVideoSrcRef = useRef(null);
@@ -382,6 +387,72 @@ function VideoPlayerPreview({
   }
 
   const currentVideoSrc = (deferredVideoSrcRef.current && isActivelyPlaying) ? prevVideoSrcRef.current : targetVideoSrc;
+  const shouldRenderExternalAudio = !renderedVideo || (renderedVideo?.isProxyPreview && !isFreshProxy);
+  const customBgmActive = Boolean(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl);
+  const externalBgAudioSrc = resolveMediaUrl(shouldRenderExternalAudio
+    ? (customBgmActive
+      ? voiceSettings.customBgmUrl
+      : (!voiceSettings?.youtubeSafeAudio ? cleanBgAudioUrl : null))
+    : null);
+
+  useLayoutEffect(() => {
+    const video = videoRef?.current;
+    if (!video) return undefined;
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    if (currentVideoSrc) {
+      video.setAttribute('src', currentVideoSrc);
+      video.load();
+    }
+    return () => {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    };
+  }, [currentVideoSrc, videoRef]);
+
+  useLayoutEffect(() => {
+    const audio = cleanBgAudioRef?.current;
+    if (!audio) return undefined;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    if (externalBgAudioSrc) {
+      audio.setAttribute('src', externalBgAudioSrc);
+      audio.load();
+    }
+    return () => {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    };
+  }, [externalBgAudioSrc, cleanBgAudioRef]);
+
+  useLayoutEffect(() => {
+    const narration = narrationAudioRef?.current;
+    if (!narration) return undefined;
+    return () => {
+      narration.pause();
+      narration.removeAttribute('src');
+      narration.load();
+    };
+  }, [fullAudioUrl, narrationAudioRef]);
+
+  useEffect(() => {
+    const pending = videoRecoveryRef.current;
+    if (pending && pending.src !== currentVideoSrc) {
+      pending.cleanup();
+      videoRecoveryRef.current = null;
+      setIsRecoveringVideo(false);
+    }
+  }, [currentVideoSrc]);
+
+  useEffect(() => () => {
+    videoRecoveryRef.current?.cleanup();
+    videoRecoveryRef.current = null;
+  }, []);
+
   useEffect(() => {
     const isSameEpisodeSource = prevEpisodeSourceKeyRef.current === episodeSourceKey;
     if (!isSameEpisodeSource) {
@@ -407,6 +478,11 @@ function VideoPlayerPreview({
     prevEpisodeSourceKeyRef.current = episodeSourceKey;
     prevVideoSrcRef.current = currentVideoSrc;
   }, [currentVideoSrc, episodeSourceKey, stopAllSegmentAudios]);
+
+  const handleVideoReady = useCallback((e) => {
+    const video = e?.currentTarget || videoRef?.current;
+    if (video?.readyState >= 2) setIsRecoveringVideo(false);
+  }, [videoRef]);
 
   const handleInternalLoadedMetadata = (e) => {
     if (onLoadedMetadata) onLoadedMetadata(e);
@@ -465,6 +541,7 @@ function VideoPlayerPreview({
   }, [onTimeUpdate, videoRef]);
 
   const handleInternalSeeked = useCallback((e) => {
+    handleVideoReady(e);
     if (seekStartMsRef.current !== null) {
       const lat = Math.round(performance.now() - seekStartMsRef.current);
       setSeekLatencyMs(lat);
@@ -474,7 +551,7 @@ function VideoPlayerPreview({
       pendingSrcSwitchSeekRef.current = null;
     }
     if (onSeeked) onSeeked(e);
-  }, [onSeeked]);
+  }, [handleVideoReady, onSeeked]);
 
   // Pre-index segment intervals once per script update for O(log N) lookup during playback
   const indexedSegments = React.useMemo(() => {
@@ -1050,10 +1127,48 @@ function VideoPlayerPreview({
 
   const handlePlayPauseWithAudioUnlock = useCallback(() => {
     unlockAudioContext?.();
+    const video = videoRef?.current;
+    const needsRecovery = video && video.paused && video.readyState < 2 && (
+      video.readyState === 0 ||
+      video.networkState === 0 ||
+      video.networkState === 3
+    );
+    if (needsRecovery && currentVideoSrc) {
+      if (videoRecoveryRef.current) return;
+      const pending = { video, src: currentVideoSrc, cleanup: null };
+      const finishRecovery = (resumePlayback) => {
+        if (videoRecoveryRef.current !== pending) return;
+        pending.cleanup();
+        videoRecoveryRef.current = null;
+        setIsRecoveringVideo(false);
+        if (resumePlayback && video.paused) onPlayPause?.();
+      };
+      const onReady = () => {
+        if (video.readyState >= 2) finishRecovery(true);
+      };
+      const onError = () => finishRecovery(false);
+      pending.cleanup = () => {
+        video.removeEventListener('loadeddata', onReady);
+        video.removeEventListener('canplay', onReady);
+        video.removeEventListener('playing', onReady);
+        video.removeEventListener('seeked', onReady);
+        video.removeEventListener('error', onError);
+      };
+      videoRecoveryRef.current = pending;
+      setIsRecoveringVideo(true);
+      video.addEventListener('loadeddata', onReady, { once: true });
+      video.addEventListener('canplay', onReady, { once: true });
+      video.addEventListener('playing', onReady, { once: true });
+      video.addEventListener('seeked', onReady, { once: true });
+      video.addEventListener('error', onError, { once: true });
+      video.load();
+      if (video.readyState >= 2) onReady();
+      return;
+    }
     if (onPlayPause) {
       onPlayPause();
     }
-  }, [unlockAudioContext, onPlayPause]);
+  }, [unlockAudioContext, onPlayPause, videoRef, currentVideoSrc]);
 
   const handleVideoClick = useCallback((e) => {
     if (hasDraggedRef.current) {
@@ -1316,11 +1431,14 @@ function VideoPlayerPreview({
                 return (
                   <video
                     ref={videoRef}
-                    src={currentVideoSrc}
+                    crossOrigin="anonymous"
                     muted={isPreviewingRawSource && (voiceSettings.duckingVolume === 0 || ytSafeAudio)}
                     onTimeUpdate={handleInternalTimeUpdate}
                     onSeeking={() => { seekStartMsRef.current = performance.now(); }}
                     onSeeked={handleInternalSeeked}
+                    onLoadedData={handleVideoReady}
+                    onCanPlay={handleVideoReady}
+                    onPlaying={handleVideoReady}
                     onLoadedMetadata={handleInternalLoadedMetadata}
                     onMouseDown={handleVideoMouseDown}
                     onClick={handleVideoClick}
@@ -1349,12 +1467,19 @@ function VideoPlayerPreview({
                   />
                 );
               })()}
+              {isRecoveringVideo && (
+                <div className="player-video-recovery-indicator" role="status" aria-live="polite">
+                  <Loader2 size={20} className="animate-spin" />
+                  <span>Loading video…</span>
+                </div>
+              )}
 
-              {/* Real-time Synchronized Khmer AI Dubbing Audio Element (Fallback for monolithic audio when no segment clips exist) */}
-              {(!renderedVideo || (renderedVideo?.isProxyPreview && !isFreshProxy)) && !hasSegmentAudios && audioGenerated && fullAudioUrl && (
+              {/* Real-time Synchronized Khmer AI Dubbing Audio Element (Fallback for monolithic audio when segment clips are incomplete/absent) */}
+              {(!renderedVideo || (renderedVideo?.isProxyPreview && !isFreshProxy)) && !hasSegmentAudios && fullAudioUrl && (
                 <audio
                   ref={narrationAudioRef}
-                  src={fullAudioUrl}
+                  crossOrigin="anonymous"
+                  src={narrationAudioSrc || undefined}
                   preload="auto"
                   onLoadedMetadata={() => {
                     if (recoveryManagerRef.current) {
@@ -1393,15 +1518,12 @@ function VideoPlayerPreview({
               )}
 
               {/* Clean Demucs BGM or Custom Loop BGM Audio Element (Zero Chinese speech during Live Preview) */}
-              {(!renderedVideo || (renderedVideo?.isProxyPreview && !isFreshProxy)) &&
-                ((voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl) ||
-                  (!voiceSettings?.youtubeSafeAudio && Boolean(voiceSettings?.enableDemucs) && cleanBgAudioUrl)) && (
+              {externalBgAudioSrc && (
                 <audio
                   ref={cleanBgAudioRef}
-                  src={(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl) ? voiceSettings.customBgmUrl : cleanBgAudioUrl}
-                  loop={Boolean(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl)}
+                  loop={customBgmActive}
                   crossOrigin="anonymous"
-                  preload="auto"
+                  preload="metadata"
                   onLoadedMetadata={() => {
                     const v = videoRef?.current;
                     const bg = cleanBgAudioRef?.current;

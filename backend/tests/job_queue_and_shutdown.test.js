@@ -179,3 +179,59 @@ test('processQueue avoids head-of-line deadlock when duplicate queued jobs share
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (_) {}
   }
 });
+
+test('duplicate submissions identify virtual episode locks separately from monitorable jobs', () => {
+  const { ProductionJobQueue } = require('../services/pipeline/productionJobQueue');
+  const queue = new ProductionJobQueue({ maxConcurrency: 1 });
+
+  try {
+    queue.acquireEpisodeLock('series_lock', 'ep_1');
+    assert.throws(
+      () => queue.enqueueJob({ seriesId: 'series_lock', episodeId: 'ep_1' }),
+      (err) => {
+        assert.equal(err.code, 'DUPLICATE_ACTIVE_JOB');
+        assert.equal(err.isVirtualLock, true);
+        assert.equal(err.existingJobId, 'direct_worker');
+        return true;
+      }
+    );
+    assert.throws(
+      () => queue.acquireEpisodeLock('series_lock', 'ep_1', 'pipeline', 'second_worker'),
+      (err) => {
+        assert.equal(err.code, 'DUPLICATE_ACTIVE_JOB');
+        assert.equal(err.isVirtualLock, true);
+        return true;
+      }
+    );
+  } finally {
+    queue.clearMemoryForTesting();
+  }
+});
+
+test('forced script translation leaves reset to backend and does not poll virtual lock IDs', () => {
+  const runnerSrc = fs.readFileSync(
+    path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/singleEpisodeRunners.js'),
+    'utf8'
+  );
+  const translateRunner = runnerSrc.slice(
+    runnerSrc.indexOf('export async function runSingleTranslate'),
+    runnerSrc.indexOf('export async function runSingleTextRepair')
+  );
+  assert.doesNotMatch(translateRunner, /resetEpisodeStateApi/);
+  assert.match(translateRunner, /!startErr\.data\?\.isVirtualLock/);
+
+  const scriptWorkflowSrc = fs.readFileSync(
+    path.resolve(__dirname, '../../frontend/src/hooks/useScriptWorkflow.js'),
+    'utf8'
+  );
+  assert.match(scriptWorkflowSrc, /!jobErr\.data\?\.isVirtualLock/);
+
+  const jobRoutesSrc = fs.readFileSync(path.resolve(__dirname, '../routes/jobRoutes.js'), 'utf8');
+  assert.match(jobRoutesSrc, /isVirtualLock: Boolean\(err\.isVirtualLock\)/);
+
+  const geminiModalSrc = fs.readFileSync(
+    path.resolve(__dirname, '../../frontend/src/components/dashboard/GeminiRouteModal.jsx'),
+    'utf8'
+  );
+  assert.doesNotMatch(geminiModalSrc, /resetEpisodeStateApi\(\{[^}]*resetType: 'script'/);
+});

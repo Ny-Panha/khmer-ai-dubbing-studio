@@ -352,7 +352,7 @@ test("6. Proxy Preview honors youtubeSafeAudio (mutes original OST + stem in ren
   }
 });
 
-test("7. Quiet Demucs stem (~ -48 dB) receives bounded auto-makeup gain in Proxy Preview while normal stems & silence stay untouched", async () => {
+test("7. Proxy Preview does not auto-boost quiet Demucs stems", async () => {
   const { renderProxy } = require("../services/proxyPreviewRenderer");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "quiet-stem-makeup-"));
   try {
@@ -387,6 +387,7 @@ test("7. Quiet Demucs stem (~ -48 dB) receives bounded auto-makeup gain in Proxy
         stem: quietStem,
         clips: [],
         voices: [],
+        silentSegments: [{ audioStartSec: 0.1, audioDurationSec: 1.0 }],
         settings: { aspectRatio: "16:9", duckingVolume: 1.0, youtubeSafeAudio: false },
       },
       tmpDir,
@@ -394,11 +395,11 @@ test("7. Quiet Demucs stem (~ -48 dB) receives bounded auto-makeup gain in Proxy
     );
 
     const outProxy = path.join(tmpDir, "preview.mp4");
-    const pcm = run(["-ss", "0.2", "-i", outProxy, "-vn", "-t", "0.3", "-ac", "1", "-f", "s16le", "-"]);
+    const pcm = run(["-ss", "0.5", "-i", outProxy, "-vn", "-t", "0.3", "-ac", "1", "-f", "s16le", "-"]);
     let maxSample = 0;
     for (let i = 0; i < pcm.length; i += 2) maxSample = Math.max(maxSample, Math.abs(pcm.readInt16LE(i)));
-    // Raw -45 dBFS peak (~183 int16) boosted ~+18 dB (8x) + gap x1.4 should exceed 800 int16 cleanly
-    assert.ok(maxSample > 800, `Expected boosted quiet stem peak > 800 in rendered proxy, got ${maxSample}`);
+    // At 100% stem volume the clean-mix policy applies no makeup gain during speech.
+    assert.ok(maxSample > 100 && maxSample < 500, `Expected quiet stem to remain unboosted in rendered proxy, got ${maxSample}`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

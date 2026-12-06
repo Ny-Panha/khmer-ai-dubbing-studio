@@ -108,7 +108,7 @@ test('Source Proxy Suite: Validation, Cache Hits, Deduplication, and Keyframe De
 
   await t.test('3. Cache Hit Re-use with Zero Transcoding', async () => {
     const sourceHash = await sourceProxy.getSourceContentHash(dummySrc);
-    const cached = sourceProxy.getValidCachedProxy(sourceHash);
+    const cached = await sourceProxy.getValidCachedProxy(sourceHash);
     assert.ok(cached, 'getValidCachedProxy must return cached proxy');
     assert.equal(cached.status, 'ready');
     assert.equal(cached.cached, true);

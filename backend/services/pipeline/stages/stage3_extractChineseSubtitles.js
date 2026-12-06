@@ -35,6 +35,7 @@ const {
   isSingleCharOcrFlickerMatch,
   shouldPreferFlickerReplacement,
   isExactChineseSubtitleMatch,
+  deduplicateFuzzyOcrCues,
   areChineseTextsEquivalent,
   CASCADE_VISION_MODELS,
   visionModelCooldownMap,
@@ -2061,7 +2062,8 @@ async function extractChineseSubtitles({
 
   // Enforce bottom-only dialogue before minting immutable sourceCueIds.
   // Do not reconstruct introduction cards from observations or pass them to translation.
-  const consolidatedVisualSegments = visualSegments.filter(isBottomDialogueOcrCue);
+  const consolidatedVisualSegments = deduplicateFuzzyOcrCues(visualSegments)
+    .filter(isBottomDialogueOcrCue);
 
   // Finalize segments with immutable sourceCueId, timecodes, gender resolution, and minimum duration 0.35s
   const chunkOffsetTag = Math.round(Math.max(0, Number(startOffsetSec) || 0) * 100);

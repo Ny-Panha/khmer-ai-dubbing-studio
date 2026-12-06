@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 const audioFields = ['id', 'segmentId', 'audioPath', 'audioUrl', 'audioStartSec', 'startSec', 'startSeconds', 'start',
-  'endSec', 'endSeconds', 'audioEndSec', 'audioDurationSec', 'duration', 'audioOffset', 'audioTrimmed',
-  'userTrimmed', 'isMuted', 'muted', 'trackRow', 'khmerText'];
+  'endSec', 'endSeconds', 'audioEndSec', 'audioDurationSec', 'finalAudioDuration', 'duration', 'audioOffset', 'audioTrimmed',
+  'userTrimmed', 'speed', 'appliedSpeed', 'audioFileSpeed', 'isMuted', 'muted', 'trackRow', 'khmerText'];
 
 const proxyCache = new Map(); // sourceKey -> { spec, epoch, body, value }
 

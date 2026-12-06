@@ -3,10 +3,10 @@ const path = require('path');
 const { spawn } = require('child_process');
 const crypto = require('node:crypto');
 const os = require('node:os');
-const { uploadsDir, isSafeUploadPath } = require('../utils/pathUtils');
+const { uploadsDir, isSafeUploadPathAsync } = require('../utils/pathUtils');
 const { registerProcess } = require('../utils/processRegistry');
 const { FFMPEG_PATH, getMediaInfo } = require('./ffmpegService');
-const { getSeriesMetadata } = require('./episodeService');
+const { readEpisodeMetadataAsync } = require('./episodeService');
 
 const sourceProxiesDir = path.join(uploadsDir, 'source_proxies');
 if (!fs.existsSync(sourceProxiesDir)) {
@@ -25,46 +25,63 @@ const statToHashCache = new Map();
 /**
  * Resolves the physical path of an episode's source video
  */
-function resolveSourceVideoPath(seriesId, episodeId, explicitUrl = null) {
+async function pathIsFile(filePath) {
+  try {
+    return (await fs.promises.stat(filePath)).isFile();
+  } catch (err) {
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(err.code)) return false;
+    throw err;
+  }
+}
+
+async function pathExists(targetPath) {
+  try {
+    await fs.promises.access(targetPath);
+    return true;
+  } catch (err) {
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(err.code)) return false;
+    throw err;
+  }
+}
+
+async function resolveSourceVideoPath(seriesId, episodeId, explicitUrl = null) {
   if (explicitUrl) {
     let p = explicitUrl;
     if (/^https?:\/\//i.test(p)) p = new URL(p).pathname;
     const resolved = p.startsWith('/uploads/')
       ? path.resolve(uploadsDir, decodeURIComponent(p.slice(9).split('?')[0]))
       : path.resolve(p);
-    if (isSafeUploadPath(resolved, uploadsDir) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+    if (await isSafeUploadPathAsync(resolved, uploadsDir) && await pathIsFile(resolved)) {
       return resolved;
     }
   }
 
   if (!seriesId || !episodeId) return null;
   const epDir = path.join(uploadsDir, 'projects', seriesId, 'episodes', episodeId);
-  if (!isSafeUploadPath(epDir, uploadsDir) || !fs.existsSync(epDir)) return null;
+  if (!await isSafeUploadPathAsync(epDir, uploadsDir) || !await pathExists(epDir)) return null;
 
-  try {
-    const series = getSeriesMetadata(seriesId);
-    const ep = series?.episodes?.find(e => e.id === episodeId);
-    const candidateUrls = [ep?.video?.videoUrl, ep?.sourceVideoPath, ep?.video?.videoPath, ep?.videoFile].filter(Boolean);
-    for (const url of candidateUrls) {
-      let p = url;
-      if (/^https?:\/\//i.test(p)) p = new URL(p).pathname;
-      const file = p.startsWith('/uploads/')
-        ? path.resolve(uploadsDir, decodeURIComponent(p.slice(9).split('?')[0]))
-        : path.resolve(p);
-      if (isSafeUploadPath(file, uploadsDir) && fs.existsSync(file) && fs.statSync(file).isFile()) {
-        return file;
-      }
+  const ep = await readEpisodeMetadataAsync(seriesId, episodeId, { skipHydration: true });
+  const candidateUrls = [ep?.video?.videoUrl, ep?.sourceVideoPath, ep?.video?.videoPath, ep?.videoFile].filter(Boolean);
+  for (const url of candidateUrls) {
+    let p = url;
+    if (/^https?:\/\//i.test(p)) p = new URL(p).pathname;
+    const file = p.startsWith('/uploads/')
+      ? path.resolve(uploadsDir, decodeURIComponent(p.slice(9).split('?')[0]))
+      : path.resolve(p);
+    if (await isSafeUploadPathAsync(file, uploadsDir) && await pathIsFile(file)) {
+      return file;
     }
-  } catch (_) {}
+  }
 
   // Fallback: check video/ directory in episode
   const videoDir = path.join(epDir, 'video');
-  if (fs.existsSync(videoDir)) {
-    const files = fs.readdirSync(videoDir).filter(f => /\.(mp4|webm|mov|mkv)$/i.test(f) && !f.startsWith('proxy-'));
-    if (files.length > 0) {
-      return path.join(videoDir, files[0]);
-    }
+  let files = [];
+  try {
+    files = (await fs.promises.readdir(videoDir)).filter(f => /\.(mp4|webm|mov|mkv)$/i.test(f) && !f.startsWith('proxy-'));
+  } catch (err) {
+    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
   }
+  if (files.length > 0) return path.join(videoDir, files[0]);
 
   return null;
 }
@@ -91,21 +108,20 @@ async function getSourceContentHash(filePath) {
 /**
  * Validates whether a cached Source Proxy is complete and healthy
  */
-function getValidCachedProxy(sourceHash, sourceDuration = null) {
+async function getValidCachedProxy(sourceHash, sourceDuration = null) {
   const proxyDir = path.join(sourceProxiesDir, sourceHash);
   const manifestPath = path.join(proxyDir, 'source-proxy.json');
   const videoPath = path.join(proxyDir, 'source-proxy.mp4');
 
-  if (!fs.existsSync(manifestPath) || !fs.existsSync(videoPath)) {
-    return null;
-  }
-
   try {
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const [manifestText, stat] = await Promise.all([
+      fs.promises.readFile(manifestPath, 'utf8'),
+      fs.promises.stat(videoPath),
+    ]);
+    const manifest = JSON.parse(manifestText);
     if (manifest.status !== 'ready' || manifest.sourceHash !== sourceHash || !manifest.bytes) {
       return null;
     }
-    const stat = fs.statSync(videoPath);
     if (stat.size !== manifest.bytes || stat.size === 0) {
       return null;
     }
@@ -124,8 +140,9 @@ function getValidCachedProxy(sourceHash, sourceDuration = null) {
       renderSeconds: manifest.renderSeconds,
       cached: true,
     };
-  } catch (_) {
-    return null;
+  } catch (err) {
+    if (err instanceof SyntaxError || ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(err.code)) return null;
+    throw err;
   }
 }
 
@@ -176,9 +193,7 @@ async function transcode(job) {
     sourceDuration = Number(info.format?.duration || 0);
   }
   const proxyDir = path.join(sourceProxiesDir, sourceHash);
-  if (!fs.existsSync(proxyDir)) {
-    fs.mkdirSync(proxyDir, { recursive: true });
-  }
+  await fs.promises.mkdir(proxyDir, { recursive: true });
 
   const finalVideoPath = path.join(proxyDir, 'source-proxy.mp4');
   const manifestPath = path.join(proxyDir, 'source-proxy.json');
@@ -249,18 +264,29 @@ async function transcode(job) {
     stderr = (stderr + data).slice(-2000);
   });
 
-  child.once('close', async (code) => {
+  child.once('close', (code) => {
+    void finalizeTranscode(code).catch((err) => {
+      console.error('[SourceProxy] ❌ Transcode finalization failed:', err);
+      job.status = 'error';
+      job.error = err.message;
+      finishJob(job);
+    });
+  });
+
+  async function finalizeTranscode(code) {
     const renderSeconds = (Date.now() - job.startTime) / 1000;
-    if (code === 0 && fs.existsSync(tempVideoPath)) {
+    if (code === 0 && await pathIsFile(tempVideoPath)) {
       try {
         const info = await getMediaInfo(tempVideoPath);
-        const stat = fs.statSync(tempVideoPath);
+        const stat = await fs.promises.stat(tempVideoPath);
 
         // Atomically publish finished proxy video
-        if (fs.existsSync(finalVideoPath)) {
-          try { fs.unlinkSync(finalVideoPath); } catch (_) {}
+        try {
+          await fs.promises.unlink(finalVideoPath);
+        } catch (err) {
+          if (err.code !== 'ENOENT') throw err;
         }
-        fs.renameSync(tempVideoPath, finalVideoPath);
+        await fs.promises.rename(tempVideoPath, finalVideoPath);
 
         const manifest = {
           status: 'ready',
@@ -275,7 +301,7 @@ async function transcode(job) {
           completedAt: Date.now(),
         };
 
-        fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+        await fs.promises.writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
         console.log(`[SourceProxy] ✅ Transcode complete for ${sourceHash.slice(0, 12)} in ${renderSeconds.toFixed(1)}s (${(stat.size / 1048576).toFixed(1)} MiB)`);
 
         job.status = 'ready';
@@ -288,23 +314,29 @@ async function transcode(job) {
         console.error(`[SourceProxy] ❌ Post-processing failed:`, postErr);
         job.status = 'error';
         job.error = postErr.message;
-        try { if (fs.existsSync(tempVideoPath)) fs.unlinkSync(tempVideoPath); } catch (_) {}
+        await fs.promises.unlink(tempVideoPath).catch((err) => {
+          if (err.code !== 'ENOENT') console.warn('[SourceProxy] Temporary proxy cleanup failed:', err.message);
+        });
       }
     } else {
       console.error(`[SourceProxy] ❌ Transcode failed with code ${code}: ${stderr}`);
       job.status = 'error';
       job.error = stderr || `FFmpeg process exited with code ${code}`;
-      try { if (fs.existsSync(tempVideoPath)) fs.unlinkSync(tempVideoPath); } catch (_) {}
+      await fs.promises.unlink(tempVideoPath).catch((err) => {
+        if (err.code !== 'ENOENT') console.warn('[SourceProxy] Temporary proxy cleanup failed:', err.message);
+      });
     }
 
     finishJob(job);
-  });
+  }
 
   child.once('error', (err) => {
     console.error(`[SourceProxy] ❌ Child process error:`, err);
     job.status = 'error';
     job.error = err.message;
-    try { if (fs.existsSync(tempVideoPath)) fs.unlinkSync(tempVideoPath); } catch (_) {}
+    void fs.promises.unlink(tempVideoPath).catch((cleanupErr) => {
+      if (cleanupErr.code !== 'ENOENT') console.warn('[SourceProxy] Temporary proxy cleanup failed:', cleanupErr.message);
+    });
     finishJob(job);
   });
 
@@ -315,7 +347,7 @@ async function transcode(job) {
  */
 async function getStatus(seriesId, episodeId, options = {}) {
   const { immediate = false, videoUrl = null } = options;
-  const sourcePath = resolveSourceVideoPath(seriesId, episodeId, videoUrl);
+  const sourcePath = await resolveSourceVideoPath(seriesId, episodeId, videoUrl);
 
   if (!sourcePath) {
     return { status: 'no_source', message: 'No source video found for this episode' };
@@ -325,7 +357,7 @@ async function getStatus(seriesId, episodeId, options = {}) {
   const sourceHash = await getSourceContentHash(sourcePath);
 
   // 1. Check existing valid cache
-  const cached = getValidCachedProxy(sourceHash);
+  const cached = await getValidCachedProxy(sourceHash);
   if (cached) {
     return cached;
   }

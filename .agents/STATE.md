@@ -2,12 +2,301 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-04 17:21 (UTC+7)
+- **Timestamp:** 2026-12-06 12:00 (UTC+7)
 - **Branch:** `chore/full-project-cleanup`
 
 ## Summary
 
-### Performance Phase 4 Complete: Unified SSE Progress + Canvas Waveform Renderer ✅
+### 2026-12-06 12:00 — Added Gentle Vocal-Bleed Suppression (`-10 dB` max) on `UVR-MDX-NET-Voc_FT.onnx` + Polished EP1 In-Place ✅
+- **Root Cause:** `UVR-MDX-NET-Voc_FT.onnx` left a faint Chinese vocal whisper in `250–4000 Hz` (especially noticeable when `duckingVolume = 200%`).
+- **Fixes Applied:**
+  - [`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py#L1122-L1140): Enabled gentle `apply_cross_adaptive_residual_suppression(alpha=0.55, max_att_db=-10.0, min_freq=250, max_freq=4000)` for `audio-separator` (`-4.3 to -5.1 dB` vocal-bleed polish during speech while keeping door slam at `-1.8 dB` and piano/BGM audible).
+  - Polished EP1's `no_vocals.wav` (`8ee46ebc027e2bae662f8a40b0cfd6a7/no_vocals.wav`) in-place (3s, no 5-min re-run needed) and cleared stale EP1 proxy files.
+- **Verification:** `py_compile` PASS; real EP1 `01:14–01:22` measured `-4.3 to -5.1 dB` vocal-bleed reduction during speech while staying `+21 to +24 dB` above old silent stems.
+
+### Previous: 2026-12-06 11:45 — Fixed Chinese `"c s c s"` Sibilant Leak on `UVR-MDX-NET-Voc_FT.onnx` ✅
+- **Root Cause:** `apply_non_speech_sfx_rescue` (`>4500 Hz` percussive rescue) was running on top of `UVR-MDX-NET-Voc_FT.onnx`, copying Chinese sibilants (`s`, `sh`, `c`, `ch`, `x`) from `vocals.wav` back into `no_vocals.wav`.
+- **Fixes Applied:**
+  - [`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py#L1122-L1140): Skip `apply_non_speech_sfx_rescue` when `selected_backend == "audio-separator"` (`UVR-MDX-NET-Voc_FT.onnx` already preserves mono piano/BGM & SFX cleanly without copying sibilants back).
+  - [`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js#L129): Bumped `cacheModelKey` to `${model}_voc_ft_clean_v4`.
+- **Verification:** `py_compile` + `node --check` PASS, backend restarted on `http://localhost:5000`.
+
+### Previous: 2026-12-06 11:28 — Switched CPU Separation to `UVR-MDX-NET-Voc_FT.onnx` (Preserves Mono Piano/BGM During Speech) ✅
+- **Root Cause:** Per-second mid-band (`250–3500 Hz`) measurement on EP1 (`01:14–01:22`) proved both `UVR-MDX-NET-Inst_HQ_3.onnx` (`-93.3 dB`) and `htdemucs` (`-90.8 dB` at `01:18`) wiped mono piano/BGM completely during speech, leaving only `<160 Hz` sub-bass.
+- **Measured Proof (`UVR-MDX-NET-Voc_FT.onnx` on real EP1 `01:14–01:22`, `21s` for `13s` clip):**
+  - `01:15` (speaking): `ORIG_mid=-49.7 dB` | `Inst_HQ_3=-93.3 dB` | `htdemucs=-74.4 dB` → **`Voc_FT=-64.4 dB`** (`+28.9 dB`)
+  - `01:18` (speaking): `ORIG_mid=-52.8 dB` | `Inst_HQ_3=-91.6 dB` | `htdemucs=-90.8 dB` → **`Voc_FT=-66.3 dB`** (`+24.5 dB`)
+  - `01:19` (speaking): `ORIG_mid=-49.7 dB` | `Inst_HQ_3=-90.2 dB` | `htdemucs=-79.2 dB` → **`Voc_FT=-63.9 dB`** (`+15.3 dB`)
+- **Fixes Applied:**
+  - [`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py): Switched CPU `audio-separator` model to `UVR-MDX-NET-Voc_FT.onnx` with `mdx_params={"overlap": 0.15, "enable_denoise": False}` (+ kept `apply_non_speech_sfx_rescue` + `apply_subtitle_interval_audio_restoration`).
+  - [`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js#L129): Bumped `cacheModelKey` to `${model}_voc_ft_hybrid_v3`.
+  - Cleared stale `10:27 AM` proxy cache in `ep_1` and restarted backend on `http://localhost:5000`.
+
+### Previous: 2026-12-06 11:05 — Fixed Silent `no_vocals.wav` Inside Subtitle Intervals on Mono Chinese Dramas (EP1 Real Inference Verified) ✅
+- **Root Cause:** EP1 (`«ជាតិថ្មី_អូនមិនបោះបង់បងទៀតទេ»`) has near-mono audio (`SIDE - MID = -20.4 to -23.6 dB`). Both `UVR-MDX-NET-Inst_HQ_3.onnx` and raw `htdemucs` misrouted mono piano & door slams (`20–150 Hz`) into `vocals.wav`, leaving `no_vocals.wav` flat-line silent (`-58.0 dB` at `00:26–00:35`, `-47.7 dB` at `01:14–01:22`). `apply_non_speech_sfx_rescue(..., sfx_only=False)` already existed in `demucs_worker.py` but was only called in `if args.sfx_only:`, never in the `else:` (`turbo`/`studio`) branch.
+- **Fixes Applied:**
+  - [`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py#L1118-L1138): Wired `apply_non_speech_sfx_rescue(..., sfx_only=False)` into the `else:` branch before `apply_subtitle_interval_audio_restoration`.
+  - [`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js#L129): Bumped `turbo` `cacheModelKey` from `${model}_subtitle_hybrid_v1` to `${model}_subtitle_hybrid_v2` so old silent cached `no_vocals.wav` files regenerate cleanly.
+- **Real EP1 Inference Proof (`demucs_worker.py` on real EP1 slices):**
+  - `00:26–00:35` (subtitle): `ORIG = -13.4 dB (max -2.0 dB)` → `NO_VOCALS`: `-58.0 dB` **→ `-31.5 dB (max -6.4 dB)`** (`+26.5 dB` restored)
+  - `01:14–01:22` (subtitle + piano + door slam): `ORIG = -17.9 dB (max -1.7 dB)` → `NO_VOCALS`: `-47.7 dB` **→ `-24.8 dB (max -4.0 dB)`** (`6.9 dB` below original, door slam peak `-4.0 dB`)
+  - Backend restarted on `http://localhost:5000`.
+
+### Previous: 2026-12-06 10:24 — Auto-Activate Clean BGM (`no_vocals.wav`) Across Live Preview, Proxy, and Export ✅
+- **Root Cause:** After removing the `AI Clean BGM (Demucs)` UI toggle and forcing `enableDemucs: false`, episodes with completed Step 4 (`no_vocals.wav`) still had `enableDemucs: false`, so Live Preview, Proxy Preview, and Final Export skipped `no_vocals.wav` and played original Chinese audio.
+- **Fixes Applied:**
+  - [`projectStorage.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/projectStorage.js), [`App.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/App.jsx), [`useSeriesManager.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useSeriesManager.js): Defaulted `enableDemucs: true` and passed `resolvedStudioBgm` directly to `useProxyPreview` whenever `!youtubeSafeAudio` and not Custom BGM.
+  - [`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js), [`VideoPlayerPreview.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx), [`VoiceSettings.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/VoiceSettings.jsx): Auto-activated `cleanBgAudioUrl` (`no_vocals.wav`) whenever it exists (and `!enableCustomBgm && !youtubeSafeAudio`), automatically muting original `<video>` audio (`applyVideoOriginalGain(0, true)`) and playing `no_vocals.wav`.
+  - [`proxyPreviewService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/proxyPreviewService.js), [`videoRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js), [`batchExportService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/batchExportService.js), [`useVideoRender.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useVideoRender.js): Auto-use pre-separated `no_vocals.wav` in Proxy Preview, Single Export, and Batch Export whenever Step 4 is done (while episodes without Step 4 stay on fast Smart Ducking without triggering Demucs on-the-fly).
+- **Verification:** `oxlint --quiet` (0 errors), `vite build` PASS (`1.63s`), `node --check` on all 3 backend files PASS, backend restarted on `http://localhost:5000`.
+
+### Previous: 2026-12-06 10:03 — Fast CPU Clean BGM Separation (Multi-Core `htdemucs`) + Preserve BGM During Speech ✅
+- **Root Cause:** On Intel i5-1235U (CPU-only), `turbo` preset ran `audio-separator` (`UVR-MDX-NET-Inst_HQ_3.onnx` on CPU), taking 14 min (`842s`) for a 5-min episode (`300s`).
+- **Fixes Applied:**
+  - [`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py#L978-L1002): Use `audio-separator` (`BS-RoFormer`) only when CUDA GPU is available; on CPU, run fast multi-core `htdemucs` (`--two-stems=vocals --shifts 0 --overlap 0.1 -j 3`).
+  - [`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js#L125-L138): Set `turbo` defaults to `suppressResiduals: false` (keeps BGM music full even while characters speak, no `-14dB` dip) and `overlap: 0.1` (faster CPU separation).
+- **Verification:** `python -m py_compile backend/workers/demucs_worker.py` PASS, `node --check backend/services/audioSeparationService.js` PASS, backend restarted on `http://localhost:5000`.
+
+### Previous: 2026-12-06 09:59 — Fixed Demucs/TTS/Auto-Fit Save Crash (`ReferenceError: updateSeriesMetadata is not defined`) ✅
+- **Root Cause:** [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js#L49) was missing `updateSeriesMetadata` in its `require("../services/episodeService")` import, while calling `updateSeriesMetadata(...)` in 11 places (including `/api/audio/separate`, `/api/generate-audio`, and `/api/audio/autofit-speed`). After Demucs finished 100% (`842.79s`), saving the separated BGM path threw `ReferenceError: updateSeriesMetadata is not defined`, leaving EP1 stuck at `កំពុងបំបែក BG` / `0%`.
+- **Fix:** Restored `updateSeriesMetadata` to the import on line 49 of [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js#L49) and restarted backend (`http://localhost:5000`).
+- **Verification:** `node --check backend/routes/audioRoutes.js` PASS, `/api/health` OK, `/api/audio/autofit-speed` E2E tests no longer 500 on `ReferenceError`.
+
+### Previous: 2026-12-06 09:30 — Disabled Auto-ON `AI Clean BGM (Demucs)` & Removed Toggle UI ✅
+- **Root Cause:** `useSeriesManager.js` and `projectStorage.js` (`loadSavedVoiceSettings`) inherited sticky `enableDemucs: true` from `localStorage` (`KHMER_AI_DUBBING_VOICE_SETTINGS`) and old episode metadata, causing newly added videos/episodes to auto-enable Demucs.
+- **Fixes Applied:**
+  - [`AudioDuckingPanel.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/AudioDuckingPanel.jsx): Removed the `AI Clean BGM (Demucs)` UI toggle block (`btn-toggle-enable-demucs`) and unused `hasCleanBgm` prop.
+  - [`projectStorage.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/projectStorage.js): Forced `enableDemucs: false` in `loadSavedVoiceSettings()` and `saveVoiceSettings()`.
+  - [`useSeriesManager.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useSeriesManager.js): Forced `enableDemucs: false` when hydrating/switching episodes.
+  - [`demucs_worker_defaults.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/demucs_worker_defaults.test.js): Updated static assertion for removed toggle.
+- **Verification:** `oxlint --quiet` (0 errors), `vite build` PASS (`2.42s`), `demucs_worker_defaults.test.js` PASS.
+
+### Previous: 2026-12-06 09:07 — Fixed Export Download Crash (`Error binding filtergraph inputs/outputs: Invalid argument` on EP50) ✅
+- **Root Cause:** In Batch Export (`EP40–EP55`), `ep_50` had no pre-built `ep_50_narration_khmer.mp3`, so `renderDubbedVideoWithDucking` auto-assembled master narration via `createSynchronizedNarrationAudio`. Valid MP3 segment #49 (`ep_ep_50_seg_49_km-KH-PisethNeural_voice_a80b802e.mp3`, `28,656` bytes, `1.957s`) hit FFmpeg 8 / Lavf63's `vvc` (raw H.266 video) probe bug (`probe_score=51`, `codec_type=video`, no `:a` stream), causing FFmpeg to fail binding `[idx:a]` (`exit code 4294967274` / `-22 EINVAL`) and `hasUsableAudioStream` to silently skip valid dialogue. Also `server.js` (started `07:59`) was running older code before the `08:50` edit.
+- **Fixes Applied:**
+  - [`ffmpegProbeAndFrames.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegProbeAndFrames.js): Added `isMp3FilePath()` and explicit `-f mp3` in `getMediaDuration()` and `getMediaInfo()` (with auto-probe fallback if `-f mp3` fails).
+  - [`ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js): Added `addAudioInput()` passing `.inputFormat("mp3")` for `.mp3` inputs in `createSynchronizedNarrationAudio` (single-segment and `mixBatch`).
+  - [`ffmpegService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js): Added `"-f", "mp3"` before `"-i", activeMasterAudio` when master narration is `.mp3`.
+  - [`videoRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js): Added missing `sanitizeEpisodeId` import from `../utils/pathUtils`.
+- **Verification:**
+  - `node --check` on all 4 modified files: **PASS**.
+  - Verified `ep_50` seg #49 directly: `getMediaDuration` = `1.957s`, `getMediaInfo` = `codec: mp3, type: audio`, `createSynchronizedNarrationAudio` 5-segment batch around #49 = **PASS (`484,876` bytes, 0 skipped)**.
+  - `clip_speed_tts.test.js`: **5/5 PASS**.
+  - Restarted backend (`http://localhost:5000`) with the fix live and verified `/api/health`.
+
+## Active Environment
+- Backend (`http://localhost:5000`, restarted with fix) & Frontend (`http://localhost:5175`) running live.
+
+## Next Steps
+- Click Export (`បូកជារឿងពេញ (16 ភាគ)` or `Export ដាច់ដោយឡែក`) again in Export Studio — `ep_50` will now assemble and merge cleanly.
+
+---
+
+### Previous: 2026-12-06 01:32 — Fixed EP35 #35–#39 quiet/silent clips + backend freeze ✅
+- Chrome trace: clips with `speed:'normal'` + `audioFileSpeed:1.18` played at rate `0.85` (slowed) → overlapped → crossfade ducked them to `vol 0.25`.
+- Fix: `getSegmentRelativePlaybackRate` + `parseSegSpeed` (usePlayerAudioSync, ClipInspectorPanel, webAudioScheduler) treat `'normal'` as file speed (rate 1.0); removed 25% crossfade ducking.
+- Timeline filmstrip no longer fires new `thumb1s_*.jpg` requests while playing (socket flood).
+- `applySafeDiskHydration` only parses sidecars for segments needing relink (port 5000 had frozen at 100% CPU).
+- Build PASS, lint 0 errors, tests 26/26 + 13/13 PASS.
+
+### Fixed Recurring Playback Freeze ("play play keang") — 43.2s Backend Event-Loop Freeze + 162-Thumbnail & 52MB WAV Network Flood ✅
+- **Root Causes Diagnosed Live in Chromium (`localhost:5175`):**
+  1. **43.2s Backend Event-Loop Freeze ([`episodeService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episodeService.js), [`proxyPreviewService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/proxyPreviewService.js), [`sourceProxyService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/sourceProxyService.js)):** `readSeriesMetadataAsync` (called on every `/sync` auto-save) and `getSeriesMetadata` (called every 5s by `proxyPreviewService.status`) synchronously scanned all 55 episodes' `.mp3`/`.json` sidecars + `uploads/cache/tts_*.json` on disk (`43,212ms` single-threaded freeze, pushing `/api/health` to `26,445ms` and freezing `<video>` at `readyState=2` for 48s+).
+  2. **162-Thumbnail Eager Flood + `max-age=0` ([`TimelineTracksCanvas.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineTracksCanvas.jsx), [`mediaStream.js`](file:///e:/khmer_ai_dubbing_studio/backend/middleware/mediaStream.js)):** `MemoVideoFilmstrip` fired 160+ eager `thumb1s_*.jpg` requests without `loading="lazy"` or `fetchPriority="low"`, and `express.static(uploadsDir)` sent `max-age=0` causing full revalidation on every reload/scroll.
+  3. **52MB–100MB `no_vocals.wav` Browser Fetch & Audio Probe Leak ([`waveformCache.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/waveformCache.js), [`TimelineTracksCanvas.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineTracksCanvas.jsx)):** `ensureAudioUrlPeaks` downloaded entire 52MB+ Demucs `.wav` stems for waveform drawing, `ensureWaveformPeaks` used `concurrency=4` against Chrome's 6-socket HTTP/1.1 budget, and the `new Audio()` duration-probe effect omitted `isPlaying` from its dependency array so probes were not cancelled on Play.
+- **Fixes Applied:**
+  - [`episodeService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episodeService.js): Added module-level directory-mtime cache (`sharedTtsCacheIndexState`) for `uploads/cache/tts_*.json`, set `skipDiskHydration: true` in `syncSeriesMetadataSafely` and `updateSeriesMetadataAsync` (default `!== false`).
+  - [`proxyPreviewService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/proxyPreviewService.js) & [`sourceProxyService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/sourceProxyService.js): Passed `{ skipHydration: true }` to `getSeriesMetadata`.
+  - [`mediaStream.js`](file:///e:/khmer_ai_dubbing_studio/backend/middleware/mediaStream.js): Added `Cache-Control: public, max-age=3600` for image/thumbnail assets served by `express.static`.
+  - [`TimelineTracksCanvas.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineTracksCanvas.jsx): Added `loading="lazy" fetchPriority="low"` on filmstrip `<img>` tags and added `isPlaying` to the duration-probe `useEffect` dependency array.
+  - [`waveformCache.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/waveformCache.js): Lowered `ensureWaveformPeaks` default `concurrency` from `4` to `2` and added `MAX_BROWSER_DECODE_BYTES = 8MB` (`HEAD` check for `.wav`) in `ensureAudioUrlPeaks`.
+- **Measured Before → After:**
+  - `GET /api/health`: `26,445ms` → **`6ms`**
+  - `readSeriesMetadataAsync`: `43,212ms` → **`551ms`** (`skipDiskHydration: true`) / **`2,314ms`** (hydrated)
+  - Live Chromium Playback (`Proxy` + `Ruler Seek` + `Live` + `Rapid Segment Clicks`): **48s frozen stall (`pending=171`, `rs=2`) → 0 stalls (`pending=3`, `rs=4`, `53s+` buffered, 0 dropped frames)**
+  - `oxlint --quiet`: **0 errors**; `vite build`: **PASS (`2.39s`)**; backend tests (`live_preview_master_fallback_and_hydration`, `preview_playback_stability`, `hybrid_playback_engine`, `clip_speed_136x_playback`, `gender_voice_consistency`, `phase3_split_storage`): **35/35 PASS**.
+
+## Active Environment
+- Backend (`http://127.0.0.1:5000`, PID `4320`, auto-reloaded with fix) & Frontend (`http://localhost:5175`) are both running live.
+- Hard Refresh browser (`Ctrl + Shift + R`) to pick up the updated frontend files.
+
+## Next Steps
+- Hard Refresh (`Ctrl + Shift + R`) Studio in browser and test playback + rapid seeking across episodes.
+
+---
+
+### Previous: Restored Batch Studio Audio/Script Links Across EP 1–55 (EP 34–54 100% Ready) + Canonical TTS Provenance Hash Fix ✅
+- **Root Causes Found (why Batch Studio showed `2. សំឡេង AI: 16/55` & `នៅខ្វះ` even though MP3s existed on disk):**
+  1. **Canonical TTS hash mismatch in [`episodeService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episodeService.js):** `ttsService.js` hashes `cleanTextForTts(text)` (which strips pinyin diacritics like `Chén Jiàn` → `Chen Jian` and normalizes Khmer TTS phonetics like `ឬ?` → `រឺ?`), while `computeSegmentTextSha256` hashed raw `text.trim()`, causing 70 valid MP3s across `ep_1..ep_55` to miss Tier-1 provenance matching.
+  2. **Stale `audioOutdated: true` skipped in `needsRelink`:** Segments with an existing `audioUrl` + stale `audioOutdated: true` (`ep_5`, `ep_7`, `ep_11`) were skipped by `applySafeDiskHydration` even when a matching provenance sidecar existed on disk.
+  3. **Empty/placeholder segments from pre-Phase3 backup:** 40 empty-Khmer segments (`ep_30`: 1, `ep_42`: 29, `ep_44`: 1, `ep_47`: 1, `ep_49`: 2, `ep_52`: 6) and 8 old `តួប្រុស N` placeholder segments (`ep_47, 48, 50, 52, 54`) had their newer translated Khmer text & synthesized MP3s intact inside `episodes/ep_XX/audio/*.json` provenance sidecars.
+  4. **Browser stale cache:** Browser tab had not reloaded after disk hydration (`EP22` still showed old `កំពុងបំបែក BG`).
+- **Fixes Applied:**
+  - Updated [`episodeService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episodeService.js): `computeSegmentTextSha256` / `computeSegmentTextSha256Candidates` now match canonical `ttsService.computeTextSha256` (`cleanTextForTts`) + raw-text hash fallback, and `needsRelink` includes `Boolean(seg.audioOutdated)` for Tier-1 provenance verification.
+  - Restored all 40 empty-Khmer segments, 8 placeholder segments, 46 non-speech statuses, stale `ep.audioOutdated` on `ep_34` & `ep_50`, and `fullAudioUrl` master narration links across `រឿង_剑狗组合，修仙界两大毒瘤_—_SS1_ពេញ_43039_ជា_1080p_MP4`.
+  - **Live API verified (`http://127.0.0.1:5000/api/series?summary=1`):**
+    - `1. Script ខ្មែរ`: **`55/55`** (100%, up from `49/55`)
+    - `2. សំឡេង AI`: **`52/55`** (up from `16/55`), including **`EP 34–54` = `21/21` (100% Ready)**
+    - Only **3 episodes** genuinely remain (`ep_2`: 1 female System clip, `ep_4`: 3 female System clips, `ep_55`: 1 female clip #24 — only male `Piseth` MP3s exist on disk for those 5 female lines).
+- **Verification:**
+  - Added canonical `cleanTextForTts` sidecar hash test in [`live_preview_master_fallback_and_hydration.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/live_preview_master_fallback_and_hydration.test.js).
+  - `node --check backend/services/episodeService.js`: **PASS**; `node --test` across `live_preview_master_fallback_and_hydration`, `gender_voice_consistency`, `phase3_split_storage`, `clean_unified_3step_batch_pipeline`, `unified_3step_buttons_runner`: **42/42 PASS**.
+
+## Active Environment
+- Backend (`http://127.0.0.1:5000`) is live and already serving `55/55` Script Ready and `52/55` Audio Ready (`21/22` for EP 34–55).
+- Hard Refresh browser (`Ctrl + Shift + R`) to pull updated summary immediately; restart backend if needed to load the new `episodeService.js` code in memory.
+
+## Next Steps
+- Hard Refresh (`Ctrl + Shift + R`) Batch Studio to verify `1. Script ខ្មែរ: 55/55` and `2. សំឡេង AI: 52/55` (`EP 34–54` all green).
+- Optionally click `បង្កើតសំឡេង` on only the 3 remaining episodes (`EP2` = 1 clip, `EP4` = 3 clips, `EP55` = 1 clip) to reach `55/55`.
+
+---
+
+### Previous: Fixed Live Preview `fullAudioUrl` Fallback + Auto-Relink Missing `seg.audioUrl` From Disk/Sidecars ✅
+- **Live Preview `fullAudioUrl` Fallback ([`audioSyncUtils.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/audioSyncUtils.js#L38-L77), [`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js), [`VideoPlayerPreview.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx#L1456-L1458)):**
+  - Updated `getEpisodeAudioPlaybackPlan` so per-segment playback is only preferred over `fullAudioUrl` when **all** active spoken segments have valid `audioUrl`/`audioPath` (excluding non-speech `skipTTS` clips). Whenever `fullAudioUrl` exists and spoken segments are unlinked/missing (e.g., 2/123 on EP35), Live Preview plays `fullAudioUrl` (Master Narration) matching Export 100%, even if stale `audioGenerated` is `false`.
+- **Auto-Relink Missing `seg.audioUrl` + Save Protection ([`episodeService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episodeService.js), [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js#L2864-L2869)):**
+  - Root causes found on real episodes `ep_35, ep_36, ep_37, ep_39, ep_40, ep_41, ep_43, ep_46`: (1) `readEpisodeFromManifestAsync` never invoked `applySafeDiskHydration`, (2) `applySafeDiskHydration` skipped segments with stale `audioOutdated: true` even when provenance-verified `.json` sidecars + `.mp3` files with exact `textHash` + `voiceId` existed on disk, (3) `syncSeriesMetadataSafely` / `persistEpisodeTimelineOperation` could overwrite existing `seg.audioUrl` when incoming client metadata omitted audio fields, and (4) `ep_35` had cross-episode `fullAudioUrl` contamination pointing to `ep_34`.
+  - Upgraded `applySafeDiskHydration` to provenance-relink missing `seg.audioUrl` from episode `.json` sidecars (preferring `_voice_` fit MP3s + hydrating `audioDurationSec`/`appliedSpeed`/`rawAudioPath`) and shared TTS cache (`uploads/cache/tts_*.json`), wired it into `readEpisodeFromManifestAsync`, added `preserveSegmentAudioFromDisk()` in `syncSeriesMetadataSafely` & `persistEpisodeTimelineOperation`, guarded `audioRoutes.js` Auto-Fit against nullifying `audioUrl`, and added `isAudioRefForEpisode()` cross-episode `fullAudioUrl` self-healing.
+  - Healed all 8 affected episodes (`ep_35, ep_36, ep_37, ep_39, ep_40, ep_41, ep_43, ep_46`) on disk + synced `series.json` manifest.
+- **Verification:**
+  - Added [`live_preview_master_fallback_and_hydration.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/live_preview_master_fallback_and_hydration.test.js): **3/3 PASS** (`34/34 PASS` across `live_preview_master_fallback_and_hydration`, `phase3_split_storage`, `gender_voice_consistency`, `hybrid_playback_engine`, `clip_speed_136x_playback`, `preview_playback_stability`).
+  - `node --check` on `episodeService.js`, `audioRoutes.js`, `seriesRoutes.js`: **PASS**; `npm.cmd --prefix frontend run build`: **PASS (`1.32s`)**; `npm.cmd --prefix frontend run lint -- --quiet`: **0 errors**.
+
+## Active Environment
+- Backend (`localhost:5000`) & Frontend (`localhost:5175`); restart backend (if not auto-restarted) + Hard Refresh (`Ctrl+Shift+R`) to verify EP34/EP35/EP36 in Studio Preview & Batch Studio.
+
+## Next Steps
+- Restart backend + Hard Refresh (`Ctrl+Shift+R`) and test EP34, EP35, EP36 live in Studio & Batch Studio.
+
+---
+
+### Previous: Diagnosed & Fixed `#94` Speed `1.36x` Silent Playback + `⚠` Root Cause ✅
+- **Root Causes Found (verified against real `ep_34` `#94` on disk):**
+  1. **`⚠` icon (`audioOverrun: true`):** In [`useAudioDubbing.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useAudioDubbing.js#L1099-L1141) + [`TimelineTracksCanvas.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineTracksCanvas.jsx#L392-L414), real `ep_34` `#94` had `rawAudioDurationSec: 2.594s` (`2.194s` MP3 baked at `1.18x`) inside a `1.80s` slot (`205.8s -> 207.6s`). At `1.36x`, `2.594 / 1.36 = 1.907s` (`audioEndSec = 207.707s > 207.56s`), so `recomputeAudioOverrun()` set `audioOverrun: true` (renders `⚠`). Also fixed `prevSpeedNum` in [`useAudioDubbing.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useAudioDubbing.js#L1051-L1062) & [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js#L395-L406) so pre-stretched TTS clips (`appliedSpeed > 1, speed = 1`) without `rawAudioDurationSec` don't shrink base duration.
+  2. **Silent playback after speed edit (`videoBufferingRef` deadlock):** [`useAudioDubbing.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useAudioDubbing.js#L1156) calls `invalidateRendered()`, reloading `<video>` and seeking to `205.8s`. In [`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js), `handlePlay()` latched `videoBufferingRef.current = true` when `v.seeking || v.readyState < 3`, and neither `handleSeeked()` nor `syncLoop()` cleared it once `v.readyState >= 3 && !v.seeking` — freezing ALL segment audio playback silently.
+  3. **False `stalledTooLong` / `reachedAudioEnd` clip kills:** In [`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js), `stalledAtPerf` was never reset to `null` on progress (killing cold-buffered clips permanently at `1.2s`), and `reachedAudioEnd` could fire before seeking off a pooled clip's old end. Fixed both + added `seg.audioEndSec > segStart + 0.05` guard in [`audioSyncUtils.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/audioSyncUtils.js#L330).
+  4. **Proxy Preview & Audition Speed Parity:** Added `'speed', 'appliedSpeed', 'audioFileSpeed', 'finalAudioDuration'` to `audioFields` in [`useProxyPreview.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useProxyPreview.js#L3-L5), enforced `preservesPitch = true` in [`VoiceSettings.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/VoiceSettings.jsx#L518-L530), and added `resolveSegmentAudioUrl` fallback on `▶ ស្តាប់សំឡេង` in [`ClipInspectorPanel.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/ClipInspectorPanel.jsx#L1380-L1410).
+- **Verification:**
+  - Added [`clip_speed_136x_playback.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/clip_speed_136x_playback.test.js): **3/3 PASS** (`22/22` across `clip_speed_136x_playback`, `hybrid_playback_engine`, `preview_playback_stability`, plus `5/5` in `clip_speed_tts.test.js`).
+  - `npm.cmd --prefix frontend run build`: **PASS (`1.42s`)**; `npm.cmd --prefix frontend run lint -- --quiet`: **0 errors**; `node --check backend/routes/audioRoutes.js`: **PASS**.
+
+## Active Environment
+- Backend (`localhost:5000`) & Frontend (`localhost:5175`); hard-refresh Browser (`Ctrl+Shift+R`) to test `#94` at `1.36x` (and `1.48x+` to clear `⚠`).
+
+## Next Steps
+- Hard refresh Browser (`Ctrl+Shift+R`) and test `#94` in `ep_34` (both Live Preview Play and `▶ ស្តាប់សំឡេង`).
+
+---
+
+### Previous: Simplify Live Preview & Audition Playback (Disable WebAudioScheduler Default + Direct HTML5 `<audio>` + Socket Cleanup) ✅
+- **Disabled `WebAudioScheduler` by default** in [`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js) (`useWebAudioScheduler ?? false`) so Live Preview uses the direct HTML5 `<audio>` pool (`syncSegmentAudiosAtTime`).
+- **Fixed `syncSegmentAudiosAtTime` & `playAudioElement`** ([`usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js), [`audioSyncUtils.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/audioSyncUtils.js)):
+  - Removed `isCrossfadeFadedOut` hard-silencing and restricted overlap crossfade strictly to brief tail overlaps (`<= 0.45s`) on `VOICE 1` (`trackRow === 0`), so overlapping `VOICE 1` + `VOICE 2` clips play cleanly together without hard-silencing.
+  - Enforced `seg.speed` (numeric + `'slow'`/`'fast'`/`'normal'`) with `preservesPitch = true` across browser prefixes, ensured `audio.muted = isKhmerMuted` (never left muted when `khmerVolume > 0`), and replaced errored pooled `<audio>` elements cleanly.
+  - Capped concurrent segment preloads to **max `2`** (`maxConcurrentPreloads = 2`) by tracking active `NETWORK_LOADING` elements in `segmentAudioPoolRef`.
+- **Fixed silent "ស្តាប់សំឡេង" button** ([`VoiceSettings.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/VoiceSettings.jsx), [`ClipInspectorPanel.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/ClipInspectorPanel.jsx)):
+  - Added `releaseSegmentAudio()` (`pause(); removeAttribute('src'); load();`) called before every new audition, on segment/voice switch, toggle-off, and unmount (also added `.load()` in `stopTestAudio()`).
+  - Direct HTML5 `new Audio()` audition (no `AudioContext`), `volume = 1.0`, `muted = false`, `playbackRate = seg.speed || 1.0`, `preservesPitch = true`, plus a `2000ms` stall watchdog & rejection handler that logs the exact error and resets `playingSegmentId` instead of staying stuck on green "កំពុងចាក់".
+  - Removed detached `new Audio()` variant preloader leak in `ClipInspectorPanel.jsx` and capped variant `fetch` with `AbortController` in `VoiceSettings.jsx`.
+- **Released Chrome HTTP/1.1 sockets cleanly** ([`VideoPlayerPreview.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx), [`mediaStream.js`](file:///e:/khmer_ai_dubbing_studio/backend/middleware/mediaStream.js)):
+  - Explicitly called `el.pause(); el.removeAttribute('src'); el.load();` before switching `<video>` and `cleanBgAudio` `src` (plus cleanup on `narrationAudioRef`), and synced `item.audio.muted` during live `khmerVolume` slider drags.
+  - Added `pipeFileStream()` in `backend/middleware/mediaStream.js` destroying file read streams immediately on `req.on('aborted')`, `req.on('close')`, `res.on('close')`, and stream errors across all 200/206 paths.
+- **Verification:**
+  - `npm.cmd --prefix frontend run build`: **PASS (`817ms`)**.
+  - `npm.cmd --prefix frontend run lint -- --quiet`: **0 errors** (`672` warnings).
+  - `node --check backend/middleware/mediaStream.js`: **PASS**.
+  - `node --test backend/tests/hybrid_playback_engine.test.js backend/tests/preview_playback_stability.test.js`: **19/19 PASS**; updated [`timeline_playback_stall_guard.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/timeline_playback_stall_guard.test.js) preload cap assertion to `maxConcurrentPreloads = 2`.
+
+## Active Environment
+- Backend (`localhost:5000`) & Frontend (`localhost:5175`); restart backend (`node server.js` if not auto-restarted by `safeWatch.js`) and hard-refresh Browser (`Ctrl+Shift+R`) to test clips `#27` & `#28` live.
+
+## Next Steps
+- Hard refresh Browser (`Ctrl+Shift+R`) and test Live Preview + single-clip "ស្តាប់សំឡេង" on `#27` and `#28`.
+
+---
+
+### Previous: Single-Clip Voice Switching Fire-and-Forget Background Queue + Auto-Retry ✅
+- Created [`voiceSwitchQueue.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/voiceSwitchQueue.js) (`createVoiceSwitchQueue`):
+  - Bounded parallelism (`VOICE_SWITCH_MAX_CONCURRENCY = 4`), `30s` per-attempt `AbortController` timeout (`VOICE_SWITCH_ATTEMPT_TIMEOUT_MS = 30000`), and smooth auto-retry backoff (`3s -> 5s -> 10s -> 15s -> 30s`, up to `10` attempts) while releasing concurrency slots during backoff waits.
+  - Per-segment latest-wins superseding (`enqueue` aborts prior in-flight request & clears retry/timeout timers for that clip) and full episode/project switch & unmount cleanup (`cancelAll`).
+- Updated [`useAudioDubbing.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useAudioDubbing.js):
+  - Added per-clip `pendingVoiceSwitches` `Map` state (keyed by `segmentId`), replaced stale-closure full-array replacement with functional per-segment patching (`patchTargetSegment`), removed revert-on-failure so the user's chosen voice/color/label is always preserved across retries, and wired `voiceSwitchQueueRef.current.cancelAll()` in `regenScope` cleanup.
+- Updated [`App.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/App.jsx) (including `MemoVoiceSettings` comparator), [`VoiceSettings.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/VoiceSettings.jsx), [`ClipInspectorPanel.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/ClipInspectorPanel.jsx), and [`TimelineTracksCanvas.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/timeline/TimelineTracksCanvas.jsx):
+  - Removed local `switchingVoiceTarget` lock for fire-and-forget voice switching across clips (`#136 -> #137 -> #138...`), added subtle per-clip `Retry #N` spinner badge + background `Queue N` indicator, and displayed `Retry #N` on timeline clips while retrying.
+- Verification:
+  - Added [`voice_switch_background_queue.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/voice_switch_background_queue.test.js): **5/5 PASS**.
+  - `npm.cmd --prefix frontend run lint -- --quiet`: **0 errors**; `npm.cmd --prefix frontend run build`: **PASS (`2.20s`)**.
+
+## Active Environment
+- Backend (`localhost:5000`) & Frontend (`localhost:5175`); hard-refresh browser (`Ctrl+Shift+R`) to test rapid-clicking `#136 -> #137 -> #138` live.
+
+## Next Steps
+- Test rapid-clicking multiple clips in Studio UI (`Ctrl+Shift+R` first).
+- Follow up on previous E2E items (`sanitizeEpisodeId` import in `backend/routes/videoRoutes.js`, `alimiter=limit=0.89` in `backend/services/ffmpegService.js`).
+
+---
+
+### Previous: Isolated 5-Minute Real E2E Verification (`test/test.mp4` 0:00–5:00, `93` segments) — 3 PASS / 2 FAIL 🔍
+- Tested all 4 stages + Compact + Final Export inside isolated temp series `e2e_verify_tmp_1796488198144` (cleaned up completely afterward; 55-episode production series untouched).
+- **Stage 1 (`1. Script ខ្មែរ` + `✨ ខ្លីចំអត្ថន័យ`) — FAIL (Pinyin leak):** `93/93` segments (`0` dropped/empty, `0` speaker-label leaks, `0` invalid timestamps, Compact 1:1 preserved), `5` Latin/Pinyin character names leaked (`Ma Tou`, `Wang Xin`, `Shen Mo`, `Shen`) because `stage6_generateModeSpecificScript.js:769-772` & `translationQuality.js:55-78` explicitly instruct Spaced Hanyu Pinyin. Bonus catch: `scriptRoutes.js:198` (`req.on('close')`) aborts direct `POST /api/generate-script` on Node 18+.
+- **Stage 2 (`2. សំឡេង AI` + Instant Speed + Loudness) — PASS:** `93/93` valid clips in `58.2s` (`TTS_CONCURRENCY=10`), metadata-only `1.0x -> 1.5x` took `63ms` with `0` TTS regen (`audioUrl` + SHA-256 untouched), 12-clip loudness spread `1.9 dB` RMS (`-23.37 dB` avg) / `2.1 LUFS` (`-20.72 LUFS` avg).
+- **Stage 3 (`3. Auto-Fit`) — PASS:** `22.25s`, fitted `18`, realigned `4`, `0` remaining overlaps, speed `1.0x–2.0x`, `0` zero-duration/invalid paths, master narration `299.23s` (`maxDb: -0.6 dB`).
+- **Stage 4 (`4. Clean BGM` — `UVR-MDX-NET-Inst_HQ_3.onnx` Subtitle-Hybrid) — PASS:** `394.3s` via Python `3.11.9` (`audio-separator`, `-14dB` suppression OFF); Gaps matched original 100% (`rmsDiff: 0.000 dB`, `corr: 0.999991`); Speech intervals reduced `250–3400Hz` by `-9.0 dB` while preserving bass (`-18.39 dB` vs `-15.92 dB`).
+- **Stage 5 (`Final Export Mix`) — FAIL:** `POST /api/render-video` crashed HTTP `500` (`ReferenceError: sanitizeEpisodeId is not defined` at `backend/routes/videoRoutes.js:417`, missing import at lines `5-12`). Direct `renderDubbedVideoWithDucking` completed in `19.5s` (`h264 1922x1080` + `aac stereo`, audible BGM `-12.34 dB` gaps + `-15.21 dB` speech), but `alimiter=limit=0.95` (`ffmpegService.js:456`) allowed `volumedetect max_volume: 0.0 dB` (`+0.7 dBFS` true peak).
+
+## Active Environment
+- Backend (`localhost:5000`, PID `9196`) & Frontend (`localhost:5175`) running; isolated temp project & separation cache removed.
+
+## Next Steps
+- Fix missing `sanitizeEpisodeId` import in `backend/routes/videoRoutes.js:5-12` (blocking all episode renders via `/api/render-video`).
+- Lower `alimiter=limit=0.95` to `0.89` (`-1.0 dBFS`) in `backend/services/ffmpegService.js:456` so AAC true-peak never hits `0.0 dB`.
+- Decide whether to keep Spaced Hanyu Pinyin character names or transliterate names to Khmer in `stage6_generateModeSpecificScript.js:769-772` & `translationQuality.js:55-78`.
+
+---
+
+### Previous: 3-Step Pipeline Upgrade: Translation Safety/Schema/Retries + Instant TTS Speed + Clean BGM SFX Floor ✅
+
+1. **Step 1 — Chinese-to-Khmer Translation Pipeline ([`geminiKeyManager.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/geminiKeyManager.js), [`geminiService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/geminiService.js), [`stage6_generateModeSpecificScript.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage6_generateModeSpecificScript.js)):**
+   - Added `GEMINI_SAFETY_SETTINGS_BLOCK_NONE` (`BLOCK_NONE` across Harassment, Hate Speech, Sexually Explicit, Dangerous Content) as default in `modelsProxy.generateContent` and explicitly in `geminiService.js` + `stage6_generateModeSpecificScript.js`.
+   - Added strict `responseSchema` (`STAGE6_BATCH_RESPONSE_SCHEMA`, `STAGE6_RETRY_RESPONSE_SCHEMA`, `STAGE6_SINGLE_RESPONSE_SCHEMA`) alongside `responseMimeType: 'application/json'`.
+   - Added exponential backoff on `429`/`503` in `geminiKeyManager.js` (429 pool rotation + single-key retry) and `geminiService.js` (`generateContentWithModelFallback`), plus up to `3` missing-line retry rounds (`MAX_MISSING_RETRY_ROUNDS = 3`) in `stage6_generateModeSpecificScript.js` before single-line rescue.
+2. **Step 2 — Instant CapCut-Style TTS Speed ([`useAudioDubbing.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useAudioDubbing.js), [`audioApi.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/audioApi.js), [`ttsService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ttsService.js), [`ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js)):**
+   - Removed `speed` / `rate` from `computeSegmentAudioSignature` cache key and `generateAudioApi` batch payload so TTS is synthesized & cached once at `1.0x`.
+   - Updated `handleUpdateVoiceSettings` so changing speed never sets `audioOutdated: true`; instead it updates `seg.speed` and timeline duration (`baseDuration / speed`) immediately while `usePlayerAudioSync.js` previews via `audio.playbackRate` + `preservesPitch = true`.
+   - Updated `buildSegmentMixFilterChain` and `createSynchronizedNarrationAudio` to apply `buildAtempoFilter(relativeSpeed)` during final FFmpeg narration/export.
+3. **Step 3 — Clean BGM / Demucs SFX Preservation ([`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py), [`ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js), [`projectStorage.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/projectStorage.js), [`useVideoRender.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useVideoRender.js)):**
+   - Added `0.10s` padding + interval merging in `_load_speech_intervals()`, raised `apply_speech_region_only_separation()` default crossfade to `150ms` (`0.15s`), and added modular `separate_vocals_stems()` dispatcher (`demucs` / future `audio-separator`).
+   - Raised default `duckingVolume` / `bgDuckVolume` from `0.15` to `0.40` (within `0.35–0.50` range) so fighting/action SFX remain audible under Khmer speech.
+4. **Verification:**
+   - `node --check` on all 5 modified backend JS files + `python -m py_compile backend/workers/demucs_worker.py`: **PASS**.
+   - `npx oxlint --quiet frontend/src`: **0 errors** (`656` warnings); `npm --prefix frontend run build`: **PASS (`1.60s`)**.
+   - `node --test` across `gemini_key_pool_and_504_retry.test.js`, `demucs_worker_defaults.test.js`, `tts_smart_skip_and_progress.test.js`, `hybrid_playback_engine.test.js`, `clip_speed_tts.test.js`: **49/49 PASS**.
+
+## Active Environment
+- Branch `chore/full-project-cleanup`.
+
+## Next Steps
+- Restart backend (`node server.js`) and hard-refresh Browser (`Ctrl+Shift+R`) to test all 3 improvements live on an episode.
+
+---
+
+### Previous: Switch Episode Card `⬇ SRT` Download from Khmer to Chinese SRT ✅
+
+1. **Change Applied ([`BatchEpisodeCard.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchEpisodeCard.jsx)):**
+   - Updated `handleDownloadEpisodeSrt` (`btn-ep-download-srt-${ep.id}`) so clicking `⬇ SRT` exports the original Chinese SRT (`c.sourceText || c.text`) as `EP<num>_chinese.srt` whenever Chinese source text is present (falling back to `c.existingKhmer` / `_khmer.srt` only when no Chinese text exists).
+   - Updated button tooltip to `"ទាញយក File .SRT ចិន របស់ភាគនេះ"`.
+2. **Verification:**
+   - `npx oxlint --quiet frontend/src/components/dashboard/BatchEpisodeCard.jsx`: **0 errors** (1 warning).
+   - `npm --prefix frontend run build`: **PASS (`656ms`)**.
+
+## Active Environment
+- Branch `chore/full-project-cleanup`.
+
+## Next Steps
+- Refresh Browser (`Ctrl+Shift+R`) and click `⬇ SRT` on an episode card to verify `EP<num>_chinese.srt` downloads cleanly.
+
+### Previous: Performance Phase 4 Complete: Unified SSE Progress + Canvas Waveform Renderer ✅
 
 1. **Unified Step Progress Over SSE (`/api/jobs/stream`) & Polling Elimination:**
    - Added [`stepProgressEvents.js`](file:///e:/khmer_ai_dubbing_studio/backend/utils/stepProgressEvents.js) (`150ms` throttled non-terminal delta emitter + immediate terminal status + scoped snapshot) and wired `step_progress` into [`jobRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/jobRoutes.js) (`GET /api/jobs/stream`), [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js) (Auto-Fit & TTS), [`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js) (Demucs), and [`ttsService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ttsService.js) (TTS batch).

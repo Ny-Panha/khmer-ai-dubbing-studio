@@ -176,7 +176,7 @@ function isCrossChunkOriginPair(cueA, cueB) {
 
 function normalizeChineseChars(str = '') {
   return String(str)
-    .replace(/[\s\r\n\t,，.。!！?？:：;；"'"'《》\(\)（）—\-_·、]/g, '')
+    .replace(/[\s\r\n\t,，.。!！?？:：;；"'"'《》「」『』【】〖〗〈〉〔〕［］｛｝\(\)（）—–\-_·、…⋯]/g, '')
     .trim();
 }
 
@@ -332,6 +332,172 @@ function isExactChineseSubtitleMatch(a = '', b = '') {
   const normA = normalizeChineseChars(a);
   const normB = normalizeChineseChars(b);
   return normA.length > 0 && normA === normB;
+}
+
+function getChineseLcsLength(a = '', b = '') {
+  let previous = new Array(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) {
+    const current = new Array(b.length + 1).fill(0);
+    for (let j = 1; j <= b.length; j++) {
+      current[j] = a[i - 1] === b[j - 1]
+        ? previous[j - 1] + 1
+        : Math.max(previous[j], current[j - 1]);
+    }
+    previous = current;
+  }
+  return previous[b.length];
+}
+
+function hasConflictingSemanticMarkers(a = '', b = '') {
+  const negationChars = ['不', '没', '沒', '别', '別', '非', '无', '無', '未', '莫'];
+  if (negationChars.some((char) => a.includes(char) !== b.includes(char))) return true;
+
+  const antonymPairs = [['上', '下'], ['左', '右'], ['前', '后'], ['大', '小'], ['多', '少'], ['早', '晚'], ['男', '女']];
+  if (antonymPairs.some(([left, right]) =>
+    (a.includes(left) && b.includes(right) && !b.includes(left)) ||
+    (a.includes(right) && b.includes(left) && !b.includes(right))
+  )) return true;
+
+  const pronounChars = ['你', '我', '他', '她', '它', '咱', '谁', '誰', '哪'];
+  const pronounsA = pronounChars.filter((char) => a.includes(char));
+  const pronounsB = pronounChars.filter((char) => b.includes(char));
+  if (pronounsA.length > 0 && pronounsB.length > 0 &&
+      !pronounsA.some((char) => pronounsB.includes(char))) return true;
+
+  const numberTokensA = a.match(/[0-9零〇一二两兩三四五六七八九十百千万萬亿億]+/g) || [];
+  const numberTokensB = b.match(/[0-9零〇一二两兩三四五六七八九十百千万萬亿億]+/g) || [];
+  return numberTokensA.length > 0 && numberTokensA.length === numberTokensB.length &&
+    numberTokensA.some((token, index) =>
+      !numberTokensB[index].includes(token) && !token.includes(numberTokensB[index])
+    );
+}
+
+function isFuzzyChineseOcrDuplicate(a = '', b = '') {
+  const normA = normalizeChineseChars(a);
+  const normB = normalizeChineseChars(b);
+  if (normA.length < 4 || normB.length < 4 ||
+      !/[\u3400-\u4dbf\u4e00-\u9fff]/.test(normA) ||
+      !/[\u3400-\u4dbf\u4e00-\u9fff]/.test(normB) ||
+      hasConflictingSemanticMarkers(normA, normB)) {
+    return false;
+  }
+
+  if (normA.includes(normB) || normB.includes(normA)) return true;
+  return getChineseLcsLength(normA, normB) / Math.max(normA.length, normB.length) >= 0.65;
+}
+
+function getOcrCueText(cue = {}) {
+  return String(cue.originalChineseText || cue.chineseText || cue.textZh || cue.text || '').trim();
+}
+
+function mergeFuzzyOcrCuePair(first, second) {
+  const firstText = getOcrCueText(first);
+  const secondText = getOcrCueText(second);
+  const firstStart = Number(first.startSec) || 0;
+  const secondStart = Number(second.startSec) || 0;
+  const firstEnd = Number(first.endSec) || firstStart;
+  const secondEnd = Number(second.endSec) || secondStart;
+  const firstNormLength = normalizeChineseChars(firstText).length;
+  const secondNormLength = normalizeChineseChars(secondText).length;
+  const preferSecond = secondNormLength > firstNormLength ||
+    (secondNormLength === firstNormLength &&
+      (shouldPreferFlickerReplacement(
+        firstText,
+        secondText,
+        Math.max(0, firstEnd - firstStart),
+        Math.max(0, secondEnd - secondStart)
+      ) || (isSingleCharOcrFlickerMatch(firstText, secondText) && secondEnd - secondStart > firstEnd - firstStart)));
+  const preferredCue = preferSecond ? second : first;
+  const preferredText = getOcrCueText(preferredCue);
+  const startSec = Math.min(firstStart, secondStart);
+  const endSec = Math.max(firstEnd, secondEnd);
+  const merged = {
+    ...first,
+    startSec,
+    endSec,
+    duration: parseFloat(Math.max(0.35, endSec - startSec).toFixed(2)),
+    textZh: preferredText,
+    originalChineseText: preferredText,
+    chineseText: preferredText,
+  };
+
+  if (typeof first.sourceStartSec === 'number' || typeof second.sourceStartSec === 'number') {
+    merged.sourceStartSec = Math.min(
+      typeof first.sourceStartSec === 'number' ? first.sourceStartSec : startSec,
+      typeof second.sourceStartSec === 'number' ? second.sourceStartSec : startSec
+    );
+  }
+  if (typeof first.sourceEndSec === 'number' || typeof second.sourceEndSec === 'number') {
+    merged.sourceEndSec = Math.max(
+      typeof first.sourceEndSec === 'number' ? first.sourceEndSec : endSec,
+      typeof second.sourceEndSec === 'number' ? second.sourceEndSec : endSec
+    );
+  }
+  if (Number.isFinite(first.frameCount) || Number.isFinite(second.frameCount)) {
+    merged.frameCount = (Number(first.frameCount) || 0) + (Number(second.frameCount) || 0);
+  }
+  if (first.genderVotes || second.genderVotes) {
+    merged.genderVotes = { ...(first.genderVotes || {}) };
+    for (const [gender, votes] of Object.entries(second.genderVotes || {})) {
+      merged.genderVotes[gender] = (merged.genderVotes[gender] || 0) + (Number(votes) || 0);
+    }
+  }
+  if (first.ocrConfidence === 'low' || second.ocrConfidence === 'low') {
+    merged.ocrConfidence = 'low';
+    merged.reviewNeeded = true;
+    merged.ocrDisagreement = true;
+    merged.uncertainOcr = true;
+  } else if (preferredCue.ocrConfidence) {
+    merged.ocrConfidence = preferredCue.ocrConfidence;
+  }
+  return merged;
+}
+
+function deduplicateFuzzyOcrCues(rawCues = [], { maxGapSec = 1.5, windowGapSec = 2.5 } = {}) {
+  if (!Array.isArray(rawCues) || rawCues.length < 2) {
+    return Array.isArray(rawCues) ? [...rawCues] : [];
+  }
+  const sorted = [...rawCues].sort((a, b) => (Number(a?.startSec) || 0) - (Number(b?.startSec) || 0));
+  const merged = [];
+  const gapBetween = (a, b) => (Number(b?.startSec) || 0) - (Number(a?.endSec ?? a?.startSec) || 0);
+  const canMerge = (a, b, maxGap) => gapBetween(a, b) <= maxGap &&
+    isFuzzyChineseOcrDuplicate(getOcrCueText(a), getOcrCueText(b));
+
+  for (let i = 0; i < sorted.length;) {
+    const current = sorted[i];
+    if (merged.length === 0) {
+      merged.push(current);
+      i += 1;
+      continue;
+    }
+
+    const previous = merged[merged.length - 1];
+    const next = sorted[i + 1];
+    const collapseWindow = next &&
+      gapBetween(previous, next) <= windowGapSec &&
+      canMerge(previous, next, windowGapSec) &&
+      (canMerge(previous, current, windowGapSec) || canMerge(current, next, windowGapSec));
+
+    if (collapseWindow) {
+      merged[merged.length - 1] = mergeFuzzyOcrCuePair(
+        mergeFuzzyOcrCuePair(previous, current),
+        next
+      );
+      i += 2;
+      continue;
+    }
+
+    if (canMerge(previous, current, maxGapSec)) {
+      merged[merged.length - 1] = mergeFuzzyOcrCuePair(previous, current);
+      i += 1;
+      continue;
+    }
+
+    merged.push(current);
+    i += 1;
+  }
+
+  return merged;
 }
 
 function computeNormalizedLevenshtein(s1 = '', s2 = '') {
@@ -1039,7 +1205,7 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
     maxGapSec: 0.75,
     dropNonSpokenMetadata: true,
   });
-  const sorted = [...preConsolidated].sort((a, b) => (a.startSec || 0) - (b.startSec || 0));
+  const sorted = deduplicateFuzzyOcrCues(preConsolidated);
   const deduped = [];
 
   const defGen = (defaultGender || 'male').toLowerCase() === 'female' ? 'female' : 'male';
@@ -1323,6 +1489,8 @@ module.exports = {
   isSingleCharOcrFlickerMatch,
   shouldPreferFlickerReplacement,
   isExactChineseSubtitleMatch,
+  isFuzzyChineseOcrDuplicate,
+  deduplicateFuzzyOcrCues,
   areChineseTextsEquivalent,
   CASCADE_VISION_MODELS,
   visionModelCooldownMap,

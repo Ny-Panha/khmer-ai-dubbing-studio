@@ -5,6 +5,7 @@ import {
   Clapperboard, Upload, Loader2, X, Volume2, VolumeX
 } from 'lucide-react';
 import { formatMinSec } from '../../utils/timestampUtils';
+import { resolveMediaUrl } from '../../utils/mediaUrls';
 
 function TimelineToolbar({
   selectedVideo,
@@ -78,10 +79,11 @@ function TimelineToolbar({
   const probeBrowserVideoDuration = (url) => new Promise((resolve) => {
     try {
       const v = document.createElement('video');
+      v.crossOrigin = 'anonymous';
       v.preload = 'metadata';
       v.onloadedmetadata = () => resolve(Number.isFinite(v.duration) ? v.duration : 0);
       v.onerror = () => resolve(0);
-      v.src = url;
+      v.src = resolveMediaUrl(url);
     } catch (_) {
       resolve(0);
     }

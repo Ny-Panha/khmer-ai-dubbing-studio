@@ -1,4 +1,5 @@
-import { parseTimeToSeconds } from './timestampUtils';
+import { parseTimeToSeconds } from './timestampUtils.js';
+import { resolveMediaUrl } from './mediaUrls.js';
 
 // Bounded LRU cache of real decoded waveform peaks keyed by [seriesId, episodeId, audioUrl, audioSignature].
 export const decodedPeaks = new Map();
@@ -6,9 +7,9 @@ const loadedEpisodes = new Map(); // `${seriesId}::${episodeId}` -> Promise<void
 
 export function resolveSegAudioUrl(seg) {
   if (!seg) return null;
-  if (typeof seg.audioUrl === 'string' && seg.audioUrl) return seg.audioUrl;
+  if (typeof seg.audioUrl === 'string' && seg.audioUrl) return resolveMediaUrl(seg.audioUrl);
   if (typeof seg.audioPath === 'string' && seg.audioPath) {
-    return `/uploads/${seg.audioPath.replace(/\\/g, '/').replace(/^.*uploads\//, '')}`;
+    return resolveMediaUrl(`/uploads/${seg.audioPath.replace(/\\/g, '/').replace(/^.*uploads\//, '')}`);
   }
   return null;
 }
@@ -66,6 +67,10 @@ export async function loadEpisodeWaveformPeaks(seriesId, episodeId, signal) {
   if (cached === true) return false;
   if (cached) {
     await cached;
+    if (signal?.aborted || loadedEpisodes.get(epCacheKey) === true) return false;
+    if (loadedEpisodes.get(epCacheKey) !== cached) {
+      return loadEpisodeWaveformPeaks(seriesId, episodeId, signal);
+    }
     return false;
   }
 
@@ -74,7 +79,10 @@ export async function loadEpisodeWaveformPeaks(seriesId, episodeId, signal) {
     try {
       const url = `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/waveform-peaks`;
       const res = await fetch(url, { signal, cache: 'no-store' });
-      if (!res.ok) return;
+      if (!res.ok) {
+        loadedEpisodes.delete(epCacheKey);
+        return;
+      }
       const data = await res.json();
       const peaksMap = data?.peaks;
       if (peaksMap && typeof peaksMap === 'object') {
@@ -97,16 +105,23 @@ export async function loadEpisodeWaveformPeaks(seriesId, episodeId, signal) {
   return hydratedAny;
 }
 
-async function persistEpisodeWaveformPeaks(seriesId, episodeId, batchMap) {
-  if (!seriesId || !episodeId || !batchMap || batchMap.size === 0) return;
+async function persistEpisodeWaveformPeaks(seriesId, episodeId, batchMap, signal) {
+  if (!seriesId || !episodeId || !batchMap || batchMap.size === 0 || signal?.aborted) return;
   try {
     const peaks = Object.fromEntries(batchMap.entries());
     await fetch(`/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/waveform-peaks`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ peaks }),
+      signal,
     });
   } catch (_) {}
+}
+function shouldPauseWaveformWork(signal, shouldPause) {
+  if (signal?.aborted || shouldPause?.()) return true;
+  return typeof window !== 'undefined' && Boolean(
+    window.__timelineIsPlaying || window.__timelineIsActiveScrubbing
+  );
 }
 
 export async function ensureWaveformPeaks({
@@ -117,20 +132,20 @@ export async function ensureWaveformPeaks({
   signal,
   onBatchReady = null,
   maxItems = Infinity,
-  concurrency = 4,
+  concurrency = 2,
+  shouldPause = null,
 }) {
   if (!seriesId || !episodeId || !Array.isArray(segments) || segments.length === 0) return;
-  if (signal?.aborted) return;
+  if (shouldPauseWaveformWork(signal, shouldPause)) return;
 
   const hydrated = await loadEpisodeWaveformPeaks(seriesId, episodeId, signal);
-  if (signal?.aborted) return;
+  if (shouldPauseWaveformWork(signal, shouldPause)) return;
   if (hydrated) onBatchReady?.();
 
   const ctx = getDecodeContext();
   if (!ctx) return;
 
   const visibleMissing = [];
-  const otherMissing = [];
   for (let idx = 0; idx < segments.length; idx++) {
     const seg = segments[idx];
     const url = resolveSegAudioUrl(seg);
@@ -141,12 +156,10 @@ export async function ensureWaveformPeaks({
     const end = seg.audioEndSec ?? seg.endSec ?? start + 3;
     if (end >= visibleRange.start && start <= visibleRange.end) {
       visibleMissing.push({ key, url });
-    } else {
-      otherMissing.push({ key, url });
     }
   }
 
-  const queue = [...visibleMissing, ...otherMissing].slice(0, maxItems);
+  const queue = visibleMissing.slice(0, maxItems);
   if (queue.length === 0) return;
 
   const newlyDecoded = new Map();
@@ -162,8 +175,8 @@ export async function ensureWaveformPeaks({
   let cursor = 0;
   const worker = async () => {
     while (cursor < queue.length && !signal?.aborted) {
-      if (typeof window !== 'undefined' && window.__timelineIsPlaying) {
-        await new Promise((r) => setTimeout(r, 250));
+      if (shouldPauseWaveformWork(signal, shouldPause)) {
+        await new Promise((r) => setTimeout(r, 100));
         continue;
       }
       const item = queue[cursor++];
@@ -172,9 +185,9 @@ export async function ensureWaveformPeaks({
         const res = await fetch(item.url, { signal, cache: 'force-cache', priority: 'low' });
         if (!res.ok || signal?.aborted) continue;
         const bytes = await res.arrayBuffer();
-        if (signal?.aborted) return;
+        if (shouldPauseWaveformWork(signal, shouldPause)) return;
         const buffer = await ctx.decodeAudioData(bytes);
-        if (signal?.aborted) return;
+        if (shouldPauseWaveformWork(signal, shouldPause)) return;
         const peaks = measurePeaks(buffer);
         setBoundedPeak(item.key, peaks);
         newlyDecoded.set(item.key, peaks);
@@ -195,9 +208,11 @@ export async function ensureWaveformPeaks({
   }
 
   if (newlyDecoded.size > 0 && !signal?.aborted) {
-    void persistEpisodeWaveformPeaks(seriesId, episodeId, newlyDecoded);
+    void persistEpisodeWaveformPeaks(seriesId, episodeId, newlyDecoded, signal);
   }
 }
+
+const MAX_BROWSER_DECODE_BYTES = 8 * 1024 * 1024; // Never download/decode 50-100MB raw Demucs WAVs on the main thread
 
 export async function ensureAudioUrlPeaks({
   key,
@@ -205,16 +220,35 @@ export async function ensureAudioUrlPeaks({
   binCount = 240,
   signal,
   onReady = null,
+  shouldPause = null,
 }) {
-  if (!key || !url || signal?.aborted) return;
+  if (!key || !url || shouldPauseWaveformWork(signal, shouldPause)) return;
   if (decodedPeaks.has(key)) return;
   const ctx = getDecodeContext();
   if (!ctx) return;
 
   try {
-    if (typeof window !== 'undefined' && window.__timelineIsPlaying) return;
+    // Skip browser-side full-file download/decode for huge uncompressed WAV stems (e.g. 50-100MB Demucs no_vocals.wav)
+    // which otherwise hog an HTTP/1.1 socket and stall the main thread during decodeAudioData.
+    const cleanPath = String(url).split('?')[0].toLowerCase();
+    if (cleanPath.endsWith('.wav')) {
+      const headRes = await fetch(url, { method: 'HEAD', signal, priority: 'low' });
+      if (shouldPauseWaveformWork(signal, shouldPause)) return;
+      const contentLen = Number(headRes.headers.get('content-length') || 0);
+      if (contentLen > MAX_BROWSER_DECODE_BYTES) {
+        setBoundedPeak(key, []);
+        return;
+      }
+    }
+    if (shouldPauseWaveformWork(signal, shouldPause)) return;
     const res = await fetch(url, { signal, cache: 'force-cache', priority: 'low' });
-    if (!res.ok || signal?.aborted) return;
+    if (!res.ok || shouldPauseWaveformWork(signal, shouldPause)) return;
+    const contentLen = Number(res.headers.get('content-length') || 0);
+    if (contentLen > MAX_BROWSER_DECODE_BYTES) {
+      try { await res.body?.cancel?.(); } catch (_) {}
+      setBoundedPeak(key, []);
+      return;
+    }
     const bytes = await res.arrayBuffer();
     if (signal?.aborted) return;
     const buffer = await ctx.decodeAudioData(bytes);
@@ -223,18 +257,4 @@ export async function ensureAudioUrlPeaks({
     setBoundedPeak(key, peaks);
     onReady?.();
   } catch (_) {}
-}
-
-export async function prefetchEpisodeWaveformPeaks(seriesId, episodeId, segments, signal) {
-  if (!seriesId || !episodeId || signal?.aborted) return;
-  if (typeof window !== 'undefined' && window.__timelineIsPlaying) return;
-  await ensureWaveformPeaks({
-    seriesId,
-    episodeId,
-    segments,
-    visibleRange: { start: 0, end: 180 },
-    signal,
-    maxItems: 16,
-    concurrency: 2,
-  });
 }

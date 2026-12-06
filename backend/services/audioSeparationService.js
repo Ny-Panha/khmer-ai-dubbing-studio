@@ -52,7 +52,7 @@ function computeDefaultCpuConfig(cpuCount = os.cpus().length, env = process.env,
 /**
  * Resolve separation speed/quality preset into concrete engine + Demucs/FFmpeg parameters.
  * Presets:
- * - 'turbo' (default): Multi-core Demucs (htdemucs or DEMUCS_FAST_MODEL=mdx_extra_q), overlap=0.1, shifts=0 (~3x-4x faster on CPU)
+ * - 'turbo' (default): audio-separator BS-RoFormer/MDX-Net when available, with Demucs fallback and subtitle-interval restoration
  * - 'studio': Max-quality Demucs (htdemucs, overlap=0.25, shifts=1, multi-core)
  * - 'ffmpeg_fast': Instant (~3-5s) stereo-bass-preserved center-vocal suppression via FFmpeg
  */
@@ -60,6 +60,11 @@ function resolveSeparationPresetConfig(preset = 'turbo', options = {}, env = pro
   const rawPreset = String(preset || options?.separationPreset || 'turbo').trim().toLowerCase();
   const separationPreset = ['turbo', 'studio', 'ffmpeg_fast', 'fight_sfx'].includes(rawPreset) ? rawPreset : 'turbo';
   const cpuConfig = computeDefaultCpuConfig(os.cpus().length, env, options?.jobs);
+  const resolveSuppression = (defaultValue) => (
+    options?.suppressResiduals === undefined || options?.suppressResiduals === null
+      ? defaultValue
+      : options.suppressResiduals !== false
+  );
 
   if (separationPreset === 'fight_sfx') {
     const model = options?.model || 'htdemucs';
@@ -69,6 +74,7 @@ function resolveSeparationPresetConfig(preset = 'turbo', options = {}, env = pro
       model,
       cacheModelKey: `${model}_fight_sfx`,
       sfxOnly: true,
+      suppressResiduals: resolveSuppression(true),
       overlap: options?.overlap !== undefined && options?.overlap !== null ? Number(options.overlap) : 0.1,
       shifts: options?.shifts !== undefined && options?.shifts !== null ? Number(options.shifts) : 0,
       segment: options?.segment !== undefined && options?.segment !== null ? Number(options.segment) : undefined,
@@ -85,6 +91,7 @@ function resolveSeparationPresetConfig(preset = 'turbo', options = {}, env = pro
       engine: 'ffmpeg_fast',
       model: 'ffmpeg_fast',
       cacheModelKey: 'ffmpeg_fast',
+      suppressResiduals: false,
       overlap: null,
       shifts: null,
       segment: null,
@@ -102,6 +109,7 @@ function resolveSeparationPresetConfig(preset = 'turbo', options = {}, env = pro
       engine: 'demucs',
       model,
       cacheModelKey: `${model}_studio`,
+      suppressResiduals: resolveSuppression(true),
       overlap: options?.overlap !== undefined && options?.overlap !== null ? Number(options.overlap) : 0.25,
       shifts: options?.shifts !== undefined && options?.shifts !== null ? Number(options.shifts) : 1,
       segment: options?.segment !== undefined && options?.segment !== null ? Number(options.segment) : undefined,
@@ -112,22 +120,17 @@ function resolveSeparationPresetConfig(preset = 'turbo', options = {}, env = pro
     };
   }
 
-  // Default: 'turbo' (mdx_extra preserves narrow-stereo drama BGM/piano/strings/ambience ~10-16dB better than htdemucs)
-  const allowedFastModels = ['htdemucs', 'mdx_extra_q', 'mdx_extra', 'htdemucs_ft'];
-  const envFastModel = env?.DEMUCS_FAST_MODEL && allowedFastModels.includes(String(env.DEMUCS_FAST_MODEL).trim())
-    ? String(env.DEMUCS_FAST_MODEL).trim()
-    : 'mdx_extra';
-  const model = options?.model || envFastModel;
-  const defaultSegment = model.toLowerCase().includes('htdemucs') ? undefined : 10;
+  const model = options?.model || 'htdemucs';
 
   return {
     separationPreset: 'turbo',
     engine: 'demucs',
     model,
-    cacheModelKey: model,
+    cacheModelKey: `${model}_voc_ft_clean_v4`,
+    suppressResiduals: resolveSuppression(false),
     overlap: options?.overlap !== undefined && options?.overlap !== null ? Number(options.overlap) : 0.1,
     shifts: options?.shifts !== undefined && options?.shifts !== null ? Number(options.shifts) : 0,
-    segment: options?.segment !== undefined && options?.segment !== null ? Number(options.segment) : defaultSegment,
+    segment: options?.segment !== undefined && options?.segment !== null ? Number(options.segment) : 7,
     jobs: cpuConfig.cpuJobs,
     threadsPerJob: cpuConfig.threadsPerJob,
     usableCores: cpuConfig.usableCores,
@@ -417,6 +420,11 @@ function resolvePythonBinary(env = process.env, platform = process.platform) {
       candidatePaths.push(path.join(env.LOCALAPPDATA, 'Programs', 'Python', ver, 'python.exe'));
     }
   }
+  if (isWin && env.USERPROFILE) {
+    for (const ver of ['Python311', 'Python310', 'Python312', 'Python313']) {
+      candidatePaths.push(path.join(env.USERPROFILE, 'AppData', 'Local', 'Programs', 'Python', ver, 'python.exe'));
+    }
+  }
 
   for (const p of candidatePaths) {
     if (fs.existsSync(p)) {
@@ -427,7 +435,14 @@ function resolvePythonBinary(env = process.env, platform = process.platform) {
 }
 
 function getSeparationCacheDir(audioPath, model = 'htdemucs', options = {}) {
-  const suppressResiduals = options?.suppressResiduals !== false;
+  const modelKey = String(model || '').toLowerCase();
+  const preset = String(options?.separationPreset || '').trim().toLowerCase();
+  const defaultSuppressResiduals = preset
+    ? preset === 'studio' || preset === 'fight_sfx'
+    : modelKey.includes('fight_sfx') || modelKey.endsWith('_studio');
+  const suppressResiduals = options?.suppressResiduals === undefined || options?.suppressResiduals === null
+    ? defaultSuppressResiduals
+    : options.suppressResiduals !== false;
   const isFightSfxModel = String(model || '').toLowerCase().includes('fight_sfx');
   // Isolate Fight SFX v3 (4-stem HPSS + non-speech SFX rescue) from legacy broken drums-only Fight SFX caches,
   // and isolate suppressResiduals=false from suppressResiduals=true so configs never collide.
@@ -474,10 +489,15 @@ function getSeparationCacheDir(audioPath, model = 'htdemucs', options = {}) {
 function findAnyCachedSeparationDir(audioPath, preferredPreset = null, options = {}) {
   const normalizedPreferred = preferredPreset ? String(preferredPreset).trim().toLowerCase() : null;
   const strict = Boolean(options?.strict && normalizedPreferred);
-  if (strict || normalizedPreferred === 'fight_sfx') {
-    const cfg = resolveSeparationPresetConfig(normalizedPreferred || 'fight_sfx', options);
+  const preferredConfig = resolveSeparationPresetConfig(normalizedPreferred || 'turbo', options);
+  const requestedSuppression = preferredConfig.suppressResiduals;
+  if (strict || normalizedPreferred === 'fight_sfx' || normalizedPreferred === 'turbo' || !normalizedPreferred) {
+    const cfg = resolveSeparationPresetConfig(normalizedPreferred || 'turbo', options);
     return {
-      cacheDir: getSeparationCacheDir(audioPath, cfg.cacheModelKey, options),
+      cacheDir: getSeparationCacheDir(audioPath, cfg.cacheModelKey, {
+        ...options,
+        suppressResiduals: cfg.suppressResiduals,
+      }),
       modelKey: cfg.cacheModelKey,
       separationPreset: cfg.separationPreset,
     };
@@ -486,13 +506,24 @@ function findAnyCachedSeparationDir(audioPath, preferredPreset = null, options =
   if (normalizedPreferred) {
     const cfg = resolveSeparationPresetConfig(normalizedPreferred, options);
     candidates.push(cfg.cacheModelKey);
+  } else {
+    candidates.push(resolveSeparationPresetConfig('turbo', options).cacheModelKey);
   }
   // Never include 'htdemucs_fight_sfx' in non-fight_sfx fallback candidates
-  for (const key of ['mdx_extra', 'htdemucs', 'htdemucs_studio', 'mdx_extra_q', 'ffmpeg_fast']) {
+  for (const key of ['htdemucs', 'mdx_extra', 'htdemucs_studio', 'mdx_extra_q', 'ffmpeg_fast']) {
     if (!candidates.includes(key)) candidates.push(key);
   }
   for (const modelKey of candidates) {
-    const dir = getSeparationCacheDir(audioPath, modelKey, options);
+    const candidateSuppression = modelKey === preferredConfig.cacheModelKey
+      ? requestedSuppression
+      : (options?.suppressResiduals === undefined || options?.suppressResiduals === null
+        ? (modelKey.toLowerCase().includes('fight_sfx') || modelKey.toLowerCase().endsWith('_studio'))
+        : options.suppressResiduals !== false);
+    if (candidateSuppression !== requestedSuppression) continue;
+    const dir = getSeparationCacheDir(audioPath, modelKey, {
+      ...options,
+      suppressResiduals: requestedSuppression,
+    });
     if (fs.existsSync(path.join(dir, 'no_vocals.wav'))) {
       const presetForKey = modelKey === 'ffmpeg_fast'
         ? 'ffmpeg_fast'
@@ -500,9 +531,16 @@ function findAnyCachedSeparationDir(audioPath, preferredPreset = null, options =
       return { cacheDir: dir, modelKey, separationPreset: presetForKey };
     }
   }
-  const fallbackKey = candidates[0] || 'mdx_extra';
+  const fallbackKey = candidates[0] || 'htdemucs';
   const fallbackPreset = normalizedPreferred ? resolveSeparationPresetConfig(normalizedPreferred, options).separationPreset : 'turbo';
-  return { cacheDir: getSeparationCacheDir(audioPath, fallbackKey, options), modelKey: fallbackKey, separationPreset: fallbackPreset };
+  return {
+    cacheDir: getSeparationCacheDir(audioPath, fallbackKey, {
+      ...options,
+      suppressResiduals: requestedSuppression,
+    }),
+    modelKey: fallbackKey,
+    separationPreset: fallbackPreset,
+  };
 }
 
 /**
@@ -983,7 +1021,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
     const separationPreset = presetConfig.separationPreset;
     const presetLabel = separationPreset === 'studio'
       ? 'Studio Quality'
-      : (separationPreset === 'fight_sfx' ? 'Fight SFX Only' : 'Demucs Turbo');
+      : (separationPreset === 'fight_sfx' ? 'Fight SFX Only' : 'Clean BGM Turbo');
 
     const initialLogs = [
       {
@@ -1015,15 +1053,29 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       '--model', model,
       '--device', device,
     ];
-    const isFightSfx = Boolean(presetConfig.sfxOnly || options.sfxOnly);
-    if (isFightSfx) {
-      args.push('--sfx_only');
-    } else {
-      const speechIntervalsJson = resolveEpisodeSpeechIntervalsJson(audioPath, options);
-      if (speechIntervalsJson) {
-        args.push('--speech_intervals_json', speechIntervalsJson);
+    if (separationPreset === 'turbo') {
+      args.push('--separator-backend', 'auto', '--subtitle-hybrid');
+      let intervalsJsonPath = null;
+      try {
+        if (Array.isArray(options.speechIntervals)) {
+          if (options.speechIntervals.length > 0) {
+            intervalsJsonPath = path.join(targetDir, 'subtitle_intervals.json');
+            fs.writeFileSync(intervalsJsonPath, JSON.stringify({ intervals: options.speechIntervals }), 'utf8');
+          }
+        } else {
+          intervalsJsonPath = resolveEpisodeSpeechIntervalsJson(audioPath, options);
+        }
+      } catch (intervalWriteError) {
+        finishDemucsWorkerAndProcessQueue();
+        reject(new Error(`Could not prepare subtitle speech intervals: ${intervalWriteError.message}`));
+        return;
+      }
+      if (intervalsJsonPath) {
+        args.push('--subtitle-intervals-json', intervalsJsonPath);
       }
     }
+    const isFightSfx = Boolean(presetConfig.sfxOnly || options.sfxOnly);
+    if (isFightSfx) args.push('--sfx_only');
     if (options.shifts !== undefined && options.shifts !== null) {
       args.push('--shifts', String(options.shifts));
     } else if (presetConfig.shifts !== undefined && presetConfig.shifts !== null) {
@@ -1043,8 +1095,10 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       ? String(options.jobs)
       : String(presetConfig.jobs);
     args.push('--jobs', cpuJobs);
-    if (options.suppressResiduals !== false) {
+    if (presetConfig.suppressResiduals) {
       args.push('--suppress_residuals');
+    } else {
+      args.push('--no-suppress-residuals');
     }
 
     const effectiveJobs = Math.max(1, Number(cpuJobs) || 1);
@@ -1054,6 +1108,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
 
     const optSummary = [
       `Preset: ${separationPreset}`,
+      `Residual suppression: ${presetConfig.suppressResiduals ? 'on' : 'off'}`,
       `Shifts: ${presetConfig.shifts}`,
       `Overlap: ${presetConfig.overlap}`,
       presetConfig.segment !== undefined ? `Segment: ${presetConfig.segment}` : null,
@@ -1119,6 +1174,9 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
     child.stderr.on('data', (d) => {
       const chunk = d.toString('utf8');
       stderrData += chunk;
+      if (chunk.toLowerCase().includes('audio-separator') || chunk.includes('pip install')) {
+        console.warn(`[AudioSeparation] ${chunk.trim()}`);
+      }
       // Demucs outputs progress percentage in stderr (e.g., "Separating track ... 45%")
       // BagOfModels (mdx_extra / mdx_extra_q / htdemucs_ft) emits 4 separate 0->100% bars;
       // normalize into a single smooth monotonic 1%->96% progress across all sub-models.
@@ -1251,6 +1309,9 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
               jobId,
               separationPreset,
               cacheModelKey: presetConfig.cacheModelKey,
+              suppressResiduals: presetConfig.suppressResiduals,
+              separatorBackend: parsed.separatorBackend || 'demucs',
+              audioProcessingVersion: parsed.audioProcessingVersion,
               updatedAt: Date.now(),
             }));
           } catch (_) {}
@@ -1324,7 +1385,7 @@ async function separateAudio(options = {}) {
   const separationPreset = presetConfig.separationPreset;
   const force = Boolean(options.force);
   const targetDir = options.outputDir || getSeparationCacheDir(audioPath, presetConfig.cacheModelKey, {
-    suppressResiduals: options.suppressResiduals,
+    suppressResiduals: presetConfig.suppressResiduals,
   });
   os_mkdir_p(targetDir);
   if (force) {
@@ -1376,7 +1437,9 @@ async function separateAudio(options = {}) {
 
     const validation = await validateDemucsStems(cachedVocals, cachedNoVocals, sourceDuration);
     if (validation.valid) {
-      const upgraded = await ensureCachedStemSfxRescued(cachedNoVocals, { sfxOnly: presetConfig.sfxOnly });
+      const upgraded = presetConfig.sfxOnly
+        ? await ensureCachedStemSfxRescued(cachedNoVocals, { sfxOnly: true })
+        : false;
       const finalNvSize = upgraded && fs.existsSync(cachedNoVocals)
         ? fs.statSync(cachedNoVocals).size
         : validation.noVocalsSizeBytes;
@@ -1653,8 +1716,8 @@ async function ensureCachedStemSfxRescued(noVocalsPath, options = {}) {
   }
   const cacheDir = path.dirname(resolvedNv);
   const vocalsPath = path.join(cacheDir, 'vocals.wav');
-  const markerPath = path.join(cacheDir, '.sfx_rescued_v5');
-  // Upgrade stems once to v5 speech-region-only (even if previously stamped with v1..v4).
+  const markerPath = path.join(cacheDir, '.sfx_rescued_v4');
+  // Fight SFX stems are rescued once; ordinary Turbo stems use the clean Nov 25 output unchanged.
   if (!fs.existsSync(vocalsPath) || fs.existsSync(markerPath)) {
     return false;
   }
@@ -1671,6 +1734,7 @@ async function ensureCachedStemSfxRescued(noVocalsPath, options = {}) {
   if (!fs.existsSync(workerScript)) return false;
 
   const isFightSfx = Boolean(options.sfxOnly) || normDir.endsWith('_htdemucs_fight_sfx') || path.basename(normDir) === 'htdemucs_fight_sfx';
+  if (!isFightSfx) return false;
   const pythonBin = resolvePythonBinary();
 
   const task = new Promise((resolve) => {

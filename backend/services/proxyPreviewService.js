@@ -40,7 +40,6 @@ function dependencies(input) {
 }
 
 function stemReference(ep, settings = {}) {
-  if (settings?.enableDemucs === false) return null;
   if (!(ep?.isDemucsDone || ep?.hasDemucs)) return null;
   const targetPreset = String(
     settings?.fightSfxOnly ? 'fight_sfx' : (settings?.separationPreset || ep?.separationPreset || 'turbo')
@@ -93,7 +92,7 @@ function status(seriesId, episodeId, id) {
   if (job.state === 'fresh' && Date.now() >= job.checkAfter) {
     job.checkAfter = Date.now() + 5000;
     try {
-      const ep = getSeriesMetadata(seriesId)?.episodes?.find(e => String(e.id) === episodeId);
+      const ep = getSeriesMetadata(seriesId, { skipHydration: true })?.episodes?.find(e => String(e.id) === episodeId);
       const jobSettings = job.input?.settings || {};
       if (!ep || stemReference(ep, jobSettings) !== job.stemReference || fingerprint(job.files) !== job.fingerprint) job.state = 'stale';
     } catch { job.state = 'stale'; }
@@ -206,9 +205,9 @@ function request(seriesId, episodeId, snapshot) {
     };
   }
 
-  let ep = getSeriesMetadata(seriesId)?.episodes?.find(e => String(e.id) === episodeId);
+  let ep = getSeriesMetadata(seriesId, { skipHydration: true })?.episodes?.find(e => String(e.id) === episodeId);
   if (!ep || !ep.video) {
-    ep = getSeriesMetadata(seriesId, { forceDisk: true })?.episodes?.find(e => String(e.id) === episodeId);
+    ep = getSeriesMetadata(seriesId, { forceDisk: true, skipHydration: true })?.episodes?.find(e => String(e.id) === episodeId);
   }
 
   const normalizeVideoRef = (url) => {
@@ -255,7 +254,7 @@ function request(seriesId, episodeId, snapshot) {
   const effectiveFightSfxOnly = Boolean(!settings?.youtubeSafeAudio && !customBgmRef && (settings?.fightSfxOnly || effectiveSeparationPreset === 'fight_sfx'));
   if (customBgmRef) {
     try { stem = mediaPath(customBgmRef); } catch (e) { /* missing custom bgm is non-fatal */ }
-  } else if (!snapshot?.settings?.youtubeSafeAudio && settings?.enableDemucs !== false) {
+  } else if (!snapshot?.settings?.youtubeSafeAudio) {
     try { stem = mediaPath(stemReference(ep, { ...settings, separationPreset: effectiveSeparationPreset, fightSfxOnly: effectiveFightSfxOnly })); } catch (e) { /* stem missing is non-fatal */ }
   }
   if (!Array.isArray(rawClips) || !Array.isArray(segments) || !settings ||
@@ -283,7 +282,7 @@ function request(seriesId, episodeId, snapshot) {
   const signature = fingerprint(files);
   const demucsModeTag = customBgmRef
     ? 'custombgm'
-    : (settings?.enableDemucs === false ? 'orig' : effectiveSeparationPreset);
+    : (stem ? effectiveSeparationPreset : 'orig');
   const cacheVersion = settings.youtubeSafeAudio ? 'proxy-6-ytsafe' : `proxy-6-${demucsModeTag}`;
   const id = crypto.createHash('sha256').update(cacheVersion).update(JSON.stringify(input)).update(signature).digest('hex');
   const existing = latest.get(dir);

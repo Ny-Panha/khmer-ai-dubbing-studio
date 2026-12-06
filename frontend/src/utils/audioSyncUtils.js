@@ -1,5 +1,6 @@
 import { parseTimeToSeconds } from './timestampUtils.js';
 import { getSegmentSpeedDraftPreviewKey } from './sliderDraftPreview.js';
+import { resolveMediaUrl } from './mediaUrls.js';
 
 export const ACOUSTIC_SAFETY_CUSHION_SEC = 0.045; // 45ms acoustic safety cushion (within 35ms–50ms)
 export const MIN_ACOUSTIC_SAFETY_CUSHION_SEC = 0.035; // 35ms hard floor protecting Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
@@ -16,23 +17,23 @@ export function resolveSegmentAudioUrl(segment, seriesId = null, episodeId = nul
   if (!ref) return null;
 
   const value = ref.trim();
-  if (/^https?:\/\//i.test(value)) return value;
+  if (/^https?:\/\//i.test(value)) return resolveMediaUrl(value);
 
   const normalized = value.replace(/\\/g, '/');
   const uploadsMarker = normalized.toLowerCase().lastIndexOf('/uploads/');
-  if (uploadsMarker >= 0) return normalized.slice(uploadsMarker);
-  if (normalized.toLowerCase().startsWith('/uploads/')) return normalized;
+  if (uploadsMarker >= 0) return resolveMediaUrl(normalized.slice(uploadsMarker));
+  if (normalized.toLowerCase().startsWith('/uploads/')) return resolveMediaUrl(normalized);
   if (/^[a-z]:\//i.test(normalized)) return null;
   if (normalized.startsWith('/')) return null;
-  if (normalized.startsWith('uploads/')) return `/${normalized}`;
+  if (normalized.startsWith('uploads/')) return resolveMediaUrl(`/${normalized}`);
 
   if (seriesId && episodeId && !normalized.includes('/')) {
-    return `/uploads/projects/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/audio/${normalized}`;
+    return resolveMediaUrl(`/uploads/projects/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/audio/${normalized}`);
   }
   if (seriesId && episodeId && normalized.startsWith('audio/')) {
-    return `/uploads/projects/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/${normalized}`;
+    return resolveMediaUrl(`/uploads/projects/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/${normalized}`);
   }
-  return `/uploads/${normalized}`;
+  return resolveMediaUrl(`/uploads/${normalized}`);
 }
 
 export function getEpisodeAudioPlaybackPlan({
@@ -46,30 +47,93 @@ export function getEpisodeAudioPlaybackPlan({
   if (audioBaked) return { mode: 'baked', segmentAudioUrls: [] };
   const activeSegments = (Array.isArray(segments) ? segments : [])
     .filter((segment) => !segment?.muted && !segment?.isMuted);
+  const isNonSpeechSegment = (segment) => Boolean(
+    segment?.skipTTS ||
+    segment?.ttsStatus === 'skipped_non_speech' ||
+    segment?.status === 'skipped_non_speech' ||
+    segment?.ttsStatus === 'empty_text'
+  );
+  const spokenSegments = activeSegments.filter((segment) => {
+    if (isNonSpeechSegment(segment)) return false;
+    const text = String(segment?.khmer || segment?.khmerText || segment?.khmerTranslatedText || segment?.text || '').trim();
+    const hasAudioRef = Boolean(
+      segment?.audioUrl || segment?.audioPath || segment?.audioFile || segment?.rawAudioPath || segment?.rawAudioFile
+    );
+    return Boolean(text || hasAudioRef || Number(segment?.audioDurationSec) > 0 || Number(segment?.finalAudioDuration) > 0);
+  });
   const hasMissingSegmentAudio = activeSegments.some((segment) => segment?.audioFileMissing);
   const segmentAudioUrls = activeSegments
     .filter((segment) => !segment?.audioFileMissing)
     .map((segment) => ({ segment, url: resolveSegmentAudioUrl(segment, seriesId, episodeId) }))
     .filter(({ url }) => url);
-  if (hasMissingSegmentAudio && audioGenerated && fullAudioUrl) {
+  const validSpokenSegments = spokenSegments
+    .filter((segment) => !segment?.audioFileMissing && Boolean(resolveSegmentAudioUrl(segment, seriesId, episodeId)));
+  const hasUnlinkedSpokenSegments = spokenSegments.length > 0 && validSpokenSegments.length < spokenSegments.length;
+  const hasMasterNarration = Boolean(fullAudioUrl) && (Boolean(audioGenerated) || Boolean(fullAudioUrl));
+
+  // Prefer Master Narration (fullAudioUrl) whenever it exists and any spoken segment is missing/unlinked
+  // so Studio Live Preview matches Export 100% instead of playing 2/123 clips and silencing the other 121.
+  if (hasMasterNarration && (hasMissingSegmentAudio || hasUnlinkedSpokenSegments)) {
     return { mode: 'master', audioUrl: fullAudioUrl, segmentAudioUrls: [] };
   }
   if (segmentAudioUrls.length > 0) return { mode: 'segments', segmentAudioUrls };
-  if (audioGenerated && fullAudioUrl) return { mode: 'master', audioUrl: fullAudioUrl, segmentAudioUrls: [] };
+  if (hasMasterNarration) return { mode: 'master', audioUrl: fullAudioUrl, segmentAudioUrls: [] };
   return { mode: 'silent', segmentAudioUrls: [] };
+}
+
+export function shouldPreferMasterNarration({
+  fullAudioUrl = null,
+  audioOutdated = false,
+  segments = [],
+  audioBaked = false,
+} = {}) {
+  if (!fullAudioUrl || audioOutdated || audioBaked) return false;
+  return !(Array.isArray(segments) && segments.some((segment) => segment?.audioOutdated || segment?.speedPending));
 }
 
 export function playAudioElement(audio, { muted = false, volume, playbackRate } = {}) {
   if (!audio || typeof audio.play !== 'function') return null;
   audio.muted = Boolean(muted);
   if (Number.isFinite(volume)) audio.volume = Math.min(1, Math.max(0, volume));
+  if ('preservesPitch' in audio) audio.preservesPitch = true;
+  if ('mozPreservesPitch' in audio) audio.mozPreservesPitch = true;
+  if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
   if (Number.isFinite(playbackRate) && playbackRate > 0) audio.playbackRate = playbackRate;
   return audio.play();
 }
 
+export function startSegmentAudioAtOffset(audio, activeItem, expectedOffset, playOptions = {}) {
+  if (!audio || !Number.isFinite(expectedOffset)) return null;
+
+  const naturalStart = Math.abs(expectedOffset) <= 0.055;
+  const resetTolerance = naturalStart ? 0.02 : 0.04;
+  const currentTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  const needsReset = audio.ended || (naturalStart
+    ? currentTime > expectedOffset + resetTolerance
+    : Math.abs(currentTime - expectedOffset) > 0.035);
+
+  if (needsReset && audio.readyState >= 1 && !audio.seeking) {
+    const maxPosition = Number.isFinite(audio.duration) && audio.duration > 0
+      ? Math.max(0, audio.duration - 0.02)
+      : expectedOffset;
+    try {
+      audio.currentTime = Math.max(0, Math.min(expectedOffset, maxPosition));
+    } catch (error) {
+      console.warn('Segment audio start seek notice:', error);
+    }
+  }
+
+  if (activeItem) activeItem.hasEnded = false;
+  return playAudioElement(audio, playOptions);
+}
+
 export function getSegmentRelativePlaybackRate(speed, fileSpeed = 1) {
-  const requestedSpeed = Number(speed);
   const sourceSpeed = Number(fileSpeed);
+  // 'normal' / empty speed means "keep the file's own baked speed" (relative rate 1.0), never slow down a 1.18x file.
+  const isDefaultSpeed = speed === 'normal' || speed === 'default' || speed === undefined || speed === null || speed === '';
+  const requestedSpeed = isDefaultSpeed
+    ? sourceSpeed
+    : (speed === 'slow' ? 0.75 : (speed === 'fast' ? 1.25 : Number(speed)));
   if (!Number.isFinite(requestedSpeed) || requestedSpeed <= 0 ||
       !Number.isFinite(sourceSpeed) || sourceSpeed <= 0) {
     return 1;
@@ -89,6 +153,7 @@ export function mergeSegmentSpeedAudioResult(currentSegment, speedResult) {
     'rawAudioFile',
     'audioFileSpeed',
     'audioFileDurationSec',
+    'baseAudioDurationSec',
     'rawAudioDurationSec',
     'naturalAudioDuration',
     'audioDurationSec',
@@ -324,7 +389,7 @@ export function computeSegmentAudioSyncTarget({
         : ((typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0) ? seg.rawAudioDur : segDur * safePlaybackRate)));
 
   const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
-  const effectiveSegEnd = (isTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec))
+  const effectiveSegEnd = (isTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > segStart + 0.05)
     ? seg.audioEndSec
     : (segStart + (trueAudioDuration / safePlaybackRate));
 

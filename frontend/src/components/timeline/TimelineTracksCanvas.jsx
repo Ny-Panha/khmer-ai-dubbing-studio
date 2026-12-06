@@ -4,6 +4,7 @@ import { formatTimecode, parseTimeToSeconds, formatMinSec } from '../../utils/ti
 import { findAssociatedSegmentIndices, resolveSegmentIsFemale, doesClipMatchSegment } from '../../utils/timelineUtils';
 import { isGapClip, isAdClip } from '../../utils/timelineOps';
 import { uploadVideoFile } from '../../services/api';
+import { resolveMediaUrl } from '../../utils/mediaUrls';
 import { decodedPeaks, waveformKey, storedPeaks, ensureWaveformPeaks, ensureAudioUrlPeaks } from '../../utils/waveformCache';
 import {
   getActiveDraftPreview,
@@ -206,12 +207,15 @@ const MemoizedVoiceWaveformBars = React.memo(function MemoizedVoiceWaveformBars(
   previous.peaksArray === next.peaksArray
 ));
 
+const loadedFilmstripThumbUrls = new Set();
+
 const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
   videoThumbnails,
   clipSrcStart,
   clipSrcEnd,
   totalDuration,
   clipWidth,
+  isPlaying = false,
 }) {
   if (!videoThumbnails || videoThumbnails.length === 0) {
     return <div className="filmstrip-placeholder-pattern" />;
@@ -225,10 +229,24 @@ const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
     const timeRatio = Math.max(0, Math.min(0.999, cellTime / safeTotalDur));
     const thumbIdx = Math.min(videoThumbnails.length - 1, Math.floor(timeRatio * videoThumbnails.length));
     const thumbSrc = getThumbUrl(videoThumbnails[thumbIdx]);
+    // Never fire new uncached thumb1s_*.jpg HTTP requests while playing — prevents starving
+    // <video> and segment <audio> clips on Chrome's 6-socket HTTP/1.1 localhost limit.
+    const canRenderImg = Boolean(thumbSrc && (!isPlaying || loadedFilmstripThumbUrls.has(thumbSrc)));
     return (
       <div key={fIdx} className="filmstrip-thumb-cell">
-        {thumbSrc ? (
-          <img src={thumbSrc} alt="frame" className="filmstrip-img" decoding="async" />
+        {canRenderImg ? (
+          <img
+            src={thumbSrc}
+            alt="frame"
+            className="filmstrip-img"
+            loading="lazy"
+            decoding="async"
+            fetchPriority="low"
+            onLoad={() => {
+              if (loadedFilmstripThumbUrls.size > 1500) loadedFilmstripThumbUrls.clear();
+              loadedFilmstripThumbUrls.add(thumbSrc);
+            }}
+          />
         ) : (
           <div className="filmstrip-placeholder-pattern" />
         )}
@@ -394,7 +412,10 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
   const overrunMarker = isOverrun ? ' ⚠️' : '';
   const overMarker = isOver ? (isOverrun ? overrunMarker : ` +${overSec.toFixed(1)}s`) : '';
   const trimMarker = (seg.audioTrimmed || seg.userTrimmed) ? ' ✂' : '';
-  const pendingMarker = isGeneratingVoice ? ' • ⏳ កំពុងបង្កើត...' : (!hasAudio ? ' • គ្មានសំឡេង' : '');
+  const voiceRetryCount = Number(seg.voiceSwitchRetryCount || 0);
+  const pendingMarker = isGeneratingVoice
+    ? (voiceRetryCount > 0 ? ` • ⏳ Retry #${voiceRetryCount}` : ' • ⏳ កំពុងបង្កើត...')
+    : (!hasAudio ? ' • គ្មានសំឡេង' : '');
   const khmerPreview = (seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || '').trim();
   const speakerGenderLabel = isFemale ? 'ស្រី' : 'ប្រុស';
   const cleanFallbackRoleLabel = isFemale ? 'តួស្រី' : 'តួប្រុស';
@@ -677,6 +698,7 @@ const MemoVideoClipItem = React.memo(function MemoVideoClipItem({
   pps,
   totalDuration,
   videoThumbnails,
+  isPlaying = false,
   isSelected,
   isLinked,
   isDragging,
@@ -801,6 +823,7 @@ const MemoVideoClipItem = React.memo(function MemoVideoClipItem({
                   clipSrcEnd={typeof clip.sourceEnd === 'number' ? clip.sourceEnd : endSec}
                   totalDuration={totalDuration}
                   clipWidth={clipWidth}
+                  isPlaying={isPlaying}
                 />
               )}
             </div>
@@ -837,6 +860,8 @@ function TimelineTracksCanvas({
   playheadX,
   currentTime,
   isPlaying = false,
+  isScrubbing = false,
+  videoRef = null,
   playheadRef = null,
   playheadTimeTextRef = null,
   setIsScrubbing,
@@ -918,8 +943,10 @@ function TimelineTracksCanvas({
   // Timeline Windowing: compute visible time range based on scrollLeft + container width
   const [visibleRange, setVisibleRange] = React.useState(() => ({
     start: 0,
-    end: 180,
+    end: 0,
   }));
+  const [videoSeeking, setVideoSeeking] = React.useState(false);
+  const [seekVersion, setSeekVersion] = React.useState(0);
 
   // UI-only trigger when browser metadata probes resolve true audio durations for legacy segments
   const [probedDurationTick, setProbedDurationTick] = React.useState(0);
@@ -943,7 +970,26 @@ function TimelineTracksCanvas({
   const activeBgmPeaksKey = activeBgmAudioUrl ? `bgm::${seriesId || ''}::${episodeId || ''}::${activeBgmAudioUrl}` : null;
 
   React.useEffect(() => {
-    if (isPlaying || !activeBgmAudioUrl || !activeBgmPeaksKey) return;
+    const video = videoRef?.current;
+    if (!video) return undefined;
+    const onSeeking = () => {
+      setVideoSeeking(true);
+      setSeekVersion((version) => version + 1);
+    };
+    const onSeeked = () => {
+      setVideoSeeking(false);
+      setSeekVersion((version) => version + 1);
+    };
+    video.addEventListener('seeking', onSeeking);
+    video.addEventListener('seeked', onSeeked);
+    return () => {
+      video.removeEventListener('seeking', onSeeking);
+      video.removeEventListener('seeked', onSeeked);
+    };
+  }, [videoRef, episodeId]);
+
+  React.useEffect(() => {
+    if (isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking || !activeBgmAudioUrl || !activeBgmPeaksKey) return;
     if (decodedPeaks.has(activeBgmPeaksKey)) return;
     const controller = new AbortController();
     void ensureAudioUrlPeaks({
@@ -952,13 +998,25 @@ function TimelineTracksCanvas({
       binCount: 240,
       signal: controller.signal,
       onReady: refreshPeaks,
+      shouldPause: () => Boolean(
+        isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking
+      ),
     });
     return () => controller.abort();
-  }, [isPlaying, activeBgmAudioUrl, activeBgmPeaksKey]);
+  }, [isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, activeBgmAudioUrl, activeBgmPeaksKey]);
   React.useEffect(() => {
-    if (isPlaying || !seriesId || !episodeId || !scriptSegments?.length) return;
+    if (
+      isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking ||
+      !seriesId || !episodeId || !scriptSegments?.length ||
+      visibleRange.end <= visibleRange.start ||
+      (typeof window !== 'undefined' && (window.__timelineIsPlaying || window.__timelineIsActiveScrubbing))
+    ) return;
     const controller = new AbortController();
     const { signal } = controller;
+    const shouldPause = () => Boolean(
+      isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking ||
+      (typeof window !== 'undefined' && (window.__timelineIsPlaying || window.__timelineIsActiveScrubbing))
+    );
     const rafId = typeof requestAnimationFrame !== 'undefined'
       ? requestAnimationFrame(() => {
           void ensureWaveformPeaks({
@@ -968,6 +1026,8 @@ function TimelineTracksCanvas({
             visibleRange,
             signal,
             onBatchReady: refreshPeaks,
+            concurrency: 2,
+            shouldPause,
           });
         })
       : null;
@@ -980,6 +1040,8 @@ function TimelineTracksCanvas({
             visibleRange,
             signal,
             onBatchReady: refreshPeaks,
+            concurrency: 2,
+            shouldPause,
           });
         }, 0)
       : null;
@@ -988,10 +1050,10 @@ function TimelineTracksCanvas({
       if (rafId !== null && typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(rafId);
       if (timer !== null) clearTimeout(timer);
     };
-  }, [episodeId, seriesId, scriptSegments, isPlaying, visibleRange]);
+  }, [episodeId, seriesId, scriptSegments, isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, visibleRange]);
 
   React.useEffect(() => {
-    if (isPlaying || !scriptSegments || scriptSegments.length === 0 || typeof Audio === 'undefined') return;
+    if (isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking || !scriptSegments || scriptSegments.length === 0 || typeof Audio === 'undefined') return;
     let cancelled = false;
 
     const scheduleFlush = () => {
@@ -1035,6 +1097,7 @@ function TimelineTracksCanvas({
         activeCount++;
 
         const audio = new Audio();
+        audio.crossOrigin = 'anonymous';
         active.set(url, audio);
         audio.preload = 'metadata';
 
@@ -1055,7 +1118,7 @@ function TimelineTracksCanvas({
 
         audio.onloadedmetadata = () => finalize(audio.duration);
         audio.onerror = () => finalize(null);
-        audio.src = url;
+        audio.src = resolveMediaUrl(url);
       }
     };
 
@@ -1070,7 +1133,7 @@ function TimelineTracksCanvas({
         PROBED_AUDIO_PENDING.delete(url);
       }
     };
-  }, [scriptSegments, visibleRange.start, visibleRange.end]);
+  }, [isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, scriptSegments, visibleRange.start, visibleRange.end]);
 
   React.useEffect(() => {
     const container = scrollContainerRef?.current || rootRef.current?.parentElement;
@@ -1528,6 +1591,7 @@ function TimelineTracksCanvas({
         pps={pps}
         totalDuration={totalDuration}
         videoThumbnails={videoThumbnails}
+        isPlaying={isPlaying}
         isSelected={isSelected}
         isLinked={isLinked}
         isDragging={isDragging}
@@ -2085,6 +2149,7 @@ function areTimelineTracksCanvasPropsEqual(prev, next) {
 
   // Re-render when play/pause toggles, or when clips, segments, or settings actually change
   if (prev.isPlaying !== next.isPlaying) return false;
+  if (prev.isScrubbing !== next.isScrubbing || prev.videoRef !== next.videoRef) return false;
 
   // NOTE: currentTime, playheadX, and callback handlers are deliberately excluded here because
   // playhead position and timecode text are updated smoothly on hardware GPU via direct requestAnimationFrame

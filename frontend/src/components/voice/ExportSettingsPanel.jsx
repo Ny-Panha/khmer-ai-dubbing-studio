@@ -4,6 +4,7 @@ import {
   CheckCircle2, ShieldCheck, Image, Upload, Tv, Trash2, VolumeX
 } from 'lucide-react';
 import { resolveDefaultAspectRatio, sanitizeAspectRatio } from '../../utils/projectStorage';
+import { resolveMediaUrl } from '../../utils/mediaUrls';
 import SmoothRangeSlider from '../common/SmoothRangeSlider';
 
 function ExportSettingsPanel({
@@ -804,7 +805,8 @@ function ExportSettingsPanel({
                   }}>
                     {settings?.sponsorVideoUrl ? (
                       <video
-                        src={settings.sponsorVideoUrl}
+                        src={resolveMediaUrl(settings.sponsorVideoUrl)}
+                        crossOrigin="anonymous"
                         autoPlay
                         loop
                         muted

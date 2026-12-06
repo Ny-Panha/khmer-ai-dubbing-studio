@@ -9,6 +9,12 @@ const { GoogleGenAI } = require('@google/genai');
 const { geminiQuotaTracker } = require('./geminiQuotaTracker');
 
 const GEMINI_KEY_ENV_REGEX = /^GEMINI_API_KEYS?$|^GEMINI_API_KEY_?\d+$/;
+const GEMINI_SAFETY_SETTINGS_BLOCK_NONE = [
+  { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
+];
 let liveDotenvPaths = [];
 let liveDotenvStatCache = new Map();
 let managedEnvKeys = new Set();
@@ -462,9 +468,17 @@ function createSmartGenAIClient(initialKeyInput = null) {
             if (quotaAttempts >= pool.getKeyCount()) {
               throw err;
             }
+            const backoffMs = Math.min(250 * Math.pow(2, quotaAttempts - 1), 3200);
             pool.rotateKey(err.message || `429 ${errorLabel}`);
-            await new Promise((r) => setTimeout(r, 200));
+            await new Promise((r) => setTimeout(r, backoffMs));
             continue;
+          } else {
+            quotaAttempts++;
+            if (quotaAttempts <= 2) {
+              const backoffMs = 300 * Math.pow(2, quotaAttempts - 1);
+              await new Promise((r) => setTimeout(r, backoffMs));
+              continue;
+            }
           }
         }
 
@@ -477,8 +491,18 @@ function createSmartGenAIClient(initialKeyInput = null) {
   // Dynamic Models Proxy
   const modelsProxy = {
     async generateContent(args) {
-      return await runWithPool((client) => client.models.generateContent(args), {
-        getModel: () => args?.model || null,
+      const effectiveArgs =
+        args && typeof args === 'object' && !args?.config?.safetySettings
+          ? {
+              ...args,
+              config: {
+                ...(args.config || {}),
+                safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE,
+              },
+            }
+          : args;
+      return await runWithPool((client) => client.models.generateContent(effectiveArgs), {
+        getModel: () => effectiveArgs?.model || null,
         errorLabel: 'Quota Exceeded',
       });
     },
@@ -533,6 +557,7 @@ function createSmartGenAIClient(initialKeyInput = null) {
 }
 
 module.exports = {
+  GEMINI_SAFETY_SETTINGS_BLOCK_NONE,
   extractAllGeminiKeys,
   registerLiveDotenvFiles,
   resetLiveDotenvFiles,

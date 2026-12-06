@@ -211,9 +211,17 @@ export function useScriptWorkflow({
         const isDuplicate = jobErr.status === 409 || jobErr.data?.code === 'DUPLICATE_ACTIVE_JOB';
         if (isDuplicate) {
           const existingJobId = jobErr.data?.existingJobId;
+          const isTrackableJob =
+            existingJobId &&
+            !jobErr.data?.isVirtualLock &&
+            existingJobId !== 'direct_lock' &&
+            existingJobId !== 'episode_lock' &&
+            existingJobId !== 'active' &&
+            existingJobId !== 'direct_worker' &&
+            !String(existingJobId).startsWith('lock_');
           console.warn(`[useScriptWorkflow] Active job detected (#${existingJobId}). Preventing direct pipeline race condition.`);
           
-          if (existingJobId && existingJobId !== 'direct_lock' && !existingJobId.startsWith('lock_')) {
+          if (isTrackableJob) {
             // Re-bind to monitor the existing active job instead of causing concurrency conflicts
             activeJobId = existingJobId;
             setScriptStage(`មាន Job កំពុងដំណើរការ (#${activeJobId})។ កំពុងភ្ជាប់ទៅតាមដាន...`);

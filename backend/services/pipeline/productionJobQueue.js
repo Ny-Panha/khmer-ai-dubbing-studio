@@ -269,6 +269,7 @@ class ProductionJobQueue {
         err.code = 'DUPLICATE_ACTIVE_JOB';
         err.existingJobId = active?.jobId || 'episode_lock';
         err.status = active?.status || 'running';
+        err.isVirtualLock = Boolean(active?.isVirtualLock);
         err.httpStatus = 409;
         throw err;
       }
@@ -436,6 +437,7 @@ class ProductionJobQueue {
         err.code = 'DUPLICATE_ACTIVE_JOB';
         err.existingJobId = activeJob?.jobId || 'active';
         err.status = activeJob?.status || 'running';
+        err.isVirtualLock = Boolean(activeJob?.isVirtualLock);
         err.httpStatus = 409;
         throw err;
       }

@@ -1,6 +1,7 @@
 import React, { useRef, useEffect, useState } from 'react';
 import './SponsorOverlay.css';
 import { subscribeDraftPreview } from '../../utils/sliderDraftPreview';
+import { resolveMediaUrl } from '../../utils/mediaUrls';
 
 const SPONSOR_DRAFT_KEYS = ['sponsorScale', 'sponsorChromaSimilarity'];
 
@@ -343,7 +344,8 @@ export default function SponsorOverlay({
         {/* Hidden source video element providing playback & frames (offscreen opacity:0 so Chromium decodes frames while paused) */}
         <video
           ref={videoRef}
-          src={sponsorVideoUrl}
+          src={resolveMediaUrl(sponsorVideoUrl)}
+          crossOrigin="anonymous"
           preload="auto"
           loop
           playsInline
@@ -374,7 +376,8 @@ export default function SponsorOverlay({
           />
         ) : (
           <video
-            src={sponsorVideoUrl}
+            src={resolveMediaUrl(sponsorVideoUrl)}
+            crossOrigin="anonymous"
             autoPlay
             loop
             playsInline

@@ -1,7 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { ChevronDown, ChevronRight, Users, Scissors, Volume2, Sparkles } from 'lucide-react';
-import { parseTimeToSeconds } from '../../utils/timestampUtils';
-import { resolveSegmentAtTime } from '../../utils/timelineUtils';
+import { buildSpeakingIntervals, findIntervalAtTime } from '../../utils/speechIntervals';
 import { subscribeDraftPreview } from '../../utils/sliderDraftPreview';
 
 import { resolveSegmentGender } from '../../utils/voiceCatalog';
@@ -11,6 +10,7 @@ import { getSegmentRelativePlaybackRate } from '../../utils/audioSyncUtils';
 import AudioDuckingPanel from './AudioDuckingPanel';
 import ExportSettingsPanel from './ExportSettingsPanel';
 import { resolveEpisodeBgmForPreset } from '../dashboard/geminiRouteHelpers';
+import { resolveMediaUrl } from '../../utils/mediaUrls';
 import './VoiceSettings.css';
 
 const DEFAULT_SUPPORTED_VOICES = [
@@ -83,6 +83,7 @@ export default function VoiceSettings({
   isRescanningCharacters = false,
   rescanCharactersFeedback = null,
   onUpdateSegmentVoice = null,
+  pendingVoiceSwitches = null,
   onUpdateSegmentSpeed = null,
   selectedSegmentId = null,
   onSelectSegment = null,
@@ -196,15 +197,18 @@ export default function VoiceSettings({
 
   const selectedSegment = selectedSegmentIndex !== -1 ? scriptData.segments[selectedSegmentIndex] : null;
 
-  // Preload available voice variants for the currently selected clip only
+  // Preload at most 2 voice variants for the currently selected clip, aborting on switch
   useEffect(() => {
-    if (!selectedSegment?.voiceAudioVariants) return;
-    const variants = selectedSegment.voiceAudioVariants;
-    Object.values(variants).forEach((v) => {
-      if (v?.audioUrl) {
-        fetch(v.audioUrl, { cache: 'force-cache' }).catch(() => {});
-      }
+    if (!selectedSegment?.voiceAudioVariants) return undefined;
+    const controller = new AbortController();
+    const variantUrls = Object.values(selectedSegment.voiceAudioVariants)
+      .map((v) => v?.audioUrl)
+      .filter(Boolean)
+      .slice(0, 2);
+    variantUrls.forEach((url) => {
+      fetch(url, { cache: 'force-cache', signal: controller.signal }).catch(() => {});
     });
+    return () => controller.abort();
   }, [selectedSegment?.id, selectedSegment?.voiceAudioVariants]);
 
   // When video is playing, avoid thrashing selectedSegmentId to prevent layout freezes and stuttering.
@@ -362,8 +366,7 @@ export default function VoiceSettings({
     if (segmentAudioRef.current && playingSegmentId !== null) {
       const currentId = String(selectedSegment?.id ?? selectedSegmentIndex);
       if (String(playingSegmentId) !== currentId) {
-        segmentAudioRef.current.pause();
-        segmentAudioRef.current.removeAttribute('src');
+        releaseSegmentAudio();
         setPlayingSegmentId(null);
       }
     }
@@ -459,15 +462,19 @@ export default function VoiceSettings({
   const handleClipVoiceChange = useCallback(async (segIdOrIndex, newVoiceId, targetIndex = null) => {
     if (onUpdateSegmentVoice) {
       const effectiveIndex = typeof targetIndex === 'number' ? targetIndex : selectedSegmentIndex;
-      const seg = scriptData?.segments?.[effectiveIndex];
-      const segKey = String(seg?.id ?? effectiveIndex);
+      const liveSegs = segmentsRef.current || scriptData?.segments || [];
+      const seg = liveSegs[effectiveIndex] || liveSegs.find((s, idx) => String(s?.id ?? idx) === String(segIdOrIndex));
+      const segKey = String(seg?.id ?? segIdOrIndex ?? effectiveIndex);
+      const scopeAtStart = regenScope;
       const requestSeq = (voiceSwitchSeqRef.current[segKey] || 0) + 1;
       voiceSwitchSeqRef.current[segKey] = requestSeq;
-      const isCurrentRequest = () => voiceSwitchSeqRef.current[segKey] === requestSeq;
+      const isCurrentRequest = () => (
+        voiceSwitchSeqRef.current[segKey] === requestSeq &&
+        activeRegenScopeRef.current === scopeAtStart
+      );
       const wasPlaying = String(playingSegmentId) === String(seg?.id ?? effectiveIndex);
       if (wasPlaying && segmentAudioRef.current) {
-        segmentAudioRef.current.pause();
-        segmentAudioRef.current.removeAttribute('src');
+        releaseSegmentAudio();
         setPlayingSegmentId(null);
       }
       const activeSpeed = seg?.userCustomSpeed ? seg.speed : (settings?.speed || 'normal');
@@ -507,31 +514,23 @@ export default function VoiceSettings({
         throw error;
       }
     }
-  }, [onUpdateSegmentVoice, selectedSegmentIndex, scriptData?.segments, settings?.speed, playingSegmentId, playSegmentAudio]);
+  }, [onUpdateSegmentVoice, selectedSegmentIndex, scriptData?.segments, settings?.speed, playingSegmentId, playSegmentAudio, regenScope]);
 
-  const handleClipSpeedChange = useCallback(async (segIdOrIndex, newSpeed, targetIndex = null) => {
-    if (onUpdateSegmentSpeed) {
-      const effectiveIndex = typeof targetIndex === 'number' ? targetIndex : selectedSegmentIndex;
-      const segment = scriptData?.segments?.[effectiveIndex];
-      const hasExistingAudio = Boolean(segment?.audioUrl || segment?.audioPath || segment?.audioFile);
-      if (!hasExistingAudio) setRegeneratingId(segIdOrIndex);
-      try {
-        const res = await onUpdateSegmentSpeed(segIdOrIndex, newSpeed, true, effectiveIndex);
-        if (res && res.audioUrl) {
-          const fileSpeed = Number(res.audioFileSpeed || res.appliedSpeed || 1);
-          const speed = Number(res.speed || res.appliedSpeed || fileSpeed);
-          playSegmentAudio(
-            res.audioUrl,
-            segIdOrIndex,
-            false,
-            getSegmentRelativePlaybackRate(speed, fileSpeed)
-          );
-        }
-      } finally {
-        if (!hasExistingAudio) setRegeneratingId(null);
-      }
+  const handleClipSpeedChange = useCallback((segIdOrIndex, newSpeed, targetIndex = null) => {
+    if (!onUpdateSegmentSpeed) return;
+    const effectiveIndex = typeof targetIndex === 'number' ? targetIndex : selectedSegmentIndex;
+    const segment = scriptData?.segments?.[effectiveIndex];
+    const fileSpeed = Number(segment?.audioFileSpeed || segment?.appliedSpeed || 1);
+    if (String(playingSegmentId) === String(segIdOrIndex) && segmentAudioRef.current) {
+      if ('preservesPitch' in segmentAudioRef.current) segmentAudioRef.current.preservesPitch = true;
+      if ('mozPreservesPitch' in segmentAudioRef.current) segmentAudioRef.current.mozPreservesPitch = true;
+      if ('webkitPreservesPitch' in segmentAudioRef.current) segmentAudioRef.current.webkitPreservesPitch = true;
+      segmentAudioRef.current.playbackRate = getSegmentRelativePlaybackRate(newSpeed, fileSpeed);
     }
-  }, [onUpdateSegmentSpeed, selectedSegmentIndex, scriptData?.segments]);
+
+    Promise.resolve(onUpdateSegmentSpeed(segIdOrIndex, newSpeed, false, effectiveIndex))
+      .catch((error) => console.warn('[AudioPlayback] Failed to apply clip speed:', error));
+  }, [onUpdateSegmentSpeed, selectedSegmentIndex, scriptData?.segments, playingSegmentId]);
 
   // Verified voices list with safe fallback
   const allVoices = (voiceCatalog?.voices && voiceCatalog.voices.length > 0)
@@ -575,6 +574,7 @@ export default function VoiceSettings({
   const voiceGainNodeRef = useRef(null);
   const bgGainNodeRef = useRef(null);
   const segmentAudioRef = useRef(null);
+  const segmentAudioStallTimerRef = useRef(null);
   const liveTestDuckRef = useRef(null);
   const liveTestKhmerRef = useRef(null);
 
@@ -584,8 +584,13 @@ export default function VoiceSettings({
     ? activeEpisode.separationPreset
     : 'turbo';
   const resolvedCleanBgm = resolveEpisodeBgmForPreset(activeEpisode, desiredCleanPreset);
-  const cleanBgmCandidate = settings?.enableDemucs ? (resolvedCleanBgm?.bgmAudioUrl || null) : null;
-  const bgUrl = customBgmCandidate || cleanBgmCandidate || (selectedVideo ? selectedVideo.videoUrl : null);
+  const cleanBgmCandidate = !settings?.youtubeSafeAudio ? (resolvedCleanBgm?.bgmAudioUrl || null) : null;
+  const bgUrl = customBgmCandidate || cleanBgmCandidate ||
+    (settings?.youtubeSafeAudio ? null : (selectedVideo ? selectedVideo.videoUrl : null));
+  const speakingIntervals = useMemo(
+    () => buildSpeakingIntervals(scriptData?.segments),
+    [scriptData?.segments]
+  );
   const latestSettingsRef = useRef(settings);
   latestSettingsRef.current = settings;
 
@@ -594,7 +599,7 @@ export default function VoiceSettings({
     const hasCustomLoop = Boolean(cur.enableCustomBgm && cur.customBgmUrl);
     const isYtSafe = Boolean(cur.youtubeSafeAudio && !hasCustomLoop);
     const duckVal = duckOverride !== null && Number.isFinite(Number(duckOverride))
-      ? Math.max(0, Math.min(1, Number(duckOverride)))
+      ? Math.max(0, Math.min(2, Number(duckOverride)))
       : (liveTestDuckRef.current !== null ? liveTestDuckRef.current : (cur.duckingVolume !== undefined ? Number(cur.duckingVolume) : 0.15));
     const khmerVal = khmerOverride !== null && Number.isFinite(Number(khmerOverride))
       ? Math.max(0, Math.min(2.0, Number(khmerOverride)))
@@ -611,14 +616,24 @@ export default function VoiceSettings({
       voiceAudioRef.current.volume = Math.min(1.0, Math.max(0, khmerVal));
     }
 
-    if (bgAudioRef.current) {
-      const effectiveDuck = isYtSafe ? 0 : duckVal;
-      bgAudioRef.current.muted = effectiveDuck <= 0.001;
-      bgAudioRef.current.volume = Math.min(1.0, Math.max(0, effectiveDuck));
-    }
-    if (bgGainNodeRef.current) {
-      bgGainNodeRef.current.gain.value = isYtSafe ? 0 : duckVal;
-    }
+    const setTestElementGain = (element, gainNode, gain) => {
+      if (!element) return;
+      const effectiveGain = isYtSafe ? 0 : Math.max(0, Math.min(2, Number(gain) || 0));
+      element.muted = effectiveGain <= 0.001;
+      if (gainNode) {
+        const ctx = testAudioCtxRef.current;
+        if (ctx) {
+          try { gainNode.gain.setTargetAtTime(effectiveGain, ctx.currentTime, 0.02); } catch { gainNode.gain.value = effectiveGain; }
+        } else {
+          gainNode.gain.value = effectiveGain;
+        }
+        if (element.volume !== 1) element.volume = 1;
+      } else {
+        element.volume = Math.min(1, effectiveGain);
+      }
+    };
+
+    setTestElementGain(bgAudioRef.current, bgGainNodeRef.current, duckVal);
   }, []);
 
   // Real-time 60fps volume update while dragging Audio Mix sliders during "ស្តាប់សាកល្បង (Mix)"
@@ -658,13 +673,21 @@ export default function VoiceSettings({
   const stopTestAudio = () => {
     if (voiceAudioRef.current) {
       voiceAudioRef.current.ontimeupdate = null;
-      voiceAudioRef.current.pause();
-      voiceAudioRef.current.removeAttribute('src');
+      voiceAudioRef.current.onended = null;
+      voiceAudioRef.current.onerror = null;
+      try {
+        voiceAudioRef.current.pause();
+        voiceAudioRef.current.removeAttribute('src');
+        voiceAudioRef.current.load();
+      } catch (_) {}
       voiceAudioRef.current = null;
     }
     if (bgAudioRef.current) {
-      bgAudioRef.current.pause();
-      bgAudioRef.current.removeAttribute('src');
+      try {
+        bgAudioRef.current.pause();
+        bgAudioRef.current.removeAttribute('src');
+        bgAudioRef.current.load();
+      } catch (_) {}
       bgAudioRef.current = null;
     }
     if (voiceGainNodeRef.current) {
@@ -685,8 +708,7 @@ export default function VoiceSettings({
   useEffect(() => {
     stopTestAudio();
     if (segmentAudioRef.current) {
-      segmentAudioRef.current.pause();
-      segmentAudioRef.current.removeAttribute('src');
+      releaseSegmentAudio();
       setPlayingSegmentId(null);
     }
   }, [settings.voiceId, settings.speed]);
@@ -703,37 +725,52 @@ export default function VoiceSettings({
     }
 
     if (segmentAudioRef.current) {
-      segmentAudioRef.current.pause();
+      releaseSegmentAudio();
       setPlayingSegmentId(null);
     }
 
     try {
-      const vAudio = new Audio(voiceUrl);
+      const vAudio = new Audio();
       vAudio.crossOrigin = 'anonymous';
+      vAudio.src = resolveMediaUrl(voiceUrl);
       voiceAudioRef.current = vAudio;
 
       const curSettings = latestSettingsRef.current || settings || {};
       const khmerBoost = curSettings.khmerVolume !== undefined ? Number(curSettings.khmerVolume) : 1.0;
-
+      const hasCustomLoop = Boolean(curSettings.enableCustomBgm && curSettings.customBgmUrl);
       // Wire Web Audio GainNode so 20%–200% boost & real-time slider dragging actually work!
+      let audioContext = null;
       try {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (AudioCtx) {
-          const ctx = new AudioCtx();
-          const source = ctx.createMediaElementSource(vAudio);
-          const gainNode = ctx.createGain();
-          gainNode.gain.setValueAtTime(khmerBoost <= 0.01 ? 0 : Math.min(2.0, Math.max(0, khmerBoost)), ctx.currentTime);
-          source.connect(gainNode);
-          gainNode.connect(ctx.destination);
-          testAudioCtxRef.current = ctx;
-          voiceGainNodeRef.current = gainNode;
-          vAudio.volume = 1.0;
-        } else {
-          vAudio.volume = Math.min(1.0, Math.max(0, khmerBoost));
+          audioContext = new AudioCtx();
+          testAudioCtxRef.current = audioContext;
+          audioContext.resume().catch((error) => console.warn('Audio test context resume:', error.message));
         }
-      } catch (_) {
-        vAudio.volume = Math.min(1.0, Math.max(0, khmerBoost));
+      } catch (error) {
+        console.warn('Audio test Web Audio setup unavailable; using native volume:', error.message);
       }
+      const wireGainNode = (element, nodeRef, initialGain) => {
+        const safeGain = Math.max(0, Math.min(2, Number(initialGain) || 0));
+        if (audioContext) {
+          try {
+            const source = audioContext.createMediaElementSource(element);
+            const gainNode = audioContext.createGain();
+            gainNode.gain.setValueAtTime(safeGain, audioContext.currentTime);
+            source.connect(gainNode);
+            gainNode.connect(audioContext.destination);
+            nodeRef.current = gainNode;
+            element.volume = 1;
+            element.muted = safeGain <= 0.001;
+            return;
+          } catch (error) {
+            console.warn('Audio test gain node unavailable; using native volume:', error.message);
+          }
+        }
+        element.muted = safeGain <= 0.001;
+        element.volume = Math.min(1, safeGain);
+      };
+      wireGainNode(vAudio, voiceGainNodeRef, khmerBoost);
 
       // If previewAudioUrl is a single segment MP3 (fallback when monolithic fullAudioUrl is absent),
       // align BGM start offset to that segment's actual timeline start time.
@@ -743,8 +780,6 @@ export default function VoiceSettings({
       const bgStartSec = matchedSeg
         ? (typeof matchedSeg.audioStartSec === 'number' ? matchedSeg.audioStartSec : (typeof matchedSeg.startSec === 'number' ? matchedSeg.startSec : 0))
         : 0;
-
-      const hasCustomLoop = Boolean(curSettings.enableCustomBgm && curSettings.customBgmUrl);
       const initialDuck = (curSettings.youtubeSafeAudio && !hasCustomLoop)
         ? 0
         : (curSettings.duckingVolume !== undefined ? Number(curSettings.duckingVolume) : 0.15);
@@ -752,48 +787,37 @@ export default function VoiceSettings({
       if (bgUrl) {
         try {
           const isAudioOnlyBg = /\.(wav|mp3|m4a|ogg|aac|flac)(\?|$)/i.test(bgUrl);
-          const bAudio = isAudioOnlyBg ? new Audio(bgUrl) : document.createElement('video');
-          if (!isAudioOnlyBg) bAudio.src = bgUrl;
+          const bAudio = isAudioOnlyBg ? new Audio() : document.createElement('video');
+          bAudio.crossOrigin = 'anonymous';
+          bAudio.preload = 'auto';
+          bAudio.src = resolveMediaUrl(bgUrl);
           bAudio.loop = Boolean(hasCustomLoop);
-          bAudio.muted = initialDuck <= 0.001;
-          bAudio.volume = Math.min(1.0, Math.max(0, initialDuck));
+          bAudio.muted = true;
           bgAudioRef.current = bAudio;
+          wireGainNode(bAudio, bgGainNodeRef, initialDuck);
 
           vAudio.ontimeupdate = () => {
-            if (!bgAudioRef.current) return;
             const liveCur = latestSettingsRef.current || {};
-            const liveHasCustomLoop = Boolean(liveCur.enableCustomBgm && liveCur.customBgmUrl);
-            if (liveCur.youtubeSafeAudio && !liveHasCustomLoop) {
-              bgAudioRef.current.muted = true;
-              bgAudioRef.current.volume = 0;
-              return;
-            }
             const liveDuck = liveTestDuckRef.current !== null
               ? liveTestDuckRef.current
               : (liveCur.duckingVolume !== undefined ? Number(liveCur.duckingVolume) : 0.15);
-            if (liveDuck <= 0.001) {
-              bgAudioRef.current.muted = true;
-              bgAudioRef.current.volume = 0;
-              return;
-            }
-            const t = bgStartSec + vAudio.currentTime;
-            const isSpeaking = matchedSeg
-              ? true
-              : Boolean(scriptData?.segments?.some((s) => {
-                  const start = typeof s.audioStartSec === 'number' ? s.audioStartSec : (s.startSec !== undefined ? s.startSec : parseTimeToSeconds(s.start, 0));
-                  const end = typeof s.audioEndSec === 'number' ? s.audioEndSec : (s.endSec !== undefined ? s.endSec : parseTimeToSeconds(s.end, start + 3.0));
-                  return t >= start && t <= end;
-                }));
-            const targetVol = isSpeaking
-              ? Math.min(1.0, Math.max(0, liveDuck))
-              : Math.min(1.0, Math.max(0, liveDuck <= 0.05 ? liveDuck : liveDuck * 1.4));
-            bgAudioRef.current.muted = targetVol <= 0.001;
-            if (Math.abs(bgAudioRef.current.volume - targetVol) > 0.002) {
-              bgAudioRef.current.volume = targetVol;
-            }
+            const isSpeaking = matchedSeg || findIntervalAtTime(
+              speakingIntervals,
+              bgStartSec + vAudio.currentTime
+            );
+            const targetVol = isSpeaking ? liveDuck : (liveDuck <= 0.05 ? liveDuck : liveDuck * 1.4);
+            applyLiveTestVolumes(Math.min(2, Math.max(0, targetVol)), null);
           };
 
-          bAudio.currentTime = Math.max(0, bgStartSec);
+          if (bgStartSec > 0) {
+            const seekBackgroundToStart = () => {
+              try { bAudio.currentTime = Math.max(0, bgStartSec); } catch (error) {
+                console.warn('Background preview seek:', error.message);
+              }
+            };
+            bAudio.addEventListener('loadedmetadata', seekBackgroundToStart, { once: true });
+            seekBackgroundToStart();
+          }
           bAudio.play().catch(e => { if (e.name !== 'AbortError') console.warn('Background preview play:', e.message); });
         } catch (e) {
           console.warn('Background preview setup:', e);
@@ -806,6 +830,7 @@ export default function VoiceSettings({
 
       await vAudio.play();
       setIsPlayingTest(true);
+      applyLiveTestVolumes();
     } catch (err) {
       if (err.name !== 'AbortError') {
         console.error('Audio test playback failed:', err);
@@ -814,19 +839,38 @@ export default function VoiceSettings({
     }
   };
 
+  function releaseSegmentAudio() {
+    if (segmentAudioStallTimerRef.current) {
+      clearTimeout(segmentAudioStallTimerRef.current);
+      segmentAudioStallTimerRef.current = null;
+    }
+    const prev = segmentAudioRef.current;
+    segmentAudioRef.current = null;
+    if (prev) {
+      prev.onended = null;
+      prev.onerror = null;
+      prev.onplaying = null;
+      prev.ontimeupdate = null;
+      prev.onstalled = null;
+      prev.onwaiting = null;
+      try {
+        prev.pause();
+        prev.removeAttribute('src');
+        prev.load();
+      } catch (_) {}
+    }
+  }
+
   function playSegmentAudio(url, segId, isUserGesture = false, playbackRate = 1) {
     if (!url) return;
     const segKey = String(segId);
     if (String(playingSegmentId) === segKey && segmentAudioRef.current && !segmentAudioRef.current.paused) {
-      segmentAudioRef.current.pause();
+      releaseSegmentAudio();
       setPlayingSegmentId(null);
       return;
     }
     stopTestAudio();
-    if (segmentAudioRef.current) {
-      segmentAudioRef.current.pause();
-      segmentAudioRef.current.removeAttribute('src');
-    }
+    releaseSegmentAudio();
 
     if (isUserGesture) {
       setAutoplayBlockedId((prev) => (prev === segKey ? null : prev));
@@ -837,49 +881,133 @@ export default function VoiceSettings({
       return next;
     });
 
+    // Direct HTML5 <audio> audition (never routed through a potentially suspended AudioContext)
     const audio = new Audio();
+    audio.crossOrigin = 'anonymous';
+    const safeRate = Number.isFinite(playbackRate) && playbackRate > 0
+      ? Math.min(4.0, Math.max(0.25, playbackRate))
+      : 1.0;
     audio.preload = 'auto';
     audio.volume = 1.0;
     audio.muted = false;
-    audio.playbackRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
     if ('preservesPitch' in audio) audio.preservesPitch = true;
     if ('mozPreservesPitch' in audio) audio.mozPreservesPitch = true;
     if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
-    audio.src = url;
+    audio.playbackRate = safeRate;
+    audio.src = resolveMediaUrl(url);
     segmentAudioRef.current = audio;
     setPlayingSegmentId(segId);
 
-    console.log(`[AudioPlayback] 🔊 Starting audio playback for segment #${segId}:`, {
+    let lastProgressTime = 0;
+    let hasProgressed = false;
+
+    const clearStallTimer = () => {
+      if (segmentAudioStallTimerRef.current) {
+        clearTimeout(segmentAudioStallTimerRef.current);
+        segmentAudioStallTimerRef.current = null;
+      }
+    };
+
+    const failAndReset = (reason, detail = null) => {
+      if (segmentAudioRef.current !== audio) return;
+      console.error(`[AudioPlayback] ❌ Segment #${segId} audition failed/stalled:`, reason, {
+        url,
+        readyState: audio.readyState,
+        networkState: audio.networkState,
+        paused: audio.paused,
+        currentTime: audio.currentTime,
+        mediaError: audio.error ? { code: audio.error.code, message: audio.error.message } : null,
+        detail,
+      });
+      releaseSegmentAudio();
+      setPlayingSegmentId((prev) => (String(prev) === segKey ? null : prev));
+      setPlaybackErrorMap((prev) => ({ ...prev, [segKey]: reason }));
+    };
+
+    const armStallWatchdog = (reasonLabel) => {
+      clearStallTimer();
+      const snapshotTime = audio.currentTime || 0;
+      segmentAudioStallTimerRef.current = setTimeout(() => {
+        if (segmentAudioRef.current !== audio) return;
+        const advanced = (audio.currentTime || 0) > snapshotTime + 0.01;
+        if (audio.ended) {
+          releaseSegmentAudio();
+          setPlayingSegmentId((prev) => (String(prev) === segKey ? null : prev));
+          return;
+        }
+        if (!advanced && (!hasProgressed || audio.paused || audio.readyState < 3)) {
+          failAndReset(reasonLabel);
+        }
+      }, 2000);
+    };
+
+    console.log(`[AudioPlayback] 🔊 Starting direct HTML5 audio audition for segment #${segId}:`, {
       url,
       volume: audio.volume,
       muted: audio.muted,
+      playbackRate: audio.playbackRate,
       isUserGesture,
     });
 
+    audio.onplaying = () => {
+      if (segmentAudioRef.current !== audio) return;
+      audio.muted = false;
+      audio.volume = 1.0;
+      if ('preservesPitch' in audio) audio.preservesPitch = true;
+      audio.playbackRate = safeRate;
+      if (!hasProgressed) {
+        armStallWatchdog('Audio stalled (>2s without playback progress)');
+      }
+    };
+
+    audio.ontimeupdate = () => {
+      if (segmentAudioRef.current !== audio) return;
+      if ((audio.currentTime || 0) > lastProgressTime + 0.005) {
+        lastProgressTime = audio.currentTime;
+        hasProgressed = true;
+        clearStallTimer();
+      }
+    };
+
+    audio.onstalled = () => {
+      if (segmentAudioRef.current !== audio) return;
+      armStallWatchdog('Audio stream stalled (>2s)');
+    };
+
+    audio.onwaiting = () => {
+      if (segmentAudioRef.current !== audio) return;
+      armStallWatchdog('Audio buffering stalled (>2s)');
+    };
+
     audio.onended = () => {
-      setPlayingSegmentId(null);
+      if (segmentAudioRef.current !== audio) return;
+      releaseSegmentAudio();
+      setPlayingSegmentId((prev) => (String(prev) === segKey ? null : prev));
     };
 
     audio.onerror = (e) => {
-      const errMsg = audio.error?.message || 'Audio file load or decode failed';
-      console.warn(`[AudioPlayback] ❌ Error playing segment #${segId}:`, errMsg, e);
-      setPlayingSegmentId(null);
-      setPlaybackErrorMap((prev) => ({ ...prev, [segKey]: errMsg }));
+      if (segmentAudioRef.current !== audio) return;
+      const errMsg = audio.error?.message || `Audio decode/network error (code ${audio.error?.code ?? 'unknown'})`;
+      failAndReset(errMsg, e);
     };
 
-    audio.load();
+    armStallWatchdog('Audio playback timed out (>2s)');
 
     const playPromise = audio.play();
     if (playPromise !== undefined) {
       playPromise.catch((err) => {
+        if (segmentAudioRef.current !== audio) return;
         if (err.name === 'NotAllowedError') {
-          console.warn(`[AudioPlayback] ⚠️ Autoplay blocked by browser for segment #${segId}. User gesture required:`, err.message);
+          console.error(`[AudioPlayback] ⚠️ Autoplay blocked by browser for segment #${segId}:`, err);
+          releaseSegmentAudio();
           setAutoplayBlockedId(segKey);
-        } else if (err.name !== 'AbortError') {
-          console.warn(`[AudioPlayback] ❌ Play promise error for segment #${segId}:`, err.message);
-          setPlaybackErrorMap((prev) => ({ ...prev, [segKey]: err.message || 'Play failed' }));
+          setPlayingSegmentId((prev) => (String(prev) === segKey ? null : prev));
+        } else if (err.name === 'AbortError') {
+          releaseSegmentAudio();
+          setPlayingSegmentId((prev) => (String(prev) === segKey ? null : prev));
+        } else {
+          failAndReset(err.message || err.name || 'Play failed', err);
         }
-        setPlayingSegmentId(null);
       });
     }
   }
@@ -957,10 +1085,7 @@ export default function VoiceSettings({
   useEffect(() => {
     return () => {
       stopTestAudio();
-      if (segmentAudioRef.current) {
-        segmentAudioRef.current.pause();
-        segmentAudioRef.current.removeAttribute('src');
-      }
+      releaseSegmentAudio();
     };
   }, []);
 
@@ -1045,6 +1170,7 @@ export default function VoiceSettings({
             regenStatus={regenStatusMap[String(selectedSegment?.id ?? selectedSegmentIndex)] || selectedSegment?.textStatus}
             onSplitSegment={onSplitSegment}
             onClipVoiceChange={handleClipVoiceChange}
+            pendingVoiceSwitches={pendingVoiceSwitches}
             onClipSpeedChange={handleClipSpeedChange}
             settings={settings}
             playingSegmentId={playingSegmentId}

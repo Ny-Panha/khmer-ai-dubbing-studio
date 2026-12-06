@@ -1,8 +1,8 @@
 import {
   findLeadingSilenceFromChannels,
-  computeSegmentAudioSyncTarget,
   normalizeKhmerVolume,
   resolveSegmentAudioUrl,
+  getSegmentRelativePlaybackRate,
 } from './audioSyncUtils.js';
 
 export const CROSSFADE_MIN_OVERLAP_SEC = 0.015;
@@ -581,8 +581,7 @@ export class WebAudioScheduler {
     this.suspendedSinceMs = null;
 
     this.lastVideoTime = timelineNow;
-    // Follow ONLY the global video timeline clock (1.0x normal preview) — NEVER multiply
-    // per-segment speed/appliedSpeed here because FFmpeg atempo is already baked once into the clip MP3.
+    // Keep the video timeline as the clock; each segment's relative speed is applied to its source node.
     const effectiveRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1.0;
     this.lastPlaybackRate = effectiveRate;
     // Scale lookahead and drift tolerance with playbackRate so 3x/4x frame steps (125-166ms/frame)
@@ -607,6 +606,9 @@ export class WebAudioScheduler {
           ? seg.audioStartSec
           : (typeof seg.startSec === 'number' && !isNaN(seg.startSec) ? seg.startSec : 0);
         const sUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
+        const sourceSpeed = Number(seg.audioFileSpeed || seg.appliedSpeed || 1.0);
+        const requestedSpeed = (seg.speed === 'normal' || !seg.speed) ? sourceSpeed : Number(seg.speed);
+        const segmentRate = getSegmentRelativePlaybackRate(requestedSpeed, sourceSpeed);
         const rawDur = (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
           ? seg.finalAudioDuration
           : ((typeof seg.audioDurationSec === 'number' && !isNaN(seg.audioDurationSec))
@@ -619,6 +621,7 @@ export class WebAudioScheduler {
           sTrimmed,
           Number.isFinite(seg.audioEndSec) ? seg.audioEndSec : null,
           rawDur,
+          segmentRate,
           seg.speed ?? null,
           seg.audioFileSpeed ?? null,
           seg.appliedSpeed ?? null,
@@ -633,8 +636,9 @@ export class WebAudioScheduler {
         if (sTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > sStart) {
           sEnd = seg.audioEndSec;
           effectiveDur = Math.max(0.05, sEnd - sStart);
-        } else if (cachedEntry && cachedEntry.buffer && Number.isFinite(cachedEntry.buffer.duration) && cachedEntry.buffer.duration > baseOffset + 0.02) {
-          effectiveDur = Math.max(0.05, cachedEntry.buffer.duration - baseOffset);
+        } else if (!(typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0) &&
+            cachedEntry && cachedEntry.buffer && Number.isFinite(cachedEntry.buffer.duration) && cachedEntry.buffer.duration > baseOffset + 0.02) {
+          effectiveDur = Math.max(0.05, (cachedEntry.buffer.duration - baseOffset) / segmentRate);
           sEnd = sStart + effectiveDur;
         }
 
@@ -647,6 +651,7 @@ export class WebAudioScheduler {
           url: sUrl,
           cachedEntry,
           baseOffset,
+          segmentRate,
           playbackSignature,
         });
 
@@ -716,8 +721,10 @@ export class WebAudioScheduler {
         url: rawUrl,
         cachedEntry,
         baseOffset,
+        segmentRate,
         playbackSignature,
       } = meta;
+      const segmentPlaybackRate = effectiveRate * segmentRate;
 
       if (htmlAudioOnlyKeySet.has(segKey)) {
         const item = this.scheduledNodes.get(segKey);
@@ -768,6 +775,7 @@ export class WebAudioScheduler {
         crossfadePlan.fadeIn ? `${crossfadePlan.fadeIn.startSec.toFixed(3)}:${crossfadePlan.fadeIn.durSec.toFixed(3)}` : 'none',
         crossfadePlan.fadeOut ? `${crossfadePlan.fadeOut.startSec.toFixed(3)}:${crossfadePlan.fadeOut.durSec.toFixed(3)}` : 'none',
         effectiveRate.toFixed(3),
+        segmentRate.toFixed(3),
         targetVol.toFixed(3),
       ].join('|');
 
@@ -786,8 +794,8 @@ export class WebAudioScheduler {
           this.scheduledNodes.delete(segKey);
           // Fall through to schedule new BufferSourceNode below
         } else {
-          if (item.sourceNode.playbackRate.value !== effectiveRate) {
-            item.sourceNode.playbackRate.setValueAtTime(effectiveRate, ctx.currentTime);
+          if (item.sourceNode.playbackRate.value !== segmentPlaybackRate) {
+            item.sourceNode.playbackRate.setValueAtTime(segmentPlaybackRate, ctx.currentTime);
           }
           if (item.crossfadeSig !== crossfadeSig) {
             try {
@@ -834,7 +842,7 @@ export class WebAudioScheduler {
       try {
         const sourceNode = ctx.createBufferSource();
         sourceNode.buffer = audioBuffer;
-        sourceNode.playbackRate.setValueAtTime(effectiveRate, ctx.currentTime);
+        sourceNode.playbackRate.setValueAtTime(segmentPlaybackRate, ctx.currentTime);
 
         const gainNode = ctx.createGain();
         scheduleCrossfadeGainEnvelope(gainNode.gain, {
@@ -854,7 +862,7 @@ export class WebAudioScheduler {
         if (timeDelta > 0) {
           // Starts in the near future
           const startAtCtx = ctx.currentTime + (timeDelta / effectiveRate);
-          const durationLimit = Math.min(audioBuffer.duration - baseOffset, playbackEnd - segStart);
+          const durationLimit = Math.min(audioBuffer.duration - baseOffset, (playbackEnd - segStart) * segmentRate);
           if (durationLimit > 0.02) {
             sourceNode.start(startAtCtx, baseOffset, durationLimit);
             this.scheduledNodes.set(segKey, {
@@ -873,8 +881,8 @@ export class WebAudioScheduler {
         } else {
           // Segment should be actively playing right now
           const elapsedSec = (timelineNow - segStart);
-          const playOffset = baseOffset + elapsedSec;
-          const remainingSec = Math.min(audioBuffer.duration - playOffset, playbackEnd - timelineNow);
+          const playOffset = baseOffset + elapsedSec * segmentRate;
+          const remainingSec = Math.min(audioBuffer.duration - playOffset, (playbackEnd - timelineNow) * segmentRate);
 
           if (playOffset < audioBuffer.duration && remainingSec > 0.02) {
             sourceNode.start(ctx.currentTime, playOffset, remainingSec);

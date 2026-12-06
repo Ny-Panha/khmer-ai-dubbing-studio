@@ -75,21 +75,35 @@ export function useProjectPersistence({
   // Check backend health periodically
   useEffect(() => {
     let isMounted = true;
+    let timerId = null;
+    let timeoutId = null;
+    let controller = null;
     const verifyHealth = async () => {
-      const { online } = await checkBackendHealth();
-      if (isMounted) {
-        setIsBackendOnline(online);
-        if (online) {
-          setBackendOfflineBanner(false);
+      if (!isMounted) return;
+      controller = new AbortController();
+      timeoutId = setTimeout(() => controller?.abort(), 8000);
+      try {
+        const { online } = await checkBackendHealth({ signal: controller.signal });
+        if (isMounted && online !== null) {
+          setIsBackendOnline(online);
+          if (online) {
+            setBackendOfflineBanner(false);
+          }
         }
+      } finally {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+        controller = null;
+        if (isMounted) timerId = setTimeout(verifyHealth, 10000);
       }
     };
-    verifyHealth();
+    void verifyHealth();
 
-    const interval = setInterval(verifyHealth, 10000);
     return () => {
       isMounted = false;
-      clearInterval(interval);
+      if (timerId !== null) clearTimeout(timerId);
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      controller?.abort();
     };
   }, []);
 

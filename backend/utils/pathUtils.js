@@ -76,6 +76,29 @@ function isSafeUploadPath(candidatePath, baseDir = uploadsDir) {
   }
 }
 
+async function isSafeUploadPathAsync(candidatePath, baseDir = uploadsDir) {
+  if (!candidatePath || typeof candidatePath !== "string" || candidatePath.includes("\0")) return false;
+
+  try {
+    const canonicalBase = await fs.promises.realpath(path.resolve(baseDir));
+    let canonicalTarget;
+    try {
+      canonicalTarget = await fs.promises.realpath(path.resolve(candidatePath));
+    } catch (err) {
+      if (err.code !== "ENOENT" && err.code !== "ENOTDIR") throw err;
+      canonicalTarget = path.resolve(candidatePath);
+    }
+
+    const normBase = process.platform === "win32" ? canonicalBase.toLowerCase() : canonicalBase;
+    const normTarget = process.platform === "win32" ? canonicalTarget.toLowerCase() : canonicalTarget;
+    const rel = path.relative(normBase, normTarget);
+    if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+    return !rel.split(/[\\/]/).some((part) => part.startsWith("."));
+  } catch (_) {
+    return false;
+  }
+}
+
 /**
  * Clean & sanitize project / drama name for folder & file paths
  */
@@ -307,6 +330,7 @@ module.exports = {
   getFileSha256,
   safeDecodeURI,
   isSafeUploadPath,
+  isSafeUploadPathAsync,
   sanitizeProjectName,
   sanitizeEpisodeId,
   ensureProjectDirs,

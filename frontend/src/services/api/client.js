@@ -90,9 +90,9 @@ export async function parseResponseJson(res, defaultErrMsg = 'Request failed') {
 /**
  * Check backend health status
  */
-export async function checkBackendHealth() {
+export async function checkBackendHealth({ signal } = {}) {
   try {
-    const res = await fetch('/api/health');
+    const res = await fetch('/api/health', { signal, cache: 'no-store' });
     if (!res.ok) {
       notifyBackendOffline();
       return { online: false, data: null };
@@ -105,7 +105,10 @@ export async function checkBackendHealth() {
     const data = JSON.parse(text);
     notifyBackendOnline();
     return { online: true, data };
-  } catch {
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      return { online: null, data: null };
+    }
     notifyBackendOffline();
     return { online: false, data: null };
   }

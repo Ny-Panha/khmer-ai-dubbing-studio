@@ -110,6 +110,7 @@ const MemoVoiceSettings = React.memo(VoiceSettings, (prev, next) => {
   if (prev.videoEditScope !== next.videoEditScope) return false;
   if (prev.isRescanningCharacters !== next.isRescanningCharacters) return false;
   if (prev.rescanCharactersFeedback !== next.rescanCharactersFeedback) return false;
+  if (prev.pendingVoiceSwitches !== next.pendingVoiceSwitches) return false;
   return true;
 });
 import TimelineEditor from './components/timeline/TimelineEditor';
@@ -220,7 +221,7 @@ const VISUAL_SETTING_DEFAULTS = {
   antiTheftBlur: 18,
   duckingVolume: 0.15,
   khmerVolume: 1.3,
-  enableDemucs: false,
+  enableDemucs: true,
   enableMirrorFlip: false,
   zoomScale: 1.0,
   enableColorGrade: false,
@@ -655,7 +656,7 @@ export default function App() {
     active: !isHomeRoute && previewMode === 'proxy', videoRef,
     stem: (voiceSettings?.enableCustomBgm && (voiceSettings?.customBgmUrl || voiceSettings?.customBgmPath))
       ? (voiceSettings.customBgmUrl || voiceSettings.customBgmPath)
-      : (voiceSettings?.enableDemucs ? (resolvedStudioBgm?.cleanBgmPath || resolvedStudioBgm?.bgmAudioUrl || null) : null),
+      : (!voiceSettings?.youtubeSafeAudio ? (resolvedStudioBgm?.cleanBgmPath || resolvedStudioBgm?.bgmAudioUrl || null) : null),
   });
   const sourceProxy = useSourceProxy({
     seriesId: series.seriesId,
@@ -1598,6 +1599,7 @@ export default function App() {
                   isRescanningCharacters={audio.isRescanningCharacters}
                   rescanCharactersFeedback={audio.rescanCharactersFeedback}
                   onUpdateSegmentVoice={handleUpdateSegmentVoice}
+                  pendingVoiceSwitches={audio.pendingVoiceSwitches}
                   onUpdateSegmentText={handleUpdateSegmentText}
                   onUpdateSegmentSpeed={audio.handleUpdateSegmentSpeed}
                   onToggleDeliveryType={handleToggleDeliveryType}

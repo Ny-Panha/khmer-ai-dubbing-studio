@@ -809,9 +809,16 @@ async function runBatchExportWorker({
         ? 'fight_sfx'
         : (exportSettings.separationPreset || epPlan.rawEpisode?.separationPreset || 'turbo');
       const presetMatchesBatch = Boolean(epPlan.separatedBgPreset === targetPreset);
-      const effectiveEpisodeDemucs = Boolean(epPlan.hasVoice && !youtubeSafeAudio && enableDemucs);
       const hasPreSeparatedBgm = Boolean(
-        effectiveEpisodeDemucs && presetMatchesBatch && epPlan.separatedBgAudioPath && fs.existsSync(epPlan.separatedBgAudioPath)
+        epPlan.hasVoice &&
+        !youtubeSafeAudio &&
+        !resolvedCustomBgmPath &&
+        presetMatchesBatch &&
+        epPlan.separatedBgAudioPath &&
+        fs.existsSync(epPlan.separatedBgAudioPath)
+      );
+      const effectiveEpisodeDemucs = Boolean(
+        epPlan.hasVoice && !youtubeSafeAudio && (hasPreSeparatedBgm || enableDemucs)
       );
 
       try {

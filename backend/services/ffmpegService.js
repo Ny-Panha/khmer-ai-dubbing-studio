@@ -35,6 +35,7 @@ const {
   DEFAULT_LEAD_OUT_CUSHION_SEC,
   MIN_ACOUSTIC_CUSHION_SEC,
   TTS_AUDIO_NORMALIZE_FILTER,
+  KHMER_VOICE_LEVELING_FILTER,
   parseTimeToSec,
   toSrtTime,
   buildAtempoFilter,
@@ -44,9 +45,13 @@ const {
   applyExactAudioSpeed,
   applyInnerThoughtAudioEffect,
   mergeTimeIntervals,
+  resolveSpeechIntervals,
+  buildSpeechActivityExpression,
+  buildVoiceGatedBackgroundFilters,
   buildDynamicDuckingFilter,
   buildFightSfxAudioFilter,
   resolveAudioMixPolicy,
+  resolveSegmentRelativeAtempoFactor,
   measureQuietStemMakeupFilter,
   extractAudio,
   extractValidTimestamp,
@@ -328,7 +333,7 @@ function renderDubbedVideoWithDucking(options = {}) {
       .sort((a, b) => Number(a.start) - Number(b.start));
 
     let probedMeta = null;
-    if (isOriginalPassthrough || onProgress || hasCustomBgm) {
+    if (isOriginalPassthrough || onProgress || hasCustomBgm || Boolean(separatedBgAudioPath && !youtubeSafeAudio)) {
       try {
         probedMeta = await getVideoMetadata(inputVideoPath);
       } catch (_) { }
@@ -361,6 +366,9 @@ function renderDubbedVideoWithDucking(options = {}) {
       }
     } else if (hasValidMasterAudio) {
       // 🚀 Fast Path: streamlined render using pre-synchronized master Khmer narration audio
+      if (path.extname(String(activeMasterAudio || "")).toLowerCase() === ".mp3") {
+        args.push("-f", "mp3");
+      }
       args.push("-i", getSafeCliPath(activeMasterAudio));
       const isSeparatedStem = Boolean(!youtubeSafeAudio && !hasCustomBgm && separatedBgAudioPath && fs.existsSync(separatedBgAudioPath));
       const mixPolicy = resolveAudioMixPolicy({
@@ -420,7 +428,7 @@ function renderDubbedVideoWithDucking(options = {}) {
             `[2:a]${trimPrefix}${TTS_AUDIO_NORMALIZE_FILTER},${bgFilter}[custom_bg]`,
             `${sfxInputLabel}${buildFightSfxAudioFilter()},${sfxGainFilter}[fight_sfx_bus]`,
             `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
-            `${amix3Order}amix=inputs=3:duration=first:dropout_transition=2147483647,volume=3,alimiter=limit=0.95[final_audio]`
+            `${amix3Order}amix=inputs=3:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
           );
         } else {
           console.log(`[FFmpegService] 🎵 Mixing Looped Custom BGM (${path.basename(customBgmPath)}, duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
@@ -428,7 +436,7 @@ function renderDubbedVideoWithDucking(options = {}) {
           filterComplexParts.push(
             `[2:a]${trimPrefix}${TTS_AUDIO_NORMALIZE_FILTER},${bgFilter}[custom_bg]`,
             `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
-            `${amixOrder}amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
+            `${amixOrder}amix=inputs=2:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
           );
         }
       } else if (!youtubeSafeAudio && separatedBgAudioPath && fs.existsSync(separatedBgAudioPath)) {
@@ -437,33 +445,24 @@ function renderDubbedVideoWithDucking(options = {}) {
         // Input 1 = Khmer Master Narration
         // Input 2 = no_vocals.wav (Clean BGM & Sound Effects, Chinese dialogue stripped)
         args.push("-i", getSafeCliPath(separatedBgAudioPath));
-        if (safeBgVol > 0.005) {
-          await audioSeparationService.ensureCachedStemSfxRescued(separatedBgAudioPath, { sfxOnly: effectiveFightSfxOnly });
+        if (effectiveFightSfxOnly && safeBgVol > 0.005) {
+          await audioSeparationService.ensureCachedStemSfxRescued(separatedBgAudioPath, { sfxOnly: true });
         }
-        const stemMakeup = safeBgVol > 0.005
-          ? await measureQuietStemMakeupFilter(separatedBgAudioPath)
-          : { gain: 1, filter: "" };
-        const makeupGain = stemMakeup.gain > 1.001 ? stemMakeup.gain : 1;
-        const scaledDuck = Math.min(12.0, Number((effectiveBgDuck * makeupGain).toFixed(4)));
-        const scaledNormal = Math.min(12.0, Number((effectiveBgNormal * makeupGain).toFixed(4)));
-        const postDuckLimiter = makeupGain > 1.001
-          ? ",alimiter=limit=0.92:attack=5:release=50:level=disabled"
-          : "";
-        const bgFilter = `${buildBgGainFilter(scaledDuck, scaledNormal, mixPolicy.effectiveMutedClips)}${postDuckLimiter}`;
+        const bgFilter = buildBgGainFilter(effectiveBgDuck, effectiveBgNormal, mixPolicy.effectiveMutedClips);
         const preFilter = (effectiveFightSfxOnly && safeBgVol > 0.005)
           ? `${buildFightSfxAudioFilter()},`
           : `${TTS_AUDIO_NORMALIZE_FILTER},`;
-        console.log(`[FFmpegService] ${effectiveFightSfxOnly ? '⚔️ Mixing Demucs + Fight SFX Only' : '🎚️ Mixing Demucs separated BGM'} (duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}, stemMakeup: ${stemMakeup.gain}x, scaledNormal: ${scaledNormal}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
+        console.log(`[FFmpegService] ${effectiveFightSfxOnly ? '⚔️ Mixing Demucs + Fight SFX Only' : '🎚️ Mixing Demucs separated BGM'} (duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
+        filterComplexParts.push(`[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`);
         filterComplexParts.push(
           `[2:a]${preFilter}${bgFilter}[clean_bg]`,
-          `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
-          `[clean_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
+          `[clean_bg][khmer_bus]amix=inputs=2:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
         );
       } else {
         if (options.enableDemucs && !youtubeSafeAudio && soundMode !== "replace" && safeBgVol > 0.01) {
           return reject(new Error("AI Vocal Separation (Demucs) stem is missing. Rendering cancelled to prevent original Chinese dialogue leak."));
         }
-        const rawBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(1.0, Number((bgVolume * 1.5).toFixed(2)));
+        const rawBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(2.0, Number((bgVolume * 1.5).toFixed(2)));
         const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, rawBgNormal, validClips);
         if (soundMode === "replace" || bgVolume <= 0.01 || youtubeSafeAudio) {
           if (youtubeSafeAudio) {
@@ -472,7 +471,7 @@ function renderDubbedVideoWithDucking(options = {}) {
           filterComplexParts.push(
             `[0:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=0.0[muted_bg]`,
             `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
-            `[muted_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
+            `[muted_bg][khmer_bus]amix=inputs=2:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
           );
         } else {
           const preFilter = fightSfxOnly
@@ -484,7 +483,7 @@ function renderDubbedVideoWithDucking(options = {}) {
           filterComplexParts.push(
             `[0:a]${preFilter}${duckFilter}[ducked_bg]`,
             `[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`,
-            `[ducked_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
+            `[ducked_bg][khmer_bus]amix=inputs=2:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
           );
         }
       }
@@ -496,6 +495,7 @@ function renderDubbedVideoWithDucking(options = {}) {
 
       const preparedFallbackSegs = await Promise.all(validSegments.map(async (seg) => {
         const segStart = Number(seg.startSeconds ?? seg.startSec ?? seg.audioStartSec ?? 0);
+        const speedFactor = resolveSegmentRelativeAtempoFactor(seg);
         let segDur = Number(seg.finalAudioDuration || seg.audioDurationSec || seg.duration || 2.5);
         let trimDur = null;
         if (seg.audioTrimmed && typeof seg.audioEndSec === "number" && typeof seg.audioStartSec === "number" && seg.audioEndSec > seg.audioStartSec) {
@@ -510,13 +510,13 @@ function renderDubbedVideoWithDucking(options = {}) {
             if (Number.isFinite(probed) && probed > 0.05) {
               const rawOff = typeof seg.audioOffset === "number" && !isNaN(seg.audioOffset) ? seg.audioOffset : 0;
               const effOff = rawOff >= probed ? 0 : Math.max(0, rawOff);
-              segDur = Math.max(0.05, parseFloat((probed - effOff).toFixed(3)));
+              segDur = trimDur || Math.max(0.05, parseFloat(((probed - effOff) / speedFactor).toFixed(3)));
             }
           } catch (_) { }
         }
         const rawOffset = typeof seg.audioOffset === "number" && !isNaN(seg.audioOffset) ? seg.audioOffset : 0;
-        const audioOffset = (trimDur && rawOffset >= trimDur) ? 0 : Math.max(0, rawOffset);
-        return { seg, segStart, segDur, trimDur, audioOffset };
+        const audioOffset = (trimDur && rawOffset >= (trimDur * speedFactor)) ? 0 : Math.max(0, rawOffset);
+        return { seg, segStart, segDur, trimDur, audioOffset, speedFactor };
       }));
 
       const fallbackCrossfadePlans = computeOverlapCrossfadePlan(
@@ -529,7 +529,7 @@ function renderDubbedVideoWithDucking(options = {}) {
 
       const delayedVoiceLabels = [];
       preparedFallbackSegs.forEach((item, index) => {
-        const { segStart, trimDur, audioOffset } = item;
+        const { segStart, trimDur, audioOffset, speedFactor } = item;
         const inputIndex = index + 1;
         const delayMs = Math.max(0, Math.round(segStart * 1000));
         const label = `v${inputIndex}`;
@@ -547,13 +547,17 @@ function renderDubbedVideoWithDucking(options = {}) {
 
         let trimFilter = "";
         if (trimDur && trimDur > 0) {
-          trimFilter = `atrim=start=${audioOffset}:duration=${trimDur},asetpts=PTS-STARTPTS,`;
+          const sourceTrimDuration = Number((trimDur * speedFactor).toFixed(4));
+          trimFilter = `atrim=start=${audioOffset}:duration=${sourceTrimDuration},asetpts=PTS-STARTPTS,`;
         } else if (audioOffset > 0) {
           trimFilter = `atrim=start=${audioOffset},asetpts=PTS-STARTPTS,`;
         }
+        const tempoFilter = Math.abs(speedFactor - 1.0) > 0.005
+          ? `${buildAtempoFilter(speedFactor)},`
+          : "";
 
         filterComplexParts.push(
-          `[${inputIndex}:a]${trimFilter}${TTS_AUDIO_NORMALIZE_FILTER},${fadeChain}${volFilter},adelay=${delayMs}|${delayMs}[${label}]`
+          `[${inputIndex}:a]${trimFilter}${TTS_AUDIO_NORMALIZE_FILTER},${tempoFilter}${KHMER_VOICE_LEVELING_FILTER},${fadeChain}${volFilter},adelay=${delayMs}|${delayMs}[${label}]`
         );
         delayedVoiceLabels.push(`[${label}]`);
       });
@@ -562,24 +566,24 @@ function renderDubbedVideoWithDucking(options = {}) {
         filterComplexParts.push(`${delayedVoiceLabels[0]}anull[khmer_bus]`);
       } else {
         filterComplexParts.push(
-          `${delayedVoiceLabels.join("")}amix=inputs=${validSegments.length}:duration=longest:dropout_transition=2147483647,volume=${validSegments.length},alimiter=limit=0.95[khmer_bus]`
+          `${delayedVoiceLabels.join("")}amix=inputs=${validSegments.length}:duration=longest:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[khmer_bus]`
         );
       }
 
       if (soundMode === "replace" || bgVolume <= 0.01 || youtubeSafeAudio) {
         filterComplexParts.push(
           `[0:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=0.0[muted_bg]`,
-          `[muted_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
+          `[muted_bg][khmer_bus]amix=inputs=2:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
         );
       } else {
-        const effectiveBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(1.0, Number((bgVolume * 1.5).toFixed(2)));
+        const effectiveBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(2.0, Number((bgVolume * 1.5).toFixed(2)));
         const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, effectiveBgNormal);
         const preFilter = fightSfxOnly
           ? `${buildFightSfxAudioFilter()},`
           : `${TTS_AUDIO_NORMALIZE_FILTER},`;
         filterComplexParts.push(
           `[0:a]${preFilter}${duckFilter}[ducked_bg]`,
-          `[ducked_bg][khmer_bus]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[final_audio]`
+          `[ducked_bg][khmer_bus]amix=inputs=2:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
         );
       }
     }
@@ -1760,6 +1764,9 @@ module.exports = {
   renderDubbedVideoWithDucking,
   mergeVideosConcat,
   mergeTimeIntervals,
+  resolveSpeechIntervals,
+  buildSpeechActivityExpression,
+  buildVoiceGatedBackgroundFilters,
   extractAudio,
   toSrtTime,
   parseTimeToSec,

@@ -70,6 +70,7 @@ const upload = multer({
  * Health check endpoint
  */
 router.get("/health", (req, res) => {
+  res.set("Cache-Control", "no-store");
   const keys = extractAllGeminiKeys();
   const invalidKeys = getGlobalInvalidKeys();
   const activeKeys = keys.filter((k) => !invalidKeys.has(k));

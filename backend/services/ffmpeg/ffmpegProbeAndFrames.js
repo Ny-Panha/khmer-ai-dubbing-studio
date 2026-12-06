@@ -163,6 +163,10 @@ function getSafeCliPath(targetPath) {
 // Fast media duration cache keyed by filePath:mtime:size
 const mediaDurationCache = new Map();
 
+function isMp3FilePath(filePath) {
+  return path.extname(String(filePath || "")).toLowerCase() === ".mp3";
+}
+
 function getMediaDuration(filePath) {
   return new Promise((resolve) => {
     if (!filePath || !fs.existsSync(filePath)) return resolve(0);
@@ -175,10 +179,13 @@ function getMediaDuration(filePath) {
       }
 
       const safePath = getSafeCliPath(filePath);
+      const mp3FormatArgs = isMp3FilePath(filePath) ? ["-f", "mp3"] : [];
 
       // Fast path 1: ffprobe -v error -show_entries format=duration (~50-80ms vs 14000ms)
+      // Explicit -f mp3 prevents FFmpeg 8+ Lavf63 from misdetecting valid MP3s as raw H.266 (vvc) video.
       const probeProc = spawn(FFPROBE_PATH, [
         "-v", "error",
+        ...mp3FormatArgs,
         "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1",
         safePath,
@@ -285,6 +292,21 @@ function getVideoMetadata(filePath) {
 function getMediaInfo(filePath) {
   return new Promise((resolve, reject) => {
     const safePath = getSafeCliPath(filePath);
+    if (isMp3FilePath(filePath)) {
+      // Explicit -f mp3 prevents FFmpeg 8+ Lavf63 from misdetecting valid MP3s as raw H.266 (vvc) video.
+      ffmpeg.ffprobe(safePath, ["-f", "mp3"], (mp3Err, mp3Meta) => {
+        const hasAudio = Array.isArray(mp3Meta?.streams) &&
+          mp3Meta.streams.some((s) => s.codec_type === "audio");
+        if (!mp3Err && hasAudio) {
+          return resolve(mp3Meta);
+        }
+        ffmpeg.ffprobe(safePath, (err, metadata) => {
+          if (err) return reject(err);
+          resolve(metadata);
+        });
+      });
+      return;
+    }
     ffmpeg.ffprobe(safePath, (err, metadata) => {
       if (err) return reject(err);
       resolve(metadata);

@@ -10,6 +10,7 @@ const {
   isAuthOrInvalidKeyError,
   isQuotaOrRateLimitError,
   isModelOverloadOrUnavailable,
+  GEMINI_SAFETY_SETTINGS_BLOCK_NONE,
 } = require("./geminiKeyManager");
 const {
   DUBBING_CASCADE_MODELS,
@@ -188,7 +189,17 @@ async function generateContentWithModelFallback(
     const currentModel = orderedModels[i];
     let timer = null;
     try {
-      const payload = typeof buildPayload === "function" ? buildPayload(currentModel) : buildPayload;
+      const rawPayload = typeof buildPayload === "function" ? buildPayload(currentModel) : buildPayload;
+      const payload =
+        !ai?.isOpenAI && rawPayload && typeof rawPayload === "object" && !rawPayload?.config?.safetySettings
+          ? {
+              ...rawPayload,
+              config: {
+                ...(rawPayload.config || {}),
+                safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE,
+              },
+            }
+          : rawPayload;
       const callPromise = ai.models.generateContent({
         model: currentModel,
         ...payload,
@@ -220,10 +231,14 @@ async function generateContentWithModelFallback(
         throw err;
       }
 
-      // If it's a 503 high demand spike, add a small 800ms backoff before next model so Google servers have time to recover
-      const is503Spike = String(err?.message || "").includes("high demand") || err?.status === 503;
-      if (is503Spike) {
-        await new Promise((r) => setTimeout(r, 800));
+      // Exponential backoff on 429/503 spikes before cascading to next model
+      const is503Or429 =
+        String(err?.message || "").includes("high demand") ||
+        err?.status === 503 ||
+        err?.status === 429;
+      if (is503Or429) {
+        const backoffMs = Math.min(500 * Math.pow(2, i), 4000);
+        await new Promise((r) => setTimeout(r, backoffMs));
       }
 
       const hasNext = i < orderedModels.length - 1;
@@ -1068,6 +1083,7 @@ async function generateStorytellingScript(promptText, customApiKey, options = {}
           maxOutputTokens: 65536,
           responseMimeType: "application/json",
           responseSchema: activeSchema,
+          safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE,
         },
       });
 

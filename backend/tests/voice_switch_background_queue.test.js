@@ -1,0 +1,370 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  createVoiceSwitchQueue,
+  VOICE_SWITCH_MAX_CONCURRENCY,
+  VOICE_SWITCH_ATTEMPT_TIMEOUT_MS,
+  VOICE_SWITCH_MAX_ATTEMPTS,
+  VOICE_SWITCH_RETRY_DELAYS_MS,
+  getVoiceSwitchRetryDelayMs,
+} from '../../frontend/src/utils/voiceSwitchQueue.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const rootDir = path.resolve(__dirname, '../..');
+
+function createFakeClock() {
+  let currentTime = 1_000_000;
+  let nextId = 1;
+  const timers = new Map();
+
+  const setTimer = (fn, ms) => {
+    const id = nextId++;
+    timers.set(id, { id, fn, dueAt: currentTime + Math.max(0, ms), delay: ms });
+    return id;
+  };
+
+  const clearTimer = (id) => {
+    timers.delete(id);
+  };
+
+  const flushMicrotasks = async (rounds = 8) => {
+    for (let i = 0; i < rounds; i++) {
+      await Promise.resolve();
+    }
+  };
+
+  const advanceBy = async (ms) => {
+    const target = currentTime + ms;
+    while (true) {
+      let earliest = null;
+      for (const t of timers.values()) {
+        if (t.dueAt <= target && (!earliest || t.dueAt < earliest.dueAt)) {
+          earliest = t;
+        }
+      }
+      if (!earliest) break;
+      timers.delete(earliest.id);
+      currentTime = earliest.dueAt;
+      earliest.fn();
+      await flushMicrotasks();
+    }
+    currentTime = target;
+    await flushMicrotasks();
+  };
+
+  return {
+    now: () => currentTime,
+    setTimer,
+    clearTimer,
+    advanceBy,
+    flushMicrotasks,
+    pendingTimerCount: () => timers.size,
+  };
+}
+
+describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry', () => {
+  it('1. Rapid-clicking #136..#141 runs up to 4 clips in parallel and drains the rest smoothly', async () => {
+    const clock = createFakeClock();
+    let latestMap = new Map();
+    const queue = createVoiceSwitchQueue({
+      maxConcurrency: VOICE_SWITCH_MAX_CONCURRENCY,
+      attemptTimeoutMs: VOICE_SWITCH_ATTEMPT_TIMEOUT_MS,
+      maxAttempts: VOICE_SWITCH_MAX_ATTEMPTS,
+      retryDelaysMs: VOICE_SWITCH_RETRY_DELAYS_MS,
+      onStateChange: (m) => { latestMap = m; },
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      now: clock.now,
+    });
+
+    assert.equal(VOICE_SWITCH_MAX_CONCURRENCY, 4);
+    assert.equal(VOICE_SWITCH_ATTEMPT_TIMEOUT_MS, 30000);
+    assert.equal(VOICE_SWITCH_MAX_ATTEMPTS, 10);
+    assert.deepEqual([...VOICE_SWITCH_RETRY_DELAYS_MS], [3000, 5000, 10000, 15000, 30000]);
+
+    let peakActive = 0;
+    const deferreds = new Map();
+    const succeeded = [];
+
+    const promises = [136, 137, 138, 139, 140, 141].map((id) =>
+      queue.enqueue({
+        segmentId: id,
+        targetVoiceId: 'km-KH-SreymomNeural',
+        requestSeq: 1,
+        runAttempt: () => {
+          peakActive = Math.max(peakActive, queue.getActiveCount());
+          return new Promise((resolve) => {
+            deferreds.set(id, resolve);
+          });
+        },
+        onSuccess: (res) => succeeded.push({ id, audioUrl: res.audioUrl }),
+      })
+    );
+
+    await clock.flushMicrotasks();
+
+    assert.equal(peakActive, 4, 'At most 4 clips should run in parallel');
+    assert.equal(queue.getActiveCount(), 4);
+    assert.equal(latestMap.size, 6, 'All 6 clips tracked independently in pendingVoiceSwitches Map');
+    assert.equal(latestMap.get('136').status, 'generating');
+    assert.equal(latestMap.get('139').status, 'generating');
+    assert.equal(latestMap.get('140').status, 'queued');
+    assert.equal(latestMap.get('141').status, 'queued');
+
+    // Finish #136 & #137 -> #140 & #141 should immediately start
+    deferreds.get(136)({ audioUrl: '/audio/136_sreymom.mp3' });
+    deferreds.get(137)({ audioUrl: '/audio/137_sreymom.mp3' });
+    await clock.flushMicrotasks();
+
+    assert.equal(latestMap.has('136'), false);
+    assert.equal(latestMap.has('137'), false);
+    assert.equal(latestMap.get('140').status, 'generating');
+    assert.equal(latestMap.get('141').status, 'generating');
+    assert.equal(peakActive, 4);
+
+    // Finish remaining 4 clips
+    for (const id of [138, 139, 140, 141]) {
+      deferreds.get(id)({ audioUrl: `/audio/${id}_sreymom.mp3` });
+    }
+    const results = await Promise.all(promises);
+    assert.equal(results.filter(Boolean).length, 6);
+    assert.equal(succeeded.length, 6);
+    assert.equal(latestMap.size, 0);
+    assert.equal(clock.pendingTimerCount(), 0);
+  });
+
+  it('2. Latest-wins guard: rapid Sreymom -> Piseth on same clip aborts stale request and applies only latest voice', async () => {
+    const clock = createFakeClock();
+    const abortedSignals = [];
+    const applied = [];
+    let staleResolve = null;
+
+    const queue = createVoiceSwitchQueue({
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      now: clock.now,
+    });
+
+    const p1 = queue.enqueue({
+      segmentId: 136,
+      targetVoiceId: 'km-KH-SreymomNeural',
+      requestSeq: 1,
+      runAttempt: ({ signal }) => new Promise((resolve) => {
+        signal.addEventListener('abort', () => abortedSignals.push('seq1'));
+        staleResolve = resolve;
+      }),
+      onSuccess: (res) => applied.push({ seq: 1, voice: res.voiceId }),
+    });
+
+    await clock.flushMicrotasks();
+
+    const p2 = queue.enqueue({
+      segmentId: 136,
+      targetVoiceId: 'km-KH-PisethNeural',
+      requestSeq: 2,
+      runAttempt: async () => ({ voiceId: 'km-KH-PisethNeural', audioUrl: '/audio/136_piseth.mp3' }),
+      onSuccess: (res) => applied.push({ seq: 2, voice: res.voiceId }),
+    });
+
+    // Even if stale promise resolves right after abort, it must be completely ignored
+    staleResolve?.({ voiceId: 'km-KH-SreymomNeural', audioUrl: '/audio/136_sreymom.mp3' });
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.deepEqual(abortedSignals, ['seq1'], 'Stale in-flight request must be aborted');
+    assert.equal(r1, null);
+    assert.equal(r2.voiceId, 'km-KH-PisethNeural');
+    assert.deepEqual(applied, [{ seq: 2, voice: 'km-KH-PisethNeural' }]);
+    assert.equal(clock.pendingTimerCount(), 0);
+  });
+
+  it('3. 30s timeout + HTTP 429/500/network failures trigger exact backoff (3s->5s->10s->15s->30s up to 10 attempts) without blocking peer clips', async () => {
+    const clock = createFakeClock();
+    let latestMap = new Map();
+    const attemptTimestamps = [];
+    const retryUpdates = [];
+
+    const queue = createVoiceSwitchQueue({
+      maxConcurrency: 1, // Prove retrying clip releases its concurrency slot during backoff!
+      attemptTimeoutMs: 30000,
+      maxAttempts: 10,
+      retryDelaysMs: VOICE_SWITCH_RETRY_DELAYS_MS,
+      onStateChange: (m) => { latestMap = m; },
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      now: clock.now,
+    });
+
+    let callNum = 0;
+    let peerFinished = false;
+
+    const p136 = queue.enqueue({
+      segmentId: 136,
+      targetVoiceId: 'km-KH-SreymomNeural',
+      requestSeq: 1,
+      runAttempt: ({ signal }) => {
+        callNum += 1;
+        attemptTimestamps.push(clock.now());
+        // Attempt 1: hang forever -> must abort at 30s timeout
+        if (callNum === 1) {
+          return new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+          });
+        }
+        // Attempts 2..9: fail with 429 / 500 / network error
+        if (callNum < 10) {
+          return Promise.reject(new Error(callNum === 2 ? 'HTTP 429' : (callNum === 3 ? 'HTTP 500' : 'Network Error')));
+        }
+        // Attempt 10: succeed!
+        return Promise.resolve({ audioUrl: '/audio/136_ok.mp3', voiceId: 'km-KH-SreymomNeural' });
+      },
+      onAttemptUpdate: (snap) => retryUpdates.push({ status: snap.status, attempt: snap.attempt, retryCount: snap.retryCount }),
+    });
+
+    // Enqueue peer #137 right behind #136 while concurrency=1
+    const p137 = queue.enqueue({
+      segmentId: 137,
+      targetVoiceId: 'km-KH-PisethNeural',
+      requestSeq: 1,
+      runAttempt: async () => ({ audioUrl: '/audio/137_ok.mp3', voiceId: 'km-KH-PisethNeural' }),
+      onSuccess: () => { peerFinished = true; },
+    });
+
+    await clock.flushMicrotasks();
+    assert.equal(callNum, 1);
+    assert.equal(peerFinished, false);
+
+    // Advance 30s -> #136 times out, enters Retry #1 (3s wait), and IMMEDIATELY releases slot for #137!
+    await clock.advanceBy(30000);
+    assert.equal(peerFinished, true, 'Peer clip #137 must run immediately while #136 sleeps in retry backoff');
+    assert.equal(latestMap.get('136').status, 'retrying');
+    assert.equal(latestMap.get('136').retryCount, 1);
+    assert.equal(latestMap.get('136').nextRetryAt, clock.now() + 3000);
+
+    // Verify exact retry backoff schedule for retries #1..#9: 3s, 5s, 10s, 15s, 30s, 30s, 30s, 30s, 30s
+    const expectedDelays = [3000, 5000, 10000, 15000, 30000, 30000, 30000, 30000, 30000];
+    for (let i = 0; i < expectedDelays.length; i++) {
+      assert.equal(getVoiceSwitchRetryDelayMs(i + 1), expectedDelays[i]);
+      await clock.advanceBy(expectedDelays[i]);
+    }
+
+    const [res136, res137] = await Promise.all([p136, p137]);
+    assert.equal(callNum, 10);
+    assert.equal(res136.audioUrl, '/audio/136_ok.mp3');
+    assert.equal(res137.audioUrl, '/audio/137_ok.mp3');
+    assert.equal(latestMap.size, 0);
+    assert.ok(retryUpdates.some((u) => u.status === 'retrying' && u.retryCount === 2));
+
+    // Check actual elapsed intervals between attempt 1 timeout (t0+30000) and attempts 2..10
+    const t0 = attemptTimestamps[0];
+    assert.equal(attemptTimestamps[1] - t0, 30000 + 3000);
+    assert.equal(attemptTimestamps[2] - attemptTimestamps[1], 5000);
+    assert.equal(attemptTimestamps[3] - attemptTimestamps[2], 10000);
+    assert.equal(attemptTimestamps[4] - attemptTimestamps[3], 15000);
+    assert.equal(attemptTimestamps[5] - attemptTimestamps[4], 30000);
+    assert.equal(attemptTimestamps[9] - attemptTimestamps[8], 30000);
+  });
+
+  it('4. Episode/project switch or unmount cancels all active requests and pending retry timers cleanly', async () => {
+    const clock = createFakeClock();
+    let latestMap = new Map();
+    const aborted = [];
+    let zombieCalls = 0;
+
+    const queue = createVoiceSwitchQueue({
+      maxConcurrency: 2,
+      attemptTimeoutMs: 30000,
+      maxAttempts: 10,
+      onStateChange: (m) => { latestMap = m; },
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      now: clock.now,
+    });
+
+    // Clip 1: fails immediately -> enters 3s retry timer
+    let c1Calls = 0;
+    const p1 = queue.enqueue({
+      segmentId: 136,
+      targetVoiceId: 'km-KH-SreymomNeural',
+      requestSeq: 1,
+      runAttempt: () => {
+        c1Calls += 1;
+        if (c1Calls > 1) zombieCalls += 1;
+        return Promise.reject(new Error('HTTP 500'));
+      },
+    });
+
+    // Clip 2: in-flight hanging
+    const p2 = queue.enqueue({
+      segmentId: 137,
+      targetVoiceId: 'km-KH-PisethNeural',
+      requestSeq: 1,
+      runAttempt: ({ signal }) => new Promise(() => {
+        signal.addEventListener('abort', () => aborted.push(137));
+      }),
+    });
+
+    // Clip 3: in-flight hanging
+    const p3 = queue.enqueue({
+      segmentId: 138,
+      targetVoiceId: 'km-KH-SreymomNeural',
+      requestSeq: 1,
+      runAttempt: ({ signal }) => new Promise(() => {
+        signal.addEventListener('abort', () => aborted.push(138));
+      }),
+    });
+
+    // Clip 4: queued behind Clip 2 & 3
+    const p4 = queue.enqueue({
+      segmentId: 139,
+      targetVoiceId: 'km-KH-PisethNeural',
+      requestSeq: 1,
+      runAttempt: async () => {
+        zombieCalls += 1;
+        return { audioUrl: '/zombie.mp3' };
+      },
+    });
+
+    await clock.flushMicrotasks();
+    assert.equal(latestMap.get('136').status, 'retrying');
+    assert.ok(clock.pendingTimerCount() >= 1);
+
+    // Simulate episode switch / unmount
+    queue.cancelAll();
+
+    const settled = await Promise.all([p1, p2, p3, p4]);
+    assert.deepEqual(settled, [null, null, null, null]);
+    assert.deepEqual(aborted.sort(), [137, 138]);
+    assert.equal(latestMap.size, 0);
+    assert.equal(clock.pendingTimerCount(), 0, 'All retry and timeout timers must be cleared');
+
+    // Advance 2 minutes -> zero zombie retries may fire
+    await clock.advanceBy(120000);
+    assert.equal(zombieCalls, 0);
+  });
+
+  it('5. Integration audit: useAudioDubbing, App, VoiceSettings, ClipInspectorPanel & TimelineTracksCanvas wired cleanly', () => {
+    const hookSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useAudioDubbing.js'), 'utf8');
+    const panelSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/components/voice/ClipInspectorPanel.jsx'), 'utf8');
+    const settingsSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/components/voice/VoiceSettings.jsx'), 'utf8');
+    const appSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/App.jsx'), 'utf8');
+    const timelineSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/components/timeline/TimelineTracksCanvas.jsx'), 'utf8');
+
+    assert.ok(hookSrc.includes('const [pendingVoiceSwitches, setPendingVoiceSwitches] = useState(() => new Map())'));
+    assert.ok(hookSrc.includes('voiceSwitchQueueRef.current?.cancelAll()'), 'Episode/project switch cleanup must cancel all timers');
+    assert.ok(hookSrc.includes('voiceSwitchQueueRef.current.enqueue({'), 'handleUpdateSegmentVoice must enqueue into background queue');
+    assert.ok(!hookSrc.includes('reverting voice assignment'), 'Must NEVER revert user chosen voice on failure');
+
+    assert.ok(appSrc.includes('prev.pendingVoiceSwitches !== next.pendingVoiceSwitches'), 'MemoVoiceSettings must re-render on pendingVoiceSwitches changes');
+    assert.ok(appSrc.includes('pendingVoiceSwitches={audio.pendingVoiceSwitches}'), 'App must pass pendingVoiceSwitches to VoiceSettings');
+    assert.ok(settingsSrc.includes('pendingVoiceSwitches={pendingVoiceSwitches}'), 'VoiceSettings must pass pendingVoiceSwitches to ClipInspectorPanel');
+
+    assert.ok(panelSrc.includes('pendingVoiceSwitches = null'), 'ClipInspectorPanel must accept pendingVoiceSwitches prop');
+    assert.ok(panelSrc.includes('Retry #{voiceRetryCount}'), 'ClipInspectorPanel must display per-clip Retry #N badge');
+    assert.ok(!panelSrc.includes('switchingVoiceTarget'), 'ClipInspectorPanel must not use local voice-switch lock');
+    assert.ok(timelineSrc.includes('Retry #${voiceRetryCount}'), 'Timeline clip should also surface Retry #N');
+  });
+});

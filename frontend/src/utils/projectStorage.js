@@ -31,9 +31,9 @@ export const DEFAULT_VOICE_SETTINGS = {
   voiceId: 'km-KH-PisethNeural',
   speed: 'normal',
   previewText: 'សួស្តី! នេះជាសំឡេងខ្មែរ AI សម្រាប់បញ្ចូលសំឡេងរឿងភាគ',
-  duckingVolume: 0.15,
+  duckingVolume: 0.40,
   khmerVolume: 1.3,
-  enableDemucs: false,
+  enableDemucs: true,
   burnSubtitles: true,
   subtitleColor: 'white',
   subtitleSize: 'medium',
@@ -436,6 +436,7 @@ export function loadSavedVoiceSettings() {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const merged = stripLogoSettings({ ...DEFAULT_VOICE_SETTINGS, ...parsed });
         merged.aspectRatio = sanitizeAspectRatio(merged.aspectRatio);
+        merged.enableDemucs = true;
         return merged;
       }
     }
@@ -451,6 +452,7 @@ export function saveVoiceSettings(settings) {
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return;
     const normalized = stripLogoSettings({
       ...settings,
+      enableDemucs: true,
       aspectRatio: sanitizeAspectRatio(settings.aspectRatio),
     });
     localStorage.setItem(STORAGE_VOICE_SETTINGS_KEY, JSON.stringify(normalized));

@@ -49,6 +49,30 @@ test('deduplicateFastOcrCues collapses 20方/20万 overlapping split and prefers
   assert.equal(deduped[2].originalChineseText, '过生日也没什么好处');
 });
 
+test('deduplicateFastOcrCues merges a full OCR line around a truncated flicker before translation', () => {
+  const fullText = '寻找舍弟，若有寻得送归者，重谢灵石二百万整!';
+  const deduped = deduplicateFastOcrCues([
+    { startSec: 46, endSec: 47.8, originalChineseText: fullText },
+    { startSec: 47.8, endSec: 48.8, originalChineseText: '寻找舍弟，若有寻得，重谢灵石二百' },
+    { startSec: 49.2, endSec: 51, originalChineseText: fullText },
+  ]);
+
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].originalChineseText, fullText);
+  assert.equal(deduped[0].startSec, 46);
+  assert.equal(deduped[0].endSec, 51);
+
+  const windowed = deduplicateFastOcrCues([
+    { startSec: 0, endSec: 0.5, originalChineseText: fullText },
+    { startSec: 2.2, endSec: 2.5, originalChineseText: '寻找舍弟，若有寻得，重谢灵石二百' },
+    { startSec: 2.4, endSec: 3.2, originalChineseText: fullText },
+  ]);
+  assert.equal(windowed.length, 1, 'The i-to-i+2 window should collapse a brief partial read between repeated full reads');
+  assert.equal(windowed[0].originalChineseText, fullText);
+  assert.equal(windowed[0].startSec, 0);
+  assert.equal(windowed[0].endSec, 3.2);
+});
+
 test('corroborateOcrCuesWithAsr heals 20方->20万, attaches spokenAudioText & gender, and never adds phantom ASR cues', () => {
   const res = corroborateOcrCuesWithAsr(
     [

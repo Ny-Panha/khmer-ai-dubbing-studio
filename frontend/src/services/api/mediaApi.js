@@ -157,20 +157,58 @@ export async function splitVideoEpisodesApi({
  * Synchronize series state with backend server
  * @param {Object} series
  */
+const inFlightSeriesSyncs = new Map();
+const recentSeriesSyncs = new Map();
+
 export async function syncSeriesApi(series) {
   if (!series?.id) return { success: false };
   try {
-    const res = await fetch(`/api/series/${series.id}/sync`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Prefer: 'return=minimal' },
-      body: JSON.stringify({ series }),
-    });
-    if (res.status === 502 || !res.ok) {
-      notifyBackendOffline();
-    } else {
-      notifyBackendOnline();
+    const body = JSON.stringify({ series });
+    const seriesId = String(series.id);
+    let seriesRequests = inFlightSeriesSyncs.get(seriesId);
+    const existing = seriesRequests?.get(body);
+    if (existing) return await existing;
+
+    const recent = recentSeriesSyncs.get(seriesId);
+    if (recent && recent.expiresAt > Date.now() && recent.body === body) {
+      return { success: true };
     }
-    return await parseResponseJson(res, `Failed to sync series ${series.id}`);
+
+    const request = (async () => {
+      const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+        body,
+      });
+      if (res.status === 502 || !res.ok) {
+        notifyBackendOffline();
+      } else {
+        notifyBackendOnline();
+      }
+      const data = await parseResponseJson(res, `Failed to sync series ${seriesId}`);
+      if (res.ok && data?.success !== false && body.length <= 1_000_000) {
+        const cached = { body, expiresAt: Date.now() + 2000 };
+        recentSeriesSyncs.set(seriesId, cached);
+        setTimeout(() => {
+          if (recentSeriesSyncs.get(seriesId) === cached) recentSeriesSyncs.delete(seriesId);
+        }, 2000);
+      }
+      return data;
+    })();
+
+    if (!seriesRequests) {
+      seriesRequests = new Map();
+      inFlightSeriesSyncs.set(seriesId, seriesRequests);
+    }
+    seriesRequests.set(body, request);
+    try {
+      return await request;
+    } finally {
+      if (seriesRequests.get(body) === request) seriesRequests.delete(body);
+      if (seriesRequests.size === 0 && inFlightSeriesSyncs.get(seriesId) === seriesRequests) {
+        inFlightSeriesSyncs.delete(seriesId);
+      }
+    }
   } catch (err) {
     if (/ECONNREFUSED|unreachable|Failed to fetch|NetworkError/i.test(err?.message || '')) {
       notifyBackendOffline();

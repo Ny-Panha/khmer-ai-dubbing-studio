@@ -7,6 +7,7 @@ const {
   isSafeUploadPath,
   safeDecodeURI,
   sanitizeProjectName,
+  sanitizeEpisodeId,
   ensureProjectDirs,
   resolveMediaFile,
 } = require("../utils/pathUtils");
@@ -432,8 +433,11 @@ router.post("/render-video", async (req, res) => {
       (artifactEntry || (epMetaForBgm?.separationPreset || "turbo") === effectiveSeparationPreset)
     );
 
+    const hasPreSeparatedBgm = Boolean(
+      !effectiveYoutubeTransform.youtubeSafeAudio && !resolvedCustomBgmPath && epBgmMatchesPreset
+    );
     const effectiveEnableDemucs = Boolean(
-      !effectiveYoutubeTransform.youtubeSafeAudio && enableDemucs
+      !effectiveYoutubeTransform.youtubeSafeAudio && (hasPreSeparatedBgm || enableDemucs)
     );
 
     let renderResult;
@@ -447,7 +451,7 @@ router.post("/render-video", async (req, res) => {
         soundMode,
         enableDemucs: effectiveEnableDemucs,
         separationPreset: effectiveSeparationPreset,
-        ...(effectiveEnableDemucs && epBgmMatchesPreset ? { separatedBgAudioPath: resolvedEpBgmPath } : {}),
+        ...(hasPreSeparatedBgm ? { separatedBgAudioPath: resolvedEpBgmPath } : {}),
         fightSfxOnly: effectiveFightSfxOnly,
         bgVolume: effectiveBgVolume,
         khmerVolume: effectiveKhmerVolume,

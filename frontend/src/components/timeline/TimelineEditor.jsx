@@ -2457,6 +2457,8 @@ function TimelineEditor({
           playheadX={playheadX}
           currentTime={currentTime}
           isPlaying={isPlaying}
+          isScrubbing={isScrubbing}
+          videoRef={videoRef}
           playheadRef={playheadRef}
           playheadTimeTextRef={playheadTimeTextRef}
           setIsScrubbing={setIsScrubbing}

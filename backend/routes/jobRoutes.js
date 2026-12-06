@@ -391,6 +391,7 @@ router.post("/generate", async (req, res) => {
         error: err.message,
         existingJobId: err.existingJobId,
         status: err.status,
+        isVirtualLock: Boolean(err.isVirtualLock),
       });
     }
     res.status(500).json({ success: false, error: err.message });

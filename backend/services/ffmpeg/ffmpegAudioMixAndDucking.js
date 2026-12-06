@@ -9,6 +9,7 @@ const {
   ffmpeg,
   getSafeCliPath,
   getMediaDuration,
+  getMediaInfo,
 } = require("./ffmpegProbeAndFrames");
 
 
@@ -19,6 +20,72 @@ const DEFAULT_LEAD_IN_CUSHION_SEC = 0.045;  // 45ms acoustic safety cushion prot
 const DEFAULT_LEAD_OUT_CUSHION_SEC = 0.060; // 60ms trailing decay cushion protects final syllable & tail consonants
 const MIN_ACOUSTIC_CUSHION_SEC = 0.035;     // 35ms hard floor so silence trimming never clips aspirated onsets/endings
 const TTS_AUDIO_NORMALIZE_FILTER = "aresample=44100:async=1,aformat=sample_rates=44100:channel_layouts=stereo";
+const KHMER_VOICE_LEVELING_FILTER = "loudnorm=I=-16:TP=-1.5:LRA=11";
+const audioInputValidationCache = new Map();
+
+function joinFilterParts(...parts) {
+  return parts
+    .flat()
+    .filter((part) => typeof part === "string" && part.trim())
+    .join(",");
+}
+
+function addAudioInput(command, filePath) {
+  command.input(getSafeCliPath(filePath));
+  // Explicit -f mp3 prevents FFmpeg 8+ Lavf63 from misdetecting valid MP3s as raw H.266 (vvc) video
+  // which otherwise causes "Error binding filtergraph inputs/outputs: Invalid argument" on [idx:a].
+  if (path.extname(String(filePath || "")).toLowerCase() === ".mp3") {
+    command.inputFormat("mp3");
+  }
+  return command;
+}
+
+async function hasUsableAudioStream(filePath) {
+  let stat;
+  try {
+    stat = await fs.promises.stat(filePath);
+  } catch (err) {
+    if (err.code === "ENOENT" || err.code === "ENOTDIR") return false;
+    throw err;
+  }
+  if (!stat.isFile() || stat.size === 0) return false;
+
+  const cacheKey = `${path.resolve(filePath)}:${stat.size}:${stat.mtimeMs}`;
+  if (audioInputValidationCache.has(cacheKey)) return audioInputValidationCache.get(cacheKey);
+
+  const metadata = await getMediaInfo(filePath);
+  const isUsable = Array.isArray(metadata?.streams) &&
+    metadata.streams.some((stream) => stream.codec_type === "audio");
+  if (audioInputValidationCache.size >= 1024) {
+    audioInputValidationCache.delete(audioInputValidationCache.keys().next().value);
+  }
+  audioInputValidationCache.set(cacheKey, isUsable);
+  return isUsable;
+}
+
+async function validateAudioSegments(segments) {
+  const candidates = segments.filter((seg) => seg && !seg.muted && !seg.isMuted);
+  const valid = new Array(candidates.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < candidates.length) {
+      const index = cursor++;
+      const seg = candidates[index];
+      try {
+        valid[index] = seg.audioPath && await hasUsableAudioStream(seg.audioPath) ? seg : null;
+        if (!valid[index]) {
+          console.warn(`[FFmpegService] Skipping segment ${seg.id ?? seg.segmentId ?? index + 1}: no valid audio stream (${seg.audioPath || "missing audioPath"})`);
+        }
+      } catch (err) {
+        valid[index] = null;
+        const detail = String(err?.message || "unknown probe error").split(/\r?\n/).slice(-2).join(" ").slice(0, 240);
+        console.warn(`[FFmpegService] Skipping segment ${seg.id ?? seg.segmentId ?? index + 1}: audio probe failed (${detail})`);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(6, candidates.length) }, () => worker()));
+  return valid.filter(Boolean);
+}
 
 function spawnFfmpeg(args, options) {
   const child = spawn(FFMPEG_PATH, args, options);
@@ -28,7 +95,10 @@ function spawnFfmpeg(args, options) {
 
 function buildAtempoFilter(speedFactor) {
   const filters = [];
-  let remaining = speedFactor;
+  const parsedSpeed = Number(speedFactor);
+  let remaining = Number.isFinite(parsedSpeed) && parsedSpeed > 0
+    ? Math.max(0.25, Math.min(4.0, parsedSpeed))
+    : 1.0;
 
   while (remaining > 2.0) {
     filters.push("atempo=2.0");
@@ -626,8 +696,161 @@ function mergeTimeIntervals(rawIntervals, mergeGap = 0.3) {
   return merged;
 }
 
+function resolveSpeechIntervals(segments = [], paddingSeconds = 0.12, mergeGapSeconds = 0.25) {
+  if (!Array.isArray(segments)) return [];
+  const rawIntervals = [];
 
-function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.15, bgNormalVolume = 1.0, videoClips = []) {
+  const finiteTime = (values) => {
+    for (const value of values) {
+      if (typeof value === "number" && Number.isFinite(value)) return value;
+    }
+    return null;
+  };
+  const parsedTime = (values) => {
+    for (const value of values) {
+      if (value === undefined || value === null || value === "") continue;
+      const parsed = parseTimeToSec(value, Number.NaN);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return null;
+  };
+
+  for (const segment of segments) {
+    if (!segment || segment.isGap || segment.kind === "gap" || segment.type === "gap") continue;
+    const start = finiteTime([
+      segment.audioStartSec,
+      segment.startSeconds,
+      segment.startSec,
+    ]) ?? parsedTime([segment.audioStart, segment.start]);
+    if (!Number.isFinite(start)) continue;
+
+    const audioEnd = finiteTime([segment.audioEndSec]);
+    const audioDuration = finiteTime([segment.audioDurationSec, segment.audioDuration]);
+    const subtitleEnd = finiteTime([segment.endSeconds, segment.endSec])
+      ?? parsedTime([segment.end]);
+    const duration = finiteTime([segment.duration]);
+    const end = audioEnd !== null && audioEnd > start
+      ? audioEnd
+      : (audioDuration !== null && audioDuration > 0
+          ? start + audioDuration
+          : (subtitleEnd !== null && subtitleEnd > start
+              ? subtitleEnd
+              : (duration !== null && duration > 0 ? start + duration : null)));
+    if (!Number.isFinite(end) || end <= start) continue;
+
+    rawIntervals.push({
+      start: Math.max(0, start - paddingSeconds),
+      end: end + paddingSeconds,
+    });
+  }
+
+  return mergeTimeIntervals(rawIntervals, mergeGapSeconds);
+}
+
+function buildSpeechActivityExpression(intervals, fadeSeconds = 0.1) {
+  if (!Array.isArray(intervals) || intervals.length === 0) return "0";
+  const safeFade = Number.isFinite(Number(fadeSeconds)) ? Math.max(0.01, Number(fadeSeconds)) : 0.1;
+  const terms = intervals.filter((interval) => (
+    Number.isFinite(Number(interval?.start)) &&
+    Number.isFinite(Number(interval?.end)) &&
+    Number(interval.end) > Number(interval.start)
+  )).map((interval) => {
+    const start = Number(interval.start);
+    const end = Number(interval.end);
+    const fade = Math.max(0.01, Math.min(safeFade, (end - start) / 2));
+    const s = start.toFixed(3);
+    const e = end.toFixed(3);
+    const f = fade.toFixed(3);
+    return `if(between(t,${s},${e}),min(1,min((t-${s})/${f},(${e}-t)/${f})),0)`;
+  });
+  return `min(1,${terms.join("+")})`;
+}
+
+function buildVoiceGatedBackgroundFilters({
+  originalInput = "0:a:0",
+  demucsInput = "2:a:0",
+  intervals = [],
+  originalGain = 1,
+  demucsGain = 1,
+  mutedIntervals = [],
+  prefix = "voice_gate",
+  fadeSeconds = 0.1,
+} = {}) {
+  const filters = [];
+  const normalizeIntervals = (rawIntervals) => {
+    const sorted = (Array.isArray(rawIntervals) ? rawIntervals : [])
+      .map((interval) => ({ start: Number(interval?.start), end: Number(interval?.end) }))
+      .filter((interval) => Number.isFinite(interval.start) && Number.isFinite(interval.end) && interval.end > interval.start)
+      .sort((a, b) => a.start - b.start);
+    const merged = [];
+    for (const interval of sorted) {
+      const previous = merged[merged.length - 1];
+      if (previous && interval.start <= previous.end) {
+        previous.end = Math.max(previous.end, interval.end);
+      } else {
+        merged.push(interval);
+      }
+    }
+    return merged;
+  };
+  const speechIntervals = normalizeIntervals(intervals);
+  const chunks = [];
+  for (let i = 0; i < speechIntervals.length; i += 35) {
+    chunks.push(speechIntervals.slice(i, i + 35));
+  }
+  const originalBase = `${prefix}_original_base`;
+  filters.push(
+    `[${originalInput}]${TTS_AUDIO_NORMALIZE_FILTER},volume=${Number(originalGain).toFixed(3)}[${originalBase}]`
+  );
+
+  let originalLabel = originalBase;
+  for (let i = 0; i < chunks.length; i++) {
+    const nextLabel = `${prefix}_original_${i}`;
+    const activity = buildSpeechActivityExpression(chunks[i], fadeSeconds);
+    filters.push(`[${originalLabel}]volume='1-(${activity})':eval=frame[${nextLabel}]`);
+    originalLabel = nextLabel;
+  }
+
+  const muted = normalizeIntervals(mutedIntervals);
+  for (let i = 0; i < muted.length; i += 35) {
+    const chunk = muted.slice(i, i + 35);
+    const condition = chunk.map((interval) =>
+      `between(t,${interval.start.toFixed(3)},${interval.end.toFixed(3)})`
+    ).join("+");
+    const nextLabel = `${prefix}_original_muted_${i / 35}`;
+    filters.push(`[${originalLabel}]volume='if(gt(${condition},0),0,1)':eval=frame[${nextLabel}]`);
+    originalLabel = nextLabel;
+  }
+
+  const demucsGainValue = Math.max(0, Math.min(2, Number(demucsGain) || 0));
+  let demucsLabel = `${prefix}_demucs_speech`;
+  if (chunks.length === 0) {
+    filters.push(
+      `[${demucsInput}]${TTS_AUDIO_NORMALIZE_FILTER},volume=0[${demucsLabel}]`
+    );
+  } else {
+    const gatedLabels = chunks.map((chunk, index) => {
+      const label = `${prefix}_demucs_${index}`;
+      const activity = buildSpeechActivityExpression(chunk, fadeSeconds);
+      filters.push(
+        `[${demucsInput}]${TTS_AUDIO_NORMALIZE_FILTER},volume='${demucsGainValue.toFixed(3)}*(${activity})':eval=frame[${label}]`
+      );
+      return `[${label}]`;
+    });
+    if (gatedLabels.length === 1) {
+      demucsLabel = gatedLabels[0].slice(1, -1);
+    } else {
+      filters.push(
+        `${gatedLabels.join("")}amix=inputs=${gatedLabels.length}:duration=first:normalize=0[${demucsLabel}]`
+      );
+    }
+  }
+
+  return { filters, originalLabel, demucsLabel };
+}
+
+
+function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.40, bgNormalVolume = 1.0, videoClips = []) {
   const MAX_TERMS_PER_VOLUME_EXPR = 35;
   const mutedClipWindows = (Array.isArray(videoClips) ? videoClips : [])
     .filter((c) => c.isMuted)
@@ -718,7 +941,7 @@ function buildFightSfxAudioFilter() {
  * Explicit user background mute (`bgVolume <= 0.005`, `youtubeSafeAudio`, or non-dialogue clip mute) is preserved.
  */
 function resolveAudioMixPolicy({
-  bgVolume = 0.15,
+  bgVolume = 0.40,
   khmerVolume = 1.3,
   youtubeSafeAudio = false,
   fightSfxOnly = false,
@@ -728,24 +951,17 @@ function resolveAudioMixPolicy({
   videoClips = [],
 } = {}) {
   const rawBg = Number(bgVolume);
-  const safeBgVol = Number.isFinite(rawBg) ? Math.max(0, Math.min(2.0, rawBg)) : 0.15;
+  const safeBgVol = Number.isFinite(rawBg) ? Math.max(0, Math.min(2.0, rawBg)) : 0.40;
   const normalizedPreset = String(separationPreset || "turbo").trim().toLowerCase();
   const effectiveFightSfxOnly = Boolean(
     !youtubeSafeAudio && !isCustomBgm && (fightSfxOnly || normalizedPreset === "fight_sfx")
   );
-  // Separated Demucs stems already have Chinese speech removed; normalize gain curve so BGM + Combat SFX
-  // stay clearly audible under Khmer voice and swell back up during non-speech combat gaps.
-  const isCleanSeparatedStem = Boolean(isSeparatedStem && !isCustomBgm && !effectiveFightSfxOnly && !youtubeSafeAudio);
   const effectiveBgDuck = safeBgVol <= 0.005
     ? 0
-    : (isCleanSeparatedStem && safeBgVol > 0.05
-        ? Math.min(2.0, Number((safeBgVol * 1.5).toFixed(3)))
-        : safeBgVol);
+    : safeBgVol;
   const effectiveBgNormal = safeBgVol <= 0.005
     ? 0
-    : (isCleanSeparatedStem && safeBgVol > 0.05
-        ? Math.min(2.0, Number(Math.max(safeBgVol * 2.8, 0.50).toFixed(3)))
-        : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3))));
+    : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3)));
   const rawKhmer = Number(khmerVolume);
   const safeKhmerVol = Number.isFinite(rawKhmer) ? Math.max(0, Math.min(3.0, rawKhmer)) : 1.3;
   const clipsArr = Array.isArray(videoClips) ? videoClips : [];
@@ -1069,16 +1285,41 @@ function computeOverlapCrossfadePlan(segments = []) {
  * Build FFmpeg audio filter chain for a single narration segment in the master mix.
  * - Applies smooth adaptive half-sine (curve=hsin) crossfade (afade=t=in / afade=t=out)
  *   strictly within overlapping dialogue boundaries across both same-lane and multi-lane clips.
- * - Preserves original audio files, timing, speed, pitch, and voice identity (zero atempo / zero hard cuts).
+ * - Preserves source files and voice identity while applying requested relative speed at assembly time.
  */
+function resolveSegmentRelativeAtempoFactor(seg) {
+  const parseNumericSpeed = (val) => {
+    if (typeof val === "number" && Number.isFinite(val) && val > 0) return val;
+    const s = String(val ?? "").trim().toLowerCase();
+    if (!s || s === "normal") return 1.0;
+    if (s === "fast") return 1.25;
+    if (s === "slow") return 0.75;
+    const n = Number(s.replace(/x$/i, ""));
+    return Number.isFinite(n) && n > 0 ? n : 1.0;
+  };
+  const requestedSpeed = parseNumericSpeed(seg?.speed ?? seg?.appliedSpeed ?? 1.0);
+  const fileSpeed = parseNumericSpeed(seg?.audioFileSpeed ?? 1.0);
+  const ratio = requestedSpeed / fileSpeed;
+  if (!Number.isFinite(ratio) || ratio <= 0) return 1.0;
+  return Math.min(4.0, Math.max(0.25, ratio));
+}
+
 function buildSegmentMixFilterChain(seg, nextOverlap = null, startMs = 0, prevOverlap = null) {
-  const rawOffset = typeof seg.audioOffset === "number" && !isNaN(seg.audioOffset) ? seg.audioOffset : 0;
-  const dur = typeof seg.durSec === "number" && !isNaN(seg.durSec) ? seg.durSec : null;
+  const rawOffset = Number.isFinite(seg.audioOffset) ? seg.audioOffset : 0;
+  const dur = Number.isFinite(seg.durSec) && seg.durSec > 0 ? seg.durSec : null;
   const audioOffset = (dur && rawOffset >= dur) ? 0 : Math.max(0, rawOffset);
+  const delayMs = Number.isFinite(Number(startMs)) ? Math.max(0, Math.round(Number(startMs))) : 0;
 
   const filters = [];
+  const relSpeed = resolveSegmentRelativeAtempoFactor(seg);
   if (dur > 0 && (seg.audioTrimmed || seg.userTrimmed || audioOffset > 0)) {
-    filters.push(`atrim=start=${audioOffset}:duration=${dur}`, "asetpts=PTS-STARTPTS");
+    const sourceDur = Math.abs(relSpeed - 1.0) > 0.005 ? roundSec3(dur * relSpeed) : dur;
+    if (Number.isFinite(sourceDur) && sourceDur > 0) {
+      filters.push(`atrim=start=${audioOffset}:duration=${sourceDur}`, "asetpts=PTS-STARTPTS");
+    }
+  }
+  if (Math.abs(relSpeed - 1.0) > 0.005) {
+    filters.push(buildAtempoFilter(relSpeed));
   }
 
   // Use precomputed crossfade plan when provided, or derive directly from prevOverlap/nextOverlap
@@ -1140,15 +1381,31 @@ function buildSegmentMixFilterChain(seg, nextOverlap = null, startMs = 0, prevOv
     }
   }
 
-  if (fadeIn && fadeIn.durSec >= CROSSFADE_MIN_OVERLAP_SEC) {
-    filters.push(`afade=t=in:st=0:d=${fadeIn.durSec.toFixed(3)}:curve=${CROSSFADE_CURVE}`);
+  const fadeInDur = Number(fadeIn?.durSec);
+  if (
+    Number.isFinite(fadeInDur) &&
+    fadeInDur >= CROSSFADE_MIN_OVERLAP_SEC &&
+    (!dur || fadeInDur <= dur)
+  ) {
+    filters.push(`afade=t=in:st=0:d=${fadeInDur.toFixed(3)}:curve=${CROSSFADE_CURVE}`);
   }
-  if (fadeOut && fadeOut.durSec >= CROSSFADE_MIN_OVERLAP_SEC) {
-    filters.push(`afade=t=out:st=${fadeOut.relStartSec.toFixed(3)}:d=${fadeOut.durSec.toFixed(3)}:curve=${CROSSFADE_CURVE}`);
+  const fadeOutStart = Number(fadeOut?.relStartSec);
+  const requestedFadeOutDur = Number(fadeOut?.durSec);
+  const fadeOutDur = dur && Number.isFinite(fadeOutStart)
+    ? Math.min(requestedFadeOutDur, dur - fadeOutStart)
+    : requestedFadeOutDur;
+  if (
+    Number.isFinite(fadeOutStart) &&
+    fadeOutStart >= 0 &&
+    Number.isFinite(fadeOutDur) &&
+    fadeOutDur >= CROSSFADE_MIN_OVERLAP_SEC &&
+    (!dur || fadeOutStart < dur)
+  ) {
+    filters.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOutDur.toFixed(3)}:curve=${CROSSFADE_CURVE}`);
   }
 
-  filters.push(`adelay=${startMs}|${startMs}`);
-  return filters.join(",");
+  filters.push(`adelay=${delayMs}|${delayMs}`);
+  return joinFilterParts(filters);
 }
 
 function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {}) {
@@ -1156,7 +1413,7 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
     if (!segments || segments.length === 0) {
       return reject(new Error("No segments provided for synchronization"));
     }
-    const validSegs = segments.filter((s) => !s.muted && !s.isMuted && s.audioPath && fs.existsSync(s.audioPath));
+    const validSegs = await validateAudioSegments(segments);
     if (validSegs.length === 0) {
       return reject(new Error("No valid audio files found for segments"));
     }
@@ -1188,24 +1445,32 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
 
     if (validSegs.length === 1) {
       const secVal = resolveSegmentStartSec(validSegs[0], 0);
-      const startMs = Math.max(0, Math.round(secVal * 1000));
+      const startMs = Number.isFinite(secVal) ? Math.max(0, Math.round(secVal * 1000)) : 0;
       const seg0 = validSegs[0];
-      const rawOffset = typeof seg0.audioOffset === "number" && !isNaN(seg0.audioOffset) ? seg0.audioOffset : 0;
-      let dur = typeof seg0.audioDurationSec === "number" && !isNaN(seg0.audioDurationSec) ? seg0.audioDurationSec : (typeof seg0.durSec === "number" ? seg0.durSec : null);
+      const rawOffset = Number.isFinite(seg0.audioOffset) ? seg0.audioOffset : 0;
+      let dur = Number.isFinite(seg0.audioDurationSec) && seg0.audioDurationSec > 0
+        ? seg0.audioDurationSec
+        : (Number.isFinite(seg0.durSec) && seg0.durSec > 0 ? seg0.durSec : null);
       if (seg0.audioTrimmed && typeof seg0.audioEndSec === "number" && typeof seg0.audioStartSec === "number" && seg0.audioEndSec > seg0.audioStartSec) {
         dur = Math.max(0.1, parseFloat((seg0.audioEndSec - seg0.audioStartSec).toFixed(3)));
       }
       const audioOffset = (dur && rawOffset >= dur) ? 0 : Math.max(0, rawOffset);
-      let trimPrefix = "";
+      const relSpeed0 = resolveSegmentRelativeAtempoFactor(seg0);
+      const filters = [TTS_AUDIO_NORMALIZE_FILTER, KHMER_VOICE_LEVELING_FILTER];
       if (dur > 0 && (seg0.audioTrimmed || seg0.userTrimmed || audioOffset > 0)) {
-        trimPrefix = `atrim=start=${audioOffset}:duration=${dur},asetpts=PTS-STARTPTS,`;
+        const sourceDur0 = Math.abs(relSpeed0 - 1.0) > 0.005 ? roundSec3(dur * relSpeed0) : dur;
+        if (Number.isFinite(sourceDur0) && sourceDur0 > 0) {
+          filters.push(`atrim=start=${audioOffset}:duration=${sourceDur0}`, "asetpts=PTS-STARTPTS");
+        }
       }
-      const filters = startMs > 0
-        ? [`${TTS_AUDIO_NORMALIZE_FILTER},${trimPrefix}adelay=${startMs}|${startMs}`]
-        : (trimPrefix ? [`${TTS_AUDIO_NORMALIZE_FILTER},${trimPrefix}anull`] : [TTS_AUDIO_NORMALIZE_FILTER]);
-      return ffmpeg()
-        .input(getSafeCliPath(validSegs[0].audioPath))
-        .audioFilters(filters)
+      if (Math.abs(relSpeed0 - 1.0) > 0.005) {
+        filters.push(buildAtempoFilter(relSpeed0));
+      }
+      filters.push("alimiter=limit=0.95");
+      if (startMs > 0) filters.push(`adelay=${startMs}|${startMs}`);
+      const filterGraph = joinFilterParts(filters);
+      return addAudioInput(ffmpeg(), validSegs[0].audioPath)
+        .audioFilters([filterGraph])
         .audioCodec("libmp3lame")
         .audioFrequency(44100)
         .audioChannels(2)
@@ -1216,6 +1481,7 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
           resolve(outputAudioPath);
         })
         .on("error", (err) => {
+          console.error(`[FFmpegService] Single-segment filtergraph failed: ${filterGraph}`);
           if (fs.existsSync(tempOutputPath)) {
             try { fs.unlinkSync(tempOutputPath); } catch (_) {}
           }
@@ -1352,15 +1618,20 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
           const mixInputs = [];
 
           liveSegs.forEach((seg, idx) => {
-            command.input(getSafeCliPath(seg.audioPath));
-            const startMs = Math.max(0, Math.round(seg.startSec * 1000));
+            addAudioInput(command, seg.audioPath);
+            const startMs = Number.isFinite(Number(seg.startSec))
+              ? Math.max(0, Math.round(Number(seg.startSec) * 1000))
+              : 0;
             const filterChain = buildSegmentMixFilterChain(seg, null, startMs, null);
-            filterParts.push(`[${idx}:a]${TTS_AUDIO_NORMALIZE_FILTER},${filterChain}[a${idx}]`);
+            filterParts.push(`[${idx}:a]${joinFilterParts(TTS_AUDIO_NORMALIZE_FILTER, KHMER_VOICE_LEVELING_FILTER, filterChain)}[a${idx}]`);
             mixInputs.push(`[a${idx}]`);
           });
 
           const N = liveSegs.length;
-          const filterStr = filterParts.join(";") + ";" + mixInputs.join("") + "amix=inputs=" + N + ":duration=longest:dropout_transition=2147483647,volume=" + N + ",alimiter=limit=0.95[outa]";
+          const mixFilter = N === 1
+            ? `${mixInputs[0]}anull[outa]`
+            : `${mixInputs.join("")}amix=inputs=${N}:duration=longest:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[outa]`;
+          const filterStr = [...filterParts, mixFilter].filter(Boolean).join(";");
           command.complexFilter(filterStr);
 
           if (isWav) {
@@ -1374,6 +1645,7 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
             .output(getSafeCliPath(outPath))
             .on("end", () => resBatch(outPath))
             .on("error", (err) => {
+              console.error(`[FFmpegService] Audio batch filtergraph failed: ${filterStr}`);
               const msg = String(err?.message || "");
               if (allowRetry && /No such file or directory|Error opening input/i.test(msg)) {
                 console.warn(`[FFmpegService] ⚠️ Concurrent audio file swap detected during sync batch — retrying batch with live files...`);
@@ -1433,14 +1705,20 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
             normLabels.push(`[b${bIdx}]`);
           });
           const M = intermediateChunkPaths.length;
-          const mixFilter = `${normParts.join(";")};${normLabels.join("")}amix=inputs=${M}:duration=longest:dropout_transition=2147483647,volume=${M},alimiter=limit=0.95[outa]`;
+          const mixOutput = M === 1
+            ? `${normLabels[0]}anull[outa]`
+            : `${normLabels.join("")}amix=inputs=${M}:duration=longest:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[outa]`;
+          const mixFilter = [...normParts, mixOutput].filter(Boolean).join(";");
           finalCmd.complexFilter(mixFilter);
           finalCmd.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-q:a 2"]);
           finalCmd.audioCodec("libmp3lame")
             .output(safeTempPath)
             .on("start", function () { applyBelowNormalPriority(this.ffmpegProc); })
             .on("end", () => resFinal())
-            .on("error", rejFinal)
+            .on("error", (err) => {
+              console.error(`[FFmpegService] Final narration filtergraph failed: ${mixFilter}`);
+              rejFinal(err);
+            })
             .run();
         } catch (fErr) {
           rejFinal(fErr);
@@ -1658,6 +1936,7 @@ module.exports = {
   DEFAULT_LEAD_OUT_CUSHION_SEC,
   MIN_ACOUSTIC_CUSHION_SEC,
   TTS_AUDIO_NORMALIZE_FILTER,
+  KHMER_VOICE_LEVELING_FILTER,
   parseTimeToSec,
   toSrtTime,
   buildAtempoFilter,
@@ -1668,8 +1947,12 @@ module.exports = {
   applyInnerThoughtAudioEffect,
   mergeTimeIntervals,
   buildDynamicDuckingFilter,
+  resolveSpeechIntervals,
+  buildSpeechActivityExpression,
+  buildVoiceGatedBackgroundFilters,
   buildFightSfxAudioFilter,
   resolveAudioMixPolicy,
+  resolveSegmentRelativeAtempoFactor,
   measureQuietStemMakeupFilter,
   extractAudio,
   extractValidTimestamp,

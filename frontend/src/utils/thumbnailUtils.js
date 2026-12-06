@@ -2,6 +2,7 @@
  * Video Thumbnail Extractor for CapCut-Style Filmstrips & Media Library
  * Extracts lightweight keyframe snapshots from video using HTML5 Video + Canvas
  */
+import { resolveMediaUrl } from './mediaUrls';
 
 export function generateVideoThumbnails(videoUrl, duration = 30, count = null, signal) {
   return new Promise((resolve) => {
@@ -111,7 +112,7 @@ export function generateVideoThumbnails(videoUrl, duration = 30, count = null, s
     // Defer hidden filmstrip loading briefly so the main <video> player gets full HTTP/1.1 & decoder priority on load
     startDelayTimer = setTimeout(() => {
       if (!finished) {
-        v.src = videoUrl;
+        v.src = resolveMediaUrl(videoUrl);
       }
     }, 1200);
   });

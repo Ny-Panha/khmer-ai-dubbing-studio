@@ -441,6 +441,7 @@ test('13 & 14. Real Episode Lock: New job cannot execute while old worker is sto
     () => queue.enqueueJob({ seriesId: 'series_lock_e2e', episodeId: 'ep_lock_1', throwOnDuplicate: true }),
     (err) => {
       assert.equal(err.code, 'DUPLICATE_ACTIVE_JOB');
+      assert.equal(err.isVirtualLock, false);
       return true;
     }
   );

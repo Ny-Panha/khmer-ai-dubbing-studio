@@ -5,6 +5,10 @@ const path = require('node:path');
 
 const audioRoutes = require('../routes/audioRoutes');
 const { getMediaDuration } = require('../services/ffmpegService');
+const {
+  buildSegmentMixFilterChain,
+  resolveSegmentRelativeAtempoFactor,
+} = require('../services/ffmpeg/ffmpegAudioMixAndDucking');
 const { uploadsDir, ensureProjectDirs } = require('../utils/pathUtils');
 const { getSeriesMetadata, updateSeriesMetadata } = require('../services/episodeService');
 
@@ -135,6 +139,92 @@ test('segment speed endpoint stretches one existing clip and marks only the mast
   }
 });
 
+test('metadata-only speed edits preserve source audio and waveform while scaling duration from base speed', async () => {
+  const seriesId = `speed_metadata_${Date.now()}`;
+  const episodeId = 'ep_speed_metadata_test';
+  const { audioDir } = ensureProjectDirs(seriesId, episodeId, seriesId);
+  const seriesDir = path.join(uploadsDir, 'projects', seriesId);
+  const audioPath = path.join(audioDir, 'clip_source.wav');
+  const audioBytes = createSineWaveWav();
+  fs.writeFileSync(audioPath, audioBytes);
+  const segment = {
+    id: 'clip-metadata',
+    _uid: 'clip-metadata-uid',
+    khmer: 'សំឡេងសាកល្បង',
+    audioPath,
+    rawAudioPath: audioPath,
+    audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/clip_source.wav`,
+    audioDurationSec: 2,
+    finalAudioDuration: 2,
+    baseAudioDurationSec: 2,
+    rawAudioDurationSec: 2,
+    naturalAudioDuration: 2,
+    audioFileDurationSec: 2,
+    audioFileSpeed: 1,
+    appliedSpeed: 1,
+    speed: 1,
+    audioStartSec: 0,
+    audioEndSec: 2,
+    waveformPeaks: [0.1, 0.6, 0.2],
+    waveformDuration: 2,
+    ttsStatus: 'ready',
+  };
+  fs.writeFileSync(path.join(seriesDir, 'series.json'), JSON.stringify({
+    id: seriesId,
+    episodes: [{ id: episodeId, scriptData: { segments: [segment] } }],
+  }));
+  try {
+    const speedRoute = audioRoutes.stack
+      .find((layer) => layer.route?.path === '/audio/segment-speed')
+      ?.route.stack[0].handle;
+    assert.equal(typeof speedRoute, 'function');
+
+    const updateSpeed = async (speed) => {
+      const response = {
+        statusCode: 200,
+        status(code) {
+          this.statusCode = code;
+          return this;
+        },
+        json(data) {
+          this.data = data;
+          return this;
+        },
+      };
+      await speedRoute({
+        body: {
+          seriesId,
+          episodeId,
+          segmentId: segment.id,
+          segmentUid: segment._uid,
+          speed,
+          metadataOnly: true,
+        },
+      }, response);
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.data.success, true);
+      return response.data.segment;
+    };
+
+    const fastSegment = await updateSpeed(1.5);
+    assert.equal(fastSegment.audioPath, audioPath);
+    assert.equal(fastSegment.audioUrl, segment.audioUrl);
+    assert.equal(fastSegment.audioFileSpeed, 1);
+    assert.equal(fastSegment.baseAudioDurationSec, 2);
+    assert.ok(Math.abs(fastSegment.finalAudioDuration - (2 / 1.5)) < 0.001);
+    assert.deepEqual(fastSegment.waveformPeaks, segment.waveformPeaks);
+    assert.equal(fastSegment.waveformDuration, segment.waveformDuration);
+
+    const slowSegment = await updateSpeed(0.75);
+    assert.equal(slowSegment.audioPath, audioPath);
+    assert.equal(slowSegment.audioFileSpeed, 1);
+    assert.ok(Math.abs(slowSegment.finalAudioDuration - (2 / 0.75)) < 0.001);
+    assert.deepEqual(fs.readFileSync(audioPath), audioBytes, 'metadata speed changes must not rewrite source audio');
+  } finally {
+    fs.rmSync(seriesDir, { recursive: true, force: true });
+  }
+});
+
 test('HTML-audio preview maps target speed to source offset and effective clip duration', async () => {
   const {
     computeSegmentAudioSyncTarget,
@@ -189,4 +279,41 @@ test('existing-audio speed edits update local state before the TTS regeneration 
   assert.match(existingAudioPath, /updateSegmentSpeedApi\(/);
   assert.doesNotMatch(existingAudioPath, /generateSingleSegmentAudio\(/);
   assert.doesNotMatch(existingAudioPath, /textStatus:\s*autoRegen\s*\?\s*'generating'/);
+});
+
+test('clip speed control persists metadata without entering a TTS regeneration path', () => {
+  const hookCode = fs.readFileSync(
+    path.join(__dirname, '../../frontend/src/hooks/useAudioDubbing.js'),
+    'utf8'
+  );
+  const voiceSettingsCode = fs.readFileSync(
+    path.join(__dirname, '../../frontend/src/components/voice/VoiceSettings.jsx'),
+    'utf8'
+  );
+  const handlerStart = hookCode.indexOf('const handleUpdateSegmentSpeed = async');
+  const ttsPathStart = hookCode.indexOf('const currentKhmerText =', handlerStart);
+  const existingAudioPath = hookCode.slice(handlerStart, ttsPathStart);
+  const speedControl = voiceSettingsCode.match(/const handleClipSpeedChange = useCallback\([\s\S]*?\n  \}, \[onUpdateSegmentSpeed/);
+
+  assert.ok(speedControl, 'Clip Inspector speed control handler should exist');
+  assert.match(speedControl[0], /onUpdateSegmentSpeed\(segIdOrIndex,\s*newSpeed,\s*false,\s*effectiveIndex\)/);
+  assert.match(existingAudioPath, /metadataOnly:\s*true/);
+  assert.doesNotMatch(existingAudioPath, /generateSingleSegmentAudio\(/);
+  assert.doesNotMatch(existingAudioPath, /delete\s+\w+\.waveform/);
+});
+
+test('export mix applies relative atempo to an untouched base-speed source', () => {
+  assert.equal(resolveSegmentRelativeAtempoFactor({ speed: 1.5, audioFileSpeed: 1 }), 1.5);
+  assert.equal(resolveSegmentRelativeAtempoFactor({ speed: 0.75, audioFileSpeed: 1.5 }), 0.5);
+
+  const filter = buildSegmentMixFilterChain({
+    audioOffset: 0,
+    audioTrimmed: true,
+    durSec: 2,
+    speed: 1.5,
+    audioFileSpeed: 1,
+  });
+
+  assert.match(filter, /atrim=start=0:duration=3/);
+  assert.match(filter, /atempo=1\.5000/);
 });

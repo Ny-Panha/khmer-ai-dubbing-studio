@@ -1,6 +1,7 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
+const crypto = require('crypto');
 const {
   getNextAvailableEpisodeNumber,
   generateUniqueEpisodeId,
@@ -196,17 +197,141 @@ async function readSeriesManifestAsync(seriesId, options = {}) {
   }
 }
 
+let _ttsHashFn = null;
+function getTtsComputeTextSha256() {
+  if (_ttsHashFn !== null) return _ttsHashFn;
+  try {
+    const tts = require('./ttsService');
+    _ttsHashFn = typeof tts?.computeTextSha256 === 'function' ? tts.computeTextSha256 : false;
+  } catch (_) {
+    _ttsHashFn = false;
+  }
+  return _ttsHashFn;
+}
+
+function computeSegmentTextSha256(text = '') {
+  const fn = getTtsComputeTextSha256();
+  if (fn) return fn(String(text || ''));
+  return crypto.createHash('sha256').update(String(text || '').trim()).digest('hex');
+}
+
+function computeSegmentTextSha256Candidates(text = '') {
+  const rawStr = String(text || '').trim();
+  const candidates = [];
+  if (!rawStr) return candidates;
+  const canonical = computeSegmentTextSha256(rawStr);
+  if (canonical) candidates.push(canonical);
+  const rawHash = crypto.createHash('sha256').update(rawStr).digest('hex');
+  if (rawHash && rawHash !== canonical) candidates.push(rawHash);
+  return candidates;
+}
+
+function isAudioRefForEpisode(ref, episodeId) {
+  if (!ref || typeof ref !== 'string' || !episodeId) return true;
+  const normalized = ref.replace(/\\/g, '/');
+  const match = normalized.match(/\/episodes\/([^/]+)\//i);
+  if (!match || !match[1]) return true;
+  return sanitizeEpisodeId(match[1]) === sanitizeEpisodeId(episodeId);
+}
+
+const PRESERVED_SEGMENT_AUDIO_FIELDS = [
+  'audioUrl', 'audioPath', 'audioFile', 'audioFileName',
+  'rawAudioPath', 'rawAudioFile',
+  'audioDurationSec', 'audioDuration', 'finalAudioDuration',
+  'rawAudioDurationSec', 'naturalAudioDuration', 'baseAudioDurationSec', 'rawAudioDur', 'originalAudioDuration',
+  'audioFileSpeed', 'appliedSpeed', 'audioSignature', 'textHash',
+  'voiceAudioVariants', 'deliveryVariants',
+  'actualVoiceId', 'rawVoiceId', 'ttsStatus', 'audioGenerated',
+];
+
+function preserveSegmentAudioFromDisk(incomingSegments, diskSegments) {
+  if (!Array.isArray(incomingSegments) || incomingSegments.length === 0) return incomingSegments;
+  if (!Array.isArray(diskSegments) || diskSegments.length === 0) return incomingSegments;
+
+  const diskByKey = new Map();
+  for (const dSeg of diskSegments) {
+    if (!dSeg || typeof dSeg !== 'object') continue;
+    for (const key of getSegmentIdentityKeys(dSeg)) {
+      if (key && !diskByKey.has(String(key))) diskByKey.set(String(key), dSeg);
+    }
+    if (dSeg.sourceCueId && !diskByKey.has(`cue:${dSeg.sourceCueId}`)) {
+      diskByKey.set(`cue:${dSeg.sourceCueId}`, dSeg);
+    }
+  }
+
+  return incomingSegments.map((incSeg) => {
+    if (!incSeg || typeof incSeg !== 'object') return incSeg;
+    if (incSeg.skipTTS || incSeg.ttsStatus === 'skipped_non_speech' || incSeg.status === 'skipped_non_speech') {
+      return incSeg;
+    }
+    const incHasAudio = Boolean(incSeg.audioUrl || incSeg.audioPath || incSeg.audioFile);
+    if (incHasAudio) return incSeg;
+
+    let diskSeg = null;
+    for (const key of getSegmentIdentityKeys(incSeg)) {
+      if (key && diskByKey.has(String(key))) {
+        diskSeg = diskByKey.get(String(key));
+        break;
+      }
+    }
+    if (!diskSeg && incSeg.sourceCueId) {
+      diskSeg = diskByKey.get(`cue:${incSeg.sourceCueId}`) || null;
+    }
+    if (!diskSeg || !(diskSeg.audioUrl || diskSeg.audioPath || diskSeg.audioFile)) return incSeg;
+
+    const incText = String(incSeg.khmer || incSeg.khmerText || incSeg.khmerTranslatedText || incSeg.text || '').trim();
+    const diskText = String(diskSeg.khmer || diskSeg.khmerText || diskSeg.khmerTranslatedText || diskSeg.text || '').trim();
+    if (incText && diskText && incText !== diskText) return incSeg;
+
+    const incVoice = String(incSeg.voiceOverride || incSeg.voiceId || incSeg.khmerVoiceId || '').trim();
+    const diskVoice = String(diskSeg.voiceOverride || diskSeg.voiceId || diskSeg.khmerVoiceId || diskSeg.actualVoiceId || '').trim();
+    if (incVoice && diskVoice && incVoice !== diskVoice) return incSeg;
+
+    const merged = { ...incSeg };
+    for (const field of PRESERVED_SEGMENT_AUDIO_FIELDS) {
+      if (diskSeg[field] !== undefined && (merged[field] === undefined || merged[field] === null || merged[field] === '')) {
+        merged[field] = diskSeg[field];
+      }
+    }
+    if (diskSeg.ttsStatus === 'ready' && (!incSeg.ttsStatus || incSeg.ttsStatus === 'pending')) {
+      merged.ttsStatus = 'ready';
+      merged.audioGenerated = true;
+      if (!incSeg.audioOutdated || (incText === diskText && (!incVoice || incVoice === diskVoice))) {
+        merged.audioOutdated = false;
+      }
+    }
+    return merged;
+  });
+}
+
 async function readEpisodeFromManifestAsync(seriesId, episode, options = {}) {
   if (!episode) return null;
-  const seriesDir = path.join(options.projectsDir || PROJECTS_DIR, sanitizeProjectName(seriesId));
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const projectsDir = options.projectsDir || PROJECTS_DIR;
+  const seriesDir = path.join(projectsDir, cleanSeries);
   const dataPath = getEpisodeDataPath(seriesDir, episode.id);
+  let loaded = episode;
+  let hadDataFile = false;
   try {
     const data = JSON.parse(await fsp.readFile(dataPath, 'utf8'));
-    return { ...episode, ...data, id: episode.id, isSummary: false };
+    loaded = { ...episode, ...data, id: episode.id, isSummary: false };
+    hadDataFile = true;
   } catch (err) {
-    if (err.code === 'ENOENT') return episode;
-    throw err;
+    if (err.code !== 'ENOENT') throw err;
   }
+
+  if (hadDataFile && options.skipDiskHydration !== true) {
+    const mutated = applySafeDiskHydration(loaded, cleanSeries, seriesDir, projectsDir);
+    if (mutated && !seriesCreationLocks.has(getSeriesLockKey(cleanSeries, projectsDir))) {
+      try {
+        const epData = extractEpisodeData(loaded);
+        if (Object.keys(epData).length > 0) {
+          await atomicWriteJsonAsync(dataPath, epData);
+        }
+      } catch (_) {}
+    }
+  }
+  return loaded;
 }
 
 async function readSeriesMetadataAsync(seriesId, options = {}) {
@@ -321,7 +446,7 @@ async function saveSeriesMetadataAsync(series, options = {}) {
   delete manifest.seriesSpeakerMap;
   const manifestEpisodes = [];
   for (const ep of manifest.episodes || []) {
-    if (!ep || !ep.id) {
+    if (!ep || !ep.id || ep.isSummary === true) {
       manifestEpisodes.push(ep);
       continue;
     }
@@ -330,12 +455,8 @@ async function saveSeriesMetadataAsync(series, options = {}) {
       manifestEpisodes.push(ep);
       continue;
     }
-    if (Object.keys(episodeData).length > 0) {
-      await atomicWriteJsonAsync(getEpisodeDataPath(seriesDir, ep.id), episodeData);
-      manifestEpisodes.push(buildEpisodeManifest(ep));
-    } else {
-      manifestEpisodes.push(ep);
-    }
+    await atomicWriteJsonAsync(getEpisodeDataPath(seriesDir, ep.id), episodeData);
+    manifestEpisodes.push(buildEpisodeManifest(ep));
   }
   if (Object.keys(seriesData).length > 0) {
     await atomicWriteJsonAsync(path.join(seriesDir, 'series-data.json'), seriesData);
@@ -480,9 +601,35 @@ function sanitizeRenderedVideoRef(renderedVideo, { checkDisk = false, uploadsDir
   return renderedVideo;
 }
 
+async function pathExistsAsync(targetPath) {
+  try {
+    await fsp.access(targetPath);
+    return true;
+  } catch (err) {
+    if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(err.code)) return false;
+    throw err;
+  }
+}
+
+async function sanitizeRenderedVideoRefAsync(renderedVideo, { checkDisk = false, uploadsDir = UPLOADS_DIR } = {}) {
+  const safeRef = sanitizeRenderedVideoRef(renderedVideo, { checkDisk: false, uploadsDir });
+  if (!safeRef || !checkDisk) return safeRef;
+
+  const localUrl = typeof safeRef === 'string'
+    ? safeRef
+    : (safeRef.outputVideoUrl || safeRef.videoUrl || '');
+  if (typeof localUrl !== 'string' || !localUrl.startsWith('/uploads/')) return safeRef;
+
+  const rel = localUrl.slice('/uploads/'.length).split('?')[0];
+  const abs = path.resolve(uploadsDir, rel);
+  const relFromUploads = path.relative(path.resolve(uploadsDir), abs);
+  if (relFromUploads.startsWith('..') || path.isAbsolute(relFromUploads)) return null;
+  return await pathExistsAsync(abs) ? safeRef : null;
+}
+
 function applySafeDiskHydration(ep, cleanSeries, seriesDir, resolvedProjectsDir = PROJECTS_DIR) {
   let mutated = false;
-  if (!ep || !ep.id) return false;
+  if (!ep || !ep.id || ep.isSummary === true) return false;
 
   if (ep.renderedVideo) {
     const validRv = sanitizeRenderedVideoRef(ep.renderedVideo, {
@@ -594,71 +741,158 @@ function applySafeDiskHydration(ep, cleanSeries, seriesDir, resolvedProjectsDir 
     }
   }
 
-  // 3. Audio Hydration Check: Auto-detect existing master narration on disk (unless episode/segments marked audioOutdated)
-  const narrationFilename = `${ep.id}_narration_khmer.mp3`;
-  const narrationPath = path.join(seriesDir, 'episodes', ep.id, 'audio', narrationFilename);
-  const hasOutdatedAudioState = Boolean(ep.audioOutdated) || Boolean(
-    ep.scriptData &&
-    Array.isArray(ep.scriptData.segments) &&
-    ep.scriptData.segments.some((s) => {
-      if (!s || s.ttsStatus === 'empty_text') return false;
-      const txt = String(s.khmer || s.khmerText || s.khmerTranslatedText || s.text || '').trim();
-      if (!txt) return false;
-      return Boolean(s.audioOutdated || s.ttsStatus === 'outdated');
-    })
-  );
-  if (!hasOutdatedAudioState && fs.existsSync(narrationPath)) {
-    const relAudioUrl = `/uploads/projects/${cleanSeries}/episodes/${ep.id}/audio/${narrationFilename}`;
-    if (!ep.audioGenerated || ep.fullAudioUrl !== relAudioUrl) {
-      ep.audioGenerated = true;
-      ep.fullAudioUrl = relAudioUrl;
-      ep.fullAudioPath = narrationPath;
-      ep.hasAudio = true;
-      mutated = true;
-    }
-  }
-
-  // 4. Segment Audio Auto-Hydration: Auto-detect existing segment mp3 files on disk (matching voiceId cleanly)
+  // 3. Segment Audio Auto-Hydration: Auto-relink missing seg.audioUrl / seg.audioPath from
+  //    (a) episode audio directory + provenance .json sidecars (matching textHash + voiceId),
+  //    (b) shared TTS cache (uploads/cache/tts_*.json + .mp3), and
+  //    (c) legacy seg_<id>_ filename fallback when not outdated.
+  //    PERFORMANCE: Only parse sidecar JSONs lazily when segments actually need relinking so healthy
+  //    episodes never block the Node.js event loop with hundreds of synchronous file reads.
   const epAudioDir = path.join(seriesDir, 'episodes', ep.id, 'audio');
-  if (fs.existsSync(epAudioDir) && ep.scriptData && Array.isArray(ep.scriptData.segments) && ep.scriptData.segments.length > 0) {
+  if (ep.scriptData && Array.isArray(ep.scriptData.segments) && ep.scriptData.segments.length > 0) {
     try {
-      const audioFiles = fs.readdirSync(epAudioDir).filter((f) => f.endsWith('.mp3') && !f.includes('_narration_khmer') && !f.startsWith('.tmp'));
+      const hasAudioDir = fs.existsSync(epAudioDir);
+      const allAudioDirEntries = hasAudioDir ? fs.readdirSync(epAudioDir) : [];
+      const epAudioFileSet = new Set(allAudioDirEntries);
       let hydratedCount = 0;
-      if (audioFiles.length > 0) {
+
+      const segmentsNeedingRelink = [];
+      for (const seg of ep.scriptData.segments) {
+        if (!seg || seg.skipTTS || seg.ttsStatus === 'skipped_non_speech' || seg.status === 'skipped_non_speech') continue;
+        const needsRelink = !seg.audioUrl || !seg.audioPath || seg.ttsStatus !== 'ready' || Boolean(seg.audioFileMissing) || Boolean(seg.audioOutdated);
+        if (needsRelink) segmentsNeedingRelink.push(seg);
+      }
+
+      if (segmentsNeedingRelink.length > 0) {
+        const audioFiles = allAudioDirEntries.filter(
+          (f) => f.endsWith('.mp3') && !f.includes('_narration_khmer') && !f.startsWith('.tmp')
+        );
+        const neededSegIds = new Set(
+          segmentsNeedingRelink.map((s) => String(s.segmentId || s.id || '')).filter(Boolean)
+        );
+
         const filesBySegId = new Map();
-        for (const f of audioFiles) {
-          const m = f.match(/seg_(\d+)_/);
-          if (m && m[1]) {
-            const sidKey = String(m[1]);
+        const sidecarsBySegId = new Map();
+        const base1xBySegId = new Map();
+
+        const readSidecarEntry = (f) => {
+          const sidecarName = f.replace(/\.mp3$/i, '.json');
+          if (!epAudioFileSet.has(sidecarName)) return null;
+          const fullMp3 = path.join(epAudioDir, f);
+          const sidecarPath = path.join(epAudioDir, sidecarName);
+          try {
+            const meta = JSON.parse(fs.readFileSync(sidecarPath, 'utf8'));
+            if (!meta || typeof meta !== 'object') return null;
+            return {
+              file: f,
+              fullPath: fullMp3,
+              relUrl: `/uploads/projects/${cleanSeries}/episodes/${ep.id}/audio/${f}`,
+              meta,
+              isVoiceFit: f.includes('_voice_') || meta.speedCacheMode === 'fit',
+              ts: Number(meta.timestamp || 0),
+            };
+          } catch (_) {
+            return null;
+          }
+        };
+
+        if (audioFiles.length > 0) {
+          for (const f of audioFiles) {
+            const m = f.match(/seg_(\d+)_/);
+            const sidKey = m && m[1] ? String(m[1]) : null;
+            if (!sidKey || !neededSegIds.has(sidKey)) continue;
             if (!filesBySegId.has(sidKey)) filesBySegId.set(sidKey, []);
             filesBySegId.get(sidKey).push(f);
+            if (f.includes('_base1x_')) {
+              if (!base1xBySegId.has(sidKey)) base1xBySegId.set(sidKey, []);
+              base1xBySegId.get(sidKey).push(f);
+            }
+            const entry = readSidecarEntry(f);
+            if (entry) {
+              if (!sidecarsBySegId.has(sidKey)) sidecarsBySegId.set(sidKey, []);
+              sidecarsBySegId.get(sidKey).push(entry);
+            }
           }
         }
+
+        // Lazy full-episode sidecar hash index ONLY if a needed segment misses its own seg_<id>_
+        let epSidecarsByHashVoice = null;
+        const getEpSidecarsByHashVoice = () => {
+          if (epSidecarsByHashVoice !== null) return epSidecarsByHashVoice;
+          epSidecarsByHashVoice = new Map();
+          for (const f of audioFiles) {
+            const entry = readSidecarEntry(f);
+            if (entry?.meta?.textHash) {
+              const hvKey = `${entry.meta.textHash}::${entry.meta.voiceId || entry.meta.actualVoiceId || ''}`;
+              if (!epSidecarsByHashVoice.has(hvKey)) epSidecarsByHashVoice.set(hvKey, []);
+              epSidecarsByHashVoice.get(hvKey).push(entry);
+            }
+          }
+          return epSidecarsByHashVoice;
+        };
+
+        // Lazy index of shared TTS cache (uploads/cache/tts_*.json + .mp3) ONLY if still unmatched
+        let sharedCacheByHashVoice = null;
+        const getSharedCacheIndex = () => {
+          if (sharedCacheByHashVoice !== null) return sharedCacheByHashVoice;
+          sharedCacheByHashVoice = new Map();
+          const sharedCacheDir = path.join(UPLOADS_DIR, 'cache');
+          if (!fs.existsSync(sharedCacheDir)) return sharedCacheByHashVoice;
+          try {
+            const cacheJsons = fs.readdirSync(sharedCacheDir).filter((f) => f.startsWith('tts_') && f.endsWith('.json'));
+            for (const jf of cacheJsons) {
+              const mp3Name = jf.replace(/\.json$/i, '.mp3');
+              const mp3Full = path.join(sharedCacheDir, mp3Name);
+              if (!fs.existsSync(mp3Full)) continue;
+              try {
+                const meta = JSON.parse(fs.readFileSync(path.join(sharedCacheDir, jf), 'utf8'));
+                if (meta?.textHash) {
+                  const hvKey = `${meta.textHash}::${meta.voiceId || meta.actualVoiceId || ''}`;
+                  if (!sharedCacheByHashVoice.has(hvKey)) sharedCacheByHashVoice.set(hvKey, []);
+                  sharedCacheByHashVoice.get(hvKey).push({
+                    file: mp3Name,
+                    fullPath: mp3Full,
+                    relUrl: `/uploads/cache/${mp3Name}`,
+                    meta,
+                    isVoiceFit: meta.speedCacheMode === 'fit',
+                    ts: Number(meta.timestamp || 0),
+                  });
+                }
+              } catch (_) {}
+            }
+          } catch (_) {}
+          return sharedCacheByHashVoice;
+        };
+
+        const pickBestSidecarEntry = (entries = []) => {
+          if (!entries || entries.length === 0) return null;
+          return [...entries].sort((a, b) => {
+            if (a.isVoiceFit !== b.isVoiceFit) return a.isVoiceFit ? -1 : 1;
+            return (b.ts || 0) - (a.ts || 0);
+          })[0];
+        };
 
         const pickNewestFile = (candidates = []) => {
           if (candidates.length === 0) return null;
           if (candidates.length === 1) return candidates[0];
-          let best = candidates[candidates.length - 1];
+          const voicePreferred = candidates.filter((f) => f.includes('_voice_'));
+          const pool = voicePreferred.length > 0 ? voicePreferred : candidates;
+          let best = pool[pool.length - 1];
           let bestMtime = -1;
-          for (const fname of candidates) {
+          for (const fname of pool) {
             try {
               const st = fs.statSync(path.join(epAudioDir, fname));
               if (st.mtimeMs >= bestMtime) {
                 bestMtime = st.mtimeMs;
                 best = fname;
               }
-            } catch (_) { }
+            } catch (_) {}
           }
           return best;
         };
 
-        for (const seg of ep.scriptData.segments) {
-          if (seg.audioOutdated || seg.ttsStatus === 'outdated') continue;
+        for (const seg of segmentsNeedingRelink) {
+          const segText = String(seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || '').trim();
           const sid = String(seg.segmentId || seg.id || '');
-          if (!sid) continue;
-          const candidates = filesBySegId.get(sid) || [];
-          if (candidates.length === 0) continue;
-
           const segVoiceHint = String(
             seg.voiceOverride ||
             seg.voiceId ||
@@ -669,6 +903,98 @@ function applySafeDiskHydration(ep, cleanSeries, seriesDir, resolvedProjectsDir 
           const expectedVoice = segVoiceHint.includes('Sreymom')
             ? 'km-KH-SreymomNeural'
             : (segVoiceHint.includes('Piseth') ? 'km-KH-PisethNeural' : '');
+          const segTextHashes = segText ? computeSegmentTextSha256Candidates(segText) : [];
+          const segTextHashSet = segTextHashes.length > 0 ? new Set(segTextHashes) : null;
+
+          // Tier 1: Provenance-verified sidecar match (exact canonical TTS textHash or raw textHash + expectedVoice)
+          // in episode audio dir or shared cache. Safe even when stale audioOutdated=true was left behind.
+          let provenanceHit = null;
+          if (segTextHashSet && expectedVoice) {
+            const segSidecars = sid ? (sidecarsBySegId.get(sid) || []) : [];
+            const exactSegHits = segSidecars.filter((e) =>
+              segTextHashSet.has(e.meta.textHash) &&
+              (e.meta.voiceId === expectedVoice || e.meta.actualVoiceId === expectedVoice)
+            );
+            if (exactSegHits.length > 0) {
+              provenanceHit = pickBestSidecarEntry(exactSegHits);
+            } else {
+              const epHashIdx = getEpSidecarsByHashVoice();
+              let epHashHits = [];
+              for (const h of segTextHashes) {
+                const hits = epHashIdx.get(`${h}::${expectedVoice}`);
+                if (hits && hits.length > 0) {
+                  epHashHits = hits;
+                  break;
+                }
+              }
+              if (epHashHits.length > 0) {
+                provenanceHit = pickBestSidecarEntry(epHashHits);
+              } else {
+                const cacheIdx = getSharedCacheIndex();
+                for (const h of segTextHashes) {
+                  const cacheHits = cacheIdx.get(`${h}::${expectedVoice}`);
+                  if (cacheHits && cacheHits.length > 0) {
+                    provenanceHit = pickBestSidecarEntry(cacheHits);
+                    break;
+                  }
+                }
+              }
+            }
+          }
+
+          if (provenanceHit) {
+            const meta = provenanceHit.meta || {};
+            seg.audioPath = provenanceHit.fullPath;
+            seg.audioUrl = provenanceHit.relUrl;
+            seg.audioFile = provenanceHit.file;
+            seg.audioFileName = provenanceHit.file;
+            seg.ttsStatus = 'ready';
+            seg.status = 'audio_ready';
+            seg.audioGenerated = true;
+            seg.audioOutdated = false;
+            delete seg.audioFileMissing;
+            if (meta.voiceId) {
+              seg.actualVoiceId = meta.actualVoiceId || meta.voiceId;
+            }
+            if (meta.textHash) seg.textHash = meta.textHash;
+            if (meta.audioSignature) seg.audioSignature = meta.audioSignature;
+            const dur = Number(meta.audioDurationSec);
+            if (Number.isFinite(dur) && dur > 0) {
+              if (!Number(seg.audioDurationSec)) seg.audioDurationSec = dur;
+              if (!Number(seg.audioDuration)) seg.audioDuration = dur;
+              if (!Number(seg.finalAudioDuration)) seg.finalAudioDuration = dur;
+              const startSec = Number.isFinite(Number(seg.audioStartSec))
+                ? Number(seg.audioStartSec)
+                : (Number.isFinite(Number(seg.startSec)) ? Number(seg.startSec) : 0);
+              if (!Number.isFinite(Number(seg.audioStartSec))) seg.audioStartSec = startSec;
+              if (!Number.isFinite(Number(seg.audioEndSec)) || Number(seg.audioEndSec) <= startSec) {
+                seg.audioEndSec = Number((startSec + dur).toFixed(3));
+              }
+            }
+            const appliedSpd = Number(meta.appliedSpeed);
+            if (Number.isFinite(appliedSpd) && appliedSpd > 0) {
+              if (!Number(seg.appliedSpeed)) seg.appliedSpeed = appliedSpd;
+              if (!Number(seg.audioFileSpeed)) seg.audioFileSpeed = appliedSpd;
+            }
+            if (sid && !seg.rawAudioPath) {
+              const baseCandidates = (base1xBySegId.get(sid) || []).filter((f) => !expectedVoice || f.includes(expectedVoice));
+              const baseFile = pickNewestFile(baseCandidates);
+              if (baseFile) {
+                seg.rawAudioFile = baseFile;
+                seg.rawAudioPath = path.join(epAudioDir, baseFile);
+              }
+            }
+            hydratedCount++;
+            mutated = true;
+            continue;
+          }
+
+          // Tier 2: Legacy filename match (when no provenance sidecar exists).
+          // Respect explicit ttsStatus === 'outdated' / audioOutdated to avoid relinking stale text.
+          if (seg.audioOutdated || seg.ttsStatus === 'outdated') continue;
+          if (!sid) continue;
+          const candidates = filesBySegId.get(sid) || [];
+          if (candidates.length === 0) continue;
 
           let matchedFile = null;
           if (expectedVoice) {
@@ -687,21 +1013,20 @@ function applySafeDiskHydration(ep, cleanSeries, seriesDir, resolvedProjectsDir 
           if (matchedFile) {
             const fullSegAudioPath = path.join(epAudioDir, matchedFile);
             const relSegAudioUrl = `/uploads/projects/${cleanSeries}/episodes/${ep.id}/audio/${matchedFile}`;
-            if (!seg.audioUrl || !seg.audioPath || seg.ttsStatus !== 'ready' || seg.audioFileMissing) {
-              seg.audioPath = fullSegAudioPath;
-              seg.audioUrl = relSegAudioUrl;
-              seg.audioFile = matchedFile;
-              seg.ttsStatus = 'ready';
-              seg.audioGenerated = true;
-              delete seg.audioFileMissing;
-              hydratedCount++;
-              mutated = true;
-            }
+            seg.audioPath = fullSegAudioPath;
+            seg.audioUrl = relSegAudioUrl;
+            seg.audioFile = matchedFile;
+            seg.ttsStatus = 'ready';
+            seg.audioGenerated = true;
+            delete seg.audioFileMissing;
+            hydratedCount++;
+            mutated = true;
           }
         }
       }
 
-      // 4b. Verify existing segment audio references actually exist on disk so missing files are never reported healthy
+      // 3b. Verify existing segment audio references actually exist on disk (O(1) epAudioFileSet fast path)
+      const epAudioPrefix = `/uploads/projects/${cleanSeries}/episodes/${ep.id}/audio/`;
       for (const seg of ep.scriptData.segments) {
         if (!seg) continue;
         const hasRef = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile);
@@ -712,24 +1037,38 @@ function applySafeDiskHydration(ep, cleanSeries, seriesDir, resolvedProjectsDir 
           }
           continue;
         }
-        let resolvedSegPath = null;
-        if (seg.audioPath && typeof seg.audioPath === 'string' && fs.existsSync(seg.audioPath)) {
-          resolvedSegPath = seg.audioPath;
-        } else if (typeof seg.audioUrl === 'string' && seg.audioUrl.startsWith('/uploads/')) {
-          const rel = seg.audioUrl.slice('/uploads/'.length).split('?')[0];
-          const candidate = path.resolve(UPLOADS_DIR, rel);
-          const relFromUploads = path.relative(path.resolve(UPLOADS_DIR), candidate);
-          if (!relFromUploads.startsWith('..') && !path.isAbsolute(relFromUploads) && fs.existsSync(candidate)) {
-            resolvedSegPath = candidate;
+        // Fast O(1) check against epAudioFileSet before falling back to disk syscalls
+        let existsValid = false;
+        const urlClean = typeof seg.audioUrl === 'string' ? seg.audioUrl.split('?')[0] : '';
+        if (urlClean.startsWith(epAudioPrefix)) {
+          const fname = urlClean.slice(epAudioPrefix.length);
+          if (fname && !fname.includes('/') && epAudioFileSet.has(fname)) {
+            existsValid = true;
           }
-        } else if (seg.audioFile && typeof seg.audioFile === 'string') {
-          const candidate = path.join(epAudioDir, path.basename(seg.audioFile));
-          if (fs.existsSync(candidate)) {
-            resolvedSegPath = candidate;
-          }
+        } else if (seg.audioFile && typeof seg.audioFile === 'string' && epAudioFileSet.has(path.basename(seg.audioFile))) {
+          existsValid = true;
         }
 
-        const existsValid = Boolean(resolvedSegPath && fs.statSync(resolvedSegPath).size > 0);
+        if (!existsValid) {
+          let resolvedSegPath = null;
+          if (seg.audioPath && typeof seg.audioPath === 'string' && fs.existsSync(seg.audioPath)) {
+            resolvedSegPath = seg.audioPath;
+          } else if (urlClean.startsWith('/uploads/')) {
+            const rel = urlClean.slice('/uploads/'.length);
+            const candidate = path.resolve(UPLOADS_DIR, rel);
+            const relFromUploads = path.relative(path.resolve(UPLOADS_DIR), candidate);
+            if (!relFromUploads.startsWith('..') && !path.isAbsolute(relFromUploads) && fs.existsSync(candidate)) {
+              resolvedSegPath = candidate;
+            }
+          } else if (seg.audioFile && typeof seg.audioFile === 'string') {
+            const candidate = path.join(epAudioDir, path.basename(seg.audioFile));
+            if (fs.existsSync(candidate)) {
+              resolvedSegPath = candidate;
+            }
+          }
+          existsValid = Boolean(resolvedSegPath && fs.statSync(resolvedSegPath).size > 0);
+        }
+
         if (!existsValid) {
           if (!seg.audioFileMissing) {
             seg.audioFileMissing = true;
@@ -741,19 +1080,67 @@ function applySafeDiskHydration(ep, cleanSeries, seriesDir, resolvedProjectsDir 
         }
       }
 
-      if (hydratedCount > 0 && !hasOutdatedAudioState) {
+      if (hydratedCount > 0) {
         const allValidSegsReady = ep.scriptData.segments.every((s) => {
+          if (!s || s.skipTTS || s.ttsStatus === 'skipped_non_speech' || s.status === 'skipped_non_speech') return true;
           const txt = String(s.khmer || s.khmerText || s.khmerTranslatedText || '').trim();
           if (!txt) return true;
           return !s.audioOutdated && s.ttsStatus !== 'outdated' && !s.audioFileMissing && Boolean(s.audioUrl || s.audioPath);
         });
-        if (allValidSegsReady && (!ep.audioGenerated || !ep.hasAudio)) {
-          ep.audioGenerated = true;
-          ep.hasAudio = true;
-          mutated = true;
+        if (allValidSegsReady && !ep.audioOutdated) {
+          if (!ep.audioGenerated || !ep.hasAudio) {
+            ep.audioGenerated = true;
+            ep.hasAudio = true;
+            mutated = true;
+          }
+          if (ep.status === 'translated' || ep.status === 'uploaded') {
+            ep.status = 'voicing';
+            mutated = true;
+          }
         }
       }
-    } catch (_) { }
+    } catch (_) {}
+  }
+
+  // 4. Master Narration Audio Hydration Check + Cross-Episode Guard
+  const narrationFilename = `${ep.id}_narration_khmer.mp3`;
+  const narrationPath = path.join(seriesDir, 'episodes', ep.id, 'audio', narrationFilename);
+  const relAudioUrl = `/uploads/projects/${cleanSeries}/episodes/${ep.id}/audio/${narrationFilename}`;
+  const isCrossEpisodeFullAudio = Boolean(
+    (ep.fullAudioUrl && !isAudioRefForEpisode(ep.fullAudioUrl, ep.id)) ||
+    (ep.fullAudioPath && !isAudioRefForEpisode(ep.fullAudioPath, ep.id))
+  );
+  if (isCrossEpisodeFullAudio) {
+    if (fs.existsSync(narrationPath) && fs.statSync(narrationPath).size > 0) {
+      ep.fullAudioUrl = relAudioUrl;
+      ep.fullAudioPath = narrationPath;
+      ep.audioGenerated = true;
+      ep.hasAudio = true;
+    } else {
+      ep.fullAudioUrl = null;
+      ep.fullAudioPath = null;
+    }
+    mutated = true;
+  }
+
+  const hasOutdatedAudioState = Boolean(ep.audioOutdated) || Boolean(
+    ep.scriptData &&
+    Array.isArray(ep.scriptData.segments) &&
+    ep.scriptData.segments.some((s) => {
+      if (!s || s.ttsStatus === 'empty_text' || s.skipTTS || s.ttsStatus === 'skipped_non_speech') return false;
+      const txt = String(s.khmer || s.khmerText || s.khmerTranslatedText || s.text || '').trim();
+      if (!txt) return false;
+      return Boolean(s.audioOutdated || s.ttsStatus === 'outdated');
+    })
+  );
+  if (!hasOutdatedAudioState && fs.existsSync(narrationPath) && fs.statSync(narrationPath).size > 0) {
+    if (!ep.audioGenerated || !ep.fullAudioUrl || !ep.fullAudioPath || !fs.existsSync(ep.fullAudioPath)) {
+      ep.audioGenerated = true;
+      ep.fullAudioUrl = relAudioUrl;
+      ep.fullAudioPath = narrationPath;
+      ep.hasAudio = true;
+      mutated = true;
+    }
   }
 
   return mutated;
@@ -862,27 +1249,21 @@ function getSeriesMetadata(seriesId, options = {}) {
 
       if (needsSave && !seriesCreationLocks.has(lockKey)) {
         try {
-          // Guard against clobbering a concurrent writer that modified series.json while we read/hydrated
+          // Guard against clobbering a concurrent writer: if series.json changed while we read/hydrated,
+          // NEVER write from a bare summary manifest — skip the opportunistic save cleanly.
           const preWriteStat = fs.statSync(metaPath);
-          let payloadToWrite = sanitized;
           if (preWriteStat.mtimeMs !== stat.mtimeMs || preWriteStat.size !== stat.size) {
-            const latestDisk = sanitizeSeriesEpisodes(JSON.parse(fs.readFileSync(metaPath, 'utf8')));
-            if (Array.isArray(latestDisk.episodes)) {
-              for (const ep of latestDisk.episodes) {
-                applySafeDiskHydration(ep, cleanSeries, seriesDir, projectsDir);
-              }
-            }
-            payloadToWrite = latestDisk;
+            return sanitized;
           }
-          saveSeriesMetadata(payloadToWrite, { ...options, projectsDir, skipSanitize: true });
+          saveSeriesMetadata(sanitized, { ...options, projectsDir, skipSanitize: true });
           const updatedStat = fs.statSync(metaPath);
           seriesMetadataCache.set(cacheKey, {
-            data: payloadToWrite,
+            data: sanitized,
             mtimeMs: updatedStat.mtimeMs,
             size: updatedStat.size,
             lastCheckTime: Date.now(),
           });
-          return payloadToWrite;
+          return sanitized;
         } catch (_) { }
       }
 
@@ -1029,7 +1410,7 @@ function saveSeriesMetadata(series, options = {}) {
     delete manifest.seriesSpeakerMap;
   }
   for (const ep of sanitized.episodes || []) {
-    if (!ep?.id) {
+    if (!ep?.id || ep.isSummary === true) {
       manifest.episodes.push(ep);
       continue;
     }
@@ -1038,12 +1419,8 @@ function saveSeriesMetadata(series, options = {}) {
       manifest.episodes.push(ep);
       continue;
     }
-    if (Object.keys(episodeData).length > 0) {
-      atomicWriteJsonSync(getEpisodeDataPath(seriesDir, ep.id), episodeData);
-      manifest.episodes.push(buildEpisodeManifest(ep));
-    } else {
-      manifest.episodes.push(ep);
-    }
+    atomicWriteJsonSync(getEpisodeDataPath(seriesDir, ep.id), episodeData);
+    manifest.episodes.push(buildEpisodeManifest(ep));
   }
   atomicWriteJsonSync(metaPath, manifest);
   try {
@@ -1457,7 +1834,7 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
     const incomingEpisodes = Array.isArray(incomingWithId.episodes) ? incomingWithId.episodes : [];
     const seenDiskKeys = new Set();
 
-    const mergedEpisodes = incomingEpisodes.map((incEp) => {
+    const mergedEpisodes = await Promise.all(incomingEpisodes.map(async (incEp) => {
       const key = sanitizeEpisodeId(incEp?.id);
       const diskEp = diskEpMap.get(key);
       if (!diskEp) {
@@ -1520,6 +1897,20 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
         }
       }
 
+      if (
+        resolvedScriptData === incEp.scriptData &&
+        Array.isArray(resolvedScriptData?.segments) &&
+        resolvedScriptData.segments.length > 0 &&
+        diskSegs.length > 0 &&
+        !incEp?.scriptData?.explicitClear
+      ) {
+        // Never let a partial/stale metadata sync wipe existing seg.audioUrl / seg.audioPath on unchanged lines
+        resolvedScriptData = {
+          ...resolvedScriptData,
+          segments: preserveSegmentAudioFromDisk(resolvedScriptData.segments, diskSegs),
+        };
+      }
+
       const preserveDiskAudioInvalidation = Boolean(
         diskEp.audioOutdated &&
         !diskEp.audioGenerated &&
@@ -1531,8 +1922,8 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
       );
 
       const checkDiskRv = projectsDir === PROJECTS_DIR;
-      const safeIncRv = sanitizeRenderedVideoRef(incEp.renderedVideo, { checkDisk: checkDiskRv, uploadsDir: UPLOADS_DIR });
-      const safeDiskRv = sanitizeRenderedVideoRef(diskEp.renderedVideo, { checkDisk: checkDiskRv, uploadsDir: UPLOADS_DIR });
+      const safeIncRv = await sanitizeRenderedVideoRefAsync(incEp.renderedVideo, { checkDisk: checkDiskRv, uploadsDir: UPLOADS_DIR });
+      const safeDiskRv = await sanitizeRenderedVideoRefAsync(diskEp.renderedVideo, { checkDisk: checkDiskRv, uploadsDir: UPLOADS_DIR });
       // A compact autosave can omit the render. An explicit settings edit carries
       // a cutoff so that a later sync from an old tab cannot restore that MP4.
       const diskCutoff = Number(diskEp.renderInvalidatedAt) || 0;
@@ -1572,7 +1963,10 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
       // If disk has an authoritative split chunk video or valid duration,
       // never let a stale client /sync payload revert it to the uncut full video or duration: 0
       const diskVideoPath = diskEp.sourceVideoPath || diskEp.video?.videoPath;
-      const diskHasChunkVideo = diskVideoPath && fs.existsSync(diskVideoPath) && (diskVideoPath.includes(`_${diskEp.id}_`) || diskVideoPath.includes('chunk_source'));
+      const hasChunkVideoPath = diskVideoPath && (
+        diskVideoPath.includes(`_${diskEp.id}_`) || diskVideoPath.includes('chunk_source')
+      );
+      const diskHasChunkVideo = Boolean(hasChunkVideoPath && await pathExistsAsync(diskVideoPath));
       const incVideoPath = incEp.sourceVideoPath || incEp.video?.videoPath;
       const incIsUncutStale = incVideoPath && diskHasChunkVideo && !incVideoPath.includes(`_${diskEp.id}_`) && !incVideoPath.includes('chunk_source') && (Number(incEp.duration) > (Number(diskEp.duration) * 1.5 || 1200));
 
@@ -1615,8 +2009,16 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
           : diskTombstonesUpdatedAt,
         status: finalStatus,
         generationMode: incEp.generationMode || diskEp.generationMode,
-        fullAudioUrl: preserveDiskAudioInvalidation ? diskEp.fullAudioUrl : (incEp.fullAudioUrl || diskEp.fullAudioUrl),
-        fullAudioPath: preserveDiskAudioInvalidation ? diskEp.fullAudioPath : (incEp.fullAudioPath || diskEp.fullAudioPath),
+        fullAudioUrl: preserveDiskAudioInvalidation
+          ? (isAudioRefForEpisode(diskEp.fullAudioUrl, diskEp.id) ? diskEp.fullAudioUrl : null)
+          : ((incEp.fullAudioUrl && isAudioRefForEpisode(incEp.fullAudioUrl, diskEp.id))
+            ? incEp.fullAudioUrl
+            : (isAudioRefForEpisode(diskEp.fullAudioUrl, diskEp.id) ? diskEp.fullAudioUrl : null)),
+        fullAudioPath: preserveDiskAudioInvalidation
+          ? (isAudioRefForEpisode(diskEp.fullAudioPath, diskEp.id) ? diskEp.fullAudioPath : null)
+          : ((incEp.fullAudioPath && isAudioRefForEpisode(incEp.fullAudioPath, diskEp.id))
+            ? incEp.fullAudioPath
+            : (isAudioRefForEpisode(diskEp.fullAudioPath, diskEp.id) ? diskEp.fullAudioPath : null)),
         audioGenerated: preserveDiskAudioInvalidation ? false : Boolean(incEp.audioGenerated || diskEp.audioGenerated),
         hasAudio: preserveDiskAudioInvalidation ? false : Boolean(incEp.hasAudio || diskEp.hasAudio),
         audioOutdated: preserveDiskAudioInvalidation || preserveDiskAudioOutdated
@@ -1631,7 +2033,7 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
         ...(resolvedVideoEditSettings ? { videoEditSettings: resolvedVideoEditSettings } : {}),
         voiceSettings,
       };
-    });
+    }));
 
     if (!incomingWithId._allowRemoveEpisodes) {
       for (const diskEp of diskEpisodes) {
@@ -1769,13 +2171,17 @@ async function persistEpisodeTimelineOperation({
         }
       } else if (operation === 'update_segments') {
         const updatedAt = nextTrackTimestamp(episode.scriptData?.updatedAt);
+        const existingSegs = Array.isArray(episode.scriptData?.segments) ? episode.scriptData.segments : [];
+        const safeSegments = existingSegs.length > 0
+          ? preserveSegmentAudioFromDisk(segments, existingSegs)
+          : segments;
         episode.scriptData = {
           ...(episode.scriptData || {}),
-          segments,
-          hasScript: segments.length > 0,
-          totalSegments: segments.length,
+          segments: safeSegments,
+          hasScript: safeSegments.length > 0,
+          totalSegments: safeSegments.length,
           updatedAt,
-          explicitClear: segments.length === 0,
+          explicitClear: safeSegments.length === 0,
         };
         operationTimestamps = { updatedAt };
       } else {

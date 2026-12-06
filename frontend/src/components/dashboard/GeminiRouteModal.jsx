@@ -1049,9 +1049,6 @@ export default function GeminiRouteModal({
     try {
       setBatchError(null);
       const targetSeriesId = activeSeries?.id || seriesId || 'drama_project';
-      try {
-        await resetEpisodeStateApi({ seriesId: targetSeriesId, episodeId: ep.id, resetType: 'script' });
-      } catch (_) {}
       const hydratedEp = await hydrateModalEpisodeIfSummary(targetSeriesId, ep, { needVideo: true });
       const rawVideoRef = hydratedEp.video?.videoPath || hydratedEp.video?.videoId || hydratedEp.videoFile || hydratedEp.sourceVideoPath;
       const isOcrOnlyMode = pipelineMode === 'ocr_only';
@@ -1434,15 +1431,6 @@ export default function GeminiRouteModal({
         : (dubbingMode === 'recap'
           ? 'recap'
           : (pipelineMode === 'fast_ocr' ? 'fast_ocr' : 'dialogue'));
-
-      if (force === true) {
-        const targetSeriesId = activeSeries?.id || seriesId || 'drama_project';
-        await Promise.allSettled(
-          episodesToProcess.map((ep) =>
-            resetEpisodeStateApi({ seriesId: targetSeriesId, episodeId: ep.id, resetType: 'script' })
-          )
-        );
-      }
 
       const batchTargetSeriesId = activeSeries?.id || seriesId || 'drama_project';
       const promises = episodesToProcess.map(async (rawEp) => {

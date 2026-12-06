@@ -8,6 +8,7 @@ const {
   sanitizeEpisodeId,
   ensureProjectDirs,
   resolveMediaFile,
+  resolveMediaFileAsync,
 } = require("../utils/pathUtils");
 const {
   SUPPORTED_VOICES,
@@ -45,7 +46,7 @@ const {
 const { createSynchronizedNarrationAudio, parseTimeToSec, autoStretchTtsAudio, getMediaDuration, measureQuietStemMakeupFilter } = require("../services/ffmpegService");
 const { createExactAudioSpeedVariant } = require("../services/segmentSpeedService");
 const audioSeparationService = require("../services/audioSeparationService");
-const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata } = require("../services/episodeService");
+const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata, updateSeriesMetadataAsync } = require("../services/episodeService");
 const { getGeminiClient } = require("../services/geminiService");
 const { emitStepProgress } = require("../utils/stepProgressEvents");
 const { getConfiguredTtsConcurrency } = require("../services/ttsQueue");
@@ -147,6 +148,62 @@ function isSpokenSegment(seg) {
   if (shouldSkipNonSpeechTts(seg) || seg.ttsStatus === "empty_text") return false;
   const raw = seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || "";
   return Boolean(typeof raw === "string" && raw.trim() && cleanTextForTts(raw) && !isPlaceholderOrEmptyTtsText(raw));
+}
+
+function parseSubtitleIntervalTime(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value !== "string" || !value.trim()) return null;
+  const numeric = Number(value);
+  if (Number.isFinite(numeric)) return numeric;
+  const parsed = parseTimeToSec(value, NaN);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function normalizeSubtitleSpeechIntervals(rawIntervals) {
+  if (!Array.isArray(rawIntervals)) {
+    throw new TypeError("speechIntervals must be an array of start/end intervals");
+  }
+  const intervals = [];
+  for (let index = 0; index < rawIntervals.length; index += 1) {
+    const item = rawIntervals[index];
+    const start = parseSubtitleIntervalTime(item?.startSec ?? item?.startSeconds ?? item?.start);
+    const end = parseSubtitleIntervalTime(item?.endSec ?? item?.endSeconds ?? item?.end);
+    if (start === null || end === null || end <= start) {
+      throw new TypeError(`speechIntervals[${index}] must have a valid start and end`);
+    }
+    intervals.push({ start, end });
+  }
+  return intervals.sort((a, b) => a.start - b.start);
+}
+
+function getEpisodeSubtitleSpeechIntervals(seriesId, episodeId) {
+  if (!seriesId || !episodeId) return null;
+  const series = getSeriesMetadata(sanitizeProjectName(seriesId), { forceDisk: true });
+  const episode = (series?.episodes || []).find(
+    (item) => sanitizeEpisodeId(item.id) === sanitizeEpisodeId(episodeId) || String(item.id) === String(episodeId)
+  );
+  const savedIntervals = episode?.subtitleIntervals || episode?.scriptData?.subtitleIntervals;
+  if (Array.isArray(savedIntervals)) {
+    return normalizeSubtitleSpeechIntervals(savedIntervals);
+  }
+
+  const segments = episode?.scriptData?.segments;
+  if (!Array.isArray(segments)) return null;
+  const intervals = [];
+  for (const segment of segments) {
+    if (!getSegmentChineseText(segment)) continue;
+    const start = parseSubtitleIntervalTime(
+      segment.audioStartSec ?? segment.startSeconds ?? segment.startSec ?? segment.start
+    );
+    if (start === null) continue;
+    const explicitEnd = parseSubtitleIntervalTime(segment.audioEndSec ?? segment.endSeconds ?? segment.endSec ?? segment.end);
+    const duration = parseSubtitleIntervalTime(segment.audioDuration ?? segment.audioDurationSec ?? segment.duration);
+    const end = explicitEnd !== null
+      ? explicitEnd
+      : (Number.isFinite(duration) && duration > 0 ? start + duration : null);
+    if (end !== null && end > start) intervals.push({ start, end });
+  }
+  return intervals.length > 0 ? normalizeSubtitleSpeechIntervals(intervals) : null;
 }
 
 function doesSegmentNeedTts(seg, audioDir, batchSpeedInfo = null, batchExplicitCustom = false) {
@@ -307,6 +364,110 @@ router.post("/audio/segment-speed", async (req, res) => {
     }
 
     const segment = segments[segmentIndex];
+    if (req.body?.metadataOnly === true) {
+      const sourceAudioRef = segment.audioUrl || segment.audioPath || segment.audioFile || null;
+      const sourceTextHash = computeTextSha256(String(
+        segment.khmer || segment.khmerText || segment.khmerTranslatedText || segment.text || ""
+      ));
+      const sourceVoiceId = segment.voiceId || segment.khmerVoiceId || segment.actualVoiceId || null;
+      let responseSegment = null;
+      const persisted = await withSeriesMetadataLock(cleanSeries, () => {
+        if (segmentSpeedJobs.get(jobKey) !== jobSeq) return false;
+        return updateSeriesMetadata(cleanSeries, (latestSeries) => {
+          const latestEpisode = (latestSeries?.episodes || []).find((item) => String(item.id) === String(cleanEpisode));
+          const latestSegments = latestEpisode?.scriptData?.segments;
+          if (!Array.isArray(latestSegments)) return false;
+          const latestIndex = latestSegments.findIndex((item) => (
+            (segmentUid && String(item?._uid) === String(segmentUid)) ||
+            (segmentId !== undefined && String(item?.id ?? item?.segmentId) === String(segmentId))
+          ));
+          if (latestIndex < 0 || segmentSpeedJobs.get(jobKey) !== jobSeq) return false;
+
+          const latestSegment = latestSegments[latestIndex];
+          const latestAudioRef = latestSegment.audioUrl || latestSegment.audioPath || latestSegment.audioFile || null;
+          const latestTextHash = computeTextSha256(String(
+            latestSegment.khmer || latestSegment.khmerText || latestSegment.khmerTranslatedText || latestSegment.text || ""
+          ));
+          const latestVoiceId = latestSegment.voiceId || latestSegment.khmerVoiceId || latestSegment.actualVoiceId || null;
+          if (latestAudioRef !== sourceAudioRef || latestTextHash !== sourceTextHash || latestVoiceId !== sourceVoiceId) {
+            return false;
+          }
+
+          const parsedFileSpeed = Number(latestSegment.audioFileSpeed ?? latestSegment.appliedSpeed ?? 1);
+          const audioFileSpeed = Number.isFinite(parsedFileSpeed) && parsedFileSpeed > 0
+            ? Math.min(4, Math.max(0.25, parsedFileSpeed))
+            : 1;
+          const rawSpeedField = Number(latestSegment.speed);
+          const parsedPreviousSpeed = (!latestSegment.userCustomSpeed && Number(latestSegment.appliedSpeed) > 0 && (!Number.isFinite(rawSpeedField) || Math.abs(rawSpeedField - 1.0) < 0.005))
+            ? Number(latestSegment.appliedSpeed)
+            : Number(latestSegment.speed ?? latestSegment.appliedSpeed ?? audioFileSpeed);
+          const previousSpeed = Number.isFinite(parsedPreviousSpeed) && parsedPreviousSpeed > 0
+            ? parsedPreviousSpeed
+            : audioFileSpeed;
+          const baseAudioDurationSec = [
+            latestSegment.baseAudioDurationSec,
+            latestSegment.rawAudioDurationSec,
+            latestSegment.naturalAudioDuration,
+            Number(latestSegment.audioFileDurationSec) * audioFileSpeed,
+            Number(latestSegment.finalAudioDuration || latestSegment.audioDurationSec || latestSegment.audioDuration) * previousSpeed,
+          ].map(Number).find((value) => Number.isFinite(value) && value > 0) || null;
+          const audioStartSec = Number.isFinite(Number(latestSegment.audioStartSec))
+            ? Number(latestSegment.audioStartSec)
+            : (Number.isFinite(Number(latestSegment.startSec)) ? Number(latestSegment.startSec) : parseTimeToSec(latestSegment.start, 0));
+          const previousEndSec = Number(latestSegment.audioEndSec);
+          const isTrimmed = Boolean(latestSegment.audioTrimmed || latestSegment.userTrimmed);
+          const trimmedBaseDuration = isTrimmed && Number.isFinite(previousEndSec) && previousEndSec > audioStartSec
+            ? (previousEndSec - audioStartSec) * previousSpeed
+            : baseAudioDurationSec;
+          const finalDuration = baseAudioDurationSec
+            ? Math.min(baseAudioDurationSec, trimmedBaseDuration || baseAudioDurationSec) / speed
+            : null;
+          const hasAudio = Boolean(sourceAudioRef);
+          const updatedSegment = {
+            ...latestSegment,
+            speed,
+            appliedSpeed: speed,
+            audioFileSpeed,
+            ...(baseAudioDurationSec ? {
+              baseAudioDurationSec,
+              rawAudioDurationSec: Number(latestSegment.rawAudioDurationSec) > 0
+                ? latestSegment.rawAudioDurationSec
+                : baseAudioDurationSec,
+            } : {}),
+            ...(finalDuration ? {
+              audioDurationSec: finalDuration,
+              audioDuration: finalDuration,
+              finalAudioDuration: finalDuration,
+              audioEndSec: Number((audioStartSec + finalDuration).toFixed(3)),
+            } : {}),
+            audioOutdated: hasAudio ? false : Boolean(latestSegment.audioOutdated),
+            speedPending: false,
+            textStatus: hasAudio ? "ready" : latestSegment.textStatus,
+          };
+          latestSegments[latestIndex] = updatedSegment;
+          responseSegment = updatedSegment;
+          latestEpisode.scriptData.updatedAt = Date.now();
+          latestEpisode.audioOutdated = true;
+          latestEpisode.isAudioOutdated = true;
+          latestEpisode.fullAudioUrl = null;
+          latestEpisode.fullAudioPath = null;
+          const prevRenderedAt = Number(latestEpisode.renderedVideo?.renderedAt || 0);
+          latestEpisode.renderedVideo = null;
+          latestEpisode.renderInvalidatedAt = Math.max(
+            Date.now(),
+            Number(latestEpisode.renderInvalidatedAt || 0) + 1,
+            prevRenderedAt > 0 ? prevRenderedAt + 1 : 0
+          );
+          return true;
+        });
+      });
+
+      if (!persisted || !responseSegment) {
+        return res.json({ success: true, stale: true });
+      }
+      return res.json({ success: true, segment: responseSegment, audioOutdated: true });
+    }
+
     const existingAudioPath = resolveMediaFile(segment.audioPath || segment.audioFile || segment.audioUrl);
     const rawAudioPath = resolveMediaFile(segment.rawAudioPath || segment.rawAudioFile);
     const audioRoot = path.resolve(uploadsDir);
@@ -1866,6 +2027,21 @@ router.post("/audio/separate", async (req, res) => {
       return res.status(404).json({ success: false, error: "Video file not found" });
     }
 
+    const episodePathMatch = inputVideoPath.match(/projects[/\\]([^/\\]+)[/\\]episodes[/\\]([^/\\]+)/);
+    const pSeriesId = (episodePathMatch && episodePathMatch[1]) || seriesId;
+    const pEpisodeId = (episodePathMatch && episodePathMatch[2]) || episodeId;
+    const requestIntervals = req.body?.speechIntervals ?? req.body?.subtitleIntervals ?? req.body?.intervals;
+    let speechIntervals;
+    if (requestIntervals !== undefined) {
+      try {
+        speechIntervals = normalizeSubtitleSpeechIntervals(requestIntervals);
+      } catch (intervalError) {
+        return res.status(400).json({ success: false, error: intervalError.message });
+      }
+    } else {
+      speechIntervals = getEpisodeSubtitleSpeechIntervals(pSeriesId, pEpisodeId);
+    }
+
     // Check busy lock before streaming 200 keep-alive headers so 409 conflict remains an immediate HTTP 409 JSON response
     if (typeof audioSeparationService.isSeparationBusy === "function" && audioSeparationService.isSeparationBusy()) {
       const activeMedia = typeof audioSeparationService.getCurrentSeparationMedia === "function"
@@ -1908,6 +2084,7 @@ router.post("/audio/separate", async (req, res) => {
       episodeId,
       separationPreset,
       force: Boolean(force),
+      ...(speechIntervals !== null && speechIntervals !== undefined ? { speechIntervals } : {}),
       ...(jobId ? { jobId: String(jobId) } : {}),
     };
     if (model) {
@@ -1926,9 +2103,6 @@ router.post("/audio/separate", async (req, res) => {
     }
 
     // Auto-persist Clean BGM into series.json under per-series mutex for episode tracking
-    const match = inputVideoPath.match(/projects[/\\]([^/\\]+)[/\\]episodes[/\\]([^/\\]+)/);
-    const pSeriesId = (match && match[1]) || req.body.seriesId;
-    const pEpisodeId = (match && match[2]) || req.body.episodeId;
     if (pSeriesId && pEpisodeId) {
       const cleanPSeries = sanitizeProjectName(pSeriesId);
       const cleanPEp = sanitizeEpisodeId(pEpisodeId);
@@ -2091,11 +2265,17 @@ router.post("/sync-audio", async (req, res) => {
     const rawProjectName = projectName || (videoId ? path.basename(videoId, path.extname(videoId)).replace(/_source$/, "") : (extractedSeries || "drama_project"));
     const { audioDir, cleanName, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(rawProjectName, rawEpisodeId, rawSeriesId);
 
-    const syncSegs = segments
+    const syncSegs = (await Promise.all(segments
       .filter((s) => !shouldSkipNonSpeechTts(s) && !s.muted && !s.isMuted)
-      .map((s, idx) => {
-        const foundAudioPath = resolveMediaFile(s.audioFile || s.audioPath || (s.audioUrl ? path.basename(s.audioUrl) : null));
-        if (!foundAudioPath || !fs.existsSync(foundAudioPath)) return null;
+      .map(async (s, idx) => {
+        const foundAudioPath = await resolveMediaFileAsync(s.audioFile || s.audioPath || (s.audioUrl ? path.basename(s.audioUrl) : null));
+        if (!foundAudioPath) return null;
+        try {
+          if (!(await fs.promises.stat(foundAudioPath)).isFile()) return null;
+        } catch (err) {
+          if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
+          throw err;
+        }
         const secVal = typeof s.audioStartSec === "number" && !isNaN(s.audioStartSec)
           ? s.audioStartSec
           : (typeof s.startSec === "number" && !isNaN(s.startSec)
@@ -2111,15 +2291,16 @@ router.post("/sync-audio", async (req, res) => {
           audioOffset: typeof s.audioOffset === "number" && !isNaN(s.audioOffset) ? s.audioOffset : 0,
           audioTrimmed: Boolean(s.audioTrimmed),
         };
-      })
-      .filter(Boolean);
+      }))).filter(Boolean);
 
     const fullAudioFilename = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanName}_narration_khmer.mp3`;
     const fullAudioPath = path.join(audioDir, fullAudioFilename);
 
     if (syncSegs.length === 0) {
-      if (fs.existsSync(fullAudioPath)) {
-        try { fs.unlinkSync(fullAudioPath); } catch (_) {}
+      try {
+        await fs.promises.unlink(fullAudioPath);
+      } catch (err) {
+        if (err.code !== "ENOENT") throw err;
       }
       return res.json({
         success: true,
@@ -2153,9 +2334,14 @@ router.post("/sync-audio", async (req, res) => {
       if (!cleanSeries || !cleanEpisode) return;
       try {
         const seriesJsonPath = path.join(uploadsDir, "projects", cleanSeries, "series.json");
-        await withSeriesMetadataLock(cleanSeries, () => {
-          if (!fs.existsSync(seriesJsonPath)) return;
-          updateSeriesMetadata(cleanSeries, (seriesMeta) => {
+        await withSeriesMetadataLock(cleanSeries, async () => {
+          try {
+            await fs.promises.access(seriesJsonPath);
+          } catch (err) {
+            if (err.code === "ENOENT") return;
+            throw err;
+          }
+          await updateSeriesMetadataAsync(cleanSeries, (seriesMeta) => {
             const targetEp = (seriesMeta?.episodes || []).find(
               (e) => String(e.id) === String(cleanEpisode) || String(e.episodeNumber) === String(cleanEpisode)
             );
@@ -2213,7 +2399,7 @@ router.post("/sync-audio", async (req, res) => {
             targetEp.scriptData.updatedAt = Date.now();
             console.log(`[Sync Audio] ✅ Auto-persisted ${segments.length} synced segments to series.json for ${cleanSeries} [${cleanEpisode}]`);
             return true;
-          });
+          }, { skipHydration: true });
         });
       } catch (saveErr) {
         console.warn("[Sync Audio] Could not auto-persist synced segments to series.json:", saveErr.message);
@@ -2221,24 +2407,25 @@ router.post("/sync-audio", async (req, res) => {
     };
 
     // Fast-path: Check if matching synchronized audio already exists on disk with identical fingerprint
-    if (fs.existsSync(fullAudioPath) && fs.existsSync(metaPath)) {
-      try {
-        const existingMeta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-        if (existingMeta && existingMeta.fingerprint === fingerprint) {
-          console.log(`[Sync Audio] ✨ Cache hit for ${cleanSeries}${cleanEpisode ? ` [Episode: ${cleanEpisode}]` : ""}/audio (Fingerprint: ${fingerprint}). Skipping re-render.`);
-          await persistSyncedSegmentsToSeriesJson();
-          return res.json({
-            success: true,
-            projectName: cleanSeries,
-            seriesId: cleanSeries,
-            episodeId: cleanEpisode,
-            fullAudioUrl: relAudioUrl,
-            fullAudioPath,
-            fingerprint,
-            cached: true,
-          });
-        }
-      } catch (_) {}
+    try {
+      await fs.promises.access(fullAudioPath);
+      const existingMeta = JSON.parse(await fs.promises.readFile(metaPath, "utf8"));
+      if (existingMeta && existingMeta.fingerprint === fingerprint) {
+        console.log(`[Sync Audio] ✨ Cache hit for ${cleanSeries}${cleanEpisode ? ` [Episode: ${cleanEpisode}]` : ""}/audio (Fingerprint: ${fingerprint}). Skipping re-render.`);
+        await persistSyncedSegmentsToSeriesJson();
+        return res.json({
+          success: true,
+          projectName: cleanSeries,
+          seriesId: cleanSeries,
+          episodeId: cleanEpisode,
+          fullAudioUrl: relAudioUrl,
+          fullAudioPath,
+          fingerprint,
+          cached: true,
+        });
+      }
+    } catch (err) {
+      if (err.code !== "ENOENT" && !(err instanceof SyntaxError)) throw err;
     }
 
     // In-flight mutex: If a sync is already running for this exact file, await it instead of spawning duplicate FFmpeg processes
@@ -2267,7 +2454,7 @@ router.post("/sync-audio", async (req, res) => {
 
       // Save sidecar fingerprint metadata for strict episode isolation
       try {
-        fs.writeFileSync(metaPath, JSON.stringify({
+        await fs.promises.writeFile(metaPath, JSON.stringify({
           seriesId: cleanSeries,
           episodeId: cleanEpisode,
           isEpisode,
@@ -2689,7 +2876,9 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
         if (!fitted) return segment;
         const next = { ...segment };
         for (const field of fitFields) {
-          if (fitted[field] !== undefined) next[field] = fitted[field];
+          if (fitted[field] === undefined) continue;
+          if ((field === 'audioUrl' || field === 'audioPath') && !fitted[field] && next[field]) continue;
+          next[field] = fitted[field];
         }
         if (!fitted.audioOverrun) {
           delete next.overrunRatio;

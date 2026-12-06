@@ -61,12 +61,25 @@ describe('Playback Stall & Boundary Flow Regression Suite (#5 -> Gap / 00:07)', 
     const thumbCode = fs.readFileSync(path.join(rootDir, 'frontend/src/utils/thumbnailUtils.js'), 'utf8').replace(/\r\n/g, '\n');
 
     assert.ok(previewCode.includes('leadingSilenceInflightRef.current.size >= 2'), 'Leading-silence probes must be capped at 2 concurrent fetches');
-    assert.ok(previewCode.includes('maxNewPerTick = 3'), 'Segment audio preloading must throttle newly created Audio elements per tick');
+    assert.ok(previewCode.includes('maxConcurrentPreloads = 2'), 'Segment audio preloading must cap concurrent preloads at 2');
     assert.ok(!previewCode.includes('if (s > (now + 5)) break;'), 'Segment audio matcher must not break early on out-of-order userShifted segments');
     assert.ok(previewCode.includes('const merged = [];'), 'speakingIntervals must sort and merge overlapping multi-lane intervals (e.g. VOICE 3 overlapping VOICE 1)');
     assert.ok(/ref=\{cleanBgAudioRef\}[^>]*preload="metadata"/.test(previewCode), '100MB Demucs BGM audio must use preload="metadata" instead of preload="auto"');
     assert.ok(canvasCode.includes('const MAX_CONCURRENT = 3;'), 'TimelineTracksCanvas duration probe concurrency must stay <= 3');
     assert.ok(thumbCode.includes("v.preload = 'metadata'") && thumbCode.includes('isMainPlayerBusy'), 'Thumbnail extractor must use preload="metadata" and yield while main video is seeking/buffering');
+  });
+
+  it('3a. Player source switches release media and recover stalled Play attempts', () => {
+    const playerCode = fs.readFileSync(path.join(rootDir, 'frontend/src/components/player/VideoPlayerPreview.jsx'), 'utf8');
+    const audioSyncCode = fs.readFileSync(path.join(rootDir, 'frontend/src/components/player/usePlayerAudioSync.js'), 'utf8');
+
+    assert.ok(!playerCode.includes('src={currentVideoSrc}'), 'Video src must be managed after releasing the prior media stream');
+    assert.ok(playerCode.includes("video.removeAttribute('src')") && playerCode.includes('video.load()'), 'Video source changes and unmounts must release the old stream');
+    assert.ok(playerCode.includes("audio.removeAttribute('src')") && playerCode.includes('audio.load()'), 'Clean BGM source changes and unmounts must release the old stream');
+    assert.ok(playerCode.includes("video.addEventListener('canplay', onCanPlay"), 'A stalled Play attempt must resume after the video can play');
+    assert.ok(playerCode.includes('player-video-recovery-indicator') && playerCode.includes('isRecoveringVideo'), 'Video recovery must display a loading status');
+    assert.ok(audioSyncCode.includes('abortPendingSegmentLoads({ releaseAudioPool: true })'), 'Seeking and preview-mode switches must abort and release pending segment loads');
+    assert.ok(audioSyncCode.includes('previousPreviewModeRef.current === previewMode'), 'Preview-mode changes must trigger pending audio request cleanup');
   });
 
   it('4. Time mapping across #5 -> Gap boundary (00:05 -> 00:09) advances monotonically with zero freeze', () => {

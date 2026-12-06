@@ -120,10 +120,15 @@ def parse_args():
     parser.add_argument("--overlap", type=float, default=0.1, help="Overlap between split chunks (default 0.1: Turbo CPU speed without losing BGM quality; 0.25 for Studio)")
     parser.add_argument("--segment", type=float, default=None, help="Split chunk duration in seconds (default: 7.8 max for htdemucs, 10 for mdx_extra_q; safely clamped per model)")
     parser.add_argument("--jobs", "-j", type=int, default=default_cpu_jobs, help="Parallel worker jobs on CPU (auto-scaled: max(2, min(4, cpu_count // 3)))")
-    parser.add_argument("--suppress_residuals", action="store_true", default=True, help="Apply second-stage cross-adaptive spectral residual suppression on no_vocals")
+    residual_group = parser.add_mutually_exclusive_group()
+    residual_group.add_argument("--suppress_residuals", dest="suppress_residuals", action="store_true", help="Apply second-stage cross-adaptive spectral residual suppression on no_vocals")
+    residual_group.add_argument("--no-suppress-residuals", dest="suppress_residuals", action="store_false", help="Preserve the Demucs no_vocals stem without second-stage suppression")
+    parser.set_defaults(suppress_residuals=True)
     parser.add_argument("--sfx_only", action="store_true", default=False, help="Keep only fight/action SFX (drums + sub-bass), discarding melodic OST (other stem)")
     parser.add_argument("--rescue_only", action="store_true", default=False, help="Post-process existing vocals.wav and no_vocals.wav in output_dir")
-    parser.add_argument("--speech_intervals_json", default=None, help="Optional JSON file containing episode Chinese speech intervals (cues/segments) for speech-region-only separation")
+    parser.add_argument("--separator-backend", choices=("demucs", "auto"), default="demucs", help="Use audio-separator when available, otherwise Demucs")
+    parser.add_argument("--subtitle-hybrid", action="store_true", help="Bake original audio outside subtitle speech intervals into no_vocals.wav")
+    parser.add_argument("--subtitle-intervals-json", default=None, help="JSON file containing subtitle speech intervals")
     return parser.parse_args()
 
 
@@ -218,203 +223,232 @@ def _compute_speech_frame_mask_torch(torch_mod, z_voc_mono, sr, n_fft=2048):
     return speech_prob, freqs
 
 
-def _load_speech_intervals(json_path):
-    """Load sorted (startSec, endSec) dialogue intervals from cues/segments JSON."""
-    if not json_path or not os.path.exists(json_path):
+def separate_vocals_stems(backend="demucs", **kwargs):
+    """Run audio-separator and normalize its outputs to vocals.wav/no_vocals.wav."""
+    separator_module = importlib.import_module("audio_separator.separator")
+    separator_class = getattr(separator_module, "Separator")
+    model_filename = kwargs["model_filename"]
+    input_audio = kwargs["input_audio"]
+    output_dir = kwargs["output_dir"]
+    ffmpeg_bin = os.environ.get("FFMPEG_PATH") or shutil.which("ffmpeg") or "ffmpeg"
+    separator_input = os.path.join(output_dir, "separator_input.wav")
+    generated_dir = os.path.join(output_dir, "generated")
+    os.makedirs(generated_dir, exist_ok=True)
+
+    extract = subprocess.run(
+        [
+            ffmpeg_bin, "-y", "-v", "error", "-i", input_audio, "-map", "0:a:0",
+            "-vn", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", separator_input,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if extract.returncode != 0:
+        raise RuntimeError(f"Could not prepare audio-separator input: {extract.stderr.strip()}")
+
+    separator = separator_class(
+        output_dir=generated_dir,
+        output_format="WAV",
+        mdx_params={"hop_length": 1024, "segment_size": 256, "overlap": 0.15, "batch_size": 1, "enable_denoise": False},
+    )
+    separator.load_model(model_filename=model_filename)
+    reported_outputs = separator.separate(separator_input)
+
+    output_paths = []
+    if isinstance(reported_outputs, (str, bytes, os.PathLike)):
+        reported_outputs = [reported_outputs]
+    for item in reported_outputs or []:
+        if isinstance(item, dict):
+            item = item.get("path") or item.get("file_path") or item.get("filename")
+        if not item:
+            continue
+        candidate = os.fspath(item)
+        if not os.path.isabs(candidate):
+            candidate = os.path.join(generated_dir, candidate)
+        if os.path.isfile(candidate):
+            output_paths.append(candidate)
+    if not output_paths:
+        for root, _, files in os.walk(generated_dir):
+            output_paths.extend(
+                os.path.join(root, filename)
+                for filename in files
+                if filename.lower().endswith(".wav") and filename.lower() != "separator_input.wav"
+            )
+
+    def is_instrumental(path):
+        name = os.path.basename(path).lower().replace("-", "_")
+        return "instrumental" in name or "no_vocals" in name or "no vocals" in name
+
+    vocals_path = next((path for path in output_paths if "vocal" in os.path.basename(path).lower() and not is_instrumental(path)), None)
+    instrumental_path = next((path for path in output_paths if is_instrumental(path)), None)
+    if not vocals_path or not instrumental_path:
+        raise RuntimeError(
+            "audio-separator did not return identifiable Vocals and Instrumental stems "
+            f"for {model_filename}; outputs: {output_paths}"
+        )
+
+    normalized_vocals = os.path.join(output_dir, "vocals.wav")
+    normalized_no_vocals = os.path.join(output_dir, "no_vocals.wav")
+    shutil.copy2(vocals_path, normalized_vocals)
+    shutil.copy2(instrumental_path, normalized_no_vocals)
+    return normalized_vocals, normalized_no_vocals
+
+
+def load_aligned_original_audio(audio_path, sample_rate, num_channels, sample_count):
+    """Decode the source audio and align it to the separator stem's sample format."""
+    if not audio_path or not os.path.exists(audio_path):
+        raise FileNotFoundError(f"Original audio is unavailable for SFX restoration: {audio_path}")
+    extension = os.path.splitext(audio_path)[1].lower()
+    original = None
+    if extension in (".wav", ".flac", ".ogg"):
+        try:
+            original, original_rate = sf.read(audio_path, dtype="float32")
+            if original_rate != sample_rate:
+                original = None
+        except Exception:
+            original = None
+    if original is None:
+        ffmpeg_bin = os.environ.get("FFMPEG_PATH") or shutil.which("ffmpeg") or "ffmpeg"
+        decoded = subprocess.run(
+            [
+                ffmpeg_bin, "-v", "error", "-i", audio_path, "-map", "0:a:0", "-vn",
+                "-ar", str(sample_rate), "-ac", str(num_channels), "-f", "f32le", "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if decoded.returncode != 0:
+            error = decoded.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Could not decode original audio for SFX restoration: {error}")
+        values = np.frombuffer(decoded.stdout, dtype=np.float32)
+        usable_count = values.size - values.size % num_channels
+        if usable_count == 0:
+            raise RuntimeError("Original audio decoded to an empty stream for SFX restoration")
+        original = values[:usable_count].reshape(-1, num_channels).copy()
+
+    if original.ndim == 1:
+        original = original[:, None]
+    if original.shape[1] != num_channels:
+        if original.shape[1] == 1:
+            original = np.repeat(original, num_channels, axis=1)
+        else:
+            original = original[:, :num_channels]
+    if len(original) < sample_count:
+        original = np.pad(original, ((0, sample_count - len(original)), (0, 0)))
+    elif len(original) > sample_count:
+        original = original[:sample_count]
+    return np.ascontiguousarray(original, dtype=np.float32)
+
+
+def load_subtitle_speech_intervals(intervals_json_path):
+    if not intervals_json_path:
         return []
-    try:
-        with open(json_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return []
-    items = []
+    with open(intervals_json_path, "r", encoding="utf-8") as interval_file:
+        data = json.load(interval_file)
     if isinstance(data, list):
         items = data
     elif isinstance(data, dict):
-        items = data.get("cues") or data.get("segments") or data.get("intervals") or []
+        items = data.get("intervals") or data.get("cues") or data.get("segments") or []
+    else:
+        raise ValueError("Subtitle interval JSON must contain an array or an object with intervals")
+
     intervals = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        raw_s = item.get("startSec", item.get("start"))
-        raw_e = item.get("endSec", item.get("end"))
         try:
-            s = float(raw_s)
-            e = float(raw_e)
-            if np.isfinite(s) and np.isfinite(e) and e > s:
-                intervals.append((max(0.0, s), e))
+            start = float(item.get("startSec", item.get("startSeconds", item.get("start"))))
+            end = float(item.get("endSec", item.get("endSeconds", item.get("end"))))
         except (TypeError, ValueError):
             continue
-    intervals.sort(key=lambda pair: pair[0])
-    return intervals
+        if np.isfinite(start) and np.isfinite(end) and end > start:
+            intervals.append((max(0.0, start), end))
+    return sorted(intervals)
 
 
-def _load_aligned_source_audio(orig_audio_path, sr, num_channels, orig_len, nv_arr, voc_arr):
-    """Load exact original audio matching (orig_len, num_channels) at sr, or reconstruct nv+voc."""
-    if orig_audio_path and os.path.exists(orig_audio_path):
-        ext = os.path.splitext(orig_audio_path)[1].lower()
-        if ext in (".wav", ".flac", ".ogg"):
-            try:
-                orig_arr, orig_sr = sf.read(orig_audio_path, dtype="float32")
-                if orig_sr == sr:
-                    if orig_arr.ndim == 1:
-                        orig_arr = orig_arr[:, None]
-                    if orig_arr.shape[1] != num_channels:
-                        orig_arr = np.repeat(orig_arr, num_channels, axis=1) if orig_arr.shape[1] == 1 else orig_arr[:, :num_channels]
-                    if len(orig_arr) < orig_len:
-                        orig_arr = np.pad(orig_arr, ((0, orig_len - len(orig_arr)), (0, 0)))
-                    elif len(orig_arr) > orig_len:
-                        orig_arr = orig_arr[:orig_len]
-                    return orig_arr
-            except Exception:
-                pass
-        try:
-            cmd = [
-                "ffmpeg", "-y", "-v", "error",
-                "-i", orig_audio_path,
-                "-vn", "-ar", str(sr), "-ac", str(num_channels),
-                "-f", "f32le", "pipe:1",
-            ]
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-            pcm = np.frombuffer(proc.stdout, dtype=np.float32)
-            if pcm.size >= num_channels:
-                orig_arr = pcm[: (pcm.size // num_channels) * num_channels].reshape(-1, num_channels).copy()
-                if len(orig_arr) < orig_len:
-                    orig_arr = np.pad(orig_arr, ((0, orig_len - len(orig_arr)), (0, 0)))
-                elif len(orig_arr) > orig_len:
-                    orig_arr = orig_arr[:orig_len]
-                return orig_arr
-        except Exception:
-            pass
-    return np.clip(nv_arr + voc_arr, -1.0, 1.0)
-
-
-def apply_speech_region_only_separation(
+def apply_subtitle_interval_audio_restoration(
     nv_wav_path,
-    voc_wav_path,
+    original_audio_path,
     out_wav_path,
-    orig_audio_path=None,
-    speech_intervals_json=None,
-    crossfade_ms=70.0,
+    intervals,
+    pad_before_ms=150,
+    pad_after_ms=200,
+    merge_gap_ms=250,
+    crossfade_ms=100,
 ):
-    """
-    Speech-Region-Only Chinese voice suppression for Demucs Turbo:
-    - Outside Chinese speech regions: keeps 100% original untouched audio (BGM + Combat SFX).
-    - Smooth 60-80ms cosine crossfades at every speech entry and exit.
-    - Inside Chinese speech regions ONLY:
-        * If separator stem has real energy (mean >= -38 dB), use the clean instrumental stem.
-        * Near-mono guardrail: if separator stem collapsed (< -38 dB), do NOT resurrect
-          >4500 Hz sibilants ("c s c s") or boost -50 dB noise — cleanly mute the speech window.
-    """
-    stats = {
-        "speechMaskedPct": 0.0,
-        "untouchedOriginalPct": 100.0,
-        "nvSpeechMeanDb": -120.0,
-        "nearMonoCollapsedFallback": False,
-        "cueCount": 0,
+    """Keep the separated stem during subtitle dialogue and original audio in subtitle gaps."""
+    no_vocals, sample_rate = sf.read(nv_wav_path, dtype="float32")
+    if no_vocals.ndim == 1:
+        no_vocals = no_vocals[:, None]
+    sample_count = len(no_vocals)
+    if sample_count == 0:
+        raise RuntimeError("Cannot restore original audio into an empty no_vocals stem")
+
+    pad_before = max(0.0, float(pad_before_ms)) / 1000.0
+    pad_after = max(0.0, float(pad_after_ms)) / 1000.0
+    merge_gap = max(0.0, float(merge_gap_ms)) / 1000.0
+    duration = sample_count / float(sample_rate)
+    padded = []
+    for start, end in intervals:
+        first = max(0.0, float(start) - pad_before)
+        last = min(duration, float(end) + pad_after)
+        if last > first:
+            padded.append((first, last))
+    padded.sort(key=lambda interval: interval[0])
+
+    merged = []
+    for first, last in padded:
+        if merged and first - merged[-1][1] < merge_gap:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+
+    speech_mask = np.zeros(sample_count, dtype=np.float32)
+    active_ranges = []
+    for first, last in merged:
+        start_sample = min(sample_count, int(round(first * sample_rate)))
+        end_sample = min(sample_count, int(round(last * sample_rate)))
+        if end_sample <= start_sample:
+            continue
+        speech_mask[start_sample:end_sample] = 1.0
+        active_ranges.append((start_sample, end_sample))
+
+    fade_samples = max(1, int(round(sample_rate * crossfade_ms / 1000.0)))
+    for start_sample, end_sample in active_ranges:
+        if start_sample > 0:
+            ramp_start = max(0, start_sample - fade_samples // 2)
+            ramp_end = min(sample_count, start_sample + (fade_samples - fade_samples // 2))
+            phase = np.linspace(0.0, 1.0, ramp_end - ramp_start, endpoint=True, dtype=np.float32)
+            speech_mask[ramp_start:ramp_end] = 0.5 - 0.5 * np.cos(np.pi * phase)
+        if end_sample < sample_count:
+            ramp_start = max(0, end_sample - fade_samples // 2)
+            ramp_end = min(sample_count, end_sample + (fade_samples - fade_samples // 2))
+            phase = np.linspace(0.0, 1.0, ramp_end - ramp_start, endpoint=True, dtype=np.float32)
+            speech_mask[ramp_start:ramp_end] = 0.5 + 0.5 * np.cos(np.pi * phase)
+
+    if not merged:
+        shutil.copy2(nv_wav_path, out_wav_path)
+        return {
+            "subtitleIntervalCount": 0,
+            "speechActiveSeconds": 0.0,
+            "hybridRestorationApplied": False,
+        }
+
+    original = load_aligned_original_audio(
+        original_audio_path, sample_rate, no_vocals.shape[1], sample_count
+    )
+    mask = speech_mask[:, None]
+    output = ((1.0 - mask) * original) + (mask * no_vocals)
+    sf.write(out_wav_path, output[:, 0] if output.shape[1] == 1 else output, sample_rate)
+    active_seconds = sum(end - start for start, end in active_ranges) / float(sample_rate)
+    return {
+        "subtitleIntervalCount": len(merged),
+        "speechActiveSeconds": round(active_seconds, 2),
+        "hybridRestorationApplied": True,
     }
-    nv, sr = sf.read(nv_wav_path, dtype="float32")
-    voc, _ = sf.read(voc_wav_path, dtype="float32")
-
-    orig_len = len(nv)
-    is_1d = (nv.ndim == 1)
-    if orig_len == 0 or orig_len < 2048:
-        if os.path.abspath(nv_wav_path) != os.path.abspath(out_wav_path):
-            shutil.copy2(nv_wav_path, out_wav_path)
-        return False, stats
-
-    if nv.ndim == 1:
-        nv = nv[:, None]
-    if voc.ndim == 1:
-        voc = voc[:, None]
-
-    if len(voc) < orig_len:
-        voc = np.pad(voc, ((0, orig_len - len(voc)), (0, 0)))
-    elif len(voc) > orig_len:
-        voc = voc[:orig_len]
-    if voc.shape[1] != nv.shape[1]:
-        voc = np.repeat(voc, nv.shape[1], axis=1) if voc.shape[1] == 1 else voc[:, :nv.shape[1]]
-
-    same_nv_as_orig = bool(
-        orig_audio_path and os.path.abspath(orig_audio_path) == os.path.abspath(nv_wav_path)
-    )
-    orig = _load_aligned_source_audio(
-        None if same_nv_as_orig else orig_audio_path,
-        sr,
-        nv.shape[1],
-        orig_len,
-        nv,
-        voc,
-    )
-
-    intervals = _load_speech_intervals(speech_intervals_json)
-    stats["cueCount"] = len(intervals)
-    cue_mask = np.zeros(orig_len, dtype=np.float32)
-    for s_sec, e_sec in intervals:
-        i0 = max(0, min(orig_len, int(round(s_sec * sr))))
-        i1 = max(0, min(orig_len, int(round(e_sec * sr))))
-        if i1 > i0:
-            cue_mask[i0:i1] = 1.0
-
-    vad_bin = np.zeros(orig_len, dtype=np.float32)
-    n_fft = 2048
-    hop = 512
-    try:
-        torch_mod = importlib.import_module("torch")
-        torch_mod.set_num_threads(compute_usable_cpu_cores())
-        with torch_mod.no_grad():
-            voc_mono = torch_mod.from_numpy(np.ascontiguousarray(voc.mean(axis=1), dtype=np.float32)).unsqueeze(0)
-            win_t = torch_mod.hann_window(n_fft, dtype=torch_mod.float32)
-            z_voc_mono = torch_mod.stft(voc_mono, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
-            speech_prob_t, _ = _compute_speech_frame_mask_torch(torch_mod, z_voc_mono, sr, n_fft)
-            speech_prob_f = speech_prob_t.numpy().astype(np.float32)
-            if len(speech_prob_f) >= 2:
-                frame_samples = np.arange(len(speech_prob_f), dtype=np.float64) * hop
-                sample_idx = np.arange(orig_len, dtype=np.float64)
-                vad_interp = np.interp(sample_idx, frame_samples, speech_prob_f).astype(np.float32)
-                vad_bin = (vad_interp > 0.35).astype(np.float32)
-
-            raw_union = np.maximum(cue_mask, vad_bin)
-            fade_samples = max(32, int(round((crossfade_ms / 1000.0) * sr)))
-            dilate_samples = max(16, fade_samples // 3)
-            F_nn = torch_mod.nn.functional
-            raw_t = torch_mod.from_numpy(raw_union).view(1, 1, -1)
-            k_dil = dilate_samples * 2 + 1
-            dil_t = F_nn.max_pool1d(raw_t, k_dil, 1, dilate_samples)
-            k_fade = fade_samples | 1
-            pad_f = k_fade // 2
-            lin_t = F_nn.avg_pool1d(F_nn.pad(dil_t, (pad_f, pad_f), mode="replicate"), k_fade, 1)
-            lin_mask = np.clip(lin_t.view(-1).numpy()[:orig_len], 0.0, 1.0).astype(np.float32)
-            speech_mask = (0.5 * (1.0 - np.cos(np.pi * lin_mask))).astype(np.float32)
-    except Exception:
-        speech_mask = cue_mask
-
-    speech_active = speech_mask > 0.5
-    masked_pct = float(speech_active.mean() * 100.0)
-    stats["speechMaskedPct"] = round(masked_pct, 2)
-    stats["untouchedOriginalPct"] = round(100.0 - masked_pct, 2)
-
-    if np.any(speech_active):
-        nv_speech_rms = float(np.sqrt(np.mean(np.square(nv[speech_active], dtype=np.float64))))
-        nv_speech_db = float(20.0 * np.log10(max(nv_speech_rms, 1e-10)))
-    else:
-        nv_speech_db = -120.0
-    stats["nvSpeechMeanDb"] = round(nv_speech_db, 2)
-
-    if nv_speech_db < -38.0:
-        stats["nearMonoCollapsedFallback"] = True
-        speech_clean = np.zeros_like(orig)
-    else:
-        stats["nearMonoCollapsedFallback"] = False
-        speech_clean = nv
-
-    mask_col = speech_mask[:, None]
-    out = ((1.0 - mask_col) * orig) + (mask_col * speech_clean)
-    out = np.clip(out, -0.999, 0.999).astype(np.float32)
-    if is_1d:
-        out = out[:, 0]
-    sf.write(out_wav_path, out, sr)
-    return True, stats
 
 
 def apply_non_speech_sfx_rescue(
@@ -616,15 +650,11 @@ def apply_cross_adaptive_residual_suppression(
 
                 z_nv = torch.stft(xc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
                 z_voc = torch.stft(vc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
-                z_voc_mono = torch.stft(vc.mean(dim=0, keepdim=True), n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
-                speech_prob, _ = _compute_speech_frame_mask_torch(torch, z_voc_mono, sr, n_fft)
-
                 mag_nv_s = z_nv[:, sb_t, :].abs()
                 mag_voc_s = z_voc[:, sb_t, :].abs()
                 voc_power = (mag_voc_s ** 2).mean(dim=1)
                 voc_db = 10.0 * torch.log10(voc_power + 1e-12)
-                # Only trigger residual suppression when vocals.wav has actual pitched speech (do not crush non-speech fighting SFX)
-                vocal_act = torch.clamp((voc_db - (-45.0)) / 20.0, 0.0, 1.0) * speech_prob[None, :]
+                vocal_act = torch.clamp((voc_db - (-45.0)) / 20.0, 0.0, 1.0)
 
                 ratio = mag_voc_s / (mag_voc_s + mag_nv_s + 1e-6)
                 act_exp = vocal_act[:, None, :]
@@ -750,6 +780,85 @@ def apply_cross_adaptive_residual_suppression(
     sf.write(out_wav_path, out, sr)
 
 
+def run_demucs_command(cmd, env):
+    creationflags = 0
+    if sys.platform.startswith("win"):
+        creationflags = (
+            getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        env=env,
+        creationflags=creationflags,
+    )
+
+    def cleanup():
+        if process.poll() is None:
+            try:
+                if sys.platform.startswith("win"):
+                    subprocess.run(
+                        ["taskkill", "/pid", str(process.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                else:
+                    process.kill()
+            except Exception:
+                pass
+
+    atexit.register(cleanup)
+    error_lines = []
+    progress_lines = []
+    buffer = []
+    try:
+        stream = process.stdout
+        while stream is not None:
+            char = stream.read(1)
+            if not char:
+                if process.poll() is not None:
+                    break
+                continue
+            if char in ("\r", "\n"):
+                line = "".join(buffer).strip()
+                if line:
+                    if "%|" in line or "seconds/s" in line or "s/seconds" in line:
+                        progress_lines.append(line)
+                    else:
+                        error_lines.append(line)
+                    sys.stderr.write(line + "\n")
+                    sys.stderr.flush()
+                buffer = []
+            else:
+                buffer.append(char)
+        if buffer:
+            line = "".join(buffer).strip()
+            if line:
+                (progress_lines if "%|" in line or "seconds/s" in line or "s/seconds" in line else error_lines).append(line)
+        process.wait()
+    except (KeyboardInterrupt, SystemExit):
+        cleanup()
+        raise
+    except Exception:
+        cleanup()
+        raise
+    finally:
+        atexit.unregister(cleanup)
+        if process.stdout is not None:
+            process.stdout.close()
+
+    if process.returncode != 0:
+        meaningful_errors = [line for line in error_lines if "%|" not in line and "seconds/s" not in line]
+        error_message = "\n".join(meaningful_errors[-6:]) or "\n".join(progress_lines[-2:]) or "Demucs process failed"
+        raise RuntimeError(f"Demucs failed with exit code {process.returncode}: {error_message}")
+
+
 def main():
     apply_background_process_priority()
     args = parse_args()
@@ -774,29 +883,22 @@ def main():
         temp_rescued = os.path.join(output_dir, f".tmp_rescued_{os.getpid()}.wav")
         try:
             speech_stats = {}
+            rescued = False
             if args.sfx_only:
                 rescued = apply_non_speech_sfx_rescue(dest_no_vocals, dest_vocals, temp_rescued, sfx_only=True)
-            else:
-                rescued, speech_stats = apply_speech_region_only_separation(
-                    dest_no_vocals,
-                    dest_vocals,
-                    temp_rescued,
-                    orig_audio_path=input_audio,
-                    speech_intervals_json=args.speech_intervals_json,
-                )
-            if rescued and os.path.exists(temp_rescued):
-                os.replace(temp_rescued, dest_no_vocals)
-            elif os.path.exists(temp_rescued):
-                os.unlink(temp_rescued)
-            for mname, mval in ((".sfx_rescued_v5", "5\n"), (marker_path, "4\n"), (v3_marker_path, "3\n"), (v2_marker_path, "2\n")):
-                mpath = mname if os.path.isabs(mname) else os.path.join(output_dir, mname)
-                with open(mpath, "w", encoding="utf-8") as mf:
-                    mf.write(mval)
+                if rescued and os.path.exists(temp_rescued):
+                    os.replace(temp_rescued, dest_no_vocals)
+                elif os.path.exists(temp_rescued):
+                    os.unlink(temp_rescued)
+                for mname, mval in ((".sfx_rescued_v4", "4\n"), (marker_path, "4\n"), (v3_marker_path, "3\n"), (v2_marker_path, "2\n")):
+                    mpath = mname if os.path.isabs(mname) else os.path.join(output_dir, mname)
+                    with open(mpath, "w", encoding="utf-8") as mf:
+                        mf.write(mval)
             print(json.dumps({
                 "status": "success",
                 "rescueOnly": True,
                 "sfxRescued": bool(rescued),
-                "audioProcessingVersion": "v5_speech_region_only" if not args.sfx_only else "v4_sfx_only",
+                "audioProcessingVersion": "v4_sfx_only" if args.sfx_only else "v1_nov25_clean",
                 "speechRegionStats": speech_stats,
                 "processingTimeSec": round(time.time() - start_time, 2),
                 "vocalsPath": dest_vocals,
@@ -856,124 +958,96 @@ def main():
     temp_work_dir = tempfile.mkdtemp(prefix="demucs_work_")
 
     try:
-        # We run demucs separation using python -m demucs.separate.
-        # Standard mode uses --two-stems=vocals; sfx_only runs full 4-stem separation
-        # so we can keep impact/fight SFX (drums + light sub-bass) while discarding melodic OST (other).
-        cmd = [
-            sys.executable, "-m", "demucs.separate",
-            "-n", args.model,
-            "-d", device,
-            "-j", str(cpu_jobs),
-            "--shifts", str(args.shifts),
-            "--overlap", str(args.overlap),
-        ]
-        if not args.sfx_only:
-            cmd.insert(cmd.index("--shifts"), "--two-stems=vocals")
-        if cli_segment is not None:
-            cmd.extend(["--segment", str(cli_segment)])
-        cmd.extend(["-o", temp_work_dir, input_audio])
-
-        # Dynamic multi-core CPU thread allocation (reserves OS/UI headroom & passive OMP waiting)
-        demucs_env = os.environ.copy()
-        demucs_env["OMP_NUM_THREADS"] = str(threads_per_job)
-        demucs_env["MKL_NUM_THREADS"] = str(threads_per_job)
-        demucs_env["OPENBLAS_NUM_THREADS"] = str(threads_per_job)
-        demucs_env["NUMEXPR_NUM_THREADS"] = str(threads_per_job)
-        demucs_env["OMP_WAIT_POLICY"] = "PASSIVE"
-        demucs_env["KMP_BLOCKTIME"] = "0"
-        demucs_env["PYTHONIOENCODING"] = "utf-8"
-        demucs_env["PYTHONUTF8"] = "1"
-
-        creationflags = 0
-        if sys.platform.startswith("win"):
-            creationflags = (
-                getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            )
-
-        # Merge child stderr into stdout pipe with UTF-8 decoding (prevents Windows pipe deadlock & Khmer path UnicodeDecodeError)
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=demucs_env,
-            creationflags=creationflags
-        )
-
-        def _cleanup_subproc():
-            if process.poll() is None:
-                try:
-                    if sys.platform.startswith("win"):
-                        subprocess.run(["taskkill", "/pid", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    else:
-                        process.kill()
-                except Exception:
-                    pass
-
-        atexit.register(_cleanup_subproc)
-
-        err_lines = []
-        progress_lines = []
-        buf = []
-        try:
-            stream = process.stdout
-            while stream is not None:
-                ch = stream.read(1)
-                if not ch:
-                    if process.poll() is not None:
-                        break
-                    continue
-                if ch in ('\r', '\n'):
-                    line = ''.join(buf).strip()
-                    if line:
-                        if '%|' in line or 'seconds/s' in line or 's/seconds' in line:
-                            progress_lines.append(line)
-                        else:
-                            err_lines.append(line)
-                        sys.stderr.write(line + "\n")
-                        sys.stderr.flush()
-                    buf = []
-                else:
-                    buf.append(ch)
-
-            if buf:
-                line = ''.join(buf).strip()
-                if line:
-                    if '%|' in line or 'seconds/s' in line or 's/seconds' in line:
-                        progress_lines.append(line)
-                    else:
-                        err_lines.append(line)
-
-            process.wait()
-        except (KeyboardInterrupt, SystemExit):
-            _cleanup_subproc()
-            raise
-        except Exception:
-            _cleanup_subproc()
-            raise
-        finally:
-            atexit.unregister(_cleanup_subproc)
-            try:
-                if process.stdout is not None:
-                    process.stdout.close()
-            except Exception:
-                pass
-
-        if process.returncode != 0:
-            meaningful_err = [line for line in err_lines if not ('%|' in line or 'seconds/s' in line)]
-            err_msg = "\n".join(meaningful_err[-6:]) if meaningful_err else ("\n".join(progress_lines[-2:]) if progress_lines else "Demucs process failed")
-            raise RuntimeError(f"Demucs failed with exit code {process.returncode}: {err_msg}")
-
-        # Demucs output layout: <temp_work_dir>/<model_name>/<audio_basename_no_ext>/
         base_name = os.path.splitext(os.path.basename(input_audio))[0]
         demucs_out_folder = os.path.join(temp_work_dir, args.model, base_name)
-
+        os.makedirs(demucs_out_folder, exist_ok=True)
         src_vocals = os.path.join(demucs_out_folder, "vocals.wav")
         src_no_vocals = os.path.join(demucs_out_folder, "no_vocals.wav")
+        selected_model = args.model
+        selected_backend = "demucs"
+        audio_separator_used = False
+
+        if args.separator_backend == "auto" and not args.sfx_only:
+            try:
+                importlib.import_module("audio_separator.separator")
+                if torch_mod is None:
+                    try:
+                        torch_mod = importlib.import_module("torch")
+                    except ImportError:
+                        torch_mod = None
+                cuda_available = bool(
+                    torch_mod is not None
+                    and getattr(torch_mod.cuda, "is_available", lambda: False)()
+                )
+                use_cuda = cuda_available and args.device != "cpu"
+                if args.device == "cuda" and not cuda_available:
+                    print("CUDA was requested but is unavailable; using CPU for audio-separator.", file=sys.stderr)
+                selected_device = "cuda" if use_cuda else "cpu"
+                # Use vocal-subtraction model (UVR-MDX-NET-Voc_FT.onnx) on CPU so mono drama piano/BGM
+                # is preserved continuously during speech (Inst_HQ_3 and htdemucs wipe mono BGM to -90 dB).
+                selected_model = (
+                    "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+                    if use_cuda
+                    else "UVR-MDX-NET-Voc_FT.onnx"
+                )
+                src_vocals, src_no_vocals = separate_vocals_stems(
+                    "audio-separator",
+                    model_filename=selected_model,
+                    input_audio=input_audio,
+                    output_dir=demucs_out_folder,
+                )
+                device = selected_device
+                selected_backend = "audio-separator"
+                audio_separator_used = True
+                print(
+                    f"audio-separator selected {selected_model} on {selected_device}.",
+                    file=sys.stderr,
+                )
+            except ImportError as separator_import_error:
+                print(
+                    "audio-separator is unavailable; install with "
+                    'pip install "audio-separator[gpu]" (CUDA) or '
+                    'pip install "audio-separator[cpu]" (CPU). Falling back to Demucs.',
+                    file=sys.stderr,
+                )
+                print(f"audio-separator import detail: {separator_import_error}", file=sys.stderr)
+            except Exception as separator_error:
+                for stem_path in (src_vocals, src_no_vocals):
+                    try:
+                        if os.path.exists(stem_path):
+                            os.unlink(stem_path)
+                    except OSError:
+                        pass
+                print(
+                    f"audio-separator failed ({separator_error}); falling back to Demucs.",
+                    file=sys.stderr,
+                )
+
+        if not audio_separator_used:
+            cmd = [
+                sys.executable, "-m", "demucs.separate",
+                "-n", args.model,
+                "-d", device,
+                "-j", str(cpu_jobs),
+                "--shifts", str(args.shifts),
+                "--overlap", str(args.overlap),
+            ]
+            if not args.sfx_only:
+                cmd.insert(cmd.index("--shifts"), "--two-stems=vocals")
+            if cli_segment is not None:
+                cmd.extend(["--segment", str(cli_segment)])
+            cmd.extend(["-o", temp_work_dir, input_audio])
+
+            demucs_env = os.environ.copy()
+            demucs_env["OMP_NUM_THREADS"] = str(threads_per_job)
+            demucs_env["MKL_NUM_THREADS"] = str(threads_per_job)
+            demucs_env["OPENBLAS_NUM_THREADS"] = str(threads_per_job)
+            demucs_env["NUMEXPR_NUM_THREADS"] = str(threads_per_job)
+            demucs_env["OMP_WAIT_POLICY"] = "PASSIVE"
+            demucs_env["KMP_BLOCKTIME"] = "0"
+            demucs_env["PYTHONIOENCODING"] = "utf-8"
+            demucs_env["PYTHONUTF8"] = "1"
+            run_demucs_command(cmd, demucs_env)
 
         if args.sfx_only:
             src_drums = os.path.join(demucs_out_folder, "drums.wav")
@@ -1016,7 +1090,7 @@ def main():
                     found_files.append(os.path.join(root, f))
             raise FileNotFoundError(f"Demucs completed but output files not found at expected path. Found: {found_files}")
 
-        demucs_time = round(time.time() - start_time, 2)
+        separation_time = round(time.time() - start_time, 2)
 
         # Copy final results to target output_dir
         dest_vocals = os.path.join(output_dir, "vocals.wav")
@@ -1027,6 +1101,7 @@ def main():
         suppression_start = time.time()
         suppressed_no_vocals = os.path.join(temp_work_dir, "no_vocals_suppressed.wav")
         speech_stats = {}
+        sfx_rescued = False
         if args.sfx_only:
             if args.suppress_residuals:
                 apply_cross_adaptive_residual_suppression(
@@ -1045,18 +1120,47 @@ def main():
                 sfx_only=True,
             )
         else:
-            # Demucs Turbo / Balanced / Quality: Speech-Region-Only separation.
-            # Outside Chinese speech regions: keeps 100% original untouched audio.
-            # Inside speech regions: uses clean separator stem (with near-mono guardrail).
-            sfx_rescued, speech_stats = apply_speech_region_only_separation(
-                src_no_vocals,
-                src_vocals,
-                dest_no_vocals,
-                orig_audio_path=input_audio,
-                speech_intervals_json=args.speech_intervals_json,
-            )
+            if selected_backend == "audio-separator":
+                # Gentle cross-adaptive residual suppression removes faint Chinese vocal whisper
+                # in 250-4000 Hz (~-5 dB) while preserving mono piano/BGM and door-slam SFX.
+                apply_cross_adaptive_residual_suppression(
+                    src_no_vocals,
+                    src_vocals,
+                    suppressed_no_vocals,
+                    alpha=0.55,
+                    max_att_db=-10.0,
+                    min_freq=250,
+                    max_freq=4000,
+                )
+                rescue_source = suppressed_no_vocals
+                sfx_rescued = False
+            else:
+                if args.suppress_residuals:
+                    apply_cross_adaptive_residual_suppression(
+                        src_no_vocals, src_vocals, suppressed_no_vocals
+                    )
+                else:
+                    shutil.copy2(src_no_vocals, suppressed_no_vocals)
+                rescued_no_vocals = os.path.join(temp_work_dir, "no_vocals_rescued.wav")
+                sfx_rescued = apply_non_speech_sfx_rescue(
+                    suppressed_no_vocals,
+                    src_vocals,
+                    rescued_no_vocals,
+                    sfx_only=False,
+                )
+                rescue_source = rescued_no_vocals if sfx_rescued and os.path.exists(rescued_no_vocals) else suppressed_no_vocals
+            if args.subtitle_hybrid:
+                speech_intervals = load_subtitle_speech_intervals(args.subtitle_intervals_json)
+                speech_stats = apply_subtitle_interval_audio_restoration(
+                    rescue_source,
+                    input_audio,
+                    dest_no_vocals,
+                    speech_intervals,
+                )
+            else:
+                shutil.copy2(rescue_source, dest_no_vocals)
         try:
-            for mname, mval in ((".sfx_rescued_v5", "5\n"), (".sfx_rescued_v4", "4\n"), (".sfx_rescued_v3", "3\n"), (".sfx_rescued_v2", "2\n")):
+            for mname, mval in ((".sfx_rescued_v4", "4\n"), (".sfx_rescued_v3", "3\n"), (".sfx_rescued_v2", "2\n")):
                 with open(os.path.join(output_dir, mname), "w", encoding="utf-8") as mf:
                     mf.write(mval)
         except Exception:
@@ -1069,19 +1173,20 @@ def main():
 
         result = {
             "status": "success",
-            "model": args.model,
+            "model": selected_model,
             "device": device,
+            "separatorBackend": selected_backend,
             "overlap": args.overlap,
             "shifts": args.shifts,
             "segment": effective_segment,
             "jobs": cpu_jobs,
             "threadsPerJob": threads_per_job,
-            "secondStageSuppression": bool(args.suppress_residuals),
+            "secondStageSuppression": bool(args.suppress_residuals and selected_backend != "audio-separator"),
             "sfxRescued": bool(sfx_rescued),
             "speechRegionStats": speech_stats,
-            "audioProcessingVersion": "v5_speech_region_only" if not args.sfx_only else "v4_sfx_only",
+            "audioProcessingVersion": "v4_sfx_only" if args.sfx_only else ("v3_subtitle_hybrid" if args.subtitle_hybrid else "v1_nov25_clean"),
             "durationSec": round(audio_dur, 2),
-            "demucsDurationSec": demucs_time,
+            "demucsDurationSec": separation_time,
             "suppressionDurationSec": suppression_time,
             "processingTimeSec": processing_time,
             "speedRatio": round(audio_dur / max(0.1, processing_time), 2),

@@ -93,10 +93,11 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
       throw error;
     }
   };
-  const { source, stem, clips, voices, settings } = input;
+  const { source, stem, clips, voices, silentSegments = [], settings } = input;
   const isCustomBgm = Boolean(settings?.enableCustomBgm && stem);
   const youtubeSafeAudio = Boolean(settings?.youtubeSafeAudio && !isCustomBgm);
   const effectiveStem = youtubeSafeAudio ? null : stem;
+  const separationPreset = String(settings?.separationPreset || 'turbo').trim().toLowerCase();
   let stemDur = 0;
   if (isCustomBgm && effectiveStem) {
     try {
@@ -121,6 +122,7 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
     const length = seconds.toFixed(6);
     const args = [];
     let audio = '0:a:0';
+    let partAudioFilter = null;
     const silence = ['-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo'];
     if (range.isAd && range.adPath) {
       const adInfo = await getMediaInfo(range.adPath).catch(() => ({ streams: [] }));
@@ -143,17 +145,20 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
         if (isCustomBgm) {
           const stemSeek = stemDur > 0 ? (range.source % stemDur) : 0;
           args.push('-stream_loop', '-1', '-ss', stemSeek.toFixed(6), '-i', effectiveStem);
+          audio = '1:a:0';
         } else {
           args.push(...seek, '-i', effectiveStem);
+          audio = '1:a:0';
         }
-        audio = '1:a:0';
       }
       else if (!info.streams.some(s => s.codec_type === 'audio')) { args.push(...silence); audio = '1:a:0'; }
     }
     const name = 'part-' + parts.length + '.mkv';
     throwIfCancelled();
-    await encode([...args, '-map', '0:v:0', '-map', audio, '-t', length,
-      '-vf', fit + ',setsar=1,fps=30,tpad=stop_mode=clone:stop_duration=1', '-af', 'apad',
+    await encode([...args, ...(partAudioFilter ? ['-filter_complex', partAudioFilter] : []),
+      '-map', '0:v:0', '-map', audio, '-t', length,
+      '-vf', fit + ',setsar=1,fps=30,tpad=stop_mode=clone:stop_duration=1',
+      ...(partAudioFilter ? [] : ['-af', 'apad']),
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-g', '30', '-threads', '2',
       '-pix_fmt', 'yuv420p', '-c:a', 'pcm_s16le', '-ar', '44100', '-ac', '2', path.join(dir, name)], jobId);
     parts.push("file '" + name + "'\nduration " + length);
@@ -196,7 +201,7 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
     await createSynchronizedNarrationAudio(voices, narration);
     args.push('-i', narration);
     graph = '[0:a]' + bg + '[bg];[1:a]volume=' + mixPolicy.safeKhmerVol +
-      '[voice];[bg][voice]amix=inputs=2:duration=first:dropout_transition=2147483647,volume=2,alimiter=limit=0.95[out]';
+      '[voice];[bg][voice]amix=inputs=2:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[out]';
   }
   if (typeof onProgress === 'function') {
     onProgress({ phase: 'muxing', percent: 90 });

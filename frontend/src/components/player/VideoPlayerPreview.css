@@ -154,6 +154,20 @@
   container-name: player-frame;
 }
 
+.player-video-recovery-indicator {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: #ffffff;
+  background: rgba(0, 0, 0, 0.58);
+  font-size: 0.9rem;
+  pointer-events: none;
+}
+
 .preview-crop-sub-blur-strip {
   position: absolute;
   left: 0;

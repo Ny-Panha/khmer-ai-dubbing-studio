@@ -8,8 +8,7 @@ import {
 } from 'lucide-react';
 import { verifiedDialogueGender, shouldSkipNonSpeechTts, getNonSpeechLabel } from '../../utils/translationQuality';
 import { retranslateSegmentApi } from '../../services/api';
-import { isVerifiedVoiceVariantHit } from '../../utils/voiceCacheUtils';
-import { getSegmentRelativePlaybackRate } from '../../utils/audioSyncUtils';
+import { getSegmentRelativePlaybackRate, resolveSegmentAudioUrl } from '../../utils/audioSyncUtils';
 import { getSegmentSpeedDraftPreviewKey } from '../../utils/sliderDraftPreview';
 
 export default function ClipInspectorPanel({
@@ -28,6 +27,7 @@ export default function ClipInspectorPanel({
   regenRetryAt = null,
   onSplitSegment,
   onClipVoiceChange,
+  pendingVoiceSwitches = null,
   onClipSpeedChange,
   settings,
   playingSegmentId,
@@ -51,12 +51,23 @@ export default function ClipInspectorPanel({
 }) {
   const [copiedChinese, setCopiedChinese] = useState(false);
   const [cooldownNow, setCooldownNow] = useState(Date.now);
+  const currentSegKey = selectedSegment ? String(selectedSegment.id ?? selectedSegmentIndex) : '';
+  const pendingVoiceSwitch = currentSegKey
+    ? (pendingVoiceSwitches instanceof Map
+      ? (pendingVoiceSwitches.get(currentSegKey) || null)
+      : (pendingVoiceSwitches && typeof pendingVoiceSwitches === 'object' ? (pendingVoiceSwitches[currentSegKey] || null) : null))
+    : null;
+  const totalPendingVoiceSwitches = pendingVoiceSwitches instanceof Map
+    ? pendingVoiceSwitches.size
+    : (pendingVoiceSwitches && typeof pendingVoiceSwitches === 'object' ? Object.keys(pendingVoiceSwitches).length : 0);
+  const voiceNextRetryAt = pendingVoiceSwitch?.nextRetryAt || selectedSegment?.voiceSwitchNextRetryAt || null;
+  const activeRetryCountdownAt = regenRetryAt || voiceNextRetryAt || null;
   React.useEffect(() => {
-    if (!regenRetryAt) return;
+    if (!activeRetryCountdownAt) return;
     setCooldownNow(Date.now());
     const timer = setInterval(() => setCooldownNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [regenRetryAt]);
+  }, [activeRetryCountdownAt]);
   const [draftClipSpeed, setDraftClipSpeed] = useState(null);
   const [isRetranslating, setIsRetranslating] = useState(false);
   const [retranslateData, setRetranslateData] = useState(null);
@@ -65,7 +76,6 @@ export default function ClipInspectorPanel({
 
   const originalChinese = selectedSegment?.originalChineseText || selectedSegment?.chineseText || selectedSegment?.originalText || selectedSegment?.original || selectedSegment?.chinese || '';
   const khmerText = selectedSegment?.khmerTranslatedText || selectedSegment?.khmer || selectedSegment?.khmerText || '';
-  const currentSegKey = selectedSegment ? String(selectedSegment.id ?? selectedSegmentIndex) : '';
 
   // Local Chinese state with debouncing for direct editing
   const [localChineseText, setLocalChineseText] = useState(originalChinese);
@@ -118,28 +128,6 @@ export default function ClipInspectorPanel({
       localKhmerTextRef.current = khmerText;
       lastCommittedTextRef.current = khmerText;
       prevPropKhmerTextRef.current = khmerText;
-
-      // Preload available voice and delivery variants for the currently selected clip only
-      const urls = [];
-      if (selectedSegment.voiceAudioVariants && typeof selectedSegment.voiceAudioVariants === 'object') {
-        for (const v of Object.values(selectedSegment.voiceAudioVariants)) {
-          if (v?.audioUrl) urls.push(v.audioUrl);
-        }
-      }
-      if (selectedSegment.deliveryVariants && typeof selectedSegment.deliveryVariants === 'object') {
-        for (const d of Object.values(selectedSegment.deliveryVariants)) {
-          if (d?.audioUrl) urls.push(d.audioUrl);
-        }
-      }
-      urls.forEach((url) => {
-        if (typeof window !== 'undefined' && typeof Audio !== 'undefined') {
-          try {
-            const a = new Audio();
-            a.preload = 'auto';
-            a.src = url;
-          } catch (_) {}
-        }
-      });
 
       setLocalChineseText(originalChinese);
       localChineseTextRef.current = originalChinese;
@@ -288,8 +276,17 @@ export default function ClipInspectorPanel({
   const isNonSpeech = shouldSkipNonSpeechTts(selectedSegment);
   const nonSpeechLabel = isNonSpeech ? getNonSpeechLabel(originalChinese || selectedSegment.spokenAudioText) : '';
   const retrySeconds = regenRetryAt ? Math.max(0, Math.ceil((regenRetryAt - cooldownNow) / 1000)) : 0;
+  const voiceRetrySeconds = voiceNextRetryAt ? Math.max(0, Math.ceil((voiceNextRetryAt - cooldownNow) / 1000)) : 0;
   const isKhmerEmpty = !localKhmerText?.trim();
-  const isGenerating = regeneratingId === (selectedSegment.id || selectedSegmentIndex) || regenStatus === 'generating' || selectedSegment.textStatus === 'generating';
+  const isVoiceSwitching = Boolean(pendingVoiceSwitch || selectedSegment.isVoiceSwitching);
+  const voiceRetryCount = Number(pendingVoiceSwitch?.retryCount || selectedSegment.voiceSwitchRetryCount || 0);
+  const isVoiceRetrying = Boolean(isVoiceSwitching && (pendingVoiceSwitch?.status === 'retrying' || voiceRetryCount > 0));
+  const isVoiceSwitchFailed = Boolean(!isVoiceSwitching && selectedSegment.textStatus === 'error' && selectedSegment.audioOutdated);
+  const isGenerating =
+    regeneratingId === (selectedSegment.id ?? selectedSegmentIndex) ||
+    isVoiceSwitching ||
+    regenStatus === 'generating' ||
+    selectedSegment.textStatus === 'generating';
   const isVoiceUpdated = !isGenerating && (regenStatus === 'voice_updated' || (selectedSegment.textStatus === 'voice_updated' && regenStatus !== 'error'));
   const isError = !isGenerating && !isVoiceUpdated && (regenStatus === 'error' || (selectedSegment.textStatus === 'error' && !selectedSegment.audioUrl));
   const isTextUpdated = !isGenerating && !isVoiceUpdated && !isError && (regenStatus === 'text_updated' || selectedSegment.audioOutdated || selectedSegment.textStatus === 'text_updated');
@@ -727,9 +724,24 @@ export default function ClipInspectorPanel({
           </label>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             {isGenerating && (
-              <span style={{ fontSize: '11px', color: '#7DD3FC', background: 'rgba(56, 189, 248, 0.14)', border: '1px solid rgba(56, 189, 248, 0.35)', padding: '1px 7px', borderRadius: 'var(--radius-xs)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span style={{
+                fontSize: '11px',
+                color: isVoiceRetrying ? '#FDE68A' : '#7DD3FC',
+                background: isVoiceRetrying ? 'rgba(245, 158, 11, 0.14)' : 'rgba(56, 189, 248, 0.14)',
+                border: isVoiceRetrying ? '1px solid rgba(245, 158, 11, 0.35)' : '1px solid rgba(56, 189, 248, 0.35)',
+                padding: '1px 7px',
+                borderRadius: 'var(--radius-xs)',
+                fontWeight: 600,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+              }}>
                 <Loader2 size={11} className="animate-spin" />
-                <span>{regenRetryAt ? 'រង់ចាំ Edge TTS ' + retrySeconds + 's' : 'កំពុងបង្កើត...'}</span>
+                <span>
+                  {isVoiceRetrying
+                    ? `Retry #${voiceRetryCount}${voiceRetrySeconds > 0 ? ` (${voiceRetrySeconds}s)` : ''}`
+                    : (regenRetryAt ? 'រង់ចាំ Edge TTS ' + retrySeconds + 's' : 'កំពុងបង្កើត...')}
+                </span>
               </span>
             )}
             {isVoiceUpdated && (
@@ -1064,11 +1076,50 @@ export default function ClipInspectorPanel({
         gap: 8,
       }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-          <span style={{ fontSize: '12px', color: 'var(--text-secondary)', fontWeight: 600 }}>
-            តួសំឡេង (Voice)
+          <span style={{ fontSize: '12px', color: 'var(--text-secondary)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <span>តួសំឡេង (Voice)</span>
+            {totalPendingVoiceSwitches > 1 && (
+              <span
+                data-testid="voice-switch-queue-count"
+                style={{
+                  fontSize: '10px',
+                  fontFamily: 'var(--font-mono)',
+                  color: '#7DD3FC',
+                  background: 'rgba(56, 189, 248, 0.12)',
+                  border: '1px solid rgba(56, 189, 248, 0.28)',
+                  padding: '0px 5px',
+                  borderRadius: 'var(--radius-xs)',
+                  fontWeight: 600,
+                }}
+                title={`កំពុងប្តូរសំឡេង ${totalPendingVoiceSwitches} ឃ្លានៅខាងក្រោយ`}
+              >
+                Queue {totalPendingVoiceSwitches}
+              </span>
+            )}
           </span>
           {isNonSpeech ? (
             <span data-testid="segment-audio-status-badge" style={{fontSize: '11px', color: 'var(--text-secondary)'}}>{nonSpeechLabel} · រំលង TTS</span>
+          ) : isVoiceRetrying ? (
+            <span
+              data-testid="segment-audio-status-badge"
+              data-voice-retry-count={voiceRetryCount}
+              style={{
+                fontSize: '11px',
+                color: '#FDE68A',
+                background: 'rgba(245, 158, 11, 0.14)',
+                border: '1px solid rgba(245, 158, 11, 0.35)',
+                padding: '1px 6px',
+                borderRadius: 'var(--radius-xs)',
+                fontWeight: 600,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+              }}
+              title={pendingVoiceSwitch?.lastError || 'កំពុងសាកល្បងបង្កើតសំឡេងឡើងវិញដោយស្វ័យប្រវត្តិ'}
+            >
+              <Loader2 size={11} className="animate-spin" />
+              <span>Retry #{voiceRetryCount}{voiceRetrySeconds > 0 ? ` · ${voiceRetrySeconds}s` : ''}</span>
+            </span>
           ) : isGenerating ? (
             <span data-testid="segment-audio-status-badge" style={{ fontSize: '11px', color: 'var(--primary-accent)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <Loader2 size={11} className="animate-spin" /> កំពុងបង្កើតសំឡេង... (Generating)
@@ -1088,27 +1139,9 @@ export default function ClipInspectorPanel({
           <button
             type="button"
             data-testid="voice-switch-male-btn"
-            onClick={async () => {
-              if (isPisethActive) return;
-              const isCached = isVerifiedVoiceVariantHit(selectedSegment?.voiceAudioVariants?.['km-KH-PisethNeural'], {
-                targetVoiceId: 'km-KH-PisethNeural',
-                currentText: (selectedSegment.khmer || selectedSegment.khmerText || selectedSegment.khmerTranslatedText || '').trim(),
-                speed: selectedSegment.userCustomSpeed ? selectedSegment.speed : (settings?.speed || 'normal'),
-                pitch: selectedSegment.pitch || '+0Hz',
-                deliveryType: selectedSegment.deliveryType || 'out_loud',
-                audioEffect: selectedSegment.audioEffect || (selectedSegment.deliveryType === 'inner_thought' ? 'inner_thought_reverb' : 'none'),
-                effectConfig: selectedSegment.effectConfig || null,
-              });
-              if (!isCached) {
-                setSwitchingVoiceTarget('MALE');
-              }
-              try {
-                await onClipVoiceChange(selectedSegment.id || selectedSegmentIndex, 'km-KH-PisethNeural', selectedSegmentIndex);
-              } finally {
-                if (!isCached) {
-                  setSwitchingVoiceTarget(null);
-                }
-              }
+            onClick={() => {
+              if (isPisethActive && !isVoiceSwitchFailed) return;
+              onClipVoiceChange?.(selectedSegment.id ?? selectedSegmentIndex, 'km-KH-PisethNeural', selectedSegmentIndex);
             }}
             disabled={isNonSpeech}
             style={{
@@ -1119,7 +1152,7 @@ export default function ClipInspectorPanel({
               border: `1px solid ${isPisethActive ? 'rgba(56, 189, 248, 0.55)' : 'var(--border-subtle)'}`,
               background: isPisethActive ? 'rgba(56, 189, 248, 0.16)' : 'var(--bg-desktop)',
               color: isPisethActive ? '#FFFFFF' : 'var(--text-secondary)',
-              cursor: isPisethActive ? 'default' : 'pointer',
+              cursor: isPisethActive && !isVoiceSwitchFailed ? 'default' : 'pointer',
               fontWeight: isPisethActive ? 700 : 500,
               display: 'flex',
               alignItems: 'center',
@@ -1128,34 +1161,16 @@ export default function ClipInspectorPanel({
             }}
             title="ប្តូរទៅសំឡេងប្រុស (ពិសិដ្ឋ)"
           >
-            {isGenerating && selectedSegment.isVoiceSwitching && isPisethActive ? <Loader2 size={13} className="animate-spin" color="#38BDF8" /> : <User size={13} color={isPisethActive ? '#38BDF8' : 'currentColor'} />}
+            {isVoiceSwitching && isPisethActive ? <Loader2 size={13} className="animate-spin" color={isVoiceRetrying ? '#FDE68A' : '#38BDF8'} /> : <User size={13} color={isPisethActive ? '#38BDF8' : 'currentColor'} />}
             <span>ប្រុស · ពិសិដ្ឋ</span>
           </button>
 
           <button
             type="button"
             data-testid="voice-switch-female-btn"
-            onClick={async () => {
-              if (isSreymomActive) return;
-              const isCached = isVerifiedVoiceVariantHit(selectedSegment?.voiceAudioVariants?.['km-KH-SreymomNeural'], {
-                targetVoiceId: 'km-KH-SreymomNeural',
-                currentText: (selectedSegment.khmer || selectedSegment.khmerText || selectedSegment.khmerTranslatedText || '').trim(),
-                speed: selectedSegment.userCustomSpeed ? selectedSegment.speed : (settings?.speed || 'normal'),
-                pitch: selectedSegment.pitch || '+0Hz',
-                deliveryType: selectedSegment.deliveryType || 'out_loud',
-                audioEffect: selectedSegment.audioEffect || (selectedSegment.deliveryType === 'inner_thought' ? 'inner_thought_reverb' : 'none'),
-                effectConfig: selectedSegment.effectConfig || null,
-              });
-              if (!isCached) {
-                setSwitchingVoiceTarget('FEMALE');
-              }
-              try {
-                await onClipVoiceChange(selectedSegment.id || selectedSegmentIndex, 'km-KH-SreymomNeural', selectedSegmentIndex);
-              } finally {
-                if (!isCached) {
-                  setSwitchingVoiceTarget(null);
-                }
-              }
+            onClick={() => {
+              if (isSreymomActive && !isVoiceSwitchFailed) return;
+              onClipVoiceChange?.(selectedSegment.id ?? selectedSegmentIndex, 'km-KH-SreymomNeural', selectedSegmentIndex);
             }}
             disabled={isNonSpeech}
             style={{
@@ -1166,7 +1181,7 @@ export default function ClipInspectorPanel({
               border: `1px solid ${isSreymomActive ? 'rgba(244, 114, 182, 0.6)' : 'var(--border-subtle)'}`,
               background: isSreymomActive ? 'rgba(244, 114, 182, 0.16)' : 'var(--bg-desktop)',
               color: isSreymomActive ? '#FFFFFF' : 'var(--text-secondary)',
-              cursor: isSreymomActive ? 'default' : 'pointer',
+              cursor: isSreymomActive && !isVoiceSwitchFailed ? 'default' : 'pointer',
               fontWeight: isSreymomActive ? 700 : 500,
               display: 'flex',
               alignItems: 'center',
@@ -1175,7 +1190,7 @@ export default function ClipInspectorPanel({
             }}
             title="ប្តូរទៅសំឡេងស្រី (ស្រីមុំ)"
           >
-            {isGenerating && selectedSegment.isVoiceSwitching && isSreymomActive ? <Loader2 size={13} className="animate-spin" color="#F472B6" /> : <UserCheck size={13} color={isSreymomActive ? '#F472B6' : 'currentColor'} />}
+            {isVoiceSwitching && isSreymomActive ? <Loader2 size={13} className="animate-spin" color={isVoiceRetrying ? '#FDE68A' : '#F472B6'} /> : <UserCheck size={13} color={isSreymomActive ? '#F472B6' : 'currentColor'} />}
             <span>ស្រី · ស្រីមុំ</span>
           </button>
         </div>
@@ -1361,39 +1376,49 @@ export default function ClipInspectorPanel({
       {/* 5. Clean Click Actions Row (Listen | Regenerate | Split | Delete) */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+          {(() => {
+            const clipPlayAudioUrl = selectedSegment.audioUrl || resolveSegmentAudioUrl(selectedSegment);
+            return (
           <button
             type="button"
             onClick={() => {
-              if (selectedSegment.audioUrl && onPlaySegmentAudio) {
-                const fileSpeed = Number(selectedSegment.audioFileSpeed || selectedSegment.appliedSpeed || 1);
-                const speed = Number(selectedSegment.speed || selectedSegment.appliedSpeed || fileSpeed);
+              if (clipPlayAudioUrl && onPlaySegmentAudio) {
+                const parseSpeedVal = (val, fallback = 1) => {
+                  if (val === 'slow') return 0.75;
+                  if (val === 'fast') return 1.25;
+                  if (val === 'normal' || val === 'default' || val == null || val === '') return fallback;
+                  const n = Number(val);
+                  return Number.isFinite(n) && n > 0 ? n : fallback;
+                };
+                const fileSpeed = parseSpeedVal(selectedSegment.audioFileSpeed ?? selectedSegment.appliedSpeed, 1);
+                const speed = parseSpeedVal(selectedSegment.speed ?? selectedSegment.appliedSpeed, fileSpeed);
                 onPlaySegmentAudio(
-                  selectedSegment.audioUrl,
-                  selectedSegment.id || selectedSegmentIndex,
+                  clipPlayAudioUrl,
+                  selectedSegment.id ?? selectedSegmentIndex,
                   true,
                   getSegmentRelativePlaybackRate(speed, fileSpeed)
                 );
               }
             }}
-            disabled={isNonSpeech || !selectedSegment.audioUrl || isGenerating}
+            disabled={isNonSpeech || !clipPlayAudioUrl || (isGenerating && !isVoiceSwitching)}
             className="btn-secondary"
             style={{
               minHeight: 34,
               fontSize: 'var(--text-sm)',
               justifyContent: 'center',
-              background: String(playingSegmentId) === String(selectedSegment.id || selectedSegmentIndex)
+              background: String(playingSegmentId) === String(selectedSegment.id ?? selectedSegmentIndex)
                 ? 'var(--btn-success-bg)'
                 : (autoplayBlocked ? 'rgba(245, 158, 11, 0.16)' : undefined),
-              borderColor: String(playingSegmentId) === String(selectedSegment.id || selectedSegmentIndex)
+              borderColor: String(playingSegmentId) === String(selectedSegment.id ?? selectedSegmentIndex)
                 ? 'rgba(52, 211, 153, 0.5)'
                 : (autoplayBlocked ? 'rgba(245, 158, 11, 0.5)' : undefined),
-              color: String(playingSegmentId) === String(selectedSegment.id || selectedSegmentIndex)
+              color: String(playingSegmentId) === String(selectedSegment.id ?? selectedSegmentIndex)
                 ? '#FFFFFF'
                 : (autoplayBlocked ? '#FDE68A' : undefined),
             }}
             title="ស្តាប់សំឡេងឃ្លានេះ"
           >
-            {String(playingSegmentId) === String(selectedSegment.id || selectedSegmentIndex) ? (
+            {String(playingSegmentId) === String(selectedSegment.id ?? selectedSegmentIndex) ? (
               <>
                 <Pause size={13} />
                 <span>កំពុងចាក់</span>
@@ -1405,6 +1430,8 @@ export default function ClipInspectorPanel({
               </>
             )}
           </button>
+            );
+          })()}
 
           {isNonSpeech ? (
             <span style={{fontSize: '12px', color: 'var(--text-secondary)', alignSelf: 'center'}}>រំលង TTS</span>

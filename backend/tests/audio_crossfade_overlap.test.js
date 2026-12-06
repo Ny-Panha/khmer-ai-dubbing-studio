@@ -371,4 +371,132 @@ describe('Automatic Smooth Audio Crossfade (Web Audio API GainNode + FFmpeg afad
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('5. Levels differently mastered TTS lines before mixing without batch-count gain compensation', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khmer-voice-leveling-'));
+    try {
+      const quietTonePath = path.join(tmpDir, 'quiet.mp3');
+      const loudTonePath = path.join(tmpDir, 'loud.mp3');
+      for (const [filePath, frequency, gain] of [
+        [quietTonePath, 440, 0.05],
+        [loudTonePath, 660, 0.25],
+      ]) {
+        const generated = spawnSync(FFMPEG_PATH, [
+          '-y', '-v', 'error', '-f', 'lavfi', '-i', `sine=frequency=${frequency}:duration=1.2`,
+          '-af', `volume=${gain}`, '-c:a', 'libmp3lame', '-q:a', '2', filePath,
+        ], { windowsHide: true });
+        assert.equal(generated.status, 0, generated.stderr?.toString());
+      }
+
+      const outputPath = path.join(tmpDir, 'leveled-narration.mp3');
+      await createSynchronizedNarrationAudio([
+        { startSec: 0, audioDurationSec: 1.2, audioPath: quietTonePath },
+        { startSec: 1.4, audioDurationSec: 1.2, audioPath: loudTonePath },
+      ], outputPath);
+
+      const samples = decodeAudioToMonoFloat32(outputPath, 24000);
+      const quietLine = measureWindowRmsAndPeak(samples, 24000, 0.2, 0.9);
+      const loudLine = measureWindowRmsAndPeak(samples, 24000, 1.6, 2.3);
+      const levelRatio = quietLine.rms / loudLine.rms;
+      assert.ok(
+        quietLine.rms > 0.01 && loudLine.rms > 0.01,
+        `Both leveled TTS lines must remain audible (quiet=${quietLine.rms.toFixed(4)}, loud=${loudLine.rms.toFixed(4)})`
+      );
+      assert.ok(
+        levelRatio > 0.65 && levelRatio < 1.5,
+        `TTS lines with different source gain should be leveled consistently (ratio=${levelRatio.toFixed(2)})`
+      );
+      assert.ok(Math.max(quietLine.peak, loudLine.peak) < 0.96, 'Leveled output must remain peak-limited');
+
+      const singleOutputPath = path.join(tmpDir, 'single-leveled-line.mp3');
+      await createSynchronizedNarrationAudio([
+        { startSec: 0, audioDurationSec: 1.2, audioPath: loudTonePath },
+      ], singleOutputPath);
+      const singleLine = measureWindowRmsAndPeak(decodeAudioToMonoFloat32(singleOutputPath, 24000), 24000, 0.2, 0.9);
+      assert.ok(singleLine.rms > 0.01, 'Single-line narration must remain clearly audible after leveling');
+      assert.ok(singleLine.peak < 0.96, 'Single-line narration must remain peak-limited');
+
+      const shortTonePath = path.join(tmpDir, 'short.mp3');
+      const longTonePath = path.join(tmpDir, 'long.mp3');
+      for (const [filePath, frequency, duration] of [
+        [shortTonePath, 660, 0.6],
+        [longTonePath, 440, 2.4],
+      ]) {
+        const generated = spawnSync(FFMPEG_PATH, [
+          '-y', '-v', 'error', '-f', 'lavfi', '-i', `sine=frequency=${frequency}:duration=${duration}`,
+          '-af', 'volume=0.25', '-c:a', 'libmp3lame', '-q:a', '2', filePath,
+        ], { windowsHide: true });
+        assert.equal(generated.status, 0, generated.stderr?.toString());
+      }
+
+      const unevenEndPath = path.join(tmpDir, 'uneven-input-endings.mp3');
+      await createSynchronizedNarrationAudio([
+        { startSec: 0, audioDurationSec: 0.6, audioPath: shortTonePath },
+        { startSec: 0, audioDurationSec: 2.4, audioPath: longTonePath },
+      ], unevenEndPath);
+      const unevenSamples = decodeAudioToMonoFloat32(unevenEndPath, 24000);
+      const overlappingLines = measureWindowRmsAndPeak(unevenSamples, 24000, 0.2, 0.4);
+      const remainingLine = measureWindowRmsAndPeak(unevenSamples, 24000, 1.0, 1.8);
+      const endingRatio = remainingLine.rms / overlappingLines.rms;
+      assert.ok(
+        endingRatio > 0.55 && endingRatio < 1.05,
+        `Ending of a shorter input must not cause remaining narration to jump louder (ratio=${endingRatio.toFixed(2)})`
+      );
+
+      const batchedSegments = Array.from({ length: 41 }, (_, index) => ({
+        startSec: index * 0.7,
+        audioDurationSec: 0.6,
+        audioPath: shortTonePath,
+      }));
+      const batchedOutputPath = path.join(tmpDir, 'uneven-batch-ending.mp3');
+      await createSynchronizedNarrationAudio(batchedSegments, batchedOutputPath);
+      const batchedSamples = decodeAudioToMonoFloat32(batchedOutputPath, 24000);
+      const lastFullBatchLine = measureWindowRmsAndPeak(batchedSamples, 24000, 27.35, 27.8);
+      const partialBatchLine = measureWindowRmsAndPeak(batchedSamples, 24000, 28.05, 28.5);
+      const batchEndingRatio = partialBatchLine.rms / lastFullBatchLine.rms;
+      assert.ok(
+        batchEndingRatio > 0.65 && batchEndingRatio < 1.5,
+        `Uneven final batch size must not change narration gain (ratio=${batchEndingRatio.toFixed(2)})`
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips an audio-less segment and keeps malformed timing out of filtergraphs', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'khmer-invalid-audio-input-'));
+    try {
+      const validPath = path.join(tmpDir, 'valid.mp3');
+      const corruptPath = path.join(tmpDir, 'corrupt.mp3');
+      const outputPath = path.join(tmpDir, 'narration.mp3');
+      const generated = spawnSync(FFMPEG_PATH, [
+        '-y', '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.8',
+        '-c:a', 'libmp3lame', '-q:a', '2', validPath,
+      ], { windowsHide: true });
+      assert.equal(generated.status, 0, generated.stderr?.toString());
+      fs.writeFileSync(corruptPath, 'not an audio stream');
+
+      await createSynchronizedNarrationAudio([
+        { id: 'corrupt', startSec: 0, audioPath: corruptPath },
+        { id: 'valid', startSec: 0.8, audioPath: validPath },
+      ], outputPath);
+      assert.ok(fs.existsSync(outputPath), 'A corrupt segment must not prevent valid narration from exporting');
+      assert.ok((await getMediaDuration(outputPath)) > 0.7);
+
+      assert.equal(
+        buildSegmentMixFilterChain({
+          audioOffset: Number.NaN,
+          durSec: Number.POSITIVE_INFINITY,
+          speed: Number.NaN,
+          crossfadePlan: {
+            fadeIn: { durSec: Number.NaN },
+            fadeOut: { relStartSec: Number.POSITIVE_INFINITY, durSec: 1 },
+          },
+        }, null, Number.POSITIVE_INFINITY),
+        'adelay=0|0'
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

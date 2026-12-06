@@ -1,7 +1,7 @@
 /**
  * DragonDub AI — Turbo Demucs & Clean BGM Speed Optimization Verification Suite
  * Verifies all 3 Steps of turbo_demucs_clean_bgm_speed_prompt.md:
- * 1. Multi-core CPU scaling, overlap=0.1, safe segment clamping, and fast suppression in demucs_worker.py
+ * 1. Multi-core CPU scaling, htdemucs Turbo defaults, safe segment clamping, and clean mixing
  * 2. Dynamic multi-core CPU config, 3 presets (turbo / studio / ffmpeg_fast), and real FFmpeg Instant separation
  * 3. UI Speed Mode Pill (DubbingStepCardsBar + GeminiRouteModal + DubbingRunnerContext + audioApi)
  */
@@ -61,7 +61,7 @@ function createStereoTestWav(filePath, durationSec = 2.0, sampleRate = 44100) {
 }
 
 test('Turbo Demucs & Clean BGM Speed Optimization (Steps 1–3)', async (t) => {
-  await t.test('Step 1: demucs_worker.py unlocks multi-core CPU scaling, overlap=0.1, and safe model segment clamping', () => {
+  await t.test('Step 1: demucs_worker.py unlocks multi-core CPU scaling and safe model segment clamping', () => {
     const workerPath = path.join(__dirname, '../workers/demucs_worker.py');
     const pythonBin = resolvePythonBinary();
 
@@ -128,14 +128,15 @@ test('Turbo Demucs & Clean BGM Speed Optimization (Steps 1–3)', async (t) => {
     const turbo = resolveSeparationPresetConfig('turbo', {}, {});
     assert.equal(turbo.separationPreset, 'turbo');
     assert.equal(turbo.engine, 'demucs');
-    assert.equal(turbo.model, 'mdx_extra');
-    assert.equal(turbo.overlap, 0.1);
+    assert.equal(turbo.model, 'htdemucs');
+    assert.equal(turbo.overlap, 0.25);
+    assert.equal(turbo.segment, 7);
     assert.equal(turbo.shifts, 0);
     assert.ok(turbo.jobs >= 2);
 
     const turboMdx = resolveSeparationPresetConfig('turbo', {}, { DEMUCS_FAST_MODEL: 'mdx_extra_q' });
-    assert.equal(turboMdx.model, 'mdx_extra_q');
-    assert.equal(turboMdx.segment, 10);
+    assert.equal(turboMdx.model, 'htdemucs');
+    assert.equal(turboMdx.segment, 7);
 
     const studio = resolveSeparationPresetConfig('studio', {}, {});
     assert.equal(studio.separationPreset, 'studio');

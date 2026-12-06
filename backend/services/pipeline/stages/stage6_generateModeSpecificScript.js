@@ -1,13 +1,18 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { Type } = require('@google/genai');
 const {
   GENERATION_MODES,
   formatSecondsToTimecode,
   validateStrictSourceCueMapping,
 } = require('../pipelineTypes');
 const { detectSpeakerGender } = require('../../../models/speakerRegistry');
-const { isAuthOrInvalidKeyError, isQuotaOrRateLimitError } = require('../../geminiKeyManager');
+const {
+  isAuthOrInvalidKeyError,
+  isQuotaOrRateLimitError,
+  GEMINI_SAFETY_SETTINGS_BLOCK_NONE,
+} = require('../../geminiKeyManager');
 const { isFlashLiteModel } = require('../../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
@@ -84,6 +89,79 @@ const {
 const STAGE6_BATCH_TIMEOUT_MS = Number(process.env.STAGE6_BATCH_TIMEOUT_MS) || 45000;
 const STAGE6_RESCUE_TIMEOUT_MS = Number(process.env.STAGE6_RESCUE_TIMEOUT_MS) || 25000;
 
+const STAGE6_BATCH_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    summary: { type: Type.STRING },
+    detectedGenre: { type: Type.STRING },
+    castRegistry: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          speakerId: { type: Type.STRING },
+          speakerLabelKh: { type: Type.STRING },
+          voiceGender: { type: Type.STRING },
+          roleArchetype: { type: Type.STRING },
+          selfPronounKh: { type: Type.STRING },
+          addressPronounKh: { type: Type.STRING },
+        },
+      },
+    },
+    segments: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          index: { type: Type.INTEGER },
+          segmentId: { type: Type.INTEGER },
+          sourceCueId: { type: Type.STRING },
+          sourceChinese: { type: Type.STRING },
+          speakerId: { type: Type.STRING },
+          speaker: { type: Type.STRING },
+          gender: { type: Type.STRING },
+          voiceGender: { type: Type.STRING },
+          khmerText: { type: Type.STRING },
+        },
+        required: ['index', 'khmerText'],
+      },
+    },
+  },
+  required: ['segments'],
+};
+
+const STAGE6_RETRY_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    segments: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          index: { type: Type.INTEGER },
+          segmentId: { type: Type.INTEGER },
+          sourceCueId: { type: Type.STRING },
+          speaker: { type: Type.STRING },
+          gender: { type: Type.STRING },
+          khmerText: { type: Type.STRING },
+        },
+        required: ['index', 'khmerText'],
+      },
+    },
+  },
+  required: ['segments'],
+};
+
+const STAGE6_SINGLE_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    speaker: { type: Type.STRING },
+    gender: { type: Type.STRING },
+    khmerText: { type: Type.STRING },
+  },
+  required: ['khmerText'],
+};
+
 /**
  * Race an AI generateContent call against a hard deadline + optional AbortSignal so a
  * hung Google model endpoint (e.g. silent stall) cascades within seconds instead of
@@ -101,7 +179,17 @@ async function callStage6GenerateWithTimeout(aiClient, args, {
   let timer = null;
   let onAbort = null;
   try {
-    const reqPromise = Promise.resolve().then(() => aiClient.models.generateContent(args));
+    const effectiveArgs =
+      !aiClient?.isOpenAI && args && typeof args === 'object' && !args?.config?.safetySettings
+        ? {
+            ...args,
+            config: {
+              ...(args.config || {}),
+              safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE,
+            },
+          }
+        : args;
+    const reqPromise = Promise.resolve().then(() => aiClient.models.generateContent(effectiveArgs));
     const racePromises = [
       reqPromise,
       new Promise((_, reject) => {
@@ -796,6 +884,7 @@ Return JSON ONLY matching this schema:
                 config: {
                   temperature: 0.2,
                   responseMimeType: 'application/json',
+                  ...(!aiClient?.isOpenAI ? { responseSchema: STAGE6_BATCH_RESPONSE_SCHEMA, safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE } : {}),
                 },
               },
               { timeoutMs: STAGE6_BATCH_TIMEOUT_MS, modelName: candidateModel, signal }
@@ -1039,20 +1128,35 @@ Return JSON ONLY matching this schema:
     let retryQuotaAborted = false;
     if (missingRetryIndices.length > 0 && aiClient?.models?.generateContent) {
       const RETRY_BATCH_SIZE = 25;
+      const MAX_MISSING_RETRY_ROUNDS = 3;
       const targetRetryIndices = missingRetryIndices;
-      const rTotalBatches = Math.ceil(targetRetryIndices.length / RETRY_BATCH_SIZE);
       let rescuedCount = 0;
 
-      console.log(`[Stage 6 Mode A] 🔄 Auto-retrying ${targetRetryIndices.length} missing/broken segment(s) in ${rTotalBatches} small batch(es)...`);
-
-      for (let rStart = 0; rStart < targetRetryIndices.length; rStart += RETRY_BATCH_SIZE) {
+      for (let retryRound = 1; retryRound <= MAX_MISSING_RETRY_ROUNDS; retryRound++) {
         if (signal?.aborted) {
           throw createStage6AbortError('Stage 6 Mode A aborted during recovery retry');
         }
         if (retryQuotaAborted) break;
 
-        const rBatchNum = Math.floor(rStart / RETRY_BATCH_SIZE) + 1;
-        let pendingSlice = targetRetryIndices.slice(rStart, rStart + RETRY_BATCH_SIZE);
+        const roundMissingIndices = targetRetryIndices.filter((globalIdx) => needsStage6AutoRetry(dialogueList[globalIdx]));
+        if (roundMissingIndices.length === 0) break;
+
+        if (retryRound > 1) {
+          const roundBackoffMs = Math.min(400 * Math.pow(2, retryRound - 2), 2500);
+          await new Promise((r) => setTimeout(r, roundBackoffMs));
+        }
+
+        const rTotalBatches = Math.ceil(roundMissingIndices.length / RETRY_BATCH_SIZE);
+        console.log(`[Stage 6 Mode A] 🔄 Auto-retry round ${retryRound}/${MAX_MISSING_RETRY_ROUNDS}: ${roundMissingIndices.length} missing/broken segment(s) in ${rTotalBatches} small batch(es)...`);
+
+        for (let rStart = 0; rStart < roundMissingIndices.length; rStart += RETRY_BATCH_SIZE) {
+          if (signal?.aborted) {
+            throw createStage6AbortError('Stage 6 Mode A aborted during recovery retry');
+          }
+          if (retryQuotaAborted) break;
+
+          const rBatchNum = Math.floor(rStart / RETRY_BATCH_SIZE) + 1;
+          let pendingSlice = roundMissingIndices.slice(rStart, rStart + RETRY_BATCH_SIZE);
 
         const orderedRetryModels = buildStage6OrderedModels(
           activePrimaryModel,
@@ -1112,6 +1216,7 @@ Return JSON ONLY matching this schema:
                 config: {
                   temperature: 0.2,
                   responseMimeType: 'application/json',
+                  ...(!aiClient?.isOpenAI ? { responseSchema: STAGE6_RETRY_RESPONSE_SCHEMA, safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE } : {}),
                 },
               },
               { timeoutMs: STAGE6_BATCH_TIMEOUT_MS, modelName: candidateModel, signal }
@@ -1180,6 +1285,7 @@ Return JSON ONLY matching this schema:
             console.warn(`[Stage 6 Mode A] Recovery retry batch ${rBatchNum}/${rTotalBatches} notice on '${candidateModel}': ${sanitizeStage6ErrorMsg(retryErr)}`);
           }
         }
+      }
       }
 
       if (rescuedCount > 0) {
@@ -1267,6 +1373,7 @@ Return ONE JSON object ONLY (no array, no extra commentary):
                   config: {
                     temperature: 0.25,
                     responseMimeType: 'application/json',
+                    ...(!aiClient?.isOpenAI ? { responseSchema: STAGE6_SINGLE_RESPONSE_SCHEMA, safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE } : {}),
                   },
                 },
                 { timeoutMs: STAGE6_RESCUE_TIMEOUT_MS, modelName: candidateModel, signal }

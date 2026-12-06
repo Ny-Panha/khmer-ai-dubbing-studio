@@ -114,9 +114,9 @@ test('Demucs Worker Defaults & Service Inheritance', async (t) => {
         '-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo:d=4', nvPath,
       ], { stdio: 'ignore', windowsHide: true });
 
-      const firstRun = await ensureCachedStemSfxRescued(nvPath);
+      const firstRun = await ensureCachedStemSfxRescued(nvPath, { sfxOnly: true });
       assert.strictEqual(firstRun, true, 'first upgrade must run and return true');
-      assert.strictEqual(fs.existsSync(path.join(cacheDir, '.sfx_rescued_v2')), true, 'v2 marker file must be created');
+      assert.strictEqual(fs.existsSync(path.join(cacheDir, '.sfx_rescued_v4')), true, 'fight SFX rescue marker must be created');
 
       const probeMean = (ss, t) => {
         const r = spawnSync(FFMPEG_PATH, ['-hide_banner', '-ss', String(ss), '-t', String(t), '-i', nvPath, '-af', 'volumedetect', '-f', 'null', '-'], { encoding: 'utf8', windowsHide: true });
@@ -128,8 +128,8 @@ test('Demucs Worker Defaults & Service Inheritance', async (t) => {
       assert.ok(tonalDb <= -35, `tonal speech section must stay suppressed (got ${tonalDb} dB)`);
       assert.ok(sfxDb >= -26, `non-speech SFX noise section must be rescued loudly (got ${sfxDb} dB)`);
 
-      const secondRun = await ensureCachedStemSfxRescued(nvPath);
-      assert.strictEqual(secondRun, false, 'second call must short-circuit via .sfx_rescued_v2 marker');
+      const secondRun = await ensureCachedStemSfxRescued(nvPath, { sfxOnly: true });
+      assert.strictEqual(secondRun, false, 'second call must short-circuit via .sfx_rescued_v4 marker');
     } finally {
       try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (_) {}
     }
@@ -205,7 +205,7 @@ test('Demucs Worker Defaults & Service Inheritance', async (t) => {
     assert.strictEqual(lastState.currentPass, 4);
   });
 
-  await t.test('9. Explicit enableDemucs:false is respected across backend & frontend + post-ducking limiter preserves combat peaks', async () => {
+  await t.test('9. Explicit enableDemucs:false is respected and separated Turbo stems retain punch between dialogue', async () => {
     const os = require('os');
     const { execFileSync } = require('child_process');
     const { FFMPEG_PATH } = require('../services/ffmpeg/ffmpegProbeAndFrames');
@@ -233,15 +233,12 @@ test('Demucs Worker Defaults & Service Inheritance', async (t) => {
     assert.ok(proxySvcSrc.includes("settings?.enableDemucs === false"), 'proxyPreviewService must return null stem when enableDemucs is false');
 
     const duckPanelSrc = fs.readFileSync(path.join(__dirname, '../../frontend/src/components/voice/AudioDuckingPanel.jsx'), 'utf8');
-    assert.ok(duckPanelSrc.includes('btn-toggle-enable-demucs'), 'AudioDuckingPanel must expose explicit enableDemucs toggle');
+    assert.strictEqual(duckPanelSrc.includes('btn-toggle-enable-demucs'), false, 'AudioDuckingPanel must not render removed AI Clean BGM (Demucs) toggle');
 
     const syncSrc = fs.readFileSync(path.join(__dirname, '../../frontend/src/components/player/usePlayerAudioSync.js'), 'utf8');
     assert.ok(syncSrc.includes('[bgGainGraphRef, narrationGainGraphRef]'), 'Live Preview must resume gain-graph AudioContexts on play/seek/unlock');
 
-      // B. Real FFmpeg post-ducking limiter test:
-      // Quiet ambient stem (-48 dB) + sharp 16ms combat impact (-3.7 dB peak at t=2.0s) across 20s -> mean ~ -38 dB (makeup ~ 2.5x).
-      // With duckingVolume = 0.15 (normal = 0.21): pre-ducking limiter crushes peak to 0.89 * 0.21 = 0.187 (~6127 int16);
-      // post-ducking limiter keeps 0.65 * (0.21 * makeup) >= 0.31 (~10150+ int16)!
+      // B. A separated Turbo stem is boosted between dialogue without applying that gain during speech.
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd_post_duck_lim_'));
       try {
         const videoPath = path.join(tmpDir, 'src.mp4');
@@ -271,7 +268,7 @@ test('Demucs Worker Defaults & Service Inheritance', async (t) => {
         const pcm = run(['-ss', '1.90', '-t', '0.25', '-i', outProxy, '-vn', '-ac', '1', '-f', 's16le', '-']);
         let maxSample = 0;
         for (let i = 0; i < pcm.length; i += 2) maxSample = Math.max(maxSample, Math.abs(pcm.readInt16LE(i)));
-        assert.ok(maxSample > 8500, `Expected post-ducking limiter to preserve combat burst peak > 8500, got ${maxSample}`);
+        assert.ok(maxSample > 6000 && maxSample < 15000, `Expected the Turbo non-speech boost without clipping, got ${maxSample}`);
       } finally {
         try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
       }

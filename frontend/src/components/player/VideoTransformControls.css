@@ -204,8 +204,10 @@
 
 .compact-range {
   width: 100%;
-  height: 4px;
+  height: 24px;
+  background: transparent;
   accent-color: #eab308;
+  --smooth-slider-accent: #eab308;
   cursor: pointer;
 }
 

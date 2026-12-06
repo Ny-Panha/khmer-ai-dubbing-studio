@@ -5,6 +5,33 @@ const { uploadsDir, safeDecodeURI, isSafeUploadPath, resolveMediaFileAsync } = r
 
 const router = express.Router();
 
+function isImmutableSegmentAudio(filePath) {
+  const fileName = path.basename(filePath);
+  return /\.mp3$/i.test(fileName) && (
+    /^(?:ep_[a-z0-9_-]+_)?seg_[a-z0-9_-]+_[a-z0-9_-]+_(?:voice|thought|raw)_[a-f0-9]{8}\.mp3$/i.test(fileName) ||
+    /^segment_[a-z0-9_-]+_speed_[0-9]+(?:\.[0-9]+)?_[0-9]+\.mp3$/i.test(fileName)
+  );
+}
+
+function getMediaCacheControl(filePath, isStreamedMedia) {
+  if (isStreamedMedia) return "no-store";
+  if (path.extname(filePath).toLowerCase() === ".mp3" && isImmutableSegmentAudio(filePath)) {
+    return "public, max-age=31536000, immutable";
+  }
+  return "public, max-age=3600";
+}
+
+router.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Headers", "Range");
+  res.setHeader("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length");
+  if (req.method === "OPTIONS") {
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    return res.sendStatus(204);
+  }
+  next();
+});
+
 // Resilient Media Streamer for /uploads (Prevents HTTP 416 Range Not Satisfiable crashes during live playback & regeneration)
 router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, next) => {
   const rawParam = req.params[0] || "";
@@ -74,15 +101,14 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
     ? {
         "Content-Type": contentType,
         "Accept-Ranges": "bytes",
-        "Cache-Control": "no-store",
       }
     : {
         "Content-Type": contentType,
         "Accept-Ranges": "bytes",
         "ETag": etag,
         "Last-Modified": lastModified,
-        "Cache-Control": "public, max-age=3600",
       };
+  baseHeaders["Cache-Control"] = getMediaCacheControl(filePath, isStreamedMedia);
 
   res.setHeader("Accept-Ranges", "bytes");
 
@@ -95,6 +121,33 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
     return res.end();
   }
 
+  // Helper: always destroy file read streams immediately when client disconnects or response closes
+  const pipeFileStream = (fileStream) => {
+    const destroyStream = () => {
+      if (!fileStream.destroyed) {
+        fileStream.destroy();
+      }
+    };
+    req.on('aborted', destroyStream);
+    req.on('close', () => {
+      if (req.aborted || res.destroyed || !req.complete) {
+        destroyStream();
+      }
+    });
+    res.on('close', () => {
+      if (!fileStream.destroyed) fileStream.destroy();
+    });
+    fileStream.on('error', () => {
+      destroyStream();
+      if (!res.headersSent) {
+        res.status(500).end();
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+    return fileStream.pipe(res);
+  };
+
   const range = req.headers.range;
   if (!range) {
     res.writeHead(200, {
@@ -102,10 +155,8 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
       "Content-Length": fileSize,
     });
     if (req.method === "HEAD") return res.end();
-    const s = fs.createReadStream(filePath);
-    res.on('close', () => { if (!res.writableEnded) s.destroy(); });
-    s.on('error', () => { if (!res.headersSent) res.status(500).end(); else res.end(); });
-    return s.pipe(res);
+    const fileStream = fs.createReadStream(filePath);
+    return pipeFileStream(fileStream);
   }
 
   const parts = range.replace(/bytes=/, "").split("-");
@@ -118,10 +169,8 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
       "Content-Length": fileSize,
     });
     if (req.method === "HEAD") return res.end();
-    const s = fs.createReadStream(filePath);
-    res.on('close', () => { if (!res.writableEnded) s.destroy(); });
-    s.on('error', () => { if (!res.headersSent) res.status(500).end(); else res.end(); });
-    return s.pipe(res);
+    const fileStream = fs.createReadStream(filePath);
+    return pipeFileStream(fileStream);
   }
 
   // 🎥 Media Stream Optimization:
@@ -149,24 +198,17 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
   if (req.method === "HEAD") return res.end();
 
   const fileStream = fs.createReadStream(filePath, { start, end: clampedEnd });
-
-  res.on('close', () => {
-    if (!res.writableEnded) fileStream.destroy();
-  });
-
-  fileStream.on('error', () => {
-    if (!res.headersSent) {
-      res.status(500).end();
-    } else {
-      res.end();
-    }
-  });
-
-  fileStream.pipe(res);
+  pipeFileStream(fileStream);
 });
 
-// Standard static files middleware
-router.use(express.static(uploadsDir));
+// Standard static files middleware (cache immutable thumbnails/images so timeline filmstrips never flood revalidation requests)
+router.use(express.static(uploadsDir, {
+  setHeaders: (res, servedPath) => {
+    if (/\.(?:jpe?g|png|webp|gif|svg)$/i.test(servedPath)) {
+      res.setHeader("Cache-Control", "public, max-age=3600");
+    }
+  },
+}));
 
 // Fallback resolver: if direct path is not found by express.static, search with resolveMediaFile
 router.get("/*", async (req, res, next) => {
@@ -205,4 +247,5 @@ router.get("/*", async (req, res, next) => {
 });
 
 module.exports = router;
+module.exports.getMediaCacheControl = getMediaCacheControl;
 

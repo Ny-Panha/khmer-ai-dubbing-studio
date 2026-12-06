@@ -35,7 +35,6 @@ import { fetchVideoThumbnails, deleteSeriesApi, renameSeriesApi, applyScopedVide
 import { normalizeClips, sanitizeScriptData } from '../utils/timelineUtils';
 import { loadEpisodeTimelineViewState } from '../utils/timelineViewState';
 import { applySpeakerVoiceToSegments } from '../utils/speakerUtils';
-import { prefetchEpisodeWaveformPeaks } from '../utils/waveformCache';
 import { prefetchSourceProxyStatus } from './useSourceProxy';
 
 function prepareEpisode(ep, targetSeries) {
@@ -454,14 +453,9 @@ export function useSeriesManager({
           episodeVoiceSettings: ep.voiceSettings || null,
           resolvedVideoEditSettings: resolvedVe,
         });
-        const hasExplicitEpDemucs = typeof ep.voiceSettings?.enableDemucs === 'boolean';
-        const hasExplicitGlobalDemucs = typeof savedGlobal?.enableDemucs === 'boolean';
-        const resolvedEnableDemucs = hasExplicitEpDemucs
-          ? ep.voiceSettings.enableDemucs
-          : (hasExplicitGlobalDemucs ? savedGlobal.enableDemucs : Boolean(resolved.enableDemucs));
         return {
           ...resolved,
-          enableDemucs: Boolean(resolvedEnableDemucs),
+          enableDemucs: true,
         };
       });
     }
@@ -885,9 +879,6 @@ export function useSeriesManager({
         const vidUrl = targetEp.video?.videoUrl || targetEp.videoFile || (targetEp.video?.videoId ? (targetEp.video.videoId.startsWith('/') ? targetEp.video.videoId : `/uploads/${targetEp.video.videoId}`) : null);
         if (vidUrl) {
           void prefetchSourceProxyStatus(activeSeries.id, targetEp.id, vidUrl, controller.signal);
-        }
-        if (Array.isArray(targetEp.scriptData?.segments) && targetEp.scriptData.segments.length > 0) {
-          void prefetchEpisodeWaveformPeaks(activeSeries.id, targetEp.id, targetEp.scriptData.segments, controller.signal);
         }
       }
     }, 350);

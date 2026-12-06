@@ -104,8 +104,8 @@ export async function generateAudioApi(params) {
   const isObject = !Array.isArray(params) && typeof params === 'object';
   const segments = isObject ? params.segments : params;
   const voiceId = isObject ? (params.voiceId || 'km-KH-PisethNeural') : 'km-KH-PisethNeural';
-  const hasParamSpeed = isObject && params.speed !== undefined && params.speed !== null && params.speed !== '';
-  const speed = hasParamSpeed ? params.speed : 'normal';
+  // Always generate & cache batch TTS at 1.0x base speed; speed changes preview instantly via playbackRate & export via FFmpeg atempo
+  const speed = 'normal';
   const speakerMap = isObject ? (params.speakerMap || {}) : {};
   const projectName = isObject ? params.projectName : undefined;
   const videoId = isObject ? params.videoId : undefined;
@@ -122,7 +122,6 @@ export async function generateAudioApi(params) {
     body: JSON.stringify({
       segments,
       voiceId,
-      speed,
       speakerMap,
       projectName,
       videoId,
@@ -288,11 +287,11 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
   return data.segment;
 }
 
-export async function updateSegmentSpeedApi({ seriesId, episodeId, segmentId, segmentUid, speed }) {
+export async function updateSegmentSpeedApi({ seriesId, episodeId, segmentId, segmentUid, speed, metadataOnly = true }) {
   const res = await fetch('/api/audio/segment-speed', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ seriesId, episodeId, segmentId, segmentUid, speed }),
+    body: JSON.stringify({ seriesId, episodeId, segmentId, segmentUid, speed, metadataOnly }),
   });
   return await parseResponseJson(res, 'Failed to update clip speed');
 }

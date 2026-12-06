@@ -27,6 +27,13 @@ import {
   isVerifiedVoiceVariantHit,
   isVerifiedSegmentAudioForVoice,
 } from '../utils/voiceCacheUtils';
+import {
+  createVoiceSwitchQueue,
+  VOICE_SWITCH_MAX_CONCURRENCY,
+  VOICE_SWITCH_ATTEMPT_TIMEOUT_MS,
+  VOICE_SWITCH_MAX_ATTEMPTS,
+  VOICE_SWITCH_RETRY_DELAYS_MS,
+} from '../utils/voiceSwitchQueue';
 
 // Retry confirmed upstream 429 or transient 1006 empty-stream drops once, never an ambiguous network timeout.
 // The pending request belongs to one text revision and one episode.
@@ -110,6 +117,19 @@ export function useAudioDubbing({
   const [audioProgress, setAudioProgress] = useState(0);
   const [audioStage, setAudioStage] = useState('');
   const [voiceSwitchError, setVoiceSwitchError] = useState(null);
+  const [pendingVoiceSwitches, setPendingVoiceSwitches] = useState(() => new Map());
+  const voiceSwitchQueueRef = useRef(null);
+  if (!voiceSwitchQueueRef.current) {
+    voiceSwitchQueueRef.current = createVoiceSwitchQueue({
+      maxConcurrency: VOICE_SWITCH_MAX_CONCURRENCY,
+      attemptTimeoutMs: VOICE_SWITCH_ATTEMPT_TIMEOUT_MS,
+      maxAttempts: VOICE_SWITCH_MAX_ATTEMPTS,
+      retryDelaysMs: VOICE_SWITCH_RETRY_DELAYS_MS,
+      onStateChange: (snapshotMap) => {
+        setPendingVoiceSwitches(snapshotMap);
+      },
+    });
+  }
   const [isRescanningCharacters, setIsRescanningCharacters] = useState(false);
   const [rescanCharactersFeedback, setRescanCharactersFeedback] = useState(null);
   const voiceSwitchErrorTimerRef = useRef(null);
@@ -162,6 +182,7 @@ export function useAudioDubbing({
     activeRegenScopeRef.current = regenScope;
     return () => {
       activeRegenScopeRef.current = null;
+      voiceSwitchQueueRef.current?.cancelAll();
       Object.values(segmentVoiceAbortRef.current).forEach((controller) => controller.abort());
       segmentVoiceAbortRef.current = {};
     };
@@ -655,17 +676,19 @@ const FALLBACK_VOICE_CATALOG = {
 
       const latestSegments = scriptDataRef.current?.segments || [];
       const stillOutdated = latestSegments.some((s) => s.audioOutdated);
-      setAudioOutdated(stillOutdated);
+      setAudioOutdated(stillOutdated || Boolean(fullAudioUrl));
 
       // Re-stitch timeline audio master track
       if (latestSegments.some((s) => s.audioFile || s.audioPath || s.audioUrl)) {
         syncTimelineAudioApi(latestSegments, dramaName, videoId, episodeAtStart, seriesId)
           .then((syncRes) => {
+            if (speakerRegenSeqRef.current[spkToken] !== currentSeq || activeTtsEpisodeRef.current !== episodeAtStart) return;
             if (syncRes && syncRes.fullAudioUrl) {
               const cacheBusted = `${syncRes.fullAudioUrl.split('?')[0]}?t=${Date.now()}`;
               setFullAudioUrl(cacheBusted);
               setFullAudioPath(syncRes.fullAudioPath);
               setAudioGenerated(true);
+              setAudioOutdated(stillOutdated);
             }
           })
           .catch((syncErr) => console.warn('Auto re-sync timeline audio error:', syncErr?.message || syncErr));
@@ -1027,13 +1050,17 @@ const FALLBACK_VOICE_CATALOG = {
       : newSpeed;
 
     // Fast Return / No-op: Same-speed selection is a no-op, unless explicitly overriding Auto-Fit
-    const prevSpeedNum = typeof targetSeg.speed === 'number' ? targetSeg.speed : (parseFloat(targetSeg.speed) || 1.0);
-    const isSameSpeed = Math.abs(prevSpeedNum - normalizedSpeed) < 0.005;
+    const parsedSpeedField = typeof targetSeg.speed === 'number' ? targetSeg.speed : (parseFloat(targetSeg.speed) || 1.0);
     const hasExistingAudio = Boolean(targetSeg.audioUrl || targetSeg.audioPath || targetSeg.audioFile);
     const parsedAudioFileSpeed = Number(targetSeg.audioFileSpeed || targetSeg.appliedSpeed || 1.0);
     const currentAudioFileSpeed = Number.isFinite(parsedAudioFileSpeed) && parsedAudioFileSpeed > 0
       ? parsedAudioFileSpeed
       : 1.0;
+    // Before a manual speed override, TTS may have stretched the file (appliedSpeed > 1) while leaving speed = 1
+    const prevSpeedNum = (!targetSeg.userCustomSpeed && Number(targetSeg.appliedSpeed) > 0 && Math.abs(parsedSpeedField - 1.0) < 0.005)
+      ? Number(targetSeg.appliedSpeed)
+      : parsedSpeedField;
+    const isSameSpeed = Math.abs(prevSpeedNum - normalizedSpeed) < 0.005;
     if (
       isSameSpeed &&
       targetSeg.userCustomSpeed &&
@@ -1050,9 +1077,11 @@ const FALLBACK_VOICE_CATALOG = {
         ? Number(targetSeg.audioStartSec)
         : (Number.isFinite(Number(targetSeg.startSec)) ? Number(targetSeg.startSec) : parseTimeToSeconds(targetSeg.start, 0));
       const rawAudioDurationSec = Number(
+        targetSeg.baseAudioDurationSec ||
         targetSeg.rawAudioDurationSec ||
         targetSeg.naturalAudioDuration ||
-        (Number(targetSeg.finalAudioDuration || targetSeg.audioDurationSec || targetSeg.audioDuration || targetSeg.rawAudioDur || 0) * currentAudioFileSpeed)
+        (Number(targetSeg.audioFileDurationSec || 0) * currentAudioFileSpeed) ||
+        (Number(targetSeg.finalAudioDuration || targetSeg.audioDurationSec || targetSeg.audioDuration || targetSeg.rawAudioDur || 0) * prevSpeedNum)
       );
       let effectiveDuration = rawAudioDurationSec > 0
         ? Number((rawAudioDurationSec / normalizedSpeed).toFixed(4))
@@ -1062,8 +1091,11 @@ const FALLBACK_VOICE_CATALOG = {
         Number.isFinite(Number(targetSeg.audioEndSec)) &&
         Number(targetSeg.audioEndSec) > startSec
       ) {
-        const preservedTrimDuration = (Number(targetSeg.audioEndSec) - startSec) * currentAudioFileSpeed / normalizedSpeed;
+        const preservedTrimDuration = (Number(targetSeg.audioEndSec) - startSec) * prevSpeedNum / normalizedSpeed;
         effectiveDuration = Math.min(effectiveDuration, preservedTrimDuration);
+      }
+      if (!Number.isFinite(effectiveDuration) || effectiveDuration < 0.1) {
+        effectiveDuration = Math.max(0.1, Number(targetSeg.finalAudioDuration || targetSeg.audioDurationSec || targetSeg.audioDuration || 0.5));
       }
       const segKey = String(targetSeg._uid || targetSeg.id || segIdx);
       segmentRegenSeqRef.current[segKey] = (segmentRegenSeqRef.current[segKey] || 0) + 1;
@@ -1090,14 +1122,14 @@ const FALLBACK_VOICE_CATALOG = {
         speed: normalizedSpeed,
         appliedSpeed: normalizedSpeed,
         audioFileSpeed: Number.isFinite(currentAudioFileSpeed) && currentAudioFileSpeed > 0 ? currentAudioFileSpeed : 1.0,
-        audioFileDurationSec: Number(targetSeg.audioFileDurationSec || targetSeg.finalAudioDuration || targetSeg.audioDurationSec || targetSeg.audioDuration || 0),
+        baseAudioDurationSec: rawAudioDurationSec > 0 ? rawAudioDurationSec : undefined,
         rawAudioDurationSec: rawAudioDurationSec > 0 ? rawAudioDurationSec : undefined,
         audioDurationSec: effectiveDuration,
         audioDuration: effectiveDuration,
         finalAudioDuration: effectiveDuration,
         userCustomSpeed: true,
         audioOutdated: false,
-        speedPending: Math.abs(currentAudioFileSpeed - normalizedSpeed) >= 0.005,
+        speedPending: false,
         speedEditNeedsSave: options.persist === false,
         textStatus: 'ready',
       };
@@ -1116,10 +1148,6 @@ const FALLBACK_VOICE_CATALOG = {
         };
         updated.audioOverrun = recomputeAudioOverrun(updated, segments, index);
         if (!updated.audioOverrun) delete updated.overrunRatio;
-        delete updated.waveformDuration;
-        delete updated.peaksDuration;
-        delete updated.peaks;
-        delete updated.waveform;
         const result = [...segments];
         result[index] = updated;
         return result;
@@ -1158,6 +1186,7 @@ const FALLBACK_VOICE_CATALOG = {
               segmentId: targetSeg.id ?? targetSeg.segmentId ?? segIdx,
               segmentUid: targetSeg._uid,
               speed: normalizedSpeed,
+              metadataOnly: true,
             });
             if (!result?.success || result.stale || !result.segment) return;
             const latestSegments = scriptDataRef.current?.segments;
@@ -1248,7 +1277,7 @@ const FALLBACK_VOICE_CATALOG = {
       deliveryType: preservedDeliveryType,
       audioEffect: preservedEffect,
       textStatus: autoRegen ? 'generating' : targetSeg.textStatus,
-      audioOutdated: true,
+      audioOutdated: autoRegen ? true : Boolean(targetSeg.audioOutdated),
     };
 
     const newSegments = [...scriptData.segments];
@@ -1260,6 +1289,23 @@ const FALLBACK_VOICE_CATALOG = {
       updatedAt: Date.now(),
     } : prev));
     invalidateRendered();
+
+    if (!autoRegen && seriesId && episodeId) {
+      saveTimelineOperationToLocalStorage(seriesId, episodeId, {
+        segments: newSegments,
+        updatedAt: Date.now(),
+      });
+      updateSegmentSpeedApi({
+        seriesId,
+        episodeId,
+        segmentId: targetSeg.id ?? targetSeg.segmentId ?? segIdx,
+        segmentUid: targetSeg._uid,
+        speed: normalizedSpeed,
+        metadataOnly: true,
+      }).catch((persistErr) => {
+        console.warn('[useAudioDubbing] Failed to persist clip speed update:', persistErr?.message || persistErr);
+      });
+    }
 
     if (autoRegen && currentKhmerText) {
       try {
@@ -1418,22 +1464,28 @@ const FALLBACK_VOICE_CATALOG = {
     return updatedSeg;
   };
 
-  // Override an individual segment's voice (instant visual + persisted assignment; async TTS with clean rollback on failure)
+  // Override an individual segment's voice (non-blocking per-clip background queue + automatic retry; never reverts user's chosen voice)
   const handleUpdateSegmentVoice = async (segIdOrIndex, newVoiceId, autoRegen = true, targetIndex = null) => {
-    if (!scriptData?.segments) return;
-    const segIdx = typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < scriptData.segments.length
+    const liveSegments = scriptDataRef.current?.segments || scriptData?.segments;
+    if (!Array.isArray(liveSegments)) return null;
+    const segIdx = typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < liveSegments.length
       ? targetIndex
-      : scriptData.segments.findIndex((s, idx) => 
-          s.id === segIdOrIndex || idx === segIdOrIndex || 
+      : liveSegments.findIndex((s, idx) =>
+          s.id === segIdOrIndex || idx === segIdOrIndex ||
           String(s.id) === String(segIdOrIndex) || String(idx) === String(segIdOrIndex)
         );
-    if (segIdx === -1) return;
+    if (segIdx === -1) return null;
 
     clearVoiceSwitchError();
 
-    const targetSeg = scriptData.segments[segIdx];
+    const targetSeg = liveSegments[segIdx];
     const segDisplayNum = targetSeg.id ?? (segIdx + 1);
     const segKey = String(targetSeg?.id ?? segIdx);
+    const matchesTargetSeg = (item, idx) => (
+      targetSeg.id !== undefined && targetSeg.id !== null
+        ? String(item?.id) === String(targetSeg.id)
+        : idx === segIdx
+    );
 
     // Fast return: only short-circuit if active voice AND audio provenance match without mismatch/contamination
     const currentVoice = targetSeg.voiceOverride || targetSeg.khmerVoiceId || targetSeg.voiceId || targetSeg.voice;
@@ -1444,14 +1496,18 @@ const FALLBACK_VOICE_CATALOG = {
       return targetSeg;
     }
 
-    // Sequence token to prevent race conditions & stale responses
+    // Sequence token to prevent race conditions & stale responses (latest-wins per clip)
+    const scopeAtStart = regenScope;
+    const seriesIdAtStart = seriesId;
+    const episodeAtStart = episodeId;
     const currentSeq = (segmentRegenSeqRef.current[segKey] || 0) + 1;
     segmentRegenSeqRef.current[segKey] = currentSeq;
     const isCurrentVoiceRequest = () =>
       segmentRegenSeqRef.current[segKey] === currentSeq &&
-      activeRegenScopeRef.current === regenScope;
+      activeRegenScopeRef.current === scopeAtStart;
     segmentVoiceAbortRef.current[segKey]?.abort();
     delete segmentVoiceAbortRef.current[segKey];
+    voiceSwitchQueueRef.current?.cancel(segKey);
 
     const isFemale = (newVoiceId || '').includes('Sreymom');
     const activeSpeed = targetSeg.userCustomSpeed ? targetSeg.speed : (voiceSettings.speed || 'normal');
@@ -1473,7 +1529,7 @@ const FALLBACK_VOICE_CATALOG = {
     const previousAudioFile = targetSeg.audioFile || targetSeg.previousAudioFile || null;
     const previousAudioPath = targetSeg.audioPath || targetSeg.previousAudioPath || null;
 
-    // Full rollback snapshot so any TTS failure restores the exact previous voice, color/label, and audio
+    // Snapshot prior metadata for provenance/audio-path reference during retries
     const prevSegSnapshot = {
       voice: targetSeg.voice,
       voiceId: targetSeg.voiceId,
@@ -1524,6 +1580,49 @@ const FALLBACK_VOICE_CATALOG = {
       previousAudioUrl,
       previousAudioFile,
       previousAudioPath,
+    };
+
+    const patchTargetSegment = (patchOrUpdater) => {
+      let latestSegments = null;
+      const nowTs = Date.now();
+      const baseSegs = scriptDataRef.current?.segments || scriptData?.segments || [];
+      if (Array.isArray(baseSegs) && baseSegs.length > 0) {
+        const nextRefSegs = baseSegs.map((s, idx) => {
+          if (!matchesTargetSeg(s, idx)) return s;
+          const patch = typeof patchOrUpdater === 'function' ? patchOrUpdater(s) : patchOrUpdater;
+          return { ...s, ...patch };
+        });
+        latestSegments = nextRefSegs;
+        if (scriptDataRef.current) {
+          scriptDataRef.current = {
+            ...scriptDataRef.current,
+            segments: nextRefSegs,
+            updatedAt: nowTs,
+          };
+        }
+      }
+      setScriptData((prev) => {
+        if (!prev || !Array.isArray(prev.segments)) return prev;
+        const nextSegs = prev.segments.map((s, idx) => {
+          if (!matchesTargetSeg(s, idx)) return s;
+          const patch = typeof patchOrUpdater === 'function' ? patchOrUpdater(s) : patchOrUpdater;
+          return { ...s, ...patch };
+        });
+        latestSegments = nextSegs;
+        if (scriptDataRef.current) {
+          scriptDataRef.current = {
+            ...prev,
+            segments: nextSegs,
+            updatedAt: nowTs,
+          };
+        }
+        return {
+          ...prev,
+          segments: nextSegs,
+          updatedAt: nowTs,
+        };
+      });
+      return latestSegments;
     };
 
     // 0. Extract & normalize existing variants (only snapshot current audio if verified compatible with currentVoiceKey)
@@ -1603,11 +1702,11 @@ const FALLBACK_VOICE_CATALOG = {
         audioOutdated: false,
         textStatus: 'ready',
         isVoiceSwitching: false,
+        voiceSwitchRetryCount: 0,
+        voiceSwitchNextRetryAt: null,
+        regenError: null,
         voiceAudioVariants: existingVariants,
       };
-
-      const instantSegments = [...scriptData.segments];
-      instantSegments[segIdx] = instantSeg;
 
       if (spkKey && speakerEntryPatch) {
         setSpeakerRegistry((prev) => ({
@@ -1619,22 +1718,18 @@ const FALLBACK_VOICE_CATALOG = {
         }));
       }
 
-      setScriptData((prev) => (prev ? {
-        ...prev,
-        segments: instantSegments,
-        updatedAt: Date.now(),
-      } : prev));
+      const instantSegments = patchTargetSegment(instantSeg) || liveSegments;
       invalidateRendered();
 
-      if (seriesId && episodeId) {
+      if (seriesIdAtStart && episodeAtStart) {
         try {
-          saveTimelineOperationToLocalStorage(seriesId, episodeId, {
+          saveTimelineOperationToLocalStorage(seriesIdAtStart, episodeAtStart, {
             segments: instantSegments,
             updatedAt: Date.now(),
           });
           persistTimelineOperationApi({
-            seriesId,
-            episodeId,
+            seriesId: seriesIdAtStart,
+            episodeId: episodeAtStart,
             operation: 'update_segments',
             segments: instantSegments,
             updatedAt: Date.now(),
@@ -1649,16 +1744,6 @@ const FALLBACK_VOICE_CATALOG = {
       return instantSeg;
     }
 
-    const voiceSwitchController = willRegen ? new AbortController() : null;
-    if (voiceSwitchController) {
-      segmentVoiceAbortRef.current[segKey] = voiceSwitchController;
-    }
-    const clearVoiceSwitchController = () => {
-      if (voiceSwitchController && segmentVoiceAbortRef.current[segKey] === voiceSwitchController) {
-        delete segmentVoiceAbortRef.current[segKey];
-      }
-    };
-
     // Waveform preservation: keep targetSeg.audioUrl so waveform stays visible during synthesis
     const updatedSeg = {
       ...targetSeg,
@@ -1667,11 +1752,15 @@ const FALLBACK_VOICE_CATALOG = {
       ...(willRegen ? {
         textStatus: 'generating',
         isVoiceSwitching: true,
-      } : {}),
+        voiceSwitchRetryCount: 0,
+        voiceSwitchNextRetryAt: null,
+        regenError: null,
+      } : {
+        isVoiceSwitching: false,
+        voiceSwitchRetryCount: 0,
+        voiceSwitchNextRetryAt: null,
+      }),
     };
-
-    const newSegments = [...scriptData.segments];
-    newSegments[segIdx] = updatedSeg;
 
     // 1. Update UI IMMEDIATELY in the same frame (Inspector + timeline clip color & ប្រុស/ស្រី label)
     if (spkKey && speakerEntryPatch) {
@@ -1684,23 +1773,18 @@ const FALLBACK_VOICE_CATALOG = {
       }));
     }
 
-    setScriptData((prev) => (prev ? {
-      ...prev,
-      segments: newSegments,
-      updatedAt: Date.now(),
-    } : prev));
+    const newSegments = patchTargetSegment(updatedSeg) || liveSegments;
     invalidateRendered();
 
     // 2. Persist the manual voice assignment immediately to localStorage (survives mid-generation reload!)
-    const reloadSafeSeg = {
-      ...updatedSeg,
-      textStatus: prevSegSnapshot.audioUrl ? 'ready' : 'pending',
-    };
-    const reloadSafeSegments = [...newSegments];
-    reloadSafeSegments[segIdx] = reloadSafeSeg;
-    if (seriesId && episodeId) {
+    const reloadSafeSegments = newSegments.map((s, idx) => (
+      matchesTargetSeg(s, idx)
+        ? { ...updatedSeg, textStatus: prevSegSnapshot.audioUrl ? 'ready' : 'pending' }
+        : s
+    ));
+    if (seriesIdAtStart && episodeAtStart) {
       try {
-        saveTimelineOperationToLocalStorage(seriesId, episodeId, {
+        saveTimelineOperationToLocalStorage(seriesIdAtStart, episodeAtStart, {
           segments: reloadSafeSegments,
           updatedAt: Date.now(),
         });
@@ -1709,10 +1793,10 @@ const FALLBACK_VOICE_CATALOG = {
 
     if (!willRegen) {
       // No Khmer text yet (or autoRegen disabled): persist assignment directly to backend right away
-      if (seriesId && episodeId) {
+      if (seriesIdAtStart && episodeAtStart) {
         persistTimelineOperationApi({
-          seriesId,
-          episodeId,
+          seriesId: seriesIdAtStart,
+          episodeId: episodeAtStart,
           operation: 'update_segments',
           segments: reloadSafeSegments,
           updatedAt: Date.now(),
@@ -1721,14 +1805,14 @@ const FALLBACK_VOICE_CATALOG = {
       return updatedSeg;
     }
 
-    // 3. Async TTS generation (non-blocking UI; backend TTS cache reused only if provenance-verified)
+    // 3. Fire-and-Forget Background Queue (up to 4 parallel clips, 30s per-attempt timeout, auto-retry up to 10 attempts)
     const sharedAudioFiles = [];
     const targetRef = targetSeg.audioPath || targetSeg.audioFile || (targetSeg.audioUrl ? targetSeg.audioUrl.split('?')[0] : null);
     if (targetRef) {
       const targetBase = String(targetRef).split('/').pop().split('\\').pop();
-      for (let i = 0; i < scriptData.segments.length; i++) {
+      for (let i = 0; i < liveSegments.length; i++) {
         if (i === segIdx) continue;
-        const peer = scriptData.segments[i];
+        const peer = liveSegments[i];
         const peerRef = peer?.audioPath || peer?.audioFile || (peer?.audioUrl ? peer.audioUrl.split('?')[0] : null);
         if (peerRef && String(peerRef).split('/').pop().split('\\').pop() === targetBase) {
           sharedAudioFiles.push(peerRef);
@@ -1737,193 +1821,208 @@ const FALLBACK_VOICE_CATALOG = {
       }
     }
 
-    try {
-      const rawMatchesTarget = (targetSeg.rawVoiceId === newVoiceId) && isFilenameCompatibleWithVoice(targetSeg.rawAudioPath, newVoiceId);
-      const regenerated = await retryEditedClipTts(
-        () => generateSingleSegmentAudio(
-          {
-            ...updatedSeg,
-            textStatus: 'ready',
-            audioFile: prevSegSnapshot.audioFile,
-            audioPath: prevSegSnapshot.audioPath,
-            rawAudioPath: rawMatchesTarget ? targetSeg.rawAudioPath : null,
-            rawAudioFile: rawMatchesTarget ? targetSeg.rawAudioFile : null,
-            rawVoiceId: rawMatchesTarget ? targetSeg.rawVoiceId : null,
-          },
-          {
-            speed: activeSpeed,
-            userCustomSpeed: Boolean(targetSeg.userCustomSpeed),
-            voiceId: newVoiceId,
-            forceVoice: true,
-            forceRegen: false,
-            preserveTrim: true,
-            interactive: true,
-            projectName: getProjectName(),
-            videoId: getVideoId(),
-            episodeId,
-            seriesId,
-            skipPeerDiskScan: true,
-            sharedAudioFiles,
-            signal: voiceSwitchController?.signal,
-            voiceSwitch: true,
-            timeoutMs: 35000,
-            maxAttempts: 1,
-            ...(spkKey && speakerEntryPatch ? { speakerUpdate: { key: spkKey, entry: speakerEntryPatch } } : {}),
+    const rawMatchesTarget = (targetSeg.rawVoiceId === newVoiceId) && isFilenameCompatibleWithVoice(targetSeg.rawAudioPath, newVoiceId);
+    const projectNameAtStart = getProjectName();
+    const videoIdAtStart = getVideoId();
+
+    return voiceSwitchQueueRef.current.enqueue({
+      segmentId: segKey,
+      targetVoiceId: newVoiceId,
+      requestSeq: currentSeq,
+      runAttempt: async ({ signal }) => {
+        if (!isCurrentVoiceRequest()) {
+          return null;
+        }
+        const voiceSwitchController = new AbortController();
+        const forwardAbort = () => voiceSwitchController.abort();
+        signal.addEventListener('abort', forwardAbort, { once: true });
+        if (signal.aborted) voiceSwitchController.abort();
+        segmentVoiceAbortRef.current[segKey] = voiceSwitchController;
+
+        try {
+          const regenerated = await generateSingleSegmentAudio(
+            {
+              ...updatedSeg,
+              textStatus: 'ready',
+              audioFile: prevSegSnapshot.audioFile,
+              audioPath: prevSegSnapshot.audioPath,
+              rawAudioPath: rawMatchesTarget ? targetSeg.rawAudioPath : null,
+              rawAudioFile: rawMatchesTarget ? targetSeg.rawAudioFile : null,
+              rawVoiceId: rawMatchesTarget ? targetSeg.rawVoiceId : null,
+            },
+            {
+              speed: activeSpeed,
+              userCustomSpeed: Boolean(targetSeg.userCustomSpeed),
+              voiceId: newVoiceId,
+              forceVoice: true,
+              forceRegen: false,
+              preserveTrim: true,
+              interactive: true,
+              projectName: projectNameAtStart,
+              videoId: videoIdAtStart,
+              episodeId: episodeAtStart,
+              seriesId: seriesIdAtStart,
+              skipPeerDiskScan: true,
+              sharedAudioFiles,
+              signal: voiceSwitchController?.signal,
+              voiceSwitch: true,
+              timeoutMs: VOICE_SWITCH_ATTEMPT_TIMEOUT_MS,
+              maxAttempts: 1,
+              ...(spkKey && speakerEntryPatch ? { speakerUpdate: { key: spkKey, entry: speakerEntryPatch } } : {}),
+            }
+          );
+
+          if (!isCurrentVoiceRequest()) {
+            console.log(`[useAudioDubbing] Discarding stale voice response for segment #${segKey} (seq mismatch ${currentSeq} vs ${segmentRegenSeqRef.current[segKey]})`);
+            return null;
           }
-        ),
-        { isCurrent: isCurrentVoiceRequest }
-      );
 
-      // Discard stale in-flight response if a newer voice switch already occurred
-      if (!isCurrentVoiceRequest()) {
-        clearVoiceSwitchController();
-        console.log(`[useAudioDubbing] Discarding stale voice response for segment #${segKey} (seq mismatch ${currentSeq} vs ${segmentRegenSeqRef.current[segKey]})`);
-        return null;
-      }
+          const returnedActualVoice = regenerated?.actualVoiceId || regenerated?.voiceId || regenerated?.khmerVoiceId;
+          if (
+            !regenerated ||
+            regenerated.voiceMismatch ||
+            regenerated.ttsStatus !== 'ready' ||
+            returnedActualVoice !== newVoiceId ||
+            !isFilenameCompatibleWithVoice(regenerated.audioFile || regenerated.audioPath || regenerated.audioUrl, newVoiceId)
+          ) {
+            throw new Error(regenerated?.error || `Generated voice (${returnedActualVoice || 'unknown'}) did not match requested voice (${newVoiceId})`);
+          }
 
-      const returnedActualVoice = regenerated?.actualVoiceId || regenerated?.voiceId || regenerated?.khmerVoiceId;
-      if (
-        !regenerated ||
-        regenerated.voiceMismatch ||
-        regenerated.ttsStatus !== 'ready' ||
-        returnedActualVoice !== newVoiceId ||
-        !isFilenameCompatibleWithVoice(regenerated.audioFile || regenerated.audioPath || regenerated.audioUrl, newVoiceId)
-      ) {
-        throw new Error(regenerated?.error || `Generated voice (${returnedActualVoice || 'unknown'}) did not match requested voice (${newVoiceId})`);
-      }
+          return regenerated;
+        } finally {
+          signal.removeEventListener('abort', forwardAbort);
+          if (segmentVoiceAbortRef.current[segKey] === voiceSwitchController) {
+            delete segmentVoiceAbortRef.current[segKey];
+          }
+        }
+      },
+      onAttemptUpdate: (statusSnapshot) => {
+        if (!isCurrentVoiceRequest()) return;
+        patchTargetSegment({
+          textStatus: 'generating',
+          isVoiceSwitching: true,
+          voiceSwitchRetryCount: statusSnapshot.retryCount || 0,
+          voiceSwitchNextRetryAt: statusSnapshot.nextRetryAt || null,
+        });
+      },
+      onSuccess: (regenerated) => {
+        if (!regenerated || !isCurrentVoiceRequest()) return;
 
-      suppressNextBackendSync(2500);
-      const committedVariants = {
-        ...existingVariants,
-        ...(regenerated.voiceAudioVariants || {}),
-        [newVoiceId]: {
-          voiceId: newVoiceId,
-          actualVoiceId: returnedActualVoice,
-          audioUrl: regenerated.audioUrl,
+        const returnedActualVoice = regenerated.actualVoiceId || regenerated.voiceId || regenerated.khmerVoiceId || newVoiceId;
+        const freshAudioUrl = regenerated.audioUrl
+          ? (regenerated.audioUrl.includes('?t=') ? regenerated.audioUrl : `${regenerated.audioUrl}?t=${Date.now()}`)
+          : regenerated.audioUrl;
+
+        suppressNextBackendSync(2500);
+        const committedVariants = {
+          ...existingVariants,
+          ...(regenerated.voiceAudioVariants || {}),
+          [newVoiceId]: {
+            voiceId: newVoiceId,
+            actualVoiceId: returnedActualVoice,
+            audioUrl: freshAudioUrl,
+            audioFile: regenerated.audioFile,
+            audioPath: regenerated.audioPath,
+            audioDurationSec: regenerated.audioDurationSec || regenerated.audioDuration,
+            speed: activeSpeed,
+            pitch: regenerated.pitch || targetSeg.pitch || '+0Hz',
+            deliveryType: currentDelivery,
+            audioEffect: currentEffect,
+            effectConfig: targetSeg.effectConfig || null,
+            effectConfigKey: normalizeEffectConfigKey(currentDelivery, currentEffect, targetSeg.effectConfig || null),
+            text: currentKhmerText,
+            textHash: regenerated.textHash || null,
+            provenanceVerified: true,
+            timestamp: Date.now(),
+          },
+        };
+
+        const committedDur = regenerated.audioDurationSec || regenerated.audioDuration || targetSeg.audioDurationSec || 2.5;
+        const committedSeg = {
+          ...regenerated,
+          ...assignedFields,
+          audioUrl: freshAudioUrl,
           audioFile: regenerated.audioFile,
           audioPath: regenerated.audioPath,
-          audioDurationSec: regenerated.audioDurationSec || regenerated.audioDuration,
-          speed: activeSpeed,
-          pitch: regenerated.pitch || targetSeg.pitch || '+0Hz',
-          deliveryType: currentDelivery,
-          audioEffect: currentEffect,
-          effectConfig: targetSeg.effectConfig || null,
-          effectConfigKey: normalizeEffectConfigKey(currentDelivery, currentEffect, targetSeg.effectConfig || null),
-          text: currentKhmerText,
-          textHash: regenerated.textHash || null,
-          provenanceVerified: true,
-          timestamp: Date.now(),
-        },
-      };
-
-      const committedDur = regenerated.audioDurationSec || regenerated.audioDuration || targetSeg.audioDurationSec || 2.5;
-      const committedSeg = {
-        ...regenerated,
-        ...assignedFields,
-        audioUrl: regenerated.audioUrl,
-        audioFile: regenerated.audioFile,
-        audioPath: regenerated.audioPath,
-        rawAudioPath: regenerated.rawAudioPath,
-        rawAudioFile: regenerated.rawAudioFile,
-        rawVoiceId: regenerated.rawVoiceId || returnedActualVoice,
-        actualVoiceId: returnedActualVoice,
-        audioDurationSec: committedDur,
-        audioDuration: committedDur,
-        finalAudioDuration: regenerated.finalAudioDuration || committedDur,
-        audioStartSec: preservedAudioStartSec,
-        audioEndSec: preservedTrimmed && typeof targetSeg.audioEndSec === 'number'
-          ? targetSeg.audioEndSec
-          : parseFloat((preservedAudioStartSec + committedDur).toFixed(2)),
-        audioOffset: preservedOffset,
-        audioTrimmed: preservedTrimmed,
-        userTrimmed: preservedTrimmed,
-        audioTrimStartSec: targetSeg.audioTrimStartSec,
-        audioTrimEndSec: targetSeg.audioTrimEndSec,
-        userShifted: Boolean(targetSeg.userShifted),
-        trackRow: targetSeg.trackRow,
-        trackId: targetSeg.trackId,
-        audioOutdated: false,
-        textStatus: 'ready',
-        isVoiceSwitching: false,
-        voiceAudioVariants: committedVariants,
-      };
-
-      let stillOutdated = false;
-      setScriptData((prev) => {
-        if (!prev || !Array.isArray(prev.segments)) return prev;
-        const nextSegs = [...prev.segments];
-        const matchIdx = nextSegs.findIndex((s, i) => i === segIdx || String(s.id) === String(targetSeg.id));
-        if (matchIdx !== -1) {
-          nextSegs[matchIdx] = { ...nextSegs[matchIdx], ...committedSeg };
-        }
-        stillOutdated = nextSegs.some((s) => s.audioOutdated);
-        return {
-          ...prev,
-          segments: nextSegs,
-          updatedAt: Date.now(),
+          rawAudioPath: regenerated.rawAudioPath,
+          rawAudioFile: regenerated.rawAudioFile,
+          rawVoiceId: regenerated.rawVoiceId || returnedActualVoice,
+          actualVoiceId: returnedActualVoice,
+          audioDurationSec: committedDur,
+          audioDuration: committedDur,
+          finalAudioDuration: regenerated.finalAudioDuration || committedDur,
+          audioStartSec: preservedAudioStartSec,
+          audioEndSec: preservedTrimmed && typeof targetSeg.audioEndSec === 'number'
+            ? targetSeg.audioEndSec
+            : parseFloat((preservedAudioStartSec + committedDur).toFixed(2)),
+          audioOffset: preservedOffset,
+          audioTrimmed: preservedTrimmed,
+          userTrimmed: preservedTrimmed,
+          audioTrimStartSec: targetSeg.audioTrimStartSec,
+          audioTrimEndSec: targetSeg.audioTrimEndSec,
+          userShifted: Boolean(targetSeg.userShifted),
+          trackRow: targetSeg.trackRow,
+          trackId: targetSeg.trackId,
+          audioOutdated: false,
+          textStatus: 'ready',
+          isVoiceSwitching: false,
+          voiceSwitchRetryCount: 0,
+          voiceSwitchNextRetryAt: null,
+          regenError: null,
+          voiceAudioVariants: committedVariants,
         };
-      });
-      setFullAudioUrl(null);
-      setFullAudioPath(null);
-      setAudioGenerated(true);
-      setAudioOutdated(stillOutdated);
-      clearVoiceSwitchController();
-      return committedSeg;
-    } catch (err) {
-      if (!isCurrentVoiceRequest()) {
-        clearVoiceSwitchController();
-        return null;
-      }
-      clearVoiceSwitchController();
-      console.warn('Auto-regen segment audio failed — reverting voice assignment:', err);
-      // Full rollback: restore previous voice, color/label, speakerRegistry, and prior audio
-      let revertedSegments = null;
-      setScriptData((prev) => {
-        if (!prev || !Array.isArray(prev.segments)) return prev;
-        const rolledBack = [...prev.segments];
-        const matchIdx = rolledBack.findIndex((s, i) => i === segIdx || String(s.id) === String(targetSeg.id));
-        if (matchIdx !== -1) {
-          rolledBack[matchIdx] = {
-            ...rolledBack[matchIdx],
-            ...prevSegSnapshot,
-            isVoiceSwitching: false,
-          };
+
+        const updatedSegments = patchTargetSegment(committedSeg);
+        const stillOutdated = Array.isArray(updatedSegments)
+          ? updatedSegments.some((s) => s.audioOutdated)
+          : false;
+
+        if (seriesIdAtStart && episodeAtStart && Array.isArray(updatedSegments)) {
+          try {
+            saveTimelineOperationToLocalStorage(seriesIdAtStart, episodeAtStart, {
+              segments: updatedSegments,
+              updatedAt: Date.now(),
+            });
+          } catch (_) {}
         }
-        revertedSegments = rolledBack;
-        return { ...prev, segments: rolledBack, updatedAt: Date.now() };
-      });
-      if (spkKey) {
-        setSpeakerRegistry((prev) => {
-          const next = { ...(prev || {}) };
-          if (prevSpeakerEntry) {
-            next[spkKey] = prevSpeakerEntry;
-          } else {
-            delete next[spkKey];
-          }
-          return next;
+
+        setFullAudioUrl(null);
+        setFullAudioPath(null);
+        setAudioGenerated(true);
+        setAudioOutdated(stillOutdated);
+      },
+      onExhausted: (err, statusSnapshot) => {
+        if (!isCurrentVoiceRequest()) return;
+        console.warn(`[useAudioDubbing] Voice switch for #${segDisplayNum} exhausted ${statusSnapshot.maxAttempts} attempts (keeping chosen voice):`, err);
+        const errDetail = err?.message || 'មិនអាចភ្ជាប់ទៅ Backend បានទេ';
+        // Never revert user's chosen voice — keep assigned voice/color/label & prior waveform ready for retry
+        const keptSegments = patchTargetSegment({
+          ...assignedFields,
+          audioUrl: previousAudioUrl || targetSeg.audioUrl,
+          audioFile: previousAudioFile || targetSeg.audioFile,
+          audioPath: previousAudioPath || targetSeg.audioPath,
+          isVoiceSwitching: false,
+          audioOutdated: true,
+          textStatus: 'error',
+          voiceSwitchRetryCount: statusSnapshot.retryCount || 0,
+          voiceSwitchNextRetryAt: null,
+          regenError: `សាកល្បង ${statusSnapshot.maxAttempts} ដងមិនជោគជ័យ (${errDetail})`,
         });
-      }
-      if (seriesId && episodeId && revertedSegments) {
-        try {
-          saveTimelineOperationToLocalStorage(seriesId, episodeId, {
-            segments: revertedSegments,
-            updatedAt: Date.now(),
-          });
-        } catch (_) {}
-        persistTimelineOperationApi({
-          seriesId,
-          episodeId,
-          operation: 'update_segments',
-          segments: revertedSegments,
-          updatedAt: Date.now(),
-        }).catch(() => {});
-      }
-      const errDetail = err?.message || 'មិនអាចភ្ជាប់ទៅ Backend បានទេ';
-      showVoiceSwitchError(
-        `❌ បរាជ័យក្នុងការបង្កើតសំឡេង #${segDisplayNum} (${updatedVoiceLabel}) — បានត្រឡប់ទៅសំឡេងដើមវិញ (${errDetail})`
-      );
-      return null;
-    }
+
+        if (seriesIdAtStart && episodeAtStart && Array.isArray(keptSegments)) {
+          try {
+            saveTimelineOperationToLocalStorage(seriesIdAtStart, episodeAtStart, {
+              segments: keptSegments,
+              updatedAt: Date.now(),
+            });
+          } catch (_) {}
+        }
+
+        showVoiceSwitchError(
+          `⚠️ #${segDisplayNum} (${updatedVoiceLabel}) បង្កើតសំឡេងមិនបានក្រោយសាក ${statusSnapshot.maxAttempts} ដង — រក្សាសំឡេងដែលអ្នកជ្រើសទុកដដែល (${errDetail})`
+        );
+      },
+    });
   };
 
   // 1-Click Fast Toggle Delivery Style (ធម្មតា ↔ ក្នុងចិត្ត) with Cache-First Instant Switching
@@ -2372,11 +2471,13 @@ const FALLBACK_VOICE_CATALOG = {
           // Trigger non-blocking background timeline audio sync to keep UI lightning fast (<1.5s)
           syncTimelineAudioApi(allUpdatedSegments, dramaName, videoId, episodeId, seriesId)
             .then((syncRes) => {
+              if (episodeId && activeTtsEpisodeRef.current !== episodeId) return;
               if (syncRes?.fullAudioUrl) {
                 const cacheBusted = `${syncRes.fullAudioUrl.split('?')[0]}?t=${Date.now()}`;
                 setFullAudioUrl(cacheBusted);
                 setFullAudioPath(syncRes.fullAudioPath);
                 setAudioGenerated(true);
+                setAudioOutdated(stillOutdated);
               }
             })
             .catch((syncErr) => {
@@ -2385,7 +2486,7 @@ const FALLBACK_VOICE_CATALOG = {
         }
 
         const stillOutdated = allUpdatedSegments ? allUpdatedSegments.some((s) => s.audioOutdated) : false;
-        setAudioOutdated(stillOutdated);
+        setAudioOutdated(stillOutdated || Boolean(fullAudioUrl));
 
         return merged;
       } catch (err) {
@@ -2527,12 +2628,16 @@ const FALLBACK_VOICE_CATALOG = {
       } : prev));
       setAudioGenerated(true);
 
+      const stillOutdated = finalSegments.some((segment) => segment.audioOutdated);
+      setAudioOutdated(true);
       syncTimelineAudioApi(finalSegments, getProjectName(), getVideoId(), episodeId, seriesId)
         .then((syncRes) => {
+          if (episodeId && activeTtsEpisodeRef.current !== episodeId) return;
           if (syncRes.fullAudioUrl) {
             const cacheBusted = `${syncRes.fullAudioUrl.split('?')[0]}?t=${Date.now()}`;
             setFullAudioUrl(cacheBusted);
             setFullAudioPath(syncRes.fullAudioPath);
+            setAudioOutdated(stillOutdated);
           }
         })
         .catch(() => {});
@@ -2905,6 +3010,7 @@ const FALLBACK_VOICE_CATALOG = {
 
     const currentSeq = (segmentRegenSeqRef.current[segKey] || 0) + 1;
     segmentRegenSeqRef.current[segKey] = currentSeq;
+    voiceSwitchQueueRef.current?.cancel(segKey);
 
     const targetSeg = {
       ...baseSeg,
@@ -3088,21 +3194,46 @@ const FALLBACK_VOICE_CATALOG = {
     }
   };
 
-  // Update Voice Settings & synchronize segment speed
+  // Update Voice Settings & synchronize segment speed instantly (CapCut-style: no TTS re-gen on speed change)
   const handleUpdateVoiceSettings = (newSettings) => {
     const speedChanged = newSettings.speed !== voiceSettings.speed;
     const voiceChanged = newSettings.voiceId !== voiceSettings.voiceId;
 
-    if (audioGenerated && (speedChanged || voiceChanged)) {
+    if (audioGenerated && voiceChanged) {
       setAudioOutdated(true);
     }
 
     if (speedChanged && scriptData?.segments) {
-      const updatedSegments = scriptData.segments.map((seg) => ({
-        ...seg,
-        speed: seg.userCustomSpeed ? seg.speed : newSettings.speed,
-        audioOutdated: true,
-      }));
+      const resolveNumericSpeed = (val) => {
+        if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val;
+        const s = String(val ?? 'normal').trim().toLowerCase();
+        if (s === 'normal') return 1.0;
+        if (s === 'fast') return 1.25;
+        if (s === 'slow') return 0.75;
+        const num = Number(s.replace(/x$/i, ''));
+        return Number.isFinite(num) && num > 0 ? num : 1.0;
+      };
+      const nextNumericSpeed = resolveNumericSpeed(newSettings.speed);
+      const updatedSegments = scriptData.segments.map((seg) => {
+        if (seg.userCustomSpeed) return seg;
+        const fileSpeed = Number(seg.audioFileSpeed) > 0 ? Number(seg.audioFileSpeed) : 1.0;
+        const baseDur =
+          (typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0 ? seg.rawAudioDur * fileSpeed : null) ??
+          (typeof seg.audioFileDurationSec === 'number' && seg.audioFileDurationSec > 0 ? seg.audioFileDurationSec * fileSpeed : null) ??
+          (typeof seg.originalAudioDuration === 'number' && seg.originalAudioDuration > 0 ? seg.originalAudioDuration : null);
+        const nextDur = baseDur ? parseFloat((baseDur / nextNumericSpeed).toFixed(3)) : null;
+        const segStart = typeof seg.audioStartSec === 'number' ? seg.audioStartSec : (typeof seg.startSec === 'number' ? seg.startSec : null);
+        return {
+          ...seg,
+          speed: newSettings.speed,
+          ...(nextDur !== null ? {
+            finalAudioDuration: nextDur,
+            audioDurationSec: nextDur,
+            audioDuration: nextDur,
+            ...(segStart !== null ? { audioEndSec: parseFloat((segStart + nextDur).toFixed(3)) } : {}),
+          } : {}),
+        };
+      });
       setScriptData((prev) => (prev ? {
         ...prev,
         segments: updatedSegments,
@@ -3229,6 +3360,7 @@ const FALLBACK_VOICE_CATALOG = {
     ttsVoiceCatalog,
     voiceSwitchError,
     clearVoiceSwitchError,
+    pendingVoiceSwitches,
     syncAudioTimeoutRef,
     handleGenerateAudio,
     handleUpdateVoiceSettings,

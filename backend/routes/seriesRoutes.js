@@ -4,7 +4,7 @@ const path = require("path");
 const zlib = require("zlib");
 const { promisify } = require("util");
 const gzipAsync = promisify(zlib.gzip);
-const { uploadsDir, sanitizeProjectName, sanitizeEpisodeId, isSafeUploadPath } = require("../utils/pathUtils");
+const { uploadsDir, sanitizeProjectName, sanitizeEpisodeId, isSafeUploadPathAsync } = require("../utils/pathUtils");
 const {
   getSeriesCacheStampAsync,
   readSeriesMetadataAsync,
@@ -516,7 +516,7 @@ router.route("/:seriesId/episodes/:episodeId/waveform-peaks")
       const cleanSeries = sanitizeProjectName(req.params.seriesId);
       const cleanEp = sanitizeEpisodeId(req.params.episodeId);
       const epDir = path.join(uploadsDir, "projects", cleanSeries, "episodes", cleanEp);
-      if (!isSafeUploadPath(epDir, uploadsDir)) {
+      if (!await isSafeUploadPathAsync(epDir, uploadsDir)) {
         return res.json({ success: true, peaks: {} });
       }
       const peaksPath = path.join(epDir, "waveform-peaks.json");
@@ -535,7 +535,7 @@ router.route("/:seriesId/episodes/:episodeId/waveform-peaks")
       const cleanSeries = sanitizeProjectName(req.params.seriesId);
       const cleanEp = sanitizeEpisodeId(req.params.episodeId);
       const epDir = path.join(uploadsDir, "projects", cleanSeries, "episodes", cleanEp);
-      if (!isSafeUploadPath(epDir, uploadsDir)) {
+      if (!await isSafeUploadPathAsync(epDir, uploadsDir)) {
         return res.status(404).json({ success: false, error: "Episode directory missing" });
       }
       try { await fs.promises.access(epDir); } catch (err) {

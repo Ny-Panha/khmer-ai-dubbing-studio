@@ -56,6 +56,9 @@ const standardJsonParser = express.json({ limit: "5mb" });
 const highPayloadJsonParser = express.json({ limit: "50mb" });
 const highPayloadUrlEncodedParser = express.urlencoded({ extended: true, limit: "50mb" });
 
+// Handle upload CORS and preflights before the global CORS middleware.
+app.use("/uploads", mediaStreamMiddleware);
+
 // Enable CORS & scoped JSON parsing
 app.use(cors());
 app.use("/api/series", highPayloadJsonParser, highPayloadUrlEncodedParser);
@@ -64,10 +67,7 @@ app.use(standardJsonParser);
 app.use(express.urlencoded({ extended: true, limit: "5mb" }));
 app.use(validateJsonBodyEnvelope);
 
-// 1. Resilient Media Streaming & Static Uploads
-app.use("/uploads", mediaStreamMiddleware);
-
-// 2. Modular API Routes
+// Modular API Routes
 app.use("/api", systemRoutes);
 app.use("/api", scriptRoutes);
 app.use("/api", audioRoutes);

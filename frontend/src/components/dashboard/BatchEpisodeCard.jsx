@@ -252,13 +252,13 @@ function BatchEpisodeCard({
     const segs = ep?.scriptData?.segments || [];
     if (!segs.length) return;
     const cues = segmentsToBridgeCues(segs);
-    const hasKhmer = segs.some((s) => /[\u1780-\u17FF]/.test(String(s.khmerTranslatedText || s.khmerText || s.khmer || '')));
-    const srtText = cuesToSrtString(cues, (c) => (hasKhmer && c.existingKhmer ? c.existingKhmer : (c.sourceText || c.text || '')));
+    const hasChinese = cues.some((c) => /[\u4e00-\u9fff]/.test(String(c.sourceText || c.text || '')));
+    const srtText = cuesToSrtString(cues, (c) => (c.sourceText || c.text || c.existingKhmer || ''));
     const blob = new Blob(['\uFEFF' + srtText], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `EP${epNum}_${hasKhmer ? 'khmer' : 'chinese'}.srt`;
+    a.download = `EP${epNum}_${hasChinese ? 'chinese' : 'khmer'}.srt`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -1389,7 +1389,7 @@ function BatchEpisodeCard({
                   type="button"
                   data-testid={`btn-ep-download-srt-${ep.id}`}
                   onClick={handleDownloadEpisodeSrt}
-                  title="ទាញយក File .SRT របស់ភាគនេះ"
+                  title="ទាញយក File .SRT ចិន របស់ភាគនេះ"
                   style={{
                     height: isCompactStageMode ? 24 : 28,
                     padding: '0 6px',
