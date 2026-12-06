@@ -983,7 +983,6 @@ function normalizeScriptData(rawData = {}, requestedMode = "dialogue", seriesSpe
       ttsStatus: seg.ttsStatus || (seg.audioFile ? "ready" : "pending"),
       sourceStartSec: typeof seg.sourceStartSec === "number" ? seg.sourceStartSec : startSec,
       sourceEndSec: typeof seg.sourceEndSec === "number" ? seg.sourceEndSec : endSec,
-      duration: parseFloat((endSec - startSec).toFixed(2)),
       reviewNeeded: Boolean(isMicroDuration || seg.reviewNeeded || seg.uncertainOcr || (seg.translationStatus === "review_needed")),
       uncertainOcr: Boolean(seg.uncertainOcr || seg.isUncertain),
       uncertainTiming: Boolean(isMicroDuration || seg.uncertainTiming),
@@ -1192,7 +1191,7 @@ async function retranslateSingleDialogue(chineseText, customApiKey = null, conte
       chinese: cleanChinese,
       options: ['classical', 'compact', 'dramatic'].map(style => ({ style, label: 'រំលង TTS', text: soundLabel })),
       note: 'សំឡេងមិនមែនពាក្យនិយាយ — មិនបង្កើតសំឡេង AI',
-      skipTTS: true, modelUsed: 'local_non_speech',
+      skipTts: true, skipTTS: true, modelUsed: 'local_non_speech',
     };
   }
   const { ai, modelToUse, fallbackModels } = resolveTextAiClientAndModels(customApiKey, context);
@@ -1630,8 +1629,8 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
     if (shouldSkipNonSpeechTts(s)) {
       const text = getNonSpeechLabel(smartSource(s));
       const changed = smartText(s) !== text;
-      result[i] = { ...s, khmerTranslatedText: text, khmerText: text, khmer: text,
-        skipTTS: true, translationStyle: 'compact',
+      result[i] = { ...s, textKh: text, khmerTranslatedText: text, khmerText: text, khmer: text,
+        skipTts: true, skipTTS: true, translationStyle: 'compact',
         compactReviewVersion: SMART_COMPACT_VERSION, compactReviewedSource: smartSource(s),
         compactReviewedText: text, compactReviewDecision: changed ? 'fixed' : 'kept',
         ...(changed || s.audioPath || s.audioUrl || s.audioFile ? { audioOutdated: true } : {}) };
@@ -1721,8 +1720,8 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
     batch.forEach((s, idx) => {
       if (!shouldSkipNonSpeechTts(s)) return;
       const text = getNonSpeechLabel(smartSource(s));
-      updatedSegments[i + idx] = { ...s, khmerTranslatedText: text, khmerText: text, khmer: text,
-        skipTTS: true, translationStyle, audioOutdated: Boolean(s.audioPath || s.audioUrl || s.audioFile || s.audioOutdated) };
+      updatedSegments[i + idx] = { ...s, textKh: text, khmerTranslatedText: text, khmerText: text, khmer: text,
+        skipTts: true, skipTTS: true, translationStyle, audioOutdated: Boolean(s.audioPath || s.audioUrl || s.audioFile || s.audioOutdated) };
       completedIds.add(String(s.id));
     });
     const inputLines = batch.map((s, idx) => {

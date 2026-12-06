@@ -1,6 +1,7 @@
 import { parseTimeToSeconds } from './timestampUtils.js';
 import { getSegmentSpeedDraftPreviewKey } from './sliderDraftPreview.js';
 import { resolveMediaUrl } from './mediaUrls.js';
+import { isSegmentMuted, isSegmentSkipTts, getSegmentKhmerText } from './canonicalSchemas.js';
 
 export const ACOUSTIC_SAFETY_CUSHION_SEC = 0.045; // 45ms acoustic safety cushion (within 35ms–50ms)
 export const MIN_ACOUSTIC_SAFETY_CUSHION_SEC = 0.035; // 35ms hard floor protecting Khmer aspirated consonants (ក ខ ច ឆ ត ថ ប ផ ស)
@@ -46,16 +47,14 @@ export function getEpisodeAudioPlaybackPlan({
 } = {}) {
   if (audioBaked) return { mode: 'baked', segmentAudioUrls: [] };
   const activeSegments = (Array.isArray(segments) ? segments : [])
-    .filter((segment) => !segment?.muted && !segment?.isMuted);
+    .filter((segment) => !isSegmentMuted(segment));
   const isNonSpeechSegment = (segment) => Boolean(
-    segment?.skipTTS ||
-    segment?.ttsStatus === 'skipped_non_speech' ||
-    segment?.status === 'skipped_non_speech' ||
+    isSegmentSkipTts(segment) ||
     segment?.ttsStatus === 'empty_text'
   );
   const spokenSegments = activeSegments.filter((segment) => {
     if (isNonSpeechSegment(segment)) return false;
-    const text = String(segment?.khmer || segment?.khmerText || segment?.khmerTranslatedText || segment?.text || '').trim();
+    const text = getSegmentKhmerText(segment) || String(segment?.text || '').trim();
     const hasAudioRef = Boolean(
       segment?.audioUrl || segment?.audioPath || segment?.audioFile || segment?.rawAudioPath || segment?.rawAudioFile
     );

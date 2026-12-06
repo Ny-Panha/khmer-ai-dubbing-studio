@@ -56,7 +56,7 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
     let khmerText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
     if (shouldSkipNonSpeechTts(seg)) {
       khmerText = getNonSpeechLabel(origChinese || seg.spokenAudioText);
-      seg.skipTTS = true;
+      seg.skipTts = true;
       // Do not mark legacy synthesized sound effects as already cleaned.
       if (!(seg.audioPath || seg.audioUrl || seg.audioFile)) seg.ttsStatus = 'skipped_non_speech';
     }

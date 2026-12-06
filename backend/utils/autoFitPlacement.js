@@ -1,5 +1,6 @@
 const path = require("path");
 const { parseTimeToSec } = require("../models/timestampUtils");
+const { isSegmentMuted } = require("../models/segmentModel");
 const { shouldSkipNonSpeechTts } = require("./translationQuality");
 
 const r2 = (n) => parseFloat(Number(n || 0).toFixed(2));
@@ -84,7 +85,7 @@ function getEffectiveAudioDuration(seg, fallbackDur = 1.5) {
 
 function isActiveSpokenSegment(seg) {
   if (!seg || typeof seg !== "object") return false;
-  if (seg.muted || seg.isMuted) return false;
+  if (isSegmentMuted(seg)) return false;
   if (shouldSkipNonSpeechTts(seg)) return false;
   return Boolean(seg.audioUrl || seg.audioPath || seg.audioFile || Number(seg.audioDurationSec || seg.audioDuration || 0) > 0);
 }

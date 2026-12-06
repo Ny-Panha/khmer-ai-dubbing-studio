@@ -4,6 +4,7 @@ import {
   resolveSegmentAudioUrl,
   getSegmentRelativePlaybackRate,
 } from './audioSyncUtils.js';
+import { isSegmentMuted } from './canonicalSchemas.js';
 
 export const CROSSFADE_MIN_OVERLAP_SEC = 0.015;
 export const CROSSFADE_MAX_DURATION_SEC = 0.35;
@@ -511,7 +512,7 @@ export class WebAudioScheduler {
         const rawUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
         return { seg, s, rawUrl };
       })
-      .filter(({ seg, s, rawUrl }) => !seg.muted && !seg.isMuted && rawUrl && s >= (now - 1) && s <= (now + lookaheadSec))
+      .filter(({ seg, s, rawUrl }) => !isSegmentMuted(seg) && rawUrl && s >= (now - 1) && s <= (now + lookaheadSec))
       .sort((a, b) => a.s - b.s);
 
     for (const { rawUrl } of upcoming) {
@@ -600,7 +601,7 @@ export class WebAudioScheduler {
     if (Array.isArray(segments)) {
       for (let idx = 0; idx < segments.length; idx++) {
         const seg = segments[idx];
-        if (seg.muted || seg.isMuted) continue;
+        if (isSegmentMuted(seg)) continue;
         const key = String(seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx));
         const sStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
           ? seg.audioStartSec
@@ -697,7 +698,7 @@ export class WebAudioScheduler {
     // Filter segments in active scheduling window: [timelineNow - 0.05, timelineNow + lookaheadSec]
     for (let idx = 0; idx < segments.length; idx++) {
       const seg = segments[idx];
-      if (seg.muted || seg.isMuted) {
+      if (isSegmentMuted(seg)) {
         const segKey = String(seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx));
         if (this.scheduledNodes.has(segKey)) {
           const item = this.scheduledNodes.get(segKey);

@@ -4,12 +4,17 @@ const path = require("path");
 const crypto = require("crypto");
 const {
   uploadsDir,
+  isSafeUploadPath,
   sanitizeProjectName,
   sanitizeEpisodeId,
   ensureProjectDirs,
   resolveMediaFile,
   resolveMediaFileAsync,
 } = require("../utils/pathUtils");
+const {
+  isSegmentMuted,
+  getSegmentKhmerText,
+} = require("../models/segmentModel");
 const {
   SUPPORTED_VOICES,
   getSupportedVoices,
@@ -542,7 +547,7 @@ router.post("/audio/segment-speed", async (req, res) => {
       : rendered.finalDuration;
     const audioEndSec = Number((audioStartSec + effectiveDuration).toFixed(3));
     const nextSpoken = segments.slice(segmentIndex + 1).find((candidate) =>
-      candidate && !candidate.muted && !candidate.isMuted &&
+      candidate && !isSegmentMuted(candidate) &&
       (candidate.audioUrl || candidate.audioPath || candidate.audioFile || Number(candidate.audioDurationSec) > 0)
     );
     const nextStartSec = nextSpoken
@@ -602,7 +607,7 @@ router.post("/audio/segment-speed", async (req, res) => {
         if (latestIndex < 0 || segmentSpeedJobs.get(jobKey) !== jobSeq) return false;
 
         const latestSegment = latestSegments[latestIndex];
-        const latestText = String(latestSegment.khmer || latestSegment.khmerText || latestSegment.khmerTranslatedText || latestSegment.text || "");
+        const latestText = getSegmentKhmerText(latestSegment) || String(latestSegment.text || "");
         const latestVoice = latestSegment.voiceId || latestSegment.khmerVoiceId || latestSegment.actualVoiceId;
         const latestVoiceIdentity = latestVoice ||
           (latestSegment.speakerGender === "FEMALE" ? "km-KH-SreymomNeural" : "km-KH-PisethNeural");
@@ -652,7 +657,7 @@ router.post("/audio/segment-speed", async (req, res) => {
         }
 
         const nextSpoken = latestSegments.slice(latestIndex + 1).find((candidate) =>
-          candidate && !candidate.muted && !candidate.isMuted &&
+          candidate && !isSegmentMuted(candidate) &&
           (candidate.audioUrl || candidate.audioPath || candidate.audioFile || Number(candidate.audioDurationSec) > 0)
         );
         const nextStartSec = nextSpoken
@@ -2266,7 +2271,7 @@ router.post("/sync-audio", async (req, res) => {
     const { audioDir, cleanName, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(rawProjectName, rawEpisodeId, rawSeriesId);
 
     const syncSegs = (await Promise.all(segments
-      .filter((s) => !shouldSkipNonSpeechTts(s) && !s.muted && !s.isMuted)
+      .filter((s) => !shouldSkipNonSpeechTts(s) && !isSegmentMuted(s))
       .map(async (s, idx) => {
         const foundAudioPath = await resolveMediaFileAsync(s.audioFile || s.audioPath || (s.audioUrl ? path.basename(s.audioUrl) : null));
         if (!foundAudioPath) return null;
@@ -2561,6 +2566,23 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
     let updatedSegments = [...segments];
     const nextClipBudgets = computeNextClipBudgets(updatedSegments, { minGapSec: 0.05 });
 
+    const cleanFitSeries = sanitizeProjectName(seriesId);
+    const cleanFitEpisode = sanitizeEpisodeId(ep.id || episodeId);
+    const allowedSeriesDir = path.join(uploadsDir, "projects", cleanFitSeries);
+    const allowedEpisodeAudioDir = path.join(allowedSeriesDir, "episodes", cleanFitEpisode, "audio");
+    const allowedCacheDir = path.join(uploadsDir, "cache");
+    const resolvedUploadsRoot = path.resolve(uploadsDir).toLowerCase();
+    const isAllowedAutoFitAudioPath = (candidatePath) => {
+      if (!candidatePath || typeof candidatePath !== "string") return false;
+      if (!/\.(?:mp3|wav|m4a|ogg|aac)$/i.test(candidatePath)) return false;
+      if (!isSafeUploadPath(candidatePath, uploadsDir)) return false;
+      const resolvedCandidate = path.resolve(candidatePath);
+      if (fs.existsSync(allowedEpisodeAudioDir) && isSafeUploadPath(resolvedCandidate, allowedEpisodeAudioDir)) return true;
+      if (fs.existsSync(allowedSeriesDir) && isSafeUploadPath(resolvedCandidate, allowedSeriesDir)) return true;
+      if (fs.existsSync(allowedCacheDir) && isSafeUploadPath(resolvedCandidate, allowedCacheDir)) return true;
+      return path.dirname(resolvedCandidate).toLowerCase() === resolvedUploadsRoot;
+    };
+
     // 1. Pre-compute slots and batch-probe only segments lacking safe metadata or near/over budget
     const workItems = [];
     const probeQueue = [];
@@ -2570,7 +2592,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
         continue;
       }
       const resolvedAudio = resolveMediaFile(extractCleanAudioCandidate(seg));
-      if (!resolvedAudio || !fs.existsSync(resolvedAudio)) {
+      if (!resolvedAudio || !isAllowedAutoFitAudioPath(resolvedAudio) || !fs.existsSync(resolvedAudio)) {
         continue;
       }
       const budget = nextClipBudgets.get(i);
@@ -2659,11 +2681,21 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
           if (abortState.aborted) return;
 
           const priorAppliedSpeed = Math.max(1.0, Number(seg.appliedSpeed || 1.0));
-          const cleanBasePath = (seg.rawAudioPath && fs.existsSync(seg.rawAudioPath))
-            ? seg.rawAudioPath
+          const resolvedRawCandidate = seg.rawAudioPath ? resolveMediaFile(seg.rawAudioPath) : null;
+          const cleanBasePath = (
+            resolvedRawCandidate &&
+            isAllowedAutoFitAudioPath(resolvedRawCandidate) &&
+            fs.existsSync(resolvedRawCandidate)
+          )
+            ? resolvedRawCandidate
             : null;
           let baseSpeedForStretch = priorAppliedSpeed;
-          if (cleanBasePath && path.resolve(cleanBasePath) !== path.resolve(resolvedAudio) && priorAppliedSpeed > 1.01) {
+          if (
+            cleanBasePath &&
+            isAllowedAutoFitAudioPath(resolvedAudio) &&
+            path.resolve(cleanBasePath) !== path.resolve(resolvedAudio) &&
+            priorAppliedSpeed > 1.01
+          ) {
             try {
               fs.copyFileSync(cleanBasePath, resolvedAudio);
               const rawDur = await getMediaDuration(resolvedAudio);
@@ -2937,7 +2969,7 @@ router.post(["/audio/autofit-speed", "/autofit-speed"], async (req, res) => {
         const fullAudioPath = path.join(audioDir, fullAudioFilename);
 
         const syncSegs = updatedSegments
-          .filter((s) => !shouldSkipNonSpeechTts(s) && !s.muted && !s.isMuted)
+          .filter((s) => !shouldSkipNonSpeechTts(s) && !isSegmentMuted(s))
           .map((s) => {
             const foundPath = resolveMediaFile(extractCleanAudioCandidate(s));
             if (!foundPath || !fs.existsSync(foundPath)) return null;

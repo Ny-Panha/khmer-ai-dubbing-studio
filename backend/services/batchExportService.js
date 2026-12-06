@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const { isSegmentMuted } = require("../models/segmentModel");
 const {
   uploadsDir,
   isSafeUploadPath,
@@ -272,7 +273,7 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
 
   const hasValidMasterAudio = Boolean(resolvedMasterAudio && fs.existsSync(resolvedMasterAudio));
   const validVoiceSegmentsCount = preparedSegments.filter(
-    (s) => !s.muted && !s.isMuted && s.audioPath && fs.existsSync(s.audioPath)
+    (s) => !isSegmentMuted(s) && s.audioPath && fs.existsSync(s.audioPath)
   ).length;
   const hasVoice = hasValidMasterAudio || validVoiceSegmentsCount > 0;
 
@@ -586,6 +587,7 @@ async function runBatchExportWorker({
   const { logoPath: resolvedLogoPath, tempLogoFile } = resolveLogoInputForBatch(rawLogo, exportsDir);
   const rawSponsor = exportSettings.sponsorSettings || null;
   const resolvedSponsorPath = resolveSponsorInputForBatch(rawSponsor);
+  const isMergeMode = job.mode === "merge";
   const rawVideoAd = exportSettings.videoAdSettings || null;
   const videoAdApplyTo = rawVideoAd?.applyTo || "current";
   const applyAdPerEpisode = Boolean(rawVideoAd?.enabled && videoAdApplyTo === "folder");
@@ -604,7 +606,6 @@ async function runBatchExportWorker({
   }
 
   const totalCount = plan.eligible.length;
-  const isMergeMode = job.mode === "merge";
   const renderWeight = isMergeMode ? 80 : 100;
 
   // Determine uniform aspectRatio if user explicitly selected one, or probe EP1 when merging so all episodes align cleanly

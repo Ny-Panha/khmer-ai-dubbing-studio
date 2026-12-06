@@ -693,23 +693,23 @@ function finishDemucsWorkerAndProcessQueue() {
  * Attenuates center-panned Chinese dialogue while keeping full stereo bass (<160Hz) and wide BGM intact.
  * Produces validated vocals.wav + no_vocals.wav in a single fast FFmpeg pass.
  */
-function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig) {
-  return new Promise(async (resolve, reject) => {
-    const {
-      audioPath,
-      jobId = `sep_ff_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      onProgress = null,
-    } = options;
+async function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetConfig) {
+  const {
+    audioPath,
+    jobId = `sep_ff_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    onProgress = null,
+  } = options;
 
-    const startTime = Date.now();
-    let sourceDuration = null;
-    if (audioPath && fs.existsSync(audioPath)) {
-      try { sourceDuration = await probeAudioStreamDuration(audioPath); } catch (_) {}
-    }
-    if ((!sourceDuration || sourceDuration <= 0) && typeof options.sourceDuration === 'number' && options.sourceDuration > 0) {
-      sourceDuration = options.sourceDuration;
-    }
+  const startTime = Date.now();
+  let sourceDuration = null;
+  if (audioPath && fs.existsSync(audioPath)) {
+    try { sourceDuration = await probeAudioStreamDuration(audioPath); } catch (_) {}
+  }
+  if ((!sourceDuration || sourceDuration <= 0) && typeof options.sourceDuration === 'number' && options.sourceDuration > 0) {
+    sourceDuration = options.sourceDuration;
+  }
 
+  return new Promise((resolve, reject) => {
     const initialLogs = [
       {
         time: new Date().toLocaleTimeString(),

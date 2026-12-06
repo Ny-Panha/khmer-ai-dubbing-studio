@@ -4,6 +4,7 @@ import {
   Square, X, Check, Clock, FileText, Mic, Volume2, CheckSquare
 } from 'lucide-react';
 import { resolveDefaultAspectRatio, sanitizeAspectRatio } from '../../utils/projectStorage';
+import { isSegmentMuted } from '../../utils/canonicalSchemas';
 import {
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
@@ -61,7 +62,7 @@ export default function BatchExportStudioModal({
         brokenSummary.totalBrokenCount === 0
       );
       const segments = Array.isArray(ep?.scriptData?.segments) ? ep.scriptData.segments : [];
-      const hasVoiceSegments = segments.some((s) => !s.muted && !s.isMuted && Boolean(s.audioUrl || s.audioFile || s.audioPath));
+      const hasVoiceSegments = segments.some((s) => !isSegmentMuted(s) && Boolean(s.audioUrl || s.audioFile || s.audioPath));
       const hasVoice = Boolean(
         checkEpisodeHasAudioReady(ep) ||
         hasActiveLocalVoice ||

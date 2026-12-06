@@ -944,11 +944,11 @@ router.post("/split-video-episodes", async (req, res) => {
 
     // Option A: Automatically delete the original uncut source video now that all chunks have been created and saved
     const shouldDeleteOriginal = (deleteOriginalSource !== false && deleteOriginalSource !== 'false');
-    if (shouldDeleteOriginal && inputVideoPath && fs.existsSync(inputVideoPath)) {
+    if (shouldDeleteOriginal && inputVideoPath && isSafeUploadPath(inputVideoPath, uploadsDir) && fs.existsSync(inputVideoPath)) {
       const isPathUsedByChunks = builtEpisodes.some(
         (ep) => ep.sourceVideoPath && path.resolve(ep.sourceVideoPath).toLowerCase() === path.resolve(inputVideoPath).toLowerCase()
       );
-      if (!isPathUsedByChunks) {
+      if (!isPathUsedByChunks && isSafeUploadPath(inputVideoPath, uploadsDir)) {
         try {
           fs.unlinkSync(inputVideoPath);
           console.log(`[Split Endpoint] 🗑️ Cleaned up original uncut source video: ${inputVideoPath}`);

@@ -2,12 +2,106 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-06 12:00 (UTC+7)
-- **Branch:** `chore/full-project-cleanup`
+- **Timestamp:** 2026-12-06 14:55 (UTC+7)
+- **Branch:** `main`
 
 ## Summary
 
-### 2026-12-06 12:00 — Added Gentle Vocal-Bleed Suppression (`-10 dB` max) on `UVR-MDX-NET-Voc_FT.onnx` + Polished EP1 In-Place ✅
+### 2026-12-06 14:55 — Phase 3A Complete: Split `episodeService.js` God File (3,465 → 103 lines) into 14 Focused Modules ✅
+- **Zero-Cycle Layered Architecture under [`backend/services/episode/`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/):**
+  - **Layer 0:** [`episodeLocking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeLocking.js) (245 lines) — shared singletons (`seriesCreationLocks`, `seriesMetadataCache`, `loggedHydratedEpisodes`), dynamic `getUploadsDir()`/`getProjectsDir()` (preserving test `require.cache` mocks), sanitizers, `withSeriesMetadataLock`, safe FS & lazy queue/batch accessors.
+  - **Layer 1:** [`episodeSummary.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeSummary.js) (305 lines), [`episodeJsonStore.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeJsonStore.js) (125 lines), [`episodeAudioPreserve.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeAudioPreserve.js) (133 lines), [`episodeAudioRelink.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeAudioRelink.js) (358 lines).
+  - **Layer 2:** [`episodeHydration.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeHydration.js) (269 lines) — disk video/script/narration/render hydration.
+  - **Layer 3:** [`episodeStorageAsync.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeStorageAsync.js) (257 lines), [`episodeStorage.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeStorage.js) (311 lines) — split-storage async/sync read, save, update, cache stamp & orphan recovery.
+  - **Layer 4:** [`episodeScriptPersist.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeScriptPersist.js) (328 lines), [`episodeTimelineOps.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeTimelineOps.js) (206 lines), [`episodeVideoSettings.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeVideoSettings.js) (239 lines), [`episodeSync.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeSync.js) (322 lines), [`episodeSeriesRename.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeSeriesRename.js) (317 lines).
+  - **Layer 5:** [`episodeCrud.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeCrud.js) (406 lines, 360 code lines) — `createNewEpisode`, `deleteSeries`, `deleteEpisode`, `resetEpisodeState`.
+  - **Thin Facade:** [`backend/services/episodeService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episodeService.js) (**103 lines**, down from 3,465) re-exporting all 32 public symbols verbatim with zero breaking import changes.
+- **Code Smell Cleanup & Quality Gate:**
+  - Eliminated all 29 empty `catch` blocks (`no-empty`), all `max-lines` violations, all `max-depth > 4` blocks, and reduced peak function complexity from `214`/`177` down to `<= 15` across every extracted module.
+  - Targeted Oxlint (`backend/services/episodeService.js` + `backend/services/episode/`): **0 errors, 0 warnings** (`20ms`, 15 files).
+  - Full `npm --prefix backend run lint -- --quiet`: **0 errors**, total backend warnings reduced `1,429 → 1,308` (**-121 warnings**).
+- **Verification:**
+  - `node --check` on all 15 files + 32/32 exported function check: **PASS**.
+  - Required 5 suites (`phase3_split_storage`, `phase2b_canonical_schemas`, `phase2a_security_and_p0_fixes`, `series_persist_and_sync`, `live_preview_master_fallback_and_hydration`): **33/33 PASS**.
+  - Additional 7 episode-dependent suites (`series_folder_naming_and_rename`, `series_summary_payload`, `global_logo_settings`, `regenerate_script_and_voice`, `segment_speed_instant`, `episode_split_source_replace`, `timeline_render_invalidation`, `timeline_voice_drag_persistence`): **47/47 PASS** (total **80/80 PASS**).
+
+## Active Environment
+- Branch: `main` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Phase 3B: Split next God File from `CODE_AUDIT.md` (`backend/routes/audioRoutes.js`, `frontend/src/hooks/useAudioDubbing.js`, `usePlayerAudioSync.js`, or `TimelineEditor.jsx`).
+
+---
+
+### Previous: 2026-12-06 14:35 — Phase 2B Complete: Unified Single-Source-of-Truth Data Schema (`Segment`, `Episode`, `VoiceSettings`) ✅
+- **Canonical Schemas & Normalizers Created/Upgraded (100% Backend/Frontend Parity):**
+  - [`backend/models/segmentModel.js`](file:///e:/khmer_ai_dubbing_studio/backend/models/segmentModel.js): Added `CanonicalSegment` JSDoc (`id`, `startSec`, `endSec`, `textZh`, `textKh`, `speaker`, `voiceId`, `gender`, `speed`, `baseAudioDurationSec`, `finalAudioDuration`, `audioUrl`, `audioPath`, `muted`, `skipTts`, `audioOutdated`, `trackRow`), unified getters (`isSegmentMuted`, `isSegmentSkipTts`, `getSegmentStartSec`, `getSegmentEndSec`, `getSegmentChineseText`, `getSegmentKhmerText`, `normalizeSegmentSpeed`, `normalizeSegmentGender`), plus `normalizeSegment`, `normalizeSegmentForStorage`, `toCanonicalSegment`.
+  - [`backend/models/episodeModel.js`](file:///e:/khmer_ai_dubbing_studio/backend/models/episodeModel.js): Added `CanonicalEpisode` & 4-group `CanonicalVoiceSettings` (`audioMix` with unified `bgVolume`/`khmerVolume`, `ttsDefaults`, `exportVideo`, `cleanBgm`), `getCanonicalBgVolume`, `getCanonicalKhmerVolume`, `normalizeVoiceSettings`, `toCanonicalVoiceSettings`, `getEpisodeSegments`, `normalizeEpisode`, `normalizeEpisodeForStorage`, `toCanonicalEpisode`.
+  - [`frontend/src/utils/canonicalSchemas.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/canonicalSchemas.js): Created matching lightweight ES module mirror with identical helpers, normalizers, and strict canonical projections.
+- **Backward-Compatible Read/Write Boundaries & Active Drift Fixes:**
+  - Wired zero-bloat storage normalization into [`episodeService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episodeService.js) (read/write boundaries + `sanitizeSeriesEpisodes`) and [`projectStorage.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/projectStorage.js) (`loadSavedVoiceSettings`, `saveVoiceSettings`, `trimSegmentForStorage`) while preserving split-storage slimness (`phase3_split_storage.test.js` 100% PASS).
+  - Unified `skipTts` vs `skipTTS` across [`episodeService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episodeService.js), [`scriptRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/scriptRoutes.js), [`stage6_generateModeSpecificScript.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage6_generateModeSpecificScript.js), [`stage7_translateAndValidateKhmer.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage7_translateAndValidateKhmer.js), [`ttsService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ttsService.js), [`geminiService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/geminiService.js), and [`audioSyncUtils.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/audioSyncUtils.js).
+  - Unified `muted` vs `isMuted` through `isSegmentMuted(seg)` and unified timing/text/volume getters across [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js), [`batchExportService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/batchExportService.js), [`ffmpegService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js), [`proxyPreviewService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/proxyPreviewService.js), [`ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js), [`autoFitPlacement.js`](file:///e:/khmer_ai_dubbing_studio/backend/utils/autoFitPlacement.js), [`webAudioScheduler.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/webAudioScheduler.js), [`BatchExportStudioModal.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchExportStudioModal.jsx), and [`useAudioDubbing.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useAudioDubbing.js).
+- **Verification:**
+  - Added [`phase2b_canonical_schemas.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/phase2b_canonical_schemas.test.js) verifying backend/frontend parity + legacy `series.json` read/write round-trip without data loss.
+  - `npm --prefix backend run lint -- --quiet`: **0 errors** (`66ms`, 273 files); `npm --prefix frontend run lint -- --quiet`: **0 errors** (`2.4s`, 121 files); `npm --prefix frontend run build`: **PASS (`2.02s`)**.
+  - 10 backend/frontend test suites (`phase2b_canonical_schemas`, `phase3_split_storage`, `phase2a_security_and_p0_fixes`, `live_preview_master_fallback_and_hydration`, `series_persist_and_sync`, `batch_export_and_merge`, `clip_speed_tts`, `autofit_live_console`, `render_source_collision_guard`, `audioSyncUtils.test.js`): **49/49 PASS**.
+
+## Active Environment
+- Branch: `main` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Phase 3: Split Top 5 God Files (`episodeService.js`, `audioRoutes.js`, `useAudioDubbing.js`, `usePlayerAudioSync.js`, `TimelineEditor.jsx`) one module at a time (`<= 300` lines/file).
+
+---
+
+### Previous: 2026-12-06 14:22 — Phase 2A Complete: P0 Runtime Bugs, 4 Backend Oxlint Hard Errors & 4 CRITICAL + 2 HIGH Security/OOM Fixes ✅
+- **Confirmed P0 Runtime Bugs Fixed:**
+  - [`batchExportService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/batchExportService.js#L589-L608): Moved `const isMergeMode = job.mode === "merge"` above `applyAdToMerged` (fixes TDZ `ReferenceError` when full-screen video ads use `applyTo: "merged"`).
+  - [`scriptRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/scriptRoutes.js#L192-L224): Replaced `req.on('close', onClientClose)` with `res.on('close', onClientClose)` + `res.off('close', onClientClose)` (fixes Node 18+ false abort on `POST /api/generate-script`).
+- **4 Backend Oxlint Hard Errors Eliminated (`npm --prefix backend run lint -- --quiet` = 0 errors):**
+  - [`geminiService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/geminiService.js#L984-L987): Removed duplicate `'duration'` object key.
+  - [`audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js#L696-L716), [`ffmpegService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js#L191-L1060), [`ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js#L1411-L1762): Refactored all 3 `new Promise(async ...)` executors into clean `async` functions with proper error rejection.
+- **4 CRITICAL + 2 HIGH Security / OOM Hotspots Fixed:**
+  - [`pathUtils.js`](file:///e:/khmer_ai_dubbing_studio/backend/utils/pathUtils.js), [`episodeService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episodeService.js), [`stage1_ingestEpisode.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage1_ingestEpisode.js): Blocked `.`/`..` traversal in `sanitizeProjectName`/`sanitizeEpisodeId`/`sanitizeIdentifier`, added explicit traversal rejection + `isSafeUploadPath` guards in `deleteSeries`/`deleteEpisode`, enforced `isSafeUploadPath`/`isSafeUploadPathAsync` inside `resolveMediaFile`/`resolveMediaFileAsync` (plus defense-in-depth in [`videoRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js#L947)), and converted `getFileSha256` to async streaming `fs.createReadStream` (prevents multi-GB OOM, awaited in `systemRoutes.js`, `scriptRoutes.js`, `stage1_ingestEpisode.js`).
+  - [`audioRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audioRoutes.js#L2565-L2700): Validated both `resolvedAudio` and `rawAudioPath` with `isAllowedAutoFitAudioPath` (canonical containment in allowed episode/series/cache/uploads audio dirs + audio ext allowlist) before `fs.copyFileSync`.
+  - [`systemRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/systemRoutes.js#L44-L74,L518-L584,L675-L755): Fixed Multer `||` bypass on video & BGM uploaders (`&&` ext allowlist + MIME check) and clamped saved extensions via `sanitizeAllowedExtension` (ignoring untrusted `req.body.originalFilename` extension).
+  - [`ffmpegProbeAndFrames.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegProbeAndFrames.js#L96-L185): Replaced `execSync("cmd.exe /c ...")` in `getSafeCliPath` and `execSync` in `getVideoDimensionsFast` with shell-free `execFileSync` (passing path via env var to static PowerShell FSO script) and `spawnSync(..., { shell: false })` + bounded `safeCliPathCache` (max 2,000).
+- **Verification:**
+  - `npm --prefix backend run lint -- --quiet`: **0 errors** (`31ms`, 272 files).
+  - `npm --prefix frontend run lint -- --quiet`: **0 errors** (`916ms`, 120 files).
+  - `npm --prefix frontend run build`: **PASS (`718ms`)**.
+  - `node --check` on all 14 modified/created backend files: **14/14 PASS**.
+  - Added [`phase2a_security_and_p0_fixes.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/phase2a_security_and_p0_fixes.test.js) and ran 8 test suites (`phase2a_security_and_p0_fixes`, `batch_export_and_merge`, `autofit_live_console`, `render_source_collision_guard`, `phase3_split_storage`, `series_persist_and_sync`, `live_preview_master_fallback_and_hydration`, `clip_speed_tts`): **43/43 PASS**.
+
+## Active Environment
+- Branch: `main` (restart running backend on `http://localhost:5000` if live to load Phase 2A fixes).
+
+## Next Steps
+- Phase 2B: Create unified `shared/schemas/` (`Segment`, `Episode`, split `VoiceSettings`) to eliminate remaining schema drift.
+- Phase 3: Split Top 5 God Files (`episodeService.js`, `audioRoutes.js`, `useAudioDubbing.js`, `usePlayerAudioSync.js`, `TimelineEditor.jsx`) one module at a time.
+
+---
+
+### Previous: 2026-12-06 14:10 — Phase 1 White-Box Code Audit + SonarQube / Oxlint Guardrails Setup (Zero Runtime Changes) ✅
+- **SonarQube Config:** Created [`sonar-project.properties`](file:///e:/khmer_ai_dubbing_studio/sonar-project.properties) targeting `frontend/src` & `backend` with disjoint test exclusions (`**/*.test.js`, `**/*.test.jsx`, `**/*.spec.js`), `sonar.python.version=3.11`, and LCOV paths.
+- **Strict Oxlint Guardrails:**
+  - Updated [`frontend/.oxlintrc.json`](file:///e:/khmer_ai_dubbing_studio/frontend/.oxlintrc.json) and created [`backend/.oxlintrc.json`](file:///e:/khmer_ai_dubbing_studio/backend/.oxlintrc.json) (`complexity <= 15`, `max-depth <= 4`, `max-lines <= 400`, `no-empty` with `allowEmptyCatch: false`, `no-unused-vars`, `no-dupe-keys`, `no-dupe-else-if`, `no-eval`, `no-async-promise-executor`).
+  - Installed `oxlint@^1.89.0` as devDependency in [`backend/package.json`](file:///e:/khmer_ai_dubbing_studio/backend/package.json) and added `lint` / `lint:strict` / root `lint:frontend` + `lint:backend` scripts.
+- **White-Box Audit Report:** Generated [`CODE_AUDIT.md`](file:///e:/khmer_ai_dubbing_studio/CODE_AUDIT.md) with real counts & line references across 209 production files (94 files > 400 lines, 49 > 1,000 lines, Top 10 God Files + concrete module splits, `Segment`/`Episode`/`VoiceSettings` schema drift matrix, 4 backend hard errors + TDZ `ReferenceError` in `batchExportService.js:592` + `scriptRoutes.js:198` Node 18+ `req.on('close')` bug, 547 silent catches, 442 sync blocking calls, and 21 security hotspots: 4 CRITICAL / 7 HIGH / 6 MEDIUM / 4 LOW).
+- **Verification:** `npm --prefix frontend run lint -- --quiet` (0 errors, 1,269 warnings, `950ms`), `npm --prefix frontend run build` PASS (`724ms`), `node --check` on all `271/271` backend `.js` files PASS (`0` failed), `npm --prefix backend run lint -- --quiet` confirms 4 pre-existing hard errors in `46ms` (zero runtime files modified).
+
+## Active Environment
+- Branch: `main` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Phase 2A: Fix P0 runtime bugs (`batchExportService.js:592` TDZ, `scriptRoutes.js:198` `req.on('close')`, `geminiService.js:954/986` duplicate key, 3 `no-async-promise-executor` wrappers) + CRITICAL security hotspots D.1–D.4 (`CODE_AUDIT.md`).
+- Phase 2B: Create unified `shared/schemas/` (`Segment`, `Episode`, split `VoiceSettings`).
+- Phase 3: Split Top God Files (`episodeService.js`, `audioRoutes.js`, `useAudioDubbing.js`, `usePlayerAudioSync.js`, `TimelineEditor.jsx`) one module at a time.
+
+---
+
+### Previous: 2026-12-06 12:00 — Added Gentle Vocal-Bleed Suppression (`-10 dB` max) on `UVR-MDX-NET-Voc_FT.onnx` + Polished EP1 In-Place ✅
 - **Root Cause:** `UVR-MDX-NET-Voc_FT.onnx` left a faint Chinese vocal whisper in `250–4000 Hz` (especially noticeable when `duckingVolume = 200%`).
 - **Fixes Applied:**
   - [`demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py#L1122-L1140): Enabled gentle `apply_cross_adaptive_residual_suppression(alpha=0.55, max_att_db=-10.0, min_freq=250, max_freq=4000)` for `audio-separator` (`-4.3 to -5.1 dB` vocal-bleed polish during speech while keeping door slam at `-1.8 dB` and piano/BGM audible).

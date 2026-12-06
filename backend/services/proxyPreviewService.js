@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { uploadsDir, isSafeUploadPath } = require('../utils/pathUtils');
+const { isSegmentMuted } = require('../models/segmentModel');
 const { getSeriesMetadata } = require('./episodeService');
 const { renderProxy } = require('./proxyPreviewRenderer');
 const { killProcessesByJob } = require('../utils/processRegistry');
@@ -262,7 +263,7 @@ function request(seriesId, episodeId, snapshot) {
         (c.sourceStart != null && !(Number.isFinite(c.sourceStart) && c.sourceStart >= 0)))) throw new Error('Invalid proxy timeline');
   // Filter degenerate zero-duration boundary clips (e.g. start === end === videoDuration) instead of failing with HTTP 400
   const clips = rawClips.filter(c => c.end > c.start);
-  const audible = v => !v.muted && !v.isMuted && (v.audioPath || v.audioUrl || v.audioFile);
+  const audible = v => !isSegmentMuted(v) && (v.audioPath || v.audioUrl || v.audioFile);
   const voices = [];
   for (const v of segments.filter(audible)) {
     try {

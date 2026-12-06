@@ -26,7 +26,7 @@ const { emitStepProgress } = require("../utils/stepProgressEvents");
 
 function markNonSpeechSkipped(segment) {
   const label = getNonSpeechLabel(getSegmentChineseText(segment) || segment.spokenAudioText);
-  return { ...segment, ...(label ? { khmerTranslatedText: label, khmerText: label, khmer: label, translationStatus: "translated" } : {}), skipTTS: true, ttsStatus: "skipped_non_speech", status: "skipped_non_speech", audioUrl: null, audioPath: null, audioFile: null, audioFileName: null, rawAudioPath: null, rawAudioFile: null, previousAudioUrl: null, previousAudioPath: null, previousAudioFile: null, actualVoiceId: null, rawVoiceId: null, audioSignature: null, audioGenerated: false, audioOutdated: false, audioFileMissing: false, audioDuration: 0, audioDurationSec: 0, error: null, _failed: false, _wasNewlySynthesized: false };
+  return { ...segment, ...(label ? { textKh: label, khmerTranslatedText: label, khmerText: label, khmer: label, translationStatus: "translated" } : {}), skipTts: true, skipTTS: true, ttsStatus: "skipped_non_speech", status: "skipped_non_speech", audioUrl: null, audioPath: null, audioFile: null, audioFileName: null, rawAudioPath: null, rawAudioFile: null, previousAudioUrl: null, previousAudioPath: null, previousAudioFile: null, actualVoiceId: null, rawVoiceId: null, audioSignature: null, audioGenerated: false, audioOutdated: false, audioFileMissing: false, audioDuration: 0, audioDurationSec: 0, error: null, _failed: false, _wasNewlySynthesized: false };
 }
 
 /**

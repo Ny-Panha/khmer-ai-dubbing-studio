@@ -2,6 +2,15 @@ import { SCHEMA_VERSION } from './timestampUtils.js';
 import { mergeSegmentSpeedAudioResult } from './audioSyncUtils.js';
 import { syncSeriesApi, deleteEpisodeApi, persistTimelineOperationApi } from '../services/api.js';
 import { stripLogoSettings, stripCustomizeSettings } from './logoSettingsStorage.js';
+import {
+  normalizeVoiceSettings,
+  isSegmentMuted,
+  isSegmentSkipTts,
+  getSegmentStartSec,
+  getSegmentEndSec,
+  getSegmentKhmerText,
+  getSegmentChineseText,
+} from './canonicalSchemas.js';
 
 export const STORAGE_SERIES_LIST_KEY = 'KHMER_AI_SERIES_LIST_V2';
 export const STORAGE_ACTIVE_SERIES_ID_KEY = 'KHMER_AI_ACTIVE_SERIES_ID';
@@ -31,6 +40,7 @@ export const DEFAULT_VOICE_SETTINGS = {
   voiceId: 'km-KH-PisethNeural',
   speed: 'normal',
   previewText: 'សួស្តី! នេះជាសំឡេងខ្មែរ AI សម្រាប់បញ្ចូលសំឡេងរឿងភាគ',
+  bgVolume: 0.40,
   duckingVolume: 0.40,
   khmerVolume: 1.3,
   enableDemucs: true,
@@ -434,14 +444,19 @@ export function loadSavedVoiceSettings() {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const merged = stripLogoSettings({ ...DEFAULT_VOICE_SETTINGS, ...parsed });
+        const merged = normalizeVoiceSettings(
+          stripLogoSettings({ ...DEFAULT_VOICE_SETTINGS, ...parsed, enableDemucs: true }),
+          { preserveFlatLegacy: true }
+        );
         merged.aspectRatio = sanitizeAspectRatio(merged.aspectRatio);
+        merged.exportVideo.aspectRatio = merged.aspectRatio;
         merged.enableDemucs = true;
+        merged.cleanBgm.enabled = true;
         return merged;
       }
     }
   } catch {}
-  return { ...DEFAULT_VOICE_SETTINGS };
+  return normalizeVoiceSettings({ ...DEFAULT_VOICE_SETTINGS }, { preserveFlatLegacy: true });
 }
 
 /**
@@ -450,11 +465,14 @@ export function loadSavedVoiceSettings() {
 export function saveVoiceSettings(settings) {
   try {
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return;
-    const normalized = stripLogoSettings({
-      ...settings,
-      enableDemucs: true,
-      aspectRatio: sanitizeAspectRatio(settings.aspectRatio),
-    });
+    const normalized = normalizeVoiceSettings(
+      stripLogoSettings({
+        ...settings,
+        enableDemucs: true,
+        aspectRatio: sanitizeAspectRatio(settings.aspectRatio),
+      }),
+      { preserveFlatLegacy: true }
+    );
     localStorage.setItem(STORAGE_VOICE_SETTINGS_KEY, JSON.stringify(normalized));
   } catch {}
 }
@@ -871,18 +889,23 @@ export function cleanStaleStorageKeys() {
  */
 function trimSegmentForStorage(s) {
   if (!s) return s;
+  const textKh = getSegmentKhmerText(s);
+  const textZh = getSegmentChineseText(s);
+  const muted = isSegmentMuted(s);
+  const skipTts = isSegmentSkipTts(s);
   return {
     _uid: s._uid,
     id: s.id,
     segmentId: s.segmentId,
-    startSec: s.startSec ?? s.start ?? 0,
-    endSec: s.endSec ?? s.end ?? 0,
+    startSec: getSegmentStartSec(s, 0),
+    endSec: getSegmentEndSec(s, 0),
     ...(typeof s.duration === 'number' ? { duration: s.duration } : {}),
     ...(typeof s.sourceStartSec === 'number' ? { sourceStartSec: s.sourceStartSec } : {}),
     ...(typeof s.sourceEndSec === 'number' ? { sourceEndSec: s.sourceEndSec } : {}),
     ...(typeof s.audioStartSec === 'number' ? { audioStartSec: s.audioStartSec } : {}),
     ...(typeof s.audioEndSec === 'number' ? { audioEndSec: s.audioEndSec } : {}),
     ...(typeof s.audioDurationSec === 'number' ? { audioDurationSec: s.audioDurationSec } : {}),
+    ...(typeof s.baseAudioDurationSec === 'number' ? { baseAudioDurationSec: s.baseAudioDurationSec } : {}),
     ...(typeof s.finalAudioDuration === 'number' ? { finalAudioDuration: s.finalAudioDuration } : {}),
     ...(typeof s.appliedSpeed === 'number' ? { appliedSpeed: s.appliedSpeed } : {}),
     ...(typeof s.audioFileSpeed === 'number' ? { audioFileSpeed: s.audioFileSpeed } : {}),
@@ -899,10 +922,12 @@ function trimSegmentForStorage(s) {
     ...(typeof s.audioOffset === 'number' ? { audioOffset: s.audioOffset } : {}),
     ...(s.audioOverrun !== undefined ? { audioOverrun: Boolean(s.audioOverrun) } : {}),
     ...(typeof s.overrunRatio === 'number' ? { overrunRatio: s.overrunRatio } : {}),
-    ...(s.muted !== undefined ? { muted: Boolean(s.muted) } : {}),
-    ...(s.isMuted !== undefined ? { isMuted: Boolean(s.isMuted) } : {}),
-    khmerText: s.khmerText || s.khmerTranslatedText || s.khmer || '',
-    chineseText: s.chineseText || s.originalChineseText || s.originalText || s.original || '',
+    ...(muted || s.muted !== undefined || s.isMuted !== undefined ? { muted } : {}),
+    ...(skipTts ? { skipTts: true } : {}),
+    textKh,
+    textZh,
+    khmerText: textKh,
+    chineseText: textZh,
     speaker: s.speaker || s.speakerName || 'Narrator',
     speakerId: s.speakerId || null,
     voiceGender: s.voiceGender || s.speakerGender || s.gender || 'male',

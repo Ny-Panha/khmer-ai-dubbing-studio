@@ -515,8 +515,8 @@ async function generateModeSpecificScript({
     for (const s of dialogueList) {
       if (hasManualTextOverride(s) || !shouldSkipNonSpeechTts(s)) continue;
       const label = getNonSpeechLabel(getSegmentChineseText(s) || s.spokenAudioText);
-      Object.assign(s, { khmerTranslatedText: label, khmerText: label, khmer: label,
-        translationStatus: 'translated', skipTTS: true });
+      Object.assign(s, { textKh: label, khmerTranslatedText: label, khmerText: label, khmer: label,
+        translationStatus: 'translated', skipTts: true });
     }
 
     // Smart Translation Cache: reuse verified translations for unchanged Chinese dialogue

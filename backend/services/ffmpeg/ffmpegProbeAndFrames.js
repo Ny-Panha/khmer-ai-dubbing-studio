@@ -1,4 +1,4 @@
-const { spawn, spawnSync, execSync } = require("child_process");
+const { spawn, spawnSync, execSync, execFileSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
@@ -97,11 +97,12 @@ function getVideoDimensionsFast(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return null;
   try {
     const safePath = getSafeCliPath(filePath);
-    const { execSync } = require("child_process");
-    const out = execSync(
-      `"${FFPROBE_PATH}" -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "${safePath}"`,
-      { encoding: "utf8", windowsHide: true, timeout: 3000 }
-    ).trim();
+    const probeRes = spawnSync(
+      FFPROBE_PATH,
+      ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", safePath],
+      { encoding: "utf8", windowsHide: true, timeout: 3000, shell: false }
+    );
+    const out = String(probeRes.stdout || "").trim();
     const parts = out.split("x");
     if (parts.length === 2) {
       const w = parseInt(parts[0], 10);
@@ -112,7 +113,44 @@ function getVideoDimensionsFast(filePath) {
   return null;
 }
 
+const MAX_SAFE_CLI_PATH_CACHE = 2000;
 const safeCliPathCache = new Map();
+const WINDOWS_SHORT_PATH_PS_SCRIPT = [
+  "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8",
+  "$p=$env:KADS_SHORT_PATH_TARGET",
+  "$fso=New-Object -ComObject Scripting.FileSystemObject",
+  "if(Test-Path -LiteralPath $p -PathType Leaf){$fso.GetFile($p).ShortPath} elseif(Test-Path -LiteralPath $p -PathType Container){$fso.GetFolder($p).ShortPath}",
+].join("; ");
+
+function setSafeCliPathCache(key, value) {
+  if (safeCliPathCache.size >= MAX_SAFE_CLI_PATH_CACHE) {
+    const oldestKey = safeCliPathCache.keys().next().value;
+    if (oldestKey !== undefined) safeCliPathCache.delete(oldestKey);
+  }
+  safeCliPathCache.set(key, value);
+}
+
+function resolveWindowsShortPathSafe(inputPath) {
+  if (!inputPath || typeof inputPath !== "string" || inputPath.includes("\0")) return null;
+  try {
+    const out = execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SHORT_PATH_PS_SCRIPT],
+      {
+        env: { ...process.env, KADS_SHORT_PATH_TARGET: inputPath },
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 5000,
+        shell: false,
+        stdio: ["ignore", "pipe", "ignore"],
+      }
+    );
+    const trimmed = String(out || "").trim();
+    return trimmed || null;
+  } catch (_) {
+    return null;
+  }
+}
 
 function getSafeCliPath(targetPath) {
   if (process.platform !== "win32" || !targetPath) return targetPath;
@@ -124,30 +162,24 @@ function getSafeCliPath(targetPath) {
 
   try {
     if (fs.existsSync(targetPath)) {
-      const short = execSync(`cmd.exe /c for %I in ("${targetPath}") do @echo %~sI`, {
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).toString().trim();
+      const short = resolveWindowsShortPathSafe(targetPath);
       if (short && fs.existsSync(short)) {
-        safeCliPathCache.set(targetPath, short);
+        setSafeCliPathCache(targetPath, short);
         return short;
       }
     }
     const dir = path.dirname(targetPath);
     const base = path.basename(targetPath);
     if (fs.existsSync(dir)) {
-      const shortDir = execSync(`cmd.exe /c for %I in ("${dir}") do @echo %~sI`, {
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).toString().trim();
+      const shortDir = resolveWindowsShortPathSafe(dir);
       if (shortDir && fs.existsSync(shortDir)) {
         const resolved = path.join(shortDir, base);
-        safeCliPathCache.set(targetPath, resolved);
+        setSafeCliPathCache(targetPath, resolved);
         return resolved;
       }
     }
   } catch (_) {}
-  safeCliPathCache.set(targetPath, targetPath);
+  setSafeCliPathCache(targetPath, targetPath);
   return targetPath;
 }
 

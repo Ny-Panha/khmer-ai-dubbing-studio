@@ -20,6 +20,7 @@ import { splitKhmerTextIntoHalves } from '../utils/khmerTextSplitter';
 import { cleanKhmerText } from '../utils/khmerTextSplitter';
 import { subscribeToStepProgress } from '../services/stepProgressStream';
 import { mergeSegmentSpeedAudioResult } from '../utils/audioSyncUtils';
+import { isSegmentMuted, getSegmentKhmerText } from '../utils/canonicalSchemas';
 import {
   normalizeVoiceSpeedKey,
   normalizeEffectConfigKey,
@@ -353,7 +354,7 @@ const FALLBACK_VOICE_CATALOG = {
 
       // Extract existing variants and perform Client-side cache lookup
       const currentVoice = seg.voiceId || seg.khmerVoiceId || seg.voice || 'km-KH-PisethNeural';
-      const currentSegText = (seg.khmer || seg.khmerText || seg.khmerTranslatedText || '').trim();
+      const currentSegText = getSegmentKhmerText(seg);
       const segDelivery = seg.deliveryType || 'out_loud';
       const segEffect = seg.audioEffect || (segDelivery === 'inner_thought' ? 'inner_thought_reverb' : 'none');
       const currentVariants = {
@@ -1109,7 +1110,7 @@ const FALLBACK_VOICE_CATALOG = {
         const segmentStart = Number(segment.audioStartSec ?? segment.startSec ?? startSec);
         const segmentEnd = Number(segment.audioEndSec);
         const nextSpoken = segments.slice(index + 1).find((item) =>
-          item && !item.muted && !item.isMuted &&
+          item && !isSegmentMuted(item) &&
           (item.audioUrl || item.audioPath || item.audioFile || Number(item.audioDurationSec) > 0)
         );
         const nextStart = nextSpoken ? Number(nextSpoken.audioStartSec ?? nextSpoken.startSec) : NaN;
@@ -1255,7 +1256,7 @@ const FALLBACK_VOICE_CATALOG = {
       return newSegments[segIdx];
     }
 
-    const currentKhmerText = (targetSeg.khmer || targetSeg.khmerText || targetSeg.khmerTranslatedText || '').trim();
+    const currentKhmerText = getSegmentKhmerText(targetSeg);
     const segKey = String(targetSeg._uid || targetSeg.id || segIdx);
     const currentSeq = (segmentRegenSeqRef.current[segKey] || 0) + 1;
     segmentRegenSeqRef.current[segKey] = currentSeq;
@@ -1375,7 +1376,7 @@ const FALLBACK_VOICE_CATALOG = {
         const segStartSec = targetSeg.audioStartSec ?? targetSeg.startSec ?? 0;
         const nextSpoken = scriptData.segments
           .slice(segIdx + 1)
-          .find((s) => s && !s.muted && !s.isMuted && (s.audioUrl || s.audioPath || s.audioFile || (s.audioDurationSec || 0) > 0));
+          .find((s) => s && !isSegmentMuted(s) && (s.audioUrl || s.audioPath || s.audioFile || (s.audioDurationSec || 0) > 0));
         const nextStartSec = nextSpoken
           ? (typeof nextSpoken.audioStartSec === 'number' && !isNaN(nextSpoken.audioStartSec) ? nextSpoken.audioStartSec : nextSpoken.startSec)
           : null;
@@ -1514,7 +1515,7 @@ const FALLBACK_VOICE_CATALOG = {
     const updatedVoiceLabel = isFemale ? 'ស្រីមុំ (Sreymom)' : 'ពិសិដ្ឋ (Piseth)';
     const updatedAvatar = isFemale ? '👩' : '👨';
     const updatedBadgeColor = isFemale ? '#ec4899' : '#38bdf8';
-    const currentKhmerText = (targetSeg.khmer || targetSeg.khmerText || targetSeg.khmerTranslatedText || '').trim();
+    const currentKhmerText = getSegmentKhmerText(targetSeg);
     const willRegen = Boolean(autoRegen && currentKhmerText);
 
     // Individual segment override remains strictly segment-scoped without mutating character gender or registry
@@ -2050,7 +2051,7 @@ const FALLBACK_VOICE_CATALOG = {
     const audioEffect = isThought ? 'inner_thought_reverb' : 'none';
     const activeVoiceId = targetSeg.khmerVoiceId || targetSeg.voiceId || voiceSettings.voiceId || 'km-KH-PisethNeural';
     const activeSpeed = targetSeg.userCustomSpeed ? targetSeg.speed : (voiceSettings.speed || 'normal');
-    const currentKhmerText = (targetSeg.khmer || targetSeg.khmerText || targetSeg.khmerTranslatedText || '').trim();
+    const currentKhmerText = getSegmentKhmerText(targetSeg);
 
     // Invalidate cached delivery variants if text or voice does not match
     const existingDeliveryVariants = (targetSeg.deliveryVariants && typeof targetSeg.deliveryVariants === 'object')

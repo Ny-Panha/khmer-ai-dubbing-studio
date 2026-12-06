@@ -1,7 +1,419 @@
 /**
- * Canonical Episode and Series Data Models
- * Enforces reliable episode numbering, unique IDs, and data integrity.
+ * Canonical Episode, Series, and VoiceSettings Data Models (Single Source of Truth — Phase 2B)
+ * Enforces reliable episode numbering, unique IDs, canonical field names, and backward-compatible normalization.
  */
+
+const { normalizeSegment, normalizeSegmentForStorage, toCanonicalSegment, normalizeSegmentSpeed } = require('./segmentModel');
+
+/**
+ * Canonical VoiceSettings split into 4 logical groups.
+ * @typedef {Object} CanonicalVoiceSettings
+ * @property {{ bgVolume: number, khmerVolume: number, enableCustomBgm: boolean, customBgmUrl: string|null, customBgmPath: string|null, customBgmName: string|null, customBgmDuration: number }} audioMix
+ * @property {{ voiceId: string, speed: number, previewText: string }} ttsDefaults
+ * @property {{ burnSubtitles: boolean, subtitleColor: string, subtitleSize: string, aspectRatio: string|null, verticalStyle: string, enableMirrorFlip: boolean, zoomScale: number, enableColorGrade: boolean, youtubeSafeAudio: boolean, enableWatermark: boolean, watermarkText: string, watermarkPosition: string, watermarkColor: string, enableAntiTheft: boolean, marqueeText: string, marqueeSpeed: string, marqueePosition: string, marqueeTextColor: string, antiTheftBgStyle: string, antiTheftBlur: number, antiTheftHeight: number|null, enableCornerMask: boolean, cornerMaskText: string, cornerMaskStyle: string, cornerMaskPosition: string, cornerMaskWidth: number, cornerMaskHeight: number, cornerMaskOpacity: number, cornerMaskBlur: number, cornerMaskOffsetX: number, cornerMaskOffsetY: number, cornerMaskXPercent: number|null, cornerMaskYPercent: number|null }} exportVideo
+ * @property {{ enabled: boolean, preset: string }} cleanBgm
+ */
+
+/**
+ * Canonical Episode schema.
+ * @typedef {Object} CanonicalEpisode
+ * @property {string} id
+ * @property {string} title
+ * @property {string|null} videoUrl
+ * @property {string|null} videoPath
+ * @property {string|null} fullAudioUrl
+ * @property {string|null} bgmAudioUrl
+ * @property {string|null} cleanBgmPath
+ * @property {string} separationPreset
+ * @property {boolean} audioGenerated
+ * @property {boolean} audioOutdated
+ * @property {boolean} isDemucsDone
+ * @property {Array<import('./segmentModel').CanonicalSegment>} segments
+ */
+
+const DEFAULT_CANONICAL_VOICE_SETTINGS = Object.freeze({
+  audioMix: Object.freeze({
+    bgVolume: 0.40,
+    khmerVolume: 1.3,
+    enableCustomBgm: false,
+    customBgmUrl: null,
+    customBgmPath: null,
+    customBgmName: null,
+    customBgmDuration: 0,
+  }),
+  ttsDefaults: Object.freeze({
+    voiceId: 'km-KH-PisethNeural',
+    speed: 1.0,
+    previewText: 'សួស្តី! នេះជាសំឡេងខ្មែរ AI សម្រាប់បញ្ចូលសំឡេងរឿងភាគ',
+  }),
+  exportVideo: Object.freeze({
+    burnSubtitles: true,
+    subtitleColor: 'white',
+    subtitleSize: 'medium',
+    aspectRatio: null,
+    verticalStyle: 'pad',
+    enableMirrorFlip: false,
+    zoomScale: 1.0,
+    enableColorGrade: false,
+    youtubeSafeAudio: false,
+    enableWatermark: true,
+    watermarkText: 'រក្សាសិទ្ធិដោយ ៖ Holiday Kh Drama',
+    watermarkPosition: 'above-ticker',
+    watermarkColor: '#38BDF8',
+    enableAntiTheft: false,
+    marqueeText: '«ហាមផុសបន្ត • សូមឱ្យតម្លៃលើការខិតខំរបស់ម្ចាស់ដើម»',
+    marqueeSpeed: 'normal',
+    marqueePosition: 'bottom',
+    marqueeTextColor: '#FFE600',
+    antiTheftBgStyle: 'dark',
+    antiTheftBlur: 18,
+    antiTheftHeight: null,
+    enableCornerMask: false,
+    cornerMaskText: '«រឿងប្រឌិតសុទ្ធសាធ • ហាមចម្លង»',
+    cornerMaskStyle: 'badge',
+    cornerMaskPosition: 'top-right',
+    cornerMaskWidth: 220,
+    cornerMaskHeight: 54,
+    cornerMaskOpacity: 0.95,
+    cornerMaskBlur: 18,
+    cornerMaskOffsetX: 14,
+    cornerMaskOffsetY: 14,
+    cornerMaskXPercent: null,
+    cornerMaskYPercent: null,
+  }),
+  cleanBgm: Object.freeze({
+    enabled: true,
+    preset: 'turbo',
+  }),
+});
+
+function resolveBoundedNumber(candidates, min, max, fallback) {
+  for (const val of candidates) {
+    if (val === undefined || val === null || val === '') continue;
+    const num = Number(val);
+    if (Number.isFinite(num)) {
+      return Math.max(min, Math.min(max, num));
+    }
+  }
+  return fallback;
+}
+
+/**
+ * Single canonical background/ducking volume getter (`bgVolume`, falling back to `duckingVolume` / `bgDuckVolume`).
+ * @param {Object|null|undefined} settings
+ * @param {number} [fallback=0.40]
+ * @returns {number}
+ */
+function getCanonicalBgVolume(settings, fallback = DEFAULT_CANONICAL_VOICE_SETTINGS.audioMix.bgVolume) {
+  if (!settings || typeof settings !== 'object') return fallback;
+  return resolveBoundedNumber(
+    [settings.audioMix?.bgVolume, settings.bgVolume, settings.duckingVolume, settings.bgDuckVolume],
+    0,
+    2.0,
+    fallback
+  );
+}
+
+/**
+ * Single canonical Khmer narration volume getter.
+ * @param {Object|null|undefined} settings
+ * @param {number} [fallback=1.3]
+ * @returns {number}
+ */
+function getCanonicalKhmerVolume(settings, fallback = DEFAULT_CANONICAL_VOICE_SETTINGS.audioMix.khmerVolume) {
+  if (!settings || typeof settings !== 'object') return fallback;
+  return resolveBoundedNumber(
+    [settings.audioMix?.khmerVolume, settings.khmerVolume],
+    0,
+    3.0,
+    fallback
+  );
+}
+
+/**
+ * Normalizes flat legacy or grouped VoiceSettings into the 4 canonical groups
+ * (`audioMix`, `ttsDefaults`, `exportVideo`, `cleanBgm`), optionally preserving flat legacy aliases for compatibility.
+ * @param {Object|null|undefined} raw
+ * @param {{ preserveFlatLegacy?: boolean }} [options]
+ * @returns {Object}
+ */
+function normalizeVoiceSettings(raw = {}, options = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const preserveFlatLegacy = options.preserveFlatLegacy !== false;
+  const defMix = DEFAULT_CANONICAL_VOICE_SETTINGS.audioMix;
+  const defTts = DEFAULT_CANONICAL_VOICE_SETTINGS.ttsDefaults;
+  const defExp = DEFAULT_CANONICAL_VOICE_SETTINGS.exportVideo;
+  const defBgm = DEFAULT_CANONICAL_VOICE_SETTINGS.cleanBgm;
+
+  const srcMix = src.audioMix && typeof src.audioMix === 'object' ? src.audioMix : {};
+  const srcTts = src.ttsDefaults && typeof src.ttsDefaults === 'object' ? src.ttsDefaults : {};
+  const srcExp = src.exportVideo && typeof src.exportVideo === 'object' ? src.exportVideo : {};
+  const srcClean = src.cleanBgm && typeof src.cleanBgm === 'object' ? src.cleanBgm : {};
+
+  const bgVolume = getCanonicalBgVolume(src, defMix.bgVolume);
+  const khmerVolume = getCanonicalKhmerVolume(src, defMix.khmerVolume);
+
+  const audioMix = {
+    bgVolume,
+    khmerVolume,
+    enableCustomBgm: Boolean(srcMix.enableCustomBgm ?? src.enableCustomBgm ?? defMix.enableCustomBgm),
+    customBgmUrl: srcMix.customBgmUrl ?? src.customBgmUrl ?? defMix.customBgmUrl,
+    customBgmPath: srcMix.customBgmPath ?? src.customBgmPath ?? src.bgmPath ?? defMix.customBgmPath,
+    customBgmName: srcMix.customBgmName ?? src.customBgmName ?? defMix.customBgmName,
+    customBgmDuration: resolveBoundedNumber([srcMix.customBgmDuration, src.customBgmDuration], 0, 86400, defMix.customBgmDuration),
+  };
+
+  const ttsDefaults = {
+    voiceId: String(srcTts.voiceId || src.voiceId || src.defaultVoice || defTts.voiceId),
+    speed: normalizeSegmentSpeed(srcTts.speed ?? src.speed, null),
+    previewText: String(srcTts.previewText ?? src.previewText ?? defTts.previewText),
+  };
+
+  const rawZoom = srcExp.zoomScale ?? src.zoomScale ?? src.zoom;
+  const zoomScale = parseFloat(resolveBoundedNumber([rawZoom], 1.0, 1.15, defExp.zoomScale).toFixed(2));
+  const exportVideo = {
+    burnSubtitles: (srcExp.burnSubtitles ?? src.burnSubtitles) !== undefined ? Boolean(srcExp.burnSubtitles ?? src.burnSubtitles) : defExp.burnSubtitles,
+    subtitleColor: srcExp.subtitleColor ?? src.subtitleColor ?? defExp.subtitleColor,
+    subtitleSize: srcExp.subtitleSize ?? src.subtitleSize ?? defExp.subtitleSize,
+    aspectRatio: srcExp.aspectRatio ?? src.aspectRatio ?? defExp.aspectRatio,
+    verticalStyle: srcExp.verticalStyle ?? src.verticalStyle ?? defExp.verticalStyle,
+    enableMirrorFlip: Boolean(srcExp.enableMirrorFlip ?? src.enableMirrorFlip ?? defExp.enableMirrorFlip),
+    zoomScale,
+    enableColorGrade: Boolean(srcExp.enableColorGrade ?? src.enableColorGrade ?? defExp.enableColorGrade),
+    youtubeSafeAudio: Boolean(srcExp.youtubeSafeAudio ?? src.youtubeSafeAudio ?? defExp.youtubeSafeAudio),
+    enableWatermark: (srcExp.enableWatermark ?? src.enableWatermark) !== undefined ? Boolean(srcExp.enableWatermark ?? src.enableWatermark) : defExp.enableWatermark,
+    watermarkText: srcExp.watermarkText ?? src.watermarkText ?? defExp.watermarkText,
+    watermarkPosition: srcExp.watermarkPosition ?? src.watermarkPosition ?? defExp.watermarkPosition,
+    watermarkColor: srcExp.watermarkColor ?? src.watermarkColor ?? defExp.watermarkColor,
+    enableAntiTheft: Boolean(srcExp.enableAntiTheft ?? src.enableAntiTheft ?? defExp.enableAntiTheft),
+    marqueeText: srcExp.marqueeText ?? src.marqueeText ?? defExp.marqueeText,
+    marqueeSpeed: srcExp.marqueeSpeed ?? src.marqueeSpeed ?? defExp.marqueeSpeed,
+    marqueePosition: srcExp.marqueePosition ?? src.marqueePosition ?? defExp.marqueePosition,
+    marqueeTextColor: srcExp.marqueeTextColor ?? src.marqueeTextColor ?? defExp.marqueeTextColor,
+    antiTheftBgStyle: srcExp.antiTheftBgStyle ?? src.antiTheftBgStyle ?? defExp.antiTheftBgStyle,
+    antiTheftBlur: resolveBoundedNumber([srcExp.antiTheftBlur, src.antiTheftBlur], 0, 100, defExp.antiTheftBlur),
+    antiTheftHeight: srcExp.antiTheftHeight ?? src.antiTheftHeight ?? defExp.antiTheftHeight,
+    enableCornerMask: Boolean(srcExp.enableCornerMask ?? src.enableCornerMask ?? defExp.enableCornerMask),
+    cornerMaskText: srcExp.cornerMaskText ?? src.cornerMaskText ?? defExp.cornerMaskText,
+    cornerMaskStyle: srcExp.cornerMaskStyle ?? src.cornerMaskStyle ?? defExp.cornerMaskStyle,
+    cornerMaskPosition: srcExp.cornerMaskPosition ?? src.cornerMaskPosition ?? defExp.cornerMaskPosition,
+    cornerMaskWidth: resolveBoundedNumber([srcExp.cornerMaskWidth, src.cornerMaskWidth], 20, 2000, defExp.cornerMaskWidth),
+    cornerMaskHeight: resolveBoundedNumber([srcExp.cornerMaskHeight, src.cornerMaskHeight], 16, 1000, defExp.cornerMaskHeight),
+    cornerMaskOpacity: resolveBoundedNumber([srcExp.cornerMaskOpacity, src.cornerMaskOpacity], 0, 1, defExp.cornerMaskOpacity),
+    cornerMaskBlur: resolveBoundedNumber([srcExp.cornerMaskBlur, src.cornerMaskBlur], 0, 100, defExp.cornerMaskBlur),
+    cornerMaskOffsetX: resolveBoundedNumber([srcExp.cornerMaskOffsetX, src.cornerMaskOffsetX], 0, 500, defExp.cornerMaskOffsetX),
+    cornerMaskOffsetY: resolveBoundedNumber([srcExp.cornerMaskOffsetY, src.cornerMaskOffsetY], 0, 500, defExp.cornerMaskOffsetY),
+    cornerMaskXPercent: srcExp.cornerMaskXPercent ?? src.cornerMaskXPercent ?? defExp.cornerMaskXPercent,
+    cornerMaskYPercent: srcExp.cornerMaskYPercent ?? src.cornerMaskYPercent ?? defExp.cornerMaskYPercent,
+  };
+
+  const cleanBgmEnabledRaw = srcClean.enabled ?? src.enableDemucs ?? src.useDemucs;
+  const cleanBgm = {
+    enabled: cleanBgmEnabledRaw !== undefined ? Boolean(cleanBgmEnabledRaw) : defBgm.enabled,
+    preset: String(srcClean.preset || src.separationPreset || defBgm.preset),
+  };
+
+  if (!preserveFlatLegacy) {
+    return { audioMix, ttsDefaults, exportVideo, cleanBgm };
+  }
+
+  return {
+    ...src,
+    // Canonical grouped structure
+    audioMix,
+    ttsDefaults,
+    exportVideo,
+    cleanBgm,
+    // Flat compatibility mirrors synced with canonical groups
+    bgVolume: audioMix.bgVolume,
+    duckingVolume: audioMix.bgVolume,
+    khmerVolume: audioMix.khmerVolume,
+    enableCustomBgm: audioMix.enableCustomBgm,
+    customBgmUrl: audioMix.customBgmUrl,
+    customBgmPath: audioMix.customBgmPath,
+    customBgmName: audioMix.customBgmName,
+    customBgmDuration: audioMix.customBgmDuration,
+    voiceId: ttsDefaults.voiceId,
+    speed: src.speed !== undefined ? src.speed : ttsDefaults.speed,
+    previewText: ttsDefaults.previewText,
+    enableDemucs: cleanBgm.enabled,
+    separationPreset: cleanBgm.preset,
+    ...exportVideo,
+  };
+}
+
+/**
+ * Returns the strict 4-group canonical VoiceSettings object.
+ * @param {Object|null|undefined} raw
+ * @returns {CanonicalVoiceSettings}
+ */
+function toCanonicalVoiceSettings(raw = {}) {
+  return normalizeVoiceSettings(raw, { preserveFlatLegacy: false });
+}
+
+/**
+ * Extracts raw segment array from an episode regardless of container field (`segments`, `scriptData.segments`, `scriptSegments`).
+ * @param {Object|null|undefined} ep
+ * @returns {Array<Object>}
+ */
+function getEpisodeSegments(ep) {
+  if (!ep || typeof ep !== 'object') return [];
+  if (Array.isArray(ep.scriptData?.segments)) return ep.scriptData.segments;
+  if (Array.isArray(ep.segments)) return ep.segments;
+  if (Array.isArray(ep.scriptSegments)) return ep.scriptSegments;
+  return [];
+}
+
+/**
+ * Normalizes an episode object at read/write boundary.
+ * Populates canonical fields (`videoUrl`, `videoPath`, `fullAudioUrl`, `bgmAudioUrl`, `cleanBgmPath`,
+ * `separationPreset`, `audioGenerated`, `audioOutdated`, `isDemucsDone`) and normalizes segments
+ * without duplicating heavy segment arrays in split storage.
+ * @param {Object} raw
+ * @param {{ preserveLegacyAliases?: boolean }} [options]
+ * @returns {Object}
+ */
+function normalizeEpisode(raw = {}, options = {}) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const preserveLegacyAliases = options.preserveLegacyAliases !== false;
+
+  const id = String(raw.id || `ep_${raw.episodeNumber || 1}`);
+  const title = String(raw.title || raw.displayTitle || `ភាគទី ${raw.episodeNumber || 1} (EP${raw.episodeNumber || 1})`);
+  const videoUrl = raw.videoUrl || raw.video?.videoUrl || raw.video?.url || null;
+  const videoPath = raw.videoPath || raw.sourceVideoPath || raw.video?.videoPath || raw.video?.path || null;
+  const fullAudioUrl = raw.fullAudioUrl || raw.masterAudioUrl || null;
+  const bgmAudioUrl = raw.bgmAudioUrl || raw.cleanBgAudioUrl || raw.separatedBgAudioUrl || raw.noVocalsUrl || null;
+  const cleanBgmPath = raw.cleanBgmPath || raw.noVocalsPath || raw.separatedBgAudioPath || null;
+  const separationPreset = String(raw.separationPreset || raw.voiceSettings?.cleanBgm?.preset || 'turbo');
+  const audioOutdated = Boolean(raw.audioOutdated);
+  const audioGenerated = Boolean(raw.audioGenerated || (!audioOutdated && fullAudioUrl));
+  const isDemucsDone = Boolean(raw.isDemucsDone || raw.hasDemucs || raw.demucsDone || cleanBgmPath || bgmAudioUrl);
+
+  const rawSegments = getEpisodeSegments(raw);
+  const normalizedSegments = rawSegments
+    .filter((seg) => seg && typeof seg === 'object')
+    .map((seg, idx) => normalizeSegment(seg, idx, { preserveLegacyAliases }));
+
+  if (!preserveLegacyAliases) {
+    return {
+      id,
+      title,
+      videoUrl,
+      videoPath,
+      fullAudioUrl,
+      bgmAudioUrl,
+      cleanBgmPath,
+      separationPreset,
+      audioGenerated,
+      audioOutdated,
+      isDemucsDone,
+      segments: normalizedSegments.map((seg, idx) => toCanonicalSegment(seg, idx)),
+      ...(raw.voiceSettings ? { voiceSettings: toCanonicalVoiceSettings(raw.voiceSettings) } : {}),
+    };
+  }
+
+  const next = {
+    ...raw,
+    id,
+    title,
+    ...(videoUrl !== null ? { videoUrl } : {}),
+    ...(videoPath !== null ? { videoPath } : {}),
+    ...(fullAudioUrl !== null || raw.fullAudioUrl !== undefined ? { fullAudioUrl } : {}),
+    ...(bgmAudioUrl !== null ? { bgmAudioUrl } : {}),
+    ...(cleanBgmPath !== null ? { cleanBgmPath } : {}),
+    ...(raw.separationPreset !== undefined || isDemucsDone ? { separationPreset } : {}),
+    audioGenerated,
+    audioOutdated,
+    ...(raw.isDemucsDone !== undefined || isDemucsDone ? { isDemucsDone } : {}),
+  };
+
+  if (raw.voiceSettings && typeof raw.voiceSettings === 'object' && !Array.isArray(raw.voiceSettings)) {
+    next.voiceSettings = normalizeVoiceSettings(raw.voiceSettings, { preserveFlatLegacy: true });
+  }
+
+  // Keep segments inside scriptData.segments (single array on disk to avoid doubling split-storage size)
+  if (raw.scriptData && Array.isArray(raw.scriptData.segments)) {
+    next.scriptData = { ...raw.scriptData, segments: normalizedSegments };
+  } else if (Array.isArray(raw.segments) || Array.isArray(raw.scriptSegments)) {
+    next.scriptData = { ...(raw.scriptData || {}), segments: normalizedSegments };
+    delete next.segments;
+    delete next.scriptSegments;
+  }
+
+  return next;
+}
+
+const VOICE_SETTINGS_DRIFT_KEYS = [
+  'bgVolume', 'duckingVolume', 'bgDuckVolume', 'khmerVolume',
+  'enableDemucs', 'useDemucs', 'bgmPath', 'zoom', 'defaultVoice',
+  'audioMix', 'ttsDefaults', 'exportVideo', 'cleanBgm',
+];
+
+/**
+ * Lightweight, zero-bloat storage-boundary normalizer for Episode records.
+ * Migrates present legacy aliases into canonical keys while leaving sparse objects unbloated.
+ * @param {Object} raw
+ * @returns {Object}
+ */
+function normalizeEpisodeForStorage(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const next = { ...raw };
+
+  if (!next.videoUrl && (raw.video?.videoUrl || raw.video?.url)) {
+    next.videoUrl = raw.video.videoUrl || raw.video.url;
+  }
+  if (!next.videoPath && (raw.sourceVideoPath || raw.video?.videoPath || raw.video?.path)) {
+    next.videoPath = raw.sourceVideoPath || raw.video?.videoPath || raw.video?.path;
+  }
+  if (!next.fullAudioUrl && raw.masterAudioUrl) {
+    next.fullAudioUrl = raw.masterAudioUrl;
+  }
+  if (!next.bgmAudioUrl && (raw.cleanBgAudioUrl || raw.separatedBgAudioUrl || raw.noVocalsUrl)) {
+    next.bgmAudioUrl = raw.cleanBgAudioUrl || raw.separatedBgAudioUrl || raw.noVocalsUrl;
+  }
+  if (!next.cleanBgmPath && (raw.noVocalsPath || raw.separatedBgAudioPath)) {
+    next.cleanBgmPath = raw.noVocalsPath || raw.separatedBgAudioPath;
+  }
+  if (next.isDemucsDone === undefined && (raw.hasDemucs || raw.demucsDone || next.cleanBgmPath || next.bgmAudioUrl)) {
+    next.isDemucsDone = true;
+  }
+
+  if (raw.voiceSettings && typeof raw.voiceSettings === 'object' && !Array.isArray(raw.voiceSettings)) {
+    const hasDriftOrGroupedKeys = VOICE_SETTINGS_DRIFT_KEYS.some((k) => raw.voiceSettings[k] !== undefined);
+    if (hasDriftOrGroupedKeys) {
+      next.voiceSettings = normalizeVoiceSettings(raw.voiceSettings, { preserveFlatLegacy: true });
+    }
+  }
+
+  if (raw.scriptData && Array.isArray(raw.scriptData.segments)) {
+    let segChanged = false;
+    const normSegs = raw.scriptData.segments.map((seg) => {
+      const updated = normalizeSegmentForStorage(seg);
+      if (updated !== seg) segChanged = true;
+      return updated;
+    });
+    if (segChanged) {
+      next.scriptData = { ...raw.scriptData, segments: normSegs };
+    }
+  } else if (Array.isArray(raw.scriptSegments)) {
+    next.scriptData = {
+      ...(raw.scriptData || {}),
+      segments: raw.scriptSegments.filter((s) => s && typeof s === 'object').map(normalizeSegmentForStorage),
+    };
+    delete next.scriptSegments;
+  }
+
+  return next;
+}
+
+/**
+ * Returns a strict canonical Episode projection (with canonical `segments` array and grouped `voiceSettings`).
+ * @param {Object} raw
+ * @returns {CanonicalEpisode}
+ */
+function toCanonicalEpisode(raw = {}) {
+  return normalizeEpisode(raw, { preserveLegacyAliases: false });
+}
 
 /**
  * Extracts and determines the next available episode number for a series.
@@ -237,7 +649,7 @@ function sanitizeSeriesEpisodes(series) {
       }
     }
 
-    // 4. Ensure scriptData.segments contains zero null / non-object entries
+    // 4. Ensure scriptData.segments contains zero null / non-object entries and normalize canonical fields
     if (cloned.scriptData && Array.isArray(cloned.scriptData.segments)) {
       const deletedSegmentKeys = new Set(
         (Array.isArray(cloned.deletedSegmentKeys) ? cloned.deletedSegmentKeys : []).map(String)
@@ -258,7 +670,7 @@ function sanitizeSeriesEpisodes(series) {
       });
     }
 
-    sanitizedEpisodes.push(cloned);
+    sanitizedEpisodes.push(normalizeEpisodeForStorage(cloned));
   }
 
   series.episodes = sanitizedEpisodes;
@@ -266,6 +678,15 @@ function sanitizeSeriesEpisodes(series) {
 }
 
 module.exports = {
+  DEFAULT_CANONICAL_VOICE_SETTINGS,
+  getCanonicalBgVolume,
+  getCanonicalKhmerVolume,
+  normalizeVoiceSettings,
+  toCanonicalVoiceSettings,
+  getEpisodeSegments,
+  normalizeEpisode,
+  normalizeEpisodeForStorage,
+  toCanonicalEpisode,
   getNextAvailableEpisodeNumber,
   generateUniqueEpisodeId,
   createEpisode,

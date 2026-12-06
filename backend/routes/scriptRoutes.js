@@ -2,6 +2,7 @@ const express = require("express");
 const { validateKhmerAcknowledgment } = require("../utils/translationQuality");
 const fs = require("fs");
 const path = require("path");
+const { isSegmentSkipTts, getSegmentKhmerText } = require("../models/segmentModel");
 const { uploadsDir, getFileSha256, resolveMediaFile } = require("../utils/pathUtils");
 const {
   extractAllGeminiKeys,
@@ -119,7 +120,7 @@ router.post("/generate-script", async (req, res) => {
     let fileHash = null;
 
     if (resolvedVideoPath && fs.existsSync(resolvedVideoPath)) {
-      fileHash = getFileSha256(resolvedVideoPath);
+      fileHash = await getFileSha256(resolvedVideoPath);
       console.log(`[GenerateScript] Processing video [Mode: ${mode}, Model: ${modelName || "default"}, SHA-256: ${fileHash}]: ${resolvedVideoPath}`);
 
       const ext = path.extname(resolvedVideoPath).toLowerCase();
@@ -195,7 +196,7 @@ router.post("/generate-script", async (req, res) => {
           directController.abort();
         }
       };
-      req.on('close', onClientClose);
+      res.on('close', onClientClose);
 
       try {
         console.log(`[GenerateScript] 🚀 Running Clean 10-Stage Dubbing Pipeline (Mode: ${mode}, Model: ${modelName || "default"})...`);
@@ -220,7 +221,7 @@ router.post("/generate-script", async (req, res) => {
           forceRegen: isForce,
         });
       } finally {
-        req.off('close', onClientClose);
+        res.off('close', onClientClose);
         productionJobQueue.releaseEpisodeLock(cleanTargetSeries, cleanTargetEpisode, true, directJobId);
       }
     } else if (!rawVideoRef && promptText && promptText.trim()) {
@@ -456,13 +457,13 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
             const match = segmentMap.get(String(orig.id ?? orig.index));
             if (!match) return orig;
             if (targetOptions.smartReview) {
-              const currentText = String(orig.khmerTranslatedText || orig.khmerText || orig.khmer || "");
-              const reviewedText = String(match.khmerTranslatedText || match.khmerText || match.khmer || "");
+              const currentText = getSegmentKhmerText(orig);
+              const reviewedText = getSegmentKhmerText(match);
               const changed = currentText !== reviewedText;
               return {
                 ...orig,
-                ...(changed ? { originalKhmerText: orig.originalKhmerText || currentText, khmerTranslatedText: reviewedText, khmerText: reviewedText, khmer: reviewedText, textStatus: "retranslated", audioOutdated: true } : {}),
-                ...(match.skipTTS ? { skipTTS: true, audioOutdated: Boolean(orig.audioPath || orig.audioUrl || orig.audioFile || orig.audioOutdated) } : {}),
+                ...(changed ? { originalKhmerText: orig.originalKhmerText || currentText, textKh: reviewedText, khmerTranslatedText: reviewedText, khmerText: reviewedText, khmer: reviewedText, textStatus: "retranslated", audioOutdated: true } : {}),
+                ...(isSegmentSkipTts(match) ? { skipTts: true, audioOutdated: Boolean(orig.audioPath || orig.audioUrl || orig.audioFile || orig.audioOutdated) } : {}),
                 translationStyle: "compact",
                 compactReviewVersion: match.compactReviewVersion,
                 compactReviewedSource: match.compactReviewedSource,

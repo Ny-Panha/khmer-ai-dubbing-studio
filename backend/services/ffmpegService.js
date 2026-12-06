@@ -3,6 +3,8 @@ const os = require("os");
 const { getSafeThreads, applyBelowNormalPriority } = require("../utils/workerProcessUtils");
 const path = require("path");
 const fs = require("fs");
+const { isSegmentMuted, getSegmentStartSec, getSegmentEndSec } = require("../models/segmentModel");
+const { getCanonicalBgVolume, getCanonicalKhmerVolume } = require("../models/episodeModel");
 const audioSeparationService = require("./audioSeparationService");
 const {
   isAdClip,
@@ -188,7 +190,7 @@ function detectActualCustomCuts(validClips = [], totalDuration = 0) {
   return false;
 }
 
-function renderDubbedVideoWithDucking(options = {}) {
+async function renderDubbedVideoWithDucking(options = {}) {
   if (!options.__bypassVideoAds) {
     const rawClips = Array.isArray(options.videoClips) ? options.videoClips : [];
     const hasExistingAds = rawClips.some((c) => isAdClip(c));
@@ -207,8 +209,8 @@ function renderDubbedVideoWithDucking(options = {}) {
   const segments = options.segments || [];
   const outputVideoPath = options.outputVideoPath || options.outputPath;
   const soundMode = options.soundMode || "ducking";
-  const bgVolume = options.bgVolume ?? options.duckingVolume ?? 0.15;
-  const khmerVolume = options.khmerVolume ?? 1.3;
+  const bgVolume = getCanonicalBgVolume(options, 0.15);
+  const khmerVolume = getCanonicalKhmerVolume(options, 1.3);
   const burnSubtitles = options.burnSubtitles !== false;
   const subtitleOptions = options.subtitleOptions || (options.subtitlePath ? { assSubtitlePath: options.subtitlePath } : {});
   const subtitleStyle = subtitleOptions?.subtitleStyle || options?.subtitleStyle || "banner";
@@ -231,10 +233,9 @@ function renderDubbedVideoWithDucking(options = {}) {
   const onProgress = typeof options.onProgress === "function" ? options.onProgress : null;
   const expectedDurationSec = Number(options.expectedDurationSec) || 0;
 
-  return new Promise(async (resolve, reject) => {
-    if (!inputVideoPath || !fs.existsSync(inputVideoPath)) {
-      return reject(new Error(`រកមិនឃើញវីដេអូដើម៖ ${inputVideoPath}`));
-    }
+  if (!inputVideoPath || !fs.existsSync(inputVideoPath)) {
+    throw new Error(`រកមិនឃើញវីដេអូដើម៖ ${inputVideoPath}`);
+  }
 
     const outDir = outputVideoPath ? path.dirname(outputVideoPath) : os.tmpdir();
     if (outputVideoPath && !fs.existsSync(outDir)) {
@@ -261,7 +262,7 @@ function renderDubbedVideoWithDucking(options = {}) {
         console.log(`[FFmpegService] ✅ Demucs separation ready: ${separatedBgAudioPath} (cached: ${Boolean(sepRes.isCached)})`);
       } catch (demucsErr) {
         console.error(`[FFmpegService] ❌ Demucs vocal separation failed:`, demucsErr);
-        return reject(new Error(`AI Vocal Separation (Demucs) failed: ${demucsErr.message}. Rendering cancelled to protect audio quality.`));
+        throw new Error(`AI Vocal Separation (Demucs) failed: ${demucsErr.message}. Rendering cancelled to protect audio quality.`);
       }
     }
 
@@ -269,17 +270,17 @@ function renderDubbedVideoWithDucking(options = {}) {
     const hasValidMasterAudio = Boolean(activeMasterAudio && fs.existsSync(activeMasterAudio));
 
     const validSegments = segments
-      .filter((seg) => !seg.muted && !seg.isMuted && (hasValidMasterAudio || (seg.audioPath && fs.existsSync(seg.audioPath)) || (seg.audioFile && fs.existsSync(seg.audioFile))))
+      .filter((seg) => !isSegmentMuted(seg) && (hasValidMasterAudio || (seg.audioPath && fs.existsSync(seg.audioPath)) || (seg.audioFile && fs.existsSync(seg.audioFile))))
       .map((seg) => ({
         ...seg,
         audioPath: seg.audioPath || seg.audioFile,
-        startSeconds: Number(seg.startSeconds ?? seg.startSec ?? seg.audioStartSec ?? parseTimeToSec(seg.start, 0)),
-        endSeconds: Number(seg.endSeconds ?? seg.endSec ?? seg.audioEndSec ?? parseTimeToSec(seg.end, 0)),
-        duration: Number(seg.audioDuration ?? seg.duration ?? seg.audioDurationSec ?? 2.5),
+        startSeconds: getSegmentStartSec(seg, 0),
+        endSeconds: getSegmentEndSec(seg, 0),
+        duration: Number(seg.finalAudioDuration ?? seg.audioDurationSec ?? seg.audioDuration ?? seg.duration ?? 2.5),
       }));
 
     if (!hasValidMasterAudio && validSegments.length === 0 && !allowOriginalAudio) {
-      return reject(new Error("មិនមាន File សំឡេងខ្មែរ TTS សម្រាប់យកមក Mix ឡើយ!"));
+      throw new Error("មិនមាន File សំឡេងខ្មែរ TTS សម្រាប់យកមក Mix ឡើយ!");
     }
 
     const isOriginalPassthrough = Boolean(!hasValidMasterAudio && validSegments.length === 0 && allowOriginalAudio);
@@ -293,28 +294,23 @@ function renderDubbedVideoWithDucking(options = {}) {
         outDir,
         `.tmp_auto_master_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.mp3`
       );
-      createSynchronizedNarrationAudio(validSegments, autoMasterAudioPath)
-        .then((builtPath) => {
-          renderDubbedVideoWithDucking({
-            ...options,
-            separatedBgAudioPath,
-            masterAudioPath: builtPath,
-            fullAudioPath: builtPath,
-          })
-            .then((res) => {
-              try { if (fs.existsSync(builtPath)) fs.unlinkSync(builtPath); } catch (_) { }
-              resolve(res);
-            })
-            .catch((err) => {
-              try { if (fs.existsSync(builtPath)) fs.unlinkSync(builtPath); } catch (_) { }
-              reject(err);
-            });
-        })
-        .catch((autoSyncErr) => {
-          try { if (fs.existsSync(autoMasterAudioPath)) fs.unlinkSync(autoMasterAudioPath); } catch (_) { }
-          reject(new Error(`Failed to auto-assemble master narration audio for render: ${autoSyncErr.message}`));
+      let builtPath = null;
+      try {
+        builtPath = await createSynchronizedNarrationAudio(validSegments, autoMasterAudioPath);
+      } catch (autoSyncErr) {
+        try { if (fs.existsSync(autoMasterAudioPath)) fs.unlinkSync(autoMasterAudioPath); } catch (_) { }
+        throw new Error(`Failed to auto-assemble master narration audio for render: ${autoSyncErr.message}`);
+      }
+      try {
+        return await renderDubbedVideoWithDucking({
+          ...options,
+          separatedBgAudioPath,
+          masterAudioPath: builtPath,
+          fullAudioPath: builtPath,
         });
-      return;
+      } finally {
+        try { if (builtPath && fs.existsSync(builtPath)) fs.unlinkSync(builtPath); } catch (_) { }
+      }
     }
 
     console.log(
@@ -408,7 +404,7 @@ function renderDubbedVideoWithDucking(options = {}) {
 
         if (fightSfxOnly && safeBgVol > 0.005) {
           if (options.enableDemucs && !hasSeparatedSfx) {
-            return reject(new Error("AI Vocal Separation (Fight SFX) stem is missing. Rendering cancelled to prevent original Chinese dialogue leak."));
+            throw new Error("AI Vocal Separation (Fight SFX) stem is missing. Rendering cancelled to prevent original Chinese dialogue leak.");
           }
         }
         if (fightSfxOnly && safeBgVol > 0.005 && (hasSeparatedSfx || (!options.enableDemucs && videoHasAudio))) {
@@ -460,7 +456,7 @@ function renderDubbedVideoWithDucking(options = {}) {
         );
       } else {
         if (options.enableDemucs && !youtubeSafeAudio && soundMode !== "replace" && safeBgVol > 0.01) {
-          return reject(new Error("AI Vocal Separation (Demucs) stem is missing. Rendering cancelled to prevent original Chinese dialogue leak."));
+          throw new Error("AI Vocal Separation (Demucs) stem is missing. Rendering cancelled to prevent original Chinese dialogue leak.");
         }
         const rawBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(2.0, Number((bgVolume * 1.5).toFixed(2)));
         const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, rawBgNormal, validClips);
@@ -1038,23 +1034,24 @@ function renderDubbedVideoWithDucking(options = {}) {
     args.forEach((a, idx) => {
       if (a.length > 200) console.log(`[FFmpegService] ⚠️ Large Arg [${idx}] (${args[idx - 1] || ''}): len=${a.length}, start=${a.slice(0, 100)}`);
     });
-    let proc;
-    try {
-      proc = spawn(FFMPEG_PATH, args, {
-        stdio: ["ignore", "ignore", "pipe"],
-        windowsHide: true,
-      });
-      applyBelowNormalPriority(proc);
-    } catch (spawnErr) {
-      console.error(`[FFmpegService] ❌ Failed to spawn FFmpeg process:`, spawnErr);
-      if (tempAssPath && fs.existsSync(tempAssPath)) {
-        try { fs.unlinkSync(tempAssPath); } catch (_) { }
+    return await new Promise((resolve, reject) => {
+      let proc;
+      try {
+        proc = spawn(FFMPEG_PATH, args, {
+          stdio: ["ignore", "ignore", "pipe"],
+          windowsHide: true,
+        });
+        applyBelowNormalPriority(proc);
+      } catch (spawnErr) {
+        console.error(`[FFmpegService] ❌ Failed to spawn FFmpeg process:`, spawnErr);
+        if (tempAssPath && fs.existsSync(tempAssPath)) {
+          try { fs.unlinkSync(tempAssPath); } catch (_) { }
+        }
+        if (tempFilterScriptPath && fs.existsSync(tempFilterScriptPath)) {
+          try { fs.unlinkSync(tempFilterScriptPath); } catch (_) { }
+        }
+        return reject(new Error(`FFmpeg Spawn Failed: ${spawnErr.message}`));
       }
-      if (tempFilterScriptPath && fs.existsSync(tempFilterScriptPath)) {
-        try { fs.unlinkSync(tempFilterScriptPath); } catch (_) { }
-      }
-      return reject(new Error(`FFmpeg Spawn Failed: ${spawnErr.message}`));
-    }
     activeRenderProcess = proc;
     const regRecord = { proc, tempOutputPath: tempOutputVideoPath, interrupted: false, paused: false, cancelled: false };
     if (jobId) {

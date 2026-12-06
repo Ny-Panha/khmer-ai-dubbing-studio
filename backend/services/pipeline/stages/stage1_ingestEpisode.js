@@ -1,25 +1,18 @@
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
-
-function getFileSha256(filePath) {
-  try {
-    const fileBuffer = fs.readFileSync(filePath);
-    return crypto.createHash('sha256').update(fileBuffer).digest('hex');
-  } catch {
-    return null;
-  }
-}
+const { getFileSha256 } = require('../../../utils/pathUtils');
 
 function sanitizeIdentifier(id, fallback = 'default') {
   if (!id) return fallback;
   const cleaned = String(id)
     .replace(/[/\\?%*:|"<>~#&!$;^{}`\s]/g, '_')
+    .replace(/\.{2,}/g, '_')
     .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '')
+    .replace(/^[._]+|[._]+$/g, '')
     .trim();
-  return cleaned || fallback;
+  if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
+  return cleaned;
 }
 
 /**
@@ -64,7 +57,7 @@ async function ingestEpisode({
     }
   }
 
-  const fileHash = getFileSha256(videoPath);
+  const fileHash = await getFileSha256(videoPath);
   const jobId = `job_${Date.now()}_${uuidv4().substring(0, 8)}`;
 
   return {

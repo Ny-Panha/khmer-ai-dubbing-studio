@@ -4,6 +4,7 @@ const fs = require("fs");
 const { getSafeThreads, applyBelowNormalPriority } = require("../../utils/workerProcessUtils");
 const { createAbortError } = require("../../utils/asyncSemaphore");
 const { parseTimeToSec, toSrtTime } = require("../../models/timestampUtils");
+const { isSegmentMuted } = require("../../models/segmentModel");
 const {
   FFMPEG_PATH,
   ffmpeg,
@@ -64,7 +65,7 @@ async function hasUsableAudioStream(filePath) {
 }
 
 async function validateAudioSegments(segments) {
-  const candidates = segments.filter((seg) => seg && !seg.muted && !seg.isMuted);
+  const candidates = segments.filter((seg) => seg && !isSegmentMuted(seg));
   const valid = new Array(candidates.length);
   let cursor = 0;
   const worker = async () => {
@@ -1408,24 +1409,23 @@ function buildSegmentMixFilterChain(seg, nextOverlap = null, startMs = 0, prevOv
   return joinFilterParts(filters);
 }
 
-function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {}) {
-  return new Promise(async (resolve, reject) => {
-    if (!segments || segments.length === 0) {
-      return reject(new Error("No segments provided for synchronization"));
-    }
-    const validSegs = await validateAudioSegments(segments);
-    if (validSegs.length === 0) {
-      return reject(new Error("No valid audio files found for segments"));
-    }
-    const outDir = path.dirname(outputAudioPath);
-    if (!fs.existsSync(outDir)) {
-      fs.mkdirSync(outDir, { recursive: true });
-    }
-    const tempOutputPath = path.join(
-      outDir,
-      `.tmp_sync_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.mp3`
-    );
-    const safeTempPath = getSafeCliPath(tempOutputPath);
+async function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {}) {
+  if (!segments || segments.length === 0) {
+    throw new Error("No segments provided for synchronization");
+  }
+  const validSegs = await validateAudioSegments(segments);
+  if (validSegs.length === 0) {
+    throw new Error("No valid audio files found for segments");
+  }
+  const outDir = path.dirname(outputAudioPath);
+  if (!fs.existsSync(outDir)) {
+    fs.mkdirSync(outDir, { recursive: true });
+  }
+  const tempOutputPath = path.join(
+    outDir,
+    `.tmp_sync_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.mp3`
+  );
+  const safeTempPath = getSafeCliPath(tempOutputPath);
 
     const finalizeAtomicSwap = () => {
       try {
@@ -1469,25 +1469,27 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
       filters.push("alimiter=limit=0.95");
       if (startMs > 0) filters.push(`adelay=${startMs}|${startMs}`);
       const filterGraph = joinFilterParts(filters);
-      return addAudioInput(ffmpeg(), validSegs[0].audioPath)
-        .audioFilters([filterGraph])
-        .audioCodec("libmp3lame")
-        .audioFrequency(44100)
-        .audioChannels(2)
-        .audioBitrate("192k")
-        .output(safeTempPath)
-        .on("end", () => {
-          finalizeAtomicSwap();
-          resolve(outputAudioPath);
-        })
-        .on("error", (err) => {
-          console.error(`[FFmpegService] Single-segment filtergraph failed: ${filterGraph}`);
-          if (fs.existsSync(tempOutputPath)) {
-            try { fs.unlinkSync(tempOutputPath); } catch (_) {}
-          }
-          reject(err);
-        })
-        .run();
+      return await new Promise((resolve, reject) => {
+        addAudioInput(ffmpeg(), validSegs[0].audioPath)
+          .audioFilters([filterGraph])
+          .audioCodec("libmp3lame")
+          .audioFrequency(44100)
+          .audioChannels(2)
+          .audioBitrate("192k")
+          .output(safeTempPath)
+          .on("end", () => {
+            finalizeAtomicSwap();
+            resolve(outputAudioPath);
+          })
+          .on("error", (err) => {
+            console.error(`[FFmpegService] Single-segment filtergraph failed: ${filterGraph}`);
+            if (fs.existsSync(tempOutputPath)) {
+              try { fs.unlinkSync(tempOutputPath); } catch (_) {}
+            }
+            reject(err);
+          })
+          .run();
+      });
     }
 
     // Helper: Re-verify segment audio file right before spawning FFmpeg.
@@ -1668,11 +1670,11 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
         // Direct Single Pass
         const singleOut = await mixBatch(preparedAllSegs, tempOutputPath, false);
         if (!singleOut) {
-          return reject(new Error("No valid audio files remained during synchronization"));
+          throw new Error("No valid audio files remained during synchronization");
         }
         finalizeAtomicSwap();
         console.log(`[FFmpegService] 🎙️ Master Narration បាន Sync រួចរាល់ (${preparedAllSegs.length} segments | Smooth Crossfade active)`);
-        return resolve(outputAudioPath);
+        return outputAudioPath;
       }
 
       // Hierarchical Batching (Prevents Windows ENAMETOOLONG CLI Limit for hundreds of clips)
@@ -1690,7 +1692,7 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
       }
 
       if (intermediateChunkPaths.length === 0) {
-        return reject(new Error("No valid audio batches remained during synchronization"));
+        throw new Error("No valid audio batches remained during synchronization");
       }
 
       // Final mix of intermediate batch WAVs into single 44.1kHz stereo MP3
@@ -1750,15 +1752,14 @@ function createSynchronizedNarrationAudio(segments, outputAudioPath, options = {
           });
         } catch (_) {}
       }
-      resolve(outputAudioPath);
+      return outputAudioPath;
     } catch (err) {
       if (fs.existsSync(tempOutputPath)) {
         try { fs.unlinkSync(tempOutputPath); } catch (_) {}
       }
       console.error(`[FFmpegService] ❌ createSynchronizedNarrationAudio error:`, err.message);
-      reject(new Error(`FFmpeg Audio Sync Error: ${err.message}`));
+      throw new Error(`FFmpeg Audio Sync Error: ${err.message}`);
     }
-  });
 }
 
 

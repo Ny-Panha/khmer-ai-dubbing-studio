@@ -41,19 +41,30 @@ const {
 
 const router = express.Router();
 
+// Allowed media extensions (strictly allowlisted to block active content such as .html/.svg/.js)
+const ALLOWED_VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv"]);
+const ALLOWED_BGM_EXTENSIONS = new Set([".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac", ".mp4", ".webm"]);
+const ALLOWED_UPLOAD_EXTENSIONS = new Set([...ALLOWED_VIDEO_EXTENSIONS, ...ALLOWED_BGM_EXTENSIONS]);
+
+function sanitizeAllowedExtension(filename, allowedSet, fallbackExt) {
+  const ext = path.extname(String(filename || "").trim()).toLowerCase();
+  return allowedSet.has(ext) ? ext : fallbackExt;
+}
+
 // Multer storage and file validation
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, uploadsDir),
   filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase() || ".mp4";
+    const ext = sanitizeAllowedExtension(file.originalname, ALLOWED_UPLOAD_EXTENSIONS, ".bin");
     cb(null, `temp_upload_${Date.now()}_${uuidv4().substring(0, 8)}${ext}`);
   },
 });
 
 const fileFilter = (req, file, cb) => {
-  const allowedExtensions = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv"];
-  const ext = path.extname(file.originalname).toLowerCase();
-  if (file.mimetype.startsWith("video/") || allowedExtensions.includes(ext)) {
+  const ext = path.extname(file.originalname || "").toLowerCase();
+  const mime = String(file.mimetype || "").toLowerCase();
+  const isAllowedMime = mime.startsWith("video/") || mime === "application/octet-stream" || mime === "";
+  if (ALLOWED_VIDEO_EXTENSIONS.has(ext) && isAllowedMime) {
     cb(null, true);
   } else {
     cb(new Error("Invalid file type: Please upload a valid video file (.mp4, .mov, .mkv, .webm)"));
@@ -505,7 +516,7 @@ router.put("/video-edit-settings", (req, res) => {
  * Video upload endpoint
  */
 router.post("/upload", (req, res) => {
-  upload.single("video")(req, res, (err) => {
+  upload.single("video")(req, res, async (err) => {
     if (err instanceof multer.MulterError) {
       if (err.code === "LIMIT_FILE_SIZE") {
         return res.status(400).json({ error: "Video file too large: Maximum size is 5GB" });
@@ -519,57 +530,61 @@ router.post("/upload", (req, res) => {
       return res.status(400).json({ error: "No video file provided" });
     }
 
-    // Preserve exact original Khmer filename and display title
-    const rawOriginalName = req.body?.originalFilename || decodeMultipartFilename(req.file.originalname);
-    const safeOriginalFilename = rawOriginalName.trim();
-    const safeDisplayTitle = (req.body?.displayTitle && typeof req.body.displayTitle === "string" && req.body.displayTitle.trim())
-      ? req.body.displayTitle.trim()
-      : safeOriginalFilename.replace(/\.[^/.]+$/, "").trim();
-
-    const rawProjectName = req.body?.projectName || req.body?.seriesId || safeOriginalFilename;
-    const rawEpisodeId = req.body?.episodeId || null;
-    const rawSeriesId = req.body?.seriesId || null;
-    const { videoDir, cleanName, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(rawProjectName, rawEpisodeId, rawSeriesId);
-    const ext = path.extname(safeOriginalFilename).toLowerCase() || ".mp4";
-    const targetFileName = isEpisode ? `${cleanEpisode}_source${ext}` : `${cleanName}_source${ext}`;
-    const targetFilePath = path.join(videoDir, targetFileName);
-
     try {
-      if (fs.existsSync(targetFilePath)) {
-        fs.unlinkSync(targetFilePath);
-      }
-      fs.renameSync(req.file.path, targetFilePath);
-    } catch {
-      fs.copyFileSync(req.file.path, targetFilePath);
+      // Preserve exact original Khmer filename and display title
+      const rawOriginalName = req.body?.originalFilename || decodeMultipartFilename(req.file.originalname);
+      const safeOriginalFilename = rawOriginalName.trim();
+      const safeDisplayTitle = (req.body?.displayTitle && typeof req.body.displayTitle === "string" && req.body.displayTitle.trim())
+        ? req.body.displayTitle.trim()
+        : safeOriginalFilename.replace(/\.[^/.]+$/, "").trim();
+
+      const rawProjectName = req.body?.projectName || req.body?.seriesId || safeOriginalFilename;
+      const rawEpisodeId = req.body?.episodeId || null;
+      const rawSeriesId = req.body?.seriesId || null;
+      const { videoDir, cleanName, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(rawProjectName, rawEpisodeId, rawSeriesId);
+      const ext = sanitizeAllowedExtension(decodeMultipartFilename(req.file.originalname), ALLOWED_VIDEO_EXTENSIONS, ".mp4");
+      const targetFileName = isEpisode ? `${cleanEpisode}_source${ext}` : `${cleanName}_source${ext}`;
+      const targetFilePath = path.join(videoDir, targetFileName);
+
       try {
-        fs.unlinkSync(req.file.path);
-      } catch {}
+        if (fs.existsSync(targetFilePath)) {
+          fs.unlinkSync(targetFilePath);
+        }
+        fs.renameSync(req.file.path, targetFilePath);
+      } catch {
+        fs.copyFileSync(req.file.path, targetFilePath);
+        try {
+          fs.unlinkSync(req.file.path);
+        } catch {}
+      }
+
+      const relVideoPath = isEpisode
+        ? `projects/${cleanSeries}/episodes/${cleanEpisode}/video/${targetFileName}`
+        : `projects/${cleanName}/video/${targetFileName}`;
+      const videoUrl = `/uploads/${relVideoPath}`;
+      const fileHash = await getFileSha256(targetFilePath);
+      console.log(`[Upload] Drama Project: ${cleanSeries}${isEpisode ? ` [Episode: ${cleanEpisode}]` : ""}, Title: ${safeDisplayTitle}, File: ${targetFileName}, Size: ${(req.file.size / (1024 * 1024)).toFixed(2)} MB, SHA-256: ${fileHash}`);
+
+      res.json({
+        success: true,
+        projectName: cleanSeries,
+        seriesId: cleanSeries,
+        episodeId: cleanEpisode,
+        isEpisode,
+        videoId: relVideoPath,
+        videoPath: targetFilePath,
+        videoUrl,
+        fileName: safeOriginalFilename,
+        originalFilename: safeOriginalFilename,
+        displayTitle: safeDisplayTitle,
+        storageFilename: targetFileName,
+        size: (req.file.size / (1024 * 1024)).toFixed(1) + " MB",
+        sizeBytes: req.file.size,
+        sha256: fileHash,
+      });
+    } catch (saveErr) {
+      res.status(500).json({ success: false, error: saveErr.message });
     }
-
-    const relVideoPath = isEpisode
-      ? `projects/${cleanSeries}/episodes/${cleanEpisode}/video/${targetFileName}`
-      : `projects/${cleanName}/video/${targetFileName}`;
-    const videoUrl = `/uploads/${relVideoPath}`;
-    const fileHash = getFileSha256(targetFilePath);
-    console.log(`[Upload] Drama Project: ${cleanSeries}${isEpisode ? ` [Episode: ${cleanEpisode}]` : ""}, Title: ${safeDisplayTitle}, File: ${targetFileName}, Size: ${(req.file.size / (1024 * 1024)).toFixed(2)} MB, SHA-256: ${fileHash}`);
-
-    res.json({
-      success: true,
-      projectName: cleanSeries,
-      seriesId: cleanSeries,
-      episodeId: cleanEpisode,
-      isEpisode,
-      videoId: relVideoPath,
-      videoPath: targetFilePath,
-      videoUrl,
-      fileName: safeOriginalFilename,
-      originalFilename: safeOriginalFilename,
-      displayTitle: safeDisplayTitle,
-      storageFilename: targetFileName,
-      size: (req.file.size / (1024 * 1024)).toFixed(1) + " MB",
-      sizeBytes: req.file.size,
-      sha256: fileHash,
-    });
   });
 });
 
@@ -669,7 +684,7 @@ router.post(["/upload-sponsor-video", "/sponsor/upload"], (req, res) => {
       }
 
       const decodedOriginalName = decodeMultipartFilename(req.file.originalname || "sponsor_ad.mp4").trim();
-      const ext = path.extname(decodedOriginalName).toLowerCase() || ".mp4";
+      const ext = sanitizeAllowedExtension(decodedOriginalName, ALLOWED_VIDEO_EXTENSIONS, ".mp4");
       const targetFileName = `sponsor_${Date.now()}_${uuidv4().substring(0, 8)}${ext}`;
       const targetFilePath = path.join(sponsorDir, targetFileName);
 
@@ -704,10 +719,10 @@ router.post(["/upload-sponsor-video", "/sponsor/upload"], (req, res) => {
 const bgmUpload = multer({
   storage,
   fileFilter: (req, file, cb) => {
-    const allowedAudioExts = [".mp3", ".wav", ".m4a", ".ogg", ".aac", ".flac", ".mp4", ".webm"];
     const ext = path.extname(file.originalname || "").toLowerCase();
     const mime = String(file.mimetype || "").toLowerCase();
-    if (mime.startsWith("audio/") || mime.startsWith("video/") || allowedAudioExts.includes(ext)) {
+    const isAllowedMime = mime.startsWith("audio/") || mime.startsWith("video/") || mime === "application/octet-stream" || mime === "";
+    if (ALLOWED_BGM_EXTENSIONS.has(ext) && isAllowedMime) {
       cb(null, true);
     } else {
       cb(new Error("សូមជ្រើសរើសឯកសារភ្លេង (.mp3, .wav, .m4a, .ogg, .aac, .flac)"));
@@ -735,7 +750,7 @@ router.post(["/upload-custom-bgm", "/bgm/upload"], (req, res) => {
       }
 
       const rawOriginalName = decodeMultipartFilename(req.file.originalname || "Custom_BGM.mp3").trim();
-      const ext = path.extname(rawOriginalName).toLowerCase() || ".mp3";
+      const ext = sanitizeAllowedExtension(rawOriginalName, ALLOWED_BGM_EXTENSIONS, ".mp3");
       const targetFileName = `custom_bgm_${Date.now()}_${uuidv4().substring(0, 8)}${ext}`;
       const targetFilePath = path.join(bgmDir, targetFileName);
 

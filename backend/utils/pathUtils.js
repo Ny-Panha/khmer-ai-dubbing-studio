@@ -8,15 +8,23 @@ if (!fs.existsSync(uploadsDir)) {
 }
 
 /**
- * Computes SHA-256 hash of a file for caching and integrity checks
+ * Computes SHA-256 hash of a file using streaming I/O (prevents OOM / event-loop freeze on multi-GB videos)
+ * @param {string} filePath
+ * @returns {Promise<string|null>}
  */
 function getFileSha256(filePath) {
-  try {
-    const fileBuffer = fs.readFileSync(filePath);
-    return crypto.createHash("sha256").update(fileBuffer).digest("hex");
-  } catch {
-    return null;
-  }
+  return new Promise((resolve) => {
+    if (!filePath || typeof filePath !== "string") return resolve(null);
+    try {
+      const hash = crypto.createHash("sha256");
+      const stream = fs.createReadStream(filePath);
+      stream.on("data", (chunk) => hash.update(chunk));
+      stream.on("end", () => resolve(hash.digest("hex")));
+      stream.on("error", () => resolve(null));
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 /**
@@ -119,21 +127,25 @@ function sanitizeProjectName(name) {
     .replace(/\p{Extended_Pictographic}/gu, "")
     .replace(/[\uD800-\uDFFF]/g, "")
     .replace(/[/\\?%*:|"<>~#&!$;^{}`]/g, "_")
+    .replace(/\.{2,}/g, "_")
     .replace(/\s+/g, "_")
     .replace(/_+/g, "_")
-    .replace(/^_+|_+$/g, "")
+    .replace(/^[._]+|[._]+$/g, "")
     .trim();
-  return cleaned || "drama_project";
+  if (!cleaned || cleaned === "." || cleaned === "..") return "drama_project";
+  return cleaned;
 }
 
 function sanitizeEpisodeId(id) {
   if (!id) return "ep_1";
   const cleaned = String(id)
     .replace(/[/\\?%*:|"<>~#&!$;^{}`\s]/g, "_")
+    .replace(/\.{2,}/g, "_")
     .replace(/_+/g, "_")
-    .replace(/^_+|_+$/g, "")
+    .replace(/^[._]+|[._]+$/g, "")
     .trim();
-  return cleaned || "ep_1";
+  if (!cleaned || cleaned === "." || cleaned === "..") return "ep_1";
+  return cleaned;
 }
 
 /**
@@ -198,24 +210,43 @@ function ensureProjectDirs(projectName, episodeId = null, seriesId = null) {
 }
 
 /**
- * Robust media resolver: finds media files in project subdirectories, episode directories, or uploads root
+ * Robust media resolver: finds media files strictly inside uploadsDir (prevents path traversal)
  */
 function resolveMediaFile(filePathOrRel) {
-  if (!filePathOrRel) return null;
-  const cleanInput = String(filePathOrRel).split("?")[0].split("#")[0];
-  if (path.isAbsolute(cleanInput) && fs.existsSync(cleanInput)) {
-    return cleanInput;
+  if (!filePathOrRel || typeof filePathOrRel !== "string") return null;
+  const cleanInput = String(filePathOrRel).split("?")[0].split("#")[0].trim();
+  if (!cleanInput || cleanInput.includes("\0")) return null;
+
+  const isUploadsUrl = /^[/\\]uploads[/\\]/i.test(cleanInput);
+  if (!isUploadsUrl && path.isAbsolute(cleanInput)) {
+    if (isSafeUploadPath(cleanInput, uploadsDir) && fs.existsSync(cleanInput)) {
+      return cleanInput;
+    }
+    return null;
   }
+
   const normRel = cleanInput.replace(/^[/\\]?uploads[/\\]?/i, "");
-  const directInUploads = path.join(uploadsDir, normRel);
-  if (fs.existsSync(directInUploads)) return directInUploads;
+  if (!normRel || /(^|[/\\])\.\.([/\\]|$)/.test(normRel)) {
+    return null;
+  }
 
-  const rawInUploads = path.join(uploadsDir, cleanInput);
-  if (fs.existsSync(rawInUploads)) return rawInUploads;
+  const directInUploads = path.resolve(uploadsDir, normRel);
+  if (isSafeUploadPath(directInUploads, uploadsDir) && fs.existsSync(directInUploads)) {
+    return directInUploads;
+  }
 
-  const cleanBase = path.basename(cleanInput);
+  const rawInUploads = path.resolve(uploadsDir, cleanInput.replace(/^[/\\]+/, ""));
+  if (isSafeUploadPath(rawInUploads, uploadsDir) && fs.existsSync(rawInUploads)) {
+    return rawInUploads;
+  }
+
+  const cleanBase = path.basename(normRel);
+  if (!cleanBase || cleanBase === "." || cleanBase === ".." || cleanBase.startsWith(".")) {
+    return isSafeUploadPath(directInUploads, uploadsDir) ? directInUploads : null;
+  }
+
   const inRoot = path.join(uploadsDir, cleanBase);
-  if (fs.existsSync(inRoot)) return inRoot;
+  if (isSafeUploadPath(inRoot, uploadsDir) && fs.existsSync(inRoot)) return inRoot;
 
   // Search projects directory (including episode subdirectories)
   const projectsDir = path.join(uploadsDir, "projects");
@@ -232,7 +263,7 @@ function resolveMediaFile(filePathOrRel) {
             path.join(seriesPath, cleanBase),
           ];
           for (const tp of directPaths) {
-            if (fs.existsSync(tp)) return tp;
+            if (isSafeUploadPath(tp, uploadsDir) && fs.existsSync(tp)) return tp;
           }
 
           // Check episodes subdirectories
@@ -249,7 +280,7 @@ function resolveMediaFile(filePathOrRel) {
                   path.join(epPath, cleanBase),
                 ];
                 for (const etp of epTestPaths) {
-                  if (fs.existsSync(etp)) return etp;
+                  if (isSafeUploadPath(etp, uploadsDir) && fs.existsSync(etp)) return etp;
                 }
               }
             }
@@ -258,32 +289,55 @@ function resolveMediaFile(filePathOrRel) {
       }
     } catch {}
   }
-  return directInUploads;
+  return isSafeUploadPath(directInUploads, uploadsDir) ? directInUploads : null;
 }
 
 async function resolveMediaFileAsync(filePathOrRel) {
-  if (!filePathOrRel) return null;
-  const cleanInput = String(filePathOrRel).split("?")[0].split("#")[0];
+  if (!filePathOrRel || typeof filePathOrRel !== "string") return null;
+  const cleanInput = String(filePathOrRel).split("?")[0].split("#")[0].trim();
+  if (!cleanInput || cleanInput.includes("\0")) return null;
+
   const exists = async (target) => {
     try { await fs.promises.access(target); return true; } catch (err) {
       if (err.code === "ENOENT") return false;
       throw err;
     }
   };
-  if (path.isAbsolute(cleanInput) && await exists(cleanInput)) return cleanInput;
+
+  const isUploadsUrl = /^[/\\]uploads[/\\]/i.test(cleanInput);
+  if (!isUploadsUrl && path.isAbsolute(cleanInput)) {
+    if (await isSafeUploadPathAsync(cleanInput, uploadsDir) && await exists(cleanInput)) {
+      return cleanInput;
+    }
+    return null;
+  }
+
   const normRel = cleanInput.replace(/^[/\\]?uploads[/\\]?/i, "");
-  const directInUploads = path.join(uploadsDir, normRel);
-  if (await exists(directInUploads)) return directInUploads;
-  const rawInUploads = path.join(uploadsDir, cleanInput);
-  if (await exists(rawInUploads)) return rawInUploads;
-  const cleanBase = path.basename(cleanInput);
+  if (!normRel || /(^|[/\\])\.\.([/\\]|$)/.test(normRel)) {
+    return null;
+  }
+
+  const directInUploads = path.resolve(uploadsDir, normRel);
+  const directSafe = await isSafeUploadPathAsync(directInUploads, uploadsDir);
+  if (directSafe && await exists(directInUploads)) return directInUploads;
+
+  const rawInUploads = path.resolve(uploadsDir, cleanInput.replace(/^[/\\]+/, ""));
+  if (await isSafeUploadPathAsync(rawInUploads, uploadsDir) && await exists(rawInUploads)) {
+    return rawInUploads;
+  }
+
+  const cleanBase = path.basename(normRel);
+  if (!cleanBase || cleanBase === "." || cleanBase === ".." || cleanBase.startsWith(".")) {
+    return directSafe ? directInUploads : null;
+  }
+
   const inRoot = path.join(uploadsDir, cleanBase);
-  if (await exists(inRoot)) return inRoot;
+  if (await isSafeUploadPathAsync(inRoot, uploadsDir) && await exists(inRoot)) return inRoot;
 
   const projectsDir = path.join(uploadsDir, "projects");
   let items;
   try { items = await fs.promises.readdir(projectsDir, { withFileTypes: true }); } catch (err) {
-    if (err.code === "ENOENT") return directInUploads;
+    if (err.code === "ENOENT") return directSafe ? directInUploads : null;
     throw err;
   }
   for (const item of items) {
@@ -291,7 +345,7 @@ async function resolveMediaFileAsync(filePathOrRel) {
     const seriesPath = path.join(projectsDir, item.name);
     for (const folder of ["video", "audio", "subtitles", ""]) {
       const target = path.join(seriesPath, folder, cleanBase);
-      if (await exists(target)) return target;
+      if (await isSafeUploadPathAsync(target, uploadsDir) && await exists(target)) return target;
     }
     const epSubdir = path.join(seriesPath, "episodes");
     let epItems;
@@ -304,11 +358,11 @@ async function resolveMediaFileAsync(filePathOrRel) {
       const epPath = path.join(epSubdir, epItem.name);
       for (const folder of ["video", "audio", "subtitles", ""]) {
         const target = path.join(epPath, folder, cleanBase);
-        if (await exists(target)) return target;
+        if (await isSafeUploadPathAsync(target, uploadsDir) && await exists(target)) return target;
       }
     }
   }
-  return directInUploads;
+  return directSafe ? directInUploads : null;
 }
 
 /**

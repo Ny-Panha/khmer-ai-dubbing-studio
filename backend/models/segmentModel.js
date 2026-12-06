@@ -18,6 +18,330 @@ const {
 const { hasChineseCharacters } = require('../utils/pinyinSpeakerUtils');
 
 /**
+ * Canonical Segment Data Schema (Single Source of Truth — Phase 2B)
+ *
+ * @typedef {Object} CanonicalSegment
+ * @property {string} id - Stable segment identifier
+ * @property {number} startSec - Segment start timestamp in seconds
+ * @property {number} endSec - Segment end timestamp in seconds
+ * @property {string} textZh - Source Chinese dialogue / subtitle text
+ * @property {string} textKh - Translated Khmer dialogue text
+ * @property {string} speaker - Speaker display name
+ * @property {string} voiceId - Canonical TTS voice ID (e.g. 'km-KH-PisethNeural')
+ * @property {'male'|'female'|'unknown'} gender - Canonical lowercase gender
+ * @property {number} speed - Canonical numeric playback speed (0.5–2.5)
+ * @property {number} baseAudioDurationSec - Unstretched 1.0x TTS audio duration in seconds
+ * @property {number} finalAudioDuration - Effective playback audio duration in seconds
+ * @property {string|null} audioUrl - Web-served `/uploads/...` URL for segment audio
+ * @property {string|null} audioPath - Local/relative storage path for segment audio
+ * @property {boolean} muted - Whether segment voice audio is muted
+ * @property {boolean} skipTts - Whether segment is non-speech and should skip TTS
+ * @property {boolean} audioOutdated - Whether segment audio needs regeneration
+ * @property {number} trackRow - Timeline voice lane row index (0-based)
+ */
+
+/**
+ * Single helper to check if a segment is muted across canonical (`muted`) and legacy (`isMuted`) fields.
+ * @param {Object|null|undefined} seg
+ * @returns {boolean}
+ */
+function isSegmentMuted(seg) {
+  return Boolean(seg && (seg.muted === true || seg.isMuted === true));
+}
+
+/**
+ * Single helper to check if a segment skips TTS across canonical (`skipTts`) and legacy (`skipTTS`) fields.
+ * @param {Object|null|undefined} seg
+ * @returns {boolean}
+ */
+function isSegmentSkipTts(seg) {
+  return Boolean(
+    seg && (
+      seg.skipTts === true ||
+      seg.skipTTS === true ||
+      seg.ttsStatus === 'skipped_non_speech' ||
+      seg.status === 'skipped_non_speech'
+    )
+  );
+}
+
+/**
+ * Unified segment start time getter (seconds), reading canonical `startSec` first then legacy aliases.
+ * @param {Object|null|undefined} seg
+ * @param {number} [fallback=0]
+ * @returns {number}
+ */
+function getSegmentStartSec(seg, fallback = 0) {
+  if (!seg || typeof seg !== 'object') return fallback;
+  const raw = seg.startSec ?? seg.startSeconds ?? seg.audioStartSec ?? seg.startTime ?? seg.start;
+  return parseTimeToSec(raw, fallback);
+}
+
+/**
+ * Unified segment end time getter (seconds), reading canonical `endSec` first then legacy aliases.
+ * @param {Object|null|undefined} seg
+ * @param {number} [fallback=0]
+ * @returns {number}
+ */
+function getSegmentEndSec(seg, fallback = 0) {
+  if (!seg || typeof seg !== 'object') return fallback;
+  const raw = seg.endSec ?? seg.endSeconds ?? seg.audioEndSec ?? seg.endTime ?? seg.end;
+  return parseTimeToSec(raw, fallback);
+}
+
+/**
+ * Unified source Chinese text getter across canonical (`textZh`) and legacy aliases.
+ * @param {Object|null|undefined} seg
+ * @returns {string}
+ */
+function getSegmentChineseText(seg) {
+  if (!seg || typeof seg !== 'object') return '';
+  const raw = seg.textZh ?? seg.originalChineseText ?? seg.chineseText ?? seg.originalText ?? seg.original ?? seg.sourceText ?? '';
+  return String(raw || '').trim();
+}
+
+/**
+ * Unified translated Khmer text getter across canonical (`textKh`) and legacy aliases.
+ * @param {Object|null|undefined} seg
+ * @returns {string}
+ */
+function getSegmentKhmerText(seg) {
+  if (!seg || typeof seg !== 'object') return '';
+  const raw = seg.textKh ?? seg.khmerText ?? seg.khmerTranslatedText ?? seg.khmer ?? seg.khmer_dialogue ?? '';
+  return String(raw || '').trim();
+}
+
+/**
+ * Normalizes segment gender to canonical lowercase `'male' | 'female' | 'unknown'`.
+ * @param {string|null|undefined} rawGender
+ * @returns {'male'|'female'|'unknown'}
+ */
+function normalizeSegmentGender(rawGender) {
+  const token = String(rawGender || '').trim().toLowerCase();
+  if (token === 'female' || token === 'f') return 'female';
+  if (token === 'male' || token === 'm') return 'male';
+  return 'unknown';
+}
+
+/**
+ * Normalizes segment playback speed to a canonical numeric multiplier (0.5–2.5).
+ * Preserves baked auto-fit speed (`audioFileSpeed` / `appliedSpeed`) when `speed` is `'normal'` or unset.
+ * @param {number|string|null|undefined} rawSpeed
+ * @param {Object} [seg]
+ * @returns {number}
+ */
+function normalizeSegmentSpeed(rawSpeed, seg = null) {
+  const baked = Number(seg?.audioFileSpeed ?? seg?.appliedSpeed);
+  const fileFallback = Number.isFinite(baked) && baked > 0 && !seg?.userCustomSpeed ? baked : 1.0;
+
+  if (rawSpeed === undefined || rawSpeed === null || rawSpeed === '') {
+    return parseFloat(Math.max(0.5, Math.min(2.5, fileFallback)).toFixed(3));
+  }
+  if (typeof rawSpeed === 'string') {
+    const token = rawSpeed.trim().toLowerCase();
+    if (!token || token === 'normal' || token === 'medium' || token === 'default') {
+      return parseFloat(Math.max(0.5, Math.min(2.5, fileFallback)).toFixed(3));
+    }
+    if (token === 'slow') return 0.85;
+    if (token === 'fast') return 1.2;
+    const parsed = Number(token.replace(/x$/i, ''));
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parseFloat(Math.max(0.5, Math.min(2.5, parsed)).toFixed(3));
+    }
+    return parseFloat(Math.max(0.5, Math.min(2.5, fileFallback)).toFixed(3));
+  }
+  const num = Number(rawSpeed);
+  if (Number.isFinite(num) && num > 0) {
+    return parseFloat(Math.max(0.5, Math.min(2.5, num)).toFixed(3));
+  }
+  return parseFloat(Math.max(0.5, Math.min(2.5, fileFallback)).toFixed(3));
+}
+
+function resolveOptionalPositiveNumber(...candidates) {
+  for (const val of candidates) {
+    if (val === undefined || val === null || val === '') continue;
+    const num = Number(val);
+    if (Number.isFinite(num) && num > 0) return parseFloat(num.toFixed(3));
+  }
+  return 0;
+}
+
+/**
+ * Normalizes a raw/legacy segment object at the read/write boundary.
+ * Populates all 17 canonical fields while preserving existing metadata & legacy read compatibility.
+ * @param {Object} raw
+ * @param {number} [index=0]
+ * @param {{ preserveLegacyAliases?: boolean }} [options]
+ * @returns {Object}
+ */
+function normalizeSegment(raw = {}, index = 0, options = {}) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const preserveLegacyAliases = options.preserveLegacyAliases !== false;
+
+  const id = raw.id !== undefined && raw.id !== null && String(raw.id) !== ''
+    ? String(raw.id)
+    : (raw.segmentId !== undefined && raw.segmentId !== null && String(raw.segmentId) !== ''
+      ? String(raw.segmentId)
+      : `seg_${index + 1}`);
+
+  const startSec = parseFloat(getSegmentStartSec(raw, index * 4).toFixed(3));
+  const rawEndSec = getSegmentEndSec(raw, startSec + 2.5);
+  const endSec = parseFloat((rawEndSec > startSec ? rawEndSec : startSec).toFixed(3));
+
+  const textZh = getSegmentChineseText(raw);
+  const textKh = getSegmentKhmerText(raw);
+  const speaker = String(raw.speaker || raw.speakerName || '').trim();
+  const gender = normalizeSegmentGender(raw.gender || raw.voiceGender || raw.speakerGender);
+  const voiceId = String(raw.voiceId || raw.khmerVoiceId || raw.voiceOverride || raw.voice || '').trim() ||
+    (gender !== 'unknown' ? getDefaultVoiceForGender(gender.toUpperCase()) : '');
+
+  const speed = normalizeSegmentSpeed(raw.speed, raw);
+  const finalAudioDuration = resolveOptionalPositiveNumber(
+    raw.finalAudioDuration,
+    raw.audioDurationSec,
+    raw.audioDuration
+  );
+  const baseAudioDurationSec = resolveOptionalPositiveNumber(
+    raw.baseAudioDurationSec,
+    raw.rawAudioDurationSec,
+    raw.rawAudioDur,
+    raw.originalAudioDuration,
+    finalAudioDuration > 0 ? finalAudioDuration * (Number(raw.audioFileSpeed ?? raw.appliedSpeed) || 1.0) : 0
+  );
+
+  const audioPath = raw.audioPath || raw.audioFile || null;
+  const audioUrl = raw.audioUrl || (raw.audioFile && !String(raw.audioFile).includes(':\\') ? `/uploads/${String(raw.audioFile).replace(/^[/\\]?uploads[/\\]?/i, '')}` : null);
+  const muted = isSegmentMuted(raw);
+  const skipTts = isSegmentSkipTts(raw);
+  const audioOutdated = Boolean(raw.audioOutdated || raw.ttsStatus === 'outdated');
+  const trackRow = (typeof raw.trackRow === 'number' && Number.isFinite(raw.trackRow) && raw.trackRow >= 0)
+    ? Math.floor(raw.trackRow)
+    : 0;
+
+  if (!preserveLegacyAliases) {
+    return {
+      id,
+      startSec,
+      endSec,
+      textZh,
+      textKh,
+      speaker,
+      voiceId,
+      gender,
+      speed,
+      baseAudioDurationSec,
+      finalAudioDuration,
+      audioUrl,
+      audioPath,
+      muted,
+      skipTts,
+      audioOutdated,
+      trackRow,
+    };
+  }
+
+  const normalized = {
+    ...raw,
+    id: raw.id !== undefined && raw.id !== null ? raw.id : id,
+    startSec,
+    endSec,
+    textZh,
+    textKh,
+    speaker: speaker || raw.speaker || '',
+    voiceId: voiceId || raw.voiceId || null,
+    gender,
+    speed,
+    baseAudioDurationSec,
+    finalAudioDuration,
+    audioUrl,
+    audioPath,
+    muted,
+    skipTts,
+    audioOutdated,
+    trackRow,
+    // Keep legacy mirrors aligned during migration so zero existing consumers break
+    khmerText: textKh,
+    khmerTranslatedText: textKh,
+    khmer: textKh,
+    originalChineseText: textZh,
+    chineseText: textZh,
+    ...(raw.audioDurationSec !== undefined || finalAudioDuration > 0 ? { audioDurationSec: finalAudioDuration } : {}),
+  };
+
+  // Remove drifted duplicate mute/skip keys in favor of canonical `muted` & `skipTts`
+  delete normalized.isMuted;
+  delete normalized.skipTTS;
+  return normalized;
+}
+
+/**
+ * Lightweight, zero-bloat storage-boundary normalizer for segments.
+ * Only upgrades drifted legacy keys that are actually present without inflating sparse objects.
+ * @param {Object} raw
+ * @returns {Object}
+ */
+function normalizeSegmentForStorage(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  let next = null;
+  const ensureCopy = () => {
+    if (!next) next = { ...raw };
+    return next;
+  };
+
+  if (raw.startSec === undefined && (raw.startSeconds !== undefined || raw.startTime !== undefined)) {
+    ensureCopy().startSec = parseFloat(getSegmentStartSec(raw, 0).toFixed(3));
+  }
+  if (raw.endSec === undefined && (raw.endSeconds !== undefined || raw.endTime !== undefined)) {
+    ensureCopy().endSec = parseFloat(getSegmentEndSec(raw, 0).toFixed(3));
+  }
+  if (raw.textZh === undefined && (
+    raw.originalChineseText !== undefined || raw.chineseText !== undefined ||
+    raw.originalText !== undefined || raw.original !== undefined || raw.sourceText !== undefined
+  )) {
+    ensureCopy().textZh = getSegmentChineseText(raw);
+  }
+  if (raw.textKh === undefined && (
+    raw.khmerTranslatedText !== undefined || raw.khmerText !== undefined ||
+    raw.khmer_dialogue !== undefined || (raw.khmer !== undefined && (raw.original !== undefined || raw.originalChineseText !== undefined || raw.chineseText !== undefined || raw.startSec !== undefined || raw.startTime !== undefined || raw.startSeconds !== undefined))
+  )) {
+    ensureCopy().textKh = getSegmentKhmerText(raw);
+  }
+  if (raw.isMuted !== undefined) {
+    const c = ensureCopy();
+    c.muted = isSegmentMuted(raw);
+    delete c.isMuted;
+  }
+  if (raw.skipTTS !== undefined) {
+    const c = ensureCopy();
+    c.skipTts = isSegmentSkipTts(raw);
+    delete c.skipTTS;
+  }
+  if (raw.audioFile !== undefined && !raw.audioPath) {
+    ensureCopy().audioPath = raw.audioFile;
+  }
+  if (raw.rawAudioDurationSec !== undefined && raw.baseAudioDurationSec === undefined) {
+    const base = resolveOptionalPositiveNumber(raw.rawAudioDurationSec);
+    if (base > 0) ensureCopy().baseAudioDurationSec = base;
+  }
+  if (raw.audioDurationSec !== undefined && raw.finalAudioDuration === undefined) {
+    const fin = resolveOptionalPositiveNumber(raw.audioDurationSec);
+    if (fin > 0) ensureCopy().finalAudioDuration = fin;
+  }
+
+  return next || raw;
+}
+
+/**
+ * Returns a strict 17-field canonical Segment projection.
+ * @param {Object} raw
+ * @param {number} [index=0]
+ * @returns {CanonicalSegment}
+ */
+function toCanonicalSegment(raw = {}, index = 0) {
+  return normalizeSegment(raw, index, { preserveLegacyAliases: false });
+}
+
+/**
  * Create and normalize a single segment adhering to the schema
  * @param {Object} raw 
  * @param {number} index 
@@ -26,22 +350,22 @@ const { hasChineseCharacters } = require('../utils/pinyinSpeakerUtils');
  */
 function createSegment(raw = {}, index = 0, defaultMode = 'dialogue') {
   const mode = raw.mode || defaultMode;
-  const rawStartSec = parseTimeToSec(raw.startSec ?? raw.start, index * 4);
-  let rawEndSec = parseTimeToSec(raw.endSec ?? raw.end, rawStartSec + 3.5);
+  const rawStartSec = getSegmentStartSec(raw, index * 4);
+  let rawEndSec = getSegmentEndSec(raw, rawStartSec + 3.5);
   const rawDuration = rawEndSec - rawStartSec;
   const isMicroDuration = isNaN(rawEndSec) || rawDuration < 0.6; // Strictly blocks 0.01s or zero duration
   
   if (rawEndSec <= rawStartSec || isMicroDuration) {
-    const textLen = (raw.khmerTranslatedText || raw.khmer || raw.khmerText || raw.originalChineseText || raw.original || "").trim().length || 8;
+    const textLen = (getSegmentKhmerText(raw) || getSegmentChineseText(raw)).length || 8;
     const safeDuration = Math.max(1.8, Math.min(8.0, parseFloat((textLen * 0.16).toFixed(2))));
     rawEndSec = parseFloat((rawStartSec + safeDuration).toFixed(2));
   }
 
   const id = raw.segmentId ? String(raw.segmentId) : (raw.id ? String(raw.id) : `seg_${Date.now()}_${index + 1}`);
   const segmentId = id;
-  const originalChineseText = (raw.originalChineseText || raw.original || raw.originalText || raw.chineseText || '').trim();
+  const originalChineseText = getSegmentChineseText(raw);
   const original = originalChineseText;
-  const khmerTranslatedText = (raw.khmerTranslatedText || raw.khmer || raw.khmerText || '').trim();
+  const khmerTranslatedText = getSegmentKhmerText(raw);
   const khmer = khmerTranslatedText;
   const rawSpeaker = (raw.speakerName || raw.speaker || '').trim() || (
     mode === 'dialogue' ? 'តួអង្គ' : (
@@ -91,7 +415,13 @@ function createSegment(raw = {}, index = 0, defaultMode = 'dialogue') {
 
   const audioFile = raw.audioFile || null;
   const audioUrl = raw.audioUrl || (audioFile ? `/uploads/${audioFile}` : null);
-  const audioPath = raw.audioPath || null;
+  const audioPath = raw.audioPath || audioFile || null;
+  const muted = isSegmentMuted(raw);
+  const skipTts = isSegmentSkipTts(raw);
+  const speed = normalizeSegmentSpeed(raw.speed, raw);
+  const finalAudioDuration = resolveOptionalPositiveNumber(raw.finalAudioDuration, audioDurationSec, raw.audioDuration);
+  const baseAudioDurationSec = resolveOptionalPositiveNumber(raw.baseAudioDurationSec, raw.rawAudioDurationSec, raw.rawAudioDur, finalAudioDuration);
+  const trackRow = (typeof raw.trackRow === 'number' && Number.isFinite(raw.trackRow) && raw.trackRow >= 0) ? Math.floor(raw.trackRow) : 0;
 
   // Translation status detection
   let translationStatus = raw.translationStatus || (khmer ? 'translated' : (originalChineseText ? 'review_needed' : 'pending'));
@@ -149,9 +479,11 @@ function createSegment(raw = {}, index = 0, defaultMode = 'dialogue') {
     originalText: originalChineseText,
     originalChineseText,
     chineseText: originalChineseText,
+    textZh: originalChineseText,
     khmer,
     khmerText: khmerTranslatedText,
     khmerTranslatedText,
+    textKh: khmerTranslatedText,
     speaker,
     speakerName,
     speakerId,
@@ -183,6 +515,12 @@ function createSegment(raw = {}, index = 0, defaultMode = 'dialogue') {
     audioUrl,
     audioPath,
     audioDurationSec: parseFloat(audioDurationSec.toFixed(2)),
+    baseAudioDurationSec,
+    finalAudioDuration,
+    speed,
+    muted,
+    skipTts,
+    trackRow,
     audioStartSec: parseFloat(audioStartSec.toFixed(2)),
     audioEndSec: parseFloat(audioEndSec.toFixed(2)),
     audioStart: formatTime(audioStartSec),
@@ -271,6 +609,17 @@ module.exports = {
   formatTime,
   toSrtTime,
   formatTimecode,
+  isSegmentMuted,
+  isSegmentSkipTts,
+  getSegmentStartSec,
+  getSegmentEndSec,
+  getSegmentChineseText,
+  getSegmentKhmerText,
+  normalizeSegmentGender,
+  normalizeSegmentSpeed,
+  normalizeSegment,
+  normalizeSegmentForStorage,
+  toCanonicalSegment,
   createSegment,
   validateSegment,
   normalizeSegmentList,

@@ -1,0 +1,45 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["oxc", "node", "promise"],
+  "env": {
+    "node": true,
+    "es2022": true
+  },
+  "ignorePatterns": [
+    "node_modules/**",
+    "uploads/**",
+    "backend/uploads/**",
+    "assets/**",
+    "coverage/**",
+    "models/sense-voice/**",
+    "services/models/**"
+  ],
+  "rules": {
+    "no-dupe-keys": "error",
+    "no-dupe-else-if": "error",
+    "no-eval": "error",
+    "no-async-promise-executor": "error",
+    "complexity": ["warn", { "max": 15 }],
+    "max-depth": ["warn", 4],
+    "max-lines": ["warn", { "max": 400, "skipBlankLines": true, "skipComments": true }],
+    "no-empty": ["warn", { "allowEmptyCatch": false }],
+    "no-useless-catch": "warn",
+    "no-unused-vars": [
+      "warn",
+      {
+        "argsIgnorePattern": "^_",
+        "varsIgnorePattern": "^_",
+        "caughtErrors": "all",
+        "caughtErrorsIgnorePattern": "^_"
+      }
+    ]
+  },
+  "overrides": [
+    {
+      "files": ["tests/**/*.js", "scripts/**/*.js"],
+      "rules": {
+        "max-lines": "off"
+      }
+    }
+  ]
+}
