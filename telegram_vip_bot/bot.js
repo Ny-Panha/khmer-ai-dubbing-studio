@@ -33,6 +33,7 @@ const {
 } = require('./paymentVerification');
 const {
   runExpirySweep,
+  handleAdminExpiryAction,
   checkBotGroupPermissions
 } = require('./expiry');
 
@@ -71,6 +72,7 @@ const BAKONG_ACCOUNT_ID = (process.env.BAKONG_ACCOUNT_ID || '').trim();
 const BAKONG_MERCHANT_CITY = (process.env.BAKONG_MERCHANT_CITY || 'Phnom Penh').trim();
 const HAS_BAKONG_API = Boolean(BAKONG_API_TOKEN && BAKONG_ACCOUNT_ID);
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const AUTO_KICK_ON_EXPIRY = String(process.env.AUTO_KICK_ON_EXPIRY || '').trim().toLowerCase() === 'true';
 
 const UI_CONFIG = {
   brandName: BRAND_NAME,
@@ -133,6 +135,7 @@ console.log(`📌 Admin Chat ID: ${ADMIN_CHAT_ID || 'NOT SET'}`);
 console.log(`📌 Admin Contact: ${resolveAdminContactUrl(UI_CONFIG) || 'NOT SET'}`);
 console.log(`📌 VIP Channel ID: ${VIP_CHANNEL_ID || 'NOT SET'}`);
 console.log(`📌 Bakong Auto-Verify: ${HAS_BAKONG_API ? 'ENABLED' : 'Manual Admin Approval Mode'}`);
+console.log(`📌 Expiry Mode: ${AUTO_KICK_ON_EXPIRY ? 'AUTO-KICK (ban+unban)' : 'Admin-Controlled Alert (Manual Kick)'}`);
 for (const plan of getPlans(UI_CONFIG)) {
   const resolved = resolvePlanKhqrPath(plan);
   console.log(`[KHQR] ${plan.id} ($${plan.priceUsd}): ${resolved ? `ready (${path.relative(__dirname, resolved)})` : `MISSING (${plan.imagePath})`}`);
@@ -165,6 +168,7 @@ async function activateVipSubscription({
   plan,
   paymentId = null,
   memberName = null,
+  memberUsername = null,
   transactionId = null,
   imageHash = null,
   fileUniqueId = null,
@@ -188,6 +192,7 @@ async function activateVipSubscription({
   db.saveUser({
     userId: targetUserId,
     name: memberName || existingUser?.name || undefined,
+    username: memberUsername || existingUser?.username || undefined,
     planId: stacked.planId,
     planName: stacked.planName,
     planDays: stacked.planDays,
@@ -198,7 +203,8 @@ async function activateVipSubscription({
     status: 'active',
     inviteLink: inviteLinkObj.invite_link,
     warned3d: false,
-    reminderSent: false
+    reminderSent: false,
+    adminNotifiedExpired: false
   });
 
   if (paymentId) {
@@ -384,6 +390,7 @@ async function executeExpirySweep(source = 'cron') {
       vipChannelId: VIP_CHANNEL_ID,
       adminChatId: ADMIN_CHAT_ID,
       uiConfig: UI_CONFIG,
+      autoKickOnExpiry: AUTO_KICK_ON_EXPIRY,
       logger: console
     });
     const pruneRes = db.pruneOldData();
@@ -457,6 +464,7 @@ async function handleBakongVerifyClick(query, planId) {
         plan,
         paymentId,
         memberName: fullName,
+        memberUsername: query.from.username || null,
         transactionId: result.transactionId,
         provider: 'bakong_md5'
       });
@@ -511,6 +519,7 @@ async function handleBakongVerifyClick(query, planId) {
             plan: targetPlan,
             paymentId: `bakong_${Date.now()}`,
             memberName: fullName,
+            memberUsername: query.from.username || null,
             transactionId: pollRes.transactionId,
             provider: 'bakong_md5'
           });
@@ -797,6 +806,7 @@ bot.on('callback_query', async (query) => {
         plan: approvedPlan,
         paymentId,
         memberName: paymentInfo?.name || null,
+        memberUsername: paymentInfo?.username || null,
         transactionId: paymentInfo?.transactionId || null,
         imageHash: paymentInfo?.imageHash || null,
         fileUniqueId: paymentInfo?.fileUniqueId || null,
@@ -839,6 +849,39 @@ bot.on('callback_query', async (query) => {
     ).catch(() => {});
 
     bot.answerCallbackQuery(query.id, { text: '❌ បាន Reject សំណើនេះ' });
+  } else if (action === 'exp_kick' || action === 'exp_remind' || action === 'exp_grace3d') {
+    try {
+      const res = await handleAdminExpiryAction({
+        action,
+        targetUserId,
+        bot,
+        db,
+        vipChannelId: VIP_CHANNEL_ID,
+        uiConfig: UI_CONFIG,
+        logger: console
+      });
+
+      await bot.answerCallbackQuery(query.id, {
+        text: res.toastText || '✅ រួចរាល់',
+        show_alert: Boolean(res.showAlert)
+      });
+
+      if (res.cardFooter && query.message?.message_id) {
+        const editOpts = {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML'
+        };
+        if (res.clearMarkup) {
+          editOpts.reply_markup = { inline_keyboard: [] };
+        }
+        const currentText = escapeHTML(query.message.text || '');
+        await bot.editMessageText(`${currentText}\n\n${res.cardFooter}`, editOpts).catch(() => {});
+      }
+    } catch (err) {
+      console.error(`Error handling ${action} for userId=${targetUserId}:`, err.message);
+      bot.answerCallbackQuery(query.id, { text: `❌ Error: ${err.message}`, show_alert: true }).catch(() => {});
+    }
   }
 });
 
@@ -946,6 +989,7 @@ bot.onText(/\/test_expire(?:\s+(\S+))?(?:\s+(\d+))?/i, async (msg, match) => {
   db.saveUser({
     userId: targetUserId,
     name: existing?.name || `TestUser-${targetUserId}`,
+    username: existing?.username || undefined,
     planId: existing?.planId || '1m',
     planName: existing?.planName || `${BRAND_NAME} — Test`,
     planDays: existing?.planDays || 30,
@@ -955,15 +999,20 @@ bot.onText(/\/test_expire(?:\s+(\S+))?(?:\s+(\d+))?/i, async (msg, match) => {
     expiryDate: testExpiresAt.toISOString(),
     status: 'active',
     warned3d: true,
-    reminderSent: true
+    reminderSent: true,
+    adminNotifiedExpired: false
   });
+
+  const modeNote = AUTO_KICK_ON_EXPIRY
+    ? 'Bot នឹងធ្វើ <b>banChatMember → 1500ms → unbanChatMember</b> ដោយស្វ័យប្រវត្តិពេលដល់ម៉ោង!'
+    : 'Bot នឹងផ្ញើសារជូនដំណឹងមក Admin ជាមួយប៊ូតុង <b>🚫 ដកចេញពីក្រុម (Kick)</b> ពេលដល់ម៉ោង!';
 
   await bot.sendMessage(
     msg.chat.id,
     `🧪 <b>Test Expiry Scheduled!</b>\n\n` +
     `<blockquote>👤 User ID: <code>${escapeHTML(targetUserId)}</code>\n` +
     `⏱ នឹងផុតកំណត់ក្នុង៖ <b>${seconds} វិនាទី</b> (${formatDate(testExpiresAt)})</blockquote>\n\n` +
-    `Bot នឹងធ្វើ <b>banChatMember → 1500ms → unbanChatMember</b> ដោយស្វ័យប្រវត្តិពេលដល់ម៉ោង!`,
+    modeNote,
     { parse_mode: 'HTML' }
   );
 

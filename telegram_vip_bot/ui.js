@@ -252,6 +252,7 @@ function computeStackedSubscription({ existingUser, plan, now = new Date() } = {
     status: 'active',
     warned3d: false,
     reminderSent: false,
+    adminNotifiedExpired: false,
     stackedFromExisting: isAlreadyActive
   };
 }
@@ -364,7 +365,54 @@ function classifyCallbackAction(data) {
   if (action === 'reject' && targetUserId && paymentId) {
     return { scope: 'admin', action: 'reject', targetUserId, paymentId };
   }
+  if ((action === 'exp_kick' || action === 'exp_remind' || action === 'exp_grace3d') && targetUserId && /^\d+$/.test(targetUserId)) {
+    return { scope: 'admin', action, targetUserId };
+  }
   return { scope: 'unknown', action: '' };
+}
+
+function buildExpiredUserNoticeText({ expiredDays = 30, removedFromGroup = false } = {}) {
+  if (removedFromGroup) {
+    return (
+      `⚠️ <b>សមាជិកភាព VIP របស់អ្នកបានផុតកំណត់ (${expiredDays} ថ្ងៃ) ហើយ!</b>\n\n` +
+      `<blockquote>🎬 ដើម្បីចូលក្រុម <b>Dragon Town VIP 🎬</b> ម្តងទៀត និងបន្តទស្សនារឿងថ្មីៗ សូមចុចប៊ូតុងខាងក្រោមដើម្បីបង់ប្រាក់បន្តកញ្ចប់។</blockquote>`
+    );
+  }
+  return (
+    `⚠️ <b>សមាជិកភាព VIP របស់អ្នកបានផុតកំណត់ (${expiredDays} ថ្ងៃ) ហើយ!</b>\n\n` +
+    `<blockquote>🎬 ដើម្បីរក្សាសិទ្ធិក្នុងក្រុម <b>Dragon Town VIP 🎬</b> និងបន្តទស្សនារឿងថ្មីៗ សូមចុចប៊ូតុងខាងក្រោមដើម្បីបង់ប្រាក់បន្តកញ្ចប់។</blockquote>`
+  );
+}
+
+function buildAdminExpiryAlertCard({ user = {}, expiresAt, config = {} } = {}) {
+  const defaultPlan = resolvePlan(DEFAULT_PLAN_ID, config);
+  const displayName = user.name || 'គ្មានឈ្មោះ';
+  const usernameHandle = user.username ? `@${String(user.username).replace(/^@+/, '')}` : 'គ្មាន';
+  const planName = user.planName || defaultPlan.title;
+  const expiredDays = user.planDays || user.durationDays || defaultPlan.days || 30;
+  const expiryText = expiresAt ? formatDate(expiresAt) : 'ផុតកំណត់ហើយ';
+  const userId = String(user.userId || '');
+
+  const text =
+    `⏰ <b>សមាជិក VIP ដល់ថ្ងៃផុតកំណត់ហើយ!</b>\n\n` +
+    `<blockquote>👤 ឈ្មោះ៖ <b>${escapeHTML(displayName)}</b>\n` +
+    `🔗 Username៖ ${escapeHTML(usernameHandle)}\n` +
+    `🆔 User ID៖ <code>${escapeHTML(userId)}</code>\n` +
+    `💎 កញ្ចប់៖ <b>${escapeHTML(planName)} (${expiredDays} ថ្ងៃ)</b>\n` +
+    `📅 ផុតកំណត់៖ <b>${escapeHTML(expiryText)}</b></blockquote>\n\n` +
+    `សូមជ្រើសរើសសកម្មភាពខាងក្រោមសម្រាប់សមាជិកនេះ៖`;
+
+  const reply_markup = {
+    inline_keyboard: [
+      [{ text: '🚫 ដកចេញពីក្រុម (Kick)', callback_data: `exp_kick:${userId}` }],
+      [
+        { text: '📩 ទារបន្តម្តងទៀត', callback_data: `exp_remind:${userId}` },
+        { text: '⏳ ពន្យារ 3 ថ្ងៃ', callback_data: `exp_grace3d:${userId}` }
+      ]
+    ]
+  };
+
+  return { text, reply_markup };
 }
 
 module.exports = {
@@ -387,5 +435,7 @@ module.exports = {
   computeStackedSubscription,
   buildVipStatusView,
   buildPaymentReceivedView,
+  buildExpiredUserNoticeText,
+  buildAdminExpiryAlertCard,
   classifyCallbackAction
 };

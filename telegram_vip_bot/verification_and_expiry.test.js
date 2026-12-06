@@ -12,6 +12,7 @@ const {
 } = require('./paymentVerification');
 const {
   runExpirySweep,
+  handleAdminExpiryAction,
   checkBotGroupPermissions
 } = require('./expiry');
 
@@ -183,6 +184,7 @@ test('runExpirySweep sends 3-day reminder once and kicks then unbans after 1500m
       vipChannelId: '-1004237997546',
       adminChatId: '1625903743',
       uiConfig: { adminUsername: 'ny_panha' },
+      autoKickOnExpiry: true,
       now,
       unbanDelayMs: 1500,
       sleep: async (ms) => {
@@ -213,6 +215,7 @@ test('runExpirySweep sends 3-day reminder once and kicks then unbans after 1500m
       db,
       vipChannelId: '-1004237997546',
       adminChatId: '1625903743',
+      autoKickOnExpiry: true,
       now,
       unbanDelayMs: 1500,
       sleep: async () => {},
@@ -356,6 +359,198 @@ test('db.pruneOldData removes stale rejected/pending/session records while prese
     assert.equal(stats.usersTotal, 1);
     assert.equal(stats.approvedPayments, 1);
     assert.equal(stats.pendingPayments, 1);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('AUTO_KICK_ON_EXPIRY=false alerts Admin once with manual buttons and DMs user without auto-kicking', async () => {
+  const ctx = makeTempDb();
+  try {
+    const { db } = ctx;
+    const now = new Date('2026-12-06T12:00:00Z');
+
+    db.saveUser({
+      userId: '4001',
+      name: 'Dara',
+      username: 'dara_vip',
+      planName: 'Dragon Town VIP — 1 ខែ',
+      planDays: 30,
+      expiresAt: new Date(now.getTime() - 60000).toISOString(),
+      status: 'active',
+      warned3d: true,
+      adminNotifiedExpired: false
+    });
+
+    const sent = [];
+    const kicks = [];
+    const mockBot = {
+      banChatMember: async (chatId, userId) => {
+        kicks.push(`ban:${chatId}:${userId}`);
+      },
+      unbanChatMember: async (chatId, userId) => {
+        kicks.push(`unban:${chatId}:${userId}`);
+      },
+      sendMessage: async (chatId, text, opts) => {
+        sent.push({ chatId: String(chatId), text, opts });
+      }
+    };
+
+    const res1 = await runExpirySweep({
+      bot: mockBot,
+      db,
+      vipChannelId: '-1004237997546',
+      adminChatId: '1625903743',
+      uiConfig: { adminUsername: 'ny_panha' },
+      autoKickOnExpiry: false,
+      now,
+      logger: { log: () => {}, warn: () => {} }
+    });
+
+    assert.equal(res1.kicked, 0);
+    assert.equal(res1.alertedAdmin, 1);
+    assert.equal(kicks.length, 0);
+
+    const userMsg = sent.find(m => m.chatId === '4001');
+    const adminMsg = sent.find(m => m.chatId === '1625903743');
+    assert.ok(userMsg);
+    assert.equal(userMsg.opts?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data, 'renew_vip');
+    assert.ok(adminMsg);
+    assert.match(adminMsg.text, /Dara/);
+    assert.match(adminMsg.text, /@dara_vip/);
+    assert.equal(adminMsg.opts?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data, 'exp_kick:4001');
+    assert.equal(adminMsg.opts?.reply_markup?.inline_keyboard?.[1]?.[0]?.callback_data, 'exp_remind:4001');
+    assert.equal(adminMsg.opts?.reply_markup?.inline_keyboard?.[1]?.[1]?.callback_data, 'exp_grace3d:4001');
+
+    const saved = db.getUser('4001');
+    assert.equal(saved.status, 'expired_pending_action');
+    assert.equal(saved.adminNotifiedExpired, true);
+
+    // Second sweep must NOT spam Admin or user again
+    const res2 = await runExpirySweep({
+      bot: mockBot,
+      db,
+      vipChannelId: '-1004237997546',
+      adminChatId: '1625903743',
+      uiConfig: { adminUsername: 'ny_panha' },
+      autoKickOnExpiry: false,
+      now,
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.equal(res2.alertedAdmin, 0);
+    assert.equal(sent.length, 2);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('exp_kick kicks expired user, refuses to kick if already renewed, and exp_grace3d extends 3 days', async () => {
+  const ctx = makeTempDb();
+  try {
+    const { db } = ctx;
+    const now = new Date('2026-12-06T12:00:00Z');
+
+    // User 5001 is expired -> exp_kick must ban -> 1500ms -> unban & mark expired
+    db.saveUser({
+      userId: '5001',
+      name: 'ExpiredMember',
+      planDays: 30,
+      expiresAt: new Date(now.getTime() - 10000).toISOString(),
+      status: 'expired_pending_action',
+      adminNotifiedExpired: true
+    });
+
+    // User 5002 already renewed before Admin clicked Kick -> must REFUSE to kick
+    db.saveUser({
+      userId: '5002',
+      name: 'RenewedMember',
+      planDays: 30,
+      expiresAt: new Date(now.getTime() + 29 * 86400000).toISOString(),
+      status: 'active',
+      adminNotifiedExpired: false
+    });
+
+    // User 5003 is expired -> exp_grace3d extends +3 days and resets adminNotifiedExpired
+    db.saveUser({
+      userId: '5003',
+      name: 'GraceMember',
+      planDays: 30,
+      expiresAt: new Date(now.getTime() - 5000).toISOString(),
+      status: 'expired_pending_action',
+      adminNotifiedExpired: true
+    });
+
+    const events = [];
+    const mockBot = {
+      banChatMember: async (chatId, userId) => events.push(`ban:${chatId}:${userId}`),
+      unbanChatMember: async (chatId, userId, opts) => events.push(`unban:${chatId}:${userId}:${opts.only_if_banned}`),
+      sendMessage: async (chatId, text, opts) => events.push(`dm:${chatId}:${opts?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data || 'none'}`)
+    };
+
+    const kickRes = await handleAdminExpiryAction({
+      action: 'exp_kick',
+      targetUserId: '5001',
+      bot: mockBot,
+      db,
+      vipChannelId: '-1004237997546',
+      now,
+      unbanDelayMs: 1500,
+      sleep: async (ms) => events.push(`sleep:${ms}`),
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.equal(kickRes.ok, true);
+    assert.equal(kickRes.kicked, true);
+    assert.equal(kickRes.clearMarkup, true);
+    assert.equal(db.getUser('5001').status, 'expired');
+    assert.deepEqual(events.slice(0, 4), [
+      'ban:-1004237997546:5001',
+      'sleep:1500',
+      'unban:-1004237997546:5001:true',
+      'dm:5001:renew_vip'
+    ]);
+
+    const prevLen = events.length;
+    const safeRefusal = await handleAdminExpiryAction({
+      action: 'exp_kick',
+      targetUserId: '5002',
+      bot: mockBot,
+      db,
+      vipChannelId: '-1004237997546',
+      now,
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.equal(safeRefusal.preventedKick, true);
+    assert.match(safeRefusal.toastText, /បានបន្ត VIP រួចហើយ/);
+    assert.equal(events.length, prevLen);
+    assert.equal(db.getUser('5002').status, 'active');
+
+    const remindRes = await handleAdminExpiryAction({
+      action: 'exp_remind',
+      targetUserId: '5003',
+      bot: mockBot,
+      db,
+      vipChannelId: '-1004237997546',
+      now,
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.equal(remindRes.reminded, true);
+    assert.equal(remindRes.clearMarkup, false);
+
+    const graceRes = await handleAdminExpiryAction({
+      action: 'exp_grace3d',
+      targetUserId: '5003',
+      bot: mockBot,
+      db,
+      vipChannelId: '-1004237997546',
+      now,
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.equal(graceRes.graced, true);
+    assert.equal(graceRes.clearMarkup, true);
+    const gracedUser = db.getUser('5003');
+    assert.equal(gracedUser.status, 'active');
+    assert.equal(gracedUser.adminNotifiedExpired, false);
+    assert.equal(new Date(gracedUser.expiresAt).getTime(), now.getTime() + 3 * 86400000);
   } finally {
     ctx.cleanup();
   }

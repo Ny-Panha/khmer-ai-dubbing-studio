@@ -15,6 +15,7 @@ const {
   computeStackedSubscription,
   buildVipStatusView,
   buildPaymentReceivedView,
+  buildAdminExpiryAlertCard,
   classifyCallbackAction
 } = require('./ui');
 
@@ -131,6 +132,7 @@ test('computeStackedSubscription stacks planDays onto active expiresAt and reset
   assert.equal(activeRenew.stackedFromExisting, true);
   assert.equal(activeRenew.joinedAt, '2026-11-16T00:00:00Z');
   assert.equal(activeRenew.warned3d, false);
+  assert.equal(activeRenew.adminNotifiedExpired, false);
   assert.equal(activeRenew.expiresAt, '2027-03-16T00:00:00.000Z');
 });
 
@@ -192,8 +194,34 @@ test('classifyCallbackAction isolates user actions from Admin-only approve/rejec
     paymentId: 'pay_123',
     planId: '6m'
   });
+  assert.deepEqual(classifyCallbackAction('exp_kick:8293490463'), {
+    scope: 'admin',
+    action: 'exp_kick',
+    targetUserId: '8293490463'
+  });
+  assert.deepEqual(classifyCallbackAction('exp_remind:8293490463'), {
+    scope: 'admin',
+    action: 'exp_remind',
+    targetUserId: '8293490463'
+  });
+  assert.deepEqual(classifyCallbackAction('exp_grace3d:8293490463'), {
+    scope: 'admin',
+    action: 'exp_grace3d',
+    targetUserId: '8293490463'
+  });
+  assert.equal(classifyCallbackAction('exp_kick:abc').scope, 'unknown');
   assert.equal(classifyCallbackAction('plan:99m').scope, 'unknown');
   assert.equal(normalizeAccountNumber(' 007  830\t386 '), '007830386');
+
+  const card = buildAdminExpiryAlertCard({
+    user: { userId: '8293490463', name: 'Sokha', username: 'sokha_kh', planName: 'Dragon Town VIP — 1 ខែ', planDays: 30 },
+    expiresAt: '2026-12-06T12:00:00Z'
+  });
+  assert.match(card.text, /Sokha/);
+  assert.match(card.text, /@sokha_kh/);
+  assert.equal(card.reply_markup.inline_keyboard[0][0].callback_data, 'exp_kick:8293490463');
+  assert.equal(card.reply_markup.inline_keyboard[1][0].callback_data, 'exp_remind:8293490463');
+  assert.equal(card.reply_markup.inline_keyboard[1][1].callback_data, 'exp_grace3d:8293490463');
 });
 
 test('all 3 KHQR asset images (1$, 2.5$, 4.5$) exist and share compact near-square dimensions', () => {

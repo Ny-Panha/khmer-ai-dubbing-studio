@@ -2,6 +2,8 @@ const {
   escapeHTML,
   formatDate,
   buildRenewVipKeyboard,
+  buildExpiredUserNoticeText,
+  buildAdminExpiryAlertCard,
   getUserExpiresAt
 } = require('./ui');
 
@@ -13,6 +15,12 @@ function defaultSleep(ms) {
     const t = setTimeout(resolve, ms);
     if (typeof t.unref === 'function') t.unref();
   });
+}
+
+function isUserActiveAt(user, nowDate) {
+  if (!user || user.status !== 'active') return false;
+  const expiresAt = getUserExpiresAt(user);
+  return Boolean(expiresAt && expiresAt.getTime() > nowDate.getTime());
 }
 
 function isIgnorableKickError(err) {
@@ -54,87 +62,144 @@ async function kickAndUnbanExpiredUser({
   }
 }
 
+async function notifyExpiredUser({ bot, userId, expiredDays = 30, removedFromGroup = false, uiConfig = {}, logger = console }) {
+  const renewKb = buildRenewVipKeyboard(uiConfig, '🔄 បន្ត VIP ឥឡូវនេះ');
+  try {
+    await bot.sendMessage(
+      userId,
+      buildExpiredUserNoticeText({ expiredDays, removedFromGroup }),
+      { parse_mode: 'HTML', reply_markup: renewKb }
+    );
+    return true;
+  } catch (dmErr) {
+    logger.warn(`[VIP Expiry] Could not DM expired userId=${userId}: ${dmErr.message}`);
+    return false;
+  }
+}
+
 async function runExpirySweep({
   bot,
   db,
   vipChannelId,
   adminChatId = null,
   uiConfig = {},
+  autoKickOnExpiry = false,
   now = new Date(),
   unbanDelayMs = DEFAULT_UNBAN_DELAY_MS,
   sleep = defaultSleep,
   logger = console
 } = {}) {
-  if (!vipChannelId) {
-    return { skipped: true, kicked: 0, warned: 0, errors: 0 };
+  if (!vipChannelId && autoKickOnExpiry) {
+    return { skipped: true, kicked: 0, alertedAdmin: 0, warned: 0, errors: 0 };
   }
 
   const nowDate = now instanceof Date ? now : new Date(now);
   const users = db.getAllUsers();
   let kicked = 0;
+  let alertedAdmin = 0;
   let warned = 0;
   let errors = 0;
 
   for (const user of users) {
-    if (user.status !== 'active') continue;
+    const eligibleForExpiry =
+      user.status === 'active' ||
+      (autoKickOnExpiry && user.status === 'expired_pending_action');
+    if (!eligibleForExpiry) continue;
 
     const expiresAt = getUserExpiresAt(user);
     if (!expiresAt) continue;
 
     const msLeft = expiresAt.getTime() - nowDate.getTime();
+    const expiredDays = user.planDays || user.durationDays || 30;
 
-    // Case A: Expired -> Ban, wait 1500ms, Unban (not permanently blacklisted), mark expired, DM user
+    // Case A: Expired (expiresAt <= now)
     if (msLeft <= 0) {
-      const kickResult = await kickAndUnbanExpiredUser({
+      if (autoKickOnExpiry) {
+        const kickResult = await kickAndUnbanExpiredUser({
+          bot,
+          vipChannelId,
+          userId: user.userId,
+          unbanDelayMs,
+          sleep,
+          logger
+        });
+
+        if (kickResult.kicked || kickResult.ignorable) {
+          db.saveUser({ userId: user.userId, status: 'expired', adminNotifiedExpired: true });
+        }
+        if (kickResult.kicked) {
+          kicked++;
+        } else {
+          errors++;
+        }
+
+        await notifyExpiredUser({
+          bot,
+          userId: user.userId,
+          expiredDays,
+          removedFromGroup: true,
+          uiConfig,
+          logger
+        });
+
+        if (adminChatId) {
+          const statusNote = kickResult.kicked
+            ? 'Bot បាន kick & unban ចេញពី VIP Group រួចរាល់ ✅'
+            : `ចំណាំ៖ មិនអាច kick បាន (${escapeHTML(kickResult.error || 'unknown')})`;
+          try {
+            await bot.sendMessage(
+              adminChatId,
+              `ℹ️ <b>[VIP Expiry]</b> User ID <code>${user.userId}</code> (${escapeHTML(user.name || 'គ្មានឈ្មោះ')}) បានផុតកំណត់ (${expiredDays} ថ្ងៃ)។\n${statusNote}`,
+              { parse_mode: 'HTML' }
+            );
+          } catch (adminErr) {
+            logger.warn(`[VIP Expiry] Could not notify admin for userId=${user.userId}: ${adminErr.message}`);
+          }
+        }
+        continue;
+      }
+
+      // Admin-Controlled Mode (AUTO_KICK_ON_EXPIRY === false): alert once per expiry cycle, no auto-kick
+      if (user.adminNotifiedExpired) continue;
+
+      await notifyExpiredUser({
         bot,
-        vipChannelId,
         userId: user.userId,
-        unbanDelayMs,
-        sleep,
+        expiredDays,
+        removedFromGroup: false,
+        uiConfig,
         logger
       });
 
-      if (kickResult.kicked || kickResult.ignorable) {
-        db.saveUser({ userId: user.userId, status: 'expired' });
-      }
-      if (kickResult.kicked) {
-        kicked++;
-      } else {
-        errors++;
-      }
-
-      const expiredDays = user.planDays || user.durationDays || 30;
-      const renewKb = buildRenewVipKeyboard(uiConfig, '🔄 បន្ត VIP ឥឡូវនេះ');
-
-      try {
-        await bot.sendMessage(
-          user.userId,
-          `⚠️ <b>សមាជិកភាព VIP របស់អ្នកបានផុតកំណត់ (${expiredDays} ថ្ងៃ) ហើយ!</b>\n\n` +
-          `<blockquote>🎬 ដើម្បីចូលក្រុម <b>Dragon Town VIP 🎬</b> ម្តងទៀត និងបន្តទស្សនារឿងថ្មីៗ សូមចុចប៊ូតុងខាងក្រោមដើម្បីបង់ប្រាក់បន្តកញ្ចប់។</blockquote>`,
-          { parse_mode: 'HTML', reply_markup: renewKb }
-        );
-      } catch (dmErr) {
-        logger.warn(`[VIP Expiry] Could not DM expired userId=${user.userId}: ${dmErr.message}`);
-      }
-
+      let adminAlertSent = !adminChatId;
       if (adminChatId) {
-        const statusNote = kickResult.kicked
-          ? 'Bot បាន kick & unban ចេញពី VIP Group រួចរាល់ ✅'
-          : `ចំណាំ៖ មិនអាច kick បាន (${escapeHTML(kickResult.error || 'unknown')})`;
+        const card = buildAdminExpiryAlertCard({ user, expiresAt, config: uiConfig });
         try {
-          await bot.sendMessage(
-            adminChatId,
-            `ℹ️ <b>[VIP Expiry]</b> User ID <code>${user.userId}</code> (${escapeHTML(user.name || 'គ្មានឈ្មោះ')}) បានផុតកំណត់ (${expiredDays} ថ្ងៃ)។\n${statusNote}`,
-            { parse_mode: 'HTML' }
-          );
+          await bot.sendMessage(adminChatId, card.text, {
+            parse_mode: 'HTML',
+            reply_markup: card.reply_markup
+          });
+          adminAlertSent = true;
+          alertedAdmin++;
+          logger.log(`[VIP Expiry] Sent Admin expiry alert for userId=${user.userId}`);
         } catch (adminErr) {
-          logger.warn(`[VIP Expiry] Could not notify admin for userId=${user.userId}: ${adminErr.message}`);
+          errors++;
+          logger.warn(`[VIP Expiry] Could not send Admin expiry alert for userId=${user.userId}: ${adminErr.message}`);
         }
+      }
+
+      if (adminAlertSent) {
+        db.saveUser({
+          userId: user.userId,
+          status: 'expired_pending_action',
+          adminNotifiedExpired: true
+        });
       }
       continue;
     }
 
     // Case B: 3-Day Reminder (expiresAt - now <= 3 days and !warned3d)
+    if (user.status !== 'active') continue;
     const alreadyWarned = Boolean(user.warned3d || user.reminderSent);
     if (msLeft <= THREE_DAYS_MS && !alreadyWarned) {
       const daysRemaining = Math.max(1, Math.ceil(msLeft / (1000 * 60 * 60 * 24)));
@@ -159,7 +224,192 @@ async function runExpirySweep({
     }
   }
 
-  return { skipped: false, kicked, warned, errors };
+  return { skipped: false, kicked, alertedAdmin, warned, errors };
+}
+
+async function handleAdminExpiryAction({
+  action,
+  targetUserId,
+  bot,
+  db,
+  vipChannelId,
+  uiConfig = {},
+  now = new Date(),
+  unbanDelayMs = DEFAULT_UNBAN_DELAY_MS,
+  sleep = defaultSleep,
+  logger = console
+} = {}) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const userId = String(targetUserId || '').trim();
+  const latestUser = db.getUser(userId);
+  const expiredDays = latestUser?.planDays || latestUser?.durationDays || 30;
+
+  if (action === 'exp_kick') {
+    if (isUserActiveAt(latestUser, nowDate)) {
+      const activeExpiry = getUserExpiresAt(latestUser);
+      return {
+        ok: true,
+        preventedKick: true,
+        showAlert: true,
+        toastText: '✅ ភ្ញៀវនេះបានបន្ត VIP រួចហើយ!',
+        cardFooter: `✅ <b>មិនបានដកចេញទេ៖ ភ្ញៀវបានបន្ត VIP រួចហើយ</b> (ដល់ ${escapeHTML(formatDate(activeExpiry))})`,
+        clearMarkup: true
+      };
+    }
+
+    if (!vipChannelId) {
+      return {
+        ok: false,
+        showAlert: true,
+        toastText: '❌ Error: VIP_CHANNEL_ID មិនទាន់ដាក់ក្នុង .env ទេ!',
+        cardFooter: null,
+        clearMarkup: false
+      };
+    }
+
+    const kickResult = await kickAndUnbanExpiredUser({
+      bot,
+      vipChannelId,
+      userId,
+      unbanDelayMs,
+      sleep,
+      logger
+    });
+
+    if (!kickResult.kicked && !kickResult.ignorable) {
+      return {
+        ok: false,
+        showAlert: true,
+        toastText: `❌ មិនអាចដកចេញបាន៖ ${kickResult.error || 'unknown error'}`,
+        cardFooter: null,
+        clearMarkup: false
+      };
+    }
+
+    if (latestUser) {
+      db.saveUser({
+        userId,
+        status: 'expired',
+        adminNotifiedExpired: true
+      });
+    }
+
+    try {
+      await bot.sendMessage(
+        userId,
+        buildExpiredUserNoticeText({ expiredDays, removedFromGroup: true }),
+        { parse_mode: 'HTML', reply_markup: buildRenewVipKeyboard(uiConfig, '🔄 បន្ត VIP') }
+      );
+    } catch (dmErr) {
+      logger.warn(`[VIP Expiry] Could not DM kicked userId=${userId}: ${dmErr.message}`);
+    }
+
+    const footer = kickResult.kicked
+      ? '✅ <b>បានដកចេញពីក្រុមរួចរាល់</b>'
+      : '✅ <b>បានប្តូរស្ថានភាពជា Expired</b> (សមាជិកមិននៅក្នុងក្រុមស្រាប់)';
+
+    return {
+      ok: true,
+      kicked: kickResult.kicked,
+      ignorable: Boolean(kickResult.ignorable),
+      showAlert: false,
+      toastText: '✅ បានដកចេញពីក្រុមរួចរាល់',
+      cardFooter: footer,
+      clearMarkup: true
+    };
+  }
+
+  if (action === 'exp_remind') {
+    if (isUserActiveAt(latestUser, nowDate)) {
+      const activeExpiry = getUserExpiresAt(latestUser);
+      return {
+        ok: true,
+        preventedRemind: true,
+        showAlert: true,
+        toastText: '✅ ភ្ញៀវនេះបានបន្ត VIP រួចហើយ!',
+        cardFooter: `✅ <b>ភ្ញៀវបានបន្ត VIP រួចហើយ</b> (ដល់ ${escapeHTML(formatDate(activeExpiry))})`,
+        clearMarkup: true
+      };
+    }
+
+    try {
+      await bot.sendMessage(
+        userId,
+        buildExpiredUserNoticeText({ expiredDays, removedFromGroup: false }),
+        { parse_mode: 'HTML', reply_markup: buildRenewVipKeyboard(uiConfig, '🔄 បន្ត VIP ឥឡូវនេះ') }
+      );
+      return {
+        ok: true,
+        reminded: true,
+        showAlert: false,
+        toastText: '📩 បានផ្ញើសាររំលឹកទៅភ្ញៀវហើយ',
+        cardFooter: null,
+        clearMarkup: false
+      };
+    } catch (dmErr) {
+      logger.warn(`[VIP Expiry] Could not DM reminder to userId=${userId}: ${dmErr.message}`);
+      return {
+        ok: false,
+        showAlert: true,
+        toastText: '⚠️ មិនអាចផ្ញើសារទៅភ្ញៀវបានទេ (គាត់អាច Block Bot)',
+        cardFooter: null,
+        clearMarkup: false
+      };
+    }
+  }
+
+  if (action === 'exp_grace3d') {
+    const existingExpiryMs = getUserExpiresAt(latestUser)?.getTime() || 0;
+    const newExpiresAt = new Date(Math.max(nowDate.getTime(), existingExpiryMs) + THREE_DAYS_MS);
+    const nextIso = newExpiresAt.toISOString();
+
+    db.saveUser({
+      userId,
+      name: latestUser?.name || undefined,
+      username: latestUser?.username || undefined,
+      planId: latestUser?.planId || '1m',
+      planName: latestUser?.planName || undefined,
+      planDays: expiredDays,
+      durationDays: expiredDays,
+      joinedAt: latestUser?.joinedAt || nowDate.toISOString(),
+      expiresAt: nextIso,
+      expiryDate: nextIso,
+      status: 'active',
+      warned3d: true,
+      reminderSent: true,
+      adminNotifiedExpired: false
+    });
+
+    try {
+      await bot.sendMessage(
+        userId,
+        `⏳ <b>Admin បានពន្យារសមាជិកភាព VIP របស់អ្នកចំនួន 3 ថ្ងៃបន្ថែម!</b>\n\n` +
+        `<blockquote>📅 ផុតកំណត់ថ្មី៖ <b>${escapeHTML(formatDate(newExpiresAt))}</b></blockquote>\n\n` +
+        `សូមចុចប៊ូតុងខាងក្រោមដើម្បីបន្តកញ្ចប់ VIP នៅពេលរួចរាល់ ✅`,
+        { parse_mode: 'HTML', reply_markup: buildRenewVipKeyboard(uiConfig, '🔄 បន្ត VIP') }
+      );
+    } catch (dmErr) {
+      logger.warn(`[VIP Expiry] Could not DM 3-day grace notice to userId=${userId}: ${dmErr.message}`);
+    }
+
+    return {
+      ok: true,
+      graced: true,
+      expiresAt: newExpiresAt,
+      showAlert: false,
+      toastText: '⏳ បានពន្យារ 3 ថ្ងៃរួចរាល់',
+      cardFooter: `⏳ <b>បានពន្យារ 3 ថ្ងៃ</b> (ផុតកំណត់ថ្មី៖ ${escapeHTML(formatDate(newExpiresAt))})`,
+      clearMarkup: true
+    };
+  }
+
+  return {
+    ok: false,
+    showAlert: false,
+    toastText: '⚠️ Unknown expiry action',
+    cardFooter: null,
+    clearMarkup: false
+  };
 }
 
 async function checkBotGroupPermissions({ bot, vipChannelId } = {}) {
@@ -197,5 +447,6 @@ module.exports = {
   isIgnorableKickError,
   kickAndUnbanExpiredUser,
   runExpirySweep,
+  handleAdminExpiryAction,
   checkBotGroupPermissions
 };

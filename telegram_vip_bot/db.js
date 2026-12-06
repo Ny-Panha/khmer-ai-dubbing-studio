@@ -152,6 +152,12 @@ function saveUser(userData) {
     merged.warned3d = userData.reminderSent;
     merged.reminderSent = userData.reminderSent;
   }
+  if (typeof userData.adminNotifiedExpired === 'boolean') {
+    merged.adminNotifiedExpired = userData.adminNotifiedExpired;
+  }
+  if (userData.username) {
+    merged.username = String(userData.username).replace(/^@+/, '');
+  }
 
   db.users[key] = merged;
   writeDB(db);
