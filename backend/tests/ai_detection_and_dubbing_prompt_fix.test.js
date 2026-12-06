@@ -218,12 +218,19 @@ test('Step 4: MediaLibrary top tabs prevent truncation and DubbingModeTab render
   assert.match(dubbingModeTabJsx, /⚡ ឃ្លាខ្លីត្រូវមាត់ 100% \(Strict Lip-Sync\)/);
 });
 
+function readGeminiRouteBundle(dashDir, extraFile) {
+  const routeDir = path.join(dashDir, 'gemini-route');
+  const routeParts = fs.existsSync(routeDir)
+    ? fs.readdirSync(routeDir).sort().map((f) => fs.readFileSync(path.join(routeDir, f), 'utf8'))
+    : [];
+  const parts = [fs.readFileSync(path.join(dashDir, 'GeminiRouteModal.jsx'), 'utf8'), ...routeParts];
+  if (extraFile) parts.push(fs.readFileSync(path.join(dashDir, extraFile), 'utf8'));
+  return parts.join('\n');
+}
+
 test('Step 5: Batch Generate Studio (GeminiRouteModal) renders full 4-group Batch Script Setup panel and wires parameters into startGenerationJob', () => {
   const dashDir = path.join(__dirname, '..', '..', 'frontend', 'src', 'components', 'dashboard');
-  const geminiModalJsx =
-    fs.readFileSync(path.join(dashDir, 'GeminiRouteModal.jsx'), 'utf8') +
-    '\n' +
-    fs.readFileSync(path.join(dashDir, 'BatchScriptSetupPanel.jsx'), 'utf8');
+  const geminiModalJsx = readGeminiRouteBundle(dashDir, 'BatchScriptSetupPanel.jsx');
 
   // 1. Collapsible Batch Script Setup section & 4 configuration groups
   assert.match(geminiModalJsx, /កំណត់ទម្រង់បង្កើត Script \(Batch Script Setup\)/);
@@ -248,10 +255,7 @@ test('Step 5: Batch Generate Studio (GeminiRouteModal) renders full 4-group Batc
 
 test('Step 6: Impeccable / Unslop UI cleanup in GeminiRouteModal removes duplicate cascade/footer trackers and renders DubbingStepCardsBar + unified single action row', () => {
   const dashDir = path.join(__dirname, '..', '..', 'frontend', 'src', 'components', 'dashboard');
-  const geminiModalJsx =
-    fs.readFileSync(path.join(dashDir, 'GeminiRouteModal.jsx'), 'utf8') +
-    '\n' +
-    fs.readFileSync(path.join(dashDir, 'BatchScriptSetupPanel.jsx'), 'utf8');
+  const geminiModalJsx = readGeminiRouteBundle(dashDir, 'BatchScriptSetupPanel.jsx');
   const cardsBarPath = path.join(__dirname, '..', '..', 'frontend', 'src', 'features', 'dubbing-runner', 'DubbingStepCardsBar.jsx');
   const cardsBarJsx = fs.existsSync(cardsBarPath) ? fs.readFileSync(cardsBarPath, 'utf8') : '';
   const combinedJsx = geminiModalJsx + '\n' + cardsBarJsx;
@@ -296,10 +300,7 @@ test('Step 7: Direct URL Route System (/home, /studio, /batch, /quota, /export, 
 test('Step 8: Batch Studio 3-Step Runners, 2-Row Control Bar, Episode Card Stage Modules, and Duplicate Job Guard', () => {
   const jobRoutesSource = fs.readFileSync(path.join(__dirname, '..', 'routes', 'jobRoutes.js'), 'utf8');
   const dashDir = path.join(__dirname, '..', '..', 'frontend', 'src', 'components', 'dashboard');
-  const geminiModalJsx =
-    fs.readFileSync(path.join(dashDir, 'GeminiRouteModal.jsx'), 'utf8') +
-    '\n' +
-    fs.readFileSync(path.join(dashDir, 'BatchEpisodeCard.jsx'), 'utf8');
+  const geminiModalJsx = readGeminiRouteBundle(dashDir, 'BatchEpisodeCard.jsx');
   const demucsJsx = fs.readFileSync(path.join(__dirname, '..', '..', 'frontend', 'src', 'components', 'dashboard', 'route-runners', 'EpisodeDemucsProgressCard.jsx'), 'utf8');
   const ttsJsx = fs.readFileSync(path.join(__dirname, '..', '..', 'frontend', 'src', 'components', 'dashboard', 'route-runners', 'EpisodeTtsProgressCard.jsx'), 'utf8');
   const translateJsx = fs.readFileSync(path.join(__dirname, '..', '..', 'frontend', 'src', 'components', 'dashboard', 'route-runners', 'EpisodeTranslateProgressCard.jsx'), 'utf8');

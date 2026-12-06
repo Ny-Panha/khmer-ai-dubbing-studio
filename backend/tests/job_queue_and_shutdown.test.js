@@ -229,9 +229,12 @@ test('forced script translation leaves reset to backend and does not poll virtua
   const jobRoutesSrc = fs.readFileSync(path.resolve(__dirname, '../routes/jobRoutes.js'), 'utf8');
   assert.match(jobRoutesSrc, /isVirtualLock: Boolean\(err\.isVirtualLock\)/);
 
-  const geminiModalSrc = fs.readFileSync(
-    path.resolve(__dirname, '../../frontend/src/components/dashboard/GeminiRouteModal.jsx'),
-    'utf8'
-  );
+  const geminiRouteDir = path.resolve(__dirname, '../../frontend/src/components/dashboard/gemini-route');
+  const geminiModalSrc = [
+    fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/GeminiRouteModal.jsx'), 'utf8'),
+    ...(fs.existsSync(geminiRouteDir)
+      ? fs.readdirSync(geminiRouteDir).sort().map((f) => fs.readFileSync(path.join(geminiRouteDir, f), 'utf8'))
+      : []),
+  ].join('\n');
   assert.doesNotMatch(geminiModalSrc, /resetEpisodeStateApi\(\{[^}]*resetType: 'script'/);
 });

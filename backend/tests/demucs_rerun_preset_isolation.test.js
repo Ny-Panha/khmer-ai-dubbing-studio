@@ -133,7 +133,10 @@ test('Demucs Re-run & Preset Isolation: progress isolation, batch force=true, an
     assert.match(ffmpegSvc, /Rendering cancelled to prevent original Chinese dialogue leak/);
 
     const selectors = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/features/gemini-route/utils/geminiRouteSelectors.js'), 'utf8');
-    const modal = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/GeminiRouteModal.jsx'), 'utf8');
+    const modal =
+      fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/GeminiRouteModal.jsx'), 'utf8') +
+      '\n' +
+      fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/gemini-route/useEpisodeQueueView.js'), 'utf8');
     assert.match(selectors, /selectCompletedDemucsCount\(episodes = \[\], completedDemucsEpIds = null, demucsLiveStats = null, separationPreset = null\)/);
     assert.match(modal, /selectCompletedDemucsCount\(episodes, completedDemucsEpIds, demucsLiveStats, separationPreset\)/);
   });

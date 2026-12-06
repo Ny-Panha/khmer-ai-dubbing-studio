@@ -343,7 +343,10 @@ test('10-Step Full (standard) is default mode in adapter & Batch Studio UI and o
   assert.equal(normOverride.mode, 'dialogue');
 
   // 3. UI checks: Batch Studio defaults to 'standard' and renders 1-click 10-Step Full switcher
-  const modalSrc = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/GeminiRouteModal.jsx'), 'utf8');
+  const modalSrc =
+    fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/GeminiRouteModal.jsx'), 'utf8') +
+    '\n' +
+    fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/gemini-route/useSeriesScopedBatchState.js'), 'utf8');
   const setupSrc = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/BatchScriptSetupPanel.jsx'), 'utf8');
   assert.equal(modalSrc.includes("useState('ocr_only')"), false, 'Batch Studio must not hardcode ocr_only as default');
   assert.match(modalSrc, /dragondub_pipeline_mode/);

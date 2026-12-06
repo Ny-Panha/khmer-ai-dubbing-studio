@@ -140,12 +140,18 @@ test("Step 3 (Rule A — Frontend Multi-Function Modules): DubbingRunnerContext,
   }
   assert.ok(countLines("frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx") < 850);
 
-  // 3B: BatchScriptSetupPanel.jsx & BatchEpisodeCard.jsx called by GeminiRouteModal.jsx
-  const modalSrc = readRel("frontend/src/components/dashboard/GeminiRouteModal.jsx");
+  // 3B: BatchScriptSetupPanel.jsx & BatchEpisodeCard.jsx called by GeminiRouteModal + gemini-route/ sub-modules
+  const geminiRouteDir = path.join(REPO_ROOT, "frontend/src/components/dashboard/gemini-route");
+  const modalSrc = [
+    readRel("frontend/src/components/dashboard/GeminiRouteModal.jsx"),
+    ...(fs.existsSync(geminiRouteDir)
+      ? fs.readdirSync(geminiRouteDir).sort().map((f) => fs.readFileSync(path.join(geminiRouteDir, f), "utf8"))
+      : []),
+  ].join("\n");
   assert.ok(fs.existsSync(path.join(REPO_ROOT, "frontend/src/components/dashboard/BatchScriptSetupPanel.jsx")));
   assert.ok(fs.existsSync(path.join(REPO_ROOT, "frontend/src/components/dashboard/BatchEpisodeCard.jsx")));
-  assert.match(modalSrc, /import BatchScriptSetupPanel from '\.\/BatchScriptSetupPanel'/);
-  assert.match(modalSrc, /import BatchEpisodeCard from '\.\/BatchEpisodeCard'/);
+  assert.match(modalSrc, /import BatchScriptSetupPanel from '(?:\.\.|\.)\/BatchScriptSetupPanel'/);
+  assert.match(modalSrc, /import BatchEpisodeCard from '(?:\.\.|\.)\/BatchEpisodeCard'/);
   assert.match(modalSrc, /<BatchScriptSetupPanel\b/);
   assert.match(modalSrc, /<BatchEpisodeCard\b/);
   assert.ok(countLines("frontend/src/components/dashboard/GeminiRouteModal.jsx") < 3200);

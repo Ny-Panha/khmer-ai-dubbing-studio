@@ -9,8 +9,17 @@ function read(...parts) {
   return fs.readFileSync(path.join(...parts), 'utf-8');
 }
 
+function readGeminiModalBundle() {
+  const dashDir = path.join(FRONTEND_SRC, 'components', 'dashboard');
+  const routeDir = path.join(dashDir, 'gemini-route');
+  const routeParts = fs.existsSync(routeDir)
+    ? fs.readdirSync(routeDir).sort().map((f) => fs.readFileSync(path.join(routeDir, f), 'utf-8'))
+    : [];
+  return [read(dashDir, 'GeminiRouteModal.jsx'), ...routeParts].join('\n');
+}
+
 test('Step 1: Top selection pills show accurate counts and include incompleteEpisodes', () => {
-  const modal = read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx');
+  const modal = readGeminiModalBundle();
   assert.match(modal, /pill-select-all/);
   assert.match(modal, /pill-select-incomplete/);
   assert.match(modal, /ទាំងអស់\s*\(\$\{episodes\.length\}\s*ភាគ\)/);
@@ -24,7 +33,7 @@ test('Step 1: Top selection pills show accurate counts and include incompleteEpi
 });
 
 test('Step 1b: Elimination of blocking warning modal when selectedEpIds is empty', () => {
-  const modal = read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx');
+  const modal = readGeminiModalBundle();
   // Check that handleStartBatchTranslate, handleBatchGenerateTTS, handleBatchDemucsSeparation, handleRunAll3Steps auto-target
   assert.doesNotMatch(modal, /សូមជ្រើសរើសភាគដែលចង់ Translate ជាមុនសិន/);
   assert.doesNotMatch(modal, /សូមជ្រើសរើសភាគដែលចង់បង្កើតសំឡេង AI ជាមុនសិន/);
@@ -33,13 +42,13 @@ test('Step 1b: Elimination of blocking warning modal when selectedEpIds is empty
 });
 
 test('Step 2: Unified 3-step pipeline engine for batch & individual cards', () => {
-  const modal = read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx');
+  const modal = readGeminiModalBundle();
   assert.match(modal, /handleRunAll3Steps/);
   assert.match(modal, /ផលិតស្វ័យប្រវត្តិទាំង 3 ជំហាន/);
 });
 
 test('Step 3: Decluttered top header - script setup collapsed & single compact progress summary', () => {
-  const modal = read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx');
+  const modal = readGeminiModalBundle();
   const cardsBarPath = path.join(FRONTEND_SRC, 'features', 'dubbing-runner', 'DubbingStepCardsBar.jsx');
   const cardsBar = fs.existsSync(cardsBarPath) ? fs.readFileSync(cardsBarPath, 'utf8') : '';
   const combined = modal + '\n' + cardsBar;
@@ -62,7 +71,7 @@ test('Step 4: Route runner console drawers default collapsed to preserve screen 
 
 test('Step 5: Selection locking and accurate queued status during active batch runs', () => {
   const modal =
-    read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx') +
+    readGeminiModalBundle() +
     '\n' +
     read(FRONTEND_SRC, 'components', 'dashboard', 'BatchEpisodeCard.jsx');
   assert.match(modal, /const\s+isBatchExecutionActive\s*=\s*Boolean\(/);
@@ -77,7 +86,7 @@ test('Step 5: Selection locking and accurate queued status during active batch r
 
 test('Step 6: Sidebar step cards (1-4) filter right episode queue with [All | Todo | Done] tabs and compact cards', () => {
   const stepBar = read(FRONTEND_SRC, 'features', 'dubbing-runner', 'DubbingStepCardsBar.jsx');
-  const modal = read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx');
+  const modal = readGeminiModalBundle();
   const focusBar = read(FRONTEND_SRC, 'components', 'dashboard', 'BatchStageFocusBar.jsx');
   const epCard = read(FRONTEND_SRC, 'components', 'dashboard', 'BatchEpisodeCard.jsx');
 

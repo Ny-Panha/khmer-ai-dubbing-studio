@@ -231,7 +231,12 @@ test('Turbo Demucs & Clean BGM Speed Optimization (Steps 1–3)', async (t) => {
     assert.match(cardsBar, /Demucs Turbo/);
     assert.match(cardsBar, /Fight SFX/);
 
-    const modal = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx'), 'utf8');
+    const modal =
+      fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx'), 'utf8') +
+      '\n' +
+      fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'useSeriesScopedBatchState.js'), 'utf8') +
+      '\n' +
+      fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'BatchControlSidebar.jsx'), 'utf8');
     assert.match(modal, /dragondub_separation_preset/);
     assert.match(modal, /onSeparationPresetChange=\{setSeparationPreset\}/);
   });

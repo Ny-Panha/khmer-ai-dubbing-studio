@@ -26,7 +26,10 @@ test('Empty Text Guard: Static code audit of Frontend and Backend', () => {
     fs.readFileSync(path.resolve(__dirname, '../../frontend/src/hooks/audio-dubbing/useSegmentTextAndSplit.js'), 'utf8');
   const clipInspectorCode = fs.readFileSync(clipInspectorPath, 'utf8');
   const scriptReviewCode = fs.readFileSync(scriptReviewPath, 'utf8');
-  const geminiModalCode = fs.readFileSync(geminiModalPath, 'utf8');
+  const geminiModalCode =
+    fs.readFileSync(geminiModalPath, 'utf8') +
+    '\n' +
+    fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/gemini-route/useBatchTtsRunner.js'), 'utf8');
   const audioRoutesCode =
     fs.readFileSync(path.resolve(__dirname, '../routes/audio/ttsGenerateRoutes.js'), 'utf8') +
     '\n' +

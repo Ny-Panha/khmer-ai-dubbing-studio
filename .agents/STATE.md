@@ -2,12 +2,54 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-06 17:05 (UTC+7)
+- **Timestamp:** 2026-12-06 17:45 (UTC+7)
 - **Branch:** `main`
 
 ## Summary
 
-### 2026-12-06 17:05 — Phase 3C Complete: Split `useAudioDubbing.js` God Hook (3,382 → 171 lines) into 15 Focused Modules ✅
+### 2026-12-06 17:45 — Phase 3D Complete: Split `GeminiRouteModal.jsx` God Component (3,585 → 121 lines) into 17 Focused Modules ✅
+- **Committed Phase 3C Checkpoint:** Git commit `e82ef7f` (`refactor(hooks): Phase 3C - split useAudioDubbing.js into 15 focused modules`).
+- **Zero-Cycle 3-Layer Component/Hook Architecture under [`frontend/src/components/dashboard/gemini-route/`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/):**
+  - **Thin Facade:** [`frontend/src/components/dashboard/GeminiRouteModal.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/GeminiRouteModal.jsx) (**121 lines**, down from 3,585; `< 200` target) — preserves exact default export, all 19 props, DOM `data-testid`s, and `StudioConfirmDialog` integration.
+  - **Layer 0 (Pure Helpers — 2 files):**
+    - [`geminiRouteBatchHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/geminiRouteBatchHelpers.js) (402 lines / <= 390 code lines) — folder-scoped state defaults, localStorage helpers, payload builders, settlement/repair outcome summaries, speaker voice map, Step 4 aspect ratio, stage summaries, header quota badge & warning banner computation.
+    - [`geminiRouteApiHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/geminiRouteApiHelpers.js) (300 lines) — episode summary hydration, fresh server fetch, TTS segment resolver, TTS/Demucs progress pollers, repair snapshot polling, Demucs reconnect matcher, kill-translate target resolver, Demucs request/recovery helpers.
+  - **Layer 1 (Focused Custom Hooks — 9 files):**
+    - [`useSeriesScopedBatchState.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useSeriesScopedBatchState.js) (303 lines) — `useSeriesScopedBatchState`, `useStudioConfirmDialog`, `useBatchSetupPreferences`, `useBatchOriginRefs`.
+    - [`useEpisodeQueueView.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useEpisodeQueueView.js) (346 lines) — selection + `useDubbingFeature` integration, keyed-scope filters, stage summaries, `isBatchExecutionActive`, derived counters.
+    - [`useBatchQueueSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useBatchQueueSync.js) (397 lines) — `useLayoutEffect` ref sync, server sync + Demucs reconnect on open, SSE job completion refresh, repair job polling, quota ticker, Escape close, timer cleanup.
+    - [`useBatchSubtitleImport.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useBatchSubtitleImport.js) (124 lines) — `.srt`/`.json` UTF-8 subtitle import and episode patch flow.
+    - [`useBatchTranslateAndRepair.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useBatchTranslateAndRepair.js) (425 lines / <= 395 code lines) — batch translate enqueue, re-translate confirm, OCR translate, single retry, broken segment repair.
+    - [`useBatchTtsRunner.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useBatchTtsRunner.js) (351 lines) — parallel batch Khmer TTS runner, live SSE/poll progress, `skippedEmpty` guard, `handleKillTTS`.
+    - [`useBatchDemucsRunner.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useBatchDemucsRunner.js) (352 lines) — sequential Demucs Clean BGM separation, 409 attach/recovery, fatal RAM/network guard, `handleKillDemucs`.
+    - [`useBatchPipelineActions.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useBatchPipelineActions.js) (162 lines) — `handleKillTranslate`, `handleRescanEpisodeGender`, `handleRunAll3Steps`.
+    - [`useGeminiRouteController.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useGeminiRouteController.js) (184 lines) — top-level hook orchestrator composing all Layer 1 hooks cleanly for `GeminiRouteModal.jsx`.
+  - **Layer 2 (Presentational Sub-Components — 6 files):**
+    - [`BatchModalHeader.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/BatchModalHeader.jsx) (167 lines) — header + Key Pool badge + `BatchModalFooter`.
+    - [`BatchQuickSelectRow.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/BatchQuickSelectRow.jsx) (284 lines) — quota warning strip + quick-select pills + selection-locked badge.
+    - [`BatchActionsToolbar.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/BatchActionsToolbar.jsx) (245 lines) — repair/kill-translate CTAs, Step 4 aspect ratio toggle, Export Studio trigger, test compatibility buttons.
+    - [`BatchControlSidebar.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/BatchControlSidebar.jsx) (157 lines) — left sticky control column composing `BatchQuickSelectRow`, `BatchScriptSetupPanel`, `DubbingStepCardsBar`, `BatchActionsToolbar`.
+    - [`BatchQueueBanners.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/BatchQueueBanners.jsx) (159 lines) — dismissible info/success/error banners & queue empty states.
+    - [`BatchQueueSection.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/BatchQueueSection.jsx) (280 lines) — right episode queue header, `BatchStageFocusBar`, repair running banner, and `<BatchEpisodeCard />` grid.
+  - Updated static-source file paths in 10 static-audit tests under `backend/tests/` to include `frontend/src/components/dashboard/gemini-route/` while keeping 100% of assertions intact.
+- **Code Smell & React 19 Hygiene Cleanup:**
+  - Eliminated all **124/124** baseline Oxlint warnings in `GeminiRouteModal.jsx` (58 unused vars/imports, 19 complexity, 14 `no-empty`, 14 `max-depth`, 8 `exhaustive-deps`, 5 `react(refs)`, 3 `set-state-in-effect`, 2 `preserve-manual-memoization`, 1 `max-lines`).
+  - Verified **0 circular imports** (`INTERNAL_FILES=18 CYCLES=0`) across the entire facade + `gemini-route/` DAG.
+- **Verification:**
+  - Targeted Oxlint (`GeminiRouteModal.jsx` + `gemini-route/`): **0 errors, 0 warnings** (`28ms`, 18 files).
+  - Full `npm --prefix frontend run lint -- --quiet`: **0 errors**, total frontend warnings reduced `1,224 → 1,100` (**-124 warnings**).
+  - `npm --prefix frontend run build`: **PASS (`826ms`, 2,092 modules transformed)**.
+  - Verified **100% PASS** on all Phase 3D / `GeminiRouteModal` test suites: `ai_detection_and_dubbing_prompt_fix` (8/8), `autofit_live_console` (3/3), `clean_unified_3step_batch_pipeline` (7/7), `demucs_rerun_preset_isolation` (6/6), `drama_genre_and_direction_presets` (13/13), `empty_text_guard` (3/3), `job_queue_and_shutdown` (6/6), `ocr_only_srt_mode` (10/10), `series_persist_and_sync` (16/16), `khmer_srt_zero_gemini` (11/11), `gemini_quota_tracker_and_routes` (5/5), plus `GeminiRouteModal` subtests in `repair_broken_segments` (0 native confirm/alert + `StudioConfirmDialog`), `full_project_master_upgrade` (Phase 2 PASS), `reusable_1by1_dubbing_feature` (Steps 3b/5/6b PASS), `turbo_demucs_clean_bgm_speed` (Step 2c/3 PASS), and `clean_modular_file_structure` (Step 3B PASS).
+
+## Active Environment
+- Branch: `main` (Backend `http://localhost:5000`, Frontend `http://localhost:5175`).
+
+## Next Steps
+- Git commit Phase 3D checkpoint, then continue Phase 3 (next God Files from `CODE_AUDIT.md`: `TimelineEditor.jsx` or `usePlayerAudioSync.js`) or proceed to **Phase 4** (CI Quality Gate).
+
+---
+
+### Previous: 2026-12-06 17:05 — Phase 3C Complete: Split `useAudioDubbing.js` God Hook (3,382 → 171 lines) into 15 Focused Modules ✅
 - **Committed Phase 3B Checkpoint:** Git commit `1c6ed81` (`refactor(audio): Phase 3B - split audioRoutes.js into 13 focused modules`).
 - **Zero-Cycle 3-Layer Hook Architecture under [`frontend/src/hooks/audio-dubbing/`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/):**
   - **Facade:** [`frontend/src/hooks/useAudioDubbing.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useAudioDubbing.js) (**171 lines**, down from 3,382; `< 180` target) — re-exports `retryEditedClipTts` and composes all 8 domain sub-hooks with 100% identical **32/32 return keys**, function signatures, and controlled/uncontrolled state semantics (also fixed latent `handleSaveEpisodeBackground` destructuring guard).

@@ -88,10 +88,15 @@ test('Phase 5a: audioSeparationService has no machine-specific paths and honours
 });
 
 test('Phase 2: GeminiRouteModal renders 4 batch action buttons and 3 stage cards per episode', () => {
-  const modal =
-    read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx') +
-    '\n' +
-    read(FRONTEND_SRC, 'components', 'dashboard', 'BatchEpisodeCard.jsx');
+  const routeDir = path.join(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route');
+  const routeParts = fs.existsSync(routeDir)
+    ? fs.readdirSync(routeDir).sort().map((f) => fs.readFileSync(path.join(routeDir, f), 'utf8'))
+    : [];
+  const modal = [
+    read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx'),
+    ...routeParts,
+    read(FRONTEND_SRC, 'components', 'dashboard', 'BatchEpisodeCard.jsx'),
+  ].join('\n');
   assert.match(modal, /batch-primary-execution-row/);
   assert.match(modal, /1\.\s*Translate\s*Script/);
   assert.match(modal, /2\.\s*AI\s*Translate\s*Voice/);

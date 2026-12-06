@@ -84,8 +84,10 @@ test('Step 3b: GeminiRouteModal integrates DubbingStepCardsBar for unified 1-by-
   const modal =
     read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx') +
     '\n' +
+    read(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'BatchControlSidebar.jsx') +
+    '\n' +
     read(FRONTEND_SRC, 'components', 'dashboard', 'BatchEpisodeCard.jsx');
-  assert.match(modal, /import\s+.*DubbingStepCardsBar.*from\s+['"]\.\.\/\.\.\/features\/dubbing-runner['"]/);
+  assert.match(modal, /import\s+.*DubbingStepCardsBar.*from\s+['"](?:\.\.\/){2,3}features\/dubbing-runner['"]/);
   assert.match(modal, /<DubbingStepCardsBar/);
 });
 
@@ -115,6 +117,10 @@ test('Step 5: DubbingRunnerContext exports runnerLiveStats and GeminiRouteModal 
 
   const modal =
     read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx') +
+    '\n' +
+    read(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'useEpisodeQueueView.js') +
+    '\n' +
+    read(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'BatchQueueSection.jsx') +
     '\n' +
     read(FRONTEND_SRC, 'components', 'dashboard', 'BatchEpisodeCard.jsx');
   assert.match(modal, /runnerLiveStats/);
@@ -157,7 +163,10 @@ test('Step 6b: EpisodeCompactProgressCard and BatchEpisodeCard stage UI integrat
   assert.match(epCard, /isCurrentCompactRunnerEp/);
   assert.match(epCard, /isCompactDone/);
 
-  const modal = read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx');
+  const modal =
+    read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiRouteModal.jsx') +
+    '\n' +
+    read(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'BatchQueueSection.jsx');
   assert.match(modal, /runSingleAutoCompact=\{runSingleAutoCompact\}/);
 });
 
