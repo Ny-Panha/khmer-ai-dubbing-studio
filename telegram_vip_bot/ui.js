@@ -6,6 +6,8 @@ const VALID_PLAN_IDS = new Set(['1m', '3m', '6m']);
 const DUPLICATE_RECEIPT_MESSAGE =
   '❌ វិក្កយបត្រនេះត្រូវបានប្រើប្រាស់រួចហើយ! សូមផ្ញើវិក្កយបត្របង់ប្រាក់ថ្មី។';
 
+const WEBAPP_BUTTON_LABEL = '📱 បើក VIP Mini App';
+
 const ADMIN_KEYBOARD_BUTTONS = {
   MEMBERS: '👥 សមាជិក VIP',
   EXPIRING: '⏰ ជិតផុតកំណត់',
@@ -170,23 +172,41 @@ function buildRenewVipKeyboard(config = {}, buttonLabel = '🔄 បន្ត VIP
   return { inline_keyboard: [row] };
 }
 
-function buildAdminReplyKeyboard() {
+function resolveWebAppUrl(config = {}) {
+  const raw = String(config?.webAppUrl || '').trim();
+  if (!raw) return null;
+  if (!/^https:\/\/[^\s]+$/i.test(raw)) return null;
+  return raw;
+}
+
+function buildAdminReplyKeyboard(config = {}) {
+  const webAppUrl = resolveWebAppUrl(config);
+  const rows = [];
+  if (webAppUrl) {
+    rows.push([{ text: WEBAPP_BUTTON_LABEL, web_app: { url: webAppUrl } }]);
+  }
+  rows.push(
+    [{ text: ADMIN_KEYBOARD_BUTTONS.MEMBERS }, { text: ADMIN_KEYBOARD_BUTTONS.EXPIRING }],
+    [{ text: ADMIN_KEYBOARD_BUTTONS.ADD_DAYS }, { text: ADMIN_KEYBOARD_BUTTONS.DB_STATS }],
+    [{ text: ADMIN_KEYBOARD_BUTTONS.PERMISSIONS }, { text: ADMIN_KEYBOARD_BUTTONS.CUSTOMER_UI }]
+  );
   return {
-    keyboard: [
-      [{ text: ADMIN_KEYBOARD_BUTTONS.MEMBERS }, { text: ADMIN_KEYBOARD_BUTTONS.EXPIRING }],
-      [{ text: ADMIN_KEYBOARD_BUTTONS.ADD_DAYS }, { text: ADMIN_KEYBOARD_BUTTONS.DB_STATS }],
-      [{ text: ADMIN_KEYBOARD_BUTTONS.PERMISSIONS }, { text: ADMIN_KEYBOARD_BUTTONS.CUSTOMER_UI }]
-    ],
+    keyboard: rows,
     resize_keyboard: true,
     is_persistent: true
   };
 }
 
-function buildCustomerReplyKeyboard() {
+function buildCustomerReplyKeyboard(config = {}) {
+  const webAppUrl = resolveWebAppUrl(config);
+  const rows = [
+    [{ text: CUSTOMER_KEYBOARD_BUTTONS.BUY_RENEW }, { text: CUSTOMER_KEYBOARD_BUTTONS.MY_STATUS }]
+  ];
+  if (webAppUrl) {
+    rows.push([{ text: WEBAPP_BUTTON_LABEL, web_app: { url: webAppUrl } }]);
+  }
   return {
-    keyboard: [
-      [{ text: CUSTOMER_KEYBOARD_BUTTONS.BUY_RENEW }, { text: CUSTOMER_KEYBOARD_BUTTONS.MY_STATUS }]
-    ],
+    keyboard: rows,
     resize_keyboard: true,
     is_persistent: true
   };
@@ -251,6 +271,11 @@ function buildWelcomeKeyboard(config = {}, { selectedPlanId = DEFAULT_PLAN_ID, h
     utilityRow.push({ text: '💬 ទាក់ទង Admin', url: adminUrl });
   }
   rows.push(utilityRow);
+
+  const webAppUrl = resolveWebAppUrl(config);
+  if (webAppUrl) {
+    rows.push([{ text: WEBAPP_BUTTON_LABEL, web_app: { url: webAppUrl } }]);
+  }
 
   return { inline_keyboard: rows };
 }
@@ -820,6 +845,7 @@ function buildAddDaysConfirmView({ mode = 'user', user = null, days = 15, active
 module.exports = {
   DEFAULT_PLAN_ID,
   DUPLICATE_RECEIPT_MESSAGE,
+  WEBAPP_BUTTON_LABEL,
   ADMIN_KEYBOARD_BUTTONS,
   CUSTOMER_KEYBOARD_BUTTONS,
   DEFAULT_MENU_COMMANDS,
@@ -833,6 +859,7 @@ module.exports = {
   getPlans,
   resolvePlan,
   resolveAdminContactUrl,
+  resolveWebAppUrl,
   buildContactAdminKeyboard,
   buildRenewVipKeyboard,
   buildAdminReplyKeyboard,

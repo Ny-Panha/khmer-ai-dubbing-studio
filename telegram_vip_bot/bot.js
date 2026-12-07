@@ -8,6 +8,7 @@ const { seedLegacyVipsOnce } = require('./legacyVipSeed');
 const {
   DEFAULT_PLAN_ID,
   DUPLICATE_RECEIPT_MESSAGE,
+  WEBAPP_BUTTON_LABEL,
   ADMIN_KEYBOARD_BUTTONS,
   CUSTOMER_KEYBOARD_BUTTONS,
   DEFAULT_MENU_COMMANDS,
@@ -18,6 +19,7 @@ const {
   getPlans,
   resolvePlan,
   resolveAdminContactUrl,
+  resolveWebAppUrl,
   buildContactAdminKeyboard,
   buildAdminReplyKeyboard,
   buildCustomerReplyKeyboard,
@@ -34,6 +36,13 @@ const {
   buildAddDaysConfirmView,
   classifyCallbackAction
 } = require('./ui');
+const {
+  DEFAULT_WEBAPP_HOST,
+  resolveWebAppPort,
+  resolveWebAppUrlFromEnv,
+  parseAdminIdSet,
+  createWebAppServer
+} = require('./webappServer');
 const {
   DEFAULT_BAKONG_API_URL,
   sha256Buffer,
@@ -62,7 +71,12 @@ const bot = new TelegramBot(token, { polling: true });
 
 // Configuration variables
 const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID ? String(process.env.ADMIN_CHAT_ID).trim() : null;
+const ADMIN_ID = process.env.ADMIN_ID ? String(process.env.ADMIN_ID).trim() : null;
+const ADMIN_IDS_RAW = process.env.ADMIN_IDS ? String(process.env.ADMIN_IDS).trim() : '';
+const ADMIN_ID_SET = parseAdminIdSet({ adminChatId: ADMIN_CHAT_ID, adminId: ADMIN_ID, adminIds: ADMIN_IDS_RAW });
 const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || 'ny_panha').trim().replace(/^@/, '');
+const WEBAPP_PORT = resolveWebAppPort(process.env);
+const WEBAPP_URL = resolveWebAppUrlFromEnv(process.env);
 let VIP_CHANNEL_ID = process.env.VIP_CHANNEL_ID ? String(process.env.VIP_CHANNEL_ID).trim() : null;
 const BRAND_NAME = (process.env.BRAND_NAME || 'Dragon Town VIP').trim();
 const PLAN_NAME = (process.env.PLAN_NAME || `${BRAND_NAME} — 1 ខែ`).trim();
@@ -103,6 +117,7 @@ const UI_CONFIG = {
   accountKhr: ACCOUNT_KHR,
   adminUsername: ADMIN_USERNAME,
   adminChatId: ADMIN_CHAT_ID,
+  webAppUrl: WEBAPP_URL,
   khqrImage1m: KHQR_IMAGE_1M,
   khqrImage3m: KHQR_IMAGE_3M,
   khqrImage6m: KHQR_IMAGE_6M
@@ -117,8 +132,8 @@ let isExpirySweepRunning = false;
 
 function isAdminActor(from) {
   if (!from) return false;
-  if (ADMIN_CHAT_ID) {
-    return String(from.id) === ADMIN_CHAT_ID;
+  if (ADMIN_ID_SET.size > 0) {
+    return ADMIN_ID_SET.has(String(from.id));
   }
   return Boolean(ADMIN_USERNAME && from.username && from.username.toLowerCase() === ADMIN_USERNAME.toLowerCase());
 }
@@ -153,6 +168,28 @@ console.log(`📌 Admin Contact: ${resolveAdminContactUrl(UI_CONFIG) || 'NOT SET
 console.log(`📌 VIP Channel ID: ${VIP_CHANNEL_ID || 'NOT SET'}`);
 console.log(`📌 Bakong Auto-Verify: ${HAS_BAKONG_API ? 'ENABLED' : 'Manual Admin Approval Mode'}`);
 console.log(`📌 Expiry Mode: ${AUTO_KICK_ON_EXPIRY ? 'AUTO-KICK (ban+unban)' : 'Admin-Controlled Alert (Manual Kick)'}`);
+console.log(`📌 Mini App URL: ${WEBAPP_URL || 'NOT SET (set WEBAPP_URL=https://... in .env to enable web_app button)'}`);
+
+if (String(process.env.WEBAPP_DISABLED || '').trim().toLowerCase() !== 'true') {
+  const webAppServer = createWebAppServer({
+    db,
+    bot,
+    botToken: token,
+    uiConfig: UI_CONFIG,
+    vipChannelId: VIP_CHANNEL_ID,
+    adminChatId: ADMIN_CHAT_ID,
+    adminId: ADMIN_ID,
+    adminIds: ADMIN_IDS_RAW,
+    adminUsername: ADMIN_USERNAME,
+    logger: console
+  });
+  webAppServer.on('error', (err) => {
+    console.error(`⚠️ [Mini App] Failed to start server on port ${WEBAPP_PORT}:`, err.message);
+  });
+  webAppServer.listen(WEBAPP_PORT, DEFAULT_WEBAPP_HOST, () => {
+    console.log(`📱 [Mini App] WebApp server listening on http://${DEFAULT_WEBAPP_HOST}:${WEBAPP_PORT}`);
+  });
+}
 for (const plan of getPlans(UI_CONFIG)) {
   const resolved = resolvePlanKhqrPath(plan);
   console.log(`[KHQR] ${plan.id} ($${plan.priceUsd}): ${resolved ? `ready (${path.relative(__dirname, resolved)})` : `MISSING (${plan.imagePath})`}`);
@@ -735,7 +772,7 @@ bot.onText(/\/start/, async (msg) => {
         : `👋 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(BRAND_NAME)}!</b>\nប្រើប៊ូតុងខាងក្រោមដើម្បីទិញ ឬពិនិត្យស្ថានភាព VIP បានគ្រប់ពេល 👇`;
       await bot.sendMessage(chatId, dockText, {
         parse_mode: 'HTML',
-        reply_markup: isAdmin ? buildAdminReplyKeyboard() : buildCustomerReplyKeyboard()
+        reply_markup: isAdmin ? buildAdminReplyKeyboard(UI_CONFIG) : buildCustomerReplyKeyboard(UI_CONFIG)
       });
     }
 
@@ -1164,21 +1201,50 @@ async function sendAdminPanel(chatId) {
   const now = new Date();
   const activeCount = users.filter(u => u.status === 'active' && new Date(u.expiresAt || u.expiryDate || 0) > now).length;
   const stats = db.getDbStats();
+  const webAppStatusLine = WEBAPP_URL
+    ? `📱 Mini App៖ <b>រួចរាល់ ✅</b>`
+    : `📱 Mini App៖ <i>មិនទាន់ដាក់ WEBAPP_URL ក្នុង .env ទេ (រត់ <code>cloudflared tunnel --url http://localhost:${WEBAPP_PORT}</code>)</i>`;
 
   await bot.sendMessage(
     chatId,
     `🎛 <b>ផ្ទាំងគ្រប់គ្រង Admin — ${escapeHTML(BRAND_NAME)}</b>\n\n` +
     `<blockquote>👥 សមាជិក VIP សកម្ម៖ <b>${activeCount} នាក់</b>\n` +
     `⏰ ផុតកំណត់ / ជិតផុត ៧ ថ្ងៃ៖ <b>${soonView.total} នាក់</b>\n` +
-    `💾 DB Path៖ <code>${escapeHTML(stats.dbPath)}</code></blockquote>\n\n` +
+    `💾 DB Path៖ <code>${escapeHTML(stats.dbPath)}</code>\n` +
+    `${webAppStatusLine}</blockquote>\n\n` +
     `➕ បន្ថែមថ្ងៃ VIP៖ <code>/add_days &lt;userId/@user&gt; &lt;ថ្ងៃ&gt;</code> ឬ <code>/add_days_all &lt;ថ្ងៃ&gt;</code>\n` +
     `ចុចប៊ូតុងខាងក្រោមដើម្បីគ្រប់គ្រងភ្លាមៗ ដោយមិនបាច់វាយ <code>/</code> 👇`,
     {
       parse_mode: 'HTML',
-      reply_markup: buildAdminReplyKeyboard()
+      reply_markup: buildAdminReplyKeyboard(UI_CONFIG)
     }
   );
 }
+
+bot.onText(/\/webapp/i, async (msg) => {
+  const chatId = msg.chat.id;
+  if (!WEBAPP_URL) {
+    const hint = isAdminActor(msg.from)
+      ? `\n\nℹ️ <b>របៀបបើកប្រើ៖</b> រត់ <code>cloudflared tunnel --url http://localhost:${WEBAPP_PORT}</code> រួចដាក់ <code>WEBAPP_URL=https://...</code> ក្នុង <code>.env</code> ហើយ Restart Bot។`
+      : '';
+    await bot.sendMessage(
+      chatId,
+      `📱 <b>VIP Mini App មិនទាន់បានកំណត់ WEBAPP_URL ទេ។</b>${hint}`,
+      { parse_mode: 'HTML' }
+    );
+    return;
+  }
+  await bot.sendMessage(
+    chatId,
+    `📱 <b>បើក ${escapeHTML(BRAND_NAME)} Mini App</b>\nចុចប៊ូតុងខាងក្រោមដើម្បីបើកផ្ទាំងគ្រប់គ្រង VIP 👇`,
+    {
+      parse_mode: 'HTML',
+      reply_markup: {
+        inline_keyboard: [[{ text: WEBAPP_BUTTON_LABEL, web_app: { url: WEBAPP_URL } }]]
+      }
+    }
+  );
+});
 
 async function sendMembersPage(chatId, page = 1) {
   const view = buildAdminMembersPageView({
@@ -1368,6 +1434,72 @@ bot.onText(/\/test_expire(?:\s+(\S+))?(?:\s+(\d+))?/i, async (msg, match) => {
 bot.onText(/\/db_stats/, (msg) => {
   if (!isAdminActor(msg.from)) return;
   sendDbStats(msg.chat.id);
+});
+
+bot.onText(/\/backup_db/i, async (msg) => {
+  if (!isAdminActor(msg.from)) return;
+  const chatId = msg.chat.id;
+  try {
+    const dbPath = db.getDbPath();
+    if (!fs.existsSync(dbPath)) {
+      return bot.sendMessage(chatId, `❌ រកមិនឃើញ file DB នៅ <code>${escapeHTML(dbPath)}</code> ទេ!`, { parse_mode: 'HTML' });
+    }
+    const stats = db.getDbStats();
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `vip-db-backup-${stamp}.json`;
+    const fileBuffer = fs.readFileSync(dbPath);
+    await bot.sendDocument(
+      chatId,
+      fileBuffer,
+      {
+        caption:
+          `💾 <b>VIP Database Backup</b>\n` +
+          `👥 Users: <b>${stats.usersTotal}</b> (Active: <b>${stats.activeUsers}</b>)\n` +
+          `🧾 Payments: <b>${stats.paymentsTotal}</b>\n` +
+          `📂 Source: <code>${escapeHTML(dbPath)}</code>\n\n` +
+          `ℹ️ ដើម្បី Restore លើ Server ថ្មី៖ Reply លើ file នេះដោយវាយ <code>/restore_db</code>`,
+        parse_mode: 'HTML'
+      },
+      { filename, contentType: 'application/json' }
+    );
+  } catch (err) {
+    console.error('Error in /backup_db:', err.message);
+    await bot.sendMessage(chatId, `❌ បរាជ័យក្នុងការ Backup DB: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
+  }
+});
+
+bot.onText(/\/restore_db/i, async (msg) => {
+  if (!isAdminActor(msg.from)) return;
+  const chatId = msg.chat.id;
+  const doc = msg.reply_to_message?.document || msg.document;
+  if (!doc || !doc.file_id) {
+    return bot.sendMessage(
+      chatId,
+      `ℹ️ <b>របៀប Restore Database៖</b>\nReply លើ file <code>.json</code> ដែលបាន backup រួចវាយ <code>/restore_db</code>`,
+      { parse_mode: 'HTML' }
+    );
+  }
+  if (doc.file_size && doc.file_size > 10 * 1024 * 1024) {
+    return bot.sendMessage(chatId, `❌ File ធំពេក (> 10MB)។`, { parse_mode: 'HTML' });
+  }
+  try {
+    const fileBuf = await downloadTelegramPhotoBuffer({ bot, fileId: doc.file_id });
+    const res = db.validateAndRestoreDB(fileBuf.toString('utf8'));
+    if (!res.ok) {
+      return bot.sendMessage(chatId, `❌ File JSON មិនត្រឹមត្រូវ (<code>${escapeHTML(res.error)}</code>)។`, { parse_mode: 'HTML' });
+    }
+    await bot.sendMessage(
+      chatId,
+      `✅ <b>Restore Database ជោគជ័យ 100%!</b>\n\n` +
+      `<blockquote>👥 Users: <b>${res.usersCount} នាក់</b>\n` +
+      `🧾 Payments: <b>${res.paymentsCount}</b>\n` +
+      `📂 Saved to: <code>${escapeHTML(db.getDbPath())}</code></blockquote>`,
+      { parse_mode: 'HTML' }
+    );
+  } catch (err) {
+    console.error('Error in /restore_db:', err.message);
+    await bot.sendMessage(chatId, `❌ បរាជ័យក្នុងការ Restore DB: ${escapeHTML(err.message)}`, { parse_mode: 'HTML' });
+  }
 });
 
 function getActiveVipCount() {

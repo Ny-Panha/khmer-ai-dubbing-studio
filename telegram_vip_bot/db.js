@@ -52,17 +52,21 @@ function normalizeImageHash(imageHash) {
 }
 
 function resolveDbFile() {
-  const customPath = process.env.DB_PATH;
-  if (customPath) {
+  const customPath = process.env.DB_PATH ? String(process.env.DB_PATH).trim() : '';
+  const dataDir = process.env.DATA_DIR ? String(process.env.DATA_DIR).trim() : '';
+  const candidatePath = customPath || (dataDir ? path.join(dataDir, 'db.json') : '');
+
+  if (candidatePath) {
     try {
-      const customDir = path.dirname(customPath);
-      if (!fs.existsSync(customDir)) {
-        fs.mkdirSync(customDir, { recursive: true });
+      const targetDir = path.dirname(candidatePath);
+      if (!fs.existsSync(targetDir)) {
+        fs.mkdirSync(targetDir, { recursive: true });
       }
-      fs.accessSync(customDir, fs.constants.W_OK);
-      return customPath;
+      fs.accessSync(targetDir, fs.constants.W_OK);
+      return candidatePath;
     } catch (err) {
-      console.warn(`⚠️ Cannot write to DB_PATH="${customPath}" (${err.message}). Falling back to local data/db.json`);
+      const envLabel = customPath ? `DB_PATH="${customPath}"` : `DATA_DIR="${dataDir}"`;
+      console.warn(`⚠️ Cannot write to ${envLabel} (${err.message}). Falling back to local data/db.json`);
     }
   }
   const defaultPath = path.join(__dirname, 'data', 'db.json');
@@ -430,7 +434,7 @@ function getDbPath() {
 function getDbStats() {
   const db = readDB();
   const dbPath = activeDbPath;
-  const customPath = process.env.DB_PATH || null;
+  const customPath = process.env.DB_PATH || (process.env.DATA_DIR ? path.join(process.env.DATA_DIR, 'db.json') : null);
   const usingCustomDbPath = Boolean(customPath && dbPath === customPath);
   let fileSizeBytes = 0;
   try {
@@ -455,7 +459,7 @@ function getDbStats() {
     dbPath,
     configuredDbPath: customPath,
     usingCustomDbPath,
-    isPersistentDisk: usingCustomDbPath && dbPath.startsWith('/var/data'),
+    isPersistentDisk: usingCustomDbPath && (dbPath.startsWith('/var/data') || dbPath.startsWith('/data')),
     fileSizeBytes,
     usersTotal: users.length,
     activeUsers,
@@ -581,10 +585,36 @@ function pruneOldData({
   };
 }
 
+function validateAndRestoreDB(rawJsonText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(rawJsonText || ''));
+  } catch {
+    return { ok: false, error: 'invalid_json' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'invalid_shape' };
+  }
+  if (!parsed.users || typeof parsed.users !== 'object' || Array.isArray(parsed.users)) {
+    return { ok: false, error: 'missing_users_object' };
+  }
+  const normalized = normalizeDBShape(parsed);
+  const wrote = writeDB(normalized);
+  if (!wrote) {
+    return { ok: false, error: 'write_failed' };
+  }
+  return {
+    ok: true,
+    usersCount: Object.keys(normalized.users).length,
+    paymentsCount: Object.keys(normalized.payments).length
+  };
+}
+
 module.exports = {
   initDB,
   readDB,
   writeDB,
+  validateAndRestoreDB,
   getDbPath,
   getDbStats,
   pruneOldData,

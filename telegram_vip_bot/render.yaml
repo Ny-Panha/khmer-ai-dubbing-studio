@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: telegram-vip-bot
+    runtime: node
+    region: singapore
+    rootDir: telegram_vip_bot
+    buildCommand: npm ci
+    startCommand: node bot.js
+    healthCheckPath: /health
+    disk:
+      name: disk
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DB_PATH
+        value: /var/data/db.json
+      - key: TZ
+        value: Asia/Phnom_Penh
+      - key: BOT_TOKEN
+        sync: false
+      - key: ADMIN_CHAT_ID
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: VIP_CHANNEL_ID
+        sync: false
+      - key: AUTO_KICK_ON_EXPIRY
+        value: "false"

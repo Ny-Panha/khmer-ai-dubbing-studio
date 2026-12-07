@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="km">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Dragon Town VIP — Mini App</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Kantumruy+Pro:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header -->
+    <header class="app-header">
+      <div class="brand-row">
+        <div class="brand-badge">👑</div>
+        <div class="brand-meta">
+          <h1 id="brandTitle" class="brand-title">Dragon Town VIP</h1>
+          <p id="userSubtitle" class="brand-sub">កំពុងផ្ទៀងផ្ទាត់ Telegram...</p>
+        </div>
+        <button id="refreshBtn" class="icon-btn" type="button" aria-label="Refresh" title="ផ្ទុកឡើងវិញ">↻</button>
+      </div>
+
+      <!-- Admin / User Preview Tab Switcher (only shown for Admins) -->
+      <div id="viewSwitcher" class="segmented-control hidden" role="tablist">
+        <button id="tabAdminBtn" class="seg-btn active" type="button" role="tab" aria-selected="true">
+          🛡️ គ្រប់គ្រង Admin
+        </button>
+        <button id="tabUserBtn" class="seg-btn" type="button" role="tab" aria-selected="false">
+          👤 មើលជាភ្ញៀវ
+        </button>
+      </div>
+    </header>
+
+    <!-- Loading State -->
+    <section id="loadingState" class="state-card">
+      <div class="spinner"></div>
+      <p>កំពុងភ្ជាប់ទៅ Telegram VIP Bot...</p>
+    </section>
+
+    <!-- Auth Error / Outside Telegram State -->
+    <section id="authErrorState" class="state-card error hidden">
+      <div class="state-icon">🔒</div>
+      <h2>មិនអាចផ្ទៀងផ្ទាត់ Telegram បានទេ</h2>
+      <p id="authErrorText">សូមបើក Mini App នេះតាមរយៈប៊ូតុងក្នុង Telegram Bot របស់អ្នក។</p>
+    </section>
+
+    <!-- ADMIN VIEW -->
+    <main id="adminView" class="view-section hidden">
+      <!-- Summary Stats Bar -->
+      <div class="stats-grid">
+        <div class="stat-card stat-active" data-quick-filter="active">
+          <span class="stat-label">VIP សកម្ម</span>
+          <strong id="statActive" class="stat-value">0</strong>
+        </div>
+        <div class="stat-card stat-soon" data-quick-filter="expiring_soon">
+          <span class="stat-label">ជិតផុត ≤3ថ្ងៃ</span>
+          <strong id="statSoon" class="stat-value">0</strong>
+        </div>
+        <div class="stat-card stat-expired" data-quick-filter="expired">
+          <span class="stat-label">ផុតកំណត់</span>
+          <strong id="statExpired" class="stat-value">0</strong>
+        </div>
+      </div>
+
+      <!-- Primary Action Button -->
+      <button id="openAddVipBtn" class="primary-cta" type="button">
+        <span>＋ បន្ថែម VIP ថ្មី</span>
+      </button>
+
+      <!-- Search + Filter Pills -->
+      <div class="controls-card">
+        <div class="search-wrap">
+          <span class="search-icon">🔍</span>
+          <input
+            id="searchInput"
+            type="search"
+            class="search-input"
+            placeholder="ស្វែងរកតាម ឈ្មោះ, @username, ឬ User ID..."
+            autocomplete="off"
+          />
+          <button id="clearSearchBtn" class="clear-btn hidden" type="button" aria-label="Clear">✕</button>
+        </div>
+
+        <div id="filterPills" class="filter-pills" role="group" aria-label="Filter members">
+          <button class="pill active" type="button" data-filter="all">ទាំងអស់</button>
+          <button class="pill" type="button" data-filter="active">សកម្ម</button>
+          <button class="pill" type="button" data-filter="expiring_soon">ជិតផុត</button>
+          <button class="pill" type="button" data-filter="expired">ផុតកំណត់</button>
+        </div>
+      </div>
+
+      <!-- Member Count Line -->
+      <div class="list-header">
+        <span id="memberCountLabel">សមាជិក 0 នាក់</span>
+      </div>
+
+      <!-- Members List -->
+      <div id="membersList" class="members-list"></div>
+    </main>
+
+    <!-- USER VIEW -->
+    <main id="userView" class="view-section hidden">
+      <!-- Current VIP Status Card -->
+      <div id="userStatusCard" class="status-hero">
+        <div class="status-hero-top">
+          <span id="userStatusBadge" class="badge badge-neutral">មិនទាន់ជា VIP</span>
+          <span id="userDaysBadge" class="days-pill hidden">0 ថ្ងៃ</span>
+        </div>
+        <h2 id="userStatusTitle" class="status-hero-title">ស្ថានភាព VIP របស់អ្នក</h2>
+        <p id="userStatusDesc" class="status-hero-desc"></p>
+        <div id="userStatusMeta" class="status-meta-grid hidden">
+          <div class="meta-box">
+            <span class="meta-label">កញ្ចប់</span>
+            <strong id="userPlanName">-</strong>
+          </div>
+          <div class="meta-box">
+            <span class="meta-label">ថ្ងៃផុតកំណត់</span>
+            <strong id="userExpiryDate">-</strong>
+          </div>
+        </div>
+      </div>
+
+      <!-- Available VIP Plans -->
+      <section class="panel-block">
+        <h3 class="section-title">💎 កញ្ចប់ VIP ដែលមាន</h3>
+        <div id="plansGrid" class="plans-grid"></div>
+      </section>
+
+      <!-- Bank Info Card -->
+      <section id="bankInfoBlock" class="panel-block hidden">
+        <h3 class="section-title">🏦 ព័ត៌មានផ្ទេរប្រាក់</h3>
+        <div class="bank-card">
+          <div class="bank-row">
+            <span class="bank-label">ធនាគារ</span>
+            <strong id="bankNameText">-</strong>
+          </div>
+          <div class="bank-row">
+            <span class="bank-label">ឈ្មោះគណនី</span>
+            <strong id="bankAccountNameText">-</strong>
+          </div>
+          <div class="bank-row">
+            <span class="bank-label">លេខគណនី (USD)</span>
+            <div class="copy-row">
+              <code id="bankAccountUsdText">-</code>
+              <button id="copyAccountBtn" class="mini-btn" type="button">Copy</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Action Buttons -->
+      <div class="user-cta-stack">
+        <button id="returnToBotBtn" class="primary-cta" type="button">
+          🤖 ត្រឡប់ទៅ Bot ដើម្បីបង់ប្រាក់ / ផ្ញើវិក្កយបត្រ
+        </button>
+        <a id="contactAdminLink" class="secondary-cta hidden" href="#" target="_blank" rel="noopener noreferrer">
+          💬 ទាក់ទង Admin ផ្ទាល់
+        </a>
+      </div>
+    </main>
+  </div>
+
+  <!-- Modal: Add / Extend VIP -->
+  <div id="addDaysModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h3 id="addModalTitle">＋ បន្ថែម VIP ថ្មី</h3>
+        <button class="icon-btn close-modal-btn" type="button" data-close-modal="addDaysModal">✕</button>
+      </div>
+      <form id="addDaysForm" class="modal-form">
+        <div class="field-group">
+          <label for="addTargetInput">User ID ឬ @username</label>
+          <input id="addTargetInput" type="text" required placeholder="ឧ. 123456789 ឬ @username" autocomplete="off" />
+        </div>
+
+        <div id="addNameFieldWrap" class="field-group">
+          <label for="addNameInput">ឈ្មោះសមាជិក (Optional)</label>
+          <input id="addNameInput" type="text" placeholder="ឧ. Sok Dara" autocomplete="off" />
+        </div>
+
+        <div class="field-group">
+          <label>ជ្រើសរើសចំនួនថ្ងៃរហ័ស</label>
+          <div class="preset-grid">
+            <button type="button" class="preset-btn" data-days="7">+7 ថ្ងៃ</button>
+            <button type="button" class="preset-btn active" data-days="30">+30 ថ្ងៃ</button>
+            <button type="button" class="preset-btn" data-days="90">+90 ថ្ងៃ</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="addDaysInput">ឬបញ្ចូលចំនួនថ្ងៃផ្សេង</label>
+          <input id="addDaysInput" type="number" min="1" max="3650" value="30" required />
+        </div>
+
+        <div class="field-group">
+          <label for="addNoteInput">កំណត់ចំណាំ (Optional)</label>
+          <input id="addNoteInput" type="text" maxlength="200" placeholder="ឧ. បង់ ABA 1$" autocomplete="off" />
+        </div>
+
+        <label class="checkbox-row">
+          <input id="addNotifyCheckbox" type="checkbox" checked />
+          <span>ផ្ញើសារជូនដំណឹងទៅភ្ញៀវតាម Bot</span>
+        </label>
+
+        <div class="modal-actions">
+          <button type="button" class="btn-ghost" data-close-modal="addDaysModal">បោះបង់</button>
+          <button id="addDaysSubmitBtn" type="submit" class="btn-primary">✅ បញ្ជាក់បន្ថែមថ្ងៃ</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Quick Confirm (+30d or Remove/Revoke VIP) -->
+  <div id="removeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h3 id="removeModalTitle">ដកសិទ្ធិ VIP</h3>
+        <button class="icon-btn close-modal-btn" type="button" data-close-modal="removeModal">✕</button>
+      </div>
+      <form id="removeForm" class="modal-form">
+        <p id="removeTargetSummary" class="modal-summary"></p>
+
+        <div class="field-group">
+          <label>ប្រភេទសកម្មភាព</label>
+          <div class="preset-grid two-col">
+            <button type="button" id="modeRevokeBtn" class="preset-btn active" data-remove-mode="revoke">🚫 ដក VIP ភ្លាម</button>
+            <button type="button" id="modeReduceBtn" class="preset-btn" data-remove-mode="reduce">➖ ដកចំនួនថ្ងៃ</button>
+          </div>
+        </div>
+
+        <div id="reduceDaysWrap" class="field-group hidden">
+          <label for="reduceDaysInput">ចំនួនថ្ងៃដែលត្រូវដក</label>
+          <input id="reduceDaysInput" type="number" min="1" max="3650" value="7" />
+        </div>
+
+        <label class="checkbox-row">
+          <input id="kickFromGroupCheckbox" type="checkbox" />
+          <span>Kick &amp; Unban ចេញពី VIP Group ផងដែរ</span>
+        </label>
+
+        <label class="checkbox-row">
+          <input id="removeNotifyCheckbox" type="checkbox" />
+          <span>ផ្ញើសារជូនដំណឹងទៅភ្ញៀវតាម Bot</span>
+        </label>
+
+        <div class="modal-actions">
+          <button type="button" class="btn-ghost" data-close-modal="removeModal">បោះបង់</button>
+          <button id="removeSubmitBtn" type="submit" class="btn-danger">🚫 បញ្ជាក់ដក VIP</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
