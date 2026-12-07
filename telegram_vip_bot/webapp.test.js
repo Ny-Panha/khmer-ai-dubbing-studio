@@ -16,6 +16,7 @@ const {
   resolveWebAppUrl,
   buildAdminReplyKeyboard,
   buildCustomerReplyKeyboard,
+  buildMiniAppInlineKeyboard,
   buildWelcomeKeyboard
 } = require('./ui');
 
@@ -281,23 +282,23 @@ test('Mini App API enforces auth, Admin vs non-Admin 403, stats/members filter, 
   }
 });
 
-test('ui keyboards add web_app button only when HTTPS WEBAPP_URL is configured', () => {
+test('ui keyboards place web_app button only on inline keyboards (never Reply Keyboard) so Telegram sends signed initData', () => {
   assert.equal(resolveWebAppUrl({ webAppUrl: 'http://localhost:3050' }), null);
   assert.equal(resolveWebAppUrl({ webAppUrl: 'https://demo.trycloudflare.com' }), 'https://demo.trycloudflare.com');
 
-  const noUrlAdminKb = buildAdminReplyKeyboard({});
-  assert.equal(noUrlAdminKb.keyboard.length, 3);
+  // Reply keyboards must NEVER contain web_app (Telegram omits initData for Reply Keyboard web_apps)
+  const adminReplyKb = buildAdminReplyKeyboard({ webAppUrl: 'https://demo.trycloudflare.com' });
+  assert.equal(adminReplyKb.keyboard.length, 3);
+  assert.equal(adminReplyKb.keyboard.flat().some(b => Boolean(b.web_app)), false);
 
-  const withUrlAdminKb = buildAdminReplyKeyboard({ webAppUrl: 'https://demo.trycloudflare.com' });
-  assert.equal(withUrlAdminKb.keyboard.length, 4);
-  assert.deepEqual(withUrlAdminKb.keyboard[0][0], {
-    text: WEBAPP_BUTTON_LABEL,
-    web_app: { url: 'https://demo.trycloudflare.com' }
-  });
+  const customerReplyKb = buildCustomerReplyKeyboard({ webAppUrl: 'https://demo.trycloudflare.com' });
+  assert.equal(customerReplyKb.keyboard.length, 1);
+  assert.equal(customerReplyKb.keyboard.flat().some(b => Boolean(b.web_app)), false);
 
-  const withUrlCustomerKb = buildCustomerReplyKeyboard({ webAppUrl: 'https://demo.trycloudflare.com' });
-  assert.equal(withUrlCustomerKb.keyboard.length, 2);
-  assert.deepEqual(withUrlCustomerKb.keyboard[1][0], {
+  // Inline keyboards DO include web_app when HTTPS URL is configured
+  assert.equal(buildMiniAppInlineKeyboard({}), undefined);
+  const inlineKb = buildMiniAppInlineKeyboard({ webAppUrl: 'https://demo.trycloudflare.com' });
+  assert.deepEqual(inlineKb.inline_keyboard[0][0], {
     text: WEBAPP_BUTTON_LABEL,
     web_app: { url: 'https://demo.trycloudflare.com' }
   });

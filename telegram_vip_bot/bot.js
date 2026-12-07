@@ -23,6 +23,7 @@ const {
   buildContactAdminKeyboard,
   buildAdminReplyKeyboard,
   buildCustomerReplyKeyboard,
+  buildMiniAppInlineKeyboard,
   buildWelcomeCaption,
   buildWelcomeKeyboard,
   buildAdminApprovalKeyboard,
@@ -200,6 +201,16 @@ async function syncBotMenuCommands() {
     await bot.setMyCommands(DEFAULT_MENU_COMMANDS, { scope: { type: 'default' } });
     if (ADMIN_CHAT_ID && /^\d+$/.test(ADMIN_CHAT_ID)) {
       await bot.setMyCommands(ADMIN_MENU_COMMANDS, { scope: { type: 'chat', chat_id: ADMIN_CHAT_ID } });
+    }
+    if (WEBAPP_URL && typeof bot.setChatMenuButton === 'function') {
+      await bot.setChatMenuButton({
+        menu_button: {
+          type: 'web_app',
+          text: 'VIP App',
+          web_app: { url: WEBAPP_URL }
+        }
+      });
+      console.log('📌 [MENU] Chat Menu Button wired to VIP Mini App (with signed initData)');
     }
     console.log('📌 [MENU] Telegram Menu Commands synced (default + admin)');
   } catch (err) {
@@ -1205,6 +1216,7 @@ async function sendAdminPanel(chatId) {
     ? `📱 Mini App៖ <b>រួចរាល់ ✅</b>`
     : `📱 Mini App៖ <i>មិនទាន់ដាក់ WEBAPP_URL ក្នុង .env ទេ (រត់ <code>cloudflared tunnel --url http://localhost:${WEBAPP_PORT}</code>)</i>`;
 
+  const miniAppInlineKb = buildMiniAppInlineKeyboard(UI_CONFIG);
   await bot.sendMessage(
     chatId,
     `🎛 <b>ផ្ទាំងគ្រប់គ្រង Admin — ${escapeHTML(BRAND_NAME)}</b>\n\n` +
@@ -1213,10 +1225,12 @@ async function sendAdminPanel(chatId) {
     `💾 DB Path៖ <code>${escapeHTML(stats.dbPath)}</code>\n` +
     `${webAppStatusLine}</blockquote>\n\n` +
     `➕ បន្ថែមថ្ងៃ VIP៖ <code>/add_days &lt;userId/@user&gt; &lt;ថ្ងៃ&gt;</code> ឬ <code>/add_days_all &lt;ថ្ងៃ&gt;</code>\n` +
-    `ចុចប៊ូតុងខាងក្រោមដើម្បីគ្រប់គ្រងភ្លាមៗ ដោយមិនបាច់វាយ <code>/</code> 👇`,
+    (miniAppInlineKb
+      ? `ចុចប៊ូតុង <b>📱 បើក VIP Mini App</b> ខាងក្រោមដើម្បីគ្រប់គ្រងភ្លាមៗ 👇`
+      : `ចុចប៊ូតុងខាងក្រោមដើម្បីគ្រប់គ្រងភ្លាមៗ ដោយមិនបាច់វាយ <code>/</code> 👇`),
     {
       parse_mode: 'HTML',
-      reply_markup: buildAdminReplyKeyboard(UI_CONFIG)
+      reply_markup: miniAppInlineKb || buildAdminReplyKeyboard()
     }
   );
 }

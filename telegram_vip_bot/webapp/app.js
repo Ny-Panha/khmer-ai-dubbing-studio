@@ -6,8 +6,21 @@
     tg.expand();
   }
 
+  function extractInitData() {
+    if (tg && tg.initData) return tg.initData;
+    try {
+      const hash = window.location.hash ? window.location.hash.slice(1) : '';
+      const params = new URLSearchParams(hash);
+      const fromHash = params.get('tgWebAppData');
+      if (fromHash) return fromHash;
+    } catch {
+      // ignore
+    }
+    return '';
+  }
+
   const state = {
-    initData: tg ? tg.initData || '' : '',
+    initData: extractInitData(),
     me: null,
     activeTab: 'admin', // 'admin' | 'user'
     filter: 'all',

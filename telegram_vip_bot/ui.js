@@ -179,36 +179,33 @@ function resolveWebAppUrl(config = {}) {
   return raw;
 }
 
-function buildAdminReplyKeyboard(config = {}) {
-  const webAppUrl = resolveWebAppUrl(config);
-  const rows = [];
-  if (webAppUrl) {
-    rows.push([{ text: WEBAPP_BUTTON_LABEL, web_app: { url: webAppUrl } }]);
-  }
-  rows.push(
-    [{ text: ADMIN_KEYBOARD_BUTTONS.MEMBERS }, { text: ADMIN_KEYBOARD_BUTTONS.EXPIRING }],
-    [{ text: ADMIN_KEYBOARD_BUTTONS.ADD_DAYS }, { text: ADMIN_KEYBOARD_BUTTONS.DB_STATS }],
-    [{ text: ADMIN_KEYBOARD_BUTTONS.PERMISSIONS }, { text: ADMIN_KEYBOARD_BUTTONS.CUSTOMER_UI }]
-  );
+function buildAdminReplyKeyboard() {
   return {
-    keyboard: rows,
+    keyboard: [
+      [{ text: ADMIN_KEYBOARD_BUTTONS.MEMBERS }, { text: ADMIN_KEYBOARD_BUTTONS.EXPIRING }],
+      [{ text: ADMIN_KEYBOARD_BUTTONS.ADD_DAYS }, { text: ADMIN_KEYBOARD_BUTTONS.DB_STATS }],
+      [{ text: ADMIN_KEYBOARD_BUTTONS.PERMISSIONS }, { text: ADMIN_KEYBOARD_BUTTONS.CUSTOMER_UI }]
+    ],
     resize_keyboard: true,
     is_persistent: true
   };
 }
 
-function buildCustomerReplyKeyboard(config = {}) {
-  const webAppUrl = resolveWebAppUrl(config);
-  const rows = [
-    [{ text: CUSTOMER_KEYBOARD_BUTTONS.BUY_RENEW }, { text: CUSTOMER_KEYBOARD_BUTTONS.MY_STATUS }]
-  ];
-  if (webAppUrl) {
-    rows.push([{ text: WEBAPP_BUTTON_LABEL, web_app: { url: webAppUrl } }]);
-  }
+function buildCustomerReplyKeyboard() {
   return {
-    keyboard: rows,
+    keyboard: [
+      [{ text: CUSTOMER_KEYBOARD_BUTTONS.BUY_RENEW }, { text: CUSTOMER_KEYBOARD_BUTTONS.MY_STATUS }]
+    ],
     resize_keyboard: true,
     is_persistent: true
+  };
+}
+
+function buildMiniAppInlineKeyboard(config = {}) {
+  const webAppUrl = resolveWebAppUrl(config);
+  if (!webAppUrl) return undefined;
+  return {
+    inline_keyboard: [[{ text: WEBAPP_BUTTON_LABEL, web_app: { url: webAppUrl } }]]
   };
 }
 
@@ -864,6 +861,7 @@ module.exports = {
   buildRenewVipKeyboard,
   buildAdminReplyKeyboard,
   buildCustomerReplyKeyboard,
+  buildMiniAppInlineKeyboard,
   buildWelcomeCaption,
   buildWelcomeKeyboard,
   buildAdminApprovalKeyboard,
