@@ -2,12 +2,38 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-06 22:41 (UTC+7)
-- **Branch:** `main`
+- **Timestamp:** 2026-12-07 13:51 (UTC+7)
+- **Branch:** `fix/stage6-fast-ocr-quota`
 
 ## Summary
 
-### 2026-12-06 22:41 — Added 1-Tap Button UI (Scoped Menu Commands, Persistent Reply Keyboards, Admin Members Pagination & 7-Day Expiring View) & Verified Live ✅
+### 2026-12-07 13:34 — Fixed `[75%]` Fast OCR Khmer Translation 3.5-Minute Hang & Auto-Retry Stall ✅
+- **Root Causes Proven from `ep_5` Job Manifest (`job_1796623636782_348c24c9.json`) & `gemini_quota_usage.json`:**
+  1. **Exhausted & 503/504 strong models unconditionally placed ahead of healthy Flash-Lite:** `buildStage6OrderedModels` split strong vs lite pools and returned `[...orderedStrong, ...orderedLite]` even when all 5 strong Flash models had `0/8` ready keys (`rpd_limit` until PT midnight) and `gemini-4-hydrogen`/`gemini-3-flash-preview` were 503/504 — forcing every episode & Auto-retry to burn ~167–207s before reaching healthy `gemini-3.5-flash-lite` (which then succeeded in `6.6s`).
+  2. **15-second zombie key-rotation loops on already-exhausted models:** `GeminiKeyPool.runWithPool` fired 8 doomed HTTP calls with `250..3200ms` backoff (`13.35s` sleep/model × 5 models = `75s+`) even when all 8 keys were already known in `rpd_limit` cooldown, did not track Google's shared backend quota aliases (`3.5-flash`→`3.6-flash`, `3.7-flash`/`flash-latest`→`3.8-flash`), and did not honor `AbortSignal`.
+  3. **No abort propagation, no cumulative batch/recovery budgets, and silent `[75%]` progress:** `callStage6GenerateWithTimeout` raced a 45s timer without aborting the underlying `@google/genai`/OpenAI request or recording 504 telemetry in `geminiQuotaTracker`, lacked per-batch/recovery cumulative deadlines, and `pipelineTailRunner.js` never wired live Stage 6 progress updates (`75% → 84%`).
+- **Changes:**
+  - [`backend/services/geminiQuotaTracker.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/geminiQuotaTracker.js): Added `reportedModel` alias extraction & shared-bucket cooldown propagation (`modelQuotaAliases`, also reconstructed on disk load) and `getModelAvailabilityTier(..., { busyTtlMs: 120000 })`.
+  - [`backend/services/geminiKeyManager.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/geminiKeyManager.js): Added 0ms pre-check skip when all active keys are in cooldown (`skippedByCooldown`, `allKeysDailyExhausted`), capped cross-key rotation jitter to `<=250ms`, avoided revisiting cooldown/tried keys, and wired abortable sleep + `config.abortSignal` propagation.
+  - [`backend/services/openaiClientService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/openaiClientService.js): Wired external `config.abortSignal` and per-call `config.timeoutMs` cleanly so aborted requests stop immediately without retrying remaining keys.
+  - [`backend/services/pipeline/stages/stage6PromptAndConsistency.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage6PromptAndConsistency.js): Updated `buildStage6OrderedModels` to tier `readyStrong → readyLite → degradedStrong → degradedLite` (skipping `daily_exhausted` models whenever healthy models exist), added `gemini-3.1-flash-lite` to emergency fallbacks, and expanded `isTimeoutLikeError` (`408`/`ETIMEDOUT`/`timeout`).
+  - [`backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/stages/stage6_generateModeSpecificScript.js), [`backend/services/pipeline/pipelineTailRunner.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/pipelineTailRunner.js), & [`backend/services/pipeline/productionJobQueue.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/pipeline/productionJobQueue.js): Tightened default deadlines (`30s` batch, `18s` rescue), added hard cumulative caps (`75s` batch budget, `60s` recovery budget), propagated real `AbortController` + 504 telemetry recording on timeout, streamed live Stage 6 progress (`75% → 84%`), fail-fast on `allKeysDailyExhausted`, and surfaced concise failure causes on transient `Auto-retry`.
+  - Audited playback/timeline pacing around closely spaced segments (`#11 → #12 → #13 → #14` near `00:58.32 / 00:59.80`) across `usePlaybackEngine.js`, `useVideoPlayback.js`, `usePlayerAudioSync.js`, `timelineUtils.js`, and `audioSyncUtils.js` — confirmed monotonic O(1) mapping with zero forced seeks across contiguous clip boundaries.
+- **Tests & Verification:**
+  - Created [`backend/tests/stage6_fast_ocr_timeout_and_quota_cascade.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/stage6_fast_ocr_timeout_and_quota_cascade.test.js) (**6/6 PASS**, `oxlint --deny-warnings`: **0 warnings, 0 errors**) and registered in [`scripts/checkAll.js`](file:///e:/khmer_ai_dubbing_studio/scripts/checkAll.js), [`package.json`](file:///e:/khmer_ai_dubbing_studio/package.json), and [`.github/workflows/ci.yml`](file:///e:/khmer_ai_dubbing_studio/.github/workflows/ci.yml).
+  - Targeted 7 suites: **48/48 PASS (0 fail)**; `oxlint --quiet frontend/src`: **0 errors**; `npm --prefix frontend run build`: **PASS (`705ms`)**; `git diff --check`: **clean**; `npm run check:all`: **ALL 6 GATES PASSED in `3.93s` (`19` suites, 98/98 PASS, 0 fail)**.
+
+## Active Environment
+- Local workspace `e:\khmer_ai_dubbing_studio` (`main` branch — `chore/full-project-cleanup` is an older branch; applied cleanly on active `main` worktree without committing or touching unrelated Demucs/other edits).
+- Restart local Backend (`node server.js`) + Hard Refresh Frontend (`Ctrl + Shift + R`) to activate the Stage 6 Fast OCR timeout/quota cascade fix live.
+
+## Next Steps
+- Restart `node server.js` + press `Ctrl + Shift + R` on Browser, then re-run **Fast OCR (Step 1)** on `EP 5` (or another 1-min / 5-min episode) and verify `[75%]` advances smoothly to `100%` in seconds without stalling 3.5 minutes.
+- Let Nha decide whether to commit these verified changes on `main` or a new feature branch.
+
+---
+
+### Previous: 2026-12-06 22:41 — Added 1-Tap Button UI (Scoped Menu Commands, Persistent Reply Keyboards, Admin Members Pagination & 7-Day Expiring View) & Verified Live ✅
 - **1. Scoped Telegram Menu & Persistent Reply Keyboards ([`telegram_vip_bot/ui.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/ui.js), [`telegram_vip_bot/bot.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/bot.js)):**
   - Synced `bot.setMyCommands` on startup for default users (`/start`, `/status`) and Admin chat scope (`/admin`, `/members`, `/db_stats`, `/check_permissions`, `/start`).
   - Added `buildAdminReplyKeyboard()` (`👥 សមាជិក VIP`, `⏰ ជិតផុតកំណត់`, `💾 ស្ថានភាព DB`, `🛡️ ឆែកសិទ្ធិ Bot`, `🎬 មើល UI ភ្ញៀវ`) and `buildCustomerReplyKeyboard()` (`💎 ទិញ / បន្ត VIP`, `📊 ស្ថានភាព VIP របស់ខ្ញុំ`) with strict `isAdminActor` checks on all admin buttons and `/admin` + `/members` commands.

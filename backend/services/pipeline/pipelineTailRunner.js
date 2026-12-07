@@ -318,6 +318,7 @@ async function finalizeStages6To10AndPersist({
   }
 
   const stage6Start = Date.now();
+  const stage6ProgressCeiling = Math.max(stage6Progress, 84);
   const scriptResult = await generateModeSpecificScript({
     mode: mode === GENERATION_MODES.FAST_OCR ? GENERATION_MODES.MODE_A_DIALOGUE : mode,
     generationMode: mode,
@@ -334,6 +335,14 @@ async function finalizeStages6To10AndPersist({
     force: Boolean(force || forceRegen),
     forceRegen: Boolean(forceRegen),
     signal,
+    onProgress: ({ fraction = 0, message = '' } = {}) => {
+      if (!message) return;
+      const pct = Math.min(
+        stage6ProgressCeiling,
+        Math.max(stage6Progress, Math.round(stage6Progress + fraction * (stage6ProgressCeiling - stage6Progress)))
+      );
+      report('generateModeSpecificScript', pct, message);
+    },
   });
   const stage6ScriptMs = Date.now() - stage6Start;
 

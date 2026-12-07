@@ -142,9 +142,9 @@ function setCachedTranslation(chineseSource, {
   } catch (_) {}
 }
 
-// Stage 6 Translation Cascade: strong full Flash models first; Flash-Lite only as last-resort emergency fallback when all Flash models are 503/429 unavailable.
+// Stage 6 Translation Cascade: strong full Flash models first; Flash-Lite only as emergency fallback when all strong Flash models are 503/429/504 unavailable.
 const STAGE6_CASCADE_MODELS = TRANSLATION_CASCADE_MODELS;
-const STAGE6_EMERGENCY_LITE_FALLBACKS = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest'];
+const STAGE6_EMERGENCY_LITE_FALLBACKS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest'];
 
 function sanitizeStage6ErrorMsg(err) {
   return String(err?.message || err || 'Unknown error')
@@ -1270,9 +1270,11 @@ function isTimeoutLikeError(err) {
   const status = err.status || err.statusCode;
   const msg = String(err.message || err.toString() || '').toLowerCase();
   return (
+    status === 408 ||
     status === 503 ||
     status === 504 ||
     err.name === 'TimeoutError' ||
+    err.code === 'ETIMEDOUT' ||
     msg.includes('503') ||
     msg.includes('504') ||
     msg.includes('unavailable') ||
@@ -1281,7 +1283,10 @@ function isTimeoutLikeError(err) {
     msg.includes('deadline_exceeded') ||
     msg.includes('deadline expired') ||
     msg.includes('gateway timeout') ||
-    msg.includes('exceeded') && msg.includes('deadline')
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('etimedout') ||
+    (msg.includes('exceeded') && msg.includes('deadline'))
   );
 }
 
@@ -1308,6 +1313,49 @@ function buildStage6OrderedModels(preferredModel = STAGE6_CASCADE_MODELS[0], fal
       strongList.push(cleanM);
     }
   }
+
+  // Real Gemini key pool path: consult live per-(key, model) quota & 503/504 availability.
+  // 1) Ready strong Flash models ALWAYS go first (maximum translation quality).
+  // 2) If all strong Flash models are daily-exhausted or recently 503/504 busy, jump straight
+  //    to ready Flash-Lite models instead of stalling 3+ minutes on dead strong models.
+  // 3) Daily-exhausted (0/N keys until PT midnight) models are skipped whenever any live model exists.
+  if (!isOpenAIRoute && Array.isArray(poolKeys) && poolKeys.length > 0 && typeof geminiQuotaTracker?.getModelAvailabilityTier === 'function') {
+    const now = Date.now();
+    const readyStrong = [];
+    const degradedStrong = [];
+    const readyLite = [];
+    const degradedLite = [];
+    const dailyExhausted = [];
+
+    const classifyGroup = (models, targetReady, targetDegraded) => {
+      for (const m of models) {
+        const avail = geminiQuotaTracker.getModelAvailabilityTier(m, poolKeys, now, { busyTtlMs: 120000 });
+        if (avail.tier === 'retired') continue;
+        if (avail.tier === 'daily_exhausted') {
+          dailyExhausted.push(m);
+          continue;
+        }
+        const inRunDemoted = Boolean(quotaDemotedModels && quotaDemotedModels.has(m));
+        if (avail.tier === 'ready' && !inRunDemoted) {
+          targetReady.push(m);
+        } else {
+          targetDegraded.push(m);
+        }
+      }
+    };
+
+    classifyGroup(strongList, readyStrong, degradedStrong);
+    classifyGroup(liteList, readyLite, degradedLite);
+
+    const prioritized = [...readyStrong, ...readyLite, ...degradedStrong, ...degradedLite];
+    if (prioritized.length > 0) {
+      return prioritized;
+    }
+    // Every strong + lite model is daily-exhausted on all keys: return 1 candidate so key pool
+    // fast-fails cleanly at 0ms with allKeysDailyExhausted=true instead of looping over 10 models.
+    return dailyExhausted.slice(0, 1);
+  }
+
   let orderedStrong = strongList;
   let orderedLite = liteList;
   if (!isOpenAIRoute && Array.isArray(poolKeys) && poolKeys.length > 0) {

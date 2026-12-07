@@ -102,6 +102,7 @@ jobs:
             backend/tests/inspector_live_autofollow.test.js \
             backend/tests/playback_proxy_and_webaudio_0ms.test.js \
             backend/tests/home_dashboard_import_folder.test.js \
+            backend/tests/stage6_fast_ocr_timeout_and_quota_cascade.test.js \
             frontend/src/utils/audioSyncUtils.test.js \
             frontend/src/utils/waveformCache.test.js
 

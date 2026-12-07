@@ -302,15 +302,41 @@ function createSmartOpenAIClient(initialKeyInput = null, options = {}) {
           bodyPayload.response_format = { type: 'json_object' };
         }
 
-        const timeoutMs = Number.isFinite(Number(options.timeoutMs)) ? Number(options.timeoutMs) : 60000;
+        const externalSignal = config?.abortSignal || null;
+        if (externalSignal?.aborted) {
+          const abortErr = new Error(`[OpenAI GPT ${targetModel}] Request aborted`);
+          abortErr.name = 'AbortError';
+          abortErr.code = 'ABORT_ERR';
+          throw abortErr;
+        }
+
+        const requestedTimeout = Number(config?.timeoutMs);
+        const defaultTimeout = Number.isFinite(Number(options.timeoutMs)) ? Number(options.timeoutMs) : 45000;
+        const timeoutMs = Number.isFinite(requestedTimeout) && requestedTimeout > 0
+          ? Math.min(requestedTimeout, defaultTimeout)
+          : defaultTimeout;
         let lastErr = null;
         const startCursor = keyCursor;
 
         for (let attempt = 0; attempt < keys.length; attempt++) {
+          if (externalSignal?.aborted) {
+            const abortErr = new Error(`[OpenAI GPT ${targetModel}] Request aborted`);
+            abortErr.name = 'AbortError';
+            abortErr.code = 'ABORT_ERR';
+            throw abortErr;
+          }
           const idx = (startCursor + attempt) % keys.length;
           const activeKey = keys[idx];
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          let timedOut = false;
+          const onExternalAbort = () => controller.abort();
+          if (externalSignal && typeof externalSignal.addEventListener === 'function') {
+            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+          }
+          const timer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs);
           if (typeof timer.unref === 'function') timer.unref();
 
           try {
@@ -324,6 +350,9 @@ function createSmartOpenAIClient(initialKeyInput = null, options = {}) {
               signal: controller.signal,
             });
             clearTimeout(timer);
+            if (externalSignal && typeof externalSignal.removeEventListener === 'function') {
+              externalSignal.removeEventListener('abort', onExternalAbort);
+            }
 
             const rawBody = await resp.text().catch(() => '');
             let data = null;
@@ -363,9 +392,20 @@ function createSmartOpenAIClient(initialKeyInput = null, options = {}) {
             };
           } catch (err) {
             clearTimeout(timer);
-            if (err?.name === 'AbortError') {
+            if (externalSignal && typeof externalSignal.removeEventListener === 'function') {
+              externalSignal.removeEventListener('abort', onExternalAbort);
+            }
+            if (externalSignal?.aborted) {
+              const abortErr = new Error(`[OpenAI GPT ${targetModel}] Request aborted`);
+              abortErr.name = 'AbortError';
+              abortErr.code = 'ABORT_ERR';
+              throw abortErr;
+            }
+            if (err?.name === 'AbortError' || timedOut) {
               const timeoutErr = new Error(`[OpenAI GPT ${targetModel}] Request timeout after ${Math.round(timeoutMs / 1000)}s`);
+              timeoutErr.name = 'TimeoutError';
               timeoutErr.status = 504;
+              timeoutErr.statusCode = 504;
               lastErr = timeoutErr;
               keyCursor = (idx + 1) % keys.length;
               continue;

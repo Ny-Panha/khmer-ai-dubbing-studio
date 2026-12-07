@@ -86,8 +86,10 @@ const {
   computeChineseCharSimilarity,
 } = require('../../../utils/textEventClassifier');
 
-const STAGE6_BATCH_TIMEOUT_MS = Number(process.env.STAGE6_BATCH_TIMEOUT_MS) || 45000;
-const STAGE6_RESCUE_TIMEOUT_MS = Number(process.env.STAGE6_RESCUE_TIMEOUT_MS) || 25000;
+const STAGE6_BATCH_TIMEOUT_MS = Number(process.env.STAGE6_BATCH_TIMEOUT_MS) || 30000;
+const STAGE6_RESCUE_TIMEOUT_MS = Number(process.env.STAGE6_RESCUE_TIMEOUT_MS) || 18000;
+const STAGE6_BATCH_TOTAL_BUDGET_MS = Number(process.env.STAGE6_BATCH_TOTAL_BUDGET_MS) || 75000;
+const STAGE6_RECOVERY_TOTAL_BUDGET_MS = Number(process.env.STAGE6_RECOVERY_TOTAL_BUDGET_MS) || 60000;
 
 const STAGE6_BATCH_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -163,9 +165,9 @@ const STAGE6_SINGLE_RESPONSE_SCHEMA = {
 };
 
 /**
- * Race an AI generateContent call against a hard deadline + optional AbortSignal so a
- * hung Google model endpoint (e.g. silent stall) cascades within seconds instead of
- * freezing the request for 3-5 minutes.
+ * Race an AI generateContent call against a hard deadline + AbortController + optional external AbortSignal
+ * so a hung model endpoint (silent stall) aborts its underlying HTTP fetch & key-pool loop immediately,
+ * records 504 telemetry in geminiQuotaTracker, and cascades cleanly without freezing for 3-5 minutes.
  */
 async function callStage6GenerateWithTimeout(aiClient, args, {
   timeoutMs = STAGE6_BATCH_TIMEOUT_MS,
@@ -176,28 +178,64 @@ async function callStage6GenerateWithTimeout(aiClient, args, {
     throw createStage6AbortError(`Stage 6 aborted before calling '${modelName}'`);
   }
   const safeTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : STAGE6_BATCH_TIMEOUT_MS;
+  const callAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
   let timer = null;
   let onAbort = null;
+  let timedOut = false;
+  let timeoutErrRef = null;
   try {
+    const baseConfig = args && typeof args === 'object' && args.config && typeof args.config === 'object'
+      ? args.config
+      : {};
+    const effectiveConfig = {
+      ...baseConfig,
+      ...(callAbortController ? { abortSignal: callAbortController.signal } : {}),
+      ...(aiClient?.isOpenAI ? { timeoutMs: safeTimeoutMs } : {}),
+      ...(!aiClient?.isOpenAI && !baseConfig.safetySettings
+        ? { safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE }
+        : {}),
+    };
     const effectiveArgs =
-      !aiClient?.isOpenAI && args && typeof args === 'object' && !args?.config?.safetySettings
-        ? {
-            ...args,
-            config: {
-              ...(args.config || {}),
-              safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE,
-            },
-          }
+      args && typeof args === 'object'
+        ? { ...args, config: effectiveConfig }
         : args;
-    const reqPromise = Promise.resolve().then(() => aiClient.models.generateContent(effectiveArgs));
+
+    const reqPromise = Promise.resolve()
+      .then(() => aiClient.models.generateContent(effectiveArgs))
+      .catch((err) => {
+        if (timedOut && !signal?.aborted && timeoutErrRef) {
+          throw timeoutErrRef;
+        }
+        throw err;
+      });
+    // Prevent unhandledRejection if the underlying request rejects after timeout wins Promise.race
+    reqPromise.catch(() => {});
+
     const racePromises = [
       reqPromise,
       new Promise((_, reject) => {
         timer = setTimeout(() => {
-          const timeoutErr = new Error(`Timeout: Stage 6 request on '${modelName}' exceeded ${Math.round(safeTimeoutMs / 1000)}s deadline`);
+          timedOut = true;
+          const timeoutSecLabel = safeTimeoutMs >= 1000
+            ? `${Math.max(1, Math.round(safeTimeoutMs / 1000))}s`
+            : `${Math.max(1, Math.round(safeTimeoutMs))}ms`;
+          const timeoutErr = new Error(`Timeout: Stage 6 request on '${modelName}' exceeded ${timeoutSecLabel} deadline`);
           timeoutErr.name = 'TimeoutError';
           timeoutErr.status = 504;
           timeoutErr.statusCode = 504;
+          timeoutErrRef = timeoutErr;
+          if (callAbortController && !callAbortController.signal.aborted) {
+            try { callAbortController.abort(timeoutErr); } catch (_) {}
+          }
+          if (!aiClient?.isOpenAI && modelName && modelName !== 'unknown') {
+            try {
+              geminiQuotaTracker.recordModelProbeStatus(modelName, {
+                statusCode: 504,
+                message: timeoutErr.message,
+                latencyMs: safeTimeoutMs,
+              });
+            } catch (_) {}
+          }
           reject(timeoutErr);
         }, safeTimeoutMs);
         if (typeof timer.unref === 'function') timer.unref();
@@ -206,7 +244,12 @@ async function callStage6GenerateWithTimeout(aiClient, args, {
     if (signal && typeof signal.addEventListener === 'function') {
       racePromises.push(
         new Promise((_, reject) => {
-          onAbort = () => reject(createStage6AbortError(`Stage 6 aborted while waiting for '${modelName}'`));
+          onAbort = () => {
+            if (callAbortController && !callAbortController.signal.aborted) {
+              try { callAbortController.abort(); } catch (_) {}
+            }
+            reject(createStage6AbortError(`Stage 6 aborted while waiting for '${modelName}'`));
+          };
           signal.addEventListener('abort', onAbort, { once: true });
         })
       );
@@ -296,10 +339,36 @@ async function generateModeSpecificScript({
   translationBatchSize = null,
   concurrency = null,
   translationConcurrency: requestedConcurrency = null,
+  onProgress = null,
+  batchTimeoutMs = null,
+  rescueTimeoutMs = null,
+  batchTotalBudgetMs = null,
+  recoveryBudgetMs = null,
 }) {
   if (signal?.aborted) {
     throw createStage6AbortError();
   }
+
+  const effectiveBatchTimeoutMs = Number.isFinite(Number(batchTimeoutMs)) && Number(batchTimeoutMs) > 0
+    ? Number(batchTimeoutMs)
+    : STAGE6_BATCH_TIMEOUT_MS;
+  const effectiveRescueTimeoutMs = Number.isFinite(Number(rescueTimeoutMs)) && Number(rescueTimeoutMs) > 0
+    ? Number(rescueTimeoutMs)
+    : STAGE6_RESCUE_TIMEOUT_MS;
+  const effectiveBatchTotalBudgetMs = Number.isFinite(Number(batchTotalBudgetMs)) && Number(batchTotalBudgetMs) > 0
+    ? Number(batchTotalBudgetMs)
+    : STAGE6_BATCH_TOTAL_BUDGET_MS;
+  const effectiveRecoveryBudgetMs = Number.isFinite(Number(recoveryBudgetMs)) && Number(recoveryBudgetMs) > 0
+    ? Number(recoveryBudgetMs)
+    : STAGE6_RECOVERY_TOTAL_BUDGET_MS;
+
+  const emitStage6Progress = (fraction, message, extra = {}) => {
+    if (typeof onProgress !== 'function') return;
+    const clamped = Math.max(0, Math.min(1, Number(fraction) || 0));
+    try {
+      onProgress({ fraction: clamped, message, ...extra });
+    } catch (_) {}
+  };
 
   const isOpenAIClient = Boolean(aiClient?.isOpenAI || aiClient?.provider === 'openai');
   const cleanReqModel = String(modelName || '').trim();
@@ -567,6 +636,7 @@ async function generateModeSpecificScript({
     const quotaDemotedModels = new Set();
     let activePrimaryModel = resolvedInitialModel;
     let consecutiveFailures = 0;
+    let completedBatchesCount = 0;
 
     const healthyKeyCount = Array.isArray(poolKeys) && poolKeys.length > 0
       ? poolKeys.length
@@ -607,7 +677,13 @@ async function generateModeSpecificScript({
         }
       }
       if (pendingBatchEntries.length === 0) {
+        completedBatchesCount += 1;
         console.log(`[Stage 6 Mode A] ⚡ Batch ${batchNum}/${totalBatches} already 100% translated (Reusing verified cache).`);
+        emitStage6Progress(
+          (completedBatchesCount / Math.max(1, totalBatches)) * 0.85,
+          `⚡ Batch ${batchNum}/${totalBatches} ប្រើ Cache រួចរាល់ (${completedBatchesCount}/${totalBatches})`,
+          { phase: 'batch_cached', batchNum, totalBatches, completedBatches: completedBatchesCount }
+        );
         return true;
       }
 
@@ -863,18 +939,53 @@ Return JSON ONLY matching this schema:
 
       let recovered = false;
       const modelErrors = [];
+      const batchStartedAt = Date.now();
+      const firstBatchModel = orderedBatchModels[0] || activePrimaryModel;
+      emitStage6Progress(
+        (completedBatchesCount / Math.max(1, totalBatches)) * 0.85,
+        `⚡ កំពុងបកប្រែ Batch ${batchNum}/${totalBatches} (${pendingSlice.length} ឃ្លា · ${firstBatchModel})...`,
+        { phase: 'batch_start', batchNum, totalBatches, modelName: firstBatchModel }
+      );
 
       for (let mIdx = 0; mIdx < orderedBatchModels.length; mIdx++) {
         if (signal?.aborted) {
           throw createStage6AbortError(`Stage 6 Mode A aborted during batch ${batchNum}`);
         }
+        const elapsedBatchMs = Date.now() - batchStartedAt;
+        const remainingBatchMs = effectiveBatchTotalBudgetMs - elapsedBatchMs;
+        if (mIdx > 0 && remainingBatchMs <= 50) {
+          const budgetSec = Math.max(1, Math.round(effectiveBatchTotalBudgetMs / 1000));
+          const budgetMsg = `Timeout: Batch ${batchNum}/${totalBatches} exceeded ${budgetSec}s cumulative translation budget after ${modelErrors.length} model attempt(s)`;
+          console.warn(`[Stage 6 Mode A] ⏱️ ${budgetMsg}`);
+          modelErrors.push({
+            model: orderedBatchModels[mIdx],
+            status: 504,
+            isQuota: false,
+            isNotFound: false,
+            isTimeout: true,
+            allKeysDailyExhausted: false,
+            message: budgetMsg,
+          });
+          break;
+        }
         const candidateModel = orderedBatchModels[mIdx];
         if (mIdx > 0) {
           console.log(`[Stage 6 Mode A] 🛡️ Batch ${batchNum}/${totalBatches}: Cascading to '${candidateModel}'...`);
+          emitStage6Progress(
+            ((completedBatchesCount + 0.15) / Math.max(1, totalBatches)) * 0.85,
+            `🛡️ Batch ${batchNum}/${totalBatches}: ប្តូរទៅ '${candidateModel}' ដោយស្វ័យប្រវត្តិ...`,
+            { phase: 'batch_cascade', batchNum, totalBatches, modelName: candidateModel }
+          );
         }
 
+        const attemptTimeoutMs = Math.max(50, Math.min(effectiveBatchTimeoutMs, remainingBatchMs));
         const maxSameModelAttempts = 2;
         for (let attempt = 0; attempt < maxSameModelAttempts; attempt++) {
+          const curRemainingMs = effectiveBatchTotalBudgetMs - (Date.now() - batchStartedAt);
+          if (attempt > 0 && curRemainingMs <= 50) {
+            break;
+          }
+          const thisAttemptTimeoutMs = Math.max(50, Math.min(attemptTimeoutMs, curRemainingMs));
           try {
             const resp = await callStage6GenerateWithTimeout(
               aiClient,
@@ -887,7 +998,7 @@ Return JSON ONLY matching this schema:
                   ...(!aiClient?.isOpenAI ? { responseSchema: STAGE6_BATCH_RESPONSE_SCHEMA, safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE } : {}),
                 },
               },
-              { timeoutMs: STAGE6_BATCH_TIMEOUT_MS, modelName: candidateModel, signal }
+              { timeoutMs: thisAttemptTimeoutMs, modelName: candidateModel, signal }
             );
             recordGeminiUsage(resp, 'batch');
 
@@ -957,7 +1068,13 @@ Return JSON ONLY matching this schema:
             activePrimaryModel = candidateModel;
             quotaDemotedModels.delete(candidateModel);
             recovered = true;
+            completedBatchesCount += 1;
             saveEpisodeTranslationCheckpoint();
+            emitStage6Progress(
+              (completedBatchesCount / Math.max(1, totalBatches)) * 0.85,
+              `⚡ បកប្រែរួច Batch ${completedBatchesCount}/${totalBatches} (${candidateModel})`,
+              { phase: 'batch_done', batchNum, totalBatches, completedBatches: completedBatchesCount, modelName: candidateModel }
+            );
             if (mIdx > 0) {
               console.log(`[Stage 6 Mode A] ✅ Batch ${batchNum} rescued with '${candidateModel}'!`);
             }
@@ -1002,6 +1119,7 @@ Return JSON ONLY matching this schema:
               isQuota,
               isNotFound,
               isTimeout,
+              allKeysDailyExhausted: Boolean(err?.allKeysDailyExhausted),
               message: sanitizedMsg,
             });
             break;
@@ -1075,6 +1193,8 @@ Return JSON ONLY matching this schema:
     ) {
       const allErrors = batchFailures.flatMap((bf) => bf.errors || []);
       const hasQuotaErr = allErrors.some((e) => e.isQuota);
+      const hasTimeoutErr = allErrors.some((e) => e.isTimeout);
+      const allDailyExhausted = allErrors.length > 0 && allErrors.every((e) => e.allKeysDailyExhausted);
       const hasNotFoundOnly = allErrors.length > 0 && allErrors.every((e) => e.isNotFound);
       const firstFailedBatch = batchFailures[0]?.batchNum || 1;
       const lastMsg = batchFailures[batchFailures.length - 1]?.lastError?.message || 'All cascade models failed';
@@ -1087,6 +1207,10 @@ Return JSON ONLY matching this schema:
         errCode = 'QUOTA_EXCEEDED';
         errStatus = 429;
         errMessage = `[Stage 6 Mode A] Gemini API Quota/Rate Limit ពេញគ្រប់ Key និងគ្រប់ Cascade Model នៅ Batch ${firstFailedBatch}/${totalBatches} (បរាជ័យ ${untranslatedCount}/${dialogueList.length} ឃ្លា): ${lastMsg}`;
+      } else if (hasTimeoutErr) {
+        errCode = 'TRANSLATION_TIMEOUT';
+        errStatus = 504;
+        errMessage = `[Stage 6 Mode A] ការបកប្រែ AI ហួសពេលកំណត់ (504 Timeout) នៅ Batch ${firstFailedBatch}/${totalBatches} (បរាជ័យ ${untranslatedCount}/${dialogueList.length} ឃ្លា): ${lastMsg}`;
       } else if (hasNotFoundOnly) {
         errCode = 'MODEL_UNAVAILABLE';
         errStatus = 404;
@@ -1096,6 +1220,10 @@ Return JSON ONLY matching this schema:
       const stage6Err = new Error(errMessage);
       stage6Err.code = errCode;
       stage6Err.status = errStatus;
+      if (allDailyExhausted) {
+        stage6Err.allKeysDailyExhausted = true;
+        stage6Err.nonRetryable = true;
+      }
       stage6Err.translationReport = {
         totalSegments: dialogueList.length,
         translatedCount: translatedSegmentsCount,
@@ -1126,7 +1254,10 @@ Return JSON ONLY matching this schema:
     }
 
     let retryQuotaAborted = false;
+    let recoveryBudgetExceeded = false;
     if (missingRetryIndices.length > 0 && aiClient?.models?.generateContent) {
+      const recoveryStartedAt = Date.now();
+      const getRemainingRecoveryMs = () => effectiveRecoveryBudgetMs - (Date.now() - recoveryStartedAt);
       const RETRY_BATCH_SIZE = 25;
       const MAX_MISSING_RETRY_ROUNDS = 3;
       const targetRetryIndices = missingRetryIndices;
@@ -1137,23 +1268,38 @@ Return JSON ONLY matching this schema:
           throw createStage6AbortError('Stage 6 Mode A aborted during recovery retry');
         }
         if (retryQuotaAborted) break;
+        if (getRemainingRecoveryMs() <= 50) {
+          recoveryBudgetExceeded = true;
+          console.warn(`[Stage 6 Mode A] ⏱️ Recovery retry reached ${Math.max(1, Math.round(effectiveRecoveryBudgetMs / 1000))}s budget — keeping translated lines and flagging remaining cues for review.`);
+          break;
+        }
 
         const roundMissingIndices = targetRetryIndices.filter((globalIdx) => needsStage6AutoRetry(dialogueList[globalIdx]));
         if (roundMissingIndices.length === 0) break;
 
         if (retryRound > 1) {
-          const roundBackoffMs = Math.min(400 * Math.pow(2, retryRound - 2), 2500);
-          await new Promise((r) => setTimeout(r, roundBackoffMs));
+          const roundBackoffMs = Math.min(400 * Math.pow(2, retryRound - 2), 2500, Math.max(0, getRemainingRecoveryMs() - 100));
+          if (roundBackoffMs > 0) {
+            await new Promise((r) => setTimeout(r, roundBackoffMs));
+          }
         }
 
         const rTotalBatches = Math.ceil(roundMissingIndices.length / RETRY_BATCH_SIZE);
         console.log(`[Stage 6 Mode A] 🔄 Auto-retry round ${retryRound}/${MAX_MISSING_RETRY_ROUNDS}: ${roundMissingIndices.length} missing/broken segment(s) in ${rTotalBatches} small batch(es)...`);
+        emitStage6Progress(
+          0.86 + (retryRound - 1) * 0.03,
+          `🔄 ជួសជុលឃ្លាខ្វះ ${roundMissingIndices.length} ឃ្លា (Round ${retryRound}/${MAX_MISSING_RETRY_ROUNDS})...`,
+          { phase: 'retry_round', retryRound, missingCount: roundMissingIndices.length }
+        );
 
         for (let rStart = 0; rStart < roundMissingIndices.length; rStart += RETRY_BATCH_SIZE) {
           if (signal?.aborted) {
             throw createStage6AbortError('Stage 6 Mode A aborted during recovery retry');
           }
-          if (retryQuotaAborted) break;
+          if (retryQuotaAborted || getRemainingRecoveryMs() <= 50) {
+            if (getRemainingRecoveryMs() <= 50) recoveryBudgetExceeded = true;
+            break;
+          }
 
           const rBatchNum = Math.floor(rStart / RETRY_BATCH_SIZE) + 1;
           let pendingSlice = roundMissingIndices.slice(rStart, rStart + RETRY_BATCH_SIZE);
@@ -1208,6 +1354,11 @@ Return JSON ONLY matching this schema:
 }`;
 
           try {
+            const remRetryMs = getRemainingRecoveryMs();
+            if (remRetryMs <= 50) {
+              recoveryBudgetExceeded = true;
+              break;
+            }
             const resp = await callStage6GenerateWithTimeout(
               aiClient,
               {
@@ -1219,7 +1370,7 @@ Return JSON ONLY matching this schema:
                   ...(!aiClient?.isOpenAI ? { responseSchema: STAGE6_RETRY_RESPONSE_SCHEMA, safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE } : {}),
                 },
               },
-              { timeoutMs: STAGE6_BATCH_TIMEOUT_MS, modelName: candidateModel, signal }
+              { timeoutMs: Math.max(50, Math.min(effectiveBatchTimeoutMs, remRetryMs)), modelName: candidateModel, signal }
             );
             recordGeminiUsage(resp, 'retry');
             const parsed = parseJsonResponseText(resp);
@@ -1309,7 +1460,7 @@ Return JSON ONLY matching this schema:
       }
 
       const singleLineTargets = [...stillMissingPrioritized, ...stillMissingFailed];
-      const allowFinalSingleLineRescue = singleLineTargets.length > 0 && (!retryQuotaAborted || singleLineTargets.length <= 10);
+      const allowFinalSingleLineRescue = !recoveryBudgetExceeded && getRemainingRecoveryMs() > 50 && singleLineTargets.length > 0 && (!retryQuotaAborted || singleLineTargets.length <= 10);
       if (allowFinalSingleLineRescue) {
         if (retryQuotaAborted && retryDelayMs > 0) {
           await new Promise((r) => setTimeout(r, Math.min(retryDelayMs, 1200)));
@@ -1317,12 +1468,22 @@ Return JSON ONLY matching this schema:
         let singleRescuedCount = 0;
         let consecAllFailedLines = 0;
         console.log(`[Stage 6 Mode A] 🎯 Single-line final rescue for ${singleLineTargets.length} remaining omitted segment(s)...`);
+        emitStage6Progress(
+          0.95,
+          `🎯 ជួសជុលឃ្លាបន្ទាត់ដាច់ដោយឡែក ${singleLineTargets.length} ឃ្លា...`,
+          { phase: 'single_line_rescue', missingCount: singleLineTargets.length }
+        );
 
         for (const globalIdx of singleLineTargets) {
           if (signal?.aborted) {
             throw createStage6AbortError('Stage 6 Mode A aborted during single-line rescue');
           }
           if (consecAllFailedLines >= 3) break;
+          if (getRemainingRecoveryMs() <= 50) {
+            recoveryBudgetExceeded = true;
+            console.warn(`[Stage 6 Mode A] ⏱️ Single-line rescue reached ${Math.max(1, Math.round(effectiveRecoveryBudgetMs / 1000))}s budget — completing Stage 6 cleanly.`);
+            break;
+          }
 
           const payloadItem = buildRetrySegmentPayload(dialogueList, globalIdx);
           const singleGlossaryPrompt = buildStage6SeriesGlossaryPrompt(seriesGlossary);
@@ -1365,6 +1526,11 @@ Return ONE JSON object ONLY (no array, no extra commentary):
               throw createStage6AbortError('Stage 6 Mode A aborted during single-line rescue');
             }
             try {
+              const remRescueMs = getRemainingRecoveryMs();
+              if (remRescueMs <= 50) {
+                recoveryBudgetExceeded = true;
+                break;
+              }
               const resp = await callStage6GenerateWithTimeout(
                 aiClient,
                 {
@@ -1376,7 +1542,7 @@ Return ONE JSON object ONLY (no array, no extra commentary):
                     ...(!aiClient?.isOpenAI ? { responseSchema: STAGE6_SINGLE_RESPONSE_SCHEMA, safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE } : {}),
                   },
                 },
-                { timeoutMs: STAGE6_RESCUE_TIMEOUT_MS, modelName: candidateModel, signal }
+                { timeoutMs: Math.max(50, Math.min(effectiveRescueTimeoutMs, remRescueMs)), modelName: candidateModel, signal }
               );
               recordGeminiUsage(resp, 'rescue');
               const parsed = parseJsonResponseText(resp);
@@ -1571,10 +1737,15 @@ Return JSON ONLY:
 
     const modeBModels = buildStage6OrderedModels(resolvedInitialModel, effectiveFallbackModels, null, null, poolKeys);
     let lastModeBErr = null;
+    const modeBStartedAt = Date.now();
 
     for (let mIdx = 0; mIdx < modeBModels.length; mIdx++) {
       if (signal?.aborted) {
         throw createStage6AbortError('Stage 6 Mode B aborted by user signal');
+      }
+      const remModeBMs = effectiveBatchTotalBudgetMs - (Date.now() - modeBStartedAt);
+      if (mIdx > 0 && remModeBMs <= 50) {
+        break;
       }
       const candidateModel = modeBModels[mIdx];
       try {
@@ -1588,7 +1759,7 @@ Return JSON ONLY:
               responseMimeType: 'application/json',
             },
           },
-          { timeoutMs: STAGE6_BATCH_TIMEOUT_MS, modelName: candidateModel, signal }
+          { timeoutMs: Math.max(50, Math.min(effectiveBatchTimeoutMs, remModeBMs)), modelName: candidateModel, signal }
         );
         recordGeminiUsage(resp, 'batch');
 
@@ -1656,6 +1827,11 @@ Return JSON ONLY:
 
 module.exports = {
   generateModeSpecificScript,
+  callStage6GenerateWithTimeout,
+  STAGE6_BATCH_TIMEOUT_MS,
+  STAGE6_RESCUE_TIMEOUT_MS,
+  STAGE6_BATCH_TOTAL_BUDGET_MS,
+  STAGE6_RECOVERY_TOTAL_BUDGET_MS,
   createCanonicalSegment,
   deriveVoiceFromGender,
   enforceEpisodeCharacterConsistency,

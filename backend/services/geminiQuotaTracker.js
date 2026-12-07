@@ -122,6 +122,8 @@ function parseGeminiRateLimitDetails(err, nowMs = Date.now()) {
   const isShortRetry = Boolean(retryAfterSec && retryAfterSec <= 120);
   const isDaily = mentionsDailyQuota && !isShortRetry;
   const isTokenRate = /tokens?\s*per\s*minute|\btpm\b|input_token_count/i.test(rawMsg);
+  const modelMatch = rawMsg.match(/\bmodel\s*:\s*([a-z0-9._-]+)/i);
+  const reportedModel = modelMatch ? modelMatch[1].trim() : null;
 
   let cooldownType = 'rpm_limit';
   let cooldownUntil;
@@ -138,6 +140,7 @@ function parseGeminiRateLimitDetails(err, nowMs = Date.now()) {
     cooldownType,
     isDaily,
     isTokenRate,
+    reportedModel,
     retryAfterSec: Math.max(1, Math.ceil((cooldownUntil - nowMs) / 1000)),
     cooldownUntil,
     sanitizedMessage: sanitizeQuotaErrorMsg(extractedMessage),
@@ -156,6 +159,7 @@ class GeminiQuotaTracker {
     this.settings = { ...DEFAULT_SETTINGS };
     this.keys = new Map(); // keyId -> stats record
     this.models = new Map(); // modelId -> per-model stats & per-key exhaustion
+    this.modelQuotaAliases = new Map(); // requestedModel -> shared Google backend quota model
     this.saveTimer = null;
 
     if (this.persistEnabled) {
@@ -206,6 +210,7 @@ class GeminiQuotaTracker {
     const currentDay = getPacificDateKey(nowMs);
     if (this.pacificDate === currentDay) return false;
     this.pacificDate = currentDay;
+    if (this.modelQuotaAliases) this.modelQuotaAliases.clear();
     for (const rec of this.keys.values()) {
       rec.todayRequests = 0;
       rec.todayTokens = 0;
@@ -289,6 +294,7 @@ class GeminiQuotaTracker {
         const currentDay = getPacificDateKey(nowMs);
         const sameDay = raw.pacificDate === currentDay;
         this.pacificDate = currentDay;
+        if (this.modelQuotaAliases) this.modelQuotaAliases.clear();
         if (raw.keys && typeof raw.keys === 'object') {
           for (const [keyId, stored] of Object.entries(raw.keys)) {
             if (!stored || typeof stored !== 'object') continue;
@@ -346,6 +352,12 @@ class GeminiQuotaTracker {
             mRec.lastSuccessAt = Number(stored.lastSuccessAt) || 0;
             mRec.lastErrorAt = Number(stored.lastErrorAt) || 0;
             mRec.lastErrorMessage = sameDay ? (stored.lastErrorMessage || null) : null;
+            if (sameDay && mRec.lastErrorMessage) {
+              const aliasMatch = String(mRec.lastErrorMessage).match(/\bmodel\s*:\s*([a-z0-9._-]+)/i);
+              if (aliasMatch && aliasMatch[1] && aliasMatch[1].trim() !== modelId) {
+                this.modelQuotaAliases.set(modelId, aliasMatch[1].trim());
+              }
+            }
             this.models.set(modelId, mRec);
           }
         }
@@ -474,6 +486,7 @@ class GeminiQuotaTracker {
         mRec.lastProbeCode = null;
         mRec.lastErrorMessage = null;
       }
+      if (this.modelQuotaAliases) this.modelQuotaAliases.clear();
     }
     this._writeNow();
     return this.getSettings();
@@ -517,6 +530,13 @@ class GeminiQuotaTracker {
         mRec.lastSuccessAt = now;
         if (mRec.exhaustedKeys && mRec.exhaustedKeys[rec.keyId]) {
           delete mRec.exhaustedKeys[rec.keyId];
+        }
+        const aliasTarget = this.modelQuotaAliases?.get(String(model));
+        if (aliasTarget && aliasTarget !== model) {
+          const aliasRec = this.models.get(aliasTarget);
+          if (aliasRec?.exhaustedKeys?.[rec.keyId]) {
+            delete aliasRec.exhaustedKeys[rec.keyId];
+          }
         }
         if (isProbe || (mRec.lastProbeCode && mRec.lastProbeCode >= 400)) {
           mRec.lastProbeCode = statusCode || 200;
@@ -575,6 +595,21 @@ class GeminiQuotaTracker {
           mRec.lastProbeAt = now;
           mRec.lastProbeCode = 429;
           if (Number.isFinite(latencyMs)) mRec.lastProbeLatencyMs = Math.round(latencyMs);
+        }
+      }
+      if (details.reportedModel && details.reportedModel !== model) {
+        this.modelQuotaAliases.set(String(model), String(details.reportedModel));
+        const aliasRec = this._ensureModelRecord(details.reportedModel, now);
+        if (aliasRec) {
+          aliasRec.exhaustedKeys[rec.keyId] = {
+            masked: rec.masked,
+            cooldownType: details.cooldownType,
+            cooldownUntil: details.cooldownUntil,
+            lastErrorAt: now,
+            lastErrorMessage: details.sanitizedMessage,
+          };
+          aliasRec.lastErrorAt = now;
+          aliasRec.lastErrorMessage = details.sanitizedMessage;
         }
       }
     }
@@ -650,6 +685,20 @@ class GeminiQuotaTracker {
           reason: modelCd.lastErrorMessage || '429 Rate limit',
         };
       }
+      const aliasTarget = this.modelQuotaAliases?.get(String(modelName));
+      if (aliasTarget && aliasTarget !== modelName) {
+        const aliasRec = this._ensureModelRecord(aliasTarget, now);
+        const aliasCd = aliasRec?.exhaustedKeys?.[rec.keyId];
+        if (aliasCd && Number(aliasCd.cooldownUntil) > now) {
+          return {
+            inCooldown: true,
+            cooldownType: aliasCd.cooldownType || 'rpm_limit',
+            cooldownUntil: aliasCd.cooldownUntil,
+            cooldownSec: Math.max(1, Math.ceil((aliasCd.cooldownUntil - now) / 1000)),
+            reason: aliasCd.lastErrorMessage || '429 Rate limit',
+          };
+        }
+      }
       if (rec.cooldownUntil > now && (!rec.lastErrorModel || rec.lastErrorModel === modelName)) {
         return {
           inCooldown: true,
@@ -670,6 +719,74 @@ class GeminiQuotaTracker {
       cooldownUntil: rec.cooldownUntil,
       cooldownSec: Math.max(1, Math.ceil((rec.cooldownUntil - now) / 1000)),
       reason: rec.lastErrorMessage || '429 Rate limit',
+    };
+  }
+
+  getModelAvailabilityTier(modelId, keysList = [], now = Date.now(), { busyTtlMs = 120000 } = {}) {
+    const cleanModel = String(modelId || '').trim();
+    if (!cleanModel) {
+      return { tier: 'retired', readyKeys: 0, totalValidKeys: 0, exhaustedDailyKeys: 0, rateLimitedKeys: 0, cooldownSec: 0 };
+    }
+    const mRec = this._ensureModelRecord(cleanModel, now);
+    if (mRec?.lastProbeCode === 404) {
+      return { tier: 'retired', readyKeys: 0, totalValidKeys: 0, exhaustedDailyKeys: 0, rateLimitedKeys: 0, cooldownSec: 0 };
+    }
+
+    const keys = Array.isArray(keysList) ? keysList : [];
+    let totalValidKeys = 0;
+    let readyKeys = 0;
+    let exhaustedDailyKeys = 0;
+    let rateLimitedKeys = 0;
+    let minCooldownSec = Infinity;
+
+    for (const rawKey of keys) {
+      const rec = this._ensureRecord(rawKey, now);
+      if (rec.isInvalid) continue;
+      totalValidKeys += 1;
+      const cd = this.isKeyInCooldown(rawKey, now, cleanModel);
+      if (!cd.inCooldown) {
+        readyKeys += 1;
+      } else {
+        if (cd.cooldownType === 'rpd_limit') exhaustedDailyKeys += 1;
+        else rateLimitedKeys += 1;
+        if (cd.cooldownSec < minCooldownSec) minCooldownSec = cd.cooldownSec;
+      }
+    }
+
+    const cooldownSec = Number.isFinite(minCooldownSec) ? minCooldownSec : 0;
+    if (totalValidKeys > 0 && readyKeys === 0) {
+      return {
+        tier: exhaustedDailyKeys >= totalValidKeys ? 'daily_exhausted' : 'rate_limited',
+        readyKeys,
+        totalValidKeys,
+        exhaustedDailyKeys,
+        rateLimitedKeys,
+        cooldownSec,
+      };
+    }
+
+    const safeBusyTtl = Number.isFinite(Number(busyTtlMs)) && Number(busyTtlMs) > 0 ? Number(busyTtlMs) : 120000;
+    const isRecentBusy =
+      (mRec?.lastProbeCode === 503 || mRec?.lastProbeCode === 504 || mRec?.lastProbeCode === 408) &&
+      (now - (mRec?.lastProbeAt || 0) < safeBusyTtl);
+    if (isRecentBusy) {
+      return {
+        tier: 'busy',
+        readyKeys,
+        totalValidKeys,
+        exhaustedDailyKeys,
+        rateLimitedKeys,
+        cooldownSec,
+      };
+    }
+
+    return {
+      tier: 'ready',
+      readyKeys,
+      totalValidKeys,
+      exhaustedDailyKeys,
+      rateLimitedKeys,
+      cooldownSec,
     };
   }
 

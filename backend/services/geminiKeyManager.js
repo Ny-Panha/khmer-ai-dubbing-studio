@@ -381,30 +381,133 @@ function createSmartGenAIClient(initialKeyInput = null) {
     throw new Error('មិនរកឃើញ GEMINI_API_KEY ទេ! សូមបញ្ចូលក្នុង .env ឬក្នុង Settings នៃកម្មវិធី។');
   }
 
-  function selectReadyKeyIfAvailable(modelName = null) {
+  function createAbortError(message = 'Gemini request aborted') {
+    const err = new Error(message);
+    err.name = 'AbortError';
+    err.code = 'ABORT_ERR';
+    return err;
+  }
+
+  function isAbortedError(err, signal = null) {
+    if (signal?.aborted) return true;
+    return Boolean(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+  }
+
+  function sleepWithAbort(ms, signal = null) {
+    const waitMs = Math.max(0, Number(ms) || 0);
+    if (waitMs <= 0) return Promise.resolve();
+    if (signal?.aborted) return Promise.reject(createAbortError());
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      let onAbort = null;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        if (signal && onAbort && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+      onAbort = () => {
+        cleanup();
+        reject(createAbortError());
+      };
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      timer = setTimeout(() => {
+        cleanup();
+        resolve();
+      }, waitMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+  }
+
+  function selectReadyKeyIfAvailable(modelName = null, triedKeys = null) {
     const activeCount = pool.getKeyCount();
-    if (activeCount <= 1) return pool.getCurrentKey();
+    if (activeCount === 0) {
+      return { key: null, foundReady: false, allInCooldown: false, allDailyExhausted: false, minCooldownSec: 0 };
+    }
     const now = Date.now();
+    let inCooldownCount = 0;
+    let dailyExhaustedCount = 0;
+    let minCooldownSec = Infinity;
+
     for (let step = 0; step < activeCount; step++) {
       const candidate = pool.getCurrentKey();
       if (!candidate) break;
-      const cd = geminiQuotaTracker.isKeyInCooldown(candidate, now, modelName);
-      if (!cd.inCooldown) return candidate;
-      pool.rotateKey(`Skip ${modelName || 'key'} cooldown (${cd.cooldownSec}s left)`);
+      const cd = modelName
+        ? geminiQuotaTracker.isKeyInCooldown(candidate, now, modelName)
+        : { inCooldown: false, cooldownSec: 0, cooldownType: null };
+      if (cd.inCooldown) {
+        inCooldownCount += 1;
+        if (cd.cooldownType === 'rpd_limit') dailyExhaustedCount += 1;
+        if (cd.cooldownSec < minCooldownSec) minCooldownSec = cd.cooldownSec;
+      }
+      const alreadyTried = Boolean(triedKeys && triedKeys.has(candidate));
+      if (!cd.inCooldown && !alreadyTried) {
+        return {
+          key: candidate,
+          foundReady: true,
+          allInCooldown: false,
+          allDailyExhausted: false,
+          minCooldownSec: 0,
+        };
+      }
+      if (activeCount > 1 && step + 1 < activeCount) {
+        pool.rotateKey(
+          cd.inCooldown
+            ? `Skip ${modelName || 'key'} cooldown (${cd.cooldownSec}s left)`
+            : `Skip already-tried key for ${modelName || 'request'}`
+        );
+      }
     }
-    return pool.getCurrentKey();
+
+    return {
+      key: pool.getCurrentKey(),
+      foundReady: false,
+      allInCooldown: Boolean(modelName && inCooldownCount >= activeCount),
+      allDailyExhausted: Boolean(modelName && dailyExhaustedCount >= activeCount),
+      minCooldownSec: Number.isFinite(minCooldownSec) ? minCooldownSec : 0,
+    };
   }
 
-  async function runWithPool(execFn, { getModel = () => null, errorLabel = 'Quota Exceeded' } = {}) {
+  async function runWithPool(execFn, { getModel = () => null, errorLabel = 'Quota Exceeded', signal = null } = {}) {
     let lastErr = null;
     let quotaAttempts = 0;
+    const triedKeys = new Set();
 
     while (pool.getKeyCount() > 0) {
+      if (signal?.aborted) {
+        throw createAbortError('Gemini request aborted before execution');
+      }
       const modelName = getModel();
-      const currentKey = selectReadyKeyIfAvailable(modelName);
+      const selection = selectReadyKeyIfAvailable(modelName, triedKeys);
+      const currentKey = selection.key;
+
+      // Fast-fail in 0ms when every active key is ALREADY known in cooldown for this model
+      // instead of burning 15s looping over doomed 429 HTTP requests.
+      if (
+        modelName &&
+        !selection.foundReady &&
+        selection.allInCooldown &&
+        (selection.allDailyExhausted || pool.getKeyCount() > 1)
+      ) {
+        const reasonKind = selection.allDailyExhausted ? 'daily RPD' : 'RPM';
+        const skipErr = new Error(
+          `429 RESOURCE_EXHAUSTED: All ${pool.getKeyCount()} active key(s) are already in ${reasonKind} cooldown for '${modelName}' (retry in ${selection.minCooldownSec}s)`
+        );
+        skipErr.status = 429;
+        skipErr.statusCode = 429;
+        skipErr.code = 'QUOTA_EXHAUSTED_COOLDOWN';
+        skipErr.skippedByCooldown = true;
+        skipErr.allKeysDailyExhausted = selection.allDailyExhausted;
+        console.warn(`[GeminiKeyPool] ⚡ Skipping '${modelName}' at 0ms: all ${pool.getKeyCount()} key(s) in ${reasonKind} cooldown (${selection.minCooldownSec}s left).`);
+        throw skipErr;
+      }
+
+      if (!currentKey) break;
       const pacingDelay = geminiQuotaTracker.getRecommendedPacingDelayMs(currentKey);
       if (pacingDelay > 0) {
-        await new Promise((r) => setTimeout(r, pacingDelay));
+        await sleepWithAbort(pacingDelay, signal);
       }
 
       const startedAt = Date.now();
@@ -422,6 +525,11 @@ function createSmartGenAIClient(initialKeyInput = null) {
         return result;
       } catch (err) {
         lastErr = err;
+
+        // 0. Abort / Cancellation (must never be misclassified as 429/503 or trigger retries)
+        if (isAbortedError(err, signal)) {
+          throw err?.name === 'AbortError' ? err : createAbortError(err?.message || 'Gemini request aborted');
+        }
 
         // 1. Permanent Auth/Invalid Key Failure (401 / 403)
         if (isAuthOrInvalidKeyError(err)) {
@@ -456,8 +564,10 @@ function createSmartGenAIClient(initialKeyInput = null) {
 
         // 3. Temporary Per-Key Quota / Rate Limit (429 RESOURCE_EXHAUSTED)
         if (isQuotaOrRateLimitError(err)) {
+          triedKeys.add(currentKey);
+          let rateDetails = null;
           try {
-            geminiQuotaTracker.recordRateLimit(currentKey, err, {
+            rateDetails = geminiQuotaTracker.recordRateLimit(currentKey, err, {
               model: modelName,
               latencyMs: Date.now() - startedAt,
             });
@@ -466,17 +576,33 @@ function createSmartGenAIClient(initialKeyInput = null) {
           if (pool.getKeyCount() > 1) {
             quotaAttempts++;
             if (quotaAttempts >= pool.getKeyCount()) {
+              if (modelName && geminiQuotaTracker.getModelAvailabilityTier(modelName, pool.keys).tier === 'daily_exhausted') {
+                err.allKeysDailyExhausted = true;
+              }
               throw err;
             }
-            const backoffMs = Math.min(250 * Math.pow(2, quotaAttempts - 1), 3200);
             pool.rotateKey(err.message || `429 ${errorLabel}`);
-            await new Promise((r) => setTimeout(r, backoffMs));
+            const nextAvail = selectReadyKeyIfAvailable(modelName, triedKeys);
+            if (!nextAvail.foundReady) {
+              // No remaining untried non-cooldown key for this model -> cascade to next model at 0ms
+              if (nextAvail.allDailyExhausted || (modelName && geminiQuotaTracker.getModelAvailabilityTier(modelName, pool.keys).tier === 'daily_exhausted')) {
+                err.allKeysDailyExhausted = true;
+              }
+              throw err;
+            }
+            // Different API key has independent rate limit: short jitter only (<= 250ms, never 3.2s)
+            const backoffMs = Math.min(100 * quotaAttempts, 250);
+            await sleepWithAbort(backoffMs, signal);
             continue;
           } else {
+            if (rateDetails?.isDaily) {
+              err.allKeysDailyExhausted = true;
+              throw err;
+            }
             quotaAttempts++;
             if (quotaAttempts <= 2) {
               const backoffMs = 300 * Math.pow(2, quotaAttempts - 1);
-              await new Promise((r) => setTimeout(r, backoffMs));
+              await sleepWithAbort(backoffMs, signal);
               continue;
             }
           }
@@ -501,9 +627,11 @@ function createSmartGenAIClient(initialKeyInput = null) {
               },
             }
           : args;
+      const callSignal = effectiveArgs?.config?.abortSignal || null;
       return await runWithPool((client) => client.models.generateContent(effectiveArgs), {
         getModel: () => effectiveArgs?.model || null,
         errorLabel: 'Quota Exceeded',
+        signal: callSignal,
       });
     },
   };

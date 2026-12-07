@@ -1011,6 +1011,7 @@ class ProductionJobQueue {
               const msgLower = msg.toLowerCase();
               const isNonRetryable =
                 err?.nonRetryable === true ||
+                err?.allKeysDailyExhausted === true ||
                 msg.includes('Video file not found') ||
                 msg.includes('រកមិនឃើញ File វីដេអូ') ||
                 msg.includes('Gemini API Key') ||
@@ -1031,11 +1032,14 @@ class ProductionJobQueue {
               if (!isNonRetryable && retryCount < maxRetries) {
                 const nextRetry = retryCount + 1;
                 const backoffMs = Math.min(10000, 2000 * nextRetry);
+                const shortReason = msg.replace(/\s+/g, ' ').trim().slice(0, 140);
                 console.log(`[ProductionJobQueue] 🔄 Auto-recovering job ${job.jobId} (Attempt ${nextRetry}/${maxRetries}) in ${backoffMs}ms...`);
 
                 this.updateJob(job.jobId, {
                   status: JOB_STATUS.RECOVERING,
-                  stageMessage: `កំពុងព្យាយាមឡើងវិញដោយស្វ័យប្រវត្តិ (Auto-retry ${nextRetry}/${maxRetries})...`,
+                  stageMessage: shortReason
+                    ? `កំពុងព្យាយាមឡើងវិញដោយស្វ័យប្រវត្តិ (Auto-retry ${nextRetry}/${maxRetries}) — ${shortReason}`
+                    : `កំពុងព្យាយាមឡើងវិញដោយស្វ័យប្រវត្តិ (Auto-retry ${nextRetry}/${maxRetries})...`,
                   retryPolicy: {
                     ...job.retryPolicy,
                     retryCount: nextRetry,
