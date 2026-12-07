@@ -417,7 +417,7 @@ export function DubbingRunnerProvider({
 
     const norm = normalizeDubbingOptions(ep, 'all3', options, { activeSeries: originSeriesSnapshot, seriesId: originSeriesId });
     const seriesId = norm.seriesId;
-    const hasDemucs = checkEpisodeHasDemucsReady(ep, null, null);
+    const hasDemucs = checkEpisodeHasDemucsReady(ep, null, null, norm.separationPreset);
     let bgmPromise = null;
 
     try {
@@ -551,7 +551,7 @@ export function DubbingRunnerProvider({
         }
 
         if (!voiceRes?.success) {
-          if (voiceRes?.skipped && checkEpisodeHasAudioReady(freshEp, null, null) && !freshEp.audioOutdated) {
+          if (voiceRes?.skipped && checkEpisodeHasAudioReady(freshEp, null, null)) {
             stepsStatus.voice = { status: 'completed' };
           } else {
             stepsStatus.voice = { status: 'failed' };
@@ -596,7 +596,7 @@ export function DubbingRunnerProvider({
             };
           }
           if (!bgmRes?.success && !options.skipCleanBgm) {
-            if (bgmRes?.skipped && checkEpisodeHasDemucsReady(freshEp, null, null)) {
+            if (bgmRes?.skipped && checkEpisodeHasDemucsReady(freshEp, null, null, norm.separationPreset)) {
               stepsStatus.clean_bgm = { status: 'completed' };
             } else {
               stepsStatus.clean_bgm = { status: 'failed' };
@@ -645,7 +645,7 @@ export function DubbingRunnerProvider({
           }
 
           if (!directBgmRes?.success && !options.skipCleanBgm) {
-            if (directBgmRes?.skipped && checkEpisodeHasDemucsReady(freshEp, null, null)) {
+            if (directBgmRes?.skipped && checkEpisodeHasDemucsReady(freshEp, null, null, norm.separationPreset)) {
               stepsStatus.clean_bgm = { status: 'completed' };
             } else {
               stepsStatus.clean_bgm = { status: 'failed' };
@@ -701,13 +701,15 @@ export function DubbingRunnerProvider({
     const allEpisodes = Array.isArray(originSeriesSnapshot?.episodes) ? originSeriesSnapshot.episodes : [];
 
     // Smart Auto-Targeting: If episodesList is empty, auto-target episodes needing this step
+    // unless caller explicitly requires explicit targets (e.g. Redo with 0 selected).
     let queue = Array.isArray(episodesList) && episodesList.length > 0 ? [...episodesList] : [];
-    const candidates = queue.length > 0 ? queue : allEpisodes;
+    const candidates = queue.length > 0 ? queue : (options.requireExplicitTargets ? [] : allEpisodes);
 
     const isOcrOnlyRun = Boolean(
       stepType === 'translate' &&
       (options?.ocrOnly || options?.pipelineMode === 'ocr_only' || options?.generationMode === 'ocr_only')
     );
+    const isFillMissingRun = Boolean(stepType === 'translate' && options?.fillMissing);
 
     if (stepType === 'repair') {
       // Text repair strictly targets episodes with genuinely broken Khmer text ONLY.
@@ -762,6 +764,9 @@ export function DubbingRunnerProvider({
         } else {
           queue = candidates;
         }
+      } else if (options.fillMissing) {
+        // Non-destructive Fill Missing mode: run on ALL targeted episodes including those that already have a script
+        queue = candidates;
       } else {
         const unscripted = candidates.filter((ep) => !checkEpisodeHasScript(ep));
         if (unscripted.length > 0) {
@@ -782,15 +787,17 @@ export function DubbingRunnerProvider({
       if (queue.length === 0) {
         updateRunnerState({
           status: 'idle',
-          message: 'គ្រប់ភាគទាំងអស់មាន Script រួចរាល់ 100% ហើយ — បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ"',
+          message: options.fillMissing
+            ? 'សូមជ្រើសរើសភាគជាមុនសិន ដើម្បីបំពេញកន្លែងបាត់'
+            : 'គ្រប់ភាគទាំងអស់មាន Script រួចរាល់ 100% ហើយ — បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ"',
         });
-        return createStepResult({ status: STEP_STATUS.COMPLETED, count: 0, reason: 'already_has_script' });
+        return createStepResult({ status: STEP_STATUS.COMPLETED, count: 0, reason: options.fillMissing ? 'no_targets' : 'already_has_script' });
       }
     } else if (stepType === 'voice') {
       if (options.force) {
         queue = candidates.filter((ep) => checkEpisodeHasScript(ep));
       } else {
-        queue = candidates.filter((ep) => checkEpisodeHasScript(ep) && (!checkEpisodeHasAudioReady(ep, null, null) || ep.audioOutdated));
+        queue = candidates.filter((ep) => checkEpisodeHasScript(ep) && !checkEpisodeHasAudioReady(ep, null, null));
       }
 
       if (queue.length === 0) {
@@ -819,10 +826,17 @@ export function DubbingRunnerProvider({
         return createStepResult({ status: STEP_STATUS.COMPLETED, count: 0, reason: 'already_clean_bgm' });
       }
     } else if (stepType === 'all3') {
+      const targetSepPreset = options.separationPreset || 'turbo';
       if (options.force) {
         queue = candidates;
       } else {
-        queue = candidates.filter((ep) => !checkEpisodeHasScript(ep) || !checkEpisodeHasAudioReady(ep, null, null) || !checkEpisodeHasDemucsReady(ep, null, null));
+        queue = candidates.filter((ep) => {
+          const hasScript = checkEpisodeHasScript(ep);
+          const textBroken = getEpisodeBrokenSummary(ep)?.textBrokenCount || 0;
+          const hasAudio = checkEpisodeHasAudioReady(ep, null, null);
+          const hasDemucs = checkEpisodeHasDemucsReady(ep, null, null, targetSepPreset);
+          return !(hasScript && textBroken === 0 && hasAudio && hasDemucs);
+        });
       }
 
       if (queue.length === 0) {
@@ -884,10 +898,13 @@ export function DubbingRunnerProvider({
       completedEpIds: [],
       failedEpIds: [],
       force: Boolean(options.force),
+      fillMissing: isFillMissingRun,
       progress: 0,
-      message: isOcrOnlyRun
-        ? `📄 ចាប់ផ្តើមរត់ 1-by-1 ចាប់ Subtitle ចិន (.SRT) លើ ${queue.length} ភាគ...`
-        : `ចាប់ផ្តើមរត់ 1-by-1 លើ ${queue.length} ភាគ...`,
+      message: isFillMissingRun
+        ? `🧩 ចាប់ផ្តើមបំពេញកន្លែងបាត់ (រក្សា Script ចាស់ + លុបឃ្លាស្ទួន) លើ ${queue.length} ភាគ...`
+        : (isOcrOnlyRun
+          ? `📄 ចាប់ផ្តើមរត់ 1-by-1 ចាប់ Subtitle ចិន (.SRT) លើ ${queue.length} ភាគ...`
+          : `ចាប់ផ្តើមរត់ 1-by-1 លើ ${queue.length} ភាគ...`),
     });
 
     try {
@@ -918,9 +935,11 @@ export function DubbingRunnerProvider({
           queuedEpIds: remainingEpIds,
           completedEpIds: [...completedEpIds],
           failedEpIds: [...failedEpIds],
-          message: isOcrOnlyRun
-            ? `📄 កំពុងចាប់ Subtitle ចិន EP${currentEp.episodeNumber || currentEp.id} (${idx + 1}/${queue.length})...`
-            : `កំពុងរត់ EP${currentEp.episodeNumber || currentEp.id} (${idx + 1}/${queue.length})...`,
+          message: isFillMissingRun
+            ? `🧩 កំពុងបំពេញកន្លែងបាត់ EP${currentEp.episodeNumber || currentEp.id} (${idx + 1}/${queue.length})...`
+            : (isOcrOnlyRun
+              ? `📄 កំពុងចាប់ Subtitle ចិន EP${currentEp.episodeNumber || currentEp.id} (${idx + 1}/${queue.length})...`
+              : `កំពុងរត់ EP${currentEp.episodeNumber || currentEp.id} (${idx + 1}/${queue.length})...`),
         });
 
         console.log(`%c[1-by-1 Runner] 🚀 [${targetSeriesId} EP${currentEp.episodeNumber || currentEp.id}] ចាប់ផ្ដើម ${stepType.toUpperCase()} (${idx + 1}/${queue.length})...`, 'color: #38bdf8; font-weight: bold;');

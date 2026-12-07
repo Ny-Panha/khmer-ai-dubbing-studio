@@ -3,7 +3,12 @@ const assert = require('node:assert/strict');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { resolvePythonBinary } = require('../services/audioSeparationService');
+const {
+  resolvePythonBinary,
+  resolveSeparationPresetConfig,
+  getSeparationCacheDir,
+  findAnyCachedSeparationDir,
+} = require('../services/audioSeparationService');
 const { FFMPEG_PATH } = require('../services/ffmpeg/ffmpegProbeAndFrames');
 
 test('turbo restoration uses subtitle intervals and original audio in gaps', () => {
@@ -59,7 +64,7 @@ test('audio-separator adapter extracts video audio and normalizes returned stem 
     'source=os.path.join(root,"source.wav"); sf.write(source, 0.1*np.sin(2*np.pi*440*t), sr)',
     'fake=types.ModuleType("audio_separator.separator")',
     'class Separator:',
-    ' def __init__(self, output_dir, output_format): self.output_dir=output_dir',
+    ' def __init__(self, output_dir, output_format, **kwargs): self.output_dir=output_dir',
     ' def load_model(self, model_filename): assert model_filename == "UVR-MDX-NET-Inst_HQ_3.onnx"',
     ' def separate(self, input_path):',
     '  vocals=os.path.join(self.output_dir,"separator_input_(Vocals).wav")',
@@ -83,4 +88,125 @@ test('audio-separator adapter extracts video audio and normalizes returned stem 
     noVocals: 'no_vocals.wav',
     exists: true,
   });
+});
+
+test('vocal-guard prevents restoring original Chinese speech outside subtitle intervals (even with empty subtitles)', () => {
+  const workerPath = path.resolve(__dirname, '../workers/demucs_worker.py');
+  const tempDir = path.join(os.tmpdir(), `vocal-guard-${process.pid}-${Date.now()}`);
+  const pyCode = [
+    'import importlib.util, json, os, numpy as np, soundfile as sf',
+    `spec=importlib.util.spec_from_file_location('worker', r'${workerPath}')`,
+    'worker=importlib.util.module_from_spec(spec); spec.loader.exec_module(worker)',
+    `root=r'${tempDir}'; os.makedirs(root, exist_ok=True)`,
+    'sr=8000; n=sr*3; t=np.arange(n, dtype=np.float32)/sr',
+    'original=(0.25*np.sin(2*np.pi*220*t)).astype(np.float32)',
+    'clean=(0.08*np.sin(2*np.pi*660*t)).astype(np.float32)',
+    'vocals=np.zeros(n, dtype=np.float32)',
+    '# Active unsubtitled Chinese speech during 1.0..1.8s; true silent/SFX-only gaps at 0.0..0.4s and 2.3..3.0s',
+    'vocals[int(1.0*sr):int(1.8*sr)]=(0.20*np.sin(2*np.pi*440*t[int(1.0*sr):int(1.8*sr)])).astype(np.float32)',
+    'sf.write(os.path.join(root,"original.wav"), original, sr, subtype="PCM_16")',
+    'sf.write(os.path.join(root,"no_vocals.wav"), clean, sr, subtype="PCM_16")',
+    'sf.write(os.path.join(root,"vocals.wav"), vocals, sr, subtype="PCM_16")',
+    'stats_partial=worker.apply_subtitle_interval_audio_restoration(os.path.join(root,"no_vocals.wav"), os.path.join(root,"original.wav"), os.path.join(root,"out_partial.wav"), [(0.5, 0.7)], voc_wav_path=os.path.join(root,"vocals.wav"))',
+    'stats_empty=worker.apply_subtitle_interval_audio_restoration(os.path.join(root,"no_vocals.wav"), os.path.join(root,"original.wav"), os.path.join(root,"out_empty.wav"), [], voc_wav_path=os.path.join(root,"vocals.wav"))',
+    'out_p,_=sf.read(os.path.join(root,"out_partial.wav"), dtype="float32")',
+    'out_e,_=sf.read(os.path.join(root,"out_empty.wav"), dtype="float32")',
+    'ref_o,_=sf.read(os.path.join(root,"original.wav"), dtype="float32")',
+    'ref_c,_=sf.read(os.path.join(root,"no_vocals.wav"), dtype="float32")',
+    'print(json.dumps({',
+    '  "silentGapErr": float(np.max(np.abs(out_p[int(0.05*sr):int(0.25*sr)] - ref_o[int(0.05*sr):int(0.25*sr)]))),',
+    '  "tailSilentGapErr": float(np.max(np.abs(out_p[int(2.4*sr):int(2.8*sr)] - ref_o[int(2.4*sr):int(2.8*sr)]))),',
+    '  "unsubtitledSpeechCleanErr": float(np.max(np.abs(out_p[int(1.2*sr):int(1.6*sr)] - ref_c[int(1.2*sr):int(1.6*sr)]))),',
+    '  "emptySubsSpeechCleanErr": float(np.max(np.abs(out_e[int(1.2*sr):int(1.6*sr)] - ref_c[int(1.2*sr):int(1.6*sr)]))),',
+    '  "emptySubsSilentGapErr": float(np.max(np.abs(out_e[int(2.4*sr):int(2.8*sr)] - ref_o[int(2.4*sr):int(2.8*sr)]))),',
+    '  "vocalGuardApplied": stats_partial.get("vocalGuardApplied"),',
+    '  "vocalGuardIntervals": stats_partial.get("vocalGuardIntervalCount"),',
+    '}))',
+  ].join('\n');
+  let result;
+  try {
+    result = JSON.parse(execFileSync(resolvePythonBinary(), ['-c', pyCode], { encoding: 'utf8' }).trim().split(/\r?\n/).pop());
+  } finally {
+    require('node:fs').rmSync(tempDir, { recursive: true, force: true });
+  }
+
+  assert.equal(result.vocalGuardApplied, true);
+  assert.ok(result.vocalGuardIntervals >= 1, 'must detect active vocal interval outside subtitles');
+  assert.ok(result.silentGapErr < 0.001, `true silent/SFX gap must preserve 100% original audio (err=${result.silentGapErr})`);
+  assert.ok(result.tailSilentGapErr < 0.001, `tail silent/SFX gap must preserve 100% original audio (err=${result.tailSilentGapErr})`);
+  assert.ok(result.unsubtitledSpeechCleanErr < 0.001, `unsubtitled Chinese speech must keep clean stem (err=${result.unsubtitledSpeechCleanErr})`);
+  assert.ok(result.emptySubsSpeechCleanErr < 0.001, `even when Step 4 runs before Step 1 (empty subtitles), speech must keep clean stem (err=${result.emptySubsSpeechCleanErr})`);
+  assert.ok(result.emptySubsSilentGapErr < 0.001, `with empty subtitles, silent SFX gaps still preserve original audio (err=${result.emptySubsSilentGapErr})`);
+});
+
+test('adaptive speech-bleed cancellation removes correlated vocal bleed while preserving BGM, bass, and high SFX', () => {
+  const workerPath = path.resolve(__dirname, '../workers/demucs_worker.py');
+  const tempDir = path.join(os.tmpdir(), `bleed-cancel-${process.pid}-${Date.now()}`);
+  const pyCode = [
+    'import importlib.util, json, os, numpy as np, soundfile as sf',
+    `spec=importlib.util.spec_from_file_location('worker', r'${workerPath}')`,
+    'worker=importlib.util.module_from_spec(spec); spec.loader.exec_module(worker)',
+    `root=r'${tempDir}'; os.makedirs(root, exist_ok=True)`,
+    'sr=44100; n=int(sr*2.5); t=np.arange(n, dtype=np.float32)/sr',
+    'speech_end=int(1.5*sr)',
+    '# Vocal signal at 520 Hz + 1280 Hz during 0..1.5s, silent during 1.5..2.5s',
+    'voc_mono=np.zeros(n, dtype=np.float32)',
+    'voc_mono[:speech_end]=(0.18*np.sin(2*np.pi*520*t[:speech_end])+0.12*np.sin(2*np.pi*1280*t[:speech_end])).astype(np.float32)',
+    '# Uncorrelated BGM (piano 330Hz + 880Hz), sub-bass (80Hz), and high SFX (7000Hz)',
+    'bass=(0.12*np.sin(2*np.pi*80*t)).astype(np.float32)',
+    'piano=(0.08*np.sin(2*np.pi*330*t)+0.06*np.sin(2*np.pi*880*t)).astype(np.float32)',
+    'high_sfx=(0.08*np.sin(2*np.pi*7000*t)).astype(np.float32)',
+    'clean_bgm=bass+piano+high_sfx',
+    '# Simulate 22% dry-dialogue bleed from UVR-MDX-NET-Voc_FT',
+    'leaky_nv=clean_bgm + 0.22*voc_mono',
+    'sf.write(os.path.join(root,"vocals.wav"), np.column_stack([voc_mono, voc_mono]), sr, subtype="PCM_16")',
+    'sf.write(os.path.join(root,"leaky_nv.wav"), np.column_stack([leaky_nv, leaky_nv]), sr, subtype="PCM_16")',
+    'worker.apply_adaptive_speech_bleed_cancellation(os.path.join(root,"leaky_nv.wav"), os.path.join(root,"vocals.wav"), os.path.join(root,"cleaned_nv.wav"))',
+    'out,_=sf.read(os.path.join(root,"cleaned_nv.wav"), dtype="float32")',
+    'om=out.mean(axis=1)',
+    'sl_sp=slice(int(0.2*sr), int(1.3*sr))',
+    'sl_qu=slice(int(1.7*sr), int(2.3*sr))',
+    'corr_before=float(np.corrcoef(voc_mono[sl_sp], leaky_nv[sl_sp])[0,1])',
+    'corr_after=float(np.corrcoef(voc_mono[sl_sp], om[sl_sp])[0,1])',
+    'def band_db(sig, f_lo, f_hi):',
+    '  sp=np.abs(np.fft.rfft(sig)); fr=np.fft.rfftfreq(len(sig), 1.0/sr)',
+    '  m=(fr>=f_lo)&(fr<=f_hi); return float(20*np.log10(np.sqrt(np.mean(sp[m]**2))+1e-12))',
+    'print(json.dumps({',
+    '  "corrBefore": corr_before,',
+    '  "corrAfter": corr_after,',
+    '  "vocalBleedDropDb": band_db(leaky_nv[sl_sp], 500, 540) - band_db(om[sl_sp], 500, 540),',
+    '  "pianoLossDb": band_db(clean_bgm[sl_sp], 310, 350) - band_db(om[sl_sp], 310, 350),',
+    '  "bassLossDb": band_db(clean_bgm[sl_sp], 65, 95) - band_db(om[sl_sp], 65, 95),',
+    '  "highSfxLossDb": band_db(clean_bgm[sl_sp], 6900, 7100) - band_db(om[sl_sp], 6900, 7100),',
+    '  "quietBgmLossDb": band_db(clean_bgm[sl_qu], 200, 4000) - band_db(om[sl_qu], 200, 4000),',
+    '}))',
+  ].join('\n');
+  let result;
+  try {
+    result = JSON.parse(execFileSync(resolvePythonBinary(), ['-c', pyCode], { encoding: 'utf8' }).trim().split(/\r?\n/).pop());
+  } finally {
+    require('node:fs').rmSync(tempDir, { recursive: true, force: true });
+  }
+
+  assert.ok(result.corrBefore > 0.25, `test fixture must start with measurable vocal bleed (got ${result.corrBefore})`);
+  assert.ok(result.corrAfter < 0.08, `correlated vocal bleed must drop near zero (got ${result.corrAfter})`);
+  assert.ok(result.vocalBleedDropDb >= 15, `vocal bleed at 520 Hz must drop >= 15 dB (got ${result.vocalBleedDropDb} dB)`);
+  assert.ok(Math.abs(result.pianoLossDb) < 2.0, `uncorrelated piano BGM must remain preserved (loss=${result.pianoLossDb} dB)`);
+  assert.ok(Math.abs(result.bassLossDb) < 0.3, `sub-bass (<120 Hz) must be untouched (loss=${result.bassLossDb} dB)`);
+  assert.ok(Math.abs(result.highSfxLossDb) < 0.3, `high SFX (>5000 Hz) must be untouched (loss=${result.highSfxLossDb} dB)`);
+  assert.ok(Math.abs(result.quietBgmLossDb) < 0.2, `non-speech BGM must have ~0 dB loss (loss=${result.quietBgmLossDb} dB)`);
+});
+
+test('Clean BGM turbo cache key bumped to subtitle_hybrid_v3 so legacy stems are never reused', () => {
+  const turboCfg = resolveSeparationPresetConfig('turbo');
+  assert.equal(turboCfg.cacheModelKey, 'htdemucs_subtitle_hybrid_v3');
+
+  const fakeMedia = path.join(os.tmpdir(), 'cache_bust_v3_probe.mp4');
+  const oldV4Dir = getSeparationCacheDir(fakeMedia, 'htdemucs_voc_ft_clean_v4', { suppressResiduals: false });
+  const newV3Dir = getSeparationCacheDir(fakeMedia, 'htdemucs_subtitle_hybrid_v3', { suppressResiduals: false });
+  const fightDir = getSeparationCacheDir(fakeMedia, 'htdemucs_fight_sfx', { suppressResiduals: true });
+
+  assert.notEqual(newV3Dir, oldV4Dir, 'subtitle_hybrid_v3 must bust previous voc_ft_clean_v4 cache');
+  assert.notEqual(newV3Dir, fightDir, 'turbo cache must stay isolated from fight_sfx');
+  assert.equal(findAnyCachedSeparationDir(fakeMedia, 'turbo').modelKey, 'htdemucs_subtitle_hybrid_v3');
 });

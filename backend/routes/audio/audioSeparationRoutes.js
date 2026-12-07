@@ -13,32 +13,59 @@ const {
   persistCleanBgmMetadata,
 } = require("./audioSeparationHelpers");
 
-function resolveSeparationVideoPath(rawVideoRef) {
-  const direct = resolveMediaFile(rawVideoRef);
-  if (direct && fs.existsSync(direct)) return direct;
-  return searchSeriesVideoFallback(rawVideoRef);
+function extractVideoPathScope(rawVideoRef, seriesId = null, episodeId = null) {
+  const raw = String(rawVideoRef || "").replace(/\\/g, "/");
+  let decoded = raw;
+  try {
+    if (decoded.includes("%")) decoded = decodeURIComponent(decoded);
+  } catch (_err) {
+    // Keep undecoded path if malformed URI sequence
+  }
+  const epMatch = decoded.match(/(?:^|\/)projects\/([^/]+)\/episodes\/([^/]+)\//i);
+  const projMatch = decoded.match(/(?:^|\/)projects\/([^/]+)\//i);
+  return {
+    seriesId: seriesId || epMatch?.[1] || projMatch?.[1] || null,
+    episodeId: episodeId || epMatch?.[2] || null,
+  };
 }
 
-function findCachedSeparationCandidate(inputVideoPath, separationPreset) {
+function resolveSeparationVideoPath(rawVideoRef, scope = {}) {
+  const resolvedScope = extractVideoPathScope(rawVideoRef, scope.seriesId, scope.episodeId);
+  const direct = resolveMediaFile(rawVideoRef, resolvedScope);
+  if (direct && fs.existsSync(direct)) return direct;
+  return searchSeriesVideoFallback(rawVideoRef, resolvedScope.seriesId, resolvedScope.episodeId);
+}
+
+function findCachedSeparationCandidate(inputVideoPath, separationPreset, scope = {}) {
+  const opts = {
+    strict: Boolean(separationPreset),
+    ...(scope.seriesId ? { seriesId: scope.seriesId } : {}),
+    ...(scope.episodeId ? { episodeId: scope.episodeId } : {}),
+  };
   if (typeof audioSeparationService.findAnyCachedSeparationDir === "function") {
-    return audioSeparationService.findAnyCachedSeparationDir(inputVideoPath, separationPreset || null, { strict: Boolean(separationPreset) });
+    return audioSeparationService.findAnyCachedSeparationDir(inputVideoPath, separationPreset || null, opts);
   }
-  return { cacheDir: audioSeparationService.getSeparationCacheDir(inputVideoPath), modelKey: "htdemucs", separationPreset: "turbo" };
+  return {
+    cacheDir: audioSeparationService.getSeparationCacheDir(inputVideoPath, "htdemucs", opts),
+    modelKey: "htdemucs",
+    separationPreset: "turbo",
+  };
 }
 
 async function handleSeparationStatus(req, res) {
   try {
-    const { videoPath, videoFileName, videoId, separationPreset } = req.body;
+    const { videoPath, videoFileName, videoId, seriesId, episodeId, separationPreset } = req.body;
     const rawVideoRef = firstTruthy(videoPath, videoId, videoFileName);
     if (!rawVideoRef) {
       return res.status(400).json({ success: false, error: "Missing video reference" });
     }
-    const inputVideoPath = resolveSeparationVideoPath(rawVideoRef);
+    const videoScope = extractVideoPathScope(rawVideoRef, seriesId, episodeId);
+    const inputVideoPath = resolveSeparationVideoPath(rawVideoRef, videoScope);
     if (!inputVideoPath || !fs.existsSync(inputVideoPath)) {
       return res.json({ success: true, available: false, cached: false, inProgress: false });
     }
 
-    const found = findCachedSeparationCandidate(inputVideoPath, separationPreset);
+    const found = findCachedSeparationCandidate(inputVideoPath, separationPreset, videoScope);
     const noVocalsPath = path.join(found.cacheDir, "no_vocals.wav");
     const stemsValid = typeof audioSeparationService.validateDemucsStems === "function"
       ? audioSeparationService.validateDemucsStems(found.cacheDir)
@@ -186,14 +213,16 @@ async function handleSeparateAudio(req, res) {
 
   try {
     const { videoPath, videoFileName, videoId, seriesId, episodeId, separationPreset = "turbo", jobId = null } = req.body;
-    const inputVideoPath = resolveMediaFile(firstTruthy(videoPath, videoId, videoFileName));
+    const rawVideoRef = firstTruthy(videoPath, videoId, videoFileName);
+    const videoScope = extractVideoPathScope(rawVideoRef, seriesId, episodeId);
+    const inputVideoPath = resolveSeparationVideoPath(rawVideoRef, videoScope);
     if (!inputVideoPath || !fs.existsSync(inputVideoPath)) {
       return res.status(404).json({ success: false, error: "Video file not found" });
     }
 
     const epMatch = inputVideoPath.match(/projects[/\\]([^/\\]+)[/\\]episodes[/\\]([^/\\]+)/);
-    const pSeriesId = epMatch?.[1] || seriesId;
-    const pEpisodeId = epMatch?.[2] || episodeId;
+    const pSeriesId = epMatch?.[1] || videoScope.seriesId;
+    const pEpisodeId = epMatch?.[2] || videoScope.episodeId;
     let speechIntervals;
     try {
       speechIntervals = resolveRequestSpeechIntervals(req.body, pSeriesId, pEpisodeId).speechIntervals;

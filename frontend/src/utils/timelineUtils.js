@@ -4,7 +4,7 @@ import {
   getSegmentAudioDuration,
   getSegmentTimelineDuration,
 } from './timestampUtils.js';
-import { isGapClip } from './timelineOps.js';
+import { isGapClip, resolveVoiceSegmentBounds } from './timelineOps.js';
 export { doesClipMatchSegment } from './timelineOps.js';
 
 /**
@@ -65,6 +65,9 @@ export function normalizeClip(clip, fallbackDuration = 0) {
   const sourceStart = Math.max(0, parseFloat(rawSourceStart.toFixed(3)));
   const sourceEnd = Math.max(sourceStart + minClipLen, parseFloat(rawSourceEnd.toFixed(3)));
 
+  const hasMute = clip.isMuted !== undefined || clip.muted !== undefined;
+  const mutedFlag = Boolean(clip.isMuted === true || clip.muted === true);
+
   return {
     ...clip,
     id: clip.id || `clip-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
@@ -75,6 +78,7 @@ export function normalizeClip(clip, fallbackDuration = 0) {
     end,
     sourceStart,
     sourceEnd,
+    ...(hasMute ? { isMuted: mutedFlag, muted: mutedFlag } : {}),
   };
 }
 
@@ -991,7 +995,8 @@ export function resolveVoiceDropRow({
   return Math.min(maxRow, safeRow);
 }
 
-const VOICE_SNAP_EPS = 0.001;
+const VOICE_SNAP_EPS = 0.002;
+const VOICE_PLAYHEAD_ORIGIN_EPS = 0.05; // > 1-2 video frames (~16-33ms) so <video> seek jitter on mousedown never traps tail snap
 const VOICE_DRAG_DEADZONE_PX = 3;
 
 /**
@@ -1040,14 +1045,22 @@ export function hasAnyRenderedVoiceAudio(scriptSegments = []) {
   ));
 }
 
+/**
+ * Resolve the canonical effective [start, end] range of a rendered VOICE clip on the timeline.
+ * Uses the actual speed-adjusted & trimmed rendered duration (never stale un-scaled
+ * rawAudioDuration, stale endSec, or stale pre-Auto-Fit audioEndSec) so lane allocation,
+ * Track 1 collision clamping, and Track 2 -> Track 1 drops match what is rendered on screen.
+ *
+ * @param {Object} seg
+ * @param {number} [idx=0]
+ * @returns {{ start: number, end: number }}
+ */
+export function resolveVoiceSegmentEffectiveRange(seg, idx = 0) {
+  return resolveVoiceSegmentBounds(seg, idx);
+}
+
 function defaultResolveSegmentRange(seg, idx) {
-  const s = (typeof seg?.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-    ? seg.audioStartSec
-    : (typeof seg?.startSec === 'number' && !isNaN(seg.startSec) ? seg.startSec : idx * 4);
-  const e = (typeof seg?.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > s)
-    ? seg.audioEndSec
-    : (typeof seg?.endSec === 'number' && !isNaN(seg.endSec) && seg.endSec > s ? seg.endSec : s + 2.5);
-  return { start: s, end: e };
+  return resolveVoiceSegmentEffectiveRange(seg, idx);
 }
 
 function collectTargetLaneRanges(scriptSegments, segmentRows, targetRow, draggedIndex, resolveRange) {
@@ -1147,6 +1160,70 @@ function computeSameLaneBounds(targetRanges, origStart, origEnd) {
   return { prevBound, nextBound, hasPrevVoice };
 }
 
+function resolveCrossLaneBoundsAndClamp(targetRanges, proposedStart, clipDur) {
+  const safeProposed = Math.max(0, Number.isFinite(proposedStart) ? proposedStart : 0);
+  if (!Array.isArray(targetRanges) || targetRanges.length === 0) {
+    return { clampedStart: safeProposed, prevBound: 0, nextBound: Infinity, overlapped: false };
+  }
+
+  // Build merged free gaps on [0, Infinity) that can hold clipDur without overlapping any target range
+  const fittingGaps = [];
+  let cursor = 0;
+  for (let i = 0; i < targetRanges.length; i++) {
+    const r = targetRanges[i];
+    if (r.start > cursor) {
+      const gapStart = cursor;
+      const gapEnd = r.start;
+      if ((gapEnd - gapStart) >= clipDur - VOICE_SNAP_EPS) {
+        fittingGaps.push({ start: gapStart, end: gapEnd });
+      }
+    }
+    if (r.end > cursor) cursor = r.end;
+  }
+  fittingGaps.push({ start: cursor, end: Infinity });
+
+  // Already sits inside a non-overlapping free gap -> clamp strictly within [gap.start, gap.end - clipDur] to prevent 1-2ms edge bleed
+  for (let i = 0; i < fittingGaps.length; i++) {
+    const gap = fittingGaps[i];
+    const fitsLeft = safeProposed >= gap.start - VOICE_SNAP_EPS;
+    const fitsRight = gap.end === Infinity || (safeProposed + clipDur) <= gap.end + VOICE_SNAP_EPS;
+    if (fitsLeft && fitsRight) {
+      const maxInGap = gap.end === Infinity ? Infinity : Math.max(gap.start, gap.end - clipDur);
+      const exactStart = parseFloat(Math.max(gap.start, Math.min(safeProposed, maxInGap)).toFixed(3));
+      return {
+        clampedStart: exactStart,
+        prevBound: gap.start,
+        nextBound: gap.end,
+        overlapped: false,
+      };
+    }
+  }
+
+  // Proposed position overlaps an existing clip on targetRow -> clamp to nearest non-overlapping slot
+  let bestGap = fittingGaps[fittingGaps.length - 1];
+  let bestStart = Math.max(bestGap.start, safeProposed);
+  let bestDist = Math.abs(bestStart - safeProposed);
+  for (let i = 0; i < fittingGaps.length; i++) {
+    const gap = fittingGaps[i];
+    const candStart = gap.end === Infinity
+      ? Math.max(gap.start, safeProposed)
+      : Math.max(gap.start, Math.min(safeProposed, gap.end - clipDur));
+    const dist = Math.abs(candStart - safeProposed);
+    if (dist < bestDist - VOICE_SNAP_EPS || (Math.abs(dist - bestDist) <= VOICE_SNAP_EPS && candStart > bestStart)) {
+      bestDist = dist;
+      bestStart = Math.max(0, candStart);
+      bestGap = gap;
+    }
+  }
+
+  return {
+    clampedStart: parseFloat(bestStart.toFixed(3)),
+    prevBound: bestGap.start,
+    nextBound: bestGap.end,
+    overlapped: true,
+  };
+}
+
 function isHorizontalDragInDeadzone({
   deltaX,
   hasMovedHorizontally,
@@ -1210,8 +1287,14 @@ function pickBestSafeSnapCandidate({
     tryCandidate(0, 0, distZero);
   }
 
-  // 2. Playhead — ONLY snap when actively dragging CLOSER to playhead & non-overlapping on targetRow
-  if (typeof currentLiveTime === 'number' && Number.isFinite(currentLiveTime) && currentLiveTime >= 0) {
+  // 2. Playhead — ONLY snap when actively dragging CLOSER to playhead & non-overlapping on targetRow.
+  // Skip when playhead sits at origStart (auto-seeked on mousedown) so dragging left never snaps the clip's tail
+  // back to its own previous start position (e.g. 00:30.0).
+  const isPlayheadAtDragOrigin =
+    typeof currentLiveTime === 'number' &&
+    Number.isFinite(currentLiveTime) &&
+    Math.abs(currentLiveTime - origStart) <= VOICE_PLAYHEAD_ORIGIN_EPS;
+  if (typeof currentLiveTime === 'number' && Number.isFinite(currentLiveTime) && currentLiveTime >= 0 && !isPlayheadAtDragOrigin) {
     const origDistStart = Math.abs(origStart - currentLiveTime);
     const distStart = Math.abs(rawProposedStart - currentLiveTime);
     if (distStart < origDistStart - VOICE_SNAP_EPS) {
@@ -1279,12 +1362,14 @@ export function computeVoiceDragPosition({
   currentLiveTime = null,
   deltaX = null,
   hasMovedHorizontally = null,
+  bypassedViaOtherLane = false,
 } = {}) {
   const safeOrigStart = Math.max(0, Number.isFinite(origStart) ? origStart : 0);
   const clipDur = Math.max(0.05, (Number.isFinite(origEnd) ? origEnd : safeOrigStart) - safeOrigStart);
   const safeOrigEnd = safeOrigStart + clipDur;
   const safePps = Number.isFinite(pps) && pps > 0 ? pps : 45;
   const isSameLane = targetRow === curRow;
+  const useSameLaneBounds = isSameLane && !bypassedViaOtherLane;
 
   const rawProposed = Math.max(0, Number.isFinite(proposedStart) ? proposedStart : safeOrigStart);
   const inDeadzone = isHorizontalDragInDeadzone({
@@ -1319,7 +1404,7 @@ export function computeVoiceDragPosition({
     resolveRange
   );
 
-  if (isSameLane) {
+  if (useSameLaneBounds) {
     const bounds = computeSameLaneBounds(targetRanges, safeOrigStart, safeOrigEnd);
     prevBound = bounds.prevBound;
     nextBound = bounds.nextBound;
@@ -1332,7 +1417,7 @@ export function computeVoiceDragPosition({
       origEnd: safeOrigEnd,
       clipDur,
       rawProposedStart: newStart,
-      isSameLane,
+      isSameLane: useSameLaneBounds,
       prevBound,
       nextBound,
       targetRanges,
@@ -1346,25 +1431,43 @@ export function computeVoiceDragPosition({
     }
   }
 
-  // 2. Strict No-Overlap Clamp on the same voice lane (never jumps backwards past prevBound)
-  if (isSameLane && !inDeadzone) {
-    if (newStart < prevBound) {
-      newStart = prevBound;
-      newEnd = newStart + clipDur;
-    }
-    if (nextBound !== Infinity && newEnd > nextBound) {
-      const clampedStart = nextBound - clipDur;
-      if (clampedStart >= prevBound) {
-        newStart = clampedStart;
-        newEnd = nextBound;
-      } else {
+  // 2. Strict No-Overlap Clamp on both same-lane and cross-lane / round-trip bypass drags
+  if (useSameLaneBounds) {
+    if (!inDeadzone) {
+      if (newStart < prevBound) {
         newStart = prevBound;
         newEnd = newStart + clipDur;
       }
+      if (nextBound !== Infinity && newEnd > nextBound) {
+        const clampedStart = nextBound - clipDur;
+        if (clampedStart >= prevBound) {
+          newStart = clampedStart;
+          newEnd = nextBound;
+        } else {
+          newStart = prevBound;
+          newEnd = newStart + clipDur;
+        }
+      }
+    }
+  } else {
+    const crossFit = resolveCrossLaneBoundsAndClamp(targetRanges, newStart, clipDur);
+    prevBound = crossFit.prevBound;
+    nextBound = crossFit.nextBound;
+    if (crossFit.overlapped || Math.abs(crossFit.clampedStart - newStart) > 0) {
+      newStart = crossFit.clampedStart;
+      newEnd = parseFloat((newStart + clipDur).toFixed(3));
+      if (crossFit.overlapped) snapTime = null;
     }
   }
 
-  return { newStart, newEnd, snapTime, prevBound, nextBound };
+  return {
+    newStart,
+    newEnd,
+    snapTime,
+    prevBound,
+    nextBound,
+    hasOverlap: overlapsLaneRanges(targetRanges, newStart, newEnd),
+  };
 }
 
 /**

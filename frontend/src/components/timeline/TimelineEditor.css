@@ -986,6 +986,17 @@
   border: 1.5px dashed rgba(244, 114, 182, 0.6);
 }
 
+/* Outdated Voice Clip (Script re-translated; old audio muted in playback until Step 2 Voice AI re-runs) */
+.voice-segment-block.is-outdated-audio,
+.voice-segment-block.voice-male.is-outdated-audio,
+.voice-segment-block.voice-female.is-outdated-audio,
+.voice-segment-block.female-voice.is-outdated-audio {
+  background: linear-gradient(180deg, rgba(146, 64, 14, 0.42) 0%, rgba(41, 25, 11, 0.82) 100%);
+  border: 1.5px dashed rgba(251, 191, 36, 0.75);
+  border-top: 2px solid #f59e0b;
+  opacity: 0.78;
+}
+
 /* Subtle generating indicator that preserves the newly assigned male-blue / female-pink color */
 @keyframes voiceClipGeneratingPulse {
   0%, 100% { filter: brightness(1); }

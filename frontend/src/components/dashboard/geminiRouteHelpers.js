@@ -156,28 +156,70 @@ export function getEpisodesBrokenSummary(episodes = []) {
 
 export function checkEpisodeHasAudioReady(ep, completedTtsEpIds = null, ttsLiveStats = null) {
   if (!ep) return false;
-  if (isSummaryEpisode(ep)) {
-    if (ttsLiveStats && ttsLiveStats[ep.id]?.isDone) return true;
+  if (ttsLiveStats && ttsLiveStats[ep.id]?.isDone) return true;
+  const isSummary = Boolean(ep.isSummary === true && ep.summaryStats && !Array.isArray(ep.scriptData?.segments));
+  if (isSummary) {
+    const stats = ep.summaryStats;
+    const arVal = stats.ar !== undefined ? Number(stats.ar) : Number(stats.hasAudioReady);
+    if (arVal > 0) return true;
+    if (stats.sc !== undefined && stats.vm !== undefined) {
+      const scVal = Number(stats.sc) || 0;
+      const vmVal = Number(stats.vm) || 0;
+      const brokenVal = Number(stats.b !== undefined ? stats.b : stats.totalBrokenCount) || 0;
+      if (scVal > 0 && vmVal === 0 && brokenVal === 0) return true;
+    }
     if (ep.audioOutdated) return false;
-    if (readStatVal(ep.summaryStats, 'ar', 'hasAudioReady')) return true;
     return Boolean(completedTtsEpIds && typeof completedTtsEpIds.has === 'function' && completedTtsEpIds.has(ep.id));
   }
   const hasExplicitSegmentsArray = Boolean(ep.scriptData && Array.isArray(ep.scriptData.segments));
   const segments = getStoredEpisodeSegments(ep);
   if (hasExplicitSegmentsArray && segments.length === 0) return false;
 
-  // Segment-level truth: episode-level flags (hasAudio/Master) NEVER override broken segments
-  const epAudioClean = Boolean(ep.audioGenerated && !ep.audioOutdated && (ep.hasAudio || ep.fullAudioUrl));
+  // Segment-level truth: per-segment audio readiness overrides stale episode-level fullAudioUrl/audioOutdated
   if (segments.length > 0) {
-    if (segments.some(s => shouldSkipNonSpeechTts(s) && (
+    const failedStatuses = new Set(['failed', 'error', 'tts_error', 'missing']);
+    let spokenCount = 0;
+    let missingCount = 0;
+    for (const s of segments) {
+      if (!s || typeof s !== 'object') continue;
+      const skip = Boolean(
+        s.skipTts === true ||
+        s.skipTTS === true ||
+        s.ttsStatus === 'skipped_non_speech' ||
+        s.status === 'skipped_non_speech' ||
+        s.ttsStatus === 'empty_text' ||
+        shouldSkipNonSpeechTts(s)
+      );
+      if (skip) continue;
+      const text = String(s.textKh || s.khmer || s.khmerText || s.khmerTranslatedText || s.text || '').trim();
+      if (!text) continue;
+      spokenCount += 1;
+      const hasAudioRef = Boolean(s.audioUrl || s.audioPath || s.audioFile);
+      const statusLower = String(s.ttsStatus || s.status || '').trim().toLowerCase();
+      const isOutdated = s.audioOutdated === true || statusLower === 'outdated';
+      const isFailed = failedStatuses.has(statusLower) || s.audioFileMissing === true || s._failed === true;
+      if (!hasAudioRef || isOutdated || isFailed) {
+        missingCount += 1;
+      }
+    }
+
+    const epAudioClean = spokenCount > 0
+      ? missingCount === 0
+      : Boolean(ep.audioGenerated && !ep.audioOutdated && (ep.hasAudio || ep.fullAudioUrl));
+
+    if (segments.some((s) => shouldSkipNonSpeechTts(s) && (
       Boolean(s.audioPath || s.audioUrl || s.audioFile) ||
       (s.ttsStatus !== 'skipped_non_speech' && !epAudioClean)
     ))) return false;
+
     const brokenScan = scanEpisodeBrokenSegments(ep);
     if (brokenScan.totalBrokenCount > 0) return false;
+
+    if (spokenCount > 0) {
+      return missingCount === 0;
+    }
   }
 
-  if (ttsLiveStats && ttsLiveStats[ep.id]?.isDone) return true;
   if (ep.audioOutdated) return false;
   if (Boolean(ep.audioGenerated || ep.fullAudioUrl || ep.hasAudio)) return true;
   return Boolean(completedTtsEpIds && typeof completedTtsEpIds.has === 'function' && completedTtsEpIds.has(ep.id));
@@ -211,12 +253,62 @@ export function resolveEpisodeBgmForPreset(ep, expectedPreset = null) {
   return null;
 }
 
+export function getEpisodeMissingAudioCount(ep, { isAudioReady = null, epBrokenScan = null, segmentCount = null } = {}) {
+  if (!ep) return 0;
+  const ready = isAudioReady !== null ? Boolean(isAudioReady) : checkEpisodeHasAudioReady(ep);
+  if (ready) return 0;
+
+  if (isSummaryEpisode(ep)) {
+    const stats = ep.summaryStats || {};
+    const voiceBroken = epBrokenScan?.voiceBrokenCount ?? readStatVal(stats, 'vb', 'voiceBrokenCount');
+    if (stats.vm !== undefined) {
+      return Math.max(Number(stats.vm) || 0, voiceBroken);
+    }
+    if (voiceBroken > 0) return voiceBroken;
+    return segmentCount ?? readStatVal(stats, 'sc', 'totalSpokenCount') ?? readStatVal(stats, 'n', 'segmentCount');
+  }
+
+  const segments = getStoredEpisodeSegments(ep);
+  if (segments.length > 0) {
+    const failedStatuses = new Set(['failed', 'error', 'tts_error', 'missing']);
+    let missingCount = 0;
+    for (const s of segments) {
+      if (!s || typeof s !== 'object') continue;
+      const skip = Boolean(
+        s.skipTts === true ||
+        s.skipTTS === true ||
+        s.ttsStatus === 'skipped_non_speech' ||
+        s.status === 'skipped_non_speech' ||
+        s.ttsStatus === 'empty_text' ||
+        shouldSkipNonSpeechTts(s)
+      );
+      if (skip) continue;
+      const text = String(s.textKh || s.khmer || s.khmerText || s.khmerTranslatedText || s.text || '').trim();
+      if (!text) continue;
+      const hasAudioRef = Boolean(s.audioUrl || s.audioPath || s.audioFile);
+      const statusLower = String(s.ttsStatus || s.status || '').trim().toLowerCase();
+      const isOutdated = s.audioOutdated === true || statusLower === 'outdated';
+      const isFailed = failedStatuses.has(statusLower) || s.audioFileMissing === true || s._failed === true;
+      if (!hasAudioRef || isOutdated || isFailed) {
+        missingCount += 1;
+      }
+    }
+    return Math.max(missingCount, epBrokenScan?.voiceBrokenCount || 0);
+  }
+
+  if (epBrokenScan?.voiceBrokenCount > 0) return epBrokenScan.voiceBrokenCount;
+  return Number(segmentCount || 0);
+}
+
 export function checkEpisodeHasDemucsReady(ep, completedDemucsEpIds = null, demucsLiveStats = null, expectedPreset = null) {
   if (!ep) return false;
   const preset = expectedPreset ? String(expectedPreset).toLowerCase() : null;
   if (demucsLiveStats && demucsLiveStats[ep.id]?.isDone) {
     const livePreset = demucsLiveStats[ep.id]?.separationPreset ? String(demucsLiveStats[ep.id].separationPreset).toLowerCase() : null;
     if (!preset || !livePreset || livePreset === preset) return true;
+  }
+  if (ep.isDemucsDone === false && ep.hasDemucs === false) {
+    return false;
   }
   if (preset) {
     if (resolveEpisodeBgmForPreset(ep, preset)) return true;

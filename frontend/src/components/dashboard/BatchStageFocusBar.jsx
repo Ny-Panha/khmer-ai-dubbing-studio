@@ -1,19 +1,31 @@
 import React from 'react';
-import { X, Play, Square, RotateCcw, Wrench, FileText, Mic, Zap, VolumeX, Sparkles } from 'lucide-react';
+import {
+  X, Play, Plus, Square, RotateCcw, Wrench, FileText, Mic, Zap, VolumeX, Sparkles, Layers, CheckSquare, Square as EmptySquare,
+} from 'lucide-react';
 import { useDubbingFeature } from '../../features/dubbing-runner/useDubbingFeature';
 import {
   checkEpisodeHasScript,
-  checkEpisodeHasAudioReady,
   checkEpisodeHasAnyVoiceAudio,
-  checkEpisodeHasDemucsReady,
-  checkEpisodeHasAutoFitReady,
   checkEpisodeHasCompactReady,
   getEpisodeBrokenSummary,
-  getEpisodeTranslateBucket,
   isEpisodeOcrOnlyPending,
 } from './geminiRouteHelpers';
+import {
+  normalizeBatchStageKey,
+  isEpisodeDoneForBatchStage,
+  resolveStageActionTargets,
+  buildStageRedoConfirmDialog,
+} from '../../features/gemini-route/utils/batchStageSelection';
 
 export const STAGE_FOCUS_META = {
+  all: {
+    label: 'ធ្វើទាំងអស់',
+    shortLabel: 'ធ្វើទាំងអស់',
+    accent: '#818CF8',
+    tint: 'rgba(129, 140, 248, 0.16)',
+    border: 'rgba(129, 140, 248, 0.45)',
+    Icon: Layers,
+  },
   translate: {
     label: '1. Script ខ្មែរ',
     shortLabel: '1. Script',
@@ -78,25 +90,12 @@ const SEPARATION_PRESET_OPTIONS = [
 export function checkEpisodeDoneForStage(
   ep,
   stageKey,
-  { completedTtsEpIds, ttsLiveStats, completedDemucsEpIds, demucsLiveStats, separationPreset, isEpisodeFullyDone } = {}
+  ctx = {}
 ) {
-  if (!ep) return false;
-  if (stageKey === 'translate') {
-    return Boolean(checkEpisodeHasScript(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) === 0);
-  }
   if (stageKey === 'compact') {
     return Boolean(checkEpisodeHasCompactReady(ep));
   }
-  if (stageKey === 'tts') {
-    return Boolean(checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats) && !ep?.audioOutdated);
-  }
-  if (stageKey === 'autofit') {
-    return Boolean(checkEpisodeHasAnyVoiceAudio(ep) && checkEpisodeHasAutoFitReady(ep));
-  }
-  if (stageKey === 'demucs') {
-    return Boolean(checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset || null));
-  }
-  return typeof isEpisodeFullyDone === 'function' ? isEpisodeFullyDone(ep) : false;
+  return isEpisodeDoneForBatchStage(ep, stageKey, ctx);
 }
 
 const TAB_BASE_STYLE = {
@@ -127,6 +126,35 @@ const ACTION_BTN_STYLE = {
   transition: 'var(--transition-fast)',
 };
 
+const STOP_BTN_STYLE = {
+  ...ACTION_BTN_STYLE,
+  background: 'rgba(239, 68, 68, 0.18)',
+  border: '1px solid rgba(239, 68, 68, 0.45)',
+  color: '#FCA5A5',
+};
+
+function buildRedoButtonStyle(disabled) {
+  return {
+    ...ACTION_BTN_STYLE,
+    background: disabled ? 'var(--bg-secondary-panel)' : 'var(--bg-elevated-panel)',
+    border: disabled ? '1px solid var(--border-subtle)' : '1px solid rgba(248, 250, 252, 0.24)',
+    color: disabled ? 'var(--text-dim)' : 'var(--text-primary)',
+    cursor: disabled ? 'not-allowed' : 'pointer',
+    opacity: disabled ? 0.5 : 1,
+  };
+}
+
+function buildQuickSelectBtnStyle({ disabled, bg, border, color }) {
+  return {
+    ...TAB_BASE_STYLE,
+    background: disabled ? 'var(--bg-secondary-panel)' : bg,
+    border: `1px solid ${disabled ? 'var(--border-subtle)' : border}`,
+    color: disabled ? 'var(--text-dim)' : color,
+    cursor: disabled ? 'not-allowed' : 'pointer',
+    opacity: disabled ? 0.48 : 1,
+  };
+}
+
 export default function BatchStageFocusBar({
   episodes = [],
   selectedEpIds = null,
@@ -137,13 +165,19 @@ export default function BatchStageFocusBar({
   stageStatusFilter = 'all',
   onChangeStageStatusFilter,
   stageSummary = { total: 0, done: 0, todo: 0 },
+  stageCtx = null,
   isBatchExecutionActive = false,
+  onSelectStageAllEpisodes,
+  onSelectStageDoneEpisodes,
   onSelectStageTodoEpisodes,
+  onClearStageSelection,
   onSelectStageView,
   onExitStageFocus,
   openStudioDialog = null,
 }) {
-  const feature = useDubbingFeature(episodes) || {};
+  const activeDemucsPreset = separationPreset || 'turbo';
+  const normalizedStage = normalizeBatchStageKey(cardStageView);
+  const feature = useDubbingFeature(episodes, null, { separationPreset: activeDemucsPreset }) || {};
   const {
     runnerStates = {},
     runSequentialStep = () => {},
@@ -151,127 +185,48 @@ export default function BatchStageFocusBar({
     stats = {},
   } = feature;
 
-  const targetEpisodes = React.useMemo(() => {
-    if (selectedEpIds && selectedEpIds.size > 0) {
-      return episodes.filter((ep) => selectedEpIds.has(ep.id));
-    }
-    return episodes;
-  }, [episodes, selectedEpIds]);
+  const effectiveStageCtx = React.useMemo(
+    () => ({
+      ...(stageCtx || {}),
+      separationPreset: activeDemucsPreset,
+    }),
+    [stageCtx, activeDemucsPreset]
+  );
 
-  const activeDemucsPreset = separationPreset || 'turbo';
+  const effectiveSetupOptions = React.useMemo(
+    () => ({ ...setupOptions, separationPreset: activeDemucsPreset }),
+    [setupOptions, activeDemucsPreset]
+  );
 
-  // Scope target episodes by stageStatusFilter ('todo' -> only incomplete episodes for this stage, 'ocr_ready' -> Chinese .SRT awaiting ChatGPT, 'done' -> only completed)
-  const effectiveTargetEpisodes = React.useMemo(() => {
-    let list = targetEpisodes;
-    if (cardStageView && cardStageView !== 'all') {
-      if (cardStageView === 'translate') {
-        if (stageStatusFilter === 'todo') {
-          list = targetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'todo');
-        } else if (stageStatusFilter === 'ocr_ready') {
-          list = targetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'ocr_ready');
-        } else if (stageStatusFilter === 'done') {
-          list = targetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'done');
-        }
-      } else if (stageStatusFilter === 'todo') {
-        list = targetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, cardStageView, { separationPreset: activeDemucsPreset }));
-      } else if (stageStatusFilter === 'done') {
-        list = targetEpisodes.filter((ep) => checkEpisodeDoneForStage(ep, cardStageView, { separationPreset: activeDemucsPreset }));
-      }
-    }
-    return list;
-  }, [targetEpisodes, cardStageView, stageStatusFilter, activeDemucsPreset]);
+  // Unified target planner across ALL 5 tabs ('all', 'translate', 'tts', 'autofit', 'demucs') + 'compact'
+  const actionTargets = React.useMemo(
+    () =>
+      resolveStageActionTargets({
+        episodes,
+        stageKey: normalizedStage,
+        selectedEpIds: selectedEpIds || new Set(),
+        ctx: effectiveStageCtx,
+      }),
+    [episodes, normalizedStage, selectedEpIds, effectiveStageCtx]
+  );
+
+  // Selected eligible episodes for Redo (NEVER skips already-done episodes, NEVER silently falls back when 0 selected)
+  const effectiveTargetEpisodes = actionTargets.redoTargets;
+  const redoCount = effectiveTargetEpisodes.length;
+  const redoDisabled = !actionTargets.canRedo || isBatchExecutionActive;
 
   const brokenTextCount = React.useMemo(() => {
-    return effectiveTargetEpisodes.reduce((sum, ep) => {
+    const scope = actionTargets.hasSelection ? actionTargets.selectedEpisodes : episodes;
+    return scope.reduce((sum, ep) => {
       if (isEpisodeOcrOnlyPending(ep)) return sum;
       return sum + (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0);
     }, 0);
-  }, [effectiveTargetEpisodes]);
+  }, [actionTargets.hasSelection, actionTargets.selectedEpisodes, episodes]);
 
-  const effectiveSetupOptions = React.useMemo(
-    () => ({ ...setupOptions, separationPreset: separationPreset || 'turbo' }),
-    [setupOptions, separationPreset]
-  );
-
-  // Overview Mode ('all'): Show quick 1, 2, 3, 4 stage tabs on the top bar so user can jump directly
-  if (!cardStageView || cardStageView === 'all') {
-    const overviewSteps = [
-      {
-        key: 'translate',
-        countText: `${(stats.ocrReadyCount ?? 0) > 0 ? (stats.stage1DoneCount ?? stats.scriptedCount ?? 0) : (stats.scriptedCount ?? 0)}/${stats.total ?? episodes.length}`,
-        extraBadge: (stats.ocrReadyCount ?? 0) > 0 ? `SRT ${stats.ocrReadyCount}` : null,
-      },
-      { key: 'compact', countText: `${stats.compactCount ?? 0}/${stats.scriptedCount || stats.total || episodes.length}` },
-      { key: 'tts', countText: `${stats.voicedCount ?? 0}/${stats.total ?? episodes.length}` },
-      { key: 'autofit', countText: `${stats.autofitCount ?? 0}/${stats.anyVoicedCount || stats.voicedCount || stats.total || episodes.length}` },
-      { key: 'demucs', countText: `${stats.cleanBgmCount ?? 0}/${stats.total ?? episodes.length}` },
-    ];
-    return (
-      <div
-        data-testid="stage-overview-nav-bar"
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: 6,
-          padding: '7px 10px',
-          marginBottom: 12,
-          borderRadius: 'var(--radius-sm)',
-          background: 'var(--bg-primary-panel)',
-          border: '1px solid var(--border-subtle)',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-          <span style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text-dim)', whiteSpace: 'nowrap', marginRight: 2 }}>
-            ជំហាន (ចុចដើម្បីមើល &amp; Run):
-          </span>
-          {overviewSteps.map(({ key, countText, extraBadge }) => {
-            const m = STAGE_FOCUS_META[key];
-            const StepIcon = m.Icon;
-            return (
-              <button
-                key={key}
-                type="button"
-                data-testid={`top-stage-tab-${key}`}
-                onClick={() => onSelectStageView?.(key)}
-                style={{
-                  ...TAB_BASE_STYLE,
-                  background: 'var(--bg-secondary-panel)',
-                  border: '1px solid var(--border-subtle)',
-                  color: 'var(--text-primary)',
-                }}
-                title={`បើកផ្ទាំង ${m.label}`}
-              >
-                <StepIcon size={12} color={m.accent} />
-                <span>{m.shortLabel}</span>
-                <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-secondary)' }}>
-                  {countText}
-                </span>
-                {extraBadge && (
-                  <span style={{
-                    fontFamily: 'var(--font-mono)',
-                    fontSize: '10px',
-                    fontWeight: 700,
-                    padding: '1px 5px',
-                    borderRadius: 4,
-                    background: 'rgba(16, 185, 129, 0.16)',
-                    color: '#6EE7B7',
-                  }}>
-                    {extraBadge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    );
-  }
-
-  const meta = STAGE_FOCUS_META[cardStageView] || STAGE_FOCUS_META.translate;
-  const runnerStepKey = cardStageView === 'tts' ? 'voice' : (cardStageView === 'demucs' ? 'clean_bgm' : cardStageView);
+  const meta = STAGE_FOCUS_META[normalizedStage] || STAGE_FOCUS_META.all;
+  const runnerStepKey = actionTargets.runnerStep;
   const activeStepRunnerState = runnerStates?.[runnerStepKey] || {};
+  const isAllRunning = runnerStates?.all3?.status === 'running';
   const isTranslateRunning = runnerStates?.translate?.status === 'running';
   const isRepairRunning = runnerStates?.repair?.status === 'running';
   const isCompactRunning = runnerStates?.compact?.status === 'running';
@@ -298,602 +253,519 @@ export default function BatchStageFocusBar({
     return res;
   };
 
+  const confirmStageRedo = async () => {
+    if (redoDisabled || effectiveTargetEpisodes.length === 0) return false;
+    if (typeof openStudioDialog !== 'function') return true;
+    const dialogCfg = buildStageRedoConfirmDialog(actionTargets, {
+      pipelineMode: setupOptions?.pipelineMode || 'standard',
+      separationPreset: activeDemucsPreset,
+    });
+    if (!dialogCfg) return false;
+    return Boolean(await openStudioDialog(dialogCfg));
+  };
+
+  const redoDisabledTitle = isBatchExecutionActive
+    ? 'កំពុងដំណើរការ Batch — សូមរង់ចាំឱ្យចប់សិន'
+    : (actionTargets.selectedCount === 0
+      ? 'សូមជ្រើសរើសភាគ (ទាំងអស់ ឬ បានធ្វើ) ជាមុនសិន ដើម្បីចុច ធ្វើឡើងវិញ'
+      : (normalizedStage === 'autofit'
+        ? 'ភាគដែលបានជ្រើសមិនទាន់មានសំឡេង AI សម្រាប់ Auto-Fit ទេ'
+        : 'ភាគដែលបានជ្រើសមិនទាន់មាន Script សម្រាប់ដំណើរការជំហាននេះទេ'));
+
+  const redoLabel = redoCount > 0 ? `ធ្វើឡើងវិញ (${redoCount})` : 'ធ្វើឡើងវិញ';
+  const selectedCount = actionTargets.selectedCount;
+  const totalCount = Number(stageSummary.total ?? episodes.length) || 0;
+  const doneCount = Number(stageSummary.done ?? 0) || 0;
+  const todoCount = Number(stageSummary.todo ?? 0) || 0;
+
+  const overviewSteps = [
+    {
+      key: 'translate',
+      countText: `${(stats.ocrReadyCount ?? 0) > 0 ? (stats.stage1DoneCount ?? stats.scriptedCount ?? 0) : (stats.scriptedCount ?? 0)}/${stats.total ?? episodes.length}`,
+      extraBadge: (stats.ocrReadyCount ?? 0) > 0 ? `SRT ${stats.ocrReadyCount}` : null,
+    },
+    { key: 'compact', countText: `${stats.compactCount ?? 0}/${stats.scriptedCount || stats.total || episodes.length}` },
+    { key: 'tts', countText: `${stats.voicedCount ?? 0}/${stats.total ?? episodes.length}` },
+    { key: 'autofit', countText: `${stats.autofitCount ?? 0}/${stats.anyVoicedCount || stats.voicedCount || stats.total || episodes.length}` },
+    { key: 'demucs', countText: `${stats.cleanBgmCount ?? 0}/${stats.total ?? episodes.length}` },
+  ];
+
+  const handleRunAllPending = async () => {
+    const pendingInScope = actionTargets.runPendingTargets;
+    if (pendingInScope.length === 0) {
+      const unfinishedSeries = actionTargets.seriesPendingTargets;
+      if (typeof openStudioDialog === 'function') {
+        const hasUnfinished = unfinishedSeries.length > 0;
+        const confirmed = await openStudioDialog({
+          showCancel: hasUnfinished,
+          variant: hasUnfinished ? 'warning' : 'info',
+          badge: hasUnfinished ? 'EPISODES REMAIN' : 'ALL STEPS READY',
+          title: hasUnfinished
+            ? `${selectedCount} ភាគដែលបានជ្រើសបានបញ្ចប់គ្រប់ជំហានរួចរាល់`
+            : 'គ្រប់ភាគទាំងអស់បានបញ្ចប់គ្រប់ជំហានរួចរាល់ 100% ហើយ',
+          message: hasUnfinished
+            ? `សរុប ${totalCount} ភាគ៖ ${doneCount} ភាគបានធ្វើរួច និង ${todoCount} ភាគមិនទាន់ធ្វើ។ តើចង់រត់លើ ${unfinishedSeries.length} ភាគដែលមិនទាន់ធ្វើទេ?`
+            : `គ្រប់ភាគទាំងអស់ (${totalCount} ភាគ) បានបញ្ចប់រួចរាល់ 100% ហើយ។ ប្រសិនបើអ្នកចង់ដំណើរការឡើងវិញ សូមជ្រើស ទាំងអស់ ឬ បានធ្វើ រួចចុច "ធ្វើឡើងវិញ"។`,
+          confirmLabel: hasUnfinished ? `រត់ភាគមិនទាន់ធ្វើ (${unfinishedSeries.length})` : 'យល់ព្រម',
+          cancelLabel: 'បោះបង់',
+        });
+        if (confirmed && hasUnfinished) {
+          triggerSequentialWithDialogFallback('all3', unfinishedSeries, effectiveSetupOptions);
+        }
+      }
+      return;
+    }
+    triggerSequentialWithDialogFallback('all3', pendingInScope, effectiveSetupOptions);
+  };
+
+  const handleRedoAll = async () => {
+    if (await confirmStageRedo()) {
+      triggerSequentialWithDialogFallback('all3', effectiveTargetEpisodes, {
+        ...effectiveSetupOptions,
+        force: true,
+        forceRegen: true,
+        requireExplicitTargets: true,
+      });
+    }
+  };
+
+  const handleRunTranslatePending = async () => {
+    const unscripted = actionTargets.runUnscriptedTargets;
+    const broken = actionTargets.runBrokenTextTargets;
+    const scopeEps = actionTargets.hasSelection ? actionTargets.selectedEpisodes : episodes;
+    const ocrReadyInTarget = scopeEps.filter((ep) => isEpisodeOcrOnlyPending(ep));
+
+    if (unscripted.length === 0 && broken.length === 0) {
+      const unfinishedSeries = actionTargets.seriesPendingTargets;
+      if (typeof openStudioDialog === 'function') {
+        const hasUnfinished = unfinishedSeries.length > 0 && actionTargets.hasSelection;
+        const confirmed = await openStudioDialog({
+          showCancel: hasUnfinished,
+          variant: hasUnfinished ? 'warning' : 'info',
+          badge: hasUnfinished ? 'EPISODES REMAIN' : (ocrReadyInTarget.length > 0 ? 'SRT READY' : 'SCRIPT READY'),
+          title: hasUnfinished
+            ? `${selectedCount} ភាគដែលបានជ្រើសមាន Script រួចរាល់`
+            : (ocrReadyInTarget.length > 0
+              ? 'គ្រប់ភាគដែលបានជ្រើសមាន Subtitle ចិន (.SRT) រួចរាល់ហើយ'
+              : 'គ្រប់ភាគដែលបានជ្រើសមាន Script រួចរាល់ 100% ហើយ'),
+          message: hasUnfinished
+            ? `នៅសល់ ${unfinishedSeries.length} ភាគមិនទាន់ធ្វើ។ តើចង់រត់លើភាគមិនទាន់ធ្វើទាំង ${unfinishedSeries.length} ភាគទេ?`
+            : (ocrReadyInTarget.length > 0
+              ? `ភាគដែលបានជ្រើស (${scopeEps.length} ភាគ) មាន .SRT / Script រួចរាល់អស់ហើយ (${ocrReadyInTarget.length} ភាគមាន SRT ចិនរួចរាល់)។ ចុច Download .SRT / Import .SRT លើភាគនីមួយៗ ឬចុច "ធ្វើឡើងវិញ" បើចង់ចាប់ .SRT ថ្មី។`
+              : `ភាគដែលបានជ្រើស (${scopeEps.length} ភាគ) មាន Script រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បកប្រែថ្មីពីដើមឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ" (Re-Translate)។`),
+          confirmLabel: hasUnfinished ? `រត់ភាគមិនទាន់ធ្វើ (${unfinishedSeries.length})` : 'យល់ព្រម',
+          cancelLabel: 'បោះបង់',
+        });
+        if (confirmed && hasUnfinished) {
+          triggerSequentialWithDialogFallback('translate', unfinishedSeries, effectiveSetupOptions);
+        }
+      }
+      return;
+    }
+
+    if (unscripted.length > 0) {
+      triggerSequentialWithDialogFallback('translate', unscripted, effectiveSetupOptions);
+    } else if (broken.length > 0) {
+      triggerSequentialWithDialogFallback('repair', broken, effectiveSetupOptions);
+    }
+  };
+
+  const handleRedoTranslate = async () => {
+    if (await confirmStageRedo()) {
+      triggerSequentialWithDialogFallback('translate', effectiveTargetEpisodes, {
+        ...effectiveSetupOptions,
+        force: true,
+        confirmed: true,
+        requireExplicitTargets: true,
+      });
+    }
+  };
+
+  const handleFillMissingTranslate = async () => {
+    if (redoDisabled || effectiveTargetEpisodes.length === 0) return;
+    if (typeof openStudioDialog === 'function') {
+      const confirmed = await openStudioDialog({
+        variant: 'info',
+        badge: 'FILL MISSING + AUTO-DEDUP',
+        title: `បំពេញកន្លែងបាត់លើ ${redoCount} ភាគ?`,
+        message: `នឹងស្កេនរកឃ្លាដែលបាត់លើទាំង ${redoCount} ភាគដែលបានជ្រើស — រក្សា Script ចាស់ + សំឡេង TTS ចាស់ទុកដដែល (មិនសរសេរជាន់) បន្ថែមតែឃ្លាដែលបាត់ និងលុបឃ្លាស្ទួនស្វ័យប្រវត្តិ (ពាក្យដូចគ្នា ឬន័យដូចគ្នា)។`,
+        confirmLabel: `បំពេញកន្លែងបាត់ (${redoCount} ភាគ)`,
+        cancelLabel: 'បោះបង់',
+      });
+      if (!confirmed) return;
+    }
+    triggerSequentialWithDialogFallback('translate', effectiveTargetEpisodes, {
+      ...effectiveSetupOptions,
+      fillMissing: true,
+      autoDeduplicate: true,
+      force: false,
+      requireExplicitTargets: true,
+    });
+  };
+
+  const handleRunTtsPending = async () => {
+    const todoInTarget = actionTargets.runPendingTargets;
+    if (todoInTarget.length === 0) {
+      const unfinishedEpisodes = actionTargets.seriesPendingTargets;
+      if (typeof openStudioDialog === 'function') {
+        const hasUnfinished = unfinishedEpisodes.length > 0;
+        const confirmed = await openStudioDialog({
+          showCancel: hasUnfinished,
+          variant: hasUnfinished ? 'warning' : 'info',
+          badge: hasUnfinished ? 'EPISODES REMAIN' : 'AI VOICE READY',
+          title: hasUnfinished
+            ? (actionTargets.hasSelection
+              ? `${selectedCount} ភាគដែលបានជ្រើសមានសំឡេងរួចរាល់`
+              : 'មិនទាន់បានជ្រើសរើសភាគសម្រាប់បង្កើតសំឡេង AI')
+            : 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ',
+          message: hasUnfinished
+            ? `សរុប ${totalCount} ភាគ៖ ${doneCount} ភាគមានសំឡេង AI រួចរាល់ និង ${todoCount} ភាគនៅសល់មិនទាន់ធ្វើ។ តើចង់រត់លើភាគដែលនៅសល់ទាំង ${unfinishedEpisodes.length} ភាគទេ?`
+            : `សរុប ${totalCount} ភាគ៖ ${doneCount} ភាគមានសំឡេង AI រួចរាល់ និង ${todoCount} ភាគនៅសល់មិនទាន់ធ្វើ។ មិនចាំបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បង្កើតសំឡេងឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ" (Re-Voice)។`,
+          confirmLabel: hasUnfinished ? `រត់ភាគមិនទាន់ធ្វើ (${unfinishedEpisodes.length})` : 'យល់ព្រម',
+          cancelLabel: 'បោះបង់',
+        });
+        if (confirmed && hasUnfinished) {
+          triggerSequentialWithDialogFallback('voice', unfinishedEpisodes, effectiveSetupOptions);
+        }
+      }
+      return;
+    }
+    triggerSequentialWithDialogFallback('voice', todoInTarget, effectiveSetupOptions);
+  };
+
+  const handleRedoTts = async () => {
+    if (await confirmStageRedo()) {
+      triggerSequentialWithDialogFallback('voice', effectiveTargetEpisodes, {
+        ...effectiveSetupOptions,
+        force: true,
+        forceRegen: true,
+        requireExplicitTargets: true,
+      });
+    }
+  };
+
+  const handleRunAutoFitPending = async () => {
+    const scopeEps = actionTargets.hasSelection ? actionTargets.selectedEpisodes : episodes;
+    const voicedTargets = scopeEps.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAnyVoiceAudio(ep));
+    const todoInTarget = actionTargets.runPendingTargets;
+    if (voicedTargets.length === 0) {
+      if (typeof openStudioDialog === 'function') {
+        await openStudioDialog({
+          showCancel: false,
+          variant: 'info',
+          badge: 'NO VOICE AUDIO',
+          title: 'មិនទាន់មានភាគដែលមានសំឡេង AI សម្រាប់ Auto-Fit ទេ',
+          message: 'សូមបង្កើតសំឡេង AI (Step 2) ជាមុនសិន មុនពេលរត់ Auto-Fit Speed។',
+          confirmLabel: 'យល់ព្រម',
+        });
+      }
+      return;
+    }
+    if (todoInTarget.length === 0) {
+      const unfinishedEpisodes = actionTargets.seriesPendingTargets;
+      if (typeof openStudioDialog === 'function') {
+        const hasUnfinished = unfinishedEpisodes.length > 0 && actionTargets.hasSelection;
+        const confirmed = await openStudioDialog({
+          showCancel: hasUnfinished,
+          variant: hasUnfinished ? 'warning' : 'info',
+          badge: hasUnfinished ? 'EPISODES REMAIN' : 'AUTO-FIT READY',
+          title: hasUnfinished
+            ? `${selectedCount} ភាគដែលបានជ្រើសបាន Auto-Fit រួចរាល់`
+            : 'គ្រប់ភាគទាំងអស់បាន Auto-Fit Speed រួចរាល់ 100% ហើយ',
+          message: hasUnfinished
+            ? `នៅសល់ ${unfinishedEpisodes.length} ភាគមិនទាន់ Auto-Fit។ តើចង់រត់លើភាគមិនទាន់ធ្វើទាំង ${unfinishedEpisodes.length} ភាគទេ?`
+            : `គ្រប់ភាគដែលមានសំឡេង (${voicedTargets.length} ភាគ) បាន Auto-Fit Speed រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់ Auto-Fit ឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
+          confirmLabel: hasUnfinished ? `រត់ភាគមិនទាន់ធ្វើ (${unfinishedEpisodes.length})` : 'យល់ព្រម',
+          cancelLabel: 'បោះបង់',
+        });
+        if (confirmed && hasUnfinished) {
+          triggerSequentialWithDialogFallback('autofit', unfinishedEpisodes, effectiveSetupOptions);
+        }
+      }
+      return;
+    }
+    triggerSequentialWithDialogFallback('autofit', todoInTarget, effectiveSetupOptions);
+  };
+
+  const handleRedoAutoFit = async () => {
+    if (effectiveTargetEpisodes.length === 0) {
+      if (typeof openStudioDialog === 'function') {
+        await openStudioDialog({
+          showCancel: false,
+          variant: 'info',
+          badge: 'NO VOICE AUDIO',
+          title: 'មិនទាន់មានភាគដែលមានសំឡេង AI សម្រាប់ Auto-Fit ទេ',
+          message: 'សូមជ្រើសរើសភាគដែលមានសំឡេង AI (Step 2) ជាមុនសិន។',
+          confirmLabel: 'យល់ព្រម',
+        });
+      }
+      return;
+    }
+    if (await confirmStageRedo()) {
+      triggerSequentialWithDialogFallback('autofit', effectiveTargetEpisodes, {
+        ...effectiveSetupOptions,
+        force: true,
+        requireExplicitTargets: true,
+      });
+    }
+  };
+
+  const handleRunDemucsPending = async () => {
+    const todoInTarget = actionTargets.runPendingTargets;
+    if (todoInTarget.length === 0) {
+      const unfinishedEpisodes = actionTargets.seriesPendingTargets;
+      if (typeof openStudioDialog === 'function') {
+        const hasUnfinished = unfinishedEpisodes.length > 0 && actionTargets.hasSelection;
+        const confirmed = await openStudioDialog({
+          showCancel: hasUnfinished,
+          variant: hasUnfinished ? 'warning' : 'info',
+          badge: hasUnfinished ? 'EPISODES REMAIN' : 'CLEAN BGM READY',
+          title: hasUnfinished
+            ? `${selectedCount} ភាគដែលបានជ្រើសមាន Clean BGM រួចរាល់`
+            : `គ្រប់ភាគទាំងអស់មាន Clean BGM (${activeDemucsPreset === 'fight_sfx' ? 'Fight SFX' : 'Turbo'}) រួចរាល់ 100% ហើយ`,
+          message: hasUnfinished
+            ? `នៅសល់ ${unfinishedEpisodes.length} ភាគមិនទាន់បំបែក Clean BGM (${activeDemucsPreset})។ តើចង់រត់លើភាគមិនទាន់ធ្វើទាំង ${unfinishedEpisodes.length} ភាគទេ?`
+            : `គ្រប់ភាគទាំងអស់ (${totalCount} ភាគ) បានបំបែកសំឡេង (${activeDemucsPreset}) រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បំបែកឡើងវិញ សូមជ្រើស ទាំងអស់ ឬ បានធ្វើ រួចចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
+          confirmLabel: hasUnfinished ? `រត់ភាគមិនទាន់ធ្វើ (${unfinishedEpisodes.length})` : 'យល់ព្រម',
+          cancelLabel: 'បោះបង់',
+        });
+        if (confirmed && hasUnfinished) {
+          triggerSequentialWithDialogFallback('clean_bgm', unfinishedEpisodes, effectiveSetupOptions);
+        }
+      }
+      return;
+    }
+    triggerSequentialWithDialogFallback('clean_bgm', todoInTarget, effectiveSetupOptions);
+  };
+
+  const handleRedoDemucs = async () => {
+    if (await confirmStageRedo()) {
+      triggerSequentialWithDialogFallback('clean_bgm', effectiveTargetEpisodes, {
+        ...effectiveSetupOptions,
+        force: true,
+        requireExplicitTargets: true,
+      });
+    }
+  };
+
+  const handleRunCompactPending = async () => {
+    const todoInTarget = actionTargets.runPendingTargets;
+    if (todoInTarget.length === 0) {
+      const unfinishedEpisodes = actionTargets.seriesPendingTargets;
+      if (typeof openStudioDialog === 'function') {
+        const hasUnfinished = unfinishedEpisodes.length > 0;
+        const confirmed = await openStudioDialog({
+          showCancel: hasUnfinished,
+          variant: hasUnfinished ? 'warning' : 'info',
+          badge: hasUnfinished ? 'EPISODES REMAIN' : 'COMPACT READY',
+          title: hasUnfinished
+            ? (actionTargets.hasSelection
+              ? `${selectedCount} ភាគដែលបានជ្រើសបានបម្លែង Script ខ្លីរួចរាល់`
+              : 'មិនទាន់បានជ្រើសរើសភាគសម្រាប់បម្លែង Script ខ្លី')
+            : 'គ្រប់ភាគទាំងអស់បានបម្លែង Script ខ្លីរួចរាល់ 100% ហើយ',
+          message: hasUnfinished
+            ? `នៅសល់ ${unfinishedEpisodes.length} ភាគមិនទាន់បម្លែង Script ខ្លី។ តើចង់រត់លើភាគមិនទាន់ធ្វើទាំង ${unfinishedEpisodes.length} ភាគទេ?`
+            : `គ្រប់ភាគទាំងអស់ (${totalCount} ភាគ) បានបម្លែង Script ខ្លីរួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បម្លែងឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
+          confirmLabel: hasUnfinished ? `រត់ភាគមិនទាន់ធ្វើ (${unfinishedEpisodes.length})` : 'យល់ព្រម',
+          cancelLabel: 'បោះបង់',
+        });
+        if (confirmed && hasUnfinished) {
+          triggerSequentialWithDialogFallback('compact', unfinishedEpisodes, effectiveSetupOptions);
+        }
+      }
+      return;
+    }
+    triggerSequentialWithDialogFallback('compact', todoInTarget, effectiveSetupOptions);
+  };
+
+  const handleRedoCompact = async () => {
+    if (await confirmStageRedo()) {
+      triggerSequentialWithDialogFallback('compact', effectiveTargetEpisodes, {
+        ...effectiveSetupOptions,
+        force: true,
+        requireExplicitTargets: true,
+      });
+    }
+  };
+
   return (
-    <div
-      data-testid="stage-focus-toolbar"
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        flexWrap: 'wrap',
-        gap: 8,
-        padding: '8px 12px',
-        marginBottom: 12,
-        borderRadius: 'var(--radius-sm)',
-        background: 'var(--bg-primary-panel)',
-        border: `1px solid ${meta.border}`,
-        boxShadow: `inset 3px 0 0 ${meta.accent}`,
-      }}
-    >
-      {/* Left: Stage Title + [ទាំងអស់ | មិនទាន់ធ្វើ | ធ្វើរួច] + Moved Step Action Buttons */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-        <span style={{ fontSize: '12.5px', fontWeight: 700, color: meta.accent, whiteSpace: 'nowrap' }}>
-          {meta.label}
-        </span>
-
-        {/* Filter Tabs */}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+      {/* Overview Mode ('all'): Quick jump strip to Steps 1..4 above the unified toolbar */}
+      {normalizedStage === 'all' && (
         <div
-          role="tablist"
-          aria-label="Filter stage completion"
-          style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}
+          data-testid="stage-overview-nav-bar"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 6,
+            padding: '7px 10px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--bg-primary-panel)',
+            border: '1px solid var(--border-subtle)',
+          }}
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={stageStatusFilter === 'all'}
-            data-testid="stage-filter-all"
-            onClick={() => onChangeStageStatusFilter('all')}
-            style={{
-              ...TAB_BASE_STYLE,
-              background: stageStatusFilter === 'all' ? meta.tint : 'var(--bg-secondary-panel)',
-              border: `1px solid ${stageStatusFilter === 'all' ? meta.border : 'var(--border-subtle)'}`,
-              color: stageStatusFilter === 'all' ? meta.accent : 'var(--text-secondary)',
-            }}
-          >
-            <span>ទាំងអស់ ({stageSummary.total})</span>
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text-dim)', whiteSpace: 'nowrap', marginRight: 2 }}>
+              ជំហាន (ចុចដើម្បីមើល &amp; Run):
+            </span>
+            {overviewSteps.map(({ key, countText, extraBadge }) => {
+              const m = STAGE_FOCUS_META[key];
+              const StepIcon = m.Icon;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  data-testid={`top-stage-tab-${key}`}
+                  onClick={() => onSelectStageView?.(key)}
+                  style={{
+                    ...TAB_BASE_STYLE,
+                    background: 'var(--bg-secondary-panel)',
+                    border: '1px solid var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                  title={`បើកផ្ទាំង ${m.label}`}
+                >
+                  <StepIcon size={12} color={m.accent} />
+                  <span>{m.shortLabel}</span>
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-secondary)' }}>
+                    {countText}
+                  </span>
+                  {extraBadge && (
+                    <span style={{
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: '10px',
+                      fontWeight: 700,
+                      padding: '1px 5px',
+                      borderRadius: 4,
+                      background: 'rgba(16, 185, 129, 0.16)',
+                      color: '#6EE7B7',
+                    }}>
+                      {extraBadge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
-          <button
-            type="button"
-            role="tab"
-            aria-selected={stageStatusFilter === 'todo'}
-            data-testid="stage-filter-todo"
-            onClick={() => onChangeStageStatusFilter('todo')}
-            style={{
-              ...TAB_BASE_STYLE,
-              background: stageStatusFilter === 'todo' ? 'rgba(245, 158, 11, 0.16)' : 'var(--bg-secondary-panel)',
-              border: `1px solid ${stageStatusFilter === 'todo' ? 'rgba(245, 158, 11, 0.5)' : 'var(--border-subtle)'}`,
-              color: stageStatusFilter === 'todo' ? '#FBBF24' : 'var(--text-secondary)',
-            }}
-          >
-            <span>មិនទាន់ធ្វើ ({stageSummary.todo})</span>
-          </button>
+      {/* Unified Stage Filter + Selection + Run / Redo Toolbar (identical across ALL 5 tabs) */}
+      <div
+        data-testid="stage-focus-toolbar"
+        data-active-stage-key={normalizedStage}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 8,
+          padding: '8px 12px',
+          borderRadius: 'var(--radius-sm)',
+          background: 'var(--bg-primary-panel)',
+          border: `1px solid ${meta.border}`,
+          boxShadow: `inset 3px 0 0 ${meta.accent}`,
+        }}
+      >
+        {/* Left: Stage Title + 3-Way Filter [ទាំងអស់ | បានធ្វើ | មិនទាន់ធ្វើ] + Run/Redo Actions */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ fontSize: '12.5px', fontWeight: 700, color: meta.accent, whiteSpace: 'nowrap' }}>
+            {meta.label}
+          </span>
 
-          {cardStageView === 'translate' && ((stageSummary.ocrReady || 0) > 0 || setupOptions?.pipelineMode === 'ocr_only' || stageStatusFilter === 'ocr_ready') && (
+          {/* Uniform 3-Way Filter Tabs (click filters AND syncs selection immediately) */}
+          <div
+            role="tablist"
+            aria-label="Filter stage completion"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}
+          >
             <button
               type="button"
               role="tab"
-              aria-selected={stageStatusFilter === 'ocr_ready'}
-              data-testid="stage-filter-ocr-ready"
-              onClick={() => onChangeStageStatusFilter('ocr_ready')}
+              aria-selected={stageStatusFilter === 'all'}
+              data-testid="stage-filter-all"
+              onClick={() => onChangeStageStatusFilter?.('all')}
+              title="បង្ហាញ និងគ្រីសជ្រើសគ្រប់ភាគទាំងអស់ (រួមទាំងភាគបានធ្វើ — សម្រាប់ធ្វើឡើងវិញ)"
               style={{
                 ...TAB_BASE_STYLE,
-                background: stageStatusFilter === 'ocr_ready' ? 'rgba(16, 185, 129, 0.16)' : 'var(--bg-secondary-panel)',
-                border: `1px solid ${stageStatusFilter === 'ocr_ready' ? 'rgba(52, 211, 153, 0.55)' : 'var(--border-subtle)'}`,
-                color: stageStatusFilter === 'ocr_ready' ? '#6EE7B7' : 'var(--text-secondary)',
+                background: stageStatusFilter === 'all' ? meta.tint : 'var(--bg-secondary-panel)',
+                border: `1px solid ${stageStatusFilter === 'all' ? meta.border : 'var(--border-subtle)'}`,
+                color: stageStatusFilter === 'all' ? meta.accent : 'var(--text-secondary)',
               }}
-              title="ភាគដែលបានចាប់ Subtitle ចិន (.SRT) រួចរាល់ — អាច Download .SRT ឬ Import Khmer .SRT"
             >
-              <span>SRT ចិន ({stageSummary.ocrReady || 0})</span>
+              <span>ទាំងអស់ ({totalCount})</span>
             </button>
-          )}
 
-          <button
-            type="button"
-            role="tab"
-            aria-selected={stageStatusFilter === 'done'}
-            data-testid="stage-filter-done"
-            onClick={() => onChangeStageStatusFilter('done')}
-            style={{
-              ...TAB_BASE_STYLE,
-              background: stageStatusFilter === 'done' ? 'rgba(16, 185, 129, 0.16)' : 'var(--bg-secondary-panel)',
-              border: `1px solid ${stageStatusFilter === 'done' ? 'rgba(16, 185, 129, 0.5)' : 'var(--border-subtle)'}`,
-              color: stageStatusFilter === 'done' ? '#34D399' : 'var(--text-secondary)',
-            }}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={stageStatusFilter === 'done'}
+              data-testid="stage-filter-done"
+              onClick={() => onChangeStageStatusFilter?.('done')}
+              title="បង្ហាញ និងគ្រីសជ្រើសតែភាគដែលបានធ្វើរួច (សម្រាប់ធ្វើឡើងវិញ)"
+              style={{
+                ...TAB_BASE_STYLE,
+                background: stageStatusFilter === 'done' ? 'rgba(16, 185, 129, 0.16)' : 'var(--bg-secondary-panel)',
+                border: `1px solid ${stageStatusFilter === 'done' ? 'rgba(16, 185, 129, 0.5)' : 'var(--border-subtle)'}`,
+                color: stageStatusFilter === 'done' ? '#34D399' : 'var(--text-secondary)',
+              }}
+            >
+              <span>បានធ្វើ ({doneCount})</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={stageStatusFilter === 'todo'}
+              data-testid="stage-filter-todo"
+              onClick={() => onChangeStageStatusFilter?.('todo')}
+              title="បង្ហាញ និងគ្រីសជ្រើសតែភាគមិនទាន់ធ្វើ (មិនប៉ះភាគដែលធ្វើរួច)"
+              style={{
+                ...TAB_BASE_STYLE,
+                background: stageStatusFilter === 'todo' ? 'rgba(245, 158, 11, 0.16)' : 'var(--bg-secondary-panel)',
+                border: `1px solid ${stageStatusFilter === 'todo' ? 'rgba(245, 158, 11, 0.5)' : 'var(--border-subtle)'}`,
+                color: stageStatusFilter === 'todo' ? '#FBBF24' : 'var(--text-secondary)',
+              }}
+            >
+              <span>មិនទាន់ធ្វើ ({todoCount})</span>
+            </button>
+
+            {normalizedStage === 'translate' && ((stageSummary.ocrReady || 0) > 0 || setupOptions?.pipelineMode === 'ocr_only' || stageStatusFilter === 'ocr_ready') && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={stageStatusFilter === 'ocr_ready'}
+                data-testid="stage-filter-ocr-ready"
+                onClick={() => onChangeStageStatusFilter?.('ocr_ready')}
+                style={{
+                  ...TAB_BASE_STYLE,
+                  background: stageStatusFilter === 'ocr_ready' ? 'rgba(16, 185, 129, 0.16)' : 'var(--bg-secondary-panel)',
+                  border: `1px solid ${stageStatusFilter === 'ocr_ready' ? 'rgba(52, 211, 153, 0.55)' : 'var(--border-subtle)'}`,
+                  color: stageStatusFilter === 'ocr_ready' ? '#6EE7B7' : 'var(--text-secondary)',
+                }}
+                title="ភាគដែលបានចាប់ Subtitle ចិន (.SRT) រួចរាល់ — អាច Download .SRT ឬ Import Khmer .SRT"
+              >
+                <span>SRT ចិន ({stageSummary.ocrReady || 0})</span>
+              </button>
+            )}
+          </div>
+
+          <span style={{ width: 1, height: 18, background: 'var(--border-subtle)', flexShrink: 0 }} />
+
+          {/* Active Step Action Buttons (Run 1-by-1 Pending vs Redo Selected) */}
+          <div
+            data-testid="top-stage-actions"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}
           >
-            <span>ធ្វើរួច ({stageSummary.done})</span>
-          </button>
-        </div>
-
-        <span style={{ width: 1, height: 18, background: 'var(--border-subtle)', flexShrink: 0 }} />
-
-        {/* Active Step Action Buttons (Moved cleanly from Left Sidebar to Top Bar) */}
-        <div
-          data-testid="top-stage-actions"
-          style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}
-        >
-          {cardStageView === 'translate' && (
-            (isTranslateRunning || isRepairRunning) ? (
-              <button
-                type="button"
-                data-testid={isRepairRunning ? 'top-btn-stop-repair' : 'top-btn-stop-translate'}
-                onClick={() => stopStep(isRepairRunning ? 'repair' : 'translate')}
-                style={{
-                  ...ACTION_BTN_STYLE,
-                  background: 'rgba(239, 68, 68, 0.18)',
-                  border: '1px solid rgba(239, 68, 68, 0.45)',
-                  color: '#FCA5A5',
-                }}
-              >
-                <Square size={10} fill="currentColor" />
-                <span>{isRepairRunning ? 'Stop Repair' : 'Stop'}</span>
-              </button>
-            ) : (
-              <>
+            {normalizedStage === 'all' && (
+              isAllRunning ? (
                 <button
                   type="button"
-                  data-testid="top-btn-run-translate"
-                  onClick={async () => {
-                    const unscripted = effectiveTargetEpisodes.filter((ep) => !checkEpisodeHasScript(ep));
-                    const broken = effectiveTargetEpisodes.filter((ep) => !isEpisodeOcrOnlyPending(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0);
-                    const ocrReadyInTarget = effectiveTargetEpisodes.filter((ep) => isEpisodeOcrOnlyPending(ep));
-
-                    if (unscripted.length === 0 && broken.length === 0) {
-                      if (typeof openStudioDialog === 'function') {
-                        await openStudioDialog({
-                          showCancel: false,
-                          variant: 'info',
-                          badge: ocrReadyInTarget.length > 0 ? 'SRT READY' : 'SCRIPT READY',
-                          title: ocrReadyInTarget.length > 0
-                            ? 'គ្រប់ភាគដែលបានជ្រើសមាន Subtitle ចិន (.SRT) រួចរាល់ហើយ'
-                            : 'គ្រប់ភាគដែលបានជ្រើសមាន Script រួចរាល់ 100% ហើយ',
-                          message: ocrReadyInTarget.length > 0
-                            ? `ភាគដែលបានជ្រើស (${effectiveTargetEpisodes.length} ភាគ) មាន .SRT / Script រួចរាល់អស់ហើយ (${ocrReadyInTarget.length} ភាគមាន SRT ចិនរួចរាល់)។ ចុច Download .SRT / Import .SRT លើភាគនីមួយៗ ឬចុច "ធ្វើឡើងវិញ" បើចង់ចាប់ .SRT ថ្មី។`
-                            : `ភាគដែលបានជ្រើស (${effectiveTargetEpisodes.length} ភាគ) មាន Script រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បកប្រែថ្មីពីដើមឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ" (Re-Translate)។`,
-                          confirmLabel: 'យល់ព្រម',
-                        });
-                      }
-                      return;
-                    }
-
-                    if (unscripted.length > 0) {
-                      triggerSequentialWithDialogFallback('translate', effectiveTargetEpisodes, setupOptions);
-                    } else if (broken.length > 0) {
-                      triggerSequentialWithDialogFallback('repair', broken, setupOptions);
-                    }
-                  }}
-                  style={{
-                    ...ACTION_BTN_STYLE,
-                    background: 'rgba(56, 189, 248, 0.16)',
-                    border: '1px solid rgba(56, 189, 248, 0.42)',
-                    color: '#7DD3FC',
-                  }}
-                  title={stageSummary.todo === 0 ? 'គ្រប់ភាគទាំងអស់មាន .SRT / Script រួចរាល់ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់ Translate / ចាប់ .SRT លើភាគដែលមិនទាន់ធ្វើ (1-by-1)'}
-                >
-                  <Play size={10} fill="currentColor" />
-                  <span>Run 1-by-1</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="top-btn-retranslate"
-                  onClick={async () => {
-                    const isOcrOnly = setupOptions?.pipelineMode === 'ocr_only';
-                    const todoInTarget = effectiveTargetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'todo');
-                    const ocrReadyInTarget = effectiveTargetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'ocr_ready');
-                    const doneInTarget = effectiveTargetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'done');
-                    const alreadyDoneParts = [];
-                    if (doneInTarget.length > 0) alreadyDoneParts.push(`${doneInTarget.length} ភាគធ្វើរួច`);
-                    if (ocrReadyInTarget.length > 0) alreadyDoneParts.push(`${ocrReadyInTarget.length} ភាគមាន SRT ចិន`);
-                    const hasMixedBreakdown = todoInTarget.length > 0 && alreadyDoneParts.length > 0;
-
-                    const confirmed = typeof openStudioDialog === 'function'
-                      ? await openStudioDialog({
-                          variant: 'warning',
-                          badge: isOcrOnly ? 'RE-RUN .SRT' : 'RE-TRANSLATE',
-                          title: isOcrOnly ? 'ចាប់ Subtitle ចិន (.SRT) ឡើងវិញ?' : 'បកប្រែ Script ឡើងវិញ?',
-                          message: hasMixedBreakdown
-                            ? `នឹងធ្វើឡើងវិញលើទាំង ${effectiveTargetEpisodes.length} ភាគដែលបានជ្រើស (${alreadyDoneParts.join(' + ')} + ${todoInTarget.length} ភាគមិនទាន់ធ្វើ)។ Script ចាស់នៃភាគដែលបានជ្រើសនឹងត្រូវសរសេរជាន់ឡើងវិញ។ (បើចង់ធ្វើតែ ${todoInTarget.length} ភាគមិនទាន់ធ្វើ សូមចុច "Run 1-by-1" វិញ)`
-                            : `តើអ្នកពិតជាចង់${isOcrOnly ? 'ចាប់ Subtitle ចិន (.SRT)' : 'បកប្រែ Script'}ឡើងវិញលើ ${effectiveTargetEpisodes.length} ភាគដែលបានជ្រើសមែនទេ?`,
-                          confirmLabel: `ធ្វើឡើងវិញទាំង ${effectiveTargetEpisodes.length} ភាគ`,
-                          cancelLabel: 'បោះបង់',
-                        })
-                      : true;
-                    if (confirmed) {
-                      runSequentialStep('translate', effectiveTargetEpisodes, { ...setupOptions, force: true });
-                    }
-                  }}
-                  style={{
-                    ...ACTION_BTN_STYLE,
-                    background: 'var(--bg-elevated-panel)',
-                    border: '1px solid var(--border-subtle)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <RotateCcw size={10} />
-                  <span>ធ្វើឡើងវិញ</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="top-btn-repair-text"
-                  onClick={async () => {
-                    const brokenTextEps = effectiveTargetEpisodes.filter(
-                      (ep) => !isEpisodeOcrOnlyPending(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0
-                    );
-                    if (brokenTextEps.length === 0) {
-                      if (typeof openStudioDialog === 'function') {
-                        await openStudioDialog({
-                          showCancel: false,
-                          variant: 'info',
-                          badge: 'REPAIR',
-                          title: 'គ្មានឃ្លាអក្សរខូចទេ',
-                          message: 'គ្រប់ភាគដែលបានជ្រើសមានអត្ថបទខ្មែរត្រឹមត្រូវ 100% ហើយ។',
-                          confirmLabel: 'យល់ព្រម',
-                        });
-                      }
-                      return;
-                    }
-                    triggerSequentialWithDialogFallback('repair', brokenTextEps, setupOptions);
-                  }}
-                  style={{
-                    ...ACTION_BTN_STYLE,
-                    background: brokenTextCount > 0 ? 'rgba(245, 158, 11, 0.2)' : 'var(--bg-elevated-panel)',
-                    border: brokenTextCount > 0 ? '1px solid rgba(245, 158, 11, 0.55)' : '1px solid var(--border-subtle)',
-                    color: brokenTextCount > 0 ? '#FDE68A' : 'var(--text-secondary)',
-                  }}
-                >
-                  <Wrench size={10} />
-                  <span>{brokenTextCount > 0 ? `ជួសជុល (${brokenTextCount})` : 'ជួសជុល'}</span>
-                </button>
-              </>
-            )
-          )}
-
-          {cardStageView === 'compact' && (
-            isCompactRunning ? (
-              <button
-                type="button"
-                data-testid="top-btn-stop-compact"
-                onClick={() => stopStep('compact')}
-                style={{
-                  ...ACTION_BTN_STYLE,
-                  background: 'rgba(239, 68, 68, 0.18)',
-                  border: '1px solid rgba(239, 68, 68, 0.45)',
-                  color: '#FCA5A5',
-                }}
-              >
-                <Square size={10} fill="currentColor" />
-                <span>Stop</span>
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  data-testid="top-btn-auto-compact"
-                  onClick={async () => {
-                    const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'compact'));
-                    if (todoInTarget.length === 0) {
-                      if (typeof openStudioDialog === 'function') {
-                        await openStudioDialog({
-                          showCancel: false,
-                          variant: 'info',
-                          badge: 'COMPACT READY',
-                          title: 'គ្រប់ភាគទាំងអស់បានបម្លែង Script ខ្លីរួចរាល់ 100% ហើយ',
-                          message: `គ្រប់ភាគទាំងអស់ (${effectiveTargetEpisodes.length} ភាគ) បានបម្លែង Script ខ្លីរួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បម្លែងឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
-                          confirmLabel: 'យល់ព្រម',
-                        });
-                      }
-                      return;
-                    }
-                    runSequentialStep('compact', effectiveTargetEpisodes, setupOptions);
-                  }}
-                  style={{
-                    ...ACTION_BTN_STYLE,
-                    background: 'linear-gradient(135deg, rgba(147, 51, 234, 0.25) 0%, rgba(124, 58, 237, 0.25) 100%)',
-                    border: '1px solid rgba(168, 85, 247, 0.55)',
-                    color: '#E9D5FF',
-                  }}
-                  title={stageSummary.todo === 0 ? 'គ្រប់ភាគទាំងអស់បានបម្លែង Script ខ្លីរួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បម្លែង Script ខ្លីចំអត្ថន័យ 1-by-1'}
-                >
-                  <Play size={10} fill="currentColor" />
-                  <span>Run 1-by-1</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="top-btn-recompact"
-                  onClick={async () => {
-                    const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'compact'));
-                    const doneInTarget = effectiveTargetEpisodes.filter((ep) => checkEpisodeDoneForStage(ep, 'compact'));
-                    if (doneInTarget.length > 0 && todoInTarget.length > 0) {
-                      const confirmed = typeof openStudioDialog === 'function'
-                        ? await openStudioDialog({
-                            variant: 'warning',
-                            badge: 'RE-COMPACT',
-                            title: 'បម្លែង Script ឡើងវិញ?',
-                            message: `មាន ${doneInTarget.length} ភាគបានបម្លែងខ្លីរួចរាល់ហើយ។ តើចង់បម្លែងឡើងវិញតែ ${todoInTarget.length} ភាគដែលមិនទាន់បានបម្លែងមែនទេ?`,
-                            confirmLabel: `បម្លែងតែភាគមិនទាន់ធ្វើ (${todoInTarget.length} ភាគ)`,
-                            cancelLabel: 'បោះបង់',
-                          })
-                        : true;
-                      if (confirmed) {
-                        runSequentialStep('compact', todoInTarget, { ...setupOptions, force: true });
-                      }
-                      return;
-                    }
-                    runSequentialStep('compact', effectiveTargetEpisodes, { ...setupOptions, force: true });
-                  }}
-                  style={{
-                    ...ACTION_BTN_STYLE,
-                    background: 'var(--bg-elevated-panel)',
-                    border: '1px solid var(--border-subtle)',
-                    color: 'var(--text-primary)',
-                  }}
-                  title="បម្លែង Script ឡើងវិញគ្រប់ភាគ (Re-Compact)"
-                >
-                  <RotateCcw size={10} />
-                  <span>ធ្វើឡើងវិញ</span>
-                </button>
-              </>
-            )
-          )}
-
-          {cardStageView === 'tts' && (
-            isVoiceRunning ? (
-              <button
-                type="button"
-                data-testid="top-btn-stop-tts"
-                onClick={() => stopStep('voice')}
-                style={{
-                  ...ACTION_BTN_STYLE,
-                  background: 'rgba(239, 68, 68, 0.18)',
-                  border: '1px solid rgba(239, 68, 68, 0.45)',
-                  color: '#FCA5A5',
-                }}
-              >
-                <Square size={10} fill="currentColor" />
-                <span>Stop</span>
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  data-testid="top-btn-run-tts"
-                  onClick={async () => {
-                    const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'tts'));
-                    if (todoInTarget.length === 0) {
-                      const unfinishedEpisodes = Array.isArray(stageSummary.todoIds)
-                        ? episodes.filter((ep) => stageSummary.todoIds.includes(ep.id))
-                        : episodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'tts'));
-                      const completedSelectedCount = targetEpisodes.filter((ep) => checkEpisodeDoneForStage(ep, 'tts')).length;
-
-                      if (stageStatusFilter === 'todo' && unfinishedEpisodes.length > 0) {
-                        runSequentialStep('voice', unfinishedEpisodes, setupOptions);
-                        return;
-                      }
-
-                      if (typeof openStudioDialog === 'function') {
-                        const hasUnfinishedEpisodes = unfinishedEpisodes.length > 0;
-                        const confirmed = await openStudioDialog({
-                          showCancel: hasUnfinishedEpisodes,
-                          variant: hasUnfinishedEpisodes ? 'warning' : 'info',
-                          badge: hasUnfinishedEpisodes ? 'EPISODES REMAIN' : 'AI VOICE READY',
-                          title: hasUnfinishedEpisodes
-                            ? `${completedSelectedCount} ភាគដែលបានជ្រើសមានសំឡេងរួចរាល់`
-                            : 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ',
-                          message: hasUnfinishedEpisodes
-                            ? `សរុប ${stageSummary.total} ភាគ៖ ${stageSummary.done} ភាគមានសំឡេង AI រួចរាល់ និង ${stageSummary.todo} ភាគនៅសល់មិនទាន់ធ្វើ។ តើចង់រត់លើភាគដែលនៅសល់ទាំង ${unfinishedEpisodes.length} ភាគទេ?`
-                            : `សរុប ${stageSummary.total} ភាគ៖ ${stageSummary.done} ភាគមានសំឡេង AI រួចរាល់ និង ${stageSummary.todo} ភាគនៅសល់មិនទាន់ធ្វើ។ មិនចាំបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បង្កើតសំឡេងឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ" (Re-Voice)។`,
-                          confirmLabel: hasUnfinishedEpisodes ? `រត់ភាគមិនទាន់ធ្វើ (${unfinishedEpisodes.length})` : 'យល់ព្រម',
-                          cancelLabel: 'បោះបង់',
-                        });
-                        if (confirmed && hasUnfinishedEpisodes) {
-                          runSequentialStep('voice', unfinishedEpisodes, setupOptions);
-                        }
-                      }
-                      return;
-                    }
-                    runSequentialStep('voice', effectiveTargetEpisodes, setupOptions);
-                  }}
-                  style={{
-                    ...ACTION_BTN_STYLE,
-                    background: 'rgba(244, 114, 182, 0.16)',
-                    border: '1px solid rgba(244, 114, 182, 0.42)',
-                    color: '#F9A8D4',
-                  }}
-                  title={stageSummary.todo === 0 ? 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បង្កើតសំឡេង AI ភាគដែលមិនទាន់មាន (1-by-1)'}
-                >
-                  <Play size={10} fill="currentColor" />
-                  <span>Run 1-by-1</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="top-btn-revoice"
-                  onClick={async () => {
-                    const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'tts'));
-                    const doneInTarget = effectiveTargetEpisodes.filter((ep) => checkEpisodeDoneForStage(ep, 'tts'));
-
-                    if (doneInTarget.length > 0 && todoInTarget.length > 0) {
-                      const confirmed = typeof openStudioDialog === 'function'
-                        ? await openStudioDialog({
-                            variant: 'warning',
-                            badge: 'RE-VOICE',
-                            title: 'បង្កើតសំឡេង AI ឡើងវិញ?',
-                            message: `មាន ${doneInTarget.length} ភាគមានសំឡេងរួចរាល់ហើយ។ តើអ្នកចង់បង្កើតសំឡេងឡើងវិញតែលើ ${todoInTarget.length} ភាគដែលមិនទាន់មានសំឡេងមែនទេ?`,
-                            confirmLabel: `បង្កើតសំឡេងតែភាគមិនទាន់មាន (${todoInTarget.length} ភាគ)`,
-                            cancelLabel: 'បោះបង់',
-                          })
-                        : true;
-                      if (confirmed) {
-                        runSequentialStep('voice', todoInTarget, { ...setupOptions, force: true });
-                      }
-                      return;
-                    }
-
-                    const confirmed = typeof openStudioDialog === 'function'
-                      ? await openStudioDialog({
-                          variant: 'warning',
-                          badge: 'RE-VOICE',
-                          title: 'បង្កើតសំឡេង AI ឡើងវិញ?',
-                          message: `តើអ្នកពិតជាចង់បង្កើតសំឡេង AI ឡើងវិញលើ ${effectiveTargetEpisodes.length} ភាគនេះមែនទេ? សំឡេងចាស់នឹងត្រូវលុបចេញ ដើម្បីបង្កើតសំឡេងថ្មី ដោយរក្សាទុក Script ដដែល។`,
-                          confirmLabel: 'បង្កើតឡើងវិញ',
-                          cancelLabel: 'បោះបង់',
-                        })
-                      : true;
-                    if (confirmed) {
-                      runSequentialStep('voice', effectiveTargetEpisodes, { ...setupOptions, force: true });
-                    }
-                  }}
-                  style={{
-                    ...ACTION_BTN_STYLE,
-                    background: 'var(--bg-elevated-panel)',
-                    border: '1px solid var(--border-subtle)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <RotateCcw size={10} />
-                  <span>ធ្វើឡើងវិញ</span>
-                </button>
-              </>
-            )
-          )}
-
-          {cardStageView === 'autofit' && (
-            isAutoFitRunning ? (
-              <button
-                type="button"
-                data-testid="top-btn-stop-autofit"
-                onClick={() => stopStep('autofit')}
-                style={{
-                  ...ACTION_BTN_STYLE,
-                  background: 'rgba(239, 68, 68, 0.18)',
-                  border: '1px solid rgba(239, 68, 68, 0.45)',
-                  color: '#FCA5A5',
-                }}
-              >
-                <Square size={10} fill="currentColor" />
-                <span>Stop</span>
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  data-testid="top-btn-run-autofit"
-                  onClick={async () => {
-                    const voicedTargets = effectiveTargetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAnyVoiceAudio(ep));
-                    const todoInTarget = voicedTargets.filter((ep) => !checkEpisodeHasAutoFitReady(ep));
-                    if (voicedTargets.length === 0) {
-                      if (typeof openStudioDialog === 'function') {
-                        await openStudioDialog({
-                          showCancel: false,
-                          variant: 'info',
-                          badge: 'NO VOICE AUDIO',
-                          title: 'មិនទាន់មានភាគដែលមានសំឡេង AI សម្រាប់ Auto-Fit ទេ',
-                          message: 'សូមបង្កើតសំឡេង AI (Step 2) ជាមុនសិន មុនពេលរត់ Auto-Fit Speed។',
-                          confirmLabel: 'យល់ព្រម',
-                        });
-                      }
-                      return;
-                    }
-                    if (todoInTarget.length === 0) {
-                      if (typeof openStudioDialog === 'function') {
-                        await openStudioDialog({
-                          showCancel: false,
-                          variant: 'info',
-                          badge: 'AUTO-FIT READY',
-                          title: 'គ្រប់ភាគទាំងអស់បាន Auto-Fit Speed រួចរាល់ 100% ហើយ',
-                          message: `គ្រប់ភាគដែលមានសំឡេង (${voicedTargets.length} ភាគ) បាន Auto-Fit Speed រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់ Auto-Fit ឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
-                          confirmLabel: 'យល់ព្រម',
-                        });
-                      }
-                      return;
-                    }
-                    runSequentialStep('autofit', todoInTarget, setupOptions);
-                  }}
-                  style={{
-                    ...ACTION_BTN_STYLE,
-                    background: 'rgba(245, 158, 11, 0.16)',
-                    border: '1px solid rgba(245, 158, 11, 0.42)',
-                    color: '#FDE68A',
-                  }}
-                  title={stageSummary.todo === 0 ? 'គ្រប់ភាគទាំងអស់បាន Auto-Fit Speed រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់ Auto-Fit Speed ភាគដែលមិនទាន់បាន Fit (1-by-1)'}
-                >
-                  <Play size={10} fill="currentColor" />
-                  <span>Run 1-by-1</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="top-btn-reautofit"
-                  onClick={async () => {
-                    const voicedTargets = effectiveTargetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && checkEpisodeHasAnyVoiceAudio(ep));
-                    if (voicedTargets.length === 0) {
-                      if (typeof openStudioDialog === 'function') {
-                        await openStudioDialog({
-                          showCancel: false,
-                          variant: 'info',
-                          badge: 'NO VOICE AUDIO',
-                          title: 'មិនទាន់មានភាគដែលមានសំឡេង AI សម្រាប់ Auto-Fit ទេ',
-                          message: 'សូមបង្កើតសំឡេង AI (Step 2) ជាមុនសិន។',
-                          confirmLabel: 'យល់ព្រម',
-                        });
-                      }
-                      return;
-                    }
-                    runSequentialStep('autofit', voicedTargets, { ...setupOptions, force: true });
-                  }}
-                  style={{
-                    ...ACTION_BTN_STYLE,
-                    background: 'var(--bg-elevated-panel)',
-                    border: '1px solid var(--border-subtle)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <RotateCcw size={10} />
-                  <span>ធ្វើឡើងវិញ</span>
-                </button>
-              </>
-            )
-          )}
-
-          {cardStageView === 'demucs' && (
-            <>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                {SEPARATION_PRESET_OPTIONS.map((opt) => {
-                  const isSelected = (separationPreset || 'turbo') === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      disabled={isCleanBgmRunning}
-                      onClick={() => {
-                        try {
-                          if (typeof window !== 'undefined' && window.localStorage) {
-                            window.localStorage.setItem('dragondub_separation_preset', opt.id);
-                          }
-                        } catch {
-                          // ignore storage errors
-                        }
-                        onSeparationPresetChange?.(opt.id);
-                      }}
-                      title={opt.title}
-                      style={{
-                        height: 24,
-                        padding: '0 8px',
-                        borderRadius: 999,
-                        fontSize: '10.5px',
-                        fontWeight: isSelected ? 700 : 600,
-                        cursor: isCleanBgmRunning ? 'not-allowed' : 'pointer',
-                        opacity: isCleanBgmRunning && !isSelected ? 0.5 : 1,
-                        background: isSelected ? opt.activeBg : 'var(--bg-elevated-panel)',
-                        border: `1px solid ${isSelected ? opt.activeBorder : 'var(--border-subtle)'}`,
-                        color: isSelected ? opt.activeColor : 'var(--text-secondary)',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-              {isCleanBgmRunning ? (
-                <button
-                  type="button"
-                  data-testid="top-btn-stop-demucs"
-                  onClick={() => stopStep('clean_bgm')}
-                  style={{
-                    ...ACTION_BTN_STYLE,
-                    background: 'rgba(239, 68, 68, 0.18)',
-                    border: '1px solid rgba(239, 68, 68, 0.45)',
-                    color: '#FCA5A5',
-                  }}
+                  data-testid="top-btn-stop-all"
+                  onClick={() => stopStep('all3')}
+                  style={STOP_BTN_STYLE}
                 >
                   <Square size={10} fill="currentColor" />
                   <span>Stop</span>
@@ -902,111 +774,454 @@ export default function BatchStageFocusBar({
                 <>
                   <button
                     type="button"
-                    data-testid="top-btn-run-demucs"
-                    onClick={async () => {
-                      const todoInTarget = effectiveTargetEpisodes.filter((ep) => !checkEpisodeDoneForStage(ep, 'demucs', { separationPreset: activeDemucsPreset }));
-                      if (todoInTarget.length === 0) {
-                        if (typeof openStudioDialog === 'function') {
-                          await openStudioDialog({
-                            showCancel: false,
-                            variant: 'info',
-                            badge: 'CLEAN BGM READY',
-                            title: `គ្រប់ភាគទាំងអស់មាន Clean BGM (${activeDemucsPreset === 'fight_sfx' ? 'Fight SFX' : 'Turbo'}) រួចរាល់ 100% ហើយ`,
-                            message: `គ្រប់ភាគទាំងអស់ (${effectiveTargetEpisodes.length} ភាគ) បានបំបែកសំឡេង (${activeDemucsPreset}) រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បំបែកឡើងវិញ សូមចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
-                            confirmLabel: 'យល់ព្រម',
-                          });
-                        }
-                        return;
-                      }
-                      runSequentialStep('clean_bgm', effectiveTargetEpisodes, effectiveSetupOptions);
-                    }}
+                    data-testid="top-btn-run-all"
+                    onClick={handleRunAllPending}
                     style={{
                       ...ACTION_BTN_STYLE,
-                      background: 'rgba(16, 185, 129, 0.16)',
-                      border: '1px solid rgba(16, 185, 129, 0.42)',
-                      color: '#6EE7B7',
+                      background: 'rgba(129, 140, 248, 0.18)',
+                      border: '1px solid rgba(129, 140, 248, 0.45)',
+                      color: '#C7D2FE',
                     }}
-                    title={stageSummary.todo === 0 ? 'គ្រប់ភាគទាំងអស់មាន Clean BGM រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បំបែក Clean BGM ភាគដែលមិនទាន់មាន (1-by-1)'}
+                    title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់បានបញ្ចប់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់គ្រប់ជំហានលើភាគមិនទាន់ធ្វើ (1-by-1)'}
                   >
                     <Play size={10} fill="currentColor" />
                     <span>Run 1-by-1</span>
                   </button>
                   <button
                     type="button"
-                    data-testid="top-btn-reclean-bgm"
-                    onClick={() => {
-                      runSequentialStep('clean_bgm', effectiveTargetEpisodes, { ...effectiveSetupOptions, force: true });
+                    data-testid="top-btn-reall"
+                    disabled={redoDisabled}
+                    onClick={handleRedoAll}
+                    style={buildRedoButtonStyle(redoDisabled)}
+                    title={redoDisabled ? redoDisabledTitle : `ធ្វើឡើងវិញទាំងអស់ (Force) លើ ${redoCount} ភាគដែលបានជ្រើស`}
+                  >
+                    <RotateCcw size={10} />
+                    <span>{redoLabel}</span>
+                  </button>
+                </>
+              )
+            )}
+
+            {normalizedStage === 'translate' && (
+              (isTranslateRunning || isRepairRunning) ? (
+                <button
+                  type="button"
+                  data-testid={isRepairRunning ? 'top-btn-stop-repair' : 'top-btn-stop-translate'}
+                  onClick={() => stopStep(isRepairRunning ? 'repair' : 'translate')}
+                  style={STOP_BTN_STYLE}
+                >
+                  <Square size={10} fill="currentColor" />
+                  <span>{isRepairRunning ? 'Stop Repair' : 'Stop'}</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    data-testid="top-btn-run-translate"
+                    onClick={handleRunTranslatePending}
+                    style={{
+                      ...ACTION_BTN_STYLE,
+                      background: 'rgba(56, 189, 248, 0.16)',
+                      border: '1px solid rgba(56, 189, 248, 0.42)',
+                      color: '#7DD3FC',
+                    }}
+                    title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មាន .SRT / Script រួចរាល់ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់ Translate / ចាប់ .SRT លើភាគដែលមិនទាន់ធ្វើ (1-by-1)'}
+                  >
+                    <Play size={10} fill="currentColor" />
+                    <span>Run 1-by-1</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="top-btn-fill-missing-script"
+                    disabled={redoDisabled}
+                    onClick={handleFillMissingTranslate}
+                    style={{
+                      ...ACTION_BTN_STYLE,
+                      background: redoDisabled ? 'var(--bg-secondary-panel)' : 'rgba(16, 185, 129, 0.16)',
+                      border: redoDisabled ? '1px solid var(--border-subtle)' : '1px solid rgba(16, 185, 129, 0.48)',
+                      color: redoDisabled ? 'var(--text-dim)' : '#6EE7B7',
+                      cursor: redoDisabled ? 'not-allowed' : 'pointer',
+                      opacity: redoDisabled ? 0.5 : 1,
+                    }}
+                    title={
+                      redoDisabled
+                        ? (isBatchExecutionActive
+                          ? 'កំពុងដំណើរការ Batch — សូមរង់ចាំឱ្យចប់សិន'
+                          : 'សូមជ្រើសរើសភាគ (ទាំងអស់ ឬ បានធ្វើ) ជាមុនសិន ដើម្បីចុច បំពេញកន្លែងបាត់')
+                        : `បំពេញកន្លែងបាត់ + រក្សា Script ចាស់ + លុបឃ្លាស្ទួនស្វ័យប្រវត្តិ លើ ${redoCount} ភាគដែលបានជ្រើស (មិនសរសេរជាន់ Script ចាស់)`
+                    }
+                  >
+                    <Plus size={11} />
+                    <span>{redoCount > 0 ? `បំពេញកន្លែងបាត់ (${redoCount})` : 'បំពេញកន្លែងបាត់'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="top-btn-retranslate"
+                    disabled={redoDisabled}
+                    onClick={handleRedoTranslate}
+                    style={buildRedoButtonStyle(redoDisabled)}
+                    title={redoDisabled ? redoDisabledTitle : `បកប្រែ Script ឡើងវិញ (Force) លើ ${redoCount} ភាគដែលបានជ្រើស`}
+                  >
+                    <RotateCcw size={10} />
+                    <span>{redoLabel}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="top-btn-repair-text"
+                    onClick={async () => {
+                      const brokenTextEps = actionTargets.runBrokenTextTargets;
+                      if (brokenTextEps.length === 0) {
+                        if (typeof openStudioDialog === 'function') {
+                          await openStudioDialog({
+                            showCancel: false,
+                            variant: 'info',
+                            badge: 'REPAIR',
+                            title: 'គ្មានឃ្លាអក្សរខូចទេ',
+                            message: 'គ្រប់ភាគដែលបានជ្រើសមានអត្ថបទខ្មែរត្រឹមត្រូវ 100% ហើយ។',
+                            confirmLabel: 'យល់ព្រម',
+                          });
+                        }
+                        return;
+                      }
+                      triggerSequentialWithDialogFallback('repair', brokenTextEps, effectiveSetupOptions);
                     }}
                     style={{
                       ...ACTION_BTN_STYLE,
-                      background: 'var(--bg-elevated-panel)',
-                      border: '1px solid var(--border-subtle)',
-                      color: 'var(--text-primary)',
+                      background: brokenTextCount > 0 ? 'rgba(245, 158, 11, 0.2)' : 'var(--bg-elevated-panel)',
+                      border: brokenTextCount > 0 ? '1px solid rgba(245, 158, 11, 0.55)' : '1px solid var(--border-subtle)',
+                      color: brokenTextCount > 0 ? '#FDE68A' : 'var(--text-secondary)',
                     }}
                   >
-                    <RotateCcw size={10} />
-                    <span>ធ្វើឡើងវិញ</span>
+                    <Wrench size={10} />
+                    <span>{brokenTextCount > 0 ? `ជួសជុល (${brokenTextCount})` : 'ជួសជុល'}</span>
                   </button>
                 </>
-              )}
-            </>
-          )}
-        </div>
-      </div>
+              )
+            )}
 
-      {/* Right: Quick Select Todo + Back to All 4 Steps */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-        {stageSummary.todo > 0 && !isBatchExecutionActive && (
+            {normalizedStage === 'compact' && (
+              isCompactRunning ? (
+                <button
+                  type="button"
+                  data-testid="top-btn-stop-compact"
+                  onClick={() => stopStep('compact')}
+                  style={STOP_BTN_STYLE}
+                >
+                  <Square size={10} fill="currentColor" />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    data-testid="top-btn-auto-compact"
+                    onClick={handleRunCompactPending}
+                    style={{
+                      ...ACTION_BTN_STYLE,
+                      background: 'linear-gradient(135deg, rgba(147, 51, 234, 0.25) 0%, rgba(124, 58, 237, 0.25) 100%)',
+                      border: '1px solid rgba(168, 85, 247, 0.55)',
+                      color: '#E9D5FF',
+                    }}
+                    title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់បានបម្លែង Script ខ្លីរួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បម្លែង Script ខ្លីចំអត្ថន័យ 1-by-1'}
+                  >
+                    <Play size={10} fill="currentColor" />
+                    <span>Run 1-by-1</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="top-btn-recompact"
+                    disabled={redoDisabled}
+                    onClick={handleRedoCompact}
+                    style={buildRedoButtonStyle(redoDisabled)}
+                    title={redoDisabled ? redoDisabledTitle : `បម្លែង Script ឡើងវិញលើ ${redoCount} ភាគដែលបានជ្រើស`}
+                  >
+                    <RotateCcw size={10} />
+                    <span>{redoLabel}</span>
+                  </button>
+                </>
+              )
+            )}
+
+            {normalizedStage === 'tts' && (
+              isVoiceRunning ? (
+                <button
+                  type="button"
+                  data-testid="top-btn-stop-tts"
+                  onClick={() => stopStep('voice')}
+                  style={STOP_BTN_STYLE}
+                >
+                  <Square size={10} fill="currentColor" />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    data-testid="top-btn-run-tts"
+                    onClick={handleRunTtsPending}
+                    style={{
+                      ...ACTION_BTN_STYLE,
+                      background: 'rgba(244, 114, 182, 0.16)',
+                      border: '1px solid rgba(244, 114, 182, 0.42)',
+                      color: '#F9A8D4',
+                    }}
+                    title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បង្កើតសំឡេង AI ភាគដែលមិនទាន់មាន (1-by-1)'}
+                  >
+                    <Play size={10} fill="currentColor" />
+                    <span>Run 1-by-1</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="top-btn-revoice"
+                    disabled={redoDisabled}
+                    onClick={handleRedoTts}
+                    style={buildRedoButtonStyle(redoDisabled)}
+                    title={redoDisabled ? redoDisabledTitle : `បង្កើតសំឡេង AI ឡើងវិញ (Force) លើ ${redoCount} ភាគដែលបានជ្រើស`}
+                  >
+                    <RotateCcw size={10} />
+                    <span>{redoLabel}</span>
+                  </button>
+                </>
+              )
+            )}
+
+            {normalizedStage === 'autofit' && (
+              isAutoFitRunning ? (
+                <button
+                  type="button"
+                  data-testid="top-btn-stop-autofit"
+                  onClick={() => stopStep('autofit')}
+                  style={STOP_BTN_STYLE}
+                >
+                  <Square size={10} fill="currentColor" />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    data-testid="top-btn-run-autofit"
+                    onClick={handleRunAutoFitPending}
+                    style={{
+                      ...ACTION_BTN_STYLE,
+                      background: 'rgba(245, 158, 11, 0.16)',
+                      border: '1px solid rgba(245, 158, 11, 0.42)',
+                      color: '#FDE68A',
+                    }}
+                    title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់បាន Auto-Fit Speed រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់ Auto-Fit Speed ភាគដែលមិនទាន់បាន Fit (1-by-1)'}
+                  >
+                    <Play size={10} fill="currentColor" />
+                    <span>Run 1-by-1</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="top-btn-reautofit"
+                    disabled={redoDisabled}
+                    onClick={handleRedoAutoFit}
+                    style={buildRedoButtonStyle(redoDisabled)}
+                    title={redoDisabled ? redoDisabledTitle : `Auto-Fit Speed ឡើងវិញលើ ${redoCount} ភាគដែលបានជ្រើស`}
+                  >
+                    <RotateCcw size={10} />
+                    <span>{redoLabel}</span>
+                  </button>
+                </>
+              )
+            )}
+
+            {normalizedStage === 'demucs' && (
+              <>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                  {SEPARATION_PRESET_OPTIONS.map((opt) => {
+                    const isSelected = activeDemucsPreset === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={isCleanBgmRunning}
+                        onClick={() => {
+                          try {
+                            if (typeof window !== 'undefined' && window.localStorage) {
+                              window.localStorage.setItem('dragondub_separation_preset', opt.id);
+                            }
+                          } catch {
+                            // ignore storage errors
+                          }
+                          onSeparationPresetChange?.(opt.id);
+                        }}
+                        title={opt.title}
+                        style={{
+                          height: 24,
+                          padding: '0 8px',
+                          borderRadius: 999,
+                          fontSize: '10.5px',
+                          fontWeight: isSelected ? 700 : 600,
+                          cursor: isCleanBgmRunning ? 'not-allowed' : 'pointer',
+                          opacity: isCleanBgmRunning && !isSelected ? 0.5 : 1,
+                          background: isSelected ? opt.activeBg : 'var(--bg-elevated-panel)',
+                          border: `1px solid ${isSelected ? opt.activeBorder : 'var(--border-subtle)'}`,
+                          color: isSelected ? opt.activeColor : 'var(--text-secondary)',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {isCleanBgmRunning ? (
+                  <button
+                    type="button"
+                    data-testid="top-btn-stop-demucs"
+                    onClick={() => stopStep('clean_bgm')}
+                    style={STOP_BTN_STYLE}
+                  >
+                    <Square size={10} fill="currentColor" />
+                    <span>Stop</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="top-btn-run-demucs"
+                      onClick={handleRunDemucsPending}
+                      style={{
+                        ...ACTION_BTN_STYLE,
+                        background: 'rgba(16, 185, 129, 0.16)',
+                        border: '1px solid rgba(16, 185, 129, 0.42)',
+                        color: '#6EE7B7',
+                      }}
+                      title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មាន Clean BGM រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បំបែក Clean BGM ភាគដែលមិនទាន់មាន (1-by-1)'}
+                    >
+                      <Play size={10} fill="currentColor" />
+                      <span>Run 1-by-1</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="top-btn-reclean-bgm"
+                      disabled={redoDisabled}
+                      onClick={handleRedoDemucs}
+                      style={buildRedoButtonStyle(redoDisabled)}
+                      title={redoDisabled ? redoDisabledTitle : `បំបែក Clean BGM ឡើងវិញ (Force) លើ ${redoCount} ភាគដែលបានជ្រើស`}
+                    >
+                      <RotateCcw size={10} />
+                      <span>{redoLabel}</span>
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Right: Uniform 1-Click Selection Controls across ALL 5 tabs */}
+        <div
+          data-testid="stage-selection-controls"
+          style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}
+        >
+          <button
+            type="button"
+            data-testid="btn-select-stage-all"
+            disabled={isBatchExecutionActive || totalCount === 0}
+            onClick={onSelectStageAllEpisodes}
+            style={buildQuickSelectBtnStyle({
+              disabled: isBatchExecutionActive || totalCount === 0,
+              bg: 'rgba(56, 189, 248, 0.14)',
+              border: 'rgba(56, 189, 248, 0.42)',
+              color: '#7DD3FC',
+            })}
+            title="គ្រីសជ្រើសគ្រប់ភាគទាំងអស់ក្នុង Tab នេះ (រួមទាំងភាគបានធ្វើ — សម្រាប់ធ្វើឡើងវិញ)"
+          >
+            <CheckSquare size={11} />
+            <span>ជ្រើសទាំងអស់ (សម្រាប់ធ្វើឡើងវិញ)</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="btn-select-stage-done"
+            disabled={isBatchExecutionActive || doneCount === 0}
+            onClick={onSelectStageDoneEpisodes}
+            style={buildQuickSelectBtnStyle({
+              disabled: isBatchExecutionActive || doneCount === 0,
+              bg: 'rgba(16, 185, 129, 0.14)',
+              border: 'rgba(16, 185, 129, 0.42)',
+              color: '#6EE7B7',
+            })}
+            title="គ្រីសជ្រើសភាគដែលបានធ្វើរួចទាំងអស់ ដើម្បីចុច ធ្វើឡើងវិញ"
+          >
+            <span>ជ្រើសបានធ្វើ ({doneCount})</span>
+          </button>
+
           <button
             type="button"
             data-testid="btn-select-stage-todo"
+            disabled={isBatchExecutionActive || todoCount === 0}
             onClick={onSelectStageTodoEpisodes}
-            style={{
-              ...TAB_BASE_STYLE,
-              background: 'rgba(245, 158, 11, 0.14)',
-              border: '1px solid rgba(245, 158, 11, 0.4)',
+            style={buildQuickSelectBtnStyle({
+              disabled: isBatchExecutionActive || todoCount === 0,
+              bg: 'rgba(245, 158, 11, 0.14)',
+              border: 'rgba(245, 158, 11, 0.4)',
               color: '#FDE68A',
-            }}
-            title="ជ្រើសរើសភាគដែលមិនទាន់ធ្វើជំហាននេះទាំងអស់"
+            })}
+            title="គ្រីសជ្រើសតែភាគមិនទាន់ធ្វើ (មិនប៉ះភាគដែលធ្វើរួច)"
           >
-            <span>ជ្រើសមិនទាន់ធ្វើ ({stageSummary.todo})</span>
+            <span>ជ្រើសមិនទាន់ធ្វើ ({todoCount})</span>
           </button>
-        )}
-        <button
-          type="button"
-          data-testid="btn-exit-stage-focus"
-          onClick={onExitStageFocus}
-          style={{
-            ...TAB_BASE_STYLE,
-            background: 'var(--bg-elevated-panel)',
-            border: '1px solid var(--border-subtle)',
-            color: 'var(--text-secondary)',
-          }}
-        >
-          <span>មើលទាំង 4 ជំហាន</span>
-          <X size={12} />
-        </button>
-      </div>
 
-      {activeStepRunnerState?.status === 'failed' && activeStepRunnerState?.message && (
-        <div
-          role="alert"
-          data-testid="stage-focus-runner-error"
-          style={{
-            flexBasis: '100%',
-            marginTop: 4,
-            padding: '6px 10px',
-            borderRadius: 'var(--radius-xs)',
-            background: 'rgba(239, 68, 68, 0.14)',
-            border: '1px solid rgba(239, 68, 68, 0.42)',
-            color: '#FCA5A5',
-            fontSize: '11.5px',
-            fontWeight: 600,
-          }}
-        >
-          ⚠️ Run 1-by-1 បានឈប់៖ {activeStepRunnerState.message}
+          <button
+            type="button"
+            data-testid="btn-clear-stage-selection"
+            disabled={isBatchExecutionActive || selectedCount === 0}
+            onClick={onClearStageSelection}
+            style={buildQuickSelectBtnStyle({
+              disabled: isBatchExecutionActive || selectedCount === 0,
+              bg: 'var(--bg-elevated-panel)',
+              border: 'var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            })}
+            title="ដកការគ្រីសជ្រើសរើសទាំងអស់"
+          >
+            <EmptySquare size={11} />
+            <span>ដកការជ្រើស</span>
+          </button>
+
+          {normalizedStage !== 'all' && (
+            <button
+              type="button"
+              data-testid="btn-exit-stage-focus"
+              onClick={onExitStageFocus}
+              style={{
+                ...TAB_BASE_STYLE,
+                background: 'var(--bg-elevated-panel)',
+                border: '1px solid var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <span>មើលទាំង 4 ជំហាន</span>
+              <X size={12} />
+            </button>
+          )}
         </div>
-      )}
+
+        {activeStepRunnerState?.status === 'failed' && activeStepRunnerState?.message && (
+          <div
+            role="alert"
+            data-testid="stage-focus-runner-error"
+            style={{
+              flexBasis: '100%',
+              marginTop: 4,
+              padding: '6px 10px',
+              borderRadius: 'var(--radius-xs)',
+              background: 'rgba(239, 68, 68, 0.14)',
+              border: '1px solid rgba(239, 68, 68, 0.42)',
+              color: '#FCA5A5',
+              fontSize: '11.5px',
+              fontWeight: 600,
+            }}
+          >
+            ⚠️ Run 1-by-1 បានឈប់៖ {activeStepRunnerState.message}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

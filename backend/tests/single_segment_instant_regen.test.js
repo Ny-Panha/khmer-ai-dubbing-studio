@@ -379,4 +379,228 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
     assert.equal(stopped, 1, "Active BufferSourceNode for superseded clip must stop immediately");
     assert.equal(scheduler.scheduledNodes.has("5"), false, "Superseded scheduled node must be removed for instant reschedule");
   });
+
+  it("6. Delivery toggle (ក្នុងចិត្ត / inner_thought) invalidates cache cleanly and applies warm 3-tap reverb", async () => {
+    const crypto = require("node:crypto");
+    const { spawnSync } = require("node:child_process");
+    const { FFMPEG_PATH } = require("../services/ffmpeg/ffmpegProbeAndFrames");
+    const { applyInnerThoughtAudioEffect } = require("../services/ffmpeg/ffmpegAudioMixAndDucking");
+    const { buildEffectConfigKey } = require("../services/ttsService");
+    const { resolveInnerThoughtEffectConfig } = require("../models/segmentModel");
+
+    const toggleSrc = fs.readFileSync(path.join(REPO_ROOT, "frontend/src/hooks/audio-dubbing/useDeliveryToggle.js"), "utf8");
+    assert.ok(toggleSrc.includes("new CustomEvent('segment-audio-updated'"), "useDeliveryToggle must notify WebAudioScheduler/HTMLAudio pool on switch");
+    assert.ok(toggleSrc.includes("replaceCacheBuster("), "useDeliveryToggle must attach/refresh ?t= cache-buster on delivery switch");
+    assert.ok(!toggleSrc.includes("firstTruthy(cachedTargetVariant.audioPath, targetSeg.audioPath)"), "Cache hit must never fall back to prior out_loud audioPath");
+
+    const handlerSrc = fs.readFileSync(path.join(REPO_ROOT, "backend/routes/audio/ttsSingleSegmentHandler.js"), "utf8");
+    assert.ok(handlerSrc.includes("resolveInnerThoughtEffectConfig"), "ttsSingleSegmentHandler must upgrade/normalize legacy effectConfig");
+
+    assert.deepEqual(
+      resolveInnerThoughtEffectConfig({ inGain: 0.85, outGain: 0.75, delays: "40|90", decays: "0.3|0.15" }),
+      { inGain: 0.78, outGain: 0.85, delays: "70|150|240", decays: "0.42|0.28|0.15" }
+    );
+    assert.equal(
+      buildEffectConfigKey("inner_thought", "inner_thought_reverb", null),
+      "inner_thought_reverb_0.78_0.85_70|150|240_0.42|0.28|0.15"
+    );
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dd_thought_reverb_"));
+    try {
+      const dryPath = path.join(tmpDir, "dry.mp3");
+      const thoughtPath = path.join(tmpDir, "thought.mp3");
+      const synth = spawnSync(FFMPEG_PATH, [
+        "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.8",
+        "-ar", "24000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "48k", dryPath,
+      ], { windowsHide: true });
+      assert.equal(synth.status, 0);
+
+      const res = await applyInnerThoughtAudioEffect({ inputAudioPath: dryPath, outputPath: thoughtPath });
+      assert.equal(res.effect, "inner_thought_reverb");
+      assert.deepEqual(res.effectConfig, { inGain: 0.78, outGain: 0.85, delays: "70|150|240", decays: "0.42|0.28|0.15" });
+      assert.ok(res.duration > 0.85, "Inner thought reverb should include trailing echo tail");
+      const dryHash = crypto.createHash("sha256").update(fs.readFileSync(dryPath)).digest("hex");
+      const thoughtHash = crypto.createHash("sha256").update(fs.readFileSync(thoughtPath)).digest("hex");
+      assert.notEqual(thoughtHash, dryHash, "Effected inner_thought file must differ from dry input");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("7. 0ms delivery toggle never triggers TTS when valid audio exists, avoids double-reverb on _thought_, and matches export FFmpeg parity", async () => {
+    const crypto = require("node:crypto");
+    const { spawnSync } = require("node:child_process");
+    const { FFMPEG_PATH } = require("../services/ffmpeg/ffmpegProbeAndFrames");
+    const {
+      isPreBakedThoughtAudioPath,
+      shouldApplyInnerThoughtEffectToSegment,
+      buildSegmentMixFilterChain,
+      createSynchronizedNarrationAudio,
+    } = require("../services/ffmpeg/ffmpegAudioMixAndDucking");
+    const { computeMasterAudioSignature } = require("../services/ttsService");
+    const { applyUpdateSegmentsOp } = require("../services/episode/episodeTimelineOps");
+    const { applySafeDiskHydration } = require("../services/episode/episodeHydration");
+    const { inspectEpisodeExportReadiness } = require("../services/batchExportService");
+    const { uploadsDir } = require("../utils/pathUtils");
+
+    // 7a. Verify frontend 0ms toggle & Web Audio wiring guards
+    const toggleSrc = fs.readFileSync(path.join(REPO_ROOT, "frontend/src/hooks/audio-dubbing/useDeliveryToggle.js"), "utf8");
+    const proxyHookSrc = fs.readFileSync(path.join(REPO_ROOT, "frontend/src/hooks/useProxyPreview.js"), "utf8");
+    assert.ok(toggleSrc.includes("hasValidReusableAudioForDelivery"), "useDeliveryToggle must reuse valid audio in 0ms without calling Edge-TTS");
+    assert.ok(toggleSrc.includes("resolveDryAudioFieldsForOutLoud"), "useDeliveryToggle must resolve dry audio fields without Edge-TTS when leaving legacy _thought_");
+    assert.ok(toggleSrc.includes("deliveryOnly: true"), "useDeliveryToggle must signal deliveryOnly hot-swap to keep decoded WebAudio buffers warm");
+    assert.ok(toggleSrc.includes("setFullAudioUrl?.(null)"), "useDeliveryToggle must clear stale baked master URL on 0ms toggle");
+    assert.ok(proxyHookSrc.includes("'deliveryType'") && proxyHookSrc.includes("'audioEffect'"), "useProxyPreview must track deliveryType and audioEffect");
+
+    // 7b. Backend filter chain & double-reverb guard
+    assert.equal(isPreBakedThoughtAudioPath("/tmp/seg_1_thought_abc.mp3"), true);
+    assert.equal(isPreBakedThoughtAudioPath("/tmp/seg_1_km-KH-PisethNeural.mp3"), false);
+    assert.equal(
+      shouldApplyInnerThoughtEffectToSegment({
+        deliveryType: "inner_thought",
+        audioEffect: "inner_thought_reverb",
+        audioPath: "/tmp/seg_1_km-KH-PisethNeural.mp3",
+      }),
+      true
+    );
+    assert.equal(
+      shouldApplyInnerThoughtEffectToSegment({
+        deliveryType: "inner_thought",
+        audioEffect: "inner_thought_reverb",
+        audioPath: "/tmp/seg_1_km-KH-PisethNeural_thought_abc.mp3",
+      }),
+      false,
+      "Pre-baked _thought_ audio file must NOT be double-reverbed in mix/export"
+    );
+
+    const dryThoughtChain = buildSegmentMixFilterChain({
+      startSec: 1.0,
+      durSec: 1.5,
+      deliveryType: "inner_thought",
+      audioEffect: "inner_thought_reverb",
+      audioPath: "/tmp/seg_1_dry.mp3",
+    }, null, 1000, null);
+    assert.ok(dryThoughtChain.includes("highpass=f=220"), "Dry inner_thought mix chain must apply 220Hz highpass");
+    assert.ok(dryThoughtChain.includes("lowpass=f=5400"), "Dry inner_thought mix chain must apply 5400Hz lowpass");
+    assert.ok(dryThoughtChain.includes("aecho=0.78:0.85:70|150|240:0.42|0.28|0.15"), "Dry inner_thought mix chain must match 70/150/240ms reverb");
+
+    const preBakedChain = buildSegmentMixFilterChain({
+      startSec: 1.0,
+      durSec: 1.5,
+      deliveryType: "inner_thought",
+      audioEffect: "inner_thought_reverb",
+      audioPath: "/tmp/seg_1_thought_already.mp3",
+    }, null, 1000, null);
+    assert.ok(!preBakedChain.includes("aecho="), "Pre-baked _thought_ file must skip aecho in mix chain");
+
+    // 7c. Real FFmpeg master narration export parity on dry out_loud vs dry inner_thought
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "dd_export_parity_"));
+    const testSeriesId = `parity_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const seriesUploadsDir = path.join(uploadsDir, "projects", testSeriesId);
+    const epAudioDir = path.join(seriesUploadsDir, "episodes", "ep_1", "audio");
+    const epVideoDir = path.join(seriesUploadsDir, "episodes", "ep_1", "videos");
+
+    try {
+      const drySegPath = path.join(tmpRoot, "seg_1_km-KH-PisethNeural.mp3");
+      const synth = spawnSync(FFMPEG_PATH, [
+        "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6",
+        "-ar", "24000", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "48k", drySegPath,
+      ], { windowsHide: true });
+      assert.equal(synth.status, 0);
+
+      const mixLoudPath = path.join(tmpRoot, "mix_out_loud.mp3");
+      const mixThoughtPath = path.join(tmpRoot, "mix_inner_thought.mp3");
+      await createSynchronizedNarrationAudio([{
+        id: 1,
+        audioStartSec: 0,
+        startSec: 0,
+        audioDurationSec: 0.6,
+        deliveryType: "out_loud",
+        audioEffect: "none",
+        audioPath: drySegPath,
+      }], mixLoudPath);
+      await createSynchronizedNarrationAudio([{
+        id: 1,
+        audioStartSec: 0,
+        startSec: 0,
+        audioDurationSec: 0.6,
+        deliveryType: "inner_thought",
+        audioEffect: "inner_thought_reverb",
+        audioPath: drySegPath,
+      }], mixThoughtPath);
+
+      const loudHash = crypto.createHash("sha256").update(fs.readFileSync(mixLoudPath)).digest("hex");
+      const thoughtHash = crypto.createHash("sha256").update(fs.readFileSync(mixThoughtPath)).digest("hex");
+      assert.notEqual(thoughtHash, loudHash, "FFmpeg synchronized mix must apply reverb onto dry inner_thought audio");
+
+      // 7d. Master signature, timeline op invalidation, hydration & batch export parity
+      const segLoud = {
+        id: 1,
+        _uid: "seg_1",
+        audioStartSec: 0,
+        startSec: 0,
+        audioDurationSec: 0.6,
+        khmerText: "សួស្តី",
+        khmerVoiceId: "km-KH-PisethNeural",
+        deliveryType: "out_loud",
+        audioEffect: "none",
+        audioPath: drySegPath,
+      };
+      const segThought = {
+        ...segLoud,
+        deliveryType: "inner_thought",
+        audioEffect: "inner_thought_reverb",
+      };
+      const sigLoud = computeMasterAudioSignature([segLoud]);
+      const sigThought = computeMasterAudioSignature([segThought]);
+      assert.notEqual(sigThought, sigLoud, "computeMasterAudioSignature must reflect delivery toggle");
+
+      // Simulate persisted out_loud master narration + 0ms delivery toggle -> hydration & batch export reject stale master
+      fs.mkdirSync(epAudioDir, { recursive: true });
+      fs.mkdirSync(epVideoDir, { recursive: true });
+      const epSegPath = path.join(epAudioDir, "ep_1_seg_1_km-KH-PisethNeural.mp3");
+      const epMasterPath = path.join(epAudioDir, "ep_1_narration_khmer.mp3");
+      const epVideoPath = path.join(epVideoDir, "ep_1_source.mp4");
+      fs.copyFileSync(drySegPath, epSegPath);
+      fs.copyFileSync(mixLoudPath, epMasterPath);
+      fs.writeFileSync(`${epMasterPath}.sig`, sigLoud, "utf8");
+      fs.writeFileSync(epVideoPath, "dummy_video", "utf8");
+
+      const ep = {
+        id: "ep_1",
+        episodeNumber: 1,
+        sourceVideoPath: epVideoPath,
+        audioGenerated: true,
+        hasAudio: true,
+        fullAudioUrl: `/uploads/projects/${testSeriesId}/episodes/ep_1/audio/ep_1_narration_khmer.mp3`,
+        fullAudioPath: epMasterPath,
+        masterAudioSignature: sigLoud,
+        scriptData: {
+          updatedAt: 100,
+          segments: [{ ...segLoud, audioPath: epSegPath, audioFile: path.basename(epSegPath) }],
+        },
+      };
+
+      const opRes = applyUpdateSegmentsOp(
+        ep,
+        [{ ...segThought, audioPath: epSegPath, audioFile: path.basename(epSegPath) }],
+        (prevTs) => Math.max(Date.now(), Number(prevTs || 0) + 1)
+      );
+      assert.ok(opRes.updatedAt > 100);
+      assert.equal(ep.fullAudioUrl, null, "Delivery toggle persistence must clear stale master fullAudioUrl");
+      assert.equal(ep.fullAudioPath, null, "Delivery toggle persistence must clear stale master fullAudioPath");
+      assert.equal(ep.masterAudioSignature, null, "Delivery toggle persistence must invalidate masterAudioSignature");
+
+      applySafeDiskHydration(ep, testSeriesId, seriesUploadsDir);
+      assert.equal(ep.fullAudioPath, null, "Hydration must NOT re-attach stale master narration after delivery toggle");
+
+      const readiness = inspectEpisodeExportReadiness(testSeriesId, ep, 0);
+      assert.equal(readiness.hasVideo, true);
+      assert.equal(readiness.hasVoice, true);
+      assert.equal(readiness.masterAudioPath, null, "Batch export must discard stale pre-toggle master MP3 and render segments with FFmpeg reverb");
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(seriesUploadsDir, { recursive: true, force: true });
+    }
+  });
 });

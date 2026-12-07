@@ -51,7 +51,7 @@ export default function DubbingStepButton({
     if (!singleEp) return false;
     if (step === 'translate') return checkEpisodeHasScript(singleEp);
     if (step === 'voice') {
-      const hasAudio = checkEpisodeHasAudioReady(singleEp, null, null) && !singleEp.audioOutdated;
+      const hasAudio = checkEpisodeHasAudioReady(singleEp, null, null);
       if (!hasAudio) return false;
       const segs = singleEp.scriptData?.segments || [];
       const hasUnresolved = segs.some((s) => {
@@ -68,7 +68,6 @@ export default function DubbingStepButton({
       return (
         checkEpisodeHasScript(singleEp) &&
         checkEpisodeHasAudioReady(singleEp, null, null) &&
-        !singleEp.audioOutdated &&
         checkEpisodeHasDemucsReady(singleEp, null, null)
       );
     }

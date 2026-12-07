@@ -5,8 +5,9 @@ const {
   ensureProjectDirs,
   resolveMediaFileAsync,
 } = require("../../utils/pathUtils");
+const { isAudioRefForEpisode } = require("../../services/episode/episodeAudioPreserve");
 const { isSegmentMuted } = require("../../models/segmentModel");
-const { SUPPORTED_VOICES, getSupportedVoices } = require("../../services/ttsService");
+const { SUPPORTED_VOICES, getSupportedVoices, computeMasterAudioSignature } = require("../../services/ttsService");
 const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
 const { createSynchronizedNarrationAudio, parseTimeToSec } = require("../../services/ffmpegService");
 const { withSeriesMetadataLock, updateSeriesMetadataAsync } = require("../../services/episodeService");
@@ -23,10 +24,15 @@ function resolveSyncSegmentStartSec(seg, idx) {
   return parseTimeToSec(seg.audioStart ?? seg.start, idx * 4);
 }
 
-async function resolveSingleSyncableSegment(seg, idx) {
-  const mediaRef = firstTruthy(seg.audioFile, seg.audioPath, seg.audioUrl ? path.basename(seg.audioUrl) : null);
-  const foundAudioPath = await resolveMediaFileAsync(mediaRef);
-  if (!foundAudioPath) return null;
+async function resolveSingleSyncableSegment(seg, idx, scope = {}) {
+  const { seriesId = null, episodeId = null } = scope || {};
+  if ((seg.audioUrl && !isAudioRefForEpisode(seg.audioUrl, episodeId, seriesId)) ||
+      (seg.audioPath && !isAudioRefForEpisode(seg.audioPath, episodeId, seriesId))) {
+    return null;
+  }
+  const mediaRef = firstTruthy(seg.audioPath, seg.audioUrl, seg.audioFile);
+  const foundAudioPath = await resolveMediaFileAsync(mediaRef, { seriesId, episodeId });
+  if (!foundAudioPath || !isAudioRefForEpisode(foundAudioPath, episodeId, seriesId)) return null;
   try {
     if (!(await fs.promises.stat(foundAudioPath)).isFile()) return null;
   } catch (err) {
@@ -39,22 +45,43 @@ async function resolveSingleSyncableSegment(seg, idx) {
     audioPath: foundAudioPath,
     audioStartSec: secVal,
     startSec: secVal,
+    endSec: typeof seg.endSec === "number" && Number.isFinite(seg.endSec) ? seg.endSec : undefined,
+    renderedEnd: typeof seg.renderedEnd === "number" && Number.isFinite(seg.renderedEnd) ? seg.renderedEnd : undefined,
     audioEndSec: typeof seg.audioEndSec === "number" ? seg.audioEndSec : undefined,
     audioDurationSec: firstTruthy(seg.audioDurationSec, seg.audioDuration, 2.5),
+    finalAudioDuration: typeof seg.finalAudioDuration === "number" && Number.isFinite(seg.finalAudioDuration) ? seg.finalAudioDuration : undefined,
     audioOffset: typeof seg.audioOffset === "number" && !isNaN(seg.audioOffset) ? seg.audioOffset : 0,
     audioTrimmed: Boolean(seg.audioTrimmed),
+    userTrimmed: Boolean(seg.userTrimmed),
+    audioTrimEndSec: typeof seg.audioTrimEndSec === "number" && Number.isFinite(seg.audioTrimEndSec) ? seg.audioTrimEndSec : undefined,
+    speed: seg.speed ?? undefined,
+    appliedSpeed: typeof seg.appliedSpeed === "number" && Number.isFinite(seg.appliedSpeed) ? seg.appliedSpeed : undefined,
+    audioFileSpeed: typeof seg.audioFileSpeed === "number" && Number.isFinite(seg.audioFileSpeed) ? seg.audioFileSpeed : undefined,
   };
 }
 
 function buildSyncFingerprint(syncSegs) {
   return crypto.createHash("sha256")
     .update(JSON.stringify(syncSegs.map((s) => ({
+      v: "v2_clamp",
       id: s.id,
       t: s.audioStartSec,
+      end: typeof s.endSec === "number" && Number.isFinite(s.endSec) ? s.endSec : null,
+      rend: typeof s.renderedEnd === "number" && Number.isFinite(s.renderedEnd) ? s.renderedEnd : null,
       e: s.audioEndSec,
       dur: s.audioDurationSec,
+      fdur: s.finalAudioDuration ?? null,
       trimmed: Boolean(s.audioTrimmed),
+      utrimmed: Boolean(s.userTrimmed),
+      te: s.audioTrimEndSec ?? s.trimEnd ?? null,
       p: s.audioPath,
+      d: s.deliveryType || "out_loud",
+      eff: s.audioEffect || "none",
+      ec: s.effectConfig || null,
+      sp: s.speed ?? null,
+      asp: s.appliedSpeed ?? null,
+      fsp: s.audioFileSpeed ?? null,
+      off: s.audioOffset ?? 0,
     }))))
     .digest("hex")
     .slice(0, 16);
@@ -92,6 +119,17 @@ function mergeSyncedSegmentFields(existing, updated) {
     audioStartSec: pickNumberField(updated.audioStartSec, existing.audioStartSec),
     audioEndSec: pickNumberField(updated.audioEndSec, existing.audioEndSec),
     audioDurationSec: pickNumberField(updated.audioDurationSec, existing.audioDurationSec),
+    audioDuration: pickNumberField(updated.audioDuration, existing.audioDuration),
+    finalAudioDuration: pickNumberField(updated.finalAudioDuration, existing.finalAudioDuration),
+    speed: pickDefinedField(updated.speed, existing.speed),
+    appliedSpeed: pickNumberField(updated.appliedSpeed, existing.appliedSpeed),
+    audioFileSpeed: pickNumberField(updated.audioFileSpeed, existing.audioFileSpeed),
+    audioFileDurationSec: pickNumberField(updated.audioFileDurationSec, existing.audioFileDurationSec),
+    baseAudioDurationSec: pickNumberField(updated.baseAudioDurationSec, existing.baseAudioDurationSec),
+    rawAudioDurationSec: pickNumberField(updated.rawAudioDurationSec, existing.rawAudioDurationSec),
+    naturalAudioDuration: pickNumberField(updated.naturalAudioDuration, existing.naturalAudioDuration),
+    rawAudioDur: pickNumberField(updated.rawAudioDur, existing.rawAudioDur),
+    originalAudioDuration: pickNumberField(updated.originalAudioDuration, existing.originalAudioDuration),
     sourceStartSec: pickNumberField(updated.sourceStartSec, existing.sourceStartSec),
     sourceEndSec: pickNumberField(updated.sourceEndSec, existing.sourceEndSec),
     start: pickDefinedField(updated.start, existing.start),
@@ -108,6 +146,13 @@ function mergeSyncedSegmentFields(existing, updated) {
     userTrimmed: updated.userTrimmed !== undefined ? Boolean(updated.userTrimmed) : existing.userTrimmed,
     audioOverrun: Boolean(updated.audioOverrun),
     userShifted: Boolean(updated.userShifted),
+    deliveryType: pickDefinedField(updated.deliveryType, existing.deliveryType),
+    audioEffect: pickDefinedField(updated.audioEffect, existing.audioEffect),
+    effectConfig: pickDefinedField(updated.effectConfig, existing.effectConfig),
+    effectConfigKey: pickDefinedField(updated.effectConfigKey, existing.effectConfigKey),
+    deliveryOverride: pickDefinedField(updated.deliveryOverride, existing.deliveryOverride),
+    deliveryConfidence: pickDefinedField(updated.deliveryConfidence, existing.deliveryConfidence),
+    deliveryReviewNeeded: pickDefinedField(updated.deliveryReviewNeeded, existing.deliveryReviewNeeded),
   };
   if (updated.overrunRatio !== undefined) merged.overrunRatio = updated.overrunRatio;
   else delete merged.overrunRatio;
@@ -193,7 +238,8 @@ async function handleSyncAudio(req, res) {
 
     const { audioDir, cleanName, cleanSeries, cleanEpisode, isEpisode } = resolveSyncDirectories(req.body, segments);
     const activeSegments = segments.filter((s) => !shouldSkipNonSpeechTts(s) && !isSegmentMuted(s));
-    const syncSegs = (await Promise.all(activeSegments.map(resolveSingleSyncableSegment))).filter(Boolean);
+    const syncScope = { seriesId: cleanSeries, episodeId: isEpisode ? cleanEpisode : null };
+    const syncSegs = (await Promise.all(activeSegments.map((s, idx) => resolveSingleSyncableSegment(s, idx, syncScope)))).filter(Boolean);
 
     const fullAudioFilename = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanName}_narration_khmer.mp3`;
     const fullAudioPath = path.join(audioDir, fullAudioFilename);
@@ -245,11 +291,18 @@ async function handleSyncAudio(req, res) {
     const syncPromise = (async () => {
       console.log(`[Sync Audio] Re-syncing ${syncSegs.length} audio clips in ${cleanSeries}${epTag}/audio (Fingerprint: ${fingerprint})...`);
       await createSynchronizedNarrationAudio(syncSegs, fullAudioPath);
+      const masterSig = computeMasterAudioSignature(syncSegs);
+      if (masterSig) {
+        try {
+          await fs.promises.writeFile(`${fullAudioPath}.sig`, masterSig, "utf8");
+        } catch (_err) {}
+      }
       await writeMasterSyncSidecar(metaPath, {
         seriesId: cleanSeries,
         episodeId: cleanEpisode,
         isEpisode,
         fingerprint,
+        masterAudioSignature: masterSig || null,
         segmentCount: syncSegs.length,
         syncedAt: Date.now(),
       });

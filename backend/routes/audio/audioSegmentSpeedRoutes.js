@@ -6,6 +6,7 @@ const {
   resolveMediaFile,
 } = require("../../utils/pathUtils");
 const { isSegmentMuted, getSegmentKhmerText } = require("../../models/segmentModel");
+const { promoteNonCollidingClipsToMainTrack } = require("../../utils/autoFitPlacement");
 const { computeTextSha256, verifyAudioFileProvenance } = require("../../services/ttsService");
 const { parseTimeToSec, getMediaDuration } = require("../../services/ffmpegService");
 const { createExactAudioSpeedVariant } = require("../../services/segmentSpeedService");
@@ -162,7 +163,8 @@ async function handleMetadataOnlySpeedUpdate(ctx) {
 
       const updatedSegment = computeMetadataOnlySpeedSegment(latestSegment, speed, sourceSnap.audioRef);
       latestSegments[latestIndex] = updatedSegment;
-      responseSegment = updatedSegment;
+      promoteNonCollidingClipsToMainTrack(latestSegments);
+      responseSegment = latestSegments[latestIndex];
       markEpisodeAudioAndRenderStale(latestEpisode);
       return true;
     });
@@ -314,7 +316,8 @@ async function persistRetimedSegmentLocked(params) {
 
       const merged = mergeRetimedFieldsIntoLatest(latestSegment, updatedSegment, latestSegments, latestIndex, params);
       latestSegments[latestIndex] = merged;
-      responseSegment = merged;
+      promoteNonCollidingClipsToMainTrack(latestSegments);
+      responseSegment = latestSegments[latestIndex];
       markEpisodeAudioAndRenderStale(latestEpisode);
       return true;
     });

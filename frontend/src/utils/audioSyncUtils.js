@@ -38,35 +38,99 @@ export function normalizeKhmerVolume(value, fallback = 1) {
   return Number.isFinite(volume) ? Math.min(3, Math.max(0, volume)) : fallback;
 }
 
+function safeDecodeScopeUrl(val) {
+  if (typeof val !== 'string') return '';
+  try {
+    return val.includes('%') ? decodeURIComponent(val) : val;
+  } catch (_err) {
+    return val;
+  }
+}
+
+function normalizeScopeToken(val) {
+  return safeDecodeScopeUrl(String(val || '')).trim().replace(/[<>:"/\\|?*]/g, '_');
+}
+
+export function isAudioUrlForEpisodeScope(url, seriesId = null, episodeId = null) {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  const norm = safeDecodeScopeUrl(trimmed).split('?')[0].split('#')[0].replace(/\\/g, '/');
+
+  if (seriesId) {
+    const projMatch = norm.match(/(?:^|\/)projects\/([^/]+)(?:\/|$)/i);
+    if (projMatch && projMatch[1]) {
+      if (normalizeScopeToken(projMatch[1]) !== normalizeScopeToken(seriesId)) {
+        return false;
+      }
+    }
+  }
+
+  if (episodeId) {
+    const epMatch = norm.match(/(?:^|\/)episodes\/([^/]+)(?:\/|$)/i);
+    if (epMatch && epMatch[1]) {
+      if (normalizeScopeToken(epMatch[1]) !== normalizeScopeToken(episodeId)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 export function resolveSegmentAudioUrl(segment, seriesId = null, episodeId = null) {
-  const ref = [segment?.audioUrl, segment?.rawAudioPath, segment?.audioPath, segment?.rawAudioFile, segment?.audioFile]
-    .find((value) => typeof value === 'string' && value.trim());
-  if (!ref) return null;
+  const candidates = [segment?.audioUrl, segment?.audioPath, segment?.audioFile, segment?.rawAudioPath, segment?.rawAudioFile]
+    .filter((value) => typeof value === 'string' && value.trim());
+  if (candidates.length === 0) return null;
 
+  // Reject immediately if any explicit URL/path on the segment belongs to a different series or episode
+  for (const explicit of [segment?.audioUrl, segment?.audioPath, segment?.rawAudioPath]) {
+    if (typeof explicit === 'string' && explicit.trim() && !isAudioUrlForEpisodeScope(explicit, seriesId, episodeId)) {
+      return null;
+    }
+  }
+
+  const ref = candidates[0];
   const value = ref.trim();
-  if (/^https?:\/\//i.test(value)) return resolveMediaUrl(value);
-
-  const normalized = value.replace(/\\/g, '/');
-  const uploadsMarker = normalized.toLowerCase().lastIndexOf('/uploads/');
-  if (uploadsMarker >= 0) return resolveMediaUrl(normalized.slice(uploadsMarker));
-  if (normalized.toLowerCase().startsWith('/uploads/')) return resolveMediaUrl(normalized);
-  if (/^[a-z]:\//i.test(normalized)) return null;
-  if (normalized.startsWith('/')) return null;
-  if (normalized.startsWith('uploads/')) return resolveMediaUrl(`/${normalized}`);
-
-  if (seriesId && episodeId && !normalized.includes('/')) {
-    return resolveMediaUrl(`/uploads/projects/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/audio/${normalized}`);
+  let resolvedUrl = null;
+  if (/^https?:\/\//i.test(value)) {
+    resolvedUrl = resolveMediaUrl(value);
+  } else {
+    const normalized = value.replace(/\\/g, '/');
+    const uploadsMarker = normalized.toLowerCase().lastIndexOf('/uploads/');
+    if (uploadsMarker >= 0) resolvedUrl = resolveMediaUrl(normalized.slice(uploadsMarker));
+    else if (normalized.toLowerCase().startsWith('/uploads/')) resolvedUrl = resolveMediaUrl(normalized);
+    else if (/^[a-z]:\//i.test(normalized)) return null;
+    else if (normalized.startsWith('/')) return null;
+    else if (normalized.startsWith('uploads/')) resolvedUrl = resolveMediaUrl(`/${normalized}`);
+    else if (seriesId && episodeId && !normalized.includes('/')) {
+      resolvedUrl = resolveMediaUrl(`/uploads/projects/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/audio/${normalized}`);
+    } else if (seriesId && episodeId && normalized.startsWith('audio/')) {
+      resolvedUrl = resolveMediaUrl(`/uploads/projects/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/${normalized}`);
+    } else {
+      resolvedUrl = resolveMediaUrl(`/uploads/${normalized}`);
+    }
   }
-  if (seriesId && episodeId && normalized.startsWith('audio/')) {
-    return resolveMediaUrl(`/uploads/projects/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/${normalized}`);
+
+  if (!resolvedUrl || !isAudioUrlForEpisodeScope(resolvedUrl, seriesId, episodeId)) {
+    return null;
   }
-  return resolveMediaUrl(`/uploads/${normalized}`);
+  return resolvedUrl;
+}
+
+export function isSegmentAudioOutdated(segment) {
+  return Boolean(segment && (segment.audioOutdated === true || segment.ttsStatus === 'outdated'));
 }
 
 export function getEpisodeAudioPlaybackPlan({
   audioBaked = false,
   segments = [],
   audioGenerated = false,
+  audioOutdated = false,
+  isAudioOutdated = false,
+  masterAudioStale = false,
+  masterAudioSignature = undefined,
+  expectedMasterSignature = undefined,
   fullAudioUrl = null,
   seriesId = null,
   episodeId = null,
@@ -86,34 +150,57 @@ export function getEpisodeAudioPlaybackPlan({
     );
     return Boolean(text || hasAudioRef || Number(segment?.audioDurationSec) > 0 || Number(segment?.finalAudioDuration) > 0);
   });
+  const hasOutdatedSpokenSegments = spokenSegments.some(isSegmentAudioOutdated);
   const hasMissingSegmentAudio = activeSegments.some((segment) => segment?.audioFileMissing);
   const segmentAudioUrls = activeSegments
-    .filter((segment) => !segment?.audioFileMissing)
+    .filter((segment) => !segment?.audioFileMissing && !isSegmentAudioOutdated(segment))
     .map((segment) => ({ segment, url: resolveSegmentAudioUrl(segment, seriesId, episodeId) }))
     .filter(({ url }) => url);
   const validSpokenSegments = spokenSegments
-    .filter((segment) => !segment?.audioFileMissing && Boolean(resolveSegmentAudioUrl(segment, seriesId, episodeId)));
+    .filter((segment) => !segment?.audioFileMissing && !isSegmentAudioOutdated(segment) && Boolean(resolveSegmentAudioUrl(segment, seriesId, episodeId)));
   const hasUnlinkedSpokenSegments = spokenSegments.length > 0 && validSpokenSegments.length < spokenSegments.length;
-  const hasMasterNarration = Boolean(fullAudioUrl) && (Boolean(audioGenerated) || Boolean(fullAudioUrl));
+  // Never play a stale or cross-series master narration file
+  const scopedFullAudioUrl = (fullAudioUrl && isAudioUrlForEpisodeScope(fullAudioUrl, seriesId, episodeId))
+    ? fullAudioUrl
+    : null;
+  const isMasterOutdated = Boolean(audioOutdated || isAudioOutdated || masterAudioStale || hasOutdatedSpokenSegments || masterAudioSignature === null || (expectedMasterSignature && masterAudioSignature !== expectedMasterSignature));
+  const hasMasterNarration = !isMasterOutdated && Boolean(scopedFullAudioUrl) && (Boolean(audioGenerated) || Boolean(scopedFullAudioUrl));
 
   // Prefer Master Narration (fullAudioUrl) whenever it exists and any spoken segment is missing/unlinked
   // so Studio Live Preview matches Export 100% instead of playing 2/123 clips and silencing the other 121.
   if (hasMasterNarration && (hasMissingSegmentAudio || hasUnlinkedSpokenSegments)) {
-    return { mode: 'master', audioUrl: fullAudioUrl, segmentAudioUrls: [] };
+    return { mode: 'master', audioUrl: scopedFullAudioUrl, segmentAudioUrls: [] };
   }
   if (segmentAudioUrls.length > 0) return { mode: 'segments', segmentAudioUrls };
-  if (hasMasterNarration) return { mode: 'master', audioUrl: fullAudioUrl, segmentAudioUrls: [] };
+  if (hasMasterNarration) return { mode: 'master', audioUrl: scopedFullAudioUrl, segmentAudioUrls: [] };
   return { mode: 'silent', segmentAudioUrls: [] };
 }
 
 export function shouldPreferMasterNarration({
   fullAudioUrl = null,
   audioOutdated = false,
+  isAudioOutdated = false,
+  masterAudioStale = false,
+  masterAudioSignature = undefined,
+  expectedMasterSignature = undefined,
   segments = [],
   audioBaked = false,
+  seriesId = null,
+  episodeId = null,
 } = {}) {
-  if (!fullAudioUrl || audioOutdated || audioBaked) return false;
-  return !(Array.isArray(segments) && segments.some((segment) => segment?.audioOutdated || segment?.speedPending));
+  if (
+    !fullAudioUrl ||
+    !isAudioUrlForEpisodeScope(fullAudioUrl, seriesId, episodeId) ||
+    audioOutdated ||
+    isAudioOutdated ||
+    masterAudioStale ||
+    masterAudioSignature === null ||
+    (expectedMasterSignature && masterAudioSignature !== expectedMasterSignature) ||
+    audioBaked
+  ) {
+    return false;
+  }
+  return !(Array.isArray(segments) && segments.some((segment) => isSegmentAudioOutdated(segment) || segment?.speedPending));
 }
 
 export function playAudioElement(audio, { muted = false, volume, playbackRate } = {}) {
@@ -382,6 +469,68 @@ export function findTrailingSilenceFromChannels(channels, sampleRate, options = 
  * @param {number} [params.detectedLeadSkipSec=0]
  * @param {number} [params.lookaheadSec=0.035]
  */
+export function resolveSegmentTimelineEndBound(seg, segStart = 0, nextSpokenSegStart = null) {
+  if (!seg || typeof seg !== 'object') return null;
+  const start = Number.isFinite(Number(segStart)) ? Number(segStart) : 0;
+  const pickFuture = (val) => {
+    const num = Number(val);
+    return Number.isFinite(num) && num > start + 0.05 ? num : null;
+  };
+  const renderedEnd = pickFuture(seg.renderedEnd);
+  const endSec = pickFuture(seg.endSec);
+  const audioEndSec = pickFuture(seg.audioEndSec);
+  const nextStart = pickFuture(nextSpokenSegStart);
+
+  let bound = null;
+  if (renderedEnd !== null) {
+    bound = renderedEnd;
+  } else if (seg.userTrimmed) {
+    bound = audioEndSec ?? endSec;
+  } else if (audioEndSec !== null && endSec !== null && audioEndSec > endSec + 0.02) {
+    const collidesWithNext = nextStart !== null && audioEndSec > nextStart - 0.01;
+    bound = (collidesWithNext || seg.audioOverrun)
+      ? Math.min(endSec, audioEndSec)
+      : audioEndSec;
+  } else {
+    bound = audioEndSec ?? endSec;
+  }
+
+  if (nextStart !== null) {
+    bound = bound !== null ? Math.min(bound, nextStart) : nextStart;
+  }
+  return bound;
+}
+
+export function buildNextSpokenSegmentStartMap(segments = []) {
+  const nextMap = new Map();
+  if (!Array.isArray(segments) || segments.length === 0) return nextMap;
+  const entries = [];
+  for (let idx = 0; idx < segments.length; idx++) {
+    const seg = segments[idx];
+    if (!seg || isSegmentMuted(seg) || isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') continue;
+    const startSec = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
+      ? seg.audioStartSec
+      : (typeof seg.startSec === 'number' && !isNaN(seg.startSec)
+        ? seg.startSec
+        : parseTimeToSeconds(seg.audioStart ?? seg.start, idx * 4));
+    if (!Number.isFinite(startSec)) continue;
+    const trackRow = typeof seg.trackRow === 'number' && Number.isFinite(seg.trackRow) ? seg.trackRow : 0;
+    entries.push({ idx, seg, startSec, trackRow });
+  }
+  entries.sort((a, b) => (a.startSec - b.startSec) || (a.idx - b.idx));
+  for (let i = 0; i < entries.length; i++) {
+    const cur = entries[i];
+    for (let j = i + 1; j < entries.length; j++) {
+      const next = entries[j];
+      if (next.startSec <= cur.startSec + 0.05) continue;
+      if (next.seg.userShifted && next.trackRow !== cur.trackRow) continue;
+      nextMap.set(cur.seg, next.startSec);
+      break;
+    }
+  }
+  return nextMap;
+}
+
 export function computeSegmentAudioSyncTarget({
   seg,
   now,
@@ -389,6 +538,7 @@ export function computeSegmentAudioSyncTarget({
   detectedLeadSkipSec = 0,
   lookaheadSec = 0.035,
   playbackRate = 1,
+  nextSpokenSegStart = null,
 }) {
   const segStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
     ? seg.audioStartSec
@@ -413,12 +563,8 @@ export function computeSegmentAudioSyncTarget({
         ? seg.originalAudioDuration
         : ((typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0) ? seg.rawAudioDur : segDur * safePlaybackRate)));
 
-  const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
-  const effectiveSegEnd = (isTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > segStart + 0.05)
-    ? seg.audioEndSec
-    : (segStart + (trueAudioDuration / safePlaybackRate));
-
   const rawOffset = (typeof seg.audioOffset === 'number' && !isNaN(seg.audioOffset)) ? seg.audioOffset : 0;
+  const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
   // Compare offset against real media file duration when loaded; when unloaded on a trimmed split slice,
   // avoid misclassifying valid right-slice offsets (where audioOffset >= slice duration) as stale.
   const offsetGuardDur = (Number.isFinite(audioDuration) && audioDuration > 0.2)
@@ -435,11 +581,26 @@ export function computeSegmentAudioSyncTarget({
   const elapsed = Math.max(0, (Number.isFinite(now) ? now : 0) - segStart);
   const expectedOffset = parseFloat((baseStartOffset + (elapsed * safePlaybackRate)).toFixed(3));
 
+  const rawSlotBound = resolveSegmentTimelineEndBound(seg, segStart);
+  const boundEnd = rawSlotBound !== null
+    ? resolveSegmentTimelineEndBound(seg, segStart, nextSpokenSegStart)
+    : resolveSegmentTimelineEndBound(seg, segStart, nextSpokenSegStart);
+  const playableSourceDuration = (baseStartOffset > 0 && trueAudioDuration > baseStartOffset + 0.05)
+    ? (trueAudioDuration - baseStartOffset)
+    : trueAudioDuration;
+  const unclippedSegEnd = segStart + (playableSourceDuration / safePlaybackRate);
+  const effectiveSegEnd = boundEnd !== null
+    ? parseFloat(Math.min(boundEnd, unclippedSegEnd).toFixed(3))
+    : parseFloat(unclippedSegEnd.toFixed(3));
+  const isEndClamped = Boolean(boundEnd !== null && boundEnd < unclippedSegEnd - 0.015);
+
   let clipLen = null;
   if (isTrimmed && typeof seg.audioDurationSec === 'number' && !isNaN(seg.audioDurationSec) && seg.audioDurationSec > 0) {
     clipLen = seg.audioDurationSec * safePlaybackRate;
   } else if (isTrimmed && typeof seg.audioEndSec === 'number' && typeof seg.audioStartSec === 'number' && seg.audioEndSec > seg.audioStartSec) {
     clipLen = (seg.audioEndSec - seg.audioStartSec) * safePlaybackRate;
+  } else if (isEndClamped || boundEnd !== null) {
+    clipLen = Math.max(0.05, effectiveSegEnd - segStart) * safePlaybackRate;
   }
 
   const segAudioEndLimit = clipLen !== null
@@ -455,6 +616,8 @@ export function computeSegmentAudioSyncTarget({
     segDur,
     trueAudioDuration,
     isTrimmed,
+    isEndClamped,
+    boundEnd,
     effectiveSegEnd,
     segAudioOffset,
     autoLeadTrim,
@@ -462,5 +625,143 @@ export function computeSegmentAudioSyncTarget({
     expectedOffset,
     segAudioEndLimit,
     inRange,
+  };
+}
+
+function getVideoClipRange(clip) {
+  if (!clip || typeof clip !== 'object') return null;
+  const start = Number(clip.start);
+  const end = Number(clip.end);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+  return { start, end };
+}
+
+function isVideoClipFlagMuted(clip) {
+  return Boolean(clip && (clip.isMuted === true || clip.muted === true));
+}
+
+/**
+ * Determine whether a timeline clip covering `evalTime` is muted.
+ * Includes a small lead-in cushion (30ms) so browser audio pipelines mute before
+ * the playhead crosses into a muted clip (e.g. `#7 🔇` or `Gap 🔇`), and bridges
+ * sub-frame rounding cracks between consecutive muted clips.
+ */
+export function isVideoClipMutedAtTime(
+  videoClips,
+  evalTime,
+  {
+    ignoreAutoMutedDialogue = false,
+    leadCushionSec = 0.03,
+    tailCushionSec = 0.005,
+  } = {}
+) {
+  if (!Array.isArray(videoClips) || videoClips.length === 0) return false;
+  const t = Number.isFinite(Number(evalTime)) ? Number(evalTime) : 0;
+
+  const isClipMutedForScope = (clip) => {
+    if (!isVideoClipFlagMuted(clip)) return false;
+    if (ignoreAutoMutedDialogue && clip.autoMuted === true && clip.userMuted !== true) {
+      return false;
+    }
+    return true;
+  };
+
+  let activeClip = null;
+  for (const clip of videoClips) {
+    const range = getVideoClipRange(clip);
+    if (!range) continue;
+    if (t >= range.start && t < range.end) {
+      activeClip = clip;
+      break;
+    }
+  }
+
+  if (activeClip && isClipMutedForScope(activeClip)) {
+    return true;
+  }
+
+  // Pre-mute slightly before entering a muted clip (prevents 1-frame burst) and bridge
+  // tiny floating-point gaps between adjacent muted clips (e.g. #7 🔇 -> Gap 🔇).
+  for (const clip of videoClips) {
+    if (!isClipMutedForScope(clip)) continue;
+    const range = getVideoClipRange(clip);
+    if (!range) continue;
+    if (t >= range.start - leadCushionSec && t < range.end + tailCushionSec) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Pure audio routing & mute state computation for Live Preview (<video> original audio
+ * + Clean Demucs BGM / Custom BGM) so React props, RAF sync, slider drags, and seek/play
+ * handlers share one single source of truth with zero original Chinese audio leakage.
+ */
+export function computeLiveVideoAudioPlan({
+  time = 0,
+  videoClips = [],
+  duckVal = 0.15,
+  isSpeaking = true,
+  hasSpeakingIntervals = false,
+  isCustomBgmActive = false,
+  isYoutubeSafeAudio = false,
+  isDemucsActive = false,
+  isVideoTrackMuted = false,
+} = {}) {
+  const safeDuck = Number.isFinite(Number(duckVal)) ? Math.max(0, Number(duckVal)) : 0.15;
+  const isCurrentVideoClipMuted = isVideoClipMutedAtTime(videoClips, time, {
+    ignoreAutoMutedDialogue: false,
+  });
+  const isBgClipMuted = !isCustomBgmActive && isVideoClipMutedAtTime(videoClips, time, {
+    ignoreAutoMutedDialogue: true,
+  });
+
+  // 1. Raw <video> element original audio (Chinese dialogue + source audio)
+  let videoMuted = false;
+  let videoGain = 0;
+  if (isYoutubeSafeAudio || isDemucsActive || isVideoTrackMuted || isCurrentVideoClipMuted) {
+    videoMuted = true;
+    videoGain = 0;
+  } else if (safeDuck <= 0.001) {
+    // 0% ducking: mute during Khmer speech cues, unmute during unmuted non-speech gaps
+    videoMuted = Boolean(isSpeaking);
+    videoGain = isSpeaking ? 0 : 1;
+  } else {
+    videoMuted = false;
+    videoGain = isSpeaking
+      ? Math.min(1.0, Math.max(0, safeDuck))
+      : (hasSpeakingIntervals && safeDuck > 0.05
+          ? Math.min(1.0, safeDuck * 1.4)
+          : Math.min(1.0, Math.max(0, safeDuck)));
+  }
+
+  // 2. Clean Demucs BGM / Custom BGM audio element
+  let bgMuted = false;
+  let bgGain = 0;
+  if (isYoutubeSafeAudio || (!isCustomBgmActive && isVideoTrackMuted) || isBgClipMuted || safeDuck <= 0.005) {
+    bgMuted = true;
+    bgGain = 0;
+  } else if (isDemucsActive) {
+    bgMuted = false;
+    bgGain = isSpeaking
+      ? Math.min(2.0, Math.max(0, safeDuck))
+      : (hasSpeakingIntervals && safeDuck > 0.05
+          ? Math.min(2.0, safeDuck * 1.4)
+          : Math.min(2.0, Math.max(0, safeDuck)));
+  } else {
+    bgMuted = true;
+    bgGain = 0;
+  }
+
+  return {
+    isCurrentVideoClipMuted,
+    isBgClipMuted,
+    videoMuted,
+    videoGain,
+    bgMuted,
+    bgGain,
+    gateKey: `${videoMuted ? 1 : 0}|${bgMuted ? 1 : 0}|${isSpeaking ? 1 : 0}`,
   };
 }

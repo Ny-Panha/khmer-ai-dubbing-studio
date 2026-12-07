@@ -143,7 +143,7 @@ def is_corner_watermark_item(it: dict) -> bool:
             return True
     # Mark isolated far-left / far-right non-centered text (shop signs, car plates, side cards)
     # for removal unless a centered horizontal dialogue neighbor shares the same subtitle row.
-    if (it["x_max"] <= 0.30 or it["x_min"] >= 0.70) and not it.get("is_centered"):
+    if (it["x_max"] <= 0.24 or it["x_min"] >= 0.76) and not it.get("is_centered"):
         it["is_side_fragment_candidate"] = True
     return False
 
@@ -216,8 +216,8 @@ def _filter_dialogue_ocr_results_with_meta(ocr_res, roi_w: int, roi_h: int):
         box_h = y_max - y_min
         is_vertical = (box_h_px > box_w_px * 1.45) and (len(cleaned) >= 2)
         spans_center = (x_min <= 0.42 and x_max >= 0.58)
-        is_off_center_side = (x_center < 0.28 or x_center > 0.72) and not spans_center
-        is_centered = (0.30 <= x_center <= 0.70) or (x_min <= 0.46 and x_max >= 0.54)
+        is_off_center_side = (x_center < 0.22 or x_center > 0.78) and not spans_center
+        is_centered = (0.24 <= x_center <= 0.76) or (x_min <= 0.46 and x_max >= 0.54)
         it = {
             "box": box,
             "text": cleaned,
@@ -248,7 +248,7 @@ def _filter_dialogue_ocr_results_with_meta(ocr_res, roi_w: int, roi_h: int):
         items.append(it)
 
     # Drop lone side watermarks & edge overhangs even when len(items) == 1:
-    # Any item with x_center < 0.28 or x_center > 0.72 that does not span center (0.42..0.58)
+    # Any item with x_center < 0.22 or x_center > 0.78 that does not span center (0.42..0.58)
     # is rejected unless a centered horizontal neighbor shares the same subtitle row.
     non_fragment_items = []
     for it in items:
@@ -259,7 +259,7 @@ def _filter_dialogue_ocr_results_with_meta(ocr_res, roi_w: int, roi_h: int):
                     other is not it
                     and not other.get("is_off_center_side")
                     and not other.get("is_side_fragment_candidate")
-                    and (other.get("is_centered") or (0.28 <= other["x_center"] <= 0.72))
+                    and (other.get("is_centered") or (0.22 <= other["x_center"] <= 0.78))
                     and abs(other["y_center"] - it["y_center"]) <= max(0.08, it["box_h"] * 0.65)
                     for other in items
                 )

@@ -19,6 +19,7 @@ const {
   DEFAULT_LEAD_OUT_CUSHION_SEC,
 } = require("./ffmpegService");
 const { parseTimeToSec } = require("../models/timestampUtils");
+const { resolveInnerThoughtEffectConfig } = require("../models/segmentModel");
 const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
 const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText, getNonSpeechLabel } = require("../utils/translationQuality");
 const { stripPinyinDiacritics } = require("../utils/pinyinSpeakerUtils");
@@ -138,12 +139,8 @@ function computeFileSha256(filePath) {
 function buildEffectConfigKey(deliveryType = "out_loud", audioEffect = "none", effectConfig = null) {
   if (deliveryType !== "inner_thought") return "clean";
   const eff = audioEffect || "inner_thought_reverb";
-  const cfg = effectConfig && typeof effectConfig === "object" ? effectConfig : {};
-  const inGain = cfg.inGain ?? 0.85;
-  const outGain = cfg.outGain ?? 0.75;
-  const delays = cfg.delays || "40|90";
-  const decays = cfg.decays || "0.3|0.15";
-  return `${eff}_${inGain}_${outGain}_${delays}_${decays}`;
+  const cfg = resolveInnerThoughtEffectConfig(effectConfig);
+  return `${eff}_${cfg.inGain}_${cfg.outGain}_${cfg.delays}_${cfg.decays}`;
 }
 
 function getProvenanceSidecarPath(audioFilePath) {
@@ -301,11 +298,19 @@ function verifyAudioFileProvenance(filePath, expected = {}, options = {}) {
   return { valid: true, meta };
 }
 
+const MASTER_AUDIO_MIX_VERSION = "v2_clamp";
+
+function formatMasterSigSec(val) {
+  const num = Number(val);
+  return Number.isFinite(num) ? num.toFixed(3) : "";
+}
+
 /**
  * Compute unique content signature for the master narration track (Master Audio Content Signature).
- * Strictly incorporates segment IDs, ordering, audio files, startSec, audioOffset, and individual audio signatures.
- * If any clip is shifted on the timeline, reordered, offset, or regenerated, this signature changes,
- * preventing stale master narration reuse.
+ * Strictly incorporates segment IDs, ordering, audio files, startSec, end/clamp boundaries,
+ * trim flags, offsets, speeds, delivery style, and individual audio signatures.
+ * If any clip is shifted, clamped, trimmed, reordered, offset, or regenerated, this signature
+ * changes, preventing stale master narration reuse.
  */
 function computeMasterAudioSignature(syncSegments = []) {
   if (!Array.isArray(syncSegments) || syncSegments.length === 0) return null;
@@ -317,6 +322,12 @@ function computeMasterAudioSignature(syncSegments = []) {
       : ((typeof s.startSec === "number" && !isNaN(s.startSec))
         ? s.startSec.toFixed(3)
         : (typeof s.start === "number" ? s.start.toFixed(3) : '0.000'));
+    const endSec = formatMasterSigSec(s.endSec);
+    const renderedEnd = formatMasterSigSec(s.renderedEnd);
+    const audioEndSec = formatMasterSigSec(s.audioEndSec);
+    const durSec = formatMasterSigSec(s.finalAudioDuration ?? s.audioDurationSec ?? s.audioDuration);
+    const trimFlags = `${s.audioTrimmed ? 1 : 0}${s.userTrimmed ? 1 : 0}`;
+    const trimEnd = formatMasterSigSec(s.audioTrimEndSec ?? s.trimEnd);
     const offset = (typeof s.audioOffset === "number" && !isNaN(s.audioOffset)) ? s.audioOffset.toFixed(3) : "0.000";
     const speedToken = Number.isFinite(Number(s.speed ?? s.appliedSpeed))
       ? Number(s.speed ?? s.appliedSpeed).toFixed(2)
@@ -325,7 +336,10 @@ function computeMasterAudioSignature(syncSegments = []) {
       ? Number(s.audioFileSpeed).toFixed(2)
       : "1.00";
     const sig = s.audioSignature || '';
-    return `${segId}:${fileName}:${startSec}:${offset}:${speedToken}/${fileSpeedToken}:${sig}`;
+    const deliveryToken = (s.deliveryType === "inner_thought" || s.audioEffect === "inner_thought_reverb")
+      ? `thought:${s.audioEffect || "inner_thought_reverb"}:${JSON.stringify(s.effectConfig || null)}`
+      : "loud";
+    return `${MASTER_AUDIO_MIX_VERSION}:${segId}:${fileName}:${startSec}:${endSec}:${renderedEnd}:${audioEndSec}:${durSec}:${trimFlags}:${trimEnd}:${offset}:${speedToken}/${fileSpeedToken}:${sig}:${deliveryToken}`;
   });
   return crypto.createHash('sha256')
     .update(canonicalEntries.join('\n'))
@@ -1307,8 +1321,12 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
   // Inner-Thought & Audio Effect Metadata
   const deliveryType = options.deliveryType || segment.deliveryType || "out_loud";
   const isThought = deliveryType === "inner_thought";
-  const audioEffect = options.audioEffect || segment.audioEffect || (isThought ? "inner_thought_reverb" : "none");
-  const effectConfig = options.effectConfig || segment.effectConfig || { inGain: 0.85, outGain: 0.75, delays: "40|90", decays: "0.3|0.15" };
+  const audioEffect = isThought
+    ? (options.audioEffect || (segment.deliveryType === "inner_thought" ? segment.audioEffect : null) || "inner_thought_reverb")
+    : "none";
+  const effectConfig = isThought
+    ? resolveInnerThoughtEffectConfig(options.effectConfig || segment.effectConfig)
+    : null;
   const deliveryOverride = Boolean(options.deliveryOverride !== undefined ? options.deliveryOverride : segment.deliveryOverride);
 
   // Compute exact cache key & provenance incorporating text, voiceId, pitch, deliveryType, effectConfig, rate, and speed mode
@@ -2171,8 +2189,9 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           updatedDeliveryVariants[otherDelivery] = {
             deliveryType: otherDelivery,
             audioEffect: otherEffect,
+            effectConfig: otherDelivery === "inner_thought" ? resolveInnerThoughtEffectConfig(effectConfig) : null,
             effectConfigKey: otherEffectKey,
-            audioUrl: `/uploads/${otherRel}`,
+            audioUrl: `/uploads/${otherRel}?t=${cacheBustTime}`,
             audioFile: match,
             audioPath: otherPath,
             audioDurationSec: otherDur,
@@ -2708,8 +2727,12 @@ function hasProvenanceVerifiedSegmentCache(segment, uploadsDir, options = {}) {
     const epPrefix = epRaw ? `ep_${String(epRaw).replace(/[^a-zA-Z0-9_-]/g, "_")}_` : "";
     const deliveryType = options.deliveryType || segment.deliveryType || "out_loud";
     const isThought = deliveryType === "inner_thought";
-    const audioEffect = options.audioEffect || segment.audioEffect || (isThought ? "inner_thought_reverb" : "none");
-    const effectConfig = options.effectConfig || segment.effectConfig || { inGain: 0.85, outGain: 0.75, delays: "40|90", decays: "0.3|0.15" };
+    const audioEffect = isThought
+      ? (options.audioEffect || (segment.deliveryType === "inner_thought" ? segment.audioEffect : null) || "inner_thought_reverb")
+      : "none";
+    const effectConfig = isThought
+      ? resolveInnerThoughtEffectConfig(options.effectConfig || segment.effectConfig)
+      : null;
     const pitchStr = String(options.pitch || "+0Hz");
     const pitchCacheTag = pitchStr !== "+0Hz" ? `__${pitchStr}` : "";
     const effectConfigKey = buildEffectConfigKey(deliveryType, audioEffect, effectConfig);

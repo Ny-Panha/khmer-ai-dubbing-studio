@@ -5,6 +5,11 @@ import {
 } from 'lucide-react';
 import './VideoTransformControls.css';
 import SmoothRangeSlider from '../common/SmoothRangeSlider';
+import {
+  getAutoOcrZoneForAspect,
+  normalizeOcrZoneRegion,
+  deriveOcrZoneFromBlurSettings,
+} from '../../utils/ocrZoneUtils';
 
 /**
  * Modern floating glassmorphism toolbar for customizing
@@ -17,15 +22,37 @@ export default function VideoTransformControls({
   onUpdateVoiceSettings,
   aspectRatio = '16:9',
   inline = false,
+  ocrRegion = null,
+  onUpdateOcrRegion = null,
+  srcWidth = 0,
+  srcHeight = 0,
+  ocrDraftBox = null,
+  onOcrPopoverOpenChange = null,
 }) {
-  const [activeMenu, setActiveMenu] = useState(null); // 'logo' | 'mask' | 'ribbon' | null
+  const [activeMenu, setActiveMenu] = useState(null); // 'logo' | 'mask' | 'ribbon' | 'ocr' | null
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [draftSliders, setDraftSliders] = useState({});
+  const [ocrCopyHint, setOcrCopyHint] = useState('');
   const hostRef = React.useRef(null);
+
+  React.useEffect(() => {
+    onOcrPopoverOpenChange?.(activeMenu === 'ocr');
+    if (activeMenu !== 'ocr') {
+      setOcrCopyHint('');
+    }
+    return undefined;
+  }, [activeMenu, onOcrPopoverOpenChange]);
+
+  React.useEffect(() => () => {
+    onOcrPopoverOpenChange?.(false);
+  }, [onOcrPopoverOpenChange]);
 
   React.useEffect(() => {
     if (!activeMenu) return undefined;
     const handleOutsideClick = (e) => {
+      if (activeMenu === 'ocr' && e.target?.closest?.('[data-ocr-zone-overlay="true"]')) {
+        return;
+      }
       if (hostRef.current && !hostRef.current.contains(e.target)) {
         setActiveMenu(null);
       }
@@ -64,6 +91,33 @@ export default function VideoTransformControls({
   const currentMaskWidth = voiceSettings?.cornerMaskWidth || 220;
   const currentMaskHeight = voiceSettings?.cornerMaskHeight || 54;
   const currentMaskText = voiceSettings?.cornerMaskText ?? '«រឿងប្រឌិតសុទ្ធសាធ • ហាមចម្លង»';
+
+  const autoOcrZone = getAutoOcrZoneForAspect(srcWidth, srcHeight, aspectRatio);
+  const savedCustomOcr = normalizeOcrZoneRegion(ocrRegion);
+  const activeOcrBox = ocrDraftBox || savedCustomOcr || {
+    enabled: false,
+    ymin: autoOcrZone.ymin,
+    ymax: autoOcrZone.ymax,
+    xmin: autoOcrZone.xmin,
+    xmax: autoOcrZone.xmax,
+  };
+  const isOcrCustom = Boolean(savedCustomOcr || ocrDraftBox);
+  const ocrModeBadge = isOcrCustom ? 'Custom' : autoOcrZone.modeLabel;
+
+  const handleCopyFromBlur = () => {
+    const derived = deriveOcrZoneFromBlurSettings(voiceSettings, srcWidth, srcHeight, aspectRatio);
+    if (!derived) {
+      setOcrCopyHint('មិនទាន់មានប្រអប់ Blur ខាងក្រោមទេ — បើក Banner ឬ Mask (Blur) ជាមុន');
+      return;
+    }
+    setOcrCopyHint('');
+    onUpdateOcrRegion?.(derived);
+  };
+
+  const handleResetOcrAuto = () => {
+    setOcrCopyHint('');
+    onUpdateOcrRegion?.(null);
+  };
 
   const showTools = inline || !isCollapsed;
 
@@ -490,6 +544,82 @@ export default function VideoTransformControls({
                     className="compact-range"
                     style={{ accentColor: '#38BDF8' }}
                   />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 5. OCR Subtitle Scan Zone Popover & Preview Guide */}
+          <div className="toolbar-dropdown-host">
+            <button
+              type="button"
+              data-testid="btn-ocr-zone-toggle"
+              className={`transform-btn dropdown-btn ${isOcrCustom || activeMenu === 'ocr' ? 'active-highlight ocr-zone-btn-active' : ''}`}
+              onClick={() => setActiveMenu(activeMenu === 'ocr' ? null : 'ocr')}
+              title={`កំណត់តំបន់ស្កេនអក្សរចិន (${ocrModeBadge}) — ចុចដើម្បីអូសសារ៉េលើវីដេអូ`}
+            >
+              <span aria-hidden="true" style={{ fontSize: '12px', lineHeight: 1 }}>🎯</span>
+              <span>OCR Zone</span>
+              <ChevronDown size={11} />
+            </button>
+
+            {activeMenu === 'ocr' && (
+              <div className="transform-menu-popup ocr-zone-popup" data-testid="ocr-zone-popover">
+                <div className="popup-header">
+                  <span>🎯 OCR Zone</span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <span
+                      className={`ocr-mode-badge ${isOcrCustom ? 'is-custom' : 'is-auto'}`}
+                      data-testid="ocr-zone-mode-badge"
+                    >
+                      {ocrModeBadge}
+                    </span>
+                    <button
+                      type="button"
+                      className="ocr-close-btn"
+                      onClick={() => setActiveMenu(null)}
+                      title="បិទផ្ទាំង (លាក់ប្រអប់លើវីដេអូ)"
+                      aria-label="Close OCR Zone"
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+
+                <div className="ocr-coords-readout" data-testid="ocr-zone-coords">
+                  <span>Y: {Math.round(activeOcrBox.ymin * 100)}%–{Math.round(activeOcrBox.ymax * 100)}%</span>
+                  <span>·</span>
+                  <span>X: {Math.round(activeOcrBox.xmin * 100)}%–{Math.round(activeOcrBox.xmax * 100)}%</span>
+                </div>
+
+                <div className="position-grid two-col">
+                  <button
+                    type="button"
+                    data-testid="btn-ocr-zone-auto-reset"
+                    className={`pos-chip ${!isOcrCustom ? 'active' : ''}`}
+                    onClick={handleResetOcrAuto}
+                    title="ត្រឡប់ទៅការស្កេនស្វ័យប្រវត្តិ (Auto 16:9 / 9:16)"
+                  >
+                    Auto (Reset)
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-ocr-zone-copy-blur"
+                    className="pos-chip"
+                    onClick={handleCopyFromBlur}
+                    title="ចម្លងទីតាំងពីប្រអប់ Blur ខាងក្រោមចូល OCR Zone"
+                  >
+                    Copy ពី Blur
+                  </button>
+                </div>
+
+                {ocrCopyHint && (
+                  <div className="ocr-hint-warn">{ocrCopyHint}</div>
+                )}
+
+                <div className="ocr-hint-note">
+                  <div>📌 រក្សាទុកសម្រាប់រឿងទាំងមូល (Series)</div>
+                  <div className="ocr-hint-sub">💡 អូសប្រអប់ ឬទាញជ្រុង/គែមលើវីដេអូដើម្បីសារ៉េចំជួរអក្សរចិន (មិនបង្ហាញលើ Export ទេ)</div>
                 </div>
               </div>
             )}

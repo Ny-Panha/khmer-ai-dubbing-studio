@@ -46,6 +46,12 @@ const {
   autoStretchTtsAudio,
   applyExactAudioSpeed,
   applyInnerThoughtAudioEffect,
+  isPreBakedThoughtAudioPath,
+  shouldApplyInnerThoughtEffectToSegment,
+  buildInnerThoughtFilterParts,
+  resolveSegmentTimelineEndBoundSec,
+  buildNextSpokenSegmentStartByIndex,
+  resolveSegmentUnclampedDurationSec,
   mergeTimeIntervals,
   resolveSpeechIntervals,
   buildSpeechActivityExpression,
@@ -489,30 +495,61 @@ async function renderDubbedVideoWithDucking(options = {}) {
         args.push("-i", getSafeCliPath(seg.audioPath));
       });
 
-      const preparedFallbackSegs = await Promise.all(validSegments.map(async (seg) => {
+      const fallbackNextSpokenStarts = buildNextSpokenSegmentStartByIndex(
+        validSegments.map((seg) => ({
+          ...seg,
+          startSec: Number(seg.startSeconds ?? seg.startSec ?? seg.audioStartSec ?? 0),
+        }))
+      );
+      const preparedFallbackSegs = await Promise.all(validSegments.map(async (seg, segIdx) => {
         const segStart = Number(seg.startSeconds ?? seg.startSec ?? seg.audioStartSec ?? 0);
         const speedFactor = resolveSegmentRelativeAtempoFactor(seg);
         let segDur = Number(seg.finalAudioDuration || seg.audioDurationSec || seg.duration || 2.5);
         let trimDur = null;
+        let isEndClamped = false;
+        const rawOffset0 = typeof seg.audioOffset === "number" && !isNaN(seg.audioOffset) ? seg.audioOffset : 0;
+        let probedPlayableDur = null;
         if (seg.audioTrimmed && typeof seg.audioEndSec === "number" && typeof seg.audioStartSec === "number" && seg.audioEndSec > seg.audioStartSec) {
           trimDur = Math.max(0.1, parseFloat((seg.audioEndSec - seg.audioStartSec).toFixed(3)));
           segDur = trimDur;
         } else if ((seg.audioTrimmed || seg.userTrimmed) && typeof seg.audioDurationSec === "number" && seg.audioDurationSec > 0) {
           trimDur = seg.audioDurationSec;
           segDur = trimDur;
-        } else if (seg.audioPath && fs.existsSync(seg.audioPath)) {
+        }
+        if (seg.audioPath && fs.existsSync(seg.audioPath)) {
           try {
             const probed = await getMediaDuration(seg.audioPath);
             if (Number.isFinite(probed) && probed > 0.05) {
-              const rawOff = typeof seg.audioOffset === "number" && !isNaN(seg.audioOffset) ? seg.audioOffset : 0;
-              const effOff = rawOff >= probed ? 0 : Math.max(0, rawOff);
-              segDur = trimDur || Math.max(0.05, parseFloat(((probed - effOff) / speedFactor).toFixed(3)));
+              const effOff = rawOffset0 >= probed ? 0 : Math.max(0, rawOffset0);
+              probedPlayableDur = Math.max(0.05, parseFloat(((probed - effOff) / speedFactor).toFixed(3)));
+              if (!trimDur) {
+                segDur = probedPlayableDur;
+              }
             }
           } catch (_) { }
         }
-        const rawOffset = typeof seg.audioOffset === "number" && !isNaN(seg.audioOffset) ? seg.audioOffset : 0;
+        const rawBoundEnd = resolveSegmentTimelineEndBoundSec(seg, segStart);
+        const boundEnd = rawBoundEnd !== null
+          ? resolveSegmentTimelineEndBoundSec(seg, segStart, fallbackNextSpokenStarts.get(segIdx) ?? null)
+          : null;
+        if (boundEnd !== null) {
+          const boundDur = Math.max(0.05, parseFloat((boundEnd - segStart).toFixed(3)));
+          const naturalDur = probedPlayableDur || resolveSegmentUnclampedDurationSec(seg) || segDur;
+          if (!trimDur && naturalDur > boundDur + 0.015) {
+            trimDur = boundDur;
+            segDur = boundDur;
+            isEndClamped = true;
+          } else if (trimDur && trimDur > boundDur + 0.015) {
+            trimDur = boundDur;
+            segDur = boundDur;
+            isEndClamped = true;
+          } else if (segDur > boundDur) {
+            segDur = boundDur;
+          }
+        }
+        const rawOffset = rawOffset0;
         const audioOffset = (trimDur && rawOffset >= (trimDur * speedFactor)) ? 0 : Math.max(0, rawOffset);
-        return { seg, segStart, segDur, trimDur, audioOffset, speedFactor };
+        return { seg, segStart, segDur, trimDur, audioOffset, speedFactor, isEndClamped };
       }));
 
       const fallbackCrossfadePlans = computeOverlapCrossfadePlan(
@@ -525,7 +562,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
 
       const delayedVoiceLabels = [];
       preparedFallbackSegs.forEach((item, index) => {
-        const { segStart, trimDur, audioOffset, speedFactor } = item;
+        const { segStart, segDur, trimDur, audioOffset, speedFactor, isEndClamped } = item;
         const inputIndex = index + 1;
         const delayMs = Math.max(0, Math.round(segStart * 1000));
         const label = `v${inputIndex}`;
@@ -537,6 +574,8 @@ async function renderDubbedVideoWithDucking(options = {}) {
         }
         if (cfPlan.fadeOut && cfPlan.fadeOut.durSec >= 0.015) {
           fadeFilters.push(`afade=t=out:st=${cfPlan.fadeOut.relStartSec.toFixed(3)}:d=${cfPlan.fadeOut.durSec.toFixed(3)}:curve=hsin`);
+        } else if (isEndClamped && segDur > 0.04) {
+          fadeFilters.push(`afade=t=out:st=${Math.max(0, segDur - 0.015).toFixed(3)}:d=0.015:curve=hsin`);
         }
         const fadeChain = fadeFilters.length > 0 ? `${fadeFilters.join(",")},` : "";
         const volFilter = `volume=${khmerVolume.toFixed(2)}`;
@@ -551,9 +590,13 @@ async function renderDubbedVideoWithDucking(options = {}) {
         const tempoFilter = Math.abs(speedFactor - 1.0) > 0.005
           ? `${buildAtempoFilter(speedFactor)},`
           : "";
+        const thoughtParts = shouldApplyInnerThoughtEffectToSegment(item.seg)
+          ? buildInnerThoughtFilterParts(item.seg)
+          : [];
+        const thoughtFilter = thoughtParts.length > 0 ? `${thoughtParts.join(",")},` : "";
 
         filterComplexParts.push(
-          `[${inputIndex}:a]${trimFilter}${TTS_AUDIO_NORMALIZE_FILTER},${tempoFilter}${KHMER_VOICE_LEVELING_FILTER},${fadeChain}${volFilter},adelay=${delayMs}|${delayMs}[${label}]`
+          `[${inputIndex}:a]${trimFilter}${TTS_AUDIO_NORMALIZE_FILTER},${tempoFilter}${KHMER_VOICE_LEVELING_FILTER},${thoughtFilter}${fadeChain}${volFilter},adelay=${delayMs}|${delayMs}[${label}]`
         );
         delayedVoiceLabels.push(`[${label}]`);
       });
@@ -1740,6 +1783,9 @@ module.exports = {
   trimTtsSilence,
   autoStretchTtsAudio,
   applyExactAudioSpeed,
+  isPreBakedThoughtAudioPath,
+  shouldApplyInnerThoughtEffectToSegment,
+  buildInnerThoughtFilterParts,
   hexToAssColor,
   formatSecondsToAssTime,
   sanitizeKhmerSubtitleText,

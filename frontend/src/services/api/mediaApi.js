@@ -279,14 +279,18 @@ export async function deleteEpisodeApi(seriesId, episodeId) {
   }
 }
 
-/** Persist a track delete or an undo/redo timeline snapshot to series.json. */
-export async function persistTimelineOperationApi({ seriesId, episodeId, ...operation }) {
+/** Persist a track delete, clip/segment patch, or an undo/redo timeline snapshot to episode-data.json & series.json. */
+export async function persistTimelineOperationApi({ seriesId, episodeId, keepalive = false, ...operation }) {
   if (!seriesId || !episodeId) return { success: false };
   try {
-    const res = await fetch(`/api/series/${seriesId}/episodes/${episodeId}/timeline`, {
+    const body = JSON.stringify(operation);
+    // Browsers reject fetch({ keepalive: true }) above 64 KiB; enable keepalive when payload is compact.
+    const canKeepalive = Boolean(keepalive) && body.length < 60000;
+    const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/timeline`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(operation),
+      body,
+      ...(canKeepalive ? { keepalive: true } : {}),
     });
     if (res.status === 502 || !res.ok) notifyBackendOffline();
     else notifyBackendOnline();
@@ -441,6 +445,16 @@ export async function applyScopedVideoEditSettingsApi({
     body: JSON.stringify({ episodeId, scope, settings, updatedAt }),
   });
   return await parseResponseJson(res, 'Failed to apply video edit settings');
+}
+
+export async function saveSeriesOcrRegionApi({ seriesId, ocrRegion }) {
+  if (!seriesId) return { success: false, error: 'seriesId is required' };
+  const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/ocr-region`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ocrRegion: ocrRegion || null }),
+  });
+  return await parseResponseJson(res, 'Failed to save OCR Zone');
 }
 
 

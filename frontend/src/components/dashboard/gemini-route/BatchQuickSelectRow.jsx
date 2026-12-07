@@ -231,7 +231,7 @@ export default function BatchQuickSelectRow({
           disabled={isBatchExecutionActive}
           className="btn-tactile"
           style={buildPillStyle({ active: isAllSelected, disabled: isBatchExecutionActive })}
-          title={isBatchExecutionActive ? lockedTitle : 'បង្ហាញ និងជ្រើសរើសគ្រប់ភាគទាំងអស់ក្នុង Series'}
+          title={isBatchExecutionActive ? lockedTitle : 'បង្ហាញ និងគ្រីសជ្រើសគ្រប់ភាគទាំងអស់ក្នុង Tab បច្ចុប្បន្ន (រួមទាំងភាគបានធ្វើ — សម្រាប់ធ្វើឡើងវិញ)'}
         >
           <span>ទាំងអស់ ({episodes.length} ភាគ)</span>
         </button>

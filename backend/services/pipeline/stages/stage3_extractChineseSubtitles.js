@@ -6,6 +6,7 @@ const {
   extractFramesAtTimestamps,
   extractSubtitleDifferenceGrid,
   detectSubtitleChangePoints,
+  getVideoMetadata,
 } = require('../../ffmpegService');
 const {
   formatSecondsToTimecode,
@@ -20,7 +21,7 @@ const {
   isLocalChineseOcrAvailable,
   runLocalChineseOcr,
 } = require('../../ocr/localChineseOcrService');
-const { resolveSubtitleOcrRoi } = require('../../ocr/ocrRoiResolver');
+const { resolveSubtitleOcrRoi, buildFfmpegRoiCropFilter } = require('../../ocr/ocrRoiResolver');
 const { getSeriesMetadata } = require('../../episode/episodeStorage');
 const {
   sleepOrAbort,
@@ -139,6 +140,9 @@ async function extractChineseSubtitles({
   episodeId = null,
   series = null,
   episode = null,
+  ocrRegion = null,
+  videoWidth = null,
+  videoHeight = null,
   blurRegion = null,
   subtitleBlurRegion = null,
   delogoRegion = null,
@@ -151,11 +155,24 @@ async function extractChineseSubtitles({
   roiXMin = null,
   roiXMax = null,
 }) {
+  let effectiveVideoWidth = Number(videoWidth) > 0 ? Number(videoWidth) : null;
+  let effectiveVideoHeight = Number(videoHeight) > 0 ? Number(videoHeight) : null;
+  if ((!effectiveVideoWidth || !effectiveVideoHeight) && videoPath && fs.existsSync(videoPath)) {
+    const probedMeta = await getVideoMetadata(videoPath).catch(() => null);
+    if (probedMeta?.width > 0 && probedMeta?.height > 0) {
+      effectiveVideoWidth = probedMeta.width;
+      effectiveVideoHeight = probedMeta.height;
+    }
+  }
+
   const resolvedOcrRoi = resolveSubtitleOcrRoi({
     roiYMin,
     roiYMax,
     roiXMin,
     roiXMax,
+    ocrRegion,
+    videoWidth: effectiveVideoWidth,
+    videoHeight: effectiveVideoHeight,
     blurRegion,
     subtitleBlurRegion,
     delogoRegion,
@@ -169,6 +186,11 @@ async function extractChineseSubtitles({
     episodeId,
     loadSeriesMetadataFn: (id) => getSeriesMetadata(id, { useStatCache: true }),
   });
+  console.log(
+    `[Stage 3 OCR] 🎯 Resolved ROI (${resolvedOcrRoi.source}${resolvedOcrRoi.aspectProfile ? `/${resolvedOcrRoi.aspectProfile}` : ''}): ` +
+    `Y=${resolvedOcrRoi.roiYMin}..${resolvedOcrRoi.roiYMax}, X=${resolvedOcrRoi.roiXMin}..${resolvedOcrRoi.roiXMax}` +
+    (effectiveVideoWidth && effectiveVideoHeight ? ` [${effectiveVideoWidth}x${effectiveVideoHeight}]` : '')
+  );
   const fastOcrActive = Boolean(
     isFastOcrMode ||
     ocrOnly ||
@@ -196,7 +218,7 @@ async function extractChineseSubtitles({
     throw new Error('[Stage 3 Extract Subtitles] Gemini AI client is required');
   }
 
-  const cachePath = getOcrCachePath(videoPath, startOffsetSec, durationSec, effectiveModel, cacheDir, ocrEngineMode);
+  const cachePath = getOcrCachePath(videoPath, startOffsetSec, durationSec, effectiveModel, cacheDir, ocrEngineMode, resolvedOcrRoi);
   if (force && cachePath && fs.existsSync(cachePath)) {
     try { fs.unlinkSync(cachePath); } catch (_) {}
   }
@@ -236,7 +258,7 @@ async function extractChineseSubtitles({
     } catch (_) {}
   }
 
-  const checkpointPath = getOcrCheckpointPath(videoPath, startOffsetSec, durationSec, cacheDir);
+  const checkpointPath = getOcrCheckpointPath(videoPath, startOffsetSec, durationSec, cacheDir, resolvedOcrRoi);
   if (force && checkpointPath && fs.existsSync(checkpointPath)) {
     try { fs.unlinkSync(checkpointPath); } catch (_) {}
   }
@@ -328,6 +350,7 @@ async function extractChineseSubtitles({
       5.0,
       {
         signal,
+        roiCrop: buildFfmpegRoiCropFilter(resolvedOcrRoi),
         minPeakDist: fastOcrActive ? 0.40 : 0.35,
         minCueDurationSec: fastOcrActive ? 0.35 : 0.35,
       }
@@ -517,6 +540,7 @@ async function extractChineseSubtitles({
         signal,
         telemetry,
         fastOcrActive,
+        ocrRoi: resolvedOcrRoi,
       });
 
     // 2.5 HYBRID LOCAL CHINESE OCR & VERIFICATION ROUTER

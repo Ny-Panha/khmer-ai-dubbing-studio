@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { fetchVideoMetadata, fetchVideoThumbnails } from '../services/api';
 import { generateVideoThumbnails } from '../utils/thumbnailUtils';
 import { clearActiveProject } from '../utils/projectStorage';
@@ -27,13 +27,22 @@ export function useWorkspaceMedia({
   const [videoMetadata, setVideoMetadata] = useState(null);
   const [videoClips, setVideoClips] = useState([]);
   const [videoClipsUpdatedAt, setVideoClipsUpdatedAt] = useState(0);
+  const lastHydratedClipsRef = useRef(null);
   const [mediaAssets, setMediaAssets] = useState([]);
   const [videoThumbnails, setVideoThumbnails] = useState([]);
   const [activeClipId, setActiveClipId] = useState(null);
   const [selectedSegmentId, setSelectedSegmentId] = useState(null);
   const [selectedClipKind, setSelectedClipKind] = useState(null); // 'video' | 'voice' | 'subtitle' | null
 
+  const hydrateVideoClips = useCallback((clips, updatedAt = 0) => {
+    const nextClips = Array.isArray(clips) ? clips : [];
+    lastHydratedClipsRef.current = nextClips;
+    setVideoClips(nextClips);
+    setVideoClipsUpdatedAt(Number(updatedAt || 0));
+  }, []);
+
   useEffect(() => {
+    if (lastHydratedClipsRef.current === videoClips) return;
     setVideoClipsUpdatedAt((previous) => Math.max(Date.now(), Number(previous || 0) + 1));
   }, [videoClips]);
 
@@ -258,7 +267,7 @@ export function useWorkspaceMedia({
     setSelectedVideo(null);
     setVideoMetadata(null);
     setVideoThumbnails([]);
-    setVideoClips([]);
+    hydrateVideoClips([], 0);
     setActiveClipId(null);
     if (setRenderedVideo) setRenderedVideo(null);
     if (setScriptData) setScriptData(null);
@@ -360,6 +369,7 @@ export function useWorkspaceMedia({
     setVideoMetadata,
     videoClips,
     setVideoClips,
+    hydrateVideoClips,
     videoClipsUpdatedAt,
     setVideoClipsUpdatedAt,
     mediaAssets,

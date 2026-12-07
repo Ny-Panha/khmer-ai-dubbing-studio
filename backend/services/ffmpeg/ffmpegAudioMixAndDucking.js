@@ -4,7 +4,7 @@ const fs = require("fs");
 const { getSafeThreads, applyBelowNormalPriority } = require("../../utils/workerProcessUtils");
 const { createAbortError } = require("../../utils/asyncSemaphore");
 const { parseTimeToSec, toSrtTime } = require("../../models/timestampUtils");
-const { isSegmentMuted } = require("../../models/segmentModel");
+const { isSegmentMuted, resolveInnerThoughtEffectConfig } = require("../../models/segmentModel");
 const {
   FFMPEG_PATH,
   ffmpeg,
@@ -966,9 +966,10 @@ function resolveAudioMixPolicy({
   const rawKhmer = Number(khmerVolume);
   const safeKhmerVol = Number.isFinite(rawKhmer) ? Math.max(0, Math.min(3.0, rawKhmer)) : 1.3;
   const clipsArr = Array.isArray(videoClips) ? videoClips : [];
-  // On separated Demucs stems, auto-muted dialogue clips must NOT mute BGM/SFX; only explicit non-dialogue clip mutes apply.
+  // On separated Demucs stems, auto-muted dialogue clips must NOT mute BGM/SFX;
+  // explicit non-dialogue clip mutes and explicit user-toggled dialogue mutes (userMuted: true) apply.
   const effectiveMutedClips = isSeparatedStem && !isCustomBgm
-    ? clipsArr.filter((c) => c && c.isMuted && !c.isDialogue)
+    ? clipsArr.filter((c) => c && (c.isMuted || c.muted) && (!c.isDialogue || c.userMuted === true))
     : clipsArr;
   return {
     safeBgVol,
@@ -1305,15 +1306,131 @@ function resolveSegmentRelativeAtempoFactor(seg) {
   return Math.min(4.0, Math.max(0.25, ratio));
 }
 
+function isPreBakedThoughtAudioPath(audioPathOrRef) {
+  if (!audioPathOrRef) return false;
+  return /_thought_/i.test(String(audioPathOrRef).split("?")[0]);
+}
+
+function shouldApplyInnerThoughtEffectToSegment(seg) {
+  if (!seg || typeof seg !== "object") return false;
+  const isThought = seg.deliveryType === "inner_thought" || seg.audioEffect === "inner_thought_reverb";
+  if (!isThought) return false;
+  const ref = seg.audioPath || seg.audioFile || seg.audioUrl || "";
+  return !isPreBakedThoughtAudioPath(ref);
+}
+
+function buildInnerThoughtFilterParts(seg = {}) {
+  const resolvedConfig = resolveInnerThoughtEffectConfig(seg?.effectConfig || {});
+  const { inGain, outGain, delays, decays } = resolvedConfig;
+  const echoFilter = `aecho=${inGain}:${outGain}:${delays}:${decays}`;
+  return [
+    "apad=pad_dur=0.14",
+    "highpass=f=220",
+    "lowpass=f=5400",
+    echoFilter,
+    "volume=1.30",
+    "alimiter=limit=0.92:attack=5:release=50",
+  ];
+}
+
+function resolveSegmentTimelineEndBoundSec(seg, startSec = 0, nextSpokenSegStart = null) {
+  if (!seg || typeof seg !== "object") return null;
+  const s = Number.isFinite(Number(startSec)) ? Number(startSec) : 0;
+  const pickFuture = (val) => {
+    const num = Number(val);
+    return Number.isFinite(num) && num > s + 0.05 ? num : null;
+  };
+  const renderedEnd = pickFuture(seg.renderedEnd);
+  const endSec = pickFuture(seg.endSec);
+  const audioEndSec = pickFuture(seg.audioEndSec);
+  const nextStart = pickFuture(nextSpokenSegStart);
+
+  let bound = null;
+  if (renderedEnd !== null) {
+    bound = renderedEnd;
+  } else if (seg.userTrimmed) {
+    bound = audioEndSec ?? endSec;
+  } else if (audioEndSec !== null && endSec !== null && audioEndSec > endSec + 0.02) {
+    const collidesWithNext = nextStart !== null && audioEndSec > nextStart - 0.01;
+    bound = (collidesWithNext || seg.audioOverrun)
+      ? Math.min(endSec, audioEndSec)
+      : audioEndSec;
+  } else {
+    bound = audioEndSec ?? endSec;
+  }
+
+  if (nextStart !== null) {
+    bound = bound !== null ? Math.min(bound, nextStart) : nextStart;
+  }
+  return bound;
+}
+
+function buildNextSpokenSegmentStartByIndex(segments = []) {
+  const nextMap = new Map();
+  if (!Array.isArray(segments) || segments.length === 0) return nextMap;
+  const entries = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!seg || isSegmentMuted(seg)) continue;
+    const startSec = resolveSegmentStartSec(seg, i * 4);
+    const trackRow = typeof seg.trackRow === "number" && Number.isFinite(seg.trackRow) ? seg.trackRow : 0;
+    entries.push({ idx: i, seg, startSec, trackRow });
+  }
+  entries.sort((a, b) => (a.startSec - b.startSec) || (a.idx - b.idx));
+  for (let i = 0; i < entries.length; i++) {
+    const cur = entries[i];
+    for (let j = i + 1; j < entries.length; j++) {
+      const next = entries[j];
+      if (next.startSec <= cur.startSec + 0.05) continue;
+      if (next.seg.userShifted && next.trackRow !== cur.trackRow) continue;
+      nextMap.set(cur.idx, next.startSec);
+      break;
+    }
+  }
+  return nextMap;
+}
+
+function resolveSegmentUnclampedDurationSec(seg) {
+  if (!seg || typeof seg !== "object") return null;
+  const candidates = [
+    seg._naturalAudioDur,
+    seg.finalAudioDuration,
+    seg.audioDurationSec,
+    seg.audioDuration,
+    seg.originalAudioDuration,
+    seg.rawAudioDur,
+  ];
+  for (const cand of candidates) {
+    const num = Number(cand);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return null;
+}
+
 function buildSegmentMixFilterChain(seg, nextOverlap = null, startMs = 0, prevOverlap = null) {
   const rawOffset = Number.isFinite(seg.audioOffset) ? seg.audioOffset : 0;
-  const dur = Number.isFinite(seg.durSec) && seg.durSec > 0 ? seg.durSec : null;
+  const rawDur = Number.isFinite(seg.durSec) && seg.durSec > 0 ? seg.durSec : null;
+  const startSecVal = Number.isFinite(Number(seg.startSec)) ? Number(seg.startSec) : resolveSegmentStartSec(seg, 0);
+  const boundEnd = resolveSegmentTimelineEndBoundSec(seg, startSecVal);
+  const boundDur = boundEnd !== null ? roundSec3(Math.max(0.05, boundEnd - startSecVal)) : null;
+  const unclampedMetaDur = resolveSegmentUnclampedDurationSec(seg);
+  const isImplicitEndClamped = Boolean(
+    boundDur !== null &&
+    (
+      seg._endBoundClamped ||
+      (Number.isFinite(unclampedMetaDur) && unclampedMetaDur > boundDur + 0.015) ||
+      (Number.isFinite(rawDur) && rawDur > boundDur + 0.015)
+    )
+  );
+  const dur = (boundDur !== null && (!rawDur || rawDur > boundDur))
+    ? boundDur
+    : rawDur;
   const audioOffset = (dur && rawOffset >= dur) ? 0 : Math.max(0, rawOffset);
   const delayMs = Number.isFinite(Number(startMs)) ? Math.max(0, Math.round(Number(startMs))) : 0;
 
   const filters = [];
   const relSpeed = resolveSegmentRelativeAtempoFactor(seg);
-  if (dur > 0 && (seg.audioTrimmed || seg.userTrimmed || audioOffset > 0)) {
+  if (dur > 0 && (seg.audioTrimmed || seg.userTrimmed || audioOffset > 0 || isImplicitEndClamped)) {
     const sourceDur = Math.abs(relSpeed - 1.0) > 0.005 ? roundSec3(dur * relSpeed) : dur;
     if (Number.isFinite(sourceDur) && sourceDur > 0) {
       filters.push(`atrim=start=${audioOffset}:duration=${sourceDur}`, "asetpts=PTS-STARTPTS");
@@ -1321,6 +1438,9 @@ function buildSegmentMixFilterChain(seg, nextOverlap = null, startMs = 0, prevOv
   }
   if (Math.abs(relSpeed - 1.0) > 0.005) {
     filters.push(buildAtempoFilter(relSpeed));
+  }
+  if (shouldApplyInnerThoughtEffectToSegment(seg)) {
+    filters.push(...buildInnerThoughtFilterParts(seg));
   }
 
   // Use precomputed crossfade plan when provided, or derive directly from prevOverlap/nextOverlap
@@ -1403,6 +1523,9 @@ function buildSegmentMixFilterChain(seg, nextOverlap = null, startMs = 0, prevOv
     (!dur || fadeOutStart < dur)
   ) {
     filters.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOutDur.toFixed(3)}:curve=${CROSSFADE_CURVE}`);
+  } else if (isImplicitEndClamped && dur && dur > 0.04) {
+    const clampFadeStart = Math.max(0, roundSec3(dur - 0.015));
+    filters.push(`afade=t=out:st=${clampFadeStart.toFixed(3)}:d=0.015:curve=${CROSSFADE_CURVE}`);
   }
 
   filters.push(`adelay=${delayMs}|${delayMs}`);
@@ -1454,10 +1577,30 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
       if (seg0.audioTrimmed && typeof seg0.audioEndSec === "number" && typeof seg0.audioStartSec === "number" && seg0.audioEndSec > seg0.audioStartSec) {
         dur = Math.max(0.1, parseFloat((seg0.audioEndSec - seg0.audioStartSec).toFixed(3)));
       }
-      const audioOffset = (dur && rawOffset >= dur) ? 0 : Math.max(0, rawOffset);
       const relSpeed0 = resolveSegmentRelativeAtempoFactor(seg0);
+      const boundEnd0 = resolveSegmentTimelineEndBoundSec(seg0, secVal);
+      const boundDur0 = boundEnd0 !== null ? roundSec3(Math.max(0.05, boundEnd0 - secVal)) : null;
+      let probedNaturalDur0 = resolveSegmentUnclampedDurationSec(seg0);
+      if (boundDur0 !== null && !seg0.audioTrimmed && validSegs[0].audioPath) {
+        try {
+          const realFileDur0 = await getMediaDuration(validSegs[0].audioPath);
+          if (Number.isFinite(realFileDur0) && realFileDur0 > 0.05) {
+            const effOff0 = (rawOffset >= realFileDur0) ? 0 : Math.max(0, rawOffset);
+            probedNaturalDur0 = roundSec3(Math.max(0.05, (realFileDur0 - effOff0) / relSpeed0));
+          }
+        } catch (_) {}
+      }
+      const isImplicitEndClamped0 = Boolean(
+        boundDur0 !== null &&
+        ((Number.isFinite(probedNaturalDur0) && probedNaturalDur0 > boundDur0 + 0.015) ||
+         (Number.isFinite(dur) && dur > boundDur0 + 0.015))
+      );
+      if (boundDur0 !== null && (!dur || dur > boundDur0)) {
+        dur = boundDur0;
+      }
+      const audioOffset = (dur && rawOffset >= dur) ? 0 : Math.max(0, rawOffset);
       const filters = [TTS_AUDIO_NORMALIZE_FILTER, KHMER_VOICE_LEVELING_FILTER];
-      if (dur > 0 && (seg0.audioTrimmed || seg0.userTrimmed || audioOffset > 0)) {
+      if (dur > 0 && (seg0.audioTrimmed || seg0.userTrimmed || audioOffset > 0 || isImplicitEndClamped0)) {
         const sourceDur0 = Math.abs(relSpeed0 - 1.0) > 0.005 ? roundSec3(dur * relSpeed0) : dur;
         if (Number.isFinite(sourceDur0) && sourceDur0 > 0) {
           filters.push(`atrim=start=${audioOffset}:duration=${sourceDur0}`, "asetpts=PTS-STARTPTS");
@@ -1465,6 +1608,12 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
       }
       if (Math.abs(relSpeed0 - 1.0) > 0.005) {
         filters.push(buildAtempoFilter(relSpeed0));
+      }
+      if (isImplicitEndClamped0 && dur > 0.04) {
+        filters.push(`afade=t=out:st=${Math.max(0, roundSec3(dur - 0.015)).toFixed(3)}:d=0.015:curve=${CROSSFADE_CURVE}`);
+      }
+      if (shouldApplyInnerThoughtEffectToSegment(seg0)) {
+        filters.push(...buildInnerThoughtFilterParts(seg0));
       }
       filters.push("alimiter=limit=0.95");
       if (startMs > 0) filters.push(`adelay=${startMs}|${startMs}`);
@@ -1525,8 +1674,14 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
     // Helper: Resolve actual segment audio durations & precompute smooth overlap crossfade plan across ALL segments
     // (including across batch boundaries) so export audio matches Web Audio Live Preview seamlessly.
     const prepareSegmentsWithCrossfade = async (segs) => {
-      const prepared = segs.map((seg, idx) => {
-        const secVal = resolveSegmentStartSec(seg, idx * 4);
+      const preTimed = segs.map((seg, idx) => ({
+        ...seg,
+        startSec: resolveSegmentStartSec(seg, idx * 4),
+        audioStartSec: resolveSegmentStartSec(seg, idx * 4),
+      }));
+      const nextSpokenStarts = buildNextSpokenSegmentStartByIndex(preTimed);
+      const prepared = preTimed.map((seg, idx) => {
+        const secVal = seg.startSec;
         const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
         let dur = null;
         if (seg.audioTrimmed && typeof seg.audioEndSec === "number" && typeof seg.audioStartSec === "number" && seg.audioEndSec > seg.audioStartSec) {
@@ -1540,17 +1695,24 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
         } else if (typeof seg.duration === "number" && Number.isFinite(seg.duration) && seg.duration > 0) {
           dur = seg.duration;
         }
+        const rawSlotBound = resolveSegmentTimelineEndBoundSec(seg, secVal);
+        const boundEnd = rawSlotBound !== null
+          ? resolveSegmentTimelineEndBoundSec(seg, secVal, nextSpokenStarts.get(idx) ?? null)
+          : null;
         return {
           ...seg,
           startSec: secVal,
           durSec: dur || 3.0,
           _hasMetaDur: dur !== null,
           _isTrimmed: isTrimmed,
+          _boundEnd: boundEnd,
+          _naturalAudioDur: dur,
+          _endBoundClamped: false,
         };
       });
 
-      // Probe real media duration ONLY for untrimmed segments missing duration or within 0.6s of a neighbor
-      // (detects exact audio overlap duration without unnecessary ffprobe overhead on isolated clips).
+      // Probe real media duration for untrimmed segments missing duration, within 0.6s of a neighbor,
+      // or carrying an explicit timeline bound (catches overrun MP3s that exceed slot endSec).
       const byStart = prepared
         .map((item, idx) => ({ item, idx }))
         .sort((a, b) => (a.item.startSec - b.item.startSec) || (a.idx - b.idx));
@@ -1558,7 +1720,7 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
       for (let i = 0; i < byStart.length; i++) {
         const cur = byStart[i];
         if (cur.item._isTrimmed) continue;
-        if (!cur.item._hasMetaDur) {
+        if (!cur.item._hasMetaDur || cur.item._boundEnd !== null) {
           probeIndices.add(cur.idx);
         }
         if (i + 1 < byStart.length) {
@@ -1584,13 +1746,29 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
               const rawOffset = typeof item.audioOffset === "number" && !isNaN(item.audioOffset) ? item.audioOffset : 0;
               const effectiveOffset = rawOffset >= probed ? 0 : Math.max(0, rawOffset);
               const relSpeed = resolveSegmentRelativeAtempoFactor(item);
-              item.durSec = roundSec3(Math.max(0.05, (probed - effectiveOffset) / relSpeed));
+              const probedPlayable = roundSec3(Math.max(0.05, (probed - effectiveOffset) / relSpeed));
+              item._naturalAudioDur = probedPlayable;
+              item.durSec = probedPlayable;
             }
           } catch (_) {}
         }));
       }
 
       prepared.forEach((item) => {
+        if (item._boundEnd !== null) {
+          const boundDur = roundSec3(Math.max(0.05, item._boundEnd - item.startSec));
+          const naturalDur = item._naturalAudioDur || item.durSec;
+          if (Number.isFinite(naturalDur) && naturalDur > boundDur + 0.015) {
+            item._endBoundClamped = true;
+            item.durSec = boundDur;
+          } else if (item.durSec > boundDur) {
+            item.durSec = boundDur;
+          }
+          // Ensure buildSegmentMixFilterChain's own resolveSegmentTimelineEndBoundSec sees the exact clamped bound
+          if (!item.renderedEnd || Number(item.renderedEnd) > item._boundEnd) {
+            item.renderedEnd = item._boundEnd;
+          }
+        }
         item.endSec = roundSec3(item.startSec + item.durSec);
       });
 
@@ -1783,12 +1961,12 @@ async function applyInnerThoughtAudioEffect({
     throw new Error(`រកមិនឃើញ File សំឡេងដើម៖ ${inputAudioPath}`);
   }
 
-  const inGain = effectConfig.inGain ?? 0.85;
-  const outGain = effectConfig.outGain ?? 0.75;
-  const delays = effectConfig.delays ?? "40|90";
-  const decays = effectConfig.decays ?? "0.3|0.15";
-
-  const echoFilter = `aecho=${inGain}:${outGain}:${delays}:${decays}`;
+  const resolvedConfig = resolveInnerThoughtEffectConfig(effectConfig);
+  // Warm internal-monologue EQ + tail headroom + multi-tap reverb + safety limiter (prevents clipping & muddiness)
+  const thoughtFilterChain = [
+    TTS_AUDIO_NORMALIZE_FILTER,
+    ...buildInnerThoughtFilterParts({ effectConfig: resolvedConfig }),
+  ].join(",");
   const outDir = path.dirname(outputPath);
   if (!fs.existsSync(outDir)) {
     fs.mkdirSync(outDir, { recursive: true });
@@ -1807,7 +1985,7 @@ async function applyInnerThoughtAudioEffect({
     const proc = spawnFfmpeg([
       "-y",
       "-i", safeInput,
-      "-af", `${TTS_AUDIO_NORMALIZE_FILTER},${echoFilter}`,
+      "-af", thoughtFilterChain,
       "-ar", "44100",
       "-ac", "2",
       "-c:a", "libmp3lame",
@@ -1861,7 +2039,7 @@ async function applyInnerThoughtAudioEffect({
     duration,
     sizeBytes,
     effect: "inner_thought_reverb",
-    effectConfig: { inGain, outGain, delays, decays },
+    effectConfig: resolvedConfig,
   };
 }
 
@@ -1947,6 +2125,12 @@ module.exports = {
   autoStretchTtsAudio,
   applyExactAudioSpeed,
   applyInnerThoughtAudioEffect,
+  isPreBakedThoughtAudioPath,
+  shouldApplyInnerThoughtEffectToSegment,
+  buildInnerThoughtFilterParts,
+  resolveSegmentTimelineEndBoundSec,
+  buildNextSpokenSegmentStartByIndex,
+  resolveSegmentUnclampedDurationSec,
   mergeTimeIntervals,
   buildDynamicDuckingFilter,
   resolveSpeechIntervals,

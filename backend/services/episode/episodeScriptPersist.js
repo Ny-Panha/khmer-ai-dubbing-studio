@@ -1,6 +1,8 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
+const { isSegmentSkipTts, getSegmentKhmerText } = require('../../models/segmentModel');
+const { computeSegmentTextSha256Candidates } = require('./episodeAudioPreserve');
 const {
   getProjectsDir,
   loggedHydratedEpisodes,
@@ -205,30 +207,143 @@ async function verifyPersistedEpisodeFile({ episodePath, cleanSeries, cleanEpiso
   return diskCount;
 }
 
-function applyScriptDataToTargetEpisode(targetEp, incomingSegments, restScriptData, generationMode, status) {
+function buildPriorSegmentTextLookup(priorSegments) {
+  const byId = new Map();
+  const byCue = new Map();
+  const byAudio = new Map();
+  if (!Array.isArray(priorSegments)) return { byId, byCue, byAudio };
+  for (const seg of priorSegments) {
+    if (!seg || typeof seg !== 'object') continue;
+    const text = getSegmentKhmerText(seg) || String(seg.text || '').trim();
+    const idKey = firstTruthy(seg.segmentId, seg.id);
+    if (idKey !== undefined && idKey !== null && idKey !== '' && !byId.has(String(idKey))) {
+      byId.set(String(idKey), text);
+    }
+    if (seg.sourceCueId && !byCue.has(String(seg.sourceCueId))) {
+      byCue.set(String(seg.sourceCueId), text);
+    }
+    const audioRef = firstTruthy(seg.audioUrl, seg.audioPath, seg.audioFile);
+    if (audioRef && !byAudio.has(String(audioRef))) {
+      byAudio.set(String(audioRef), text);
+    }
+  }
+  return { byId, byCue, byAudio };
+}
+
+function isSegmentVoicedRef(seg) {
+  return Boolean(seg && typeof seg === 'object' && firstTruthy(seg.audioUrl, seg.audioPath, seg.audioFile));
+}
+
+function isIncomingSegmentAudioStale(seg, priorLookup, { isFillMissing = false } = {}) {
+  if (!seg || typeof seg !== 'object') return false;
+  if (seg.audioOutdated === true || seg.ttsStatus === 'outdated') return true;
+  if (isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') return false;
+  const khmerText = getSegmentKhmerText(seg) || String(seg.text || '').trim();
+  if (!khmerText) return false;
+  if (seg.textHash) {
+    const hashes = computeSegmentTextSha256Candidates(khmerText);
+    if (hashes.length > 0 && !hashes.includes(seg.textHash)) return true;
+  }
+  if (isFillMissing) {
+    const audioRef = firstTruthy(seg.audioUrl, seg.audioPath, seg.audioFile);
+    if (audioRef && priorLookup.byAudio?.has(String(audioRef))) {
+      return priorLookup.byAudio.get(String(audioRef)) !== khmerText;
+    }
+  }
+  const idKey = firstTruthy(seg.segmentId, seg.id);
+  const priorText = (idKey !== undefined && idKey !== null && idKey !== '' && priorLookup.byId.has(String(idKey)))
+    ? priorLookup.byId.get(String(idKey))
+    : (seg.sourceCueId && priorLookup.byCue.has(String(seg.sourceCueId)) ? priorLookup.byCue.get(String(seg.sourceCueId)) : null);
+  return Boolean(priorText && priorText !== khmerText);
+}
+
+function applyScriptDataToTargetEpisode(
+  targetEp,
+  incomingSegments,
+  restScriptData,
+  generationMode,
+  status,
+  { hasPriorDiskAudio = false, fillMissingMergeInfo = null } = {}
+) {
   const resolvedMode = restScriptData.mode || 'dialogue';
   const resolvedGenMode = firstTruthy(generationMode, restScriptData.generationMode, targetEp.generationMode, resolvedMode);
+  const isFillMissingMerge = Boolean(fillMissingMergeInfo?.fillMissing);
+  const priorLookup = buildPriorSegmentTextLookup(targetEp.scriptData?.segments);
   const hasAnyVoicedSegment = incomingSegments.some(
-    (seg) => seg && typeof seg === 'object' && Boolean(firstTruthy(seg.audioUrl, seg.audioPath, seg.audioFile)) && seg.audioGenerated !== false
+    (seg) => isSegmentVoicedRef(seg) && seg.audioGenerated !== false
+  );
+  const hadPriorVoicedSegment = Array.isArray(targetEp.scriptData?.segments) && targetEp.scriptData.segments.some(
+    (seg) => seg && typeof seg === 'object' && Boolean(firstTruthy(seg.audioUrl, seg.audioPath, seg.audioFile, seg.audioGenerated))
   );
   const hadPriorAudio = Boolean(
-    firstTruthy(targetEp.audioGenerated, targetEp.hasAudio, targetEp.fullAudioUrl, targetEp.fullAudioPath, targetEp.audioOutdated)
+    firstTruthy(targetEp.audioGenerated, targetEp.hasAudio, targetEp.fullAudioUrl, targetEp.fullAudioPath, targetEp.audioOutdated, targetEp.isAudioOutdated) ||
+    hadPriorVoicedSegment ||
+    hasPriorDiskAudio
   );
+  const fillMissingMasterAudioStale = Boolean(
+    isFillMissingMerge &&
+    hadPriorAudio &&
+    hasAnyVoicedSegment &&
+    (Number(fillMissingMergeInfo.addedCount || 0) > 0 || Number(fillMissingMergeInfo.removedDuplicatesCount || 0) > 0)
+  );
+  const shouldInvalidatePriorAudio = incomingSegments.length > 0 && !hasAnyVoicedSegment && hadPriorAudio;
+  const persistedSegments = incomingSegments.map((seg) => {
+    if (!seg || typeof seg !== 'object') return seg;
+    if (isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') return seg;
+    const khmerText = getSegmentKhmerText(seg) || String(seg.text || '').trim();
+    if (!khmerText) return seg;
+    if (shouldInvalidatePriorAudio) {
+      return {
+        ...seg,
+        audioOutdated: true,
+        audioGenerated: false,
+        ttsStatus: seg.ttsStatus === 'ready' ? 'outdated' : (seg.ttsStatus || 'pending'),
+      };
+    }
+    if (isSegmentVoicedRef(seg) && isIncomingSegmentAudioStale(seg, priorLookup, { isFillMissing: isFillMissingMerge })) {
+      return {
+        ...seg,
+        audioOutdated: true,
+        audioGenerated: false,
+        ttsStatus: 'outdated',
+      };
+    }
+    return seg;
+  });
+
+  const anySpokenOutdated = persistedSegments.some((seg) => {
+    if (!seg || typeof seg !== 'object' || isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') return false;
+    const khmerText = getSegmentKhmerText(seg) || String(seg.text || '').trim();
+    return Boolean(khmerText && (seg.audioOutdated === true || seg.ttsStatus === 'outdated'));
+  });
+  const anySpokenStillFresh = persistedSegments.some((seg) => {
+    if (!seg || typeof seg !== 'object' || isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') return false;
+    return isSegmentVoicedRef(seg) && seg.audioGenerated !== false && !seg.audioOutdated && seg.ttsStatus !== 'outdated';
+  });
 
   targetEp.scriptData = {
     ...restScriptData,
     mode: resolvedMode,
     generationMode: resolvedGenMode,
-    segments: incomingSegments,
-    hasScript: incomingSegments.length > 0,
-    totalSegments: incomingSegments.length,
+    segments: persistedSegments,
+    hasScript: persistedSegments.length > 0,
+    totalSegments: persistedSegments.length,
     updatedAt: Date.now(),
   };
   targetEp.generationMode = resolvedGenMode;
   targetEp.deletedSegmentKeys = [];
-  if (incomingSegments.length > 0) {
+  if (persistedSegments.length > 0) {
     targetEp.status = status || 'translated';
-    if (!hasAnyVoicedSegment && hadPriorAudio) targetEp.audioOutdated = true;
+    if (shouldInvalidatePriorAudio || anySpokenOutdated || fillMissingMasterAudioStale) {
+      targetEp.audioOutdated = true;
+      targetEp.isAudioOutdated = true;
+      targetEp.fullAudioUrl = null;
+      targetEp.fullAudioPath = null;
+      if (!anySpokenStillFresh) {
+        targetEp.audioGenerated = false;
+        targetEp.hasAudio = false;
+      }
+    }
   }
   targetEp.lastModified = Date.now();
 }
@@ -249,6 +364,7 @@ async function persistEpisodeScriptData({
   seriesGenre = null,
   seriesDetectedGenre = null,
   seriesSpeakerMap = null,
+  fillMissingMergeInfo = null,
   jobId = null,
   projectsDir = getProjectsDir(),
   _afterWriteHook = null,
@@ -289,8 +405,19 @@ async function persistEpisodeScriptData({
     }
 
     const targetEp = await readEpisodeFromManifestAsync(cleanSeries, targetManifestEp, { projectsDir });
+    const epAudioDir = path.join(seriesDir, 'episodes', targetEp.id, 'audio');
+    let hasPriorDiskAudio = false;
+    try {
+      const audioEntries = await fsp.readdir(epAudioDir);
+      hasPriorDiskAudio = audioEntries.some((f) => /\.mp3$/i.test(f) && !f.startsWith('.tmp'));
+    } catch (_err) {
+      hasPriorDiskAudio = false;
+    }
     const { script: _droppedDupScript, ...restScriptData } = (scriptData && typeof scriptData === 'object') ? scriptData : {};
-    applyScriptDataToTargetEpisode(targetEp, incomingSegments, restScriptData, generationMode, status);
+    applyScriptDataToTargetEpisode(targetEp, incomingSegments, restScriptData, generationMode, status, {
+      hasPriorDiskAudio,
+      fillMissingMergeInfo,
+    });
 
     if (seriesGenre) freshSeries.genre = seriesGenre;
     if (seriesDetectedGenre) freshSeries.detectedGenre = seriesDetectedGenre;

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
-const { isSegmentSkipTts, getSegmentKhmerText } = require('../../models/segmentModel');
+const { isSegmentSkipTts, isSegmentMuted, getSegmentKhmerText } = require('../../models/segmentModel');
+const { computeMasterAudioSignature } = require('../ttsService');
 const {
   getUploadsDir,
   getProjectsDir,
@@ -9,8 +10,9 @@ const {
   safeReadJsonSync,
   firstTruthy,
 } = require('./episodeLocking');
-const { isAudioRefForEpisode } = require('./episodeAudioPreserve');
+const { isAudioRefForEpisode, quarantineCrossScopeEpisodeAudio } = require('./episodeAudioPreserve');
 const { hydrateEpisodeSegmentAudio } = require('./episodeAudioRelink');
+const { computeEpisodeSegmentAudioState, isLegacyLeakyTurboStem } = require('./episodeSummary');
 
 function extractCompletedJobCandidate(epJobsDir, jFile) {
   const jobJson = safeReadJsonSync(path.join(epJobsDir, jFile), null);
@@ -206,7 +208,7 @@ function syncScriptSegmentCounts(ep) {
 }
 
 function hasOutdatedEpisodeAudio(ep) {
-  if (ep.audioOutdated) return true;
+  if (ep.audioOutdated || ep.isAudioOutdated) return true;
   const segments = ep.scriptData?.segments;
   if (!Array.isArray(segments)) return false;
   return segments.some((s) => {
@@ -216,29 +218,121 @@ function hasOutdatedEpisodeAudio(ep) {
   });
 }
 
+function needsDryInnerThoughtEffect(seg) {
+  if (!seg || typeof seg !== 'object') return false;
+  const isThought = seg.deliveryType === 'inner_thought' || seg.audioEffect === 'inner_thought_reverb';
+  if (!isThought) return false;
+  const ref = seg.audioPath || seg.audioFile || seg.audioUrl || '';
+  return !/_thought_/i.test(String(ref).split('?')[0]);
+}
+
+function normalizeEpisodeAudioRef(ref) {
+  if (!ref || typeof ref !== 'string') return '';
+  return ref.split(/[?#]/)[0].replace(/\\/g, '/').trim().toLowerCase();
+}
+
+function isDiskMasterNarrationStaleForEpisode(ep, narrationPath) {
+  if (hasOutdatedEpisodeAudio(ep)) return true;
+  const rawSegments = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
+  const activeSegments = rawSegments.filter((s) => (
+    s
+    && !isSegmentSkipTts(s)
+    && !isSegmentMuted(s)
+    && (s.audioPath || s.audioFile || s.audioUrl)
+  ));
+  if (activeSegments.length === 0) return false;
+
+  const sigPath = `${narrationPath}.sig`;
+  const recordedSig = fs.existsSync(sigPath) ? fs.readFileSync(sigPath, 'utf8').trim() : null;
+  const epSig = typeof ep.masterAudioSignature === 'string' ? ep.masterAudioSignature.trim() : null;
+  const expectedActiveSig = computeMasterAudioSignature(activeSegments);
+  const expectedAllSig = computeMasterAudioSignature(rawSegments);
+  const sigMatches = Boolean(
+    recordedSig && (recordedSig === expectedActiveSig || recordedSig === expectedAllSig)
+  );
+  const epSigMatches = Boolean(
+    epSig && (epSig === expectedActiveSig || epSig === expectedAllSig)
+  );
+
+  if (recordedSig && !sigMatches) return true;
+  if (epSig && !epSigMatches) return true;
+  if (ep.masterAudioSignature === null && !sigMatches) return true;
+  if (activeSegments.some(needsDryInnerThoughtEffect) && !sigMatches) return true;
+  return false;
+}
+
 function hydrateMasterNarrationAudio(ep, cleanSeries, seriesDir) {
   let mutated = false;
   const narrationFilename = `${ep.id}_narration_khmer.mp3`;
   const narrationPath = path.join(seriesDir, 'episodes', ep.id, 'audio', narrationFilename);
   const relAudioUrl = `/uploads/projects/${cleanSeries}/episodes/${ep.id}/audio/${narrationFilename}`;
   const hasNarrationFile = fs.existsSync(narrationPath) && fs.statSync(narrationPath).size > 0;
+  const masterStale = hasNarrationFile ? isDiskMasterNarrationStaleForEpisode(ep, narrationPath) : false;
 
-  const isCrossEpisodeFullAudio = Boolean(
-    (ep.fullAudioUrl && !isAudioRefForEpisode(ep.fullAudioUrl, ep.id)) ||
-    (ep.fullAudioPath && !isAudioRefForEpisode(ep.fullAudioPath, ep.id))
+  const normFullUrl = normalizeEpisodeAudioRef(ep.fullAudioUrl);
+  const normFullPath = normalizeEpisodeAudioRef(ep.fullAudioPath);
+  const normRelUrl = normalizeEpisodeAudioRef(relAudioUrl);
+  const normNarrationPath = normalizeEpisodeAudioRef(narrationPath);
+  const pointsToOwnNarration = Boolean(
+    (normFullPath && normFullPath === normNarrationPath) ||
+    (normFullUrl && normFullUrl === normRelUrl)
   );
-  if (isCrossEpisodeFullAudio) {
-    ep.fullAudioUrl = hasNarrationFile ? relAudioUrl : null;
-    ep.fullAudioPath = hasNarrationFile ? narrationPath : null;
-    if (hasNarrationFile) {
-      ep.audioGenerated = true;
-      ep.hasAudio = true;
+
+  const segments = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
+  const segAudioState = segments.length > 0 ? computeEpisodeSegmentAudioState(ep, segments) : null;
+
+  if (!hasNarrationFile && (pointsToOwnNarration || hasOutdatedEpisodeAudio(ep) || Boolean(ep.fullAudioPath)) && (ep.fullAudioUrl || ep.fullAudioPath)) {
+    ep.fullAudioUrl = null;
+    ep.fullAudioPath = null;
+    if (ep.masterAudioSignature !== undefined && ep.masterAudioSignature !== null) {
+      ep.masterAudioSignature = null;
     }
     mutated = true;
   }
 
+  if (masterStale && (pointsToOwnNarration || ep.fullAudioUrl || ep.fullAudioPath || ep.masterAudioSignature)) {
+    ep.fullAudioUrl = null;
+    ep.fullAudioPath = null;
+    ep.masterAudioSignature = null;
+    mutated = true;
+  }
+
+  if (segAudioState) {
+    if (segAudioState.allSpokenReady && !segAudioState.hasAudioOutdated) {
+      if (!ep.audioGenerated || !ep.hasAudio) {
+        ep.audioGenerated = true;
+        ep.hasAudio = true;
+        mutated = true;
+      }
+      if (ep.status === 'translated' || ep.status === 'uploaded') {
+        ep.status = 'voicing';
+        mutated = true;
+      }
+    } else if (segAudioState.hasAudioOutdated && (!ep.audioOutdated || !ep.isAudioOutdated)) {
+      ep.audioOutdated = true;
+      ep.isAudioOutdated = true;
+      mutated = true;
+    }
+  } else if (ep.isAudioOutdated === true && !ep.audioOutdated) {
+    ep.audioOutdated = true;
+    mutated = true;
+  }
+
+  const isCrossEpisodeFullAudio = Boolean(
+    (ep.fullAudioUrl && !isAudioRefForEpisode(ep.fullAudioUrl, ep.id, cleanSeries)) ||
+    (ep.fullAudioPath && !isAudioRefForEpisode(ep.fullAudioPath, ep.id, cleanSeries))
+  );
+  if (isCrossEpisodeFullAudio) {
+    const canAttachOwnNarration = hasNarrationFile && !hasOutdatedEpisodeAudio(ep) && !masterStale;
+    ep.fullAudioUrl = canAttachOwnNarration ? relAudioUrl : null;
+    ep.fullAudioPath = canAttachOwnNarration ? narrationPath : null;
+    ep.audioGenerated = canAttachOwnNarration || Boolean(segAudioState?.allSpokenReady);
+    ep.hasAudio = canAttachOwnNarration || Boolean(segAudioState?.hasAnyAudio);
+    mutated = true;
+  }
+
   const missingFullAudio = !ep.audioGenerated || !ep.fullAudioUrl || !ep.fullAudioPath || !fs.existsSync(ep.fullAudioPath);
-  if (!hasOutdatedEpisodeAudio(ep) && hasNarrationFile && missingFullAudio) {
+  if (!hasOutdatedEpisodeAudio(ep) && !masterStale && hasNarrationFile && missingFullAudio) {
     ep.audioGenerated = true;
     ep.fullAudioUrl = relAudioUrl;
     ep.fullAudioPath = narrationPath;
@@ -249,9 +343,36 @@ function hydrateMasterNarrationAudio(ep, cleanSeries, seriesDir) {
   return mutated;
 }
 
-function applySafeDiskHydration(ep, cleanSeries, seriesDir, resolvedProjectsDir = getProjectsDir()) {
-  if (!ep || !ep.id || ep.isSummary === true) return false;
+function quarantineLegacyLeakyTurboDemucs(ep) {
   let mutated = false;
+  if (ep.separationArtifacts && typeof ep.separationArtifacts === 'object' && ep.separationArtifacts.turbo) {
+    const turboArt = ep.separationArtifacts.turbo;
+    if (isLegacyLeakyTurboStem(turboArt.cleanBgmPath || turboArt.bgmAudioUrl)) {
+      delete ep.separationArtifacts.turbo;
+      mutated = true;
+    }
+  }
+  const activePreset = String(ep.separationPreset || 'turbo').toLowerCase();
+  if (activePreset === 'turbo' && isLegacyLeakyTurboStem(ep.cleanBgmPath || ep.bgmAudioUrl)) {
+    ep.bgmAudioUrl = null;
+    ep.cleanBgmPath = null;
+    ep.isDemucsDone = false;
+    ep.hasDemucs = false;
+    mutated = true;
+  } else if (mutated && activePreset === 'turbo' && !ep.separationArtifacts?.turbo) {
+    ep.bgmAudioUrl = null;
+    ep.cleanBgmPath = null;
+    ep.isDemucsDone = false;
+    ep.hasDemucs = false;
+  }
+  return mutated;
+}
+
+function applySafeDiskHydration(ep, cleanSeries, seriesDir, resolvedProjectsDir = getProjectsDir()) {
+  if (!ep || ep.isSummary === true) return false;
+  let mutated = quarantineCrossScopeEpisodeAudio(ep, ep.id || null, cleanSeries);
+  if (quarantineLegacyLeakyTurboDemucs(ep)) mutated = true;
+  if (!ep.id) return mutated;
   if (hydrateRenderedVideoRef(ep, resolvedProjectsDir)) mutated = true;
   if (hydrateVideoFromDisk(ep, cleanSeries, seriesDir)) mutated = true;
   if (hydrateScriptFromCompletedJob(ep, cleanSeries, seriesDir, resolvedProjectsDir)) mutated = true;

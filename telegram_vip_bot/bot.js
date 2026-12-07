@@ -29,6 +29,9 @@ const {
   buildPaymentReceivedView,
   buildAdminMembersPageView,
   buildExpiringSoonView,
+  buildAddDaysPickerView,
+  buildAddDaysPromptView,
+  buildAddDaysConfirmView,
   classifyCallbackAction
 } = require('./ui');
 const {
@@ -43,7 +46,9 @@ const {
 const {
   runExpirySweep,
   handleAdminExpiryAction,
-  checkBotGroupPermissions
+  checkBotGroupPermissions,
+  addDaysToUser,
+  addDaysToAllActiveUsers
 } = require('./expiry');
 
 const token = process.env.BOT_TOKEN;
@@ -106,6 +111,8 @@ const UI_CONFIG = {
 // Cache Telegram file_id per QR file path so in-place plan switching is instant (<150ms)
 const qrFileIdCache = new Map();
 const activeBakongPollers = new Map();
+const pendingAdminAddDays = new Map();
+const ADD_DAYS_SESSION_TTL_MS = 10 * 60 * 1000;
 let isExpirySweepRunning = false;
 
 function isAdminActor(from) {
@@ -935,6 +942,204 @@ bot.on('callback_query', async (query) => {
       console.error(`Error handling ${action} for userId=${targetUserId}:`, err.message);
       bot.answerCallbackQuery(query.id, { text: `❌ Error: ${err.message}`, show_alert: true }).catch(() => {});
     }
+  } else if (action === 'add_days_page') {
+    pendingAdminAddDays.delete(String(query.from.id));
+    try {
+      const view = buildAddDaysPickerView({
+        users: db.getAllUsers(),
+        page: parsed.page || 1
+      });
+      await bot.answerCallbackQuery(query.id);
+      if (query.message?.message_id) {
+        await bot.editMessageText(view.text, {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML',
+          reply_markup: view.reply_markup
+        }).catch(() => {});
+      }
+    } catch (err) {
+      console.error('Error in add_days_page callback:', err.message);
+      bot.answerCallbackQuery(query.id, { text: '⚠️ មិនអាចបើកទំព័របានទេ' }).catch(() => {});
+    }
+  } else if (action === 'add_days_pick') {
+    try {
+      const mode = parsed.mode === 'all' ? 'all' : 'user';
+      if (mode === 'all') {
+        const activeCount = getActiveVipCount();
+        if (activeCount === 0) {
+          return bot.answerCallbackQuery(query.id, { text: '⚠️ មិនមានសមាជិក VIP សកម្មទេ (0 នាក់)', show_alert: true });
+        }
+        pendingAdminAddDays.set(String(query.from.id), {
+          mode: 'all',
+          targetUserId: 'all',
+          createdAt: Date.now()
+        });
+        const view = buildAddDaysPromptView({ mode: 'all', activeCount });
+        await bot.answerCallbackQuery(query.id, { text: '⌨️ សូមវាយចំនួនថ្ងៃ ឬចុចប៊ូតុងខាងក្រោម' });
+        if (query.message?.message_id) {
+          await bot.editMessageText(view.text, {
+            chat_id: query.message.chat.id,
+            message_id: query.message.message_id,
+            parse_mode: 'HTML',
+            reply_markup: view.reply_markup
+          }).catch(() => {});
+        }
+      } else {
+        const pickedUser = db.getUser(parsed.targetUserId) || { userId: parsed.targetUserId };
+        pendingAdminAddDays.set(String(query.from.id), {
+          mode: 'user',
+          targetUserId: parsed.targetUserId,
+          createdAt: Date.now()
+        });
+        const view = buildAddDaysPromptView({ mode: 'user', user: pickedUser });
+        await bot.answerCallbackQuery(query.id, { text: '⌨️ សូមវាយចំនួនថ្ងៃ ឬចុចប៊ូតុងខាងក្រោម' });
+        if (query.message?.message_id) {
+          await bot.editMessageText(view.text, {
+            chat_id: query.message.chat.id,
+            message_id: query.message.message_id,
+            parse_mode: 'HTML',
+            reply_markup: view.reply_markup
+          }).catch(() => {});
+        }
+      }
+    } catch (err) {
+      console.error('Error in add_days_pick callback:', err.message);
+      bot.answerCallbackQuery(query.id, { text: `❌ Error: ${err.message}`, show_alert: true }).catch(() => {});
+    }
+  } else if (action === 'add_days_set') {
+    pendingAdminAddDays.delete(String(query.from.id));
+    try {
+      const mode = parsed.mode === 'all' ? 'all' : 'user';
+      const activeCount = mode === 'all' ? getActiveVipCount() : 0;
+      if (mode === 'all' && activeCount === 0) {
+        return bot.answerCallbackQuery(query.id, { text: '⚠️ មិនមានសមាជិក VIP សកម្មទេ (0 នាក់)', show_alert: true });
+      }
+      const pickedUser = mode === 'user' ? (db.getUser(parsed.targetUserId) || { userId: parsed.targetUserId }) : null;
+      const confirmView = buildAddDaysConfirmView({
+        mode,
+        user: pickedUser,
+        days: parsed.days,
+        activeCount
+      });
+      await bot.answerCallbackQuery(query.id);
+      if (query.message?.message_id) {
+        await bot.editMessageText(confirmView.text, {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML',
+          reply_markup: confirmView.reply_markup
+        }).catch(() => {});
+      }
+    } catch (err) {
+      console.error('Error in add_days_set callback:', err.message);
+      bot.answerCallbackQuery(query.id, { text: `❌ Error: ${err.message}`, show_alert: true }).catch(() => {});
+    }
+  } else if (action === 'add_days_confirm') {
+    pendingAdminAddDays.delete(String(query.from.id));
+    try {
+      const res = await addDaysToUser({
+        db,
+        bot,
+        target: parsed.targetUserId,
+        days: parsed.days,
+        uiConfig: UI_CONFIG,
+        notifyUser: true,
+        logger: console
+      });
+
+      if (!res.ok) {
+        await bot.answerCallbackQuery(query.id, { text: `❌ បរាជ័យ (${res.error})`, show_alert: true });
+        return;
+      }
+
+      await bot.answerCallbackQuery(query.id, { text: `✅ បានបន្ថែម +${res.daysAdded} ថ្ងៃរួចរាល់!` });
+
+      const displayName = escapeHTML(res.user?.name || `User ${res.userId}`);
+      const usernameLine = res.user?.username ? ` (@${escapeHTML(res.user.username)})` : '';
+      const prevExpiryLine = res.previousExpiresAt
+        ? `📆 ផុតកំណត់ចាស់៖ <code>${escapeHTML(formatDate(res.previousExpiresAt))}</code>\n`
+        : '';
+      const notifyLine = res.notified
+        ? '📩 បានផ្ញើសារជូនដំណឹងទៅភ្ញៀវរួចរាល់ ✅'
+        : '⚠️ មិនអាចផ្ញើ DM ទៅភ្ញៀវបានទេ (គាត់អាច Block Bot ឬមិនទាន់ /start)';
+
+      const resultText =
+        `✅ <b>បានបន្ថែម +${res.daysAdded} ថ្ងៃ ជូនសមាជិករួចរាល់!</b>\n\n` +
+        `<blockquote>👤 សមាជិក៖ <b>${displayName}</b>${usernameLine}\n` +
+        `🆔 User ID៖ <code>${escapeHTML(res.userId)}</code>\n` +
+        `${prevExpiryLine}` +
+        `📅 ផុតកំណត់ថ្មី៖ <b>${escapeHTML(formatDate(res.newExpiresAt))}</b></blockquote>\n\n` +
+        notifyLine;
+
+      if (query.message?.message_id) {
+        await bot.editMessageText(resultText, {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [] }
+        }).catch(() => {});
+      }
+    } catch (err) {
+      console.error('Error in add_days_confirm callback:', err.message);
+      bot.answerCallbackQuery(query.id, { text: `❌ Error: ${err.message}`, show_alert: true }).catch(() => {});
+    }
+  } else if (action === 'add_days_all_confirm') {
+    pendingAdminAddDays.delete(String(query.from.id));
+    try {
+      const days = parsed.days;
+      await bot.answerCallbackQuery(query.id, { text: `⏳ កំពុងបន្ថែម +${days} ថ្ងៃឲ្យសមាជិក VIP ទាំងអស់...` });
+
+      const res = await addDaysToAllActiveUsers({
+        db,
+        bot,
+        days,
+        uiConfig: UI_CONFIG,
+        notifyUsers: true,
+        logger: console
+      });
+
+      if (!res.ok) {
+        if (query.message?.message_id) {
+          await bot.editMessageText(`❌ បរាជ័យ៖ ចំនួនថ្ងៃមិនត្រឹមត្រូវ។`, {
+            chat_id: query.message.chat.id,
+            message_id: query.message.message_id,
+            parse_mode: 'HTML',
+            reply_markup: { inline_keyboard: [] }
+          }).catch(() => {});
+        }
+        return;
+      }
+
+      const summaryText =
+        `✅ <b>បានបន្ថែម +${res.daysAdded} ថ្ងៃ ជូនសមាជិក VIP សកម្មទាំងអស់រួចរាល់!</b>\n\n` +
+        `<blockquote>👥 បាន Update៖ <b>${res.updatedCount} នាក់</b>\n` +
+        `📩 ផ្ញើសារជូនដំណឹងជោគជ័យ៖ <b>${res.notifiedCount} នាក់</b>\n` +
+        `⚠️ ផ្ញើសារមិនបាន (Block Bot / មិនទាន់ /start)៖ <b>${res.failedNotifyCount} នាក់</b></blockquote>`;
+
+      if (query.message?.message_id) {
+        await bot.editMessageText(summaryText, {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [] }
+        }).catch(() => {});
+      }
+    } catch (err) {
+      console.error('Error in add_days_all_confirm callback:', err.message);
+      bot.answerCallbackQuery(query.id, { text: `❌ Error: ${err.message}`, show_alert: true }).catch(() => {});
+    }
+  } else if (action === 'add_days_cancel') {
+    pendingAdminAddDays.delete(String(query.from.id));
+    await bot.answerCallbackQuery(query.id, { text: '❌ បានបោះបង់' }).catch(() => {});
+    if (query.message?.message_id) {
+      await bot.editMessageText('❌ <b>បានបោះបង់ការបន្ថែមថ្ងៃ VIP។</b>', {
+        chat_id: query.message.chat.id,
+        message_id: query.message.message_id,
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [] }
+      }).catch(() => {});
+    }
   }
 });
 
@@ -966,6 +1171,7 @@ async function sendAdminPanel(chatId) {
     `<blockquote>👥 សមាជិក VIP សកម្ម៖ <b>${activeCount} នាក់</b>\n` +
     `⏰ ផុតកំណត់ / ជិតផុត ៧ ថ្ងៃ៖ <b>${soonView.total} នាក់</b>\n` +
     `💾 DB Path៖ <code>${escapeHTML(stats.dbPath)}</code></blockquote>\n\n` +
+    `➕ បន្ថែមថ្ងៃ VIP៖ <code>/add_days &lt;userId/@user&gt; &lt;ថ្ងៃ&gt;</code> ឬ <code>/add_days_all &lt;ថ្ងៃ&gt;</code>\n` +
     `ចុចប៊ូតុងខាងក្រោមដើម្បីគ្រប់គ្រងភ្លាមៗ ដោយមិនបាច់វាយ <code>/</code> 👇`,
     {
       parse_mode: 'HTML',
@@ -1164,6 +1370,128 @@ bot.onText(/\/db_stats/, (msg) => {
   sendDbStats(msg.chat.id);
 });
 
+function getActiveVipCount() {
+  const now = new Date();
+  return db.getAllUsers().filter(
+    u => u && u.status === 'active' && new Date(u.expiresAt || u.expiryDate || 0) > now
+  ).length;
+}
+
+async function sendAddDaysPicker(chatId, page = 1) {
+  const view = buildAddDaysPickerView({
+    users: db.getAllUsers(),
+    page
+  });
+  await bot.sendMessage(chatId, view.text, {
+    parse_mode: 'HTML',
+    reply_markup: view.reply_markup
+  });
+}
+
+function parseDaysInput(rawText) {
+  const clean = String(rawText || '').trim().replace(/^\+/, '').replace(/\s*(?:d|day|days|ថ្ងៃ)$/i, '').trim();
+  if (!/^\d+$/.test(clean)) return NaN;
+  const num = Number.parseInt(clean, 10);
+  return num >= 1 && num <= 3650 ? num : NaN;
+}
+
+bot.onText(/^\/(?:add_days|adddays)(?:@\w+)?(?:\s+(\S+))?(?:\s+(\S+))?$/i, async (msg, match) => {
+  if (!isAdminActor(msg.from)) return;
+
+  const target = match?.[1] ? String(match[1]).trim() : '';
+  const daysRaw = match?.[2] ? String(match[2]).trim() : '';
+
+  // No arguments -> open interactive User Picker UI
+  if (!target) {
+    pendingAdminAddDays.delete(String(msg.from.id));
+    return sendAddDaysPicker(msg.chat.id, 1);
+  }
+
+  const days = parseDaysInput(daysRaw);
+  if (!Number.isFinite(days)) {
+    return bot.sendMessage(
+      msg.chat.id,
+      `ℹ️ <b>របៀបប្រើ Command បន្ថែមថ្ងៃ VIP៖</b>\n\n` +
+      `• បើក UI ជ្រើសរើសសមាជិក៖ <code>/add_days</code>\n` +
+      `• បន្ថែមឲ្យ User ម្នាក់៖ <code>/add_days &lt;userId ឬ @username&gt; &lt;ចំនួនថ្ងៃ&gt;</code>\n` +
+      `ឧទាហរណ៍៖ <code>/add_days 8293490463 15</code>\n\n` +
+      `• បន្ថែមឲ្យ VIP សកម្មទាំងអស់៖ <code>/add_days_all &lt;ចំនួនថ្ងៃ&gt;</code>`,
+      { parse_mode: 'HTML' }
+    );
+  }
+
+  // Resolve target user (by numeric userId or @username) and show Confirmation Card first
+  let resolvedUser = null;
+  if (/^\d+$/.test(target)) {
+    resolvedUser = db.getUser(target) || { userId: target };
+  } else {
+    const handle = target.replace(/^@+/, '').trim().toLowerCase();
+    resolvedUser = db.getAllUsers().find(
+      u => u && u.username && String(u.username).replace(/^@+/, '').trim().toLowerCase() === handle
+    ) || null;
+  }
+
+  if (!resolvedUser) {
+    return bot.sendMessage(
+      msg.chat.id,
+      `❌ រកមិនឃើញសមាជិក <code>${escapeHTML(target)}</code> ក្នុង Database ទេ!\nសូមពិនិត្យ Username ឬចុចប៊ូតុង <b>➕ បន្ថែមថ្ងៃ VIP</b> ដើម្បីជ្រើសពីបញ្ជី។`,
+      { parse_mode: 'HTML' }
+    );
+  }
+
+  const confirmView = buildAddDaysConfirmView({
+    mode: 'user',
+    user: resolvedUser,
+    days
+  });
+  await bot.sendMessage(msg.chat.id, confirmView.text, {
+    parse_mode: 'HTML',
+    reply_markup: confirmView.reply_markup
+  });
+});
+
+bot.onText(/^\/(?:add_days_all|adddays_all)(?:@\w+)?(?:\s+(\S+))?$/i, async (msg, match) => {
+  if (!isAdminActor(msg.from)) return;
+
+  const activeCount = getActiveVipCount();
+  if (activeCount === 0) {
+    return bot.sendMessage(
+      msg.chat.id,
+      `⚠️ មិនមានសមាជិក VIP សកម្មនៅក្នុង Database ទេ (0 នាក់)។`,
+      { parse_mode: 'HTML' }
+    );
+  }
+
+  const daysRaw = match?.[1] ? String(match[1]).trim() : '';
+  if (!daysRaw) {
+    pendingAdminAddDays.set(String(msg.from.id), {
+      mode: 'all',
+      targetUserId: 'all',
+      createdAt: Date.now()
+    });
+    const promptView = buildAddDaysPromptView({ mode: 'all', activeCount });
+    return bot.sendMessage(msg.chat.id, promptView.text, {
+      parse_mode: 'HTML',
+      reply_markup: promptView.reply_markup
+    });
+  }
+
+  const days = parseDaysInput(daysRaw);
+  if (!Number.isFinite(days)) {
+    return bot.sendMessage(
+      msg.chat.id,
+      `ℹ️ <b>របៀបប្រើ៖</b> <code>/add_days_all &lt;ចំនួនថ្ងៃ&gt;</code>\nឧទាហរណ៍៖ <code>/add_days_all 15</code>`,
+      { parse_mode: 'HTML' }
+    );
+  }
+
+  const confirmView = buildAddDaysConfirmView({ mode: 'all', days, activeCount });
+  await bot.sendMessage(msg.chat.id, confirmView.text, {
+    parse_mode: 'HTML',
+    reply_markup: confirmView.reply_markup
+  });
+});
+
 // -------------------------------------------------------------
 // 8. Persistent Bottom Reply Keyboard Tap Handlers
 // -------------------------------------------------------------
@@ -1190,28 +1518,85 @@ bot.on('message', async (msg) => {
     // All Admin reply-keyboard actions enforce strict isAdminActor()
     if (text === ADMIN_KEYBOARD_BUTTONS.MEMBERS) {
       if (!isAdminActor(msg.from)) return;
+      pendingAdminAddDays.delete(String(userId));
       await sendMembersPage(chatId, 1);
       return;
     }
     if (text === ADMIN_KEYBOARD_BUTTONS.EXPIRING) {
       if (!isAdminActor(msg.from)) return;
+      pendingAdminAddDays.delete(String(userId));
       await sendExpiringSoon(chatId);
+      return;
+    }
+    if (text === ADMIN_KEYBOARD_BUTTONS.ADD_DAYS) {
+      if (!isAdminActor(msg.from)) return;
+      pendingAdminAddDays.delete(String(userId));
+      await sendAddDaysPicker(chatId, 1);
       return;
     }
     if (text === ADMIN_KEYBOARD_BUTTONS.DB_STATS) {
       if (!isAdminActor(msg.from)) return;
+      pendingAdminAddDays.delete(String(userId));
       await sendDbStats(chatId);
       return;
     }
     if (text === ADMIN_KEYBOARD_BUTTONS.PERMISSIONS) {
       if (!isAdminActor(msg.from)) return;
+      pendingAdminAddDays.delete(String(userId));
       await sendCheckPermissions(chatId);
       return;
     }
     if (text === ADMIN_KEYBOARD_BUTTONS.CUSTOMER_UI) {
       if (!isAdminActor(msg.from)) return;
+      pendingAdminAddDays.delete(String(userId));
       const selectedPlanId = db.getSelectedPlan(userId) || DEFAULT_PLAN_ID;
       await sendPaymentCard(chatId, selectedPlanId);
+      return;
+    }
+
+    // Handle typed number of days when Admin is in interactive Add Days flow
+    if (isAdminActor(msg.from) && pendingAdminAddDays.has(String(userId))) {
+      const session = pendingAdminAddDays.get(String(userId));
+      if (!session || (Date.now() - session.createdAt) > ADD_DAYS_SESSION_TTL_MS) {
+        pendingAdminAddDays.delete(String(userId));
+        return;
+      }
+
+      const days = parseDaysInput(text);
+      if (!Number.isFinite(days)) {
+        await bot.sendMessage(
+          chatId,
+          `⚠️ សូមវាយតែលេខចំនួនថ្ងៃ (1 ដល់ 3650) ឧទាហរណ៍៖ <code>15</code>`,
+          {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [[{ text: '❌ បោះបង់', callback_data: 'add_days_cancel' }]]
+            }
+          }
+        );
+        return;
+      }
+
+      pendingAdminAddDays.delete(String(userId));
+      if (session.mode === 'all') {
+        const activeCount = getActiveVipCount();
+        if (activeCount === 0) {
+          await bot.sendMessage(chatId, `⚠️ មិនមានសមាជិក VIP សកម្មនៅក្នុង Database ទេ (0 នាក់)។`, { parse_mode: 'HTML' });
+          return;
+        }
+        const confirmView = buildAddDaysConfirmView({ mode: 'all', days, activeCount });
+        await bot.sendMessage(chatId, confirmView.text, {
+          parse_mode: 'HTML',
+          reply_markup: confirmView.reply_markup
+        });
+      } else {
+        const pickedUser = db.getUser(session.targetUserId) || { userId: session.targetUserId };
+        const confirmView = buildAddDaysConfirmView({ mode: 'user', user: pickedUser, days });
+        await bot.sendMessage(chatId, confirmView.text, {
+          parse_mode: 'HTML',
+          reply_markup: confirmView.reply_markup
+        });
+      }
     }
   } catch (err) {
     console.error('Error handling reply keyboard button:', err.message);

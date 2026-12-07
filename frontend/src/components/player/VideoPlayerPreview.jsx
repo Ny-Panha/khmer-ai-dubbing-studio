@@ -7,6 +7,7 @@ import { isAdClip } from '../../utils/timelineOps';
 import { uploadVideoFile } from '../../services/api';
 import { resolveDefaultAspectRatio, inferRenderedAspectRatio, sanitizeAspectRatio } from '../../utils/projectStorage';
 import { subscribeDraftPreview } from '../../utils/sliderDraftPreview';
+import { isVideoClipMutedAtTime } from '../../utils/audioSyncUtils';
 import { usePlayerAudioSync } from './usePlayerAudioSync';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
 
@@ -16,6 +17,7 @@ import AntiTheftOverlay from './AntiTheftOverlay';
 import LogoOverlay from './LogoOverlay';
 import CornerMaskOverlay from './CornerMaskOverlay';
 import SponsorOverlay from './SponsorOverlay';
+import OcrZoneOverlay from './OcrZoneOverlay';
 import VideoTransformControls from './VideoTransformControls';
 import './VideoPlayerPreview.css';
 
@@ -78,14 +80,20 @@ function VideoPlayerPreview({
   onImportClick,
   onVideoSelected,
   videoClips = [],
+  isVideoTrackMuted = false,
+  isVoiceTrackMuted = false,
   autoNextEpisode = true,
   onToggleAutoNextEpisode = null,
   playbackRate = 1,
   onChangePlaybackRate = null,
   bgmAudioUrl = null,
   separationPreset = 'turbo',
+  ocrRegion = null,
+  onUpdateOcrRegion = null,
 }) {
   const [videoMeta, setVideoMeta] = useState({ width: 0, height: 0, ratio: 1 });
+  const [showOcrZoneOverlay, setShowOcrZoneOverlay] = useState(false);
+  const [ocrDraftBox, setOcrDraftBox] = useState(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [isRecoveringVideo, setIsRecoveringVideo] = useState(false);
@@ -206,6 +214,8 @@ function VideoPlayerPreview({
     bgmAudioUrl,
     separationPreset,
     videoClips,
+    isVideoTrackMuted,
+    isVoiceTrackMuted,
     setAudioDriftMs,
     fpsFrameTimestampsRef,
     setMeasuredFps,
@@ -303,14 +313,7 @@ function VideoPlayerPreview({
           return;
         }
         const safeBg = Math.min(2.0, Math.max(0, Number(value) || 0));
-        const isDemucs = Boolean(isCustomBgmActive || (!cfg.voiceSettings?.youtubeSafeAudio && cleanBgAudioUrl && cleanBgAudioRef.current));
-        if (isDemucs && cleanBgAudioRef.current) {
-          syncLiveDuckingAtTime(currentTimeRef.current, safeBg);
-        } else if (videoRef?.current) {
-          const clamped = Math.min(1.0, safeBg);
-          videoRef.current.muted = clamped <= 0.001;
-          videoRef.current.volume = clamped;
-        }
+        syncLiveDuckingAtTime(currentTimeRef.current, safeBg);
       } else if (key === 'khmerVolume') {
         const clamped = Math.min(1.0, Math.max(0, value));
         const isMuted = value <= 0.01;
@@ -399,11 +402,16 @@ function VideoPlayerPreview({
   useLayoutEffect(() => {
     const video = videoRef?.current;
     if (!video) return undefined;
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
+    const prevSrc = video.getAttribute('src');
     if (currentVideoSrc) {
-      video.setAttribute('src', currentVideoSrc);
+      if (prevSrc !== currentVideoSrc) {
+        if (prevSrc) video.pause();
+        video.setAttribute('src', currentVideoSrc);
+        video.load();
+      }
+    } else if (prevSrc) {
+      video.pause();
+      video.removeAttribute('src');
       video.load();
     }
     return () => {
@@ -416,19 +424,64 @@ function VideoPlayerPreview({
   useLayoutEffect(() => {
     const audio = cleanBgAudioRef?.current;
     if (!audio) return undefined;
-    audio.pause();
-    audio.removeAttribute('src');
-    audio.load();
-    if (externalBgAudioSrc) {
-      audio.setAttribute('src', externalBgAudioSrc);
+    const prevSrc = audio.getAttribute('src');
+    if (!externalBgAudioSrc) {
+      if (prevSrc) {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      }
+      return undefined;
+    }
+    let attached = false;
+    let fallbackTimer = null;
+    const attachBgSrc = () => {
+      if (attached) return;
+      attached = true;
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (audio.getAttribute('src') !== externalBgAudioSrc) {
+        audio.pause();
+        audio.setAttribute('src', externalBgAudioSrc);
+        audio.load();
+      }
+    };
+    const video = videoRef?.current;
+    // Defer attaching large Demucs WAV (20-50MB) until <video> paints its first frame (or user hits Play / 800ms)
+    // so byte-0 video load never competes with a 4MB WAV range request on episode open.
+    if (!video || !video.paused || video.readyState >= 2) {
+      attachBgSrc();
+      return () => {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+      };
+    }
+    if (prevSrc && prevSrc !== externalBgAudioSrc) {
+      audio.pause();
+      audio.removeAttribute('src');
       audio.load();
     }
+    const onVideoReadyForBg = () => {
+      if (!video || !video.paused || video.readyState >= 2) attachBgSrc();
+    };
+    video.addEventListener('loadeddata', onVideoReadyForBg, { once: true });
+    video.addEventListener('canplay', onVideoReadyForBg, { once: true });
+    video.addEventListener('play', attachBgSrc, { once: true });
+    fallbackTimer = setTimeout(attachBgSrc, 800);
     return () => {
+      attached = true;
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+      video.removeEventListener('loadeddata', onVideoReadyForBg);
+      video.removeEventListener('canplay', onVideoReadyForBg);
+      video.removeEventListener('play', attachBgSrc);
       audio.pause();
       audio.removeAttribute('src');
       audio.load();
     };
-  }, [externalBgAudioSrc, cleanBgAudioRef]);
+  }, [externalBgAudioSrc, cleanBgAudioRef, videoRef]);
 
   useLayoutEffect(() => {
     const narration = narrationAudioRef?.current;
@@ -441,26 +494,23 @@ function VideoPlayerPreview({
   }, [fullAudioUrl, narrationAudioRef]);
 
   useEffect(() => {
-    const pending = videoRecoveryRef.current;
-    if (pending && pending.src !== currentVideoSrc) {
-      pending.cleanup();
+    const isSameEpisodeSource = prevEpisodeSourceKeyRef.current === episodeSourceKey;
+    const pendingRecovery = videoRecoveryRef.current;
+    const hadPendingRecoveryForSwap = Boolean(pendingRecovery && pendingRecovery.src !== currentVideoSrc);
+    if (hadPendingRecoveryForSwap) {
+      pendingRecovery.cleanup();
       videoRecoveryRef.current = null;
       setIsRecoveringVideo(false);
     }
-  }, [currentVideoSrc]);
-
-  useEffect(() => () => {
-    videoRecoveryRef.current?.cleanup();
-    videoRecoveryRef.current = null;
-  }, []);
-
-  useEffect(() => {
-    const isSameEpisodeSource = prevEpisodeSourceKeyRef.current === episodeSourceKey;
     if (!isSameEpisodeSource) {
       pendingSrcSwitchSeekRef.current = null;
     }
     if (prevVideoSrcRef.current && prevVideoSrcRef.current !== currentVideoSrc) {
-      const wasPlaying = Boolean(isPlayingRef.current || (videoRef?.current && !videoRef.current.paused));
+      const wasPlaying = Boolean(
+        isPlayingRef.current ||
+        (videoRef?.current && !videoRef.current.paused) ||
+        (isSameEpisodeSource && hadPendingRecoveryForSwap)
+      );
       if (isSameEpisodeSource) {
         const livePlayhead = Number(playheadTimeRef?.current);
         const t = Number.isFinite(livePlayhead) ? livePlayhead : Number(currentTimeRef.current);
@@ -481,13 +531,20 @@ function VideoPlayerPreview({
     prevVideoSrcRef.current = currentVideoSrc;
   }, [currentVideoSrc, episodeSourceKey, stopAllSegmentAudios, playheadTimeRef]);
 
+  useEffect(() => () => {
+    videoRecoveryRef.current?.cleanup();
+    videoRecoveryRef.current = null;
+  }, []);
+
   const handleVideoReady = useCallback((e) => {
     const video = e?.currentTarget || videoRef?.current;
     if (video?.readyState >= 2) setIsRecoveringVideo(false);
-  }, [videoRef]);
+    syncLiveDuckingAtTime(currentTimeRef.current);
+  }, [videoRef, syncLiveDuckingAtTime, currentTimeRef]);
 
   const handleInternalLoadedMetadata = (e) => {
     if (onLoadedMetadata) onLoadedMetadata(e);
+    syncLiveDuckingAtTime(currentTimeRef.current);
     const v = e.target;
     if (v && v.videoWidth && v.videoHeight) {
       const r = v.videoWidth / v.videoHeight;
@@ -555,11 +612,24 @@ function VideoPlayerPreview({
     if (onSeeked) onSeeked(e);
   }, [handleVideoReady, onSeeked]);
 
+  const outdatedSegmentCount = React.useMemo(() => {
+    if (!Array.isArray(scriptData?.segments) || scriptData.segments.length === 0) return 0;
+    let count = 0;
+    for (let i = 0; i < scriptData.segments.length; i++) {
+      const s = scriptData.segments[i];
+      if (s && !s.muted && !s.isMuted && (s.audioOutdated === true || s.ttsStatus === 'outdated')) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [scriptData?.segments]);
+
   // Pre-index segment intervals once per script update for O(log N) lookup during playback
   const indexedSegments = React.useMemo(() => {
     if (!scriptData?.segments || scriptData.segments.length === 0) return [];
     const list = scriptData.segments.map((seg, idx) => {
-      const hasVoice = Boolean(
+      const isOutdatedAudio = Boolean(seg.audioOutdated === true || seg.ttsStatus === 'outdated');
+      const hasVoice = !isOutdatedAudio && Boolean(
         seg.audioUrl ||
         seg.audioPath ||
         seg.rawAudioPath ||
@@ -677,7 +747,13 @@ function VideoPlayerPreview({
       const nextSig = `${segKey}|${subText}|${adId}|${sponsorVis}`;
       if (nextSig !== lastSignature) {
         lastSignature = nextSig;
-        setPlaybackDisplayTime(liveTime);
+        if (typeof React.startTransition === 'function') {
+          React.startTransition(() => {
+            setPlaybackDisplayTime(liveTime);
+          });
+        } else {
+          setPlaybackDisplayTime(liveTime);
+        }
       }
     });
   }, [isPlaying, subscribePlayhead, findActiveSegmentAt, voiceSettings, renderedVideo, hasAdClips, videoClips]);
@@ -1145,26 +1221,41 @@ function VideoPlayerPreview({
         setIsRecoveringVideo(false);
         if (resumePlayback && video.paused) onPlayPause?.();
       };
-      const onReady = () => {
+      const onCanPlay = () => {
         if (video.readyState >= 2) finishRecovery(true);
       };
       const onError = () => finishRecovery(false);
+      let recoveryTimeoutId = setTimeout(() => {
+        finishRecovery(video.readyState >= 1);
+      }, 6000);
       pending.cleanup = () => {
-        video.removeEventListener('loadeddata', onReady);
-        video.removeEventListener('canplay', onReady);
-        video.removeEventListener('playing', onReady);
-        video.removeEventListener('seeked', onReady);
+        if (recoveryTimeoutId !== null) {
+          clearTimeout(recoveryTimeoutId);
+          recoveryTimeoutId = null;
+        }
+        video.removeEventListener('loadeddata', onCanPlay);
+        video.removeEventListener('canplay', onCanPlay);
+        video.removeEventListener('playing', onCanPlay);
+        video.removeEventListener('seeked', onCanPlay);
         video.removeEventListener('error', onError);
       };
       videoRecoveryRef.current = pending;
       setIsRecoveringVideo(true);
-      video.addEventListener('loadeddata', onReady, { once: true });
-      video.addEventListener('canplay', onReady, { once: true });
-      video.addEventListener('playing', onReady, { once: true });
-      video.addEventListener('seeked', onReady, { once: true });
+      video.addEventListener('loadeddata', onCanPlay, { once: true });
+      video.addEventListener('canplay', onCanPlay, { once: true });
+      video.addEventListener('playing', onCanPlay, { once: true });
+      video.addEventListener('seeked', onCanPlay, { once: true });
       video.addEventListener('error', onError, { once: true });
-      video.load();
-      if (video.readyState >= 2) onReady();
+      // Do NOT call video.load() if the browser is already actively loading the same src (networkState === 2);
+      // aborting an in-flight range fetch restarts buffering from byte 0 and causes 7-8s Loading video... delays.
+      const isAlreadyLoadingSameSrc = video.networkState === 2 && video.getAttribute('src') === currentVideoSrc;
+      if (!isAlreadyLoadingSameSrc) {
+        if (video.getAttribute('src') !== currentVideoSrc) {
+          video.setAttribute('src', currentVideoSrc);
+        }
+        video.load();
+      }
+      if (video.readyState >= 2) onCanPlay();
       return;
     }
     if (onPlayPause) {
@@ -1341,6 +1432,12 @@ function VideoPlayerPreview({
                 voiceSettings={voiceSettings}
                 onUpdateVoiceSettings={onUpdateVoiceSettings}
                 aspectRatio={aspectRatio}
+                ocrRegion={ocrRegion}
+                onUpdateOcrRegion={onUpdateOcrRegion}
+                srcWidth={srcW}
+                srcHeight={srcH}
+                ocrDraftBox={ocrDraftBox}
+                onOcrPopoverOpenChange={setShowOcrZoneOverlay}
               />
             )}
             {selectedVideo && onPreviewMode && (
@@ -1422,6 +1519,16 @@ function VideoPlayerPreview({
                   : 1.0;
                 const ytColorGrade = Boolean(isPreviewingUnbakedVisual && voiceSettings?.enableColorGrade);
                 const ytSafeAudio = Boolean(isPreviewingRawSource && voiceSettings?.youtubeSafeAudio);
+                const isClipMutedNow = isPreviewingRawSource && isVideoClipMutedAtTime(videoClips, effectiveTimelineTime);
+                const shouldMuteVideoEl = Boolean(
+                  isPreviewingRawSource && (
+                    voiceSettings.duckingVolume === 0 ||
+                    ytSafeAudio ||
+                    Boolean(externalBgAudioSrc) ||
+                    isVideoTrackMuted ||
+                    isClipMutedNow
+                  )
+                );
                 const transformParts = [];
                 if (ytMirror) transformParts.push('scaleX(-1)');
                 if (ytZoom > 1.005) transformParts.push(`scale(${ytZoom.toFixed(3)})`);
@@ -1433,8 +1540,9 @@ function VideoPlayerPreview({
                 return (
                   <video
                     ref={videoRef}
+                    preload="auto"
                     crossOrigin="anonymous"
-                    muted={isPreviewingRawSource && (voiceSettings.duckingVolume === 0 || ytSafeAudio)}
+                    muted={shouldMuteVideoEl}
                     onTimeUpdate={handleInternalTimeUpdate}
                     onSeeking={() => { seekStartMsRef.current = performance.now(); }}
                     onSeeked={handleInternalSeeked}
@@ -1458,7 +1566,7 @@ function VideoPlayerPreview({
                       transform: videoYoutubeTransform,
                       filter: videoYoutubeFilter,
                       transformOrigin: 'center center',
-                      transition: (isDraggingCrop || (isPlaying && (scriptData?.framingKeyframes?.length || 0) > 0))
+                      transition: (!is916Crop || isDraggingCrop || (isPlaying && (scriptData?.framingKeyframes?.length || 0) > 0))
                         ? 'none'
                         : 'object-position 0.25s cubic-bezier(0.2, 0.8, 0.4, 1)',
                       cursor: is916Crop ? (isDraggingCrop ? 'grabbing' : 'grab') : 'pointer',
@@ -1475,9 +1583,33 @@ function VideoPlayerPreview({
                   <span>Loading video…</span>
                 </div>
               )}
+              {!renderedVideo && (outdatedSegmentCount > 0 || (audioOutdated && !hasSegmentAudios && Boolean(fullAudioUrl))) && (
+                <div
+                  data-testid="player-audio-outdated-badge"
+                  role="status"
+                  style={{
+                    position: 'absolute',
+                    top: 10,
+                    left: 10,
+                    zIndex: 18,
+                    padding: '4px 10px',
+                    borderRadius: 6,
+                    background: 'rgba(120, 53, 15, 0.94)',
+                    border: '1px solid rgba(251, 191, 36, 0.55)',
+                    color: '#FEF3C7',
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    pointerEvents: 'none',
+                  }}
+                >
+                  {outdatedSegmentCount > 0
+                    ? `⚠️ Script ថ្មី (${outdatedSegmentCount} ឃ្លា) — សំឡេងចាស់ត្រូវបានបិទ (សូមរត់ Step 2 Voice AI)`
+                    : '⚠️ Script ថ្មី — សំឡេងចាស់ត្រូវបានបិទ (សូមរត់ Step 2 Voice AI)'}
+                </div>
+              )}
 
               {/* Real-time Synchronized Khmer AI Dubbing Audio Element (Fallback for monolithic audio when segment clips are incomplete/absent) */}
-              {(!renderedVideo || (renderedVideo?.isProxyPreview && !isFreshProxy)) && !hasSegmentAudios && fullAudioUrl && (
+              {(!renderedVideo || (renderedVideo?.isProxyPreview && !isFreshProxy)) && !hasSegmentAudios && !audioOutdated && fullAudioUrl && narrationAudioSrc && (
                 <audio
                   ref={narrationAudioRef}
                   crossOrigin="anonymous"
@@ -1529,6 +1661,7 @@ function VideoPlayerPreview({
                   onLoadedMetadata={() => {
                     const v = videoRef?.current;
                     const bg = cleanBgAudioRef?.current;
+                    syncLiveDuckingAtTime(currentTimeRef.current);
                     if (v && bg) {
                       const rawT = v.currentTime || 0;
                       const isLoopBgm = Boolean(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl);
@@ -1541,6 +1674,7 @@ function VideoPlayerPreview({
                   onCanPlay={() => {
                     const v = videoRef?.current;
                     const bg = cleanBgAudioRef?.current;
+                    syncLiveDuckingAtTime(currentTimeRef.current);
                     if (v && bg && !v.paused && bg.paused) {
                       bg.play().catch(() => {});
                     }
@@ -1655,6 +1789,18 @@ function VideoPlayerPreview({
                 currentTime={effectiveTimelineTime}
                 isPlaying={isPlaying}
                 onUpdateVoiceSettings={onUpdateVoiceSettings}
+              />
+
+              {/* Preview-only OCR Subtitle Scan Zone Guide (visible ONLY while OCR Zone popover is open) */}
+              <OcrZoneOverlay
+                visible={showOcrZoneOverlay}
+                ocrRegion={ocrRegion}
+                onUpdateOcrRegion={onUpdateOcrRegion}
+                onDraftChange={setOcrDraftBox}
+                srcWidth={srcW}
+                srcHeight={srcH}
+                aspectRatio={aspectRatio}
+                videoObjectFit={videoObjectFit}
               />
             </div>
           ) : (

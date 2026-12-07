@@ -151,11 +151,27 @@ async function handleAutoFitSpeed(req, res) {
     }
     autoFitAbortMap.delete(progressKey);
 
+    const epTotalDuration = Number(
+      req.body?.totalDuration ||
+      ep.duration ||
+      ep.videoDuration ||
+      ep.videoMetadata?.duration ||
+      ep.video?.duration ||
+      0
+    );
     const placementRes = runTwoStageAutoFitPass(updatedSegments, probedMap, {
-      cappedMaxSpeed, targetSet, fitTs, progressKey, seriesId, episodeId,
+      cappedMaxSpeed,
+      targetSet,
+      fitTs,
+      progressKey,
+      seriesId,
+      episodeId,
+      totalDuration: Number.isFinite(epTotalDuration) && epTotalDuration > 0 ? epTotalDuration : 0,
     });
     const anyChanged = placementRes.changedCount > 0 || placementRes.fittedCount > 0 || placementRes.realignedCount > 0;
-    updatedSegments = await persistAutoFitSegmentsLocked(seriesId, episodeId, placementRes.segments, anyChanged);
+    updatedSegments = await persistAutoFitSegmentsLocked(seriesId, episodeId, placementRes.segments, anyChanged, {
+      targetSet,
+    });
     const syncedFullAudioUrl = shouldResyncAutoFitMaster(ep, anyChanged)
       ? await resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments, fitTs, progressKey)
       : null;

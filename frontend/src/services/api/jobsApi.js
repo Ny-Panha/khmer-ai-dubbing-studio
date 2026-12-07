@@ -127,6 +127,16 @@ export async function killBatchRenderApi({ jobId = null, seriesId = null } = {})
 }
 
 /**
+ * Probe missing episode durations for a series so Auto-Split live preview is exact
+ * @param {string} seriesId
+ */
+export async function fetchBatchEpisodeDurationsApi(seriesId, { signal } = {}) {
+  if (!seriesId) return { success: true, durations: {}, probedCount: 0 };
+  const res = await fetch(`/api/render-batch/durations?seriesId=${encodeURIComponent(seriesId)}`, { signal });
+  return await parseResponseJson(res, 'Failed to fetch episode durations');
+}
+
+/**
  * Enqueue ONE queued repair job per episode with broken text or missing/failed audio.
  * Supports explicit scope flags: repairText, repairVoice, skipTts.
  */

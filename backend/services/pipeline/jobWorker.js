@@ -112,9 +112,14 @@ function createPipelineWorkerHandler(queue = productionJobQueue, deps = {}) {
 
     const retryAttempt = Number(job?.retryPolicy?.retryCount || 0);
     const requestedForce = Boolean(cfg.force || job.force || cfg.forceRegen);
+    const isFillMissing = Boolean(cfg.fillMissing || job.fillMissing);
+    const isAutoDeduplicate = cfg.autoDeduplicate !== undefined
+      ? Boolean(cfg.autoDeduplicate)
+      : (job.autoDeduplicate !== undefined ? Boolean(job.autoDeduplicate) : isFillMissing);
     // On auto-recovery retries (attempt >= 1), reuse Stage 3 OCR & Stage 4 ASR disk checkpoints
     // saved by earlier attempts instead of rescanning hundreds of frames from scratch.
     const effectiveForce = retryAttempt > 0 ? false : requestedForce;
+    const forceFreshScan = isFillMissing && retryAttempt === 0;
     if (retryAttempt > 0 && requestedForce) {
       console.log(`[JobWorker] ♻️ Auto-retry attempt #${retryAttempt} for ${job.jobId}: clearing force=true to reuse cached OCR/ASR checkpoints.`);
     }
@@ -134,6 +139,9 @@ function createPipelineWorkerHandler(queue = productionJobQueue, deps = {}) {
       jobId: job.jobId,
       force: effectiveForce,
       forceRegen: effectiveForce,
+      fillMissing: isFillMissing,
+      autoDeduplicate: isAutoDeduplicate,
+      forceFreshScan,
       ocrMode: cfg.ocrMode || job.ocrMode || null,
       ocrOnly: isOcrOnly,
       signal: abortSignal,

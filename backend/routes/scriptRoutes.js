@@ -76,9 +76,15 @@ router.post("/generate-script", async (req, res) => {
       force = false,
       forceRegen = false,
       confirmed = false,
+      fillMissing = false,
+      autoDeduplicate,
     } = req.body;
 
-    const isForce = Boolean(force || forceRegen || confirmed);
+    const isForce = Boolean(force === true || force === 'true' || forceRegen === true || forceRegen === 'true' || confirmed === true || confirmed === 'true');
+    const isFillMissing = Boolean(fillMissing === true || fillMissing === 'true');
+    const isAutoDeduplicate = autoDeduplicate !== undefined
+      ? Boolean(autoDeduplicate === true || autoDeduplicate === 'true')
+      : isFillMissing;
 
     const generationMode = rawGenMode || (rawMode === 'fast_ocr' ? 'fast_ocr' : 'standard');
     const mode = generationMode === 'fast_ocr' ? GENERATION_MODES.FAST_OCR : rawMode;
@@ -219,6 +225,8 @@ router.post("/generate-script", async (req, res) => {
           signal: directController.signal,
           force: isForce,
           forceRegen: isForce,
+          fillMissing: isFillMissing,
+          autoDeduplicate: isAutoDeduplicate,
         });
       } finally {
         res.off('close', onClientClose);
@@ -432,6 +440,7 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
     }
 
     // If seriesId and episodeId provided, atomically update series.json on disk
+    let persistedAudioOutdated = updated.some((s) => Boolean(s?.audioOutdated || s?.ttsStatus === "outdated"));
     if (seriesId && episodeId) {
       const persisted = await withSeriesMetadataLock(seriesId, () =>
         updateSeriesMetadata(seriesId, (freshSeries) => {
@@ -456,14 +465,25 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
           freshTargetEp.scriptData.segments = (freshTargetEp.scriptData.segments || []).map((orig) => {
             const match = segmentMap.get(String(orig.id ?? orig.index));
             if (!match) return orig;
+            const hasOrigAudioRef = Boolean(orig.audioPath || orig.audioUrl || orig.audioFile);
             if (targetOptions.smartReview) {
               const currentText = getSegmentKhmerText(orig);
               const reviewedText = getSegmentKhmerText(match);
               const changed = currentText !== reviewedText;
               return {
                 ...orig,
-                ...(changed ? { originalKhmerText: orig.originalKhmerText || currentText, textKh: reviewedText, khmerTranslatedText: reviewedText, khmerText: reviewedText, khmer: reviewedText, textStatus: "retranslated", audioOutdated: true } : {}),
-                ...(isSegmentSkipTts(match) ? { skipTts: true, audioOutdated: Boolean(orig.audioPath || orig.audioUrl || orig.audioFile || orig.audioOutdated) } : {}),
+                ...(changed ? {
+                  originalKhmerText: orig.originalKhmerText || currentText,
+                  textKh: reviewedText,
+                  khmerTranslatedText: reviewedText,
+                  khmerText: reviewedText,
+                  khmer: reviewedText,
+                  textStatus: "retranslated",
+                  audioOutdated: true,
+                  audioGenerated: false,
+                  ...(hasOrigAudioRef ? { ttsStatus: "outdated" } : {}),
+                } : {}),
+                ...(isSegmentSkipTts(match) ? { skipTts: true, audioOutdated: Boolean(hasOrigAudioRef || orig.audioOutdated) } : {}),
                 translationStyle: "compact",
                 compactReviewVersion: match.compactReviewVersion,
                 compactReviewedSource: match.compactReviewedSource,
@@ -485,6 +505,8 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
               translationStyle: match.translationStyle || targetOptions.style,
               textStatus: match.textStatus || "retranslated",
               audioOutdated: true,
+              audioGenerated: false,
+              ...(hasOrigAudioRef ? { ttsStatus: "outdated" } : {}),
               // Preserve original identifiers and timestamps strictly
               id: orig.id,
               ...(orig.sourceCueId ? { sourceCueId: orig.sourceCueId } : {}),
@@ -509,6 +531,26 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
               freshTargetEp.scriptData.autoCompacted = false;
             }
           }
+          const anySpokenOutdated = freshTargetEp.scriptData.segments.some((seg) => {
+            if (!seg || isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') return false;
+            return Boolean(getSegmentKhmerText(seg) && (seg.audioOutdated || seg.ttsStatus === 'outdated'));
+          });
+          persistedAudioOutdated = Boolean(anySpokenOutdated || freshTargetEp.audioOutdated);
+          if (anySpokenOutdated) {
+            freshTargetEp.audioOutdated = true;
+            freshTargetEp.isAudioOutdated = true;
+            freshTargetEp.fullAudioUrl = null;
+            freshTargetEp.fullAudioPath = null;
+            const anySpokenStillFresh = freshTargetEp.scriptData.segments.some((seg) => {
+              if (!seg || isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') return false;
+              const hasAudio = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile);
+              return hasAudio && !seg.audioOutdated && seg.ttsStatus !== 'outdated';
+            });
+            if (!anySpokenStillFresh) {
+              freshTargetEp.audioGenerated = false;
+              freshTargetEp.hasAudio = false;
+            }
+          }
           freshTargetEp.scriptData.updatedAt = Date.now();
           return true;
         })
@@ -516,7 +558,7 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
       if (!persisted) throw new Error("Compact persistence failed: series not found");
     }
 
-    res.json({ success: true, segments: updated, count: updated.length });
+    res.json({ success: true, segments: updated, count: updated.length, audioOutdated: persistedAudioOutdated });
   } catch (err) {
     const formatted = formatRetranslateRouteError(err);
     let partialSaved = false;
@@ -547,6 +589,7 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
                 || orig.khmer
                 || "";
               savedCount++;
+              const hasOrigAudioRef = Boolean(orig.audioPath || orig.audioUrl || orig.audioFile);
               return {
                 ...orig,
                 ...(preservedOriginalKhmer ? { originalKhmerText: preservedOriginalKhmer } : {}),
@@ -556,6 +599,8 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
                 translationStyle: match.translationStyle || options.style || "compact",
                 textStatus: match.textStatus || "retranslated",
                 audioOutdated: true,
+                audioGenerated: false,
+                ...(hasOrigAudioRef ? { ttsStatus: "outdated" } : {}),
                 id: orig.id,
                 ...(orig.sourceCueId ? { sourceCueId: orig.sourceCueId } : {}),
                 startSec: orig.startSec,
@@ -564,6 +609,12 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
                 ...(orig.endTime !== undefined ? { endTime: orig.endTime } : {}),
               };
             });
+            if (savedCount > 0) {
+              freshTargetEp.audioOutdated = true;
+              freshTargetEp.isAudioOutdated = true;
+              freshTargetEp.fullAudioUrl = null;
+              freshTargetEp.fullAudioPath = null;
+            }
             freshTargetEp.scriptData.updatedAt = Date.now();
             return true;
           })
@@ -1455,7 +1506,35 @@ router.post("/scripts/translate-ocr-episode", async (req, res) => {
     const syncRes = syncSegmentsWithSpeakerRegistry(validationRes.validatedSegments, {
       seriesSpeakerMap: seriesMeta.seriesSpeakerMap || {},
     });
-    const finalSegments = syncRes.segments || validationRes.validatedSegments;
+    const rawFinalSegments = syncRes.segments || validationRes.validatedSegments;
+    const prevTextById = new Map(
+      existingSegments.map((s) => [String(s?.segmentId ?? s?.id ?? ""), getSegmentKhmerText(s)])
+    );
+    const epHadPriorAudio = Boolean(
+      targetEp.audioGenerated ||
+      targetEp.hasAudio ||
+      targetEp.fullAudioUrl ||
+      targetEp.fullAudioPath ||
+      existingSegments.some((s) => Boolean(s && (s.audioUrl || s.audioPath || s.audioFile || s.audioGenerated)))
+    );
+    const finalSegments = rawFinalSegments.map((seg) => {
+      if (!seg || typeof seg !== "object" || isSegmentSkipTts(seg) || seg.ttsStatus === "empty_text") return seg;
+      const nextText = getSegmentKhmerText(seg);
+      if (!nextText) return seg;
+      const idKey = String(seg.segmentId ?? seg.id ?? "");
+      const prevText = prevTextById.get(idKey) || "";
+      const hasAudioRef = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile);
+      const changed = !prevText || prevText !== nextText;
+      if (epHadPriorAudio || hasAudioRef || changed) {
+        return {
+          ...seg,
+          audioOutdated: true,
+          audioGenerated: false,
+          ttsStatus: hasAudioRef ? "outdated" : (seg.ttsStatus === "ready" ? "outdated" : (seg.ttsStatus || "pending")),
+        };
+      }
+      return seg;
+    });
     const updatedAt = Date.now();
     const translationSource = providerUsed === "openai" ? "openai_gpt" : "gemini_stage6";
 
@@ -1485,6 +1564,8 @@ router.post("/scripts/translate-ocr-episode", async (req, res) => {
         freshEp.status = "translated";
         freshEp.audioOutdated = true;
         freshEp.isAudioOutdated = true;
+        freshEp.audioGenerated = false;
+        freshEp.hasAudio = false;
         freshEp.fullAudioPath = null;
         freshEp.fullAudioUrl = null;
         freshEp.updatedAt = updatedAt;
@@ -1503,6 +1584,7 @@ router.post("/scripts/translate-ocr-episode", async (req, res) => {
       translatedCount,
       totalSegments: finalSegments.length,
       segments: finalSegments,
+      audioOutdated: true,
       message: `បកប្រែស្វ័យប្រវត្តិ (${providerUsed === "openai" ? `OpenAI ${scriptResult.modelUsed || resolvedModel}` : "Gemini"}) ជោគជ័យ ${translatedCount}/${finalSegments.length} ឃ្លា!`,
     });
   } catch (err) {

@@ -9,6 +9,7 @@ const DUPLICATE_RECEIPT_MESSAGE =
 const ADMIN_KEYBOARD_BUTTONS = {
   MEMBERS: '👥 សមាជិក VIP',
   EXPIRING: '⏰ ជិតផុតកំណត់',
+  ADD_DAYS: '➕ បន្ថែមថ្ងៃ VIP',
   DB_STATS: '💾 ស្ថានភាព DB',
   PERMISSIONS: '🛡️ ឆែកសិទ្ធិ Bot',
   CUSTOMER_UI: '🎬 មើល UI ភ្ញៀវ'
@@ -27,6 +28,8 @@ const DEFAULT_MENU_COMMANDS = [
 const ADMIN_MENU_COMMANDS = [
   { command: 'admin', description: '🎛 បើកផ្ទាំងគ្រប់គ្រង Admin' },
   { command: 'members', description: '👥 បញ្ជីសមាជិក VIP ទាំងអស់' },
+  { command: 'add_days', description: '➕ បន្ថែមថ្ងៃ VIP ឲ្យសមាជិកម្នាក់' },
+  { command: 'add_days_all', description: '🎁 បន្ថែមថ្ងៃ VIP ឲ្យសមាជិកទាំងអស់' },
   { command: 'db_stats', description: '💾 ស្ថានភាព Database & Disk' },
   { command: 'check_permissions', description: '🛡️ ឆែកសិទ្ធិ Bot ក្នុងក្រុម VIP' },
   { command: 'start', description: '🎬 មើល UI ភ្ញៀវ' }
@@ -171,8 +174,8 @@ function buildAdminReplyKeyboard() {
   return {
     keyboard: [
       [{ text: ADMIN_KEYBOARD_BUTTONS.MEMBERS }, { text: ADMIN_KEYBOARD_BUTTONS.EXPIRING }],
-      [{ text: ADMIN_KEYBOARD_BUTTONS.DB_STATS }, { text: ADMIN_KEYBOARD_BUTTONS.PERMISSIONS }],
-      [{ text: ADMIN_KEYBOARD_BUTTONS.CUSTOMER_UI }]
+      [{ text: ADMIN_KEYBOARD_BUTTONS.ADD_DAYS }, { text: ADMIN_KEYBOARD_BUTTONS.DB_STATS }],
+      [{ text: ADMIN_KEYBOARD_BUTTONS.PERMISSIONS }, { text: ADMIN_KEYBOARD_BUTTONS.CUSTOMER_UI }]
     ],
     resize_keyboard: true,
     is_persistent: true
@@ -432,6 +435,47 @@ function classifyCallbackAction(data) {
       return { scope: 'admin', action: 'members_page', page: pageNum };
     }
   }
+  if (action === 'add_days_page' && /^\d+$/.test(String(targetUserId || ''))) {
+    const pageNum = Number.parseInt(targetUserId, 10);
+    if (pageNum >= 1) {
+      return { scope: 'admin', action: 'add_days_page', page: pageNum };
+    }
+  }
+  if (action === 'add_days_pick' && targetUserId) {
+    if (targetUserId === 'all') {
+      return { scope: 'admin', action: 'add_days_pick', mode: 'all', targetUserId: 'all' };
+    }
+    if (/^\d+$/.test(targetUserId)) {
+      return { scope: 'admin', action: 'add_days_pick', mode: 'user', targetUserId };
+    }
+  }
+  if (action === 'add_days_set' && targetUserId && /^\d+$/.test(String(paymentId || ''))) {
+    const days = Number.parseInt(paymentId, 10);
+    if (days >= 1 && days <= 3650 && (targetUserId === 'all' || /^\d+$/.test(targetUserId))) {
+      return {
+        scope: 'admin',
+        action: 'add_days_set',
+        mode: targetUserId === 'all' ? 'all' : 'user',
+        targetUserId,
+        days
+      };
+    }
+  }
+  if (action === 'add_days_confirm' && /^\d+$/.test(String(targetUserId || '')) && /^\d+$/.test(String(paymentId || ''))) {
+    const days = Number.parseInt(paymentId, 10);
+    if (days >= 1 && days <= 3650) {
+      return { scope: 'admin', action: 'add_days_confirm', targetUserId, days };
+    }
+  }
+  if (action === 'add_days_all_confirm' && /^\d+$/.test(String(targetUserId || ''))) {
+    const days = Number.parseInt(targetUserId, 10);
+    if (days >= 1 && days <= 3650) {
+      return { scope: 'admin', action: 'add_days_all_confirm', days };
+    }
+  }
+  if (raw === 'add_days_all_cancel' || raw === 'add_days_cancel') {
+    return { scope: 'admin', action: 'add_days_cancel' };
+  }
   return { scope: 'unknown', action: '' };
 }
 
@@ -603,6 +647,176 @@ function buildAdminExpiryAlertCard({ user = {}, expiresAt, config = {} } = {}) {
   return { text, reply_markup };
 }
 
+function buildAddDaysPickerView({ users = [], page = 1, pageSize = 8, now = new Date() } = {}) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowMs = nowDate.getTime();
+
+  const entries = users
+    .filter(u => u && u.userId)
+    .map(u => {
+      const expiresAt = getUserExpiresAt(u);
+      const isActive = Boolean(u.status === 'active' && expiresAt && expiresAt.getTime() > nowMs);
+      return { user: u, expiresAt, isActive };
+    })
+    .sort((a, b) => {
+      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+      const aMs = a.expiresAt ? a.expiresAt.getTime() : 0;
+      const bMs = b.expiresAt ? b.expiresAt.getTime() : 0;
+      return a.isActive ? aMs - bMs : bMs - aMs;
+    });
+
+  const activeCount = entries.filter(e => e.isActive).length;
+  const total = entries.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(Math.max(1, Number.parseInt(page, 10) || 1), totalPages);
+  const startIdx = (safePage - 1) * pageSize;
+  const pageItems = entries.slice(startIdx, startIdx + pageSize);
+
+  const rows = [];
+  if (activeCount > 0) {
+    rows.push([{
+      text: `🎁 បន្ថែមឲ្យ VIP ទាំងអស់ (${activeCount} នាក់)`,
+      callback_data: 'add_days_pick:all'
+    }]);
+  }
+
+  for (const item of pageItems) {
+    const u = item.user;
+    const rawName = String(u.name || `User ${u.userId}`).replace(/\s+/g, ' ').trim();
+    const shortName = rawName.length > 18 ? `${rawName.slice(0, 17)}…` : rawName;
+    const handle = u.username ? ` @${String(u.username).replace(/^@+/, '').slice(0, 12)}` : '';
+    const statusIcon = item.isActive ? '🟢' : '🔴';
+    const daysTag = item.isActive && item.expiresAt
+      ? `${Math.max(1, Math.ceil((item.expiresAt.getTime() - nowMs) / 86400000))}d`
+      : 'Exp';
+    rows.push([{
+      text: `${statusIcon} ${shortName}${handle} (${daysTag})`,
+      callback_data: `add_days_pick:${u.userId}`
+    }]);
+  }
+
+  const navRow = [];
+  if (safePage > 1) {
+    navRow.push({ text: '⬅️ មុន', callback_data: `add_days_page:${safePage - 1}` });
+  }
+  if (safePage < totalPages) {
+    navRow.push({ text: 'បន្ទាប់ ➡️', callback_data: `add_days_page:${safePage + 1}` });
+  }
+  if (navRow.length > 0) rows.push(navRow);
+
+  rows.push([{ text: '❌ បិទ', callback_data: 'add_days_cancel' }]);
+
+  const text = total === 0
+    ? `➕ <b>បន្ថែមថ្ងៃ VIP</b>\n\n<blockquote>មិនទាន់មានសមាជិកក្នុង Database នៅឡើយទេ។</blockquote>`
+    : `➕ <b>បន្ថែមថ្ងៃ VIP — ជ្រើសរើសសមាជិក</b>\n` +
+      `<i>ទំព័រ ${safePage}/${totalPages} • Active: ${activeCount} នាក់ / សរុប: ${total} នាក់</i>\n\n` +
+      `👇 ចុចជ្រើស <b>សមាជិកម្នាក់</b> ឬ <b>VIP ទាំងអស់</b> ខាងក្រោម៖`;
+
+  return {
+    page: safePage,
+    totalPages,
+    total,
+    activeCount,
+    text,
+    reply_markup: { inline_keyboard: rows }
+  };
+}
+
+function buildAddDaysPromptView({ mode = 'user', user = null, activeCount = 0, now = new Date() } = {}) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const targetKey = mode === 'all' ? 'all' : String(user?.userId || '');
+
+  const quickRow = [
+    { text: '+7 ថ្ងៃ', callback_data: `add_days_set:${targetKey}:7` },
+    { text: '+15 ថ្ងៃ', callback_data: `add_days_set:${targetKey}:15` },
+    { text: '+30 ថ្ងៃ', callback_data: `add_days_set:${targetKey}:30` }
+  ];
+  const controlRow = [
+    { text: '⬅️ ជ្រើសម្តងទៀត', callback_data: 'add_days_page:1' },
+    { text: '❌ បោះបង់', callback_data: 'add_days_cancel' }
+  ];
+
+  if (mode === 'all') {
+    return {
+      text:
+        `🎁 <b>បន្ថែមថ្ងៃ VIP ឲ្យសមាជិកទាំងអស់</b>\n\n` +
+        `<blockquote>👥 សមាជិក VIP សកម្ម៖ <b>${activeCount} នាក់</b></blockquote>\n\n` +
+        `⌨️ <b>សូមវាយចំនួនថ្ងៃដែលចង់បន្ថែម</b> (ឧ. <code>15</code>) រួចផ្ញើមក Chat នេះ\n` +
+        `ឬចុចប៊ូតុងរហ័សខាងក្រោម 👇`,
+      reply_markup: { inline_keyboard: [quickRow, controlRow] }
+    };
+  }
+
+  const displayName = escapeHTML(user?.name || `User ${targetKey}`);
+  const handle = formatMemberHandle(user || { userId: targetKey });
+  const exp = getUserExpiresAt(user);
+  const isActive = Boolean(user?.status === 'active' && exp && exp.getTime() > nowDate.getTime());
+  const expiryLine = exp
+    ? `📅 ផុតកំណត់បច្ចុប្បន្ន៖ <code>${escapeHTML(formatDate(exp))}</code> ${isActive ? '(🟢 Active)' : '(🔴 Expired)'}`
+    : `📅 ស្ថានភាព៖ <i>មិនទាន់មានថ្ងៃផុតកំណត់</i>`;
+
+  return {
+    text:
+      `➕ <b>បន្ថែមថ្ងៃ VIP ឲ្យសមាជិក</b>\n\n` +
+      `<blockquote>👤 សមាជិក៖ <b>${displayName}</b> (${handle})\n` +
+      `🆔 User ID៖ <code>${escapeHTML(targetKey)}</code>\n` +
+      `${expiryLine}</blockquote>\n\n` +
+      `⌨️ <b>សូមវាយចំនួនថ្ងៃដែលចង់បន្ថែម</b> (ឧ. <code>15</code>) រួចផ្ញើមក Chat នេះ\n` +
+      `ឬចុចប៊ូតុងរហ័សខាងក្រោម 👇`,
+    reply_markup: { inline_keyboard: [quickRow, controlRow] }
+  };
+}
+
+function buildAddDaysConfirmView({ mode = 'user', user = null, days = 15, activeCount = 0, now = new Date() } = {}) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const safeDays = Number.parseInt(String(days), 10);
+
+  if (mode === 'all') {
+    return {
+      text:
+        `🎁 <b>បញ្ជាក់ការបន្ថែមថ្ងៃ VIP ឲ្យសមាជិកទាំងអស់</b>\n\n` +
+        `<blockquote>➕ ចំនួនថ្ងៃបន្ថែម៖ <b>+${safeDays} ថ្ងៃ</b>\n` +
+        `👥 សមាជិក VIP សកម្ម៖ <b>${activeCount} នាក់</b>\n` +
+        `📩 Bot នឹងផ្ញើសារជូនដំណឹងទៅសមាជិកម្នាក់ៗផងដែរ</blockquote>\n\n` +
+        `តើអ្នកពិតជាចង់បន្ថែម <b>+${safeDays} ថ្ងៃ</b> ឲ្យសមាជិកទាំង <b>${activeCount} នាក់</b> មែនទេ?`,
+      reply_markup: {
+        inline_keyboard: [[
+          { text: `✅ បញ្ជាក់ +${safeDays} ថ្ងៃ (${activeCount} នាក់)`, callback_data: `add_days_all_confirm:${safeDays}` },
+          { text: '❌ បោះបង់', callback_data: 'add_days_cancel' }
+        ]]
+      }
+    };
+  }
+
+  const userId = String(user?.userId || '');
+  const displayName = escapeHTML(user?.name || `User ${userId}`);
+  const handle = formatMemberHandle(user || { userId });
+  const exp = getUserExpiresAt(user);
+  const isActive = Boolean(user?.status === 'active' && exp && exp.getTime() > nowDate.getTime());
+  const baseMs = isActive && exp ? exp.getTime() : nowDate.getTime();
+  const previewNewExpiry = new Date(baseMs + safeDays * 86400000);
+  const oldExpiryLine = exp
+    ? `📆 ផុតកំណត់ចាស់៖ <code>${escapeHTML(formatDate(exp))}</code>\n`
+    : '';
+
+  return {
+    text:
+      `⚠️ <b>បញ្ជាក់ការបន្ថែមថ្ងៃ VIP</b>\n\n` +
+      `<blockquote>👤 សមាជិក៖ <b>${displayName}</b> (${handle})\n` +
+      `🆔 User ID៖ <code>${escapeHTML(userId)}</code>\n` +
+      `➕ ចំនួនថ្ងៃបន្ថែម៖ <b>+${safeDays} ថ្ងៃ</b>\n` +
+      `${oldExpiryLine}` +
+      `📅 ផុតកំណត់ថ្មី៖ <b>${escapeHTML(formatDate(previewNewExpiry))}</b></blockquote>\n\n` +
+      `សូមចុច <b>✅ បញ្ជាក់</b> ដើម្បីអនុវត្ត ឬ <b>❌ បោះបង់</b>៖`,
+    reply_markup: {
+      inline_keyboard: [[
+        { text: `✅ បញ្ជាក់ +${safeDays} ថ្ងៃ`, callback_data: `add_days_confirm:${userId}:${safeDays}` },
+        { text: '❌ បោះបង់', callback_data: 'add_days_cancel' }
+      ]]
+    }
+  };
+}
+
 module.exports = {
   DEFAULT_PLAN_ID,
   DUPLICATE_RECEIPT_MESSAGE,
@@ -634,5 +848,8 @@ module.exports = {
   buildAdminExpiryAlertCard,
   buildAdminMembersPageView,
   buildExpiringSoonView,
+  buildAddDaysPickerView,
+  buildAddDaysPromptView,
+  buildAddDaysConfirmView,
   classifyCallbackAction
 };

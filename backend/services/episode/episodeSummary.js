@@ -1,11 +1,13 @@
-const { isSegmentMuted } = require('../../models/segmentModel');
+const fs = require('fs');
+const path = require('path');
+const { isSegmentMuted, isSegmentSkipTts, getSegmentKhmerText } = require('../../models/segmentModel');
 const {
   scanEpisodeBrokenSegments,
   shouldSkipNonSpeechTts,
   validateKhmerAcknowledgment,
 } = require('../../utils/translationQuality');
 const { detectSpeakerGender } = require('../../models/speakerRegistry');
-const { EPISODE_MANIFEST_KEYS, firstTruthy } = require('./episodeLocking');
+const { EPISODE_MANIFEST_KEYS, firstTruthy, getUploadsDir } = require('./episodeLocking');
 
 function getSegmentStartTime(seg) {
   return Number.isFinite(Number(seg.audioStartSec))
@@ -97,16 +99,62 @@ function countSegmentGenders(segments) {
   return { maleCueCount, femaleCueCount };
 }
 
+function resolveSeparationDirFromRef(bgmRef) {
+  if (!bgmRef || typeof bgmRef !== 'string') return null;
+  const cleanRef = bgmRef.split(/[?#]/)[0].trim();
+  if (!cleanRef) return null;
+  if (cleanRef.startsWith('/uploads/')) {
+    try {
+      const decoded = decodeURIComponent(cleanRef.slice('/uploads/'.length));
+      return path.dirname(path.resolve(getUploadsDir(), decoded));
+    } catch (_err) {
+      return null;
+    }
+  }
+  return path.dirname(cleanRef);
+}
+
+/**
+ * Detects obsolete Dec-6 `v3_subtitle_hybrid` Turbo stems on disk that are known
+ * to leak original Chinese dialogue into `no_vocals.wav` (~0 dB vocal cut).
+ * Returns false whenever provenance.json is absent (safe for tests & mock paths).
+ */
+function isLegacyLeakyTurboStem(bgmRef) {
+  const dir = resolveSeparationDirFromRef(bgmRef);
+  if (!dir) return false;
+  const provPath = path.join(dir, 'provenance.json');
+  if (!fs.existsSync(provPath)) return false;
+  try {
+    const prov = JSON.parse(fs.readFileSync(provPath, 'utf8'));
+    return prov?.separationPreset === 'turbo' && prov?.audioProcessingVersion === 'v3_subtitle_hybrid';
+  } catch (_err) {
+    return false;
+  }
+}
+
 function buildSeparationPresetsReady(ep) {
   const presets = [];
+  let rejectedLegacyTurbo = false;
   if (ep.separationArtifacts && typeof ep.separationArtifacts === 'object') {
     for (const [k, art] of Object.entries(ep.separationArtifacts)) {
-      if (art && (art.bgmAudioUrl || art.cleanBgmPath)) presets.push(k);
+      if (!art || !(art.bgmAudioUrl || art.cleanBgmPath)) continue;
+      const presetKey = String(k).toLowerCase();
+      if (presetKey === 'turbo' && isLegacyLeakyTurboStem(art.cleanBgmPath || art.bgmAudioUrl)) {
+        rejectedLegacyTurbo = true;
+        continue;
+      }
+      presets.push(k);
     }
   }
   const hasAnyDemucs = Boolean(firstTruthy(ep.hasDemucs, ep.isDemucsDone, ep.bgmAudioUrl, ep.cleanBgmPath));
   if (hasAnyDemucs && presets.length === 0) {
-    presets.push(String(ep.separationPreset || 'turbo').toLowerCase());
+    const fallbackPreset = String(ep.separationPreset || 'turbo').toLowerCase();
+    const isLegacyFallback = fallbackPreset === 'turbo' && (
+      rejectedLegacyTurbo || isLegacyLeakyTurboStem(ep.cleanBgmPath || ep.bgmAudioUrl)
+    );
+    if (!isLegacyFallback) {
+      presets.push(fallbackPreset);
+    }
   }
   return presets;
 }
@@ -131,29 +179,89 @@ function isEpisodeOcrOnly(ep) {
   );
 }
 
+const FAILED_TTS_STATUSES = new Set(['failed', 'error', 'tts_error', 'missing']);
+
+function isSpokenSegmentForTts(seg) {
+  if (!seg || typeof seg !== 'object') return false;
+  if (isSegmentSkipTts(seg) || shouldSkipNonSpeechTts(seg)) return false;
+  if (seg.ttsStatus === 'empty_text') return false;
+  const text = getSegmentKhmerText(seg) || String(seg.text || '').trim();
+  return Boolean(text);
+}
+
+function computeEpisodeSegmentAudioState(ep = {}, segments = null) {
+  const segList = Array.isArray(segments)
+    ? segments
+    : (Array.isArray(ep?.scriptData?.segments) ? ep.scriptData.segments : []);
+  const hasSegments = segList.length > 0;
+  let totalSpokenCount = 0;
+  let voiceReadyCount = 0;
+  let missingAudioCount = 0;
+  let outdatedSegmentCount = 0;
+
+  for (const seg of segList) {
+    if (!isSpokenSegmentForTts(seg)) continue;
+    totalSpokenCount += 1;
+    const hasAudioRef = Boolean(firstTruthy(seg.audioUrl, seg.audioPath, seg.audioFile));
+    const statusLower = String(seg.ttsStatus || seg.status || '').trim().toLowerCase();
+    const isOutdated = seg.audioOutdated === true || statusLower === 'outdated';
+    const isFailed = FAILED_TTS_STATUSES.has(statusLower) || seg.audioFileMissing === true || seg._failed === true;
+    if (isOutdated) outdatedSegmentCount += 1;
+    if (hasAudioRef && !isOutdated && !isFailed) {
+      voiceReadyCount += 1;
+    } else {
+      missingAudioCount += 1;
+    }
+  }
+
+  const epHasAudioFlag = Boolean(firstTruthy(ep?.audioGenerated, ep?.fullAudioUrl, ep?.hasAudio));
+  const hasAnyAudio = hasSegments
+    ? (voiceReadyCount > 0 || segList.some((s) => Boolean(s && firstTruthy(s.audioUrl, s.audioFile, s.audioPath))))
+    : epHasAudioFlag;
+  const allSpokenReady = hasSegments
+    ? (totalSpokenCount > 0 ? missingAudioCount === 0 : epHasAudioFlag)
+    : Boolean(epHasAudioFlag && !ep?.audioOutdated);
+  const hasAudioOutdated = hasSegments
+    ? outdatedSegmentCount > 0
+    : Boolean(ep?.audioOutdated);
+
+  return {
+    hasSegments,
+    totalSpokenCount,
+    voiceReadyCount,
+    missingAudioCount,
+    outdatedSegmentCount,
+    hasAnyAudio,
+    allSpokenReady,
+    hasAudioOutdated,
+  };
+}
+
 function hasAnySegmentAudio(segments, ep) {
   const segHasAudio = segments.some((s) => Boolean(s && firstTruthy(s.audioUrl, s.audioFile, s.audioPath)));
   return Boolean(segHasAudio || firstTruthy(ep.audioGenerated, ep.fullAudioUrl, ep.hasAudio));
 }
 
-function hasNonSpeechCleanupPending(segments, ep) {
+function hasNonSpeechCleanupPending(segments, ep, segAudioState = null) {
   if (segments.length === 0) return false;
-  const epAudioClean = Boolean(ep.audioGenerated && !ep.audioOutdated && firstTruthy(ep.hasAudio, ep.fullAudioUrl));
+  const epAudioClean = segAudioState
+    ? Boolean(segAudioState.allSpokenReady && !segAudioState.hasAudioOutdated)
+    : Boolean(ep.audioGenerated && !ep.audioOutdated && firstTruthy(ep.hasAudio, ep.fullAudioUrl));
   return segments.some((s) => {
     if (!shouldSkipNonSpeechTts(s)) return false;
     return Boolean(firstTruthy(s.audioPath, s.audioUrl, s.audioFile)) || (s.ttsStatus !== 'skipped_non_speech' && !epAudioClean);
   });
 }
 
-function computeSummaryStats(ep, segments) {
+function computeSummaryStats(ep, segments, precomputedAudioState = null) {
   const segmentCount = segments.length;
   const brokenScan = scanEpisodeBrokenSegments(ep);
-  const hasAudioFlag = Boolean(firstTruthy(ep.audioGenerated, ep.fullAudioUrl, ep.hasAudio));
+  const segAudioState = precomputedAudioState || computeEpisodeSegmentAudioState(ep, segments);
   const hasAudioReady = segmentCount > 0 &&
-    !hasNonSpeechCleanupPending(segments, ep) &&
+    !hasNonSpeechCleanupPending(segments, ep, segAudioState) &&
     brokenScan.totalBrokenCount === 0 &&
-    !ep.audioOutdated &&
-    hasAudioFlag;
+    !segAudioState.hasAudioOutdated &&
+    segAudioState.allSpokenReady;
   const { maleCueCount, femaleCueCount } = countSegmentGenders(segments);
   const isOcrPending = isEpisodeOcrOnly(ep) && segmentCount > 0 && brokenScan.textBrokenCount > 0;
 
@@ -162,8 +270,11 @@ function computeSummaryStats(ep, segments) {
     tb: brokenScan.textBrokenCount || 0,
     vb: brokenScan.voiceBrokenCount || 0,
     b: brokenScan.totalBrokenCount || 0,
-    av: hasAnySegmentAudio(segments, ep) ? 1 : 0,
+    av: (segAudioState.hasAnyAudio || hasAnySegmentAudio(segments, ep)) ? 1 : 0,
     ar: hasAudioReady ? 1 : 0,
+    vr: segAudioState.voiceReadyCount,
+    sc: segAudioState.totalSpokenCount,
+    vm: segAudioState.missingAudioCount,
     af: computeAutoFitReadiness(ep, segments) ? 1 : 0,
     cm: computeCompactReadiness(segments) ? 1 : 0,
     ocr: isOcrPending ? 1 : 0,
@@ -173,20 +284,42 @@ function computeSummaryStats(ep, segments) {
 }
 
 const OPTIONAL_COPY_KEYS = [
-  'duration', 'generationMode', 'autoFitVersion', 'separationPreset', 'lastModified',
+  'duration', 'generationMode', 'autoFitVersion', 'separationPreset', 'lastModified', 'videoClipsUpdatedAt',
 ];
-const OPTIONAL_BOOL_KEYS = ['audioGenerated', 'audioOutdated', 'autoFitted', 'isDemucsDone'];
+const OPTIONAL_BOOL_KEYS = ['autoFitted', 'isDemucsDone'];
 
-function buildOptionalEpisodeFlags(ep, separationPresetsReady, slimRv) {
+function buildOptionalEpisodeFlags(ep, separationPresetsReady, slimRv, segAudioState = null, summaryStats = null) {
   const out = {};
   if (ep.displayTitle && ep.displayTitle !== ep.title) out.displayTitle = ep.displayTitle;
   for (const key of OPTIONAL_COPY_KEYS) {
     if (ep[key]) out[key] = ep[key];
   }
-  for (const key of OPTIONAL_BOOL_KEYS) {
-    if (ep[key]) out[key] = true;
+  if (!out.duration) {
+    const fallbackDuration = Number(
+      ep.durationSec || ep.metadata?.durationSec || ep.video?.durationSec || ep.video?.duration
+    ) || 0;
+    if (fallbackDuration > 0) out.duration = fallbackDuration;
   }
-  if (separationPresetsReady.length > 0) out.separationPresetsReady = separationPresetsReady;
+  const effectiveAudioGenerated = segAudioState?.hasSegments
+    ? Boolean(summaryStats?.ar === 1 || segAudioState.allSpokenReady || ep.audioGenerated)
+    : Boolean(ep.audioGenerated);
+  const effectiveHasAudio = segAudioState?.hasSegments
+    ? Boolean(effectiveAudioGenerated || segAudioState.hasAnyAudio || ep.hasAudio)
+    : Boolean(ep.hasAudio);
+  const effectiveAudioOutdated = segAudioState?.hasSegments
+    ? (summaryStats?.ar === 1 ? false : Boolean(segAudioState.hasAudioOutdated || ep.audioOutdated))
+    : Boolean(ep.audioOutdated);
+
+  if (effectiveAudioGenerated) out.audioGenerated = true;
+  if (effectiveHasAudio) out.hasAudio = true;
+  if (effectiveAudioOutdated) out.audioOutdated = true;
+  const hasLegacyOnlyTurbo = separationPresetsReady.length === 0 &&
+    String(ep.separationPreset || 'turbo').toLowerCase() === 'turbo' &&
+    isLegacyLeakyTurboStem(ep.cleanBgmPath || ep.bgmAudioUrl);
+  if (ep.autoFitted) out.autoFitted = true;
+  out.isDemucsDone = Boolean(ep.isDemucsDone && !hasLegacyOnlyTurbo);
+  out.hasDemucs = Boolean((ep.hasDemucs || ep.isDemucsDone) && !hasLegacyOnlyTurbo);
+  out.separationPresetsReady = separationPresetsReady;
   if (slimRv) out.renderedVideo = slimRv;
   if (slimRv && ep.renderInvalidatedAt) out.renderInvalidatedAt = ep.renderInvalidatedAt;
   if (ep.videoEditSettings?.scope === 'episode') out.videoEditSettings = ep.videoEditSettings;
@@ -208,7 +341,14 @@ function buildCachedSummaryPassthrough(ep) {
       updatedAt: Number(ep.scriptData.updatedAt || 0),
     }
     : null;
-  return { ...ep, speakerRegistry: undefined, videoClips: undefined, scriptData: scriptMeta };
+  const demucsCleared = ep.isDemucsDone === false && ep.hasDemucs === false;
+  return {
+    ...ep,
+    ...(demucsCleared ? { separationPresetsReady: [] } : {}),
+    speakerRegistry: undefined,
+    videoClips: undefined,
+    scriptData: scriptMeta,
+  };
 }
 
 /**
@@ -223,6 +363,8 @@ function buildEpisodeSummary(ep) {
   const slimVideo = buildSlimVideo(ep);
   const separationPresetsReady = buildSeparationPresetsReady(ep);
   const slimRv = buildSlimRenderedVideo(ep.renderedVideo);
+  const segAudioState = computeEpisodeSegmentAudioState(ep, segments);
+  const summaryStats = computeSummaryStats(ep, segments, segAudioState);
 
   return {
     id: ep.id,
@@ -231,9 +373,9 @@ function buildEpisodeSummary(ep) {
     status: ep.status || 'idle',
     hasVideo: Boolean(slimVideo),
     video: slimVideo,
-    ...buildOptionalEpisodeFlags(ep, separationPresetsReady, slimRv),
+    ...buildOptionalEpisodeFlags(ep, separationPresetsReady, slimRv, segAudioState, summaryStats),
     isSummary: true,
-    summaryStats: computeSummaryStats(ep, segments),
+    summaryStats,
     scriptData: ep.scriptData
       ? { totalSegments: segments.length, updatedAt: ep.scriptData.updatedAt || 0 }
       : null,
@@ -242,6 +384,14 @@ function buildEpisodeSummary(ep) {
 
 function pickManifestField(key, summary, ep) {
   if (key === 'scriptData') return summary?.scriptData;
+  if (key === 'audioOutdated') {
+    return ep?.audioOutdated !== undefined ? Boolean(ep.audioOutdated) : Boolean(summary?.audioOutdated);
+  }
+  if (key === 'audioGenerated') return Boolean(summary?.audioGenerated);
+  if (key === 'hasAudio') return Boolean(summary?.hasAudio);
+  if (key === 'isDemucsDone') return Boolean(summary?.isDemucsDone);
+  if (key === 'hasDemucs') return Boolean(summary?.hasDemucs || summary?.isDemucsDone);
+  if (key === 'separationPresetsReady') return Array.isArray(summary?.separationPresetsReady) ? summary.separationPresetsReady : [];
   return summary?.[key] !== undefined ? summary[key] : ep?.[key];
 }
 
@@ -291,6 +441,7 @@ function buildSeriesSummary(series, options = {}) {
     ...(series.genre ? { genre: series.genre } : {}),
     ...(series.detectedGenre ? { detectedGenre: series.detectedGenre } : {}),
     ...(series.videoEditSettings ? { videoEditSettings: series.videoEditSettings } : {}),
+    ...(series.ocrRegion ? { ocrRegion: series.ocrRegion } : {}),
     glossary: { characters: slimChars, terms: [] },
     seriesSpeakerMapCount: speakerCount,
     isSummary: true,
@@ -299,6 +450,8 @@ function buildSeriesSummary(series, options = {}) {
 }
 
 module.exports = {
+  computeEpisodeSegmentAudioState,
+  isLegacyLeakyTurboStem,
   buildEpisodeSummary,
   buildEpisodeManifest,
   buildSeriesSummary,

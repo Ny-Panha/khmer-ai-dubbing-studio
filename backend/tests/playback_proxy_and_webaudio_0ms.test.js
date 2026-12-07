@@ -401,4 +401,246 @@ describe('Part 2: WebAudioScheduler 0ms voice trigger, wider lookahead, throttle
     );
     assert.ok(syncSrc.includes('showDiagnosticsRef.current'), 'must gate diagnostics state updates to avoid playback re-renders');
   });
+
+  it('clamps overrun audio at visual clip endSec in Live Preview, Waveform slicing, and FFmpeg Export (zero Gap leak)', async () => {
+    const os = require('node:os');
+    const { spawnSync } = require('node:child_process');
+    const { FFMPEG_PATH } = require('../services/ffmpeg/ffmpegProbeAndFrames');
+    const {
+      buildSegmentMixFilterChain,
+      createSynchronizedNarrationAudio,
+    } = require('../services/ffmpeg/ffmpegAudioMixAndDucking');
+
+    // Verify TimelineTracksCanvas slices waveform peaks 1:1 to renderedDuration window instead of squishing full overrun file
+    const canvasSrc = fs.readFileSync(
+      path.join(ROOT, 'frontend/src/components/timeline/TimelineTracksCanvas.jsx'),
+      'utf8'
+    );
+    assert.ok(canvasSrc.includes('peaksStartFrac'), 'TimelineTracksCanvas must slice waveform peaks using peaksStartFrac');
+    assert.ok(canvasSrc.includes('peaksEndFrac'), 'TimelineTracksCanvas must slice waveform peaks using peaksEndFrac');
+
+    // Verify FFmpeg filter chain emits atrim + 15ms tail fade-out when audio exceeds timeline boundary even with audioTrimmed: false
+    const clampedChain = buildSegmentMixFilterChain({
+      id: 6,
+      startSec: 15.8,
+      endSec: 17.2,
+      audioStartSec: 15.8,
+      audioEndSec: 17.2,
+      finalAudioDuration: 2.2,
+      durSec: 2.2,
+      audioTrimmed: false,
+      userTrimmed: false,
+    }, null, 15800, null);
+    assert.ok(clampedChain.includes('atrim=start=0:duration=1.4'), `Overrun untrimmed #6 must clamp via atrim=1.4s (got: ${clampedChain})`);
+    assert.ok(clampedChain.includes('afade=t=out:st=1.385:d=0.015:curve=hsin'), 'Overrun clamp must add 15ms tail fade-out before Gap');
+
+    // Real FFmpeg PCM RMS verification: 2.2s MP3 in a 1.4s timeline window [0.8s..2.2s] followed by empty Gap [2.2s..3.0s]
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd_gap_clamp_'));
+    try {
+      const longClipPath = path.join(tmpDir, 'seg_6_2200ms.mp3');
+      const shortLeadPath = path.join(tmpDir, 'seg_5_500ms.mp3');
+      const mixedSinglePath = path.join(tmpDir, 'mixed_single.mp3');
+      const mixedMultiPath = path.join(tmpDir, 'mixed_multi.mp3');
+
+      assert.equal(spawnSync(FFMPEG_PATH, [
+        '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2.2',
+        '-ar', '24000', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '48k', longClipPath,
+      ], { windowsHide: true }).status, 0);
+      assert.equal(spawnSync(FFMPEG_PATH, [
+        '-y', '-f', 'lavfi', '-i', 'sine=frequency=330:duration=0.4',
+        '-ar', '24000', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '48k', shortLeadPath,
+      ], { windowsHide: true }).status, 0);
+
+      // Single-segment export path
+      await createSynchronizedNarrationAudio([{
+        id: 6,
+        startSec: 0.8,
+        endSec: 2.2, // 1.4s visual block before Gap [2.2..3.0]
+        audioStartSec: 0.8,
+        audioEndSec: 2.2,
+        audioDurationSec: 2.2,
+        finalAudioDuration: 2.2,
+        audioTrimmed: false,
+        userTrimmed: false,
+        audioPath: longClipPath,
+      }], mixedSinglePath);
+
+      // Multi-segment export path (Clip #5 [0..0.4] + Overrun Clip #6 [0.8..2.2] + Gap [2.2..3.0])
+      await createSynchronizedNarrationAudio([
+        {
+          id: 5,
+          startSec: 0.0,
+          endSec: 0.4,
+          audioStartSec: 0.0,
+          audioEndSec: 0.4,
+          audioDurationSec: 0.4,
+          finalAudioDuration: 0.4,
+          audioTrimmed: false,
+          audioPath: shortLeadPath,
+        },
+        {
+          id: 6,
+          startSec: 0.8,
+          endSec: 2.2,
+          audioStartSec: 0.8,
+          audioEndSec: 2.2,
+          audioDurationSec: 2.2,
+          finalAudioDuration: 2.2,
+          audioTrimmed: false,
+          userTrimmed: false,
+          audioPath: longClipPath,
+        },
+      ], mixedMultiPath);
+
+      const measureRms = (filePath, startSec, endSec) => {
+        const res = spawnSync(FFMPEG_PATH, [
+          '-v', 'error', '-i', filePath, '-ac', '1', '-ar', '24000', '-f', 'f32le', '-',
+        ], { maxBuffer: 20 * 1024 * 1024, windowsHide: true });
+        assert.equal(res.status, 0);
+        const samples = new Float32Array(res.stdout.buffer, res.stdout.byteOffset, Math.floor(res.stdout.byteLength / 4));
+        const sIdx = Math.floor(startSec * 24000);
+        const eIdx = Math.min(samples.length, Math.floor(endSec * 24000));
+        if (eIdx <= sIdx) return 0;
+        let sumSq = 0;
+        for (let i = sIdx; i < eIdx; i++) sumSq += samples[i] * samples[i];
+        return Math.sqrt(sumSq / (eIdx - sIdx));
+      };
+
+      for (const outPath of [mixedSinglePath, mixedMultiPath]) {
+        const voiceRms = measureRms(outPath, 0.90, 2.10);
+        const gapRms = measureRms(outPath, 2.24, 2.95);
+        assert.ok(voiceRms > 0.05, `Audible voice must be present inside #6 window [0.9..2.1] (rms=${voiceRms})`);
+        assert.ok(gapRms < 0.005, `Ghost speech must NOT leak past 2.2s into Gap (gapRms=${gapRms})`);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('EP3 #5 (4.5s MP3 in 3.0s slot) clamps cleanly before #6 in FFmpeg narration and invalidates stale pre-clamp master signatures', async () => {
+    const os = require('node:os');
+    const { spawnSync } = require('node:child_process');
+    const { FFMPEG_PATH } = require('../services/ffmpeg/ffmpegProbeAndFrames');
+    const { createSynchronizedNarrationAudio } = require('../services/ffmpeg/ffmpegAudioMixAndDucking');
+    const { computeMasterAudioSignature } = require('../services/ttsService');
+    const { readEpisodeMetadataAsync } = require('../services/episode/episodeStorageAsync');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd_ep3_overlap_'));
+    try {
+      const seg5Mp3 = path.join(tmpDir, 'seg_5_4500ms.mp3');
+      const seg6Mp3 = path.join(tmpDir, 'seg_6_1400ms.mp3');
+      const masterOut = path.join(tmpDir, 'ep3_master_clamped.mp3');
+
+      // #5: 4.5s MP3 inside 3.0s slot [0.0..3.0s], followed by #6 at [3.1..4.5s]
+      assert.equal(spawnSync(FFMPEG_PATH, [
+        '-y', '-f', 'lavfi', '-i', 'sine=frequency=330:duration=4.5',
+        '-ar', '24000', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '48k', seg5Mp3,
+      ], { windowsHide: true }).status, 0);
+      assert.equal(spawnSync(FFMPEG_PATH, [
+        '-y', '-f', 'lavfi', '-i', 'sine=frequency=660:duration=1.4',
+        '-ar', '24000', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '48k', seg6Mp3,
+      ], { windowsHide: true }).status, 0);
+
+      await createSynchronizedNarrationAudio([
+        {
+          id: 5,
+          startSec: 0.0,
+          endSec: 3.0,
+          audioStartSec: 0.0,
+          audioEndSec: 4.5, // Stale un-clamped audioEndSec overhanging into #6
+          audioDurationSec: 4.5,
+          finalAudioDuration: 4.5,
+          audioTrimmed: false,
+          userTrimmed: false,
+          audioPath: seg5Mp3,
+        },
+        {
+          id: 6,
+          startSec: 3.1,
+          endSec: 4.5,
+          audioStartSec: 3.1,
+          audioEndSec: 4.5,
+          audioDurationSec: 1.4,
+          finalAudioDuration: 1.4,
+          audioTrimmed: false,
+          userTrimmed: false,
+          audioPath: seg6Mp3,
+        },
+      ], masterOut);
+
+      const res = spawnSync(FFMPEG_PATH, [
+        '-v', 'error', '-i', masterOut, '-ac', '1', '-ar', '24000', '-f', 'f32le', '-',
+      ], { maxBuffer: 20 * 1024 * 1024, windowsHide: true });
+      assert.equal(res.status, 0);
+      const samples = new Float32Array(res.stdout.buffer, res.stdout.byteOffset, Math.floor(res.stdout.byteLength / 4));
+      const rmsRange = (a, b) => {
+        const s = Math.floor(a * 24000);
+        const e = Math.min(samples.length, Math.floor(b * 24000));
+        let sum = 0;
+        for (let i = s; i < e; i++) sum += samples[i] * samples[i];
+        return Math.sqrt(sum / Math.max(1, e - s));
+      };
+
+      const seg5Rms = rmsRange(0.2, 2.8);
+      const betweenRms = rmsRange(3.025, 3.085); // 60ms silence buffer between #5 (end=3.0) and #6 (start=3.1)
+      const seg6Rms = rmsRange(3.15, 4.35);
+      assert.ok(seg5Rms > 0.05, `#5 must be clearly audible inside its 0..3.0s slot (rms=${seg5Rms})`);
+      assert.ok(betweenRms < 0.005, `#5 must NOT bleed past 3.0s toward #6 (betweenRms=${betweenRms})`);
+      assert.ok(seg6Rms > 0.05, `#6 must play clearly audibly inside 3.1..4.5s (rms=${seg6Rms})`);
+
+      // computeMasterAudioSignature must change when boundary/clamp fields change
+      const sigUnclamped = computeMasterAudioSignature([
+        { id: 5, audioPath: seg5Mp3, startSec: 12.7, endSec: 17.2, audioEndSec: 17.2, audioDurationSec: 4.5 },
+        { id: 6, audioPath: seg6Mp3, startSec: 15.8, endSec: 17.2, audioEndSec: 17.2, audioDurationSec: 1.4 },
+      ]);
+      const sigClamped = computeMasterAudioSignature([
+        { id: 5, audioPath: seg5Mp3, startSec: 12.7, endSec: 15.7, audioEndSec: 15.7, audioDurationSec: 3.0, audioTrimmed: true },
+        { id: 6, audioPath: seg6Mp3, startSec: 15.8, endSec: 17.2, audioEndSec: 17.2, audioDurationSec: 1.4 },
+      ]);
+      assert.notEqual(sigClamped, sigUnclamped, 'Clamping #5 boundary must invalidate Master Audio Signature');
+
+      // readEpisodeMetadataAsync clears stale pre-clamp fullAudioUrl on ep_3
+      const tmpProjects = path.join(tmpDir, 'projects');
+      const epAudioDir = path.join(tmpProjects, 'series_ep3_heal', 'episodes', 'ep_3', 'audio');
+      fs.mkdirSync(epAudioDir, { recursive: true });
+      const epMaster = path.join(epAudioDir, 'ep_3_narration_khmer.mp3');
+      fs.copyFileSync(masterOut, epMaster);
+      fs.writeFileSync(`${epMaster}.sig`, 'legacy_pre_clamp_sig_7017c244', 'utf8');
+      fs.writeFileSync(path.join(epAudioDir, 'ep_ep_3_seg_5_voice.mp3'), Buffer.alloc(1024, 0x33));
+      fs.writeFileSync(path.join(tmpProjects, 'series_ep3_heal', 'series.json'), JSON.stringify({
+        id: 'series_ep3_heal',
+        title: 'Heal EP3 Test',
+        episodes: [{ id: 'ep_3', episodeNumber: 3, isSummary: true, audioOutdated: false }],
+      }));
+      fs.writeFileSync(path.join(tmpProjects, 'series_ep3_heal', 'episodes', 'ep_3', 'episode-data.json'), JSON.stringify({
+        id: 'ep_3',
+        fullAudioUrl: '/uploads/projects/series_ep3_heal/episodes/ep_3/audio/ep_3_narration_khmer.mp3?t=12345',
+        fullAudioPath: epMaster,
+        masterAudioSignature: 'legacy_pre_clamp_sig_7017c244',
+        scriptData: {
+          hasScript: true,
+          segments: [
+            {
+              id: 5,
+              startSec: 12.7,
+              endSec: 15.7,
+              audioStartSec: 12.7,
+              audioEndSec: 17.2,
+              audioDurationSec: 4.5,
+              audioUrl: '/uploads/projects/series_ep3_heal/episodes/ep_3/audio/ep_ep_3_seg_5_voice.mp3',
+              audioPath: path.join(epAudioDir, 'ep_ep_3_seg_5_voice.mp3'),
+              ttsStatus: 'ready',
+            },
+          ],
+        },
+      }));
+
+      const healedEp3 = await readEpisodeMetadataAsync('series_ep3_heal', 'ep_3', { projectsDir: tmpProjects });
+      assert.equal(healedEp3.fullAudioUrl, null, 'Stale pre-clamp fullAudioUrl must be cleared on ep_3 hydration');
+      assert.equal(healedEp3.fullAudioPath, null);
+      assert.equal(healedEp3.masterAudioSignature, null);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

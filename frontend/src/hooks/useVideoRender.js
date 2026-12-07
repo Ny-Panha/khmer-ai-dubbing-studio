@@ -7,6 +7,7 @@ import {
   killBatchRenderApi,
 } from '../services/api';
 import { resolveDefaultAspectRatio, inferRenderedAspectRatio, sanitizeAspectRatio } from '../utils/projectStorage';
+import { collectCompletedAutoDownloadParts } from '../utils/autoSplitExportUtils';
 import {
   buildLogoExportPayload,
   buildCornerMaskExportPayload,
@@ -50,10 +51,22 @@ export function useVideoRender({
   const [batchJob, setBatchJob] = useState(null);
   const [isStartingBatchRender, setIsStartingBatchRender] = useState(false);
   const [batchRenderError, setBatchRenderError] = useState(null);
+  const [autoDownloadParts, setAutoDownloadPartsState] = useState(true);
 
   const batchPollTimerRef = useRef(null);
   const isPollingInFlightRef = useRef(false);
   const lastHandledCompletionJobIdRef = useRef(null);
+  const downloadedPartJobIdsRef = useRef(new Set());
+  const autoDownloadPartsRef = useRef(true);
+  autoDownloadPartsRef.current = autoDownloadParts;
+
+  const setAutoDownloadParts = useCallback((nextVal) => {
+    setAutoDownloadPartsState((prev) => {
+      const resolved = typeof nextVal === 'function' ? Boolean(nextVal(prev)) : Boolean(nextVal);
+      autoDownloadPartsRef.current = resolved;
+      return resolved;
+    });
+  }, []);
   const seriesIdRef = useRef(seriesId);
   seriesIdRef.current = seriesId;
   const episodeIdRef = useRef(episodeId);
@@ -90,6 +103,15 @@ export function useVideoRender({
       console.warn('Auto-download trigger error:', dlErr);
     }
   }, []);
+
+  const triggerPendingPartDownloads = useCallback((job, allowDownload) => {
+    if (!allowDownload || !job || job.mode !== 'auto_split') return;
+    const readyParts = collectCompletedAutoDownloadParts(job, downloadedPartJobIdsRef.current);
+    readyParts.forEach((part) => {
+      downloadedPartJobIdsRef.current.add(part.jobId);
+      triggerBrowserDownload(part.downloadUrl, part.outputFilename);
+    });
+  }, [triggerBrowserDownload]);
 
   const stopBatchPolling = useCallback(() => {
     if (batchPollTimerRef.current) {
@@ -167,7 +189,9 @@ export function useVideoRender({
       } catch (_) {}
     }
 
-    if (shouldAutoDownload) {
+    if (job.mode === 'auto_split') {
+      triggerPendingPartDownloads(job, Boolean(autoDownloadPartsRef.current));
+    } else if (shouldAutoDownload) {
       if (job.mode === 'merge' && job.mergedResult?.downloadUrl) {
         triggerBrowserDownload(
           job.mergedResult.downloadUrl || job.mergedResult.videoUrl,
@@ -181,7 +205,7 @@ export function useVideoRender({
         );
       }
     }
-  }, [triggerBrowserDownload]);
+  }, [triggerBrowserDownload, triggerPendingPartDownloads]);
 
   const startBatchPolling = useCallback((jobId, targetSeriesId, shouldAutoDownload = true) => {
     stopBatchPolling();
@@ -199,6 +223,9 @@ export function useVideoRender({
         const job = res?.job || null;
         if (!job) return;
         setBatchJob(job);
+        if (job.mode === 'auto_split') {
+          triggerPendingPartDownloads(job, Boolean(autoDownloadPartsRef.current));
+        }
         if (job.status !== 'running') {
           stopBatchPolling();
           if (job.status === 'completed') {
@@ -228,13 +255,14 @@ export function useVideoRender({
 
     pollOnce();
     batchPollTimerRef.current = setInterval(pollOnce, 1000);
-  }, [stopBatchPolling, handleBatchJobFinished]);
+  }, [stopBatchPolling, handleBatchJobFinished, triggerPendingPartDownloads]);
 
   // Hydrate latest batch export job when series switches and resume polling if active
   useEffect(() => {
     stopBatchPolling();
     setBatchRenderError(null);
     lastHandledCompletionJobIdRef.current = null;
+    downloadedPartJobIdsRef.current = new Set();
 
     if (!seriesId) {
       setBatchJob(null);
@@ -246,8 +274,19 @@ export function useVideoRender({
       .then((res) => {
         const job = res?.job || null;
         setBatchJob(job);
+        if (Array.isArray(job?.parts)) {
+          job.parts.forEach((part) => {
+            if (part?.status === 'completed' && part?.jobId) {
+              downloadedPartJobIdsRef.current.add(String(part.jobId));
+            }
+          });
+        }
         if (job?.status === 'running') {
-          startBatchPolling(job.jobId, seriesId, false);
+          const resumeAutoDownload = job.mode === 'auto_split' ? Boolean(job.autoDownload) : false;
+          if (job.mode === 'auto_split') {
+            setAutoDownloadParts(Boolean(job.autoDownload));
+          }
+          startBatchPolling(job.jobId, seriesId, resumeAutoDownload);
         } else if (job?.status === 'completed') {
           lastHandledCompletionJobIdRef.current = job.jobId;
         }
@@ -262,7 +301,7 @@ export function useVideoRender({
       controller.abort();
       stopBatchPolling();
     };
-  }, [seriesId, stopBatchPolling, startBatchPolling]);
+  }, [seriesId, stopBatchPolling, startBatchPolling, setAutoDownloadParts]);
 
   const buildAntiTheftOptions = useCallback(() => {
     const activeCustomize = getLatestGlobalLogoSettings();
@@ -345,6 +384,8 @@ export function useVideoRender({
   const handleStartBatchRender = useCallback(async ({
     episodeIds = [],
     mode = 'merge',
+    maxDurationSec = null,
+    autoDownload = true,
     allowOriginalAudio = false,
   } = {}) => {
     const targetSeriesId = seriesId || activeSeries?.id;
@@ -359,9 +400,16 @@ export function useVideoRender({
       return { success: false, error: msg };
     }
 
+    const normalizedMode =
+      mode === 'separate' ? 'separate' : (mode === 'auto_split' ? 'auto_split' : 'merge');
+
     setIsStartingBatchRender(true);
     setBatchRenderError(null);
     lastHandledCompletionJobIdRef.current = null;
+    if (normalizedMode === 'auto_split') {
+      downloadedPartJobIdsRef.current = new Set();
+      setAutoDownloadParts(Boolean(autoDownload));
+    }
 
     try {
       const activeSettings = getLatestVoiceSettings();
@@ -404,7 +452,9 @@ export function useVideoRender({
       const res = await startBatchRenderApi({
         seriesId: targetSeriesId,
         episodeIds,
-        mode: mode === 'separate' ? 'separate' : 'merge',
+        mode: normalizedMode,
+        maxDurationSec: normalizedMode === 'auto_split' ? (Number(maxDurationSec) || 6900) : undefined,
+        autoDownload: normalizedMode === 'auto_split' ? Boolean(autoDownload) : true,
         allowOriginalAudio: Boolean(allowOriginalAudio),
         exportSettings,
         episodeOverrides,
@@ -413,7 +463,8 @@ export function useVideoRender({
       const job = res?.job || null;
       if (job) {
         setBatchJob(job);
-        startBatchPolling(job.jobId, targetSeriesId, true);
+        const shouldAutoDl = normalizedMode === 'auto_split' ? Boolean(autoDownload) : true;
+        startBatchPolling(job.jobId, targetSeriesId, shouldAutoDl);
       }
       return { success: true, job };
     } catch (err) {
@@ -442,6 +493,7 @@ export function useVideoRender({
     buildVideoAdOptions,
     buildYoutubeTransformOptions,
     startBatchPolling,
+    setAutoDownloadParts,
   ]);
 
   const handleKillBatchRender = useCallback(async (jobId = null) => {
@@ -474,6 +526,8 @@ export function useVideoRender({
     isRunning: batchJob?.status === 'running',
     isStarting: isStartingBatchRender,
     error: batchRenderError,
+    autoDownloadParts,
+    setAutoDownloadParts,
     start: handleStartBatchRender,
     kill: handleKillBatchRender,
     clear: clearBatchRenderResult,
@@ -481,6 +535,8 @@ export function useVideoRender({
     batchJob,
     isStartingBatchRender,
     batchRenderError,
+    autoDownloadParts,
+    setAutoDownloadParts,
     handleStartBatchRender,
     handleKillBatchRender,
     clearBatchRenderResult,

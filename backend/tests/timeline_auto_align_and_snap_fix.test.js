@@ -44,12 +44,12 @@ describe('Bug 1: Auto-Align Non-Destructive VOICE 1 Pack & Align', () => {
     // Clip #1 stays at natural start 1.0 -> 3.0
     assert.equal(out[0].audioStartSec, 1.0);
     assert.equal(out[0].audioEndSec, 3.0);
-    // Clip #2 collided with #1 -> pushed to 3.0 + 0.04 = 3.04 -> 5.04
-    assert.equal(out[1].audioStartSec, 3.04);
-    assert.equal(out[1].audioEndSec, 5.04);
-    // Clip #3 collided with #2 -> pushed to 5.04 + 0.04 = 5.08 -> 7.58
-    assert.equal(out[2].audioStartSec, 5.08);
-    assert.equal(out[2].audioEndSec, 7.58);
+    // Clip #2 collided with #1 -> pushed to 3.0 + 0.12 = 3.12 -> 5.12
+    assert.equal(out[1].audioStartSec, 3.12);
+    assert.equal(out[1].audioEndSec, 5.12);
+    // Clip #3 collided with #2 -> pushed to 5.12 + 0.12 = 5.24 -> 7.74
+    assert.equal(out[2].audioStartSec, 5.24);
+    assert.equal(out[2].audioEndSec, 7.74);
     // Clip #4 had no collision -> stays at natural anchor 10.0 -> 12.0
     assert.equal(out[3].audioStartSec, 10.0);
     assert.equal(out[3].audioEndSec, 12.0);
@@ -106,11 +106,11 @@ describe('Bug 1: Auto-Align Non-Destructive VOICE 1 Pack & Align', () => {
     assert.equal(seg1.audioOverrun, false);
     assert.equal(seg1.trackRow, 0);
 
-    // Clip #2 keeps speed 1.5x and exact 3.0 / 1.5 = 2.0s duration, placed at 3.04 -> 5.04
+    // Clip #2 keeps speed 1.5x and exact 3.0 / 1.5 = 2.0s duration, placed at 3.12 -> 5.12 (0.12s breathing gap)
     assert.equal(seg2.speed, 1.5);
     assert.equal(seg2.appliedSpeed, 1.5);
-    assert.equal(seg2.audioStartSec, 3.04);
-    assert.equal(seg2.audioEndSec, 5.04);
+    assert.equal(seg2.audioStartSec, 3.12);
+    assert.equal(seg2.audioEndSec, 5.12);
     assert.equal(seg2.finalAudioDuration, 2.0);
     assert.equal(seg2.trackRow, 0);
 
@@ -119,7 +119,7 @@ describe('Bug 1: Auto-Align Non-Destructive VOICE 1 Pack & Align', () => {
     assert.equal(res2.applied, true);
     assert.equal(res2.report.alignedCount, 0);
     assert.equal(res2.state.segments[0].audioStartSec, 0.0);
-    assert.equal(res2.state.segments[1].audioStartSec, 3.04);
+    assert.equal(res2.state.segments[1].audioStartSec, 3.12);
   });
 
   it('useClipOperations toast reports clean VOICE 1 alignment without overrun shortened wording', () => {
@@ -290,7 +290,8 @@ describe('Bug 2: Snap ON Deadzone, Strict No-Overlap & Playhead Safety', () => {
       hasMovedHorizontally: true,
     });
     assert.equal(crossTight.snapTime, null, 'cross-lane snap that overlaps prevClip on targetRow MUST be rejected');
-    assert.equal(crossTight.newStart, 6.55);
+    assert.equal(crossTight.hasOverlap, false, 'cross-lane drag MUST clamp out of overlapping region on targetRow');
+    assert.equal(crossTight.newStart, 3.0, 'nearest non-overlapping 2.0s slot outside [5.0,8.0] & [8.5,11.0] is [3.0,5.0]');
 
     // Wide enough gap on VOICE 1: Clip #1 [5.0, 8.0], Clip #2 [11.0, 13.0] (gap = 3.0s >= clipDur 2.0s)
     const segsWide = [
@@ -404,7 +405,8 @@ describe('Bug 2: Snap ON Deadzone, Strict No-Overlap & Playhead Safety', () => {
       hasMovedHorizontally: true,
     });
     assert.equal(overlappingPlayhead.snapTime, null, 'must reject playhead snap that overlaps clip on targetRow');
-    assert.equal(overlappingPlayhead.newStart, 7.55);
+    assert.equal(overlappingPlayhead.hasOverlap, false, 'cross-lane drag over playhead inside Clip #1 MUST clamp out of overlap');
+    assert.equal(overlappingPlayhead.newStart, 8.0, 'clamps flush right of Clip #1 [5.0, 8.0]');
   });
 
   it('invisible-wall fix: audio-less / skipped / muted #60/#61 inside #59 range NEVER block dragging #59 on VOICE 1 (Snap ON & OFF)', () => {

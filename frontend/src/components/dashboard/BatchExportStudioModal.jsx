@@ -1,10 +1,14 @@
-import React, { useMemo, useEffect } from 'react';
+import React, { useMemo, useEffect, useState } from 'react';
 import {
   Film, Layers, Download, Loader2, CheckCircle2, AlertTriangle, AlertCircle,
   Square, X, Check, Clock, FileText, Mic, Volume2, CheckSquare
 } from 'lucide-react';
 import { resolveDefaultAspectRatio, sanitizeAspectRatio } from '../../utils/projectStorage';
 import { isSegmentMuted } from '../../utils/canonicalSchemas';
+import { extractEpisodeDurationSec } from '../../utils/autoSplitExportUtils';
+import { fetchBatchEpisodeDurationsApi } from '../../services/api';
+import AutoSplitExportPanel from './AutoSplitExportPanel';
+import { AutoSplitPartsProgressList, AutoSplitCompletedDownloads } from './AutoSplitPartsProgress';
 import {
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
@@ -42,6 +46,12 @@ export default function BatchExportStudioModal({
   allowOriginalAudio = false,
   onChangeAllowOriginalAudio = null,
 }) {
+  const [probedDurationsBySeries, setProbedDurationsBySeries] = useState({});
+  const [isProbingDurations, setIsProbingDurations] = useState(false);
+
+  const activeSeriesIdKey = activeSeries?.id ? String(activeSeries.id) : '';
+  const probedDurations = activeSeriesIdKey ? (probedDurationsBySeries[activeSeriesIdKey] || null) : null;
+
   const seriesEpisodes = useMemo(() => {
     const list = Array.isArray(activeSeries?.episodes) ? [...activeSeries.episodes] : [];
     return list.sort((a, b) => (Number(a.episodeNumber) || 0) - (Number(b.episodeNumber) || 0));
@@ -51,6 +61,9 @@ export default function BatchExportStudioModal({
     return seriesEpisodes.map((ep, idx) => {
       const epNum = ep.episodeNumber || idx + 1;
       const hasVideo = checkEpHasVideo(ep);
+      const baseDur = extractEpisodeDurationSec(ep);
+      const probedDur = probedDurations ? Number(probedDurations[String(ep.id)]) || 0 : 0;
+      const durationSec = baseDur > 0 ? baseDur : probedDur;
       const hasScript = checkEpisodeHasScript(ep);
       const brokenSummary = getEpisodeBrokenSummary(ep);
       const isCurrentEp = Boolean(episodeId && String(ep.id) === String(episodeId));
@@ -93,6 +106,7 @@ export default function BatchExportStudioModal({
         ep,
         epNum,
         title: ep.displayTitle || ep.title || `ភាគទី ${epNum} (EP${epNum})`,
+        durationSec,
         hasVideo,
         hasScript,
         hasVoice,
@@ -102,12 +116,52 @@ export default function BatchExportStudioModal({
         notReadyReason,
       };
     });
-  }, [seriesEpisodes, episodeId, activeEpisode?.audioOutdated, audioGenerated, previewAudioUrl]);
+  }, [seriesEpisodes, episodeId, activeEpisode?.audioOutdated, audioGenerated, previewAudioUrl, probedDurations]);
 
   const episodesWithVideo = useMemo(
     () => episodeReadinessList.filter((item) => item.hasVideo),
     [episodeReadinessList]
   );
+
+  const allVoicedItems = useMemo(
+    () => episodesWithVideo.filter((item) => item.hasVoice),
+    [episodesWithVideo]
+  );
+
+  const hasMissingEpisodeDurations = useMemo(
+    () => episodesWithVideo.some((item) => item.durationSec <= 0),
+    [episodesWithVideo]
+  );
+
+  useEffect(() => {
+    if (!isOpen || !activeSeriesIdKey || !hasMissingEpisodeDurations) return undefined;
+    if (probedDurationsBySeries[activeSeriesIdKey]) return undefined;
+    const controller = new AbortController();
+    setIsProbingDurations(true);
+    fetchBatchEpisodeDurationsApi(activeSeriesIdKey, { signal: controller.signal })
+      .then((res) => {
+        const nextMap = res?.durations && typeof res.durations === 'object' ? res.durations : {};
+        setProbedDurationsBySeries((prev) => ({
+          ...prev,
+          [activeSeriesIdKey]: nextMap,
+        }));
+      })
+      .catch((err) => {
+        if (err?.name !== 'AbortError') {
+          setProbedDurationsBySeries((prev) => ({
+            ...prev,
+            [activeSeriesIdKey]: {},
+          }));
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setIsProbingDurations(false);
+      });
+    return () => {
+      controller.abort();
+      setIsProbingDurations(false);
+    };
+  }, [isOpen, activeSeriesIdKey, hasMissingEpisodeDurations, probedDurationsBySeries]);
 
   const selectedSet = useMemo(
     () => new Set((Array.isArray(selectedEpIds) ? selectedEpIds : []).map((id) => String(id))),
@@ -130,11 +184,22 @@ export default function BatchExportStudioModal({
   );
 
   const eligibleItems = allowOriginalAudio ? selectedItems : selectedVoicedItems;
+  const isAutoSplitUsingSelected = selectedItems.length > 0;
+  const autoSplitScopeItems = isAutoSplitUsingSelected ? eligibleItems : allVoicedItems;
 
   const batchJob = batchRender?.job || null;
   const isBatchRunning = Boolean(batchRender?.isRunning || batchJob?.status === 'running');
   const isBatchStarting = Boolean(batchRender?.isStarting);
   const batchError = batchRender?.error || null;
+  const autoDownloadParts = batchRender?.autoDownloadParts !== false;
+
+  const completedAutoSplitParts = useMemo(
+    () =>
+      Array.isArray(batchJob?.parts)
+        ? batchJob.parts.filter((part) => part?.status === 'completed' && part?.result?.downloadUrl)
+        : [],
+    [batchJob?.parts]
+  );
 
   // Shared aspect ratio resolution (identical to Navbar & Step 4)
   const firstSelectedWithVideo = selectedItems[0]?.ep || activeEpisode || null;
@@ -163,7 +228,7 @@ export default function BatchExportStudioModal({
 
   // Per-episode live job progress map (completed outputs, current running episode, queued, skipped)
   const perEpisodeJobProgress = useMemo(() => {
-    if (!batchJob) return [];
+    if (!batchJob || batchJob.mode === 'auto_split') return [];
     const outputsByEpId = new Map();
     if (Array.isArray(batchJob.outputs)) {
       for (const out of batchJob.outputs) {
@@ -252,10 +317,22 @@ export default function BatchExportStudioModal({
     });
   };
 
+  const handleStartAutoSplit = ({ episodeIds, maxDurationSec, autoDownload }) => {
+    if (!batchRender?.start || !Array.isArray(episodeIds) || episodeIds.length === 0 || isBatchRunning || isBatchStarting) return;
+    batchRender.start({
+      episodeIds,
+      mode: 'auto_split',
+      maxDurationSec,
+      autoDownload: Boolean(autoDownload),
+      allowOriginalAudio: Boolean(isAutoSplitUsingSelected && allowOriginalAudio),
+    });
+  };
+
   const hasFinishedFiles = Boolean(
     batchJob &&
     (batchJob.mergedResult?.downloadUrl ||
-      (Array.isArray(batchJob.outputs) && batchJob.outputs.length > 0))
+      completedAutoSplitParts.length > 0 ||
+      (batchJob.mode !== 'auto_split' && Array.isArray(batchJob.outputs) && batchJob.outputs.length > 0))
   );
 
   return (
@@ -557,6 +634,23 @@ export default function BatchExportStudioModal({
               </button>
             </section>
 
+            {/* (d2) Auto-Split Full Movie Export by Duration */}
+            <AutoSplitExportPanel
+              scopeItems={autoSplitScopeItems}
+              isUsingSelectedScope={isAutoSplitUsingSelected}
+              isProbingDurations={isProbingDurations}
+              autoDownload={autoDownloadParts}
+              onToggleAutoDownload={batchRender?.setAutoDownloadParts}
+              isDisabled={isBatchRunning || isBatchStarting || isRendering}
+              isAutoSplitRunning={isBatchRunning && batchJob?.mode === 'auto_split'}
+              runningPartLabel={
+                batchJob?.currentPartIndex && batchJob?.totalParts
+                  ? `Part ${batchJob.currentPartIndex}/${batchJob.totalParts}`
+                  : null
+              }
+              onStartAutoSplit={handleStartAutoSplit}
+            />
+
             {/* Missing Voice Warning Banner */}
             {selectedMissingVoiceItems.length > 0 && (
               <div
@@ -665,9 +759,11 @@ export default function BatchExportStudioModal({
                           borderRadius: 'var(--radius-xs)',
                         }}
                       >
-                        {batchJob.currentEpisodeNumber
-                          ? `EP${batchJob.currentEpisodeNumber}: ${batchJob.currentEpisodePercent || 0}%`
-                          : `Merge: ${batchJob.currentEpisodePercent || 0}%`}
+                        {batchJob.mode === 'auto_split' && batchJob.currentPartIndex && batchJob.totalParts
+                          ? `Part ${batchJob.currentPartIndex}/${batchJob.totalParts} · ${batchJob.currentEpisodeNumber ? `EP${batchJob.currentEpisodeNumber}` : 'Merge'}: ${batchJob.currentEpisodePercent || 0}%`
+                          : (batchJob.currentEpisodeNumber
+                              ? `EP${batchJob.currentEpisodeNumber}: ${batchJob.currentEpisodePercent || 0}%`
+                              : `Merge: ${batchJob.currentEpisodePercent || 0}%`)}
                       </span>
                     )}
                     <span style={{ fontSize: 'var(--text-md)', fontWeight: 700, fontFamily: 'var(--font-mono)', color: batchJob.status === 'completed' ? '#34D399' : '#38BDF8' }}>
@@ -724,6 +820,11 @@ export default function BatchExportStudioModal({
                     }}
                   />
                 </div>
+
+                {/* Sequential Auto-Split Parts Progress */}
+                {batchJob.mode === 'auto_split' && Array.isArray(batchJob.parts) && batchJob.parts.length > 0 && (
+                  <AutoSplitPartsProgressList parts={batchJob.parts} />
+                )}
 
                 {/* Per-Episode Progress Status Rows */}
                 {perEpisodeJobProgress.length > 0 && (
@@ -820,9 +921,18 @@ export default function BatchExportStudioModal({
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <span style={{ fontSize: 'var(--text-md)', fontWeight: 700, color: '#6EE7B7', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                     <CheckCircle2 size={15} color="#34D399" />
-                    <span>ឯកសារវីដេអូដែលបាន Export រួចរាល់ ({Array.isArray(batchJob.outputs) ? `${batchJob.outputs.length} ភាគ` : 'Finished Files'})</span>
+                    <span>
+                      {batchJob.mode === 'auto_split' && completedAutoSplitParts.length > 0
+                        ? `ឯកសារវីដេអូ Auto-Split រួចរាល់ (${completedAutoSplitParts.length}/${batchJob.totalParts || completedAutoSplitParts.length} Parts)`
+                        : `ឯកសារវីដេអូដែលបាន Export រួចរាល់ (${Array.isArray(batchJob.outputs) ? `${batchJob.outputs.length} ភាគ` : 'Finished Files'})`}
+                    </span>
                   </span>
                 </div>
+
+                {/* Auto-Split Completed Parts Downloads */}
+                {batchJob.mode === 'auto_split' && completedAutoSplitParts.length > 0 && (
+                  <AutoSplitCompletedDownloads parts={batchJob.parts} />
+                )}
 
                 {/* Merged Full Video File */}
                 {batchJob.mergedResult?.downloadUrl && (
@@ -872,8 +982,8 @@ export default function BatchExportStudioModal({
                   </div>
                 )}
 
-                {/* Per-Episode Produced Files */}
-                {Array.isArray(batchJob.outputs) && batchJob.outputs.length > 0 && (
+                {/* Per-Episode Produced Files (hidden in auto_split mode so Part downloads stay clean) */}
+                {batchJob.mode !== 'auto_split' && Array.isArray(batchJob.outputs) && batchJob.outputs.length > 0 && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 340, overflowY: 'auto' }}>
                     {batchJob.outputs.map((out) => (
                       <div

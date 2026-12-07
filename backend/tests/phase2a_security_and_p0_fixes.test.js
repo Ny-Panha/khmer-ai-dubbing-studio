@@ -197,7 +197,7 @@ test('Phase 2A: P0 fixes verified (batchExportService isMergeMode order, scriptR
   );
 });
 
-test('Phase 2A: audioRoutes autofit-speed blocks arbitrary rawAudioPath outside allowed audio directories', async () => {
+test('Phase 2A: audioRoutes autofit-speed blocks arbitrary rawAudioPath outside allowed audio directories', async (t) => {
   const audioSrc = fs.readFileSync(path.resolve(__dirname, '../routes/audio/audioAutoFitHandler.js'), 'utf8');
   assert.match(audioSrc, /isAllowedAutoFitAudioPath\(resolvedRawCandidate\)/);
   assert.match(audioSrc, /isAllowedAutoFitAudioPath\(resolvedAudio\)/);
@@ -205,8 +205,17 @@ test('Phase 2A: audioRoutes autofit-speed blocks arbitrary rawAudioPath outside 
   // Live HTTP test: even if client sends rawAudioPath pointing to backend/server.js, it is NOT copied over target mp3
   const audioRoutes = require('../routes/audioRoutes');
   const seriesId = `_tmp_phase2a_autofit_${Date.now()}`;
+  const sanitizedSeriesId = sanitizeProjectName(seriesId);
+  const cleanupTestDirs = () => {
+    for (const dirName of new Set([seriesId, sanitizedSeriesId])) {
+      try {
+        fs.rmSync(path.join(uploadsDir, 'projects', dirName), { recursive: true, force: true });
+      } catch (_) {}
+    }
+  };
+  t.after(cleanupTestDirs);
   const epId = 'ep_1';
-  const epAudioDir = path.join(uploadsDir, 'projects', seriesId, 'episodes', epId, 'audio');
+  const epAudioDir = path.join(uploadsDir, 'projects', sanitizedSeriesId, 'episodes', epId, 'audio');
   fs.mkdirSync(epAudioDir, { recursive: true });
   const targetMp3 = path.join(epAudioDir, 'ep_1_seg_1_test.mp3');
   const originalContent = Buffer.from('original-mp3-placeholder');
@@ -268,6 +277,6 @@ test('Phase 2A: audioRoutes autofit-speed blocks arbitrary rawAudioPath outside 
     assert.equal(afterBytes.toString('utf8').includes('express'), false, 'Outside file must never be copied into uploads/');
   } finally {
     await new Promise((resolve) => server.close(resolve));
-    fs.rmSync(path.join(uploadsDir, 'projects', seriesId), { recursive: true, force: true });
+    cleanupTestDirs();
   }
 });

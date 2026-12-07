@@ -1,8 +1,11 @@
 import { resolveDefaultAspectRatio, sanitizeAspectRatio } from '../../../utils/projectStorage';
 import {
-  getEpisodeTranslateBucket,
   applyElapsedCountdownToKeysHealth,
 } from '../geminiRouteHelpers';
+import {
+  computeUnifiedStageSummary,
+  filterUnifiedVisibleEpisodes,
+} from '../../../features/gemini-route/utils/batchStageSelection';
 
 /**
  * Supported Genre Options & Batch Direction (canonical from dramaGenrePresets.js)
@@ -294,44 +297,76 @@ export function resolveStep4AspectRatio(selectedEpisodesForExport, activeEpisode
   return firstTruthy(explicitRatio, settingsRatio, resolveDefaultAspectRatio(width, height)) || '16:9';
 }
 
-export function computeStageSummary(episodes, cardStageView, isEpisodeDoneForStage) {
-  if (cardStageView === 'all') {
-    return { total: episodes.length, done: 0, ocrReady: 0, todo: 0, todoIds: [] };
-  }
-  let done = 0;
-  let ocrReady = 0;
-  const todoIds = [];
-  for (const ep of episodes) {
-    if (cardStageView === 'translate') {
-      const bucket = getEpisodeTranslateBucket(ep);
-      if (bucket === 'done') done += 1;
-      else if (bucket === 'ocr_ready') ocrReady += 1;
-      else todoIds.push(ep.id);
-    } else if (isEpisodeDoneForStage(ep, cardStageView)) {
-      done += 1;
-    } else {
-      todoIds.push(ep.id);
+export function computeStageSummary(episodes, cardStageView, stageCtxOrPredicate) {
+  if (typeof stageCtxOrPredicate === 'function') {
+    const ctx = {
+      isEpisodeFullyDone: (ep) => Boolean(stageCtxOrPredicate(ep, 'all')),
+    };
+    if (cardStageView === 'all') {
+      return computeUnifiedStageSummary(episodes, 'all', ctx);
     }
+    const safeEpisodes = Array.isArray(episodes) ? episodes : [];
+    const allIds = [];
+    const doneIds = [];
+    const todoIds = [];
+    const ocrReadyIds = [];
+    for (const ep of safeEpisodes) {
+      if (!ep || ep.id === undefined || ep.id === null) continue;
+      allIds.push(ep.id);
+      if (cardStageView === 'translate') {
+        const sub = computeUnifiedStageSummary([ep], 'translate');
+        if (sub.done > 0) doneIds.push(ep.id);
+        else if (sub.ocrReady > 0) ocrReadyIds.push(ep.id);
+        else todoIds.push(ep.id);
+      } else if (stageCtxOrPredicate(ep, cardStageView)) {
+        doneIds.push(ep.id);
+      } else {
+        todoIds.push(ep.id);
+      }
+    }
+    return {
+      stageKey: cardStageView,
+      total: allIds.length,
+      done: doneIds.length,
+      ocrReady: ocrReadyIds.length,
+      todo: todoIds.length,
+      allIds,
+      doneIds,
+      todoIds,
+      ocrReadyIds,
+    };
   }
-  return { total: episodes.length, done, ocrReady, todo: todoIds.length, todoIds };
+  return computeUnifiedStageSummary(episodes, cardStageView, stageCtxOrPredicate || {});
 }
 
 export function filterVisibleEpisodeEntries(
   episodes,
-  { cardStageView, stageStatusFilter, episodeFilterMode, isEpisodeDoneForStage, isEpisodeFullyDone }
+  { cardStageView, stageStatusFilter, episodeFilterMode, stageCtx, isEpisodeDoneForStage, isEpisodeFullyDone }
 ) {
-  const allEntries = episodes.map((ep, origIdx) => ({ ep, origIdx }));
-  if (cardStageView === 'translate') {
-    if (stageStatusFilter === 'all') return allEntries;
-    return allEntries.filter(({ ep }) => getEpisodeTranslateBucket(ep) === stageStatusFilter);
+  if (stageCtx) {
+    return filterUnifiedVisibleEpisodes(episodes, {
+      stageKey: cardStageView,
+      statusFilter: stageStatusFilter,
+      episodeFilterMode,
+      ctx: stageCtx,
+    });
   }
+  const allEntries = episodes.map((ep, origIdx) => ({ ep, origIdx }));
   if (cardStageView !== 'all') {
     if (stageStatusFilter === 'todo') return allEntries.filter(({ ep }) => !isEpisodeDoneForStage(ep, cardStageView));
     if (stageStatusFilter === 'done') return allEntries.filter(({ ep }) => isEpisodeDoneForStage(ep, cardStageView));
-    return allEntries;
+    return filterUnifiedVisibleEpisodes(episodes, {
+      stageKey: cardStageView,
+      statusFilter: stageStatusFilter,
+      episodeFilterMode,
+      ctx: { isEpisodeFullyDone },
+    });
   }
-  if (episodeFilterMode !== 'incomplete') return allEntries;
-  return allEntries.filter(({ ep }) => !isEpisodeFullyDone(ep));
+  if (stageStatusFilter === 'done') return allEntries.filter(({ ep }) => isEpisodeFullyDone(ep));
+  if (stageStatusFilter === 'todo' || episodeFilterMode === 'incomplete') {
+    return allEntries.filter(({ ep }) => !isEpisodeFullyDone(ep));
+  }
+  return allEntries;
 }
 
 const HEADER_PILL_PALETTES = {

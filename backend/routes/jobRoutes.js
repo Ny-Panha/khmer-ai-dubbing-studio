@@ -63,6 +63,7 @@ function serializeFinalResultSummary(finalResult) {
     message: finalResult.message,
     coverage: finalResult.coverage,
     recoveryReport: finalResult.recoveryReport,
+    fillMissingReport: finalResult.fillMissingReport,
     pipelineMeta: finalResult.pipelineMeta,
   };
 }
@@ -197,6 +198,10 @@ router.post("/generate", async (req, res) => {
         : (generationMode === 'fast_ocr' ? GENERATION_MODES.FAST_OCR : rawMode));
 
     const isForce = req.body.force === true || req.body.force === 'true' || req.body.confirmed === true || req.body.confirmed === 'true';
+    const isFillMissing = req.body.fillMissing === true || req.body.fillMissing === 'true';
+    const isAutoDeduplicate = req.body.autoDeduplicate !== undefined
+      ? (req.body.autoDeduplicate === true || req.body.autoDeduplicate === 'true')
+      : isFillMissing;
 
     const rawVideoRef = videoPath || (videoFileName ? (path.isAbsolute(videoFileName) ? videoFileName : path.join(uploadsDir, videoFileName)) : null) || videoId;
     const resolvedVideoPath = rawVideoRef ? resolveMediaFile(rawVideoRef) : null;
@@ -211,7 +216,7 @@ router.post("/generate", async (req, res) => {
     const hasExistingSegments = Boolean(targetEp?.scriptData?.segments?.length > 0);
 
     if (hasExistingSegments) {
-      if (!isForce) {
+      if (!isForce && !isFillMissing) {
         console.log(`[Job Dispatch] ⚡ Episode ${episodeId} in series ${seriesId} already completed (${targetEp.scriptData.segments.length} segments). Re-translation requires confirmation.`);
         return res.status(409).json({
           success: false,
@@ -362,8 +367,10 @@ router.post("/generate", async (req, res) => {
         seriesGlossary: hydratedSeriesGlossary,
         genre,
         ocrMode,
-        force: Boolean(req.body.force || req.body.confirmed),
-        forceRegen: Boolean(req.body.force || req.body.confirmed || req.body.forceRegen),
+        force: isForce,
+        forceRegen: Boolean(isForce || req.body.forceRegen === true || req.body.forceRegen === 'true'),
+        fillMissing: isFillMissing,
+        autoDeduplicate: isAutoDeduplicate,
       },
       baseUploadsDir: uploadsDir,
     });

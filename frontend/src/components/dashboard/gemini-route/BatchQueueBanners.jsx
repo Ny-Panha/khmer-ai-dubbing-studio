@@ -64,6 +64,9 @@ export function DismissibleNotificationBanner({ variant, message, onDismiss }) {
 
 function resolveEmptyFilterMessage({ cardStageView, stageStatusFilter, stageSummary, episodesCount }) {
   if (cardStageView === 'all') {
+    if (stageStatusFilter === 'done') {
+      return 'មិនទាន់មានភាគណាបានបញ្ចប់គ្រប់ជំហាននៅឡើយទេ';
+    }
     return `គ្រប់ភាគទាំងអស់ (${episodesCount}/${episodesCount}) បានបញ្ចប់ជំហាន 1, 2, និង 4 រួចរាល់ 100% ហើយ!`;
   }
   const stageLabel = (STAGE_FOCUS_META[cardStageView] && STAGE_FOCUS_META[cardStageView].label) || '';

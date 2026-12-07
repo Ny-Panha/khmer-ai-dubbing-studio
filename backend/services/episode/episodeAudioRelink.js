@@ -1,8 +1,12 @@
 const fs = require('fs');
 const path = require('path');
 const { isSegmentSkipTts, getSegmentKhmerText } = require('../../models/segmentModel');
-const { getUploadsDir, safeReadJsonSync, firstTruthy } = require('./episodeLocking');
-const { computeSegmentTextSha256Candidates } = require('./episodeAudioPreserve');
+const { getUploadsDir, safeReadJsonSync, firstTruthy, sanitizeProjectName } = require('./episodeLocking');
+const {
+  computeSegmentTextSha256Candidates,
+  isAudioRefForEpisode,
+  quarantineCrossScopeSegments,
+} = require('./episodeAudioPreserve');
 
 function pickBestSidecarEntry(entries = []) {
   if (!entries || entries.length === 0) return null;
@@ -137,25 +141,32 @@ function buildAudioRelinkContext(epAudioDir, cleanSeries, episodeId, allAudioDir
   return { filesBySegId, sidecarsBySegId, base1xBySegId, getEpSidecarsByHashVoice, getSharedCacheIndex };
 }
 
-function findProvenanceHit(ctx, sid, segTextHashes, expectedVoice) {
+function findProvenanceHit(ctx, sid, segTextHashes, expectedVoice, cleanSeries = null) {
   if (segTextHashes.length === 0 || !expectedVoice) return null;
   const segTextHashSet = new Set(segTextHashes);
-  const segSidecars = sid ? (ctx.sidecarsBySegId.get(sid) || []) : [];
-  const exactSegHits = segSidecars.filter(
-    (e) => segTextHashSet.has(e.meta.textHash) && (e.meta.voiceId === expectedVoice || e.meta.actualVoiceId === expectedVoice)
+  const expectedSeriesClean = cleanSeries ? sanitizeProjectName(cleanSeries) : null;
+  const isStrictHashVoiceMatch = (e) => (
+    e &&
+    e.meta &&
+    typeof e.meta.textHash === 'string' &&
+    segTextHashSet.has(e.meta.textHash) &&
+    (e.meta.voiceId === expectedVoice || e.meta.actualVoiceId === expectedVoice) &&
+    (!expectedSeriesClean || !e.meta.seriesId || sanitizeProjectName(e.meta.seriesId) === expectedSeriesClean)
   );
+  const segSidecars = sid ? (ctx.sidecarsBySegId.get(sid) || []) : [];
+  const exactSegHits = segSidecars.filter(isStrictHashVoiceMatch);
   if (exactSegHits.length > 0) return pickBestSidecarEntry(exactSegHits);
 
   const epHashIdx = ctx.getEpSidecarsByHashVoice();
   for (const h of segTextHashes) {
-    const hits = epHashIdx.get(`${h}::${expectedVoice}`);
-    if (hits?.length > 0) return pickBestSidecarEntry(hits);
+    const hits = (epHashIdx.get(`${h}::${expectedVoice}`) || []).filter(isStrictHashVoiceMatch);
+    if (hits.length > 0) return pickBestSidecarEntry(hits);
   }
 
   const cacheIdx = ctx.getSharedCacheIndex();
   for (const h of segTextHashes) {
-    const cacheHits = cacheIdx.get(`${h}::${expectedVoice}`);
-    if (cacheHits?.length > 0) return pickBestSidecarEntry(cacheHits);
+    const cacheHits = (cacheIdx.get(`${h}::${expectedVoice}`) || []).filter(isStrictHashVoiceMatch);
+    if (cacheHits.length > 0) return pickBestSidecarEntry(cacheHits);
   }
   return null;
 }
@@ -217,32 +228,52 @@ function matchLegacySegmentFile(epAudioDir, candidates, expectedVoice) {
   return pickNewestFile(epAudioDir, voiceAgnostic);
 }
 
-function resolveSegmentAudioPathOnDisk(seg, urlClean, epAudioDir) {
-  if (seg.audioPath && typeof seg.audioPath === 'string' && fs.existsSync(seg.audioPath)) {
-    return seg.audioPath;
+function isUploadUrlForScope(urlClean, episodeId, cleanSeries) {
+  if (!urlClean.startsWith('/uploads/') || !isAudioRefForEpisode(urlClean, episodeId, cleanSeries)) {
+    return null;
   }
-  if (urlClean.startsWith('/uploads/')) {
-    const uploadsDir = getUploadsDir();
-    const candidate = path.resolve(uploadsDir, urlClean.slice('/uploads/'.length));
-    const rel = path.relative(path.resolve(uploadsDir), candidate);
-    if (!rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(candidate)) return candidate;
-  }
-  if (seg.audioFile && typeof seg.audioFile === 'string') {
-    const candidate = path.join(epAudioDir, path.basename(seg.audioFile));
-    if (fs.existsSync(candidate)) return candidate;
+  const uploadsDir = getUploadsDir();
+  const candidate = path.resolve(uploadsDir, urlClean.slice('/uploads/'.length));
+  const rel = path.relative(path.resolve(uploadsDir), candidate);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  if (!isAudioRefForEpisode(candidate, episodeId, cleanSeries) || !fs.existsSync(candidate)) return null;
+  return candidate;
+}
+
+function resolveSegmentAudioPathOnDisk(seg, urlClean, epAudioDir, episodeId = null, cleanSeries = null) {
+  const directValid = typeof seg.audioPath === 'string' &&
+    isAudioRefForEpisode(seg.audioPath, episodeId, cleanSeries) &&
+    fs.existsSync(seg.audioPath);
+  if (directValid) return seg.audioPath;
+
+  const uploadCandidate = isUploadUrlForScope(urlClean, episodeId, cleanSeries);
+  if (uploadCandidate) return uploadCandidate;
+
+  if (typeof seg.audioFile === 'string') {
+    const fileCandidate = path.join(epAudioDir, path.basename(seg.audioFile));
+    if (fs.existsSync(fileCandidate)) return fileCandidate;
   }
   return null;
 }
 
-function isSegmentAudioValidOnDisk(seg, epAudioPrefix, epAudioFileSet, epAudioDir) {
+function hasCrossScopeSegmentPointer(seg, episodeId, cleanSeries) {
+  return Boolean(
+    (seg.audioUrl && !isAudioRefForEpisode(seg.audioUrl, episodeId, cleanSeries)) ||
+    (seg.audioPath && !isAudioRefForEpisode(seg.audioPath, episodeId, cleanSeries))
+  );
+}
+
+function isSegmentAudioValidOnDisk(seg, epAudioPrefix, epAudioFileSet, epAudioDir, episodeId = null, cleanSeries = null) {
+  if (hasCrossScopeSegmentPointer(seg, episodeId, cleanSeries)) return false;
   const urlClean = typeof seg.audioUrl === 'string' ? seg.audioUrl.split('?')[0] : '';
   if (urlClean.startsWith(epAudioPrefix)) {
     const fname = urlClean.slice(epAudioPrefix.length);
-    if (fname && !fname.includes('/') && epAudioFileSet.has(fname)) return true;
-  } else if (seg.audioFile && typeof seg.audioFile === 'string' && epAudioFileSet.has(path.basename(seg.audioFile))) {
+    return Boolean(fname && !fname.includes('/') && epAudioFileSet.has(fname));
+  }
+  if (!urlClean && typeof seg.audioFile === 'string' && epAudioFileSet.has(path.basename(seg.audioFile))) {
     return true;
   }
-  const resolved = resolveSegmentAudioPathOnDisk(seg, urlClean, epAudioDir);
+  const resolved = resolveSegmentAudioPathOnDisk(seg, urlClean, epAudioDir, episodeId, cleanSeries);
   return Boolean(resolved && fs.statSync(resolved).size > 0);
 }
 
@@ -258,7 +289,7 @@ function verifySegmentAudioRefsOnDisk(segments, cleanSeries, episodeId, epAudioD
       }
       continue;
     }
-    const existsValid = isSegmentAudioValidOnDisk(seg, epAudioPrefix, epAudioFileSet, epAudioDir);
+    const existsValid = isSegmentAudioValidOnDisk(seg, epAudioPrefix, epAudioFileSet, epAudioDir, episodeId, cleanSeries);
     if (!existsValid && !seg.audioFileMissing) {
       seg.audioFileMissing = true;
       mutated = true;
@@ -270,18 +301,27 @@ function verifySegmentAudioRefsOnDisk(segments, cleanSeries, episodeId, epAudioD
   return mutated;
 }
 
-function relinkSingleSegment(seg, ctx, cleanSeries, episodeId, epAudioDir) {
+function relinkSingleSegment(seg, ctx, cleanSeries, episodeId, epAudioDir, epAudioOutdated = false) {
   const sid = String(firstTruthy(seg.segmentId, seg.id, ''));
   const segText = String(firstTruthy(seg.khmer, seg.khmerText, seg.khmerTranslatedText, seg.text, '')).trim();
   const expectedVoice = resolveExpectedVoice(seg);
   const segTextHashes = segText ? computeSegmentTextSha256Candidates(segText) : [];
-  const provenanceHit = findProvenanceHit(ctx, sid, segTextHashes, expectedVoice);
+  const provenanceHit = findProvenanceHit(ctx, sid, segTextHashes, expectedVoice, cleanSeries);
   if (provenanceHit) {
     applyProvenanceHitToSegment(seg, provenanceHit, sid, expectedVoice, ctx, epAudioDir);
     return true;
   }
-  if (seg.audioOutdated || seg.ttsStatus === 'outdated' || !sid) return false;
-  const candidates = ctx.filesBySegId.get(sid) || [];
+  // Never fall back to filename-only legacy relinking when episode or segment audio is outdated
+  // (e.g. after Step 1 script re-translation), or when disk sidecars prove the MP3 belongs to different text.
+  if (epAudioOutdated || seg.audioOutdated || seg.ttsStatus === 'outdated' || !sid) return false;
+  const segTextHashSet = new Set(segTextHashes);
+  const sidecarsForSeg = ctx.sidecarsBySegId.get(sid) || [];
+  const mismatchedSidecarFiles = new Set(
+    sidecarsForSeg
+      .filter((e) => e?.meta?.textHash && segTextHashSet.size > 0 && !segTextHashSet.has(e.meta.textHash))
+      .map((e) => e.file)
+  );
+  const candidates = (ctx.filesBySegId.get(sid) || []).filter((f) => !mismatchedSidecarFiles.has(f));
   if (candidates.length === 0) return false;
   const matchedFile = matchLegacySegmentFile(epAudioDir, candidates, expectedVoice);
   if (!matchedFile) return false;
@@ -294,8 +334,45 @@ function relinkSingleSegment(seg, ctx, cleanSeries, episodeId, epAudioDir) {
   return true;
 }
 
+function flagStaleSegmentAudioByProvenance(segments, epAudioDir, epAudioFileSet) {
+  let flaggedAny = false;
+  for (const seg of segments) {
+    if (!seg || typeof seg !== 'object' || isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') continue;
+    if (seg.audioOutdated === true || seg.ttsStatus === 'outdated') continue;
+    if (!firstTruthy(seg.audioUrl, seg.audioPath, seg.audioFile)) continue;
+
+    const segText = String(firstTruthy(seg.khmer, seg.khmerText, seg.khmerTranslatedText, seg.text, '')).trim();
+    if (!segText) continue;
+
+    let provenanceHash = typeof seg.textHash === 'string' && seg.textHash.trim() ? seg.textHash.trim() : null;
+    const rawRef = firstTruthy(seg.audioFile, seg.audioUrl, seg.audioPath);
+    if (typeof rawRef === 'string') {
+      const cleanName = path.basename(rawRef.split('?')[0]);
+      if (/\.mp3$/i.test(cleanName)) {
+        const sidecarName = cleanName.replace(/\.mp3$/i, '.json');
+        if (epAudioFileSet.has(sidecarName)) {
+          const meta = safeReadJsonSync(path.join(epAudioDir, sidecarName), null);
+          if (meta && typeof meta.textHash === 'string' && meta.textHash.trim()) {
+            provenanceHash = meta.textHash.trim();
+          }
+        }
+      }
+    }
+    if (!provenanceHash) continue;
+
+    const expectedHashes = computeSegmentTextSha256Candidates(segText);
+    if (expectedHashes.length > 0 && !expectedHashes.includes(provenanceHash)) {
+      seg.audioOutdated = true;
+      seg.audioGenerated = false;
+      seg.ttsStatus = 'outdated';
+      flaggedAny = true;
+    }
+  }
+  return flaggedAny;
+}
+
 function syncEpisodeReadyFlagsIfAllValid(ep, segments) {
-  if (ep.audioOutdated) return false;
+  if (ep.audioOutdated || ep.isAudioOutdated) return false;
   const allValidReady = segments.every((s) => {
     if (!s || isSegmentSkipTts(s) || !getSegmentKhmerText(s)) return true;
     return !s.audioOutdated && s.ttsStatus !== 'outdated' && !s.audioFileMissing && Boolean(s.audioUrl || s.audioPath);
@@ -323,25 +400,43 @@ function hydrateEpisodeSegmentAudio(ep, cleanSeries, seriesDir) {
   const segments = ep.scriptData?.segments;
   if (!Array.isArray(segments) || segments.length === 0) return false;
   const epAudioDir = path.join(seriesDir, 'episodes', ep.id, 'audio');
-  let mutated = false;
+  let mutated = quarantineCrossScopeSegments(segments, ep.id, cleanSeries);
 
   try {
     const allEntries = fs.existsSync(epAudioDir) ? fs.readdirSync(epAudioDir) : [];
+    const allEntrySet = new Set(allEntries);
+    if (flagStaleSegmentAudioByProvenance(segments, epAudioDir, allEntrySet)) {
+      ep.audioOutdated = true;
+      ep.isAudioOutdated = true;
+      ep.fullAudioUrl = null;
+      ep.fullAudioPath = null;
+      const anyFreshSpoken = segments.some((s) => {
+        if (!s || isSegmentSkipTts(s) || s.ttsStatus === 'empty_text' || !getSegmentKhmerText(s)) return false;
+        return Boolean(firstTruthy(s.audioUrl, s.audioPath, s.audioFile)) && !s.audioOutdated && s.ttsStatus !== 'outdated';
+      });
+      if (!anyFreshSpoken) {
+        ep.audioGenerated = false;
+        ep.hasAudio = false;
+      }
+      mutated = true;
+    }
+
     const segmentsNeedingRelink = segments.filter(segmentNeedsRelink);
     let hydratedCount = 0;
 
     if (segmentsNeedingRelink.length > 0) {
       const neededIds = new Set(segmentsNeedingRelink.map((s) => String(s.segmentId || s.id || '')).filter(Boolean));
       const ctx = buildAudioRelinkContext(epAudioDir, cleanSeries, ep.id, allEntries, neededIds);
+      const epAudioOutdated = Boolean(ep.audioOutdated || ep.isAudioOutdated);
       for (const seg of segmentsNeedingRelink) {
-        if (relinkSingleSegment(seg, ctx, cleanSeries, ep.id, epAudioDir)) {
+        if (relinkSingleSegment(seg, ctx, cleanSeries, ep.id, epAudioDir, epAudioOutdated)) {
           hydratedCount++;
           mutated = true;
         }
       }
     }
 
-    if (verifySegmentAudioRefsOnDisk(segments, cleanSeries, ep.id, epAudioDir, new Set(allEntries))) {
+    if (verifySegmentAudioRefsOnDisk(segments, cleanSeries, ep.id, epAudioDir, allEntrySet)) {
       mutated = true;
     }
     if (hydratedCount > 0 && syncEpisodeReadyFlagsIfAllValid(ep, segments)) {

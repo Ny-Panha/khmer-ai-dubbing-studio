@@ -212,87 +212,186 @@ function ensureProjectDirs(projectName, episodeId = null, seriesId = null) {
 /**
  * Robust media resolver: finds media files strictly inside uploadsDir (prevents path traversal)
  */
-function resolveMediaFile(filePathOrRel) {
+function extractScopedMediaTarget(cleanInput, scope = {}) {
+  let decoded = String(cleanInput || "");
+  try {
+    if (decoded.includes("%")) decoded = safeDecodeURI(decoded);
+  } catch {}
+  const norm = decoded.replace(/\\/g, "/");
+  const projMatch = norm.match(/(?:^|\/)projects\/([^/]+)(?:\/|$)/i);
+  const epMatch = norm.match(/(?:^|\/)episodes\/([^/]+)(?:\/|$)/i);
+  const seriesId = scope?.seriesId || (projMatch?.[1] ? sanitizeProjectName(projMatch[1]) : null);
+  const episodeId = scope?.episodeId || (epMatch?.[1] ? sanitizeEpisodeId(epMatch[1]) : null);
+  const hasExplicitPathScope = Boolean(
+    projMatch?.[1] ||
+    epMatch?.[1] ||
+    /^\/?uploads\//i.test(norm) ||
+    path.isAbsolute(cleanInput)
+  );
+  return {
+    seriesId: seriesId ? sanitizeProjectName(seriesId) : null,
+    episodeId: episodeId ? sanitizeEpisodeId(episodeId) : null,
+    hasExplicitPathScope,
+    hasProjectInPath: Boolean(projMatch?.[1]),
+    hasEpisodeInPath: Boolean(epMatch?.[1]),
+  };
+}
+
+function isResolvedPathWithinScope(candidatePath, mediaScope) {
+  if (!candidatePath || !mediaScope) return true;
+  if (!mediaScope.seriesId && !mediaScope.episodeId) return true;
+  const norm = safeDecodeURI(String(candidatePath)).replace(/\\/g, "/");
+  const projMatch = norm.match(/(?:^|\/)projects\/([^/]+)(?:\/|$)/i);
+  const epMatch = norm.match(/(?:^|\/)episodes\/([^/]+)(?:\/|$)/i);
+  if (mediaScope.seriesId) {
+    if (!projMatch?.[1] || sanitizeProjectName(projMatch[1]) !== mediaScope.seriesId) return false;
+  }
+  if (mediaScope.episodeId) {
+    if (!epMatch?.[1] || sanitizeEpisodeId(epMatch[1]) !== mediaScope.episodeId) return false;
+  }
+  return true;
+}
+
+function findInScopedSubfoldersSync(baseDir, cleanBase, mediaScope = null) {
+  for (const folder of ["video", "audio", "subtitles", ""]) {
+    const candidate = path.join(baseDir, folder, cleanBase);
+    if (!isSafeUploadPath(candidate, uploadsDir) || !fs.existsSync(candidate)) continue;
+    if (!mediaScope || isResolvedPathWithinScope(candidate, mediaScope)) return candidate;
+  }
+  return null;
+}
+
+async function findInScopedSubfoldersAsync(baseDir, cleanBase, exists, mediaScope = null) {
+  for (const folder of ["video", "audio", "subtitles", ""]) {
+    const candidate = path.join(baseDir, folder, cleanBase);
+    if (!(await isSafeUploadPathAsync(candidate, uploadsDir)) || !(await exists(candidate))) continue;
+    if (!mediaScope || isResolvedPathWithinScope(candidate, mediaScope)) return candidate;
+  }
+  return null;
+}
+
+function resolveDirectScopedPathSync(cleanInput, mediaScope) {
+  const isUploadsUrl = /^[/\\]uploads[/\\]/i.test(cleanInput);
+  if (!isUploadsUrl && path.isAbsolute(cleanInput)) {
+    const absOk = isSafeUploadPath(cleanInput, uploadsDir) && fs.existsSync(cleanInput);
+    return { handled: true, found: absOk && isResolvedPathWithinScope(cleanInput, mediaScope) ? cleanInput : null };
+  }
+  const normRel = safeDecodeURI(cleanInput).replace(/^[/\\]?uploads[/\\]?/i, "");
+  if (!normRel || /(^|[/\\])\.\.([/\\]|$)/.test(normRel)) return { handled: true, found: null };
+
+  for (const rel of [normRel, cleanInput.replace(/^[/\\]+/, "")]) {
+    const candidate = path.resolve(uploadsDir, rel);
+    if (isSafeUploadPath(candidate, uploadsDir) && fs.existsSync(candidate)) {
+      return { handled: true, found: isResolvedPathWithinScope(candidate, mediaScope) ? candidate : null };
+    }
+  }
+  return { handled: false, normRel };
+}
+
+async function resolveDirectScopedPathAsync(cleanInput, mediaScope, exists) {
+  const isUploadsUrl = /^[/\\]uploads[/\\]/i.test(cleanInput);
+  if (!isUploadsUrl && path.isAbsolute(cleanInput)) {
+    const absOk = await isSafeUploadPathAsync(cleanInput, uploadsDir) && await exists(cleanInput);
+    return { handled: true, found: absOk && isResolvedPathWithinScope(cleanInput, mediaScope) ? cleanInput : null };
+  }
+  const normRel = safeDecodeURI(cleanInput).replace(/^[/\\]?uploads[/\\]?/i, "");
+  if (!normRel || /(^|[/\\])\.\.([/\\]|$)/.test(normRel)) return { handled: true, found: null };
+
+  for (const rel of [normRel, cleanInput.replace(/^[/\\]+/, "")]) {
+    const candidate = path.resolve(uploadsDir, rel);
+    if (await isSafeUploadPathAsync(candidate, uploadsDir) && await exists(candidate)) {
+      return { handled: true, found: isResolvedPathWithinScope(candidate, mediaScope) ? candidate : null };
+    }
+  }
+  return { handled: false, normRel };
+}
+
+function scanUnscopedProjectsSync(projectsDir, cleanBase) {
+  if (!fs.existsSync(projectsDir)) return null;
+  try {
+    for (const item of fs.readdirSync(projectsDir, { withFileTypes: true })) {
+      if (!item.isDirectory()) continue;
+      const seriesPath = path.join(projectsDir, item.name);
+      const directHit = findInScopedSubfoldersSync(seriesPath, cleanBase);
+      if (directHit) return directHit;
+      const epSubdir = path.join(seriesPath, "episodes");
+      if (!fs.existsSync(epSubdir)) continue;
+      for (const epItem of fs.readdirSync(epSubdir, { withFileTypes: true })) {
+        if (!epItem.isDirectory()) continue;
+        const epHit = findInScopedSubfoldersSync(path.join(epSubdir, epItem.name), cleanBase);
+        if (epHit) return epHit;
+      }
+    }
+  } catch (_err) {
+    return null;
+  }
+  return null;
+}
+
+async function scanUnscopedProjectsAsync(projectsDir, cleanBase, exists) {
+  let items;
+  try {
+    items = await fs.promises.readdir(projectsDir, { withFileTypes: true });
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  }
+  for (const item of items) {
+    if (!item.isDirectory()) continue;
+    const seriesPath = path.join(projectsDir, item.name);
+    const directHit = await findInScopedSubfoldersAsync(seriesPath, cleanBase, exists);
+    if (directHit) return directHit;
+    const epSubdir = path.join(seriesPath, "episodes");
+    let epItems;
+    try {
+      epItems = await fs.promises.readdir(epSubdir, { withFileTypes: true });
+    } catch (err) {
+      if (err.code === "ENOENT") continue;
+      throw err;
+    }
+    for (const epItem of epItems) {
+      if (!epItem.isDirectory()) continue;
+      const epHit = await findInScopedSubfoldersAsync(path.join(epSubdir, epItem.name), cleanBase, exists);
+      if (epHit) return epHit;
+    }
+  }
+  return null;
+}
+
+function isValidCleanBasename(cleanBase) {
+  return Boolean(cleanBase && cleanBase !== "." && cleanBase !== ".." && !cleanBase.startsWith("."));
+}
+
+function getScopedBaseDir(projectsDir, mediaScope) {
+  if (!mediaScope?.seriesId) return null;
+  const seriesPath = path.join(projectsDir, mediaScope.seriesId);
+  return mediaScope.episodeId ? path.join(seriesPath, "episodes", mediaScope.episodeId) : seriesPath;
+}
+
+function resolveMediaFile(filePathOrRel, scope = {}) {
   if (!filePathOrRel || typeof filePathOrRel !== "string") return null;
   const cleanInput = String(filePathOrRel).split("?")[0].split("#")[0].trim();
   if (!cleanInput || cleanInput.includes("\0")) return null;
 
-  const isUploadsUrl = /^[/\\]uploads[/\\]/i.test(cleanInput);
-  if (!isUploadsUrl && path.isAbsolute(cleanInput)) {
-    if (isSafeUploadPath(cleanInput, uploadsDir) && fs.existsSync(cleanInput)) {
-      return cleanInput;
-    }
-    return null;
-  }
+  const mediaScope = extractScopedMediaTarget(cleanInput, scope);
+  const directRes = resolveDirectScopedPathSync(cleanInput, mediaScope);
+  if (directRes.handled) return directRes.found;
 
-  const normRel = cleanInput.replace(/^[/\\]?uploads[/\\]?/i, "");
-  if (!normRel || /(^|[/\\])\.\.([/\\]|$)/.test(normRel)) {
-    return null;
-  }
+  const cleanBase = path.basename(directRes.normRel);
+  if (!isValidCleanBasename(cleanBase)) return null;
 
-  const directInUploads = path.resolve(uploadsDir, normRel);
-  if (isSafeUploadPath(directInUploads, uploadsDir) && fs.existsSync(directInUploads)) {
-    return directInUploads;
-  }
-
-  const rawInUploads = path.resolve(uploadsDir, cleanInput.replace(/^[/\\]+/, ""));
-  if (isSafeUploadPath(rawInUploads, uploadsDir) && fs.existsSync(rawInUploads)) {
-    return rawInUploads;
-  }
-
-  const cleanBase = path.basename(normRel);
-  if (!cleanBase || cleanBase === "." || cleanBase === ".." || cleanBase.startsWith(".")) {
-    return isSafeUploadPath(directInUploads, uploadsDir) ? directInUploads : null;
+  const projectsDir = path.join(uploadsDir, "projects");
+  const scopedBase = getScopedBaseDir(projectsDir, mediaScope);
+  if (mediaScope.hasExplicitPathScope || mediaScope.hasProjectInPath || mediaScope.hasEpisodeInPath || mediaScope.seriesId) {
+    return scopedBase ? findInScopedSubfoldersSync(scopedBase, cleanBase, mediaScope) : null;
   }
 
   const inRoot = path.join(uploadsDir, cleanBase);
   if (isSafeUploadPath(inRoot, uploadsDir) && fs.existsSync(inRoot)) return inRoot;
-
-  // Search projects directory (including episode subdirectories)
-  const projectsDir = path.join(uploadsDir, "projects");
-  if (fs.existsSync(projectsDir)) {
-    try {
-      const items = fs.readdirSync(projectsDir, { withFileTypes: true });
-      for (const item of items) {
-        if (item.isDirectory()) {
-          const seriesPath = path.join(projectsDir, item.name);
-          const directPaths = [
-            path.join(seriesPath, "video", cleanBase),
-            path.join(seriesPath, "audio", cleanBase),
-            path.join(seriesPath, "subtitles", cleanBase),
-            path.join(seriesPath, cleanBase),
-          ];
-          for (const tp of directPaths) {
-            if (isSafeUploadPath(tp, uploadsDir) && fs.existsSync(tp)) return tp;
-          }
-
-          // Check episodes subdirectories
-          const epSubdir = path.join(seriesPath, "episodes");
-          if (fs.existsSync(epSubdir)) {
-            const epItems = fs.readdirSync(epSubdir, { withFileTypes: true });
-            for (const epItem of epItems) {
-              if (epItem.isDirectory()) {
-                const epPath = path.join(epSubdir, epItem.name);
-                const epTestPaths = [
-                  path.join(epPath, "video", cleanBase),
-                  path.join(epPath, "audio", cleanBase),
-                  path.join(epPath, "subtitles", cleanBase),
-                  path.join(epPath, cleanBase),
-                ];
-                for (const etp of epTestPaths) {
-                  if (isSafeUploadPath(etp, uploadsDir) && fs.existsSync(etp)) return etp;
-                }
-              }
-            }
-          }
-        }
-      }
-    } catch {}
-  }
-  return isSafeUploadPath(directInUploads, uploadsDir) ? directInUploads : null;
+  return scanUnscopedProjectsSync(projectsDir, cleanBase);
 }
 
-async function resolveMediaFileAsync(filePathOrRel) {
+async function resolveMediaFileAsync(filePathOrRel, scope = {}) {
   if (!filePathOrRel || typeof filePathOrRel !== "string") return null;
   const cleanInput = String(filePathOrRel).split("?")[0].split("#")[0].trim();
   if (!cleanInput || cleanInput.includes("\0")) return null;
@@ -304,65 +403,22 @@ async function resolveMediaFileAsync(filePathOrRel) {
     }
   };
 
-  const isUploadsUrl = /^[/\\]uploads[/\\]/i.test(cleanInput);
-  if (!isUploadsUrl && path.isAbsolute(cleanInput)) {
-    if (await isSafeUploadPathAsync(cleanInput, uploadsDir) && await exists(cleanInput)) {
-      return cleanInput;
-    }
-    return null;
-  }
+  const mediaScope = extractScopedMediaTarget(cleanInput, scope);
+  const directRes = await resolveDirectScopedPathAsync(cleanInput, mediaScope, exists);
+  if (directRes.handled) return directRes.found;
 
-  const normRel = cleanInput.replace(/^[/\\]?uploads[/\\]?/i, "");
-  if (!normRel || /(^|[/\\])\.\.([/\\]|$)/.test(normRel)) {
-    return null;
-  }
+  const cleanBase = path.basename(directRes.normRel);
+  if (!isValidCleanBasename(cleanBase)) return null;
 
-  const directInUploads = path.resolve(uploadsDir, normRel);
-  const directSafe = await isSafeUploadPathAsync(directInUploads, uploadsDir);
-  if (directSafe && await exists(directInUploads)) return directInUploads;
-
-  const rawInUploads = path.resolve(uploadsDir, cleanInput.replace(/^[/\\]+/, ""));
-  if (await isSafeUploadPathAsync(rawInUploads, uploadsDir) && await exists(rawInUploads)) {
-    return rawInUploads;
-  }
-
-  const cleanBase = path.basename(normRel);
-  if (!cleanBase || cleanBase === "." || cleanBase === ".." || cleanBase.startsWith(".")) {
-    return directSafe ? directInUploads : null;
+  const projectsDir = path.join(uploadsDir, "projects");
+  const scopedBase = getScopedBaseDir(projectsDir, mediaScope);
+  if (mediaScope.hasExplicitPathScope || mediaScope.hasProjectInPath || mediaScope.hasEpisodeInPath || mediaScope.seriesId) {
+    return scopedBase ? await findInScopedSubfoldersAsync(scopedBase, cleanBase, exists, mediaScope) : null;
   }
 
   const inRoot = path.join(uploadsDir, cleanBase);
   if (await isSafeUploadPathAsync(inRoot, uploadsDir) && await exists(inRoot)) return inRoot;
-
-  const projectsDir = path.join(uploadsDir, "projects");
-  let items;
-  try { items = await fs.promises.readdir(projectsDir, { withFileTypes: true }); } catch (err) {
-    if (err.code === "ENOENT") return directSafe ? directInUploads : null;
-    throw err;
-  }
-  for (const item of items) {
-    if (!item.isDirectory()) continue;
-    const seriesPath = path.join(projectsDir, item.name);
-    for (const folder of ["video", "audio", "subtitles", ""]) {
-      const target = path.join(seriesPath, folder, cleanBase);
-      if (await isSafeUploadPathAsync(target, uploadsDir) && await exists(target)) return target;
-    }
-    const epSubdir = path.join(seriesPath, "episodes");
-    let epItems;
-    try { epItems = await fs.promises.readdir(epSubdir, { withFileTypes: true }); } catch (err) {
-      if (err.code === "ENOENT") continue;
-      throw err;
-    }
-    for (const epItem of epItems) {
-      if (!epItem.isDirectory()) continue;
-      const epPath = path.join(epSubdir, epItem.name);
-      for (const folder of ["video", "audio", "subtitles", ""]) {
-        const target = path.join(epPath, folder, cleanBase);
-        if (await isSafeUploadPathAsync(target, uploadsDir) && await exists(target)) return target;
-      }
-    }
-  }
-  return directSafe ? directInUploads : null;
+  return scanUnscopedProjectsAsync(projectsDir, cleanBase, exists);
 }
 
 /**

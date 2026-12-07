@@ -83,7 +83,7 @@ function computeSeriesMetrics(seriesObj) {
     const segCount = getEpisodeSegmentCount(ep);
     const broken = getEpisodeBrokenSummary(ep);
     const hasScript = checkEpisodeHasScript(ep) && (broken?.textBrokenCount || 0) === 0;
-    const hasVoice = checkEpisodeHasAudioReady(ep, null, null) && !ep?.audioOutdated;
+    const hasVoice = checkEpisodeHasAudioReady(ep, null, null);
     const hasAutoFit = Boolean(hasVoice && checkEpisodeHasAutoFitReady(ep));
     const hasBgm = checkEpisodeHasDemucsReady(ep, null, null);
     const hasRender = checkEpisodeRendered(ep);
@@ -195,7 +195,9 @@ export default function HomeDashboard({
     if (activeSeries && !list.some((s) => String(s.id) === String(activeSeries.id))) {
       list.push(activeSeries);
     }
-    return list.filter(Boolean).map((s) => {
+    return list
+      .filter((s) => Boolean(s) && !/^_?tmp_/i.test(String(s.id || '')) && !/^_?tmp_/i.test(String(s.title || '')))
+      .map((s) => {
       const isCurrentActive = String(s.id) === String(activeSeries?.id || seriesId);
       // Merge activeSeries episodes if this is the active series (ensures freshest in-memory state)
       const resolvedSeries = isCurrentActive && activeSeries ? activeSeries : s;

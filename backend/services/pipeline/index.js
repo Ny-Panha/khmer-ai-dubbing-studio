@@ -14,6 +14,12 @@ const { previewAndExport } = require('./stages/stage10_previewAndExport');
 
 const { runChunkedDubbingPipeline, generateChunkPlan, stitchAndDeduplicateSegments } = require('./chunkOrchestrator');
 const {
+  mergeMissingSegments,
+  deduplicateMergedSegmentsSync,
+  deduplicateMergedSegments,
+  mergeAndDeduplicateScriptSegments,
+} = require('./scriptMergeAndDedup');
+const {
   createJob,
   getJob,
   getAllJobs,
@@ -37,6 +43,10 @@ module.exports = {
   runChunkedDubbingPipeline,
   generateChunkPlan,
   stitchAndDeduplicateSegments,
+  mergeMissingSegments,
+  deduplicateMergedSegmentsSync,
+  deduplicateMergedSegments,
+  mergeAndDeduplicateScriptSegments,
   createJob,
   getJob,
   getAllJobs,

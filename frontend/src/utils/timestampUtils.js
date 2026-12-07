@@ -199,6 +199,31 @@ export function getSegmentAudioDuration(seg, fallback = 0) {
   return fallback;
 }
 
+function parseSegmentSpeedValue(val) {
+  if (val === undefined || val === null || val === '') return null;
+  if (typeof val === 'number') {
+    return Number.isFinite(val) && val > 0 ? val : null;
+  }
+  const token = String(val).trim().toLowerCase();
+  if (!token || token === 'normal' || token === 'default') return null;
+  if (token === 'slow') return 0.75;
+  if (token === 'fast') return 1.25;
+  const num = Number(token.replace(/x$/i, ''));
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+function firstPositiveDuration(values) {
+  for (const val of values) {
+    const num = Number(val);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return null;
+}
+
+function roundDuration3(val) {
+  return parseFloat(Number(val).toFixed(3));
+}
+
 /**
  * Resolve the duration that occupies timeline time after speed and trim edits.
  */
@@ -208,51 +233,106 @@ export function getSegmentTimelineDuration(seg, fallback = 0) {
   const audioDurationSec = Number(seg.audioDurationSec);
   const rawAudioDur = Number(seg.rawAudioDur);
   const finalAudioDuration = Number(seg.finalAudioDuration);
-  const rawSourceDuration = Number(seg.rawAudioDurationSec || seg.naturalAudioDuration);
-  const requestedSpeed = Number(seg.speed ?? seg.appliedSpeed);
-  const fileSpeed = Number(seg.audioFileSpeed ?? seg.appliedSpeed ?? 1);
+  const audioFileDurationSec = Number(seg.audioFileDurationSec);
+  const baseSourceDuration = firstPositiveDuration([
+    seg.baseAudioDurationSec,
+    seg.rawAudioDurationSec,
+    seg.naturalAudioDuration,
+  ]);
+
+  const parsedSpeed = parseSegmentSpeedValue(seg.speed);
+  const appliedSpeed = parseSegmentSpeedValue(seg.appliedSpeed);
+  const explicitFileSpeed = parseSegmentSpeedValue(seg.audioFileSpeed);
+  const fileSpeed = explicitFileSpeed ?? appliedSpeed ?? 1;
+
+  // When userCustomSpeed is false and speed is default (1.0/empty), appliedSpeed (from TTS or Auto-Fit)
+  // is the actual active playback speed — never treat it as a request to slow back down to 1.0x.
+  const useAppliedAsEffective = Boolean(
+    !seg.userCustomSpeed &&
+    appliedSpeed !== null &&
+    appliedSpeed > 0 &&
+    (parsedSpeed === null || Math.abs(parsedSpeed - 1.0) < 0.005)
+  );
+  const effectiveSpeed = useAppliedAsEffective
+    ? appliedSpeed
+    : (parsedSpeed ?? appliedSpeed ?? fileSpeed);
 
   const isLegacyAutoAlignTrim = Boolean(
     seg.audioTrimmed &&
     !seg.userTrimmed &&
+    effectiveSpeed <= 1.005 &&
     Number.isFinite(rawAudioDur) &&
     rawAudioDur > audioDurationSec + 0.01 &&
     (!Number.isFinite(finalAudioDuration) || finalAudioDuration >= rawAudioDur - 0.01)
   );
-  if (isLegacyAutoAlignTrim) return parseFloat(rawAudioDur.toFixed(2));
+  if (isLegacyAutoAlignTrim) return roundDuration3(rawAudioDur);
 
-  if (seg.userTrimmed && Number.isFinite(audioDurationSec) && audioDurationSec > 0) {
-    return parseFloat(audioDurationSec.toFixed(2));
+  if (seg.userTrimmed) {
+    const startNum = Number(seg.audioStartSec);
+    const endNum = Number(seg.audioEndSec);
+    const trimmedSpan = (Number.isFinite(startNum) && Number.isFinite(endNum) && endNum > startNum)
+      ? (endNum - startNum)
+      : null;
+    const trimmedDur = firstPositiveDuration([
+      audioDurationSec,
+      trimmedSpan,
+      finalAudioDuration,
+    ]);
+    if (trimmedDur !== null) {
+      return roundDuration3(trimmedDur);
+    }
+  }
+
+  const speedMatchesApplied = appliedSpeed === null || Math.abs(effectiveSpeed - appliedSpeed) <= 0.005;
+
+  // Authoritative speed-adjusted finalAudioDuration when effectiveSpeed matches appliedSpeed,
+  // with stale un-scaled guard (e.g. finalAudioDuration stuck at 1.0x baseAudioDurationSec after speed bump).
+  if (speedMatchesApplied && Number.isFinite(finalAudioDuration) && finalAudioDuration > 0) {
+    const isStaleUnscaledFinal = Boolean(
+      Math.abs(effectiveSpeed - 1.0) > 0.01 &&
+      baseSourceDuration !== null &&
+      Math.abs(finalAudioDuration - baseSourceDuration) <= 0.02 &&
+      Math.abs(finalAudioDuration - (baseSourceDuration / effectiveSpeed)) > 0.04
+    );
+    if (isStaleUnscaledFinal) {
+      return roundDuration3(baseSourceDuration / effectiveSpeed);
+    }
+    return roundDuration3(finalAudioDuration);
   }
 
   if (
-    Number.isFinite(requestedSpeed) &&
-    requestedSpeed > 0 &&
-    Number.isFinite(fileSpeed) &&
-    fileSpeed > 0 &&
-    Math.abs(requestedSpeed - fileSpeed) > 0.005
+    Number.isFinite(effectiveSpeed) &&
+    effectiveSpeed > 0 &&
+    (!speedMatchesApplied || Math.abs(effectiveSpeed - fileSpeed) > 0.005)
   ) {
-    if (Number.isFinite(rawSourceDuration) && rawSourceDuration > 0) {
-      return parseFloat((rawSourceDuration / requestedSpeed).toFixed(2));
+    if (baseSourceDuration !== null) {
+      return roundDuration3(baseSourceDuration / effectiveSpeed);
     }
-    const fileDuration = Number(seg.audioFileDurationSec || seg.finalAudioDuration || seg.audioDurationSec);
-    if (Number.isFinite(fileDuration) && fileDuration > 0) {
-      return parseFloat((fileDuration * fileSpeed / requestedSpeed).toFixed(2));
+    if (Number.isFinite(audioFileDurationSec) && audioFileDurationSec > 0) {
+      return roundDuration3((audioFileDurationSec * fileSpeed) / effectiveSpeed);
+    }
+    const baseSpeedRef = appliedSpeed ?? fileSpeed;
+    const currentDurRef = firstPositiveDuration([finalAudioDuration, audioDurationSec, seg.audioDuration]);
+    if (currentDurRef !== null && baseSpeedRef > 0) {
+      return roundDuration3((currentDurRef * baseSpeedRef) / effectiveSpeed);
     }
   }
 
-  const candidates = [
-    seg.finalAudioDuration,
-    seg.audioDurationSec,
+  const fallbackCandidate = firstPositiveDuration([
+    finalAudioDuration,
+    audioDurationSec,
     seg.audioDuration,
-    seg.audioFileDurationSec,
-    seg.rawAudioDur,
+    Number.isFinite(audioFileDurationSec) && audioFileDurationSec > 0
+      ? (Math.abs(effectiveSpeed - fileSpeed) > 0.005
+          ? (audioFileDurationSec * fileSpeed) / effectiveSpeed
+          : audioFileDurationSec)
+      : null,
+    baseSourceDuration !== null ? (baseSourceDuration / effectiveSpeed) : null,
+    rawAudioDur,
     seg.originalAudioDuration,
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
-      return parseFloat(candidate.toFixed(2));
-    }
+  ]);
+  if (fallbackCandidate !== null) {
+    return roundDuration3(fallbackCandidate);
   }
   return fallback;
 }

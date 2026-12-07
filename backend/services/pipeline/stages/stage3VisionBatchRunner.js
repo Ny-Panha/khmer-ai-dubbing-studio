@@ -14,6 +14,7 @@ const {
   isIntroductionCategory,
   isNonSpokenMetadataCategory,
 } = require('../../../utils/textEventClassifier');
+const { formatOcrRoiCacheTag, buildFfmpegRoiCropFilter } = require('../../ocr/ocrRoiResolver');
 
 function sleepOrAbort(ms, signal) {
   if (!signal) {
@@ -36,7 +37,7 @@ function sleepOrAbort(ms, signal) {
 }
 
 const defaultCacheDir = path.resolve(__dirname, '../../../uploads/cache');
-const OCR_SCOPE_VERSION = 'v5_bottom_safe_dual_gate';
+const OCR_SCOPE_VERSION = 'v6_aspect_aware_custom_roi';
 
 // A final scope check for automatic OCR observations/cues. Missing legacy metadata
 // is tolerated only within the versioned, physically cropped OCR pipeline.
@@ -74,11 +75,14 @@ function scopeBottomOcrObservation(obs) {
 
 // Cloud OCR sees only the same physical ROI as RapidOCR. Keep the original
 // extracted image unchanged for Speaker ID and other full-frame consumers.
-async function cropBottomOcrJpeg(filePath, signal) {
+async function cropBottomOcrJpeg(filePath, signal, ocrRoi = null) {
   if (signal?.aborted) throw createAbortError('Stage 3 OCR aborted');
+  const cropFilter = (ocrRoi && typeof ocrRoi.roiYMin === 'number' && typeof ocrRoi.roiYMax === 'number')
+    ? buildFfmpegRoiCropFilter(ocrRoi)
+    : 'crop=w=iw:h=ih-ceil(ih*0.70):x=0:y=ceil(ih*0.70):exact=1';
   const { stdout } = await execFileAsync(ffmpegInstaller.path, [
     '-hide_banner', '-loglevel', 'error', '-nostdin', '-threads', '1', '-filter_threads', '1',
-    '-i', filePath, '-vf', 'crop=w=iw:h=ih-ceil(ih*0.70):x=0:y=ceil(ih*0.70):exact=1',
+    '-i', filePath, '-vf', cropFilter,
     '-frames:v', '1', '-an', '-c:v', 'mjpeg', '-pix_fmt', 'yuvj444p', '-q:v', '3',
     '-f', 'image2pipe', 'pipe:1',
   ], { encoding: 'buffer', maxBuffer: 4 * 1024 * 1024, timeout: 10000, windowsHide: true,
@@ -89,7 +93,7 @@ async function cropBottomOcrJpeg(filePath, signal) {
   return stdout;
 }
 
-function getOcrCachePath(videoPath, startOffsetSec = 0, durationSec = 0, modelName = '', cacheDir = defaultCacheDir, ocrEngineMode = '') {
+function getOcrCachePath(videoPath, startOffsetSec = 0, durationSec = 0, modelName = '', cacheDir = defaultCacheDir, ocrEngineMode = '', ocrRoi = null) {
   try {
     // កែពី ../../../../uploads/cache មកជា ../../../uploads/cache ឱ្យត្រូវជាមួយ Stage 1, 4 និង 9
     if (!fs.existsSync(cacheDir)) {
@@ -99,13 +103,15 @@ function getOcrCachePath(videoPath, startOffsetSec = 0, durationSec = 0, modelNa
     const safeBase = path.basename(videoPath).replace(/[^a-zA-Z0-9_-]/g, '_');
     const signature = `${stat.size}_${Math.round(stat.mtimeMs)}`;
     const modeTag = ocrEngineMode ? `_${String(ocrEngineMode).replace(/[^a-zA-Z0-9_-]/g, '_')}` : '';
-    return path.join(cacheDir, `ocr_${OCR_SCOPE_VERSION}_${safeBase}_${signature}_${Math.round(startOffsetSec)}_${Math.round(durationSec)}_${modelName}${modeTag}.json`);
+    const roiPart = formatOcrRoiCacheTag(ocrRoi);
+    const roiTag = roiPart ? `_${roiPart}` : '';
+    return path.join(cacheDir, `ocr_${OCR_SCOPE_VERSION}_${safeBase}_${signature}_${Math.round(startOffsetSec)}_${Math.round(durationSec)}_${modelName}${modeTag}${roiTag}.json`);
   } catch (_) {
     return null;
   }
 }
 
-function getOcrCheckpointPath(videoPath, startOffsetSec = 0, durationSec = 0, cacheDir = defaultCacheDir) {
+function getOcrCheckpointPath(videoPath, startOffsetSec = 0, durationSec = 0, cacheDir = defaultCacheDir, ocrRoi = null) {
   try {
     const checkpointDir = path.join(cacheDir, 'ocr_checkpoints');
     if (!fs.existsSync(checkpointDir)) {
@@ -114,7 +120,9 @@ function getOcrCheckpointPath(videoPath, startOffsetSec = 0, durationSec = 0, ca
     const stat = fs.statSync(videoPath);
     const safeBase = path.basename(videoPath).replace(/[^a-zA-Z0-9_-]/g, '_');
     const signature = `${stat.size}_${Math.round(stat.mtimeMs)}`;
-    return path.join(checkpointDir, `ocr_ckpt_${OCR_SCOPE_VERSION}_${safeBase}_${signature}_${Math.round(startOffsetSec)}_${Math.round(durationSec)}.json`);
+    const roiPart = formatOcrRoiCacheTag(ocrRoi);
+    const roiTag = roiPart ? `_${roiPart}` : '';
+    return path.join(checkpointDir, `ocr_ckpt_${OCR_SCOPE_VERSION}_${safeBase}_${signature}_${Math.round(startOffsetSec)}_${Math.round(durationSec)}${roiTag}.json`);
   } catch (_) {
     return null;
   }
@@ -1084,11 +1092,11 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
  */
 
 // Helper: Build Vision OCR prompt contents for a batch of frames
-async function buildVisionBatchContents(batch, { signal } = {}) {
+async function buildVisionBatchContents(batch, { signal, ocrRoi = null } = {}) {
   const contents = [];
   for (const item of batch) {
     // Fail closed on missing/undecodable input; never send an uncropped frame.
-    const imgBuffer = await cropBottomOcrJpeg(item.filePath, signal);
+    const imgBuffer = await cropBottomOcrJpeg(item.filePath, signal, ocrRoi);
     contents.push({
       text: `[FRAME_TIMESTAMP: ${item.timestampSec.toFixed(2)}s | Timecode: ${formatSecondsToTimecode(item.timestampSec)}]`,
     });
@@ -1101,12 +1109,17 @@ async function buildVisionBatchContents(batch, { signal } = {}) {
   }
   if (contents.length === 0) return null;
 
+  const yMinPct = Math.round((ocrRoi?.roiYMin ?? 0.70) * 100);
+  const yMaxPct = Math.round((ocrRoi?.roiYMax ?? 1.00) * 100);
+  const xMinPct = Math.round((ocrRoi?.roiXMin ?? 0.00) * 100);
+  const xMaxPct = Math.round((ocrRoi?.roiXMax ?? 1.00) * 100);
+
   contents.push({
     text: `You are an expert Chinese dialogue subtitle OCR engine.
-Analyze these ${batch.length} sequential bottom-region image crops at the specified timestamps.
+Analyze these ${batch.length} sequential subtitle-zone image crops at the specified timestamps.
 
 TASK:
-Detect ONLY horizontal burned-in Chinese spoken/inner-thought dialogue subtitles. Each input image has ALREADY been physically cropped to Y: 70%–100%, X: 0%–100% of the original frame.
+Detect ONLY horizontal burned-in Chinese spoken/inner-thought dialogue subtitles. Each input image has ALREADY been physically cropped to Y: ${yMinPct}%–${yMaxPct}%, X: ${xMinPct}%–${xMaxPct}% of the original frame.
 
 RULES:
 1. BOTTOM-ONLY SUBTITLE REGION: Examine the ENTIRE supplied crop. Do NOT crop it again. Accept left-aligned, centered, right-aligned and stacked horizontal dialogue subtitles.
@@ -1164,9 +1177,10 @@ async function executeSingleVisionBatch(batchFrames, {
   signal,
   telemetry,
   fastOcrActive = false,
+  ocrRoi = null,
 } = {}) {
   if (typeof checkAbort === 'function') checkAbort();
-  const contents = await buildVisionBatchContents(batchFrames, { signal });
+  const contents = await buildVisionBatchContents(batchFrames, { signal, ocrRoi });
   if (typeof checkAbort === 'function') checkAbort();
   if (!contents) return [];
 

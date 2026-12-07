@@ -41,13 +41,16 @@ test('Demucs Worker Defaults & Service Inheritance', async (t) => {
     const totalCores = os.cpus().length || 4;
     const reserveCores = totalCores >= 8 ? 2 : totalCores >= 4 ? 1 : 0;
     const usableCores = Math.max(1, totalCores - reserveCores);
-    const expectedDefaultJobs = usableCores >= 2 ? Math.max(2, Math.min(4, Math.floor(usableCores / 3))) : 1;
+    const totalMemGB = os.totalmem() / (1024 ** 3);
+    const expectedDefaultJobs = process.platform === 'win32'
+      ? 1
+      : ((usableCores >= 8 && totalMemGB >= 12) ? 2 : 1);
 
     assert.strictEqual(parsed.model, 'htdemucs');
     assert.strictEqual(parsed.shifts, 0, 'shifts default must be 0');
     assert.strictEqual(parsed.overlap, 0.1, 'overlap default must be 0.1 (Turbo CPU speed)');
     assert.strictEqual(parsed.segment, null, 'segment default must be None (resolved safely per model: 7.8 for htdemucs, 10 for mdx_extra_q)');
-    assert.strictEqual(parsed.jobs, expectedDefaultJobs, `jobs default must auto-scale to multi-core (${expectedDefaultJobs})`);
+    assert.strictEqual(parsed.jobs, expectedDefaultJobs, `jobs default must use safe CPU cap (${expectedDefaultJobs})`);
     assert.strictEqual(parsed.suppress_residuals, true, 'suppress_residuals must stay ON by default');
   });
 

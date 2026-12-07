@@ -24,12 +24,24 @@ const {
   getMediaDuration,
   cancelJobRenderProcess,
   normalizeYoutubeTransform,
+  shouldApplyInnerThoughtEffectToSegment,
 } = require("./ffmpegService");
+const { computeMasterAudioSignature } = require("./ttsService");
 const {
   getEffectiveGlobalLogoSettingsForExport,
   getEffectiveGlobalCustomizeSettingsForExport,
   computeVisualFingerprint,
 } = require("./globalLogoSettingsService");
+const {
+  normalizeMaxDurationSec,
+  partitionEpisodesByDuration,
+} = require("../utils/autoSplitExportUtils");
+const {
+  buildInitialAutoSplitPartStates,
+  probeMissingEpisodeDurations,
+  markUnfinishedPartsCancelled,
+  runAutoSplitPartsSequential,
+} = require("./autoSplitExportRunner");
 
 const batchExportJobs = new Map();
 const batchJobControllers = new Map();
@@ -271,10 +283,27 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
     };
   });
 
-  const hasValidMasterAudio = Boolean(resolvedMasterAudio && fs.existsSync(resolvedMasterAudio));
-  const validVoiceSegmentsCount = preparedSegments.filter(
+  const activePreparedVoices = preparedSegments.filter(
     (s) => !isSegmentMuted(s) && s.audioPath && fs.existsSync(s.audioPath)
-  ).length;
+  );
+  const validVoiceSegmentsCount = activePreparedVoices.length;
+
+  if (resolvedMasterAudio && fs.existsSync(resolvedMasterAudio) && validVoiceSegmentsCount > 0) {
+    const sigPath = `${resolvedMasterAudio}.sig`;
+    const recordedSig = fs.existsSync(sigPath) ? fs.readFileSync(sigPath, "utf8").trim() : null;
+    const expectedAllSig = computeMasterAudioSignature(preparedSegments);
+    const expectedActiveSig = computeMasterAudioSignature(activePreparedVoices);
+    const sigMatchesEither = Boolean(
+      recordedSig && (recordedSig === expectedAllSig || recordedSig === expectedActiveSig)
+    );
+    const hasDryInnerThought = activePreparedVoices.some(shouldApplyInnerThoughtEffectToSegment);
+    const explicitlyInvalidated = Boolean(ep.audioOutdated || ep.isAudioOutdated) || (ep.masterAudioSignature === null && !sigMatchesEither);
+    if ((recordedSig && !sigMatchesEither) || (hasDryInnerThought && !sigMatchesEither) || (!recordedSig && !sigMatchesEither) || explicitlyInvalidated) {
+      resolvedMasterAudio = null;
+    }
+  }
+
+  const hasValidMasterAudio = Boolean(resolvedMasterAudio && fs.existsSync(resolvedMasterAudio));
   const hasVoice = hasValidMasterAudio || validVoiceSegmentsCount > 0;
 
   // 4. Check Demucs clean BGM availability inside uploadsDir (strictly matched to requested preset)
@@ -427,6 +456,13 @@ function formatPublicJobSnapshot(job) {
     skippedEpisodes: job.skippedEpisodes,
     outputs: job.outputs,
     mergedResult: job.mergedResult,
+    maxDurationSec: job.maxDurationSec || null,
+    autoDownload: Boolean(job.autoDownload),
+    totalParts: job.totalParts || 0,
+    completedPartsCount: job.completedPartsCount || 0,
+    currentPartIndex: job.currentPartIndex || null,
+    currentPartLabel: job.currentPartLabel || null,
+    parts: Array.isArray(job.parts) ? job.parts : [],
     error: job.error,
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
@@ -444,6 +480,8 @@ async function startBatchExportJob({
   seriesId,
   episodeIds = [],
   mode = "merge",
+  maxDurationSec = null,
+  autoDownload = true,
   allowOriginalAudio = false,
   exportSettings = {},
   episodeOverrides = {},
@@ -455,7 +493,11 @@ async function startBatchExportJob({
     throw err;
   }
 
-  const normalizedMode = mode === "separate" ? "separate" : "merge";
+  const normalizedMode =
+    mode === "separate" ? "separate" : (mode === "auto_split" ? "auto_split" : "merge");
+  const effectiveMaxDurationSec = normalizedMode === "auto_split"
+    ? normalizeMaxDurationSec(maxDurationSec)
+    : null;
   const cleanSeries = sanitizeProjectName(seriesId);
 
   // Prevent concurrent conflicting batch export jobs for the same series
@@ -516,21 +558,43 @@ async function startBatchExportJob({
     ? sanitizeExportSegment(series.title, cleanSeries).slice(0, 60)
     : cleanSeries;
 
+  const initialParts =
+    normalizedMode === "auto_split" && plan.eligible.every((ep) => Number(ep.durationSec) > 0)
+      ? buildInitialAutoSplitPartStates(
+          partitionEpisodesByDuration(plan.eligible, effectiveMaxDurationSec),
+          jobId
+        )
+      : [];
+
+  const initialStage =
+    normalizedMode === "auto_split"
+      ? (initialParts.length > 0
+          ? `ចាប់ផ្ដើម Export Auto (${initialParts.length} Parts · ${plan.eligible.length} ភាគ)...`
+          : `ចាប់ផ្ដើម Export Auto (${plan.eligible.length} ភាគ)...`)
+      : `ចាប់ផ្ដើម ${normalizedMode === "merge" ? "Export & Merge ១ វីដេអូពេញ" : "Batch Export ដាច់ដោយឡែក"} (${plan.eligible.length} ភាគ)...`;
+
   const job = {
     jobId,
     seriesId: cleanSeries,
     seriesTitle: seriesDisplayTitle,
     mode: normalizedMode,
+    maxDurationSec: effectiveMaxDurationSec,
+    autoDownload: Boolean(autoDownload),
     allowOriginalAudio: Boolean(allowOriginalAudio),
     status: "running",
     progress: 1,
-    stage: `ចាប់ផ្ដើម ${normalizedMode === "merge" ? "Export & Merge ១ វីដេអូពេញ" : "Batch Export ដាច់ដោយឡែក"} (${plan.eligible.length} ភាគ)...`,
+    stage: initialStage,
     currentIndex: 0,
     totalCount: plan.eligible.length,
     currentEpisodeId: plan.eligible[0]?.episodeId || null,
     currentEpisodeNumber: plan.eligible[0]?.episodeNumber || null,
     currentEpisodeTitle: plan.eligible[0]?.title || "",
     currentEpisodePercent: 0,
+    totalParts: initialParts.length,
+    completedPartsCount: 0,
+    currentPartIndex: initialParts[0]?.partIndex || null,
+    currentPartLabel: initialParts[0]?.label || null,
+    parts: initialParts,
     skippedEpisodes: plan.skipped,
     outputs: [],
     mergedResult: null,
@@ -551,6 +615,7 @@ async function startBatchExportJob({
     exportSettings,
     controller,
     downloadsDir,
+    explicitDownloadsCopy: Boolean(downloadsDir || process.env.DRAGONDUB_DOWNLOADS_DIR),
   }).catch((unexpectedErr) => {
     console.error(`[BatchExport] Unhandled worker error for ${jobId}:`, unexpectedErr);
     if (job.status === "running") {
@@ -571,6 +636,7 @@ async function runBatchExportWorker({
   exportSettings = {},
   controller,
   downloadsDir = null,
+  explicitDownloadsCopy = false,
 }) {
   const signal = controller.signal;
   const cleanSeries = job.seriesId;
@@ -588,10 +654,13 @@ async function runBatchExportWorker({
   const rawSponsor = exportSettings.sponsorSettings || null;
   const resolvedSponsorPath = resolveSponsorInputForBatch(rawSponsor);
   const isMergeMode = job.mode === "merge";
+  const isAutoSplitMode = job.mode === "auto_split";
+  const isMergeLikeMode = isMergeMode || isAutoSplitMode;
   const rawVideoAd = exportSettings.videoAdSettings || null;
   const videoAdApplyTo = rawVideoAd?.applyTo || "current";
   const applyAdPerEpisode = Boolean(rawVideoAd?.enabled && videoAdApplyTo === "folder");
   const applyAdToMerged = Boolean(rawVideoAd?.enabled && isMergeMode && videoAdApplyTo === "merged");
+  const applyAdToAutoSplit = Boolean(rawVideoAd?.enabled && isAutoSplitMode && videoAdApplyTo === "merged");
 
   let resolvedCustomBgmPath = null;
   const rawEnableCustomBgm = Boolean(exportSettings.enableCustomBgm);
@@ -611,7 +680,7 @@ async function runBatchExportWorker({
   // Determine uniform aspectRatio if user explicitly selected one, or probe EP1 when merging so all episodes align cleanly
   let batchForcedAspectRatio = exportSettings.aspectRatio || null;
   let mergeTargetDimensions = null;
-  if (isMergeMode && !batchForcedAspectRatio && plan.eligible[0]) {
+  if (isMergeLikeMode && !batchForcedAspectRatio && plan.eligible[0]) {
     const firstEp = plan.eligible[0];
     let w = firstEp.videoMetaWidth;
     let h = firstEp.videoMetaHeight;
@@ -628,7 +697,7 @@ async function runBatchExportWorker({
       batchForcedAspectRatio = "16:9";
     }
   }
-  if (isMergeMode) {
+  if (isMergeLikeMode) {
     if (batchForcedAspectRatio === "9:16") mergeTargetDimensions = { width: 1080, height: 1920 };
     else if (batchForcedAspectRatio === "1:1") mergeTargetDimensions = { width: 1080, height: 1080 };
     else if (batchForcedAspectRatio === "16:9") mergeTargetDimensions = { width: 1920, height: 1080 };
@@ -684,7 +753,7 @@ async function runBatchExportWorker({
     return Math.max(1, Math.min(renderWeight, Math.round((sumPct / (totalCount * 100)) * renderWeight)));
   };
 
-  const renderSingleEpisodeSlot = async (i) => {
+  const renderSingleEpisodeSlot = async (i, slotHooks = null) => {
     if (signal.aborted) {
       const abortErr = new Error("Batch export cancelled by user");
       abortErr.name = "AbortError";
@@ -788,16 +857,24 @@ async function runBatchExportWorker({
       renderRes = { outputVideoPath: epOutputPath, renderTimeSeconds: 0 };
       episodeProgressByIdx[i] = 100;
       job.currentEpisodePercent = 100;
-      job.progress = Math.max(job.progress, recomputeOverallRenderProgress());
-      job.stage = `ភាគ ${i + 1}/${totalCount} (EP${epPlan.episodeNumber}): ប្រើប្រាស់វីដេអូដែល Render រួចស្រាប់ (Skip)...`;
-      job.updatedAt = Date.now();
+      if (slotHooks?.onSlotProgress) {
+        slotHooks.onSlotProgress(100, epPlan, true);
+      } else {
+        job.progress = Math.max(job.progress, recomputeOverallRenderProgress());
+        job.stage = `ភាគ ${i + 1}/${totalCount} (EP${epPlan.episodeNumber}): ប្រើប្រាស់វីដេអូដែល Render រួចស្រាប់ (Skip)...`;
+        job.updatedAt = Date.now();
+      }
     } else {
       slotPendingPath = path.join(epPlan.videoDir, `batch_${job.jobId}_${i}.tmp.mp4`);
       pendingTempPaths.add(slotPendingPath);
 
-      job.progress = Math.max(job.progress, recomputeOverallRenderProgress());
-      job.stage = `ភាគ ${i + 1}/${totalCount} (EP${epPlan.episodeNumber}): កំពុង Render 0%${epPlan.useOriginalAudio ? " (សំឡេងដើម)" : " សំឡេងខ្មែរ & Subtitles"}...`;
-      job.updatedAt = Date.now();
+      if (slotHooks?.onSlotProgress) {
+        slotHooks.onSlotProgress(0, epPlan, false);
+      } else {
+        job.progress = Math.max(job.progress, recomputeOverallRenderProgress());
+        job.stage = `ភាគ ${i + 1}/${totalCount} (EP${epPlan.episodeNumber}): កំពុង Render 0%${epPlan.useOriginalAudio ? " (សំឡេងដើម)" : " សំឡេងខ្មែរ & Subtitles"}...`;
+        job.updatedAt = Date.now();
+      }
 
       let expectedDur = epPlan.durationSec || 0;
       if (!expectedDur) {
@@ -860,9 +937,13 @@ async function runBatchExportWorker({
             job.currentEpisodeNumber = epPlan.episodeNumber;
             job.currentEpisodeTitle = epPlan.title;
             job.currentEpisodePercent = epPct;
-            job.progress = Math.max(job.progress, recomputeOverallRenderProgress());
-            job.stage = `ភាគ ${i + 1}/${totalCount} (EP${epPlan.episodeNumber}): កំពុង Encode FFmpeg ${epPct}% (សរុប ${job.progress}%)...`;
-            job.updatedAt = Date.now();
+            if (slotHooks?.onSlotProgress) {
+              slotHooks.onSlotProgress(epPct, epPlan, false);
+            } else {
+              job.progress = Math.max(job.progress, recomputeOverallRenderProgress());
+              job.stage = `ភាគ ${i + 1}/${totalCount} (EP${epPlan.episodeNumber}): កំពុង Encode FFmpeg ${epPct}% (សរុប ${job.progress}%)...`;
+              job.updatedAt = Date.now();
+            }
           },
         });
         fs.renameSync(slotPendingPath, epOutputPath);
@@ -923,7 +1004,7 @@ async function runBatchExportWorker({
     renderedFilePathsByIdx[i] = epOutputPath;
 
     let epDownloadsPath = null;
-    if (!isMergeMode && targetDownloadsDir && fs.existsSync(epOutputPath)) {
+    if (!isMergeLikeMode && targetDownloadsDir && fs.existsSync(epOutputPath)) {
       try {
         epDownloadsPath = path.join(targetDownloadsDir, epOutputFilename);
         fs.copyFileSync(epOutputPath, epDownloadsPath);
@@ -954,11 +1035,74 @@ async function runBatchExportWorker({
 
     // Keep job.outputs strictly ordered by episode index 0..i as episodes finish
     job.outputs = outputsByIdx.filter(Boolean);
-    job.progress = Math.max(job.progress, recomputeOverallRenderProgress());
-    job.updatedAt = Date.now();
+    if (slotHooks?.onSlotProgress) {
+      slotHooks.onSlotProgress(100, epPlan, alreadyRenderedOnDisk);
+    } else {
+      job.progress = Math.max(job.progress, recomputeOverallRenderProgress());
+      job.updatedAt = Date.now();
+    }
+    return epOutputPath;
   };
 
   try {
+    if (isAutoSplitMode) {
+      const autoSplitRes = await runAutoSplitPartsSequential({
+        job,
+        plan,
+        seriesTitle,
+        cleanSeries,
+        exportsDir,
+        maxDurationSec: job.maxDurationSec,
+        batchForcedAspectRatio,
+        mergeTargetDimensions,
+        verticalStyle,
+        applyAdToMerged: applyAdToAutoSplit,
+        rawVideoAd,
+        targetDownloadsDir,
+        explicitDownloadsCopy,
+        renderEpisodeSlot: renderSingleEpisodeSlot,
+        mergeVideosConcatFn: mergeVideosConcat,
+        getMediaDurationFn: getMediaDuration,
+        persistProbedDurations: async (probedMap) => {
+          try {
+            await withSeriesMetadataLock(cleanSeries, () =>
+              updateSeriesMetadata(cleanSeries, (latestSeries) => {
+                if (!latestSeries || !Array.isArray(latestSeries.episodes)) return false;
+                let changed = false;
+                for (const ep of latestSeries.episodes) {
+                  const probed = probedMap[String(ep.id)];
+                  if (probed > 0 && !(Number(ep.duration) > 0)) {
+                    ep.duration = probed;
+                    if (ep.metadata && typeof ep.metadata === "object") {
+                      ep.metadata.durationSec = probed;
+                    }
+                    changed = true;
+                  }
+                }
+                return changed;
+              })
+            );
+          } catch (_persistErr) {
+            // Non-fatal metadata enrichment
+          }
+        },
+        signal,
+        pendingTempPaths,
+      });
+
+      job.outputs = outputsByIdx.filter(Boolean);
+      job.status = "completed";
+      job.progress = 100;
+      job.completedAt = Date.now();
+      job.updatedAt = job.completedAt;
+      const skippedSuffix =
+        job.skippedEpisodes.length > 0
+          ? ` (រំលង ${job.skippedEpisodes.length} ភាគអត់ Voice)`
+          : "";
+      job.stage = `🎉 Export Auto ទាំងអស់ (${autoSplitRes.totalParts} Parts · ${autoSplitRes.totalEpisodes} ភាគ) ជោគជ័យ 100%!${skippedSuffix}`;
+      return job;
+    }
+
     const BATCH_EXPORT_CONCURRENCY = Math.min(
       totalCount,
       Math.max(1, Number(process.env.BATCH_EXPORT_CONCURRENCY) || 2)
@@ -1152,6 +1296,7 @@ function cancelBatchExportJob(jobId, seriesId = null) {
   cancelJobRenderProcess(targetId);
 
   if (job && job.status === "running") {
+    markUnfinishedPartsCancelled(job.parts);
     job.status = "cancelled";
     job.stage = "🛑 បានបញ្ឈប់ការ Export (Cancelled)";
     job.completedAt = Date.now();
@@ -1162,6 +1307,71 @@ function cancelBatchExportJob(jobId, seriesId = null) {
     success: true,
     job: formatPublicJobSnapshot(job),
   };
+}
+
+async function probeSeriesEpisodeDurations(seriesId) {
+  if (!seriesId) {
+    const err = new Error("seriesId is required");
+    err.statusCode = 400;
+    throw err;
+  }
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const series = getSeriesMetadata(cleanSeries, { forceDisk: true });
+  if (!series || !Array.isArray(series.episodes)) {
+    const err = new Error(`Series not found: ${cleanSeries}`);
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const durations = {};
+  const candidates = [];
+  for (const ep of series.episodes) {
+    if (!ep || !ep.id) continue;
+    const existing = Number(ep.duration || ep.metadata?.durationSec || ep.video?.durationSec || ep.video?.duration) || 0;
+    if (existing > 0) {
+      durations[String(ep.id)] = existing;
+      continue;
+    }
+    const rawVideoRef =
+      ep.sourceVideoPath || ep.video?.videoPath || ep.video?.videoId || ep.videoFile || ep.video?.videoUrl;
+    const resolvedVideoPath = rawVideoRef ? resolveMediaFile(rawVideoRef) : null;
+    if (resolvedVideoPath && fs.existsSync(resolvedVideoPath) && isSafeUploadPath(resolvedVideoPath, uploadsDir)) {
+      candidates.push({ episodeId: ep.id, inputVideoPath: resolvedVideoPath, durationSec: 0 });
+    }
+  }
+
+  const probedMap = await probeMissingEpisodeDurations(candidates, {
+    getMediaDurationFn: getMediaDuration,
+    concurrency: 4,
+  });
+  Object.assign(durations, probedMap);
+
+  const probedCount = Object.keys(probedMap).length;
+  if (probedCount > 0) {
+    try {
+      await withSeriesMetadataLock(cleanSeries, () =>
+        updateSeriesMetadata(cleanSeries, (latestSeries) => {
+          if (!latestSeries || !Array.isArray(latestSeries.episodes)) return false;
+          let changed = false;
+          for (const ep of latestSeries.episodes) {
+            const probed = probedMap[String(ep.id)];
+            if (probed > 0 && !(Number(ep.duration) > 0)) {
+              ep.duration = probed;
+              if (ep.metadata && typeof ep.metadata === "object") {
+                ep.metadata.durationSec = probed;
+              }
+              changed = true;
+            }
+          }
+          return changed;
+        })
+      );
+    } catch (_err) {
+      // Non-fatal metadata enrichment
+    }
+  }
+
+  return { success: true, durations, probedCount };
 }
 
 function cancelAllBatchExportJobs() {
@@ -1178,4 +1388,5 @@ module.exports = {
   getLatestBatchExportJob,
   cancelBatchExportJob,
   cancelAllBatchExportJobs,
+  probeSeriesEpisodeDurations,
 };

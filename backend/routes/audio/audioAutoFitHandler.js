@@ -145,12 +145,13 @@ async function probeAutoFitDurationsInParallel(workItems, abortState, isAllowedA
 }
 
 function runTwoStageAutoFitPass(updatedSegments, probedMap, ctx) {
-  const { cappedMaxSpeed, targetSet, fitTs, progressKey, seriesId, episodeId } = ctx;
+  const { cappedMaxSpeed, targetSet, fitTs, progressKey, seriesId, episodeId, totalDuration = 0 } = ctx;
   const maxNaturalSpeed = Math.min(MAX_NATURAL_SPEED, Math.max(1.0, Number(cappedMaxSpeed) || MAX_NATURAL_SPEED));
 
   const placementRes = computeTwoStageAutoFitPlacement(updatedSegments, {
     maxSpeed: maxNaturalSpeed,
     minGapSec: DEFAULT_BREATHING_GAP_SEC,
+    totalDuration,
     probedDurationsByIndex: probedMap,
     targetSet,
     fitTs,

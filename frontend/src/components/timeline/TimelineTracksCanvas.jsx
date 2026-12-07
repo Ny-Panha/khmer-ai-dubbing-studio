@@ -3,6 +3,7 @@ import { Upload, Volume2, VolumeX, Film } from 'lucide-react';
 import { formatTimecode, parseTimeToSeconds, formatMinSec } from '../../utils/timestampUtils';
 import { findAssociatedSegmentIndices, resolveSegmentIsFemale, doesClipMatchSegment } from '../../utils/timelineUtils';
 import { isGapClip, isAdClip } from '../../utils/timelineOps';
+import { buildNextSpokenSegmentStartMap } from '../../utils/audioSyncUtils';
 import { uploadVideoFile } from '../../services/api';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
 import { decodedPeaks, waveformKey, storedPeaks, ensureWaveformPeaks, ensureAudioUrlPeaks } from '../../utils/waveformCache';
@@ -50,40 +51,62 @@ function hasStoredAudioDurationMeta(seg) {
 }
 
 // Fallback order:
-// 1. Peaks / waveform-derived extent
-// 2. finalAudioDuration
-// 3. audioDurationSec / audioDuration / originalAudioDuration / rawAudioDur (scaled by appliedSpeed)
-// 4. Browser-probed actual audio file duration (scaled by appliedSpeed) for legacy segments lacking metadata
+// 1. Authoritative speed-adjusted finalAudioDuration (never overridden by stale 1.0x waveformDuration)
+// 2. Canonical baseAudioDurationSec / rawAudioDurationSec / naturalAudioDuration scaled by appliedSpeed
+// 3. Peaks / waveform-derived extent (scaled by audioFileSpeed / appliedSpeed when speed changed)
+// 4. audioDurationSec / audioDuration / originalAudioDuration / rawAudioDur / browser-probed duration
 // 5. null -> caller falls back to slotSpan (only when segment has no audio/peaks at all)
 function resolveVoiceAudioExtent(seg, appliedSpeed, probedDuration) {
-  const peaksDuration = resolvePeaksDuration(seg);
-  let rawAudioExtent = null;
-  if (peaksDuration !== null) {
-    rawAudioExtent = peaksDuration;
-  } else if (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0) {
-    rawAudioExtent = seg.finalAudioDuration;
-  } else if (typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0 && !isNaN(seg.audioDurationSec)) {
-    rawAudioExtent = (appliedSpeed > 0 && Math.abs(appliedSpeed - 1.0) > 0.001)
-      ? seg.audioDurationSec / appliedSpeed
-      : seg.audioDurationSec;
-  } else if (typeof seg.audioDuration === 'number' && seg.audioDuration > 0) {
-    rawAudioExtent = (appliedSpeed > 0 && Math.abs(appliedSpeed - 1.0) > 0.001)
-      ? seg.audioDuration / appliedSpeed
-      : seg.audioDuration;
-  } else if (typeof seg.originalAudioDuration === 'number' && seg.originalAudioDuration > 0) {
-    rawAudioExtent = (appliedSpeed > 0 && Math.abs(appliedSpeed - 1.0) > 0.001)
-      ? seg.originalAudioDuration / appliedSpeed
-      : seg.originalAudioDuration;
-  } else if (typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0) {
-    rawAudioExtent = (appliedSpeed > 0 && Math.abs(appliedSpeed - 1.0) > 0.001)
-      ? seg.rawAudioDur / appliedSpeed
-      : seg.rawAudioDur;
-  } else if (typeof probedDuration === 'number' && probedDuration > 0 && !isNaN(probedDuration)) {
-    rawAudioExtent = (appliedSpeed > 0 && Math.abs(appliedSpeed - 1.0) > 0.001)
-      ? probedDuration / appliedSpeed
-      : probedDuration;
+  const safeSpeed = (typeof appliedSpeed === 'number' && Number.isFinite(appliedSpeed) && appliedSpeed > 0)
+    ? appliedSpeed
+    : 1.0;
+  const fileSpeedRaw = Number(seg?.audioFileSpeed);
+  const fileSpeed = (Number.isFinite(fileSpeedRaw) && fileSpeedRaw > 0) ? fileSpeedRaw : 1.0;
+  const scaleFromFile = (dur) => (
+    Math.abs(safeSpeed - fileSpeed) > 0.005 ? (dur * fileSpeed) / safeSpeed : dur
+  );
+
+  if (typeof seg?.finalAudioDuration === 'number' && Number.isFinite(seg.finalAudioDuration) && seg.finalAudioDuration > 0) {
+    const baseCandidatesForGuard = [seg?.baseAudioDurationSec, seg?.rawAudioDurationSec, seg?.naturalAudioDuration];
+    const baseForGuard = baseCandidatesForGuard.find((cand) => typeof cand === 'number' && Number.isFinite(cand) && cand > 0);
+    if (
+      Math.abs(safeSpeed - 1.0) > 0.01 &&
+      baseForGuard !== undefined &&
+      Math.abs(seg.finalAudioDuration - baseForGuard) <= 0.02 &&
+      Math.abs(seg.finalAudioDuration - (baseForGuard / safeSpeed)) > 0.04
+    ) {
+      return baseForGuard / safeSpeed;
+    }
+    return seg.finalAudioDuration;
   }
-  return rawAudioExtent;
+
+  const baseCandidates = [seg?.baseAudioDurationSec, seg?.rawAudioDurationSec, seg?.naturalAudioDuration];
+  for (const cand of baseCandidates) {
+    if (typeof cand === 'number' && Number.isFinite(cand) && cand > 0) {
+      return cand / safeSpeed;
+    }
+  }
+
+  const peaksDuration = resolvePeaksDuration(seg);
+  if (peaksDuration !== null) {
+    return scaleFromFile(peaksDuration);
+  }
+  if (typeof seg?.audioDurationSec === 'number' && seg.audioDurationSec > 0 && !isNaN(seg.audioDurationSec)) {
+    return seg.audioDurationSec;
+  }
+  if (typeof seg?.audioDuration === 'number' && seg.audioDuration > 0) {
+    return seg.audioDuration;
+  }
+  if (typeof seg?.originalAudioDuration === 'number' && seg.originalAudioDuration > 0) {
+    return scaleFromFile(seg.originalAudioDuration);
+  }
+  if (typeof seg?.rawAudioDur === 'number' && seg.rawAudioDur > 0) {
+    return scaleFromFile(seg.rawAudioDur);
+  }
+  if (typeof probedDuration === 'number' && probedDuration > 0 && !isNaN(probedDuration)) {
+    return scaleFromFile(probedDuration);
+  }
+  return null;
 }
 
 const MemoWaveformCanvas = React.memo(function MemoWaveformCanvas({
@@ -93,6 +116,8 @@ const MemoWaveformCanvas = React.memo(function MemoWaveformCanvas({
   kind,
   width,
   barCount: requestedBarCount,
+  peaksStartFrac = 0,
+  peaksEndFrac = 1,
 }) {
   const canvasRef = React.useRef(null);
 
@@ -119,8 +144,13 @@ const MemoWaveformCanvas = React.memo(function MemoWaveformCanvas({
 
       if (kind === 'voice') {
         const count = Math.min(400, Math.max(4, Math.floor((logicalWidth - 8) / 4)));
+        const safeStart = Math.max(0, Math.min(0.98, Number(peaksStartFrac) || 0));
+        const safeEnd = Math.max(safeStart + 0.02, Math.min(1, Number.isFinite(Number(peaksEndFrac)) ? Number(peaksEndFrac) : 1));
+        const startIdx = safeStart * peaksArray.length;
+        const sliceLen = Math.max(1, (safeEnd - safeStart) * peaksArray.length);
         for (let i = 0; i < count; i++) {
-          const peak = Number(peaksArray[Math.floor(i * peaksArray.length / count)]) || 0;
+          const sampleIdx = Math.min(peaksArray.length - 1, Math.floor(startIdx + (i * sliceLen) / count));
+          const peak = Number(peaksArray[sampleIdx]) || 0;
           const height = Math.min(100, Math.max(0, peak <= 1 ? peak * 100 : peak)) * logicalHeight / 100;
           if (height > 0) context.fillRect(4 * i, (logicalHeight - height) / 2, 2, height);
         }
@@ -167,7 +197,7 @@ const MemoWaveformCanvas = React.memo(function MemoWaveformCanvas({
       observer?.disconnect();
       window.removeEventListener('resize', draw);
     };
-  }, [color, kind, peaksArray, requestedBarCount]);
+  }, [color, kind, peaksArray, requestedBarCount, peaksStartFrac, peaksEndFrac]);
 
   if (!peaksArray?.length && kind !== 'ad') return null;
   return (
@@ -184,6 +214,8 @@ const MemoWaveformCanvas = React.memo(function MemoWaveformCanvas({
   previous.kind === next.kind &&
   previous.width === next.width &&
   previous.barCount === next.barCount &&
+  previous.peaksStartFrac === next.peaksStartFrac &&
+  previous.peaksEndFrac === next.peaksEndFrac &&
   previous.peaksArray === next.peaksArray
 ));
 
@@ -191,6 +223,8 @@ const MemoizedVoiceWaveformBars = React.memo(function MemoizedVoiceWaveformBars(
   waveformWidthPx,
   peaksArray,
   isFemale,
+  peaksStartFrac = 0,
+  peaksEndFrac = 1,
 }) {
   return (
     <MemoWaveformCanvas
@@ -199,11 +233,15 @@ const MemoizedVoiceWaveformBars = React.memo(function MemoizedVoiceWaveformBars(
       peaksArray={peaksArray}
       color={isFemale ? '#f472b6' : '#60a5fa'}
       kind="voice"
+      peaksStartFrac={peaksStartFrac}
+      peaksEndFrac={peaksEndFrac}
     />
   );
 }, (previous, next) => (
   previous.waveformWidthPx === next.waveformWidthPx &&
   previous.isFemale === next.isFemale &&
+  previous.peaksStartFrac === next.peaksStartFrac &&
+  previous.peaksEndFrac === next.peaksEndFrac &&
   previous.peaksArray === next.peaksArray
 ));
 
@@ -216,6 +254,7 @@ const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
   totalDuration,
   clipWidth,
   isPlaying = false,
+  videoReady = true,
 }) {
   if (!videoThumbnails || videoThumbnails.length === 0) {
     return <div className="filmstrip-placeholder-pattern" />;
@@ -229,9 +268,9 @@ const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
     const timeRatio = Math.max(0, Math.min(0.999, cellTime / safeTotalDur));
     const thumbIdx = Math.min(videoThumbnails.length - 1, Math.floor(timeRatio * videoThumbnails.length));
     const thumbSrc = getThumbUrl(videoThumbnails[thumbIdx]);
-    // Never fire new uncached thumb1s_*.jpg HTTP requests while playing — prevents starving
-    // <video> and segment <audio> clips on Chrome's 6-socket HTTP/1.1 localhost limit.
-    const canRenderImg = Boolean(thumbSrc && (!isPlaying || loadedFilmstripThumbUrls.has(thumbSrc)));
+    // Never fire new uncached thumb1s_*.jpg HTTP requests while playing or before video first frame loads —
+    // prevents starving <video> and segment <audio> clips on Chrome's 6-socket HTTP/1.1 localhost limit.
+    const canRenderImg = Boolean(thumbSrc && ((videoReady && !isPlaying) || loadedFilmstripThumbUrls.has(thumbSrc)));
     return (
       <div key={fIdx} className="filmstrip-thumb-cell">
         {canRenderImg ? (
@@ -317,6 +356,7 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
   clipMoveDelta,
   probedDuration,
   peaksArray,
+  nextSpokenStartSec,
   shouldRenderVoice,
   onVoiceMouseDown,
   onVoiceClick,
@@ -351,9 +391,21 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
       : parseTimeToSeconds(seg.start, idx * 4));
   const slotStart = (typeof seg.startSec === 'number' && !isNaN(seg.startSec)) ? seg.startSec : parseTimeToSeconds(seg.start, idx * 4);
   const slotEnd = (typeof seg.endSec === 'number' && !isNaN(seg.endSec)) ? seg.endSec : parseTimeToSeconds(seg.end, slotStart + 3.0);
-  const slotSpan = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > rawStart)
+  const rawAudioEndSpan = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > rawStart)
     ? (seg.audioEndSec - rawStart)
-    : (slotEnd > slotStart ? (slotEnd - slotStart) : 2.5);
+    : null;
+  const canonicalSlotSpan = slotEnd > rawStart ? (slotEnd - rawStart) : 2.5;
+  const nextSegStart = nextSpokenStartSec ?? null;
+  const collidesWithNext = Boolean(
+    nextSegStart !== null &&
+    typeof seg.audioEndSec === 'number' &&
+    seg.audioEndSec > nextSegStart - 0.01
+  );
+  const slotSpan = seg.userTrimmed
+    ? (rawAudioEndSpan ?? canonicalSlotSpan)
+    : (rawAudioEndSpan !== null && slotEnd > rawStart && (collidesWithNext || seg.audioOverrun)
+      ? Math.min(rawAudioEndSpan, canonicalSlotSpan)
+      : (rawAudioEndSpan ?? canonicalSlotSpan));
   const slotDur = Math.max(0.1, slotEnd - slotStart);
   const storedSpeed = (typeof seg.appliedSpeed === 'number' && seg.appliedSpeed > 0)
     ? seg.appliedSpeed
@@ -375,7 +427,7 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
   let renderedDuration = slotSpan;
   if (hasAudio && rawAudioExtent !== null) {
     if (rawAudioExtent >= slotDur) {
-      renderedDuration = slotSpan;
+      renderedDuration = Math.min(slotSpan, rawAudioExtent);
     } else {
       renderedDuration = rawAudioExtent;
       if (seg.userTrimmed && typeof seg.audioEndSec === 'number' && seg.audioEndSec > rawStart) {
@@ -403,6 +455,7 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
 
   const speakerName = (seg.speaker || seg.speakerName || '').trim();
   const isGeneratingVoice = seg.textStatus === 'generating';
+  const isAudioOutdated = Boolean(!isGeneratingVoice && (seg.audioOutdated === true || seg.ttsStatus === 'outdated'));
   const isPlaceholderName = !speakerName || speakerName === 'តួអង្គ' || speakerName.toLowerCase() === 'unknown' || speakerName.toLowerCase() === 'speaker';
   const isReviewNeeded = Boolean(seg.speakerReviewNeeded || seg.unverifiedSpeaker || seg.speakerStatus === 'review_needed' || isPlaceholderName);
 
@@ -415,7 +468,9 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
   const voiceRetryCount = Number(seg.voiceSwitchRetryCount || 0);
   const pendingMarker = isGeneratingVoice
     ? (voiceRetryCount > 0 ? ` • ⏳ Retry #${voiceRetryCount}` : ' • ⏳ កំពុងបង្កើត...')
-    : (!hasAudio ? ' • គ្មានសំឡេង' : '');
+    : (isAudioOutdated
+      ? ' • ⚠ សំឡេងចាស់'
+      : (!hasAudio ? ' • គ្មានសំឡេង' : ''));
   const khmerPreview = (seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || '').trim();
   const speakerGenderLabel = isFemale ? 'ស្រី' : 'ប្រុស';
   const cleanFallbackRoleLabel = isFemale ? 'តួស្រី' : 'តួប្រុស';
@@ -429,8 +484,8 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
   const clipWidthPx = audioWidth;
   const isCompactClip = clipWidthPx < 48;
   const isWideClip = clipWidthPx >= 95;
-  const compactIdLabel = `#${segmentNumber}${isOverrun || isReviewNeeded ? '⚠' : ''}`;
-  const mediumVoiceLabel = `#${segmentNumber} ${clipSpeakerLabel}${overMarker}${trimMarker}`;
+  const compactIdLabel = `#${segmentNumber}${isAudioOutdated || isOverrun || isReviewNeeded ? '⚠' : ''}`;
+  const mediumVoiceLabel = `#${segmentNumber} ${clipSpeakerLabel}${isAudioOutdated ? ' ⚠' : ''}${overMarker}${trimMarker}`;
   const fullVoiceLabel = `#${segmentNumber} ${clipSpeakerLabel}${overMarker}${trimMarker}${pendingMarker}`;
   const voiceLabel = isCompactClip ? compactIdLabel : (isWideClip ? fullVoiceLabel : mediumVoiceLabel);
 
@@ -439,6 +494,17 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
   const waveformWidthPx = hasAudio && audioWidth >= 20
     ? Math.min(audioWidth, Math.max(16, (renderedDuration * pps) - 2))
     : 0;
+  const waveformSourceOffset = Math.max(0, Number(seg.audioOffset) || 0);
+  const waveformTotalAudioSec = Math.max(
+    realAudioDuration || renderedDuration,
+    waveformSourceOffset + renderedDuration,
+    0.05
+  );
+  const waveformStartFrac = Math.max(0, Math.min(0.98, waveformSourceOffset / waveformTotalAudioSec));
+  const waveformEndFrac = Math.max(
+    waveformStartFrac + 0.02,
+    Math.min(1, (waveformSourceOffset + renderedDuration) / waveformTotalAudioSec)
+  );
 
   return (
     <React.Fragment>
@@ -461,10 +527,11 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
         data-seg-key={String(segKey)}
         data-voice-gender={isFemale ? 'female' : 'male'}
         data-voice-generating={isGeneratingVoice ? 'true' : 'false'}
+        data-audio-outdated={isAudioOutdated ? 'true' : 'false'}
         data-speaker-id={seg.speakerId || ''}
         data-character-id={seg.characterId || ''}
         data-speaker-review-needed={isReviewNeeded ? 'true' : 'false'}
-        className={`voice-segment-block ${isFemale ? 'voice-female' : 'voice-male'} ${!hasAudio ? 'is-pending-audio' : ''} ${isGeneratingVoice ? 'is-generating-voice' : ''} ${isSelected ? 'selected' : ''} ${isLinked ? 'is-linked-clip' : ''} ${isDragging ? 'is-dragging' : ''} ${isSliver ? 'clip-sliver' : ''} ${isCompactClip ? 'is-compact-clip' : ''} ${isOverrun ? 'has-audio-overrun' : ''}`}
+        className={`voice-segment-block ${isFemale ? 'voice-female' : 'voice-male'} ${!hasAudio ? 'is-pending-audio' : ''} ${isAudioOutdated ? 'is-outdated-audio' : ''} ${isGeneratingVoice ? 'is-generating-voice' : ''} ${isSelected ? 'selected' : ''} ${isLinked ? 'is-linked-clip' : ''} ${isDragging ? 'is-dragging' : ''} ${isSliver ? 'clip-sliver' : ''} ${isCompactClip ? 'is-compact-clip' : ''} ${isOverrun ? 'has-audio-overrun' : ''}`}
         style={{
           cursor: isDragging ? 'grabbing' : 'grab',
           left: audioLeft,
@@ -475,7 +542,7 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
           willChange: isDragging ? 'transform' : undefined,
           pointerEvents: isDragging && dragMode === 'move' ? 'none' : 'auto',
         }}
-        title={`#${segmentNumber} [${speakerTooltipLabel}] (${startSec.toFixed(1)}s - ${endSec.toFixed(1)}s)${isOverrun ? ` ⚠️ Audio Overrun (${Math.round((seg.overrunRatio || 0.4) * 100)}% cut)` : ''}\n"${khmerPreview || '(មិនទាន់មានអត្ថបទ / រង់ចាំសំឡេង)'}"`}
+        title={`#${segmentNumber} [${speakerTooltipLabel}] (${startSec.toFixed(1)}s - ${endSec.toFixed(1)}s)${isAudioOutdated ? ' ⚠️ សំឡេងចាស់ត្រូវបានបិទ (Script ថ្មី — សូមរត់ Step 2 Voice AI)' : ''}${isOverrun ? ` ⚠️ Audio Overrun (${Math.round((seg.overrunRatio || 0.4) * 100)}% cut)` : ''}\n"${khmerPreview || '(មិនទាន់មានអត្ថបទ / រង់ចាំសំឡេង)'}"`}
       >
         {isSelected && !isSliver && (
           <div
@@ -512,6 +579,8 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
                       waveformWidthPx={waveformWidthPx}
                       peaksArray={peaksArray}
                       isFemale={isFemale}
+                      peaksStartFrac={waveformStartFrac}
+                      peaksEndFrac={waveformEndFrac}
                     />
                   )
                 ) : (
@@ -561,7 +630,8 @@ const MemoSubtitleSegmentItem = React.memo(function MemoSubtitleSegmentItem({
   onSubMouseDown,
   onSubClick,
 }) {
-  const hasVoice = Boolean(
+  const isSubAudioOutdated = Boolean(seg.audioOutdated === true || seg.ttsStatus === 'outdated');
+  const hasVoice = !isSubAudioOutdated && Boolean(
     seg.audioUrl ||
     seg.audioPath ||
     seg.rawAudioPath ||
@@ -699,6 +769,7 @@ const MemoVideoClipItem = React.memo(function MemoVideoClipItem({
   totalDuration,
   videoThumbnails,
   isPlaying = false,
+  videoReady = true,
   isSelected,
   isLinked,
   isDragging,
@@ -824,6 +895,7 @@ const MemoVideoClipItem = React.memo(function MemoVideoClipItem({
                   totalDuration={totalDuration}
                   clipWidth={clipWidth}
                   isPlaying={isPlaying}
+                  videoReady={videoReady}
                 />
               )}
             </div>
@@ -947,6 +1019,10 @@ function TimelineTracksCanvas({
   }));
   const [videoSeeking, setVideoSeeking] = React.useState(false);
   const [seekVersion, setSeekVersion] = React.useState(0);
+  const [videoReady, setVideoReady] = React.useState(() => {
+    const v = videoRef?.current;
+    return !v || v.readyState >= 2;
+  });
 
   // UI-only trigger when browser metadata probes resolve true audio durations for legacy segments
   const [probedDurationTick, setProbedDurationTick] = React.useState(0);
@@ -971,7 +1047,12 @@ function TimelineTracksCanvas({
 
   React.useEffect(() => {
     const video = videoRef?.current;
-    if (!video) return undefined;
+    if (!video) {
+      setVideoReady(true);
+      return undefined;
+    }
+    const isAlreadyReady = video.readyState >= 2;
+    setVideoReady(isAlreadyReady);
     const onSeeking = () => {
       setVideoSeeking(true);
       setSeekVersion((version) => version + 1);
@@ -980,16 +1061,37 @@ function TimelineTracksCanvas({
       setVideoSeeking(false);
       setSeekVersion((version) => version + 1);
     };
+    const onReady = () => {
+      if (video.readyState >= 2) {
+        setVideoReady(true);
+      }
+    };
+    const onEmptied = () => {
+      if (video.readyState < 2) {
+        setVideoReady(false);
+      }
+    };
+    // Fallback timer so waveforms/probes still run even if video fails or takes longer than 2.5s
+    const fallbackTimer = !isAlreadyReady
+      ? window.setTimeout(() => setVideoReady(true), 2500)
+      : null;
     video.addEventListener('seeking', onSeeking);
     video.addEventListener('seeked', onSeeked);
+    video.addEventListener('loadeddata', onReady);
+    video.addEventListener('canplay', onReady);
+    video.addEventListener('emptied', onEmptied);
     return () => {
+      if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
       video.removeEventListener('seeking', onSeeking);
       video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('loadeddata', onReady);
+      video.removeEventListener('canplay', onReady);
+      video.removeEventListener('emptied', onEmptied);
     };
   }, [videoRef, episodeId]);
 
   React.useEffect(() => {
-    if (isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking || !activeBgmAudioUrl || !activeBgmPeaksKey) return;
+    if (!videoReady || isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking || !activeBgmAudioUrl || !activeBgmPeaksKey) return;
     if (decodedPeaks.has(activeBgmPeaksKey)) return;
     const controller = new AbortController();
     void ensureAudioUrlPeaks({
@@ -1003,10 +1105,10 @@ function TimelineTracksCanvas({
       ),
     });
     return () => controller.abort();
-  }, [isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, activeBgmAudioUrl, activeBgmPeaksKey]);
+  }, [videoReady, isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, activeBgmAudioUrl, activeBgmPeaksKey]);
   React.useEffect(() => {
     if (
-      isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking ||
+      !videoReady || isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking ||
       !seriesId || !episodeId || !scriptSegments?.length ||
       visibleRange.end <= visibleRange.start ||
       (typeof window !== 'undefined' && (window.__timelineIsPlaying || window.__timelineIsActiveScrubbing))
@@ -1050,10 +1152,10 @@ function TimelineTracksCanvas({
       if (rafId !== null && typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(rafId);
       if (timer !== null) clearTimeout(timer);
     };
-  }, [episodeId, seriesId, scriptSegments, isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, visibleRange]);
+  }, [videoReady, episodeId, seriesId, scriptSegments, isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, visibleRange]);
 
   React.useEffect(() => {
-    if (isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking || !scriptSegments || scriptSegments.length === 0 || typeof Audio === 'undefined') return;
+    if (!videoReady || isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking || !scriptSegments || scriptSegments.length === 0 || typeof Audio === 'undefined') return;
     let cancelled = false;
 
     const scheduleFlush = () => {
@@ -1133,7 +1235,7 @@ function TimelineTracksCanvas({
         PROBED_AUDIO_PENDING.delete(url);
       }
     };
-  }, [isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, scriptSegments, visibleRange.start, visibleRange.end]);
+  }, [videoReady, isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, scriptSegments, visibleRange.start, visibleRange.end]);
 
   React.useEffect(() => {
     const container = scrollContainerRef?.current || rootRef.current?.parentElement;
@@ -1226,6 +1328,11 @@ function TimelineTracksCanvas({
     };
   }, [scrollContainerRef, pps]);
 
+  const nextSpokenStartMap = React.useMemo(
+    () => buildNextSpokenSegmentStartMap(scriptSegments),
+    [scriptSegments]
+  );
+
   // Smart Multi-Track Layer Allocation (VOICE 1 Male / VOICE 2 Female & Stagger Routing)
   const internalSegmentRows = React.useMemo(() => {
     if (externalSegmentRows || !scriptSegments || scriptSegments.length === 0) return [];
@@ -1241,9 +1348,21 @@ function TimelineTracksCanvas({
           : parseTimeToSeconds(seg.start, idx * 4));
       const slotStart = (typeof seg.startSec === 'number' && !isNaN(seg.startSec)) ? seg.startSec : parseTimeToSeconds(seg.start, idx * 4);
       const slotEnd = (typeof seg.endSec === 'number' && !isNaN(seg.endSec)) ? seg.endSec : parseTimeToSeconds(seg.end, slotStart + 3.0);
-      const slotSpan = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > rawStart)
+      const nextSegStart = nextSpokenStartMap.get(seg) ?? null;
+      const rawAudioEndSpan = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > rawStart)
         ? (seg.audioEndSec - rawStart)
-        : (slotEnd > slotStart ? (slotEnd - slotStart) : 2.5);
+        : null;
+      const canonicalSlotSpan = slotEnd > rawStart ? (slotEnd - rawStart) : 2.5;
+      const collidesWithNext = Boolean(
+        nextSegStart !== null &&
+        typeof seg.audioEndSec === 'number' &&
+        seg.audioEndSec > nextSegStart - 0.01
+      );
+      const slotSpan = seg.userTrimmed
+        ? (rawAudioEndSpan ?? canonicalSlotSpan)
+        : (rawAudioEndSpan !== null && slotEnd > rawStart && (collidesWithNext || seg.audioOverrun)
+          ? Math.min(rawAudioEndSpan, canonicalSlotSpan)
+          : (rawAudioEndSpan ?? canonicalSlotSpan));
       const slotDur = Math.max(0.1, slotEnd - slotStart);
       const hasAudio = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile);
       const appliedSpeed = (typeof seg.appliedSpeed === 'number' && seg.appliedSpeed > 0)
@@ -1258,7 +1377,7 @@ function TimelineTracksCanvas({
       let renderedDuration = slotSpan;
       if (hasAudio && rawAudioExtent !== null) {
         if (rawAudioExtent >= slotDur) {
-          renderedDuration = slotSpan;
+          renderedDuration = Math.min(slotSpan, rawAudioExtent);
         } else {
           renderedDuration = rawAudioExtent;
           if (seg.userTrimmed && typeof seg.audioEndSec === 'number' && seg.audioEndSec > rawStart) {
@@ -1273,8 +1392,9 @@ function TimelineTracksCanvas({
       const rawEnd = rawStart + renderedDuration;
 
       // CapCut single-lane style: all auto-placed voice clips live sequentially on VOICE 1 (Lane 0).
-      // Colliding overflow clips auto-stagger onto the first free lane so no clip is buried behind another.
-      if (typeof seg.trackRow === 'number' && (seg.userShifted || seg.trackRow > 0)) {
+      // Only userShifted clips keep their stored trackRow; non-userShifted clips auto-promote to VOICE 1
+      // when overlap clears, and colliding overflow clips auto-stagger onto the first free lane.
+      if (typeof seg.trackRow === 'number' && seg.userShifted) {
         const r = Math.max(0, seg.trackRow);
         endTimes[r] = Math.max(endTimes[r] || 0, rawEnd);
         return r;
@@ -1333,10 +1453,10 @@ function TimelineTracksCanvas({
       }
       subList.push(idx);
 
-      const explicitRow = (typeof seg.trackRow === 'number' && seg.trackRow >= 0) ? seg.trackRow : 0;
-      if (explicitRow > highest) highest = explicitRow;
-      if (!shouldRenderOnVoiceTrack(seg)) continue;
+      const explicitRow = (typeof seg.trackRow === 'number' && seg.trackRow >= 0 && seg.userShifted) ? seg.trackRow : 0;
       const lane = activeSegmentRows[idx] ?? explicitRow;
+      if (lane > highest) highest = lane;
+      if (!shouldRenderOnVoiceTrack(seg)) continue;
       let list = byVoiceLane.get(lane);
       if (!list) {
         list = [];
@@ -1511,6 +1631,7 @@ function TimelineTracksCanvas({
         clipMoveDelta={clipMoveDelta}
         probedDuration={probedDuration}
         peaksArray={peaksArray}
+        nextSpokenStartSec={nextSpokenStartMap.get(seg) ?? null}
         shouldRenderVoice={shouldRenderOnVoiceTrack(seg)}
         onVoiceMouseDown={onVoiceMouseDown}
         onVoiceClick={onVoiceClick}
@@ -1592,6 +1713,7 @@ function TimelineTracksCanvas({
         totalDuration={totalDuration}
         videoThumbnails={videoThumbnails}
         isPlaying={isPlaying}
+        videoReady={videoReady}
         isSelected={isSelected}
         isLinked={isLinked}
         isDragging={isDragging}

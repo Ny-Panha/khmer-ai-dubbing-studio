@@ -6,6 +6,7 @@ import {
   findSegmentIndex,
   resolveSegmentAtTime,
   resolveSegmentTimeBounds,
+  resolveVoiceSegmentEffectiveRange,
   computeTimelineScrollForTime,
   isSegmentMatch,
   isVoiceDropTargetAllowed,
@@ -78,6 +79,8 @@ function TimelineEditor({
   onAddSegment = null,
   onToggleMuteSegment = null,
   onToggleMuteVideoClip = null,
+  mutedTracks: controlledMutedTracks = null,
+  setMutedTracks: setControlledMutedTracks = null,
   canUndo = false,
   canRedo = false,
   onUndo = null,
@@ -107,7 +110,9 @@ function TimelineEditor({
   const [snapLineTime, setSnapLineTime] = useState(null);
   const [lockedTracks, setLockedTracks] = useState({ video: false, voice: false, subs: false, cleanBgm: false });
   const [hiddenTracks, setHiddenTracks] = useState({ video: false, voice: false, subs: false, cleanBgm: false });
-  const [mutedTracks, setMutedTracks] = useState({ video: false, voice: false, subs: false, cleanBgm: false });
+  const [localMutedTracks, setLocalMutedTracks] = useState({ video: false, voice: false, subs: false, cleanBgm: false });
+  const mutedTracks = controlledMutedTracks || localMutedTracks;
+  const setMutedTracks = setControlledMutedTracks || setLocalMutedTracks;
   const [soloTracks, setSoloTracks] = useState({ video: false, voice: false, subs: false, cleanBgm: false });
   // Persistent toggle for Auto-Center playhead (Default: ON / true - remembered in localStorage)
   const [autoCenter, setAutoCenter] = useState(() => {
@@ -164,28 +169,13 @@ function TimelineEditor({
       if (!isRenderedVoiceCollisionSegment(seg, hasAnyAudioRef)) {
         return (typeof seg?.trackRow === 'number' && seg.trackRow >= 0) ? seg.trackRow : 0;
       }
-      const rawStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-        ? seg.audioStartSec 
-        : (typeof seg.startSec === 'number' && !isNaN(seg.startSec) ? seg.startSec : idx * 4);
-      const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
-      const slotStart = (typeof seg.startSec === 'number' && !isNaN(seg.startSec)) ? seg.startSec : rawStart;
-      const slotEnd = (typeof seg.endSec === 'number' && !isNaN(seg.endSec)) ? seg.endSec : slotStart + 3.0;
-      const slotSpan = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > rawStart)
-        ? (seg.audioEndSec - rawStart)
-        : (slotEnd > slotStart ? (slotEnd - slotStart) : 2.5);
-      const fallbackDur = (typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0) ? seg.audioDurationSec : slotSpan;
-      const audioDur = getSegmentTimelineDuration(
-        seg,
-        getSegmentAudioDuration(seg, fallbackDur)
-      );
-      const rawEnd = (isTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec))
-        ? seg.audioEndSec 
-        : (rawStart + audioDur);
+      const { start: rawStart, end: rawEnd } = resolveVoiceSegmentEffectiveRange(seg, idx);
 
       // CapCut single-lane style: all auto-placed voice clips live sequentially on VOICE 1 (Lane 0).
-      // Only userShifted clips keep their stored trackRow, and genuinely colliding overflow clips
-      // automatically stagger onto the first free sub-lane so no clip is ever buried/hidden behind another.
-      if (typeof seg.trackRow === 'number' && (seg.userShifted || seg.trackRow > 0)) {
+      // Only userShifted clips keep their stored trackRow; non-userShifted clips automatically promote
+      // back to VOICE 1 as soon as overlap resolves, and genuinely colliding overflow clips stagger
+      // onto the first free sub-lane so no clip is ever buried/hidden behind another.
+      if (typeof seg.trackRow === 'number' && seg.userShifted) {
         const userR = Math.max(0, seg.trackRow);
         rowEndTimes[userR] = Math.max(rowEndTimes[userR] || 0, rawEnd);
         return userR;
@@ -200,6 +190,7 @@ function TimelineEditor({
     });
 
     const maxSegmentTrackRow = (scriptSegments || []).reduce((max, s) => {
+      if (!s?.userShifted) return max;
       const r = (typeof s.trackRow === 'number' && s.trackRow >= 0) ? s.trackRow : 0;
       return Math.max(max, r);
     }, 0);
@@ -216,27 +207,7 @@ function TimelineEditor({
 
   // Canonical timing helper for adjacent clip collision prevention and magnetic edge snapping
   const getSegEffectiveRange = useCallback((seg, idx) => {
-    if (!seg) return { start: 0, end: 0 };
-    const rawStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-      ? seg.audioStartSec 
-      : (typeof seg.startSec === 'number' && !isNaN(seg.startSec) ? seg.startSec : (idx * 4));
-    const slotStart = (typeof seg.startSec === 'number' && !isNaN(seg.startSec)) ? seg.startSec : rawStart;
-    const slotEnd = (typeof seg.endSec === 'number' && !isNaN(seg.endSec)) ? seg.endSec : slotStart + 3.0;
-    const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
-    const slotSpan = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > rawStart)
-      ? (seg.audioEndSec - rawStart)
-      : (slotEnd > slotStart ? (slotEnd - slotStart) : 2.5);
-    const fallbackDur = (typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0) ? seg.audioDurationSec : slotSpan;
-    const audioDur = getSegmentTimelineDuration(
-      seg,
-      getSegmentAudioDuration(seg, fallbackDur)
-    );
-    const rawEnd = (typeof seg.renderedEnd === 'number' && !isNaN(seg.renderedEnd) && seg.renderedEnd > rawStart)
-      ? seg.renderedEnd
-      : ((isTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec))
-        ? seg.audioEndSec
-        : (rawStart + audioDur));
-    return { start: rawStart, end: rawEnd };
+    return resolveVoiceSegmentEffectiveRange(seg, idx);
   }, []);
 
   // Multi-Track Track Counts (Dynamic Unlimited Voice Lanes)
@@ -438,7 +409,8 @@ function TimelineEditor({
         const origEnd = typeof seg.sourceEndSec === 'number' ? seg.sourceEndSec : (typeof seg.endSec === 'number' ? seg.endSec : origStart + 3.0);
         const curStart = typeof seg.startSec === 'number' ? seg.startSec : 0;
         const curEnd = typeof seg.endSec === 'number' ? seg.endSec : curStart + 3.0;
-        const dur = Math.max(0.4, (typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0) ? seg.audioDurationSec : (curEnd - curStart));
+        const fallbackDur = getSegmentAudioDuration(seg, (typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0) ? seg.audioDurationSec : (curEnd - curStart));
+        const dur = Math.max(0.2, getSegmentTimelineDuration(seg, fallbackDur));
 
         const updated = [...scriptSegments];
         updated[segIdx] = {
@@ -447,13 +419,17 @@ function TimelineEditor({
           sourceEndSec: parseFloat(origEnd.toFixed(2)),
           ...(trackType === 'subs' ? { subTrackRow: trackRow, subTrackId: `subs-${trackRow + 1}`, userSubShifted: true } : { trackRow: trackRow, trackId: `voice-${trackRow + 1}` }),
           startSec: safeTime,
-          endSec: parseFloat((safeTime + dur).toFixed(2)),
-          duration: parseFloat(dur.toFixed(2)),
+          endSec: parseFloat((safeTime + dur).toFixed(3)),
+          duration: parseFloat(dur.toFixed(3)),
           start: formatMinSec(safeTime),
           end: formatMinSec(safeTime + dur),
           audioStartSec: safeTime,
-          audioEndSec: parseFloat((safeTime + dur).toFixed(2)),
-          audioDurationSec: parseFloat(dur.toFixed(2)),
+          audioEndSec: parseFloat((safeTime + dur).toFixed(3)),
+          audioDurationSec: parseFloat(dur.toFixed(3)),
+          audioDuration: parseFloat(dur.toFixed(3)),
+          ...(typeof seg.finalAudioDuration === 'number' || seg.audioUrl || seg.audioPath || seg.audioFile
+            ? { finalAudioDuration: parseFloat(dur.toFixed(3)) }
+            : {}),
           audioStart: formatMinSec(safeTime),
           audioEnd: formatMinSec(safeTime + dur),
           userShifted: true,
@@ -501,6 +477,8 @@ function TimelineEditor({
   const followSyncSkippedDueToEditingRef = useRef(false);
   const scriptSegmentsRef = useRef(scriptSegments);
   scriptSegmentsRef.current = scriptSegments;
+  const segmentRowsRef = useRef(segmentRows);
+  segmentRowsRef.current = segmentRows;
   const onSelectSegmentRef = useRef(onSelectSegment);
   onSelectSegmentRef.current = onSelectSegment;
   const lastUserSelectTimeRef = useRef(0);
@@ -739,15 +717,18 @@ function TimelineEditor({
   const onSelectClipRef = useRef(onSelectClip);
   onSelectClipRef.current = onSelectClip;
   const liveFollowBoundsRef = useRef(null);
+  const highlightedSegNodesRef = useRef([]);
 
   useEffect(() => {
     liveFollowBoundsRef.current = null;
+    highlightedSegNodesRef.current = [];
   }, [scriptSegments]);
 
   // Live 60fps playhead auto-follow: React.memo skips 5Hz currentTime prop ticks during playback
   // for 60fps smoothness, so subscribePlayhead drives edge-triggered clip highlights at segment boundaries.
   useEffect(() => {
     liveFollowBoundsRef.current = null;
+    highlightedSegNodesRef.current = [];
     if (!isPlaying || typeof subscribePlayhead !== 'function') return undefined;
 
     return subscribePlayhead((liveTime) => {
@@ -777,24 +758,41 @@ function TimelineEditor({
           lastPlayheadSegKeyRef.current = segKey;
           if (String(selectedSegmentIdRef.current) !== String(segKey)) {
             selectedSegmentIdRef.current = segKey;
-            // Direct DOM class swap during active playback: zero React re-renders of 4,300+ lines
-            // at every clip boundary (React selection & Inspector sync cleanly on pause).
+            // O(1) cached DOM class swap during active playback: avoids full-tree querySelectorAll scans
+            // and React re-renders at every clip boundary (React selection & Inspector sync cleanly on pause).
             const container = timelineBodyRef.current;
             if (container) {
-              const prevSelected = container.querySelectorAll('.voice-segment-block.selected, .subtitle-segment-block.selected');
-              for (let i = 0; i < prevSelected.length; i++) {
-                prevSelected[i].classList.remove('selected');
+              const prevCached = highlightedSegNodesRef.current;
+              if (prevCached.length > 0) {
+                for (let i = 0; i < prevCached.length; i++) {
+                  prevCached[i]?.classList?.remove('selected');
+                }
+              } else {
+                const prevSelected = container.querySelectorAll('.voice-segment-block.selected, .subtitle-segment-block.selected');
+                for (let i = 0; i < prevSelected.length; i++) {
+                  prevSelected[i].classList.remove('selected');
+                }
               }
               const escapedKey = String(segKey).replace(/["\\]/g, '\\$&');
               const nextSelected = container.querySelectorAll(`[data-seg-key="${escapedKey}"]`);
+              const nextNodes = [];
               for (let i = 0; i < nextSelected.length; i++) {
                 nextSelected[i].classList.add('selected');
+                nextNodes.push(nextSelected[i]);
               }
+              highlightedSegNodesRef.current = nextNodes;
             }
           }
         }
       } else {
-        liveFollowBoundsRef.current = null;
+        let nextSegStart = Infinity;
+        for (let i = 0; i < segs.length; i++) {
+          const { start: candStart } = resolveSegmentTimeBounds(segs[i]);
+          if (candStart > liveTime && candStart < nextSegStart) {
+            nextSegStart = candStart;
+          }
+        }
+        liveFollowBoundsRef.current = { start: liveTime, end: nextSegStart, segKey: null };
         lastPlayheadSegKeyRef.current = null;
       }
     });
@@ -1015,25 +1013,7 @@ function TimelineEditor({
     if (onSelectSegment) onSelectSegment(segKey);
     if (onSelectClip) onSelectClip(null);
 
-    const rawStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-      ? seg.audioStartSec 
-      : (typeof seg.startSec === 'number' && !isNaN(seg.startSec) ? seg.startSec : 0);
-    const slotStart = (typeof seg.startSec === 'number' && !isNaN(seg.startSec)) ? seg.startSec : rawStart;
-    const slotEnd = (typeof seg.endSec === 'number' && !isNaN(seg.endSec)) ? seg.endSec : slotStart + 3.0;
-    const slotSpan = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > rawStart)
-      ? (seg.audioEndSec - rawStart)
-      : (slotEnd > slotStart ? (slotEnd - slotStart) : 2.5);
-    const fallbackDur = (typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0) ? seg.audioDurationSec : slotSpan;
-    const audioDur = getSegmentTimelineDuration(
-      seg,
-      getSegmentAudioDuration(seg, fallbackDur)
-    );
-    const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
-    const rawEnd = (typeof seg.renderedEnd === 'number' && !isNaN(seg.renderedEnd) && seg.renderedEnd > rawStart)
-      ? seg.renderedEnd
-      : ((isTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec))
-        ? seg.audioEndSec 
-        : (rawStart + audioDur));
+    const { start: rawStart, end: rawEnd } = resolveVoiceSegmentEffectiveRange(seg, idx);
 
     if (mode === 'move' && onSeek && !isPlaying) {
       manualFocusLockRef.current = {
@@ -1060,6 +1040,7 @@ function TimelineEditor({
       currentEnd: rawEnd,
       hasMoved: false,
       hasMovedHorizontally: false,
+      hasVisitedOtherVoiceLane: false,
       lastDeltaX: 0,
     };
     dragStateRef.current = initialDrag;
@@ -1226,6 +1207,7 @@ function TimelineEditor({
         let voiceMinY = undefined;
         let voiceMaxY = undefined;
         let resolvedVoiceTargetRow = null;
+        let hasVisitedOtherVoiceLane = Boolean(dragState.hasVisitedOtherVoiceLane);
 
         // Highlight / hit-test target lane while dragging vertically (Strict lane type isolation)
         const elements = typeof document.elementsFromPoint === 'function'
@@ -1251,7 +1233,9 @@ function TimelineEditor({
         }
 
         if (dragState.itemType === 'audio') {
-          const curRow = segmentRows[dragState.index] ?? (scriptSegments?.[dragState.index]?.trackRow || 0);
+          const latestSegments = scriptSegmentsRef.current || scriptSegments || [];
+          const latestSegmentRows = segmentRowsRef.current || segmentRows || [];
+          const curRow = latestSegmentRows[dragState.index] ?? (latestSegments?.[dragState.index]?.trackRow || 0);
           const bounds = cachedVoiceLaneBoundsRef.current || measureVoiceLaneBounds(curRow);
 
           // Clamp drag ghost / preview strictly inside the voice lanes area (NEVER enters VIDEO track)
@@ -1284,6 +1268,10 @@ function TimelineEditor({
             laneHeight: bounds.laneHeight,
           });
 
+          if (resolvedVoiceTargetRow !== curRow) {
+            hasVisitedOtherVoiceLane = true;
+          }
+
           // Snap targets for VOICE clips are VOICE clips ONLY — NEVER video clip boundaries
           const voicePos = computeVoiceDragPosition({
             origStart: dragState.origStart,
@@ -1292,8 +1280,8 @@ function TimelineEditor({
             draggedIndex: dragState.index,
             curRow,
             targetRow: resolvedVoiceTargetRow,
-            scriptSegments: scriptSegments || [],
-            segmentRows,
+            scriptSegments: latestSegments,
+            segmentRows: latestSegmentRows,
             getSegEffectiveRange,
             snappingEnabled: snappingEnabledRef.current,
             shiftKey: Boolean(e.shiftKey),
@@ -1301,12 +1289,13 @@ function TimelineEditor({
             currentLiveTime: currentTimeRef.current || 0,
             deltaX: rawDeltaX,
             hasMovedHorizontally,
+            bypassedViaOtherLane: hasVisitedOtherVoiceLane,
           });
           newStart = voicePos.newStart;
           newEnd = voicePos.newEnd;
           currentSnapTime = voicePos.snapTime;
 
-          if (resolvedVoiceTargetRow === curRow && hasMovedHorizontally) {
+          if (resolvedVoiceTargetRow === curRow && !hasVisitedOtherVoiceLane && hasMovedHorizontally) {
             const { prevBound, nextBound } = voicePos;
             // Strict No-Overlap Clamp on the same track (Edge-to-edge ||)
             if (newStart < prevBound) {
@@ -1433,18 +1422,21 @@ function TimelineEditor({
             minVoiceY: voiceMinY,
             maxVoiceY: voiceMaxY,
             targetVoiceRow: resolvedVoiceTargetRow,
+            hasVisitedOtherVoiceLane,
           } : {}),
         };
       } else if (dragState.mode === 'trim-left') {
         let minAllowedStart = 0;
-        if (dragState.itemType === 'audio' && scriptSegments && scriptSegments.length > 0) {
-          const curRow = segmentRows[dragState.index] ?? (scriptSegments[dragState.index]?.trackRow || 0);
-          const hasAnyAudioRef = hasAnyRenderedVoiceAudio(scriptSegments);
-          for (let i = 0; i < scriptSegments.length; i++) {
+        const latestTrimLeftSegs = scriptSegmentsRef.current || scriptSegments || [];
+        const latestTrimLeftRows = segmentRowsRef.current || segmentRows || [];
+        if (dragState.itemType === 'audio' && latestTrimLeftSegs.length > 0) {
+          const curRow = latestTrimLeftRows[dragState.index] ?? (latestTrimLeftSegs[dragState.index]?.trackRow || 0);
+          const hasAnyAudioRef = hasAnyRenderedVoiceAudio(latestTrimLeftSegs);
+          for (let i = 0; i < latestTrimLeftSegs.length; i++) {
             if (i === dragState.index) continue;
-            const other = scriptSegments[i];
+            const other = latestTrimLeftSegs[i];
             if (!isRenderedVoiceCollisionSegment(other, hasAnyAudioRef)) continue;
-            const otherRow = segmentRows[i] ?? (other.trackRow || 0);
+            const otherRow = latestTrimLeftRows[i] ?? (other.trackRow || 0);
             if (otherRow !== curRow) continue;
             const range = getSegEffectiveRange(other, i);
             if (range.end <= dragState.origStart + 0.05 && range.end > minAllowedStart) {
@@ -1457,14 +1449,16 @@ function TimelineEditor({
         setDragState(dragStateRef.current);
       } else if (dragState.mode === 'trim-right') {
         let maxAllowedEnd = Infinity;
-        if (dragState.itemType === 'audio' && scriptSegments && scriptSegments.length > 0) {
-          const curRow = segmentRows[dragState.index] ?? (scriptSegments[dragState.index]?.trackRow || 0);
-          const hasAnyAudioRef = hasAnyRenderedVoiceAudio(scriptSegments);
-          for (let i = 0; i < scriptSegments.length; i++) {
+        const latestTrimRightSegs = scriptSegmentsRef.current || scriptSegments || [];
+        const latestTrimRightRows = segmentRowsRef.current || segmentRows || [];
+        if (dragState.itemType === 'audio' && latestTrimRightSegs.length > 0) {
+          const curRow = latestTrimRightRows[dragState.index] ?? (latestTrimRightSegs[dragState.index]?.trackRow || 0);
+          const hasAnyAudioRef = hasAnyRenderedVoiceAudio(latestTrimRightSegs);
+          for (let i = 0; i < latestTrimRightSegs.length; i++) {
             if (i === dragState.index) continue;
-            const other = scriptSegments[i];
+            const other = latestTrimRightSegs[i];
             if (!isRenderedVoiceCollisionSegment(other, hasAnyAudioRef)) continue;
-            const otherRow = segmentRows[i] ?? (other.trackRow || 0);
+            const otherRow = latestTrimRightRows[i] ?? (other.trackRow || 0);
             if (otherRow !== curRow) continue;
             const range = getSegEffectiveRange(other, i);
             if (range.start >= dragState.origEnd - 0.05 && range.start < maxAllowedEnd) {
@@ -1593,15 +1587,18 @@ function TimelineEditor({
           ? (e.clientY - activeDrag.startY)
           : (activeDrag.currentY || 0);
 
-        if ((activeDrag.itemType === 'audio' || activeDrag.itemType === 'subtitle') && onUpdateSegments && scriptSegments) {
-          const segIdx = scriptSegments.findIndex((s, i) => 
+        const latestDropSegments = scriptSegmentsRef.current || scriptSegments;
+        const latestDropSegmentRows = segmentRowsRef.current || segmentRows || [];
+        const latestUpdateSegments = onUpdateSegmentsRef.current || onUpdateSegments;
+        if ((activeDrag.itemType === 'audio' || activeDrag.itemType === 'subtitle') && latestUpdateSegments && latestDropSegments) {
+          const segIdx = latestDropSegments.findIndex((s, i) =>
             (s._uid && activeDrag.id && String(s._uid) === String(activeDrag.id)) ||
             (s.id !== undefined && s.id !== null && activeDrag.id !== undefined && activeDrag.id !== null && String(s.id) === String(activeDrag.id)) ||
             i === activeDrag.index
           );
-          const seg = segIdx >= 0 ? scriptSegments[segIdx] : null;
+          const seg = segIdx >= 0 ? latestDropSegments[segIdx] : null;
           if (seg) {
-            const curSegRow = segmentRows[segIdx] ?? (seg.trackRow || 0);
+            const curSegRow = latestDropSegmentRows[segIdx] ?? (seg.trackRow || 0);
             let finalTargetRow = curSegRow;
 
             if (activeDrag.itemType === 'audio') {
@@ -1633,43 +1630,49 @@ function TimelineEditor({
               }
             }
 
-            const currentState = { videoClips: videoClips || [], segments: scriptSegments };
+            const currentState = { videoClips: videoClipsRef.current || videoClips || [], segments: latestDropSegments };
             const segKey = seg._uid || seg.id || activeDrag.id;
 
             if (activeDrag.mode === 'move') {
               let resolvedDropStart = activeDrag.currentStart;
-              if (
-                activeDrag.itemType === 'audio' &&
-                finalTargetRow !== activeDrag.targetVoiceRow
-              ) {
+              if (activeDrag.itemType === 'audio') {
+                const dropPps = ppsRef.current || 45;
+                const finalDeltaX = (typeof e?.clientX === 'number' && typeof activeDrag.startX === 'number')
+                  ? (e.clientX - activeDrag.startX)
+                  : (activeDrag.lastDeltaX ?? 0);
+                const dropHasMovedHorizontally = Boolean(activeDrag.hasMovedHorizontally || Math.abs(finalDeltaX) >= 3);
+                const rawDropProposedStart = dropHasMovedHorizontally
+                  ? Math.max(0, activeDrag.origStart + (finalDeltaX / dropPps))
+                  : activeDrag.origStart;
                 const dropPos = computeVoiceDragPosition({
                   origStart: activeDrag.origStart,
                   origEnd: activeDrag.origEnd,
-                  proposedStart: activeDrag.hasMovedHorizontally
-                    ? activeDrag.currentStart
-                    : activeDrag.origStart,
+                  proposedStart: rawDropProposedStart,
                   draggedIndex: segIdx,
                   curRow: curSegRow,
                   targetRow: finalTargetRow,
-                  scriptSegments: scriptSegments || [],
-                  segmentRows,
+                  scriptSegments: latestDropSegments,
+                  segmentRows: latestDropSegmentRows,
                   getSegEffectiveRange,
                   snappingEnabled: snappingEnabledRef.current,
                   shiftKey: Boolean(e?.shiftKey),
-                  pps: ppsRef.current || 45,
+                  pps: dropPps,
                   currentLiveTime: currentTimeRef.current || 0,
-                  deltaX: activeDrag.lastDeltaX ?? 0,
-                  hasMovedHorizontally: Boolean(activeDrag.hasMovedHorizontally),
+                  deltaX: finalDeltaX,
+                  hasMovedHorizontally: dropHasMovedHorizontally,
+                  bypassedViaOtherLane: Boolean(activeDrag.hasVisitedOtherVoiceLane),
                 });
                 resolvedDropStart = dropPos.newStart;
               }
-              const newStart = Math.max(0, parseFloat(resolvedDropStart.toFixed(2)));
-              // Enforce strict no-overlap clamp on final target row via moveClipOp
+              const newStart = Math.max(0, parseFloat(resolvedDropStart.toFixed(3)));
+              // Enforce strict no-overlap clamp on final target row via moveClipOp (auto-clamps cleanly on edge rounding)
               const opResult = moveClipOp(currentState, {
                 clipId: segKey,
                 newStart,
                 trackRow: finalTargetRow,
                 subTrackRow: activeDrag.itemType === 'subtitle' ? finalSubTargetRow : undefined,
+                segmentRows: activeDrag.itemType === 'audio' ? latestDropSegmentRows : null,
+                clampOnOverlap: activeDrag.itemType === 'audio',
               });
 
               if (opResult.applied) {
@@ -1684,7 +1687,7 @@ function TimelineEditor({
                   ? droppedSeg.audioStartSec
                   : newStart;
                 const wasPlayingOnDrop = Boolean(isPlayingRef.current || (videoRef?.current && !videoRef.current.paused));
-                onUpdateSegments(opResult.state.segments, false, false);
+                latestUpdateSegments(opResult.state.segments, false, false);
                 if (!wasPlayingOnDrop && onSeek && typeof droppedStart === 'number') {
                   manualFocusLockRef.current = {
                     segKey,
@@ -1718,7 +1721,7 @@ function TimelineEditor({
               });
 
               if (opResult.applied) {
-                onUpdateSegments(opResult.state.segments, false, true);
+                latestUpdateSegments(opResult.state.segments, false, true);
               } else if (opResult.reason) {
                 console.warn('[trimClip]', opResult.reason);
                 if (typeof window !== 'undefined') {
@@ -2108,6 +2111,9 @@ function TimelineEditor({
               const computedTlTime = cStart + Math.max(0, smoothSrcTime - sStart);
               tlTime = Math.max(rafLastMappedTimeRef.current || 0, computedTlTime);
               rafLastMappedTimeRef.current = tlTime;
+            } else if (Number.isFinite(rafLastMappedTimeRef.current) && rafLastMappedTimeRef.current > 0) {
+              // Hold last mapped timeline time across micro-gaps so edited multi-clip timelines never spike to raw source time
+              tlTime = rafLastMappedTimeRef.current;
             }
           }
 
@@ -2600,7 +2606,8 @@ export default React.memo(TimelineEditor, (prev, next) => {
       prev.timelineFocusRequest === next.timelineFocusRequest &&
       prev.framingKeyframes === next.framingKeyframes &&
       prev.bgmAudioUrl === next.bgmAudioUrl &&
-      prev.isDemucsDone === next.isDemucsDone
+      prev.isDemucsDone === next.isDemucsDone &&
+      prev.mutedTracks === next.mutedTracks
     );
   }
   return false;

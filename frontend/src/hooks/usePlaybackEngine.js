@@ -56,7 +56,7 @@ export function usePlaybackEngine(params) {
 
     const tick = () => {
       const v = videoRef?.current;
-      if (v && !v.paused && !v.ended) {
+      if (v && !v.paused && !v.ended && !v.seeking && v.readyState >= 2) {
         const rawMediaTime = Number.isFinite(v.currentTime) ? v.currentTime : 0;
         let nextTimelineTime = rawMediaTime;
         const clips = videoClipsRef.current;
@@ -69,13 +69,24 @@ export function usePlaybackEngine(params) {
             nextTimelineTime = Math.max(lastMappedTlTimeRef.current || 0, mapped);
             lastMappedTlTimeRef.current = nextTimelineTime;
             const curC = clips[curIdx];
-            if (!(curC && nextTimelineTime >= (curC.start ?? 0) - 0.01 && nextTimelineTime < (curC.end ?? 0))) {
-              const nextIdx = clips.findIndex((c) => c && nextTimelineTime >= (c.start ?? 0) - 0.01 && nextTimelineTime < (c.end ?? 0));
-              if (nextIdx !== -1) lastMappedIdxRef.current = nextIdx;
+            if (!(curC && nextTimelineTime >= (curC.start ?? 0) - 0.005 && nextTimelineTime < (curC.end ?? 0))) {
+              // O(1) forward neighbor check across contiguous clips before falling back to linear scan
+              const nextC = curIdx + 1 < clips.length ? clips[curIdx + 1] : null;
+              if (nextC && nextTimelineTime >= (nextC.start ?? 0) - 0.005 && nextTimelineTime < (nextC.end ?? 0)) {
+                lastMappedIdxRef.current = curIdx + 1;
+              } else {
+                const nextIdx = clips.findIndex((c) => c && nextTimelineTime >= (c.start ?? 0) - 0.005 && nextTimelineTime < (c.end ?? 0));
+                if (nextIdx !== -1) lastMappedIdxRef.current = nextIdx;
+              }
             }
+          } else if (Number.isFinite(lastMappedTlTimeRef.current)) {
+            // Hold last valid mapped timeline time across micro-gaps instead of spiking to raw source time
+            nextTimelineTime = lastMappedTlTimeRef.current;
           }
         }
-        notifySubscribers(nextTimelineTime);
+        if (Math.abs(nextTimelineTime - (playheadTimeRef.current ?? -1)) >= 0.0005) {
+          notifySubscribers(nextTimelineTime);
+        }
       }
       rafIdRef.current = requestAnimationFrame(tick);
     };

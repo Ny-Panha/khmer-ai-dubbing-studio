@@ -265,6 +265,24 @@ function getEpisodeSegments(ep) {
 }
 
 /**
+ * Keep `isMuted` and `muted` synchronized on videoClips without mutating clips that omit mute flags.
+ * @param {Array} clips
+ * @returns {{ clips: Array, changed: boolean }}
+ */
+function normalizeVideoClipsMuteFlags(clips) {
+  let changed = false;
+  const next = clips.map((clip) => {
+    if (!clip || typeof clip !== 'object') return clip;
+    if (clip.isMuted === undefined && clip.muted === undefined) return clip;
+    const mutedVal = Boolean(clip.isMuted === true || clip.muted === true);
+    if (clip.isMuted === mutedVal && clip.muted === mutedVal) return clip;
+    changed = true;
+    return { ...clip, isMuted: mutedVal, muted: mutedVal };
+  });
+  return { clips: changed ? next : clips, changed };
+}
+
+/**
  * Normalizes an episode object at read/write boundary.
  * Populates canonical fields (`videoUrl`, `videoPath`, `fullAudioUrl`, `bgmAudioUrl`, `cleanBgmPath`,
  * `separationPreset`, `audioGenerated`, `audioOutdated`, `isDemucsDone`) and normalizes segments
@@ -340,6 +358,11 @@ function normalizeEpisode(raw = {}, options = {}) {
     delete next.scriptSegments;
   }
 
+  if (Array.isArray(raw.videoClips)) {
+    const resClips = normalizeVideoClipsMuteFlags(raw.videoClips);
+    if (resClips.changed) next.videoClips = resClips.clips;
+  }
+
   return next;
 }
 
@@ -401,6 +424,11 @@ function normalizeEpisodeForStorage(raw) {
       segments: raw.scriptSegments.filter((s) => s && typeof s === 'object').map(normalizeSegmentForStorage),
     };
     delete next.scriptSegments;
+  }
+
+  if (Array.isArray(raw.videoClips)) {
+    const resClips = normalizeVideoClipsMuteFlags(raw.videoClips);
+    if (resClips.changed) next.videoClips = resClips.clips;
   }
 
   return next;

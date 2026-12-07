@@ -2,6 +2,7 @@ import { useRef } from 'react';
 import {
   generateSingleSegmentAudio,
   updateSegmentSpeedApi,
+  autoFitSpeechSpeedApi,
   persistTimelineOperationApi,
 } from '../../services/api';
 import {
@@ -28,9 +29,84 @@ import {
   applyPersistedSpeedResultToSegments,
   buildSpeedRegenCommittedSegment,
   applyGlobalSpeedToSegments,
+  computeSingleClipAutoFitLocally,
 } from './clipSpeedHelpers';
 
 const nowTimestamp = () => Date.now();
+
+export function resolveAutoFitTotalDuration({
+  videoRef = null,
+  duration = 0,
+  videoMetadata = null,
+  selectedVideo = null,
+  activeEpisode = null,
+  activeSeries = null,
+  episodeId = null,
+  scriptData = null,
+} = {}) {
+  const resolvedEpisode = activeEpisode || (
+    Array.isArray(activeSeries?.episodes) && episodeId != null
+      ? activeSeries.episodes.find((ep) => String(ep?.id) === String(episodeId))
+      : null
+  );
+  const candidates = [
+    videoRef?.current?.duration,
+    duration,
+    videoMetadata?.duration,
+    selectedVideo?.duration,
+    selectedVideo?.durationSec,
+    resolvedEpisode?.duration,
+    resolvedEpisode?.durationSec,
+    resolvedEpisode?.videoDuration,
+    resolvedEpisode?.videoMetadata?.duration,
+    resolvedEpisode?.video?.duration,
+    resolvedEpisode?.video?.durationSec,
+    scriptData?.totalDuration,
+    scriptData?.videoDuration,
+    scriptData?.duration,
+  ];
+  for (const cand of candidates) {
+    const num = Number(cand);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return 0;
+}
+
+export function wasSegmentModifiedSinceSnapshot(curSeg, prevLocal) {
+  if (!curSeg || !prevLocal) return false;
+  return Boolean(
+    curSeg.startSec !== prevLocal.startSec ||
+    curSeg.endSec !== prevLocal.endSec ||
+    curSeg.audioStartSec !== prevLocal.audioStartSec ||
+    curSeg.audioEndSec !== prevLocal.audioEndSec ||
+    curSeg.audioDurationSec !== prevLocal.audioDurationSec ||
+    curSeg.audioOffset !== prevLocal.audioOffset ||
+    Boolean(curSeg.audioTrimmed) !== Boolean(prevLocal.audioTrimmed) ||
+    Boolean(curSeg.userTrimmed) !== Boolean(prevLocal.userTrimmed) ||
+    curSeg.trackRow !== prevLocal.trackRow ||
+    curSeg.trackId !== prevLocal.trackId ||
+    Boolean(curSeg.userShifted) !== Boolean(prevLocal.userShifted) ||
+    curSeg.subTrackRow !== prevLocal.subTrackRow ||
+    curSeg.speed !== prevLocal.speed ||
+    curSeg.appliedSpeed !== prevLocal.appliedSpeed ||
+    Boolean(curSeg.userCustomSpeed) !== Boolean(prevLocal.userCustomSpeed) ||
+    Boolean(curSeg.muted) !== Boolean(prevLocal.muted) ||
+    Boolean(curSeg.isMuted) !== Boolean(prevLocal.isMuted) ||
+    curSeg.khmer !== prevLocal.khmer ||
+    curSeg.khmerText !== prevLocal.khmerText ||
+    curSeg.text !== prevLocal.text ||
+    curSeg.translatedText !== prevLocal.translatedText ||
+    curSeg.chinese !== prevLocal.chinese ||
+    curSeg.originalChineseText !== prevLocal.originalChineseText ||
+    curSeg.speaker !== prevLocal.speaker ||
+    curSeg.voiceId !== prevLocal.voiceId
+  );
+}
+
+function getSegmentIdentityKey(seg, fallbackIdx = -1) {
+  const key = firstTruthy(seg?._uid, seg?.id, seg?.segmentId);
+  return key !== null && key !== undefined && key !== '' ? String(key) : `idx:${fallbackIdx}`;
+}
 
 function resolveNormalizedSpeed(newSpeed) {
   const numericSpeed = Number(newSpeed);
@@ -118,8 +194,16 @@ export function useClipSpeedAndAutoFit({
   scriptDataRef,
   voiceSettings,
   setVoiceSettings,
+  videoRef = null,
+  selectedVideo = null,
+  videoMetadata = null,
+  duration = 0,
   seriesId,
   episodeId,
+  activeEpisode = null,
+  activeSeries = null,
+  regenScope = null,
+  activeRegenScopeRef = null,
   audioGenerated,
   setAudioGenerated,
   setAudioOutdated,
@@ -412,8 +496,145 @@ export function useClipSpeedAndAutoFit({
     setVoiceSettings(newSettings);
   };
 
+  const handleAutoFitSegment = async (segIdOrIndex, targetIndex = null) => {
+    const currentScript = scriptDataRef.current || scriptData;
+    const currentSegments = currentScript?.segments;
+    if (!Array.isArray(currentSegments) || currentSegments.length === 0) return null;
+    const segIdx = resolveSegmentIndex(currentSegments, segIdOrIndex, targetIndex);
+    if (segIdx === -1) return null;
+
+    const targetSeg = currentSegments[segIdx];
+    const totalDuration = resolveAutoFitTotalDuration({
+      videoRef,
+      duration,
+      videoMetadata,
+      selectedVideo,
+      activeEpisode,
+      activeSeries,
+      episodeId,
+      scriptData: currentScript,
+    });
+    const localRes = computeSingleClipAutoFitLocally(currentSegments, segIdx, {
+      maxSpeed: 1.5,
+      totalDuration,
+    });
+    if (!localRes.changed || !localRes.fittedSegment) return null;
+
+    const requestScope = regenScope;
+    const updatedAt = nowTimestamp();
+    scriptDataRef.current = { ...currentScript, segments: localRes.segments, updatedAt };
+    setScriptData((prev) => (prev ? { ...prev, segments: localRes.segments, updatedAt } : prev));
+    invalidateRendered();
+    setAudioGenerated(true);
+    setFullAudioUrl(null);
+    setFullAudioPath(null);
+    setAudioOutdated(true);
+
+    if (seriesId && episodeId) {
+      saveTimelineOperationToLocalStorage(seriesId, episodeId, { segments: localRes.segments, updatedAt });
+      try {
+        const targetId = String(targetSeg.id ?? segIdx);
+        const res = await autoFitSpeechSpeedApi({
+          seriesId,
+          episodeId,
+          maxSpeed: 1.5,
+          targetSegmentIds: [targetId],
+          segments: localRes.segments,
+          totalDuration,
+        });
+        if (activeRegenScopeRef && requestScope !== null && activeRegenScopeRef.current !== requestScope) {
+          return localRes.fittedSegment;
+        }
+        if (res?.success && Array.isArray(res.segments) && res.segments.length === localRes.segments.length) {
+          const latestScript = scriptDataRef.current;
+          const latestSegments = Array.isArray(latestScript?.segments) ? latestScript.segments : null;
+          const hasStructuralConcurrentEdit = Boolean(
+            latestScript &&
+            latestScript.updatedAt !== updatedAt &&
+            latestSegments &&
+            latestSegments.length !== res.segments.length
+          );
+          const hasConcurrentEdit = Boolean(
+            latestScript &&
+            latestScript.updatedAt !== updatedAt &&
+            latestSegments &&
+            latestSegments.length === res.segments.length
+          );
+
+          if (hasStructuralConcurrentEdit) {
+            const targetKey = getSegmentIdentityKey(targetSeg, segIdx);
+            const prevLocalTarget = localRes.segments[segIdx];
+            const fittedTarget = res.segments[segIdx];
+            const remerged = latestSegments.map((curSeg, idx) => {
+              if (getSegmentIdentityKey(curSeg, idx) !== targetKey) return curSeg;
+              return wasSegmentModifiedSinceSnapshot(curSeg, prevLocalTarget)
+                ? curSeg
+                : { ...curSeg, ...fittedTarget };
+            });
+            const syncedAt = nowTimestamp();
+            scriptDataRef.current = { ...latestScript, segments: remerged, updatedAt: syncedAt };
+            setScriptData((prev) => (prev ? { ...prev, segments: remerged, updatedAt: syncedAt } : prev));
+            setAudioOutdated(true);
+            saveTimelineOperationToLocalStorage(seriesId, episodeId, { segments: remerged, updatedAt: syncedAt });
+            persistTimelineOperationApi({
+              seriesId,
+              episodeId,
+              operation: 'update_segments',
+              segments: remerged,
+              updatedAt: syncedAt,
+            }).catch((persistErr) => {
+              console.warn('[useAudioDubbing] Failed to re-persist concurrent edits after Auto-Fit:', persistErr?.message || persistErr);
+            });
+            return remerged.find((s, idx) => getSegmentIdentityKey(s, idx) === targetKey) || localRes.fittedSegment;
+          }
+
+          let anySegmentModifiedByUser = false;
+          const mergedSegments = hasConcurrentEdit
+            ? latestSegments.map((curSeg, i) => {
+                const prevLocal = localRes.segments[i];
+                const wasModifiedByUser = wasSegmentModifiedSinceSnapshot(curSeg, prevLocal);
+                if (wasModifiedByUser) {
+                  anySegmentModifiedByUser = true;
+                }
+                if (i === segIdx) {
+                  return wasModifiedByUser ? curSeg : { ...curSeg, ...res.segments[i] };
+                }
+                return wasModifiedByUser ? curSeg : res.segments[i];
+              })
+            : res.segments;
+          const syncedAt = nowTimestamp();
+          scriptDataRef.current = { ...(latestScript || currentScript), segments: mergedSegments, updatedAt: syncedAt };
+          setScriptData((prev) => (prev ? { ...prev, segments: mergedSegments, updatedAt: syncedAt } : prev));
+          if (!hasConcurrentEdit && res.fullAudioUrl) {
+            setFullAudioUrl(res.fullAudioUrl);
+            setAudioOutdated(false);
+          } else if (anySegmentModifiedByUser) {
+            setAudioOutdated(true);
+          }
+          saveTimelineOperationToLocalStorage(seriesId, episodeId, { segments: mergedSegments, updatedAt: syncedAt });
+          if (anySegmentModifiedByUser) {
+            persistTimelineOperationApi({
+              seriesId,
+              episodeId,
+              operation: 'update_segments',
+              segments: mergedSegments,
+              updatedAt: syncedAt,
+            }).catch((persistErr) => {
+              console.warn('[useAudioDubbing] Failed to re-persist concurrent edits after Auto-Fit:', persistErr?.message || persistErr);
+            });
+          }
+          return mergedSegments[segIdx];
+        }
+      } catch (err) {
+        console.warn('[useAudioDubbing] Single-clip Auto-Fit persist notice:', err?.message || err);
+      }
+    }
+    return localRes.fittedSegment;
+  };
+
   return {
     handleUpdateSegmentSpeed,
+    handleAutoFitSegment,
     handleUpdateVoiceSettings,
   };
 }

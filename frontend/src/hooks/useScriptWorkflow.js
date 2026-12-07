@@ -340,7 +340,16 @@ export function useScriptWorkflow({
           const rawSegs = response.data.segments || [];
           const existingBgReg = seriesGlossary?.seriesSpeakerMap || {};
           const bgRegistry = buildSpeakerRegistry(rawSegs, existingBgReg);
-          const bgSegsWithVoices = applySpeakerVoiceToSegments(rawSegs, bgRegistry);
+          const bgSegsWithVoices = applySpeakerVoiceToSegments(rawSegs, bgRegistry).map((seg) => {
+            if (!seg || typeof seg !== 'object') return seg;
+            const hasOwnAudio = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile) && seg.audioGenerated !== false;
+            if (hasOwnAudio || seg.skipTTS || seg.skipTts || seg.ttsStatus === 'skipped_non_speech' || seg.ttsStatus === 'empty_text') {
+              return seg;
+            }
+            const hasText = Boolean(String(seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || '').trim());
+            return hasText ? { ...seg, audioOutdated: true, ttsStatus: seg.ttsStatus || 'pending' } : seg;
+          });
+          const hasBgVoiced = bgSegsWithVoices.some((seg) => Boolean(seg?.audioUrl || seg?.audioPath || seg?.audioFile) && seg?.audioGenerated !== false);
           onSaveEpisodeBackground(targetEpisodeId, {
             scriptData: {
               ...response.data,
@@ -353,6 +362,13 @@ export function useScriptWorkflow({
               updatedAt: Date.now(),
             },
             speakerRegistry: bgRegistry,
+            ...(!hasBgVoiced ? {
+              audioGenerated: false,
+              hasAudio: false,
+              audioOutdated: true,
+              fullAudioUrl: null,
+              fullAudioPath: null,
+            } : {}),
             renderedVideo: null,
             renderInvalidatedAt: Date.now(),
           });
@@ -383,7 +399,19 @@ export function useScriptWorkflow({
         ? speakerRegistry
         : (seriesGlossary?.seriesSpeakerMap || {});
       const freshRegistry = buildSpeakerRegistry(rawSegments, existingReg);
-      const segmentsWithVoices = applySpeakerVoiceToSegments(rawSegments, freshRegistry);
+      const hadPriorEpisodeAudio = Boolean(
+        scriptData?.segments?.some((s) => s && (s.audioUrl || s.audioPath || s.audioFile || s.audioGenerated))
+      );
+      const hasAnyNewVoiced = rawSegments.some(
+        (s) => s && Boolean(s.audioUrl || s.audioPath || s.audioFile) && s.audioGenerated !== false
+      );
+      const shouldMarkOutdated = Boolean(!hasAnyNewVoiced && (hadPriorEpisodeAudio || returnedData?.audioOutdated));
+      const segmentsWithVoices = applySpeakerVoiceToSegments(rawSegments, freshRegistry).map((seg) => {
+        if (!shouldMarkOutdated || !seg || typeof seg !== 'object') return seg;
+        if (seg.skipTTS || seg.skipTts || seg.ttsStatus === 'skipped_non_speech' || seg.ttsStatus === 'empty_text') return seg;
+        const hasText = Boolean(String(seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || '').trim());
+        return hasText ? { ...seg, audioOutdated: true, ttsStatus: seg.ttsStatus || 'pending' } : seg;
+      });
 
       const validatedScript = {
         ...returnedData,
@@ -404,7 +432,7 @@ export function useScriptWorkflow({
         setSpeakerRegistry(freshRegistry);
         setScriptData(sanitizeScriptData(validatedScript));
         setAudioGenerated(false);
-        setAudioOutdated(false);
+        setAudioOutdated(shouldMarkOutdated);
         setFullAudioPath(null);
         setFullAudioUrl(null);
 

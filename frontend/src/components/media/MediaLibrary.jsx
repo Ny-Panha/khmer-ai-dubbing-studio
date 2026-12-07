@@ -4,6 +4,8 @@ import { uploadVideoFile } from '../../services/api';
 import { parseTimeToSeconds, parseTimestampToSeconds, formatMinSec } from '../../utils/timestampUtils';
 import { deleteSegment as deleteSegmentOp } from '../../utils/timelineOps';
 import { filterScriptSegments } from '../../utils/scriptSearchUtils';
+import { shouldApplyRealtimeInnerThoughtReverb } from '../../utils/voiceCacheUtils';
+import { createInnerThoughtEffectChain } from '../../utils/webAudioScheduler';
 
 import MediaUploadTab from './MediaUploadTab';
 import DubbingModeTab from './DubbingModeTab';
@@ -94,15 +96,28 @@ function MediaLibrary({
   const [showImportModal, setShowImportModal] = useState(false);
   const [pendingUploadFile, setPendingUploadFile] = useState(null);
   const audioRef = useRef(null);
+  const audioEffectRef = useRef({ ctx: null, source: null, chain: null });
+
+  const releaseLineAudioEffect = useCallback(() => {
+    const eff = audioEffectRef.current;
+    if (!eff) return;
+    try { eff.source?.disconnect(); } catch (_) {}
+    try { eff.chain?.disconnect(); } catch (_) {}
+    if (eff.ctx && typeof eff.ctx.close === 'function' && eff.ctx.state !== 'closed') {
+      eff.ctx.close().catch(() => {});
+    }
+    audioEffectRef.current = { ctx: null, source: null, chain: null };
+  }, []);
 
   useEffect(() => {
     return () => {
+      releaseLineAudioEffect();
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current.removeAttribute('src');
       }
     };
-  }, []);
+  }, [releaseLineAudioEffect]);
 
   const executeUpload = async (file, targetEpId) => {
     setIsUploading(true);
@@ -295,23 +310,66 @@ function MediaLibrary({
     if (!url) return;
     if (playingSegmentId === segId && audioRef.current && !audioRef.current.paused) {
       audioRef.current.pause();
+      releaseLineAudioEffect();
       setPlayingSegmentId(null);
       return;
     }
+    releaseLineAudioEffect();
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.removeAttribute('src');
     }
     const a = new Audio(url);
+    a.crossOrigin = 'anonymous';
     audioRef.current = a;
     setPlayingSegmentId(segId);
+
+    const matchedSeg = Array.isArray(scriptData?.segments)
+      ? scriptData.segments.find((s) => String(s?.id) === String(segId) || String(s?._uid) === String(segId) || s?.audioUrl === url)
+      : null;
+    if (shouldApplyRealtimeInnerThoughtReverb(matchedSeg, url) && typeof window !== 'undefined') {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        try {
+          const ctx = new AudioCtx();
+          const attachChain = () => {
+            if (audioRef.current !== a || audioEffectRef.current.source || ctx.state !== 'running') return;
+            try {
+              const source = ctx.createMediaElementSource(a);
+              const chain = createInnerThoughtEffectChain(ctx, ctx.destination, matchedSeg?.effectConfig || null);
+              if (chain) {
+                source.connect(chain.input);
+                audioEffectRef.current = { ctx, source, chain };
+              } else {
+                source.connect(ctx.destination);
+                audioEffectRef.current = { ctx, source, chain: null };
+              }
+            } catch (_err) {}
+          };
+          audioEffectRef.current = { ctx, source: null, chain: null };
+          if (ctx.state === 'running') {
+            attachChain();
+          } else if (typeof ctx.resume === 'function') {
+            ctx.resume().then(attachChain).catch(() => {});
+          }
+        } catch (_err) {}
+      }
+    }
+
     a.play().catch((err) => {
       if (err.name !== 'AbortError') console.warn('Line play error:', err);
+      releaseLineAudioEffect();
       setPlayingSegmentId(null);
     });
-    a.onended = () => setPlayingSegmentId(null);
-    a.onerror = () => setPlayingSegmentId(null);
-  }, [playingSegmentId]);
+    a.onended = () => {
+      releaseLineAudioEffect();
+      setPlayingSegmentId(null);
+    };
+    a.onerror = () => {
+      releaseLineAudioEffect();
+      setPlayingSegmentId(null);
+    };
+  }, [playingSegmentId, releaseLineAudioEffect, scriptData?.segments]);
 
   const filteredSegments = useMemo(() => {
     if (!scriptData?.segments) return EMPTY_SEGMENTS;

@@ -6,6 +6,7 @@ import {
 import { segmentsToBridgeCues, cuesToSrtString } from '../../utils/chatgptSrtBridge';
 import { formatTimecode } from '../../utils/timestampUtils';
 import {
+  hasEpisodeVideo,
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
   checkEpisodeHasAnyVoiceAudio,
@@ -13,6 +14,7 @@ import {
   checkEpisodeHasAutoFitReady,
   checkEpisodeHasCompactReady,
   getEpisodeSegmentCount,
+  getEpisodeMissingAudioCount,
   getEpisodeGenderCounts,
   getEpisodeBrokenSummary,
   isEpisodeOcrOnlyPending,
@@ -95,7 +97,7 @@ function BatchEpisodeCard({
 }) {
   const activeJob = jobsByEpisodeId.get(ep.id);
   const hasScript = checkEpisodeHasScript(ep);
-  const hasVideo = Boolean(ep.video || ep.videoFile || ep.sourceVideoPath);
+  const hasVideo = hasEpisodeVideo(ep);
   const isSelected = selectedEpIds.has(ep.id);
   const isRunnerRepairActive = runnerStates?.repair?.status === 'running' && runnerStates?.repair?.currentEpId === ep.id;
   const isRunnerRepairQueued = runnerStates?.repair?.status === 'running' &&
@@ -175,16 +177,11 @@ function BatchEpisodeCard({
   const isAutoFitted = Boolean(hasAnyVoiceForAutoFit && checkEpisodeHasAutoFitReady(ep));
   const isAudioOutdated = Boolean(ep.audioOutdated && !isAudioReady);
   const isCompactDone = Boolean(checkEpisodeHasCompactReady(ep));
-  const segsForAudioCount = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
-  const actualMissingAudioCount = segsForAudioCount.filter((s) => {
-    if (!s || typeof s !== 'object') return false;
-    const hasOwnAudio = Boolean(s.audioUrl || s.audioPath || s.audioFile);
-    if (s.ttsStatus === 'skipped_non_speech' && !hasOwnAudio) return false;
-    return !hasOwnAudio || Boolean(s.audioOutdated) || s.ttsStatus === 'error' || s.ttsStatus === 'failed' || Boolean(s._failed);
-  }).length;
-  const missingAudioCount = epBrokenScan.voiceBrokenCount > 0
-    ? epBrokenScan.voiceBrokenCount
-    : (isAudioReady ? 0 : (actualMissingAudioCount > 0 ? actualMissingAudioCount : (segmentCount || 0)));
+  const missingAudioCount = getEpisodeMissingAudioCount(ep, {
+    isAudioReady,
+    epBrokenScan,
+    segmentCount,
+  });
 
   const completedStepsCount =
     (hasScript && epBrokenScan.textBrokenCount === 0 ? 1 : 0) +

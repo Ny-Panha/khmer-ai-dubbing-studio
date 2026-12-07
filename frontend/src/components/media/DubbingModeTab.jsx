@@ -254,11 +254,13 @@ export default function DubbingModeTab({
     }
     const videoRefName = selectedVideo?.videoUrl || selectedVideo?.filePath || selectedVideo?.fileName || selectedVideo?.name;
     if (!videoRefName) return;
+    const statusSeriesId = activeSeries?.id || selectedVideo?.seriesId || null;
+    const statusEpisodeId = activeEpisode?.id || selectedVideo?.episodeId || null;
 
     fetch('/api/audio/separation-status', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ videoPath: videoRefName }),
+      body: JSON.stringify({ videoPath: videoRefName, seriesId: statusSeriesId, episodeId: statusEpisodeId }),
     })
       .then((res) => res.json())
       .then((data) => {
@@ -269,7 +271,7 @@ export default function DubbingModeTab({
         }
       })
       .catch(() => setIsCleanBgReady(false));
-  }, [selectedVideo]);
+  }, [selectedVideo, activeSeries?.id, activeEpisode?.id]);
 
   const handleStartDemucsSeparation = async () => {
     if (!selectedVideo || isSeparatingAudio) return;
@@ -286,7 +288,7 @@ export default function DubbingModeTab({
     try {
       const pollDemucsProgress = async () => {
         try {
-          const pRes = await fetch(`/api/audio/separation-progress?videoPath=${encodeURIComponent(videoRefName)}`);
+          const pRes = await fetch(`/api/audio/separation-progress?videoPath=${encodeURIComponent(videoRefName)}&seriesId=${encodeURIComponent(progressSeriesId)}&episodeId=${encodeURIComponent(progressEpisodeId)}`);
           return await pRes.json();
         } catch (_) { return null; }
       };
@@ -361,7 +363,12 @@ export default function DubbingModeTab({
               const statusRes = await fetch('/api/audio/separation-status', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ videoPath: videoRefName, separationPreset: 'turbo' }),
+                body: JSON.stringify({
+                  videoPath: videoRefName,
+                  seriesId: progressSeriesId,
+                  episodeId: progressEpisodeId,
+                  separationPreset: 'turbo',
+                }),
               });
               const statusData = await statusRes.json().catch(() => ({}));
               if (statusRes.ok && statusData.success && statusData.available && statusData.noVocalsUrl) {
@@ -387,7 +394,7 @@ export default function DubbingModeTab({
           const sRes = await fetch('/api/audio/separation-status', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ videoPath: videoRefName }),
+            body: JSON.stringify({ videoPath: videoRefName, seriesId: progressSeriesId, episodeId: progressEpisodeId }),
           });
           const sData = await sRes.json().catch(() => ({}));
           if (sRes.ok && sData.success && sData.available && sData.noVocalsUrl) {
@@ -402,7 +409,12 @@ export default function DubbingModeTab({
         setSeparationProgress(100);
         setIsCleanBgReady(true);
         window.dispatchEvent(new CustomEvent('demucs-separation-ready', {
-          detail: { noVocalsUrl: resultData.noVocalsUrl, videoPath: videoRefName }
+          detail: {
+            noVocalsUrl: resultData.noVocalsUrl,
+            videoPath: videoRefName,
+            seriesId: progressSeriesId,
+            episodeId: progressEpisodeId,
+          }
         }));
       }
     } catch (err) {

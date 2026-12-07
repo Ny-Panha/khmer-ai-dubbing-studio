@@ -31,8 +31,9 @@ import {
 } from '../utils/projectStorage';
 import { stripLogoSettings } from '../utils/logoSettingsStorage';
 import { generateVideoThumbnails } from '../utils/thumbnailUtils';
-import { fetchVideoThumbnails, deleteSeriesApi, renameSeriesApi, applyScopedVideoEditSettingsApi } from '../services/api';
+import { fetchVideoThumbnails, deleteSeriesApi, renameSeriesApi, applyScopedVideoEditSettingsApi, saveSeriesOcrRegionApi } from '../services/api';
 import { normalizeClips, sanitizeScriptData } from '../utils/timelineUtils';
+import { isAudioUrlForEpisodeScope } from '../utils/audioSyncUtils';
 import { loadEpisodeTimelineViewState } from '../utils/timelineViewState';
 import { applySpeakerVoiceToSegments } from '../utils/speakerUtils';
 import { prefetchSourceProxyStatus } from './useSourceProxy';
@@ -162,14 +163,21 @@ function mergeServerSummarySeriesList(prevList, incomingList) {
           Boolean(srvEp.autoFitted) === Boolean(prevEp.autoFitted) &&
           Boolean(srvEp.isDemucsDone) === Boolean(prevEp.isDemucsDone) &&
           Boolean(srvEp.renderedVideo) === Boolean(prevEp.renderedVideo);
-        if (sameFlags && srvMod <= prevMod && srvScriptAt <= prevScriptAt && srvSegs === prevSegs) {
+        const srvClipsAt = Number(srvEp.videoClipsUpdatedAt || 0);
+        const prevClipsAt = Number(prevEp.videoClipsUpdatedAt || 0);
+        const missingLocalClips = Boolean(
+          srvEp.hasVideoClips && (!Array.isArray(prevEp.videoClips) || prevEp.videoClips.length === 0)
+        );
+        if (sameFlags && !missingLocalClips && srvClipsAt <= prevClipsAt && srvMod <= prevMod && srvScriptAt <= prevScriptAt && srvSegs === prevSegs) {
           return {
             ...prevEp,
             status: srvEp.status || prevEp.status,
             title: srvEp.title || prevEp.title,
             displayTitle: srvEp.displayTitle || prevEp.displayTitle,
             separationPreset: srvEp.separationPreset || prevEp.separationPreset,
-            separationPresetsReady: srvEp.separationPresetsReady || prevEp.separationPresetsReady,
+            separationPresetsReady: Array.isArray(srvEp.separationPresetsReady)
+              ? srvEp.separationPresetsReady
+              : (srvEp.isDemucsDone ? prevEp.separationPresetsReady : []),
             isSummary: false,
           };
         }
@@ -177,8 +185,15 @@ function mergeServerSummarySeriesList(prevList, incomingList) {
       return srvEp;
     });
 
+    const srvOcrAt = Number(srvSeries.ocrRegion?.updatedAt || 0);
+    const prevOcrAt = Number(prevSeries.ocrRegion?.updatedAt || 0);
+    const mergedOcrRegion = prevOcrAt > srvOcrAt
+      ? prevSeries.ocrRegion
+      : (Object.prototype.hasOwnProperty.call(srvSeries, 'ocrRegion') ? srvSeries.ocrRegion : prevSeries.ocrRegion);
+
     return {
       ...srvSeries,
+      ...(mergedOcrRegion ? { ocrRegion: mergedOcrRegion } : {}),
       glossary: mergedGlossary,
       episodes: mergedEpisodes,
     };
@@ -225,6 +240,7 @@ export function useSeriesManager({
   setDuration,
   videoClips,
   setVideoClips,
+  hydrateVideoClips = null,
   videoClipsUpdatedAt,
   setVideoClipsUpdatedAt,
   activeClipId,
@@ -265,6 +281,8 @@ export function useSeriesManager({
   latestSeriesListRef.current = seriesList;
   const latestScriptDataRef = useRef(scriptData);
   latestScriptDataRef.current = scriptData;
+  const latestVideoClipsUpdatedAtRef = useRef(videoClipsUpdatedAt);
+  latestVideoClipsUpdatedAtRef.current = videoClipsUpdatedAt;
   const switchSeriesSeqRef = useRef(0);
   const lastVideoEditMutationAtRef = useRef(0);
 
@@ -305,6 +323,7 @@ export function useSeriesManager({
     setDuration,
     setCurrentTime,
     setVideoClips,
+    hydrateVideoClips,
     setVideoClipsUpdatedAt,
     setActiveClipId,
     setSelectedSegmentId,
@@ -388,17 +407,38 @@ export function useSeriesManager({
     }
     const series = latestSeriesListRef.current.find((s) => s.id === resolvedSeriesId);
     const workspace = options.prepared || readWorkspace(series, ep);
+    const cleanScript = workspace.script && Array.isArray(workspace.script.segments)
+      ? {
+          ...workspace.script,
+          segments: workspace.script.segments.map((seg) => {
+            if (!seg || typeof seg !== 'object') return seg;
+            const badAudio = (seg.audioUrl && !isAudioUrlForEpisodeScope(seg.audioUrl, resolvedSeriesId, ep.id)) ||
+              (seg.audioPath && !isAudioUrlForEpisodeScope(seg.audioPath, resolvedSeriesId, ep.id));
+            if (!badAudio && !(seg.rawAudioPath && !isAudioUrlForEpisodeScope(seg.rawAudioPath, resolvedSeriesId, ep.id))) {
+              return seg;
+            }
+            return {
+              ...seg,
+              ...(badAudio ? { audioUrl: null, audioPath: null, audioFile: null, audioGenerated: false } : {}),
+              ...(seg.rawAudioPath && !isAudioUrlForEpisodeScope(seg.rawAudioPath, resolvedSeriesId, ep.id)
+                ? { rawAudioPath: null, rawAudioFile: null }
+                : {}),
+            };
+          }),
+        }
+      : workspace.script;
     cb.setSpeakerRegistry?.(workspace.registry);
-    cb.setScriptData?.(workspace.script || null);
+    cb.setScriptData?.(cleanScript || null);
     if (cb.setAudioGenerated) {
       cb.setAudioGenerated(Boolean(ep.audioGenerated));
     }
     if (cb.setAudioOutdated) {
-      cb.setAudioOutdated(Boolean(ep.audioOutdated));
+      cb.setAudioOutdated(Boolean(ep.audioOutdated || ep.isAudioOutdated));
     }
-    // Episode Audio Isolation: verify audio references actually belong to this episode
+    // Episode Audio Isolation: verify audio references belong to BOTH this series AND this episode
     const isMatchingEpAudio = (audioRef) => {
       if (!audioRef || typeof audioRef !== 'string') return false;
+      if (!isAudioUrlForEpisodeScope(audioRef, resolvedSeriesId, ep.id)) return false;
       if (audioRef.includes('/episodes/') || audioRef.includes('\\episodes\\')) {
         return audioRef.includes(`/episodes/${ep.id}/`) || audioRef.includes(`\\episodes\\${ep.id}\\`);
       }
@@ -425,11 +465,15 @@ export function useSeriesManager({
         : 0;
       cb.setCurrentTime(parseFloat(restoredTime.toFixed(2)));
     }
-    if (cb.setVideoClips) {
-      cb.setVideoClips(workspace.clips || []);
-    }
-    if (cb.setVideoClipsUpdatedAt) {
-      cb.setVideoClipsUpdatedAt(Number(ep.videoClipsUpdatedAt || 0));
+    if (cb.hydrateVideoClips) {
+      cb.hydrateVideoClips(workspace.clips || [], ep.videoClipsUpdatedAt || 0);
+    } else {
+      if (cb.setVideoClips) {
+        cb.setVideoClips(workspace.clips || []);
+      }
+      if (cb.setVideoClipsUpdatedAt) {
+        cb.setVideoClipsUpdatedAt(Number(ep.videoClipsUpdatedAt || 0));
+      }
     }
     if (cb.setActiveClipId) {
       cb.setActiveClipId(ep.activeClipId || null);
@@ -777,18 +821,22 @@ export function useSeriesManager({
       workspaceBaseline.current !== getCurrentWorkspaceSnapshot;
     if (snapshotChanged) {
       const snapshot = getCurrentWorkspaceSnapshot();
-      setSeriesList((list) => list.map((s) => s.id === series.id ? {
-        ...s, episodes: s.episodes.map((ep) => ep.id === previous ? { ...ep, ...snapshot, lastModified: Date.now() } : ep),
-      } : s));
+      const switchedAt = Date.now();
+      const updatedPrevSeriesList = latestSeriesListRef.current.map((s) => (
+        s.id === series.id
+          ? {
+              ...s,
+              episodes: (s.episodes || []).map((ep) =>
+                ep.id === previous ? { ...ep, ...snapshot, lastModified: switchedAt } : ep
+              ),
+            }
+          : s
+      ));
+      latestSeriesListRef.current = updatedPrevSeriesList;
+      setSeriesList(updatedPrevSeriesList);
       if (getCurrentWorkspaceSnapshot !== lastSavedSnapshot.current) {
-        // Run after the new workspace can paint. Retain the captured episode identity and values.
-        const persist = () => {
-          window.removeEventListener('pagehide', persist);
-          clearTimeout(timer);
-          saveEpisodeState(series.id, previous, snapshot);
-        };
-        const timer = setTimeout(persist, 32);
-        window.addEventListener('pagehide', persist, { once: true });
+        saveEpisodeState(series.id, previous, snapshot);
+        lastSavedSnapshot.current = getCurrentWorkspaceSnapshot;
       }
     }
 
@@ -798,11 +846,13 @@ export function useSeriesManager({
     setActiveEpisodeIdState(targetEpisodeId);
     if (activeRequestRef?.current) activeRequestRef.current.activeEpisodeId = targetEpisodeId;
     isTransitioningRef.current = false;
-    const prepared = readWorkspace(series, target);
+    const latestSeriesObj = latestSeriesListRef.current.find((s) => s.id === activeSeriesIdState) || series;
+    const latestTargetObj = latestSeriesObj?.episodes?.find((ep) => ep.id === targetEpisodeId) || target;
+    const prepared = readWorkspace(latestSeriesObj, latestTargetObj);
     applyEpisodeToWorkspace(prepared.episode, series.id, { preserveTab: true, prepared });
     const validate = async () => {
       const edited = () => workspaceBaseline.current && workspaceBaseline.current !== currentSnapshot.current &&
-        (prepared.complete || Number(latestScriptDataRef.current?.updatedAt || 0) > Number(prepared.episode?.scriptData?.updatedAt || 0));
+        (prepared.complete || Number(latestScriptDataRef.current?.updatedAt || 0) > Number(prepared.episode?.scriptData?.updatedAt || 0) || Number(latestVideoClipsUpdatedAtRef.current || 0) > Number(prepared.episode?.videoClipsUpdatedAt || 0));
       if (!stillCurrent() || edited()) return;
       try {
         const ep = await fetchEpisode(series.id, target.id, controller.signal, prepared.complete ? 'low' : 'high', prepared.episode);
@@ -810,11 +860,14 @@ export function useSeriesManager({
         const cached = prepared.episode;
         const cachedScriptAt = Number(cached.scriptData?.updatedAt || 0);
         const serverScriptAt = Number(ep.scriptData?.updatedAt || 0);
+        const cachedClipsAt = Number(cached.videoClipsUpdatedAt || 0);
+        const serverClipsAt = Number(ep.videoClipsUpdatedAt || 0);
         const cachedSegCount = Array.isArray(cached.scriptData?.segments) ? cached.scriptData.segments.length : 0;
         const serverSegCount = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments.length : 0;
         const serverHasNewerScript = serverScriptAt > cachedScriptAt || (serverScriptAt === cachedScriptAt && serverSegCount > cachedSegCount);
-        if (prepared.complete && !serverHasNewerScript && (Number(cached.lastModified || 0) > Number(ep.lastModified || 0) ||
-            cachedScriptAt > serverScriptAt)) return;
+        const serverHasNewerClips = serverClipsAt > cachedClipsAt || (Boolean(ep.videoClips?.length) && (!Array.isArray(cached.videoClips) || cached.videoClips.length === 0));
+        if (prepared.complete && !serverHasNewerScript && !serverHasNewerClips && (Number(cached.lastModified || 0) > Number(ep.lastModified || 0) ||
+            cachedScriptAt > serverScriptAt || cachedClipsAt > serverClipsAt)) return;
         // Preserve newer local scoped video-edit settings if user switched rapidly before server sync landed
         const localSeriesNow = (latestSeriesListRef.current || []).find((s) => s.id === series.id);
         const localEpNow = (localSeriesNow?.episodes || []).find((e) => e.id === target.id);
@@ -1263,13 +1316,19 @@ export function useSeriesManager({
       )
     );
 
-    // If currently active is this episode, also update workspace
-    if (activeEpisodeIdRef.current === targetEpisodeId) {
+    // If currently active is this series + episode, also update workspace
+    if (activeSeriesIdRef.current === activeSeriesIdState && activeEpisodeIdRef.current === targetEpisodeId) {
       if (partialData.scriptData && setScriptData) setScriptData(sanitizeScriptData(partialData.scriptData));
       if (partialData.speakerRegistry && setSpeakerRegistry) setSpeakerRegistry(partialData.speakerRegistry);
       if (partialData.audioGenerated !== undefined && setAudioGenerated) setAudioGenerated(partialData.audioGenerated);
-      if (partialData.fullAudioUrl && setFullAudioUrl) setFullAudioUrl(partialData.fullAudioUrl);
-      if (partialData.fullAudioPath && setFullAudioPath) setFullAudioPath(partialData.fullAudioPath);
+      if (partialData.fullAudioUrl && setFullAudioUrl &&
+          isAudioUrlForEpisodeScope(partialData.fullAudioUrl, activeSeriesIdState, targetEpisodeId)) {
+        setFullAudioUrl(partialData.fullAudioUrl);
+      }
+      if (partialData.fullAudioPath && setFullAudioPath &&
+          isAudioUrlForEpisodeScope(partialData.fullAudioPath, activeSeriesIdState, targetEpisodeId)) {
+        setFullAudioPath(partialData.fullAudioPath);
+      }
     }
   }, [activeSeriesIdState, setScriptData, setSpeakerRegistry, setAudioGenerated, setFullAudioUrl, setFullAudioPath]);
 
@@ -1322,9 +1381,17 @@ export function useSeriesManager({
         (currentActiveEp.duration && prevActiveEp?.duration && Math.abs(currentActiveEp.duration - prevActiveEp.duration) > 1)
       )
     );
+    const serverClipsAt = Number(currentActiveEp?.videoClipsUpdatedAt || 0);
+    const prevClipsAt = Number(prevActiveEp?.videoClipsUpdatedAt || 0);
+    const workspaceClipsAt = Number(latestVideoClipsUpdatedAtRef.current || 0);
+    const videoClipsChanged = Boolean(
+      (serverClipsAt > prevClipsAt && serverClipsAt >= workspaceClipsAt) ||
+      (Array.isArray(currentActiveEp?.videoClips) && currentActiveEp.videoClips.length > 0 && (!Array.isArray(prevActiveEp?.videoClips) || prevActiveEp.videoClips.length === 0))
+    );
     const audioOrBgmChanged = Boolean(
       currentActiveEp && (
         workspaceMissingServerAudio ||
+        videoClipsChanged ||
         Boolean(currentActiveEp.audioGenerated) !== Boolean(prevActiveEp?.audioGenerated) ||
         Boolean(currentActiveEp.audioOutdated) !== Boolean(prevActiveEp?.audioOutdated) ||
         Boolean(currentActiveEp.autoFitted) !== Boolean(prevActiveEp?.autoFitted) ||
@@ -1351,8 +1418,51 @@ export function useSeriesManager({
     const sId = targetSeriesId || activeSeriesIdRef.current;
     if (!sId || !targetEpisodeId) return null;
 
-    let prevTargetEp = null;
-    let patchedTargetEp = null;
+    const minScriptUpdatedAt = Math.max(Date.now(), Number(latestScriptDataRef.current?.updatedAt || 0) + 1);
+    const buildPatchedEpisode = (ep) => {
+      const nextPatch = typeof patchOrUpdater === 'function' ? patchOrUpdater(ep) : patchOrUpdater;
+      if (!nextPatch || typeof nextPatch !== 'object') return null;
+
+      const hasFullPatchScriptSegs = Array.isArray(nextPatch.scriptData?.segments);
+      const mergedScriptData = nextPatch.scriptData !== undefined
+        ? (nextPatch.scriptData && typeof nextPatch.scriptData === 'object'
+            ? {
+                ...(ep.scriptData || {}),
+                ...nextPatch.scriptData,
+                updatedAt: hasFullPatchScriptSegs
+                  ? Math.max(Number(nextPatch.scriptData.updatedAt || 0), minScriptUpdatedAt)
+                  : (nextPatch.scriptData.updatedAt || Date.now()),
+              }
+            : nextPatch.scriptData)
+        : ep.scriptData;
+
+      const merged = {
+        ...ep,
+        ...nextPatch,
+        scriptData: mergedScriptData,
+        lastModified: Math.max(Number(ep.lastModified || 0), Number(nextPatch.lastModified || 0), Date.now()),
+      };
+
+      if (hasFullPatchScriptSegs || Array.isArray(merged.scriptData?.segments)) {
+        merged.isSummary = false;
+        delete merged.summaryStats;
+        const segLen = merged.scriptData.segments.length;
+        merged.segmentCount = segLen;
+        merged.hasScript = segLen > 0;
+        if (merged.scriptData) {
+          merged.scriptData.totalSegments = segLen;
+          merged.scriptData.hasScript = segLen > 0;
+        }
+      }
+      return merged;
+    };
+
+    // Compute patched episode synchronously from latestSeriesListRef so React 18 batched
+    // setSeriesList updaters never leave patchedTargetEp === null after async Auto-Fit/TTS steps.
+    const currentList = Array.isArray(latestSeriesListRef.current) ? latestSeriesListRef.current : [];
+    const currentSeries = currentList.find((s) => s && s.id === sId) || null;
+    const prevTargetEp = (currentSeries?.episodes || []).find((ep) => ep && String(ep.id) === String(targetEpisodeId)) || null;
+    const patchedTargetEp = prevTargetEp ? buildPatchedEpisode(prevTargetEp) : null;
 
     setSeriesList((prevList) => {
       const list = Array.isArray(prevList) ? prevList : [];
@@ -1361,41 +1471,9 @@ export function useSeriesManager({
         let changed = false;
         const nextEpisodes = (s.episodes || []).map((ep) => {
           if (String(ep.id) !== String(targetEpisodeId)) return ep;
+          const merged = buildPatchedEpisode(ep);
+          if (!merged) return ep;
           changed = true;
-          prevTargetEp = ep;
-          const nextPatch = typeof patchOrUpdater === 'function' ? patchOrUpdater(ep) : patchOrUpdater;
-          if (!nextPatch || typeof nextPatch !== 'object') return ep;
-
-          const hasFullPatchScriptSegs = Array.isArray(nextPatch.scriptData?.segments);
-          const mergedScriptData = nextPatch.scriptData !== undefined
-            ? (nextPatch.scriptData && typeof nextPatch.scriptData === 'object'
-                ? {
-                    ...(ep.scriptData || {}),
-                    ...nextPatch.scriptData,
-                    updatedAt: nextPatch.scriptData.updatedAt || Date.now(),
-                  }
-                : nextPatch.scriptData)
-            : ep.scriptData;
-
-          const merged = {
-            ...ep,
-            ...nextPatch,
-            scriptData: mergedScriptData,
-            lastModified: Math.max(Number(ep.lastModified || 0), Number(nextPatch.lastModified || 0), Date.now()),
-          };
-
-          if (hasFullPatchScriptSegs || Array.isArray(merged.scriptData?.segments)) {
-            merged.isSummary = false;
-            delete merged.summaryStats;
-            const segLen = merged.scriptData.segments.length;
-            merged.segmentCount = segLen;
-            merged.hasScript = segLen > 0;
-            if (merged.scriptData) {
-              merged.scriptData.totalSegments = segLen;
-              merged.scriptData.hasScript = segLen > 0;
-            }
-          }
-          patchedTargetEp = merged;
           return merged;
         });
         return changed ? { ...s, episodes: nextEpisodes } : s;
@@ -1565,6 +1643,43 @@ export function useSeriesManager({
     }
   }, []);
 
+  const updateSeriesOcrRegion = useCallback(async (nextOcrRegion = null) => {
+    const targetSeriesId = activeSeriesIdRef.current;
+    if (!targetSeriesId) return { success: false, error: 'No active series' };
+
+    const normalized = nextOcrRegion && typeof nextOcrRegion === 'object' && nextOcrRegion.enabled === true
+      ? {
+          enabled: true,
+          ymin: Number(nextOcrRegion.ymin),
+          ymax: Number(nextOcrRegion.ymax),
+          xmin: Number(nextOcrRegion.xmin),
+          xmax: Number(nextOcrRegion.xmax),
+          updatedAt: Date.now(),
+        }
+      : null;
+
+    setSeriesList((prevList) => {
+      const nextList = (prevList || []).map((s) => {
+        if (!s || s.id !== targetSeriesId) return s;
+        if (normalized) {
+          return { ...s, ocrRegion: normalized };
+        }
+        const copy = { ...s };
+        delete copy.ocrRegion;
+        return copy;
+      });
+      try { saveSeriesList(nextList); } catch (_) {}
+      return nextList;
+    });
+
+    try {
+      return await saveSeriesOcrRegionApi({ seriesId: targetSeriesId, ocrRegion: normalized });
+    } catch (err) {
+      console.warn('[useSeriesManager] Failed to persist series ocrRegion:', err?.message || err);
+      return { success: false, error: err?.message || 'Persist failed' };
+    }
+  }, []);
+
   return {
     seriesList,
     activeSeries,
@@ -1587,5 +1702,6 @@ export function useSeriesManager({
     handleSaveEpisodeBackground,
     getCurrentWorkspaceSnapshot,
     applyVideoEditSettingsToScope,
+    updateSeriesOcrRegion,
   };
 }

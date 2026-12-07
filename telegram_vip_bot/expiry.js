@@ -7,7 +7,9 @@ const {
   getUserExpiresAt
 } = require('./ui');
 
-const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const THREE_DAYS_MS = 3 * DAY_MS;
+const MAX_ADD_DAYS = 3650;
 const DEFAULT_UNBAN_DELAY_MS = 1500;
 
 function defaultSleep(ms) {
@@ -441,12 +443,173 @@ async function checkBotGroupPermissions({ bot, vipChannelId } = {}) {
   };
 }
 
+function resolveTargetUserRecord(db, target) {
+  const raw = String(target || '').trim();
+  if (!raw) return { userId: null, user: null, error: 'invalid_target' };
+
+  if (/^\d+$/.test(raw)) {
+    return { userId: raw, user: db.getUser(raw), error: null };
+  }
+
+  const handle = raw.replace(/^@+/, '').trim().toLowerCase();
+  if (!handle) return { userId: null, user: null, error: 'invalid_target' };
+
+  const found = db.getAllUsers().find(
+    u => u && u.username && String(u.username).replace(/^@+/, '').trim().toLowerCase() === handle
+  );
+  if (!found) {
+    return { userId: null, user: null, error: 'user_not_found' };
+  }
+  return { userId: String(found.userId), user: found, error: null };
+}
+
+function buildBonusDaysNoticeText({ days, newExpiresAt, nowDate, brandName = 'Dragon Town VIP' }) {
+  const daysLeft = Math.max(1, Math.ceil((newExpiresAt.getTime() - nowDate.getTime()) / DAY_MS));
+  return (
+    `🎁 <b>Admin បានបន្ថែមសុពលភាព VIP ជូនអ្នកចំនួន ${days} ថ្ងៃ!</b>\n\n` +
+    `<blockquote>📅 ផុតកំណត់ថ្មី៖ <b>${escapeHTML(formatDate(newExpiresAt))}</b>\n` +
+    `⏳ នៅសល់សរុប៖ <b>${daysLeft} ថ្ងៃ</b></blockquote>\n\n` +
+    `🙏 សូមអរគុណសម្រាប់ការគាំទ្រ <b>${escapeHTML(brandName)}</b>!`
+  );
+}
+
+async function addDaysToUser({
+  db,
+  bot = null,
+  target,
+  days,
+  uiConfig = {},
+  notifyUser = true,
+  now = new Date(),
+  logger = console
+} = {}) {
+  const parsedDays = Number.parseInt(String(days), 10);
+  if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > MAX_ADD_DAYS) {
+    return { ok: false, error: 'invalid_days' };
+  }
+
+  const resolved = resolveTargetUserRecord(db, target);
+  if (resolved.error || !resolved.userId) {
+    return { ok: false, error: resolved.error || 'invalid_target' };
+  }
+
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const existing = resolved.user;
+  const userId = resolved.userId;
+  const existingExpiry = getUserExpiresAt(existing);
+  const wasActive = isUserActiveAt(existing, nowDate);
+  const baseMs = wasActive && existingExpiry ? existingExpiry.getTime() : nowDate.getTime();
+  const newExpiresAt = new Date(baseMs + parsedDays * DAY_MS);
+  const nextIso = newExpiresAt.toISOString();
+  const shouldResetWarning = (newExpiresAt.getTime() - nowDate.getTime()) > THREE_DAYS_MS;
+  const brandName = (uiConfig.brandName || 'Dragon Town VIP').trim();
+
+  const savedUser = db.saveUser({
+    userId,
+    name: existing?.name || undefined,
+    username: existing?.username || undefined,
+    planId: existing?.planId || '1m',
+    planName: existing?.planName || `${brandName} — Bonus`,
+    planDays: existing?.planDays || existing?.durationDays || parsedDays,
+    durationDays: existing?.durationDays || existing?.planDays || parsedDays,
+    joinedAt: existing?.joinedAt || nowDate.toISOString(),
+    expiresAt: nextIso,
+    expiryDate: nextIso,
+    status: 'active',
+    warned3d: shouldResetWarning ? false : Boolean(existing?.warned3d),
+    reminderSent: shouldResetWarning ? false : Boolean(existing?.reminderSent),
+    adminNotifiedExpired: false
+  });
+
+  let notified = false;
+  if (notifyUser && bot && typeof bot.sendMessage === 'function') {
+    try {
+      await bot.sendMessage(
+        userId,
+        buildBonusDaysNoticeText({ days: parsedDays, newExpiresAt, nowDate, brandName }),
+        { parse_mode: 'HTML' }
+      );
+      notified = true;
+    } catch (dmErr) {
+      logger.warn(`[VIP Bonus] Could not DM userId=${userId}: ${dmErr.message}`);
+    }
+  }
+
+  return {
+    ok: true,
+    userId,
+    user: savedUser,
+    daysAdded: parsedDays,
+    wasActive,
+    previousExpiresAt: existingExpiry,
+    newExpiresAt,
+    notified
+  };
+}
+
+async function addDaysToAllActiveUsers({
+  db,
+  bot = null,
+  days,
+  uiConfig = {},
+  notifyUsers = true,
+  now = new Date(),
+  logger = console
+} = {}) {
+  const parsedDays = Number.parseInt(String(days), 10);
+  if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > MAX_ADD_DAYS) {
+    return { ok: false, error: 'invalid_days' };
+  }
+
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const activeUsers = db.getAllUsers().filter(u => isUserActiveAt(u, nowDate));
+
+  let updatedCount = 0;
+  let notifiedCount = 0;
+  let failedNotifyCount = 0;
+  const updatedUsers = [];
+
+  for (const u of activeUsers) {
+    const res = await addDaysToUser({
+      db,
+      bot,
+      target: u.userId,
+      days: parsedDays,
+      uiConfig,
+      notifyUser: notifyUsers,
+      now: nowDate,
+      logger
+    });
+    if (res.ok) {
+      updatedCount++;
+      updatedUsers.push(res);
+      if (notifyUsers) {
+        if (res.notified) notifiedCount++;
+        else failedNotifyCount++;
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    daysAdded: parsedDays,
+    updatedCount,
+    notifiedCount,
+    failedNotifyCount,
+    updatedUsers
+  };
+}
+
 module.exports = {
+  DAY_MS,
   THREE_DAYS_MS,
+  MAX_ADD_DAYS,
   DEFAULT_UNBAN_DELAY_MS,
   isIgnorableKickError,
   kickAndUnbanExpiredUser,
   runExpirySweep,
   handleAdminExpiryAction,
-  checkBotGroupPermissions
+  checkBotGroupPermissions,
+  addDaysToUser,
+  addDaysToAllActiveUsers
 };

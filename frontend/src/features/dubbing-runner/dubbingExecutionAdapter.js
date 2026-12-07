@@ -64,6 +64,10 @@ export function normalizeDubbingOptions(ep, stepType, options = {}, context = {}
 
   const force = Boolean(options.force || options.forceRegen);
   const confirmed = Boolean(options.force || options.confirmed || options.forceRegen);
+  const fillMissing = Boolean(options.fillMissing);
+  const autoDeduplicate = options.autoDeduplicate !== undefined
+    ? Boolean(options.autoDeduplicate)
+    : fillMissing;
 
   // Authoritative character voices & settings for TTS
   const voiceId = options.voiceId || ep?.voiceSettings?.voiceId || activeSeries?.voiceSettings?.voiceId || 'km-KH-PisethNeural';
@@ -119,6 +123,8 @@ export function normalizeDubbingOptions(ep, stepType, options = {}, context = {}
     force,
     forceRegen: force,
     confirmed,
+    fillMissing,
+    autoDeduplicate,
     voiceId,
     speed,
     speakerMap,

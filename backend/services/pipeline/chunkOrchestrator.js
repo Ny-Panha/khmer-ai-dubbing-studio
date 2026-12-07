@@ -12,6 +12,8 @@ const {
   deduplicateFastOcrCues,
 } = require('./stages/stage3_extractChineseSubtitles');
 const { isCrossChunkOriginPair, OCR_SCOPE_VERSION, isBottomDialogueOcrCue } = require('./stages/stage3VisionBatchRunner');
+const { resolveSubtitleOcrRoi, formatOcrRoiCacheTag } = require('../ocr/ocrRoiResolver');
+const { getSeriesMetadata } = require('../episode/episodeStorage');
 const { analyzeDialogueAudio } = require('./stages/stage4_analyzeDialogueAudio');
 const {
   reconcileTimelineEvidence,
@@ -181,11 +183,19 @@ async function runChunkedDubbingPipeline({
   overlapSec = 2,
   force = false,
   forceRegen = false,
+  fillMissing = false,
+  autoDeduplicate = undefined,
+  forceFreshScan = undefined,
   ocrMode = null,
   ocrOnly = false,
   translationProvider = 'auto',
+  videoWidth = null,
+  videoHeight = null,
 }) {
   const isOcrOnly = Boolean(ocrOnly || mode === 'ocr_only');
+  const isFillMissing = Boolean(fillMissing);
+  const isAutoDeduplicate = autoDeduplicate !== undefined ? Boolean(autoDeduplicate) : isFillMissing;
+  const shouldForceScan = Boolean(force || forceRegen || (forceFreshScan !== undefined ? forceFreshScan : isFillMissing));
   // 10-Step SRT mode runs full Stage 3 OCR + Stage 4 SenseVoice ASR + Stage 5 Reconcile + Pitch/Speaker ID, stopping before Stage 6 translation.
   const effectiveChunkMode = isOcrOnly ? GENERATION_MODES.MODE_A_DIALOGUE : mode;
   const resolvedOcrMode = resolveOcrEngineMode({ ocrMode });
@@ -236,6 +246,14 @@ async function runChunkedDubbingPipeline({
   const allChunkSegments = [];
   const effectiveSeriesId = ingestResult?.seriesId || seriesId || 'series_default';
   const effectiveEpisodeId = ingestResult?.episodeId || episodeId || 'ep_1';
+  const chunkResolvedOcrRoi = resolveSubtitleOcrRoi({
+    seriesId: effectiveSeriesId,
+    episodeId: effectiveEpisodeId,
+    videoWidth,
+    videoHeight,
+    loadSeriesMetadataFn: (id) => getSeriesMetadata(id, { useStatCache: true }),
+  });
+  const chunkOcrRoiTag = formatOcrRoiCacheTag(chunkResolvedOcrRoi);
   let runningSeriesSpeakerMap = { ...(seriesGlossary?.seriesSpeakerMap || {}) };
   let speakerIdentificationCalls = 0;
   let speakerIdentificationStats = null;
@@ -290,7 +308,7 @@ async function runChunkedDubbingPipeline({
       seriesGlossary?.characters || []
     );
     const chunkHash = crypto.createHash('md5')
-      .update(`${effectiveSeriesId}::${effectiveEpisodeId}::${videoPath}${videoSignature}_${chunk.startSec}_${chunk.endSec}_${isOcrOnly ? (aiClient ? `ocr_only_10step_gemini_${effectiveModelName}` : 'ocr_only_10step_local') : effectiveModelName}_${effectiveChunkMode}_${resolvedOcrMode}_${OCR_SCOPE_VERSION}_${CHARACTER_RECOGNITION_VERSION}_${chunkRegistryRevision}`)
+      .update(`${effectiveSeriesId}::${effectiveEpisodeId}::${videoPath}${videoSignature}_${chunk.startSec}_${chunk.endSec}_${isOcrOnly ? (aiClient ? `ocr_only_10step_gemini_${effectiveModelName}` : 'ocr_only_10step_local') : effectiveModelName}_${effectiveChunkMode}_${resolvedOcrMode}_${OCR_SCOPE_VERSION}_${chunkOcrRoiTag}_${CHARACTER_RECOGNITION_VERSION}_${chunkRegistryRevision}`)
       .digest('hex');
     const chunkFile = path.join(chunkCacheDir, `chunk_${chunkHash}.json`);
 
@@ -304,11 +322,11 @@ async function runChunkedDubbingPipeline({
     let chunkRecDurationMs = 0;
     let chunkF0DurationMs = 0;
 
-    if (force && fs.existsSync(chunkFile)) {
+    if (shouldForceScan && fs.existsSync(chunkFile)) {
       try { fs.unlinkSync(chunkFile); } catch (_) {}
     }
 
-    if (!force && fs.existsSync(chunkFile)) {
+    if (!shouldForceScan && fs.existsSync(chunkFile)) {
       try {
         const cachedChunk = JSON.parse(fs.readFileSync(chunkFile, 'utf8'));
         const hasUnresolved = Boolean(
@@ -321,6 +339,7 @@ async function runChunkedDubbingPipeline({
           cachedChunk.episodeId === effectiveEpisodeId &&
           cachedChunk.videoSignature === videoSignature &&
           cachedChunk.ocrScopeVersion === OCR_SCOPE_VERSION &&
+          cachedChunk.ocrRoiTag === chunkOcrRoiTag &&
           cachedChunk.characterRecognitionVersion === CHARACTER_RECOGNITION_VERSION &&
           cachedChunk.registryRevision === chunkRegistryRevision
         );
@@ -364,7 +383,7 @@ async function runChunkedDubbingPipeline({
           modelName: effectiveModelName,
           baseStepSec: isFastOcr ? 1.0 : 1.0,
           startOffsetSec: chunk.startSec,
-          force,
+          force: shouldForceScan,
           signal,
           isFastOcrMode: isFastOcr,
           generationMode: isOcrOnly ? 'ocr_only' : effectiveChunkMode,
@@ -372,6 +391,8 @@ async function runChunkedDubbingPipeline({
           ocrOnly: isOcrOnly,
           seriesId: effectiveSeriesId,
           episodeId: effectiveEpisodeId,
+          videoWidth,
+          videoHeight,
           onProgress: (p) => {
             const batchPercent = p.totalBatches > 0
               ? Math.round(chunkPercent + (p.completedBatches / p.totalBatches) * ((1 / chunks.length) * 15))
@@ -466,7 +487,7 @@ async function runChunkedDubbingPipeline({
                 aiClient,
                 modelName: effectiveModelName,
                 startOffsetSec: chunk.startSec,
-                force,
+                force: shouldForceScan,
                 signal,
               });
               chunkAsrDurationMs = Date.now() - asrStart;
@@ -533,7 +554,7 @@ async function runChunkedDubbingPipeline({
             aiClient,
             modelName: effectiveModelName,
             startOffsetSec: chunk.startSec,
-            force,
+            force: shouldForceScan,
             signal,
           });
           chunkAsrDurationMs = Date.now() - asrStart;
@@ -606,6 +627,7 @@ async function runChunkedDubbingPipeline({
             seriesId: effectiveSeriesId,
             episodeId: effectiveEpisodeId,
             ocrScopeVersion: OCR_SCOPE_VERSION,
+            ocrRoiTag: chunkOcrRoiTag,
             characterRecognitionVersion: CHARACTER_RECOGNITION_VERSION,
             registryRevision: chunkRegistryRevision,
             segments: chunkSegments,
@@ -734,6 +756,8 @@ async function runChunkedDubbingPipeline({
       totalTimeMs: Date.now() - pipelineStartTime,
       genre,
       totalChunks: chunks.length,
+      fillMissing: isFillMissing,
+      autoDeduplicate: isAutoDeduplicate,
       pipelinePerformance: {
         totalWallTimeMs: Date.now() - pipelineStartTime,
         stage3OcrTotalMs: pipelineStageDurations.ocrMs,
@@ -766,6 +790,8 @@ async function runChunkedDubbingPipeline({
     genre,
     force,
     forceRegen,
+    fillMissing: isFillMissing,
+    autoDeduplicate: isAutoDeduplicate,
     generateAudio,
     ingestResult,
     jobId,

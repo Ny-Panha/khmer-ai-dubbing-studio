@@ -68,7 +68,10 @@ function getEpisodeSubtitleSpeechIntervals(seriesId, episodeId) {
   return intervals.length > 0 ? normalizeSubtitleSpeechIntervals(intervals) : null;
 }
 
-function episodeMatchesVideoRef(ep, rawVideoRef) {
+function episodeMatchesVideoRef(ep, rawVideoRef, episodeId = null) {
+  if (episodeId && sanitizeEpisodeId(ep?.id) !== sanitizeEpisodeId(episodeId)) {
+    return false;
+  }
   return (
     ep.originalFilename === rawVideoRef ||
     ep.videoFile === rawVideoRef ||
@@ -78,19 +81,30 @@ function episodeMatchesVideoRef(ep, rawVideoRef) {
   );
 }
 
-function searchSeriesVideoFallback(rawVideoRef) {
+function findMatchingSeriesVideoOnDisk(projectsDir, sDir, rawVideoRef, episodeId) {
+  const sMetaPath = path.join(projectsDir, sDir, "series.json");
+  if (!fs.existsSync(sMetaPath)) return null;
+  const sData = JSON.parse(fs.readFileSync(sMetaPath, "utf8"));
+  for (const ep of Object.values(sData.episodes || {})) {
+    if (!episodeMatchesVideoRef(ep, rawVideoRef, episodeId)) continue;
+    const rawCandidate = ep.sourceVideoPath || ep.videoFile || null;
+    if (!rawCandidate) continue;
+    const candidate = resolveMediaFile(rawCandidate, { seriesId: sDir, episodeId: ep.id });
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function searchSeriesVideoFallback(rawVideoRef, seriesId = null, episodeId = null) {
   const projectsDir = path.join(getUploadsDir(), "projects");
   if (!fs.existsSync(projectsDir)) return null;
+  // Never guess across sibling series when bare filename (e.g. S01E01.mp4) is queried without seriesId
+  if (!seriesId && !/[\\/]/.test(String(rawVideoRef || ""))) return null;
   try {
-    for (const sDir of fs.readdirSync(projectsDir)) {
-      const sMetaPath = path.join(projectsDir, sDir, "series.json");
-      if (!fs.existsSync(sMetaPath)) continue;
-      const sData = JSON.parse(fs.readFileSync(sMetaPath, "utf8"));
-      for (const ep of Object.values(sData.episodes || {})) {
-        if (!episodeMatchesVideoRef(ep, rawVideoRef)) continue;
-        const candidate = ep.sourceVideoPath || (ep.videoFile ? resolveMediaFile(ep.videoFile) : null);
-        if (candidate && fs.existsSync(candidate)) return candidate;
-      }
+    const targetDirs = seriesId ? [sanitizeProjectName(seriesId)] : fs.readdirSync(projectsDir);
+    for (const sDir of targetDirs) {
+      const hit = findMatchingSeriesVideoOnDisk(projectsDir, sDir, rawVideoRef, episodeId);
+      if (hit) return hit;
     }
   } catch (_err) {
     return null;

@@ -22,6 +22,123 @@ const {
   resolveOpenAIPrimaryModel,
   extractAllOpenAIKeys,
 } = require('../openaiClientService');
+const { isFlashLiteModel } = require('../geminiModelCatalog');
+const { validateKhmerTranslationQuality } = require('../../utils/translationQuality');
+const {
+  deduplicateMergedSegments,
+  mergeAndDeduplicateScriptSegments,
+} = require('./scriptMergeAndDedup');
+
+async function loadExistingEpisodeSegments(seriesId, episodeId, override = null) {
+  if (Array.isArray(override)) return override;
+  if (!seriesId || !episodeId) return [];
+  try {
+    const { readEpisodeMetadataAsync } = require('../episodeService');
+    const existingEp = await readEpisodeMetadataAsync(seriesId, episodeId, { skipDiskHydration: true });
+    return Array.isArray(existingEp?.scriptData?.segments) ? existingEp.scriptData.segments : [];
+  } catch (err) {
+    console.warn(`[FillMissing] Could not load existing segments for ${seriesId}/${episodeId}:`, err.message);
+    return [];
+  }
+}
+
+function resolveSemanticDedupModel(stage6AiClient, stage6ModelName) {
+  if (!stage6AiClient) return null;
+  if (stage6AiClient.isOpenAI) return stage6ModelName;
+  if (stage6ModelName && isFlashLiteModel(stage6ModelName)) return stage6ModelName;
+  return 'gemini-3.5-flash-lite';
+}
+
+function countInvalidNewKhmerSegments(segments = [], originByIndex = []) {
+  let invalid = 0;
+  for (let i = 0; i < segments.length; i++) {
+    if (originByIndex[i] === 'existing') continue;
+    const seg = segments[i] || {};
+    const cn = String(seg.originalChineseText || seg.chineseText || seg.textZh || '').trim();
+    const kh = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
+    if (cn && (seg.translationStatus === 'review_needed' || !validateKhmerTranslationQuality(kh, cn).valid)) {
+      invalid += 1;
+    }
+  }
+  return invalid;
+}
+
+async function reconcileSegmentsForFillMissingAndDedup({
+  freshSegments = [],
+  fillMissing = false,
+  autoDeduplicate = false,
+  seriesId,
+  episodeId,
+  existingSegmentsOverride = null,
+  aiClient = null,
+  modelName = null,
+  semanticEquivalenceFn = null,
+  signal = null,
+  report = null,
+  logContext = 'Pipeline',
+}) {
+  if (!fillMissing && !autoDeduplicate) {
+    return { segments: freshSegments, originByIndex: null, fillMissingReport: null };
+  }
+
+  const semanticModel = resolveSemanticDedupModel(aiClient, modelName);
+
+  if (fillMissing) {
+    if (typeof report === 'function') {
+      report('mergeAndDeduplicate', 94, 'កំពុងបញ្ចូលឃ្លាបាត់ + រក្សា Script ចាស់ + លុបឃ្លាស្ទួនស្វ័យប្រវត្តិ...');
+    }
+    const existingSegments = await loadExistingEpisodeSegments(seriesId, episodeId, existingSegmentsOverride);
+    const hasExistingAudio = existingSegments.some(
+      (s) => s && Boolean(s.audioUrl || s.audioPath || s.audioFile) && s.audioGenerated !== false
+    );
+    const mergedRes = await mergeAndDeduplicateScriptSegments(existingSegments, freshSegments, {
+      autoDeduplicate,
+      markNewAudioOutdated: hasExistingAudio,
+      aiClient: autoDeduplicate ? aiClient : null,
+      modelName: semanticModel,
+      semanticEquivalenceFn,
+      signal,
+    });
+    const rep = mergedRes.report;
+    console.log(
+      `[${logContext}] 🧩 FillMissing merge: existing=${rep.existingCount}, scanned=${rep.scannedCount}, keptOld=${rep.keptExistingCount}, added=${rep.addedCount}, dedupRemoved=${rep.removedDuplicatesCount}, semanticChecks=${rep.semanticChecksCount}, final=${rep.finalCount}`
+    );
+    return {
+      segments: mergedRes.segments,
+      originByIndex: mergedRes.originByIndex,
+      fillMissingReport: rep,
+    };
+  }
+
+  if (typeof report === 'function') {
+    report('deduplicateSegments', 94, 'កំពុងត្រួតពិនិត្យ និងលុបឃ្លាស្ទួនស្វ័យប្រវត្តិ...');
+  }
+  const dedupRes = await deduplicateMergedSegments(freshSegments, {
+    aiClient,
+    modelName: semanticModel,
+    semanticEquivalenceFn,
+    signal,
+  });
+  return {
+    segments: dedupRes.segments,
+    originByIndex: dedupRes.originByIndex,
+    fillMissingReport: {
+      fillMissing: false,
+      autoDeduplicate: true,
+      existingCount: 0,
+      scannedCount: freshSegments.length,
+      keptExistingCount: 0,
+      addedCount: dedupRes.segments.length,
+      skippedMatchedCount: 0,
+      removedDuplicatesCount: dedupRes.removedCount,
+      finalCount: dedupRes.segments.length,
+      semanticChecksCount: dedupRes.semanticChecksCount,
+      semanticMatchesCount: dedupRes.semanticMatchesCount,
+      duplicateGroupsCount: dedupRes.duplicateGroups.length,
+      duplicateGroups: dedupRes.duplicateGroups,
+    },
+  };
+}
 
 /**
  * Save verified Chinese subtitle checkpoint (.srt + .json) before Stage 6 translation.
@@ -171,25 +288,48 @@ async function finalizeOcrOnlySrtPipeline({
   totalTimeMs = 0,
   genre = 'auto',
   totalChunks = null,
+  fillMissing = false,
+  autoDeduplicate = undefined,
+  existingSegmentsOverride = null,
   pipelinePerformance = null,
   report,
 }) {
-  const ocrOnlySegments = buildOcrOnlySegments(segments, narratorGender);
+  const isFillMissing = Boolean(fillMissing);
+  const isAutoDeduplicate = autoDeduplicate !== undefined ? Boolean(autoDeduplicate) : isFillMissing;
+  const resolvedSeriesId = ingestResult?.seriesId || jobSeriesId || seriesId;
+  const resolvedEpisodeId = ingestResult?.episodeId || jobEpisodeId || episodeId;
+  const freshOcrSegments = buildOcrOnlySegments(segments, narratorGender);
+  const mergeRes = await reconcileSegmentsForFillMissingAndDedup({
+    freshSegments: freshOcrSegments,
+    fillMissing: isFillMissing,
+    autoDeduplicate: isAutoDeduplicate,
+    seriesId: resolvedSeriesId,
+    episodeId: resolvedEpisodeId,
+    existingSegmentsOverride,
+    report,
+    logContext: 'Pipeline-OCR',
+  });
+  const ocrOnlySegments = mergeRes.segments;
+  const fillMissingReport = mergeRes.fillMissingReport;
+  const hasPreservedKhmer = isFillMissing && ocrOnlySegments.some(
+    (s) => Boolean(String(s?.khmerTranslatedText || s?.khmerText || s?.khmer || '').trim())
+  );
   const ocrSpeakerRegistry = buildSpeakerRegistry(ocrOnlySegments);
   const totalApiCalls = Number(ocrApiCalls || 0) + Number(speakerIdentificationCalls || 0);
   const ocrPayload = {
     success: true,
     status: PIPELINE_STATUS.COMPLETED,
     mode: GENERATION_MODES.MODE_A_DIALOGUE,
-    generationMode: 'ocr_only',
+    generationMode: hasPreservedKhmer ? 'standard' : 'ocr_only',
     source: 'ocr_only_srt',
-    ocrOnly: true,
+    ocrOnly: !hasPreservedKhmer,
     genre,
     totalSegments: ocrOnlySegments.length,
     segments: ocrOnlySegments,
     script: ocrOnlySegments,
     speakers: Object.values(ocrSpeakerRegistry),
     speakerRegistry: ocrSpeakerRegistry,
+    ...(fillMissingReport ? { fillMissingReport } : {}),
     pipelineMeta: {
       jobId: jobId || ingestResult.jobId,
       seriesId: ingestResult.seriesId,
@@ -202,13 +342,12 @@ async function finalizeOcrOnlySrtPipeline({
       durationSec,
       ...(totalChunks != null ? { totalChunks } : { totalTimeMs }),
       completedAt: Date.now(),
+      ...(fillMissingReport ? { fillMissingReport } : {}),
       ...(pipelinePerformance ? { pipelinePerformance } : {}),
     },
   };
 
   report('persistScript', 99, `កំពុងរក្សាទុក Chinese .SRT (${ocrOnlySegments.length} ឃ្លា)...`);
-  const resolvedSeriesId = ingestResult?.seriesId || jobSeriesId || seriesId;
-  const resolvedEpisodeId = ingestResult?.episodeId || jobEpisodeId || episodeId;
   const { persistEpisodeScriptData } = require('../episodeService');
   await persistEpisodeScriptData({
     seriesId: resolvedSeriesId,
@@ -216,8 +355,9 @@ async function finalizeOcrOnlySrtPipeline({
     expectedSeriesId: jobSeriesId || seriesId || resolvedSeriesId,
     expectedEpisodeId: jobEpisodeId || episodeId || resolvedEpisodeId,
     scriptData: { ...ocrPayload, hasScript: ocrOnlySegments.length > 0, updatedAt: Date.now() },
-    generationMode: 'ocr_only',
-    status: 'ocr_ready',
+    generationMode: hasPreservedKhmer ? undefined : 'ocr_only',
+    status: hasPreservedKhmer ? 'translated' : 'ocr_ready',
+    fillMissingMergeInfo: fillMissingReport,
     jobId: jobId || ingestResult?.jobId,
   });
 
@@ -252,6 +392,10 @@ async function finalizeStages6To10AndPersist({
   genre = 'auto',
   force = false,
   forceRegen = false,
+  fillMissing = false,
+  autoDeduplicate = undefined,
+  existingSegmentsOverride = null,
+  semanticEquivalenceFn = null,
   generateAudio = false,
   ingestResult,
   jobId = null,
@@ -376,13 +520,42 @@ async function finalizeStages6To10AndPersist({
 
   let finalizedSegments = timingRes.timedSegments;
 
-  // Canonical Speaker Registry Sync
+  // Canonical Speaker Registry Sync on freshly scanned segments (before merging, so existing segments stay untouched)
   const syncResult = syncSegmentsWithSpeakerRegistry(finalizedSegments, {
     seriesSpeakerMap: mergedSpeakerMap,
   });
   finalizedSegments = syncResult.segments || finalizedSegments;
-  const speakerRegistry = syncResult.speakerRegistry || {};
-  const speakers = syncResult.speakers || [];
+  let speakerRegistry = syncResult.speakerRegistry || {};
+  let speakers = syncResult.speakers || [];
+
+  const isFillMissing = Boolean(fillMissing);
+  const isAutoDeduplicate = autoDeduplicate !== undefined ? Boolean(autoDeduplicate) : isFillMissing;
+  const resolvedSeriesId = ingestResult?.seriesId || jobSeriesId || seriesId;
+  const resolvedEpisodeId = ingestResult?.episodeId || jobEpisodeId || episodeId;
+
+  const mergeRes = await reconcileSegmentsForFillMissingAndDedup({
+    freshSegments: finalizedSegments,
+    fillMissing: isFillMissing,
+    autoDeduplicate: isAutoDeduplicate,
+    seriesId: resolvedSeriesId,
+    episodeId: resolvedEpisodeId,
+    existingSegmentsOverride,
+    aiClient: stage6AiClient,
+    modelName: stage6ModelName,
+    semanticEquivalenceFn,
+    signal,
+    report,
+    logContext,
+  });
+  finalizedSegments = mergeRes.segments;
+  const mergedOriginByIndex = mergeRes.originByIndex;
+  const fillMissingReport = mergeRes.fillMissingReport;
+
+  if (fillMissingReport) {
+    speakerRegistry = buildSpeakerRegistry(finalizedSegments);
+    speakers = Object.values(speakerRegistry);
+  }
+
   const updatedSeriesSpeakerMap = buildVerifiedSeriesSpeakerMapPatch(
     finalizedSegments,
     speakerRegistry,
@@ -447,10 +620,15 @@ async function finalizeStages6To10AndPersist({
     totalTokens: (ocrUsage.totalTokens || 0) + (transUsage.totalTokens || 0),
   };
 
-  const sourceCuesForCheck = mode === GENERATION_MODES.MODE_B_RECAP ? null : reconciledSegments;
+  const hasMergedOrDeduped = Boolean(
+    isFillMissing || (fillMissingReport && fillMissingReport.removedDuplicatesCount > 0)
+  );
+  const sourceCuesForCheck = (mode === GENERATION_MODES.MODE_B_RECAP || hasMergedOrDeduped)
+    ? null
+    : reconciledSegments;
   const coverageReport = computePipelineCompletenessReport({
     durationSec,
-    verifiedSourceCuesCount: reconciledSegments.length,
+    verifiedSourceCuesCount: hasMergedOrDeduped ? finalizedSegments.length : reconciledSegments.length,
     ocrTotalFrames,
     ocrVerifiedFrames,
     ocrUnresolvedFrames,
@@ -459,11 +637,21 @@ async function finalizeStages6To10AndPersist({
     ocrEngineMode,
     usage: combinedUsage,
   });
+  if (fillMissingReport) {
+    coverageReport.fillMissingReport = fillMissingReport;
+  }
 
   const ttsHasFailures = Boolean(ttsReport && (ttsReport.failedCount > 0 || ttsReport.isComplete === false));
-  const isPipelineComplete = (mode === GENERATION_MODES.MODE_B_RECAP
-    ? ((coverageReport.ocrUnresolvedFramesCount || 0) === 0 && finalizedSegments.length > 0)
-    : Boolean(coverageReport.oneToOneMappingValid)) && !ttsHasFailures;
+  const invalidNewCount = isFillMissing && Array.isArray(mergedOriginByIndex)
+    ? countInvalidNewKhmerSegments(finalizedSegments, mergedOriginByIndex)
+    : 0;
+  const isPipelineComplete = (
+    mode === GENERATION_MODES.MODE_B_RECAP
+      ? ((coverageReport.ocrUnresolvedFramesCount || 0) === 0 && finalizedSegments.length > 0)
+      : (isFillMissing
+        ? (ocrUnresolvedFrames === 0 && invalidNewCount === 0 && finalizedSegments.length > 0)
+        : Boolean(coverageReport.oneToOneMappingValid))
+  ) && !ttsHasFailures;
   const pipelineFinalStatus = isPipelineComplete ? 'completed' : 'review_needed';
 
   const resultPayload = {
@@ -481,6 +669,7 @@ async function finalizeStages6To10AndPersist({
     speakerRegistry,
     seriesSpeakerMap: updatedSeriesSpeakerMap,
     ...(speakerIdentificationStats ? { speakerIdentificationStats } : {}),
+    ...(fillMissingReport ? { fillMissingReport } : {}),
     coverage: coverageReport,
     recoveryReport: {
       status: pipelineFinalStatus,
@@ -515,14 +704,13 @@ async function finalizeStages6To10AndPersist({
       } : {}),
       ...(scriptResult.translationReport ? { translationReport: scriptResult.translationReport } : {}),
       ...(validationRes?.validationReport ? { validationReport: validationRes.validationReport } : {}),
+      ...(fillMissingReport ? { fillMissingReport } : {}),
       ...(ttsReport ? { ttsReport } : {}),
       ...(exportPrep?.reviewWarnings?.length ? { exportReviewWarnings: exportPrep.reviewWarnings } : {}),
     },
   };
 
   report('persistScript', 99, 'កំពុងរក្សាទុក & ផ្ទៀងផ្ទាត់ទិន្នន័យ Script ចូល series.json...');
-  const resolvedSeriesId = ingestResult?.seriesId || jobSeriesId || seriesId;
-  const resolvedEpisodeId = ingestResult?.episodeId || jobEpisodeId || episodeId;
   const { persistEpisodeScriptData } = require('../episodeService');
   const persistRes = await persistEpisodeScriptData({
     seriesId: resolvedSeriesId,
@@ -539,14 +727,17 @@ async function finalizeStages6To10AndPersist({
     seriesGenre: scriptResult.genre || genre,
     seriesDetectedGenre: scriptResult.detectedGenre || scriptResult.genre || genre,
     seriesSpeakerMap: updatedSeriesSpeakerMap,
+    fillMissingMergeInfo: fillMissingReport,
     jobId: jobId || ingestResult?.jobId,
   });
   console.log(`[${logContext}] ✅ Persisted ${persistRes.savedCount} script segments atomically to series.json for ${persistRes.episodeId} (status=${pipelineFinalStatus})`);
 
   if (jobId) {
-    const completeMsg = totalChunks != null
-      ? `Successfully processed ${finalizedSegments.length} segments across ${totalChunks} chunks.`
-      : `Pipeline completed with ${finalizedSegments.length} segments.`;
+    const completeMsg = isFillMissing && fillMissingReport
+      ? `Fill Missing completed: ${finalizedSegments.length} segments (kept ${fillMissingReport.keptExistingCount}, +${fillMissingReport.addedCount} added, -${fillMissingReport.removedDuplicatesCount} duplicates removed).`
+      : (totalChunks != null
+        ? `Successfully processed ${finalizedSegments.length} segments across ${totalChunks} chunks.`
+        : `Pipeline completed with ${finalizedSegments.length} segments.`);
     updateJob(jobId, {
       status: pipelineFinalStatus,
       progress: isPipelineComplete ? 100 : 99,
@@ -564,6 +755,7 @@ async function finalizeStages6To10AndPersist({
 module.exports = {
   saveVerifiedChineseSrtCheckpoint,
   enrichAndIdentifySpeakers,
+  reconcileSegmentsForFillMissingAndDedup,
   finalizeOcrOnlySrtPipeline,
   finalizeStages6To10AndPersist,
 };

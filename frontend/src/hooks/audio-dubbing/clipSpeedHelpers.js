@@ -1,6 +1,12 @@
 import { parseTimeToSeconds } from '../../utils/timestampUtils';
 import { mergeSegmentSpeedAudioResult } from '../../utils/audioSyncUtils';
 import {
+  promoteNonCollidingVoiceClips,
+  computeSingleClipAutoFitLocally,
+} from '../../utils/timelineOps';
+
+export { computeSingleClipAutoFitLocally };
+import {
   firstTruthy,
   buildVoiceVariantEntry,
   recomputeSegmentAudioOverrun,
@@ -82,6 +88,8 @@ export function buildInstantSpeedPatch({
     audioDurationSec: effectiveDuration,
     audioDuration: effectiveDuration,
     finalAudioDuration: effectiveDuration,
+    rawAudioDur: effectiveDuration,
+    originalAudioDuration: effectiveDuration,
     userCustomSpeed: true,
     audioOutdated: false,
     speedPending: false,
@@ -103,13 +111,15 @@ export function applySpeedPatchToSegments(segments, matchesTarget, speedPatch, f
     audioEndSec,
     audioOverrun: false,
   };
+  delete updated.renderedEnd;
+  delete updated.renderedDuration;
   updated.audioOverrun = recomputeSegmentAudioOverrun(updated, segments, index, fallbackStartSec);
   if (!updated.audioOverrun) {
     delete updated.overrunRatio;
   }
   const result = [...segments];
   result[index] = updated;
-  return result;
+  return promoteNonCollidingVoiceClips(result).segments;
 }
 
 export function isSameClipAudioSource(current, expected) {
@@ -143,7 +153,7 @@ export function applyPersistedSpeedResultToSegments(
   }
   const responseSegments = [...segments];
   responseSegments[index] = mergedSegment;
-  return responseSegments;
+  return promoteNonCollidingVoiceClips(responseSegments).segments;
 }
 
 function mergeSpeedRegenVariants(targetSeg, regenerated, opts) {
@@ -244,7 +254,7 @@ export function buildSpeedRegenCommittedSegment({
 
 export function applyGlobalSpeedToSegments(segments, nextSpeedValue) {
   const nextNumericSpeed = resolveNumericSpeed(nextSpeedValue);
-  return segments.map((seg) => {
+  const updated = segments.map((seg) => {
     if (seg.userCustomSpeed) return seg;
     const fileSpeed = Number(seg.audioFileSpeed) > 0 ? Number(seg.audioFileSpeed) : 1.0;
     const baseDur = resolveBaseDurForGlobalSpeed(seg, fileSpeed);
@@ -253,22 +263,41 @@ export function applyGlobalSpeedToSegments(segments, nextSpeedValue) {
       ? seg.audioStartSec
       : (typeof seg.startSec === 'number' ? seg.startSec : null);
     if (nextDur === null) return { ...seg, speed: nextSpeedValue };
-    return {
+    const nextSeg = {
       ...seg,
       speed: nextSpeedValue,
+      appliedSpeed: nextNumericSpeed,
+      audioFileSpeed: fileSpeed,
+      baseAudioDurationSec: baseDur,
+      rawAudioDurationSec: baseDur,
       finalAudioDuration: nextDur,
       audioDurationSec: nextDur,
       audioDuration: nextDur,
+      rawAudioDur: nextDur,
+      originalAudioDuration: nextDur,
       ...(segStart !== null ? { audioEndSec: parseFloat((segStart + nextDur).toFixed(3)) } : {}),
     };
+    delete nextSeg.renderedEnd;
+    delete nextSeg.renderedDuration;
+    return nextSeg;
   });
+  return promoteNonCollidingVoiceClips(updated).segments;
 }
 
 function resolveBaseDurForGlobalSpeed(seg, fileSpeed) {
-  if (typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0) return seg.rawAudioDur * fileSpeed;
+  if (typeof seg.baseAudioDurationSec === 'number' && seg.baseAudioDurationSec > 0) {
+    return seg.baseAudioDurationSec;
+  }
+  if (typeof seg.rawAudioDurationSec === 'number' && seg.rawAudioDurationSec > 0) {
+    return seg.rawAudioDurationSec;
+  }
+  if (typeof seg.naturalAudioDuration === 'number' && seg.naturalAudioDuration > 0) {
+    return seg.naturalAudioDuration;
+  }
   if (typeof seg.audioFileDurationSec === 'number' && seg.audioFileDurationSec > 0) {
     return seg.audioFileDurationSec * fileSpeed;
   }
+  if (typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0) return seg.rawAudioDur * fileSpeed;
   if (typeof seg.originalAudioDuration === 'number' && seg.originalAudioDuration > 0) {
     return seg.originalAudioDuration;
   }

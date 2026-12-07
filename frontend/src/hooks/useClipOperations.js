@@ -12,6 +12,7 @@ import {
   splitClip as splitClipOp,
   splitSegment as splitSegmentOp,
   autoAlign as autoAlignOp,
+  DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC,
   releaseSegmentFromManual as releaseSegmentFromManualOp,
   insertVideoAd as insertVideoAdOp,
   isGapClip,
@@ -67,6 +68,13 @@ function buildAutoAlignToastMessage(report = {}, segmentsChanged = false) {
   if (packedFromOtherLanesCount > 0) {
     const laneList = formatClipNumberSummary(packedNumbers);
     parts.push(`${packedFromOtherLanesCount} packed from VOICE 2+ (${laneList})`);
+  }
+
+  const snappedOverhangCount = Number(report?.snappedOverhangCount || 0);
+  if (snappedOverhangCount > 0) {
+    const snappedNumbers = Array.isArray(report?.snappedOverhangClipNumbers) ? report.snappedOverhangClipNumbers : [];
+    const snappedList = formatClipNumberSummary(snappedNumbers);
+    parts.push(`${snappedOverhangCount} overhang snapped${snappedList ? ` (${snappedList})` : ''}`);
   }
 
   return `✅ Auto-Align: ${parts.join(' • ')}`;
@@ -173,7 +181,7 @@ export function useClipOperations({
   const currentEpKeyRef = useRef(`${seriesId}:${episodeId}`);
   const audioEditVersionRef = useRef(0);
 
-  const flushPendingPersist = useCallback(async (forcedTarget = null) => {
+  const flushPendingPersist = useCallback(async (forcedTarget = null, { keepalive = false } = {}) => {
     if (persistTimeoutRef.current) {
       clearTimeout(persistTimeoutRef.current);
       persistTimeoutRef.current = null;
@@ -191,6 +199,7 @@ export function useClipOperations({
         episodeId: target.episodeId,
         operation: target.operation || 'update_segments',
         segments: target.segments,
+        keepalive,
       });
       clearPendingTimelinePersist(target.seriesId, target.episodeId, target.updatedAt);
       if (persisted?.updatedAt) {
@@ -226,7 +235,7 @@ export function useClipOperations({
   useEffect(() => {
     const onPageHide = () => {
       if (pendingPersistRef.current) {
-        flushPendingPersist();
+        flushPendingPersist(null, { keepalive: true });
       }
     };
     window.addEventListener('beforeunload', onPageHide);
@@ -498,7 +507,7 @@ export function useClipOperations({
     const opResult = autoAlignOp(currentState, {
       totalDuration: totalDur,
       options: {
-        minGapSec: 0.04,
+        minGapSec: DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC,
         maxShiftSec: 0.35,
         maxPlaybackSpeed: 1.45,
       },
@@ -784,7 +793,38 @@ export function useClipOperations({
   const handleUpdateClips = (newClips, updatedSegments = null) => {
     pushUndoSnapshot(videoClips, scriptData?.segments || []);
     invalidateRendered();
+    const clipsTs = Date.now();
     setVideoClips(newClips);
+    if (setVideoClipsUpdatedAt) {
+      setVideoClipsUpdatedAt((prev) => Math.max(clipsTs, Number(prev || 0) + 1));
+    }
+    if (seriesId && episodeId && Array.isArray(newClips)) {
+      const pendingKey = `${seriesId}:${episodeId}:clips`;
+      saveTimelineOperationToLocalStorage({
+        seriesId,
+        episodeId,
+        operation: 'update_video_clips',
+        videoClips: newClips,
+        updatedAt: clipsTs,
+      });
+      recordPendingTimelinePersist({
+        seriesId,
+        episodeId,
+        pendingKey,
+        operation: 'update_video_clips',
+        videoClips: newClips,
+        updatedAt: clipsTs,
+      });
+      persistTimelineOperationApi({
+        seriesId,
+        episodeId,
+        operation: 'update_video_clips',
+        videoClips: newClips,
+        keepalive: true,
+      })
+        .then(() => clearPendingTimelinePersist(seriesId, episodeId, clipsTs, pendingKey))
+        .catch((err) => console.warn('[useClipOperations] Could not persist updated video clips:', err?.message || err));
+    }
     if (updatedSegments && updatedSegments.length) {
       handleUpdateTimelineSegments(updatedSegments, true, true);
     }
@@ -1036,7 +1076,7 @@ export function useClipOperations({
         : (sRawStart + sAudioDur);
 
       let assignedRow = 0;
-      if (typeof seg.trackRow === 'number' && (seg.userShifted || seg.trackRow > 0)) {
+      if (typeof seg.trackRow === 'number' && seg.userShifted) {
         assignedRow = Math.max(0, seg.trackRow);
         rowEndTimes[assignedRow] = Math.max(rowEndTimes[assignedRow] || 0, sEnd);
       } else if (sRawStart >= (rowEndTimes[0] || 0) - 0.05) {
@@ -1106,17 +1146,73 @@ export function useClipOperations({
     pushUndoSnapshot(videoClips, scriptData?.segments || []);
     invalidateRendered();
 
+    let nextMutedState = false;
     const updated = videoClips.map((c) => {
       if (c.id === targetClipId) {
+        const nextMuted = !(c.isMuted === true || c.muted === true);
+        nextMutedState = nextMuted;
         return {
           ...c,
-          isMuted: !c.isMuted,
+          isMuted: nextMuted,
+          muted: nextMuted,
+          userMuted: nextMuted,
+          autoMuted: false,
         };
       }
       return c;
     });
 
+    const muteTs = Date.now();
     setVideoClips(updated);
+    if (setVideoClipsUpdatedAt) {
+      setVideoClipsUpdatedAt((prev) => Math.max(muteTs, Number(prev || 0) + 1));
+    }
+
+    if (seriesId && episodeId) {
+      const pendingKey = `${seriesId}:${episodeId}:clip:${targetClipId}`;
+      const clipPatch = {
+        isMuted: nextMutedState,
+        muted: nextMutedState,
+        userMuted: nextMutedState,
+        autoMuted: false,
+      };
+      const fallbackPayload = updated.length <= 80 ? { fallbackClips: updated } : {};
+      saveTimelineOperationToLocalStorage({
+        seriesId,
+        episodeId,
+        operation: 'update_video_clips',
+        videoClips: updated,
+        updatedAt: muteTs,
+      });
+      recordPendingTimelinePersist({
+        seriesId,
+        episodeId,
+        pendingKey,
+        operation: 'patch_video_clip',
+        clipId: targetClipId,
+        patch: clipPatch,
+        ...fallbackPayload,
+        updatedAt: muteTs,
+      });
+      persistTimelineOperationApi({
+        seriesId,
+        episodeId,
+        operation: 'patch_video_clip',
+        clipId: targetClipId,
+        patch: clipPatch,
+        ...fallbackPayload,
+        keepalive: true,
+      })
+        .then((persisted) => {
+          clearPendingTimelinePersist(seriesId, episodeId, muteTs, pendingKey);
+          if (persisted?.videoClipsUpdatedAt && setVideoClipsUpdatedAt) {
+            setVideoClipsUpdatedAt((prev) => Math.max(Number(prev || 0), persisted.videoClipsUpdatedAt));
+          }
+        })
+        .catch((err) => {
+          console.warn('[useClipOperations] Could not persist video clip mute:', err?.message || err);
+        });
+    }
   };
 
   // Toggle Mute / Unmute for a single voice segment
@@ -1131,19 +1227,69 @@ export function useClipOperations({
       window.dispatchEvent(new CustomEvent('timeline:segments-changed'));
     }
 
+    let matchedSeg = null;
+    let matchedIdx = -1;
+    let nextMutedState = false;
     const updated = scriptData.segments.map((seg, idx) => {
       const isTarget = isSegmentMatch(seg, targetKey, idx);
       if (isTarget) {
-        return {
+        const nextMuted = !(seg.muted === true || seg.isMuted === true);
+        nextMutedState = nextMuted;
+        matchedIdx = idx;
+        matchedSeg = {
           ...seg,
-          muted: !seg.muted,
+          muted: nextMuted,
         };
+        return matchedSeg;
       }
       return seg;
     });
 
     const audioEditVersion = markAudioOutdated();
-    setScriptData((prev) => prev ? ({ ...prev, segments: updated, updatedAt: Date.now() }) : null);
+    const muteSegTs = Math.max(Date.now(), Number(scriptData?.updatedAt || 0) + 1);
+    setScriptData((prev) => prev ? ({ ...prev, segments: updated, updatedAt: muteSegTs }) : null);
+
+    if (seriesId && episodeId && matchedSeg) {
+      const segPendingId = matchedSeg._uid || matchedSeg.id || matchedIdx;
+      const pendingKey = `${seriesId}:${episodeId}:seg:${segPendingId}`;
+      saveTimelineOperationToLocalStorage({
+        seriesId,
+        episodeId,
+        operation: 'update_segments',
+        segments: updated,
+        updatedAt: muteSegTs,
+        invalidateMaster: true,
+        audioOutdated: true,
+      });
+      recordPendingTimelinePersist({
+        seriesId,
+        episodeId,
+        pendingKey,
+        operation: 'patch_segment',
+        segmentId: matchedSeg.id,
+        segmentUid: matchedSeg._uid,
+        segmentIndex: matchedIdx,
+        patch: { muted: nextMutedState },
+        updatedAt: muteSegTs,
+      });
+      persistTimelineOperationApi({
+        seriesId,
+        episodeId,
+        operation: 'patch_segment',
+        segmentId: matchedSeg.id,
+        segmentUid: matchedSeg._uid,
+        segmentIndex: matchedIdx,
+        patch: { muted: nextMutedState },
+        keepalive: true,
+      })
+        .then((persisted) => {
+          clearPendingTimelinePersist(seriesId, episodeId, muteSegTs, pendingKey);
+          if (persisted?.updatedAt) {
+            setScriptData((prev) => (prev ? { ...prev, updatedAt: Math.max(Number(prev.updatedAt || 0), persisted.updatedAt) } : prev));
+          }
+        })
+        .catch((err) => console.warn('[useClipOperations] Could not persist segment mute:', err?.message || err));
+    }
 
     if (audioGenerated) {
       syncTimelineAudioApi(updated, getProjectName(), getVideoId(), episodeId, seriesId)

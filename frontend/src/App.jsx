@@ -598,6 +598,7 @@ export default function App() {
     setDuration: handleSetDuration,
     videoClips: media.videoClips,
     setVideoClips: media.setVideoClips,
+    hydrateVideoClips: media.hydrateVideoClips,
     videoClipsUpdatedAt: media.videoClipsUpdatedAt,
     setVideoClipsUpdatedAt: media.setVideoClipsUpdatedAt,
     activeClipId: media.activeClipId,
@@ -623,6 +624,9 @@ export default function App() {
 
   const prevRawRendered = renderRef.current.renderedVideo || null;
   const [previewChoice, setPreviewChoice] = useState(null);
+  const [mutedTracks, setMutedTracks] = useState({ video: false, voice: false, subs: false, cleanBgm: false });
+  const isVideoTrackMuted = Boolean(mutedTracks.video || mutedTracks.video_0);
+  const isVoiceTrackMuted = Boolean(mutedTracks.voice || mutedTracks.voice_0);
   const proxySettings = useMemo(() => {
     const combined = {
       ...(voiceSettings || EMPTY_OBJECT),
@@ -745,8 +749,11 @@ export default function App() {
     setIsPlaying: playback.setIsPlaying,
     setSelectedSegmentId: media.setSelectedSegmentId,
     selectedVideo: media.selectedVideo,
+    videoMetadata: media.videoMetadata,
+    duration: playback.duration,
     seriesId: series.seriesId,
     episodeId: series.episodeId,
+    activeEpisode: series.activeEpisode,
     activeSeries: series.activeSeries,
     handleSaveEpisodeBackground: series.handleSaveEpisodeBackground,
     onSaveEpisodeBackground: series.handleSaveEpisodeBackground,
@@ -1529,12 +1536,16 @@ export default function App() {
                   onImportClick={handleImportClick}
                   onVideoSelected={handleVideoSelected}
                   videoClips={media.videoClips || EMPTY_CLIPS}
+                  isVideoTrackMuted={isVideoTrackMuted}
+                  isVoiceTrackMuted={isVoiceTrackMuted}
                   autoNextEpisode={autoNextEpisode}
                   onToggleAutoNextEpisode={handleToggleAutoNextEpisode}
                   playbackRate={playback.playbackRate}
                   onChangePlaybackRate={playback.setPlaybackRate}
                   bgmAudioUrl={resolvedStudioBgm?.bgmAudioUrl || null}
                   separationPreset={desiredStudioPreset}
+                  ocrRegion={series.activeSeries?.ocrRegion || null}
+                  onUpdateOcrRegion={series.updateSeriesOcrRegion}
                 />
               </ErrorBoundary>
             </div>
@@ -1602,6 +1613,7 @@ export default function App() {
                   pendingVoiceSwitches={audio.pendingVoiceSwitches}
                   onUpdateSegmentText={handleUpdateSegmentText}
                   onUpdateSegmentSpeed={audio.handleUpdateSegmentSpeed}
+                  onAutoFitSegment={audio.handleAutoFitSegment}
                   onToggleDeliveryType={handleToggleDeliveryType}
                   onSplitSegment={audio.handleSplitSegment}
                   onAutoSplitSegment={clips.handleAutoSplitSegment}
@@ -1666,6 +1678,8 @@ export default function App() {
                 onUpdateSegments={handleUpdateTimelineSegments}
                 onToggleMuteSegment={handleToggleMuteSegment}
                 onToggleMuteVideoClip={handleToggleMuteVideoClip}
+                mutedTracks={mutedTracks}
+                setMutedTracks={setMutedTracks}
                 onToggleDeliveryType={handleToggleDeliveryType}
                 speakerRegistry={speakerRegistry || EMPTY_OBJECT}
                 voiceSettings={voiceSettings || EMPTY_OBJECT}

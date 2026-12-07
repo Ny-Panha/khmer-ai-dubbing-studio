@@ -3,8 +3,250 @@ import {
   normalizeKhmerVolume,
   resolveSegmentAudioUrl,
   getSegmentRelativePlaybackRate,
+  resolveSegmentTimelineEndBound,
+  buildNextSpokenSegmentStartMap,
 } from './audioSyncUtils.js';
 import { isSegmentMuted } from './canonicalSchemas.js';
+import {
+  resolveInnerThoughtEffectConfig,
+  normalizeEffectConfigKey,
+  shouldApplyRealtimeInnerThoughtReverb,
+} from './voiceCacheUtils.js';
+
+export const INNER_THOUGHT_HIGHPASS_HZ = 220;
+export const INNER_THOUGHT_LOWPASS_HZ = 5400;
+export const INNER_THOUGHT_MAKEUP_GAIN = 1.3;
+
+export function parseInnerThoughtTapParams(effectConfig = null) {
+  const cfg = resolveInnerThoughtEffectConfig(effectConfig);
+  const delays = String(cfg.delays || '70|150|240')
+    .split('|')
+    .map((v) => Number(v))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  const decays = String(cfg.decays || '0.42|0.28|0.15')
+    .split('|')
+    .map((v) => Number(v));
+  return {
+    config: cfg,
+    inGain: Number.isFinite(Number(cfg.inGain)) ? Number(cfg.inGain) : 0.78,
+    outGain: Number.isFinite(Number(cfg.outGain)) ? Number(cfg.outGain) : 0.85,
+    taps: (delays.length > 0 ? delays : [70, 150, 240]).map((delayMs, idx) => ({
+      delayMs,
+      delaySec: Math.max(0.001, delayMs / 1000),
+      decay: Number.isFinite(decays[idx]) ? Math.max(0, Math.min(1, decays[idx])) : 0.2,
+    })),
+  };
+}
+
+export function buildSegmentEffectSignature(seg, resolvedUrl = null) {
+  if (!shouldApplyRealtimeInnerThoughtReverb(seg, resolvedUrl)) return 'clean';
+  return normalizeEffectConfigKey(
+    'inner_thought',
+    seg?.audioEffect || 'inner_thought_reverb',
+    seg?.effectConfig || null
+  );
+}
+
+/**
+ * Real-time Web Audio internal-monologue chain matching FFmpeg `applyInnerThoughtAudioEffect`:
+ * highpass 220Hz -> lowpass 5400Hz -> dry + multi-tap 70ms/150ms/240ms delay mix -> 1.30x + limiter.
+ * Safely returns null on minimal mock AudioContexts lacking BiquadFilter/Delay support.
+ */
+export function createInnerThoughtEffectChain(ctx, destinationNode, effectConfig = null) {
+  if (
+    !ctx
+    || !destinationNode
+    || typeof ctx.createGain !== 'function'
+    || typeof ctx.createBiquadFilter !== 'function'
+    || typeof ctx.createDelay !== 'function'
+  ) {
+    return null;
+  }
+
+  const parsed = parseInnerThoughtTapParams(effectConfig);
+  const effectKey = normalizeEffectConfigKey('inner_thought', 'inner_thought_reverb', parsed.config);
+  const now = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+
+  const setParam = (param, val) => {
+    if (!param) return;
+    if (typeof param.setValueAtTime === 'function') {
+      param.setValueAtTime(val, now);
+    } else {
+      param.value = val;
+    }
+  };
+
+  const inputGain = ctx.createGain();
+  setParam(inputGain.gain, 1.0);
+
+  const highpass = ctx.createBiquadFilter();
+  highpass.type = 'highpass';
+  setParam(highpass.frequency, INNER_THOUGHT_HIGHPASS_HZ);
+
+  const lowpass = ctx.createBiquadFilter();
+  lowpass.type = 'lowpass';
+  setParam(lowpass.frequency, INNER_THOUGHT_LOWPASS_HZ);
+
+  const dryGain = ctx.createGain();
+  setParam(dryGain.gain, parsed.inGain);
+
+  const wetMasterGain = ctx.createGain();
+  setParam(wetMasterGain.gain, parsed.outGain);
+
+  const outputGain = ctx.createGain();
+  setParam(outputGain.gain, INNER_THOUGHT_MAKEUP_GAIN);
+
+  let limiter = null;
+  if (typeof ctx.createDynamicsCompressor === 'function') {
+    limiter = ctx.createDynamicsCompressor();
+    setParam(limiter.threshold, -1.0);
+    setParam(limiter.knee, 3.0);
+    setParam(limiter.ratio, 12.0);
+    setParam(limiter.attack, 0.005);
+    setParam(limiter.release, 0.05);
+  }
+
+  inputGain.connect(highpass);
+  highpass.connect(lowpass);
+
+  lowpass.connect(dryGain);
+  dryGain.connect(outputGain);
+
+  const delayNodes = [];
+  const tapGains = [];
+  for (const tap of parsed.taps) {
+    const delayNode = ctx.createDelay(Math.max(1.0, tap.delaySec + 0.1));
+    setParam(delayNode.delayTime, tap.delaySec);
+    const tapGain = ctx.createGain();
+    setParam(tapGain.gain, tap.decay);
+    lowpass.connect(delayNode);
+    delayNode.connect(tapGain);
+    tapGain.connect(wetMasterGain);
+    delayNodes.push(delayNode);
+    tapGains.push(tapGain);
+  }
+  wetMasterGain.connect(outputGain);
+
+  const tailNode = limiter || outputGain;
+  if (limiter) {
+    outputGain.connect(limiter);
+  }
+  tailNode.connect(destinationNode);
+
+  return {
+    input: inputGain,
+    output: tailNode,
+    highpass,
+    lowpass,
+    dryGain,
+    wetMasterGain,
+    outputGain,
+    limiter,
+    delayNodes,
+    tapGains,
+    effectConfig: parsed.config,
+    effectKey,
+    disconnect() {
+      const nodes = [inputGain, highpass, lowpass, dryGain, wetMasterGain, outputGain, limiter, ...delayNodes, ...tapGains];
+      for (const n of nodes) {
+        if (!n || typeof n.disconnect !== 'function') continue;
+        try { n.disconnect(); } catch (_err) {}
+      }
+    },
+  };
+}
+
+/**
+ * Route an HTMLAudioElement through a shared AudioContext for 0ms real-time inner-thought reverb.
+ * Guards against double createMediaElementSource() and avoids capturing suspended contexts cleanly.
+ */
+export function syncMediaElementInnerThoughtEffect(el, {
+  ctx,
+  stateMap,
+  enableReverb = false,
+  effectConfig = null,
+  targetVolume = 1.0,
+  muted = false,
+  onlyWhenRunning = true,
+} = {}) {
+  if (!el || !stateMap) return false;
+  let state = stateMap.get(el);
+
+  if (!state) {
+    if (!enableReverb) return false;
+    if (!ctx || ctx.state === 'closed' || typeof ctx.createMediaElementSource !== 'function') return false;
+    if (onlyWhenRunning && ctx.state !== 'running') return false;
+    try {
+      const sourceNode = ctx.createMediaElementSource(el);
+      const routeGain = ctx.createGain();
+      sourceNode.connect(routeGain);
+      state = {
+        ctx,
+        sourceNode,
+        routeGain,
+        effectChain: null,
+        effectKey: null,
+        connectedDirect: false,
+      };
+      stateMap.set(el, state);
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  if (!state.ctx || state.ctx.state === 'closed') return false;
+  const activeCtx = state.ctx;
+  const nextGain = muted ? 0 : Math.max(0, Math.min(2.0, Number(targetVolume) || 0));
+  try {
+    if (typeof state.routeGain.gain.setValueAtTime === 'function') {
+      state.routeGain.gain.setValueAtTime(nextGain, activeCtx.currentTime || 0);
+    } else {
+      state.routeGain.gain.value = nextGain;
+    }
+    el.muted = false;
+    el.volume = 1.0;
+  } catch (_err) {}
+
+  const desiredKey = enableReverb
+    ? normalizeEffectConfigKey('inner_thought', 'inner_thought_reverb', effectConfig)
+    : 'clean';
+
+  if (state.effectKey === desiredKey && (enableReverb ? state.effectChain : state.connectedDirect)) {
+    return true;
+  }
+
+  try { state.routeGain.disconnect(); } catch (_err) {}
+  if (state.effectChain) {
+    state.effectChain.disconnect();
+    state.effectChain = null;
+  }
+  state.connectedDirect = false;
+
+  if (enableReverb) {
+    const chain = createInnerThoughtEffectChain(activeCtx, activeCtx.destination, effectConfig);
+    if (chain) {
+      state.routeGain.connect(chain.input);
+      state.effectChain = chain;
+      state.effectKey = desiredKey;
+      return true;
+    }
+  }
+
+  state.routeGain.connect(activeCtx.destination);
+  state.connectedDirect = true;
+  state.effectKey = 'clean';
+  return true;
+}
+
+export function disconnectMediaElementInnerThoughtEffect(el, stateMap) {
+  if (!el || !stateMap) return;
+  const state = stateMap.get(el);
+  if (!state) return;
+  try { state.sourceNode?.disconnect(); } catch (_err) {}
+  try { state.routeGain?.disconnect(); } catch (_err) {}
+  try { state.effectChain?.disconnect(); } catch (_err) {}
+  stateMap.delete(el);
+}
 
 export const CROSSFADE_MIN_OVERLAP_SEC = 0.015;
 export const CROSSFADE_MAX_DURATION_SEC = 0.35;
@@ -418,6 +660,11 @@ export class AudioBufferLRUCache {
         this.cache.delete(key);
       }
     }
+    for (const key of Array.from(this.inflight.keys())) {
+      if (key === url || (baseUrl && key.split('?')[0] === baseUrl)) {
+        this.inflight.delete(key);
+      }
+    }
     for (const key of Array.from(this.failedAt.keys())) {
       if (key === url || (baseUrl && key.split('?')[0] === baseUrl)) {
         this.failedAt.delete(key);
@@ -442,12 +689,59 @@ export class AudioBufferLRUCache {
   }
 }
 
+function resolveScheduledClipWindow({
+  seg,
+  sStart,
+  sTrimmed,
+  baseOffset,
+  rawDur,
+  segmentRate,
+  buffer,
+  nextSpokenSegStart = null,
+}) {
+  const hasExplicitBound = resolveSegmentTimelineEndBound(seg, sStart) !== null;
+  const boundEnd = hasExplicitBound
+    ? resolveSegmentTimelineEndBound(seg, sStart, nextSpokenSegStart)
+    : null;
+  const bufferDur = (buffer && Number.isFinite(buffer.duration) && buffer.duration > baseOffset + 0.02)
+    ? Math.max(0.05, (buffer.duration - baseOffset) / segmentRate)
+    : null;
+  const hasExplicitFinal = typeof seg.finalAudioDuration === 'number' && Number.isFinite(seg.finalAudioDuration) && seg.finalAudioDuration > 0;
+
+  let effectiveDur;
+  let isEndClamped = false;
+
+  if (boundEnd !== null) {
+    const maxByBound = Math.max(0.05, boundEnd - sStart);
+    const metaOrBufferDur = sTrimmed
+      ? maxByBound
+      : (bufferDur ?? (hasExplicitFinal ? seg.finalAudioDuration : rawDur));
+    effectiveDur = Math.min(metaOrBufferDur, maxByBound);
+    const underlyingDur = bufferDur ?? (hasExplicitFinal ? seg.finalAudioDuration : rawDur);
+    isEndClamped = Boolean(underlyingDur > effectiveDur + 0.015);
+  } else if (sTrimmed) {
+    effectiveDur = rawDur;
+  } else if (!hasExplicitFinal && bufferDur !== null) {
+    effectiveDur = bufferDur;
+  } else {
+    effectiveDur = rawDur;
+  }
+
+  return {
+    effectiveDur,
+    sEnd: sStart + effectiveDur,
+    boundEnd,
+    isEndClamped,
+  };
+}
+
 function stopScheduledNodeItem(item) {
   if (!item) return;
   try {
     item.sourceNode?.stop();
     item.sourceNode?.disconnect();
     item.gainNode?.disconnect();
+    item.effectChain?.disconnect();
   } catch (_err) {
     // Ignore stop errors on already-ended BufferSourceNodes
   }
@@ -468,13 +762,17 @@ function getSegmentWindowBounds(seg) {
   return { start, end };
 }
 
+function isSegmentAudioOutdated(seg) {
+  return Boolean(seg && (seg.audioOutdated === true || seg.ttsStatus === 'outdated'));
+}
+
 function collectPreloadCandidates(segments, now, lookaheadSec, maxClips, { seriesId = null, episodeId = null } = {}) {
   if (!Array.isArray(segments) || segments.length === 0) return [];
   const seenUrls = new Set();
   const list = [];
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
-    if (!seg || isSegmentMuted(seg)) continue;
+    if (!seg || isSegmentMuted(seg) || isSegmentAudioOutdated(seg)) continue;
     const rawUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
     if (!rawUrl || seenUrls.has(rawUrl)) continue;
     const { start, end } = getSegmentWindowBounds(seg);
@@ -598,14 +896,101 @@ export class WebAudioScheduler {
     } catch (_) {}
   }
 
-  hotSwapSegmentAudio({ segmentId = null, segmentUid = null, oldAudioUrl = null, newAudioUrl = null } = {}) {
+  routeSegmentGainNode(gainNode, ctx, useRealtimeReverb = false, effectConfig = null) {
+    if (!gainNode || !this.masterGain) return null;
+    if (useRealtimeReverb) {
+      const chain = createInnerThoughtEffectChain(ctx, this.masterGain, effectConfig);
+      if (chain) {
+        gainNode.connect(chain.input);
+        return chain;
+      }
+    }
+    gainNode.connect(this.masterGain);
+    return null;
+  }
+
+  applyNodeEffectRouting(item, useRealtimeReverb = false, effectConfig = null, nextEffectSignature = 'clean') {
+    if (!item || !item.gainNode || !this.ctx || !this.masterGain) return;
+    if (item.effectSignature === nextEffectSignature) return;
+    try {
+      item.gainNode.disconnect();
+    } catch (_err) {}
+    if (item.effectChain) {
+      item.effectChain.disconnect();
+      item.effectChain = null;
+    }
+    item.effectChain = this.routeSegmentGainNode(item.gainNode, this.ctx, useRealtimeReverb, effectConfig);
+    item.useRealtimeReverb = Boolean(item.effectChain);
+    item.effectSignature = nextEffectSignature;
+  }
+
+  updateSegmentDelivery({
+    segmentId = null,
+    segmentUid = null,
+    audioUrl = null,
+    deliveryType = 'out_loud',
+    audioEffect = null,
+    effectConfig = null,
+  } = {}) {
+    this.lastSyncArgs = null;
+    const targetKeys = new Set();
+    if (segmentUid !== null && segmentUid !== undefined) targetKeys.add(String(segmentUid));
+    if (segmentId !== null && segmentId !== undefined) targetKeys.add(String(segmentId));
+    const urlBase = typeof audioUrl === 'string' ? audioUrl.split('?')[0] : null;
+
+    for (const [key, item] of this.scheduledNodes.entries()) {
+      const itemBase = typeof item?.url === 'string' ? item.url.split('?')[0] : null;
+      const keyMatch = targetKeys.has(key)
+        || (segmentUid !== null && segmentUid !== undefined && String(item.segUid) === String(segmentUid))
+        || (segmentId !== null && segmentId !== undefined && String(item.segId) === String(segmentId))
+        || (urlBase && itemBase === urlBase);
+      if (!keyMatch) continue;
+
+      const segStub = { deliveryType, audioEffect, effectConfig, audioUrl: item.url || audioUrl };
+      const useRealtimeReverb = shouldApplyRealtimeInnerThoughtReverb(segStub, item.url || audioUrl);
+      const nextEffectSignature = buildSegmentEffectSignature(segStub, item.url || audioUrl);
+      this.applyNodeEffectRouting(item, useRealtimeReverb, effectConfig, nextEffectSignature);
+    }
+  }
+
+  hotSwapSegmentAudio({
+    segmentId = null,
+    segmentUid = null,
+    oldAudioUrl = null,
+    newAudioUrl = null,
+    deliveryOnly = false,
+    audioFileUnchanged = false,
+    deliveryType = null,
+    audioEffect = null,
+    effectConfig = null,
+    segment = null,
+  } = {}) {
+    const oldBase = typeof oldAudioUrl === 'string' ? oldAudioUrl.split('?')[0] : null;
+    const newBase = typeof newAudioUrl === 'string' ? newAudioUrl.split('?')[0] : null;
+    const sameDryFileDeliverySwap = Boolean(
+      deliveryOnly && (audioFileUnchanged || (oldBase && newBase && oldBase === newBase))
+    );
+
+    if (sameDryFileDeliverySwap) {
+      this.updateSegmentDelivery({
+        segmentId,
+        segmentUid,
+        audioUrl: newAudioUrl || oldAudioUrl,
+        deliveryType: deliveryType || segment?.deliveryType || 'out_loud',
+        audioEffect: audioEffect ?? segment?.audioEffect ?? null,
+        effectConfig: effectConfig ?? segment?.effectConfig ?? null,
+      });
+      return;
+    }
+
     if (oldAudioUrl) this.lruCache.evictByUrl(oldAudioUrl);
     if (newAudioUrl) this.lruCache.evictByUrl(newAudioUrl);
+    this.lastSyncArgs = null;
+    this.pendingAutoScheduleKeys.clear();
 
     const targetKeys = new Set();
     if (segmentUid !== null && segmentUid !== undefined) targetKeys.add(String(segmentUid));
     if (segmentId !== null && segmentId !== undefined) targetKeys.add(String(segmentId));
-    const oldBase = typeof oldAudioUrl === 'string' ? oldAudioUrl.split('?')[0] : null;
 
     for (const [key, item] of Array.from(this.scheduledNodes.entries())) {
       const itemBase = typeof item?.url === 'string' ? item.url.split('?')[0] : null;
@@ -846,6 +1231,11 @@ export class WebAudioScheduler {
     targetVol,
     playbackSignature,
     rawUrl,
+    useRealtimeReverb = false,
+    effectConfig = null,
+    effectSignature = 'clean',
+    segId = null,
+    segUid = null,
   }) {
     if (!ctx || !audioBuffer || !this.masterGain) return false;
     try {
@@ -864,7 +1254,7 @@ export class WebAudioScheduler {
       });
 
       sourceNode.connect(gainNode);
-      gainNode.connect(this.masterGain);
+      const effectChain = this.routeSegmentGainNode(gainNode, ctx, useRealtimeReverb, effectConfig);
 
       const timeDelta = segStart - timelineNow;
       if (timeDelta > 0) {
@@ -875,6 +1265,11 @@ export class WebAudioScheduler {
           this.scheduledNodes.set(segKey, {
             sourceNode,
             gainNode,
+            effectChain,
+            useRealtimeReverb: Boolean(effectChain),
+            effectSignature,
+            segId,
+            segUid,
             segStart,
             segEnd: playbackEnd,
             rawSegEnd: effectiveSegEnd,
@@ -895,6 +1290,11 @@ export class WebAudioScheduler {
           this.scheduledNodes.set(segKey, {
             sourceNode,
             gainNode,
+            effectChain,
+            useRealtimeReverb: Boolean(effectChain),
+            effectSignature,
+            segId,
+            segUid,
             segStart,
             segEnd: playbackEnd,
             rawSegEnd: effectiveSegEnd,
@@ -910,6 +1310,7 @@ export class WebAudioScheduler {
       }
       sourceNode.disconnect();
       gainNode.disconnect();
+      effectChain?.disconnect();
       return false;
     } catch (err) {
       console.warn('[WebAudioScheduler] schedule error:', err);
@@ -985,10 +1386,11 @@ export class WebAudioScheduler {
     const activeKeyMap = new Map();
     const nearbyCrossfadeEntries = [];
     const segMetaByIdx = new Map();
+    const nextSpokenStartMap = buildNextSpokenSegmentStartMap(segments);
     if (Array.isArray(segments)) {
       for (let idx = 0; idx < segments.length; idx++) {
         const seg = segments[idx];
-        if (isSegmentMuted(seg)) continue;
+        if (isSegmentMuted(seg) || isSegmentAudioOutdated(seg)) continue;
         const key = String(seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx));
         const sStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
           ? seg.audioStartSec
@@ -1004,31 +1406,29 @@ export class WebAudioScheduler {
             : ((typeof seg.audioDuration === 'number' && seg.audioDuration > 0) ? seg.audioDuration : 2.5));
         const sTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
         const rawOffset = typeof seg.audioOffset === 'number' && !isNaN(seg.audioOffset) ? seg.audioOffset : 0;
-        const playbackSignature = JSON.stringify([
-          rawOffset,
-          sTrimmed,
-          Number.isFinite(seg.audioEndSec) ? seg.audioEndSec : null,
-          rawDur,
-          segmentRate,
-          seg.speed ?? null,
-          seg.audioFileSpeed ?? null,
-          seg.appliedSpeed ?? null,
-          Boolean(seg.speedPending),
-        ]);
+        const useRealtimeReverb = shouldApplyRealtimeInnerThoughtReverb(seg, sUrl);
+        const effectSignature = buildSegmentEffectSignature(seg, sUrl);
         const cachedEntry = sUrl ? this.lruCache.get(sUrl) : null;
         const leadSkipSec = (cachedEntry && rawOffset === 0 && !seg.userTrimmed) ? (cachedEntry.leadSkipSec || 0) : 0;
         const baseOffset = rawOffset + leadSkipSec;
+        const nextSpokenSegStart = nextSpokenStartMap.get(seg) ?? null;
 
-        let effectiveDur = rawDur;
-        let sEnd = sStart + rawDur;
-        if (sTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > sStart) {
-          sEnd = seg.audioEndSec;
-          effectiveDur = Math.max(0.05, sEnd - sStart);
-        } else if (!(typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0) &&
-            cachedEntry && cachedEntry.buffer && Number.isFinite(cachedEntry.buffer.duration) && cachedEntry.buffer.duration > baseOffset + 0.02) {
-          effectiveDur = Math.max(0.05, (cachedEntry.buffer.duration - baseOffset) / segmentRate);
-          sEnd = sStart + effectiveDur;
-        }
+        const {
+          effectiveDur,
+          sEnd,
+          boundEnd,
+          isEndClamped,
+        } = resolveScheduledClipWindow({
+          seg,
+          sStart,
+          sTrimmed,
+          baseOffset,
+          rawDur,
+          segmentRate,
+          buffer: cachedEntry?.buffer || null,
+          nextSpokenSegStart,
+        });
+        const playbackSignature = `${rawOffset}|${sTrimmed ? 1 : 0}|${Number.isFinite(seg.audioEndSec) ? seg.audioEndSec : ''}|${boundEnd ?? ''}|${rawDur}|${segmentRate}|${seg.speed ?? ''}|${seg.audioFileSpeed ?? ''}|${seg.appliedSpeed ?? ''}|${seg.speedPending ? 1 : 0}`;
 
         activeKeyMap.set(key, { segStart: sStart, segEnd: sEnd, url: sUrl, playbackSignature });
         segMetaByIdx.set(idx, {
@@ -1044,6 +1444,10 @@ export class WebAudioScheduler {
           sTrimmed,
           segmentRate,
           playbackSignature,
+          useRealtimeReverb,
+          effectSignature,
+          isEndClamped,
+          nextSpokenSegStart,
         });
 
         // Include nearby clips for O(1) chronological crossfade plan calculation
@@ -1058,7 +1462,9 @@ export class WebAudioScheduler {
       }
     }
 
-    const crossfadePlanMap = computeOverlapCrossfadePlan(nearbyCrossfadeEntries);
+    const crossfadePlanMap = nearbyCrossfadeEntries.length > 1
+      ? computeOverlapCrossfadePlan(nearbyCrossfadeEntries)
+      : null;
 
     // Cleanup finished, deleted, or moved segments
     for (const [key, item] of this.scheduledNodes.entries()) {
@@ -1084,7 +1490,7 @@ export class WebAudioScheduler {
     // Filter segments in active scheduling window: [timelineNow - 0.05, timelineNow + lookaheadSec]
     for (let idx = 0; idx < segments.length; idx++) {
       const seg = segments[idx];
-      if (isSegmentMuted(seg)) {
+      if (isSegmentMuted(seg) || isSegmentAudioOutdated(seg)) {
         const segKey = String(seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx));
         if (this.scheduledNodes.has(segKey)) {
           stopScheduledNodeItem(this.scheduledNodes.get(segKey));
@@ -1107,6 +1513,10 @@ export class WebAudioScheduler {
         sTrimmed,
         segmentRate,
         playbackSignature,
+        useRealtimeReverb,
+        effectSignature,
+        isEndClamped = false,
+        nextSpokenSegStart = null,
       } = meta;
       const segmentPlaybackRate = effectiveRate * segmentRate;
 
@@ -1123,11 +1533,21 @@ export class WebAudioScheduler {
         continue;
       }
 
-      const crossfadePlan = crossfadePlanMap.get(segKey) || { fadeIn: null, fadeOut: null };
+      const rawCrossfadePlan = (crossfadePlanMap && crossfadePlanMap.get(segKey)) || { fadeIn: null, fadeOut: null };
       // Allow clip to play smoothly through its crossfade fade-out end (never abruptly cut before overlap)
-      const playbackEnd = crossfadePlan.fadeOut
-        ? Math.min(effectiveSegEnd, crossfadePlan.fadeOut.endSec)
+      const playbackEnd = rawCrossfadePlan.fadeOut
+        ? Math.min(effectiveSegEnd, rawCrossfadePlan.fadeOut.endSec)
         : effectiveSegEnd;
+      const crossfadePlan = (isEndClamped && !rawCrossfadePlan.fadeOut && (playbackEnd - segStart) > 0.04)
+        ? {
+            ...rawCrossfadePlan,
+            fadeOut: {
+              startSec: Number((playbackEnd - 0.015).toFixed(3)),
+              endSec: Number(playbackEnd.toFixed(3)),
+              durSec: 0.015,
+            },
+          }
+        : rawCrossfadePlan;
 
       // Once clip has faded completely to 0% or finished playing, stop cleanly
       if (timelineNow >= playbackEnd) {
@@ -1144,6 +1564,7 @@ export class WebAudioScheduler {
         effectiveRate.toFixed(3),
         segmentRate.toFixed(3),
         targetVol.toFixed(3),
+        isEndClamped ? '1' : '0',
       ].join('|');
 
       if (!cachedEntry) {
@@ -1161,16 +1582,34 @@ export class WebAudioScheduler {
             const liveNow = this.estimateLiveTimelineNow();
             const decodedLeadSkip = (rawOffset === 0 && !seg.userTrimmed) ? (entry.leadSkipSec || 0) : 0;
             const decodedBaseOffset = rawOffset + decodedLeadSkip;
-            let decodedEnd = effectiveSegEnd;
-            if (!sTrimmed && !(typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0) &&
-                Number.isFinite(entry.buffer.duration) && entry.buffer.duration > decodedBaseOffset + 0.02) {
-              decodedEnd = segStart + Math.max(0.05, (entry.buffer.duration - decodedBaseOffset) / segmentRate);
-            }
-            const hardCappedEnd = crossfadePlan.fadeOut
-              ? Math.min(decodedEnd, crossfadePlan.fadeOut.endSec)
+            const decodedWin = resolveScheduledClipWindow({
+              seg,
+              sStart: segStart,
+              sTrimmed,
+              baseOffset: decodedBaseOffset,
+              rawDur: effectiveSegEnd - segStart,
+              segmentRate,
+              buffer: entry.buffer,
+              nextSpokenSegStart,
+            });
+            const decodedEnd = decodedWin.sEnd;
+            const hardCappedEnd = rawCrossfadePlan.fadeOut
+              ? Math.min(decodedEnd, rawCrossfadePlan.fadeOut.endSec)
               : decodedEnd;
+            const asyncCrossfadePlan = (decodedWin.isEndClamped && !rawCrossfadePlan.fadeOut && (hardCappedEnd - segStart) > 0.04)
+              ? {
+                  ...rawCrossfadePlan,
+                  fadeOut: {
+                    startSec: Number((hardCappedEnd - 0.015).toFixed(3)),
+                    endSec: Number(hardCappedEnd.toFixed(3)),
+                    durSec: 0.015,
+                  },
+                }
+              : rawCrossfadePlan;
 
             if (liveNow >= (segStart - 0.1) && liveNow < (hardCappedEnd - 0.05)) {
+              const liveUseReverb = shouldApplyRealtimeInnerThoughtReverb(seg, rawUrl);
+              const liveEffectSig = buildSegmentEffectSignature(seg, rawUrl);
               this.scheduleDecodedSegmentNode({
                 ctx,
                 audioBuffer: entry.buffer,
@@ -1183,11 +1622,16 @@ export class WebAudioScheduler {
                 effectiveRate: this.lastPlaybackRate || effectiveRate,
                 segmentRate,
                 segmentPlaybackRate: (this.lastPlaybackRate || effectiveRate) * segmentRate,
-                crossfadePlan,
+                crossfadePlan: asyncCrossfadePlan,
                 crossfadeSig,
                 targetVol,
                 playbackSignature,
                 rawUrl,
+                useRealtimeReverb: liveUseReverb,
+                effectConfig: seg.effectConfig || null,
+                effectSignature: liveEffectSig,
+                segId: seg.id ?? null,
+                segUid: seg._uid ?? null,
               });
             }
           });
@@ -1208,7 +1652,10 @@ export class WebAudioScheduler {
           this.scheduledNodes.delete(segKey);
           // Fall through to schedule new BufferSourceNode below
         } else {
-          if (item.sourceNode.playbackRate.value !== segmentPlaybackRate) {
+          if (item.effectSignature !== effectSignature) {
+            this.applyNodeEffectRouting(item, useRealtimeReverb, seg.effectConfig || null, effectSignature);
+          }
+          if (Math.abs((item.sourceNode.playbackRate.value ?? 1) - segmentPlaybackRate) > 0.001) {
             item.sourceNode.playbackRate.setValueAtTime(segmentPlaybackRate, ctx.currentTime);
           }
           if (item.crossfadeSig !== crossfadeSig) {
@@ -1265,6 +1712,11 @@ export class WebAudioScheduler {
         targetVol,
         playbackSignature,
         rawUrl,
+        useRealtimeReverb,
+        effectConfig: seg.effectConfig || null,
+        effectSignature,
+        segId: seg.id ?? null,
+        segUid: seg._uid ?? null,
       });
     }
 

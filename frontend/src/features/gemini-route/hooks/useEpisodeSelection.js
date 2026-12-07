@@ -6,6 +6,7 @@
 
 import { useState, useMemo, useEffect, useCallback } from 'react';
 import {
+  hasEpisodeVideo,
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
   checkEpisodeHasDemucsReady,
@@ -23,6 +24,7 @@ export function useEpisodeSelection({
   ttsLiveStats = null,
   completedDemucsEpIds = null,
   demucsLiveStats = null,
+  separationPreset = null,
 } = {}) {
   const selectionKey = String(seriesId || '__default__');
   const [selectedEpIdsBySeries, setSelectedEpIdsBySeries] = useState({});
@@ -45,9 +47,9 @@ export function useEpisodeSelection({
     const brokenScan = getEpisodeBrokenSummary ? getEpisodeBrokenSummary(ep) : null;
     const hasBroken = (brokenScan?.totalBrokenCount || 0) > 0;
     const hasAudio = checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats);
-    const hasDemucs = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats);
-    return Boolean(hasScript && !hasBroken && hasAudio && !ep?.audioOutdated && hasDemucs);
-  }, [completedTtsEpIds, ttsLiveStats, completedDemucsEpIds, demucsLiveStats]);
+    const hasDemucs = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset || null);
+    return Boolean(hasScript && !hasBroken && hasAudio && hasDemucs);
+  }, [completedTtsEpIds, ttsLiveStats, completedDemucsEpIds, demucsLiveStats, separationPreset]);
 
   // All selectable episodes ordered sequentially (guaranteed to include all episodes in series)
   const allSelectableEpisodes = useMemo(() => {
@@ -58,7 +60,7 @@ export function useEpisodeSelection({
 
   // Episodes with a video file (or all episodes if none flagged)
   const episodesWithVideo = useMemo(() => {
-    const vids = allSelectableEpisodes.filter((ep) => Boolean(ep?.video || ep?.videoFile || ep?.sourceVideoPath || ep?.videoPath || ep?.filePath));
+    const vids = allSelectableEpisodes.filter((ep) => Boolean(hasEpisodeVideo(ep) || ep?.videoPath || ep?.filePath));
     return vids.length > 0 ? vids : allSelectableEpisodes;
   }, [allSelectableEpisodes]);
 
@@ -114,7 +116,7 @@ export function useEpisodeSelection({
     setSelectedEpIds(new Set(unscripted.map((ep) => ep.id)));
   }, [isBatchExecutionActive, allSelectableEpisodes, setSelectedEpIds]);
 
-  const handleSelectAll = handleSelectIncompleteEpisodes;
+  const handleSelectAll = handleSelectAllEpisodes;
   const handleSelectAllWithVideo = handleSelectAllEpisodes;
 
   return {

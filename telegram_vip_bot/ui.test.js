@@ -22,6 +22,9 @@ const {
   buildAdminExpiryAlertCard,
   buildAdminMembersPageView,
   buildExpiringSoonView,
+  buildAddDaysPickerView,
+  buildAddDaysPromptView,
+  buildAddDaysConfirmView,
   classifyCallbackAction
 } = require('./ui');
 
@@ -217,6 +220,59 @@ test('classifyCallbackAction isolates user actions from Admin-only approve/rejec
   });
   assert.equal(classifyCallbackAction('exp_kick:abc').scope, 'unknown');
   assert.equal(classifyCallbackAction('plan:99m').scope, 'unknown');
+  assert.deepEqual(classifyCallbackAction('add_days_page:2'), {
+    scope: 'admin',
+    action: 'add_days_page',
+    page: 2
+  });
+  assert.deepEqual(classifyCallbackAction('add_days_pick:all'), {
+    scope: 'admin',
+    action: 'add_days_pick',
+    mode: 'all',
+    targetUserId: 'all'
+  });
+  assert.deepEqual(classifyCallbackAction('add_days_pick:8293490463'), {
+    scope: 'admin',
+    action: 'add_days_pick',
+    mode: 'user',
+    targetUserId: '8293490463'
+  });
+  assert.deepEqual(classifyCallbackAction('add_days_set:8293490463:15'), {
+    scope: 'admin',
+    action: 'add_days_set',
+    mode: 'user',
+    targetUserId: '8293490463',
+    days: 15
+  });
+  assert.deepEqual(classifyCallbackAction('add_days_set:all:15'), {
+    scope: 'admin',
+    action: 'add_days_set',
+    mode: 'all',
+    targetUserId: 'all',
+    days: 15
+  });
+  assert.deepEqual(classifyCallbackAction('add_days_confirm:8293490463:15'), {
+    scope: 'admin',
+    action: 'add_days_confirm',
+    targetUserId: '8293490463',
+    days: 15
+  });
+  assert.deepEqual(classifyCallbackAction('add_days_all_confirm:15'), {
+    scope: 'admin',
+    action: 'add_days_all_confirm',
+    days: 15
+  });
+  assert.deepEqual(classifyCallbackAction('add_days_all_cancel'), {
+    scope: 'admin',
+    action: 'add_days_cancel'
+  });
+  assert.deepEqual(classifyCallbackAction('add_days_cancel'), {
+    scope: 'admin',
+    action: 'add_days_cancel'
+  });
+  assert.equal(classifyCallbackAction('add_days_all_confirm:0').scope, 'unknown');
+  assert.equal(classifyCallbackAction('add_days_all_confirm:abc').scope, 'unknown');
+  assert.equal(classifyCallbackAction('add_days_confirm:abc:15').scope, 'unknown');
   assert.equal(normalizeAccountNumber(' 007  830\t386 '), '007830386');
 
   const card = buildAdminExpiryAlertCard({
@@ -248,15 +304,23 @@ test('all 3 KHQR asset images (1$, 2.5$, 4.5$) exist and share compact near-squa
 
 test('persistent admin & customer reply keyboards and scoped menu commands match spec', () => {
   assert.deepEqual(DEFAULT_MENU_COMMANDS.map(c => c.command), ['start', 'status']);
-  assert.deepEqual(ADMIN_MENU_COMMANDS.map(c => c.command), ['admin', 'members', 'db_stats', 'check_permissions', 'start']);
+  assert.deepEqual(ADMIN_MENU_COMMANDS.map(c => c.command), [
+    'admin',
+    'members',
+    'add_days',
+    'add_days_all',
+    'db_stats',
+    'check_permissions',
+    'start'
+  ]);
 
   const adminKb = buildAdminReplyKeyboard();
   assert.equal(adminKb.resize_keyboard, true);
   assert.equal(adminKb.is_persistent, true);
   assert.deepEqual(adminKb.keyboard, [
     [{ text: '👥 សមាជិក VIP' }, { text: '⏰ ជិតផុតកំណត់' }],
-    [{ text: '💾 ស្ថានភាព DB' }, { text: '🛡️ ឆែកសិទ្ធិ Bot' }],
-    [{ text: '🎬 មើល UI ភ្ញៀវ' }]
+    [{ text: '➕ បន្ថែមថ្ងៃ VIP' }, { text: '💾 ស្ថានភាព DB' }],
+    [{ text: '🛡️ ឆែកសិទ្ធិ Bot' }, { text: '🎬 មើល UI ភ្ញៀវ' }]
   ]);
 
   const customerKb = buildCustomerReplyKeyboard();
@@ -329,4 +393,46 @@ test('buildAdminMembersPageView paginates 10 per page sorted by soonest expiry a
   assert.equal(soon2.expiringSoonCount, 1);
   assert.equal(soon2.total, 2);
   assert.match(soon2.text, /SoonUser/);
+});
+
+test('interactive Add Days UI builders (picker, prompt, confirm) render valid HTML and <=64-byte callbacks', () => {
+  const now = new Date('2026-12-07T12:00:00Z');
+  const users = [
+    { userId: '8293490463', name: 'Sokha', username: 'sokha_kh', status: 'active', expiresAt: new Date(now.getTime() + 10 * 86400000).toISOString() },
+    { userId: '5889530629', name: 'OldMember', username: '', status: 'expired', expiresAt: new Date(now.getTime() - 2 * 86400000).toISOString() }
+  ];
+
+  const picker = buildAddDaysPickerView({ users, page: 1, pageSize: 8, now });
+  assert.equal(picker.activeCount, 1);
+  assert.equal(picker.total, 2);
+  assert.equal(picker.reply_markup.inline_keyboard[0][0].callback_data, 'add_days_pick:all');
+  assert.equal(picker.reply_markup.inline_keyboard[1][0].callback_data, 'add_days_pick:8293490463');
+  assert.equal(picker.reply_markup.inline_keyboard[2][0].callback_data, 'add_days_pick:5889530629');
+
+  const promptUser = buildAddDaysPromptView({ mode: 'user', user: users[0], now });
+  assertBalancedTag(promptUser.text, 'blockquote');
+  assert.equal(promptUser.reply_markup.inline_keyboard[0][1].callback_data, 'add_days_set:8293490463:15');
+
+  const promptAll = buildAddDaysPromptView({ mode: 'all', activeCount: 31, now });
+  assertBalancedTag(promptAll.text, 'blockquote');
+  assert.equal(promptAll.reply_markup.inline_keyboard[0][1].callback_data, 'add_days_set:all:15');
+
+  const confirmUser = buildAddDaysConfirmView({ mode: 'user', user: users[0], days: 15, now });
+  assertBalancedTag(confirmUser.text, 'blockquote');
+  assert.match(confirmUser.text, /\+15 ថ្ងៃ/);
+  assert.equal(confirmUser.reply_markup.inline_keyboard[0][0].callback_data, 'add_days_confirm:8293490463:15');
+  assert.equal(confirmUser.reply_markup.inline_keyboard[0][1].callback_data, 'add_days_cancel');
+
+  const confirmAll = buildAddDaysConfirmView({ mode: 'all', days: 15, activeCount: 31, now });
+  assertBalancedTag(confirmAll.text, 'blockquote');
+  assert.equal(confirmAll.reply_markup.inline_keyboard[0][0].callback_data, 'add_days_all_confirm:15');
+  assert.equal(confirmAll.reply_markup.inline_keyboard[0][1].callback_data, 'add_days_cancel');
+
+  for (const view of [picker, promptUser, promptAll, confirmUser, confirmAll]) {
+    for (const row of view.reply_markup.inline_keyboard) {
+      for (const btn of row) {
+        assert.ok(Buffer.byteLength(btn.callback_data, 'utf8') <= 64, `callback_data too long: ${btn.callback_data}`);
+      }
+    }
+  }
 });

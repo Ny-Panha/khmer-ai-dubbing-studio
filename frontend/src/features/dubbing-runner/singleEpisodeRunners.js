@@ -59,8 +59,8 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
 
   const hasScript = checkEpisodeHasScript(ep);
 
-  // If episode already has script and not forcing: skip immediately (Pure translate, no repair / no TTS)
-  if (hasScript && !norm.force) {
+  // If episode already has script and neither forcing nor fillMissing: skip immediately (Pure translate, no repair / no TTS)
+  if (hasScript && !norm.force && !norm.fillMissing) {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_script' });
   }
 
@@ -68,7 +68,9 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
   updateRunnerState('translate', {
     status: 'running',
     currentEpId: ep.id,
-    message: `[EP${ep.episodeNumber || ep.id}] កំពុង Translate Script...`,
+    message: norm.fillMissing
+      ? `[EP${ep.episodeNumber || ep.id}] កំពុងបំពេញកន្លែងបាត់ (រក្សា Script ចាស់ + លុបឃ្លាស្ទួន)...`
+      : `[EP${ep.episodeNumber || ep.id}] កំពុង Translate Script...`,
   });
 
   try {
@@ -91,6 +93,8 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
         seriesGlossary: norm.seriesGlossary,
         force: norm.force,
         confirmed: norm.confirmed,
+        ...(norm.fillMissing ? { fillMissing: true } : {}),
+        ...(norm.fillMissing || norm.autoDeduplicate ? { autoDeduplicate: Boolean(norm.autoDeduplicate) } : {}),
       });
     } catch (startErr) {
       const existingJobId = startErr.data?.existingJobId || startErr.data?.jobId;
@@ -129,26 +133,33 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
       [ep.id]: {
         percent: 5,
         ocrOnly: Boolean(norm.ocrOnly),
+        fillMissing: Boolean(norm.fillMissing),
         generationMode: norm.generationMode,
-        stageMessage: norm.ocrOnly
-          ? '📄 Subtitle ចិន (.SRT Only · OCR + SenseVoice ASR)...'
-          : (norm.generationMode === 'fast_ocr'
-            ? '⚡ ចាប់ផ្ដើមបកប្រែ Script (Fast OCR)...'
-            : '🎯 ចាប់ផ្ដើម 10-Step Full (OCR + SenseVoice ASR + បកប្រែខ្មែរ)...'),
-        message: norm.ocrOnly
-          ? '📄 Subtitle ចិន (.SRT Only · OCR + SenseVoice ASR)...'
-          : (norm.generationMode === 'fast_ocr'
-            ? '⚡ ចាប់ផ្ដើមបកប្រែ Script (Fast OCR)...'
-            : '🎯 ចាប់ផ្ដើម 10-Step Full (OCR + SenseVoice ASR + បកប្រែខ្មែរ)...'),
+        stageMessage: norm.fillMissing
+          ? '🧩 ចាប់ផ្ដើមបំពេញកន្លែងបាត់ (រក្សា Script ចាស់ + លុបឃ្លាស្ទួន)...'
+          : (norm.ocrOnly
+            ? '📄 Subtitle ចិន (.SRT Only · OCR + SenseVoice ASR)...'
+            : (norm.generationMode === 'fast_ocr'
+              ? '⚡ ចាប់ផ្ដើមបកប្រែ Script (Fast OCR)...'
+              : '🎯 ចាប់ផ្ដើម 10-Step Full (OCR + SenseVoice ASR + បកប្រែខ្មែរ)...')),
+        message: norm.fillMissing
+          ? '🧩 ចាប់ផ្ដើមបំពេញកន្លែងបាត់ (រក្សា Script ចាស់ + លុបឃ្លាស្ទួន)...'
+          : (norm.ocrOnly
+            ? '📄 Subtitle ចិន (.SRT Only · OCR + SenseVoice ASR)...'
+            : (norm.generationMode === 'fast_ocr'
+              ? '⚡ ចាប់ផ្ដើមបកប្រែ Script (Fast OCR)...'
+              : '🎯 ចាប់ផ្ដើម 10-Step Full (OCR + SenseVoice ASR + បកប្រែខ្មែរ)...')),
         logs: [
           {
             time: new Date().toLocaleTimeString(),
             progress: 5,
-            message: norm.ocrOnly
-              ? `📄 ចាប់ផ្ដើមចាប់ Subtitle ចិន (.SRT Only · OCR + SenseVoice ASR) [EP${ep.episodeNumber || ep.id}]...`
-              : (norm.generationMode === 'fast_ocr'
-                ? `⚡ ចាប់ផ្ដើម Fast OCR & បកប្រែ Script [EP${ep.episodeNumber || ep.id}]...`
-                : `🎯 ចាប់ផ្ដើម 10-Step Full (OCR + ASR + បកប្រែខ្មែរ) [EP${ep.episodeNumber || ep.id}]...`),
+            message: norm.fillMissing
+              ? `🧩 ចាប់ផ្ដើមបំពេញកន្លែងបាត់ + លុបឃ្លាស្ទួន (រក្សា Script ចាស់) [EP${ep.episodeNumber || ep.id}]...`
+              : (norm.ocrOnly
+                ? `📄 ចាប់ផ្ដើមចាប់ Subtitle ចិន (.SRT Only · OCR + SenseVoice ASR) [EP${ep.episodeNumber || ep.id}]...`
+                : (norm.generationMode === 'fast_ocr'
+                  ? `⚡ ចាប់ផ្ដើម Fast OCR & បកប្រែ Script [EP${ep.episodeNumber || ep.id}]...`
+                  : `🎯 ចាប់ផ្ដើម 10-Step Full (OCR + ASR + បកប្រែខ្មែរ) [EP${ep.episodeNumber || ep.id}]...`)),
           },
         ],
         isDone: false,
@@ -236,7 +247,13 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
     }
 
     if (curStatus === 'completed') {
-      console.log(`[Translate 📝] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់!`);
+      const fmRep = st?.finalResult?.fillMissingReport || st?.finalResult?.pipelineMeta?.fillMissingReport || null;
+      const doneMsg = norm.fillMissing
+        ? (fmRep
+          ? `🧩 បំពេញកន្លែងបាត់រួចរាល់ (+${fmRep.addedCount || 0} ឃ្លាថ្មី · រក្សាចាស់ ${fmRep.keptExistingCount || 0} · លុបស្ទួន ${fmRep.removedDuplicatesCount || 0})`
+          : '🧩 បំពេញកន្លែងបាត់រួចរាល់ 100%')
+        : (norm.ocrOnly ? '📄 ចាប់ Chinese .SRT រួចរាល់ 100%' : 'បកប្រែ Script រួចរាល់ 100%');
+      console.log(`[Translate 📝] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់!${norm.fillMissing && fmRep ? ` (+${fmRep.addedCount || 0}, -${fmRep.removedDuplicatesCount || 0} dup)` : ''}`);
       setRunnerLiveStats((prev) => ({
         ...prev,
         translate: {
@@ -245,10 +262,11 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
             ...(prev.translate?.[ep.id] || {}),
             percent: 100,
             ocrOnly: Boolean(norm.ocrOnly),
+            fillMissing: Boolean(norm.fillMissing),
             generationMode: norm.generationMode,
             isDone: true,
-            stageMessage: norm.ocrOnly ? '📄 ចាប់ Chinese .SRT រួចរាល់ 100%' : 'បកប្រែ Script រួចរាល់ 100%',
-            message: norm.ocrOnly ? '📄 ចាប់ Chinese .SRT រួចរាល់ 100%' : 'បកប្រែ Script រួចរាល់ 100%',
+            stageMessage: doneMsg,
+            message: doneMsg,
           },
         },
       }));
@@ -678,7 +696,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
 
   const hasAudio = checkEpisodeHasAudioReady(ep, null, null);
   const needsNonSpeechCleanup = segments.some(s => shouldSkipNonSpeechTts(s) && (s.ttsStatus !== 'skipped_non_speech' || s.audioUrl || s.audioPath || s.audioFile));
-  if (hasAudio && !ep.audioOutdated && !hasUnresolvedSpokenSegments && !needsNonSpeechCleanup && !norm.force) {
+  if (hasAudio && !hasUnresolvedSpokenSegments && !needsNonSpeechCleanup && !norm.force) {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_audio' });
   }
 
@@ -947,6 +965,174 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   }
 }
 
+const ACTIVE_SEPARATION_STATUSES = new Set(['separating', 'starting', 'running', 'queued', 'processing']);
+const SEPARATION_CONFLICT_POLL_MS = 3000;
+const SEPARATION_CONFLICT_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+
+function isSeparationConflictError(err) {
+  if (!err) return false;
+  if (err.status === 409 || err.statusCode === 409) return true;
+  if (err.data?.busy === true) return true;
+  return /\b409\b|conflict|DEMUCS_BUSY/i.test(String(err.message || ''));
+}
+
+function isSeparationJobActive(prog) {
+  if (!prog) return false;
+  return ACTIVE_SEPARATION_STATUSES.has(String(prog.status || '').toLowerCase());
+}
+
+function isSameEpisodeSeparationJob(prog, { seriesId, episodeId, separationPreset }) {
+  if (!prog || !episodeId) return false;
+  if (prog.separationPreset && separationPreset && prog.separationPreset !== separationPreset) {
+    return false;
+  }
+  if (prog.seriesId && seriesId && String(prog.seriesId) !== String(seriesId)) {
+    return false;
+  }
+  const epIdStr = String(episodeId);
+  const hasMatchingEpisodeId = Boolean(prog.episodeId && String(prog.episodeId) === epIdStr);
+  const hasMatchingJobPrefix = Boolean(prog.jobId && String(prog.jobId).startsWith(`sep_${epIdStr}_`));
+  return hasMatchingEpisodeId || hasMatchingJobPrefix;
+}
+
+function isBackendSeparationLockBusy(globalProg) {
+  if (!globalProg) return false;
+  if (isSeparationJobActive(globalProg)) return true;
+  // In unscoped (global) view, backend sets activeMedia = currentDemucsMedia (non-null only while isDemucsRunning === true).
+  return Boolean(globalProg.activeMedia);
+}
+
+function sleepWithAbort(ms, signal) {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function inspectSeparationConflictOnce({ videoRef, seriesId, episodeId, separationPreset, force, signal }) {
+  const matchScope = { seriesId, episodeId, separationPreset };
+  const scopedProg = await getSeparationProgressApi(videoRef, {
+    seriesId,
+    episodeId,
+    separationPreset,
+    signal,
+  }).catch(() => null);
+
+  if (isSeparationJobActive(scopedProg) && isSameEpisodeSeparationJob(scopedProg, matchScope)) {
+    return { action: 'adopt', progress: scopedProg, fromGlobal: false };
+  }
+
+  const globalProg = await getSeparationProgressApi('', { signal }).catch(() => null);
+  if (isSeparationJobActive(globalProg) && isSameEpisodeSeparationJob(globalProg, matchScope)) {
+    return { action: 'adopt', progress: globalProg, fromGlobal: true };
+  }
+
+  if (!globalProg) {
+    return { action: 'unreachable', progress: null };
+  }
+
+  if (!isBackendSeparationLockBusy(globalProg)) {
+    if (
+      !force &&
+      scopedProg?.status === 'completed' &&
+      scopedProg?.noVocalsUrl &&
+      isSameEpisodeSeparationJob(scopedProg, matchScope)
+    ) {
+      return { action: 'completed', progress: scopedProg };
+    }
+    return { action: 'retry', progress: globalProg };
+  }
+
+  return { action: 'wait', progress: globalProg };
+}
+
+function doesProgressMatchSeparationJob(prog, { seriesId, episodeId, separationPreset, sepJobId, force, adoptedActiveJob, adoptedJobIdKnown }) {
+  const presetMatches = !prog.separationPreset || prog.separationPreset === separationPreset;
+  if (!presetMatches) return false;
+  if (adoptedActiveJob && !adoptedJobIdKnown) {
+    return isSameEpisodeSeparationJob(prog, { seriesId, episodeId, separationPreset });
+  }
+  return force ? (prog.jobId === sepJobId) : (!prog.jobId || prog.jobId === sepJobId);
+}
+
+async function resolveSeparationConflict({
+  ep,
+  seriesId,
+  videoRef,
+  separationPreset,
+  force,
+  signal,
+  pollIntervalMs = SEPARATION_CONFLICT_POLL_MS,
+  waitTimeoutMs = SEPARATION_CONFLICT_WAIT_TIMEOUT_MS,
+  onWaiting = null,
+}) {
+  const inspectParams = { videoRef, seriesId, episodeId: ep.id, separationPreset, force, signal };
+  const initialDecision = await inspectSeparationConflictOnce(inspectParams);
+  if (initialDecision.action !== 'wait' && initialDecision.action !== 'unreachable') {
+    return initialDecision;
+  }
+  return waitForSeparationLockClear({
+    ep,
+    inspectParams,
+    initialDecision,
+    signal,
+    pollIntervalMs,
+    waitTimeoutMs,
+    onWaiting,
+  });
+}
+
+function buildConflictTimeoutError(ep, progress) {
+  const blockingLabel = progress?.episodeId || progress?.activeMedia || 'another episode';
+  return new Error(`Timed out waiting for Demucs lock (${blockingLabel}) to clear for EP${ep.episodeNumber || ep.id}`);
+}
+
+async function waitForSeparationLockClear({
+  ep,
+  inspectParams,
+  initialDecision,
+  signal,
+  pollIntervalMs,
+  waitTimeoutMs,
+  onWaiting,
+}) {
+  let decision = initialDecision;
+  const deadline = Date.now() + waitTimeoutMs;
+  let unreachableTicks = decision.action === 'unreachable' ? 1 : 0;
+  let notifiedWaiting = false;
+  const notifyWaitingOnce = (prog) => {
+    if (notifiedWaiting) return;
+    notifiedWaiting = true;
+    onWaiting?.(prog);
+  };
+  if (decision.action === 'wait') notifyWaitingOnce(decision.progress);
+
+  while (!signal?.aborted) {
+    if (unreachableTicks >= 3) return { action: 'retry', progress: null };
+    if (Date.now() >= deadline) throw buildConflictTimeoutError(ep, decision.progress);
+    const slept = await sleepWithAbort(pollIntervalMs, signal);
+    if (!slept || signal?.aborted) break;
+    decision = await inspectSeparationConflictOnce(inspectParams);
+    if (decision.action === 'unreachable') {
+      unreachableTicks += 1;
+      continue;
+    }
+    unreachableTicks = 0;
+    if (decision.action !== 'wait') return decision;
+    notifyWaitingOnce(decision.progress);
+  }
+
+  throw new Error('Demucs separation aborted by user');
+}
+
 /**
  * 3. Clean BGM (Demucs AI Vocal Separation) for a Single Episode
  */
@@ -968,7 +1154,10 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   if (hasDemucs && !norm.force) {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_demucs' });
   }
-  const sepJobId = `sep_${ep.id}_${separationPreset}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  let sepJobId = `sep_${ep.id}_${separationPreset}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  let adoptedActiveJob = false;
+  let adoptedFromGlobal = false;
+  let adoptedJobIdKnown = true;
   const presetLabel = separationPreset === 'ffmpeg_fast'
     ? '⚡ FFmpeg Instant (5s)'
     : (separationPreset === 'fight_sfx'
@@ -1009,21 +1198,39 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   }));
 
   // 1. Stream real-time worker updates; poll only while the shared SSE stream is disconnected.
-  let pollTimer = null;
   let lastLoggedDemucsPct = -1;
 
-  const pollDemucsProgress = () => getSeparationProgressApi(videoRef, {
+  const pollDemucsProgress = async () => {
+    const scoped = await getSeparationProgressApi(videoRef, {
+      seriesId,
+      episodeId: ep.id,
+      separationPreset,
+      jobId: sepJobId,
+      signal,
+    }).catch(() => null);
+    if (adoptedFromGlobal && (!scoped || scoped.status === 'idle')) {
+      return getSeparationProgressApi('', {
         seriesId,
         episodeId: ep.id,
         separationPreset,
         jobId: sepJobId,
         signal,
-      }).catch(() => null);
+      }).catch(() => scoped);
+    }
+    return scoped;
+  };
   const handleDemucsProgress = (prog) => {
-    if (prog) {
-        const presetMatches = !prog.separationPreset || prog.separationPreset === separationPreset;
-        const jobMatches = norm.force ? (prog.jobId === sepJobId) : (!prog.jobId || prog.jobId === sepJobId);
-        if (!presetMatches || !jobMatches) return;
+    if (prog && prog.status !== 'idle') {
+        const matches = doesProgressMatchSeparationJob(prog, {
+          seriesId,
+          episodeId: ep.id,
+          separationPreset,
+          sepJobId,
+          force: norm.force,
+          adoptedActiveJob,
+          adoptedJobIdKnown,
+        });
+        if (!matches) return;
         const pct = Math.min(100, Math.max(0, Number(prog.progress || prog.percent || 0)));
         if (pct > 0) {
           updateRunnerState('clean_bgm', {
@@ -1082,42 +1289,165 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     }
   };
 
-  pollTimer = subscribeToStepProgress({
-    step: 'demucs',
-    seriesId,
-    episodeId: ep.id,
-    minUpdatedAt: Date.now(),
-    poll: pollDemucsProgress,
-    onProgress: handleDemucsProgress,
-  });
+  const triggerSeparateAudioWithLiveProgress = async () => {
+    const activePollTimer = subscribeToStepProgress({
+      step: 'demucs',
+      seriesId,
+      episodeId: ep.id,
+      minUpdatedAt: Date.now(),
+      poll: pollDemucsProgress,
+      onProgress: handleDemucsProgress,
+    });
+    try {
+      return await separateAudioApi({
+        videoPath: videoRef,
+        seriesId,
+        episodeId: ep.id,
+        separationPreset,
+        force: norm.force,
+        jobId: sepJobId,
+        ...(options.model ? { model: options.model } : {}),
+        signal,
+      });
+    } finally {
+      if (activePollTimer) activePollTimer();
+    }
+  };
+
+  const adoptActiveSeparationJob = (prog, fromGlobal = false) => {
+    adoptedActiveJob = true;
+    adoptedFromGlobal = Boolean(fromGlobal);
+    if (prog?.jobId) {
+      sepJobId = String(prog.jobId);
+      adoptedJobIdKnown = true;
+    } else {
+      adoptedJobIdKnown = false;
+    }
+    console.log(
+      `[Clean BGM 🔇] ♻️ 409 Conflict — adopting active Demucs job "${sepJobId}" for EP${ep.episodeNumber || ep.id}`
+    );
+    handleDemucsProgress(prog);
+  };
+
+  const retrySeparateAfterConflict = async () => {
+    updateRunnerState('clean_bgm', {
+      message: `[EP${ep.episodeNumber || ep.id}] កំពុងបិទសំឡេងចិន (${presetLabel})...`,
+    });
+    try {
+      return await triggerSeparateAudioWithLiveProgress();
+    } catch (retryErr) {
+      if (signal?.aborted) throw retryErr;
+      const isRetryFatal = /memory|alloc_cpu|DefaultCPUAllocator|refused|code 1/i.test(String(retryErr?.message || ''));
+      if (isRetryFatal) throw retryErr;
+      if (!isSeparationConflictError(retryErr)) {
+        console.warn('[DubbingRunner] Separate audio retry POST error, checking progress:', retryErr.message);
+        return null;
+      }
+      const retryInspect = await inspectSeparationConflictOnce({
+        videoRef,
+        seriesId,
+        episodeId: ep.id,
+        separationPreset,
+        force: norm.force,
+        signal,
+      });
+      if (retryInspect.action === 'adopt') {
+        adoptActiveSeparationJob(retryInspect.progress, retryInspect.fromGlobal);
+        return null;
+      }
+      throw retryErr;
+    }
+  };
+
+  const handleSeparationConflict = async (conflictErr) => {
+    console.warn('[DubbingRunner] Separate audio returned 409 Conflict, inspecting active separation job:', conflictErr.message);
+    const conflictDecision = await resolveSeparationConflict({
+      ep,
+      seriesId,
+      videoRef,
+      separationPreset,
+      force: norm.force,
+      signal,
+      pollIntervalMs: Number(options.conflictPollIntervalMs) > 0
+        ? Number(options.conflictPollIntervalMs)
+        : SEPARATION_CONFLICT_POLL_MS,
+      waitTimeoutMs: Number(options.conflictWaitTimeoutMs) > 0
+        ? Number(options.conflictWaitTimeoutMs)
+        : SEPARATION_CONFLICT_WAIT_TIMEOUT_MS,
+      onWaiting: (blockingProg) => {
+        const blockingLabel = blockingProg?.episodeId || blockingProg?.activeMedia || 'ភាគផ្សេង';
+        console.log(
+          `[Clean BGM 🔇] ⏳ 409 Conflict — waiting for active Demucs (${blockingLabel}) to finish before starting EP${ep.episodeNumber || ep.id}...`
+        );
+        updateRunnerState('clean_bgm', {
+          message: `[EP${ep.episodeNumber || ep.id}] កំពុងរង់ចាំ Demucs (${blockingLabel}) ចប់សិន...`,
+        });
+        setRunnerLiveStats((prev) => ({
+          ...prev,
+          demucs: {
+            ...prev.demucs,
+            [ep.id]: {
+              ...(prev.demucs?.[ep.id] || {}),
+              message: `⏳ កំពុងរង់ចាំ Demucs (${blockingLabel}) ចប់សិន...`,
+              logs: [
+                ...(prev.demucs?.[ep.id]?.logs || []),
+                {
+                  time: new Date().toLocaleTimeString(),
+                  progress: prev.demucs?.[ep.id]?.percent || 5,
+                  message: `⏳ កំពុងរង់ចាំ Demucs (${blockingLabel}) ចប់សិន មុនចាប់ផ្ដើម EP${ep.episodeNumber || ep.id}...`,
+                },
+              ].slice(-60),
+            },
+          },
+        }));
+      },
+    });
+
+    if (conflictDecision.action === 'adopt') {
+      adoptActiveSeparationJob(conflictDecision.progress, conflictDecision.fromGlobal);
+      return null;
+    }
+    if (conflictDecision.action === 'completed') {
+      const doneProg = conflictDecision.progress;
+      if (doneProg?.jobId) sepJobId = String(doneProg.jobId);
+      return {
+        success: true,
+        noVocalsUrl: doneProg.noVocalsUrl,
+        noVocalsPath: doneProg.noVocalsPath,
+        separationPreset: doneProg.separationPreset || separationPreset,
+        jobId: doneProg.jobId || sepJobId,
+      };
+    }
+    return retrySeparateAfterConflict();
+  };
+
+  const captureAdoptedJobIdIfNeeded = (prog) => {
+    if (!adoptedActiveJob || adoptedJobIdKnown || !prog?.jobId) return;
+    if (!isSameEpisodeSeparationJob(prog, { seriesId, episodeId: ep.id, separationPreset })) return;
+    sepJobId = String(prog.jobId);
+    adoptedJobIdKnown = true;
+  };
 
   let sepRes = null;
   try {
-    sepRes = await separateAudioApi({
-      videoPath: videoRef,
-      seriesId,
-      episodeId: ep.id,
-      separationPreset,
-      force: norm.force,
-      jobId: sepJobId,
-      ...(options.model ? { model: options.model } : {}),
-      signal,
-    });
+    sepRes = await triggerSeparateAudioWithLiveProgress();
   } catch (err) {
     if (signal?.aborted) throw err;
     const isFatal = /memory|alloc_cpu|DefaultCPUAllocator|refused|code 1/i.test(String(err?.message || ''));
     if (isFatal) throw err;
-    console.warn('[DubbingRunner] Separate audio initial POST error, checking progress:', err.message);
-  } finally {
-    if (pollTimer) pollTimer();
+    if (isSeparationConflictError(err)) {
+      sepRes = await handleSeparationConflict(err);
+    } else {
+      console.warn('[DubbingRunner] Separate audio initial POST error, checking progress:', err.message);
+    }
   }
 
-  // 2. If separateAudioApi returned without success (e.g. transient timeout or backend reconnect),
+  // 2. If separateAudioApi returned without success (e.g. adopted active job, transient timeout, or backend reconnect),
   //    keep polling until completed and verify disk cache before failing.
   if (!sepRes?.success || !sepRes?.noVocalsUrl) {
     let idleCount = 0;
     let unreachableCount = 0;
-    let hadProgress = false;
+    let hadProgress = adoptedActiveJob;
 
     const tryRecoverCompletedStemFromDisk = async () => {
       if (norm.force && !hadProgress) return null;
@@ -1161,11 +1491,21 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
 
       if (prog) {
         unreachableCount = 0;
-        const presetMatches = !prog.separationPreset || prog.separationPreset === separationPreset;
-        const jobMatches = norm.force ? (prog.jobId === sepJobId) : (!prog.jobId || prog.jobId === sepJobId);
-        if (!presetMatches || !jobMatches) continue;
+        captureAdoptedJobIdIfNeeded(prog);
+        const isUnscopedIdle = prog.status === 'idle' && !prog.jobId;
+        const jobMatches = isUnscopedIdle || doesProgressMatchSeparationJob(prog, {
+          seriesId,
+          episodeId: ep.id,
+          separationPreset,
+          sepJobId,
+          force: norm.force,
+          adoptedActiveJob,
+          adoptedJobIdKnown,
+        });
+        if (!jobMatches) continue;
         const pct = Math.min(100, Math.max(0, Number(prog.progress || prog.percent || 0)));
         if (pct > 0) hadProgress = true;
+        handleDemucsProgress(prog);
         updateRunnerState('clean_bgm', { progress: pct });
 
         let outputProgress = prog;
@@ -1176,7 +1516,14 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
             separationPreset,
             signal,
           }).catch(() => null);
-          if (diskStatus?.noVocalsUrl) outputProgress = { ...prog, ...diskStatus };
+          if (diskStatus?.noVocalsUrl) {
+            outputProgress = {
+              ...diskStatus,
+              ...prog,
+              noVocalsUrl: prog.noVocalsUrl || diskStatus.noVocalsUrl,
+              noVocalsPath: prog.noVocalsPath || diskStatus.noVocalsPath,
+            };
+          }
         }
         const isFinished = Boolean(
           outputProgress.noVocalsUrl &&
@@ -1188,7 +1535,8 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
             success: true,
             noVocalsUrl: outputProgress.noVocalsUrl,
             noVocalsPath: outputProgress.noVocalsPath,
-            separationPreset: prog.separationPreset || separationPreset,
+            separationPreset: outputProgress.separationPreset || prog.separationPreset || separationPreset,
+            jobId: outputProgress.jobId || sepJobId,
           };
           break;
         }

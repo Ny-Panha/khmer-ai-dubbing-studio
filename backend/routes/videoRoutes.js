@@ -17,7 +17,9 @@ const {
   renderDubbedVideoWithDucking,
   splitVideoIntoEpisodes,
   normalizeYoutubeTransform,
+  shouldApplyInnerThoughtEffectToSegment,
 } = require("../services/ffmpegService");
+const { isSegmentMuted } = require("../models/segmentModel");
 const { computeMasterAudioSignature } = require("../services/ttsService");
 const { buildExportReadinessReport } = require("../services/pipeline/stages/stage10_previewAndExport");
 const {
@@ -32,6 +34,7 @@ const {
   getBatchExportJob,
   getLatestBatchExportJob,
   cancelBatchExportJob,
+  probeSeriesEpisodeDurations,
 } = require("../services/batchExportService");
 const { analyzeEpisodeFraming } = require("../services/smartReframeService");
 const {
@@ -194,17 +197,38 @@ router.post("/render-video", async (req, res) => {
       }
     }
 
+    const validPreparedVoices = preparedSegments.filter(
+      (s) => s && !isSegmentMuted(s) && s.audioPath && fs.existsSync(s.audioPath)
+    );
+
+    if (resolvedMasterAudio && fs.existsSync(resolvedMasterAudio) && validPreparedVoices.length > 0) {
+      const sigPath = `${resolvedMasterAudio}.sig`;
+      const recordedMasterSig = fs.existsSync(sigPath) ? fs.readFileSync(sigPath, "utf8").trim() : null;
+      const expectedAllSig = computeMasterAudioSignature(preparedSegments);
+      const expectedActiveSig = computeMasterAudioSignature(validPreparedVoices);
+      const sigMatchesEither = Boolean(
+        recordedMasterSig && (recordedMasterSig === expectedAllSig || recordedMasterSig === expectedActiveSig)
+      );
+      const hasDryThought = validPreparedVoices.some(shouldApplyInnerThoughtEffectToSegment);
+      const isOutdatedMaster = Boolean(req.body?.audioOutdated || req.body?.isAudioOutdated);
+      if (isOutdatedMaster || (recordedMasterSig && !sigMatchesEither) || (hasDryThought && !sigMatchesEither) || (!recordedMasterSig && !sigMatchesEither)) {
+        console.log(`[Render] 🔄 Skipping stale provided master narration (${path.basename(resolvedMasterAudio)}) due to segment/boundary/delivery change; rebuilding from live segments.`);
+        resolvedMasterAudio = null;
+      }
+    }
+
     if (!resolvedMasterAudio || !fs.existsSync(resolvedMasterAudio)) {
       const epNarration = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanName}_narration_khmer.mp3`;
       const candidateNarration = path.join(audioDir, epNarration);
       if (fs.existsSync(candidateNarration)) {
-        const expectedMasterSig = computeMasterAudioSignature(preparedSegments);
+        const expectedAllSig = computeMasterAudioSignature(preparedSegments);
+        const expectedActiveSig = computeMasterAudioSignature(validPreparedVoices);
         const sigPath = `${candidateNarration}.sig`;
         const recordedMasterSig = fs.existsSync(sigPath) ? fs.readFileSync(sigPath, "utf8").trim() : null;
-        if (expectedMasterSig && recordedMasterSig && expectedMasterSig === recordedMasterSig) {
+        if (recordedMasterSig && (recordedMasterSig === expectedAllSig || recordedMasterSig === expectedActiveSig)) {
           resolvedMasterAudio = candidateNarration;
         } else {
-          console.log(`[Render] 🔄 Skipping stale disk master narration ${epNarration} (segment audio/voice/speed changed); rebuilding from live segments.`);
+          console.log(`[Render] 🔄 Skipping stale disk master narration ${epNarration} (segment audio/voice/speed/delivery changed); rebuilding from live segments.`);
         }
       }
     }
@@ -576,6 +600,8 @@ router.post("/render-batch", async (req, res) => {
       seriesId,
       episodeIds = [],
       mode = "merge",
+      maxDurationSec = null,
+      autoDownload = true,
       allowOriginalAudio = false,
       exportSettings = {},
       episodeOverrides = {},
@@ -585,6 +611,8 @@ router.post("/render-batch", async (req, res) => {
       seriesId,
       episodeIds,
       mode,
+      maxDurationSec,
+      autoDownload: autoDownload !== false,
       allowOriginalAudio: Boolean(allowOriginalAudio),
       exportSettings,
       episodeOverrides,
@@ -598,6 +626,22 @@ router.post("/render-batch", async (req, res) => {
       error: err.message || "Failed to start batch export",
       skippedEpisodes: err.skippedEpisodes || [],
       jobId: err.jobId || null,
+    });
+  }
+});
+
+router.get("/render-batch/durations", async (req, res) => {
+  try {
+    const { seriesId } = req.query || {};
+    if (!seriesId) {
+      return res.status(400).json({ success: false, error: "seriesId is required" });
+    }
+    const result = await probeSeriesEpisodeDurations(String(seriesId));
+    return res.json(result);
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      error: err.message || "Failed to probe episode durations",
     });
   }
 });

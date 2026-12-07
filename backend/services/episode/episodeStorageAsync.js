@@ -211,6 +211,7 @@ async function saveSeriesMetadataAsync(series, options = {}) {
   }
   const nextManifest = { ...manifest, episodes: manifestEpisodes };
   await atomicWriteJsonAsync(metaPath, nextManifest);
+  seriesMetadataCache.delete(buildSeriesCacheKey(cleanSeries, projectsDir));
   return nextManifest;
 }
 

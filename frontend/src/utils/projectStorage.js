@@ -1,5 +1,5 @@
 import { SCHEMA_VERSION } from './timestampUtils.js';
-import { mergeSegmentSpeedAudioResult } from './audioSyncUtils.js';
+import { mergeSegmentSpeedAudioResult, isAudioUrlForEpisodeScope } from './audioSyncUtils.js';
 import { syncSeriesApi, deleteEpisodeApi, persistTimelineOperationApi } from '../services/api.js';
 import { stripLogoSettings, stripCustomizeSettings } from './logoSettingsStorage.js';
 import {
@@ -764,6 +764,45 @@ export function sanitizeAndHealSeriesList(list) {
           }
         }
       }
+
+      if (ep.fullAudioUrl && !isAudioUrlForEpisodeScope(ep.fullAudioUrl, s.id, epId)) {
+        ep.fullAudioUrl = null;
+        ep.audioGenerated = false;
+        ep.hasAudio = false;
+        hasChanges = true;
+      }
+      if (ep.fullAudioPath && !isAudioUrlForEpisodeScope(ep.fullAudioPath, s.id, epId)) {
+        ep.fullAudioPath = null;
+        ep.audioGenerated = false;
+        ep.hasAudio = false;
+        hasChanges = true;
+      }
+      if (ep.bgmAudioUrl && !isAudioUrlForEpisodeScope(ep.bgmAudioUrl, s.id, epId)) {
+        ep.bgmAudioUrl = null;
+        hasChanges = true;
+      }
+      if (ep.cleanBgmPath && !isAudioUrlForEpisodeScope(ep.cleanBgmPath, s.id, epId)) {
+        ep.cleanBgmPath = null;
+        hasChanges = true;
+      }
+      if (Array.isArray(ep.scriptData?.segments)) {
+        for (const seg of ep.scriptData.segments) {
+          if (!seg || typeof seg !== 'object') continue;
+          if ((seg.audioUrl && !isAudioUrlForEpisodeScope(seg.audioUrl, s.id, epId)) ||
+              (seg.audioPath && !isAudioUrlForEpisodeScope(seg.audioPath, s.id, epId))) {
+            seg.audioUrl = null;
+            seg.audioPath = null;
+            seg.audioFile = null;
+            seg.audioGenerated = false;
+            hasChanges = true;
+          }
+          if (seg.rawAudioPath && !isAudioUrlForEpisodeScope(seg.rawAudioPath, s.id, epId)) {
+            seg.rawAudioPath = null;
+            seg.rawAudioFile = null;
+            hasChanges = true;
+          }
+        }
+      }
     }
   }
 
@@ -884,6 +923,37 @@ export function cleanStaleStorageKeys() {
   } catch (_) {}
 }
 
+function trimVideoClipForStorage(c) {
+  if (!c || typeof c !== 'object') return c;
+  const hasMute = c.isMuted !== undefined || c.muted !== undefined;
+  const mutedVal = Boolean(c.isMuted === true || c.muted === true);
+  return {
+    id: c.id,
+    ...(c.trackId ? { trackId: c.trackId } : {}),
+    ...(typeof c.trackRow === 'number' ? { trackRow: c.trackRow } : {}),
+    start: Number(c.start) || 0,
+    end: Number(c.end) || 0,
+    ...(typeof c.sourceStart === 'number' ? { sourceStart: c.sourceStart } : {}),
+    ...(typeof c.sourceEnd === 'number' ? { sourceEnd: c.sourceEnd } : {}),
+    ...(typeof c.duration === 'number' ? { duration: c.duration } : {}),
+    ...(c.name ? { name: c.name } : {}),
+    ...(c.videoUrl ? { videoUrl: c.videoUrl } : {}),
+    ...(c.videoId ? { videoId: c.videoId } : {}),
+    ...(hasMute ? { isMuted: mutedVal, muted: mutedVal } : {}),
+    ...(c.userMuted !== undefined ? { userMuted: Boolean(c.userMuted) } : {}),
+    ...(c.autoMuted !== undefined ? { autoMuted: Boolean(c.autoMuted) } : {}),
+    ...(c.isDialogue !== undefined ? { isDialogue: Boolean(c.isDialogue) } : {}),
+    ...(c.isGap !== undefined ? { isGap: Boolean(c.isGap) } : {}),
+    ...(c.isAd !== undefined ? { isAd: Boolean(c.isAd) } : {}),
+    ...(c.hasAudio !== undefined ? { hasAudio: Boolean(c.hasAudio) } : {}),
+    ...(typeof c.volume === 'number' ? { volume: c.volume } : {}),
+    ...(typeof c.adVolume === 'number' ? { adVolume: c.adVolume } : {}),
+    ...(typeof c.playbackRate === 'number' ? { playbackRate: c.playbackRate } : {}),
+    ...(c.segmentId !== undefined ? { segmentId: c.segmentId } : {}),
+    ...(c.segmentIndex !== undefined ? { segmentIndex: c.segmentIndex } : {}),
+  };
+}
+
 /**
  * Trims heavy redundant pipeline properties from segment objects for compact localStorage saving
  */
@@ -930,8 +1000,23 @@ function trimSegmentForStorage(s) {
     chineseText: textZh,
     speaker: s.speaker || s.speakerName || 'Narrator',
     speakerId: s.speakerId || null,
+    ...(s.characterId ? { characterId: s.characterId } : {}),
+    ...(s.speakerGender ? { speakerGender: s.speakerGender } : {}),
+    ...(s.gender ? { gender: s.gender } : {}),
     voiceGender: s.voiceGender || s.speakerGender || s.gender || 'male',
-    voiceId: s.voiceId || s.khmerVoiceId || null,
+    voiceId: s.voiceId || s.khmerVoiceId || s.voice || null,
+    ...(s.khmerVoiceId || s.voiceId ? { khmerVoiceId: s.khmerVoiceId || s.voiceId } : {}),
+    ...(s.voice ? { voice: s.voice } : {}),
+    ...(s.voiceOverride ? { voiceOverride: s.voiceOverride } : {}),
+    ...(s.userOverridden !== undefined ? { userOverridden: Boolean(s.userOverridden) } : {}),
+    ...(s.manualCharacterOverridden !== undefined ? { manualCharacterOverridden: Boolean(s.manualCharacterOverridden) } : {}),
+    ...(s.voiceAssignmentSource ? { voiceAssignmentSource: s.voiceAssignmentSource } : {}),
+    ...(s.speakerStatus ? { speakerStatus: s.speakerStatus } : {}),
+    ...(s.speakerVerified !== undefined ? { speakerVerified: Boolean(s.speakerVerified) } : {}),
+    ...(s.voiceProvider ? { voiceProvider: s.voiceProvider } : {}),
+    ...(s.voiceLabel ? { voiceLabel: s.voiceLabel } : {}),
+    ...(s.avatar ? { avatar: s.avatar } : {}),
+    ...(s.badgeColor ? { badgeColor: s.badgeColor } : {}),
     audioUrl: s.audioUrl || s.audioFile || s.rawAudioPath || null,
     ...(s.audioPath ? { audioPath: s.audioPath } : {}),
     ...(s.audioFile ? { audioFile: s.audioFile } : {}),
@@ -940,6 +1025,18 @@ function trimSegmentForStorage(s) {
     userCustomSpeed: Boolean(s.userCustomSpeed),
     speedPending: Boolean(s.speedPending),
     ttsStatus: s.ttsStatus || null,
+    ...(s.deliveryType ? { deliveryType: s.deliveryType } : {}),
+    ...(s.audioEffect ? { audioEffect: s.audioEffect } : {}),
+    ...(s.effectConfig ? { effectConfig: s.effectConfig } : {}),
+    ...(s.effectConfigKey ? { effectConfigKey: s.effectConfigKey } : {}),
+    ...(s.deliveryOverride !== undefined ? { deliveryOverride: Boolean(s.deliveryOverride) } : {}),
+    ...(typeof s.deliveryConfidence === 'number' ? { deliveryConfidence: s.deliveryConfidence } : {}),
+    ...(s.deliveryReviewNeeded !== undefined ? { deliveryReviewNeeded: Boolean(s.deliveryReviewNeeded) } : {}),
+    ...(s.rawAudioPath ? { rawAudioPath: s.rawAudioPath } : {}),
+    ...(s.rawAudioFile ? { rawAudioFile: s.rawAudioFile } : {}),
+    ...(typeof s.rawDurationSec === 'number' ? { rawDurationSec: s.rawDurationSec } : {}),
+    ...(s.actualVoiceId ? { actualVoiceId: s.actualVoiceId } : {}),
+    ...(s.rawVoiceId ? { rawVoiceId: s.rawVoiceId } : {}),
   };
 }
 
@@ -962,6 +1059,7 @@ function createStorageOptimizedSeriesList(seriesList) {
       genre: series.genre || 'auto',
       detectedGenre: series.detectedGenre || 'modern',
       ...(series.videoEditSettings ? { videoEditSettings: series.videoEditSettings } : {}),
+      ...(series.ocrRegion ? { ocrRegion: series.ocrRegion } : {}),
       episodes: (series.episodes || []).map((ep) => {
         const hasSegments = Array.isArray(ep.scriptData?.segments) && ep.scriptData.segments.length > 0;
         const totalCount = ep.scriptData?.segments?.length || ep.scriptData?.totalSegments || 0;
@@ -997,6 +1095,8 @@ function createStorageOptimizedSeriesList(seriesList) {
             ...(ep.renderInvalidatedAt ? { renderInvalidatedAt: ep.renderInvalidatedAt } : {}),
             ...(ep.videoEditSettings ? { videoEditSettings: ep.videoEditSettings } : {}),
             ...(ep.lastModified ? { lastModified: ep.lastModified } : {}),
+            ...(ep.videoClipsUpdatedAt ? { videoClipsUpdatedAt: ep.videoClipsUpdatedAt } : {}),
+            ...(ep.hasVideoClips !== undefined ? { hasVideoClips: Boolean(ep.hasVideoClips) } : {}),
             hasScript: Boolean(ep.hasScript),
             segmentCount: Number(ep.segmentCount) || 0,
             isSummary: true,
@@ -1005,7 +1105,19 @@ function createStorageOptimizedSeriesList(seriesList) {
           };
         }
 
-        // For the active episode currently open, keep slimmed essential segment data in localStorage (up to 250 segments)
+        const activeClipsForStorage = (ep.id === activeEpId && Array.isArray(ep.videoClips))
+          ? {
+              videoClips: ep.videoClips.filter((c) => c && typeof c === 'object').map(trimVideoClipForStorage),
+              videoClipsUpdatedAt: Number(ep.videoClipsUpdatedAt || 0),
+              hasVideoClips: ep.videoClips.length > 0,
+              ...(Array.isArray(ep.deletedVideoClipIds) && ep.deletedVideoClipIds.length > 0 ? { deletedVideoClipIds: ep.deletedVideoClipIds } : {}),
+            }
+          : {
+              ...(ep.videoClipsUpdatedAt ? { videoClipsUpdatedAt: ep.videoClipsUpdatedAt } : {}),
+              ...(ep.hasVideoClips !== undefined ? { hasVideoClips: Boolean(ep.hasVideoClips) } : {}),
+            };
+
+        // For the active episode currently open, keep slimmed essential segment & clip data in localStorage (up to 250 segments)
         if (ep.id === activeEpId && hasSegments && totalCount <= 250) {
           return {
             id: ep.id,
@@ -1021,12 +1133,18 @@ function createStorageOptimizedSeriesList(seriesList) {
             audioGenerated: resolvedAudioGenerated,
             hasAudio: resolvedHasAudio,
             audioOutdated: resolvedAudioOutdated,
+            ...(ep.isAudioOutdated !== undefined ? { isAudioOutdated: Boolean(ep.isAudioOutdated) } : {}),
+            ...(ep.masterAudioSignature !== undefined ? { masterAudioSignature: ep.masterAudioSignature } : {}),
             fullAudioUrl: ep.fullAudioUrl || null,
             fullAudioPath: ep.fullAudioPath || null,
             renderedVideo: sanitizeRenderedVideo(ep.renderedVideo),
             ...(ep.renderInvalidatedAt ? { renderInvalidatedAt: ep.renderInvalidatedAt } : {}),
             ...(ep.videoEditSettings ? { videoEditSettings: ep.videoEditSettings } : {}),
             ...(cleanVoiceSettings ? { voiceSettings: cleanVoiceSettings } : {}),
+            ...(ep.speakerRegistry && Object.keys(ep.speakerRegistry).length > 0 ? { speakerRegistry: ep.speakerRegistry } : {}),
+            ...(Array.isArray(ep.deletedSegmentKeys) && ep.deletedSegmentKeys.length > 0 ? { deletedSegmentKeys: ep.deletedSegmentKeys } : {}),
+            ...(ep.timelineTombstonesUpdatedAt ? { timelineTombstonesUpdatedAt: ep.timelineTombstonesUpdatedAt } : {}),
+            ...activeClipsForStorage,
             generationMode: ep.generationMode || ep.scriptData?.generationMode,
             lastModified: ep.lastModified,
             updatedAt: ep.updatedAt,
@@ -1071,6 +1189,7 @@ function createStorageOptimizedSeriesList(seriesList) {
             ...(ep.renderInvalidatedAt ? { renderInvalidatedAt: ep.renderInvalidatedAt } : {}),
             ...(ep.videoEditSettings ? { videoEditSettings: ep.videoEditSettings } : {}),
             ...(cleanVoiceSettings ? { voiceSettings: cleanVoiceSettings } : {}),
+            ...activeClipsForStorage,
             generationMode: ep.generationMode || ep.scriptData?.generationMode,
             lastModified: ep.lastModified,
             updatedAt: ep.updatedAt,
@@ -1101,6 +1220,7 @@ function createStorageOptimizedSeriesList(seriesList) {
           ...(ep.renderInvalidatedAt ? { renderInvalidatedAt: ep.renderInvalidatedAt } : {}),
           ...(ep.videoEditSettings ? { videoEditSettings: ep.videoEditSettings } : {}),
           ...(cleanVoiceSettings ? { voiceSettings: cleanVoiceSettings } : {}),
+          ...activeClipsForStorage,
         };
       }),
     };
@@ -1439,6 +1559,9 @@ export function saveTimelineOperationToLocalStorage(arg1, arg2, arg3) {
       segments: payload.segments || null,
       videoClips: payload.videoClips || null,
       speakerRegistry: payload.speakerRegistry || null,
+      updatedAt: payload.updatedAt ?? null,
+      invalidateMaster: Boolean(payload.invalidateMaster),
+      audioOutdated: payload.audioOutdated,
     };
   }
   const {
@@ -1451,6 +1574,9 @@ export function saveTimelineOperationToLocalStorage(arg1, arg2, arg3) {
     segments = null,
     videoClips = null,
     speakerRegistry = null,
+    updatedAt: requestedUpdatedAt = null,
+    invalidateMaster = false,
+    audioOutdated: requestedAudioOutdated = undefined,
   } = params || {};
   if (!seriesId || !episodeId) return null;
   const list = loadSeriesList();
@@ -1458,7 +1584,7 @@ export function saveTimelineOperationToLocalStorage(arg1, arg2, arg3) {
   const episode = series?.episodes?.find((entry) => entry.id === episodeId);
   if (!series || !episode) return null;
 
-  const now = Date.now();
+  const now = Math.max(Date.now(), Number(requestedUpdatedAt || 0));
   const timestamps = {};
   const tombstonesUpdatedAt = Math.max(now, Number(episode.timelineTombstonesUpdatedAt || 0) + 1);
   const mergeTombstones = (existing, add = [], remove = []) => {
@@ -1551,7 +1677,23 @@ export function saveTimelineOperationToLocalStorage(arg1, arg2, arg3) {
     if (speakerRegistry && typeof speakerRegistry === 'object') {
       episode.speakerRegistry = speakerRegistry;
     }
+    if (invalidateMaster) {
+      episode.fullAudioUrl = null;
+      episode.fullAudioPath = null;
+      episode.masterAudioSignature = null;
+    }
+    if (requestedAudioOutdated !== undefined) {
+      episode.audioOutdated = Boolean(requestedAudioOutdated);
+      episode.isAudioOutdated = Boolean(requestedAudioOutdated);
+    }
     timestamps.updatedAt = updatedAt;
+  } else if ((operation === 'update_video_clips' || operation === 'update_clips') && Array.isArray(videoClips || items)) {
+    const nextClips = videoClips || items;
+    const videoClipsUpdatedAt = Math.max(now, Number(episode.videoClipsUpdatedAt || 0) + 1);
+    episode.videoClips = nextClips;
+    episode.videoClipsUpdatedAt = videoClipsUpdatedAt;
+    episode.hasVideoClips = nextClips.length > 0;
+    timestamps.videoClipsUpdatedAt = videoClipsUpdatedAt;
   } else {
     return null;
   }
@@ -1672,27 +1814,72 @@ export function getPendingTimelineWrites() {
   }
 }
 
-export function recordPendingTimelinePersist({ seriesId, episodeId, operation = 'update_segments', segments = [], updatedAt = null }) {
-  if (!seriesId || !episodeId || !Array.isArray(segments)) return;
+function resolvePendingTimelineStorageKey(params) {
+  if (params?.pendingKey) return String(params.pendingKey);
+  const base = `${params.seriesId}:${params.episodeId}`;
+  if (params.operation === 'patch_video_clip') return `${base}:clip:${params.clipId ?? 'any'}`;
+  if (params.operation === 'update_video_clips' || params.operation === 'update_clips') return `${base}:clips`;
+  if (params.operation === 'patch_segment') {
+    const segKey = params.segmentUid || params.segmentId || params.segmentIndex || 'any';
+    return `${base}:seg:${segKey}`;
+  }
+  return base;
+}
+
+export function recordPendingTimelinePersist(params = {}) {
+  const {
+    seriesId,
+    episodeId,
+    operation = 'update_segments',
+    segments = null,
+    videoClips = null,
+    clipId = null,
+    patch = null,
+    fallbackClips = null,
+    segmentId = null,
+    segmentUid = null,
+    segmentIndex = null,
+    items = null,
+    deletedItem = null,
+    track = null,
+    updatedAt = null,
+  } = params;
+  if (!seriesId || !episodeId) return;
+  const hasPayload =
+    Array.isArray(segments) ||
+    Array.isArray(videoClips) ||
+    Array.isArray(items) ||
+    (patch && typeof patch === 'object');
+  if (!hasPayload) return;
   try {
     const all = getPendingTimelineWrites();
-    const key = `${seriesId}:${episodeId}`;
+    const key = resolvePendingTimelineStorageKey(params);
     all[key] = {
       seriesId,
       episodeId,
       operation,
-      segments,
+      ...(Array.isArray(segments) ? { segments } : {}),
+      ...(Array.isArray(videoClips) ? { videoClips } : {}),
+      ...(clipId !== null && clipId !== undefined ? { clipId } : {}),
+      ...(patch && typeof patch === 'object' ? { patch } : {}),
+      ...(Array.isArray(fallbackClips) ? { fallbackClips } : {}),
+      ...(segmentId !== null && segmentId !== undefined ? { segmentId } : {}),
+      ...(segmentUid ? { segmentUid } : {}),
+      ...(typeof segmentIndex === 'number' ? { segmentIndex } : {}),
+      ...(Array.isArray(items) ? { items } : {}),
+      ...(deletedItem ? { deletedItem } : {}),
+      ...(track ? { track } : {}),
       updatedAt: Number(updatedAt) || Date.now(),
     };
     localStorage.setItem(PENDING_TIMELINE_WRITES_KEY, JSON.stringify(all));
   } catch (_) {}
 }
 
-export function clearPendingTimelinePersist(seriesId, episodeId, updatedAt = null) {
+export function clearPendingTimelinePersist(seriesId, episodeId, updatedAt = null, pendingKey = null) {
   if (!seriesId || !episodeId) return;
   try {
     const all = getPendingTimelineWrites();
-    const key = `${seriesId}:${episodeId}`;
+    const key = pendingKey ? String(pendingKey) : `${seriesId}:${episodeId}`;
     if (all[key]) {
       if (updatedAt && all[key].updatedAt && Number(all[key].updatedAt) > Number(updatedAt)) {
         return; // A newer edit was recorded while in flight; do not clear
@@ -1715,10 +1902,16 @@ export async function flushAllPendingTimelinePersists() {
   const results = [];
   for (const key of keys) {
     const item = all[key];
-    if (item && item.seriesId && item.episodeId && Array.isArray(item.segments)) {
+    const hasPayload = item && item.seriesId && item.episodeId && (
+      Array.isArray(item.segments) ||
+      Array.isArray(item.videoClips) ||
+      Array.isArray(item.items) ||
+      (item.patch && typeof item.patch === 'object')
+    );
+    if (hasPayload) {
       // Skip and clear pending writes for series that have been deleted locally
       if (!knownSeriesIds.has(String(item.seriesId))) {
-        clearPendingTimelinePersist(item.seriesId, item.episodeId, item.updatedAt);
+        clearPendingTimelinePersist(item.seriesId, item.episodeId, item.updatedAt, key);
         results.push({ key, success: false, error: 'Series deleted — pending write cleared' });
         continue;
       }
@@ -1727,14 +1920,24 @@ export async function flushAllPendingTimelinePersists() {
           seriesId: item.seriesId,
           episodeId: item.episodeId,
           operation: item.operation || 'update_segments',
-          segments: item.segments,
+          ...(Array.isArray(item.segments) ? { segments: item.segments } : {}),
+          ...(Array.isArray(item.videoClips) ? { videoClips: item.videoClips } : {}),
+          ...(item.clipId !== undefined ? { clipId: item.clipId } : {}),
+          ...(item.patch ? { patch: item.patch } : {}),
+          ...(Array.isArray(item.fallbackClips) ? { fallbackClips: item.fallbackClips } : {}),
+          ...(item.segmentId !== undefined ? { segmentId: item.segmentId } : {}),
+          ...(item.segmentUid ? { segmentUid: item.segmentUid } : {}),
+          ...(typeof item.segmentIndex === 'number' ? { segmentIndex: item.segmentIndex } : {}),
+          ...(Array.isArray(item.items) ? { items: item.items } : {}),
+          ...(item.deletedItem ? { deletedItem: item.deletedItem } : {}),
+          ...(item.track ? { track: item.track } : {}),
         });
-        clearPendingTimelinePersist(item.seriesId, item.episodeId, item.updatedAt);
+        clearPendingTimelinePersist(item.seriesId, item.episodeId, item.updatedAt, key);
         results.push({ key, success: true, res });
       } catch (err) {
         // If backend returns 410 Gone (series deleted), clear the pending write permanently
         if (err?.status === 410 || /deleted|gone/i.test(err?.message || '')) {
-          clearPendingTimelinePersist(item.seriesId, item.episodeId, item.updatedAt);
+          clearPendingTimelinePersist(item.seriesId, item.episodeId, item.updatedAt, key);
           results.push({ key, success: false, error: 'Series deleted on backend — pending write cleared' });
         } else {
           console.warn(`[projectStorage] Failed to flush pending timeline write for ${key}:`, err?.message || err);
@@ -1902,8 +2105,8 @@ export function saveEpisodeState(seriesId, episodeId, stateData, options = {}) {
       audioGenerated: mergedAudioGenerated,
       hasAudio: mergedHasAudio,
       audioOutdated: mergedAudioOutdated,
-      fullAudioPath: mergedFullAudioPath,
-      fullAudioUrl: mergedFullAudioUrl,
+      fullAudioPath: (mergedFullAudioPath && isAudioUrlForEpisodeScope(mergedFullAudioPath, seriesId, episodeId)) ? mergedFullAudioPath : null,
+      fullAudioUrl: (mergedFullAudioUrl && isAudioUrlForEpisodeScope(mergedFullAudioUrl, seriesId, episodeId)) ? mergedFullAudioUrl : null,
       renderedVideo: mergedRenderedVideo,
       ...(mergedRenderInvalidatedAt > 0 ? { renderInvalidatedAt: mergedRenderInvalidatedAt } : {}),
       ...(mergedVideoEditSettings ? { videoEditSettings: mergedVideoEditSettings } : {}),

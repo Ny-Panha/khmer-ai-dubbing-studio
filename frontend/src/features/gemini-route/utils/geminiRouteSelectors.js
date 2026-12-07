@@ -158,7 +158,10 @@ export function selectIsBatchExecutionActive({
     isRepairingBroken ||
     (runningPipelineEpIds && runningPipelineEpIds.size > 0) ||
     (runnerStates?.translate?.status === 'running') ||
+    (runnerStates?.repair?.status === 'running') ||
+    (runnerStates?.compact?.status === 'running') ||
     (runnerStates?.voice?.status === 'running') ||
+    (runnerStates?.autofit?.status === 'running') ||
     (runnerStates?.clean_bgm?.status === 'running') ||
     (runnerStates?.all3?.status === 'running') ||
     (runnerActiveEpIds && runnerActiveEpIds.size > 0)

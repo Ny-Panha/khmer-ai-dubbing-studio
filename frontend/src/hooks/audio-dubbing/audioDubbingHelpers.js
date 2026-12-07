@@ -1,5 +1,9 @@
 import { persistTimelineOperationApi } from '../../services/api';
-import { saveTimelineOperationToLocalStorage } from '../../utils/projectStorage';
+import {
+  saveTimelineOperationToLocalStorage,
+  recordPendingTimelinePersist,
+  clearPendingTimelinePersist,
+} from '../../utils/projectStorage';
 import {
   normalizeEffectConfigKey,
   normalizeVoiceSpeedKey,
@@ -242,17 +246,98 @@ export function safeSaveTimelineLocalStorage(seriesId, episodeId, payload) {
   }
 }
 
-export function safePersistTimelineUpdate(seriesId, episodeId, segments, contextLabel = 'useAudioDubbing') {
-  if (!seriesId || !episodeId) return;
-  persistTimelineOperationApi({
+export function safePersistTimelineUpdate(seriesId, episodeId, segments, contextLabel = 'useAudioDubbing', options = {}) {
+  if (!seriesId || !episodeId) return Promise.resolve(null);
+  const updatedAt = Number(options.updatedAt) || Date.now();
+  const pendingKey = options.pendingKey || `${seriesId}:${episodeId}:segments`;
+  recordPendingTimelinePersist({
+    seriesId,
+    episodeId,
+    pendingKey,
+    operation: 'update_segments',
+    segments,
+    updatedAt,
+  });
+  return persistTimelineOperationApi({
     seriesId,
     episodeId,
     operation: 'update_segments',
     segments,
-    updatedAt: Date.now(),
-  }).catch((err) => {
-    console.warn(`[${contextLabel}] Background timeline persist notice:`, err?.message || err);
+    updatedAt,
+    keepalive: Boolean(options.keepalive),
+  })
+    .then((res) => {
+      clearPendingTimelinePersist(seriesId, episodeId, updatedAt, pendingKey);
+      return res;
+    })
+    .catch((err) => {
+      console.warn(`[${contextLabel}] Background timeline persist notice:`, err?.message || err);
+      return null;
+    });
+}
+
+/**
+ * Reliably persist a compact single-segment patch (`< 2 KB`) with `keepalive: true` and
+ * pending-write crash/refresh recovery so refresh or episode switch never drops clip edits.
+ */
+export function persistSegmentPatchReliably({
+  seriesId,
+  episodeId,
+  seg,
+  segIdx = 0,
+  patch,
+  updatedAt = Date.now(),
+  contextLabel = 'useAudioDubbing',
+  setScriptData = null,
+  scriptDataRef = null,
+} = {}) {
+  if (!seriesId || !episodeId || !seg || !patch || typeof patch !== 'object') {
+    return Promise.resolve(null);
+  }
+  const segPendingId = seg._uid || seg.id || seg.segmentId || segIdx;
+  const pendingKey = `${seriesId}:${episodeId}:seg:${segPendingId}`;
+  recordPendingTimelinePersist({
+    seriesId,
+    episodeId,
+    pendingKey,
+    operation: 'patch_segment',
+    segmentId: seg.id ?? seg.segmentId,
+    segmentUid: seg._uid || null,
+    segmentIndex: typeof segIdx === 'number' ? segIdx : null,
+    patch,
+    updatedAt,
   });
+  return persistTimelineOperationApi({
+    seriesId,
+    episodeId,
+    operation: 'patch_segment',
+    segmentId: seg.id ?? seg.segmentId,
+    segmentUid: seg._uid || null,
+    segmentIndex: typeof segIdx === 'number' ? segIdx : null,
+    patch,
+    keepalive: true,
+  })
+    .then((res) => {
+      clearPendingTimelinePersist(seriesId, episodeId, updatedAt, pendingKey);
+      if (res?.updatedAt) {
+        if (scriptDataRef?.current) {
+          scriptDataRef.current = {
+            ...scriptDataRef.current,
+            updatedAt: Math.max(Number(scriptDataRef.current.updatedAt || 0), res.updatedAt),
+          };
+        }
+        if (typeof setScriptData === 'function') {
+          setScriptData((prev) => (
+            prev ? { ...prev, updatedAt: Math.max(Number(prev.updatedAt || 0), res.updatedAt) } : prev
+          ));
+        }
+      }
+      return res;
+    })
+    .catch((err) => {
+      console.warn(`[${contextLabel}] Background segment patch notice:`, err?.message || err);
+      return null;
+    });
 }
 
 export function resolveNumericSpeed(val) {

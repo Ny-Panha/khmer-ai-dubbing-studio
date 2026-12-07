@@ -22,12 +22,17 @@ function resolveFfmpegBinary() {
 }
 
 /**
- * Dynamically compute multi-core CPU worker count and per-worker BLAS/OMP thread count
- * while reserving OS/UI headroom cores so Windows & Browser scrolling stay 60fps smooth.
+ * Dynamically compute safe CPU worker count and per-worker BLAS/OMP thread count
+ * while reserving OS/UI headroom cores and preventing PyTorch/OpenMP thread oversubscription
+ * or RAM thrashing on Windows laptops.
+ *
  * Default reserve: 2 cores on >=8-core CPUs, 1 core on 4-7-core CPUs (override via DEMUCS_CPU_RESERVE_CORES=0).
- * Default jobs: max(2, min(4, floor(usableCores / 3))), threadsPerJob: max(1, floor(usableCores / jobs)).
+ * Default CPU jobs:
+ * - Windows: 1 job (avoids ThreadPoolExecutor × Intel MKL/OpenMP deadlock & 3× RAM pressure, with smooth per-chunk progress)
+ * - Non-Windows: up to 2 jobs when usableCores >= 8 and total RAM >= 12 GB, else 1 job
+ * Explicit overrides: requestedJobs or DEMUCS_CPU_JOBS, and optional DEMUCS_CPU_THREADS.
  */
-function computeDefaultCpuConfig(cpuCount = os.cpus().length, env = process.env, requestedJobs = undefined) {
+function computeDefaultCpuConfig(cpuCount = os.cpus().length, env = process.env, requestedJobs = undefined, runtime = {}) {
   const totalCores = Math.max(1, Number(cpuCount) || 4);
   const rawReserve = env?.DEMUCS_CPU_RESERVE_CORES;
   const defaultReserve = totalCores >= 8 ? 2 : totalCores >= 4 ? 1 : 0;
@@ -36,17 +41,125 @@ function computeDefaultCpuConfig(cpuCount = os.cpus().length, env = process.env,
     : defaultReserve;
   const usableCores = Math.max(1, totalCores - reserveCores);
 
+  const platform = String(runtime?.platform || process.platform || '').toLowerCase();
+  const isWindows = platform.startsWith('win');
+  const rawMemBytes = runtime?.totalMemBytes !== undefined && runtime?.totalMemBytes !== null
+    ? Number(runtime.totalMemBytes)
+    : os.totalmem();
+  const totalMemGB = Number.isFinite(rawMemBytes) && rawMemBytes > 0 ? rawMemBytes / (1024 ** 3) : 16;
+  const lowMemory = totalMemGB < 12;
+  const veryLowMemory = totalMemGB < 8;
+
   const parsedRequested = requestedJobs !== undefined && requestedJobs !== null && Number.isFinite(Number(requestedJobs)) && Number(requestedJobs) > 0
     ? Math.floor(Number(requestedJobs))
     : null;
-  const parsedEnv = env?.DEMUCS_CPU_JOBS !== undefined && env.DEMUCS_CPU_JOBS !== '' && Number.isFinite(Number(env.DEMUCS_CPU_JOBS)) && Number(env.DEMUCS_CPU_JOBS) > 0
+  const parsedEnvJobs = env?.DEMUCS_CPU_JOBS !== undefined && env.DEMUCS_CPU_JOBS !== '' && Number.isFinite(Number(env.DEMUCS_CPU_JOBS)) && Number(env.DEMUCS_CPU_JOBS) > 0
     ? Math.floor(Number(env.DEMUCS_CPU_JOBS))
     : null;
+  const parsedEnvThreads = env?.DEMUCS_CPU_THREADS !== undefined && env.DEMUCS_CPU_THREADS !== '' && Number.isFinite(Number(env.DEMUCS_CPU_THREADS)) && Number(env.DEMUCS_CPU_THREADS) > 0
+    ? Math.floor(Number(env.DEMUCS_CPU_THREADS))
+    : null;
 
-  const autoJobs = usableCores >= 2 ? Math.max(2, Math.min(4, Math.floor(usableCores / 3))) : 1;
-  const cpuJobs = parsedRequested || parsedEnv || autoJobs;
-  const threadsPerJob = Math.max(1, Math.floor(usableCores / cpuJobs));
+  const autoJobs = isWindows
+    ? 1
+    : ((usableCores >= 8 && !lowMemory) ? 2 : 1);
+  const cpuJobs = Math.max(1, parsedRequested || parsedEnvJobs || autoJobs);
+  const maxThreadsPerJob = cpuJobs > 1 ? 4 : (veryLowMemory ? 4 : 6);
+  const computedThreads = Math.max(1, Math.min(maxThreadsPerJob, Math.floor(usableCores / cpuJobs)));
+  const threadsPerJob = parsedEnvThreads
+    ? Math.max(1, Math.min(usableCores, parsedEnvThreads))
+    : computedThreads;
   return { totalCores, reserveCores, usableCores, cpuJobs, threadsPerJob };
+}
+
+const DEFAULT_DEMUCS_STALL_TIMEOUT_MS = 180000; // 3 minutes with zero stdout/stderr activity
+const DEFAULT_DEMUCS_MAX_TIMEOUT_MS = 20 * 60 * 1000; // 20 minutes hard ceiling
+
+function resolveDemucsTimeouts(options = {}, env = process.env) {
+  const parsePositiveMs = (val) => {
+    if (val === undefined || val === null || val === '') return null;
+    const num = Number(val);
+    return Number.isFinite(num) && num > 0 ? Math.max(100, Math.floor(num)) : null;
+  };
+  const stallTimeoutMs =
+    parsePositiveMs(options?.stallTimeoutMs) ||
+    parsePositiveMs(env?.DEMUCS_STALL_TIMEOUT_MS) ||
+    DEFAULT_DEMUCS_STALL_TIMEOUT_MS;
+  const rawMaxMs =
+    parsePositiveMs(options?.maxTimeoutMs) ||
+    parsePositiveMs(env?.DEMUCS_MAX_TIMEOUT_MS) ||
+    DEFAULT_DEMUCS_MAX_TIMEOUT_MS;
+  const maxTimeoutMs = Math.max(stallTimeoutMs, rawMaxMs);
+  const checkIntervalMs = Math.min(5000, Math.max(25, Math.floor(Math.min(stallTimeoutMs, maxTimeoutMs) / 4)));
+  return { stallTimeoutMs, maxTimeoutMs, checkIntervalMs };
+}
+
+function buildDemucsWorkerEnv(cpuConfig = {}, baseEnv = process.env, extraEnv = {}) {
+  const threadsStr = String(Math.max(1, Number(cpuConfig?.threadsPerJob) || 1));
+  return {
+    ...baseEnv,
+    PYTHONUNBUFFERED: '1',
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUTF8: '1',
+    OMP_NUM_THREADS: threadsStr,
+    MKL_NUM_THREADS: threadsStr,
+    OPENBLAS_NUM_THREADS: threadsStr,
+    NUMEXPR_NUM_THREADS: threadsStr,
+    VECLIB_MAXIMUM_THREADS: threadsStr,
+    TORCH_NUM_THREADS: threadsStr,
+    OMP_MAX_ACTIVE_LEVELS: '1',
+    MKL_DYNAMIC: 'FALSE',
+    OMP_WAIT_POLICY: 'PASSIVE',
+    KMP_BLOCKTIME: '0',
+    ...extraEnv,
+  };
+}
+
+function appendCappedTail(existing, chunk, maxChars = 65536) {
+  const combined = existing + chunk;
+  return combined.length > maxChars ? combined.slice(-maxChars) : combined;
+}
+
+function detectDemucsStageUpdate(line) {
+  const text = String(line || '').trim();
+  if (!text) return null;
+  const lower = text.toLowerCase();
+  if (lower.includes('[stage] extracting') || lower.includes('preparing audio')) {
+    return { minPct: 2, message: 'Preparing source audio for AI separation...' };
+  }
+  if (lower.includes('[stage] loading') || lower.includes('loading model')) {
+    return { minPct: 2, message: 'Loading AI separation model...' };
+  }
+  if (lower.includes('[stage] separating') || lower.includes('starting separation process') || lower.includes('separating track')) {
+    return { minPct: 3, message: 'Running AI vocal separation...' };
+  }
+  if (lower.includes('[stage] saving') || lower.includes('saving instrumental') || lower.includes('saving vocals')) {
+    return { minPct: 97, message: 'Saving separated audio stems...' };
+  }
+  if (lower.includes('[stage] post-processing') || lower.includes('bleed cancellation') || lower.includes('subtitle-hybrid')) {
+    return { minPct: 98, message: 'Post-processing Clean BGM...' };
+  }
+  return null;
+}
+
+function terminateWorkerProcessTree(proc) {
+  if (!proc) return false;
+  const pid = Number(proc.pid);
+  try {
+    if (process.platform === 'win32' && Number.isFinite(pid) && pid > 0) {
+      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      if (typeof killer.unref === 'function') killer.unref();
+    }
+    if (typeof proc.kill === 'function') {
+      proc.kill(process.platform === 'win32' ? 'SIGTERM' : 'SIGKILL');
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 /**
@@ -126,7 +239,7 @@ function resolveSeparationPresetConfig(preset = 'turbo', options = {}, env = pro
     separationPreset: 'turbo',
     engine: 'demucs',
     model,
-    cacheModelKey: `${model}_voc_ft_clean_v4`,
+    cacheModelKey: `${model}_subtitle_hybrid_v3`,
     suppressResiduals: resolveSuppression(false),
     overlap: options?.overlap !== undefined && options?.overlap !== null ? Number(options.overlap) : 0.1,
     shifts: options?.shifts !== undefined && options?.shifts !== null ? Number(options.shifts) : 0,
@@ -196,17 +309,26 @@ function scheduleUnrefTimeout(fn, delayMs) {
   return timer;
 }
 
+function safeDecodeSeparationUri(val) {
+  try {
+    return typeof val === 'string' && val.includes('%') ? decodeURIComponent(val) : val;
+  } catch (_) {
+    return val;
+  }
+}
+
 function normalizeSeparationKey(mediaRef) {
   if (!mediaRef) return '';
   return path.basename(String(mediaRef).split('?')[0].split('#')[0]).toLowerCase();
 }
 
 function deriveSeparationScope(mediaRef) {
-  const raw = String(mediaRef || '');
-  const match = raw.match(/projects[/\\]([^/\\]+)[/\\]episodes[/\\]([^/\\]+)/);
+  const raw = safeDecodeSeparationUri(String(mediaRef || ''));
+  const epMatch = raw.match(/projects[/\\]([^/\\]+)[/\\]episodes[/\\]([^/\\]+)/);
+  const projMatch = raw.match(/projects[/\\]([^/\\]+)(?:[/\\]|$)/);
   return {
-    seriesId: (match && match[1]) || null,
-    episodeId: (match && match[2]) || null,
+    seriesId: (epMatch && epMatch[1]) || (projMatch && projMatch[1]) || null,
+    episodeId: (epMatch && epMatch[2]) || null,
     mediaBase: raw ? path.basename(raw.split('?')[0].split('#')[0]) : null,
   };
 }
@@ -217,9 +339,13 @@ function getScopedSeparationKey(mediaRef, scope = {}) {
   const derivedScope = deriveSeparationScope(mediaRef);
   const seriesId = scope.seriesId || derivedScope.seriesId;
   const episodeId = scope.episodeId || derivedScope.episodeId;
-  return seriesId && episodeId
-    ? `${seriesId}::${episodeId}::${mediaKey}`
-    : mediaKey;
+  if (seriesId && episodeId) {
+    return `${seriesId}::${episodeId}::${mediaKey}`;
+  }
+  if (seriesId) {
+    return `${seriesId}::${mediaKey}`;
+  }
+  return mediaKey;
 }
 
 function findSeparationKey(identifier, scope = {}) {
@@ -390,7 +516,8 @@ function getFileContentFingerprint(filePath) {
       .update(bufTail)
       .digest('hex');
   } catch (err) {
-    return 'fallback_' + path.basename(filePath);
+    const normalizedPath = path.resolve(String(filePath || '')).replace(/\\/g, '/').toLowerCase();
+    return 'fallback_' + crypto.createHash('md5').update(normalizedPath).digest('hex');
   }
 }
 
@@ -449,33 +576,41 @@ function getSeparationCacheDir(audioPath, model = 'htdemucs', options = {}) {
   const version = isFightSfxModel
     ? (suppressResiduals ? 'v3_fight_sfx_hpss' : 'v3_fight_sfx_hpss_nosup')
     : (suppressResiduals ? 'v2_suppressed' : 'v2_nosup');
+  const seriesScope = options?.seriesId || deriveSeparationScope(audioPath).seriesId || null;
+  const normalizedSeriesScope = seriesScope
+    ? safeDecodeSeparationUri(String(seriesScope)).trim().toLowerCase()
+    : null;
   try {
     const stat = fs.statSync(audioPath);
 
-    // 1. Check legacy mtime-based cache directory first for instant hit
-    const legacyHash = crypto.createHash('md5')
-      .update(`${stat.size}_${Math.floor(stat.mtimeMs)}_${model}_${version}`)
-      .digest('hex');
-    const legacyDir = path.join(__dirname, '../uploads/cache/separation', legacyHash);
-    if (fs.existsSync(path.join(legacyDir, 'no_vocals.wav'))) {
-      return legacyDir;
-    }
-
-    // 2. Check content-fingerprint hash (shared across identical video files in all episodes)
+    // 1. Check content-fingerprint hash (series-scoped whenever seriesId or /projects/<series>/ is present)
     const fingerprint = getFileContentFingerprint(audioPath);
+    const scopePrefix = normalizedSeriesScope ? `${normalizedSeriesScope}::` : '';
     const fpHash = crypto.createHash('md5')
-      .update(`${fingerprint}_${model}_${version}`)
+      .update(`${scopePrefix}${fingerprint}_${model}_${version}`)
       .digest('hex');
     const fpDir = path.join(__dirname, '../uploads/cache/separation', fpHash);
     if (fs.existsSync(path.join(fpDir, 'no_vocals.wav'))) {
       return fpDir;
     }
 
+    // 2. Check legacy mtime-based cache directory ONLY when not cross-series isolated
+    if (!normalizedSeriesScope) {
+      const legacyHash = crypto.createHash('md5')
+        .update(`${stat.size}_${Math.floor(stat.mtimeMs)}_${model}_${version}`)
+        .digest('hex');
+      const legacyDir = path.join(__dirname, '../uploads/cache/separation', legacyHash);
+      if (fs.existsSync(path.join(legacyDir, 'no_vocals.wav'))) {
+        return legacyDir;
+      }
+    }
+
     // Default to content fingerprint directory
     return fpDir;
   } catch (err) {
     const resolvedPath = path.resolve(audioPath).replace(/\\/g, '/').toLowerCase();
-    const hash = crypto.createHash('md5').update(`${resolvedPath}_${model}_${version}`).digest('hex');
+    const scopePrefix = normalizedSeriesScope ? `${normalizedSeriesScope}::` : '';
+    const hash = crypto.createHash('md5').update(`${scopePrefix}${resolvedPath}_${model}_${version}`).digest('hex');
     return path.join(__dirname, '../uploads/cache/separation', hash);
   }
 }
@@ -793,9 +928,12 @@ async function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetC
     activeSeparationJobs.set(cleanKey, child);
 
     let stderrData = '';
+    if (child.stdout) {
+      child.stdout.on('data', () => {});
+    }
     child.stderr.on('data', (d) => {
       const chunk = d.toString('utf8');
-      stderrData += chunk;
+      stderrData = appendCappedTail(stderrData, chunk, 65536);
       const timeMatch = chunk.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
       if (timeMatch && sourceDuration && sourceDuration > 0.5) {
         const curSec = parseInt(timeMatch[1], 10) * 3600 + parseInt(timeMatch[2], 10) * 60 + parseFloat(timeMatch[3]);
@@ -1027,7 +1165,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       {
         time: new Date().toLocaleTimeString(),
         progress: 1,
-        message: `🎧 Starting ${presetLabel} separation (Model: ${model}, Multi-Core: ${presetConfig.jobs} jobs × ${presetConfig.threadsPerJob} threads)...`,
+        message: `🎧 Starting ${presetLabel} separation (Model: ${model}, CPU: ${presetConfig.jobs} ${presetConfig.jobs === 1 ? 'job' : 'jobs'} × ${presetConfig.threadsPerJob} threads)...`,
       },
     ];
     setSeparationProgress(cleanKey, {
@@ -1039,14 +1177,18 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       logs: initialLogs,
     });
 
-    const workerScript = path.join(__dirname, '../workers/demucs_worker.py');
+    const workerScript = options.workerScript || path.join(__dirname, '../workers/demucs_worker.py');
     if (!fs.existsSync(workerScript)) {
       finishDemucsWorkerAndProcessQueue();
       return reject(new Error(`Demucs worker script not found at ${workerScript}`));
     }
 
-    const pythonBin = resolvePythonBinary();
+    const pythonBin = options.pythonBin || resolvePythonBinary();
+    const usePythonUnbufferedFlag = options.usePythonUnbufferedFlag !== undefined
+      ? Boolean(options.usePythonUnbufferedFlag)
+      : /python/i.test(path.basename(pythonBin));
     const args = [
+      ...(usePythonUnbufferedFlag ? ['-u'] : []),
       workerScript,
       '--audio', audioPath,
       '--output_dir', targetDir,
@@ -1101,10 +1243,15 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       args.push('--no-suppress-residuals');
     }
 
-    const effectiveJobs = Math.max(1, Number(cpuJobs) || 1);
-    const effectiveUsableCores = Math.max(1, presetConfig.usableCores || presetConfig.totalCores);
-    const effectiveThreadsPerJob = Math.max(1, Math.floor(effectiveUsableCores / effectiveJobs));
+    const effectiveCpuConfig = computeDefaultCpuConfig(
+      presetConfig.totalCores,
+      process.env,
+      options.jobs !== undefined && options.jobs !== null ? options.jobs : presetConfig.jobs
+    );
+    const effectiveJobs = effectiveCpuConfig.cpuJobs;
+    const effectiveThreadsPerJob = effectiveCpuConfig.threadsPerJob;
     const usedCores = effectiveJobs * effectiveThreadsPerJob;
+    const timeouts = resolveDemucsTimeouts(options, process.env);
 
     const optSummary = [
       `Preset: ${separationPreset}`,
@@ -1112,22 +1259,18 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       `Shifts: ${presetConfig.shifts}`,
       `Overlap: ${presetConfig.overlap}`,
       presetConfig.segment !== undefined ? `Segment: ${presetConfig.segment}` : null,
-      `Jobs: ${cpuJobs} × ${effectiveThreadsPerJob}T (${usedCores}/${presetConfig.totalCores} cores, BelowNormal)`,
+      `Jobs: ${effectiveJobs} × ${effectiveThreadsPerJob}T (${usedCores}/${presetConfig.totalCores} cores, BelowNormal)`,
+      `Watchdog: ${Math.round(timeouts.stallTimeoutMs / 1000)}s stall / ${Math.round(timeouts.maxTimeoutMs / 1000)}s max`,
     ].filter(Boolean).join(', ');
 
     console.log(`[AudioSeparation] 🎧 Launching ${presetLabel} separation for: ${path.basename(audioPath)} (Model: ${model}, Device: ${device}, ${optSummary})`);
     if (onProgress) onProgress({ phase: 'starting', progress: 5, message: `Launching ${presetLabel} AI...` });
 
-    const threadsStr = String(effectiveThreadsPerJob);
-    const spawnEnv = {
-      ...process.env,
-      OMP_NUM_THREADS: threadsStr,
-      MKL_NUM_THREADS: threadsStr,
-      OPENBLAS_NUM_THREADS: threadsStr,
-      NUMEXPR_NUM_THREADS: threadsStr,
-      OMP_WAIT_POLICY: 'PASSIVE',
-      KMP_BLOCKTIME: '0',
-    };
+    const spawnEnv = buildDemucsWorkerEnv(
+      { threadsPerJob: effectiveThreadsPerJob },
+      process.env,
+      { DEMUCS_STALL_TIMEOUT_MS: String(timeouts.stallTimeoutMs) }
+    );
 
     let child;
     try {
@@ -1148,8 +1291,17 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       return reject(spawnErr);
     }
 
+    let settled = false;
     let workerFinished = false;
+    let watchdogTimer = null;
+    const clearWatchdog = () => {
+      if (watchdogTimer) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
+    };
     const completeWorkerOnce = () => {
+      clearWatchdog();
       if (workerFinished) return;
       workerFinished = true;
       unregisterProcess(child);
@@ -1165,55 +1317,173 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
 
     let stdoutData = '';
     let stderrData = '';
+    let stderrLineBuffer = '';
+    const startedAt = Date.now();
+    let lastOutputAt = startedAt;
+    let lastReportedPct = 1;
+    let lastStderrLine = '';
     const trackDemucsProgress = createDemucsProgressTracker(model);
 
-    child.stdout.on('data', (d) => {
-      stdoutData += d.toString('utf8');
-    });
-
-    child.stderr.on('data', (d) => {
-      const chunk = d.toString('utf8');
-      stderrData += chunk;
-      if (chunk.toLowerCase().includes('audio-separator') || chunk.includes('pip install')) {
-        console.warn(`[AudioSeparation] ${chunk.trim()}`);
+    const recordProgressUpdate = (pct, message, logEntryText) => {
+      const clampedPct = Math.max(lastReportedPct, Math.min(99, Number(pct) || 1));
+      lastReportedPct = clampedPct;
+      const existing = activeSeparationProgress.get(cleanKey);
+      const curLogs = Array.isArray(existing?.logs) ? [...existing.logs] : [];
+      const lastLog = curLogs[curLogs.length - 1];
+      if (!lastLog || lastLog.progress !== clampedPct || lastLog.message !== logEntryText) {
+        curLogs.push({
+          time: new Date().toLocaleTimeString(),
+          progress: clampedPct,
+          message: logEntryText,
+        });
       }
-      // Demucs outputs progress percentage in stderr (e.g., "Separating track ... 45%")
-      // BagOfModels (mdx_extra / mdx_extra_q / htdemucs_ft) emits 4 separate 0->100% bars;
-      // normalize into a single smooth monotonic 1%->96% progress across all sub-models.
-      if (chunk.includes('%')) {
-        const matches = [...chunk.matchAll(/(\d+)%/g)];
+      setSeparationProgress(cleanKey, {
+        progress: clampedPct,
+        status: 'separating',
+        message,
+        model,
+        separationPreset,
+        jobId,
+        logs: curLogs.slice(-60),
+      });
+      if (onProgress) {
+        onProgress({ phase: 'separating', progress: clampedPct, message });
+      }
+      return clampedPct;
+    };
+
+    const handleStderrSegment = (segmentText) => {
+      const trimmed = String(segmentText || '').trim();
+      if (!trimmed) return;
+      if (
+        !trimmed.startsWith('|') &&
+        !trimmed.includes('%|') &&
+        !trimmed.includes('█') &&
+        !trimmed.includes('seconds/s') &&
+        !trimmed.includes('s/it') &&
+        !trimmed.includes('it/s')
+      ) {
+        lastStderrLine = trimmed.slice(0, 240);
+      }
+      if (trimmed.toLowerCase().includes('audio-separator') || trimmed.includes('pip install')) {
+        console.warn(`[AudioSeparation] ${trimmed}`);
+      }
+      if (trimmed.includes('%')) {
+        const matches = [...trimmed.matchAll(/(\d+)%/g)];
         const match = matches.length > 0 ? matches[matches.length - 1] : null;
         if (match) {
           const { pct, currentPass, totalPasses } = trackDemucsProgress(parseInt(match[1], 10));
+          const monotonicPct = Math.max(lastReportedPct, pct);
           const passSuffix = totalPasses > 1 ? ` (Model ${currentPass}/${totalPasses})` : '';
-          const existing = activeSeparationProgress.get(cleanKey);
-          const curLogs = Array.isArray(existing?.logs) ? [...existing.logs] : [];
-          const lastLog = curLogs[curLogs.length - 1];
-          if (!lastLog || lastLog.progress !== pct) {
-            curLogs.push({
-              time: new Date().toLocaleTimeString(),
-              progress: pct,
-              message: `⏳ Demucs Progress: ${pct}%${passSuffix}`,
-            });
-          }
-          setSeparationProgress(cleanKey, {
-            progress: pct,
-            status: 'separating',
-            message: `Demucs Separation: ${pct}%${passSuffix}`,
-            model,
-            separationPreset,
-            jobId,
-            logs: curLogs.slice(-60),
-          });
-          console.log(`[AudioSeparation] ⏳ Demucs Progress: ${pct}%${passSuffix}`);
-          if (onProgress) {
-            onProgress({ phase: 'separating', progress: pct, message: chunk.trim() });
-          }
+          recordProgressUpdate(
+            monotonicPct,
+            `Demucs Separation: ${monotonicPct}%${passSuffix}`,
+            `⏳ Demucs Progress: ${monotonicPct}%${passSuffix}`
+          );
+          console.log(`[AudioSeparation] ⏳ Demucs Progress: ${monotonicPct}%${passSuffix}`);
+          return;
         }
       }
-    });
+      const stage = detectDemucsStageUpdate(trimmed);
+      if (stage) {
+        const nextPct = Math.max(lastReportedPct, stage.minPct);
+        recordProgressUpdate(nextPct, stage.message, `⏳ ${stage.message}`);
+      }
+    };
+
+    if (child.stdout) {
+      child.stdout.on('data', (d) => {
+        lastOutputAt = Date.now();
+        stdoutData = appendCappedTail(stdoutData, d.toString('utf8'), 262144);
+      });
+    }
+
+    if (child.stderr) {
+      child.stderr.on('data', (d) => {
+        lastOutputAt = Date.now();
+        const chunk = d.toString('utf8');
+        stderrData = appendCappedTail(stderrData, chunk, 65536);
+        stderrLineBuffer += chunk;
+        const parts = stderrLineBuffer.split(/[\r\n]+/);
+        stderrLineBuffer = parts.pop() || '';
+        for (const part of parts) {
+          handleStderrSegment(part);
+        }
+        // tqdm often writes a carriage-return frame without trailing newline; parse complete % tokens immediately
+        if (stderrLineBuffer.includes('%') && /\d+%/.test(stderrLineBuffer)) {
+          handleStderrSegment(stderrLineBuffer);
+          stderrLineBuffer = '';
+        } else if (stderrLineBuffer.length > 4096) {
+          handleStderrSegment(stderrLineBuffer);
+          stderrLineBuffer = '';
+        }
+      });
+    }
+
+    const triggerWatchdogTimeout = (isMaxTimeout, elapsedMs) => {
+      if (settled) return;
+      settled = true;
+      clearWatchdog();
+      terminateWorkerProcessTree(child);
+      const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
+      const baseReason = isMaxTimeout
+        ? `Demucs worker exceeded max runtime (${elapsedSec}s) at ${lastReportedPct}%`
+        : `Demucs worker stalled with no output for ${elapsedSec}s at ${lastReportedPct}%`;
+      const detailSuffix = lastStderrLine ? ` — last log: ${lastStderrLine}` : '';
+      const errMsg = `${baseReason} (model: ${model}, CPU: ${effectiveJobs} × ${effectiveThreadsPerJob}T)${detailSuffix}`;
+      const existing = activeSeparationProgress.get(cleanKey);
+      const curLogs = Array.isArray(existing?.logs) ? [...existing.logs] : [];
+      curLogs.push({
+        time: new Date().toLocaleTimeString(),
+        progress: lastReportedPct,
+        message: `⏱️ ${errMsg}`,
+      });
+      console.error(`[AudioSeparation] ⏱️ ${errMsg}`);
+      setSeparationProgress(cleanKey, {
+        progress: lastReportedPct,
+        status: 'error',
+        error: errMsg,
+        message: errMsg,
+        model,
+        separationPreset,
+        jobId,
+        logs: curLogs.slice(-60),
+      });
+      scheduleUnrefTimeout(() => {
+        if (activeSeparationProgress.get(cleanKey)?.status === 'error') {
+          activeSeparationProgress.delete(cleanKey);
+        }
+      }, 60000);
+      completeWorkerOnce();
+      const timeoutErr = new Error(errMsg);
+      timeoutErr.code = isMaxTimeout ? 'DEMUCS_MAX_TIMEOUT' : 'DEMUCS_STALL_TIMEOUT';
+      timeoutErr.timedOut = true;
+      timeoutErr.lastProgressPct = lastReportedPct;
+      reject(timeoutErr);
+    };
+
+    watchdogTimer = setInterval(() => {
+      if (settled || workerFinished) {
+        clearWatchdog();
+        return;
+      }
+      const now = Date.now();
+      const silentMs = now - lastOutputAt;
+      const totalMs = now - startedAt;
+      if (silentMs >= timeouts.stallTimeoutMs) {
+        triggerWatchdogTimeout(false, silentMs);
+      } else if (totalMs >= timeouts.maxTimeoutMs) {
+        triggerWatchdogTimeout(true, totalMs);
+      }
+    }, timeouts.checkIntervalMs);
+    if (typeof watchdogTimer.unref === 'function') {
+      watchdogTimer.unref();
+    }
 
     child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearWatchdog();
       setSeparationProgress(cleanKey, {
         progress: 0,
         status: 'error',
@@ -1233,6 +1503,15 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
     });
 
     child.on('close', async (code) => {
+      if (settled) {
+        completeWorkerOnce();
+        return;
+      }
+      settled = true;
+      if (stderrLineBuffer.trim()) {
+        handleStderrSegment(stderrLineBuffer);
+        stderrLineBuffer = '';
+      }
       completeWorkerOnce();
       if (code !== 0) {
         let cleanDetail = '';
@@ -1386,6 +1665,7 @@ async function separateAudio(options = {}) {
   const force = Boolean(options.force);
   const targetDir = options.outputDir || getSeparationCacheDir(audioPath, presetConfig.cacheModelKey, {
     suppressResiduals: presetConfig.suppressResiduals,
+    seriesId: options.seriesId || deriveSeparationScope(audioPath).seriesId,
   });
   os_mkdir_p(targetDir);
   if (force) {
@@ -1738,7 +2018,7 @@ async function ensureCachedStemSfxRescued(noVocalsPath, options = {}) {
   const pythonBin = resolvePythonBinary();
 
   const task = new Promise((resolve) => {
-    const args = [workerScript, '--audio', resolvedNv, '--output_dir', cacheDir, '--rescue_only'];
+    const args = ['-u', workerScript, '--audio', resolvedNv, '--output_dir', cacheDir, '--rescue_only'];
     if (isFightSfx) args.push('--sfx_only');
     let settled = false;
     const finish = (ok) => {
@@ -1747,13 +2027,24 @@ async function ensureCachedStemSfxRescued(noVocalsPath, options = {}) {
       resolve(ok);
     };
     try {
-      const child = spawn(pythonBin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(pythonBin, args, {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: buildDemucsWorkerEnv(computeDefaultCpuConfig()),
+      });
       const timer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch (_) {}
+        terminateWorkerProcessTree(child);
         finish(false);
       }, 60000);
+      if (typeof timer.unref === 'function') timer.unref();
       let stdout = '';
-      child.stdout.on('data', (d) => { stdout += d.toString(); });
+      let stderr = '';
+      if (child.stdout) {
+        child.stdout.on('data', (d) => { stdout = appendCappedTail(stdout, d.toString('utf8'), 32768); });
+      }
+      if (child.stderr) {
+        child.stderr.on('data', (d) => { stderr = appendCappedTail(stderr, d.toString('utf8'), 32768); });
+      }
       child.on('error', () => {
         clearTimeout(timer);
         finish(false);
@@ -1764,7 +2055,8 @@ async function ensureCachedStemSfxRescued(noVocalsPath, options = {}) {
           console.log(`[AudioSeparation] ⚔️ Rescued non-speech fighting/action SFX in cached stem: ${cacheDir}`);
           finish(true);
         } else {
-          if (stdout) console.warn(`[AudioSeparation] ⚠️ SFX rescue exit=${code}: ${stdout.slice(-200)}`);
+          const detail = (stdout || stderr).slice(-200);
+          if (detail) console.warn(`[AudioSeparation] ⚠️ SFX rescue exit=${code}: ${detail}`);
           finish(false);
         }
       });
@@ -1805,6 +2097,9 @@ module.exports = {
   getCurrentSeparationMedia,
   resolvePythonBinary,
   computeDefaultCpuConfig,
+  buildDemucsWorkerEnv,
+  resolveDemucsTimeouts,
+  detectDemucsStageUpdate,
   resolveSeparationPresetConfig,
   getDemucsModelPassCount,
   createDemucsProgressTracker,

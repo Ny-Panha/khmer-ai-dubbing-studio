@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const { getSegmentIdentityKeys } = require('../../models/episodeModel');
 const { isSegmentSkipTts } = require('../../models/segmentModel');
-const { sanitizeEpisodeId, firstTruthy } = require('./episodeLocking');
+const { sanitizeProjectName, sanitizeEpisodeId, firstTruthy } = require('./episodeLocking');
 
 const PRESERVED_SEGMENT_AUDIO_FIELDS = [
   'audioUrl', 'audioPath', 'audioFile', 'audioFileName',
@@ -42,12 +42,37 @@ function computeSegmentTextSha256Candidates(text = '') {
   return candidates;
 }
 
-function isAudioRefForEpisode(ref, episodeId) {
-  if (!ref || typeof ref !== 'string' || !episodeId) return true;
-  const normalized = ref.replace(/\\/g, '/');
-  const match = normalized.match(/\/episodes\/([^/]+)\//i);
-  if (!match || !match[1]) return true;
-  return sanitizeEpisodeId(match[1]) === sanitizeEpisodeId(episodeId);
+function safeDecodeRef(val) {
+  try {
+    return typeof val === 'string' && val.includes('%') ? decodeURIComponent(val) : val;
+  } catch (_err) {
+    return val;
+  }
+}
+
+function isAudioRefForEpisode(ref, episodeId, seriesId = null) {
+  if (!ref || typeof ref !== 'string') return true;
+  const normalized = safeDecodeRef(ref).replace(/\\/g, '/');
+
+  if (seriesId) {
+    const projMatch = normalized.match(/(?:^|\/)projects\/([^/]+)(?:\/|$)/i);
+    if (projMatch && projMatch[1]) {
+      const cleanRefSeries = sanitizeProjectName(safeDecodeRef(projMatch[1]));
+      const cleanExpectedSeries = sanitizeProjectName(safeDecodeRef(String(seriesId)));
+      if (cleanRefSeries !== cleanExpectedSeries) return false;
+    }
+  }
+
+  if (episodeId) {
+    const epMatch = normalized.match(/(?:^|\/)episodes\/([^/]+)(?:\/|$)/i);
+    if (epMatch && epMatch[1]) {
+      const cleanRefEp = sanitizeEpisodeId(safeDecodeRef(epMatch[1]));
+      const cleanExpectedEp = sanitizeEpisodeId(safeDecodeRef(String(episodeId)));
+      if (cleanRefEp !== cleanExpectedEp) return false;
+    }
+  }
+
+  return true;
 }
 
 function buildDiskSegmentLookup(diskSegments) {
@@ -100,16 +125,38 @@ function mergePreservedAudioFields(incSeg, diskSeg, incText, diskText, incVoice,
   return merged;
 }
 
+function getPrimaryAudioPointer(seg) {
+  const ref = firstTruthy(seg?.audioUrl, seg?.audioPath, seg?.audioFile);
+  return typeof ref === 'string' ? ref.split('?')[0] : '';
+}
+
 function preserveSingleSegmentAudio(incSeg, diskByKey) {
   if (!incSeg || typeof incSeg !== 'object' || isSegmentSkipTts(incSeg)) return incSeg;
-  if (hasAnyAudioPointer(incSeg)) return incSeg;
 
   const diskSeg = findMatchingDiskSegment(incSeg, diskByKey);
   if (!diskSeg || !hasAnyAudioPointer(diskSeg)) return incSeg;
 
   const incText = getSegmentTextForCompare(incSeg);
   const diskText = getSegmentTextForCompare(diskSeg);
-  if (incText && diskText && incText !== diskText) return incSeg;
+
+  if (hasAnyAudioPointer(incSeg)) {
+    const sameAudioRef = getPrimaryAudioPointer(incSeg) === getPrimaryAudioPointer(diskSeg);
+    if (sameAudioRef && incText && diskText && incText !== diskText && !incSeg.audioOutdated) {
+      return {
+        ...incSeg,
+        audioOutdated: true,
+        audioGenerated: false,
+        ttsStatus: 'outdated',
+      };
+    }
+    return incSeg;
+  }
+
+  if (incText && diskText && incText !== diskText) {
+    return incSeg.audioOutdated
+      ? incSeg
+      : { ...incSeg, audioOutdated: true, audioGenerated: false };
+  }
 
   const incVoice = String(firstTruthy(incSeg.voiceOverride, incSeg.voiceId, incSeg.khmerVoiceId, '')).trim();
   const diskVoice = getSegmentVoiceForCompare(diskSeg);
@@ -125,9 +172,114 @@ function preserveSegmentAudioFromDisk(incomingSegments, diskSegments) {
   return incomingSegments.map((incSeg) => preserveSingleSegmentAudio(incSeg, diskByKey));
 }
 
+function sanitizeVariantMapScope(varMap, episodeId, seriesId) {
+  if (!varMap || typeof varMap !== 'object') return false;
+  let mutated = false;
+  for (const [k, v] of Object.entries(varMap)) {
+    if (!v || typeof v !== 'object') continue;
+    const badUrl = v.audioUrl && !isAudioRefForEpisode(v.audioUrl, episodeId, seriesId);
+    const badPath = v.audioPath && !isAudioRefForEpisode(v.audioPath, episodeId, seriesId);
+    if (badUrl || badPath) {
+      delete varMap[k];
+      mutated = true;
+    }
+  }
+  return mutated;
+}
+
+function clearOutOfScopeOptionalSegmentRefs(seg, episodeId, seriesId) {
+  let mutated = false;
+  if (seg.rawAudioPath && !isAudioRefForEpisode(seg.rawAudioPath, episodeId, seriesId)) {
+    seg.rawAudioPath = null;
+    seg.rawAudioFile = null;
+    mutated = true;
+  }
+  if (seg.fullAudioUrl && !isAudioRefForEpisode(seg.fullAudioUrl, episodeId, seriesId)) {
+    seg.fullAudioUrl = null;
+    mutated = true;
+  }
+  if (seg.fullAudioPath && !isAudioRefForEpisode(seg.fullAudioPath, episodeId, seriesId)) {
+    seg.fullAudioPath = null;
+    mutated = true;
+  }
+  return mutated;
+}
+
+function sanitizeSegmentMediaScope(seg, episodeId, seriesId = null) {
+  if (!seg || typeof seg !== 'object') return false;
+  let mutated = false;
+  const badUrl = seg.audioUrl && !isAudioRefForEpisode(seg.audioUrl, episodeId, seriesId);
+  const badPath = seg.audioPath && !isAudioRefForEpisode(seg.audioPath, episodeId, seriesId);
+  if (badUrl || badPath) {
+    seg.audioUrl = null;
+    seg.audioPath = null;
+    seg.audioFile = null;
+    seg.audioFileName = null;
+    seg.audioGenerated = false;
+    seg.ttsStatus = 'pending';
+    delete seg.audioFileMissing;
+    mutated = true;
+  }
+  if (clearOutOfScopeOptionalSegmentRefs(seg, episodeId, seriesId)) mutated = true;
+  if (sanitizeVariantMapScope(seg.voiceAudioVariants, episodeId, seriesId)) mutated = true;
+  if (sanitizeVariantMapScope(seg.deliveryVariants, episodeId, seriesId)) mutated = true;
+  return mutated;
+}
+
+function quarantineCrossScopeSegments(segments, episodeId, seriesId = null) {
+  if (!Array.isArray(segments) || segments.length === 0) return false;
+  let mutated = false;
+  for (const seg of segments) {
+    if (sanitizeSegmentMediaScope(seg, episodeId, seriesId)) mutated = true;
+  }
+  return mutated;
+}
+
+function clearEpisodeRefPairIfCrossScope(ep, urlField, pathField, episodeId, seriesId) {
+  const badUrl = ep[urlField] && !isAudioRefForEpisode(ep[urlField], episodeId, seriesId);
+  const badPath = ep[pathField] && !isAudioRefForEpisode(ep[pathField], episodeId, seriesId);
+  if (!badUrl && !badPath) return false;
+  ep[urlField] = null;
+  ep[pathField] = null;
+  return true;
+}
+
+function quarantineCrossScopeEpisodeAudio(ep, episodeId = null, seriesId = null) {
+  if (!ep || typeof ep !== 'object') return false;
+  const epId = episodeId || ep.id || null;
+  let mutated = false;
+  if (clearEpisodeRefPairIfCrossScope(ep, 'fullAudioUrl', 'fullAudioPath', epId, seriesId)) {
+    ep.audioGenerated = false;
+    ep.hasAudio = false;
+    mutated = true;
+  }
+  if (clearEpisodeRefPairIfCrossScope(ep, 'bgmAudioUrl', 'cleanBgmPath', epId, seriesId)) {
+    mutated = true;
+  }
+  if (Array.isArray(ep.videoClips) && seriesId) {
+    const kept = ep.videoClips.filter((clip) => (
+      clip &&
+      typeof clip === 'object' &&
+      (!clip.videoUrl || isAudioRefForEpisode(clip.videoUrl, null, seriesId)) &&
+      (!clip.videoPath || isAudioRefForEpisode(clip.videoPath, null, seriesId))
+    ));
+    if (kept.length !== ep.videoClips.length) {
+      ep.videoClips = kept;
+      mutated = true;
+    }
+  }
+  if (quarantineCrossScopeSegments(ep.scriptData?.segments, epId, seriesId)) {
+    mutated = true;
+  }
+  return mutated;
+}
+
 module.exports = {
   computeSegmentTextSha256,
   computeSegmentTextSha256Candidates,
   isAudioRefForEpisode,
+  sanitizeSegmentMediaScope,
+  quarantineCrossScopeSegments,
+  quarantineCrossScopeEpisodeAudio,
   preserveSegmentAudioFromDisk,
 };

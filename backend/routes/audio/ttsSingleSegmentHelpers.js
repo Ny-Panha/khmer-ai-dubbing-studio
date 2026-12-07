@@ -70,7 +70,7 @@ function buildResolvedVoiceMetadata(segment, targetVoice, resolvedGender, isManu
     speakerGender,
     ...resolveVoicePresentation(targetVoice, isUnknownVoice),
     voiceAssignmentSource: source,
-    ...(isManual ? { characterVoiceConflict: false } : {}),
+    ...(isManual ? { characterVoiceConflict: false, voiceOverride: targetVoice } : {}),
     userOverridden: isManual ? true : Boolean(segment.userOverridden),
     isFallback: isUnknownVoice,
     reviewNeeded: isUnknownVoice || Boolean(segment.reviewNeeded),

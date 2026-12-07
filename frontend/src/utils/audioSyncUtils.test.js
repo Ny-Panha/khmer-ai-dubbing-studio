@@ -5,8 +5,29 @@ import {
   CLIP_SPEED_STEP,
   stepClipSpeed,
   shouldPreferMasterNarration,
+  getEpisodeAudioPlaybackPlan,
+  resolveSegmentAudioUrl,
+  isAudioUrlForEpisodeScope,
+  resolveSegmentTimelineEndBound,
+  buildNextSpokenSegmentStartMap,
+  computeSegmentAudioSyncTarget,
   startSegmentAudioAtOffset,
+  isVideoClipMutedAtTime,
+  computeLiveVideoAudioPlan,
 } from './audioSyncUtils.js';
+import {
+  normalizeEffectConfigKey,
+  isPreBakedThoughtAudioRef,
+  shouldApplyRealtimeInnerThoughtReverb,
+  hasValidReusableAudioForDelivery,
+  resolveDryAudioFieldsForOutLoud,
+} from './voiceCacheUtils.js';
+import {
+  createInnerThoughtEffectChain,
+  WebAudioScheduler,
+  syncMediaElementInnerThoughtEffect,
+  disconnectMediaElementInnerThoughtEffect,
+} from './webAudioScheduler.js';
 
 function createAudio({ currentTime = 0, ended = false } = {}) {
   const audio = {
@@ -78,4 +99,696 @@ test('exposes all 11 clip speed presets and steps cleanly by ±0.05 without drif
   assert.equal(stepClipSpeed(1.3, -CLIP_SPEED_STEP), 1.25);
   assert.equal(stepClipSpeed(0.52, -CLIP_SPEED_STEP), 0.5);
   assert.equal(stepClipSpeed(1.98, CLIP_SPEED_STEP), 2.0);
+});
+
+test('mutes both raw video and Clean Demucs BGM across muted #7 dialogue clip and Gap (00:25–00:28)', () => {
+  const videoClips = [
+    { id: 'c6', start: 22.0, end: 25.0, name: '#6 តួប្រុស 1', isDialogue: true, isMuted: false },
+    { id: 'c7', start: 25.0, end: 26.5, name: '#7 តួប្រុស 1', isDialogue: true, isMuted: true, userMuted: true },
+    { id: 'gap7', start: 26.5, end: 28.0, name: 'Gap', isDialogue: false, isMuted: true, userMuted: true },
+    { id: 'c8', start: 28.0, end: 31.0, name: '#8 តួស្រី 1', isDialogue: true, isMuted: false },
+  ];
+
+  // Unmuted #6 at 23.0s allows audio
+  assert.equal(isVideoClipMutedAtTime(videoClips, 23.0), false);
+  const planBefore = computeLiveVideoAudioPlan({
+    time: 23.0,
+    videoClips,
+    duckVal: 0.4,
+    isSpeaking: true,
+    hasSpeakingIntervals: true,
+    isDemucsActive: false,
+  });
+  assert.equal(planBefore.videoMuted, false);
+  assert.equal(planBefore.videoGain, 0.4);
+
+  // Muted #7 (25.5s), exact #7->Gap boundary (26.5s), and Gap (27.0s) MUST mute raw video AND Clean BGM
+  for (const t of [24.98, 25.0, 25.5, 26.5, 27.0, 27.99]) {
+    const rawPlan = computeLiveVideoAudioPlan({
+      time: t,
+      videoClips,
+      duckVal: 0.4,
+      isSpeaking: t < 26.5,
+      hasSpeakingIntervals: true,
+      isDemucsActive: false,
+    });
+    assert.equal(rawPlan.videoMuted, true, `raw video must stay muted at t=${t}`);
+    assert.equal(rawPlan.videoGain, 0, `raw video gain must be 0 at t=${t}`);
+
+    const demucsPlan = computeLiveVideoAudioPlan({
+      time: t,
+      videoClips,
+      duckVal: 0.4,
+      isSpeaking: t < 26.5,
+      hasSpeakingIntervals: true,
+      isDemucsActive: true,
+    });
+    assert.equal(demucsPlan.videoMuted, true, `raw video must stay muted under Demucs at t=${t}`);
+    assert.equal(demucsPlan.bgMuted, true, `Demucs BGM must also mute on user-muted #7/Gap at t=${t}`);
+    assert.equal(demucsPlan.bgGain, 0, `Demucs BGM gain must be 0 at t=${t}`);
+  }
+
+  // Legacy already-saved muted dialogue clip (isMuted:true, isDialogue:true, without autoMuted:true) also mutes Live Preview BGM
+  const legacyMutedClips = [
+    { id: 'c7_old', start: 25.0, end: 26.5, name: '#7 តួប្រុស 1', isDialogue: true, isMuted: true },
+  ];
+  const legacyDemucsPlan = computeLiveVideoAudioPlan({
+    time: 25.8,
+    videoClips: legacyMutedClips,
+    duckVal: 0.35,
+    isSpeaking: true,
+    hasSpeakingIntervals: true,
+    isDemucsActive: true,
+  });
+  assert.equal(legacyDemucsPlan.videoMuted, true);
+  assert.equal(legacyDemucsPlan.bgMuted, true);
+
+  // Explicit VIDEO 1 track header mute silences both unmuted raw video and Demucs BGM everywhere
+  const trackMutedPlan = computeLiveVideoAudioPlan({
+    time: 29.0,
+    videoClips,
+    duckVal: 0.5,
+    isSpeaking: false,
+    hasSpeakingIntervals: true,
+    isDemucsActive: false,
+    isVideoTrackMuted: true,
+  });
+  assert.equal(trackMutedPlan.videoMuted, true);
+  assert.equal(trackMutedPlan.videoGain, 0);
+
+  const trackMutedDemucsPlan = computeLiveVideoAudioPlan({
+    time: 29.0,
+    videoClips,
+    duckVal: 0.5,
+    isSpeaking: false,
+    hasSpeakingIntervals: true,
+    isDemucsActive: true,
+    isVideoTrackMuted: true,
+  });
+  assert.equal(trackMutedDemucsPlan.videoMuted, true);
+  assert.equal(trackMutedDemucsPlan.bgMuted, true);
+
+  // Leaving Gap at 28.2s unmutes cleanly and flips gateKey so RAF sync reacts immediately
+  const planAfter = computeLiveVideoAudioPlan({
+    time: 28.2,
+    videoClips,
+    duckVal: 0.4,
+    isSpeaking: true,
+    hasSpeakingIntervals: true,
+    isDemucsActive: false,
+  });
+  assert.equal(planAfter.videoMuted, false);
+  assert.equal(planAfter.videoGain, 0.4);
+  assert.notEqual(
+    planAfter.gateKey,
+    computeLiveVideoAudioPlan({ time: 27.0, videoClips, duckVal: 0.4, isSpeaking: true, hasSpeakingIntervals: true, isDemucsActive: false }).gateKey
+  );
+});
+
+test('enforces strict seriesId + episodeId isolation in playback plans and master fallback', () => {
+  const seriesAUrl = '/uploads/projects/series_A/episodes/ep_1/audio/ep_1_narration_khmer.mp3';
+  const encodedSeriesAUrl = '/uploads/projects/%E4%B8%83%E9%9B%B6/episodes/ep_1/audio/ep_1_narration_khmer.mp3';
+
+  assert.equal(isAudioUrlForEpisodeScope(seriesAUrl, 'series_A', 'ep_1'), true);
+  assert.equal(isAudioUrlForEpisodeScope(seriesAUrl, 'series_B', 'ep_1'), false);
+  assert.equal(isAudioUrlForEpisodeScope(seriesAUrl, 'series_A', 'ep_2'), false);
+  assert.equal(isAudioUrlForEpisodeScope(encodedSeriesAUrl, '七零', 'ep_1'), true);
+  assert.equal(isAudioUrlForEpisodeScope(encodedSeriesAUrl, 'other_series', 'ep_1'), false);
+
+  assert.equal(
+    shouldPreferMasterNarration({
+      fullAudioUrl: seriesAUrl,
+      seriesId: 'series_B',
+      episodeId: 'ep_1',
+    }),
+    false
+  );
+  assert.equal(
+    shouldPreferMasterNarration({
+      fullAudioUrl: seriesAUrl,
+      seriesId: 'series_A',
+      episodeId: 'ep_1',
+    }),
+    true
+  );
+
+  const crossSeg = {
+    id: 1,
+    khmerText: 'សួស្តី',
+    audioUrl: '/uploads/projects/series_A/episodes/ep_1/audio/ep_ep_1_seg_1_voice.mp3',
+  };
+  assert.equal(resolveSegmentAudioUrl(crossSeg, 'series_B', 'ep_1'), null);
+
+  const plan = getEpisodeAudioPlaybackPlan({
+    fullAudioUrl: seriesAUrl,
+    audioGenerated: true,
+    segments: [crossSeg],
+    seriesId: 'series_B',
+    episodeId: 'ep_1',
+  });
+  assert.equal(plan.mode, 'silent');
+  assert.deepEqual(plan.segmentAudioUrls, []);
+});
+
+test('inner_thought delivery resolution prefers processed audio over dry rawAudioPath and upgrades legacy reverb key', () => {
+  const segWithoutUrl = {
+    id: 10,
+    deliveryType: 'inner_thought',
+    audioPath: '/uploads/projects/s1/episodes/ep_1/audio/ep_ep_1_seg_10_km-KH-SreymomNeural_thought_abc.mp3',
+    audioFile: 'ep_ep_1_seg_10_km-KH-SreymomNeural_thought_abc.mp3',
+    rawAudioPath: '/uploads/projects/s1/episodes/ep_1/audio/ep_ep_1_seg_10_km-KH-SreymomNeural_base1x_dry.mp3',
+    rawAudioFile: 'ep_ep_1_seg_10_km-KH-SreymomNeural_base1x_dry.mp3',
+  };
+  assert.equal(
+    resolveSegmentAudioUrl(segWithoutUrl, 's1', 'ep_1'),
+    '/uploads/projects/s1/episodes/ep_1/audio/ep_ep_1_seg_10_km-KH-SreymomNeural_thought_abc.mp3'
+  );
+
+  const defaultKey = normalizeEffectConfigKey('inner_thought', 'inner_thought_reverb', null);
+  const legacyKey = normalizeEffectConfigKey('inner_thought', 'inner_thought_reverb', {
+    inGain: 0.85,
+    outGain: 0.75,
+    delays: '40|90',
+    decays: '0.3|0.15',
+  });
+  const customKey = normalizeEffectConfigKey('inner_thought', 'inner_thought_reverb', {
+    inGain: 0.7,
+    outGain: 0.9,
+    delays: '90|180',
+    decays: '0.5|0.3',
+  });
+  assert.equal(defaultKey, 'inner_thought_reverb_0.78_0.85_70|150|240_0.42|0.28|0.15');
+  assert.equal(legacyKey, defaultKey);
+  assert.notEqual(customKey, defaultKey);
+  assert.equal(normalizeEffectConfigKey('out_loud', 'none', null), 'clean');
+});
+
+function createMockWebAudioContext() {
+  const createdNodes = [];
+  const makeParam = (initVal = 0) => ({
+    value: initVal,
+    setValueAtTime(val) { this.value = val; },
+    setTargetAtTime(val) { this.value = val; },
+    cancelScheduledValues() {},
+    setValueCurveAtTime() {},
+  });
+  const makeNode = (kind, extra = {}) => {
+    const node = {
+      kind,
+      connections: [],
+      disconnected: false,
+      connect(target) {
+        this.connections.push(target);
+        return target;
+      },
+      disconnect() {
+        this.disconnected = true;
+        this.connections = [];
+      },
+      ...extra,
+    };
+    createdNodes.push(node);
+    return node;
+  };
+  const ctx = {
+    state: 'running',
+    currentTime: 0,
+    destination: makeNode('destination'),
+    createdNodes,
+    createGain() {
+      return makeNode('gain', { gain: makeParam(1.0) });
+    },
+    createBiquadFilter() {
+      return makeNode('biquadFilter', { type: 'lowpass', frequency: makeParam(350) });
+    },
+    createDelay() {
+      return makeNode('delay', { delayTime: makeParam(0) });
+    },
+    createDynamicsCompressor() {
+      return makeNode('compressor', {
+        threshold: makeParam(-24),
+        knee: makeParam(30),
+        ratio: makeParam(12),
+        attack: makeParam(0.003),
+        release: makeParam(0.25),
+      });
+    },
+    createBufferSource() {
+      return makeNode('bufferSource', {
+        buffer: null,
+        playbackRate: makeParam(1.0),
+        startedArgs: null,
+        stopped: false,
+        start(...args) { this.startedArgs = args; },
+        stop() { this.stopped = true; },
+      });
+    },
+    createMediaElementSource(el) {
+      return makeNode('mediaElementSource', { el });
+    },
+    resume() { return Promise.resolve(); },
+    close() { this.state = 'closed'; return Promise.resolve(); },
+  };
+  return ctx;
+}
+
+test('0ms dry delivery detection prevents double-reverb on _thought_ files and reuses existing audio', () => {
+  assert.equal(isPreBakedThoughtAudioRef('/uploads/ep1/seg_1_thought_abc.mp3?t=123'), true);
+  assert.equal(isPreBakedThoughtAudioRef('/uploads/ep1/seg_1_km-KH-PisethNeural.mp3?t=123'), false);
+
+  assert.equal(
+    shouldApplyRealtimeInnerThoughtReverb({
+      deliveryType: 'inner_thought',
+      audioUrl: '/uploads/ep1/seg_1_km-KH-PisethNeural.mp3',
+    }),
+    true
+  );
+  assert.equal(
+    shouldApplyRealtimeInnerThoughtReverb({
+      deliveryType: 'out_loud',
+      audioEffect: 'inner_thought_reverb',
+      audioUrl: '/uploads/ep1/seg_1_km-KH-PisethNeural.mp3',
+    }),
+    true
+  );
+  assert.equal(
+    shouldApplyRealtimeInnerThoughtReverb({
+      deliveryType: 'out_loud',
+      audioEffect: 'none',
+      audioUrl: '/uploads/ep1/seg_1_km-KH-PisethNeural.mp3',
+    }),
+    false
+  );
+  // Pre-baked _thought_ file must NEVER get double-reverbed
+  assert.equal(
+    shouldApplyRealtimeInnerThoughtReverb({
+      deliveryType: 'inner_thought',
+      audioEffect: 'inner_thought_reverb',
+      audioUrl: '/uploads/ep1/seg_1_km-KH-PisethNeural_thought_abc.mp3?t=99',
+    }),
+    false
+  );
+
+  // Reusable audio detection covers audioUrl, rawAudioPath, voiceAudioVariants
+  assert.equal(
+    hasValidReusableAudioForDelivery(
+      {
+        id: 1,
+        khmerVoiceId: 'km-KH-PisethNeural',
+        audioUrl: '/uploads/ep1/seg_1_km-KH-PisethNeural.mp3',
+        ttsStatus: 'ready',
+      },
+      { activeVoiceId: 'km-KH-PisethNeural', currentKhmerText: 'សួស្តី' }
+    ),
+    true
+  );
+  assert.equal(
+    hasValidReusableAudioForDelivery(
+      {
+        id: 2,
+        khmerVoiceId: 'km-KH-PisethNeural',
+        audioUrl: null,
+        rawAudioPath: 'uploads/projects/s1/episodes/ep1/audio/seg_2_km-KH-PisethNeural_base1x.mp3',
+      },
+      { activeVoiceId: 'km-KH-PisethNeural', currentKhmerText: 'សួស្តី' }
+    ),
+    true
+  );
+  assert.equal(
+    hasValidReusableAudioForDelivery(
+      { id: 3, khmerVoiceId: 'km-KH-PisethNeural', audioUrl: null },
+      { activeVoiceId: 'km-KH-PisethNeural', currentKhmerText: 'គ្មានសំឡេង' }
+    ),
+    false
+  );
+  assert.equal(
+    hasValidReusableAudioForDelivery(
+      {
+        id: 4,
+        khmerVoiceId: 'km-KH-PisethNeural',
+        audioUrl: '/uploads/ep1/seg_4.mp3',
+        audioOutdated: true,
+      },
+      { activeVoiceId: 'km-KH-PisethNeural', currentKhmerText: 'កែប្រែថ្មី' }
+    ),
+    false
+  );
+
+  // Toggling from legacy pre-baked _thought_ back to out_loud resolves dry rawAudioPath with 1x speed
+  const resolvedDry = resolveDryAudioFieldsForOutLoud(
+    {
+      id: 5,
+      khmerVoiceId: 'km-KH-PisethNeural',
+      deliveryType: 'inner_thought',
+      audioUrl: '/uploads/ep1/seg_5_km-KH-PisethNeural_thought_111.mp3',
+      audioPath: 'uploads/projects/s1/episodes/ep1/audio/seg_5_km-KH-PisethNeural_thought_111.mp3',
+      rawAudioPath: 'uploads/projects/s1/episodes/ep1/audio/seg_5_km-KH-PisethNeural_base1x.mp3',
+      rawAudioFile: 'seg_5_km-KH-PisethNeural_base1x.mp3',
+      rawDurationSec: 2.2,
+    },
+    {
+      activeVoiceId: 'km-KH-PisethNeural',
+      currentKhmerText: 'សួស្តី',
+      resolveAudioUrl: (ref) => `/${ref}`,
+    }
+  );
+  assert.equal(resolvedDry?.sourceKind, 'raw_audio_1x');
+  assert.equal(resolvedDry?.audioFileSpeed, 1);
+  assert.equal(isPreBakedThoughtAudioRef(resolvedDry?.audioUrl), false);
+});
+
+test('WebAudioScheduler routes dry inner_thought through 220Hz-5400Hz + 70/150/240ms reverb and hot-swaps 0ms', () => {
+  const ctx = createMockWebAudioContext();
+  const chain = createInnerThoughtEffectChain(ctx, ctx.destination, null);
+  assert.ok(chain, 'createInnerThoughtEffectChain should build real-time filter/delay chain');
+  assert.equal(chain.highpass.type, 'highpass');
+  assert.equal(chain.highpass.frequency.value, 220);
+  assert.equal(chain.lowpass.type, 'lowpass');
+  assert.equal(chain.lowpass.frequency.value, 5400);
+  assert.equal(chain.dryGain.gain.value, 0.78);
+  assert.equal(chain.wetMasterGain.gain.value, 0.85);
+  assert.deepEqual(
+    chain.delayNodes.map((d) => Math.round(d.delayTime.value * 1000)),
+    [70, 150, 240]
+  );
+  assert.deepEqual(
+    chain.tapGains.map((g) => g.gain.value),
+    [0.42, 0.28, 0.15]
+  );
+
+  const scheduler = new WebAudioScheduler({ maxCachedBuffers: 8 });
+  scheduler.ctx = ctx;
+  scheduler.masterGain = ctx.createGain();
+  scheduler.masterGain.connect(ctx.destination);
+  const dryUrl = '/uploads/ep1/seg_10.mp3';
+  const thoughtUrl = '/uploads/ep1/seg_11_thought_abc.mp3';
+  const buffer = { duration: 3.0 };
+  scheduler.lruCache.set(dryUrl, buffer, 0);
+  scheduler.lruCache.set(thoughtUrl, buffer, 0);
+
+  // Schedule dry segment initially as out_loud -> connects direct to masterGain without effectChain
+  const okLoud = scheduler.scheduleDecodedSegmentNode({
+    ctx,
+    audioBuffer: buffer,
+    segKey: '10',
+    segId: 10,
+    segStart: 0,
+    playbackEnd: 3.0,
+    effectiveSegEnd: 3.0,
+    baseOffset: 0,
+    timelineNow: 0.5,
+    effectiveRate: 1.0,
+    segmentRate: 1.0,
+    segmentPlaybackRate: 1.0,
+    crossfadePlan: { fadeIn: null, fadeOut: null },
+    crossfadeSig: 'none',
+    targetVol: 1.0,
+    playbackSignature: 'sig1',
+    rawUrl: dryUrl,
+    useRealtimeReverb: false,
+    effectSignature: 'clean',
+  });
+  assert.equal(okLoud, true);
+  const item10 = scheduler.scheduledNodes.get('10');
+  assert.equal(item10.useRealtimeReverb, false);
+  assert.equal(item10.gainNode.connections[0], scheduler.masterGain);
+
+  // 0ms toggle to inner_thought on the SAME dry file while playing -> must NOT evict cache or stop sourceNode
+  scheduler.hotSwapSegmentAudio({
+    segmentId: 10,
+    oldAudioUrl: dryUrl,
+    newAudioUrl: dryUrl,
+    deliveryOnly: true,
+    audioFileUnchanged: true,
+    deliveryType: 'inner_thought',
+    audioEffect: 'inner_thought_reverb',
+  });
+  assert.equal(scheduler.lruCache.has(dryUrl), true, 'Decoded buffer must remain cached on 0ms delivery toggle');
+  assert.equal(item10.sourceNode.stopped, false, 'Playing clip must not be stopped/restarted on 0ms toggle');
+  assert.equal(item10.useRealtimeReverb, true, 'Live GainNode must re-route into Web Audio reverb chain');
+  assert.ok(item10.effectChain);
+  assert.equal(item10.gainNode.connections[0], item10.effectChain.input);
+
+  // 0ms toggle back to out_loud -> disconnects effectChain and returns directly to masterGain
+  scheduler.hotSwapSegmentAudio({
+    segmentId: 10,
+    oldAudioUrl: dryUrl,
+    newAudioUrl: dryUrl,
+    deliveryOnly: true,
+    audioFileUnchanged: true,
+    deliveryType: 'out_loud',
+    audioEffect: 'none',
+  });
+  assert.equal(item10.useRealtimeReverb, false);
+  assert.equal(item10.effectChain, null);
+  assert.equal(item10.gainNode.connections[0], scheduler.masterGain);
+
+  // Pre-baked _thought_ file must NOT receive Web Audio reverb even if marked inner_thought
+  const segPreBaked = {
+    id: 11,
+    deliveryType: 'inner_thought',
+    audioEffect: 'inner_thought_reverb',
+    audioUrl: thoughtUrl,
+  };
+  assert.equal(shouldApplyRealtimeInnerThoughtReverb(segPreBaked, thoughtUrl), false);
+
+  // HTMLAudio pool helper routes once without double createMediaElementSource and cleans up
+  const mockAudioEl = { volume: 1, muted: false };
+  const elMap = new WeakMap();
+  assert.equal(syncMediaElementInnerThoughtEffect(mockAudioEl, { ctx, stateMap: elMap, enableReverb: true }), true);
+  const firstState = elMap.get(mockAudioEl);
+  assert.ok(firstState?.effectChain);
+  assert.equal(syncMediaElementInnerThoughtEffect(mockAudioEl, { ctx, stateMap: elMap, enableReverb: false }), true);
+  assert.equal(firstState.effectChain, null);
+  assert.equal(firstState.connectedDirect, true);
+  disconnectMediaElementInnerThoughtEffect(mockAudioEl, elMap);
+  assert.equal(elMap.has(mockAudioEl), false);
+});
+
+test('timeline bound clamp stops playback and scales waveform 1:1 when MP3 exceeds #6 endSec before a Gap', () => {
+  const seg6 = {
+    id: 6,
+    startSec: 15.8,
+    endSec: 17.2,
+    audioStartSec: 15.8,
+    audioEndSec: 17.2,
+    finalAudioDuration: 2.2,
+    audioDurationSec: 2.2,
+    audioTrimmed: false,
+    userTrimmed: false,
+    speed: 1.0,
+    appliedSpeed: 1.0,
+    audioFileSpeed: 1.0,
+    audioUrl: '/uploads/projects/s1/episodes/ep1/audio/seg_6.mp3',
+  };
+  const seg6NoAudioEnd = {
+    ...seg6,
+    audioEndSec: undefined,
+  };
+
+  assert.equal(resolveSegmentTimelineEndBound(seg6, 15.8), 17.2);
+  assert.equal(resolveSegmentTimelineEndBound(seg6NoAudioEnd, 15.8), 17.2);
+
+  // Inside block (t=17.0) -> audible and end-limit clamped at 1.4s
+  const targetInside = computeSegmentAudioSyncTarget({
+    seg: seg6NoAudioEnd,
+    now: 17.0,
+    audioDuration: 2.2,
+    detectedLeadSkipSec: 0,
+    lookaheadSec: 0.035,
+    playbackRate: 1.0,
+  });
+  assert.equal(targetInside.effectiveSegEnd, 17.2);
+  assert.equal(targetInside.isEndClamped, true);
+  assert.equal(targetInside.segAudioEndLimit, 1.4);
+  assert.equal(targetInside.inRange, true);
+
+  // Inside trailing Gap (t=17.21..18.0) -> must be out of range (zero leak past visual block)
+  const targetInGap = computeSegmentAudioSyncTarget({
+    seg: seg6NoAudioEnd,
+    now: 17.21,
+    audioDuration: 2.2,
+    detectedLeadSkipSec: 0,
+    lookaheadSec: 0.035,
+    playbackRate: 1.0,
+  });
+  assert.equal(targetInGap.inRange, false);
+
+  // WebAudioScheduler clamps sourceNode.start duration to 1.4s + adds 15ms tail fade-out and stops cleanly by Gap
+  const ctx = createMockWebAudioContext();
+  ctx.currentTime = 0;
+  const scheduler = new WebAudioScheduler({ maxCachedBuffers: 8 });
+  scheduler.ctx = ctx;
+  scheduler.masterGain = ctx.createGain();
+  scheduler.masterGain.connect(ctx.destination);
+  scheduler.isSupported = () => true;
+  scheduler.lruCache.set(seg6NoAudioEnd.audioUrl, { duration: 2.2 }, 0);
+
+  scheduler.syncAtTimelineTime({
+    timelineNow: 15.9,
+    playbackRate: 1.0,
+    segments: [seg6NoAudioEnd],
+    seriesId: 's1',
+    episodeId: 'ep1',
+    khmerVolume: 1.0,
+    isKhmerMuted: false,
+    lookaheadSec: 2.2,
+  });
+
+  const item6 = scheduler.scheduledNodes.get('6');
+  assert.ok(item6, 'Clip #6 should be scheduled at t=15.9');
+  assert.equal(item6.segEnd, 17.2, 'WebAudio clip end must stop strictly at visual box right edge 17.2');
+  assert.ok(Math.abs(item6.sourceNode.startedArgs[2] - 1.3) <= 0.02, 'BufferSource remaining duration must clamp to 17.2 (1.3s remaining from 15.9), never 2.1s');
+  assert.equal(item6.gainNode.connections[0], scheduler.masterGain);
+
+  // Entering the Gap at t=17.22 removes any scheduled node cleanly
+  scheduler.syncAtTimelineTime({
+    timelineNow: 17.22,
+    playbackRate: 1.0,
+    segments: [seg6NoAudioEnd],
+    seriesId: 's1',
+    episodeId: 'ep1',
+    khmerVolume: 1.0,
+    isKhmerMuted: false,
+    lookaheadSec: 2.2,
+  });
+  assert.equal(scheduler.scheduledNodes.has('6'), false, 'No WebAudio node may stay active inside Gap 17.2..18.0');
+  assert.equal(item6.sourceNode.stopped, true);
+});
+
+test('EP3 regression: #5 (4.5s MP3 in 3.0s slot 12.7-15.7) stops cleanly at 15.7s so #6 (15.8-17.2) plays audibly without overlap', () => {
+  const seg5 = {
+    id: 5,
+    startSec: 12.7,
+    endSec: 15.7,
+    audioStartSec: 12.7,
+    audioEndSec: 17.2, // Stale un-clamped audioEndSec from 4.5s TTS output
+    finalAudioDuration: 4.5,
+    audioDurationSec: 4.5,
+    audioTrimmed: false,
+    userTrimmed: false,
+    speed: 1.0,
+    appliedSpeed: 1.0,
+    audioFileSpeed: 1.0,
+    audioUrl: '/uploads/projects/s1/episodes/ep_3/audio/seg_5.mp3',
+  };
+  const seg6 = {
+    id: 6,
+    startSec: 15.8,
+    endSec: 17.2,
+    audioStartSec: 15.8,
+    audioEndSec: 17.2,
+    finalAudioDuration: 1.4,
+    audioDurationSec: 1.4,
+    audioTrimmed: false,
+    userTrimmed: false,
+    speed: 1.0,
+    appliedSpeed: 1.0,
+    audioFileSpeed: 1.0,
+    audioUrl: '/uploads/projects/s1/episodes/ep_3/audio/seg_6.mp3',
+  };
+  const segments = [seg5, seg6];
+  const nextStarts = buildNextSpokenSegmentStartMap(segments);
+  const seg5NextStart = nextStarts.get(seg5) ?? null;
+  assert.equal(seg5NextStart, 15.8);
+  assert.equal(resolveSegmentTimelineEndBound(seg5, 12.7, seg5NextStart), 15.7);
+
+  // At t=15.85 (inside #6): #5 MUST be out of range (zero overlap) and #6 MUST be active at full volume
+  const target5At6 = computeSegmentAudioSyncTarget({
+    seg: seg5,
+    now: 15.85,
+    audioDuration: 4.5,
+    detectedLeadSkipSec: 0,
+    playbackRate: 1.0,
+    nextSpokenSegStart: seg5NextStart,
+  });
+  const target6At6 = computeSegmentAudioSyncTarget({
+    seg: seg6,
+    now: 15.85,
+    audioDuration: 1.4,
+    detectedLeadSkipSec: 0,
+    playbackRate: 1.0,
+    nextSpokenSegStart: nextStarts.get(seg6) ?? null,
+  });
+  assert.equal(target5At6.effectiveSegEnd, 15.7);
+  assert.equal(target5At6.inRange, false, '#5 must not stay in range inside #6 (15.8-17.2)');
+  assert.equal(target6At6.inRange, true, '#6 must be in range at t=15.85');
+
+  // WebAudioScheduler stops #5 strictly at 15.7s with 15ms tail fade-out and starts #6 cleanly at 15.8s
+  const ctx = createMockWebAudioContext();
+  ctx.currentTime = 0;
+  const scheduler = new WebAudioScheduler({ maxCachedBuffers: 8 });
+  scheduler.ctx = ctx;
+  scheduler.masterGain = ctx.createGain();
+  scheduler.masterGain.connect(ctx.destination);
+  scheduler.isSupported = () => true;
+  scheduler.lruCache.set(seg5.audioUrl, { duration: 4.5 }, 0);
+  scheduler.lruCache.set(seg6.audioUrl, { duration: 1.4 }, 0);
+
+  scheduler.syncAtTimelineTime({
+    timelineNow: 14.0,
+    playbackRate: 1.0,
+    segments,
+    seriesId: 's1',
+    episodeId: 'ep_3',
+    khmerVolume: 1.0,
+    isKhmerMuted: false,
+    lookaheadSec: 2.5,
+  });
+
+  const item5 = scheduler.scheduledNodes.get('5');
+  const item6 = scheduler.scheduledNodes.get('6');
+  assert.ok(item5, '#5 should be scheduled at t=14.0');
+  assert.ok(item6, '#6 should be lookahead-scheduled at t=15.8');
+  assert.equal(item5.segEnd, 15.7, '#5 must clamp strictly to 15.7s, never overrun to 17.2s');
+  assert.ok(Math.abs(item5.sourceNode.startedArgs[2] - 1.7) <= 0.02, '#5 BufferSource remaining duration from 14.0 must stop at 15.7s (1.7s)');
+  assert.equal(item6.segStart, 15.8);
+  assert.equal(item6.segEnd, 17.2);
+
+  // At t=15.72 (right after #5 end, before #6 start), #5 node is stopped cleanly
+  scheduler.syncAtTimelineTime({
+    timelineNow: 15.72,
+    playbackRate: 1.0,
+    segments,
+    seriesId: 's1',
+    episodeId: 'ep_3',
+    khmerVolume: 1.0,
+    isKhmerMuted: false,
+    lookaheadSec: 2.5,
+  });
+  assert.equal(scheduler.scheduledNodes.has('5'), false, '#5 must be evicted/stopped past 15.7s');
+  assert.equal(item5.sourceNode.stopped, true);
+  assert.equal(scheduler.scheduledNodes.has('6'), true, '#6 must remain scheduled to play audibly at 15.8-17.2s');
+
+  // Stale master narration from before clamp/boundary rules is never preferred over per-segment playback
+  const ep3Master = '/uploads/projects/s1/episodes/ep_3/audio/ep_3_narration_khmer.mp3';
+  assert.equal(shouldPreferMasterNarration({
+    fullAudioUrl: ep3Master,
+    isAudioOutdated: true,
+    segments,
+    seriesId: 's1',
+    episodeId: 'ep_3',
+  }), false);
+  assert.equal(shouldPreferMasterNarration({
+    fullAudioUrl: ep3Master,
+    masterAudioSignature: null,
+    segments,
+    seriesId: 's1',
+    episodeId: 'ep_3',
+  }), false);
+  assert.equal(shouldPreferMasterNarration({
+    fullAudioUrl: ep3Master,
+    masterAudioSignature: 'old_pre_clamp_sig',
+    expectedMasterSignature: 'new_clamped_sig',
+    segments,
+    seriesId: 's1',
+    episodeId: 'ep_3',
+  }), false);
+  assert.equal(getEpisodeAudioPlaybackPlan({
+    fullAudioUrl: ep3Master,
+    isAudioOutdated: true,
+    segments,
+    seriesId: 's1',
+    episodeId: 'ep_3',
+  }).mode, 'segments');
 });

@@ -4,7 +4,10 @@ const { ensureProjectDirs, resolveMediaFile } = require("../../utils/pathUtils")
 const { isSegmentMuted } = require("../../models/segmentModel");
 const { computeMasterAudioSignature } = require("../../services/ttsService");
 const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
-const { extractCleanAudioCandidate } = require("../../utils/autoFitPlacement");
+const {
+  extractCleanAudioCandidate,
+  promoteNonCollidingClipsToMainTrack,
+} = require("../../utils/autoFitPlacement");
 const { createSynchronizedNarrationAudio } = require("../../services/ffmpegService");
 const { withSeriesMetadataLock, updateSeriesMetadata } = require("../../services/episodeService");
 const {
@@ -55,12 +58,38 @@ function mergeFittedSegmentIntoStored(segment, fitted) {
     delete next.overrunRatio;
     delete next.overflowSec;
   }
-  if (fitted._wasAutoFitted) clearWaveformFields(next);
+  if (fitted._wasAutoFitted) {
+    clearWaveformFields(next);
+    delete next.renderedEnd;
+    delete next.renderedDuration;
+  }
   return next;
 }
 
-async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments, changed) {
-  let cleanedSegments = updatedSegments;
+function stripInternalAutoFitFlag(segment) {
+  if (!segment || segment._wasAutoFitted === undefined) return segment;
+  const clean = { ...segment };
+  delete clean._wasAutoFitted;
+  return clean;
+}
+
+function segmentMatchesTargetSet(segment, idx, targetSet) {
+  if (!targetSet || targetSet.size === 0) return true;
+  if (!segment) return false;
+  const explicitKeys = [segment._uid, segment.id, segment.segmentId]
+    .filter((v) => v !== undefined && v !== null && v !== "")
+    .map(String);
+  if (explicitKeys.length > 0) {
+    return explicitKeys.some((k) => targetSet.has(k));
+  }
+  return targetSet.has(String(idx));
+}
+
+async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments, changed, options = {}) {
+  const targetSet = options?.targetSet instanceof Set && options.targetSet.size > 0
+    ? options.targetSet
+    : null;
+  let cleanedSegments = updatedSegments.map(stripInternalAutoFitFlag);
   await withSeriesMetadataLock(seriesId, () => updateSeriesMetadata(seriesId, (latestSeries) => {
     const latestEp = (latestSeries.episodes || []).find((candidate) => String(candidate.id) === String(episodeId));
     if (!latestEp?.scriptData || !Array.isArray(latestEp.scriptData.segments)) return false;
@@ -69,17 +98,31 @@ async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments
       String(firstTruthy(segment._uid, segment.id, segment.segmentId)),
       segment,
     ]));
-    latestEp.scriptData.segments = latestEp.scriptData.segments.map((segment) => {
-      const fitted = fittedByIdentity.get(String(firstTruthy(segment._uid, segment.id, segment.segmentId)));
-      return fitted ? mergeFittedSegmentIntoStored(segment, fitted) : segment;
+    const mergedStoredSegments = latestEp.scriptData.segments.map((segment, idx) => {
+      const identity = String(firstTruthy(segment._uid, segment.id, segment.segmentId));
+      const fitted = fittedByIdentity.get(identity);
+      if (!fitted) return segment;
+      if (targetSet) {
+        const isTargeted = Boolean(fitted._wasAutoFitted) || segmentMatchesTargetSet(segment, idx, targetSet) || segmentMatchesTargetSet(fitted, idx, targetSet);
+        if (!isTargeted) {
+          // Targeted single-clip Auto-Fit MUST NOT overwrite untargeted sibling segments on disk
+          // (preserves concurrent drags, mutes, speed edits, and text edits on latest disk state).
+          return segment;
+        }
+      }
+      const merged = mergeFittedSegmentIntoStored(segment, fitted);
+      delete merged._wasAutoFitted;
+      return merged;
     });
 
-    cleanedSegments = updatedSegments.map((segment) => {
-      if (!segment || segment._wasAutoFitted === undefined) return segment;
-      const clean = { ...segment };
-      delete clean._wasAutoFitted;
-      return clean;
-    });
+    if (targetSet) {
+      // Re-evaluate Track 2 -> Track 1 promotion against the true latest disk state so newly
+      // unblocked non-userShifted neighbors promote without clobbering concurrent user edits.
+      promoteNonCollidingClipsToMainTrack(mergedStoredSegments);
+    }
+
+    latestEp.scriptData.segments = mergedStoredSegments;
+    cleanedSegments = mergedStoredSegments.map((segment) => stripInternalAutoFitFlag({ ...segment }));
     latestEp.autoFitted = true;
     latestEp.autoFitVersion = "v3_natural_ripple";
     latestEp.scriptData.autoFitted = true;
@@ -99,10 +142,13 @@ function buildAutoFitSyncSegment(seg) {
     audioPath: foundPath,
     audioStartSec: typeof seg.audioStartSec === "number" ? seg.audioStartSec : seg.startSec,
     startSec: typeof seg.startSec === "number" ? seg.startSec : seg.audioStartSec,
+    endSec: typeof seg.endSec === "number" ? seg.endSec : undefined,
+    renderedEnd: typeof seg.renderedEnd === "number" ? seg.renderedEnd : undefined,
     audioEndSec: seg.audioEndSec,
     audioDurationSec: seg.audioDurationSec,
     audioOffset: 0,
-    audioTrimmed: false,
+    audioTrimmed: Boolean(seg.audioTrimmed),
+    userTrimmed: Boolean(seg.userTrimmed),
   };
 }
 

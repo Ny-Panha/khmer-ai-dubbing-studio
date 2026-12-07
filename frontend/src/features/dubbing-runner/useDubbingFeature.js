@@ -1,15 +1,9 @@
 import { useCallback, useMemo } from 'react';
 import { useDubbingRunnerContext } from './DubbingRunnerContext';
 import {
-  checkEpisodeHasScript,
-  checkEpisodeHasAudioReady,
-  checkEpisodeHasAnyVoiceAudio,
-  checkEpisodeHasDemucsReady,
-  checkEpisodeHasAutoFitReady,
-  checkEpisodeHasCompactReady,
-  getEpisodeBrokenSummary,
-  isEpisodeOcrOnlyPending,
-} from '../../components/dashboard/geminiRouteHelpers';
+  computeBatchSidebarStats,
+  isEpisodeDoneForBatchStage,
+} from '../gemini-route/utils/batchStageSelection';
 
 const DEFAULT_RUNNER_STATES = {
   translate: { status: 'idle', currentEpId: null, currentEpIndex: 0, totalEps: 0, progress: 0, message: '' },
@@ -25,7 +19,8 @@ const DEFAULT_RUNNER_STATES = {
  * useDubbingFeature:
  * Hook used across all pages (Batch studio, EpisodesTab, DubbingModeTab, VoiceSettings, EP Cards).
  */
-export function useDubbingFeature(episodes = [], activeSeries = null) {
+export function useDubbingFeature(episodes = [], activeSeries = null, options = null) {
+  const separationPreset = options?.separationPreset || null;
   const context = useDubbingRunnerContext();
   const safeContext = context || {};
   const warnMissingProvider = (fnName) => () => {
@@ -34,47 +29,14 @@ export function useDubbingFeature(episodes = [], activeSeries = null) {
   };
 
   const isEpisodeDone = useCallback((ep) => {
-    if (!ep) return false;
-    const hasScript = checkEpisodeHasScript(ep);
-    const textBroken = getEpisodeBrokenSummary(ep)?.textBrokenCount || 0;
-    const hasVoice = checkEpisodeHasAudioReady(ep, null, null);
-    const hasDemucs = checkEpisodeHasDemucsReady(ep, null, null);
-    return Boolean(hasScript && textBroken === 0 && hasVoice && !ep.audioOutdated && hasDemucs);
-  }, []);
+    // Delegates to batchStageSelection single source of truth (checks totalBrokenCount, Step 1/2/4 readiness)
+    return isEpisodeDoneForBatchStage(ep, 'all', { separationPreset });
+  }, [separationPreset]);
 
   const stats = useMemo(() => {
     const epList = Array.isArray(episodes) ? episodes : (activeSeries?.episodes || []);
-    const total = epList.length;
-    const scriptedCount = epList.filter((ep) => checkEpisodeHasScript(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) === 0).length;
-    const ocrReadyCount = epList.filter((ep) => isEpisodeOcrOnlyPending(ep)).length;
-    const stage1DoneCount = scriptedCount + ocrReadyCount;
-    const voicedCount = epList.filter((ep) => checkEpisodeHasAudioReady(ep, null, null) && !ep.audioOutdated).length;
-    const anyVoicedCount = epList.filter((ep) => checkEpisodeHasAnyVoiceAudio(ep)).length;
-    const autofitCount = epList.filter((ep) => checkEpisodeHasAnyVoiceAudio(ep) && checkEpisodeHasAutoFitReady(ep)).length;
-    const cleanBgmCount = epList.filter((ep) => checkEpisodeHasDemucsReady(ep, null, null)).length;
-    const compactCount = epList.filter((ep) => checkEpisodeHasCompactReady(ep)).length;
-    const allDoneCount = epList.filter(isEpisodeDone).length;
-
-    return {
-      total,
-      scriptedCount,
-      ocrReadyCount,
-      stage1DoneCount,
-      compactCount,
-      voicedCount,
-      anyVoicedCount,
-      autofitCount,
-      cleanBgmCount,
-      allDoneCount,
-      translatePercent: total > 0 ? Math.round((scriptedCount / total) * 100) : 0,
-      stage1Percent: total > 0 ? Math.round((stage1DoneCount / total) * 100) : 0,
-      compactPercent: total > 0 ? Math.min(100, Math.round((compactCount / total) * 100)) : 0,
-      voicePercent: total > 0 ? Math.round((voicedCount / total) * 100) : 0,
-      autofitPercent: anyVoicedCount > 0 ? Math.round((autofitCount / anyVoicedCount) * 100) : (total > 0 && anyVoicedCount === 0 ? 0 : 100),
-      cleanBgmPercent: total > 0 ? Math.round((cleanBgmCount / total) * 100) : 0,
-      allDonePercent: total > 0 ? Math.round((allDoneCount / total) * 100) : 0,
-    };
-  }, [episodes, activeSeries?.episodes, isEpisodeDone]);
+    return computeBatchSidebarStats(epList, { separationPreset });
+  }, [episodes, activeSeries?.episodes, separationPreset]);
 
   const {
     runnerStates = DEFAULT_RUNNER_STATES,

@@ -13,7 +13,9 @@ const {
 const {
   runExpirySweep,
   handleAdminExpiryAction,
-  checkBotGroupPermissions
+  checkBotGroupPermissions,
+  addDaysToUser,
+  addDaysToAllActiveUsers
 } = require('./expiry');
 const {
   LEGACY_VIP_SEED_FLAG,
@@ -261,6 +263,8 @@ test('bot.js enforces 24h (86400s) 1-time invite links, 10-minute cron, and star
   assert.match(botSrc, /\/check_permissions/);
   assert.match(botSrc, /\/test_expire/);
   assert.match(botSrc, /\/db_stats/);
+  assert.match(botSrc, /add_days/);
+  assert.match(botSrc, /add_days_all/);
   assert.match(botSrc, /pruneOldData/);
 });
 
@@ -629,6 +633,148 @@ test('seedLegacyVipsOnce inserts all 31 members on an empty database and bot.js 
 
     const botSrc = fs.readFileSync(path.join(__dirname, 'bot.js'), 'utf8');
     assert.match(botSrc, /seedLegacyVipsOnce/);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('addDaysToUser stacks days on active user, supports @username, reactivates expired user, and tolerates DM errors', async () => {
+  const ctx = makeTempDb();
+  try {
+    const { db } = ctx;
+    const now = new Date('2026-12-07T12:00:00Z');
+
+    // Active user with 2 days left & warned3d=true -> adding 15 days should stack to 17 days & reset warned3d=false
+    db.saveUser({
+      userId: '7001',
+      name: 'ActiveVip',
+      username: 'active_vip',
+      planDays: 30,
+      expiresAt: new Date(now.getTime() + 2 * 86400000).toISOString(),
+      status: 'active',
+      warned3d: true
+    });
+
+    // Expired user -> adding 15 days starts from now and reactivates
+    db.saveUser({
+      userId: '7002',
+      name: 'ExpiredVip',
+      username: 'expired_vip',
+      planDays: 30,
+      expiresAt: new Date(now.getTime() - 10 * 86400000).toISOString(),
+      status: 'expired',
+      adminNotifiedExpired: true
+    });
+
+    const dms = [];
+    const mockBot = {
+      sendMessage: async (chatId, text) => {
+        if (String(chatId) === '7002') throw new Error('ETELEGRAM: 403 Forbidden: bot was blocked by the user');
+        dms.push({ chatId: String(chatId), text });
+      }
+    };
+
+    // Add 15 days by @username (case-insensitive)
+    const res1 = await addDaysToUser({
+      db,
+      bot: mockBot,
+      target: '@ACTIVE_VIP',
+      days: 15,
+      now,
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.userId, '7001');
+    assert.equal(res1.daysAdded, 15);
+    assert.equal(res1.wasActive, true);
+    assert.equal(res1.notified, true);
+    assert.equal(res1.newExpiresAt.getTime(), now.getTime() + 17 * 86400000);
+    assert.equal(db.getUser('7001').warned3d, false);
+    assert.equal(dms.length, 1);
+    assert.match(dms[0].text, /15 ថ្ងៃ/);
+
+    // Add 15 days to expired user by numeric ID (blocked DM should still succeed)
+    const res2 = await addDaysToUser({
+      db,
+      bot: mockBot,
+      target: '7002',
+      days: 15,
+      now,
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.wasActive, false);
+    assert.equal(res2.notified, false);
+    assert.equal(res2.newExpiresAt.getTime(), now.getTime() + 15 * 86400000);
+    assert.equal(db.getUser('7002').status, 'active');
+    assert.equal(db.getUser('7002').adminNotifiedExpired, false);
+
+    // Unknown @username and invalid days
+    const missing = await addDaysToUser({ db, target: '@nobody_here', days: 15, now });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.error, 'user_not_found');
+
+    const badDays = await addDaysToUser({ db, target: '7001', days: 0, now });
+    assert.equal(badDays.ok, false);
+    assert.equal(badDays.error, 'invalid_days');
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('addDaysToAllActiveUsers extends only active VIP members and reports DM delivery counts', async () => {
+  const ctx = makeTempDb();
+  try {
+    const { db } = ctx;
+    const now = new Date('2026-12-07T12:00:00Z');
+
+    db.saveUser({
+      userId: '8001',
+      name: 'Vip1',
+      expiresAt: new Date(now.getTime() + 5 * 86400000).toISOString(),
+      status: 'active',
+      warned3d: false
+    });
+    db.saveUser({
+      userId: '8002',
+      name: 'Vip2',
+      expiresAt: new Date(now.getTime() + 1 * 86400000).toISOString(),
+      status: 'active',
+      warned3d: true
+    });
+    db.saveUser({
+      userId: '8003',
+      name: 'OldExpired',
+      expiresAt: new Date(now.getTime() - 2 * 86400000).toISOString(),
+      status: 'expired'
+    });
+
+    const mockBot = {
+      sendMessage: async (chatId) => {
+        if (String(chatId) === '8002') throw new Error('blocked');
+      }
+    };
+
+    const res = await addDaysToAllActiveUsers({
+      db,
+      bot: mockBot,
+      days: 15,
+      now,
+      logger: { log: () => {}, warn: () => {} }
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.daysAdded, 15);
+    assert.equal(res.updatedCount, 2);
+    assert.equal(res.notifiedCount, 1);
+    assert.equal(res.failedNotifyCount, 1);
+
+    assert.equal(new Date(db.getUser('8001').expiresAt).getTime(), now.getTime() + 20 * 86400000);
+    assert.equal(new Date(db.getUser('8002').expiresAt).getTime(), now.getTime() + 16 * 86400000);
+    assert.equal(db.getUser('8002').warned3d, false);
+    // Expired user untouched
+    assert.equal(db.getUser('8003').status, 'expired');
+    assert.equal(new Date(db.getUser('8003').expiresAt).getTime(), now.getTime() - 2 * 86400000);
   } finally {
     ctx.cleanup();
   }

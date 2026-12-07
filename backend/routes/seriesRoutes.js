@@ -24,6 +24,7 @@ const {
   applyScopedVideoEditSettings,
 } = require("../services/episodeService");
 const { readGlobalVideoEditSettings } = require("../services/globalLogoSettingsService");
+const { normalizeCustomOcrRegion } = require("../services/ocr/ocrRoiResolver");
 
 const router = express.Router();
 const episodeEtags = new WeakMap();
@@ -159,7 +160,7 @@ router.get("/", async (req, res) => {
       throw err;
     }
     entries = entries
-      .filter((ent) => ent.isDirectory())
+      .filter((ent) => ent.isDirectory() && !/^_?tmp_/i.test(ent.name))
       .sort((a, b) => a.name.localeCompare(b.name));
 
     const summaryOnly = req.query.summary === "1" || req.query.summary === "true";
@@ -457,6 +458,53 @@ router.post("/:seriesId/video-edit-settings", async (req, res) => {
   } catch (err) {
     const status = /not found|required/i.test(err.message) ? 400 : 500;
     res.status(status).json({ success: false, error: err.message });
+  }
+});
+
+router.put("/:seriesId/ocr-region", async (req, res) => {
+  try {
+    const { seriesId } = req.params;
+    const raw = req.body && typeof req.body === "object"
+      ? (Object.prototype.hasOwnProperty.call(req.body, "ocrRegion") ? req.body.ocrRegion : req.body)
+      : null;
+
+    let nextOcrRegion = null;
+    if (raw && typeof raw === "object" && raw.enabled === true) {
+      const normalized = normalizeCustomOcrRegion(raw);
+      if (!normalized) {
+        return res.status(400).json({ success: false, error: "Invalid ocrRegion coordinates" });
+      }
+      nextOcrRegion = {
+        enabled: true,
+        ymin: normalized.roiYMin,
+        ymax: normalized.roiYMax,
+        xmin: normalized.roiXMin,
+        xmax: normalized.roiXMax,
+        updatedAt: Date.now(),
+      };
+    }
+
+    const saved = await withSeriesMetadataLock(seriesId, async () => {
+      return updateSeriesMetadataAsync(seriesId, (freshSeries) => {
+        if (nextOcrRegion) {
+          freshSeries.ocrRegion = nextOcrRegion;
+        } else {
+          delete freshSeries.ocrRegion;
+        }
+        return freshSeries;
+      });
+    });
+
+    if (!saved) {
+      return res.status(404).json({ success: false, error: `Series "${seriesId}" not found` });
+    }
+    res.json({
+      success: true,
+      seriesId: saved.id || seriesId,
+      ocrRegion: saved.ocrRegion || null,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
 });
 

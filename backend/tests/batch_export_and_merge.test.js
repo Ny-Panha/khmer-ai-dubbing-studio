@@ -414,6 +414,57 @@ test("HTTP Batch Export & Merge workflow + secure /api/download-export endpoints
       assert.equal(travRes.status, 403, `Expected 403 Forbidden for traversal path: ${maliciousPath}`);
     }
 
+    // 4b. Auto-Split Multi-Part Export (3 x 1.2s eps with maxDurationSec=2.5 -> Part 1 EP1-2, Part 2 EP3)
+    const durRes = await fetch(`${baseUrl}/api/render-batch/durations?seriesId=${encodeURIComponent(seriesId)}`);
+    assert.equal(durRes.status, 200);
+    const durJson = await durRes.json();
+    assert.equal(durJson.success, true);
+    assert.ok(durJson.durations?.ep_1 >= 1.0 && durJson.durations?.ep_3 >= 1.0);
+
+    const autoSplitStart = await fetch(`${baseUrl}/api/render-batch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        seriesId,
+        episodeIds: ["ep_1", "ep_2", "ep_3"],
+        mode: "auto_split",
+        maxDurationSec: 2.5,
+        autoDownload: true,
+        allowOriginalAudio: true,
+        exportSettings: {
+          aspectRatio: "16:9",
+          burnSubtitles: false,
+          soundMode: "ducking",
+        },
+      }),
+    });
+    assert.equal(autoSplitStart.status, 200);
+    const autoSplitStartJson = await autoSplitStart.json();
+    assert.equal(autoSplitStartJson.job?.mode, "auto_split");
+    assert.equal(autoSplitStartJson.job?.totalParts, 2);
+
+    const autoSplitDone = await pollUntilBatchDone(baseUrl, autoSplitStartJson.job.jobId);
+    assert.equal(autoSplitDone.status, "completed", `Expected auto_split completed, got ${autoSplitDone.status}: ${autoSplitDone.error}`);
+    assert.equal(autoSplitDone.parts.length, 2);
+    assert.equal(autoSplitDone.parts[0].status, "completed");
+    assert.equal(autoSplitDone.parts[0].result?.outputFilename, "HTTP_Batch_Test_Series_Part1_EP1-2.mp4");
+    assert.equal(autoSplitDone.parts[0].result?.mergedCount, 2);
+    assert.equal(autoSplitDone.parts[1].status, "completed");
+    assert.equal(autoSplitDone.parts[1].result?.outputFilename, "HTTP_Batch_Test_Series_Part2_EP3.mp4");
+    assert.equal(autoSplitDone.parts[1].result?.mergedCount, 1);
+
+    const part1Disk = path.join(seriesDir, "exports", "HTTP_Batch_Test_Series_Part1_EP1-2.mp4");
+    const part2Disk = path.join(seriesDir, "exports", "HTTP_Batch_Test_Series_Part2_EP3.mp4");
+    assert.ok(fs.existsSync(part1Disk), "Part 1 MP4 must exist on disk");
+    assert.ok(fs.existsSync(part2Disk), "Part 2 MP4 must exist on disk");
+    const p1Probe = probeFull(part1Disk);
+    const p2Probe = probeFull(part2Disk);
+    assert.ok(p1Probe.duration >= 2.0 && p1Probe.duration <= 2.9, `Expected Part 1 ~2.4s, got ${p1Probe.duration}`);
+    assert.ok(p2Probe.duration >= 0.9 && p2Probe.duration <= 1.6, `Expected Part 2 ~1.2s, got ${p2Probe.duration}`);
+
+    const dlPart1 = await fetch(`${baseUrl}${autoSplitDone.parts[0].result.downloadUrl}`);
+    assert.equal(dlPart1.status, 200);
+
     // 5. Concurrent job guard (409) & POST /api/render-batch/kill cancellation
     const longSeriesId = `test_batch_kill_${Date.now()}`;
     const longSeriesDir = path.join(uploadsDir, "projects", longSeriesId);

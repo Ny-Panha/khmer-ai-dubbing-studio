@@ -6,7 +6,6 @@ import {
   partitionSelectedEpisodesForTranslate,
   getActiveSeriesTranslateJobs,
 } from '../geminiRouteHelpers';
-import { checkEpisodeDoneForStage } from '../BatchStageFocusBar';
 import { useDubbingFeature } from '../../../features/dubbing-runner';
 import { useEpisodeSelection } from '../../../features/gemini-route/hooks/useEpisodeSelection';
 import {
@@ -20,11 +19,16 @@ import {
   selectIsBatchExecutionActive,
 } from '../../../features/gemini-route/utils/geminiRouteSelectors';
 import {
+  buildStageFilterTransition,
+  buildStageTabSwitchTransition,
+  computeSelectionForStageMode,
+  computeUnifiedStageSummary,
+  filterUnifiedVisibleEpisodes,
+} from '../../../features/gemini-route/utils/batchStageSelection';
+import {
   buildJobsByEpisodeMap,
   filterActiveSeriesRepairJobs,
   resolveStep4AspectRatio,
-  computeStageSummary,
-  filterVisibleEpisodeEntries,
 } from './geminiRouteBatchHelpers';
 
 function countRepairableTextBroken(episodesList) {
@@ -101,11 +105,11 @@ export function useEpisodeQueueView({
   const {
     selectedEpIds,
     setSelectedEpIds,
+    allSelectableEpisodes,
     episodesWithVideo,
     incompleteEpisodes,
     isEpisodeFullyDone,
     toggleSelect: rawToggleSelect,
-    handleSelectCount,
     handleSelectAllEpisodes,
     handleSelectIncompleteEpisodes,
     handleClearSelection,
@@ -118,6 +122,7 @@ export function useEpisodeQueueView({
     ttsLiveStats,
     completedDemucsEpIds,
     demucsLiveStats,
+    separationPreset,
   });
 
   const toggleSelect = useCallback(
@@ -165,69 +170,163 @@ export function useEpisodeQueueView({
     if (queueColRef.current) queueColRef.current.scrollTop = 0;
   }, []);
 
-  const isEpisodeDoneForStage = useCallback(
-    (ep, stageKey) =>
-      checkEpisodeDoneForStage(ep, stageKey, {
-        completedTtsEpIds,
-        ttsLiveStats,
-        completedDemucsEpIds,
-        demucsLiveStats,
-        isEpisodeFullyDone,
-      }),
-    [completedTtsEpIds, ttsLiveStats, completedDemucsEpIds, demucsLiveStats, isEpisodeFullyDone]
+  const stageCtx = useMemo(
+    () => ({
+      completedTtsEpIds,
+      ttsLiveStats,
+      completedDemucsEpIds,
+      demucsLiveStats,
+      separationPreset,
+      isEpisodeFullyDone,
+    }),
+    [completedTtsEpIds, ttsLiveStats, completedDemucsEpIds, demucsLiveStats, separationPreset, isEpisodeFullyDone]
+  );
+
+  const stageSummary = useMemo(
+    () => computeUnifiedStageSummary(episodes, cardStageView, stageCtx),
+    [episodes, cardStageView, stageCtx]
+  );
+
+  const handleChangeStageStatusFilter = useCallback(
+    (nextFilter, { syncSelection = true } = {}) => {
+      const transition = buildStageFilterTransition({
+        episodes,
+        stageKey: cardStageView,
+        targetFilter: nextFilter,
+        syncSelection: Boolean(syncSelection && !isBatchExecutionActive),
+        ctx: stageCtx,
+      });
+      patchFilters({
+        stageStatusFilter: transition.stageStatusFilter,
+        episodeFilterMode: transition.episodeFilterMode,
+      });
+      if (transition.selectedIds) {
+        setSelectedEpIds(transition.selectedIds);
+      }
+      scrollQueueToTop();
+    },
+    [episodes, cardStageView, isBatchExecutionActive, stageCtx, patchFilters, setSelectedEpIds, scrollQueueToTop]
   );
 
   const handleToggleSidebarStageView = useCallback(
     (stageKey) => {
-      patchFilters((prev) => ({
-        cardStageView: prev.cardStageView === stageKey ? 'all' : stageKey,
-        stageStatusFilter: 'all',
-        episodeFilterMode: 'all',
-      }));
+      const transition = buildStageTabSwitchTransition({
+        episodes,
+        currentStageKey: cardStageView,
+        targetStageKey: stageKey,
+        previousStatusFilter: stageStatusFilter,
+        currentSelectedIds: selectedEpIds,
+        toggleToAllOnSameStage: true,
+        ctx: stageCtx,
+      });
+      patchFilters({
+        cardStageView: transition.cardStageView,
+        stageStatusFilter: transition.stageStatusFilter,
+        episodeFilterMode: transition.episodeFilterMode,
+      });
+      if (!isBatchExecutionActive && transition.selectedIds) {
+        setSelectedEpIds(transition.selectedIds);
+      }
       scrollQueueToTop();
     },
-    [patchFilters, scrollQueueToTop]
+    [episodes, cardStageView, stageStatusFilter, selectedEpIds, stageCtx, patchFilters, isBatchExecutionActive, setSelectedEpIds, scrollQueueToTop]
   );
 
   const handleExitStageFocus = useCallback(() => {
-    patchFilters({ cardStageView: 'all', stageStatusFilter: 'all' });
+    const transition = buildStageTabSwitchTransition({
+      episodes,
+      currentStageKey: cardStageView,
+      targetStageKey: 'all',
+      previousStatusFilter: stageStatusFilter,
+      currentSelectedIds: selectedEpIds,
+      toggleToAllOnSameStage: false,
+      ctx: stageCtx,
+    });
+    patchFilters({
+      cardStageView: 'all',
+      stageStatusFilter: 'all',
+      episodeFilterMode: 'all',
+    });
+    if (!isBatchExecutionActive && transition.selectedIds) {
+      setSelectedEpIds(transition.selectedIds);
+    }
     scrollQueueToTop();
-  }, [patchFilters, scrollQueueToTop]);
+  }, [episodes, cardStageView, stageStatusFilter, selectedEpIds, stageCtx, patchFilters, isBatchExecutionActive, setSelectedEpIds, scrollQueueToTop]);
 
+  // Select ALL episodes in the active tab (including already-done episodes — for Redo!) without leaving the tab.
   const handleSelectAndShowAllEpisodes = useCallback(() => {
-    patchFilters({ cardStageView: 'all', stageStatusFilter: 'all', episodeFilterMode: 'all' });
+    if (isBatchExecutionActive) return;
+    patchFilters({ stageStatusFilter: 'all', episodeFilterMode: 'all' });
     handleSelectAllEpisodes();
     scrollQueueToTop();
-  }, [patchFilters, handleSelectAllEpisodes, scrollQueueToTop]);
+  }, [isBatchExecutionActive, patchFilters, handleSelectAllEpisodes, scrollQueueToTop]);
 
   const handleSelectAndShowIncompleteEpisodes = useCallback(() => {
-    patchFilters({ cardStageView: 'all', stageStatusFilter: 'all', episodeFilterMode: 'incomplete' });
-    handleSelectIncompleteEpisodes();
+    if (isBatchExecutionActive) return;
+    if (cardStageView && cardStageView !== 'all') {
+      patchFilters({ stageStatusFilter: 'todo', episodeFilterMode: 'all' });
+      setSelectedEpIds(computeSelectionForStageMode(episodes, cardStageView, 'todo', stageCtx));
+    } else {
+      patchFilters({ cardStageView: 'all', stageStatusFilter: 'todo', episodeFilterMode: 'incomplete' });
+      handleSelectIncompleteEpisodes();
+    }
     scrollQueueToTop();
-  }, [patchFilters, handleSelectIncompleteEpisodes, scrollQueueToTop]);
+  }, [
+    isBatchExecutionActive,
+    cardStageView,
+    patchFilters,
+    setSelectedEpIds,
+    episodes,
+    stageCtx,
+    handleSelectIncompleteEpisodes,
+    scrollQueueToTop,
+  ]);
 
-  const stageSummary = useMemo(
-    () => computeStageSummary(episodes, cardStageView, isEpisodeDoneForStage),
-    [episodes, cardStageView, isEpisodeDoneForStage]
+  const handleSelectCount = useCallback(
+    (count) => {
+      if (isBatchExecutionActive) return;
+      const todoSet = new Set(stageSummary.todoIds);
+      const stagePending = allSelectableEpisodes.filter((ep) => todoSet.has(ep.id));
+      const pool = stagePending.length > 0 ? stagePending : allSelectableEpisodes;
+      const picked = pool.slice(0, count);
+      setSelectedEpIds(new Set(picked.map((ep) => ep.id)));
+    },
+    [isBatchExecutionActive, stageSummary.todoIds, allSelectableEpisodes, setSelectedEpIds]
   );
+
+  const handleSelectStageAllEpisodes = useCallback(() => {
+    if (isBatchExecutionActive || stageSummary.total === 0) return;
+    patchFilters({ stageStatusFilter: 'all', episodeFilterMode: 'all' });
+    setSelectedEpIds(computeSelectionForStageMode(episodes, cardStageView, 'all', stageCtx));
+    scrollQueueToTop();
+  }, [isBatchExecutionActive, stageSummary.total, patchFilters, setSelectedEpIds, episodes, cardStageView, stageCtx, scrollQueueToTop]);
+
+  const handleSelectStageDoneEpisodes = useCallback(() => {
+    if (isBatchExecutionActive || stageSummary.doneIds.length === 0) return;
+    patchFilters({ stageStatusFilter: 'done', episodeFilterMode: 'all' });
+    setSelectedEpIds(computeSelectionForStageMode(episodes, cardStageView, 'done', stageCtx));
+    scrollQueueToTop();
+  }, [isBatchExecutionActive, stageSummary.doneIds.length, patchFilters, setSelectedEpIds, episodes, cardStageView, stageCtx, scrollQueueToTop]);
 
   const handleSelectStageTodoEpisodes = useCallback(() => {
     if (isBatchExecutionActive || stageSummary.todoIds.length === 0) return;
-    setSelectedEpIds(new Set(stageSummary.todoIds));
-    setStageStatusFilter('todo');
+    patchFilters({
+      stageStatusFilter: 'todo',
+      episodeFilterMode: cardStageView === 'all' ? 'incomplete' : 'all',
+    });
+    setSelectedEpIds(computeSelectionForStageMode(episodes, cardStageView, 'todo', stageCtx));
     scrollQueueToTop();
-  }, [isBatchExecutionActive, stageSummary.todoIds, setSelectedEpIds, setStageStatusFilter, scrollQueueToTop]);
+  }, [isBatchExecutionActive, stageSummary.todoIds.length, patchFilters, cardStageView, setSelectedEpIds, episodes, stageCtx, scrollQueueToTop]);
 
   const visibleEpisodeEntries = useMemo(
     () =>
-      filterVisibleEpisodeEntries(episodes, {
-        cardStageView,
-        stageStatusFilter,
+      filterUnifiedVisibleEpisodes(episodes, {
+        stageKey: cardStageView,
+        statusFilter: stageStatusFilter,
         episodeFilterMode,
-        isEpisodeDoneForStage,
-        isEpisodeFullyDone,
+        ctx: stageCtx,
       }),
-    [episodes, cardStageView, stageStatusFilter, episodeFilterMode, isEpisodeDoneForStage, isEpisodeFullyDone]
+    [episodes, cardStageView, stageStatusFilter, episodeFilterMode, stageCtx]
   );
 
   const selectedEpisodesForExport = useMemo(
@@ -335,7 +434,11 @@ export function useEpisodeQueueView({
     handleExitStageFocus,
     handleSelectAndShowAllEpisodes,
     handleSelectAndShowIncompleteEpisodes,
+    stageCtx,
     stageSummary,
+    handleChangeStageStatusFilter,
+    handleSelectStageAllEpisodes,
+    handleSelectStageDoneEpisodes,
     handleSelectStageTodoEpisodes,
     visibleEpisodeEntries,
     resolvedStep4AspectRatio,

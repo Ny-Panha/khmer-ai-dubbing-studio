@@ -6,7 +6,8 @@ import { resolveSegmentAtTime, resolveSegmentTimeBounds } from '../../utils/time
 
 import { resolveSegmentGender } from '../../utils/voiceCatalog';
 import ClipInspectorPanel from './ClipInspectorPanel';
-import { isVerifiedVoiceVariantHit } from '../../utils/voiceCacheUtils';
+import { isVerifiedVoiceVariantHit, shouldApplyRealtimeInnerThoughtReverb } from '../../utils/voiceCacheUtils';
+import { createInnerThoughtEffectChain } from '../../utils/webAudioScheduler';
 import { getSegmentRelativePlaybackRate } from '../../utils/audioSyncUtils';
 import AudioDuckingPanel from './AudioDuckingPanel';
 import ExportSettingsPanel from './ExportSettingsPanel';
@@ -95,6 +96,7 @@ export default function VoiceSettings({
   onUpdateSegmentVoice = null,
   pendingVoiceSwitches = null,
   onUpdateSegmentSpeed = null,
+  onAutoFitSegment = null,
   selectedSegmentId = null,
   onSelectSegment = null,
   onDeleteSegment = null,
@@ -174,7 +176,14 @@ export default function VoiceSettings({
 
       const activeSeg = resolveSegmentAtTime(segs, liveTime);
       if (!activeSeg) {
-        liveFollowBoundsRef.current = null;
+        let nextSegStart = Infinity;
+        for (let i = 0; i < segs.length; i++) {
+          const { start: candStart } = resolveSegmentTimeBounds(segs[i]);
+          if (candStart > liveTime && candStart < nextSegStart) {
+            nextSegStart = candStart;
+          }
+        }
+        liveFollowBoundsRef.current = { start: liveTime, end: nextSegStart, segKey: null };
         return;
       }
 
@@ -660,6 +669,7 @@ export default function VoiceSettings({
   const voiceGainNodeRef = useRef(null);
   const bgGainNodeRef = useRef(null);
   const segmentAudioRef = useRef(null);
+  const segmentAudioEffectRef = useRef({ ctx: null, source: null, chain: null });
   const segmentAudioStallTimerRef = useRef(null);
   const liveTestDuckRef = useRef(null);
   const liveTestKhmerRef = useRef(null);
@@ -925,11 +935,23 @@ export default function VoiceSettings({
     }
   };
 
+  function releaseSegmentAudioEffect() {
+    const eff = segmentAudioEffectRef.current;
+    if (!eff) return;
+    try { eff.source?.disconnect(); } catch (_) {}
+    try { eff.chain?.disconnect(); } catch (_) {}
+    if (eff.ctx && typeof eff.ctx.close === 'function' && eff.ctx.state !== 'closed') {
+      eff.ctx.close().catch(() => {});
+    }
+    segmentAudioEffectRef.current = { ctx: null, source: null, chain: null };
+  }
+
   function releaseSegmentAudio() {
     if (segmentAudioStallTimerRef.current) {
       clearTimeout(segmentAudioStallTimerRef.current);
       segmentAudioStallTimerRef.current = null;
     }
+    releaseSegmentAudioEffect();
     const prev = segmentAudioRef.current;
     segmentAudioRef.current = null;
     if (prev) {
@@ -983,6 +1005,39 @@ export default function VoiceSettings({
     audio.src = resolveMediaUrl(url);
     segmentAudioRef.current = audio;
     setPlayingSegmentId(segId);
+
+    // Real-time Web Audio reverb for dry inner_thought audition (without muting when AudioContext is suspended)
+    const matchedSeg = Array.isArray(scriptData?.segments)
+      ? scriptData.segments.find((s) => String(s?.id) === segKey || String(s?._uid) === segKey || s?.audioUrl === url)
+      : null;
+    if (shouldApplyRealtimeInnerThoughtReverb(matchedSeg, url) && typeof window !== 'undefined') {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        try {
+          const ctx = new AudioCtx();
+          const attachChain = () => {
+            if (segmentAudioRef.current !== audio || segmentAudioEffectRef.current.source || ctx.state !== 'running') return;
+            try {
+              const source = ctx.createMediaElementSource(audio);
+              const chain = createInnerThoughtEffectChain(ctx, ctx.destination, matchedSeg?.effectConfig || null);
+              if (chain) {
+                source.connect(chain.input);
+                segmentAudioEffectRef.current = { ctx, source, chain };
+              } else {
+                source.connect(ctx.destination);
+                segmentAudioEffectRef.current = { ctx, source, chain: null };
+              }
+            } catch (_err) {}
+          };
+          segmentAudioEffectRef.current = { ctx, source: null, chain: null };
+          if (ctx.state === 'running') {
+            attachChain();
+          } else if (isUserGesture && typeof ctx.resume === 'function') {
+            ctx.resume().then(attachChain).catch(() => {});
+          }
+        } catch (_err) {}
+      }
+    }
 
     let lastProgressTime = 0;
     let hasProgressed = false;
@@ -1258,6 +1313,7 @@ export default function VoiceSettings({
             onClipVoiceChange={handleClipVoiceChange}
             pendingVoiceSwitches={pendingVoiceSwitches}
             onClipSpeedChange={handleClipSpeedChange}
+            onAutoFitSegment={onAutoFitSegment}
             settings={settings}
             playingSegmentId={playingSegmentId}
             onPlaySegmentAudio={playSegmentAudio}

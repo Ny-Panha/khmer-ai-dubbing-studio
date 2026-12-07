@@ -367,11 +367,15 @@ export async function killSeparationApi({ videoPath = '', jobId = '', seriesId =
 /**
  * Auto-Fit Speech Speed (2-Stage: up to 1.50x natural speed + Smart Ripple on VOICE 1)
  */
-export async function autoFitSpeechSpeedApi({ seriesId, episodeId, maxSpeed = 1.5, targetSegmentIds = null, segments = null } = {}) {
+export async function autoFitSpeechSpeedApi({ seriesId, episodeId, maxSpeed = 1.5, targetSegmentIds = null, segments = null, totalDuration = null } = {}) {
+  const payload = { seriesId, episodeId, maxSpeed, targetSegmentIds, segments };
+  if (Number.isFinite(Number(totalDuration)) && Number(totalDuration) > 0) {
+    payload.totalDuration = Number(totalDuration);
+  }
   const res = await fetch('/api/audio/autofit-speed', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ seriesId, episodeId, maxSpeed, targetSegmentIds, segments }),
+    body: JSON.stringify(payload),
   });
   return await parseResponseJson(res, 'Failed to auto-fit speech speed');
 }

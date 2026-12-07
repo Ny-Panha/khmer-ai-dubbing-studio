@@ -16,14 +16,33 @@ import traceback
 import subprocess
 import atexit
 import importlib
+import codecs
+import queue
+import threading
 import numpy as np
 import soundfile as sf
 
-# Force UTF-8 encoding on Windows to prevent console charset corruption
-if sys.platform.startswith("win"):
+# Force UTF-8 encoding & line-buffered stdout/stderr so piped progress reaches Node immediately
+for _stream_name in ("stdout", "stderr"):
+    _stream = getattr(sys, _stream_name, None)
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", line_buffering=True, write_through=True)
+        except Exception:
+            try:
+                _stream.reconfigure(encoding="utf-8", line_buffering=True)
+            except Exception:
+                try:
+                    _stream.reconfigure(encoding="utf-8")
+                except Exception:
+                    pass
+
+
+def emit_stage_stderr(message):
+    """Write an immediately flushed progress stage marker to stderr."""
     try:
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stderr.reconfigure(encoding="utf-8")
+        sys.stderr.write(f"[stage] {message}\n")
+        sys.stderr.flush()
     except Exception:
         pass
 
@@ -65,18 +84,86 @@ def apply_background_process_priority():
         pass
 
 
-def compute_cpu_threading(cpu_count=None, requested_jobs=None, device="cpu", env=None):
+def _detect_total_memory_gb():
+    """Best-effort total system RAM in GiB for safe worker concurrency capping."""
+    try:
+        if sys.platform.startswith("win"):
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return float(stat.ullTotalPhys) / float(1024 ** 3)
+        elif hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                return float(pages * page_size) / float(1024 ** 3)
+    except Exception:
+        pass
+    return 16.0
+
+
+def compute_cpu_threading(
+    cpu_count=None,
+    requested_jobs=None,
+    device="cpu",
+    env=None,
+    platform_name=None,
+    total_mem_gb=None,
+):
     """
-    Auto-scale Demucs worker jobs and PyTorch/OMP threads using headroom-reserved cores
-    so desktop UI/browser scrolling stays smooth without thread oversubscription.
+    Compute safe Demucs worker jobs and PyTorch/OMP threads using headroom-reserved cores
+    while preventing Windows ThreadPoolExecutor × OpenMP/MKL deadlocks and RAM thrashing.
     """
-    usable_cpus = compute_usable_cpu_cores(cpu_count=cpu_count, env=env)
+    env_map = env if env is not None else os.environ
+    usable_cpus = compute_usable_cpu_cores(cpu_count=cpu_count, env=env_map)
+    plat = str(platform_name if platform_name is not None else sys.platform).lower()
+    is_windows = plat.startswith("win")
+    mem_gb = float(total_mem_gb) if (total_mem_gb is not None and float(total_mem_gb) > 0) else _detect_total_memory_gb()
+    low_mem = mem_gb < 12.0
+    very_low_mem = mem_gb < 8.0
+
+    def _parse_pos_int(raw):
+        if raw is None or str(raw).strip() == "":
+            return None
+        try:
+            val = int(float(str(raw).strip()))
+            return val if val > 0 else None
+        except Exception:
+            return None
+
+    env_jobs = _parse_pos_int(env_map.get("DEMUCS_CPU_JOBS") if hasattr(env_map, "get") else None)
+    env_threads = _parse_pos_int(env_map.get("DEMUCS_CPU_THREADS") if hasattr(env_map, "get") else None)
+
     if device == "cpu":
         if requested_jobs is not None and int(requested_jobs) > 0:
             cpu_jobs = int(requested_jobs)
+        elif env_jobs is not None:
+            cpu_jobs = env_jobs
+        elif is_windows:
+            cpu_jobs = 1
         else:
-            cpu_jobs = max(2, min(4, usable_cpus // 3)) if usable_cpus >= 2 else 1
-        threads_per_job = max(1, usable_cpus // cpu_jobs)
+            cpu_jobs = 2 if (usable_cpus >= 8 and not low_mem) else 1
+
+        max_threads_cap = 4 if (cpu_jobs > 1 or very_low_mem) else 6
+        if env_threads is not None:
+            threads_per_job = max(1, min(usable_cpus, env_threads))
+        else:
+            threads_per_job = max(1, min(max_threads_cap, usable_cpus // cpu_jobs))
     else:
         cpu_jobs = int(requested_jobs) if (requested_jobs is not None and int(requested_jobs) > 0) else 1
         threads_per_job = max(1, min(4, usable_cpus))
@@ -119,7 +206,7 @@ def parse_args():
     parser.add_argument("--shifts", type=int, default=0, help="Random time shifts (default 0: fast deterministic pass; 1 for Studio quality)")
     parser.add_argument("--overlap", type=float, default=0.1, help="Overlap between split chunks (default 0.1: Turbo CPU speed without losing BGM quality; 0.25 for Studio)")
     parser.add_argument("--segment", type=float, default=None, help="Split chunk duration in seconds (default: 7.8 max for htdemucs, 10 for mdx_extra_q; safely clamped per model)")
-    parser.add_argument("--jobs", "-j", type=int, default=default_cpu_jobs, help="Parallel worker jobs on CPU (auto-scaled: max(2, min(4, cpu_count // 3)))")
+    parser.add_argument("--jobs", "-j", type=int, default=default_cpu_jobs, help="Parallel worker jobs on CPU (safe auto-scaled: 1 on Windows, up to 2 on Linux/macOS)")
     residual_group = parser.add_mutually_exclusive_group()
     residual_group.add_argument("--suppress_residuals", dest="suppress_residuals", action="store_true", help="Apply second-stage cross-adaptive spectral residual suppression on no_vocals")
     residual_group.add_argument("--no-suppress-residuals", dest="suppress_residuals", action="store_false", help="Preserve the Demucs no_vocals stem without second-stage suppression")
@@ -235,6 +322,7 @@ def separate_vocals_stems(backend="demucs", **kwargs):
     generated_dir = os.path.join(output_dir, "generated")
     os.makedirs(generated_dir, exist_ok=True)
 
+    emit_stage_stderr("extracting source audio for separation...")
     extract = subprocess.run(
         [
             ffmpeg_bin, "-y", "-v", "error", "-i", input_audio, "-map", "0:a:0",
@@ -249,12 +337,14 @@ def separate_vocals_stems(backend="demucs", **kwargs):
     if extract.returncode != 0:
         raise RuntimeError(f"Could not prepare audio-separator input: {extract.stderr.strip()}")
 
+    emit_stage_stderr(f"loading model {model_filename}...")
     separator = separator_class(
         output_dir=generated_dir,
         output_format="WAV",
         mdx_params={"hop_length": 1024, "segment_size": 256, "overlap": 0.15, "batch_size": 1, "enable_denoise": False},
     )
     separator.load_model(model_filename=model_filename)
+    emit_stage_stderr(f"separating stems via audio-separator ({model_filename})...")
     reported_outputs = separator.separate(separator_input)
 
     output_paths = []
@@ -369,6 +459,64 @@ def load_subtitle_speech_intervals(intervals_json_path):
     return sorted(intervals)
 
 
+def detect_vocal_activity_intervals(
+    voc_wav_path,
+    sample_rate,
+    sample_count,
+    rms_threshold=0.012,
+    win_ms=50,
+    hop_ms=20,
+):
+    """Detect contiguous active-speech intervals from vocals.wav via O(N) moving RMS."""
+    if not voc_wav_path or not os.path.exists(voc_wav_path) or sample_count <= 0:
+        return []
+    voc, voc_sr = sf.read(voc_wav_path, dtype="float32")
+    if voc.size == 0:
+        return []
+    if voc.ndim > 1:
+        voc_mono = np.mean(voc, axis=1, dtype=np.float32)
+    else:
+        voc_mono = voc.astype(np.float32, copy=False)
+    if voc_sr != sample_rate and voc_sr > 0:
+        target_len = max(1, int(round(len(voc_mono) * float(sample_rate) / float(voc_sr))))
+        x_old = np.linspace(0.0, 1.0, len(voc_mono), endpoint=False, dtype=np.float64)
+        x_new = np.linspace(0.0, 1.0, target_len, endpoint=False, dtype=np.float64)
+        voc_mono = np.interp(x_new, x_old, voc_mono).astype(np.float32)
+    if len(voc_mono) < sample_count:
+        voc_mono = np.pad(voc_mono, (0, sample_count - len(voc_mono)))
+    elif len(voc_mono) > sample_count:
+        voc_mono = voc_mono[:sample_count]
+
+    win_samples = max(1, int(round(sample_rate * float(win_ms) / 1000.0)))
+    hop_samples = max(1, int(round(sample_rate * float(hop_ms) / 1000.0)))
+    if len(voc_mono) <= win_samples:
+        rms = float(np.sqrt(np.mean(voc_mono.astype(np.float64) ** 2)))
+        return [(0.0, len(voc_mono) / float(sample_rate))] if rms > float(rms_threshold) else []
+
+    sq_prefix = np.concatenate(([0.0], np.cumsum(voc_mono.astype(np.float64) ** 2)))
+    starts = np.arange(0, len(voc_mono) - win_samples + 1, hop_samples)
+    frame_rms = np.sqrt(np.maximum(0.0, (sq_prefix[starts + win_samples] - sq_prefix[starts]) / float(win_samples)))
+    active_flags = frame_rms > float(rms_threshold)
+
+    intervals = []
+    in_seg = False
+    seg_start = 0.0
+    duration = sample_count / float(sample_rate)
+    hop_sec = hop_samples / float(sample_rate)
+    win_sec = win_samples / float(sample_rate)
+    for idx, is_active in enumerate(active_flags):
+        t_sec = idx * hop_sec
+        if is_active and not in_seg:
+            seg_start = t_sec
+            in_seg = True
+        elif not is_active and in_seg:
+            intervals.append((seg_start, min(duration, t_sec + win_sec)))
+            in_seg = False
+    if in_seg:
+        intervals.append((seg_start, duration))
+    return intervals
+
+
 def apply_subtitle_interval_audio_restoration(
     nv_wav_path,
     original_audio_path,
@@ -378,8 +526,10 @@ def apply_subtitle_interval_audio_restoration(
     pad_after_ms=200,
     merge_gap_ms=250,
     crossfade_ms=100,
+    voc_wav_path=None,
+    vocal_rms_threshold=0.012,
 ):
-    """Keep the separated stem during subtitle dialogue and original audio in subtitle gaps."""
+    """Keep the separated stem during subtitle or vocal-active dialogue, restoring original audio only in true non-speech gaps."""
     no_vocals, sample_rate = sf.read(nv_wav_path, dtype="float32")
     if no_vocals.ndim == 1:
         no_vocals = no_vocals[:, None]
@@ -387,12 +537,24 @@ def apply_subtitle_interval_audio_restoration(
     if sample_count == 0:
         raise RuntimeError("Cannot restore original audio into an empty no_vocals stem")
 
+    vocal_intervals = (
+        detect_vocal_activity_intervals(
+            voc_wav_path,
+            sample_rate,
+            sample_count,
+            rms_threshold=vocal_rms_threshold,
+        )
+        if voc_wav_path
+        else []
+    )
+    combined_intervals = list(intervals or []) + list(vocal_intervals)
+
     pad_before = max(0.0, float(pad_before_ms)) / 1000.0
     pad_after = max(0.0, float(pad_after_ms)) / 1000.0
     merge_gap = max(0.0, float(merge_gap_ms)) / 1000.0
     duration = sample_count / float(sample_rate)
     padded = []
-    for start, end in intervals:
+    for start, end in combined_intervals:
         first = max(0.0, float(start) - pad_before)
         last = min(duration, float(end) + pad_after)
         if last > first:
@@ -433,6 +595,8 @@ def apply_subtitle_interval_audio_restoration(
         shutil.copy2(nv_wav_path, out_wav_path)
         return {
             "subtitleIntervalCount": 0,
+            "vocalGuardIntervalCount": len(vocal_intervals),
+            "vocalGuardApplied": bool(voc_wav_path),
             "speechActiveSeconds": 0.0,
             "hybridRestorationApplied": False,
         }
@@ -446,6 +610,8 @@ def apply_subtitle_interval_audio_restoration(
     active_seconds = sum(end - start for start, end in active_ranges) / float(sample_rate)
     return {
         "subtitleIntervalCount": len(merged),
+        "vocalGuardIntervalCount": len(vocal_intervals),
+        "vocalGuardApplied": bool(voc_wav_path),
         "speechActiveSeconds": round(active_seconds, 2),
         "hybridRestorationApplied": True,
     }
@@ -488,7 +654,7 @@ def apply_non_speech_sfx_rescue(
     hop = 512
     try:
         torch_mod = importlib.import_module("torch")
-        torch_mod.set_num_threads(compute_usable_cpu_cores())
+        torch_mod.set_num_threads(max(1, min(6, compute_usable_cpu_cores())))
         with torch_mod.no_grad():
             x_nv_t = torch_mod.from_numpy(np.ascontiguousarray(nv.T, dtype=np.float32))
             x_voc_t = torch_mod.from_numpy(np.ascontiguousarray(voc.T, dtype=np.float32))
@@ -574,6 +740,198 @@ def apply_non_speech_sfx_rescue(
         return False
 
 
+def apply_adaptive_speech_bleed_cancellation(
+    nv_wav_path,
+    voc_wav_path,
+    out_wav_path,
+    min_freq=120,
+    max_freq=5000,
+    max_beta=0.45,
+    smooth_frames=9,
+    polish_alpha=0.72,
+    polish_max_att_db=-14.0,
+    polish_min_freq=200,
+    polish_max_freq=4500,
+):
+    """
+    Phase-coherent adaptive speech-bleed cancellation + speech-gated residual polish.
+    Cancels linear in-phase vocal bleed (nv ≈ bgm + beta * voc) in 120-5000 Hz using
+    temporally smoothed complex cross-correlation against vocals.wav, leaving uncorrelated
+    BGM, piano, sub-bass (<120 Hz), and high-frequency SFX (>5000 Hz) un-hollowed.
+    """
+    nv, sr = sf.read(nv_wav_path, dtype="float32")
+    voc, _ = sf.read(voc_wav_path, dtype="float32")
+
+    orig_len = len(nv)
+    is_1d = (nv.ndim == 1)
+    if orig_len == 0 or orig_len < 2048:
+        sf.write(out_wav_path, nv, sr)
+        return
+
+    if nv.ndim == 1:
+        nv = nv[:, None]
+    if voc.ndim == 1:
+        voc = voc[:, None]
+
+    if len(voc) < orig_len:
+        voc = np.pad(voc, ((0, orig_len - len(voc)), (0, 0)))
+    elif len(voc) > orig_len:
+        voc = voc[:orig_len]
+    if voc.shape[1] != nv.shape[1]:
+        if voc.shape[1] == 1:
+            voc = np.repeat(voc, nv.shape[1], axis=1)
+        else:
+            voc = voc[:, :nv.shape[1]]
+
+    n_fft = 2048
+    hop = 512
+    k = max(1, int(smooth_frames) | 1)
+    min_gain = float(10.0 ** (float(polish_max_att_db) / 20.0))
+
+    used_torch = False
+    try:
+        torch = importlib.import_module("torch")
+        torch_f = importlib.import_module("torch.nn.functional")
+        torch.set_num_threads(max(1, min(6, compute_usable_cpu_cores())))
+        with torch.no_grad():
+            x_nv_t = torch.from_numpy(np.ascontiguousarray(nv.T, dtype=np.float32))
+            x_voc_t = torch.from_numpy(np.ascontiguousarray(voc.T, dtype=np.float32))
+            win_t = torch.hann_window(n_fft, dtype=torch.float32)
+            freqs_t = torch.fft.rfftfreq(n_fft, 1.0 / sr)
+            sb_bleed = (freqs_t >= min_freq) & (freqs_t <= max_freq)
+            sb_polish = (freqs_t >= polish_min_freq) & (freqs_t <= polish_max_freq)
+
+            out_t = torch.empty_like(x_nv_t)
+            chunk_samples = max(n_fft * 4, int(sr * 30))
+            pad_samples = n_fft
+
+            pos = 0
+            while pos < orig_len:
+                s = max(0, pos - pad_samples)
+                e = min(orig_len, pos + chunk_samples + pad_samples)
+                xc = x_nv_t[:, s:e]
+                vc = x_voc_t[:, s:e]
+
+                z_nv = torch.stft(xc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
+                z_voc = torch.stft(vc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
+
+                # Stage A: Phase-coherent complex bleed projection (120-5000 Hz)
+                z_nv_s = z_nv[:, sb_bleed, :]
+                z_voc_s = z_voc[:, sb_bleed, :]
+                cross_real = (z_nv_s * z_voc_s.conj()).real
+                voc_pow = (z_voc_s.real ** 2) + (z_voc_s.imag ** 2)
+                if k > 1 and cross_real.shape[-1] >= k:
+                    cr_sm = torch_f.avg_pool1d(cross_real, kernel_size=k, stride=1, padding=k // 2)
+                    vp_sm = torch_f.avg_pool1d(voc_pow, kernel_size=k, stride=1, padding=k // 2)
+                else:
+                    cr_sm = cross_real
+                    vp_sm = voc_pow
+                frame_voc_db = 10.0 * torch.log10(voc_pow.mean(dim=1, keepdim=True) + 1e-12)
+                vocal_act = torch.clamp((frame_voc_db - (-44.0)) / 18.0, 0.0, 1.0)
+                beta = torch.clamp(cr_sm / (vp_sm + 1e-6), 0.0, float(max_beta)) * vocal_act
+                z_nv[:, sb_bleed, :] = z_nv_s - (beta * z_voc_s)
+
+                # Stage B: Speech-gated residual Wiener polish (200-4500 Hz)
+                mag_nv_p = z_nv[:, sb_polish, :].abs()
+                mag_voc_p = z_voc[:, sb_polish, :].abs()
+                v_p_db = 10.0 * torch.log10((mag_voc_p ** 2).mean(dim=1, keepdim=True) + 1e-12)
+                v_p_act = torch.clamp((v_p_db - (-44.0)) / 18.0, 0.0, 1.0)
+                ratio = mag_voc_p / (mag_voc_p + mag_nv_p + 1e-6)
+                att = torch.where(
+                    v_p_act > 0.01,
+                    torch.clamp(1.0 - (float(polish_alpha) * v_p_act * (ratio ** 1.25)), min_gain, 1.0),
+                    1.0,
+                )
+                z_nv[:, sb_polish, :] *= att
+
+                rec = torch.istft(z_nv, n_fft=n_fft, hop_length=hop, window=win_t, length=e - s)
+                valid_end = min(orig_len, pos + chunk_samples)
+                out_t[:, pos:valid_end] = rec[:, (pos - s):(valid_end - s)]
+                pos += chunk_samples
+
+            out = np.ascontiguousarray(out_t.numpy().T, dtype=np.float32)
+            used_torch = True
+    except Exception:
+        used_torch = False
+
+    if used_torch:
+        if is_1d:
+            out = out[:, 0]
+        sf.write(out_wav_path, out, sr)
+        return
+
+    scipy_signal = None
+    try:
+        scipy_signal = importlib.import_module("scipy.signal")
+    except Exception:
+        scipy_signal = None
+
+    if scipy_signal is not None:
+        x_nv = np.ascontiguousarray(nv.T, dtype=np.float32)
+        x_voc = np.ascontiguousarray(voc.T, dtype=np.float32)
+        win = scipy_signal.get_window("hann", n_fft, fftbins=True).astype(np.float32)
+        win_sum = np.float32(np.sum(win))
+        freqs, _, z_nv = scipy_signal.stft(
+            x_nv, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop,
+            axis=-1, boundary="zeros", padded=True,
+        )
+        _, _, z_voc = scipy_signal.stft(
+            x_voc, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop,
+            axis=-1, boundary="zeros", padded=True,
+        )
+        sb_bleed = (freqs >= min_freq) & (freqs <= max_freq)
+        sb_polish = (freqs >= polish_min_freq) & (freqs <= polish_max_freq)
+
+        z_nv_s = z_nv[:, sb_bleed, :]
+        z_voc_s = z_voc[:, sb_bleed, :]
+        cross_real = np.real(z_nv_s * np.conj(z_voc_s))
+        voc_pow = (np.real(z_voc_s) ** 2) + (np.imag(z_voc_s) ** 2)
+        if k > 1 and cross_real.shape[-1] >= k:
+            kernel = np.ones((1, 1, k), dtype=np.float32) / float(k)
+            cr_sm = scipy_signal.convolve(cross_real, kernel, mode="same")
+            vp_sm = scipy_signal.convolve(voc_pow, kernel, mode="same")
+        else:
+            cr_sm = cross_real
+            vp_sm = voc_pow
+        scaled_voc_pow = voc_pow * (win_sum ** 2)
+        frame_voc_db = 10.0 * np.log10(np.mean(scaled_voc_pow, axis=1, keepdims=True) + 1e-12)
+        vocal_act = np.clip((frame_voc_db - (-44.0)) / 18.0, 0.0, 1.0).astype(np.float32)
+        beta = np.clip(cr_sm / (vp_sm + 1e-12), 0.0, float(max_beta)).astype(np.float32) * vocal_act
+        z_nv[:, sb_bleed, :] = z_nv_s - (beta * z_voc_s)
+
+        mag_nv_p = np.abs(z_nv[:, sb_polish, :]) * win_sum
+        mag_voc_p = np.abs(z_voc[:, sb_polish, :]) * win_sum
+        v_p_db = 10.0 * np.log10(np.mean(mag_voc_p ** 2, axis=1, keepdims=True) + 1e-12)
+        v_p_act = np.clip((v_p_db - (-44.0)) / 18.0, 0.0, 1.0).astype(np.float32)
+        ratio = mag_voc_p / (mag_voc_p + mag_nv_p + 1e-6)
+        att = np.where(
+            v_p_act > 0.01,
+            np.clip(1.0 - (float(polish_alpha) * v_p_act * (ratio ** 1.25)), min_gain, 1.0),
+            1.0,
+        ).astype(np.float32)
+        z_nv[:, sb_polish, :] *= att
+
+        _, out_rec = scipy_signal.istft(
+            z_nv, fs=sr, window=win, nperseg=n_fft, noverlap=n_fft - hop,
+            input_onesided=True, boundary=True, time_axis=-1, freq_axis=-2,
+        )
+        out = np.ascontiguousarray(out_rec[:, :orig_len].T, dtype=np.float32)
+        if is_1d:
+            out = out[:, 0]
+        sf.write(out_wav_path, out, sr)
+        return
+
+    apply_cross_adaptive_residual_suppression(
+        nv_wav_path,
+        voc_wav_path,
+        out_wav_path,
+        alpha=polish_alpha,
+        max_att_db=polish_max_att_db,
+        min_freq=min_freq,
+        max_freq=max_freq,
+    )
+
+
 def apply_cross_adaptive_residual_suppression(
     nv_wav_path,
     voc_wav_path,
@@ -628,7 +986,7 @@ def apply_cross_adaptive_residual_suppression(
     try:
         torch = importlib.import_module("torch")
         # Keep OS/UI headroom cores free even during fast STFT post-processing
-        torch.set_num_threads(compute_usable_cpu_cores())
+        torch.set_num_threads(max(1, min(6, compute_usable_cpu_cores())))
         with torch.no_grad():
             x_nv_t = torch.from_numpy(np.ascontiguousarray(nv.T, dtype=np.float32))
             x_voc_t = torch.from_numpy(np.ascontiguousarray(voc.T, dtype=np.float32))
@@ -780,7 +1138,25 @@ def apply_cross_adaptive_residual_suppression(
     sf.write(out_wav_path, out, sr)
 
 
-def run_demucs_command(cmd, env):
+def resolve_stall_timeout_sec(explicit_timeout_sec=None, env=None):
+    """Resolve bounded per-chunk inactivity timeout in seconds for child Demucs subprocesses."""
+    if explicit_timeout_sec is not None:
+        val = float(explicit_timeout_sec)
+        return val if val > 0 else None
+    env_map = env if env is not None else os.environ
+    raw_ms = env_map.get("DEMUCS_STALL_TIMEOUT_MS") if hasattr(env_map, "get") else None
+    if raw_ms is not None and str(raw_ms).strip() != "":
+        try:
+            ms = float(str(raw_ms).strip())
+            if ms > 0:
+                return max(0.1, ms / 1000.0)
+        except Exception:
+            pass
+    return 180.0
+
+
+def run_demucs_command(cmd, env, stall_timeout_sec=None):
+    timeout_sec = resolve_stall_timeout_sec(stall_timeout_sec, env)
     creationflags = 0
     if sys.platform.startswith("win"):
         creationflags = (
@@ -791,10 +1167,7 @@ def run_demucs_command(cmd, env):
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
+        bufsize=0,
         env=env,
         creationflags=creationflags,
     )
@@ -816,31 +1189,71 @@ def run_demucs_command(cmd, env):
     atexit.register(cleanup)
     error_lines = []
     progress_lines = []
-    buffer = []
-    try:
+    line_queue = queue.Queue()
+
+    def _emit_line(line):
+        if not line:
+            return
+        if "%|" in line or "seconds/s" in line or "s/seconds" in line or "%" in line:
+            progress_lines.append(line)
+        else:
+            error_lines.append(line)
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+
+    def _reader_loop():
         stream = process.stdout
-        while stream is not None:
-            char = stream.read(1)
-            if not char:
-                if process.poll() is not None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        buffer = []
+        try:
+            fd = stream.fileno() if stream is not None and hasattr(stream, "fileno") else None
+            while stream is not None:
+                raw = os.read(fd, 256) if fd is not None else stream.read(1)
+                if not raw:
                     break
-                continue
-            if char in ("\r", "\n"):
+                text_chunk = decoder.decode(raw) if isinstance(raw, (bytes, bytearray)) else str(raw)
+                for char in text_chunk:
+                    if char in ("\r", "\n"):
+                        line = "".join(buffer).strip()
+                        if line:
+                            line_queue.put(line)
+                        buffer = []
+                    else:
+                        buffer.append(char)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                buffer.append(tail)
+            if buffer:
                 line = "".join(buffer).strip()
                 if line:
-                    if "%|" in line or "seconds/s" in line or "s/seconds" in line:
-                        progress_lines.append(line)
-                    else:
-                        error_lines.append(line)
-                    sys.stderr.write(line + "\n")
-                    sys.stderr.flush()
-                buffer = []
-            else:
-                buffer.append(char)
-        if buffer:
-            line = "".join(buffer).strip()
-            if line:
-                (progress_lines if "%|" in line or "seconds/s" in line or "s/seconds" in line else error_lines).append(line)
+                    line_queue.put(line)
+        except Exception:
+            pass
+        finally:
+            line_queue.put(None)
+
+    reader_thread = threading.Thread(target=_reader_loop, daemon=True)
+    reader_thread.start()
+
+    try:
+        while True:
+            try:
+                item = line_queue.get(timeout=timeout_sec)
+            except queue.Empty:
+                if process.poll() is not None:
+                    break
+                cleanup()
+                last_seen = (progress_lines[-1] if progress_lines else (error_lines[-1] if error_lines else "no output"))
+                timeout_msg = (
+                    f"Demucs subprocess stalled with no output for {timeout_sec:.1f}s "
+                    f"(last output: {last_seen})"
+                )
+                sys.stderr.write(timeout_msg + "\n")
+                sys.stderr.flush()
+                raise TimeoutError(timeout_msg)
+            if item is None:
+                break
+            _emit_line(item)
         process.wait()
     except (KeyboardInterrupt, SystemExit):
         cleanup()
@@ -851,7 +1264,11 @@ def run_demucs_command(cmd, env):
     finally:
         atexit.unregister(cleanup)
         if process.stdout is not None:
-            process.stdout.close()
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
+        reader_thread.join(timeout=1.0)
 
     if process.returncode != 0:
         meaningful_errors = [line for line in error_lines if "%|" not in line and "seconds/s" not in line]
@@ -950,6 +1367,10 @@ def main():
             torch_mod.set_num_threads(threads_per_job)
         except Exception:
             pass
+        try:
+            torch_mod.set_num_interop_threads(1)
+        except Exception:
+            pass
 
     effective_segment, cli_segment = resolve_safe_segment(args.model, args.segment)
     audio_dur = get_audio_duration(input_audio)
@@ -1024,8 +1445,9 @@ def main():
                 )
 
         if not audio_separator_used:
+            emit_stage_stderr(f"separating stems via Demucs ({args.model}, {cpu_jobs}x{threads_per_job}T)...")
             cmd = [
-                sys.executable, "-m", "demucs.separate",
+                sys.executable, "-u", "-m", "demucs.separate",
                 "-n", args.model,
                 "-d", device,
                 "-j", str(cpu_jobs),
@@ -1039,14 +1461,19 @@ def main():
             cmd.extend(["-o", temp_work_dir, input_audio])
 
             demucs_env = os.environ.copy()
+            demucs_env["PYTHONUNBUFFERED"] = "1"
+            demucs_env["PYTHONIOENCODING"] = "utf-8"
+            demucs_env["PYTHONUTF8"] = "1"
             demucs_env["OMP_NUM_THREADS"] = str(threads_per_job)
             demucs_env["MKL_NUM_THREADS"] = str(threads_per_job)
             demucs_env["OPENBLAS_NUM_THREADS"] = str(threads_per_job)
             demucs_env["NUMEXPR_NUM_THREADS"] = str(threads_per_job)
+            demucs_env["VECLIB_MAXIMUM_THREADS"] = str(threads_per_job)
+            demucs_env["TORCH_NUM_THREADS"] = str(threads_per_job)
+            demucs_env["OMP_MAX_ACTIVE_LEVELS"] = "1"
+            demucs_env["MKL_DYNAMIC"] = "FALSE"
             demucs_env["OMP_WAIT_POLICY"] = "PASSIVE"
             demucs_env["KMP_BLOCKTIME"] = "0"
-            demucs_env["PYTHONIOENCODING"] = "utf-8"
-            demucs_env["PYTHONUTF8"] = "1"
             run_demucs_command(cmd, demucs_env)
 
         if args.sfx_only:
@@ -1067,7 +1494,7 @@ def main():
                 try:
                     other_arr, sr_other = sf.read(src_other, dtype="float32")
                     torch_hpss = importlib.import_module("torch")
-                    torch_hpss.set_num_threads(compute_usable_cpu_cores())
+                    torch_hpss.set_num_threads(max(1, min(6, compute_usable_cpu_cores())))
                     with torch_hpss.no_grad():
                         other_2d = other_arr[:, None] if other_arr.ndim == 1 else other_arr
                         other_t = torch_hpss.from_numpy(np.ascontiguousarray(other_2d.T, dtype=np.float32))
@@ -1098,6 +1525,7 @@ def main():
 
         shutil.copy2(src_vocals, dest_vocals)
 
+        emit_stage_stderr("post-processing clean BGM stems...")
         suppression_start = time.time()
         suppressed_no_vocals = os.path.join(temp_work_dir, "no_vocals_suppressed.wav")
         speech_stats = {}
@@ -1121,16 +1549,21 @@ def main():
             )
         else:
             if selected_backend == "audio-separator":
-                # Gentle cross-adaptive residual suppression removes faint Chinese vocal whisper
-                # in 250-4000 Hz (~-5 dB) while preserving mono piano/BGM and door-slam SFX.
-                apply_cross_adaptive_residual_suppression(
+                # Phase-coherent adaptive speech-bleed cancellation (120-5000 Hz) + speech-gated
+                # residual polish removes ~20% dry-dialogue bleed from UVR-MDX-NET-Voc_FT while
+                # preserving uncorrelated BGM, piano, and impact SFX un-hollowed.
+                apply_adaptive_speech_bleed_cancellation(
                     src_no_vocals,
                     src_vocals,
                     suppressed_no_vocals,
-                    alpha=0.55,
-                    max_att_db=-10.0,
-                    min_freq=250,
-                    max_freq=4000,
+                    min_freq=120,
+                    max_freq=5000,
+                    max_beta=0.45,
+                    smooth_frames=9,
+                    polish_alpha=0.72,
+                    polish_max_att_db=-14.0,
+                    polish_min_freq=200,
+                    polish_max_freq=4500,
                 )
                 rescue_source = suppressed_no_vocals
                 sfx_rescued = False
@@ -1156,6 +1589,7 @@ def main():
                     input_audio,
                     dest_no_vocals,
                     speech_intervals,
+                    voc_wav_path=src_vocals,
                 )
             else:
                 shutil.copy2(rescue_source, dest_no_vocals)
@@ -1184,7 +1618,7 @@ def main():
             "secondStageSuppression": bool(args.suppress_residuals and selected_backend != "audio-separator"),
             "sfxRescued": bool(sfx_rescued),
             "speechRegionStats": speech_stats,
-            "audioProcessingVersion": "v4_sfx_only" if args.sfx_only else ("v3_subtitle_hybrid" if args.subtitle_hybrid else "v1_nov25_clean"),
+            "audioProcessingVersion": "v4_sfx_only" if args.sfx_only else ("v5_subtitle_hybrid_vocal_guard" if args.subtitle_hybrid else "v1_nov25_clean"),
             "durationSec": round(audio_dur, 2),
             "demucsDurationSec": separation_time,
             "suppressionDurationSec": suppression_time,

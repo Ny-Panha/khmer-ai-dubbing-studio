@@ -85,6 +85,12 @@ const {
   areContinuousIntroductionEvents,
   computeChineseCharSimilarity,
 } = require('../../../utils/textEventClassifier');
+const {
+  mergeMissingSegments,
+  deduplicateMergedSegmentsSync,
+  deduplicateMergedSegments,
+  mergeAndDeduplicateScriptSegments,
+} = require('../scriptMergeAndDedup');
 
 const STAGE6_BATCH_TIMEOUT_MS = Number(process.env.STAGE6_BATCH_TIMEOUT_MS) || 30000;
 const STAGE6_RESCUE_TIMEOUT_MS = Number(process.env.STAGE6_RESCUE_TIMEOUT_MS) || 18000;
@@ -1845,6 +1851,10 @@ module.exports = {
   cleanKhmerSpokenText,
   computeKhmerSimilarity,
   detectDuplicateTranslations,
+  mergeMissingSegments,
+  deduplicateMergedSegmentsSync,
+  deduplicateMergedSegments,
+  mergeAndDeduplicateScriptSegments,
   isPlaceholderTranslationText,
   getCachedTranslation,
   setCachedTranslation,

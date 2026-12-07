@@ -1,10 +1,12 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
-import { Loader2, CheckCircle2, FileText, Mic, VolumeX, Play, Square, RotateCcw, Wrench, Zap, Sparkles, Check, X } from 'lucide-react';
+import { Loader2, CheckCircle2, FileText, Mic, VolumeX, Play, Square, RotateCcw, Wrench, Zap, Sparkles, Check, X, Layers } from 'lucide-react';
 import { useDubbingFeature } from './useDubbingFeature';
 import {
   checkEpisodeHasScript,
+  checkEpisodeHasAudioReady,
   checkEpisodeHasAnyVoiceAudio,
+  checkEpisodeHasDemucsReady,
   checkEpisodeHasAutoFitReady,
   getEpisodeBrokenSummary,
   getEpisodeTranslateBucket,
@@ -55,14 +57,6 @@ export default function DubbingStepCardsBar({
   navOnly = false,
   openStudioDialog = null,
 }) {
-  const feature = useDubbingFeature(episodes) || {};
-  const {
-    runnerStates = {},
-    runSequentialStep = () => {},
-    stopStep = () => {},
-    stats = {},
-  } = feature;
-
   const [localSepPreset, setLocalSepPreset] = React.useState(() => {
     try {
       const saved = typeof window !== 'undefined' ? window.localStorage?.getItem('dragondub_separation_preset') : null;
@@ -73,6 +67,14 @@ export default function DubbingStepCardsBar({
   });
 
   const activeSepPreset = separationPreset || setupOptions?.separationPreset || localSepPreset;
+
+  const feature = useDubbingFeature(episodes, null, { separationPreset: activeSepPreset }) || {};
+  const {
+    runnerStates = {},
+    runSequentialStep = () => {},
+    stopStep = () => {},
+    stats = {},
+  } = feature;
 
   const handleSelectSepPreset = React.useCallback((nextId) => {
     setLocalSepPreset(nextId);
@@ -113,7 +115,9 @@ export default function DubbingStepCardsBar({
   const vState = runnerStates?.voice || {};
   const afState = runnerStates?.autofit || {};
   const cState = runnerStates?.clean_bgm || {};
+  const allState = runnerStates?.all3 || {};
 
+  const isAllRunning = allState.status === 'running';
   const isTranslateRunning = tState.status === 'running';
   const isRepairRunning = runnerStates?.repair?.status === 'running';
   const isCompactRunning = cpState.status === 'running';
@@ -131,6 +135,7 @@ export default function DubbingStepCardsBar({
     return sum;
   }, [targetEpisodes]);
 
+  const isAllActiveView = !activeStageView || activeStageView === 'all';
   const isTranslateActiveView = activeStageView === 'translate';
   const isCompactActiveView = activeStageView === 'compact';
   const isTtsActiveView = activeStageView === 'tts';
@@ -158,6 +163,97 @@ export default function DubbingStepCardsBar({
         width: '100%',
       }}
     >
+      {/* ── CARD 0: ធ្វើទាំងអស់ (All Steps Overview Tab) ── */}
+      {canSelectStage && (
+        <div
+          data-testid="step-row-all"
+          data-active-stage={isAllActiveView ? 'true' : 'false'}
+          onClick={() => handleCardStageSelect('all')}
+          title="ចុចដើម្បីមើល និងគ្រប់គ្រងគ្រប់ជំហាន (ធ្វើទាំងអស់)"
+          style={{
+            position: 'relative',
+            padding: navOnly ? '9px 11px 11px' : '10px 12px 12px',
+            borderRadius: 'var(--radius-sm)',
+            background: isAllActiveView ? 'var(--bg-active-card)' : 'var(--bg-secondary-panel)',
+            border: (isAllRunning || isAllActiveView) ? '1px solid #818CF8' : '1px solid var(--border-subtle)',
+            boxShadow: isAllActiveView ? 'inset 3px 0 0 #818CF8' : 'none',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: navOnly ? 6 : 8,
+            overflow: 'hidden',
+            cursor: 'pointer',
+            transition: 'border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+              {isAllRunning ? (
+                <Loader2 size={14} className="animate-spin" color="#818CF8" />
+              ) : (stats.allDonePercent ?? 0) === 100 && (stats.total ?? 0) > 0 ? (
+                <CheckCircle2 size={14} color="#34D399" />
+              ) : (
+                <Layers size={14} color="#818CF8" />
+              )}
+              <span style={{ fontSize: 'var(--text-sm)', fontWeight: 700, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
+                ធ្វើទាំងអស់:
+              </span>
+              <span style={{ fontSize: 'var(--text-2xs)', fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                {stats.allDoneCount ?? 0}/{stats.total ?? 0}
+              </span>
+              {isAllActiveView && (
+                <span style={{
+                  fontSize: '9.5px',
+                  fontWeight: 700,
+                  padding: '1px 5px',
+                  borderRadius: 4,
+                  background: 'rgba(129, 140, 248, 0.2)',
+                  color: '#C7D2FE',
+                  whiteSpace: 'nowrap',
+                }}>
+                  កំពុងមើល
+                </span>
+              )}
+            </div>
+
+            <span
+              data-testid="step-all-status-badge"
+              style={{
+                fontSize: 'var(--text-2xs)',
+                fontFamily: 'var(--font-mono)',
+                fontVariantNumeric: 'tabular-nums',
+                fontWeight: 700,
+                padding: '2px 7px',
+                borderRadius: 'var(--radius-xs)',
+                background: allState.status === 'failed'
+                  ? 'rgba(239, 68, 68, 0.18)'
+                  : (stats.allDonePercent ?? 0) === 100 && (stats.total ?? 0) > 0
+                    ? 'rgba(16, 185, 129, 0.16)'
+                    : 'rgba(129, 140, 248, 0.16)',
+                color: allState.status === 'failed'
+                  ? '#FCA5A5'
+                  : (stats.allDonePercent ?? 0) === 100 && (stats.total ?? 0) > 0
+                    ? '#6EE7B7'
+                    : '#C7D2FE',
+                flexShrink: 0,
+              }}
+            >
+              {allState.status === 'failed' ? 'បរាជ័យ' : isAllRunning ? `EP${allState.currentEpIndex}/${allState.totalEps}` : `${stats.allDonePercent ?? 0}%`}
+            </span>
+          </div>
+
+          <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: 'var(--border-subtle)' }}>
+            <div
+              style={{
+                height: '100%',
+                width: `${Math.max(isAllRunning ? 8 : 0, stats.allDonePercent ?? 0)}%`,
+                background: (stats.allDonePercent ?? 0) === 100 ? '#10B981' : '#818CF8',
+                transition: 'width 0.3s ease',
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* ── CARD 1: 1. Script ខ្មែរ ── */}
       <div
         data-testid="step-row-translate"
@@ -320,31 +416,17 @@ export default function DubbingStepCardsBar({
                 onClick={async () => {
                   const todo = targetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) === 'todo');
                   const done = targetEpisodes.filter((ep) => getEpisodeTranslateBucket(ep) !== 'todo');
-
-                  if (done.length > 0 && todo.length > 0) {
-                    const confirmed = typeof openStudioDialog === 'function'
-                      ? await openStudioDialog({
-                          variant: 'warning',
-                          badge: 'RE-TRANSLATE',
-                          title: 'បកប្រែ Script ឡើងវិញ?',
-                          message: `មាន ${done.length} ភាគបានធ្វើរួចរាល់ 100% ហើយ។ ប្រព័ន្ធនឹងបកប្រែឡើងវិញតែ ${todo.length} ភាគដែលមិនទាន់រួចរាល់/ខូចប៉ុណ្ណោះ ដើម្បីការពារកុំឱ្យបាត់ភាគដែលបានធ្វើរួច។`,
-                          confirmLabel: `បកប្រែឡើងវិញតែភាគខូច/មិនទាន់ធ្វើ (${todo.length} ភាគ)`,
-                          cancelLabel: 'បោះបង់',
-                        })
-                      : true;
-                    if (confirmed) {
-                      runSequentialStep('translate', todo, { ...setupOptions, force: true });
-                    }
-                    return;
-                  }
+                  const breakdown = done.length > 0 && todo.length > 0
+                    ? ` (${done.length} ភាគបានធ្វើ + ${todo.length} ភាគមិនទាន់ធ្វើ)`
+                    : '';
 
                   const confirmed = typeof openStudioDialog === 'function'
                     ? await openStudioDialog({
                         variant: 'warning',
                         badge: 'RE-TRANSLATE',
                         title: 'បកប្រែ Script ឡើងវិញ?',
-                        message: `តើអ្នកពិតជាចង់បកប្រែ Script ឡើងវិញលើ ${targetEpisodes.length} ភាគនេះមែនទេ? Script ចាស់ និងសំឡេងដែលបានបង្កើតនឹងត្រូវលុបចេញ ដើម្បីបកប្រែថ្មីពីដើម។`,
-                        confirmLabel: 'បកប្រែឡើងវិញ',
+                        message: `តើអ្នកពិតជាចង់បកប្រែ Script ឡើងវិញលើទាំង ${targetEpisodes.length} ភាគនេះ${breakdown}មែនទេ? Script ចាស់ និងសំឡេងដែលបានបង្កើតនឹងត្រូវលុបចេញ ដើម្បីបកប្រែថ្មីពីដើម។`,
+                        confirmLabel: `ធ្វើឡើងវិញទាំង ${targetEpisodes.length} ភាគ`,
                         cancelLabel: 'បោះបង់',
                       })
                     : true;
@@ -634,7 +716,7 @@ export default function DubbingStepCardsBar({
               <button
                 type="button"
                 onClick={async () => {
-                  const unvoiced = targetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && (!checkEpisodeHasAudioReady(ep, null, null) || ep.audioOutdated));
+                  const unvoiced = targetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && !checkEpisodeHasAudioReady(ep, null, null));
                   if (unvoiced.length === 0) {
                     if (typeof openStudioDialog === 'function') {
                       await openStudioDialog({
@@ -1021,7 +1103,7 @@ export default function DubbingStepCardsBar({
               <button
                 type="button"
                 onClick={async () => {
-                  const unseparated = targetEpisodes.filter((ep) => !checkEpisodeHasDemucsReady(ep, null, null));
+                  const unseparated = targetEpisodes.filter((ep) => !checkEpisodeHasDemucsReady(ep, null, null, activeSepPreset));
                   if (unseparated.length === 0) {
                     if (typeof openStudioDialog === 'function') {
                       await openStudioDialog({

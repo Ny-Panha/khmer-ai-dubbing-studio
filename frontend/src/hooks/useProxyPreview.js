@@ -5,7 +5,7 @@ export const PROXY_AUDIO_FIELDS = [
   'endSec', 'endSeconds', 'audioEndSec', 'audioDurationSec', 'baseAudioDurationSec',
   'rawAudioDurationSec', 'naturalAudioDuration', 'finalAudioDuration', 'duration', 'audioOffset',
   'audioTrimmed', 'userTrimmed', 'speed', 'appliedSpeed', 'audioFileSpeed', 'isMuted', 'muted',
-  'trackRow', 'khmerText',
+  'trackRow', 'khmerText', 'deliveryType', 'audioEffect', 'effectConfig',
 ];
 
 export const PROXY_EDIT_DEBOUNCE_MS = 2000;
@@ -34,7 +34,7 @@ export function buildProxyPreviewBody(videoUrl, clips, segments, settings, aspec
     videoUrl,
     clips: (clips || [])
       .filter(c => c && Number.isFinite(c.start) && Number.isFinite(c.end) && c.start >= 0 && c.end > c.start)
-      .map(c => pick(c, ['start', 'end', 'sourceStart', 'sourceEnd', 'isMuted', 'isDialogue'])),
+      .map(c => pick(c, ['start', 'end', 'sourceStart', 'sourceEnd', 'isMuted', 'userMuted', 'isDialogue'])),
     segments: (segments || []).map(v => {
       const audio = pick(v, PROXY_AUDIO_FIELDS);
       if (!audio.audioPath && !audio.audioUrl && v.audioFile) audio.audioFile = v.audioFile;

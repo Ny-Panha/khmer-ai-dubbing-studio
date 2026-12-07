@@ -27,16 +27,48 @@ export function normalizeVoiceSpeedKey(speed) {
   return String(speed);
 }
 
+export const LEGACY_INNER_THOUGHT_EFFECT_CONFIG = Object.freeze({
+  inGain: 0.85,
+  outGain: 0.75,
+  delays: '40|90',
+  decays: '0.3|0.15',
+});
+
+export const DEFAULT_INNER_THOUGHT_EFFECT_CONFIG = Object.freeze({
+  inGain: 0.78,
+  outGain: 0.85,
+  delays: '70|150|240',
+  decays: '0.42|0.28|0.15',
+});
+
+function isLegacyInnerThoughtDefaults(cfg) {
+  if (!cfg || typeof cfg !== 'object') return false;
+  return (
+    Number(cfg.inGain) === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.inGain &&
+    Number(cfg.outGain) === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.outGain &&
+    String(cfg.delays || '') === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.delays &&
+    String(cfg.decays || '') === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.decays
+  );
+}
+
+export function resolveInnerThoughtEffectConfig(effectConfig = null) {
+  if (!effectConfig || typeof effectConfig !== 'object' || isLegacyInnerThoughtDefaults(effectConfig)) {
+    return { ...DEFAULT_INNER_THOUGHT_EFFECT_CONFIG };
+  }
+  return {
+    inGain: effectConfig.inGain ?? DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.inGain,
+    outGain: effectConfig.outGain ?? DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.outGain,
+    delays: effectConfig.delays || DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.delays,
+    decays: effectConfig.decays || DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.decays,
+  };
+}
+
 export function normalizeEffectConfigKey(deliveryType = 'out_loud', audioEffect = 'none', effectConfig = null) {
   const isThought = deliveryType === 'inner_thought';
   if (!isThought) return 'clean';
   const eff = audioEffect || 'inner_thought_reverb';
-  const cfg = effectConfig && typeof effectConfig === 'object' ? effectConfig : {};
-  const inGain = cfg.inGain ?? 0.85;
-  const outGain = cfg.outGain ?? 0.75;
-  const delays = cfg.delays || '40|90';
-  const decays = cfg.decays || '0.3|0.15';
-  return `${eff}_${inGain}_${outGain}_${delays}_${decays}`;
+  const cfg = resolveInnerThoughtEffectConfig(effectConfig);
+  return `${eff}_${cfg.inGain}_${cfg.outGain}_${cfg.delays}_${cfg.decays}`;
 }
 
 export function isFilenameCompatibleWithVoice(fileRef, targetVoiceId) {
@@ -118,4 +150,184 @@ export function isVerifiedSegmentAudioForVoice(seg, targetVoiceId) {
   if (!isFilenameCompatibleWithVoice(seg.audioFile || seg.audioPath || seg.audioUrl, targetVoiceId)) return false;
   if (seg.rawAudioPath && !isFilenameCompatibleWithVoice(seg.rawAudioPath, targetVoiceId)) return false;
   return true;
+}
+
+export function isPreBakedThoughtAudioRef(ref) {
+  if (!ref) return false;
+  return /_thought_/i.test(String(ref).split('?')[0]);
+}
+
+export function shouldApplyRealtimeInnerThoughtReverb(seg, resolvedUrl = null) {
+  if (!seg || typeof seg !== 'object') return false;
+  const isThought = seg.deliveryType === 'inner_thought' || seg.audioEffect === 'inner_thought_reverb';
+  if (!isThought) return false;
+  const activeRef = resolvedUrl || seg.audioUrl || seg.audioPath || seg.audioFile || '';
+  return !isPreBakedThoughtAudioRef(activeRef);
+}
+
+function isSegmentTextCompatible(recordedText, expectedText) {
+  const expected = String(expectedText || '').trim();
+  const recorded = String(recordedText || '').trim();
+  if (!expected || !recorded) return true;
+  return recorded === expected;
+}
+
+function isCompatibleVoiceVariant(variant, voiceId, currentKhmerText = '') {
+  if (!variant || typeof variant !== 'object') return false;
+  const ref = variant.audioFile || variant.audioPath || variant.audioUrl;
+  if (!ref) return false;
+  if (variant.voiceId && variant.voiceId !== voiceId) return false;
+  if (variant.actualVoiceId && variant.actualVoiceId !== voiceId) return false;
+  if (!isFilenameCompatibleWithVoice(ref, voiceId)) return false;
+  return isSegmentTextCompatible(variant.text, currentKhmerText);
+}
+
+export function hasValidReusableAudioForDelivery(seg, { activeVoiceId = null, currentKhmerText = '' } = {}) {
+  if (!seg || typeof seg !== 'object') return false;
+  const voiceId = activeVoiceId || seg.khmerVoiceId || seg.voiceId || seg.actualVoiceId || seg.rawVoiceId || null;
+  if (!voiceId) return false;
+
+  if (isVerifiedSegmentAudioForVoice(seg, voiceId) && isSegmentTextCompatible(seg.rawText, currentKhmerText)) {
+    return true;
+  }
+
+  const rawRef = seg.rawAudioPath || seg.rawAudioFile;
+  if (
+    rawRef
+    && !seg.audioOutdated
+    && !seg.voiceMismatch
+    && (!seg.rawVoiceId || seg.rawVoiceId === voiceId)
+    && isFilenameCompatibleWithVoice(rawRef, voiceId)
+    && isSegmentTextCompatible(seg.rawText, currentKhmerText)
+  ) {
+    return true;
+  }
+
+  const voiceVariant = seg.voiceAudioVariants && typeof seg.voiceAudioVariants === 'object'
+    ? seg.voiceAudioVariants[voiceId]
+    : null;
+  if (isCompatibleVoiceVariant(voiceVariant, voiceId, currentKhmerText)) {
+    return true;
+  }
+
+  const deliveryVariants = seg.deliveryVariants && typeof seg.deliveryVariants === 'object'
+    ? Object.values(seg.deliveryVariants)
+    : [];
+  for (const variant of deliveryVariants) {
+    if (isCompatibleVoiceVariant(variant, voiceId, currentKhmerText)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function resolveDryAudioFieldsForOutLoud(
+  seg,
+  {
+    activeVoiceId = null,
+    currentKhmerText = '',
+    resolveAudioUrl = null,
+  } = {}
+) {
+  if (!seg || typeof seg !== 'object') return null;
+  const voiceId = activeVoiceId || seg.khmerVoiceId || seg.voiceId || seg.actualVoiceId || seg.rawVoiceId || null;
+  if (!voiceId) return null;
+
+  const activeRef = seg.audioUrl || seg.audioPath || seg.audioFile;
+  if (
+    activeRef
+    && !isPreBakedThoughtAudioRef(activeRef)
+    && isVerifiedSegmentAudioForVoice(seg, voiceId)
+    && isSegmentTextCompatible(seg.rawText, currentKhmerText)
+  ) {
+    return {
+      sourceKind: 'active_dry',
+      audioUrl: seg.audioUrl || (resolveAudioUrl ? resolveAudioUrl(seg.audioPath || seg.audioFile, seg) : null),
+      audioPath: seg.audioPath || null,
+      audioFile: seg.audioFile || null,
+      audioDurationSec: seg.audioDurationSec ?? null,
+      audioFileSpeed: seg.audioFileSpeed ?? null,
+      speed: seg.speed ?? null,
+      audioStartSec: seg.audioStartSec ?? seg.startTime,
+      audioEndSec: seg.audioEndSec,
+      rawAudioPath: seg.rawAudioPath || null,
+      rawAudioFile: seg.rawAudioFile || null,
+      rawDurationSec: seg.rawDurationSec ?? null,
+    };
+  }
+
+  const outLoudVariant = seg.deliveryVariants?.out_loud;
+  if (isCompatibleVoiceVariant(outLoudVariant, voiceId, currentKhmerText)) {
+    const varRef = outLoudVariant.audioFile || outLoudVariant.audioPath || outLoudVariant.audioUrl;
+    if (!isPreBakedThoughtAudioRef(varRef)) {
+      return {
+        sourceKind: 'delivery_variant_out_loud',
+        audioUrl: outLoudVariant.audioUrl || (resolveAudioUrl ? resolveAudioUrl(outLoudVariant.audioPath || outLoudVariant.audioFile, seg) : null),
+        audioPath: outLoudVariant.audioPath || null,
+        audioFile: outLoudVariant.audioFile || null,
+        audioDurationSec: outLoudVariant.audioDurationSec ?? seg.audioDurationSec ?? null,
+        audioFileSpeed: outLoudVariant.audioFileSpeed ?? seg.audioFileSpeed ?? 1,
+        speed: outLoudVariant.speed ?? seg.speed ?? 'normal',
+        audioStartSec: outLoudVariant.audioStartSec ?? seg.audioStartSec ?? seg.startTime,
+        audioEndSec: outLoudVariant.audioEndSec ?? seg.audioEndSec,
+        rawAudioPath: outLoudVariant.rawAudioPath || seg.rawAudioPath || null,
+        rawAudioFile: outLoudVariant.rawAudioFile || seg.rawAudioFile || null,
+        rawDurationSec: outLoudVariant.rawDurationSec ?? seg.rawDurationSec ?? null,
+      };
+    }
+  }
+
+  const voiceVariant = seg.voiceAudioVariants?.[voiceId];
+  if (isCompatibleVoiceVariant(voiceVariant, voiceId, currentKhmerText)) {
+    const varRef = voiceVariant.audioFile || voiceVariant.audioPath || voiceVariant.audioUrl;
+    if (!isPreBakedThoughtAudioRef(varRef)) {
+      return {
+        sourceKind: 'voice_variant_dry',
+        audioUrl: voiceVariant.audioUrl || (resolveAudioUrl ? resolveAudioUrl(voiceVariant.audioPath || voiceVariant.audioFile, seg) : null),
+        audioPath: voiceVariant.audioPath || null,
+        audioFile: voiceVariant.audioFile || null,
+        audioDurationSec: voiceVariant.audioDurationSec ?? seg.audioDurationSec ?? null,
+        audioFileSpeed: voiceVariant.audioFileSpeed ?? 1,
+        speed: voiceVariant.speed ?? seg.speed ?? 'normal',
+        audioStartSec: seg.audioStartSec ?? seg.startTime,
+        audioEndSec: seg.audioEndSec,
+        rawAudioPath: voiceVariant.rawAudioPath || seg.rawAudioPath || null,
+        rawAudioFile: voiceVariant.rawAudioFile || seg.rawAudioFile || null,
+        rawDurationSec: voiceVariant.rawDurationSec ?? seg.rawDurationSec ?? null,
+      };
+    }
+  }
+
+  const rawRef = seg.rawAudioPath || seg.rawAudioFile;
+  if (
+    rawRef
+    && !seg.audioOutdated
+    && !seg.voiceMismatch
+    && !isPreBakedThoughtAudioRef(rawRef)
+    && (!seg.rawVoiceId || seg.rawVoiceId === voiceId)
+    && isFilenameCompatibleWithVoice(rawRef, voiceId)
+    && isSegmentTextCompatible(seg.rawText, currentKhmerText)
+  ) {
+    const rawFile = seg.rawAudioFile || String(rawRef).split('/').pop().split('\\').pop();
+    const resolvedRawUrl = seg.rawAudioUrl || (resolveAudioUrl ? resolveAudioUrl(seg.rawAudioPath || rawFile, seg) : null);
+    if (resolvedRawUrl || seg.rawAudioPath || rawFile) {
+      return {
+        sourceKind: 'raw_audio_1x',
+        audioUrl: resolvedRawUrl || null,
+        audioPath: seg.rawAudioPath || null,
+        audioFile: rawFile || null,
+        audioDurationSec: seg.rawDurationSec ?? seg.audioDurationSec ?? null,
+        audioFileSpeed: 1,
+        speed: seg.speed ?? 'normal',
+        audioStartSec: seg.audioStartSec ?? seg.startTime,
+        audioEndSec: seg.audioEndSec,
+        rawAudioPath: seg.rawAudioPath || null,
+        rawAudioFile: rawFile || null,
+        rawDurationSec: seg.rawDurationSec ?? null,
+      };
+    }
+  }
+
+  return null;
 }

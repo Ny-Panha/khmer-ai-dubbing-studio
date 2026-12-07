@@ -23,7 +23,7 @@ const EPISODE_MANIFEST_KEYS = new Set([
   'hasVideo', 'video', 'audioGenerated', 'hasAudio', 'audioOutdated', 'autoFitted',
   'autoFitVersion', 'isDemucsDone', 'hasDemucs', 'separationPreset', 'separationPresetsReady',
   'renderedVideo', 'renderInvalidatedAt', 'videoEditSettings', 'lastModified', 'isSummary',
-  'summaryStats', 'scriptData', 'hasVideoClips', 'videoClipsCount', 'speakerRegistryCount',
+  'summaryStats', 'scriptData', 'hasVideoClips', 'videoClipsCount', 'videoClipsUpdatedAt', 'speakerRegistryCount',
 ]);
 
 const EPISODE_SIDECAR_OVERRIDE_KEYS = new Set([

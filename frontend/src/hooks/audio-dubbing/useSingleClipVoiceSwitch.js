@@ -1,7 +1,6 @@
 import { useState, useRef, useLayoutEffect } from 'react';
 import {
   generateSingleSegmentAudio,
-  persistTimelineOperationApi,
 } from '../../services/api';
 import {
   saveTimelineOperationToLocalStorage,
@@ -21,6 +20,7 @@ import {
   resolveEffectiveDelivery,
   resolveSegmentRawAudioFields,
   readSegmentKhmerText,
+  persistSegmentPatchReliably,
 } from './audioDubbingHelpers';
 import {
   buildSegmentVoiceVariantsSnapshot,
@@ -37,27 +37,80 @@ import {
   checkLocalVoiceVariantHit,
 } from './singleClipVoiceHelpers';
 
-function persistLocalVoiceSegments(targetSeriesId, targetEpisodeId, segments) {
+function persistLocalVoiceSegments(targetSeriesId, targetEpisodeId, segments, updatedAt = null) {
   if (!targetSeriesId || !targetEpisodeId || !Array.isArray(segments)) return;
   try {
     saveTimelineOperationToLocalStorage(targetSeriesId, targetEpisodeId, {
       segments,
-      updatedAt: Date.now(),
+      updatedAt: Number(updatedAt) || Date.now(),
+      invalidateMaster: true,
     });
   } catch (err) {
     console.warn('[useAudioDubbing] Voice switch localStorage notice:', err?.message || err);
   }
 }
 
-function persistBackendVoiceSegments(targetSeriesId, targetEpisodeId, segments, label) {
-  if (!targetSeriesId || !targetEpisodeId) return;
-  persistTimelineOperationApi({
-    seriesId: targetSeriesId,
-    episodeId: targetEpisodeId,
-    operation: 'update_segments',
-    segments,
-    updatedAt: Date.now(),
-  }).catch((err) => console.warn(`[useAudioDubbing] ${label} voice persist notice:`, err?.message || err));
+function buildVoicePersistPatch(seg) {
+  return {
+    voice: seg.voice || seg.khmerVoiceId || seg.voiceId,
+    voiceId: seg.voiceId || seg.khmerVoiceId || seg.voice,
+    khmerVoiceId: seg.khmerVoiceId || seg.voiceId || seg.voice,
+    ...(seg.voiceOverride ? { voiceOverride: seg.voiceOverride } : {}),
+    speakerGender: seg.speakerGender,
+    voiceGender: seg.voiceGender,
+    gender: seg.gender,
+    voiceLabel: seg.voiceLabel,
+    avatar: seg.avatar,
+    badgeColor: seg.badgeColor,
+    voiceAssignmentSource: seg.voiceAssignmentSource || 'manual',
+    userOverridden: Boolean(seg.userOverridden),
+    ...(seg.genderConfidence !== undefined ? { genderConfidence: seg.genderConfidence } : {}),
+    ...(seg.speed !== undefined ? { speed: seg.speed } : {}),
+    ...(seg.voiceProvider ? { voiceProvider: seg.voiceProvider } : {}),
+    audioOutdated: Boolean(seg.audioOutdated),
+    ...(seg.previousAudioUrl !== undefined ? { previousAudioUrl: seg.previousAudioUrl } : {}),
+    ...(seg.previousAudioFile !== undefined ? { previousAudioFile: seg.previousAudioFile } : {}),
+    ...(seg.previousAudioPath !== undefined ? { previousAudioPath: seg.previousAudioPath } : {}),
+    ...(seg.audioUrl !== undefined ? { audioUrl: seg.audioUrl } : {}),
+    ...(seg.audioFile !== undefined ? { audioFile: seg.audioFile } : {}),
+    ...(seg.audioPath !== undefined ? { audioPath: seg.audioPath } : {}),
+    ...(seg.rawAudioPath !== undefined ? { rawAudioPath: seg.rawAudioPath } : {}),
+    ...(seg.rawAudioFile !== undefined ? { rawAudioFile: seg.rawAudioFile } : {}),
+    ...(seg.rawVoiceId !== undefined ? { rawVoiceId: seg.rawVoiceId } : {}),
+    ...(seg.actualVoiceId !== undefined ? { actualVoiceId: seg.actualVoiceId } : {}),
+    ...(seg.audioDurationSec !== undefined ? { audioDurationSec: seg.audioDurationSec } : {}),
+    ...(seg.audioDuration !== undefined ? { audioDuration: seg.audioDuration } : {}),
+    ...(seg.finalAudioDuration !== undefined ? { finalAudioDuration: seg.finalAudioDuration } : {}),
+    ...(seg.audioStartSec !== undefined ? { audioStartSec: seg.audioStartSec } : {}),
+    ...(seg.audioEndSec !== undefined ? { audioEndSec: seg.audioEndSec } : {}),
+    ...(seg.textStatus !== undefined ? { textStatus: seg.textStatus } : {}),
+    ...(seg.regenError !== undefined ? { regenError: seg.regenError } : {}),
+    ...(seg.voiceAudioVariants ? { voiceAudioVariants: seg.voiceAudioVariants } : {}),
+  };
+}
+
+function persistBackendVoicePatch({
+  seriesId,
+  episodeId,
+  seg,
+  segIdx,
+  updatedAt,
+  label,
+  setScriptData = null,
+  scriptDataRef = null,
+}) {
+  if (!seriesId || !episodeId || !seg) return Promise.resolve(null);
+  return persistSegmentPatchReliably({
+    seriesId,
+    episodeId,
+    seg,
+    segIdx,
+    patch: buildVoicePersistPatch(seg),
+    updatedAt,
+    contextLabel: `VoiceSwitch:${label}`,
+    setScriptData,
+    scriptDataRef,
+  });
 }
 
 function isAlreadyVerifiedSameVoice(targetSeg, currentVoice, newVoiceId) {
@@ -181,7 +234,8 @@ export function useSingleClipVoiceSwitch({
 
   const createSegmentPatcher = (matchesTargetSeg) => (patchOrUpdater) => {
     let latestSegments = null;
-    const nowTs = Date.now();
+    const prevUpdatedAt = Number(scriptDataRef.current?.updatedAt || scriptData?.updatedAt || 0);
+    const nowTs = Math.max(Date.now(), prevUpdatedAt + 1);
     const applyMap = (list) =>
       list.map((s, idx) => {
         if (!matchesTargetSeg(s, idx)) return s;
@@ -199,10 +253,11 @@ export function useSingleClipVoiceSwitch({
       if (!prev?.segments) return prev;
       const nextSegs = applyMap(prev.segments);
       latestSegments = nextSegs;
+      const monoTs = Math.max(nowTs, Number(prev.updatedAt || 0) + 1);
       if (scriptDataRef.current) {
-        scriptDataRef.current = { ...prev, segments: nextSegs, updatedAt: nowTs };
+        scriptDataRef.current = { ...prev, segments: nextSegs, updatedAt: monoTs };
       }
-      return { ...prev, segments: nextSegs, updatedAt: nowTs };
+      return { ...prev, segments: nextSegs, updatedAt: monoTs };
     });
     return latestSegments;
   };
@@ -214,9 +269,19 @@ export function useSingleClipVoiceSwitch({
       setSpeakerRegistry((prev) => ({ ...prev, [p.spkKey]: { ...(prev[p.spkKey] || {}), ...p.speakerEntryPatch } }));
     }
     const instantSegments = p.patchTargetSegment(instantSeg) || p.liveSegments;
+    const commitTs = Number(scriptDataRef.current?.updatedAt || Date.now());
     invalidateRendered();
-    persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, instantSegments);
-    persistBackendVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, instantSegments, 'Cache-hit');
+    persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, instantSegments, commitTs);
+    persistBackendVoicePatch({
+      seriesId: p.seriesIdAtStart,
+      episodeId: p.episodeAtStart,
+      seg: instantSeg,
+      segIdx: p.segIdx,
+      updatedAt: commitTs,
+      label: 'Cache-hit',
+      setScriptData,
+      scriptDataRef,
+    });
     setFullAudioUrl(null);
     setFullAudioPath(null);
     setAudioGenerated(true);
@@ -248,7 +313,11 @@ export function useSingleClipVoiceSwitch({
     delete segmentVoiceAbortRef.current[segKey];
     voiceSwitchQueueRef.current?.cancel(segKey);
 
-    if (willRegen) suppressNextBackendSync(5000);
+    if (willRegen && seriesIdAtStart && episodeAtStart) {
+      suppressNextBackendSync(5000, `${seriesIdAtStart}:${episodeAtStart}`);
+    } else if (willRegen) {
+      suppressNextBackendSync(5000);
+    }
     const matchesTargetSeg = (item, idx) =>
       targetSeg.id != null ? String(item?.id) === String(targetSeg.id) : idx === segIdx;
     const patchTargetSegment = createSegmentPatcher(matchesTargetSeg);
@@ -256,24 +325,37 @@ export function useSingleClipVoiceSwitch({
     const cachedVariant = existingVariants[newVoiceId];
     if (checkLocalVoiceVariantHit(cachedVariant, newVoiceId, ctx, targetSeg)) {
       const instantSeg = commitInstantVoiceCacheHit({
-        ...ctx, targetSeg, cachedVariant, newVoiceId, patchTargetSegment, liveSegments, seriesIdAtStart, episodeAtStart,
+        ...ctx, targetSeg, segIdx, cachedVariant, newVoiceId, patchTargetSegment, liveSegments, seriesIdAtStart, episodeAtStart,
       });
       return instantSeg;
     }
 
     const updatedSeg = buildPendingSwitchSegment(targetSeg, ctx.assignedFields, existingVariants, willRegen);
     const newSegments = patchTargetSegment(updatedSeg) || liveSegments;
+    const pendingSwitchTs = Number(scriptDataRef.current?.updatedAt || Date.now());
     invalidateRendered();
 
     const reloadSafeSegments = buildReloadSafeVoiceSegments(newSegments, matchesTargetSeg, updatedSeg, ctx.prevSegSnapshot);
-    persistLocalVoiceSegments(seriesIdAtStart, episodeAtStart, reloadSafeSegments);
+    const reloadSafeSeg = reloadSafeSegments.find(matchesTargetSeg) || updatedSeg;
+    persistLocalVoiceSegments(seriesIdAtStart, episodeAtStart, reloadSafeSegments, pendingSwitchTs);
+    // Persist the chosen voice immediately to episode-data.json so episode switching or Ctrl+Shift+R never reverts it
+    persistBackendVoicePatch({
+      seriesId: seriesIdAtStart,
+      episodeId: episodeAtStart,
+      seg: reloadSafeSeg,
+      segIdx,
+      updatedAt: pendingSwitchTs,
+      label: willRegen ? 'Pending-regen' : 'Non-regen',
+      setScriptData,
+      scriptDataRef,
+    });
     if (!willRegen) {
-      persistBackendVoiceSegments(seriesIdAtStart, episodeAtStart, reloadSafeSegments, 'Non-regen');
       return updatedSeg;
     }
 
     return enqueueVoiceSwitchSynthesis({
       ...ctx,
+      segIdx,
       segKey,
       segDisplayNum,
       targetSeg,
@@ -360,15 +442,26 @@ export function useSingleClipVoiceSwitch({
       },
       onSuccess: (regenerated) => {
         if (!regenerated || !p.isCurrentVoiceRequest()) return;
-        suppressNextBackendSync(2500);
+        suppressNextBackendSync(2500, `${p.seriesIdAtStart}:${p.episodeAtStart}`);
         const committedSeg = buildCommittedVoiceSeg({
           targetSeg: p.targetSeg, regenerated, assignedFields: p.assignedFields, existingVariants: p.existingVariants,
           newVoiceId: p.newVoiceId, activeSpeed: p.activeSpeed, currentDelivery: p.currentDelivery,
           currentEffect: p.currentEffect, currentKhmerText: p.currentKhmerText,
         });
         const updatedSegments = p.patchTargetSegment(committedSeg);
+        const committedTs = Number(scriptDataRef.current?.updatedAt || Date.now());
         const stillOutdated = Array.isArray(updatedSegments) ? updatedSegments.some((s) => s.audioOutdated) : false;
-        persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, updatedSegments);
+        persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, updatedSegments, committedTs);
+        persistBackendVoicePatch({
+          seriesId: p.seriesIdAtStart,
+          episodeId: p.episodeAtStart,
+          seg: committedSeg,
+          segIdx: p.segIdx,
+          updatedAt: committedTs,
+          label: 'Committed-tts',
+          setScriptData,
+          scriptDataRef,
+        });
         setFullAudioUrl(null);
         setFullAudioPath(null);
         setAudioGenerated(true);
@@ -378,7 +471,7 @@ export function useSingleClipVoiceSwitch({
         if (!p.isCurrentVoiceRequest()) return;
         console.warn(`[useAudioDubbing] Voice switch for #${p.segDisplayNum} exhausted ${statusSnapshot.maxAttempts} attempts (keeping chosen voice):`, err);
         const errDetail = err?.message || 'មិនអាចភ្ជាប់ទៅ Backend បានទេ';
-        const keptSegments = p.patchTargetSegment({
+        const exhaustedPatch = {
           ...p.assignedFields,
           audioUrl: p.previousAudioUrl || p.targetSeg.audioUrl,
           audioFile: p.previousAudioFile || p.targetSeg.audioFile,
@@ -389,8 +482,21 @@ export function useSingleClipVoiceSwitch({
           voiceSwitchRetryCount: statusSnapshot.retryCount || 0,
           voiceSwitchNextRetryAt: null,
           regenError: `សាកល្បង ${statusSnapshot.maxAttempts} ដងមិនជោគជ័យ (${errDetail})`,
+        };
+        const keptSegments = p.patchTargetSegment(exhaustedPatch);
+        const exhaustedTs = Number(scriptDataRef.current?.updatedAt || Date.now());
+        const keptSeg = Array.isArray(keptSegments) ? (keptSegments[p.segIdx] || { ...p.targetSeg, ...exhaustedPatch }) : { ...p.targetSeg, ...exhaustedPatch };
+        persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, keptSegments, exhaustedTs);
+        persistBackendVoicePatch({
+          seriesId: p.seriesIdAtStart,
+          episodeId: p.episodeAtStart,
+          seg: keptSeg,
+          segIdx: p.segIdx,
+          updatedAt: exhaustedTs,
+          label: 'Exhausted-keep-voice',
+          setScriptData,
+          scriptDataRef,
         });
-        persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, keptSegments);
         showVoiceSwitchError(
           `⚠️ #${p.segDisplayNum} (${p.updatedVoiceLabel}) បង្កើតសំឡេងមិនបានក្រោយសាក ${statusSnapshot.maxAttempts} ដង — រក្សាសំឡេងដែលអ្នកជ្រើសទុកដដែល (${errDetail})`
         );

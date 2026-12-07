@@ -7,6 +7,7 @@ const {
   computeSegmentAudioSignature,
 } = require("../../services/ttsService");
 const { validateKhmerAcknowledgment, getSegmentChineseText } = require("../../utils/translationQuality");
+const { resolveInnerThoughtEffectConfig } = require("../../models/segmentModel");
 const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
 const {
   singleFlightInteractiveTts,
@@ -27,10 +28,18 @@ const {
 
 function mergeUpdatedSingleSegment(existingSeg, updatedSegment, resolvedVoiceMeta) {
   const preservedTrimmed = Boolean(updatedSegment.audioTrimmed || updatedSegment.userTrimmed);
+  const mergedVoiceVariants = (existingSeg?.voiceAudioVariants || updatedSegment?.voiceAudioVariants)
+    ? { ...(existingSeg?.voiceAudioVariants || {}), ...(updatedSegment?.voiceAudioVariants || {}) }
+    : undefined;
+  const mergedDeliveryVariants = (existingSeg?.deliveryVariants || updatedSegment?.deliveryVariants)
+    ? { ...(existingSeg?.deliveryVariants || {}), ...(updatedSegment?.deliveryVariants || {}) }
+    : undefined;
   return {
     ...(existingSeg || {}),
     ...updatedSegment,
     ...resolvedVoiceMeta,
+    ...(mergedVoiceVariants ? { voiceAudioVariants: mergedVoiceVariants } : {}),
+    ...(mergedDeliveryVariants ? { deliveryVariants: mergedDeliveryVariants } : {}),
     audioOutdated: false,
     textStatus: "ready",
     audioOffset: updatedSegment.audioOffset ?? existingSeg?.audioOffset ?? 0,
@@ -44,6 +53,7 @@ function mergeUpdatedSingleSegment(existingSeg, updatedSegment, resolvedVoiceMet
 function invalidateStaleMasterNarration(targetEp, dirCtx) {
   targetEp.fullAudioUrl = null;
   targetEp.fullAudioPath = null;
+  targetEp.masterAudioSignature = null;
   const staleMasterName = dirCtx.isEpisode
     ? `${dirCtx.cleanEpisode}_narration_khmer.mp3`
     : `${dirCtx.cleanName}_narration_khmer.mp3`;
@@ -55,8 +65,9 @@ function invalidateStaleMasterNarration(targetEp, dirCtx) {
 async function persistSingleSegmentResult(params) {
   const { dirCtx, requestAbortController, updatedSegment, resolvedVoiceMeta, speakerUpdate } = params;
   const { cleanSeries, cleanEpisode, isEpisode } = dirCtx;
-  if (!isEpisode || !cleanSeries || !cleanEpisode) return;
+  if (!isEpisode || !cleanSeries || !cleanEpisode) return 0;
 
+  let persistedUpdatedAt = 0;
   try {
     await withSeriesMetadataLock(cleanSeries, async () => {
       if (requestAbortController.signal.aborted) return;
@@ -66,7 +77,10 @@ async function persistSingleSegmentResult(params) {
         (targetEp) => {
           if (!targetEp?.scriptData || !Array.isArray(targetEp.scriptData.segments)) return false;
 
-          const segIdx = targetEp.scriptData.segments.findIndex((s) => String(s.id) === String(updatedSegment.id));
+          const segIdx = targetEp.scriptData.segments.findIndex((s) => (
+            (updatedSegment._uid && s._uid && String(s._uid) === String(updatedSegment._uid)) ||
+            String(s.id ?? s.segmentId) === String(updatedSegment.id ?? updatedSegment.segmentId)
+          ));
           if (segIdx !== -1) {
             targetEp.scriptData.segments[segIdx] = mergeUpdatedSingleSegment(
               targetEp.scriptData.segments[segIdx],
@@ -75,26 +89,36 @@ async function persistSingleSegmentResult(params) {
             );
           }
           applySpeakerRegistryPatch(targetEp, speakerUpdate);
-          targetEp.scriptData.updatedAt = Date.now();
+          const nextUpdatedAt = Math.max(Date.now(), Number(targetEp.scriptData.updatedAt || 0) + 1);
+          targetEp.scriptData.updatedAt = nextUpdatedAt;
+          targetEp.lastModified = Math.max(nextUpdatedAt, Number(targetEp.lastModified || 0) + 1);
           invalidateStaleMasterNarration(targetEp, dirCtx);
           targetEp.audioGenerated = true;
           targetEp.hasAudio = true;
+          persistedUpdatedAt = nextUpdatedAt;
           return true;
         },
         { skipDiskHydration: true }
       );
     });
-  } catch (_err) {
-    // Non-fatal metadata persistence warning
+  } catch (err) {
+    console.warn("[TTS Single] Failed to persist single segment result:", err?.message || err);
   }
+  return persistedUpdatedAt;
 }
 
 function resolveDeliverySettings(reqBody, segment) {
   const deliveryType = firstTruthy(reqBody.deliveryType, segment.deliveryType, "out_loud");
-  const defaultEffect = deliveryType === "inner_thought" ? "inner_thought_reverb" : "none";
-  const audioEffect = firstTruthy(reqBody.audioEffect, segment.audioEffect, defaultEffect);
+  const isThought = deliveryType === "inner_thought";
+  const sameDeliveryAsSeg = segment.deliveryType === deliveryType;
+  const rawReqEffect = reqBody.audioEffect && (!isThought || reqBody.audioEffect !== "none") ? reqBody.audioEffect : null;
+  const audioEffect = isThought
+    ? firstTruthy(rawReqEffect, sameDeliveryAsSeg && segment.audioEffect !== "none" ? segment.audioEffect : null, "inner_thought_reverb")
+    : "none";
   const deliveryOverride = Boolean(reqBody.deliveryOverride !== undefined ? reqBody.deliveryOverride : segment.deliveryOverride);
-  const effectConfig = firstTruthy(reqBody.effectConfig, segment.effectConfig) || null;
+  const effectConfig = isThought
+    ? resolveInnerThoughtEffectConfig(firstTruthy(reqBody.effectConfig, segment.effectConfig))
+    : null;
   return { deliveryType, audioEffect, deliveryOverride, effectConfig };
 }
 
@@ -158,6 +182,9 @@ function sanitizePublicSegment(segment) {
   const cleaned = { ...segment };
   delete cleaned._provenanceVerified;
   delete cleaned._timing;
+  if (typeof cleaned.audioUrl === "string" && cleaned.audioUrl) {
+    cleaned.audioUrl = `${cleaned.audioUrl.split("?")[0]}?t=${Date.now()}`;
+  }
   return cleaned;
 }
 
@@ -247,7 +274,7 @@ async function handleSingleSegmentTts(req, res, ctx) {
 
   const publicSegment = sanitizePublicSegment(updatedSegment);
   const persistStartMs = Date.now();
-  await persistSingleSegmentResult({
+  const persistedUpdatedAt = await persistSingleSegmentResult({
     dirCtx,
     requestAbortController,
     updatedSegment: publicSegment,
@@ -272,6 +299,7 @@ async function handleSingleSegmentTts(req, res, ctx) {
     seriesId: cleanSeries,
     episodeId: cleanEpisode,
     segment: publicSegment,
+    updatedAt: persistedUpdatedAt || Date.now(),
     fullAudioUrl: null,
     masterSyncScheduled,
   });

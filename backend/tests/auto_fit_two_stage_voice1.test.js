@@ -58,10 +58,10 @@ test('Stage 1 Natural Speed Fit (#36/#37): 1.25x fits cleanly into slot on VOICE
     },
     {
       id: 37,
-      startSec: 52.04,
-      endSec: 53.5,
-      audioStartSec: 52.04,
-      audioEndSec: 53.24,
+      startSec: 52.12,
+      endSec: 53.6,
+      audioStartSec: 52.12,
+      audioEndSec: 53.32,
       baseAudioDurationSec: 1.2,
       audioDurationSec: 1.2,
       audioUrl: '/uploads/seg_37.mp3',
@@ -89,24 +89,24 @@ test('Stage 1 Natural Speed Fit (#36/#37): 1.25x fits cleanly into slot on VOICE
   assert.equal(s36.userTrimmed, false);
   assert.equal(s36.audioOverrun, false);
 
-  // #37 snaps cleanly back to VOICE 1 at its exact subtitle anchor with 40ms gap
+  // #37 snaps cleanly back to VOICE 1 at its exact subtitle anchor with 120ms breathing gap
   assert.equal(s37.speed, 1.0);
   assert.equal(s37.baseAudioDurationSec, 1.2);
   assert.equal(s37.finalAudioDuration, 1.2);
-  assert.equal(s37.audioStartSec, 52.04);
-  assert.equal(s37.audioEndSec, 53.24);
+  assert.equal(s37.audioStartSec, 52.12);
+  assert.equal(s37.audioEndSec, 53.32);
   assert.equal(s37.trackRow, 0, '#37 must move back up to VOICE 1 (trackRow = 0)');
   assert.equal(s37.audioTrimmed, false);
   assert.ok(s37.audioStartSec - s36.audioEndSec >= DEFAULT_BREATHING_GAP_SEC - 1e-6);
 });
 
-test('Stage 2 Smart Ripple Push (#29 -> #30 -> #31): caps speed at 1.50x and lines all 3 end-to-end on VOICE 1 with >= 40ms gap and 0 word cut', () => {
+test('Stage 2 Smart Ripple Push (#29 -> #30 -> #31): caps speed at 1.50x and lines all 3 end-to-end on VOICE 1 with >= 120ms breathing gap and 0 word cut', () => {
   const segments = [
     {
       id: 29,
       startSec: 20.0,
       endSec: 21.5,
-      baseAudioDurationSec: 3.6, // Even at 1.50x -> 2.40s, exceeds 1.46s slot before #30
+      baseAudioDurationSec: 3.6, // Even at 1.50x -> 2.40s, exceeds 1.38s slot before #30
       audioDurationSec: 3.6,
       audioUrl: '/uploads/seg_29.mp3',
       audioTrimmed: true,
@@ -116,7 +116,7 @@ test('Stage 2 Smart Ripple Push (#29 -> #30 -> #31): caps speed at 1.50x and lin
       id: 30,
       startSec: 21.5,
       endSec: 23.0,
-      baseAudioDurationSec: 2.4, // Rippled to 22.44 -> 1.50x -> 1.60s -> ends at 24.04
+      baseAudioDurationSec: 2.4, // Rippled to 22.52 -> 1.50x -> 1.60s -> ends at 24.12
       audioDurationSec: 2.4,
       audioUrl: '/uploads/seg_30.mp3',
       audioTrimmed: true,
@@ -126,7 +126,7 @@ test('Stage 2 Smart Ripple Push (#29 -> #30 -> #31): caps speed at 1.50x and lin
       id: 31,
       startSec: 23.0,
       endSec: 24.5,
-      baseAudioDurationSec: 1.2, // Rippled to 24.08 -> natural gap before #32 at 28.0 -> stays 1.0x -> ends at 25.28
+      baseAudioDurationSec: 1.2, // Rippled to 24.24 -> natural gap before #32 at 28.0 -> stays 1.0x -> ends at 25.44
       audioDurationSec: 1.2,
       audioUrl: '/uploads/seg_31.mp3',
       trackRow: 2,
@@ -157,13 +157,13 @@ test('Stage 2 Smart Ripple Push (#29 -> #30 -> #31): caps speed at 1.50x and lin
 
   assert.equal(s30.speed, MAX_NATURAL_SPEED);
   assert.equal(s30.finalAudioDuration, 1.6);
-  assert.equal(s30.audioStartSec, 22.44);
-  assert.equal(s30.audioEndSec, 24.04);
+  assert.equal(s30.audioStartSec, 22.52);
+  assert.equal(s30.audioEndSec, 24.12);
 
   assert.equal(s31.speed, 1.0);
   assert.equal(s31.finalAudioDuration, 1.2);
-  assert.equal(s31.audioStartSec, 24.08);
-  assert.equal(s31.audioEndSec, 25.28);
+  assert.equal(s31.audioStartSec, 24.24);
+  assert.equal(s31.audioEndSec, 25.44);
 
   assert.equal(s32.speed, 1.0);
   assert.equal(s32.audioStartSec, 28.0);
@@ -180,7 +180,7 @@ test('Stage 2 Smart Ripple Push (#29 -> #30 -> #31): caps speed at 1.50x and lin
 
   for (let i = 0; i < res.segments.length - 1; i++) {
     const gap = res.segments[i + 1].audioStartSec - res.segments[i].audioEndSec;
-    assert.ok(gap >= DEFAULT_BREATHING_GAP_SEC - 1e-6, `Gap between #${res.segments[i].id} and #${res.segments[i + 1].id} must be >= 40ms, got ${gap.toFixed(4)}s`);
+    assert.ok(gap >= DEFAULT_BREATHING_GAP_SEC - 1e-6, `Gap between #${res.segments[i].id} and #${res.segments[i + 1].id} must be >= 120ms, got ${gap.toFixed(4)}s`);
   }
 });
 
@@ -199,21 +199,21 @@ test('Edge cases: negative availableSlot after heavy ripple still runs at 1.50x,
   assert.equal(s1.speed, 1.5);
   assert.equal(s1.audioEndSec, 3.0);
 
-  // s2 starts at 3.04, already past s3.startSec (2.0), so availableSlot < 0 -> MUST speed up to 1.50x
-  assert.equal(s2.audioStartSec, 3.04);
+  // s2 starts at 3.12, already past s3.startSec (2.0), so availableSlot < 0 -> MUST speed up to 1.50x
+  assert.equal(s2.audioStartSec, 3.12);
   assert.equal(s2.speed, 1.5);
   assert.equal(s2.finalAudioDuration, 1.2);
-  assert.equal(s2.audioEndSec, 4.24);
+  assert.equal(s2.audioEndSec, 4.32);
   assert.equal(s2.trackRow, 0);
 
   // Muted segment untouched
   assert.equal(mutedSeg.muted, true);
   assert.equal(mutedSeg.trackRow, 1);
 
-  // s3 starts cleanly 40ms after s2
-  assert.equal(s3.audioStartSec, 4.28);
+  // s3 starts cleanly 120ms after s2
+  assert.equal(s3.audioStartSec, 4.44);
   assert.equal(s3.speed, 1.0);
-  assert.equal(s3.audioEndSec, 5.28);
+  assert.equal(s3.audioEndSec, 5.44);
   assert.equal(s3.trackRow, 0);
 
   // Re-running on already fitted output must be 100% idempotent

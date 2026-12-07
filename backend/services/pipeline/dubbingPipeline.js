@@ -72,6 +72,9 @@ async function runDubbingPipeline({
   forceChunking = false,
   force = false,
   forceRegen = false,
+  fillMissing = false,
+  autoDeduplicate = undefined,
+  forceFreshScan = undefined,
   ocrMode = null,
   ocrOnly = false,
   translationProvider = 'auto',
@@ -79,6 +82,9 @@ async function runDubbingPipeline({
   onProgress = null,
 }) {
   const isOcrOnly = Boolean(ocrOnly || mode === 'ocr_only');
+  const isFillMissing = Boolean(fillMissing);
+  const isAutoDeduplicate = autoDeduplicate !== undefined ? Boolean(autoDeduplicate) : isFillMissing;
+  const shouldForceScan = Boolean(force || forceRegen || (forceFreshScan !== undefined ? forceFreshScan : isFillMissing));
   // 10-Step SRT mode runs full Stage 3 OCR + Stage 4 SenseVoice ASR + Stage 5 Reconcile + Pitch/Speaker ID, stopping before Stage 6 translation.
   const effectivePipelineMode = isOcrOnly ? GENERATION_MODES.MODE_A_DIALOGUE : mode;
   const checkAbort = () => {
@@ -175,9 +181,14 @@ async function runDubbingPipeline({
       overlapSec: 2,
       force: Boolean(force || forceRegen),
       forceRegen: Boolean(forceRegen),
+      fillMissing: isFillMissing,
+      autoDeduplicate: isAutoDeduplicate,
+      forceFreshScan: shouldForceScan,
       ocrMode,
       ocrOnly: isOcrOnly,
       translationProvider,
+      videoWidth: mediaAnalysis?.width || null,
+      videoHeight: mediaAnalysis?.height || null,
     });
   }
 
@@ -201,7 +212,7 @@ async function runDubbingPipeline({
     modelName: chosenModel,
     baseStepSec: isFastOcr ? 1.0 : 1.0,
     startOffsetSec: 0,
-    force: Boolean(force || forceRegen),
+    force: shouldForceScan,
     signal,
     isFastOcrMode: isFastOcr,
     generationMode: isOcrOnly ? 'ocr_only' : effectivePipelineMode,
@@ -209,6 +220,8 @@ async function runDubbingPipeline({
     ocrOnly: isOcrOnly,
     seriesId: ingestResult.seriesId,
     episodeId: ingestResult.episodeId,
+    videoWidth: mediaAnalysis?.width || null,
+    videoHeight: mediaAnalysis?.height || null,
   });
 
   checkAbort();
@@ -258,7 +271,7 @@ async function runDubbingPipeline({
           aiClient,
           modelName: chosenModel,
           startOffsetSec: 0,
-          force: Boolean(force || forceRegen),
+          force: shouldForceScan,
           signal,
         });
         const audioSegs = Array.isArray(audioAnalysis?.audioSegments) ? audioAnalysis.audioSegments : [];
@@ -315,7 +328,7 @@ async function runDubbingPipeline({
       aiClient,
       modelName: chosenModel,
       startOffsetSec: 0,
-      force: Boolean(force || forceRegen),
+      force: shouldForceScan,
       signal,
     });
 
@@ -385,6 +398,8 @@ async function runDubbingPipeline({
       durationSec,
       totalTimeMs: Date.now() - startTime,
       genre,
+      fillMissing: isFillMissing,
+      autoDeduplicate: isAutoDeduplicate,
       report,
     });
   }
@@ -402,6 +417,8 @@ async function runDubbingPipeline({
     genre,
     force,
     forceRegen,
+    fillMissing: isFillMissing,
+    autoDeduplicate: isAutoDeduplicate,
     generateAudio,
     ingestResult,
     jobId,

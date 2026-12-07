@@ -364,7 +364,7 @@ export function useVideoPlayback({
       const cEnd = Number.isFinite(c.end) ? c.end : (cStart + (sEnd - sStart));
 
       const offset = Math.max(0, srcNow - sStart);
-      let tlTime = parseFloat((cStart + offset).toFixed(2));
+      let tlTime = parseFloat((cStart + offset).toFixed(3));
 
       // Monotonic guarantee: While isPlaying and user has not seeked, mapped timeline time must never decrease
       if (isPlaying && !hasSeekedRef.current && lastMappedTimelineTimeRef.current !== null && Number.isFinite(lastMappedTimelineTimeRef.current)) {
@@ -413,7 +413,8 @@ export function useVideoPlayback({
           // 1. NEVER seek backward during forward playback (nextSrcStart <= srcNow)! That causes infinite loops.
           // 2. Only seek forward if next clip (including Gap) has a genuine forward jump (>0.15s in source media).
           // 3. Contiguous clips (difference <= 0.15s) flow naturally through HTML5 video decoder with zero seek/stutter.
-          // 4. Coalesce chained non-contiguous micro-slivers and enforce a seek cooldown to prevent seek storms.
+          // 4. Never pre-advance activeClipIdxRef before srcNow actually reaches nextSrcStart/sEnd — advancing 30ms early
+          //    causes offset = Math.max(0, srcNow - nextSrcStart) to jump +30ms forward and stall for 2 frames at every boundary!
           const jumpTol = Math.max(0.15, 0.15 * activeRate);
           if (nextSrcStart > srcNow + jumpTol && !v.seeking) {
             const seekNowMs = performance.now();
@@ -425,8 +426,8 @@ export function useVideoPlayback({
               pendingSeekStartedMsRef.current = seekNowMs;
               v.currentTime = nextSrcStart;
             }
-          } else if (nextSrcStart <= srcNow + jumpTol) {
-            // At 3x/4x speed, srcNow can overshoot a short clip by >0.15s; always advance clip index forward
+          } else if (nextSrcStart <= srcNow + jumpTol && srcNow >= Math.min(sEnd, nextSrcStart) - 0.002) {
+            // Contiguous clip boundary reached: advance clip index forward (handles 3x/4x overshoot past micro-gaps too)
             let advancedIdx = nextClipIdx;
             for (let j = nextClipIdx; j < videoClips.length; j++) {
               const cand = videoClips[j];

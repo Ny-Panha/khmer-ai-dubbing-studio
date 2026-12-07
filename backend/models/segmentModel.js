@@ -460,7 +460,9 @@ function createSegment(raw = {}, index = 0, defaultMode = 'dialogue') {
     : (deliveryType === 'unknown' ? null : (deliveryOverride ? 1.0 : 0.9));
   const deliveryReviewNeeded = Boolean(raw.deliveryReviewNeeded || deliveryType === 'unknown');
   const audioEffect = raw.audioEffect || (deliveryType === 'inner_thought' ? 'inner_thought_reverb' : 'none');
-  const effectConfig = raw.effectConfig || (deliveryType === 'inner_thought' ? { inGain: 0.85, outGain: 0.75, delays: "40|90", decays: "0.3|0.15" } : null);
+  const effectConfig = deliveryType === 'inner_thought'
+    ? resolveInnerThoughtEffectConfig(raw.effectConfig)
+    : null;
   const rawAudioPath = raw.rawAudioPath || null;
   const rawAudioFile = raw.rawAudioFile || null;
 
@@ -602,8 +604,47 @@ function normalizeSegmentList(segments, defaultMode = 'dialogue') {
   });
 }
 
+const LEGACY_INNER_THOUGHT_EFFECT_CONFIG = Object.freeze({
+  inGain: 0.85,
+  outGain: 0.75,
+  delays: '40|90',
+  decays: '0.3|0.15',
+});
+
+const DEFAULT_INNER_THOUGHT_EFFECT_CONFIG = Object.freeze({
+  inGain: 0.78,
+  outGain: 0.85,
+  delays: '70|150|240',
+  decays: '0.42|0.28|0.15',
+});
+
+function isLegacyInnerThoughtDefaults(cfg) {
+  if (!cfg || typeof cfg !== 'object') return false;
+  return (
+    Number(cfg.inGain) === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.inGain &&
+    Number(cfg.outGain) === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.outGain &&
+    String(cfg.delays || '') === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.delays &&
+    String(cfg.decays || '') === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.decays
+  );
+}
+
+function resolveInnerThoughtEffectConfig(rawConfig = null) {
+  if (!rawConfig || typeof rawConfig !== 'object' || isLegacyInnerThoughtDefaults(rawConfig)) {
+    return { ...DEFAULT_INNER_THOUGHT_EFFECT_CONFIG };
+  }
+  return {
+    inGain: rawConfig.inGain ?? DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.inGain,
+    outGain: rawConfig.outGain ?? DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.outGain,
+    delays: rawConfig.delays || DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.delays,
+    decays: rawConfig.decays || DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.decays,
+  };
+}
+
 module.exports = {
   SCHEMA_VERSION,
+  LEGACY_INNER_THOUGHT_EFFECT_CONFIG,
+  DEFAULT_INNER_THOUGHT_EFFECT_CONFIG,
+  resolveInnerThoughtEffectConfig,
   parseTimestampToSeconds,
   parseTimeToSec,
   formatTime,

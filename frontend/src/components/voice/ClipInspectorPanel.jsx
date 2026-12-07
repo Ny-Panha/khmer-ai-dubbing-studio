@@ -5,7 +5,7 @@ import {
   Mic, Edit3, Sparkles, Loader2, Scissors, CheckCircle2,
   Volume2, VolumeX, RefreshCw, Trash2, AlertCircle, Pause,
   Copy, Check, User, UserCheck, Play, Film, MessageSquare,
-  ChevronLeft, ChevronRight
+  ChevronLeft, ChevronRight, Zap
 } from 'lucide-react';
 import { verifiedDialogueGender, shouldSkipNonSpeechTts, getNonSpeechLabel } from '../../utils/translationQuality';
 import { retranslateSegmentApi } from '../../services/api';
@@ -38,6 +38,7 @@ export default function ClipInspectorPanel({
   onClipVoiceChange,
   pendingVoiceSwitches = null,
   onClipSpeedChange,
+  onAutoFitSegment = null,
   settings,
   playingSegmentId,
   onPlaySegmentAudio,
@@ -1298,27 +1299,54 @@ export default function ClipInspectorPanel({
         };
         return (
           <div style={{ padding: '9px 10px', background: 'var(--bg-secondary-panel)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--border-subtle)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 6 }}>
               <span style={{ fontSize: '12px', color: 'var(--text-secondary)', fontWeight: 600 }}>
                 ល្បឿន (Speed)
               </span>
-              <span
-                data-testid="clip-speed-badge"
-                style={{
-                  fontFamily: 'var(--font-mono)',
-                  fontVariantNumeric: 'tabular-nums',
-                  fontSize: '11.5px',
-                  color: 'var(--primary-accent)',
-                  background: 'rgba(56, 189, 248, 0.12)',
-                  border: '1px solid rgba(56, 189, 248, 0.25)',
-                  padding: '1px 7px',
-                  borderRadius: 'var(--radius-xs)',
-                  fontWeight: 700,
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {displaySpeedNum.toFixed(2)}x · {hasAutoFitSpeed && draftClipSpeed === null ? 'Auto-Fit' : getClipSpeedLabel(displaySpeedNum)}
-              </span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                {onAutoFitSegment && Boolean(selectedSegment.audioUrl || selectedSegment.audioPath || selectedSegment.audioFile) && (
+                  <button
+                    type="button"
+                    data-testid="btn-clip-auto-fit"
+                    disabled={isSpeedBusy || isNonSpeech}
+                    onClick={() => {
+                      setDraftClipSpeed(null);
+                      onAutoFitSegment(targetSegKey, selectedSegmentIndex);
+                    }}
+                    className="btn-secondary"
+                    style={{
+                      minHeight: 22,
+                      padding: '1px 7px',
+                      fontSize: '11px',
+                      borderColor: 'rgba(56, 189, 248, 0.38)',
+                      background: 'rgba(56, 189, 248, 0.12)',
+                      color: 'var(--primary-accent)',
+                      fontWeight: 700,
+                    }}
+                    title="Auto-Fit ឃ្លានេះចូលចន្លោះទំនេរលើ VOICE 1 ដោយស្វ័យប្រវត្តិ (រក្សាចន្លោះដកដង្ហើម ~0.12s)"
+                  >
+                    <Zap size={10} />
+                    <span>Auto-Fit</span>
+                  </button>
+                )}
+                <span
+                  data-testid="clip-speed-badge"
+                  style={{
+                    fontFamily: 'var(--font-mono)',
+                    fontVariantNumeric: 'tabular-nums',
+                    fontSize: '11.5px',
+                    color: 'var(--primary-accent)',
+                    background: 'rgba(56, 189, 248, 0.12)',
+                    border: '1px solid rgba(56, 189, 248, 0.25)',
+                    padding: '1px 7px',
+                    borderRadius: 'var(--radius-xs)',
+                    fontWeight: 700,
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {displaySpeedNum.toFixed(2)}x · {hasAutoFitSpeed && draftClipSpeed === null ? 'Auto-Fit' : getClipSpeedLabel(displaySpeedNum)}
+                </span>
+              </div>
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 7 }}>

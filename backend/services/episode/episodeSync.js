@@ -14,6 +14,7 @@ const {
 } = require('./episodeLocking');
 const {
   isAudioRefForEpisode,
+  quarantineCrossScopeEpisodeAudio,
   preserveSegmentAudioFromDisk,
 } = require('./episodeAudioPreserve');
 const { sanitizeRenderedVideoRefAsync } = require('./episodeHydration');
@@ -135,10 +136,10 @@ async function resolveMergedVideoAndDuration(incEp, diskEp) {
   };
 }
 
-function resolveEpisodeAudioField(incVal, diskVal, episodeId, preserveDiskInvalidation) {
-  const validDisk = isAudioRefForEpisode(diskVal, episodeId) ? diskVal : null;
+function resolveEpisodeAudioField(incVal, diskVal, episodeId, preserveDiskInvalidation, seriesId = null) {
+  const validDisk = isAudioRefForEpisode(diskVal, episodeId, seriesId) ? diskVal : null;
   if (preserveDiskInvalidation) return validDisk;
-  if (incVal && isAudioRefForEpisode(incVal, episodeId)) return incVal;
+  if (incVal && isAudioRefForEpisode(incVal, episodeId, seriesId)) return incVal;
   return validDisk;
 }
 
@@ -156,36 +157,61 @@ function computeDiskAudioPreservationFlags(diskEp, incUpdatedAt, diskUpdatedAt) 
   return { preserveInvalidation, preserveOutdated };
 }
 
-function resolveMergedAudioAndStatus(incEp, diskEp, incUpdatedAt, diskUpdatedAt, resolvedScriptData, resolvedStatus, resolvedRenderedVideo) {
+function resolveMergedAudioAndStatus(incEp, diskEp, incUpdatedAt, diskUpdatedAt, resolvedScriptData, resolvedStatus, resolvedRenderedVideo, seriesId = null) {
   const { preserveInvalidation, preserveOutdated } = computeDiskAudioPreservationFlags(diskEp, incUpdatedAt, diskUpdatedAt);
-  const audioGenerated = preserveInvalidation ? false : Boolean(incEp.audioGenerated || diskEp.audioGenerated);
+  const isIncomingExplicitInvalidation = Boolean(
+    incUpdatedAt > diskUpdatedAt &&
+    incEp.audioOutdated === true &&
+    incEp.audioGenerated === false
+  );
+  const audioGenerated = (preserveInvalidation || isIncomingExplicitInvalidation)
+    ? false
+    : Boolean(incEp.audioGenerated || diskEp.audioGenerated);
 
   let status = resolvedStatus || diskEp.status;
   if (status === 'completed' && !resolvedRenderedVideo) {
     status = resolveFallbackStatusAfterRenderCleared(audioGenerated, resolvedScriptData, incEp, diskEp);
   }
 
-  const audioOutdated = (preserveInvalidation || preserveOutdated)
+  const audioOutdated = (preserveInvalidation || preserveOutdated || isIncomingExplicitInvalidation)
     ? true
     : Boolean(incEp.audioOutdated !== undefined ? incEp.audioOutdated : diskEp.audioOutdated);
 
   return {
     status,
-    fullAudioUrl: resolveEpisodeAudioField(incEp.fullAudioUrl, diskEp.fullAudioUrl, diskEp.id, preserveInvalidation),
-    fullAudioPath: resolveEpisodeAudioField(incEp.fullAudioPath, diskEp.fullAudioPath, diskEp.id, preserveInvalidation),
+    fullAudioUrl: isIncomingExplicitInvalidation
+      ? null
+      : resolveEpisodeAudioField(incEp.fullAudioUrl, diskEp.fullAudioUrl, diskEp.id, preserveInvalidation, seriesId),
+    fullAudioPath: isIncomingExplicitInvalidation
+      ? null
+      : resolveEpisodeAudioField(incEp.fullAudioPath, diskEp.fullAudioPath, diskEp.id, preserveInvalidation, seriesId),
     audioGenerated,
-    hasAudio: preserveInvalidation ? false : Boolean(incEp.hasAudio || diskEp.hasAudio),
+    hasAudio: (preserveInvalidation || isIncomingExplicitInvalidation)
+      ? false
+      : Boolean(incEp.hasAudio || diskEp.hasAudio),
     audioOutdated,
   };
 }
 
 function resolveVideoClipsMerge(incEp, diskEp) {
   const incClips = Array.isArray(incEp.videoClips) ? incEp.videoClips : null;
+  const diskClips = Array.isArray(diskEp.videoClips) ? diskEp.videoClips : [];
   const incClipsAt = Number(incEp.videoClipsUpdatedAt || 0);
   const diskClipsAt = Number(diskEp.videoClipsUpdatedAt || 0);
-  const useInc = Boolean(incClips && incClipsAt >= diskClipsAt);
+  const incEmptyUnhydrated = Boolean(
+    incEp.isSummary ||
+    (incClips && incClips.length === 0 && !incEp.videoClipsExplicitClear && diskClips.length > 0 && incClipsAt <= diskClipsAt)
+  );
+  let useInc = false;
+  if (incClips && !incEmptyUnhydrated) {
+    if (incClipsAt > diskClipsAt) {
+      useInc = true;
+    } else if (incClipsAt === diskClipsAt) {
+      useInc = !(diskClipsAt > 0 && diskClips.length > 0);
+    }
+  }
   return {
-    videoClips: useInc ? incClips : (diskEp.videoClips || incClips || []),
+    videoClips: useInc ? incClips : (diskClips.length > 0 ? diskClips : (incClips || [])),
     videoClipsUpdatedAt: useInc ? incClipsAt : diskClipsAt,
   };
 }
@@ -208,7 +234,14 @@ function resolveMergedTimelineFields(incEp, diskEp) {
   };
 }
 
-async function mergeSingleEpisodeForSync(incEp, diskEp, projectsDir) {
+function sanitizeSyncedMediaEpisode(ep, seriesId) {
+  if (!ep || typeof ep !== 'object') return ep;
+  if (!seriesId && !ep.id) return ep;
+  quarantineCrossScopeEpisodeAudio(ep, ep.id || null, seriesId);
+  return ep;
+}
+
+async function mergeSingleEpisodeForSync(incEp, diskEp, projectsDir, seriesId = incEp?.seriesId || diskEp?.seriesId || null) {
   const incUpdatedAt = Number(incEp?.scriptData?.updatedAt || 0);
   const diskUpdatedAt = Number(diskEp?.scriptData?.updatedAt || 0);
 
@@ -216,7 +249,7 @@ async function mergeSingleEpisodeForSync(incEp, diskEp, projectsDir) {
   const renderAndSettings = await resolveMergedRenderedAndSettings(incEp, diskEp, projectsDir);
   const videoFields = await resolveMergedVideoAndDuration(incEp, diskEp);
   const audioAndStatus = resolveMergedAudioAndStatus(
-    incEp, diskEp, incUpdatedAt, diskUpdatedAt, resolvedScriptData, resolvedStatus, renderAndSettings.resolvedRenderedVideo
+    incEp, diskEp, incUpdatedAt, diskUpdatedAt, resolvedScriptData, resolvedStatus, renderAndSettings.resolvedRenderedVideo, seriesId
   );
   const timelineFields = resolveMergedTimelineFields(incEp, diskEp);
 
@@ -228,8 +261,8 @@ async function mergeSingleEpisodeForSync(incEp, diskEp, projectsDir) {
     ...audioAndStatus,
     scriptData: resolvedScriptData,
     generationMode: incEp.generationMode || diskEp.generationMode,
-    bgmAudioUrl: incEp.bgmAudioUrl || diskEp.bgmAudioUrl,
-    cleanBgmPath: incEp.cleanBgmPath || diskEp.cleanBgmPath,
+    bgmAudioUrl: resolveEpisodeAudioField(incEp.bgmAudioUrl, diskEp.bgmAudioUrl, diskEp.id, false, seriesId),
+    cleanBgmPath: resolveEpisodeAudioField(incEp.cleanBgmPath, diskEp.cleanBgmPath, diskEp.id, false, seriesId),
     isDemucsDone: Boolean(incEp.isDemucsDone || diskEp.isDemucsDone),
     hasDemucs: Boolean(incEp.hasDemucs || diskEp.hasDemucs),
     renderedVideo: renderAndSettings.resolvedRenderedVideo,
@@ -241,11 +274,12 @@ async function mergeSingleEpisodeForSync(incEp, diskEp, projectsDir) {
   if (renderAndSettings.resolvedVideoEditSettings) {
     merged.videoEditSettings = renderAndSettings.resolvedVideoEditSettings;
   }
-  return merged;
+  return sanitizeSyncedMediaEpisode(merged, seriesId);
 }
 
-function stripLogoFromNewEpisode(ep) {
-  return ep?.voiceSettings ? { ...ep, voiceSettings: stripLogoSettingsFromObject(ep.voiceSettings) } : ep;
+function stripLogoFromNewEpisode(ep, seriesId = null) {
+  const next = ep?.voiceSettings ? { ...ep, voiceSettings: stripLogoSettingsFromObject(ep.voiceSettings) } : (ep ? { ...ep } : ep);
+  return sanitizeSyncedMediaEpisode(next, seriesId);
 }
 
 async function mergeSeriesEpisodesForSync(incomingWithId, diskEpisodes, projectsDir) {
@@ -253,17 +287,20 @@ async function mergeSeriesEpisodesForSync(incomingWithId, diskEpisodes, projects
   const incomingEpisodes = Array.isArray(incomingWithId.episodes) ? incomingWithId.episodes : [];
   const seenDiskKeys = new Set();
 
+  const seriesScopeId = incomingWithId?.id || null;
   const mergedEpisodes = await Promise.all(incomingEpisodes.map(async (incEp) => {
     const key = sanitizeEpisodeId(incEp?.id);
     const diskEp = diskEpMap.get(key);
-    if (!diskEp) return stripLogoFromNewEpisode(incEp);
+    if (!diskEp) return stripLogoFromNewEpisode(incEp, seriesScopeId);
     seenDiskKeys.add(key);
-    return mergeSingleEpisodeForSync(incEp, diskEp, projectsDir);
+    return mergeSingleEpisodeForSync(incEp, diskEp, projectsDir, seriesScopeId);
   }));
 
   if (!incomingWithId._allowRemoveEpisodes) {
     for (const diskEp of diskEpisodes) {
-      if (!seenDiskKeys.has(sanitizeEpisodeId(diskEp.id))) mergedEpisodes.push(diskEp);
+      if (!seenDiskKeys.has(sanitizeEpisodeId(diskEp.id))) {
+        mergedEpisodes.push(sanitizeSyncedMediaEpisode({ ...diskEp }, seriesScopeId));
+      }
     }
   }
   return mergedEpisodes;
@@ -302,6 +339,10 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
       diskSeries?.videoEditSettings
     );
 
+    const resolvedSeriesOcrRegion = Object.prototype.hasOwnProperty.call(incomingWithId, 'ocrRegion')
+      ? (incomingWithId.ocrRegion || null)
+      : (diskSeries?.ocrRegion || null);
+
     const mergedSeries = {
       ...diskSeries,
       ...incomingWithId,
@@ -309,8 +350,12 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
       genre: incomingWithId.genre || diskSeries?.genre,
       detectedGenre: incomingWithId.detectedGenre || diskSeries?.detectedGenre,
       ...(resolvedSeriesVe ? { videoEditSettings: resolvedSeriesVe } : {}),
+      ...(resolvedSeriesOcrRegion ? { ocrRegion: resolvedSeriesOcrRegion } : {}),
       episodes: mergedEpisodes,
     };
+    if (!resolvedSeriesOcrRegion) {
+      delete mergedSeries.ocrRegion;
+    }
     delete mergedSeries._allowRemoveEpisodes;
 
     return saveSeriesMetadataAsync(mergedSeries, { projectsDir });

@@ -169,6 +169,8 @@ async function runEpisodePipeline({
       startOffsetSec: 0,
       seriesId: safeSeriesId,
       episodeId: safeEpisodeId,
+      videoWidth: mediaAnalysis?.width || null,
+      videoHeight: mediaAnalysis?.height || null,
     }),
     analyzeDialogueAudio({
       videoPath: ingestCtx.videoPath,

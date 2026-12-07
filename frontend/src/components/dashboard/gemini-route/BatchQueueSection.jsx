@@ -37,11 +37,11 @@ export default function BatchQueueSection({
   } = setup;
   const {
     selectedEpIds,
+    selectedTargetEpisodes,
     episodeFilterMode,
-    setEpisodeFilterMode,
     cardStageView,
     stageStatusFilter,
-    setStageStatusFilter,
+    stageCtx,
     stageSummary,
     visibleEpisodeEntries,
     overallStagePercent,
@@ -56,11 +56,14 @@ export default function BatchQueueSection({
     runSingleAutoFitSpeed,
     runSingleAutoCompact,
     queueColRef,
-    scrollQueueToTop,
     toggleSelect,
     handleToggleSidebarStageView,
     handleExitStageFocus,
+    handleChangeStageStatusFilter,
+    handleSelectStageAllEpisodes,
+    handleSelectStageDoneEpisodes,
     handleSelectStageTodoEpisodes,
+    handleClearSelection,
     handleSelectAndShowAllEpisodes,
   } = queueView;
 
@@ -98,7 +101,7 @@ export default function BatchQueueSection({
               fontWeight: 700,
             }}
           >
-            {selectedEpIds.size}/{episodes.length} selected
+            {selectedTargetEpisodes.length}/{episodes.length} selected
           </span>
           {episodeFilterMode === 'incomplete' && (
             <>
@@ -119,7 +122,7 @@ export default function BatchQueueSection({
               <button
                 type="button"
                 data-testid="btn-show-all-episodes"
-                onClick={() => setEpisodeFilterMode('all')}
+                onClick={() => handleChangeStageStatusFilter('all')}
                 style={{
                   padding: '2px 8px',
                   borderRadius: 'var(--radius-xs)',
@@ -149,13 +152,14 @@ export default function BatchQueueSection({
         onSeparationPresetChange={setSeparationPreset}
         cardStageView={cardStageView}
         stageStatusFilter={stageStatusFilter}
-        onChangeStageStatusFilter={(nextFilter) => {
-          setStageStatusFilter(nextFilter);
-          scrollQueueToTop();
-        }}
+        onChangeStageStatusFilter={handleChangeStageStatusFilter}
         stageSummary={stageSummary}
+        stageCtx={stageCtx}
         isBatchExecutionActive={isBatchExecutionActive}
+        onSelectStageAllEpisodes={handleSelectStageAllEpisodes}
+        onSelectStageDoneEpisodes={handleSelectStageDoneEpisodes}
         onSelectStageTodoEpisodes={handleSelectStageTodoEpisodes}
+        onClearStageSelection={handleClearSelection}
         onSelectStageView={handleToggleSidebarStageView}
         onExitStageFocus={handleExitStageFocus}
         openStudioDialog={openStudioDialog}
@@ -200,7 +204,7 @@ export default function BatchQueueSection({
             cardStageView={cardStageView}
             stageStatusFilter={stageStatusFilter}
             stageSummary={stageSummary}
-            setStageStatusFilter={setStageStatusFilter}
+            setStageStatusFilter={handleChangeStageStatusFilter}
             handleSelectAndShowAllEpisodes={handleSelectAndShowAllEpisodes}
           />
         ) : (

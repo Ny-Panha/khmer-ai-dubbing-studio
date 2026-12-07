@@ -1,7 +1,30 @@
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
-const { uploadsDir, safeDecodeURI, isSafeUploadPath, resolveMediaFileAsync } = require("../utils/pathUtils");
+function extractStreamRequestScope(reqRelPath) {
+  const norm = String(reqRelPath || "").replace(/\\/g, "/");
+  const projMatch = norm.match(/(?:^|\/)projects\/([^/]+)(?:\/|$)/i);
+  const epMatch = norm.match(/(?:^|\/)episodes\/([^/]+)(?:\/|$)/i);
+  return {
+    seriesId: projMatch?.[1] || null,
+    episodeId: epMatch?.[1] || null,
+  };
+}
+
+function isResolvedMediaMatchingRequestScope(reqRelPath, resolvedPath) {
+  const reqScope = extractStreamRequestScope(reqRelPath);
+  if (!reqScope.seriesId && !reqScope.episodeId) return true;
+  const resScope = extractStreamRequestScope(safeDecodeURI(String(resolvedPath || "")));
+  if (reqScope.seriesId && (!resScope.seriesId || sanitizeProjectName(resScope.seriesId) !== sanitizeProjectName(reqScope.seriesId))) {
+    return false;
+  }
+  if (reqScope.episodeId && (!resScope.episodeId || sanitizeEpisodeId(resScope.episodeId) !== sanitizeEpisodeId(reqScope.episodeId))) {
+    return false;
+  }
+  return true;
+}
+
+const { uploadsDir, safeDecodeURI, isSafeUploadPath, resolveMediaFileAsync, sanitizeProjectName, sanitizeEpisodeId } = require("../utils/pathUtils");
 
 const router = express.Router();
 
@@ -27,6 +50,7 @@ router.use((req, res, next) => {
   res.setHeader("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length");
   if (req.method === "OPTIONS") {
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    res.setHeader("Access-Control-Max-Age", "86400");
     return res.sendStatus(204);
   }
   next();
@@ -53,14 +77,15 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
   }
   if (!stat || !stat.isFile()) {
     let resolved;
-    try { resolved = await resolveMediaFileAsync(reqRelPath); } catch (err) { return next(err); }
+    const reqScope = extractStreamRequestScope(reqRelPath);
+    try { resolved = await resolveMediaFileAsync(reqRelPath, reqScope); } catch (err) { return next(err); }
     let resolvedStat = null;
     if (resolved) {
       try { resolvedStat = await fs.promises.stat(resolved); } catch (err) {
         if (err.code !== "ENOENT") return next(err);
       }
     }
-    if (resolved && resolvedStat?.isFile()) {
+    if (resolved && resolvedStat?.isFile() && isResolvedMediaMatchingRequestScope(reqRelPath, resolved)) {
       if (!isSafeUploadPath(resolved, uploadsDir)) {
         return res.status(403).send("Forbidden: Access denied");
       }
@@ -230,8 +255,8 @@ router.get("/*", async (req, res, next) => {
   }
 
   let resolved;
-  try { resolved = await resolveMediaFileAsync(reqRelPath); } catch (err) { return next(err); }
-  if (resolved) {
+  try { resolved = await resolveMediaFileAsync(reqRelPath, extractStreamRequestScope(reqRelPath)); } catch (err) { return next(err); }
+  if (resolved && isResolvedMediaMatchingRequestScope(reqRelPath, resolved)) {
     if (!isSafeUploadPath(resolved, uploadsDir)) {
       return res.status(403).send("Forbidden: Access denied");
     }
