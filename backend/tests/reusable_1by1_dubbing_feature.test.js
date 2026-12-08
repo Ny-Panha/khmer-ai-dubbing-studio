@@ -33,6 +33,19 @@ test('Step 1: DubbingRunnerContext keeps ordinary steps sequential and bounds vo
   assert.doesNotMatch(ctx, /window\.(?:confirm|alert)\s*\(/);
 });
 
+test('Batch single-episode runners leave aggregate status ownership to the batch coordinator', () => {
+  const ctx = read(FRONTEND_SRC, 'features', 'dubbing-runner', 'DubbingRunnerContext.jsx');
+  const runners = read(FRONTEND_SRC, 'features', 'dubbing-runner', 'singleEpisodeRunners.js');
+  assert.match(ctx, /const stepExecCtx = \{ \.\.\.originExecCtx, jobToken: token, isBatchRun: true \}/);
+  for (const step of ['translate', 'repair', 'voice', 'clean_bgm', 'autofit', 'compact']) {
+    assert.match(
+      runners,
+      new RegExp(`if \\(!isBatchRun\\) \\{\\s*updateRunnerState\\('${step}'`),
+      `${step} single-episode cleanup must not idle a batch runner`
+    );
+  }
+});
+
 test('Step 1a: voice and Auto-Fit concurrency limits and active-card progress are correctly wired', async () => {
   const { pathToFileURL } = require('node:url');
   const {

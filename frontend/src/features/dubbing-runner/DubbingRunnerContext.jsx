@@ -868,7 +868,7 @@ export function DubbingRunnerProvider({
     // One abort controller + immutable origin payload per (series, step) running job.
     const controller = new AbortController();
     const token = createJobToken();
-    const stepExecCtx = { ...originExecCtx, jobToken: token };
+    const stepExecCtx = { ...originExecCtx, jobToken: token, isBatchRun: true };
     const registryKey = jobKeyFor(targetSeriesId, stepType);
     const liveStatsType = STEP_LIVE_STATS_TYPE[stepType] || null;
     const buildRegistryEntry = (currentEp) => ({

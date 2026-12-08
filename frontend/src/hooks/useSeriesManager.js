@@ -954,9 +954,64 @@ export function useSeriesManager({
     const currentSeq = switchSeriesSeqRef.current;
     isTransitioningRef.current = true;
 
+    const clearWorkspace = () => {
+      const callbacks = callbacksRef.current;
+      if (callbacks.setSelectedVideo) callbacks.setSelectedVideo(null);
+      if (callbacks.setVideoMetadata) callbacks.setVideoMetadata(null);
+      if (callbacks.setScriptData) callbacks.setScriptData(null);
+      if (callbacks.setSpeakerRegistry) callbacks.setSpeakerRegistry({});
+      if (callbacks.setAudioGenerated) callbacks.setAudioGenerated(false);
+      if (callbacks.setAudioOutdated) callbacks.setAudioOutdated(false);
+      if (callbacks.setFullAudioPath) callbacks.setFullAudioPath(null);
+      if (callbacks.setFullAudioUrl) callbacks.setFullAudioUrl(null);
+      if (callbacks.setDuration) callbacks.setDuration(0);
+      if (callbacks.setCurrentTime) callbacks.setCurrentTime(0);
+      if (callbacks.setVideoClips) callbacks.setVideoClips([]);
+      if (callbacks.setRenderedVideo) callbacks.setRenderedVideo(null);
+      if (callbacks.setVideoThumbnails) callbacks.setVideoThumbnails([]);
+      if (callbacks.setMediaAssets) callbacks.setMediaAssets([]);
+      if (callbacks.clearHistory) callbacks.clearHistory();
+      if (callbacks.setLeftTab) callbacks.setLeftTab('media');
+    };
+
+    let targetSeries = (latestSeriesListRef.current || []).find((s) => s.id === targetSeriesId) || null;
+    const resolveTargetEpisode = (series) => {
+      const episodes = Array.isArray(series?.episodes) ? series.episodes : [];
+      const rememberedId = getActiveEpisodeIdForSeries(targetSeriesId);
+      return (rememberedId && episodes.find((episode) => String(episode.id) === String(rememberedId))) ||
+        episodes[0] ||
+        null;
+    };
+    let targetEp = resolveTargetEpisode(targetSeries);
+
+    // Publish the cached workspace before starting network refreshes; server fetches only enrich it.
+    setActiveSeriesId(targetSeriesId);
+    setActiveSeriesIdState(targetSeriesId);
+    activeSeriesIdRef.current = targetSeriesId;
+    if (targetEp) {
+      setActiveEpisodeId(targetEp.id);
+      setActiveEpisodeIdState(targetEp.id);
+      activeEpisodeIdRef.current = targetEp.id;
+      setActiveEpisodeIdForSeries(targetSeriesId, targetEp.id);
+      if (
+        targetEp.isSummary &&
+        !targetEp.video?.videoUrl &&
+        !targetEp.videoFile &&
+        !Array.isArray(targetEp.scriptData?.segments)
+      ) {
+        clearWorkspace();
+      } else {
+        applyEpisodeToWorkspace(targetEp, targetSeriesId);
+      }
+    } else {
+      setActiveEpisodeId(null);
+      setActiveEpisodeIdState(null);
+      activeEpisodeIdRef.current = null;
+      clearWorkspace();
+    }
+
     try {
-      // 2. Resolve and load the target before publishing it as the active workspace.
-      let targetSeries = (latestSeriesListRef.current || []).find((s) => s.id === targetSeriesId);
+      // 2. Refresh the target series and lightweight list while the cached workspace stays usable.
       try {
         const res = await fetch(`/api/series/${encodeURIComponent(targetSeriesId)}?summary=1&includeGlossary=1`);
         const data = await res.json();
@@ -1002,9 +1057,7 @@ export function useSeriesManager({
       activeSeriesIdRef.current = targetSeriesId;
 
       // 3. Remember and restore the last selected episode for target series (not just index 0)
-      const targetEpisodes = Array.isArray(targetSeries?.episodes) ? targetSeries.episodes : [];
-      const rememberedEpId = getActiveEpisodeIdForSeries(targetSeriesId);
-      let targetEp = (rememberedEpId && targetEpisodes.find((e) => String(e.id) === String(rememberedEpId))) || targetEpisodes[0] || null;
+      targetEp = resolveTargetEpisode(targetSeries);
 
       if (targetEp) {
         setActiveEpisodeId(targetEp.id);
@@ -1035,22 +1088,7 @@ export function useSeriesManager({
         setActiveEpisodeId(null);
         setActiveEpisodeIdState(null);
         activeEpisodeIdRef.current = null;
-        if (callbacksRef.current.setSelectedVideo) callbacksRef.current.setSelectedVideo(null);
-        if (callbacksRef.current.setVideoMetadata) callbacksRef.current.setVideoMetadata(null);
-        if (callbacksRef.current.setScriptData) callbacksRef.current.setScriptData(null);
-        if (callbacksRef.current.setSpeakerRegistry) callbacksRef.current.setSpeakerRegistry({});
-        if (callbacksRef.current.setAudioGenerated) callbacksRef.current.setAudioGenerated(false);
-        if (callbacksRef.current.setAudioOutdated) callbacksRef.current.setAudioOutdated(false);
-        if (callbacksRef.current.setFullAudioPath) callbacksRef.current.setFullAudioPath(null);
-        if (callbacksRef.current.setFullAudioUrl) callbacksRef.current.setFullAudioUrl(null);
-        if (callbacksRef.current.setDuration) callbacksRef.current.setDuration(0);
-        if (callbacksRef.current.setCurrentTime) callbacksRef.current.setCurrentTime(0);
-        if (callbacksRef.current.setVideoClips) callbacksRef.current.setVideoClips([]);
-        if (callbacksRef.current.setRenderedVideo) callbacksRef.current.setRenderedVideo(null);
-        if (callbacksRef.current.setVideoThumbnails) callbacksRef.current.setVideoThumbnails([]);
-        if (callbacksRef.current.setMediaAssets) callbacksRef.current.setMediaAssets([]);
-        if (callbacksRef.current.clearHistory) callbacksRef.current.clearHistory();
-        if (callbacksRef.current.setLeftTab) callbacksRef.current.setLeftTab('media');
+        clearWorkspace();
       }
     } finally {
       setTimeout(() => {

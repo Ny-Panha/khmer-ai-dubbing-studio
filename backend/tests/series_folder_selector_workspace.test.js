@@ -71,6 +71,9 @@ describe('Global Series Folder Selector with isolated multi-series workspaces', 
 
   it('4. useSeriesManager.js: Saves workspace snapshot and restores remembered episode on switch', () => {
     const src = fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/useSeriesManager.js'), 'utf8');
+    const switchStart = src.indexOf('const handleSwitchSeries = useCallback');
+    const switchEnd = src.indexOf('// 2. Create and switch to a new episode', switchStart);
+    const switchBody = src.slice(switchStart, switchEnd);
 
     assert.ok(
       src.includes('switchSeriesSeqRef'),
@@ -91,6 +94,11 @@ describe('Global Series Folder Selector with isolated multi-series workspaces', 
     assert.ok(
       src.includes('if (switchSeriesSeqRef.current !== currentSeq) return;'),
       'Must discard stale server responses if user switched series again rapidly'
+    );
+    assert.ok(
+      switchBody.indexOf('setActiveSeriesIdState(targetSeriesId)') >= 0 &&
+      switchBody.indexOf('setActiveSeriesIdState(targetSeriesId)') < switchBody.indexOf('await fetch('),
+      'Must publish the cached target series before awaiting network refreshes'
     );
   });
 

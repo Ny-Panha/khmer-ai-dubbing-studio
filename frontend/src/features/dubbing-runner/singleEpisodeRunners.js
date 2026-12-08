@@ -48,7 +48,7 @@ async function hydrateSingleEpisodeIfNeeded(ep, seriesId, { needVideo = false, n
  * Skips immediately if episode already has script and options.force is not set (NO repair, NO TTS here).
  */
 export async function runSingleTranslate(ep, options = {}, signal = null, ctx = {}) {
-  const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive } = ctx;
+  const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, isBatchRun = false } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
   ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true });
@@ -324,7 +324,9 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
   return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
 } finally {
   markEpisodeInactive(ep.id);
-  updateRunnerState('translate', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));
+  if (!isBatchRun) {
+    updateRunnerState('translate', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));
+  }
   }
 }
 
@@ -339,6 +341,7 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
     setRunnerLiveStats = () => {},
     markEpisodeActive = () => {},
     markEpisodeInactive = () => {},
+    isBatchRun = false,
   } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const norm = normalizeDubbingOptions(ep, 'repair', options, { activeSeries, seriesId: originSeriesId });
@@ -635,7 +638,9 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
     return createStepResult({ status: STEP_STATUS.FAILED, error: errMsg, success: false });
   } finally {
     markEpisodeInactive(ep.id);
-    updateRunnerState('repair', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));
+    if (!isBatchRun) {
+      updateRunnerState('repair', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));
+    }
   }
 }
 
@@ -655,6 +660,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     setRunnerLiveStats,
     markEpisodeActive,
     markEpisodeInactive,
+    isBatchRun = false,
   } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const norm = normalizeDubbingOptions(ep, 'voice', options, { activeSeries, seriesId: originSeriesId });
@@ -961,7 +967,9 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   } finally {
     if (pollTimer) pollTimer();
     markEpisodeInactive(ep.id);
-    updateRunnerState('voice', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));
+    if (!isBatchRun) {
+      updateRunnerState('voice', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));
+    }
   }
 }
 
@@ -1137,7 +1145,7 @@ async function waitForSeparationLockClear({
  * 3. Clean BGM (Demucs AI Vocal Separation) for a Single Episode
  */
 export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {}) {
-  const { activeSeries, seriesId: originSeriesId, refreshSeries, patchEpisode, refreshEpisode, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive } = ctx;
+  const { activeSeries, seriesId: originSeriesId, refreshSeries, patchEpisode, refreshEpisode, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, isBatchRun = false } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
   ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true });
@@ -1634,7 +1642,9 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     return createStepResult({ status: STEP_STATUS.COMPLETED, data: sepRes });
   } finally {
     markEpisodeInactive(ep.id);
-    updateRunnerState('clean_bgm', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));
+    if (!isBatchRun) {
+      updateRunnerState('clean_bgm', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));
+    }
   }
 }
 
@@ -1643,7 +1653,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
  * Keeps consecutive voice clips end-to-end on VOICE 1 (trackRow = 0) with >= 40ms gap and zero word cut-off
  */
 export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx = {}) {
-  const { activeSeries, seriesId: originSeriesId, refreshSeries, patchEpisode, refreshEpisode, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, onInvalidateRenderedPreviewRef } = ctx;
+  const { activeSeries, seriesId: originSeriesId, refreshSeries, patchEpisode, refreshEpisode, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, onInvalidateRenderedPreviewRef, isBatchRun = false } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const seriesId = originSeriesId || activeSeries?.id || ep.seriesId || 'drama_project';
   const epId = ep.id;
@@ -1775,11 +1785,13 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
     return createStepResult({ status: STEP_STATUS.FAILED, error: err.message });
   } finally {
     markEpisodeInactive(epId);
-    updateRunnerState('autofit', (prev) => (
-      prev.currentEpId === epId && Number(prev.totalEps || 0) <= 1
-        ? { ...prev, status: 'idle' }
-        : prev
-    ));
+    if (!isBatchRun) {
+      updateRunnerState('autofit', (prev) => (
+        prev.currentEpId === epId && Number(prev.totalEps || 0) <= 1
+          ? { ...prev, status: 'idle' }
+          : prev
+      ));
+    }
   }
 }
 
@@ -1788,7 +1800,7 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
  * Calls /api/dubbing/retranslate-all in chunks of 25 segments with style='compact'.
  */
 export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx = {}) {
-  const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, refreshSeries, patchEpisode, refreshEpisode } = ctx;
+  const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, refreshSeries, patchEpisode, refreshEpisode, isBatchRun = false } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
   ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needSegments: true });
@@ -1936,6 +1948,8 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
     return createStepResult({ status: STEP_STATUS.FAILED, error: err.message });
   } finally {
     markEpisodeInactive(epId);
-    updateRunnerState('compact', (prev) => (prev.currentEpId === epId ? { ...prev, status: 'idle' } : prev));
+    if (!isBatchRun) {
+      updateRunnerState('compact', (prev) => (prev.currentEpId === epId ? { ...prev, status: 'idle' } : prev));
+    }
   }
 }
