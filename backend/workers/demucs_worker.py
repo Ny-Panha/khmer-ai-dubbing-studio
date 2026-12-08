@@ -219,6 +219,34 @@ def parse_args():
     return parser.parse_args()
 
 
+def prepare_timeline_aligned_input_wav(audio_path, temp_work_dir, sample_rate=44100, num_channels=2):
+    """
+    Pre-extract non-WAV inputs (e.g., HE-AACv2 MP4s with sparse/VFR audio PTS gaps)
+    into a timeline-aligned PCM WAV using `aresample=async=1:first_pts=0` so Demucs
+    preserves exact lip-sync and duration parity with the container timeline.
+    """
+    ext = os.path.splitext(audio_path)[1].lower()
+    if ext == ".wav":
+        return audio_path
+    ffmpeg_bin = os.environ.get("FFMPEG_PATH") or shutil.which("ffmpeg") or "ffmpeg"
+    base_name = os.path.splitext(os.path.basename(audio_path))[0]
+    aligned_wav = os.path.join(temp_work_dir, f"{base_name}.wav")
+    cmd = [
+        ffmpeg_bin, "-y", "-v", "error",
+        "-i", audio_path,
+        "-map", "0:a:0", "-vn",
+        "-af", "aresample=async=1:first_pts=0",
+        "-ar", str(sample_rate),
+        "-ac", str(num_channels),
+        "-acodec", "pcm_s16le",
+        aligned_wav,
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if res.returncode == 0 and os.path.exists(aligned_wav) and os.path.getsize(aligned_wav) > 4096:
+        return aligned_wav
+    return audio_path
+
+
 def get_audio_duration(file_path):
     """Retrieves audio duration in seconds via ffprobe"""
     try:
@@ -405,6 +433,7 @@ def load_aligned_original_audio(audio_path, sample_rate, num_channels, sample_co
         decoded = subprocess.run(
             [
                 ffmpeg_bin, "-v", "error", "-i", audio_path, "-map", "0:a:0", "-vn",
+                "-af", "aresample=async=1:first_pts=0",
                 "-ar", str(sample_rate), "-ac", str(num_channels), "-f", "f32le", "pipe:1",
             ],
             stdout=subprocess.PIPE,
@@ -1380,6 +1409,7 @@ def main():
 
     try:
         base_name = os.path.splitext(os.path.basename(input_audio))[0]
+        aligned_input_audio = prepare_timeline_aligned_input_wav(input_audio, temp_work_dir)
         demucs_out_folder = os.path.join(temp_work_dir, args.model, base_name)
         os.makedirs(demucs_out_folder, exist_ok=True)
         src_vocals = os.path.join(demucs_out_folder, "vocals.wav")
@@ -1458,7 +1488,7 @@ def main():
                 cmd.insert(cmd.index("--shifts"), "--two-stems=vocals")
             if cli_segment is not None:
                 cmd.extend(["--segment", str(cli_segment)])
-            cmd.extend(["-o", temp_work_dir, input_audio])
+            cmd.extend(["-o", temp_work_dir, aligned_input_audio])
 
             demucs_env = os.environ.copy()
             demucs_env["PYTHONUNBUFFERED"] = "1"

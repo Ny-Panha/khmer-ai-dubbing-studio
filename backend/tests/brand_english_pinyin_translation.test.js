@@ -166,6 +166,11 @@ test('6. Pure Pinyin character-name callouts and pure Brand/Tech short cues pass
     ['林峰！', 'Lin Feng!'],
     ['章菁菁？', 'Zhang Jingjing?'],
     ['欧阳靖宇', 'Ouyang Jingyu'],
+    ['灿灿', 'Can Can'],
+    ['灿灿！', 'Can Can!'],
+    ['曼曼', 'Man Man'],
+    ['彬彬', 'Bin Bin'],
+    ['灿灿啊', 'Can Can អើយ!'],
     ['沈念，沈念！', 'Shen Nian, Shen Nian!'],
     ['微信', 'WeChat'],
     ['无线网', 'WiFi'],
@@ -175,7 +180,10 @@ test('6. Pure Pinyin character-name callouts and pure Brand/Tech short cues pass
   for (const [cn, km] of validPureLatinCases) {
     const res = validateKhmerTranslationQuality(km, cn);
     assert.equal(res.valid, true, `Expected VALID pure-Latin cue "${km}" for "${cn}", got ${res.code}: ${res.reason}`);
+    assert.deepEqual(findDisallowedLatinWords(km, cn), []);
+    assert.equal(isValidPureAllowedLatinCue(km, cn), true);
   }
+  assert.deepEqual(findDisallowedLatinWords('Can Can!', ''), [], 'Identical Pinyin names are allowed without source text');
 
   // Must still reject romanized sentences, disallowed English/Romanized Khmer, and long lines without Khmer
   const rejectedCases = [
@@ -184,6 +192,9 @@ test('6. Pure Pinyin character-name callouts and pure Brand/Tech short cues pass
     ['快去叫医生来救人', 'Lin Feng', 'NO_KHMER_LETTERS_FOR_DIALOGUE'],
     ['你好', 'Hello', 'NO_KHMER_LETTERS_FOR_DIALOGUE'],
     ['哥哥', 'Bong', 'NO_KHMER_LETTERS_FOR_DIALOGUE'],
+    ['你来了', 'You Can មកទីនេះ។', 'FOREIGN_LATIN_LEAK'],
+    ['她跑了', 'She Ran មកហើយ។', 'FOREIGN_LATIN_LEAK'],
+    ['没有男人', 'No Man មកទីនេះ។', 'FOREIGN_LATIN_LEAK'],
   ];
   for (const [cn, km, expectedCode] of rejectedCases) {
     const res = validateKhmerTranslationQuality(km, cn);
@@ -212,6 +223,22 @@ test('7. Frontend ESM translationQuality.js matches Backend CommonJS 100% (Brand
     path.resolve(__dirname, '../../frontend/src/utils/translationQuality.js')
   ).href;
   const fe = await import(frontendTqUrl);
+  const reduplicatedNicknameCases = [
+    ['灿灿', 'Can Can'],
+    ['灿灿！', 'Can Can!'],
+    ['曼曼', 'Man Man'],
+    ['彬彬', 'Bin Bin'],
+  ];
+  for (const [cn, km] of reduplicatedNicknameCases) {
+    const backendResult = validateKhmerTranslationQuality(km, cn);
+    const frontendResult = fe.validateKhmerTranslationQuality(km, cn);
+    assert.equal(backendResult.valid, true, `Backend rejected reduplicated nickname "${km}"`);
+    assert.equal(frontendResult.valid, true, `Frontend rejected reduplicated nickname "${km}"`);
+    assert.notEqual(backendResult.code, 'NO_KHMER_LETTERS_FOR_DIALOGUE');
+    assert.notEqual(backendResult.code, 'FOREIGN_LATIN_LEAK');
+    assert.equal(isValidPureAllowedLatinCue(km, cn), true);
+    assert.equal(fe.isValidPureAllowedLatinCue(km, cn), true);
+  }
 
   // Exact Brand/Tech whitelist parity
   assert.deepEqual(
@@ -238,12 +265,20 @@ test('7. Frontend ESM translationQuality.js matches Backend CommonJS 100% (Brand
     ['真以为我陈振峰怕了你们大江分局吗', 'ស្មានថាយើង Chen Zhenfeng ខ្លាចសាខា Dajiang ពួកឯងមែនទេ?'],
     ['沈念', 'Shen Nian!'],
     ['沈念', 'Shen Nian...'],
+    ['灿灿', 'Can Can'],
+    ['灿灿！', 'Can Can!'],
+    ['曼曼', 'Man Man'],
+    ['彬彬', 'Bin Bin'],
+    ['灿灿啊', 'Can Can អើយ!'],
     ['微信', 'WeChat'],
     ['无线网', 'WiFi'],
     ['你加一下我的微信', 'បន្ថែម WeChat ខ្ញុំផង។'],
     ['你好吗', 'Ni Hao Ma'],
     ['你好世界', 'Hello world ខ្ញុំមកដល់ហើយ។'],
     ['有事', 'មានរឿង Koman។'],
+    ['你来了', 'You Can មកទីនេះ។'],
+    ['她跑了', 'She Ran មកហើយ។'],
+    ['没有男人', 'No Man មកទីនេះ។'],
     ['林峰你好', 'សួស្ដី Lin Feng បងប្រុស bong!'],
     ['总不会错的', 'σίγουρα មិនខុសទេ!'],
   ];

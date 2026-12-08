@@ -412,10 +412,10 @@ export function useVideoPlayback({
           // CRITICAL INVARIANT:
           // 1. NEVER seek backward during forward playback (nextSrcStart <= srcNow)! That causes infinite loops.
           // 2. Only seek forward if next clip (including Gap) has a genuine forward jump (>0.15s in source media).
-          // 3. Contiguous clips (difference <= 0.15s) flow naturally through HTML5 video decoder with zero seek/stutter.
+          // 3. Contiguous clips (difference <= 0.25s) flow naturally through HTML5 video decoder with zero seek/stutter.
           // 4. Never pre-advance activeClipIdxRef before srcNow actually reaches nextSrcStart/sEnd — advancing 30ms early
           //    causes offset = Math.max(0, srcNow - nextSrcStart) to jump +30ms forward and stall for 2 frames at every boundary!
-          const jumpTol = Math.max(0.15, 0.15 * activeRate);
+          const jumpTol = Math.max(0.25, 0.15 * activeRate);
           if (nextSrcStart > srcNow + jumpTol && !v.seeking) {
             const seekNowMs = performance.now();
             if (seekNowMs - lastTransitionSeekMsRef.current >= 120) {

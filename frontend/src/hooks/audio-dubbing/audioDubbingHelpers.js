@@ -9,7 +9,9 @@ import {
   normalizeVoiceSpeedKey,
   isFilenameCompatibleWithVoice,
 } from '../../utils/voiceCacheUtils';
-import { isSegmentMuted, getSegmentKhmerText } from '../../utils/canonicalSchemas';
+import { recomputeSegmentAudioOverrun } from '../../utils/audioSyncUtils.js';
+import { getSegmentKhmerText } from '../../utils/canonicalSchemas';
+export { recomputeSegmentAudioOverrun };
 
 export const FALLBACK_VOICE_CATALOG = {
   provider: 'edge-tts',
@@ -356,21 +358,6 @@ export function resolveSegmentRawAudioFields(seg, targetVoiceId) {
     rawAudioFile: matches ? seg.rawAudioFile : null,
     rawVoiceId: matches ? seg.rawVoiceId : null,
   };
-}
-
-export function recomputeSegmentAudioOverrun(segment, segments, index, fallbackStartSec = 0) {
-  const segmentStart = Number(segment.audioStartSec ?? segment.startSec ?? fallbackStartSec);
-  const segmentEnd = Number(segment.audioEndSec);
-  const nextSpoken = segments.slice(index + 1).find((item) => {
-    if (!item || isSegmentMuted(item)) return false;
-    return Boolean(firstTruthy(item.audioUrl, item.audioPath, item.audioFile) || Number(item.audioDurationSec) > 0);
-  });
-  const nextStart = nextSpoken ? Number(nextSpoken.audioStartSec ?? nextSpoken.startSec) : NaN;
-  const hasNextSlot = Number.isFinite(nextStart) && nextStart > segmentStart + 0.15;
-  if (hasNextSlot) return segmentEnd > nextStart - 0.04;
-  const endSecNum = Number(segment.endSec);
-  const slotEnd = Number.isFinite(endSecNum) ? endSecNum + 0.05 : segmentEnd;
-  return segmentEnd > slotEnd;
 }
 
 function isDeliveryVoiceCompatible(variant, activeVoiceId) {

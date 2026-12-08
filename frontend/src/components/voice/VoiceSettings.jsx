@@ -13,7 +13,10 @@ import AudioDuckingPanel from './AudioDuckingPanel';
 import ExportSettingsPanel from './ExportSettingsPanel';
 import { resolveEpisodeBgmForPreset } from '../dashboard/geminiRouteHelpers';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
+import { DubbingStepButton } from '../../features/dubbing-runner';
 import './VoiceSettings.css';
+
+const LIVE_INSPECTOR_FOLLOW_THROTTLE_MS = 120;
 
 function isTypingInInspectorElement() {
   const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
@@ -130,6 +133,12 @@ export default function VoiceSettings({
   const lastLiveSegIdRef = useRef(null);
   const lastLiveTimeRef = useRef(currentTime);
   const liveFollowSkippedWhileTypingRef = useRef(false);
+  const liveFollowUpdateRef = useRef({
+    timeout: null,
+    pendingSegId: null,
+    hasPending: false,
+    lastCommittedAt: 0,
+  });
 
   useEffect(() => {
     if (!isPlaying && Number.isFinite(currentTime)) {
@@ -143,6 +152,11 @@ export default function VoiceSettings({
 
   // If user explicitly clicks a different segment, sync live follow state immediately
   useEffect(() => {
+    const pendingUpdate = liveFollowUpdateRef.current;
+    if (pendingUpdate.timeout !== null) clearTimeout(pendingUpdate.timeout);
+    pendingUpdate.timeout = null;
+    pendingUpdate.pendingSegId = null;
+    pendingUpdate.hasPending = false;
     if (isPlaying) {
       lastLiveSegIdRef.current = selectedSegmentId;
       setLivePlaybackSegId(selectedSegmentId);
@@ -158,12 +172,44 @@ export default function VoiceSettings({
   useEffect(() => {
     liveFollowBoundsRef.current = null;
     liveFollowSkippedWhileTypingRef.current = false;
+    const followUpdate = liveFollowUpdateRef.current;
     if (!isPlaying) {
       lastLiveSegIdRef.current = null;
       setLivePlaybackSegId(null);
       return undefined;
     }
     if (typeof subscribePlayhead !== 'function') return undefined;
+    followUpdate.lastCommittedAt = 0;
+
+    const commitInspectorFollow = (segKey) => {
+      if (followUpdate.timeout !== null) clearTimeout(followUpdate.timeout);
+      followUpdate.timeout = null;
+      followUpdate.pendingSegId = null;
+      followUpdate.hasPending = false;
+      followUpdate.lastCommittedAt = performance.now();
+      startTransition(() => {
+        setLivePlaybackSegId(segKey);
+      });
+    };
+
+    const scheduleInspectorFollow = (segKey) => {
+      followUpdate.pendingSegId = segKey;
+      followUpdate.hasPending = true;
+      const elapsed = performance.now() - followUpdate.lastCommittedAt;
+      const waitMs = followUpdate.lastCommittedAt === 0
+        ? 0
+        : Math.max(0, LIVE_INSPECTOR_FOLLOW_THROTTLE_MS - elapsed);
+
+      if (waitMs === 0) {
+        commitInspectorFollow(segKey);
+      } else if (followUpdate.timeout === null) {
+        followUpdate.timeout = setTimeout(() => {
+          if (followUpdate.hasPending) {
+            commitInspectorFollow(followUpdate.pendingSegId);
+          }
+        }, waitMs);
+      }
+    };
 
     const syncInspectorAtTime = (liveTime, { force = false } = {}) => {
       if (!Number.isFinite(liveTime)) return;
@@ -199,9 +245,7 @@ export default function VoiceSettings({
 
       liveFollowSkippedWhileTypingRef.current = false;
       lastLiveSegIdRef.current = segKey;
-      startTransition(() => {
-        setLivePlaybackSegId(segKey);
-      });
+      scheduleInspectorFollow(segKey);
     };
 
     if (Number.isFinite(lastLiveTimeRef.current)) {
@@ -234,6 +278,10 @@ export default function VoiceSettings({
 
     return () => {
       unsubscribe?.();
+      if (followUpdate.timeout !== null) clearTimeout(followUpdate.timeout);
+      followUpdate.timeout = null;
+      followUpdate.pendingSegId = null;
+      followUpdate.hasPending = false;
       if (focusOutTimer) clearTimeout(focusOutTimer);
       if (typeof document !== 'undefined') {
         document.removeEventListener('focusout', handleFocusOut);
@@ -1338,6 +1386,19 @@ export default function VoiceSettings({
         {/* TAB 2: Character Voice Mapping + Audio Mixing / Ducking */}
         {inspectorTab === 'audio' && (
           <>
+            {activeEpisode && (
+              <div
+                className="inspector-card-group"
+                style={{ padding: '8px', display: 'flex', justifyContent: 'flex-end' }}
+              >
+                <DubbingStepButton
+                  step="voice"
+                  episodes={[activeEpisode]}
+                  variant="pill"
+                  setupOptions={{ voiceId: settings?.voiceId || activeEpisode?.voiceSettings?.voiceId }}
+                />
+              </div>
+            )}
             <div className="inspector-card-group" data-testid="inspector-character-mapping-card">
               <button
                 type="button"

@@ -1163,3 +1163,283 @@ test('runRepairBrokenSegmentsJob: forwards FOREIGN_LATIN_LEAK rejectionReason to
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('runRepairBrokenSegmentsJob: single-line rescue runs 2nd corrective attempt when 1st single-line attempt rejects with FOREIGN_LATIN_LEAK (e.g. Coltons Grand)', async () => {
+  const { tmpRoot, projectsDir } = makeTempProjectsDir();
+  const seriesId = 'series_ep6_hotel_loanword';
+  const episodeId = 'ep_6';
+  const seriesDir = path.join(projectsDir, seriesId);
+  const epAudioDir = path.join(seriesDir, 'episodes', episodeId, 'audio');
+  fs.mkdirSync(epAudioDir, { recursive: true });
+
+  const healthyAudio = path.join(epAudioDir, 'seg_1.mp3');
+  fs.writeFileSync(healthyAudio, Buffer.from('HEALTHY_AUDIO'));
+
+  const seriesPayload = {
+    id: seriesId,
+    episodes: [
+      {
+        id: episodeId,
+        episodeNumber: 6,
+        title: 'EP6',
+        scriptData: {
+          hasScript: true,
+          segments: [
+            {
+              id: 1,
+              startSec: 0,
+              endSec: 2,
+              chineseText: '有什么不合适的',
+              khmerText: 'មានអីមិនសម?',
+              khmerTranslatedText: 'មានអីមិនសម?',
+              audioPath: healthyAudio,
+              audioFile: 'seg_1.mp3',
+              audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/seg_1.mp3`,
+              ttsStatus: 'ready',
+              audioGenerated: true,
+            },
+            {
+              id: 7,
+              startSec: 10.6,
+              endSec: 12.2,
+              chineseText: '明天晚上去科尔顿大饭店',
+              khmerText: '',
+              khmerTranslatedText: '',
+              userOverridden: true,
+              audioUrl: null,
+              ttsStatus: 'empty_text',
+            },
+          ],
+        },
+      },
+    ],
+  };
+  fs.writeFileSync(path.join(seriesDir, 'series.json'), JSON.stringify(seriesPayload, null, 2));
+
+  const singleAttemptReasons = [];
+  let callIdx = 0;
+  const queue = new ProductionJobQueue({ maxConcurrency: 1, baseUploadsDir: tmpRoot });
+  queue.workerHandler = async (job, signal) =>
+    runRepairBrokenSegmentsJob(job, {
+      projectsDir,
+      baseUploadsDir: tmpRoot,
+      queue,
+      signal,
+      enableInJobRetry: true,
+      translateBatchFn: async (lines, meta) => {
+        callIdx++;
+        if (meta?.isSingleLine) {
+          singleAttemptReasons.push({ attempt: meta.singleAttempt, reason: lines[0]?.rejectionReason || '' });
+          if (meta.singleAttempt === 0) {
+            return [{ id: 7, khmerText: 'យប់ស្អែកទៅសណ្ឋាគារ Colton' }];
+          }
+          return [{ id: 7, khmerText: 'យប់ស្អែកទៅសណ្ឋាគារកូលតុន។' }];
+        }
+        return [{ id: 7, khmerText: 'យប់ស្អែកទៅសណ្ឋាគារ Coltons Grand' }];
+      },
+      generateBatchTtsFn: async (subset, audioDir) =>
+        subset.map((seg) => {
+          const outFile = path.join(audioDir, `ep6_${seg.id}.mp3`);
+          fs.writeFileSync(outFile, Buffer.from(`AUDIO_${seg.id}`));
+          return {
+            ...seg,
+            audioPath: outFile,
+            audioFile: path.basename(outFile),
+            audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/${path.basename(outFile)}`,
+            ttsStatus: 'ready',
+            audioGenerated: true,
+          };
+        }),
+      syncNarrationFn: async (_segs, fullAudioPath) => {
+        fs.writeFileSync(fullAudioPath, Buffer.from('MASTER_EP6'));
+      },
+    });
+
+  try {
+    const { jobData } = queue.enqueueJob({
+      seriesId,
+      episodeId,
+      mode: 'repair_broken',
+      totalSegments: 1,
+      config: { isRepairBroken: true },
+      baseUploadsDir: tmpRoot,
+    });
+    await new Promise((r) => setTimeout(r, 250));
+
+    const done = queue.getJob(jobData.jobId);
+    assert.equal(done.status, JOB_STATUS.COMPLETED);
+    assert.equal(done.finalResult.textFixed, 1);
+    assert.equal(done.finalResult.voiceFixed, 1);
+    assert.equal(done.finalResult.remainingCount, 0);
+    assert.equal(callIdx, 4); // initial batch + retry batch + singleAttempt 0 + singleAttempt 1
+    assert.equal(singleAttemptReasons.length, 2);
+    assert.match(singleAttemptReasons[1].reason, /FOREIGN_LATIN_LEAK/);
+
+    const { getSeriesMetadata } = require('../services/episodeService');
+    const hydratedAfter = getSeriesMetadata(seriesId, { forceDisk: true, projectsDir });
+    assert.equal(hydratedAfter.episodes[0].scriptData.segments[1].khmerText, 'យប់ស្អែកទៅសណ្ឋាគារកូលតុន។');
+    assert.equal(hydratedAfter.episodes[0].audioGenerated, true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('runRepairBrokenSegmentsJob: aligns ACKNOWLEDGMENT_GENDER_MISMATCH under manual voice override (EP11 #11) and passes speakerGender to AI', async () => {
+  const { tmpRoot, projectsDir } = makeTempProjectsDir();
+  const seriesId = 'series_repair_ep11_ack';
+  const episodeId = 'ep_11';
+  const seriesDir = path.join(projectsDir, seriesId);
+  const epAudioDir = path.join(seriesDir, 'episodes', episodeId, 'audio');
+  fs.mkdirSync(epAudioDir, { recursive: true });
+
+  const healthyAudio = path.join(epAudioDir, 'seg_1.mp3');
+  fs.writeFileSync(healthyAudio, Buffer.from('FAKE_MP3_OK'));
+
+  const seriesPayload = {
+    id: seriesId,
+    name: 'EP11 Ack Gender Sync Series',
+    episodes: [
+      {
+        id: episodeId,
+        episodeNumber: 11,
+        title: 'Episode 11',
+        scriptData: {
+          hasScript: true,
+          segments: [
+            {
+              id: 1,
+              startSec: 0,
+              endSec: 2,
+              chineseText: '雪姨',
+              khmerText: 'អ្នកមីង',
+              khmerTranslatedText: 'អ្នកមីង',
+              audioPath: healthyAudio,
+              audioFile: 'seg_1.mp3',
+              audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/seg_1.mp3`,
+              ttsStatus: 'ready',
+              audioGenerated: true,
+            },
+            {
+              id: 11,
+              startSec: 28,
+              endSec: 29.2,
+              chineseText: '是',
+              khmerText: 'ចាស។',
+              khmerTranslatedText: 'ចាស។',
+              khmer: 'ចាស។',
+              speaker: 'តួស្រី 1',
+              speakerGender: 'MALE',
+              gender: 'male',
+              voiceGender: 'male',
+              voiceId: 'km-KH-PisethNeural',
+              speakerStatus: 'verified',
+              speakerVerified: true,
+              voiceAssignmentSource: 'manual',
+              userOverridden: true,
+              _failed: true,
+              error: 'Use the verified speaker response or a natural gender-neutral response',
+              audioPath: healthyAudio,
+              audioFile: 'seg_1.mp3',
+              audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/seg_1.mp3`,
+              ttsStatus: 'ready',
+              audioGenerated: true,
+            },
+            {
+              id: 12,
+              startSec: 30,
+              endSec: 31.2,
+              chineseText: '好的',
+              khmerText: '',
+              khmerTranslatedText: '',
+              speaker: 'តួស្រី 1',
+              speakerGender: 'MALE',
+              gender: 'male',
+              voiceGender: 'male',
+              voiceId: 'km-KH-PisethNeural',
+              speakerStatus: 'verified',
+              speakerVerified: true,
+              voiceAssignmentSource: 'manual',
+              userOverridden: true,
+            },
+            {
+              id: 13,
+              startSec: 32,
+              endSec: 33,
+              chineseText: '对',
+              khmerText: 'ចាស។',
+              khmerTranslatedText: 'ចាស។',
+              speaker: 'តួស្រី 1',
+              speakerGender: 'MALE',
+              gender: 'male',
+              voiceGender: 'male',
+              voiceId: 'km-KH-PisethNeural',
+              speakerStatus: 'verified',
+              speakerVerified: true,
+              manualTextOverridden: true,
+              translationSource: 'manual',
+              audioPath: healthyAudio,
+              audioFile: 'seg_1.mp3',
+              audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/seg_1.mp3`,
+              ttsStatus: 'ready',
+              audioGenerated: true,
+            },
+          ],
+        },
+      },
+    ],
+  };
+  fs.writeFileSync(path.join(seriesDir, 'series.json'), JSON.stringify(seriesPayload, null, 2));
+
+  const seenAiLines = [];
+  const queue = new ProductionJobQueue({ maxConcurrency: 1, baseUploadsDir: tmpRoot });
+  queue.workerHandler = async (job, signal) =>
+    runRepairBrokenSegmentsJob(job, {
+      projectsDir,
+      baseUploadsDir: tmpRoot,
+      queue,
+      signal,
+      translateBatchFn: async (lines) => {
+        seenAiLines.push(...lines);
+        return lines.map((l) => ({ id: l.id, khmerText: l.speakerGender === 'male' ? 'បាទ!' : 'ចាស!' }));
+      },
+    });
+
+  try {
+    const { jobData } = queue.enqueueJob({
+      seriesId,
+      episodeId,
+      mode: 'repair_broken',
+      totalSegments: 2,
+      config: { isRepairBroken: true, repairText: true, repairVoice: false, skipTts: true },
+      baseUploadsDir: tmpRoot,
+    });
+    await new Promise((r) => setTimeout(r, 200));
+
+    const done = queue.getJob(jobData.jobId);
+    assert.equal(done.status, JOB_STATUS.COMPLETED);
+    assert.equal(done.finalResult.textFixed, 2);
+    assert.equal(done.finalResult.remainingCount, 0);
+
+    // #11 should have been fixed deterministically without entering AI batch
+    assert.deepEqual(seenAiLines.map((l) => l.id), [12]);
+    assert.equal(seenAiLines[0].speakerGender, 'male');
+
+    const { getSeriesMetadata } = require('../services/episodeService');
+    const hydrated = getSeriesMetadata(seriesId, { forceDisk: true, projectsDir });
+    const seg11 = hydrated.episodes[0].scriptData.segments[1];
+    const seg12 = hydrated.episodes[0].scriptData.segments[2];
+    const seg13 = hydrated.episodes[0].scriptData.segments[3];
+
+    assert.equal(seg11.khmerText, 'បាទ។');
+    assert.equal(seg11.ttsStatus, 'outdated');
+    assert.equal(seg11.audioOutdated, true);
+    assert.equal(seg11.error, null);
+    assert.equal(seg11._failed, undefined);
+
+    assert.equal(seg12.khmerText, 'បាទ!');
+    // Genuine manualTextOverridden + translationSource='manual' must remain untouched
+    assert.equal(seg13.khmerText, 'ចាស។');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

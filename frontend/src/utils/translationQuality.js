@@ -32,7 +32,7 @@ export const ALLOWED_ENGLISH_BRAND_TECH_TERMS = new Set([
 // Common standalone English / Romanized-Khmer words that happen to overlap 1 Pinyin syllable
 const STANDALONE_NON_PINYIN_STOPWORDS = new Set([
   'the', 'and', 'for', 'are', 'but', 'not', 'you', 'she', 'me', 'we',
-  'can', 'did', 'has', 'had', 'was', 'yes', 'no', 'man', 'men', 'run',
+  'can', 'did', 'has', 'had', 'was', 'yes', 'no', 'man', 'men', 'ran', 'run',
   'die', 'lie', 'tie', 'pie', 'big', 'bit', 'sit', 'hit', 'win', 'sin',
   'bin', 'pen', 'ten', 'hen', 'den', 'ban', 'bat', 'chas',
   'koman', 'soursdey', 'bong', 'oun', 'khnhom', 'tver',
@@ -208,12 +208,18 @@ export function findDisallowedLatinWords(khmerText = '', sourceText = '', speake
   if (tokens.length === 0) return [];
 
   const inPinyinPair = new Array(tokens.length).fill(false);
+  const sourceForPair = String(sourceText || '');
+  const sourceHasReduplicatedHanzi = /([\u3400-\u4DBF\u4E00-\u9FFF])\1/u.test(sourceForPair);
+  const khmerHasLettersForPair = KHMER_LETTER_REGEX.test(km);
   for (let i = 0; i < tokens.length - 1; i++) {
     const a = tokens[i];
     const b = tokens[i + 1];
     const between = km.slice(a.end, b.start);
     if (/^\s+$/.test(between) && a.isValidPy && b.isValidPy) {
-      if (!(a.isStopword && b.isStopword)) {
+      const isReduplicatedChineseName =
+        a.lower === b.lower &&
+        (sourceForPair.trim().length === 0 || sourceHasReduplicatedHanzi || khmerHasLettersForPair);
+      if (!(a.isStopword && b.isStopword) || isReduplicatedChineseName) {
         inPinyinPair[i] = true;
         inPinyinPair[i + 1] = true;
       }

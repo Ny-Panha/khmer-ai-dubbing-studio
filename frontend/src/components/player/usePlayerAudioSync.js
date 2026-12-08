@@ -738,7 +738,10 @@ export function usePlayerAudioSync({
   useEffect(() => {
     if (!hasSegmentAudios || !scriptData?.segments || scriptData.segments.length === 0) return;
 
-    const triggerPreload = () => preloadSegmentsAroundTime(currentTimeRef.current || 0, { priority: true });
+    const triggerPreload = () => preloadSegmentsAroundTime(currentTimeRef.current || 0, {
+      forcePlaying: isPlaying,
+      priority: true,
+    });
     triggerPreload();
     const v = videoRef?.current;
     const onVideoReadyForPreload = () => {
@@ -756,7 +759,7 @@ export function usePlayerAudioSync({
         v.removeEventListener('canplay', onVideoReadyForPreload);
       }
     };
-  }, [hasSegmentAudios, scriptData?.segments, previewMode, preloadSegmentsAroundTime, videoRef]);
+  }, [hasSegmentAudios, isPlaying, scriptData?.segments, previewMode, preloadSegmentsAroundTime, videoRef]);
 
   // Immediately preload when playback starts or gently idle pre-warm on pause
   useEffect(() => {

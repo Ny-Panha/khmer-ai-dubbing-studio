@@ -678,10 +678,50 @@ function findAnyCachedSeparationDir(audioPath, preferredPreset = null, options =
   };
 }
 
+async function probeDecodedAudioDuration(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  try {
+    const ffmpegBin = process.env.FFMPEG_PATH || 'ffmpeg';
+    const result = await new Promise((resolve) => {
+      const proc = spawn(
+        ffmpegBin,
+        ['-v', 'info', '-i', filePath, '-map', '0:a:0', '-vn', '-ar', '44100', '-ac', '2', '-acodec', 'pcm_s16le', '-f', 'null', '-'],
+        { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
+      );
+      let stderr = '';
+      proc.stderr.on('data', (chunk) => {
+        stderr += chunk.toString('utf8');
+        if (stderr.length > 32768) stderr = stderr.slice(-32768);
+      });
+      proc.on('error', () => resolve(null));
+      proc.on('close', (code) => {
+        if (code !== 0) return resolve(null);
+        // Parse actual decoded PCM byte count from FFmpeg summary: `audio:10165KiB` or `audio:10408960B`
+        const kibMatch = stderr.match(/audio:\s*(\d+(?:\.\d+)?)KiB/i);
+        if (kibMatch) {
+          const bytes = Number(kibMatch[1]) * 1024;
+          const sec = bytes / (44100 * 2 * 2);
+          return resolve(Number.isFinite(sec) && sec > 0.1 ? sec : null);
+        }
+        const bMatch = stderr.match(/audio:\s*(\d+)B\b/i);
+        if (bMatch) {
+          const bytes = Number(bMatch[1]);
+          const sec = bytes / (44100 * 2 * 2);
+          return resolve(Number.isFinite(sec) && sec > 0.1 ? sec : null);
+        }
+        return resolve(null);
+      });
+    });
+    return result;
+  } catch (_) {
+    return null;
+  }
+}
+
 /**
  * Validate Demucs separated stems for existence, size (>=100KB), decodability, and non-zero duration
  */
-function validateDemucsStems(vocalsPath, noVocalsPath, sourceDuration = null) {
+function validateDemucsStems(vocalsPath, noVocalsPath, sourceDuration = null, options = {}) {
   const MIN_STEM_SIZE = 100 * 1024; // 100 KB
 
   // Polymorphic support: when called synchronously with 1 argument (targetDir)
@@ -721,16 +761,36 @@ function validateDemucsStems(vocalsPath, noVocalsPath, sourceDuration = null) {
 
       if (typeof sourceDuration === 'number' && sourceDuration > 0.5) {
         const tolerance = Math.max(2.0, sourceDuration * 0.015); // 2.0s min, up to 1.5% for long videos with audio start_time offset
-        if (Math.abs(vDur - sourceDuration) > tolerance || Math.abs(nvDur - sourceDuration) > tolerance) {
-          return {
-            valid: false,
-            reason: 'STEMS_DURATION_MISMATCH_SOURCE',
-            vDur,
-            nvDur,
-            sourceDuration,
-            diffV: Math.abs(vDur - sourceDuration),
-            diffNV: Math.abs(nvDur - sourceDuration),
-          };
+        const mismatchHeader = Math.abs(vDur - sourceDuration) > tolerance || Math.abs(nvDur - sourceDuration) > tolerance;
+        if (mismatchHeader) {
+          // If stems agree with each other, verify against actual decoded PCM audio stream duration
+          // (handles HE-AACv2 / VFR MP4s whose container header duration differs from decoded audio samples).
+          const stemsMatchEachOther = Math.abs(vDur - nvDur) <= 0.5;
+          let decodedAudioDuration = typeof options?.decodedAudioDuration === 'number' && options.decodedAudioDuration > 0.5
+            ? options.decodedAudioDuration
+            : null;
+          if (!decodedAudioDuration && stemsMatchEachOther && options?.sourceAudioPath && fs.existsSync(options.sourceAudioPath)) {
+            decodedAudioDuration = await probeDecodedAudioDuration(options.sourceAudioPath);
+          }
+          const decodedTolerance = decodedAudioDuration ? Math.max(2.0, decodedAudioDuration * 0.015) : 0;
+          const matchesDecoded = Boolean(
+            stemsMatchEachOther &&
+            decodedAudioDuration &&
+            Math.abs(vDur - decodedAudioDuration) <= decodedTolerance &&
+            Math.abs(nvDur - decodedAudioDuration) <= decodedTolerance
+          );
+          if (!matchesDecoded) {
+            return {
+              valid: false,
+              reason: 'STEMS_DURATION_MISMATCH_SOURCE',
+              vDur,
+              nvDur,
+              sourceDuration,
+              ...(decodedAudioDuration ? { decodedAudioDuration } : {}),
+              diffV: Math.abs(vDur - sourceDuration),
+              diffNV: Math.abs(nvDur - sourceDuration),
+            };
+          }
         }
       }
 
@@ -1022,7 +1082,7 @@ async function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetC
         atomicSwap(tmpNoVocals, destNoVocals);
         atomicSwap(tmpVocals, destVocals);
 
-        const validation = await validateDemucsStems(destVocals, destNoVocals, sourceDuration);
+        const validation = await validateDemucsStems(destVocals, destNoVocals, sourceDuration, { sourceAudioPath: audioPath });
         if (!validation.valid) {
           try { if (fs.existsSync(destVocals)) fs.unlinkSync(destVocals); } catch (_) {}
           try { if (fs.existsSync(destNoVocals)) fs.unlinkSync(destNoVocals); } catch (_) {}
@@ -1560,11 +1620,15 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
             sourceDuration = options.sourceDuration;
           }
 
-          const validation = await validateDemucsStems(parsed.vocalsPath, parsed.noVocalsPath, sourceDuration);
+          const validation = await validateDemucsStems(parsed.vocalsPath, parsed.noVocalsPath, sourceDuration, { sourceAudioPath: audioPath });
           if (!validation.valid) {
             console.error(`[AudioSeparation] ❌ Generated stems failed validation: ${validation.reason}`);
             try { if (fs.existsSync(parsed.vocalsPath)) fs.unlinkSync(parsed.vocalsPath); } catch (_) {}
             try { if (fs.existsSync(parsed.noVocalsPath)) fs.unlinkSync(parsed.noVocalsPath); } catch (_) {}
+            try {
+              const staleProv = path.join(targetDir, 'provenance.json');
+              if (fs.existsSync(staleProv)) fs.unlinkSync(staleProv);
+            } catch (_) {}
             const stemErr = `Demucs separated stems failed validation: ${validation.reason}`;
             setSeparationProgress(cleanKey, {
               progress: 0,
@@ -1715,7 +1779,7 @@ async function separateAudio(options = {}) {
       sourceDuration = options.sourceDuration;
     }
 
-    const validation = await validateDemucsStems(cachedVocals, cachedNoVocals, sourceDuration);
+    const validation = await validateDemucsStems(cachedVocals, cachedNoVocals, sourceDuration, { sourceAudioPath: audioPath });
     if (validation.valid) {
       const upgraded = presetConfig.sfxOnly
         ? await ensureCachedStemSfxRescued(cachedNoVocals, { sfxOnly: true })
@@ -1752,6 +1816,10 @@ async function separateAudio(options = {}) {
       console.warn(`[AudioSeparation] ⚠️ Cached stems failed validation (${validation.reason}), discarding corrupt cache...`);
       try { if (fs.existsSync(cachedVocals)) fs.unlinkSync(cachedVocals); } catch (_) {}
       try { if (fs.existsSync(cachedNoVocals)) fs.unlinkSync(cachedNoVocals); } catch (_) {}
+      try {
+        const staleProv = path.join(targetDir, 'provenance.json');
+        if (fs.existsSync(staleProv)) fs.unlinkSync(staleProv);
+      } catch (_) {}
     }
   }
 
@@ -2084,6 +2152,7 @@ process.on('SIGTERM', cleanupActiveSeparations);
 module.exports = {
   separateAudio,
   probeAudioStreamDuration,
+  probeDecodedAudioDuration,
   validateDemucsStems,
   killSeparationJob,
   killAllDemucsSystemProcesses,

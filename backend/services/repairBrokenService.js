@@ -9,6 +9,8 @@ const {
   isNonChineseAsrHallucination,
   scanEpisodeBrokenSegments,
   validateKhmerTranslationQuality,
+  verifiedDialogueGender,
+  alignAcknowledgmentGenderToSegment,
   EXPRESSIVE_KHMER_DUBBING_RULES,
   KHMER_SEMANTIC_FIDELITY_RULES,
   ENGLISH_BRAND_AND_PINYIN_NAME_RULES,
@@ -167,6 +169,7 @@ ${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 5. ហាមដាច់ខាតកុំបកប្រែចេញអត្ថបទខ្មែរដូចគ្នាលើបន្ទាត់ដែលប្រយោគចិនខុសគ្នា!
 6. ហាមមានតួអក្សរចិន (\u4E00-\u9FFF), តួអក្សរថៃ/ឡាវ/វៀតណាម, ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer (ដូចជា soursdey) នៅក្នុង "khmerText" ដាច់ខាត! អនុញ្ញាតអក្សរឡាតាំងតែ **ពាក្យ Brand/Tech ក្នុង whitelist** (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និង **ឈ្មោះតួអង្គជា Spaced Hanyu Pinyin** (Lin Feng, Su Mei, Zhang Jingjing) ប៉ុណ្ណោះ។ ពាក្យបច្ចេកទេស/តួនាទីទូទៅក្រៅ whitelist (ដូចជា Hacker, Boss, System, Level, Skill) ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ (ឧ. 黑客 ➜ "ហេកឃើ" ឬ "អ្នកលួចចូលប្រព័ន្ធ", 系统 ➜ "ប្រព័ន្ធ") — ហាមទុកជាអក្សរអង់គ្លេសឡើយ! បើមាន "rejectionReason" សូមកែឱ្យផុតពីមូលហេតុនោះ ១០០%។
 7. ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ មានតែលេខ ឬមានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា ",០០០", "៤៧", "! 47 !", "។", "!", "?") នៅពេលឃ្លាចិនដើមជាប្រយោគសន្ទនា! គ្រប់ id ទាំងអស់ត្រូវតែមានពាក្យខ្មែរពិតប្រាកដដែលអាចអានជាសំឡេងបាន ១០០%។
+8. បើបន្ទាត់ណាមាន "speakerGender": "male" ត្រូវប្រើ "បាទ" (ហាម "ចាស") និងបើ "speakerGender": "female" ត្រូវប្រើ "ចាស" (ហាម "បាទ") សម្រាប់ពាក្យឆ្លើយតប "是/好/对" — ត្រូវគោរពតាម "speakerGender" ជាធំ ទោះបីឈ្មោះ "speaker" សរសេរផ្សេងក៏ដោយ!
 
 បញ្ជីប្រយោគត្រូវបកប្រែ៖
 ${JSON.stringify(inputLines, null, 2)}
@@ -192,8 +195,9 @@ ${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 - sourceChineseToTranslate: ${JSON.stringify(line.sourceChineseToTranslate)}
 ${line.prevContext ? `- prevContext: ${JSON.stringify(line.prevContext)}` : ''}
 ${line.nextContext ? `- nextContext: ${JSON.stringify(line.nextContext)}` : ''}
-${line.rejectionReason ? `- previousAttemptRejectedBecause: ${JSON.stringify(line.rejectionReason)} (កុំឱ្យជាប់ error នេះម្ដងទៀត — បកប្រែពាក្យក្រៅ whitelist ទៅជាអក្សរខ្មែរសុទ្ធ!)` : ''}
+${line.rejectionReason ? `- previousAttemptRejectedBecause: ${JSON.stringify(line.rejectionReason)} (CRITICAL: កុំឱ្យជាប់ error នេះម្ដងទៀត — បើជាប់អក្សរឡាតាំងក្រៅ whitelist ដូចជាឈ្មោះសណ្ឋាគារ/ក្រុមហ៊ុន/សាច់ក្រណាត់ ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ ១០០% ដូច 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់ ហាមមានអក្សរ A-Z ដាច់ខាត!)` : ''}
 - speaker: ${JSON.stringify(line.speaker || 'តួអង្គ')}
+${line.speakerGender ? `- speakerGender: ${JSON.stringify(line.speakerGender)} (${line.speakerGender === 'male' ? 'MALE voice — for "是/好/对", MUST use "បាទ" or gender-neutral, NEVER "ចាស"' : 'FEMALE voice — for "是/好/对", MUST use "ចាស" or gender-neutral, NEVER "បាទ"'})` : ''}
 - maxKhmerWords: ${line.maxKhmerWords}
 
 Return ONE JSON object ONLY (no extra commentary):
@@ -304,10 +308,14 @@ function clearRepairedSegmentErrors(seg) {
   if (!seg) return;
   if (
     seg.translationWarning === 'MISSING_SEGMENT_TRANSLATION' ||
-    seg.translationWarning === 'TRANSLATION_FAILED'
+    seg.translationWarning === 'TRANSLATION_FAILED' ||
+    seg.translationWarning === 'ACKNOWLEDGMENT_GENDER_MISMATCH' ||
+    seg.translationWarning === 'FOREIGN_LATIN_LEAK'
   ) {
     seg.translationWarning = null;
   }
+  if (seg._failed) delete seg._failed;
+  if (seg.error) seg.error = null;
   if (Array.isArray(seg.validationErrors) && seg.validationErrors.length > 0) {
     seg.validationErrors = seg.validationErrors.filter((e) => {
       const msg = String(e);
@@ -316,10 +324,43 @@ function clearRepairedSegmentErrors(seg) {
         !msg.includes('ការបកប្រែ AI បរាជ័យ') &&
         !msg.includes('មិនទាន់មានអត្ថបទបកប្រែ') &&
         !msg.includes('រកឃើញអត្ថបទជំនួស') &&
-        !msg.includes('រកឃើញអត្ថបទមានតែសញ្ញាវណ្ណយុត្តិ')
+        !msg.includes('រកឃើញអត្ថបទមានតែសញ្ញាវណ្ណយុត្តិ') &&
+        !msg.includes('Use the verified speaker response')
       );
     });
   }
+}
+
+function applyRepairedTextSegmentState(candidateSeg, { isTextOnlyRepair = false, textActuallyChanged = true } = {}) {
+  clearRepairedSegmentErrors(candidateSeg);
+  if (isTextOnlyRepair) {
+    return {
+      ...candidateSeg,
+      textStatus: 'retranslated',
+      reviewNeeded: false,
+      translationStatus: 'translated',
+      ...(textActuallyChanged
+        ? {
+            audioGenerated: false,
+            audioOutdated: true,
+            ttsStatus: 'outdated',
+          }
+        : {}),
+    };
+  }
+  delete candidateSeg.audioFileMissing;
+  return {
+    ...candidateSeg,
+    textStatus: 'retranslated',
+    reviewNeeded: false,
+    translationStatus: 'translated',
+    audioUrl: null,
+    audioPath: null,
+    audioFile: null,
+    audioGenerated: false,
+    audioOutdated: true,
+    ttsStatus: 'pending',
+  };
 }
 
 /**
@@ -454,7 +495,13 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
   );
 
   const isManualProtectedSegment = (seg) =>
-    Boolean(seg && (seg.userOverridden === true || seg.translationSource === 'manual') && getSegmentKhmerText(seg).length > 0);
+    Boolean(
+      seg &&
+      (seg.manualTextOverridden === true ||
+        seg.translationSource === 'manual' ||
+        (seg.userOverridden === true && seg.voiceAssignmentSource !== 'manual')) &&
+      getSegmentKhmerText(seg).length > 0
+    );
 
   const textTargetIndices = repairText
     ? initialScan.textBrokenIndices.filter((idx) => !isManualProtectedSegment(workingSegments[idx]))
@@ -541,35 +588,82 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
   // ── PHASE A: Re-translate ONLY TEXT-BROKEN segments (skipped completely in voice-only mode) ──
   const repairGlossaryPrompt = buildSeriesGlossaryPromptForRepair(seriesMeta);
   if (repairText && textTargetIndices.length > 0) {
+    // Deterministic 0ms pass: auto-align standalone Khmer acknowledgment mismatches
+    // (e.g. "ចាស។" <-> "បាទ។" when a speaker's verified voice gender is male vs female)
+    // before spending Gemini calls on batches.
+    const remainingAiTargetIndices = [];
+    let deterministicFixedCount = 0;
+    for (const segIdx of textTargetIndices) {
+      const origSeg = workingSegments[segIdx];
+      if (!origSeg) continue;
+      const prevKhmer = getSegmentKhmerText(origSeg);
+      const candidateSeg = { ...origSeg };
+      if (alignAcknowledgmentGenderToSegment(candidateSeg) && !isSegmentTextBroken(candidateSeg)) {
+        const nextKhmer = getSegmentKhmerText(candidateSeg);
+        workingSegments[segIdx] = applyRepairedTextSegmentState(candidateSeg, {
+          isTextOnlyRepair,
+          textActuallyChanged: nextKhmer !== prevKhmer,
+        });
+        textFixed += 1;
+        deterministicFixedCount += 1;
+        continue;
+      }
+      remainingAiTargetIndices.push(segIdx);
+    }
+
+    if (deterministicFixedCount > 0) {
+      await withSeriesMetadataLock(
+        seriesId,
+        () =>
+          updateSeriesMetadata(
+            seriesId,
+            (freshSeries) => {
+              const ep = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
+              if (!ep || !ep.scriptData) return false;
+              ep.scriptData.segments = workingSegments;
+              ep.scriptData.hasScript = workingSegments.length > 0;
+              ep.scriptData.totalSegments = workingSegments.length;
+              ep.scriptData.updatedAt = Date.now();
+              ep.audioOutdated = true;
+              ep.lastModified = Date.now();
+              return true;
+            },
+            { projectsDir }
+          ),
+        { projectsDir }
+      );
+    }
+
+    const brokenIndices = remainingAiTargetIndices;
+    const totalBatches = Math.ceil(brokenIndices.length / REPAIR_BATCH_SIZE);
+    const needAiClient = brokenIndices.length > 0;
+
     const transientKey = deps.transientApiKey || null;
     const requestedProvider = job?.config?.translationProvider || deps.translationProvider || 'auto';
     const resolvedProvider = resolveTranslationProvider({ requestedProvider });
     const hasOpenAI = resolvedProvider === 'openai' && extractAllOpenAIKeys().length > 0;
     const useOpenAI = !deps.aiClient && hasOpenAI;
 
-    const aiClient =
-      typeof deps.translateBatchFn === 'function'
-        ? null
-        : deps.aiClient ||
-          (useOpenAI
-            ? createSmartOpenAIClient()
-            : (() => {
-                const availableKeys = extractAllGeminiKeys(transientKey);
-                if (!availableKeys || availableKeys.length === 0) {
-                  const err = new Error('Gemini API Key មិនទាន់បានកំណត់ទេ');
-                  err.nonRetryable = true;
-                  throw err;
-                }
-                return createSmartGenAIClient(availableKeys.join(','));
-              })());
+    const aiClient = !needAiClient || typeof deps.translateBatchFn === 'function'
+      ? null
+      : deps.aiClient ||
+        (useOpenAI
+          ? createSmartOpenAIClient()
+          : (() => {
+              const availableKeys = extractAllGeminiKeys(transientKey);
+              if (!availableKeys || availableKeys.length === 0) {
+                const err = new Error('Gemini API Key មិនទាន់បានកំណត់ទេ');
+                err.nonRetryable = true;
+                throw err;
+              }
+              return createSmartGenAIClient(availableKeys.join(','));
+            })());
 
     const isOpenAIClient = Boolean(aiClient?.isOpenAI || aiClient?.provider === 'openai');
     const primaryModel = isOpenAIClient
       ? resolveOpenAIPrimaryModel(job?.config?.modelName)
       : resolveValidModelName(job?.config?.modelName || process.env.GEMINI_MODEL);
     const fallbackModels = deps.fallbackModels || (isOpenAIClient ? resolveOpenAICascadeModels(primaryModel) : DEFAULT_MODELS);
-    const brokenIndices = textTargetIndices;
-    const totalBatches = Math.ceil(brokenIndices.length / REPAIR_BATCH_SIZE);
 
     for (let b = 0; b < totalBatches; b++) {
       if (abortSignal?.aborted) {
@@ -604,6 +698,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
         const nextChinese =
           segIdx + 1 < workingSegments.length ? getSegmentChineseText(workingSegments[segIdx + 1]) : '';
 
+        const verifiedGender = verifiedDialogueGender(seg);
         indexBySegId.set(String(segId), segIdx);
         inputLines.push({
           id: segId,
@@ -611,6 +706,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
           ...(prevChinese ? { prevContext: prevChinese } : {}),
           ...(nextChinese ? { nextContext: nextChinese } : {}),
           speaker: seg.speaker || seg.speakerName || 'តួអង្គ',
+          ...(verifiedGender ? { speakerGender: verifiedGender } : {}),
           durationSec: parseFloat(effectiveDur.toFixed(2)),
           maxKhmerWords: maxWords,
         });
@@ -724,40 +820,12 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
             continue;
           }
 
-          clearRepairedSegmentErrors(candidateSeg);
           const prevKhmer = getSegmentKhmerText(origSeg);
           const textActuallyChanged = cleanKhmer !== prevKhmer;
-          if (isTextOnlyRepair) {
-            workingSegments[targetIdx] = {
-              ...candidateSeg,
-              textStatus: 'retranslated',
-              reviewNeeded: false,
-              translationStatus: 'translated',
-              // Mark affected audio stale ONLY when text actually changed; never wipe valid files or call TTS in text-only mode
-              ...(textActuallyChanged
-                ? {
-                    audioGenerated: false,
-                    audioOutdated: true,
-                    ttsStatus: 'outdated',
-                  }
-                : {}),
-            };
-          } else {
-            delete candidateSeg.audioFileMissing;
-            workingSegments[targetIdx] = {
-              ...candidateSeg,
-              textStatus: 'retranslated',
-              reviewNeeded: false,
-              translationStatus: 'translated',
-              // Invalidate any stale/filler audio refs so Phase B synthesizes fresh audio for this repaired line
-              audioUrl: null,
-              audioPath: null,
-              audioFile: null,
-              audioGenerated: false,
-              audioOutdated: true,
-              ttsStatus: 'pending',
-            };
-          }
+          workingSegments[targetIdx] = applyRepairedTextSegmentState(candidateSeg, {
+            isTextOnlyRepair,
+            textActuallyChanged,
+          });
           resolvedSegIndices.add(targetIdx);
           batchFixedCount += 1;
           textFixed += 1;
@@ -848,47 +916,61 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
                 throw createAbortError();
               }
               if (quotaExhausted) break;
-              try {
-                let singleParsed = null;
-                if (typeof deps.translateBatchFn === 'function') {
-                  singleParsed = await deps.translateBatchFn([singleLine], {
-                    batchIndex: b,
-                    totalBatches,
-                    isRetry: true,
-                    isSingleLine: true,
-                    signal: abortSignal,
-                  });
-                } else {
-                  const singlePrompt = buildSingleLineRepairPrompt(singleLine, repairGlossaryPrompt);
-                  const { response: singleRes } = await generateContentWithModelFallback(
-                    aiClient,
-                    primaryModel,
-                    () => ({
-                      contents: [singlePrompt],
-                      config: {
-                        systemInstruction: KHMER_DUBBING_BASE_SYSTEM_PROMPT,
-                        temperature: 0.25,
-                        responseMimeType: 'application/json',
-                      },
-                    }),
-                    {
-                      models: fallbackModels,
-                      logTag: 'repairBrokenSegmentsSingleLine',
-                      timeoutMs: deps.timeoutMs ?? 45000,
-                    }
-                  );
-                  const rawSingleText = typeof singleRes?.text === 'function' ? singleRes.text() : singleRes?.text || '';
-                  singleParsed = safeParseOrRepairJson(rawSingleText);
-                }
-                applyParsedRepairItems(singleParsed, [singleLine]);
-              } catch (singleErr) {
-                if (singleErr?.name === 'AbortError' || abortSignal?.aborted) {
+              const targetIdx = indexBySegId.get(String(singleLine.id));
+              const maxSingleAttempts = 2;
+              for (let singleAttempt = 0; singleAttempt < maxSingleAttempts; singleAttempt++) {
+                if (abortSignal?.aborted) {
                   throw createAbortError();
                 }
-                if (isQuotaOrRateLimitError(singleErr) || singleErr?.status === 429 || singleErr?.status === 503) {
-                  quotaExhausted = true;
-                  quotaErrorMessage = singleErr.message || '429 Quota exceeded';
-                  break;
+                if (quotaExhausted) break;
+                const latestReason = rejectionBySegId.get(String(singleLine.id)) || singleLine.rejectionReason || null;
+                const attemptLine = latestReason ? { ...singleLine, rejectionReason: latestReason } : singleLine;
+                try {
+                  let singleParsed = null;
+                  if (typeof deps.translateBatchFn === 'function') {
+                    singleParsed = await deps.translateBatchFn([attemptLine], {
+                      batchIndex: b,
+                      totalBatches,
+                      isRetry: true,
+                      isSingleLine: true,
+                      singleAttempt,
+                      signal: abortSignal,
+                    });
+                  } else {
+                    const singlePrompt = buildSingleLineRepairPrompt(attemptLine, repairGlossaryPrompt);
+                    const { response: singleRes } = await generateContentWithModelFallback(
+                      aiClient,
+                      primaryModel,
+                      () => ({
+                        contents: [singlePrompt],
+                        config: {
+                          systemInstruction: KHMER_DUBBING_BASE_SYSTEM_PROMPT,
+                          temperature: singleAttempt > 0 ? 0.1 : 0.25,
+                          responseMimeType: 'application/json',
+                        },
+                      }),
+                      {
+                        models: fallbackModels,
+                        logTag: 'repairBrokenSegmentsSingleLine',
+                        timeoutMs: deps.timeoutMs ?? 45000,
+                      }
+                    );
+                    const rawSingleText = typeof singleRes?.text === 'function' ? singleRes.text() : singleRes?.text || '';
+                    singleParsed = safeParseOrRepairJson(rawSingleText);
+                  }
+                  applyParsedRepairItems(singleParsed, [attemptLine]);
+                  if (targetIdx !== undefined && resolvedSegIndices.has(targetIdx)) {
+                    break;
+                  }
+                } catch (singleErr) {
+                  if (singleErr?.name === 'AbortError' || abortSignal?.aborted) {
+                    throw createAbortError();
+                  }
+                  if (isQuotaOrRateLimitError(singleErr) || singleErr?.status === 429 || singleErr?.status === 503) {
+                    quotaExhausted = true;
+                    quotaErrorMessage = singleErr.message || '429 Quota exceeded';
+                    break;
+                  }
                 }
               }
             }

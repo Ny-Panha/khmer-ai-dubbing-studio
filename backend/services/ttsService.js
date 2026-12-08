@@ -24,6 +24,7 @@ const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/spe
 const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText, getNonSpeechLabel } = require("../utils/translationQuality");
 const { stripPinyinDiacritics } = require("../utils/pinyinSpeakerUtils");
 const { emitStepProgress } = require("../utils/stepProgressEvents");
+const { parseMp3DurationFast } = require("../utils/mp3Duration");
 
 function markNonSpeechSkipped(segment) {
   const label = getNonSpeechLabel(getSegmentChineseText(segment) || segment.spokenAudioText);
@@ -90,7 +91,7 @@ function sleepWithJitter(attempt, baseMs = 600) {
 
 /**
  * Validate that a generated TTS audio file exists, has sufficient byte size,
- * and contains decodable audio via FFprobe
+ * and has a valid duration from MP3 frames or the ffprobe fallback.
  */
 async function validateTtsAudioFile(filePath, timing = null) {
   if (!filePath || !fs.existsSync(filePath)) {
@@ -100,9 +101,13 @@ async function validateTtsAudioFile(filePath, timing = null) {
   if (stat.size < 250) {
     throw new Error(`TTS audio file is too small (${stat.size} bytes < 250 bytes): ${filePath}`);
   }
-  const probeStart = Date.now();
-  const duration = await getMediaDuration(filePath);
-  if (timing) timing.ffprobeMs += Date.now() - probeStart;
+  const fastDuration = parseMp3DurationFast(filePath);
+  let duration = fastDuration;
+  if (fastDuration === null || fastDuration < 0.10) {
+    const probeStart = Date.now();
+    duration = await getMediaDuration(filePath);
+    if (timing) timing.ffprobeMs += Date.now() - probeStart;
+  }
   if (!duration || duration < 0.10) {
     throw new Error(`TTS audio duration is invalid or too short (${duration || 0}s < 0.10s): ${filePath}`);
   }
@@ -2788,6 +2793,7 @@ module.exports = {
   pickAttemptRetryError,
   sleepWithJitter,
   validateTtsAudioFile,
+  parseMp3DurationFast,
   computeSegmentAudioSignature,
   computeMasterAudioSignature,
   PROVENANCE_VERSION,

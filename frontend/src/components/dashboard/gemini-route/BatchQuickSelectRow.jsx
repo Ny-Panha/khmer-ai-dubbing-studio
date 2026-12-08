@@ -160,7 +160,7 @@ export default function BatchQuickSelectRow({
   incompleteEpisodes,
   selectedEpIds,
   episodeFilterMode,
-  isBatchExecutionActive,
+  isSelectionLocked,
   handleSelectAndShowAllEpisodes,
   handleSelectAndShowIncompleteEpisodes,
   handleSelectCount,
@@ -177,8 +177,8 @@ export default function BatchQuickSelectRow({
   const lockedTitle = 'កំពុងដំណើរការ មិនអាចផ្លាស់ប្តូរការជ្រើសរើសបានទេ';
   const isAllSelected = episodeFilterMode === 'all' && selectedEpIds.size === episodes.length && episodes.length > 0;
   const isIncompleteActive = episodeFilterMode === 'incomplete' && incompleteEpisodes.length > 0;
-  const incompleteDisabled = isBatchExecutionActive || incompleteEpisodes.length === 0;
-  const incompleteTitle = isBatchExecutionActive
+  const incompleteDisabled = isSelectionLocked || incompleteEpisodes.length === 0;
+  const incompleteTitle = isSelectionLocked
     ? lockedTitle
     : (incompleteEpisodes.length === 0
       ? 'គ្រប់ភាគទាំងអស់រួចរាល់ 100% ហើយ'
@@ -202,7 +202,7 @@ export default function BatchQuickSelectRow({
       >
         <span style={{ fontSize: '0.73rem', color: '#94A3B8', fontWeight: 700 }}>ជ្រើសរើសភាគ៖</span>
 
-        {isBatchExecutionActive && (
+        {isSelectionLocked && (
           <span
             data-testid="selection-locked-badge"
             style={{
@@ -228,10 +228,10 @@ export default function BatchQuickSelectRow({
           type="button"
           data-testid="pill-select-all"
           onClick={handleSelectAndShowAllEpisodes}
-          disabled={isBatchExecutionActive}
+          disabled={isSelectionLocked}
           className="btn-tactile"
-          style={buildPillStyle({ active: isAllSelected, disabled: isBatchExecutionActive })}
-          title={isBatchExecutionActive ? lockedTitle : 'បង្ហាញ និងគ្រីសជ្រើសគ្រប់ភាគទាំងអស់ក្នុង Tab បច្ចុប្បន្ន (រួមទាំងភាគបានធ្វើ — សម្រាប់ធ្វើឡើងវិញ)'}
+          style={buildPillStyle({ active: isAllSelected, disabled: isSelectionLocked })}
+          title={isSelectionLocked ? lockedTitle : 'បង្ហាញ និងគ្រីសជ្រើសគ្រប់ភាគទាំងអស់ក្នុង Tab បច្ចុប្បន្ន (រួមទាំងភាគបានធ្វើ — សម្រាប់ធ្វើឡើងវិញ)'}
         >
           <span>ទាំងអស់ ({episodes.length} ភាគ)</span>
         </button>
@@ -258,7 +258,7 @@ export default function BatchQuickSelectRow({
           count={2}
           label="២ ភាគដំបូង (2 EPs)"
           selectedCount={selectedEpIds.size}
-          disabled={isBatchExecutionActive}
+          disabled={isSelectionLocked}
           lockedTitle={lockedTitle}
           onSelectCount={handleSelectCount}
         />
@@ -266,7 +266,7 @@ export default function BatchQuickSelectRow({
           count={4}
           label="៤ ភាគដំបូង (4 EPs)"
           selectedCount={selectedEpIds.size}
-          disabled={isBatchExecutionActive}
+          disabled={isSelectionLocked}
           lockedTitle={lockedTitle}
           onSelectCount={handleSelectCount}
         />
@@ -274,7 +274,7 @@ export default function BatchQuickSelectRow({
         {/* Pill 5: ដកជ្រើសរើស (Clear) */}
         <ClearSelectionButton
           count={selectedEpIds.size}
-          disabled={isBatchExecutionActive}
+          disabled={isSelectionLocked}
           lockedTitle={lockedTitle}
           onClick={handleClearSelection}
         />

@@ -46,17 +46,18 @@ const ALLOWED_ENGLISH_BRAND_TECH_TERMS = new Set([
 // Common standalone English / Romanized-Khmer words that happen to overlap 1 Pinyin syllable
 const STANDALONE_NON_PINYIN_STOPWORDS = new Set([
   'the', 'and', 'for', 'are', 'but', 'not', 'you', 'she', 'me', 'we',
-  'can', 'did', 'has', 'had', 'was', 'yes', 'no', 'man', 'men', 'run',
+  'can', 'did', 'has', 'had', 'was', 'yes', 'no', 'man', 'men', 'ran', 'run',
   'die', 'lie', 'tie', 'pie', 'big', 'bit', 'sit', 'hit', 'win', 'sin',
   'bin', 'pen', 'ten', 'hen', 'den', 'ban', 'bat', 'chas',
   'koman', 'soursdey', 'bong', 'oun', 'khnhom', 'tver',
 ]);
 
 const ENGLISH_BRAND_AND_PINYIN_NAME_RULES = `ENGLISH BRAND/TECH TERMS & HANYU PINYIN CHARACTER NAMES (MANDATORY):
-- English Brands & Tech Terms: Keep universal App, Brand, and Tech terms in proper English inside khmerText (e.g., 微信 -> WeChat, 抖音 -> TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, iPhone, CCTV, ICU, DNA, GPS, ATM, SMS, Email). Example: "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។".
-- Chinese Character Names in Spaced Hanyu Pinyin: Write ALL Chinese character names in capitalized Spaced Hanyu Pinyin (space between surname and given name so TTS pronounces every syllable cleanly: 林峰 -> Lin Feng, 苏梅 -> Su Mei, 章菁菁 -> Zhang Jingjing; NEVER glue like "Linfeng"). Translate honorifics/titles into natural Khmer attached to the Pinyin name (e.g., 林总 -> លោកប្រធាន Lin, 林峰哥哥 -> បងប្រុស Lin Feng, 师兄 -> សិស្សច្បង).
+- English Brands & Tech Terms (WHITELIST ONLY): Keep ONLY universal App, Tech, and Acronym terms in proper English inside khmerText (e.g., 微信 -> WeChat, 抖音 -> TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, iPhone, CCTV, ICU, DNA, GPS, ATM, SMS, Email). Example: "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។".
+- Foreign Hotels, Places, Fabrics & Non-Whitelist Loanwords (PURE KHMER SCRIPT ONLY): Write ALL foreign hotel, restaurant, company, car, clothing, fabric, social-feed, and place loanwords phonetically or naturally in PURE KHMER SCRIPT — NEVER in English/Latin letters (e.g. 科尔顿大饭店 -> សណ្ឋាគារកូលតុន, 希尔顿 -> សណ្ឋាគារហ៊ីលតុន, 莫代尔 -> ក្រណាត់ម៉ូដាល់, 朋友圈 -> ផុសក្នុង WeChat ឬ ផុសថ្មីៗ [NEVER write "Moments"]).
+- Chinese Character Names in Spaced Hanyu Pinyin: Write ALL Chinese character names in capitalized Spaced Hanyu Pinyin (space between surname and given name or reduplicated pet name so TTS pronounces every syllable cleanly: 林峰 -> Lin Feng, 苏梅 -> Su Mei, 章菁菁 -> Zhang Jingjing, 灿灿 -> Can Can; NEVER glue like "Linfeng" or "Cancan"). Translate honorifics/titles into natural Khmer attached to the Pinyin name (e.g., 林总 -> លោកប្រធាន Lin, 林峰哥哥 -> បងប្រុស Lin Feng, 师兄 -> សិស្សច្បង).
 - SERIES GLOSSARY PINYIN LOCK: Always keep the EXACT same Pinyin spelling for every character across ALL episodes per SERIES GLOSSARY (never drift e.g. Lin Feng -> Lin Fong).
-- STRICT PROHIBITIONS RETAINED: Still strictly FORBID general English sentences/words, Chinese characters (\\u4E00-\\u9FFF), Thai/Lao/Greek/Vietnamese script, and Romanized Khmer (e.g. soursdey, Koman, bong, oun) inside khmerText.`;
+- STRICT PROHIBITIONS RETAINED: Still strictly FORBID general English sentences/words, non-whitelist English brand/hotel/place/social words (like Colton, Grand, Hilton, Modal, Moments), Chinese characters (\\u4E00-\\u9FFF), Thai/Lao/Greek/Vietnamese script, and Romanized Khmer (e.g. soursdey, Koman, bong, oun) inside khmerText.`;
 
 const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS & NATURAL DUBBING RULES:
 - Understand the original audio emotion, speaker tone, character relationship, and surrounding dialogue before translating.
@@ -260,13 +261,19 @@ function findDisallowedLatinWords(khmerText = '', sourceText = '', speaker = {})
 
   // Mark tokens that belong to an adjacent Capitalized Pinyin pair (separated only by spaces)
   const inPinyinPair = new Array(tokens.length).fill(false);
+  const sourceForPair = String(sourceText || '');
+  const sourceHasReduplicatedHanzi = /([\u3400-\u4DBF\u4E00-\u9FFF])\1/u.test(sourceForPair);
+  const khmerHasLettersForPair = KHMER_LETTER_REGEX.test(km);
   for (let i = 0; i < tokens.length - 1; i++) {
     const a = tokens[i];
     const b = tokens[i + 1];
     const between = km.slice(a.end, b.start);
     if (/^\s+$/.test(between) && a.isValidPy && b.isValidPy) {
-      // Both must not be English stopwords at the same time (e.g. "You Can", "She Ran")
-      if (!(a.isStopword && b.isStopword)) {
+      // Both must not be distinct English stopwords at the same time (e.g. "You Can", "She Ran").
+      const isReduplicatedChineseName =
+        a.lower === b.lower &&
+        (sourceForPair.trim().length === 0 || sourceHasReduplicatedHanzi || khmerHasLettersForPair);
+      if (!(a.isStopword && b.isStopword) || isReduplicatedChineseName) {
         inPinyinPair[i] = true;
         inPinyinPair[i + 1] = true;
       }
@@ -363,6 +370,31 @@ function validateKhmerAcknowledgment(khmerText = '', sourceText = '', speaker = 
     return { valid: false, code: 'ACKNOWLEDGMENT_GENDER_MISMATCH', reason: 'Use the verified speaker response or a natural gender-neutral response' };
   }
   return { valid: true, code: null };
+}
+
+function alignAcknowledgmentGenderToSegment(seg) {
+  if (!seg || typeof seg !== 'object' || seg.userAdded || seg.manualTextOverridden || seg.translationSource === 'manual') {
+    return false;
+  }
+  const cn = getSegmentChineseText(seg);
+  const km = getSegmentKhmerText(seg);
+  if (!cn || !km) return false;
+  const ackRes = validateKhmerAcknowledgment(km, cn, seg);
+  if (ackRes.valid || ackRes.code !== 'ACKNOWLEDGMENT_GENDER_MISMATCH') return false;
+
+  const g = verifiedDialogueGender(seg);
+  const trail = km.match(/([.…។!?？！]+)$/)?.[1] || '។';
+  const aligned = g === 'male' ? `បាទ${trail}` : (g === 'female' ? `ចាស${trail}` : '');
+  if (!aligned || aligned === km) return false;
+
+  seg.khmerTranslatedText = aligned;
+  seg.khmerText = aligned;
+  seg.khmer = aligned;
+  if (seg.textKh !== undefined) seg.textKh = aligned;
+  if (seg.translationWarning === 'ACKNOWLEDGMENT_GENDER_MISMATCH') {
+    seg.translationWarning = null;
+  }
+  return true;
 }
 
 function validateKhmerTranslationQuality(khmerText = '', sourceText = '', speaker = {}) {
@@ -769,6 +801,7 @@ module.exports = {
   validateKhmerTranslationQuality,
   verifiedDialogueGender,
   validateKhmerAcknowledgment,
+  alignAcknowledgmentGenderToSegment,
   isSuspiciouslyShortKhmerTranslation,
   ALLOWED_ENGLISH_BRAND_TECH_TERMS,
   ENGLISH_BRAND_AND_PINYIN_NAME_RULES,

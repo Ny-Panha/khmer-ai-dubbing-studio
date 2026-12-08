@@ -367,16 +367,55 @@ export async function killSeparationApi({ videoPath = '', jobId = '', seriesId =
 /**
  * Auto-Fit Speech Speed (2-Stage: up to 1.50x natural speed + Smart Ripple on VOICE 1)
  */
-export async function autoFitSpeechSpeedApi({ seriesId, episodeId, maxSpeed = 1.5, targetSegmentIds = null, segments = null, totalDuration = null } = {}) {
+export async function autoFitSpeechSpeedApi({
+  seriesId,
+  episodeId,
+  maxSpeed = 1.5,
+  targetSegmentIds = null,
+  segments = null,
+  totalDuration = null,
+  signal = null,
+  timeoutMs = 120000,
+} = {}) {
   const payload = { seriesId, episodeId, maxSpeed, targetSegmentIds, segments };
   if (Number.isFinite(Number(totalDuration)) && Number(totalDuration) > 0) {
     payload.totalDuration = Number(totalDuration);
   }
-  const res = await fetch('/api/audio/autofit-speed', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  return await parseResponseJson(res, 'Failed to auto-fit speech speed');
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else if (typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : 120000;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, effectiveTimeoutMs);
+  try {
+    const res = await fetch('/api/audio/autofit-speed', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    return await parseResponseJson(res, 'Failed to auto-fit speech speed');
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Auto-Fit request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (signal && typeof signal.removeEventListener === 'function') {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
 }
 

@@ -1,6 +1,6 @@
 /**
  * Custom Hook: useEpisodeSelection
- * Handles episode multi-selection, quick-select pills, and selection locking during active batch execution.
+ * Handles episode multi-selection, quick-select pills, and stage-scoped selection locking.
  * DragonDub AI Studio - Frontend Features
  */
 
@@ -19,7 +19,7 @@ export function useEpisodeSelection({
   episodes = [],
   seriesId = null,
   isOpen = false,
-  isBatchExecutionActive = false,
+  isSelectionLocked = false,
   completedTtsEpIds = null,
   ttsLiveStats = null,
   completedDemucsEpIds = null,
@@ -73,48 +73,48 @@ export function useEpisodeSelection({
 
   // Initialize each folder's selection once; clearing it must not select everything again.
   useEffect(() => {
-    if (isOpen && episodes.length > 0 && !hasSelectionForSeries && !isBatchExecutionActive) {
+    if (isOpen && episodes.length > 0 && !hasSelectionForSeries && !isSelectionLocked) {
       setSelectedEpIds(new Set(allSelectableEpisodes.map((ep) => ep.id)));
     }
-  }, [isOpen, episodes.length, allSelectableEpisodes, isBatchExecutionActive, hasSelectionForSeries, setSelectedEpIds]);
+  }, [isOpen, episodes.length, allSelectableEpisodes, isSelectionLocked, hasSelectionForSeries, setSelectedEpIds]);
 
   const toggleSelect = useCallback((id) => {
-    if (isBatchExecutionActive) return;
+    if (isSelectionLocked) return;
     setSelectedEpIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  }, [isBatchExecutionActive, setSelectedEpIds]);
+  }, [isSelectionLocked, setSelectedEpIds]);
 
   const handleSelectCount = useCallback((count) => {
-    if (isBatchExecutionActive) return;
+    if (isSelectionLocked) return;
     const pool = incompleteEpisodes.length > 0 ? incompleteEpisodes : allSelectableEpisodes;
     const picked = pool.slice(0, count);
     setSelectedEpIds(new Set(picked.map((ep) => ep.id)));
-  }, [isBatchExecutionActive, incompleteEpisodes, allSelectableEpisodes, setSelectedEpIds]);
+  }, [isSelectionLocked, incompleteEpisodes, allSelectableEpisodes, setSelectedEpIds]);
 
   const handleSelectAllEpisodes = useCallback(() => {
-    if (isBatchExecutionActive) return;
+    if (isSelectionLocked) return;
     setSelectedEpIds(new Set(allSelectableEpisodes.map((ep) => ep.id)));
-  }, [isBatchExecutionActive, allSelectableEpisodes, setSelectedEpIds]);
+  }, [isSelectionLocked, allSelectableEpisodes, setSelectedEpIds]);
 
   const handleSelectIncompleteEpisodes = useCallback(() => {
-    if (isBatchExecutionActive) return;
+    if (isSelectionLocked) return;
     setSelectedEpIds(new Set(incompleteEpisodes.map((ep) => ep.id)));
-  }, [isBatchExecutionActive, incompleteEpisodes, setSelectedEpIds]);
+  }, [isSelectionLocked, incompleteEpisodes, setSelectedEpIds]);
 
   const handleClearSelection = useCallback(() => {
-    if (isBatchExecutionActive) return;
+    if (isSelectionLocked) return;
     setSelectedEpIds(new Set());
-  }, [isBatchExecutionActive, setSelectedEpIds]);
+  }, [isSelectionLocked, setSelectedEpIds]);
 
   const handleSelectAllUnscripted = useCallback(() => {
-    if (isBatchExecutionActive) return;
+    if (isSelectionLocked) return;
     const unscripted = allSelectableEpisodes.filter((ep) => !checkEpisodeHasScript(ep));
     setSelectedEpIds(new Set(unscripted.map((ep) => ep.id)));
-  }, [isBatchExecutionActive, allSelectableEpisodes, setSelectedEpIds]);
+  }, [isSelectionLocked, allSelectableEpisodes, setSelectedEpIds]);
 
   const handleSelectAll = handleSelectAllEpisodes;
   const handleSelectAllWithVideo = handleSelectAllEpisodes;

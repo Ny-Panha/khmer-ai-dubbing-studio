@@ -14,6 +14,7 @@ const {
   computeTwoStageAutoFitPlacement,
 } = require("../../utils/autoFitPlacement");
 const { parseTimeToSec, getMediaDuration } = require("../../services/ffmpegService");
+const { parseMp3DurationFast } = require("../../utils/mp3Duration");
 const { getUploadsDir, firstTruthy } = require("./audioHelpers");
 const { clearWaveformFields, appendAutoFitProgressLog } = require("./audioAutoFitPersistence");
 
@@ -79,7 +80,15 @@ function inferAudioFileSpeed(seg, probedFileDur) {
   return 1.0;
 }
 
-async function restoreRawBaseAudioIfSafe(seg, resolvedAudio, priorFileSpeed, isAllowedAutoFitAudioPath) {
+async function getAutoFitAudioDuration(filePath, durationProbe = getMediaDuration) {
+  if (path.extname(filePath).toLowerCase() === ".mp3") {
+    const fastDuration = parseMp3DurationFast(filePath);
+    if (Number.isFinite(fastDuration) && fastDuration > 0) return fastDuration;
+  }
+  return durationProbe(filePath);
+}
+
+async function restoreRawBaseAudioIfSafe(seg, resolvedAudio, priorFileSpeed, isAllowedAutoFitAudioPath, durationProbe = getMediaDuration) {
   const resolvedRawCandidate = seg.rawAudioPath ? resolveMediaFile(seg.rawAudioPath) : null;
   const cleanBasePath = (
     resolvedRawCandidate &&
@@ -97,7 +106,7 @@ async function restoreRawBaseAudioIfSafe(seg, resolvedAudio, priorFileSpeed, isA
 
   try {
     fs.copyFileSync(cleanBasePath, resolvedAudio);
-    const rawDur = await getMediaDuration(resolvedAudio);
+    const rawDur = await getAutoFitAudioDuration(resolvedAudio, durationProbe);
     if (rawDur && rawDur > 0) return { restored: true, fileDur: rawDur };
   } catch (_err) {
     return { restored: false, fileDur: null };
@@ -105,11 +114,11 @@ async function restoreRawBaseAudioIfSafe(seg, resolvedAudio, priorFileSpeed, isA
   return { restored: false, fileDur: null };
 }
 
-async function probeSingleAutoFitItem(item, isAllowedAutoFitAudioPath) {
+async function probeSingleAutoFitItem(item, isAllowedAutoFitAudioPath, durationProbe = getMediaDuration) {
   const { seg, resolvedAudio, slotDur } = item;
-  const probedBefore = await getMediaDuration(resolvedAudio).catch(() => null);
+  const probedBefore = await getAutoFitAudioDuration(resolvedAudio, durationProbe).catch(() => null);
   const initialFileSpeed = inferAudioFileSpeed(seg, probedBefore || 0);
-  const restoredRes = await restoreRawBaseAudioIfSafe(seg, resolvedAudio, initialFileSpeed, isAllowedAutoFitAudioPath);
+  const restoredRes = await restoreRawBaseAudioIfSafe(seg, resolvedAudio, initialFileSpeed, isAllowedAutoFitAudioPath, durationProbe);
 
   if (restoredRes.restored && restoredRes.fileDur > 0) {
     const dur = r3(restoredRes.fileDur);
@@ -182,6 +191,8 @@ function runTwoStageAutoFitPass(updatedSegments, probedMap, ctx) {
 module.exports = {
   createAllowedAutoFitAudioPathChecker,
   buildAutoFitWorkItems,
+  getAutoFitAudioDuration,
+  probeSingleAutoFitItem,
   probeAutoFitDurationsInParallel,
   runTwoStageAutoFitPass,
 };

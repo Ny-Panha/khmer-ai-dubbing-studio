@@ -23,11 +23,22 @@ const {
   extractAllOpenAIKeys,
 } = require('../openaiClientService');
 const { isFlashLiteModel } = require('../geminiModelCatalog');
-const { validateKhmerTranslationQuality } = require('../../utils/translationQuality');
+const {
+  validateKhmerTranslationQuality,
+  alignAcknowledgmentGenderToSegment,
+} = require('../../utils/translationQuality');
 const {
   deduplicateMergedSegments,
   mergeAndDeduplicateScriptSegments,
 } = require('./scriptMergeAndDedup');
+
+function alignAcknowledgmentGenderToSegmentVoice(segments = []) {
+  if (!Array.isArray(segments)) return segments;
+  for (const seg of segments) {
+    alignAcknowledgmentGenderToSegment(seg);
+  }
+  return segments;
+}
 
 async function loadExistingEpisodeSegments(seriesId, episodeId, override = null) {
   if (Array.isArray(override)) return override;
@@ -556,6 +567,8 @@ async function finalizeStages6To10AndPersist({
     speakers = Object.values(speakerRegistry);
   }
 
+  alignAcknowledgmentGenderToSegmentVoice(finalizedSegments);
+
   const updatedSeriesSpeakerMap = buildVerifiedSeriesSpeakerMapPatch(
     finalizedSegments,
     speakerRegistry,
@@ -758,4 +771,5 @@ module.exports = {
   reconcileSegmentsForFillMissingAndDedup,
   finalizeOcrOnlySrtPipeline,
   finalizeStages6To10AndPersist,
+  alignAcknowledgmentGenderToSegmentVoice,
 };

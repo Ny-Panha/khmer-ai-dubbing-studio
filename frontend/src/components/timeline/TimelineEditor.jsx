@@ -7,6 +7,7 @@ import {
   resolveSegmentAtTime,
   resolveSegmentTimeBounds,
   resolveVoiceSegmentEffectiveRange,
+  allocateVoiceSegmentRows,
   computeTimelineScrollForTime,
   isSegmentMatch,
   isVoiceDropTargetAllowed,
@@ -33,6 +34,12 @@ import {
   moveClip as moveClipOp,
   isGapClip,
 } from '../../utils/timelineOps';
+import { applySegmentSpeedDrafts } from '../../utils/audioSyncUtils';
+import {
+  getActiveDraftPreview,
+  getSegmentSpeedDraftPreviewKey,
+  subscribeDraftPreview,
+} from '../../utils/sliderDraftPreview';
 
 import TimelineToolbar from './TimelineToolbar';
 import TimelineTrackHeaders from './TimelineTrackHeaders';
@@ -102,6 +109,7 @@ function TimelineEditor({
     const saved = loadEpisodeTimelineViewState(seriesId, episodeId);
     return saved ? saved.zoom : 1;
   });
+  const [speedDrafts, setSpeedDrafts] = useState(() => new Map());
   const [selectedSubId, setSelectedSubId] = useState(null);
   const [selectedAudioId, setSelectedAudioId] = useState(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -156,40 +164,36 @@ function TimelineEditor({
   const [dragOverTrack, setDragOverTrack] = useState(null);
   const [userVideoTrackCount, setUserVideoTrackCount] = useState(1);
 
+  useEffect(() => {
+    const previewKeys = scriptSegments.map((segment, index) => getSegmentSpeedDraftPreviewKey(segment, index));
+    const activeDrafts = new Map();
+    previewKeys.forEach((key) => {
+      const activePreview = getActiveDraftPreview(key);
+      if (typeof activePreview === 'number' && Number.isFinite(activePreview)) {
+        activeDrafts.set(key, activePreview);
+      }
+    });
+    setSpeedDrafts(activeDrafts);
+    return subscribeDraftPreview(previewKeys, ({ key, value, cleared }) => {
+      setSpeedDrafts((previous) => {
+        const next = new Map(previous);
+        if (cleared) next.delete(key);
+        else if (typeof value === 'number' && Number.isFinite(value)) next.set(key, value);
+        return next;
+      });
+    });
+  }, [scriptSegments]);
+
   // Dynamic Multi-Track Layer Allocation (Smart VOICE 1 Male / VOICE 2 Female & Stagger Routing)
   const { segmentRows, calculatedVoiceRows, highestUsedVoiceRow = 0, calculatedSubRows } = React.useMemo(() => {
     if (!scriptSegments || scriptSegments.length === 0) {
       return { segmentRows: [], calculatedVoiceRows: 1, highestUsedVoiceRow: 0, calculatedSubRows: 1 };
     }
 
-    const rowEndTimes = {};
-    const hasAnyAudioRef = hasAnyRenderedVoiceAudio(scriptSegments);
+    const segmentsWithSpeedDrafts = applySegmentSpeedDrafts(scriptSegments, speedDrafts);
+    const rows = allocateVoiceSegmentRows(segmentsWithSpeedDrafts);
 
-    const rows = scriptSegments.map((seg, idx) => {
-      if (!isRenderedVoiceCollisionSegment(seg, hasAnyAudioRef)) {
-        return (typeof seg?.trackRow === 'number' && seg.trackRow >= 0) ? seg.trackRow : 0;
-      }
-      const { start: rawStart, end: rawEnd } = resolveVoiceSegmentEffectiveRange(seg, idx);
-
-      // CapCut single-lane style: all auto-placed voice clips live sequentially on VOICE 1 (Lane 0).
-      // Only userShifted clips keep their stored trackRow; non-userShifted clips automatically promote
-      // back to VOICE 1 as soon as overlap resolves, and genuinely colliding overflow clips stagger
-      // onto the first free sub-lane so no clip is ever buried/hidden behind another.
-      if (typeof seg.trackRow === 'number' && seg.userShifted) {
-        const userR = Math.max(0, seg.trackRow);
-        rowEndTimes[userR] = Math.max(rowEndTimes[userR] || 0, rawEnd);
-        return userR;
-      }
-
-      let targetLane = 0;
-      while (rowEndTimes[targetLane] !== undefined && rawStart < rowEndTimes[targetLane] - 0.08 && targetLane < 3) {
-        targetLane++;
-      }
-      rowEndTimes[targetLane] = Math.max(rowEndTimes[targetLane] || 0, rawEnd);
-      return targetLane;
-    });
-
-    const maxSegmentTrackRow = (scriptSegments || []).reduce((max, s) => {
+    const maxSegmentTrackRow = segmentsWithSpeedDrafts.reduce((max, s) => {
       if (!s?.userShifted) return max;
       const r = (typeof s.trackRow === 'number' && s.trackRow >= 0) ? s.trackRow : 0;
       return Math.max(max, r);
@@ -203,7 +207,7 @@ function TimelineEditor({
       highestUsedVoiceRow,
       calculatedSubRows: 1, // Subtitles always sit on 1 unified continuous track
     };
-  }, [scriptSegments, speakerRegistry, voiceSettings]);
+  }, [scriptSegments, speakerRegistry, voiceSettings, speedDrafts]);
 
   // Canonical timing helper for adjacent clip collision prevention and magnetic edge snapping
   const getSegEffectiveRange = useCallback((seg, idx) => {

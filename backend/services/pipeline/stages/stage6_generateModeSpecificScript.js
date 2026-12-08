@@ -29,6 +29,7 @@ const {
   ENGLISH_BRAND_AND_PINYIN_NAME_RULES,
   KHMER_TRANSLATION_POLICY_VERSION,
   isSuspiciouslyShortKhmerTranslation,
+  validateKhmerTranslationQuality,
 } = require('../../../utils/translationQuality');
 const {
   toSpacedAsciiPinyin,
@@ -319,6 +320,24 @@ function buildStage6SeriesGlossaryPrompt(seriesGlossary = {}) {
     out += `\n[SERIES TERMS GLOSSARY]: ${termList}`;
   }
   return out;
+}
+
+function buildSingleLineRescueFeedback(qualityRes = null, candidateKhmer = '') {
+  if (!qualityRes || qualityRes.valid) return '';
+  const code = String(qualityRes.code || 'VALIDATION_FAILED');
+  const reason = String(qualityRes.reason || '').trim();
+  const prevSnippet = String(candidateKhmer || '').trim().slice(0, 120);
+  if (code === 'FOREIGN_LATIN_LEAK') {
+    return (
+      `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED because ${reason}. ` +
+      `You MUST rewrite EVERY foreign hotel/brand/fabric/loanword phonetically in PURE KHMER SCRIPT with ZERO English/Latin letters ` +
+      `(e.g., 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់).`
+    );
+  }
+  return (
+    `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED (${code}${reason ? `: ${reason}` : ''}). ` +
+    `Fix that exact issue and return ONE complete, natural spoken Khmer line.`
+  );
 }
 
 async function generateModeSpecificScript({
@@ -638,6 +657,7 @@ async function generateModeSpecificScript({
     }
 
     const batchFailures = [];
+    const rejectedByGlobalIdx = new Map();
     const retiredModels = new Set();
     const quotaDemotedModels = new Set();
     let activePrimaryModel = resolvedInitialModel;
@@ -1017,6 +1037,7 @@ Return JSON ONLY matching this schema:
               globalIndices: pendingGlobalIndices,
               parsed,
               isFastOcrMode,
+              rejectedByGlobalIdx,
             });
 
             if (appliedCount === 0 && pendingSlice.length > 0) {
@@ -1265,8 +1286,8 @@ Return JSON ONLY matching this schema:
       const recoveryStartedAt = Date.now();
       const getRemainingRecoveryMs = () => effectiveRecoveryBudgetMs - (Date.now() - recoveryStartedAt);
       const RETRY_BATCH_SIZE = 25;
-      const MAX_MISSING_RETRY_ROUNDS = 3;
       const targetRetryIndices = missingRetryIndices;
+      const MAX_MISSING_RETRY_ROUNDS = targetRetryIndices.length <= 3 ? 2 : 3;
       let rescuedCount = 0;
 
       for (let retryRound = 1; retryRound <= MAX_MISSING_RETRY_ROUNDS; retryRound++) {
@@ -1326,7 +1347,12 @@ Return JSON ONLY matching this schema:
           pendingSlice = pendingSlice.filter((globalIdx) => needsStage6AutoRetry(dialogueList[globalIdx]));
           if (pendingSlice.length === 0) break;
 
-          const retryPayload = pendingSlice.map((globalIdx) => buildRetrySegmentPayload(dialogueList, globalIdx));
+          const retryPayload = pendingSlice.map((globalIdx) => {
+            const baseItem = buildRetrySegmentPayload(dialogueList, globalIdx);
+            const prevRej = rejectedByGlobalIdx.get(globalIdx);
+            const fb = prevRej ? buildSingleLineRescueFeedback(prevRej.quality, prevRej.candidateKhmer) : '';
+            return fb ? { ...baseItem, previousAttemptRejectedBecause: fb } : baseItem;
+          });
           const retryGlossaryPrompt = buildStage6SeriesGlossaryPrompt(seriesGlossary);
           const retryPrompt = `
 អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ ឃ្លាខាងក្រោមត្រូវបានរំលង ឬមានអត្ថបទមិនគ្រប់លក្ខណៈពីជំហានមុន — សូមបកប្រែឃ្លានីមួយៗឡើងវិញបែប 📝 ខ្លីចំអត្ថន័យ (Short & Natural Spoken Khmer) ឱ្យបានពេញលេញជាភាសាខ្មែរធម្មជាតិ ១០០%។${retryGlossaryPrompt}
@@ -1336,7 +1362,7 @@ Return JSON ONLY matching this schema:
 - ខ្លីចំអត្ថន័យ (Short Spoken Subtext): បកយកតែខ្លឹមសារពិតដែលតួអង្គនិយាយ ជាភាសាខ្មែរខ្លីៗធម្មជាតិ (ឧ. 你太物质了 ➜ អ្នកឱ្យតម្លៃលុយពេកហើយ។) ហាមបកត្រង់ពាក្យចិនមួយៗ ឬសរសេរវែងអន្លាយ។
 - 1 Segment = 1 Translation ដោយប្រើ "index" និង "segmentId" ដូចក្នុង Input ដដែល (រួមទាំងឃ្លា OCR ខ្លីៗ ឈ្មោះជំនាញ/ទិដ្ឋភាព ឬឃ្លាជេរ/កំហឹងក្នុងសាច់រឿង ហាមរំលងដាច់ខាត)។
 - ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ, មានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា "។", "!", "?") ឬប្រើពាក្យជំនួស ("សន្ទនា", "សូមរង់ចាំ", "...")!
-- ហាមមានតួអក្សរចិន តួអក្សរថៃ ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer នៅក្នុង "khmerText" ដាច់ខាត (អនុញ្ញាតតែពាក្យ Brand/Tech ជា English ដូចជា WeChat/TikTok/WiFi/VIP/CEO/App/Live/QR និងឈ្មោះតួអង្គជា Spaced Hanyu Pinyin ដូចជា Lin Feng / Zhang Jingjing ដោយបកតែគោរមងារជាខ្មែរ)។
+- ហាមមានតួអក្សរចិន តួអក្សរថៃ ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer នៅក្នុង "khmerText" ដាច់ខាត (អនុញ្ញាតតែពាក្យ Brand/Tech ក្នុង whitelist ដូចជា WeChat/TikTok/WiFi/VIP/CEO/App/Live/QR និងឈ្មោះតួអង្គជា Spaced Hanyu Pinyin ដូចជា Lin Feng / Zhang Jingjing / Can Can — ចំណែកពាក្យបរទេសក្រៅ whitelist ដូច 科尔顿/莫代尔/朋友圈 ត្រូវសរសេរជាខ្មែរសុទ្ធ ហាមដាក់ Colton/Modal/Moments ជាអក្សរឡាតាំង! បើមាន "previousAttemptRejectedBecause" សូមកែតាមការណែនាំនោះ ១០០%)។
 - រក្សាពាក្យកម្រិត (一点/有点 ➜ បន្តិច/ល្មមៗ, 很/非常 ➜ ខ្លាំង/ណាស់, 更 ➜ កាន់តែ) ហាមកាត់ចោលដើម្បីឱ្យចុះ maxKhmerWords; បញ្ជាក់ប្រធាន (គេ/បក្ស/គាត់/ខ្ញុំ/ឯង) ឱ្យច្បាស់បើការកាត់ប្រធានធ្វើឱ្យវិលន័យ (ដូច 舍不得 = គេមិនដាច់ចិត្តចំណាយ/លះបង់); សំណួរបញ្ច្រាសចិន (难道/不是...吗) ប្រើសញ្ញាសំណួរខ្មែរតែមួយគត់ (ទេឬ? / មែនទេ?) ហាមដាក់ "ឬមួយ..." ជាន់ជាមួយ "...ឬក៏អ្វី?"!
 - ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
@@ -1403,9 +1429,13 @@ Return JSON ONLY matching this schema:
               }
               const ok = applyTranslatedSegmentResult(targetSeg, t, payloadItem.maxKhmerWords, globalIdx, { isFastOcrMode });
               if (ok) {
+                rejectedByGlobalIdx.delete(globalIdx);
                 clearRescuedSegmentFailureState(targetSeg);
                 batchApplied++;
                 rescuedCount++;
+              } else {
+                const qRes = validateKhmerTranslationQuality(candKhmer, srcCn, targetSeg);
+                rejectedByGlobalIdx.set(globalIdx, { quality: qRes, candidateKhmer: candKhmer });
               }
             }
 
@@ -1507,7 +1537,7 @@ RECOVER SINGLE MISSING KHMER LINE (#${payloadItem.index}):
 ${payloadItem.prevContext ? `- prevContext: ${JSON.stringify(payloadItem.prevContext)}` : ''}
 ${payloadItem.nextContext ? `- nextContext: ${JSON.stringify(payloadItem.nextContext)}` : ''}
 - maxKhmerWords: ${payloadItem.maxKhmerWords}
-- maxKhmerChars: ${payloadItem.maxKhmerChars} (ហាមមានតួអក្សរចិន/ថៃ/ប្រយោគអង់គ្លេសទូទៅ/Romanized Khmer — រក្សាពាក្យ Brand/Tech ជា English និងឈ្មោះតួអង្គជា Spaced Hanyu Pinyin, ក្រៅពីនោះជាខ្មែរ ១០០%)
+- maxKhmerChars: ${payloadItem.maxKhmerChars} (ហាមមានតួអក្សរចិន/ថៃ/ប្រយោគអង់គ្លេសទូទៅ/Romanized Khmer — ពាក្យបរទេស ឈ្មោះសណ្ឋាគារ ឬឈ្មោះសាច់ក្រណាត់ដូច 科尔顿/莫代尔 ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ ១០០% ដូច កូលតុន/ម៉ូដាល់ ហាមសរសេរជាអក្សរឡាតាំង; អនុញ្ញាតតែ Tech/App ល្បីៗដូច WeChat/WiFi/VIP និងឈ្មោះតួអង្គ Hanyu Pinyin ក្នុង Glossary ប៉ុណ្ណោះ)
 - speakerHint: ${JSON.stringify(payloadItem.speaker)}
 - detectedGender: ${JSON.stringify(payloadItem.detectedGender)}
 
@@ -1525,9 +1555,16 @@ Return ONE JSON object ONLY (no array, no extra commentary):
             quotaDemotedModels,
             poolKeys
           ).slice(0, 6);
+          const rescueModelQueue = orderedSingleModels.length === 1
+            ? [orderedSingleModels[0], orderedSingleModels[0]]
+            : orderedSingleModels;
 
+          const initialRej = rejectedByGlobalIdx.get(globalIdx);
           let lineRescued = false;
-          for (const candidateModel of orderedSingleModels) {
+          let lastRejectFeedback = initialRej
+            ? buildSingleLineRescueFeedback(initialRej.quality, initialRej.candidateKhmer)
+            : '';
+          for (const candidateModel of rescueModelQueue) {
             if (signal?.aborted) {
               throw createStage6AbortError('Stage 6 Mode A aborted during single-line rescue');
             }
@@ -1537,13 +1574,16 @@ Return ONE JSON object ONLY (no array, no extra commentary):
                 recoveryBudgetExceeded = true;
                 break;
               }
+              const effectiveSinglePrompt = lastRejectFeedback
+                ? `${singlePrompt}\n\n${lastRejectFeedback}`
+                : singlePrompt;
               const resp = await callStage6GenerateWithTimeout(
                 aiClient,
                 {
                   model: candidateModel,
-                  contents: [singlePrompt],
+                  contents: [effectiveSinglePrompt],
                   config: {
-                    temperature: 0.25,
+                    temperature: lastRejectFeedback ? 0.15 : 0.25,
                     responseMimeType: 'application/json',
                     ...(!aiClient?.isOpenAI ? { responseSchema: STAGE6_SINGLE_RESPONSE_SCHEMA, safetySettings: GEMINI_SAFETY_SETTINGS_BLOCK_NONE } : {}),
                   },
@@ -1564,6 +1604,18 @@ Return ONE JSON object ONLY (no array, no extra commentary):
                 );
                 const candKh = cleanKhmerDialogueText(candidate.khmerText || candidate.khmerTranslatedText || candidate.khmer || candidate.khmer_dialogue || '');
                 if (wasOnlyShort && (!candKh || isSuspiciouslyShortKhmerTranslation(srcCn, candKh))) {
+                  lastRejectFeedback = buildSingleLineRescueFeedback(
+                    { valid: false, code: 'TOO_SHORT', reason: 'Translation was too short compared to source Chinese dialogue' },
+                    candKh
+                  );
+                  continue;
+                }
+                const preQuality = candKh
+                  ? validateKhmerTranslationQuality(candKh, srcCn, targetSeg)
+                  : { valid: false, code: 'EMPTY_TRANSLATION', reason: 'Empty Khmer translation' };
+                if (!preQuality.valid) {
+                  lastRejectFeedback = buildSingleLineRescueFeedback(preQuality, candKh);
+                  console.warn(`[Stage 6 Mode A] Single-line rescue #${payloadItem.index} rejected on '${candidateModel}' (${preQuality.code || 'INVALID'}) — retrying with explicit correction.`);
                   continue;
                 }
                 const ok = applyTranslatedSegmentResult(targetSeg, candidate, payloadItem.maxKhmerWords, globalIdx, { isFastOcrMode });
@@ -1833,6 +1885,7 @@ Return JSON ONLY:
 
 module.exports = {
   generateModeSpecificScript,
+  buildSingleLineRescueFeedback,
   callStage6GenerateWithTimeout,
   STAGE6_BATCH_TIMEOUT_MS,
   STAGE6_RESCUE_TIMEOUT_MS,

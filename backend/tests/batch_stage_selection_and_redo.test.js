@@ -11,6 +11,9 @@ const FRONTEND_SRC = path.join(ROOT_DIR, 'frontend', 'src');
 const HELPER_URL = pathToFileURL(
   path.join(FRONTEND_SRC, 'features', 'gemini-route', 'utils', 'batchStageSelection.js')
 ).href;
+const SELECTION_LOCK_URL = pathToFileURL(
+  path.join(FRONTEND_SRC, 'features', 'gemini-route', 'utils', 'stageSelectionLock.js')
+).href;
 
 function buildDemucsFixtureFields(num, hasDemucsTurbo, hasDemucsFight) {
   const presets = [];
@@ -361,15 +364,97 @@ test('4. Tab switching never leaves 100%-done tabs stuck at 0/57 while preservin
   assert.equal(fightSummary.todo, 57);
 });
 
+test('Stage-scoped selection unlocks TTS during Translate and syncs the full pending range', async () => {
+  const mod = await import(HELPER_URL);
+  const selectionLock = await import(SELECTION_LOCK_URL);
+  const episodes = buildEpisodeSeries(100, (i) => ({
+    hasScript: true,
+    hasAudio: i < 22 || i >= 98,
+  }));
+  const ctx = { separationPreset: 'turbo' };
+  const staleSelection = new Set(
+    episodes.filter((ep) => ep.episodeNumber >= 71).map((ep) => ep.id)
+  );
+  const stageSwitch = mod.buildStageTabSwitchTransition({
+    episodes,
+    currentStageKey: 'translate',
+    targetStageKey: 'tts',
+    previousStatusFilter: 'all',
+    currentSelectedIds: staleSelection,
+    ctx,
+  });
+
+  assert.equal(stageSwitch.selectedIds, null, 'Manual selection can remain until a stage filter is chosen');
+
+  const ttsLockedDuringTranslate = selectionLock.isActiveStageSelectionLocked('tts', {
+    isBatchExecutionActive: true,
+    runnerStates: { translate: { status: 'running' } },
+  });
+  assert.equal(ttsLockedDuringTranslate, false);
+
+  const pendingTransition = mod.buildStageFilterTransition({
+    episodes,
+    stageKey: stageSwitch.cardStageView,
+    targetFilter: 'todo',
+    syncSelection: !ttsLockedDuringTranslate,
+    ctx,
+  });
+  assert.equal(pendingTransition.selectedIds.size, 76);
+  assert.equal(pendingTransition.selectedIds.has('ep_23'), true, 'Selection begins at the earliest pending episode');
+  assert.equal(pendingTransition.selectedIds.has('ep_70'), true, 'Pending episodes above the stale subset are included');
+  assert.equal(pendingTransition.selectedIds.has('ep_71'), true);
+  assert.equal(pendingTransition.selectedIds.has('ep_22'), false, 'Completed episodes stay out of Pending selection');
+  assert.equal(pendingTransition.selectedIds.has('ep_99'), false);
+
+  const plan = mod.resolveStageActionTargets({
+    episodes,
+    stageKey: 'tts',
+    selectedEpIds: pendingTransition.selectedIds,
+    ctx,
+  });
+  assert.equal(plan.runPendingTargets.length, 76);
+
+  const ttsLockedDuringTts = selectionLock.isActiveStageSelectionLocked('tts', {
+    isBatchExecutionActive: true,
+    runnerStates: { voice: { status: 'running' } },
+  });
+  assert.equal(ttsLockedDuringTts, true);
+  const lockedTransition = mod.buildStageFilterTransition({
+    episodes,
+    stageKey: 'tts',
+    targetFilter: 'todo',
+    syncSelection: !ttsLockedDuringTts,
+    ctx,
+  });
+  assert.equal(lockedTransition.selectedIds, null, 'A running TTS stage does not sync selection');
+});
+
+test('Translate fallback partitions unscripted episodes from scripted broken text for repair', async () => {
+  const mod = await import(HELPER_URL);
+  const episodes = [
+    makeEpisode(1),
+    makeEpisode(2, { hasScript: true, textBroken: true }),
+    makeEpisode(3, { hasScript: true, textBroken: true, ocrOnly: true }),
+  ];
+
+  const { unscripted, brokenText } = mod.partitionTranslateFallbackTargets(episodes);
+  assert.deepEqual(unscripted.map((ep) => ep.id), ['ep_1']);
+  assert.deepEqual(brokenText.map((ep) => ep.id), ['ep_2']);
+});
+
 test('5. Batch Studio UI components wire unified 5-tab toolbar, selection buttons, and Redo without dropping done episodes', () => {
   const focusBar = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'BatchStageFocusBar.jsx'), 'utf8');
   const queueView = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'useEpisodeQueueView.js'), 'utf8');
   const queueSection = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'BatchQueueSection.jsx'), 'utf8');
   const stepBar = fs.readFileSync(path.join(FRONTEND_SRC, 'features', 'dubbing-runner', 'DubbingStepCardsBar.jsx'), 'utf8');
   const epSelection = fs.readFileSync(path.join(FRONTEND_SRC, 'features', 'gemini-route', 'hooks', 'useEpisodeSelection.js'), 'utf8');
+  const episodeCard = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'BatchEpisodeCard.jsx'), 'utf8');
+  const quickSelect = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'BatchQuickSelectRow.jsx'), 'utf8');
 
   // Shared helper imported by both focus bar and queue view hook
   assert.match(focusBar, /batchStageSelection/);
+  assert.match(focusBar, /partitionTranslateFallbackTargets\(unfinishedSeries\)/);
+  assert.match(focusBar, /triggerSequentialWithDialogFallback\('repair', brokenText, effectiveSetupOptions\)/);
   assert.match(queueView, /batchStageSelection/);
 
   // Uniform 3-way filters + explicit selection actions + Redo buttons for ALL 5 tabs
@@ -404,6 +489,13 @@ test('5. Batch Studio UI components wire unified 5-tab toolbar, selection button
   assert.match(queueSection, /onSelectStageDoneEpisodes=\{handleSelectStageDoneEpisodes\}/);
   assert.match(queueSection, /onSelectStageTodoEpisodes=\{handleSelectStageTodoEpisodes\}/);
   assert.match(queueSection, /onClearStageSelection=\{handleClearSelection\}/);
+  assert.match(queueSection, /isActiveStageSelectionLocked=\{isActiveStageSelectionLocked\}/);
+  assert.match(queueSection, /isSelectionLocked=\{isActiveStageSelectionLocked\}/);
+  assert.match(episodeCard, /disabled=\{!hasVideo \|\| isSelectionLocked\}/);
+  assert.match(quickSelect, /disabled=\{isSelectionLocked\}/);
+  assert.match(queueView, /syncSelection: Boolean\(syncSelection && !isActiveStageSelectionLocked\)/);
+  assert.match(focusBar, /Run 1-by-1 \(\$\{runPendingCount\}\)/);
+  assert.match(focusBar, /selected \/ \$\{todoCount\} pending episodes/);
 
   // useEpisodeSelection handleSelectAll alias no longer skips completed episodes
   assert.match(epSelection, /const handleSelectAll = handleSelectAllEpisodes;/);

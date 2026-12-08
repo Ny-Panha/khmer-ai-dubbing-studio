@@ -160,6 +160,7 @@ describe('1. Auto-promote Track 2 clips back to Track 1 (VOICE 1) when overlap r
   it('TimelineEditor and TimelineTracksCanvas lane allocators only pin userShifted clips (never pin non-userShifted trackRow > 0)', () => {
     const editorSrc = fs.readFileSync(path.join(ROOT, 'frontend/src/components/timeline/TimelineEditor.jsx'), 'utf8');
     const canvasSrc = fs.readFileSync(path.join(ROOT, 'frontend/src/components/timeline/TimelineTracksCanvas.jsx'), 'utf8');
+    const timelineUtilsSrc = fs.readFileSync(path.join(ROOT, 'frontend/src/utils/timelineUtils.js'), 'utf8');
 
     assert.equal(
       editorSrc.includes('(seg.userShifted || seg.trackRow > 0)'),
@@ -171,7 +172,8 @@ describe('1. Auto-promote Track 2 clips back to Track 1 (VOICE 1) when overlap r
       false,
       'TimelineTracksCanvas must NOT permanently pin non-userShifted clips on Track 2'
     );
-    assert.match(editorSrc, /typeof seg\.trackRow === 'number' && seg\.userShifted/);
+    assert.match(editorSrc, /allocateVoiceSegmentRows\(segmentsWithSpeedDrafts\)/);
+    assert.match(timelineUtilsSrc, /typeof seg\.trackRow === 'number' && seg\.userShifted/);
     assert.match(canvasSrc, /typeof seg\.trackRow === 'number' && seg\.userShifted/);
   });
 

@@ -1231,7 +1231,6 @@ export function resolveVoiceSegmentBounds(seg, idx = 0) {
   }
 
   const isUserTrimmed = Boolean(seg.userTrimmed);
-  const isAudioTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
   if (isUserTrimmed && typeof seg.audioEndSec === 'number' && Number.isFinite(seg.audioEndSec) && seg.audioEndSec > start) {
     return { start, end: r3(seg.audioEndSec) };
   }
@@ -1242,26 +1241,14 @@ export function resolveVoiceSegmentBounds(seg, idx = 0) {
   const slotEnd = (typeof seg.endSec === 'number' && Number.isFinite(seg.endSec) && seg.endSec > slotStart)
     ? seg.endSec
     : resolveAutoAlignCanonicalEnd(seg, slotStart);
-  const slotDur = Math.max(0.1, slotEnd - slotStart);
   const audioSpan = (typeof seg.audioEndSec === 'number' && Number.isFinite(seg.audioEndSec) && seg.audioEndSec > start)
     ? (seg.audioEndSec - start)
     : null;
-  const slotSpan = audioSpan !== null
-    ? audioSpan
-    : (slotEnd > slotStart ? (slotEnd - slotStart) : 2.5);
 
-  const hasAudio = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile);
   const effectiveDur = getSegmentTimelineDuration(seg, 0);
 
   if (Number.isFinite(effectiveDur) && effectiveDur > 0) {
-    let renderedDur = effectiveDur;
-    if (isAudioTrimmed && audioSpan !== null && audioSpan < renderedDur) {
-      renderedDur = audioSpan;
-    } else if (hasAudio && effectiveDur >= slotDur && slotSpan < effectiveDur) {
-      // Match TimelineTracksCanvas visual overrun box clamp so drag preview & moveClip bounds are identical
-      renderedDur = slotSpan;
-    }
-    return { start, end: r3(start + renderedDur) };
+    return { start, end: r3(start + effectiveDur) };
   }
 
   if (audioSpan !== null) {

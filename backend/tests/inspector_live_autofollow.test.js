@@ -108,6 +108,12 @@ describe('Inspector Live Playhead Auto-Follow & Timeline Bounds Sync', () => {
       'VoiceSettings.jsx must update livePlaybackSegId inside startTransition so 60fps playback never stutters'
     );
     assert.ok(
+      src.includes('LIVE_INSPECTOR_FOLLOW_THROTTLE_MS = 120') &&
+      src.includes('scheduleInspectorFollow(segKey)') &&
+      src.includes('followUpdate.timeout = setTimeout('),
+      'Inspector auto-follow updates must be throttled to one transition per 120ms during playback'
+    );
+    assert.ok(
       src.includes('liveFollowSkippedWhileTypingRef.current = true;') &&
       src.includes("document.addEventListener('focusout', handleFocusOut)"),
       'VoiceSettings.jsx must freeze auto-follow while typing in Inspector and catch up on focusout'

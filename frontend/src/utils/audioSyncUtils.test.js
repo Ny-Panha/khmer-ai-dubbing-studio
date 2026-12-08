@@ -10,11 +10,17 @@ import {
   isAudioUrlForEpisodeScope,
   resolveSegmentTimelineEndBound,
   buildNextSpokenSegmentStartMap,
+  applySegmentSpeedDrafts,
+  resolveRenderedVoiceDuration,
+  recomputeSegmentAudioOverrun,
   computeSegmentAudioSyncTarget,
   startSegmentAudioAtOffset,
   isVideoClipMutedAtTime,
   computeLiveVideoAudioPlan,
 } from './audioSyncUtils.js';
+import { getSegmentSpeedDraftPreviewKey } from './sliderDraftPreview.js';
+import { promoteNonCollidingVoiceClips, resolveVoiceSegmentBounds } from './timelineOps.js';
+import { allocateVoiceSegmentRows } from './timelineUtils.js';
 import {
   normalizeEffectConfigKey,
   isPreBakedThoughtAudioRef,
@@ -99,6 +105,125 @@ test('exposes all 11 clip speed presets and steps cleanly by ±0.05 without drif
   assert.equal(stepClipSpeed(1.3, -CLIP_SPEED_STEP), 1.25);
   assert.equal(stepClipSpeed(0.52, -CLIP_SPEED_STEP), 0.5);
   assert.equal(stepClipSpeed(1.98, CLIP_SPEED_STEP), 2.0);
+});
+
+test('speed drafts resize true rendered extent and update audio timing across supported speeds', () => {
+  const segment = {
+    id: 'speed-preview',
+    audioUrl: '/uploads/audio/speed-preview.mp3',
+    audioStartSec: 10,
+    startSec: 10,
+    endSec: 12,
+    audioEndSec: 13.6,
+    baseAudioDurationSec: 3.6,
+    finalAudioDuration: 3.6,
+    audioDurationSec: 3.6,
+    speed: 1,
+    appliedSpeed: 1,
+  };
+  const previewKey = getSegmentSpeedDraftPreviewKey(segment, 0);
+  for (const speed of [0.75, 1, 1.4, 1.8]) {
+    const drafted = applySegmentSpeedDrafts([segment], new Map([[previewKey, speed]]))[0];
+    const expectedDuration = Number((3.6 / speed).toFixed(4));
+    assert.equal(drafted.finalAudioDuration, expectedDuration, `${speed}x finalAudioDuration`);
+    assert.equal(drafted.audioDurationSec, expectedDuration, `${speed}x audioDurationSec`);
+    assert.equal(drafted.audioEndSec, Number((10 + expectedDuration).toFixed(3)), `${speed}x audioEndSec`);
+    assert.equal(resolveRenderedVoiceDuration(drafted, {
+      rawStart: 10,
+      rawAudioExtent: 3.6 / speed,
+      slotSpan: 2,
+      storedSpeed: 1,
+      draftSpeed: speed,
+    }), 3.6 / speed, `${speed}x rendered extent must not clamp to subtitle slot`);
+  }
+});
+
+test('live speed drafts immediately update collision state and promote cleared clips', () => {
+  const first = {
+    id: 'first',
+    startSec: 10,
+    endSec: 11,
+    audioStartSec: 10,
+    audioEndSec: 13.6,
+    baseAudioDurationSec: 3.6,
+    finalAudioDuration: 3.6,
+    audioDurationSec: 3.6,
+    speed: 1,
+    appliedSpeed: 1,
+    audioUrl: '/uploads/audio/first.mp3',
+  };
+  const next = {
+    id: 'next',
+    startSec: 12.7,
+    endSec: 13.7,
+    audioStartSec: 12.7,
+    audioEndSec: 13.7,
+    finalAudioDuration: 1,
+    audioDurationSec: 1,
+    audioUrl: '/uploads/audio/next.mp3',
+    trackRow: 1,
+  };
+  const previewKey = getSegmentSpeedDraftPreviewKey(first, 0);
+  const applySpeed = (speed) => {
+    const firstDraft = applySegmentSpeedDrafts([first], new Map([[previewKey, speed]]))[0];
+    const draftSegments = [firstDraft, next];
+    const firstBounds = resolveVoiceSegmentBounds(firstDraft, 0);
+    assert.equal(firstBounds.end > next.audioStartSec, speed === 0.75, `${speed}x collision state`);
+    return promoteNonCollidingVoiceClips(draftSegments).segments[1].trackRow;
+  };
+
+  assert.equal(applySpeed(0.75), 1, 'slower preview overlaps and moves the next clip to VOICE 2');
+  assert.equal(applySpeed(1.4), 0, 'faster preview clears the collision and restores VOICE 1');
+  assert.equal(applySpeed(1.8), 0, 'fastest tested preview remains clear on VOICE 1');
+});
+
+test('live speed drafts immediately stagger and unstagger adjacent voice clips', () => {
+  const first = {
+    id: 'first-row',
+    audioStartSec: 10,
+    startSec: 10,
+    endSec: 11,
+    baseAudioDurationSec: 3.6,
+    finalAudioDuration: 3.6,
+    audioDurationSec: 3.6,
+    speed: 1,
+    appliedSpeed: 1,
+    audioUrl: '/uploads/audio/first-row.mp3',
+  };
+  const next = {
+    id: 'next-row',
+    audioStartSec: 12.7,
+    startSec: 12.7,
+    endSec: 13.7,
+    finalAudioDuration: 1,
+    audioDurationSec: 1,
+    audioUrl: '/uploads/audio/next-row.mp3',
+  };
+  const previewKey = getSegmentSpeedDraftPreviewKey(first, 0);
+  const getRowsAtSpeed = (speed) => {
+    const draftedFirst = applySegmentSpeedDrafts([first], new Map([[previewKey, speed]]))[0];
+    return allocateVoiceSegmentRows([draftedFirst, next]);
+  };
+
+  assert.deepEqual(getRowsAtSpeed(0.75), [0, 1], 'slowing the first clip introduces a VOICE 2 collision');
+  assert.deepEqual(getRowsAtSpeed(1.4), [0, 0], 'speeding up the first clip clears collision and returns to VOICE 1');
+});
+
+test('audio overrun follows the next chronological spoken segment on the matching lane', () => {
+  const segment = { audioStartSec: 20, audioEndSec: 22.8, trackRow: 0, audioUrl: '/20.mp3' };
+  const shiftedOtherLane = {
+    audioStartSec: 22,
+    audioEndSec: 23,
+    trackRow: 1,
+    userShifted: true,
+    audioUrl: '/22.mp3',
+  };
+  const sameLaneNext = { audioStartSec: 23.2, trackRow: 0, audioUrl: '/23.mp3' };
+  const segments = [segment, shiftedOtherLane, sameLaneNext];
+
+  assert.equal(recomputeSegmentAudioOverrun(segment, segments, 0), false);
+  assert.equal(recomputeSegmentAudioOverrun({ ...segment, audioEndSec: 23.5 }, segments, 0), true);
+  assert.equal(recomputeSegmentAudioOverrun(segment, [segment], 0), false);
 });
 
 test('mutes both raw video and Clean Demucs BGM across muted #7 dialogue clip and Gap (00:25–00:28)', () => {
@@ -656,7 +781,7 @@ test('timeline bound clamp stops playback and scales waveform 1:1 when MP3 excee
   assert.equal(item6.sourceNode.stopped, true);
 });
 
-test('EP3 regression: #5 (4.5s MP3 in 3.0s slot 12.7-15.7) stops cleanly at 15.7s so #6 (15.8-17.2) plays audibly without overlap', () => {
+test('EP3 regression: #5 (4.5s MP3) clamps at #6 nextStart 15.8s, not stale endSec 15.7s', () => {
   const seg5 = {
     id: 5,
     startSec: 12.7,
@@ -691,7 +816,8 @@ test('EP3 regression: #5 (4.5s MP3 in 3.0s slot 12.7-15.7) stops cleanly at 15.7
   const nextStarts = buildNextSpokenSegmentStartMap(segments);
   const seg5NextStart = nextStarts.get(seg5) ?? null;
   assert.equal(seg5NextStart, 15.8);
-  assert.equal(resolveSegmentTimelineEndBound(seg5, 12.7, seg5NextStart), 15.7);
+  assert.equal(resolveSegmentTimelineEndBound(seg5, 12.7, seg5NextStart), 15.8);
+  assert.equal(resolveSegmentTimelineEndBound({ ...seg5, endSec: 14.0 }, 12.7, seg5NextStart), 15.8);
 
   // At t=15.85 (inside #6): #5 MUST be out of range (zero overlap) and #6 MUST be active at full volume
   const target5At6 = computeSegmentAudioSyncTarget({
@@ -710,11 +836,11 @@ test('EP3 regression: #5 (4.5s MP3 in 3.0s slot 12.7-15.7) stops cleanly at 15.7
     playbackRate: 1.0,
     nextSpokenSegStart: nextStarts.get(seg6) ?? null,
   });
-  assert.equal(target5At6.effectiveSegEnd, 15.7);
+  assert.equal(target5At6.effectiveSegEnd, 15.8);
   assert.equal(target5At6.inRange, false, '#5 must not stay in range inside #6 (15.8-17.2)');
   assert.equal(target6At6.inRange, true, '#6 must be in range at t=15.85');
 
-  // WebAudioScheduler stops #5 strictly at 15.7s with 15ms tail fade-out and starts #6 cleanly at 15.8s
+  // WebAudioScheduler clamps #5 to #6's start at 15.8s and starts #6 cleanly without overlap
   const ctx = createMockWebAudioContext();
   ctx.currentTime = 0;
   const scheduler = new WebAudioScheduler({ maxCachedBuffers: 8 });
@@ -740,12 +866,12 @@ test('EP3 regression: #5 (4.5s MP3 in 3.0s slot 12.7-15.7) stops cleanly at 15.7
   const item6 = scheduler.scheduledNodes.get('6');
   assert.ok(item5, '#5 should be scheduled at t=14.0');
   assert.ok(item6, '#6 should be lookahead-scheduled at t=15.8');
-  assert.equal(item5.segEnd, 15.7, '#5 must clamp strictly to 15.7s, never overrun to 17.2s');
-  assert.ok(Math.abs(item5.sourceNode.startedArgs[2] - 1.7) <= 0.02, '#5 BufferSource remaining duration from 14.0 must stop at 15.7s (1.7s)');
+  assert.equal(item5.segEnd, 15.8, '#5 must clamp to #6 nextStart 15.8s, not the stale endSec');
+  assert.ok(Math.abs(item5.sourceNode.startedArgs[2] - 1.8) <= 0.02, '#5 BufferSource remaining duration from 14.0 must stop at 15.8s (1.8s)');
   assert.equal(item6.segStart, 15.8);
   assert.equal(item6.segEnd, 17.2);
 
-  // At t=15.72 (right after #5 end, before #6 start), #5 node is stopped cleanly
+  // At t=15.72 (before #5/#6 boundary), #5 remains scheduled; after the boundary it is evicted
   scheduler.syncAtTimelineTime({
     timelineNow: 15.72,
     playbackRate: 1.0,
@@ -756,9 +882,20 @@ test('EP3 regression: #5 (4.5s MP3 in 3.0s slot 12.7-15.7) stops cleanly at 15.7
     isKhmerMuted: false,
     lookaheadSec: 2.5,
   });
-  assert.equal(scheduler.scheduledNodes.has('5'), false, '#5 must be evicted/stopped past 15.7s');
-  assert.equal(item5.sourceNode.stopped, true);
+  assert.equal(scheduler.scheduledNodes.has('5'), true, '#5 may play up to #6 start but not past it');
   assert.equal(scheduler.scheduledNodes.has('6'), true, '#6 must remain scheduled to play audibly at 15.8-17.2s');
+  scheduler.syncAtTimelineTime({
+    timelineNow: 15.82,
+    playbackRate: 1.0,
+    segments,
+    seriesId: 's1',
+    episodeId: 'ep_3',
+    khmerVolume: 1.0,
+    isKhmerMuted: false,
+    lookaheadSec: 2.5,
+  });
+  assert.equal(scheduler.scheduledNodes.has('5'), false, '#5 must be evicted after nextStart 15.8s');
+  assert.equal(item5.sourceNode.stopped, true);
 
   // Stale master narration from before clamp/boundary rules is never preferred over per-segment playback
   const ep3Master = '/uploads/projects/s1/episodes/ep_3/audio/ep_3_narration_khmer.mp3';

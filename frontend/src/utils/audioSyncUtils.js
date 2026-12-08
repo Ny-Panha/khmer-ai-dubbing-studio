@@ -307,12 +307,129 @@ export function mergeSegmentSpeedAudioResult(currentSegment, speedResult) {
   return merged;
 }
 
+export function resolveRenderedVoiceDuration(
+  seg,
+  { rawStart = 0, rawAudioExtent = null, slotSpan = 2.5, storedSpeed = 1.0, draftSpeed = null } = {}
+) {
+  const hasAudio = Boolean(seg?.audioUrl || seg?.audioPath || seg?.audioFile);
+  if (!hasAudio || rawAudioExtent === null || !Number.isFinite(rawAudioExtent) || rawAudioExtent <= 0) {
+    return slotSpan;
+  }
+  let renderedDuration = rawAudioExtent;
+  if (
+    seg?.userTrimmed &&
+    typeof seg?.audioEndSec === 'number' &&
+    !Number.isNaN(seg.audioEndSec) &&
+    seg.audioEndSec > rawStart
+  ) {
+    const baseTrimSpan = seg.audioEndSec - rawStart;
+    const userTrimSpan = (
+      draftSpeed !== null &&
+      Number.isFinite(draftSpeed) &&
+      draftSpeed > 0 &&
+      Number.isFinite(storedSpeed) &&
+      storedSpeed > 0
+    )
+      ? (baseTrimSpan * storedSpeed) / draftSpeed
+      : baseTrimSpan;
+    if (userTrimSpan < renderedDuration) {
+      renderedDuration = userTrimSpan;
+    }
+  }
+  return renderedDuration;
+}
+
+export function recomputeSegmentAudioOverrun(segment, segments, index, fallbackStartSec = 0) {
+  if (!segment || typeof segment !== 'object') return false;
+  const segmentStart = Number(segment.audioStartSec ?? segment.startSec ?? fallbackStartSec);
+  const segmentEnd = Number(segment.audioEndSec);
+  if (!Number.isFinite(segmentStart) || !Number.isFinite(segmentEnd)) return false;
+
+  const curRow = typeof segment.trackRow === 'number' && Number.isFinite(segment.trackRow)
+    ? segment.trackRow
+    : 0;
+  let earliestNextStart = Infinity;
+  const safeSegments = Array.isArray(segments) ? segments : [];
+
+  for (let i = 0; i < safeSegments.length; i++) {
+    if (i === index) continue;
+    const item = safeSegments[i];
+    if (!item || item === segment || isSegmentMuted(item) || isSegmentSkipTts(item) || item.ttsStatus === 'empty_text') continue;
+    const hasSpokenAudio = Boolean(
+      item.audioUrl || item.audioPath || item.audioFile ||
+      Number(item.audioDurationSec) > 0 ||
+      Number(item.finalAudioDuration) > 0
+    );
+    if (!hasSpokenAudio) continue;
+
+    const itemStart = Number(item.audioStartSec ?? item.startSec);
+    if (!Number.isFinite(itemStart) || itemStart <= segmentStart + 0.05) continue;
+
+    const itemRow = typeof item.trackRow === 'number' && Number.isFinite(item.trackRow)
+      ? item.trackRow
+      : 0;
+    if (item.userShifted && itemRow !== curRow) continue;
+    if (itemStart < earliestNextStart) earliestNextStart = itemStart;
+  }
+
+  if (!Number.isFinite(earliestNextStart)) return false;
+  return segmentEnd > earliestNextStart - 0.04;
+}
+
 export function applySegmentSpeedDrafts(segments, drafts) {
   if (!Array.isArray(segments) || !(drafts instanceof Map) || drafts.size === 0) return segments;
   return segments.map((segment, index) => {
     const previewSpeed = drafts.get(getSegmentSpeedDraftPreviewKey(segment, index));
-    if (!Number.isFinite(previewSpeed)) return segment;
-    return { ...segment, speed: previewSpeed, speedPending: true };
+    if (!Number.isFinite(previewSpeed) || previewSpeed <= 0) return segment;
+
+    const currentSpeedRaw = Number(segment?.appliedSpeed ?? segment?.speed ?? 1);
+    const currentSpeed = Number.isFinite(currentSpeedRaw) && currentSpeedRaw > 0 ? currentSpeedRaw : 1;
+    const baseDurRaw = Number(
+      segment?.baseAudioDurationSec ||
+      segment?.rawAudioDurationSec ||
+      segment?.naturalAudioDuration ||
+      0
+    );
+    const currentDurRaw = Number(
+      segment?.finalAudioDuration ||
+      segment?.audioDurationSec ||
+      segment?.audioDuration ||
+      segment?.rawAudioDur ||
+      0
+    );
+    const resolvedBaseDur = baseDurRaw > 0
+      ? baseDurRaw
+      : (currentDurRaw > 0 ? currentDurRaw * currentSpeed : 0);
+
+    if (!(resolvedBaseDur > 0)) {
+      return { ...segment, speed: previewSpeed, speedPending: true };
+    }
+
+    let nextDur = Number((resolvedBaseDur / previewSpeed).toFixed(4));
+    const startSec = Number(segment?.audioStartSec ?? segment?.startSec);
+    if (
+      segment?.userTrimmed &&
+      Number.isFinite(startSec) &&
+      typeof segment?.audioEndSec === 'number' &&
+      Number.isFinite(segment.audioEndSec) &&
+      segment.audioEndSec > startSec
+    ) {
+      const trimmedDur = ((segment.audioEndSec - startSec) * currentSpeed) / previewSpeed;
+      nextDur = Math.min(nextDur, Number(trimmedDur.toFixed(4)));
+    }
+    nextDur = Math.max(0.1, nextDur);
+
+    const nextPatch = {
+      ...segment,
+      speed: previewSpeed,
+      speedPending: true,
+      finalAudioDuration: nextDur,
+      audioDurationSec: nextDur,
+      audioDuration: nextDur,
+      ...(Number.isFinite(startSec) ? { audioEndSec: Number((startSec + nextDur).toFixed(3)) } : {}),
+    };
+    delete nextPatch.renderedEnd;
+    return nextPatch;
   });
 }
 
@@ -484,13 +601,6 @@ export function resolveSegmentTimelineEndBound(seg, segStart = 0, nextSpokenSegS
   let bound = null;
   if (renderedEnd !== null) {
     bound = renderedEnd;
-  } else if (seg.userTrimmed) {
-    bound = audioEndSec ?? endSec;
-  } else if (audioEndSec !== null && endSec !== null && audioEndSec > endSec + 0.02) {
-    const collidesWithNext = nextStart !== null && audioEndSec > nextStart - 0.01;
-    bound = (collidesWithNext || seg.audioOverrun)
-      ? Math.min(endSec, audioEndSec)
-      : audioEndSec;
   } else {
     bound = audioEndSec ?? endSec;
   }

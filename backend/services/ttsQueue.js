@@ -17,7 +17,7 @@ function createTtsQueue({
   now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
   getCooldownError = () => null, onTiming = () => {},
   maxPending = 32, interactiveWaitMs = 8000, batchWaitMs = 120000,
-  concurrency = DEFAULT_TTS_CONCURRENCY, recoverySuccesses = 5, isNetworkError = () => false,
+  concurrency = DEFAULT_TTS_CONCURRENCY, recoverySuccesses = 3, isNetworkError = () => false,
 } = {}) {
   const pending = [];
   const requested = Number(concurrency);
@@ -96,7 +96,9 @@ function createTtsQueue({
         } else if (isNetworkError(err)) {
           successes = 0;
           pressureEpoch++;
-          if (++networkErrors >= 2) limit = Math.min(limit, 2);
+          if (++networkErrors >= 2 && !rateLimited) {
+            limit = Math.min(maxConcurrency, Math.max(3, Math.min(limit, Math.floor(limit / 2))));
+          }
         } else {
           successes = 0;
         }

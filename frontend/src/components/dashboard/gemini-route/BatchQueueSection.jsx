@@ -47,6 +47,7 @@ export default function BatchQueueSection({
     overallStagePercent,
     activeSeriesRepairJobs,
     isBatchExecutionActive,
+    isActiveStageSelectionLocked,
     isRepairBusy,
     isEpisodeFullyDone,
     jobsByEpisodeId,
@@ -156,6 +157,7 @@ export default function BatchQueueSection({
         stageSummary={stageSummary}
         stageCtx={stageCtx}
         isBatchExecutionActive={isBatchExecutionActive}
+        isActiveStageSelectionLocked={isActiveStageSelectionLocked}
         onSelectStageAllEpisodes={handleSelectStageAllEpisodes}
         onSelectStageDoneEpisodes={handleSelectStageDoneEpisodes}
         onSelectStageTodoEpisodes={handleSelectStageTodoEpisodes}
@@ -250,6 +252,7 @@ export default function BatchQueueSection({
                 runningPipelineEpIds={batchFields.runningPipelineEpIds}
                 rescanningEpisodeIds={batchFields.rescanningEpisodeIds}
                 isBatchExecutionActive={isBatchExecutionActive}
+                isSelectionLocked={isActiveStageSelectionLocked}
                 isEpisodeFullyDone={isEpisodeFullyDone}
                 isGeneratingBatchTTS={batchFields.isGeneratingBatchTTS}
                 isSeparatingBatchDemucs={batchFields.isSeparatingBatchDemucs}

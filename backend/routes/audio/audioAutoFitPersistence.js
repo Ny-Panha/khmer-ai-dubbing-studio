@@ -152,7 +152,14 @@ function buildAutoFitSyncSegment(seg) {
   };
 }
 
-async function resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments, fitTs, progressKey) {
+async function resyncAutoFitMasterNarration(
+  seriesId,
+  episodeId,
+  updatedSegments,
+  fitTs,
+  progressKey,
+  createAudio = createSynchronizedNarrationAudio
+) {
   appendAutoFitProgressLog(progressKey, seriesId, episodeId, {
     progress: 90,
     message: "កំពុង Sync Master Narration...",
@@ -171,11 +178,33 @@ async function resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments
 
     if (syncSegs.length === 0) return null;
 
-    await createSynchronizedNarrationAudio(syncSegs, fullAudioPath);
     const masterSig = computeMasterAudioSignature(syncSegs);
-    if (masterSig) {
+    const signaturePath = `${fullAudioPath}.sig`;
+    let existingMasterSig = "";
+    let existingMasterIsValid = false;
+    try {
+      existingMasterSig = fs.readFileSync(signaturePath, "utf8").trim();
+    } catch (signatureErr) {
+      if (signatureErr.code !== "ENOENT") {
+        console.warn(`[Auto-Fit Speed] Could not read master signature: ${signatureErr.message}`);
+      }
+    }
+    try {
+      const stat = fs.statSync(fullAudioPath);
+      existingMasterIsValid = stat.isFile() && stat.size > 250;
+    } catch (audioStatErr) {
+      if (audioStatErr.code !== "ENOENT") {
+        console.warn(`[Auto-Fit Speed] Could not inspect existing master audio: ${audioStatErr.message}`);
+      }
+    }
+
+    const canReuseMaster = Boolean(masterSig && existingMasterIsValid && existingMasterSig === masterSig);
+    if (!canReuseMaster) {
+      await createAudio(syncSegs, fullAudioPath);
+    }
+    if (masterSig && !canReuseMaster) {
       try {
-        fs.writeFileSync(`${fullAudioPath}.sig`, masterSig, "utf8");
+        fs.writeFileSync(signaturePath, masterSig, "utf8");
       } catch (_err) {
         // Non-fatal signature cache write error
       }
@@ -198,7 +227,9 @@ async function resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments
     }));
 
     appendAutoFitProgressLog(progressKey, seriesId, episodeId, {
-      logMessage: `🎙️ Master Narration បាន Sync រួចរាល់ (${syncSegs.length} segments via batches)`,
+      logMessage: canReuseMaster
+        ? `♻️ Reuse Master Narration ដែលមាន Signature ដូចគ្នា (${syncSegs.length} segments)`
+        : `🎙️ Master Narration បាន Sync រួចរាល់ (${syncSegs.length} segments via batches)`,
       publish: false,
     });
     return relAudioUrl;

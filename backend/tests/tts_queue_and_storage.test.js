@@ -160,7 +160,7 @@ test('three rapid interactive clip requests queue ahead of waiting batch work wi
   assert.equal(q.stats().pending, 0);
 });
 
-test('429 drops shared limit to one, ignores stale in-flight successes, and recovers one slot per five successes', async () => {
+test('429 drops shared limit to one, ignores stale in-flight successes, and recovers one slot per three successes', async () => {
   const time=clock();
   let until=0,calls=0,fail;
   const remaining=[];
@@ -184,25 +184,73 @@ test('429 drops shared limit to one, ignores stale in-flight successes, and reco
   assert.equal(calls,0);
   await time.advance(1);
   assert.equal(await next,'ok');
-  for(let i=0;i<4;i++) await q.run(()=> 'ok');
+  await q.run(()=> 'ok');
+  await flush();
+  assert.equal(q.stats().limit,1);
+  await q.run(()=> 'ok');
   await flush();
   assert.equal(q.stats().limit,2);
-  for(let i=0;i<5;i++) await q.run(()=> 'ok');
+  for(let i=0;i<3;i++) await q.run(()=> 'ok');
   await flush();
   assert.equal(q.stats().limit,3);
-  for(let i=0;i<5;i++) await q.run(()=> 'ok');
+  for(let i=0;i<3;i++) await q.run(()=> 'ok');
   await flush();
   assert.equal(q.stats().limit,4);
 });
 
-test('two network errors lower concurrency to two; one slot is recovered after five successes', async()=>{
+test('two transient network errors halve concurrency with a floor of three and recover after three successes', async()=>{
   const q=createTtsQueue({...clock(),concurrency:4,isNetworkError:err=>err.code==='ECONNRESET'});
   for(let i=0;i<2;i++) await assert.rejects(q.run(()=>{throw Object.assign(Error('network'),{code:'ECONNRESET'});}),{code:'ECONNRESET'});
   await flush();
-  assert.equal(q.stats().limit,2);
-  for(let i=0;i<5;i++) await q.run(()=> 'ok');
-  await flush();
   assert.equal(q.stats().limit,3);
+  for(let i=0;i<2;i++) await q.run(()=> 'ok');
+  assert.equal(q.stats().limit,3);
+  await q.run(()=> 'ok');
+  await flush();
+  assert.equal(q.stats().limit,4);
+});
+
+test('two transient network errors halve ten slots to five and keep 429 throttling at one', async () => {
+  const q = createTtsQueue({ ...clock(), concurrency: 10, isNetworkError: (err) => err.code === 'ECONNRESET' });
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(
+      q.run(() => { throw Object.assign(Error('network'), { code: 'ECONNRESET' }); }),
+      { code: 'ECONNRESET' }
+    );
+  }
+  await flush();
+  assert.equal(q.stats().limit, 5);
+
+  const singleSlot = createTtsQueue({
+    ...clock(),
+    concurrency: 1,
+    isNetworkError: (err) => err.code === 'ECONNRESET',
+  });
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(
+      singleSlot.run(() => { throw Object.assign(Error('network'), { code: 'ECONNRESET' }); }),
+      { code: 'ECONNRESET' }
+    );
+  }
+  assert.equal(singleSlot.stats().limit, 1, 'Network throttling must not exceed the configured cap');
+
+  const rateLimited = createTtsQueue({
+    ...clock(),
+    concurrency: 10,
+    isNetworkError: (err) => err.code === 'ECONNRESET',
+  });
+  const first = rateLimited.run(() => {
+    throw Object.assign(Error('429'), { code: 'TTS_RATE_LIMIT', retryAfterSec: 1 });
+  }, { interactive: false });
+  await assert.rejects(first, { code: 'TTS_RATE_LIMIT' });
+  assert.equal(rateLimited.stats().limit, 1);
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(
+      rateLimited.run(() => { throw Object.assign(Error('network'), { code: 'ECONNRESET' }); }),
+      { code: 'ECONNRESET' }
+    );
+  }
+  assert.equal(rateLimited.stats().limit, 1);
 });
 
 test('timed-out transport retains its provider slot until actual settlement', async()=>{

@@ -15,6 +15,7 @@ import {
   isEpisodeDoneForBatchStage,
   resolveStageActionTargets,
   buildStageRedoConfirmDialog,
+  partitionTranslateFallbackTargets,
 } from '../../features/gemini-route/utils/batchStageSelection';
 
 export const STAGE_FOCUS_META = {
@@ -167,6 +168,7 @@ export default function BatchStageFocusBar({
   stageSummary = { total: 0, done: 0, todo: 0 },
   stageCtx = null,
   isBatchExecutionActive = false,
+  isActiveStageSelectionLocked = false,
   onSelectStageAllEpisodes,
   onSelectStageDoneEpisodes,
   onSelectStageTodoEpisodes,
@@ -214,6 +216,7 @@ export default function BatchStageFocusBar({
   const effectiveTargetEpisodes = actionTargets.redoTargets;
   const redoCount = effectiveTargetEpisodes.length;
   const redoDisabled = !actionTargets.canRedo || isBatchExecutionActive;
+  const selectionLocked = isActiveStageSelectionLocked;
 
   const brokenTextCount = React.useMemo(() => {
     const scope = actionTargets.hasSelection ? actionTargets.selectedEpisodes : episodes;
@@ -277,6 +280,12 @@ export default function BatchStageFocusBar({
   const totalCount = Number(stageSummary.total ?? episodes.length) || 0;
   const doneCount = Number(stageSummary.done ?? 0) || 0;
   const todoCount = Number(stageSummary.todo ?? 0) || 0;
+  const runPendingCount = normalizedStage === 'translate'
+    ? (actionTargets.runUnscriptedTargets.length || actionTargets.runBrokenTextTargets.length)
+    : actionTargets.runPendingTargets.length;
+  const runPendingLabel = runPendingCount > 0 ? `Run 1-by-1 (${runPendingCount})` : 'Run 1-by-1';
+  const runPendingCountTitle =
+    `${runPendingCount} selected / ${todoCount} pending episodes (${actionTargets.seriesPendingTargets.length} eligible to run)`;
 
   const overviewSteps = [
     {
@@ -357,7 +366,12 @@ export default function BatchStageFocusBar({
           cancelLabel: 'បោះបង់',
         });
         if (confirmed && hasUnfinished) {
-          triggerSequentialWithDialogFallback('translate', unfinishedSeries, effectiveSetupOptions);
+          const { unscripted, brokenText } = partitionTranslateFallbackTargets(unfinishedSeries);
+          if (unscripted.length > 0) {
+            triggerSequentialWithDialogFallback('translate', unscripted, effectiveSetupOptions);
+          } else if (brokenText.length > 0) {
+            triggerSequentialWithDialogFallback('repair', brokenText, effectiveSetupOptions);
+          }
         }
       }
       return;
@@ -782,10 +796,10 @@ export default function BatchStageFocusBar({
                       border: '1px solid rgba(129, 140, 248, 0.45)',
                       color: '#C7D2FE',
                     }}
-                    title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់បានបញ្ចប់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់គ្រប់ជំហានលើភាគមិនទាន់ធ្វើ (1-by-1)'}
+                    title={`${todoCount === 0 ? 'គ្រប់ភាគទាំងអស់បានបញ្ចប់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់គ្រប់ជំហានលើភាគមិនទាន់ធ្វើ (1-by-1)'} — ${runPendingCountTitle}`}
                   >
                     <Play size={10} fill="currentColor" />
-                    <span>Run 1-by-1</span>
+                    <span>{runPendingLabel}</span>
                   </button>
                   <button
                     type="button"
@@ -825,10 +839,10 @@ export default function BatchStageFocusBar({
                       border: '1px solid rgba(56, 189, 248, 0.42)',
                       color: '#7DD3FC',
                     }}
-                    title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មាន .SRT / Script រួចរាល់ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់ Translate / ចាប់ .SRT លើភាគដែលមិនទាន់ធ្វើ (1-by-1)'}
+                    title={`${todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មាន .SRT / Script រួចរាល់ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់ Translate / ចាប់ .SRT លើភាគដែលមិនទាន់ធ្វើ (1-by-1)'} — ${runPendingCountTitle}`}
                   >
                     <Play size={10} fill="currentColor" />
-                    <span>Run 1-by-1</span>
+                    <span>{runPendingLabel}</span>
                   </button>
                   <button
                     type="button"
@@ -922,10 +936,10 @@ export default function BatchStageFocusBar({
                       border: '1px solid rgba(168, 85, 247, 0.55)',
                       color: '#E9D5FF',
                     }}
-                    title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់បានបម្លែង Script ខ្លីរួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បម្លែង Script ខ្លីចំអត្ថន័យ 1-by-1'}
+                    title={`${todoCount === 0 ? 'គ្រប់ភាគទាំងអស់បានបម្លែង Script ខ្លីរួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បម្លែង Script ខ្លីចំអត្ថន័យ 1-by-1'} — ${runPendingCountTitle}`}
                   >
                     <Play size={10} fill="currentColor" />
-                    <span>Run 1-by-1</span>
+                    <span>{runPendingLabel}</span>
                   </button>
                   <button
                     type="button"
@@ -965,10 +979,10 @@ export default function BatchStageFocusBar({
                       border: '1px solid rgba(244, 114, 182, 0.42)',
                       color: '#F9A8D4',
                     }}
-                    title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បង្កើតសំឡេង AI ភាគដែលមិនទាន់មាន (1-by-1)'}
+                    title={`${todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បង្កើតសំឡេង AI ភាគដែលមិនទាន់មាន (1-by-1)'} — ${runPendingCountTitle}`}
                   >
                     <Play size={10} fill="currentColor" />
-                    <span>Run 1-by-1</span>
+                    <span>{runPendingLabel}</span>
                   </button>
                   <button
                     type="button"
@@ -1008,10 +1022,10 @@ export default function BatchStageFocusBar({
                       border: '1px solid rgba(245, 158, 11, 0.42)',
                       color: '#FDE68A',
                     }}
-                    title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់បាន Auto-Fit Speed រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់ Auto-Fit Speed ភាគដែលមិនទាន់បាន Fit (1-by-1)'}
+                    title={`${todoCount === 0 ? 'គ្រប់ភាគទាំងអស់បាន Auto-Fit Speed រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់ Auto-Fit Speed ភាគដែលមិនទាន់បាន Fit (1-by-1)'} — ${runPendingCountTitle}`}
                   >
                     <Play size={10} fill="currentColor" />
-                    <span>Run 1-by-1</span>
+                    <span>{runPendingLabel}</span>
                   </button>
                   <button
                     type="button"
@@ -1090,10 +1104,10 @@ export default function BatchStageFocusBar({
                         border: '1px solid rgba(16, 185, 129, 0.42)',
                         color: '#6EE7B7',
                       }}
-                      title={todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មាន Clean BGM រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បំបែក Clean BGM ភាគដែលមិនទាន់មាន (1-by-1)'}
+                      title={`${todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មាន Clean BGM រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បំបែក Clean BGM ភាគដែលមិនទាន់មាន (1-by-1)'} — ${runPendingCountTitle}`}
                     >
                       <Play size={10} fill="currentColor" />
-                      <span>Run 1-by-1</span>
+                      <span>{runPendingLabel}</span>
                     </button>
                     <button
                       type="button"
@@ -1121,10 +1135,10 @@ export default function BatchStageFocusBar({
           <button
             type="button"
             data-testid="btn-select-stage-all"
-            disabled={isBatchExecutionActive || totalCount === 0}
+            disabled={selectionLocked || totalCount === 0}
             onClick={onSelectStageAllEpisodes}
             style={buildQuickSelectBtnStyle({
-              disabled: isBatchExecutionActive || totalCount === 0,
+              disabled: selectionLocked || totalCount === 0,
               bg: 'rgba(56, 189, 248, 0.14)',
               border: 'rgba(56, 189, 248, 0.42)',
               color: '#7DD3FC',
@@ -1138,10 +1152,10 @@ export default function BatchStageFocusBar({
           <button
             type="button"
             data-testid="btn-select-stage-done"
-            disabled={isBatchExecutionActive || doneCount === 0}
+            disabled={selectionLocked || doneCount === 0}
             onClick={onSelectStageDoneEpisodes}
             style={buildQuickSelectBtnStyle({
-              disabled: isBatchExecutionActive || doneCount === 0,
+              disabled: selectionLocked || doneCount === 0,
               bg: 'rgba(16, 185, 129, 0.14)',
               border: 'rgba(16, 185, 129, 0.42)',
               color: '#6EE7B7',
@@ -1154,10 +1168,10 @@ export default function BatchStageFocusBar({
           <button
             type="button"
             data-testid="btn-select-stage-todo"
-            disabled={isBatchExecutionActive || todoCount === 0}
+            disabled={selectionLocked || todoCount === 0}
             onClick={onSelectStageTodoEpisodes}
             style={buildQuickSelectBtnStyle({
-              disabled: isBatchExecutionActive || todoCount === 0,
+              disabled: selectionLocked || todoCount === 0,
               bg: 'rgba(245, 158, 11, 0.14)',
               border: 'rgba(245, 158, 11, 0.4)',
               color: '#FDE68A',
@@ -1170,10 +1184,10 @@ export default function BatchStageFocusBar({
           <button
             type="button"
             data-testid="btn-clear-stage-selection"
-            disabled={isBatchExecutionActive || selectedCount === 0}
+            disabled={selectionLocked || selectedCount === 0}
             onClick={onClearStageSelection}
             style={buildQuickSelectBtnStyle({
-              disabled: isBatchExecutionActive || selectedCount === 0,
+              disabled: selectionLocked || selectedCount === 0,
               bg: 'var(--bg-elevated-panel)',
               border: 'var(--border-subtle)',
               color: 'var(--text-secondary)',

@@ -3,7 +3,7 @@ import { Upload, Volume2, VolumeX, Film } from 'lucide-react';
 import { formatTimecode, parseTimeToSeconds, formatMinSec } from '../../utils/timestampUtils';
 import { findAssociatedSegmentIndices, resolveSegmentIsFemale, doesClipMatchSegment } from '../../utils/timelineUtils';
 import { isGapClip, isAdClip } from '../../utils/timelineOps';
-import { buildNextSpokenSegmentStartMap } from '../../utils/audioSyncUtils';
+import { buildNextSpokenSegmentStartMap, resolveRenderedVoiceDuration } from '../../utils/audioSyncUtils';
 import { uploadVideoFile } from '../../services/api';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
 import { decodedPeaks, waveformKey, storedPeaks, ensureWaveformPeaks, ensureAudioUrlPeaks } from '../../utils/waveformCache';
@@ -396,23 +396,16 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
     : null;
   const canonicalSlotSpan = slotEnd > rawStart ? (slotEnd - rawStart) : 2.5;
   const nextSegStart = nextSpokenStartSec ?? null;
-  const collidesWithNext = Boolean(
-    nextSegStart !== null &&
-    typeof seg.audioEndSec === 'number' &&
-    seg.audioEndSec > nextSegStart - 0.01
-  );
-  const slotSpan = seg.userTrimmed
-    ? (rawAudioEndSpan ?? canonicalSlotSpan)
-    : (rawAudioEndSpan !== null && slotEnd > rawStart && (collidesWithNext || seg.audioOverrun)
-      ? Math.min(rawAudioEndSpan, canonicalSlotSpan)
-      : (rawAudioEndSpan ?? canonicalSlotSpan));
+  const slotSpan = (draftSpeed === null && rawAudioEndSpan !== null)
+    ? rawAudioEndSpan
+    : canonicalSlotSpan;
   const slotDur = Math.max(0.1, slotEnd - slotStart);
   const storedSpeed = (typeof seg.appliedSpeed === 'number' && seg.appliedSpeed > 0)
     ? seg.appliedSpeed
     : ((typeof seg.speed === 'number' && seg.speed > 0) ? seg.speed : 1.0);
 
   const storedAudioExtent = resolveVoiceAudioExtent(seg, storedSpeed, probedDuration);
-  const rawAudioDuration = Number(seg.rawAudioDurationSec || seg.naturalAudioDuration);
+  const rawAudioDuration = Number(seg.baseAudioDurationSec || seg.rawAudioDurationSec || seg.naturalAudioDuration);
   const rawAudioExtent = draftSpeed === null
     ? storedAudioExtent
     : (
@@ -424,20 +417,13 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
     );
   const realAudioDuration = (rawAudioExtent !== null && rawAudioExtent > 0) ? rawAudioExtent : slotSpan;
 
-  let renderedDuration = slotSpan;
-  if (hasAudio && rawAudioExtent !== null) {
-    if (rawAudioExtent >= slotDur) {
-      renderedDuration = Math.min(slotSpan, rawAudioExtent);
-    } else {
-      renderedDuration = rawAudioExtent;
-      if (seg.userTrimmed && typeof seg.audioEndSec === 'number' && seg.audioEndSec > rawStart) {
-        const userTrimSpan = seg.audioEndSec - rawStart;
-        if (userTrimSpan < renderedDuration) {
-          renderedDuration = userTrimSpan;
-        }
-      }
-    }
-  }
+  const renderedDuration = resolveRenderedVoiceDuration(seg, {
+    rawStart,
+    rawAudioExtent,
+    slotSpan,
+    storedSpeed,
+    draftSpeed,
+  });
 
   const rawEnd = rawStart + renderedDuration;
   const isClipMovingAssociated = clipMoveDelta !== null && clipMoveDelta !== undefined;
@@ -460,7 +446,9 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
   const isReviewNeeded = Boolean(seg.speakerReviewNeeded || seg.unverifiedSpeaker || seg.speakerStatus === 'review_needed' || isPlaceholderName);
 
   const overSec = hasAudio ? parseFloat((realAudioDuration - slotDur).toFixed(2)) : 0;
-  const isOverrun = Boolean(seg.audioOverrun);
+  const isOverrun = hasAudio
+    ? (nextSegStart !== null ? rawEnd > nextSegStart - 0.04 : false)
+    : Boolean(seg.audioOverrun);
   const isOver = isOverrun || (hasAudio && (overSec >= 0.15 || Boolean(seg.audioTrimmed && overSec > 0.05)));
   const overrunMarker = isOverrun ? ' ⚠️' : '';
   const overMarker = isOver ? (isOverrun ? overrunMarker : ` +${overSec.toFixed(1)}s`) : '';
@@ -1348,23 +1336,11 @@ function TimelineTracksCanvas({
           : parseTimeToSeconds(seg.start, idx * 4));
       const slotStart = (typeof seg.startSec === 'number' && !isNaN(seg.startSec)) ? seg.startSec : parseTimeToSeconds(seg.start, idx * 4);
       const slotEnd = (typeof seg.endSec === 'number' && !isNaN(seg.endSec)) ? seg.endSec : parseTimeToSeconds(seg.end, slotStart + 3.0);
-      const nextSegStart = nextSpokenStartMap.get(seg) ?? null;
       const rawAudioEndSpan = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > rawStart)
         ? (seg.audioEndSec - rawStart)
         : null;
       const canonicalSlotSpan = slotEnd > rawStart ? (slotEnd - rawStart) : 2.5;
-      const collidesWithNext = Boolean(
-        nextSegStart !== null &&
-        typeof seg.audioEndSec === 'number' &&
-        seg.audioEndSec > nextSegStart - 0.01
-      );
-      const slotSpan = seg.userTrimmed
-        ? (rawAudioEndSpan ?? canonicalSlotSpan)
-        : (rawAudioEndSpan !== null && slotEnd > rawStart && (collidesWithNext || seg.audioOverrun)
-          ? Math.min(rawAudioEndSpan, canonicalSlotSpan)
-          : (rawAudioEndSpan ?? canonicalSlotSpan));
-      const slotDur = Math.max(0.1, slotEnd - slotStart);
-      const hasAudio = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile);
+      const slotSpan = rawAudioEndSpan ?? canonicalSlotSpan;
       const appliedSpeed = (typeof seg.appliedSpeed === 'number' && seg.appliedSpeed > 0)
         ? seg.appliedSpeed
         : ((typeof seg.speed === 'number' && seg.speed > 0) ? seg.speed : 1.0);
@@ -1374,20 +1350,13 @@ function TimelineTracksCanvas({
         : null;
       const rawAudioExtent = resolveVoiceAudioExtent(seg, appliedSpeed, probedDuration);
 
-      let renderedDuration = slotSpan;
-      if (hasAudio && rawAudioExtent !== null) {
-        if (rawAudioExtent >= slotDur) {
-          renderedDuration = Math.min(slotSpan, rawAudioExtent);
-        } else {
-          renderedDuration = rawAudioExtent;
-          if (seg.userTrimmed && typeof seg.audioEndSec === 'number' && seg.audioEndSec > rawStart) {
-            const userTrimSpan = seg.audioEndSec - rawStart;
-            if (userTrimSpan < renderedDuration) {
-              renderedDuration = userTrimSpan;
-            }
-          }
-        }
-      }
+      const renderedDuration = resolveRenderedVoiceDuration(seg, {
+        rawStart,
+        rawAudioExtent,
+        slotSpan,
+        storedSpeed: appliedSpeed,
+        draftSpeed: null,
+      });
 
       const rawEnd = rawStart + renderedDuration;
 

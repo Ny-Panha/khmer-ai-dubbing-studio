@@ -1660,7 +1660,16 @@ function resolveBatchTranslationMatches(translations = [], expectedItems = []) {
   return matches;
 }
 
-function applyBatchTranslations({ batchSlice, dialogueList, dialoguePayload, batchOffset, globalIndices = null, parsed, isFastOcrMode }) {
+function applyBatchTranslations({
+  batchSlice,
+  dialogueList,
+  dialoguePayload,
+  batchOffset,
+  globalIndices = null,
+  parsed,
+  isFastOcrMode,
+  rejectedByGlobalIdx = null,
+}) {
   const translations = extractSegmentsFromParsedResponse(parsed);
   const castRegistry = Array.isArray(parsed?.castRegistry) ? parsed.castRegistry : [];
   const expectedItems = batchSlice.map((seg, i) => {
@@ -1687,8 +1696,15 @@ function applyBatchTranslations({ batchSlice, dialogueList, dialoguePayload, bat
       const maxWords = dialoguePayload[i]?.maxKhmerWords || 10;
       const ok = applyTranslatedSegmentResult(targetSeg, t, maxWords, gIdx, { isFastOcrMode, castRegistry });
       if (ok) {
+        if (rejectedByGlobalIdx instanceof Map) rejectedByGlobalIdx.delete(gIdx);
         appliedCount++;
       } else {
+        if (rejectedByGlobalIdx instanceof Map) {
+          const candRaw = cleanKhmerDialogueText(t.khmerText || t.khmerTranslatedText || t.khmer || t.khmer_dialogue || '');
+          const srcCn = String(targetSeg.originalChineseText || targetSeg.chineseText || targetSeg.originalText || '').trim();
+          const qRes = validateKhmerTranslationQuality(candRaw, srcCn, targetSeg);
+          rejectedByGlobalIdx.set(gIdx, { quality: qRes, candidateKhmer: candRaw });
+        }
         missingLocalIndices.push(localIdx);
       }
     } else {

@@ -2,12 +2,154 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-08 05:01 (UTC+7)
-- **Branch:** `fix/stage6-fast-ocr-quota` (kept current branch & unrelated unstaged edits intact; zero commits/merges to `main`)
+- **Timestamp:** 2026-12-08 13:33 (UTC+7)
+- **Branch:** `main` (uncommitted local changes; did NOT commit or push)
 
 ## Summary
 
-### 2026-12-08 05:01 — Cleaned `_tmp_phase2a_autofit_*` Test Leakage + Unified `HomeDashboard` / Sidebar / Top Bar Step 2 Voice Counts ✅
+### 2026-12-08 13:33 — Fixed `Repair` (`ជួសជុល (1)`) on `EP11 #11` (`ACKNOWLEDGMENT_GENDER_MISMATCH` + Manual Voice Override Block) ✅
+- **1. Root Cause Diagnosed on `ep_11` (`醉醒见红本，三十天约定终获真心第二季`):**
+  - `EP22` & `EP25` already repaired cleanly (`broken: 0`).
+  - `EP11` stayed at `ខូច 1 ឃ្លា` (`seg #11`: `cn: "是"`, `km: "ចាស។"`, `speaker: "តួស្រី 1"`, `voiceId: "km-KH-PisethNeural"`, `speakerGender: "MALE"`, `voiceAssignmentSource: "manual"`, `userOverridden: true`) because `repairBrokenService.js` had 3 gaps:
+    1. `isManualProtectedSegment` checked `seg.userOverridden === true`, which wrongly skipped segments with a manual **voice** override (`voiceAssignmentSource: "manual"` and no `manualTextOverridden`/`translationSource: "manual"`).
+    2. `repairBrokenService.js` never called `alignAcknowledgmentGenderToSegment()` before calling AI.
+    3. `repairBrokenService.js` did not pass `speakerGender` (`male`/`female`) into Gemini prompts, so Gemini kept returning `"ចាស"` for `"តួស្រី 1"`.
+- **2. Fixes Implemented:**
+  - `backend/utils/translationQuality.js`: Added and exported shared `alignAcknowledgmentGenderToSegment(seg)`.
+  - `backend/services/pipeline/pipelineTailRunner.js`: Reused `alignAcknowledgmentGenderToSegment` inside `alignAcknowledgmentGenderToSegmentVoice` (zero duplication).
+  - `backend/services/repairBrokenService.js`: Fixed `isManualProtectedSegment` to respect `voiceAssignmentSource !== 'manual'`, added deterministic pre-AI `alignAcknowledgmentGenderToSegment` sweep + extracted `applyRepairedTextSegmentState`, cleared `ACKNOWLEDGMENT_GENDER_MISMATCH`/`_failed`/`error`, and passed `speakerGender` into `inputLines` + batch/single-line prompts.
+  - `backend/tests/repair_broken_segments.test.js`: Added regression test (`aligns ACKNOWLEDGMENT_GENDER_MISMATCH under manual voice override (EP11 #11) and passes speakerGender to AI`).
+- **3. Verification:**
+  - Real `ep_11` disk copy repair run: `BEFORE broken: 1 [11]` -> `AFTER broken: 0` (`seg11 km: "បាទ។"`, `status: "completed"`, `fixedCount: 1`, `remainingCount: 0`).
+  - `npm.cmd run check:all`: **ALL GATES PASSED in 12.64s** (`25` core suites, **`159 pass | 0 fail`**), Backend/Frontend lint PASS, Vite build PASS, Backend syntax & Python workers PASS.
+  - `git diff --check`: **PASS** (exit 0); standalone `EP11` test: **1/1 PASS**.
+- **Next Steps:**
+  - Once current `1. Script` (`EP35+`) batch finishes (or after Stop), **Restart Backend (`node backend/server.js`)** so `PID 7376` picks up the new `repairBrokenService.js`, then click **`ជួសជុល (1)`** on `EP11` (note: `Run 1-by-1` on `1. Script` intentionally skips episodes that already have a script like `EP11`, so use **`ជួសជុល (1)`** or **`បកប្រែវិញ`** for `EP11`).
+
+### 2026-12-08 12:55 — Fixed `EP11`, `EP22`, `EP25` Repeated `1 missing/untranslated cue(s)` Review-Needed Loop ✅
+- **1. Root Causes Diagnosed (`醉醒见红本，三十天约定终获真心第二季`):**
+  - **`EP11 #11` (`cn: "是"`, `km: "ចាស។"`):** `syncSegmentsWithSpeakerRegistry()` in `pipelineTailRunner.js` synced `តួស្រី 1` to `km-KH-PisethNeural` (`male`) *after* Stage 6/7, triggering `ACKNOWLEDGMENT_GENDER_MISMATCH`.
+  - **`EP22 #13` (`cn: "这是姜薇刚发的朋友圈"`):** Live Gemini returned `"Moments"` (`FOREIGN_LATIN_LEAK`), while Stage 6 batch retries did not pass `previousAttemptRejectedBecause`, causing retries to fail repeatedly until `recoveryBudgetMs` expired before single-line rescue ran (`rescueRequests = 0`).
+  - **`EP25 #21` (`cn: "灿灿这是谁啊"`):** Live Gemini returned `"Can Can ហ្នឹងអ្នកណាគេ?"`, rejected as `FOREIGN_LATIN_LEAK (Can, Can)` because `'can'` is in `STANDALONE_NON_PINYIN_STOPWORDS`.
+- **2. Fixes Implemented:**
+  - `backend/utils/translationQuality.js` & `frontend/src/utils/translationQuality.js`: Added pure Khmer `朋友圈` guidance + spaced Pinyin reduplication rule (`灿灿 -> Can Can`), and allowed reduplicated Chinese pet names (`isReduplicatedChineseName`) in `findDisallowedLatinWords()` across both backend & frontend.
+  - `backend/services/pipeline/stages/stage6PromptAndConsistency.js` & `backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`: Forwarded `previousAttemptRejectedBecause` across Stage 6 retries and single-line rescue (`rejectedByGlobalIdx`), and set `MAX_MISSING_RETRY_ROUNDS = targetRetryIndices.length <= 3 ? 2 : 3`.
+  - `backend/services/pipeline/pipelineTailRunner.js`: Added/exported `alignAcknowledgmentGenderToSegmentVoice()` after `syncSegmentsWithSpeakerRegistry` + `mergeRes` to auto-align standalone `"ចាស"` <-> `"បាទ"` to the final segment voice gender.
+  - `backend/tests/reusable_1by1_dubbing_feature.test.js`: Added `Step 10` regression test.
+- **3. Verification:**
+  - `npm.cmd run check:all`: Backend lint, Frontend lint, Frontend Vite build, Backend syntax (6/6), Python workers (6/6) PASS; Core offline tests 156/159 PASS (3 failures only in `demucs_worker_stability_and_watchdog.test.js` #3/#5 + parent suite under parallel CPU contention).
+  - Standalone runs: `demucs_worker_stability_and_watchdog.test.js` **6/6 PASS**, `Step 10` **1/1 PASS**, `stage6_fast_ocr_timeout_and_quota_cascade.test.js` **6/6 PASS**, `git diff --check` **PASS** (exit 0).
+- **Next Steps:**
+  - Restart Backend (`node backend/server.js`) and run **`1. បកប្រែ (បកប្រែវិញ / ជួសជុល)`** on `EP11`, `EP22`, `EP25` in the UI.
+
+### 2026-12-08 12:12 — Fixed `Repair` (`EP6 #7` `កែបាន 0 • នៅសល់ 1`) `FOREIGN_LATIN_LEAK` Loop ✅
+- **1. Root Cause Diagnosed (Verified Live on Gemini):**
+  - `EP14 #10` (`莫代尔`) was already repaired (`"ប្រភេទនេះប៉ះទៅទន់ដៃណាស់។"`), while `EP6 #7` (`"明天晚上去科尔顿大饭店"`) still failed inside **`repairBrokenService.js`** (Repair route uses `repairBrokenService.js`, separate from Stage 6).
+  - Running `EP6 #7` against live Gemini with `ENGLISH_BRAND_AND_PINYIN_NAME_RULES` returned `"យប់ស្អែកទៅសណ្ឋាគារ Coltons Grand"`, rejected by `FOREIGN_LATIN_LEAK` (`Coltons, Grand`), and `repairBrokenService.js` single-line rescue only ran 1 pass without a 2nd `FOREIGN_LATIN_LEAK` corrective retry.
+- **2. Fixes Implemented:**
+  - [`backend/utils/translationQuality.js`](file:///e:/khmer_ai_dubbing_studio/backend/utils/translationQuality.js): Clarified `ENGLISH_BRAND_AND_PINYIN_NAME_RULES` so ONLY whitelist Tech/App terms stay in English while foreign hotels/places/fabrics (`科尔顿大饭店`, `莫代尔`, `希尔顿`) must be transliterated into pure Khmer script (`សណ្ឋាគារកូលតុន`, `ក្រណាត់ម៉ូដាល់`). Live Gemini check on `EP6 #7` immediately produced `"យប់ស្អែកទៅសណ្ឋាគារកូលតុន។"` (`valid: true`).
+  - [`backend/services/repairBrokenService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/repairBrokenService.js): Strengthened `buildSingleLineRepairPrompt()` `rejectionReason` guidance and upgraded the single-line rescue loop to run a 2nd corrective attempt (`temperature: 0.1`) passing the exact `FOREIGN_LATIN_LEAK` rejection reason when attempt 1 fails validation.
+- **3. Verification:**
+  - Added regression test in [`backend/tests/repair_broken_segments.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/repair_broken_segments.test.js) (`Coltons Grand` single-line 2nd-attempt recovery — **PASS**).
+  - `npm.cmd run check:all`: **ALL GATES PASSED in 9.18s** (25 core suites, **159 pass | 0 fail**); `git diff --check`: **PASS** (did NOT commit or merge).
+
+---
+
+### Previous: 2026-12-08 10:03 — Fixed `EP56` `STEMS_DURATION_MISMATCH_SOURCE` & `CLEAN_BGM` `Run 1-by-1` Stopping on Single-Episode Error ✅
+- **1. Root Cause Diagnosed on Real `ep_56_source.mp4` (`醉醒见红本，三十天约定终获真心第二季`):**
+  - `ep_56_source.mp4` uses HE-AACv2 whose MP4 header duration is **`64.82s`**, while raw decoded PCM samples without PTS resampling are **`59.01s`** (`10,165 KiB` — a `5.81s` PTS gap). Demucs decoded `59.01s` stems, triggering `STEMS_DURATION_MISMATCH_SOURCE` (`|59.01 - 64.82| = 5.81s > 2.0s`).
+  - `resolveSequentialStepContinuation()` and `DubbingRunnerContext.jsx` only continued on single-episode errors for `'autofit'`, so any `'clean_bgm'` failure threw and halted the entire `EP56..EP100` batch.
+- **2. Fixes Implemented:**
+  - [`backend/workers/demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py): Added `prepare_timeline_aligned_input_wav()` using `-af aresample=async=1:first_pts=0` (and added the same filter in `load_aligned_original_audio()`) so sparse-PTS HE-AACv2 MP4s decode to exact timeline-synced `64.82s` WAVs before Demucs separation.
+  - [`backend/services/audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js): Added `probeDecodedAudioDuration()` fallback inside `validateDemucsStems()` when stems agree with each other (`|vDur - nvDur| <= 0.5s`) and match actual decoded PCM audio duration (while still rejecting genuinely truncated stems and cleaning stale `vocals.wav`, `no_vocals.wav`, and `provenance.json`).
+  - [`frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js) & [`frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx): Extended `continue_failed` to `'clean_bgm'` (with a `>= 3` consecutive systemic backend-down safety breaker) so single-episode errors record `failedEpIds` and continue automatically to `EP57..EP100`.
+- **3. Verification:**
+  - Added Step 8 regression test in [`backend/tests/reusable_1by1_dubbing_feature.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/reusable_1by1_dubbing_feature.test.js) (**PASS**).
+  - `npm.cmd run check:all`: **ALL GATES PASSED in 8.03s** (25 core suites, **159 pass | 0 fail**); `npx.cmd oxlint --quiet frontend/src`: **0 errors**; `npm.cmd --prefix frontend run build`: **PASS**; `git diff --check`: **PASS** (did NOT commit or merge).
+
+---
+
+### Previous: 2026-12-08 06:22 — Deployed Live Render Web Service `telegram-vip-bot-hc12` (`https://telegram-vip-bot-hc12.onrender.com`) ✅
+- Suspended old Render `background_worker` (`srv-dc2grks0916s73a39vtg`) after Nha backed up 35 users / 4 payments via `/backup_db`.
+- Approved & deployed Render Blueprint `exs-dcbjtpec6qcc73eruun0` → new live Web Service `srv-dcbjug59fdbs73bqnf80` (`https://telegram-vip-bot-hc12.onrender.com`, Singapore, Persistent Disk 1 GB at `/var/data`, `DB_PATH=/var/data/db.json`, `PORT=10000`).
+- Verified `GET https://telegram-vip-bot-hc12.onrender.com/health` returns `200 OK {"ok":true,"service":"telegram-vip-bot"}` and logs confirm `Mini App URL: https://telegram-vip-bot-hc12.onrender.com`.
+
+## Active Environment
+- Live Telegram VIP Bot & Mini App: `https://telegram-vip-bot-hc12.onrender.com` (`srv-dcbjug59fdbs73bqnf80`, Render Singapore).
+- Old worker `srv-dc2grks0916s73a39vtg` is suspended (safe to delete on Render Dashboard after verifying `/restore_db`).
+
+---
+
+### Previous: 2026-12-08 06:12 — Added Admin `/backup_db` & `/restore_db`, Pushed `telegram_vip_bot/` (`d37f628`) to `main` ✅
+- Added `validateAndRestoreDB()` in [`telegram_vip_bot/db.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/db.js) and Admin-only `/backup_db` + `/restore_db` commands in [`telegram_vip_bot/bot.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/bot.js) so Nha can safely back up `/var/data/db.json` directly to Telegram DM before migrating Render `background_worker` (`srv-dc2grks0916s73a39vtg`) to a `web_service`.
+- Committed & pushed ONLY `telegram_vip_bot/` (`d37f628`) to `main` (leaving unrelated dubbing studio edits untouched); Render auto-deploy `dep-dcbjqodg1s2s73d81o8g` triggered.
+
+---
+
+### Previous: 2026-12-08 06:10 — Prepared `telegram_vip_bot/` for 24/7 Render Web Service Deployment ✅
+- [`telegram_vip_bot/webappServer.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/webappServer.js) & [`telegram_vip_bot/bot.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/bot.js): Added `resolveWebAppPort()` (`PORT || WEBAPP_PORT || 3050`), bound server to `0.0.0.0`, added `GET /health` and `GET /healthz` returning `200 OK { ok: true, service: 'telegram-vip-bot' }`, and added `resolveWebAppUrlFromEnv()` falling back to `RENDER_EXTERNAL_URL` when `WEBAPP_URL` is unset.
+- [`telegram_vip_bot/db.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/db.js): Added `process.env.DATA_DIR` support with recursive directory creation (`fs.mkdirSync(..., { recursive: true })`) and persistent disk detection for `/data` and `/var/data`.
+- [`telegram_vip_bot/render.yaml`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/render.yaml), [`telegram_vip_bot/.env.example`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/.env.example), & [`telegram_vip_bot/README.md`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/README.md): Added Render Blueprint (`rootDir: telegram_vip_bot`, `healthCheckPath: /health`, disk `/data`, `DATA_DIR=/data`) and deployment docs.
+- **Verification:** Added Render tests in [`telegram_vip_bot/webapp.test.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/webapp.test.js); `npm.cmd test` in `telegram_vip_bot/`: **27/27 PASS (0 fail)**; `git diff --check`: **PASS** (did NOT commit or merge).
+
+## Active Environment
+- Workspace: `e:\khmer_ai_dubbing_studio` (`main` branch).
+- Ready to deploy `telegram_vip_bot/` on Render Web Service (`Root Directory: telegram_vip_bot`, `Health Check Path: /health`, `DATA_DIR=/data`).
+
+## Next Steps
+- Push changes when ready and deploy `telegram_vip_bot` on Render Dashboard with `BOT_TOKEN`, `ADMIN_CHAT_ID` / `ADMIN_IDS`, `VIP_CHANNEL_ID`, and `DATA_DIR=/data`.
+
+---
+
+### Previous: 2026-12-08 05:45 — Built Telegram Mini App (WebApp) inside `telegram_vip_bot/` ✅
+- **1. Mini App Auth & HTTP Server (`telegram_vip_bot/webappServer.js`):**
+  - Implemented zero-dependency Node `http` server configurable via `WEBAPP_PORT` (default `3050`) and `WEBAPP_URL`.
+  - Strict Telegram WebApp `initData` HMAC-SHA256 (`WebAppData`) signature + `auth_date` freshness verification (`verifyTelegramInitData`, constant-time `timingSafeEqual`).
+  - Admin verification via `ADMIN_CHAT_ID` / `ADMIN_ID` / `ADMIN_IDS` (returns `403` for non-admin on `/api/webapp/admin/*`).
+  - Endpoints backed directly by `db.js` & `expiry.js`: `GET /api/webapp/me`, `GET /api/webapp/admin/stats`, `GET /api/webapp/admin/members` (filter `all|active|expiring_soon|expired` + search), `POST /api/webapp/admin/vip/add-days` (presets/custom days, note, optional bot DM), `POST /api/webapp/admin/vip/remove` (revoke immediately or reduce days + optional group kick/unban).
+- **2. Khmer Mobile-First Mini App UI (`telegram_vip_bot/webapp/index.html`, `styles.css`, `app.js`):**
+  - Loads `https://telegram.org/js/telegram-web-app.js`, adapts to Telegram theme variables, safe DOM rendering.
+  - Admin View (with Admin / User Preview tab switcher): summary stats bar (`VIP សកម្ម`, `ជិតផុត ≤3ថ្ងៃ`, `ផុតកំណត់`), search + filter pills, `+ បន្ថែម VIP ថ្មី` modal, and member cards with `+30 ថ្ងៃ`, `+ថ្ងៃផ្សេង`, `ដក VIP` confirmation modals.
+  - User View: current VIP status card, available plans (`1 ខែ`, `3 ខែ`, `6 ខែ`), bank info with 1-tap Copy, and CTA buttons back to Bot / Admin.
+- **3. Bot & Docs Wiring (`telegram_vip_bot/ui.js`, `bot.js`, `.env.example`, `README.md`):**
+  - Preserved 100% of existing chat bot commands/buttons.
+  - Automatically adds `📱 បើក VIP Mini App` `web_app` button to `/start`, `/admin`, and `/webapp` when `WEBAPP_URL=https://...` is set; shows clear fallback hint when unset.
+  - Added `WEBAPP_PORT`, `WEBAPP_URL`, `ADMIN_IDS` to `.env.example` and step-by-step `cloudflared tunnel --url http://localhost:3050` guide in `telegram_vip_bot/README.md`.
+- **4. Verification:**
+  - Added `telegram_vip_bot/webapp.test.js` and updated `telegram_vip_bot/package.json` `test` script: **`npm.cmd test` — 26/26 PASS (0 fail)**.
+  - Root `npm.cmd run check:all`: Backend lint PASS, Frontend lint PASS, Frontend Vite build PASS, Backend syntax PASS, Python workers PASS; 157/159 core tests passed in parallel run and the 1 transient watchdog test (`demucs_worker_stability_and_watchdog.test.js`) passed **6/6** standalone (`git diff --check`: PASS).
+
+## Active Environment
+- Workspace: `e:\khmer_ai_dubbing_studio` (`main` branch).
+- Mini App local server port: `http://localhost:3050` (`WEBAPP_PORT=3050`).
+
+## Next Steps
+- Run `cloudflared tunnel --url http://localhost:3050`, copy the `https://...` URL into `telegram_vip_bot/.env` as `WEBAPP_URL=...`, restart `telegram_vip_bot` (`npm start`), and open `📱 បើក VIP Mini App` inside Telegram.
+
+---
+
+### Previous: 2026-12-08 05:35 — Fixed `3. Auto-Fit Speed` `Run 1-by-1` Stopping Mid-Batch (`77/147`) ✅
+- **1. Root Causes Diagnosed:**
+  - In [`DubbingRunnerContext.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx): `canContinueOnReviewNeeded` only allowed `translate`, `repair`, and `voice` (excluding `autofit`), any single-episode failure threw and aborted the entire remaining queue, and transient retry matching missed `500`, `504`, `timeout`, `timed out`, `ETIMEDOUT`, and `network`.
+  - In [`singleEpisodeRunners.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js) & [`audioApi.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/audioApi.js): `autoFitSpeechSpeedApi` lacked `signal` forwarding and a per-episode safety timeout, post-episode `patchEpisode`/`refreshEpisode`/`refreshSeries` (`localStorage` quota or refresh errors) were not wrapped in `try/catch`, and `finally` reset `status: 'idle'` between queued episodes.
+- **2. Fixes Implemented:**
+  - [`frontend/src/services/api/audioApi.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/audioApi.js): Added `signal` forwarding + `120s` per-episode safety timeout to `autoFitSpeechSpeedApi()`.
+  - [`frontend/src/features/dubbing-runner/singleEpisodeRunners.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/singleEpisodeRunners.js): Forwarded `signal` to `autoFitSpeechSpeedApi()`, wrapped post-episode `patchEpisode`/`refreshEpisode`/`refreshSeries` in `try/catch` (logging a warning without failing the episode), and kept sequential batch `status: 'running'` between episodes (`Number(prev.totalEps || 0) <= 1`).
+  - [`frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js) & [`DubbingRunnerContext.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx): Added `isTransientRunnerError()` (covers `500`/`502`/`503`/`504`/timeout/network) and `resolveSequentialStepContinuation()` so `'autofit'` retries transient errors up to 2 times, continues automatically on `REVIEW_NEEDED` and single-episode failures (recording `failedEpIds`/`reviewEpIds` in final summary), and halts ONLY on explicit `Stop`.
+- **3. Tests & Verification:**
+  - Added Step 7 regression test in [`backend/tests/reusable_1by1_dubbing_feature.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/reusable_1by1_dubbing_feature.test.js) (**PASS**).
+  - `npm.cmd run check:all`: **ALL GATES PASSED in 13.33s** (25 core suites, **159 pass | 0 fail**); `npx.cmd oxlint --quiet frontend/src`: **0 errors**; `npm.cmd --prefix frontend run build`: **PASS**; `git diff --check`: **PASS**.
+
+## Active Environment
+- Workspace: `e:\khmer_ai_dubbing_studio` (`main` branch).
+- Hard-refresh Browser (`Ctrl + Shift + R`) and click **`Run 1-by-1`** on `3. Auto-Fit` to finish the remaining 70 episodes automatically.
+
+## Next Steps
+- Run **`3. Auto-Fit` → `Run 1-by-1`** after hard refresh (`Ctrl + Shift + R`) to verify smooth auto-continuation through all 147 episodes.
+
+---
+
+### Previous: 2026-12-08 05:01 — Cleaned `_tmp_phase2a_autofit_*` Test Leakage + Unified `HomeDashboard` / Sidebar / Top Bar Step 2 Voice Counts ✅
 - **1. `_tmp_phase2a_autofit_*` Leak Fixed & Cleaned:**
   - Root cause: `phase2a_security_and_p0_fixes.test.js` used `seriesId = '_tmp_phase2a_autofit_<ts>'`, while `saveSeriesMetadataAsync()` called `sanitizeProjectName()` which stripped the leading `_` to `tmp_phase2a_autofit_<ts>`, so the test's `finally` block only removed `_tmp_phase2a_autofit_<ts>` and leaked `tmp_phase2a_autofit_<ts>` on every run.
   - Deleted all 4 orphaned `tmp_phase2a_autofit_*` folders from `backend/uploads/projects/`.

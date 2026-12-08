@@ -541,10 +541,11 @@ describe('3. Wiring & runtime sync audits (React 18 Auto-Fit sync, live refs, cr
     assert.ok(editorSrc.includes('const rawDropProposedStart = dropHasMovedHorizontally'), 'Cross-lane mouseup must recompute rawDropProposedStart from live pointer deltaX');
   });
 
-  it('TimelineTracksCanvas clamps visual overrun duration with Math.min(slotSpan, rawAudioExtent) and guards stale un-scaled finalAudioDuration', () => {
+  it('TimelineTracksCanvas shares true rendered extent across voice clips and guards stale un-scaled finalAudioDuration', () => {
     const canvasSrc = fs.readFileSync(path.join(ROOT, 'frontend/src/components/timeline/TimelineTracksCanvas.jsx'), 'utf8');
-    const clampMatches = canvasSrc.match(/renderedDuration = Math\.min\(slotSpan, rawAudioExtent\);/g) || [];
-    assert.ok(clampMatches.length >= 2, 'Both MemoVoiceSegmentItem and internalSegmentRows must cap renderedDuration by rawAudioExtent');
+    const extentMatches = canvasSrc.match(/resolveRenderedVoiceDuration\(/g) || [];
+    assert.ok(extentMatches.length >= 2, 'Both MemoVoiceSegmentItem and internalSegmentRows must use the shared true-duration resolver');
+    assert.ok(!canvasSrc.includes('Math.min(slotSpan, rawAudioExtent)'), 'Overrun audio must not be clamped to the subtitle slot');
     assert.ok(canvasSrc.includes('baseCandidatesForGuard'), 'resolveVoiceAudioExtent must guard against stale un-scaled finalAudioDuration');
   });
 
@@ -994,8 +995,10 @@ describe('4. Pre-commit review regression fixes (disk race, Auto-Align, cross-la
         endSec: 1.4,
         audioStartSec: 0.0,
         audioEndSec: 1.4,
-        audioDurationSec: 2.1,
-        finalAudioDuration: 2.1,
+        audioDurationSec: 1.4,
+        finalAudioDuration: 1.4,
+        baseAudioDurationSec: 2.1,
+        userTrimmed: true,
         audioUrl: '/uploads/ep/seg_1.mp3',
         trackRow: 0,
       },
@@ -1028,7 +1031,7 @@ describe('4. Pre-commit review regression fixes (disk race, Auto-Align, cross-la
     // 1. Canonical bounds must be 100% identical between drag preview (timelineUtils) and moveClip (timelineOps)
     assert.deepEqual(resolveVoiceSegmentEffectiveRange(segs[0], 0), resolveVoiceSegmentBounds(segs[0], 0));
     assert.deepEqual(resolveVoiceSegmentEffectiveRange(segs[1], 1), resolveVoiceSegmentBounds(segs[1], 1));
-    assert.deepEqual(resolveVoiceSegmentBounds(segs[1], 1), { start: 1.688, end: 4.43 });
+    assert.deepEqual(resolveVoiceSegmentBounds(segs[1], 1), { start: 1.688, end: 4.788 });
 
     // 2. Dragging #1 from voice-1 onto voice-2 flush left of #2 (0.288 + 1.4 = 1.688) commits cleanly
     const dragBefore2 = computeVoiceDragPosition({
@@ -1054,20 +1057,20 @@ describe('4. Pre-commit review regression fixes (disk race, Auto-Align, cross-la
     assert.equal(commitBefore2.applied, true, 'dropping #1 flush left of #2 on voice-2 must commit cleanly');
     assert.ok(commitBefore2.state.segments[0].audioEndSec <= 1.688 + 0.002);
 
-    // 3. Dropping #3 onto voice-2 with 2ms rounding bleed (4.428 vs #2 end 4.43) clamps cleanly to 4.43 without rejection
+    // 3. Dropping #3 onto voice-2 before #2's true audio end clamps cleanly to 4.788 without rejection
     const commitEdgeRounding = moveClip(
       { videoClips: [], segments: segs },
-      { clipId: 3, newStart: 4.428, trackRow: 1, segmentRows: [0, 1, 1] }
+      { clipId: 3, newStart: 4.786, trackRow: 1, segmentRows: [0, 1, 1] }
     );
     assert.equal(commitEdgeRounding.applied, true, '2ms boundary rounding must never trigger [moveClip] Move would overlap');
-    assert.ok(commitEdgeRounding.state.segments[2].audioStartSec >= 4.428);
+    assert.ok(commitEdgeRounding.state.segments[2].audioStartSec >= 4.788);
 
-    // 4. Dropping #3 directly overlapping #2 with clampOnOverlap: true (TimelineEditor drop path) clamps cleanly to nearest non-overlapping edge (4.43s)
+    // 4. Dropping #3 directly overlapping #2 with clampOnOverlap: true clamps to its true audio end
     const commitClampedDrop = moveClip(
       { videoClips: [], segments: segs },
       { clipId: 3, newStart: 3.6, trackRow: 1, segmentRows: [0, 1, 1], clampOnOverlap: true }
     );
     assert.equal(commitClampedDrop.applied, true, 'TimelineEditor drop onto #2 on voice-2 must clamp to nearest free edge instead of rejecting');
-    assert.equal(commitClampedDrop.state.segments[2].audioStartSec, 4.43);
+    assert.equal(commitClampedDrop.state.segments[2].audioStartSec, 4.788);
   });
 });

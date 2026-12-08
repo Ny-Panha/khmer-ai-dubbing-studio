@@ -1687,6 +1687,7 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
       seriesId,
       episodeId: epId,
       maxSpeed: Math.min(1.5, Math.max(1.0, Number(options.maxSpeed) || 1.5)),
+      signal,
     });
 
     if (res?.success) {
@@ -1716,19 +1717,23 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
         onInvalidateRenderedPreviewRef?.current?.(epId);
       } catch (_) {}
 
-      if (typeof patchEpisode === 'function' && Array.isArray(res.segments) && res.segments.length > 0) {
-        patchEpisode(epId, {
-          scriptData: { segments: res.segments, updatedAt: Date.now() },
-          ...(res.fullAudioUrl ? { fullAudioUrl: res.fullAudioUrl } : {}),
-          ...(res.fullAudioPath ? { fullAudioPath: res.fullAudioPath } : {}),
-          autoFitted: true,
-          autoFitVersion: 'v3_natural_ripple',
-          audioOutdated: false,
-        }, { syncWorkspace: true });
-      } else if (typeof refreshEpisode === 'function') {
-        await refreshEpisode(epId);
-      } else if (typeof refreshSeries === 'function') {
-        await refreshSeries();
+      try {
+        if (typeof patchEpisode === 'function' && Array.isArray(res.segments) && res.segments.length > 0) {
+          patchEpisode(epId, {
+            scriptData: { segments: res.segments, updatedAt: Date.now() },
+            ...(res.fullAudioUrl ? { fullAudioUrl: res.fullAudioUrl } : {}),
+            ...(res.fullAudioPath ? { fullAudioPath: res.fullAudioPath } : {}),
+            autoFitted: true,
+            autoFitVersion: 'v3_natural_ripple',
+            audioOutdated: false,
+          }, { syncWorkspace: true });
+        } else if (typeof refreshEpisode === 'function') {
+          await refreshEpisode(epId);
+        } else if (typeof refreshSeries === 'function') {
+          await refreshSeries();
+        }
+      } catch (postSyncErr) {
+        console.warn(`[DubbingRunner] Auto-fit post-sync warning for EP ${epId} (continuing):`, postSyncErr?.message || postSyncErr);
       }
       return createStepResult({ status: STEP_STATUS.COMPLETED, count: res.fittedCount || 0, data: res });
     }
@@ -1770,7 +1775,11 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
     return createStepResult({ status: STEP_STATUS.FAILED, error: err.message });
   } finally {
     markEpisodeInactive(epId);
-    updateRunnerState('autofit', (prev) => (prev.currentEpId === epId ? { ...prev, status: 'idle' } : prev));
+    updateRunnerState('autofit', (prev) => (
+      prev.currentEpId === epId && Number(prev.totalEps || 0) <= 1
+        ? { ...prev, status: 'idle' }
+        : prev
+    ));
   }
 }
 

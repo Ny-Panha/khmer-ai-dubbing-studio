@@ -135,6 +135,21 @@ export function getEpisodeStageBucket(ep, stageKey = 'all', ctx = {}) {
   return isEpisodeDoneForBatchStage(ep, stage, ctx) ? 'done' : 'todo';
 }
 
+export function partitionTranslateFallbackTargets(episodes = []) {
+  const unscripted = [];
+  const brokenText = [];
+
+  for (const ep of Array.isArray(episodes) ? episodes : []) {
+    if (!checkEpisodeHasScript(ep)) {
+      unscripted.push(ep);
+    } else if (!isEpisodeOcrOnlyPending(ep) && (getEpisodeBrokenSummary(ep)?.textBrokenCount || 0) > 0) {
+      brokenText.push(ep);
+    }
+  }
+
+  return { unscripted, brokenText };
+}
+
 /**
  * Compute uniform counts and ordered ID lists across ALL 5 tabs (including 'all'!).
  */

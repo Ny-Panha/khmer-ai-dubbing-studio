@@ -1059,6 +1059,31 @@ export function resolveVoiceSegmentEffectiveRange(seg, idx = 0) {
   return resolveVoiceSegmentBounds(seg, idx);
 }
 
+export function allocateVoiceSegmentRows(segments = []) {
+  const rowEndTimes = {};
+  const hasAnyAudioRef = hasAnyRenderedVoiceAudio(segments);
+
+  return segments.map((seg, idx) => {
+    if (!isRenderedVoiceCollisionSegment(seg, hasAnyAudioRef)) {
+      return (typeof seg?.trackRow === 'number' && seg.trackRow >= 0) ? seg.trackRow : 0;
+    }
+
+    const { start, end } = resolveVoiceSegmentEffectiveRange(seg, idx);
+    if (typeof seg.trackRow === 'number' && seg.userShifted) {
+      const row = Math.max(0, seg.trackRow);
+      rowEndTimes[row] = Math.max(rowEndTimes[row] || 0, end);
+      return row;
+    }
+
+    let targetRow = 0;
+    while (rowEndTimes[targetRow] !== undefined && start < rowEndTimes[targetRow] - 0.08 && targetRow < 3) {
+      targetRow++;
+    }
+    rowEndTimes[targetRow] = Math.max(rowEndTimes[targetRow] || 0, end);
+    return targetRow;
+  });
+}
+
 function defaultResolveSegmentRange(seg, idx) {
   return resolveVoiceSegmentEffectiveRange(seg, idx);
 }

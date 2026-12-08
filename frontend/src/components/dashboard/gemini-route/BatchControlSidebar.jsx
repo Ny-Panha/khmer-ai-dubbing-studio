@@ -56,7 +56,7 @@ export default function BatchControlSidebar({
     incompleteEpisodes,
     episodeFilterMode,
     cardStageView,
-    isBatchExecutionActive,
+    isActiveStageSelectionLocked,
     isRepairBusy,
     activeSeriesTranslateJobs,
     resolvedStep4AspectRatio,
@@ -75,7 +75,7 @@ export default function BatchControlSidebar({
         incompleteEpisodes={incompleteEpisodes}
         selectedEpIds={selectedEpIds}
         episodeFilterMode={episodeFilterMode}
-        isBatchExecutionActive={isBatchExecutionActive}
+        isSelectionLocked={isActiveStageSelectionLocked}
         handleSelectAndShowAllEpisodes={handleSelectAndShowAllEpisodes}
         handleSelectAndShowIncompleteEpisodes={handleSelectAndShowIncompleteEpisodes}
         handleSelectCount={handleSelectCount}

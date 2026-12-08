@@ -13,6 +13,32 @@ export const STEP_STATUS = {
   REVIEW_NEEDED: 'review_needed',
 };
 
+export const VOICE_BATCH_EPISODE_CONCURRENCY = 2;
+export const AUTOFIT_BATCH_EPISODE_CONCURRENCY = 2;
+
+export function resolveEpisodeConcurrency(stepType, options = {}) {
+  const requested = options?.episodeConcurrency;
+  if (stepType === 'autofit') {
+    if (requested === undefined || requested === null || requested === '') {
+      return AUTOFIT_BATCH_EPISODE_CONCURRENCY;
+    }
+    const parsed = Number(requested);
+    return Number.isFinite(parsed)
+      ? Math.max(1, Math.min(3, Math.floor(parsed)))
+      : AUTOFIT_BATCH_EPISODE_CONCURRENCY;
+  }
+  if (stepType === 'voice') {
+    if (requested === undefined || requested === null || requested === '') {
+      return VOICE_BATCH_EPISODE_CONCURRENCY;
+    }
+    const parsed = Number(requested);
+    return Number.isFinite(parsed)
+      ? Math.max(1, Math.min(3, Math.floor(parsed)))
+      : VOICE_BATCH_EPISODE_CONCURRENCY;
+  }
+  return 1;
+}
+
 /**
  * Normalizes options for any step into a canonical execution payload.
  *
@@ -162,4 +188,57 @@ export function createStepResult({
     reason,
     count,
   };
+}
+
+const TRANSIENT_RUNNER_ERROR_RE = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|500|502|503|504|timeout|timed out|temporarily unreachable|Failed to fetch|network|ended unexpectedly|temporarily interrupted/i;
+const SYSTEMIC_BACKEND_DOWN_RE = /ECONNREFUSED|Failed to fetch|temporarily unreachable|NetworkError/i;
+
+export function isTransientRunnerError(errOrText) {
+  const text = typeof errOrText === 'string'
+    ? errOrText
+    : String(errOrText?.message || errOrText || '');
+  return Boolean(text && TRANSIENT_RUNNER_ERROR_RE.test(text));
+}
+
+export function isSystemicBackendDownError(errOrText) {
+  const text = typeof errOrText === 'string'
+    ? errOrText
+    : String(errOrText?.message || errOrText || '');
+  return Boolean(text && SYSTEMIC_BACKEND_DOWN_RE.test(text));
+}
+
+/**
+ * Decides how `runSequentialStep` should proceed after a single episode finishes.
+ * - Returns `'abort'` when explicitly cancelled/stopped by user.
+ * - Returns `'continue_review'` when an episode returns REVIEW_NEEDED on steps that support continuing
+ *   (`translate`, `repair`, `voice`, `autofit`).
+ * - Returns `'continue_failed'` when `'autofit'` or `'clean_bgm'` encounters a single-episode error so
+ *   remaining queued episodes keep running automatically instead of halting the whole batch (unless
+ *   repeated systemic backend-down errors >= 3 occur).
+ * - Returns `'halt_failed'` for fatal errors on other steps, or `'completed'` on success/skip.
+ */
+export function resolveSequentialStepContinuation(stepType, stepResult, aborted = false, opts = {}) {
+  if (
+    aborted ||
+    stepResult?.aborted ||
+    stepResult?.cancelled ||
+    stepResult?.status === STEP_STATUS.CANCELLED ||
+    stepResult?.status === 'cancelled'
+  ) {
+    return 'abort';
+  }
+  if (
+    stepResult?.reviewNeeded &&
+    (stepType === 'translate' || stepType === 'repair' || stepType === 'voice' || stepType === 'autofit')
+  ) {
+    return 'continue_review';
+  }
+  if (stepResult && !stepResult.success && !stepResult.skipped) {
+    if (stepType === 'autofit' || stepType === 'clean_bgm') {
+      const consecutiveBackendDown = Number(opts?.consecutiveBackendDown || 0);
+      return consecutiveBackendDown >= 3 ? 'halt_failed' : 'continue_failed';
+    }
+    return 'halt_failed';
+  }
+  return 'completed';
 }

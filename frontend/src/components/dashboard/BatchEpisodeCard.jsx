@@ -70,6 +70,7 @@ function BatchEpisodeCard({
   runningPipelineEpIds,
   rescanningEpisodeIds,
   isBatchExecutionActive,
+  isSelectionLocked = false,
   isEpisodeFullyDone,
   isGeneratingBatchTTS,
   isSeparatingBatchDemucs,
@@ -287,7 +288,7 @@ function BatchEpisodeCard({
       key={ep.id}
       data-testid={`ep-card-${ep.id}`}
       data-compact-stage={isCompactStageMode ? cardStageView : undefined}
-      onClick={() => hasVideo && !isBatchExecutionActive && !isRunning && !isQueued && toggleSelect(ep.id)}
+      onClick={() => hasVideo && !isSelectionLocked && toggleSelect(ep.id)}
       style={{
         borderRadius: 'var(--radius-md)',
         border: `1px solid ${borderColor}`,
@@ -300,7 +301,7 @@ function BatchEpisodeCard({
         display: 'flex',
         flexDirection: 'column',
         gap: isCompactStageMode ? 7 : 10,
-        cursor: isBatchExecutionActive ? 'default' : (hasVideo ? 'pointer' : 'not-allowed'),
+        cursor: isSelectionLocked ? 'default' : (hasVideo ? 'pointer' : 'not-allowed'),
         opacity: hasVideo ? 1 : 0.6,
         transition: 'border-color 0.15s ease, background-color 0.15s ease',
       }}
@@ -312,14 +313,14 @@ function BatchEpisodeCard({
             <input
               type="checkbox"
               checked={isSelected}
-              disabled={!hasVideo || isRunning || isQueued || isBatchExecutionActive}
-              onChange={() => !isBatchExecutionActive && toggleSelect(ep.id)}
+              disabled={!hasVideo || isSelectionLocked}
+              onChange={() => !isSelectionLocked && toggleSelect(ep.id)}
               onClick={(e) => e.stopPropagation()}
               style={{
                 width: 15,
                 height: 15,
                 margin: 0,
-                cursor: (!hasVideo || isRunning || isQueued || isBatchExecutionActive) ? 'not-allowed' : 'pointer',
+                cursor: (!hasVideo || isSelectionLocked) ? 'not-allowed' : 'pointer',
                 accentColor: '#38BDF8',
                 flexShrink: 0,
               }}
@@ -874,8 +875,10 @@ function BatchEpisodeCard({
         {showStage2 && (() => {
           const isRunnerVoice = runnerStates?.voice?.status === 'running';
           const isRunnerAll3 = runnerStates?.all3?.status === 'running';
-          const isCurrentVoiceRunnerEp = (isRunnerVoice && runnerStates?.voice?.currentEpId === ep.id) ||
-            (isRunnerAll3 && runnerStates?.all3?.currentEpId === ep.id);
+          const isCurrentVoiceRunnerEp = (isRunnerVoice && (
+            runnerStates?.voice?.activeEpIds?.includes(ep.id) ||
+            runnerStates?.voice?.currentEpId === ep.id
+          )) || (isRunnerAll3 && runnerStates?.all3?.currentEpId === ep.id);
           const isCompletedVoiceRunnerEp = (isRunnerVoice && runnerStates?.voice?.completedEpIds?.includes(ep.id)) ||
             (isRunnerAll3 && runnerStates?.all3?.completedEpIds?.includes(ep.id));
           const isQueuedVoiceRunnerEp = !isCompletedVoiceRunnerEp && (
@@ -1005,7 +1008,10 @@ function BatchEpisodeCard({
         {/* ── STAGE 3: ⚡ 3. Auto-Fit Speed (WSOLA + Atempo Fit Subtitles) ── */}
         {showStage3 && (() => {
           const isRunnerAutoFit = runnerStates?.autofit?.status === 'running';
-          const isCurrentAutoFitRunnerEp = isRunnerAutoFit && runnerStates?.autofit?.currentEpId === ep.id;
+          const isCurrentAutoFitRunnerEp = isRunnerAutoFit && (
+            runnerStates?.autofit?.activeEpIds?.includes(ep.id) ||
+            runnerStates?.autofit?.currentEpId === ep.id
+          );
           const isAutoFitQueued = isRunnerAutoFit && runnerStates?.autofit?.queuedEpIds?.includes(ep.id) && !isCurrentAutoFitRunnerEp;
 
           const effectiveLiveStats = runnerLiveStats?.autofit?.[ep.id] || (isCurrentAutoFitRunnerEp ? {
