@@ -93,6 +93,9 @@ export function isVerifiedVoiceVariantHit(
     deliveryType = 'out_loud',
     audioEffect = null,
     effectConfig = null,
+    autoStretch,
+    appliedSpeed,
+    slotEndSec,
   } = {}
 ) {
   if (!variant || typeof variant !== 'object' || !variant.audioUrl || !targetVoiceId) {
@@ -117,6 +120,33 @@ export function isVerifiedVoiceVariantHit(
     return false;
   }
   if (normalizeVoiceSpeedKey(variant.speed) !== normalizeVoiceSpeedKey(speed)) {
+    return false;
+  }
+  if (autoStretch !== undefined && Boolean(variant.autoStretch) !== Boolean(autoStretch)) {
+    return false;
+  }
+  if (
+    autoStretch === true &&
+    (
+      variant.appliedSpeed === undefined ||
+      variant.appliedSpeed === null ||
+      variant.appliedSpeed === '' ||
+      !Number.isFinite(Number(variant.appliedSpeed))
+    )
+  ) {
+    return false;
+  }
+  if (
+    appliedSpeed !== undefined &&
+    normalizeVoiceSpeedKey(variant.appliedSpeed) !== normalizeVoiceSpeedKey(appliedSpeed)
+  ) {
+    return false;
+  }
+  const hasSlotEnd = slotEndSec !== undefined && slotEndSec !== null &&
+    slotEndSec !== '' && Number.isFinite(Number(slotEndSec));
+  const hasVariantEnd = variant.audioEndSec !== undefined && variant.audioEndSec !== null &&
+    variant.audioEndSec !== '' && Number.isFinite(Number(variant.audioEndSec));
+  if (autoStretch === true && hasSlotEnd && hasVariantEnd && Number(variant.audioEndSec) > Number(slotEndSec) + 0.001) {
     return false;
   }
   if (String(variant.pitch || '+0Hz') !== String(pitch || '+0Hz')) {

@@ -3,6 +3,7 @@ import {
   isVerifiedVoiceVariantHit,
   isVerifiedSegmentAudioForVoice,
 } from '../../utils/voiceCacheUtils';
+import { isSegmentAutoFitted } from './voiceSwitchMetadata.js';
 import {
   firstTruthy,
   resolveVoiceAppearance,
@@ -54,7 +55,15 @@ export function buildSegmentVoiceVariantsSnapshot(seg, currentVoiceKey, activeSp
     audioFile: seg.audioFile,
     audioPath: seg.audioPath,
     audioDurationSec: seg.audioDurationSec,
+    audioStartSec: seg.audioStartSec,
+    audioEndSec: seg.audioEndSec,
+    finalAudioDuration: seg.finalAudioDuration,
     speed: seg.speed || activeSpeed,
+    appliedSpeed: seg.appliedSpeed,
+    audioFileSpeed: seg.audioFileSpeed,
+    autoStretch: isSegmentAutoFitted(seg),
+    autoFitted: seg.autoFitted,
+    autoStretched: seg.autoStretched,
     pitch: seg.pitch || '+0Hz',
     deliveryType,
     audioEffect,
@@ -162,7 +171,10 @@ function buildSingleSpeakerVoiceSegment(seg, { newVoiceId, newSpeed, preservedVo
   const segPreservedSpeakerGender = resolvePreservedGenderUpper(segPreservedGender, seg.speakerGender);
   const currentSegText = readSegmentKhmerText(seg);
   const hasText = Boolean(currentSegText);
-  const activeSpeed = seg.userCustomSpeed && seg.speed ? seg.speed : newSpeed;
+  const wasAutoFitted = isSegmentAutoFitted(seg);
+  const activeSpeed = seg.userCustomSpeed && seg.speed
+    ? seg.speed
+    : (wasAutoFitted ? 'normal' : newSpeed);
   const currentVoice = firstTruthy(seg.voiceId, seg.khmerVoiceId, seg.voice) || 'km-KH-PisethNeural';
   const currentVariants = buildSegmentVoiceVariantsSnapshot(seg, currentVoice, activeSpeed, currentSegText);
   const cachedVariant = currentVariants[newVoiceId];
@@ -171,10 +183,13 @@ function buildSingleSpeakerVoiceSegment(seg, { newVoiceId, newSpeed, preservedVo
     targetVoiceId: newVoiceId,
     currentText: currentSegText,
     speed: activeSpeed,
+    autoStretch: wasAutoFitted ? true : (seg.userCustomSpeed ? false : undefined),
+    appliedSpeed: seg.userCustomSpeed ? seg.speed : undefined,
     pitch: seg.pitch || '+0Hz',
     deliveryType,
     audioEffect,
     effectConfig: seg.effectConfig || null,
+    slotEndSec: seg.endSec,
   });
   const hasValidAudioForTarget =
     (currentVoice === newVoiceId && isVerifiedSegmentAudioForVoice(seg, newVoiceId)) || isLocalCacheHit;

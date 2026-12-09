@@ -36,6 +36,7 @@ import {
   buildReloadSafeVoiceSegments,
   checkLocalVoiceVariantHit,
 } from './singleClipVoiceHelpers';
+import { resolveVoiceSwitchSynthesisSettings } from './voiceSwitchMetadata.js';
 
 function persistLocalVoiceSegments(targetSeriesId, targetEpisodeId, segments, updatedAt = null) {
   if (!targetSeriesId || !targetEpisodeId || !Array.isArray(segments)) return;
@@ -124,7 +125,8 @@ function isAlreadyVerifiedSameVoice(targetSeg, currentVoice, newVoiceId) {
 }
 
 function prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voiceSettings, speakerRegistry) {
-  const activeSpeed = targetSeg.userCustomSpeed ? targetSeg.speed : (voiceSettings.speed || 'normal');
+  const { activeSpeed, wasAutoFitted, isManualSpeed, maxAutoFitSpeed } =
+    resolveVoiceSwitchSynthesisSettings(targetSeg, voiceSettings);
   const currentKhmerText = readSegmentKhmerText(targetSeg);
   const willRegen = Boolean(autoRegen && currentKhmerText);
   const spkKey = firstTruthy(targetSeg.speakerId, targetSeg.speaker);
@@ -147,7 +149,8 @@ function prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voi
   const segDisplayNum = targetSeg.id ?? segIdx + 1;
   const segKey = String(targetSeg?.id ?? segIdx);
   return {
-    segDisplayNum, segKey, currentVoice, activeSpeed, currentKhmerText, willRegen,
+    segDisplayNum, segKey, currentVoice, activeSpeed, wasAutoFitted, isManualSpeed,
+    maxAutoFitSpeed, currentKhmerText, willRegen,
     spkKey, speakerEntryPatch, previousAudioUrl, previousAudioFile, previousAudioPath,
     prevSegSnapshot, updatedVoiceLabel, assignedFields, currentDelivery, currentEffect, existingVariants,
   };
@@ -391,7 +394,9 @@ export function useSingleClipVoiceSwitch({
         },
         {
           speed: p.activeSpeed,
-          userCustomSpeed: Boolean(p.targetSeg.userCustomSpeed),
+          userCustomSpeed: p.isManualSpeed,
+          ...(p.isManualSpeed ? { autoStretch: false } : {}),
+          ...(p.wasAutoFitted ? { autoStretch: true, maxSpeed: p.maxAutoFitSpeed } : {}),
           voiceId: p.newVoiceId,
           forceVoice: true,
           forceRegen: false,
@@ -445,7 +450,7 @@ export function useSingleClipVoiceSwitch({
         suppressNextBackendSync(2500, `${p.seriesIdAtStart}:${p.episodeAtStart}`);
         const committedSeg = buildCommittedVoiceSeg({
           targetSeg: p.targetSeg, regenerated, assignedFields: p.assignedFields, existingVariants: p.existingVariants,
-          newVoiceId: p.newVoiceId, activeSpeed: p.activeSpeed, currentDelivery: p.currentDelivery,
+          newVoiceId: p.newVoiceId, activeSpeed: p.activeSpeed, wasAutoFitted: p.wasAutoFitted, currentDelivery: p.currentDelivery,
           currentEffect: p.currentEffect, currentKhmerText: p.currentKhmerText,
         });
         const updatedSegments = p.patchTargetSegment(committedSeg);

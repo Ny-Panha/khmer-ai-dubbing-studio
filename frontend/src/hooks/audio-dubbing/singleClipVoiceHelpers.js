@@ -1,4 +1,10 @@
-import { isFilenameCompatibleWithVoice, isVerifiedVoiceVariantHit } from '../../utils/voiceCacheUtils';
+import {
+  isFilenameCompatibleWithVoice,
+  isVerifiedVoiceVariantHit,
+} from '../../utils/voiceCacheUtils';
+import {
+  resolveCommittedVoiceAudioMetadata,
+} from './voiceSwitchMetadata.js';
 import {
   firstTruthy,
   resolveVoiceAppearance,
@@ -42,9 +48,18 @@ export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant,
   const hitDur = cachedVariant.audioDurationSec || targetSeg.audioDurationSec || 2.5;
   const preservedAudioStartSec = resolvePreservedStartSec(targetSeg);
   const preservedTrimmed = Boolean(targetSeg.audioTrimmed || targetSeg.userTrimmed);
+  const hasCachedBounds = cachedVariant.audioEndSec !== undefined &&
+    cachedVariant.audioEndSec !== null &&
+    cachedVariant.audioStartSec !== undefined &&
+    cachedVariant.audioStartSec !== null;
+  const cachedFitDuration = hasCachedBounds
+    ? Number(cachedVariant.audioEndSec) - Number(cachedVariant.audioStartSec)
+    : NaN;
   const audioEndSec = preservedTrimmed && typeof targetSeg.audioEndSec === 'number'
     ? targetSeg.audioEndSec
-    : parseFloat((preservedAudioStartSec + hitDur).toFixed(2));
+    : parseFloat((preservedAudioStartSec + (
+      Number.isFinite(cachedFitDuration) && cachedFitDuration > 0 ? cachedFitDuration : hitDur
+    )).toFixed(2));
   return {
     ...targetSeg,
     ...assignedFields,
@@ -58,7 +73,12 @@ export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant,
     audioSignature: null,
     audioDurationSec: hitDur,
     audioDuration: hitDur,
-    finalAudioDuration: hitDur,
+    finalAudioDuration: cachedVariant.finalAudioDuration ?? hitDur,
+    speed: cachedVariant.speed ?? assignedFields.speed ?? targetSeg.speed,
+    appliedSpeed: cachedVariant.appliedSpeed ?? targetSeg.appliedSpeed,
+    audioFileSpeed: cachedVariant.audioFileSpeed ?? cachedVariant.appliedSpeed ?? targetSeg.audioFileSpeed,
+    autoFitted: cachedVariant.autoFitted ?? targetSeg.autoFitted,
+    autoStretched: cachedVariant.autoStretched ?? targetSeg.autoStretched,
     audioStartSec: preservedAudioStartSec,
     audioEndSec,
     audioOffset: targetSeg.audioOffset || 0,
@@ -86,6 +106,7 @@ export function buildCommittedVoiceSeg({
   existingVariants,
   newVoiceId,
   activeSpeed,
+  wasAutoFitted = false,
   currentDelivery,
   currentEffect,
   currentKhmerText,
@@ -97,6 +118,36 @@ export function buildCommittedVoiceSeg({
     newVoiceId
   );
   const freshAudioUrl = addCacheBuster(regenerated.audioUrl) || regenerated.audioUrl;
+  const committedDur = firstTruthy(
+    regenerated.finalAudioDuration,
+    regenerated.audioDurationSec,
+    regenerated.audioDuration,
+    targetSeg.audioDurationSec
+  ) || 2.5;
+  const preservedAudioStartSec = resolvePreservedStartSec(targetSeg);
+  const hasRegeneratedStart = regenerated.audioStartSec !== undefined &&
+    regenerated.audioStartSec !== null &&
+    regenerated.audioStartSec !== '' &&
+    Number.isFinite(Number(regenerated.audioStartSec));
+  const committedStartSec = hasRegeneratedStart
+    ? Number(regenerated.audioStartSec)
+    : preservedAudioStartSec;
+  const committedMetadata = resolveCommittedVoiceAudioMetadata({
+    targetSeg,
+    regenerated,
+    activeSpeed,
+    wasAutoFitted,
+    committedAudioStartSec: committedStartSec,
+    committedDurationSec: committedDur,
+  });
+  const {
+    appliedSpeed,
+    autoStretch,
+    autoFitted,
+    autoStretched,
+    speed: committedSpeed,
+    audioFileSpeed: committedAudioFileSpeed,
+  } = committedMetadata;
   const committedVariants = {
     ...existingVariants,
     ...(regenerated.voiceAudioVariants || {}),
@@ -106,8 +157,16 @@ export function buildCommittedVoiceSeg({
       audioUrl: freshAudioUrl,
       audioFile: regenerated.audioFile,
       audioPath: regenerated.audioPath,
-      audioDurationSec: firstTruthy(regenerated.audioDurationSec, regenerated.audioDuration),
-      speed: activeSpeed,
+      audioDurationSec: committedDur,
+      audioStartSec: committedMetadata.audioStartSec,
+      audioEndSec: committedMetadata.audioEndSec,
+      finalAudioDuration: committedDur,
+      speed: committedSpeed,
+      appliedSpeed,
+      audioFileSpeed: committedAudioFileSpeed,
+      autoStretch,
+      autoFitted,
+      autoStretched,
       pitch: firstTruthy(regenerated.pitch, targetSeg.pitch) || '+0Hz',
       deliveryType: currentDelivery,
       audioEffect: currentEffect,
@@ -117,12 +176,7 @@ export function buildCommittedVoiceSeg({
       provenanceVerified: true,
     }),
   };
-  const committedDur = firstTruthy(regenerated.audioDurationSec, regenerated.audioDuration, targetSeg.audioDurationSec) || 2.5;
-  const preservedAudioStartSec = resolvePreservedStartSec(targetSeg);
   const preservedTrimmed = Boolean(targetSeg.audioTrimmed || targetSeg.userTrimmed);
-  const audioEndSec = preservedTrimmed && typeof targetSeg.audioEndSec === 'number'
-    ? targetSeg.audioEndSec
-    : parseFloat((preservedAudioStartSec + committedDur).toFixed(2));
   return {
     ...regenerated,
     ...assignedFields,
@@ -135,9 +189,8 @@ export function buildCommittedVoiceSeg({
     actualVoiceId: returnedActualVoice,
     audioDurationSec: committedDur,
     audioDuration: committedDur,
-    finalAudioDuration: regenerated.finalAudioDuration || committedDur,
-    audioStartSec: preservedAudioStartSec,
-    audioEndSec,
+    finalAudioDuration: regenerated.finalAudioDuration ?? committedDur,
+    ...committedMetadata,
     audioOffset: targetSeg.audioOffset || 0,
     audioTrimmed: preservedTrimmed,
     userTrimmed: preservedTrimmed,
@@ -225,9 +278,12 @@ export function checkLocalVoiceVariantHit(cachedVariant, newVoiceId, ctx, target
     targetVoiceId: newVoiceId,
     currentText: ctx.currentKhmerText,
     speed: ctx.activeSpeed,
+    autoStretch: ctx.wasAutoFitted ? true : (targetSeg.userCustomSpeed ? false : undefined),
+    appliedSpeed: targetSeg.userCustomSpeed ? targetSeg.speed : undefined,
     pitch: targetSeg.pitch || '+0Hz',
     deliveryType: ctx.currentDelivery,
     audioEffect: ctx.currentEffect,
     effectConfig: targetSeg.effectConfig || null,
+    slotEndSec: targetSeg.endSec,
   });
 }

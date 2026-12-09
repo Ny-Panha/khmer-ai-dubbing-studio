@@ -185,6 +185,10 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     ? (isObj ? options.speed : options)
     : (segment?.userCustomSpeed && segment?.speed !== undefined && segment?.speed !== null && segment?.speed !== '' ? segment.speed : undefined);
   const userCustomSpeed = isObj && options.userCustomSpeed !== undefined ? Boolean(options.userCustomSpeed) : undefined;
+  const autoStretch = isObj && options.autoStretch !== undefined ? Boolean(options.autoStretch) : undefined;
+  const maxSpeed = isObj && options.maxSpeed !== undefined && Number.isFinite(Number(options.maxSpeed))
+    ? Number(options.maxSpeed)
+    : undefined;
   const voiceId = (isObj && options.voiceId) || segment?.voiceOverride || segment?.khmerVoiceId || segment?.voiceId || segment?.voice || 'km-KH-PisethNeural';
   const projectName = isObj ? (options.projectName || segment.projectName) : segment.projectName;
   const videoId = isObj ? (options.videoId || segment.videoId) : segment.videoId;
@@ -228,6 +232,8 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     },
     ...(speed !== undefined ? { speed } : {}),
     ...(userCustomSpeed !== undefined ? { userCustomSpeed } : {}),
+    ...(autoStretch !== undefined ? { autoStretch } : {}),
+    ...(maxSpeed !== undefined ? { maxSpeed } : {}),
     ...(skipPeerDiskScan ? { skipPeerDiskScan: true } : {}),
     ...(preserveTrim !== undefined ? { preserveTrim } : {}),
     ...(interactive ? { interactive: true } : {}),

@@ -6,7 +6,11 @@ import { resolveSegmentAtTime, resolveSegmentTimeBounds } from '../../utils/time
 
 import { resolveSegmentGender } from '../../utils/voiceCatalog';
 import ClipInspectorPanel from './ClipInspectorPanel';
-import { isVerifiedVoiceVariantHit, shouldApplyRealtimeInnerThoughtReverb } from '../../utils/voiceCacheUtils';
+import {
+  isVerifiedVoiceVariantHit,
+  shouldApplyRealtimeInnerThoughtReverb,
+} from '../../utils/voiceCacheUtils';
+import { isSegmentAutoFitted } from '../../hooks/audio-dubbing/voiceSwitchMetadata.js';
 import { createInnerThoughtEffectChain } from '../../utils/webAudioScheduler';
 import { getSegmentRelativePlaybackRate } from '../../utils/audioSyncUtils';
 import AudioDuckingPanel from './AudioDuckingPanel';
@@ -620,17 +624,21 @@ export default function VoiceSettings({
         releaseSegmentAudio();
         setPlayingSegmentId(null);
       }
-      const activeSpeed = seg?.userCustomSpeed ? seg.speed : (settings?.speed || 'normal');
+      const wasAutoFitted = isSegmentAutoFitted(seg);
+      const activeSpeed = seg?.userCustomSpeed ? seg.speed : (wasAutoFitted ? 'normal' : (settings?.speed || 'normal'));
       const isCached = Boolean(
         seg &&
         isVerifiedVoiceVariantHit(seg?.voiceAudioVariants?.[newVoiceId], {
           targetVoiceId: newVoiceId,
           currentText: (seg.khmer || seg.khmerText || seg.khmerTranslatedText || '').trim(),
           speed: activeSpeed,
+          autoStretch: wasAutoFitted ? true : (seg.userCustomSpeed ? false : undefined),
+          appliedSpeed: seg.userCustomSpeed ? seg.speed : undefined,
           pitch: seg.pitch || '+0Hz',
           deliveryType: seg.deliveryType || 'out_loud',
           audioEffect: seg.audioEffect || (seg.deliveryType === 'inner_thought' ? 'inner_thought_reverb' : 'none'),
           effectConfig: seg.effectConfig || null,
+          slotEndSec: seg.endSec,
         })
       );
       setRegenStatusMap((prev) => ({ ...prev, [segKey]: isCached ? 'ready' : 'generating' }));
