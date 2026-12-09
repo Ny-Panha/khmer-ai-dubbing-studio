@@ -34,7 +34,8 @@ const {
   updateSeriesMetadata,
   withSeriesMetadataLock,
 } = require("../services/episodeService");
-const { parseSrtContent, parseJsonContent } = require("../utils/subtitleParser");
+const { parseSrtContent, parseJsonContent, splitSrtContentAcrossEpisodes } = require("../utils/subtitleParser");
+const { getVideoMetadata } = require("../services/ffmpegService");
 const { deduplicateFastOcrCues } = require("../services/pipeline/stages/stage3_extractChineseSubtitles");
 
 const router = express.Router();
@@ -874,6 +875,205 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
 });
 
 /**
+ * Full-Movie SRT Auto-Split & Multi-Episode Import
+ * Splits a single full-length .srt across all (or selected) episodes in a series
+ * using saved keyframe bounds (sourceStartSec/sourceEndSec) or probed durations,
+ * shifts timestamps to 00:00:00 per episode, and persists scripts into every episode.
+ */
+router.post("/dubbing/import-full-srt-split", async (req, res) => {
+  try {
+    const {
+      fileContent,
+      seriesId = "series_default",
+      episodeIds = null,
+      defaultGender = "male",
+      importMode = "auto",
+      subtitleLanguage = "auto",
+    } = req.body || {};
+
+    if (!fileContent || typeof fileContent !== "string" || !fileContent.trim()) {
+      return res.status(400).json({
+        success: false,
+        error: "សូមជ្រើសរើស File Full .SRT ដែលមានទិន្នន័យត្រឹមត្រូវ!",
+      });
+    }
+
+    const seriesMeta = getSeriesMetadata(seriesId, { forceDisk: true });
+    if (!seriesMeta || !Array.isArray(seriesMeta.episodes) || seriesMeta.episodes.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: `រកមិនឃើញភាគក្នុង Series "${seriesId}" ទេ — សូម Upload ឬ កាត់ភាគវីដេអូជាមុនសិន!`,
+      });
+    }
+
+    const sortedAll = [...seriesMeta.episodes].sort(
+      (a, b) => (Number(a.episodeNumber) || 0) - (Number(b.episodeNumber) || 0)
+    );
+    const idFilterSet = Array.isArray(episodeIds) && episodeIds.length > 0
+      ? new Set(episodeIds.map((id) => String(id)))
+      : null;
+    const targetEpisodes = idFilterSet
+      ? sortedAll.filter((ep) => idFilterSet.has(String(ep.id)))
+      : sortedAll;
+
+    if (targetEpisodes.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: "មិនមានភាគគោលដៅសម្រាប់ Auto-Split .SRT ទេ!",
+      });
+    }
+
+    // Build exact [startSec, endSec] range for each target episode
+    const ranges = [];
+    let sequentialCursor = 0;
+    for (const ep of targetEpisodes) {
+      let epDur = Number(ep.duration || ep.video?.durationSec || ep.metadata?.durationSec || 0);
+      if (!(epDur > 0)) {
+        const videoRef = ep.sourceVideoPath || ep.video?.videoPath || ep.videoFile || ep.video?.videoUrl;
+        const resolved = videoRef ? resolveMediaFile(videoRef, seriesId) : null;
+        if (resolved && fs.existsSync(resolved)) {
+          try {
+            const meta = await getVideoMetadata(resolved);
+            if (meta?.duration > 0) epDur = meta.duration;
+          } catch (_) {}
+        }
+      }
+      if (!(epDur > 0)) epDur = 300;
+
+      const hasExactBounds =
+        Number.isFinite(Number(ep.sourceStartSec)) &&
+        Number.isFinite(Number(ep.sourceEndSec)) &&
+        Number(ep.sourceEndSec) > Number(ep.sourceStartSec);
+
+      const startSec = hasExactBounds ? Number(ep.sourceStartSec) : sequentialCursor;
+      const endSec = hasExactBounds ? Number(ep.sourceEndSec) : sequentialCursor + epDur;
+      sequentialCursor = endSec;
+
+      ranges.push({
+        episodeId: ep.id,
+        episodeNumber: ep.episodeNumber,
+        startSec,
+        endSec,
+        durationSec: hasExactBounds ? endSec - startSec : epDur,
+      });
+    }
+
+    const splitResult = splitSrtContentAcrossEpisodes(fileContent, ranges);
+    if (!splitResult.success) {
+      return res.status(400).json({
+        success: false,
+        error: splitResult.warnings?.[0] || "ការអាន File Full .SRT បរាជ័យ!",
+        validationErrors: splitResult.warnings || [],
+      });
+    }
+
+    const isKhmerDirect =
+      importMode === "khmer_direct" ||
+      subtitleLanguage === "khmer" ||
+      (importMode === "auto" && splitResult.isKhmer);
+    const effectiveSliceImportMode = isKhmerDirect ? "khmer_direct" : "import_only";
+
+    const sliceByEpId = new Map();
+    for (const slice of splitResult.slices) {
+      if (!slice.srtContent || slice.cueCount === 0) continue;
+      const parsedSlice = parseSrtContent(slice.srtContent, GENERATION_MODES.FAST_OCR, {
+        importMode: effectiveSliceImportMode,
+        subtitleLanguage: isKhmerDirect ? "khmer" : "chinese",
+        skipTranslation: true,
+      });
+      if (!parsedSlice.success || !Array.isArray(parsedSlice.segments) || parsedSlice.segments.length === 0) {
+        continue;
+      }
+      const deduped = deduplicateFastOcrCues(parsedSlice.segments, defaultGender);
+      const finalSegments = isKhmerDirect
+        ? deduped.map((seg) => {
+            const kmText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || seg.text || "").trim();
+            return {
+              ...seg,
+              khmerTranslatedText: kmText,
+              khmerText: kmText,
+              khmer: kmText,
+              translationStatus: "translated",
+              status: "translated",
+              audioOutdated: true,
+            };
+          })
+        : deduped;
+
+      if (finalSegments.length > 0) {
+        sliceByEpId.set(String(slice.episodeId), {
+          ...slice,
+          segments: finalSegments,
+        });
+      }
+    }
+
+    const updatedAt = Date.now();
+    const results = [];
+    await withSeriesMetadataLock(seriesId, () =>
+      updateSeriesMetadata(seriesId, (freshSeries) => {
+        if (!freshSeries || !Array.isArray(freshSeries.episodes)) return false;
+        let touched = false;
+        for (const freshEp of freshSeries.episodes) {
+          const entry = sliceByEpId.get(String(freshEp.id));
+          if (!entry) continue;
+          freshEp.scriptData = {
+            mode: GENERATION_MODES.FAST_OCR,
+            generationMode: "fast_ocr",
+            source: isKhmerDirect ? "imported_khmer_subtitles" : "imported_subtitles",
+            subtitleLanguage: isKhmerDirect ? "khmer" : "chinese",
+            importMode: effectiveSliceImportMode,
+            segments: entry.segments,
+            hasScript: true,
+            totalSegments: entry.segments.length,
+            updatedAt,
+          };
+          freshEp.generationMode = "fast_ocr";
+          freshEp.status = isKhmerDirect ? "translated" : "imported";
+          freshEp.audioGenerated = false;
+          freshEp.hasAudio = false;
+          freshEp.audioOutdated = true;
+          freshEp.fullAudioUrl = null;
+          freshEp.fullAudioPath = null;
+          touched = true;
+          results.push({
+            episodeId: freshEp.id,
+            episodeNumber: freshEp.episodeNumber,
+            startSec: entry.startSec,
+            endSec: entry.endSec,
+            segmentCount: entry.segments.length,
+          });
+        }
+        return touched;
+      })
+    );
+
+    const updatedCount = results.length;
+    const skippedCount = targetEpisodes.length - updatedCount;
+    const msg = isKhmerDirect
+      ? `កាត់ & Import Full Khmer .SRT ចូល ${updatedCount}/${targetEpisodes.length} ភាគជោគជ័យ (⚡ 0 Gemini API · រួចរាល់សម្រាប់ TTS)!`
+      : `កាត់ & Import Full .SRT ចូល ${updatedCount}/${targetEpisodes.length} ភាគជោគជ័យ (រួចរាល់សម្រាប់បកប្រែខ្មែរ)!`;
+
+    return res.json({
+      success: true,
+      message: msg,
+      totalCues: splitResult.totalCues,
+      totalEpisodes: targetEpisodes.length,
+      updatedCount,
+      skippedCount,
+      isKhmerDirect,
+      results,
+    });
+  } catch (err) {
+    console.error("[API] /api/dubbing/import-full-srt-split error:", err);
+    return res.status(500).json({
+      success: false,
+      error: `Auto-Split Full .SRT បរាជ័យ: ${err.message}`,
+    });
+  }
+});
+
+/**
  * ChatGPT 1-Click SRT Bridge — Lossless Zero-API Save Endpoint
  * Saves Khmer translations pasted from ChatGPT Web directly into the target episode:
  * - sourceMode='episode': merges Khmer text 1:1 onto existing segments (preserving speakers, voices, timestamps)
@@ -1101,8 +1301,8 @@ router.post("/rescan-episode-gender", async (req, res) => {
       return res.status(400).json({ success: false, error: "Episode has no segments to rescan" });
     }
 
-    const rawVideoRef = ep.videoPath || ep.videoFile || ep.videoFileName;
-    const resolvedVideoPath = rawVideoRef ? resolveMediaFile(rawVideoRef) : null;
+    const rawVideoRef = ep.videoPath || ep.sourceVideoPath || ep.video?.videoPath || ep.videoFile || ep.videoFileName;
+    const resolvedVideoPath = rawVideoRef ? resolveMediaFile(rawVideoRef, seriesId) : null;
     const { enrichCuesWithAcousticPitch } = require("../services/pipeline/stages/stage4_analyzeDialogueAudio");
     const { syncSegmentsWithSpeakerRegistry } = require("../models/speakerRegistry");
 

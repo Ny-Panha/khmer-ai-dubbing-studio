@@ -9,6 +9,12 @@ const {
   parseJsonContent,
 } = require('../utils/subtitleParser');
 const { deduplicateFastOcrCues } = require('../services/pipeline/stages/stage3VisionBatchRunner');
+const { classifyTextEvent, TEXT_CATEGORIES } = require('../utils/textEventClassifier');
+const {
+  findDisallowedLatinWords,
+  shouldSkipNonSpeechTts,
+  validateKhmerTranslationQuality,
+} = require('../utils/translationQuality');
 
 test('Khmer Unicode detection correctly detects Khmer characters', () => {
   assert.equal(isKhmerText('សួស្តីពិភពលោក'), true);
@@ -47,6 +53,43 @@ test('parseSrtContent with Khmer SRT populates khmerTranslatedText and translati
   const seg2 = result.segments[1];
   assert.equal(seg2.khmerTranslatedText, 'តើអ្នកសុខសប្បាយជាទេថ្ងៃនេះ?');
   assert.equal(seg2.translationStatus, 'translated');
+});
+
+test('Khmer SRT import preserves Pinyin-only character cues through canonicalization and deduplication', () => {
+  const sampleKhmerSrt = `403
+00:06:43,000 --> 00:06:44,000
+សួស្តីបង!
+
+404
+00:06:44,100 --> 00:06:45,100
+Fang Haoyu!
+
+405
+00:06:45,200 --> 00:06:46,200
+តោះទៅ!
+`;
+
+  const parsed = parseSrtContent(sampleKhmerSrt, undefined, { importMode: 'auto' });
+  assert.equal(parsed.success, true);
+  const nameCue = parsed.segments.find((segment) => segment.originalChineseText === 'Fang Haoyu!');
+  assert.ok(nameCue, 'Pinyin-only name cue should be parsed');
+  assert.equal(nameCue.khmerText, 'Fang Haoyu!');
+  assert.equal(nameCue.source, 'external_srt');
+  assert.equal(nameCue.translationStatus, 'translated');
+
+  const deduped = deduplicateFastOcrCues(parsed.segments, 'male');
+  const preservedNameCue = deduped.find((segment) => segment.originalChineseText === 'Fang Haoyu!');
+  assert.ok(preservedNameCue, 'Pinyin-only name cue should survive subtitle consolidation and OCR deduplication');
+  assert.equal(preservedNameCue.khmerText, 'Fang Haoyu!');
+  assert.equal(preservedNameCue.source, 'external_srt');
+  assert.equal(preservedNameCue.translationStatus, 'translated');
+  assert.equal(classifyTextEvent({ text: 'Fang Haoyu!', position: 'bottom_subtitle' }), TEXT_CATEGORIES.DIALOGUE);
+  assert.equal(classifyTextEvent({ text: 'Fang Haoyu!', source: 'external_srt' }), TEXT_CATEGORIES.DIALOGUE);
+  assert.equal(classifyTextEvent({ text: 'example.com', position: 'bottom_subtitle' }), TEXT_CATEGORIES.DECORATIVE);
+  assert.equal(classifyTextEvent({ text: 'Fang 00:01', position: 'bottom_subtitle' }), TEXT_CATEGORIES.DECORATIVE);
+  assert.deepEqual(findDisallowedLatinWords('Fang Haoyu!', 'Fang Haoyu!'), []);
+  assert.equal(shouldSkipNonSpeechTts(preservedNameCue), false);
+  assert.equal(validateKhmerTranslationQuality('Fang Haoyu!', 'Fang Haoyu!').valid, true);
 });
 
 test('parseSrtContent with Chinese SRT retains Chinese text and translationStatus=review_needed', () => {
@@ -89,6 +132,17 @@ test('parseJsonContent supports Khmer JSON and preserves translationStatus=trans
   assert.equal(result.segments[0].khmerTranslatedText, 'ដំណើររឿងចាប់ផ្តើមពីទីនេះ...');
   assert.equal(result.segments[0].translationStatus, 'translated');
   assert.equal(result.segments[1].khmerTranslatedText, 'តោះទៅមុខទៀត!');
+  assert.equal(result.segments[1].translationStatus, 'translated');
+});
+
+test('parseJsonContent infers Khmer subtitle language for Pinyin-only cues in a Khmer file', () => {
+  const result = parseJsonContent([
+    { startSec: 1, endSec: 2, text: 'សួស្តីបង!' },
+    { startSec: 2, endSec: 3, text: 'Fang Haoyu!' },
+  ]);
+  assert.equal(result.success, true);
+  assert.equal(result.segments[1].khmerText, 'Fang Haoyu!');
+  assert.equal(result.segments[1].source, 'external_json');
   assert.equal(result.segments[1].translationStatus, 'translated');
 });
 

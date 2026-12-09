@@ -70,6 +70,32 @@ export async function importSubtitlesApi({
 }
 
 /**
+ * Import a single full-movie .srt file and auto-split + shift timestamps across episodes
+ */
+export async function importFullSrtSplitApi({
+  fileContent,
+  seriesId,
+  episodeIds = null,
+  defaultGender = 'male',
+  importMode = 'auto',
+  subtitleLanguage = 'auto',
+}) {
+  const res = await fetch('/api/dubbing/import-full-srt-split', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fileContent,
+      seriesId,
+      episodeIds,
+      defaultGender,
+      importMode,
+      subtitleLanguage,
+    }),
+  });
+  return await parseResponseJson(res, 'Failed to split and import full SRT');
+}
+
+/**
  * Auto-translate an extracted Chinese .SRT (10-Step ocr_ready) episode via OpenAI GPT or Gemini
  */
 export async function translateOcrEpisodeApi({

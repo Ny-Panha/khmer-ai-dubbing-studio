@@ -24,6 +24,16 @@ const {
 } = require('./episodeJsonStore');
 const { applySafeDiskHydration } = require('./episodeHydration');
 
+let seriesListCacheModule = null;
+function notifySeriesListCacheInvalidated(seriesId, projectsDir) {
+  try {
+    if (!seriesListCacheModule) {
+      seriesListCacheModule = require('../seriesListCache');
+    }
+    seriesListCacheModule.invalidateSeriesListCache(seriesId, projectsDir);
+  } catch (_) {}
+}
+
 async function readSeriesManifestAsync(seriesId, options = {}) {
   const cleanSeries = sanitizeProjectName(seriesId);
   const projectsDir = options.projectsDir || getProjectsDir();
@@ -166,6 +176,7 @@ async function saveEpisodeDataAndManifestAsync(series, episode, options = {}) {
     ),
   };
   await atomicWriteJsonAsync(metaPath, manifest);
+  notifySeriesListCacheInvalidated(cleanSeries, projectsDir);
   return { manifest, episodePath, metaPath };
 }
 
@@ -212,6 +223,7 @@ async function saveSeriesMetadataAsync(series, options = {}) {
   const nextManifest = { ...manifest, episodes: manifestEpisodes };
   await atomicWriteJsonAsync(metaPath, nextManifest);
   seriesMetadataCache.delete(buildSeriesCacheKey(cleanSeries, projectsDir));
+  notifySeriesListCacheInvalidated(cleanSeries, projectsDir);
   return nextManifest;
 }
 

@@ -1,6 +1,7 @@
 import React, { useContext } from 'react';
 import {
   Home,
+  CloudDownload,
   Film,
   Layers,
   Download,
@@ -71,6 +72,7 @@ function StudioNavRail({
   const isAnyOverlayRouteActive =
     isGeminiRouteActive || isBatchExportStudioActive || isGeminiQuotaActive || isJobDashboardActive;
   const isHomeActive = currentRoute === '/home' && !isAnyOverlayRouteActive;
+  const isDownloadActive = currentRoute === '/download' && !isAnyOverlayRouteActive;
   const isStudioActive = currentRoute === '/studio' && !isAnyOverlayRouteActive;
 
   const handleRouteClick = (e, fn, fallbackRoute) => {
@@ -96,6 +98,18 @@ function StudioNavRail({
         >
           <Home size={18} />
           <span className="nav-rail-label">Home</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="navbar-download-route-btn"
+          className={`nav-rail-item ${isDownloadActive ? 'active' : ''}`}
+          aria-current={isDownloadActive ? 'page' : undefined}
+          onClick={(e) => handleRouteClick(e, () => onNavigateRoute?.('/download'), '/download')}
+          title="ទាញយកវីដេអូ + Subtitle (yt-dlp)"
+        >
+          <CloudDownload size={18} />
+          <span className="nav-rail-label">Download</span>
         </button>
 
         <button

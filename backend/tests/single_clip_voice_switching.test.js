@@ -2,6 +2,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const http = require('node:http');
 const express = require('express');
 
@@ -33,15 +34,24 @@ describe('Single Clip Voice Switching: Reliability, Instant Cache Reuse & Wavefo
       fs.readFileSync(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/singleClipVoiceHelpers.js'), 'utf8');
     const ttsSrc = fs.readFileSync(path.join(rootDir, 'backend/services/ttsService.js'), 'utf8');
     const apiSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/services/api/audioApi.js'), 'utf8');
+    const cacheUtilsSrc = fs.readFileSync(path.join(rootDir, 'frontend/src/utils/voiceCacheUtils.js'), 'utf8');
 
     // 1A. Fast return if already same voice and ready
     assert.ok(
-      hookSrc.includes('const isSameVoice = currentVoice === newVoiceId;'),
-      'Must check if requested voice is already active'
+      cacheUtilsSrc.includes('export function isAlreadyVerifiedSameVoice(seg, currentVoiceId, targetVoiceId)'),
+      'Must verify the already-active voice has valid ready audio'
     );
     assert.ok(
-      hookSrc.includes('if (isSameVoice && isAlreadyReady) {'),
-      'Must return early without regeneration if clicking already-active ready voice'
+      hookSrc.includes('if (isAlreadyVerifiedSameVoice(targetSeg, ctx.currentVoice, newVoiceId)) return targetSeg;') &&
+        cacheUtilsSrc.includes("readyStatuses.has(seg.textStatus) || seg.ttsStatus === 'ready' || !seg.textStatus"),
+      'A verified active voice with ready TTS or missing textStatus must return before queuing synthesis'
+    );
+    const cacheHitStart = hookSrc.indexOf('if (checkLocalVoiceVariantHit(cachedVariant, newVoiceId, ctx, targetSeg)) {');
+    const queueEnqueueStart = hookSrc.indexOf('return enqueueVoiceSwitchSynthesis({', cacheHitStart);
+    assert.ok(
+      cacheHitStart >= 0 && queueEnqueueStart > cacheHitStart &&
+        hookSrc.slice(cacheHitStart, queueEnqueueStart).includes('return instantSeg;'),
+      'A verified local voice-variant cache hit must return before queueing TTS'
     );
 
     // 1B. Waveform safety: must NOT clear audioUrl to null
@@ -81,6 +91,36 @@ describe('Single Clip Voice Switching: Reliability, Instant Cache Reuse & Wavefo
       apiSrc.includes('const forceRegen = isObj && options.forceRegen !== undefined ? Boolean(options.forceRegen) : false;'),
       'audioApi must default forceRegen to false'
     );
+  });
+
+  it('accepts a verified matching local voice variant and rejects stale text', async () => {
+    const { isVerifiedVoiceVariantHit } = await import(
+      pathToFileURL(path.join(rootDir, 'frontend', 'src', 'utils', 'voiceCacheUtils.js')).href
+    );
+    const voiceId = 'km-KH-SreymomNeural';
+    const variant = {
+      provenanceVerified: true,
+      voiceId,
+      actualVoiceId: voiceId,
+      audioUrl: '/cached-SreymomNeural.mp3',
+      text: 'សួស្តី',
+      speed: 'normal',
+      pitch: '+0Hz',
+      deliveryType: 'out_loud',
+      audioEffect: 'none',
+      effectConfigKey: 'clean',
+    };
+    const expected = {
+      targetVoiceId: voiceId,
+      currentText: 'សួស្តី',
+      speed: 'normal',
+      pitch: '+0Hz',
+      deliveryType: 'out_loud',
+      audioEffect: 'none',
+    };
+
+    assert.equal(isVerifiedVoiceVariantHit(variant, expected), true);
+    assert.equal(isVerifiedVoiceVariantHit({ ...variant, text: 'អត្ថបទថ្មី' }, expected), false);
   });
 
   it('2. Live Endpoint Benchmark on EP2 Clip #5: Piseth -> Sreymom -> Piseth -> Sreymom instant cache hits', async () => {

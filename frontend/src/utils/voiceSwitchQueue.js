@@ -3,12 +3,46 @@
  * for single-clip Voice Switching (Piseth <-> Sreymom).
  */
 
-export const VOICE_SWITCH_MAX_CONCURRENCY = 4;
+export const VOICE_SWITCH_MAX_CONCURRENCY = 2;
 export const VOICE_SWITCH_ATTEMPT_TIMEOUT_MS = 30000;
 export const VOICE_SWITCH_MAX_ATTEMPTS = 10;
-export const VOICE_SWITCH_RETRY_DELAYS_MS = Object.freeze([3000, 5000, 10000, 15000, 30000]);
+export const VOICE_SWITCH_RETRY_DELAYS_MS = Object.freeze([800, 1500, 3000, 5000, 8000]);
 
-export function getVoiceSwitchRetryDelayMs(retryNumber, retryDelaysMs = VOICE_SWITCH_RETRY_DELAYS_MS) {
+const RETRYABLE_TTS_CODES = new Set([
+  'TTS_BUSY',
+  'TTS_EMPTY_STREAM',
+  'TTS_RATE_LIMIT',
+  'TTS_TIMEOUT',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
+
+export function isRetryableVoiceSwitchError(error) {
+  if (!error || error.name === 'AbortError') return false;
+  const code = String(error.code || error.data?.code || '').toUpperCase();
+  if (code === 'TTS_CANCELLED') return false;
+  if (RETRYABLE_TTS_CODES.has(code)) return true;
+
+  const status = Number(error.status || error.statusCode || error.data?.status || 0);
+  if ([408, 425, 429, 502, 503, 504].includes(status)) return true;
+
+  const message = String(error.message || '').toLowerCase();
+  return /failed to fetch|fetch failed|network error|socket hang up|socket closed|connection reset|econnreset|econnrefused|eai_again|epipe|etimedout|timed?\s*out/.test(message);
+}
+
+export function getVoiceSwitchRetryDelayMs(
+  retryNumber,
+  retryDelaysMs = VOICE_SWITCH_RETRY_DELAYS_MS,
+  error = null
+) {
+  const retryAfterSec = Number(error?.retryAfterSec ?? error?.data?.retryAfterSec);
+  if (Number.isFinite(retryAfterSec) && retryAfterSec >= 0) {
+    return Math.min(2147483647, Math.ceil(retryAfterSec * 1000));
+  }
+
   const schedule = Array.isArray(retryDelaysMs) && retryDelaysMs.length > 0
     ? retryDelaysMs
     : VOICE_SWITCH_RETRY_DELAYS_MS;
@@ -193,10 +227,10 @@ export function createVoiceSwitchQueue({
         ? `TTS request timed out after ${Math.round(safeTimeoutMs / 1000)}s`
         : (err?.message || 'TTS voice switch failed');
 
-      if (entry.attempt < entry.maxAttempts) {
+      if (entry.attempt < entry.maxAttempts && (timedOut || isRetryableVoiceSwitchError(err))) {
         entry.retryCount += 1;
         entry.attempt += 1;
-        const delayMs = getVoiceSwitchRetryDelayMs(entry.retryCount, retryDelaysMs);
+        const delayMs = getVoiceSwitchRetryDelayMs(entry.retryCount, retryDelaysMs, err);
         entry.status = 'retrying';
         entry.nextRetryAt = now() + delayMs;
         entry.lastError = errMsg;

@@ -14,6 +14,22 @@ cd telegram_vip_bot
 npm start
 ```
 
+### Preview the Mini App with local data
+
+```bash
+npm run preview
+```
+
+The preview loads `data/db.json` into a temporary copy, so preview actions do not change the local database. Set `PREVIEW_DB_PATH` to preview another database or backup file; its users and payments are also copied to a temporary database. The source file must exist and contain `users` and `payments` objects. The default preview port is `3055`; set `PREVIEW_PORT` to use another port if needed.
+
+PowerShell example for a backup file:
+
+```powershell
+$env:PREVIEW_DB_PATH = "$env:USERPROFILE\Downloads\Telegram Desktop\vip-db-backup-2026-12-09T19-12-54.json"
+$env:PREVIEW_PORT = "3056"
+npm run preview
+```
+
 ---
 
 ## 2. Enable Telegram Mini App (`WEBAPP_URL`) Locally with HTTPS

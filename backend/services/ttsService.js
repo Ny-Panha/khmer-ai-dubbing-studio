@@ -25,6 +25,7 @@ const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseTe
 const { stripPinyinDiacritics } = require("../utils/pinyinSpeakerUtils");
 const { emitStepProgress } = require("../utils/stepProgressEvents");
 const { parseMp3DurationFast } = require("../utils/mp3Duration");
+const { uploadsDir: GLOBAL_UPLOADS_DIR } = require("../utils/pathUtils");
 
 function markNonSpeechSkipped(segment) {
   const label = getNonSpeechLabel(getSegmentChineseText(segment) || segment.spokenAudioText);
@@ -127,6 +128,108 @@ function computeSegmentAudioSignature(text, voiceId, _speed = 'normal', pitch = 
     .update(`${clean}__${voiceStr}__base1x__${pitchStr}`)
     .digest('hex')
     .substring(0, 16);
+}
+
+/**
+ * Shared Content-Hash TTS Cache (Cross-Segment & Cross-Episode)
+ * Stores provenance-verified, already-trimmed 1.0x speech keyed by sha256(text + voiceId + pitch + rate)
+ * so repeated phrases ("បាទ", "ចាស", "អត់ទេ", etc.) hit 0ms and skip both Edge TTS and FFmpeg trim.
+ */
+function computeSharedTrimmedCacheHash(text, voiceId, pitch = "+0Hz", rate = "+0%") {
+  const clean = cleanTextForTts(text || "");
+  return crypto
+    .createHash("sha256")
+    .update(`${clean}__${String(voiceId || "km-KH-PisethNeural")}__${String(pitch || "+0Hz")}__${String(rate || "+0%")}__trimmed_v1`)
+    .digest("hex")
+    .slice(0, 24);
+}
+
+function resolveSharedTtsCacheDir(episodeUploadsDir, options = {}) {
+  if (options.sharedCacheDir === false || options.sharedCacheDir === null) return null;
+  if (typeof options.sharedCacheDir === "string" && options.sharedCacheDir.trim()) {
+    return path.resolve(options.sharedCacheDir.trim());
+  }
+  const resolvedEp = path.resolve(episodeUploadsDir || GLOBAL_UPLOADS_DIR);
+  const resolvedGlobal = path.resolve(GLOBAL_UPLOADS_DIR);
+  const normEp = process.platform === "win32" ? resolvedEp.toLowerCase() : resolvedEp;
+  const normGlobal = process.platform === "win32" ? resolvedGlobal.toLowerCase() : resolvedGlobal;
+  if (normEp === normGlobal || normEp.startsWith(normGlobal + path.sep)) {
+    return path.join(resolvedGlobal, "_tts_shared_cache");
+  }
+  return path.join(resolvedEp, "_tts_shared_cache");
+}
+
+function getSharedTrimmedCachePath(sharedCacheDir, text, voiceId, pitch = "+0Hz", rate = "+0%") {
+  if (!sharedCacheDir) return null;
+  const hash = computeSharedTrimmedCacheHash(text, voiceId, pitch, rate);
+  return path.join(sharedCacheDir, `${String(voiceId || "km-KH-PisethNeural")}_${hash}.mp3`);
+}
+
+function readSharedTrimmedTtsCache({ text, voiceId, pitch = "+0Hz", rate = "+0%", sharedCacheDir }) {
+  const targetPath = getSharedTrimmedCachePath(sharedCacheDir, text, voiceId, pitch, rate);
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    return { hit: false, filePath: null, meta: null };
+  }
+  const expected = {
+    voiceId,
+    textHash: computeTextSha256(text || ""),
+    pitch: String(pitch || "+0Hz"),
+    rate: String(rate || "+0%"),
+    originalSpeed: 1.0,
+    speedCacheMode: "raw",
+    deliveryType: "out_loud",
+    effectConfigKey: "clean",
+  };
+  const check = verifyAudioFileProvenance(targetPath, expected, { uploadsDir: sharedCacheDir });
+  if (!check.valid) {
+    invalidateContaminatedCacheFile(targetPath, `shared_cache:${check.reason}`);
+    return { hit: false, filePath: null, meta: null };
+  }
+  return { hit: true, filePath: targetPath, meta: check.meta };
+}
+
+function writeSharedTrimmedTtsCache({
+  sourcePath,
+  text,
+  voiceId,
+  actualVoiceId,
+  pitch = "+0Hz",
+  rate = "+0%",
+  audioDurationSec = null,
+  sharedCacheDir,
+}) {
+  if (!sharedCacheDir || !sourcePath || !fs.existsSync(sourcePath)) return null;
+  if (actualVoiceId && actualVoiceId !== voiceId) return null;
+  try {
+    const stat = fs.statSync(sourcePath);
+    if (!stat || stat.size < 250) return null;
+    if (!fs.existsSync(sharedCacheDir)) {
+      fs.mkdirSync(sharedCacheDir, { recursive: true });
+    }
+    const targetPath = getSharedTrimmedCachePath(sharedCacheDir, text, voiceId, pitch, rate);
+    const tmpAudio = `${targetPath}.tmp_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+    fs.copyFileSync(sourcePath, tmpAudio);
+    atomicCommitFile(tmpAudio, targetPath);
+    writeAudioProvenance(targetPath, {
+      voiceId,
+      actualVoiceId: actualVoiceId || voiceId,
+      rawVoiceId: actualVoiceId || voiceId,
+      text,
+      textHash: computeTextSha256(text || ""),
+      pitch: String(pitch || "+0Hz"),
+      rate: String(rate || "+0%"),
+      originalSpeed: 1.0,
+      appliedSpeed: 1.0,
+      speedCacheMode: "raw",
+      deliveryType: "out_loud",
+      audioEffect: "none",
+      effectConfigKey: "clean",
+      audioDurationSec: typeof audioDurationSec === "number" && audioDurationSec > 0 ? audioDurationSec : null,
+    });
+    return targetPath;
+  } catch (_) {
+    return null;
+  }
 }
 
 const PROVENANCE_VERSION = 2;
@@ -624,6 +727,7 @@ function resolveSegmentSpeed(segment = {}, options = {}) {
 let cachedEdgeTtsCliAvailable = null;
 let edgeTtsRateLimitCooldownUntil = 0;
 let msEdgeRateLimitCooldownUntil = 0;
+let msEdgeConsecutiveFailures = 0;
 let edgeRateLimitStreak = 0;
 const edgeQueue = createTtsQueue({
   concurrency: getConfiguredTtsConcurrency(),
@@ -669,7 +773,7 @@ function isRateLimit429Error(err) {
 
 /**
  * 1. បង្កើតសំឡេងតាមរយៈ Microsoft Edge Neural TTS
- * ស្រទាប់ទី 1 (Primary): Fast Node WebSocket (msedge-tts, ~0.5-1.0s, zero Python startup, 5s interactive timeout)
+ * ស្រទាប់ទី 1 (Primary): Fast Node WebSocket (msedge-tts, ~0.5-1.0s, zero Python startup, 3.5s interactive timeout)
  * ស្រទាប់ទី 2 (Fallback / 1 Quick Retry): Persistent Python edge-tts worker / CLI (speech.platform.bing.com + Sec-MS-GEC v2 + MUID)
  * Both single and batch use one bounded provider path; Google is explicit only.
  */
@@ -783,19 +887,21 @@ function normalizeEdgeError(err) {
   return err instanceof Error ? err : new Error(message);
 }
 
-// Primary: Fast Node WebSocket (msedge-tts on api.msedgeservices.com, 5s interactive timeout, zero Python startup).
+// Primary: Fast Node WebSocket (msedge-tts on api.msedgeservices.com, 3.5s interactive timeout, zero Python startup).
 // Fallback (1 quick retry): Persistent Python edge-tts worker / CLI (speech.platform.bing.com + Sec-MS-GEC v2 + MUID).
 // If api.msedgeservices.com returns 429, park msedge-tts for its cooldown and immediately rescue via Python
 // (different upstream endpoint). Only enter global cooldown when Python also returns 429 or is unavailable.
 async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, pitch, options = {}) {
   if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
   const isBatch = options.batch === true;
-  const primaryBudgetMs = Number(options.interactiveBudgetMs) || (isBatch ? 6000 : 5000);
+  const primaryBudgetMs = Number(options.interactiveBudgetMs) || (options.interactive === true || isBatch ? 3500 : 5000);
   const fallbackTimeoutMs = isBatch ? 12000 : 7000;
   const hasPythonFallback = isEdgeTtsCliAvailable();
 
-  // While Node WebSocket host (api.msedgeservices.com) is in brief 429 cooldown, skip straight to Python worker/CLI.
-  if (msEdgeRateLimitCooldownUntil > Date.now() && hasPythonFallback) {
+  // In Batch mode, go straight to the warm Persistent Python edge-tts worker (consistent ~1.0s/clip,
+  // avoids Node WebSocket 3.5-12s TTS_TIMEOUT stalls under 9 concurrent workers).
+  // Keep Node WebSocket first for single interactive clicks (unless in cooldown).
+  if ((isBatch || msEdgeRateLimitCooldownUntil > Date.now()) && hasPythonFallback) {
     try {
       return await synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, pitch, {
         ...options,
@@ -807,7 +913,12 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
       const normalizedPy = normalizeEdgeError(pyErr);
       // Bing Speech (Python) occasionally drops specific Khmer phrases with close-code 1006;
       // if it is NOT a 429 and not cancelled, try one cross-host rescue via Node WebSocket.
-      if (normalizedPy.code === 'TTS_EMPTY_STREAM' && !options.signal?.aborted && edgeTtsRateLimitCooldownUntil <= Date.now()) {
+      if (
+        normalizedPy.code === 'TTS_EMPTY_STREAM' &&
+        !options.signal?.aborted &&
+        edgeTtsRateLimitCooldownUntil <= Date.now() &&
+        msEdgeRateLimitCooldownUntil <= Date.now()
+      ) {
         try {
           return await synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch, {
             ...options,
@@ -820,10 +931,12 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
   }
 
   try {
-    return await synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch, {
+    const res = await synthesizeInteractiveEdge(text, voiceId, outputPath, rate, pitch, {
       ...options,
       interactiveBudgetMs: primaryBudgetMs,
     });
+    msEdgeConsecutiveFailures = 0;
+    return res;
   } catch (err) {
     const is429 = err?.code === 'TTS_RATE_LIMIT' || isRateLimit429Error(err);
     if (is429) {
@@ -831,7 +944,8 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
         throw registerEdgeRateLimit(err);
       }
       const now = Date.now();
-      const cooldownMs = Math.max(5000, parseEdgeRetryAfterMs(err, now) ?? 8000);
+      msEdgeConsecutiveFailures = 0;
+      const cooldownMs = Math.max(15000, parseEdgeRetryAfterMs(err, now) ?? 15000);
       msEdgeRateLimitCooldownUntil = Math.max(msEdgeRateLimitCooldownUntil, now + cooldownMs);
       if (options.signal?.aborted) throw normalizeEdgeError(err);
       try {
@@ -851,6 +965,17 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
       throw normalized;
     }
     if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
+
+    // Circuit-breaker: park Node WebSocket after two consecutive timeouts or empty streams.
+    const isCircuitBreakerFailure = normalized.code === 'TTS_TIMEOUT' || normalized.code === 'TTS_EMPTY_STREAM';
+    if (isCircuitBreakerFailure) {
+      msEdgeConsecutiveFailures += 1;
+      if (hasPythonFallback && msEdgeConsecutiveFailures >= 2) {
+        msEdgeRateLimitCooldownUntil = Math.max(msEdgeRateLimitCooldownUntil, Date.now() + 15000);
+      }
+    } else {
+      msEdgeConsecutiveFailures = 0;
+    }
 
     // 1 quick fallback/retry: prefer persistent Python worker/CLI (different host), else 1 quick Node WS retry
     if (hasPythonFallback) {
@@ -1591,6 +1716,24 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
             hasVerifiedThoughtBase = true;
             console.log(`[TTSService] ⚡ Reused verified segment.rawAudioPath as raw base for thought effect`);
           } catch (_) {}
+        } else {
+          const sharedCacheDir = resolveSharedTtsCacheDir(uploadsDir, options);
+          const sharedHit = readSharedTrimmedTtsCache({
+            text: textToSpeak,
+            voiceId,
+            pitch: pitchStr,
+            rate: "+0%",
+            sharedCacheDir,
+          });
+          if (sharedHit.hit) {
+            try {
+              fs.copyFileSync(sharedHit.filePath, rawFilePath);
+              writeAudioProvenance(rawFilePath, { ...sharedHit.meta, voiceId, actualVoiceId: voiceId, rawVoiceId: voiceId });
+              hasVerifiedThoughtBase = true;
+              if (timing) timing.sharedCacheHit = true;
+              console.log(`[TTSService] ⚡ Shared TTS cache HIT (thought base, 0ms) for segment #${segment.id || 'N/A'}`);
+            } catch (_) {}
+          }
         }
       }
 
@@ -1626,15 +1769,28 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
 
         // Strip Edge TTS ~200ms leading & ~800ms trailing dead silence immediately after synthesis (45ms lead-in cushion protects Khmer aspirated consonants)
         if (fs.existsSync(rawFilePath)) {
+          const trimStartMs = Date.now();
           try {
             await trimTtsSilence(rawFilePath, { leadInCushionSec: DEFAULT_LEAD_IN_CUSHION_SEC, leadOutCushionSec: DEFAULT_LEAD_OUT_CUSHION_SEC, microFadeMs: 8 });
           } catch (trimErr) {
             console.warn(`[TTSService] ⚠️ trimTtsSilence warning (thought raw): ${trimErr.message}`);
+          } finally {
+            if (timing) timing.trimMs = (timing.trimMs || 0) + (Date.now() - trimStartMs);
           }
         }
 
         const natThoughtDur = fs.existsSync(rawFilePath) ? (await measureDuration(rawFilePath)) : null;
         if (voiceMatchesRequested && fs.existsSync(rawFilePath) && fs.statSync(rawFilePath).size >= 250) {
+          writeSharedTrimmedTtsCache({
+            sourcePath: rawFilePath,
+            text: textToSpeak,
+            voiceId,
+            actualVoiceId,
+            pitch: pitchStr,
+            rate: "+0%",
+            audioDurationSec: natThoughtDur || null,
+            sharedCacheDir: resolveSharedTtsCacheDir(uploadsDir, options),
+          });
           try {
             fs.copyFileSync(rawFilePath, natural1xPath);
             writeAudioProvenance(natural1xPath, {
@@ -1723,6 +1879,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
       // Normal spoken dialogue — check if clean 1.0x speech already exists in provenance-verified natural1xPath
       let reusedNatural1x = false;
       let measuredNaturalDur = null;
+      let combinedStretchRes = null;
       if (!options.forceRegen) {
         const natCheck = fs.existsSync(natural1xPath)
           ? verifyAudioFileProvenance(natural1xPath, natural1xExpected, { uploadsDir })
@@ -1743,6 +1900,35 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
             voiceMatchesRequested = actualVoiceId === voiceId;
             console.log(`[TTSService] ⚡ Reused verified segment.rawAudioPath for out_loud dialogue`);
           } catch (_) {}
+        } else {
+          const sharedCacheDir = resolveSharedTtsCacheDir(uploadsDir, options);
+          const sharedHit = readSharedTrimmedTtsCache({
+            text: textToSpeak,
+            voiceId,
+            pitch: pitchStr,
+            rate: "+0%",
+            sharedCacheDir,
+          });
+          if (sharedHit.hit) {
+            try {
+              fs.copyFileSync(sharedHit.filePath, outputPath);
+              fs.copyFileSync(sharedHit.filePath, natural1xPath);
+              writeAudioProvenance(natural1xPath, {
+                ...sharedHit.meta,
+                voiceId,
+                actualVoiceId: sharedHit.meta.actualVoiceId || voiceId,
+                rawVoiceId: sharedHit.meta.actualVoiceId || voiceId,
+              });
+              reusedNatural1x = true;
+              if (typeof sharedHit.meta?.audioDurationSec === "number" && sharedHit.meta.audioDurationSec > 0) {
+                measuredNaturalDur = sharedHit.meta.audioDurationSec;
+              }
+              actualVoiceId = sharedHit.meta.actualVoiceId || voiceId;
+              voiceMatchesRequested = actualVoiceId === voiceId;
+              if (timing) timing.sharedCacheHit = true;
+              console.log(`[TTSService] ⚡ Shared TTS cache HIT (0ms, skipped Edge TTS + trim) for segment #${segment.id || 'N/A'}`);
+            } catch (_) {}
+          }
         }
       }
 
@@ -1785,18 +1971,53 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
         }
 
         // Always trim Edge TTS dead ~200ms leading & ~800ms trailing padding before duration measurement / slot fit (45ms cushion protects Khmer aspirated consonants)
+        // When autoStretch is enabled (no explicit user speed), run combined single-pass trim + atempo in ONE FFmpeg process (saves 1 FFmpeg spawn per overflowing clip!)
+        const canCombineStretch = Boolean(voiceMatchesRequested && effectiveAutoStretch && !hasExplicitUserSpeed);
+        const combinedSafeSlotTarget = canCombineStretch
+          ? Math.max(0.20, parseFloat((availableSlotDuration - 0.100).toFixed(3)))
+          : 0;
+        const trimStartMs = Date.now();
         try {
-          await trimTtsSilence(outputPath, { leadInCushionSec: DEFAULT_LEAD_IN_CUSHION_SEC, leadOutCushionSec: DEFAULT_LEAD_OUT_CUSHION_SEC, microFadeMs: 8 });
+          const trimRes = await trimTtsSilence(outputPath, {
+            leadInCushionSec: DEFAULT_LEAD_IN_CUSHION_SEC,
+            leadOutCushionSec: DEFAULT_LEAD_OUT_CUSHION_SEC,
+            microFadeMs: 8,
+            ...(canCombineStretch
+              ? {
+                  natural1xOutPath: natural1xPath,
+                  autoStretchTargetSec: combinedSafeSlotTarget,
+                  autoStretchMaxSpeed: safeMaxAutoSpeed,
+                }
+              : {}),
+          });
+          if (trimRes?.combinedStretchApplied) {
+            combinedStretchRes = trimRes;
+          }
         } catch (trimErr) {
           console.warn(`[TTSService] ⚠️ trimTtsSilence warning: ${trimErr.message}`);
+        } finally {
+          if (timing) timing.trimMs = (timing.trimMs || 0) + (Date.now() - trimStartMs);
         }
 
-        const natOutDur = await measureDuration(outputPath);
+        const natSourceForCache = combinedStretchRes && fs.existsSync(natural1xPath) ? natural1xPath : outputPath;
+        const natOutDur = combinedStretchRes?.naturalDuration || (await measureDuration(natSourceForCache));
         if (natOutDur && natOutDur > 0) measuredNaturalDur = natOutDur;
-        // Save a clean copy of trimmed 1.0x natural speech as immutable natural1xPath ONLY when voice matches requested voiceId
-        if (voiceMatchesRequested && fs.existsSync(outputPath)) {
+        // Save a clean copy of trimmed 1.0x natural speech as immutable natural1xPath + shared content-hash cache ONLY when voice matches requested voiceId
+        if (voiceMatchesRequested && fs.existsSync(natSourceForCache)) {
+          writeSharedTrimmedTtsCache({
+            sourcePath: natSourceForCache,
+            text: textToSpeak,
+            voiceId,
+            actualVoiceId,
+            pitch: pitchStr,
+            rate: "+0%",
+            audioDurationSec: natOutDur || null,
+            sharedCacheDir: resolveSharedTtsCacheDir(uploadsDir, options),
+          });
           try {
-            fs.copyFileSync(outputPath, natural1xPath);
+            if (natSourceForCache !== natural1xPath) {
+              fs.copyFileSync(natSourceForCache, natural1xPath);
+            }
             writeAudioProvenance(natural1xPath, {
               voiceId,
               actualVoiceId,
@@ -1843,6 +2064,10 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
           appliedSpeed = 1.0;
         }
         console.log(`[TTS] Segment #${segment.id || 'N/A'} explicit user speed (natural=${naturalDuration.toFixed(3)}s -> final=${finalDuration.toFixed(3)}s, atempo=${appliedSpeed}x)`);
+      } else if (voiceMatchesRequested && combinedStretchRes) {
+        finalDuration = combinedStretchRes.finalDuration;
+        originalDuration = combinedStretchRes.finalDuration;
+        appliedSpeed = combinedStretchRes.appliedSpeed;
       } else if (voiceMatchesRequested && effectiveAutoStretch && fs.existsSync(outputPath)) {
         const MIN_COLLISION_SAFETY_MARGIN_SEC = 0.100;
         const safeSlotTarget = Math.max(0.20, parseFloat((availableSlotDuration - MIN_COLLISION_SAFETY_MARGIN_SEC).toFixed(3)));
@@ -1854,6 +2079,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
         const targetSpeed = Math.min(maxAllowedStretchSpeed, ratio);
 
         if (shouldStretch) {
+          const stretchStartMs = Date.now();
           try {
             const stretchResult = await autoStretchTtsAudio({
               inputAudioPath: outputPath,
@@ -1872,6 +2098,8 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
             appliedSpeed = stretchResult.appliedSpeed;
           } catch (stretchErr) {
             console.warn(`[TTSService] ⚠️ autoStretchTtsAudio error (${stretchErr.message}), keeping original audio duration`);
+          } finally {
+            if (timing) timing.autoStretchMs = (timing.autoStretchMs || 0) + (Date.now() - stretchStartMs);
           }
         } else if (
           naturalDuration >= 0.80 &&
@@ -2547,7 +2775,13 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
         perSegOptions = perSegOptionsInner;
         perSegOptionsByIdx.set(idx, perSegOptions);
 
-        results[idx] = await generateFn(seg, uploadsDir, { ...perSegOptions, batch: true });
+        const segTiming = options._batchTiming ? { trimMs: 0, autoStretchMs: 0, sharedCacheHit: false } : null;
+        results[idx] = await generateFn(seg, uploadsDir, { ...perSegOptions, batch: true, ...(segTiming ? { _timing: segTiming } : {}) });
+        if (options._batchTiming && segTiming) {
+          options._batchTiming.trimMs += segTiming.trimMs || 0;
+          options._batchTiming.autoStretchMs += segTiming.autoStretchMs || 0;
+          if (segTiming.sharedCacheHit) options._batchTiming.sharedCacheHits += 1;
+        }
         jobState.completed++;
         publishTtsProgress(jobState);
         if (results[idx]?.audioFileName) {
@@ -2799,6 +3033,10 @@ module.exports = {
   validateTtsAudioFile,
   parseMp3DurationFast,
   computeSegmentAudioSignature,
+  computeSharedTrimmedCacheHash,
+  resolveSharedTtsCacheDir,
+  readSharedTrimmedTtsCache,
+  writeSharedTrimmedTtsCache,
   computeMasterAudioSignature,
   PROVENANCE_VERSION,
   computeTextSha256,

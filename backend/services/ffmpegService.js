@@ -1367,13 +1367,17 @@ async function mergeVideosConcat({
         Math.abs(m.fps - first.fps) <= 1.5
     );
 
-  const runFfmpegProcess = (args, tempOutPath, expectedDur) =>
+  const runFfmpegProcess = (args, tempOutPath, expectedDur, progressRange = null) =>
     new Promise((resolve, reject) => {
       if (signal?.aborted) {
         const abortErr = new Error("Merge cancelled via AbortSignal");
         abortErr.name = "AbortError";
         return reject(abortErr);
       }
+
+      const startPct = Number.isFinite(progressRange?.startPct) ? progressRange.startPct : 1;
+      const endPct = Number.isFinite(progressRange?.endPct) ? progressRange.endPct : 99;
+      const spanPct = Math.max(0, endPct - startPct);
 
       const proc = spawn(FFMPEG_PATH, args, {
         stdio: ["ignore", "ignore", "pipe"],
@@ -1409,7 +1413,8 @@ async function mergeVideosConcat({
           const fracStr = timeMatch[4] || "0";
           const frac = Number("0." + fracStr) || 0;
           const timeSec = hh * 3600 + mm * 60 + ss + frac;
-          const pct = Math.max(1, Math.min(99, Math.round((timeSec / expectedDur) * 100)));
+          const ratio = Math.max(0, Math.min(1, timeSec / expectedDur));
+          const pct = Math.max(1, Math.min(99, Math.round(startPct + ratio * spanPct)));
           const timeStr = `${timeMatch[1]}:${timeMatch[2]}:${timeMatch[3]}`;
           try {
             onProgress({ percent: pct, timeSec, timeStr });
@@ -1465,7 +1470,7 @@ async function mergeVideosConcat({
     });
 
   // Helper to commit temp output atomically
-  const finalizeOutput = (tmpPath, fastCopyUsed) => {
+  const finalizeOutput = (tmpPath, fastCopyUsed, extra = {}) => {
     if (fs.existsSync(outputVideoPath)) {
       try { fs.unlinkSync(outputVideoPath); } catch (_) { }
     }
@@ -1479,12 +1484,18 @@ async function mergeVideosConcat({
       try { onProgress({ percent: 100, timeSec: totalDurationSec, timeStr: "done" }); } catch (_) { }
     }
     const elapsed = Number(((Date.now() - startTime) / 1000).toFixed(1));
-    console.log(`[FFmpegService] ✅ Merged ${validInputs.length} videos (${fastCopyUsed ? "fast stream copy" : "normalized re-encode"}) in ${elapsed}s ➜ ${outputVideoPath}`);
+    const modeLabel = fastCopyUsed
+      ? "fast stream copy"
+      : extra.selectiveNormalizedCount
+        ? `selective re-encode (${extra.selectiveNormalizedCount}/${validInputs.length}) + fast stream copy`
+        : "normalized re-encode";
+    console.log(`[FFmpegService] ✅ Merged ${validInputs.length} videos (${modeLabel}) in ${elapsed}s ➜ ${outputVideoPath}`);
     return {
       success: true,
       outputVideoPath,
       mergedCount: validInputs.length,
       fastCopy: fastCopyUsed,
+      ...extra,
       renderTimeSeconds: elapsed,
     };
   };
@@ -1529,14 +1540,175 @@ async function mergeVideosConcat({
     }
   }
 
-  // Attempt 2: Normalized filter_complex concat (handles mixed resolutions/fps/audio, batched if > 20)
-  const rawW = Number(targetResolution?.width) || first.width || 1920;
-  const rawH = Number(targetResolution?.height) || first.height || 1080;
+  // Attempt 1b: Selective outlier normalization + fast stream-copy concat.
+  // When e.g. 99/100 episodes share identical H.264/AAC specs and only 1 episode differs (e.g. 1922x1080 vs 1920x1080),
+  // re-encode ONLY the mismatched episode(s) to match the dominant spec, then concat all 100 via lossless `-c copy`.
+  const requestedW = Number(targetResolution?.width) || 0;
+  const requestedH = Number(targetResolution?.height) || 0;
+  const specBuckets = new Map();
+  for (const m of streamInfos) {
+    if (
+      m.width <= 0 ||
+      m.height <= 0 ||
+      !m.hasAudio ||
+      m.videoCodec !== "h264" ||
+      m.audioCodec !== "aac" ||
+      m.pixFmt !== "yuv420p" ||
+      m.sampleRate <= 0 ||
+      m.channels <= 0
+    ) {
+      continue;
+    }
+    if (requestedW > 0 && requestedH > 0 && (m.width !== requestedW || m.height !== requestedH)) {
+      continue;
+    }
+    const fpsRounded = Math.max(15, Math.min(60, Math.round(m.fps || 30)));
+    const key = `${m.width}x${m.height}|${fpsRounded}|${m.sampleRate}|${m.channels}|${m.timeBase || ""}`;
+    const entry = specBuckets.get(key) || { count: 0, spec: { ...m, fpsRounded } };
+    entry.count += 1;
+    specBuckets.set(key, entry);
+  }
+
+  let dominantEntry = null;
+  for (const entry of specBuckets.values()) {
+    if (!dominantEntry || entry.count > dominantEntry.count) {
+      dominantEntry = entry;
+    }
+  }
+
+  const matchesDominantSpec = (m, dom) =>
+    m.width === dom.width &&
+    m.height === dom.height &&
+    m.videoCodec === dom.videoCodec &&
+    m.pixFmt === dom.pixFmt &&
+    m.hasAudio &&
+    m.audioCodec === dom.audioCodec &&
+    m.sampleRate === dom.sampleRate &&
+    m.channels === dom.channels &&
+    (!dom.timeBase || !m.timeBase || m.timeBase === dom.timeBase) &&
+    Math.abs(m.fps - dom.fps) <= 1.5;
+
+  if (dominantEntry && dominantEntry.count >= 1 && dominantEntry.count < streamInfos.length) {
+    const dom = dominantEntry.spec;
+    const mismatchedIndices = [];
+    for (let i = 0; i < streamInfos.length; i++) {
+      if (!matchesDominantSpec(streamInfos[i], dom)) {
+        mismatchedIndices.push(i);
+      }
+    }
+
+    if (mismatchedIndices.length > 0 && mismatchedIndices.length < streamInfos.length) {
+      console.log(
+        `[FFmpegService] ⚡ Selective merge optimization: normalizing ${mismatchedIndices.length}/${streamInfos.length} mismatched clip(s) to ${dom.width}x${dom.height}@${dom.fpsRounded}fps, stream-copying remaining ${streamInfos.length - mismatchedIndices.length}`
+      );
+      const effectivePaths = [...validInputs];
+      const tempNormalizedClips = [];
+      const listPath = path.join(outDir, `.tmp_concat_sel_${safeJobId}_${Date.now()}.txt`);
+      const tempSelOut = path.join(outDir, `.tmp_merge_sel_${safeJobId}_${Date.now()}.mp4`);
+      try {
+        const timescaleMatch = String(dom.timeBase || "").match(/^1\/(\d+)$/);
+        const videoTimescale = timescaleMatch ? Number(timescaleMatch[1]) : 0;
+        const totalMismatchDur = Math.max(
+          0.1,
+          mismatchedIndices.reduce((sum, idx) => sum + (streamInfos[idx].durationSec || 1), 0)
+        );
+        let doneMismatchDur = 0;
+
+        for (const idx of mismatchedIndices) {
+          const info = streamInfos[idx];
+          const clipDur = Math.max(0.1, info.durationSec || 1);
+          const clipStartPct = 1 + Math.round((doneMismatchDur / totalMismatchDur) * 59);
+          const clipEndPct = Math.max(
+            clipStartPct + 1,
+            1 + Math.round(((doneMismatchDur + clipDur) / totalMismatchDur) * 59)
+          );
+          const normPath = path.join(outDir, `.tmp_merge_fix_${safeJobId}_${idx}_${Date.now()}.mp4`);
+          const normArgs = ["-y", "-i", getSafeCliPath(info.filePath)];
+          const vFilter = `scale=${dom.width}:${dom.height}:force_original_aspect_ratio=decrease,pad=${dom.width}:${dom.height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=${dom.fpsRounded},format=yuv420p`;
+
+          if (info.hasAudio) {
+            normArgs.push(
+              "-vf", vFilter,
+              "-af", `aformat=sample_rates=${dom.sampleRate}:channel_layouts=${dom.channels === 1 ? "mono" : "stereo"},aresample=async=1`,
+              "-map", "0:v:0",
+              "-map", "0:a:0"
+            );
+          } else {
+            const silentDur = clipDur.toFixed(3);
+            const chLayout = dom.channels === 1 ? "mono" : "stereo";
+            normArgs.push(
+              "-filter_complex",
+              `[0:v]${vFilter}[vout];anullsrc=channel_layout=${chLayout}:sample_rate=${dom.sampleRate},atrim=duration=${silentDur}[aout]`,
+              "-map", "[vout]",
+              "-map", "[aout]"
+            );
+          }
+
+          if (checkQsvSupport()) {
+            normArgs.push("-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23");
+          } else {
+            normArgs.push("-c:v", "libx264", "-preset", "superfast", "-crf", "22", "-threads", String(getSafeThreads()));
+          }
+          if (videoTimescale > 0) {
+            normArgs.push("-video_track_timescale", String(videoTimescale));
+          }
+          normArgs.push(
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-ar", String(dom.sampleRate),
+            "-ac", String(dom.channels),
+            "-movflags", "+faststart",
+            getSafeCliPath(normPath)
+          );
+
+          await runFfmpegProcess(normArgs, normPath, clipDur, { startPct: clipStartPct, endPct: clipEndPct });
+          tempNormalizedClips.push(normPath);
+          effectivePaths[idx] = normPath;
+          doneMismatchDur += clipDur;
+        }
+
+        const listBody = effectivePaths
+          .map((p) => `file '${path.resolve(p).replace(/\\/g, "/").replace(/'/g, "'\\''")}'`)
+          .join("\n");
+        fs.writeFileSync(listPath, listBody, "utf8");
+
+        await runFfmpegProcess(
+          ["-y", "-f", "concat", "-safe", "0", "-i", getSafeCliPath(listPath), "-c", "copy", "-movflags", "+faststart", getSafeCliPath(tempSelOut)],
+          tempSelOut,
+          totalDurationSec,
+          { startPct: 60, endPct: 99 }
+        );
+        const outDur = await getMediaDuration(tempSelOut).catch(() => 0);
+        if (outDur > 0) {
+          return finalizeOutput(tempSelOut, false, { selectiveNormalizedCount: mismatchedIndices.length });
+        }
+      } catch (selErr) {
+        if (selErr?.name === "AbortError") throw selErr;
+        console.warn(`[FFmpegService] Selective merge fallback triggered (${selErr.message}). Falling back to full normalized concat...`);
+        if (fs.existsSync(tempSelOut)) {
+          try { fs.unlinkSync(tempSelOut); } catch (_) { }
+        }
+      } finally {
+        if (fs.existsSync(listPath)) {
+          try { fs.unlinkSync(listPath); } catch (_) { }
+        }
+        for (const np of tempNormalizedClips) {
+          if (fs.existsSync(np)) {
+            try { fs.unlinkSync(np); } catch (_) { }
+          }
+        }
+      }
+    }
+  }
+
+  // Attempt 2: Normalized filter_complex concat (handles mixed resolutions/fps/audio, batched if > 16)
+  const rawW = Number(targetResolution?.width) || dominantEntry?.spec?.width || first.width || 1920;
+  const rawH = Number(targetResolution?.height) || dominantEntry?.spec?.height || first.height || 1080;
   const targetW = rawW % 2 === 0 ? rawW : rawW + 1;
   const targetH = rawH % 2 === 0 ? rawH : rawH + 1;
-  const targetFps = Math.max(15, Math.min(60, Math.round(first.fps || 30)));
+  const targetFps = Math.max(15, Math.min(60, Math.round(dominantEntry?.spec?.fps || first.fps || 30)));
 
-  const concatBatchDirect = async (batchInfos, batchOutPath, batchDur) => {
+  const concatBatchDirect = async (batchInfos, batchOutPath, batchDur, progressRange = null) => {
     const args = ["-y"];
     const filterParts = [];
     const pairLabels = [];
@@ -1569,7 +1741,7 @@ async function mergeVideosConcat({
     }
     args.push("-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-movflags", "+faststart", getSafeCliPath(batchOutPath));
 
-    await runFfmpegProcess(args, batchOutPath, batchDur);
+    await runFfmpegProcess(args, batchOutPath, batchDur, progressRange);
     return batchOutPath;
   };
 
@@ -1584,12 +1756,20 @@ async function mergeVideosConcat({
   // Hierarchical chunked normalization -> fast concat of normalized chunks (Windows CLI safe)
   const intermediateChunks = [];
   try {
+    const safeTotalDur = Math.max(0.1, totalDurationSec);
+    let doneDur = 0;
     for (let start = 0; start < streamInfos.length; start += MAX_DIRECT_INPUTS) {
       const slice = streamInfos.slice(start, start + MAX_DIRECT_INPUTS);
       const chunkDur = slice.reduce((sum, m) => sum + (m.durationSec || 0), 0);
+      const chunkStartPct = 1 + Math.round((doneDur / safeTotalDur) * 89);
+      const chunkEndPct = Math.max(
+        chunkStartPct + 1,
+        1 + Math.round(((doneDur + chunkDur) / safeTotalDur) * 89)
+      );
       const chunkPath = path.join(outDir, `.tmp_merge_chunk_${safeJobId}_${start}_${Date.now()}.mp4`);
-      await concatBatchDirect(slice, chunkPath, chunkDur);
+      await concatBatchDirect(slice, chunkPath, chunkDur, { startPct: chunkStartPct, endPct: chunkEndPct });
       intermediateChunks.push(chunkPath);
+      doneDur += chunkDur;
     }
 
     const chunkListPath = path.join(outDir, `.tmp_concat_chunks_${safeJobId}_${Date.now()}.txt`);
@@ -1601,7 +1781,8 @@ async function mergeVideosConcat({
       await runFfmpegProcess(
         ["-y", "-f", "concat", "-safe", "0", "-i", getSafeCliPath(chunkListPath), "-c", "copy", "-movflags", "+faststart", getSafeCliPath(tempMergeOut)],
         tempMergeOut,
-        totalDurationSec
+        totalDurationSec,
+        { startPct: 90, endPct: 99 }
       );
     } finally {
       if (fs.existsSync(chunkListPath)) {

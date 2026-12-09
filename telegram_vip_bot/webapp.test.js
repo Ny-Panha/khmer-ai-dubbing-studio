@@ -9,7 +9,10 @@ const {
   resolveWebAppUrlFromEnv,
   verifyTelegramInitData,
   signTelegramInitData,
-  createWebAppServer
+  createWebAppServer,
+  computeFilteredRevenue,
+  computeAdminStats,
+  filterAndSortMembers
 } = require('./webappServer');
 const {
   WEBAPP_BUTTON_LABEL,
@@ -67,6 +70,275 @@ async function startTestServer({ db, bot = null, nowDate = new Date('2026-12-08T
     close: () => new Promise(resolve => server.close(resolve))
   };
 }
+
+test('computeFilteredRevenue uses Phnom Penh dates and excludes non-approved payments', () => {
+  const nowDate = new Date('2026-12-10T00:00:00.000Z');
+  const payments = [
+    { status: 'approved', planPriceUsd: '0.25', reviewedAt: '2026-12-09T16:59:59.999Z' },
+    { status: 'approved', planPriceUsd: '2.50', reviewedAt: '2026-12-09T17:00:00.000Z' },
+    { status: 'approved', planPriceUsd: '1.00', approvedAt: '2026-12-08T17:00:00.000Z' },
+    { status: 'approved', planPriceUsd: '4.00', createdAt: '2026-11-30T17:00:00.000Z' },
+    { status: 'approved', planPriceUsd: '3.00', reviewedAt: '2025-12-31T17:00:00.000Z' },
+    { status: 'approved', planPriceUsd: '8.00', reviewedAt: '2025-12-31T16:59:59.999Z' },
+    { status: 'approved', planPriceUsd: '2.00', reviewedAt: '2026-12-10T16:59:59.999Z' },
+    { status: 'pending', planPriceUsd: '100.00', requestedAt: '2026-12-10T10:00:00.000Z' },
+    { status: 'rejected', planPriceUsd: '100.00', reviewedAt: '2026-12-10T10:00:00.000Z' }
+  ];
+
+  const day = computeFilteredRevenue(payments, { range: 'day' }, nowDate);
+  assert.equal(day.filteredRevenue, 4.5);
+  assert.equal(day.filteredPaymentsCount, 2);
+  assert.equal(day.from, '2026-12-10');
+  assert.equal(day.to, '2026-12-10');
+
+  const month = computeFilteredRevenue(payments, { range: 'month' }, nowDate);
+  assert.equal(month.filteredRevenue, 9.75);
+  assert.equal(month.filteredPaymentsCount, 5);
+  assert.equal(month.periodLabel, '2026-12');
+
+  const year = computeFilteredRevenue(payments, { range: 'year' }, nowDate);
+  assert.equal(year.filteredRevenue, 12.75);
+  assert.equal(year.filteredPaymentsCount, 6);
+
+  const custom = computeFilteredRevenue(payments, {
+    range: 'custom',
+    from: '2026-12-09',
+    to: '2026-12-10'
+  }, nowDate);
+  assert.equal(custom.filteredRevenue, 5.75);
+  assert.equal(custom.filteredPaymentsCount, 4);
+
+  const all = computeFilteredRevenue(payments, { range: 'all' }, nowDate);
+  assert.equal(all.filteredRevenue, 20.75);
+  assert.equal(all.filteredPaymentsCount, 7);
+  assert.equal(computeAdminStats([], {}, nowDate, payments).revenueTotalUsd, 20.75);
+
+  assert.throws(
+    () => computeFilteredRevenue(payments, { range: 'custom', from: '2026-12-11', to: '2026-12-10' }, nowDate),
+    { statusCode: 400 }
+  );
+  assert.throws(
+    () => computeFilteredRevenue(payments, { range: 'day', date: '2026-02-30' }, nowDate),
+    { statusCode: 400 }
+  );
+});
+
+test('computeFilteredRevenue uses the approved plan price instead of the requested price', () => {
+  const nowDate = new Date('2026-12-10T00:00:00.000Z');
+  const payments = [
+    {
+      status: 'approved',
+      planId: '3m',
+      approvedPlanId: '1m',
+      planPriceUsd: '2.50',
+      reviewedAt: '2026-12-09T17:00:00.000Z'
+    },
+    {
+      status: 'approved',
+      planId: '1m',
+      approvedPlanId: '3m',
+      planPriceUsd: '1.00',
+      reviewedAt: '2026-12-09T17:00:00.000Z'
+    }
+  ];
+
+  const result = computeFilteredRevenue(payments, { range: 'all' }, nowDate);
+  assert.equal(result.filteredRevenue, 3.5);
+  assert.equal(result.filteredPaymentsCount, 2);
+});
+
+test('admin stats endpoint rejects invalid revenue filter dates', async () => {
+  const ctx = makeTempDb();
+  const nowDate = new Date('2026-12-10T00:00:00.000Z');
+  const srv = await startTestServer({ db: ctx.db, nowDate });
+  const adminInitData = signTelegramInitData({
+    auth_date: Math.floor(nowDate.getTime() / 1000),
+    user: ADMIN_USER
+  }, TEST_BOT_TOKEN);
+
+  try {
+    const response = await fetch(`${srv.baseUrl}/api/webapp/admin/stats?range=custom&from=2026-12-11&to=2026-12-10`, {
+      headers: { 'X-Telegram-Init-Data': adminInitData }
+    });
+    assert.equal(response.status, 400);
+    const body = await response.json();
+    assert.equal(body.error, 'invalid_revenue_filter');
+  } finally {
+    await srv.close();
+    ctx.cleanup();
+  }
+});
+
+test('filterAndSortMembers filters days and Phnom Penh date ranges, then applies sorting and combined search', () => {
+  const nowDate = new Date('2026-12-01T00:00:00.000Z');
+  const dayMs = 24 * 60 * 60 * 1000;
+  const makeMember = (userId, days, overrides = {}) => ({
+    userId,
+    name: overrides.name || `Member ${userId}`,
+    username: overrides.username || '',
+    status: days === null ? 'expired' : 'active',
+    expiresAt: new Date(nowDate.getTime() + (days === null ? -5 : days) * dayMs).toISOString(),
+    joinedAt: overrides.joinedAt || '2026-12-01T00:00:00.000Z',
+    ...overrides
+  });
+  const dayMembers = [
+    makeMember('15', 15),
+    makeMember('35', 35),
+    makeMember('90', 90),
+    makeMember('120', 120),
+    makeMember('expired', null)
+  ];
+
+  const dayRange = filterAndSortMembers(dayMembers, {
+    nowDate,
+    minDays: '35',
+    maxDays: '120'
+  });
+  assert.deepEqual(dayRange.map(member => member.userId), ['35', '90', '120']);
+  assert.deepEqual(
+    filterAndSortMembers(dayMembers, { nowDate, minDays: '120', maxDays: '35' }).map(member => member.userId),
+    ['35', '90', '120']
+  );
+  assert.deepEqual(
+    filterAndSortMembers(dayMembers, { nowDate, sort: 'longest' }).map(member => member.userId),
+    ['120', '90', '35', '15', 'expired']
+  );
+  assert.deepEqual(
+    filterAndSortMembers(dayMembers, { nowDate, sort: 'soonest' }).map(member => member.userId),
+    ['15', '35', '90', '120', 'expired']
+  );
+  assert.deepEqual(
+    filterAndSortMembers([
+      makeMember('earlier', 35, { joinedAt: '2026-11-30T17:00:00.000Z' }),
+      makeMember('later', 90, { joinedAt: '2026-12-01T17:00:00.000Z' }),
+      makeMember('missing', 120, { joinedAt: null })
+    ], { nowDate, sort: 'newest' }).map(member => member.userId),
+    ['later', 'earlier', 'missing']
+  );
+
+  const boundaryMembers = [
+    makeMember('before', 120, {
+      expiresAt: '2026-12-09T16:59:59.999Z',
+      joinedAt: '2026-12-09T17:00:00.000Z'
+    }),
+    makeMember('start', 90, {
+      expiresAt: '2026-12-09T17:00:00.000Z',
+      joinedAt: '2026-12-10T16:59:59.999Z'
+    }),
+    makeMember('end', 35, {
+      expiresAt: '2026-12-10T16:59:59.999Z',
+      joinedAt: '2026-12-10T17:00:00.000Z'
+    }),
+    makeMember('after', 15, {
+      expiresAt: '2026-12-10T17:00:00.000Z',
+      joinedAt: null
+    })
+  ];
+  assert.deepEqual(
+    filterAndSortMembers(boundaryMembers, {
+      nowDate,
+      from: '2026-12-10',
+      to: '2026-12-10',
+      dateField: 'expiresAt'
+    }).map(member => member.userId).sort(),
+    ['end', 'start']
+  );
+  assert.deepEqual(
+    filterAndSortMembers(boundaryMembers, {
+      nowDate,
+      from: '2026-12-10',
+      to: '2026-12-10',
+      dateField: 'joinedAt'
+    }).map(member => member.userId).sort(),
+    ['before', 'start']
+  );
+
+  const combined = [
+    makeMember('dara35', 35, { name: 'Dara 35d', username: 'dara35', joinedAt: '2026-12-09T17:00:00.000Z' }),
+    makeMember('dara90', 90, { name: 'Dara 90d', username: 'dara90', joinedAt: '2026-12-10T16:59:59.999Z' }),
+    makeMember('dara120', 120, { name: 'Dara 120d', username: 'dara120', joinedAt: '2026-12-10T17:00:00.000Z' }),
+    makeMember('sokha90', 90, { name: 'Sokha 90d', joinedAt: '2026-12-10T00:00:00.000Z' }),
+    makeMember('daraExpired', null, { name: 'Dara Expired', joinedAt: '2026-12-10T00:00:00.000Z' })
+  ];
+  assert.deepEqual(
+    filterAndSortMembers(combined, {
+      nowDate,
+      filter: 'active',
+      search: 'dara',
+      minDays: '35',
+      maxDays: '90',
+      dateField: 'joinedAt',
+      from: '2026-12-10',
+      to: '2026-12-10',
+      sort: 'longest'
+    }).map(member => member.userId),
+    ['dara90', 'dara35']
+  );
+  assert.throws(
+    () => filterAndSortMembers(dayMembers, { nowDate, from: '2026-12-11', to: '2026-12-10' }),
+    { statusCode: 400 }
+  );
+});
+
+test('admin members endpoint combines search, remaining days, date range and sort parameters', async () => {
+  const ctx = makeTempDb();
+  const nowDate = new Date('2026-12-01T00:00:00.000Z');
+  const dayMs = 24 * 60 * 60 * 1000;
+  for (const [userId, name, days, joinedAt] of [
+    ['dara35', 'Dara 35d', 35, '2026-12-09T17:00:00.000Z'],
+    ['dara90', 'Dara 90d', 90, '2026-12-10T16:59:59.999Z'],
+    ['dara120', 'Dara 120d', 120, '2026-12-10T00:00:00.000Z'],
+    ['daraExpired', 'Dara Expired', null, '2026-12-10T00:00:00.000Z']
+  ]) {
+    ctx.db.saveUser({
+      userId,
+      name,
+      status: days === null ? 'expired' : 'active',
+      expiresAt: new Date(nowDate.getTime() + (days === null ? -5 : days) * dayMs).toISOString(),
+      joinedAt
+    });
+  }
+
+  const srv = await startTestServer({ db: ctx.db, nowDate });
+  const adminInitData = signTelegramInitData({
+    auth_date: Math.floor(nowDate.getTime() / 1000),
+    user: ADMIN_USER
+  }, TEST_BOT_TOKEN);
+
+  try {
+    const query = new URLSearchParams({
+      filter: 'active',
+      search: 'dara',
+      dateField: 'joinedAt',
+      from: '2026-12-10',
+      to: '2026-12-10',
+      minDays: '35',
+      maxDays: '90',
+      sort: 'longest'
+    });
+    const response = await fetch(`${srv.baseUrl}/api/webapp/admin/members?${query}`, {
+      headers: { 'X-Telegram-Init-Data': adminInitData }
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(body.members.map(member => member.userId), ['dara90', 'dara35']);
+    assert.equal(body.total, 2);
+    assert.equal(body.members[0].joinedAt, '2026-12-10T16:59:59.999Z');
+    assert.equal(body.members[0].joinedAtFormatted, '10/12/2026');
+
+    const newestResponse = await fetch(
+      `${srv.baseUrl}/api/webapp/admin/members?filter=all&dateField=joinedAt&sort=newest`,
+      { headers: { 'X-Telegram-Init-Data': adminInitData } }
+    );
+    assert.equal(newestResponse.status, 200);
+    const newestBody = await newestResponse.json();
+    assert.equal(newestBody.members[0].userId, 'dara90');
+    assert.equal(newestBody.members[0].joinedAtFormatted, '10/12/2026');
+  } finally {
+    await srv.close();
+    ctx.cleanup();
+  }
+});
 
 test('verifyTelegramInitData validates authentic signatures and rejects tampered or expired payloads', () => {
   const nowSec = 1765152000;

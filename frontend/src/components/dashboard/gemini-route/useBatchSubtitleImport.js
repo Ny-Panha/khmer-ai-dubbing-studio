@@ -1,5 +1,5 @@
 import { useState, useRef } from 'react';
-import { importSubtitlesApi } from '../../../services/api';
+import { importSubtitlesApi, importFullSrtSplitApi } from '../../../services/api';
 import { firstTruthy } from './geminiRouteBatchHelpers';
 
 function readFileAsUtf8(file) {
@@ -38,12 +38,14 @@ export function useBatchSubtitleImport({
   setBatchError,
   setBatchSuccess,
   onPatchEpisode,
+  refreshSeriesIfOriginActive,
   refreshEpisodeIfOriginActive,
 }) {
   const [isImportingSubtitles, setIsImportingSubtitles] = useState(false);
   const [importErrors, setImportErrors] = useState([]);
   const [importSuccess, setImportSuccess] = useState(null);
   const subtitleFileInputRef = useRef(null);
+  const fullSrtFileInputRef = useRef(null);
 
   const applyImportedEpisodePatch = async (importSeriesId, targetEpId, res) => {
     if (typeof onPatchEpisode === 'function') {
@@ -114,11 +116,55 @@ export function useBatchSubtitleImport({
     }
   };
 
+  const handleImportFullSrtSplit = async (file, importMode = 'auto') => {
+    if (!file) return;
+    setImportErrors([]);
+    setImportSuccess(null);
+    setBatchError(null);
+    setIsImportingSubtitles(true);
+
+    const importSeriesId = currentSeriesId || 'drama_project';
+    const selectedList = episodes
+      .filter((ep) => selectedEpIds.has(ep.id))
+      .map((ep) => ep.id);
+    const targetEpisodeIds = selectedList.length > 0 && selectedList.length < episodes.length
+      ? selectedList
+      : null;
+
+    try {
+      const content = await readFileAsUtf8(file);
+      const res = await importFullSrtSplitApi({
+        fileContent: content,
+        seriesId: importSeriesId,
+        episodeIds: targetEpisodeIds,
+        defaultGender: narratorGender,
+        importMode,
+      });
+
+      if (res.success) {
+        const successMsg = res.message || `កាត់ & Import Full .SRT ចូល ${res.updatedCount || 0} ភាគជោគជ័យ!`;
+        setImportSuccess(successMsg);
+        setBatchSuccess(successMsg);
+        if (typeof refreshSeriesIfOriginActive === 'function') {
+          await refreshSeriesIfOriginActive(importSeriesId);
+        }
+      }
+    } catch (err) {
+      const errList = (err.data && err.data.validationErrors) || [err.message || 'Auto-Split Full .SRT failed'];
+      setImportErrors(errList);
+      setBatchError(errList[0]);
+    } finally {
+      setIsImportingSubtitles(false);
+    }
+  };
+
   return {
     isImportingSubtitles,
     importErrors,
     importSuccess,
     subtitleFileInputRef,
+    fullSrtFileInputRef,
     handleImportBatchSubtitleFile,
+    handleImportFullSrtSplit,
   };
 }

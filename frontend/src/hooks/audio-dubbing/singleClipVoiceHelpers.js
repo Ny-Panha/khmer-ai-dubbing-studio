@@ -284,6 +284,7 @@ export function checkLocalVoiceVariantHit(cachedVariant, newVoiceId, ctx, target
     deliveryType: ctx.currentDelivery,
     audioEffect: ctx.currentEffect,
     effectConfig: targetSeg.effectConfig || null,
+    slotStartSec: targetSeg.startSec ?? targetSeg.audioStartSec,
     slotEndSec: targetSeg.endSec,
   });
 }

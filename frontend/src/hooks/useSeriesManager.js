@@ -201,6 +201,27 @@ function mergeServerSummarySeriesList(prevList, incomingList) {
 }
 
 const episodeEtags = new WeakMap();
+const STORAGE_SERIES_LIST_ETAG_KEY = 'KHMER_AI_SERIES_LIST_SWR_ETAG_V1';
+const SERIES_LIST_FRESH_TTL_MS = 10_000;
+
+function readCachedSeriesListEtag() {
+  try {
+    return typeof localStorage !== 'undefined' ? (localStorage.getItem(STORAGE_SERIES_LIST_ETAG_KEY) || null) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeCachedSeriesListEtag(etag) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (etag) {
+      localStorage.setItem(STORAGE_SERIES_LIST_ETAG_KEY, etag);
+    } else {
+      localStorage.removeItem(STORAGE_SERIES_LIST_ETAG_KEY);
+    }
+  } catch (_) {}
+}
 
 async function fetchEpisode(seriesId, episodeId, signal, priority, previous) {
   const url = `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}`;
@@ -285,6 +306,9 @@ export function useSeriesManager({
   latestVideoClipsUpdatedAtRef.current = videoClipsUpdatedAt;
   const switchSeriesSeqRef = useRef(0);
   const lastVideoEditMutationAtRef = useRef(0);
+  const lastSeriesListSyncAtRef = useRef(0);
+  const seriesListEtagRef = useRef(readCachedSeriesListEtag());
+  const inFlightSeriesListFetchRef = useRef(null);
 
   const episodeRequest = useRef(null);
   const compactEpisodes = useRef(new WeakSet());
@@ -595,10 +619,85 @@ export function useSeriesManager({
     // Recover captured edits before the initial server read so reload displays the persisted version.
     restorePendingEpisodeSyncs()
       .then(() => flushAllPendingTimelinePersists())
-      .then(() => fetch('/api/series?summary=1'))
-      .then((res) => res.json())
+      .then(() => {
+        const hasCachedList = Array.isArray(latestSeriesListRef.current) && latestSeriesListRef.current.length > 0;
+        const headers = hasCachedList && seriesListEtagRef.current
+          ? { 'If-None-Match': seriesListEtagRef.current }
+          : undefined;
+        return fetch('/api/series?summary=1', { headers });
+      })
+      .then(async (res) => {
+        lastSeriesListSyncAtRef.current = Date.now();
+        if (res.status === 304) {
+          return { notModified: true };
+        }
+        const nextEtag = res.headers?.get?.('ETag') || null;
+        if (nextEtag) {
+          seriesListEtagRef.current = nextEtag;
+          writeCachedSeriesListEtag(nextEtag);
+        }
+        return res.json();
+      })
       .then(async (data) => {
         if (cancelled || initialSequence !== switchSeriesSeqRef.current) return;
+        if (data?.notModified) {
+          // 304 Not Modified: localStorage cache already matches backend truth in 0ms;
+          // still hydrate active series glossary / active episode if currently summary-only.
+          const cachedList = latestSeriesListRef.current || [];
+          const currentStoredId = getActiveSeriesId();
+          const resolvedSeriesId = currentStoredId || storedSeriesId || series?.id;
+          const targetSeries = cachedList.find((s) => s.id === resolvedSeriesId) || cachedList[0];
+          const userMovedOffInitial = activeEpisodeIdRef.current && activeEpisodeIdRef.current !== episode?.id;
+          const preferredEpId = userMovedOffInitial
+            ? activeEpisodeIdRef.current
+            : (storedEpisodeId || episode?.id);
+          const targetEp = targetSeries
+            ? ((targetSeries.episodes || []).find((e) => e.id === preferredEpId) || targetSeries.episodes?.[0])
+            : null;
+          if (targetSeries && targetEp) {
+            try {
+              const isLocalPlaceholderSeries =
+                /^series_\d+$/.test(String(targetSeries.id || '')) &&
+                !targetEp.isSummary &&
+                !targetEp.hasVideo &&
+                !targetEp.video;
+              const needGlossary = !isLocalPlaceholderSeries && (!Array.isArray(targetSeries.glossary?.characters) || targetSeries.glossary.characters.length === 0);
+              const needFullEp = !isLocalPlaceholderSeries && Boolean(targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments));
+              if (needGlossary || needFullEp) {
+                const [seriesSumRes, fullEp] = await Promise.all([
+                  needGlossary
+                    ? fetch(`/api/series/${encodeURIComponent(targetSeries.id)}?summary=1&includeGlossary=1`).then((r) => r.json()).catch(() => null)
+                    : Promise.resolve(null),
+                  needFullEp
+                    ? fetchEpisode(targetSeries.id, targetEp.id, undefined, 'high', targetEp).catch(() => null)
+                    : Promise.resolve(null),
+                ]);
+                if (cancelled || initialSequence !== switchSeriesSeqRef.current) return;
+                const serverGlossary = seriesSumRes?.success && seriesSumRes.series?.glossary ? seriesSumRes.series.glossary : null;
+                if (serverGlossary || fullEp) {
+                  setSeriesList((prevList) => {
+                    const nextList = (prevList || []).map((s) => {
+                      if (s.id !== targetSeries.id) return s;
+                      return {
+                        ...s,
+                        ...(serverGlossary ? { glossary: serverGlossary } : {}),
+                        episodes: (s.episodes || []).map((item) => (
+                          item.id === targetEp.id && fullEp ? { ...fullEp, isSummary: false } : item
+                        )),
+                      };
+                    });
+                    try { saveSeriesList(nextList); } catch (_) {}
+                    return nextList;
+                  });
+                }
+                if (fullEp) {
+                  applyEpisodeToWorkspace(fullEp, targetSeries.id);
+                }
+              }
+            } catch (_) {}
+          }
+          return;
+        }
         if (data?.success && Array.isArray(data.series)) {
           if (data.series.length === 0) {
             // When server returns 0 series (e.g. uploads/projects folder was wiped or deleted on disk),
@@ -1033,18 +1132,29 @@ export function useSeriesManager({
 
       if (switchSeriesSeqRef.current !== currentSeq) return;
 
-      // Refresh lightweight summary list from server
-      try {
-        const allRes = await fetch('/api/series?summary=1');
-        const allData = await allRes.json();
-        if (switchSeriesSeqRef.current === currentSeq && allData?.success && Array.isArray(allData.series)) {
-          const healed = sanitizeAndHealSeriesList(allData.series);
-          const mergedAll = mergeServerSummarySeriesList(latestSeriesListRef.current, healed);
-          setSeriesList(mergedAll);
-          try { saveSeriesList(mergedAll); } catch (_) {}
-          targetSeries = mergedAll.find((s) => s.id === targetSeriesId) || targetSeries;
-        }
-      } catch (_) {}
+      // Refresh lightweight summary list only if stale (avoid redundant full-list fetch on every series switch)
+      if (Date.now() - lastSeriesListSyncAtRef.current > SERIES_LIST_FRESH_TTL_MS) {
+        try {
+          const headers = seriesListEtagRef.current ? { 'If-None-Match': seriesListEtagRef.current } : undefined;
+          const allRes = await fetch('/api/series?summary=1', { headers });
+          lastSeriesListSyncAtRef.current = Date.now();
+          if (allRes.status !== 304) {
+            const nextEtag = allRes.headers?.get?.('ETag') || null;
+            if (nextEtag) {
+              seriesListEtagRef.current = nextEtag;
+              writeCachedSeriesListEtag(nextEtag);
+            }
+            const allData = await allRes.json();
+            if (switchSeriesSeqRef.current === currentSeq && allData?.success && Array.isArray(allData.series)) {
+              const healed = sanitizeAndHealSeriesList(allData.series);
+              const mergedAll = mergeServerSummarySeriesList(latestSeriesListRef.current, healed);
+              setSeriesList(mergedAll);
+              try { saveSeriesList(mergedAll); } catch (_) {}
+              targetSeries = mergedAll.find((s) => s.id === targetSeriesId) || targetSeries;
+            }
+          }
+        } catch (_) {}
+      }
 
       if (switchSeriesSeqRef.current !== currentSeq) return;
       if (!targetSeries) {
@@ -1162,19 +1272,24 @@ export function useSeriesManager({
       applyEpisodeToWorkspace(newActiveEp);
     }
 
-    // Sync with backend API
-    try {
-      await fetch(`/api/series/${encodeURIComponent(activeSeriesIdState)}/episodes/${encodeURIComponent(targetEpisodeId)}`, {
-        method: 'DELETE',
-      });
-      const res = await fetch(`/api/series/${encodeURIComponent(activeSeriesIdState)}`);
-      const data = await res.json();
-      if (data?.success && data.series) {
-        setSeriesList((prevList) =>
-          (prevList || []).map((ser) => (ser.id === data.series.id ? data.series : ser))
-        );
-      }
-    } catch (_) {}
+    // Sync with backend API (skip for unsaved local placeholder series_<timestamp>)
+    const isLocalPlaceholder =
+      /^series_\d+$/.test(String(activeSeriesIdState || '')) &&
+      !(s?.episodes || []).some((ep) => Boolean(ep?.isSummary || ep?.hasVideo || ep?.video || ep?.videoFile));
+    if (!isLocalPlaceholder) {
+      try {
+        await fetch(`/api/series/${encodeURIComponent(activeSeriesIdState)}/episodes/${encodeURIComponent(targetEpisodeId)}`, {
+          method: 'DELETE',
+        });
+        const res = await fetch(`/api/series/${encodeURIComponent(activeSeriesIdState)}`);
+        const data = await res.json();
+        if (data?.success && data.series) {
+          setSeriesList((prevList) =>
+            (prevList || []).map((ser) => (ser.id === data.series.id ? data.series : ser))
+          );
+        }
+      } catch (_) {}
+    }
 
     setTimeout(() => {
       isTransitioningRef.current = false;
@@ -1207,16 +1322,37 @@ export function useSeriesManager({
     );
   }, [activeSeriesIdState]);
 
-  // 5. Rename Series (renames physical folder under backend/uploads/projects/<newName> + updates all local/active references)
+  // 5. Rename Series (Optimistic UI title update + renames physical folder under backend/uploads/projects/<newName>)
   const handleRenameSeries = useCallback(async (newTitle, targetSeriesId = null) => {
     const clean = typeof newTitle === 'string' ? newTitle.trim() : '';
     if (!clean) return { success: false, error: 'សូមបញ្ចូលឈ្មោះ Folder រឿងថ្មី!' };
     const sId = targetSeriesId || activeSeriesIdState;
     if (!sId) return { success: false, error: 'មិនមាន Series ID' };
 
+    const previousList = latestSeriesListRef.current;
+    // Optimistic UI: update title immediately so UI feels 0ms; rollback if server rejects
+    setSeriesList((prevList) => {
+      const updated = (prevList || []).map((s) =>
+        String(s.id) === String(sId) ? { ...s, title: clean } : s
+      );
+      try { saveSeriesList(updated); } catch (_) {}
+      return updated;
+    });
+
+    const targetObj = (previousList || []).find((s) => String(s.id) === String(sId));
+    const isLocalPlaceholder =
+      /^series_\d+$/.test(String(sId)) &&
+      !(targetObj?.episodes || []).some((ep) => Boolean(ep?.isSummary || ep?.hasVideo || ep?.video || ep?.videoFile));
+    if (isLocalPlaceholder) {
+      updateSeriesTitle(sId, clean);
+      return { success: true, oldSeriesId: sId, newSeriesId: sId };
+    }
+
     try {
       const result = await renameSeriesApi(sId, clean);
       if (result?.success && result.series) {
+        seriesListEtagRef.current = null;
+        writeCachedSeriesListEtag(null);
         const renamedSeries = result.series;
         const oldId = result.oldSeriesId || sId;
         const newId = result.newSeriesId || renamedSeries.id || sId;
@@ -1254,37 +1390,51 @@ export function useSeriesManager({
           series: renamedSeries,
         };
       }
+      // Rollback optimistic rename on backend rejection
+      setSeriesList(previousList);
+      try { saveSeriesList(previousList); } catch (_) {}
       return { success: false, error: result?.error || 'មិនអាចប្តូរឈ្មោះ Folder បានទេ' };
     } catch (err) {
       // Only fall back to local title update if series does not exist on backend yet (404)
       if (err?.status === 404) {
         updateSeriesTitle(sId, clean);
-        setSeriesList((prevList) =>
-          (prevList || []).map((s) => (s.id === sId ? { ...s, title: clean } : s))
-        );
         return { success: true, oldSeriesId: sId, newSeriesId: sId };
       }
+      setSeriesList(previousList);
+      try { saveSeriesList(previousList); } catch (_) {}
       console.warn('[useSeriesManager] Failed to rename series folder:', err?.message || err);
       return { success: false, error: err?.message || 'មិនអាចប្តូរឈ្មោះ Folder បានទេ' };
     }
   }, [activeSeriesIdState, applyEpisodeToWorkspace]);
 
-  // 5b. Delete Series
+  // 5b. Delete Series (Optimistic UI removal with automatic rollback on backend error)
   const handleDeleteSeries = useCallback(async (targetSeriesId) => {
     if (!targetSeriesId) return { success: false, error: 'No series ID' };
+    const previousList = latestSeriesListRef.current;
+    const previousActiveSeriesId = activeSeriesIdState;
+    const previousActiveEpisodeId = activeEpisodeIdRef.current;
+
+    // Optimistic UI: remove immediately from UI so click feels 0ms
+    const optimisticRemaining = (previousList || []).filter((s) => String(s.id) !== String(targetSeriesId));
+    setSeriesList(optimisticRemaining);
+
     try {
       const result = await deleteSeriesApi(targetSeriesId);
       if (!result?.success) {
         const errMsg = result?.error || 'Backend deletion failed';
         console.error('[useSeriesManager] ❌ Series deletion failed on backend:', errMsg);
+        setSeriesList(previousList);
         return { success: false, error: errMsg };
       }
     } catch (err) {
       const errMsg = err?.message || 'Network error during deletion';
       console.error('[useSeriesManager] ❌ Series deletion failed:', errMsg);
+      setSeriesList(previousList);
       return { success: false, error: errMsg };
     }
-    // Backend confirmed deletion — now safe to remove from UI + localStorage
+    seriesListEtagRef.current = null;
+    writeCachedSeriesListEtag(null);
+    // Backend confirmed deletion — now safe to commit removal to localStorage
     const updated = deleteSeriesFromList(targetSeriesId);
     // Clear any pending timeline writes for the deleted series so they cannot resurrect it
     try {
@@ -1304,17 +1454,21 @@ export function useSeriesManager({
       }
     } catch (_) {}
     setSeriesList(updated);
-    if (activeSeriesIdState === targetSeriesId) {
+    if (previousActiveSeriesId === targetSeriesId) {
       const nextSeries = updated[0];
-      setActiveSeriesId(nextSeries.id);
-      setActiveSeriesIdState(nextSeries.id);
-      activeSeriesIdRef.current = nextSeries.id;
-      const targetEp = nextSeries.episodes?.[0] || null;
-      if (targetEp) {
-        setActiveEpisodeId(targetEp.id);
-        setActiveEpisodeIdState(targetEp.id);
-        activeEpisodeIdRef.current = targetEp.id;
-        applyEpisodeToWorkspace(targetEp, nextSeries.id);
+      if (nextSeries) {
+        setActiveSeriesId(nextSeries.id);
+        setActiveSeriesIdState(nextSeries.id);
+        activeSeriesIdRef.current = nextSeries.id;
+        const targetEp = nextSeries.episodes?.[0] || null;
+        if (targetEp) {
+          setActiveEpisodeId(targetEp.id);
+          setActiveEpisodeIdState(targetEp.id);
+          activeEpisodeIdRef.current = targetEp.id;
+          applyEpisodeToWorkspace(targetEp, nextSeries.id);
+        }
+      } else {
+        activeEpisodeIdRef.current = previousActiveEpisodeId;
       }
     }
     return { success: true };
@@ -1551,24 +1705,59 @@ export function useSeriesManager({
     if (Array.isArray(explicitList)) {
       const healed = sanitizeAndHealSeriesList(explicitList);
       const merged = mergeServerSummarySeriesList(latestSeriesListRef.current, healed);
+      lastSeriesListSyncAtRef.current = Date.now();
       setSeriesList(merged);
       try { saveSeriesList(merged); } catch (_) {}
       return merged;
     }
-    try {
-      const res = await fetch('/api/series?summary=1');
-      const data = await res.json();
-      if (data?.success && Array.isArray(data.series)) {
-        const healed = sanitizeAndHealSeriesList(data.series);
-        const merged = mergeServerSummarySeriesList(latestSeriesListRef.current, healed);
-        setSeriesList(merged);
-        try { saveSeriesList(merged); } catch (_) {}
-        return merged;
-      }
-    } catch (err) {
-      console.warn('[useSeriesManager] fetchAllSeriesFromServer error:', err);
+
+    const force = Boolean(explicitList && typeof explicitList === 'object' && explicitList.force);
+    const hasCached = Array.isArray(latestSeriesListRef.current) && latestSeriesListRef.current.length > 0;
+    if (!force && hasCached && Date.now() - lastSeriesListSyncAtRef.current < SERIES_LIST_FRESH_TTL_MS) {
+      return latestSeriesListRef.current;
     }
-    return null;
+    if (!force && inFlightSeriesListFetchRef.current) {
+      return inFlightSeriesListFetchRef.current;
+    }
+
+    const fetchPromise = (async () => {
+      try {
+        const url = force ? '/api/series?summary=1&refresh=1' : '/api/series?summary=1';
+        const headers = !force && hasCached && seriesListEtagRef.current
+          ? { 'If-None-Match': seriesListEtagRef.current }
+          : undefined;
+        const res = await fetch(url, { headers });
+        lastSeriesListSyncAtRef.current = Date.now();
+        if (res.status === 304) {
+          return latestSeriesListRef.current;
+        }
+        const nextEtag = res.headers?.get?.('ETag') || null;
+        if (nextEtag) {
+          seriesListEtagRef.current = nextEtag;
+          writeCachedSeriesListEtag(nextEtag);
+        }
+        const data = await res.json();
+        if (data?.success && Array.isArray(data.series)) {
+          const healed = sanitizeAndHealSeriesList(data.series);
+          const merged = mergeServerSummarySeriesList(latestSeriesListRef.current, healed);
+          setSeriesList(merged);
+          try { saveSeriesList(merged); } catch (_) {}
+          return merged;
+        }
+      } catch (err) {
+        console.warn('[useSeriesManager] fetchAllSeriesFromServer error:', err);
+      }
+      return null;
+    })();
+
+    inFlightSeriesListFetchRef.current = fetchPromise;
+    try {
+      return await fetchPromise;
+    } finally {
+      if (inFlightSeriesListFetchRef.current === fetchPromise) {
+        inFlightSeriesListFetchRef.current = null;
+      }
+    }
   }, []);
 
   // 8. Server-truth sync: lightweight summary refresh + single active episode hydration

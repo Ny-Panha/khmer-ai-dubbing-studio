@@ -67,7 +67,7 @@ function createFakeClock() {
 }
 
 describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry', () => {
-  it('1. Rapid-clicking #136..#141 runs up to 4 clips in parallel and drains the rest smoothly', async () => {
+  it('1. Rapid-clicking #136..#141 runs up to 2 clips in parallel and drains the rest smoothly', async () => {
     const clock = createFakeClock();
     let latestMap = new Map();
     const queue = createVoiceSwitchQueue({
@@ -81,10 +81,10 @@ describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry
       now: clock.now,
     });
 
-    assert.equal(VOICE_SWITCH_MAX_CONCURRENCY, 4);
+    assert.equal(VOICE_SWITCH_MAX_CONCURRENCY, 2);
     assert.equal(VOICE_SWITCH_ATTEMPT_TIMEOUT_MS, 30000);
     assert.equal(VOICE_SWITCH_MAX_ATTEMPTS, 10);
-    assert.deepEqual([...VOICE_SWITCH_RETRY_DELAYS_MS], [3000, 5000, 10000, 15000, 30000]);
+    assert.deepEqual([...VOICE_SWITCH_RETRY_DELAYS_MS], [800, 1500, 3000, 5000, 8000]);
 
     let peakActive = 0;
     const deferreds = new Map();
@@ -107,27 +107,34 @@ describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry
 
     await clock.flushMicrotasks();
 
-    assert.equal(peakActive, 4, 'At most 4 clips should run in parallel');
-    assert.equal(queue.getActiveCount(), 4);
+    assert.equal(peakActive, 2, 'At most 2 clips should run in parallel');
+    assert.equal(queue.getActiveCount(), 2);
     assert.equal(latestMap.size, 6, 'All 6 clips tracked independently in pendingVoiceSwitches Map');
     assert.equal(latestMap.get('136').status, 'generating');
-    assert.equal(latestMap.get('139').status, 'generating');
+    assert.equal(latestMap.get('137').status, 'generating');
+    assert.equal(latestMap.get('138').status, 'queued');
     assert.equal(latestMap.get('140').status, 'queued');
     assert.equal(latestMap.get('141').status, 'queued');
 
-    // Finish #136 & #137 -> #140 & #141 should immediately start
+    // Finish #136 & #137 -> #138 & #139 should immediately start
     deferreds.get(136)({ audioUrl: '/audio/136_sreymom.mp3' });
     deferreds.get(137)({ audioUrl: '/audio/137_sreymom.mp3' });
     await clock.flushMicrotasks();
 
     assert.equal(latestMap.has('136'), false);
     assert.equal(latestMap.has('137'), false);
+    assert.equal(latestMap.get('138').status, 'generating');
+    assert.equal(latestMap.get('139').status, 'generating');
+    assert.equal(peakActive, 2);
+
+    for (const id of [138, 139]) {
+      deferreds.get(id)({ audioUrl: `/audio/${id}_sreymom.mp3` });
+    }
+    await clock.flushMicrotasks();
     assert.equal(latestMap.get('140').status, 'generating');
     assert.equal(latestMap.get('141').status, 'generating');
-    assert.equal(peakActive, 4);
 
-    // Finish remaining 4 clips
-    for (const id of [138, 139, 140, 141]) {
+    for (const id of [140, 141]) {
       deferreds.get(id)({ audioUrl: `/audio/${id}_sreymom.mp3` });
     }
     const results = await Promise.all(promises);
@@ -181,7 +188,7 @@ describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry
     assert.equal(clock.pendingTimerCount(), 0);
   });
 
-  it('3. 30s timeout + HTTP 429/500/network failures trigger exact backoff (3s->5s->10s->15s->30s up to 10 attempts) without blocking peer clips', async () => {
+  it('3. Transient errors retry with short backoff, honoring server Retry-After, without blocking peer clips', async () => {
     const clock = createFakeClock();
     let latestMap = new Map();
     const attemptTimestamps = [];
@@ -214,9 +221,21 @@ describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry
             signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
           });
         }
-        // Attempts 2..9: fail with 429 / 500 / network error
+        // Honor upstream retry hints, then retry transient network failures.
         if (callNum < 10) {
-          return Promise.reject(new Error(callNum === 2 ? 'HTTP 429' : (callNum === 3 ? 'HTTP 500' : 'Network Error')));
+          if (callNum === 2) {
+            return Promise.reject(Object.assign(new Error('Rate limited'), {
+              status: 429,
+              data: { code: 'TTS_RATE_LIMIT', retryAfterSec: 4 },
+            }));
+          }
+          if (callNum === 3) {
+            return Promise.reject(Object.assign(new Error('Empty TTS stream'), {
+              status: 503,
+              data: { code: 'TTS_EMPTY_STREAM', retryAfterSec: 2 },
+            }));
+          }
+          return Promise.reject(new Error('Network Error'));
         }
         // Attempt 10: succeed!
         return Promise.resolve({ audioUrl: '/audio/136_ok.mp3', voiceId: 'km-KH-SreymomNeural' });
@@ -237,17 +256,23 @@ describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry
     assert.equal(callNum, 1);
     assert.equal(peerFinished, false);
 
-    // Advance 30s -> #136 times out, enters Retry #1 (3s wait), and IMMEDIATELY releases slot for #137!
+    // Advance 30s -> #136 times out, enters Retry #1 (800ms wait), and releases its slot for #137.
     await clock.advanceBy(30000);
     assert.equal(peerFinished, true, 'Peer clip #137 must run immediately while #136 sleeps in retry backoff');
     assert.equal(latestMap.get('136').status, 'retrying');
     assert.equal(latestMap.get('136').retryCount, 1);
-    assert.equal(latestMap.get('136').nextRetryAt, clock.now() + 3000);
+    assert.equal(latestMap.get('136').nextRetryAt, clock.now() + 800);
 
-    // Verify exact retry backoff schedule for retries #1..#9: 3s, 5s, 10s, 15s, 30s, 30s, 30s, 30s, 30s
-    const expectedDelays = [3000, 5000, 10000, 15000, 30000, 30000, 30000, 30000, 30000];
+    const expectedDelays = [800, 4000, 2000, 5000, 8000, 8000, 8000, 8000, 8000];
     for (let i = 0; i < expectedDelays.length; i++) {
-      assert.equal(getVoiceSwitchRetryDelayMs(i + 1), expectedDelays[i]);
+      assert.equal(
+        getVoiceSwitchRetryDelayMs(i + 1, VOICE_SWITCH_RETRY_DELAYS_MS, i === 1
+          ? { data: { retryAfterSec: 4 } }
+          : i === 2
+            ? { data: { retryAfterSec: 2 } }
+            : null),
+        expectedDelays[i]
+      );
       await clock.advanceBy(expectedDelays[i]);
     }
 
@@ -260,12 +285,38 @@ describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry
 
     // Check actual elapsed intervals between attempt 1 timeout (t0+30000) and attempts 2..10
     const t0 = attemptTimestamps[0];
-    assert.equal(attemptTimestamps[1] - t0, 30000 + 3000);
-    assert.equal(attemptTimestamps[2] - attemptTimestamps[1], 5000);
-    assert.equal(attemptTimestamps[3] - attemptTimestamps[2], 10000);
-    assert.equal(attemptTimestamps[4] - attemptTimestamps[3], 15000);
-    assert.equal(attemptTimestamps[5] - attemptTimestamps[4], 30000);
-    assert.equal(attemptTimestamps[9] - attemptTimestamps[8], 30000);
+    assert.equal(attemptTimestamps[1] - t0, 30000 + 800);
+    assert.equal(attemptTimestamps[2] - attemptTimestamps[1], 4000);
+    assert.equal(attemptTimestamps[3] - attemptTimestamps[2], 2000);
+    assert.equal(attemptTimestamps[4] - attemptTimestamps[3], 5000);
+    assert.equal(attemptTimestamps[9] - attemptTimestamps[8], 8000);
+  });
+
+  it('does not automatically retry permanent HTTP errors', async () => {
+    const clock = createFakeClock();
+    let attempts = 0;
+    let exhausted = null;
+    const queue = createVoiceSwitchQueue({
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      now: clock.now,
+    });
+
+    const result = await queue.enqueue({
+      segmentId: 'invalid-request',
+      targetVoiceId: 'km-KH-SreymomNeural',
+      requestSeq: 1,
+      runAttempt: async () => {
+        attempts += 1;
+        throw Object.assign(new Error('Invalid segment'), { status: 400 });
+      },
+      onExhausted: (_err, snapshot) => { exhausted = snapshot; },
+    });
+
+    assert.equal(result, null);
+    assert.equal(attempts, 1);
+    assert.equal(exhausted.attempt, 1);
+    assert.equal(clock.pendingTimerCount(), 0);
   });
 
   it('4. Episode/project switch or unmount cancels all active requests and pending retry timers cleanly', async () => {
@@ -284,7 +335,7 @@ describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry
       now: clock.now,
     });
 
-    // Clip 1: fails immediately -> enters 3s retry timer
+    // Clip 1: transient timeout -> enters retry timer
     let c1Calls = 0;
     const p1 = queue.enqueue({
       segmentId: 136,
@@ -293,7 +344,7 @@ describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry
       runAttempt: () => {
         c1Calls += 1;
         if (c1Calls > 1) zombieCalls += 1;
-        return Promise.reject(new Error('HTTP 500'));
+        return Promise.reject(Object.assign(new Error('TTS request timed out'), { code: 'TTS_TIMEOUT' }));
       },
     });
 

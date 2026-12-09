@@ -6,7 +6,7 @@ const { createSynchronizedNarrationAudio } = require("../../services/ffmpegServi
 const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
 const { getRawSegmentText } = require("./audioHelpers");
 
-const DEFAULT_MASTER_SYNC_DEBOUNCE_MS = 1500;
+const DEFAULT_MASTER_SYNC_DEBOUNCE_MS = 3500;
 const pendingMasterSyncJobs = new Map();
 
 let runtimeDeps = {

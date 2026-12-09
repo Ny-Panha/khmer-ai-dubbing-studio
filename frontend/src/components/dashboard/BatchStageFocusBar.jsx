@@ -79,6 +79,14 @@ const SEPARATION_PRESET_OPTIONS = [
     activeColor: '#6EE7B7',
   },
   {
+    id: 'ffmpeg_fast',
+    label: 'FFmpeg Fast',
+    title: 'FFmpeg Instant Clean BGM (~5–10s, កាត់សំឡេងនិយាយកណ្តាល + រក្សាភ្លេង/បាស លឿនបំផុត)',
+    activeBg: 'rgba(245, 158, 11, 0.22)',
+    activeBorder: 'rgba(245, 158, 11, 0.55)',
+    activeColor: '#FCD34D',
+  },
+  {
     id: 'fight_sfx',
     label: 'Fight SFX',
     title: 'ទុកតែសំឡេងវាយគ្នា/បុក/ផ្ទុះ (Demucs 4-Stem Drums+Bass) កាត់ភ្លេងចិនដើមចេញ ការពារ Copyright',
@@ -176,6 +184,9 @@ export default function BatchStageFocusBar({
   onSelectStageView,
   onExitStageFocus,
   openStudioDialog = null,
+  isBatchRescanningGender = false,
+  onBatchRescanGender = null,
+  onStopBatchRescanGender = null,
 }) {
   const activeDemucsPreset = separationPreset || 'turbo';
   const normalizedStage = normalizeBatchStageKey(cardStageView);
@@ -536,7 +547,7 @@ export default function BatchStageFocusBar({
           badge: hasUnfinished ? 'EPISODES REMAIN' : 'CLEAN BGM READY',
           title: hasUnfinished
             ? `${selectedCount} ភាគដែលបានជ្រើសមាន Clean BGM រួចរាល់`
-            : `គ្រប់ភាគទាំងអស់មាន Clean BGM (${activeDemucsPreset === 'fight_sfx' ? 'Fight SFX' : 'Turbo'}) រួចរាល់ 100% ហើយ`,
+            : `គ្រប់ភាគទាំងអស់មាន Clean BGM (${activeDemucsPreset === 'fight_sfx' ? 'Fight SFX' : (activeDemucsPreset === 'ffmpeg_fast' ? 'FFmpeg Fast' : 'Turbo')}) រួចរាល់ 100% ហើយ`,
           message: hasUnfinished
             ? `នៅសល់ ${unfinishedEpisodes.length} ភាគមិនទាន់បំបែក Clean BGM (${activeDemucsPreset})។ តើចង់រត់លើភាគមិនទាន់ធ្វើទាំង ${unfinishedEpisodes.length} ភាគទេ?`
             : `គ្រប់ភាគទាំងអស់ (${totalCount} ភាគ) បានបំបែកសំឡេង (${activeDemucsPreset}) រួចរាល់អស់ហើយ មិនបាច់រត់ឡើងវិញទេ។ ប្រសិនបើអ្នកចង់បំបែកឡើងវិញ សូមជ្រើស ទាំងអស់ ឬ បានធ្វើ រួចចុចប៊ូតុង "ធ្វើឡើងវិញ"។`,
@@ -909,6 +920,42 @@ export default function BatchStageFocusBar({
                     <Wrench size={10} />
                     <span>{brokenTextCount > 0 ? `ជួសជុល (${brokenTextCount})` : 'ជួសជុល'}</span>
                   </button>
+                  {typeof onBatchRescanGender === 'function' && (
+                    isBatchRescanningGender ? (
+                      <button
+                        type="button"
+                        data-testid="top-btn-stop-rescan-gender"
+                        onClick={() => onStopBatchRescanGender?.()}
+                        style={STOP_BTN_STYLE}
+                      >
+                        <Square size={10} fill="currentColor" />
+                        <span>Stop ស្កេនភេទ</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="top-btn-rescan-gender-batch"
+                        disabled={redoDisabled}
+                        onClick={() => onBatchRescanGender(effectiveTargetEpisodes)}
+                        style={{
+                          ...ACTION_BTN_STYLE,
+                          background: redoDisabled ? 'var(--bg-secondary-panel)' : 'rgba(244, 114, 182, 0.16)',
+                          border: redoDisabled ? '1px solid var(--border-subtle)' : '1px solid rgba(244, 114, 182, 0.45)',
+                          color: redoDisabled ? 'var(--text-dim)' : '#F9A8D4',
+                          cursor: redoDisabled ? 'not-allowed' : 'pointer',
+                          opacity: redoDisabled ? 0.5 : 1,
+                        }}
+                        title={
+                          redoDisabled
+                            ? redoDisabledTitle
+                            : `ស្កេនសំឡេង ប្រុស/ស្រី 1-by-1 ដោយស្វ័យប្រវត្តិ លើ ${redoCount} ភាគដែលបានជ្រើស`
+                        }
+                      >
+                        <Sparkles size={10} />
+                        <span>{redoCount > 0 ? `ស្កេនភេទ 1-by-1 (${redoCount})` : 'ស្កេនភេទ 1-by-1'}</span>
+                      </button>
+                    )
+                  )}
                 </>
               )
             )}

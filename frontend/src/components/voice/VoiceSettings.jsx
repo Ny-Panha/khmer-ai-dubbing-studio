@@ -638,6 +638,7 @@ export default function VoiceSettings({
           deliveryType: seg.deliveryType || 'out_loud',
           audioEffect: seg.audioEffect || (seg.deliveryType === 'inner_thought' ? 'inner_thought_reverb' : 'none'),
           effectConfig: seg.effectConfig || null,
+          slotStartSec: seg.startSec ?? seg.audioStartSec,
           slotEndSec: seg.endSec,
         })
       );
@@ -727,6 +728,9 @@ export default function VoiceSettings({
   const segmentAudioRef = useRef(null);
   const segmentAudioEffectRef = useRef({ ctx: null, source: null, chain: null });
   const segmentAudioStallTimerRef = useRef(null);
+  const segmentAudioFallbackAbortRef = useRef(null);
+  const segmentAudioFallbackTimerRef = useRef(null);
+  const segmentAudioObjectUrlRef = useRef(null);
   const liveTestDuckRef = useRef(null);
   const liveTestKhmerRef = useRef(null);
 
@@ -1003,10 +1007,17 @@ export default function VoiceSettings({
   }
 
   function releaseSegmentAudio() {
-    if (segmentAudioStallTimerRef.current) {
+    if (segmentAudioStallTimerRef.current !== null) {
       clearTimeout(segmentAudioStallTimerRef.current);
       segmentAudioStallTimerRef.current = null;
     }
+    if (segmentAudioFallbackTimerRef.current !== null) {
+      clearTimeout(segmentAudioFallbackTimerRef.current);
+      segmentAudioFallbackTimerRef.current = null;
+    }
+    const fallbackAbortController = segmentAudioFallbackAbortRef.current;
+    segmentAudioFallbackAbortRef.current = null;
+    fallbackAbortController?.abort();
     releaseSegmentAudioEffect();
     const prev = segmentAudioRef.current;
     segmentAudioRef.current = null;
@@ -1017,12 +1028,17 @@ export default function VoiceSettings({
       prev.ontimeupdate = null;
       prev.onstalled = null;
       prev.onwaiting = null;
+      prev.oncanplay = null;
+      prev.oncanplaythrough = null;
       try {
         prev.pause();
         prev.removeAttribute('src');
         prev.load();
       } catch (_) {}
     }
+    const objectUrl = segmentAudioObjectUrlRef.current;
+    segmentAudioObjectUrlRef.current = null;
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
   }
 
   function playSegmentAudio(url, segId, isUserGesture = false, playbackRate = 1) {
@@ -1059,6 +1075,7 @@ export default function VoiceSettings({
     if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
     audio.playbackRate = safeRate;
     audio.src = resolveMediaUrl(url);
+    const resolvedAudioUrl = audio.src;
     segmentAudioRef.current = audio;
     setPlayingSegmentId(segId);
 
@@ -1097,9 +1114,14 @@ export default function VoiceSettings({
 
     let lastProgressTime = 0;
     let hasProgressed = false;
+    let blobFallbackAttempted = false;
+    let blobFallbackInProgress = false;
+    const INITIAL_STALL_TIMEOUT_MS = 6000;
+    const MID_PLAYBACK_STALL_TIMEOUT_MS = 4000;
+    const MAX_AUDITION_BLOB_BYTES = 16 * 1024 * 1024;
 
     const clearStallTimer = () => {
-      if (segmentAudioStallTimerRef.current) {
+      if (segmentAudioStallTimerRef.current !== null) {
         clearTimeout(segmentAudioStallTimerRef.current);
         segmentAudioStallTimerRef.current = null;
       }
@@ -1121,10 +1143,93 @@ export default function VoiceSettings({
       setPlaybackErrorMap((prev) => ({ ...prev, [segKey]: reason }));
     };
 
-    const armStallWatchdog = (reasonLabel) => {
+    const retryWithBlobFallback = async (reason, detail = null) => {
+      if (blobFallbackAttempted || segmentAudioRef.current !== audio) return;
+      blobFallbackAttempted = true;
+      blobFallbackInProgress = true;
+      clearStallTimer();
+
+      const controller = new AbortController();
+      segmentAudioFallbackAbortRef.current = controller;
+      let fetchTimedOut = false;
+      const fetchTimer = setTimeout(() => {
+        fetchTimedOut = true;
+        controller.abort();
+      }, INITIAL_STALL_TIMEOUT_MS);
+      segmentAudioFallbackTimerRef.current = fetchTimer;
+
+      try {
+        // Fetching a small clip once avoids Chromium's range-stream stall under socket contention.
+        const response = await fetch(resolvedAudioUrl, {
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw new Error(`Audio fetch failed (${response.status})`);
+        }
+        const contentLength = Number(response.headers?.get?.('content-length') || 0);
+        if (contentLength > MAX_AUDITION_BLOB_BYTES) {
+          throw new Error('Audio clip is too large for blob fallback');
+        }
+        const blob = await response.blob();
+        if (!blob.size || blob.size > MAX_AUDITION_BLOB_BYTES) {
+          throw new Error('Audio clip is empty or too large for blob fallback');
+        }
+        if (segmentAudioRef.current !== audio || controller.signal.aborted) return;
+
+        const objectUrl = URL.createObjectURL(blob);
+        segmentAudioObjectUrlRef.current = objectUrl;
+        audio.pause();
+        audio.src = objectUrl;
+        audio.currentTime = 0;
+        lastProgressTime = 0;
+        hasProgressed = false;
+        armStallWatchdog('Audio blob retry stalled (>6s)', INITIAL_STALL_TIMEOUT_MS);
+        audio.load();
+        const playPromise = audio.play();
+        if (playPromise !== undefined) {
+          playPromise.catch(handlePlayError);
+        }
+      } catch (error) {
+        if (segmentAudioRef.current !== audio || (controller.signal.aborted && !fetchTimedOut)) return;
+        const failure = fetchTimedOut
+          ? 'Audio blob fallback fetch timed out'
+          : `${reason}; blob fallback failed: ${error.message || error}`;
+        failAndReset(failure, detail || error);
+      } finally {
+        blobFallbackInProgress = false;
+        if (segmentAudioFallbackTimerRef.current === fetchTimer) {
+          clearTimeout(fetchTimer);
+          segmentAudioFallbackTimerRef.current = null;
+        }
+        if (segmentAudioFallbackAbortRef.current === controller) {
+          segmentAudioFallbackAbortRef.current = null;
+        }
+      }
+    };
+
+    const handlePlayError = (err) => {
+      if (segmentAudioRef.current !== audio) return;
+      if (err.name === 'NotAllowedError') {
+        console.error(`[AudioPlayback] ⚠️ Autoplay blocked by browser for segment #${segId}:`, err);
+        releaseSegmentAudio();
+        setAutoplayBlockedId(segKey);
+        setPlayingSegmentId((prev) => (String(prev) === segKey ? null : prev));
+      } else if (err.name === 'AbortError') {
+        releaseSegmentAudio();
+        setPlayingSegmentId((prev) => (String(prev) === segKey ? null : prev));
+      } else if (!blobFallbackAttempted && (err.name === 'NetworkError' || audio.error?.code === 2)) {
+        void retryWithBlobFallback(err.message || 'Audio network error', err);
+      } else {
+        failAndReset(err.message || err.name || 'Play failed', err);
+      }
+    };
+
+    const armStallWatchdog = (reasonLabel, timeoutMs = INITIAL_STALL_TIMEOUT_MS) => {
       clearStallTimer();
       const snapshotTime = audio.currentTime || 0;
       segmentAudioStallTimerRef.current = setTimeout(() => {
+        segmentAudioStallTimerRef.current = null;
         if (segmentAudioRef.current !== audio) return;
         const advanced = (audio.currentTime || 0) > snapshotTime + 0.01;
         if (audio.ended) {
@@ -1132,10 +1237,13 @@ export default function VoiceSettings({
           setPlayingSegmentId((prev) => (String(prev) === segKey ? null : prev));
           return;
         }
-        if (!advanced && (!hasProgressed || audio.paused || audio.readyState < 3)) {
+        if (advanced) return;
+        if (!blobFallbackAttempted) {
+          void retryWithBlobFallback(reasonLabel);
+        } else {
           failAndReset(reasonLabel);
         }
-      }, 2000);
+      }, timeoutMs);
     };
 
     console.log(`[AudioPlayback] 🔊 Starting direct HTML5 audio audition for segment #${segId}:`, {
@@ -1152,8 +1260,8 @@ export default function VoiceSettings({
       audio.volume = 1.0;
       if ('preservesPitch' in audio) audio.preservesPitch = true;
       audio.playbackRate = safeRate;
-      if (!hasProgressed) {
-        armStallWatchdog('Audio stalled (>2s without playback progress)');
+      if (!hasProgressed && !blobFallbackInProgress) {
+        armStallWatchdog('Audio stalled (>6s without playback progress)', INITIAL_STALL_TIMEOUT_MS);
       }
     };
 
@@ -1167,14 +1275,23 @@ export default function VoiceSettings({
     };
 
     audio.onstalled = () => {
-      if (segmentAudioRef.current !== audio) return;
-      armStallWatchdog('Audio stream stalled (>2s)');
+      if (segmentAudioRef.current !== audio || blobFallbackInProgress) return;
+      armStallWatchdog(
+        'Audio stream stalled without progress',
+        hasProgressed ? MID_PLAYBACK_STALL_TIMEOUT_MS : INITIAL_STALL_TIMEOUT_MS
+      );
     };
 
     audio.onwaiting = () => {
-      if (segmentAudioRef.current !== audio) return;
-      armStallWatchdog('Audio buffering stalled (>2s)');
+      if (segmentAudioRef.current !== audio || blobFallbackInProgress) return;
+      armStallWatchdog(
+        'Audio buffering stalled without progress',
+        hasProgressed ? MID_PLAYBACK_STALL_TIMEOUT_MS : INITIAL_STALL_TIMEOUT_MS
+      );
     };
+
+    audio.oncanplay = clearStallTimer;
+    audio.oncanplaythrough = clearStallTimer;
 
     audio.onended = () => {
       if (segmentAudioRef.current !== audio) return;
@@ -1184,28 +1301,20 @@ export default function VoiceSettings({
 
     audio.onerror = (e) => {
       if (segmentAudioRef.current !== audio) return;
+      if (blobFallbackInProgress) return;
       const errMsg = audio.error?.message || `Audio decode/network error (code ${audio.error?.code ?? 'unknown'})`;
-      failAndReset(errMsg, e);
+      if (audio.error?.code === 2 && !blobFallbackAttempted) {
+        void retryWithBlobFallback(errMsg, e);
+      } else {
+        failAndReset(errMsg, e);
+      }
     };
 
-    armStallWatchdog('Audio playback timed out (>2s)');
+    armStallWatchdog('Audio playback timed out (>6s)', INITIAL_STALL_TIMEOUT_MS);
 
     const playPromise = audio.play();
     if (playPromise !== undefined) {
-      playPromise.catch((err) => {
-        if (segmentAudioRef.current !== audio) return;
-        if (err.name === 'NotAllowedError') {
-          console.error(`[AudioPlayback] ⚠️ Autoplay blocked by browser for segment #${segId}:`, err);
-          releaseSegmentAudio();
-          setAutoplayBlockedId(segKey);
-          setPlayingSegmentId((prev) => (String(prev) === segKey ? null : prev));
-        } else if (err.name === 'AbortError') {
-          releaseSegmentAudio();
-          setPlayingSegmentId((prev) => (String(prev) === segKey ? null : prev));
-        } else {
-          failAndReset(err.message || err.name || 'Play failed', err);
-        }
-      });
+      playPromise.catch(handlePlayError);
     }
   }
 

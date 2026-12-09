@@ -165,6 +165,9 @@ export default function BatchQueueSection({
         onSelectStageView={handleToggleSidebarStageView}
         onExitStageFocus={handleExitStageFocus}
         openStudioDialog={openStudioDialog}
+        isBatchRescanningGender={demucsPipeline.isBatchRescanningGender}
+        onBatchRescanGender={demucsPipeline.handleBatchRescanGender1By1}
+        onStopBatchRescanGender={demucsPipeline.handleStopBatchRescanGender}
       />
 
       {activeSeriesRepairJobs.length > 0 && (

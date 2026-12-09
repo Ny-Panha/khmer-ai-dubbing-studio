@@ -31,6 +31,7 @@ const episodeEtags = new WeakMap();
 const { createHash } = require("node:crypto");
 const proxyPreview = require("../services/proxyPreviewService");
 const sourceProxy = require("../services/sourceProxyService");
+const { getSeriesListSummaryCached, invalidateSeriesListCache } = require("../services/seriesListCache");
 
 async function pathExistsAsync(targetPath) {
   try {
@@ -152,6 +153,27 @@ router.route("/:seriesId/episodes/:episodeId/proxy-preview")
 router.get("/", async (req, res) => {
   try {
     const projectsDir = path.join(uploadsDir, "projects");
+    const summaryOnly = req.query.summary === "1" || req.query.summary === "true";
+    const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true" || req.query.force === "1";
+
+    if (summaryOnly) {
+      const cached = await getSeriesListSummaryCached({ projectsDir, forceRefresh });
+      res.set("ETag", cached.etag);
+      res.set("Cache-Control", "no-cache");
+      res.set("X-Series-Cache", cached.cacheHit ? "HIT" : "MISS");
+      if (req.get("If-None-Match") === cached.etag) {
+        return res.status(304).end();
+      }
+      const wantsGzip = acceptsGzip(req);
+      res.set("Content-Type", "application/json; charset=utf-8");
+      res.set("Vary", "Accept-Encoding");
+      if (wantsGzip && cached.gzBuf) {
+        res.set("Content-Encoding", "gzip");
+        return res.send(cached.gzBuf);
+      }
+      return res.send(cached.rawBuf);
+    }
+
     let entries;
     try {
       entries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
@@ -163,24 +185,21 @@ router.get("/", async (req, res) => {
       .filter((ent) => ent.isDirectory() && !/^_?tmp_/i.test(ent.name))
       .sort((a, b) => a.name.localeCompare(b.name));
 
-    const summaryOnly = req.query.summary === "1" || req.query.summary === "true";
     const stamps = await Promise.all(entries.map((ent) => getSeriesCacheStampAsync(ent.name, { projectsDir })));
-    const compositeEtag = 'W/"' + createHash("sha1").update((summaryOnly ? "summary:" : "full:") + stamps.join("|")).digest("base64url") + '"';
+    const compositeEtag = 'W/"' + createHash("sha1").update("full:" + stamps.join("|")).digest("base64url") + '"';
 
     await sendOptimizedJson(
       req,
       res,
       async () => {
         const seriesList = await Promise.all(entries.map(async (ent) => {
-          const meta = summaryOnly
-            ? await readSeriesManifestAsync(ent.name, { projectsDir })
-            : await readSeriesMetadataAsync(ent.name, { projectsDir });
+          const meta = await readSeriesMetadataAsync(ent.name, { projectsDir });
           if (!meta || !meta.id) return null;
-          return summaryOnly ? buildSeriesSummary(meta, { includeGlossary: false }) : meta;
+          return meta;
         }));
         return { success: true, series: seriesList.filter(Boolean) };
       },
-      { etag: compositeEtag, cacheKey: `${summaryOnly ? "list_summary" : "list"}::${projectsDir}` }
+      { etag: compositeEtag, cacheKey: `list::${projectsDir}` }
     );
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -216,6 +235,7 @@ router.post("/", async (req, res) => {
       id: targetId,
       title: rawTitle || targetId,
     });
+    invalidateSeriesListCache(targetId, projectsDir);
     await sendOptimizedJson(req, res, { success: true, series: saved });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -436,6 +456,7 @@ router.patch("/:seriesId/rename", async (req, res) => {
     if (!result.success) {
       return res.status(result.statusCode || 400).json(result);
     }
+    invalidateSeriesListCache(null);
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -454,6 +475,7 @@ router.post("/:seriesId/video-edit-settings", async (req, res) => {
       scope,
       updatedAt,
     });
+    invalidateSeriesListCache(scope === "global" ? null : seriesId);
     res.json(result);
   } catch (err) {
     const status = /not found|required/i.test(err.message) ? 400 : 500;
@@ -641,6 +663,7 @@ router.post("/:seriesId/episodes", async (req, res) => {
     const { seriesId } = req.params;
     const { customTitle, requestedNumber } = req.body || {};
     const newEp = await createNewEpisode(seriesId, { customTitle, requestedNumber });
+    invalidateSeriesListCache(seriesId);
     res.json({ success: true, episode: newEp });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -654,6 +677,7 @@ router.delete("/:seriesId/episodes/:episodeId", async (req, res) => {
     if (!result.success) {
       return res.status(400).json(result);
     }
+    invalidateSeriesListCache(seriesId);
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -667,6 +691,7 @@ router.delete("/:seriesId", async (req, res) => {
     if (!result.success) {
       return res.status(400).json(result);
     }
+    invalidateSeriesListCache(null);
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -678,6 +703,7 @@ router.post("/:seriesId/episodes/:episodeId/reset", async (req, res) => {
     const { seriesId, episodeId } = req.params;
     const { resetType } = req.body || {};
     const result = await resetEpisodeState(seriesId, episodeId, { resetType });
+    invalidateSeriesListCache(seriesId);
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -698,6 +724,7 @@ router.patch("/:seriesId/episodes/:episodeId/timeline", async (req, res) => {
       episodeId,
       ...(req.body || {}),
     });
+    invalidateSeriesListCache(seriesId);
     res.json(result);
   } catch (err) {
     const status = /required|requires|Unsupported/.test(err.message) ? 400 : 500;
@@ -718,6 +745,7 @@ router.post("/:seriesId/sync", async (req, res) => {
       return res.status(410).json({ success: false, error: `Series "${cleanId}" has been deleted`, gone: true });
     }
     const saved = await syncSeriesMetadataSafely(seriesId, series);
+    invalidateSeriesListCache(seriesId);
     res.json(req.get("Prefer") === "return=minimal" ? { success: true } : { success: true, series: saved });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });

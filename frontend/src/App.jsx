@@ -5,6 +5,7 @@ import { AlertTriangle, X } from 'lucide-react';
 import Navbar from './components/layout/Navbar';
 import StudioNavRail from './components/layout/StudioNavRail';
 import HomeDashboard from './components/layout/HomeDashboard';
+import DownloadPage from './components/download/DownloadPage';
 import ErrorBoundary from './components/common/ErrorBoundary';
 import JobDashboardModal from './components/dashboard/JobDashboardModal';
 import GeminiRouteModal from './components/dashboard/GeminiRouteModal';
@@ -20,6 +21,7 @@ const MemoJobDashboardModal = React.memo(JobDashboardModal, (prev, next) => !pre
 const MemoGeminiRouteModal = React.memo(GeminiRouteModal, (prev, next) => !prev.isOpen && !next.isOpen);
 const MemoBatchExportStudioModal = React.memo(BatchExportStudioModal, (prev, next) => !prev.isOpen && !next.isOpen);
 const MemoGeminiQuotaModal = React.memo(GeminiQuotaModal, (prev, next) => !prev.isOpen && !next.isOpen);
+const MemoHomeDashboard = React.memo(HomeDashboard);
 
 // Skip Navbar re-renders on playback currentTime ticks (Navbar does not display currentTime)
 const MemoNavbar = React.memo(Navbar, (prev, next) => (
@@ -321,6 +323,7 @@ export default function App() {
   const {
     currentRoute,
     isHomeRoute,
+    isDownloadRoute,
     navigateToRoute,
     showJobDashboard,
     showGeminiRouteModal,
@@ -482,7 +485,7 @@ export default function App() {
       let serverActiveEpVoice = null;
       if (serverState) {
         try {
-          const res = await fetch('/api/series');
+          const res = await fetch('/api/series?summary=1');
           const data = await res.json();
           if (!cancelled && data?.success && Array.isArray(data.series) && data.series.length > 0) {
             const sId = getActiveSeriesId();
@@ -1392,10 +1395,10 @@ export default function App() {
           </div>
         )}
 
-        {/* Home & Route Launchpad (/ or /home) vs Main Video Editing Workspace (/studio, /batch, /quota, /export, /jobs) */}
+        {/* Home & Route Launchpad (/ or /home), Download Page (/download), vs Main Video Editing Workspace (/studio, /batch, /quota, /export, /jobs) */}
         {isHomeRoute ? (
           <ErrorBoundary inline name="Home Dashboard">
-            <HomeDashboard
+            <MemoHomeDashboard
               seriesList={series.seriesList}
               activeSeries={series.activeSeries}
               activeEpisode={series.activeEpisode}
@@ -1409,6 +1412,18 @@ export default function App() {
               onRefreshSeries={series.refreshSeriesFromServer}
               onRefreshAllSeries={series.fetchAllSeriesFromServer}
               onTabChange={setLeftTab}
+            />
+          </ErrorBoundary>
+        ) : isDownloadRoute ? (
+          <ErrorBoundary inline name="Download Page">
+            <DownloadPage
+              seriesList={series.seriesList}
+              activeSeries={series.activeSeries}
+              seriesId={series.seriesId}
+              onSwitchSeries={series.handleSwitchSeries}
+              onRefreshSeries={series.refreshSeriesFromServer}
+              onRefreshAllSeries={series.fetchAllSeriesFromServer}
+              onNavigateRoute={navigateToRoute}
             />
           </ErrorBoundary>
         ) : (

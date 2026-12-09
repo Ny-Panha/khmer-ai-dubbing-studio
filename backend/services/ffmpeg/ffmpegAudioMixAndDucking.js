@@ -3,6 +3,7 @@ const path = require("path");
 const fs = require("fs");
 const { getSafeThreads, applyBelowNormalPriority } = require("../../utils/workerProcessUtils");
 const { createAbortError } = require("../../utils/asyncSemaphore");
+const { parseMp3DurationFast } = require("../../utils/mp3Duration");
 const { parseTimeToSec, toSrtTime } = require("../../models/timestampUtils");
 const { isSegmentMuted, resolveInnerThoughtEffectConfig } = require("../../models/segmentModel");
 const {
@@ -54,14 +55,31 @@ async function hasUsableAudioStream(filePath) {
   const cacheKey = `${path.resolve(filePath)}:${stat.size}:${stat.mtimeMs}`;
   if (audioInputValidationCache.has(cacheKey)) return audioInputValidationCache.get(cacheKey);
 
-  const metadata = await getMediaInfo(filePath);
-  const isUsable = Array.isArray(metadata?.streams) &&
-    metadata.streams.some((stream) => stream.codec_type === "audio");
+  let isUsable = false;
+  if (path.extname(String(filePath || "")).toLowerCase() === ".mp3") {
+    const fastDur = parseMp3DurationFast(filePath);
+    if (Number.isFinite(fastDur) && fastDur > 0) {
+      isUsable = true;
+    }
+  }
+  if (!isUsable) {
+    const metadata = await getMediaInfo(filePath);
+    isUsable = Array.isArray(metadata?.streams) &&
+      metadata.streams.some((stream) => stream.codec_type === "audio");
+  }
   if (audioInputValidationCache.size >= 1024) {
     audioInputValidationCache.delete(audioInputValidationCache.keys().next().value);
   }
   audioInputValidationCache.set(cacheKey, isUsable);
   return isUsable;
+}
+
+async function getFastAudioDuration(filePath) {
+  if (path.extname(String(filePath || "")).toLowerCase() === ".mp3") {
+    const fastDur = parseMp3DurationFast(filePath);
+    if (Number.isFinite(fastDur) && fastDur > 0.05) return fastDur;
+  }
+  return getMediaDuration(filePath);
 }
 
 async function validateAudioSegments(segments) {
@@ -236,6 +254,9 @@ async function trimTtsSilence(
     minLeadingSilenceToTrimSec = 0.080,
     minTrailingSilenceToTrimSec = 0.140,
     noiseThreshold = "-45dB",
+    natural1xOutPath = null,
+    autoStretchTargetSec = 0,
+    autoStretchMaxSpeed = 1.0,
   } = {}
 ) {
   if (!inputAudioPath || !fs.existsSync(inputAudioPath)) {
@@ -245,38 +266,16 @@ async function trimTtsSilence(
   const safeLeadInCushion = Math.max(MIN_ACOUSTIC_CUSHION_SEC, Number(leadInCushionSec) || DEFAULT_LEAD_IN_CUSHION_SEC);
   const safeLeadOutCushion = Math.max(MIN_ACOUSTIC_CUSHION_SEC, Number(leadOutCushionSec) || DEFAULT_LEAD_OUT_CUSHION_SEC);
 
-  const bounds = await detectSpeechBounds(inputAudioPath, noiseThreshold, 0.02);
-  const totalDur = bounds.totalDur || (await getMediaDuration(inputAudioPath));
-  if (!totalDur || totalDur <= 0.25 || !bounds.hasSpeech) {
+  const totalDur = parseMp3DurationFast(inputAudioPath) || (await getMediaDuration(inputAudioPath));
+  if (!totalDur || totalDur <= 0.25) {
     return {
       outputPath: inputAudioPath,
       trimmed: false,
+      combinedStretchApplied: false,
       trimmedLeadSec: 0,
       originalDuration: totalDur || 0,
       finalDuration: totalDur || 0,
-      leadInSec: bounds.leadingSilence || 0,
-    };
-  }
-
-  let safeStart = 0;
-  if (bounds.leadingSilence > minLeadingSilenceToTrimSec) {
-    safeStart = Math.max(0, parseFloat((bounds.leadingSilence - safeLeadInCushion).toFixed(3)));
-  }
-
-  let safeEnd = totalDur;
-  if (bounds.tailSilence > safeStart + 0.15 && (totalDur - bounds.tailSilence) > minTrailingSilenceToTrimSec) {
-    safeEnd = Math.min(totalDur, parseFloat((bounds.tailSilence + safeLeadOutCushion).toFixed(3)));
-  }
-
-  const needsTrim = (safeStart > 0.015 || safeEnd < totalDur - 0.050) && (safeEnd > safeStart + 0.20);
-  if (!needsTrim) {
-    return {
-      outputPath: inputAudioPath,
-      trimmed: false,
-      trimmedLeadSec: 0,
-      originalDuration: totalDur,
-      finalDuration: totalDur,
-      leadInSec: bounds.leadingSilence,
+      leadInSec: 0,
     };
   }
 
@@ -286,20 +285,46 @@ async function trimTtsSilence(
   const tempTrimPath = path.join(dir, `.tmp_trim_${base}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}${ext}`);
 
   const fadeSec = (microFadeMs / 1000).toFixed(3);
-  const clippedDur = Math.max(0.1, safeEnd - safeStart);
-  const fadeOutStart = Math.max(0, clippedDur - microFadeMs / 1000).toFixed(3);
+  const thresholdStr = String(noiseThreshold || "-45dB");
+  // Single-pass outer silence trim (preserves mid-sentence pauses + 45ms Khmer consonant cushion + 60ms trailing decay)
+  const baseTrimFilter = `${TTS_AUDIO_NORMALIZE_FILTER},silenceremove=start_periods=1:start_duration=0:start_threshold=${thresholdStr}:start_silence=${safeLeadInCushion.toFixed(3)},areverse,silenceremove=start_periods=1:start_duration=0:start_threshold=${thresholdStr}:start_silence=${safeLeadOutCushion.toFixed(3)},areverse,afade=t=in:st=0:d=${fadeSec}`;
+
+  // Estimate trimmed speech duration (Edge TTS pads ~0.85s outer silence) to decide single-pass combined atempo
+  const estimatedTrimmedDur = Math.max(0.25, totalDur - 0.85);
+  const wantCombinedStretch = Boolean(
+    natural1xOutPath &&
+    autoStretchTargetSec > 0 &&
+    autoStretchMaxSpeed > 1.0 &&
+    estimatedTrimmedDur / autoStretchTargetSec > 1.02
+  );
+  const combinedSpeed = wantCombinedStretch
+    ? Number(Math.min(autoStretchMaxSpeed, estimatedTrimmedDur / autoStretchTargetSec).toFixed(3))
+    : 1.0;
+  const tempNatPath = wantCombinedStretch
+    ? path.join(path.dirname(natural1xOutPath), `.tmp_nat_${base}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}${ext}`)
+    : null;
 
   const trimOk = await new Promise((resolve) => {
-    const trimArgs = [
-      "-y",
-      "-i", getSafeCliPath(inputAudioPath),
-      "-af", `${TTS_AUDIO_NORMALIZE_FILTER},atrim=start=${safeStart.toFixed(3)}:end=${safeEnd.toFixed(3)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeSec},afade=t=out:st=${fadeOutStart}:d=${fadeSec}`,
-      "-ar", "44100",
-      "-ac", "2",
-      "-c:a", "libmp3lame",
-      "-q:a", "2",
-      getSafeCliPath(tempTrimPath),
-    ];
+    const trimArgs = wantCombinedStretch
+      ? [
+          "-y",
+          "-threads", "1",
+          "-i", getSafeCliPath(inputAudioPath),
+          "-filter_complex", `[0:a]${baseTrimFilter},asplit=2[nat][pre];[pre]atempo=${combinedSpeed.toFixed(3)}[str]`,
+          "-map", "[nat]", "-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-q:a", "2", getSafeCliPath(tempNatPath),
+          "-map", "[str]", "-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-q:a", "2", getSafeCliPath(tempTrimPath),
+        ]
+      : [
+          "-y",
+          "-threads", "1",
+          "-i", getSafeCliPath(inputAudioPath),
+          "-af", baseTrimFilter,
+          "-ar", "44100",
+          "-ac", "2",
+          "-c:a", "libmp3lame",
+          "-q:a", "2",
+          getSafeCliPath(tempTrimPath),
+        ];
     const p = spawnFfmpeg(trimArgs, {
       stdio: ["ignore", "ignore", "pipe"],
       windowsHide: true,
@@ -307,7 +332,9 @@ async function trimTtsSilence(
     if (p.stderr) p.stderr.on("data", () => {});
     p.on("close", (code) => {
       try {
-        resolve(code === 0 && fs.existsSync(tempTrimPath) && fs.statSync(tempTrimPath).size >= 250);
+        const mainOk = code === 0 && fs.existsSync(tempTrimPath) && fs.statSync(tempTrimPath).size >= 250;
+        const natOk = !wantCombinedStretch || (fs.existsSync(tempNatPath) && fs.statSync(tempNatPath).size >= 250);
+        resolve(mainOk && natOk);
       } catch (_) {
         resolve(false);
       }
@@ -317,26 +344,40 @@ async function trimTtsSilence(
 
   if (!trimOk) {
     try { if (fs.existsSync(tempTrimPath)) fs.unlinkSync(tempTrimPath); } catch (_) {}
+    try { if (tempNatPath && fs.existsSync(tempNatPath)) fs.unlinkSync(tempNatPath); } catch (_) {}
     return {
       outputPath: inputAudioPath,
       trimmed: false,
+      combinedStretchApplied: false,
       trimmedLeadSec: 0,
       originalDuration: totalDur,
       finalDuration: totalDur,
-      leadInSec: bounds.leadingSilence,
+      leadInSec: 0,
     };
   }
 
   atomicReplaceFile(tempTrimPath, inputAudioPath);
+  if (wantCombinedStretch && tempNatPath) {
+    atomicReplaceFile(tempNatPath, natural1xOutPath);
+  }
 
-  const finalDuration = (await getMediaDuration(inputAudioPath)) || totalDur;
+  const finalDuration =
+    parseMp3DurationFast(inputAudioPath) ||
+    (await getMediaDuration(inputAudioPath)) ||
+    (wantCombinedStretch ? Number((estimatedTrimmedDur / combinedSpeed).toFixed(3)) : estimatedTrimmedDur);
+  const naturalDuration = wantCombinedStretch
+    ? (parseMp3DurationFast(natural1xOutPath) || (await getMediaDuration(natural1xOutPath)) || estimatedTrimmedDur)
+    : finalDuration;
   return {
     outputPath: inputAudioPath,
     trimmed: true,
-    trimmedLeadSec: safeStart,
+    combinedStretchApplied: wantCombinedStretch,
+    appliedSpeed: combinedSpeed,
+    naturalDuration,
+    trimmedLeadSec: Number(Math.max(0, totalDur - naturalDuration).toFixed(3)),
     originalDuration: totalDur,
     finalDuration,
-    leadInSec: Number(Math.max(0, bounds.leadingSilence - safeStart).toFixed(3)),
+    leadInSec: safeLeadInCushion,
   };
 }
 
@@ -1583,7 +1624,7 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
       let probedNaturalDur0 = resolveSegmentUnclampedDurationSec(seg0);
       if (boundDur0 !== null && !seg0.audioTrimmed && validSegs[0].audioPath) {
         try {
-          const realFileDur0 = await getMediaDuration(validSegs[0].audioPath);
+          const realFileDur0 = await getFastAudioDuration(validSegs[0].audioPath);
           if (Number.isFinite(realFileDur0) && realFileDur0 > 0.05) {
             const effOff0 = (rawOffset >= realFileDur0) ? 0 : Math.max(0, rawOffset);
             probedNaturalDur0 = roundSec3(Math.max(0.05, (realFileDur0 - effOff0) / relSpeed0));
@@ -1741,7 +1782,7 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
           const livePath = resolveLiveSegmentAudioPath(item);
           if (!livePath) return;
           try {
-            const probed = await getMediaDuration(livePath);
+            const probed = await getFastAudioDuration(livePath);
             if (Number.isFinite(probed) && probed > 0.05) {
               const rawOffset = typeof item.audioOffset === "number" && !isNaN(item.audioOffset) ? item.audioOffset : 0;
               const effectiveOffset = rawOffset >= probed ? 0 : Math.max(0, rawOffset);

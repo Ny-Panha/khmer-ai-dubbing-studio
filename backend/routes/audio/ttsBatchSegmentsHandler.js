@@ -32,6 +32,7 @@ const {
   buildSyncSegmentStartSec,
   persistImmediateBatchSegments,
   syncBatchMasterNarration,
+  scheduleBackgroundBatchMasterNarration,
   isSpokenSegmentUnhealthy,
   persistFinalBatchAudioStatus,
 } = require("./ttsBatchPersistence");
@@ -162,7 +163,9 @@ function shouldDisableGeminiAutoShorten(reqBody, segments, seriesMeta, isEpisode
   const explicitEnableShorten = reqBody.enableAiAutoShorten === true || reqBody.autoShortenOverflow === true;
   if (reqBody.disableAiAutoShorten === true || reqBody.enableAiAutoShorten === false) return true;
   if (reqBody.autoShortenOverflow === false || reqBody.isZeroGemini === true) return true;
-  return isZeroGeminiSource && !explicitEnableShorten;
+  if (isZeroGeminiSource && !explicitEnableShorten) return true;
+  // Default disabled on batch TTS so imported/translated episodes never waste 20-25s on Gemini auto-shorten unless explicitly opted-in.
+  return !explicitEnableShorten;
 }
 
 async function runPostTtsAutoShortenIfEnabled(updatedSegments, params) {
@@ -228,6 +231,8 @@ async function executeBatchSynthesisPipeline(params) {
   const { audioDir, cleanSeries, cleanEpisode, isEpisode } = dirCtx;
   activeBatchStages.set(batchKey, { stage: "synthesizing", total: segments.length });
 
+  const ttsBatchStart = Date.now();
+  const batchTiming = { trimMs: 0, autoStretchMs: 0, sharedCacheHits: 0 };
   let updatedSegments = await generateBatchSegmentsAudio(segments, audioDir, {
     concurrency: reqBody.concurrency ?? getConfiguredTtsConcurrency(),
     autoStretch: ctx.autoStretch,
@@ -242,31 +247,54 @@ async function executeBatchSynthesisPipeline(params) {
     deferProgressCompletion: true,
     forceRegen: Boolean(ctx.forceRegen),
     forceVoice: reqBody.forceVoice !== false,
+    _batchTiming: batchTiming,
   });
+  const ttsBatchMs = Date.now() - ttsBatchStart;
 
-  const completedCount = (updatedSegments || []).filter(
-    (s) => s && (s.audioGenerated || s.ttsStatus === "empty_text" || s.ttsStatus === "skipped_non_speech" || s._failed)
-  ).length;
-  activeBatchStages.set(batchKey, { stage: "shortening", completed: completedCount, total: segments.length });
-  publishTtsStepProgress(cleanSeries, cleanEpisode, {
-    stage: "shortening", progress: 95, current: completedCount, total: segments.length, message: "Finalizing voice segments",
-  });
-
+  const autoShortenStart = Date.now();
   const disableGeminiShorten = shouldDisableGeminiAutoShorten(reqBody, segments, seriesMeta, isEpisode, cleanEpisode);
+  if (!disableGeminiShorten) {
+    const completedCount = (updatedSegments || []).filter(
+      (s) => s && (s.audioGenerated || s.ttsStatus === "empty_text" || s.ttsStatus === "skipped_non_speech" || s._failed)
+    ).length;
+    activeBatchStages.set(batchKey, { stage: "shortening", completed: completedCount, total: segments.length });
+    publishTtsStepProgress(cleanSeries, cleanEpisode, {
+      stage: "shortening", progress: 95, current: completedCount, total: segments.length, message: "Finalizing voice segments",
+    });
+  }
   updatedSegments = await runPostTtsAutoShortenIfEnabled(updatedSegments, {
     autoStretch: ctx.autoStretch, disableGeminiShorten, batchExplicitCustom, audioDir, cleanSeries, cleanEpisode, speakerMap: ctx.speakerMap,
   });
+  const autoShortenMs = Date.now() - autoShortenStart;
 
   const failedSegments = (updatedSegments || []).filter(isSpokenSegmentUnhealthy);
   const newlySynthesizedCount = (updatedSegments || []).filter((s) => s?._wasNewlySynthesized).length;
   const reusedCount = (updatedSegments || []).filter((s) => s?.audioGenerated && !s._wasNewlySynthesized && !s._failed).length;
 
+  const persistStart = Date.now();
   await persistImmediateBatchSegments(dirCtx, updatedSegments, failedSegments.length > 0);
-  const syncRes = await syncBatchMasterNarration({
-    updatedSegments, fullAudioPath, dirCtx, forceRegen: ctx.forceRegen,
-    hasAnyFailures: failedSegments.length > 0, newlySynthesizedCount, reusedCount, batchKey, totalCount: segments.length,
-  });
-  return { updatedSegments, failedSegments, newlySynthesizedCount, reusedCount, syncRes };
+  const persistMs = Date.now() - persistStart;
+  const awaitMasterSync = reqBody.awaitMasterSync === true || reqBody.syncMasterImmediately === true;
+  const syncRes = awaitMasterSync
+    ? await syncBatchMasterNarration({
+        updatedSegments, fullAudioPath, dirCtx, forceRegen: ctx.forceRegen,
+        hasAnyFailures: failedSegments.length > 0, newlySynthesizedCount, reusedCount, batchKey, totalCount: segments.length,
+      })
+    : scheduleBackgroundBatchMasterNarration({
+        updatedSegments, fullAudioPath, relAudioUrl: params.relAudioUrl, dirCtx, forceRegen: ctx.forceRegen,
+        hasAnyFailures: failedSegments.length > 0, newlySynthesizedCount, reusedCount, batchKey, totalCount: segments.length,
+      });
+  const phaseTiming = {
+    ttsBatchMs,
+    trimMs: batchTiming.trimMs,
+    autoStretchMs: batchTiming.autoStretchMs,
+    sharedCacheHits: batchTiming.sharedCacheHits,
+    autoShortenMs,
+    persistMs,
+    masterMergeMs: syncRes.masterAudioMergeMs || 0,
+  };
+  console.log(`[TTS Batch Timing] ${cleanSeries}/${cleanEpisode || dirCtx.cleanName}: ttsBatch=${ttsBatchMs}ms (trim=${batchTiming.trimMs}ms, autoStretch=${batchTiming.autoStretchMs}ms, sharedCacheHits=${batchTiming.sharedCacheHits}), autoShorten=${autoShortenMs}ms, persist=${persistMs}ms, masterMerge=${phaseTiming.masterMergeMs}ms`);
+  return { updatedSegments, failedSegments, newlySynthesizedCount, reusedCount, syncRes, phaseTiming };
 }
 
 function buildFinalBatchResponse(params) {
@@ -289,6 +317,12 @@ function buildFinalBatchResponse(params) {
     summaryMessage: summary.summaryMessage,
     telemetry: {
       totalDurationMs: Date.now() - batchStartTime,
+      ttsBatchMs: params.phaseTiming?.ttsBatchMs ?? null,
+      trimMs: params.phaseTiming?.trimMs ?? null,
+      autoStretchMs: params.phaseTiming?.autoStretchMs ?? null,
+      sharedCacheHits: params.phaseTiming?.sharedCacheHits ?? 0,
+      autoShortenMs: params.phaseTiming?.autoShortenMs ?? null,
+      persistMs: params.phaseTiming?.persistMs ?? null,
       masterAudioMergeMs: syncRes.masterAudioMergeMs,
       totalSegmentsCount: segmentsCount,
       reusedSegmentsCount: reusedCount,
@@ -371,7 +405,7 @@ async function handleBatchSegmentsTts(req, res, ctx) {
   let result;
   try {
     result = await executeBatchSynthesisPipeline({
-      reqBody: req.body, segments, seriesMeta, seriesSpeakerMap, dirCtx, fullAudioPath, batchKey, batchExplicitCustom, ctx,
+      reqBody: req.body, segments, seriesMeta, seriesSpeakerMap, dirCtx, fullAudioPath, relAudioUrl, batchKey, batchExplicitCustom, ctx,
     });
   } finally {
     activeBatchStages.delete(batchKey);
@@ -391,6 +425,7 @@ async function handleBatchSegmentsTts(req, res, ctx) {
     updatedSegments: result.updatedSegments, summary, batchStartTime,
     segmentsCount: segments.length, reusedCount: result.reusedCount,
     newlySynthesizedCount: result.newlySynthesizedCount, syncRes: result.syncRes,
+    phaseTiming: result.phaseTiming,
   }));
 }
 

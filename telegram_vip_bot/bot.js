@@ -203,9 +203,18 @@ async function syncBotMenuCommands() {
       if (meInfo?.username) UI_CONFIG.botUsername = meInfo.username;
     }
     await bot.setMyCommands(DEFAULT_MENU_COMMANDS, { scope: { type: 'default' } });
-    if (ADMIN_CHAT_ID && /^\d+$/.test(ADMIN_CHAT_ID)) {
-      await bot.setMyCommands(ADMIN_MENU_COMMANDS, { scope: { type: 'chat', chat_id: ADMIN_CHAT_ID } });
+    const adminChatIds = new Set(
+      [...ADMIN_ID_SET].filter(id => /^-?\d+$/.test(id))
+    );
+    if (ADMIN_CHAT_ID && /^-?\d+$/.test(ADMIN_CHAT_ID)) {
+      adminChatIds.add(ADMIN_CHAT_ID);
     }
+    await Promise.all(
+      [...adminChatIds].map(chatId =>
+        bot.setMyCommands(ADMIN_MENU_COMMANDS, { scope: { type: 'chat', chat_id: chatId } })
+          .catch(err => console.warn(`[MENU] Failed to sync admin menu for chat ${chatId}:`, err.message))
+      )
+    );
     if (WEBAPP_URL && typeof bot.setChatMenuButton === 'function') {
       await bot.setChatMenuButton({
         menu_button: {

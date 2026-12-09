@@ -14,13 +14,36 @@ import {
 import BottomSheet from './BottomSheet';
 import { apiFetch, formatDisplayDate, haptic, initialsFromName } from '../utils/telegram';
 
+const memberDateFormatter = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Phnom_Penh',
+  day: '2-digit',
+  month: '2-digit',
+  year: 'numeric'
+});
+const memberShortDateFormatter = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Phnom_Penh',
+  day: '2-digit',
+  month: '2-digit'
+});
+
+function formatMemberDate(value, short = false) {
+  if (!value) return 'មិនមាន';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'មិនមាន';
+  return (short ? memberShortDateFormatter : memberDateFormatter).format(date);
+}
+
 export default function AdminMembersTab({
   initData,
   members,
   filter,
   search,
+  advancedFilters,
+  joinDatePreset,
   onFilterChange,
   onSearchChange,
+  onAdvancedFiltersChange,
+  onJoinDatePresetChange,
   onOpenAddNew,
   onRefresh,
   onShowToast,
@@ -161,6 +184,18 @@ export default function AdminMembersTab({
     { id: 'expiring_soon', label: 'ជិតផុត' },
     { id: 'expired', label: 'ផុតកំណត់' }
   ];
+  const joinDateFilters = [
+    { id: 'all', label: 'ទាំងអស់' },
+    { id: 'today', label: 'ថ្ងៃនេះ' },
+    { id: 'last7days', label: '7 ថ្ងៃ' },
+    { id: 'thisMonth', label: 'ខែនេះ' },
+    { id: 'custom', label: 'ជ្រើសថ្ងៃ' }
+  ];
+
+  const handleJoinDatePresetChange = preset => {
+    haptic('light');
+    onJoinDatePresetChange(preset);
+  };
 
   return (
     <div className="space-y-3.5">
@@ -216,9 +251,84 @@ export default function AdminMembersTab({
         })}
       </div>
 
-      <div className="flex items-center justify-between px-1 text-xs text-zinc-500">
-        <span>សមាជិក {members.length} នាក់</span>
-        <span>ចុចលើសមាជិកដើម្បីកែប្រែ</span>
+      <div
+        role="group"
+        aria-label="តម្រងតាមថ្ងៃចូល"
+        className="no-scrollbar -mx-1 flex flex-nowrap gap-1.5 overflow-x-auto px-1 pb-1"
+      >
+        {joinDateFilters.map(preset => {
+          const active = joinDatePreset === preset.id;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => handleJoinDatePresetChange(preset.id)}
+              className={`h-8 shrink-0 whitespace-nowrap rounded-full border px-3 text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#E5B84B] ${
+                active
+                  ? 'border-[#E5B84B]/35 bg-[#E5B84B]/[0.1] text-[#E5B84B]'
+                  : 'border-white/[0.08] bg-[#161618] text-zinc-400 active:bg-white/[0.08]'
+              }`}
+            >
+              {preset.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {joinDatePreset === 'custom' && (
+        <div className="flex items-end gap-2 px-1">
+          <label className="min-w-0 flex-1 space-y-1 text-[11px] text-zinc-400">
+            <span className="block">ពីថ្ងៃ</span>
+            <input
+              type="date"
+              value={advancedFilters.from}
+              onChange={event => onAdvancedFiltersChange(current => ({
+                ...current,
+                from: event.target.value
+              }))}
+              className="h-9 w-full min-w-0 rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-2 text-xs text-zinc-200 [color-scheme:dark] outline-none focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+            />
+          </label>
+          <label className="min-w-0 flex-1 space-y-1 text-[11px] text-zinc-400">
+            <span className="block">ដល់ថ្ងៃ</span>
+            <input
+              type="date"
+              value={advancedFilters.to}
+              onChange={event => onAdvancedFiltersChange(current => ({
+                ...current,
+                to: event.target.value
+              }))}
+              className="h-9 w-full min-w-0 rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-2 text-xs text-zinc-200 [color-scheme:dark] outline-none focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+            />
+          </label>
+          <button
+            type="button"
+            aria-label="សម្អាតថ្ងៃចូល"
+            onClick={() => handleJoinDatePresetChange('all')}
+            className="inline-flex h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium text-zinc-400 outline-none active:bg-white/[0.06] focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+          >
+            <X size={14} />
+            <span>សម្អាត</span>
+          </button>
+        </div>
+      )}
+
+      <div className="flex items-center justify-between gap-2 px-1">
+        <span className="shrink-0 text-xs text-zinc-500">សមាជិក {members.length} នាក់</span>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            aria-label={advancedFilters.sort === 'newest' ? 'តម្រៀបចូលថ្មីមុន' : 'តម្រៀបជិតផុតមុន'}
+            onClick={() => onAdvancedFiltersChange(current => ({
+              ...current,
+              sort: current.sort === 'newest' ? 'soonest' : 'newest'
+            }))}
+            className="shrink-0 rounded-lg border border-white/[0.08] bg-[#161618] px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 outline-none active:bg-white/[0.08] focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+          >
+            {advancedFilters.sort === 'newest' ? 'ចូលថ្មី ↓' : 'ជិតផុត ↑'}
+          </button>
+        </div>
       </div>
 
       {/* True iOS Grouped Inset List (Zero Card Bloat) */}
@@ -250,7 +360,7 @@ export default function AdminMembersTab({
                 key={m.userId}
                 type="button"
                 onClick={() => openDetail(m)}
-                className="flex min-h-[62px] w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors active:bg-white/[0.04]"
+                className="flex min-h-[72px] w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors active:bg-white/[0.04] sm:min-h-[62px]"
               >
                 <div className="relative grid h-10 w-10 shrink-0 place-items-center rounded-full bg-white/[0.07] text-xs font-semibold text-zinc-200">
                   {initialsFromName(m.name, m.userId)}
@@ -261,8 +371,16 @@ export default function AdminMembersTab({
                   <div className="truncate text-[14.5px] font-semibold text-[#F4F4F5]">
                     {m.name || `User ${m.userId}`}
                   </div>
-                  <div className="mt-0.5 truncate text-xs text-zinc-500">
-                    {m.username ? `@${m.username}` : `ID ${m.userId}`} • {formatDisplayDate(m.expiresAt)}
+                  <div className="mt-0.5 text-[11px] leading-4 text-zinc-500 sm:truncate sm:text-xs">
+                    <span className="block truncate sm:hidden">
+                      {m.username ? `@${m.username}` : `ID ${m.userId}`}
+                    </span>
+                    <span className="block whitespace-nowrap sm:hidden">
+                      ចូល {formatMemberDate(m.joinedAt, true)} • ផុត {formatMemberDate(m.expiresAt, true)}
+                    </span>
+                    <span className="hidden sm:inline">
+                      {m.username ? `@${m.username}` : `ID ${m.userId}`} • ចូល {m.joinedAtFormatted || formatMemberDate(m.joinedAt)} • ផុត {formatMemberDate(m.expiresAt)}
+                    </span>
                   </div>
                 </div>
 

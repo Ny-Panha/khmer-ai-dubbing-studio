@@ -26,11 +26,24 @@ const {
   scheduleBackgroundMasterResync,
 } = require("./singleSegmentMasterSync");
 
+function mergeVerifiedVoiceVariants(existingVariants, updatedVariants) {
+  const merged = { ...(existingVariants || {}) };
+  for (const [voiceId, updatedVariant] of Object.entries(updatedVariants || {})) {
+    const existingVariant = merged[voiceId];
+    if (existingVariant?.provenanceVerified === true && updatedVariant?.provenanceVerified !== true) {
+      continue;
+    }
+    merged[voiceId] = { ...(existingVariant || {}), ...updatedVariant };
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
 function mergeUpdatedSingleSegment(existingSeg, updatedSegment, resolvedVoiceMeta) {
   const preservedTrimmed = Boolean(updatedSegment.audioTrimmed || updatedSegment.userTrimmed);
-  const mergedVoiceVariants = (existingSeg?.voiceAudioVariants || updatedSegment?.voiceAudioVariants)
-    ? { ...(existingSeg?.voiceAudioVariants || {}), ...(updatedSegment?.voiceAudioVariants || {}) }
-    : undefined;
+  const mergedVoiceVariants = mergeVerifiedVoiceVariants(
+    existingSeg?.voiceAudioVariants,
+    updatedSegment?.voiceAudioVariants
+  );
   const mergedDeliveryVariants = (existingSeg?.deliveryVariants || updatedSegment?.deliveryVariants)
     ? { ...(existingSeg?.deliveryVariants || {}), ...(updatedSegment?.deliveryVariants || {}) }
     : undefined;

@@ -78,6 +78,92 @@ function isSegmentReadyForMasterSync(s) {
   return Boolean(s.audioPath && s.ttsStatus !== "empty_text" && fs.existsSync(s.audioPath));
 }
 
+const pendingBatchMasterSyncs = new Map();
+const latestQueuedMasterSyncToken = new Map();
+let masterSyncSeq = 0;
+
+function buildBatchMasterSyncKey(seriesId, episodeId) {
+  return `${String(seriesId || "default")}:${String(episodeId || "single")}`;
+}
+
+async function awaitPendingBatchMasterSync(seriesId, episodeId) {
+  const key = buildBatchMasterSyncKey(seriesId, episodeId);
+  const pending = pendingBatchMasterSyncs.get(key);
+  if (pending) {
+    try {
+      await pending;
+    } catch (_) {}
+  }
+}
+
+function enqueueBackgroundMasterSync(seriesId, episodeId, taskFn) {
+  const key = buildBatchMasterSyncKey(seriesId, episodeId);
+  const myToken = ++masterSyncSeq;
+  latestQueuedMasterSyncToken.set(key, myToken);
+  const prevPromise = pendingBatchMasterSyncs.get(key) || Promise.resolve();
+  const bgPromise = prevPromise
+    .catch(() => {})
+    .then(async () => {
+      if (latestQueuedMasterSyncToken.get(key) !== myToken) {
+        return;
+      }
+      await taskFn();
+    })
+    .finally(() => {
+      if (pendingBatchMasterSyncs.get(key) === bgPromise) {
+        pendingBatchMasterSyncs.delete(key);
+      }
+      if (latestQueuedMasterSyncToken.get(key) === myToken) {
+        latestQueuedMasterSyncToken.delete(key);
+      }
+    });
+  pendingBatchMasterSyncs.set(key, bgPromise);
+  return bgPromise;
+}
+
+function scheduleBackgroundBatchMasterNarration(params) {
+  const { updatedSegments, fullAudioPath, relAudioUrl, dirCtx, forceRegen, hasAnyFailures, newlySynthesizedCount, reusedCount, batchKey, totalCount } = params;
+  const { cleanSeries, cleanEpisode, isEpisode } = dirCtx;
+  const syncSegments = updatedSegments.filter(isSegmentReadyForMasterSync).map((s, idx) => ({
+    ...s,
+    audioPath: s.audioPath,
+    startSec: buildSyncSegmentStartSec(s, idx),
+  }));
+  const currentMasterSig = computeMasterAudioSignature(syncSegments);
+  const recordedMasterSig = readRecordedMasterSignature(fullAudioPath, isEpisode, cleanSeries, cleanEpisode);
+  const isMasterSigValid = Boolean(currentMasterSig && recordedMasterSig === currentMasterSig);
+
+  if (!forceRegen && !hasAnyFailures && newlySynthesizedCount === 0 && fs.existsSync(fullAudioPath) && fs.statSync(fullAudioPath).size > 1000 && isMasterSigValid) {
+    console.log(`[TTS] ⚡ Master Audio Signature matched (${currentMasterSig.substring(0, 8)}) and all ${reusedCount} clips verified. Skipping redundant master audio merge.`);
+    return { narrationSynced: true, masterAudioMergeMs: 0, currentMasterSig, backgroundPending: false };
+  }
+  if (syncSegments.length === 0) {
+    return { narrationSynced: false, masterAudioMergeMs: 0, currentMasterSig, backgroundPending: false };
+  }
+
+  enqueueBackgroundMasterSync(cleanSeries, cleanEpisode, async () => {
+    const mergeStart = Date.now();
+    try {
+      await createSynchronizedNarrationAudio(syncSegments, fullAudioPath);
+      const narrationSynced = fs.existsSync(fullAudioPath);
+      if (narrationSynced && currentMasterSig) {
+        try {
+          fs.writeFileSync(`${fullAudioPath}.sig`, currentMasterSig, "utf8");
+        } catch (_err) {}
+      }
+      await persistFinalBatchAudioStatus(dirCtx, updatedSegments, fullAudioPath, relAudioUrl, {
+        hasAnyFailures,
+        narrationSynced,
+        currentMasterSig,
+      });
+      console.log(`[TTS] 🎙️ Background batch master narration synced for ${cleanSeries}/${cleanEpisode || dirCtx.cleanName} in ${Date.now() - mergeStart}ms`);
+    } catch (syncErr) {
+      console.warn("[TTS] Background batch master narration warning:", syncErr.message);
+    }
+  });
+  return { narrationSynced: false, masterAudioMergeMs: 0, currentMasterSig, backgroundPending: true };
+}
+
 async function syncBatchMasterNarration(params) {
   const { updatedSegments, fullAudioPath, dirCtx, forceRegen, hasAnyFailures, newlySynthesizedCount, reusedCount, batchKey, totalCount } = params;
   const { cleanSeries, cleanEpisode, isEpisode } = dirCtx;
@@ -156,7 +242,7 @@ function applyFinalBatchMetadataToEpisode(targetEp, updatedSegments, fullAudioPa
   if (narrationSynced && currentMasterSig) targetEp.masterAudioSignature = currentMasterSig;
   const hasRemainingOutdated = Array.isArray(targetEp.scriptData?.segments) &&
     targetEp.scriptData.segments.some(isSpokenSegmentUnhealthy);
-  targetEp.audioOutdated = !(narrationSynced && !hasRemainingOutdated && !hasAnyFailures);
+  targetEp.audioOutdated = Boolean(hasRemainingOutdated || hasAnyFailures);
 
   // Guard double invalidation when already invalidated immediately after segment persistence
   if (targetEp.renderedVideo !== null) {
@@ -192,6 +278,9 @@ module.exports = {
   buildSyncSegmentStartSec,
   persistImmediateBatchSegments,
   syncBatchMasterNarration,
+  scheduleBackgroundBatchMasterNarration,
+  enqueueBackgroundMasterSync,
+  awaitPendingBatchMasterSync,
   isSpokenSegmentUnhealthy,
   persistFinalBatchAudioStatus,
 };

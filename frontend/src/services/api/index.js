@@ -9,4 +9,5 @@ export * from './jobsApi.js';
 export * from './subtitlesApi.js';
 export * from './audioApi.js';
 export * from './mediaApi.js';
+export * from './downloadApi.js';
 

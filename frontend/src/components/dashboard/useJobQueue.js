@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   fetchJobsListApi,
   pauseJobApi,
@@ -349,8 +349,8 @@ export function useJobQueue(options = {}) {
     }
   };
 
-  // Filtered & Searched jobs
-  const filteredJobs = jobs.filter((job) => {
+  // Filtered & Searched jobs (memoized to prevent Context re-render storms)
+  const filteredJobs = useMemo(() => jobs.filter((job) => {
     // Status filter
     if (filter !== 'all') {
       if (String(job.status).toLowerCase() !== filter.toLowerCase()) {
@@ -369,11 +369,11 @@ export function useJobQueue(options = {}) {
       }
     }
     return true;
-  });
+  }), [jobs, filter, searchTerm]);
 
   const clearError = useCallback(() => setError(null), []);
 
-  return {
+  return useMemo(() => ({
     jobs: filteredJobs,
     allJobsCount: jobs.length,
     stats,
@@ -392,6 +392,19 @@ export function useJobQueue(options = {}) {
     retryJob,
     cancelJob,
     refreshJobs,
-  };
+  }), [
+    filteredJobs,
+    jobs.length,
+    stats,
+    filter,
+    searchTerm,
+    isLoading,
+    error,
+    clearError,
+    connectionMode,
+    isConnected,
+    actionInProgress,
+    refreshJobs,
+  ]);
 }
 

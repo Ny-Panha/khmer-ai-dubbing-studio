@@ -95,6 +95,7 @@ export function isVerifiedVoiceVariantHit(
     effectConfig = null,
     autoStretch,
     appliedSpeed,
+    slotStartSec,
     slotEndSec,
   } = {}
 ) {
@@ -122,31 +123,58 @@ export function isVerifiedVoiceVariantHit(
   if (normalizeVoiceSpeedKey(variant.speed) !== normalizeVoiceSpeedKey(speed)) {
     return false;
   }
-  if (autoStretch !== undefined && Boolean(variant.autoStretch) !== Boolean(autoStretch)) {
-    return false;
-  }
-  if (
-    autoStretch === true &&
-    (
-      variant.appliedSpeed === undefined ||
-      variant.appliedSpeed === null ||
-      variant.appliedSpeed === '' ||
-      !Number.isFinite(Number(variant.appliedSpeed))
-    )
-  ) {
+  if (autoStretch === true) {
+    const rawVariantSpeed = variant.appliedSpeed || variant.audioFileSpeed || 1;
+    const parsedVariantSpeed = Number(rawVariantSpeed);
+    const variantSpeed = Number.isFinite(parsedVariantSpeed) ? parsedVariantSpeed : 1;
+    const hasFittedMetadata =
+      variant.autoStretch === true ||
+      variant.autoFitted === true ||
+      variant.autoStretched === true ||
+      variantSpeed > 1.001;
+    const startSec = slotStartSec !== undefined && slotStartSec !== null && slotStartSec !== ''
+      ? Number(slotStartSec)
+      : Number(variant.audioStartSec);
+    const endSec = Number(slotEndSec);
+    const slotDuration = Number.isFinite(startSec) && Number.isFinite(endSec)
+      ? endSec - startSec
+      : NaN;
+    const audioStartSec = Number(variant.audioStartSec);
+    const audioEndSec = Number(variant.audioEndSec);
+    const recordedDuration = variant.audioDurationSec ?? variant.finalAudioDuration;
+    const parsedRecordedDuration = Number(recordedDuration);
+    const boundedDuration = Number.isFinite(audioStartSec) && Number.isFinite(audioEndSec)
+      ? audioEndSec - audioStartSec
+      : NaN;
+    const audioDuration = Number.isFinite(parsedRecordedDuration) && parsedRecordedDuration > 0
+      ? parsedRecordedDuration
+      : boundedDuration;
+    const durationFitsWithTolerance =
+      Number.isFinite(slotDuration) &&
+      slotDuration > 0 &&
+      Number.isFinite(audioDuration) &&
+      audioDuration <= slotDuration + 0.4;
+    const isClearlyUnstretched =
+      variant.autoStretch !== true &&
+      variant.autoFitted !== true &&
+      variant.autoStretched !== true &&
+      variantSpeed <= 1.001;
+    const significantlyOverflows =
+      Number.isFinite(slotDuration) &&
+      slotDuration > 0 &&
+      Number.isFinite(audioDuration) &&
+      audioDuration > slotDuration + 0.5;
+
+    if (!hasFittedMetadata && !durationFitsWithTolerance && isClearlyUnstretched && significantlyOverflows) {
+      return false;
+    }
+  } else if (autoStretch !== undefined && Boolean(variant.autoStretch) !== Boolean(autoStretch)) {
     return false;
   }
   if (
     appliedSpeed !== undefined &&
     normalizeVoiceSpeedKey(variant.appliedSpeed) !== normalizeVoiceSpeedKey(appliedSpeed)
   ) {
-    return false;
-  }
-  const hasSlotEnd = slotEndSec !== undefined && slotEndSec !== null &&
-    slotEndSec !== '' && Number.isFinite(Number(slotEndSec));
-  const hasVariantEnd = variant.audioEndSec !== undefined && variant.audioEndSec !== null &&
-    variant.audioEndSec !== '' && Number.isFinite(Number(variant.audioEndSec));
-  if (autoStretch === true && hasSlotEnd && hasVariantEnd && Number(variant.audioEndSec) > Number(slotEndSec) + 0.001) {
     return false;
   }
   if (String(variant.pitch || '+0Hz') !== String(pitch || '+0Hz')) {
@@ -180,6 +208,13 @@ export function isVerifiedSegmentAudioForVoice(seg, targetVoiceId) {
   if (!isFilenameCompatibleWithVoice(seg.audioFile || seg.audioPath || seg.audioUrl, targetVoiceId)) return false;
   if (seg.rawAudioPath && !isFilenameCompatibleWithVoice(seg.rawAudioPath, targetVoiceId)) return false;
   return true;
+}
+
+export function isAlreadyVerifiedSameVoice(seg, currentVoiceId, targetVoiceId) {
+  if (currentVoiceId !== targetVoiceId || seg?.audioOutdated) return false;
+  if (!isVerifiedSegmentAudioForVoice(seg, targetVoiceId)) return false;
+  const readyStatuses = new Set(['ready', 'voice_updated']);
+  return readyStatuses.has(seg.textStatus) || seg.ttsStatus === 'ready' || !seg.textStatus;
 }
 
 export function isPreBakedThoughtAudioRef(ref) {

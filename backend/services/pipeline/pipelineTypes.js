@@ -140,6 +140,7 @@ function createCanonicalSegment(raw = {}, index = 0, defaultMode = GENERATION_MO
     startTime: formatSecondsToTimecode(startSec),
     endTime: formatSecondsToTimecode(endSec),
     duration,
+    ...(raw.source ? { source: raw.source } : {}),
     originalChineseText,
     originalText: originalChineseText,
     original: originalChineseText,

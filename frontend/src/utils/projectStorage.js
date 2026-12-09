@@ -1235,6 +1235,9 @@ export function saveSeriesList(seriesList) {
   try {
     const optimized = createStorageOptimizedSeriesList(seriesList);
     const serialized = JSON.stringify(optimized);
+    if (serialized === cachedRawSeriesString) {
+      return;
+    }
     if (serialized.length > 1200000) {
       const quotaErr = new Error('Payload exceeds safe localStorage budget');
       quotaErr.name = 'QuotaExceededError';
@@ -1403,9 +1406,23 @@ export async function restorePendingEpisodeSyncs() {
     if (!raw) continue;
     try {
       const payload = JSON.parse(raw);
+      if (/^series_\d+$/.test(String(payload?.id || ''))) {
+        const eps = Array.isArray(payload?.episodes) ? payload.episodes : [];
+        const hasRealData = eps.some(
+          (ep) => Boolean(ep?.hasVideo || ep?.video || ep?.videoFile || ep?.scriptData?.segments?.length)
+        );
+        if (!hasRealData) {
+          if (sessionStorage.getItem(key) === raw) sessionStorage.removeItem(key);
+          continue;
+        }
+      }
       await syncSeriesApi(payload);
       if (sessionStorage.getItem(key) === raw) sessionStorage.removeItem(key);
     } catch (err) {
+      if (err?.status === 410 || /has been deleted/i.test(String(err?.message || ''))) {
+        if (sessionStorage.getItem(key) === raw) sessionStorage.removeItem(key);
+        continue;
+      }
       surfaceSyncFailureToast(err);
     }
   }
@@ -1495,6 +1512,14 @@ async function runCoalescedSeriesSync(seriesId) {
 export function syncSeriesToBackend(series, changedEpisode = null) {
   if (!series?.id) return;
   const sid = String(series.id);
+  // Never POST /sync for an empty unsaved local placeholder series (series_<timestamp>)
+  if (/^series_\d+$/.test(sid)) {
+    const eps = Array.isArray(series.episodes) ? series.episodes : [];
+    const hasAnyRealMediaOrScript = eps.some(
+      (ep) => Boolean(ep?.hasVideo || ep?.video || ep?.videoFile || ep?.scriptData?.segments?.length)
+    );
+    if (!hasAnyRealMediaOrScript) return;
+  }
   let entry = pendingSeriesSyncState.get(sid);
   if (!entry) {
     entry = { latestSeries: null, timer: null, inFlight: false, changedEpisodes: new Map() };
@@ -2326,10 +2351,15 @@ export function deleteEpisodeFromSeries(seriesId, episodeId) {
   list[sIdx] = series;
   saveSeriesList(list);
 
-  // Background sync delete on backend (DELETE endpoint persists deletion directly without clobbering series.json)
-  try {
-    deleteEpisodeApi(series.id, episodeId).catch(() => {});
-  } catch (_) {}
+  // Background sync delete on backend (skip for unsaved local placeholder series_<timestamp>)
+  const isLocalPlaceholder =
+    /^series_\d+$/.test(String(series.id || '')) &&
+    !(series.episodes || []).some((ep) => Boolean(ep?.isSummary || ep?.hasVideo || ep?.video || ep?.videoFile));
+  if (!isLocalPlaceholder) {
+    try {
+      deleteEpisodeApi(series.id, episodeId).catch(() => {});
+    } catch (_) {}
+  }
 
   return true;
 }

@@ -9,110 +9,50 @@ const ADMIN_USER = { id: 900001, first_name: 'Nha', last_name: 'Panha', username
 const GUEST_USER = { id: 200002, first_name: 'Dara', last_name: 'VIP', username: 'dara_user' };
 
 function createTempPreviewDb() {
+  const sourceDbPath = path.resolve(
+    process.env.PREVIEW_DB_PATH || path.join(__dirname, 'data', 'db.json')
+  );
+  if (!fs.existsSync(sourceDbPath)) {
+    throw new Error(`Local database not found: ${sourceDbPath}`);
+  }
+
+  const sourceData = fs.readFileSync(sourceDbPath, 'utf8');
+  let snapshot;
+  try {
+    snapshot = JSON.parse(sourceData);
+  } catch (err) {
+    throw new Error(`Local database is not valid JSON: ${err.message}`);
+  }
+  if (
+    !snapshot ||
+    typeof snapshot !== 'object' ||
+    Array.isArray(snapshot) ||
+    !snapshot.users ||
+    typeof snapshot.users !== 'object' ||
+    Array.isArray(snapshot.users) ||
+    !snapshot.payments ||
+    typeof snapshot.payments !== 'object' ||
+    Array.isArray(snapshot.payments)
+  ) {
+    throw new Error('Local database must contain users and payments objects.');
+  }
+
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dt-webapp-preview-'));
-  process.env.DB_PATH = path.join(dir, 'preview-db.json');
-  const db = require('./db');
-  db.initDB();
+  const previewDbPath = path.join(dir, 'preview-db.json');
+  try {
+    fs.writeFileSync(previewDbPath, sourceData, 'utf8');
+    process.env.DB_PATH = previewDbPath;
+    const db = require('./db');
+    db.initDB();
 
-  const now = Date.now();
-  const day = 86400000;
-
-  db.saveUser({
-    userId: '200002',
-    name: 'Sok Dara',
-    username: 'dara_user',
-    status: 'active',
-    planId: '1m',
-    planName: 'Dragon Town VIP — 1 ខែ',
-    planDays: 30,
-    joinedAt: new Date(now - 14 * day).toISOString(),
-    expiresAt: new Date(now + 16 * day).toISOString(),
-    note: 'បង់ ABA $1.00'
-  });
-
-  db.saveUser({
-    userId: '300003',
-    name: 'Chantha Meas',
-    username: 'chantha_vip',
-    status: 'active',
-    planId: '3m',
-    planName: 'Dragon Town VIP — 3 ខែ',
-    planDays: 90,
-    joinedAt: new Date(now - 88 * day).toISOString(),
-    expiresAt: new Date(now + 2 * day).toISOString(),
-    note: 'ជិតផុតកំណត់'
-  });
-
-  db.saveUser({
-    userId: '400004',
-    name: 'Vanna Kim',
-    username: 'vanna_k',
-    status: 'expired',
-    planId: '1m',
-    planName: 'Dragon Town VIP — 1 ខែ',
-    planDays: 30,
-    joinedAt: new Date(now - 35 * day).toISOString(),
-    expiresAt: new Date(now - 5 * day).toISOString()
-  });
-
-  db.savePendingPayment({
-    id: 'pay_preview_1',
-    userId: '500005',
-    name: 'Rithy Pich',
-    username: 'rithy_p',
-    planId: '3m',
-    planTitle: 'Dragon Town VIP — 3 ខែ',
-    planDays: 90,
-    planPriceUsd: '2.50',
-    transactionId: 'KHQR88221199',
-    imageHash: 'a'.repeat(64),
-    photoFileId: 'mock_photo_1',
-    fileUniqueId: 'mock_unique_1'
-  });
-
-  db.savePendingPayment({
-    id: 'pay_preview_2',
-    userId: '600006',
-    name: 'Srey Leak',
-    username: 'sreyleak',
-    planId: '1m',
-    planTitle: 'Dragon Town VIP — 1 ខែ',
-    planDays: 30,
-    planPriceUsd: '1.00',
-    transactionId: 'ABA44556677',
-    imageHash: 'b'.repeat(64),
-    photoFileId: 'mock_photo_2',
-    fileUniqueId: 'mock_unique_2'
-  });
-  db.updatePayment('pay_preview_2', { status: 'approved', approvedPlanId: '1m', approvedDays: 30 });
-
-  db.appendActivityLog({
-    type: 'approve_payment',
-    actorId: String(ADMIN_USER.id),
-    actorName: 'Nha Panha',
-    targetUserId: '600006',
-    targetName: 'Srey Leak',
-    summary: 'Approve វិក្កយបត្រ 1 ខែ ($1.00) របស់ Srey Leak'
-  });
-
-  db.addCatalogItem({
-    title: 'Battle Through The Heavens (ភាគថ្មី)',
-    genre: 'Anime',
-    episodesCount: 'EP 1 - 125',
-    quality: 'Full HD'
-  });
-
-  db.addCatalogItem({
-    title: 'Soul Land II: The Peerless Tang Clan',
-    genre: 'Anime',
-    episodesCount: 'EP 1 - 80',
-    quality: '1080p'
-  });
-
-  return {
-    db,
-    cleanup: () => fs.rmSync(dir, { recursive: true, force: true })
-  };
+    return {
+      db,
+      cleanup: () => fs.rmSync(dir, { recursive: true, force: true })
+    };
+  } catch (err) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 async function start() {
@@ -159,13 +99,22 @@ async function start() {
 
   const nowSec = Math.floor(Date.now() / 1000);
   const adminInit = signTelegramInitData({ auth_date: nowSec, user: ADMIN_USER }, PREVIEW_BOT_TOKEN);
-  const guestInit = signTelegramInitData({ auth_date: nowSec, user: GUEST_USER }, PREVIEW_BOT_TOKEN);
+  let guestUserId = GUEST_USER.id;
+  while (guestUserId === ADMIN_USER.id || ctx.db.getUser(guestUserId)) {
+    guestUserId++;
+  }
+  const guestInit = signTelegramInitData({
+    auth_date: nowSec,
+    user: { ...GUEST_USER, id: guestUserId }
+  }, PREVIEW_BOT_TOKEN);
 
   const adminUrl = `http://127.0.0.1:${PREVIEW_PORT}/#${new URLSearchParams({ tgWebAppData: adminInit }).toString()}`;
   const guestUrl = `http://127.0.0.1:${PREVIEW_PORT}/#${new URLSearchParams({ tgWebAppData: guestInit }).toString()}`;
 
   console.log('\n====================================================');
-  console.log(' Dragon Town VIP — Local UI Preview (Safe Temp DB)');
+  console.log(' Dragon Town VIP — Local UI Preview (Database Snapshot)');
+  console.log(` Source: ${path.resolve(process.env.PREVIEW_DB_PATH || path.join(__dirname, 'data', 'db.json'))}`);
+  console.log(' Preview actions only affect a temporary copy; the source database stays unchanged.');
   console.log('====================================================');
   console.log('\n[1] Admin View (Open in Chrome/Edge, F12 -> Mobile view):');
   console.log(adminUrl);

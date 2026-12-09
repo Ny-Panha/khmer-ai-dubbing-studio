@@ -237,7 +237,7 @@ export default function LogoOverlay({
         onMouseDown={handleLogoMouseDown}
         title="ចុច (Click) ប្តូរទីតាំង ឬអូស (Drag) ដាក់កន្លែងណាក៏បាន (Free Move)"
       >
-        <img src={logoImage} alt="Watermark Logo" draggable={false} />
+        <img src={logoImage} alt="Watermark Logo" draggable={false} loading="lazy" decoding="async" />
 
         {/* Real-time coordinates pill while dragging */}
         {isThisDragged && liveCoords && (

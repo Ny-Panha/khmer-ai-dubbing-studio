@@ -2,9 +2,9 @@ import React, { useState, useEffect, useRef, useCallback, useTransition } from '
 import {
   Plus, Trash2, Edit2, CheckCircle2,
   Clock, BookOpen, Layers, Check, Scissors, Loader2,
-  ChevronDown, ChevronRight
+  ChevronDown, ChevronRight, FileText
 } from 'lucide-react';
-import { splitVideoEpisodesApi } from '../../services/api';
+import { splitVideoEpisodesApi, importFullSrtSplitApi } from '../../services/api';
 import { formatTimecode } from '../../utils/timestampUtils';
 import { isCorruptedOrMojibakeTitle } from '../../utils/projectStorage';
 import { DubbingStepButton } from '../../features/dubbing-runner';
@@ -54,7 +54,9 @@ export default function EpisodesTab({
   const [replaceEpisodes, setReplaceEpisodes] = useState(false); // default: false (append, never silent replace)
   const [isSplitting, setIsSplitting] = useState(false);
   const [splitError, setSplitError] = useState(null);
-  const [splitNotice, setSplitNotice] = useState(null); // { type: 'success', text } inline banner after split
+  const [splitNotice, setSplitNotice] = useState(null); // { type: 'success' | 'error', text } inline banner after split
+  const [isSplittingFullSrt, setIsSplittingFullSrt] = useState(false);
+  const fullSrtInputRef = useRef(null);
   const [isGlossaryExpanded, setIsGlossaryExpanded] = useState(false);
   const [showNewSeriesModal, setShowNewSeriesModal] = useState(false);
   const [newSeriesTitle, setNewSeriesTitle] = useState('');
@@ -230,6 +232,36 @@ export default function EpisodesTab({
       setSplitError(err.message || 'កាត់បំបែកវីដេអូបរាជ័យ');
     } finally {
       setIsSplitting(false);
+    }
+  };
+
+  const handleImportFullSrtToEpisodes = async (file) => {
+    if (!file) return;
+    try {
+      setIsSplittingFullSrt(true);
+      setSplitNotice(null);
+      const fileContent = await file.text();
+      const targetSeriesId = activeSeries?.id || seriesId || 'drama_project';
+      const res = await importFullSrtSplitApi({
+        fileContent,
+        seriesId: targetSeriesId,
+        importMode: 'auto',
+      });
+      if (typeof onRefreshSeries === 'function') {
+        try { await onRefreshSeries(); } catch (refreshErr) { console.warn('[EpisodesTab] refresh after full SRT split failed:', refreshErr); }
+      }
+      setSplitNotice({
+        type: 'success',
+        text: `✅ ${res?.message || `កាត់ & Import Full .SRT ចូល ${res?.updatedCount || 0} ភាគជោគជ័យ!`}`,
+      });
+    } catch (err) {
+      console.error('[EpisodesTab] Full SRT split failed:', err);
+      setSplitNotice({
+        type: 'error',
+        text: `❌ ${err.message || 'Auto-Split Full .SRT បរាជ័យ'}`,
+      });
+    } finally {
+      setIsSplittingFullSrt(false);
     }
   };
 
@@ -514,7 +546,41 @@ export default function EpisodesTab({
             បញ្ជីភាគ ({episodes.length})
           </span>
 
-          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+            <input
+              ref={fullSrtInputRef}
+              type="file"
+              accept=".srt"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) handleImportFullSrtToEpisodes(file);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              data-testid="btn-episodes-import-full-srt"
+              disabled={isSplittingFullSrt || episodes.length === 0}
+              onClick={() => fullSrtInputRef.current?.click()}
+              className="btn-secondary"
+              style={{
+                minHeight: 28,
+                padding: '3px 9px',
+                fontSize: '0.72rem',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                color: '#FBBF24',
+                borderColor: 'rgba(251, 191, 36, 0.35)',
+                cursor: (isSplittingFullSrt || episodes.length === 0) ? 'not-allowed' : 'pointer',
+              }}
+              title="បញ្ចូល Full .SRT (១ file រឿងវែង) រួច Auto-Split ចូលគ្រប់ភាគតាម duration ពិត"
+            >
+              {isSplittingFullSrt ? <Loader2 size={12} className="animate-spin" /> : <FileText size={12} />}
+              <span>{isSplittingFullSrt ? 'កំពុងកាត់ .SRT...' : 'Import Full .SRT'}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -569,9 +635,9 @@ export default function EpisodesTab({
               borderRadius: 6,
               fontSize: '0.74rem',
               fontWeight: 600,
-              color: '#6EE7B7',
-              background: 'rgba(16, 185, 129, 0.12)',
-              border: '1px solid rgba(52, 211, 153, 0.35)',
+              color: splitNotice.type === 'error' ? '#FCA5A5' : '#6EE7B7',
+              background: splitNotice.type === 'error' ? 'rgba(239, 68, 68, 0.12)' : 'rgba(16, 185, 129, 0.12)',
+              border: splitNotice.type === 'error' ? '1px solid rgba(248, 113, 113, 0.35)' : '1px solid rgba(52, 211, 153, 0.35)',
             }}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>

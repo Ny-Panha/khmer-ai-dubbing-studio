@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BellRinging,
+  CaretLeft,
   CaretRight,
   Check,
   Database,
@@ -11,6 +12,29 @@ import {
   X
 } from '@phosphor-icons/react';
 import { apiFetch, formatDisplayDateTime, haptic, initialsFromName } from '../utils/telegram';
+
+function getPhnomPenhDateKey(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Phnom_Penh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function formatRevenueDate(date, includeYear = true) {
+  if (!date) return '—';
+  const [year, month, day] = date.split('-');
+  return includeYear ? `${day}/${month}/${year}` : `${day}/${month}`;
+}
+
+function shiftRevenueMonth(monthKey, offset) {
+  const [year, month] = monthKey.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1 + offset, 1));
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+}
 
 export default function AdminHomeTab({
   initData,
@@ -29,6 +53,63 @@ export default function AdminHomeTab({
 }) {
   const [remindingBatch, setRemindingBatch] = useState(false);
   const [busyId, setBusyId] = useState(null);
+  const [revenueRange, setRevenueRange] = useState('month');
+  const [revenueDate, setRevenueDate] = useState(getPhnomPenhDateKey);
+  const [revenueMonth, setRevenueMonth] = useState(() => getPhnomPenhDateKey().slice(0, 7));
+  const [revenueYear, setRevenueYear] = useState(() => getPhnomPenhDateKey().slice(0, 4));
+  const [customFrom, setCustomFrom] = useState(getPhnomPenhDateKey);
+  const [customTo, setCustomTo] = useState(getPhnomPenhDateKey);
+  const [revenueFilter, setRevenueFilter] = useState(null);
+  const [revenueLoading, setRevenueLoading] = useState(false);
+  const [revenueError, setRevenueError] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+    if (revenueRange === 'custom' && (!customFrom || !customTo || customFrom > customTo)) {
+      setRevenueFilter(null);
+      setRevenueLoading(false);
+      setRevenueError('សូមជ្រើសរើសចន្លោះថ្ងៃដែលត្រឹមត្រូវ (ថ្ងៃចាប់ផ្ដើមមិនអាចលើសថ្ងៃបញ្ចប់ទេ)។');
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const params = new URLSearchParams({ range: revenueRange });
+    if (revenueRange === 'day') params.set('date', revenueDate);
+    if (revenueRange === 'month') params.set('month', revenueMonth);
+    if (revenueRange === 'year') params.set('year', revenueYear);
+    if (revenueRange === 'custom') {
+      params.set('from', customFrom);
+      params.set('to', customTo);
+    }
+
+    setRevenueLoading(true);
+    setRevenueError('');
+    setRevenueFilter(null);
+    apiFetch(initData, `/api/webapp/admin/stats?${params.toString()}`)
+      .then(data => {
+        if (!cancelled) setRevenueFilter(data.revenueFilter || null);
+      })
+      .catch(err => {
+        if (!cancelled) setRevenueError(err.message || 'មិនអាចទាញទិន្នន័យចំណូលបានទេ។');
+      })
+      .finally(() => {
+        if (!cancelled) setRevenueLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    initData,
+    revenueRange,
+    revenueDate,
+    revenueMonth,
+    revenueYear,
+    customFrom,
+    customTo,
+    stats?.revenueTotalUsd
+  ]);
 
   const handleBatchRemind = async () => {
     setRemindingBatch(true);
@@ -69,6 +150,15 @@ export default function AdminHomeTab({
     { icon: Database, label: 'Backup DB', onClick: onBackupDb }
   ];
 
+  const todayKey = getPhnomPenhDateKey();
+  const revenueTitle = revenueRange === 'day'
+    ? (revenueDate === todayKey ? 'ចំណូលថ្ងៃនេះ' : `ចំណូលថ្ងៃទី ${formatRevenueDate(revenueDate)}`)
+    : revenueRange === 'month'
+      ? `ចំណូលខែ ${revenueMonth.slice(5)}/${revenueMonth.slice(0, 4)}`
+      : revenueRange === 'year'
+        ? `ចំណូលឆ្នាំ ${revenueYear}`
+        : `ចំណូល (${formatRevenueDate(customFrom, false)} – ${formatRevenueDate(customTo, false)})`;
+
   return (
     <div className="space-y-4">
       {/* Compact Hero Summary Card (No wasted chart space) */}
@@ -84,14 +174,137 @@ export default function AdminHomeTab({
             </div>
           </div>
           <div className="text-right">
-            <span className="block text-[11px] text-zinc-500">ចំណូលខែនេះ</span>
+            <span className="block text-[11px] text-zinc-500">{revenueTitle}</span>
             <strong className="text-lg font-bold text-emerald-400">
-              ${Number(stats?.revenueMonthUsd || 0).toFixed(2)}
+              {revenueLoading ? '…' : revenueFilter ? `$${Number(revenueFilter.filteredRevenue || 0).toFixed(2)}` : '—'}
             </strong>
+            <span className="block text-[10px] text-zinc-500" aria-live="polite">
+              {revenueLoading ? 'កំពុងគណនា…' : revenueFilter ? `${revenueFilter.filteredPaymentsCount} វិក្កយបត្រ` : ''}
+            </span>
             <span className="block text-[11px] text-zinc-500">
               សរុប ${Number(stats?.revenueTotalUsd || 0).toFixed(2)}
             </span>
           </div>
+        </div>
+
+        <div className="mt-3 space-y-2 border-t border-white/[0.07] pt-3">
+          <div className="flex rounded-xl border border-white/[0.08] bg-black/20 p-0.5 text-[11px] font-semibold">
+            {[
+              ['day', 'ថ្ងៃ'],
+              ['month', 'ខែ'],
+              ['year', 'ឆ្នាំ'],
+              ['custom', 'Custom']
+            ].map(([range, label]) => (
+              <button
+                key={range}
+                type="button"
+                aria-pressed={revenueRange === range}
+                onClick={() => {
+                  haptic('light');
+                  setRevenueRange(range);
+                }}
+                className={`min-w-0 flex-1 rounded-lg px-2 py-1.5 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-[#E5B84B] ${
+                  revenueRange === range ? 'bg-[#F4F4F5] text-[#09090B]' : 'text-zinc-400 active:bg-white/[0.06]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {revenueRange === 'day' && (
+            <label className="flex items-center justify-between gap-3 text-[11px] text-zinc-400">
+              <span>កាលបរិច្ឆេទ</span>
+              <input
+                type="date"
+                value={revenueDate}
+                onChange={event => setRevenueDate(event.target.value)}
+                aria-label="កាលបរិច្ឆេទចំណូល"
+                className="min-w-0 rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-2 py-1.5 text-xs text-zinc-200 [color-scheme:dark] outline-none focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+              />
+            </label>
+          )}
+
+          {revenueRange === 'month' && (
+            <div className="flex items-center justify-between gap-3 text-[11px] text-zinc-400">
+              <span>ខែ/ឆ្នាំ</span>
+              <div className="flex items-center gap-2 rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-1.5 py-1">
+                <button
+                  type="button"
+                  aria-label="ខែមុន"
+                  onClick={() => setRevenueMonth(value => shiftRevenueMonth(value, -1))}
+                  className="grid h-6 w-6 place-items-center rounded text-zinc-400 outline-none active:bg-white/[0.08] focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+                >
+                  <CaretLeft size={14} />
+                </button>
+                <span className="min-w-14 text-center text-xs font-medium text-zinc-200">
+                  {revenueMonth.slice(5)}/{revenueMonth.slice(0, 4)}
+                </span>
+                <button
+                  type="button"
+                  aria-label="ខែក្រោយ"
+                  onClick={() => setRevenueMonth(value => shiftRevenueMonth(value, 1))}
+                  className="grid h-6 w-6 place-items-center rounded text-zinc-400 outline-none active:bg-white/[0.08] focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+                >
+                  <CaretRight size={14} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {revenueRange === 'year' && (
+            <div className="flex items-center justify-between gap-3 text-[11px] text-zinc-400">
+              <span>ឆ្នាំ</span>
+              <div className="flex items-center gap-3 rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-1.5 py-1">
+                <button
+                  type="button"
+                  aria-label="ឆ្នាំមុន"
+                  onClick={() => setRevenueYear(value => String(Number(value) - 1).padStart(4, '0'))}
+                  className="grid h-6 w-6 place-items-center rounded text-zinc-400 outline-none active:bg-white/[0.08] focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+                >
+                  <CaretLeft size={14} />
+                </button>
+                <span className="min-w-10 text-center text-xs font-medium text-zinc-200">{revenueYear}</span>
+                <button
+                  type="button"
+                  aria-label="ឆ្នាំក្រោយ"
+                  onClick={() => setRevenueYear(value => String(Number(value) + 1).padStart(4, '0'))}
+                  className="grid h-6 w-6 place-items-center rounded text-zinc-400 outline-none active:bg-white/[0.08] focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+                >
+                  <CaretRight size={14} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {revenueRange === 'custom' && (
+            <div className="grid grid-cols-2 gap-2">
+              <label className="min-w-0 space-y-1 text-[10px] text-zinc-400">
+                <span className="block">ពីថ្ងៃ</span>
+                <input
+                  type="date"
+                  value={customFrom}
+                  onChange={event => setCustomFrom(event.target.value)}
+                  aria-label="ចាប់ពីថ្ងៃ"
+                  className="w-full min-w-0 rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-2 py-1.5 text-[11px] text-zinc-200 [color-scheme:dark] outline-none focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+                />
+              </label>
+              <label className="min-w-0 space-y-1 text-[10px] text-zinc-400">
+                <span className="block">ដល់ថ្ងៃ</span>
+                <input
+                  type="date"
+                  value={customTo}
+                  onChange={event => setCustomTo(event.target.value)}
+                  aria-label="ដល់ថ្ងៃ"
+                  className="w-full min-w-0 rounded-lg border border-white/[0.08] bg-[#0B0B0D] px-2 py-1.5 text-[11px] text-zinc-200 [color-scheme:dark] outline-none focus-visible:ring-2 focus-visible:ring-[#E5B84B]"
+                />
+              </label>
+            </div>
+          )}
+
+          {revenueError && (
+            <p className="text-[11px] text-rose-300" role="status">{revenueError}</p>
+          )}
         </div>
 
         <div className="mt-4 grid grid-cols-3 divide-x divide-white/[0.07] border-t border-white/[0.07] pt-3 text-center">

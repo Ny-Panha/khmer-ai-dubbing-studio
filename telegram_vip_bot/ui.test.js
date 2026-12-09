@@ -310,6 +310,8 @@ test('persistent admin & customer reply keyboards and scoped menu commands match
     'add_days',
     'add_days_all',
     'db_stats',
+    'backup_db',
+    'restore_db',
     'check_permissions',
     'start'
   ]);

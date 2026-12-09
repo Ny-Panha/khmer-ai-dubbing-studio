@@ -111,10 +111,12 @@ export default function BatchControlSidebar({
         setCustomText={setCustomText}
         handleGenreChange={handleGenreChange}
         subtitleFileInputRef={translateRepair.subtitleFileInputRef}
+        fullSrtFileInputRef={translateRepair.fullSrtFileInputRef}
         isImportingSubtitles={translateRepair.isImportingSubtitles}
         importSuccess={translateRepair.importSuccess}
         importErrors={translateRepair.importErrors}
         handleImportBatchSubtitleFile={translateRepair.handleImportBatchSubtitleFile}
+        handleImportFullSrtSplit={translateRepair.handleImportFullSrtSplit}
       />
 
       <DubbingStepCardsBar

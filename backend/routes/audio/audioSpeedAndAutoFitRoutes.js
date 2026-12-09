@@ -16,6 +16,7 @@ const {
 const {
   persistAutoFitSegmentsLocked,
   resyncAutoFitMasterNarration,
+  scheduleBackgroundAutoFitMasterNarration,
 } = require("./audioAutoFitPersistence");
 
 function recordAutoFitCancellation(progressKey, seriesId, episodeId, processedCount, totalSegments, fittedCount) {
@@ -169,16 +170,37 @@ async function handleAutoFitSpeed(req, res) {
       totalDuration: Number.isFinite(epTotalDuration) && epTotalDuration > 0 ? epTotalDuration : 0,
     });
     const anyChanged = placementRes.changedCount > 0 || placementRes.fittedCount > 0 || placementRes.realignedCount > 0;
+    const needsMasterResync = shouldResyncAutoFitMaster(ep, anyChanged);
+    const runMasterSyncBlocking = req.body?.syncMasterBlocking === true ||
+      (req.body?.syncMasterBlocking !== false && placementRes.segments.length <= 15);
+    let syncedFullAudioUrl = null;
+    let syncedFullAudioPath = null;
+    let masterSyncPending = false;
+
+    if (needsMasterResync && !runMasterSyncBlocking) {
+      const scheduled = scheduleBackgroundAutoFitMasterNarration(seriesId, episodeId, placementRes.segments, fitTs, progressKey);
+      syncedFullAudioUrl = scheduled.fullAudioUrl;
+      syncedFullAudioPath = scheduled.fullAudioPath || null;
+      masterSyncPending = Boolean(scheduled.backgroundPending);
+    }
+
     updatedSegments = await persistAutoFitSegmentsLocked(seriesId, episodeId, placementRes.segments, anyChanged, {
       targetSet,
+      fullAudioUrl: syncedFullAudioUrl,
+      fullAudioPath: syncedFullAudioPath,
+      clearAudioOutdated: Boolean(needsMasterResync && syncedFullAudioUrl),
     });
-    const syncedFullAudioUrl = shouldResyncAutoFitMaster(ep, anyChanged)
-      ? await resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments, fitTs, progressKey)
-      : null;
 
-    return res.json(finalizeAutoFitSuccessResponse({
-      progressKey, seriesId, episodeId, ep, segments, updatedSegments, placementRes, syncedFullAudioUrl, cappedMaxSpeed,
-    }));
+    if (needsMasterResync && runMasterSyncBlocking) {
+      syncedFullAudioUrl = await resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments, fitTs, progressKey);
+    }
+
+    return res.json({
+      ...finalizeAutoFitSuccessResponse({
+        progressKey, seriesId, episodeId, ep, segments, updatedSegments, placementRes, syncedFullAudioUrl, cappedMaxSpeed,
+      }),
+      masterSyncPending,
+    });
   } catch (error) {
     console.error("[Auto-Fit Speed] Error:", error);
     recordAutoFitFailure(progressKey, seriesId, episodeId, error);

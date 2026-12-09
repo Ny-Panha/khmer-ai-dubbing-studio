@@ -52,6 +52,15 @@ function resolveWebAppUrlFromEnv(env = process.env) {
   return resolveWebAppUrl({ webAppUrl: env?.RENDER_EXTERNAL_URL || '' });
 }
 
+function formatPhnomPenhDate(date) {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Phnom_Penh',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric'
+  }).format(date);
+}
+
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -228,6 +237,9 @@ function signTelegramInitData(fields = {}, botToken) {
 function classifyMemberRecord(user, nowDate = new Date()) {
   const nowMs = nowDate.getTime();
   const expiresAt = getUserExpiresAt(user);
+  const joinedAt = user?.joinedAt || null;
+  const joinedDate = joinedAt ? new Date(joinedAt) : null;
+  const validJoinedDate = joinedDate && Number.isFinite(joinedDate.getTime()) ? joinedDate : null;
   const expMs = expiresAt ? expiresAt.getTime() : 0;
   const isActive = Boolean(user && user.status === 'active' && expiresAt && expMs > nowMs);
   const msLeft = expiresAt ? expMs - nowMs : 0;
@@ -254,7 +266,8 @@ function classifyMemberRecord(user, nowDate = new Date()) {
     daysLeft,
     expiresAt: expiresAt ? expiresAt.toISOString() : null,
     expiresAtFormatted: expiresAt ? formatDate(expiresAt) : null,
-    joinedAt: user?.joinedAt || null,
+    joinedAt,
+    joinedAtFormatted: validJoinedDate ? formatPhnomPenhDate(validJoinedDate) : null,
     planId: user?.planId || null,
     planName: user?.planName || null,
     planDays: user?.planDays || user?.durationDays || null,
@@ -262,9 +275,143 @@ function classifyMemberRecord(user, nowDate = new Date()) {
   };
 }
 
+function getPhnomPenhDateKey(date) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Phnom_Penh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function parseRevenueDate(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+
+  const date = new Date(0);
+  date.setUTCHours(0, 0, 0, 0);
+  date.setUTCFullYear(year, month - 1, day);
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { year, month, day, date };
+}
+
+function revenueDayStartMs(date) {
+  return date.getTime() - (7 * 60 * 60 * 1000);
+}
+
+function getPaymentTimestamp(payment) {
+  return payment?.reviewedAt || payment?.approvedAt || payment?.createdAt || payment?.requestedAt || null;
+}
+
+function getPaymentAmount(payment) {
+  return Number.parseFloat(String(payment?.planPriceUsd || payment?.priceUsd || '0').replace(/[^0-9.]/g, ''));
+}
+
+function getFilteredPaymentAmount(payment, planConfig = {}) {
+  if (payment?.approvedPlanId) {
+    const approvedPlan = getPlans(planConfig).find(plan => plan.id === String(payment.approvedPlanId));
+    if (approvedPlan) {
+      return Number.parseFloat(String(approvedPlan.priceUsd || '0').replace(/[^0-9.]/g, ''));
+    }
+  }
+  return getPaymentAmount(payment);
+}
+
+function computeFilteredRevenue(payments = [], filter = {}, nowDate = new Date(), planConfig = {}) {
+  const range = String(filter.range || 'month').trim().toLowerCase();
+  if (!['day', 'month', 'year', 'custom', 'all'].includes(range)) {
+    throw Object.assign(new Error('Invalid revenue range.'), { statusCode: 400 });
+  }
+
+  const today = getPhnomPenhDateKey(nowDate);
+  let from = null;
+  let to = null;
+
+  if (range === 'day') {
+    from = filter.date || today;
+    to = from;
+  } else if (range === 'month') {
+    const month = String(filter.month || today.slice(0, 7));
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+      throw Object.assign(new Error('Invalid month. Use YYYY-MM.'), { statusCode: 400 });
+    }
+    from = `${month}-01`;
+    const [year, monthNumber] = month.split('-').map(Number);
+    const monthEnd = new Date(0);
+    monthEnd.setUTCHours(0, 0, 0, 0);
+    monthEnd.setUTCFullYear(year, monthNumber, 0);
+    to = `${month}-${String(monthEnd.getUTCDate()).padStart(2, '0')}`;
+  } else if (range === 'year') {
+    const year = String(filter.year || today.slice(0, 4));
+    if (!/^\d{4}$/.test(year) || Number(year) < 1) {
+      throw Object.assign(new Error('Invalid year. Use YYYY.'), { statusCode: 400 });
+    }
+    from = `${year}-01-01`;
+    to = `${year}-12-31`;
+  } else if (range === 'custom') {
+    from = filter.from;
+    to = filter.to;
+    if (!parseRevenueDate(from) || !parseRevenueDate(to)) {
+      throw Object.assign(new Error('Custom range requires valid from and to dates (YYYY-MM-DD).'), { statusCode: 400 });
+    }
+    if (from > to) {
+      throw Object.assign(new Error('Custom range start date must not be after the end date.'), { statusCode: 400 });
+    }
+  }
+
+  const fromDate = from ? parseRevenueDate(from) : null;
+  const toDate = to ? parseRevenueDate(to) : null;
+  if ((from && !fromDate) || (to && !toDate)) {
+    throw Object.assign(new Error('Invalid date. Use YYYY-MM-DD.'), { statusCode: 400 });
+  }
+
+  const startMs = fromDate ? revenueDayStartMs(fromDate.date) : null;
+  const endExclusiveMs = toDate
+    ? revenueDayStartMs(new Date(toDate.date.getTime() + 24 * 60 * 60 * 1000))
+    : null;
+  let filteredRevenue = 0;
+  let filteredPaymentsCount = 0;
+
+  for (const payment of payments) {
+    if (!payment || payment.status !== 'approved') continue;
+
+    const timestamp = getPaymentTimestamp(payment);
+    const timestampMs = timestamp ? new Date(timestamp).getTime() : NaN;
+    if (range !== 'all') {
+      if (!Number.isFinite(timestampMs) || timestampMs < startMs || timestampMs >= endExclusiveMs) continue;
+    }
+
+    filteredPaymentsCount++;
+    const amount = getFilteredPaymentAmount(payment, planConfig);
+    if (Number.isFinite(amount) && amount > 0) filteredRevenue += amount;
+  }
+
+  return {
+    filteredRevenue: Number(filteredRevenue.toFixed(2)),
+    filteredPaymentsCount,
+    range,
+    from,
+    to,
+    periodLabel: range === 'all' ? 'all' : range === 'custom' ? `${from} – ${to}` : range === 'day' ? from : range === 'month' ? from.slice(0, 7) : from.slice(0, 4)
+  };
+}
+
 function computeRevenueStats(payments = [], nowDate = new Date()) {
-  const nowDayKey = nowDate.toISOString().slice(0, 10);
-  const nowMonthKey = nowDate.toISOString().slice(0, 7);
+  const nowDayKey = getPhnomPenhDateKey(nowDate);
+  const nowMonthKey = nowDayKey.slice(0, 7);
   let totalUsd = 0;
   let monthUsd = 0;
   let todayUsd = 0;
@@ -278,12 +425,16 @@ function computeRevenueStats(payments = [], nowDate = new Date()) {
     else if (p.status === 'rejected') rejectedCount++;
     else if (p.status === 'approved') {
       approvedCount++;
-      const price = Number.parseFloat(String(p.planPriceUsd || p.priceUsd || '0').replace(/[^0-9.]/g, ''));
+      const price = getPaymentAmount(p);
       if (Number.isFinite(price) && price > 0) {
         totalUsd += price;
-        const ts = String(p.reviewedAt || p.requestedAt || '');
-        if (ts.slice(0, 7) === nowMonthKey) monthUsd += price;
-        if (ts.slice(0, 10) === nowDayKey) todayUsd += price;
+        const timestamp = getPaymentTimestamp(p);
+        const timestampMs = timestamp ? new Date(timestamp).getTime() : NaN;
+        if (Number.isFinite(timestampMs)) {
+          const dateKey = getPhnomPenhDateKey(new Date(timestampMs));
+          if (dateKey.slice(0, 7) === nowMonthKey) monthUsd += price;
+          if (dateKey === nowDayKey) todayUsd += price;
+        }
       }
     }
   }
@@ -333,9 +484,56 @@ function computeAdminStats(users = [], dbStats = {}, nowDate = new Date(), payme
   };
 }
 
-function filterAndSortMembers(users = [], { filter = 'all', search = '', nowDate = new Date() } = {}) {
+function filterAndSortMembers(users = [], {
+  filter = 'all',
+  search = '',
+  dateField = 'expiresAt',
+  from = '',
+  to = '',
+  minDays: rawMinDays = '',
+  maxDays: rawMaxDays = '',
+  sort = 'soonest',
+  nowDate = new Date()
+} = {}) {
   const cleanFilter = String(filter || 'all').trim().toLowerCase();
   const cleanSearch = String(search || '').trim().toLowerCase().replace(/^@+/, '');
+  const cleanDateField = String(dateField || 'expiresAt').trim();
+  const cleanSort = String(sort || 'soonest').trim().toLowerCase();
+  if (!['expiresAt', 'joinedAt'].includes(cleanDateField)) {
+    throw Object.assign(new Error('Invalid member date field.'), { statusCode: 400 });
+  }
+  if (!['soonest', 'longest', 'newest'].includes(cleanSort)) {
+    throw Object.assign(new Error('Invalid member sort order.'), { statusCode: 400 });
+  }
+
+  const parseDaysBound = value => {
+    const raw = String(value ?? '').trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  };
+  let minDays = parseDaysBound(rawMinDays);
+  let maxDays = parseDaysBound(rawMaxDays);
+  if (minDays !== null && maxDays !== null && minDays > maxDays) {
+    [minDays, maxDays] = [maxDays, minDays];
+  }
+
+  const cleanFrom = String(from || '').trim();
+  const cleanTo = String(to || '').trim();
+  const fromDate = cleanFrom ? parseRevenueDate(cleanFrom) : null;
+  const toDate = cleanTo ? parseRevenueDate(cleanTo) : null;
+  if ((cleanFrom && !fromDate) || (cleanTo && !toDate)) {
+    throw Object.assign(new Error('Member date filters must use valid YYYY-MM-DD dates.'), { statusCode: 400 });
+  }
+  if (cleanFrom && cleanTo && cleanFrom > cleanTo) {
+    throw Object.assign(new Error('Member date range start must not be after the end date.'), { statusCode: 400 });
+  }
+  const startMs = fromDate ? revenueDayStartMs(fromDate.date) : null;
+  const endExclusiveMs = toDate
+    ? revenueDayStartMs(new Date(toDate.date.getTime() + 24 * 60 * 60 * 1000))
+    : null;
+  const hasDayBounds = minDays !== null || maxDays !== null;
+  const hasDateBounds = Boolean(cleanFrom || cleanTo);
 
   const classified = users
     .filter(u => u && u.userId)
@@ -345,6 +543,19 @@ function filterAndSortMembers(users = [], { filter = 'all', search = '', nowDate
     if (cleanFilter === 'active' && !item.isActive) return false;
     if (cleanFilter === 'expiring_soon' && !item.isExpiringSoon) return false;
     if (cleanFilter === 'expired' && item.isActive) return false;
+    if (hasDayBounds) {
+      if (!item.isActive) return false;
+      if (minDays !== null && item.daysLeft < minDays) return false;
+      if (maxDays !== null && item.daysLeft > maxDays) return false;
+    }
+
+    if (hasDateBounds) {
+      const timestamp = item[cleanDateField];
+      const timestampMs = timestamp ? new Date(timestamp).getTime() : NaN;
+      if (!Number.isFinite(timestampMs)) return false;
+      if (startMs !== null && timestampMs < startMs) return false;
+      if (endExclusiveMs !== null && timestampMs >= endExclusiveMs) return false;
+    }
 
     if (cleanSearch) {
       const hay = `${item.name} ${item.username} ${item.userId} ${item.planName || ''} ${item.note || ''}`.toLowerCase();
@@ -354,10 +565,21 @@ function filterAndSortMembers(users = [], { filter = 'all', search = '', nowDate
   });
 
   filtered.sort((a, b) => {
-    // Active (soonest expiring first), then expired (most recently expired first)
-    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
     const aMs = a.expiresAt ? new Date(a.expiresAt).getTime() : 0;
     const bMs = b.expiresAt ? new Date(b.expiresAt).getTime() : 0;
+    if (cleanSort === 'newest') {
+      const aJoinedMs = a.joinedAt ? new Date(a.joinedAt).getTime() : NaN;
+      const bJoinedMs = b.joinedAt ? new Date(b.joinedAt).getTime() : NaN;
+      const aHasJoinedAt = Number.isFinite(aJoinedMs);
+      const bHasJoinedAt = Number.isFinite(bJoinedMs);
+      if (aHasJoinedAt !== bHasJoinedAt) return aHasJoinedAt ? -1 : 1;
+      return aHasJoinedAt ? bJoinedMs - aJoinedMs : 0;
+    }
+
+    if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+    if (a.isActive && cleanSort === 'longest') {
+      return b.daysLeft - a.daysLeft || bMs - aMs;
+    }
     return a.isActive ? aMs - bMs : bMs - aMs;
   });
 
@@ -830,9 +1052,27 @@ function createWebAppServer({
             const users = db.getAllUsers();
             const payments = typeof db.getAllPayments === 'function' ? db.getAllPayments() : [];
             const dbStats = typeof db.getDbStats === 'function' ? db.getDbStats() : {};
+            let revenueFilter;
+            try {
+              revenueFilter = computeFilteredRevenue(payments, {
+                range: urlObj.searchParams.get('range') || 'month',
+                date: urlObj.searchParams.get('date'),
+                month: urlObj.searchParams.get('month'),
+                year: urlObj.searchParams.get('year'),
+                from: urlObj.searchParams.get('from'),
+                to: urlObj.searchParams.get('to')
+              }, nowDate, getEffectiveUiConfig(db, uiConfig));
+            } catch (err) {
+              return sendJson(res, err.statusCode || 400, {
+                ok: false,
+                error: 'invalid_revenue_filter',
+                message: err.message
+              });
+            }
             return sendJson(res, 200, {
               ok: true,
-              stats: computeAdminStats(users, dbStats, nowDate, payments)
+              stats: computeAdminStats(users, dbStats, nowDate, payments),
+              revenueFilter
             });
           }
 
@@ -842,7 +1082,17 @@ function createWebAppServer({
             const search = urlObj.searchParams.get('search') || '';
             const users = db.getAllUsers();
             const payments = typeof db.getAllPayments === 'function' ? db.getAllPayments() : [];
-            const members = filterAndSortMembers(users, { filter, search, nowDate });
+            const members = filterAndSortMembers(users, {
+              filter,
+              search,
+              dateField: urlObj.searchParams.get('dateField') || 'expiresAt',
+              from: urlObj.searchParams.get('from') || '',
+              to: urlObj.searchParams.get('to') || '',
+              minDays: urlObj.searchParams.get('minDays') || '',
+              maxDays: urlObj.searchParams.get('maxDays') || '',
+              sort: urlObj.searchParams.get('sort') || 'soonest',
+              nowDate
+            });
             const dbStats = typeof db.getDbStats === 'function' ? db.getDbStats() : {};
             return sendJson(res, 200, {
               ok: true,
@@ -1743,6 +1993,7 @@ module.exports = {
   verifyTelegramInitData,
   signTelegramInitData,
   classifyMemberRecord,
+  computeFilteredRevenue,
   computeAdminStats,
   filterAndSortMembers,
   createWebAppServer

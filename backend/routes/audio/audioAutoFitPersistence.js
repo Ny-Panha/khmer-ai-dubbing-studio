@@ -15,7 +15,9 @@ const {
   publishAutoFitProgress,
   invalidateEpisodeRenderCache,
   firstTruthy,
+  getUploadsDir,
 } = require("./audioHelpers");
+const { enqueueBackgroundMasterSync } = require("./ttsBatchPersistence");
 
 const AUTOFIT_PERSIST_FIELDS = [
   "audioStartSec", "audioEndSec", "audioDurationSec", "audioDuration",
@@ -128,6 +130,14 @@ async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments
     latestEp.scriptData.autoFitted = true;
     latestEp.scriptData.autoFitVersion = "v3_natural_ripple";
     latestEp.scriptData.updatedAt = Math.max(Date.now(), Number(latestEp.scriptData.updatedAt || 0) + 1);
+    if (options?.fullAudioPath) latestEp.fullAudioPath = options.fullAudioPath;
+    if (options?.fullAudioUrl) latestEp.fullAudioUrl = options.fullAudioUrl;
+    if (options?.clearAudioOutdated) {
+      latestEp.audioGenerated = true;
+      latestEp.hasAudio = true;
+      latestEp.audioOutdated = false;
+      latestEp.isAudioOutdated = false;
+    }
     if (changed) invalidateEpisodeRenderCache(latestEp);
     return true;
   }));
@@ -239,9 +249,69 @@ async function resyncAutoFitMasterNarration(
   }
 }
 
+function scheduleBackgroundAutoFitMasterNarration(
+  seriesId,
+  episodeId,
+  updatedSegments,
+  fitTs,
+  progressKey,
+  createAudio = createSynchronizedNarrationAudio
+) {
+  try {
+    const { audioDir, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(seriesId, episodeId, seriesId);
+    const fullAudioFilename = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanSeries}_narration_khmer.mp3`;
+    const fullAudioPath = path.join(audioDir, fullAudioFilename);
+
+    const syncSegs = updatedSegments
+      .filter((s) => !shouldSkipNonSpeechTts(s) && !isSegmentMuted(s))
+      .map(buildAutoFitSyncSegment)
+      .filter(Boolean);
+
+    if (syncSegs.length === 0) return { fullAudioUrl: null, backgroundPending: false };
+
+    const relAudioUrl = isEpisode
+      ? `/uploads/projects/${cleanSeries}/episodes/${cleanEpisode}/audio/${fullAudioFilename}?t=${fitTs}`
+      : `/uploads/projects/${cleanSeries}/audio/${fullAudioFilename}?t=${fitTs}`;
+
+    const masterSig = computeMasterAudioSignature(syncSegs);
+    const signaturePath = `${fullAudioPath}.sig`;
+    let existingMasterSig = "";
+    let existingMasterIsValid = false;
+    try {
+      existingMasterSig = fs.readFileSync(signaturePath, "utf8").trim();
+    } catch (_err) {}
+    try {
+      const stat = fs.statSync(fullAudioPath);
+      existingMasterIsValid = stat.isFile() && stat.size > 250;
+    } catch (_err) {}
+
+    if (masterSig && existingMasterIsValid && existingMasterSig === masterSig) {
+      appendAutoFitProgressLog(progressKey, seriesId, episodeId, {
+        logMessage: `♻️ Reuse Master Narration ដែលមាន Signature ដូចគ្នា (${syncSegs.length} segments)`,
+        publish: false,
+      });
+      return { fullAudioUrl: relAudioUrl, fullAudioPath, backgroundPending: false };
+    }
+
+    const metaPath = path.join(getUploadsDir(), "projects", cleanSeries, "series.json");
+    enqueueBackgroundMasterSync(cleanSeries, cleanEpisode, async () => {
+      if (!fs.existsSync(metaPath)) return;
+      const syncStart = Date.now();
+      await resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments, fitTs, progressKey, createAudio);
+      console.log(`[Auto-Fit Speed] 🎙️ Background master narration synced for ${cleanSeries}/${cleanEpisode || "single"} in ${Date.now() - syncStart}ms`);
+    });
+
+    return { fullAudioUrl: relAudioUrl, fullAudioPath, backgroundPending: true };
+  } catch (err) {
+    console.warn(`[Auto-Fit Speed] Failed to schedule background master narration: ${err.message}`);
+    return { fullAudioUrl: null, backgroundPending: false };
+  }
+}
+
 module.exports = {
   clearWaveformFields,
   appendAutoFitProgressLog,
   persistAutoFitSegmentsLocked,
   resyncAutoFitMasterNarration,
+  scheduleBackgroundAutoFitMasterNarration,
 };

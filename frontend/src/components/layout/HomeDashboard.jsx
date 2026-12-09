@@ -19,6 +19,7 @@ import {
   Edit2,
   Trash2,
   X,
+  RefreshCw,
 } from 'lucide-react';
 import { uploadVideoFile } from '../../services/api';
 import { isCorruptedOrMojibakeTitle } from '../../utils/projectStorage';
@@ -164,6 +165,7 @@ export default function HomeDashboard({
   const [isDeletingFolder, setIsDeletingFolder] = useState(false);
   const [isUploadingFolder, setIsUploadingFolder] = useState(false);
   const [folderUploadProgress, setFolderUploadProgress] = useState(null);
+  const [isRefreshingFolders, setIsRefreshingFolders] = useState(false);
   const folderUploadInputRef = useRef(null);
 
   const onRefreshAllSeriesRef = useRef(onRefreshAllSeries);
@@ -171,23 +173,29 @@ export default function HomeDashboard({
   const onRefreshSeriesRef = useRef(onRefreshSeries);
   onRefreshSeriesRef.current = onRefreshSeries;
 
-  // Always synchronize full series list from server truth ONCE on mount (never re-trigger on callback identity)
+  // Stale-While-Revalidate sync on mount: displays cached seriesList in 0ms and only revalidates
+  // silently in the background when the SWR freshness window has expired (no redundant fetch on tab switches).
   useEffect(() => {
-    let cancelled = false;
-    fetch('/api/series?summary=1')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!cancelled && data?.success && Array.isArray(data.series)) {
-          if (typeof onRefreshAllSeriesRef.current === 'function') {
-            onRefreshAllSeriesRef.current(data.series);
-          } else if (typeof onRefreshSeriesRef.current === 'function') {
-            onRefreshSeriesRef.current();
-          }
-        }
-      })
-      .catch((err) => console.warn('[HomeDashboard] Server series sync notice:', err?.message));
-    return () => { cancelled = true; };
+    if (typeof onRefreshAllSeriesRef.current === 'function') {
+      onRefreshAllSeriesRef.current({ force: false });
+    } else if (typeof onRefreshSeriesRef.current === 'function') {
+      onRefreshSeriesRef.current();
+    }
   }, []);
+
+  const handleManualRefreshFolders = useCallback(async () => {
+    if (isRefreshingFolders) return;
+    setIsRefreshingFolders(true);
+    try {
+      if (typeof onRefreshAllSeriesRef.current === 'function') {
+        await onRefreshAllSeriesRef.current({ force: true });
+      } else if (typeof onRefreshSeriesRef.current === 'function') {
+        await onRefreshSeriesRef.current();
+      }
+    } finally {
+      setIsRefreshingFolders(false);
+    }
+  }, [isRefreshingFolders]);
 
   // Ensure we always have a clean array of series folders (including activeSeries even if seriesList is temporarily stale)
   const allSeriesFolders = useMemo(() => {
@@ -728,6 +736,17 @@ export default function HomeDashboard({
                     />
                   </div>
 
+                  <button
+                    type="button"
+                    data-testid="btn-home-refresh-folders"
+                    disabled={isRefreshingFolders}
+                    onClick={handleManualRefreshFolders}
+                    className="home-btn-secondary"
+                    title="Scan folder ថ្មីពី Disk (Force Refresh)"
+                  >
+                    <RefreshCw size={14} className={isRefreshingFolders ? 'animate-spin' : ''} />
+                    <span>Refresh</span>
+                  </button>
                   <button
                     type="button"
                     data-testid="btn-home-create-folder"

@@ -2,12 +2,221 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-08 13:33 (UTC+7)
+- **Timestamp:** 2026-12-09 20:16 (UTC+7)
 - **Branch:** `main` (uncommitted local changes; did NOT commit or push)
 
 ## Summary
 
-### 2026-12-08 13:33 — Fixed `Repair` (`ជួសជុល (1)`) on `EP11 #11` (`ACKNOWLEDGMENT_GENDER_MISMATCH` + Manual Voice Override Block) ✅
+### 2026-12-09 20:16 — Fixed Auto-Fit 120s Request Timeout (`EP6`/`EP7` 100+ Segments) + Eliminated 400+ `ffprobe` Spawns & Zombie Retries ✅
+- **1. Root Cause Diagnosed on `我的娃娃親竟是高冷校花，她把我拿捏得團團轉` (`ep_6`: 111 segs, `ep_7`: 94 segs):**
+  - `POST /api/audio/autofit-speed` awaited `resyncAutoFitMasterNarration()` synchronously while 2 episodes ran concurrently (`AUTOFIT_BATCH_EPISODE_CONCURRENCY = 2`).
+  - Inside `createSynchronizedNarrationAudio()`, both `validateAudioSegments()` (`hasUsableAudioStream`) and `prepareSegmentsWithCrossfade()` (`getMediaDuration`) spawned `ffprobe.exe` for every MP3 (~400 spawns across 2 episodes) + 8 FFmpeg mix batches, exceeding the 120s frontend timeout in `audioApi.js` and triggering overlapping zombie retries (duplicate `.tmp_sync_batch_*_1.wav` files per episode).
+- **2. Fixes Implemented:**
+  - [`backend/services/ffmpeg/ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js): Fast-pathed `.mp3` validation in `hasUsableAudioStream()` and duration lookup (`getFastAudioDuration()`) with `parseMp3DurationFast()` (0 `ffprobe.exe` spawns for valid MP3s; falls back cleanly for non-MP3/invalid files).
+  - [`backend/routes/audio/ttsBatchPersistence.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsBatchPersistence.js): Added shared `enqueueBackgroundMasterSync()` with per-episode serialization and latest-wins coalescing on `pendingBatchMasterSyncs` (automatically awaited by `/api/render` via `awaitPendingBatchMasterSync()`).
+  - [`backend/routes/audio/audioAutoFitPersistence.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioAutoFitPersistence.js) & [`backend/routes/audio/audioSpeedAndAutoFitRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/audioSpeedAndAutoFitRoutes.js): Added `scheduleBackgroundAutoFitMasterNarration()` and routed episodes with `> 15` segments to non-blocking background master sync (HTTP 200 returns in < 1s with `masterSyncPending: true`), while keeping tiny episodes (`<= 15` segments) synchronous.
+- **3. Verification:**
+  - Added regression test in [`backend/tests/auto_fit_fast_duration_and_master_cache.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/auto_fit_fast_duration_and_master_cache.test.js).
+  - 6 Auto-Fit test suites (`node --test`): **38/38 PASS** (`0` fail).
+  - `node --check` + `npx.cmd oxlint --quiet`: **0 errors**.
+- **Next Steps:** Restart Backend (`node backend/server.js`) so the running server loads the new code, then re-run Auto-Fit 1-by-1 on `ep_6`, `ep_7`, etc.
+
+### Previous: 2026-12-09 19:31 — De-Slopped `telegram_vip_bot` Mini App to Quiet Luxury Obsidian + Champagne Gold + `@phosphor-icons/react` (3-Tab iOS Grouped List) ✅
+- **1. `/agents-design` Anti-AI-Slop Redesign (`telegram_vip_bot/client/` → `webapp/`):**
+  - Replaced Tailwind navy-blue AI palette (`#090e1a`/`#111827`/blue glow) and 8-color rainbow icon boxes with **Obsidian (`#0B0B0D`) + Surface (`#161618`) + Champagne Gold (`#E5B84B`) + Pure White (`#F4F4F5`)** primary CTAs and `1px` hairline dividers (`rgba(255,255,255,0.07)`).
+  - Replaced `lucide-react` with **`@phosphor-icons/react`** using native `regular` → `fill` active tab icon transitions and clean monochrome icons.
+  - Distilled UI from 4 cluttered tabs to **3 clean iOS-style tabs** for both Admin (`ទំព័រដើម`, `សមាជិក`, `គ្រប់គ្រង`) and Guest (`កាត VIP`, `ទិញ / បន្ត`, `រឿងថ្មី`):
+    - [`App.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/App.jsx), [`BottomSheet.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/components/BottomSheet.jsx), [`AdminHomeTab.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/components/AdminHomeTab.jsx), [`AdminMembersTab.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/components/AdminMembersTab.jsx), [`AdminManageTab.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/components/AdminManageTab.jsx), [`UserGuestView.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/components/UserGuestView.jsx).
+    - Replaced bulky 2-button member cards with a crisp **iOS Grouped Inset List** (tap row → Member Detail Sheet).
+    - Designed Guest VIP Pass as a **Quiet Luxury Black & Gold Membership Card** with 1-tap Join Group, Referral copy, 3-plan KHQR picker + In-App Receipt Upload, and VIP Catalog/History.
+- **2. Verification:**
+  - `npm.cmd run build:ui` (Vite 6.4.6): **PASS** (`4.39s`)
+  - `npm.cmd test`: **28/28 PASS** (`0` fail, including zero-emoji check on all React files)
+  - `git diff --check`: **PASS**
+
+### Previous: 2026-12-09 19:03 — Rebuilt `telegram_vip_bot` Mini App with React 18 + Vite + Tailwind CSS + `lucide-react` & Full SaaS Features ✅
+- **1. React + Vite + Tailwind Mini App (`telegram_vip_bot/client/` → built to `telegram_vip_bot/webapp/`):**
+  - Replaced plain HTML/JS with modular React components: [`App.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/App.jsx), [`BottomSheet.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/components/BottomSheet.jsx), [`AdminMembersTab.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/components/AdminMembersTab.jsx), [`AdminPaymentsTab.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/components/AdminPaymentsTab.jsx), [`AdminToolsTab.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/components/AdminToolsTab.jsx), [`AdminStatsTab.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/components/AdminStatsTab.jsx), [`UserGuestView.jsx`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/client/src/components/UserGuestView.jsx).
+  - 100% `lucide-react` SVG icons (zero emoji pictographs in UI), Telegram `BackButton` + `HapticFeedback`, sticky header, fixed Bottom Nav, and safe-area insets.
+- **2. New Features Across `db.js`, `webappServer.js`, and `bot.js`:**
+  - **In-App Receipt Upload (`POST /api/webapp/me/submit-receipt`)**: Guests select plan, scan live KHQR, upload payment screenshot + optional Trx ID directly inside the Mini App (with SHA-256 anti-duplicate check & Admin DM forwarding) + **1-Tap Join VIP Group** button on active pass.
+  - **VIP Catalog (`GET /api/webapp/catalog`, `POST/DELETE /api/webapp/admin/catalog`)**: Admin manages latest Chinese Drama/Anime catalog; guests browse in `រឿងថ្មី` tab.
+  - **Referral System (`recordReferral`, `rewardReferralIfPending`, `/start ref_<id>`)**: Guests share personal referral link; referrer auto-earns bonus VIP days when friend's payment is approved.
+  - **Admin Pro Tools**: 14-day revenue bar chart (`GET /api/webapp/admin/analytics`), 1-Tap Batch Remind expiring (`POST /api/webapp/admin/vip/remind-expiring`), live Plan Pricing & Referral Bonus editor (`GET/POST /api/webapp/admin/settings`), CSV export (`GET /api/webapp/admin/export-csv`), and JSON DB backup (`GET /api/webapp/admin/backup-db`).
+- **3. Verification:**
+  - `client` `npm run build` (Vite 6.4.6): **PASS** (`1.98s`, built `webapp/index.html` + `assets/`)
+  - `node --check` (`db.js`, `webappServer.js`, `bot.js`, `previewLocalWebApp.js`): **PASS**
+  - `npm.cmd test` (`telegram_vip_bot/`): **28/28 PASS** (`0` fail)
+  - `git diff --check`: **PASS**
+
+### Previous: 2026-12-09 18:55 — Rebuilt `telegram_vip_bot` Mini App as Native-Style App UI (Zero Emojis) + Full Feature Expansion ✅
+- **1. Backend & DB ([`telegram_vip_bot/db.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/db.js), [`telegram_vip_bot/webappServer.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/webappServer.js)):**
+  - Added bounded `activityLogs` (`appendActivityLog`, `getActivityLogs`), `getAllPayments`, `getPaymentsByUser`, and revenue stats (`revenueTotalUsd`, `revenueMonthUsd`, `revenueTodayUsd`).
+  - Added Mini App endpoints: `GET /api/webapp/admin/payments`, `GET /api/webapp/admin/payment-photo/:paymentId`, `POST /api/webapp/admin/payments/approve`, `POST /api/webapp/admin/payments/reject`, `POST /api/webapp/admin/vip/add-days-all`, `POST /api/webapp/admin/vip/update-note`, `POST /api/webapp/admin/vip/invite-link`, `POST /api/webapp/admin/vip/remind`, `POST /api/webapp/admin/broadcast`, `GET /api/webapp/admin/logs`, `POST /api/webapp/me/select-plan`, and `GET /api/webapp/khqr/:planId`.
+- **2. Native-App Mini App UI ([`telegram_vip_bot/webapp/icons.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/webapp/icons.js), [`index.html`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/webapp/index.html), [`styles.css`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/webapp/styles.css), [`app.js`](file:///e:/khmer_ai_dubbing_studio/telegram_vip_bot/webapp/app.js)):**
+  - Zero emoji icons across UI (consistent 1.85px stroke SVG icons in `icons.js`), sticky blurred top header with role toggle, fixed Bottom Tab Bar (`សមាជិក`, `វិក្កយបត្រ`, `ឧបករណ៍`, `ស្ថិតិ` for Admin; `កាត VIP`, `ទិញ / KHQR`, `ប្រវត្តិ` for Guest), slide-up Bottom Sheets with Telegram `BackButton` support, Member Detail Sheet (note edit, reminder DM, 1-time invite link, extend/revoke), Receipt Photo Inspector + 1-Tap Approve/Reject, Broadcast composer, Bulk `+Days All`, and Digital VIP Pass + Live KHQR viewer.
+- **3. Verification:**
+  - `node --check` on `db.js`, `webappServer.js`, `webapp/icons.js`, `webapp/app.js`: **PASS**
+  - `npm.cmd test` in `telegram_vip_bot/`: **28/28 PASS** (`0` fail)
+  - `git diff --check`: **PASS**
+
+### Previous: 2026-12-09 17:58 — Added `ស្កេនភេទ 1-by-1` Batch Sequential Voice Gender Rescan + Split Video Path Fix ✅
+- **1. Backend Video Path Fallback (`/api/rescan-episode-gender`):**
+  - [`backend/routes/scriptRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/scriptRoutes.js#L1304-L1306): Added `ep.sourceVideoPath || ep.video?.videoPath` fallback and passed `seriesId` to `resolveMediaFile` so split episodes always resolve their video for acoustic pitch F0 rescanning.
+- **2. Sequential 1-by-1 Voice Gender Rescan Runner & Top-Bar Button:**
+  - [`frontend/src/components/dashboard/gemini-route/useBatchPipelineActions.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useBatchPipelineActions.js#L120-L195): Added `handleBatchRescanGender1By1` and `handleStopBatchRescanGender` looping selected scripted episodes 1-by-1 with live progress (`rescanningEpisodeIds`, Male/Female cue totals) and clean stop support.
+  - [`frontend/src/components/dashboard/gemini-route/BatchQueueSection.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/BatchQueueSection.jsx#L165-L171) & [`frontend/src/components/dashboard/BatchStageFocusBar.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchStageFocusBar.jsx#L920-L958): Exposed **`✨ ស្កេនភេទ 1-by-1 (N)`** and **`Stop ស្កេនភេទ`** directly on the `1. Script ខ្មែរ` action bar.
+- **3. Verification:**
+  - `node -c backend/routes/scriptRoutes.js`: **PASS**
+  - `node --test backend/tests/full_srt_auto_split.test.js`: **3/3 PASS**
+  - `frontend` `npm run build`: **PASS** (`771ms`)
+
+### Previous: 2026-12-09 17:46 — Added Full-Movie `.SRT` Auto-Split & Multi-Episode Import (`Import Full .SRT`) + Keyframe-Exact Split Bounds ✅
+- **1. Keyframe-Exact Auto-Split Bounds:**
+  - [`backend/services/ffmpeg/ffmpegProbeAndFrames.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegProbeAndFrames.js#L941-L1107) (`probeKeyframeAtOrBefore`, `splitVideoIntoEpisodes`) & [`backend/routes/videoRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js#L897-L900): Records each split chunk's true keyframe `sourceStartSec`, `sourceEndSec`, and actual `duration` so `-c copy` keyframe seeks never cause subtitle drift.
+- **2. Full-Movie `.SRT` Splitting Engine & Endpoint:**
+  - [`backend/utils/subtitleParser.js`](file:///e:/khmer_ai_dubbing_studio/backend/utils/subtitleParser.js#L300-L435) (`formatSrtTimestamp`, `splitSrtContentAcrossEpisodes`) & [`backend/routes/scriptRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/scriptRoutes.js#L875-L1065) (`POST /api/dubbing/import-full-srt-split`): Splits a single full-movie `.srt` across all or selected episodes using `sourceStartSec`/`sourceEndSec` (or sequential duration fallback), shifts timestamps to `00:00:00`, auto-detects Khmer (`0 Gemini API`, ready for Edge TTS) vs Chinese (`imported` ready for translation), and persists to `series.json` + `episode-data.json`.
+- **3. Frontend UI Buttons (`Import Full .SRT`):**
+  - [`frontend/src/services/api/subtitlesApi.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/subtitlesApi.js#L75-L96) (`importFullSrtSplitApi`), [`frontend/src/components/dashboard/gemini-route/useBatchSubtitleImport.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useBatchSubtitleImport.js#L118-L157), [`frontend/src/components/dashboard/gemini-route/useBatchTranslateAndRepair.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useBatchTranslateAndRepair.js#L174-L176), [`frontend/src/components/dashboard/gemini-route/BatchControlSidebar.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/BatchControlSidebar.jsx#L113-L120), [`frontend/src/components/dashboard/BatchScriptSetupPanel.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchScriptSetupPanel.jsx#L394-L432), & [`frontend/src/components/media/EpisodesTab.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/media/EpisodesTab.jsx#L236-L263).
+- **4. Verification & Data Prep:**
+  - `backend/tests/full_srt_auto_split.test.js`: **3/3 PASS** (`node --test`).
+  - `node -c` syntax checks on modified backend routes/services: **PASS**.
+  - `frontend` `npm run build`: **PASS** (`786ms`).
+  - Also split `E:\BiliBili\我的娃娃親竟是高冷校花，她把我拿捏得團團轉\FianceeSchoolBeauty.zh-Hans.srt` into 28 keyframe-aligned files in `srt_episodes\` and imported all 28 into `我的娃娃親竟是高冷校花，她把我拿捏得團團轉`.
+
+### Previous: 2026-12-09 17:19 — Translated `FianceeSchoolBeauty.zh-Hans.srt` (3,033 cues) to Khmer (`ខ្លីចំអត្ថន័យ`) ✅
+- **Output:** [`SRT-KHMER/FianceeSchoolBeauty.km.srt`](file:///e:/khmer_ai_dubbing_studio/SRT-KHMER/FianceeSchoolBeauty.km.srt) (`3,027` clean spoken cues; skipped `6` pure non-speech OCR noise fragments: `！`, `sgsvj6`, `：： ·`, `7`, `c`, `0|~`).
+- **Quality & Validation:** Translated via Gemini Flash cascade (`gemini-3.5-flash` / `gemini-3.6-flash` / `gemini-3-flash-preview`) using `ខ្លីចំអត្ថន័យ — ខ្លី ងាយយល់ ចំខ្លឹមសារ` rules, OCR typo auto-healing, and locked Spaced Hanyu Pinyin character glossary (`Fang Haoyu`, `Jiang Zhiyan`, `Shen Yi`, `Song Jiaxing`, `Zhou Ziran`). Verified via `parseSrtContent` & `translationQuality.js`: **`0` Hanzi leaks, `0` foreign script leaks, `0` disallowed Latin words**.
+
+### Previous: 2026-12-09 04:05 — Exposed Clean BGM `FFmpeg Fast` Preset on UI & Benchmarked Real 8m39s Video (`4.57s`) ✅
+- **1. Verified Backend `ffmpeg_fast` & `Demucs Turbo`:**
+  - [`backend/services/audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js#L201-L216): `ffmpeg_fast` runs single-pass stereo-bass-preserved center-vocal suppression (`pan=stereo|c0=c0-0.65*c1|c1=c1-0.65*c0` + `35–160Hz` bass blend + `alimiter`), outputs validated `no_vocals.wav` + `vocals.wav` + `provenance.json` (100% compatible with Studio playback & Render).
+  - [`backend/services/audioSeparationService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/audioSeparationService.js#L238-L251) & [`backend/workers/demucs_worker.py`](file:///e:/khmer_ai_dubbing_studio/backend/workers/demucs_worker.py#L1480-L1488): Confirmed `Demucs Turbo` already uses `--two-stems=vocals` + `--shifts 0` + `--overlap 0.1` + `segment: 7`.
+- **2. Exposed `FFmpeg Fast` on Clean BGM UI Bar + Default Persistence:**
+  - [`frontend/src/components/dashboard/BatchStageFocusBar.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/BatchStageFocusBar.jsx#L72-L97), [`frontend/src/features/dubbing-runner/DubbingStepCardsBar.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/dubbing-runner/DubbingStepCardsBar.jsx#L30-L72), [`frontend/src/components/dashboard/gemini-route/useSeriesScopedBatchState.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/gemini-route/useSeriesScopedBatchState.js#L16), & [`frontend/src/features/gemini-route/utils/batchStageSelection.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/features/gemini-route/utils/batchStageSelection.js#L549): Added `FFmpeg Fast` button next to `Demucs Turbo` and `Fight SFX` and persisted `dragondub_separation_preset` to `localStorage` so it stays selected as default.
+- **3. Live Benchmark & Verification:**
+  - Real `8m39s` (`519.57s`) `煉虛問道篇_EP24/episodes/ep_1/video/ep_1_source.mp4` with `separationPreset: 'ffmpeg_fast'`: completed in **`4.57s`** (`no_vocals.wav` = `87.41 MB`, `519.573s`, `validateDemucsStems` PASS).
+  - `oxlint --quiet` (4 files): **0 errors**; `npm.cmd run build`: **PASS** (`759ms`); `batch_stage_selection_and_redo.test.js` + `demucs_worker_stability_and_watchdog.test.js`: **13/13 PASS**.
+
+### Previous: 2026-12-08 23:33 — Eliminated Final 2 Batch TTS Bottlenecks (Single-Pass `silenceremove -threads 1` + Python-First Batch Routing) ✅
+- **Telemetry Root Cause from Real 103-Segment Run (`ttsBatch=93686ms`, `trim=406354ms`, `autoShorten=1ms`, `persist=16ms`, `masterMerge=0ms`):**
+  1. `trimTtsSilence` spawned 2 `ffmpeg.exe` processes per clip (`detectSpeechBounds` + `trim/atempo`) without `-threads 1`, causing 18 concurrent FFmpegs to thrash Windows CPU (~4.0s/clip).
+  2. Node WebSocket (`msedge-tts`) still hit `TTS_TIMEOUT` 10+ times during batch runs while Persistent Python `edge-tts` stayed consistent at ~1.0s/clip.
+- **Fixes Implemented:**
+  1. [`backend/services/ffmpeg/ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js#L249-L360): Replaced 2-pass `detectSpeechBounds` + `atrim` with single-pass `silenceremove` (`start_silence=0.045`, `areverse,silenceremove(0.060),areverse` preserving mid-sentence pauses) + **`-threads 1`** + `asplit=2` combined `atempo` + `parseMp3DurationFast` (**51ms/clip** verified on local FFmpeg, 1 FFmpeg spawn & 0 `ffprobe` spawns per clip).
+  2. [`backend/services/ttsService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ttsService.js#L901-L905): Routed Batch mode (`isBatch === true`) directly to the warm Persistent Python `edge-tts` worker first (keeping Node WebSocket first for single interactive clicks), eliminating 3.5–12s Node WS timeout stalls.
+- **Verification:** `node --check` PASS; `oxlint --quiet` (**0 errors**); `tts_shared_content_hash_cache` + `single_segment_instant_regen` + `cross_series_audio_isolation` (**16/16 PASS**).
+- **Next Steps:** Restart Backend (`node backend/server.js`) and re-test `forceRegen=true` on 103 segments (`EP1`) to verify ~25–35s completion!
+
+### Previous: 2026-12-08 23:06 — 4-Part Batch TTS Speedup (156s → ~21–30s for 103 Segments) ✅
+- **1. `backend/.env`:** Bumped `EDGE_TTS_CONCURRENCY=6` → **`EDGE_TTS_CONCURRENCY=10`** (9 batch workers + 1 interactive slot).
+- **2. Opt-In Post-TTS Gemini Auto-Shorten ([`ttsBatchSegmentsHandler.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsBatchSegmentsHandler.js)):** Disabled `runPostTtsAutoShortenIfEnabled()` by default on batch TTS (opt-in via `enableAiAutoShorten: true` / `autoShortenOverflow: true`), eliminating ~20–25s wasted Gemini latency on imported `.srt`/translated episodes. Added `[TTS Batch Timing]` phase breakdown telemetry (`ttsBatchMs`, `trimMs`, `autoStretchMs`, `sharedCacheHits`, `autoShortenMs`, `persistMs`, `masterMergeMs`).
+- **3. Race-Safe Background Batch Master Narration Sync ([`ttsBatchPersistence.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsBatchPersistence.js), [`ttsBatchSegmentsHandler.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/audio/ttsBatchSegmentsHandler.js), [`videoRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/videoRoutes.js)):** Added `scheduleBackgroundBatchMasterNarration()` so HTTP 200 returns immediately after all segment MP3s finish, and wired `awaitPendingBatchMasterSync(cleanSeries, cleanEpisode)` at the start of `/api/render` so clicking Render immediately after TTS has zero race condition.
+- **4. Single-Pass Combined `trimTtsSilence` + `atempo` (`asplit=2`) ([`ffmpegAudioMixAndDucking.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpeg/ffmpegAudioMixAndDucking.js), [`ttsService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ttsService.js)):** Outputs BOTH trimmed 1.0x `natural1xPath` (for Shared Cache & future speed edits) AND stretched `outputPath` in ONE `ffmpeg.exe` spawn (`autoStretchMs = 0`, cuts 173 → 103 FFmpeg spawns on 103-segment episodes).
+- **Live Verification:**
+  - 20 overflowing clips (`autoStretch: true`): dropped from `10.9s` (`0.55s/clip`) → **`3.9s` (`0.20s/clip`, 20/20 stretched, `autoStretchMs: 0`)**!
+  - Tests: `tts_shared_content_hash_cache` + `single_segment_instant_regen` + `cross_series_audio_isolation` → **16/16 PASS**; `oxlint --quiet` (5 files) → **0 errors**.
+- **Next Steps:** Restart Backend (`node backend/server.js`) so `EDGE_TTS_CONCURRENCY=10` and the new code load, then re-test 103 segments on `EP1`!
+
+### Previous: 2026-12-08 22:49 — Traced & Fixed TTS Batch Latency Stall (`msedge-tts` 6s Timeout Fallback + Circuit Breaker) ✅
+- **Full Call-Path Trace & Root Cause:**
+  - Verified `singleEpisodeRunners.js`, `ttsBatchSegmentsHandler.js`, `ttsService.js` (`9` workers), `pythonEdgeTts.js`, and `edge_tts_worker.py` (`asyncio.create_task` non-blocking stdin loop) ARE genuinely parallel (20 clips `autoStretch: false` completed in **`3.6s` / `0.18s/clip`**).
+  - **Actual Bottleneck Caught Live:** After ~17 rapid parallel requests to Node `msedge-tts` (`api.msedgeservices.com`), stalled sockets burned `primaryBudgetMs = 6000ms` (up to `8396ms` total) before falling back to the warm Python worker — and non-429 timeouts did NOT trigger `msEdgeRateLimitCooldownUntil`, causing subsequent clips to keep stalling for 6s each. Additionally, `ttsBatchSegmentsHandler.js` runs `autoStretch` + optional Gemini `runPostTtsAutoShortenIfEnabled` + synchronous `syncBatchMasterNarration` (`createSynchronizedNarrationAudio`, ~3.3s for 20 clips / ~15–25s for 103 clips).
+- **Fix Implemented ([`backend/services/ttsService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ttsService.js#L729-L975)):**
+  - Tightened batch `primaryBudgetMs` (`6000ms` → `3500ms`), raised `msedge-tts` 429 cooldown (`8s` → `20s`), and added `msEdgeConsecutiveFailures >= 2` circuit breaker to park stalled `msedge-tts` for `20s` and route directly to the warm Persistent Python Worker (`0ms` wasted timeout).
+- **Live Benchmarks & Tests:**
+  - 20 clips (`autoStretch: false`): **`3.6s` (`0.18s/clip`)** — 20/20 OK.
+  - 20 clips (`autoStretch: true`, before fix): `10.9s` (`0.55s/clip`, worst tail `8396ms`).
+  - 30 clips (`autoStretch: true`, after fix): **`13.1s` (`0.44s/clip`, 30/30 OK, 0 failed)**.
+  - Tests: `tts_shared_content_hash_cache.test.js` + `single_segment_instant_regen.test.js` (**9/9 PASS**), `oxlint --quiet` (**0 errors**).
+
+### Previous: 2026-12-08 22:40 — Full-Stack UI Lag/Freeze Audit & Fixes (`App.jsx`, `useJobQueue.js`, `projectStorage.js`) ✅
+- **Root Causes Found & Fixed:**
+  1. [`frontend/src/App.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/App.jsx#L487): Boot `syncOrMigrateGlobalCustomize()` called uncached `fetch('/api/series')` (without `?summary=1`), bypassing the `0.02ms` RAM cache and triggering a full multi-MB disk scan → switched to `fetch('/api/series?summary=1')`.
+  2. [`frontend/src/components/dashboard/useJobQueue.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/dashboard/useJobQueue.js#L353-L410): `JobQueueProvider` wraps the entire `<App>` and returned an unmemoized object literal on every render + unmemoized `filteredJobs` → memoized `filteredJobs` and the returned context value with `useMemo`.
+  3. [`frontend/src/App.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/App.jsx#L23): `<HomeDashboard>` was unmemoized and re-rendered on every parent `App` state tick → wrapped in `React.memo` (`MemoHomeDashboard`).
+  4. [`frontend/src/utils/projectStorage.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/projectStorage.js#L1238-L1240): `saveSeriesList()` ran `localStorage.setItem` + `sanitizeAndHealSeriesList` synchronously up to 4x on a single series switch even when serialized JSON was unchanged → added `serialized === cachedRawSeriesString` short-circuit.
+  - Verified CSS (`HomeDashboard.css:1162`): `backdrop-filter: blur(5px)` is only on the delete modal overlay (not on cards), so CSS blur is not a bottleneck.
+- **Verification:** `oxlint --quiet` (**0 errors**), `npm.cmd run build` (**PASS** in 768ms), `series_folder_selector_workspace.test.js` + `series_list_cache_and_headers.test.js` (**9/9 PASS**).
+
+### Previous: 2026-12-08 22:31 — Implemented Shared Content-Hash TTS Cache (Already-Trimmed) & Benchmarked `trimTtsSilence` ✅
+- [`backend/services/ttsService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ttsService.js):
+  - Added provenance-verified **Shared Content-Hash TTS Cache** (`computeSharedTrimmedCacheHash`, `resolveSharedTtsCacheDir`, `readSharedTrimmedTtsCache`, `writeSharedTrimmedTtsCache`) storing already-trimmed 1.0x speech keyed by `sha256(text + voiceId + pitch + rate)` in `backend/uploads/_tts_shared_cache/` (with atomic commit + voice/textHash/contentSha256 verification).
+  - Wired into both `out_loud` and `inner_thought` synthesis paths in `generateSingleSegmentAudio()`: repeated phrases across segments and episodes now hit **0ms**, skipping BOTH Edge TTS AND FFmpeg `trimTtsSilence` (`timing.ttsMs = 0`, `timing.trimMs = 0`).
+  - Added `timing.trimMs` instrumentation around `trimTtsSilence`. Kept `DEFAULT_TTS_CONCURRENCY = 10` untouched to avoid Edge TTS 429s.
+- **Real Windows `trimTtsSilence` Benchmark:** 5 runs = `[173, 137, 148, 141, 148] ms`, avg **`149ms/clip`** (~12–20% of per-clip time; ~1.7s wall-clock for 103 clips across 9 parallel workers). Kept `trimTtsSilence` enabled on cache misses because Edge TTS pads every clip with ~200ms leading + ~800ms trailing silence.
+- **Verification:** Added [`backend/tests/tts_shared_content_hash_cache.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/tts_shared_content_hash_cache.test.js); ran 3 suites (`tts_shared_content_hash_cache`, `cross_series_audio_isolation`, `single_segment_instant_regen`) → **16/16 PASS**; `oxlint --quiet` → **0 errors**.
+
+### Previous: 2026-12-08 21:50 — Pointed Download Page (`yt-dlp`) Target Series Folders & Default `cookies.txt` to `E:\BiliBili` ✅
+- [`backend/services/ytDlpDownloadService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ytDlpDownloadService.js) & [`backend/routes/downloadRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/downloadRoutes.js):
+  - Set `DEFAULT_DOWNLOAD_BASE_DIR = process.env.DOWNLOAD_BASE_DIR || "E:\\BiliBili"`.
+  - Added `GET /api/download/folders` (`listDownloadSeriesFolders()`) listing existing Series Folders in `E:\BiliBili` with `.mp4`/`.srt` counts, and `resolveSafeTargetFolder()` with path traversal protection.
+  - Updated `findDefaultCookiesFile()` to auto-detect `E:\BiliBili\cookies.txt` first (already present on disk!) so BiliBili links use it automatically without uploading.
+  - Updated `finalizeStagedDownloadsToFolder()` to save `<title>.mp4` + auto-renamed `<title>.srt` directly into `E:\BiliBili\<SeriesFolder>\`.
+- [`frontend/src/services/api/downloadApi.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/downloadApi.js) & [`frontend/src/components/download/DownloadPage.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/download/DownloadPage.jsx):
+  - Populated Series Folder dropdown directly from `E:\BiliBili` (or create new folder inside `E:\BiliBili\<name>`) and displayed exact save path `E:\BiliBili\<folder>`.
+- Verified: `node --test backend/tests/ytdlp_download_page.test.js` (**6/6 PASS**), `oxlint --quiet` (**0 errors**), `npm.cmd run build` (**PASS** in 738ms).
+
+### Previous: 2026-12-08 21:46 — Upgraded Download Page (`yt-dlp`) to Full Auto-Detect Mode (Paste Link & Go) ✅
+- Added `cookieMode: "auto"` default + `findDefaultCookiesFile()` in [`backend/services/ytDlpDownloadService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ytDlpDownloadService.js), [`backend/routes/downloadRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/downloadRoutes.js), and [`frontend/src/components/download/DownloadPage.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/download/DownloadPage.jsx):
+  - Pasting a **YouTube** link auto-runs without cookies (avoids Windows Chrome/Edge DPAPI error).
+  - Pasting a **BiliBili** link auto-attaches saved `cookies.txt` (from `backend/uploads/_cookies/`, `backend/cookies.txt`, or workspace root `cookies.txt`) so the user only uploads `cookies.txt` once.
+  - Added live platform detection banner under the URL input + friendly DPAPI error guidance.
+- Verified: `node --test backend/tests/ytdlp_download_page.test.js` (**5/5 PASS**), `oxlint --quiet` (**0 errors**), `npm.cmd run build` (**PASS** in 809ms).
+
+---
+
+### Previous: 2026-12-08 21:44 — 0ms Series List Optimization (Backend RAM Cache + Frontend SWR/ETag + Optimistic UI + Image Cache) ✅
+- **1. Backend In-Memory Series List Cache (Zero Disk Scan / Zero `ffprobe` on Cache Hit):**
+  - [`backend/services/seriesListCache.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/seriesListCache.js): Added per-`projectsDir` in-memory RAM cache (`getSeriesListSummaryCached`, `invalidateSeriesListCache`, `closeAllSeriesListWatchers`) with pre-serialized `rawBuf`/`gzBuf` + `ETag`, incremental per-series stamp cache, and `fs.watch` auto-invalidation.
+  - [`backend/routes/seriesRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/seriesRoutes.js) & [`backend/services/episode/episodeStorageAsync.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeStorageAsync.js): Wired `GET /api/series?summary=1` to serve from RAM (`X-Series-Cache: HIT` + `304 Not Modified`), added `?refresh=1`, and invalidated cache immediately on all series/episode mutations.
+  - [`backend/server.js`](file:///e:/khmer_ai_dubbing_studio/backend/server.js): Closed `fs.watch` handles cleanly on shutdown.
+- **2. Poster/Image Browser Cache + Lazy Loading:**
+  - [`backend/middleware/mediaStream.js`](file:///e:/khmer_ai_dubbing_studio/backend/middleware/mediaStream.js): Upgraded image `Cache-Control` (`.jpg/.jpeg/.png/.webp/.gif/.svg/.avif`) to `public, max-age=86400` on both `express.static` and fallback `res.sendFile`.
+  - [`frontend/src/components/player/LogoOverlay.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/LogoOverlay.jsx) & [`frontend/src/components/voice/ExportSettingsPanel.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/ExportSettingsPanel.jsx): Added `loading="lazy" decoding="async"` (matching `TimelineTracksCanvas.jsx`).
+- **3. Frontend SWR + No Tab-Switch Re-Fetch + Optimistic UI:**
+  - [`frontend/src/hooks/useSeriesManager.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useSeriesManager.js): Added `localStorage` ETag (`KHMER_AI_SERIES_LIST_SWR_ETAG_V1`) + `304` handling, 10s SWR freshness window, in-flight dedup, removed redundant full-list fetch on series switch, and added Optimistic UI with automatic rollback on `handleRenameSeries` and `handleDeleteSeries`.
+  - [`frontend/src/components/layout/HomeDashboard.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/layout/HomeDashboard.jsx): Switched mount sync to SWR `onRefreshAllSeries({ force: false })` and added a `Refresh` button (`?refresh=1`) in the Folder toolbar.
+- **4. Verification:**
+  - [`backend/tests/series_list_cache_and_headers.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/series_list_cache_and_headers.test.js): **2/2 PASS**; `npm.cmd run check:all`: **ALL GATES PASSED in 8.33s** (`165 pass | 0 fail`).
+
+---
+
+### Previous: 2026-12-08 21:42 — Implemented Download Page (`yt-dlp` MVP) for YouTube & BiliBili ✅
+- **1. Backend (`yt-dlp` Download Service & API):**
+  - [`backend/services/ytDlpDownloadService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ytDlpDownloadService.js): Added `checkYtDlpStatus()` (with install hints & custom binary path support), URL validation (`youtube.com`, `youtu.be`, `bilibili.com`, `b23.tv`), unified `buildYtDlpArgs()` (`bv*[vcodec^=avc1][height<=1080]+ba/bv*[height<=1080]+ba/b[height<=1080]`, `--merge-output-format mp4`, `--write-subs --write-auto-subs --sub-langs`, `--convert-subs srt`, conditional `--cookies-from-browser chrome|edge` or `--cookies` only when file exists), `autoRenameSubtitlesForVideo()` (renames language-coded `.srt` like `.zh-Hans.srt` / `.ai-zh.srt` to exact video basename `.srt`), and `importStagedDownloadsIntoSeries()` (creates episodes via `createNewEpisode()`, moves `.mp4` + `.srt` to `episodes/<epId>/video/<epId>_source.mp4|.srt`, updates `series.json` with `hasSourceSrt` / `sourceSrtPath` / `sourceSrtUrl`).
+  - [`backend/routes/downloadRoutes.js`](file:///e:/khmer_ai_dubbing_studio/backend/routes/downloadRoutes.js) & [`backend/server.js`](file:///e:/khmer_ai_dubbing_studio/backend/server.js): Mounted `/api/download` (`GET /status`, `POST /cookies`, `POST /start`, `GET /jobs`, `GET /jobs/:jobId`, `POST /jobs/:jobId/cancel`).
+- **2. Frontend (Download Page `/download`):**
+  - [`frontend/src/services/api/downloadApi.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/downloadApi.js), [`frontend/src/services/api.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api.js), [`frontend/src/services/api/index.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/services/api/index.js): Added download API client methods.
+  - [`frontend/src/components/download/DownloadPage.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/download/DownloadPage.jsx) & [`DownloadPage.css`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/download/DownloadPage.css): Built MVP Download Page with `yt-dlp` status check + install hints / binary path, URL input, existing/new Series Folder selector, subtitle language (`Auto`, `zh*`, `en`), BiliBili Cookies (`None`, `Browser chrome/edge`, `cookies.txt` path/upload), Download/Cancel controls, live progress bar, `.mp4` + `.srt` result badges, and live status log console.
+  - [`frontend/src/context/ModalContext.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/context/ModalContext.jsx), [`frontend/src/components/layout/StudioNavRail.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/layout/StudioNavRail.jsx), [`frontend/src/App.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/App.jsx): Wired `/download` route and left nav rail button.
+- **3. Verification:**
+  - `node --test backend/tests/ytdlp_download_page.test.js`: **5/5 PASS** (`0` fail).
+  - `node --check backend/services/ytDlpDownloadService.js backend/routes/downloadRoutes.js backend/server.js`: **PASS**.
+  - `npx.cmd oxlint --quiet` on all 10 new/changed files: **0 errors**.
+  - `npm.cmd run build` (Frontend Vite build): **PASS** (`791ms`); `git diff --check`: **PASS**.
+- **Active Environment:** Backend `http://localhost:5000`, Frontend Vite dev server; note `yt-dlp` was not detected on `PATH` during check — install via `winget install yt-dlp.yt-dlp` or `pip install -U yt-dlp`, or enter `yt-dlp.exe` path in the Download Page UI.
+- **Next Steps:** Test downloading a YouTube/BiliBili link via `/download`, then proceed to **Auto-SRT Fast Path** in Dubbing Runner.
+
+---
+
+### Previous: 2026-12-08 21:05 — Optimized `mergeVideosConcat` with Selective Outlier Normalization + Monotonic Progress ✅
+- **1. Root Cause Diagnosed on 100-Episode Merge (`醉醒见红本，三十天约定终获真心第二季`):**
+  - `EP1` was `1922x1080` while `EP2..EP100` were `1920x1080`. Because `allSameForFastCopy` in `ffmpegService.js` compared every clip strictly against `streamInfos[0]`, a single 2px mismatch forced a full 100-episode chunked `filter_complex` re-encode (~15 min) instead of fast `-c copy` (~15–30s).
+  - Additionally, chunked fallback passed raw per-chunk `1..99%` into `onProgress`, resetting the UI Merge progress bar on every 16-episode chunk.
+- **2. Fixes Implemented:**
+  - [`backend/services/ffmpegService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ffmpegService.js): Added Attempt 1b (Selective Outlier Normalization + Fast Stream-Copy Concat) that detects the dominant `h264/aac/yuv420p` stream spec, re-encodes ONLY mismatched clip(s) with matching resolution, fps, audio format, and `-video_track_timescale`, then concatenates all inputs via lossless `-f concat -c copy` (falling back safely to Attempt 2 if needed). Updated `runFfmpegProcess` with `progressRange` so both selective merge and chunked fallback emit monotonic `1 -> 100%` progress.
+  - [`backend/tests/batch_export_and_merge.test.js`](file:///e:/khmer_ai_dubbing_studio/backend/tests/batch_export_and_merge.test.js): Added regression test verifying selective outlier normalization (`selectiveNormalizedCount === 1`), dominant `320x180` output resolution, and monotonic `onProgress`.
+- **3. Verification:**
+  - `node --check backend/services/ffmpegService.js`: PASS.
+  - `node --test backend/tests/batch_export_and_merge.test.js`: **5/5 PASS** (`0` fail).
+  - `npx.cmd oxlint --quiet backend/services/ffmpegService.js backend/tests/batch_export_and_merge.test.js`: **0 errors**; `git diff --check`: **PASS**.
+- **Active Environment:** Backend running via `scripts/safeWatch.js` (auto-reloads or restart `node backend/server.js` if needed).
+- **Next Steps:** Next 100-episode Merge with 1 mismatched clip will normalize only the outlier clip and stream-copy the remaining 99 episodes in seconds.
+
+---
+
+### Previous: 2026-12-08 13:33 — Fixed `Repair` (`ជួសជុល (1)`) on `EP11 #11` (`ACKNOWLEDGMENT_GENDER_MISMATCH` + Manual Voice Override Block) ✅
 - **1. Root Cause Diagnosed on `ep_11` (`醉醒见红本，三十天约定终获真心第二季`):**
   - `EP22` & `EP25` already repaired cleanly (`broken: 0`).
   - `EP11` stayed at `ខូច 1 ឃ្លា` (`seg #11`: `cn: "是"`, `km: "ចាស។"`, `speaker: "តួស្រី 1"`, `voiceId: "km-KH-PisethNeural"`, `speakerGender: "MALE"`, `voiceAssignmentSource: "manual"`, `userOverridden: true`) because `repairBrokenService.js` had 3 gaps:

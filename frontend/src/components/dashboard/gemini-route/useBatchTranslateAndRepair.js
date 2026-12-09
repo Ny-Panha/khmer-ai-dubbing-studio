@@ -172,6 +172,7 @@ export function useBatchTranslateAndRepair({
     setBatchError,
     setBatchSuccess,
     onPatchEpisode,
+    refreshSeriesIfOriginActive,
     refreshEpisodeIfOriginActive,
   });
 

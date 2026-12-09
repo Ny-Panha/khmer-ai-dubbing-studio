@@ -546,7 +546,7 @@ export function buildStageRedoConfirmDialog(plan, opts = {}) {
     count,
     breakdownText: formatRedoBreakdownText(plan),
     isOcrOnly: opts.pipelineMode === 'ocr_only',
-    presetLabel: opts.separationPreset === 'fight_sfx' ? 'Fight SFX' : 'Demucs Turbo',
+    presetLabel: opts.separationPreset === 'fight_sfx' ? 'Fight SFX' : (opts.separationPreset === 'ffmpeg_fast' ? 'FFmpeg Fast' : 'Demucs Turbo'),
   });
   return {
     variant: 'warning',

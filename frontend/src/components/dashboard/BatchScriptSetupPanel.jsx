@@ -1,7 +1,7 @@
 import React from 'react';
 import {
   Sparkles, Loader2, FileText, Settings2, ChevronDown, ChevronUp, Zap,
-  MessageSquare, Layers, Film, Mic, Check, BookOpen,
+  MessageSquare, Layers, Film, Mic, Check, BookOpen, Scissors,
 } from 'lucide-react';
 import {
   GENRE_OPTIONS,
@@ -35,10 +35,12 @@ function BatchScriptSetupPanel({
   setCustomText,
   handleGenreChange,
   subtitleFileInputRef,
+  fullSrtFileInputRef,
   isImportingSubtitles,
   importSuccess,
   importErrors,
   handleImportBatchSubtitleFile,
+  handleImportFullSrtSplit,
 }) {
   const [batchSubtitleImportMode, setBatchSubtitleImportMode] = React.useState('auto');
   return (
@@ -373,7 +375,7 @@ function BatchScriptSetupPanel({
               type="button"
               disabled={isImportingSubtitles}
               onClick={() => subtitleFileInputRef.current?.click()}
-              title="📄 Import .srt / .json"
+              title="📄 Import .srt / .json (១ ភាគ)"
               style={{
                 padding: '4px 10px',
                 borderRadius: 6,
@@ -391,6 +393,45 @@ function BatchScriptSetupPanel({
               {isImportingSubtitles ? <Loader2 size={12} className="animate-spin" /> : <FileText size={12} />}
               <span>{batchSubtitleImportMode === 'khmer_direct' ? '📄 Import Khmer .srt (0 API)' : '📄 Import .srt / .json'}</span>
             </button>
+
+            {typeof handleImportFullSrtSplit === 'function' && (
+              <>
+                <input
+                  ref={fullSrtFileInputRef}
+                  type="file"
+                  accept=".srt"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) handleImportFullSrtSplit(file, batchSubtitleImportMode);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  data-testid="btn-batch-import-full-srt-split"
+                  disabled={isImportingSubtitles}
+                  onClick={() => fullSrtFileInputRef?.current?.click()}
+                  title="បញ្ចូល Full .SRT (រឿងវែង ១ file) ហើយ Auto-Split + រំកិលម៉ោងចូលគ្រប់ភាគស្វ័យប្រវត្តិ"
+                  style={{
+                    padding: '4px 10px',
+                    borderRadius: 6,
+                    fontSize: '0.70rem',
+                    fontWeight: 700,
+                    background: 'rgba(251, 191, 36, 0.12)',
+                    color: '#FBBF24',
+                    border: '1px solid rgba(251, 191, 36, 0.35)',
+                    cursor: isImportingSubtitles ? 'not-allowed' : 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                  }}
+                >
+                  {isImportingSubtitles ? <Loader2 size={12} className="animate-spin" /> : <Scissors size={12} />}
+                  <span>Import Full .SRT (Auto-Split)</span>
+                </button>
+              </>
+            )}
             {importSuccess && (
               <span style={{ color: '#34D399', fontSize: '0.68rem', fontWeight: 700 }}>
                 ✓ {importSuccess}

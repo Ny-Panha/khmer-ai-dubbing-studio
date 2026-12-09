@@ -15,6 +15,7 @@ export * from './api/jobsApi.js';
 export * from './api/subtitlesApi.js';
 export * from './api/mediaApi.js';
 export * from './api/audioApi.js';
+export * from './api/downloadApi.js';
 
 // Explicit re-exports & delegates for static analysis and backend verification tests:
 // 1. Demucs vocal separation endpoints (reusable_1by1_dubbing_feature.test.js)

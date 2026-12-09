@@ -938,6 +938,37 @@ async function detectSubtitleChangePoints(inputVideoPath, startSec = 0, duration
  * Splits a long video (e.g. 1-2 hours) into episode clips of specified duration (e.g. 8 mins)
  * using lossless fast stream copy (-c copy). Takes just a few seconds!
  */
+function probeKeyframeAtOrBefore(inputVideoPath, targetSec) {
+  if (!Number.isFinite(targetSec) || targetSec <= 0) return 0;
+  try {
+    const safeIn = getSafeCliPath(inputVideoPath);
+    const readStart = Math.max(0, targetSec - 15).toFixed(3);
+    const readEnd = (targetSec + 0.5).toFixed(3);
+    const raw = execFileSync(
+      FFPROBE_PATH,
+      [
+        "-v", "error",
+        "-read_intervals", `${readStart}%${readEnd}`,
+        "-skip_frame", "nokey",
+        "-select_streams", "v:0",
+        "-show_entries", "frame=pts_time",
+        "-of", "csv=p=0",
+        safeIn,
+      ],
+      { encoding: "utf8", windowsHide: true }
+    );
+    const candidates = raw
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => parseFloat(line.replace(/,/g, "")))
+      .filter((t) => Number.isFinite(t) && t <= targetSec + 0.05)
+      .sort((a, b) => a - b);
+    return candidates.length > 0 ? candidates[candidates.length - 1] : targetSec;
+  } catch (_) {
+    return targetSec;
+  }
+}
+
 async function splitVideoIntoEpisodes({
   inputVideoPath,
   targetDurationSec,
@@ -1009,15 +1040,16 @@ async function splitVideoIntoEpisodes({
       safeOut,
     ];
 
+    let usedFallbackReencode = false;
     await new Promise((resolve, reject) => {
       const proc = spawn(FFMPEG_PATH, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
       let errLog = "";
       proc.stderr.on("data", (d) => { errLog += d.toString(); });
       proc.on("close", (code) => {
         if (code === 0 && fs.existsSync(chunk.outputPath)) {
-          results.push(chunk);
           resolve();
         } else {
+          usedFallbackReencode = true;
           console.warn(`[FFmpegService] Fast copy failed for Ep ${chunk.episodeNumber}, attempting re-encode...`);
           const fallbackArgs = [
             "-y",
@@ -1034,7 +1066,6 @@ async function splitVideoIntoEpisodes({
           proc2.on("error", reject);
           proc2.on("close", (c2) => {
             if (c2 === 0 && fs.existsSync(chunk.outputPath)) {
-              results.push(chunk);
               resolve();
             } else {
               reject(new Error(`Failed to create episode clip: code ${c2}`));
@@ -1043,6 +1074,26 @@ async function splitVideoIntoEpisodes({
         }
       });
       proc.on("error", reject);
+    });
+
+    let actualDuration = chunk.duration;
+    try {
+      const chunkMeta = await getVideoMetadata(chunk.outputPath);
+      if (chunkMeta?.duration > 0) {
+        actualDuration = chunkMeta.duration;
+      }
+    } catch (_) {}
+
+    const sourceStartSec = usedFallbackReencode
+      ? chunk.start
+      : probeKeyframeAtOrBefore(inputVideoPath, chunk.start);
+    const sourceEndSec = Number((sourceStartSec + actualDuration).toFixed(3));
+
+    results.push({
+      ...chunk,
+      duration: Number(actualDuration.toFixed(3)),
+      sourceStartSec: Number(sourceStartSec.toFixed(3)),
+      sourceEndSec,
     });
   }
 

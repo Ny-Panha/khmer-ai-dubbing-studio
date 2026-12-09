@@ -226,11 +226,14 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
   pipeFileStream(fileStream);
 });
 
-// Standard static files middleware (cache immutable thumbnails/images so timeline filmstrips never flood revalidation requests)
+const IMAGE_EXT_REGEX = /\.(?:jpe?g|png|webp|gif|svg|avif)$/i;
+const IMAGE_CACHE_CONTROL = "public, max-age=86400";
+
+// Standard static files middleware (cache posters/thumbnails/images for 24h so UI never floods revalidation requests)
 router.use(express.static(uploadsDir, {
   setHeaders: (res, servedPath) => {
-    if (/\.(?:jpe?g|png|webp|gif|svg)$/i.test(servedPath)) {
-      res.setHeader("Cache-Control", "public, max-age=3600");
+    if (IMAGE_EXT_REGEX.test(servedPath)) {
+      res.setHeader("Cache-Control", IMAGE_CACHE_CONTROL);
     }
   },
 }));
@@ -251,6 +254,9 @@ router.get("/*", async (req, res, next) => {
     if (err.code !== "ENOENT") return next(err);
   }
   if (directStat?.isFile()) {
+    if (IMAGE_EXT_REGEX.test(directPath)) {
+      res.setHeader("Cache-Control", IMAGE_CACHE_CONTROL);
+    }
     return res.sendFile(directPath);
   }
 
@@ -265,6 +271,9 @@ router.get("/*", async (req, res, next) => {
       if (err.code !== "ENOENT") return next(err);
     }
     if (resolvedStat?.isFile()) {
+      if (IMAGE_EXT_REGEX.test(resolved)) {
+        res.setHeader("Cache-Control", IMAGE_CACHE_CONTROL);
+      }
       return res.sendFile(resolved);
     }
   }

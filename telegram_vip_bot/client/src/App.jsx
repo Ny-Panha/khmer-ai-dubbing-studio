@@ -42,6 +42,23 @@ const TOAST_ICONS = {
   share: ShareNetwork
 };
 
+function getPhnomPenhDateKey(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Phnom_Penh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function shiftDateKey(dateKey, days) {
+  const date = new Date(`${dateKey}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
 export default function App() {
   const [initData] = useState(() => extractInitData());
   const [loading, setLoading] = useState(true);
@@ -56,6 +73,12 @@ export default function App() {
   const [members, setMembers] = useState([]);
   const [memberFilter, setMemberFilter] = useState('all');
   const [memberSearch, setMemberSearch] = useState('');
+  const [memberJoinDatePreset, setMemberJoinDatePreset] = useState('all');
+  const [memberAdvancedFilters, setMemberAdvancedFilters] = useState({
+    from: '',
+    to: '',
+    sort: 'soonest'
+  });
 
   const [paymentFilter, setPaymentFilter] = useState('pending');
   const [payments, setPayments] = useState([]);
@@ -114,14 +137,39 @@ export default function App() {
   }, [initData]);
 
   const loadMembers = useCallback(
-    async (f = memberFilter, s = memberSearch) => {
-      const qs = new URLSearchParams({ filter: f, search: s });
+    async (f = memberFilter, s = memberSearch, advanced = memberAdvancedFilters) => {
+      const qs = new URLSearchParams({
+        filter: f,
+        search: s,
+        dateField: 'joinedAt',
+        sort: advanced.sort || 'soonest'
+      });
+      for (const key of ['from', 'to']) {
+        if (advanced[key] !== '') qs.set(key, advanced[key]);
+      }
       const data = await apiFetch(initData, `/api/webapp/admin/members?${qs.toString()}`);
       setMembers(data.members || []);
       setStats(data.stats || null);
     },
-    [initData, memberFilter, memberSearch]
+    [initData, memberFilter, memberSearch, memberAdvancedFilters]
   );
+
+  const handleJoinDatePresetChange = preset => {
+    setMemberJoinDatePreset(preset);
+    if (preset === 'custom') return;
+
+    const today = getPhnomPenhDateKey();
+    const ranges = {
+      all: { from: '', to: '' },
+      today: { from: today, to: today },
+      last7days: { from: shiftDateKey(today, -6), to: today },
+      thisMonth: { from: `${today.slice(0, 7)}-01`, to: today }
+    };
+    const range = ranges[preset];
+    if (range) {
+      setMemberAdvancedFilters(current => ({ ...current, ...range }));
+    }
+  };
 
   const loadPayments = useCallback(
     async (pf = paymentFilter) => {
@@ -527,8 +575,12 @@ export default function App() {
                   members={members}
                   filter={memberFilter}
                   search={memberSearch}
+                  advancedFilters={memberAdvancedFilters}
+                  joinDatePreset={memberJoinDatePreset}
                   onFilterChange={setMemberFilter}
                   onSearchChange={setMemberSearch}
+                  onAdvancedFiltersChange={setMemberAdvancedFilters}
+                  onJoinDatePresetChange={handleJoinDatePresetChange}
                   onOpenAddNew={() => {
                     setNewDays(30);
                     setAddNewOpen(true);

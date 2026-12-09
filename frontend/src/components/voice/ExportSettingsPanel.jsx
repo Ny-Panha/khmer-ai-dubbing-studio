@@ -389,7 +389,7 @@ function ExportSettingsPanel({
                     justifyContent: 'center',
                   }}>
                     {settings?.logoImage ? (
-                      <img src={settings.logoImage} alt="Logo" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                      <img src={settings.logoImage} alt="Logo" loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                     ) : (
                       <Image size={20} color="#64748b" />
                     )}

@@ -13,7 +13,7 @@ import {
 
 const PIPELINE_MODES = ['standard', 'fast_ocr', 'ocr_only'];
 const TRANSLATION_PROVIDERS = ['auto', 'openai', 'gemini'];
-const SEPARATION_PRESETS = ['turbo', 'fight_sfx'];
+const SEPARATION_PRESETS = ['turbo', 'ffmpeg_fast', 'fight_sfx'];
 
 // Batch execution state (TTS, Demucs, repair, Run-All-3) is owned per folder: episode ids such
 // as ep_1/ep_3 exist in several series folders, so every field below lives in the bucket of the
@@ -151,6 +151,10 @@ export function useBatchSetupPreferences(activeEpisode, activeSeries, isOpen) {
   useEffect(() => {
     writeSavedLocalOption('dragondub_translation_provider', translationProvider);
   }, [translationProvider]);
+
+  useEffect(() => {
+    writeSavedLocalOption('dragondub_separation_preset', separationPreset);
+  }, [separationPreset]);
 
   useEffect(() => {
     if (!isOpen) return undefined;

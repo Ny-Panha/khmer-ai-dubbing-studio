@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import {
   checkEpisodeHasScript,
   getEpisodeBrokenSummary,
@@ -29,6 +29,8 @@ export function useBatchPipelineActions({
   } = batchSetters;
 
   const [isStoppingAllTranslate, setIsStoppingAllTranslate] = useState(false);
+  const [isBatchRescanningGender, setIsBatchRescanningGender] = useState(false);
+  const rescanGenderAbortRef = useRef(false);
 
   const handleKillTranslate = async (targetOrJob = null) => {
     try {
@@ -117,6 +119,92 @@ export function useBatchPipelineActions({
     }
   };
 
+  const handleStopBatchRescanGender = () => {
+    rescanGenderAbortRef.current = true;
+    setBatchInfo('🛑 កំពុងបញ្ឈប់ការស្កេនភេទ 1-by-1 បន្ទាប់ពីភាគបច្ចុប្បន្នចប់...');
+  };
+
+  const handleBatchRescanGender1By1 = async (targetOverride = null) => {
+    if (isBatchRescanningGender) return;
+    const rawTargets = Array.isArray(targetOverride) && targetOverride.length > 0
+      ? targetOverride
+      : (selectedEpIds.size > 0
+        ? episodes.filter((ep) => selectedEpIds.has(ep.id))
+        : episodes);
+    const targets = rawTargets.filter((ep) => checkEpisodeHasScript(ep));
+    if (targets.length === 0) {
+      setBatchError('⚠️ មិនទាន់មានភាគដែលមាន Script សម្រាប់ស្កេនភេទទេ!');
+      return;
+    }
+
+    rescanGenderAbortRef.current = false;
+    setIsBatchRescanningGender(true);
+    setBatchError(null);
+    setBatchSuccess(null);
+
+    let doneCount = 0;
+    let failCount = 0;
+    let totalMale = 0;
+    let totalFemale = 0;
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (rescanGenderAbortRef.current) break;
+        const ep = targets[i];
+        const epId = ep.id;
+        const epLabel = `EP${ep.episodeNumber || epId}`;
+        const sId = ep.seriesId || currentSeriesId;
+        if (!sId) {
+          failCount++;
+          continue;
+        }
+
+        setBatchInfo(`✨ កំពុងស្កេនភេទ 1-by-1: ${epLabel} (${i + 1}/${targets.length})...`);
+        setRescanningEpisodeIds((prev) => new Set(prev).add(epId));
+        try {
+          const res = await fetch('/api/rescan-episode-gender', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ seriesId: sId, episodeId: epId }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.success) throw new Error(data.error || 'Rescan failed');
+          doneCount++;
+          totalMale += Number(data.maleCueCount || 0);
+          totalFemale += Number(data.femaleCueCount || 0);
+          await refreshEpisodeIfOriginActive(sId, epId);
+        } catch (err) {
+          console.error(`[BatchRescanGender] Failed on ${epLabel}:`, err);
+          failCount++;
+        } finally {
+          setRescanningEpisodeIds((prev) => {
+            const next = new Set(prev);
+            next.delete(epId);
+            return next;
+          });
+        }
+      }
+
+      if (currentSeriesId) {
+        await refreshSeriesIfOriginActive(currentSeriesId);
+      }
+      setBatchInfo(null);
+      if (rescanGenderAbortRef.current) {
+        setBatchInfo(`🛑 បានបញ្ឈប់ស្កេនភេទ (រួចរាល់ ${doneCount}/${targets.length} ភាគ: 👨 ${totalMale} • 👩 ${totalFemale})`);
+      } else if (failCount > 0 && doneCount === 0) {
+        setBatchError(`🛑 ស្កេនភេទ 1-by-1 បរាជ័យ (${failCount} ភាគ)`);
+      } else {
+        setBatchSuccess(
+          `🎉 ស្កេនភេទ 1-by-1 ចប់ ${doneCount}/${targets.length} ភាគ: 👨 ប្រុស ${totalMale} ឃ្លា • 👩 ស្រី ${totalFemale} ឃ្លា!` +
+          (failCount > 0 ? ` (បរាជ័យ ${failCount})` : '')
+        );
+      }
+    } finally {
+      rescanGenderAbortRef.current = false;
+      setIsBatchRescanningGender(false);
+    }
+  };
+
   // Master Run All 3 Steps (Auto-Pipeline: Translate -> AI Khmer Voice -> Demucs Clean BGM)
   const handleRunAll3Steps = async (targetOverride = null) => {
     const hasOverride = Array.isArray(targetOverride) && targetOverride.length > 0;
@@ -155,8 +243,11 @@ export function useBatchPipelineActions({
   return {
     isStoppingAllTranslate,
     setIsStoppingAllTranslate,
+    isBatchRescanningGender,
     handleKillTranslate,
     handleRescanEpisodeGender,
+    handleBatchRescanGender1By1,
+    handleStopBatchRescanGender,
     handleRunAll3Steps,
   };
 }

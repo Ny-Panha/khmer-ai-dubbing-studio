@@ -190,6 +190,7 @@ function classifyTextEvent({
   textRegion = '',
   deliveryType = 'dialogue',
   isCenterBottom = null,
+  source = '',
 } = {}) {
   const clean = normalizeSubtitleSurface(text);
   const explicit = String(textCategory || '').trim().toLowerCase();
@@ -203,6 +204,14 @@ function classifyTextEvent({
   if (!hanzi) {
     if (WATERMARK_PATTERNS.some((re) => re.test(clean))) return TEXT_CATEGORIES.WATERMARK;
     if (/[\u1780-\u17FF]/.test(clean)) return TEXT_CATEGORIES.DIALOGUE;
+    const isExternalSubtitle = source === 'external_srt' || source === 'external_json';
+    const hasLatinWords = /[A-Za-z\u00C0-\u024F]{2,}/.test(clean);
+    const hasUrlOrTimecode =
+      /(?:https?:\/\/|www\.|[\w-]+\.[A-Za-z]{2,}(?:\/\S*)?)/i.test(clean) ||
+      /(?:^|\s)\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?(?:\s|$)/i.test(clean);
+    if (isExternalSubtitle || (String(position || '').toLowerCase() === 'bottom_subtitle' && hasLatinWords && !hasUrlOrTimecode)) {
+      return TEXT_CATEGORIES.DIALOGUE;
+    }
     return TEXT_CATEGORIES.DECORATIVE;
   }
 
@@ -500,6 +509,7 @@ function consolidateContinuousIntroductionCues(cues = [], { rawObservations = []
             orientation: cue.orientation,
             textRegion: cue.textRegion,
             deliveryType: cue.deliveryType,
+            source: cue.source,
           });
       if (!isExternalSubtitle && dropNonSpokenMetadata && isNonSpokenMetadataCategory(textCategory)) {
         return null;

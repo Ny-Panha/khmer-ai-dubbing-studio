@@ -66,6 +66,18 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
   // Strip UTF-8 BOM and normalize line endings
   const normalized = srtText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const blocks = normalized.split(/\n\s*\n+/);
+  const fileHasKhmer = blocks.some((block) => {
+    const lines = block.trim().split('\n').map((line) => line.trim()).filter(Boolean);
+    const timeLineIdx = lines.findIndex((line) => line.includes('-->'));
+    if (timeLineIdx === -1) return false;
+    const text = lines
+      .slice(timeLineIdx + 1)
+      .join(' ')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\{\\[^}]+\}/g, '')
+      .trim();
+    return isKhmerText(text);
+  });
   const rawSegments = [];
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
@@ -127,7 +139,7 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
     const hasKhmerChars = isKhmerText(text);
     const isKhmer = importMode === 'khmer_direct' ||
       subtitleLanguage === 'khmer' ||
-      (importMode !== 'chinese_translate' && hasKhmerChars);
+      (importMode !== 'chinese_translate' && (hasKhmerChars || fileHasKhmer));
 
     if (isKhmer) {
       rawSegments.push({
@@ -218,6 +230,15 @@ function parseJsonContent(jsonInput, mode = GENERATION_MODES.FAST_OCR, options =
     return { success: false, segments: [], validationErrors: [errMsg], warnings: [errMsg] };
   }
 
+  const fileHasKhmer = parsedArray.some((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const text = String(
+      item.khmerTranslatedText ?? item.khmerText ?? item.khmer ??
+      item.originalChineseText ?? item.chineseText ?? item.text ?? item.originalText ?? item.content ?? ''
+    );
+    return isKhmerText(text);
+  });
+
   const rawSegments = [];
   for (let i = 0; i < parsedArray.length; i++) {
     const item = parsedArray[i];
@@ -241,7 +262,7 @@ function parseJsonContent(jsonInput, mode = GENERATION_MODES.FAST_OCR, options =
     const isKhmer = importMode === 'khmer_direct' ||
       subtitleLanguage === 'khmer' ||
       hasKhmerField ||
-      (importMode === 'auto' && isKhmerText(text));
+      (importMode !== 'chinese_translate' && (isKhmerText(text) || fileHasKhmer));
 
     if (isKhmer) {
       rawSegments.push({
@@ -297,10 +318,138 @@ function parseJsonContent(jsonInput, mode = GENERATION_MODES.FAST_OCR, options =
   };
 }
 
+/**
+ * Format seconds into SRT timestamp "HH:MM:SS,mmm".
+ *
+ * @param {number} sec
+ * @returns {string}
+ */
+function formatSrtTimestamp(sec) {
+  const clamped = Math.max(0, Number(sec) || 0);
+  const totalMs = Math.round(clamped * 1000);
+  const h = Math.floor(totalMs / 3600000);
+  const remH = totalMs % 3600000;
+  const min = Math.floor(remH / 60000);
+  const remM = remH % 60000;
+  const s = Math.floor(remM / 1000);
+  const ms = remM % 1000;
+  return (
+    String(h).padStart(2, '0') + ':' +
+    String(min).padStart(2, '0') + ':' +
+    String(s).padStart(2, '0') + ',' +
+    String(ms).padStart(3, '0')
+  );
+}
+
+/**
+ * Split a full-movie SRT string into per-episode SRT slices using each episode's
+ * [startSec, endSec] timeline window and shift timestamps to start at 00:00:00.
+ *
+ * @param {string} srtText
+ * @param {Array<{ episodeId: string, episodeNumber?: number, startSec: number, endSec: number, durationSec?: number }>} episodeRanges
+ * @returns {{ success: boolean, totalCues: number, isKhmer: boolean, slices: Array<object>, warnings: Array<string> }}
+ */
+function splitSrtContentAcrossEpisodes(srtText = '', episodeRanges = []) {
+  const warnings = [];
+  if (!srtText || typeof srtText !== 'string' || !srtText.trim()) {
+    return { success: false, totalCues: 0, isKhmer: false, slices: [], warnings: ['SRT file is empty or invalid.'] };
+  }
+  if (!Array.isArray(episodeRanges) || episodeRanges.length === 0) {
+    return { success: false, totalCues: 0, isKhmer: false, slices: [], warnings: ['No episode ranges provided.'] };
+  }
+
+  const normalized = srtText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const blocks = normalized.split(/\n\s*\n+/);
+  const cues = [];
+
+  for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+    const block = blocks[bIdx].trim();
+    if (!block) continue;
+    const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length < 2) continue;
+    const timeLineIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeLineIdx === -1) continue;
+    const timeParts = lines[timeLineIdx].split('-->').map((p) => p.trim());
+    if (timeParts.length !== 2) continue;
+
+    const startSec = parseSrtTimestamp(timeParts[0]);
+    let endSec = parseSrtTimestamp(timeParts[1]);
+    if (isNaN(startSec) || startSec < 0) continue;
+    if (isNaN(endSec) || endSec <= startSec) {
+      endSec = parseFloat((startSec + 1.5).toFixed(3));
+    }
+
+    const text = lines
+      .slice(timeLineIdx + 1)
+      .join(' ')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\{\\[^}]+\}/g, '')
+      .trim();
+    if (!text) continue;
+    cues.push({ startSec, endSec, text });
+  }
+
+  if (cues.length === 0) {
+    return {
+      success: false,
+      totalCues: 0,
+      isKhmer: false,
+      slices: [],
+      warnings: ['File parsing produced 0 valid subtitle cues.'],
+    };
+  }
+
+  const isKhmer = cues.some((c) => isKhmerText(c.text));
+  const slices = episodeRanges.map((range) => {
+    const startSec = Number(range.startSec) || 0;
+    const endSec = Number(range.endSec) > startSec ? Number(range.endSec) : startSec + (Number(range.durationSec) || 300);
+    const epDur = Math.max(1, Number(range.durationSec) || (endSec - startSec));
+
+    const epCues = [];
+    for (const cue of cues) {
+      const overlapStart = Math.max(cue.startSec, startSec);
+      const overlapEnd = Math.min(cue.endSec, endSec);
+      if (overlapEnd - overlapStart < 0.12) continue;
+
+      const relStart = Math.max(0, cue.startSec - startSec);
+      const relEnd = Math.min(epDur, cue.endSec - startSec);
+      if (relEnd - relStart < 0.1) continue;
+
+      epCues.push({ startSec: relStart, endSec: relEnd, text: cue.text });
+    }
+
+    const srtContent = epCues.length > 0
+      ? epCues
+          .map((c, idx) => `${idx + 1}\n${formatSrtTimestamp(c.startSec)} --> ${formatSrtTimestamp(c.endSec)}\n${c.text}`)
+          .join('\n\n') + '\n'
+      : '';
+
+    return {
+      episodeId: range.episodeId,
+      episodeNumber: range.episodeNumber,
+      startSec: Number(startSec.toFixed(3)),
+      endSec: Number(endSec.toFixed(3)),
+      durationSec: Number(epDur.toFixed(3)),
+      cueCount: epCues.length,
+      srtContent,
+    };
+  });
+
+  return {
+    success: true,
+    totalCues: cues.length,
+    isKhmer,
+    slices,
+    warnings,
+  };
+}
+
 module.exports = {
   isKhmerText,
   parseSrtTimestamp,
+  formatSrtTimestamp,
   parseSrtContent,
   parseJsonContent,
+  splitSrtContentAcrossEpisodes,
 };
 

@@ -47,6 +47,7 @@ const audioRoutes = require("./routes/audioRoutes.js");
 const videoRoutes = require("./routes/videoRoutes.js");
 const jobRoutes = require("./routes/jobRoutes.js");
 const seriesRoutes = require("./routes/seriesRoutes.js");
+const downloadRoutes = require("./routes/downloadRoutes.js");
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -74,6 +75,7 @@ app.use("/api", audioRoutes);
 app.use(["/api", "/api/video"], videoRoutes);
 app.use("/api/jobs", jobRoutes);
 app.use("/api/series", seriesRoutes);
+app.use("/api/download", downloadRoutes);
 
 // Global Error Handler
 app.use((err, req, res, next) => {
@@ -166,6 +168,11 @@ if (require.main === module) {
 
     try {
       killAllProcesses();
+    } catch (_) {}
+
+    try {
+      const { closeAllSeriesListWatchers } = require("./services/seriesListCache.js");
+      closeAllSeriesListWatchers();
     } catch (_) {}
 
     if (typeof jobRoutes.closeAllJobStreams === "function") {

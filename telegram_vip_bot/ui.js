@@ -33,6 +33,8 @@ const ADMIN_MENU_COMMANDS = [
   { command: 'add_days', description: '➕ បន្ថែមថ្ងៃ VIP ឲ្យសមាជិកម្នាក់' },
   { command: 'add_days_all', description: '🎁 បន្ថែមថ្ងៃ VIP ឲ្យសមាជិកទាំងអស់' },
   { command: 'db_stats', description: '💾 ស្ថានភាព Database & Disk' },
+  { command: 'backup_db', description: '💾 ទាញយក Backup Database' },
+  { command: 'restore_db', description: '♻️ Restore Database ពី File Backup' },
   { command: 'check_permissions', description: '🛡️ ឆែកសិទ្ធិ Bot ក្នុងក្រុម VIP' },
   { command: 'start', description: '🎬 មើល UI ភ្ញៀវ' }
 ];

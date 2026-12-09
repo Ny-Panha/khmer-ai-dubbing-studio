@@ -10,7 +10,11 @@ const {
 } = require('../utils/pathUtils');
 const { computeMasterAudioSignature } = require('../services/ttsService');
 const { probeSingleAutoFitItem } = require('../routes/audio/audioAutoFitHandler');
-const { resyncAutoFitMasterNarration } = require('../routes/audio/audioAutoFitPersistence');
+const {
+  resyncAutoFitMasterNarration,
+  scheduleBackgroundAutoFitMasterNarration,
+} = require('../routes/audio/audioAutoFitPersistence');
+const { awaitPendingBatchMasterSync } = require('../routes/audio/ttsBatchPersistence');
 
 function makeMpeg1Layer3Frames(count) {
   const frames = [];
@@ -127,6 +131,66 @@ test('Auto-Fit master narration is reused when its signature matches', async () 
 
     await resyncAutoFitMasterNarration(seriesId, episodeId, [segment], 'fit-2', `${seriesId}:${episodeId}`, fakeStitch);
     assert.equal(stitchCalls, 1, 'Matching master signature should skip the FFmpeg stitch');
+  } finally {
+    fs.rmSync(seriesDir, { recursive: true, force: true });
+  }
+});
+
+test('Background Auto-Fit master narration returns immediately, coalesces rapid retries, and awaits cleanly via awaitPendingBatchMasterSync', async () => {
+  const seriesId = `autofit_bg_coalesce_${Date.now()}`;
+  const episodeId = 'ep_1';
+  const { seriesDir, audioDir } = ensureProjectDirs(seriesId, episodeId, seriesId);
+  const clipPath = path.join(audioDir, 'voice.mp3');
+  const segment = {
+    id: 'segment_1',
+    chineseText: '你好',
+    khmerTranslatedText: 'សួស្តី',
+    audioPath: clipPath,
+    audioStartSec: 1,
+    startSec: 1,
+    endSec: 2,
+    audioEndSec: 2,
+    audioDurationSec: 1,
+    finalAudioDuration: 1,
+    audioOffset: 0,
+    audioTrimmed: false,
+    userTrimmed: false,
+  };
+  fs.writeFileSync(clipPath, makeMpeg1Layer3Frames(10));
+  fs.writeFileSync(path.join(seriesDir, 'series.json'), JSON.stringify({
+    id: seriesId,
+    title: 'Auto-Fit background coalesce test',
+    episodes: [{ id: episodeId, scriptData: { segments: [segment] } }],
+  }));
+
+  let activeStitchCount = 0;
+  let maxConcurrentStitches = 0;
+  let stitchCalls = 0;
+  const slowFakeStitch = async (_segments, targetPath) => {
+    stitchCalls += 1;
+    activeStitchCount += 1;
+    maxConcurrentStitches = Math.max(maxConcurrentStitches, activeStitchCount);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    fs.writeFileSync(targetPath, Buffer.alloc(512, 0x44));
+    activeStitchCount -= 1;
+  };
+
+  try {
+    const first = scheduleBackgroundAutoFitMasterNarration(seriesId, episodeId, [segment], 'bg-1', `${seriesId}:${episodeId}`, slowFakeStitch);
+    const second = scheduleBackgroundAutoFitMasterNarration(seriesId, episodeId, [{ ...segment, speed: 1.2 }], 'bg-2', `${seriesId}:${episodeId}`, slowFakeStitch);
+    const third = scheduleBackgroundAutoFitMasterNarration(seriesId, episodeId, [{ ...segment, speed: 1.3 }], 'bg-3', `${seriesId}:${episodeId}`, slowFakeStitch);
+
+    assert.equal(first.backgroundPending, true);
+    assert.equal(second.backgroundPending, true);
+    assert.equal(third.backgroundPending, true);
+    assert.ok(third.fullAudioUrl);
+
+    await awaitPendingBatchMasterSync(seriesId, episodeId);
+
+    assert.equal(maxConcurrentStitches, 1, 'Same-episode background master syncs must never run concurrently');
+    assert.ok(stitchCalls <= 2, `Expected stale middle retry to be coalesced (<= 2 calls), got ${stitchCalls}`);
+    const masterPath = path.join(audioDir, `${episodeId}_narration_khmer.mp3`);
+    assert.ok(fs.existsSync(masterPath), 'Master narration MP3 should exist after awaitPendingBatchMasterSync');
   } finally {
     fs.rmSync(seriesDir, { recursive: true, force: true });
   }

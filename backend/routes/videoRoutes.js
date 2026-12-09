@@ -37,6 +37,7 @@ const {
   probeSeriesEpisodeDurations,
 } = require("../services/batchExportService");
 const { analyzeEpisodeFraming } = require("../services/smartReframeService");
+const { awaitPendingBatchMasterSync } = require("./audio/ttsBatchPersistence");
 const {
   getEffectiveGlobalLogoSettingsForExport,
   getEffectiveGlobalCornerMaskForExport,
@@ -170,6 +171,9 @@ router.post("/render-video", async (req, res) => {
     const rawSeriesId = req.body?.seriesId || null;
     const rawProjectName = projectName || path.basename(rawVideoRef, path.extname(rawVideoRef)).replace(/_source$/, "");
     const { videoDir, audioDir, cleanName, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(rawProjectName, rawEpisodeId, rawSeriesId);
+
+    // Ensure any background batch master narration merge for this episode finishes before render reads fullAudioPath
+    await awaitPendingBatchMasterSync(cleanSeries, cleanEpisode);
 
     const effectiveBgVolume = bgVolume !== null ? Number(bgVolume) : Number(duckingVolume);
     const effectiveKhmerVolume = Number(khmerVolume) || 1.3;
@@ -892,6 +896,8 @@ router.post("/split-video-episodes", async (req, res) => {
           videoFile: epVideoUrl,
           sourceVideoPath: epVideoDestPath,
           duration: chunk.duration,
+          ...(Number.isFinite(chunk.sourceStartSec) ? { sourceStartSec: chunk.sourceStartSec } : {}),
+          ...(Number.isFinite(chunk.sourceEndSec) ? { sourceEndSec: chunk.sourceEndSec } : {}),
           video: {
             videoId: `projects/${cleanSeries}/episodes/${epId}/video/${epVideoFilename}`,
             fileName: epVideoFilename,

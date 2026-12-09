@@ -20,6 +20,7 @@ export function normalizeStudioRoute(rawPath) {
     .replace(/\/+$/, '') || '/';
 
   if (cleaned === '/' || cleaned === '/home') return '/home';
+  if (cleaned === '/download' || cleaned === '/studio/download') return '/download';
   if (cleaned === '/studio') return '/studio';
   if (cleaned === '/batch' || cleaned === '/studio/batch') return '/batch';
   if (cleaned === '/quota' || cleaned === '/keys' || cleaned === '/studio/quota') return '/quota';
@@ -36,6 +37,7 @@ function getInitialBrowserRoute() {
 const DEFAULT_MODAL_CONTEXT = Object.freeze({
   currentRoute: '/studio',
   isHomeRoute: false,
+  isDownloadRoute: false,
   navigateToRoute: NOOP,
   showJobDashboard: false,
   setShowJobDashboard: NOOP,
@@ -159,6 +161,7 @@ export function useModalState() {
   const handleCloseShortcutsModal = useCallback(() => setShowShortcutsModal(false), []);
 
   const isHomeRoute = currentRoute === '/home';
+  const isDownloadRoute = currentRoute === '/download';
 
   const isAnyModalOpen = Boolean(
     showJobDashboard ||
@@ -172,6 +175,7 @@ export function useModalState() {
     () => ({
       currentRoute,
       isHomeRoute,
+      isDownloadRoute,
       navigateToRoute,
       showJobDashboard,
       setShowJobDashboard,
@@ -202,6 +206,7 @@ export function useModalState() {
     [
       currentRoute,
       isHomeRoute,
+      isDownloadRoute,
       navigateToRoute,
       showJobDashboard,
       showGeminiRouteModal,

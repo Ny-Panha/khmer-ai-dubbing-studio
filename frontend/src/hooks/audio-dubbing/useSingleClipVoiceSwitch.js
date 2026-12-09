@@ -6,7 +6,7 @@ import {
   saveTimelineOperationToLocalStorage,
   suppressNextBackendSync,
 } from '../../utils/projectStorage';
-import { isVerifiedSegmentAudioForVoice } from '../../utils/voiceCacheUtils';
+import { isAlreadyVerifiedSameVoice } from '../../utils/voiceCacheUtils';
 import {
   createVoiceSwitchQueue,
   VOICE_SWITCH_MAX_CONCURRENCY,
@@ -112,16 +112,6 @@ function persistBackendVoicePatch({
     setScriptData,
     scriptDataRef,
   });
-}
-
-function isAlreadyVerifiedSameVoice(targetSeg, currentVoice, newVoiceId) {
-  const isSameVoice = currentVoice === newVoiceId;
-  const readyStatuses = new Set(['ready', 'voice_updated']);
-  const isAlreadyReady = isVerifiedSegmentAudioForVoice(targetSeg, newVoiceId) && readyStatuses.has(targetSeg.textStatus);
-  if (isSameVoice && isAlreadyReady) {
-    return true;
-  }
-  return false;
 }
 
 function prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voiceSettings, speakerRegistry) {
@@ -486,7 +476,7 @@ export function useSingleClipVoiceSwitch({
           textStatus: 'error',
           voiceSwitchRetryCount: statusSnapshot.retryCount || 0,
           voiceSwitchNextRetryAt: null,
-          regenError: `សាកល្បង ${statusSnapshot.maxAttempts} ដងមិនជោគជ័យ (${errDetail})`,
+          regenError: `សាកល្បង ${statusSnapshot.attempt} ដងមិនជោគជ័យ (${errDetail})`,
         };
         const keptSegments = p.patchTargetSegment(exhaustedPatch);
         const exhaustedTs = Number(scriptDataRef.current?.updatedAt || Date.now());
@@ -503,7 +493,7 @@ export function useSingleClipVoiceSwitch({
           scriptDataRef,
         });
         showVoiceSwitchError(
-          `⚠️ #${p.segDisplayNum} (${p.updatedVoiceLabel}) បង្កើតសំឡេងមិនបានក្រោយសាក ${statusSnapshot.maxAttempts} ដង — រក្សាសំឡេងដែលអ្នកជ្រើសទុកដដែល (${errDetail})`
+          `⚠️ #${p.segDisplayNum} (${p.updatedVoiceLabel}) បង្កើតសំឡេងមិនបានក្រោយសាក ${statusSnapshot.attempt} ដង — រក្សាសំឡេងដែលអ្នកជ្រើសទុកដដែល (${errDetail})`
         );
       },
     });

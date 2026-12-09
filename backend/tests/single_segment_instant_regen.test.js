@@ -603,4 +603,141 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
       fs.rmSync(seriesUploadsDir, { recursive: true, force: true });
     }
   });
+
+  it("8. Single-segment TTS persists both verified voice variants for reuse after reload", async () => {
+    const { uploadsDir } = require("../utils/pathUtils");
+    const seriesId = `voice_cache_persist_${process.pid}_${Date.now()}`;
+    const seriesDir = path.join(uploadsDir, "projects", seriesId);
+    const audioDir = path.join(seriesDir, "episodes", "ep_1", "audio");
+    const oldVoiceId = "km-KH-PisethNeural";
+    const newVoiceId = "km-KH-SreymomNeural";
+    const oldAudioFile = `ep_ep_1_seg_56_${oldVoiceId}_voice_old12345.mp3`;
+    const newAudioFile = `ep_ep_1_seg_56_${newVoiceId}_voice_new12345.mp3`;
+    const oldAudioPath = path.join(audioDir, oldAudioFile);
+    const newAudioPath = path.join(audioDir, newAudioFile);
+    const segmentText = "សូមសាកល្បង";
+    const oldVariant = {
+      voiceId: oldVoiceId,
+      actualVoiceId: oldVoiceId,
+      audioUrl: `/uploads/projects/${seriesId}/episodes/ep_1/audio/${oldAudioFile}`,
+      audioFile: oldAudioFile,
+      audioPath: oldAudioPath,
+      audioDurationSec: 1.8,
+      speed: "normal",
+      appliedSpeed: 1.11,
+      autoStretch: true,
+      text: segmentText,
+      provenanceVerified: true,
+    };
+    const initialSegment = {
+      id: 56,
+      segmentId: 56,
+      _uid: "uid_56",
+      startSec: 8,
+      endSec: 10,
+      khmer: segmentText,
+      khmerText: segmentText,
+      voiceId: oldVoiceId,
+      khmerVoiceId: oldVoiceId,
+      voice: oldVoiceId,
+      actualVoiceId: oldVoiceId,
+      audioUrl: oldVariant.audioUrl,
+      audioFile: oldAudioFile,
+      audioPath: oldAudioPath,
+      audioDurationSec: 1.8,
+      speed: "normal",
+      appliedSpeed: 1.11,
+      audioOutdated: false,
+      ttsStatus: "ready",
+      voiceAudioVariants: { [oldVoiceId]: oldVariant },
+    };
+
+    fs.mkdirSync(audioDir, { recursive: true });
+    fs.writeFileSync(oldAudioPath, Buffer.alloc(512, 0x11));
+    await saveSeriesMetadataAsync({
+      id: seriesId,
+      title: seriesId,
+      episodes: [{
+        id: "ep_1",
+        episodeNumber: 1,
+        title: "EP 1",
+        scriptData: { segments: [initialSegment] },
+      }],
+    });
+
+    const { req, res } = createMockReqRes({
+      segment: initialSegment,
+      voiceId: newVoiceId,
+      speed: "normal",
+      autoStretch: true,
+      interactive: true,
+      skipPeerDiskScan: true,
+    });
+
+    try {
+      await handleSingleSegmentTts(req, res, {
+        segment: initialSegment,
+        rawBodyVoiceId: newVoiceId,
+        rawBodySpeed: "normal",
+        rawBodyRate: undefined,
+        rawBodyUserCustomSpeed: false,
+        hasBodySpeed: true,
+        hasBodyRate: false,
+        autoStretch: true,
+        maxSpeed: 1.35,
+        forceRegen: false,
+        dirCtx: {
+          audioDir,
+          cleanName: seriesId,
+          cleanSeries: seriesId,
+          cleanEpisode: "ep_1",
+          isEpisode: true,
+        },
+        generateSingleSegmentAudio: async (seg) => {
+          const newVariant = {
+            voiceId: newVoiceId,
+            actualVoiceId: newVoiceId,
+            audioUrl: `/uploads/projects/${seriesId}/episodes/ep_1/audio/${newAudioFile}`,
+            audioFile: newAudioFile,
+            audioPath: newAudioPath,
+            audioDurationSec: 2,
+            speed: "normal",
+            appliedSpeed: 1.11,
+            autoStretch: true,
+            text: segmentText,
+            provenanceVerified: true,
+          };
+          return {
+            ...seg,
+            voiceId: newVoiceId,
+            khmerVoiceId: newVoiceId,
+            actualVoiceId: newVoiceId,
+            audioUrl: newVariant.audioUrl,
+            audioFile: newAudioFile,
+            audioPath: newAudioPath,
+            audioDurationSec: 2,
+            ttsStatus: "ready",
+            voiceAudioVariants: {
+              ...(seg.voiceAudioVariants || {}),
+              [newVoiceId]: newVariant,
+            },
+            _provenanceVerified: true,
+          };
+        },
+      });
+
+      assert.equal(res.statusCode, 200);
+      const reloadedEpisode = await readEpisodeMetadataAsync(seriesId, "ep_1", { skipDiskHydration: true });
+      const persistedVariants = reloadedEpisode.scriptData.segments[0].voiceAudioVariants;
+      assert.equal(persistedVariants[oldVoiceId]?.provenanceVerified, true);
+      assert.equal(persistedVariants[newVoiceId]?.provenanceVerified, true);
+
+      const episodeDataPath = path.join(seriesDir, "episodes", "ep_1", "episode-data.json");
+      const diskEpisode = JSON.parse(fs.readFileSync(episodeDataPath, "utf8"));
+      assert.equal(diskEpisode.scriptData.segments[0].voiceAudioVariants[oldVoiceId]?.provenanceVerified, true);
+      assert.equal(diskEpisode.scriptData.segments[0].voiceAudioVariants[newVoiceId]?.provenanceVerified, true);
+    } finally {
+      fs.rmSync(seriesDir, { recursive: true, force: true });
+    }
+  });
 });

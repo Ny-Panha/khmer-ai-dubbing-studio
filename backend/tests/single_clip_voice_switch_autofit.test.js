@@ -149,8 +149,8 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
     assert.equal(naturallyFitting.autoStretched, false);
   });
 
-  it('rejects a plain 1x cache variant for a clip requiring Auto-Fit', async () => {
-    const { isVerifiedVoiceVariantHit } = await import(
+  it('accepts a slightly overflowing cached Auto-Fit variant and rejects a severely overflowing plain 1x variant', async () => {
+    const { isAlreadyVerifiedSameVoice, isVerifiedVoiceVariantHit } = await import(
       pathToFileURL(path.join(rootDir, 'frontend/src/utils/voiceCacheUtils.js')).href
     );
     const voiceId = 'km-KH-SreymomNeural';
@@ -158,11 +158,13 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
       provenanceVerified: true,
       voiceId,
       actualVoiceId: voiceId,
-      audioUrl: '/plain-SreymomNeural.mp3',
+      audioUrl: '/cached-SreymomNeural.mp3',
       text: 'សាកល្បង',
       speed: 'normal',
-      appliedSpeed: 1,
-      autoStretch: false,
+      appliedSpeed: 1.11,
+      audioStartSec: 8,
+      audioEndSec: 10.2,
+      audioDurationSec: 2.2,
       pitch: '+0Hz',
       deliveryType: 'out_loud',
       audioEffect: 'none',
@@ -174,30 +176,88 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
       currentText: 'សាកល្បង',
       speed: 'normal',
       autoStretch: true,
-    }), false);
+      slotStartSec: 8,
+      slotEndSec: 10,
+    }), true, 'An already-fitted cache entry can exceed the slot by 0.2s');
+
     assert.equal(isVerifiedVoiceVariantHit({
       ...variant,
-      autoStretch: true,
-      audioStartSec: 8,
-      audioEndSec: 9.64,
+      appliedSpeed: 1,
+      audioFileSpeed: 1,
+      autoStretch: false,
+      autoFitted: false,
+      autoStretched: false,
+      audioEndSec: 10.4,
+      audioDurationSec: 2.4,
     }, {
       targetVoiceId: voiceId,
       currentText: 'សាកល្បង',
       speed: 'normal',
       autoStretch: true,
+      slotStartSec: 8,
       slotEndSec: 10,
-    }), true);
+    }), true, 'An older 1x cache entry within the 0.4s duration tolerance is reusable');
+
     assert.equal(isVerifiedVoiceVariantHit({
       ...variant,
-      autoStretch: true,
-      audioStartSec: 8,
-      audioEndSec: 10.1,
+      appliedSpeed: 1,
+      audioFileSpeed: 1,
+      autoStretch: false,
+      autoFitted: false,
+      autoStretched: false,
+      audioEndSec: 10.5,
+      audioDurationSec: 2.5,
     }, {
       targetVoiceId: voiceId,
       currentText: 'សាកល្បង',
       speed: 'normal',
       autoStretch: true,
+      slotStartSec: 8,
       slotEndSec: 10,
-    }), false);
+    }), true, 'An exact 0.5s overrun is not considered severe overflow');
+
+    assert.equal(isVerifiedVoiceVariantHit({
+      ...variant,
+      appliedSpeed: 1,
+      audioFileSpeed: 1,
+      autoStretch: false,
+      autoFitted: false,
+      autoStretched: false,
+      audioStartSec: 8,
+      audioEndSec: 11.5,
+      audioDurationSec: 3.5,
+    }, {
+      targetVoiceId: voiceId,
+      currentText: 'សាកល្បង',
+      speed: 'normal',
+      autoStretch: true,
+      slotStartSec: 8,
+      slotEndSec: 10,
+    }), false, 'An unstretched 1x clip with a 1.5s overrun must be regenerated');
+  });
+
+  it('treats a verified same-voice segment as ready after reload when textStatus is missing', async () => {
+    const { isAlreadyVerifiedSameVoice } = await import(
+      pathToFileURL(path.join(rootDir, 'frontend/src/utils/voiceCacheUtils.js')).href
+    );
+    const voiceId = 'km-KH-PisethNeural';
+    const reloadedSegment = {
+      voiceId,
+      actualVoiceId: voiceId,
+      audioUrl: '/cached-PisethNeural.mp3',
+      ttsStatus: 'ready',
+      audioOutdated: false,
+    };
+
+    assert.equal(isAlreadyVerifiedSameVoice(reloadedSegment, voiceId, voiceId), true);
+    assert.equal(isAlreadyVerifiedSameVoice({
+      ...reloadedSegment,
+      ttsStatus: undefined,
+    }, voiceId, voiceId), true, 'Verified audio with missing textStatus remains ready');
+    assert.equal(isAlreadyVerifiedSameVoice({
+      ...reloadedSegment,
+      audioOutdated: true,
+    }, voiceId, voiceId), false);
+    assert.equal(isAlreadyVerifiedSameVoice(reloadedSegment, voiceId, 'km-KH-SreymomNeural'), false);
   });
 });

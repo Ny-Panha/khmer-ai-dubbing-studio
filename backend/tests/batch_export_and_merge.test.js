@@ -132,6 +132,48 @@ test("mergeVideosConcat: normalized re-encode fallback for mixed dimensions and 
   }
 });
 
+test("mergeVideosConcat: selective outlier normalization + fast stream-copy when 1 clip has mismatched width", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dd_merge_sel_"));
+  try {
+    const clip1 = path.join(tmpDir, "ep1_outlier.mp4");
+    const clip2 = path.join(tmpDir, "ep2.mp4");
+    const clip3 = path.join(tmpDir, "ep3.mp4");
+    const clip4 = path.join(tmpDir, "ep4.mp4");
+    const mergedOut = path.join(tmpDir, "merged_selective.mp4");
+
+    createSyntheticMp4(clip1, { width: 322, height: 180, durationSec: 1.2, freq: 440, color: "navy" });
+    createSyntheticMp4(clip2, { width: 320, height: 180, durationSec: 1.2, freq: 520, color: "darkgreen" });
+    createSyntheticMp4(clip3, { width: 320, height: 180, durationSec: 1.2, freq: 600, color: "maroon" });
+    createSyntheticMp4(clip4, { width: 320, height: 180, durationSec: 1.2, freq: 660, color: "teal" });
+
+    const progressPcts = [];
+    const res = await mergeVideosConcat({
+      inputVideoPaths: [clip1, clip2, clip3, clip4],
+      outputVideoPath: mergedOut,
+      jobId: `test_sel_${Date.now()}`,
+      onProgress: ({ percent }) => progressPcts.push(percent),
+    });
+
+    assert.equal(res.success, true);
+    assert.equal(res.mergedCount, 4);
+    assert.equal(res.fastCopy, false);
+    assert.equal(res.selectiveNormalizedCount, 1, "Only the 1 outlier clip should be re-encoded");
+    assert.ok(fs.existsSync(mergedOut), "Merged selective output must exist");
+
+    const info = probeFull(mergedOut);
+    assert.equal(info.vStream?.width, 320, "Output must match dominant 320x180 resolution, not outlier EP1");
+    assert.equal(info.vStream?.height, 180);
+    assert.ok(info.aStream, "Merged output must retain audio stream");
+    assert.ok(info.duration >= 4.4 && info.duration <= 5.3, `Expected ~4.8s combined duration, got ${info.duration}`);
+    assert.equal(progressPcts[progressPcts.length - 1], 100);
+    for (let i = 1; i < progressPcts.length; i++) {
+      assert.ok(progressPcts[i] >= progressPcts[i - 1], `Progress should be monotonic: ${JSON.stringify(progressPcts)}`);
+    }
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {}
+  }
+});
+
 test("analyzeBatchExportPlan: sequential ordering, missing-voice guard, and strict episode audio isolation", () => {
   const seriesId = `test_batch_plan_${Date.now()}`;
   const seriesDir = path.join(uploadsDir, "projects", seriesId);

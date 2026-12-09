@@ -70,7 +70,11 @@ export function buildSegmentVoiceVariantsSnapshot(seg, currentVoiceKey, activeSp
     effectConfig: seg.effectConfig || null,
     text: currentKhmerText,
     textHash: undefined,
-    provenanceVerified: Boolean(seg.actualVoiceId === currentVoiceKey || existingVerified),
+    provenanceVerified: Boolean(
+      seg.actualVoiceId === currentVoiceKey ||
+      existingVerified ||
+      seg.ttsStatus === 'ready'
+    ),
   });
   return baseVariants;
 }
@@ -189,6 +193,7 @@ function buildSingleSpeakerVoiceSegment(seg, { newVoiceId, newSpeed, preservedVo
     deliveryType,
     audioEffect,
     effectConfig: seg.effectConfig || null,
+    slotStartSec: seg.startSec ?? seg.audioStartSec,
     slotEndSec: seg.endSec,
   });
   const hasValidAudioForTarget =
