@@ -5,6 +5,9 @@
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js",
+    "preview": "node previewLocalWebApp.js",
+    "dev:ui": "npm --prefix client run dev",
+    "build:ui": "npm --prefix client run build",
     "test": "node --test ui.test.js verification_and_expiry.test.js webapp.test.js"
   },
   "dependencies": {

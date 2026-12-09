@@ -198,6 +198,10 @@ for (const plan of getPlans(UI_CONFIG)) {
 
 async function syncBotMenuCommands() {
   try {
+    if (!UI_CONFIG.botUsername && typeof bot.getMe === 'function') {
+      const meInfo = await bot.getMe().catch(() => null);
+      if (meInfo?.username) UI_CONFIG.botUsername = meInfo.username;
+    }
     await bot.setMyCommands(DEFAULT_MENU_COMMANDS, { scope: { type: 'default' } });
     if (ADMIN_CHAT_ID && /^\d+$/.test(ADMIN_CHAT_ID)) {
       await bot.setMyCommands(ADMIN_MENU_COMMANDS, { scope: { type: 'chat', chat_id: ADMIN_CHAT_ID } });
@@ -307,6 +311,24 @@ async function activateVipSubscription({
   }
 
   const expiryDateObj = new Date(stacked.expiresAt);
+
+  // Reward referrer if this buyer arrived via referral link
+  if (typeof db.rewardReferralIfPending === 'function') {
+    const settings = typeof db.getSettings === 'function' ? db.getSettings() : {};
+    const bonusDays = Number(settings.referralBonusDays ?? 3);
+    const refRes = db.rewardReferralIfPending(targetUserId, bonusDays);
+    if (refRes.rewarded && refRes.referrerId) {
+      await addDaysToUser({
+        db,
+        bot,
+        target: refRes.referrerId,
+        days: refRes.bonusDays,
+        uiConfig: UI_CONFIG,
+        notifyUser: true,
+        logger: console
+      }).catch(() => {});
+    }
+  }
   const stackNotice = stacked.stackedFromExisting
     ? `\n➕ <i>ថ្ងៃថ្មី (${plan.days} ថ្ងៃ) ត្រូវបានបូកបន្ថែមលើសុពលភាពចាស់រួចរាល់!</i>`
     : '';
@@ -769,10 +791,15 @@ bot.onText(/\/(myid|getid|id)/i, async (msg) => {
 // -------------------------------------------------------------
 // 2. /start command
 // -------------------------------------------------------------
-bot.onText(/\/start/, async (msg) => {
+bot.onText(/\/start(?:\s+(.+))?/, async (msg, match) => {
   const chatId = msg.chat.id;
   const userId = msg.from.id;
   const isAdmin = isAdminActor(msg.from);
+  const startPayload = match?.[1] ? String(match[1]).trim() : '';
+  if (startPayload.startsWith('ref_') && typeof db.recordReferral === 'function') {
+    const referrerId = startPayload.slice(4).trim();
+    db.recordReferral({ referrerId, referredUserId: userId });
+  }
   const user = db.getUser(userId);
   const existingExpiry = user ? new Date(user.expiresAt || user.expiryDate || 0) : null;
 

@@ -5,10 +5,15 @@ const path = require('path');
 const { URL } = require('url');
 
 const {
+  DEFAULT_PLAN_ID,
   getPlans,
+  resolvePlan,
   resolveAdminContactUrl,
   resolveWebAppUrl,
   getUserExpiresAt,
+  computeStackedSubscription,
+  buildRenewVipKeyboard,
+  buildContactAdminKeyboard,
   formatDate,
   escapeHTML
 } = require('./ui');
@@ -16,12 +21,19 @@ const {
   DAY_MS,
   THREE_DAYS_MS,
   addDaysToUser,
+  addDaysToAllActiveUsers,
   kickAndUnbanExpiredUser
 } = require('./expiry');
+const {
+  DEFAULT_BAKONG_API_URL,
+  sha256Buffer,
+  downloadTelegramPhotoBuffer
+} = require('./paymentVerification');
 
 const DEFAULT_AUTH_MAX_AGE_SEC = 24 * 60 * 60; // 24 hours
 const FUTURE_SKEW_TOLERANCE_SEC = 300; // 5 minutes
 const MAX_JSON_BODY_BYTES = 64 * 1024; // 64 KB
+const MAX_RECEIPT_BODY_BYTES = 6 * 1024 * 1024; // 6 MB for base64 receipt upload
 const DEFAULT_WEBAPP_PORT = 3050;
 const DEFAULT_WEBAPP_HOST = '0.0.0.0';
 
@@ -44,11 +56,14 @@ const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2',
   '.ico': 'image/x-icon'
 };
 
@@ -247,7 +262,44 @@ function classifyMemberRecord(user, nowDate = new Date()) {
   };
 }
 
-function computeAdminStats(users = [], dbStats = {}, nowDate = new Date()) {
+function computeRevenueStats(payments = [], nowDate = new Date()) {
+  const nowDayKey = nowDate.toISOString().slice(0, 10);
+  const nowMonthKey = nowDate.toISOString().slice(0, 7);
+  let totalUsd = 0;
+  let monthUsd = 0;
+  let todayUsd = 0;
+  let pendingCount = 0;
+  let approvedCount = 0;
+  let rejectedCount = 0;
+
+  for (const p of payments) {
+    if (!p || typeof p !== 'object') continue;
+    if (p.status === 'pending') pendingCount++;
+    else if (p.status === 'rejected') rejectedCount++;
+    else if (p.status === 'approved') {
+      approvedCount++;
+      const price = Number.parseFloat(String(p.planPriceUsd || p.priceUsd || '0').replace(/[^0-9.]/g, ''));
+      if (Number.isFinite(price) && price > 0) {
+        totalUsd += price;
+        const ts = String(p.reviewedAt || p.requestedAt || '');
+        if (ts.slice(0, 7) === nowMonthKey) monthUsd += price;
+        if (ts.slice(0, 10) === nowDayKey) todayUsd += price;
+      }
+    }
+  }
+
+  return {
+    totalUsd: Number(totalUsd.toFixed(2)),
+    monthUsd: Number(monthUsd.toFixed(2)),
+    todayUsd: Number(todayUsd.toFixed(2)),
+    pendingCount,
+    approvedCount,
+    rejectedCount,
+    allCount: payments.length
+  };
+}
+
+function computeAdminStats(users = [], dbStats = {}, nowDate = new Date(), payments = null) {
   let activeCount = 0;
   let expiringSoonCount = 0;
   let expiredCount = 0;
@@ -265,12 +317,19 @@ function computeAdminStats(users = [], dbStats = {}, nowDate = new Date()) {
     }
   }
 
+  const revenue = Array.isArray(payments) ? computeRevenueStats(payments, nowDate) : null;
+
   return {
     totalUsers: activeCount + expiredCount,
     activeCount,
     expiringSoonCount,
     expiredCount,
-    pendingPaymentsCount: Number(dbStats?.pendingPayments || 0)
+    pendingPaymentsCount: revenue ? revenue.pendingCount : Number(dbStats?.pendingPayments || 0),
+    approvedPaymentsCount: revenue ? revenue.approvedCount : Number(dbStats?.approvedPayments || 0),
+    rejectedPaymentsCount: revenue ? revenue.rejectedCount : Number(dbStats?.rejectedPayments || 0),
+    revenueTotalUsd: revenue ? revenue.totalUsd : 0,
+    revenueMonthUsd: revenue ? revenue.monthUsd : 0,
+    revenueTodayUsd: revenue ? revenue.todayUsd : 0
   };
 }
 
@@ -396,6 +455,100 @@ function serveStaticFile(req, res, webappDir, pathname) {
   }
 }
 
+function resolveSafeKhqrAssetPath(plan, baseDir = __dirname) {
+  if (!plan || !plan.imagePath) return null;
+  const assetsRoot = path.resolve(baseDir, 'assets');
+  const candidate = path.resolve(baseDir, String(plan.imagePath));
+  if (candidate.startsWith(`${assetsRoot}${path.sep}`) && fs.existsSync(candidate) && !fs.statSync(candidate).isDirectory()) {
+    return candidate;
+  }
+  if (plan.id === '1m') {
+    for (const rel of ['assets/1$.png', 'assets/khqr.png', 'assets/khqr.jpg']) {
+      const fb = path.resolve(baseDir, rel);
+      if (fb.startsWith(`${assetsRoot}${path.sep}`) && fs.existsSync(fb)) {
+        return fb;
+      }
+    }
+  }
+  return null;
+}
+
+function logAdminActivity(db, entry) {
+  if (db && typeof db.appendActivityLog === 'function') {
+    try {
+      db.appendActivityLog(entry);
+    } catch {
+      // Non-fatal logging failure
+    }
+  }
+}
+
+function getEffectiveUiConfig(db, uiConfig = {}) {
+  const settings = db && typeof db.getSettings === 'function' ? db.getSettings() : {};
+  return {
+    ...uiConfig,
+    ...(settings.price1m ? { price1m: settings.price1m, priceUsd: settings.price1m } : {}),
+    ...(settings.price3m ? { price3m: settings.price3m } : {}),
+    ...(settings.price6m ? { price6m: settings.price6m } : {})
+  };
+}
+
+function buildDailyRevenueSeries(payments = [], nowDate = new Date(), daysCount = 14) {
+  const buckets = [];
+  const byKey = new Map();
+  for (let i = daysCount - 1; i >= 0; i--) {
+    const d = new Date(nowDate.getTime() - i * DAY_MS);
+    const key = d.toISOString().slice(0, 10);
+    const label = `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    const item = { date: key, label, amountUsd: 0, count: 0 };
+    buckets.push(item);
+    byKey.set(key, item);
+  }
+  for (const p of payments) {
+    if (!p || p.status !== 'approved') continue;
+    const key = String(p.reviewedAt || p.requestedAt || '').slice(0, 10);
+    const bucket = byKey.get(key);
+    if (!bucket) continue;
+    const price = Number.parseFloat(String(p.planPriceUsd || p.priceUsd || '0').replace(/[^0-9.]/g, ''));
+    if (Number.isFinite(price) && price > 0) {
+      bucket.amountUsd = Number((bucket.amountUsd + price).toFixed(2));
+      bucket.count += 1;
+    }
+  }
+  return buckets;
+}
+
+function escapeCsvCell(value) {
+  const str = String(value === undefined || value === null ? '' : value);
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function sanitizePaymentForApi(payment) {
+  if (!payment || typeof payment !== 'object') return null;
+  return {
+    id: String(payment.id || ''),
+    userId: String(payment.userId || ''),
+    name: payment.name || `User ${payment.userId || ''}`,
+    username: payment.username ? String(payment.username).replace(/^@+/, '') : '',
+    planId: payment.planId || DEFAULT_PLAN_ID,
+    planTitle: payment.planTitle || 'VIP',
+    planDays: Number(payment.planDays || 30),
+    planPriceUsd: payment.planPriceUsd || '1.00',
+    approvedPlanId: payment.approvedPlanId || null,
+    approvedDays: payment.approvedDays || null,
+    transactionId: payment.transactionId || null,
+    imageHashShort: payment.imageHash ? `${String(payment.imageHash).slice(0, 12)}...` : null,
+    hasPhoto: Boolean(payment.photoFileId || payment.localReceiptBase64),
+    status: payment.status || 'pending',
+    rejectReason: payment.rejectReason || '',
+    requestedAt: payment.requestedAt || null,
+    reviewedAt: payment.reviewedAt || null
+  };
+}
+
 function createWebAppServer({
   db,
   bot = null,
@@ -444,12 +597,18 @@ function createWebAppServer({
       const isAdmin = isVerifiedAdmin(tgUser, { adminIdSet, adminUsername });
 
       try {
+        const effectiveUiConfig = getEffectiveUiConfig(db, uiConfig);
+        const appSettings = typeof db.getSettings === 'function' ? db.getSettings() : {};
+
         // 1. GET /api/webapp/me
         if (method === 'GET' && pathname === '/api/webapp/me') {
           const dbUser = db.getUser(tgUser.id);
           const hasPending = db.hasPendingPayment(tgUser.id);
           const vipSummary = dbUser ? classifyMemberRecord(dbUser, nowDate) : null;
-          const plans = getPlans(uiConfig).map(p => ({
+          const selectedPlanId = typeof db.getSelectedPlan === 'function'
+            ? (db.getSelectedPlan(tgUser.id) || DEFAULT_PLAN_ID)
+            : DEFAULT_PLAN_ID;
+          const plans = getPlans(effectiveUiConfig).map(p => ({
             id: p.id,
             emoji: p.emoji,
             label: p.label,
@@ -457,19 +616,31 @@ function createWebAppServer({
             priceUsd: p.priceUsd,
             fullPrice: p.fullPrice,
             days: p.days,
-            savingsText: p.savingsText
+            savingsText: p.savingsText,
+            hasKhqr: Boolean(resolveSafeKhqrAssetPath(p))
           }));
+          const myPayments = typeof db.getPaymentsByUser === 'function'
+            ? db.getPaymentsByUser(tgUser.id).slice(0, 12).map(sanitizePaymentForApi)
+            : [];
+          const referralStats = typeof db.getReferralStatsForUser === 'function'
+            ? db.getReferralStatsForUser(tgUser.id)
+            : { totalReferred: 0, rewardedCount: 0, totalRewardDays: 0 };
+          const catalog = typeof db.getCatalog === 'function' ? db.getCatalog() : [];
 
           return sendJson(res, 200, {
             ok: true,
             user: tgUser,
             isAdmin,
-            brandName: (uiConfig.brandName || 'Dragon Town VIP').trim(),
-            adminContactUrl: resolveAdminContactUrl(uiConfig),
+            brandName: (effectiveUiConfig.brandName || 'Dragon Town VIP').trim(),
+            botUsername: (effectiveUiConfig.botUsername || process.env.BOT_USERNAME || '').trim().replace(/^@+/, ''),
+            adminContactUrl: resolveAdminContactUrl(effectiveUiConfig),
+            selectedPlanId,
+            announcementBanner: appSettings.announcementBanner || '',
             bankInfo: {
-              bankName: (uiConfig.bankName || 'ABA Bank').trim(),
-              accountName: (uiConfig.accountName || '').trim(),
-              accountUsd: (uiConfig.accountUsd || '').trim()
+              bankName: (effectiveUiConfig.bankName || 'ABA Bank').trim(),
+              accountName: (effectiveUiConfig.accountName || '').trim(),
+              accountUsd: (effectiveUiConfig.accountUsd || '').trim(),
+              accountKhr: (effectiveUiConfig.accountKhr || '').trim()
             },
             vip: {
               isActive: Boolean(vipSummary?.isActive),
@@ -480,10 +651,166 @@ function createWebAppServer({
               expiresAt: vipSummary ? vipSummary.expiresAt : null,
               expiresAtFormatted: vipSummary ? vipSummary.expiresAtFormatted : null,
               joinedAt: vipSummary ? vipSummary.joinedAt : null,
-              planName: vipSummary ? vipSummary.planName : null
+              planName: vipSummary ? vipSummary.planName : null,
+              planDays: vipSummary ? vipSummary.planDays : null,
+              inviteLink: vipSummary?.isActive && dbUser?.inviteLink ? dbUser.inviteLink : null
             },
-            plans
+            plans,
+            myPayments,
+            referral: {
+              code: String(tgUser.id),
+              bonusDays: Number(appSettings.referralBonusDays ?? 3),
+              ...referralStats
+            },
+            catalog
           });
+        }
+
+        // 1b. POST /api/webapp/me/select-plan
+        if (method === 'POST' && pathname === '/api/webapp/me/select-plan') {
+          const body = await readJsonBody(req);
+          const plan = resolvePlan(body.planId, effectiveUiConfig);
+          if (typeof db.setSelectedPlan === 'function') {
+            db.setSelectedPlan(tgUser.id, plan.id);
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            selectedPlanId: plan.id,
+            plan: {
+              id: plan.id,
+              label: plan.label,
+              title: plan.title,
+              priceUsd: plan.priceUsd,
+              fullPrice: plan.fullPrice,
+              days: plan.days,
+              savingsText: plan.savingsText,
+              hasKhqr: Boolean(resolveSafeKhqrAssetPath(plan))
+            }
+          });
+        }
+
+        // 1c. POST /api/webapp/me/submit-receipt (In-App Receipt Upload + Anti-Duplicate)
+        if (method === 'POST' && pathname === '/api/webapp/me/submit-receipt') {
+          const body = await readJsonBody(req, MAX_RECEIPT_BODY_BYTES);
+          const plan = resolvePlan(body.planId || DEFAULT_PLAN_ID, effectiveUiConfig);
+          const rawDataUrl = String(body.imageBase64 || '').trim();
+          const trxRaw = typeof body.transactionId === 'string' ? body.transactionId.trim() : '';
+          const referrerId = typeof body.referrerId === 'string' ? body.referrerId.trim() : '';
+
+          if (!rawDataUrl) {
+            return sendJson(res, 400, { ok: false, error: 'missing_receipt_image', message: 'សូមជ្រើសរើសរូបភាពវិក្កយបត្រជាមុន' });
+          }
+
+          let mimeType = 'image/jpeg';
+          let base64Payload = rawDataUrl;
+          const dataUrlMatch = rawDataUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\r\n]+)$/i);
+          if (dataUrlMatch) {
+            mimeType = dataUrlMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataUrlMatch[1].toLowerCase();
+            base64Payload = dataUrlMatch[2];
+          }
+          const imgBuf = Buffer.from(base64Payload, 'base64');
+          if (!imgBuf || imgBuf.length < 64 || imgBuf.length > 4 * 1024 * 1024) {
+            return sendJson(res, 400, { ok: false, error: 'invalid_receipt_image', message: 'ទំហំរូបភាពមិនត្រឹមត្រូវ (អតិបរមា 4MB)' });
+          }
+
+          const imageHash = sha256Buffer(imgBuf);
+          const dup = db.findDuplicateTransaction({
+            transactionId: trxRaw || null,
+            imageHash
+          });
+          if (dup.duplicate) {
+            return sendJson(res, 409, {
+              ok: false,
+              error: 'duplicate_receipt',
+              reason: dup.reason,
+              message: 'វិក្កយបត្រនេះត្រូវបានប្រើប្រាស់រួចហើយ! សូមផ្ញើវិក្កយបត្រថ្មី។'
+            });
+          }
+
+          if (referrerId && typeof db.recordReferral === 'function') {
+            db.recordReferral({ referrerId, referredUserId: tgUser.id });
+          }
+
+          const paymentId = `pay_${Date.now()}`;
+          const fullName = `${tgUser.first_name || ''} ${tgUser.last_name || ''}`.trim() || `User ${tgUser.id}`;
+          let photoFileId = null;
+          let adminMessageId = null;
+
+          // Forward slip to Admin Telegram DM if bot & adminChatId are live
+          if (bot && typeof bot.sendPhoto === 'function' && adminChatId) {
+            try {
+              const sentMsg = await bot.sendPhoto(
+                adminChatId,
+                imgBuf,
+                {
+                  caption:
+                    `📩 <b>សំណើសុំចូល VIP ថ្មី (ពី Mini App)!</b>\n\n` +
+                    `👤 ឈ្មោះ: <b>${escapeHTML(fullName)}</b>\n` +
+                    `🔗 Username: @${escapeHTML(tgUser.username || 'គ្មាន')}\n` +
+                    `🆔 User ID: <code>${escapeHTML(tgUser.id)}</code>\n` +
+                    `💰 កញ្ចប់: <b>${escapeHTML(plan.title)} ($${escapeHTML(plan.priceUsd)} / ${plan.days} ថ្ងៃ)</b>` +
+                    (trxRaw ? `\n🧾 Trx. ID: <code>${escapeHTML(trxRaw)}</code>` : ''),
+                  parse_mode: 'HTML'
+                },
+                { filename: `receipt-${paymentId}.jpg`, contentType: mimeType }
+              );
+              const photos = Array.isArray(sentMsg?.photo) ? sentMsg.photo : [];
+              if (photos.length > 0) {
+                photoFileId = photos[photos.length - 1].file_id;
+              }
+              adminMessageId = sentMsg?.message_id || null;
+            } catch (fwdErr) {
+              logger.warn(`[WebApp] Could not forward in-app receipt to Admin DM: ${fwdErr.message}`);
+            }
+          }
+
+          const savedPayment = db.savePendingPayment({
+            id: paymentId,
+            userId: tgUser.id,
+            name: fullName,
+            username: tgUser.username || null,
+            planId: plan.id,
+            planTitle: plan.title,
+            planDays: plan.days,
+            planPriceUsd: plan.priceUsd,
+            transactionId: trxRaw || null,
+            imageHash,
+            photoFileId,
+            adminMessageId,
+            // Store local preview only when Telegram photoFileId is unavailable (e.g. local preview)
+            ...(photoFileId ? {} : { localReceiptBase64: imgBuf.toString('base64'), localReceiptMime: mimeType })
+          });
+
+          return sendJson(res, 200, {
+            ok: true,
+            payment: sanitizePaymentForApi(savedPayment)
+          });
+        }
+
+        // 1d. GET /api/webapp/catalog
+        if (method === 'GET' && pathname === '/api/webapp/catalog') {
+          const items = typeof db.getCatalog === 'function' ? db.getCatalog() : [];
+          return sendJson(res, 200, { ok: true, items });
+        }
+
+        // 1e. GET /api/webapp/khqr/:planId
+        if (method === 'GET' && pathname.startsWith('/api/webapp/khqr/')) {
+          const planId = pathname.slice('/api/webapp/khqr/'.length).trim();
+          const plan = resolvePlan(planId, effectiveUiConfig);
+          const assetPath = resolveSafeKhqrAssetPath(plan);
+          if (!assetPath) {
+            return sendJson(res, 404, { ok: false, error: 'khqr_not_found', message: 'KHQR image not found' });
+          }
+          const ext = path.extname(assetPath).toLowerCase();
+          const contentType = MIME_TYPES[ext] || 'image/png';
+          const bytes = fs.readFileSync(assetPath);
+          res.writeHead(200, {
+            'Content-Type': contentType,
+            'Cache-Control': 'private, max-age=300',
+            'X-Content-Type-Options': 'nosniff'
+          });
+          res.end(bytes);
+          return;
         }
 
         // Admin-only routes
@@ -496,13 +823,16 @@ function createWebAppServer({
             });
           }
 
+          const actorName = `${tgUser.first_name || ''} ${tgUser.last_name || ''}`.trim() || tgUser.username || tgUser.id;
+
           // 2. GET /api/webapp/admin/stats
           if (method === 'GET' && pathname === '/api/webapp/admin/stats') {
             const users = db.getAllUsers();
+            const payments = typeof db.getAllPayments === 'function' ? db.getAllPayments() : [];
             const dbStats = typeof db.getDbStats === 'function' ? db.getDbStats() : {};
             return sendJson(res, 200, {
               ok: true,
-              stats: computeAdminStats(users, dbStats, nowDate)
+              stats: computeAdminStats(users, dbStats, nowDate, payments)
             });
           }
 
@@ -511,6 +841,7 @@ function createWebAppServer({
             const filter = urlObj.searchParams.get('filter') || 'all';
             const search = urlObj.searchParams.get('search') || '';
             const users = db.getAllUsers();
+            const payments = typeof db.getAllPayments === 'function' ? db.getAllPayments() : [];
             const members = filterAndSortMembers(users, { filter, search, nowDate });
             const dbStats = typeof db.getDbStats === 'function' ? db.getDbStats() : {};
             return sendJson(res, 200, {
@@ -518,7 +849,7 @@ function createWebAppServer({
               filter,
               search,
               total: members.length,
-              stats: computeAdminStats(users, dbStats, nowDate),
+              stats: computeAdminStats(users, dbStats, nowDate, payments),
               members
             });
           }
@@ -572,6 +903,15 @@ function createWebAppServer({
               finalUser = db.saveUser(patch);
             }
 
+            logAdminActivity(db, {
+              type: 'add_days',
+              actorId: tgUser.id,
+              actorName,
+              targetUserId: resAdd.userId,
+              targetName: finalUser.name || resAdd.userId,
+              summary: `បន្ថែម +${resAdd.daysAdded} ថ្ងៃ ដល់ ${finalUser.name || resAdd.userId}`
+            });
+
             return sendJson(res, 200, {
               ok: true,
               userId: resAdd.userId,
@@ -579,6 +919,195 @@ function createWebAppServer({
               notified: resAdd.notified,
               member: classifyMemberRecord(finalUser, nowDate)
             });
+          }
+
+          // 4b. POST /api/webapp/admin/vip/add-days-all
+          if (method === 'POST' && pathname === '/api/webapp/admin/vip/add-days-all') {
+            const body = await readJsonBody(req);
+            const days = Number.parseInt(String(body.days || ''), 10);
+            const notifyUsers = body.notifyUsers !== false;
+            if (!Number.isFinite(days) || days < 1 || days > 3650) {
+              return sendJson(res, 400, { ok: false, error: 'invalid_days', message: 'ចំនួនថ្ងៃត្រូវនៅចន្លោះ 1 ដល់ 3650' });
+            }
+
+            const bulkRes = await addDaysToAllActiveUsers({
+              db,
+              bot,
+              days,
+              uiConfig,
+              notifyUsers,
+              now: nowDate,
+              logger
+            });
+
+            logAdminActivity(db, {
+              type: 'add_days_all',
+              actorId: tgUser.id,
+              actorName,
+              summary: `បន្ថែម +${days} ថ្ងៃ ជូន VIP សកម្ម ${bulkRes.updatedCount} នាក់`
+            });
+
+            return sendJson(res, 200, {
+              ok: true,
+              daysAdded: bulkRes.daysAdded,
+              updatedCount: bulkRes.updatedCount,
+              notifiedCount: bulkRes.notifiedCount,
+              failedNotifyCount: bulkRes.failedNotifyCount
+            });
+          }
+
+          // 4b-2. POST /api/webapp/admin/vip/add-days-batch
+          if (method === 'POST' && pathname === '/api/webapp/admin/vip/add-days-batch') {
+            const body = await readJsonBody(req);
+            const days = Number.parseInt(String(body.days || ''), 10);
+            const note = typeof body.note === 'string' ? body.note.trim().slice(0, 300) : '';
+            const notifyUser = body.notifyUser !== false;
+            const rawList = Array.isArray(body.targets)
+              ? body.targets
+              : String(body.targets || '').split(/[\s,;]+/);
+            const uniqueTargets = [...new Set(rawList.map(t => String(t || '').trim()).filter(Boolean))].slice(0, 100);
+
+            if (uniqueTargets.length === 0) {
+              return sendJson(res, 400, { ok: false, error: 'invalid_targets', message: 'សូមបញ្ចូល User ID ឬ @username យ៉ាងតិច ១' });
+            }
+            if (!Number.isFinite(days) || days < 1 || days > 3650) {
+              return sendJson(res, 400, { ok: false, error: 'invalid_days', message: 'ចំនួនថ្ងៃត្រូវនៅចន្លោះ 1 ដល់ 3650' });
+            }
+
+            let updatedCount = 0;
+            const failedTargets = [];
+            for (const target of uniqueTargets) {
+              const r = await addDaysToUser({
+                db,
+                bot,
+                target,
+                days,
+                uiConfig: effectiveUiConfig,
+                notifyUser,
+                now: nowDate,
+                logger
+              });
+              if (r.ok) {
+                if (note) db.saveUser({ userId: r.userId, note });
+                updatedCount++;
+              } else {
+                failedTargets.push(target);
+              }
+            }
+
+            logAdminActivity(db, {
+              type: 'add_days',
+              actorId: tgUser.id,
+              actorName,
+              summary: `បន្ថែម +${days} ថ្ងៃ ជូន ${updatedCount}/${uniqueTargets.length} នាក់`
+            });
+
+            return sendJson(res, 200, {
+              ok: true,
+              daysAdded: days,
+              totalTargets: uniqueTargets.length,
+              updatedCount,
+              failedTargets
+            });
+          }
+
+          // 4c. POST /api/webapp/admin/vip/update-note
+          if (method === 'POST' && pathname === '/api/webapp/admin/vip/update-note') {
+            const body = await readJsonBody(req);
+            const target = String(body.userId || body.target || '').trim();
+            const resolved = resolveTargetUserForApi(db, target);
+            if (resolved.error || !resolved.user) {
+              return sendJson(res, 404, { ok: false, error: 'user_not_found', message: 'រកមិនឃើញសមាជិកនេះក្នុង Database ទេ' });
+            }
+            const patch = { userId: resolved.userId };
+            if (typeof body.note === 'string') patch.note = body.note.trim().slice(0, 300);
+            if (typeof body.name === 'string' && body.name.trim()) patch.name = body.name.trim().slice(0, 120);
+            const saved = db.saveUser(patch);
+            return sendJson(res, 200, {
+              ok: true,
+              member: classifyMemberRecord(saved, nowDate)
+            });
+          }
+
+          // 4d. POST /api/webapp/admin/vip/invite-link
+          if (method === 'POST' && pathname === '/api/webapp/admin/vip/invite-link') {
+            const body = await readJsonBody(req);
+            const targetUserId = body.userId ? String(body.userId).trim() : `admin-${Date.now()}`;
+            const notifyUser = Boolean(body.notifyUser && body.userId);
+            if (!bot || typeof bot.createChatInviteLink !== 'function' || !vipChannelId) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'missing_channel_or_bot',
+                message: 'មិនទាន់កំណត់ VIP_CHANNEL_ID ឬ Bot មិនទាន់ភ្ជាប់ទេ'
+              });
+            }
+
+            const expireUnix = Math.floor(nowDate.getTime() / 1000) + 86400;
+            const linkObj = await bot.createChatInviteLink(vipChannelId, {
+              member_limit: 1,
+              expire_date: expireUnix,
+              name: `VIP-${targetUserId}`
+            });
+
+            let notified = false;
+            if (notifyUser && typeof bot.sendMessage === 'function') {
+              try {
+                await bot.sendMessage(
+                  targetUserId,
+                  `🔗 <b>Link ចូលក្រុម VIP (ប្រើបាន 1 នាក់ / 24 ម៉ោង)៖</b>\n\n${linkObj.invite_link}\n\n⚠️ <i>Link នេះសម្រាប់ប្រើតែ 1 នាក់ប៉ុណ្ណោះ!</i>`,
+                  { parse_mode: 'HTML' }
+                );
+                notified = true;
+              } catch (dmErr) {
+                logger.warn(`[WebApp] Failed to DM invite link to ${targetUserId}: ${dmErr.message}`);
+              }
+            }
+
+            logAdminActivity(db, {
+              type: 'invite_link',
+              actorId: tgUser.id,
+              actorName,
+              targetUserId: body.userId ? String(body.userId) : null,
+              summary: body.userId ? `បង្កើត Link 1-Time ជូន ${body.userId}` : 'បង្កើត Link 1-Time ថ្មី'
+            });
+
+            return sendJson(res, 200, {
+              ok: true,
+              inviteLink: linkObj.invite_link,
+              notified
+            });
+          }
+
+          // 4e. POST /api/webapp/admin/vip/remind
+          if (method === 'POST' && pathname === '/api/webapp/admin/vip/remind') {
+            const body = await readJsonBody(req);
+            const resolved = resolveTargetUserForApi(db, body.userId || body.target);
+            if (resolved.error || !resolved.user) {
+              return sendJson(res, 404, { ok: false, error: 'user_not_found', message: 'រកមិនឃើញសមាជិកនេះក្នុង Database ទេ' });
+            }
+            if (!bot || typeof bot.sendMessage !== 'function') {
+              return sendJson(res, 400, { ok: false, error: 'bot_unavailable', message: 'Bot មិនអាចផ្ញើសារបានទេ' });
+            }
+            const member = classifyMemberRecord(resolved.user, nowDate);
+            const renewKb = buildRenewVipKeyboard(uiConfig, '🔄 បន្ត VIP ឥឡូវនេះ');
+            const msgText = member.isActive
+              ? `⏰ <b>ជម្រាបសួរ ${escapeHTML(member.name)}!</b>\n\n` +
+                `💎 កញ្ចប់ VIP របស់អ្នកនឹងផុតកំណត់នៅ <b>${escapeHTML(member.expiresAtFormatted || '')}</b> (នៅសល់ <b>${member.daysLeft} ថ្ងៃ</b>)។\n` +
+                `សូមចុចប៊ូតុងខាងក្រោមដើម្បីបន្តសមាជិកភាពជាមុន ✅`
+              : `⚠️ <b>ជម្រាបសួរ ${escapeHTML(member.name)}!</b>\n\n` +
+                `កញ្ចប់ VIP របស់អ្នកបានផុតកំណត់ហើយ។ សូមចុចប៊ូតុងខាងក្រោមដើម្បីបន្តសមាជិកភាពឡើងវិញ!`;
+
+            await bot.sendMessage(resolved.userId, msgText, { parse_mode: 'HTML', reply_markup: renewKb });
+            db.saveUser({ userId: resolved.userId, warned3d: true, reminderSent: true });
+            logAdminActivity(db, {
+              type: 'remind',
+              actorId: tgUser.id,
+              actorName,
+              targetUserId: resolved.userId,
+              targetName: member.name,
+              summary: `ផ្ញើសាររំលឹកបន្ត VIP ទៅ ${member.name}`
+            });
+            return sendJson(res, 200, { ok: true, userId: resolved.userId });
           }
 
           // 5. POST /api/webapp/admin/vip/remove
@@ -639,6 +1168,15 @@ function createWebAppServer({
                 kickError = kickRes.error || null;
               }
 
+              logAdminActivity(db, {
+                type: 'reduce_days',
+                actorId: tgUser.id,
+                actorName,
+                targetUserId,
+                targetName: saved.name || targetUserId,
+                summary: `ដក -${reduceDays} ថ្ងៃ ពី ${saved.name || targetUserId}`
+              });
+
               return sendJson(res, 200, {
                 ok: true,
                 mode: 'reduce',
@@ -689,6 +1227,15 @@ function createWebAppServer({
               }
             }
 
+            logAdminActivity(db, {
+              type: 'revoke',
+              actorId: tgUser.id,
+              actorName,
+              targetUserId,
+              targetName: saved.name || targetUserId,
+              summary: `ដកសិទ្ធិ VIP ${saved.name || targetUserId}${kicked ? ' & Kick' : ''}`
+            });
+
             return sendJson(res, 200, {
               ok: true,
               mode: 'revoke',
@@ -697,6 +1244,464 @@ function createWebAppServer({
               kickError,
               notified,
               member: classifyMemberRecord(saved, nowDate)
+            });
+          }
+
+          // 6. GET /api/webapp/admin/payments
+          if (method === 'GET' && pathname === '/api/webapp/admin/payments') {
+            const statusFilter = String(urlObj.searchParams.get('status') || 'all').trim().toLowerCase();
+            const allPayments = typeof db.getAllPayments === 'function' ? db.getAllPayments() : [];
+            const revenue = computeRevenueStats(allPayments, nowDate);
+            const filtered = allPayments
+              .filter(p => {
+                if (!p || typeof p !== 'object') return false;
+                if (statusFilter === 'all') return true;
+                return String(p.status || '').toLowerCase() === statusFilter;
+              })
+              .sort((a, b) => new Date(b.requestedAt || 0).getTime() - new Date(a.requestedAt || 0).getTime())
+              .map(sanitizePaymentForApi);
+
+            return sendJson(res, 200, {
+              ok: true,
+              status: statusFilter,
+              counts: {
+                all: revenue.allCount,
+                pending: revenue.pendingCount,
+                approved: revenue.approvedCount,
+                rejected: revenue.rejectedCount
+              },
+              revenue: {
+                totalUsd: revenue.totalUsd,
+                monthUsd: revenue.monthUsd,
+                todayUsd: revenue.todayUsd
+              },
+              payments: filtered
+            });
+          }
+
+          // 7. GET /api/webapp/admin/payment-photo/:paymentId
+          if (method === 'GET' && pathname.startsWith('/api/webapp/admin/payment-photo/')) {
+            const paymentId = decodeURIComponent(pathname.slice('/api/webapp/admin/payment-photo/'.length)).trim();
+            const payment = typeof db.getPayment === 'function' ? db.getPayment(paymentId) : null;
+            if (!payment) {
+              return sendJson(res, 404, { ok: false, error: 'photo_not_found', message: 'រកមិនឃើញរូបភាពវិក្កយបត្រទេ' });
+            }
+            if (payment.localReceiptBase64) {
+              const buf = Buffer.from(payment.localReceiptBase64, 'base64');
+              res.writeHead(200, {
+                'Content-Type': payment.localReceiptMime || 'image/jpeg',
+                'Cache-Control': 'private, max-age=300',
+                'X-Content-Type-Options': 'nosniff'
+              });
+              res.end(buf);
+              return;
+            }
+            if (!payment.photoFileId || !bot) {
+              return sendJson(res, 404, { ok: false, error: 'photo_not_found', message: 'រកមិនឃើញរូបភាពវិក្កយបត្រទេ' });
+            }
+            const buf = await downloadTelegramPhotoBuffer({ bot, fileId: payment.photoFileId });
+            if (!buf) {
+              return sendJson(res, 404, { ok: false, error: 'photo_unavailable', message: 'មិនអាចទាញរូបភាពវិក្កយបត្របានទេ' });
+            }
+            res.writeHead(200, {
+              'Content-Type': 'image/jpeg',
+              'Cache-Control': 'private, max-age=300',
+              'X-Content-Type-Options': 'nosniff'
+            });
+            res.end(buf);
+            return;
+          }
+
+          // 8. POST /api/webapp/admin/payments/approve
+          if (method === 'POST' && pathname === '/api/webapp/admin/payments/approve') {
+            const body = await readJsonBody(req);
+            const paymentId = String(body.paymentId || '').trim();
+            if (!paymentId || typeof db.getPayment !== 'function') {
+              return sendJson(res, 400, { ok: false, error: 'invalid_payment_id', message: 'Payment ID មិនត្រឹមត្រូវ' });
+            }
+            const payment = db.getPayment(paymentId);
+            if (!payment) {
+              return sendJson(res, 404, { ok: false, error: 'payment_not_found', message: 'រកមិនឃើញវិក្កយបត្រនេះទេ' });
+            }
+            if (payment.status === 'approved') {
+              return sendJson(res, 409, { ok: false, error: 'already_approved', message: 'វិក្កយបត្រនេះបាន Approve រួចហើយ' });
+            }
+
+            const approvedPlan = resolvePlan(body.planId || payment.planId || DEFAULT_PLAN_ID, effectiveUiConfig);
+            const targetUserId = String(payment.userId);
+            const existingUser = db.getUser(targetUserId);
+            const stacked = computeStackedSubscription({ existingUser, plan: approvedPlan, now: nowDate });
+
+            let inviteLink = null;
+            let inviteError = null;
+            if (bot && vipChannelId) {
+              if (typeof bot.unbanChatMember === 'function') {
+                await bot.unbanChatMember(vipChannelId, targetUserId, { only_if_banned: true }).catch(() => {});
+              }
+              if (typeof bot.createChatInviteLink === 'function') {
+                try {
+                  const linkObj = await bot.createChatInviteLink(vipChannelId, {
+                    member_limit: 1,
+                    expire_date: Math.floor(nowDate.getTime() / 1000) + 86400,
+                    name: `VIP-${targetUserId}`
+                  });
+                  inviteLink = linkObj?.invite_link || null;
+                } catch (err) {
+                  inviteError = err.message;
+                }
+              }
+            }
+
+            const savedUser = db.saveUser({
+              userId: targetUserId,
+              name: payment.name || existingUser?.name || undefined,
+              username: payment.username || existingUser?.username || undefined,
+              planId: stacked.planId,
+              planName: stacked.planName,
+              planDays: stacked.planDays,
+              durationDays: stacked.durationDays,
+              joinedAt: stacked.joinedAt,
+              expiresAt: stacked.expiresAt,
+              expiryDate: stacked.expiryDate,
+              status: 'active',
+              ...(inviteLink ? { inviteLink } : {}),
+              warned3d: false,
+              reminderSent: false,
+              adminNotifiedExpired: false
+            });
+
+            const updatedPayment = db.updatePayment(paymentId, {
+              status: 'approved',
+              approvedPlanId: approvedPlan.id,
+              approvedDays: approvedPlan.days,
+              planPriceUsd: approvedPlan.priceUsd,
+              approvedBy: tgUser.id,
+              localReceiptBase64: undefined
+            });
+
+            if (typeof db.recordVerifiedTransaction === 'function') {
+              db.recordVerifiedTransaction({
+                paymentId,
+                userId: targetUserId,
+                transactionId: payment.transactionId || null,
+                imageHash: payment.imageHash || null,
+                fileUniqueId: payment.fileUniqueId || null,
+                provider: 'webapp_admin'
+              });
+            }
+
+            // Reward referrer if this buyer arrived via referral link
+            let referralReward = null;
+            if (typeof db.rewardReferralIfPending === 'function') {
+              const bonusDays = Number(appSettings.referralBonusDays ?? 3);
+              const refRes = db.rewardReferralIfPending(targetUserId, bonusDays);
+              if (refRes.rewarded && refRes.referrerId) {
+                await addDaysToUser({
+                  db,
+                  bot,
+                  target: refRes.referrerId,
+                  days: refRes.bonusDays,
+                  uiConfig: effectiveUiConfig,
+                  notifyUser: true,
+                  now: nowDate,
+                  logger
+                });
+                referralReward = refRes;
+              }
+            }
+
+            let notified = false;
+            if (bot && typeof bot.sendMessage === 'function') {
+              const expiryObj = new Date(stacked.expiresAt);
+              const linkSection = inviteLink
+                ? `\n\n🔗 <b>Link ចូលក្រុម VIP (ប្រើបាន 1 នាក់ / 24 ម៉ោង)៖</b>\n${inviteLink}`
+                : '';
+              try {
+                await bot.sendMessage(
+                  targetUserId,
+                  `🎉 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(approvedPlan.title)}!</b>\n\n` +
+                  `⌛ <b>សុពលភាព៖ ${escapeHTML(approvedPlan.label)} (${approvedPlan.days} ថ្ងៃ)</b>\n` +
+                  `📅 <b>ផុតកំណត់៖ ${escapeHTML(formatDate(expiryObj))}</b>${linkSection}`,
+                  { parse_mode: 'HTML' }
+                );
+                notified = true;
+              } catch (dmErr) {
+                logger.warn(`[WebApp] Failed to DM approved user ${targetUserId}: ${dmErr.message}`);
+              }
+            }
+
+            logAdminActivity(db, {
+              type: 'approve_payment',
+              actorId: tgUser.id,
+              actorName,
+              targetUserId,
+              targetName: savedUser.name || targetUserId,
+              summary: `Approve វិក្កយបត្រ ${approvedPlan.label} ($${approvedPlan.priceUsd}) របស់ ${savedUser.name || targetUserId}`
+            });
+
+            return sendJson(res, 200, {
+              ok: true,
+              payment: sanitizePaymentForApi(updatedPayment),
+              member: classifyMemberRecord(savedUser, nowDate),
+              inviteLink,
+              inviteError,
+              notified,
+              referralReward
+            });
+          }
+
+          // 9. POST /api/webapp/admin/payments/reject
+          if (method === 'POST' && pathname === '/api/webapp/admin/payments/reject') {
+            const body = await readJsonBody(req);
+            const paymentId = String(body.paymentId || '').trim();
+            const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 240) : '';
+            const notifyUser = body.notifyUser !== false;
+            if (!paymentId || typeof db.getPayment !== 'function') {
+              return sendJson(res, 400, { ok: false, error: 'invalid_payment_id', message: 'Payment ID មិនត្រឹមត្រូវ' });
+            }
+            const payment = db.getPayment(paymentId);
+            if (!payment) {
+              return sendJson(res, 404, { ok: false, error: 'payment_not_found', message: 'រកមិនឃើញវិក្កយបត្រនេះទេ' });
+            }
+            const updatedPayment = db.updatePayment(paymentId, {
+              status: 'rejected',
+              rejectReason: reason,
+              rejectedBy: tgUser.id
+            });
+
+            let notified = false;
+            if (notifyUser && bot && typeof bot.sendMessage === 'function') {
+              const rejectOpts = { parse_mode: 'HTML' };
+              const contactKb = buildContactAdminKeyboard(uiConfig);
+              if (contactKb) rejectOpts.reply_markup = contactKb;
+              const reasonLine = reason ? `\n📌 មូលហេតុ៖ <i>${escapeHTML(reason)}</i>` : '';
+              try {
+                await bot.sendMessage(
+                  payment.userId,
+                  `⚠️ <b>ការជូនដំណឹង៖</b>\n\nវិក្កយបត្ររបស់អ្នកមិនត្រូវបានអនុម័តទេ។${reasonLine}\nសូមពិនិត្យឡើងវិញ ឬទាក់ទង Admin ដោយផ្ទាល់!`,
+                  rejectOpts
+                );
+                notified = true;
+              } catch (dmErr) {
+                logger.warn(`[WebApp] Failed to DM rejected user ${payment.userId}: ${dmErr.message}`);
+              }
+            }
+
+            logAdminActivity(db, {
+              type: 'reject_payment',
+              actorId: tgUser.id,
+              actorName,
+              targetUserId: payment.userId,
+              targetName: payment.name || payment.userId,
+              summary: `Reject វិក្កយបត្ររបស់ ${payment.name || payment.userId}`
+            });
+
+            return sendJson(res, 200, {
+              ok: true,
+              payment: sanitizePaymentForApi(updatedPayment),
+              notified
+            });
+          }
+
+          // 10. POST /api/webapp/admin/broadcast
+          if (method === 'POST' && pathname === '/api/webapp/admin/broadcast') {
+            const body = await readJsonBody(req);
+            const audience = String(body.audience || 'active').trim().toLowerCase();
+            const message = typeof body.message === 'string' ? body.message.trim() : '';
+            if (!message || message.length > 2000) {
+              return sendJson(res, 400, { ok: false, error: 'invalid_message', message: 'សូមបញ្ចូលខ្លឹមសារ (1-2000 តួអក្សរ)' });
+            }
+            if (!bot || typeof bot.sendMessage !== 'function') {
+              return sendJson(res, 400, { ok: false, error: 'bot_unavailable', message: 'Bot មិនអាចផ្ញើសារបានទេ' });
+            }
+
+            const filterArg = ['active', 'expiring_soon', 'expired', 'all'].includes(audience) ? audience : 'active';
+            const targets = filterAndSortMembers(db.getAllUsers(), { filter: filterArg, nowDate });
+            const brand = (uiConfig.brandName || 'Dragon Town VIP').trim();
+            const formatted = `📢 <b>សេចក្តីជូនដំណឹង — ${escapeHTML(brand)}</b>\n\n${escapeHTML(message)}`;
+
+            let sentCount = 0;
+            let failedCount = 0;
+            for (const m of targets) {
+              try {
+                await bot.sendMessage(m.userId, formatted, { parse_mode: 'HTML' });
+                sentCount++;
+              } catch {
+                failedCount++;
+              }
+            }
+
+            logAdminActivity(db, {
+              type: 'broadcast',
+              actorId: tgUser.id,
+              actorName,
+              summary: `ផ្សាយដំណឹង (${filterArg}) ទៅ ${sentCount}/${targets.length} នាក់`
+            });
+
+            return sendJson(res, 200, {
+              ok: true,
+              audience: filterArg,
+              totalTargets: targets.length,
+              sentCount,
+              failedCount
+            });
+          }
+
+          // 11. GET /api/webapp/admin/logs
+          if (method === 'GET' && pathname === '/api/webapp/admin/logs') {
+            const limit = Number.parseInt(urlObj.searchParams.get('limit') || '50', 10);
+            const logs = typeof db.getActivityLogs === 'function' ? db.getActivityLogs(limit) : [];
+            return sendJson(res, 200, { ok: true, logs });
+          }
+
+          // 12. GET /api/webapp/admin/analytics
+          if (method === 'GET' && pathname === '/api/webapp/admin/analytics') {
+            const days = Math.max(7, Math.min(30, Number.parseInt(urlObj.searchParams.get('days') || '14', 10) || 14));
+            const users = db.getAllUsers();
+            const payments = typeof db.getAllPayments === 'function' ? db.getAllPayments() : [];
+            const dbStats = typeof db.getDbStats === 'function' ? db.getDbStats() : {};
+            return sendJson(res, 200, {
+              ok: true,
+              stats: computeAdminStats(users, dbStats, nowDate, payments),
+              dailyRevenue: buildDailyRevenueSeries(payments, nowDate, days)
+            });
+          }
+
+          // 13. POST /api/webapp/admin/vip/remind-expiring
+          if (method === 'POST' && pathname === '/api/webapp/admin/vip/remind-expiring') {
+            if (!bot || typeof bot.sendMessage !== 'function') {
+              return sendJson(res, 400, { ok: false, error: 'bot_unavailable', message: 'Bot មិនអាចផ្ញើសារបានទេ' });
+            }
+            const targets = filterAndSortMembers(db.getAllUsers(), { filter: 'expiring_soon', nowDate });
+            const renewKb = buildRenewVipKeyboard(effectiveUiConfig, '🔄 បន្ត VIP ឥឡូវនេះ');
+            let sentCount = 0;
+            let failedCount = 0;
+
+            for (const m of targets) {
+              try {
+                await bot.sendMessage(
+                  m.userId,
+                  `⏰ <b>ជម្រាបសួរ ${escapeHTML(m.name)}!</b>\n\n` +
+                  `💎 កញ្ចប់ VIP របស់អ្នកជិតផុតកំណត់នៅ <b>${escapeHTML(m.expiresAtFormatted || '')}</b> (សល់ <b>${m.daysLeft} ថ្ងៃ</b>)។\n` +
+                  `សូមចុចប៊ូតុងខាងក្រោមដើម្បីបន្តសមាជិកភាពជាមុន ✅`,
+                  { parse_mode: 'HTML', reply_markup: renewKb }
+                );
+                db.saveUser({ userId: m.userId, warned3d: true, reminderSent: true });
+                sentCount++;
+              } catch {
+                failedCount++;
+              }
+            }
+
+            logAdminActivity(db, {
+              type: 'remind_batch',
+              actorId: tgUser.id,
+              actorName,
+              summary: `រំលឹកសមាជិកជិតផុតកំណត់ ${sentCount}/${targets.length} នាក់`
+            });
+
+            return sendJson(res, 200, {
+              ok: true,
+              totalTargets: targets.length,
+              sentCount,
+              failedCount
+            });
+          }
+
+          // 14. GET /api/webapp/admin/export-csv
+          if (method === 'GET' && pathname === '/api/webapp/admin/export-csv') {
+            const members = filterAndSortMembers(db.getAllUsers(), { filter: 'all', nowDate });
+            const headers = ['User ID', 'Name', 'Username', 'Status', 'Days Left', 'Expires At', 'Plan', 'Note'];
+            const rows = [headers.join(',')];
+            for (const m of members) {
+              rows.push([
+                escapeCsvCell(m.userId),
+                escapeCsvCell(m.name),
+                escapeCsvCell(m.username ? `@${m.username}` : ''),
+                escapeCsvCell(m.effectiveStatus),
+                escapeCsvCell(m.daysLeft),
+                escapeCsvCell(m.expiresAtFormatted || ''),
+                escapeCsvCell(m.planName || ''),
+                escapeCsvCell(m.note || '')
+              ].join(','));
+            }
+            const csvText = `\uFEFF${rows.join('\r\n')}`;
+            res.writeHead(200, {
+              'Content-Type': 'text/csv; charset=utf-8',
+              'Content-Disposition': `attachment; filename="vip-members-${nowDate.toISOString().slice(0, 10)}.csv"`,
+              'Cache-Control': 'no-store'
+            });
+            res.end(csvText);
+            return;
+          }
+
+          // 15. GET /api/webapp/admin/backup-db
+          if (method === 'GET' && pathname === '/api/webapp/admin/backup-db') {
+            const snapshot = typeof db.readDB === 'function' ? db.readDB() : { users: db.getAllUsers() };
+            const jsonText = JSON.stringify(snapshot, null, 2);
+            res.writeHead(200, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Content-Disposition': `attachment; filename="vip-db-backup-${nowDate.toISOString().slice(0, 10)}.json"`,
+              'Cache-Control': 'no-store'
+            });
+            res.end(jsonText);
+            return;
+          }
+
+          // 16. POST /api/webapp/admin/catalog & DELETE /api/webapp/admin/catalog/:id
+          if (method === 'POST' && pathname === '/api/webapp/admin/catalog') {
+            const body = await readJsonBody(req);
+            if (typeof db.addCatalogItem !== 'function') {
+              return sendJson(res, 500, { ok: false, error: 'not_supported' });
+            }
+            const item = db.addCatalogItem(body);
+            if (!item) {
+              return sendJson(res, 400, { ok: false, error: 'invalid_title', message: 'សូមបញ្ចូលចំណងជើងរឿង' });
+            }
+            logAdminActivity(db, {
+              type: 'catalog_add',
+              actorId: tgUser.id,
+              actorName,
+              summary: `បន្ថែមរឿងថ្មី៖ ${item.title}`
+            });
+            return sendJson(res, 200, { ok: true, item, items: db.getCatalog() });
+          }
+
+          if (method === 'DELETE' && pathname.startsWith('/api/webapp/admin/catalog/')) {
+            const id = decodeURIComponent(pathname.slice('/api/webapp/admin/catalog/'.length)).trim();
+            const deleted = typeof db.deleteCatalogItem === 'function' ? db.deleteCatalogItem(id) : false;
+            if (!deleted) {
+              return sendJson(res, 404, { ok: false, error: 'not_found', message: 'រកមិនឃើញរឿងនេះទេ' });
+            }
+            return sendJson(res, 200, { ok: true, items: db.getCatalog() });
+          }
+
+          // 17. GET & POST /api/webapp/admin/settings
+          if (method === 'GET' && pathname === '/api/webapp/admin/settings') {
+            return sendJson(res, 200, {
+              ok: true,
+              settings: appSettings,
+              plans: getPlans(effectiveUiConfig)
+            });
+          }
+
+          if (method === 'POST' && pathname === '/api/webapp/admin/settings') {
+            const body = await readJsonBody(req);
+            if (typeof db.updateSettings !== 'function') {
+              return sendJson(res, 500, { ok: false, error: 'not_supported' });
+            }
+            const updated = db.updateSettings(body);
+            const nextEffective = getEffectiveUiConfig(db, uiConfig);
+            logAdminActivity(db, {
+              type: 'settings_update',
+              actorId: tgUser.id,
+              actorName,
+              summary: 'បានកែប្រែតម្លៃកញ្ចប់ ឬការកំណត់ VIP App'
+            });
+            return sendJson(res, 200, {
+              ok: true,
+              settings: updated,
+              plans: getPlans(nextEffective)
             });
           }
         }

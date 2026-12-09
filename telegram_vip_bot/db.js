@@ -15,6 +15,13 @@ function createEmptyDB() {
     },
     selectedPlans: {},
     bakongSessions: {},
+    activityLogs: [],
+    catalog: [],
+    settings: {
+      referralBonusDays: 3,
+      announcementBanner: ''
+    },
+    referrals: {},
     meta: {}
   };
 }
@@ -35,6 +42,12 @@ function normalizeDBShape(data) {
   }
   if (!safe.selectedPlans || typeof safe.selectedPlans !== 'object') safe.selectedPlans = {};
   if (!safe.bakongSessions || typeof safe.bakongSessions !== 'object') safe.bakongSessions = {};
+  if (!Array.isArray(safe.activityLogs)) safe.activityLogs = [];
+  if (!Array.isArray(safe.catalog)) safe.catalog = [];
+  if (!safe.settings || typeof safe.settings !== 'object') {
+    safe.settings = { referralBonusDays: 3, announcementBanner: '' };
+  }
+  if (!safe.referrals || typeof safe.referrals !== 'object') safe.referrals = {};
   if (!safe.meta || typeof safe.meta !== 'object') safe.meta = {};
   return safe;
 }
@@ -173,6 +186,177 @@ function saveUser(userData) {
 function getAllUsers() {
   const db = readDB();
   return Object.values(db.users);
+}
+
+function getAllPayments() {
+  const db = readDB();
+  return Object.values(db.payments || {});
+}
+
+function getPaymentsByUser(userId) {
+  const uid = String(userId || '').trim();
+  if (!uid) return [];
+  return getAllPayments()
+    .filter(p => p && String(p.userId) === uid)
+    .sort((a, b) => new Date(b.requestedAt || 0).getTime() - new Date(a.requestedAt || 0).getTime());
+}
+
+const MAX_ACTIVITY_LOGS = 200;
+
+function appendActivityLog({
+  type = 'info',
+  actorId = null,
+  actorName = '',
+  targetUserId = null,
+  targetName = '',
+  summary = '',
+  meta = null
+} = {}) {
+  const db = readDB();
+  const entry = {
+    id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    type: String(type || 'info'),
+    actorId: actorId ? String(actorId) : null,
+    actorName: String(actorName || '').slice(0, 120),
+    targetUserId: targetUserId ? String(targetUserId) : null,
+    targetName: String(targetName || '').slice(0, 120),
+    summary: String(summary || '').slice(0, 400),
+    meta: meta && typeof meta === 'object' ? meta : null,
+    createdAt: new Date().toISOString()
+  };
+  db.activityLogs.push(entry);
+  if (db.activityLogs.length > MAX_ACTIVITY_LOGS) {
+    db.activityLogs = db.activityLogs.slice(-MAX_ACTIVITY_LOGS);
+  }
+  writeDB(db);
+  return entry;
+}
+
+function getActivityLogs(limit = 50) {
+  const db = readDB();
+  const max = Number.isFinite(Number(limit)) ? Math.max(1, Math.min(200, Number(limit))) : 50;
+  return (db.activityLogs || []).slice(-max).reverse();
+}
+
+function getCatalog() {
+  const db = readDB();
+  return (db.catalog || []).slice().reverse();
+}
+
+function addCatalogItem({ title, genre = 'រឿងចិន', episodesCount = '', quality = 'Full HD', badge = 'ថ្មី' } = {}) {
+  const cleanTitle = String(title || '').trim().slice(0, 140);
+  if (!cleanTitle) return null;
+  const db = readDB();
+  const item = {
+    id: `cat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    title: cleanTitle,
+    genre: String(genre || 'រឿងចិន').trim().slice(0, 50),
+    episodesCount: String(episodesCount || '').trim().slice(0, 40),
+    quality: String(quality || 'Full HD').trim().slice(0, 30),
+    badge: String(badge || 'ថ្មី').trim().slice(0, 30),
+    createdAt: new Date().toISOString()
+  };
+  db.catalog.push(item);
+  if (db.catalog.length > 100) {
+    db.catalog = db.catalog.slice(-100);
+  }
+  writeDB(db);
+  return item;
+}
+
+function deleteCatalogItem(id) {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return false;
+  const db = readDB();
+  const before = db.catalog.length;
+  db.catalog = db.catalog.filter(item => item && item.id !== cleanId);
+  if (db.catalog.length === before) return false;
+  writeDB(db);
+  return true;
+}
+
+function getSettings() {
+  const db = readDB();
+  return { ...(db.settings || {}) };
+}
+
+function updateSettings(patch = {}) {
+  const db = readDB();
+  const next = { ...(db.settings || {}) };
+  for (const key of ['price1m', 'price3m', 'price6m']) {
+    if (patch[key] !== undefined && patch[key] !== null && String(patch[key]).trim() !== '') {
+      const parsed = Number.parseFloat(String(patch[key]).replace(/[^0-9.]/g, ''));
+      if (Number.isFinite(parsed) && parsed > 0 && parsed <= 1000) {
+        next[key] = parsed.toFixed(2);
+      }
+    }
+  }
+  if (patch.referralBonusDays !== undefined) {
+    const days = Number.parseInt(String(patch.referralBonusDays), 10);
+    if (Number.isFinite(days) && days >= 0 && days <= 90) {
+      next.referralBonusDays = days;
+    }
+  }
+  if (typeof patch.announcementBanner === 'string') {
+    next.announcementBanner = patch.announcementBanner.trim().slice(0, 240);
+  }
+  next.updatedAt = new Date().toISOString();
+  db.settings = next;
+  writeDB(db);
+  return next;
+}
+
+function recordReferral({ referrerId, referredUserId } = {}) {
+  const refBy = String(referrerId || '').trim();
+  const target = String(referredUserId || '').trim();
+  if (!/^\d+$/.test(refBy) || !/^\d+$/.test(target) || refBy === target) {
+    return { ok: false, reason: 'invalid_referral' };
+  }
+  const db = readDB();
+  if (db.referrals[target]) {
+    return { ok: false, reason: 'already_referred', referral: db.referrals[target] };
+  }
+  db.referrals[target] = {
+    referrerId: refBy,
+    referredUserId: target,
+    status: 'pending',
+    rewardDays: 0,
+    createdAt: new Date().toISOString(),
+    rewardedAt: null
+  };
+  writeDB(db);
+  return { ok: true, referral: db.referrals[target] };
+}
+
+function rewardReferralIfPending(referredUserId, bonusDays = 3) {
+  const target = String(referredUserId || '').trim();
+  const days = Number.parseInt(String(bonusDays), 10);
+  if (!target || !Number.isFinite(days) || days <= 0) return { rewarded: false };
+  const db = readDB();
+  const rec = db.referrals[target];
+  if (!rec || rec.status === 'rewarded') {
+    return { rewarded: false };
+  }
+  rec.status = 'rewarded';
+  rec.rewardDays = days;
+  rec.rewardedAt = new Date().toISOString();
+  db.referrals[target] = rec;
+  writeDB(db);
+  return { rewarded: true, referrerId: rec.referrerId, bonusDays: days, referral: rec };
+}
+
+function getReferralStatsForUser(userId) {
+  const uid = String(userId || '').trim();
+  if (!uid) return { totalReferred: 0, rewardedCount: 0, totalRewardDays: 0 };
+  const db = readDB();
+  const all = Object.values(db.referrals || {}).filter(r => r && r.referrerId === uid);
+  const rewarded = all.filter(r => r.status === 'rewarded');
+  const totalRewardDays = rewarded.reduce((acc, r) => acc + Number(r.rewardDays || 0), 0);
+  return {
+    totalReferred: all.length,
+    rewardedCount: rewarded.length,
+    totalRewardDays
+  };
 }
 
 function isBlockingStatus(status) {
@@ -621,6 +805,18 @@ module.exports = {
   getUser,
   saveUser,
   getAllUsers,
+  getAllPayments,
+  getPaymentsByUser,
+  appendActivityLog,
+  getActivityLogs,
+  getCatalog,
+  addCatalogItem,
+  deleteCatalogItem,
+  getSettings,
+  updateSettings,
+  recordReferral,
+  rewardReferralIfPending,
+  getReferralStatsForUser,
   normalizeTransactionId,
   normalizeImageHash,
   findDuplicateTransaction,

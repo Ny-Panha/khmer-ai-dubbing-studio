@@ -282,6 +282,293 @@ test('Mini App API enforces auth, Admin vs non-Admin 403, stats/members filter, 
   }
 });
 
+test('Mini App new features: payment approval/rejection, revenue stats, broadcast, bulk days, invite link, plan selection, and zero-emoji UI', async () => {
+  const ctx = makeTempDb();
+  const nowDate = new Date('2026-12-09T12:00:00Z');
+  const nowSec = Math.floor(nowDate.getTime() / 1000);
+
+  const sentMessages = [];
+  const inviteCalls = [];
+  const mockBot = {
+    sendMessage: async (chatId, text) => {
+      sentMessages.push({ chatId: String(chatId), text });
+      return { message_id: sentMessages.length };
+    },
+    unbanChatMember: async () => {},
+    createChatInviteLink: async (chatId, opts) => {
+      inviteCalls.push({ chatId, opts });
+      return { invite_link: `https://t.me/+MockInvite${inviteCalls.length}` };
+    }
+  };
+
+  ctx.db.saveUser({
+    userId: '200002',
+    name: 'Dara Active',
+    username: 'dara_user',
+    status: 'active',
+    expiresAt: new Date(nowDate.getTime() + 10 * 86400000).toISOString(),
+    planName: 'Dragon Town VIP — 1 ខែ'
+  });
+
+  ctx.db.savePendingPayment({
+    id: 'pay_pending_1',
+    userId: '600006',
+    name: 'Sokha Buyer',
+    username: 'sokha_buyer',
+    planId: '3m',
+    planTitle: 'Dragon Town VIP — 3 ខែ',
+    planDays: 90,
+    planPriceUsd: '2.50',
+    transactionId: 'TRX998877',
+    fileUniqueId: 'slip_unique_1'
+  });
+
+  ctx.db.savePendingPayment({
+    id: 'pay_pending_2',
+    userId: '700007',
+    name: 'Nita Reject',
+    username: 'nita_user',
+    planId: '1m',
+    planTitle: 'Dragon Town VIP — 1 ខែ',
+    planDays: 30,
+    planPriceUsd: '1.00',
+    transactionId: 'TRX112233',
+    fileUniqueId: 'slip_unique_2'
+  });
+
+  const srv = await startTestServer({ db: ctx.db, bot: mockBot, nowDate });
+  const adminInitData = signTelegramInitData({ auth_date: nowSec - 10, user: ADMIN_USER }, TEST_BOT_TOKEN);
+  const userInitData = signTelegramInitData({ auth_date: nowSec - 10, user: REGULAR_USER }, TEST_BOT_TOKEN);
+
+  try {
+    // 1. User selects a plan & fetches KHQR image
+    const selRes = await fetch(`${srv.baseUrl}/api/webapp/me/select-plan`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': userInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planId: '3m' })
+    });
+    assert.equal(selRes.status, 200);
+    const selJson = await selRes.json();
+    assert.equal(selJson.selectedPlanId, '3m');
+
+    const khqrRes = await fetch(`${srv.baseUrl}/api/webapp/khqr/3m`, {
+      headers: { 'X-Telegram-Init-Data': userInitData }
+    });
+    assert.equal(khqrRes.status, 200);
+    assert.equal(khqrRes.headers.get('content-type'), 'image/png');
+
+    // 2. Non-admin cannot access new admin endpoints
+    const forbiddenPay = await fetch(`${srv.baseUrl}/api/webapp/admin/payments`, {
+      headers: { 'X-Telegram-Init-Data': userInitData }
+    });
+    assert.equal(forbiddenPay.status, 403);
+
+    // 3. Admin lists pending payments
+    const listPayRes = await fetch(`${srv.baseUrl}/api/webapp/admin/payments?status=pending`, {
+      headers: { 'X-Telegram-Init-Data': adminInitData }
+    });
+    assert.equal(listPayRes.status, 200);
+    const listPayJson = await listPayRes.json();
+    assert.equal(listPayJson.counts.pending, 2);
+    assert.equal(listPayJson.payments.length, 2);
+
+    // 4. Admin approves pay_pending_1 -> activates 90d VIP, creates 1-time invite link, updates revenue
+    const approveRes = await fetch(`${srv.baseUrl}/api/webapp/admin/payments/approve`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paymentId: 'pay_pending_1' })
+    });
+    assert.equal(approveRes.status, 200);
+    const approveJson = await approveRes.json();
+    assert.equal(approveJson.ok, true);
+    assert.equal(approveJson.member.isActive, true);
+    assert.equal(approveJson.member.daysLeft, 90);
+    assert.ok(approveJson.inviteLink.startsWith('https://t.me/+MockInvite'));
+
+    // 5. Admin rejects pay_pending_2 -> releases slip lock and notifies user
+    const rejectRes = await fetch(`${srv.baseUrl}/api/webapp/admin/payments/reject`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paymentId: 'pay_pending_2', reason: 'Amount mismatch', notifyUser: true })
+    });
+    assert.equal(rejectRes.status, 200);
+    const rejectJson = await rejectRes.json();
+    assert.equal(rejectJson.payment.status, 'rejected');
+    assert.equal(ctx.db.isSlipUsed('slip_unique_2'), false);
+
+    // 6. Revenue stats reflect approved $2.50 payment
+    const statsRes = await fetch(`${srv.baseUrl}/api/webapp/admin/stats`, {
+      headers: { 'X-Telegram-Init-Data': adminInitData }
+    });
+    const statsJson = await statsRes.json();
+    assert.equal(statsJson.stats.revenueTotalUsd, 2.5);
+    assert.equal(statsJson.stats.approvedPaymentsCount, 1);
+    assert.equal(statsJson.stats.pendingPaymentsCount, 0);
+
+    // 7. Update note, send reminder, generate invite link
+    const noteRes = await fetch(`${srv.baseUrl}/api/webapp/admin/vip/update-note`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: '200002', note: 'VIP loyal' })
+    });
+    assert.equal((await noteRes.json()).member.note, 'VIP loyal');
+
+    const remindRes = await fetch(`${srv.baseUrl}/api/webapp/admin/vip/remind`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: '200002' })
+    });
+    assert.equal(remindRes.status, 200);
+
+    const inviteRes = await fetch(`${srv.baseUrl}/api/webapp/admin/vip/invite-link`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: '200002', notifyUser: true })
+    });
+    assert.equal((await inviteRes.json()).notified, true);
+
+    // 8. Bulk add-days-all, add-days-batch & Broadcast
+    const batchRes = await fetch(`${srv.baseUrl}/api/webapp/admin/vip/add-days-batch`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targets: '800001\n800002, @unknown_handle', days: 15, notifyUser: false })
+    });
+    const batchJson = await batchRes.json();
+    assert.equal(batchRes.status, 200);
+    assert.equal(batchJson.updatedCount, 2);
+    assert.deepEqual(batchJson.failedTargets, ['@unknown_handle']);
+
+    const bulkRes = await fetch(`${srv.baseUrl}/api/webapp/admin/vip/add-days-all`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ days: 5, notifyUsers: false })
+    });
+    const bulkJson = await bulkRes.json();
+    assert.equal(bulkJson.updatedCount, 4);
+
+    const bcastRes = await fetch(`${srv.baseUrl}/api/webapp/admin/broadcast`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ audience: 'active', message: 'New episode released!' })
+    });
+    const bcastJson = await bcastRes.json();
+    assert.equal(bcastJson.sentCount, 4);
+
+    // 9. Activity logs recorded actions
+    const logsRes = await fetch(`${srv.baseUrl}/api/webapp/admin/logs?limit=10`, {
+      headers: { 'X-Telegram-Init-Data': adminInitData }
+    });
+    const logsJson = await logsRes.json();
+    assert.ok(logsJson.logs.length >= 5);
+
+    // 10. In-app receipt submission, anti-duplicate, referral reward, catalog, settings, analytics, CSV export, backup
+    const samplePngBytes = fs.readFileSync(path.join(__dirname, 'assets', '1$.png')).toString('base64');
+    const submitRes = await fetch(`${srv.baseUrl}/api/webapp/me/submit-receipt`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': userInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        planId: '1m',
+        imageBase64: `data:image/png;base64,${samplePngBytes}`,
+        transactionId: 'INAPP999',
+        referrerId: '500005'
+      })
+    });
+    assert.equal(submitRes.status, 200);
+    const submitJson = await submitRes.json();
+    assert.equal(submitJson.payment.status, 'pending');
+
+    // Duplicate receipt upload must return 409
+    const dupRes = await fetch(`${srv.baseUrl}/api/webapp/me/submit-receipt`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': userInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        planId: '1m',
+        imageBase64: `data:image/png;base64,${samplePngBytes}`
+      })
+    });
+    assert.equal(dupRes.status, 409);
+
+    // Admin fetches local receipt photo preview -> 200 image/png
+    const photoRes = await fetch(`${srv.baseUrl}/api/webapp/admin/payment-photo/${submitJson.payment.id}`, {
+      headers: { 'X-Telegram-Init-Data': adminInitData }
+    });
+    assert.equal(photoRes.status, 200);
+
+    // Seed referrer 500005 & approve in-app receipt -> referrer receives +3 bonus days
+    ctx.db.saveUser({
+      userId: '500005',
+      name: 'Referrer User',
+      status: 'active',
+      expiresAt: new Date(nowDate.getTime() + 10 * 86400000).toISOString()
+    });
+    const appInAppRes = await fetch(`${srv.baseUrl}/api/webapp/admin/payments/approve`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paymentId: submitJson.payment.id })
+    });
+    const appInAppJson = await appInAppRes.json();
+    assert.equal(appInAppJson.referralReward.rewarded, true);
+    assert.equal(appInAppJson.referralReward.bonusDays, 3);
+
+    // Catalog CRUD + Settings update + Analytics + CSV Export + Backup DB
+    const catRes = await fetch(`${srv.baseUrl}/api/webapp/admin/catalog`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Test Anime EP 1', genre: 'Anime', episodesCount: 'EP 1-12' })
+    });
+    const catJson = await catRes.json();
+    assert.equal(catJson.items.length, 1);
+
+    const setRes = await fetch(`${srv.baseUrl}/api/webapp/admin/settings`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ price1m: '1.25', referralBonusDays: 5, announcementBanner: 'Promo!' })
+    });
+    const setJson = await setRes.json();
+    assert.equal(setJson.settings.price1m, '1.25');
+    assert.equal(setJson.settings.referralBonusDays, 5);
+
+    const anRes = await fetch(`${srv.baseUrl}/api/webapp/admin/analytics?days=14`, {
+      headers: { 'X-Telegram-Init-Data': adminInitData }
+    });
+    const anJson = await anRes.json();
+    assert.equal(anJson.dailyRevenue.length, 14);
+
+    const csvRes = await fetch(`${srv.baseUrl}/api/webapp/admin/export-csv`, {
+      headers: { 'X-Telegram-Init-Data': adminInitData }
+    });
+    assert.equal(csvRes.status, 200);
+    assert.ok((await csvRes.text()).includes('User ID,Name,Username'));
+
+    const bakRes = await fetch(`${srv.baseUrl}/api/webapp/admin/backup-db`, {
+      headers: { 'X-Telegram-Init-Data': adminInitData }
+    });
+    assert.equal(bakRes.status, 200);
+    const bakJson = await bakRes.json();
+    assert.ok(bakJson.users);
+
+    // 11. React client source files contain zero emoji pictographs in UI icons
+    const clientFiles = [
+      path.join(__dirname, 'client', 'index.html'),
+      path.join(__dirname, 'client', 'src', 'App.jsx'),
+      path.join(__dirname, 'client', 'src', 'components', 'BottomSheet.jsx'),
+      path.join(__dirname, 'client', 'src', 'components', 'AdminHomeTab.jsx'),
+      path.join(__dirname, 'client', 'src', 'components', 'AdminMembersTab.jsx'),
+      path.join(__dirname, 'client', 'src', 'components', 'AdminPaymentsTab.jsx'),
+      path.join(__dirname, 'client', 'src', 'components', 'AdminManageTab.jsx'),
+      path.join(__dirname, 'client', 'src', 'components', 'UserGuestView.jsx')
+    ];
+    const emojiRe = /\p{Emoji_Presentation}/u;
+    for (const filePath of clientFiles) {
+      const content = fs.readFileSync(filePath, 'utf8');
+      assert.equal(emojiRe.test(content), false, `Found emoji in ${filePath}`);
+    }
+  } finally {
+    await srv.close();
+    ctx.cleanup();
+  }
+});
+
 test('ui keyboards place web_app button only on inline keyboards (never Reply Keyboard) so Telegram sends signed initData', () => {
   assert.equal(resolveWebAppUrl({ webAppUrl: 'http://localhost:3050' }), null);
   assert.equal(resolveWebAppUrl({ webAppUrl: 'https://demo.trycloudflare.com' }), 'https://demo.trycloudflare.com');
