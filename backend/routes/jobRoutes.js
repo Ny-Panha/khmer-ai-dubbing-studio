@@ -57,6 +57,7 @@ function serializeFinalResultSummary(finalResult) {
     remainingTextBroken: finalResult.remainingTextBroken,
     remainingVoiceBroken: finalResult.remainingVoiceBroken,
     remainingBroken: finalResult.remainingBroken,
+    unresolvedSegments: finalResult.unresolvedSegments,
     repairScope: finalResult.repairScope,
     repairStats: finalResult.repairStats,
     reason: finalResult.reason,

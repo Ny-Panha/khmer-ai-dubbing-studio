@@ -82,7 +82,7 @@ async function readEpisodeFromManifestAsync(seriesId, episode, options = {}) {
       await persistHydratedEpisodeBestEffort(loaded, dataPath);
     }
   }
-  if (hadDataFile) {
+  if (hadDataFile && options.skipNormalize !== true) {
     loaded = normalizeEpisodeForStorage(loaded);
   }
   return loaded;
@@ -165,7 +165,7 @@ async function saveEpisodeDataAndManifestAsync(series, episode, options = {}) {
   const metaPath = path.join(seriesDir, 'series.json');
   await fsp.mkdir(seriesDir, { recursive: true });
   const migratedSeries = await ensureSplitStorageAsync(cleanSeries, series, { projectsDir });
-  const normalizedEpisode = normalizeEpisodeForStorage(episode);
+  const normalizedEpisode = options.skipNormalize ? episode : normalizeEpisodeForStorage(episode);
   const episodeData = extractEpisodeData(normalizedEpisode);
   const episodePath = getEpisodeDataPath(seriesDir, normalizedEpisode.id);
   await atomicWriteJsonAsync(episodePath, episodeData);

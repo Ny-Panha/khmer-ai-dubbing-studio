@@ -10,20 +10,20 @@ const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '../..');
 
 describe('Playback Stall & Boundary Flow Regression Suite (#5 -> Gap / 00:07)', () => {
-  it('1. mediaStream.js chunks video at 8MB, large WAV at 4MB, and emits strong HTTP range cache validators', () => {
+  it('1. mediaStream.js chunks video at 2MB, large WAV at 1MB, avoids range lock on streamed media, and caches audio', () => {
     const mediaStreamCode = fs.readFileSync(path.join(rootDir, 'backend/middleware/mediaStream.js'), 'utf8');
 
     assert.ok(
-      mediaStreamCode.includes('8 * 1024 * 1024'),
-      'Video open-ended range chunk size must be 8MB to cover long 1080p GOPs in a single 206 request'
+      mediaStreamCode.includes('2 * 1024 * 1024'),
+      'Video open-ended range chunk size must stay bounded at 2MB to avoid hogging origin sockets'
     );
     assert.ok(
-      mediaStreamCode.includes('isLargeWav') && mediaStreamCode.includes('4 * 1024 * 1024'),
-      'Large WAV streams (e.g. 100MB+ Demucs no_vocals.wav) must be chunked at 4MB to prevent socket hogging'
+      mediaStreamCode.includes('isLargeWav') && mediaStreamCode.includes('1 * 1024 * 1024'),
+      'Large WAV streams (e.g. 100MB+ Demucs no_vocals.wav) must be chunked at 1MB to prevent socket hogging'
     );
     assert.ok(
       mediaStreamCode.includes('"Cache-Control": "no-store"') && mediaStreamCode.includes('isStreamedMedia'),
-      'Streamed byte-range media (.mp4/.webm/.mov and >4MB .wav) must send Cache-Control: no-store to prevent Chromium HttpCache single-writer lock stalls'
+      'Streamed ranges must avoid Chrome range cache lock contention'
     );
     assert.ok(
       mediaStreamCode.includes('"ETag"') && mediaStreamCode.includes('"Last-Modified"') && mediaStreamCode.includes('"Cache-Control": "public, max-age=3600"'),
@@ -47,7 +47,7 @@ describe('Playback Stall & Boundary Flow Regression Suite (#5 -> Gap / 00:07)', 
     // Stall-fix invariants
     assert.ok(code.includes('alreadySeekingToTarget'), 'handlePlayPause must not abort an in-flight seek targeting the same timestamp');
     assert.ok(code.includes('mapSourceToTimelineTime(rawNow, videoClips, activeClipIdxRef.current)'), 'Pause branch must sync exact currentTime so Resume never forces a stale backward seek');
-    assert.ok(code.includes('stallRecoveryCountRef') && code.includes('curT + 0.005'), 'Stall watchdog must nudge strictly forward (+5ms) and stay bounded');
+    assert.ok(code.includes('stallRecoveryCountRef') && code.includes('shouldRecoverHungSeek'), 'Stall watchdog must recover only hung explicit seeks and stay bounded');
     assert.ok(code.includes('}, [videoClips, isPlaying]);'), 'activeClipIdxRef must re-align whenever videoClips changes');
   });
 
@@ -55,13 +55,15 @@ describe('Playback Stall & Boundary Flow Regression Suite (#5 -> Gap / 00:07)', 
     const previewCode = (
       fs.readFileSync(path.join(rootDir, 'frontend/src/components/player/VideoPlayerPreview.jsx'), 'utf8') +
       '\n' +
-      fs.readFileSync(path.join(rootDir, 'frontend/src/components/player/usePlayerAudioSync.js'), 'utf8')
+      fs.readFileSync(path.join(rootDir, 'frontend/src/components/player/usePlayerAudioSync.js'), 'utf8') +
+      '\n' +
+      fs.readFileSync(path.join(rootDir, 'frontend/src/utils/speechIntervals.js'), 'utf8')
     ).replace(/\r\n/g, '\n');
     const canvasCode = fs.readFileSync(path.join(rootDir, 'frontend/src/components/timeline/TimelineTracksCanvas.jsx'), 'utf8').replace(/\r\n/g, '\n');
     const thumbCode = fs.readFileSync(path.join(rootDir, 'frontend/src/utils/thumbnailUtils.js'), 'utf8').replace(/\r\n/g, '\n');
 
     assert.ok(previewCode.includes('leadingSilenceInflightRef.current.size >= 2'), 'Leading-silence probes must be capped at 2 concurrent fetches');
-    assert.ok(previewCode.includes('maxConcurrentPreloads = 2'), 'Segment audio preloading must cap concurrent preloads at 2');
+    assert.ok(previewCode.includes('maxConcurrentPreloads = isPlayingNow ? 1 : 2'), 'Segment audio preloading must cap concurrent preloads at <= 2');
     assert.ok(!previewCode.includes('if (s > (now + 5)) break;'), 'Segment audio matcher must not break early on out-of-order userShifted segments');
     assert.ok(previewCode.includes('const merged = [];'), 'speakingIntervals must sort and merge overlapping multi-lane intervals (e.g. VOICE 3 overlapping VOICE 1)');
     assert.ok(/ref=\{cleanBgAudioRef\}[^>]*preload="metadata"/.test(previewCode), '100MB Demucs BGM audio must use preload="metadata" instead of preload="auto"');

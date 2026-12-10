@@ -1,21 +1,16 @@
 import { parseTimeToSeconds } from './timestampUtils.js';
-import { resolveMediaUrl } from './mediaUrls.js';
+import { resolveSegmentAudioUrl } from './audioSyncUtils.js';
 
 // Bounded LRU cache of real decoded waveform peaks keyed by [seriesId, episodeId, audioUrl, audioSignature].
 export const decodedPeaks = new Map();
 const loadedEpisodes = new Map(); // `${seriesId}::${episodeId}` -> Promise<void> | true
 
-export function resolveSegAudioUrl(seg) {
-  if (!seg) return null;
-  if (typeof seg.audioUrl === 'string' && seg.audioUrl) return resolveMediaUrl(seg.audioUrl);
-  if (typeof seg.audioPath === 'string' && seg.audioPath) {
-    return resolveMediaUrl(`/uploads/${seg.audioPath.replace(/\\/g, '/').replace(/^.*uploads\//, '')}`);
-  }
-  return null;
+export function resolveSegAudioUrl(seg, seriesId = null, episodeId = null) {
+  return resolveSegmentAudioUrl(seg, seriesId, episodeId);
 }
 
 export function waveformKey(seriesId, episodeId, seg) {
-  return JSON.stringify([seriesId, episodeId, resolveSegAudioUrl(seg), seg?.audioSignature || null]);
+  return JSON.stringify([seriesId, episodeId, resolveSegAudioUrl(seg, seriesId, episodeId), seg?.audioSignature || null]);
 }
 
 export function storedPeaks(seg) {
@@ -148,7 +143,7 @@ export async function ensureWaveformPeaks({
   const visibleMissing = [];
   for (let idx = 0; idx < segments.length; idx++) {
     const seg = segments[idx];
-    const url = resolveSegAudioUrl(seg);
+    const url = resolveSegAudioUrl(seg, seriesId, episodeId);
     if (!url || storedPeaks(seg)) continue;
     const key = waveformKey(seriesId, episodeId, seg);
     if (decodedPeaks.has(key)) continue;

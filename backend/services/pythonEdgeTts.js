@@ -332,7 +332,7 @@ async function runViaPersistentWorker({ text, voiceId, rate, pitch, outputPath, 
   });
 }
 
-function runPythonEdgeTtsCli({ text, voiceId, rate = '+0%', pitch = '+0Hz', outputPath, timeoutMs = 14000, signal },
+function runPythonEdgeTtsCli({ text, voiceId, rate = '+0%', pitch = '+0Hz', outputPath, timeoutMs = 7000, signal },
   { spawnProcess = spawn, executable = process.env.EDGE_TTS_EXECUTABLE || 'edge-tts', setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {

@@ -53,6 +53,8 @@ const {
 const {
   generateBatchSegmentsAudio,
   getTtsJobProgress,
+  computeTextSha256,
+  verifyAudioFileProvenance,
 } = require('./ttsService');
 const {
   createSynchronizedNarrationAudio,
@@ -100,6 +102,81 @@ function buildDiskAudioChecker(epAudioDir, baseUploadsDir = DEFAULT_UPLOADS_DIR)
     }
     return false;
   };
+}
+
+function getPriorAudioCandidates(segment, epAudioDir, baseUploadsDir) {
+  const candidates = [];
+  if (typeof segment?.audioPath === 'string') candidates.push(segment.audioPath);
+  if (typeof segment?.audioFile === 'string') {
+    candidates.push(path.join(epAudioDir, path.basename(segment.audioFile)));
+  }
+  if (typeof segment?.audioUrl === 'string' && segment.audioUrl.startsWith('/uploads/')) {
+    candidates.push(path.resolve(baseUploadsDir, segment.audioUrl.slice('/uploads/'.length).split('?')[0]));
+  }
+  return candidates;
+}
+
+function isWithinDirectory(directory, filePath) {
+  const relativePath = path.relative(directory, filePath);
+  return Boolean(relativePath) &&
+    relativePath !== '..' &&
+    !relativePath.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relativePath);
+}
+
+function readVerifiedAudioProvenance(candidate, realAudioDir, baseUploadsDir, voiceId) {
+  let resolvedCandidate;
+  let realCandidate;
+  try {
+    resolvedCandidate = path.resolve(candidate);
+    realCandidate = fs.realpathSync(resolvedCandidate);
+  } catch (_) {
+    return null;
+  }
+  if (!isWithinDirectory(realAudioDir, realCandidate)) return null;
+
+  const provenance = verifyAudioFileProvenance(
+    resolvedCandidate,
+    voiceId ? { voiceId } : {},
+    { uploadsDir: baseUploadsDir }
+  );
+  return provenance.valid ? { audioPath: resolvedCandidate, meta: provenance.meta } : null;
+}
+
+function isValidRecoveredAudioText(text, meta, segment, sourceText) {
+  return Boolean(
+    text &&
+    meta?.textHash &&
+    computeTextSha256(text) === meta.textHash &&
+    validateKhmerTranslationQuality(text, sourceText, segment).valid
+  );
+}
+
+function recoverPriorAudioText(candidate, segment, realAudioDir, baseUploadsDir, sourceText, voiceId) {
+  if (typeof candidate !== 'string' || !candidate.trim()) return null;
+  const verified = readVerifiedAudioProvenance(candidate, realAudioDir, baseUploadsDir, voiceId);
+  const text = String(verified?.meta?.text || '').trim();
+  if (!verified || !isValidRecoveredAudioText(text, verified.meta, segment, sourceText)) return null;
+  return { ...verified, text };
+}
+
+function findVerifiedPriorAudioText(segment, epAudioDir, baseUploadsDir, sourceText = '') {
+  let realAudioDir;
+  try {
+    realAudioDir = fs.realpathSync(path.resolve(epAudioDir));
+  } catch (_) {
+    return null;
+  }
+  const voiceId = resolveSegmentVoiceId(segment);
+  for (const candidate of getPriorAudioCandidates(segment, epAudioDir, baseUploadsDir)) {
+    const recovered = recoverPriorAudioText(candidate, segment, realAudioDir, baseUploadsDir, sourceText, voiceId);
+    if (recovered) return recovered;
+  }
+  return null;
+}
+
+function resolveSegmentVoiceId(segment) {
+  return segment?.voiceOverride || segment?.khmerVoiceId || segment?.voiceId || segment?.voice || null;
 }
 
 function buildSpeakerMap(ep, series) {
@@ -366,8 +443,8 @@ function applyRepairedTextSegmentState(candidateSeg, { isTextOnlyRepair = false,
 /**
  * Runs a single queued repair job for ONE episode:
  *  1) Scans stored segments on disk (text-broken + voice-broken).
- *  2) Re-translates ONLY text-broken segments via Gemini key pool + model cascade,
- *     re-checking every output with the junk detector and persisting each batch atomically.
+ *  2) Restores text from verified matching audio provenance when possible; otherwise re-translates
+ *     text-broken segments via Gemini key pool + model cascade and validates every output.
  *  3) Generates Edge-TTS voice ONLY for segments that now have real text and lack valid audio,
  *     leaving all healthy segments' text and .mp3 files byte-untouched.
  *  4) Re-syncs episode master narration if any segment audio changed.
@@ -582,8 +659,10 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
   );
 
   let textFixed = 0;
+  let recoveredAudioCount = 0;
   let quotaExhausted = false;
   let quotaErrorMessage = null;
+  const repairFailureReasons = new Map();
 
   // ── PHASE A: Re-translate ONLY TEXT-BROKEN segments (skipped completely in voice-only mode) ──
   const repairGlossaryPrompt = buildSeriesGlossaryPromptForRepair(seriesMeta);
@@ -597,6 +676,36 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
       const origSeg = workingSegments[segIdx];
       if (!origSeg) continue;
       const prevKhmer = getSegmentKhmerText(origSeg);
+      const sourceText = getSegmentChineseText(origSeg) || String(origSeg.spokenAudioText || '').trim();
+      const priorAudio = findVerifiedPriorAudioText(origSeg, epDirInfo.audioDir, baseUploadsDir, sourceText);
+      if (priorAudio) {
+        const restoredSeg = {
+          ...origSeg,
+          textKh: priorAudio.text,
+          khmerTranslatedText: priorAudio.text,
+          khmerText: priorAudio.text,
+          khmer: priorAudio.text,
+          textStatus: 'retranslated',
+          translationStatus: 'translated',
+          reviewNeeded: false,
+          audioPath: priorAudio.audioPath,
+          audioFile: path.basename(priorAudio.audioPath),
+          ttsStatus: 'ready',
+          audioGenerated: true,
+          audioOutdated: false,
+          textHash: priorAudio.meta.textHash,
+          ...(priorAudio.meta.audioSignature ? { audioSignature: priorAudio.meta.audioSignature } : {}),
+          ...(priorAudio.meta.actualVoiceId ? { actualVoiceId: priorAudio.meta.actualVoiceId } : {}),
+        };
+        clearRepairedSegmentErrors(restoredSeg);
+        delete restoredSeg.audioFileMissing;
+        workingSegments[segIdx] = restoredSeg;
+        repairFailureReasons.delete(String(origSeg.id ?? segIdx + 1));
+        textFixed += 1;
+        recoveredAudioCount += 1;
+        continue;
+      }
+
       const candidateSeg = { ...origSeg };
       if (alignAcknowledgmentGenderToSegment(candidateSeg) && !isSegmentTextBroken(candidateSeg)) {
         const nextKhmer = getSegmentKhmerText(candidateSeg);
@@ -636,7 +745,10 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
 
     const brokenIndices = remainingAiTargetIndices;
     const totalBatches = Math.ceil(brokenIndices.length / REPAIR_BATCH_SIZE);
-    const needAiClient = brokenIndices.length > 0;
+    const needAiClient = brokenIndices.some((segIdx) => {
+      const seg = workingSegments[segIdx];
+      return Boolean(getSegmentChineseText(seg) || String(seg?.spokenAudioText || '').trim());
+    });
 
     const transientKey = deps.transientApiKey || null;
     const requestedProvider = job?.config?.translationProvider || deps.translationProvider || 'auto';
@@ -682,6 +794,8 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
         const spokenContext = String(seg.spokenAudioText || '').trim();
         const sourceToTranslate = chineseText || spokenContext;
         if (!sourceToTranslate) {
+          const segId = seg.id !== undefined && seg.id !== null ? seg.id : segIdx + 1;
+          repairFailureReasons.set(String(segId), 'missing_source_text_and_trusted_audio_provenance');
           continue;
         }
 
@@ -773,6 +887,9 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
           `[RepairBroken] ⚠️ Batch ${b + 1}/${totalBatches} failed for ${seriesId}/${episodeId}:`,
           batchErr.message
         );
+        for (const line of inputLines) {
+          repairFailureReasons.set(String(line.id), `translation_failed: ${batchErr.message || 'unknown error'}`);
+        }
         continue;
       }
 
@@ -794,7 +911,10 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
             item.khmer_text ||
             item.translation ||
             '';
-          if (!rawKhmer) continue;
+          if (!rawKhmer) {
+            repairFailureReasons.set(String(line.id), 'translation_returned_empty_text');
+            continue;
+          }
 
           const targetIdx = indexBySegId.get(String(line.id));
           if (targetIdx === undefined || resolvedSegIndices.has(targetIdx)) continue;
@@ -814,6 +934,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
             const qRes = validateKhmerTranslationQuality(cleanKhmer, origChinese, candidateSeg);
             const reasonText = qRes?.reason || qRes?.code || 'TEXT_BROKEN';
             rejectionBySegId.set(String(line.id), `${qRes?.code || 'TEXT_BROKEN'}: ${reasonText}`);
+            repairFailureReasons.set(String(line.id), `${qRes?.code || 'TEXT_BROKEN'}: ${reasonText}`);
             console.warn(
               `[RepairBroken] ⚠️ Rejected candidate for ${seriesId}/${episodeId} seg #${line.id} (${qRes?.code || 'TEXT_BROKEN'}): "${cleanKhmer.slice(0, 80)}" — ${reasonText}`
             );
@@ -826,6 +947,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
             isTextOnlyRepair,
             textActuallyChanged,
           });
+          repairFailureReasons.delete(String(line.id));
           resolvedSegIndices.add(targetIdx);
           batchFixedCount += 1;
           textFixed += 1;
@@ -1204,6 +1326,26 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
   const finalRemainingTextCount = finalScan.textBrokenIndices.filter(
     (idx) => !isManualProtectedSegment(workingSegments[idx])
   ).length;
+  const unresolvedIndices = new Set();
+  if (repairText) {
+    for (const idx of finalScan.textBrokenIndices) {
+      if (!isManualProtectedSegment(workingSegments[idx])) unresolvedIndices.add(idx);
+    }
+  }
+  if (repairVoice) {
+    for (const idx of finalScan.voiceBrokenIndices) unresolvedIndices.add(idx);
+  }
+  const unresolvedSegments = [...unresolvedIndices].map((idx) => {
+    const segment = workingSegments[idx] || {};
+    const id = segment.id !== undefined && segment.id !== null ? segment.id : idx + 1;
+    const textBroken = finalScan.textBrokenIndices.includes(idx);
+    const sourceText = getSegmentChineseText(segment) || String(segment.spokenAudioText || '').trim();
+    const reason = repairFailureReasons.get(String(id)) ||
+      (textBroken
+        ? (sourceText ? 'translation_not_repaired' : 'missing_source_text_and_trusted_audio_provenance')
+        : (segment.ttsError || segment.error || `audio_not_ready (ttsStatus=${segment.ttsStatus || segment.status || 'unknown'})`));
+    return { id, reason };
+  });
 
   const fixedCount = isTextOnlyRepair
     ? textFixed
@@ -1249,8 +1391,10 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
           ep.lastModified = Date.now();
 
           if (isTextOnlyRepair) {
-            if (textFixed > 0) {
+            if (textFixed > recoveredAudioCount) {
               ep.audioOutdated = true;
+            } else if (recoveredAudioCount > 0 && finalScan.totalBrokenCount === 0) {
+              ep.audioOutdated = false;
             }
           } else {
             if (narrationSynced && (voiceFixed > 0 || finalScan.totalBrokenCount === 0)) {
@@ -1292,6 +1436,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
       remainingTextBroken: finalRemainingTextCount,
       remainingVoiceBroken: finalScan.voiceBrokenCount,
       remainingBroken: remainingCount,
+      unresolvedSegments,
       reason: quotaExhausted ? 'quota' : 'incomplete',
       ...(quotaErrorMessage ? { quotaError: quotaErrorMessage } : {}),
       message,
@@ -1312,6 +1457,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     remainingTextBroken: finalRemainingTextCount,
     remainingVoiceBroken: finalScan.voiceBrokenCount,
     remainingBroken: 0,
+    unresolvedSegments,
     message: isTextOnlyRepair
       ? `✅ ជួសជុលអត្ថបទខូចរួចរាល់ ${fixedCount}/${scopedInitialTotal} ឃ្លា!`
       : isVoiceOnlyRepair

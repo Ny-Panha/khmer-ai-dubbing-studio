@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { mapTimelineToSourceTime, mapSourceToTimelineTime, resolveForwardPlaybackTransition } from '../utils/timelineUtils';
 import { isAdClip } from '../utils/timelineOps';
+import { getSharedAudioContext } from '../utils/webAudioScheduler';
 
 // Buffering is a normal media state, not a reason to move the playhead.
 // Only retry an explicitly pending seek after a prolonged lack of progress.
@@ -415,8 +416,8 @@ export function useVideoPlayback({
           // 3. Contiguous clips (difference <= 0.25s) flow naturally through HTML5 video decoder with zero seek/stutter.
           // 4. Never pre-advance activeClipIdxRef before srcNow actually reaches nextSrcStart/sEnd — advancing 30ms early
           //    causes offset = Math.max(0, srcNow - nextSrcStart) to jump +30ms forward and stall for 2 frames at every boundary!
-          const jumpTol = Math.max(0.25, 0.15 * activeRate);
-          if (nextSrcStart > srcNow + jumpTol && !v.seeking) {
+          const activeRate = Number.isFinite(v.playbackRate) && v.playbackRate > 0 ? v.playbackRate : 1;
+          if (nextSrcStart > srcNow + 0.15 * activeRate && !v.seeking) {
             const seekNowMs = performance.now();
             if (seekNowMs - lastTransitionSeekMsRef.current >= 120) {
               lastTransitionSeekMsRef.current = seekNowMs;
@@ -426,7 +427,7 @@ export function useVideoPlayback({
               pendingSeekStartedMsRef.current = seekNowMs;
               v.currentTime = nextSrcStart;
             }
-          } else if (nextSrcStart <= srcNow + jumpTol && srcNow >= Math.min(sEnd, nextSrcStart) - 0.002) {
+          } else if (nextSrcStart <= srcNow + 0.15 * activeRate && srcNow >= Math.min(sEnd, nextSrcStart) - 0.002) {
             // Contiguous clip boundary reached: advance clip index forward (handles 3x/4x overshoot past micro-gaps too)
             let advancedIdx = nextClipIdx;
             for (let j = nextClipIdx; j < videoClips.length; j++) {
@@ -771,6 +772,12 @@ export function useVideoPlayback({
       intendedPlayingRef.current = true;
       stallRecoveryCountRef.current = 0;
       isSeekInFlightRef.current = false;
+      try {
+        const sharedCtx = getSharedAudioContext();
+        if (sharedCtx && sharedCtx.state === 'suspended' && typeof sharedCtx.resume === 'function') {
+          sharedCtx.resume().catch(() => {});
+        }
+      } catch (_) {}
 
       // Unified single-point play target resolution:
       // Play target priority:
@@ -795,19 +802,22 @@ export function useVideoPlayback({
         }
       }
 
-      const alreadySeekingToTarget = playTarget !== null && (
+      const seekAgeMs = pendingSeekStartedMsRef.current > 0 ? (now - pendingSeekStartedMsRef.current) : 0;
+      const isHungExistingSeek = Boolean(v.seeking && seekAgeMs >= 1800);
+      const alreadySeekingToTarget = !isHungExistingSeek && playTarget !== null && (
         (pendingSeekTargetRef.current !== null && Math.abs(pendingSeekTargetRef.current - playTarget) <= 0.04) ||
         (nextSeekTargetRef.current !== null && Math.abs(nextSeekTargetRef.current - playTarget) <= 0.04)
       );
 
       if (v.ended || (totalDur > 0 && curTimeVal >= totalDur - 0.2)) {
         handleSeek(0);
-      } else if (!alreadySeekingToTarget && playTarget !== null && Math.abs((v.currentTime || 0) - playTarget) > 0.04) {
+      } else if (!alreadySeekingToTarget && playTarget !== null && (isHungExistingSeek || Math.abs((v.currentTime || 0) - playTarget) > 0.04)) {
         hasSeekedRef.current = true;
-        pendingSeekTargetRef.current = playTarget;
+        const nudgeTarget = isHungExistingSeek ? Math.min(totalDur || playTarget + 1, playTarget + 0.005) : playTarget;
+        pendingSeekTargetRef.current = nudgeTarget;
         pendingSeekStartedMsRef.current = performance.now();
         isSeekInFlightRef.current = true;
-        try { v.currentTime = playTarget; } catch (_) {}
+        try { v.currentTime = nudgeTarget; } catch (_) {}
       }
       lastMappedTimelineTimeRef.current = curTimeVal;
       if (!v.src && !v.currentSrc) {

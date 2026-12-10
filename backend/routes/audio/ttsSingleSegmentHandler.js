@@ -170,6 +170,7 @@ function buildSingleSynthesisOptions(reqBody, params) {
     deliveryOverride: delivery.deliveryOverride,
     effectConfig: delivery.effectConfig,
     forceRegen: Boolean(forceRegen),
+    bypassPhraseCache: reqBody.bypassPhraseCache === true,
     interactive: isInteractiveSingle,
     episodeId: cleanEpisode,
     sharedAudioPaths: singleSharedAudioPaths,

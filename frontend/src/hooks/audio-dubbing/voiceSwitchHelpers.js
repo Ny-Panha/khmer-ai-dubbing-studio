@@ -1,8 +1,8 @@
-import { getSpeakerId, detectSpeakerGender } from '../../utils/speakerUtils';
+import { getSpeakerId, detectSpeakerGender } from '../../utils/speakerUtils.js';
 import {
   isVerifiedVoiceVariantHit,
   isVerifiedSegmentAudioForVoice,
-} from '../../utils/voiceCacheUtils';
+} from '../../utils/voiceCacheUtils.js';
 import { isSegmentAutoFitted } from './voiceSwitchMetadata.js';
 import {
   firstTruthy,
@@ -10,7 +10,7 @@ import {
   resolveEffectiveDelivery,
   buildVoiceVariantEntry,
   readSegmentKhmerText,
-} from './audioDubbingHelpers';
+} from './audioDubbingHelpers.js';
 
 const GENERIC_SPEAKER_NAMES = new Set(['', 'តួអង្គ', 'Unknown', 'speaker', 'ប្រព័ន្ធ']);
 
@@ -77,6 +77,30 @@ export function buildSegmentVoiceVariantsSnapshot(seg, currentVoiceKey, activeSp
     ),
   });
   return baseVariants;
+}
+
+export function resolveAutoFitVoiceSwitchWindow(segments, targetIndex) {
+  const targetSeg = Array.isArray(segments) ? segments[targetIndex] : null;
+  if (!targetSeg || !isSegmentAutoFitted(targetSeg)) return null;
+
+  const startSec = Number(targetSeg.audioStartSec ?? targetSeg.startSec);
+  const nextStartSec = segments
+    .map((seg, idx) => ({
+      idx,
+      seg,
+      startSec: Number(seg?.audioStartSec ?? seg?.startSec),
+    }))
+    .filter((entry) => entry.idx !== targetIndex && entry.seg &&
+      !entry.seg.muted && entry.seg.ttsStatus !== 'empty_text' &&
+      Number.isFinite(entry.startSec) && entry.startSec > startSec + 0.05)
+    .sort((a, b) => a.startSec - b.startSec)[0]?.startSec;
+  if (!Number.isFinite(startSec) || !Number.isFinite(nextStartSec) || nextStartSec <= startSec) return null;
+
+  return {
+    startSec,
+    endSec: nextStartSec,
+    availableSlotDuration: Number((nextStartSec - startSec).toFixed(3)),
+  };
 }
 
 export function buildUpdatedSpeakerRegistryEntry(existing, speakerId, targetName, newVoiceId, newSpeed) {

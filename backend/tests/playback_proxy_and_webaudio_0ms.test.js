@@ -177,17 +177,17 @@ describe('Part 1: Proxy Preview vs Live Preview stability, CPU pause & speed par
   });
 });
 
-describe('Part 2: WebAudioScheduler 0ms voice trigger, wider lookahead, throttle & decode auto-schedule', () => {
-  it('defaults to 160-clip LRU cache, 45s/24-clip lookahead, 500ms throttle, and <= 3 concurrent decodes', async (t) => {
-    assert.equal(DEFAULT_MAX_CACHED_BUFFERS, 160);
-    assert.equal(DEFAULT_PRELOAD_LOOKAHEAD_SEC, 45);
-    assert.equal(DEFAULT_PRELOAD_MAX_CLIPS, 24);
-    assert.equal(DEFAULT_MAX_CONCURRENT_DECODES, 3);
+describe('Part 2: WebAudioScheduler 0ms voice trigger, bounded lookahead, throttle & decode auto-schedule', () => {
+  it('defaults to 40-clip LRU cache, 15s/6-clip lookahead, 500ms throttle, and <= 2 concurrent decodes', async (t) => {
+    assert.equal(DEFAULT_MAX_CACHED_BUFFERS, 40);
+    assert.equal(DEFAULT_PRELOAD_LOOKAHEAD_SEC, 15);
+    assert.equal(DEFAULT_PRELOAD_MAX_CLIPS, 6);
+    assert.equal(DEFAULT_MAX_CONCURRENT_DECODES, 2);
     assert.equal(PRELOAD_THROTTLE_MS, 500);
 
     const scheduler = new WebAudioScheduler();
-    assert.equal(scheduler.lruCache.maxBuffers, 160);
-    assert.equal(scheduler.lruCache.maxConcurrent, 3);
+    assert.equal(scheduler.lruCache.maxBuffers, 40);
+    assert.equal(scheduler.lruCache.maxConcurrent, 2);
 
     const fetchedUrls = [];
     const resolvers = [];
@@ -207,7 +207,7 @@ describe('Part 2: WebAudioScheduler 0ms voice trigger, wider lookahead, throttle
     scheduler.ctx = ctx;
     scheduler.ensureContext = () => ctx;
 
-    // 10 clips spread across 0s..40s (all within default 45s lookahead!)
+    // 10 clips spread across 0s..36s; only the default 15s window is preloaded automatically.
     const segments = Array.from({ length: 10 }, (_, i) => ({
       id: i + 1,
       audioStartSec: i * 4,
@@ -216,23 +216,23 @@ describe('Part 2: WebAudioScheduler 0ms voice trigger, wider lookahead, throttle
       audioUrl: `/uploads/projects/s1/episodes/ep1/audio/seg_${i + 1}.mp3`,
     }));
 
-    // First call starts at most 3 concurrent decodes (not 10!)
+    // First call starts at most 2 concurrent decodes (not 10!)
     const startedFirst = scheduler.preloadUpcoming(segments, 0);
-    assert.equal(startedFirst, 3, 'must cap concurrent background decodes to 3');
-    assert.equal(fetchedUrls.length, 3);
+    assert.equal(startedFirst, 2, 'must cap concurrent background decodes to 2');
+    assert.equal(fetchedUrls.length, 2);
 
     // Calling again immediately within 500ms is throttled (0 new work!)
     const startedThrottled = scheduler.preloadUpcoming(segments, 0);
     assert.equal(startedThrottled, 0, 'must throttle preloadUpcoming within 500ms');
 
-    // Finish first 3 decodes and force next wave -> picks clips 4, 5, 6 cleanly
+    // Finish first 2 decodes and force next wave; still respects the 2-load limit.
     resolvers.splice(0).forEach((fn) => fn());
     await new Promise((r) => setTimeout(r, 15));
-    assert.equal(scheduler.lruCache.size(), 3);
+    assert.equal(scheduler.lruCache.size(), 2);
 
     const startedNext = scheduler.preloadUpcoming(segments, 0, 45, { force: true });
-    assert.equal(startedNext, 3);
-    assert.equal(fetchedUrls.length, 6);
+    assert.equal(startedNext, 2);
+    assert.equal(fetchedUrls.length, 4);
 
     // Direct AudioBufferLRUCache check: priority=true gets +1 urgent slot even when 3 background decodes are in flight
     const standaloneCache = new AudioBufferLRUCache(160, { maxConcurrent: 3 });
@@ -300,6 +300,29 @@ describe('Part 2: WebAudioScheduler 0ms voice trigger, wider lookahead, throttle
     );
 
     scheduler.destroy();
+  });
+
+  it('does not repopulate an evicted URL with an in-flight stale AudioBuffer', async (t) => {
+    const cache = new AudioBufferLRUCache(4);
+    let resolveFetch;
+    let resolveDecode;
+    t.mock.method(globalThis, 'fetch', () => new Promise((resolve) => { resolveFetch = resolve; }));
+    const ctx = {
+      decodeAudioData: () => new Promise((resolve) => { resolveDecode = resolve; }),
+    };
+    const pending = cache.loadAndDecode('/audio/28_piseth.mp3', ctx);
+    resolveFetch({ ok: true, arrayBuffer: async () => new ArrayBuffer(16) });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    cache.evictByUrl('/audio/28_piseth.mp3');
+    resolveDecode({
+      sampleRate: 24000,
+      numberOfChannels: 1,
+      getChannelData: () => new Float32Array(24).fill(0.25),
+    });
+
+    assert.equal(await pending, null);
+    assert.equal(cache.size(), 0);
   });
 
   it('does NOT auto-schedule a late-decoded clip if playback stopped or playhead left the clip window', async (t) => {
@@ -387,12 +410,12 @@ describe('Part 2: WebAudioScheduler 0ms voice trigger, wider lookahead, throttle
     scheduler.destroy();
   });
 
-  it('usePlayerAudioSync wires 160-buffer cache, seek pool retention, and diagnostics render gating', () => {
+  it('usePlayerAudioSync wires 40-buffer cache, seek pool retention, and diagnostics render gating', () => {
     const syncSrc = fs.readFileSync(
       path.join(ROOT, 'frontend/src/components/player/usePlayerAudioSync.js'),
       'utf8'
     );
-    assert.ok(syncSrc.includes('maxCachedBuffers: 160'), 'WebAudioScheduler must use 160-clip LRU cache');
+    assert.ok(syncSrc.includes('new WebAudioScheduler()'), 'WebAudioScheduler must use its default 40-clip LRU cache');
     assert.ok(syncSrc.includes('preloadPriorityWindow('), 'must priority-preload clicked/seeked clip + next 6 clips');
     assert.ok(syncSrc.includes('scheduleIdlePrewarm('), 'must gently idle pre-warm clips when paused');
     assert.ok(

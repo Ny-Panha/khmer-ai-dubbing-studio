@@ -3,7 +3,7 @@ import { Upload, Volume2, VolumeX, Film } from 'lucide-react';
 import { formatTimecode, parseTimeToSeconds, formatMinSec } from '../../utils/timestampUtils';
 import { findAssociatedSegmentIndices, resolveSegmentIsFemale, doesClipMatchSegment } from '../../utils/timelineUtils';
 import { isGapClip, isAdClip } from '../../utils/timelineOps';
-import { buildNextSpokenSegmentStartMap, resolveRenderedVoiceDuration } from '../../utils/audioSyncUtils';
+import { buildNextSpokenSegmentStartMap, resolveRenderedVoiceDuration, resolveSegmentAudioUrl } from '../../utils/audioSyncUtils';
 import { uploadVideoFile } from '../../services/api';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
 import { decodedPeaks, waveformKey, storedPeaks, ensureWaveformPeaks, ensureAudioUrlPeaks } from '../../utils/waveformCache';
@@ -1157,9 +1157,10 @@ function TimelineTracksCanvas({
     const urlsToProbe = [];
     for (let idx = 0; idx < scriptSegments.length; idx++) {
       const seg = scriptSegments[idx];
-      if (!seg || typeof seg.audioUrl !== 'string' || !seg.audioUrl) continue;
+      const audioUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
+      if (!audioUrl) continue;
       if (hasStoredAudioDurationMeta(seg)) continue;
-      if (PROBED_AUDIO_DURATION_CACHE.has(seg.audioUrl) || PROBED_AUDIO_PENDING.has(seg.audioUrl)) continue;
+      if (PROBED_AUDIO_DURATION_CACHE.has(audioUrl) || PROBED_AUDIO_PENDING.has(audioUrl)) continue;
 
       const vStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
         ? seg.audioStartSec
@@ -1169,7 +1170,7 @@ function TimelineTracksCanvas({
       const vEnd = (typeof seg.endSec === 'number' && !isNaN(seg.endSec)) ? seg.endSec : (vStart + 3.0);
       if (vEnd < visibleRange.start || vStart > visibleRange.end) continue;
 
-      urlsToProbe.push(seg.audioUrl);
+      urlsToProbe.push(audioUrl);
     }
 
     if (urlsToProbe.length === 0) return;
@@ -1223,7 +1224,7 @@ function TimelineTracksCanvas({
         PROBED_AUDIO_PENDING.delete(url);
       }
     };
-  }, [videoReady, isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, scriptSegments, visibleRange.start, visibleRange.end]);
+  }, [videoReady, isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, scriptSegments, seriesId, episodeId, visibleRange.start, visibleRange.end]);
 
   React.useEffect(() => {
     const container = scrollContainerRef?.current || rootRef.current?.parentElement;
@@ -1345,9 +1346,8 @@ function TimelineTracksCanvas({
         ? seg.appliedSpeed
         : ((typeof seg.speed === 'number' && seg.speed > 0) ? seg.speed : 1.0);
 
-      const probedDuration = (typeof seg.audioUrl === 'string' && seg.audioUrl)
-        ? PROBED_AUDIO_DURATION_CACHE.get(seg.audioUrl)
-        : null;
+      const audioUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
+      const probedDuration = audioUrl ? PROBED_AUDIO_DURATION_CACHE.get(audioUrl) : null;
       const rawAudioExtent = resolveVoiceAudioExtent(seg, appliedSpeed, probedDuration);
 
       const renderedDuration = resolveRenderedVoiceDuration(seg, {
@@ -1376,7 +1376,7 @@ function TimelineTracksCanvas({
       endTimes[targetLane] = Math.max(endTimes[targetLane] || 0, rawEnd);
       return targetLane;
     });
-  }, [externalSegmentRows, scriptSegments, probedDurationTick]);
+  }, [externalSegmentRows, scriptSegments, probedDurationTick, seriesId, episodeId]);
 
   const activeSegmentRows = externalSegmentRows || internalSegmentRows;
 
@@ -1571,9 +1571,8 @@ function TimelineTracksCanvas({
     );
     const isClipMovingAssociated = dragState?.itemType === 'video' && dragState?.mode === 'move' && associatedClipSegIndices.has(idx);
     const clipMoveDelta = isClipMovingAssociated ? (dragState.currentStart - dragState.origStart) : null;
-    const probedDuration = (typeof seg.audioUrl === 'string' && seg.audioUrl)
-      ? PROBED_AUDIO_DURATION_CACHE.get(seg.audioUrl)
-      : null;
+    const audioUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
+    const probedDuration = audioUrl ? PROBED_AUDIO_DURATION_CACHE.get(audioUrl) : null;
     const peaksArray = storedPeaks(seg) || decodedPeaks.get(waveformKey(seriesId, episodeId, seg));
     const isFemale = resolveSegmentIsFemale(seg, speakerRegistry, voiceSettings?.voiceId);
 

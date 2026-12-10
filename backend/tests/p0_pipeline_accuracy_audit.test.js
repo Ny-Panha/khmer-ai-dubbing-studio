@@ -6,6 +6,7 @@ const path = require('path');
 const http = require('http');
 const express = require('express');
 const { pathToFileURL } = require('url');
+const { uploadsDir } = require('../utils/pathUtils');
 
 const { reconcileTimelineEvidence } = require('../services/pipeline/stages/stage5_reconcileTimelineEvidence');
 const {
@@ -288,7 +289,7 @@ test('Phase 9: Stage 10 previewAndExport and HTTP /api/render-video emit explici
   } finally {
     server.close();
     try { fs.unlinkSync(dummyPath); } catch (_) {}
-    const projDir = path.resolve(__dirname, '../uploads/projects/p0_guard_test');
+    const projDir = path.join(uploadsDir, 'projects', 'p0_guard_test');
     try { fs.rmSync(projDir, { recursive: true, force: true }); } catch (_) {}
   }
 });

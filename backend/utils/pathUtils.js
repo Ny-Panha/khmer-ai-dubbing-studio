@@ -1,8 +1,35 @@
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
 
-const uploadsDir = path.join(__dirname, "..", "uploads");
+const isNodeTest = Boolean(process.env.NODE_TEST_CONTEXT) || process.execArgv.includes("--test");
+let uploadsDir;
+
+if (isNodeTest) {
+  // Keep the test runner away from real uploads, including when a test exits early.
+  const inheritedTestUploadsDir = process.env.DRAGONDUB_TEST_UPLOADS_DIR;
+  if (inheritedTestUploadsDir) {
+    uploadsDir = path.resolve(inheritedTestUploadsDir);
+    const relativeToTemp = path.relative(os.tmpdir(), uploadsDir);
+    const outsideTemp = !relativeToTemp ||
+      relativeToTemp === ".." ||
+      relativeToTemp.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relativeToTemp);
+    if (outsideTemp) {
+      throw new Error("DRAGONDUB_TEST_UPLOADS_DIR must be inside os.tmpdir()");
+    }
+  } else {
+    uploadsDir = fs.mkdtempSync(path.join(os.tmpdir(), "khmer-ai-dubbing-test-uploads-"));
+    process.env.DRAGONDUB_TEST_UPLOADS_DIR = uploadsDir;
+    process.once("exit", () => {
+      fs.rmSync(uploadsDir, { recursive: true, force: true });
+    });
+  }
+} else {
+  uploadsDir = path.join(__dirname, "..", "uploads");
+}
+
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }

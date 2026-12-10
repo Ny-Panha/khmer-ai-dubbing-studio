@@ -258,9 +258,29 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
   // Safe retry for transient 502 / ECONNRESET during server reload with configurable timeout
   let res = null;
   let lastErr = null;
+  const cancelledError = () => Object.assign(new Error('TTS request superseded'), {
+    name: 'AbortError',
+    code: 'TTS_CANCELLED',
+  });
+  const waitBeforeRetry = () => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, 1000);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      reject(cancelledError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+  });
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) throw cancelledError();
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
     try {
       res = await fetch('/api/generate-audio', {
         method: 'POST',
@@ -274,21 +294,26 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
       }
     } catch (err) {
       clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onExternalAbort);
+      if (signal?.aborted) throw cancelledError();
       lastErr = err;
       if (attempt + 1 < maxAttempts) {
-        await new Promise((r) => setTimeout(r, 1000));
+        await waitBeforeRetry();
         continue;
       }
       if (err.name === 'AbortError') {
         throw new Error(`TTS request timed out after ${(timeoutMs / 1000).toFixed(0)}s`);
       }
       throw err;
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
     }
     if (attempt + 1 < maxAttempts && (res.status === 502 || res.status === 503)) {
-      await new Promise((r) => setTimeout(r, 1000));
+      await waitBeforeRetry();
     }
   }
 
+  if (signal?.aborted) throw cancelledError();
   if (!res) {
     if (lastErr) {
       if (lastErr.name === 'AbortError') {
@@ -300,6 +325,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
   }
 
   const data = await parseResponseJson(res, 'Failed to generate single audio segment');
+  if (signal?.aborted) throw cancelledError();
   return data.segment;
 }
 

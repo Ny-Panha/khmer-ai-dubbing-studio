@@ -73,14 +73,18 @@ test('segment delete is durable across stale autosave, reload, and Auto-Align wr
     deletedItem: segments[1],
   });
 
+  const canonicalSurvivors = [
+    { ...segments[0], textKh: segments[0].khmerText },
+    { ...segments[2], textKh: segments[2].khmerText },
+  ];
   const persisted = readDiskEpisode(projectsDir, seriesId);
-  assert.deepEqual(persisted.scriptData.segments, [segments[0], segments[2]]);
+  assert.deepEqual(persisted.scriptData.segments, canonicalSurvivors);
   assert.deepEqual(persisted.videoClips, clips);
   assert.ok(persisted.deletedSegmentKeys.includes('uid:uid-two'));
 
   await syncSeriesMetadataSafely(seriesId, original, { projectsDir });
   let loaded = getSeriesMetadata(seriesId, { forceDisk: true, projectsDir }).episodes[0];
-  assert.deepEqual(loaded.scriptData.segments, [segments[0], segments[2]]);
+  assert.deepEqual(loaded.scriptData.segments, canonicalSurvivors);
   assert.equal(loaded.scriptData.segments.some((segment) => segment._uid === 'uid-two'), false);
 
   const alignedSurvivors = loaded.scriptData.segments.map((segment) => ({

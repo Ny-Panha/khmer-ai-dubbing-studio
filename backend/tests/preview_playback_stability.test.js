@@ -52,7 +52,7 @@ test('all audio cache callers share a maximum of two in-flight loads', async () 
   let calls=0, releases=[];
   const cacheClass=new Function('AbortController','fetch','performance',source.slice(start,end).replace('export class','class')+'\nreturn AudioBufferLRUCache;')(
     AbortController,()=>{calls++;return new Promise(resolve=>releases.push(()=>resolve({ok:false,status:503})));},performance);
-  const cache=new cacheClass();
+  const cache=new cacheClass(40,{maxConcurrent:2});
   const a=cache.loadAndDecode('a',{}), b=cache.loadAndDecode('b',{});
   assert.equal(await cache.loadAndDecode('c',{}),null);
   assert.equal(calls,2);

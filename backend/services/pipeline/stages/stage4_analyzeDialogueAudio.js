@@ -783,11 +783,12 @@ Return JSON ONLY matching this schema:
 async function enrichCuesWithAcousticPitch(audioFilePath, cues = [], options = {}) {
   if (!Array.isArray(cues) || cues.length === 0) return cues || [];
   if (!audioFilePath || !fs.existsSync(audioFilePath)) {
+    if (options.strict) throw new Error(`Media file not found: ${audioFilePath || "missing path"}`);
     console.warn(`[AcousticPitch] Media file not found: ${audioFilePath}`);
     return cues;
   }
 
-  const { startOffsetSec = 0, durationSec = 0, signal = null } = options;
+  const { startOffsetSec = 0, durationSec = 0, signal = null, strict = false } = options;
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dragondub_f0_'));
   const pcmPath = path.join(tempDir, 'voice_bandpass_16k.pcm');
 
@@ -814,7 +815,11 @@ async function enrichCuesWithAcousticPitch(audioFilePath, cues = [], options = {
     await new Promise((resolvePcm, rejectPcm) => {
       if (signal?.aborted) return rejectPcm(createAbortError('enrichCuesWithAcousticPitch aborted'));
       let settled = false;
-      const proc = spawn(ffmpegBin, ffmpegArgs, { windowsHide: true, stdio: ['ignore', 'ignore', 'ignore'] });
+      let stderrData = '';
+      const proc = spawn(ffmpegBin, ffmpegArgs, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+      proc.stderr.on('data', (data) => {
+        stderrData += data.toString('utf8');
+      });
 
       const onAbort = () => {
         killChildTree(proc);
@@ -830,11 +835,14 @@ async function enrichCuesWithAcousticPitch(audioFilePath, cues = [], options = {
         }
       };
 
-      proc.on('close', () => {
+      proc.on('close', (code) => {
         detach();
         if (settled) return;
         settled = true;
         if (signal?.aborted) return rejectPcm(createAbortError('enrichCuesWithAcousticPitch aborted'));
+        if (code !== 0) {
+          return rejectPcm(new Error(`FFmpeg audio extraction failed (exit ${code}): ${stderrData.trim()}`));
+        }
         resolvePcm();
       });
       proc.on('error', (err) => {
@@ -846,6 +854,7 @@ async function enrichCuesWithAcousticPitch(audioFilePath, cues = [], options = {
     });
 
     if (!fs.existsSync(pcmPath) || fs.statSync(pcmPath).size < 1024) {
+      if (strict) throw new Error('Audio extraction returned no usable PCM data');
       return cues;
     }
 
@@ -903,6 +912,7 @@ async function enrichCuesWithAcousticPitch(audioFilePath, cues = [], options = {
   } catch (err) {
     if (err?.name === 'AbortError' || signal?.aborted) throw err;
     console.warn('[enrichCuesWithAcousticPitch] Notice:', err.message);
+    if (strict) throw err;
   } finally {
     try {
       if (fs.existsSync(tempDir)) {

@@ -25,6 +25,7 @@ import {
 import {
   buildSegmentVoiceVariantsSnapshot,
   findSharedAudioFiles,
+  resolveAutoFitVoiceSwitchWindow,
 } from './voiceSwitchHelpers';
 import {
   buildVoiceSnapshot,
@@ -35,8 +36,12 @@ import {
   buildPendingSwitchSegment,
   buildReloadSafeVoiceSegments,
   checkLocalVoiceVariantHit,
+  isCachedVoiceVariantAvailable,
 } from './singleClipVoiceHelpers';
-import { resolveVoiceSwitchSynthesisSettings } from './voiceSwitchMetadata.js';
+import {
+  resolveVoiceSwitchSynthesisSettings,
+  preserveFittedClipSlotBounds,
+} from './voiceSwitchMetadata.js';
 
 function persistLocalVoiceSegments(targetSeriesId, targetEpisodeId, segments, updatedAt = null) {
   if (!targetSeriesId || !targetEpisodeId || !Array.isArray(segments)) return;
@@ -84,6 +89,17 @@ function buildVoicePersistPatch(seg) {
     ...(seg.finalAudioDuration !== undefined ? { finalAudioDuration: seg.finalAudioDuration } : {}),
     ...(seg.audioStartSec !== undefined ? { audioStartSec: seg.audioStartSec } : {}),
     ...(seg.audioEndSec !== undefined ? { audioEndSec: seg.audioEndSec } : {}),
+    ...(seg.appliedSpeed !== undefined ? { appliedSpeed: seg.appliedSpeed } : {}),
+    ...(seg.audioFileSpeed !== undefined ? { audioFileSpeed: seg.audioFileSpeed } : {}),
+    ...(seg.baseAudioDurationSec !== undefined ? { baseAudioDurationSec: seg.baseAudioDurationSec } : {}),
+    ...(seg.rawAudioDurationSec !== undefined ? { rawAudioDurationSec: seg.rawAudioDurationSec } : {}),
+    ...(seg.naturalAudioDuration !== undefined ? { naturalAudioDuration: seg.naturalAudioDuration } : {}),
+    ...(seg.autoStretch !== undefined ? { autoStretch: Boolean(seg.autoStretch) } : {}),
+    ...(seg.autoFitted !== undefined ? { autoFitted: Boolean(seg.autoFitted) } : {}),
+    ...(seg.autoStretched !== undefined ? { autoStretched: Boolean(seg.autoStretched) } : {}),
+    ...(seg.trackRow !== undefined ? { trackRow: seg.trackRow } : {}),
+    ...(seg.trackId !== undefined ? { trackId: seg.trackId } : {}),
+    ...(seg.audioOverrun !== undefined ? { audioOverrun: Boolean(seg.audioOverrun) } : {}),
     ...(seg.textStatus !== undefined ? { textStatus: seg.textStatus } : {}),
     ...(seg.regenError !== undefined ? { regenError: seg.regenError } : {}),
     ...(seg.voiceAudioVariants ? { voiceAudioVariants: seg.voiceAudioVariants } : {}),
@@ -114,9 +130,10 @@ function persistBackendVoicePatch({
   });
 }
 
-function prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voiceSettings, speakerRegistry) {
+function prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voiceSettings, speakerRegistry, liveSegments) {
   const { activeSpeed, wasAutoFitted, isManualSpeed, maxAutoFitSpeed } =
     resolveVoiceSwitchSynthesisSettings(targetSeg, voiceSettings);
+  const fitWindow = wasAutoFitted ? resolveAutoFitVoiceSwitchWindow(liveSegments, segIdx) : null;
   const currentKhmerText = readSegmentKhmerText(targetSeg);
   const willRegen = Boolean(autoRegen && currentKhmerText);
   const spkKey = firstTruthy(targetSeg.speakerId, targetSeg.speaker);
@@ -140,7 +157,7 @@ function prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voi
   const segKey = String(targetSeg?.id ?? segIdx);
   return {
     segDisplayNum, segKey, currentVoice, activeSpeed, wasAutoFitted, isManualSpeed,
-    maxAutoFitSpeed, currentKhmerText, willRegen,
+    maxAutoFitSpeed, currentKhmerText, willRegen, fitWindow,
     spkKey, speakerEntryPatch, previousAudioUrl, previousAudioFile, previousAudioPath,
     prevSegSnapshot, updatedVoiceLabel, assignedFields, currentDelivery, currentEffect, existingVariants,
   };
@@ -291,7 +308,7 @@ export function useSingleClipVoiceSwitch({
 
     clearVoiceSwitchError();
     const targetSeg = liveSegments[segIdx];
-    const ctx = prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voiceSettings, speakerRegistry);
+    const ctx = prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voiceSettings, speakerRegistry, liveSegments);
     if (isAlreadyVerifiedSameVoice(targetSeg, ctx.currentVoice, newVoiceId)) return targetSeg;
 
     const { segKey, segDisplayNum, willRegen, existingVariants } = ctx;
@@ -317,10 +334,14 @@ export function useSingleClipVoiceSwitch({
 
     const cachedVariant = existingVariants[newVoiceId];
     if (checkLocalVoiceVariantHit(cachedVariant, newVoiceId, ctx, targetSeg)) {
-      const instantSeg = commitInstantVoiceCacheHit({
-        ...ctx, targetSeg, segIdx, cachedVariant, newVoiceId, patchTargetSegment, liveSegments, seriesIdAtStart, episodeAtStart,
-      });
-      return instantSeg;
+      if (await isCachedVoiceVariantAvailable(cachedVariant)) {
+        if (!isCurrentVoiceRequest()) return null;
+        const instantSeg = commitInstantVoiceCacheHit({
+          ...ctx, targetSeg, segIdx, cachedVariant, newVoiceId, patchTargetSegment, liveSegments, seriesIdAtStart, episodeAtStart,
+        });
+        return instantSeg;
+      }
+      delete existingVariants[newVoiceId];
     }
 
     const updatedSeg = buildPendingSwitchSegment(targetSeg, ctx.assignedFields, existingVariants, willRegen);
@@ -377,6 +398,7 @@ export function useSingleClipVoiceSwitch({
       const regenerated = await generateSingleSegmentAudio(
         {
           ...p.updatedSeg,
+          ...(p.fitWindow ? { availableSlotDuration: p.fitWindow.availableSlotDuration } : {}),
           textStatus: 'ready',
           audioFile: p.prevSegSnapshot.audioFile,
           audioPath: p.prevSegSnapshot.audioPath,
@@ -385,8 +407,8 @@ export function useSingleClipVoiceSwitch({
         {
           speed: p.activeSpeed,
           userCustomSpeed: p.isManualSpeed,
-          ...(p.isManualSpeed ? { autoStretch: false } : {}),
-          ...(p.wasAutoFitted ? { autoStretch: true, maxSpeed: p.maxAutoFitSpeed } : {}),
+          autoStretch: Boolean(p.wasAutoFitted && !p.isManualSpeed),
+          ...(p.wasAutoFitted && !p.isManualSpeed ? { maxSpeed: p.maxAutoFitSpeed } : {}),
           voiceId: p.newVoiceId,
           forceVoice: true,
           forceRegen: false,
@@ -438,11 +460,12 @@ export function useSingleClipVoiceSwitch({
       onSuccess: (regenerated) => {
         if (!regenerated || !p.isCurrentVoiceRequest()) return;
         suppressNextBackendSync(2500, `${p.seriesIdAtStart}:${p.episodeAtStart}`);
-        const committedSeg = buildCommittedVoiceSeg({
+        const rawCommittedSeg = buildCommittedVoiceSeg({
           targetSeg: p.targetSeg, regenerated, assignedFields: p.assignedFields, existingVariants: p.existingVariants,
           newVoiceId: p.newVoiceId, activeSpeed: p.activeSpeed, wasAutoFitted: p.wasAutoFitted, currentDelivery: p.currentDelivery,
           currentEffect: p.currentEffect, currentKhmerText: p.currentKhmerText,
         });
+        const committedSeg = preserveFittedClipSlotBounds(rawCommittedSeg, p.fitWindow, p.wasAutoFitted);
         const updatedSegments = p.patchTargetSegment(committedSeg);
         const committedTs = Number(scriptDataRef.current?.updatedAt || Date.now());
         const stillOutdated = Array.isArray(updatedSegments) ? updatedSegments.some((s) => s.audioOutdated) : false;

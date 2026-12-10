@@ -8,15 +8,18 @@ import {
   getEpisodeAudioPlaybackPlan,
   resolveSegmentAudioUrl,
   isAudioUrlForEpisodeScope,
+  shouldLoadSegmentAudioUrl,
   resolveSegmentTimelineEndBound,
   buildNextSpokenSegmentStartMap,
   applySegmentSpeedDrafts,
+  getSegmentRelativePlaybackRateForSegment,
   resolveRenderedVoiceDuration,
   recomputeSegmentAudioOverrun,
   computeSegmentAudioSyncTarget,
   startSegmentAudioAtOffset,
   getUncachedActiveSegmentKeys,
   shouldUseHtmlAudioFallback,
+  isSegmentVoiceSwitching,
   isVideoClipMutedAtTime,
   computeLiveVideoAudioPlan,
 } from './audioSyncUtils.js';
@@ -71,7 +74,7 @@ test('uses HTML audio for uncached imminent clips and suspended Web Audio contex
     { id: 1, startSec: 1, audioDurationSec: 2, audioUrl: '/uploads/clip-1.mp3' },
     { id: 2, startSec: 4, audioDurationSec: 2, audioUrl: '/uploads/clip-2.mp3' },
     { id: 3, startSec: 1, audioDurationSec: 2, audioUrl: '/uploads/old.mp3', audioOutdated: true },
-    { id: 4, startSec: 1, audioDurationSec: 2, audioUrl: '/uploads/switch.mp3', audioOutdated: true, isVoiceSwitching: true },
+    { id: 4, startSec: 1, audioDurationSec: 2, audioUrl: '/uploads/switch.mp3', audioOutdated: true, isVoiceSwitching: true, textStatus: 'generating' },
   ];
   assert.deepEqual(
     getUncachedActiveSegmentKeys(segments, 1, { isCached: (url) => url === '/uploads/clip-2.mp3' }),
@@ -79,6 +82,13 @@ test('uses HTML audio for uncached imminent clips and suspended Web Audio contex
   );
   assert.equal(shouldUseHtmlAudioFallback({ useWebAudio: true }, 'suspended'), true);
   assert.equal(shouldUseHtmlAudioFallback({ useWebAudio: true }, 'running'), false);
+  assert.equal(isSegmentVoiceSwitching(segments[3]), true);
+  assert.equal(isSegmentVoiceSwitching({
+    isVoiceSwitching: true,
+    ttsStatus: 'ready',
+    audioOutdated: false,
+    audioUrl: '/uploads/ready.mp3',
+  }), false);
 });
 
 test('retries a transient decode failure after pending work is cancelled', async () => {
@@ -197,6 +207,28 @@ test('prefers the master narration only while it is present and current', () => 
   }), false);
 });
 
+test('uses current segment audio instead of a master track when both are available', () => {
+  const episode = {
+    fullAudioUrl: '/uploads/projects/s1/episodes/ep_1/audio/master.mp3',
+    audioGenerated: true,
+    seriesId: 's1',
+    episodeId: 'ep_1',
+    segments: [{
+      id: 7,
+      khmerText: 'A spoken line',
+      ttsStatus: 'ready',
+      audioUrl: '/uploads/projects/s1/episodes/ep_1/audio/seg_7.mp3',
+    }],
+  };
+
+  assert.equal(getEpisodeAudioPlaybackPlan(episode).mode, 'segments');
+  assert.equal(shouldPreferMasterNarration(episode), false);
+  assert.equal(shouldPreferMasterNarration({
+    ...episode,
+    segments: [{ id: 7, khmerText: 'A line missing its segment MP3' }],
+  }), true);
+});
+
 test('exposes all 11 clip speed presets and steps cleanly by ±0.05 without drift', () => {
   assert.deepEqual(
     CLIP_SPEED_PRESETS.map((preset) => preset.val),
@@ -209,6 +241,42 @@ test('exposes all 11 clip speed presets and steps cleanly by ±0.05 without drif
   assert.equal(stepClipSpeed(1.3, -CLIP_SPEED_STEP), 1.25);
   assert.equal(stepClipSpeed(0.52, -CLIP_SPEED_STEP), 0.5);
   assert.equal(stepClipSpeed(1.98, CLIP_SPEED_STEP), 2.0);
+});
+
+test('auto-fitted #4 audio keeps the full baked-speed clip while explicit speed changes remain relative', () => {
+  const segment = {
+    id: 4,
+    startSec: 12.5,
+    endSec: 13.8,
+    audioStartSec: 12.5,
+    audioEndSec: 14.75,
+    audioDurationSec: 2.2501,
+    finalAudioDuration: 2.2501,
+    speed: 1,
+    appliedSpeed: 1.18,
+    audioFileSpeed: 1.18,
+    audioUrl: '/uploads/projects/s1/episodes/ep_2/audio/seg_4.mp3',
+  };
+  const playbackRate = getSegmentRelativePlaybackRateForSegment(segment);
+  const target = computeSegmentAudioSyncTarget({
+    seg: segment,
+    now: 12.5,
+    audioDuration: 2.2501,
+    detectedLeadSkipSec: 0,
+    playbackRate,
+  });
+
+  assert.equal(playbackRate, 1);
+  assert.equal(target.effectiveSegEnd, 14.75);
+  assert.equal(target.segAudioEndLimit, 2.25);
+  assert.equal(
+    getSegmentRelativePlaybackRateForSegment({ ...segment, userCustomSpeed: true }),
+    1 / 1.18
+  );
+  assert.equal(
+    getSegmentRelativePlaybackRateForSegment({ ...segment, speedPending: true }),
+    1 / 1.18
+  );
 });
 
 test('speed drafts resize true rendered extent and update audio timing across supported speeds', () => {
@@ -468,6 +536,17 @@ test('enforces strict seriesId + episodeId isolation in playback plans and maste
   };
   assert.equal(resolveSegmentAudioUrl(crossSeg, 'series_B', 'ep_1'), null);
 
+  const staleVoiceUrlSegment = {
+    id: 7,
+    voiceId: 'km-KH-SreymomNeural',
+    audioUrl: '/uploads/projects/series_A/episodes/ep_1/audio/ep_ep_1_seg_7_km-KH-PisethNeural_voice_old.mp3',
+    audioPath: String.raw`E:\khmer_ai_dubbing_studio\backend\uploads\projects\series_A\episodes\ep_1\audio\ep_ep_1_seg_7_km-KH-SreymomNeural_voice_current.mp3`,
+  };
+  assert.equal(
+    resolveSegmentAudioUrl(staleVoiceUrlSegment, 'series_A', 'ep_1'),
+    '/uploads/projects/series_A/episodes/ep_1/audio/ep_ep_1_seg_7_km-KH-SreymomNeural_voice_current.mp3'
+  );
+
   const plan = getEpisodeAudioPlaybackPlan({
     fullAudioUrl: seriesAUrl,
     audioGenerated: true,
@@ -477,6 +556,43 @@ test('enforces strict seriesId + episodeId isolation in playback plans and maste
   });
   assert.equal(plan.mode, 'silent');
   assert.deepEqual(plan.segmentAudioUrls, []);
+});
+
+test('recovers a stale active URL from the verified current voice variant and blocks terminal URL retries', () => {
+  const staleUrl = '/uploads/projects/series_A/episodes/ep_1/audio/ep_ep_1_seg_7_km-KH-PisethNeural_voice_old.mp3';
+  const currentUrl = '/uploads/projects/series_A/episodes/ep_1/audio/ep_ep_1_seg_7_km-KH-SreymomNeural_voice_current.mp3';
+  const segment = {
+    id: 7,
+    voiceId: 'km-KH-PisethNeural',
+    audioUrl: staleUrl,
+    audioPath: String.raw`E:\khmer_ai_dubbing_studio\backend\uploads\projects\series_A\episodes\ep_1\audio\ep_ep_1_seg_7_km-KH-PisethNeural_voice_old.mp3`,
+    audioFileName: 'ep_ep_1_seg_7_km-KH-SreymomNeural_voice_current.mp3',
+    audioFileMissing: true,
+    voiceAudioVariants: {
+      'km-KH-SreymomNeural': {
+        voiceId: 'km-KH-SreymomNeural',
+        audioUrl: currentUrl,
+        audioFile: 'ep_ep_1_seg_7_km-KH-SreymomNeural_voice_current.mp3',
+        provenanceVerified: true,
+      },
+    },
+  };
+
+  assert.equal(resolveSegmentAudioUrl(segment, 'series_A', 'ep_1'), currentUrl);
+  const plan = getEpisodeAudioPlaybackPlan({
+    segments: [segment],
+    audioGenerated: true,
+    seriesId: 'series_A',
+    episodeId: 'ep_1',
+  });
+  assert.equal(plan.mode, 'segments');
+  assert.deepEqual(plan.segmentAudioUrls.map(({ url }) => url), [currentUrl]);
+
+  const failedUrls = new Set([staleUrl]);
+  assert.equal(shouldLoadSegmentAudioUrl(staleUrl, failedUrls), false);
+  assert.equal(shouldLoadSegmentAudioUrl(currentUrl, failedUrls), true);
+  failedUrls.add(currentUrl);
+  assert.equal(shouldLoadSegmentAudioUrl(currentUrl, failedUrls), false);
 });
 
 test('inner_thought delivery resolution prefers processed audio over dry rawAudioPath and upgrades legacy reverb key', () => {
@@ -506,10 +622,22 @@ test('inner_thought delivery resolution prefers processed audio over dry rawAudi
     delays: '90|180',
     decays: '0.5|0.3',
   });
-  assert.equal(defaultKey, 'inner_thought_reverb_0.78_0.85_70|150|240_0.42|0.28|0.15');
+  assert.equal(defaultKey, 'inner_thought_reverb_v2_0.78_0.85_70|150|240_0.42|0.28|0.15');
   assert.equal(legacyKey, defaultKey);
   assert.notEqual(customKey, defaultKey);
   assert.equal(normalizeEffectConfigKey('out_loud', 'none', null), 'clean');
+  assert.equal(shouldApplyRealtimeInnerThoughtReverb({
+    deliveryType: 'inner_thought',
+    audioEffect: 'inner_thought_reverb',
+    effectConfigKey: 'inner_thought_reverb_0.78_0.85_70|150|240_0.42|0.28|0.15',
+    audioUrl: '/uploads/clip_thought_old.mp3',
+  }), true, 'Legacy thought files must get live reverb until their effect version is verified');
+  assert.equal(shouldApplyRealtimeInnerThoughtReverb({
+    deliveryType: 'inner_thought',
+    audioEffect: 'inner_thought_reverb',
+    effectConfigKey: defaultKey,
+    audioUrl: '/uploads/clip_thought_v2.mp3',
+  }), false, 'Current-version thought files must not receive double reverb');
 });
 
 function createMockWebAudioContext() {
@@ -608,11 +736,12 @@ test('0ms dry delivery detection prevents double-reverb on _thought_ files and r
     }),
     false
   );
-  // Pre-baked _thought_ file must NEVER get double-reverbed
+  // Only current-version _thought_ files are trusted as already effected.
   assert.equal(
     shouldApplyRealtimeInnerThoughtReverb({
       deliveryType: 'inner_thought',
       audioEffect: 'inner_thought_reverb',
+      effectConfigKey: normalizeEffectConfigKey('inner_thought', 'inner_thought_reverb'),
       audioUrl: '/uploads/ep1/seg_1_km-KH-PisethNeural_thought_abc.mp3?t=99',
     }),
     false
@@ -772,11 +901,12 @@ test('WebAudioScheduler routes dry inner_thought through 220Hz-5400Hz + 70/150/2
   assert.equal(item10.effectChain, null);
   assert.equal(item10.gainNode.connections[0], scheduler.masterGain);
 
-  // Pre-baked _thought_ file must NOT receive Web Audio reverb even if marked inner_thought
+  // Current-version pre-baked thought audio must not receive Web Audio reverb twice.
   const segPreBaked = {
     id: 11,
     deliveryType: 'inner_thought',
     audioEffect: 'inner_thought_reverb',
+    effectConfigKey: normalizeEffectConfigKey('inner_thought', 'inner_thought_reverb'),
     audioUrl: thoughtUrl,
   };
   assert.equal(shouldApplyRealtimeInnerThoughtReverb(segPreBaked, thoughtUrl), false);

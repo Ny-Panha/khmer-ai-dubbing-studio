@@ -1340,8 +1340,19 @@ function resolveSegmentRelativeAtempoFactor(seg) {
     const n = Number(s.replace(/x$/i, ""));
     return Number.isFinite(n) && n > 0 ? n : 1.0;
   };
-  const requestedSpeed = parseNumericSpeed(seg?.speed ?? seg?.appliedSpeed ?? 1.0);
   const fileSpeed = parseNumericSpeed(seg?.audioFileSpeed ?? 1.0);
+  const rawSpeed = seg?.speed;
+  const isDefaultSpeed = rawSpeed === undefined || rawSpeed === null || rawSpeed === "" ||
+    rawSpeed === "normal" || rawSpeed === "default" ||
+    (Number.isFinite(Number(rawSpeed)) && Math.abs(Number(rawSpeed) - 1) <= 0.005);
+  const hasBakedSpeed = isDefaultSpeed && !seg?.userCustomSpeed && !seg?.speedPending && (
+    seg?.autoFitted ||
+    seg?.autoStretched ||
+    parseNumericSpeed(seg?.appliedSpeed ?? seg?.audioFileSpeed ?? 1.0) > 1.001
+  );
+  const requestedSpeed = hasBakedSpeed
+    ? fileSpeed
+    : parseNumericSpeed(seg?.speed ?? seg?.appliedSpeed ?? 1.0);
   const ratio = requestedSpeed / fileSpeed;
   if (!Number.isFinite(ratio) || ratio <= 0) return 1.0;
   return Math.min(4.0, Math.max(0.25, ratio));
@@ -1357,7 +1368,10 @@ function shouldApplyInnerThoughtEffectToSegment(seg) {
   const isThought = seg.deliveryType === "inner_thought" || seg.audioEffect === "inner_thought_reverb";
   if (!isThought) return false;
   const ref = seg.audioPath || seg.audioFile || seg.audioUrl || "";
-  return !isPreBakedThoughtAudioPath(ref);
+  if (!isPreBakedThoughtAudioPath(ref)) return true;
+  const cfg = resolveInnerThoughtEffectConfig(seg.effectConfig || {});
+  const expectedEffectKey = `${seg.audioEffect || "inner_thought_reverb"}_v2_${cfg.inGain}_${cfg.outGain}_${cfg.delays}_${cfg.decays}`;
+  return seg.effectConfigKey !== expectedEffectKey;
 }
 
 function buildInnerThoughtFilterParts(seg = {}) {

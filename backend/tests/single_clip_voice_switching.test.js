@@ -123,6 +123,33 @@ describe('Single Clip Voice Switching: Reliability, Instant Cache Reuse & Wavefo
     assert.equal(isVerifiedVoiceVariantHit({ ...variant, text: 'អត្ថបទថ្មី' }, expected), false);
   });
 
+  it('EP3 #28 rapid voice and delivery intents share per-segment cancellation and voice-file validation', () => {
+    const voiceHook = fs.readFileSync(
+      path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js'),
+      'utf8'
+    );
+    const deliveryHook = fs.readFileSync(
+      path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useDeliveryToggle.js'),
+      'utf8'
+    );
+    const voiceQueue = fs.readFileSync(path.join(rootDir, 'frontend/src/utils/voiceSwitchQueue.js'), 'utf8');
+    const voiceHelpers = fs.readFileSync(
+      path.join(rootDir, 'frontend/src/hooks/audio-dubbing/singleClipVoiceHelpers.js'),
+      'utf8'
+    );
+
+    assert.ok(voiceHook.includes('segmentRegenSeqRef.current[segKey] === currentSeq'));
+    assert.ok(voiceHook.includes('requestSeq: p.currentSeq'));
+    assert.ok(voiceHook.includes('segmentVoiceAbortRef.current[segKey]?.abort()'));
+    assert.ok(deliveryHook.includes('const segKey = String(targetSeg.id ?? segIdx)'));
+    assert.ok(deliveryHook.includes('segmentVoiceAbortRef.current[segKey]?.abort()'));
+    assert.ok(deliveryHook.includes('signal: controller.signal'));
+    assert.ok(deliveryHook.includes('mediaRefsMatchVoice(regenerated, activeVoiceId)'));
+    assert.ok(deliveryHook.includes('mediaRefs.every((mediaRef) => isFilenameCompatibleWithVoice(mediaRef, voiceId))'));
+    assert.ok(voiceQueue.includes('requestSeqNumber < latestRequestSeq'));
+    assert.ok(voiceHelpers.includes('mediaRefs.every((mediaRef) => isFilenameCompatibleWithVoice(mediaRef, newVoiceId))'));
+  });
+
   it('2. Live Endpoint Benchmark on EP2 Clip #5: Piseth -> Sreymom -> Piseth -> Sreymom instant cache hits', async () => {
     const { server, url } = await createAudioTestServer();
     try {
@@ -144,6 +171,21 @@ describe('Single Clip Voice Switching: Reliability, Instant Cache Reuse & Wavefo
         forceRegen: false,
       };
 
+      // Step 0: Seed initial Piseth audio on disk if absent
+      const resSeedMale = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...ep2Clip5Payload,
+          voiceId: 'km-KH-PisethNeural',
+        }),
+      });
+      assert.equal(resSeedMale.status, 200, 'Initial Piseth generation must succeed (200)');
+      const seedMaleRaw = await resSeedMale.json();
+      const seedMaleData = seedMaleRaw.segment || seedMaleRaw;
+      const pisethFile = seedMaleData.audioPath;
+      assert.ok(pisethFile && fs.existsSync(pisethFile), 'Seeded Piseth audio file must exist on disk');
+
       // Step A: Request Sreymom (Female)
       const t0 = performance.now();
       const resFem = await fetch(url, {
@@ -154,6 +196,9 @@ describe('Single Clip Voice Switching: Reliability, Instant Cache Reuse & Wavefo
           voiceId: 'km-KH-SreymomNeural',
           segment: {
             ...ep2Clip5Payload.segment,
+            audioPath: seedMaleData.audioPath,
+            audioUrl: seedMaleData.audioUrl,
+            audioFile: seedMaleData.audioFile,
             voiceId: 'km-KH-SreymomNeural',
             voice: 'km-KH-SreymomNeural',
             khmerVoiceId: 'km-KH-SreymomNeural',
@@ -169,7 +214,6 @@ describe('Single Clip Voice Switching: Reliability, Instant Cache Reuse & Wavefo
       assert.ok(fs.existsSync(femData.audioPath), 'Sreymom audio file must exist on disk');
 
       // Verify Piseth audio was NOT deleted from disk!
-      const pisethFile = path.resolve(rootDir, 'backend/uploads/projects/ss1/episodes/ep_2/audio/ep_ep_2_seg_5_km-KH-PisethNeural_voice_dbb8f323.mp3');
       assert.ok(fs.existsSync(pisethFile), 'Piseth audio file must remain preserved on disk after switching to Sreymom');
 
       // Step B: Switch BACK to Piseth (Female -> Male Cache Hit)

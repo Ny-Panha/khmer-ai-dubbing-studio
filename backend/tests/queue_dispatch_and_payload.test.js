@@ -21,6 +21,7 @@ const {
 const { updateSeriesMetadata, saveSeriesMetadata } = require('../services/episodeService');
 const { ffmpegHeavySemaphore } = require('../utils/asyncSemaphore');
 const { extractFramesAtTimestamps } = require('../services/ffmpegService');
+const { uploadsDir } = require('../utils/pathUtils');
 
 function httpRequestJson(port, method, urlPath, body = null) {
   return new Promise((resolve, reject) => {
@@ -310,7 +311,7 @@ test('createPipelineWorkerHandler reads transient API key and cleans up after fa
 
 test('updateSeriesMetadata updates target episode atomically without clobbering sibling episode edits', () => {
   const testSeriesId = `series_atomic_test_${Date.now()}`;
-  const seriesDir = path.resolve(__dirname, '../uploads/projects', testSeriesId);
+  const seriesDir = path.join(uploadsDir, 'projects', testSeriesId);
   try {
     saveSeriesMetadata({
       id: testSeriesId,

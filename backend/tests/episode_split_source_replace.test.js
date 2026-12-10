@@ -8,6 +8,7 @@ const express = require('express');
 
 const videoRoutes = require('../routes/videoRoutes');
 const { getSeriesMetadata, saveSeriesMetadata } = require('../services/episodeService');
+const { uploadsDir } = require('../utils/pathUtils');
 
 function ensureSyntheticMp4(targetPath, durationSec = 33) {
   const dir = path.dirname(targetPath);
@@ -22,7 +23,7 @@ test('findSourceEpisodeIndex: Robust matching of source episode', () => {
   const findSourceEpisodeIndex = videoRoutes.findSourceEpisodeIndex;
   assert.equal(typeof findSourceEpisodeIndex, 'function', 'findSourceEpisodeIndex must be exported');
 
-  const testSeriesPath = path.resolve(__dirname, '../uploads/projects/test_source_match_series');
+  const testSeriesPath = path.join(uploadsDir, 'projects', 'test_source_match_series');
   const ep1VideoPath = path.join(testSeriesPath, 'episodes/ep_1/video/ep_1_source.mp4');
   const ep2VideoPath = path.join(testSeriesPath, 'episodes/ep_2/video/ep_2_source.mp4');
 
@@ -79,7 +80,7 @@ test('Scenario 1: Fresh series with 1 long video -> Auto-Split replaces full-vid
   const baseUrl = `http://127.0.0.1:${port}/api/split-video-episodes`;
 
   const seriesId = `series_test_scen1_${Date.now()}`;
-  const seriesDir = path.resolve(__dirname, '../uploads/projects', seriesId);
+  const seriesDir = path.join(uploadsDir, 'projects', seriesId);
   const ep1Dir = path.join(seriesDir, 'episodes/ep_1/video');
   fs.mkdirSync(ep1Dir, { recursive: true });
 
@@ -182,7 +183,7 @@ test('Scenario 2: Series with 3 real episodes -> split episode 2 with append mod
   const baseUrl = `http://127.0.0.1:${port}/api/split-video-episodes`;
 
   const seriesId = `series_test_scen2_${Date.now()}`;
-  const seriesDir = path.resolve(__dirname, '../uploads/projects', seriesId);
+  const seriesDir = path.join(uploadsDir, 'projects', seriesId);
 
   const ep1Dir = path.join(seriesDir, 'episodes/ep_1/video');
   const ep2Dir = path.join(seriesDir, 'episodes/ep_2/video');

@@ -582,6 +582,15 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
 
       if (curStatus === 'partial' || curStatus === 'review_needed') {
         const partialMsg = statusRes?.finalResult?.message || stageMsg || 'ជួសជុលបានមួយផ្នែក (Partial / Review needed)';
+        const unresolvedSegments = statusRes?.finalResult?.unresolvedSegments;
+        if (Array.isArray(unresolvedSegments)) {
+          for (const segment of unresolvedSegments) {
+            console.error(
+              `[Repair 🔧] ❌ EP${ep.episodeNumber || ep.id} segment ${segment?.id ?? 'unknown'} failed:`,
+              segment?.reason || 'Unspecified repair failure'
+            );
+          }
+        }
         console.warn(`[Repair 🔧] ⚠️ EP${ep.episodeNumber || ep.id} (${curStatus}):`, partialMsg);
         return createStepResult({
           status: STEP_STATUS.REVIEW_NEEDED,
@@ -1808,9 +1817,14 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
   const seriesId = norm.seriesId;
   const epId = ep.id;
 
-  const allSegments = ep?.scriptData?.segments || [];
-  const segments = Array.isArray(allSegments) ? allSegments.filter((s) => !s.userAdded && Boolean(String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || "").trim())) : [];
-  if (!Array.isArray(segments) || segments.length === 0) {
+  const allSegments = Array.isArray(ep?.scriptData?.segments) ? ep.scriptData.segments : [];
+  const reviewableSegments = allSegments.filter((s) =>
+    !s.userAdded && Boolean(String(
+      s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText ||
+      s.originalKhmerText || s.textKh || s.khmerTranslatedText || s.khmerText || s.khmer || ""
+    ).trim())
+  );
+  if (reviewableSegments.length === 0) {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'no_segments_to_compact' });
   }
 
@@ -1821,86 +1835,36 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
     message: `[EP${ep.episodeNumber || epId}] កំពុងបម្លែង Script ខ្លីចំអត្ថន័យ...`,
   });
 
-  const BATCH_CHUNK = 45;
-  const count = segments.length;
-  let failedBatches = 0;
-  let lastBatchError = null;
-  let validatedCount = 0;
-  const reviewedById = new Map();
-  let fixedCount = 0;
+  const count = allSegments.length;
 
   try {
-    for (let i = 0; i < count; i += BATCH_CHUNK) {
-      if (signal?.aborted) {
-        return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
-      }
+    if (signal?.aborted) return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
+    setRunnerLiveStats?.((prev) => ({
+      ...prev,
+      compact: { ...(prev?.compact || {}), [epId]: {
+        percent: 5,
+        stageMessage: `កំពុងពិនិត្យបរិបទភាគទាំងមូល · ${reviewableSegments.length} ឃ្លា...`,
+      } },
+    }));
 
-      const slice = segments.slice(i, i + BATCH_CHUNK);
-      const currentDone = validatedCount;
-      const progressPercent = Math.min(95, Math.floor((currentDone / count) * 100));
-
-      setRunnerLiveStats?.((prev) => ({
-        ...prev,
-        compact: {
-          ...(prev?.compact || {}),
-          [epId]: {
-            percent: progressPercent,
-            stageMessage: `កំពុងបម្លែងឃ្លា ${currentDone}/${count}...`,
-          },
-        },
-      }));
-
-      try {
-        const result = await retranslateAllSegmentsApi({
-          segments: slice,
-          seriesId,
-          episodeId: epId,
-          options: { style: 'compact', smartReview: true },
-          signal,
-        });
-        if (!result?.success || !Array.isArray(result.segments) || result.segments.length !== slice.length || result.segments.some((s, idx) => String(s.id) !== String(slice[idx].id) || s.compactReviewVersion !== 'v10_context_fidelity' || s.translationStyle !== 'compact' || !String(s.khmerTranslatedText || s.khmerText || s.khmer || '').trim())) {
-          throw new Error('Compact response did not validate all requested cues');
-        }
-        result.segments.forEach((s, idx) => {
-          reviewedById.set(String(s.id), s);
-          const original = slice[idx];
-          if (String(s.khmerTranslatedText || s.khmerText || s.khmer || '') !== String(original.khmerTranslatedText || original.khmerText || original.khmer || '')) fixedCount++;
-        });
-        validatedCount += slice.length;
-        setRunnerLiveStats?.((prev) => ({
-          ...prev,
-          compact: { ...(prev?.compact || {}), [epId]: {
-            percent: Math.min(99, Math.floor(validatedCount / count * 100)),
-            stageMessage: `បានផ្ទៀងផ្ទាត់ ${validatedCount}/${count} ឃ្លា · កែ ${fixedCount} ឃ្លា`,
-          } },
-        }));
-      } catch (sliceErr) {
-        if (signal?.aborted) {
-          return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
-        }
-        console.warn(`[AutoCompact] Batch ${i}-${i + BATCH_CHUNK} failed for EP${epId}:`, sliceErr.message);
-        failedBatches++;
-        lastBatchError = sliceErr.message;
-      }
+    const result = await retranslateAllSegmentsApi({
+      segments: allSegments,
+      seriesId,
+      episodeId: epId,
+      options: { style: 'compact', smartReview: true },
+      signal,
+    });
+    if (signal?.aborted) return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
+    if (!result?.success || !Array.isArray(result.segments) ||
+      result.segments.length !== allSegments.length ||
+      result.segments.some((s, idx) => String(s.id) !== String(allSegments[idx].id))) {
+      throw new Error('Surgical polish response did not preserve all episode cues');
     }
 
-    if (failedBatches > 0) {
-      setRunnerLiveStats?.((prev) => ({
-        ...prev,
-        compact: {
-          ...(prev?.compact || {}),
-          [epId]: {
-            percent: Math.floor(validatedCount / count * 100),
-            stageMessage: `បានផ្ទៀងផ្ទាត់ ${validatedCount}/${count} ឃ្លា — បរាជ័យ ${failedBatches} batch: ${lastBatchError || 'Invalid output'}`,
-          },
-        },
-      }));
-      return createStepResult({
-        status: STEP_STATUS.FAILED,
-        error: lastBatchError || 'Compact validation or persistence failed',
-        failedBatches,
-      });
-    }
+    const reviewedById = new Map(result.segments.map((s) => [String(s.id), s]));
+    const changedCount = Number(result.changedCount) || 0;
+    const preservedCount = Number(result.preservedCount) || Math.max(0, count - changedCount);
+    const preservedReadyCount = Number(result.preservedReadyCount) || 0;
 
     setRunnerLiveStats?.((prev) => ({
       ...prev,
@@ -1908,7 +1872,7 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
         ...(prev?.compact || {}),
         [epId]: {
           percent: 100,
-          stageMessage: `បានពិនិត្យ ${count}/${count} · រក្សា ${count - fixedCount} · កែ ${fixedCount} ឃ្លា`,
+          stageMessage: `បានពិនិត្យ ${result.totalSegments ?? count} ឃ្លា · កែ ${changedCount} · រក្សា ${preservedCount} (TTS ready ${preservedReadyCount})`,
         },
       },
     }));
@@ -1940,7 +1904,10 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
 
     return createStepResult({
       status: STEP_STATUS.COMPLETED,
-      failedBatches: 0,
+      totalSegments: Number(result.totalSegments) || count,
+      changedCount,
+      preservedCount,
+      preservedReadyCount,
     });
   } catch (err) {
     if (signal?.aborted) return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });

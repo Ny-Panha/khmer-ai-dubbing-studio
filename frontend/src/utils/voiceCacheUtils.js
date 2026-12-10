@@ -68,7 +68,7 @@ export function normalizeEffectConfigKey(deliveryType = 'out_loud', audioEffect 
   if (!isThought) return 'clean';
   const eff = audioEffect || 'inner_thought_reverb';
   const cfg = resolveInnerThoughtEffectConfig(effectConfig);
-  return `${eff}_${cfg.inGain}_${cfg.outGain}_${cfg.delays}_${cfg.decays}`;
+  return `${eff}_v2_${cfg.inGain}_${cfg.outGain}_${cfg.delays}_${cfg.decays}`;
 }
 
 export function isFilenameCompatibleWithVoice(fileRef, targetVoiceId) {
@@ -120,18 +120,21 @@ export function isVerifiedVoiceVariantHit(
   if (!expectedText || !variantText || variantText !== expectedText) {
     return false;
   }
-  if (normalizeVoiceSpeedKey(variant.speed) !== normalizeVoiceSpeedKey(speed)) {
+  const rawVariantSpeed = variant.appliedSpeed || variant.audioFileSpeed || 1;
+  const parsedVariantSpeed = Number(rawVariantSpeed);
+  const variantSpeed = Number.isFinite(parsedVariantSpeed) ? parsedVariantSpeed : 1;
+  const hasFittedMetadata =
+    variant.autoStretch === true ||
+    variant.autoFitted === true ||
+    variant.autoStretched === true ||
+    variantSpeed > 1.001;
+  const fittedAtDefaultSpeed = autoStretch === true &&
+    hasFittedMetadata &&
+    normalizeVoiceSpeedKey(speed) === '1';
+  if (normalizeVoiceSpeedKey(variant.speed) !== normalizeVoiceSpeedKey(speed) && !fittedAtDefaultSpeed) {
     return false;
   }
   if (autoStretch === true) {
-    const rawVariantSpeed = variant.appliedSpeed || variant.audioFileSpeed || 1;
-    const parsedVariantSpeed = Number(rawVariantSpeed);
-    const variantSpeed = Number.isFinite(parsedVariantSpeed) ? parsedVariantSpeed : 1;
-    const hasFittedMetadata =
-      variant.autoStretch === true ||
-      variant.autoFitted === true ||
-      variant.autoStretched === true ||
-      variantSpeed > 1.001;
     const startSec = slotStartSec !== undefined && slotStartSec !== null && slotStartSec !== ''
       ? Number(slotStartSec)
       : Number(variant.audioStartSec);
@@ -200,6 +203,7 @@ export function isVerifiedVoiceVariantHit(
 
 export function isVerifiedSegmentAudioForVoice(seg, targetVoiceId) {
   if (!seg || !targetVoiceId) return false;
+  if (seg.audioFileMissing) return false;
   if (!(seg.audioUrl || seg.audioPath || seg.audioFile)) return false;
   if (seg.audioOutdated || seg.voiceMismatch) return false;
   if (seg.ttsStatus === 'error' || seg.ttsStatus === 'voice_mismatch' || seg.ttsStatus === 'pending') return false;
@@ -227,7 +231,13 @@ export function shouldApplyRealtimeInnerThoughtReverb(seg, resolvedUrl = null) {
   const isThought = seg.deliveryType === 'inner_thought' || seg.audioEffect === 'inner_thought_reverb';
   if (!isThought) return false;
   const activeRef = resolvedUrl || seg.audioUrl || seg.audioPath || seg.audioFile || '';
-  return !isPreBakedThoughtAudioRef(activeRef);
+  if (!isPreBakedThoughtAudioRef(activeRef)) return true;
+  const expectedEffectKey = normalizeEffectConfigKey(
+    'inner_thought',
+    seg.audioEffect || 'inner_thought_reverb',
+    seg.effectConfig || null
+  );
+  return seg.effectConfigKey !== expectedEffectKey;
 }
 
 function isSegmentTextCompatible(recordedText, expectedText) {

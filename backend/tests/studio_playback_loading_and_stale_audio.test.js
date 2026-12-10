@@ -140,6 +140,113 @@ function seedVoicedEpisode(projectsDir, seriesId, episodeId, opts = {}) {
 }
 
 describe('Studio EP2 Playback Smoothness, Fast Video Load & Step 1 Stale Audio Fixes', () => {
+  test('hydration clears stale voice-switch state once segment audio is ready', () => {
+    const projectsDir = makeTempProjectsDir();
+    try {
+      seedVoicedEpisode(projectsDir, 'series_stale_voice_switch', 'ep_3');
+      const episodePath = path.join(
+        projectsDir,
+        'series_stale_voice_switch',
+        'episodes',
+        'ep_3',
+        'episode-data.json'
+      );
+      const episodeData = JSON.parse(fs.readFileSync(episodePath, 'utf8'));
+      const segment = episodeData.scriptData.segments[0];
+      Object.assign(segment, {
+        isVoiceSwitching: true,
+        textStatus: 'generating',
+        voiceSwitchRetryCount: 3,
+        voiceSwitchNextRetryAt: Date.now() + 1000,
+      });
+      fs.writeFileSync(episodePath, JSON.stringify(episodeData));
+
+      const loaded = getSeriesMetadata('series_stale_voice_switch', { forceDisk: true, projectsDir });
+      const hydratedSegment = loaded.episodes[0].scriptData.segments[0];
+      assert.equal(hydratedSegment.isVoiceSwitching, false);
+      assert.equal(hydratedSegment.textStatus, 'ready');
+      assert.equal(hydratedSegment.voiceSwitchRetryCount, 0);
+      assert.equal(hydratedSegment.voiceSwitchNextRetryAt, null);
+
+      const persisted = JSON.parse(fs.readFileSync(episodePath, 'utf8'));
+      assert.equal(persisted.scriptData.segments[0].isVoiceSwitching, false);
+    } finally {
+      fs.rmSync(projectsDir, { recursive: true, force: true });
+    }
+  });
+
+  test('hydration relinks voice-mismatched audio or clears it when no matching voice file exists', () => {
+    const projectsDir = makeTempProjectsDir();
+    const seriesId = 'series_voice_hydration';
+    const episodeId = 'ep_3';
+    const seriesDir = path.join(projectsDir, seriesId);
+    const audioDir = path.join(seriesDir, 'episodes', episodeId, 'audio');
+    fs.mkdirSync(audioDir, { recursive: true });
+
+    const maleFile28 = 'ep_ep_3_seg_28_km-KH-PisethNeural_voice_28.mp3';
+    const femaleFile28 = 'ep_ep_3_seg_28_km-KH-SreymomNeural_voice_28.mp3';
+    const maleFile29 = 'ep_ep_3_seg_29_km-KH-PisethNeural_voice_29.mp3';
+    fs.writeFileSync(path.join(audioDir, maleFile28), Buffer.from('male-28'));
+    fs.writeFileSync(path.join(audioDir, femaleFile28), Buffer.from('female-28'));
+    fs.writeFileSync(path.join(audioDir, maleFile29), Buffer.from('male-29'));
+
+    const makeMismatchSegment = (id, file) => ({
+      id,
+      segmentId: id,
+      khmerText: `អត្ថបទ ${id}`,
+      voiceId: 'km-KH-SreymomNeural',
+      actualVoiceId: 'km-KH-PisethNeural',
+      audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/${file}`,
+      audioPath: path.join(audioDir, file),
+      audioFile: file,
+      rawAudioPath: path.join(audioDir, file),
+      rawAudioFile: file,
+      voiceAudioVariants: {
+        'km-KH-SreymomNeural': {
+          voiceId: 'km-KH-SreymomNeural',
+          actualVoiceId: 'km-KH-SreymomNeural',
+          audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/${file}`,
+          audioPath: path.join(audioDir, file),
+          audioFile: file,
+        },
+      },
+      ttsStatus: 'ready',
+      audioGenerated: true,
+    });
+
+    try {
+      const ep = {
+        id: episodeId,
+        scriptData: {
+          segments: [
+            makeMismatchSegment(28, maleFile28),
+            makeMismatchSegment(29, maleFile29),
+          ],
+        },
+      };
+
+      assert.equal(applySafeDiskHydration(ep, seriesId, seriesDir, projectsDir), true);
+
+      const [relinked, missing] = ep.scriptData.segments;
+      assert.equal(relinked.voiceId, 'km-KH-SreymomNeural');
+      assert.equal(relinked.audioFile, femaleFile28);
+      assert.match(relinked.audioUrl, /SreymomNeural/);
+      assert.equal(relinked.actualVoiceId, 'km-KH-SreymomNeural');
+      assert.equal(relinked.ttsStatus, 'ready');
+      assert.equal(relinked.voiceAudioVariants['km-KH-SreymomNeural'], undefined);
+
+      assert.equal(missing.audioUrl, null);
+      assert.equal(missing.audioPath, null);
+      assert.equal(missing.audioFile, null);
+      assert.equal(missing.rawAudioPath, null);
+      assert.equal(missing.ttsStatus, 'outdated');
+      assert.equal(missing.audioOutdated, true);
+      assert.equal(missing.audioGenerated, false);
+    } finally {
+      fs.rmSync(projectsDir, { recursive: true, force: true });
+    }
+  });
+
   test('1. Step 1 persistEpisodeScriptData invalidates prior voiced segments & master narration (and detects orphaned disk MP3s)', async () => {
     const projectsDir = makeTempProjectsDir();
     try {

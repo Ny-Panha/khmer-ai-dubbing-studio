@@ -1603,50 +1603,82 @@ function validateCompactBatchOutput(inputLines, parsed) {
 }
 
 /**
- * ✨ Batch AI Re-Translation for All Segments (Cinema Drama Mode)
+ * Conservatively polish natural Khmer dialogue while preserving untouched cues.
  */
-// Smart Compact V10: review each source/translation pair, rewrite only defective cues.
-const SMART_COMPACT_VERSION = 'v10_context_fidelity';
+const SMART_COMPACT_VERSION = 'v11_surgical_polish';
 const smartSource = (s) => String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim();
-const smartText = (s) => String(s.khmerTranslatedText || s.khmerText || s.khmer || '');
+const smartText = (s) => String(s.textKh || s.khmerTranslatedText || s.khmerText || s.khmer || '');
+const normalizeSmartText = (text) => String(text ?? '').normalize('NFC').replace(/\s+/g, ' ').trim();
+const smartReviewSource = (s) => smartSource(s) || String(s.originalKhmerText || '').trim() || smartText(s).trim();
+const smartChineseSource = (s) => {
+  const source = smartSource(s);
+  return /[\u3400-\u9fff]/u.test(source) ? source : '';
+};
+const smartSpeakerGender = (s) => {
+  const verified = String(verifiedDialogueGender(s) || '').toLowerCase();
+  const declared = String(s.speakerGender || s.voiceGender || s.gender || '').trim().toLowerCase();
+  const gender = verified === 'male' || verified === 'female' ? verified : declared;
+  return gender === 'male' || gender === 'm' ? 'MALE' :
+    gender === 'female' || gender === 'f' ? 'FEMALE' : 'UNKNOWN';
+};
 function isSmartCompactReviewed(s) {
+  const source = smartReviewSource(s);
   return s.compactReviewVersion === SMART_COMPACT_VERSION &&
-    s.compactReviewedSource === smartSource(s) &&
-    s.compactReviewedText === smartText(s) &&
+    s.compactReviewedSource === source &&
+    s.compactReviewedText === normalizeSmartText(smartText(s)) &&
     !FORBIDDEN_DIALOGUE_SCRIPT_RE.test(smartText(s)) &&
-    validateKhmerTranslationQuality(smartText(s), smartSource(s), s).valid;
+    validateKhmerTranslationQuality(smartText(s), smartChineseSource(s), s).valid;
 }
 
 async function reviewCompactDialogues(segments, customApiKey = null, options = {}) {
   const result = segments.map(s => ({ ...s }));
   const pending = [];
   const ids = new Set();
+  const dialogueContext = result.map((s) => ({
+    id: s.id ?? null,
+    speakerGender: smartSpeakerGender(s),
+    slotDurationSec: Number(Math.max(0, Number(s.endSec || 0) - Number(s.startSec || 0)).toFixed(2)),
+    khmerText: smartText(s),
+  }));
   for (let i = 0; i < result.length; i++) {
     const s = result[i];
-    if (!smartSource(s) || s.userAdded) continue;
+    const source = smartReviewSource(s);
+    if (!source || s.userAdded || shouldSkipNonSpeechTts(s)) continue;
     if (s.id == null || ids.has(String(s.id))) throw new Error('Smart compact: missing or duplicate input id');
     ids.add(String(s.id));
-    if (shouldSkipNonSpeechTts(s)) {
-      const text = getNonSpeechLabel(smartSource(s));
-      const changed = smartText(s) !== text;
-      result[i] = { ...s, textKh: text, khmerTranslatedText: text, khmerText: text, khmer: text,
-        skipTts: true, skipTTS: true, translationStyle: 'compact',
-        compactReviewVersion: SMART_COMPACT_VERSION, compactReviewedSource: smartSource(s),
-        compactReviewedText: text, compactReviewDecision: changed ? 'fixed' : 'kept',
-        ...(changed || s.audioPath || s.audioUrl || s.audioFile ? { audioOutdated: true } : {}) };
-      continue;
-    }
     if (isSmartCompactReviewed(s)) continue;
-    const quality = validateKhmerTranslationQuality(smartText(s), smartSource(s), s);
+    const quality = validateKhmerTranslationQuality(smartText(s), smartChineseSource(s), s);
     pending.push({ index: i, id: s.id, sourceCueId: s.sourceCueId ?? null,
-      sourceChinese: smartSource(s), existingKhmer: smartText(s),
+      sourceChinese: smartChineseSource(s), existingKhmer: smartText(s),
+      reviewSource: source,
       mustFix: !quality.valid || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(smartText(s)),
-      speaker: s.speaker || s.speakerName || '', verifiedSpeakerGender: verifiedDialogueGender(s) || 'unknown',
-      durationSec: Math.max(0, Number(s.endSec || 0) - Number(s.startSec || 0)),
-      previousContext: i > 0 ? smartSource(result[i - 1]) : '',
-      nextContext: i + 1 < result.length ? smartSource(result[i + 1]) : '' });
+      speaker: s.speaker || s.speakerName || '',
+      speakerGender: smartSpeakerGender(s),
+      slotDurationSec: Math.max(0, Number(s.endSec || 0) - Number(s.startSec || 0)),
+      previousTurn: i > 0 ? {
+        id: result[i - 1].id ?? null,
+        speakerGender: dialogueContext[i - 1].speakerGender,
+        khmerText: dialogueContext[i - 1].khmerText,
+      } : null,
+      nextTurn: i + 1 < result.length ? {
+        id: result[i + 1].id ?? null,
+        speakerGender: dialogueContext[i + 1].speakerGender,
+        khmerText: dialogueContext[i + 1].khmerText,
+      } : null });
   }
-  if (!pending.length) return result;
+  if (!pending.length) {
+    for (const s of result) {
+      const source = smartReviewSource(s);
+      if (!source || s.userAdded || shouldSkipNonSpeechTts(s)) continue;
+      const reviewedText = normalizeSmartText(smartText(s));
+      s.translationStyle = 'compact';
+      s.compactReviewVersion = SMART_COMPACT_VERSION;
+      s.compactReviewedSource = source;
+      s.compactReviewedText = reviewedText;
+      s.compactReviewDecision = 'kept';
+    }
+    return result;
+  }
   const ai = options.aiClient || getGeminiClient(customApiKey);
   const configured = Array.isArray(options.fallbackModels) ? options.fallbackModels : DEFAULT_MODELS;
   const flashModels = configured.filter(m => /flash/i.test(m) && !/lite/i.test(m) && isUsableDubbingModel(m));
@@ -1656,46 +1688,73 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
   for (let i = 0; i < pending.length; i += 45) {
     const batch = pending.slice(i, i + 45);
     const prompt = [
-      'Act as a strict bilingual Chinese-Khmer dubbing quality reviewer, not a full retranslator.',
+      'Act as a conservative surgical editor for already-translated Khmer dubbing dialogue, not a full retranslator.',
       KHMER_SEMANTIC_FIDELITY_RULES,
-      'Review EVERY cue against its own Chinese source. Neighboring context is reference only.',
-      'KEEP a correct, natural, concise existing Khmer line exactly as it is. Do not paraphrase good lines merely for variety.',
-      'FIX only an incorrect, incomplete, unnatural, overly verbose, or mustFix=true line. Preserve names, numbers, negation, speaker relationship and emotion.',
-      'For FIX, generate the shortest natural spoken Khmer that preserves all meaning; check it again before returning. If uncertain, return review instead of guessing.',
-      'Return only a JSON array with exactly one object per input id, preserving sourceCueId (including null).',
-      'Schema: {"id":1,"sourceCueId":"cue_1","decision":"keep|fix|review","khmerText":"only for fix"}',
-      'For keep or review, omit khmerText. Never change source identifiers, speaker or timing.',
-      JSON.stringify(batch.map(({ index, ...cue }) => cue))
+      'Use a Chinese source only when one is present. For Khmer-import cues without Chinese source, judge natural spoken dialogue from the full Khmer episode context.',
+      'Use the full episode dialogue context to check adjacent-turn flow and consistent Khmer pronouns. Each context row gives id, speakerGender, slotDurationSec, and the current Khmer line.',
+      'Only return lines that genuinely need improvement: awkward neighboring dialogue flow, mismatched pronouns, stiff literal phrasing, or severe spoken-length overrun for the slot.',
+      'Never rewrite a natural line, even to make it more compact. Preserve its exact Khmer text by omitting it from your response.',
+      'Never drop, merge, split, or empty a cue. Short interjections and character-name calls must remain untouched.',
+      'For each returned cue, produce the shortest natural spoken Khmer preserving meaning, names, negation, speaker/listener relationship, and emotion. Do not return an unchanged line.',
+      'Return ONLY a JSON array of changed cue objects. Omit every cue that should stay exactly as-is. Schema: {"id":1,"sourceCueId":"cue_1","khmerText":"improved Khmer dialogue"}.',
+      JSON.stringify({
+        fullEpisodeDialogueContext: dialogueContext,
+        cuesToReview: batch.map(({ index, ...cue }) => cue),
+      })
     ].join('\n');
     const { response } = await generateContentWithModelFallback(ai, primary, () => ({
       contents: [prompt], config: { temperature: 0.1, responseMimeType: 'application/json' }
     }), { models: flashModels, logTag: 'smartCompactReview', timeoutMs: options.timeoutMs ?? 60000 });
     const parsed = safeParseOrRepairJson(typeof response?.text === 'function' ? response.text() : response?.text || '');
-    if (!Array.isArray(parsed) || parsed.length !== batch.length) throw new Error('Smart compact: incomplete review output');
+    if (!Array.isArray(parsed)) throw new Error('Smart compact: review output must be a JSON array');
     const byId = new Map();
     for (const item of parsed) {
       if (!item || item.id == null || byId.has(String(item.id))) throw new Error('Smart compact: duplicate or missing review id');
+      if (!batch.some((cue) => String(cue.id) === String(item.id))) throw new Error('Smart compact: unexpected review id');
       byId.set(String(item.id), item);
     }
     for (const cue of batch) {
       const item = byId.get(String(cue.id));
-      if (!item || String(item.sourceCueId ?? '') !== String(cue.sourceCueId ?? '')) throw new Error('Smart compact: review cue mismatch');
-      if (item.decision !== 'keep' && item.decision !== 'fix') throw new Error('Smart compact: cue ' + cue.id + ' requires manual review');
-      if (cue.mustFix && item.decision === 'keep') throw new Error('Smart compact: invalid keep for cue ' + cue.id);
-      const text = item.decision === 'keep' ? cue.existingKhmer : typeof item.khmerText === 'string' ? item.khmerText.trim() : '';
-      if (!text || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(text) || !validateKhmerTranslationQuality(text, cue.sourceChinese, cue).valid) throw new Error('Smart compact: invalid reviewed text for cue ' + cue.id);
+      if (!item) {
+        if (cue.mustFix) throw new Error('Smart compact: required correction omitted for cue ' + cue.id);
+        continue;
+      }
+      if (String(item.sourceCueId ?? '') !== String(cue.sourceCueId ?? '')) throw new Error('Smart compact: review cue mismatch');
+      const text = typeof item.khmerText === 'string' ? item.khmerText.trim() : '';
+      if (!text || normalizeSmartText(text) === normalizeSmartText(cue.existingKhmer) ||
+        FORBIDDEN_DIALOGUE_SCRIPT_RE.test(text) ||
+        !validateKhmerTranslationQuality(text, cue.sourceChinese, cue).valid) {
+        throw new Error('Smart compact: invalid surgical edit for cue ' + cue.id);
+      }
       const s = result[cue.index];
-      const changed = text !== cue.existingKhmer;
       result[cue.index] = {
         ...s,
-        ...(changed ? { originalKhmerText: s.originalKhmerText || cue.existingKhmer, khmerTranslatedText: text, khmerText: text, khmer: text, textStatus: 'retranslated', audioOutdated: true } : {}),
+        originalKhmerText: s.originalKhmerText || cue.existingKhmer,
+        textKh: text,
+        khmerTranslatedText: text,
+        khmerText: text,
+        khmer: text,
+        textStatus: 'retranslated',
+        audioOutdated: true,
         translationStyle: 'compact',
         compactReviewVersion: SMART_COMPACT_VERSION,
-        compactReviewedSource: cue.sourceChinese,
-        compactReviewedText: text,
-        compactReviewDecision: changed ? 'fixed' : 'kept',
+        compactReviewedSource: cue.reviewSource,
+        compactReviewedText: normalizeSmartText(text),
+        compactReviewDecision: 'fixed',
       };
     }
+  }
+  for (const s of result) {
+    const source = smartReviewSource(s);
+    if (!source || s.userAdded || shouldSkipNonSpeechTts(s)) continue;
+    if (s.compactReviewVersion === SMART_COMPACT_VERSION &&
+      s.compactReviewedSource === source &&
+      s.compactReviewedText === normalizeSmartText(smartText(s))) continue;
+    s.translationStyle = 'compact';
+    s.compactReviewVersion = SMART_COMPACT_VERSION;
+    s.compactReviewedSource = source;
+    s.compactReviewedText = normalizeSmartText(smartText(s));
+    s.compactReviewDecision = 'kept';
   }
   return result;
 }

@@ -1,16 +1,16 @@
-import { persistTimelineOperationApi } from '../../services/api';
+import { persistTimelineOperationApi } from '../../services/api.js';
 import {
   saveTimelineOperationToLocalStorage,
   recordPendingTimelinePersist,
   clearPendingTimelinePersist,
-} from '../../utils/projectStorage';
+} from '../../utils/projectStorage.js';
 import {
   normalizeEffectConfigKey,
   normalizeVoiceSpeedKey,
   isFilenameCompatibleWithVoice,
-} from '../../utils/voiceCacheUtils';
+} from '../../utils/voiceCacheUtils.js';
 import { recomputeSegmentAudioOverrun } from '../../utils/audioSyncUtils.js';
-import { getSegmentKhmerText } from '../../utils/canonicalSchemas';
+import { getSegmentKhmerText } from '../../utils/canonicalSchemas.js';
 export { recomputeSegmentAudioOverrun };
 
 export const FALLBACK_VOICE_CATALOG = {

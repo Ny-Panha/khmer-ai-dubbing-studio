@@ -15,8 +15,9 @@ import {
   CLIP_SPEED_STEP,
   CLIP_SPEED_PRESETS,
   stepClipSpeed,
-  getSegmentRelativePlaybackRate,
+  getSegmentRelativePlaybackRateForSegment,
   resolveSegmentAudioUrl,
+  isSegmentVoiceSwitching,
 } from '../../utils/audioSyncUtils';
 import { getSegmentSpeedDraftPreviewKey } from '../../utils/sliderDraftPreview';
 
@@ -288,15 +289,19 @@ export default function ClipInspectorPanel({
   const retrySeconds = regenRetryAt ? Math.max(0, Math.ceil((regenRetryAt - cooldownNow) / 1000)) : 0;
   const voiceRetrySeconds = voiceNextRetryAt ? Math.max(0, Math.ceil((voiceNextRetryAt - cooldownNow) / 1000)) : 0;
   const isKhmerEmpty = !localKhmerText?.trim();
-  const isVoiceSwitching = Boolean(pendingVoiceSwitch || selectedSegment.isVoiceSwitching);
+  const isVoiceSwitching = Boolean(pendingVoiceSwitch || isSegmentVoiceSwitching(selectedSegment));
   const voiceRetryCount = Number(pendingVoiceSwitch?.retryCount || selectedSegment.voiceSwitchRetryCount || 0);
   const isVoiceRetrying = Boolean(isVoiceSwitching && (pendingVoiceSwitch?.status === 'retrying' || voiceRetryCount > 0));
   const isVoiceSwitchFailed = Boolean(!isVoiceSwitching && selectedSegment.textStatus === 'error' && selectedSegment.audioOutdated);
+  const hasFreshAudio = selectedSegment.ttsStatus === 'ready' &&
+    !selectedSegment.audioOutdated &&
+    !selectedSegment.audioFileMissing &&
+    Boolean(selectedSegment.audioUrl || selectedSegment.audioPath || selectedSegment.audioFile);
   const isGenerating =
     regeneratingId === (selectedSegment.id ?? selectedSegmentIndex) ||
     isVoiceSwitching ||
     regenStatus === 'generating' ||
-    selectedSegment.textStatus === 'generating';
+    (selectedSegment.textStatus === 'generating' && !hasFreshAudio);
   const isVoiceUpdated = !isGenerating && (regenStatus === 'voice_updated' || (selectedSegment.textStatus === 'voice_updated' && regenStatus !== 'error'));
   const isError = !isGenerating && !isVoiceUpdated && (regenStatus === 'error' || (selectedSegment.textStatus === 'error' && !selectedSegment.audioUrl));
   const isTextUpdated = !isGenerating && !isVoiceUpdated && !isError && (regenStatus === 'text_updated' || selectedSegment.audioOutdated || selectedSegment.textStatus === 'text_updated');
@@ -1150,10 +1155,13 @@ export default function ClipInspectorPanel({
             type="button"
             data-testid="voice-switch-male-btn"
             onClick={() => {
-              if (isPisethActive && !isVoiceSwitchFailed) return;
-              onClipVoiceChange?.(selectedSegment.id ?? selectedSegmentIndex, 'km-KH-PisethNeural', selectedSegmentIndex);
+              onClipVoiceChange?.(
+                selectedSegment.id ?? selectedSegmentIndex,
+                'km-KH-PisethNeural',
+                selectedSegmentIndex,
+                !isNonSpeech
+              );
             }}
-            disabled={isNonSpeech}
             style={{
               height: 36,
               padding: '0 8px',
@@ -1179,10 +1187,13 @@ export default function ClipInspectorPanel({
             type="button"
             data-testid="voice-switch-female-btn"
             onClick={() => {
-              if (isSreymomActive && !isVoiceSwitchFailed) return;
-              onClipVoiceChange?.(selectedSegment.id ?? selectedSegmentIndex, 'km-KH-SreymomNeural', selectedSegmentIndex);
+              onClipVoiceChange?.(
+                selectedSegment.id ?? selectedSegmentIndex,
+                'km-KH-SreymomNeural',
+                selectedSegmentIndex,
+                !isNonSpeech
+              );
             }}
-            disabled={isNonSpeech}
             style={{
               height: 36,
               padding: '0 8px',
@@ -1436,20 +1447,11 @@ export default function ClipInspectorPanel({
             type="button"
             onClick={() => {
               if (clipPlayAudioUrl && onPlaySegmentAudio) {
-                const parseSpeedVal = (val, fallback = 1) => {
-                  if (val === 'slow') return 0.75;
-                  if (val === 'fast') return 1.25;
-                  if (val === 'normal' || val === 'default' || val == null || val === '') return fallback;
-                  const n = Number(val);
-                  return Number.isFinite(n) && n > 0 ? n : fallback;
-                };
-                const fileSpeed = parseSpeedVal(selectedSegment.audioFileSpeed ?? selectedSegment.appliedSpeed, 1);
-                const speed = parseSpeedVal(selectedSegment.speed ?? selectedSegment.appliedSpeed, fileSpeed);
                 onPlaySegmentAudio(
                   clipPlayAudioUrl,
                   selectedSegment.id ?? selectedSegmentIndex,
                   true,
-                  getSegmentRelativePlaybackRate(speed, fileSpeed)
+                  getSegmentRelativePlaybackRateForSegment(selectedSegment)
                 );
               }
             }}

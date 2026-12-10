@@ -1,7 +1,7 @@
 import {
   isFilenameCompatibleWithVoice,
   isVerifiedVoiceVariantHit,
-} from '../../utils/voiceCacheUtils';
+} from '../../utils/voiceCacheUtils.js';
 import {
   resolveCommittedVoiceAudioMetadata,
 } from './voiceSwitchMetadata.js';
@@ -10,7 +10,7 @@ import {
   resolveVoiceAppearance,
   buildVoiceVariantEntry,
   addCacheBuster,
-} from './audioDubbingHelpers';
+} from './audioDubbingHelpers.js';
 
 export function buildVoiceSnapshot(targetSeg) {
   return {
@@ -55,11 +55,14 @@ export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant,
   const cachedFitDuration = hasCachedBounds
     ? Number(cachedVariant.audioEndSec) - Number(cachedVariant.audioStartSec)
     : NaN;
+  const hasMatchingCachedBounds = hasCachedBounds &&
+    Math.abs(Number(cachedVariant.audioStartSec) - preservedAudioStartSec) < 0.02 &&
+    Number(cachedVariant.audioEndSec) > preservedAudioStartSec;
   const audioEndSec = preservedTrimmed && typeof targetSeg.audioEndSec === 'number'
     ? targetSeg.audioEndSec
-    : parseFloat((preservedAudioStartSec + (
-      Number.isFinite(cachedFitDuration) && cachedFitDuration > 0 ? cachedFitDuration : hitDur
-    )).toFixed(2));
+    : (hasMatchingCachedBounds
+      ? Number(cachedVariant.audioEndSec)
+      : parseFloat((preservedAudioStartSec + hitDur).toFixed(2)));
   return {
     ...targetSeg,
     ...assignedFields,
@@ -77,6 +80,7 @@ export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant,
     speed: cachedVariant.speed ?? assignedFields.speed ?? targetSeg.speed,
     appliedSpeed: cachedVariant.appliedSpeed ?? targetSeg.appliedSpeed,
     audioFileSpeed: cachedVariant.audioFileSpeed ?? cachedVariant.appliedSpeed ?? targetSeg.audioFileSpeed,
+    autoStretch: cachedVariant.autoStretch ?? targetSeg.autoStretch,
     autoFitted: cachedVariant.autoFitted ?? targetSeg.autoFitted,
     autoStretched: cachedVariant.autoStretched ?? targetSeg.autoStretched,
     audioStartSec: preservedAudioStartSec,
@@ -253,8 +257,10 @@ export function assertValidVoiceSwitchResponse(regenerated, newVoiceId) {
     regenerated?.voiceId,
     regenerated?.khmerVoiceId
   );
-  const mediaRef = firstTruthy(regenerated?.audioFile, regenerated?.audioPath, regenerated?.audioUrl);
-  const voiceMatches = returnedActualVoice === newVoiceId && isFilenameCompatibleWithVoice(mediaRef, newVoiceId);
+  const mediaRefs = [regenerated?.audioFile, regenerated?.audioPath, regenerated?.audioUrl].filter(Boolean);
+  const voiceMatches = returnedActualVoice === newVoiceId &&
+    mediaRefs.length > 0 &&
+    mediaRefs.every((mediaRef) => isFilenameCompatibleWithVoice(mediaRef, newVoiceId));
   if (!regenerated || regenerated.voiceMismatch || regenerated.ttsStatus !== 'ready' || !voiceMatches) {
     const detail = regenerated?.error || `Generated voice (${returnedActualVoice || 'unknown'}) did not match requested voice (${newVoiceId})`;
     throw new Error(detail);
@@ -274,6 +280,10 @@ export function buildReloadSafeVoiceSegments(newSegments, matchesTargetSeg, upda
 }
 
 export function checkLocalVoiceVariantHit(cachedVariant, newVoiceId, ctx, targetSeg) {
+  const mediaRefs = [cachedVariant?.audioUrl, cachedVariant?.audioPath, cachedVariant?.audioFile].filter(Boolean);
+  if (!mediaRefs.length || !mediaRefs.every((mediaRef) => isFilenameCompatibleWithVoice(mediaRef, newVoiceId))) {
+    return false;
+  }
   return isVerifiedVoiceVariantHit(cachedVariant, {
     targetVoiceId: newVoiceId,
     currentText: ctx.currentKhmerText,
@@ -284,7 +294,18 @@ export function checkLocalVoiceVariantHit(cachedVariant, newVoiceId, ctx, target
     deliveryType: ctx.currentDelivery,
     audioEffect: ctx.currentEffect,
     effectConfig: targetSeg.effectConfig || null,
-    slotStartSec: targetSeg.startSec ?? targetSeg.audioStartSec,
-    slotEndSec: targetSeg.endSec,
+    slotStartSec: ctx.fitWindow?.startSec ?? targetSeg.startSec ?? targetSeg.audioStartSec,
+    slotEndSec: ctx.fitWindow?.endSec ?? targetSeg.endSec,
   });
+}
+
+export async function isCachedVoiceVariantAvailable(cachedVariant) {
+  if (!cachedVariant?.audioUrl) return false;
+  try {
+    const response = await fetch(cachedVariant.audioUrl, { method: 'HEAD' });
+    return response.ok;
+  } catch (err) {
+    console.warn('[useAudioDubbing] Cached voice audio could not be verified; regenerating instead:', err);
+    return false;
+  }
 }

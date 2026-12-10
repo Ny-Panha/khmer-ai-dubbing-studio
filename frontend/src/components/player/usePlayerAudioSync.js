@@ -5,7 +5,7 @@ import { isAdClip } from '../../utils/timelineOps';
 import {
   findLeadingSilenceFromChannels,
   computeSegmentAudioSyncTarget,
-  getSegmentRelativePlaybackRate,
+  getSegmentRelativePlaybackRateForSegment,
   getSegmentPlaybackEnginePlan,
   isSegmentPlaybackWindowActive,
   getEpisodeAudioPlaybackPlan,
@@ -13,6 +13,7 @@ import {
   playAudioElement,
   startSegmentAudioAtOffset,
   resolveSegmentAudioUrl,
+  shouldLoadSegmentAudioUrl,
   resolveSegmentTimelineEndBound,
   buildNextSpokenSegmentStartMap,
   isAudioUrlForEpisodeScope,
@@ -21,6 +22,7 @@ import {
   shouldUseHtmlAudioFallback,
   shouldPreferMasterNarration,
   computeLiveVideoAudioPlan,
+  isSegmentVoiceSwitching,
 } from '../../utils/audioSyncUtils';
 import { getActiveDraftPreview, getSegmentSpeedDraftPreviewKey } from '../../utils/sliderDraftPreview';
 import { createAudioRecoveryManager } from '../../utils/audioAutoRecovery';
@@ -210,6 +212,8 @@ export function usePlayerAudioSync({
 
   const activeSegmentAudiosRef = useRef({});
   const segmentAudioPoolRef = useRef({});
+  const failedSegmentAudioUrlsRef = useRef(new Set());
+  const segmentAudioSourcesRef = useRef(new Map());
   const segmentAudioMetaRef = useRef(new Map());
   const leadingSilenceCacheRef = useRef(new Map());
   const leadingSilenceInflightRef = useRef(new Map());
@@ -366,6 +370,11 @@ export function usePlayerAudioSync({
     const enableReverb = shouldApplyRealtimeInnerThoughtReverb(seg, rawUrl);
     const hasWrapped = htmlSegmentEffectMapRef.current.has(audio);
     if (!enableReverb && !hasWrapped) return;
+    // Never capture & re-wire an HTMLAudioElement via createMediaElementSource mid-utterance
+    // if AudioContext was still suspended after the first 80ms of playback (avoids audio drop).
+    if (!hasWrapped && !audio.paused && audio.currentTime > 0.08 && htmlSegmentEffectCtxRef.current?.state !== 'running') {
+      return;
+    }
 
     let ctx = htmlSegmentEffectCtxRef.current;
     if (!ctx || ctx.state === 'closed') {
@@ -464,13 +473,18 @@ export function usePlayerAudioSync({
   }, []);
 
   const getSegmentAudio = useCallback((url, segStart = 0) => {
-    if (!url) return null;
+    if (!shouldLoadSegmentAudioUrl(url, failedSegmentAudioUrlsRef.current)) return null;
     let audio = segmentAudioPoolRef.current[url];
     if (audio && (audio.error || audio.networkState === 3)) {
+      if (audio.error?.code === 4 && !failedSegmentAudioUrlsRef.current.has(url)) {
+        failedSegmentAudioUrlsRef.current.add(url);
+        console.error(`[SegmentAudio] Not retrying missing audio URL: ${url}`);
+      }
       releaseMediaElement(audio);
       delete segmentAudioPoolRef.current[url];
       audio = null;
     }
+    if (!shouldLoadSegmentAudioUrl(url, failedSegmentAudioUrlsRef.current)) return null;
     if (!audio) {
       audio = new Audio();
       audio.preload = 'auto';
@@ -479,12 +493,75 @@ export function usePlayerAudioSync({
       if ('preservesPitch' in audio) audio.preservesPitch = true;
       if ('mozPreservesPitch' in audio) audio.mozPreservesPitch = true;
       if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
+      audio.addEventListener('error', () => {
+        if (audio.error?.code === 4 && !failedSegmentAudioUrlsRef.current.has(url)) {
+          failedSegmentAudioUrlsRef.current.add(url);
+          console.error(`[SegmentAudio] Not retrying missing audio URL: ${url}`);
+        }
+      }, { once: true });
       audio.src = url;
       segmentAudioPoolRef.current[url] = audio;
     }
     segmentAudioMetaRef.current.set(url, { segStart, lastUsedMs: Date.now() });
     return audio;
   }, [releaseMediaElement]);
+
+  useEffect(() => {
+    const nextSources = new Map();
+    for (const [index, segment] of (scriptData?.segments || []).entries()) {
+      const key = String(segment?._uid ?? segment?.id ?? index);
+      nextSources.set(key, {
+        url: resolveSegmentAudioUrl(segment, seriesId, episodeId),
+        voiceId: segment?.voiceOverride || segment?.voiceId || segment?.khmerVoiceId || segment?.voice || '',
+      });
+    }
+
+    const previousSources = segmentAudioSourcesRef.current;
+    for (const [key, previous] of previousSources) {
+      const current = nextSources.get(key);
+      const sourceChanged = !current || current.url !== previous.url || current.voiceId !== previous.voiceId;
+      if (!sourceChanged) continue;
+
+      webAudioSchedulerRef.current?.hotSwapSegmentAudio({
+        segmentId: key,
+        oldAudioUrl: previous.url,
+      });
+
+      const pooledAudio = previous.url && segmentAudioPoolRef.current[previous.url];
+      if (pooledAudio) {
+        releaseMediaElement(pooledAudio);
+        delete segmentAudioPoolRef.current[previous.url];
+        segmentAudioMetaRef.current.delete(previous.url);
+        leadingSilenceCacheRef.current.delete(previous.url);
+      }
+      if (previous.url) failedSegmentAudioUrlsRef.current.delete(previous.url);
+      const leadingSilenceController = previous.url && leadingSilenceInflightRef.current.get(previous.url);
+      if (leadingSilenceController) {
+        leadingSilenceController.abort();
+        leadingSilenceInflightRef.current.delete(previous.url);
+      }
+      if (previous.url) {
+        leadingSilenceCacheRef.current.delete(previous.url);
+        leadingSilenceFailureRef.current.delete(previous.url);
+      }
+
+      const activeItem = activeSegmentAudiosRef.current[key];
+      if (activeItem) {
+        activeItem.cleanupReadinessListeners?.();
+        activeItem.cleanupAudioHealthListeners?.();
+        if (!activeItem.audio.paused) activeItem.audio.pause();
+        delete activeSegmentAudiosRef.current[key];
+      }
+    }
+
+    for (const [key, current] of nextSources) {
+      const previous = previousSources.get(key);
+      if (previous && (previous.url !== current.url || previous.voiceId !== current.voiceId) && current.url) {
+        failedSegmentAudioUrlsRef.current.delete(current.url);
+      }
+    }
+    segmentAudioSourcesRef.current = nextSources;
+  }, [scriptData?.segments, seriesId, episodeId, releaseMediaElement]);
 
   const probeUrlLeadingSilence = useCallback((url) => {
     if (!url || typeof window === 'undefined') return;
@@ -546,7 +623,9 @@ export function usePlayerAudioSync({
       } catch (_) {
         if (!controller.signal.aborted) recordFailure(false);
       } finally {
-        if (!controller.signal.aborted) leadingSilenceInflightRef.current.delete(url);
+        if (leadingSilenceInflightRef.current.get(url) === controller) {
+          leadingSilenceInflightRef.current.delete(url);
+        }
       }
     })();
 
@@ -623,7 +702,7 @@ export function usePlayerAudioSync({
     const webAudioLookaheadSec = DEFAULT_PRELOAD_LOOKAHEAD_SEC;
     const webAudioMaxClips = DEFAULT_PRELOAD_MAX_CLIPS;
     const htmlLookaheadSec = isPlayingNow ? 20 : 45;
-    const voiceSwitchInFlight = sd.segments.some((segment) => segment?.isVoiceSwitching);
+    const voiceSwitchInFlight = sd.segments.some(isSegmentVoiceSwitching);
     const htmlMaxClips = isPlayingNow ? 6 : 7;
     const maxConcurrentPreloads = isPlayingNow ? 1 : 2;
 
@@ -661,7 +740,7 @@ export function usePlayerAudioSync({
     }
 
     const upcoming = enginePlan.htmlAudioSegments
-      .filter((seg) => seg && !seg.muted && !seg.isMuted && (seg.isVoiceSwitching || (!seg.audioOutdated && seg.ttsStatus !== 'outdated')))
+      .filter((seg) => seg && !seg.muted && !seg.isMuted && !isSegmentVoiceSwitching(seg) && !seg.audioOutdated && seg.ttsStatus !== 'outdated')
       .map((seg) => {
         const s = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec)) ? seg.audioStartSec : (seg.startSec || 0);
         const rawDur = (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
@@ -710,14 +789,11 @@ export function usePlayerAudioSync({
     if (!Number.isFinite(now)) return;
     const segments = getLiveSpeedPreviewSegments(segAudioConfigRef.current.scriptData?.segments);
     for (const seg of segments || []) {
-      if (seg.muted || seg.isMuted || (!seg.isVoiceSwitching && (seg.audioOutdated || seg.ttsStatus === 'outdated'))) continue;
+      if (seg.muted || seg.isMuted || isSegmentVoiceSwitching(seg) || seg.audioOutdated || seg.ttsStatus === 'outdated') continue;
       const rawUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
       if (!rawUrl) continue;
       const pooledAudio = segmentAudioPoolRef.current[rawUrl];
-      const playbackRate = getSegmentRelativePlaybackRate(
-        seg.speed ?? seg.appliedSpeed,
-        seg.audioFileSpeed ?? seg.appliedSpeed ?? 1
-      );
+      const playbackRate = getSegmentRelativePlaybackRateForSegment(seg);
       const target = computeSegmentAudioSyncTarget({
         seg,
         now,
@@ -960,6 +1036,7 @@ export function usePlayerAudioSync({
         effectConfig = null,
         segment = null,
       } = detail;
+      failedSegmentAudioUrlsRef.current.delete(newAudioUrl);
       webAudioSchedulerRef.current?.hotSwapSegmentAudio({
         segmentId,
         segmentUid,
@@ -1141,14 +1218,6 @@ export function usePlayerAudioSync({
       return;
     }
 
-    const parseSegSpeed = (val, fallback = 1.0) => {
-      if (val === 'slow') return 0.75;
-      if (val === 'fast') return 1.25;
-      if (val === 'normal' || val === 'default' || val === undefined || val === null || val === '') return fallback;
-      const n = Number(val);
-      return Number.isFinite(n) && n > 0 ? n : fallback;
-    };
-
     const v = videoRef?.current;
     const currentRate = v?.playbackRate || 1.0;
     const khmerVal = normalizeKhmerVolume(vs?.khmerVolume);
@@ -1177,7 +1246,7 @@ export function usePlayerAudioSync({
     for (let idx = 0; idx < allSegments.length; idx++) {
       const seg = allSegments[idx];
       if (htmlSegmentSet && !htmlSegmentSet.has(seg)) continue;
-      if (seg.muted || seg.isMuted || (!seg.isVoiceSwitching && (seg.audioOutdated || seg.ttsStatus === 'outdated'))) continue;
+      if (seg.muted || seg.isMuted || isSegmentVoiceSwitching(seg) || seg.audioOutdated || seg.ttsStatus === 'outdated') continue;
       const s = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec)) ? seg.audioStartSec : (seg.startSec || 0);
       if (s > (now + 0.35)) {
         continue;
@@ -1193,9 +1262,7 @@ export function usePlayerAudioSync({
               : ((typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0)
                 ? seg.rawAudioDur
                 : 2.5))));
-      const fileSpeed = parseSegSpeed(seg.audioFileSpeed ?? seg.appliedSpeed, 1.0);
-      const requestedSpeed = parseSegSpeed(seg.speed ?? seg.appliedSpeed, fileSpeed);
-      const relSpeed = getSegmentRelativePlaybackRate(requestedSpeed, fileSpeed);
+      const relSpeed = getSegmentRelativePlaybackRateForSegment(seg);
       const windowDur = Math.max(0.1, rawAudioDur, rawAudioDur / relSpeed);
       const rawBoundEnd = resolveSegmentTimelineEndBound(seg, s);
       const boundEnd = rawBoundEnd !== null
@@ -1249,9 +1316,7 @@ export function usePlayerAudioSync({
           : ((typeof sItem.audioDurationSec === 'number' && !isNaN(sItem.audioDurationSec))
             ? sItem.audioDurationSec
             : ((typeof sItem.audioDuration === 'number' && sItem.audioDuration > 0) ? sItem.audioDuration : 2.5));
-        const sourceSpeed = parseSegSpeed(sItem.audioFileSpeed ?? sItem.appliedSpeed, 1.0);
-        const desiredSpeed = parseSegSpeed(sItem.speed ?? sItem.appliedSpeed, sourceSpeed);
-        const segmentRate = getSegmentRelativePlaybackRate(desiredSpeed, sourceSpeed);
+        const segmentRate = getSegmentRelativePlaybackRateForSegment(sItem);
         const rawOff = (typeof sItem.audioOffset === 'number' && !isNaN(sItem.audioOffset)) ? sItem.audioOffset : 0;
         const leadSkip = (sUrl && rawOff === 0 && !sItem.userTrimmed) ? (leadingSilenceCacheRef.current.get(sUrl) ?? 0) : 0;
         const rawSBoundEnd = resolveSegmentTimelineEndBound(sItem, sStart);
@@ -1272,7 +1337,7 @@ export function usePlayerAudioSync({
 
     nearbySegs.forEach(({ seg, idx }) => {
       const segKey = seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx);
-      if (seg.muted || seg.isMuted || (!seg.isVoiceSwitching && (seg.audioOutdated || seg.ttsStatus === 'outdated'))) {
+      if (seg.muted || seg.isMuted || isSegmentVoiceSwitching(seg) || seg.audioOutdated || seg.ttsStatus === 'outdated') {
         if (activeSegmentAudiosRef.current[segKey]) {
           const item = activeSegmentAudiosRef.current[segKey];
           item.cleanupReadinessListeners?.();
@@ -1311,9 +1376,7 @@ export function usePlayerAudioSync({
         ? existingAudio.duration
         : null;
       const detectedLeadSkipSec = leadingSilenceCacheRef.current.get(rawUrl) ?? 0;
-      const fileSpeed = parseSegSpeed(seg.audioFileSpeed ?? seg.appliedSpeed, 1.0);
-      const requestedSpeed = parseSegSpeed(seg.speed ?? seg.appliedSpeed, fileSpeed);
-      const relativeSpeed = getSegmentRelativePlaybackRate(requestedSpeed, fileSpeed);
+      const relativeSpeed = getSegmentRelativePlaybackRateForSegment(seg);
       const targetPlaybackRate = Math.min(4.0, Math.max(0.25, currentRate * relativeSpeed));
 
       const nextSpokenSegStart = resolveSegmentTimelineEndBound(seg, seg.audioStartSec ?? seg.startSec ?? 0) !== null
@@ -1453,6 +1516,22 @@ export function usePlayerAudioSync({
             const onAudioError = () => {
               const curItem = activeSegmentAudiosRef.current[segKey];
               if (!curItem || curItem.url !== rawUrl || curItem.audio !== audio) return;
+              const mediaErrorCode = audio.error?.code || 0;
+              if (mediaErrorCode === 4) failedSegmentAudioUrlsRef.current.add(rawUrl);
+              const mediaError = {
+                1: 'loading aborted',
+                2: 'network failure',
+                3: 'unsupported or undecodable media',
+                4: 'unsupported source or missing file',
+              }[mediaErrorCode] || 'unknown media error';
+              if (!failedSegmentAudioUrlsRef.current.has(rawUrl)) {
+                console.error(
+                  `[SegmentAudio] Segment ${seg.id ?? segKey} failed to load ${rawUrl}: ${mediaError} (code ${mediaErrorCode})`
+                );
+              }
+              if (mediaErrorCode === 4 && !failedSegmentAudioUrlsRef.current.has(rawUrl)) {
+                failedSegmentAudioUrlsRef.current.add(rawUrl);
+              }
               curItem.hasEnded = true;
               if (!audio.paused) audio.pause();
             };
@@ -1593,7 +1672,7 @@ export function usePlayerAudioSync({
             (pastClipHead && audio.duration > 0 && audio.currentTime >= audio.duration - 0.04);
           const reachedSegmentEnd = Boolean(
             (activeItem.segAudioEndLimit && pastClipHead && audio.currentTime >= activeItem.segAudioEndLimit - 0.02) ||
-            (syncTarget.boundEnd !== null && now >= effectiveSegEnd - 0.005)
+            (syncTarget.boundEnd !== null && now >= effectiveSegEnd + 0.02)
           );
           if (audio.error || (!audio.seeking && (stalledTooLong || reachedAudioEnd || reachedSegmentEnd))) {
             activeItem.hasEnded = true;
@@ -1691,11 +1770,25 @@ export function usePlayerAudioSync({
 
     const { voiceSettings: vs, isVoiceTrackMuted: voiceTrackMuted } = segAudioConfigRef.current;
     const khmerVal = normalizeKhmerVolume(vs?.khmerVolume);
-    const fallbackKeys = getUncachedActiveSegmentKeys(enginePlan.webAudioSegments, timelineNow, {
+    const uncachedFallbackKeys = getUncachedActiveSegmentKeys(enginePlan.webAudioSegments, timelineNow, {
       seriesId,
       episodeId,
       isCached: (url) => scheduler.lruCache.has(url),
     });
+    // Keep any already-playing HTMLAudio fallback clip in HTMLAudio until it naturally finishes
+    // instead of yanking it dead mid-sentence when lruCache finishes decoding in the background.
+    const fallbackKeySet = new Set(uncachedFallbackKeys);
+    for (const [activeKey, activeItem] of Object.entries(activeSegmentAudiosRef.current || {})) {
+      if (
+        activeItem &&
+        !activeItem.hasEnded &&
+        timelineNow >= (activeItem.segStart ?? 0) - 0.05 &&
+        timelineNow < (activeItem.segEnd ?? Infinity)
+      ) {
+        fallbackKeySet.add(activeKey);
+      }
+    }
+    const fallbackKeys = [...fallbackKeySet];
     const htmlAudioOnlySet = new Set(enginePlan.htmlAudioSegments);
     const htmlAudioOnlyKeys = segments
       .map((seg, index) => htmlAudioOnlySet.has(seg)

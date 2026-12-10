@@ -13,7 +13,7 @@ function fixture() {
   const pending = runPythonEdgeTts(input,{
     executable:'edge-tts',
     spawnProcess:(exe,a,o)=>{ executable=exe;args=a;opts=o;return child; },
-    setTimer:(fn,ms)=>{ assert.equal(ms,14000); timeout=fn; return 1; },
+    setTimer:(fn,ms)=>{ assert.equal(ms,7000); timeout=fn; return 1; },
     clearTimer:()=>{},
   });
   return { child,pending,args,opts,executable,expire:()=>timeout(),kills:()=>kills };
@@ -144,7 +144,7 @@ test('Python transport retries punctuated Khmer on 1006/timeout within budget an
   assert.equal(attempts,2);
   assert.deepEqual(seenTexts,['គ្រួសារឯងទារប្រាក់ច្រើនពេកហើយ។','គ្រួសារឯងទារប្រាក់ច្រើនពេកហើយ។']);
 
-  // Timeout on attempt 1 retries once (5000ms cap) and succeeds within budget
+  // Timeout on attempt 1 retries once (7000ms cap) and succeeds within budget
   let tAttempts=0, seenTimeouts=[];
   const runTimeout=makeRunner(async({timeoutMs})=>{
     tAttempts++; seenTimeouts.push(timeoutMs);
@@ -152,7 +152,7 @@ test('Python transport retries punctuated Khmer on 1006/timeout within budget an
   });
   assert.equal(await runTimeout('ចុះសៅឯណា?','km-KH-SreymomNeural','/tmp/out.mp3','+0%','+0Hz'),'/tmp/out.mp3');
   assert.equal(tAttempts,2);
-  assert.equal(seenTimeouts[0],5000);
+  assert.equal(seenTimeouts[0],7000);
 
   // Interactive caps at 2 attempts (1 initial + 1 quick retry) when consecutive timeouts occur
   let maxTimeoutAttempts=0;

@@ -12,7 +12,10 @@ import {
 } from '../../utils/voiceCacheUtils';
 import { isSegmentAutoFitted } from '../../hooks/audio-dubbing/voiceSwitchMetadata.js';
 import { createInnerThoughtEffectChain } from '../../utils/webAudioScheduler';
-import { getSegmentRelativePlaybackRate } from '../../utils/audioSyncUtils';
+import {
+  getSegmentRelativePlaybackRate,
+  getSegmentRelativePlaybackRateForSegment,
+} from '../../utils/audioSyncUtils';
 import AudioDuckingPanel from './AudioDuckingPanel';
 import ExportSettingsPanel from './ExportSettingsPanel';
 import { resolveEpisodeBgmForPreset } from '../dashboard/geminiRouteHelpers';
@@ -606,7 +609,7 @@ export default function VoiceSettings({
     }
   }, [scriptData, onUpdateScript]);
 
-  const handleClipVoiceChange = useCallback(async (segIdOrIndex, newVoiceId, targetIndex = null) => {
+  const handleClipVoiceChange = useCallback(async (segIdOrIndex, newVoiceId, targetIndex = null, autoRegen = true) => {
     if (onUpdateSegmentVoice) {
       const effectiveIndex = typeof targetIndex === 'number' ? targetIndex : selectedSegmentIndex;
       const liveSegs = segmentsRef.current || scriptData?.segments || [];
@@ -632,7 +635,7 @@ export default function VoiceSettings({
           targetVoiceId: newVoiceId,
           currentText: (seg.khmer || seg.khmerText || seg.khmerTranslatedText || '').trim(),
           speed: activeSpeed,
-          autoStretch: wasAutoFitted ? true : (seg.userCustomSpeed ? false : undefined),
+          autoStretch: wasAutoFitted ? true : false,
           appliedSpeed: seg.userCustomSpeed ? seg.speed : undefined,
           pitch: seg.pitch || '+0Hz',
           deliveryType: seg.deliveryType || 'out_loud',
@@ -644,18 +647,21 @@ export default function VoiceSettings({
       );
       setRegenStatusMap((prev) => ({ ...prev, [segKey]: isCached ? 'ready' : 'generating' }));
       try {
-        const result = await onUpdateSegmentVoice(segIdOrIndex, newVoiceId, true, effectiveIndex);
+        const result = await onUpdateSegmentVoice(segIdOrIndex, newVoiceId, autoRegen, effectiveIndex);
         if (isCurrentRequest()) {
           setRegenStatusMap((prev) => ({ ...prev, [segKey]: result ? 'ready' : 'error' }));
         }
         if (wasPlaying && result?.audioUrl && isCurrentRequest()) {
-          const fileSpeed = Number(result.audioFileSpeed || result.appliedSpeed || 1);
-          const speed = Number(result.speed || result.appliedSpeed || fileSpeed);
+          const playbackSegment = {
+            ...seg,
+            ...result,
+            userCustomSpeed: result.userCustomSpeed ?? seg?.userCustomSpeed,
+          };
           playSegmentAudio(
             result.audioUrl,
             segIdOrIndex,
             false,
-            getSegmentRelativePlaybackRate(speed, fileSpeed)
+            getSegmentRelativePlaybackRateForSegment(playbackSegment)
           );
         }
         return result;

@@ -84,6 +84,7 @@ export function createVoiceSwitchQueue({
   const attemptTimers = new Map();
   const retryTimers = new Map();
   const activeAttemptIds = new Set();
+  const latestRequestSeqBySegment = new Map();
   let nextAttemptToken = 1;
   let generation = 0;
 
@@ -295,6 +296,18 @@ export function createVoiceSwitchQueue({
     onExhausted = null,
   }) => {
     const segKey = String(segmentId);
+    const requestSeqNumber = Number(requestSeq);
+    const latestRequestSeq = latestRequestSeqBySegment.get(segKey);
+    if (
+      Number.isFinite(requestSeqNumber) &&
+      Number.isFinite(latestRequestSeq) &&
+      requestSeqNumber < latestRequestSeq
+    ) {
+      return Promise.resolve(null);
+    }
+    if (Number.isFinite(requestSeqNumber)) {
+      latestRequestSeqBySegment.set(segKey, requestSeqNumber);
+    }
     // Cancel any existing in-flight request or retry timer for this same segment (latest-wins)
     clearEntryTimersAndAbort(segKey, { resolveNull: true });
 

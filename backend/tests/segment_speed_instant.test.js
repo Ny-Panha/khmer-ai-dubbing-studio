@@ -317,3 +317,28 @@ test('export mix applies relative atempo to an untouched base-speed source', () 
   assert.match(filter, /atrim=start=0:duration=3/);
   assert.match(filter, /atempo=1\.5000/);
 });
+
+test('export mix preserves the full duration of a clip with baked Auto-Fit speed', () => {
+  const segment = {
+    startSec: 12.5,
+    endSec: 13.8,
+    audioStartSec: 12.5,
+    audioEndSec: 14.75,
+    audioDurationSec: 2.25,
+    finalAudioDuration: 2.25,
+    durSec: 2.25,
+    speed: 1,
+    appliedSpeed: 1.18,
+    audioFileSpeed: 1.18,
+    audioOffset: 0,
+    audioTrimmed: false,
+    userTrimmed: false,
+  };
+
+  assert.equal(resolveSegmentRelativeAtempoFactor(segment), 1);
+  assert.doesNotMatch(buildSegmentMixFilterChain(segment, null, 12500), /(?:atrim|atempo)=/);
+  assert.equal(
+    resolveSegmentRelativeAtempoFactor({ ...segment, userCustomSpeed: true }),
+    1 / 1.18
+  );
+});

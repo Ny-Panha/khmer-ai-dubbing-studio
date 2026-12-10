@@ -27,6 +27,7 @@ const {
 
 const { doesSegmentNeedTts } = require('../routes/audioRoutes');
 const { resetEpisodeState } = require('../services/episodeService');
+const { uploadsDir } = require('../utils/pathUtils');
 
 // Test suite covering all 20 regression invariants from prompt section 11
 test('Unified 3-Step Buttons & Run 1-by-1 Invariants Suite', async (t) => {
@@ -50,7 +51,7 @@ test('Unified 3-Step Buttons & Run 1-by-1 Invariants Suite', async (t) => {
   await t.test('3. Script Regenerate: force=true resets script and clears old job manifests while keeping video intact', async () => {
     const testSeriesId = 'test_series_unified_regen';
     const testEpId = 'ep_regen_test';
-    const seriesDir = path.resolve(__dirname, `../uploads/projects/${testSeriesId}`);
+    const seriesDir = path.join(uploadsDir, 'projects', testSeriesId);
     const epDir = path.join(seriesDir, 'episodes', testEpId);
     fs.mkdirSync(epDir, { recursive: true });
 
@@ -385,7 +386,7 @@ test('Unified 3-Step Buttons & Run 1-by-1 Invariants Suite', async (t) => {
   // Invariant 20: No cross-episode data corruption
   await t.test('20. No cross-episode data corruption: episode operations remain strictly isolated', async () => {
     const seriesId = 'test_series_isolation';
-    const seriesDir = path.resolve(__dirname, `../uploads/projects/${seriesId}`);
+    const seriesDir = path.join(uploadsDir, 'projects', seriesId);
     const ep1Dir = path.join(seriesDir, 'episodes', 'ep_1');
     const ep2Dir = path.join(seriesDir, 'episodes', 'ep_2');
 

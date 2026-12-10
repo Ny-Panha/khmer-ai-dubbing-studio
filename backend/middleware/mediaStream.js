@@ -121,21 +121,29 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
   const isStreamedMedia = isVideo || isLargeWav;
   const etag = `"${fileSize.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
   const lastModified = stat.mtime.toUTCString();
-  // CRITICAL: Large byte-range media (.mp4/.webm/.mov and >4MB .wav) MUST use Cache-Control: no-store
-  // to bypass Chromium's single-writer HttpCache entry lock across concurrent/throttled 206 seeks
-  // (prevents 3.5s-infinite respMs stalls when seeking while a previous range stream is open).
+  // Disable HTTP caching for streamed ranges: Chromium can stall range reads while
+  // multiple requests contend for the same cached media entry.
   const baseHeaders = isStreamedMedia
     ? {
         "Content-Type": contentType,
         "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
       }
-    : {
-        "Content-Type": contentType,
-        "Accept-Ranges": "bytes",
-        "ETag": etag,
-        "Last-Modified": lastModified,
-      };
-  baseHeaders["Cache-Control"] = getMediaCacheControl(filePath, isStreamedMedia);
+    : (path.extname(filePath).toLowerCase() === ".mp3" && isImmutableSegmentAudio(filePath)
+      ? {
+          "Content-Type": contentType,
+          "Accept-Ranges": "bytes",
+          "ETag": etag,
+          "Last-Modified": lastModified,
+          "Cache-Control": "public, max-age=31536000, immutable",
+        }
+      : {
+          "Content-Type": contentType,
+          "Accept-Ranges": "bytes",
+          "ETag": etag,
+          "Last-Modified": lastModified,
+          "Cache-Control": "public, max-age=3600",
+        });
 
   res.setHeader("Accept-Ranges", "bytes");
 

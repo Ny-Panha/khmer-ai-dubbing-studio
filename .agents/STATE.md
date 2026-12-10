@@ -1,11 +1,46 @@
 # Khmer AI Dubbing Studio — Agent State
 
+## Test Hygiene & Real-Data Rule
+
+- **Zero Leftover Test Projects:** Tests MUST isolate temporary series/episode writes inside `os.tmpdir()` (or pass a temporary `projectsDir`) instead of `backend/uploads/projects/`. Any live test that writes a temporary folder or file MUST remove it in a `try/finally` block before exiting.
+- **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
+
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-09 20:16 (UTC+7)
-- **Branch:** `main` (uncommitted local changes; did NOT commit or push)
+- **Timestamp:** 2026-12-10 12:45 (UTC+7)
+- **Branch:** `main` (uncommitted local changes; did NOT commit per user instruction)
 
 ## Summary
+
+### 2026-12-10 12:45 — Full Root-Cause Stabilization Pass (Playback/Reverb Sync, 10–25s Voice Switch Lock, #33 Auto-Fit Bounds & `slotSpan` Fix) ✅
+- **1. Root Causes Diagnosed & Fixed:**
+  - **Bug 1 & 4 (Playback Stutter, Hung Seek at `02:45`/`165s`, & `ក្នុងចិត្ត` Reverb Cutoff):**
+    - [`frontend/src/components/player/usePlayerAudioSync.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/usePlayerAudioSync.js): Prevented `syncWebAudioWithFallback` from yanking/pausing active HTMLAudio fallback clips mid-sentence the instant `lruCache` finished background decoding; prevented `syncPooledSegmentInnerThoughtEffect` from calling `createMediaElementSource()` mid-utterance when `AudioContext` is suspended; added `+0.02s` safety margin at non-trimmed `effectiveSegEnd`.
+    - [`frontend/src/utils/webAudioScheduler.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/webAudioScheduler.js): Raised `driftThresholdSec` from `0.11s` to `Math.max(0.28, 0.25 * effectiveRate)` to stop frame-jitter restarts mid-sentence, and added `retireCompletedNodeItem()` so `effectChain` preserves the 380ms `inner_thought` reverb tail after `playbackEnd`.
+    - [`frontend/src/hooks/useVideoPlayback.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/useVideoPlayback.js) & [`frontend/src/components/player/VideoPlayerPreview.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/player/VideoPlayerPreview.jsx): Resumed shared `AudioContext` synchronously inside `handlePlayPause`, kicked stale paused seeks (`>= 1800ms`) with a `+5ms` nudge on Play click, set `jumpTol` cleanly at `0.15 * activeRate`, and restored `<video preload="auto">`.
+  - **Bug 2 (10–25s Single-Clip Voice Switch Latency):**
+    - [`backend/services/episode/episodeTimelineOps.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeTimelineOps.js) & [`backend/services/episode/episodeStorageAsync.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/episode/episodeStorageAsync.js): Switched `persistEpisodeTimelineOperation` from `updateSeriesMetadataAsync` (which read/wrote all 28 episodes ~9–11s inside `withSeriesMetadataLock`) to `updateEpisodeMetadataAsync(..., { skipDiskHydration: true, skipNormalize: true })`, dropping timeline patch lock hold time from **~9–11s to ~43–109ms**.
+  - **Bug 3 (#33 & #59 Auto-Fit / Speed State & Bound Expansion):**
+    - [`frontend/src/hooks/audio-dubbing/voiceSwitchMetadata.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/voiceSwitchMetadata.js), [`frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js), [`frontend/src/hooks/audio-dubbing/useSingleSegmentRegen.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useSingleSegmentRegen.js), [`frontend/src/hooks/audio-dubbing/useSegmentTextAndSplit.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/useSegmentTextAndSplit.js), [`frontend/src/hooks/audio-dubbing/singleClipVoiceHelpers.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/hooks/audio-dubbing/singleClipVoiceHelpers.js), [`frontend/src/components/voice/VoiceSettings.jsx`](file:///e:/khmer_ai_dubbing_studio/frontend/src/components/voice/VoiceSettings.jsx), & [`backend/services/ttsService.js`](file:///e:/khmer_ai_dubbing_studio/backend/services/ttsService.js): Stopped defaulting non-fitted `1.0x` clips into `autoStretch: true` (`1.18x/1.20x`); wired `availableSlotDuration` + `wasAutoFitted` + backend persistence into `useSingleSegmentRegen` and `useSegmentTextAndSplit`; added `preserveFittedClipSlotBounds()` computing true unstretched duration (`fileDur * fileSpeed`) so cache-hit & fresh TTS on `#33` (`1.27x–1.29x`, `<= 75.241s`) and `#59` (`1.50x · Auto-Fit`, `audioEndSec: 149.106 < 149.175`) stay fitted cleanly without clamping to `1.20x`/`1.30x` or colliding; validated cached variant start coordinates in `buildInstantHitSegment`; fixed `ttsService` cache-hit `naturalAudioDuration` calculation when `appliedSpeed > 1`.
+  - **Bonus Bug Caught in Audit:**
+    - [`frontend/src/utils/timelineOps.js`](file:///e:/khmer_ai_dubbing_studio/frontend/src/utils/timelineOps.js): Fixed missing `const slotSpan = Math.max(0.2, slotEnd - slotStart);` before `getSegmentAudioDuration(seg, slotSpan)` in `resolveVoiceSegmentBounds` (`ReferenceError: slotSpan is not defined`).
+- **2. Verification:**
+  - Frontend tests (`node --test src/utils/audioSyncUtils.test.js src/utils/waveformCache.test.js`): **25/25 PASS**.
+  - Frontend build (`npm run build`): **PASS** (`723ms`).
+  - Backend verification batch (20 Studio suites): **117/117 PASS** (`0` fail). (Note: pre-existing stale test `tests/timeline_step_d_real_app_acceptance.test.js` still reads unsplit `series.json` manifest instead of split `episode-data.json`, and `tests/voice_switch_fast_path.test.js:126` asserts literal pre-refactor `const sUrl = seg.audioUrl`.)
+  - Live Playwright E2E on `http://localhost:5175/studio` (EP 1 + EP 2 switch): **0 console errors, 0 failed HTTP requests, 0 waiting events**; continuous `01:25–01:38` playback across `#38–#41` (`Reverb: ON`) smooth (`85.42s -> 97.65s`, `readyState: 4`), `165s` seek+play smooth (`167.21 -> 168.71`, `readyState: 4`), timeline API `43–109ms`, `#21` switch `930ms` total (`127ms` cache / `575ms` fresh TTS), `#33` switch `2633ms` total keeping `1.29x · Auto-Fit` (`audioEndSec: 75.241 < 75.37`), `#59` Voice Switch `1120ms` (`111ms` API) & Inspector Regenerate `789ms` (`118ms` API) both keeping `1.50x · Auto-Fit` (`audioEndSec: 149.106 < 149.175`, `trackRow: 0`, 0 `Retry #1`).
+  - `git diff --check`: **PASS** (`0` issues). Restored EP1 `episode-data.json` cleanly from backup.
+
+## Active Environment
+- Frontend Vite dev server: `http://localhost:5175`
+- Backend Express API server (`scripts/safeWatch.js` -> `server.js` PID `12020`): `http://localhost:5000`
+
+## Next Steps
+- Wait for Nha to review diff / confirm before running `git commit`.
+
+---
+
+## Previous Sessions
 
 ### 2026-12-09 20:16 — Fixed Auto-Fit 120s Request Timeout (`EP6`/`EP7` 100+ Segments) + Eliminated 400+ `ffprobe` Spawns & Zombie Retries ✅
 - **1. Root Cause Diagnosed on `我的娃娃親竟是高冷校花，她把我拿捏得團團轉` (`ep_6`: 111 segs, `ep_7`: 94 segs):**

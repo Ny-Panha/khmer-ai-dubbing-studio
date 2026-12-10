@@ -37,8 +37,11 @@ const {
 const { parseSrtContent, parseJsonContent, splitSrtContentAcrossEpisodes } = require("../utils/subtitleParser");
 const { getVideoMetadata } = require("../services/ffmpegService");
 const { deduplicateFastOcrCues } = require("../services/pipeline/stages/stage3_extractChineseSubtitles");
+const { scanEpisodeGender } = require("../services/episodeGenderRescan");
+const { applySurgicalPolishToSegment } = require("../services/episode/surgicalPolish");
 
 const router = express.Router();
+const normalizePolishText = (text) => String(text ?? "").normalize("NFC").replace(/\s+/g, " ").trim();
 
 /**
  * Generate Script endpoint using @google/genai Multimodal + Proxy 360p
@@ -440,7 +443,19 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
       }
     }
 
-    // If seriesId and episodeId provided, atomically update series.json on disk
+    const changedCount = segments.reduce((count, segment, index) => {
+      const oldText = getSegmentKhmerText(segment);
+      const newText = getSegmentKhmerText(updated[index]);
+      return count + (normalizePolishText(oldText) === normalizePolishText(newText) ? 0 : 1);
+    }, 0);
+    const totalSegments = updated.length;
+    const preservedCount = totalSegments - changedCount;
+    const preservedReadyCount = segments.reduce((count, segment, index) => {
+      const unchanged = normalizePolishText(getSegmentKhmerText(segment)) === normalizePolishText(getSegmentKhmerText(updated[index]));
+      return count + (unchanged && segment.ttsStatus === "ready" ? 1 : 0);
+    }, 0);
+
+    // If seriesId and episodeId provided, atomically update series.json and episode sidecars
     let persistedAudioOutdated = updated.some((s) => Boolean(s?.audioOutdated || s?.ttsStatus === "outdated"));
     if (seriesId && episodeId) {
       const persisted = await withSeriesMetadataLock(seriesId, () =>
@@ -448,17 +463,35 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
           const freshTargetEp = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
           if (!freshTargetEp || !freshTargetEp.scriptData) throw new Error("Compact persistence failed: episode not found");
 
-          const sourceText = (s) => String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || "").trim();
+          const sourceText = (s) => String(
+            s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText ||
+            (targetOptions.smartReview ? (s.originalKhmerText || getSegmentKhmerText(s)) : "")
+          ).trim();
+          const textOf = s => String(s?.khmerTranslatedText || s?.khmerText || s?.khmer || "");
           const segmentMap = new Map();
-          updated.filter((s) => sourceText(s) && (!targetOptions.smartReview || !s.userAdded)).forEach((s) => segmentMap.set(String(s.id ?? s.index), s));
+          updated.filter((s) => sourceText(s) && (!targetOptions.smartReview || (!s.userAdded && !isSegmentSkipTts(s)))).forEach((s) => segmentMap.set(String(s.id ?? s.index), s));
           const inputById = new Map(segments.map(s => [String(s.id ?? s.index), s]));
           const freshSegments = freshTargetEp.scriptData.segments || [];
+          if (targetOptions.smartReview) {
+            for (const input of segments) {
+              const id = String(input.id ?? input.index);
+              const matches = freshSegments.filter((s) => String(s.id ?? s.index) === id);
+              const current = matches[0];
+              if (matches.length !== 1 ||
+                String(current.sourceCueId ?? "") !== String(input.sourceCueId ?? "") ||
+                current.startSec !== input.startSec ||
+                current.endSec !== input.endSec ||
+                sourceText(current) !== sourceText(input) ||
+                normalizePolishText(textOf(current)) !== normalizePolishText(textOf(input))) {
+                throw new Error(`Compact persistence failed: stale or missing cue ${id}`);
+              }
+            }
+          }
           for (const [id, match] of segmentMap) {
             const matches = freshSegments.filter((s) => String(s.id ?? s.index) === id);
             const current = matches[0];
             const input = inputById.get(id);
-            const textOf = s => String(s?.khmerTranslatedText || s?.khmerText || s?.khmer || "");
-            if (matches.length !== 1 || String(current.sourceCueId ?? "") !== String(match.sourceCueId ?? "") || current.startSec !== match.startSec || current.endSec !== match.endSec || sourceText(current) !== sourceText(match) || (targetOptions.smartReview && textOf(current) !== textOf(input))) {
+            if (matches.length !== 1 || String(current.sourceCueId ?? "") !== String(match.sourceCueId ?? "") || current.startSec !== match.startSec || current.endSec !== match.endSec || sourceText(current) !== sourceText(match) || (targetOptions.smartReview && normalizePolishText(textOf(current)) !== normalizePolishText(textOf(input)))) {
               throw new Error(`Compact persistence failed: stale or missing cue ${id}`);
             }
           }
@@ -468,29 +501,7 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
             if (!match) return orig;
             const hasOrigAudioRef = Boolean(orig.audioPath || orig.audioUrl || orig.audioFile);
             if (targetOptions.smartReview) {
-              const currentText = getSegmentKhmerText(orig);
-              const reviewedText = getSegmentKhmerText(match);
-              const changed = currentText !== reviewedText;
-              return {
-                ...orig,
-                ...(changed ? {
-                  originalKhmerText: orig.originalKhmerText || currentText,
-                  textKh: reviewedText,
-                  khmerTranslatedText: reviewedText,
-                  khmerText: reviewedText,
-                  khmer: reviewedText,
-                  textStatus: "retranslated",
-                  audioOutdated: true,
-                  audioGenerated: false,
-                  ...(hasOrigAudioRef ? { ttsStatus: "outdated" } : {}),
-                } : {}),
-                ...(isSegmentSkipTts(match) ? { skipTts: true, audioOutdated: Boolean(hasOrigAudioRef || orig.audioOutdated) } : {}),
-                translationStyle: "compact",
-                compactReviewVersion: match.compactReviewVersion,
-                compactReviewedSource: match.compactReviewedSource,
-                compactReviewedText: match.compactReviewedText,
-                compactReviewDecision: match.compactReviewDecision,
-              };
+              return applySurgicalPolishToSegment(orig, match);
             }
             const preservedOriginalKhmer = orig.originalKhmerText
               || orig.khmerTranslatedText
@@ -521,8 +532,9 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
             const allCompacted = freshTargetEp.scriptData.segments.every((seg) => {
               const hasSource = Boolean(String(seg.originalChineseText || seg.chineseText || seg.originalText || seg.spokenAudioText || '').trim());
               if (targetOptions.smartReview) {
-                const text = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || "");
-                return !sourceText(seg) || seg.userAdded || (seg.compactReviewVersion === "v10_context_fidelity" && seg.compactReviewedSource === sourceText(seg) && seg.compactReviewedText === text && Boolean(text.trim()) && validateKhmerAcknowledgment(text, sourceText(seg), seg).valid);
+                const text = String(seg.textKh || seg.khmerTranslatedText || seg.khmerText || seg.khmer || "");
+                const validationSource = /[\u3400-\u9fff]/u.test(sourceText(seg)) ? sourceText(seg) : "";
+                return !sourceText(seg) || seg.userAdded || (seg.compactReviewVersion === "v11_surgical_polish" && seg.compactReviewedSource === sourceText(seg) && seg.compactReviewedText === normalizePolishText(text) && Boolean(text.trim()) && validateKhmerAcknowledgment(text, validationSource, seg).valid);
               }
               return !hasSource || seg.translationStyle === 'compact';
             });
@@ -552,6 +564,9 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
               freshTargetEp.hasAudio = false;
             }
           }
+          if (Array.isArray(freshTargetEp.scriptSegments)) {
+            freshTargetEp.scriptSegments = freshTargetEp.scriptData.segments;
+          }
           freshTargetEp.scriptData.updatedAt = Date.now();
           return true;
         })
@@ -559,7 +574,16 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
       if (!persisted) throw new Error("Compact persistence failed: series not found");
     }
 
-    res.json({ success: true, segments: updated, count: updated.length, audioOutdated: persistedAudioOutdated });
+    res.json({
+      success: true,
+      segments: updated,
+      count: updated.length,
+      totalSegments,
+      changedCount,
+      preservedCount,
+      preservedReadyCount,
+      audioOutdated: persistedAudioOutdated,
+    });
   } catch (err) {
     const formatted = formatRetranslateRouteError(err);
     let partialSaved = false;
@@ -1303,40 +1327,88 @@ router.post("/rescan-episode-gender", async (req, res) => {
 
     const rawVideoRef = ep.videoPath || ep.sourceVideoPath || ep.video?.videoPath || ep.videoFile || ep.videoFileName;
     const resolvedVideoPath = rawVideoRef ? resolveMediaFile(rawVideoRef, seriesId) : null;
-    const { enrichCuesWithAcousticPitch } = require("../services/pipeline/stages/stage4_analyzeDialogueAudio");
-    const { syncSegmentsWithSpeakerRegistry } = require("../models/speakerRegistry");
-
-    if (resolvedVideoPath && fs.existsSync(resolvedVideoPath)) {
-      await enrichCuesWithAcousticPitch(resolvedVideoPath, segments);
+    if (!resolvedVideoPath || !fs.existsSync(resolvedVideoPath)) {
+      return res.status(400).json({
+        success: false,
+        error: `Episode source media not found; cannot scan dialogue audio: ${rawVideoRef || "missing video path"}`,
+      });
     }
 
-    const syncRes = syncSegmentsWithSpeakerRegistry(segments, {}, seriesMeta.seriesSpeakerMap || {});
-    const updatedSegments = syncRes.segments || segments;
+    const rawCleanAudioRef = ep.cleanBgmPath || ep.bgmAudioUrl || null;
+    const resolvedCleanAudioPath = rawCleanAudioRef
+      ? resolveMediaFile(rawCleanAudioRef, seriesId)
+      : null;
+    const explicitVocalsPath = ep.vocalsPath
+      ? resolveMediaFile(ep.vocalsPath, seriesId)
+      : null;
+    const vocalsPath = explicitVocalsPath || (resolvedCleanAudioPath
+      ? path.join(path.dirname(resolvedCleanAudioPath), "vocals.wav")
+      : null);
+    const geminiKeys = extractAllGeminiKeys();
+    let geminiClient = null;
+    let geminiClientError = null;
+    if (geminiKeys.length > 0) {
+      try {
+        geminiClient = createSmartGenAIClient(geminiKeys.join(","));
+      } catch (error) {
+        console.warn("[RescanEpisodeGender] Gemini fallback client unavailable; continuing with acoustic-only results.", error.message);
+        geminiClientError = "Gemini fallback could not initialize; check the API key and model settings.";
+      }
+    }
+    const scanResult = await scanEpisodeGender(resolvedVideoPath, segments, {
+      vocalsPath,
+      geminiClient,
+      model: process.env.GEMINI_MODEL,
+    });
+    const geminiFallbackWarning = scanResult.geminiFallbackError || geminiClientError;
+    if (scanResult.maleCueCount + scanResult.femaleCueCount === 0) {
+      return res.status(422).json({
+        success: false,
+        error: `No confident voice gender could be detected from episode audio (${scanResult.unclassifiedCueCount} unresolved segments)`,
+        maleCueCount: 0,
+        femaleCueCount: 0,
+        unclassifiedCueCount: scanResult.unclassifiedCueCount,
+        ...(geminiFallbackWarning
+          ? { geminiFallbackWarning }
+          : {}),
+      });
+    }
 
-    const femaleCount = updatedSegments.filter((s) => s.voiceGender === "female" || s.gender === "female" || s.speakerGender === "FEMALE" || String(s.voiceId || s.khmerVoiceId || "").includes("Sreymom")).length;
-    const maleCount = updatedSegments.length - femaleCount;
-
-    await withSeriesMetadataLock(seriesId, () =>
+    let updated = false;
+    const persisted = await withSeriesMetadataLock(seriesId, () =>
       updateSeriesMetadata(seriesId, (freshSeries) => {
         const targetEp = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
-        if (targetEp) {
-          if (!targetEp.scriptData) targetEp.scriptData = {};
-          targetEp.scriptData.segments = updatedSegments;
-          targetEp.scriptSegments = updatedSegments;
-          targetEp.speakerRegistry = syncRes.speakerRegistry || targetEp.speakerRegistry || {};
+        if (!targetEp) return false;
+        if (!targetEp.scriptData) targetEp.scriptData = {};
+        targetEp.scriptData.segments = scanResult.segments;
+        targetEp.scriptData.updatedAt = Date.now();
+        targetEp.scriptSegments = scanResult.segments;
+        targetEp.updatedAt = Date.now();
+        if (scanResult.changedVoiceCount > 0) {
+          targetEp.audioOutdated = true;
           targetEp.isAudioOutdated = true;
-          targetEp.updatedAt = Date.now();
+          targetEp.fullAudioUrl = null;
+          targetEp.fullAudioPath = null;
         }
+        updated = true;
         return freshSeries;
       })
     );
+    if (!persisted || !updated) {
+      throw new Error(`Could not persist gender scan for episode ${episodeId}`);
+    }
 
     res.json({
       success: true,
       episodeId,
-      maleCueCount: maleCount,
-      femaleCueCount: femaleCount,
-      segments: updatedSegments,
+      maleCueCount: scanResult.maleCueCount,
+      femaleCueCount: scanResult.femaleCueCount,
+      unclassifiedCueCount: scanResult.unclassifiedCueCount,
+      changedVoiceCount: scanResult.changedVoiceCount,
+      ...(geminiFallbackWarning
+        ? { geminiFallbackWarning }
+        : {}),
+      segments: scanResult.segments,
     });
   } catch (err) {
     console.error("[RescanEpisodeGender] Error:", err);

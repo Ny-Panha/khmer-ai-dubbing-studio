@@ -22,6 +22,7 @@ const {
   generateBatchSegmentsAudio,
 } = require('../services/ttsService');
 const audioRoutes = require('../routes/audioRoutes');
+const { uploadsDir } = require('../utils/pathUtils');
 const { GENERATION_MODES } = require('../services/pipeline/pipelineTypes');
 
 function buildMockChineseSegments(count, offset = 0) {
@@ -429,7 +430,7 @@ test('POST /api/generate-audio rejects literal សន្ទនា on single (400
     assert.equal(batchBody.fullAudioUrl, null);
   } finally {
     await new Promise((resolve) => server.close(resolve));
-    fs.rmSync(path.resolve(__dirname, '../uploads/projects/test_placeholder_guard'), { recursive: true, force: true });
+    fs.rmSync(path.join(uploadsDir, 'projects', 'test_placeholder_guard'), { recursive: true, force: true });
   }
 });
 

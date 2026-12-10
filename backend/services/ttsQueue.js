@@ -1,7 +1,7 @@
 'use strict';
 
-const DEFAULT_TTS_CONCURRENCY = 10;
-const MAX_TTS_CONCURRENCY = 12;
+const DEFAULT_TTS_CONCURRENCY = 3;
+const MAX_TTS_CONCURRENCY = 3;
 
 function getConfiguredTtsConcurrency() {
   const configured = process.env.TTS_CONCURRENCY ?? process.env.EDGE_TTS_CONCURRENCY;
@@ -20,6 +20,7 @@ function createTtsQueue({
   concurrency = DEFAULT_TTS_CONCURRENCY, recoverySuccesses = 3, isNetworkError = () => false,
 } = {}) {
   const pending = [];
+  const activeJobs = new Set();
   const requested = Number(concurrency);
   const maxConcurrency = Number.isFinite(requested) && requested > 0
     ? Math.max(1, Math.min(MAX_TTS_CONCURRENCY, Math.floor(requested)))
@@ -69,6 +70,7 @@ function createTtsQueue({
       // Only this scheduler owns provider slots. A provider that timed out
       // can defer release until its actual socket/process has settled.
       active++;
+      activeJobs.add(job);
       const epoch = pressureEpoch;
       const holds = [];
       const holdUntil = promise => { holds.push(Promise.resolve(promise).catch(() => {})); };
@@ -111,6 +113,7 @@ function createTtsQueue({
         } else finish(job, err);
       }).finally(async () => {
         if (holds.length) await Promise.allSettled(holds);
+        activeJobs.delete(job);
         active--;
         try { onTiming({ interactive: job.interactive, queueMs, providerMs: now() - started, retryCount: job.retries, active, limit, maxConcurrency, rateLimited }); } catch (_) {}
         drain();
@@ -137,7 +140,11 @@ function createTtsQueue({
       drain();
     });
   }
-  return { run, stats: () => ({ active, pending: pending.length, limit, maxConcurrency }) };
+  return {
+    run,
+    stats: () => ({ active, pending: pending.length, limit, maxConcurrency }),
+    hasInteractiveWork: () => Array.from(activeJobs).some(job => job.interactive) || pending.some(job => job.interactive),
+  };
 }
 
 module.exports = { createTtsQueue, getConfiguredTtsConcurrency };

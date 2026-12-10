@@ -116,8 +116,13 @@ describe('Voice Drag Move Persistence & Reload Durability Suite', () => {
     const prePersistIdx = audioRoutesCode.lastIndexOf('await persistSyncedSegmentsToSeriesJson(', syncIdx);
     assert.ok(prePersistIdx > 0 && prePersistIdx < syncIdx, '/sync-audio must persist segments to series.json BEFORE running FFmpeg');
 
-    // TimelineEditor honours all stored lanes (trackRow > 0 || userShifted)
-    assert.ok(editorCode.includes('typeof seg.trackRow === \'number\' && (seg.userShifted || seg.trackRow > 0)'), 'TimelineEditor must honour stored trackRow for VOICE 2+ and userShifted for VOICE 1');
+    // TimelineEditor + timelineUtils honour stored lanes (trackRow >= 0 && userShifted)
+    const timelineUtilsCode = fs.readFileSync(path.join(rootDir, 'frontend/src/utils/timelineUtils.js'), 'utf8');
+    assert.ok(
+      (editorCode.includes('allocateVoiceSegmentRows(') && timelineUtilsCode.includes('typeof seg.trackRow === \'number\' && seg.userShifted')) ||
+      editorCode.includes('typeof seg.trackRow === \'number\' && (seg.userShifted || seg.trackRow > 0)'),
+      'TimelineEditor must honour stored trackRow for VOICE 2+ and userShifted for VOICE 1'
+    );
 
     // flushPendingPersist and lifecycle hooks must be present in useClipOperations
     assert.ok(clipOpsCode.includes('flushPendingPersist'), 'useClipOperations must implement flushPendingPersist');

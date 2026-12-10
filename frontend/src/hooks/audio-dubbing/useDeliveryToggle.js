@@ -3,6 +3,7 @@ import {
   normalizeEffectConfigKey,
   resolveInnerThoughtEffectConfig,
   isVerifiedSegmentAudioForVoice,
+  isFilenameCompatibleWithVoice,
   isPreBakedThoughtAudioRef,
   hasValidReusableAudioForDelivery,
   resolveDryAudioFieldsForOutLoud,
@@ -25,6 +26,12 @@ import {
 
 function stripUrlQuery(url) {
   return url ? String(url).split('?')[0] : '';
+}
+
+function mediaRefsMatchVoice(audio, voiceId) {
+  const mediaRefs = [audio?.audioUrl, audio?.audioPath, audio?.audioFile].filter(Boolean);
+  return mediaRefs.length > 0 &&
+    mediaRefs.every((mediaRef) => isFilenameCompatibleWithVoice(mediaRef, voiceId));
 }
 
 function snapshotCurrentDeliveryVariant(
@@ -233,7 +240,9 @@ function prepareDeliverySwitchContext(targetSeg, newDeliveryType, voiceSettings)
 
 function assertValidDeliveryResponse(regenerated, activeVoiceId) {
   const returnedDelivVoice = firstTruthy(regenerated?.actualVoiceId, regenerated?.voiceId, regenerated?.khmerVoiceId);
-  if (!regenerated || regenerated.voiceMismatch || regenerated.ttsStatus !== 'ready' || returnedDelivVoice !== activeVoiceId) {
+  const mediaMatchesVoice = mediaRefsMatchVoice(regenerated, activeVoiceId);
+  if (!regenerated || regenerated.voiceMismatch || regenerated.ttsStatus !== 'ready' ||
+      returnedDelivVoice !== activeVoiceId || !mediaMatchesVoice) {
     throw new Error(regenerated?.error || `Generated voice (${returnedDelivVoice || 'unknown'}) did not match requested voice (${activeVoiceId})`);
   }
   return returnedDelivVoice;
@@ -257,7 +266,7 @@ function buildPendingDeliverySegment(targetSeg, ctx, autoRegen) {
 }
 
 function nextDeliverySeq(seqMap, targetSeg, segIdx) {
-  const segKey = String(firstTruthy(targetSeg._uid, targetSeg.id) ?? segIdx);
+  const segKey = String(targetSeg.id ?? segIdx);
   const currentSeq = (seqMap[segKey] || 0) + 1;
   seqMap[segKey] = currentSeq;
   return { segKey, currentSeq };
@@ -269,6 +278,14 @@ function buildInstantDeliverySegment(targetSeg, resolvedAudio, existingDeliveryV
     : null;
   const effKey = normalizeEffectConfigKey(nextDelivery, audioEffect, effCfg);
   const nextUrl = resolvedAudio.audioUrl || targetSeg.audioUrl;
+  const nextMedia = {
+    audioUrl: nextUrl,
+    audioPath: resolvedAudio.audioPath ?? targetSeg.audioPath,
+    audioFile: resolvedAudio.audioFile ?? targetSeg.audioFile,
+  };
+  if (!mediaRefsMatchVoice(nextMedia, ctx.activeVoiceId)) {
+    throw new Error(`Reusable audio does not match requested voice (${ctx.activeVoiceId})`);
+  }
   const entry = buildCommittedVariantEntry(
     {
       audioFile: resolvedAudio.audioFile ?? targetSeg.audioFile,
@@ -330,6 +347,7 @@ export function useDeliveryToggle({
   seriesId,
   episodeId,
   segmentRegenSeqRef,
+  segmentVoiceAbortRef,
   setAudioGenerated,
   setFullAudioUrl,
   setFullAudioPath,
@@ -424,6 +442,7 @@ export function useDeliveryToggle({
     audioEffect,
     currentKhmerText,
     existingDeliveryVariants,
+    controller,
   }) => {
     try {
       const regenerated = await retryEditedClipTts(
@@ -442,6 +461,7 @@ export function useDeliveryToggle({
               videoId: getVideoId(),
               episodeId,
               seriesId,
+              signal: controller.signal,
             }
           ),
         { isCurrent: () => segmentRegenSeqRef.current[segKey] === currentSeq }
@@ -513,6 +533,10 @@ export function useDeliveryToggle({
           : prev
       ));
       return null;
+    } finally {
+      if (segmentVoiceAbortRef.current[segKey] === controller) {
+        delete segmentVoiceAbortRef.current[segKey];
+      }
     }
   };
 
@@ -594,6 +618,10 @@ export function useDeliveryToggle({
     const hasAudioOrNoRegen = Boolean(firstTruthy(targetSeg.audioUrl, targetSeg.audioPath, targetSeg.rawAudioPath) || !autoRegen);
     if (ctx.currentDelivery === ctx.nextDelivery && hasAudioOrNoRegen) return targetSeg;
 
+    const { segKey, currentSeq } = nextDeliverySeq(segmentRegenSeqRef.current, targetSeg, segIdx);
+    segmentVoiceAbortRef.current[segKey]?.abort();
+    delete segmentVoiceAbortRef.current[segKey];
+
     const cachedTargetVariant = ctx.existingDeliveryVariants[ctx.nextDelivery];
     const isLocalDeliveryHit = isVerifiedDeliveryCacheHit(cachedTargetVariant, {
       currentKhmerText: ctx.currentKhmerText,
@@ -603,9 +631,7 @@ export function useDeliveryToggle({
       nextDelivery: ctx.nextDelivery,
       audioEffect: ctx.audioEffect,
       effectConfig: targetSeg.effectConfig || null,
-    });
-    const { segKey, currentSeq } = nextDeliverySeq(segmentRegenSeqRef.current, targetSeg, segIdx);
-
+    }) && mediaRefsMatchVoice(cachedTargetVariant, ctx.activeVoiceId);
     if (isLocalDeliveryHit) {
       return commitDeliveryCacheHit(targetSeg, segIdx, cachedTargetVariant, ctx);
     }
@@ -613,7 +639,7 @@ export function useDeliveryToggle({
     // 0ms Instant Toggle when valid audio already exists for current voice & text (zero Edge-TTS API call, zero generating spinner)
     if (hasValidReusableAudioForDelivery(targetSeg, { activeVoiceId: ctx.activeVoiceId, currentKhmerText: ctx.currentKhmerText })) {
       const reusableAudio = resolveInstantReusableAudio(targetSeg, ctx);
-      if (reusableAudio && reusableAudio.audioUrl) {
+      if (reusableAudio && reusableAudio.audioUrl && mediaRefsMatchVoice(reusableAudio, ctx.activeVoiceId)) {
         const committedSeg = buildInstantDeliverySegment(
           targetSeg,
           reusableAudio,
@@ -645,7 +671,9 @@ export function useDeliveryToggle({
     });
 
     if (!autoRegen || !ctx.currentKhmerText) return updatedSeg;
-    return runDeliveryRegen({ targetSeg, updatedSeg, segIdx, segKey, currentSeq, ...ctx });
+    const controller = new AbortController();
+    segmentVoiceAbortRef.current[segKey] = controller;
+    return runDeliveryRegen({ targetSeg, updatedSeg, segIdx, segKey, currentSeq, controller, ...ctx });
   };
 
   return {

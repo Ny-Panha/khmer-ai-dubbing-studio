@@ -30,6 +30,7 @@ const {
 } = require("../services/geminiModelCatalog");
 const { CASCADE_MODELS } = require("../services/pipeline");
 const { DEFAULT_MODELS } = require("../services/geminiService");
+const { ensureMp4Faststart } = require("../services/mp4Faststart");
 const {
   readGlobalLogoSettings,
   writeGlobalLogoSettings,
@@ -557,13 +558,17 @@ router.post("/upload", (req, res) => {
           fs.unlinkSync(req.file.path);
         } catch {}
       }
+      if (ext === ".mp4") {
+        await ensureMp4Faststart(targetFilePath);
+      }
 
       const relVideoPath = isEpisode
         ? `projects/${cleanSeries}/episodes/${cleanEpisode}/video/${targetFileName}`
         : `projects/${cleanName}/video/${targetFileName}`;
       const videoUrl = `/uploads/${relVideoPath}`;
       const fileHash = await getFileSha256(targetFilePath);
-      console.log(`[Upload] Drama Project: ${cleanSeries}${isEpisode ? ` [Episode: ${cleanEpisode}]` : ""}, Title: ${safeDisplayTitle}, File: ${targetFileName}, Size: ${(req.file.size / (1024 * 1024)).toFixed(2)} MB, SHA-256: ${fileHash}`);
+      const storedFileSize = fs.statSync(targetFilePath).size;
+      console.log(`[Upload] Drama Project: ${cleanSeries}${isEpisode ? ` [Episode: ${cleanEpisode}]` : ""}, Title: ${safeDisplayTitle}, File: ${targetFileName}, Size: ${(storedFileSize / (1024 * 1024)).toFixed(2)} MB, SHA-256: ${fileHash}`);
 
       res.json({
         success: true,
@@ -578,8 +583,8 @@ router.post("/upload", (req, res) => {
         originalFilename: safeOriginalFilename,
         displayTitle: safeDisplayTitle,
         storageFilename: targetFileName,
-        size: (req.file.size / (1024 * 1024)).toFixed(1) + " MB",
-        sizeBytes: req.file.size,
+        size: (storedFileSize / (1024 * 1024)).toFixed(1) + " MB",
+        sizeBytes: storedFileSize,
         sha256: fileHash,
       });
     } catch (saveErr) {

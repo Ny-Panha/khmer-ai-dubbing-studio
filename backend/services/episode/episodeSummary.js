@@ -55,7 +55,19 @@ function computeAutoFitReadiness(ep, segments) {
 
 function getSourceText(seg) {
   return String(
-    firstTruthy(seg.originalChineseText, seg.chineseText, seg.originalText, seg.original, seg.spokenAudioText, '')
+    firstTruthy(
+      seg.originalChineseText,
+      seg.chineseText,
+      seg.originalText,
+      seg.original,
+      seg.spokenAudioText,
+      seg.originalKhmerText,
+      seg.textKh,
+      seg.khmerTranslatedText,
+      seg.khmerText,
+      seg.khmer,
+      ''
+    )
   ).trim();
 }
 
@@ -64,13 +76,14 @@ function computeCompactReadiness(segments) {
   if (translatable.length === 0) return false;
   return translatable.every((s) => {
     const source = getSourceText(s);
-    const text = String(firstTruthy(s.khmerTranslatedText, s.khmerText, s.khmer, ''));
+    const text = String(firstTruthy(s.textKh, s.khmerTranslatedText, s.khmerText, s.khmer, ''));
+    const validationSource = /[\u3400-\u9fff]/u.test(source) ? source : '';
     return (
-      s.compactReviewVersion === 'v10_context_fidelity' &&
+      s.compactReviewVersion === 'v11_surgical_polish' &&
       s.compactReviewedSource === source &&
-      s.compactReviewedText === text &&
+      s.compactReviewedText === text.normalize('NFC').replace(/\s+/g, ' ').trim() &&
       Boolean(text.trim()) &&
-      validateKhmerAcknowledgment(text, source, s).valid
+      validateKhmerAcknowledgment(text, validationSource, s).valid
     );
   });
 }

@@ -2,9 +2,10 @@ import {
   findLeadingSilenceFromChannels,
   normalizeKhmerVolume,
   resolveSegmentAudioUrl,
-  getSegmentRelativePlaybackRate,
+  getSegmentRelativePlaybackRateForSegment,
   resolveSegmentTimelineEndBound,
   buildNextSpokenSegmentStartMap,
+  isSegmentVoiceSwitching,
 } from './audioSyncUtils.js';
 import { isSegmentMuted } from './canonicalSchemas.js';
 import {
@@ -573,6 +574,8 @@ export class AudioBufferLRUCache {
     this.maxConcurrent = Math.max(1, Number(maxConcurrent) || DEFAULT_MAX_CONCURRENT_DECODES);
     this.cache = new Map(); // url -> { buffer, lastUsedMs, leadSkipSec }
     this.inflight = new Map();
+    this.loadTokens = new Map();
+    this.activeLoads = new Set();
     this.failedAt = new Map(); // url -> timestamp ms for short failure backoff
     this.controller = new AbortController();
   }
@@ -623,7 +626,7 @@ export class AudioBufferLRUCache {
 
     // Share the decode cap across playback, idle pre-warm, and variant preload callers.
     const limit = this.maxConcurrent;
-    if (this.inflight.size >= limit) return null;
+    if (this.activeLoads.size >= limit) return null;
 
     const lastFail = this.failedAt.get(url);
     const retryDelayMs = priority ? 500 : 2000;
@@ -631,7 +634,11 @@ export class AudioBufferLRUCache {
       return null;
     }
 
-    const { signal } = this.controller;
+    const globalSignal = this.controller.signal;
+    const loadToken = { controller: new AbortController(), invalidated: false };
+    const abortOnClear = () => loadToken.controller.abort();
+    globalSignal.addEventListener('abort', abortOnClear, { once: true });
+    const { signal } = loadToken.controller;
     const promise = (async () => {
       try {
         const response = await fetch(url, { cache: 'default', signal });
@@ -639,9 +646,9 @@ export class AudioBufferLRUCache {
           throw new Error(`HTTP ${response.status} loading ${url}`);
         }
         const arrayBuffer = await response.arrayBuffer();
-        if (signal.aborted) return null;
+        if (signal.aborted || loadToken.invalidated) return null;
         const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
-        if (signal.aborted) return null;
+        if (signal.aborted || loadToken.invalidated || this.loadTokens.get(url) !== loadToken) return null;
 
         // Compute leading silence from decoded PCM channels
         const channels = [];
@@ -654,7 +661,7 @@ export class AudioBufferLRUCache {
         this.set(url, audioBuffer, leadSkipSec);
         return this.get(url);
       } catch (err) {
-        if (!signal.aborted) {
+        if (!signal.aborted && !loadToken.invalidated) {
           this.failedAt.set(url, performance.now());
           if (err?.name !== 'AbortError') {
             console.warn('[WebAudioScheduler] loadAndDecode failed:', url, err?.message || err);
@@ -662,10 +669,15 @@ export class AudioBufferLRUCache {
         }
         return null;
       } finally {
+        globalSignal.removeEventListener('abort', abortOnClear);
+        this.activeLoads.delete(loadToken);
         if (this.inflight.get(url) === promise) this.inflight.delete(url);
+        if (this.loadTokens.get(url) === loadToken) this.loadTokens.delete(url);
       }
     })();
 
+    this.loadTokens.set(url, loadToken);
+    this.activeLoads.add(loadToken);
     this.inflight.set(url, promise);
     return promise;
   }
@@ -673,20 +685,24 @@ export class AudioBufferLRUCache {
   evictByUrl(url) {
     if (!url || typeof url !== 'string') return;
     const baseUrl = url.split('?')[0];
-    for (const key of Array.from(this.cache.keys())) {
-      if (key === url || (baseUrl && key.split('?')[0] === baseUrl)) {
-        this.cache.delete(key);
+    const matchesUrl = (key) => key === url || (baseUrl && key.split('?')[0] === baseUrl);
+    const keys = new Set([
+      url,
+      ...Array.from(this.cache.keys()).filter(matchesUrl),
+      ...Array.from(this.inflight.keys()).filter(matchesUrl),
+      ...Array.from(this.failedAt.keys()).filter(matchesUrl),
+      ...Array.from(this.loadTokens.keys()).filter(matchesUrl),
+    ]);
+    for (const key of keys) {
+      const loadToken = this.loadTokens.get(key);
+      if (loadToken) {
+        loadToken.invalidated = true;
+        loadToken.controller.abort();
       }
-    }
-    for (const key of Array.from(this.inflight.keys())) {
-      if (key === url || (baseUrl && key.split('?')[0] === baseUrl)) {
-        this.inflight.delete(key);
-      }
-    }
-    for (const key of Array.from(this.failedAt.keys())) {
-      if (key === url || (baseUrl && key.split('?')[0] === baseUrl)) {
-        this.failedAt.delete(key);
-      }
+      this.loadTokens.delete(key);
+      this.inflight.delete(key);
+      this.cache.delete(key);
+      this.failedAt.delete(key);
     }
   }
 
@@ -694,6 +710,7 @@ export class AudioBufferLRUCache {
     this.controller.abort();
     this.controller = new AbortController();
     this.inflight.clear();
+    this.loadTokens.clear();
     this.failedAt.clear();
   }
 
@@ -765,6 +782,22 @@ function stopScheduledNodeItem(item) {
   }
 }
 
+function retireCompletedNodeItem(item) {
+  if (!item) return;
+  if (!item.useRealtimeReverb || !item.effectChain) {
+    stopScheduledNodeItem(item);
+    return;
+  }
+  try { item.sourceNode?.disconnect(); } catch (_err) {}
+  const timer = setTimeout(() => {
+    try {
+      item.gainNode?.disconnect();
+      item.effectChain?.disconnect();
+    } catch (_err) {}
+  }, 380);
+  if (typeof timer?.unref === 'function') timer.unref();
+}
+
 function getSegmentWindowBounds(seg) {
   const start = (typeof seg?.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
     ? seg.audioStartSec
@@ -781,7 +814,7 @@ function getSegmentWindowBounds(seg) {
 }
 
 function isSegmentAudioOutdated(seg) {
-  return Boolean(seg && !seg.isVoiceSwitching && (seg.audioOutdated === true || seg.ttsStatus === 'outdated'));
+  return Boolean(seg && (isSegmentVoiceSwitching(seg) || seg.audioOutdated === true || seg.ttsStatus === 'outdated'));
 }
 
 function collectPreloadCandidates(segments, now, lookaheadSec, maxClips, { seriesId = null, episodeId = null } = {}) {
@@ -1397,7 +1430,7 @@ export class WebAudioScheduler {
     // Scale lookahead and drift tolerance with playbackRate so 3x/4x frame steps (125-166ms/frame)
     // never exceed a fixed 90ms threshold and repeatedly stop/restart the same voice clip.
     const effectiveLookahead = Math.min(10, Math.max(lookaheadSec, 2.0 * effectiveRate));
-    const driftThresholdSec = Math.max(0.11, 0.11 * effectiveRate);
+    const driftThresholdSec = Math.max(0.28, 0.25 * effectiveRate);
 
     this.setMasterVolume(khmerVolume, isKhmerMuted);
     // masterGain already applies khmerVolume (0..2.0); per-segment gainNode applies smooth crossfade envelopes (0.0..1.0)
@@ -1417,9 +1450,7 @@ export class WebAudioScheduler {
           ? seg.audioStartSec
           : (typeof seg.startSec === 'number' && !isNaN(seg.startSec) ? seg.startSec : 0);
         const sUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
-        const sourceSpeed = Number(seg.audioFileSpeed || seg.appliedSpeed || 1.0);
-        const requestedSpeed = (seg.speed === 'normal' || !seg.speed) ? sourceSpeed : Number(seg.speed);
-        const segmentRate = getSegmentRelativePlaybackRate(requestedSpeed, sourceSpeed);
+        const segmentRate = getSegmentRelativePlaybackRateForSegment(seg);
         const rawDur = (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
           ? seg.finalAudioDuration
           : ((typeof seg.audioDurationSec === 'number' && !isNaN(seg.audioDurationSec))
@@ -1570,10 +1601,10 @@ export class WebAudioScheduler {
           }
         : rawCrossfadePlan;
 
-      // Once clip has faded completely to 0% or finished playing, stop cleanly
+      // Once clip has faded completely to 0% or finished playing, retire cleanly (preserving reverb tail)
       if (timelineNow >= playbackEnd) {
         if (this.scheduledNodes.has(segKey)) {
-          stopScheduledNodeItem(this.scheduledNodes.get(segKey));
+          retireCompletedNodeItem(this.scheduledNodes.get(segKey));
           this.scheduledNodes.delete(segKey);
         }
         continue;

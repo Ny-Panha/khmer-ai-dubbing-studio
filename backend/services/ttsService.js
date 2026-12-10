@@ -1,10 +1,16 @@
 const fs = require("fs");
 const path = require("path");
+const os = require("os");
 const https = require("https");
 const { spawn, spawnSync } = require("child_process");
 const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
 const crypto = require("crypto");
 const { createTtsQueue, getConfiguredTtsConcurrency } = require("./ttsQueue");
+const {
+  getCachedPhrase,
+  copyCachedPhraseToTarget,
+  saveCachedPhrase,
+} = require("./ttsPhraseCache");
 const { runPythonEdgeTts } = require("./pythonEdgeTts");
 const { createTtsTempWorkspace } = require("../utils/uploadWorkspace");
 const {
@@ -232,6 +238,158 @@ function writeSharedTrimmedTtsCache({
   }
 }
 
+const pendingVoiceBankMirrors = new Map();
+const voiceBankMirrorQueue = [];
+let voiceBankMirrorActive = false;
+let voiceBankMirrorWakeTimer = null;
+let voiceBankMirrorNextAt = 0;
+let activeInteractiveSegmentRequests = 0;
+
+function getOppositeVoiceId(voiceId) {
+  if (voiceId === "km-KH-PisethNeural") return "km-KH-SreymomNeural";
+  if (voiceId === "km-KH-SreymomNeural") return "km-KH-PisethNeural";
+  return null;
+}
+
+async function synthesizeVoiceBankMirror({ text, oppositeVoice, rate, pitch, mirrorKey, options }) {
+  const bankOptions = options.voiceBankDir ? { bankDir: options.voiceBankDir } : {};
+  if (await getCachedPhrase(text, oppositeVoice, rate, pitch, bankOptions)) return null;
+  const tempPath = path.join(os.tmpdir(), `tts_voice_bank_mirror_${mirrorKey}.mp3`);
+  try {
+    await synthesizeWithEdgeNeural(text, oppositeVoice, tempPath, rate, pitch, {
+      batch: true,
+      interactive: false,
+    });
+    await trimTtsSilence(tempPath, {
+      leadInCushionSec: DEFAULT_LEAD_IN_CUSHION_SEC,
+      leadOutCushionSec: DEFAULT_LEAD_OUT_CUSHION_SEC,
+      microFadeMs: 8,
+    });
+    const baseDurationSec = await getMediaDuration(tempPath);
+    return await saveCachedPhrase({
+      sourcePath: tempPath,
+      text,
+      voiceId: oppositeVoice,
+      rate,
+      pitch,
+      baseDurationSec,
+      ...bankOptions,
+    });
+  } finally {
+    await fs.promises.unlink(tempPath).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+  }
+}
+
+function scheduleVoiceBankMirrorDrain(delayMs = 0) {
+  if (voiceBankMirrorWakeTimer || !voiceBankMirrorQueue.length) return;
+  voiceBankMirrorWakeTimer = setTimeout(() => {
+    voiceBankMirrorWakeTimer = null;
+    drainVoiceBankMirrorQueue();
+  }, delayMs);
+}
+
+function drainVoiceBankMirrorQueue() {
+  if (voiceBankMirrorActive || !voiceBankMirrorQueue.length) return;
+  if (Date.now() < voiceBankMirrorNextAt) {
+    scheduleVoiceBankMirrorDrain(voiceBankMirrorNextAt - Date.now());
+    return;
+  }
+  if (activeInteractiveSegmentRequests > 0 || edgeQueue.hasInteractiveWork()) {
+    scheduleVoiceBankMirrorDrain(500);
+    return;
+  }
+  const job = voiceBankMirrorQueue.shift();
+  voiceBankMirrorActive = true;
+  synthesizeVoiceBankMirror(job).then(job.resolve, job.reject).finally(() => {
+    pendingVoiceBankMirrors.delete(job.mirrorKey);
+    voiceBankMirrorActive = false;
+    voiceBankMirrorNextAt = Date.now() + 300;
+    scheduleVoiceBankMirrorDrain(300);
+  });
+}
+
+function queueVoiceBankMirror(text, voiceId, pitch = "+0Hz", options = {}) {
+  const oppositeVoice = voiceId === "km-KH-PisethNeural"
+    ? "km-KH-SreymomNeural"
+    : (voiceId === "km-KH-SreymomNeural" ? "km-KH-PisethNeural" : null);
+  if (!oppositeVoice) return Promise.resolve(null);
+
+  const rate = options.rate || "+0%";
+  const mirrorKey = `${computeSharedTrimmedCacheHash(text, oppositeVoice, pitch, rate)}`;
+  const existing = pendingVoiceBankMirrors.get(mirrorKey);
+  if (existing) return existing.promise;
+
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  const job = { text, oppositeVoice, rate, pitch, mirrorKey, options, resolve, reject, promise };
+  pendingVoiceBankMirrors.set(mirrorKey, job);
+  voiceBankMirrorQueue.push(job);
+  setImmediate(drainVoiceBankMirrorQueue);
+  return promise;
+}
+
+function isVoiceBankAutoMirrorEnabled(env = process.env) {
+  if (env.NODE_ENV === "test" || env.NODE_TEST_CONTEXT) return false;
+  return String(env.TTS_VOICE_BANK_MIRROR_BOTH ?? "true").trim().toLowerCase() !== "false";
+}
+
+function scheduleVoiceBankMirror(text, voiceId, pitch, options = {}) {
+  if (!isVoiceBankAutoMirrorEnabled()) return;
+  queueVoiceBankMirror(text, voiceId, pitch, options).catch((error) => {
+    const oppositeVoice = getOppositeVoiceId(voiceId);
+    console.warn(`[VoiceBank] mirror failed (${oppositeVoice}): ${error.message}`);
+  });
+}
+
+async function restoreVoiceBankPhrase({
+  text,
+  voiceId,
+  pitch,
+  textHash,
+  targetPath,
+  measureDuration,
+  options = {},
+}) {
+  const startedAt = Date.now();
+  const bankOptions = options.voiceBankDir ? { bankDir: options.voiceBankDir } : {};
+  const bankAudioPath = await getCachedPhrase(text, voiceId, "+0%", pitch, bankOptions);
+  if (!bankAudioPath) return null;
+
+  await copyCachedPhraseToTarget(bankAudioPath, targetPath);
+  let bankMetadata = {};
+  try {
+    bankMetadata = JSON.parse(await fs.promises.readFile(bankAudioPath.replace(/\.mp3$/i, ".json"), "utf8"));
+  } catch (error) {
+    if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+  }
+  const baseDurationSec = Number(bankMetadata.baseDurationSec) > 0
+    ? Number(bankMetadata.baseDurationSec)
+    : await measureDuration(targetPath);
+  writeAudioProvenance(targetPath, {
+    voiceId,
+    actualVoiceId: voiceId,
+    rawVoiceId: voiceId,
+    text,
+    textHash,
+    pitch,
+    rate: "+0%",
+    originalSpeed: 1.0,
+    appliedSpeed: 1.0,
+    speedCacheMode: "raw",
+    deliveryType: "out_loud",
+    audioEffect: "none",
+    effectConfigKey: "clean",
+    audioDurationSec: baseDurationSec,
+  });
+  return { elapsedMs: Date.now() - startedAt };
+}
+
 const PROVENANCE_VERSION = 2;
 const KNOWN_VOICE_IDS = ["km-KH-PisethNeural", "km-KH-SreymomNeural", "google-km-standard"];
 
@@ -248,7 +406,7 @@ function buildEffectConfigKey(deliveryType = "out_loud", audioEffect = "none", e
   if (deliveryType !== "inner_thought") return "clean";
   const eff = audioEffect || "inner_thought_reverb";
   const cfg = resolveInnerThoughtEffectConfig(effectConfig);
-  return `${eff}_${cfg.inGain}_${cfg.outGain}_${cfg.delays}_${cfg.decays}`;
+  return `${eff}_v2_${cfg.inGain}_${cfg.outGain}_${cfg.delays}_${cfg.decays}`;
 }
 
 function getProvenanceSidecarPath(audioFilePath) {
@@ -895,7 +1053,7 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
   if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
   const isBatch = options.batch === true;
   const primaryBudgetMs = Number(options.interactiveBudgetMs) || (options.interactive === true || isBatch ? 3500 : 5000);
-  const fallbackTimeoutMs = isBatch ? 12000 : 7000;
+  const fallbackTimeoutMs = 7000;
   const hasPythonFallback = isEdgeTtsCliAvailable();
 
   // In Batch mode, go straight to the warm Persistent Python edge-tts worker (consistent ~1.0s/clip,
@@ -907,7 +1065,7 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
         ...options,
         pythonMaxAttempts: isBatch ? 1 : 2,
         pythonPerAttemptMs: fallbackTimeoutMs,
-        pythonBudgetMs: isBatch ? fallbackTimeoutMs + 2500 : 14500,
+        pythonBudgetMs: isBatch ? fallbackTimeoutMs + 1000 : 8000,
       });
     } catch (pyErr) {
       const normalizedPy = normalizeEdgeError(pyErr);
@@ -953,7 +1111,7 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
           ...options,
           pythonMaxAttempts: 1,
           pythonPerAttemptMs: fallbackTimeoutMs,
-          pythonBudgetMs: fallbackTimeoutMs + 1500,
+          pythonBudgetMs: fallbackTimeoutMs + 1000,
         });
       } catch (pyErr) {
         throw normalizeEdgeError(pyErr);
@@ -985,7 +1143,7 @@ async function synthesizeInteractivePreferred(text, voiceId, outputPath, rate, p
           ...options,
           pythonMaxAttempts: 1,
           pythonPerAttemptMs: fallbackTimeoutMs,
-          pythonBudgetMs: fallbackTimeoutMs + 1500,
+          pythonBudgetMs: fallbackTimeoutMs + 1000,
         });
       } catch (fallbackError) {
         throw normalizeEdgeError(fallbackError);
@@ -1015,9 +1173,9 @@ async function synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, p
   if (edgeTtsRateLimitCooldownUntil > Date.now()) throw createEdgeCooldownError();
   const { tempPath, cleanup } = createTtsTempWorkspace(outputPath);
   const isBatch = options.batch === true;
-  const perAttemptCapMs = Number(options.pythonPerAttemptMs) || (isBatch ? 12000 : 5000);
+  const perAttemptCapMs = Number(options.pythonPerAttemptMs) || 7000;
   const maxAttempts = Number(options.pythonMaxAttempts) || (isBatch ? 3 : 2);
-  const totalBudgetMs = Number(options.pythonBudgetMs) || (isBatch ? 40000 : 14500);
+  const totalBudgetMs = Number(options.pythonBudgetMs) || 8000;
   const startedAt = Date.now();
   try {
     let attemptText = text;
@@ -1099,7 +1257,7 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
         const providerOptions = {
           ...options,
           holdUntil,
-          ...(isBatch ? { pythonMaxAttempts: 1, pythonBudgetMs: 14500 } : { interactiveBudgetMs: Number(options.interactiveBudgetMs) || 5000 }),
+          ...(isBatch ? { pythonMaxAttempts: 1, pythonBudgetMs: 8000 } : { interactiveBudgetMs: Number(options.interactiveBudgetMs) || 5000 }),
         };
         const result = await synthesizeInteractivePreferred(turnText, voiceId, outputPath, rate, pitch, providerOptions);
         if (edgeTtsRateLimitCooldownUntil <= started) edgeRateLimitStreak = 0;
@@ -1334,7 +1492,7 @@ function hasUnresolvedCharacterVoiceConflict(segment, options = {}) {
   return Boolean(segment?.characterVoiceConflict && !options.forceVoice && !segment.userOverridden && !segment.manualCharacterOverridden && !segment.voiceOverride && segment.voiceAssignmentSource !== 'manual');
 }
 
-async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
+async function generateSingleSegmentAudioInternal(segment, uploadsDir, options = {}) {
   if (shouldSkipNonSpeechTts(segment)) return markNonSpeechSkipped(segment);
   if (hasUnresolvedCharacterVoiceConflict(segment, options)) {
     const err = new Error('Character voice conflict: verify the speaker or select the voice manually before re-TTS');
@@ -1485,14 +1643,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
 
   const rawStartSec = Number(segment.startSeconds ?? segment.startSec ?? parseTimeToSec(segment.start, 0));
   const preserveTrimFields = options.preserveTrim === true || (!options.forceRegen && options.preserveTrim !== false);
-  const preservedShiftedStart = (
-    preserveTrimFields &&
-    (segment.userShifted || segment.audioTrimmed || segment.userTrimmed) &&
-    typeof segment.audioStartSec === "number" &&
-    Number.isFinite(segment.audioStartSec)
-  )
-    ? segment.audioStartSec
-    : rawStartSec;
+  const preservedShiftedStart = resolvePreservedAudioStart(segment, preserveTrimFields, rawStartSec);
   const startSec = rawStartSec;
   const endSec = Number(segment.endSeconds ?? segment.endSec ?? parseTimeToSec(segment.end, startSec + 2.5));
 
@@ -1588,10 +1739,10 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
         fileName = path.basename(cacheCandidatePath);
         finalDuration = cachedDur;
         originalDuration = cachedDur;
-        naturalSpeechDuration = (typeof cacheProvMeta?.naturalAudioDuration === "number" && cacheProvMeta.naturalAudioDuration > 0)
-          ? cacheProvMeta.naturalAudioDuration
-          : cachedDur;
         appliedSpeed = Number(cacheProvMeta?.appliedSpeed ?? appliedSpeed);
+        naturalSpeechDuration = (typeof cacheProvMeta?.naturalAudioDuration === "number" && cacheProvMeta.naturalAudioDuration > 0 && (appliedSpeed <= 1.001 || cacheProvMeta.naturalAudioDuration > cachedDur * 1.01))
+          ? cacheProvMeta.naturalAudioDuration
+          : parseFloat((cachedDur * (appliedSpeed > 0 ? appliedSpeed : 1.0)).toFixed(3));
         actualVoiceId = cacheProvMeta?.actualVoiceId || voiceId;
         voiceMatchesRequested = actualVoiceId === voiceId;
         usedCache = true;
@@ -1608,10 +1759,47 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
   const natural1xExpected = { voiceId, textHash, pitch: pitchStr, requireUnscaledBase: true };
 
   // Validate existing natural1xPath against strict provenance; invalidate if contaminated/legacy
+  let voiceBankBaseHit = false;
+  let hasVerifiedNatural1x = false;
   if (fs.existsSync(natural1xPath)) {
     const natCheck = verifyAudioFileProvenance(natural1xPath, natural1xExpected, { uploadsDir });
     if (!natCheck.valid) {
       invalidateContaminatedCacheFile(natural1xPath, `base1x:${natCheck.reason}`);
+    } else {
+      hasVerifiedNatural1x = true;
+    }
+  }
+
+  if (
+    !usedCache &&
+    !hasVerifiedNatural1x &&
+    options.forceRegen !== true &&
+    options.bypassPhraseCache !== true &&
+    (voiceId === "km-KH-PisethNeural" || voiceId === "km-KH-SreymomNeural")
+  ) {
+    try {
+      const restored = await restoreVoiceBankPhrase({
+        text: textToSpeak,
+        voiceId,
+        pitch: pitchStr,
+        textHash,
+        targetPath: natural1xPath,
+        measureDuration,
+        options,
+      });
+      if (restored) {
+        voiceBankBaseHit = true;
+        scheduleVoiceBankMirror(textToSpeak, voiceId, pitchStr, options);
+        if (timing) {
+          timing.voiceBankHit = true;
+          timing.voiceBankHitMs = restored.elapsedMs;
+          timing.cacheHit = true;
+        }
+        console.log(`[VoiceBank] HIT (${restored.elapsedMs}ms)`);
+      }
+    } catch (error) {
+      invalidateContaminatedCacheFile(natural1xPath, "voice_bank_restore_failed");
+      console.warn(`[VoiceBank] lookup/copy failed; continuing with synthesis (${error.message})`);
     }
   }
 
@@ -1768,11 +1956,13 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
         voiceMatchesRequested = actualVoiceId === voiceId;
 
         // Strip Edge TTS ~200ms leading & ~800ms trailing dead silence immediately after synthesis (45ms lead-in cushion protects Khmer aspirated consonants)
+        let thoughtTrimSucceeded = true;
         if (fs.existsSync(rawFilePath)) {
           const trimStartMs = Date.now();
           try {
             await trimTtsSilence(rawFilePath, { leadInCushionSec: DEFAULT_LEAD_IN_CUSHION_SEC, leadOutCushionSec: DEFAULT_LEAD_OUT_CUSHION_SEC, microFadeMs: 8 });
           } catch (trimErr) {
+            thoughtTrimSucceeded = false;
             console.warn(`[TTSService] ⚠️ trimTtsSilence warning (thought raw): ${trimErr.message}`);
           } finally {
             if (timing) timing.trimMs = (timing.trimMs || 0) + (Date.now() - trimStartMs);
@@ -1791,6 +1981,22 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
             audioDurationSec: natThoughtDur || null,
             sharedCacheDir: resolveSharedTtsCacheDir(uploadsDir, options),
           });
+          if (thoughtTrimSucceeded) {
+            try {
+              const bankPath = await saveCachedPhrase({
+                sourcePath: rawFilePath,
+                text: textToSpeak,
+                voiceId,
+                rate: "+0%",
+                pitch: pitchStr,
+                baseDurationSec: natThoughtDur,
+                ...(options.voiceBankDir ? { bankDir: options.voiceBankDir } : {}),
+              });
+              if (bankPath) scheduleVoiceBankMirror(textToSpeak, voiceId, pitchStr, options);
+            } catch (error) {
+              console.warn(`[VoiceBank] save failed; continuing without persistent cache (${error.message})`);
+            }
+          }
           try {
             fs.copyFileSync(rawFilePath, natural1xPath);
             writeAudioProvenance(natural1xPath, {
@@ -1976,6 +2182,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
         const combinedSafeSlotTarget = canCombineStretch
           ? Math.max(0.20, parseFloat((availableSlotDuration - 0.100).toFixed(3)))
           : 0;
+        let trimSucceeded = true;
         const trimStartMs = Date.now();
         try {
           const trimRes = await trimTtsSilence(outputPath, {
@@ -1994,6 +2201,7 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
             combinedStretchRes = trimRes;
           }
         } catch (trimErr) {
+          trimSucceeded = false;
           console.warn(`[TTSService] ⚠️ trimTtsSilence warning: ${trimErr.message}`);
         } finally {
           if (timing) timing.trimMs = (timing.trimMs || 0) + (Date.now() - trimStartMs);
@@ -2014,6 +2222,22 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
             audioDurationSec: natOutDur || null,
             sharedCacheDir: resolveSharedTtsCacheDir(uploadsDir, options),
           });
+          if (trimSucceeded) {
+            try {
+              const bankPath = await saveCachedPhrase({
+                sourcePath: natSourceForCache,
+                text: textToSpeak,
+                voiceId,
+                rate: "+0%",
+                pitch: pitchStr,
+                baseDurationSec: natOutDur,
+                ...(options.voiceBankDir ? { bankDir: options.voiceBankDir } : {}),
+              });
+              if (bankPath) scheduleVoiceBankMirror(textToSpeak, voiceId, pitchStr, options);
+            } catch (error) {
+              console.warn(`[VoiceBank] save failed; continuing without persistent cache (${error.message})`);
+            }
+          }
           try {
             if (natSourceForCache !== natural1xPath) {
               fs.copyFileSync(natSourceForCache, natural1xPath);
@@ -2492,6 +2716,9 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
     audioPath: voiceMatchesRequested ? outputPath : null,
     audioUrl: calculatedAudioUrl,
     naturalAudioDuration: naturalSpeechDuration,
+    baseAudioDurationSec: Number.isFinite(Number(naturalSpeechDuration)) && Number(naturalSpeechDuration) > 0
+      ? Number(naturalSpeechDuration)
+      : segment.baseAudioDurationSec,
     originalAudioDuration: originalDuration,
     rawAudioDur: finalDuration,
     sourceSpeechDuration: sourceSpeechDuration,
@@ -2533,9 +2760,26 @@ async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
       : { error: `Requested voice ${voiceId} fell back to mismatched voice ${actualVoiceId}`, _failed: true }),
     voiceAudioVariants: updatedVariants,
     deliveryVariants: updatedDeliveryVariants,
-    _wasNewlySynthesized: voiceMatchesRequested && !usedCache,
+    _wasNewlySynthesized: voiceMatchesRequested && !usedCache && !voiceBankBaseHit,
     _provenanceVerified: Boolean(voiceMatchesRequested),
   };
+}
+
+async function generateSingleSegmentAudio(segment, uploadsDir, options = {}) {
+  const isInteractiveRequest = options.batch !== true;
+  if (isInteractiveRequest) activeInteractiveSegmentRequests++;
+  try {
+    return await generateSingleSegmentAudioInternal(segment, uploadsDir, options);
+  } finally {
+    if (isInteractiveRequest) {
+      activeInteractiveSegmentRequests--;
+      if (voiceBankMirrorWakeTimer) {
+        clearTimeout(voiceBankMirrorWakeTimer);
+        voiceBankMirrorWakeTimer = null;
+      }
+      setImmediate(drainVoiceBankMirrorQueue);
+    }
+  }
 }
 
 const activeTtsJobs = new Map();
@@ -3013,6 +3257,21 @@ async function generateSingleSegmentSpeech(segment, outputDir, options = {}) {
   return await generateSingleSegmentAudio(segment, outputDir, options);
 }
 
+function resolvePreservedAudioStart(segment, preserveTrimFields, rawStartSec) {
+  const isAutoFitPosition = !segment.userCustomSpeed && (
+    segment.autoFitted ||
+    segment.autoStretched ||
+    Number(segment.appliedSpeed || segment.audioFileSpeed || 1) > 1.001
+  );
+  const shouldPreserve = preserveTrimFields &&
+    (segment.userShifted || segment.audioTrimmed || segment.userTrimmed || isAutoFitPosition);
+  return shouldPreserve &&
+    typeof segment.audioStartSec === "number" &&
+    Number.isFinite(segment.audioStartSec)
+    ? segment.audioStartSec
+    : rawStartSec;
+}
+
 module.exports = {
   markNonSpeechSkipped,
   hasUnresolvedCharacterVoiceConflict,
@@ -3047,6 +3306,8 @@ module.exports = {
   atomicCommitFile,
   cleanupTempFile,
   synthesizeWithEdgeNeural,
+  queueVoiceBankMirror,
+  isVoiceBankAutoMirrorEnabled,
   synthesizeInteractiveEdge,
   synthesizeInteractivePreferred,
   normalizeEdgeError,
@@ -3059,4 +3320,5 @@ module.exports = {
   cancelTtsJob,
   generateVoicePreview,
   generateSingleSegmentSpeech,
+  resolvePreservedAudioStart,
 };

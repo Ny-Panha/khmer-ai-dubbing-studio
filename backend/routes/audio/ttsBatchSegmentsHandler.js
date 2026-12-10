@@ -246,6 +246,7 @@ async function executeBatchSynthesisPipeline(params) {
     episodeId: cleanEpisode,
     deferProgressCompletion: true,
     forceRegen: Boolean(ctx.forceRegen),
+    bypassPhraseCache: reqBody.bypassPhraseCache === true,
     forceVoice: reqBody.forceVoice !== false,
     _batchTiming: batchTiming,
   });

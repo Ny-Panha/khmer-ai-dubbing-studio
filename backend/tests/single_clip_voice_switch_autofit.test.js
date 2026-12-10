@@ -59,7 +59,7 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
 
     try {
       await generateSingleSegmentAudio(
-        { id: 31, khmer: 'សាកល្បង', startSec: 8, endSec: 10 },
+        { id: 31, khmer: 'សាកល្បង', startSec: 8, endSec: 10, availableSlotDuration: 2.73 },
         {
           speed: 'normal',
           userCustomSpeed: false,
@@ -87,6 +87,7 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
     assert.equal(requestBodies[0].maxSpeed, 1.35);
     assert.equal(requestBodies[0].segment.startSec, 8);
     assert.equal(requestBodies[0].segment.endSec, 10);
+    assert.equal(requestBodies[0].segment.availableSlotDuration, 2.73);
     assert.equal(requestBodies[1].speed, 1.12);
     assert.equal(requestBodies[1].userCustomSpeed, true);
     assert.equal(requestBodies[1].autoStretch, false);
@@ -162,6 +163,7 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
       text: 'សាកល្បង',
       speed: 'normal',
       appliedSpeed: 1.11,
+      autoStretch: true,
       audioStartSec: 8,
       audioEndSec: 10.2,
       audioDurationSec: 2.2,
@@ -236,6 +238,97 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
     }), false, 'An unstretched 1x clip with a 1.5s overrun must be regenerated');
   });
 
+  it('uses the rendered Auto-Fit window for voice synthesis and preserves its shifted start', async () => {
+    const { resolveAutoFitVoiceSwitchWindow } = await import(
+      pathToFileURL(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/voiceSwitchHelpers.js')).href
+    );
+    const { resolvePreservedAudioStart } = require(
+      path.join(rootDir, 'backend/services/ttsService.js')
+    );
+    const segments = [
+      { id: 16, startSec: 49.9, audioStartSec: 49.9, audioEndSec: 50.3, audioUrl: '/16.mp3' },
+      {
+        id: 17,
+        startSec: 50.84,
+        endSec: 52.6,
+        audioStartSec: 50.386,
+        audioEndSec: 52.998,
+        appliedSpeed: 1.13,
+        audioUrl: '/17.mp3',
+      },
+      { id: 18, startSec: 53.118, audioStartSec: 53.118, audioUrl: '/18.mp3' },
+    ];
+
+    assert.deepEqual(resolveAutoFitVoiceSwitchWindow(segments, 1), {
+      startSec: 50.386,
+      endSec: 53.118,
+      availableSlotDuration: 2.732,
+    });
+    assert.equal(resolveAutoFitVoiceSwitchWindow([{ ...segments[1], userCustomSpeed: true }], 0), null);
+    assert.equal(resolvePreservedAudioStart(segments[1], true, 50.84), 50.386);
+    assert.equal(resolvePreservedAudioStart({ ...segments[1], userCustomSpeed: true }, true, 50.84), 50.84);
+  });
+
+  it('restores Auto-Fit metadata and bounds on an instant cached voice switch', async () => {
+    const { buildInstantHitSegment } = await import(
+      pathToFileURL(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/singleClipVoiceHelpers.js')).href
+    );
+    const fittedSegment = {
+      id: 17,
+      startSec: 50.84,
+      endSec: 52.6,
+      audioStartSec: 50.386,
+      audioEndSec: 52.998,
+      appliedSpeed: 1.13,
+      userCustomSpeed: false,
+    };
+    const cachedVariant = {
+      audioUrl: '/cached.mp3',
+      audioDurationSec: 2.612,
+      audioStartSec: 50.386,
+      audioEndSec: 52.998,
+      finalAudioDuration: 2.612,
+      speed: 1.13,
+      appliedSpeed: 1.13,
+      audioFileSpeed: 1,
+      autoStretch: true,
+      autoFitted: true,
+      autoStretched: true,
+    };
+    const committed = buildInstantHitSegment(
+      fittedSegment,
+      { voiceId: 'km-KH-PisethNeural' },
+      cachedVariant,
+      { 'km-KH-PisethNeural': cachedVariant },
+      'km-KH-PisethNeural'
+    );
+
+    assert.equal(committed.autoStretch, true);
+    assert.equal(committed.appliedSpeed, 1.13);
+    assert.equal(committed.audioStartSec, 50.386);
+    assert.equal(committed.audioEndSec, 52.998);
+  });
+
+  it('persists voice-switch Auto-Fit metadata fields through reload patches', () => {
+    const fs = require('node:fs');
+    const hookSource = fs.readFileSync(
+      path.join(rootDir, 'frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js'),
+      'utf8'
+    );
+    for (const field of [
+      'appliedSpeed',
+      'audioFileSpeed',
+      'baseAudioDurationSec',
+      'autoStretch',
+      'autoFitted',
+      'autoStretched',
+      'trackRow',
+      'audioOverrun',
+    ]) {
+      assert.ok(hookSource.includes(field), `Voice-switch reload patch must preserve ${field}`);
+    }
+  });
+
   it('treats a verified same-voice segment as ready after reload when textStatus is missing', async () => {
     const { isAlreadyVerifiedSameVoice } = await import(
       pathToFileURL(path.join(rootDir, 'frontend/src/utils/voiceCacheUtils.js')).href
@@ -259,5 +352,53 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
       audioOutdated: true,
     }, voiceId, voiceId), false);
     assert.equal(isAlreadyVerifiedSameVoice(reloadedSegment, voiceId, 'km-KH-SreymomNeural'), false);
+  });
+
+  it('preserves fitted clip bounds (no collision expansion) on #33 when backend caps atempo at 1.20x', async () => {
+    const { preserveFittedClipSlotBounds } = await import(
+      pathToFileURL(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/voiceSwitchMetadata.js')).href
+    );
+    const seg33Overflow = {
+      id: 33,
+      startSec: 73.33,
+      endSec: 74.66,
+      audioStartSec: 73.33,
+      audioEndSec: 75.36,
+      audioDurationSec: 2.029,
+      naturalAudioDuration: 2.435,
+      baseAudioDurationSec: 2.435,
+      appliedSpeed: 1.2,
+      audioFileSpeed: 1.2,
+      userCustomSpeed: false,
+      autoFitted: true,
+      autoStretch: true,
+    };
+    const fitWindow = { startSec: 73.33, endSec: 75.37, availableSlotDuration: 2.04 };
+    const preserved = preserveFittedClipSlotBounds(seg33Overflow, fitWindow, true);
+    assert.ok(preserved.audioEndSec <= 75.25, `Expected #33 audioEndSec <= 75.25 (before #34 @ 75.37), got ${preserved.audioEndSec}`);
+    assert.equal(preserved.appliedSpeed, 1.27);
+    assert.equal(preserved.autoFitted, true);
+
+    // EP 1 Clip #59 (1.50x Auto-Fit, #60 starts @ 149.175) must NOT clamp to 1.20x or overflow #60
+    const seg59Overflow = {
+      id: 59,
+      startSec: 146.877,
+      endSec: 148.485,
+      audioStartSec: 147.622,
+      audioEndSec: 149.48,
+      audioDurationSec: 1.855,
+      naturalAudioDuration: 2.226,
+      baseAudioDurationSec: 2.226,
+      appliedSpeed: 1.2,
+      audioFileSpeed: 1.2,
+      userCustomSpeed: false,
+      autoFitted: true,
+      autoStretch: true,
+    };
+    const fitWindow59 = { startSec: 147.622, endSec: 149.175, availableSlotDuration: 1.553 };
+    const preserved59 = preserveFittedClipSlotBounds(seg59Overflow, fitWindow59, true);
+    assert.ok(preserved59.audioEndSec <= 149.11, `Expected #59 audioEndSec <= 149.11 (before #60 @ 149.175), got ${preserved59.audioEndSec}`);
+    assert.equal(preserved59.appliedSpeed, 1.5);
+    assert.equal(preserved59.autoFitted, true);
   });
 });

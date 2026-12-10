@@ -344,7 +344,7 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
     assert.ok(pyBridgeSrc.includes("state.consecutiveTimeouts >= 1"), "Stale worker must recycle immediately after first timeout");
     assert.ok(pyWorkerSrc.includes("receive_timeout = max(3, min(7, int(timeout_sec)))"), "Python worker receive timeout must cap at 7s");
     assert.ok(ttsSvcSrc.includes("interactiveWaitMs: 7000"), "TTS queue interactiveWaitMs must not block for 30s");
-    assert.ok(ttsSvcSrc.includes("const fallbackTimeoutMs = isBatch ? 12000 : 7000;"), "Interactive fallback timeout must cap at 7s");
+    assert.ok(ttsSvcSrc.includes("const fallbackTimeoutMs = 7000;"), "Edge provider fallback attempts must cap at 7s");
   });
 
   it("5. Frontend AbortController per-segment map, 45s safety timeout, and WebAudioScheduler hotSwapSegmentAudio", async () => {
@@ -402,7 +402,7 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
     );
     assert.equal(
       buildEffectConfigKey("inner_thought", "inner_thought_reverb", null),
-      "inner_thought_reverb_0.78_0.85_70|150|240_0.42|0.28|0.15"
+      "inner_thought_reverb_v2_0.78_0.85_70|150|240_0.42|0.28|0.15"
     );
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dd_thought_reverb_"));
@@ -468,9 +468,20 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
         deliveryType: "inner_thought",
         audioEffect: "inner_thought_reverb",
         audioPath: "/tmp/seg_1_km-KH-PisethNeural_thought_abc.mp3",
+        effectConfigKey: "inner_thought_reverb_0.78_0.85_70|150|240_0.42|0.28|0.15",
+      }),
+      true,
+      "Legacy thought files without the current effect revision must be effected in mix/export"
+    );
+    assert.equal(
+      shouldApplyInnerThoughtEffectToSegment({
+        deliveryType: "inner_thought",
+        audioEffect: "inner_thought_reverb",
+        audioPath: "/tmp/seg_1_km-KH-PisethNeural_thought_abc.mp3",
+        effectConfigKey: "inner_thought_reverb_v2_0.78_0.85_70|150|240_0.42|0.28|0.15",
       }),
       false,
-      "Pre-baked _thought_ audio file must NOT be double-reverbed in mix/export"
+      "Current-version thought files must not be double-reverbed in mix/export"
     );
 
     const dryThoughtChain = buildSegmentMixFilterChain({
@@ -484,11 +495,22 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
     assert.ok(dryThoughtChain.includes("lowpass=f=5400"), "Dry inner_thought mix chain must apply 5400Hz lowpass");
     assert.ok(dryThoughtChain.includes("aecho=0.78:0.85:70|150|240:0.42|0.28|0.15"), "Dry inner_thought mix chain must match 70/150/240ms reverb");
 
+    const legacyThoughtChain = buildSegmentMixFilterChain({
+      startSec: 1.0,
+      durSec: 1.5,
+      deliveryType: "inner_thought",
+      audioEffect: "inner_thought_reverb",
+      effectConfigKey: "inner_thought_reverb_0.78_0.85_70|150|240_0.42|0.28|0.15",
+      audioPath: "/tmp/seg_1_thought_legacy.mp3",
+    }, null, 1000, null);
+    assert.ok(legacyThoughtChain.includes("aecho="), "Legacy thought files with unverified effect keys must be re-effected in exports");
+
     const preBakedChain = buildSegmentMixFilterChain({
       startSec: 1.0,
       durSec: 1.5,
       deliveryType: "inner_thought",
       audioEffect: "inner_thought_reverb",
+      effectConfigKey: "inner_thought_reverb_v2_0.78_0.85_70|150|240_0.42|0.28|0.15",
       audioPath: "/tmp/seg_1_thought_already.mp3",
     }, null, 1000, null);
     assert.ok(!preBakedChain.includes("aecho="), "Pre-baked _thought_ file must skip aecho in mix chain");

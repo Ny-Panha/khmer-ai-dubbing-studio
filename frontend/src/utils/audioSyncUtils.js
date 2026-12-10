@@ -78,6 +78,34 @@ export function isAudioUrlForEpisodeScope(url, seriesId = null, episodeId = null
   return true;
 }
 
+function getGeneratedVoiceId(audioRef) {
+  const filename = String(audioRef || '').split(/[?#]/, 1)[0].replace(/\\/g, '/').split('/').pop() || '';
+  const match = filename.match(/(?:^|_)(km-KH-[A-Za-z0-9]+Neural)(?=_|\.|$)/i);
+  return match?.[1]?.toLowerCase() || null;
+}
+
+function selectVoiceMatchingAudioRef(segment, candidates) {
+  const expectedVoiceId = [segment?.voiceId, segment?.khmerVoiceId, segment?.voice]
+    .find((value) => typeof value === 'string' && /^km-KH-[A-Za-z0-9]+Neural$/i.test(value.trim()));
+  const firstVoiceId = getGeneratedVoiceId(candidates[0]);
+  if (!expectedVoiceId || !firstVoiceId || firstVoiceId === expectedVoiceId.toLowerCase()) {
+    return candidates[0];
+  }
+  return [segment?.audioPath, segment?.audioFile]
+    .find((value) => getGeneratedVoiceId(value) === expectedVoiceId.toLowerCase()) || null;
+}
+
+function getCurrentVoiceVariantAudioRef(segment, audioRef) {
+  const fileVoiceId = getGeneratedVoiceId(segment?.audioFileName);
+  if (!fileVoiceId || fileVoiceId === getGeneratedVoiceId(audioRef)) return null;
+  const variant = Object.values(segment?.voiceAudioVariants || {}).find((item) =>
+    item?.provenanceVerified === true &&
+    String(item.voiceId || item.actualVoiceId || '').toLowerCase() === fileVoiceId
+  );
+  const variantRef = variant?.audioUrl || variant?.audioPath || variant?.audioFile;
+  return getGeneratedVoiceId(variantRef) === fileVoiceId ? variantRef : null;
+}
+
 export function resolveSegmentAudioUrl(segment, seriesId = null, episodeId = null) {
   const candidates = [segment?.audioUrl, segment?.audioPath, segment?.audioFile, segment?.rawAudioPath, segment?.rawAudioFile]
     .filter((value) => typeof value === 'string' && value.trim());
@@ -90,7 +118,9 @@ export function resolveSegmentAudioUrl(segment, seriesId = null, episodeId = nul
     }
   }
 
-  const ref = candidates[0];
+  const variantRef = getCurrentVoiceVariantAudioRef(segment, candidates[0]);
+  const ref = variantRef || selectVoiceMatchingAudioRef(segment, candidates);
+  if (!ref) return null;
   const value = ref.trim();
   let resolvedUrl = null;
   if (/^https?:\/\//i.test(value)) {
@@ -151,13 +181,15 @@ export function getEpisodeAudioPlaybackPlan({
     return Boolean(text || hasAudioRef || Number(segment?.audioDurationSec) > 0 || Number(segment?.finalAudioDuration) > 0);
   });
   const hasOutdatedSpokenSegments = spokenSegments.some(isSegmentAudioOutdated);
-  const hasMissingSegmentAudio = activeSegments.some((segment) => segment?.audioFileMissing);
+  const hasMissingSegmentAudio = activeSegments.some((segment) =>
+    segment?.audioFileMissing && !resolveSegmentAudioUrl(segment, seriesId, episodeId)
+  );
   const segmentAudioUrls = activeSegments
-    .filter((segment) => !segment?.audioFileMissing && !isSegmentAudioOutdated(segment))
+    .filter((segment) => !isSegmentAudioOutdated(segment))
     .map((segment) => ({ segment, url: resolveSegmentAudioUrl(segment, seriesId, episodeId) }))
     .filter(({ url }) => url);
   const validSpokenSegments = spokenSegments
-    .filter((segment) => !segment?.audioFileMissing && !isSegmentAudioOutdated(segment) && Boolean(resolveSegmentAudioUrl(segment, seriesId, episodeId)));
+    .filter((segment) => !isSegmentAudioOutdated(segment) && Boolean(resolveSegmentAudioUrl(segment, seriesId, episodeId)));
   const hasUnlinkedSpokenSegments = spokenSegments.length > 0 && validSpokenSegments.length < spokenSegments.length;
   // Never play a stale or cross-series master narration file
   const scopedFullAudioUrl = (fullAudioUrl && isAudioUrlForEpisodeScope(fullAudioUrl, seriesId, episodeId))
@@ -176,31 +208,32 @@ export function getEpisodeAudioPlaybackPlan({
   return { mode: 'silent', segmentAudioUrls: [] };
 }
 
-export function shouldPreferMasterNarration({
-  fullAudioUrl = null,
-  audioOutdated = false,
-  isAudioOutdated = false,
-  masterAudioStale = false,
-  masterAudioSignature = undefined,
-  expectedMasterSignature = undefined,
-  segments = [],
-  audioBaked = false,
-  seriesId = null,
-  episodeId = null,
-} = {}) {
+export function shouldLoadSegmentAudioUrl(url, failedUrls) {
+  return Boolean(url && !failedUrls?.has(url));
+}
+
+export function shouldPreferMasterNarration(options = {}) {
+  const {
+    fullAudioUrl,
+    audioBaked = false,
+    audioOutdated = false,
+    isAudioOutdated = false,
+    masterAudioStale = false,
+    masterAudioSignature,
+    expectedMasterSignature,
+    segments = [],
+  } = options;
   if (
     !fullAudioUrl ||
-    !isAudioUrlForEpisodeScope(fullAudioUrl, seriesId, episodeId) ||
+    audioBaked ||
     audioOutdated ||
     isAudioOutdated ||
     masterAudioStale ||
     masterAudioSignature === null ||
     (expectedMasterSignature && masterAudioSignature !== expectedMasterSignature) ||
-    audioBaked
-  ) {
-    return false;
-  }
-  return !(Array.isArray(segments) && segments.some((segment) => isSegmentAudioOutdated(segment) || segment?.speedPending));
+    (Array.isArray(segments) && segments.some((segment) => isSegmentAudioOutdated(segment) || segment?.speedPending))
+  ) return false;
+  return getEpisodeAudioPlaybackPlan(options).mode === 'master';
 }
 
 export function playAudioElement(audio, { muted = false, volume, playbackRate } = {}) {
@@ -251,6 +284,22 @@ export function getSegmentRelativePlaybackRate(speed, fileSpeed = 1) {
     return 1;
   }
   return Math.min(4, Math.max(0.25, requestedSpeed / sourceSpeed));
+}
+
+export function getSegmentRelativePlaybackRateForSegment(segment) {
+  if (!segment || typeof segment !== 'object') return 1;
+  const fileSpeed = segment.audioFileSpeed ?? segment.appliedSpeed ?? 1;
+  const rawSpeed = segment.speed;
+  const isDefaultSpeed = rawSpeed === undefined || rawSpeed === null || rawSpeed === '' ||
+    rawSpeed === 'normal' || rawSpeed === 'default' ||
+    (Number.isFinite(Number(rawSpeed)) && Math.abs(Number(rawSpeed) - 1) <= 0.005);
+  const hasBakedSpeed = isDefaultSpeed && !segment.userCustomSpeed && !segment.speedPending && (
+    segment.autoFitted ||
+    segment.autoStretched ||
+    Number(segment.appliedSpeed || segment.audioFileSpeed || 1) > 1.001
+  );
+  const requestedSpeed = hasBakedSpeed ? 'normal' : (segment.speed ?? segment.appliedSpeed);
+  return getSegmentRelativePlaybackRate(requestedSpeed, fileSpeed);
 }
 
 export function mergeSegmentSpeedAudioResult(currentSegment, speedResult) {
@@ -434,13 +483,9 @@ export function applySegmentSpeedDrafts(segments, drafts) {
 }
 
 export function requiresPitchPreservingHtmlPlayback(segment) {
-  const fileSpeed = Number(segment?.audioFileSpeed ?? segment?.appliedSpeed ?? 1);
-  const requestedSpeed = Number(segment?.speed ?? segment?.appliedSpeed ?? fileSpeed);
   return Boolean(
     segment?.speedPending ||
-    (Number.isFinite(fileSpeed) && fileSpeed > 0 &&
-      Number.isFinite(requestedSpeed) && requestedSpeed > 0 &&
-      Math.abs(requestedSpeed - fileSpeed) > 0.005)
+    Math.abs(getSegmentRelativePlaybackRateForSegment(segment) - 1) > 0.005
   );
 }
 
@@ -462,9 +507,18 @@ export function shouldUseHtmlAudioFallback(enginePlan, audioContextState) {
   return Boolean(!enginePlan?.useWebAudio || audioContextState !== 'running');
 }
 
+export function isSegmentVoiceSwitching(segment) {
+  if (!segment?.isVoiceSwitching) return false;
+  const hasReadyAudio = segment.ttsStatus === 'ready' &&
+    !segment.audioOutdated &&
+    !segment.audioFileMissing &&
+    Boolean(segment.audioUrl || segment.audioPath || segment.audioFile);
+  return !hasReadyAudio;
+}
+
 function isSegmentUsableForPlayback(segment) {
   if (!segment || isSegmentMuted(segment)) return false;
-  return Boolean(segment.isVoiceSwitching || (!segment.audioOutdated && segment.ttsStatus !== 'outdated'));
+  return Boolean(isSegmentVoiceSwitching(segment) || (!segment.audioOutdated && segment.ttsStatus !== 'outdated'));
 }
 
 function getActiveAudioSegmentWindow(segment, timelineNow, lookaheadSec) {

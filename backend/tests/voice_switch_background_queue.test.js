@@ -11,6 +11,7 @@ import {
   VOICE_SWITCH_RETRY_DELAYS_MS,
   getVoiceSwitchRetryDelayMs,
 } from '../../frontend/src/utils/voiceSwitchQueue.js';
+import { generateSingleSegmentAudio } from '../../frontend/src/services/api/audioApi.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -186,6 +187,60 @@ describe('Single-Clip Voice Switch Fire-and-Forget Background Queue + Auto-Retry
     assert.equal(r2.voiceId, 'km-KH-PisethNeural');
     assert.deepEqual(applied, [{ seq: 2, voice: 'km-KH-PisethNeural' }]);
     assert.equal(clock.pendingTimerCount(), 0);
+  });
+
+  it('rejects an out-of-order lower intent sequence without cancelling the latest segment request', async () => {
+    const clock = createFakeClock();
+    const queue = createVoiceSwitchQueue({
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      now: clock.now,
+    });
+    let resolveLatest;
+    let latestAborted = false;
+    const latestRequest = queue.enqueue({
+      segmentId: 28,
+      targetVoiceId: 'km-KH-SreymomNeural',
+      requestSeq: 2,
+      runAttempt: ({ signal }) => new Promise((resolve) => {
+        signal.addEventListener('abort', () => { latestAborted = true; });
+        resolveLatest = resolve;
+      }),
+    });
+    await clock.flushMicrotasks();
+
+    const staleRequest = await queue.enqueue({
+      segmentId: 28,
+      targetVoiceId: 'km-KH-PisethNeural',
+      requestSeq: 1,
+      runAttempt: async () => ({ voiceId: 'km-KH-PisethNeural' }),
+    });
+    assert.equal(staleRequest, null);
+    assert.equal(latestAborted, false);
+
+    resolveLatest({ voiceId: 'km-KH-SreymomNeural', audioUrl: '/audio/28_sreymom.mp3' });
+    assert.equal((await latestRequest).voiceId, 'km-KH-SreymomNeural');
+  });
+
+  it('propagates delivery-toggle cancellation into the single-segment TTS request', async (t) => {
+    let fetchCalls = 0;
+    t.mock.method(globalThis, 'fetch', (_url, options) => {
+      fetchCalls += 1;
+      return new Promise((_resolve, reject) => {
+        options.signal.addEventListener('abort', () => {
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        }, { once: true });
+      });
+    });
+    const controller = new AbortController();
+    const request = generateSingleSegmentAudio(
+      { id: 28, khmer: 'សំឡេងសាកល្បង' },
+      { voiceId: 'km-KH-SreymomNeural', signal: controller.signal, maxAttempts: 2, timeoutMs: 30000 }
+    );
+    controller.abort();
+
+    await assert.rejects(request, (err) => err.code === 'TTS_CANCELLED');
+    assert.equal(fetchCalls, 1, 'an aborted intent must not retry with a stale request');
   });
 
   it('3. Transient errors retry with short backoff, honoring server Retry-After, without blocking peer clips', async () => {

@@ -301,7 +301,6 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     const focusBarSrc = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/BatchStageFocusBar.jsx'), 'utf8');
     const cardSrc = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/BatchEpisodeCard.jsx'), 'utf8');
     const runnerCtxSrc = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx'), 'utf8');
-    const featureSrc = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/useDubbingFeature.js'), 'utf8');
     const singleRunnerSrc = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/singleEpisodeRunners.js'), 'utf8');
     const routesSrc = fs.readFileSync(path.resolve(__dirname, '../routes/scriptRoutes.js'), 'utf8');
 
@@ -309,7 +308,6 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     assert.match(focusBarSrc, /checkEpisodeHasCompactReady/);
     assert.match(cardSrc, /checkEpisodeHasCompactReady/);
     assert.match(runnerCtxSrc, /checkEpisodeHasCompactReady/);
-    assert.match(featureSrc, /checkEpisodeHasCompactReady/);
     assert.match(singleRunnerSrc, /await refreshSeries\(\)/);
     assert.match(routesSrc, /freshTargetEp\.scriptData\.autoCompacted = true/);
 
@@ -317,9 +315,10 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     const helper = helpersSrc.slice(helpersSrc.indexOf('export function checkEpisodeHasCompactReady'), helpersSrc.indexOf('export function getEpisodeSegmentCount'));
     const { checkEpisodeHasCompactReady } = require('node:vm').runInNewContext(helper.replace('export function', 'function') + '; ({ checkEpisodeHasCompactReady });', {
       getStoredEpisodeSegments: ep => ep.segments || ep.scriptData?.segments || [],
+      isSummaryEpisode: () => false,
       validateKhmerAcknowledgment: require("../utils/translationQuality").validateKhmerAcknowledgment,
     });
-    const reviewed = { originalChineseText: '你好', khmer: 'សួស្តី!', compactReviewVersion: 'v10_context_fidelity', compactReviewedSource: '你好', compactReviewedText: 'សួស្តី!' };
+    const reviewed = { originalChineseText: '你好', khmer: 'សួស្តី!', compactReviewVersion: 'v11_surgical_polish', compactReviewedSource: '你好', compactReviewedText: 'សួស្តី!' };
     const ep = { scriptData: { segments: [reviewed, { userAdded: true, khmer: 'ម៉ាក់' }] } };
     assert.equal(checkEpisodeHasCompactReady(ep), true);
     assert.equal(checkEpisodeHasCompactReady({ scriptData: { autoCompacted: true } }), false);
@@ -572,24 +571,35 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     assert.equal(sanitizeKhmerDialogue('បងមិនអីទេមែនទេ?', '你没事吧'), 'បងមិនអីទេមែនទេ?');
   });
 
-  await t.test('17. Smart Compact V8 reviews 106 cues in 45/45/16 batches and fixes only defective text', async () => {
+  await t.test('17. Surgical polish reviews 106 cues in 45/45/16 batches and returns only edits', async () => {
     const cues = Array.from({ length: 106 }, (_, i) => ({
       id: i + 1, sourceCueId: 'cue_' + (i + 1),
       originalChineseText: '你没事吧', khmer: i === 7 ? 'បងមិនអីទេហ្ដេស?' : 'មិនអីទេឬ?',
+      speakerGender: i % 2 === 0 ? 'FEMALE' : 'MALE',
       startSec: i * 3, endSec: i * 3 + 2, audioOutdated: false, audioPath: 'audio/' + i + '.mp3',
     }));
     const sizes = [];
     const models = [];
+    let capturedContext = null;
     const aiClient = { models: { generateContent: async ({ model, contents }) => {
       models.push(model);
       const input = JSON.parse(contents[0].split('\n').at(-1));
-      sizes.push(input.length);
-      return { text: JSON.stringify(input.map(s => ({ id: s.id, sourceCueId: s.sourceCueId, decision: s.mustFix ? 'fix' : 'keep', ...(s.mustFix ? { khmerText: 'មិនអីទេឬ?' } : {}) }))) };
+      capturedContext = input.fullEpisodeDialogueContext;
+      sizes.push(input.cuesToReview.length);
+      return { text: JSON.stringify(input.cuesToReview.filter(s => s.mustFix)
+        .map(s => ({ id: s.id, sourceCueId: s.sourceCueId, khmerText: 'មិនអីទេឬ?' }))) };
     } } };
     const options = { aiClient, smartReview: true, fallbackModels: ['gemini-3.5-flash-lite', 'gemini-3.5-flash'], timeoutMs: 2000 };
     const output = await retranslateBatchDialogues(cues, null, options);
     assert.deepEqual(sizes, [45, 45, 16]);
     assert.ok(models.every(m => m === 'gemini-3.5-flash'));
+    assert.equal(capturedContext.length, cues.length);
+    assert.deepEqual(
+      Object.keys(capturedContext[0]),
+      ['id', 'speakerGender', 'slotDurationSec', 'khmerText']
+    );
+    assert.equal(capturedContext[0].speakerGender, 'FEMALE');
+    assert.equal(capturedContext[0].slotDurationSec, 2);
     assert.deepEqual(output.map(s => [s.id, s.sourceCueId, s.startSec, s.endSec, s.audioPath]), cues.map(s => [s.id, s.sourceCueId, s.startSec, s.endSec, s.audioPath]));
     assert.equal(output.filter(s => s.compactReviewDecision === 'fixed').length, 1);
     assert.equal(output.filter(s => s.audioOutdated).length, 1);
@@ -602,12 +612,95 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     assert.deepEqual(sizes, [45, 45, 16, 1]);
   });
 
-  await t.test('18. Smart Compact V8 rejects incomplete and invalid KEEP output', async () => {
+  await t.test('18. Surgical polish rejects omitted required fixes and invalid edit output', async () => {
     const cues = [{ id: 1, sourceCueId: 'a', originalChineseText: '你没事吧', khmer: 'មិនអីទេហ្ដេស?' }];
-    for (const response of [[], [{ id: 1, sourceCueId: 'a', decision: 'keep' }], [{ id: 1, sourceCueId: 'wrong', decision: 'fix', khmerText: 'មិនអីទេឬ?' }]]) {
+    for (const response of [[], [{ id: 1, sourceCueId: 'a', khmerText: '' }], [{ id: 1, sourceCueId: 'wrong', khmerText: 'មិនអីទេឬ?' }]]) {
       const aiClient = { models: { generateContent: async () => ({ text: JSON.stringify(response) }) } };
       await assert.rejects(() => retranslateBatchDialogues(cues, null, { aiClient, smartReview: true, fallbackModels: ['gemini-3.5-flash'], timeoutMs: 2000 }), /Smart compact/);
     }
+  });
+
+  await t.test('Surgical polish handles Khmer-only imported scripts with a sparse edit response', async () => {
+    let promptPayload;
+    const cues = [
+      { id: 'natural', originalChineseText: 'សួស្តី បង!', khmerText: 'សួស្តី បង!', startSec: 0, endSec: 1, speakerGender: 'FEMALE' },
+      { id: 'awkward', originalChineseText: 'ពួកយើងជិះតាក់ស៊ីទៅទៅ?', khmerText: 'ពួកយើងជិះតាក់ស៊ីទៅទៅ?', startSec: 1, endSec: 2, speakerGender: 'MALE' },
+      { id: 'name', originalChineseText: '小美', khmerText: 'ស៊ាវម៉ី!', startSec: 2, endSec: 2.5, speakerGender: 'FEMALE' },
+    ];
+    const aiClient = { models: { generateContent: async ({ contents }) => {
+      promptPayload = JSON.parse(contents[0].split('\n').at(-1));
+      const cue = promptPayload.cuesToReview.find(s => s.id === 'awkward');
+      return { text: JSON.stringify([{ id: cue.id, sourceCueId: cue.sourceCueId, khmerText: 'ពួកយើងជិះតាក់ស៊ីទៅ?' }]) };
+    } } };
+    const output = await retranslateBatchDialogues(cues, null, {
+      aiClient, smartReview: true, fallbackModels: ['gemini-3.5-flash'], timeoutMs: 2000,
+    });
+
+    assert.equal(output.length, cues.length);
+    assert.deepEqual(output.map(s => s.id), cues.map(s => s.id));
+    assert.equal(output[0].khmerText, cues[0].khmerText);
+    assert.equal(output[1].khmerText, 'ពួកយើងជិះតាក់ស៊ីទៅ?');
+    assert.equal(output[1].audioOutdated, true);
+    assert.equal(output[2].khmerText, cues[2].khmerText);
+    assert.notEqual(output[2].khmerText.trim(), '');
+    assert.equal(promptPayload.cuesToReview.find(s => s.id === 'awkward').sourceChinese, '');
+    assert.equal(promptPayload.fullEpisodeDialogueContext.length, cues.length);
+  });
+
+  await t.test('Surgical polish preserves natural ready audio and short name cues while marking only edited text stale', async () => {
+    const { applySurgicalPolishToSegment } = require('../services/episode/surgicalPolish');
+    const readyMetadata = {
+      audioUrl: '/audio/ready.mp3',
+      audioPath: 'audio/ready.mp3',
+      audioDurationSec: 1.4,
+      appliedSpeed: 1.05,
+      autoFitted: true,
+      ttsStatus: 'ready',
+      audioOutdated: false,
+    };
+    const original = {
+      id: 1,
+      originalChineseText: '你没事吧',
+      khmerText: 'មិនអីទេឬ?',
+      ...readyMetadata,
+    };
+    const natural = applySurgicalPolishToSegment(original, {
+      ...original,
+      compactReviewVersion: 'v11_surgical_polish',
+      compactReviewedSource: '你没事吧',
+      compactReviewedText: 'មិនអីទេឬ?',
+    });
+    assert.deepEqual(
+      Object.fromEntries(Object.keys(readyMetadata).map(key => [key, natural[key]])),
+      readyMetadata
+    );
+
+    const changed = applySurgicalPolishToSegment(original, {
+      ...original,
+      khmerText: 'បងសុខសប្បាយទេ?',
+      compactReviewVersion: 'v11_surgical_polish',
+      compactReviewedSource: '你没事吧',
+      compactReviewedText: 'បងសុខសប្បាយទេ?',
+    });
+    assert.equal(changed.ttsStatus, 'outdated');
+    assert.equal(changed.audioOutdated, true);
+    assert.equal(changed.audioUrl, readyMetadata.audioUrl);
+    assert.equal(changed.audioPath, readyMetadata.audioPath);
+    assert.equal(changed.audioDurationSec, readyMetadata.audioDurationSec);
+    assert.equal(changed.appliedSpeed, readyMetadata.appliedSpeed);
+    assert.equal(changed.autoFitted, readyMetadata.autoFitted);
+
+    const nameCall = { id: 2, originalChineseText: '小美', khmerText: 'ស៊ាវម៉ី!' };
+    const keptName = applySurgicalPolishToSegment(nameCall, {
+      ...nameCall,
+      compactReviewVersion: 'v11_surgical_polish',
+      compactReviewedSource: '小美',
+      compactReviewedText: 'ស៊ាវម៉ី!',
+    });
+    const output = [natural, keptName];
+    assert.equal(output.length, 2);
+    assert.equal(output[1].khmerText, nameCall.khmerText);
+    assert.notEqual(output[1].khmerText.trim(), '');
   });
 
   await t.test('V10 rejects title inflation, Latin leaks and lost source meaning', () => {

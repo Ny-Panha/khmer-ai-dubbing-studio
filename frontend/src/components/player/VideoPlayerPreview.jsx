@@ -1549,7 +1549,7 @@ function VideoPlayerPreview({
                 return (
                   <video
                     ref={videoRef}
-                    preload="metadata"
+                    preload="auto"
                     crossOrigin="anonymous"
                     muted={shouldMuteVideoEl}
                     onTimeUpdate={handleInternalTimeUpdate}

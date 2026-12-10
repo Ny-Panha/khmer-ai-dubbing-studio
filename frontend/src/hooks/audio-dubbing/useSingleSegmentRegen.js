@@ -10,9 +10,12 @@ import {
   resolveSegmentIndex,
   resolveSegmentVoiceId,
   replaceCacheBuster,
+  persistSegmentPatchReliably,
 } from './audioDubbingHelpers';
+import { saveTimelineOperationToLocalStorage } from '../../utils/projectStorage';
 import { buildSingleRegenMergedSegment } from './ttsBatchHelpers';
-import { findSharedAudioFiles } from './voiceSwitchHelpers';
+import { findSharedAudioFiles, resolveAutoFitVoiceSwitchWindow } from './voiceSwitchHelpers';
+import { resolveVoiceSwitchSynthesisSettings, preserveFittedClipSlotBounds } from './voiceSwitchMetadata.js';
 
 function focusInspectorKhmerTextarea() {
   setTimeout(() => {
@@ -229,7 +232,14 @@ export function useSingleSegmentRegen({
     }
 
     const targetVoiceId = resolveSegmentVoiceId(targetSeg);
-    const activeSpeed = resolveRegenSpeed(targetSeg, overrideSpeed, voiceSettings);
+    const regenSynth = overrideSpeed === null
+      ? resolveVoiceSwitchSynthesisSettings(baseSeg, voiceSettings)
+      : null;
+    const activeSpeed = overrideSpeed !== null
+      ? resolveRegenSpeed(targetSeg, overrideSpeed, voiceSettings)
+      : regenSynth.activeSpeed;
+    const wasAutoFitted = Boolean(regenSynth?.wasAutoFitted && !regenSynth?.isManualSpeed);
+    const fitWindow = wasAutoFitted ? resolveAutoFitVoiceSwitchWindow(currentScript.segments, segIdx) : null;
     const dramaName = getProjectName();
     const videoId = getVideoId();
     const userCustomSpeed = resolveUserCustomSpeed(overrideSpeed, targetSeg);
@@ -237,21 +247,26 @@ export function useSingleSegmentRegen({
 
     try {
       const generate = () =>
-        generateSingleSegmentAudio(targetSeg, {
-          speed: activeSpeed,
-          userCustomSpeed,
-          voiceId: targetVoiceId,
-          forceRegen: false,
-          preserveTrim: true,
-          interactive: true,
-          skipPeerDiskScan: true,
-          sharedAudioFiles,
-          signal: abortController.signal,
-          projectName: dramaName,
-          videoId,
-          episodeId,
-          seriesId,
-        });
+        generateSingleSegmentAudio(
+          fitWindow ? { ...targetSeg, availableSlotDuration: fitWindow.availableSlotDuration } : targetSeg,
+          {
+            speed: activeSpeed,
+            userCustomSpeed,
+            autoStretch: wasAutoFitted,
+            ...(wasAutoFitted ? { maxSpeed: regenSynth.maxAutoFitSpeed } : {}),
+            voiceId: targetVoiceId,
+            forceRegen: false,
+            preserveTrim: true,
+            interactive: true,
+            skipPeerDiskScan: true,
+            sharedAudioFiles,
+            signal: abortController.signal,
+            projectName: dramaName,
+            videoId,
+            episodeId,
+            seriesId,
+          }
+        );
       const hasMatchingDraft = () =>
         scriptDataRef.current?.segments?.some((s, i) => matchesSegment(s, i) && readSegmentDraftText(s) === textToUse);
       const updatedSeg = await retryEditedClipTts(generate, {
@@ -266,7 +281,7 @@ export function useSingleSegmentRegen({
 
       return finalizeRegeneratedSegment({
         baseSeg, targetSeg, currentItem, updatedSeg, targetVoiceId, activeSpeed, overrideSpeed, textToUse,
-        matchesSegment, isCurrent, dramaName, videoId,
+        wasAutoFitted, fitWindow, matchesSegment, isCurrent, dramaName, videoId,
       });
     } catch (err) {
       if (!isCurrent()) return { cancelled: true };
@@ -281,9 +296,9 @@ export function useSingleSegmentRegen({
 
   const finalizeRegeneratedSegment = ({
     baseSeg, targetSeg, currentItem, updatedSeg, targetVoiceId, activeSpeed, overrideSpeed, textToUse,
-    matchesSegment, isCurrent, dramaName, videoId,
+    wasAutoFitted = false, fitWindow = null, matchesSegment, isCurrent, dramaName, videoId,
   }) => {
-    const merged = buildSingleRegenMergedSegment({
+    const rawMerged = buildSingleRegenMergedSegment({
       baseSeg,
       targetSeg,
       currentItem,
@@ -293,6 +308,7 @@ export function useSingleSegmentRegen({
       overrideSpeed,
       textToUse,
     });
+    const merged = preserveFittedClipSlotBounds(rawMerged, fitWindow, wasAutoFitted);
     const hotSwappedMerged = {
       ...merged,
       audioUrl: replaceCacheBuster(merged.audioUrl) || merged.audioUrl,
@@ -334,6 +350,42 @@ export function useSingleSegmentRegen({
 
     // Immediately hot-swap clip audioUrl in WebAudio/HTMLAudio player cache without waiting for fullAudioUrl.
     notifySegmentAudioHotSwap({ seriesId, episodeId, oldAudioUrl, merged });
+
+    if (seriesId && episodeId) {
+      saveTimelineOperationToLocalStorage(seriesId, episodeId, {
+        segments: allUpdatedSegments,
+        updatedAt,
+        invalidateMaster: true,
+      });
+      if (merged?.autoFitted || merged?.autoStretch) {
+        const segIdx = allUpdatedSegments.findIndex(matchesSegment);
+        persistSegmentPatchReliably({
+          seriesId,
+          episodeId,
+          seg: merged,
+          segIdx: segIdx >= 0 ? segIdx : 0,
+          patch: {
+            speed: merged.speed,
+            appliedSpeed: merged.appliedSpeed,
+            audioFileSpeed: merged.audioFileSpeed,
+            baseAudioDurationSec: merged.baseAudioDurationSec,
+            naturalAudioDuration: merged.naturalAudioDuration,
+            audioDurationSec: merged.audioDurationSec,
+            audioDuration: merged.audioDuration,
+            finalAudioDuration: merged.finalAudioDuration,
+            audioStartSec: merged.audioStartSec,
+            audioEndSec: merged.audioEndSec,
+            autoStretch: Boolean(merged.autoStretch),
+            autoFitted: Boolean(merged.autoFitted),
+            autoStretched: Boolean(merged.autoStretched),
+          },
+          updatedAt,
+          contextLabel: 'SingleRegen:AutoFit',
+          setScriptData,
+          scriptDataRef,
+        });
+      }
+    }
 
     setFullAudioUrl(null);
     setFullAudioPath(null);

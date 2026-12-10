@@ -7,7 +7,7 @@ const {
 } = require('./episodeLocking');
 const { preserveSegmentAudioFromDisk } = require('./episodeAudioPreserve');
 const { computeEpisodeSegmentAudioState } = require('./episodeSummary');
-const { updateSeriesMetadataAsync } = require('./episodeStorageAsync');
+const { updateEpisodeMetadataAsync } = require('./episodeStorageAsync');
 
 function getSegmentKeysForTombstone(segment) {
   return getSegmentIdentityKeys(segment);
@@ -357,10 +357,7 @@ async function persistEpisodeTimelineOperation({
 
   return await withSeriesMetadataLock(cleanSeries, async () => {
     let operationTimestamps = {};
-    const saved = await updateSeriesMetadataAsync(cleanSeries, (series) => {
-      const episode = (series.episodes || []).find(
-        (ep) => sanitizeEpisodeId(ep.id) === cleanEpisode || String(ep.id) === String(episodeId)
-      );
+    const persistedEpisode = await updateEpisodeMetadataAsync(cleanSeries, episodeId, (episode) => {
       if (!episode) return false;
 
       const now = Date.now();
@@ -385,13 +382,11 @@ async function persistEpisodeTimelineOperation({
 
       invalidateRenderedPreviewOnTimelineChange(episode, now);
       return true;
-    }, { projectsDir });
+    }, { projectsDir, skipDiskHydration: true, skipNormalize: true });
 
-    if (!saved || !Array.isArray(saved.episodes)) {
+    if (!persistedEpisode) {
       throw new Error(`Episode ${cleanEpisode} was not found in series ${cleanSeries}`);
     }
-    const persistedEpisode = saved.episodes.find((ep) => sanitizeEpisodeId(ep.id) === cleanEpisode);
-    if (!persistedEpisode) throw new Error(`Episode ${cleanEpisode} was not persisted`);
     return { success: true, episode: persistedEpisode, ...operationTimestamps };
   }, { projectsDir });
 }

@@ -146,6 +146,8 @@ export function useBatchPipelineActions({
     let failCount = 0;
     let totalMale = 0;
     let totalFemale = 0;
+    let totalUnclassified = 0;
+    const failures = [];
 
     try {
       for (let i = 0; i < targets.length; i++) {
@@ -156,6 +158,7 @@ export function useBatchPipelineActions({
         const sId = ep.seriesId || currentSeriesId;
         if (!sId) {
           failCount++;
+          failures.push(`${epLabel}: missing series ID`);
           continue;
         }
 
@@ -172,10 +175,12 @@ export function useBatchPipelineActions({
           doneCount++;
           totalMale += Number(data.maleCueCount || 0);
           totalFemale += Number(data.femaleCueCount || 0);
+          totalUnclassified += Number(data.unclassifiedCueCount || 0);
           await refreshEpisodeIfOriginActive(sId, epId);
         } catch (err) {
           console.error(`[BatchRescanGender] Failed on ${epLabel}:`, err);
           failCount++;
+          failures.push(`${epLabel}: ${err.message || 'Rescan failed'}`);
         } finally {
           setRescanningEpisodeIds((prev) => {
             const next = new Set(prev);
@@ -196,8 +201,12 @@ export function useBatchPipelineActions({
       } else {
         setBatchSuccess(
           `🎉 ស្កេនភេទ 1-by-1 ចប់ ${doneCount}/${targets.length} ភាគ: 👨 ប្រុស ${totalMale} ឃ្លា • 👩 ស្រី ${totalFemale} ឃ្លា!` +
+          (totalUnclassified > 0 ? ` • មិនច្បាស់ ${totalUnclassified} ឃ្លា` : '') +
           (failCount > 0 ? ` (បរាជ័យ ${failCount})` : '')
         );
+      }
+      if (failures.length > 0) {
+        setBatchError(`⚠️ ភាគដែលស្កេនបរាជ័យ: ${failures.slice(0, 3).join(' • ')}${failures.length > 3 ? ` • និង ${failures.length - 3} ភាគទៀត` : ''}`);
       }
     } finally {
       rescanGenderAbortRef.current = false;

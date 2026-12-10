@@ -1231,18 +1231,18 @@ export default function DubbingStepCardsBar({
                   តើអ្នកចង់បម្លែងគ្រប់ Script ទាំង {targetEpisodes.length} ភាគ {totalSegmentsCount > 0 ? `(${totalSegmentsCount} ឃ្លា)` : ''}?
                 </div>
                 <div style={{ color: '#d8b4fe', fontSize: '0.76rem' }}>
-                  AI នឹងបកប្រែឡើងវិញជាភាសា Subtitle ខ្លី ចំខ្លឹមសារ ១០០% (បែបកុនចិន/ហុងកុង ទំនើប)
+                  AI នឹងពិនិត្យបរិបទពេញភាគ ហើយកែតែឃ្លាដែលស្តាប់មិនធម្មជាតិ ឬវែងហួសពេលនិយាយ។
                 </div>
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 7, paddingLeft: 4 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />
-                  <span><strong>ខ្លី ចំអត្ថន័យ ១០០%៖</strong> កាត់បន្ថយពាក្យសម្ដីវែងអូសបន្លាយឥតប្រយោជន៍</span>
+                  <span><strong>កែតែឃ្លាដែលត្រូវការ៖</strong> រក្សាឃ្លាខ្មែរដែលនិយាយធម្មជាតិឱ្យនៅដដែល</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />
-                  <span><strong>Lip-sync ត្រូវមាត់៖</strong> ជួយឱ្យសំឡេង AI និយាយរលូន មិនហៀរជាន់ឃ្លាបន្ទាប់</span>
+                  <span><strong>រក្សា TTS Ready៖</strong> បង្កើតសំឡេងឡើងវិញតែឃ្លាដែលបានកែពិតប្រាកដ</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <Check size={14} color="#34d399" style={{ flexShrink: 0 }} />

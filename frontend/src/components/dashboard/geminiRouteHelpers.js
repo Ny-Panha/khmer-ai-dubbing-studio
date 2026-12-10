@@ -393,12 +393,15 @@ export function checkEpisodeHasCompactReady(ep) {
   }
   const segments = getStoredEpisodeSegments(ep);
   if (!Array.isArray(segments) || !segments.length) return false;
-  const sourceOf = s => String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || '').trim();
+  const sourceOf = s => String(s.originalChineseText || s.chineseText || s.originalText || s.original || s.spokenAudioText || s.originalKhmerText || s.textKh || s.khmerTranslatedText || s.khmerText || s.khmer || '').trim();
   const translatable = segments.filter(s => sourceOf(s) && !s.userAdded);
   return translatable.length > 0 && translatable.every(s => {
-    const text = String(s.khmerTranslatedText || s.khmerText || s.khmer || '');
-    return s.compactReviewVersion === 'v10_context_fidelity' && s.compactReviewedSource === sourceOf(s) &&
-      s.compactReviewedText === text && Boolean(text.trim()) && validateKhmerAcknowledgment(text, sourceOf(s), s).valid;
+    const text = String(s.textKh || s.khmerTranslatedText || s.khmerText || s.khmer || '');
+    const source = sourceOf(s);
+    const validationSource = /[\u3400-\u9fff]/u.test(source) ? source : '';
+    return s.compactReviewVersion === 'v11_surgical_polish' && s.compactReviewedSource === source &&
+      s.compactReviewedText === text.normalize('NFC').replace(/\s+/g, ' ').trim() &&
+      Boolean(text.trim()) && validateKhmerAcknowledgment(text, validationSource, s).valid;
   });
 }
 

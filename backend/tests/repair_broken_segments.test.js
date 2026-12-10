@@ -14,6 +14,7 @@ const {
 } = require('../services/repairBrokenService');
 const { filterValidChineseAsrSegments } = require('../services/pipeline/stages/stage4_analyzeDialogueAudio');
 const { stitchAndDeduplicateSegments } = require('../services/pipeline/chunkOrchestrator');
+const { writeAudioProvenance } = require('../services/ttsService');
 const {
   ProductionJobQueue,
   JOB_STATUS,
@@ -1439,6 +1440,109 @@ test('runRepairBrokenSegmentsJob: aligns ACKNOWLEDGMENT_GENDER_MISMATCH under ma
     assert.equal(seg12.khmerText, 'បាទ!');
     // Genuine manualTextOverridden + translationSource='manual' must remain untouched
     assert.equal(seg13.khmerText, 'ចាស។');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('runRepairBrokenSegmentsJob: restores missing Khmer text only from verified matching audio provenance', async () => {
+  const { tmpRoot, projectsDir } = makeTempProjectsDir();
+  const seriesId = 'series_audio_text_recovery';
+  const episodeId = 'ep_2';
+  const seriesDir = path.join(projectsDir, seriesId);
+  const epAudioDir = path.join(seriesDir, 'episodes', episodeId, 'audio');
+  fs.mkdirSync(epAudioDir, { recursive: true });
+
+  const audioPath = path.join(epAudioDir, 'seg_pinyin_voice.mp3');
+  const recoveredText = 'ពួកម៉ាក ខ្ញុំគឺ​ Fang Hao Yu';
+  fs.writeFileSync(audioPath, Buffer.alloc(512, 0x7f));
+  writeAudioProvenance(audioPath, {
+    voiceId: 'km-KH-PisethNeural',
+    actualVoiceId: 'km-KH-PisethNeural',
+    text: recoveredText,
+  });
+
+  const segment = {
+    id: 'seg_pinyin',
+    startSec: 124.18,
+    endSec: 127.18,
+    textKh: '',
+    khmerText: '',
+    textZh: '',
+    chineseText: '',
+    voiceId: 'km-KH-PisethNeural',
+    audioPath,
+    audioFile: path.basename(audioPath),
+    audioUrl: `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/${path.basename(audioPath)}`,
+    ttsStatus: 'outdated',
+    audioOutdated: true,
+  };
+  fs.writeFileSync(path.join(seriesDir, 'series.json'), JSON.stringify({
+    id: seriesId,
+    episodes: [{ id: episodeId, episodeNumber: 2, audioOutdated: true, scriptData: { segments: [segment] } }],
+  }));
+
+  try {
+    const result = await runRepairBrokenSegmentsJob({
+      seriesId,
+      episodeId,
+      config: { repairText: true, repairVoice: false, skipTts: true },
+    }, {
+      projectsDir,
+      baseUploadsDir: tmpRoot,
+      translateBatchFn: async () => assert.fail('A verified prior translation should not call the AI translator'),
+      generateBatchTtsFn: async () => assert.fail('Matching verified audio should not be regenerated'),
+    });
+
+    assert.equal(result.status, 'completed');
+    assert.equal(result.fixedCount, 1);
+    assert.equal(result.remainingCount, 0);
+    assert.deepEqual(result.unresolvedSegments, []);
+    assert.equal(fs.existsSync(audioPath), true);
+
+    const persistedSeries = JSON.parse(fs.readFileSync(path.join(seriesDir, 'series.json'), 'utf8'));
+    const persistedEpisode = JSON.parse(fs.readFileSync(path.join(seriesDir, 'episodes', episodeId, 'episode-data.json'), 'utf8'));
+    const persisted = persistedEpisode.scriptData.segments[0];
+    assert.equal(persisted.khmerText, recoveredText);
+    assert.equal(persisted.ttsStatus, 'ready');
+    assert.equal(persisted.audioOutdated, false);
+    assert.equal(persisted.audioGenerated, true);
+    assert.equal(persistedSeries.episodes[0].audioOutdated, false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('runRepairBrokenSegmentsJob: reports the segment ID and reason when missing source cannot be recovered', async () => {
+  const { tmpRoot, projectsDir } = makeTempProjectsDir();
+  const seriesId = 'series_missing_repair_source';
+  const episodeId = 'ep_1';
+  const seriesDir = path.join(projectsDir, seriesId);
+  fs.mkdirSync(seriesDir, { recursive: true });
+  fs.writeFileSync(path.join(seriesDir, 'series.json'), JSON.stringify({
+    id: seriesId,
+    episodes: [{
+      id: episodeId,
+      scriptData: {
+        segments: [{ id: 'seg_without_source', khmerText: '', chineseText: '', ttsStatus: 'pending' }],
+      },
+    }],
+  }));
+
+  try {
+    const result = await runRepairBrokenSegmentsJob({
+      seriesId,
+      episodeId,
+      config: { repairText: true, repairVoice: false, skipTts: true },
+    }, { projectsDir, baseUploadsDir: tmpRoot });
+
+    assert.equal(result.status, 'partial');
+    assert.equal(result.fixedCount, 0);
+    assert.equal(result.remainingCount, 1);
+    assert.deepEqual(result.unresolvedSegments, [{
+      id: 'seg_without_source',
+      reason: 'missing_source_text_and_trusted_audio_provenance',
+    }]);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

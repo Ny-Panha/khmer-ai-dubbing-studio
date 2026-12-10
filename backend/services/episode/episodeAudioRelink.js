@@ -47,6 +47,58 @@ function resolveExpectedVoice(seg) {
   return '';
 }
 
+function resolveVoiceFromAudioRef(ref) {
+  if (typeof ref !== 'string' || !ref) return '';
+  const match = ref.split(/[?#]/)[0].match(/km-KH-(Piseth|Sreymom)Neural/i);
+  if (!match) return '';
+  return `km-KH-${match[1][0].toUpperCase()}${match[1].slice(1).toLowerCase()}Neural`;
+}
+
+function hasAudioRefVoiceMismatch(seg, expectedVoice) {
+  if (!expectedVoice) return false;
+  const actualVoice = resolveVoiceFromAudioRef(seg.actualVoiceId || '');
+  if (actualVoice && actualVoice !== expectedVoice) return true;
+  const refs = [
+    seg.audioUrl, seg.audioPath, seg.audioFile, seg.audioFileName,
+    seg.rawAudioPath, seg.rawAudioFile,
+  ].filter(Boolean);
+  return refs.some((ref) => {
+    const refVoice = resolveVoiceFromAudioRef(ref);
+    return refVoice && refVoice !== expectedVoice;
+  });
+}
+
+function hasVoiceMismatch(seg) {
+  return hasAudioRefVoiceMismatch(seg, resolveExpectedVoice(seg));
+}
+
+function quarantineVoiceMismatchedSegment(seg) {
+  if (!hasVoiceMismatch(seg)) return false;
+  let mutated = false;
+  for (const field of [
+    'audioUrl', 'audioPath', 'audioFile', 'audioFileName',
+    'rawAudioPath', 'rawAudioFile', 'actualVoiceId', 'rawVoiceId',
+  ]) {
+    if (seg[field] !== null) {
+      seg[field] = null;
+      mutated = true;
+    }
+  }
+  if (seg.ttsStatus !== 'outdated') {
+    seg.ttsStatus = 'outdated';
+    mutated = true;
+  }
+  if (seg.audioOutdated !== true) {
+    seg.audioOutdated = true;
+    mutated = true;
+  }
+  if (seg.audioGenerated !== false) {
+    seg.audioGenerated = false;
+    mutated = true;
+  }
+  return mutated;
+}
+
 function buildSharedCacheIndex() {
   const index = new Map();
   const sharedCacheDir = path.join(getUploadsDir(), 'cache');
@@ -268,40 +320,94 @@ function isSegmentAudioValidOnDisk(seg, epAudioPrefix, epAudioFileSet, epAudioDi
   const urlClean = typeof seg.audioUrl === 'string' ? seg.audioUrl.split('?')[0] : '';
   if (urlClean.startsWith(epAudioPrefix)) {
     const fname = urlClean.slice(epAudioPrefix.length);
-    return Boolean(fname && !fname.includes('/') && epAudioFileSet.has(fname));
-  }
-  if (!urlClean && typeof seg.audioFile === 'string' && epAudioFileSet.has(path.basename(seg.audioFile))) {
-    return true;
+    if (fname && !fname.includes('/') && epAudioFileSet.has(fname)) {
+      const candidate = path.join(epAudioDir, fname);
+      if (fs.statSync(candidate).size > 0) return true;
+    }
   }
   const resolved = resolveSegmentAudioPathOnDisk(seg, urlClean, epAudioDir, episodeId, cleanSeries);
   return Boolean(resolved && fs.statSync(resolved).size > 0);
 }
 
-function verifySegmentAudioRefsOnDisk(segments, cleanSeries, episodeId, epAudioDir, epAudioFileSet) {
+function verifyActiveAudioOnDisk(seg, cleanSeries, episodeId, epAudioDir, epAudioFileSet) {
+  if (!firstTruthy(seg.audioUrl, seg.audioPath, seg.audioFile)) return false;
+  const epAudioPrefix = `/uploads/projects/${cleanSeries}/episodes/${episodeId}/audio/`;
+  const existsValid = isSegmentAudioValidOnDisk(
+    seg, epAudioPrefix, epAudioFileSet, epAudioDir, episodeId, cleanSeries
+  );
+  if (existsValid) {
+    if (seg.audioFileMissing) {
+      delete seg.audioFileMissing;
+      return true;
+    }
+    return false;
+  }
+
+  let mutated = false;
+  for (const field of ['audioUrl', 'audioPath', 'audioFile', 'audioFileName']) {
+    if (seg[field] !== null) {
+      seg[field] = null;
+      mutated = true;
+    }
+  }
+  if (seg.ttsStatus !== 'pending') {
+    seg.ttsStatus = 'pending';
+    mutated = true;
+  }
+  if (seg.audioGenerated !== false) {
+    seg.audioGenerated = false;
+    mutated = true;
+  }
+  if (!seg.audioFileMissing) {
+    seg.audioFileMissing = true;
+    mutated = true;
+  }
+  return mutated;
+}
+
+function verifyCachedAudioVariants(seg, cleanSeries, episodeId, epAudioDir, epAudioFileSet) {
   let mutated = false;
   const epAudioPrefix = `/uploads/projects/${cleanSeries}/episodes/${episodeId}/audio/`;
-  for (const seg of segments) {
-    if (!seg) continue;
-    if (!firstTruthy(seg.audioUrl, seg.audioPath, seg.audioFile)) {
-      if (seg.audioFileMissing) {
-        delete seg.audioFileMissing;
-        mutated = true;
-      }
-      continue;
-    }
-    const existsValid = isSegmentAudioValidOnDisk(seg, epAudioPrefix, epAudioFileSet, epAudioDir, episodeId, cleanSeries);
-    if (!existsValid && !seg.audioFileMissing) {
-      seg.audioFileMissing = true;
-      mutated = true;
-    } else if (existsValid && seg.audioFileMissing) {
-      delete seg.audioFileMissing;
+  for (const field of ['voiceAudioVariants', 'deliveryVariants']) {
+    const variants = seg[field];
+    if (!variants || typeof variants !== 'object') continue;
+    for (const [key, variant] of Object.entries(variants)) {
+      if (!variant || typeof variant !== 'object') continue;
+      const firstVariantRef = firstTruthy(variant.audioUrl, variant.audioPath, variant.audioFile);
+      if (!firstVariantRef) continue;
+      const variantVoice = firstTruthy(
+        variant.voiceOverride,
+        variant.voiceId,
+        variant.actualVoiceId,
+        resolveVoiceFromAudioRef(key),
+        resolveVoiceFromAudioRef(firstVariantRef)
+      );
+      const variantMatchesVoice = !hasAudioRefVoiceMismatch(variant, variantVoice);
+      if (
+        variantMatchesVoice &&
+        isSegmentAudioValidOnDisk(variant, epAudioPrefix, epAudioFileSet, epAudioDir, episodeId, cleanSeries)
+      ) continue;
+      delete variants[key];
       mutated = true;
     }
   }
   return mutated;
 }
 
-function relinkSingleSegment(seg, ctx, cleanSeries, episodeId, epAudioDir, epAudioOutdated = false) {
+function verifySegmentAudioRefsOnDisk(segments, cleanSeries, episodeId, epAudioDir, epAudioFileSet) {
+  let mutated = false;
+  for (const seg of segments) {
+    if (!seg) continue;
+    if (quarantineVoiceMismatchedSegment(seg)) {
+      mutated = true;
+    }
+    if (verifyActiveAudioOnDisk(seg, cleanSeries, episodeId, epAudioDir, epAudioFileSet)) mutated = true;
+    if (verifyCachedAudioVariants(seg, cleanSeries, episodeId, epAudioDir, epAudioFileSet)) mutated = true;
+  }
+  return mutated;
+}
+
+function relinkSingleSegment(seg, ctx, cleanSeries, episodeId, epAudioDir, allowVoiceMismatchRelink = false) {
   const sid = String(firstTruthy(seg.segmentId, seg.id, ''));
   const segText = String(firstTruthy(seg.khmer, seg.khmerText, seg.khmerTranslatedText, seg.text, '')).trim();
   const expectedVoice = resolveExpectedVoice(seg);
@@ -311,9 +417,8 @@ function relinkSingleSegment(seg, ctx, cleanSeries, episodeId, epAudioDir, epAud
     applyProvenanceHitToSegment(seg, provenanceHit, sid, expectedVoice, ctx, epAudioDir);
     return true;
   }
-  // Never fall back to filename-only legacy relinking when episode or segment audio is outdated
-  // (e.g. after Step 1 script re-translation), or when disk sidecars prove the MP3 belongs to different text.
-  if (epAudioOutdated || seg.audioOutdated || seg.ttsStatus === 'outdated' || !sid) return false;
+  // Never fall back to filename-only legacy relinking for a segment whose own audio is outdated.
+  if ((!allowVoiceMismatchRelink && (seg.audioOutdated || seg.ttsStatus === 'outdated')) || !sid) return false;
   const segTextHashSet = new Set(segTextHashes);
   const sidecarsForSeg = ctx.sidecarsBySegId.get(sid) || [];
   const mismatchedSidecarFiles = new Set(
@@ -330,6 +435,8 @@ function relinkSingleSegment(seg, ctx, cleanSeries, episodeId, epAudioDir, epAud
   seg.audioFile = matchedFile;
   seg.ttsStatus = 'ready';
   seg.audioGenerated = true;
+  seg.audioOutdated = false;
+  seg.actualVoiceId = expectedVoice || seg.actualVoiceId;
   delete seg.audioFileMissing;
   return true;
 }
@@ -396,11 +503,38 @@ function segmentNeedsRelink(seg) {
   return !seg.audioUrl || !seg.audioPath || seg.ttsStatus !== 'ready' || Boolean(seg.audioFileMissing) || Boolean(seg.audioOutdated);
 }
 
+function clearCompletedVoiceSwitchState(segments) {
+  let mutated = false;
+  for (const seg of segments) {
+    if (!seg || seg.ttsStatus !== 'ready' || seg.audioOutdated || seg.audioFileMissing) continue;
+    if (!seg.audioUrl && !seg.audioPath && !seg.audioFile) continue;
+
+    if (seg.isVoiceSwitching !== false) {
+      seg.isVoiceSwitching = false;
+      mutated = true;
+    }
+    if (seg.textStatus === 'generating') {
+      seg.textStatus = 'ready';
+      mutated = true;
+    }
+    if (seg.voiceSwitchRetryCount !== 0) {
+      seg.voiceSwitchRetryCount = 0;
+      mutated = true;
+    }
+    if (seg.voiceSwitchNextRetryAt != null) {
+      seg.voiceSwitchNextRetryAt = null;
+      mutated = true;
+    }
+  }
+  return mutated;
+}
+
 function hydrateEpisodeSegmentAudio(ep, cleanSeries, seriesDir) {
   const segments = ep.scriptData?.segments;
   if (!Array.isArray(segments) || segments.length === 0) return false;
   const epAudioDir = path.join(seriesDir, 'episodes', ep.id, 'audio');
   let mutated = quarantineCrossScopeSegments(segments, ep.id, cleanSeries);
+  if (clearCompletedVoiceSwitchState(segments)) mutated = true;
 
   try {
     const allEntries = fs.existsSync(epAudioDir) ? fs.readdirSync(epAudioDir) : [];
@@ -421,15 +555,33 @@ function hydrateEpisodeSegmentAudio(ep, cleanSeries, seriesDir) {
       mutated = true;
     }
 
+    const voiceMismatchSegments = new Set(
+      segments.filter((seg) => (
+        seg &&
+        !seg.audioOutdated &&
+        seg.ttsStatus !== 'outdated' &&
+        hasVoiceMismatch(seg)
+      ))
+    );
+    if (verifySegmentAudioRefsOnDisk(segments, cleanSeries, ep.id, epAudioDir, allEntrySet)) {
+      mutated = true;
+    }
+
     const segmentsNeedingRelink = segments.filter(segmentNeedsRelink);
     let hydratedCount = 0;
 
     if (segmentsNeedingRelink.length > 0) {
       const neededIds = new Set(segmentsNeedingRelink.map((s) => String(s.segmentId || s.id || '')).filter(Boolean));
       const ctx = buildAudioRelinkContext(epAudioDir, cleanSeries, ep.id, allEntries, neededIds);
-      const epAudioOutdated = Boolean(ep.audioOutdated || ep.isAudioOutdated);
       for (const seg of segmentsNeedingRelink) {
-        if (relinkSingleSegment(seg, ctx, cleanSeries, ep.id, epAudioDir, epAudioOutdated)) {
+        if (relinkSingleSegment(
+          seg,
+          ctx,
+          cleanSeries,
+          ep.id,
+          epAudioDir,
+          voiceMismatchSegments.has(seg)
+        )) {
           hydratedCount++;
           mutated = true;
         }

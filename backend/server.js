@@ -87,6 +87,7 @@ app.use((err, req, res, next) => {
 
 // Start Server
 let server = null;
+let startupVoiceBankSyncScheduled = false;
 if (require.main === module) {
   // Enable live .env key hot-reload (when GEMINI_API_KEY* is edited in .env while server runs)
   try {
@@ -133,6 +134,18 @@ if (require.main === module) {
     server = app.listen(PORT, "0.0.0.0", () => {
       isServerReady = true;
       console.log(`🚀 Khmer AI Dubbing Backend running on http://localhost:${PORT}`);
+      if (!startupVoiceBankSyncScheduled &&
+          process.env.NODE_ENV !== "test" &&
+          !process.env.NODE_TEST_CONTEXT) {
+        startupVoiceBankSyncScheduled = true;
+        setTimeout(() => {
+          Promise.resolve()
+            .then(() => require("./services/ttsVoiceBankStartupSync").runStartupVoiceBankSync())
+            .catch((error) => {
+              console.error(`[VoiceBank] startup sync failed: ${error.stack || error.message}`);
+            });
+        }, 1500);
+      }
     });
     server.requestTimeout = 0;
     server.setTimeout(0);

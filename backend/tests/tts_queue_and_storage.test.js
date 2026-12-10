@@ -46,6 +46,31 @@ test('single and batch share one provider slot; interactive takes priority over 
   assert.deepEqual(q.stats(), {active:0,pending:0,limit:1,maxConcurrency:1});
 });
 
+test('background work can detect active or queued interactive TTS requests', async () => {
+  const q = createTtsQueue({...clock(),concurrency:1});
+  let releaseBatch;
+  const batch = q.run(() => new Promise(resolve => { releaseBatch = resolve; }), {interactive:false});
+  await flush();
+  assert.equal(q.hasInteractiveWork(), false);
+
+  const interactive = q.run(() => 'interactive');
+  await flush();
+  assert.equal(q.hasInteractiveWork(), true);
+  releaseBatch('batch');
+  assert.deepEqual(await Promise.all([batch, interactive]), ['batch', 'interactive']);
+  await flush();
+  assert.equal(q.hasInteractiveWork(), false);
+
+  let releaseInteractive;
+  const activeInteractive = q.run(() => new Promise(resolve => { releaseInteractive = resolve; }));
+  await flush();
+  assert.equal(q.hasInteractiveWork(), true);
+  releaseInteractive('done');
+  assert.equal(await activeInteractive, 'done');
+  await flush();
+  assert.equal(q.hasInteractiveWork(), false);
+});
+
 test('batch retries one confirmed 429 after shared cooldown and interactive never opens a socket during it', async () => {
   const time = clock();
   let until = 0, calls = 0;
@@ -107,20 +132,20 @@ test('workspace recreation after deleting uploads and private cleanup never remo
   }
 });
 
-test('four real scheduler slots with interactive priority; never exceed the configured cap', async () => {
+test('three real scheduler slots with interactive priority; never exceed the configured cap', async () => {
   const q=createTtsQueue({...clock(),concurrency:4});
   const order=[],releases=[];
-  const batch=Array.from({length:4},(_,i)=>q.run(()=>{order.push(i);return new Promise(r=>releases[i]=r);},{interactive:false}));
+  const batch=Array.from({length:3},(_,i)=>q.run(()=>{order.push(i);return new Promise(r=>releases[i]=r);},{interactive:false}));
   const waiting=q.run(()=>{order.push('batch');return 'batch';},{interactive:false});
   const single=q.run(()=>{order.push('single');return 'single';});
   await flush();
-  assert.deepEqual(order,[0,1,2,3]);
-  assert.equal(q.stats().active,4);
+  assert.deepEqual(order,[0,1,2]);
+  assert.equal(q.stats().active,3);
   releases[0](0);
   assert.equal(await single,'single');
   await flush();
-  assert.deepEqual(order,[0,1,2,3,'single','batch']);
-  for(let i=1;i<4;i++) releases[i](i);
+  assert.deepEqual(order,[0,1,2,'single','batch']);
+  for(let i=1;i<3;i++) releases[i](i);
   await Promise.all([...batch,waiting]);
   await flush();
   assert.equal(q.stats().active,0);
@@ -160,14 +185,14 @@ test('three rapid interactive clip requests queue ahead of waiting batch work wi
   assert.equal(q.stats().pending, 0);
 });
 
-test('429 drops shared limit to one, ignores stale in-flight successes, and recovers one slot per three successes', async () => {
+test('429 drops shared limit to one and recovers only up to the configured cap', async () => {
   const time=clock();
   let until=0,calls=0,fail;
   const remaining=[];
   const q=createTtsQueue({...time,concurrency:4,getCooldownError:()=>until>time.now()?Object.assign(Error('429'),{code:'TTS_RATE_LIMIT',retryAfterSec:Math.ceil((until-time.now())/1000)}):null});
   const first=q.run(()=>new Promise((_,reject)=>{fail=reject;}));
   const check=assert.rejects(first,{code:'TTS_RATE_LIMIT'});
-  const running=Array.from({length:3},()=>q.run(()=>new Promise(r=>remaining.push(r)),{interactive:false}));
+  const running=Array.from({length:2},()=>q.run(()=>new Promise(r=>remaining.push(r)),{interactive:false}));
   const next=q.run(()=>{calls++;return 'ok';},{interactive:false});
   await flush();
   until=10000;
@@ -195,10 +220,10 @@ test('429 drops shared limit to one, ignores stale in-flight successes, and reco
   assert.equal(q.stats().limit,3);
   for(let i=0;i<3;i++) await q.run(()=> 'ok');
   await flush();
-  assert.equal(q.stats().limit,4);
+  assert.equal(q.stats().limit,3);
 });
 
-test('two transient network errors halve concurrency with a floor of three and recover after three successes', async()=>{
+test('transient network errors preserve the three-call provider ceiling', async()=>{
   const q=createTtsQueue({...clock(),concurrency:4,isNetworkError:err=>err.code==='ECONNRESET'});
   for(let i=0;i<2;i++) await assert.rejects(q.run(()=>{throw Object.assign(Error('network'),{code:'ECONNRESET'});}),{code:'ECONNRESET'});
   await flush();
@@ -207,10 +232,10 @@ test('two transient network errors halve concurrency with a floor of three and r
   assert.equal(q.stats().limit,3);
   await q.run(()=> 'ok');
   await flush();
-  assert.equal(q.stats().limit,4);
+  assert.equal(q.stats().limit,3);
 });
 
-test('two transient network errors halve ten slots to five and keep 429 throttling at one', async () => {
+test('provider concurrency remains capped at three and keeps 429 throttling at one', async () => {
   const q = createTtsQueue({ ...clock(), concurrency: 10, isNetworkError: (err) => err.code === 'ECONNRESET' });
   for (let i = 0; i < 2; i++) {
     await assert.rejects(
@@ -219,7 +244,7 @@ test('two transient network errors halve ten slots to five and keep 429 throttli
     );
   }
   await flush();
-  assert.equal(q.stats().limit, 5);
+  assert.equal(q.stats().limit, 3);
 
   const singleSlot = createTtsQueue({
     ...clock(),
@@ -271,25 +296,25 @@ test('timed-out transport retains its provider slot until actual settlement', as
   assert.equal(q.stats().active,0);
 });
 
-test('configured provider cap accepts 1 through 12 and safely clamps invalid inputs',()=>{
-  for(const [input,expected] of [[1,1],[2,2],[3,3],[4,4],[5,5],[6,6],[8,8],[10,10],[12,12],[99,12],[0,10],['bad',10],[3.8,3]]){
+test('configured provider cap accepts 1 through 3 and safely clamps invalid inputs',()=>{
+  for(const [input,expected] of [[1,1],[2,2],[3,3],[4,3],[5,3],[8,3],[10,3],[12,3],[99,3],[0,3],['bad',3],[3.8,3]]){
     assert.equal(createTtsQueue({...clock(),concurrency:input}).stats().limit,expected);
   }
 });
 
-test('TTS_CONCURRENCY defaults to 10, supports the legacy env name, and takes precedence',()=>{
+test('TTS_CONCURRENCY defaults to 3, supports the legacy env name, and caps overrides',()=>{
   const previousTts = process.env.TTS_CONCURRENCY;
   const previousEdgeTts = process.env.EDGE_TTS_CONCURRENCY;
   try {
     delete process.env.TTS_CONCURRENCY;
     delete process.env.EDGE_TTS_CONCURRENCY;
-    assert.equal(getConfiguredTtsConcurrency(),10);
+    assert.equal(getConfiguredTtsConcurrency(),3);
     process.env.EDGE_TTS_CONCURRENCY='8';
-    assert.equal(getConfiguredTtsConcurrency(),8);
+    assert.equal(getConfiguredTtsConcurrency(),3);
     process.env.TTS_CONCURRENCY='11';
-    assert.equal(getConfiguredTtsConcurrency(),11);
+    assert.equal(getConfiguredTtsConcurrency(),3);
     process.env.TTS_CONCURRENCY='99';
-    assert.equal(getConfiguredTtsConcurrency(),12);
+    assert.equal(getConfiguredTtsConcurrency(),3);
   } finally {
     if (previousTts === undefined) delete process.env.TTS_CONCURRENCY;
     else process.env.TTS_CONCURRENCY=previousTts;
@@ -298,7 +323,7 @@ test('TTS_CONCURRENCY defaults to 10, supports the legacy env name, and takes pr
   }
 });
 
-test('default TTS queue starts ten provider calls concurrently',async()=>{
+test('default TTS queue starts at most three provider calls concurrently',async()=>{
   const q=createTtsQueue({...clock()});
   let release;
   const gate=new Promise(resolve=>{release=resolve;});
@@ -309,9 +334,9 @@ test('default TTS queue starts ten provider calls concurrently',async()=>{
     return 'ok';
   }));
   await flush();
-  assert.equal(started,10);
-  assert.equal(q.stats().active,10);
-  assert.equal(q.stats().pending,2);
+  assert.equal(started,3);
+  assert.equal(q.stats().active,3);
+  assert.equal(q.stats().pending,9);
   release();
   assert.deepEqual(await Promise.all(jobs),Array(12).fill('ok'));
 });

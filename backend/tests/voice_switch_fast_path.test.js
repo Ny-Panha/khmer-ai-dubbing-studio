@@ -60,12 +60,19 @@ describe('Single-Segment Voice Switch Fast Path & Honest Generating Status', () 
     assert.ok(panelSrc.includes(') : isGenerating ? ('), 'Badge must use the selected segment generating state');
     assert.ok(panelSrc.includes('កំពុងបង្កើតសំឡេង... (Generating)'), 'Badge must display honest Generating text while waiting');
     assert.ok(!panelSrc.includes('switchingVoiceTarget'), 'A switch on one clip must not lock voice buttons on another clip');
-    assert.equal((panelSrc.match(/disabled=\{isNonSpeech\}/g) || []).length, 2, 'Voice switching remains enabled while TTS is in flight');
+    const voiceButtonsStart = panelSrc.indexOf('data-testid="voice-switch-male-btn"');
+    const voiceButtonsEnd = panelSrc.indexOf('/* Clean 2-Column Mute Toggles', voiceButtonsStart);
+    const voiceButtons = panelSrc.slice(voiceButtonsStart, voiceButtonsEnd);
+    assert.ok(!voiceButtons.includes('disabled={isNonSpeech}'), 'Voice assignment must stay selectable for non-speech cues');
+    assert.equal((voiceButtons.match(/!isNonSpeech/g) || []).length, 2, 'Non-speech cues must update assignment without starting TTS');
+    assert.ok(!voiceButtons.includes('if (isPisethActive'), 'Selected-state styling must not suppress a corrective voice assignment');
+    assert.ok(!voiceButtons.includes('if (isSreymomActive'), 'Selected-state styling must not suppress a corrective voice assignment');
     assert.ok(settingsSrc.indexOf('function playSegmentAudio(') > settingsSrc.indexOf('const handleClipVoiceChange'), 'playSegmentAudio must be hoisted so the voice handler dependency cannot hit the temporal dead zone');
     const handlerStart = settingsSrc.indexOf('const handleClipVoiceChange = useCallback');
     const handlerEnd = settingsSrc.indexOf('const handleClipSpeedChange', handlerStart);
     const handler = settingsSrc.slice(handlerStart, handlerEnd);
     assert.ok(handler.includes('setRegenStatusMap((prev) => ({ ...prev, [segKey]'), 'Voice switch progress must be tracked by segment key');
+    assert.ok(handler.includes('onUpdateSegmentVoice(segIdOrIndex, newVoiceId, autoRegen, effectiveIndex)'), 'Clip voice handler must honor whether TTS is appropriate for the segment');
     assert.ok(!handler.includes('setRegeneratingId('), 'Voice switching must not use a global generating lock');
   });
 

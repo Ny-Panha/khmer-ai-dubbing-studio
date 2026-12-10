@@ -22,7 +22,7 @@ import {
 import {
   splitKhmerTextIntoHalves,
 } from './khmerTextSplitter.js';
-import { getSegmentRelativePlaybackRate } from './audioSyncUtils.js';
+import { getSegmentRelativePlaybackRateForSegment } from './audioSyncUtils.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────
 
@@ -619,11 +619,9 @@ export function splitSegment(state, { segKey, splitTime }) {
   const dur2 = r2(effectiveEnd - roundedSplit);
   const hasAudio = Boolean(targetSeg.audioGenerated || targetSeg.audioFile || targetSeg.audioUrl);
   const origOffset = typeof targetSeg.audioOffset === 'number' && !isNaN(targetSeg.audioOffset) ? targetSeg.audioOffset : 0;
-  const fileSpeed = targetSeg.audioFileSpeed ?? targetSeg.appliedSpeed ?? 1;
-  const requestedSpeed = targetSeg.speed ?? targetSeg.appliedSpeed ?? fileSpeed;
   const sourceOffsetRate = Math.min(4, Math.max(
     0.5,
-    getSegmentRelativePlaybackRate(requestedSpeed, fileSpeed)
+    getSegmentRelativePlaybackRateForSegment(targetSeg)
   ));
 
   const uid1 = targetSeg._uid ? `${targetSeg._uid}_a` : `seg_${Date.now()}_a_${Math.random().toString(36).substr(2, 4)}`;
@@ -1255,6 +1253,7 @@ export function resolveVoiceSegmentBounds(seg, idx = 0) {
     return { start, end: r3(start + audioSpan) };
   }
 
+  const slotSpan = Math.max(0.2, slotEnd - slotStart);
   const fallbackDur = getSegmentAudioDuration(seg, slotSpan);
   return { start, end: r3(start + Math.max(0.1, fallbackDur)) };
 }

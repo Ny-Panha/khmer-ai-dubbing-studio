@@ -8,13 +8,17 @@ import {
   firstTruthy,
   resolveSegmentIndex,
   replaceCacheBuster,
+  persistSegmentPatchReliably,
 } from './audioDubbingHelpers';
+import { saveTimelineOperationToLocalStorage } from '../../utils/projectStorage';
 import {
   buildTextRegenMergedSegment,
   buildSplitSegmentPair,
   buildTranslatedSegment,
   resolveTranslateDurationSec,
 } from './segmentTextHelpers';
+import { resolveAutoFitVoiceSwitchWindow } from './voiceSwitchHelpers';
+import { resolveVoiceSwitchSynthesisSettings, preserveFittedClipSlotBounds } from './voiceSwitchMetadata.js';
 
 function pickBestTranslatedKhmerText(res) {
   if (!res || !Array.isArray(res.options) || res.options.length === 0) return '';
@@ -100,13 +104,34 @@ export function useSegmentTextAndSplit({
     const videoId = getVideoId();
     const fallbackVoice = updatedSeg.speakerGender === 'FEMALE' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural';
     const targetVoiceId = updatedSeg.voiceId || fallbackVoice;
-    const activeSpeed = updatedSeg.userCustomSpeed ? updatedSeg.speed : (voiceSettings.speed || 'normal');
+    const synthSettings = resolveVoiceSwitchSynthesisSettings(targetSeg, voiceSettings);
+    const activeSpeed = synthSettings.activeSpeed;
+    const wasAutoFitted = Boolean(synthSettings.wasAutoFitted && !synthSettings.isManualSpeed);
+    const fitWindow = wasAutoFitted ? resolveAutoFitVoiceSwitchWindow(currentScript.segments, segIdx) : null;
 
     try {
       console.log(`🎙️ [Auto-Regen] Generating audio for segment #${segKey} ("${cleanText}")...`);
       const regenerated = await generateSingleSegmentAudio(
-        { ...updatedSeg, projectName: dramaName, videoId, seriesId, episodeId },
-        { speed: activeSpeed, voiceId: targetVoiceId, projectName: dramaName, videoId, seriesId, episodeId, forceRegen: true }
+        {
+          ...updatedSeg,
+          ...(fitWindow ? { availableSlotDuration: fitWindow.availableSlotDuration } : {}),
+          projectName: dramaName,
+          videoId,
+          seriesId,
+          episodeId,
+        },
+        {
+          speed: activeSpeed,
+          userCustomSpeed: synthSettings.isManualSpeed,
+          autoStretch: wasAutoFitted,
+          ...(wasAutoFitted ? { maxSpeed: synthSettings.maxAutoFitSpeed } : {}),
+          voiceId: targetVoiceId,
+          projectName: dramaName,
+          videoId,
+          seriesId,
+          episodeId,
+          forceRegen: true,
+        }
       );
       if (segmentRegenSeqRef.current[segKey] !== currentSeq) {
         console.log(`[Auto-Regen] Discarding stale audio response for segment #${segKey} (seq mismatch ${currentSeq} vs ${segmentRegenSeqRef.current[segKey]})`);
@@ -114,7 +139,7 @@ export function useSegmentTextAndSplit({
       }
 
       const currentItem = (scriptData?.segments && currentScript.segments[segIdx]) || targetSeg;
-      const merged = buildTextRegenMergedSegment({
+      const rawMerged = buildTextRegenMergedSegment({
         targetSeg,
         currentItem,
         regenerated,
@@ -123,6 +148,7 @@ export function useSegmentTextAndSplit({
         targetVoiceId,
         activeSpeed,
       });
+      const merged = preserveFittedClipSlotBounds(rawMerged, fitWindow, wasAutoFitted);
 
       setScriptData((prev) => {
         if (!prev?.segments) return prev;
@@ -138,6 +164,41 @@ export function useSegmentTextAndSplit({
       const allUpdatedSegments = (scriptData?.segments || []).map((s, i) =>
         s.id === segIdOrIndex || i === segIdx || String(s.id) === String(segIdOrIndex) ? merged : s
       );
+      if (seriesId && episodeId) {
+        const syncedAt = Date.now();
+        saveTimelineOperationToLocalStorage(seriesId, episodeId, {
+          segments: allUpdatedSegments,
+          updatedAt: syncedAt,
+          invalidateMaster: true,
+        });
+        if (merged?.autoFitted || merged?.autoStretch) {
+          persistSegmentPatchReliably({
+            seriesId,
+            episodeId,
+            seg: merged,
+            segIdx,
+            patch: {
+              speed: merged.speed,
+              appliedSpeed: merged.appliedSpeed,
+              audioFileSpeed: merged.audioFileSpeed,
+              baseAudioDurationSec: merged.baseAudioDurationSec,
+              naturalAudioDuration: merged.naturalAudioDuration,
+              audioDurationSec: merged.audioDurationSec,
+              audioDuration: merged.audioDuration,
+              finalAudioDuration: merged.finalAudioDuration,
+              audioStartSec: merged.audioStartSec,
+              audioEndSec: merged.audioEndSec,
+              autoStretch: Boolean(merged.autoStretch),
+              autoFitted: Boolean(merged.autoFitted),
+              autoStretched: Boolean(merged.autoStretched),
+            },
+            updatedAt: syncedAt,
+            contextLabel: 'TextRegen:AutoFit',
+            setScriptData,
+            scriptDataRef,
+          });
+        }
+      }
       const stillOutdated = allUpdatedSegments.some((s) => s.audioOutdated);
       triggerMasterAudioResync(allUpdatedSegments, dramaName, videoId, stillOutdated);
       setAudioOutdated(stillOutdated || Boolean(fullAudioUrl));
