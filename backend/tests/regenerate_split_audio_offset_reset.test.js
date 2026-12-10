@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { generateSingleSegmentAudio } = require('../services/ttsService');
+const { uploadsDir } = require('../utils/pathUtils');
 
 test('Regenerate Split Segment: audioOffset and trim flags reset to 0/false', async () => {
   // Mock segment that was created from a timeline split operation
@@ -18,25 +19,19 @@ test('Regenerate Split Segment: audioOffset and trim flags reset to 0/false', as
     userTrimmed: true,
   };
 
-  const tempOutputDir = path.resolve(__dirname, '../uploads/temp_test_audio');
-  if (!fs.existsSync(tempOutputDir)) {
-    fs.mkdirSync(tempOutputDir, { recursive: true });
-  }
+  const tempOutputDir = fs.mkdtempSync(path.join(uploadsDir, 'temp-test-audio-'));
+  try {
+    const result = await generateSingleSegmentAudio(splitSegment, tempOutputDir, {
+      forceRegen: true,
+      voiceId: 'km-KH-PisethNeural',
+    });
 
-  const result = await generateSingleSegmentAudio(splitSegment, tempOutputDir, {
-    forceRegen: true,
-    voiceId: 'km-KH-PisethNeural',
-  });
-
-  // Verify that fresh TTS audio generation unconditionally resets offset and trim
-  assert.equal(result.audioOffset, 0, 'audioOffset must reset to 0 for fresh audio');
-  assert.equal(result.audioTrimmed, false, 'audioTrimmed must reset to false');
-  assert.equal(result.userTrimmed, false, 'userTrimmed must reset to false');
-  assert.ok(result.audioDurationSec > 0, 'audioDurationSec must be > 0');
-
-  // Clean up generated test file
-  if (result.audioPath && fs.existsSync(result.audioPath)) {
-    try { fs.unlinkSync(result.audioPath); } catch (_) {}
+    assert.equal(result.audioOffset, 0, 'audioOffset must reset to 0 for fresh audio');
+    assert.equal(result.audioTrimmed, false, 'audioTrimmed must reset to false');
+    assert.equal(result.userTrimmed, false, 'userTrimmed must reset to false');
+    assert.ok(result.audioDurationSec > 0, 'audioDurationSec must be > 0');
+  } finally {
+    fs.rmSync(tempOutputDir, { recursive: true, force: true });
   }
 });
 

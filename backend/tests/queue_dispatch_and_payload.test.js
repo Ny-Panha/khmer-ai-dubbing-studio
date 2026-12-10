@@ -18,7 +18,7 @@ const {
   setTransientJobApiKey,
   getTransientJobApiKey,
 } = require('../services/pipeline/jobWorker');
-const { updateSeriesMetadata, saveSeriesMetadata } = require('../services/episodeService');
+const { getSeriesMetadata, updateSeriesMetadata, saveSeriesMetadata } = require('../services/episodeService');
 const { ffmpegHeavySemaphore } = require('../utils/asyncSemaphore');
 const { extractFramesAtTimestamps } = require('../services/ffmpegService');
 const { uploadsDir } = require('../utils/pathUtils');
@@ -336,7 +336,7 @@ test('updateSeriesMetadata updates target episode atomically without clobbering 
       return true;
     });
 
-    const finalMeta = JSON.parse(fs.readFileSync(path.join(seriesDir, 'series.json'), 'utf8'));
+    const finalMeta = getSeriesMetadata(testSeriesId, { forceDisk: true });
     const savedEp1 = finalMeta.episodes.find((e) => e.id === 'ep_1');
     const savedEp2 = finalMeta.episodes.find((e) => e.id === 'ep_2');
     assert.equal(savedEp1.status, 'translated');

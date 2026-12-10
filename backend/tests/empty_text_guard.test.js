@@ -6,6 +6,7 @@ const http = require('http');
 const express = require('express');
 
 const audioRoutes = require('../routes/audioRoutes');
+const { awaitPendingBatchMasterSync } = require('../routes/audio/ttsBatchPersistence');
 const { cleanTextForTts } = require('../services/ttsService');
 const { uploadsDir } = require('../utils/pathUtils');
 
@@ -226,6 +227,9 @@ test('Empty Text Guard: Batch branch gracefully skips empty segments without thr
     assert.ok(dataMixed.summaryMessage.includes('រំលង 1 ឃ្លា គ្មានអត្ថបទ'));
     const seg5Result = dataMixed.segments.find((s) => s.id === 5);
     assert.equal(seg5Result.ttsStatus, 'empty_text', 'Segment #5 must have ttsStatus empty_text');
+    const generatedSegment = dataMixed.segments.find((s) => s.id === 1);
+    assert.match(generatedSegment.audioUrl, /^\/uploads\/projects\/test_mixed_series\//);
+    await awaitPendingBatchMasterSync('test_mixed_series', 'ep_mixed');
   } finally {
     await new Promise((resolve) => server.close(resolve));
     for (const sId of ['test_empty_series', 'test_mixed_series']) {

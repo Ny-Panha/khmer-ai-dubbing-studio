@@ -37,9 +37,6 @@ backend/uploads/
 backend/backend/uploads/
 uploads/
 khmer_tts_voice_bank/
-!khmer_tts_voice_bank/
-khmer_tts_voice_bank/*
-!khmer_tts_voice_bank/readme.md
 *.tmp
 *.mp4
 *.mp3

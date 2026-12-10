@@ -2462,7 +2462,7 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
   }
 
   const isFemale = voiceId.includes("Sreymom");
-  const uploadsRoot = path.resolve(__dirname, "..", "uploads");
+  const uploadsRoot = path.resolve(GLOBAL_UPLOADS_DIR);
   const relPath = path.relative(uploadsRoot, outputPath).replace(/\\/g, "/");
   const cacheBustTime = Date.now();
   const calculatedAudioUrl = voiceMatchesRequested ? `/uploads/${relPath}?t=${cacheBustTime}` : null;
