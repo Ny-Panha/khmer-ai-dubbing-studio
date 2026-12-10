@@ -27,6 +27,8 @@ function isResolvedMediaMatchingRequestScope(reqRelPath, resolvedPath) {
 const { uploadsDir, safeDecodeURI, isSafeUploadPath, resolveMediaFileAsync, sanitizeProjectName, sanitizeEpisodeId } = require("../utils/pathUtils");
 
 const router = express.Router();
+const VIDEO_CHUNK_SIZE = 2 * 1024 * 1024;
+const WAV_CHUNK_SIZE = 1 * 1024 * 1024;
 
 function isImmutableSegmentAudio(filePath) {
   const fileName = path.basename(filePath);
@@ -198,13 +200,7 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
     return pipeFileStream(fileStream);
   }
 
-  // 🎥 Media Stream Optimization:
-  // - Video open-ended ranges (bytes=start-) capped at 8MB so long 1080p GOPs (e.g. 8.5s / ~4MB)
-  //   complete in a single 206 round-trip with zero multi-chunk seek stalls.
-  // - Large WAV open-ended ranges (e.g. 100MB+ Demucs no_vocals.wav) capped at 4MB so an audio
-  //   element never hogs an HTTP/1.1 connection streaming 100MB on every seek.
-  const VIDEO_CHUNK_SIZE = 8 * 1024 * 1024; // 8MB covers 2+ full 1080p GOPs in 1 request
-  const WAV_CHUNK_SIZE = 4 * 1024 * 1024;   // 4MB (~22s stereo PCM) prevents 100MB socket hogging
+  // Keep open-ended media ranges small so concurrent narration requests can use available sockets.
   let effectiveEnd = isNaN(end) ? fileSize - 1 : end;
   if (!parts[1] && isVideo) {
     effectiveEnd = Math.min(start + VIDEO_CHUNK_SIZE - 1, fileSize - 1);
@@ -282,4 +278,6 @@ router.get("/*", async (req, res, next) => {
 
 module.exports = router;
 module.exports.getMediaCacheControl = getMediaCacheControl;
+module.exports.VIDEO_CHUNK_SIZE = VIDEO_CHUNK_SIZE;
+module.exports.WAV_CHUNK_SIZE = WAV_CHUNK_SIZE;
 

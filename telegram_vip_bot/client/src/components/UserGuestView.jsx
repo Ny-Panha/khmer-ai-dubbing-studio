@@ -1,15 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowRight,
   ArrowSquareOut,
   Check,
-  Clock,
+  ChatCircleDots,
   Copy,
   Crown,
   Gift,
-  PaperPlaneTilt,
+  MonitorPlay,
   QrCode,
   Receipt,
   ShareNetwork,
+  Sparkle,
+  SpeakerSlash,
   UploadSimple,
   X
 } from '@phosphor-icons/react';
@@ -68,11 +71,15 @@ export default function UserGuestView({
   const [slipPreview, setSlipPreview] = useState('');
   const [slipTrxId, setSlipTrxId] = useState('');
   const [submittingSlip, setSubmittingSlip] = useState(false);
+  const [idCopied, setIdCopied] = useState(false);
   const fileInputRef = useRef(null);
+  const copyIdTimerRef = useRef(null);
 
   useEffect(() => {
     if (me?.selectedPlanId) setSelectedPlanId(me.selectedPlanId);
   }, [me?.selectedPlanId]);
+
+  useEffect(() => () => clearTimeout(copyIdTimerRef.current), []);
 
   useEffect(() => {
     if (userTab !== 'plans') return undefined;
@@ -108,6 +115,18 @@ export default function UserGuestView({
   }, [userTab, selectedPlanId, plans, initData]);
 
   const activePlan = plans.find((p) => p.id === selectedPlanId) || plans[0];
+  const cheapestPlan = plans.reduce((cheapest, plan) => (
+    Number(plan.priceUsd) < Number(cheapest.priceUsd) ? plan : cheapest
+  ), plans[0]);
+  const bestValuePlan = plans.reduce((best, plan) => (
+    Number(plan.days) > 0 &&
+    Number(plan.priceUsd) / Number(plan.days) < Number(best.priceUsd) / Number(best.days)
+      ? plan
+      : best
+  ), plans[0]);
+  const startingPrice = cheapestPlan?.fullPrice || (
+    cheapestPlan ? `$${Number(cheapestPlan.priceUsd).toFixed(2)}` : ''
+  );
 
   const handleSelectPlan = async (planId) => {
     haptic('light');
@@ -181,8 +200,15 @@ export default function UserGuestView({
       {/* ==================== TAB 1: QUIET LUXURY BLACK/GOLD VIP PASS ==================== */}
       {userTab === 'pass' && (
         <div className="space-y-4">
-          <div className="relative overflow-hidden rounded-[22px] border border-[#E5B84B]/30 bg-gradient-to-br from-[#1C1B18] via-[#131315] to-[#0D0D0F] p-5">
-            <div className="flex items-center justify-between">
+          <div className="relative isolate overflow-hidden rounded-[22px] border border-[rgba(245,196,81,0.28)] bg-gradient-to-br from-[#1B1915] via-[#131315] to-[#0D0D0F] p-5 shadow-[0_12px_30px_rgba(0,0,0,0.28)]">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0"
+              style={{
+                background: 'radial-gradient(ellipse at 92% 0%, rgba(245, 196, 81, 0.16), transparent 48%)'
+              }}
+            />
+            <div className="relative z-10 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <Crown size={18} weight="fill" className="text-[#E5B84B]" />
                 <span className="text-xs font-semibold tracking-[0.06em] uppercase text-[#E5B84B]">
@@ -190,27 +216,29 @@ export default function UserGuestView({
                 </span>
               </div>
               <span
-                className={`text-xs font-semibold ${
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold ${
                   vip.isActive
-                    ? vip.isExpiringSoon
-                      ? 'text-[#E5B84B]'
-                      : 'text-emerald-400'
+                    ? 'border-emerald-400/25 bg-emerald-400/10 text-emerald-300'
                     : vip.hasPendingPayment
-                      ? 'text-[#E5B84B]'
-                      : 'text-zinc-500'
+                      ? 'border-[#E5B84B]/25 bg-[#E5B84B]/[0.08] text-[#E5B84B]'
+                      : 'border-[#E5B84B]/20 bg-[#E5B84B]/[0.06] text-[#D7C18A]'
                 }`}
               >
+                <span
+                  aria-hidden="true"
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    vip.isActive ? 'bg-emerald-300' : vip.hasPendingPayment ? 'bg-[#E5B84B]' : 'bg-[#B9A36B]'
+                  }`}
+                />
                 {vip.isActive
-                  ? vip.isExpiringSoon
-                    ? 'ជិតផុតកំណត់'
-                    : 'VIP សកម្ម'
+                  ? 'VIP សកម្ម'
                   : vip.hasPendingPayment
                     ? 'កំពុងពិនិត្យ'
                     : 'មិនទាន់ជា VIP'}
               </span>
             </div>
 
-            <div className="mt-5">
+            <div className="relative z-10 mt-5">
               <div className="text-xs text-zinc-400">សមាជិក</div>
               <h2 className="mt-0.5 text-xl font-bold tracking-[-0.02em] text-[#F4F4F5]">
                 {me?.user?.first_name || 'សមាជិក VIP'} {me?.user?.last_name || ''}
@@ -218,43 +246,60 @@ export default function UserGuestView({
             </div>
 
             {vip.isActive ? (
-              <div className="mt-5 space-y-2">
+              <div className="relative z-10 mt-5 space-y-2">
                 <div className="flex items-baseline justify-between">
-                  <strong className="text-2xl font-bold tracking-[-0.02em] text-[#E5B84B]">
+                  <strong className={`text-2xl font-bold tracking-[-0.02em] ${
+                    vip.isExpiringSoon ? 'text-[#F3D786]' : 'text-[#E5B84B]'
+                  }`}>
                     នៅសល់ {vip.daysLeft} ថ្ងៃ
                   </strong>
                   <span className="text-xs text-zinc-400">
                     ផុត {vip.expiresAtFormatted || formatDisplayDate(vip.expiresAt)}
                   </span>
                 </div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.08]">
+                <div
+                  role="progressbar"
+                  aria-label="ថ្ងៃសមាជិកភាព VIP នៅសល់"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={progressPct}
+                  className="h-1.5 overflow-hidden rounded-full bg-white/[0.08]"
+                >
                   <div
-                    className="h-full rounded-full bg-[#E5B84B] transition-all duration-300"
+                    className="h-full rounded-full bg-emerald-400 transition-all duration-300"
                     style={{ width: `${progressPct}%` }}
                   />
                 </div>
               </div>
             ) : (
-              <p className="mt-3 text-xs leading-relaxed text-zinc-400">
+              <p className="relative z-10 mt-3 text-xs leading-relaxed text-zinc-400">
                 {vip.hasPendingPayment
                   ? 'Admin កំពុងពិនិត្យវិក្កយបត្ររបស់អ្នក ហើយនឹងផ្ញើ Link ចូលក្រុម VIP ភ្លាមៗ។'
                   : 'ទិញកញ្ចប់ VIP ដើម្បីទស្សនារឿងចិន & Anime Full HD គ្មានពាណិជ្ជកម្ម។'}
               </p>
             )}
 
-            <div className="mt-5 flex items-center justify-between border-t border-white/[0.08] pt-3.5 text-xs">
+            <div className="relative z-10 mt-5 flex items-center justify-between gap-3 border-t border-white/[0.1] pt-3.5 text-xs">
               <span className="font-mono text-zinc-400">ID {me?.user?.id || '-'}</span>
               <button
                 type="button"
                 onClick={async () => {
-                  await navigator.clipboard?.writeText(String(me?.user?.id || ''));
-                  haptic('success');
-                  onShowToast('បាន Copy Telegram ID រួចរាល់', 'copy');
+                  try {
+                    if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+                    await navigator.clipboard.writeText(String(me?.user?.id || ''));
+                    setIdCopied(true);
+                    clearTimeout(copyIdTimerRef.current);
+                    copyIdTimerRef.current = setTimeout(() => setIdCopied(false), 1800);
+                    haptic('success');
+                    onShowToast('បាន Copy Telegram ID រួចរាល់', 'copy');
+                  } catch {
+                    onShowToast('មិនអាចចម្លង Telegram ID បានទេ', 'alert');
+                  }
                 }}
-                className="inline-flex items-center gap-1 text-zinc-300 active:opacity-60"
+                className="inline-flex shrink-0 items-center gap-1 text-zinc-300 active:opacity-60"
               >
-                <Copy size={14} />
-                <span>Copy ID</span>
+                {idCopied ? <Check size={14} weight="bold" className="text-emerald-400" /> : <Copy size={14} />}
+                <span>{idCopied ? 'បានចម្លង' : 'Copy ID'}</span>
               </button>
             </div>
           </div>
@@ -265,7 +310,7 @@ export default function UserGuestView({
               href={vip.inviteLink}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#F4F4F5] text-sm font-bold text-[#0B0B0D] active:scale-[0.99]"
+              className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-br from-[#F5C451] to-[#D99B26] px-4 py-2 text-sm font-bold text-[#111214] shadow-[0_8px_18px_rgba(217,155,38,0.18)] transition-transform active:scale-[0.99]"
             >
               <ArrowSquareOut size={17} weight="bold" />
               <span>ចូលក្រុម VIP ឥឡូវនេះ</span>
@@ -277,13 +322,69 @@ export default function UserGuestView({
                 haptic('light');
                 onSwitchUserTab('plans');
               }}
-              className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#F4F4F5] text-sm font-bold text-[#0B0B0D] active:scale-[0.99]"
+              className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-br from-[#F5C451] to-[#D99B26] px-4 py-2 text-sm font-bold text-[#111214] shadow-[0_8px_18px_rgba(217,155,38,0.18)] transition-transform active:scale-[0.99]"
             >
               <span>{vip.isActive ? 'បន្តសមាជិកភាព VIP' : 'ទិញកញ្ចប់ VIP ឥឡូវនេះ'}</span>
+              <ArrowRight size={17} weight="bold" />
             </button>
           )}
 
-          {/* Grouped Secondary Actions (Referral + Renew + Contact Admin) */}
+          {!vip.isActive && cheapestPlan && (
+            <p className="-mt-2 text-center text-xs text-zinc-400">
+              ចាប់ពី {startingPrice} • {cheapestPlan.label}
+            </p>
+          )}
+
+          <section aria-label="អត្ថប្រយោជន៍ VIP" className="grid grid-cols-3 gap-2">
+            {[
+              { label: 'Full HD 1080p', Icon: MonitorPlay },
+              { label: 'គ្មានពាណិជ្ជកម្ម', Icon: SpeakerSlash },
+              { label: 'រឿងថ្មីរាល់ថ្ងៃ', Icon: Sparkle }
+            ].map(({ label, Icon }) => (
+              <div
+                key={label}
+                className="flex min-h-[78px] flex-col items-center justify-center gap-2 rounded-xl border border-white/[0.07] bg-white/[0.025] px-1.5 py-2 text-center"
+              >
+                <Icon size={19} weight="duotone" className="text-[#E5B84B]" />
+                <span className="text-xs leading-snug text-zinc-300">{label}</span>
+              </div>
+            ))}
+          </section>
+
+          {(!vip.isActive || vip.isExpiringSoon) && plans.length > 0 && (
+            <div className="grid grid-cols-3 gap-2">
+              {plans.map((plan) => {
+                const isBestValue = plan.id === bestValuePlan?.id;
+                return (
+                  <button
+                    key={plan.id}
+                    type="button"
+                    onClick={() => {
+                      void handleSelectPlan(plan.id);
+                      onSwitchUserTab('plans');
+                    }}
+                    className={`relative flex min-h-[74px] min-w-0 flex-col items-center justify-center gap-0.5 rounded-xl border px-1.5 py-2 text-center transition-colors active:scale-[0.98] ${
+                      isBestValue
+                        ? 'border-[#E5B84B]/45 bg-[#E5B84B]/[0.08]'
+                        : 'border-white/[0.07] bg-[#161618]'
+                    }`}
+                  >
+                    {isBestValue && (
+                      <span className="absolute -top-2 rounded-full bg-[#D99B26] px-2 py-0.5 text-xs font-bold text-[#111214]">
+                        ល្អបំផុត
+                      </span>
+                    )}
+                    <span className="text-xs text-zinc-400">{plan.label}</span>
+                    <strong className="text-sm font-bold text-[#F3D786]">
+                      {plan.fullPrice || `$${Number(plan.priceUsd).toFixed(2)}`}
+                    </strong>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Grouped Secondary Actions (Referral + Contact Admin) */}
           <div className="divide-y divide-white/[0.06] overflow-hidden rounded-2xl border border-white/[0.07] bg-[#161618]">
             <button
               type="button"
@@ -292,14 +393,16 @@ export default function UserGuestView({
                 haptic('success');
                 onShowToast('បាន Copy Link ណែនាំមិត្តរួចរាល់', 'share');
               }}
-              className="flex min-h-[56px] w-full items-center gap-3 px-4 py-2.5 text-left active:bg-white/[0.04]"
+              className="flex min-h-[68px] w-full items-center gap-3 px-4 py-2.5 text-left active:bg-white/[0.04]"
             >
-              <Gift size={20} className="shrink-0 text-[#E5B84B]" />
+              <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[#E5B84B]/15 bg-[#E5B84B]/[0.08]">
+                <Gift size={19} weight="duotone" className="text-[#E5B84B]" />
+              </span>
               <div className="min-w-0 flex-1">
                 <div className="text-sm font-medium text-[#F4F4F5]">
                   ណែនាំមិត្ត ទទួល +{me?.referral?.bonusDays ?? 3} ថ្ងៃ
                 </div>
-                <div className="text-xs text-zinc-500">
+                <div className="text-xs text-zinc-400">
                   បានណែនាំ {me?.referral?.totalReferred || 0} នាក់ • ទទួល {me?.referral?.totalRewardDays || 0} ថ្ងៃ
                 </div>
               </div>
@@ -313,10 +416,15 @@ export default function UserGuestView({
                   haptic('light');
                   onSwitchUserTab('plans');
                 }}
-                className="flex min-h-[52px] w-full items-center justify-between px-4 text-left text-sm text-zinc-200 active:bg-white/[0.04]"
+                className="flex min-h-[68px] w-full items-center gap-3 px-4 py-2.5 text-left active:bg-white/[0.04]"
               >
-                <span>បន្តកញ្ចប់ VIP ជាមុន</span>
-                <QrCode size={17} className="text-zinc-500" />
+                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[#E5B84B]/15 bg-[#E5B84B]/[0.08]">
+                  <QrCode size={19} weight="duotone" className="text-[#E5B84B]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-sm font-medium text-[#F4F4F5]">បន្តកញ្ចប់ VIP ជាមុន</span>
+                  <span className="mt-0.5 block text-xs text-zinc-400">ជ្រើសរើសផែនការដែលសមនឹងអ្នក</span>
+                </span>
               </button>
             )}
 
@@ -325,10 +433,16 @@ export default function UserGuestView({
                 href={me.adminContactUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex min-h-[52px] w-full items-center justify-between px-4 text-sm text-zinc-200 active:bg-white/[0.04]"
+                className="flex min-h-[68px] w-full items-center gap-3 px-4 py-2.5 text-left active:bg-white/[0.04]"
               >
-                <span>ទាក់ទង Admin ផ្ទាល់</span>
-                <PaperPlaneTilt size={16} className="text-zinc-500" />
+                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[#E5B84B]/15 bg-[#E5B84B]/[0.08]">
+                  <ChatCircleDots size={19} weight="duotone" className="text-[#E5B84B]" />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-sm font-medium text-[#F4F4F5]">ទាក់ទង Admin ផ្ទាល់</span>
+                  <span className="mt-0.5 block text-xs text-zinc-400">ឆ្លើយតបរហ័ស ជំនួយការទូទាត់</span>
+                </span>
+                <ArrowSquareOut size={16} className="shrink-0 text-zinc-500" />
               </a>
             )}
           </div>

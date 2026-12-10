@@ -13,6 +13,25 @@ import {
   shouldApplyRealtimeInnerThoughtReverb,
 } from './voiceCacheUtils.js';
 
+let sharedAudioContext = null;
+
+export function getSharedAudioContext() {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
+    sharedAudioContext = new AudioCtx();
+  }
+  return sharedAudioContext;
+}
+
+export function closeSharedAudioContext() {
+  const ctx = sharedAudioContext;
+  sharedAudioContext = null;
+  if (!ctx || ctx.state === 'closed' || typeof ctx.close !== 'function') return null;
+  return ctx.close();
+}
+
 export const INNER_THOUGHT_HIGHPASS_HZ = 220;
 export const INNER_THOUGHT_LOWPASS_HZ = 5400;
 export const INNER_THOUGHT_MAKEUP_GAIN = 1.3;
@@ -537,21 +556,21 @@ export function scheduleCrossfadeGainEnvelope(
   }
 }
 
-export const DEFAULT_MAX_CACHED_BUFFERS = 160;
-export const DEFAULT_PRELOAD_LOOKAHEAD_SEC = 45;
-export const DEFAULT_PRELOAD_MAX_CLIPS = 24;
-export const DEFAULT_MAX_CONCURRENT_DECODES = 3;
+export const DEFAULT_MAX_CACHED_BUFFERS = 40;
+export const DEFAULT_PRELOAD_LOOKAHEAD_SEC = 15;
+export const DEFAULT_PRELOAD_MAX_CLIPS = 6;
+export const DEFAULT_MAX_CONCURRENT_DECODES = 2;
 export const PRELOAD_THROTTLE_MS = 500;
 
 /**
  * ConCaT-Inspired Bounded AudioBuffer LRU Cache
- * Keeps at most `maxBuffers` decoded AudioBuffer instances in memory (~30-60MB for 160 clips).
+ * Keeps at most `maxBuffers` decoded AudioBuffer instances in memory.
  * Pre-decodes upcoming clips with bounded concurrency and calculates leading silence automatically.
  */
 export class AudioBufferLRUCache {
-  constructor(maxBuffers = 160, { maxConcurrent = 3 } = {}) {
-    this.maxBuffers = maxBuffers;
-    this.maxConcurrent = Math.max(1, Number(maxConcurrent) || 3);
+  constructor(maxBuffers = DEFAULT_MAX_CACHED_BUFFERS, { maxConcurrent = DEFAULT_MAX_CONCURRENT_DECODES } = {}) {
+    this.maxBuffers = Math.max(1, Number(maxBuffers) || DEFAULT_MAX_CACHED_BUFFERS);
+    this.maxConcurrent = Math.max(1, Number(maxConcurrent) || DEFAULT_MAX_CONCURRENT_DECODES);
     this.cache = new Map(); // url -> { buffer, lastUsedMs, leadSkipSec }
     this.inflight = new Map();
     this.failedAt = new Map(); // url -> timestamp ms for short failure backoff
@@ -602,14 +621,13 @@ export class AudioBufferLRUCache {
       return this.inflight.get(url);
     }
 
-    // Shared cap across playback, idle pre-warm, and variant preload callers.
-    // Never start more than `maxConcurrent` (default 3) background decodes at once;
-    // active playhead priority clips receive +1 urgent slot so they are never starved.
-    const limit = priority ? this.maxConcurrent + 1 : this.maxConcurrent;
+    // Share the decode cap across playback, idle pre-warm, and variant preload callers.
+    const limit = this.maxConcurrent;
     if (this.inflight.size >= limit) return null;
 
     const lastFail = this.failedAt.get(url);
-    if (lastFail && (performance.now() - lastFail) < 2000) {
+    const retryDelayMs = priority ? 500 : 2000;
+    if (lastFail && (performance.now() - lastFail) < retryDelayMs) {
       return null;
     }
 
@@ -644,7 +662,7 @@ export class AudioBufferLRUCache {
         }
         return null;
       } finally {
-        if (!signal.aborted) this.inflight.delete(url);
+        if (this.inflight.get(url) === promise) this.inflight.delete(url);
       }
     })();
 
@@ -763,7 +781,7 @@ function getSegmentWindowBounds(seg) {
 }
 
 function isSegmentAudioOutdated(seg) {
-  return Boolean(seg && (seg.audioOutdated === true || seg.ttsStatus === 'outdated'));
+  return Boolean(seg && !seg.isVoiceSwitching && (seg.audioOutdated === true || seg.ttsStatus === 'outdated'));
 }
 
 function collectPreloadCandidates(segments, now, lookaheadSec, maxClips, { seriesId = null, episodeId = null } = {}) {
@@ -814,6 +832,7 @@ export class WebAudioScheduler {
     this.resumePromise = null;
     this.idlePrewarmToken = 0;
     this.idlePrewarmCancel = null;
+    this.htmlAudioOnlyKeys = new Set();
   }
 
   isBlockedBySuspendedContext() {
@@ -857,8 +876,8 @@ export class WebAudioScheduler {
     }
     if (!this.isSupported()) return null;
     if (!this.ctx || this.ctx.state === 'closed') {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      this.ctx = new AudioCtx();
+      this.ctx = getSharedAudioContext();
+      if (!this.ctx) return null;
       this.masterGain = this.ctx.createGain();
       this.masterGain.connect(this.ctx.destination);
     }
@@ -1017,6 +1036,7 @@ export class WebAudioScheduler {
     this.isPlaybackActive = false;
     this.lastSyncArgs = null;
     this.pendingAutoScheduleKeys.clear();
+    this.htmlAudioOnlyKeys.clear();
     this.cancelIdlePrewarm();
     for (const item of this.scheduledNodes.values()) {
       stopScheduledNodeItem(item);
@@ -1027,7 +1047,7 @@ export class WebAudioScheduler {
 
   /**
    * Pre-warm / pre-decode upcoming segment buffers into LRU cache.
-   * Throttled to at most once per 500ms (unless force=true) and bounded to max 3 concurrent decodes.
+   * Throttled to at most once per 500ms (unless force=true) and bounded to max 2 concurrent decodes.
    */
   preloadUpcoming(
     segments = [],
@@ -1358,6 +1378,7 @@ export class WebAudioScheduler {
     };
 
     const htmlAudioOnlyKeySet = new Set(htmlAudioOnlyKeys);
+    this.htmlAudioOnlyKeys = htmlAudioOnlyKeySet;
 
     // Guard against suspended AudioContext (e.g. autoplay policy / device suspend):
     // Do NOT schedule BufferSourceNodes while ctx.currentTime is frozen at 0 (which causes
@@ -1576,7 +1597,7 @@ export class WebAudioScheduler {
           this.pendingAutoScheduleKeys.add(segKey);
           decodePromise.then((entry) => {
             this.pendingAutoScheduleKeys.delete(segKey);
-            if (!entry?.buffer || !this.isPlaybackActive || this.ctx !== ctx || ctx.state !== 'running') return;
+            if (!entry?.buffer || !this.isPlaybackActive || this.ctx !== ctx || ctx.state !== 'running' || this.htmlAudioOnlyKeys.has(segKey)) return;
             if (this.scheduledNodes.has(segKey)) return;
 
             const liveNow = this.estimateLiveTimelineNow();
@@ -1720,7 +1741,7 @@ export class WebAudioScheduler {
       });
     }
 
-    // Keep upcoming 45s / 24 clips smoothly pre-decoded (throttled to <= 1 call / 500ms, max 3 concurrent)
+    // Keep the bounded upcoming window decoded without exceeding the shared decode limit.
     this.preloadUpcoming(segments, timelineNow, DEFAULT_PRELOAD_LOOKAHEAD_SEC, {
       seriesId,
       episodeId,
@@ -1741,10 +1762,13 @@ export class WebAudioScheduler {
   destroy() {
     this.stopAll();
     this.lruCache.clear();
-    if (this.ctx && this.ctx.state !== 'closed') {
-      try { this.ctx.close(); } catch (_) {}
-    }
+    const context = this.ctx;
     this.ctx = null;
     this.masterGain = null;
+    if (context && context === sharedAudioContext) {
+      try { closeSharedAudioContext()?.catch(() => {}); } catch (_) {}
+    } else if (context && context.state !== 'closed') {
+      try { context.close()?.catch(() => {}); } catch (_) {}
+    }
   }
 }

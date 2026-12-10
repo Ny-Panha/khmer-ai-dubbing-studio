@@ -1,6 +1,15 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { getMediaCacheControl } = require('../middleware/mediaStream');
+const {
+  getMediaCacheControl,
+  VIDEO_CHUNK_SIZE,
+  WAV_CHUNK_SIZE,
+} = require('../middleware/mediaStream');
+
+test('caps open-ended video and large WAV range responses', () => {
+  assert.equal(VIDEO_CHUNK_SIZE, 2 * 1024 * 1024);
+  assert.equal(WAV_CHUNK_SIZE, 1 * 1024 * 1024);
+});
 
 test('caches generated segment MP3s immutably without changing mutable media caching', () => {
   assert.equal(

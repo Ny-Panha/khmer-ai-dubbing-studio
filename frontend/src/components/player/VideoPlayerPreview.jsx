@@ -190,6 +190,7 @@ function VideoPlayerPreview({
     hasSegmentAudios,
     segAudioConfigRef,
     stopAllSegmentAudios,
+    releaseAudioForVideoSourceChange,
     safePlayNarration,
     unlockAudioContext,
   } = usePlayerAudioSync({
@@ -401,25 +402,33 @@ function VideoPlayerPreview({
 
   useLayoutEffect(() => {
     const video = videoRef?.current;
-    if (!video) return undefined;
+    if (!video) return;
     const prevSrc = video.getAttribute('src');
     if (currentVideoSrc) {
       if (prevSrc !== currentVideoSrc) {
-        if (prevSrc) video.pause();
+        if (prevSrc) {
+          releaseAudioForVideoSourceChange();
+          video.pause();
+        }
         video.setAttribute('src', currentVideoSrc);
-        video.load();
       }
     } else if (prevSrc) {
+      releaseAudioForVideoSourceChange();
       video.pause();
       video.removeAttribute('src');
       video.load();
     }
+  }, [currentVideoSrc, videoRef, releaseAudioForVideoSourceChange]);
+
+  useLayoutEffect(() => {
     return () => {
+      const video = videoRef?.current;
+      if (!video) return;
       video.pause();
       video.removeAttribute('src');
       video.load();
     };
-  }, [currentVideoSrc, videoRef]);
+  }, [videoRef]);
 
   useLayoutEffect(() => {
     const audio = cleanBgAudioRef?.current;
@@ -1540,7 +1549,7 @@ function VideoPlayerPreview({
                 return (
                   <video
                     ref={videoRef}
-                    preload="auto"
+                    preload="metadata"
                     crossOrigin="anonymous"
                     muted={shouldMuteVideoEl}
                     onTimeUpdate={handleInternalTimeUpdate}

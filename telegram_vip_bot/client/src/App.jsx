@@ -6,7 +6,6 @@ import {
   Copy,
   CreditCard,
   Crown,
-  FilmSlate,
   GearSix,
   House,
   LockSimple,
@@ -463,14 +462,14 @@ export default function App() {
             <h1 className="truncate text-[15px] font-semibold tracking-[-0.015em] text-[#F4F4F5]">
               {isAdminView ? 'Admin Console' : (me?.brandName || 'Dragon Town VIP')}
             </h1>
-            <p className="truncate text-[11.5px] text-zinc-500">
+            <p className={`truncate text-xs ${isAdminView ? 'text-zinc-500' : 'text-zinc-400'}`}>
               {loading
                 ? 'កំពុងភ្ជាប់...'
                 : authError
                   ? 'Auth Error'
                   : isAdminView
                     ? `${me?.brandName || 'Dragon Town VIP'} • ${fullName}`
-                    : `${fullName} • VIP Member`}
+                    : `${fullName} • ${me?.vip?.isActive ? 'VIP សកម្ម' : 'សមាជិកធម្មតា'}`}
             </p>
           </div>
 
@@ -679,7 +678,7 @@ export default function App() {
                 [
                   { id: 'pass', label: 'កាត VIP', icon: CreditCard },
                   { id: 'plans', label: 'ទិញ VIP', icon: QrCode },
-                  { id: 'library', label: 'ប្រវត្តិ', icon: FilmSlate }
+                  { id: 'library', label: 'ប្រវត្តិ', icon: Receipt }
                 ].map((item) => {
                   const IconComp = item.icon;
                   const active = userTab === item.id;

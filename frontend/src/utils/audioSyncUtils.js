@@ -462,6 +462,39 @@ export function shouldUseHtmlAudioFallback(enginePlan, audioContextState) {
   return Boolean(!enginePlan?.useWebAudio || audioContextState !== 'running');
 }
 
+function isSegmentUsableForPlayback(segment) {
+  if (!segment || isSegmentMuted(segment)) return false;
+  return Boolean(segment.isVoiceSwitching || (!segment.audioOutdated && segment.ttsStatus !== 'outdated'));
+}
+
+function getActiveAudioSegmentWindow(segment, timelineNow, lookaheadSec) {
+  if (!isSegmentUsableForPlayback(segment)) return null;
+  const startCandidate = segment.audioStartSec ?? segment.startSec;
+  const start = Number.isFinite(startCandidate) ? startCandidate : 0;
+  const duration = Number(segment.finalAudioDuration || segment.audioDurationSec || segment.audioDuration || 2.5);
+  const end = Number.isFinite(segment.audioEndSec) && segment.audioEndSec > start
+    ? segment.audioEndSec
+    : start + (Number.isFinite(duration) && duration > 0 ? duration : 2.5);
+  return start <= timelineNow + lookaheadSec && end > timelineNow - 0.05;
+}
+
+export function getUncachedActiveSegmentKeys(
+  segments,
+  timelineNow,
+  { seriesId = null, episodeId = null, isCached = () => false, lookaheadSec = 0.35 } = {}
+) {
+  if (!Array.isArray(segments) || !Number.isFinite(timelineNow)) return [];
+  const keys = [];
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index];
+    if (!getActiveAudioSegmentWindow(segment, timelineNow, lookaheadSec)) continue;
+    const url = resolveSegmentAudioUrl(segment, seriesId, episodeId);
+    if (!url || isCached(url)) continue;
+    keys.push(String(segment._uid || (segment.id !== undefined && segment.id !== null ? segment.id : index)));
+  }
+  return keys;
+}
+
 export function isSegmentPlaybackWindowActive(now, start, end, lookaheadSec = 0.035) {
   if (![now, start, end, lookaheadSec].every(Number.isFinite) || end <= start || lookaheadSec < 0) {
     return false;

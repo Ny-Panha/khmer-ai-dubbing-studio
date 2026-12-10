@@ -15,6 +15,8 @@ import {
   recomputeSegmentAudioOverrun,
   computeSegmentAudioSyncTarget,
   startSegmentAudioAtOffset,
+  getUncachedActiveSegmentKeys,
+  shouldUseHtmlAudioFallback,
   isVideoClipMutedAtTime,
   computeLiveVideoAudioPlan,
 } from './audioSyncUtils.js';
@@ -30,10 +32,112 @@ import {
 } from './voiceCacheUtils.js';
 import {
   createInnerThoughtEffectChain,
+  AudioBufferLRUCache,
+  DEFAULT_MAX_CACHED_BUFFERS,
+  DEFAULT_PRELOAD_LOOKAHEAD_SEC,
+  DEFAULT_PRELOAD_MAX_CLIPS,
+  DEFAULT_MAX_CONCURRENT_DECODES,
   WebAudioScheduler,
   syncMediaElementInnerThoughtEffect,
   disconnectMediaElementInnerThoughtEffect,
 } from './webAudioScheduler.js';
+
+test('bounds decoded audio cache and limits preload work', () => {
+  assert.equal(DEFAULT_MAX_CACHED_BUFFERS, 40);
+  assert.equal(DEFAULT_PRELOAD_LOOKAHEAD_SEC, 15);
+  assert.equal(DEFAULT_PRELOAD_MAX_CLIPS, 6);
+  assert.equal(DEFAULT_MAX_CONCURRENT_DECODES, 2);
+
+  const cache = new AudioBufferLRUCache();
+  assert.equal(cache.maxConcurrent, 2);
+  for (let index = 0; index < 45; index++) {
+    cache.set(`/clip-${index}.mp3`, { duration: 1 });
+  }
+  assert.equal(cache.size(), 40);
+  assert.equal(cache.has('/clip-0.mp3'), false);
+  assert.equal(cache.has('/clip-44.mp3'), true);
+
+  cache.clear();
+  assert.equal(cache.size(), 0);
+
+  const scheduler = new WebAudioScheduler();
+  scheduler.lruCache.set('/episode-clip.mp3', { duration: 1 });
+  scheduler.destroy();
+  assert.equal(scheduler.lruCache.size(), 0);
+});
+
+test('uses HTML audio for uncached imminent clips and suspended Web Audio contexts', () => {
+  const segments = [
+    { id: 1, startSec: 1, audioDurationSec: 2, audioUrl: '/uploads/clip-1.mp3' },
+    { id: 2, startSec: 4, audioDurationSec: 2, audioUrl: '/uploads/clip-2.mp3' },
+    { id: 3, startSec: 1, audioDurationSec: 2, audioUrl: '/uploads/old.mp3', audioOutdated: true },
+    { id: 4, startSec: 1, audioDurationSec: 2, audioUrl: '/uploads/switch.mp3', audioOutdated: true, isVoiceSwitching: true },
+  ];
+  assert.deepEqual(
+    getUncachedActiveSegmentKeys(segments, 1, { isCached: (url) => url === '/uploads/clip-2.mp3' }),
+    ['1', '4']
+  );
+  assert.equal(shouldUseHtmlAudioFallback({ useWebAudio: true }, 'suspended'), true);
+  assert.equal(shouldUseHtmlAudioFallback({ useWebAudio: true }, 'running'), false);
+});
+
+test('retries a transient decode failure after pending work is cancelled', async () => {
+  const cache = new AudioBufferLRUCache();
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+  globalThis.fetch = async () => {
+    fetchCount += 1;
+    if (fetchCount === 1) throw new TypeError('temporary network failure');
+    return { ok: true, arrayBuffer: async () => new ArrayBuffer(8) };
+  };
+  const context = {
+    decodeAudioData: async () => ({
+      numberOfChannels: 1,
+      sampleRate: 1000,
+      duration: 0.008,
+      getChannelData: () => new Float32Array(8),
+    }),
+  };
+  try {
+    assert.equal(await cache.loadAndDecode('/retry.mp3', context), null);
+    cache.cancelPending();
+    assert.ok(await cache.loadAndDecode('/retry.mp3', context));
+    assert.equal(fetchCount, 2);
+  } finally {
+    cache.clear();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('never exceeds the shared concurrent decode limit, including priority loads', async () => {
+  const cache = new AudioBufferLRUCache();
+  const originalFetch = globalThis.fetch;
+  const pendingResponses = [];
+  globalThis.fetch = () => new Promise((resolve) => pendingResponses.push(resolve));
+  const context = {
+    decodeAudioData: async () => ({
+      numberOfChannels: 1,
+      sampleRate: 1000,
+      duration: 0.008,
+      getChannelData: () => new Float32Array(8),
+    }),
+  };
+  try {
+    const first = cache.loadAndDecode('/first.mp3', context);
+    const second = cache.loadAndDecode('/second.mp3', context);
+    assert.equal(await cache.loadAndDecode('/priority.mp3', context, { priority: true }), null);
+    assert.equal(pendingResponses.length, 2);
+    assert.equal(cache.inflight.size, 2);
+    pendingResponses.forEach((resolve) => resolve({
+      ok: true,
+      arrayBuffer: async () => new ArrayBuffer(8),
+    }));
+    await Promise.all([first, second]);
+  } finally {
+    cache.clear();
+    globalThis.fetch = originalFetch;
+  }
+});
 
 function createAudio({ currentTime = 0, ended = false } = {}) {
   const audio = {
