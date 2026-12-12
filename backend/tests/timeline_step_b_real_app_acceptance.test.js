@@ -188,7 +188,7 @@ describe('Phase 2 Step B: Real-App Checks on Disposable Episode Copy (Stored ser
     assert.equal(opResult.applied, true, 'splitClip on Gap must apply');
     assert.equal(opResult.state.videoClips.length, 3, 'Must have 3 clips (2 gaps + 1 dialogue)');
 
-    const [gapPart1, gapPart2, scene2] = opResult.state.videoClips;
+    const [gapPart1, gapPart2] = opResult.state.videoClips;
     assert.equal(isGapClip(gapPart1), true, 'Part 1 must be Gap');
     assert.equal(isGapClip(gapPart2), true, 'Part 2 must be Gap');
     assert.equal(gapPart1.start, 0);

@@ -11,8 +11,7 @@ const {
   resolveAssSubtitleLayoutDefaults,
   SUBTITLE_SIZE_SCALE_MAP,
   buildVerticalVideoFilterChain,
-  getVideoDimensionsFast,
-} = require('../services/ffmpegService');
+  } = require('../services/ffmpegService');
 
 const {
   resolveDefaultAspectRatio,

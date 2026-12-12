@@ -6,14 +6,11 @@ const { v4: uuidv4 } = require("uuid");
 const {
   uploadsDir,
   getFileSha256,
-  isSafeUploadPath,
   ensureProjectDirs,
-  resolveMediaFile,
   decodeMultipartFilename,
 } = require("../utils/pathUtils");
 const {
   extractAllGeminiKeys,
-  isKeyInvalid,
   markKeyAsInvalid,
   getGlobalInvalidKeys,
 } = require("../services/geminiKeyManager");
@@ -32,8 +29,6 @@ const { CASCADE_MODELS } = require("../services/pipeline");
 const { DEFAULT_MODELS } = require("../services/geminiService");
 const { ensureMp4Faststart } = require("../services/mp4Faststart");
 const {
-  readGlobalLogoSettings,
-  writeGlobalLogoSettings,
   readGlobalCustomizeSettings,
   writeGlobalCustomizeSettings,
   readGlobalVideoEditSettings,
@@ -549,14 +544,12 @@ router.post("/upload", (req, res) => {
 
       try {
         if (fs.existsSync(targetFilePath)) {
-          fs.unlinkSync(targetFilePath);
+          await fs.promises.unlink(targetFilePath);
         }
-        fs.renameSync(req.file.path, targetFilePath);
+        await fs.promises.rename(req.file.path, targetFilePath);
       } catch {
-        fs.copyFileSync(req.file.path, targetFilePath);
-        try {
-          fs.unlinkSync(req.file.path);
-        } catch {}
+        await fs.promises.copyFile(req.file.path, targetFilePath);
+        await fs.promises.unlink(req.file.path).catch(() => {});
       }
       if (ext === ".mp4") {
         await ensureMp4Faststart(targetFilePath);
@@ -694,10 +687,10 @@ router.post(["/upload-sponsor-video", "/sponsor/upload"], (req, res) => {
       const targetFilePath = path.join(sponsorDir, targetFileName);
 
       try {
-        fs.renameSync(req.file.path, targetFilePath);
+        await fs.promises.rename(req.file.path, targetFilePath);
       } catch {
-        fs.copyFileSync(req.file.path, targetFilePath);
-        try { fs.unlinkSync(req.file.path); } catch {}
+        await fs.promises.copyFile(req.file.path, targetFilePath);
+        await fs.promises.unlink(req.file.path).catch(() => {});
       }
 
       const meta = await probeAndSaveSponsorMeta(targetFilePath, decodedOriginalName, req.file.size);
@@ -760,10 +753,10 @@ router.post(["/upload-custom-bgm", "/bgm/upload"], (req, res) => {
       const targetFilePath = path.join(bgmDir, targetFileName);
 
       try {
-        fs.renameSync(req.file.path, targetFilePath);
+        await fs.promises.rename(req.file.path, targetFilePath);
       } catch {
-        fs.copyFileSync(req.file.path, targetFilePath);
-        try { fs.unlinkSync(req.file.path); } catch {}
+        await fs.promises.copyFile(req.file.path, targetFilePath);
+        await fs.promises.unlink(req.file.path).catch(() => {});
       }
 
       let durationSec = 0;

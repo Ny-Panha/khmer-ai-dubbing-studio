@@ -79,11 +79,14 @@ export function buildSegmentVoiceVariantsSnapshot(seg, currentVoiceKey, activeSp
   return baseVariants;
 }
 
-export function resolveAutoFitVoiceSwitchWindow(segments, targetIndex) {
+export function resolveAutoFitVoiceSwitchWindow(segments, targetIndex, { allowDefaultAutoFit = false } = {}) {
   const targetSeg = Array.isArray(segments) ? segments[targetIndex] : null;
-  if (!targetSeg || !isSegmentAutoFitted(targetSeg)) return null;
+  if (!targetSeg || targetSeg.userCustomSpeed) return null;
+  if (!allowDefaultAutoFit && !isSegmentAutoFitted(targetSeg)) return null;
 
   const startSec = Number(targetSeg.audioStartSec ?? targetSeg.startSec);
+  if (!Number.isFinite(startSec)) return null;
+
   const nextStartSec = segments
     .map((seg, idx) => ({
       idx,
@@ -94,12 +97,34 @@ export function resolveAutoFitVoiceSwitchWindow(segments, targetIndex) {
       !entry.seg.muted && entry.seg.ttsStatus !== 'empty_text' &&
       Number.isFinite(entry.startSec) && entry.startSec > startSec + 0.05)
     .sort((a, b) => a.startSec - b.startSec)[0]?.startSec;
-  if (!Number.isFinite(startSec) || !Number.isFinite(nextStartSec) || nextStartSec <= startSec) return null;
+
+  const segEndSec = Number(targetSeg.endSec);
+  const hasNext = Number.isFinite(nextStartSec) && nextStartSec > startSec;
+  const hasSegEnd = Number.isFinite(segEndSec) && segEndSec > startSec + 0.2;
+
+  if (!allowDefaultAutoFit) {
+    if (!hasNext) return null;
+    return {
+      startSec,
+      endSec: nextStartSec,
+      availableSlotDuration: Number((nextStartSec - startSec).toFixed(3)),
+    };
+  }
+
+  if (!hasNext && !hasSegEnd) return null;
+  const hardEndSec = hasNext ? nextStartSec : segEndSec;
+  const prevAudioEnd = Number(targetSeg.audioEndSec);
+  const wasAlreadyPastSlotEnd = hasSegEnd && Number.isFinite(prevAudioEnd) && prevAudioEnd > segEndSec + 0.25;
+  const hasTrailingGap = hasNext && hasSegEnd && nextStartSec > segEndSec + 0.35;
+  const targetEndSec = hasTrailingGap && !wasAlreadyPastSlotEnd
+    ? segEndSec
+    : (hasNext ? nextStartSec : segEndSec);
 
   return {
     startSec,
-    endSec: nextStartSec,
-    availableSlotDuration: Number((nextStartSec - startSec).toFixed(3)),
+    endSec: hardEndSec,
+    targetEndSec,
+    availableSlotDuration: Number((targetEndSec - startSec).toFixed(3)),
   };
 }
 

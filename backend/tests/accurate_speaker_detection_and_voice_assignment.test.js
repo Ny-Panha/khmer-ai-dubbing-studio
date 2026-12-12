@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const path = require('path');
-const fs = require('fs');
+
+
 
 const {
   computeYinPitch,
@@ -10,18 +10,14 @@ const {
 const {
   normalizeSegmentGenderAndSpeaker,
 } = require('../services/pipeline/stages/stage4_analyzeDialogueAudio');
-const {
-  reconcileTimelineEvidence,
-} = require('../services/pipeline/stages/stage5_reconcileTimelineEvidence');
+
 const {
   createCanonicalSegment,
   deriveVoiceFromGender,
-  enforceEpisodeCharacterConsistency,
-  buildSafeSpeakerId,
+  buildSafeSpeakerId: _buildSafeSpeakerId,
 } = require('../services/pipeline/stages/stage6_generateModeSpecificScript');
 const {
   syncSegmentsWithSpeakerRegistry,
-  detectSpeakerGender,
   buildSpeakerRegistry,
   getVoiceProfile,
 } = require('../models/speakerRegistry');

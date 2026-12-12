@@ -9,8 +9,7 @@ const {
   stripDecorativeSubtitleNoise,
   stripRepeatedLeadingTimeCardPrefix,
   deduplicateFastOcrCues,
-  buildVisionBatchContents,
-} = require('../services/pipeline/stages/stage3_extractChineseSubtitles');
+  } = require('../services/pipeline/stages/stage3_extractChineseSubtitles');
 const {
   isPlaceholderTranslationText,
   computeKhmerSlotBudget,
@@ -125,7 +124,7 @@ print(json.dumps({"mixed": res_mixed, "two_line": res_two_line, "single": res_si
     let callCount = 0;
     const mockAiClient = {
       models: {
-        generateContent: async ({ contents }) => {
+        generateContent: async ({ contents: _contents }) => {
           callCount++;
           if (callCount === 1) {
             return {

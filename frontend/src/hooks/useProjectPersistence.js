@@ -6,35 +6,7 @@ import { saveVoiceSettings } from '../utils/projectStorage';
  * Custom hook to handle project state persistence (localStorage) and backend health checks
  */
 export function useProjectPersistence({
-  selectedVideo,
-  setSelectedVideo,
-  videoMetadata,
-  setVideoMetadata,
-  scriptData,
-  setScriptData,
-  speakerRegistry,
-  setSpeakerRegistry,
-  audioGenerated,
-  setAudioGenerated,
-  audioOutdated,
-  setAudioOutdated,
-  fullAudioPath,
-  setFullAudioPath,
-  fullAudioUrl,
-  setFullAudioUrl,
-  duration,
-  setDuration,
-  videoClips,
-  setVideoClips,
-  activeClipId,
-  setActiveClipId,
-  selectedSegmentId,
-  setSelectedSegmentId,
-  renderedVideo,
-  setRenderedVideo,
   voiceSettings,
-  setVoiceSettings,
-  setVideoThumbnails,
 }) {
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('GEMINI_API_KEY') || '');
   const [isBackendOnline, setIsBackendOnline] = useState(false);

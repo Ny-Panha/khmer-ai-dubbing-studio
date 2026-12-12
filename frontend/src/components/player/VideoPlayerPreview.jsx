@@ -1,8 +1,7 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { Video, Upload, Loader2, AlertCircle, Activity } from 'lucide-react';
 import { parseTimeToSeconds } from '../../utils/timestampUtils';
-import { getLivePagedSubtitle } from '../../utils/khmerTextSplitter';
-import { mapSourceToTimelineTime, mapTimelineToSourceTime } from '../../utils/timelineUtils';
+import { mapTimelineToSourceTime } from '../../utils/timelineUtils';
 import { isAdClip } from '../../utils/timelineOps';
 import { uploadVideoFile } from '../../services/api';
 import { resolveDefaultAspectRatio, inferRenderedAspectRatio, sanitizeAspectRatio } from '../../utils/projectStorage';
@@ -56,8 +55,6 @@ function VideoPlayerPreview({
   previewMode, onPreviewMode, canViewRender, proxyStatus, sourceProxy = null,
   setRenderedVideo = null,
   onResetToPreview = null,
-  isRendering,
-  onRenderVideo,
   videoRef,
   currentTime,
   playheadTimeRef = null,
@@ -377,8 +374,10 @@ function VideoPlayerPreview({
 
   const isExplicitModeSwitch = prevPreviewModeRef.current !== previewMode;
   const isAdSourceTransition = prevIsAdClipRef.current !== isPlayingAdClip;
-  prevPreviewModeRef.current = previewMode;
-  prevIsAdClipRef.current = isPlayingAdClip;
+  useLayoutEffect(() => {
+    prevPreviewModeRef.current = previewMode;
+    prevIsAdClipRef.current = isPlayingAdClip;
+  }, [previewMode, isPlayingAdClip]);
 
   const isActivelyPlaying = Boolean(isPlayingRef.current || (videoRef?.current && !videoRef.current.paused));
 
@@ -626,7 +625,7 @@ function VideoPlayerPreview({
     let count = 0;
     for (let i = 0; i < scriptData.segments.length; i++) {
       const s = scriptData.segments[i];
-      if (s && !s.muted && !s.isMuted && (s.audioOutdated === true || s.ttsStatus === 'outdated')) {
+      if (s && !s.muted && !s.isMuted && !s.isVoiceSwitching && (s.audioOutdated === true || s.ttsStatus === 'outdated')) {
         count += 1;
       }
     }
@@ -719,7 +718,9 @@ function VideoPlayerPreview({
   );
 
   // Edge-triggered overlay sync during active playback:
-  // Re-renders VideoPlayerPreview ONLY when subtitle text/page, ad clip, sponsor visibility, or non-keyframe crop changes.
+  // LiveSubtitleOverlay now subscribes directly to subscribePlayhead in isolation;
+  // VideoPlayerPreview ONLY re-renders on ad clip, sponsor timing, or 9:16 segment crop transitions.
+  const needs916CropSync = !renderedVideo && aspectRatio === '9:16' && verticalStyle === 'crop';
   useEffect(() => {
     if (!isPlaying || typeof subscribePlayhead !== 'function') return undefined;
     let lastCheckMs = 0;
@@ -730,10 +731,11 @@ function VideoPlayerPreview({
       if (nowMs - lastCheckMs < 120) return;
       lastCheckMs = nowMs;
 
-      const seg = findActiveSegmentAt(liveTime);
-      const segKey = seg ? (seg._uid || seg.id || '') : '';
-      const subText = (seg && voiceSettings?.burnSubtitles !== false && !renderedVideo)
-        ? (getLivePagedSubtitle(seg, liveTime, parseTimeToSeconds) || '')
+      const segKey = needs916CropSync
+        ? (() => {
+          const seg = findActiveSegmentAt(liveTime);
+          return seg ? (seg._uid || seg.id || '') : '';
+        })()
         : '';
       const adId = (!renderedVideo && hasAdClips && Array.isArray(videoClips))
         ? (videoClips.find((c) => isAdClip(c) && liveTime >= ((c.start ?? 0) - 0.02) && liveTime < ((c.end ?? 0) - 0.001))?.id || '')
@@ -753,7 +755,7 @@ function VideoPlayerPreview({
         }
       }
 
-      const nextSig = `${segKey}|${subText}|${adId}|${sponsorVis}`;
+      const nextSig = `${segKey}|${adId}|${sponsorVis}`;
       if (nextSig !== lastSignature) {
         lastSignature = nextSig;
         if (typeof React.startTransition === 'function') {
@@ -765,7 +767,7 @@ function VideoPlayerPreview({
         }
       }
     });
-  }, [isPlaying, subscribePlayhead, findActiveSegmentAt, voiceSettings, renderedVideo, hasAdClips, videoClips]);
+  }, [isPlaying, subscribePlayhead, findActiveSegmentAt, needs916CropSync, voiceSettings, renderedVideo, hasAdClips, videoClips]);
 
   const toggleFullscreen = () => {
     if (!containerRef.current) return;
@@ -1025,7 +1027,7 @@ function VideoPlayerPreview({
   // Jump to Prev / Next Keyframe
   const handleSeekToKeyframe = useCallback((dir) => {
     const t = Number.isFinite(playheadTimeRef?.current) ? playheadTimeRef.current : effectiveTimelineTime;
-    const kfs = (scriptData?.framingKeyframes || []).sort((a, b) => a.time - b.time);
+    const kfs = [...(scriptData?.framingKeyframes || [])].sort((a, b) => a.time - b.time);
     if (kfs.length === 0) return;
 
     if (dir === 'prev') {
@@ -1042,6 +1044,17 @@ function VideoPlayerPreview({
   }, [effectiveTimelineTime, scriptData?.framingKeyframes, onSeek]);
 
   const keyframeSaveTimerRef = useRef(null);
+  const cropDragCleanupRef = useRef(null);
+  useEffect(() => () => {
+    if (keyframeSaveTimerRef.current) {
+      clearTimeout(keyframeSaveTimerRef.current);
+      keyframeSaveTimerRef.current = null;
+    }
+    if (typeof cropDragCleanupRef.current === 'function') {
+      cropDragCleanupRef.current();
+      cropDragCleanupRef.current = null;
+    }
+  }, []);
   const handleUpdateActiveCrop = useCallback(async (newCropVal, posName) => {
     const t = Number.isFinite(playheadTimeRef?.current) ? playheadTimeRef.current : effectiveTimelineTime;
     const clampedCrop = Math.max(5, Math.min(95, Number(newCropVal)));
@@ -1196,10 +1209,14 @@ function VideoPlayerPreview({
         setLiveDragCropX(latestVal);
       };
 
-      const onMouseUp = () => {
-        setIsDraggingCrop(false);
+      const cleanupDrag = () => {
         window.removeEventListener('mousemove', onMouseMove);
         window.removeEventListener('mouseup', onMouseUp);
+      };
+      const onMouseUp = () => {
+        setIsDraggingCrop(false);
+        cleanupDrag();
+        cropDragCleanupRef.current = null;
 
         if (hasDraggedRef.current) {
           handleUpdateActiveCrop(latestVal);
@@ -1207,6 +1224,8 @@ function VideoPlayerPreview({
         setLiveDragCropX(null);
       };
 
+      if (typeof cropDragCleanupRef.current === 'function') cropDragCleanupRef.current();
+      cropDragCleanupRef.current = cleanupDrag;
       window.addEventListener('mousemove', onMouseMove);
       window.addEventListener('mouseup', onMouseUp);
     }
@@ -1530,7 +1549,7 @@ function VideoPlayerPreview({
                 const ytSafeAudio = Boolean(isPreviewingRawSource && voiceSettings?.youtubeSafeAudio);
                 const isClipMutedNow = isPreviewingRawSource && isVideoClipMutedAtTime(videoClips, effectiveTimelineTime);
                 const shouldMuteVideoEl = Boolean(
-                  isPreviewingRawSource && (
+                  !isPlayingAdClip && isPreviewingRawSource && (
                     voiceSettings.duckingVolume === 0 ||
                     ytSafeAudio ||
                     Boolean(externalBgAudioSrc) ||
@@ -1759,6 +1778,9 @@ function VideoPlayerPreview({
               {/* Subtitle Overlay (z-index: 20 - hidden during full-screen Sponsor Ad clips) */}
               <LiveSubtitleOverlay
                 activeSegment={activeSegment}
+                findActiveSegmentAt={findActiveSegmentAt}
+                subscribePlayhead={subscribePlayhead}
+                isPlaying={isPlaying}
                 voiceSettings={voiceSettings}
                 renderedVideo={overlayRender}
                 isAdActive={isPlayingAdClip}

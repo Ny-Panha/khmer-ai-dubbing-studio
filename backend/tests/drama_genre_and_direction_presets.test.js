@@ -11,7 +11,6 @@ const path = require('node:path');
 
 // Backend drama genre utilities
 const {
-  SUPPORTED_GENRE_IDS,
   normalizeGenre,
   detectDramaGenre,
   getGenrePromptGuidelines,
@@ -22,15 +21,10 @@ const {
 const { buildCinemaPrompt } = require('../services/geminiService');
 
 // Stage 6 script generation
-const {
-  generateModeSpecificScript,
-} = require('../services/pipeline/stages/stage6_generateModeSpecificScript');
+
 
 // Frontend drama genre presets module (read & evaluated in Node for pure verification)
-const frontendPresetsSource = fs.readFileSync(
-  path.join(__dirname, '..', '..', 'frontend', 'src', 'utils', 'dramaGenrePresets.js'),
-  'utf8'
-);
+
 
 // Pure helpers extracted from frontend module
 function createFrontendHelpers() {

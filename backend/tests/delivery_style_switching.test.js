@@ -1,6 +1,6 @@
 const assert = require("assert");
 const fs = require("fs");
-const path = require("path");
+
 const { createUploadWorkspace } = require("../utils/uploadWorkspace");
 const { generateSingleSegmentAudio } = require("../services/ttsService");
 

@@ -58,7 +58,6 @@ export default function AntiTheftOverlay({
     watermarkColor = '#38BDF8',
     antiTheftSize = 'small',
     antiTheftHeight = null,
-    antiTheftBottomPercent = 2, // Default 2% from bottom
     antiTheftBgStyle = 'dark', // 'dark' | 'blur' | 'solid'
     antiTheftBlur = 18,
   } = voiceSettings;

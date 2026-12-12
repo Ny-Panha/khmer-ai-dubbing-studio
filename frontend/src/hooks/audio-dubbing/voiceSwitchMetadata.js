@@ -43,9 +43,13 @@ export function resolveCommittedVoiceAudioMetadata({
     regenerated.audioEndSec !== null &&
     regenerated.audioEndSec !== '' &&
     Number.isFinite(Number(regenerated.audioEndSec));
+  const regeneratedStartDiffers = regenerated.audioStartSec !== undefined &&
+    regenerated.audioStartSec !== null &&
+    Number.isFinite(Number(regenerated.audioStartSec)) &&
+    Math.abs(Number(regenerated.audioStartSec) - committedAudioStartSec) > 0.005;
   const audioEndSec = (targetSeg.audioTrimmed || targetSeg.userTrimmed) && typeof targetSeg.audioEndSec === 'number'
     ? targetSeg.audioEndSec
-    : (hasRegeneratedEnd
+    : (hasRegeneratedEnd && !regeneratedStartDiffers
       ? Number(regenerated.audioEndSec)
       : parseFloat((committedAudioStartSec + committedDurationSec).toFixed(2)));
 
@@ -75,12 +79,16 @@ export function preserveFittedClipSlotBounds(committedSeg, fitWindow, wasAutoFit
   }
   const curStart = Number(committedSeg.audioStartSec ?? fitWindow.startSec);
   const nextStart = Number(fitWindow.endSec);
+  const preferredEnd = Number(fitWindow.targetEndSec);
   if (!Number.isFinite(curStart) || !Number.isFinite(nextStart) || nextStart <= curStart + 0.25) {
     return committedSeg;
   }
   const span = nextStart - curStart;
   const gap = span < 0.5 ? Math.min(0.12, Math.max(0.04, Number((span * 0.24).toFixed(3)))) : 0.12;
-  const maxEnd = nextStart - gap;
+  const hardMaxEnd = nextStart - gap;
+  const maxEnd = Number.isFinite(preferredEnd) && preferredEnd > curStart + 0.2
+    ? Math.min(hardMaxEnd, preferredEnd)
+    : hardMaxEnd;
   if (maxEnd <= curStart + 0.2 || !Number.isFinite(Number(committedSeg.audioEndSec)) || Number(committedSeg.audioEndSec) <= maxEnd + 0.005) {
     return committedSeg;
   }

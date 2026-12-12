@@ -14,16 +14,6 @@ import {
   applyElapsedCountdownToKeysHealth,
 } from './geminiRouteHelpers';
 
-const KEY_THEMES = {
-  1: { color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.12)', border: 'rgba(56, 189, 248, 0.3)', dot: '#38bdf8' },
-  2: { color: '#34d399', bg: 'rgba(52, 211, 153, 0.12)', border: 'rgba(52, 211, 153, 0.3)', dot: '#34d399' },
-  3: { color: '#818cf8', bg: 'rgba(129, 140, 248, 0.12)', border: 'rgba(129, 140, 248, 0.3)', dot: '#818cf8' },
-  4: { color: '#FF8577', bg: 'rgba(255, 133, 119, 0.12)', border: 'rgba(255, 133, 119, 0.3)', dot: '#FF8577' },
-  5: { color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.12)', border: 'rgba(251, 191, 36, 0.3)', dot: '#fbbf24' },
-  6: { color: '#e879f9', bg: 'rgba(232, 121, 249, 0.12)', border: 'rgba(232, 121, 249, 0.3)', dot: '#e879f9' },
-};
-const KEY_THEME_COUNT = Object.keys(KEY_THEMES).length;
-
 const FALLBACK_CASCADE_OPTIONS = [
   { id: 'gemini-3.5-flash-lite', displayName: 'Gemini 3.5 Flash Lite', perKey: { rpmLimit: 15, rpdLimit: 500 } },
   { id: 'gemini-3.1-flash-lite', displayName: 'Gemini 3.1 Flash Lite', perKey: { rpmLimit: 15, rpdLimit: 500 } },
@@ -163,7 +153,6 @@ export default function GeminiQuotaModal({
   const hdrPillColor = noneReady ? '#F87171' : allReady ? '#34D399' : '#FBBF24';
   const hdrPillBg = noneReady ? 'rgba(248, 113, 113, 0.12)' : allReady ? 'rgba(52, 211, 153, 0.12)' : 'rgba(251, 191, 36, 0.12)';
   const hdrPillBorder = noneReady ? 'rgba(248, 113, 113, 0.35)' : allReady ? 'rgba(52, 211, 153, 0.3)' : 'rgba(251, 191, 36, 0.35)';
-  const hdrPillShadow = noneReady ? '0 0 12px rgba(248, 113, 113, 0.2)' : allReady ? '0 0 12px rgba(52, 211, 153, 0.2)' : '0 0 12px rgba(251, 191, 36, 0.2)';
 
   const hdrParts = [];
   if (dailyExhaustedKeys > 0) hdrParts.push(`⚠️ ${dailyExhaustedKeys} អស់ Quota`);
@@ -907,7 +896,6 @@ export default function GeminiQuotaModal({
             >
               {displayKeys.map((liveKeyData) => {
                 const kNum = liveKeyData.keyNum;
-                const theme = KEY_THEMES[((kNum - 1) % KEY_THEME_COUNT) + 1] || KEY_THEMES[1];
                 const keyDailyLeft = Math.max(0, perKeyDailyLimit - (liveKeyData.todayRequests || 0));
                 const keyPercent = Math.min(100, Math.round(((liveKeyData.todayRequests || 0) / perKeyDailyLimit) * 100));
                 const isDailyExhausted = !isCheckingQuota && (

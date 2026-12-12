@@ -157,7 +157,7 @@ test('Phase 3c: sanitizeScriptData and sanitizeSeriesEpisodes filter out null/no
 test('Phase 5b: GeminiQuotaModal model IDs are all present in backend geminiModelCatalog', () => {
   const modal = read(FRONTEND_SRC, 'components', 'dashboard', 'GeminiQuotaModal.jsx');
   const catalog = read(BACKEND, 'services', 'geminiModelCatalog.js');
-  const modelIds = [...new Set((modal.match(/['"`](gemini-[0-9a-z.\-]+)['"`]/g) || []).map((s) => s.slice(1, -1)))]
+  const modelIds = [...new Set((modal.match(/['"`](gemini-[0-9a-z.-]+)['"`]/g) || []).map((s) => s.slice(1, -1)))]
     .filter((id) => id !== 'gemini-quota-modal');
   assert.ok(modelIds.length > 0, 'expected model IDs in GeminiQuotaModal.jsx');
   const missing = modelIds.filter((id) => !catalog.includes(`'${id}'`) && !catalog.includes(`"${id}"`));

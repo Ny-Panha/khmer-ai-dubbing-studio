@@ -8,10 +8,12 @@
 export const DRAFT_PREVIEW_EVENT = 'inspector:draft-preview';
 
 const activeDrafts = new Map();
+let draftPreviewVersion = 0;
 
 export function dispatchDraftPreview(key, value) {
   if (!key) return;
   activeDrafts.set(key, value);
+  draftPreviewVersion += 1;
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent(DRAFT_PREVIEW_EVENT, {
       detail: { key, value, cleared: false },
@@ -21,12 +23,26 @@ export function dispatchDraftPreview(key, value) {
 
 export function clearDraftPreview(key) {
   if (!key) return;
-  activeDrafts.delete(key);
+  if (activeDrafts.delete(key)) {
+    draftPreviewVersion += 1;
+  }
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent(DRAFT_PREVIEW_EVENT, {
       detail: { key, value: undefined, cleared: true },
     }));
   }
+}
+
+export function getDraftPreviewVersion() {
+  return draftPreviewVersion;
+}
+
+export function hasActiveSegmentSpeedDraftPreviews() {
+  if (activeDrafts.size === 0) return false;
+  for (const key of activeDrafts.keys()) {
+    if (key.startsWith('segment-speed:')) return true;
+  }
+  return false;
 }
 
 export function getActiveDraftPreview(key) {

@@ -8,7 +8,6 @@ const {
   scoreIntroTextCandidate,
   buildNarratorMetadataForIntro,
   extractNormalizedHanzi,
-  NARRATOR_SPEAKER_LABEL,
   NARRATOR_SPEAKER_ID,
 } = require('../../utils/textEventClassifier');
 const { buildSpeakerRegistry } = require('../../models/speakerRegistry');

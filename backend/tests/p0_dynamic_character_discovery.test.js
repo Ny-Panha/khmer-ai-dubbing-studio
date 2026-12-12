@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const http = require('node:http');
+
 const express = require('express');
 
 const {
@@ -18,8 +18,7 @@ const {
   saveSeriesMetadata,
   getSeriesMetadata,
   deleteSeries,
-  createNewEpisode,
-} = require('../services/episodeService');
+  } = require('../services/episodeService');
 const scriptRoutes = require('../routes/scriptRoutes');
 
 const mockEmptyVisualProbe = async () => new Map();

@@ -25,6 +25,8 @@ const { buildExportReadinessReport } = require("../services/pipeline/stages/stag
 const {
   getSeriesMetadata,
   saveSeriesMetadata,
+  readEpisodeMetadataAsync,
+  updateEpisodeMetadataAsync,
   withSeriesMetadataLock,
   ensureEpisodeDirectories,
   getInheritedVideoEditSettings,
@@ -143,11 +145,9 @@ router.post("/render-video", async (req, res) => {
       bgVolume = null,
       khmerVolume = 1.3,
       enableDemucs = false,
-      separationPreset = "turbo",
       fightSfxOnly = false,
       burnSubtitles = true,
       subtitleColor = "white",
-      subtitleSize = "medium",
       subtitleStyle = "banner",
       subtitleOptions = {},
       antiTheft = null,
@@ -338,6 +338,10 @@ router.post("/render-video", async (req, res) => {
     // Resolve Logo Watermark (Global settings store; never read per-episode voiceSettings)
     let resolvedLogoPath = null;
     let tempLogoFile = null;
+    let renderResult;
+    let effectiveYoutubeTransform;
+    let exportReadiness;
+    try {
     const rawLogo = logoSettings || getEffectiveGlobalLogoSettingsForExport() || null;
     if (rawLogo && (rawLogo.enabled || rawLogo.enableLogo) && (rawLogo.image || rawLogo.logoImage)) {
       const imgVal = rawLogo.image || rawLogo.logoImage;
@@ -412,9 +416,9 @@ router.post("/render-video", async (req, res) => {
         }
         : (isEpisode ? getInheritedVideoEditSettings(cleanSeries, cleanEpisode) : null)
     );
-    const effectiveYoutubeTransform = normalizeYoutubeTransform(rawYoutubeTransform);
+    effectiveYoutubeTransform = normalizeYoutubeTransform(rawYoutubeTransform);
 
-    const exportReadiness = buildExportReadinessReport(preparedSegments, {
+    exportReadiness = buildExportReadinessReport(preparedSegments, {
       checkAudioOnDisk: true,
       hasMasterAudio: Boolean(resolvedMasterAudio && fs.existsSync(resolvedMasterAudio)),
     });
@@ -468,8 +472,6 @@ router.post("/render-video", async (req, res) => {
       !effectiveYoutubeTransform.youtubeSafeAudio && (hasPreSeparatedBgm || enableDemucs)
     );
 
-    let renderResult;
-    try {
       renderResult = await renderDubbedVideoWithDucking({
         inputVideoPath,
         masterAudioPath: resolvedMasterAudio && fs.existsSync(resolvedMasterAudio) ? resolvedMasterAudio : null,
@@ -511,10 +513,10 @@ router.post("/render-video", async (req, res) => {
       }
     }
 
-    // Automatically copy rendered MP4 to user's Windows Downloads directory
+    // Automatically copy rendered MP4 to user's Windows Downloads directory (async so media streams stay responsive)
     if (downloadsExportPath && fs.existsSync(outputVideoPath)) {
       try {
-        fs.copyFileSync(outputVideoPath, downloadsExportPath);
+        await fs.promises.copyFile(outputVideoPath, downloadsExportPath);
         console.log(`✅ [Export Success] Dubbed video saved directly to Downloads folder: ${downloadsExportPath}`);
       } catch (copyErr) {
         console.warn("Could not copy directly to Downloads folder:", copyErr.message);
@@ -821,7 +823,7 @@ router.post("/split-video-episodes", async (req, res) => {
       filePrefix: cleanSeries,
     });
 
-    const splitPersistResult = await withSeriesMetadataLock(cleanSeries, () => {
+    const splitPersistResult = await withSeriesMetadataLock(cleanSeries, async () => {
       const currentSeries = getSeriesMetadata(cleanSeries, { forceDisk: true }) || { id: cleanSeries, title: "រឿងភាគ", episodes: [] };
       const existing = currentSeries.episodes || [];
       const shouldReplace = Boolean(replaceEpisodes);
@@ -877,9 +879,13 @@ router.post("/split-video-episodes", async (req, res) => {
           epVideoDestPath = path.join(videoDir, epVideoFilename);
         }
 
-        // Copy chunk to isolated episode video folder
-        fs.copyFileSync(chunk.outputPath, epVideoDestPath);
-        try { fs.unlinkSync(chunk.outputPath); } catch (_) { }
+        // Move/copy chunk to isolated episode video folder (async to avoid blocking event loop on large splits)
+        try {
+          await fs.promises.rename(chunk.outputPath, epVideoDestPath);
+        } catch {
+          await fs.promises.copyFile(chunk.outputPath, epVideoDestPath);
+          await fs.promises.unlink(chunk.outputPath).catch(() => {});
+        }
 
         const epVideoUrl = `/uploads/projects/${cleanSeries}/episodes/${epId}/video/${epVideoFilename}`;
         const epTitle = `ភាគទី ${epDisplayNum} (EP${epDisplayNum})`;
@@ -1033,23 +1039,18 @@ router.post(["/analyze-framing", "/video/analyze-framing"], async (req, res) => 
       return res.status(400).json({ success: false, error: "seriesId and episodeId are required" });
     }
 
-    const seriesData = getSeriesMetadata(seriesId);
-    if (!seriesData || !Array.isArray(seriesData.episodes)) {
-      return res.status(404).json({ success: false, error: "Series or episodes not found" });
-    }
-
-    const ep = seriesData.episodes.find((e) => e.id === episodeId || String(e.episodeNumber) === String(episodeId));
+    const ep = await readEpisodeMetadataAsync(seriesId, episodeId, { skipDiskHydration: true });
     if (!ep) {
       return res.status(404).json({ success: false, error: "Episode not found" });
     }
 
-    const rawVideoRef = customVideoPath || ep.videoPath || ep.sourceVideoPath || ep.videoFile;
-    const resolvedVideoPath = resolveMediaFile(rawVideoRef, seriesId);
+    const rawVideoRef = customVideoPath || ep.videoPath || ep.sourceVideoPath || ep.video?.videoPath || ep.videoFile;
+    const resolvedVideoPath = resolveMediaFile(rawVideoRef, { seriesId, episodeId: ep.id });
     if (!resolvedVideoPath || !fs.existsSync(resolvedVideoPath)) {
       return res.status(400).json({ success: false, error: "Valid video file not found for episode" });
     }
 
-    const segments = ep.segments || [];
+    const segments = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : (Array.isArray(ep.segments) ? ep.segments : []);
     if (segments.length === 0) {
       return res.json({ success: true, segments: [], count: 0, message: "No segments to analyze" });
     }
@@ -1057,10 +1058,29 @@ router.post(["/analyze-framing", "/video/analyze-framing"], async (req, res) => 
     console.log(`[SmartReframe] 🎯 Analyzing 9:16 Face Framing for ${seriesId} [${ep.id || ep.episodeNumber}] (${segments.length} segments)...`);
     const analyzed = await analyzeEpisodeFraming({ videoPath: resolvedVideoPath, segments });
 
-    ep.segments = analyzed;
-    ep.framingAnalyzed = true;
-    ep.framingAnalyzedAt = new Date().toISOString();
-    saveSeriesMetadata(seriesData);
+    const framingAt = new Date().toISOString();
+    const analyzedById = new Map(analyzed.map((s, idx) => [String(s._uid || s.id || idx), s]));
+    await withSeriesMetadataLock(seriesId, () => updateEpisodeMetadataAsync(seriesId, ep.id, (freshEp) => {
+      const targetList = Array.isArray(freshEp.scriptData?.segments)
+        ? freshEp.scriptData.segments
+        : (Array.isArray(freshEp.segments) ? freshEp.segments : null);
+      if (targetList) {
+        const merged = targetList.map((s, idx) => {
+          const hit = analyzedById.get(String(s._uid || s.id || idx));
+          return hit ? { ...s, cropX: hit.cropX, cropPosition: hit.cropPosition } : s;
+        });
+        if (freshEp.scriptData && Array.isArray(freshEp.scriptData.segments)) {
+          freshEp.scriptData.segments = merged;
+          freshEp.scriptData.updatedAt = Date.now();
+        } else {
+          freshEp.segments = merged;
+        }
+      }
+      freshEp.framingAnalyzed = true;
+      freshEp.framingAnalyzedAt = framingAt;
+      freshEp.lastModified = Date.now();
+      return true;
+    }, { skipDiskHydration: true, skipNormalize: true }));
 
     console.log(`[SmartReframe] ✅ Finished framing analysis for ${segments.length} segments.`);
     res.json({ success: true, segments: analyzed, count: analyzed.length });
@@ -1077,79 +1097,95 @@ router.post(["/update-segment-crop", "/video/update-segment-crop"], async (req, 
       return res.status(400).json({ success: false, error: "seriesId, episodeId, and segmentId are required" });
     }
 
-    const seriesData = getSeriesMetadata(seriesId);
-    if (!seriesData || !Array.isArray(seriesData.episodes)) {
-      return res.status(404).json({ success: false, error: "Series or episodes not found" });
-    }
-
-    const ep = seriesData.episodes.find((e) => e.id === episodeId || String(e.episodeNumber) === String(episodeId));
-    if (!ep || !Array.isArray(ep.segments)) {
-      return res.status(404).json({ success: false, error: "Episode or segments not found" });
-    }
-
     const numCrop = Number(cropX);
     const clampedCrop = !isNaN(numCrop) ? Math.max(5, Math.min(95, numCrop)) : 50;
     const resolvedPos = cropPosition || (clampedCrop < 35 ? "left" : clampedCrop > 65 ? "right" : "center");
-
-    let updated = false;
     const isGap = String(segmentId).startsWith("gap_") || rangeStart !== undefined;
 
-    if (!isGap && Array.isArray(ep.segments)) {
-      ep.segments = ep.segments.map((s, idx) => {
-        const match = (s._uid && s._uid === segmentId) || (s.id !== undefined && String(s.id) === String(segmentId)) || (idx === Number(segmentId));
-        if (match) {
-          updated = true;
-          return {
-            ...s,
-            cropX: clampedCrop,
-            cropPosition: resolvedPos,
-            manualCrop: true,
-          };
-        }
-        return s;
-      });
-    }
+    let updated = false;
+    let framingOverrides = [];
+    let notFound = false;
 
-    // Always purge any corrupt whole-episode overrides
-    if (Array.isArray(ep.framingOverrides)) {
-      ep.framingOverrides = ep.framingOverrides.filter((o) => !(o.startSec === 0 && o.endSec > 30));
-    }
-
-    if (!updated && (isGap || rangeStart !== undefined)) {
-      const rStart = Number(rangeStart) || 0;
-      const rEnd = Number(rangeEnd) || (rStart + 2);
-      // Guard: Never create an override spanning the whole episode
-      if (!(rStart === 0 && rEnd > 30) && (rEnd - rStart <= 35)) {
-        ep.framingOverrides = ep.framingOverrides || [];
-        const existingIdx = ep.framingOverrides.findIndex((o) => o.id === segmentId || (Math.abs(o.startSec - rStart) < 0.2));
-        if (existingIdx >= 0) {
-          ep.framingOverrides[existingIdx] = {
-            ...ep.framingOverrides[existingIdx],
-            cropX: clampedCrop,
-            cropPosition: resolvedPos,
-            startSec: rStart,
-            endSec: rEnd,
-            manualCrop: true,
-          };
-        } else {
-          ep.framingOverrides.push({
-            id: segmentId || `gap_${Date.now()}`,
-            cropX: clampedCrop,
-            cropPosition: resolvedPos,
-            startSec: rStart,
-            endSec: rEnd,
-            manualCrop: true,
-          });
-        }
-        updated = true;
+    const savedEp = await withSeriesMetadataLock(seriesId, () => updateEpisodeMetadataAsync(seriesId, episodeId, (ep) => {
+      const segList = Array.isArray(ep?.scriptData?.segments)
+        ? ep.scriptData.segments
+        : (Array.isArray(ep?.segments) ? ep.segments : null);
+      if (!ep || !segList) {
+        notFound = true;
+        return false;
       }
+
+      if (!isGap) {
+        const nextSegs = segList.map((s, idx) => {
+          const match = (s._uid && s._uid === segmentId) || (s.id !== undefined && String(s.id) === String(segmentId)) || (idx === Number(segmentId));
+          if (match) {
+            updated = true;
+            return {
+              ...s,
+              cropX: clampedCrop,
+              cropPosition: resolvedPos,
+              manualCrop: true,
+            };
+          }
+          return s;
+        });
+        if (updated) {
+          if (ep.scriptData && Array.isArray(ep.scriptData.segments)) {
+            ep.scriptData.segments = nextSegs;
+            ep.scriptData.updatedAt = Date.now();
+          } else {
+            ep.segments = nextSegs;
+          }
+        }
+      }
+
+      // Always purge any corrupt whole-episode overrides
+      if (Array.isArray(ep.framingOverrides)) {
+        ep.framingOverrides = ep.framingOverrides.filter((o) => !(o.startSec === 0 && o.endSec > 30));
+      }
+
+      if (!updated && (isGap || rangeStart !== undefined)) {
+        const rStart = Number(rangeStart) || 0;
+        const rEnd = Number(rangeEnd) || (rStart + 2);
+        // Guard: Never create an override spanning the whole episode
+        if (!(rStart === 0 && rEnd > 30) && (rEnd - rStart <= 35)) {
+          ep.framingOverrides = ep.framingOverrides || [];
+          const existingIdx = ep.framingOverrides.findIndex((o) => o.id === segmentId || (Math.abs(o.startSec - rStart) < 0.2));
+          if (existingIdx >= 0) {
+            ep.framingOverrides[existingIdx] = {
+              ...ep.framingOverrides[existingIdx],
+              cropX: clampedCrop,
+              cropPosition: resolvedPos,
+              startSec: rStart,
+              endSec: rEnd,
+              manualCrop: true,
+            };
+          } else {
+            ep.framingOverrides.push({
+              id: segmentId || `gap_${Date.now()}`,
+              cropX: clampedCrop,
+              cropPosition: resolvedPos,
+              startSec: rStart,
+              endSec: rEnd,
+              manualCrop: true,
+            });
+          }
+          updated = true;
+        }
+      }
+
+      framingOverrides = ep.framingOverrides || [];
+      if (updated) {
+        ep.lastModified = Date.now();
+      }
+      return updated;
+    }, { skipDiskHydration: true, skipNormalize: true }));
+
+    if (notFound || savedEp === false) {
+      return res.status(404).json({ success: false, error: "Episode or segments not found" });
     }
 
-    if (updated) {
-      saveSeriesMetadata(seriesData);
-    }
-
-    res.json({ success: true, updated, cropX: clampedCrop, cropPosition: resolvedPos, framingOverrides: ep.framingOverrides || [] });
+    res.json({ success: true, updated, cropX: clampedCrop, cropPosition: resolvedPos, framingOverrides });
   } catch (err) {
     console.error("[Update Crop Error]:", err);
     res.status(500).json({ success: false, error: err.message });
@@ -1163,16 +1199,6 @@ router.post(["/update-framing-keyframes", "/video/update-framing-keyframes"], as
       return res.status(400).json({ success: false, error: "seriesId and episodeId are required" });
     }
 
-    const seriesData = getSeriesMetadata(seriesId);
-    if (!seriesData || !Array.isArray(seriesData.episodes)) {
-      return res.status(404).json({ success: false, error: "Series or episodes not found" });
-    }
-
-    const ep = seriesData.episodes.find((e) => e.id === episodeId || String(e.episodeNumber) === String(episodeId));
-    if (!ep) {
-      return res.status(404).json({ success: false, error: "Episode not found" });
-    }
-
     const cleanKeyframes = (Array.isArray(keyframes) ? keyframes : [])
       .map((k) => ({
         id: k.id || `kf_${Math.round(Number(k.time) * 1000)}_${Math.random().toString(36).substr(2, 4)}`,
@@ -1183,11 +1209,18 @@ router.post(["/update-framing-keyframes", "/video/update-framing-keyframes"], as
       .filter((k) => Number.isFinite(k.time) && k.time >= 0)
       .sort((a, b) => a.time - b.time);
 
-    ep.framingKeyframes = cleanKeyframes;
-    if (ep.scriptData) {
-      ep.scriptData.framingKeyframes = cleanKeyframes;
+    const savedEp = await withSeriesMetadataLock(seriesId, () => updateEpisodeMetadataAsync(seriesId, episodeId, (ep) => {
+      ep.framingKeyframes = cleanKeyframes;
+      if (ep.scriptData) {
+        ep.scriptData.framingKeyframes = cleanKeyframes;
+      }
+      ep.lastModified = Date.now();
+      return true;
+    }, { skipDiskHydration: true, skipNormalize: true }));
+
+    if (!savedEp) {
+      return res.status(404).json({ success: false, error: "Episode not found" });
     }
-    saveSeriesMetadata(seriesData);
 
     res.json({ success: true, keyframes: cleanKeyframes });
   } catch (err) {

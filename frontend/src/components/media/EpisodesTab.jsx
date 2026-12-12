@@ -32,8 +32,6 @@ export default function EpisodesTab({
   onRenameEpisode,
   onRenameSeries,
   onDeleteSeries = null,
-  onFileUpload,
-  isUploading = false,
   onTabChange,
   onRefreshSeries = null,
 }) {
@@ -41,7 +39,7 @@ export default function EpisodesTab({
   const [tempTitle, setTempTitle] = useState('');
   // Optimistic active episode selection for instant visual response (<16ms)
   const [optimisticEpisodeId, setOptimisticEpisodeId] = useState(null);
-  const [isPending, startTransition] = useTransition();
+  const [, startTransition] = useTransition();
 
   useEffect(() => {
     setOptimisticEpisodeId(null);
@@ -248,7 +246,7 @@ export default function EpisodesTab({
         importMode: 'auto',
       });
       if (typeof onRefreshSeries === 'function') {
-        try { await onRefreshSeries(); } catch (refreshErr) { console.warn('[EpisodesTab] refresh after full SRT split failed:', refreshErr); }
+        try { await onRefreshSeries({ force: true }); } catch (refreshErr) { console.warn('[EpisodesTab] refresh after full SRT split failed:', refreshErr); }
       }
       setSplitNotice({
         type: 'success',

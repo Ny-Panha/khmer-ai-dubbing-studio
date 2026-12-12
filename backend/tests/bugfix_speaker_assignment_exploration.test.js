@@ -15,9 +15,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { detectSpeakerGender, syncSegmentsWithSpeakerRegistry } = require('../models/speakerRegistry');
+const { syncSegmentsWithSpeakerRegistry: _syncSegmentsWithSpeakerRegistry } = require('../models/speakerRegistry');
 const { identifySpeakersForCues } = require('../services/pipeline/speakerIdentificationService');
-const { createSegment } = require('../models/segmentModel');
+
 
 // ============================================================
 // Bug Condition 1: Generic Identity Gender Inheritance

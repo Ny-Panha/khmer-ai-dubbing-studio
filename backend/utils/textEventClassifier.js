@@ -40,7 +40,6 @@ const CONSOLIDATABLE_NON_DIALOGUE_CATEGORIES = new Set([
 const NARRATOR_SPEAKER_LABEL = 'អ្នករៀបរាប់';
 const NARRATOR_SPEAKER_ID = 'spk_narrator';
 
-const HANZI_CHAR_RE = /[\u3400-\u4dbf\u4e00-\u9fa5]/;
 const ALL_HANZI_RE = /[\u3400-\u4dbf\u4e00-\u9fa5]+/g;
 const SENTENCE_PUNCT_RE = /[。？！?!…]/;
 const DIALOGUE_PRONOUN_OR_PARTICLE_RE = /[我你他她它咱您们吗呢吧呀啊哦嗯哈呵嘛呗啦哟喂]/;
@@ -393,7 +392,6 @@ function areContinuousIntroductionEvents(segA = {}, segB = {}, { maxGapSec = 0.7
   const sB = Number(segB.startSec ?? segB.timestampSec ?? 0);
   const eB = Number(segB.endSec ?? (sB + Number(segB.duration || 0.75)));
 
-  const firstStart = Math.min(sA, sB);
   const firstEnd = sA <= sB ? eA : eB;
   const secondStart = Math.max(sA, sB);
   const gap = parseFloat((secondStart - firstEnd).toFixed(2));

@@ -99,10 +99,21 @@ function quarantineVoiceMismatchedSegment(seg) {
   return mutated;
 }
 
+let cachedSharedIndex = { dir: null, mtimeMs: -1, index: null };
+
 function buildSharedCacheIndex() {
-  const index = new Map();
   const sharedCacheDir = path.join(getUploadsDir(), 'cache');
-  if (!fs.existsSync(sharedCacheDir)) return index;
+  if (!fs.existsSync(sharedCacheDir)) return new Map();
+  let dirMtimeMs = -1;
+  try {
+    dirMtimeMs = fs.statSync(sharedCacheDir).mtimeMs;
+    if (cachedSharedIndex.dir === sharedCacheDir && cachedSharedIndex.mtimeMs === dirMtimeMs && cachedSharedIndex.index) {
+      return cachedSharedIndex.index;
+    }
+  } catch (_statErr) {
+    // Fall through to fresh scan
+  }
+  const index = new Map();
   try {
     const cacheJsons = fs.readdirSync(sharedCacheDir).filter((f) => f.startsWith('tts_') && f.endsWith('.json'));
     for (const jf of cacheJsons) {
@@ -122,6 +133,7 @@ function buildSharedCacheIndex() {
         ts: Number(meta.timestamp || 0),
       });
     }
+    cachedSharedIndex = { dir: sharedCacheDir, mtimeMs: dirMtimeMs, index };
   } catch (_err) {
     return index;
   }
@@ -588,7 +600,7 @@ function hydrateEpisodeSegmentAudio(ep, cleanSeries, seriesDir) {
       }
     }
 
-    if (verifySegmentAudioRefsOnDisk(segments, cleanSeries, ep.id, epAudioDir, allEntrySet)) {
+    if (hydratedCount > 0 && verifySegmentAudioRefsOnDisk(segments, cleanSeries, ep.id, epAudioDir, allEntrySet)) {
       mutated = true;
     }
     if (hydratedCount > 0 && syncEpisodeReadyFlagsIfAllValid(ep, segments)) {

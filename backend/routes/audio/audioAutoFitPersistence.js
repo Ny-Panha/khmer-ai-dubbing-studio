@@ -9,7 +9,7 @@ const {
   promoteNonCollidingClipsToMainTrack,
 } = require("../../utils/autoFitPlacement");
 const { createSynchronizedNarrationAudio } = require("../../services/ffmpegService");
-const { withSeriesMetadataLock, updateSeriesMetadata } = require("../../services/episodeService");
+const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
 const {
   autoFitProgressMap,
   publishAutoFitProgress,
@@ -92,8 +92,7 @@ async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments
     ? options.targetSet
     : null;
   let cleanedSegments = updatedSegments.map(stripInternalAutoFitFlag);
-  await withSeriesMetadataLock(seriesId, () => updateSeriesMetadata(seriesId, (latestSeries) => {
-    const latestEp = (latestSeries.episodes || []).find((candidate) => String(candidate.id) === String(episodeId));
+  await withSeriesMetadataLock(seriesId, () => updateEpisodeMetadataAsync(seriesId, episodeId, (latestEp) => {
     if (!latestEp?.scriptData || !Array.isArray(latestEp.scriptData.segments)) return false;
 
     const fittedByIdentity = new Map(updatedSegments.map((segment) => [
@@ -140,7 +139,7 @@ async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments
     }
     if (changed) invalidateEpisodeRenderCache(latestEp);
     return true;
-  }));
+  }, { skipDiskHydration: true, skipNormalize: true }));
   return cleanedSegments;
 }
 
@@ -162,6 +161,44 @@ function buildAutoFitSyncSegment(seg) {
   };
 }
 
+function resolveAutoFitMasterTarget(seriesId, episodeId, updatedSegments, fitTs) {
+  const { audioDir, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(seriesId, episodeId, seriesId);
+  const fullAudioFilename = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanSeries}_narration_khmer.mp3`;
+  const fullAudioPath = path.join(audioDir, fullAudioFilename);
+  const syncSegs = updatedSegments
+    .filter((s) => !shouldSkipNonSpeechTts(s) && !isSegmentMuted(s))
+    .map(buildAutoFitSyncSegment)
+    .filter(Boolean);
+  const relAudioUrl = isEpisode
+    ? `/uploads/projects/${cleanSeries}/episodes/${cleanEpisode}/audio/${fullAudioFilename}?t=${fitTs}`
+    : `/uploads/projects/${cleanSeries}/audio/${fullAudioFilename}?t=${fitTs}`;
+  return { cleanSeries, cleanEpisode, fullAudioPath, relAudioUrl, syncSegs };
+}
+
+function inspectMasterAudioCache(fullAudioPath, syncSegs, { logErrors = false } = {}) {
+  const masterSig = computeMasterAudioSignature(syncSegs);
+  const signaturePath = `${fullAudioPath}.sig`;
+  let existingMasterSig = "";
+  let existingMasterIsValid = false;
+  try {
+    existingMasterSig = fs.readFileSync(signaturePath, "utf8").trim();
+  } catch (signatureErr) {
+    if (logErrors && signatureErr.code !== "ENOENT") {
+      console.warn(`[Auto-Fit Speed] Could not read master signature: ${signatureErr.message}`);
+    }
+  }
+  try {
+    const stat = fs.statSync(fullAudioPath);
+    existingMasterIsValid = stat.isFile() && stat.size > 250;
+  } catch (audioStatErr) {
+    if (logErrors && audioStatErr.code !== "ENOENT") {
+      console.warn(`[Auto-Fit Speed] Could not inspect existing master audio: ${audioStatErr.message}`);
+    }
+  }
+  const canReuseMaster = Boolean(masterSig && existingMasterIsValid && existingMasterSig === masterSig);
+  return { masterSig, signaturePath, canReuseMaster };
+}
+
 async function resyncAutoFitMasterNarration(
   seriesId,
   episodeId,
@@ -177,54 +214,22 @@ async function resyncAutoFitMasterNarration(
   });
 
   try {
-    const { audioDir, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(seriesId, episodeId, seriesId);
-    const fullAudioFilename = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanSeries}_narration_khmer.mp3`;
-    const fullAudioPath = path.join(audioDir, fullAudioFilename);
-
-    const syncSegs = updatedSegments
-      .filter((s) => !shouldSkipNonSpeechTts(s) && !isSegmentMuted(s))
-      .map(buildAutoFitSyncSegment)
-      .filter(Boolean);
-
+    const { fullAudioPath, relAudioUrl, syncSegs } = resolveAutoFitMasterTarget(seriesId, episodeId, updatedSegments, fitTs);
     if (syncSegs.length === 0) return null;
 
-    const masterSig = computeMasterAudioSignature(syncSegs);
-    const signaturePath = `${fullAudioPath}.sig`;
-    let existingMasterSig = "";
-    let existingMasterIsValid = false;
-    try {
-      existingMasterSig = fs.readFileSync(signaturePath, "utf8").trim();
-    } catch (signatureErr) {
-      if (signatureErr.code !== "ENOENT") {
-        console.warn(`[Auto-Fit Speed] Could not read master signature: ${signatureErr.message}`);
-      }
-    }
-    try {
-      const stat = fs.statSync(fullAudioPath);
-      existingMasterIsValid = stat.isFile() && stat.size > 250;
-    } catch (audioStatErr) {
-      if (audioStatErr.code !== "ENOENT") {
-        console.warn(`[Auto-Fit Speed] Could not inspect existing master audio: ${audioStatErr.message}`);
-      }
-    }
-
-    const canReuseMaster = Boolean(masterSig && existingMasterIsValid && existingMasterSig === masterSig);
+    const { masterSig, signaturePath, canReuseMaster } = inspectMasterAudioCache(fullAudioPath, syncSegs, { logErrors: true });
     if (!canReuseMaster) {
       await createAudio(syncSegs, fullAudioPath);
-    }
-    if (masterSig && !canReuseMaster) {
-      try {
-        fs.writeFileSync(signaturePath, masterSig, "utf8");
-      } catch (_err) {
-        // Non-fatal signature cache write error
+      if (masterSig) {
+        try {
+          fs.writeFileSync(signaturePath, masterSig, "utf8");
+        } catch (_err) {
+          // Non-fatal signature cache write error
+        }
       }
     }
-    const relAudioUrl = isEpisode
-      ? `/uploads/projects/${cleanSeries}/episodes/${cleanEpisode}/audio/${fullAudioFilename}?t=${fitTs}`
-      : `/uploads/projects/${cleanSeries}/audio/${fullAudioFilename}?t=${fitTs}`;
 
-    await withSeriesMetadataLock(seriesId, () => updateSeriesMetadata(seriesId, (latestSeries) => {
-      const latestEp = (latestSeries.episodes || []).find((candidate) => String(candidate.id) === String(episodeId));
+    await withSeriesMetadataLock(seriesId, () => updateEpisodeMetadataAsync(seriesId, episodeId, (latestEp) => {
       if (!latestEp) return false;
       latestEp.fullAudioPath = fullAudioPath;
       latestEp.fullAudioUrl = relAudioUrl;
@@ -234,7 +239,7 @@ async function resyncAutoFitMasterNarration(
       latestEp.audioOutdated = false;
       latestEp.isAudioOutdated = false;
       return true;
-    }));
+    }, { skipDiskHydration: true, skipNormalize: true }));
 
     appendAutoFitProgressLog(progressKey, seriesId, episodeId, {
       logMessage: canReuseMaster
@@ -258,34 +263,16 @@ function scheduleBackgroundAutoFitMasterNarration(
   createAudio = createSynchronizedNarrationAudio
 ) {
   try {
-    const { audioDir, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(seriesId, episodeId, seriesId);
-    const fullAudioFilename = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanSeries}_narration_khmer.mp3`;
-    const fullAudioPath = path.join(audioDir, fullAudioFilename);
-
-    const syncSegs = updatedSegments
-      .filter((s) => !shouldSkipNonSpeechTts(s) && !isSegmentMuted(s))
-      .map(buildAutoFitSyncSegment)
-      .filter(Boolean);
-
+    const { cleanSeries, cleanEpisode, fullAudioPath, relAudioUrl, syncSegs } = resolveAutoFitMasterTarget(
+      seriesId,
+      episodeId,
+      updatedSegments,
+      fitTs
+    );
     if (syncSegs.length === 0) return { fullAudioUrl: null, backgroundPending: false };
 
-    const relAudioUrl = isEpisode
-      ? `/uploads/projects/${cleanSeries}/episodes/${cleanEpisode}/audio/${fullAudioFilename}?t=${fitTs}`
-      : `/uploads/projects/${cleanSeries}/audio/${fullAudioFilename}?t=${fitTs}`;
-
-    const masterSig = computeMasterAudioSignature(syncSegs);
-    const signaturePath = `${fullAudioPath}.sig`;
-    let existingMasterSig = "";
-    let existingMasterIsValid = false;
-    try {
-      existingMasterSig = fs.readFileSync(signaturePath, "utf8").trim();
-    } catch (_err) {}
-    try {
-      const stat = fs.statSync(fullAudioPath);
-      existingMasterIsValid = stat.isFile() && stat.size > 250;
-    } catch (_err) {}
-
-    if (masterSig && existingMasterIsValid && existingMasterSig === masterSig) {
+    const { canReuseMaster } = inspectMasterAudioCache(fullAudioPath, syncSegs);
+    if (canReuseMaster) {
       appendAutoFitProgressLog(progressKey, seriesId, episodeId, {
         logMessage: `♻️ Reuse Master Narration ដែលមាន Signature ដូចគ្នា (${syncSegs.length} segments)`,
         publish: false,

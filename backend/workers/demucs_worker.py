@@ -338,6 +338,159 @@ def _compute_speech_frame_mask_torch(torch_mod, z_voc_mono, sr, n_fft=2048):
     return speech_prob, freqs
 
 
+def _resolve_openvino_gpu_cache_dir(env=None):
+    env_map = env if env is not None else os.environ
+    configured = env_map.get("DRAGONDUB_OPENVINO_CACHE_DIR") if hasattr(env_map, "get") else None
+    if configured and str(configured).strip():
+        return str(configured).strip()
+    return os.path.join(tempfile.gettempdir(), "dragondub_openvino_cache")
+
+
+def try_enable_openvino_gpu_mdx(separator, requested_device="auto", env=None):
+    """
+    Accelerate ONNX MDX vocal separation (e.g. UVR-MDX-NET-Voc_FT.onnx) on Intel Iris Xe / Arc
+    GPUs via standalone OpenVINO Runtime without touching onnxruntime or PyTorch CUDA paths.
+
+    Returns metadata dict on success, or None to stay on the default ONNX Runtime CPU path.
+    Includes per-chunk finite-value guard with seamless automatic fallback to ONNX Runtime CPU.
+    """
+    env_map = env if env is not None else os.environ
+    toggle = str(env_map.get("DRAGONDUB_OPENVINO_GPU", "auto") if hasattr(env_map, "get") else "auto").strip().lower()
+    if toggle in ("0", "false", "off", "no", "disabled"):
+        return None
+    if str(requested_device or "auto").strip().lower() in ("cpu", "cuda"):
+        return None
+
+    model_instance = getattr(separator, "model_instance", None)
+    model_path = getattr(model_instance, "model_path", None)
+    orig_model_run = getattr(model_instance, "model_run", None)
+    if (
+        model_instance is None
+        or not isinstance(model_path, (str, bytes, os.PathLike))
+        or not str(model_path).lower().endswith(".onnx")
+        or not os.path.isfile(model_path)
+        or not callable(orig_model_run)
+    ):
+        return None
+
+    try:
+        ov = importlib.import_module("openvino")
+    except Exception:
+        return None
+
+    try:
+        core = ov.Core()
+        available_devices = list(getattr(core, "available_devices", []) or [])
+        if "GPU" not in available_devices:
+            return None
+
+        try:
+            gpu_name = str(core.get_property("GPU", "FULL_DEVICE_NAME"))
+        except Exception:
+            gpu_name = "OpenVINO GPU"
+
+        precision = str(
+            env_map.get("DRAGONDUB_OPENVINO_PRECISION", "f16") if hasattr(env_map, "get") else "f16"
+        ).strip().lower()
+        if precision not in ("f16", "f32"):
+            precision = "f16"
+
+        cache_dir = _resolve_openvino_gpu_cache_dir(env_map)
+        os.makedirs(cache_dir, exist_ok=True)
+        try:
+            core.set_property({"CACHE_DIR": cache_dir, "CACHE_MODE": "OPTIMIZE_SIZE"})
+        except Exception:
+            core.set_property({"CACHE_DIR": cache_dir})
+
+        ov_model = core.read_model(os.fspath(model_path))
+        if len(ov_model.inputs) != 1:
+            return None
+        inp = ov_model.inputs[0]
+        pshape = inp.get_partial_shape()
+        if pshape.rank.is_dynamic or pshape.rank.get_length() != 4:
+            return None
+        # Static spatial dims [C, F, T] are required for fast static OpenCL GPU kernels.
+        if any(pshape[idx].is_dynamic for idx in (1, 2, 3)):
+            return None
+
+        batch_size = max(1, int(getattr(model_instance, "batch_size", 1) or 1))
+        static_shape = [
+            batch_size,
+            int(pshape[1].get_length()),
+            int(pshape[2].get_length()),
+            int(pshape[3].get_length()),
+        ]
+        input_name = inp.get_any_name()
+        ov_model.reshape({input_name: static_shape})
+
+        emit_stage_stderr(f"loading model {os.path.basename(os.fspath(model_path))} (OpenVINO GPU {precision})...")
+        t_compile_start = time.time()
+        compiled = core.compile_model(
+            ov_model,
+            "GPU",
+            {
+                "PERFORMANCE_HINT": "LATENCY",
+                "INFERENCE_PRECISION_HINT": precision,
+            },
+        )
+        infer_req = compiled.create_infer_request()
+        compile_sec = round(time.time() - t_compile_start, 2)
+
+        fallback_active = [False]
+
+        def ov_model_run(spek):
+            if fallback_active[0]:
+                return orig_model_run(spek)
+            try:
+                raw_np = spek.detach().cpu().numpy() if hasattr(spek, "detach") else (
+                    spek.cpu().numpy() if hasattr(spek, "cpu") else np.asarray(spek)
+                )
+                arr = np.ascontiguousarray(raw_np, dtype=np.float32)
+                cur_batch = int(arr.shape[0])
+                if cur_batch == batch_size:
+                    res = infer_req.infer({input_name: arr})
+                    out = list(res.values())[0].copy()
+                elif 0 < cur_batch < batch_size:
+                    padded = np.zeros((batch_size,) + arr.shape[1:], dtype=np.float32)
+                    padded[:cur_batch] = arr
+                    res = infer_req.infer({input_name: padded})
+                    out = list(res.values())[0][:cur_batch].copy()
+                else:
+                    return orig_model_run(spek)
+
+                if not np.isfinite(out).all():
+                    fallback_active[0] = True
+                    print(
+                        "OpenVINO GPU produced non-finite output; falling back to ONNX Runtime CPU.",
+                        file=sys.stderr,
+                    )
+                    return orig_model_run(spek)
+                return out
+            except Exception as ov_infer_err:
+                fallback_active[0] = True
+                print(
+                    f"OpenVINO GPU inference failed ({ov_infer_err}); falling back to ONNX Runtime CPU.",
+                    file=sys.stderr,
+                )
+                return orig_model_run(spek)
+
+        model_instance.model_run = ov_model_run
+        return {
+            "device": "openvino-gpu",
+            "deviceName": gpu_name,
+            "precision": precision,
+            "compileSec": compile_sec,
+            "staticShape": static_shape,
+            "cacheDir": cache_dir,
+        }
+    except Exception as ov_err:
+        print(
+            f"OpenVINO GPU setup skipped ({ov_err}); using ONNX Runtime CPU.",
+            file=sys.stderr,
+        )
+        return None
+
+
 def separate_vocals_stems(backend="demucs", **kwargs):
     """Run audio-separator and normalize its outputs to vocals.wav/no_vocals.wav."""
     separator_module = importlib.import_module("audio_separator.separator")
@@ -345,6 +498,8 @@ def separate_vocals_stems(backend="demucs", **kwargs):
     model_filename = kwargs["model_filename"]
     input_audio = kwargs["input_audio"]
     output_dir = kwargs["output_dir"]
+    requested_device = kwargs.get("device", "auto")
+    accel_info_out = kwargs.get("accel_info")
     ffmpeg_bin = os.environ.get("FFMPEG_PATH") or shutil.which("ffmpeg") or "ffmpeg"
     separator_input = os.path.join(output_dir, "separator_input.wav")
     generated_dir = os.path.join(output_dir, "generated")
@@ -372,6 +527,15 @@ def separate_vocals_stems(backend="demucs", **kwargs):
         mdx_params={"hop_length": 1024, "segment_size": 256, "overlap": 0.15, "batch_size": 1, "enable_denoise": False},
     )
     separator.load_model(model_filename=model_filename)
+    ov_info = try_enable_openvino_gpu_mdx(separator, requested_device=requested_device)
+    if ov_info:
+        if isinstance(accel_info_out, dict):
+            accel_info_out.update(ov_info)
+        print(
+            f"audio-separator accelerated via OpenVINO GPU ({ov_info['deviceName']}, "
+            f"precision={ov_info['precision']}, compile={ov_info['compileSec']}s).",
+            file=sys.stderr,
+        )
     emit_stage_stderr(f"separating stems via audio-separator ({model_filename})...")
     reported_outputs = separator.separate(separator_input)
 
@@ -1417,6 +1581,7 @@ def main():
         selected_model = args.model
         selected_backend = "demucs"
         audio_separator_used = False
+        separator_accel_info = {}
 
         if args.separator_backend == "auto" and not args.sfx_only:
             try:
@@ -1432,9 +1597,9 @@ def main():
                 )
                 use_cuda = cuda_available and args.device != "cpu"
                 if args.device == "cuda" and not cuda_available:
-                    print("CUDA was requested but is unavailable; using CPU for audio-separator.", file=sys.stderr)
+                    print("CUDA was requested but is unavailable; using auto/CPU for audio-separator.", file=sys.stderr)
                 selected_device = "cuda" if use_cuda else "cpu"
-                # Use vocal-subtraction model (UVR-MDX-NET-Voc_FT.onnx) on CPU so mono drama piano/BGM
+                # Use vocal-subtraction model (UVR-MDX-NET-Voc_FT.onnx) on CPU/iGPU so mono drama piano/BGM
                 # is preserved continuously during speech (Inst_HQ_3 and htdemucs wipe mono BGM to -90 dB).
                 selected_model = (
                     "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
@@ -1446,7 +1611,11 @@ def main():
                     model_filename=selected_model,
                     input_audio=input_audio,
                     output_dir=demucs_out_folder,
+                    device=("cuda" if use_cuda else args.device),
+                    accel_info=separator_accel_info,
                 )
+                if separator_accel_info.get("device"):
+                    selected_device = separator_accel_info["device"]
                 device = selected_device
                 selected_backend = "audio-separator"
                 audio_separator_used = True
@@ -1640,6 +1809,7 @@ def main():
             "model": selected_model,
             "device": device,
             "separatorBackend": selected_backend,
+            **({"accelerator": separator_accel_info} if separator_accel_info else {}),
             "overlap": args.overlap,
             "shifts": args.shifts,
             "segment": effective_segment,

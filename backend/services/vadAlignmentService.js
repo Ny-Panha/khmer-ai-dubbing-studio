@@ -231,8 +231,6 @@ function classifySpeechActivity({
   hasAsrText = false,
   hasAcousticVoice = false,
   isTitleCard = false,
-  visualHangoverSec = 0,
-  hasOverlap = false,
   asrConfidence = null,
   isBgmOnly = false,
   isPureBgm = false,
@@ -240,7 +238,6 @@ function classifySpeechActivity({
   audioEvents = [],
   ocrHasText = true,
   isSilentRegion = false,
-  speechDuration = 0,
 }) {
   // Case 1: Title Card / Graphics
   if (isTitleCard) {

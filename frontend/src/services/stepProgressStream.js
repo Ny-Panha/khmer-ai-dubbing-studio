@@ -1,5 +1,7 @@
 const subscriptions = new Set();
+const streamSubscribers = new Set();
 let eventSource = null;
+let lastInitPayload = null;
 
 const TERMINAL_STATUSES = new Set(['completed', 'partial', 'error', 'failed', 'cancelled']);
 
@@ -10,13 +12,22 @@ function stopFallback(subscription) {
   }
 }
 
+function closeEventSourceIfIdle() {
+  if (subscriptions.size === 0 && streamSubscribers.size === 0 && eventSource) {
+    try {
+      eventSource.close();
+    } catch {
+      // ignore close errors
+    }
+    eventSource = null;
+    lastInitPayload = null;
+  }
+}
+
 function removeSubscription(subscription) {
   stopFallback(subscription);
   subscriptions.delete(subscription);
-  if (subscriptions.size === 0 && eventSource) {
-    eventSource.close();
-    eventSource = null;
-  }
+  closeEventSourceIfIdle();
 }
 
 function notify(subscription, data) {
@@ -43,25 +54,42 @@ function runFallback(subscription) {
   subscription.fallbackTimer = setInterval(pollOnce, 5000);
 }
 
-function connect() {
-  if (eventSource || subscriptions.size === 0) return;
+function connect({ forceReconnect = false } = {}) {
+  if (subscriptions.size === 0 && streamSubscribers.size === 0) return;
   if (typeof window === 'undefined' || !window.EventSource) {
     subscriptions.forEach(runFallback);
+    streamSubscribers.forEach((sub) => sub.onError?.());
     return;
+  }
+  if (eventSource) {
+    if (!forceReconnect && eventSource.readyState !== EventSource.CLOSED) {
+      return;
+    }
+    try {
+      eventSource.close();
+    } catch {
+      // ignore close errors
+    }
+    eventSource = null;
   }
 
   try {
-    eventSource = new EventSource('/api/jobs/stream');
-    eventSource.addEventListener('open', () => {
+    const es = new EventSource('/api/jobs/stream');
+    eventSource = es;
+    es.addEventListener('open', () => {
+      if (eventSource !== es) return;
       subscriptions.forEach(stopFallback);
+      streamSubscribers.forEach((sub) => sub.onOpen?.());
     });
-    eventSource.addEventListener('step_progress', (event) => {
+    es.addEventListener('step_progress', (event) => {
+      if (eventSource !== es) return;
       let data;
       try {
         data = JSON.parse(event.data);
       } catch {
         return;
       }
+      streamSubscribers.forEach((sub) => sub.onStepProgress?.(data));
       subscriptions.forEach((subscription) => {
         if (
           subscription.kind === 'step' &&
@@ -83,28 +111,86 @@ function connect() {
         });
       });
     };
-    eventSource.addEventListener('init', (event) => {
+    es.addEventListener('init', (event) => {
+      if (eventSource !== es) return;
       try {
-        notifyJobs(JSON.parse(event.data).jobs);
+        const data = JSON.parse(event.data);
+        lastInitPayload = data;
+        streamSubscribers.forEach((sub) => sub.onInit?.(data));
+        notifyJobs(data.jobs);
       } catch {
         return;
       }
     });
-    eventSource.addEventListener('job_update', (event) => {
+    es.addEventListener('job_update', (event) => {
+      if (eventSource !== es) return;
       try {
         const data = JSON.parse(event.data);
+        streamSubscribers.forEach((sub) => sub.onJobUpdate?.(data));
         if (data.job) notifyJobs([data.job]);
       } catch {
         return;
       }
     });
-    eventSource.addEventListener('error', () => {
+    es.addEventListener('error', () => {
+      if (eventSource !== es) return;
+      if (eventSource && eventSource.readyState === EventSource.CLOSED) {
+        eventSource = null;
+      } else {
+        try {
+          es.close();
+        } catch {
+          // ignore close errors
+        }
+        eventSource = null;
+      }
       subscriptions.forEach(runFallback);
+      streamSubscribers.forEach((sub) => sub.onError?.());
     });
   } catch {
     eventSource = null;
     subscriptions.forEach(runFallback);
+    streamSubscribers.forEach((sub) => sub.onError?.());
   }
+}
+
+/**
+ * Shared singleton subscriber for /api/jobs/stream so JobQueueContext and stepProgressStream
+ * reuse ONE HTTP/1.1 SSE socket instead of consuming 2 of Chromium's 6 localhost connections.
+ */
+export function subscribeToJobsStream(handlers = {}) {
+  const subscriber = {
+    onOpen: handlers.onOpen,
+    onInit: handlers.onInit,
+    onJobUpdate: handlers.onJobUpdate,
+    onStepProgress: handlers.onStepProgress,
+    onError: handlers.onError,
+  };
+  streamSubscribers.add(subscriber);
+  if (eventSource && eventSource.readyState === EventSource.OPEN) {
+    subscriber.onOpen?.();
+    if (lastInitPayload) subscriber.onInit?.(lastInitPayload);
+  } else {
+    connect();
+  }
+  return () => {
+    streamSubscribers.delete(subscriber);
+    closeEventSourceIfIdle();
+  };
+}
+
+export function reconnectJobsStreamNow() {
+  if (subscriptions.size === 0 && streamSubscribers.size === 0) return;
+  if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
+    connect({ forceReconnect: true });
+  }
+}
+
+export function getSharedJobsStreamState() {
+  if (!eventSource) return 'closed';
+  if (eventSource.readyState === EventSource.OPEN) return 'open';
+  if (eventSource.readyState === EventSource.CONNECTING) return 'connecting';
+  return 'closed';
 }
 
 export function subscribeToStepProgress({
@@ -184,9 +270,9 @@ export function waitForStepProgress(options = {}) {
     signal?.addEventListener('abort', handleAbort, { once: true });
     unsubscribe = subscribeToStepProgress({
       ...options,
-      minUpdatedAt: startedAt,
+      minUpdatedAt: Math.max(0, startedAt - 2000),
       onProgress: (data) => {
-        if (Number(data.updatedAt) >= startedAt) finish(data);
+        if (!data?.updatedAt || Number(data.updatedAt) >= startedAt - 2000) finish(data);
       },
     });
   });

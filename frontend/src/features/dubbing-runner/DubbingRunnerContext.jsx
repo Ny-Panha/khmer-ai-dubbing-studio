@@ -286,6 +286,7 @@ export function DubbingRunnerProvider({
       },
       markEpisodeActive: (epId) => markEpisodeActiveForSeries(originSeriesId, epId),
       markEpisodeInactive: (epId) => markEpisodeInactiveForSeries(originSeriesId, epId),
+      isBatchRun: Boolean(jobMeta?.isBatchRun),
     };
   }, [activeSeries, refreshSeriesForOrigin, patchEpisodeForOrigin, refreshEpisodeForOrigin, updateRunnerStateForSeries, updateLiveStatsForSeries, markEpisodeActiveForSeries, markEpisodeInactiveForSeries]);
 
@@ -326,6 +327,7 @@ export function DubbingRunnerProvider({
       return await executor(ep, options, registration.signal, makeRunContext(originSeriesId, originSeriesSnapshot, {
         stepType,
         token: registration.token,
+        isBatchRun: Boolean(execCtx?.isBatchRun),
       }));
     } finally {
       unregisterSingleJob(originSeriesId, stepType, registration.token);
@@ -1173,6 +1175,13 @@ export function DubbingRunnerProvider({
               });
               break;
             }
+            if (stepType === 'translate' && queue.length > 1 && isTransientRunnerError(errMsg) && !controller.signal.aborted) {
+              stepResult = createStepResult({
+                status: STEP_STATUS.FAILED,
+                error: errMsg,
+              });
+              break;
+            }
             throw stepErr;
           }
         }
@@ -1189,6 +1198,9 @@ export function DubbingRunnerProvider({
 
         const continuation = resolveSequentialStepContinuation(stepType, stepResult, controller.signal.aborted, {
           consecutiveBackendDown,
+          continueTransientFailure: stepType === 'translate' && queue.length > 1 &&
+            Boolean(stepResult && !stepResult.success && !stepResult.skipped &&
+              isTransientRunnerError(String(stepResult?.error?.message || stepResult?.error || ''))),
         });
         if (continuation === 'abort') {
           break;
@@ -1208,6 +1220,7 @@ export function DubbingRunnerProvider({
             queuedEpIds: queue.slice(idx + 1).map((e) => e.id),
             completedEpIds: [...completedEpIds],
             failedEpIds: [...failedEpIds],
+            reviewEpIds: [...reviewEpIds],
           });
           await refreshOriginEpisode(currentEp.id).catch((refErr) => {
             console.warn('[1-by-1 Runner] Refresh after review_needed notice:', refErr?.message || refErr);
@@ -1227,6 +1240,7 @@ export function DubbingRunnerProvider({
             queuedEpIds: queue.slice(idx + 1).map((e) => e.id),
             completedEpIds: [...completedEpIds],
             failedEpIds: [...failedEpIds],
+            reviewEpIds: [...reviewEpIds],
           });
           await refreshOriginEpisode(currentEp.id).catch((refErr) => {
             console.warn('[1-by-1 Runner] Refresh after episode failure notice:', refErr?.message || refErr);
@@ -1242,6 +1256,7 @@ export function DubbingRunnerProvider({
             queuedEpIds: queue.slice(idx + 1).map((e) => e.id),
             completedEpIds: [...completedEpIds],
             failedEpIds: [...failedEpIds],
+            reviewEpIds: [...reviewEpIds],
           });
           throw new Error(stepResult?.error?.message || stepResult?.error || `Episode ${stepType} step failed`);
         }
@@ -1271,8 +1286,11 @@ export function DubbingRunnerProvider({
       const reviewLabel = stepType === 'voice'
         ? 'Re-TTS ឃ្លាដែលខ្វះ'
         : (stepType === 'autofit' ? 'ពិនិត្យ Auto-Fit ឃ្លាលើស' : 'ចុច "ជួសជុល"');
+      const failedEpisodeLabels = queue
+        .filter((ep) => failedEpIds.includes(ep.id))
+        .map((ep) => `EP${ep.episodeNumber || ep.id}`);
       const finalSummaryMsg = (reviewEpIds.length > 0 || failedEpIds.length > 0)
-        ? `រួចរាល់ ${completedEpIds.length}/${queue.length} ភាគ${reviewEpIds.length > 0 ? ` (${reviewEpIds.length} ភាគត្រូវការ ${reviewLabel})` : ''}${failedEpIds.length > 0 ? ` • បរាជ័យ ${failedEpIds.length} ភាគ` : ''}`
+        ? `រួចរាល់ ${completedEpIds.length}/${queue.length} ភាគ${reviewEpIds.length > 0 ? ` (${reviewEpIds.length} ភាគត្រូវការ ${reviewLabel})` : ''}${failedEpIds.length > 0 ? ` • បរាជ័យ ${failedEpIds.length} ភាគ: ${failedEpisodeLabels.join(', ')}` : ''}`
         : 'រួចរាល់ 100%!';
 
       console.log(`%c[1-by-1 Runner] 🎉 បញ្ចប់គ្រប់ ${queue.length} ភាគសម្រាប់ ${stepType.toUpperCase()} (${reviewEpIds.length} review needed, ${failedEpIds.length} failed, series ${targetSeriesId})!`, 'color: #34d399; font-weight: bold;');
@@ -1311,9 +1329,12 @@ export function DubbingRunnerProvider({
       if (ownedEntry?.token === token) {
         jobRegistryRef.current.delete(registryKey);
       }
-      queue.forEach((ep) => markEpisodeInactiveForSeries(targetSeriesId, ep.id));
+      for (const remainingEpId of Array.from(activeEpIds)) {
+        activeEpIds.delete(remainingEpId);
+        markEpisodeInactiveForSeries(targetSeriesId, remainingEpId);
+      }
     }
-  }, [activeSeries, updateRunnerStateForSeries, markEpisodeActiveForSeries, markEpisodeInactiveForSeries, claimJobToken, runSingleTranslate, runSingleTextRepair, runSingleVoice, runSingleCleanBgm, runSingleAutoFitSpeed, runSingleAutoCompact, runSingleEpisodeAll3, refreshSeriesForOrigin]);
+  }, [activeSeries, updateRunnerStateForSeries, markEpisodeActiveForSeries, markEpisodeInactiveForSeries, claimJobToken, runSingleTranslate, runSingleTextRepair, runSingleVoice, runSingleCleanBgm, runSingleAutoFitSpeed, runSingleAutoCompact, runSingleEpisodeAll3, refreshEpisodeForOrigin]);
 
   /**
    * Stop an active runner cleanly (Guarantees both UI loop & Backend processes are terminated).

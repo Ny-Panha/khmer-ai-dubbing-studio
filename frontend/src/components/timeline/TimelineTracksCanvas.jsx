@@ -1,6 +1,6 @@
 import React from 'react';
-import { Upload, Volume2, VolumeX, Film } from 'lucide-react';
-import { formatTimecode, parseTimeToSeconds, formatMinSec } from '../../utils/timestampUtils';
+import { VolumeX, Film } from 'lucide-react';
+import { parseTimeToSeconds, formatMinSec } from '../../utils/timestampUtils';
 import { findAssociatedSegmentIndices, resolveSegmentIsFemale, doesClipMatchSegment } from '../../utils/timelineUtils';
 import { isGapClip, isAdClip } from '../../utils/timelineOps';
 import { buildNextSpokenSegmentStartMap, resolveRenderedVoiceDuration, resolveSegmentAudioUrl } from '../../utils/audioSyncUtils';
@@ -109,6 +109,45 @@ function resolveVoiceAudioExtent(seg, appliedSpeed, probedDuration) {
   return null;
 }
 
+const sharedWaveformDrawCallbacks = new Map();
+let sharedWaveformResizeObserver = null;
+let sharedWaveformWindowResizeAttached = false;
+
+function handleSharedWaveformWindowResize() {
+  for (const drawFn of sharedWaveformDrawCallbacks.values()) {
+    drawFn();
+  }
+}
+
+function observeWaveformCanvas(canvas, drawFn) {
+  sharedWaveformDrawCallbacks.set(canvas, drawFn);
+  if (typeof ResizeObserver !== 'undefined') {
+    if (!sharedWaveformResizeObserver) {
+      sharedWaveformResizeObserver = new ResizeObserver((entries) => {
+        for (let i = 0; i < entries.length; i++) {
+          const fn = sharedWaveformDrawCallbacks.get(entries[i].target);
+          if (fn) fn();
+        }
+      });
+    }
+    sharedWaveformResizeObserver.observe(canvas);
+  }
+  if (!sharedWaveformWindowResizeAttached && typeof window !== 'undefined') {
+    window.addEventListener('resize', handleSharedWaveformWindowResize, { passive: true });
+    sharedWaveformWindowResizeAttached = true;
+  }
+  return () => {
+    sharedWaveformDrawCallbacks.delete(canvas);
+    sharedWaveformResizeObserver?.unobserve(canvas);
+    if (sharedWaveformDrawCallbacks.size === 0 && sharedWaveformWindowResizeAttached && typeof window !== 'undefined') {
+      window.removeEventListener('resize', handleSharedWaveformWindowResize);
+      sharedWaveformWindowResizeAttached = false;
+    }
+  };
+}
+
+const MAX_CANVAS_PIXEL_WIDTH = 16384;
+
 const MemoWaveformCanvas = React.memo(function MemoWaveformCanvas({
   className,
   peaksArray,
@@ -125,25 +164,28 @@ const MemoWaveformCanvas = React.memo(function MemoWaveformCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
     const draw = () => {
-      const rect = canvas.getBoundingClientRect();
-      const logicalWidth = rect.width;
-      const logicalHeight = rect.height;
+      const logicalWidth = typeof width === 'number' && Number.isFinite(width) && width > 0
+        ? width
+        : canvas.clientWidth;
+      const logicalHeight = canvas.clientHeight || 24;
       if (!logicalWidth || !logicalHeight) return;
 
       const dpr = window.devicePixelRatio || 1;
-      const pixelWidth = Math.max(1, Math.round(logicalWidth * dpr));
+      const clampedLogicalWidth = Math.min(logicalWidth, Math.floor(MAX_CANVAS_PIXEL_WIDTH / dpr));
+      const pixelWidth = Math.max(1, Math.min(MAX_CANVAS_PIXEL_WIDTH, Math.round(clampedLogicalWidth * dpr)));
       const pixelHeight = Math.max(1, Math.round(logicalHeight * dpr));
       if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
       if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
 
       const context = canvas.getContext('2d');
       if (!context) return;
-      context.setTransform(dpr, 0, 0, dpr, 0, 0);
-      context.clearRect(0, 0, logicalWidth, logicalHeight);
+      const scaleX = pixelWidth / clampedLogicalWidth;
+      context.setTransform(scaleX, 0, 0, dpr, 0, 0);
+      context.clearRect(0, 0, clampedLogicalWidth, logicalHeight);
       context.fillStyle = color;
 
       if (kind === 'voice') {
-        const count = Math.min(400, Math.max(4, Math.floor((logicalWidth - 8) / 4)));
+        const count = Math.min(400, Math.max(4, Math.floor((clampedLogicalWidth - 8) / 4)));
         const safeStart = Math.max(0, Math.min(0.98, Number(peaksStartFrac) || 0));
         const safeEnd = Math.max(safeStart + 0.02, Math.min(1, Number.isFinite(Number(peaksEndFrac)) ? Number(peaksEndFrac) : 1));
         const startIdx = safeStart * peaksArray.length;
@@ -158,19 +200,25 @@ const MemoWaveformCanvas = React.memo(function MemoWaveformCanvas({
       }
 
       if (kind === 'bgm') {
-        const count = peaksArray.length;
-        const barWidth = logicalWidth / Math.max(1, count * 2);
+        const safeStart = Math.max(0, Math.min(0.999, Number(peaksStartFrac) || 0));
+        const safeEnd = Math.max(safeStart + 0.001, Math.min(1, Number.isFinite(Number(peaksEndFrac)) ? Number(peaksEndFrac) : 1));
+        const startIdx = Math.floor(safeStart * peaksArray.length);
+        const endIdx = Math.max(startIdx + 1, Math.min(peaksArray.length, Math.ceil(safeEnd * peaksArray.length)));
+        const sliceCount = endIdx - startIdx;
+        const count = Math.min(sliceCount, Math.max(8, Math.floor(clampedLogicalWidth / 2)));
+        const barWidth = Math.max(1, clampedLogicalWidth / Math.max(1, count * 2));
         for (let i = 0; i < count; i++) {
-          const peak = Number(peaksArray[i]) || 0;
+          const sampleIdx = Math.min(peaksArray.length - 1, startIdx + Math.floor((i * sliceCount) / count));
+          const peak = Number(peaksArray[sampleIdx]) || 0;
           const height = Math.min(100, Math.max(8, peak <= 1 ? peak * 100 : peak)) * logicalHeight / 100;
-          context.fillRect(i * logicalWidth / count, (logicalHeight - height) / 2, barWidth, height);
+          context.fillRect((i * clampedLogicalWidth) / count, (logicalHeight - height) / 2, barWidth, height);
         }
         return;
       }
 
       const count = requestedBarCount || 0;
       const gap = 2;
-      const barWidth = Math.max(1.5, Math.min(4, (logicalWidth - gap * (count - 1)) / count));
+      const barWidth = Math.max(1.5, Math.min(4, (clampedLogicalWidth - gap * (count - 1)) / count));
       for (let i = 0; i < count; i++) {
         const peak = Array.isArray(peaksArray) && peaksArray.length > 0
           ? Number(peaksArray[i % peaksArray.length])
@@ -190,14 +238,8 @@ const MemoWaveformCanvas = React.memo(function MemoWaveformCanvas({
     };
 
     draw();
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(draw);
-    observer?.observe(canvas);
-    window.addEventListener('resize', draw);
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener('resize', draw);
-    };
-  }, [color, kind, peaksArray, requestedBarCount, peaksStartFrac, peaksEndFrac]);
+    return observeWaveformCanvas(canvas, draw);
+  }, [color, kind, peaksArray, requestedBarCount, peaksStartFrac, peaksEndFrac, width]);
 
   if (!peaksArray?.length && kind !== 'ad') return null;
   return (
@@ -246,6 +288,7 @@ const MemoizedVoiceWaveformBars = React.memo(function MemoizedVoiceWaveformBars(
 ));
 
 const loadedFilmstripThumbUrls = new Set();
+const mountedFilmstripThumbUrls = new Set();
 
 const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
   videoThumbnails,
@@ -268,9 +311,14 @@ const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
     const timeRatio = Math.max(0, Math.min(0.999, cellTime / safeTotalDur));
     const thumbIdx = Math.min(videoThumbnails.length - 1, Math.floor(timeRatio * videoThumbnails.length));
     const thumbSrc = getThumbUrl(videoThumbnails[thumbIdx]);
-    // Never fire new uncached thumb1s_*.jpg HTTP requests while playing or before video first frame loads —
-    // prevents starving <video> and segment <audio> clips on Chrome's 6-socket HTTP/1.1 localhost limit.
-    const canRenderImg = Boolean(thumbSrc && ((videoReady && !isPlaying) || loadedFilmstripThumbUrls.has(thumbSrc)));
+    // Keep already-mounted <img> nodes mounted across Play/Pause (zero DOM thrash/flicker),
+    // while deferring brand-new uncached thumbnails until Pause so playback HTTP sockets stay uncontended.
+    const canStartLoad = Boolean(thumbSrc && videoReady && !isPlaying);
+    if (canStartLoad) {
+      if (mountedFilmstripThumbUrls.size > 1500) mountedFilmstripThumbUrls.clear();
+      mountedFilmstripThumbUrls.add(thumbSrc);
+    }
+    const canRenderImg = Boolean(thumbSrc && (canStartLoad || loadedFilmstripThumbUrls.has(thumbSrc) || mountedFilmstripThumbUrls.has(thumbSrc)));
     return (
       <div key={fIdx} className="filmstrip-thumb-cell">
         {canRenderImg ? (
@@ -294,18 +342,50 @@ const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
   });
 });
 
-const MemoCleanBgmWaveform = React.memo(function MemoCleanBgmWaveform({ bgmPeaks, color }) {
+const MemoCleanBgmWaveform = React.memo(function MemoCleanBgmWaveform({
+  bgmPeaks,
+  color,
+  visibleStart = 0,
+  visibleEnd = 0,
+  totalDuration = 0,
+  pps = 50,
+}) {
   const bgmBarCount = Array.isArray(bgmPeaks) ? bgmPeaks.length : 0;
   if (bgmBarCount <= 0) {
     return <div className="clean-bgm-baseline" />;
   }
+  const safeDur = Math.max(0.1, Number(totalDuration) || 0.1);
+  const fullWidthPx = Math.max(2, safeDur * pps - 2);
+  // Virtualize Clean BGM canvas to the visible viewport window so zoomed long episodes
+  // never allocate a >32,767px texture (Chromium canvas hard cap).
+  const hasViewportWindow = Number.isFinite(visibleEnd) && visibleEnd > visibleStart && safeDur > 0;
+  const winStartSec = hasViewportWindow ? Math.max(0, Math.min(safeDur, visibleStart)) : 0;
+  const winEndSec = hasViewportWindow ? Math.max(winStartSec + 0.1, Math.min(safeDur, visibleEnd)) : safeDur;
+  const winLeftPx = winStartSec * pps;
+  const winWidthPx = Math.max(2, Math.min(fullWidthPx - winLeftPx, (winEndSec - winStartSec) * pps));
+  const peaksStartFrac = Math.max(0, Math.min(0.999, winStartSec / safeDur));
+  const peaksEndFrac = Math.max(peaksStartFrac + 0.001, Math.min(1, winEndSec / safeDur));
   return (
-    <MemoWaveformCanvas
-      className="clean-bgm-waveform-bars"
-      peaksArray={bgmPeaks}
-      color={color}
-      kind="bgm"
-    />
+    <div
+      style={{
+        position: 'absolute',
+        left: winLeftPx,
+        top: 0,
+        bottom: 0,
+        width: winWidthPx,
+        pointerEvents: 'none',
+      }}
+    >
+      <MemoWaveformCanvas
+        className="clean-bgm-waveform-bars"
+        peaksArray={bgmPeaks}
+        color={color}
+        kind="bgm"
+        width={winWidthPx}
+        peaksStartFrac={peaksStartFrac}
+        peaksEndFrac={peaksEndFrac}
+      />
+    </div>
   );
 });
 
@@ -955,12 +1035,8 @@ function TimelineTracksCanvas({
   videoRowCount = 1,
   segmentRows: externalSegmentRows = null,
   handleMoveVideoToTrack = null,
-  onNativeDragStart = null,
-  onNativeDragEnd = null,
   dragOverTrack: externalDragOverTrack = null,
   setDragOverTrack: externalSetDragOverTrack = null,
-  onToggleMuteSegment = null,
-  onToggleMuteVideoClip = null,
   onImportClick = null,
   onVideoSelected = null,
   framingKeyframes = [],
@@ -1326,8 +1402,6 @@ function TimelineTracksCanvas({
   const internalSegmentRows = React.useMemo(() => {
     if (externalSegmentRows || !scriptSegments || scriptSegments.length === 0) return [];
     const endTimes = [0, 0];
-
-    const resolveIsFemale = (seg) => resolveSegmentIsFemale(seg, speakerRegistry, voiceSettings?.voiceId);
 
     return scriptSegments.map((seg, idx) => {
       const rawStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
@@ -1894,7 +1968,7 @@ function TimelineTracksCanvas({
               try {
                 const raw = e.dataTransfer ? e.dataTransfer.getData("application/json") : null;
                 if (raw) dragData = JSON.parse(raw);
-              } catch (err) {}
+              } catch (_err) {}
 
               const fallback = window.__activeDraggedTimelineItem;
               const finalData = dragData || fallback;
@@ -2015,7 +2089,7 @@ function TimelineTracksCanvas({
               try {
                 const raw = e.dataTransfer ? e.dataTransfer.getData("application/json") : null;
                 if (raw) dragData = JSON.parse(raw);
-              } catch (err) {}
+              } catch (_err) {}
 
               const fallback = window.__activeDraggedTimelineItem;
               const finalData = dragData || fallback;
@@ -2113,7 +2187,7 @@ function TimelineTracksCanvas({
               try {
                 const raw = e.dataTransfer ? e.dataTransfer.getData("application/json") : null;
                 if (raw) dragData = JSON.parse(raw);
-              } catch (err) {}
+              } catch (_err) {}
 
               const fallback = window.__activeDraggedTimelineItem;
               const finalData = dragData || fallback;
@@ -2219,6 +2293,10 @@ function TimelineTracksCanvas({
                   <MemoCleanBgmWaveform
                     bgmPeaks={bgmPeaks}
                     color={isCustomBgmActive ? '#a78bfa' : (isCleanBgmReady ? '#34d399' : 'rgba(148, 163, 184, 0.55)')}
+                    visibleStart={visibleRange.start}
+                    visibleEnd={visibleRange.end}
+                    totalDuration={totalDuration}
+                    pps={pps}
                   />
                 </div>
               </div>
@@ -2233,9 +2311,8 @@ function TimelineTracksCanvas({
 }
 
 function areTimelineTracksCanvasPropsEqual(prev, next) {
-  // Re-render only when drag session starts or ends, or if dragged item changes
-  if (Boolean(prev.dragState) !== Boolean(next.dragState)) return false;
-  if (prev.dragState && next.dragState && prev.dragState.id !== next.dragState.id) return false;
+  // Re-render whenever dragState updates (including live trim-left/trim-right currentStart/currentEnd)
+  if (prev.dragState !== next.dragState) return false;
 
   // Re-render when play/pause toggles, or when clips, segments, or settings actually change
   if (prev.isPlaying !== next.isPlaying) return false;
@@ -2249,8 +2326,13 @@ function areTimelineTracksCanvasPropsEqual(prev, next) {
   if (prev.segmentRows !== next.segmentRows) return false;
   if (prev.activeClipId !== next.activeClipId) return false;
   if (prev.selectedSegmentId !== next.selectedSegmentId) return false;
+  if (prev.selectedClipKind !== next.selectedClipKind) return false;
   if (prev.selectedAudioId !== next.selectedAudioId) return false;
   if (prev.selectedSubId !== next.selectedSubId) return false;
+  if (prev.videoThumbnails !== next.videoThumbnails) return false;
+  if (prev.speakerRegistry !== next.speakerRegistry) return false;
+  if (prev.dragOverTrack !== next.dragOverTrack) return false;
+  if (prev.snapLineTime !== next.snapLineTime) return false;
   if (prev.pps !== next.pps) return false;
   if (prev.markers !== next.markers) return false;
   if (prev.totalDuration !== next.totalDuration) return false;

@@ -2,6 +2,7 @@ import React, { useContext } from 'react';
 import {
   Home,
   CloudDownload,
+  Languages,
   Film,
   Layers,
   Download,
@@ -73,6 +74,7 @@ function StudioNavRail({
     isGeminiRouteActive || isBatchExportStudioActive || isGeminiQuotaActive || isJobDashboardActive;
   const isHomeActive = currentRoute === '/home' && !isAnyOverlayRouteActive;
   const isDownloadActive = currentRoute === '/download' && !isAnyOverlayRouteActive;
+  const isSrtTranslatorActive = currentRoute === '/srt-translator' && !isAnyOverlayRouteActive;
   const isStudioActive = currentRoute === '/studio' && !isAnyOverlayRouteActive;
 
   const handleRouteClick = (e, fn, fallbackRoute) => {
@@ -110,6 +112,18 @@ function StudioNavRail({
         >
           <CloudDownload size={18} />
           <span className="nav-rail-label">Download</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="navbar-srt-translator-route-btn"
+          className={`nav-rail-item ${isSrtTranslatorActive ? 'active' : ''}`}
+          aria-current={isSrtTranslatorActive ? 'page' : undefined}
+          onClick={(e) => handleRouteClick(e, () => onNavigateRoute?.('/srt-translator'), '/srt-translator')}
+          title="បកប្រែ .SRT ជាខ្មែរតាម AI Skill (វិភាគសាច់រឿង + Glossary + 0 Errors)"
+        >
+          <Languages size={18} />
+          <span className="nav-rail-label">SRT AI</span>
         </button>
 
         <button

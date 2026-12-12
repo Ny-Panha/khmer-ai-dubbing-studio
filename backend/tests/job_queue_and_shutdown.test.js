@@ -18,6 +18,7 @@ test('SSE /api/jobs/stream cleans up listeners and ends cleanly on closeAllJobSt
   const { port } = server.address();
 
   const initialListeners = productionJobQueue.events.listenerCount('job_change');
+  const initialSettledListeners = productionJobQueue.events.listenerCount('worker_settled');
 
   try {
     // 1. Open an SSE stream and receive initial init event
@@ -38,6 +39,11 @@ test('SSE /api/jobs/stream cleans up listeners and ends cleanly on closeAllJobSt
               initialListeners + 1,
               'SSE connection should attach one job_change listener'
             );
+            assert.equal(
+              productionJobQueue.events.listenerCount('worker_settled'),
+              initialSettledListeners + 1,
+              'SSE connection should attach one worker_settled listener'
+            );
             jobRoutes.closeAllJobStreams();
           }
         });
@@ -54,6 +60,11 @@ test('SSE /api/jobs/stream cleans up listeners and ends cleanly on closeAllJobSt
       initialListeners,
       'closeAllJobStreams() must detach all job_change listeners'
     );
+    assert.equal(
+      productionJobQueue.events.listenerCount('worker_settled'),
+      initialSettledListeners,
+      'closeAllJobStreams() must detach all worker_settled listeners'
+    );
 
     // 2. Verify client abort also cleans up listener without leak
     await new Promise((resolve, reject) => {
@@ -67,6 +78,11 @@ test('SSE /api/jobs/stream cleans up listeners and ends cleanly on closeAllJobSt
                 initialListeners,
                 'Aborted SSE client must clean up job_change listener'
               );
+              assert.equal(
+                productionJobQueue.events.listenerCount('worker_settled'),
+                initialSettledListeners,
+                'Aborted SSE client must clean up worker_settled listener'
+              );
               resolve();
             } catch (err) {
               reject(err);
@@ -76,6 +92,65 @@ test('SSE /api/jobs/stream cleans up listeners and ends cleanly on closeAllJobSt
       });
       req2.on('error', () => {});
     });
+
+    // 3. Verify worker_settled pushes follow-up job_update flipping isStopping=false so UI Stop... never hangs
+    const fakeJobId = `job_settled_sse_test_${Date.now()}`;
+    const fakeJob = {
+      jobId: fakeJobId,
+      seriesId: 'series_sse_settle',
+      episodeId: 'ep_1',
+      status: 'cancelled',
+      progress: 25,
+      stageMessage: 'Job was cancelled by user',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      logs: [],
+    };
+    productionJobQueue.inMemoryJobs.set(fakeJobId, fakeJob);
+    try {
+      const settledEventPayload = await new Promise((resolve, reject) => {
+        const req3 = http.get(`http://127.0.0.1:${port}/api/jobs/stream`, (res3) => {
+          let buf = '';
+          let emitted = false;
+          res3.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            if (!emitted && buf.includes('event: init')) {
+              emitted = true;
+              productionJobQueue.events.emit('worker_settled', {
+                jobId: fakeJobId,
+                seriesId: fakeJob.seriesId,
+                episodeId: fakeJob.episodeId,
+              });
+            }
+            const match = buf.match(/event: job_update\ndata: ([^\n]+)\n/);
+            if (match) {
+              req3.destroy();
+              try {
+                resolve(JSON.parse(match[1]));
+              } catch (e) {
+                reject(e);
+              }
+            }
+          });
+          res3.on('error', reject);
+        });
+        req3.on('error', () => {});
+      });
+      assert.equal(settledEventPayload.action, 'worker_settled');
+      assert.equal(settledEventPayload.job?.jobId, fakeJobId);
+      assert.equal(settledEventPayload.job?.status, 'cancelled');
+      assert.equal(settledEventPayload.job?.isExecuting, false);
+      assert.equal(settledEventPayload.job?.isStopping, false);
+    } finally {
+      productionJobQueue.inMemoryJobs.delete(fakeJobId);
+    }
+
+    // Verify BatchEpisodeCard hides settled cancelled banner when episode already has valid script
+    const cardSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/src/components/dashboard/BatchEpisodeCard.jsx'),
+      'utf8'
+    );
+    assert.match(cardSrc, /activeJob\.status === 'cancelled'\s*&&\s*\(activeJob\.isStopping \|\| !hasScript \|\| isActiveRepairJob\)/);
   } finally {
     jobRoutes.closeAllJobStreams();
     await new Promise((resolve) => server.close(resolve));

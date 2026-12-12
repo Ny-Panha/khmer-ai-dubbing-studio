@@ -85,10 +85,14 @@ function resolveDemucsTimeouts(options = {}, env = process.env) {
     parsePositiveMs(options?.stallTimeoutMs) ||
     parsePositiveMs(env?.DEMUCS_STALL_TIMEOUT_MS) ||
     DEFAULT_DEMUCS_STALL_TIMEOUT_MS;
+  const sourceDurSec = Number(options?.sourceDuration);
+  const scaledDefaultMaxMs = Number.isFinite(sourceDurSec) && sourceDurSec > 600
+    ? Math.min(4 * 60 * 60 * 1000, Math.max(DEFAULT_DEMUCS_MAX_TIMEOUT_MS, Math.ceil(sourceDurSec * 2.5) * 1000))
+    : DEFAULT_DEMUCS_MAX_TIMEOUT_MS;
   const rawMaxMs =
     parsePositiveMs(options?.maxTimeoutMs) ||
     parsePositiveMs(env?.DEMUCS_MAX_TIMEOUT_MS) ||
-    DEFAULT_DEMUCS_MAX_TIMEOUT_MS;
+    scaledDefaultMaxMs;
   const maxTimeoutMs = Math.max(stallTimeoutMs, rawMaxMs);
   const checkIntervalMs = Math.min(5000, Math.max(25, Math.floor(Math.min(stallTimeoutMs, maxTimeoutMs) / 4)));
   return { stallTimeoutMs, maxTimeoutMs, checkIntervalMs };
@@ -515,7 +519,7 @@ function getFileContentFingerprint(filePath) {
       .update(bufHead)
       .update(bufTail)
       .digest('hex');
-  } catch (err) {
+  } catch (_err) {
     const normalizedPath = path.resolve(String(filePath || '')).replace(/\\/g, '/').toLowerCase();
     return 'fallback_' + crypto.createHash('md5').update(normalizedPath).digest('hex');
   }
@@ -607,7 +611,7 @@ function getSeparationCacheDir(audioPath, model = 'htdemucs', options = {}) {
 
     // Default to content fingerprint directory
     return fpDir;
-  } catch (err) {
+  } catch (_err) {
     const resolvedPath = path.resolve(audioPath).replace(/\\/g, '/').toLowerCase();
     const scopePrefix = normalizedSeriesScope ? `${normalizedSeriesScope}::` : '';
     const hash = crypto.createHash('md5').update(`${scopePrefix}${resolvedPath}_${model}_${version}`).digest('hex');
@@ -1654,6 +1658,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
               cacheModelKey: presetConfig.cacheModelKey,
               suppressResiduals: presetConfig.suppressResiduals,
               separatorBackend: parsed.separatorBackend || 'demucs',
+              device: parsed.device || 'cpu',
               audioProcessingVersion: parsed.audioProcessingVersion,
               updatedAt: Date.now(),
             }));
@@ -1823,11 +1828,28 @@ async function separateAudio(options = {}) {
     }
   }
 
+  let resolvedSourceDuration = typeof options.sourceDuration === 'number' && options.sourceDuration > 0
+    ? options.sourceDuration
+    : null;
+  if (!resolvedSourceDuration && audioPath && fs.existsSync(audioPath)) {
+    try {
+      if (fs.statSync(audioPath).size > 200 * 1024 * 1024) {
+        resolvedSourceDuration = await probeAudioStreamDuration(audioPath);
+      }
+    } catch (_) {}
+  }
+
+  const workerOptions = {
+    ...options,
+    jobId,
+    ...(resolvedSourceDuration ? { sourceDuration: resolvedSourceDuration } : {}),
+  };
+
   // 2. Safe Queue when another Demucs separation is active (prevents 409 BUSY crashes)
   if (isDemucsRunning) {
     return new Promise((resolve, reject) => {
       separationQueue.push({
-        options: { ...options, jobId },
+        options: workerOptions,
         targetDir,
         cleanKey,
         resolve,
@@ -1853,7 +1875,7 @@ async function separateAudio(options = {}) {
   currentDemucsMedia = path.basename(audioPath);
   console.log(formatSeparationLog('▶️ separation-start', jobScope, { preset: separationPreset }));
 
-  return executeDemucsWorker({ ...options, jobId }, targetDir, cleanKey);
+  return executeDemucsWorker(workerOptions, targetDir, cleanKey);
 }
 
 function killAllDemucsSystemProcesses() {

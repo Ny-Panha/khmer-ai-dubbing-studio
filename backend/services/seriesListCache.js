@@ -29,6 +29,7 @@ function getOrCreateDirState(projectsDir) {
     state = {
       projectsDir: key,
       dirty: true,
+      generation: 0,
       summaryEntry: null, // { etag, series, rawBuf, gzBuf, builtAt }
       perSeriesSummaryCache: new Map(), // seriesId -> { stamp, summary }
       inFlightBuild: null,
@@ -47,6 +48,7 @@ function ensureProjectsWatcher(state) {
     if (!fs.existsSync(state.projectsDir)) return;
     const watcher = fs.watch(state.projectsDir, { persistent: false }, (_eventType, filename) => {
       state.dirty = true;
+      state.generation += 1;
       if (filename) {
         const cleanId = sanitizeProjectName(String(filename));
         state.perSeriesSummaryCache.delete(cleanId);
@@ -78,6 +80,7 @@ function invalidateSeriesListCache(seriesId = null, projectsDir = null) {
 
   for (const state of targets) {
     state.dirty = true;
+    state.generation += 1;
     if (seriesId) {
       const raw = String(seriesId);
       const clean = sanitizeProjectName(raw);
@@ -105,6 +108,7 @@ async function getSeriesListSummaryCached({ projectsDir = null, forceRefresh = f
 
   if (forceRefresh) {
     state.dirty = true;
+    state.generation += 1;
     state.perSeriesSummaryCache.clear();
   }
 
@@ -113,6 +117,7 @@ async function getSeriesListSummaryCached({ projectsDir = null, forceRefresh = f
     return { ...built, cacheHit: false };
   }
 
+  const buildGen = state.generation;
   const buildPromise = (async () => {
     let entries;
     try {
@@ -123,9 +128,11 @@ async function getSeriesListSummaryCached({ projectsDir = null, forceRefresh = f
         const rawBuf = Buffer.from(JSON.stringify(emptyPayload), 'utf8');
         const etag = 'W/"' + createHash('sha1').update('summary:empty').digest('base64url') + '"';
         const entry = { etag, series: [], rawBuf, gzBuf: null, builtAt: Date.now() };
-        state.summaryEntry = entry;
-        state.perSeriesSummaryCache.clear();
-        state.dirty = false;
+        if (state.generation === buildGen) {
+          state.summaryEntry = entry;
+          state.perSeriesSummaryCache.clear();
+          state.dirty = false;
+        }
         return entry;
       }
       throw err;
@@ -157,7 +164,9 @@ async function getSeriesListSummaryCached({ projectsDir = null, forceRefresh = f
       '"';
 
     if (!forceRefresh && state.summaryEntry && state.summaryEntry.etag === compositeEtag) {
-      state.dirty = false;
+      if (state.generation === buildGen) {
+        state.dirty = false;
+      }
       return state.summaryEntry;
     }
 
@@ -191,8 +200,10 @@ async function getSeriesListSummaryCached({ projectsDir = null, forceRefresh = f
       gzBuf,
       builtAt: Date.now(),
     };
-    state.summaryEntry = entry;
-    state.dirty = false;
+    if (state.generation === buildGen) {
+      state.summaryEntry = entry;
+      state.dirty = false;
+    }
     return entry;
   })();
 

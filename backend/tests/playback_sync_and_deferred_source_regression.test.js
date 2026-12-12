@@ -40,7 +40,7 @@ test('Playback State & Deferred Source Invariant Verification Suite', async (t) 
 
     const v = new MockVideo();
     let nextSeekTarget = null;
-    let pendingSeekTarget = null;
+    let _pendingSeekTarget = null;
     const seekLog = [];
 
     const handleSeek = (targetTime) => {
@@ -48,7 +48,7 @@ test('Playback State & Deferred Source Invariant Verification Suite', async (t) 
         nextSeekTarget = targetTime;
         return;
       }
-      pendingSeekTarget = targetTime;
+      _pendingSeekTarget = targetTime;
       seekLog.push(targetTime);
       v.seekTo(targetTime);
     };
@@ -58,7 +58,7 @@ test('Playback State & Deferred Source Invariant Verification Suite', async (t) 
         const t = nextSeekTarget;
         nextSeekTarget = null;
         if (Math.abs(v.currentTime - t) > 0.03) {
-          pendingSeekTarget = t;
+          _pendingSeekTarget = t;
           seekLog.push(t);
           v.seekTo(t);
         }

@@ -383,7 +383,7 @@ test('13 & 14. Real Episode Lock: New job cannot execute while old worker is sto
   let worker1BarrierResolve;
   const worker1Barrier = new Promise((r) => { worker1BarrierResolve = r; });
 
-  let worker1Ran = 0;
+  let _worker1Ran = 0;
   let worker2Ran = 0;
   let worker1SawAbort = false;
 
@@ -392,7 +392,7 @@ test('13 & 14. Real Episode Lock: New job cannot execute while old worker is sto
 
   queue.registerWorkerHandler(async (job) => {
     if (job.jobId === job1Id) {
-      worker1Ran++;
+      _worker1Ran++;
       worker1StartedResolve();
       // Deliberately hold worker1 pending until barrier is released
       try {
@@ -689,7 +689,7 @@ test('21. Queue Worker Identity: getActiveJobForEpisode returns real jobId inste
   let releaseWorker;
   const barrier = new Promise((resolve) => { releaseWorker = resolve; });
 
-  queue.registerWorkerHandler(async (job) => {
+  queue.registerWorkerHandler(async (_job) => {
     workerStarted = true;
     await barrier;
     return { success: true };

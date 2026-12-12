@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { EventEmitter } = require('node:events');
+
 const read = p => fs.readFileSync(path.resolve(__dirname, '../..', p), 'utf8');
 function extract(source, start, end) {
   const a = source.indexOf(start), b = source.indexOf(end, a);
@@ -179,7 +179,7 @@ test('preferred provider uses fast Node WebSocket primary (3.5s), falls back to 
       if(wsMode==='timeout') throw Object.assign(Error('timed out'),{code:'TTS_TIMEOUT',status:504});
       throw Object.assign(Error('socket hang up'),{code:'ECONNRESET'});
     },
-    synthesizeEditedTextWithPython:async(_t,_v,_o,_r,_p,opts)=>{
+    synthesizeEditedTextWithPython:async(_t,_v,_o,_r,_p,_opts)=>{
       pyCalls++;
       if(pyMode==='429') throw Object.assign(Error('429'),{headers:{'retry-after':'45'}});
       return '/tmp/python-fallback.mp3';

@@ -1,4 +1,4 @@
-const { spawn, spawnSync, execSync, execFileSync } = require("child_process");
+const { spawn, spawnSync, execFileSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
@@ -152,6 +152,27 @@ function resolveWindowsShortPathSafe(inputPath) {
   }
 }
 
+const dirShortPathCache = new Map();
+const MAX_DIR_SHORT_PATH_CACHE = 512;
+
+function getOrResolveShortDir(dirPath) {
+  if (!dirPath) return null;
+  if (dirShortPathCache.has(dirPath)) {
+    return dirShortPathCache.get(dirPath);
+  }
+  if (!fs.existsSync(dirPath)) return null;
+  const shortDir = resolveWindowsShortPathSafe(dirPath);
+  if (shortDir && fs.existsSync(shortDir)) {
+    if (dirShortPathCache.size >= MAX_DIR_SHORT_PATH_CACHE) {
+      const oldest = dirShortPathCache.keys().next().value;
+      if (oldest !== undefined) dirShortPathCache.delete(oldest);
+    }
+    dirShortPathCache.set(dirPath, shortDir);
+    return shortDir;
+  }
+  return null;
+}
+
 function getSafeCliPath(targetPath) {
   if (process.platform !== "win32" || !targetPath) return targetPath;
   if (!/[^\x20-\x7E]/.test(targetPath)) return targetPath;
@@ -161,6 +182,18 @@ function getSafeCliPath(targetPath) {
   }
 
   try {
+    const dir = path.dirname(targetPath);
+    const base = path.basename(targetPath);
+    // Fast path: when filename is ASCII (e.g. ep_1_seg_42_xxxx.mp3 inside a Khmer series folder),
+    // resolve & cache the parent directory's 8.3 short path once instead of spawning PowerShell per file.
+    if (base && !/[^\x20-\x7E]/.test(base)) {
+      const shortDir = getOrResolveShortDir(dir);
+      if (shortDir) {
+        const resolved = path.join(shortDir, base);
+        setSafeCliPathCache(targetPath, resolved);
+        return resolved;
+      }
+    }
     if (fs.existsSync(targetPath)) {
       const short = resolveWindowsShortPathSafe(targetPath);
       if (short && fs.existsSync(short)) {
@@ -168,15 +201,11 @@ function getSafeCliPath(targetPath) {
         return short;
       }
     }
-    const dir = path.dirname(targetPath);
-    const base = path.basename(targetPath);
-    if (fs.existsSync(dir)) {
-      const shortDir = resolveWindowsShortPathSafe(dir);
-      if (shortDir && fs.existsSync(shortDir)) {
-        const resolved = path.join(shortDir, base);
-        setSafeCliPathCache(targetPath, resolved);
-        return resolved;
-      }
+    const shortDir = getOrResolveShortDir(dir);
+    if (shortDir) {
+      const resolved = path.join(shortDir, base);
+      setSafeCliPathCache(targetPath, resolved);
+      return resolved;
     }
   } catch (_) {}
   setSafeCliPathCache(targetPath, targetPath);
@@ -1043,8 +1072,7 @@ async function splitVideoIntoEpisodes({
     let usedFallbackReencode = false;
     await new Promise((resolve, reject) => {
       const proc = spawn(FFMPEG_PATH, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
-      let errLog = "";
-      proc.stderr.on("data", (d) => { errLog += d.toString(); });
+            proc.stderr.on("data", () => {}); // drain stderr so the pipe never blocks
       proc.on("close", (code) => {
         if (code === 0 && fs.existsSync(chunk.outputPath)) {
           resolve();

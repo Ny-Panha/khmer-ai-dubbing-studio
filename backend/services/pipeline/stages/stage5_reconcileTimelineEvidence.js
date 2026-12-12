@@ -6,7 +6,6 @@ const {
   isSingleCharOcrFlickerMatch,
   shouldPreferFlickerReplacement,
 } = require('./stage3VisionBatchRunner');
-const { formatSecondsToTimecode } = require('../pipelineTypes');
 const {
   findCompoundAsrPartitions,
   classifySpeechActivity,
@@ -59,7 +58,7 @@ function computeChineseCharDiff(s1, s2) {
  * - Reliable on-screen subtitles corroborate or correct recognized dialogue when they demonstrably correspond.
  * - When sources conflict, retain both and flag disagreement rather than silently overwriting.
  */
-function resolveDialogueChinese({ audioSpeech = '', ocrText = '', position = 'bottom_subtitle' }) {
+function resolveDialogueChinese({ audioSpeech = '', ocrText = '' }) {
   const cleanAudio = String(audioSpeech || '').trim();
   const cleanOcr = String(ocrText || '').trim();
 

@@ -5,12 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   deleteSegment,
-  deleteVideoClip,
   deleteGap,
   splitClip,
   autoAlign,
   trimClip,
-  moveClip,
 } from '../../frontend/src/utils/timelineOps.js';
 import {
   mapSourceToTimelineTime,

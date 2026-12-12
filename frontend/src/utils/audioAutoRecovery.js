@@ -131,7 +131,7 @@ export function createAudioRecoveryManager({
     isChecking = false;
   };
 
-  const reset = (newUrl = null) => {
+  const reset = (_newUrl = null) => {
     cancelPending();
     attempts = 0;
     lastFailedUrl = null;

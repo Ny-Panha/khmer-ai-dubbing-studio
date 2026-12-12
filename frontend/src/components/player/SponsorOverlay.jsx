@@ -112,19 +112,28 @@ export default function SponsorOverlay({
     }
   }, [shouldRender, isPlaying, isTimeVisible, sponsorMuteAudio, sponsorVolume]);
 
-  // Real-time canvas chroma key green-screen processing (also draws a static frame when paused)
+  // Real-time canvas chroma key green-screen processing:
+  // - Skips canvas loop completely when chroma-key is OFF (uses direct video element rendering)
+  // - Downsamples chroma pass to max 480px wide (~16x less CPU getImageData readback than 1080p)
+  // - Runs RAF ONLY while actively playing & visible (draws once on pause/seek/settings change)
   useEffect(() => {
-    if (!shouldRender) return;
+    if (!shouldRender || !sponsorChromaKey) return;
     const vid = videoRef.current;
     const canvas = canvasRef.current;
     if (!vid || !canvas || !videoLoaded) return;
 
     let active = true;
+    const MAX_CHROMA_WIDTH = 480;
+    const CHROMA_FRAME_INTERVAL_MS = 32; // ~30fps cap matches typical sponsor banner FPS
+    let lastDrawMs = 0;
 
     const drawCurrentFrame = () => {
       if (vid.readyState < 2) return;
-      const w = vid.videoWidth || 320;
-      const h = vid.videoHeight || 180;
+      const rawW = vid.videoWidth || 320;
+      const rawH = vid.videoHeight || 180;
+      const scale = rawW > MAX_CHROMA_WIDTH ? (MAX_CHROMA_WIDTH / rawW) : 1;
+      const w = Math.max(1, Math.round(rawW * scale));
+      const h = Math.max(1, Math.round(rawH * scale));
 
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
@@ -135,65 +144,65 @@ export default function SponsorOverlay({
       if (!ctx) return;
       ctx.drawImage(vid, 0, 0, w, h);
 
-      if (sponsorChromaKey) {
-        const frame = ctx.getImageData(0, 0, w, h);
-        const data = frame.data;
-        const len = data.length;
-        const sim = Math.max(0.1, Math.min(0.5, Number(sponsorChromaSimilarity) || 0.28));
-        const greenThreshold = 70 + (sim * 100);
+      const frame = ctx.getImageData(0, 0, w, h);
+      const data = frame.data;
+      const len = data.length;
+      const sim = Math.max(0.1, Math.min(0.5, Number(sponsorChromaSimilarity) || 0.28));
+      const greenThreshold = 70 + (sim * 100);
 
-        for (let i = 0; i < len; i += 4) {
-          const r = data[i];
-          const g = data[i + 1];
-          const b = data[i + 2];
+      for (let i = 0; i < len; i += 4) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
 
-          // Fast Chroma Key green detection
-          if (g > greenThreshold && g > r * 1.3 && g > b * 1.3) {
-            const edgeDiff = g - Math.max(r, b) * 1.3;
-            if (edgeDiff > 25) {
-              data[i + 3] = 0; // Fully transparent
-            } else {
-              data[i + 3] = Math.round(data[i + 3] * (1 - (edgeDiff / 25)));
-            }
+        // Fast Chroma Key green detection
+        if (g > greenThreshold && g > r * 1.3 && g > b * 1.3) {
+          const edgeDiff = g - Math.max(r, b) * 1.3;
+          if (edgeDiff > 25) {
+            data[i + 3] = 0; // Fully transparent
+          } else {
+            data[i + 3] = Math.round(data[i + 3] * (1 - (edgeDiff / 25)));
           }
         }
-
-        ctx.putImageData(frame, 0, 0);
       }
+
+      ctx.putImageData(frame, 0, 0);
     };
 
-    // Paint initial frame immediately so preview is visible even while paused
-    let drewPausedFrame = false;
+    // Paint initial static frame immediately (covers paused & settings-change states with 0 RAF loop)
     if (vid.readyState >= 2) {
       drawCurrentFrame();
-      drewPausedFrame = true;
     }
 
-    const renderFrame = () => {
-      if (!active) return;
-
-      if (vid.readyState >= 2) {
-        if (!vid.paused && !vid.ended) {
-          drawCurrentFrame();
-          drewPausedFrame = true;
-        } else if (!drewPausedFrame) {
-          drawCurrentFrame();
-          drewPausedFrame = true;
-        }
-      }
-
-      animFrameRef.current = requestAnimationFrame(renderFrame);
+    const onStaticFrameEvent = () => {
+      if (active) drawCurrentFrame();
     };
+    vid.addEventListener('seeked', onStaticFrameEvent);
+    vid.addEventListener('loadeddata', onStaticFrameEvent);
 
-    animFrameRef.current = requestAnimationFrame(renderFrame);
+    // Only spin requestAnimationFrame while actively playing and visible on screen
+    if (isPlaying && isTimeVisible) {
+      const renderFrame = (nowMs) => {
+        if (!active) return;
+        if (vid.readyState >= 2 && !vid.paused && !vid.ended && (nowMs - lastDrawMs >= CHROMA_FRAME_INTERVAL_MS)) {
+          lastDrawMs = nowMs;
+          drawCurrentFrame();
+        }
+        animFrameRef.current = requestAnimationFrame(renderFrame);
+      };
+      animFrameRef.current = requestAnimationFrame(renderFrame);
+    }
 
     return () => {
       active = false;
+      vid.removeEventListener('seeked', onStaticFrameEvent);
+      vid.removeEventListener('loadeddata', onStaticFrameEvent);
       if (animFrameRef.current) {
         cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
       }
     };
-  }, [shouldRender, videoLoaded, sponsorVideoUrl, sponsorChromaKey, sponsorChromaSimilarity]);
+  }, [shouldRender, videoLoaded, sponsorVideoUrl, sponsorChromaKey, sponsorChromaSimilarity, isPlaying, isTimeVisible]);
 
   // Layout & positioning geometry
   const scaleFactor = aspectRatio === '9:16' ? 0.75 : 1.0;
@@ -341,7 +350,7 @@ export default function SponsorOverlay({
         onDoubleClick={(e) => e.stopPropagation()}
         title="អូស (Drag) ដើម្បីផ្លាស់ទី Sponsor Banner"
       >
-        {/* Hidden source video element providing playback & frames (offscreen opacity:0 so Chromium decodes frames while paused) */}
+        {/* Single source video element (offscreen 1x1 when chroma-keyed to canvas; directly visible when chroma-key is off) */}
         <video
           ref={videoRef}
           src={resolveMediaUrl(sponsorVideoUrl)}
@@ -350,19 +359,27 @@ export default function SponsorOverlay({
           loop
           playsInline
           muted={Boolean(sponsorMuteAudio)}
+          draggable={false}
           onLoadedData={() => setVideoLoaded(true)}
           onCanPlay={() => setVideoLoaded(true)}
-          style={{
+          style={sponsorChromaKey ? {
             position: 'absolute',
             width: 1,
             height: 1,
             opacity: 0,
             pointerEvents: 'none',
+          } : {
+            width: '100%',
+            height: 'auto',
+            display: 'block',
+            borderRadius: 6,
+            pointerEvents: 'none',
+            filter: 'drop-shadow(0 2px 8px rgba(0,0,0,0.6))',
           }}
         />
 
         {/* Rendered Canvas with Real-time Chroma Key */}
-        {sponsorChromaKey ? (
+        {sponsorChromaKey && (
           <canvas
             ref={canvasRef}
             draggable={false}
@@ -370,24 +387,6 @@ export default function SponsorOverlay({
               width: '100%',
               height: 'auto',
               display: 'block',
-              pointerEvents: 'none',
-              filter: 'drop-shadow(0 2px 8px rgba(0,0,0,0.6))',
-            }}
-          />
-        ) : (
-          <video
-            src={resolveMediaUrl(sponsorVideoUrl)}
-            crossOrigin="anonymous"
-            autoPlay
-            loop
-            playsInline
-            muted={Boolean(sponsorMuteAudio)}
-            draggable={false}
-            style={{
-              width: '100%',
-              height: 'auto',
-              display: 'block',
-              borderRadius: 6,
               pointerEvents: 'none',
               filter: 'drop-shadow(0 2px 8px rgba(0,0,0,0.6))',
             }}

@@ -9,10 +9,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('path');
 
-const { detectSpeakerGender, syncSegmentsWithSpeakerRegistry } = require('../models/speakerRegistry');
+
+
+const { detectSpeakerGender, } = require('../models/speakerRegistry');
 const { identifySpeakersForCues } = require('../services/pipeline/speakerIdentificationService');
 const { createSegment } = require('../models/segmentModel');
 
@@ -20,7 +20,7 @@ const { createSegment } = require('../models/segmentModel');
  * Load benchmark data for the 4 episodes
  * This would normally load actual benchmark files, but for now we'll test the core logic
  */
-function loadBenchmarkData() {
+function _loadBenchmarkData() {
   // In a real implementation, this would load from actual benchmark files
   // For now, we'll create representative test cases based on STATE.md results
   
@@ -90,9 +90,7 @@ test('PRES-1: Recurring character "ស៊ូ មីង" maintains MALE gender an
 
 test('PRES-2: System identity "ប្រព័ន្ធ" with verified FEMALE maintains consistency within episode', () => {
   // When ប្រព័ន្ធ is correctly identified as FEMALE in an episode, it should stay FEMALE within that episode
-  const seriesSpeakerMap = {
-    'ប្រព័ន្ធ': { gender: 'FEMALE', voiceId: 'km-KH-SreymomNeural', confidence: 0.9 },
-  };
+  
   
   const segments = [
     createSegment({

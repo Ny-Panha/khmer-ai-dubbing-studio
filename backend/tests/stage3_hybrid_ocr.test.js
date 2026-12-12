@@ -30,12 +30,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const path = require('path');
-const fs = require('fs');
-const os = require('os');
+
+
+
 
 const {
-  extractChineseSubtitles,
   areChineseTextsEquivalent,
   normalizeChineseChars,
   stripDecorativeSubtitleNoise,
@@ -48,12 +47,11 @@ const {
 } = require('../services/ocr/localChineseOcrService');
 
 const {
-  extractSubtitleDifferenceGrid,
-  detectSubtitleChangePoints,
+  detectSubtitleChangePoints: _detectSubtitleChangePoints,
 } = require('../services/ffmpegService');
 
 // Helper to create a dummy mock AI client
-function createMockAiClient(handler) {
+function _createMockAiClient(handler) {
   return {
     models: {
       generateContent: async (params) => {
@@ -350,7 +348,7 @@ test('23. Timestamp Preservation: Chinese subtitles maintain source frame time o
 
 test('24. OCR Disagreement Resolution: Majority vote or review_needed flag', () => {
   const textA = '台词一';
-  const textB = '台词二';
+  
   const textTie = '台词一';
 
   // Pairwise majority: sampleA and sampleTie agree

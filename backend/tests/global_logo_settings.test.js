@@ -7,9 +7,7 @@ const { pathToFileURL } = require('node:url');
 
 const {
   LOGO_SETTING_KEYS,
-  DEFAULT_GLOBAL_LOGO_SETTINGS,
-  normalizeGlobalLogoSettings,
-  stripLogoSettingsFromObject,
+  normalizeGlobalLogoSettings: _normalizeGlobalLogoSettings,
   readGlobalLogoSettings,
   writeGlobalLogoSettings,
   getEffectiveGlobalLogoSettingsForExport,

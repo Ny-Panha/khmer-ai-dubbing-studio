@@ -307,7 +307,7 @@ describe('Automatic Smooth Audio Crossfade (Web Audio API GainNode + FFmpeg afad
 
       // Verify exact 0.20s overlap on tones (Clip #12 at 0.0..1.2s, Clip #13 at 1.0..2.2s)
       const toneMixPath = path.join(tmpDir, 'tone_crossfade_02s.mp3');
-      const tone12OnlyPath = path.join(tmpDir, 'tone12_fadeout_only.mp3');
+      
       await createSynchronizedNarrationAudio([
         { id: 12, startSec: 0.0, audioDurationSec: 1.2, audioPath: tone12Path, trackRow: 0 },
         { id: 13, startSec: 1.0, audioDurationSec: 1.2, audioPath: tone13Path, trackRow: 1 },

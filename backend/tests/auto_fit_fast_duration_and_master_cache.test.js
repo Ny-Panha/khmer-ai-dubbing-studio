@@ -6,8 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {
   ensureProjectDirs,
-  uploadsDir,
-} = require('../utils/pathUtils');
+  } = require('../utils/pathUtils');
 const { computeMasterAudioSignature } = require('../services/ttsService');
 const { probeSingleAutoFitItem } = require('../routes/audio/audioAutoFitHandler');
 const {

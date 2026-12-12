@@ -1,4 +1,5 @@
 const { spawn } = require("child_process");
+const { registerProcess } = require("../utils/processRegistry");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
@@ -173,7 +174,11 @@ function analyzeEpisodeFraming({ videoPath, segments = [], modelPath = null }) {
       pyArgs.push("--model", resolvedModelPath);
     }
 
-    const proc = spawn("python", pyArgs);
+    const proc = spawn("python", pyArgs, {
+      windowsHide: true,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    registerProcess(proc, { type: "python", label: "smart-reframe" });
     let stderr = "";
 
     proc.stderr.on("data", (data) => {

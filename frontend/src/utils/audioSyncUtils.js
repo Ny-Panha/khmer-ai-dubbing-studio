@@ -778,10 +778,7 @@ export function computeSegmentAudioSyncTarget({
   const elapsed = Math.max(0, (Number.isFinite(now) ? now : 0) - segStart);
   const expectedOffset = parseFloat((baseStartOffset + (elapsed * safePlaybackRate)).toFixed(3));
 
-  const rawSlotBound = resolveSegmentTimelineEndBound(seg, segStart);
-  const boundEnd = rawSlotBound !== null
-    ? resolveSegmentTimelineEndBound(seg, segStart, nextSpokenSegStart)
-    : resolveSegmentTimelineEndBound(seg, segStart, nextSpokenSegStart);
+  const boundEnd = resolveSegmentTimelineEndBound(seg, segStart, nextSpokenSegStart);
   const playableSourceDuration = (baseStartOffset > 0 && trueAudioDuration > baseStartOffset + 0.05)
     ? (trueAudioDuration - baseStartOffset)
     : trueAudioDuration;
@@ -906,6 +903,7 @@ export function computeLiveVideoAudioPlan({
   isYoutubeSafeAudio = false,
   isDemucsActive = false,
   isVideoTrackMuted = false,
+  isNonSpeechAudioWindow = false,
 } = {}) {
   const safeDuck = Number.isFinite(Number(duckVal)) ? Math.max(0, Number(duckVal)) : 0.15;
   const isCurrentVideoClipMuted = isVideoClipMutedAtTime(videoClips, time, {
@@ -915,10 +913,29 @@ export function computeLiveVideoAudioPlan({
     ignoreAutoMutedDialogue: true,
   });
 
+  // Preserve pure non-speech vocalizations (e.g. laughter, crying) from original audio
+  // during Demucs Clean BGM preview while never overlapping spoken Chinese dialogue.
+  const keepOriginalNonSpeech = Boolean(
+    isNonSpeechAudioWindow &&
+    !isSpeaking &&
+    isDemucsActive &&
+    !isCustomBgmActive &&
+    !isYoutubeSafeAudio &&
+    !isVideoTrackMuted &&
+    !isBgClipMuted &&
+    safeDuck > 0.005
+  );
+
   // 1. Raw <video> element original audio (Chinese dialogue + source audio)
   let videoMuted = false;
   let videoGain = 0;
-  if (isYoutubeSafeAudio || isDemucsActive || isVideoTrackMuted || isCurrentVideoClipMuted) {
+  if (keepOriginalNonSpeech) {
+    const normalBg = hasSpeakingIntervals && safeDuck > 0.05
+      ? Math.min(1.0, safeDuck * 1.4)
+      : Math.min(1.0, safeDuck);
+    videoMuted = false;
+    videoGain = Math.min(1.0, Math.max(0.75, normalBg));
+  } else if (isYoutubeSafeAudio || isDemucsActive || isVideoTrackMuted || isCurrentVideoClipMuted) {
     videoMuted = true;
     videoGain = 0;
   } else if (safeDuck <= 0.001) {
@@ -937,7 +954,7 @@ export function computeLiveVideoAudioPlan({
   // 2. Clean Demucs BGM / Custom BGM audio element
   let bgMuted = false;
   let bgGain = 0;
-  if (isYoutubeSafeAudio || (!isCustomBgmActive && isVideoTrackMuted) || isBgClipMuted || safeDuck <= 0.005) {
+  if (keepOriginalNonSpeech || isYoutubeSafeAudio || (!isCustomBgmActive && isVideoTrackMuted) || isBgClipMuted || safeDuck <= 0.005) {
     bgMuted = true;
     bgGain = 0;
   } else if (isDemucsActive) {
@@ -955,10 +972,11 @@ export function computeLiveVideoAudioPlan({
   return {
     isCurrentVideoClipMuted,
     isBgClipMuted,
+    keepOriginalNonSpeech,
     videoMuted,
     videoGain,
     bgMuted,
     bgGain,
-    gateKey: `${videoMuted ? 1 : 0}|${bgMuted ? 1 : 0}|${isSpeaking ? 1 : 0}`,
+    gateKey: `${videoMuted ? 1 : 0}|${bgMuted ? 1 : 0}|${isSpeaking ? 1 : 0}|${keepOriginalNonSpeech ? 1 : 0}`,
   };
 }

@@ -8,7 +8,7 @@ const express = require('express');
 
 const rootDir = path.resolve(__dirname, '../..');
 const audioRoutes = require('../routes/audioRoutes');
-const { generateSingleSegmentAudio } = require('../services/ttsService');
+
 
 function createAudioTestServer() {
   const app = express();
@@ -299,7 +299,7 @@ describe('Single Clip Voice Switching: Reliability, Instant Cache Reuse & Wavefo
     };
 
     // Simulate error occurrence
-    const err = new Error('Simulated network timeout');
+    
     let revertedSegments = null;
     let didThrow = false;
 

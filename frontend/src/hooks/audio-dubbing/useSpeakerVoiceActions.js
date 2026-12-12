@@ -22,6 +22,7 @@ import {
   buildUpdatedSpeakerRegistryEntry,
   buildSpeakerVoiceUpdatePlan,
   buildSpeakerIdentityUpdate,
+  resolveAutoFitVoiceSwitchWindow,
 } from './voiceSwitchHelpers';
 import {
   buildSpeakerCommittedSeg,
@@ -174,12 +175,25 @@ export function useSpeakerVoiceActions({
 
     const processOneSegment = async (seg) => {
       try {
-        const activeSpeed = seg.userCustomSpeed && seg.speed ? seg.speed : newSpeed;
+        const isManualSpeed = Boolean(seg.userCustomSpeed);
+        const activeSpeed = isManualSpeed && seg.speed ? seg.speed : newSpeed;
+        const liveSegments = scriptDataRef.current?.segments || [];
+        const segIdx = liveSegments.findIndex((s) => String(s?.id) === String(seg.id));
+        const fitWindow = !isManualSpeed && segIdx >= 0
+          ? resolveAutoFitVoiceSwitchWindow(liveSegments, segIdx, { allowDefaultAutoFit: true })
+          : null;
         const res = await generateSingleSegmentAudio(
-          { ...seg, voiceId: newVoiceId, textStatus: 'ready', ...resolveSegmentRawAudioFields(seg, newVoiceId) },
+          {
+            ...seg,
+            ...(fitWindow ? { availableSlotDuration: fitWindow.availableSlotDuration } : {}),
+            voiceId: newVoiceId,
+            textStatus: 'ready',
+            ...resolveSegmentRawAudioFields(seg, newVoiceId),
+          },
           {
             speed: activeSpeed,
-            userCustomSpeed: Boolean(seg.userCustomSpeed),
+            userCustomSpeed: isManualSpeed,
+            autoStretch: !isManualSpeed,
             voiceId: newVoiceId,
             forceVoice: true,
             forceRegen: false,

@@ -7,7 +7,6 @@ const {
   formatSecondsToTimecode,
   validateStrictSourceCueMapping,
 } = require('../pipelineTypes');
-const { detectSpeakerGender } = require('../../../models/speakerRegistry');
 const {
   isAuthOrInvalidKeyError,
   isQuotaOrRateLimitError,
@@ -20,7 +19,6 @@ const {
   resolveOpenAICascadeModels,
 } = require('../../openaiClientService');
 const {
-  stripPunctuationForSpeech,
   getNonSpeechLabel,
   shouldSkipNonSpeechTts,
   getSegmentChineseText,
@@ -42,7 +40,6 @@ const {
 } = require('../../../models/speakerRegistry');
 const {
   normalizeGenre,
-  resolveEffectiveGenre,
 } = require('../../../utils/dramaGenreUtils');
 const {
   getTranslationCacheKey,
@@ -97,6 +94,40 @@ const STAGE6_BATCH_TIMEOUT_MS = Number(process.env.STAGE6_BATCH_TIMEOUT_MS) || 3
 const STAGE6_RESCUE_TIMEOUT_MS = Number(process.env.STAGE6_RESCUE_TIMEOUT_MS) || 18000;
 const STAGE6_BATCH_TOTAL_BUDGET_MS = Number(process.env.STAGE6_BATCH_TOTAL_BUDGET_MS) || 75000;
 const STAGE6_RECOVERY_TOTAL_BUDGET_MS = Number(process.env.STAGE6_RECOVERY_TOTAL_BUDGET_MS) || 60000;
+const STAGE6_TRANSIENT_BACKOFF_MS = [2000, 5000, 10000];
+
+function isStage6UnavailableError(err) {
+  const status = Number(err?.status || err?.statusCode);
+  const message = String(err?.message || err || '');
+  return status === 503 || /\b503\b|service unavailable|high demand|overloaded/i.test(message);
+}
+
+function isStage6DeadlineError(err) {
+  const status = Number(err?.status || err?.statusCode);
+  const message = String(err?.message || err || '');
+  return status === 408 || status === 504 ||
+    err?.name === 'TimeoutError' ||
+    err?.code === 'ETIMEDOUT' ||
+    /deadline_exceeded|deadline expired|gateway timeout|timed out|timeout|etimedout/i.test(message);
+}
+
+function sleepWithAbort(ms, signal, abortMessage = 'Stage 6 aborted during backoff sleep') {
+  if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(createStage6AbortError(abortMessage));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createStage6AbortError(abortMessage));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
 
 const STAGE6_BATCH_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -383,9 +414,10 @@ async function generateModeSpecificScript({
   const effectiveBatchTotalBudgetMs = Number.isFinite(Number(batchTotalBudgetMs)) && Number(batchTotalBudgetMs) > 0
     ? Number(batchTotalBudgetMs)
     : STAGE6_BATCH_TOTAL_BUDGET_MS;
-  const effectiveRecoveryBudgetMs = Number.isFinite(Number(recoveryBudgetMs)) && Number(recoveryBudgetMs) > 0
+  const requestedRecoveryBudgetMs = Number.isFinite(Number(recoveryBudgetMs)) && Number(recoveryBudgetMs) > 0
     ? Number(recoveryBudgetMs)
     : STAGE6_RECOVERY_TOTAL_BUDGET_MS;
+  const effectiveRecoveryBudgetMs = Math.min(requestedRecoveryBudgetMs, effectiveBatchTotalBudgetMs);
 
   const emitStage6Progress = (fraction, message, extra = {}) => {
     if (typeof onProgress !== 'function') return;
@@ -601,7 +633,15 @@ async function generateModeSpecificScript({
             };
           }
         });
-        fs.writeFileSync(episodeCheckpointPath, JSON.stringify({ policyVersion: KHMER_TRANSLATION_POLICY_VERSION, updatedAt: Date.now(), count: Object.keys(entries).length, entries }, null, 2), 'utf8');
+        const payloadJson = JSON.stringify({ policyVersion: KHMER_TRANSLATION_POLICY_VERSION, updatedAt: Date.now(), count: Object.keys(entries).length, entries }, null, 2);
+        const tmpCheckpointPath = `${episodeCheckpointPath}.tmp_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        fs.writeFileSync(tmpCheckpointPath, payloadJson, 'utf8');
+        try {
+          fs.renameSync(tmpCheckpointPath, episodeCheckpointPath);
+        } catch (_renameErr) {
+          fs.copyFileSync(tmpCheckpointPath, episodeCheckpointPath);
+          try { fs.unlinkSync(tmpCheckpointPath); } catch (_) {}
+        }
       } catch (_) {}
     };
 
@@ -805,8 +845,6 @@ async function generateModeSpecificScript({
           cueVisualFaceTag,
         };
       });
-
-      const isOcrBatch = isFastOcrMode || batchSlice.some((s) => s.speakerSource === 'ocr_only');
 
       // Context Window: provide surrounding context lines so Gemini translates connected thoughts
       const previousContext = b > 0
@@ -1124,17 +1162,18 @@ Return JSON ONLY matching this schema:
 
             const isNotFound = isModelNotFoundError(err);
             const isQuota = isQuotaOrRateLimitError(err);
-            const isTimeout = isTimeoutLikeError(err);
+            const isUnavailable = isStage6UnavailableError(err);
+            const isTimeout = isStage6DeadlineError(err);
 
             if (isNotFound) retiredModels.add(candidateModel);
-            if (isQuota || isTimeout) quotaDemotedModels.add(candidateModel);
+            if (isQuota || isUnavailable || isTimeout) quotaDemotedModels.add(candidateModel);
 
-            // Cascade immediately on 404 / 429 / 503 / 504 without burning retry backoff on the same model
-            const canRetrySameModel = !isNotFound && !isQuota && !isTimeout && attempt + 1 < maxSameModelAttempts;
+            // Avoid retrying overloaded models; the next cascade attempt receives bounded backoff below.
+            const canRetrySameModel = !isNotFound && !isQuota && !isUnavailable && !isTimeout && attempt + 1 < maxSameModelAttempts;
             if (canRetrySameModel) {
               console.warn(`[Stage 6 Mode A] Retry '${candidateModel}' (attempt ${attempt + 1}/${maxSameModelAttempts}) for Batch ${batchNum}: ${sanitizedMsg}`);
               if (retryDelayMs > 0) {
-                await new Promise((r) => setTimeout(r, retryDelayMs));
+                await sleepWithAbort(retryDelayMs, signal, `Stage 6 Mode A aborted during Batch ${batchNum} retry backoff`);
               }
               continue;
             }
@@ -1146,9 +1185,22 @@ Return JSON ONLY matching this schema:
               isQuota,
               isNotFound,
               isTimeout,
+              isUnavailable,
               allKeysDailyExhausted: Boolean(err?.allKeysDailyExhausted),
               message: sanitizedMsg,
             });
+            if ((isQuota || isUnavailable || isTimeout) && retryDelayMs > 0 && mIdx + 1 < orderedBatchModels.length) {
+              const transientFailureCount = modelErrors.filter((entry) => entry.isQuota || entry.isUnavailable || entry.isTimeout).length;
+              const baseDelayMs = STAGE6_TRANSIENT_BACKOFF_MS[
+                Math.min(transientFailureCount - 1, STAGE6_TRANSIENT_BACKOFF_MS.length - 1)
+              ];
+              const jitteredDelayMs = Math.round(baseDelayMs * (0.8 + Math.random() * 0.4));
+              const remainingDelayBudgetMs = effectiveBatchTotalBudgetMs - (Date.now() - batchStartedAt) - 100;
+              const delayMs = Math.min(jitteredDelayMs, Math.max(0, remainingDelayBudgetMs));
+              if (delayMs > 0) {
+                await sleepWithAbort(delayMs, signal, `Stage 6 Mode A aborted during Batch ${batchNum} cascade backoff`);
+              }
+            }
             break;
           }
         }
@@ -1166,6 +1218,7 @@ Return JSON ONLY matching this schema:
         startIndex: b + 1,
         endIndex: b + batchSlice.length,
         segmentCount: batchSlice.length,
+        remainingBudgetMs: Math.max(0, effectiveBatchTotalBudgetMs - (Date.now() - batchStartedAt)),
         lastError: lastModelErr,
         errors: modelErrors,
       });
@@ -1199,67 +1252,30 @@ Return JSON ONLY matching this schema:
         consecutiveFailures++;
         if (totalBatches === 1 || consecutiveFailures >= 2) {
           console.error(`[Stage 6 Mode A] 🚨 Aborting Stage 6 early at Wave ${Math.floor(i / translationConcurrency) + 1} after ${consecutiveFailures} consecutive failure(s).`);
+          // Flag any unattempted trailing batches so segments are never left silently unflagged
+          const lastFailureReason = batchFailures[batchFailures.length - 1]?.lastError?.message || 'Previous waves failed';
+          const skippedDescriptors = batchDescriptors.slice(i + translationConcurrency);
+          for (const skippedBatch of skippedDescriptors) {
+            for (let sIdx = 0; sIdx < skippedBatch.batchSlice.length; sIdx++) {
+              const targetSeg = dialogueList[skippedBatch.b + sIdx];
+              const targetCn = targetSeg ? (targetSeg.originalChineseText || targetSeg.chineseText || targetSeg.originalText || '') : '';
+              if (targetSeg && !hasManualTextOverride(targetSeg) && !shouldSkipNonSpeechTts(targetSeg) && isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetCn, targetSeg)) {
+                targetSeg.khmerTranslatedText = '';
+                targetSeg.reviewNeeded = true;
+                targetSeg.translationStatus = 'review_needed';
+                targetSeg.translationWarning = 'TRANSLATION_FAILED';
+                targetSeg.validationErrors = [
+                  ...(targetSeg.validationErrors || []),
+                  `ការបកប្រែ AI ត្រូវបានផ្អាកមុនដល់ Batch ${skippedBatch.batchNum}: ${lastFailureReason}`,
+                ];
+              }
+            }
+          }
           break;
         }
       } else {
         consecutiveFailures = 0;
       }
-    }
-
-    const translatedSegmentsCount = dialogueList.filter((s) => !isPlaceholderTranslationText(s.khmerTranslatedText, s.originalChineseText || s.chineseText || s.originalText || '', s)).length;
-    const untranslatedCount = dialogueList.length - translatedSegmentsCount;
-    const failedRatio = dialogueList.length > 0 ? untranslatedCount / dialogueList.length : 0;
-
-    if (
-      batchFailures.length > 0 &&
-      (totalBatches === 1 ||
-        consecutiveFailures >= 2 ||
-        batchFailures.length >= 2 ||
-        translatedSegmentsCount === 0 ||
-        failedRatio >= 0.25)
-    ) {
-      const allErrors = batchFailures.flatMap((bf) => bf.errors || []);
-      const hasQuotaErr = allErrors.some((e) => e.isQuota);
-      const hasTimeoutErr = allErrors.some((e) => e.isTimeout);
-      const allDailyExhausted = allErrors.length > 0 && allErrors.every((e) => e.allKeysDailyExhausted);
-      const hasNotFoundOnly = allErrors.length > 0 && allErrors.every((e) => e.isNotFound);
-      const firstFailedBatch = batchFailures[0]?.batchNum || 1;
-      const lastMsg = batchFailures[batchFailures.length - 1]?.lastError?.message || 'All cascade models failed';
-
-      let errCode = 'TRANSLATION_FAILED';
-      let errStatus = batchFailures[batchFailures.length - 1]?.lastError?.status || 502;
-      let errMessage = `[Stage 6 Mode A] ការបកប្រែ AI បរាជ័យ (${errCode}) នៅ Batch ${firstFailedBatch}/${totalBatches} (បរាជ័យ ${untranslatedCount}/${dialogueList.length} ឃ្លា): ${lastMsg}`;
-
-      if (hasQuotaErr) {
-        errCode = 'QUOTA_EXCEEDED';
-        errStatus = 429;
-        errMessage = `[Stage 6 Mode A] Gemini API Quota/Rate Limit ពេញគ្រប់ Key និងគ្រប់ Cascade Model នៅ Batch ${firstFailedBatch}/${totalBatches} (បរាជ័យ ${untranslatedCount}/${dialogueList.length} ឃ្លា): ${lastMsg}`;
-      } else if (hasTimeoutErr) {
-        errCode = 'TRANSLATION_TIMEOUT';
-        errStatus = 504;
-        errMessage = `[Stage 6 Mode A] ការបកប្រែ AI ហួសពេលកំណត់ (504 Timeout) នៅ Batch ${firstFailedBatch}/${totalBatches} (បរាជ័យ ${untranslatedCount}/${dialogueList.length} ឃ្លា): ${lastMsg}`;
-      } else if (hasNotFoundOnly) {
-        errCode = 'MODEL_UNAVAILABLE';
-        errStatus = 404;
-        errMessage = `[Stage 6 Mode A] ម៉ូដែល Gemini មិនអាចប្រើបាន (404 Model Unavailable) នៅ Batch ${firstFailedBatch}/${totalBatches}: ${lastMsg}`;
-      }
-
-      const stage6Err = new Error(errMessage);
-      stage6Err.code = errCode;
-      stage6Err.status = errStatus;
-      if (allDailyExhausted) {
-        stage6Err.allKeysDailyExhausted = true;
-        stage6Err.nonRetryable = true;
-      }
-      stage6Err.translationReport = {
-        totalSegments: dialogueList.length,
-        translatedCount: translatedSegmentsCount,
-        untranslatedCount,
-        totalBatches,
-        failedBatches: batchFailures.length,
-        isPartial: translatedSegmentsCount > 0,
-      };
-      throw stage6Err;
     }
 
     // Bounded Auto-Retry for isolated omitted/broken or severely truncated lines (never touches already healthy segments)
@@ -1284,7 +1300,11 @@ Return JSON ONLY matching this schema:
     let recoveryBudgetExceeded = false;
     if (missingRetryIndices.length > 0 && aiClient?.models?.generateContent) {
       const recoveryStartedAt = Date.now();
-      const getRemainingRecoveryMs = () => effectiveRecoveryBudgetMs - (Date.now() - recoveryStartedAt);
+      const failedBatchRecoveryBudgetMs = batchFailures.length > 0
+        ? Math.max(...batchFailures.map((failure) => failure.remainingBudgetMs || 0))
+        : effectiveRecoveryBudgetMs;
+      const stage6RecoveryBudgetMs = Math.min(effectiveRecoveryBudgetMs, failedBatchRecoveryBudgetMs);
+      const getRemainingRecoveryMs = () => stage6RecoveryBudgetMs - (Date.now() - recoveryStartedAt);
       const RETRY_BATCH_SIZE = 25;
       const targetRetryIndices = missingRetryIndices;
       const MAX_MISSING_RETRY_ROUNDS = targetRetryIndices.length <= 3 ? 2 : 3;
@@ -1307,7 +1327,7 @@ Return JSON ONLY matching this schema:
         if (retryRound > 1) {
           const roundBackoffMs = Math.min(400 * Math.pow(2, retryRound - 2), 2500, Math.max(0, getRemainingRecoveryMs() - 100));
           if (roundBackoffMs > 0) {
-            await new Promise((r) => setTimeout(r, roundBackoffMs));
+            await sleepWithAbort(roundBackoffMs, signal, 'Stage 6 Mode A aborted during recovery backoff');
           }
         }
 
@@ -1499,7 +1519,7 @@ Return JSON ONLY matching this schema:
       const allowFinalSingleLineRescue = !recoveryBudgetExceeded && getRemainingRecoveryMs() > 50 && singleLineTargets.length > 0 && (!retryQuotaAborted || singleLineTargets.length <= 10);
       if (allowFinalSingleLineRescue) {
         if (retryQuotaAborted && retryDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, Math.min(retryDelayMs, 1200)));
+          await sleepWithAbort(Math.min(retryDelayMs, 1200), signal, 'Stage 6 Mode A aborted during single-line rescue backoff');
         }
         let singleRescuedCount = 0;
         let consecAllFailedLines = 0;
@@ -1675,6 +1695,59 @@ Return ONE JSON object ONLY (no array, no extra commentary):
         }
       }
       saveEpisodeTranslationCheckpoint();
+    }
+
+    const translatedSegmentsCount = dialogueList.filter((s) => (
+      !isPlaceholderTranslationText(s.khmerTranslatedText, s.originalChineseText || s.chineseText || s.originalText || '', s) &&
+      s.translationStatus !== 'review_needed'
+    )).length;
+    if (batchFailures.length > 0 && translatedSegmentsCount === 0) {
+      const allErrors = batchFailures.flatMap((bf) => bf.errors || []);
+      const lastModelErr = batchFailures[batchFailures.length - 1]?.lastError || {};
+      const allDailyExhausted = allErrors.length > 0 && allErrors.every((e) => e.allKeysDailyExhausted);
+      const hasNotFoundOnly = allErrors.length > 0 && allErrors.every((e) => e.isNotFound);
+      const firstFailedBatch = batchFailures[0]?.batchNum || 1;
+      const untranslatedCount = dialogueList.length;
+      const lastMsg = lastModelErr.message || 'All cascade models failed';
+
+      let errCode = 'TRANSLATION_FAILED';
+      let errStatus = Number(lastModelErr.status) || 502;
+      let errMessage = `[Stage 6 Mode A] ការបកប្រែ AI បរាជ័យ (${errCode}) នៅ Batch ${firstFailedBatch}/${totalBatches} (បរាជ័យ ${untranslatedCount}/${dialogueList.length} ឃ្លា): ${lastMsg}`;
+
+      if (Number(lastModelErr.status) === 429 || lastModelErr.isQuota) {
+        errCode = 'QUOTA_EXCEEDED';
+        errStatus = 429;
+        errMessage = `[Stage 6 Mode A] Gemini API Rate Limit/Quota (429) នៅ Batch ${firstFailedBatch}/${totalBatches} (បរាជ័យ ${untranslatedCount}/${dialogueList.length} ឃ្លា): ${lastMsg}`;
+      } else if (Number(lastModelErr.status) === 503 || lastModelErr.isUnavailable) {
+        errCode = 'UPSTREAM_UNAVAILABLE';
+        errStatus = 503;
+        errMessage = `[Stage 6 Mode A] Gemini API មិនអាចប្រើបានបណ្ដោះអាសន្ន (503 UNAVAILABLE) នៅ Batch ${firstFailedBatch}/${totalBatches} (បរាជ័យ ${untranslatedCount}/${dialogueList.length} ឃ្លា): ${lastMsg}`;
+      } else if (Number(lastModelErr.status) === 504 || lastModelErr.isTimeout) {
+        errCode = 'TRANSLATION_TIMEOUT';
+        errStatus = 504;
+        errMessage = `[Stage 6 Mode A] ការបកប្រែ AI ហួសពេលកំណត់ (504 Timeout) នៅ Batch ${firstFailedBatch}/${totalBatches} (បរាជ័យ ${untranslatedCount}/${dialogueList.length} ឃ្លា): ${lastMsg}`;
+      } else if (hasNotFoundOnly) {
+        errCode = 'MODEL_UNAVAILABLE';
+        errStatus = 404;
+        errMessage = `[Stage 6 Mode A] ម៉ូដែល Gemini មិនអាចប្រើបាន (404 Model Unavailable) នៅ Batch ${firstFailedBatch}/${totalBatches}: ${lastMsg}`;
+      }
+
+      const stage6Err = new Error(errMessage);
+      stage6Err.code = errCode;
+      stage6Err.status = errStatus;
+      if (allDailyExhausted) {
+        stage6Err.allKeysDailyExhausted = true;
+        stage6Err.nonRetryable = true;
+      }
+      stage6Err.translationReport = {
+        totalSegments: dialogueList.length,
+        translatedCount: translatedSegmentsCount,
+        untranslatedCount,
+        totalBatches,
+        failedBatches: batchFailures.length,
+        isPartial: false,
+      };
+      throw stage6Err;
     }
 
     // Phase 1: Non-destructive duplicate detection pass (flags warnings, never auto-deletes)

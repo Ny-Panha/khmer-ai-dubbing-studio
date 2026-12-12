@@ -114,8 +114,6 @@ export const PlayerBottomBar = React.memo(function PlayerBottomBar({
   isPlaying,
   onPlayPause,
   voiceSettings,
-  onUpdateVoiceSettings = null,
-  onAspectRatioChange = null,
   activeSegment = null,
   toggleFullscreen = null,
   isFullscreen = false,

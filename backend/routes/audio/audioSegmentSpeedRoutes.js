@@ -10,7 +10,11 @@ const { promoteNonCollidingClipsToMainTrack } = require("../../utils/autoFitPlac
 const { computeTextSha256, verifyAudioFileProvenance } = require("../../services/ttsService");
 const { parseTimeToSec, getMediaDuration } = require("../../services/ffmpegService");
 const { createExactAudioSpeedVariant } = require("../../services/segmentSpeedService");
-const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata } = require("../../services/episodeService");
+const {
+  readEpisodeMetadataAsync,
+  withSeriesMetadataLock,
+  updateEpisodeMetadataAsync,
+} = require("../../services/episodeService");
 const {
   getUploadsDir,
   segmentSpeedJobs,
@@ -146,10 +150,10 @@ async function handleMetadataOnlySpeedUpdate(ctx) {
   const sourceSnap = resolveSegmentIdentitySnapshot(segment);
   let responseSegment = null;
 
-  const persisted = await withSeriesMetadataLock(cleanSeries, () => {
+  const persisted = await withSeriesMetadataLock(cleanSeries, async () => {
     if (segmentSpeedJobs.get(jobKey) !== jobSeq) return false;
-    return updateSeriesMetadata(cleanSeries, (latestSeries) => {
-      const latestEpisode = (latestSeries?.episodes || []).find((item) => String(item.id) === String(cleanEpisode));
+    let didMutate = false;
+    await updateEpisodeMetadataAsync(cleanSeries, cleanEpisode, (latestEpisode) => {
       const latestSegments = latestEpisode?.scriptData?.segments;
       if (!Array.isArray(latestSegments)) return false;
       const latestIndex = findSegmentIndexByIdentity(latestSegments, segmentUid, segmentId);
@@ -166,8 +170,10 @@ async function handleMetadataOnlySpeedUpdate(ctx) {
       promoteNonCollidingClipsToMainTrack(latestSegments);
       responseSegment = latestSegments[latestIndex];
       markEpisodeAudioAndRenderStale(latestEpisode);
+      didMutate = true;
       return true;
-    });
+    }, { skipDiskHydration: true, skipNormalize: true });
+    return didMutate;
   });
 
   if (!persisted || !responseSegment) return { success: true, stale: true };
@@ -302,10 +308,9 @@ async function persistRetimedSegmentLocked(params) {
   let persisted = false;
   let responseSegment = updatedSegment;
 
-  await withSeriesMetadataLock(cleanSeries, () => {
+  await withSeriesMetadataLock(cleanSeries, async () => {
     if (segmentSpeedJobs.get(jobKey) !== jobSeq) return;
-    persisted = updateSeriesMetadata(cleanSeries, (latestSeries) => {
-      const latestEpisode = (latestSeries?.episodes || []).find((item) => String(item.id) === String(cleanEpisode));
+    await updateEpisodeMetadataAsync(cleanSeries, cleanEpisode, (latestEpisode) => {
       const latestSegments = latestEpisode?.scriptData?.segments;
       if (!Array.isArray(latestSegments)) return false;
       const latestIndex = findSegmentIndexByIdentity(latestSegments, segmentUid, segmentId);
@@ -319,8 +324,9 @@ async function persistRetimedSegmentLocked(params) {
       promoteNonCollidingClipsToMainTrack(latestSegments);
       responseSegment = latestSegments[latestIndex];
       markEpisodeAudioAndRenderStale(latestEpisode);
+      persisted = true;
       return true;
-    });
+    }, { skipDiskHydration: true, skipNormalize: true });
   });
 
   return { persisted, responseSegment };
@@ -385,9 +391,8 @@ async function executeFfmpegSpeedRetiming(params) {
   return { status: 200, body: { success: true, segment: responseSegment, audioOutdated: true } };
 }
 
-function loadEpisodeSegmentForSpeed(cleanSeries, cleanEpisode, segmentUid, segmentId) {
-  const series = getSeriesMetadata(cleanSeries, { forceDisk: true });
-  const episode = (series?.episodes || []).find((item) => String(item.id) === String(cleanEpisode));
+async function loadEpisodeSegmentForSpeed(cleanSeries, cleanEpisode, segmentUid, segmentId) {
+  const episode = await readEpisodeMetadataAsync(cleanSeries, cleanEpisode, { skipDiskHydration: true, skipNormalize: true });
   const segments = episode?.scriptData?.segments;
   if (!Array.isArray(segments)) return { error: `Episode ${cleanEpisode} has no saved segments` };
   const segmentIndex = findSegmentIndexByIdentity(segments, segmentUid, segmentId);
@@ -408,7 +413,7 @@ async function handleSegmentSpeed(req, res) {
   let outputPath = null;
 
   try {
-    const loaded = loadEpisodeSegmentForSpeed(cleanSeries, cleanEpisode, segmentUid, segmentId);
+    const loaded = await loadEpisodeSegmentForSpeed(cleanSeries, cleanEpisode, segmentUid, segmentId);
     if (loaded.error) return res.status(404).json({ success: false, error: loaded.error });
     const { segments, segmentIndex, segment } = loaded;
 

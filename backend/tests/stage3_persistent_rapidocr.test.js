@@ -21,13 +21,10 @@ const { resolvePythonBinary } = require('../services/audioSeparationService');
 const {
   PersistentChineseOcrWorker,
   runLocalChineseOcr,
-  checkLocalChineseOcrStatus,
   isLocalChineseOcrAvailable,
 } = require('../services/ocr/localChineseOcrService');
 
-const {
-  extractChineseSubtitles,
-} = require('../services/pipeline/stages/stage3_extractChineseSubtitles');
+
 
 // Helper to create a dummy 320x180 black JPEG image
 function createDummyJpeg(outputPath) {
@@ -105,7 +102,7 @@ test('3. Conservative verified_empty: Do NOT mark empty without independent supp
     ocrStatus: 'empty',
   });
 
-  const completedMap = new Map();
+  
 
   // Single frame check: without independent evidence, completedMap MUST NOT add verified_empty
   const loc = localMap.get(10.0);

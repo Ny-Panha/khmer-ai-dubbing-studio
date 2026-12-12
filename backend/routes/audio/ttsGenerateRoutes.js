@@ -15,7 +15,7 @@ const {
   normalizeEdgeError,
 } = require("../../services/ttsService");
 const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
-const { withSeriesMetadataLock, updateSeriesMetadata } = require("../../services/episodeService");
+const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
 const {
   getUploadsDir,
   activeBatchStages,
@@ -159,8 +159,7 @@ async function handleSkippedNonSpeechSegment(segment, dirCtx, res) {
   const skipped = markNonSpeechSkipped(segment);
   const { isEpisode, cleanSeries, cleanEpisode } = dirCtx;
   if (isEpisode && cleanSeries && cleanEpisode) {
-    await withSeriesMetadataLock(cleanSeries, () => updateSeriesMetadata(cleanSeries, (meta) => {
-      const ep = (meta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
+    await withSeriesMetadataLock(cleanSeries, () => updateEpisodeMetadataAsync(cleanSeries, cleanEpisode, (ep) => {
       const stored = ep?.scriptData?.segments;
       if (!Array.isArray(stored)) return false;
       const idx = stored.findIndex((s) => String(s.id) === String(segment.id));
@@ -173,7 +172,7 @@ async function handleSkippedNonSpeechSegment(segment, dirCtx, res) {
       ep.masterAudioSignature = null;
       ep.renderedVideo = null;
       return true;
-    }));
+    }, { skipDiskHydration: true, skipNormalize: true }));
   }
   return res.json({ success: true, skippedNonSpeech: true, segment: skipped, fullAudioUrl: null });
 }
@@ -280,13 +279,13 @@ async function handleGenerateAudio(req, res) {
     const dirCtx = ensureProjectDirs(parsed.rawProjectName, parsed.rawEpisodeId, parsed.rawSeriesId);
 
     if (segment && shouldSkipNonSpeechTts(segment)) {
-      return handleSkippedNonSpeechSegment(segment, dirCtx, res);
+      return await handleSkippedNonSpeechSegment(segment, dirCtx, res);
     }
     if (segment && typeof segment === "object") {
-      return handleSingleSegmentTts(req, res, { ...parsed, dirCtx });
+      return await handleSingleSegmentTts(req, res, { ...parsed, dirCtx });
     }
     if (Array.isArray(inputSegments) && inputSegments.length > 0) {
-      return handleBatchSegmentsTts(req, res, { ...parsed, dirCtx });
+      return await handleBatchSegmentsTts(req, res, { ...parsed, dirCtx });
     }
 
     return res.status(400).json({ success: false, error: "សូមបញ្ជូន segment ឬ segments!" });

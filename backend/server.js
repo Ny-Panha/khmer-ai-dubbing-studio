@@ -48,6 +48,7 @@ const videoRoutes = require("./routes/videoRoutes.js");
 const jobRoutes = require("./routes/jobRoutes.js");
 const seriesRoutes = require("./routes/seriesRoutes.js");
 const downloadRoutes = require("./routes/downloadRoutes.js");
+const srtTranslatorRoutes = require("./routes/srtTranslatorRoutes.js");
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -62,7 +63,6 @@ app.use("/uploads", mediaStreamMiddleware);
 
 // Enable CORS & scoped JSON parsing
 app.use(cors());
-app.use("/api/series", highPayloadJsonParser, highPayloadUrlEncodedParser);
 app.use("/api", highPayloadJsonParser, highPayloadUrlEncodedParser);
 app.use(standardJsonParser);
 app.use(express.urlencoded({ extended: true, limit: "5mb" }));
@@ -76,12 +76,15 @@ app.use(["/api", "/api/video"], videoRoutes);
 app.use("/api/jobs", jobRoutes);
 app.use("/api/series", seriesRoutes);
 app.use("/api/download", downloadRoutes);
+app.use("/api/srt-translator", srtTranslatorRoutes);
 
 // Global Error Handler
-app.use((err, req, res, next) => {
+app.use((err, req, res, _next) => {
   console.error("[Global Error Caught]:", err);
   if (!res.headersSent) {
-    res.status(500).json({ success: false, error: err.message || "Internal Server Error" });
+    const rawStatus = Number(err?.status || err?.statusCode);
+    const statusCode = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+    res.status(statusCode).json({ success: false, error: err.message || "Internal Server Error" });
   }
 });
 

@@ -133,7 +133,10 @@ function persistBackendVoicePatch({
 function prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voiceSettings, speakerRegistry, liveSegments) {
   const { activeSpeed, wasAutoFitted, isManualSpeed, maxAutoFitSpeed } =
     resolveVoiceSwitchSynthesisSettings(targetSeg, voiceSettings);
-  const fitWindow = wasAutoFitted ? resolveAutoFitVoiceSwitchWindow(liveSegments, segIdx) : null;
+  const shouldAutoFit = !isManualSpeed;
+  const fitWindow = shouldAutoFit
+    ? resolveAutoFitVoiceSwitchWindow(liveSegments, segIdx, { allowDefaultAutoFit: true })
+    : null;
   const currentKhmerText = readSegmentKhmerText(targetSeg);
   const willRegen = Boolean(autoRegen && currentKhmerText);
   const spkKey = firstTruthy(targetSeg.speakerId, targetSeg.speaker);
@@ -156,7 +159,7 @@ function prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voi
   const segDisplayNum = targetSeg.id ?? segIdx + 1;
   const segKey = String(targetSeg?.id ?? segIdx);
   return {
-    segDisplayNum, segKey, currentVoice, activeSpeed, wasAutoFitted, isManualSpeed,
+    segDisplayNum, segKey, currentVoice, activeSpeed, wasAutoFitted, shouldAutoFit, isManualSpeed,
     maxAutoFitSpeed, currentKhmerText, willRegen, fitWindow,
     spkKey, speakerEntryPatch, previousAudioUrl, previousAudioFile, previousAudioPath,
     prevSegSnapshot, updatedVoiceLabel, assignedFields, currentDelivery, currentEffect, existingVariants,
@@ -352,18 +355,17 @@ export function useSingleClipVoiceSwitch({
     const reloadSafeSegments = buildReloadSafeVoiceSegments(newSegments, matchesTargetSeg, updatedSeg, ctx.prevSegSnapshot);
     const reloadSafeSeg = reloadSafeSegments.find(matchesTargetSeg) || updatedSeg;
     persistLocalVoiceSegments(seriesIdAtStart, episodeAtStart, reloadSafeSegments, pendingSwitchTs);
-    // Persist the chosen voice immediately to episode-data.json so episode switching or Ctrl+Shift+R never reverts it
-    persistBackendVoicePatch({
-      seriesId: seriesIdAtStart,
-      episodeId: episodeAtStart,
-      seg: reloadSafeSeg,
-      segIdx,
-      updatedAt: pendingSwitchTs,
-      label: willRegen ? 'Pending-regen' : 'Non-regen',
-      setScriptData,
-      scriptDataRef,
-    });
     if (!willRegen) {
+      persistBackendVoicePatch({
+        seriesId: seriesIdAtStart,
+        episodeId: episodeAtStart,
+        seg: reloadSafeSeg,
+        segIdx,
+        updatedAt: pendingSwitchTs,
+        label: 'Non-regen',
+        setScriptData,
+        scriptDataRef,
+      });
       return updatedSeg;
     }
 
@@ -407,8 +409,8 @@ export function useSingleClipVoiceSwitch({
         {
           speed: p.activeSpeed,
           userCustomSpeed: p.isManualSpeed,
-          autoStretch: Boolean(p.wasAutoFitted && !p.isManualSpeed),
-          ...(p.wasAutoFitted && !p.isManualSpeed ? { maxSpeed: p.maxAutoFitSpeed } : {}),
+          autoStretch: Boolean(p.shouldAutoFit),
+          ...(p.shouldAutoFit ? { maxSpeed: p.maxAutoFitSpeed } : {}),
           voiceId: p.newVoiceId,
           forceVoice: true,
           forceRegen: false,
@@ -462,10 +464,10 @@ export function useSingleClipVoiceSwitch({
         suppressNextBackendSync(2500, `${p.seriesIdAtStart}:${p.episodeAtStart}`);
         const rawCommittedSeg = buildCommittedVoiceSeg({
           targetSeg: p.targetSeg, regenerated, assignedFields: p.assignedFields, existingVariants: p.existingVariants,
-          newVoiceId: p.newVoiceId, activeSpeed: p.activeSpeed, wasAutoFitted: p.wasAutoFitted, currentDelivery: p.currentDelivery,
+          newVoiceId: p.newVoiceId, activeSpeed: p.activeSpeed, wasAutoFitted: p.shouldAutoFit, currentDelivery: p.currentDelivery,
           currentEffect: p.currentEffect, currentKhmerText: p.currentKhmerText,
         });
-        const committedSeg = preserveFittedClipSlotBounds(rawCommittedSeg, p.fitWindow, p.wasAutoFitted);
+        const committedSeg = preserveFittedClipSlotBounds(rawCommittedSeg, p.fitWindow, p.shouldAutoFit);
         const updatedSegments = p.patchTargetSegment(committedSeg);
         const committedTs = Number(scriptDataRef.current?.updatedAt || Date.now());
         const stillOutdated = Array.isArray(updatedSegments) ? updatedSegments.some((s) => s.audioOutdated) : false;

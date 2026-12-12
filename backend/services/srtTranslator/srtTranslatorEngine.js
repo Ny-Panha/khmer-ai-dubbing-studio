@@ -1,0 +1,695 @@
+'use strict';
+
+/**
+ * Resumable AI SRT-Khmer Translator Engine
+ * Executes the full 3-stage srt-khmer skill workflow via API:
+ *   Stage 1: Deep Story Analysis -> Genre, Summary, Cast Voice Sheet, Locked Glossary, Homophones
+ *   Stage 2: Context-Aware Chunk Translation (55 cues/batch, adaptive sub-split on missing keys, checkpoint per chunk)
+ *   Stage 3: Full Studio Quality Gate (verify_srt_khmer rules) + 2-Round Auto-Repair -> Save UTF-8 LF SRT-KHMER/*.km.srt
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { v4: uuidv4 } = require('uuid');
+const { uploadsDir } = require('../../utils/pathUtils');
+const {
+  selectBestSourceSrt,
+  sanitizeKhmerCueForTts,
+  verifyTranslatedCues,
+  buildKhmerSrtText,
+} = require('./srtQualityVerifier');
+const {
+  CORE_DUBBING_SYSTEM_INSTRUCTION,
+  buildStoryProfilePrompt,
+  buildChunkTranslatePrompt,
+  buildRepairCuesPrompt,
+} = require('./srtSkillPromptBuilder');
+const { callAiJsonWithCascade, sleepWithAbort } = require('./srtTranslatorAiCaller');
+
+const REPO_ROOT = path.resolve(__dirname, '../../..');
+const DEFAULT_SRT_KHMER_DIR = path.join(REPO_ROOT, 'SRT-KHMER');
+const DEFAULT_JOBS_DIR = path.join(uploadsDir, 'srt_jobs');
+const MAX_JOB_LOGS = 250;
+
+const activeJobs = new Map();
+const jobAbortControllers = new Map();
+
+function ensureDirSync(dirPath) {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+}
+
+function sanitizeOutputFileName(rawName, fallbackBase = 'TranslatedDrama') {
+  const base = path.basename(String(rawName || '').trim())
+    .replace(/\.km\.srt$/i, '')
+    .replace(/\.zh(?:-Hans|-Hant)?\.srt$/i, '')
+    .replace(/\.srt$/i, '')
+    .replace(/[<>:"/\\|?*]/g, '')
+    .replace(/\s+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 80);
+  const finalBase = base || fallbackBase;
+  return `${finalBase}.km.srt`;
+}
+
+function appendJobLog(job, message) {
+  const entry = { ts: Date.now(), text: String(message || '') };
+  job.logs.push(entry);
+  if (job.logs.length > MAX_JOB_LOGS) {
+    job.logs.splice(0, job.logs.length - MAX_JOB_LOGS);
+  }
+  job.updatedAt = Date.now();
+}
+
+function saveCheckpoint(jobDir, state) {
+  ensureDirSync(jobDir);
+  const target = path.join(jobDir, 'checkpoint.json');
+  const tmp = `${target}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
+  fs.renameSync(tmp, target);
+}
+
+function buildPublicJobSnapshot(job) {
+  return {
+    id: job.id,
+    status: job.status,
+    stage: job.stage,
+    stageCode: job.stageCode,
+    progress: job.progress,
+    sourceFileName: job.sourceFileName,
+    outputFileName: job.outputFileName,
+    outputRelativePath: job.outputFileName ? `SRT-KHMER/${job.outputFileName}` : null,
+    provider: job.provider,
+    usedProvider: job.usedProvider || null,
+    usedModel: job.usedModel || null,
+    totalCues: job.totalCues,
+    completedCues: job.completedCues,
+    totalChunks: job.totalChunks,
+    completedChunks: job.completedChunks,
+    totalDurationSec: job.totalDurationSec,
+    storyProfile: job.storyProfile || null,
+    verificationReport: job.verificationReport || null,
+    canResume: Boolean(
+      (job.status === 'cancelled' || job.status === 'failed') &&
+      job.totalCues > 0 &&
+      job.completedCues < job.totalCues
+    ),
+    error: job.error || null,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    logs: [...(job.logs || [])],
+  };
+}
+
+function extractTranslationMap(parsed) {
+  if (!parsed || typeof parsed !== 'object') return {};
+  if (parsed.translations && typeof parsed.translations === 'object' && !Array.isArray(parsed.translations)) {
+    return parsed.translations;
+  }
+  return parsed;
+}
+
+function normalizeStoryProfile(raw, fallbackSlug) {
+  const obj = raw && typeof raw === 'object' ? raw : {};
+  const slug = String(obj.storySlugEn || fallbackSlug || 'KhmerDrama')
+    .replace(/[^A-Za-z0-9_-]/g, '')
+    .slice(0, 48) || 'KhmerDrama';
+  return {
+    storySlugEn: slug,
+    storyTitleKm: String(obj.storyTitleKm || slug).trim(),
+    primaryGenre: String(obj.primaryGenre || 'drama').trim(),
+    secondaryGenre: String(obj.secondaryGenre || '').trim(),
+    summaryKm: String(obj.summaryKm || '').trim(),
+    actingStyleNotes: String(obj.actingStyleNotes || '').trim(),
+    castVoiceSheet: Array.isArray(obj.castVoiceSheet) ? obj.castVoiceSheet.slice(0, 20) : [],
+    lockedGlossary: Array.isArray(obj.lockedGlossary) ? obj.lockedGlossary.slice(0, 35) : [],
+    asrHomophones: Array.isArray(obj.asrHomophones) ? obj.asrHomophones.slice(0, 25) : [],
+  };
+}
+
+function getSecondaryCueMap(secondaryCues) {
+  const map = new Map();
+  if (!Array.isArray(secondaryCues)) return map;
+  for (const c of secondaryCues) {
+    map.set(c.index, c.text);
+  }
+  return map;
+}
+
+async function translateBatchWithSubSplit({
+  job,
+  batchItems,
+  srcCues,
+  kmByIndex,
+  signal,
+  callOptions,
+}) {
+  const firstIdx = batchItems[0].index;
+  const lastIdx = batchItems[batchItems.length - 1].index;
+  const prevContext = srcCues
+    .slice(Math.max(0, firstIdx - 7), firstIdx - 1)
+    .map((c) => ({ index: c.index, zh: c.text, km: kmByIndex[String(c.index)] || '' }));
+  const nextContext = srcCues
+    .slice(lastIdx, Math.min(srcCues.length, lastIdx + 6))
+    .map((c) => ({ index: c.index, zh: c.text }));
+
+  const prompt = buildChunkTranslatePrompt({
+    storyProfile: job.storyProfile,
+    customDirection: job.customDirection,
+    prevContext,
+    nextContext,
+    items: batchItems,
+  });
+
+  const aiRes = await callAiJsonWithCascade({
+    prompt,
+    systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+    ...callOptions,
+    temperature: 0.45,
+    abortSignal: signal,
+    onLog: (msg) => appendJobLog(job, msg),
+  });
+
+  job.usedProvider = aiRes.provider;
+  job.usedModel = aiRes.model;
+
+  const rawMap = extractTranslationMap(aiRes.data);
+  const missing = [];
+  for (const item of batchItems) {
+    const key = String(item.index);
+    const val = rawMap[key] ?? rawMap[item.index];
+    const clean = sanitizeKhmerCueForTts(val);
+    if (clean) {
+      kmByIndex[key] = clean;
+    } else {
+      missing.push(item);
+    }
+  }
+
+  // Adaptive sub-split if model dropped any cues in this chunk
+  if (missing.length > 0 && batchItems.length > 1) {
+    appendJobLog(job, `🔁 Cues ${firstIdx}-${lastIdx}: ខ្វះ ${missing.length} ឃ្លា — កំពុងបកប្រែបំពេញបន្ថែម...`);
+    const halfSize = Math.max(1, Math.min(25, Math.ceil(missing.length / 2)));
+    for (let offset = 0; offset < missing.length; offset += halfSize) {
+      const subSlice = missing.slice(offset, offset + halfSize);
+      const retryPrompt = buildChunkTranslatePrompt({
+        storyProfile: job.storyProfile,
+        customDirection: job.customDirection,
+        prevContext,
+        nextContext,
+        items: subSlice,
+      });
+      const retryRes = await callAiJsonWithCascade({
+        prompt: retryPrompt,
+        systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+        ...callOptions,
+        temperature: 0.35,
+        abortSignal: signal,
+        onLog: (msg) => appendJobLog(job, msg),
+      });
+      const retryMap = extractTranslationMap(retryRes.data);
+      for (const item of subSlice) {
+        const key = String(item.index);
+        const clean = sanitizeKhmerCueForTts(retryMap[key] ?? retryMap[item.index]);
+        if (clean) kmByIndex[key] = clean;
+      }
+    }
+  }
+}
+
+async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions, jobDir }) {
+  let report = verifyTranslatedCues(srcCues, kmByIndex);
+
+  for (let round = 1; round <= 2 && !report.passed && report.failedCueIndices.length > 0; round++) {
+    job.stageCode = 'repairing';
+    job.stage = `ជួសជុលគុណភាពស្វ័យប្រវត្តិ (ជុំទី ${round}: ${report.failedCueIndices.length} ឃ្លា)...`;
+    job.progress = round === 1 ? 90 : 95;
+    appendJobLog(job, `🔧 [Auto-Repair ជុំទី ${round}] រកឃើញ ${report.failedCueIndices.length} ឃ្លាត្រូវជួសជុល (${report.errorCount} errors)`);
+
+    const errByCue = new Map();
+    for (const e of report.errors) {
+      if (e.cue > 0) {
+        if (!errByCue.has(e.cue)) errByCue.set(e.cue, []);
+        errByCue.get(e.cue).push(`${e.code}: ${e.detail}`);
+      }
+    }
+    const repeatedSet = new Set(report.repeatedCueIndices || []);
+
+    const repairBatchSize = 25;
+    for (let i = 0; i < report.failedCueIndices.length; i += repairBatchSize) {
+      const idSlice = report.failedCueIndices.slice(i, i + repairBatchSize);
+      const repairItems = idSlice.map((idx) => {
+        const src = srcCues[idx - 1];
+        const reasons = [...(errByCue.get(idx) || [])];
+        if (repeatedSet.has(idx)) {
+          reasons.push('REPEATED_JUNK_KHMER: Vary this short phrase uniquely to match the exact Chinese nuance');
+        }
+        if (reasons.length === 0) reasons.push('Ensure clean natural spoken Khmer');
+        return {
+          index: idx,
+          durationSec: src?.durationSec || 1.5,
+          prevZh: srcCues[idx - 2]?.text || '',
+          zh: src?.text || '',
+          nextZh: srcCues[idx]?.text || '',
+          oldKm: kmByIndex[String(idx)] || '',
+          reasons,
+        };
+      });
+
+      const prompt = buildRepairCuesPrompt({
+        storyProfile: job.storyProfile,
+        customDirection: job.customDirection,
+        repairItems,
+      });
+      const res = await callAiJsonWithCascade({
+        prompt,
+        systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+        ...callOptions,
+        temperature: 0.35,
+        abortSignal: signal,
+        onLog: (msg) => appendJobLog(job, msg),
+      });
+      const fixedMap = extractTranslationMap(res.data);
+      for (const item of repairItems) {
+        const key = String(item.index);
+        const fixed = sanitizeKhmerCueForTts(fixedMap[key] ?? fixedMap[item.index]);
+        if (fixed) kmByIndex[key] = fixed;
+      }
+      saveCheckpoint(jobDir, {
+        ...buildPublicJobSnapshot(job),
+        customDirection: job.customDirection,
+        explicitOutputName: job.explicitOutputName,
+        chunkSize: job.chunkSize,
+        kmByIndex,
+      });
+    }
+
+    report = verifyTranslatedCues(srcCues, kmByIndex);
+  }
+
+  return report;
+}
+
+async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, outputDir, callOptions }) {
+  const controller = new AbortController();
+  jobAbortControllers.set(job.id, controller);
+  const signal = controller.signal;
+
+  const persistState = () => {
+    saveCheckpoint(jobDir, {
+      ...buildPublicJobSnapshot(job),
+      customDirection: job.customDirection,
+      explicitOutputName: job.explicitOutputName,
+      chunkSize: job.chunkSize,
+      kmByIndex,
+    });
+  };
+
+  try {
+    // ── STAGE 1: Deep Story Analysis & Glossary Lock ──
+    if (!job.storyProfile) {
+      job.stageCode = 'analyzing';
+      job.stage = '1/3 កំពុងវិភាគសាច់រឿង ប្រភេទរឿង តួអង្គ & Glossary...';
+      job.progress = 5;
+      appendJobLog(job, `🧠 [Stage 1] វិភាគសាច់រឿងទាំងមូល (${srcCues.length} ឃ្លា)...`);
+      persistState();
+
+      const profilePrompt = buildStoryProfilePrompt({
+        fileName: job.sourceFileName,
+        cues: srcCues,
+        customDirection: job.customDirection,
+      });
+      const profileRes = await callAiJsonWithCascade({
+        prompt: profilePrompt,
+        systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+        ...callOptions,
+        temperature: 0.3,
+        abortSignal: signal,
+        onLog: (msg) => appendJobLog(job, msg),
+      });
+
+      job.usedProvider = profileRes.provider;
+      job.usedModel = profileRes.model;
+      job.storyProfile = normalizeStoryProfile(profileRes.data, job.sourceFileName);
+      if (!job.explicitOutputName && job.storyProfile.storySlugEn) {
+        job.outputFileName = sanitizeOutputFileName(job.storyProfile.storySlugEn, 'KhmerDrama');
+      }
+      job.progress = 12;
+      appendJobLog(
+        job,
+        `✅ ស្គាល់សាច់រឿងហើយ: [${job.storyProfile.primaryGenre}] ${job.storyProfile.storyTitleKm} • តួអង្គ ${job.storyProfile.castVoiceSheet.length} • Glossary ${job.storyProfile.lockedGlossary.length} • Homophones ${job.storyProfile.asrHomophones.length}`
+      );
+      persistState();
+    } else {
+      appendJobLog(job, `♻️ បន្តពី Checkpoint — ប្រើ Story Profile & Glossary ដើម (${job.completedCues}/${job.totalCues} ឃ្លា)`);
+    }
+
+    // ── STAGE 2: Context-Aware Chunk Translation (Resumable & Adaptive Concurrency) ──
+    job.stageCode = 'translating';
+    const secMap = getSecondaryCueMap(secondaryCues);
+    const chunks = [];
+    for (let i = 0; i < srcCues.length; i += job.chunkSize) {
+      const slice = srcCues.slice(i, i + job.chunkSize).map((c) => {
+        const alt = secMap.get(c.index);
+        return {
+          index: c.index,
+          durationSec: c.durationSec,
+          zh: c.text,
+          altZh: alt && alt !== c.text ? alt : null,
+        };
+      });
+      chunks.push(slice);
+    }
+    job.totalChunks = chunks.length;
+
+    const pendingChunks = [];
+    let alreadyDoneChunks = 0;
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+      const missingInChunk = chunks[cIdx].filter((it) => !kmByIndex[String(it.index)]);
+      if (missingInChunk.length === 0) {
+        alreadyDoneChunks++;
+      } else {
+        pendingChunks.push({ chunkNum: cIdx + 1, items: missingInChunk });
+      }
+    }
+    job.completedChunks = alreadyDoneChunks;
+    job.completedCues = Object.keys(kmByIndex).filter((k) => Boolean(kmByIndex[k])).length;
+
+    const concurrency = callOptions.mockClient ? 1 : (srcCues.length > 300 ? 3 : 2);
+    let cursor = 0;
+    const worker = async (workerIdx) => {
+      if (workerIdx > 0 && !callOptions.mockClient) {
+        await sleepWithAbort(350 * workerIdx, signal);
+      }
+      while (cursor < pendingChunks.length) {
+        if (signal.aborted) {
+          const abortErr = new Error('Translation job cancelled');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        const task = pendingChunks[cursor++];
+        const rangeLabel = `${task.items[0].index}-${task.items[task.items.length - 1].index}`;
+        job.stage = `2/3 កំពុងបកប្រែ Chunk ${job.completedChunks + 1}/${job.totalChunks} (ឃ្លា ${job.completedCues}/${job.totalCues})...`;
+
+        await translateBatchWithSubSplit({
+          job,
+          batchItems: task.items,
+          srcCues,
+          kmByIndex,
+          signal,
+          callOptions,
+        });
+
+        job.completedChunks++;
+        job.completedCues = Object.keys(kmByIndex).filter((k) => Boolean(kmByIndex[k])).length;
+        const pct = 12 + Math.round((job.completedCues / Math.max(1, job.totalCues)) * 74);
+        job.progress = Math.min(86, pct);
+        job.stage = `2/3 បកប្រែបាន ${job.completedCues}/${job.totalCues} ឃ្លា (${job.completedChunks}/${job.totalChunks} chunks)`;
+        appendJobLog(job, `✓ Chunk ${task.chunkNum}/${job.totalChunks} (ឃ្លា ${rangeLabel}) រួចរាល់ [${job.usedProvider}/${job.usedModel}]`);
+        persistState();
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, Math.max(1, pendingChunks.length)) }, (_, wIdx) => worker(wIdx))
+    );
+
+    // ── STAGE 3: Full Studio Quality Gate + Auto-Repair ──
+    job.stageCode = 'verifying';
+    job.stage = '3/3 កំពុងផ្ទៀងផ្ទាត់គុណភាព verify_srt_khmer & Edge TTS...';
+    job.progress = 88;
+    appendJobLog(job, `🛡️ [Stage 3] ផ្ទៀងផ្ទាត់គុណភាពទាំង ${srcCues.length} ឃ្លា (verify_srt_khmer + translationQuality)...`);
+
+    const report = await runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions, jobDir });
+    job.verificationReport = {
+      passed: report.passed,
+      totalCues: report.totalCues,
+      cleanCues: report.cleanCues,
+      errorCount: report.errorCount,
+      warningCount: report.warningCount,
+      sampleErrors: report.errors.slice(0, 15),
+      sampleWarnings: report.warnings.slice(0, 15),
+    };
+
+    // ── STAGE 4: Write Clean UTF-8 (No BOM) LF .km.srt to SRT-KHMER/ ──
+    ensureDirSync(outputDir);
+    const outPath = path.join(outputDir, job.outputFileName);
+    const srtContent = buildKhmerSrtText(srcCues, kmByIndex);
+    const tmpOut = `${outPath}.tmp`;
+    fs.writeFileSync(tmpOut, srtContent, { encoding: 'utf8' });
+    fs.renameSync(tmpOut, outPath);
+
+    job.status = 'completed';
+    job.stageCode = 'completed';
+    job.progress = 100;
+    job.completedCues = srcCues.length;
+    job.stage = report.passed
+      ? `✅ រួចរាល់ 100%! ${report.cleanCues}/${report.totalCues} ឃ្លា (0 Errors · ${report.warningCount} Warnings)`
+      : `⚠️ បកប្រែរួចរាល់ ${report.cleanCues}/${report.totalCues} ឃ្លា (សល់ ${report.errorCount} errors)`;
+    appendJobLog(
+      job,
+      `🎉 រក្សាទុកជោគជ័យ: SRT-KHMER/${job.outputFileName} (${Buffer.byteLength(srtContent, 'utf8')} bytes | Errors: ${report.errorCount} | Warnings: ${report.warningCount})`
+    );
+    persistState();
+  } catch (err) {
+    const cancelled = Boolean(signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR');
+    job.status = cancelled ? 'cancelled' : 'failed';
+    job.stageCode = cancelled ? 'cancelled' : 'failed';
+    job.error = cancelled ? null : (err?.message || 'SRT translation failed');
+    job.stage = cancelled
+      ? `🛑 បានបញ្ឈប់នៅ ${job.completedCues}/${job.totalCues} ឃ្លា (អាចចុច បន្ត បាន)`
+      : `❌ បរាជ័យ: ${job.error}`;
+    appendJobLog(job, cancelled ? '🛑 បានបញ្ឈប់ដោយអ្នកប្រើប្រាស់ — រក្សាទុក Checkpoint រួចរាល់!' : `❌ Error: ${job.error}`);
+    persistState();
+  } finally {
+    jobAbortControllers.delete(job.id);
+  }
+}
+
+function hydrateJobsFromDisk(jobsDir = DEFAULT_JOBS_DIR) {
+  if (!fs.existsSync(jobsDir)) return;
+  try {
+    const entries = fs.readdirSync(jobsDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isDirectory() || activeJobs.has(ent.name)) continue;
+      const cpPath = path.join(jobsDir, ent.name, 'checkpoint.json');
+      if (!fs.existsSync(cpPath)) continue;
+      try {
+        const cp = JSON.parse(fs.readFileSync(cpPath, 'utf8'));
+        if (!cp?.id) continue;
+        // If server restarted while job was running, mark cleanly as cancelled (resumable!)
+        if (cp.status === 'running') {
+          cp.status = 'cancelled';
+          cp.stageCode = 'cancelled';
+          cp.stage = `🛑 បានផ្អាកដោយ Server Restart (${cp.completedCues || 0}/${cp.totalCues || 0} ឃ្លា — អាចចុច បន្ត បាន)`;
+        }
+        activeJobs.set(cp.id, cp);
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
+  const {
+    primarySrtContent,
+    primaryFileName = 'subtitle.srt',
+    secondarySrtContent = null,
+    outputFileName = '',
+    provider = 'auto',
+    modelName = null,
+    apiKey = null,
+    customDirection = '',
+    chunkSize = 55,
+  } = params;
+
+  const jobsDir = runtimeOpts.jobsDir || DEFAULT_JOBS_DIR;
+  const outputDir = runtimeOpts.outputDir || DEFAULT_SRT_KHMER_DIR;
+  const mockClient = runtimeOpts.mockClient || null;
+
+  const selection = selectBestSourceSrt(primarySrtContent, secondarySrtContent);
+  if (!selection.base || selection.base.totalCues === 0) {
+    const err = new Error('មិនអាចអាន File .srt បានទេ — សូមពិនិត្យ timecode និងទម្រង់ .srt!');
+    err.status = 400;
+    throw err;
+  }
+
+  const safeChunkSize = Math.max(20, Math.min(100, Number(chunkSize) || 55));
+  const jobId = `srt_${Date.now()}_${uuidv4().slice(0, 8)}`;
+  const explicitOutputName = Boolean(String(outputFileName || '').trim());
+  const resolvedOutName = sanitizeOutputFileName(outputFileName || primaryFileName, 'KhmerDrama');
+
+  const job = {
+    id: jobId,
+    status: 'running',
+    stageCode: 'queued',
+    stage: 'កំពុងរៀបចំឯកសារ .srt...',
+    progress: 1,
+    sourceFileName: path.basename(String(primaryFileName || 'subtitle.srt')),
+    outputFileName: resolvedOutName,
+    explicitOutputName,
+    provider: String(provider || 'auto').toLowerCase(),
+    usedProvider: null,
+    usedModel: null,
+    customDirection: String(customDirection || '').trim(),
+    chunkSize: safeChunkSize,
+    totalCues: selection.base.totalCues,
+    completedCues: 0,
+    totalChunks: Math.ceil(selection.base.totalCues / safeChunkSize),
+    completedChunks: 0,
+    totalDurationSec: selection.base.totalDurationSec,
+    storyProfile: null,
+    verificationReport: null,
+    error: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    logs: [
+      {
+        ts: Date.now(),
+        text: `📄 ផ្ទុក .srt ជោគជ័យ: ${selection.base.totalCues} ឃ្លា (${selection.comparisonNote})`,
+      },
+    ],
+  };
+
+  const jobDir = path.join(jobsDir, jobId);
+  ensureDirSync(jobDir);
+  fs.writeFileSync(
+    path.join(jobDir, 'source.json'),
+    JSON.stringify({
+      srcCues: selection.base.cues,
+      secondaryCues: selection.secondary?.cues || null,
+    }),
+    'utf8'
+  );
+
+  const kmByIndex = {};
+  activeJobs.set(jobId, job);
+
+  const promise = runJobPipeline(job, {
+    srcCues: selection.base.cues,
+    secondaryCues: selection.secondary?.cues || null,
+    kmByIndex,
+    jobDir,
+    outputDir,
+    callOptions: { provider: job.provider, modelName, apiKey, mockClient },
+  });
+
+  return {
+    job: buildPublicJobSnapshot(job),
+    donePromise: promise,
+  };
+}
+
+function resumeSrtTranslationJob(jobId, overrides = {}, runtimeOpts = {}) {
+  const jobsDir = runtimeOpts.jobsDir || DEFAULT_JOBS_DIR;
+  const outputDir = runtimeOpts.outputDir || DEFAULT_SRT_KHMER_DIR;
+  const mockClient = runtimeOpts.mockClient || null;
+
+  hydrateJobsFromDisk(jobsDir);
+  const jobDir = path.join(jobsDir, String(jobId || ''));
+  const cpPath = path.join(jobDir, 'checkpoint.json');
+  const srcPath = path.join(jobDir, 'source.json');
+  if (!fs.existsSync(cpPath) || !fs.existsSync(srcPath)) {
+    const err = new Error(`រកមិនឃើញ Checkpoint សម្រាប់ Job "${jobId}" ទេ`);
+    err.status = 404;
+    throw err;
+  }
+
+  const existing = activeJobs.get(jobId);
+  if (existing && existing.status === 'running') {
+    return { job: buildPublicJobSnapshot(existing), donePromise: null };
+  }
+
+  const cp = JSON.parse(fs.readFileSync(cpPath, 'utf8'));
+  const srcBundle = JSON.parse(fs.readFileSync(srcPath, 'utf8'));
+  const kmByIndex = cp.kmByIndex && typeof cp.kmByIndex === 'object' ? { ...cp.kmByIndex } : {};
+
+  const job = {
+    ...cp,
+    status: 'running',
+    stageCode: 'resuming',
+    stage: `♻️ កំពុងបន្តបកប្រែពីឃ្លា ${Object.keys(kmByIndex).length}/${cp.totalCues}...`,
+    provider: overrides.provider || cp.provider || 'auto',
+    error: null,
+    updatedAt: Date.now(),
+    logs: Array.isArray(cp.logs) ? cp.logs : [],
+  };
+  delete job.kmByIndex;
+  activeJobs.set(jobId, job);
+
+  const promise = runJobPipeline(job, {
+    srcCues: srcBundle.srcCues || [],
+    secondaryCues: srcBundle.secondaryCues || null,
+    kmByIndex,
+    jobDir,
+    outputDir,
+    callOptions: {
+      provider: job.provider,
+      modelName: overrides.modelName || null,
+      apiKey: overrides.apiKey || null,
+      mockClient,
+    },
+  });
+
+  return {
+    job: buildPublicJobSnapshot(job),
+    donePromise: promise,
+  };
+}
+
+function cancelSrtTranslationJob(jobId) {
+  const controller = jobAbortControllers.get(jobId);
+  if (controller) controller.abort();
+  const job = activeJobs.get(jobId);
+  if (!job) return null;
+  if (job.status === 'running') {
+    job.stage = '🛑 កំពុងបញ្ឈប់ និងរក្សាទុក Checkpoint...';
+  }
+  return buildPublicJobSnapshot(job);
+}
+
+function getSrtTranslationJob(jobId, jobsDir = DEFAULT_JOBS_DIR) {
+  hydrateJobsFromDisk(jobsDir);
+  const job = activeJobs.get(jobId);
+  return job ? buildPublicJobSnapshot(job) : null;
+}
+
+function listSrtTranslationJobs(jobsDir = DEFAULT_JOBS_DIR) {
+  hydrateJobsFromDisk(jobsDir);
+  return [...activeJobs.values()]
+    .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))
+    .slice(0, 20)
+    .map(buildPublicJobSnapshot);
+}
+
+function listGeneratedKhmerSrts(outputDir = DEFAULT_SRT_KHMER_DIR) {
+  if (!fs.existsSync(outputDir)) return [];
+  try {
+    return fs.readdirSync(outputDir, { withFileTypes: true })
+      .filter((ent) => ent.isFile() && /\.srt$/i.test(ent.name))
+      .map((ent) => {
+        const full = path.join(outputDir, ent.name);
+        const st = fs.statSync(full);
+        return {
+          fileName: ent.name,
+          relativePath: `SRT-KHMER/${ent.name}`,
+          sizeBytes: st.size,
+          updatedAt: st.mtimeMs,
+        };
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  } catch (_) {
+    return [];
+  }
+}
+
+module.exports = {
+  DEFAULT_SRT_KHMER_DIR,
+  sanitizeOutputFileName,
+  startSrtTranslationJob,
+  resumeSrtTranslationJob,
+  cancelSrtTranslationJob,
+  getSrtTranslationJob,
+  listSrtTranslationJobs,
+  listGeneratedKhmerSrts,
+};

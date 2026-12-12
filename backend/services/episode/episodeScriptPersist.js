@@ -394,6 +394,18 @@ async function persistEpisodeScriptData({
       );
     }
 
+    // Preserve existing cross-episode speaker map from series-data.json before merging new episode speakers
+    if (!freshSeries.seriesSpeakerMap) {
+      try {
+        const existingSeriesData = JSON.parse(await fsp.readFile(path.join(seriesDir, 'series-data.json'), 'utf8'));
+        if (existingSeriesData?.seriesSpeakerMap && typeof existingSeriesData.seriesSpeakerMap === 'object') {
+          freshSeries.seriesSpeakerMap = existingSeriesData.seriesSpeakerMap;
+        }
+      } catch (err) {
+        if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
+      }
+    }
+
     const targetManifestEp = freshSeries.episodes.find(
       (e) => sanitizeEpisodeId(e.id) === cleanEpisode || String(e.id) === String(episodeId)
     );

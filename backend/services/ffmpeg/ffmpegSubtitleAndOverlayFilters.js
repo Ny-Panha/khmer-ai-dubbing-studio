@@ -122,7 +122,6 @@ function generateKhmerAssSubtitleFile({
   let effMarginV = marginV;
 
   const isAntiTheftActive = Boolean(antiTheft && (antiTheft.enabled || antiTheft.enableAntiTheft));
-  const marqueePos = antiTheft?.marqueePosition || antiTheft?.position || "bottom";
 
   // កំណត់គម្លាតស្វ័យប្រវត្តិតាមទម្រង់វីដេអូ ឱ្យត្រូវគ្នា 1:1 ជាមួយ Live Preview (bottom: 7.5% និង 36.5% letterbox)
   if (aspectRatio === "9:16") {
@@ -143,7 +142,6 @@ function generateKhmerAssSubtitleFile({
 
   const primaryAssColor = hexToAssColor(textColor, "00");
   let outlineAssColor = hexToAssColor(outlineColor, "00");
-  const shadowAssColor = "&H80000000";
 
   let borderStyle = 3;
   let outlineWidth = aspectRatio === "9:16" ? 12 : 10;

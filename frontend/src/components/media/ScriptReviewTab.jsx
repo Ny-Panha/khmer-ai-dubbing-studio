@@ -2,7 +2,7 @@ import React from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Search, X, Play, Pause, RefreshCw, Trash2, Subtitles, AlertCircle, AlertTriangle,
-  User, UserCheck, Volume2, Sparkles, Languages, CheckCircle2,
+  User, UserCheck, Volume2, Sparkles, CheckCircle2,
   Loader2, MessageSquare, Wrench
 } from 'lucide-react';
 import { parseTimeToSeconds } from '../../utils/timestampUtils';
@@ -15,6 +15,7 @@ import {
   fetchJobsListApi,
 } from '../../services/api';
 import { subscribeToJobProgress, subscribeToStepProgress } from '../../services/stepProgressStream';
+import { useOptionalSharedJobQueue } from '../../context/jobQueueStore';
 import {
   findRepeatedJunkKhmerSet,
   isSegmentTextBroken,
@@ -35,6 +36,13 @@ function DebouncedScriptTextarea({ value, onChange, onBlur, placeholder, classNa
       committedRef.current = value || '';
     }
   }, [value]);
+
+  React.useEffect(() => () => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
 
   const commit = (val) => {
     if (val === committedRef.current) return;
@@ -108,7 +116,6 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
   const isNonSpeech = shouldSkipNonSpeechTts(seg);
   const isTextEmpty = isSegmentTextBroken(seg, repeatedJunkSet);
   const isVoiceBroken = !isTextEmpty && isSegmentVoiceBroken(seg, { repeatedJunkSet });
-  const isReviewNeeded = Boolean(seg.reviewNeeded || seg.uncertainOcr || seg.ocrDisagreement || isTextEmpty || isVoiceBroken);
 
   const handleTranslateLine = async (e) => {
     e.stopPropagation();
@@ -434,11 +441,8 @@ function ScriptReviewTab({
   episodeId = null,
   apiKey = null,
   onRefreshSeries = null,
-  handleBridgeGaps,
-  handleAddSegment,
   searchQuery,
   setSearchQuery,
-  speakerRegistry,
   filteredSegments = [],
   selectedSegmentId,
   onSelectSegment,
@@ -468,7 +472,12 @@ function ScriptReviewTab({
     [episodeId, scriptData]
   );
 
+  const sharedJobQueue = useOptionalSharedJobQueue();
+  const sharedJobsRef = React.useRef(sharedJobQueue);
+  sharedJobsRef.current = sharedJobQueue;
+
   // Reset status banner & filter mode when switching episodes, then auto-reattach any active repair job
+  // P1-FE-4: Read active jobs from shared SSE JobQueueContext in 0ms instead of firing GET /api/jobs on every switch.
   React.useEffect(() => {
     setFilterMode('all');
     setRepairStatusBanner(null);
@@ -477,19 +486,31 @@ function ScriptReviewTab({
     setIsRepairingEpisode(false);
 
     if (!seriesId || !episodeId) return undefined;
+    const findActiveRepair = (jobs) => (Array.isArray(jobs) ? jobs : []).find(
+      (j) =>
+        (j.mode === 'repair_broken' || j.config?.isRepairBroken === true) &&
+        String(j.seriesId) === String(seriesId) &&
+        String(j.episodeId) === String(episodeId) &&
+        ['running', 'queued', 'recovering'].includes(j.status)
+    );
+
+    const ctx = sharedJobsRef.current;
+    if (ctx && !ctx.isLoading) {
+      const activeRepair = findActiveRepair(ctx.jobs);
+      if (activeRepair && (activeRepair.jobId || activeRepair.id)) {
+        setRepairJobId(activeRepair.jobId || activeRepair.id);
+        setIsRepairingEpisode(true);
+        setRepairProgressText(activeRepair.stageMessage || '');
+      }
+      return undefined;
+    }
+
     let cancelled = false;
     (async () => {
       try {
         const listRes = await fetchJobsListApi({ filter: 'active' });
         if (cancelled) return;
-        const jobs = Array.isArray(listRes?.jobs) ? listRes.jobs : [];
-        const activeRepair = jobs.find(
-          (j) =>
-            (j.mode === 'repair_broken' || j.config?.isRepairBroken === true) &&
-            String(j.seriesId) === String(seriesId) &&
-            String(j.episodeId) === String(episodeId) &&
-            ['running', 'queued', 'recovering'].includes(j.status)
-        );
+        const activeRepair = findActiveRepair(listRes?.jobs);
         if (activeRepair && (activeRepair.jobId || activeRepair.id)) {
           setRepairJobId(activeRepair.jobId || activeRepair.id);
           setIsRepairingEpisode(true);

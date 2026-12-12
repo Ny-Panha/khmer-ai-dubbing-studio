@@ -61,6 +61,48 @@ test('streams source and proxy MP4 ranges without cache validators', async (t) =
     });
     assert.equal(revalidatedRange.status, 206);
     assert.equal((await revalidatedRange.arrayBuffer()).byteLength, 16);
-  }
 
+    // P0-BE-2: Inverted Range (end < start) must return HTTP 416 without crashing or hanging
+    const invertedRange = await fetch(url, {
+      headers: { Range: 'bytes=500-100' },
+    });
+    assert.equal(invertedRange.status, 416);
+    assert.equal(invertedRange.headers.get('content-range'), `bytes */${fileContent.byteLength}`);
+  }
+});
+
+test('returns HTTP 304 Not Modified for non-range immutable MP3 with matching If-None-Match (P1-BE-5)', async (t) => {
+  const tempDir = path.join(uploadsDir, `test_media_304_${Date.now()}`);
+  const server = express().use(mediaStream).listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const mp3File = path.join(tempDir, 'ep_1_seg_7_km-KH-PisethNeural_voice_deadbeef.mp3');
+  const mp3Bytes = Buffer.alloc(1024, 0x55);
+
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.promises.rm(tempDir, { recursive: true, force: true });
+  });
+
+  await fs.promises.mkdir(tempDir, { recursive: true });
+  await fs.promises.writeFile(mp3File, mp3Bytes);
+
+  const url = `${baseUrl}/${path.relative(uploadsDir, mp3File).replace(/\\/g, '/')}`;
+  const first = await fetch(url);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  const etag = first.headers.get('etag');
+  assert.ok(etag && etag.length > 0, 'Non-streamed MP3 must include ETag');
+  assert.equal((await first.arrayBuffer()).byteLength, mp3Bytes.byteLength);
+
+  // Matching If-None-Match returns 304 with empty body
+  const second = await fetch(url, { headers: { 'If-None-Match': etag } });
+  assert.equal(second.status, 304);
+  assert.equal(second.headers.get('etag'), etag);
+  assert.equal((await second.arrayBuffer()).byteLength, 0);
+
+  // Mismatched If-None-Match returns full 200
+  const third = await fetch(url, { headers: { 'If-None-Match': '"different-etag"' } });
+  assert.equal(third.status, 200);
+  assert.equal((await third.arrayBuffer()).byteLength, mp3Bytes.byteLength);
 });

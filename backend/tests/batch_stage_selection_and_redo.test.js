@@ -527,4 +527,8 @@ test('5. Batch Studio UI components wire unified 5-tab toolbar, selection button
   // useDubbingFeature Done counter matches useEpisodeSelection (checks totalBrokenCount, not textBrokenCount only)
   const dubbingFeature = fs.readFileSync(path.join(FRONTEND_SRC, 'features', 'dubbing-runner', 'useDubbingFeature.js'), 'utf8');
   assert.match(dubbingFeature, /const isEpisodeDone = useCallback\(\(ep\) => \{[\s\S]*?totalBrokenCount/);
+
+  // Batch Gender Scan 1-by-1 stays enabled while Stage 4 Clean BGM runs (not gated by global redoDisabled)
+  assert.match(focusBar, /const rescanGenderDisabled = !actionTargets\.canRedo \|\| isGenderScanBlocked;/);
+  assert.match(focusBar, /data-testid="top-btn-rescan-gender-batch"[\s\S]*?disabled=\{rescanGenderDisabled\}/);
 });

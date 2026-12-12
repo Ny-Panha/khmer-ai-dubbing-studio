@@ -23,12 +23,11 @@ const {
   resetEpisodeState,
   applyScopedVideoEditSettings,
 } = require("../services/episodeService");
-const { readGlobalVideoEditSettings } = require("../services/globalLogoSettingsService");
 const { normalizeCustomOcrRegion } = require("../services/ocr/ocrRoiResolver");
 
 const router = express.Router();
-const episodeEtags = new WeakMap();
-const { createHash } = require("node:crypto");
+const waveformPeaksLocks = new Map();
+const { createHash, randomBytes } = require("node:crypto");
 const proxyPreview = require("../services/proxyPreviewService");
 const sourceProxy = require("../services/sourceProxyService");
 const { getSeriesListSummaryCached, invalidateSeriesListCache } = require("../services/seriesListCache");
@@ -565,16 +564,51 @@ router.get("/:seriesId", async (req, res) => {
 
 router.get("/:seriesId/episodes/:episodeId", async (req, res) => {
   try {
+    const cleanSeries = sanitizeProjectName(req.params.seriesId);
+    const cleanEp = sanitizeEpisodeId(req.params.episodeId);
+    const seriesDir = path.join(uploadsDir, "projects", cleanSeries);
+    const epDir = path.join(seriesDir, "episodes", cleanEp);
+
+    const safeStatStamp = async (targetPath) => {
+      try {
+        const st = await fs.promises.stat(targetPath);
+        return `${st.mtimeMs}:${st.size}`;
+      } catch (_err) {
+        return "0:0";
+      }
+    };
+
+    const [seriesStamp, epDataStamp, audioDirStamp] = await Promise.all([
+      safeStatStamp(path.join(seriesDir, "series.json")),
+      safeStatStamp(path.join(epDir, "episode-data.json")),
+      safeStatStamp(path.join(epDir, "audio")),
+    ]);
+
+    const statEtag = 'W/"' + createHash("sha1")
+      .update(`ep:${cleanSeries}:${cleanEp}:${seriesStamp}:${epDataStamp}:${audioDirStamp}`)
+      .digest("base64url") + '"';
+
+    if (seriesStamp !== "0:0" && req.get("If-None-Match") === statEtag) {
+      res.set("ETag", statEtag);
+      res.set("Cache-Control", "no-cache");
+      return res.status(304).end();
+    }
+
     const episode = await readEpisodeMetadataAsync(req.params.seriesId, req.params.episodeId);
     if (!episode) return res.status(404).json({ success: false, error: "Episode not found" });
-    let etag = episodeEtags.get(episode);
-    if (!etag) {
-      etag = '"' + createHash("sha256").update(JSON.stringify(episode)).digest("base64url") + '"';
-      episodeEtags.set(episode, etag);
-    }
-    res.set("ETag", etag);
-    if (req.get("If-None-Match") === etag) return res.status(304).end();
-    await sendOptimizedJson(req, res, { success: true, episode });
+
+    // Recompute stat ETag only if hydration modified episode-data.json on disk
+    const postEpDataStamp = await safeStatStamp(path.join(epDir, "episode-data.json"));
+    const finalEtag = postEpDataStamp === epDataStamp
+      ? statEtag
+      : ('W/"' + createHash("sha1")
+          .update(`ep:${cleanSeries}:${cleanEp}:${seriesStamp}:${postEpDataStamp}:${audioDirStamp}`)
+          .digest("base64url") + '"');
+
+    await sendOptimizedJson(req, res, { success: true, episode }, {
+      etag: finalEtag,
+      cacheKey: `episode::${cleanSeries}::${cleanEp}`,
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -617,39 +651,55 @@ router.route("/:seriesId/episodes/:episodeId/waveform-peaks")
         return res.status(400).json({ success: false, error: "peaks map required" });
       }
       const peaksPath = path.join(epDir, "waveform-peaks.json");
-      let merged = {};
-      try {
-        const existing = JSON.parse(await fs.promises.readFile(peaksPath, "utf8"));
-        if (existing && typeof existing === "object" && !Array.isArray(existing)) merged = existing;
-      } catch (err) {
-        if (err.code !== "ENOENT" && !(err instanceof SyntaxError)) throw err;
-      }
-      let added = 0;
-      for (const [k, vals] of Object.entries(incoming)) {
-        if (typeof k !== "string" || k.length > 400 || !Array.isArray(vals) || vals.length === 0) continue;
-        merged[k] = vals.slice(0, 256).map((n) => Math.max(0, Math.min(100, Math.round(Number(n) || 0))));
-        added++;
-      }
-      const keys = Object.keys(merged);
-      if (keys.length > 400) {
-        for (const oldKey of keys.slice(0, keys.length - 400)) {
-          delete merged[oldKey];
-        }
-      }
-      if (added > 0) {
-        const tmpPath = `${peaksPath}.tmp_${process.pid}_${Date.now()}`;
-        await fs.promises.writeFile(tmpPath, JSON.stringify(merged), "utf8");
+      const lockKey = `${cleanSeries}:${cleanEp}`;
+      const prevLock = waveformPeaksLocks.get(lockKey) || Promise.resolve();
+      const writeTask = prevLock.then(async () => {
+        let merged = {};
         try {
-          await fs.promises.rename(tmpPath, peaksPath);
-        } catch (renameErr) {
-          try {
-            await fs.promises.copyFile(tmpPath, peaksPath);
-            await fs.promises.unlink(tmpPath);
-          } catch (copyErr) {
-            try { await fs.promises.unlink(tmpPath); } catch (_) {}
-            copyErr.cause = renameErr;
-            throw copyErr;
+          const existing = JSON.parse(await fs.promises.readFile(peaksPath, "utf8"));
+          if (existing && typeof existing === "object" && !Array.isArray(existing)) merged = existing;
+        } catch (err) {
+          if (err.code !== "ENOENT" && !(err instanceof SyntaxError)) throw err;
+        }
+        let added = 0;
+        for (const [k, vals] of Object.entries(incoming)) {
+          if (typeof k !== "string" || k.length > 400 || !Array.isArray(vals) || vals.length === 0) continue;
+          merged[k] = vals.slice(0, 256).map((n) => Math.max(0, Math.min(100, Math.round(Number(n) || 0))));
+          added++;
+        }
+        const keys = Object.keys(merged);
+        if (keys.length > 400) {
+          for (const oldKey of keys.slice(0, keys.length - 400)) {
+            delete merged[oldKey];
           }
+        }
+        if (added > 0) {
+          const rand = randomBytes(4).toString("hex");
+          const tmpPath = `${peaksPath}.tmp_${process.pid}_${Date.now()}_${rand}`;
+          await fs.promises.writeFile(tmpPath, JSON.stringify(merged), "utf8");
+          try {
+            await fs.promises.rename(tmpPath, peaksPath);
+          } catch (renameErr) {
+            try {
+              await fs.promises.copyFile(tmpPath, peaksPath);
+              await fs.promises.unlink(tmpPath);
+            } catch (copyErr) {
+              try { await fs.promises.unlink(tmpPath); } catch (_) {}
+              copyErr.cause = renameErr;
+              throw copyErr;
+            }
+          }
+        }
+        return added;
+      });
+      const tail = writeTask.then(() => undefined, () => undefined);
+      waveformPeaksLocks.set(lockKey, tail);
+      let added;
+      try {
+        added = await writeTask;
+      } finally {
+        if (waveformPeaksLocks.get(lockKey) === tail) {
+          waveformPeaksLocks.delete(lockKey);
         }
       }
       return res.json({ success: true, saved: added });

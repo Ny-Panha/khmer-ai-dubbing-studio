@@ -245,7 +245,6 @@ export function useVideoPlayback({
     }
   };
 
-  const lastStateUpdateTimeRef = useRef(0);
   const activeClipIdxRef = useRef(0);
 
   const handleTimeUpdate = (explicitMediaTime) => {

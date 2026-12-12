@@ -519,7 +519,13 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
       ? deps.checkAudioFileFn
       : buildDiskAudioChecker(epDirInfo.audioDir, baseUploadsDir);
 
+  const getRepairSegKey = (seg, fallbackIdx) =>
+    seg?._uid ? `uid:${seg._uid}` : `id:${String(seg?.id ?? seg?.segmentId ?? fallbackIdx)}`;
   const rawWorkingSegments = targetEp.scriptData.segments.map((s) => ({ ...s }));
+  const initialSegSnapshots = new Map(
+    rawWorkingSegments.map((s, idx) => [getRepairSegKey(s, idx), JSON.stringify(s)])
+  );
+  const droppedSegKeys = new Set();
   const rawInitialScan = scanEpisodeBrokenSegments(
     { id: episodeId, scriptData: { segments: rawWorkingSegments } },
     { checkAudioFileFn }
@@ -530,9 +536,11 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
   let workingSegments = [];
   let droppedJunkCount = 0;
   if (allowHallucinationAutoDrop) {
-    for (const seg of rawWorkingSegments) {
+    for (let rawIdx = 0; rawIdx < rawWorkingSegments.length; rawIdx++) {
+      const seg = rawWorkingSegments[rawIdx];
       if (isNonChineseAsrHallucination(seg)) {
         droppedJunkCount += 1;
+        droppedSegKeys.add(getRepairSegKey(seg, rawIdx));
       } else {
         workingSegments.push(seg);
       }
@@ -1121,9 +1129,20 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
               (freshSeries) => {
                 const ep = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
                 if (!ep || !ep.scriptData) return false;
-                ep.scriptData.segments = workingSegments;
-                ep.scriptData.hasScript = workingSegments.length > 0;
-                ep.scriptData.totalSegments = workingSegments.length;
+                const changedByKey = new Map();
+                workingSegments.forEach((seg, idx) => {
+                  const key = getRepairSegKey(seg, idx);
+                  if (initialSegSnapshots.get(key) !== JSON.stringify(seg)) {
+                    changedByKey.set(key, seg);
+                  }
+                });
+                const freshSegs = Array.isArray(ep.scriptData.segments) ? ep.scriptData.segments : [];
+                const mergedSegs = freshSegs
+                  .filter((s, idx) => !droppedSegKeys.has(getRepairSegKey(s, idx)))
+                  .map((s, idx) => changedByKey.get(getRepairSegKey(s, idx)) || s);
+                ep.scriptData.segments = mergedSegs;
+                ep.scriptData.hasScript = mergedSegs.length > 0;
+                ep.scriptData.totalSegments = mergedSegs.length;
                 ep.scriptData.updatedAt = Date.now();
                 ep.audioOutdated = true;
                 ep.lastModified = Date.now();
@@ -1384,9 +1403,20 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
         (freshSeries) => {
           const ep = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
           if (!ep || !ep.scriptData) return false;
-          ep.scriptData.segments = workingSegments;
-          ep.scriptData.hasScript = workingSegments.length > 0;
-          ep.scriptData.totalSegments = workingSegments.length;
+          const changedByKey = new Map();
+          workingSegments.forEach((seg, idx) => {
+            const key = getRepairSegKey(seg, idx);
+            if (initialSegSnapshots.get(key) !== JSON.stringify(seg)) {
+              changedByKey.set(key, seg);
+            }
+          });
+          const freshSegs = Array.isArray(ep.scriptData.segments) ? ep.scriptData.segments : [];
+          const mergedSegs = freshSegs
+            .filter((s, idx) => !droppedSegKeys.has(getRepairSegKey(s, idx)))
+            .map((s, idx) => changedByKey.get(getRepairSegKey(s, idx)) || s);
+          ep.scriptData.segments = mergedSegs;
+          ep.scriptData.hasScript = mergedSegs.length > 0;
+          ep.scriptData.totalSegments = mergedSegs.length;
           ep.scriptData.updatedAt = Date.now();
           ep.lastModified = Date.now();
 

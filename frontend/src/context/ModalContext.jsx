@@ -21,6 +21,7 @@ export function normalizeStudioRoute(rawPath) {
 
   if (cleaned === '/' || cleaned === '/home') return '/home';
   if (cleaned === '/download' || cleaned === '/studio/download') return '/download';
+  if (cleaned === '/srt-translator' || cleaned === '/srt' || cleaned === '/studio/srt-translator') return '/srt-translator';
   if (cleaned === '/studio') return '/studio';
   if (cleaned === '/batch' || cleaned === '/studio/batch') return '/batch';
   if (cleaned === '/quota' || cleaned === '/keys' || cleaned === '/studio/quota') return '/quota';
@@ -38,6 +39,7 @@ const DEFAULT_MODAL_CONTEXT = Object.freeze({
   currentRoute: '/studio',
   isHomeRoute: false,
   isDownloadRoute: false,
+  isSrtTranslatorRoute: false,
   navigateToRoute: NOOP,
   showJobDashboard: false,
   setShowJobDashboard: NOOP,
@@ -162,6 +164,7 @@ export function useModalState() {
 
   const isHomeRoute = currentRoute === '/home';
   const isDownloadRoute = currentRoute === '/download';
+  const isSrtTranslatorRoute = currentRoute === '/srt-translator';
 
   const isAnyModalOpen = Boolean(
     showJobDashboard ||
@@ -176,6 +179,7 @@ export function useModalState() {
       currentRoute,
       isHomeRoute,
       isDownloadRoute,
+      isSrtTranslatorRoute,
       navigateToRoute,
       showJobDashboard,
       setShowJobDashboard,
@@ -207,6 +211,7 @@ export function useModalState() {
       currentRoute,
       isHomeRoute,
       isDownloadRoute,
+      isSrtTranslatorRoute,
       navigateToRoute,
       showJobDashboard,
       showGeminiRouteModal,
@@ -230,10 +235,16 @@ export function useModalState() {
   );
 }
 
-export function ModalProvider({ value, children }) {
+function ModalProviderInternal({ children }) {
   const internalState = useModalState();
-  const contextValue = value || internalState;
-  return <ModalContext.Provider value={contextValue}>{children}</ModalContext.Provider>;
+  return <ModalContext.Provider value={internalState}>{children}</ModalContext.Provider>;
+}
+
+export function ModalProvider({ value, children }) {
+  if (value !== undefined) {
+    return <ModalContext.Provider value={value}>{children}</ModalContext.Provider>;
+  }
+  return <ModalProviderInternal>{children}</ModalProviderInternal>;
 }
 
 export function useModalManager() {

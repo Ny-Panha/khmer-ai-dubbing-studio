@@ -240,7 +240,6 @@ function createBackup(filePath, timestamp) {
 }
 
 function applyPlan(plan, backupPath) {
-  const originalCount = plan.originalSegments.length;
   const addedIds = new Set(plan.additions.map((segment) => String(segment.id)));
   const nextSegments = sortSegmentsChronologically(plan.originalSegments, plan.additions);
   const retainedSegments = nextSegments.filter((segment) => !addedIds.has(String(segment.id)));

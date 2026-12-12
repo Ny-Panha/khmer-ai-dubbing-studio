@@ -2,7 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const https = require("https");
-const { spawn, spawnSync } = require("child_process");
+const { spawnSync } = require("child_process");
 const { MsEdgeTTS, OUTPUT_FORMAT } = require("msedge-tts");
 const crypto = require("crypto");
 const { createTtsQueue, getConfiguredTtsConcurrency } = require("./ttsQueue");
@@ -397,9 +397,27 @@ function computeTextSha256(text = "") {
   return crypto.createHash("sha256").update(cleanTextForTts(text || "")).digest("hex");
 }
 
+const fileSha256Cache = new Map();
+const MAX_FILE_SHA256_CACHE = 2000;
+
 function computeFileSha256(filePath) {
-  const data = fs.readFileSync(filePath);
-  return crypto.createHash("sha256").update(data).digest("hex");
+  try {
+    const stat = fs.statSync(filePath);
+    const cacheKey = `${filePath}:${stat.mtimeMs}:${stat.size}`;
+    const cached = fileSha256Cache.get(cacheKey);
+    if (cached) return cached;
+    const data = fs.readFileSync(filePath);
+    const digest = crypto.createHash("sha256").update(data).digest("hex");
+    if (fileSha256Cache.size >= MAX_FILE_SHA256_CACHE) {
+      const oldestKey = fileSha256Cache.keys().next().value;
+      if (oldestKey !== undefined) fileSha256Cache.delete(oldestKey);
+    }
+    fileSha256Cache.set(cacheKey, digest);
+    return digest;
+  } catch (_statErr) {
+    const data = fs.readFileSync(filePath);
+    return crypto.createHash("sha256").update(data).digest("hex");
+  }
 }
 
 function buildEffectConfigKey(deliveryType = "out_loud", audioEffect = "none", effectConfig = null) {
@@ -622,7 +640,7 @@ function atomicCommitFile(tempPath, targetPath) {
       try { fs.unlinkSync(targetPath); } catch (_) { }
     }
     fs.renameSync(tempPath, targetPath);
-  } catch (err) {
+  } catch (_err) {
     // Cross-device link fallback or Windows file locking (EBUSY/EPERM) fallback
     fs.copyFileSync(tempPath, targetPath);
     try { fs.unlinkSync(tempPath); } catch (_) { }
@@ -782,8 +800,6 @@ function isPlaceholderOrEmptyTtsText(text = "") {
   return cleaned === "សន្ទនា";
 }
 
-const { EdgeTTS } = require("node-edge-tts");
-
 /**
  * Convert a requested speed (numeric multiplier e.g. 1.5, 0.75; preset "normal"/"slow"/"fast";
  * or Edge rate "+50%"/"-25%") into an Edge TTS prosody rate string (e.g. "+50%", "-25%", "+0%").
@@ -914,7 +930,7 @@ function isEdgeTtsCliAvailable() {
 
 function getAvailableTtsProviders() {
   return {
-    nodeEdgeTts: Boolean(EdgeTTS),
+    nodeEdgeTts: false,
     msEdgeTts: Boolean(MsEdgeTTS),
     edgeTtsCli: isEdgeTtsCliAvailable(),
     googleFallback: true,
@@ -1643,7 +1659,7 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
 
   const rawStartSec = Number(segment.startSeconds ?? segment.startSec ?? parseTimeToSec(segment.start, 0));
   const preserveTrimFields = options.preserveTrim === true || (!options.forceRegen && options.preserveTrim !== false);
-  const preservedShiftedStart = resolvePreservedAudioStart(segment, preserveTrimFields, rawStartSec);
+  const preservedShiftedStart = resolvePreservedAudioStart(segment, preserveTrimFields, rawStartSec, options.voiceSwitch === true);
   const startSec = rawStartSec;
   const endSec = Number(segment.endSeconds ?? segment.endSec ?? parseTimeToSec(segment.end, startSec + 2.5));
 
@@ -2822,8 +2838,9 @@ function cancelTtsJob(targetKey = null) {
   let count = 0;
   console.log(`[TTSService] 🛑 Kill TTS command received for: ${targetKey}`);
   if (targetKey === 'all') {
-    for (const [key, state] of activeTtsJobs.entries()) {
+    for (const [_key, state] of activeTtsJobs.entries()) {
       state.aborted = true;
+      try { state.controller?.abort(); } catch (_) {}
       count++;
     }
     activeTtsJobs.clear();
@@ -2831,6 +2848,7 @@ function cancelTtsJob(targetKey = null) {
     for (const [key, state] of activeTtsJobs.entries()) {
       if (key === targetKey || key.startsWith(`${targetKey}:`)) {
         state.aborted = true;
+        try { state.controller?.abort(); } catch (_) {}
         activeTtsJobs.delete(key);
         count++;
       }
@@ -2871,8 +2889,14 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
   );
 
   const jobKey = options.jobKey || (options.episodeId ? `${options.seriesId || ''}:${options.episodeId}` : 'default');
+  const jobController = new AbortController();
+  const onExternalAbort = () => {
+    jobState.aborted = true;
+    try { jobController.abort(); } catch (_) {}
+  };
   const jobState = {
-    aborted: false,
+    aborted: Boolean(options.signal?.aborted),
+    controller: jobController,
     seriesId: options.seriesId || null,
     episodeId: options.episodeId || null,
     total: segments.length,
@@ -2884,6 +2908,13 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     stage: 'synthesizing',
     startedAt: Date.now(),
   };
+  if (options.signal) {
+    if (options.signal.aborted) {
+      jobController.abort();
+    } else {
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
   activeTtsJobs.set(jobKey, jobState);
   publishTtsProgress(jobState);
 
@@ -2953,7 +2984,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
   let nextPendingIndex = 0;
   const perSegOptionsByIdx = new Map();
 
-  async function worker(workerId) {
+  async function worker() {
     while (nextPendingIndex < pendingIndices.length) {
       if (jobState.aborted || options.signal?.aborted) {
         console.log(`[TTSService] 🛑 TTS Generation stopped/killed for ${jobKey}`);
@@ -3020,7 +3051,12 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
         perSegOptionsByIdx.set(idx, perSegOptions);
 
         const segTiming = options._batchTiming ? { trimMs: 0, autoStretchMs: 0, sharedCacheHit: false } : null;
-        results[idx] = await generateFn(seg, uploadsDir, { ...perSegOptions, batch: true, ...(segTiming ? { _timing: segTiming } : {}) });
+        results[idx] = await generateFn(seg, uploadsDir, {
+          ...perSegOptions,
+          signal: jobController.signal,
+          batch: true,
+          ...(segTiming ? { _timing: segTiming } : {}),
+        });
         if (options._batchTiming && segTiming) {
           options._batchTiming.trimMs += segTiming.trimMs || 0;
           options._batchTiming.autoStretchMs += segTiming.autoStretchMs || 0;
@@ -3041,6 +3077,9 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
         const pct = Math.round((completedCount / segments.length) * 100);
         console.log(`[TTSService] 🎙️ [${completedCount}/${segments.length}] (${pct}%) Seg #${seg.id || idx + 1}: "${cleanedTextToSpeak.substring(0, 30)}..." [${results[idx]?.voiceId || 'Neural'}, rate=${perSegOptions.rate || '+0%'}, fit=${perSegOptions.autoStretch}${wasNewlySynth ? '' : ' (cached)'}]`);
       } catch (err) {
+        if (jobState.aborted || jobController.signal.aborted || err?.code === "TTS_CANCELLED" || err?.name === "AbortError") {
+          break;
+        }
         const is429 = isRateLimit429Error(err);
 
         const isEmptyErr = err.message && (err.message.includes("Empty text") || err.message.includes("ទទេ"));
@@ -3096,7 +3135,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
         const seg = segments[idx];
         const savedOpts = perSegOptionsByIdx.get(idx) || { ...options, sharedAudioPaths };
         try {
-          const recovered = await generateSingleSegmentAudio(seg, uploadsDir, { ...savedOpts, batch: true, forceRegen: true });
+          const recovered = await generateSingleSegmentAudio(seg, uploadsDir, { ...savedOpts, signal: jobController.signal, batch: true, forceRegen: true });
           results[idx] = recovered;
           jobState.failed = Math.max(0, jobState.failed - 1);
           console.log(`[TTSService] ✅ Sequential rescue recovered Seg #${seg.id || idx + 1}`);
@@ -3107,7 +3146,12 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
       }
     }
   } finally {
-    activeTtsJobs.delete(jobKey);
+    if (options.signal) {
+      try { options.signal.removeEventListener('abort', onExternalAbort); } catch (_) {}
+    }
+    if (activeTtsJobs.get(jobKey) === jobState) {
+      activeTtsJobs.delete(jobKey);
+    }
   }
 
   // Never leave undefined holes when aborted/cancelled early — preserve untouched input segments
@@ -3257,14 +3301,14 @@ async function generateSingleSegmentSpeech(segment, outputDir, options = {}) {
   return await generateSingleSegmentAudio(segment, outputDir, options);
 }
 
-function resolvePreservedAudioStart(segment, preserveTrimFields, rawStartSec) {
+function resolvePreservedAudioStart(segment, preserveTrimFields, rawStartSec, isVoiceSwitch = false) {
   const isAutoFitPosition = !segment.userCustomSpeed && (
     segment.autoFitted ||
     segment.autoStretched ||
     Number(segment.appliedSpeed || segment.audioFileSpeed || 1) > 1.001
   );
   const shouldPreserve = preserveTrimFields &&
-    (segment.userShifted || segment.audioTrimmed || segment.userTrimmed || isAutoFitPosition);
+    (isVoiceSwitch || segment.userShifted || segment.audioTrimmed || segment.userTrimmed || isAutoFitPosition);
   return shouldPreserve &&
     typeof segment.audioStartSec === "number" &&
     Number.isFinite(segment.audioStartSec)

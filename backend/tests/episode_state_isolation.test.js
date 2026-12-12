@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
-const crypto = require('crypto');
+
 
 test('Episode State & Chunk Cache Isolation: chunkCacheDir resolves inside backend/uploads/cache/chunks', () => {
   const orchestratorPath = path.resolve(__dirname, '../services/pipeline/chunkOrchestrator.js');

@@ -10,7 +10,6 @@
  * របៀបរត់៖ node backend/scripts/debugAndFixEpisode.js <path_to_json> [--fix] [--glossary <path_to_glossary.json>]
  */
 const fs = require('fs');
-const path = require('path');
 
 // ពាក្យគន្លឹះភាសាចិន និងភាសាខ្មែរទូទៅសម្រាប់សម្គាល់តួស្រី (Universal Domain-Agnostic Cues)
 const UNIVERSAL_FEMALE_CHINESE_CUES = [

@@ -1,14 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const path = require('node:path');
-const fs = require('node:fs');
+
+
 
 const {
-  detectSpeakerGender,
   syncSegmentsWithSpeakerRegistry,
   buildSpeakerRegistry,
-  applySpeakerVoiceToSegments,
-} = require('../models/speakerRegistry');
+  } = require('../models/speakerRegistry');
 
 test('Speaker Identity, Gender-to-Voice Assignment & Series Voice Memory Suite', async (t) => {
   // 1. Male character -> Piseth

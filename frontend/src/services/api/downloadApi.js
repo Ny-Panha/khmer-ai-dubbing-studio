@@ -4,11 +4,8 @@
  */
 import { parseResponseJson } from './client.js';
 
-export async function checkYtDlpStatusApi(binaryPath = '') {
-  const query = binaryPath && binaryPath.trim()
-    ? `?binaryPath=${encodeURIComponent(binaryPath.trim())}`
-    : '';
-  const res = await fetch(`/api/download/status${query}`, { cache: 'no-store' });
+export async function checkYtDlpStatusApi() {
+  const res = await fetch('/api/download/status', { cache: 'no-store' });
   return parseResponseJson(res, 'Failed to check yt-dlp status');
 }
 

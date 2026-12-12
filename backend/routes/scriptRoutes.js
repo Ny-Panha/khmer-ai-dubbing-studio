@@ -3,7 +3,7 @@ const { validateKhmerAcknowledgment } = require("../utils/translationQuality");
 const fs = require("fs");
 const path = require("path");
 const { isSegmentSkipTts, getSegmentKhmerText } = require("../models/segmentModel");
-const { uploadsDir, getFileSha256, resolveMediaFile } = require("../utils/pathUtils");
+const { uploadsDir, getFileSha256, resolveMediaFile, ensureProjectDirs } = require("../utils/pathUtils");
 const {
   extractAllGeminiKeys,
   createSmartGenAIClient,
@@ -30,7 +30,6 @@ const { productionJobQueue } = require("../services/pipeline/productionJobQueue"
 const { GENERATION_MODES, createCanonicalSegment } = require("../services/pipeline/pipelineTypes");
 const {
   getSeriesMetadata,
-  saveSeriesMetadata,
   updateSeriesMetadata,
   withSeriesMetadataLock,
 } = require("../services/episodeService");
@@ -77,6 +76,7 @@ router.post("/generate-script", async (req, res) => {
       seriesGlossary,
       jobId,
       ocrMode = null,
+      ocrOnly = false,
       force = false,
       forceRegen = false,
       confirmed = false,
@@ -90,11 +90,21 @@ router.post("/generate-script", async (req, res) => {
       ? Boolean(autoDeduplicate === true || autoDeduplicate === 'true')
       : isFillMissing;
 
-    const generationMode = rawGenMode || (rawMode === 'fast_ocr' ? 'fast_ocr' : 'standard');
-    const mode = generationMode === 'fast_ocr' ? GENERATION_MODES.FAST_OCR : rawMode;
+    const isOcrOnly = Boolean(
+      ocrOnly === true ||
+      ocrOnly === 'true' ||
+      rawGenMode === 'ocr_only' ||
+      rawMode === 'ocr_only'
+    );
+    const generationMode = isOcrOnly
+      ? 'ocr_only'
+      : (rawGenMode || (rawMode === 'fast_ocr' ? 'fast_ocr' : 'standard'));
+    const mode = isOcrOnly
+      ? GENERATION_MODES.MODE_A_DIALOGUE
+      : (generationMode === 'fast_ocr' ? GENERATION_MODES.FAST_OCR : rawMode);
 
     const availableKeys = extractAllGeminiKeys(apiKey);
-    if (availableKeys.length === 0) {
+    if (!isOcrOnly && availableKeys.length === 0) {
       return res.status(400).json({ success: false, error: "Gemini API Key មិនទាន់បានកំណត់ទេ (Gemini API key is required)" });
     }
     const keyToUse = availableKeys.join(',');
@@ -132,12 +142,6 @@ router.post("/generate-script", async (req, res) => {
     if (resolvedVideoPath && fs.existsSync(resolvedVideoPath)) {
       fileHash = await getFileSha256(resolvedVideoPath);
       console.log(`[GenerateScript] Processing video [Mode: ${mode}, Model: ${modelName || "default"}, SHA-256: ${fileHash}]: ${resolvedVideoPath}`);
-
-      const ext = path.extname(resolvedVideoPath).toLowerCase();
-      let mimeType = "video/mp4";
-      if ([".mov", ".qt"].includes(ext)) mimeType = "video/quicktime";
-      else if ([".webm"].includes(ext)) mimeType = "video/webm";
-      else if ([".mkv"].includes(ext)) mimeType = "video/x-matroska";
 
       const resolvedSeriesSpeakerMap = {};
       if (req.body.seriesSpeakerMap && typeof req.body.seriesSpeakerMap === "object") {
@@ -226,6 +230,7 @@ router.post("/generate-script", async (req, res) => {
           genre,
           jobId: directJobId,
           ocrMode,
+          ocrOnly: isOcrOnly,
           signal: directController.signal,
           force: isForce,
           forceRegen: isForce,
@@ -869,6 +874,7 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
         freshTargetEp.audioOutdated = true;
         freshTargetEp.fullAudioUrl = null;
         freshTargetEp.fullAudioPath = null;
+        freshTargetEp.lastModified = updatedAt;
         persisted = true;
         return true;
       })
@@ -954,7 +960,7 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
       let epDur = Number(ep.duration || ep.video?.durationSec || ep.metadata?.durationSec || 0);
       if (!(epDur > 0)) {
         const videoRef = ep.sourceVideoPath || ep.video?.videoPath || ep.videoFile || ep.video?.videoUrl;
-        const resolved = videoRef ? resolveMediaFile(videoRef, seriesId) : null;
+        const resolved = videoRef ? resolveMediaFile(videoRef, { seriesId, episodeId: ep.id }) : null;
         if (resolved && fs.existsSync(resolved)) {
           try {
             const meta = await getVideoMetadata(resolved);
@@ -1059,6 +1065,7 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
           freshEp.audioOutdated = true;
           freshEp.fullAudioUrl = null;
           freshEp.fullAudioPath = null;
+          freshEp.lastModified = updatedAt;
           touched = true;
           results.push({
             episodeId: freshEp.id,
@@ -1326,7 +1333,7 @@ router.post("/rescan-episode-gender", async (req, res) => {
     }
 
     const rawVideoRef = ep.videoPath || ep.sourceVideoPath || ep.video?.videoPath || ep.videoFile || ep.videoFileName;
-    const resolvedVideoPath = rawVideoRef ? resolveMediaFile(rawVideoRef, seriesId) : null;
+    const resolvedVideoPath = rawVideoRef ? resolveMediaFile(rawVideoRef, { seriesId, episodeId: ep.id }) : null;
     if (!resolvedVideoPath || !fs.existsSync(resolvedVideoPath)) {
       return res.status(400).json({
         success: false,
@@ -1336,10 +1343,10 @@ router.post("/rescan-episode-gender", async (req, res) => {
 
     const rawCleanAudioRef = ep.cleanBgmPath || ep.bgmAudioUrl || null;
     const resolvedCleanAudioPath = rawCleanAudioRef
-      ? resolveMediaFile(rawCleanAudioRef, seriesId)
+      ? resolveMediaFile(rawCleanAudioRef, { seriesId, episodeId: ep.id })
       : null;
     const explicitVocalsPath = ep.vocalsPath
-      ? resolveMediaFile(ep.vocalsPath, seriesId)
+      ? resolveMediaFile(ep.vocalsPath, { seriesId, episodeId: ep.id })
       : null;
     const vocalsPath = explicitVocalsPath || (resolvedCleanAudioPath
       ? path.join(path.dirname(resolvedCleanAudioPath), "vocals.wav")
@@ -1355,10 +1362,14 @@ router.post("/rescan-episode-gender", async (req, res) => {
         geminiClientError = "Gemini fallback could not initialize; check the API key and model settings.";
       }
     }
+    const preferGeminiAudio = req.body?.mode !== "acoustic_only" && Boolean(geminiClient);
+    const preserveManualOverrides = req.body?.overwriteManual !== true;
     const scanResult = await scanEpisodeGender(resolvedVideoPath, segments, {
       vocalsPath,
       geminiClient,
       model: process.env.GEMINI_MODEL,
+      preferGeminiAudio,
+      preserveManualOverrides,
     });
     const geminiFallbackWarning = scanResult.geminiFallbackError || geminiClientError;
     if (scanResult.maleCueCount + scanResult.femaleCueCount === 0) {
@@ -1374,19 +1385,28 @@ router.post("/rescan-episode-gender", async (req, res) => {
       });
     }
 
+    const { hydrateRescannedSegmentsFromVoiceBank } = require("../services/episodeGenderVoiceBankHydrator");
+    const epDirs = ensureProjectDirs(null, episodeId, seriesId);
+    const hydration = await hydrateRescannedSegmentsFromVoiceBank(scanResult.segments, {
+      audioDir: epDirs.audioDir,
+      uploadsRoot: uploadsDir,
+      episodeId,
+    });
+    const finalSegments = hydration.segments;
+
     let updated = false;
     const persisted = await withSeriesMetadataLock(seriesId, () =>
       updateSeriesMetadata(seriesId, (freshSeries) => {
         const targetEp = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
         if (!targetEp) return false;
         if (!targetEp.scriptData) targetEp.scriptData = {};
-        targetEp.scriptData.segments = scanResult.segments;
+        targetEp.scriptData.segments = finalSegments;
         targetEp.scriptData.updatedAt = Date.now();
-        targetEp.scriptSegments = scanResult.segments;
+        targetEp.scriptSegments = finalSegments;
         targetEp.updatedAt = Date.now();
         if (scanResult.changedVoiceCount > 0) {
-          targetEp.audioOutdated = true;
-          targetEp.isAudioOutdated = true;
+          targetEp.audioOutdated = hydration.remainingOutdatedCount > 0;
+          targetEp.isAudioOutdated = hydration.remainingOutdatedCount > 0;
           targetEp.fullAudioUrl = null;
           targetEp.fullAudioPath = null;
         }
@@ -1405,10 +1425,13 @@ router.post("/rescan-episode-gender", async (req, res) => {
       femaleCueCount: scanResult.femaleCueCount,
       unclassifiedCueCount: scanResult.unclassifiedCueCount,
       changedVoiceCount: scanResult.changedVoiceCount,
+      preservedManualCount: scanResult.preservedManualCount || 0,
+      hydratedFromVoiceBankCount: hydration.hydratedFromVoiceBankCount,
+      remainingOutdatedCount: hydration.remainingOutdatedCount,
       ...(geminiFallbackWarning
         ? { geminiFallbackWarning }
         : {}),
-      segments: scanResult.segments,
+      segments: finalSegments,
     });
   } catch (err) {
     console.error("[RescanEpisodeGender] Error:", err);
@@ -1467,7 +1490,7 @@ router.post(["/dubbing/rescan-characters", "/rescan-characters"], async (req, re
       episodeId,
       scope,
       clearStaleRegistry: clearStaleRegistry !== false,
-      resolveVideoPath: (rawRef, ep) => {
+      resolveVideoPath: (rawRef) => {
         const direct = rawRef ? resolveMediaFile(rawRef) : null;
         if (direct && fs.existsSync(direct)) return direct;
         return null;

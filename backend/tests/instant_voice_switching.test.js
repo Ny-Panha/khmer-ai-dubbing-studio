@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert");
-const fs = require("fs");
-const path = require("path");
+
+
 const { createUploadWorkspace } = require("../utils/uploadWorkspace");
 const { generateSingleSegmentAudio } = require("../services/ttsService");
 
@@ -56,7 +56,7 @@ test("Instant Voice Switching: Male -> Female -> Male Cache-First Architecture",
     };
 
     let backendCallCount = 0;
-    let ttsSynthesisCount = 0;
+    let _ttsSynthesisCount = 0;
 
     // Simulate Frontend handleUpdateSegmentVoice
     async function simulateHandleUpdateSegmentVoice(seg, newVoiceId) {
@@ -106,7 +106,7 @@ test("Instant Voice Switching: Male -> Female -> Male Cache-First Architecture",
         { forceRegen: false, forceVoice: true, voiceId: newVoiceId }
       );
       if (res._wasNewlySynthesized) {
-        ttsSynthesisCount++;
+        _ttsSynthesisCount++;
       }
 
       const latencyMs = performance.now() - tStart;

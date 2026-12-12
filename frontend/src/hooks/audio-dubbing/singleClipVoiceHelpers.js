@@ -52,9 +52,6 @@ export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant,
     cachedVariant.audioEndSec !== null &&
     cachedVariant.audioStartSec !== undefined &&
     cachedVariant.audioStartSec !== null;
-  const cachedFitDuration = hasCachedBounds
-    ? Number(cachedVariant.audioEndSec) - Number(cachedVariant.audioStartSec)
-    : NaN;
   const hasMatchingCachedBounds = hasCachedBounds &&
     Math.abs(Number(cachedVariant.audioStartSec) - preservedAudioStartSec) < 0.02 &&
     Number(cachedVariant.audioEndSec) > preservedAudioStartSec;
@@ -129,13 +126,7 @@ export function buildCommittedVoiceSeg({
     targetSeg.audioDurationSec
   ) || 2.5;
   const preservedAudioStartSec = resolvePreservedStartSec(targetSeg);
-  const hasRegeneratedStart = regenerated.audioStartSec !== undefined &&
-    regenerated.audioStartSec !== null &&
-    regenerated.audioStartSec !== '' &&
-    Number.isFinite(Number(regenerated.audioStartSec));
-  const committedStartSec = hasRegeneratedStart
-    ? Number(regenerated.audioStartSec)
-    : preservedAudioStartSec;
+  const committedStartSec = preservedAudioStartSec;
   const committedMetadata = resolveCommittedVoiceAudioMetadata({
     targetSeg,
     regenerated,
@@ -284,18 +275,19 @@ export function checkLocalVoiceVariantHit(cachedVariant, newVoiceId, ctx, target
   if (!mediaRefs.length || !mediaRefs.every((mediaRef) => isFilenameCompatibleWithVoice(mediaRef, newVoiceId))) {
     return false;
   }
+  const shouldAutoFit = Boolean(ctx.shouldAutoFit ?? ctx.wasAutoFitted);
   return isVerifiedVoiceVariantHit(cachedVariant, {
     targetVoiceId: newVoiceId,
     currentText: ctx.currentKhmerText,
     speed: ctx.activeSpeed,
-    autoStretch: ctx.wasAutoFitted ? true : (targetSeg.userCustomSpeed ? false : undefined),
+    autoStretch: shouldAutoFit ? true : (targetSeg.userCustomSpeed ? false : undefined),
     appliedSpeed: targetSeg.userCustomSpeed ? targetSeg.speed : undefined,
     pitch: targetSeg.pitch || '+0Hz',
     deliveryType: ctx.currentDelivery,
     audioEffect: ctx.currentEffect,
     effectConfig: targetSeg.effectConfig || null,
     slotStartSec: ctx.fitWindow?.startSec ?? targetSeg.startSec ?? targetSeg.audioStartSec,
-    slotEndSec: ctx.fitWindow?.endSec ?? targetSeg.endSec,
+    slotEndSec: ctx.fitWindow?.targetEndSec ?? ctx.fitWindow?.endSec ?? targetSeg.endSec,
   });
 }
 

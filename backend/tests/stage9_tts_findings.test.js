@@ -9,8 +9,7 @@ const {
   generateSegmentFingerprint,
   verifySegmentAudioIntegrity,
   recordSegmentCompletion,
-  loadSegmentLedger,
-} = require('../services/pipeline/segmentLedger');
+  } = require('../services/pipeline/segmentLedger');
 
 function getTtsAudioCacheKey(text, voiceId, durationSec) {
   return crypto.createHash('md5')

@@ -45,7 +45,7 @@ function httpRequestJson(port, method, urlPath, body = null) {
         res.on('end', () => {
           try {
             resolve({ status: res.statusCode, data: JSON.parse(raw), rawBytes: Buffer.byteLength(raw) });
-          } catch (err) {
+          } catch  {
             resolve({ status: res.statusCode, data: raw, rawBytes: Buffer.byteLength(raw) });
           }
         });

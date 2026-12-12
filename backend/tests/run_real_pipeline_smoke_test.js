@@ -234,7 +234,7 @@ async function runSmokeTest() {
       audioEndSec: 3.2,
     };
 
-    const exportRes = await renderDubbedVideoWithDucking({
+    const _exportRes = await renderDubbedVideoWithDucking({
       inputVideoPath: testVideoPath,
       masterAudioPath: ttsRes.audioPath,
       segments: [exportSegment],

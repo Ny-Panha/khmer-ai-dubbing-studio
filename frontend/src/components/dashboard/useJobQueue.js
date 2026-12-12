@@ -6,6 +6,11 @@ import {
   retryJobApi,
   cancelJobApi,
 } from '../../services/api';
+import {
+  subscribeToJobsStream,
+  reconnectJobsStreamNow,
+  getSharedJobsStreamState,
+} from '../../services/stepProgressStream';
 
 /**
  * Custom hook to manage production job queue state, real-time SSE stream,
@@ -32,7 +37,7 @@ export function useJobQueue(options = {}) {
   const [isConnected, setIsConnected] = useState(false);
   const [actionInProgress, setActionInProgress] = useState({}); // { [jobId]: 'pause' | 'resume' | 'retry' | 'cancel' }
 
-  const eventSourceRef = useRef(null);
+  const unsubscribeStreamRef = useRef(null);
   const pollingTimerRef = useRef(null);
   const reconnectTimeoutRef = useRef(null);
   const reconnectAttemptsRef = useRef(0);
@@ -46,13 +51,13 @@ export function useJobQueue(options = {}) {
   }, []);
 
   const closeEventSource = useCallback(() => {
-    if (eventSourceRef.current) {
+    if (unsubscribeStreamRef.current) {
       try {
-        eventSourceRef.current.close();
+        unsubscribeStreamRef.current();
       } catch {
-        // ignore socket close errors
+        // ignore unsubscribe errors
       }
-      eventSourceRef.current = null;
+      unsubscribeStreamRef.current = null;
     }
   }, []);
 
@@ -159,84 +164,56 @@ export function useJobQueue(options = {}) {
       }
 
       clearReconnectTimeout();
-      closeEventSource();
+      if (unsubscribeStreamRef.current) {
+        reconnectJobsStreamNow();
+        return;
+      }
 
-      try {
-        const es = new EventSource('/api/jobs/stream');
-        eventSourceRef.current = es;
-
-        es.addEventListener('open', () => {
-          if (!isMountedRef.current || eventSourceRef.current !== es) return;
+      unsubscribeStreamRef.current = subscribeToJobsStream({
+        onOpen: () => {
+          if (!isMountedRef.current) return;
           reconnectAttemptsRef.current = 0;
           setIsConnected(true);
           setConnectionMode('sse');
           setError(null);
-          // If polling was running, clear it: SSE connected = no interval at all
           stopPollingFallback();
-        });
-
-        es.addEventListener('init', (e) => {
-          if (!isMountedRef.current || eventSourceRef.current !== es) return;
-          try {
-            const data = JSON.parse(e.data);
-            if (data.jobs) setJobs(data.jobs);
-            if (data.stats) setStats(data.stats);
-            setIsLoading(false);
-          } catch (err) {
-            console.warn('[useJobQueue] Error parsing SSE init:', err);
+        },
+        onInit: (data) => {
+          if (!isMountedRef.current || !data) return;
+          if (data.jobs) setJobs(data.jobs);
+          if (data.stats) setStats(data.stats);
+          setIsLoading(false);
+        },
+        onJobUpdate: (data) => {
+          if (!isMountedRef.current || !data) return;
+          if (data.job) {
+            setJobs((prev) => {
+              const updated = [...prev];
+              const index = updated.findIndex((j) => j.jobId === data.job.jobId);
+              if (index >= 0) {
+                updated[index] = { ...updated[index], ...data.job };
+              } else {
+                updated.unshift(data.job);
+              }
+              return updated.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+            });
           }
-        });
-
-        es.addEventListener('job_update', (e) => {
-          if (!isMountedRef.current || eventSourceRef.current !== es) return;
-          try {
-            const data = JSON.parse(e.data);
-            if (data.job) {
-              setJobs((prev) => {
-                const updated = [...prev];
-                const index = updated.findIndex((j) => j.jobId === data.job.jobId);
-                if (index >= 0) {
-                  updated[index] = { ...updated[index], ...data.job };
-                } else {
-                  updated.unshift(data.job);
-                }
-                return updated.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-              });
-            }
-            if (data.stats) {
-              setStats(data.stats);
-            }
-          } catch (err) {
-            console.warn('[useJobQueue] Error parsing SSE job_update:', err);
+          if (data.stats) {
+            setStats(data.stats);
           }
-        });
-
-        es.addEventListener('error', () => {
-          if (!isMountedRef.current || eventSourceRef.current !== es) return;
-          // Any stream interruption (CLOSED or CONNECTING) immediately marks SSE disconnected
-          // and closes the stale socket so browser + backoff timer never stack duplicate reconnects.
+        },
+        onError: () => {
+          if (!isMountedRef.current) return;
           setIsConnected(false);
-          if (eventSourceRef.current === es) {
-            eventSourceRef.current = null;
-          }
-          try {
-            es.close();
-          } catch {
-            // ignore close errors
-          }
           startPollingFallback();
           scheduleReconnect();
-        });
-      } catch {
-        setIsConnected(false);
-        startPollingFallback();
-        scheduleReconnect();
-      }
+        },
+      });
     }
 
     const handleBackendOnline = () => {
       if (!isMountedRef.current) return;
-      if (!eventSourceRef.current || eventSourceRef.current.readyState === EventSource.CLOSED) {
+      if (!unsubscribeStreamRef.current || getSharedJobsStreamState() === 'closed') {
         reconnectAttemptsRef.current = 0;
         connectSSE();
       }
@@ -244,7 +221,7 @@ export function useJobQueue(options = {}) {
 
     const handleVisibilityReconnect = () => {
       if (typeof document === 'undefined') return;
-      if (!document.hidden && isMountedRef.current && (!eventSourceRef.current || eventSourceRef.current.readyState === EventSource.CLOSED)) {
+      if (!document.hidden && isMountedRef.current && (!unsubscribeStreamRef.current || getSharedJobsStreamState() === 'closed')) {
         reconnectAttemptsRef.current = 0;
         connectSSE();
       }

@@ -56,14 +56,11 @@ function MediaLibrary({
   onTranslateSegment = null,
   onUpdateSegmentText = null,
   speakerRegistry = {},
-  onUpdateSpeakerVoice = null,
-  onUpdateSegmentVoice = null,
   selectedSegmentId = null,
   onSelectSegment = null,
   onDeleteSegment = null,
   onUpdateSegments = null,
   onToggleDeliveryType = null,
-  videoThumbnails = [],
   videoClips = [],
   mediaAssets = [],
   currentTime = 0,
@@ -526,12 +523,8 @@ function MediaLibrary({
           audioProgress={audioProgress}
           audioStage={audioStage}
           episodeId={episodeId}
-          seriesId={seriesId}
           activeSeries={activeSeries}
           activeEpisode={activeEpisode}
-          onUpdateScript={onUpdateScript}
-          onRefreshSeries={onRefreshSeries}
-          apiKey={apiKey}
         />
       )}
 

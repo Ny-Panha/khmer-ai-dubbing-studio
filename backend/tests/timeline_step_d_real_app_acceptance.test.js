@@ -53,7 +53,13 @@ describe('Phase 2 Step D: Real-App Checks on Disposable Episode Copy (Stored ser
     const file = path.join(tempProjectsDir, seriesId, 'series.json');
     assert.ok(fs.existsSync(file), 'series.json must exist on disk');
     const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return data.episodes.find((e) => e.id === episodeId);
+    const epStub = data.episodes.find((e) => e.id === episodeId);
+    const epDataPath = path.join(tempProjectsDir, seriesId, 'episodes', episodeId, 'episode-data.json');
+    if (fs.existsSync(epDataPath)) {
+      const epData = JSON.parse(fs.readFileSync(epDataPath, 'utf8'));
+      return { ...epStub, ...epData, id: epStub.id };
+    }
+    return epStub;
   }
 
   function persistDiskState(newClips, newSegments) {
@@ -79,8 +85,8 @@ describe('Phase 2 Step D: Real-App Checks on Disposable Episode Copy (Stored ser
       { id: 'clip-2', start: 10, end: 20, sourceStart: 10, sourceEnd: 20, name: 'Scene 2', isDialogue: true, trackRow: 0 },
     ];
     const initialSegments = [
-      { id: 1, _uid: 'uid-1', startSec: 2.0, endSec: 5.0, khmerText: 'សួស្តី', trackRow: 0, subTrackRow: 0 },
-      { id: 2, _uid: 'uid-2', startSec: 6.0, endSec: 9.0, khmerText: 'ជំរាបសួរ', trackRow: 0, subTrackRow: 0 },
+      { id: 1, _uid: 'uid-1', startSec: 2.0, endSec: 5.0, khmerText: 'សួស្តី', textKh: 'សួស្តី', trackRow: 0, subTrackRow: 0 },
+      { id: 2, _uid: 'uid-2', startSec: 6.0, endSec: 9.0, khmerText: 'ជំរាបសួរ', textKh: 'ជំរាបសួរ', trackRow: 0, subTrackRow: 0 },
     ];
 
     seedDiskEpisode(initialSegments, initialVideoClips, 25);
@@ -190,7 +196,7 @@ describe('Phase 2 Step D: Real-App Checks on Disposable Episode Copy (Stored ser
       { id: 'clip-2', start: 10, end: 16, sourceStart: 10, sourceEnd: 16, name: 'Scene 2', isDialogue: true, trackRow: 0 },
     ];
     const initialSegments = [
-      { id: 1, _uid: 'uid-1', startSec: 1.0, endSec: 3.0, khmerText: 'សួស្តី' },
+      { id: 1, _uid: 'uid-1', startSec: 1.0, endSec: 3.0, khmerText: 'សួស្តី', textKh: 'សួស្តី' },
     ];
 
     seedDiskEpisode(initialSegments, initialVideoClips, 25);
@@ -220,8 +226,8 @@ describe('Phase 2 Step D: Real-App Checks on Disposable Episode Copy (Stored ser
       { id: 'clip-2', start: 12, end: 20, sourceStart: 12, sourceEnd: 20, name: 'Scene 2', isDialogue: true, trackRow: 0 },
     ];
     const initialSegments = [
-      { id: 1, _uid: 'uid-seg-1', startSec: 1.0, endSec: 4.0, duration: 3.0, khmerText: 'ឃ្លាទីមួយ', trackRow: 0, subTrackRow: 0 },
-      { id: 2, _uid: 'uid-seg-2', startSec: 5.0, endSec: 8.0, duration: 3.0, khmerText: 'ឃ្លាទីពីរ', trackRow: 0, subTrackRow: 0 },
+      { id: 1, _uid: 'uid-seg-1', startSec: 1.0, endSec: 4.0, duration: 3.0, khmerText: 'ឃ្លាទីមួយ', textKh: 'ឃ្លាទីមួយ', trackRow: 0, subTrackRow: 0 },
+      { id: 2, _uid: 'uid-seg-2', startSec: 5.0, endSec: 8.0, duration: 3.0, khmerText: 'ឃ្លាទីពីរ', textKh: 'ឃ្លាទីពីរ', trackRow: 0, subTrackRow: 0 },
     ];
 
     seedDiskEpisode(initialSegments, initialVideoClips, 25);

@@ -30,11 +30,11 @@ async function runTestA() {
   };
 
   const startTime = Date.now();
-  const startCpu = process.cpuUsage();
-  const startMem = process.memoryUsage();
+  const _startCpu = process.cpuUsage();
+  
 
   console.log(`[Test A] Starting full render (05:25 min) with enableDemucs: false...`);
-  const renderRes = await renderDubbedVideoWithDucking({
+  const _renderRes = await renderDubbedVideoWithDucking({
     inputVideoPath: videoPath,
     masterAudioPath,
     outputVideoPath: outputPath,
@@ -46,8 +46,8 @@ async function runTestA() {
   });
 
   const wallClockMs = Date.now() - startTime;
-  const cpuDiff = process.cpuUsage(startCpu);
-  const memDiff = process.memoryUsage();
+  
+  
 
   console.log(`[Test A] Completed in ${(wallClockMs / 1000).toFixed(2)}s`);
   console.log(`[Test A] audioSeparationService called: ${separationCalled}`);

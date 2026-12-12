@@ -93,11 +93,10 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
       throw error;
     }
   };
-  const { source, stem, clips, voices, silentSegments = [], settings } = input;
+  const { source, stem, clips, voices, settings } = input;
   const isCustomBgm = Boolean(settings?.enableCustomBgm && stem);
   const youtubeSafeAudio = Boolean(settings?.youtubeSafeAudio && !isCustomBgm);
   const effectiveStem = youtubeSafeAudio ? null : stem;
-  const separationPreset = String(settings?.separationPreset || 'turbo').trim().toLowerCase();
   let stemDur = 0;
   if (isCustomBgm && effectiveStem) {
     try {

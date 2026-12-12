@@ -9,11 +9,9 @@ const {
 } = require('./productionJobQueue');
 const {
   getLatestValidCheckpoint,
-  validateCheckpointIntegrity,
 } = require('./checkpointManager');
 const {
   loadSegmentLedger,
-  verifySegmentAudioIntegrity,
 } = require('./segmentLedger');
 
 const DEFAULT_LEASE_DURATION_MS = 60000;
@@ -177,7 +175,6 @@ function recoverDanglingJobs({
   workerId = 'recovery_engine_main',
   baseUploadsDir = null,
   expectedVideoFingerprint = null,
-  durationValidatorFn = null,
 } = {}) {
   if (!queue) {
     throw new Error('[RecoveryEngine] Queue instance is required for recovery');

@@ -252,6 +252,27 @@ export function buildSpeedRegenCommittedSegment({
   return committedSeg;
 }
 
+export function prepareExistingAudioSpeedPatch(targetSeg, segIdx, normalizedSpeed, currentAudioFileSpeed, prevSpeedNum, persist) {
+  const startSec = resolveSegmentStartSec(targetSeg);
+  const rawAudioDurationSec = resolveRawAudioDurationSec(targetSeg, currentAudioFileSpeed, prevSpeedNum);
+  const effectiveDuration = computeEffectiveClipDuration(
+    targetSeg,
+    rawAudioDurationSec,
+    normalizedSpeed,
+    prevSpeedNum,
+    startSec
+  );
+  const matchesTarget = createSegmentSpeedMatcher(targetSeg, segIdx);
+  const speedPatch = buildInstantSpeedPatch({
+    normalizedSpeed,
+    currentAudioFileSpeed,
+    rawAudioDurationSec,
+    effectiveDuration,
+    persist,
+  });
+  return { startSec, effectiveDuration, matchesTarget, speedPatch };
+}
+
 export function applyGlobalSpeedToSegments(segments, nextSpeedValue) {
   const nextNumericSpeed = resolveNumericSpeed(nextSpeedValue);
   const updated = segments.map((seg) => {

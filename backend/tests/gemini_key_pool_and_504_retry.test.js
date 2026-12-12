@@ -12,10 +12,8 @@ const {
   isAuthOrInvalidKeyError,
   isQuotaOrRateLimitError,
   isModelOverloadOrUnavailable,
-  markKeyAsInvalid,
   isKeyInvalid,
   resetInvalidKeys,
-  getGlobalInvalidKeys,
   createSmartGenAIClient,
 } = require('../services/geminiKeyManager');
 

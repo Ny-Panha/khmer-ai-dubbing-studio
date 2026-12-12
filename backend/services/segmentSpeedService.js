@@ -1,4 +1,5 @@
 const { spawn } = require("child_process");
+const { registerProcess } = require("../utils/processRegistry");
 const fs = require("fs");
 const path = require("path");
 const { FFMPEG_PATH, getSafeCliPath, getMediaDuration } = require("./ffmpeg/ffmpegProbeAndFrames");
@@ -52,12 +53,22 @@ async function createExactAudioSpeedVariant(inputAudioPath, outputAudioPath, spe
         "-q:a", "2",
         getSafeCliPath(tempPath),
       ];
-      const proc = spawn(FFMPEG_PATH, args, { windowsHide: true });
+      const proc = spawn(FFMPEG_PATH, args, {
+        windowsHide: true,
+        stdio: ["ignore", "ignore", "pipe"],
+      });
       applyBelowNormalPriority(proc);
+      registerProcess(proc, { type: "ffmpeg", label: "segment-speed" });
+      let stderrTail = "";
+      if (proc.stderr) {
+        proc.stderr.on("data", (chunk) => {
+          stderrTail = (stderrTail + chunk.toString("utf8")).slice(-1500);
+        });
+      }
       proc.once("error", reject);
       proc.once("close", (code) => {
         if (code === 0 && fs.existsSync(tempPath)) resolve();
-        else reject(new Error(`FFmpeg exact atempo (${parsedSpeed}x) failed with code ${code}`));
+        else reject(new Error(`FFmpeg exact atempo (${parsedSpeed}x) failed with code ${code}${stderrTail ? `: ${stderrTail.slice(-300)}` : ""}`));
       });
     });
 
@@ -79,7 +90,11 @@ async function createExactAudioSpeedVariant(inputAudioPath, outputAudioPath, spe
       appliedSpeed: Number(parsedSpeed.toFixed(4)),
     };
   } finally {
-    try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch (_) {}
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    } catch (_err) {
+      // Best-effort temp cleanup
+    }
   }
 }
 

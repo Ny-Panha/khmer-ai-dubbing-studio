@@ -563,16 +563,32 @@ describe('3. Wiring & runtime sync audits (React 18 Auto-Fit sync, live refs, cr
       'patchEpisodeInSeries must compute patchedTargetEp synchronously before setSeriesList so batch 3. Auto-Fit Speed immediately syncs active workspace');
   });
 
-  it('useClipSpeedAndAutoFit handleAutoFitSegment preserves concurrent user drags when async Auto-Fit API resolves', () => {
+  it('useClipSpeedAndAutoFit handleAutoFitSegment preserves concurrent user drags when async Auto-Fit API resolves', async () => {
     const hookSrc = fs.readFileSync(path.join(ROOT, 'frontend/src/hooks/audio-dubbing/useClipSpeedAndAutoFit.js'), 'utf8');
-    assert.ok(hookSrc.includes('const hasConcurrentEdit = Boolean('), 'handleAutoFitSegment must guard against overwriting concurrent user drags');
-    assert.ok(hookSrc.includes('wasModifiedByUser ? curSeg : res.segments[i]'), 'handleAutoFitSegment must preserve concurrent user drag positions on sibling clips');
+    assert.ok(hookSrc.includes('mergeSingleClipAutoFitResponse('), 'handleAutoFitSegment must guard against overwriting concurrent user drags');
     assert.ok(hookSrc.includes('resolveAutoFitTotalDuration('), 'handleAutoFitSegment must compute and pass totalDuration to computeSingleClipAutoFitLocally');
     assert.ok(hookSrc.includes('totalDuration,'), 'handleAutoFitSegment must forward totalDuration into single-clip Auto-Fit');
-    assert.ok(hookSrc.includes('Boolean(curSeg.muted) !== Boolean(prevLocal.muted)'), 'wasModifiedByUser must detect concurrent mute toggles');
-    assert.ok(hookSrc.includes('curSeg.speed !== prevLocal.speed'), 'wasModifiedByUser must detect concurrent speed edits');
-    assert.ok(hookSrc.includes('curSeg.khmer !== prevLocal.khmer'), 'wasModifiedByUser must detect concurrent Khmer text edits');
     assert.ok(hookSrc.includes("operation: 'update_segments'"), 'handleAutoFitSegment must re-persist merged segments to disk when concurrent edits occurred');
+
+    const { wasSegmentModifiedSinceSnapshot, mergeSingleClipAutoFitResponse } = await import(
+      pathToFileURL(path.join(ROOT, 'frontend/src/hooks/audio-dubbing/autoFitMergeHelpers.js')).href
+    );
+    const snap = { id: 2, audioStartSec: 12, muted: false, speed: 1, khmer: 'ដើម' };
+    assert.equal(wasSegmentModifiedSinceSnapshot({ ...snap, muted: true }, snap), true, 'must detect concurrent mute toggles');
+    assert.equal(wasSegmentModifiedSinceSnapshot({ ...snap, speed: 1.2 }, snap), true, 'must detect concurrent speed edits');
+    assert.equal(wasSegmentModifiedSinceSnapshot({ ...snap, khmer: 'ថ្មី' }, snap), true, 'must detect concurrent Khmer text edits');
+    const merged = mergeSingleClipAutoFitResponse({
+      latestScript: { updatedAt: 200, segments: [{ id: 1, speed: 1.25 }, { ...snap, audioStartSec: 13.5 }] },
+      updatedAt: 100,
+      localSegments: [{ id: 1, speed: 1.25 }, snap],
+      responseSegments: [{ id: 1, speed: 1.25, audioEndSec: 11.8 }, { ...snap, audioStartSec: 12 }],
+      targetSeg: { id: 1 },
+      segIdx: 0,
+      fallbackFittedSegment: { id: 1, speed: 1.25 },
+    });
+    assert.equal(merged.hasConcurrentEdit, true);
+    assert.equal(merged.needsRepersist, true);
+    assert.equal(merged.mergedSegments[1].audioStartSec, 13.5, 'must preserve concurrent user drag positions on sibling clips');
   });
 });
 

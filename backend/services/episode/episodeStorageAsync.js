@@ -76,7 +76,8 @@ async function readEpisodeFromManifestAsync(seriesId, episode, options = {}) {
     if (err.code !== 'ENOENT') throw err;
   }
 
-  if (hadDataFile && options.skipDiskHydration !== true) {
+  const shouldSkipDiskHydration = options.skipDiskHydration === true || options.skipHydration === true;
+  if (hadDataFile && !shouldSkipDiskHydration) {
     const mutated = applySafeDiskHydration(loaded, cleanSeries, seriesDir, projectsDir);
     if (mutated && !seriesCreationLocks.has(getSeriesLockKey(cleanSeries, projectsDir))) {
       await persistHydratedEpisodeBestEffort(loaded, dataPath);

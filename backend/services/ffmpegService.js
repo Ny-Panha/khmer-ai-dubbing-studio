@@ -1,14 +1,19 @@
 const { spawn } = require("child_process");
+const { registerProcess } = require("../utils/processRegistry");
 const os = require("os");
 const { getSafeThreads, applyBelowNormalPriority } = require("../utils/workerProcessUtils");
 const path = require("path");
 const fs = require("fs");
 const { isSegmentMuted, getSegmentStartSec, getSegmentEndSec } = require("../models/segmentModel");
+const {
+  extractNonSpeechVocalWindows,
+  resolveSiblingVocalsPath,
+  buildNonSpeechVocalsGateFilter,
+} = require("../utils/nonSpeechVocalsOverlay");
 const { getCanonicalBgVolume, getCanonicalKhmerVolume } = require("../models/episodeModel");
 const audioSeparationService = require("./audioSeparationService");
 const {
   isAdClip,
-  resolveAdMediaPath,
   applyPlacementAdToTimeline,
   buildStoryAndAdAssemblyPlan,
 } = require("./ffmpeg/ffmpegVideoAdsHelper");
@@ -454,12 +459,32 @@ async function renderDubbedVideoWithDucking(options = {}) {
         const preFilter = (effectiveFightSfxOnly && safeBgVol > 0.005)
           ? `${buildFightSfxAudioFilter()},`
           : `${TTS_AUDIO_NORMALIZE_FILTER},`;
+        const nonSpeechWindows = (!effectiveFightSfxOnly && safeBgVol > 0.005)
+          ? extractNonSpeechVocalWindows(segments, { mutedClips: mixPolicy.effectiveMutedClips })
+          : [];
+        const siblingVocalsPath = nonSpeechWindows.length > 0
+          ? resolveSiblingVocalsPath(separatedBgAudioPath)
+          : null;
+        const nonSpeechGateFilter = siblingVocalsPath
+          ? buildNonSpeechVocalsGateFilter(nonSpeechWindows, Math.min(1.0, Math.max(0.75, effectiveBgNormal)))
+          : null;
         console.log(`[FFmpegService] ${effectiveFightSfxOnly ? '⚔️ Mixing Demucs + Fight SFX Only' : '🎚️ Mixing Demucs separated BGM'} (duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
         filterComplexParts.push(`[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`);
-        filterComplexParts.push(
-          `[2:a]${preFilter}${bgFilter}[clean_bg]`,
-          `[clean_bg][khmer_bus]amix=inputs=2:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
-        );
+        if (siblingVocalsPath && nonSpeechGateFilter) {
+          const vocalsInputIdx = args.reduce((acc, curr) => (curr === "-i" ? acc + 1 : acc), 0);
+          args.push("-i", getSafeCliPath(siblingVocalsPath));
+          console.log(`[FFmpegService] 😂 Preserving original non-speech vocals (laughter/SFX) on ${nonSpeechWindows.length} window(s) from vocals.wav`);
+          filterComplexParts.push(
+            `[2:a]${preFilter}${bgFilter}[clean_bg]`,
+            `[${vocalsInputIdx}:a]${TTS_AUDIO_NORMALIZE_FILTER},${nonSpeechGateFilter}[non_speech_vocals]`,
+            `[clean_bg][non_speech_vocals][khmer_bus]amix=inputs=3:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
+          );
+        } else {
+          filterComplexParts.push(
+            `[2:a]${preFilter}${bgFilter}[clean_bg]`,
+            `[clean_bg][khmer_bus]amix=inputs=2:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
+          );
+        }
       } else {
         if (options.enableDemucs && !youtubeSafeAudio && soundMode !== "replace" && safeBgVol > 0.01) {
           throw new Error("AI Vocal Separation (Demucs) stem is missing. Rendering cancelled to prevent original Chinese dialogue leak.");
@@ -1085,6 +1110,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
           windowsHide: true,
         });
         applyBelowNormalPriority(proc);
+        registerProcess(proc, { type: "ffmpeg", jobId: jobId || null, label: "render-dubbed-video" });
       } catch (spawnErr) {
         console.error(`[FFmpegService] ❌ Failed to spawn FFmpeg process:`, spawnErr);
         if (tempAssPath && fs.existsSync(tempAssPath)) {
@@ -1384,6 +1410,7 @@ async function mergeVideosConcat({
         windowsHide: true,
       });
       applyBelowNormalPriority(proc);
+      registerProcess(proc, { type: "ffmpeg", jobId: jobId || null, label: "merge-videos-concat" });
 
       const regRecord = { proc, tempOutputPath: tempOutPath, interrupted: false, paused: false, cancelled: false };
       if (jobId) {

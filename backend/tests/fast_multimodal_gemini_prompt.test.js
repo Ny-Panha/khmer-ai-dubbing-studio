@@ -10,8 +10,7 @@ const {
 const {
   detectGender,
   getVoiceForGender,
-  detectSpeakerGender,
-} = require('../models/speakerRegistry');
+  } = require('../models/speakerRegistry');
 
 test('Fast-Execution Multimodal Prompt: exports and exact rule verification', () => {
   assert.ok(systemPrompt, 'systemPrompt should be defined and non-empty');

@@ -4,12 +4,10 @@ const os = require('os');
 const {
   extractFramesStreaming,
   extractFramesAtTimestamps,
-  extractSubtitleDifferenceGrid,
   detectSubtitleChangePoints,
   getVideoMetadata,
 } = require('../../ffmpegService');
 const {
-  formatSecondsToTimecode,
   OCR_ENGINE_MODES,
   resolveOcrEngineMode,
 } = require('../pipelineTypes');
@@ -17,7 +15,6 @@ const { createAbortError } = require('../../../utils/asyncSemaphore');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
   DEFAULT_OCR_ROI,
-  checkLocalChineseOcrStatus,
   isLocalChineseOcrAvailable,
   runLocalChineseOcr,
 } = require('../../ocr/localChineseOcrService');
@@ -134,7 +131,6 @@ async function extractChineseSubtitles({
   cacheDir = defaultCacheDir,
   isFastOcrMode = false,
   generationMode = null,
-  strictOcrReviewGate = false,
   ocrOnly = false,
   seriesId = null,
   episodeId = null,
@@ -198,7 +194,6 @@ async function extractChineseSubtitles({
     generationMode === 'ocr_only' ||
     process.env.FAST_OCR_MODE === 'true'
   );
-  const isFastOcr = fastOcrActive;
   const ocrEngineMode = ocrOnly ? OCR_ENGINE_MODES.HYBRID : resolveOcrEngineMode({ ocrMode, enableLocalOcr });
   const effectiveEnableLocalOcr = ocrOnly || ocrEngineMode === OCR_ENGINE_MODES.HYBRID;
   let activeWorkingModel = modelName || geminiQuotaTracker.getPreferredPrimaryModel(CASCADE_VISION_MODELS[0]);
@@ -384,7 +379,6 @@ async function extractChineseSubtitles({
     // Keep the original anchor grid for baseline coverage. Independently read
     // every cue sample, including timestamps previously linked to an anchor.
     const cueSamples = new Map();
-    const additionalSamples = new Set();
     const safeStartSec = Math.max(0, Number(startOffsetSec) || 0);
     const endSec = durationSec > 0 ? safeStartSec + durationSec : (cueStates.length > 0 ? cueStates[cueStates.length - 1].endSec : safeStartSec + 10);
 
@@ -1330,10 +1324,6 @@ async function extractChineseSubtitles({
     evaluatedCueStates.length = 0;
     const statesNeedingTieBreak = [];
 
-    const hasSampleObservation = (targetT) => {
-      const roundedT = parseFloat(Number(targetT).toFixed(2));
-      return completedMap.has(roundedT) || unresolvedMap.has(roundedT);
-    };
     const useMidpointOnlyEvaluation = Boolean(scheduleMidpointOnly && cueStates.length > 0);
 
     if (useMidpointOnlyEvaluation) {

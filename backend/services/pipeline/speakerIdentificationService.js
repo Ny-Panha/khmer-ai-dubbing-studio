@@ -142,7 +142,7 @@ function spawnAsync(bin, args, { timeoutMs = 45000, signal = null } = {}) {
   });
 }
 
-async function runCueVisualProbe({ videoPath, cues, workDir, startOffsetSec = 0, signal = null }) {
+async function runCueVisualProbe({ videoPath, cues, workDir, signal = null }) {
   const result = new Map();
   if (!videoPath || !fs.existsSync(videoPath) || !Array.isArray(cues) || cues.length === 0) {
     return result;
@@ -1005,7 +1005,6 @@ async function identifySpeakersForCues({
   modelName = null,
   mode = 'dialogue',
   seriesId = null,
-  episodeId = null,
   sourceMediaFingerprint = null,
   seriesSpeakerMap = {},
   castRegistry = [],
@@ -1571,7 +1570,7 @@ async function identifySpeakersForCues({
     let gtBenchmarkCorrect = 0;
     let gtAcousticCorrect = 0;
 
-    let finalCues = preliminary.map(({ idx, cue, visual, localMatch }) => {
+    let finalCues = preliminary.map(({ cue, visual, localMatch }) => {
       const mm = mmResults.get(cue.sourceCueId) || null;
       const isManual = Boolean(cue.userOverridden || cue.manualCharacterOverridden || cue.voiceAssignmentSource === 'manual' || cue.voiceOverride);
 

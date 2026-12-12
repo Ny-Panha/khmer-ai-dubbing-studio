@@ -151,7 +151,7 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
   });
 
   it('accepts a slightly overflowing cached Auto-Fit variant and rejects a severely overflowing plain 1x variant', async () => {
-    const { isAlreadyVerifiedSameVoice, isVerifiedVoiceVariantHit } = await import(
+    const { isAlreadyVerifiedSameVoice: _isAlreadyVerifiedSameVoice, isVerifiedVoiceVariantHit } = await import(
       pathToFileURL(path.join(rootDir, 'frontend/src/utils/voiceCacheUtils.js')).href
     );
     const voiceId = 'km-KH-SreymomNeural';
@@ -267,6 +267,11 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
     assert.equal(resolveAutoFitVoiceSwitchWindow([{ ...segments[1], userCustomSpeed: true }], 0), null);
     assert.equal(resolvePreservedAudioStart(segments[1], true, 50.84), 50.386);
     assert.equal(resolvePreservedAudioStart({ ...segments[1], userCustomSpeed: true }, true, 50.84), 50.84);
+    assert.equal(
+      resolvePreservedAudioStart({ ...segments[1], userCustomSpeed: true }, true, 50.84, true),
+      50.386,
+      'Voice switch must never jump a placed clip horizontally back to rawStartSec even when userCustomSpeed is true'
+    );
   });
 
   it('restores Auto-Fit metadata and bounds on an instant cached voice switch', async () => {
@@ -400,5 +405,72 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
     assert.ok(preserved59.audioEndSec <= 149.11, `Expected #59 audioEndSec <= 149.11 (before #60 @ 149.175), got ${preserved59.audioEndSec}`);
     assert.equal(preserved59.appliedSpeed, 1.5);
     assert.equal(preserved59.autoFitted, true);
+  });
+
+  it('keeps Auto-Fit active by default on voice switch even when previous voice was 1.00x and has a trailing Gap', async () => {
+    const { resolveAutoFitVoiceSwitchWindow } = await import(
+      pathToFileURL(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/voiceSwitchHelpers.js')).href
+    );
+    const { preserveFittedClipSlotBounds } = await import(
+      pathToFileURL(path.join(rootDir, 'frontend/src/hooks/audio-dubbing/voiceSwitchMetadata.js')).href
+    );
+
+    // Clip #74: 02:42.0 -> 02:43.8 (1.8s slot), followed by 1.2s Gap, then #75 at 02:45.0.
+    // Previously Male (Piseth) fit at 1.00x (so autoFitted was false, appliedSpeed 1.0).
+    const segments = [
+      {
+        id: 74,
+        startSec: 162.0,
+        endSec: 163.8,
+        audioStartSec: 162.0,
+        audioEndSec: 163.75,
+        appliedSpeed: 1,
+        autoFitted: false,
+        userCustomSpeed: false,
+      },
+      {
+        id: 75,
+        startSec: 165.0,
+        endSec: 167.0,
+        audioStartSec: 165.0,
+        audioEndSec: 167.0,
+      },
+    ];
+
+    const fitWindow = resolveAutoFitVoiceSwitchWindow(segments, 0, { allowDefaultAutoFit: true });
+    assert.deepEqual(fitWindow, {
+      startSec: 162.0,
+      endSec: 165.0,
+      targetEndSec: 163.8,
+      availableSlotDuration: 1.8,
+    });
+
+    // Switching to slower Female (Sreymom) yields 2.6s at 1.0x -> must auto-fit to 163.8 instead of spilling +0.8s into Gap!
+    const rawSreymom = {
+      id: 74,
+      startSec: 162.0,
+      endSec: 163.8,
+      audioStartSec: 162.0,
+      audioEndSec: 164.6,
+      audioDurationSec: 2.6,
+      naturalAudioDuration: 2.6,
+      baseAudioDurationSec: 2.6,
+      appliedSpeed: 1,
+      audioFileSpeed: 1,
+      userCustomSpeed: false,
+    };
+    const fitted = preserveFittedClipSlotBounds(rawSreymom, fitWindow, true);
+    assert.ok(fitted.audioEndSec <= 163.81, `Expected #74 to stay within slot <= 163.8s, got ${fitted.audioEndSec}`);
+    assert.equal(fitted.appliedSpeed, 1.45);
+    assert.equal(fitted.autoFitted, true);
+    assert.equal(fitted.autoStretch, true);
+
+    // Explicit manual speed must still opt out of default Auto-Fit
+    const manualWindow = resolveAutoFitVoiceSwitchWindow(
+      [{ ...segments[0], userCustomSpeed: true }, segments[1]],
+      0,
+      { allowDefaultAutoFit: true }
+    );
+    assert.equal(manualWindow, null);
   });
 });

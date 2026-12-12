@@ -2,10 +2,10 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process');
+const { registerProcess } = require('../../../utils/processRegistry');
 const { extractAudio } = require('../../ffmpegService');
 const {
-  classifySegmentAcousticGender,
   computeYinPitch,
   computeAcousticCueFeatures,
   clusterCueSpeakers,
@@ -79,6 +79,7 @@ function runSenseVoiceWorker({
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    registerProcess(child, { type: 'python', label: 'stage4-sensevoice' });
 
     let settled = false;
     let stdoutData = '';
@@ -665,6 +666,7 @@ Return JSON ONLY matching this schema:
             '-ar', '16000',
             pcmPath,
           ], { windowsHide: true, stdio: ['ignore', 'ignore', 'ignore'] });
+          registerProcess(proc, { type: 'ffmpeg', label: 'stage4-pcm' });
 
           const onAbort = () => {
             killChildTree(proc);
@@ -817,6 +819,7 @@ async function enrichCuesWithAcousticPitch(audioFilePath, cues = [], options = {
       let settled = false;
       let stderrData = '';
       const proc = spawn(ffmpegBin, ffmpegArgs, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+      registerProcess(proc, { type: 'ffmpeg', label: 'stage4-pitch-pcm' });
       proc.stderr.on('data', (data) => {
         stderrData += data.toString('utf8');
       });
@@ -860,9 +863,6 @@ async function enrichCuesWithAcousticPitch(audioFilePath, cues = [], options = {
 
     const pcmBuf = fs.readFileSync(pcmPath);
     const pcmData = new Int16Array(pcmBuf.buffer, pcmBuf.byteOffset, Math.floor(pcmBuf.length / 2));
-
-    const FRAME_SAMPLES = 2400; // 150ms at 16kHz
-    const HOP_SAMPLES = 1200;   // 75ms hop (50% overlap)
 
     for (const cue of cues) {
       const cueStart = Number(cue.startSec ?? cue.start ?? 0);

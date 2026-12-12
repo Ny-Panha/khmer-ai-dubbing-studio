@@ -3,7 +3,6 @@ import { formatMinSec, getSegmentAudioDuration, getSegmentTimelineDuration, pars
 import {
   getPixelsPerSecond,
   syncSegmentsWithMovedClip,
-  findSegmentIndex,
   resolveSegmentAtTime,
   resolveSegmentTimeBounds,
   resolveVoiceSegmentEffectiveRange,
@@ -57,7 +56,6 @@ function TimelineEditor({
   duration = 0,
   isPlaying = false,
   onSeek,
-  onPlayPause,
   videoClips = [],
   activeClipId = null,
   onSelectClip,
@@ -92,12 +90,9 @@ function TimelineEditor({
   canRedo = false,
   onUndo = null,
   onRedo = null,
-  onGenerateAudio = null,
-  isGeneratingAudio = false,
   speakerRegistry = {},
   onAddClipToTimeline = null,
   mediaAssets = [],
-  activeTab = 'media',
   onImportClick = null,
   onVideoSelected = null,
   seriesId = null,
@@ -185,7 +180,7 @@ function TimelineEditor({
   }, [scriptSegments]);
 
   // Dynamic Multi-Track Layer Allocation (Smart VOICE 1 Male / VOICE 2 Female & Stagger Routing)
-  const { segmentRows, calculatedVoiceRows, highestUsedVoiceRow = 0, calculatedSubRows } = React.useMemo(() => {
+  const { segmentRows, highestUsedVoiceRow = 0 } = React.useMemo(() => {
     if (!scriptSegments || scriptSegments.length === 0) {
       return { segmentRows: [], calculatedVoiceRows: 1, highestUsedVoiceRow: 0, calculatedSubRows: 1 };
     }
@@ -2447,6 +2442,9 @@ function TimelineEditor({
       {/* 1. Divider Toolbar */}
       <TimelineToolbar
         selectedVideo={selectedVideo}
+        selectedSegmentId={selectedSegKey}
+        activeClipId={activeClipId}
+        selectedClipKind={selectedClipKind}
         onResetFullVideo={onResetFullVideo}
         canUndo={canUndo}
         onUndo={onUndo}

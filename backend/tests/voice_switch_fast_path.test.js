@@ -130,7 +130,13 @@ describe('Single-Segment Voice Switch Fast Path & Honest Generating Status', () 
     assert.ok(voiceBody.includes('signal: voiceSwitchController?.signal'), 'The abort signal must reach the TTS API');
     assert.ok(voiceBody.includes('previousAudioUrl'), 'The existing clip audio must remain available while synthesis runs');
     assert.ok(voiceBody.includes('isVoiceSwitching: true'), 'Only the switched segment should show generating state');
-    assert.ok(schedulerSrc.includes('const sUrl = seg.audioUrl'), 'The timeline scheduler must continue scheduling preserved segment audio');
-    assert.ok(!schedulerSrc.includes('seg.audioOutdated'), 'Outdated master narration must not mute preserved per-segment playback');
+    assert.ok(
+      schedulerSrc.includes('resolveSegmentAudioUrl(seg') || schedulerSrc.includes('const sUrl = seg.audioUrl'),
+      'The timeline scheduler must continue scheduling preserved segment audio'
+    );
+    assert.ok(
+      schedulerSrc.includes('isSegmentAudioOutdated(seg)') && !schedulerSrc.includes('episode.audioOutdated'),
+      'Only individually outdated/switching segments should be skipped; episode-level master invalidation must not mute healthy segments'
+    );
   });
 });

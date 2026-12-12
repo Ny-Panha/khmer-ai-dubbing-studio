@@ -39,10 +39,9 @@ const uploadCookies = multer({
  * GET /api/download/status
  * Check whether yt-dlp is installed on the machine (or at custom binaryPath)
  */
-router.get("/status", async (req, res) => {
+router.get("/status", async (_req, res) => {
   try {
-    const customBinaryPath = typeof req.query.binaryPath === "string" ? req.query.binaryPath : "";
-    const status = await checkYtDlpStatus({ customBinaryPath });
+    const status = await checkYtDlpStatus();
     res.set("Cache-Control", "no-store").json({
       success: true,
       ...status,
@@ -106,11 +105,7 @@ router.post("/start", async (req, res) => {
       folderName: body.folderName || "",
       seriesId: body.seriesId || "",
       newSeriesTitle: body.newSeriesTitle || "",
-      subLangMode: body.subLangMode || "auto",
-      cookieMode: body.cookieMode || "auto",
-      cookieBrowser: body.cookieBrowser || "chrome",
       cookieFilePath: body.cookieFilePath || "",
-      customBinaryPath: body.customBinaryPath || "",
     });
     res.status(202).json({
       success: true,

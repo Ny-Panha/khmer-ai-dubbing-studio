@@ -12,10 +12,9 @@ const {
   getOcrCheckpointPath,
   saveOcrCheckpoint,
   loadOcrCheckpoint,
-  CASCADE_VISION_MODELS,
   visionModelCooldownMap,
 } = require('../services/pipeline/stages/stage3_extractChineseSubtitles');
-const { createAbortError } = require('../utils/asyncSemaphore');
+
 
 test('1. Error Classification: Distinguishes 429, 503, 504, client timeouts, network errors, and auth errors', () => {
   const err429 = new Error('429 RESOURCE_EXHAUSTED: Rate limit exceeded');
@@ -71,7 +70,7 @@ test('3. 503 then successful retry on same model', async () => {
   let callCount = 0;
   const mockAiClient = {
     models: {
-      async generateContent({ model }) {
+      async generateContent({ model: _model }) {
         callCount++;
         if (callCount === 1) {
           const err = new Error('503 Service Unavailable: High demand on gemini-3.5-flash-lite');

@@ -18,6 +18,8 @@ const {
 const { getSeriesMetadata } = require('./episodeStorage');
 const {
   readSeriesManifestAsync,
+  readEpisodeFromManifestAsync,
+  saveEpisodeDataAndManifestAsync,
   saveSeriesMetadataAsync,
 } = require('./episodeStorageAsync');
 
@@ -151,6 +153,11 @@ async function applyGlobalVideoEditSettings(seriesId, normalizedEdit, scopedReco
     const saved = await withSeriesMetadataLock(sId, async () => {
       const freshSeries = await readSeriesManifestAsync(sId, { projectsDir });
       if (!freshSeries) return false;
+      freshSeries.episodes = await Promise.all(
+        (freshSeries.episodes || []).map((ep) =>
+          readEpisodeFromManifestAsync(sId, ep, { projectsDir, skipDiskHydration: true, skipNormalize: true })
+        )
+      );
       freshSeries.videoEditSettings = { ...scopedRecord };
       updatedEpisodeCount += patchSeriesEpisodesVideoEdit(freshSeries, normalizedEdit, 'global', updatedAt);
       return saveSeriesMetadataAsync(freshSeries, { projectsDir });
@@ -204,17 +211,32 @@ async function applyScopedVideoEditSettings(seriesId, episodeId, settings, optio
     if (!freshSeries) return false;
 
     if (scope === 'folder') {
+      freshSeries.episodes = await Promise.all(
+        (freshSeries.episodes || []).map((ep) =>
+          readEpisodeFromManifestAsync(cleanSeries, ep, { projectsDir, skipDiskHydration: true, skipNormalize: true })
+        )
+      );
       freshSeries.videoEditSettings = { ...scopedRecord };
       updatedEpisodeCount += patchSeriesEpisodesVideoEdit(freshSeries, normalizedEdit, 'folder', updatedAt);
       return saveSeriesMetadataAsync(freshSeries, { projectsDir });
     }
 
-    const targetEp = findEpisodeById(freshSeries, episodeId);
+    const targetManifestEp = findEpisodeById(freshSeries, episodeId);
+    if (!targetManifestEp) return false;
+    const targetEp = await readEpisodeFromManifestAsync(cleanSeries, targetManifestEp, {
+      projectsDir,
+      skipDiskHydration: true,
+      skipNormalize: true,
+    });
     if (!targetEp) return false;
     if (applyVideoEditPatchToEpisode(targetEp, normalizedEdit, 'episode', updatedAt)) {
       updatedEpisodeCount++;
     }
-    return saveSeriesMetadataAsync(freshSeries, { projectsDir });
+    const { manifest } = await saveEpisodeDataAndManifestAsync(freshSeries, targetEp, {
+      projectsDir,
+      skipNormalize: true,
+    });
+    return manifest;
   }, { projectsDir });
 
   if (!savedSeries) {

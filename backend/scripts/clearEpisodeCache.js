@@ -15,7 +15,7 @@ const CHUNKS_CACHE_DIR = path.join(CACHE_DIR, 'chunks');
 const ROOT_CHUNKS_CACHE_DIR = path.join(__dirname, '..', '..', 'uploads', 'cache', 'chunks');
 
 function clearCache(options = {}) {
-  const { all = false, seriesId = null, episodeId = null } = options;
+  const { seriesId = null, episodeId = null } = options;
   console.log(`\n🧹 [Clear Cache] ចាប់ផ្តើមសម្អាត Cache (uploads/cache)...`);
 
   let removedCount = 0;

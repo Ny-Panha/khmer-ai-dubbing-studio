@@ -16,7 +16,6 @@ import {
   formatMinSec,
   getSegmentAudioDuration,
   getSegmentTimelineDuration,
-  hasSegmentAudio,
 } from './timestampUtils.js';
 
 import {
@@ -227,7 +226,7 @@ export function deleteVideoClip(state, { clipId, totalDuration }) {
 
   const covered = [];
   let cursor = 0;
-  remaining.forEach((clip, index) => {
+  remaining.forEach((clip) => {
     if (clip.start > cursor + 0.000001) {
       covered.push({
         ...gap,

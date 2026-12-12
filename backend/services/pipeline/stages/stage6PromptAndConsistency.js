@@ -4,7 +4,6 @@ const crypto = require('crypto');
 const { formatSecondsToTimecode } = require('../pipelineTypes');
 const { detectSpeakerGender, reconcileCharacterVoices } = require('../../../models/speakerRegistry');
 const { toAsciiPinyinSlug } = require('../../../utils/pinyinSpeakerUtils');
-const { isAuthOrInvalidKeyError, isQuotaOrRateLimitError } = require('../../geminiKeyManager');
 const { TRANSLATION_CASCADE_MODELS, isFlashLiteModel } = require('../../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const { isOpenAIModel } = require('../../openaiClientService');
@@ -13,12 +12,6 @@ const {
   shouldSkipNonSpeechTts,
   isSuspiciouslyShortKhmerTranslation,
   validateKhmerTranslationQuality,
-  stripPunctuationForSpeech,
-  isExplicitFillerKhmer,
-  containsChineseHanzi,
-  containsForeignScriptLeak,
-  isExpressiveVocalizationSource,
-  isPureDescriptiveSoundLabel,
 } = require('../../../utils/translationQuality');
 const {
   classifyTextEvent,
@@ -792,12 +785,6 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
   const visGender = String(targetSeg.visualGender || '').toLowerCase();
 
   if (!isOcrSeg) {
-    const hasVerifiedStep1 = Boolean(
-      targetSeg.speakerStatus === 'verified' ||
-      targetSeg.speakerVerified === true ||
-      targetSeg.voiceAssignmentSource === 'multimodal_verified' ||
-      targetSeg.voiceAssignmentSource === 'series_glossary'
-    );
     if (isStep1ReviewNeeded) {
       targetSeg.voiceGender = 'unknown';
       targetSeg.speakerGender = 'UNKNOWN';
@@ -1851,7 +1838,7 @@ function extractSingleLineRescueCandidate(parsed, expectedItem) {
  * @returns {Promise<{ mode: string, genre: string, detectedGenre: string, summary: string, scriptSegments: Array, translationReport?: object }>}
  */
 
-function condenseKhmerDialogue(khmerText = '', targetWordLimit = 0) {
+function condenseKhmerDialogue(khmerText = '', _targetWordLimit = 0) {
   if (!khmerText || typeof khmerText !== 'string') return khmerText;
   // Keep the compatibility API, but never delete lexical content to meet a timing budget.
   // Phrases such as "កុំបារម្ភអី" and "ទាល់តែសោះ" can carry essential meaning.

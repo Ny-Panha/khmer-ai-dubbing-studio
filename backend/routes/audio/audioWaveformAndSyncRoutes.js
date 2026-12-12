@@ -10,7 +10,7 @@ const { isSegmentMuted } = require("../../models/segmentModel");
 const { SUPPORTED_VOICES, getSupportedVoices, computeMasterAudioSignature } = require("../../services/ttsService");
 const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
 const { createSynchronizedNarrationAudio, parseTimeToSec } = require("../../services/ffmpegService");
-const { withSeriesMetadataLock, updateSeriesMetadataAsync } = require("../../services/episodeService");
+const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
 const {
   getUploadsDir,
   activeSyncJobs,
@@ -170,10 +170,7 @@ async function persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segm
         if (err.code === "ENOENT") return;
         throw err;
       }
-      await updateSeriesMetadataAsync(cleanSeries, (seriesMeta) => {
-        const targetEp = (seriesMeta?.episodes || []).find(
-          (e) => String(e.id) === String(cleanEpisode) || String(e.episodeNumber) === String(cleanEpisode)
-        );
+      await updateEpisodeMetadataAsync(cleanSeries, cleanEpisode, (targetEp) => {
         if (!targetEp?.scriptData || !Array.isArray(targetEp.scriptData.segments)) return false;
 
         const { byUid, byId } = buildSegmentLookupMaps(segments);
@@ -183,12 +180,12 @@ async function persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segm
         });
 
         targetEp.scriptData.updatedAt = Date.now();
-        console.log(`[Sync Audio] ✅ Auto-persisted ${segments.length} synced segments to series.json for ${cleanSeries} [${cleanEpisode}]`);
+        console.log(`[Sync Audio] ✅ Auto-persisted ${segments.length} synced segments to episode-data.json for ${cleanSeries} [${cleanEpisode}]`);
         return true;
-      }, { skipHydration: true });
+      }, { skipDiskHydration: true, skipNormalize: true });
     });
   } catch (saveErr) {
-    console.warn("[Sync Audio] Could not auto-persist synced segments to series.json:", saveErr.message);
+    console.warn("[Sync Audio] Could not auto-persist synced segments to episode-data.json:", saveErr.message);
   }
 }
 
@@ -278,11 +275,23 @@ async function handleSyncAudio(req, res) {
       return res.json({ ...baseResponse, cached: true });
     }
 
-    if (activeSyncJobs.has(fullAudioPath)) {
+    while (activeSyncJobs.has(fullAudioPath)) {
+      const inFlight = activeSyncJobs.get(fullAudioPath);
       console.log(`[Sync Audio] ⏳ Joining in-flight sync for ${fullAudioPath}...`);
-      await activeSyncJobs.get(fullAudioPath);
-      await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
-      return res.json(baseResponse);
+      try {
+        await inFlight.promise;
+      } catch (_inFlightErr) {
+        // Let this caller re-evaluate cache / run fresh sync if previous job failed
+      }
+      if (inFlight.fingerprint === fingerprint && await isMasterSyncCacheHit(fullAudioPath, metaPath, fingerprint)) {
+        await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
+        return res.json({ ...baseResponse, coalesced: true });
+      }
+      // Fingerprint changed while waiting — re-check cache or fall through to run fresh sync for current fingerprint
+      if (await isMasterSyncCacheHit(fullAudioPath, metaPath, fingerprint)) {
+        await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
+        return res.json({ ...baseResponse, cached: true });
+      }
     }
 
     // Persist segment timing, lane placement, and userShifted anchor flags IMMEDIATELY before FFmpeg runs
@@ -308,14 +317,16 @@ async function handleSyncAudio(req, res) {
       });
     })();
 
-    activeSyncJobs.set(fullAudioPath, syncPromise);
+    const syncEntry = { promise: syncPromise, fingerprint };
+    activeSyncJobs.set(fullAudioPath, syncEntry);
     try {
       await syncPromise;
     } finally {
-      activeSyncJobs.delete(fullAudioPath);
+      if (activeSyncJobs.get(fullAudioPath) === syncEntry) {
+        activeSyncJobs.delete(fullAudioPath);
+      }
     }
 
-    await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
     return res.json(baseResponse);
   } catch (error) {
     console.error("Audio sync error:", error);

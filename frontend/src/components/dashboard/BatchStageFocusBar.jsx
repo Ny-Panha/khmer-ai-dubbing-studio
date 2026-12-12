@@ -247,6 +247,16 @@ export default function BatchStageFocusBar({
   const isVoiceRunning = runnerStates?.voice?.status === 'running';
   const isAutoFitRunning = runnerStates?.autofit?.status === 'running';
   const isCleanBgmRunning = runnerStates?.clean_bgm?.status === 'running';
+  const isGenderScanBlocked = Boolean(
+    isBatchRescanningGender ||
+    isActiveStageSelectionLocked ||
+    isAllRunning ||
+    isTranslateRunning ||
+    isRepairRunning ||
+    isVoiceRunning ||
+    isAutoFitRunning
+  );
+  const rescanGenderDisabled = !actionTargets.canRedo || isGenderScanBlocked;
 
   const triggerSequentialWithDialogFallback = async (stepKey, targetEps, opts) => {
     const res = await runSequentialStep(stepKey, targetEps, opts).catch((err) => ({
@@ -935,19 +945,21 @@ export default function BatchStageFocusBar({
                       <button
                         type="button"
                         data-testid="top-btn-rescan-gender-batch"
-                        disabled={redoDisabled}
+                        disabled={rescanGenderDisabled}
                         onClick={() => onBatchRescanGender(effectiveTargetEpisodes)}
                         style={{
                           ...ACTION_BTN_STYLE,
-                          background: redoDisabled ? 'var(--bg-secondary-panel)' : 'rgba(244, 114, 182, 0.16)',
-                          border: redoDisabled ? '1px solid var(--border-subtle)' : '1px solid rgba(244, 114, 182, 0.45)',
-                          color: redoDisabled ? 'var(--text-dim)' : '#F9A8D4',
-                          cursor: redoDisabled ? 'not-allowed' : 'pointer',
-                          opacity: redoDisabled ? 0.5 : 1,
+                          background: rescanGenderDisabled ? 'var(--bg-secondary-panel)' : 'rgba(244, 114, 182, 0.16)',
+                          border: rescanGenderDisabled ? '1px solid var(--border-subtle)' : '1px solid rgba(244, 114, 182, 0.45)',
+                          color: rescanGenderDisabled ? 'var(--text-dim)' : '#F9A8D4',
+                          cursor: rescanGenderDisabled ? 'not-allowed' : 'pointer',
+                          opacity: rescanGenderDisabled ? 0.5 : 1,
                         }}
                         title={
-                          redoDisabled
-                            ? redoDisabledTitle
+                          rescanGenderDisabled
+                            ? (isGenderScanBlocked
+                              ? 'កំពុងដំណើរការ Script / សំឡេង AI — សូមរង់ចាំឱ្យចប់សិន'
+                              : redoDisabledTitle)
                             : `ស្កេនសំឡេង ប្រុស/ស្រី 1-by-1 ដោយស្វ័យប្រវត្តិ លើ ${redoCount} ភាគដែលបានជ្រើស`
                         }
                       >

@@ -190,7 +190,7 @@ export function createStepResult({
   };
 }
 
-const TRANSIENT_RUNNER_ERROR_RE = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|500|502|503|504|timeout|timed out|temporarily unreachable|Failed to fetch|network|ended unexpectedly|temporarily interrupted/i;
+const TRANSIENT_RUNNER_ERROR_RE = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|429|500|502|503|504|timeout|timed out|temporarily unreachable|Failed to fetch|network|ended unexpectedly|temporarily interrupted/i;
 const SYSTEMIC_BACKEND_DOWN_RE = /ECONNREFUSED|Failed to fetch|temporarily unreachable|NetworkError/i;
 
 export function isTransientRunnerError(errOrText) {
@@ -212,9 +212,8 @@ export function isSystemicBackendDownError(errOrText) {
  * - Returns `'abort'` when explicitly cancelled/stopped by user.
  * - Returns `'continue_review'` when an episode returns REVIEW_NEEDED on steps that support continuing
  *   (`translate`, `repair`, `voice`, `autofit`).
- * - Returns `'continue_failed'` when `'autofit'` or `'clean_bgm'` encounters a single-episode error so
- *   remaining queued episodes keep running automatically instead of halting the whole batch (unless
- *   repeated systemic backend-down errors >= 3 occur).
+ * - Returns `'continue_failed'` for recoverable Auto-Fit/Clean BGM errors or opted-in transient
+ *   translation failures so remaining queued episodes can keep running.
  * - Returns `'halt_failed'` for fatal errors on other steps, or `'completed'` on success/skip.
  */
 export function resolveSequentialStepContinuation(stepType, stepResult, aborted = false, opts = {}) {
@@ -232,6 +231,10 @@ export function resolveSequentialStepContinuation(stepType, stepResult, aborted 
     (stepType === 'translate' || stepType === 'repair' || stepType === 'voice' || stepType === 'autofit')
   ) {
     return 'continue_review';
+  }
+  if (stepType === 'translate' && opts?.continueTransientFailure) {
+    const consecutiveBackendDown = Number(opts?.consecutiveBackendDown || 0);
+    return consecutiveBackendDown >= 3 ? 'halt_failed' : 'continue_failed';
   }
   if (stepResult && !stepResult.success && !stepResult.skipped) {
     if (stepType === 'autofit' || stepType === 'clean_bgm') {

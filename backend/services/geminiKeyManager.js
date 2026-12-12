@@ -234,7 +234,7 @@ function isQuotaOrRateLimitError(err) {
   );
 }
 
-function markKeyAsInvalid(key, statusOrReason = 401) {
+function markKeyAsInvalid(key, _statusOrReason = 401) {
   if (!key) return;
   globalInvalidKeys.add(key);
 }

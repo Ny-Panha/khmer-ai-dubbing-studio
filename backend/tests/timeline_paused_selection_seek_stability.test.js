@@ -47,7 +47,7 @@ describe('Paused Selection & Playhead Stability Suite (No Snap-back)', () => {
     let isPlaying = false;
     let currentTime = 8.3; // clicked at 8.3s
     let selectedClipId = 'clip-gap-1';
-    let selectedClipKind = 'video';
+    
     let selectedSegmentId = null;
 
     // Simulate HTML5 <video> background timeupdate events firing at 5.0s or 5.3s while paused
@@ -74,7 +74,7 @@ describe('Paused Selection & Playhead Stability Suite (No Snap-back)', () => {
     let isPlaying = false;
     let currentTime = 5.0;
     let selectedClipId = 'clip-2';
-    let selectedClipKind = 'video';
+    
     let selectedSegmentId = 2;
 
     const simulateVideoTimeUpdate = (videoCurrentTime) => {
@@ -94,7 +94,7 @@ describe('Paused Selection & Playhead Stability Suite (No Snap-back)', () => {
   it('4. Normal playback following resumes when playing', () => {
     let isPlaying = true;
     let currentTime = 5.0;
-    let selectedClipId = 'clip-2';
+    
 
     const simulateVideoTimeUpdate = (newTlTime) => {
       if (!isPlaying) return;

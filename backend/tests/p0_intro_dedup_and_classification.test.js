@@ -10,7 +10,6 @@ const {
   reconstructVerticalChineseText,
   consolidateContinuousIntroductionCues,
   isIntroductionCategory,
-  isNonSpokenMetadataCategory,
   NARRATOR_SPEAKER_LABEL,
   NARRATOR_SPEAKER_ID,
 } = require('../utils/textEventClassifier');
@@ -25,7 +24,7 @@ const {
   applyTranslatedSegmentResult,
   enforceEpisodeCharacterConsistency,
 } = require('../services/pipeline/stages/stage6PromptAndConsistency');
-const { repairDuplicateIntroductionsInSegments, repairEpisodeIntroductions } = require('../services/pipeline/introductionRepairService');
+const { repairEpisodeIntroductions } = require('../services/pipeline/introductionRepairService');
 const { translateAndValidateKhmer } = require('../services/pipeline/stages/stage7_translateAndValidateKhmer');
 const { validateSubtitleTiming } = require('../services/pipeline/stages/stage8_validateSubtitleTiming');
 const { generateModeSpecificScript } = require('../services/pipeline/stages/stage6_generateModeSpecificScript');

@@ -9,7 +9,7 @@ const express = require('express');
 
 const { runRepairBrokenSegmentsJob } = require('../services/repairBrokenService');
 const { ProductionJobQueue, JOB_STATUS } = require('../services/pipeline/productionJobQueue');
-const { scanEpisodeBrokenSegments } = require('../utils/translationQuality');
+
 
 function makeTempProjectsDir() {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dragondub-repair-scope-'));

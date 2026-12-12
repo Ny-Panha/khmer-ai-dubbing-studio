@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
+const { registerProcess } = require("../utils/processRegistry");
 const { FFMPEG_PATH } = require("./ffmpegService");
 
 async function isMp4Faststart(filePath) {
@@ -55,6 +56,7 @@ function runFaststartRemux(filePath, outputPath, ffmpegPath) {
       "-movflags", "+faststart",
       "-y", outputPath,
     ], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+    registerProcess(child, { type: "ffmpeg", label: "mp4-faststart" });
 
     let stderr = "";
     child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });

@@ -125,7 +125,6 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
 
   const stateColor = isFailed ? '#ef4444' : (isDone ? '#10b981' : '#FF8577');
   const stateBorder = isFailed ? 'rgba(239, 68, 68, 0.55)' : (isDone ? 'rgba(16, 185, 129, 0.5)' : 'rgba(255, 133, 119, 0.55)');
-  const stateGlow = isFailed ? '0 4px 20px rgba(239, 68, 68, 0.22)' : (isDone ? '0 4px 20px rgba(16, 185, 129, 0.22)' : '0 4px 20px rgba(255, 133, 119, 0.25)');
 
   return (
     <div

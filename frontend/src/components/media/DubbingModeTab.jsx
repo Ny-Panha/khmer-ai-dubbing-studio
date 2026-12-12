@@ -1,8 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
-  Sparkles, BookOpen, Loader2, AlertCircle, ArrowRight, CheckCircle2, Mic, Volume2, Film, RefreshCw, ChevronDown, Settings2, FileText, Check, Terminal, Zap, Layers, MessageSquare, Crown, Briefcase, UserCheck, Building2, Smile, X, Upload
+  Sparkles, BookOpen, Loader2, AlertCircle, ArrowRight, CheckCircle2, Mic, Volume2, Film, RefreshCw, ChevronDown, Settings2, FileText, Check, Terminal, Zap, Layers, MessageSquare
 } from 'lucide-react';
-import { importSubtitlesApi } from '../../services/api';
 import { subscribeToStepProgress, waitForStepProgress } from '../../services/stepProgressStream';
 import { shouldSkipNonSpeechTts } from '../../utils/translationQuality';
 import { DubbingStepButton } from '../../features/dubbing-runner';
@@ -31,7 +30,6 @@ export default function DubbingModeTab({
   setDubbingMode,
   recapStyle,
   setRecapStyle,
-  RECAP_PRESETS,
   promptInput,
   setPromptInput,
   handleTriggerScript,
@@ -49,12 +47,8 @@ export default function DubbingModeTab({
   audioProgress = 0,
   audioStage = '',
   episodeId = null,
-  seriesId = null,
   activeSeries = null,
   activeEpisode = null,
-  onUpdateScript = null,
-  onRefreshSeries = null,
-  apiKey = null,
 }) {
   const [generationMode, setGenerationMode] = useState(
     activeEpisode?.generationMode ||
@@ -62,12 +56,6 @@ export default function DubbingModeTab({
     scriptData?.generationMode ||
     'standard'
   );
-  const [isImportingSubtitles, setIsImportingSubtitles] = useState(false);
-  const [subtitleImportMode, setSubtitleImportMode] = useState('auto');
-  const [importErrors, setImportErrors] = useState([]);
-  const [importSuccess, setImportSuccess] = useState(null);
-  const [pendingImportFile, setPendingImportFile] = useState(null);
-  const fileInputRef = useRef(null);
 
   const [narratorGender, setNarratorGender] = useState('male');
   const [selectedGenre, setSelectedGenre] = useState(() =>
@@ -127,102 +115,12 @@ export default function DubbingModeTab({
     setGenerationMode(detectedMode || 'standard');
   }, [activeEpisode?.id, activeEpisode?.generationMode, activeEpisode?.scriptData?.generationMode, scriptData?.generationMode]);
 
-  const handleSelectSubtitleFile = (file) => {
-    if (!file) return;
-    if (hasExistingScript) {
-      setPendingImportFile(file);
-      return;
-    }
-    handleImportSubtitleFile(file, subtitleImportMode);
-  };
-
-  const handleImportSubtitleFile = async (file, modeOverride = null) => {
-    if (!file) return;
-    const effectiveMode = modeOverride || subtitleImportMode;
-    setImportErrors([]);
-    setImportSuccess(null);
-    setIsImportingSubtitles(true);
-
-    try {
-      const reader = new FileReader();
-      reader.onerror = () => {
-        setImportErrors(['Failed to read subtitle file']);
-        setIsImportingSubtitles(false);
-      };
-      reader.onload = async (e) => {
-        try {
-          const content = e.target.result;
-          const ext = file.name.split('.').pop().toLowerCase();
-          const fileType = ext === 'json' ? 'json' : 'srt';
-          const resolvedSeriesId = seriesId || activeSeries?.id || activeEpisode?.seriesId || 'drama_project';
-          const resolvedEpisodeId = episodeId || activeEpisode?.id || 'ep_1';
-
-          const res = await importSubtitlesApi({
-            fileContent: content,
-            fileType,
-            seriesId: resolvedSeriesId,
-            episodeId: resolvedEpisodeId,
-            defaultGender: narratorGender,
-            apiKey: apiKey || undefined,
-            force: true,
-            confirmed: true,
-            importMode: effectiveMode,
-            skipTranslation: effectiveMode === 'import_only',
-          });
-
-          if (res.success && res.segments) {
-            const successMsg = res.isKhmerDirect
-              ? `Import Subtitle ខ្មែរជោគជ័យ ${res.count || res.segments.length} ឃ្លា (⚡ 0 Gemini API · រួចរាល់សម្រាប់ Edge TTS)!`
-              : `Import ជោគជ័យ ${res.count || res.segments.length} ឃ្លា!`;
-            setImportSuccess(successMsg);
-            setGenerationMode('fast_ocr');
-            setShowRegenerateForm(false);
-
-            let syncedFromServer = false;
-            if (res.persisted && typeof onRefreshSeries === 'function') {
-              try {
-                await onRefreshSeries();
-                syncedFromServer = true;
-              } catch (_) {}
-            }
-            if (!syncedFromServer && onUpdateScript) {
-              onUpdateScript({
-                ...(scriptData || {}),
-                mode: 'fast_ocr',
-                generationMode: 'fast_ocr',
-                source: res.isKhmerDirect ? 'imported_khmer_subtitles' : 'imported_subtitles',
-                subtitleLanguage: res.isKhmerDirect ? 'khmer' : 'auto',
-                importMode: effectiveMode,
-                segments: res.segments,
-              });
-            }
-          }
-          if (res.validationErrors?.length > 0) {
-            setImportErrors(res.validationErrors);
-          }
-        } catch (err) {
-          const errList = err.data?.validationErrors || [err.message || 'Import Subtitle failed'];
-          setImportErrors(errList);
-        } finally {
-          setIsImportingSubtitles(false);
-        }
-      };
-      reader.readAsText(file, 'utf-8');
-    } catch (err) {
-      setImportErrors([err.message || 'Failed to read file']);
-      setIsImportingSubtitles(false);
-    }
-  };
-
   const prevEpRef = useRef(activeEpisode?.id || episodeId);
 
   useEffect(() => {
     const curEpId = activeEpisode?.id || episodeId;
     if (prevEpRef.current !== curEpId) {
       prevEpRef.current = curEpId;
-      setImportSuccess(null);
-      setImportErrors([]);
-      setPendingImportFile(null);
       const nextGenre = normalizeGenre(
         scriptData?.genre ||
         scriptData?.detectedGenre ||
@@ -554,19 +452,6 @@ export default function DubbingModeTab({
 
   return (
     <div className="media-tab-content">
-      {/* Shared hidden .srt / .json file input accessible in both Script Ready (State A) and Form (State B) */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".srt,.json"
-        data-testid="input-dubbing-srt-file"
-        style={{ display: 'none' }}
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) handleSelectSubtitleFile(file);
-          e.target.value = '';
-        }}
-      />
       {!selectedVideo ? (
         <div 
           className="motion-lift"
@@ -681,44 +566,6 @@ export default function DubbingModeTab({
               </span>
             </div>
 
-            {/* Badges */}
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
-              {scriptData?.translationSource === 'chatgpt_srt_bridge' || scriptData?.source === 'chatgpt_srt_bridge' ? (
-                <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(16, 185, 129, 0.14)', color: '#34d399', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(52, 211, 153, 0.32)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <Sparkles size={11} />
-                  <span>Import SRT</span>
-                </span>
-              ) : scriptData?.source === 'imported_khmer_subtitles' || scriptData?.source === 'imported_subtitles' ? (
-                <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(16, 185, 129, 0.12)', color: '#34d399', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(52, 211, 153, 0.3)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <Upload size={11} />
-                  <span>SRT Import</span>
-                </span>
-              ) : generationMode === 'ocr_only' || scriptData?.ocrOnly || scriptData?.source === 'ocr_only_srt' ? (
-                <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(16, 185, 129, 0.14)', color: '#34d399', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(52, 211, 153, 0.32)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <FileText size={11} />
-                  <span>SRT ចិន (10-Step)</span>
-                </span>
-              ) : generationMode === 'fast_ocr' ? (
-                <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(234, 179, 8, 0.12)', color: '#eab308', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(234, 179, 8, 0.28)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <Zap size={11} />
-                  <span>Fast OCR</span>
-                </span>
-              ) : (
-                <span style={{ fontSize: '11px', fontWeight: 600, background: 'rgba(168, 85, 247, 0.14)', color: '#c084fc', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(168, 85, 247, 0.32)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  <Layers size={11} />
-                  <span>10-Step Full</span>
-                </span>
-              )}
-              <span style={{ fontSize: '11px', background: 'var(--bg-elevated-panel)', color: 'var(--text-secondary)', padding: '2px 8px', borderRadius: 4, border: '1px solid var(--border-subtle)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <MessageSquare size={11} />
-                <span>{dubbingMode === 'dialogue' ? 'សន្ទនាតួអង្គ' : 'សម្រាយរឿង'}</span>
-              </span>
-              <span style={{ fontSize: '11px', background: 'rgba(56, 189, 248, 0.1)', color: 'var(--primary-accent)', padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(56, 189, 248, 0.25)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <Sparkles size={11} />
-                <span>{selectedGenre === 'ancient' ? 'បុរាណចិន' : (selectedGenre === 'modern' ? 'សម័យទំនើប' : (selectedGenre === 'action' ? 'Action' : (selectedGenre === 'comedy' ? 'កំប្លែង' : selectedGenre)))}</span>
-              </span>
-            </div>
-
             {/* Primary Action: Go to Tab 3 for Line-by-Line Subtitle Review */}
             <button
               type="button"
@@ -745,118 +592,6 @@ export default function DubbingModeTab({
               </span>
               <ArrowRight size={14} color="var(--text-dim)" style={{ flexShrink: 0 }} />
             </button>
-
-            {/* 1-Click Import .SRT Subtitle Button */}
-            <button
-              type="button"
-              data-testid="btn-dubbing-import-srt"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={isImportingSubtitles}
-              style={{
-                width: '100%',
-                minHeight: 34,
-                marginTop: 6,
-                padding: '7px 12px',
-                borderRadius: 6,
-                border: '1px solid rgba(52, 211, 153, 0.32)',
-                background: 'rgba(16, 185, 129, 0.08)',
-                color: 'var(--text-primary)',
-                fontSize: '11.5px',
-                fontWeight: 600,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                cursor: isImportingSubtitles ? 'not-allowed' : 'pointer',
-              }}
-              title="បញ្ចូល File Subtitle (.srt ឬ .json) — ស្វ័យប្រវត្តិស្គាល់ភាសាខ្មែរ (0 API) ឬ បកប្រែចិន ➜ ខ្មែរ"
-            >
-              <span style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                {isImportingSubtitles ? (
-                  <Loader2 size={13} className="animate-spin" color="#34d399" style={{ flexShrink: 0 }} />
-                ) : (
-                  <Upload size={13} color="#34d399" style={{ flexShrink: 0 }} />
-                )}
-                <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {isImportingSubtitles
-                    ? 'កំពុងបញ្ចូល File SRT...'
-                    : 'បញ្ចូល File SRT (Import .srt)'}
-                </span>
-              </span>
-              <span style={{
-                fontSize: '10px',
-                fontFamily: 'var(--font-mono)',
-                background: 'rgba(16, 185, 129, 0.16)',
-                color: '#34d399',
-                border: '1px solid rgba(52, 211, 153, 0.3)',
-                padding: '2px 6px',
-                borderRadius: 4,
-                fontWeight: 700,
-                flexShrink: 0,
-              }}>
-                .SRT
-              </span>
-            </button>
-
-            {importSuccess && (
-              <div
-                data-testid="dubbing-srt-import-success"
-                style={{
-                  marginTop: 6,
-                  padding: '6px 9px',
-                  borderRadius: 6,
-                  fontSize: '11px',
-                  fontWeight: 600,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 6,
-                  background: 'rgba(16, 185, 129, 0.14)',
-                  border: '1px solid rgba(16, 185, 129, 0.35)',
-                  color: '#6EE7B7',
-                }}
-              >
-                <span>✓ {importSuccess}</span>
-                <button
-                  type="button"
-                  onClick={() => setImportSuccess(null)}
-                  style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 1 }}
-                >
-                  <X size={12} />
-                </button>
-              </div>
-            )}
-
-            {importErrors.length > 0 && (
-              <div
-                data-testid="dubbing-srt-import-errors"
-                style={{
-                  marginTop: 6,
-                  padding: '6px 9px',
-                  borderRadius: 6,
-                  fontSize: '10.5px',
-                  background: 'rgba(239, 68, 68, 0.12)',
-                  border: '1px solid rgba(239, 68, 68, 0.32)',
-                  color: '#FCA5A5',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 3 }}>
-                  <span style={{ fontWeight: 700 }}>⚠️ បញ្ហា / ការព្រមានពេល Import SRT:</span>
-                  <button
-                    type="button"
-                    onClick={() => setImportErrors([])}
-                    style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 1 }}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-                <ul style={{ margin: 0, paddingLeft: 16 }}>
-                  {importErrors.map((err, i) => (
-                    <li key={i}>{err}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
           </div>
 
           {/* 2. Voice & BGM Production Card */}
@@ -1273,73 +1008,6 @@ export default function DubbingModeTab({
                 {generationMode === 'ocr_only' && <Check size={13} color="#34d399" />}
               </button>
             </div>
-
-            {/* Import .srt / .json Button with Mode Selector */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: 6, borderTop: '1px solid rgba(255, 255, 255, 0.06)', flexWrap: 'wrap', gap: 6 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ fontSize: '10.5px', color: '#94a3b8' }}>មាន Subtitle ស្រាប់? (Import):</span>
-                <select
-                  value={subtitleImportMode}
-                  onChange={(e) => setSubtitleImportMode(e.target.value)}
-                  style={{
-                    fontSize: '10px',
-                    padding: '2px 6px',
-                    borderRadius: 4,
-                    background: '#1e293b',
-                    color: subtitleImportMode === 'khmer_direct' ? '#34d399' : '#cbd5e1',
-                    border: '1px solid rgba(255,255,255,0.15)',
-                    cursor: 'pointer',
-                  }}
-                  title="ជ្រើសរើសប្រភេទ Subtitle ដែលត្រូវនាំចូល"
-                >
-                  <option value="auto">⚡ ស្វ័យប្រវត្តិ (Auto-Detect)</option>
-                  <option value="khmer_direct">🇰🇭 Khmer SRT (0 Gemini API · បកប្រែរួច)</option>
-                  <option value="chinese_translate">🇨🇳 Chinese SRT (Gemini AI · បកប្រែចិន ➜ ខ្មែរ)</option>
-                  <option value="import_only">📁 Import Only (មិនបកប្រែ)</option>
-                </select>
-              </div>
-              <div>
-                <button
-                  type="button"
-                  data-testid="btn-dubbing-import-srt-form"
-                  disabled={isImportingSubtitles}
-                  onClick={() => fileInputRef.current?.click()}
-                  style={{
-                    padding: '3px 8px',
-                    borderRadius: 5,
-                    fontSize: '10.5px',
-                    fontWeight: 600,
-                    background: subtitleImportMode === 'khmer_direct' ? 'rgba(52, 211, 153, 0.15)' : 'rgba(56, 189, 248, 0.12)',
-                    color: subtitleImportMode === 'khmer_direct' ? '#34d399' : '#38bdf8',
-                    border: subtitleImportMode === 'khmer_direct' ? '1px solid rgba(52, 211, 153, 0.35)' : '1px solid rgba(56, 189, 248, 0.3)',
-                    cursor: isImportingSubtitles ? 'not-allowed' : 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 5,
-                  }}
-                >
-                  {isImportingSubtitles ? <Loader2 size={11} className="animate-spin" /> : <Upload size={11} />}
-                  <span>{subtitleImportMode === 'khmer_direct' ? 'Import Khmer .srt (0 API)' : 'Import .srt / .json'}</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Import Feedback */}
-            {importSuccess && (
-              <div style={{ marginTop: 6, padding: '5px 8px', borderRadius: 4, background: 'rgba(16, 185, 129, 0.15)', border: '1px solid rgba(16, 185, 129, 0.3)', color: '#34d399', fontSize: '10.5px' }}>
-                ✓ {importSuccess}
-              </div>
-            )}
-            {importErrors.length > 0 && (
-              <div style={{ marginTop: 6, padding: '6px 8px', borderRadius: 4, background: 'rgba(239, 68, 68, 0.12)', border: '1px solid rgba(239, 68, 68, 0.3)', color: '#f87171', fontSize: '10.5px' }}>
-                <div style={{ fontWeight: 700, marginBottom: 3 }}>⚠️ បញ្ហាពេល Import Subtitle (Validation Errors):</div>
-                <ul style={{ margin: 0, paddingLeft: 16 }}>
-                  {importErrors.map((err, i) => (
-                    <li key={i}>{err}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
           </div>
 
         {/* 1. Mode A / Mode B Selection */}
@@ -2250,148 +1918,6 @@ export default function DubbingModeTab({
                 }}
               >
                 Re-TTS ទាំងអស់ ({validTextSegments.length})
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Import SRT Overwrite Confirmation Modal */}
-      {pendingImportFile && (
-        <div
-          data-testid="modal-dubbing-import-srt-confirm"
-          style={{
-            position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            background: 'rgba(0, 0, 0, 0.75)',
-            backdropFilter: 'blur(4px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 9999,
-            padding: 16,
-          }}
-          onClick={() => !isImportingSubtitles && setPendingImportFile(null)}
-        >
-          <div
-            style={{
-              background: 'var(--bg-secondary-panel, #12141d)',
-              border: '1px solid rgba(52, 211, 153, 0.35)',
-              borderRadius: 10,
-              padding: '18px 20px',
-              maxWidth: 440,
-              width: '100%',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 12,
-              boxShadow: '0 20px 40px rgba(0,0,0,0.65)',
-              color: 'var(--text-primary, #f8fafc)',
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, margin: 0, fontSize: '14px', fontWeight: 700, color: 'var(--text-primary, #f8fafc)' }}>
-                <Upload size={16} color="#34d399" />
-                <span>បញ្ចូល File SRT (Import Subtitle)</span>
-              </h3>
-              <button
-                type="button"
-                onClick={() => setPendingImportFile(null)}
-                style={{ background: 'none', border: 'none', color: 'var(--text-dim, #94a3b8)', cursor: 'pointer', padding: 2 }}
-              >
-                <X size={15} />
-              </button>
-            </div>
-
-            <div style={{
-              padding: '8px 10px',
-              borderRadius: 6,
-              background: 'rgba(16, 185, 129, 0.08)',
-              border: '1px solid rgba(52, 211, 153, 0.25)',
-              fontSize: '12px',
-              fontFamily: 'var(--font-mono)',
-              color: '#6EE7B7',
-              wordBreak: 'break-all',
-            }}>
-              📄 {pendingImportFile.name}
-            </div>
-
-            <p style={{ margin: 0, fontSize: '12px', color: 'var(--text-secondary, #a8b5c8)', lineHeight: 1.55 }}>
-              ភាគនេះមាន Script ចាស់រួចហើយ (<strong>{scriptData?.segments?.length || 0} ឃ្លា</strong>)។ ការបញ្ចូល File SRT ថ្មីនឹង Auto-Backup Script ចាស់ទុកមុនជំនួស។
-            </p>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              <label style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-secondary, #a8b5c8)' }}>
-                របៀបបញ្ចូល (Import Mode):
-              </label>
-              <select
-                data-testid="select-dubbing-import-srt-mode"
-                value={subtitleImportMode}
-                onChange={(e) => setSubtitleImportMode(e.target.value)}
-                style={{
-                  height: 34,
-                  padding: '0 10px',
-                  borderRadius: 6,
-                  background: 'var(--bg-elevated-panel, #171a26)',
-                  color: 'var(--text-primary, #f8fafc)',
-                  border: '1px solid var(--border-subtle, rgba(255,255,255,0.12))',
-                  fontSize: '12px',
-                  cursor: 'pointer',
-                }}
-              >
-                <option value="auto">⚡ ស្វ័យប្រវត្តិ (Auto-Detect: ខ្មែរ 0 API / ចិន ➜ ខ្មែរ)</option>
-                <option value="khmer_direct">🇰🇭 Khmer SRT (0 Gemini API · បកប្រែរួច)</option>
-                <option value="chinese_translate">🇨🇳 Chinese SRT (Gemini AI · បកប្រែចិន ➜ ខ្មែរ)</option>
-                <option value="import_only">📁 Import Only (មិនបកប្រែ)</option>
-              </select>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
-              <button
-                type="button"
-                onClick={() => setPendingImportFile(null)}
-                style={{
-                  height: 34,
-                  padding: '0 14px',
-                  borderRadius: 6,
-                  border: '1px solid var(--border-subtle, rgba(255,255,255,0.12))',
-                  background: 'transparent',
-                  color: 'var(--text-secondary, #a8b5c8)',
-                  cursor: 'pointer',
-                  fontSize: '12px',
-                  fontWeight: 600,
-                }}
-              >
-                បោះបង់ (Cancel)
-              </button>
-              <button
-                type="button"
-                data-testid="btn-confirm-import-srt"
-                onClick={() => {
-                  const fileToImport = pendingImportFile;
-                  setPendingImportFile(null);
-                  handleImportSubtitleFile(fileToImport, subtitleImportMode);
-                }}
-                style={{
-                  height: 34,
-                  padding: '0 16px',
-                  borderRadius: 6,
-                  border: 'none',
-                  background: '#059669',
-                  color: '#ffffff',
-                  cursor: 'pointer',
-                  fontSize: '12px',
-                  fontWeight: 700,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6,
-                }}
-              >
-                <Upload size={13} />
-                <span>បញ្ចូល SRT ឥឡូវនេះ</span>
               </button>
             </div>
           </div>

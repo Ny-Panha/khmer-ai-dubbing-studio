@@ -35,7 +35,6 @@ export default function ClipInspectorPanel({
   regeneratingId,
   regenStatus,
   regenRetryAt = null,
-  onSplitSegment,
   onClipVoiceChange,
   pendingVoiceSwitches = null,
   onClipSpeedChange,
@@ -48,15 +47,12 @@ export default function ClipInspectorPanel({
   onSplitClip,
   onDeleteClip,
   scriptData,
-  onSelectSegment,
   autoplayBlocked = false,
   playbackError = null,
   onToggleMuteSegment = null,
   onToggleMuteVideoClip = null,
   onReleaseSegmentToAutoAlign = null,
   videoClips = [],
-  onUpdateSpeakerVoice = null,
-  onAutoSplitSegment = null,
   onToggleDeliveryType = null,
   onSegmentChineseChange = null,
 }) {
@@ -304,7 +300,7 @@ export default function ClipInspectorPanel({
     (selectedSegment.textStatus === 'generating' && !hasFreshAudio);
   const isVoiceUpdated = !isGenerating && (regenStatus === 'voice_updated' || (selectedSegment.textStatus === 'voice_updated' && regenStatus !== 'error'));
   const isError = !isGenerating && !isVoiceUpdated && (regenStatus === 'error' || (selectedSegment.textStatus === 'error' && !selectedSegment.audioUrl));
-  const isTextUpdated = !isGenerating && !isVoiceUpdated && !isError && (regenStatus === 'text_updated' || selectedSegment.audioOutdated || selectedSegment.textStatus === 'text_updated');
+  const isTextUpdated = !isGenerating && !isVoiceSwitching && !isVoiceUpdated && !isError && (regenStatus === 'text_updated' || selectedSegment.audioOutdated || selectedSegment.textStatus === 'text_updated');
 
   const commitTextChange = (textToCommit) => {
     if (textToCommit === lastCommittedTextRef.current) return;
@@ -604,19 +600,13 @@ export default function ClipInspectorPanel({
   };
 
   // Speaker and Gender Details
-  const speakerId = selectedSegment.speakerId || 'spk_0';
-  const speakerName = cleanKhmerText(selectedSegment.speakerName || selectedSegment.speaker || speakerId);
   const rawGender = (selectedSegment.voiceGender || selectedSegment.speakerGender || 'unknown').toLowerCase();
   const detectedGender = rawGender.includes('fem') ? 'female' : (rawGender.includes('male') ? 'male' : 'unknown');
-  const genderConfidence = typeof selectedSegment.genderConfidence === 'number'
-    ? Math.round(selectedSegment.genderConfidence * 100)
-    : null;
 
   const segVoiceId = selectedSegment.voiceOverride || selectedSegment.khmerVoiceId || selectedSegment.voiceId || selectedSegment.voice || '';
   const isThought = selectedSegment.deliveryType === 'inner_thought';
   const isPisethActive = segVoiceId.includes('Piseth') || (!segVoiceId.includes('Sreymom') && detectedGender !== 'female');
   const isSreymomActive = segVoiceId.includes('Sreymom') || (!segVoiceId.includes('Piseth') && detectedGender === 'female');
-  const effectiveVoiceId = isSreymomActive ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural';
 
   return (
     <div className="inspector-card-group" style={{ padding: '10px', display: 'flex', flexDirection: 'column', gap: 10 }}>

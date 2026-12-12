@@ -238,10 +238,25 @@ test('Step 4 (Route): POST /api/rescan-episode-gender analyzes external SRT cues
       }],
     });
 
-    const successRes = await fetch(`http://127.0.0.1:${port}/api/rescan-episode-gender`, {
+    // Default call protects manually overridden voices (userOverridden: true) from being wiped out
+    const protectedRes = await fetch(`http://127.0.0.1:${port}/api/rescan-episode-gender`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ seriesId, episodeId: 'ep_1' }),
+    });
+    const protectedData = await protectedRes.json();
+    assert.equal(protectedRes.status, 200);
+    assert.equal(protectedData.preservedManualCount, 1);
+    assert.equal(protectedData.changedVoiceCount, 0);
+    assert.equal(protectedData.segments[1].voiceId, 'km-KH-PisethNeural');
+    assert.equal(protectedData.segments[1].userOverridden, true);
+    assert.equal(protectedData.segments[1].ttsStatus, 'ready');
+
+    // Explicit overwriteManual: true allows force-rescanning manual clips
+    const successRes = await fetch(`http://127.0.0.1:${port}/api/rescan-episode-gender`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seriesId, episodeId: 'ep_1', overwriteManual: true }),
     });
     const successData = await successRes.json();
     assert.equal(successRes.status, 200);

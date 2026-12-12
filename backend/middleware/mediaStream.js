@@ -60,6 +60,7 @@ router.use((req, res, next) => {
 
 // Resilient Media Streamer for /uploads (Prevents HTTP 416 Range Not Satisfiable crashes during live playback & regeneration)
 router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, next) => {
+  try {
   const rawParam = req.params[0] || "";
   const reqRelPath = safeDecodeURI(rawParam);
   if (!reqRelPath || reqRelPath.includes("\0")) {
@@ -185,6 +186,10 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
 
   const range = req.headers.range;
   if (!range) {
+    if (!isStreamedMedia && req.headers["if-none-match"] === etag) {
+      res.writeHead(304, baseHeaders);
+      return res.end();
+    }
     res.writeHead(200, {
       ...baseHeaders,
       "Content-Length": fileSize,
@@ -216,6 +221,10 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
     effectiveEnd = Math.min(start + WAV_CHUNK_SIZE - 1, fileSize - 1);
   }
   const clampedEnd = Math.min(effectiveEnd, fileSize - 1);
+  if (clampedEnd < start) {
+    res.setHeader("Content-Range", `bytes */${fileSize}`);
+    return res.status(416).end();
+  }
   const chunksize = (clampedEnd - start) + 1;
 
   res.writeHead(206, {
@@ -228,6 +237,9 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
 
   const fileStream = fs.createReadStream(filePath, { start, end: clampedEnd });
   pipeFileStream(fileStream);
+  } catch (err) {
+    return next(err);
+  }
 });
 
 const IMAGE_EXT_REGEX = /\.(?:jpe?g|png|webp|gif|svg|avif)$/i;
@@ -244,6 +256,7 @@ router.use(express.static(uploadsDir, {
 
 // Fallback resolver: if direct path is not found by express.static, search with resolveMediaFile
 router.get("/*", async (req, res, next) => {
+  try {
   const rawParam = req.params[0] || "";
   const reqRelPath = safeDecodeURI(rawParam);
   if (!reqRelPath || reqRelPath.includes("\0")) return next();
@@ -282,6 +295,9 @@ router.get("/*", async (req, res, next) => {
     }
   }
   next();
+  } catch (err) {
+    return next(err);
+  }
 });
 
 module.exports = router;

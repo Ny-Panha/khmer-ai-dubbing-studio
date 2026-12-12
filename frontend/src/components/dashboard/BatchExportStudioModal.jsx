@@ -44,7 +44,6 @@ export default function BatchExportStudioModal({
   selectedEpIds = [],
   onChangeSelectedEpIds = null,
   allowOriginalAudio = false,
-  onChangeAllowOriginalAudio = null,
 }) {
   const [probedDurationsBySeries, setProbedDurationsBySeries] = useState({});
   const [isProbingDurations, setIsProbingDurations] = useState(false);

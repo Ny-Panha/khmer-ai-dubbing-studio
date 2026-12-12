@@ -272,14 +272,49 @@ test('Step 7: Auto-Fit Run 1-by-1 continues across REVIEW_NEEDED and recoverable
   // 3. Transient retry matcher covers timeout / 5xx / network errors
   assert.equal(isTransientRunnerError('Auto-Fit request timed out after 120s'), true);
   assert.equal(isTransientRunnerError('HTTP 504 Gateway Timeout'), true);
+  assert.equal(isTransientRunnerError('HTTP 429 RESOURCE_EXHAUSTED'), true);
+  assert.equal(isTransientRunnerError('HTTP 503 UNAVAILABLE'), true);
   assert.equal(isTransientRunnerError('HTTP 500 Internal Server Error'), true);
   assert.equal(isTransientRunnerError('Failed to fetch'), true);
   assert.equal(isTransientRunnerError('Invalid request payload'), false);
+
+  const transientTranslateFailure = createStepResult({
+    status: STEP_STATUS.FAILED,
+    error: 'HTTP 503 UNAVAILABLE',
+  });
+  assert.equal(
+    resolveSequentialStepContinuation('translate', transientTranslateFailure, false, { continueTransientFailure: true }),
+    'continue_failed',
+    'A transient translate failure after retries must let a multi-episode queue proceed'
+  );
+  assert.equal(
+    resolveSequentialStepContinuation('translate', transientTranslateFailure, false),
+    'halt_failed',
+    'Single-episode or non-opted-in translation failures must retain the existing halt behavior'
+  );
+
+  const visitedTranslateEpisodes = [];
+  const failedTranslateEpisodes = [];
+  const translateResults = [transientTranslateFailure, createStepResult({ status: STEP_STATUS.COMPLETED })];
+  for (let i = 0; i < translateResults.length; i++) {
+    visitedTranslateEpisodes.push(`EP${21 + i}`);
+    const action = resolveSequentialStepContinuation('translate', translateResults[i], false, {
+      continueTransientFailure: i === 0,
+    });
+    if (action === 'continue_failed') failedTranslateEpisodes.push(`EP${21 + i}`);
+    if (action === 'halt_failed' || action === 'abort') break;
+  }
+  assert.deepEqual(visitedTranslateEpisodes, ['EP21', 'EP22']);
+  assert.deepEqual(failedTranslateEpisodes, ['EP21']);
 
   // 4. Wiring guards: DubbingRunnerContext uses resolveSequentialStepContinuation; singleEpisodeRunners guards post-sync and passes signal
   const ctx = read(FRONTEND_SRC, 'features', 'dubbing-runner', 'DubbingRunnerContext.jsx');
   assert.match(ctx, /resolveSequentialStepContinuation\(stepType,\s*stepResult,\s*controller\.signal\.aborted/);
   assert.match(ctx, /continuation === 'continue_failed'/);
+  assert.match(ctx, /setTimeout\(r,\s*2500 \* \(attempt \+ 1\)\)/, 'Transient retries must wait with increasing backoff');
+  assert.match(ctx, /stepType === 'translate' && queue\.length > 1 && isTransientRunnerError\(errMsg\)/);
+  assert.match(ctx, /continueTransientFailure:\s*stepType === 'translate' && queue\.length > 1/);
+  assert.match(ctx, /failedEpisodeLabels[\s\S]*?failedEpIds\.includes\(ep\.id\)[\s\S]*?join\(', '\)/);
 
   const runners = read(FRONTEND_SRC, 'features', 'dubbing-runner', 'singleEpisodeRunners.js');
   assert.match(runners, /autoFitSpeechSpeedApi\(\{[\s\S]*?signal,[\s\S]*?\}\)/);

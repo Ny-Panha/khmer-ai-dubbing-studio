@@ -368,10 +368,28 @@ async function resetEpisodeState(seriesId, episodeId, options = {}) {
 
     if (resetType === 'script') {
       await clearDirFilesMatching(path.join(epDir, 'jobs'), (f) => f.endsWith('.json'));
-      await clearDirFilesMatching(
-        path.resolve(getUploadsDir(), 'cache', 'chunks'),
-        (f) => f.startsWith('chunk_') && f.endsWith('.json')
-      );
+      // Remove only chunk cache files belonging to this specific series + episode (never wipe other series)
+      const chunksCacheDir = path.resolve(getUploadsDir(), 'cache', 'chunks');
+      try {
+        const chunkFiles = await fsp.readdir(chunksCacheDir);
+        for (const f of chunkFiles) {
+          if (!f.startsWith('chunk_') || !f.endsWith('.json')) continue;
+          const fullChunkPath = path.join(chunksCacheDir, f);
+          try {
+            const raw = await fsp.readFile(fullChunkPath, 'utf8');
+            const parsed = JSON.parse(raw);
+            const fileSeries = parsed?.seriesId ? sanitizeProjectName(parsed.seriesId) : null;
+            const fileEp = parsed?.episodeId ? sanitizeEpisodeId(parsed.episodeId) : null;
+            if (fileSeries === cleanSeries && fileEp === cleanEp) {
+              await fsp.unlink(fullChunkPath);
+            }
+          } catch (_chunkErr) {
+            // Skip unreadable/unrelated chunk cache entries
+          }
+        }
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
       targetEp.scriptData = null;
       targetEp.status = 'uploaded';
       try {

@@ -18,7 +18,6 @@ function TimelineToolbar({
   onInsertVideoAd = null,
   canSplit = true,
   currentTime = 0,
-  isPlaying = false,
   playheadTimeRef = null,
   subscribePlayhead = null,
   duration = 0,
@@ -29,7 +28,6 @@ function TimelineToolbar({
   onAutoSplitVideo,
   videoClips = [],
   scriptSegments,
-  onBridgeGaps = null,
   onAutoAlignNoOverlap = null,
   snappingEnabled = true,
   setSnappingEnabled = null,
@@ -37,15 +35,11 @@ function TimelineToolbar({
   setShowSubtitlesTrack = null,
   onAddSegment = null,
   voiceSettings,
-  onUpdateVoiceSettings,
   zoom,
   setZoom,
   autoCenter = true,
   setAutoCenter = null,
   handleCenterPlayhead = null,
-  voiceRowCount = 1,
-  subRowCount = 1,
-  onAddTrack = null,
 }) {
   const isAutoCutMode = Array.isArray(videoClips) && videoClips.length > 1;
   const [showAdPicker, setShowAdPicker] = useState(false);
@@ -77,15 +71,33 @@ function TimelineToolbar({
   };
 
   const probeBrowserVideoDuration = (url) => new Promise((resolve) => {
+    let settled = false;
+    let v = null;
+    const finish = (dur) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutId);
+      if (v) {
+        v.onloadedmetadata = null;
+        v.onerror = null;
+        try {
+          v.removeAttribute('src');
+          v.load();
+        } catch (_) {}
+        v = null;
+      }
+      resolve(dur);
+    };
+    const timeoutId = setTimeout(() => finish(0), 8000);
     try {
-      const v = document.createElement('video');
+      v = document.createElement('video');
       v.crossOrigin = 'anonymous';
       v.preload = 'metadata';
-      v.onloadedmetadata = () => resolve(Number.isFinite(v.duration) ? v.duration : 0);
-      v.onerror = () => resolve(0);
+      v.onloadedmetadata = () => finish(Number.isFinite(v.duration) ? v.duration : 0);
+      v.onerror = () => finish(0);
       v.src = resolveMediaUrl(url);
     } catch (_) {
-      resolve(0);
+      finish(0);
     }
   });
 
@@ -573,6 +585,7 @@ export default React.memo(TimelineToolbar, (prev, next) => {
   if (prev.duration !== next.duration) return false;
   if (prev.canUndo !== next.canUndo || prev.canRedo !== next.canRedo) return false;
   if (prev.canSplit !== next.canSplit) return false;
+  if (prev.selectedSegmentId !== next.selectedSegmentId || prev.activeClipId !== next.activeClipId || prev.selectedClipKind !== next.selectedClipKind) return false;
   if (prev.canDelete !== next.canDelete || prev.canDeleteSubtitle !== next.canDeleteSubtitle || prev.canDeleteVideo !== next.canDeleteVideo) return false;
   if (prev.snappingEnabled !== next.snappingEnabled || prev.showSubtitlesTrack !== next.showSubtitlesTrack) return false;
   if (prev.zoom !== next.zoom || prev.autoCenter !== next.autoCenter) return false;

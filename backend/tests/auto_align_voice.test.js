@@ -4,8 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {
   autoAlign,
-  moveClip,
-} = require('../../frontend/src/utils/timelineOps.js');
+  } = require('../../frontend/src/utils/timelineOps.js');
 
 function runAutoAlign(segments, totalDuration, options = {}) {
   const res = autoAlign({ videoClips: [], segments }, { totalDuration, options });

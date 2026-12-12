@@ -11,7 +11,6 @@ const {
 } = require("../utils/pathUtils");
 const {
   getSeriesMetadata,
-  saveSeriesMetadata,
   updateSeriesMetadata,
   withSeriesMetadataLock,
   ensureEpisodeDirectories,
@@ -28,7 +27,6 @@ const {
 } = require("./ffmpegService");
 const { computeMasterAudioSignature } = require("./ttsService");
 const {
-  getEffectiveGlobalLogoSettingsForExport,
   getEffectiveGlobalCustomizeSettingsForExport,
   computeVisualFingerprint,
 } = require("./globalLogoSettingsService");
@@ -716,7 +714,7 @@ async function runBatchExportWorker({
   const enableDemucs = Boolean(exportSettings.enableDemucs);
   const fightSfxOnly = Boolean(exportSettings.fightSfxOnly);
   const antiTheft = exportSettings.antiTheft || effectiveGlobalCustomize.antiTheft || null;
-  const cornerMask = exportSettings.cornerMask || null || effectiveGlobalCustomize.cornerMask;
+  const cornerMask = exportSettings.cornerMask || effectiveGlobalCustomize.cornerMask || null;
   const youtubeTransform = normalizeYoutubeTransform(
     exportSettings.youtubeTransform || getInheritedVideoEditSettings(cleanSeries, null)
   );
@@ -946,7 +944,12 @@ async function runBatchExportWorker({
             }
           },
         });
-        fs.renameSync(slotPendingPath, epOutputPath);
+        try {
+          await fs.promises.rename(slotPendingPath, epOutputPath);
+        } catch (_renameErr) {
+          await fs.promises.copyFile(slotPendingPath, epOutputPath);
+          await fs.promises.unlink(slotPendingPath).catch(() => {});
+        }
       } finally {
         if (slotPendingPath) {
           pendingTempPaths.delete(slotPendingPath);
@@ -1007,7 +1010,7 @@ async function runBatchExportWorker({
     if (!isMergeLikeMode && targetDownloadsDir && fs.existsSync(epOutputPath)) {
       try {
         epDownloadsPath = path.join(targetDownloadsDir, epOutputFilename);
-        fs.copyFileSync(epOutputPath, epDownloadsPath);
+        await fs.promises.copyFile(epOutputPath, epDownloadsPath);
       } catch (cpErr) {
         console.warn(`[BatchExport] Could not copy ${epOutputFilename} to Downloads:`, cpErr.message);
         epDownloadsPath = null;
@@ -1197,7 +1200,7 @@ async function runBatchExportWorker({
       if (targetDownloadsDir && fs.existsSync(mergedOutputPath)) {
         try {
           mergedDownloadsPath = path.join(targetDownloadsDir, mergedFilename);
-          fs.copyFileSync(mergedOutputPath, mergedDownloadsPath);
+          await fs.promises.copyFile(mergedOutputPath, mergedDownloadsPath);
           console.log(`[BatchExport] ✅ Full Merged Video saved to Downloads: ${mergedDownloadsPath}`);
         } catch (dlErr) {
           console.warn("[BatchExport] Could not copy merged video to Downloads:", dlErr.message);

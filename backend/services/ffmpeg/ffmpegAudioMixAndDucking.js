@@ -1,4 +1,5 @@
 const { spawn } = require("child_process");
+const { registerProcess } = require("../../utils/processRegistry");
 const path = require("path");
 const fs = require("fs");
 const { getSafeThreads, applyBelowNormalPriority } = require("../../utils/workerProcessUtils");
@@ -106,9 +107,14 @@ async function validateAudioSegments(segments) {
   return valid.filter(Boolean);
 }
 
-function spawnFfmpeg(args, options) {
-  const child = spawn(FFMPEG_PATH, args, options);
+function spawnFfmpeg(args, options = {}) {
+  const child = spawn(FFMPEG_PATH, args, {
+    windowsHide: true,
+    stdio: ["ignore", "ignore", "pipe"],
+    ...options,
+  });
   applyBelowNormalPriority(child);
+  registerProcess(child, { type: "ffmpeg", label: "audio-mix" });
   return child;
 }
 
@@ -251,8 +257,6 @@ async function trimTtsSilence(
     leadInCushionSec = DEFAULT_LEAD_IN_CUSHION_SEC,
     leadOutCushionSec = DEFAULT_LEAD_OUT_CUSHION_SEC,
     microFadeMs = 8,
-    minLeadingSilenceToTrimSec = 0.080,
-    minTrailingSilenceToTrimSec = 0.140,
     noiseThreshold = "-45dB",
     natural1xOutPath = null,
     autoStretchTargetSec = 0,
@@ -531,6 +535,7 @@ async function autoStretchTtsAudio({
 
       await new Promise((resolve) => {
         const p = spawnFfmpeg(trimArgs);
+        if (p.stderr) p.stderr.on("data", () => {});
         p.on("close", (code) => {
           if (code === 0 && fs.existsSync(trimmedPath)) {
             activeSourcePath = trimmedPath;
@@ -603,11 +608,17 @@ async function autoStretchTtsAudio({
     ];
 
     const proc = spawnFfmpeg(stretchArgs);
+    let stderrTail = "";
+    if (proc.stderr) {
+      proc.stderr.on("data", (d) => {
+        stderrTail = (stderrTail + d.toString("utf8")).slice(-1500);
+      });
+    }
     proc.on("close", (code) => {
       if (code === 0 && fs.existsSync(stretchedPath)) {
         resolve();
       } else {
-        reject(new Error(`FFmpeg atempo failed (Code ${code})`));
+        reject(new Error(`FFmpeg atempo failed (Code ${code})${stderrTail ? `: ${stderrTail.slice(-300)}` : ""}`));
       }
     });
     proc.on("error", reject);
@@ -677,12 +688,18 @@ async function applyExactAudioSpeed(inputAudioPath, speedFactor = 1.0) {
       getSafeCliPath(scaledPath),
     ];
     const proc = spawnFfmpeg(args);
+    let stderrTail = "";
+    if (proc.stderr) {
+      proc.stderr.on("data", (d) => {
+        stderrTail = (stderrTail + d.toString("utf8")).slice(-1500);
+      });
+    }
     proc.on("close", (code) => {
       if (code === 0 && fs.existsSync(scaledPath)) {
         resolve();
       } else {
         try { if (fs.existsSync(scaledPath)) fs.unlinkSync(scaledPath); } catch (_) {}
-        reject(new Error(`FFmpeg exact atempo (${targetSpeed}x) failed with code ${code}`));
+        reject(new Error(`FFmpeg exact atempo (${targetSpeed}x) failed with code ${code}${stderrTail ? `: ${stderrTail.slice(-300)}` : ""}`));
       }
     });
     proc.on("error", reject);
@@ -1613,7 +1630,7 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
           }
           fs.renameSync(tempOutputPath, outputAudioPath);
         }
-      } catch (swapErr) {
+      } catch (_swapErr) {
         try {
           fs.copyFileSync(tempOutputPath, outputAudioPath);
           fs.unlinkSync(tempOutputPath);
@@ -1915,55 +1932,60 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
       console.log(`[FFmpegService] 🎙️ Hierarchical Audio Sync: Dividing ${preparedAllSegs.length} segments into batches of ${BATCH_SIZE}...`);
       const intermediateChunkPaths = [];
 
-      for (let b = 0; b < preparedAllSegs.length; b += BATCH_SIZE) {
-        const batchNum = Math.floor(b / BATCH_SIZE) + 1;
-        const batchSegs = preparedAllSegs.slice(b, b + BATCH_SIZE);
-        const batchWavPath = path.join(outDir, `.tmp_sync_batch_${Date.now()}_${batchNum}.wav`);
-        const builtChunk = await mixBatch(batchSegs, batchWavPath, true, true);
-        if (builtChunk) {
-          intermediateChunkPaths.push(builtChunk);
+      try {
+        for (let b = 0; b < preparedAllSegs.length; b += BATCH_SIZE) {
+          const batchNum = Math.floor(b / BATCH_SIZE) + 1;
+          const batchSegs = preparedAllSegs.slice(b, b + BATCH_SIZE);
+          const batchWavPath = path.join(outDir, `.tmp_sync_batch_${Date.now()}_${batchNum}.wav`);
+          const builtChunk = await mixBatch(batchSegs, batchWavPath, true, true);
+          if (builtChunk) {
+            intermediateChunkPaths.push(builtChunk);
+          }
         }
-      }
 
-      if (intermediateChunkPaths.length === 0) {
-        throw new Error("No valid audio batches remained during synchronization");
-      }
-
-      // Final mix of intermediate batch WAVs into single 44.1kHz stereo MP3
-      await new Promise((resFinal, rejFinal) => {
-        try {
-          const finalCmd = ffmpeg();
-          const normParts = [];
-          const normLabels = [];
-          intermediateChunkPaths.forEach((p, bIdx) => {
-            finalCmd.input(getSafeCliPath(p));
-            normParts.push(`[${bIdx}:a]${TTS_AUDIO_NORMALIZE_FILTER}[b${bIdx}]`);
-            normLabels.push(`[b${bIdx}]`);
-          });
-          const M = intermediateChunkPaths.length;
-          const mixOutput = M === 1
-            ? `${normLabels[0]}anull[outa]`
-            : `${normLabels.join("")}amix=inputs=${M}:duration=longest:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[outa]`;
-          const mixFilter = [...normParts, mixOutput].filter(Boolean).join(";");
-          finalCmd.complexFilter(mixFilter);
-          finalCmd.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-q:a 2"]);
-          finalCmd.audioCodec("libmp3lame")
-            .output(safeTempPath)
-            .on("start", function () { applyBelowNormalPriority(this.ffmpegProc); })
-            .on("end", () => resFinal())
-            .on("error", (err) => {
-              console.error(`[FFmpegService] Final narration filtergraph failed: ${mixFilter}`);
-              rejFinal(err);
-            })
-            .run();
-        } catch (fErr) {
-          rejFinal(fErr);
+        if (intermediateChunkPaths.length === 0) {
+          throw new Error("No valid audio batches remained during synchronization");
         }
-      });
 
-      // Cleanup intermediate WAV files
-      for (const cp of intermediateChunkPaths) {
-        try { if (fs.existsSync(cp)) fs.unlinkSync(cp); } catch (_) {}
+        // Final mix of intermediate batch WAVs into single 44.1kHz stereo MP3
+        await new Promise((resFinal, rejFinal) => {
+          try {
+            const finalCmd = ffmpeg();
+            const normParts = [];
+            const normLabels = [];
+            intermediateChunkPaths.forEach((p, bIdx) => {
+              finalCmd.input(getSafeCliPath(p));
+              normParts.push(`[${bIdx}:a]${TTS_AUDIO_NORMALIZE_FILTER}[b${bIdx}]`);
+              normLabels.push(`[b${bIdx}]`);
+            });
+            const M = intermediateChunkPaths.length;
+            const mixOutput = M === 1
+              ? `${normLabels[0]}anull[outa]`
+              : `${normLabels.join("")}amix=inputs=${M}:duration=longest:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[outa]`;
+            const mixFilter = [...normParts, mixOutput].filter(Boolean).join(";");
+            finalCmd.complexFilter(mixFilter);
+            finalCmd.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-q:a 2"]);
+            finalCmd.audioCodec("libmp3lame")
+              .output(safeTempPath)
+              .on("start", function () {
+                applyBelowNormalPriority(this.ffmpegProc);
+                registerProcess(this.ffmpegProc, { type: "ffmpeg", label: "audio-sync-final" });
+              })
+              .on("end", () => resFinal())
+              .on("error", (err) => {
+                console.error(`[FFmpegService] Final narration filtergraph failed: ${mixFilter}`);
+                rejFinal(err);
+              })
+              .run();
+          } catch (fErr) {
+            rejFinal(fErr);
+          }
+        });
+      } finally {
+        // Always clean up intermediate WAV files even if a batch or final mix fails
+        for (const cp of intermediateChunkPaths) {
+          try { if (fs.existsSync(cp)) fs.unlinkSync(cp); } catch (_) {}
+        }
       }
 
       finalizeAtomicSwap();
@@ -2083,7 +2105,7 @@ async function applyInnerThoughtAudioEffect({
       fs.unlinkSync(outputPath);
     }
     fs.renameSync(tempPath, outputPath);
-  } catch (renameErr) {
+  } catch (_renameErr) {
     fs.copyFileSync(tempPath, outputPath);
     try { fs.unlinkSync(tempPath); } catch (_) {}
   }

@@ -1,13 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const path = require('node:path');
-const fs = require('node:fs');
-const os = require('node:os');
+
+
+
 
 const {
   callGeminiVisionWithRetry,
-  extractChineseSubtitles,
-} = require('../services/pipeline/stages/stage3_extractChineseSubtitles');
+  } = require('../services/pipeline/stages/stage3_extractChineseSubtitles');
 
 test('Stage 3 Smart OCR & Performance Telemetry Suite', async (t) => {
   await t.test('1. Point 1: lastSuccessfulVisionModel affinity remembers and reuses successful model', async () => {

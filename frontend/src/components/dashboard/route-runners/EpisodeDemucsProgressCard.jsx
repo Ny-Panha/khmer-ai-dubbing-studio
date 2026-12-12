@@ -85,7 +85,6 @@ export default function EpisodeDemucsProgressCard({ liveStats, ep, seriesId = nu
 
   const stateColor = isFailed ? '#ef4444' : (isDone ? '#10b981' : (isQueued ? '#94a3b8' : '#38bdf8'));
   const stateBorder = isFailed ? 'rgba(239, 68, 68, 0.55)' : (isDone ? 'rgba(16, 185, 129, 0.5)' : (isQueued ? 'rgba(148, 163, 184, 0.35)' : 'rgba(56, 189, 248, 0.55)'));
-  const stateGlow = isFailed ? '0 4px 20px rgba(239, 68, 68, 0.22)' : (isDone ? '0 4px 20px rgba(16, 185, 129, 0.22)' : (isQueued ? 'none' : '0 4px 20px rgba(56, 189, 248, 0.25)'));
 
   return (
     <div

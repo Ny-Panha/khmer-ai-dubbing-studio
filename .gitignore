@@ -13,6 +13,7 @@ backend/.env
 # Temporary, Backups & Python Cache
 .backups/
 .agents/scratch/
+.agents/skills/
 .backup_pre_fix_hang_audit/
 .git.worktree_bak
 output/
@@ -35,12 +36,19 @@ build/
 # Uploads and temporary media
 backend/uploads/
 backend/backend/uploads/
+backend/outputs/
+backend/temp/
+demucs_output/
 uploads/
 khmer_tts_voice_bank/
 *.tmp
 *.mp4
+*.mkv
 *.mp3
 *.wav
+SRT-KHMER/*.km.srt
+/banner/GeneralsManorComedyGems_Banner.jpg
+/image.png
 
 # Logs
 logs/

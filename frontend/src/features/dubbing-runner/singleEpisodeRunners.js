@@ -109,7 +109,6 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
         jobRes = { jobId: existingJobId, status: 'running' };
       } else if (startErr.status === 409 && (startErr.data?.alreadyCompleted || startErr.data?.requireConfirmation)) {
         console.log(`[Translate 📝] Episode EP${ep.episodeNumber || ep.id} is already completed on backend (${startErr.data?.segmentsCount || 'verified'} segments). Skipping gracefully.`);
-        markEpisodeInactive(ep.id);
         return createStepResult({
           status: STEP_STATUS.SKIPPED,
           skipped: true,
@@ -907,7 +906,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   }
 
   if (!ttsRes?.alreadyCompleted || failedCount > 0) {
-    const invFn = onInvalidateRenderedPreviewRef.current || onInvalidateRenderedPreview;
+    const invFn = onInvalidateRenderedPreviewRef?.current;
     if (typeof invFn === 'function') {
       try {
         invFn(ep.id);
@@ -1877,18 +1876,15 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
       },
     }));
 
-    if (ep.scriptData) {
-      ep.scriptData.autoCompacted = true;
-      if (Array.isArray(ep.scriptData.segments)) {
-        ep.scriptData.segments = ep.scriptData.segments.map(s => reviewedById.get(String(s.id)) || s);
-      }
-    }
+    const compactedSegments = Array.isArray(ep?.scriptData?.segments)
+      ? ep.scriptData.segments.map((s) => reviewedById.get(String(s.id)) || s)
+      : null;
 
-    if (typeof patchEpisode === 'function' && Array.isArray(ep?.scriptData?.segments)) {
+    if (typeof patchEpisode === 'function' && Array.isArray(compactedSegments)) {
       try {
         patchEpisode(epId, {
           scriptData: {
-            segments: ep.scriptData.segments,
+            segments: compactedSegments,
             autoCompacted: true,
             updatedAt: Date.now(),
           },

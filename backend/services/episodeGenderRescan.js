@@ -1,13 +1,13 @@
 const fs = require("fs");
-const os = require("os");
-const path = require("path");
-const { spawn } = require("child_process");
-const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
 const VOICE_BY_GENDER = {
   male: "km-KH-PisethNeural",
   female: "km-KH-SreymomNeural",
 };
 const { parseTimeToSec } = require("./ffmpegService");
+const {
+  isPlaceholderSpeakerLabel,
+  classifyCuesWithGemini,
+} = require("./episodeGenderGemini");
 
 const ACOUSTIC_FIELDS = [
   "acousticGender", "audioGender", "acousticConfidence", "acousticF0", "pitchHz",
@@ -47,7 +47,7 @@ function buildDetectionMetadata(segment, cue, gender, confidence, source) {
       acousticGender: segment.acousticGender || "unknown",
       audioGender: gender,
       acousticConfidence: Number(segment.acousticConfidence) || 0,
-      acousticAmbiguous: true,
+      acousticAmbiguous: source === "gemini_audio_rescan",
       bgmSuspected: Boolean(segment.bgmSuspected),
       geminiGenderConfidence: confidence,
     };
@@ -66,7 +66,16 @@ function buildDetectionMetadata(segment, cue, gender, confidence, source) {
   return detectionMetadata;
 }
 
-function applyDetectedGender(segment, cue, gender, confidence, source = "acoustic_rescan") {
+function resolveUpdatedSpeakerField(segment, detectedSpeaker) {
+  if (!detectedSpeaker || isPlaceholderSpeakerLabel(detectedSpeaker)) return {};
+  const existing = String(segment.speaker || "").trim();
+  if (!existing || isPlaceholderSpeakerLabel(existing)) {
+    return { speaker: detectedSpeaker };
+  }
+  return {};
+}
+
+function applyDetectedGender(segment, cue, gender, confidence, source = "acoustic_rescan", detectedSpeaker = null) {
   const targetVoiceId = VOICE_BY_GENDER[gender];
   const currentVoiceId = segment.voiceId || segment.khmerVoiceId || segment.voice || "";
   const voiceChanged = currentVoiceId !== targetVoiceId;
@@ -75,12 +84,14 @@ function applyDetectedGender(segment, cue, gender, confidence, source = "acousti
     ? clearPreviousAcousticResult(segment)
     : { ...segment };
   const detectionMetadata = buildDetectionMetadata(segment, cue, gender, confidence, source);
+  const speakerPatch = resolveUpdatedSpeakerField(segment, detectedSpeaker);
 
   return {
     voiceChanged,
     segment: {
       ...updated,
       ...detectionMetadata,
+      ...speakerPatch,
       voiceGender: gender,
       gender,
       speakerGender: gender.toUpperCase(),
@@ -102,7 +113,7 @@ function getUnresolvedCueIndexes(segments) {
     .filter(({ segment }) => !isConfidentAcousticCue(segment));
 }
 
-function applyGeminiGenderResults(acousticResult, unresolvedIndexes, fallbackResults) {
+function applyGeminiGenderResults(acousticResult, unresolvedIndexes, fallbackResults, source = "gemini_audio_rescan") {
   let maleCueCount = acousticResult.maleCueCount;
   let femaleCueCount = acousticResult.femaleCueCount;
   let changedVoiceCount = acousticResult.changedVoiceCount;
@@ -112,7 +123,7 @@ function applyGeminiGenderResults(acousticResult, unresolvedIndexes, fallbackRes
   for (const { segment, index } of unresolvedIndexes) {
     const result = fallbackResults.get(String(segment.id ?? index));
     if (!result || !isConfidentGender(result.gender, result.confidence)) continue;
-    const applied = applyDetectedGender(segment, segment, result.gender, result.confidence, "gemini_audio_rescan");
+    const applied = applyDetectedGender(segment, segment, result.gender, result.confidence, source, result.speaker || null);
     updatedSegments[index] = applied.segment;
     if (result.gender === "male") maleCueCount += 1;
     else femaleCueCount += 1;
@@ -166,127 +177,238 @@ function applyAcousticGenderToSegments(segments = [], acousticCues = segments) {
   };
 }
 
-async function scanEpisodeGender(audioFilePath, segments, {
-  vocalsPath = null,
-  geminiClient = null,
-  model = null,
-} = {}) {
+function isManualVoiceOverride(segment) {
+  return Boolean(
+    segment && (
+      segment.userOverridden === true ||
+      segment.voiceAssignmentSource === "manual" ||
+      Boolean(segment.voiceOverride)
+    )
+  );
+}
+
+function getManualVoiceGender(segment = {}) {
+  const voiceId = [segment.voiceOverride, segment.voiceId, segment.khmerVoiceId, segment.voice].find(Boolean) || "";
+  if (voiceId === VOICE_BY_GENDER.female) return "female";
+  if (voiceId === VOICE_BY_GENDER.male) return "male";
+  const g = String(segment.voiceGender || segment.gender || "").toLowerCase();
+  return VOICE_BY_GENDER[g] ? g : "unknown";
+}
+
+function restorePreservedManualSegments(originalSegments, result, preserveManualOverrides) {
+  if (!preserveManualOverrides) return { ...result, preservedManualCount: 0 };
+  let preservedManualCount = 0;
+  let maleCueCount = 0;
+  let femaleCueCount = 0;
+  let changedVoiceCount = 0;
+
+  const segments = result.segments.map((seg, idx) => {
+    const orig = originalSegments[idx];
+    if (isManualVoiceOverride(orig)) {
+      preservedManualCount += 1;
+      const g = getManualVoiceGender(orig);
+      if (g === "male") maleCueCount += 1;
+      else if (g === "female") femaleCueCount += 1;
+      return { ...orig };
+    }
+    const g = String(seg.audioGender || seg.acousticGender || "").toLowerCase();
+    if (g === "male") maleCueCount += 1;
+    else if (g === "female") femaleCueCount += 1;
+    const origVoice = orig.voiceId || orig.khmerVoiceId || orig.voice || "";
+    const nextVoice = seg.voiceId || seg.khmerVoiceId || seg.voice || "";
+    if (origVoice !== nextVoice) changedVoiceCount += 1;
+    return seg;
+  });
+
+  return {
+    ...result,
+    segments,
+    maleCueCount,
+    femaleCueCount,
+    changedVoiceCount,
+    preservedManualCount,
+    unclassifiedCueCount: Math.max(0, segments.length - maleCueCount - femaleCueCount),
+  };
+}
+
+function parseValidatedCues(segments) {
   const parseBound = (seconds, time) => {
     if (seconds !== undefined && seconds !== null && Number.isFinite(Number(seconds))) {
       return Number(seconds);
     }
     return parseTimeToSec(time, NaN);
   };
-  const acousticCues = segments.map((segment, index) => {
+  return segments.map((segment, index) => {
     const startSec = parseBound(segment.startSec, segment.start);
     const endSec = parseBound(segment.endSec, segment.end);
     if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
       throw new Error(`Segment ${segment.id || index + 1} has invalid audio timestamps`);
     }
-
     const cue = { ...segment, startSec, endSec };
     for (const key of ACOUSTIC_FIELDS) delete cue[key];
     return cue;
   });
+}
+
+function buildGeminiCueInputs(entries, validatedCues) {
+  return entries.map(({ segment, index }) => ({
+    id: segment.id ?? index,
+    startSec: validatedCues[index].startSec,
+    endSec: validatedCues[index].endSec,
+    transcript: segment.originalText || segment.chineseText || segment.sourceText || segment.khmerText || segment.text || "",
+  }));
+}
+
+async function runGeminiAudioFirstScan(analysisPath, segments, validatedCues, {
+  geminiClient,
+  model,
+  preserveManualOverrides = true,
+}) {
+  const allEntries = segments
+    .map((segment, index) => ({ segment, index }))
+    .filter(({ segment }) => !preserveManualOverrides || !isManualVoiceOverride(segment));
+  if (allEntries.length === 0) {
+    return restorePreservedManualSegments(segments, {
+      segments: segments.map((s) => ({ ...s })),
+      maleCueCount: 0,
+      femaleCueCount: 0,
+      changedVoiceCount: 0,
+      unclassifiedCueCount: 0,
+      modeUsed: "gemini_audio_first",
+    }, true);
+  }
+  const geminiResults = await classifyCuesWithGemini({
+    audioPath: analysisPath,
+    cues: buildGeminiCueInputs(allEntries, validatedCues),
+    geminiClient,
+    model,
+    audioFirst: true,
+  });
+
+  const baseResult = {
+    segments: segments.map((seg) => ({ ...seg })),
+    maleCueCount: 0,
+    femaleCueCount: 0,
+    changedVoiceCount: 0,
+    unclassifiedCueCount: segments.length,
+  };
+  const primaryResult = applyGeminiGenderResults(baseResult, allEntries, geminiResults, "gemini_audio_first");
+
+  const unresolvedAfterGemini = [];
+  for (let i = 0; i < primaryResult.segments.length; i++) {
+    if (preserveManualOverrides && isManualVoiceOverride(segments[i])) continue;
+    if (primaryResult.segments[i].genderDetectionSource !== "gemini_audio_first") {
+      unresolvedAfterGemini.push({ segment: segments[i], index: i, cue: validatedCues[i] });
+    }
+  }
+  if (unresolvedAfterGemini.length === 0) {
+    return { ...primaryResult, modeUsed: "gemini_audio_first" };
+  }
 
   const { enrichCuesWithAcousticPitch } = require("./pipeline/stages/stage4_analyzeDialogueAudio");
-  const analysisPath = vocalsPath && fs.existsSync(vocalsPath) ? vocalsPath : audioFilePath;
-  await enrichCuesWithAcousticPitch(analysisPath, acousticCues, { strict: true });
-  const acousticResult = applyAcousticGenderToSegments(segments, acousticCues);
-  if (!geminiClient) return acousticResult;
+  const fallbackCues = unresolvedAfterGemini.map((item) => ({ ...item.cue }));
+  await enrichCuesWithAcousticPitch(analysisPath, fallbackCues, { strict: true });
+
+  const updatedSegments = primaryResult.segments.slice();
+  let { maleCueCount, femaleCueCount, changedVoiceCount, unclassifiedCueCount } = primaryResult;
+  for (let j = 0; j < unresolvedAfterGemini.length; j++) {
+    const { segment, index } = unresolvedAfterGemini[j];
+    const cue = fallbackCues[j];
+    const gender = String(cue.acousticGender || "").toLowerCase();
+    const confidence = Number(cue.acousticConfidence);
+    if (!isConfidentAcousticCue(cue)) continue;
+    const applied = applyDetectedGender(segment, cue, gender, confidence, "acoustic_rescan");
+    updatedSegments[index] = applied.segment;
+    if (gender === "male") maleCueCount += 1;
+    else femaleCueCount += 1;
+    if (applied.voiceChanged) changedVoiceCount += 1;
+    unclassifiedCueCount -= 1;
+  }
+
+  return {
+    segments: updatedSegments,
+    maleCueCount,
+    femaleCueCount,
+    changedVoiceCount,
+    unclassifiedCueCount,
+    modeUsed: "gemini_audio_first",
+  };
+}
+
+async function runAcousticThenGeminiFallback(analysisPath, segments, validatedCues, {
+  geminiClient = null,
+  model = null,
+  priorError = null,
+} = {}) {
+  const { enrichCuesWithAcousticPitch } = require("./pipeline/stages/stage4_analyzeDialogueAudio");
+  await enrichCuesWithAcousticPitch(analysisPath, validatedCues, { strict: true });
+  const acousticResult = applyAcousticGenderToSegments(segments, validatedCues);
+  if (!geminiClient || priorError) {
+    return priorError ? { ...acousticResult, geminiFallbackError: priorError } : acousticResult;
+  }
 
   const unresolvedIndexes = getUnresolvedCueIndexes(acousticResult.segments);
   if (unresolvedIndexes.length === 0) return acousticResult;
 
-  let fallbackResults;
   try {
-    fallbackResults = await classifyUnresolvedWithGemini({
+    const fallbackResults = await classifyCuesWithGemini({
       audioPath: analysisPath,
-      unresolved: unresolvedIndexes.map(({ segment, index }) => ({
-        id: segment.id ?? index,
-        startSec: acousticCues[index].startSec,
-        endSec: acousticCues[index].endSec,
-        transcript: segment.originalText || segment.chineseText || segment.sourceText || segment.khmerText || segment.text || "",
-      })),
+      cues: buildGeminiCueInputs(unresolvedIndexes, validatedCues),
       geminiClient,
       model,
+      audioFirst: false,
     });
+    return applyGeminiGenderResults(acousticResult, unresolvedIndexes, fallbackResults, "gemini_audio_rescan");
   } catch (error) {
     console.warn(`[EpisodeGenderRescan] Gemini fallback failed; retaining acoustic results: ${error.message}`);
     return { ...acousticResult, geminiFallbackError: error.message };
   }
-
-  return applyGeminiGenderResults(acousticResult, unresolvedIndexes, fallbackResults);
 }
 
-function runFfmpeg(args) {
-  return new Promise((resolve, reject) => {
-    const process = spawn(ffmpegInstaller.path, args, {
-      windowsHide: true,
-      stdio: ["ignore", "ignore", "pipe"],
-    });
-    let stderr = "";
-    process.stderr.on("data", (chunk) => {
-      if (stderr.length < 16000) stderr += chunk.toString("utf8");
-    });
-    process.once("error", reject);
-    process.once("close", (code) => {
-      if (code === 0) return resolve();
-      reject(new Error(`FFmpeg failed to prepare Gemini gender audio (exit ${code}): ${stderr.trim()}`));
-    });
+async function scanEpisodeGender(audioFilePath, segments, {
+  vocalsPath = null,
+  geminiClient = null,
+  model = null,
+  preferGeminiAudio = false,
+  preserveManualOverrides = true,
+} = {}) {
+  const validatedCues = parseValidatedCues(segments);
+  const analysisPath = vocalsPath && fs.existsSync(vocalsPath) ? vocalsPath : audioFilePath;
+  let geminiFallbackError = null;
+
+  if (preferGeminiAudio && geminiClient) {
+    try {
+      const geminiFirstResult = await runGeminiAudioFirstScan(analysisPath, segments, validatedCues, {
+        geminiClient,
+        model,
+        preserveManualOverrides,
+      });
+      const protectedResult = restorePreservedManualSegments(segments, geminiFirstResult, preserveManualOverrides);
+      if (protectedResult.maleCueCount + protectedResult.femaleCueCount > 0 || protectedResult.preservedManualCount > 0) {
+        return protectedResult;
+      }
+    } catch (error) {
+      geminiFallbackError = error.message;
+      console.warn(`[EpisodeGenderRescan] Gemini audio-first failed; falling back to acoustic pitch: ${error.message}`);
+    }
+  }
+
+  const fallbackResult = await runAcousticThenGeminiFallback(analysisPath, segments, validatedCues, {
+    geminiClient,
+    model,
+    priorError: geminiFallbackError,
   });
+  return restorePreservedManualSegments(segments, fallbackResult, preserveManualOverrides);
 }
 
 async function classifyUnresolvedWithGemini({ audioPath, unresolved, geminiClient, model }) {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "episode-gender-rescan-"));
-  const compressedPath = path.join(tempDir, "vocals.mp3");
-  try {
-    await runFfmpeg([
-      "-y", "-threads", "2", "-i", audioPath, "-vn",
-      "-ac", "1", "-ar", "16000", "-b:a", "24k", "-codec:a", "libmp3lame",
-      compressedPath,
-    ]);
-    const audio = await fs.promises.readFile(compressedPath);
-    if (audio.length > 18 * 1024 * 1024) {
-      throw new Error("Compressed episode vocals exceed Gemini's 18 MB inline-audio limit");
-    }
-
-    const prompt = [
-      "Classify the perceived gender of the speaking voice for each unresolved dialogue cue in the attached episode audio.",
-      "Use the timestamp window and transcript only to locate the line; do not infer gender from character names, story role, or wording.",
-      'Return JSON only: {"cues":[{"id":"...","gender":"male|female|unknown","confidence":0.0}]}',
-      JSON.stringify(unresolved),
-    ].join("\n");
-    const response = await geminiClient.models.generateContent({
-      model: model || "gemini-2.5-flash",
-      contents: [
-        { inlineData: { mimeType: "audio/mpeg", data: audio.toString("base64") } },
-        { text: prompt },
-      ],
-      config: { responseMimeType: "application/json" },
-    });
-    const rawText = typeof response?.text === "function" ? await response.text() : response?.text;
-    const text = String(rawText || "");
-    const jsonStart = text.indexOf("{");
-    const jsonEnd = text.lastIndexOf("}");
-    if (jsonStart < 0 || jsonEnd < jsonStart) {
-      throw new Error("Gemini gender fallback returned no JSON cue classifications");
-    }
-    const parsed = JSON.parse(text.slice(jsonStart, jsonEnd + 1));
-    if (!Array.isArray(parsed.cues)) {
-      throw new Error("Gemini gender fallback response is missing its cues array");
-    }
-
-    return new Map(parsed.cues.map((cue) => [
-      String(cue.id),
-      {
-        gender: String(cue.gender || "").toLowerCase(),
-        confidence: Number(cue.confidence),
-      },
-    ]));
-  } finally {
-    await fs.promises.rm(tempDir, { recursive: true, force: true });
-  }
+  return classifyCuesWithGemini({
+    audioPath,
+    cues: unresolved,
+    geminiClient,
+    model,
+    audioFirst: false,
+  });
 }
 
 module.exports = {

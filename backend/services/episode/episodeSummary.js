@@ -299,7 +299,6 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
 const OPTIONAL_COPY_KEYS = [
   'duration', 'generationMode', 'autoFitVersion', 'separationPreset', 'lastModified', 'videoClipsUpdatedAt',
 ];
-const OPTIONAL_BOOL_KEYS = ['autoFitted', 'isDemucsDone'];
 
 function buildOptionalEpisodeFlags(ep, separationPresetsReady, slimRv, segAudioState = null, summaryStats = null) {
   const out = {};

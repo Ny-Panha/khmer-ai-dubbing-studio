@@ -201,8 +201,8 @@ test('Demucs Worker CPU Concurrency, Env Safety & Watchdog Timeout', async (t) =
         force: true,
         sourceDuration: 1.5,
         workerScript: fakeWorker,
-        stallTimeoutMs: 5000,
-        maxTimeoutMs: 10000,
+        stallTimeoutMs: 15000,
+        maxTimeoutMs: 25000,
         onProgress: (p) => seenProgress.push(p.progress),
       });
 

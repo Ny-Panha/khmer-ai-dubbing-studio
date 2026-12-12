@@ -113,6 +113,90 @@ test('Stage 6 Cascade: Strictly locks out flash-lite and rescues across full 7-m
   assert.equal(result.scriptSegments[0].translationStatus, 'translated');
 });
 
+test('Stage 6 retries 503 with jittered backoff and falls back without reporting a 504', async () => {
+  const primaryModel = STAGE6_CASCADE_MODELS[0];
+  const attemptedModels = [];
+  const backoffDelays = [];
+  const nativeSetTimeout = global.setTimeout;
+  global.setTimeout = (callback, delay, ...args) => {
+    if (delay >= 1600 && delay <= 2400) {
+      backoffDelays.push(delay);
+      return nativeSetTimeout(callback, 0, ...args);
+    }
+    return nativeSetTimeout(callback, delay, ...args);
+  };
+
+  try {
+    const result = await generateModeSpecificScript({
+      mode: GENERATION_MODES.MODE_A_DIALOGUE,
+      generationMode: GENERATION_MODES.DIALOGUE,
+      reconciledSegments: buildMockChineseSegments(2),
+      durationSec: 10,
+      aiClient: {
+        models: {
+          generateContent: async ({ model }) => {
+            attemptedModels.push(model);
+            if (model === primaryModel) {
+              const err = new Error('503 UNAVAILABLE: high demand');
+              err.status = 503;
+              throw err;
+            }
+            return {
+              text: JSON.stringify({
+                segments: [
+                  { index: 1, speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'ឃ្លាទីមួយ។' },
+                  { index: 2, speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'ឃ្លាទីពីរ។' },
+                ],
+              }),
+            };
+          },
+        },
+      },
+      modelName: primaryModel,
+      retryDelayMs: 1500,
+      batchSize: 2,
+    });
+
+    assert.equal(result.translationReport.untranslatedCount, 0);
+    assert.equal(attemptedModels[0], primaryModel);
+    assert.notEqual(attemptedModels[1], primaryModel, '503 must cascade to another model');
+    assert.equal(backoffDelays.length, 1, '503 must wait before the fallback request');
+    assert.ok(backoffDelays[0] >= 1600 && backoffDelays[0] <= 2400, 'First retry delay must include jitter around 2s');
+  } finally {
+    global.setTimeout = nativeSetTimeout;
+  }
+});
+
+test('Stage 6 preserves 503 status and reason when every fallback model is unavailable', async () => {
+  await assert.rejects(
+    () => generateModeSpecificScript({
+      mode: GENERATION_MODES.MODE_A_DIALOGUE,
+      generationMode: GENERATION_MODES.DIALOGUE,
+      reconciledSegments: buildMockChineseSegments(1),
+      durationSec: 5,
+      aiClient: {
+        models: {
+          generateContent: async () => {
+            const err = new Error('503 UNAVAILABLE: high demand');
+            err.status = 503;
+            throw err;
+          },
+        },
+      },
+      modelName: STAGE6_CASCADE_MODELS[0],
+      retryDelayMs: 0,
+      recoveryBudgetMs: 50,
+    }),
+    (err) => {
+      assert.equal(err.status, 503);
+      assert.equal(err.code, 'UPSTREAM_UNAVAILABLE');
+      assert.match(err.message, /503 UNAVAILABLE/);
+      assert.doesNotMatch(err.message, /504 Timeout/);
+      return true;
+    }
+  );
+});
+
 test('Stage 6 Auth Fail-Fast: 401/403 throws INVALID_API_KEY immediately without cascading or writing placeholder text', async () => {
   const attemptedModels = [];
   const mockAiClient = {
@@ -150,7 +234,7 @@ test('Stage 6 Auth Fail-Fast: 401/403 throws INVALID_API_KEY immediately without
   assert.equal(attemptedModels.length, 1, 'Must fail fast on first 401 call without cascading or retrying');
 });
 
-test('Stage 6 Quota Exhaustion Fail-Fast: Aborts multi-batch run after 2 consecutive full-cascade failures instead of stalling remaining batches', async () => {
+test('Stage 6 quota failures preserve successful batches and retry missing cues before returning partial translations', async () => {
   const seenBatches = new Set();
   const mockAiClient = {
     models: {
@@ -182,31 +266,75 @@ test('Stage 6 Quota Exhaustion Fail-Fast: Aborts multi-batch run after 2 consecu
     },
   };
 
-  await assert.rejects(
-    () =>
-      generateModeSpecificScript({
-        mode: GENERATION_MODES.MODE_A_DIALOGUE,
-        generationMode: GENERATION_MODES.FAST_OCR,
-        reconciledSegments: buildMockChineseSegments(80), // 4 batches of 20
-        durationSec: 300,
-        aiClient: mockAiClient,
-        modelName: 'gemini-3.5-flash-lite',
-        retryDelayMs: 0,
-        batchSize: 20,
-        concurrency: 1,
-      }),
-    (err) => {
-      assert.equal(err.code, 'QUOTA_EXCEEDED');
-      assert.equal(err.status, 429);
-      assert.ok(err.translationReport);
-      assert.equal(err.translationReport.translatedCount, 20);
-      assert.equal(err.translationReport.untranslatedCount, 60);
-      assert.ok(err.message.includes('Batch 2/4'));
-      return true;
-    }
-  );
+  const result = await generateModeSpecificScript({
+    mode: GENERATION_MODES.MODE_A_DIALOGUE,
+    generationMode: GENERATION_MODES.FAST_OCR,
+    reconciledSegments: buildMockChineseSegments(80), // 4 batches of 20
+    durationSec: 300,
+    aiClient: mockAiClient,
+    modelName: 'gemini-3.5-flash-lite',
+    retryDelayMs: 0,
+    batchSize: 20,
+    concurrency: 1,
+  });
 
+  assert.equal(result.translationReport.translatedCount, 20);
+  assert.equal(result.translationReport.untranslatedCount, 60);
+  assert.equal(result.translationReport.isPartial, true);
   assert.equal(seenBatches.has(4), false, 'Must abort before calling Batch 4 after Batch 2 & Batch 3 failed');
+});
+
+test('Stage 6 targeted retry includes only missing cue IDs and keeps successful batch translations', async () => {
+  const cues = [
+    { ...buildMockChineseSegments(1)[0], sourceCueId: 'cue-1' },
+    { ...buildMockChineseSegments(1, 1)[0], sourceCueId: 'cue-2' },
+    { ...buildMockChineseSegments(1, 2)[0], sourceCueId: 'cue-3' },
+  ];
+  let recoveryPrompt = '';
+  const result = await generateModeSpecificScript({
+    mode: GENERATION_MODES.MODE_A_DIALOGUE,
+    generationMode: GENERATION_MODES.DIALOGUE,
+    reconciledSegments: cues,
+    durationSec: 10,
+    aiClient: {
+      models: {
+        generateContent: async ({ contents }) => {
+          const prompt = String(contents[0] || '');
+          if (prompt.includes('RECOVER MISSING OR BROKEN KHMER DIALOGUE SEGMENTS')) {
+            recoveryPrompt = prompt;
+            return {
+              text: JSON.stringify({
+                segments: [
+                  { index: 2, segmentId: 2, sourceCueId: 'cue-2', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'ជួសជុលឃ្លាទីពីរ។' },
+                ],
+              }),
+            };
+          }
+          return {
+            text: JSON.stringify({
+              segments: [
+                { index: 1, segmentId: 1, sourceCueId: 'cue-1', speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'ឃ្លាទីមួយ។' },
+                { index: 3, segmentId: 3, sourceCueId: 'cue-3', speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'ឃ្លាទីបី។' },
+              ],
+            }),
+          };
+        },
+      },
+    },
+    modelName: STAGE6_CASCADE_MODELS[0],
+    retryDelayMs: 0,
+    batchSize: 3,
+  });
+
+  assert.match(recoveryPrompt, /"sourceCueId": "cue-2"/);
+  assert.doesNotMatch(recoveryPrompt, /"sourceCueId": "cue-1"/);
+  assert.doesNotMatch(recoveryPrompt, /"sourceCueId": "cue-3"/);
+  assert.equal(result.translationReport.untranslatedCount, 0);
+  assert.deepEqual(result.scriptSegments.map((seg) => seg.khmerTranslatedText), [
+    'ឃ្លាទីមួយ។',
+    'ជួសជុលឃ្លាទីពីរ។',
+    'ឃ្លាទីបី។',
+  ]);
 });
 
 test('Stage 6 Isolated Batch Failure + Partial Omission: Never writes literal សន្ទនា or needsReview typo, flags reviewNeeded cleanly', async () => {
@@ -532,7 +660,7 @@ test('Stage 6 Mode A bounded auto-retry rescues omitted & punctuation-only lines
     assert.ok(seg.khmerTranslatedText.length >= 4);
   }
   assert.equal(result.scriptSegments[1].khmerTranslatedText, 'ប្រយ័ត្នផងណា!');
-  assert.equal(result.scriptSegments[2].khmerTranslatedText, 'ខ្ញុំដឹងហើយ!');
+  assert.equal(result.scriptSegments[2].khmerTranslatedText, 'កុំបារម្ភអី ខ្ញុំដឹងហើយ!');
 });
 
 test('Stage 6 Mode A tolerant matching + cascade + single-line rescue leaves ZERO missing segments on string IDs, bare arrays, re-indexed retries & harsh/OCR lines', async () => {
@@ -552,7 +680,7 @@ test('Stage 6 Mode A tolerant matching + cascade + single-line rescue leaves ZER
 
   const mockAiClient = {
     models: {
-      generateContent: async ({ model, contents }) => {
+      generateContent: async ({ model: _model, contents }) => {
         const prompt = String(contents[0] || '');
 
         if (prompt.includes('RECOVER SINGLE MISSING KHMER LINE')) {

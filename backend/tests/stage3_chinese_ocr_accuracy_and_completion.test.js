@@ -12,8 +12,8 @@ const {
   saveOcrCheckpoint,
   loadOcrCheckpoint,
 } = require('../services/pipeline/stages/stage3_extractChineseSubtitles');
-const { runChunkedDubbingPipeline } = require('../services/pipeline/chunkOrchestrator');
-const { GENERATION_MODES } = require('../services/pipeline/pipelineTypes');
+
+
 
 // Locate an existing video fixture for integration tests
 const sampleVideo = path.resolve(__dirname, 'fixtures/test_short_clip.mp4');

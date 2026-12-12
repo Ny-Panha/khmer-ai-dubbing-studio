@@ -14,10 +14,10 @@ test('Stage 4: Forced failure triggers visible fallback to Gemini ASR', async (t
 
   // Create a mock aiClient to intercept the fallback call and verify it was invoked
   let geminiFallbackCalled = false;
-  let fallbackPromptReceived = '';
+  
   const mockAiClient = {
     interactions: {
-      create: async ({ model, input }) => {
+      create: async ({ model: _model, input: _input }) => {
         geminiFallbackCalled = true;
         return {
           output_text: JSON.stringify({
@@ -56,11 +56,11 @@ test('Stage 4: Forced failure triggers visible fallback to Gemini ASR', async (t
     },
   };
 
-  // Temporarily rename sensevoice_worker.py to simulate worker failure / missing model
-  const realWorker = path.resolve(__dirname, '../workers/sensevoice_worker.py');
-  const tempWorker = path.resolve(__dirname, '../workers/sensevoice_worker.py.bak');
+  // Temporarily rename sense_voice_worker.py (active Stage 4 worker) to simulate worker failure / missing model
+  const realWorker = path.resolve(__dirname, '../workers/sense_voice_worker.py');
+  const tempWorker = path.resolve(__dirname, '../workers/sense_voice_worker.py.bak');
 
-  assert.ok(fs.existsSync(realWorker), 'sensevoice_worker.py must exist');
+  assert.ok(fs.existsSync(realWorker), 'sense_voice_worker.py must exist');
   fs.renameSync(realWorker, tempWorker);
 
   try {

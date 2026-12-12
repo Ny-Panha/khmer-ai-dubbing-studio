@@ -11,7 +11,7 @@ const path = require('path');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
 const { resolvePythonBinary } = require('../audioSeparationService');
-const { registerProcess, unregisterProcess, terminateChildProcess } = require('../../utils/processRegistry');
+const { registerProcess, terminateChildProcess } = require('../../utils/processRegistry');
 const { createAbortError } = require('../../utils/asyncSemaphore');
 const { applyBelowNormalPriority, buildWorkerEnv } = require('../../utils/workerProcessUtils');
 const { DEFAULT_OCR_ROI } = require('./ocrRoiResolver');
@@ -370,7 +370,6 @@ async function executeLegacyBatch({
 
   return new Promise((resolveBatch, rejectBatch) => {
     let settled = false;
-    let stdoutAcc = '';
     let stderrAcc = '';
 
     const child = spawn(pythonBin, batchArgs, {
@@ -405,7 +404,6 @@ async function executeLegacyBatch({
 
     child.stdout.on('data', (chunk) => {
       const text = chunk.toString('utf8');
-      stdoutAcc += text;
       const lines = text.split('\n');
       for (const line of lines) {
         const trimmed = line.trim();

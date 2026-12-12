@@ -344,12 +344,6 @@ async function validateCachedAudioFile(filePath, probeDurationFn = getMediaDurat
   }
 }
 
-function getTtsAudioCacheKey(text, voiceId, durationSec) {
-  return crypto.createHash('md5')
-    .update(`${text.trim()}_${voiceId}_${(durationSec || 0).toFixed(1)}`)
-    .digest('hex');
-}
-
 /**
  * Stage 9: Generate Segment TTS
  * Synthesizes Khmer speech per segment with bounded parallel concurrency (5 workers),

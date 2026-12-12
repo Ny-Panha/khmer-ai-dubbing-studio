@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
+
 const { spawnSync } = require('child_process');
 
 const {
@@ -10,16 +10,13 @@ const {
   validateDemucsStems,
   killSeparationJob,
   getSeparationCacheDir,
-  getSeparationProgress,
-  isSeparationBusy,
-  getSeparationQueueLength,
-} = require('../services/audioSeparationService');
+  isSeparationBusy: _isSeparationBusy,
+  } = require('../services/audioSeparationService');
 
 const {
   computeSegmentAudioSignature,
   cleanTextForTts,
   isPlaceholderOrEmptyTtsText,
-  speedToEdgeRate,
   writeAudioProvenance,
 } = require('../services/ttsService');
 

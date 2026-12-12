@@ -8,12 +8,11 @@ const { deduplicateFastOcrCues } = require('../services/pipeline/stages/stage3_e
 const {
   generateModeSpecificScript,
   createCanonicalSegment,
-  enforceFastOcrCharacterConsistency,
-} = require('../services/pipeline/stages/stage6_generateModeSpecificScript');
+  } = require('../services/pipeline/stages/stage6_generateModeSpecificScript');
 const { translateAndValidateKhmer } = require('../services/pipeline/stages/stage7_translateAndValidateKhmer');
 const { validateSubtitleTiming } = require('../services/pipeline/stages/stage8_validateSubtitleTiming');
 const { syncSegmentsWithSpeakerRegistry } = require('../models/speakerRegistry');
-const { parseSrtContent, parseJsonContent, parseSrtTimestamp } = require('../utils/subtitleParser');
+const { parseSrtContent, parseJsonContent, } = require('../utils/subtitleParser');
 const { GENERATION_MODES } = require('../services/pipeline/pipelineTypes');
 
 test('Fast OCR Deduplication: Drops chunk repeats and extends continuous duplicates', () => {

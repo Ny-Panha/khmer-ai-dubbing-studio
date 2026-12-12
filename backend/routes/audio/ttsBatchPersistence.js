@@ -122,7 +122,7 @@ function enqueueBackgroundMasterSync(seriesId, episodeId, taskFn) {
 }
 
 function scheduleBackgroundBatchMasterNarration(params) {
-  const { updatedSegments, fullAudioPath, relAudioUrl, dirCtx, forceRegen, hasAnyFailures, newlySynthesizedCount, reusedCount, batchKey, totalCount } = params;
+  const { updatedSegments, fullAudioPath, relAudioUrl, dirCtx, forceRegen, hasAnyFailures, newlySynthesizedCount, reusedCount } = params;
   const { cleanSeries, cleanEpisode, isEpisode } = dirCtx;
   const syncSegments = updatedSegments.filter(isSegmentReadyForMasterSync).map((s, idx) => ({
     ...s,
@@ -155,6 +155,7 @@ function scheduleBackgroundBatchMasterNarration(params) {
         hasAnyFailures,
         narrationSynced,
         currentMasterSig,
+        skipSegmentMerge: true,
       });
       console.log(`[TTS] 🎙️ Background batch master narration synced for ${cleanSeries}/${cleanEpisode || dirCtx.cleanName} in ${Date.now() - mergeStart}ms`);
     } catch (syncErr) {
@@ -231,8 +232,10 @@ function mergeUpdatedSegmentsIntoEpisode(targetEp, updatedSegments) {
 }
 
 function applyFinalBatchMetadataToEpisode(targetEp, updatedSegments, fullAudioPath, relAudioUrl, params) {
-  const { hasAnyFailures, narrationSynced, currentMasterSig } = params;
-  mergeUpdatedSegmentsIntoEpisode(targetEp, updatedSegments);
+  const { hasAnyFailures, narrationSynced, currentMasterSig, skipSegmentMerge = false } = params;
+  if (!skipSegmentMerge) {
+    mergeUpdatedSegmentsIntoEpisode(targetEp, updatedSegments);
+  }
   targetEp.audioGenerated = !hasAnyFailures && updatedSegments.some((s) => s.audioGenerated);
   targetEp.hasAudio = fs.existsSync(fullAudioPath);
   if (targetEp.hasAudio) {

@@ -520,7 +520,7 @@ export function findSegmentIndex(segments, key) {
   }
   const keyStr = String(key).trim();
   // 1. First priority: Match by unique identifiers (_uid, id, segmentId)
-  let targetIndex = segments.findIndex((s, idx) => {
+  let targetIndex = segments.findIndex((s) => {
     if (s._uid && String(s._uid) === keyStr) return true;
     if (s.id !== undefined && s.id !== null && String(s.id) === keyStr) return true;
     if (s.segmentId !== undefined && s.segmentId !== null && String(s.segmentId) === keyStr) return true;
@@ -615,7 +615,7 @@ export function bridgeClipGaps(clips = [], maxGapThreshold = Infinity) {
  * @param {string} [videoName='Video'] - Original video name
  * @returns {Array} - Array of split video clips
  */
-export function autoSplitVideoBySegments(segments = [], totalDuration = 0, videoName = 'Video') {
+export function autoSplitVideoBySegments(segments = [], totalDuration = 0, _videoName = 'Video') {
   if (!segments || segments.length === 0 || totalDuration <= 0) return [];
 
   // Parse segments into sorted numeric intervals (prioritizing canonical numeric seconds)

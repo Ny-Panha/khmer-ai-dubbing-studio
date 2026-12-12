@@ -93,7 +93,7 @@ test('Scenario 1: Fresh series with 1 long video -> Auto-Split replaces full-vid
     ensureSyntheticMp4(fullVideoPath, 110);
   }
 
-  const initialBytes = fs.readFileSync(fullVideoPath);
+  
   const fullDurationSec = 110;
 
   const initialSeries = {
@@ -202,7 +202,7 @@ test('Scenario 2: Series with 3 real episodes -> split episode 2 with append mod
   ensureSyntheticMp4(ep3File, 15);
 
   const ep1Bytes = fs.readFileSync(ep1File);
-  const ep2Bytes = fs.readFileSync(ep2File);
+  
   const ep3Bytes = fs.readFileSync(ep3File);
 
   const initialSeries = {

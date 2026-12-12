@@ -172,6 +172,7 @@ function buildSingleSynthesisOptions(reqBody, params) {
     forceRegen: Boolean(forceRegen),
     bypassPhraseCache: reqBody.bypassPhraseCache === true,
     interactive: isInteractiveSingle,
+    voiceSwitch: reqBody.voiceSwitch === true,
     episodeId: cleanEpisode,
     sharedAudioPaths: singleSharedAudioPaths,
     _timing: timing,
@@ -192,12 +193,24 @@ function throwIfRequestAborted(requestAbortController) {
   }
 }
 
-function sanitizePublicSegment(segment) {
+function isImmutableContentHashedAudioUrl(url) {
+  const fileName = path.basename(String(url || "").split("?")[0]);
+  return /\.mp3$/i.test(fileName) && (
+    /^(?:ep_[a-z0-9_-]+_)?seg_[a-z0-9_-]+_[a-z0-9_-]+_(?:voice|thought|raw)_[a-f0-9]{8}\.mp3$/i.test(fileName) ||
+    /^segment_[a-z0-9_-]+_speed_[0-9]+(?:\.[0-9]+)?_[0-9]+\.mp3$/i.test(fileName)
+  );
+}
+
+function sanitizePublicSegment(segment, { forceRegen = false } = {}) {
   const cleaned = { ...segment };
   delete cleaned._provenanceVerified;
   delete cleaned._timing;
   if (typeof cleaned.audioUrl === "string" && cleaned.audioUrl) {
-    cleaned.audioUrl = `${cleaned.audioUrl.split("?")[0]}?t=${Date.now()}`;
+    const cleanUrl = cleaned.audioUrl.split("?")[0];
+    // Preserve clean URL for immutable content-hashed segment files so browser Cache-Control: immutable hits 100%,
+    // EXCEPT on forceRegen where the same filename is overwritten in place and must bust client/browser caches.
+    const canKeepCleanImmutable = !forceRegen && isImmutableContentHashedAudioUrl(cleanUrl);
+    cleaned.audioUrl = canKeepCleanImmutable ? cleanUrl : `${cleanUrl}?t=${Date.now()}`;
   }
   return cleaned;
 }
@@ -286,7 +299,7 @@ async function handleSingleSegmentTts(req, res, ctx) {
     autoStretch, ...delivery, singleSig,
   });
 
-  const publicSegment = sanitizePublicSegment(updatedSegment);
+  const publicSegment = sanitizePublicSegment(updatedSegment, { forceRegen });
   const persistStartMs = Date.now();
   const persistedUpdatedAt = await persistSingleSegmentResult({
     dirCtx,

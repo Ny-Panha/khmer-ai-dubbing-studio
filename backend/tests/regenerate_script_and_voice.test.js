@@ -8,8 +8,7 @@ const {
   resetEpisodeState,
   getSeriesMetadata,
   saveSeriesMetadata,
-  withSeriesMetadataLock,
-} = require('../services/episodeService');
+  } = require('../services/episodeService');
 
 function createTestEnvironment() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dub_reset_test_'));

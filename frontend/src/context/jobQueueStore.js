@@ -16,3 +16,7 @@ export function useSharedJobQueue() {
   return ctx;
 }
 
+export function useOptionalSharedJobQueue() {
+  return useContext(JobQueueContext);
+}
+

@@ -3,7 +3,7 @@ try {
   dns.setDefaultResultOrder("ipv4first");
 } catch (_) {}
 
-const { GoogleGenAI, Type } = require("@google/genai");
+const { Type } = require("@google/genai");
 const {
   createSmartGenAIClient,
   extractAllGeminiKeys,
@@ -24,18 +24,13 @@ const {
   resolveOpenAICascadeModels,
   extractAllOpenAIKeys,
 } = require("./openaiClientService");
-const fs = require("fs");
-const path = require("path");
 
 const {
   syncSegmentsWithSpeakerRegistry,
   detectSpeakerGender,
-  buildSpeakerRegistry,
   getDefaultVoiceForGender,
-  getSpeakerId,
 } = require("../models/speakerRegistry");
-const { parseTimeToSec, formatTime } = require("../models/timestampUtils");
-const { createSegment, normalizeSegmentList } = require("../models/segmentModel");
+const { parseTimeToSec } = require("../models/timestampUtils");
 const { EXPRESSIVE_KHMER_DUBBING_RULES, KHMER_SEMANTIC_FIDELITY_RULES, validateKhmerTranslationQuality, verifiedDialogueGender, getNonSpeechLabel, shouldSkipNonSpeechTts } = require("../utils/translationQuality");
 
 const KHMER_DUBBING_BASE_SYSTEM_PROMPT = `
@@ -1699,7 +1694,7 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
       'Return ONLY a JSON array of changed cue objects. Omit every cue that should stay exactly as-is. Schema: {"id":1,"sourceCueId":"cue_1","khmerText":"improved Khmer dialogue"}.',
       JSON.stringify({
         fullEpisodeDialogueContext: dialogueContext,
-        cuesToReview: batch.map(({ index, ...cue }) => cue),
+        cuesToReview: batch.map(({ index: _index, ...cue }) => cue),
       })
     ].join('\n');
     const { response } = await generateContentWithModelFallback(ai, primary, () => ({

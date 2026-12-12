@@ -1,22 +1,25 @@
-import React, { useRef, useCallback, useEffect, useMemo, useState, useDeferredValue } from 'react';
+import React, { Suspense, lazy, useRef, useCallback, useEffect, useMemo, useState, useDeferredValue } from 'react';
 import { useProxyPreview } from './hooks/useProxyPreview';
 import { useSourceProxy } from './hooks/useSourceProxy';
 import { AlertTriangle, X } from 'lucide-react';
 import Navbar from './components/layout/Navbar';
 import StudioNavRail from './components/layout/StudioNavRail';
-import HomeDashboard from './components/layout/HomeDashboard';
-import DownloadPage from './components/download/DownloadPage';
 import ErrorBoundary from './components/common/ErrorBoundary';
-import JobDashboardModal from './components/dashboard/JobDashboardModal';
-import GeminiRouteModal from './components/dashboard/GeminiRouteModal';
-import GeminiQuotaModal from './components/dashboard/GeminiQuotaModal';
-import BatchExportStudioModal from './components/dashboard/BatchExportStudioModal';
 import MediaLibrary from './components/media/MediaLibrary';
 import VideoPlayerPreview from './components/player/VideoPlayerPreview';
 import VoiceSettings from './components/voice/VoiceSettings';
 import { resolveEpisodeBgmForPreset } from './components/dashboard/geminiRouteHelpers';
 
-// Skip re-rendering closed modals completely on 5Hz playback currentTime ticks (prevents heavy series scans while closed)
+// P1-FE-4: Route & heavy modal code-splitting so initial Studio boot stays lean (< 600 kB main chunk)
+const HomeDashboard = lazy(() => import('./components/layout/HomeDashboard'));
+const DownloadPage = lazy(() => import('./components/download/DownloadPage'));
+const SrtTranslatorPage = lazy(() => import('./components/srt-translator/SrtTranslatorPage'));
+const JobDashboardModal = lazy(() => import('./components/dashboard/JobDashboardModal'));
+const GeminiRouteModal = lazy(() => import('./components/dashboard/GeminiRouteModal'));
+const GeminiQuotaModal = lazy(() => import('./components/dashboard/GeminiQuotaModal'));
+const BatchExportStudioModal = lazy(() => import('./components/dashboard/BatchExportStudioModal'));
+
+// Skip re-rendering closed modals completely on playback ticks
 const MemoJobDashboardModal = React.memo(JobDashboardModal, (prev, next) => !prev.isOpen && !next.isOpen);
 const MemoGeminiRouteModal = React.memo(GeminiRouteModal, (prev, next) => !prev.isOpen && !next.isOpen);
 const MemoBatchExportStudioModal = React.memo(BatchExportStudioModal, (prev, next) => !prev.isOpen && !next.isOpen);
@@ -77,7 +80,14 @@ const MemoMediaLibrary = React.memo(MediaLibrary, (prev, next) => (
   prev.duration === next.duration &&
   prev.videoClips === next.videoClips &&
   prev.mediaAssets === next.mediaAssets &&
-  prev.seriesList === next.seriesList
+  prev.seriesList === next.seriesList &&
+  prev.isRescanningCharacters === next.isRescanningCharacters &&
+  prev.rescanCharactersFeedback === next.rescanCharactersFeedback &&
+  prev.scriptLogs === next.scriptLogs &&
+  prev.generatingEpisodeId === next.generatingEpisodeId &&
+  prev.generatingAudioEpisodeId === next.generatingAudioEpisodeId &&
+  prev.seriesGlossary === next.seriesGlossary &&
+  prev.videoThumbnails === next.videoThumbnails
 ));
 
 // Prevent 5Hz playback currentTime ticks from re-rendering the 3,800-line Inspector panel
@@ -136,27 +146,16 @@ import {
 } from './utils/projectStorage';
 import { fetchGlobalVideoEditSettingsApi } from './services/api';
 import {
-  DEFAULT_GLOBAL_LOGO_SETTINGS,
   DEFAULT_GLOBAL_CUSTOMIZE_SETTINGS,
-  normalizeGlobalLogoSettings,
   normalizeGlobalCustomizeSettings,
-  extractLogoSettings,
   extractCustomizeSettings,
-  hasAnyLogoSettings,
   hasAnyCustomizeSettings,
-  areLogoSettingsEqual,
   areCustomizeSettingsEqual,
-  stripLogoSettings,
   stripCustomizeSettings,
-  loadGlobalLogoSettingsRecord,
   loadGlobalCustomizeSettingsRecord,
-  saveGlobalLogoSettings,
   saveGlobalCustomizeSettings,
-  fetchGlobalLogoSettingsFromServer,
   fetchGlobalCustomizeSettingsFromServer,
-  syncGlobalLogoSettingsToServer,
   syncGlobalCustomizeSettingsToServer,
-  resolveInitialLogoSeed,
   resolveInitialCustomizeSeed,
 } from './utils/logoSettingsStorage';
 import { isSegmentMatch, resolveVoiceClipStartSec } from './utils/timelineUtils';
@@ -324,6 +323,7 @@ export default function App() {
     currentRoute,
     isHomeRoute,
     isDownloadRoute,
+    isSrtTranslatorRoute,
     navigateToRoute,
     showJobDashboard,
     showGeminiRouteModal,
@@ -346,6 +346,14 @@ export default function App() {
   const isRouteStageOpen = Boolean(
     showJobDashboard || showGeminiRouteModal || showGeminiQuotaModal || showBatchExportStudioModal
   );
+  // Mount GeminiRouteModal lazily on first open so initial boot/editing pays 0 bundle & 0 SSE render cost,
+  // while keeping in-flight batch TTS/Demucs runners alive if the user minimizes the modal mid-batch.
+  const [hasOpenedGeminiRoute, setHasOpenedGeminiRoute] = useState(Boolean(showGeminiRouteModal));
+  useEffect(() => {
+    if (showGeminiRouteModal && !hasOpenedGeminiRoute) {
+      setHasOpenedGeminiRoute(true);
+    }
+  }, [showGeminiRouteModal, hasOpenedGeminiRoute]);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const handleOpenShortcutsModal = useCallback(() => setShowShortcutsModal(true), []);
   const handleCloseShortcutsModal = useCallback(() => setShowShortcutsModal(false), []);
@@ -618,7 +626,6 @@ export default function App() {
     activeRequestRef,
     clearHistory: handleClearHistory,
     handleClearVideo: media.handleClearVideo,
-    audioProgressTimerRef: audioRef.current.audioProgressTimerRef,
   });
 
   const srcW = Number(media.videoMetadata?.width || media.selectedVideo?.width || series.activeEpisode?.metadata?.width || series.activeEpisode?.video?.width) || 0;
@@ -877,41 +884,7 @@ export default function App() {
 
   // 10. Project State Auto-Save & LocalStorage Persistence Hook
   const persistence = useProjectPersistence({
-    activeRequestRef,
-    selectedVideo: media.selectedVideo,
-    setSelectedVideo: media.setSelectedVideo,
-    videoMetadata: media.videoMetadata,
-    setVideoMetadata: media.setVideoMetadata,
-    scriptData,
-    setScriptData,
-    speakerRegistry,
-    setSpeakerRegistry,
     voiceSettings,
-    setVoiceSettings,
-    videoClips: media.videoClips,
-    setVideoClips: media.setVideoClips,
-    videoThumbnails: media.videoThumbnails,
-    setVideoThumbnails: media.setVideoThumbnails,
-    duration: playback.duration,
-    setDuration: playback.setDuration,
-    currentTime: playback.currentTime,
-    setCurrentTime: handleSetCurrentTime,
-    renderedVideo: render.renderedVideo,
-    setRenderedVideo: handleSetRenderedVideo,
-    fullAudioPath: audio.fullAudioPath,
-    setFullAudioPath: audio.setFullAudioPath,
-    fullAudioUrl: audio.fullAudioUrl,
-    setFullAudioUrl: audio.setFullAudioUrl,
-    audioGenerated: audio.audioGenerated,
-    setAudioGenerated: audio.setAudioGenerated,
-    audioOutdated: audio.audioOutdated,
-    setAudioOutdated: audio.setAudioOutdated,
-    selectedSegmentId: media.selectedSegmentId,
-    setSelectedSegmentId: media.setSelectedSegmentId,
-    activeClipId: media.activeClipId,
-    setActiveClipId: media.setActiveClipId,
-    handleSaveEpisodeBackground: series.handleSaveEpisodeBackground,
-    isWizardMode: false,
   });
   persistenceRef.current = persistence;
 
@@ -1249,10 +1222,11 @@ export default function App() {
     : render.renderedVideo;
 
   useShortcuts({
-    isModalOpen: isAnyModalOpen,
+    isModalOpen: isAnyModalOpen || showShortcutsModal || isHomeRoute || isDownloadRoute || isSrtTranslatorRoute,
     onPlayPause: handlePlayPause,
     onSeek: handleSeek,
     currentTime: playback.currentTime,
+    playheadTimeRef: playback.playheadTimeRef,
     duration: playback.duration,
     onSplitClip: handleSplitClip,
     onDeleteClip: handleDeleteClip,
@@ -1398,33 +1372,41 @@ export default function App() {
         {/* Home & Route Launchpad (/ or /home), Download Page (/download), vs Main Video Editing Workspace (/studio, /batch, /quota, /export, /jobs) */}
         {isHomeRoute ? (
           <ErrorBoundary inline name="Home Dashboard">
-            <MemoHomeDashboard
-              seriesList={series.seriesList}
-              activeSeries={series.activeSeries}
-              activeEpisode={series.activeEpisode}
-              seriesId={series.seriesId}
-              episodeId={series.episodeId}
-              onNavigateRoute={navigateToRoute}
-              onSwitchSeries={series.handleSwitchSeries}
-              onSwitchEpisode={handleSwitchEpisode}
-              onRenameSeries={handleRenameSeries}
-              onDeleteSeries={handleDeleteSeries}
-              onRefreshSeries={series.refreshSeriesFromServer}
-              onRefreshAllSeries={series.fetchAllSeriesFromServer}
-              onTabChange={setLeftTab}
-            />
+            <Suspense fallback={null}>
+              <MemoHomeDashboard
+                seriesList={series.seriesList}
+                activeSeries={series.activeSeries}
+                activeEpisode={series.activeEpisode}
+                seriesId={series.seriesId}
+                episodeId={series.episodeId}
+                onNavigateRoute={navigateToRoute}
+                onSwitchSeries={series.handleSwitchSeries}
+                onSwitchEpisode={handleSwitchEpisode}
+                onRenameSeries={handleRenameSeries}
+                onDeleteSeries={handleDeleteSeries}
+                onRefreshSeries={series.refreshSeriesFromServer}
+                onRefreshAllSeries={series.fetchAllSeriesFromServer}
+                onTabChange={setLeftTab}
+              />
+            </Suspense>
           </ErrorBoundary>
         ) : isDownloadRoute ? (
           <ErrorBoundary inline name="Download Page">
-            <DownloadPage
-              seriesList={series.seriesList}
-              activeSeries={series.activeSeries}
-              seriesId={series.seriesId}
-              onSwitchSeries={series.handleSwitchSeries}
-              onRefreshSeries={series.refreshSeriesFromServer}
-              onRefreshAllSeries={series.fetchAllSeriesFromServer}
-              onNavigateRoute={navigateToRoute}
-            />
+            <Suspense fallback={null}>
+              <DownloadPage
+                onNavigateRoute={navigateToRoute}
+              />
+            </Suspense>
+          </ErrorBoundary>
+        ) : isSrtTranslatorRoute ? (
+          <ErrorBoundary inline name="SRT AI Translator">
+            <Suspense fallback={null}>
+              <SrtTranslatorPage
+                activeSeries={series.activeSeries}
+                onNavigateRoute={navigateToRoute}
+                onRefreshSeries={series.refreshSeriesFromServer}
+              />
+            </Suspense>
           </ErrorBoundary>
         ) : (
         <main
@@ -1734,64 +1716,80 @@ export default function App() {
 
         {/* DragonDub Production Job Queue Dashboard Modal (Phase 4.4) */}
         <ErrorBoundary inline name="Job Dashboard" onReset={handleCloseJobDashboard}>
-          <MemoJobDashboardModal isOpen={showJobDashboard} onClose={handleCloseJobDashboard} />
+          {showJobDashboard && (
+            <Suspense fallback={null}>
+              <MemoJobDashboardModal isOpen={showJobDashboard} onClose={handleCloseJobDashboard} />
+            </Suspense>
+          )}
         </ErrorBoundary>
 
         {/* DragonDub Batch Generate Studio Modal (Separated Clean Workflow) */}
         <ErrorBoundary inline name="Gemini Route" onReset={handleCloseGeminiRoute}>
-          <MemoGeminiRouteModal
-            isOpen={showGeminiRouteModal}
-            onClose={handleCloseGeminiRoute}
-            onOpenQuotaModal={handleOpenGeminiQuota}
-            onOpenExportStudio={handleOpenBatchExportStudio}
-            activeSeries={series.activeSeries}
-            activeEpisode={series.activeEpisode}
-            episodeId={series.episodeId}
-            onSwitchEpisode={handleSwitchEpisode}
-            onTabChange={setLeftTab}
-            onRefreshSeries={series.refreshSeriesFromServer}
-            onPatchEpisode={series.patchEpisodeInSeries}
-            onRefreshEpisode={series.refreshEpisodeFromServer}
-            apiKey={persistence.apiKey}
-            voiceSettings={voiceSettings || EMPTY_OBJECT}
-            currentAspectRatio={currentAspectRatio}
-            onAspectRatioChange={handleAspectRatioChange}
-            isRendering={render.isRendering}
-            batchRender={render.batchRender}
-          />
+          {hasOpenedGeminiRoute && (
+            <Suspense fallback={null}>
+              <MemoGeminiRouteModal
+                isOpen={showGeminiRouteModal}
+                onClose={handleCloseGeminiRoute}
+                onOpenQuotaModal={handleOpenGeminiQuota}
+                onOpenExportStudio={handleOpenBatchExportStudio}
+                activeSeries={series.activeSeries}
+                activeEpisode={series.activeEpisode}
+                episodeId={series.episodeId}
+                onSwitchEpisode={handleSwitchEpisode}
+                onTabChange={setLeftTab}
+                onRefreshSeries={series.refreshSeriesFromServer}
+                onPatchEpisode={series.patchEpisodeInSeries}
+                onRefreshEpisode={series.refreshEpisodeFromServer}
+                apiKey={persistence.apiKey}
+                voiceSettings={voiceSettings || EMPTY_OBJECT}
+                currentAspectRatio={currentAspectRatio}
+                onAspectRatioChange={handleAspectRatioChange}
+                isRendering={render.isRendering}
+                batchRender={render.batchRender}
+              />
+            </Suspense>
+          )}
         </ErrorBoundary>
 
         {/* DragonDub Dedicated Export Studio Modal (Batch Export & Full Video Merge) */}
         <ErrorBoundary inline name="Export Studio" onReset={handleCloseBatchExportStudio}>
-          <MemoBatchExportStudioModal
-            isOpen={showBatchExportStudioModal}
-            onClose={handleCloseBatchExportStudio}
-            activeSeries={series.activeSeries}
-            activeEpisode={series.activeEpisode}
-            episodeId={series.episodeId}
-            voiceSettings={voiceSettings || EMPTY_OBJECT}
-            currentAspectRatio={currentAspectRatio}
-            onAspectRatioChange={handleAspectRatioChange}
-            isRendering={render.isRendering}
-            batchRender={render.batchRender}
-            audioGenerated={audio.audioGenerated}
-            previewAudioUrl={
-              audio.fullAudioUrl || scriptData?.segments?.find((s) => s.audioUrl)?.audioUrl || null
-            }
-            selectedEpIds={exportStudioSelectedEpIds}
-            onChangeSelectedEpIds={setExportStudioSelectedEpIds}
-            allowOriginalAudio={exportStudioAllowOriginalAudio}
-            onChangeAllowOriginalAudio={setExportStudioAllowOriginalAudio}
-          />
+          {showBatchExportStudioModal && (
+            <Suspense fallback={null}>
+              <MemoBatchExportStudioModal
+                isOpen={showBatchExportStudioModal}
+                onClose={handleCloseBatchExportStudio}
+                activeSeries={series.activeSeries}
+                activeEpisode={series.activeEpisode}
+                episodeId={series.episodeId}
+                voiceSettings={voiceSettings || EMPTY_OBJECT}
+                currentAspectRatio={currentAspectRatio}
+                onAspectRatioChange={handleAspectRatioChange}
+                isRendering={render.isRendering}
+                batchRender={render.batchRender}
+                audioGenerated={audio.audioGenerated}
+                previewAudioUrl={
+                  audio.fullAudioUrl || scriptData?.segments?.find((s) => s.audioUrl)?.audioUrl || null
+                }
+                selectedEpIds={exportStudioSelectedEpIds}
+                onChangeSelectedEpIds={setExportStudioSelectedEpIds}
+                allowOriginalAudio={exportStudioAllowOriginalAudio}
+                onChangeAllowOriginalAudio={setExportStudioAllowOriginalAudio}
+              />
+            </Suspense>
+          )}
         </ErrorBoundary>
 
         {/* DragonDub Dedicated Gemini Keys & Model Quota Modal */}
         <ErrorBoundary inline name="Gemini Quota" onReset={handleCloseGeminiQuota}>
-          <MemoGeminiQuotaModal
-            isOpen={showGeminiQuotaModal}
-            onClose={handleCloseGeminiQuota}
-            onOpenBatchModal={handleOpenGeminiRoute}
-          />
+          {showGeminiQuotaModal && (
+            <Suspense fallback={null}>
+              <MemoGeminiQuotaModal
+                isOpen={showGeminiQuotaModal}
+                onClose={handleCloseGeminiQuota}
+                onOpenBatchModal={handleOpenGeminiRoute}
+              />
+            </Suspense>
+          )}
         </ErrorBoundary>
             </div>
             </DubbingRunnerProvider>

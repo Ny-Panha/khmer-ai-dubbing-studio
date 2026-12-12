@@ -4,15 +4,13 @@ const path = require('path');
 const fs = require('fs');
 
 const {
-  extractChineseSubtitles,
   areChineseTextsEquivalent,
   deduplicateFastOcrCues,
 } = require('../services/pipeline/stages/stage3_extractChineseSubtitles');
 
 const {
   detectSubtitleChangePoints,
-  extractSubtitleDifferenceGrid,
-} = require('../services/ffmpegService');
+  } = require('../services/ffmpegService');
 
 test('Stage 3 Change-Driven: detectSubtitleChangePoints exports and calculates candidate cue states', async () => {
   assert.equal(typeof detectSubtitleChangePoints, 'function', 'detectSubtitleChangePoints must be exported by ffmpegService');

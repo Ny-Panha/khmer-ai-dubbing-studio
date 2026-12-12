@@ -121,7 +121,11 @@ function BatchEpisodeCard({
     (activeJob && activeJob.status === 'failed' && (!hasScript || isActiveRepairJob)) ||
     (isActiveRepairJob && runnerLiveStats?.repair?.[ep.id]?.isFailed)
   );
-  const isCancelled = Boolean(activeJob && activeJob.status === 'cancelled');
+  const isCancelled = Boolean(
+    activeJob &&
+    activeJob.status === 'cancelled' &&
+    (activeJob.isStopping || !hasScript || isActiveRepairJob)
+  );
   const isOcrOnlyRunner = !isActiveRepairJob && Boolean(
     activeJob?.ocrOnly ||
     activeJob?.config?.ocrOnly ||

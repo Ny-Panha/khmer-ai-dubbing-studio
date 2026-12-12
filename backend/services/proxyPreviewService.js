@@ -94,7 +94,7 @@ function status(seriesId, episodeId, id) {
     job.checkAfter = Date.now() + 5000;
     try {
       const ep = getSeriesMetadata(seriesId, { skipHydration: true })?.episodes?.find(e => String(e.id) === episodeId);
-      const jobSettings = job.input?.settings || {};
+      const jobSettings = job.settings || job.input?.settings || {};
       if (!ep || stemReference(ep, jobSettings) !== job.stemReference || fingerprint(job.files) !== job.fingerprint) job.state = 'stale';
     } catch { job.state = 'stale'; }
   }
@@ -158,9 +158,23 @@ async function drain() {
         if (fingerprint(job.files) !== job.fingerprint) { job.state = 'stale'; continue; }
         const filename = 'proxy-' + job.id + '.mp4';
         const metadata = { ...measured, revision: job.id, renderSeconds: (Date.now() - start) / 1000 };
-        fs.renameSync(path.join(work, 'preview.mp4'), path.join(dir, filename));
-        fs.writeFileSync(path.join(work, 'manifest.json'), JSON.stringify(metadata));
-        fs.renameSync(path.join(work, 'manifest.json'), path.join(dir, 'proxy-preview.json'));
+        const previewSrc = path.join(work, 'preview.mp4');
+        const previewDst = path.join(dir, filename);
+        try {
+          await fs.promises.rename(previewSrc, previewDst);
+        } catch (_renameErr) {
+          await fs.promises.copyFile(previewSrc, previewDst);
+          await fs.promises.unlink(previewSrc).catch(() => {});
+        }
+        const manifestSrc = path.join(work, 'manifest.json');
+        const manifestDst = path.join(dir, 'proxy-preview.json');
+        await fs.promises.writeFile(manifestSrc, JSON.stringify(metadata));
+        try {
+          await fs.promises.rename(manifestSrc, manifestDst);
+        } catch (_renameErr) {
+          await fs.promises.copyFile(manifestSrc, manifestDst);
+          await fs.promises.unlink(manifestSrc).catch(() => {});
+        }
         clearTimeout(wanted.timer);
         pending.delete(dir);
         wanted.state = 'fresh';
@@ -254,9 +268,9 @@ function request(seriesId, episodeId, snapshot) {
   ).trim().toLowerCase();
   const effectiveFightSfxOnly = Boolean(!settings?.youtubeSafeAudio && !customBgmRef && (settings?.fightSfxOnly || effectiveSeparationPreset === 'fight_sfx'));
   if (customBgmRef) {
-    try { stem = mediaPath(customBgmRef); } catch (e) { /* missing custom bgm is non-fatal */ }
+    try { stem = mediaPath(customBgmRef); } catch (_e) { /* missing custom bgm is non-fatal */ }
   } else if (!snapshot?.settings?.youtubeSafeAudio) {
-    try { stem = mediaPath(stemReference(ep, { ...settings, separationPreset: effectiveSeparationPreset, fightSfxOnly: effectiveFightSfxOnly })); } catch (e) { /* stem missing is non-fatal */ }
+    try { stem = mediaPath(stemReference(ep, { ...settings, separationPreset: effectiveSeparationPreset, fightSfxOnly: effectiveFightSfxOnly })); } catch (_e) { /* stem missing is non-fatal */ }
   }
   if (!Array.isArray(rawClips) || !Array.isArray(segments) || !settings ||
       rawClips.some(c => !c || !Number.isFinite(c.start) || !Number.isFinite(c.end) || c.start < 0 || c.end < c.start ||
@@ -319,7 +333,8 @@ function request(seriesId, episodeId, snapshot) {
     id,
     files,
     fingerprint: signature,
-    stemReference: stemReference(ep),
+    settings: resolvedSettings,
+    stemReference: stemReference(ep, resolvedSettings),
     checkAfter: now + 5000,
     state: hit ? 'fresh' : 'queued',
     queuedAt: now,

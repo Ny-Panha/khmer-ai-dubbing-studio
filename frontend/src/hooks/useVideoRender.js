@@ -13,7 +13,6 @@ import {
   buildCornerMaskExportPayload,
   buildAntiTheftExportPayload,
   loadGlobalLogoSettings,
-  loadGlobalCustomizeSettings,
 } from '../utils/logoSettingsStorage';
 
 /**
@@ -37,8 +36,6 @@ export function useVideoRender({
   seriesId = null,
   episodeId = null,
   activeSeries = null,
-  handleSaveEpisodeBackground = null,
-  setAudioOutdated = null,
   refreshSeriesFromServer = null,
   patchEpisodeInSeries = null,
 }) {
@@ -54,11 +51,19 @@ export function useVideoRender({
   const [autoDownloadParts, setAutoDownloadPartsState] = useState(true);
 
   const batchPollTimerRef = useRef(null);
+  const singleRenderTimerRef = useRef(null);
   const isPollingInFlightRef = useRef(false);
   const lastHandledCompletionJobIdRef = useRef(null);
   const downloadedPartJobIdsRef = useRef(new Set());
   const autoDownloadPartsRef = useRef(true);
   autoDownloadPartsRef.current = autoDownloadParts;
+
+  useEffect(() => () => {
+    if (singleRenderTimerRef.current) {
+      clearInterval(singleRenderTimerRef.current);
+      singleRenderTimerRef.current = null;
+    }
+  }, []);
 
   const setAutoDownloadParts = useCallback((nextVal) => {
     setAutoDownloadPartsState((prev) => {
@@ -566,7 +571,12 @@ export function useVideoRender({
     setRenderProgress(1);
     setRenderStage('1/4 បង្កើត Khmer .ASS Subtitles & ផ្ទុក Fonts...');
 
+    const targetSeriesId = seriesId;
+    const targetEpisodeId = episodeId;
     let currentVal = 1;
+    if (singleRenderTimerRef.current) {
+      clearInterval(singleRenderTimerRef.current);
+    }
     const progressTimer = setInterval(() => {
       if (currentVal < 25) {
         currentVal += 2;
@@ -590,6 +600,7 @@ export function useVideoRender({
       }
       setRenderProgress(Math.min(currentVal, 97));
     }, 280);
+    singleRenderTimerRef.current = progressTimer;
 
     try {
       const activeSettings = getLatestVoiceSettings();
@@ -668,19 +679,25 @@ export function useVideoRender({
       });
 
       clearInterval(progressTimer);
+      if (singleRenderTimerRef.current === progressTimer) singleRenderTimerRef.current = null;
       setRenderProgress(100);
       setRenderStage('🎉 Render & Export ជោគជ័យ 100%!');
       await new Promise((r) => setTimeout(r, 600));
 
-      setRenderedVideo({
-        ...result,
-        aspectRatio: effectiveAspectRatio,
-        youtubeTransform: result?.youtubeTransform || youtubeTransformOptions,
-        renderedAt: Date.now(),
-      });
-      if (videoRef?.current) {
-        videoRef.current.pause();
-        if (setIsPlaying) setIsPlaying(false);
+      const isSameEpisode =
+        String(seriesIdRef.current || '') === String(targetSeriesId || '') &&
+        String(episodeIdRef.current || '') === String(targetEpisodeId || '');
+      if (isSameEpisode) {
+        setRenderedVideo({
+          ...result,
+          aspectRatio: effectiveAspectRatio,
+          youtubeTransform: result?.youtubeTransform || youtubeTransformOptions,
+          renderedAt: Date.now(),
+        });
+        if (videoRef?.current) {
+          videoRef.current.pause();
+          if (setIsPlaying) setIsPlaying(false);
+        }
       }
 
       // Automatically trigger browser download to user's Downloads folder
@@ -696,6 +713,7 @@ export function useVideoRender({
       alert('Export video failed: ' + err.message);
     } finally {
       clearInterval(progressTimer);
+      if (singleRenderTimerRef.current === progressTimer) singleRenderTimerRef.current = null;
       setIsRendering(false);
       setTimeout(() => setRenderProgress(0), 1500);
     }

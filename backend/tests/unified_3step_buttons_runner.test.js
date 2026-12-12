@@ -2,28 +2,22 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
+
 
 // Import core backend services
 const {
-  separateAudio,
   validateDemucsStems,
-  killSeparationJob,
-  getSeparationCacheDir,
-  getSeparationProgress,
-} = require('../services/audioSeparationService');
+  getSeparationCacheDir: _getSeparationCacheDir,
+  } = require('../services/audioSeparationService');
 
 const {
   computeSegmentAudioSignature,
-  cleanTextForTts,
-  speedToEdgeRate,
+  speedToEdgeRate: _speedToEdgeRate,
 } = require('../services/ttsService');
 
 const {
-  getCachedTranslation,
-  setCachedTranslation,
-  getTranslationCacheKey,
-} = require('../services/pipeline/stages/stage6_generateModeSpecificScript');
+  setCachedTranslation: _setCachedTranslation,
+  } = require('../services/pipeline/stages/stage6_generateModeSpecificScript');
 
 const { doesSegmentNeedTts } = require('../routes/audioRoutes');
 const { resetEpisodeState } = require('../services/episodeService');
@@ -226,7 +220,7 @@ test('Unified 3-Step Buttons & Run 1-by-1 Invariants Suite', async (t) => {
     try {
       await runScript();
       await runVoice();
-    } catch (e) {
+    } catch  {
       scriptFailed = true;
     }
     assert.equal(scriptFailed, true, 'Script must throw error');
@@ -237,8 +231,8 @@ test('Unified 3-Step Buttons & Run 1-by-1 Invariants Suite', async (t) => {
   await t.test('11. Failed BGM prevents false All-3 success report', async () => {
     const runAll3 = async (skipCleanBgm = false) => {
       const bgmPromise = Promise.resolve({ success: false, error: 'CUDA out of memory' });
-      const scriptRes = { success: true };
-      const voiceRes = { success: true };
+      
+      
       const bgmRes = await bgmPromise;
       if (!bgmRes.success && !skipCleanBgm) {
         throw new Error(bgmRes.error || 'Clean BGM separation failed');
@@ -249,7 +243,7 @@ test('Unified 3-Step Buttons & Run 1-by-1 Invariants Suite', async (t) => {
     let all3Failed = false;
     try {
       await runAll3(false);
-    } catch (e) {
+    } catch  {
       all3Failed = true;
     }
     assert.equal(all3Failed, true, 'Failed BGM must prevent All-3 success');

@@ -62,7 +62,7 @@ function isBottomDialogueOcrCue(cue = {}) {
 
 function scopeBottomOcrObservation(obs) {
   if (!obs) return obs;
-  const { secondaryCard, ...scoped } = obs;
+  const { secondaryCard: _secondaryCard, ...scoped } = obs;
   if (!scoped.hasText || isBottomDialogueOcrCue(scoped)) return scoped;
   const verified = scoped.isVerified === true && !scoped.ocrFailed;
   return {
@@ -872,7 +872,7 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
   let parsed = {};
   try {
     parsed = JSON.parse(clean);
-  } catch (jsonErr) {
+  } catch (_jsonErr) {
     parsed = { frames: [] };
   }
   const returnedFrames = Array.isArray(parsed?.frames) ? parsed.frames : [];

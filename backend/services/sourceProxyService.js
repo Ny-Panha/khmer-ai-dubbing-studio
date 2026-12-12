@@ -60,7 +60,7 @@ async function resolveSourceVideoPath(seriesId, episodeId, explicitUrl = null) {
   const epDir = path.join(uploadsDir, 'projects', seriesId, 'episodes', episodeId);
   if (!await isSafeUploadPathAsync(epDir, uploadsDir) || !await pathExists(epDir)) return null;
 
-  const ep = await readEpisodeMetadataAsync(seriesId, episodeId, { skipHydration: true });
+  const ep = await readEpisodeMetadataAsync(seriesId, episodeId, { skipDiskHydration: true });
   const candidateUrls = [ep?.video?.videoUrl, ep?.sourceVideoPath, ep?.video?.videoPath, ep?.videoFile].filter(Boolean);
   for (const url of candidateUrls) {
     let p = url;
@@ -87,18 +87,41 @@ async function resolveSourceVideoPath(seriesId, episodeId, explicitUrl = null) {
 }
 
 /**
- * Calculates or retrieves the cached SHA-256 content hash of the source video
+ * Fast content fingerprint (size + mtimeMs + first 64KB + last 64KB) so multi-hundred-MB
+ * source videos never stall disk I/O during initial playback proxy checks.
  */
 async function getSourceContentHash(filePath) {
   const stat = await fs.promises.stat(filePath);
   const key = `${filePath}:${stat.size}:${stat.mtimeMs}`;
   if (!statToHashCache.has(key)) {
-    // Stream once per revision without blocking media range responses.
     const digest = (async () => {
       const hash = crypto.createHash('sha256');
-      for await (const chunk of fs.createReadStream(filePath)) hash.update(chunk);
+      hash.update(`v2-fast:${stat.size}:${Math.floor(stat.mtimeMs)}:`);
+      const SAMPLE_BYTES = 65536;
+      const fh = await fs.promises.open(filePath, 'r');
+      try {
+        const headLen = Math.min(SAMPLE_BYTES, stat.size);
+        if (headLen > 0) {
+          const headBuf = Buffer.allocUnsafe(headLen);
+          const { bytesRead } = await fh.read(headBuf, 0, headLen, 0);
+          hash.update(headBuf.subarray(0, bytesRead));
+        }
+        if (stat.size > SAMPLE_BYTES) {
+          const tailOffset = Math.max(SAMPLE_BYTES, stat.size - SAMPLE_BYTES);
+          const tailLen = stat.size - tailOffset;
+          const tailBuf = Buffer.allocUnsafe(tailLen);
+          const { bytesRead } = await fh.read(tailBuf, 0, tailLen, tailOffset);
+          hash.update(tailBuf.subarray(0, bytesRead));
+        }
+      } finally {
+        await fh.close();
+      }
       return hash.digest('hex');
     })();
+    if (statToHashCache.size >= 512) {
+      const oldestKey = statToHashCache.keys().next().value;
+      if (oldestKey !== undefined) statToHashCache.delete(oldestKey);
+    }
     statToHashCache.set(key, digest);
     digest.catch(() => statToHashCache.delete(key));
   }

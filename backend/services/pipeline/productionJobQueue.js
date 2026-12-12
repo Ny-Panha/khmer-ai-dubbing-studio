@@ -125,7 +125,7 @@ function atomicWriteJson(filePath, data) {
       try { fs.unlinkSync(filePath); } catch (_) {}
     }
     fs.renameSync(tempPath, filePath);
-  } catch (renameErr) {
+  } catch (_renameErr) {
     // Windows rename fallback (file lock / transient access)
     try {
       fs.copyFileSync(tempPath, filePath);

@@ -1,219 +1,32 @@
-const path = require("path");
-const { parseTimeToSec } = require("../models/timestampUtils");
-const { isSegmentMuted } = require("../models/segmentModel");
-const { shouldSkipNonSpeechTts } = require("./translationQuality");
-
-const MAX_NATURAL_SPEED = 1.50;
-const DEFAULT_BREATHING_GAP_SEC = 0.12;
-const MIN_MICRO_SLOT_GAP_SEC = 0.04;
-const DEFAULT_MAX_LEFT_VOID_SHIFT_SEC = 0.85;
-const TARGETED_MAX_LEFT_VOID_SHIFT_SEC = 1.50;
-
-const r3 = (n) => parseFloat(Number(n || 0).toFixed(3));
-
-function roundTo2Decimals(val) {
-  if (!Number.isFinite(val)) return 1.0;
-  return Math.ceil(val * 100 - 1e-9) / 100;
-}
-
-function clampAudioFileSpeed(rawSpeed) {
-  const num = Number(rawSpeed);
-  return Number.isFinite(num) && num > 0 ? Math.min(4.0, Math.max(0.25, num)) : 1.0;
-}
-
-function firstPositiveNumber(values) {
-  for (const val of values) {
-    const num = Number(val);
-    if (Number.isFinite(num) && num > 0.05) return num;
-  }
-  return null;
-}
-
-/**
- * Strip query string / hash from a URL or file path before basename/fs lookups.
- */
-function stripUrlQuery(rawPathOrUrl) {
-  if (!rawPathOrUrl || typeof rawPathOrUrl !== "string") return "";
-  return rawPathOrUrl.split(/[?#]/)[0];
-}
-
-/**
- * Safely extract clean filename from an audioPath/audioFile/audioUrl without ?t= query debris.
- */
-function extractCleanAudioCandidate(seg) {
-  if (!seg || typeof seg !== "object") return null;
-  if (seg.audioFile && typeof seg.audioFile === "string") {
-    return stripUrlQuery(seg.audioFile);
-  }
-  if (seg.audioPath && typeof seg.audioPath === "string") {
-    return stripUrlQuery(seg.audioPath);
-  }
-  if (seg.audioUrl && typeof seg.audioUrl === "string") {
-    const cleanUrl = stripUrlQuery(seg.audioUrl);
-    return cleanUrl ? path.basename(cleanUrl) : null;
-  }
-  return null;
-}
-
-/**
- * Append or replace ?t=<ts> cache-buster on an audio URL so browser & WebAudioScheduler
- * immediately load the freshly fitted MP3 instead of playing a stale cached buffer.
- */
-function appendCacheBustParam(url, ts = Date.now()) {
-  if (!url || typeof url !== "string") return url;
-  const cleanBase = url.replace(/([?&])t=\d+/g, "$1").replace(/[?&]$/, "");
-  const sep = cleanBase.includes("?") ? "&" : "?";
-  return `${cleanBase}${sep}t=${ts}`;
-}
-
-function getSlotStart(seg, fallbackIdx = 0) {
-  if (typeof seg.startSec === "number" && Number.isFinite(seg.startSec) && seg.startSec >= 0) {
-    return seg.startSec;
-  }
-  return parseTimeToSec(seg.start ?? seg.startTime, fallbackIdx * 4);
-}
-
-function getSlotEnd(seg, slotStart) {
-  if (typeof seg.endSec === "number" && Number.isFinite(seg.endSec) && seg.endSec > slotStart) {
-    return seg.endSec;
-  }
-  const parsed = parseTimeToSec(seg.end ?? seg.endTime, slotStart + 2.5);
-  return parsed > slotStart ? parsed : slotStart + 2.5;
-}
-
-function getEffectiveAudioDuration(seg, fallbackDur = 1.5) {
-  const candidates = [
-    seg.audioDurationSec,
-    seg.finalAudioDuration,
-    seg.audioDuration,
-    seg.rawAudioDur,
-    seg.originalAudioDuration,
-  ];
-  for (const val of candidates) {
-    if (typeof val === "number" && Number.isFinite(val) && val > 0.05) {
-      return val;
-    }
-  }
-  if (
-    typeof seg.audioStartSec === "number" &&
-    typeof seg.audioEndSec === "number" &&
-    Number.isFinite(seg.audioStartSec) &&
-    Number.isFinite(seg.audioEndSec) &&
-    seg.audioEndSec > seg.audioStartSec + 0.05
-  ) {
-    return seg.audioEndSec - seg.audioStartSec;
-  }
-  return Math.max(0.2, fallbackDur);
-}
-
-function isActiveSpokenSegment(seg) {
-  if (!seg || typeof seg !== "object") return false;
-  if (isSegmentMuted(seg)) return false;
-  if (shouldSkipNonSpeechTts(seg)) return false;
-  return Boolean(
-    seg.audioUrl ||
-    seg.audioPath ||
-    seg.audioFile ||
-    Number(seg.baseAudioDurationSec || seg.finalAudioDuration || seg.audioDurationSec || seg.audioDuration || 0) > 0
-  );
-}
-
-function resolveSegmentBaseAudioDuration(seg, fallbackDur = 1.5) {
-  if (!seg || typeof seg !== "object") return r3(Math.max(0.2, fallbackDur));
-  const explicitBase = firstPositiveNumber([
-    seg.baseAudioDurationSec,
-    seg.rawAudioDurationSec,
-    seg.naturalAudioDuration,
-  ]);
-  if (explicitBase !== null) return r3(explicitBase);
-
-  const fileSpeed = clampAudioFileSpeed(seg.audioFileSpeed ?? 1.0);
-  const fileDur = firstPositiveNumber([seg.audioFileDurationSec]);
-  if (fileDur !== null) return r3(fileDur * fileSpeed);
-
-  const effectiveDur = getEffectiveAudioDuration(seg, fallbackDur);
-  const priorSpeed = clampAudioFileSpeed(seg.speed ?? seg.appliedSpeed ?? seg.audioFileSpeed ?? 1.0);
-  return r3(effectiveDur * priorSpeed);
-}
-
-function resolveEffectiveBreathingGap(rawSlotSpan, requestedGapSec) {
-  const safeGap = Number.isFinite(Number(requestedGapSec)) && Number(requestedGapSec) >= 0
-    ? Number(requestedGapSec)
-    : DEFAULT_BREATHING_GAP_SEC;
-  if (!Number.isFinite(rawSlotSpan) || rawSlotSpan <= 0) return safeGap;
-  if (rawSlotSpan >= 0.50 || safeGap <= MIN_MICRO_SLOT_GAP_SEC) return safeGap;
-  return Math.min(safeGap, Math.max(MIN_MICRO_SLOT_GAP_SEC, r3(rawSlotSpan * 0.24)));
-}
-
-function computeStage1Speed(baseDur, placedStart, nextSubStart, minGapSec, maxNaturalSpeed) {
-  if (nextSubStart === null || !Number.isFinite(nextSubStart)) return 1.0;
-  const effectiveGap = resolveEffectiveBreathingGap(nextSubStart - placedStart, minGapSec);
-  const availableSlot = nextSubStart - placedStart - effectiveGap;
-  if (availableSlot <= 0) return maxNaturalSpeed;
-  if (baseDur <= availableSlot + 1e-6) return 1.0;
-  const neededSpeed = baseDur / availableSlot;
-  return Math.min(maxNaturalSpeed, Math.max(1.0, roundTo2Decimals(neededSpeed)));
-}
-
-function resolveFitAudioTiming(seg, slotDur, probedEntry) {
-  if (probedEntry && Number(probedEntry.baseDur) > 0) {
-    const fileSpeed = clampAudioFileSpeed(probedEntry.fileSpeed ?? 1.0);
-    const baseDur = r3(Number(probedEntry.baseDur));
-    const fileDur = Number(probedEntry.fileDur) > 0 ? r3(Number(probedEntry.fileDur)) : r3(baseDur / fileSpeed);
-    return { baseDur, fileSpeed, fileDur, restoredRawAudio: Boolean(probedEntry.restoredRawAudio) };
-  }
-  const baseDur = resolveSegmentBaseAudioDuration(seg, slotDur);
-  const fileSpeed = clampAudioFileSpeed(seg.audioFileSpeed ?? 1.0);
-  const fileDur = firstPositiveNumber([seg.audioFileDurationSec]) || r3(baseDur / fileSpeed);
-  return { baseDur, fileSpeed, fileDur: r3(fileDur), restoredRawAudio: false };
-}
-
-function applyFittedSegmentMetadata(seg, fit) {
-  seg.speed = fit.speed;
-  seg.appliedSpeed = fit.speed;
-  seg.audioFileSpeed = fit.fileSpeed;
-  seg.audioFileDurationSec = fit.fileDur;
-  seg.baseAudioDurationSec = fit.baseDur;
-  seg.rawAudioDurationSec = fit.baseDur;
-  seg.naturalAudioDuration = fit.baseDur;
-  seg.finalAudioDuration = fit.finalAudioDuration;
-  seg.audioDurationSec = fit.finalAudioDuration;
-  seg.audioDuration = fit.finalAudioDuration;
-  seg.rawAudioDur = fit.finalAudioDuration;
-  seg.originalAudioDuration = fit.finalAudioDuration;
-  seg.audioStartSec = fit.placedStart;
-  seg.audioEndSec = fit.placedEnd;
-  seg.trackRow = 0;
-  seg.trackId = "voice-1";
-  seg.userShifted = false;
-  seg.audioTrimmed = false;
-  seg.userTrimmed = false;
-  seg.audioOverrun = false;
-  seg.userCustomSpeed = false;
-  seg.speedPending = false;
-  seg.audioOutdated = false;
-  seg.ttsStatus = "ready";
-  seg._wasAutoFitted = true;
-  delete seg.overrunRatio;
-  delete seg.overflowSec;
-  if (fit.restoredRawAudio && fit.fitTs && seg.audioUrl) {
-    seg.audioUrl = appendCacheBustParam(seg.audioUrl, fit.fitTs);
-  }
-}
-
-function buildAutoFitStepLog(seg, origIdx, { baseDur, finalAudioDuration, speed, placedStart, slotStart, wasRippled, rowChanged }) {
-  const segLabel = seg.id ?? (origIdx + 1);
-  if (wasRippled) {
-    return `➡️ Seg #${segLabel}: Ripple ${slotStart.toFixed(2)}s ➔ ${placedStart.toFixed(2)}s (${baseDur.toFixed(2)}s ➔ ${finalAudioDuration.toFixed(2)}s | ${speed.toFixed(2)}x) · VOICE 1`;
-  }
-  if (speed > 1.005) {
-    return `⚡ Seg #${segLabel}: ${baseDur.toFixed(2)}s ➔ ${finalAudioDuration.toFixed(2)}s (Speed: ${speed.toFixed(2)}x) · VOICE 1`;
-  }
-  if (rowChanged) {
-    return `🎯 Seg #${segLabel}: លើកមក VOICE 1 (${placedStart.toFixed(2)}s – ${(placedStart + finalAudioDuration).toFixed(2)}s)`;
-  }
-  return null;
-}
+const { resolveLegacyNoOverlapPlacement } = require("./autoFitLegacyPlacement");
+const {
+  MAX_NATURAL_SPEED,
+  SOFT_NATURAL_SPEED,
+  DEFAULT_BREATHING_GAP_SEC,
+  MIN_MICRO_SLOT_GAP_SEC,
+  MAX_RIGHT_ELASTIC_SLACK_SEC,
+  r3,
+  roundTo2Decimals,
+  clampAudioFileSpeed,
+  firstPositiveNumber,
+  resolveEffectiveBreathingGap,
+  computeStage1Speed,
+  resolveRightElasticSlack,
+  computeContextAwareFitWindow,
+} = require("./autoFitWindow");
+const {
+  stripUrlQuery,
+  extractCleanAudioCandidate,
+  appendCacheBustParam,
+  getSlotStart,
+  getSlotEnd,
+  getEffectiveAudioDuration,
+  isActiveSpokenSegment,
+  resolveSegmentBaseAudioDuration,
+  resolveFitAudioTiming,
+  applyFittedSegmentMetadata,
+  buildAutoFitStepLog,
+} = require("./autoFitSegmentHelpers");
 
 function countRemainingSpokenOverlaps(out, spoken, gapTolerance = 0.01) {
   let overlaps = 0;
@@ -226,8 +39,6 @@ function countRemainingSpokenOverlaps(out, spoken, gapTolerance = 0.01) {
   }
   return overlaps;
 }
-
-const { resolveLegacyNoOverlapPlacement } = require("./autoFitLegacyPlacement");
 
 function buildTwoStageStatsDelta(seg, prevSnap, nextFit, slotStart) {
   const wasRippled = nextFit.placedStart > slotStart + 0.005;
@@ -260,33 +71,38 @@ function resolveUntargetedStart(seg, cur) {
   return Number.isFinite(Number(seg.audioStartSec)) ? Number(seg.audioStartSec) : cur.slotStart;
 }
 
-function resolveUntargetedEnd(seg, cur) {
-  const existingStart = resolveUntargetedStart(seg, cur);
-  if (Boolean(seg.userTrimmed) && Number.isFinite(Number(seg.audioEndSec)) && Number(seg.audioEndSec) > existingStart) {
-    return Number(seg.audioEndSec);
-  }
-  const effectiveDur = getEffectiveAudioDuration(seg, cur.slotDur);
+function resolveActiveSegmentSpeed(seg) {
   const rawSpeed = Number(seg.speed);
   const appliedSpeed = Number(seg.appliedSpeed);
-  const activeSpeed = (!seg.userCustomSpeed && Number.isFinite(appliedSpeed) && appliedSpeed > 0 && (!Number.isFinite(rawSpeed) || Math.abs(rawSpeed - 1.0) < 0.005))
-    ? appliedSpeed
-    : (Number.isFinite(rawSpeed) && rawSpeed > 0 ? rawSpeed : (Number.isFinite(appliedSpeed) && appliedSpeed > 0 ? appliedSpeed : 1.0));
+  const hasRaw = Number.isFinite(rawSpeed) && rawSpeed > 0;
+  const hasApplied = Number.isFinite(appliedSpeed) && appliedSpeed > 0;
+  if (!seg.userCustomSpeed && hasApplied && (!hasRaw || Math.abs(rawSpeed - 1.0) < 0.005)) {
+    return appliedSpeed;
+  }
+  if (hasRaw) return rawSpeed;
+  return hasApplied ? appliedSpeed : 1.0;
+}
+
+function resolveUntargetedEnd(seg, cur) {
+  const existingStart = resolveUntargetedStart(seg, cur);
+  const rawAudioEnd = Number(seg.audioEndSec);
+  if (Boolean(seg.userTrimmed) && Number.isFinite(rawAudioEnd) && rawAudioEnd > existingStart) {
+    return rawAudioEnd;
+  }
+  const effectiveDur = getEffectiveAudioDuration(seg, cur.slotDur);
+  const activeSpeed = resolveActiveSegmentSpeed(seg);
   const baseDur = firstPositiveNumber([seg.baseAudioDurationSec, seg.rawAudioDurationSec, seg.naturalAudioDuration]);
-  const resolvedDur = (
+  const staleUnscaledDur = Boolean(
     Math.abs(activeSpeed - 1.0) > 0.01 &&
     baseDur !== null &&
     Math.abs(effectiveDur - baseDur) <= 0.02 &&
     Math.abs(effectiveDur - (baseDur / activeSpeed)) > 0.04
-  )
-    ? r3(baseDur / activeSpeed)
-    : effectiveDur;
-
+  );
+  const resolvedDur = staleUnscaledDur ? r3(baseDur / activeSpeed) : effectiveDur;
   if (Number.isFinite(resolvedDur) && resolvedDur > 0.05) {
     return r3(existingStart + resolvedDur);
   }
-  return Number.isFinite(Number(seg.audioEndSec))
-    ? Number(seg.audioEndSec)
-    : r3(existingStart + cur.slotDur);
+  return Number.isFinite(rawAudioEnd) ? rawAudioEnd : r3(existingStart + cur.slotDur);
 }
 
 function resolveOccupiedTrack1Intervals(out, spoken) {
@@ -295,9 +111,11 @@ function resolveOccupiedTrack1Intervals(out, spoken) {
     const seg = out[entry.origIdx];
     const row = typeof seg.trackRow === "number" ? seg.trackRow : 0;
     if (row !== 0) continue;
-    const start = resolveUntargetedStart(seg, entry);
-    const end = resolveUntargetedEnd(seg, entry);
-    intervals.push({ origIdx: entry.origIdx, start, end });
+    intervals.push({
+      origIdx: entry.origIdx,
+      start: resolveUntargetedStart(seg, entry),
+      end: resolveUntargetedEnd(seg, entry),
+    });
   }
   return intervals;
 }
@@ -346,95 +164,6 @@ function promoteNonCollidingClipsToMainTrack(segments = [], { gapTolerance = 0.0
   return { promotedCount: promotedIndices.length, promotedIndices, stepLogs };
 }
 
-/**
- * Context-aware fit window calculation:
- * Measures true available window [prevPlacedEnd + gapSec, nextBoundaryStart - gapSec]
- * and safely borrows empty left void before speeding up harshly or overflowing into the next clip.
- */
-function computeContextAwareFitWindow({
-  slotStart,
-  baseDur,
-  prevPlacedEnd,
-  nextBoundaryStart,
-  totalDuration = 0,
-  gapSec = DEFAULT_BREATHING_GAP_SEC,
-  effectiveMaxSpeed = MAX_NATURAL_SPEED,
-  isTargetedMode = false,
-  maxLeftShiftSec = null,
-}) {
-  const safeSlotStart = r3(Math.max(0, slotStart));
-  const minSafeStart = prevPlacedEnd === null ? safeSlotStart : r3(Math.max(0, prevPlacedEnd + gapSec));
-  const anchorStart = prevPlacedEnd === null ? safeSlotStart : r3(Math.max(safeSlotStart, minSafeStart));
-
-  const hasNextBoundary = nextBoundaryStart !== null && Number.isFinite(nextBoundaryStart);
-  const hasEpisodeEndBound = !hasNextBoundary && Number.isFinite(totalDuration) && totalDuration > anchorStart + 0.35;
-  const hardRightLimit = hasNextBoundary
-    ? nextBoundaryStart
-    : (hasEpisodeEndBound ? totalDuration : null);
-  const trailingGap = hasNextBoundary
-    ? resolveEffectiveBreathingGap(hardRightLimit - anchorStart, gapSec)
-    : 0;
-  const windowEnd = hardRightLimit !== null ? r3(hardRightLimit - trailingGap) : null;
-
-  let placedStart = anchorStart;
-  let leftShifted = false;
-
-  if (windowEnd !== null && (anchorStart + baseDur) > (windowEnd + 1e-6)) {
-    const freeLeftVoid = prevPlacedEnd !== null ? Math.max(0, r3(anchorStart - minSafeStart)) : 0;
-    const shiftCap = Number.isFinite(maxLeftShiftSec)
-      ? Math.max(0, maxLeftShiftSec)
-      : (isTargetedMode ? TARGETED_MAX_LEFT_VOID_SHIFT_SEC : DEFAULT_MAX_LEFT_VOID_SHIFT_SEC);
-
-    if (freeLeftVoid > 0.01 && shiftCap > 0) {
-      const availFromAnchor = windowEnd - anchorStart;
-      const speedAtAnchor = hasNextBoundary
-        ? computeStage1Speed(baseDur, anchorStart, nextBoundaryStart, gapSec, effectiveMaxSpeed)
-        : (availFromAnchor <= 0
-          ? effectiveMaxSpeed
-          : Math.min(effectiveMaxSpeed, Math.max(1.0, roundTo2Decimals(baseDur / availFromAnchor))));
-      const durAtAnchorSpeed = baseDur / speedAtAnchor;
-      const overflowsAtMaxSpeed = (anchorStart + durAtAnchorSpeed) > (windowEnd + 1e-6);
-
-      if (isTargetedMode) {
-        const neededShiftFor1x = Math.max(0, r3(baseDur - Math.max(0, availFromAnchor)));
-        const shift = r3(Math.min(freeLeftVoid, shiftCap, neededShiftFor1x));
-        if (shift > 0.01) {
-          placedStart = r3(Math.max(minSafeStart, anchorStart - shift));
-          leftShifted = true;
-        }
-      } else if (overflowsAtMaxSpeed) {
-        const overflowAmount = r3((anchorStart + durAtAnchorSpeed) - windowEnd);
-        const shift = r3(Math.min(freeLeftVoid, shiftCap, overflowAmount));
-        if (shift > 0.01) {
-          placedStart = r3(Math.max(minSafeStart, anchorStart - shift));
-          leftShifted = true;
-        }
-      } else if (speedAtAnchor > 1.25 && freeLeftVoid > 0.05) {
-        const targetDurAtGentleSpeed = baseDur / 1.25;
-        const neededShiftForGentle = Math.max(0, r3(targetDurAtGentleSpeed - Math.max(0, availFromAnchor)));
-        const shift = r3(Math.min(freeLeftVoid, shiftCap, neededShiftForGentle));
-        if (shift > 0.01) {
-          placedStart = r3(Math.max(minSafeStart, anchorStart - shift));
-          leftShifted = true;
-        }
-      }
-    }
-  }
-
-  let speed = 1.0;
-  if (hasNextBoundary) {
-    speed = computeStage1Speed(baseDur, placedStart, nextBoundaryStart, gapSec, effectiveMaxSpeed);
-  } else if (hasEpisodeEndBound) {
-    const availToEnd = totalDuration - placedStart;
-    if (availToEnd > 0 && baseDur > availToEnd + 1e-6) {
-      speed = Math.min(effectiveMaxSpeed, Math.max(1.0, roundTo2Decimals(baseDur / availToEnd)));
-    }
-  }
-  const finalAudioDuration = r3(baseDur / speed);
-  const placedEnd = r3(placedStart + finalAudioDuration);
-  return { placedStart, speed, finalAudioDuration, placedEnd, leftShifted };
-}
-
 function accumulateTwoStageStats(stats, stepLogs, delta) {
   if (delta.speedAdjusted) stats.speedAdjustedCount++;
   if (delta.fitted) stats.fittedCount++;
@@ -473,14 +202,45 @@ function capturePreviousSegmentSnap(seg, cur) {
   };
 }
 
-function fitSingleTwoStageSegment(seg, cur, nextBoundaryStart, prevPlacedEnd, ctx) {
+function resolveNextFitContext(out, spoken, k, ctx) {
+  if (k + 1 >= spoken.length) {
+    return { nextBoundaryStart: null, nextTrailingSlack: 0 };
+  }
+  const nextEntry = spoken[k + 1];
+  const nextSeg = out[nextEntry.origIdx];
+  const nextIsTargeted = !ctx.targetSet || ctx.targetSet.has(String(nextSeg.id ?? nextEntry.origIdx));
+  if (!nextIsTargeted) {
+    return { nextBoundaryStart: resolveUntargetedStart(nextSeg, nextEntry), nextTrailingSlack: 0 };
+  }
+
+  let nextTrailingSlack = 0;
+  if (!ctx.targetSet && !nextSeg.userShifted) {
+    const nextTiming = resolveFitAudioTiming(nextSeg, nextEntry.slotDur, ctx.probedMap?.get(nextEntry.origIdx));
+    const nextEndAt1x = nextEntry.slotStart + nextTiming.baseDur;
+    let nextLimit = null;
+    if (k + 2 < spoken.length) {
+      const nextNextStart = spoken[k + 2].slotStart;
+      const gapAfterNext = resolveEffectiveBreathingGap(nextNextStart - nextEntry.slotStart, ctx.gapSec);
+      nextLimit = nextNextStart - gapAfterNext;
+    } else if (ctx.totalDuration > nextEntry.slotStart + 0.35) {
+      nextLimit = ctx.totalDuration;
+    }
+    if (nextLimit !== null && nextLimit > nextEndAt1x + 0.05) {
+      nextTrailingSlack = r3(nextLimit - nextEndAt1x);
+    }
+  }
+  return { nextBoundaryStart: nextEntry.slotStart, nextTrailingSlack };
+}
+
+function fitSingleTwoStageSegment(seg, cur, nextCtx, prevPlacedEnd, ctx) {
   const prevSnap = capturePreviousSegmentSnap(seg, cur);
   const timing = resolveFitAudioTiming(seg, cur.slotDur, ctx.probedMap?.get(cur.origIdx));
   const fittedWindow = computeContextAwareFitWindow({
     slotStart: cur.slotStart,
     baseDur: timing.baseDur,
     prevPlacedEnd,
-    nextBoundaryStart,
+    nextBoundaryStart: nextCtx.nextBoundaryStart,
+    nextTrailingSlack: nextCtx.nextTrailingSlack,
     totalDuration: ctx.totalDuration,
     gapSec: ctx.gapSec,
     effectiveMaxSpeed: ctx.effectiveMaxSpeed,
@@ -521,12 +281,11 @@ function normalizeTwoStageOptions(options = {}) {
 
 /**
  * Exact 2-Stage Sequential Left-to-Right Auto-Fit Placement (Per Episode):
- * - Anchor Start: placedStart = Math.max(seg.startSec, prevPlacedEnd + gapSec)
- *   with context-aware void borrowing into empty preceding gaps when safe
- * - Stage 1 (Natural Speed Fit): scale up to MAX_NATURAL_SPEED (1.50x) to fit before nextStart - gapSec
- * - Stage 2 (Smart Ripple Push): zero word trimming, let seg finish cleanly at placedStart + finalAudioDuration
- *   so the next clip starts at placedEnd + gapSec, unified cleanly on VOICE 1 (trackRow = 0).
- * - Track 1 Promotion Pass: promotes any unblocked secondary-track clips back up onto VOICE 1.
+ * - Anchor to cue 1, 2, 3 at 1.00x whenever no overlap occurs.
+ * - Stage 1 (Adaptive Speed + Bidirectional Slack): gentle speed <= 1.25x, borrowing empty left void
+ *   or verified trailing slack behind the next clip before pushing up to MAX_NATURAL_SPEED (1.50x).
+ * - Stage 2 (Smart Ripple Push): zero word trimming, let seg finish cleanly on VOICE 1 (trackRow = 0)
+ *   with >= 120ms breathing gap and automatic Track 1 promotion.
  */
 function computeTwoStageAutoFitPlacement(segments = [], options = {}) {
   const empty = {
@@ -571,14 +330,8 @@ function computeTwoStageAutoFitPlacement(segments = [], options = {}) {
       prevPlacedEnd = prevPlacedEnd === null ? existingEnd : Math.max(prevPlacedEnd, existingEnd);
       continue;
     }
-    let nextBoundaryStart = null;
-    if (k + 1 < spoken.length) {
-      const nextEntry = spoken[k + 1];
-      const nextSeg = out[nextEntry.origIdx];
-      const nextIsTargeted = !ctx.targetSet || ctx.targetSet.has(String(nextSeg.id ?? nextEntry.origIdx));
-      nextBoundaryStart = nextIsTargeted ? nextEntry.slotStart : resolveUntargetedStart(nextSeg, nextEntry);
-    }
-    const fitted = fitSingleTwoStageSegment(seg, cur, nextBoundaryStart, prevPlacedEnd, ctx);
+    const nextCtx = resolveNextFitContext(out, spoken, k, ctx);
+    const fitted = fitSingleTwoStageSegment(seg, cur, nextCtx, prevPlacedEnd, ctx);
     prevPlacedEnd = fitted.placedEnd;
     if (fitted.leftShifted) stats.leftShiftedCount++;
     accumulateTwoStageStats(stats, stepLogs, fitted.delta);
@@ -611,7 +364,6 @@ function resolveBudgetClipStart(seg, slotStart) {
 
 /**
  * Compute per-segment non-overlap duration deadline (distance to next spoken clip minus minGapSec).
- * Returns a Map<origIdx, { clipStart, slotStart, slotEnd, slotDur, nextStart, nonOverlapMaxDur }>.
  */
 function computeNextClipBudgets(segments = [], { minGapSec = DEFAULT_BREATHING_GAP_SEC } = {}) {
   const map = new Map();
@@ -651,12 +403,15 @@ function resolveAutoFitNoOverlapPlacement(segments = [], opts = {}) {
 
 module.exports = {
   MAX_NATURAL_SPEED,
+  SOFT_NATURAL_SPEED,
   DEFAULT_BREATHING_GAP_SEC,
   MIN_MICRO_SLOT_GAP_SEC,
+  MAX_RIGHT_ELASTIC_SLACK_SEC,
   roundTo2Decimals,
   resolveEffectiveBreathingGap,
   resolveSegmentBaseAudioDuration,
   computeStage1Speed,
+  resolveRightElasticSlack,
   computeContextAwareFitWindow,
   promoteNonCollidingClipsToMainTrack,
   computeTwoStageAutoFitPlacement,

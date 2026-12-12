@@ -13,6 +13,7 @@
   "rules": {
     "react/rules-of-hooks": "error",
     "react/only-export-components": ["warn", { "allowConstantExport": true }],
+    "no-undef": "error",
     "no-dupe-keys": "error",
     "no-dupe-else-if": "error",
     "no-eval": "error",
@@ -33,6 +34,12 @@
     ]
   },
   "overrides": [
+    {
+      "files": ["vite.config.js"],
+      "env": {
+        "node": true
+      }
+    },
     {
       "files": ["**/*.test.js", "**/*.test.jsx", "**/*.spec.js"],
       "rules": {

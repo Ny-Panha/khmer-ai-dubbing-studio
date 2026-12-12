@@ -28,6 +28,8 @@ export function useWorkspaceMedia({
   const [videoClips, setVideoClips] = useState([]);
   const [videoClipsUpdatedAt, setVideoClipsUpdatedAt] = useState(0);
   const lastHydratedClipsRef = useRef(null);
+  const mediaLoadTokenRef = useRef(0);
+  const mediaLoadAbortRef = useRef(null);
   const [mediaAssets, setMediaAssets] = useState([]);
   const [videoThumbnails, setVideoThumbnails] = useState([]);
   const [activeClipId, setActiveClipId] = useState(null);
@@ -46,8 +48,18 @@ export function useWorkspaceMedia({
     setVideoClipsUpdatedAt((previous) => Math.max(Date.now(), Number(previous || 0) + 1));
   }, [videoClips]);
 
+  useEffect(() => () => {
+    mediaLoadTokenRef.current += 1;
+    try { mediaLoadAbortRef.current?.abort(); } catch (_) {}
+    mediaLoadAbortRef.current = null;
+  }, []);
+
   // Video Loaded Handler - CapCut style import into Media Bin and VIDEO 1 track
   const handleVideoLoaded = async (vid) => {
+    const loadToken = ++mediaLoadTokenRef.current;
+    try { mediaLoadAbortRef.current?.abort(); } catch (_) {}
+    const loadController = new AbortController();
+    mediaLoadAbortRef.current = loadController;
     if (!vid?.videoId) return;
 
     if (activeRequestRef?.current?.abortController) {
@@ -154,15 +166,35 @@ export function useWorkspaceMedia({
     const getMetaWithRetry = async () => {
       try {
         return await fetchVideoMetadata(vid.videoId);
-      } catch (firstErr) {
+      } catch (_firstErr) {
         // Wait 800ms and try once more in case backend was restarting
         await new Promise((r) => setTimeout(r, 800));
         return await fetchVideoMetadata(vid.videoId);
       }
     };
 
+    const loadThumbnailsSafely = (targetDur) => {
+      fetchVideoThumbnails(vid.videoId || vid.videoUrl, targetDur, loadController.signal)
+        .then((serverThumbs) => {
+          if (mediaLoadTokenRef.current !== loadToken || loadController.signal.aborted) return;
+          if (Array.isArray(serverThumbs) && serverThumbs.length > 0) {
+            setVideoThumbnails(serverThumbs);
+          } else {
+            generateVideoThumbnails(vid.videoUrl, targetDur, null, loadController.signal)
+              .then((thumbs) => {
+                if (mediaLoadTokenRef.current === loadToken && !loadController.signal.aborted) {
+                  setVideoThumbnails(thumbs);
+                }
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+    };
+
     try {
       const meta = await getMetaWithRetry();
+      if (mediaLoadTokenRef.current !== loadToken || loadController.signal.aborted) return;
       setVideoMetadata(meta);
       if (meta) {
         setSelectedVideo((prev) => (prev ? {
@@ -229,36 +261,22 @@ export function useWorkspaceMedia({
           )
         );
 
-        fetchVideoThumbnails(vid.videoId || vid.videoUrl, realDur).then((serverThumbs) => {
-          if (Array.isArray(serverThumbs) && serverThumbs.length > 0) {
-            setVideoThumbnails(serverThumbs);
-          } else {
-            generateVideoThumbnails(vid.videoUrl, realDur).then(setVideoThumbnails);
-          }
-        });
+        loadThumbnailsSafely(realDur);
       } else {
-        fetchVideoThumbnails(vid.videoId || vid.videoUrl, 30).then((serverThumbs) => {
-          if (Array.isArray(serverThumbs) && serverThumbs.length > 0) {
-            setVideoThumbnails(serverThumbs);
-          } else {
-            generateVideoThumbnails(vid.videoUrl, 30).then(setVideoThumbnails);
-          }
-        });
+        loadThumbnailsSafely(30);
       }
     } catch (e) {
+      if (mediaLoadTokenRef.current !== loadToken || loadController.signal.aborted) return;
       console.warn('Could not fetch FFprobe metadata:', e.message);
-      fetchVideoThumbnails(vid.videoId || vid.videoUrl, knownDur).then((serverThumbs) => {
-        if (Array.isArray(serverThumbs) && serverThumbs.length > 0) {
-          setVideoThumbnails(serverThumbs);
-        } else {
-          generateVideoThumbnails(vid.videoUrl, knownDur).then(setVideoThumbnails);
-        }
-      });
+      loadThumbnailsSafely(knownDur);
     }
   };
 
   // Remove/Clear active video from project
   const handleClearVideo = useCallback(() => {
+    mediaLoadTokenRef.current += 1;
+    try { mediaLoadAbortRef.current?.abort(); } catch (_) {}
+    mediaLoadAbortRef.current = null;
     if (activeRequestRef?.current?.abortController) {
       activeRequestRef.current.abortController.abort();
       activeRequestRef.current = { requestId: null, videoId: null, abortController: null };

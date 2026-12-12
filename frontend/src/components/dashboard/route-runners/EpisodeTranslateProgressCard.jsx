@@ -138,15 +138,6 @@ export default function EpisodeTranslateProgressCard({
     : (effectiveCancelled
       ? '#fb923c'
       : (effectiveFailed ? '#ef4444' : (isDone ? '#10b981' : (isQueued ? '#fbbf24' : '#38bdf8'))));
-  const stateGlow = effectiveStopping
-    ? '0 4px 16px rgba(245, 158, 11, 0.25)'
-    : (effectiveCancelled
-      ? '0 4px 16px rgba(251, 146, 60, 0.22)'
-      : (effectiveFailed
-        ? '0 4px 20px rgba(239, 68, 68, 0.22)'
-        : (isDone
-          ? '0 4px 20px rgba(16, 185, 129, 0.18)'
-          : (isQueued ? '0 4px 16px rgba(251, 191, 36, 0.15)' : '0 4px 20px rgba(56, 189, 248, 0.22)'))));
   const stateBorder = effectiveStopping
     ? 'rgba(245, 158, 11, 0.55)'
     : (effectiveCancelled

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 
 const idle = { status: 'idle', url: null, progress: 0, elapsedSeconds: 0, duration: 0, bytes: 0, error: null };
 const readyCache = new Map();
@@ -74,5 +74,8 @@ export function useSourceProxy({ seriesId, episodeId, videoUrl, active = true, v
   }, [key, seriesId, episodeId, videoUrl, videoRef]);
 
   const data = readyCache.get(key) || (result?.key === key ? result.value : idle);
-  return { ...data, isReady: data.status === 'ready' && Boolean(data.url) };
+  return useMemo(
+    () => ({ ...data, isReady: data.status === 'ready' && Boolean(data.url) }),
+    [data]
+  );
 }

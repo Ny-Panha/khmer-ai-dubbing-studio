@@ -123,10 +123,12 @@ export async function generateAudioApi(params) {
   const autoShortenOverflow = isObject && params.autoShortenOverflow !== undefined ? params.autoShortenOverflow : undefined;
   const disableAiAutoShorten = isObject && params.disableAiAutoShorten !== undefined ? Boolean(params.disableAiAutoShorten) : undefined;
   const isZeroGemini = isObject && params.isZeroGemini !== undefined ? Boolean(params.isZeroGemini) : undefined;
+  const signal = isObject ? params.signal : undefined;
 
   const res = await fetch('/api/generate-audio', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    ...(signal ? { signal } : {}),
     body: JSON.stringify({
       segments,
       voiceId,

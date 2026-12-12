@@ -76,9 +76,9 @@ async function runTestB() {
   console.log(`[Test B] Starting full render (05:25 min) with enableDemucs: true...`);
   console.log(`[Test B] Hardware: Intel CPU (10 cores). Expecting ~5.4 minutes for real AI separation...`);
 
-  let renderRes;
+  let _renderRes;
   try {
-    renderRes = await renderDubbedVideoWithDucking({
+    _renderRes = await renderDubbedVideoWithDucking({
       inputVideoPath: videoPath,
       masterAudioPath,
       outputVideoPath: outputPath,

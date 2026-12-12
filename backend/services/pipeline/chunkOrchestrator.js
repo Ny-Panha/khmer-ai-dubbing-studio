@@ -8,7 +8,6 @@ const {
 const {
   extractChineseSubtitles,
   isExactChineseSubtitleMatch,
-  areChineseTextsEquivalent,
   deduplicateFastOcrCues,
 } = require('./stages/stage3_extractChineseSubtitles');
 const { isCrossChunkOriginPair, OCR_SCOPE_VERSION, isBottomDialogueOcrCue } = require('./stages/stage3VisionBatchRunner');

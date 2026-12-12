@@ -9,6 +9,7 @@ export function useShortcuts({
   onPlayPause,
   onSeek,
   currentTime = 0,
+  playheadTimeRef = null,
   duration = 0,
   onSplitClip,
   onDeleteClip,
@@ -48,13 +49,17 @@ export function useShortcuts({
         return;
       }
 
+      const getLiveTime = () => (
+        Number.isFinite(playheadTimeRef?.current) ? playheadTimeRef.current : (Number(currentTime) || 0)
+      );
+
       // Ctrl/Cmd + B: Split Clip at Playhead
       if (isMod && key === 'b') {
         e.preventDefault();
         const splitTarget = selectedClipKind === 'video'
           ? activeClipId
           : (selectedClipKind === 'voice' || selectedClipKind === 'subtitle' ? selectedSegmentId : null);
-        onSplitClip?.(currentTime, splitTarget);
+        onSplitClip?.(getLiveTime(), splitTarget);
         return;
       }
 
@@ -113,7 +118,7 @@ export function useShortcuts({
       if (e.key === 'ArrowLeft' && !isMod && !e.altKey) {
         e.preventDefault();
         const step = e.shiftKey ? 5 : 1;
-        onSeek?.(Math.max(0, (Number(currentTime) || 0) - step));
+        onSeek?.(Math.max(0, getLiveTime() - step));
         return;
       }
 
@@ -121,7 +126,7 @@ export function useShortcuts({
         e.preventDefault();
         const step = e.shiftKey ? 5 : 1;
         const maxDur = Number(duration) > 0 ? Number(duration) : Infinity;
-        onSeek?.(Math.min(maxDur, (Number(currentTime) || 0) + step));
+        onSeek?.(Math.min(maxDur, getLiveTime() + step));
       }
     };
 
@@ -132,6 +137,7 @@ export function useShortcuts({
     onPlayPause,
     onSeek,
     currentTime,
+    playheadTimeRef,
     duration,
     onSplitClip,
     onDeleteClip,

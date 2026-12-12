@@ -83,6 +83,35 @@ const BACKEND_URL = process.env.BACKEND_URL || 'http://127.0.0.1:5000';
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react(), singleKeyShortcutsPlugin()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const norm = id.replace(/\\/g, '/');
+          if (norm.includes('/node_modules/')) {
+            if (norm.includes('/lucide-react/')) return 'vendor-icons';
+            if (
+              norm.includes('/react-dom/') ||
+              norm.includes('/react/') ||
+              norm.includes('/scheduler/')
+            ) {
+              return 'vendor-react';
+            }
+            return 'vendor-misc';
+          }
+          if (norm.includes('/src/components/timeline/')) return 'studio-timeline';
+          if (norm.includes('/src/components/player/') || norm.includes('/src/utils/webAudioScheduler.js')) {
+            return 'studio-player';
+          }
+          if (norm.includes('/src/components/voice/')) return 'studio-inspector';
+          if (norm.includes('/src/components/media/')) return 'studio-media';
+          if (norm.includes('/src/features/dubbing-runner/')) return 'studio-runner';
+          if (norm.includes('/src/utils/') || norm.includes('/src/services/')) return 'studio-core';
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     host: '0.0.0.0',
     port: 5175,

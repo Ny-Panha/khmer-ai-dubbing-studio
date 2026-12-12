@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('fs');
-const path = require('path');
+
+
 
 const {
   isKhmerText,
@@ -195,7 +195,7 @@ test('Zero-Gemini Subtitle Import Workflow End-to-End Simulation', async () => {
   assert.equal(deduped.length, 2);
 
   // 3. Translation Decision (Same as in scriptRoutes.js)
-  const hasKhmerCues = deduped.some((s) => /[\u1780-\u17FF]/.test(String(s.khmerTranslatedText || s.khmerText || s.khmer || '')));
+  
   const isKhmerDirect = true; // Auto-detected Khmer cues
   const shouldTranslate = !isKhmerDirect;
 

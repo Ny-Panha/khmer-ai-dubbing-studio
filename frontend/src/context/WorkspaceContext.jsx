@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, useMemo } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect, useMemo } from 'react';
 import {
   loadSavedVoiceSettings,
   saveVoiceSettings,
@@ -8,9 +8,7 @@ import {
   sanitizeAspectRatio,
 } from '../utils/projectStorage';
 import {
-  DEFAULT_GLOBAL_LOGO_SETTINGS,
   DEFAULT_GLOBAL_CUSTOMIZE_SETTINGS,
-  loadGlobalLogoSettings,
   loadGlobalCustomizeSettings,
 } from '../utils/logoSettingsStorage';
 
@@ -69,20 +67,19 @@ function getInitialLeftTab() {
 export function useStudioWorkspaceState() {
   const [leftTab, setLeftTabState] = useState(getInitialLeftTab);
   const setLeftTab = useCallback((nextTab) => {
-    setLeftTabState((prev) => {
-      const resolved = typeof nextTab === 'function' ? nextTab(prev) : nextTab;
-      if (typeof window !== 'undefined' && window.history && window.location) {
-        const path = window.location.pathname || '';
-        if (path === '/studio' && (resolved === 'media' || resolved === 'script' || resolved === 'subtitles')) {
-          const nextSearch = `?tab=${resolved}`;
-          if (window.location.search !== nextSearch) {
-            window.history.replaceState({ route: '/studio', tab: resolved }, '', `/studio${nextSearch}`);
-          }
+    setLeftTabState(nextTab);
+  }, []);
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.history && window.location) {
+      const path = window.location.pathname || '';
+      if (path === '/studio' && (leftTab === 'media' || leftTab === 'script' || leftTab === 'subtitles')) {
+        const nextSearch = `?tab=${leftTab}`;
+        if (window.location.search !== nextSearch) {
+          window.history.replaceState({ route: '/studio', tab: leftTab }, '', `/studio${nextSearch}`);
         }
       }
-      return resolved;
-    });
-  }, []);
+    }
+  }, [leftTab]);
   const [scriptData, setScriptData] = useState(null);
   const [speakerRegistry, setSpeakerRegistry] = useState({});
   const [voiceSettings, setVoiceSettings] = useState(loadSavedVoiceSettings);
@@ -142,10 +139,16 @@ export function useStudioWorkspaceState() {
   );
 }
 
-export function WorkspaceProvider({ value, children }) {
+function WorkspaceProviderInternal({ children }) {
   const internalState = useStudioWorkspaceState();
-  const contextValue = value || internalState;
-  return <WorkspaceContext.Provider value={contextValue}>{children}</WorkspaceContext.Provider>;
+  return <WorkspaceContext.Provider value={internalState}>{children}</WorkspaceContext.Provider>;
+}
+
+export function WorkspaceProvider({ value, children }) {
+  if (value !== undefined) {
+    return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
+  }
+  return <WorkspaceProviderInternal>{children}</WorkspaceProviderInternal>;
 }
 
 export function useStudioWorkspace() {

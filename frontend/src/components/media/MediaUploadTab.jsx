@@ -12,8 +12,6 @@ export default function MediaUploadTab({
   uploadError,
   selectedVideo,
   videoMetadata = null,
-  videoClips = [],
-  currentTime = 0,
   duration = 0,
   onRemoveVideo = null,
   onTabChange,
@@ -21,7 +19,6 @@ export default function MediaUploadTab({
   activeSeries = null,
   activeEpisode = null,
   seriesId = null,
-  episodeId = null,
   onSwitchSeries = null,
 }) {
   const [showSplitModal, setShowSplitModal] = useState(false);

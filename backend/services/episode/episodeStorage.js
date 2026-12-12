@@ -195,6 +195,9 @@ function saveSeriesMetadata(series, options = {}) {
   manifest.episodes = persistManifestEpisodesSync(sanitized.episodes, seriesDir);
   atomicWriteJsonSync(metaPath, manifest);
   updateSeriesCacheFromStat(cacheKey, sanitized, metaPath);
+  try {
+    require('../seriesListCache').invalidateSeriesListCache(cleanSeries, projectsDir);
+  } catch (_err) {}
   return sanitized;
 }
 

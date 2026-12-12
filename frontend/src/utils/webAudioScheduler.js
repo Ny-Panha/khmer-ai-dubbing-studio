@@ -1387,6 +1387,7 @@ export class WebAudioScheduler {
     isKhmerMuted = false,
     lookaheadSec = 2.2,
     getLiveTimelineNow = null,
+    nextSpokenStartMap: providedNextSpokenStartMap = null,
   } = {}) {
     const ctx = this.ensureContext();
     if (!ctx) return;
@@ -1408,6 +1409,7 @@ export class WebAudioScheduler {
       isKhmerMuted,
       lookaheadSec,
       getLiveTimelineNow,
+      nextSpokenStartMap: providedNextSpokenStartMap,
     };
 
     const htmlAudioOnlyKeySet = new Set(htmlAudioOnlyKeys);
@@ -1440,7 +1442,16 @@ export class WebAudioScheduler {
     const activeKeyMap = new Map();
     const nearbyCrossfadeEntries = [];
     const segMetaByIdx = new Map();
-    const nextSpokenStartMap = buildNextSpokenSegmentStartMap(segments);
+    let nextSpokenStartMap = providedNextSpokenStartMap;
+    if (!nextSpokenStartMap) {
+      if (this._cachedNextSpokenSegments === segments && this._cachedNextSpokenMap) {
+        nextSpokenStartMap = this._cachedNextSpokenMap;
+      } else {
+        nextSpokenStartMap = buildNextSpokenSegmentStartMap(segments);
+        this._cachedNextSpokenSegments = segments;
+        this._cachedNextSpokenMap = nextSpokenStartMap;
+      }
+    }
     if (Array.isArray(segments)) {
       for (let idx = 0; idx < segments.length; idx++) {
         const seg = segments[idx];

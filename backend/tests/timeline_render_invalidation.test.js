@@ -310,7 +310,7 @@ describe('Rendered Preview Invalidation on Segment / Audio-Mix Mutations', () =>
     let alreadyRenderedOnDisk = false;
     if (fs.existsSync(renderedMp4Path)) {
       try {
-        const sameVisual = !previous?.burnedVisualFingerprint;
+        
         const sameVisuals = previous?.batchVisualSignature === batchVisualSignature;
         const sameBurn = sameVisuals && previous?.outputFilename === 'ep_1_rendered.mp4' &&
           previous.renderedAt === stat.mtime.getTime();
@@ -332,7 +332,7 @@ describe('Rendered Preview Invalidation on Segment / Audio-Mix Mutations', () =>
     let matchingRenderedOnDisk = false;
     if (fs.existsSync(renderedMp4Path)) {
       try {
-        const sameVisual = !previousMatching?.burnedVisualFingerprint;
+        
         const sameVisuals = previousMatching?.batchVisualSignature === batchVisualSignature;
         const sameBurn = sameVisuals && previousMatching?.outputFilename === 'ep_1_rendered.mp4' &&
           previousMatching.renderedAt === stat.mtime.getTime();

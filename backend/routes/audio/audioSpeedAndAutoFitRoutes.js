@@ -1,6 +1,6 @@
 const fs = require("fs");
 const { MAX_NATURAL_SPEED } = require("../../utils/autoFitPlacement");
-const { getSeriesMetadata } = require("../../services/episodeService");
+const { readEpisodeMetadataAsync, getSeriesMetadata } = require("../../services/episodeService");
 const {
   autoFitProgressMap,
   autoFitAbortMap,
@@ -37,11 +37,16 @@ function recordAutoFitCancellation(progressKey, seriesId, episodeId, processedCo
 
 async function resolveAutoFitInput(seriesId, episodeId, clientSegments) {
   if (!seriesId) return { status: 400, error: "seriesId is required" };
-  const seriesData = await getSeriesMetadata(seriesId);
-  if (!seriesData) return { status: 404, error: `Series not found: ${seriesId}` };
-  const ep = (seriesData.episodes || []).find(
-    (e) => String(e.id) === String(episodeId) || Number(e.episodeNumber) === Number(episodeId)
-  );
+  let ep = episodeId !== undefined && episodeId !== null
+    ? await readEpisodeMetadataAsync(seriesId, episodeId, { skipDiskHydration: true })
+    : null;
+  if (!ep) {
+    const seriesData = await getSeriesMetadata(seriesId);
+    if (!seriesData) return { status: 404, error: `Series not found: ${seriesId}` };
+    ep = (seriesData.episodes || []).find(
+      (e) => String(e.id) === String(episodeId) || Number(e.episodeNumber) === Number(episodeId)
+    );
+  }
   if (!ep) return { status: 404, error: `Episode not found: ${episodeId}` };
 
   const segments = Array.isArray(clientSegments) && clientSegments.length > 0
@@ -125,6 +130,59 @@ function shouldResyncAutoFitMaster(ep, anyChanged) {
   return !(ep.fullAudioUrl && ep.fullAudioPath && fs.existsSync(ep.fullAudioPath));
 }
 
+function resolveEpisodeTotalDuration(reqBody, ep) {
+  const candidates = [
+    reqBody?.totalDuration,
+    ep.duration,
+    ep.videoDuration,
+    ep.videoMetadata?.duration,
+    ep.video?.duration,
+  ];
+  for (const cand of candidates) {
+    const num = Number(cand);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return 0;
+}
+
+async function persistAndSyncAutoFitResult({
+  reqBody,
+  ep,
+  seriesId,
+  episodeId,
+  placementRes,
+  targetSet,
+  fitTs,
+  progressKey,
+}) {
+  const anyChanged = placementRes.changedCount > 0 || placementRes.fittedCount > 0 || placementRes.realignedCount > 0;
+  const needsMasterResync = shouldResyncAutoFitMaster(ep, anyChanged);
+  const runMasterSyncBlocking = reqBody?.syncMasterBlocking === true ||
+    (reqBody?.syncMasterBlocking !== false && placementRes.segments.length <= 15);
+  let syncedFullAudioUrl = null;
+  let syncedFullAudioPath = null;
+  let masterSyncPending = false;
+
+  if (needsMasterResync && !runMasterSyncBlocking) {
+    const scheduled = scheduleBackgroundAutoFitMasterNarration(seriesId, episodeId, placementRes.segments, fitTs, progressKey);
+    syncedFullAudioUrl = scheduled.fullAudioUrl;
+    syncedFullAudioPath = scheduled.fullAudioPath || null;
+    masterSyncPending = Boolean(scheduled.backgroundPending);
+  }
+
+  const updatedSegments = await persistAutoFitSegmentsLocked(seriesId, episodeId, placementRes.segments, anyChanged, {
+    targetSet,
+    fullAudioUrl: syncedFullAudioUrl,
+    fullAudioPath: syncedFullAudioPath,
+    clearAudioOutdated: Boolean(needsMasterResync && syncedFullAudioUrl),
+  });
+
+  if (needsMasterResync && runMasterSyncBlocking) {
+    syncedFullAudioUrl = await resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments, fitTs, progressKey);
+  }
+  return { updatedSegments, syncedFullAudioUrl, masterSyncPending };
+}
+
 async function handleAutoFitSpeed(req, res) {
   const { seriesId, episodeId, maxSpeed = MAX_NATURAL_SPEED, targetSegmentIds = null, segments: clientSegments = null } = req.body;
   const cappedMaxSpeed = Math.min(MAX_NATURAL_SPEED, Math.max(1.0, Number(maxSpeed) || MAX_NATURAL_SPEED));
@@ -141,9 +199,8 @@ async function handleAutoFitSpeed(req, res) {
     autoFitAbortMap.set(progressKey, abortState);
 
     const fitTs = Date.now();
-    let updatedSegments = [...segments];
     const isAllowedAutoFitAudioPath = createAllowedAutoFitAudioPathChecker(seriesId, ep.id || episodeId);
-    const workItems = buildAutoFitWorkItems(updatedSegments, targetSet, isAllowedAutoFitAudioPath);
+    const workItems = buildAutoFitWorkItems([...segments], targetSet, isAllowedAutoFitAudioPath);
 
     const probedMap = await probeAutoFitDurationsInParallel(workItems, abortState, isAllowedAutoFitAudioPath);
     if (abortState.aborted) {
@@ -152,48 +209,25 @@ async function handleAutoFitSpeed(req, res) {
     }
     autoFitAbortMap.delete(progressKey);
 
-    const epTotalDuration = Number(
-      req.body?.totalDuration ||
-      ep.duration ||
-      ep.videoDuration ||
-      ep.videoMetadata?.duration ||
-      ep.video?.duration ||
-      0
-    );
-    const placementRes = runTwoStageAutoFitPass(updatedSegments, probedMap, {
+    const placementRes = runTwoStageAutoFitPass([...segments], probedMap, {
       cappedMaxSpeed,
       targetSet,
       fitTs,
       progressKey,
       seriesId,
       episodeId,
-      totalDuration: Number.isFinite(epTotalDuration) && epTotalDuration > 0 ? epTotalDuration : 0,
+      totalDuration: resolveEpisodeTotalDuration(req.body, ep),
     });
-    const anyChanged = placementRes.changedCount > 0 || placementRes.fittedCount > 0 || placementRes.realignedCount > 0;
-    const needsMasterResync = shouldResyncAutoFitMaster(ep, anyChanged);
-    const runMasterSyncBlocking = req.body?.syncMasterBlocking === true ||
-      (req.body?.syncMasterBlocking !== false && placementRes.segments.length <= 15);
-    let syncedFullAudioUrl = null;
-    let syncedFullAudioPath = null;
-    let masterSyncPending = false;
-
-    if (needsMasterResync && !runMasterSyncBlocking) {
-      const scheduled = scheduleBackgroundAutoFitMasterNarration(seriesId, episodeId, placementRes.segments, fitTs, progressKey);
-      syncedFullAudioUrl = scheduled.fullAudioUrl;
-      syncedFullAudioPath = scheduled.fullAudioPath || null;
-      masterSyncPending = Boolean(scheduled.backgroundPending);
-    }
-
-    updatedSegments = await persistAutoFitSegmentsLocked(seriesId, episodeId, placementRes.segments, anyChanged, {
+    const { updatedSegments, syncedFullAudioUrl, masterSyncPending } = await persistAndSyncAutoFitResult({
+      reqBody: req.body,
+      ep,
+      seriesId,
+      episodeId,
+      placementRes,
       targetSet,
-      fullAudioUrl: syncedFullAudioUrl,
-      fullAudioPath: syncedFullAudioPath,
-      clearAudioOutdated: Boolean(needsMasterResync && syncedFullAudioUrl),
+      fitTs,
+      progressKey,
     });
-
-    if (needsMasterResync && runMasterSyncBlocking) {
-      syncedFullAudioUrl = await resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments, fitTs, progressKey);
-    }
 
     return res.json({
       ...finalizeAutoFitSuccessResponse({

@@ -111,13 +111,13 @@ function markUnfinishedPartsCancelled(parts) {
   }
 }
 
-function copyPartToExplicitDownloads(outputPath, filename, targetDownloadsDir, explicitDownloadsCopy) {
+async function copyPartToExplicitDownloads(outputPath, filename, targetDownloadsDir, explicitDownloadsCopy) {
   if (!explicitDownloadsCopy || !targetDownloadsDir || !fs.existsSync(outputPath)) {
     return null;
   }
   try {
     const dst = path.join(targetDownloadsDir, filename);
-    fs.copyFileSync(outputPath, dst);
+    await fs.promises.copyFile(outputPath, dst);
     return dst;
   } catch (cpErr) {
     console.warn(`[BatchExport] Could not copy ${filename} to Downloads:`, cpErr.message);
@@ -233,8 +233,13 @@ async function mergeSingleAutoSplitPart({
       },
     });
 
-    fs.renameSync(tempMergePath, partOutputPath);
-    const downloadsPath = copyPartToExplicitDownloads(
+    try {
+      await fs.promises.rename(tempMergePath, partOutputPath);
+    } catch (_renameErr) {
+      await fs.promises.copyFile(tempMergePath, partOutputPath);
+      await fs.promises.unlink(tempMergePath).catch(() => {});
+    }
+    const downloadsPath = await copyPartToExplicitDownloads(
       partOutputPath,
       partFilename,
       targetDownloadsDir,

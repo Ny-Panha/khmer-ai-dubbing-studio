@@ -156,7 +156,11 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
       assert.equal(res.payload?.success, true);
       assert.equal(res.payload?.masterSyncScheduled, true);
       assert.equal(res.payload?.fullAudioUrl, null);
-      assert.match(res.payload?.segment?.audioUrl || "", /\?t=\d+/);
+      // P1-BE-5: Non-forceRegen immutable content-hashed URLs stay clean (no ?t=) so Cache-Control: immutable hits 100%
+      assert.equal(
+        res.payload?.segment?.audioUrl,
+        "/uploads/projects/demo_series/audio/ep_ep_1_seg_1_km-KH-PisethNeural_voice_aaa11111.mp3"
+      );
       assert.equal(masterMixStarted, false, "FFmpeg master mix must not block HTTP 200 response");
       assert.ok(elapsedMs < 500, `Single-segment HTTP handler must return fast (actual: ${elapsedMs}ms)`);
       assert.equal(timingLogs.length, 1, "Must log [TTS Single Timing] once per single-segment request");

@@ -166,7 +166,6 @@ router.post("/generate", async (req, res) => {
       dubbingMode: rawDubbingMode,
       generationMode: rawGenMode,
       pipelineMode,
-      recapStyle = "story_recap",
       customPrompt = "",
       narratorGender = "male",
       genre = "auto",
@@ -658,6 +657,7 @@ router.get("/stream", (req, res) => {
     }
     if (productionJobQueue.events && typeof productionJobQueue.events.off === "function") {
       productionJobQueue.events.off("job_change", onJobChange);
+      productionJobQueue.events.off("worker_settled", onWorkerSettled);
     }
     stepProgressEvents.off("step_progress", onStepProgress);
     if (endResponse && !res.writableEnded && !res.destroyed) {
@@ -686,6 +686,14 @@ router.get("/stream", (req, res) => {
       cleanup(false);
     }
   };
+  const onWorkerSettled = (settledPayload) => {
+    if (closed || res.writableEnded || res.destroyed) {
+      return cleanup(false);
+    }
+    const settledJob = settledPayload?.jobId ? getJob(settledPayload.jobId) : null;
+    if (!settledJob) return;
+    onJobChange({ action: "worker_settled", job: settledJob });
+  };
   const onStepProgress = (eventPayload) => {
     if (closed || res.writableEnded || res.destroyed) return cleanup(false);
     if (!matchesStepFilters(eventPayload)) return;
@@ -713,6 +721,7 @@ router.get("/stream", (req, res) => {
 
   if (productionJobQueue.events && typeof productionJobQueue.events.on === "function") {
     productionJobQueue.events.on("job_change", onJobChange);
+    productionJobQueue.events.on("worker_settled", onWorkerSettled);
   }
 
   // 15s keepalive ping

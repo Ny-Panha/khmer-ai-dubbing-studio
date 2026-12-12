@@ -1,9 +1,12 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { getLivePagedSubtitle } from '../../utils/khmerTextSplitter';
 import { parseTimeToSeconds } from '../../utils/timestampUtils';
 
-export default function LiveSubtitleOverlay({
+function LiveSubtitleOverlay({
   activeSegment,
+  findActiveSegmentAt = null,
+  subscribePlayhead = null,
+  isPlaying = false,
   voiceSettings = {},
   renderedVideo = null,
   isAdActive = false,
@@ -12,9 +15,36 @@ export default function LiveSubtitleOverlay({
   verticalStyle = 'pad',
   videoMeta = null,
 }) {
-  if (!activeSegment || voiceSettings.burnSubtitles === false || renderedVideo || isAdActive) {
+  const isDisabled = voiceSettings.burnSubtitles === false || Boolean(renderedVideo) || Boolean(isAdActive);
+  const [liveSubText, setLiveSubText] = useState(null);
+
+  // P1-FE-2: Isolate subtitle transitions inside this tiny leaf component via subscribePlayhead
+  // so VideoPlayerPreview + its 6 sibling overlays don't re-render on every subtitle cue change.
+  useEffect(() => {
+    if (isDisabled || !isPlaying || typeof subscribePlayhead !== 'function' || typeof findActiveSegmentAt !== 'function') {
+      setLiveSubText(null);
+      return undefined;
+    }
+    let lastCheckMs = 0;
+    return subscribePlayhead((liveTime) => {
+      if (!Number.isFinite(liveTime)) return;
+      const nowMs = performance.now();
+      if (nowMs - lastCheckMs < 100) return;
+      lastCheckMs = nowMs;
+      const seg = findActiveSegmentAt(liveTime);
+      const nextText = seg ? (getLivePagedSubtitle(seg, liveTime, parseTimeToSeconds) || '') : '';
+      setLiveSubText((prev) => (prev === nextText ? prev : nextText));
+    });
+  }, [isDisabled, isPlaying, subscribePlayhead, findActiveSegmentAt]);
+
+  if (isDisabled) {
     return null;
   }
+
+  const text = (isPlaying && liveSubText !== null)
+    ? liveSubText
+    : (activeSegment ? getLivePagedSubtitle(activeSegment, currentTime, parseTimeToSeconds) : '');
+  if (!text) return null;
 
   const color = voiceSettings.subtitleColor === 'white' ? '#ffffff' : '#ffe600';
   const sizeClass = voiceSettings.subtitleSize === 'large'
@@ -36,9 +66,6 @@ export default function LiveSubtitleOverlay({
       ? 'aspect-9-16-vertical'
       : (aspectRatio === '1:1' ? 'aspect-1-1' : 'aspect-16-9'));
 
-  const text = getLivePagedSubtitle(activeSegment, currentTime, parseTimeToSeconds);
-  if (!text) return null;
-
   return (
     <div
       className={`live-subtitle-overlay ${styleClass} ${sizeClass} ${aspectClass}`}
@@ -54,3 +81,5 @@ export default function LiveSubtitleOverlay({
     </div>
   );
 }
+
+export default React.memo(LiveSubtitleOverlay);

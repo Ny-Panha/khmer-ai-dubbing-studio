@@ -2,6 +2,7 @@ const fs = require("fs");
 const fsp = fs.promises;
 const path = require("path");
 const { spawn } = require("child_process");
+const { StringDecoder } = require("string_decoder");
 const { v4: uuidv4 } = require("uuid");
 const { uploadsDir, isSafeUploadPath } = require("../utils/pathUtils");
 const { registerProcess, killProcessesByJob } = require("../utils/processRegistry");
@@ -9,17 +10,16 @@ const { registerProcess, killProcessesByJob } = require("../utils/processRegistr
 const DEFAULT_DOWNLOAD_BASE_DIR = process.env.DOWNLOAD_BASE_DIR || "E:\\BiliBili";
 
 const UNIFIED_VIDEO_FORMAT =
-  "bv*[vcodec^=avc1][height<=1080]+ba/bv*[height<=1080]+ba/b[height<=1080]";
+  "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best";
 
-const SUB_LANG_MAP = Object.freeze({
-  auto: "ai-zh,zh-Hans,zh-Hant,zh-CN,zh-TW,zh,en",
-  zh: "ai-zh,zh-Hans,zh-Hant,zh-CN,zh-TW,zh",
-  en: "en,en-US,en-GB",
-});
+const CHINESE_SUB_LANGS = "ai-zh,zh.*,zh-Hans,zh-Hant";
 
-const ALLOWED_COOKIE_BROWSERS = new Set(["chrome", "edge"]);
 const MAX_JOB_LOGS = 200;
 const MAX_STORED_JOBS = 25;
+
+const SUBTITLE_EXT_RE = /\.(?:vtt|srt|ass|ssa|ttml|srv\d|json3|lrc)$/i;
+const AUDIO_EXT_RE = /\.(?:m4a|opus|aac|mp3|ogg|flac|wav)$/i;
+const DOWNLOAD_PCT_LINE_RE = /^\[download\]\s+(\d+(?:\.\d+)?)%/i;
 
 const downloadJobs = new Map();
 
@@ -120,7 +120,6 @@ async function listDownloadSeriesFolders(baseDir = getDownloadBaseDir()) {
  * Locate the default cookies.txt (checks E:\BiliBili\cookies.txt first, then uploaded _cookies/, backend/, root).
  */
 function findDefaultCookiesFile({ baseDir = getDownloadBaseDir(), searchDirs = null } = {}) {
-  // 1. Check E:\BiliBili\cookies.txt first
   const baseCookies = path.join(path.resolve(baseDir), "cookies.txt");
   if (fs.existsSync(baseCookies)) {
     return {
@@ -138,7 +137,6 @@ function findDefaultCookiesFile({ baseDir = getDownloadBaseDir(), searchDirs = n
         path.join(__dirname, "..", ".."),
       ];
 
-  // 2. Check uploaded cookies folder (pick newest .txt)
   try {
     if (fs.existsSync(dirs[0])) {
       const uploaded = fs
@@ -159,7 +157,6 @@ function findDefaultCookiesFile({ baseDir = getDownloadBaseDir(), searchDirs = n
     }
   } catch (_) {}
 
-  // 3. Fallback: backend/cookies.txt or workspace root cookies.txt
   for (const dir of dirs.slice(1)) {
     const candidate = path.join(dir, "cookies.txt");
     if (fs.existsSync(candidate)) {
@@ -171,6 +168,28 @@ function findDefaultCookiesFile({ baseDir = getDownloadBaseDir(), searchDirs = n
   }
 
   return { cookieFilePath: "", fileName: "" };
+}
+
+/**
+ * Validate that a cookies.txt path is strictly inside trusted locations.
+ */
+function isSafeCookiesFilePath(candidatePath, baseDir = getDownloadBaseDir()) {
+  const trimmed = String(candidatePath || "").trim();
+  if (!trimmed) return false;
+  if (path.extname(trimmed).toLowerCase() !== ".txt") return false;
+  const resolved = path.resolve(trimmed);
+
+  // 1. Uploaded cookies directory (backend/uploads/_cookies)
+  if (isSafeUploadPath(resolved, getCookiesStorageDir())) return true;
+
+  // 2. Explicit cookies.txt in baseDir, backend/, or workspace root
+  const allowedExact = [
+    path.resolve(baseDir, "cookies.txt"),
+    path.resolve(__dirname, "..", "cookies.txt"),
+    path.resolve(__dirname, "..", "..", "cookies.txt"),
+  ];
+  const normResolved = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  return allowedExact.some((p) => (process.platform === "win32" ? p.toLowerCase() : p) === normResolved);
 }
 
 /**
@@ -221,28 +240,20 @@ function validateDownloadUrl(rawUrl) {
   };
 }
 
-function resolveSubLangsArg(subLangMode = "auto") {
-  const key = String(subLangMode || "auto").trim().toLowerCase();
-  return SUB_LANG_MAP[key] || SUB_LANG_MAP.auto;
-}
-
-function resolveYtDlpBinary(customBinaryPath = "") {
-  const custom = String(customBinaryPath || "").trim();
-  if (custom) return custom;
+function resolveYtDlpBinary() {
   const fromEnv = String(process.env.YTDLP_PATH || "").trim();
   if (fromEnv) return fromEnv;
   return "yt-dlp";
 }
 
 /**
- * Check whether yt-dlp is available on this machine (or at customBinaryPath).
+ * Check whether yt-dlp is available on this machine.
  */
-function checkYtDlpStatus({ customBinaryPath = "" } = {}) {
-  const binary = resolveYtDlpBinary(customBinaryPath);
+function checkYtDlpStatus() {
+  const binary = resolveYtDlpBinary();
   const installHints = [
     "Windows (winget): winget install yt-dlp.yt-dlp",
     "Python (pip): pip install -U yt-dlp",
-    "ឬដាក់ path ទៅកាន់ yt-dlp.exe ក្នុងប្រអប់ Binary Path",
   ];
 
   return new Promise((resolve) => {
@@ -331,72 +342,48 @@ function checkYtDlpStatus({ customBinaryPath = "" } = {}) {
   });
 }
 
+/**
+ * Resolve cookies strictly for BiliBili (YouTube never needs cookies).
+ */
 function resolveEffectiveCookieConfig({
   platform = "youtube",
-  cookieMode = "auto",
-  cookieBrowser = "chrome",
   cookieFilePath = "",
+  baseDir = getDownloadBaseDir(),
 } = {}) {
-  const mode = String(cookieMode || "auto").trim().toLowerCase();
+  if (platform !== "bilibili") {
+    return { mode: "none", cookieFilePath: "" };
+  }
   const trimmedPath = String(cookieFilePath || "").trim();
-
-  if (mode === "auto") {
-    if (platform === "bilibili") {
-      if (trimmedPath && fs.existsSync(trimmedPath)) {
-        return { mode: "file", cookieBrowser: "", cookieFilePath: trimmedPath };
-      }
-      const saved = findDefaultCookiesFile();
-      if (saved.cookieFilePath && fs.existsSync(saved.cookieFilePath)) {
-        return { mode: "file", cookieBrowser: "", cookieFilePath: saved.cookieFilePath };
-      }
-    }
-    return { mode: "none", cookieBrowser: "", cookieFilePath: "" };
+  if (trimmedPath && isSafeCookiesFilePath(trimmedPath, baseDir) && fs.existsSync(trimmedPath)) {
+    return { mode: "file", cookieFilePath: path.resolve(trimmedPath) };
   }
-
-  if (mode === "browser") {
-    return { mode: "browser", cookieBrowser: String(cookieBrowser || "chrome").trim().toLowerCase(), cookieFilePath: "" };
+  const saved = findDefaultCookiesFile({ baseDir });
+  if (saved.cookieFilePath && fs.existsSync(saved.cookieFilePath)) {
+    return { mode: "file", cookieFilePath: saved.cookieFilePath };
   }
-
-  if (mode === "file") {
-    const candidate = trimmedPath && fs.existsSync(trimmedPath)
-      ? trimmedPath
-      : findDefaultCookiesFile().cookieFilePath;
-    return { mode: "file", cookieBrowser: "", cookieFilePath: candidate || "" };
-  }
-
-  return { mode: "none", cookieBrowser: "", cookieFilePath: "" };
+  return { mode: "none", cookieFilePath: "" };
 }
 
 /**
- * Build unified yt-dlp CLI arguments for both YouTube and BiliBili.
- * Only attaches --cookies when the file actually exists on disk.
+ * Build unified yt-dlp CLI arguments for 1080p MP4 + Chinese .srt subtitles.
  */
 function buildYtDlpArgs({
   url,
   outputTemplate,
-  subLangMode = "auto",
-  cookieMode = "auto",
-  cookieBrowser = "chrome",
   cookieFilePath = "",
   platform = null,
+  baseDir = getDownloadBaseDir(),
 } = {}) {
   const args = [];
   const detectedPlatform = platform || validateDownloadUrl(url).platform || "youtube";
   const effectiveCookie = resolveEffectiveCookieConfig({
     platform: detectedPlatform,
-    cookieMode,
-    cookieBrowser,
     cookieFilePath,
+    baseDir,
   });
 
-  if (effectiveCookie.mode === "browser") {
-    if (ALLOWED_COOKIE_BROWSERS.has(effectiveCookie.cookieBrowser)) {
-      args.push("--cookies-from-browser", effectiveCookie.cookieBrowser);
-    }
-  } else if (effectiveCookie.mode === "file") {
-    if (effectiveCookie.cookieFilePath && fs.existsSync(effectiveCookie.cookieFilePath)) {
-      args.push("--cookies", effectiveCookie.cookieFilePath);
-    }
+  if (effectiveCookie.mode === "file" && effectiveCookie.cookieFilePath) {
+    args.push("--cookies", effectiveCookie.cookieFilePath);
   }
 
   args.push(
@@ -404,12 +391,17 @@ function buildYtDlpArgs({
     UNIFIED_VIDEO_FORMAT,
     "--merge-output-format",
     "mp4",
+    "--remux-video",
+    "mp4",
     "--write-subs",
     "--write-auto-subs",
     "--sub-langs",
-    resolveSubLangsArg(subLangMode),
+    CHINESE_SUB_LANGS,
     "--convert-subs",
     "srt",
+    "--windows-filenames",
+    "--trim-filenames",
+    "120",
     "--newline",
     "--no-warnings",
     "-o",
@@ -421,93 +413,31 @@ function buildYtDlpArgs({
 }
 
 /**
- * Score subtitle language code based on user's preferred subLangMode.
- * Higher score wins when multiple .srt files exist for the same video.
+ * Score Chinese subtitle language code so primary .srt sorts first.
  */
-function scoreSubtitleLangCode(langCode, subLangMode = "auto") {
+function scoreSubtitleLangCode(langCode) {
   const lang = String(langCode || "").trim().toLowerCase();
-  const mode = String(subLangMode || "auto").trim().toLowerCase();
-
-  if (mode === "en") {
-    if (lang === "en" || lang === "en-us" || lang === "en-gb") return 100;
-    if (lang.startsWith("en")) return 90;
-    if (lang === "ai-zh" || lang.startsWith("zh")) return 40;
-    return 10;
-  }
-
-  // Default ('auto' or 'zh'): prefer Chinese (zh-Hans, ai-zh, zh.*) over English
   if (lang === "zh-hans" || lang === "zh-cn") return 100;
   if (lang === "ai-zh") return 95;
-  if (lang === "zh" || lang === "zh-hant" || lang === "zh-tw" || lang.startsWith("zh")) return 90;
-  if (lang === "en" || lang.startsWith("en")) return 50;
+  if (lang === "zh-hant" || lang === "zh-tw") return 92;
+  if (lang === "zh" || lang.startsWith("zh")) return 90;
   return 20;
-}
-
-/**
- * Auto-rename language-tagged .srt (e.g. "ep1.zh-Hans.srt" or "ep1.ai-zh.srt")
- * to match the video basename directly ("ep1.srt") in the same folder.
- */
-async function autoRenameSubtitlesForVideo(dirPath, videoBaseName, subLangMode = "auto") {
-  const entries = await fsp.readdir(dirPath);
-  const directSrtName = `${videoBaseName}.srt`;
-  const prefix = `${videoBaseName}.`;
-
-  const candidates = [];
-  for (const name of entries) {
-    if (!name.toLowerCase().endsWith(".srt")) continue;
-    if (name === directSrtName) {
-      candidates.push({ name, langCode: "", score: 200 });
-      continue;
-    }
-    if (name.startsWith(prefix)) {
-      const langCode = name.slice(prefix.length, -4);
-      if (langCode && !langCode.includes(path.sep)) {
-        candidates.push({
-          name,
-          langCode,
-          score: scoreSubtitleLangCode(langCode, subLangMode),
-        });
-      }
-    }
-  }
-
-  if (candidates.length === 0) {
-    return { found: false, srtPath: null, originalName: null, langCode: null };
-  }
-
-  candidates.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
-  const winner = candidates[0];
-  const targetPath = path.join(dirPath, directSrtName);
-  const sourcePath = path.join(dirPath, winner.name);
-
-  if (winner.name !== directSrtName) {
-    if (fs.existsSync(targetPath)) {
-      await fsp.unlink(targetPath);
-    }
-    await fsp.rename(sourcePath, targetPath);
-  }
-
-  // Clean up any extra lower-priority language .srt files for this video in staging
-  for (const other of candidates.slice(1)) {
-    if (other.name !== directSrtName) {
-      const otherPath = path.join(dirPath, other.name);
-      try {
-        await fsp.unlink(otherPath);
-      } catch (_) {}
-    }
-  }
-
-  return {
-    found: true,
-    srtPath: targetPath,
-    originalName: winner.name,
-    langCode: winner.langCode || null,
-  };
 }
 
 function appendJobLog(job, line) {
   const text = String(line || "").trim();
   if (!text) return;
+
+  // Replace consecutive [download] XX.X% lines in place to prevent flooding the 200-line log buffer
+  if (DOWNLOAD_PCT_LINE_RE.test(text) && job.logs.length > 0) {
+    const last = job.logs[job.logs.length - 1];
+    if (last && DOWNLOAD_PCT_LINE_RE.test(last.text)) {
+      last.ts = Date.now();
+      last.text = text;
+      return;
+    }
+  }
+
   job.logs.push({
     ts: Date.now(),
     text,
@@ -517,54 +447,140 @@ function appendJobLog(job, line) {
   }
 }
 
+function detectStreamTypeFromDestination(destPath, currentStreamType) {
+  const trimmed = String(destPath || "").trim();
+  if (!trimmed) return currentStreamType || "video";
+  if (SUBTITLE_EXT_RE.test(trimmed)) return "subtitle";
+  if (AUDIO_EXT_RE.test(trimmed)) return "audio";
+  // Separate yt-dlp video+audio webm/mp4 format suffixes (e.g. .f251.webm audio vs .f137.mp4 video)
+  if (/\.f(?:140|139|141|249|250|251|256|258|327|328)\./i.test(trimmed)) return "audio";
+  if (currentStreamType === "video" && /\.webm$/i.test(trimmed)) return "audio";
+  return "video";
+}
+
 function parseYtDlpProgressLine(line, job) {
   const itemMatch = line.match(/Downloading item\s+(\d+)\s+of\s+(\d+)/i);
   if (itemMatch) {
     job.currentItem = Number(itemMatch[1]) || 1;
     job.totalItems = Number(itemMatch[2]) || 1;
+    job.currentStreamType = "unknown";
+    job.itemProgress = 0;
   }
 
-  const pctMatch = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/i);
-  if (pctMatch) {
-    const itemPct = Math.min(100, Math.max(0, Number(pctMatch[1]) || 0));
-    const total = Math.max(1, Number(job.totalItems) || 1);
-    const cur = Math.min(total, Math.max(1, Number(job.currentItem) || 1));
-    const overallPct = (((cur - 1) + itemPct / 100) / total) * 90;
-    job.progress = Math.max(job.progress, Math.min(90, Math.round(overallPct)));
-    job.stage = total > 1
-      ? `កំពុងទាញយកភាគ ${cur}/${total} (${Math.round(itemPct)}%)`
-      : `កំពុងទាញយក (${Math.round(itemPct)}%)`;
+  if (/Writing video subtitles|Converting subtitles/i.test(line)) {
+    job.currentStreamType = "subtitle";
+    job.stage = "កំពុងទាញយក និងបំលែង Subtitle (.srt)...";
     return;
   }
 
-  if (/\[Merger\]|Merging formats/i.test(line)) {
+  const destMatch = line.match(/^\[download\]\s+Destination:\s+(.+)$/i);
+  if (destMatch) {
+    job.currentStreamType = detectStreamTypeFromDestination(destMatch[1], job.currentStreamType);
+    if (job.currentStreamType === "subtitle") {
+      job.stage = "កំពុងទាញយក Subtitle (.srt)...";
+    } else if (job.currentStreamType === "audio") {
+      job.stage = "កំពុងទាញយកសំឡេង (Audio)...";
+    } else {
+      job.stage = "កំពុងទាញយកវីដេអូ 1080p...";
+    }
+    return;
+  }
+
+  const pctMatch = line.match(
+    /^\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+~?\s*([^\s]+))?(?:\s+at\s+([^\s]+))?(?:\s+ETA\s+([^\s]+))?/i
+  );
+  if (pctMatch) {
+    const streamPct = Math.min(100, Math.max(0, Number(pctMatch[1]) || 0));
+    const totalSize = pctMatch[2] || null;
+    const speed = pctMatch[3] && pctMatch[3] !== "Unknown" ? pctMatch[3] : null;
+    const eta = pctMatch[4] && pctMatch[4] !== "Unknown" ? pctMatch[4] : null;
+    const streamType = job.currentStreamType || "video";
+
+    // Map each stream to its own non-overlapping progress band within [0..90]
+    let itemPct = 0;
+    if (streamType === "subtitle") {
+      itemPct = 1 + (streamPct / 100) * 4; // 1% -> 5%
+    } else if (streamType === "audio") {
+      itemPct = 78 + (streamPct / 100) * 10; // 78% -> 88%
+    } else {
+      itemPct = 5 + (streamPct / 100) * 73; // 5% -> 78%
+    }
+
+    const total = Math.max(1, Number(job.totalItems) || 1);
+    const cur = Math.min(total, Math.max(1, Number(job.currentItem) || 1));
+    const overallPct = (((cur - 1) + itemPct / 90) / total) * 90;
+    job.progress = Math.max(job.progress || 1, Math.min(90, Math.round(overallPct)));
+
+    if (streamType === "subtitle") {
+      job.stage = `កំពុងទាញយក Subtitle (${Math.round(streamPct)}%)`;
+    } else if (streamType === "audio") {
+      job.stage = total > 1
+        ? `កំពុងទាញយកសំឡេង ភាគ ${cur}/${total} (${Math.round(streamPct)}%)`
+        : `កំពុងទាញយកសំឡេង (${Math.round(streamPct)}%)`;
+    } else {
+      job.stage = total > 1
+        ? `កំពុងទាញយកវីដេអូ ភាគ ${cur}/${total} (${Math.round(streamPct)}%)`
+        : `កំពុងទាញយកវីដេអូ (${Math.round(streamPct)}%)`;
+    }
+
+    job.transferStats = {
+      pct: Math.round(streamPct * 10) / 10,
+      totalSize,
+      speed,
+      eta,
+      streamType,
+    };
+    return;
+  }
+
+  if (/\[Merger\]|Merging formats|\[VideoRemuxer\]|Remuxing video/i.test(line)) {
+    job.currentStreamType = "merge";
+    job.progress = Math.max(job.progress || 1, 90);
     job.stage = "កំពុងរួមបញ្ចូល Video + Audio (.mp4)...";
-  } else if (/Writing video subtitles|Converting subtitles/i.test(line)) {
-    job.stage = "កំពុងទាញយក និងបំលែង Subtitle (.srt)...";
   }
 }
 
-function moveFileSafe(srcPath, destPath) {
-  try {
-    if (fs.existsSync(destPath)) {
-      fs.unlinkSync(destPath);
-    }
-    fs.renameSync(srcPath, destPath);
-  } catch {
-    fs.copyFileSync(srcPath, destPath);
-    try {
-      fs.unlinkSync(srcPath);
-    } catch (_) {}
-  }
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
- * Move staged .mp4 + auto-renamed .srt files into targetDir (e.g. E:\BiliBili\<SeriesFolder>\).
+ * Async file move safe for large 2GB+ MP4s on Windows (retries EBUSY/EPERM before async copy fallback).
+ */
+async function moveFileSafe(srcPath, destPath) {
+  try {
+    await fsp.unlink(destPath);
+  } catch (err) {
+    if (err.code !== "ENOENT") {
+      // Ignore if busy; rename/copy below will handle or report
+    }
+  }
+
+  const retryDelays = [250, 500, 1000];
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    try {
+      await fsp.rename(srcPath, destPath);
+      return;
+    } catch (err) {
+      if (err.code === "EXDEV") break;
+      if ((err.code === "EBUSY" || err.code === "EPERM" || err.code === "EACCES") && attempt < retryDelays.length) {
+        await sleep(retryDelays[attempt]);
+        continue;
+      }
+      break;
+    }
+  }
+
+  await fsp.copyFile(srcPath, destPath);
+  await fsp.unlink(srcPath).catch(() => {});
+}
+
+/**
+ * Move staged .mp4 + all matching Chinese .srt files into targetDir (keeps zh-Hans + zh-Hant intact).
  */
 async function finalizeStagedDownloadsToFolder({
   stagingDir,
   targetDir,
-  subLangMode = "auto",
   onLog = () => {},
 } = {}) {
   await fsp.mkdir(targetDir, { recursive: true });
@@ -580,36 +596,56 @@ async function finalizeStagedDownloadsToFolder({
     const baseName = mp4Name.slice(0, -4);
     const stagedVideoPath = path.join(stagingDir, mp4Name);
 
-    // 1. Auto-rename matching language-coded .srt -> <baseName>.srt
-    const srtResult = await autoRenameSubtitlesForVideo(stagingDir, baseName, subLangMode);
-
-    // 2. Move .mp4 into target Series Folder (E:\BiliBili\<SeriesFolder>\<baseName>.mp4)
+    // 1. Move .mp4 into target Series Folder
     const finalVideoPath = path.join(targetDir, mp4Name);
-    moveFileSafe(stagedVideoPath, finalVideoPath);
+    await moveFileSafe(stagedVideoPath, finalVideoPath);
 
-    // 3. Move auto-renamed .srt alongside .mp4 (E:\BiliBili\<SeriesFolder>\<baseName>.srt)
-    let finalSrtPath = null;
-    const targetSrtName = `${baseName}.srt`;
-    if (srtResult.found && srtResult.srtPath && fs.existsSync(srtResult.srtPath)) {
-      finalSrtPath = path.join(targetDir, targetSrtName);
-      moveFileSafe(srtResult.srtPath, finalSrtPath);
-      onLog(`✅ ${mp4Name} + ${targetSrtName} (Auto-renamed ពី ${srtResult.originalName})`);
-    } else {
-      onLog(`ℹ️ ${mp4Name} រួចរាល់ (គ្មាន .srt subtitle)`);
+    // 2. Find and move ALL matching .srt files (e.g. .zh-Hans.srt, .zh-Hant.srt, .ai-zh.srt)
+    const prefix = `${baseName}.`;
+    const matchingSrts = entries
+      .filter((name) => {
+        if (!name.toLowerCase().endsWith(".srt")) return false;
+        return name === `${baseName}.srt` || name.startsWith(prefix);
+      })
+      .map((name) => {
+        const langCode = name === `${baseName}.srt` ? "" : name.slice(prefix.length, -4);
+        return { name, langCode, score: scoreSubtitleLangCode(langCode) };
+      })
+      .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+
+    const movedSrts = [];
+    for (const srt of matchingSrts) {
+      const srcSrtPath = path.join(stagingDir, srt.name);
+      if (!fs.existsSync(srcSrtPath)) continue;
+      const destSrtPath = path.join(targetDir, srt.name);
+      await moveFileSafe(srcSrtPath, destSrtPath);
+      movedSrts.push({
+        fileName: srt.name,
+        path: destSrtPath,
+        langCode: srt.langCode || null,
+      });
     }
 
-    const stat = fs.statSync(finalVideoPath);
+    if (movedSrts.length > 0) {
+      const srtNames = movedSrts.map((s) => s.fileName).join(", ");
+      onLog(`✅ ${mp4Name} + ${movedSrts.length} .srt (${srtNames})`);
+    } else {
+      onLog(`ℹ️ ${mp4Name} រួចរាល់ (គ្មាន .srt subtitle ភាសាចិន)`);
+    }
+
+    const stat = await fsp.stat(finalVideoPath);
+    const primarySrt = movedSrts[0] || null;
     results.push({
       id: `${i + 1}_${baseName}`,
       title: baseName,
       videoFile: mp4Name,
       videoPath: finalVideoPath,
       hasVideo: true,
-      hasSrt: Boolean(finalSrtPath),
-      srtFile: finalSrtPath ? targetSrtName : null,
-      srtPath: finalSrtPath,
-      srtOriginalName: srtResult.originalName || null,
-      srtLangCode: srtResult.langCode || null,
+      hasSrt: movedSrts.length > 0,
+      srtFile: primarySrt ? primarySrt.fileName : null,
+      srtPath: primarySrt ? primarySrt.path : null,
+      srtLangCode: primarySrt ? primarySrt.langCode : null,
+      srtFiles: movedSrts.map((s) => s.fileName),
       size: `${(stat.size / (1024 * 1024)).toFixed(1)} MB`,
       sizeBytes: stat.size,
     });
@@ -632,14 +668,14 @@ function serializeJob(job) {
   return {
     id: job.id,
     status: job.status,
+    cancelling: Boolean(job.cancelled && job.status === "running"),
     stage: job.stage,
     progress: job.progress,
+    transferStats: job.transferStats || null,
     url: job.url,
     platform: job.platform,
     folderName: job.folderName,
     targetDir: job.targetDir,
-    subLangMode: job.subLangMode,
-    cookieMode: job.cookieMode,
     currentItem: job.currentItem,
     totalItems: job.totalItems,
     startedAt: job.startedAt,
@@ -650,23 +686,40 @@ function serializeJob(job) {
   };
 }
 
+function createLineBufferHandler(onLine) {
+  const decoder = new StringDecoder("utf8");
+  let remainder = "";
+  return {
+    push(chunk) {
+      remainder += decoder.write(chunk);
+      const parts = remainder.split(/\r?\n/);
+      remainder = parts.pop() || "";
+      for (const rawLine of parts) {
+        const line = rawLine.trim();
+        if (line) onLine(line);
+      }
+    },
+    flush() {
+      const tail = (remainder + decoder.end()).trim();
+      remainder = "";
+      if (tail) onLine(tail);
+    },
+  };
+}
+
 async function startDownloadJob({
   url,
   folderName = "",
   seriesId = "",
   newSeriesTitle = "",
-  subLangMode = "auto",
-  cookieMode = "auto",
-  cookieBrowser = "chrome",
   cookieFilePath = "",
-  customBinaryPath = "",
 } = {}) {
   const urlCheck = validateDownloadUrl(url);
   if (!urlCheck.valid) {
     throw new Error(urlCheck.error);
   }
 
-  const ytStatus = await checkYtDlpStatus({ customBinaryPath });
+  const ytStatus = await checkYtDlpStatus();
   if (!ytStatus.installed) {
     const err = new Error(
       `មិនទាន់មាន yt-dlp ក្នុងម៉ាស៊ីនទេ (${ytStatus.error || "not found"})។ សូមដំឡើងដោយប្រើ: winget install yt-dlp.yt-dlp ឬ pip install -U yt-dlp`
@@ -684,23 +737,19 @@ async function startDownloadJob({
   const stagingDir = path.join(resolvedFolder.targetDir, `_ytdlp_tmp_${jobId}`);
   await fsp.mkdir(stagingDir, { recursive: true });
 
-  const normalizedCookieMode = String(cookieMode || "auto").trim().toLowerCase();
   const effectiveCookie = resolveEffectiveCookieConfig({
     platform: urlCheck.platform,
-    cookieMode: normalizedCookieMode,
-    cookieBrowser,
     cookieFilePath,
+    baseDir: resolvedFolder.baseDir,
   });
 
-  const outputTemplate = path.join(stagingDir, "%(title)s.%(ext)s");
+  const outputTemplate = path.join(stagingDir, "%(title)s [%(id)s].%(ext)s");
   const args = buildYtDlpArgs({
     url: urlCheck.url,
     outputTemplate,
-    subLangMode,
-    cookieMode: effectiveCookie.mode,
-    cookieBrowser: effectiveCookie.cookieBrowser,
     cookieFilePath: effectiveCookie.cookieFilePath,
     platform: urlCheck.platform,
+    baseDir: resolvedFolder.baseDir,
   });
 
   const job = {
@@ -708,12 +757,12 @@ async function startDownloadJob({
     status: "running",
     stage: "កំពុងចាប់ផ្តើម yt-dlp...",
     progress: 1,
+    currentStreamType: "unknown",
+    transferStats: null,
     url: urlCheck.url,
     platform: urlCheck.platform,
     folderName: resolvedFolder.folderName,
     targetDir: resolvedFolder.targetDir,
-    subLangMode: String(subLangMode || "auto").toLowerCase(),
-    cookieMode: normalizedCookieMode,
     currentItem: 1,
     totalItems: 1,
     startedAt: Date.now(),
@@ -728,15 +777,9 @@ async function startDownloadJob({
   downloadJobs.set(jobId, job);
   pruneOldJobs();
 
-  appendJobLog(job, `🚀 ចាប់ផ្តើមទាញយក (${urlCheck.platform.toUpperCase()}) → ${resolvedFolder.targetDir}`);
-  if (effectiveCookie.mode === "browser") {
-    appendJobLog(job, `🍪 ប្រើ Cookies ពី Browser: ${effectiveCookie.cookieBrowser}`);
-  } else if (effectiveCookie.mode === "file" && effectiveCookie.cookieFilePath) {
-    appendJobLog(job, `🍪 ប្រើ Cookies file អូតូ: ${effectiveCookie.cookieFilePath}`);
-  } else if (urlCheck.platform === "bilibili") {
-    appendJobLog(job, `ℹ️ BiliBili មិនទាន់មាន cookies.txt — បន្តទាញយកធម្មតា`);
-  } else {
-    appendJobLog(job, `✨ YouTube Auto Mode (មិនត្រូវការ Cookies)`);
+  appendJobLog(job, `🚀 ចាប់ផ្តើមទាញយក 1080p MP4 + .srt ចិន (${urlCheck.platform.toUpperCase()}) → ${resolvedFolder.targetDir}`);
+  if (effectiveCookie.mode === "file" && effectiveCookie.cookieFilePath) {
+    appendJobLog(job, `🍪 BiliBili cookies: ${path.basename(effectiveCookie.cookieFilePath)}`);
   }
 
   const proc = spawn(ytStatus.binaryPath, args, {
@@ -755,18 +798,15 @@ async function startDownloadJob({
     label: `yt-dlp:${resolvedFolder.folderName}`,
   });
 
-  const handleOutputChunk = (chunk) => {
-    const lines = chunk.toString("utf8").split(/\r?\n/);
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      parseYtDlpProgressLine(line, job);
-      appendJobLog(job, line);
-    }
+  const onLine = (line) => {
+    parseYtDlpProgressLine(line, job);
+    appendJobLog(job, line);
   };
+  const stdoutHandler = createLineBufferHandler(onLine);
+  const stderrHandler = createLineBufferHandler(onLine);
 
-  proc.stdout.on("data", handleOutputChunk);
-  proc.stderr.on("data", handleOutputChunk);
+  proc.stdout.on("data", (chunk) => stdoutHandler.push(chunk));
+  proc.stderr.on("data", (chunk) => stderrHandler.push(chunk));
 
   proc.on("error", async (err) => {
     if (job.cancelled) return;
@@ -779,6 +819,9 @@ async function startDownloadJob({
   });
 
   proc.on("close", async (code) => {
+    stdoutHandler.flush();
+    stderrHandler.flush();
+
     if (job.cancelled) {
       job.status = "cancelled";
       job.stage = "បានបញ្ឈប់ (Cancelled)";
@@ -793,12 +836,7 @@ async function startDownloadJob({
       const lastErrLine =
         [...job.logs].reverse().find((l) => /error:/i.test(l.text))?.text ||
         `yt-dlp exited with code ${code}`;
-      if (/DPAPI/i.test(lastErrLine)) {
-        job.error = "Chrome/Edge លើ Windows ជាប់ DPAPI encryption — សូមជ្រើស Auto (YouTube) ឬ Upload cookies.txt (BiliBili) ជំនួសវិញ";
-        appendJobLog(job, `💡 ${job.error}`);
-      } else {
-        job.error = lastErrLine;
-      }
+      job.error = lastErrLine;
       job.stage = "ទាញយកបរាជ័យ";
       job.finishedAt = Date.now();
       appendJobLog(job, `❌ yt-dlp បញ្ចប់ដោយកូដកំហុស ${code}`);
@@ -807,12 +845,11 @@ async function startDownloadJob({
     }
 
     try {
-      job.stage = "កំពុងរៀបចំចូល Folder និង Auto-rename .srt...";
+      job.stage = "កំពុងរក្សាទុកចូល Folder...";
       job.progress = 92;
       const saved = await finalizeStagedDownloadsToFolder({
         stagingDir,
         targetDir: resolvedFolder.targetDir,
-        subLangMode: job.subLangMode,
         onLog: (msg) => appendJobLog(job, msg),
       });
 
@@ -824,8 +861,8 @@ async function startDownloadJob({
         job.results = saved;
         job.progress = 100;
         job.status = "completed";
-        const srtCount = saved.filter((r) => r.hasSrt).length;
-        job.stage = `រួចរាល់! រក្សាទុកក្នុង ${resolvedFolder.targetDir} (${saved.length} .mp4 • ${srtCount} .srt)`;
+        const totalSrts = saved.reduce((sum, r) => sum + (r.srtFiles?.length || 0), 0);
+        job.stage = `រួចរាល់! រក្សាទុកក្នុង ${resolvedFolder.targetDir} (${saved.length} .mp4 • ${totalSrts} .srt)`;
         appendJobLog(job, `🎉 ${job.stage}`);
       }
     } catch (importErr) {
@@ -855,43 +892,38 @@ function listDownloadJobs() {
 function cancelDownloadJob(jobId) {
   const job = downloadJobs.get(String(jobId || ""));
   if (!job) return null;
-  if (job.status === "running") {
+  if (job.status === "running" && !job.cancelled) {
     job.cancelled = true;
-    killProcessesByJob(job.id);
-    job.status = "cancelled";
     job.stage = "កំពុងបញ្ឈប់...";
-    job.finishedAt = Date.now();
+    killProcessesByJob(job.id);
   }
   return serializeJob(job);
-}
-
-function isSafeCookiesFilePath(candidatePath) {
-  if (!candidatePath) return false;
-  return isSafeUploadPath(candidatePath, uploadsDir);
 }
 
 module.exports = {
   DEFAULT_DOWNLOAD_BASE_DIR,
   UNIFIED_VIDEO_FORMAT,
-  SUB_LANG_MAP,
+  CHINESE_SUB_LANGS,
   getDownloadBaseDir,
   getCookiesStorageDir,
   sanitizeFolderName,
   resolveSafeTargetFolder,
   listDownloadSeriesFolders,
   findDefaultCookiesFile,
+  isSafeCookiesFilePath,
   resolveEffectiveCookieConfig,
   validateDownloadUrl,
-  resolveSubLangsArg,
   resolveYtDlpBinary,
   checkYtDlpStatus,
   buildYtDlpArgs,
   scoreSubtitleLangCode,
-  autoRenameSubtitlesForVideo,
+  appendJobLog,
+  parseYtDlpProgressLine,
+  createLineBufferHandler,
+  moveFileSafe,
   finalizeStagedDownloadsToFolder,
   startDownloadJob,
   getDownloadJob,
   listDownloadJobs,
   cancelDownloadJob,
-  isSafeCookiesFilePath,
 };

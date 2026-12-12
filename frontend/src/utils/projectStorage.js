@@ -1,7 +1,7 @@
 import { SCHEMA_VERSION } from './timestampUtils.js';
 import { mergeSegmentSpeedAudioResult, isAudioUrlForEpisodeScope } from './audioSyncUtils.js';
 import { syncSeriesApi, deleteEpisodeApi, persistTimelineOperationApi } from '../services/api.js';
-import { stripLogoSettings, stripCustomizeSettings } from './logoSettingsStorage.js';
+import { stripLogoSettings } from './logoSettingsStorage.js';
 import {
   normalizeVoiceSettings,
   isSegmentMuted,
@@ -1035,8 +1035,18 @@ function trimSegmentForStorage(s) {
     ...(s.rawAudioPath ? { rawAudioPath: s.rawAudioPath } : {}),
     ...(s.rawAudioFile ? { rawAudioFile: s.rawAudioFile } : {}),
     ...(typeof s.rawDurationSec === 'number' ? { rawDurationSec: s.rawDurationSec } : {}),
+    ...(typeof s.naturalAudioDuration === 'number' ? { naturalAudioDuration: s.naturalAudioDuration } : {}),
+    ...(s.autoStretch !== undefined ? { autoStretch: Boolean(s.autoStretch) } : {}),
+    ...(s.autoFitted !== undefined ? { autoFitted: Boolean(s.autoFitted) } : {}),
+    ...(s.autoStretched !== undefined ? { autoStretched: Boolean(s.autoStretched) } : {}),
     ...(s.actualVoiceId ? { actualVoiceId: s.actualVoiceId } : {}),
     ...(s.rawVoiceId ? { rawVoiceId: s.rawVoiceId } : {}),
+    ...(s.voiceAudioVariants && typeof s.voiceAudioVariants === 'object' && Object.keys(s.voiceAudioVariants).length > 0
+      ? { voiceAudioVariants: s.voiceAudioVariants }
+      : {}),
+    ...(s.deliveryVariants && typeof s.deliveryVariants === 'object' && Object.keys(s.deliveryVariants).length > 0
+      ? { deliveryVariants: s.deliveryVariants }
+      : {}),
   };
 }
 
@@ -1292,7 +1302,7 @@ export function saveSeriesList(seriesList) {
         cachedRawSeriesString = serializedUltra;
         cachedSeriesList = sanitizeAndHealSeriesList(ultraCompact);
         console.log('[Storage] ✅ Ultra-compact series list saved cleanly to localStorage.');
-      } catch (innerErr) {
+      } catch (_innerErr) {
         console.warn('[Storage] Could not write to localStorage; server truth is safely active on disk.');
       }
     } else {
