@@ -483,6 +483,29 @@ export default function EpisodeTranslateProgressCard({
                   )}
                 </button>
               )}
+              {isDone && (activeJob?.finalResult?.step1Timing || activeJob?.finalResult?.pipelineMeta?.step1Timing) && (() => {
+                const t = activeJob?.finalResult?.step1Timing || activeJob?.finalResult?.pipelineMeta?.step1Timing;
+                return (
+                  <span
+                    data-testid="step1-timing-badge"
+                    style={{
+                      fontSize: '10px',
+                      fontWeight: 700,
+                      fontFamily: 'var(--font-mono)',
+                      padding: '1px 5px',
+                      borderRadius: 4,
+                      background: t.mode === 'fast' ? 'rgba(234, 179, 8, 0.18)' : 'rgba(168, 85, 247, 0.18)',
+                      border: t.mode === 'fast' ? '1px solid rgba(250, 204, 21, 0.45)' : '1px solid rgba(192, 132, 252, 0.45)',
+                      color: t.mode === 'fast' ? '#FEF08A' : '#E9D5FF',
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0,
+                    }}
+                    title={`OCR ${t.stages?.ocrSec ?? 0}s · ASR ${t.stages?.asrSec ?? 0}s · Acoustic ${t.stages?.acousticSec ?? 0}s · SpkID ${t.stages?.speakerIdSec ?? 0}s · Trans ${t.stages?.translateSec ?? 0}s · Calls ${t.geminiCalls ?? 0} · Retries ${t.retryCount ?? 0}`}
+                  >
+                    {t.modeLabel || (t.mode === 'fast' ? 'Script Fast' : 'Script Full')} · {Number(t.totalSec || 0).toFixed(1)}s
+                  </span>
+                );
+              })()}
               <span style={{
                 fontSize: '12px',
                 fontWeight: 800,

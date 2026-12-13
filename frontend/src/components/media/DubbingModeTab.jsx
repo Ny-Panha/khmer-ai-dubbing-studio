@@ -50,12 +50,23 @@ export default function DubbingModeTab({
   activeSeries = null,
   activeEpisode = null,
 }) {
-  const [generationMode, setGenerationMode] = useState(
-    activeEpisode?.generationMode ||
-    activeEpisode?.scriptData?.generationMode ||
-    scriptData?.generationMode ||
-    'standard'
-  );
+  const [generationMode, setGenerationMode] = useState(() => {
+    const saved = typeof window !== 'undefined' ? window.localStorage.getItem('dragondub_pipeline_mode') : null;
+    if (saved && ['standard', 'fast_ocr', 'ocr_only'].includes(saved)) return saved;
+    return (
+      activeEpisode?.generationMode ||
+      activeEpisode?.scriptData?.generationMode ||
+      scriptData?.generationMode ||
+      'standard'
+    );
+  });
+
+  const selectGenerationMode = (nextMode) => {
+    setGenerationMode(nextMode);
+    try {
+      if (typeof window !== 'undefined') window.localStorage.setItem('dragondub_pipeline_mode', nextMode);
+    } catch (_) {}
+  };
 
   const [narratorGender, setNarratorGender] = useState('male');
   const [selectedGenre, setSelectedGenre] = useState(() =>
@@ -895,12 +906,12 @@ export default function DubbingModeTab({
                   transition: 'all 0.15s ease',
                   textAlign: 'left',
                 }}
-                title="រត់ពេញ 10-Step (OCR + SenseVoice ASR + Reconcile + តួអង្គ/ភេទ + បកប្រែខ្មែរ + Save .SRT)"
+                title="Script Full: 1) OCR Subtitle 2) ASR 3) Speaker ID 4) Acoustic → បកប្រែខ្មែរ"
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '11.5px', fontWeight: 700, color: generationMode === 'standard' ? '#c084fc' : '#e2e8f0' }}>
                     <Layers size={13} />
-                    <span>10-Step Full</span>
+                    <span>Script Full</span>
                   </span>
                   {generationMode === 'standard' && <Check size={13} color="#c084fc" />}
                 </div>
@@ -919,14 +930,14 @@ export default function DubbingModeTab({
                     border: generationMode === 'standard' ? '1px solid rgba(168, 85, 247, 0.35)' : '1px solid rgba(255, 255, 255, 0.08)',
                   }}
                 >
-                  OCR + ASR + Reconcile + បកប្រែខ្មែរ
+                  OCR + ASR + Speaker ID + Acoustic
                 </div>
               </button>
 
               <button
                 type="button"
                 data-testid="fast-ocr-toggle"
-                onClick={() => setGenerationMode('fast_ocr')}
+                onClick={() => selectGenerationMode('fast_ocr')}
                 style={{
                   padding: '7px 10px',
                   borderRadius: 6,
@@ -943,7 +954,7 @@ export default function DubbingModeTab({
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '11.5px', fontWeight: 700, color: generationMode === 'fast_ocr' ? '#eab308' : '#e2e8f0' }}>
                     <Zap size={13} />
-                    <span>Fast OCR Mode</span>
+                    <span>Script Fast</span>
                   </span>
                   {generationMode === 'fast_ocr' && <Check size={13} color="#eab308" />}
                 </div>
@@ -962,7 +973,7 @@ export default function DubbingModeTab({
                     border: generationMode === 'fast_ocr' ? '1px solid rgba(234, 179, 8, 0.35)' : '1px solid rgba(255, 255, 255, 0.08)',
                   }}
                 >
-                  OCR + Visual Speaker Gender + Direct Translate
+                  OCR + Speaker ID + Acoustic (គ្មាន ASR)
                 </div>
               </button>
 
@@ -1594,7 +1605,81 @@ export default function DubbingModeTab({
           </div>
         )}
 
-        {/* Generate Button */}
+        {/* Generate Button(s): Step 1 Two Buttons (Script Full + Script Fast) */}
+        {!isThisEpisodeGeneratingScript && dubbingMode === 'dialogue' && generationMode !== 'ocr_only' ? (
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <button
+              type="button"
+              data-testid="studio-btn-script-full"
+              data-last-used={generationMode === 'standard' ? 'true' : 'false'}
+              onClick={() => {
+                if (!selectedVideo) return;
+                selectGenerationMode('standard');
+                if (hasExistingScript) {
+                  setShowConfirmRetranslate(true);
+                  return;
+                }
+                handleTriggerScript({ narratorGender, genre: selectedGenre, generationMode: 'standard', customPrompt: effectiveDirectionPrompt });
+              }}
+              disabled={!selectedVideo}
+              style={{
+                minHeight: 40,
+                padding: '9px 12px',
+                borderRadius: 'var(--radius-sm)',
+                fontWeight: 700,
+                fontSize: '12px',
+                background: generationMode === 'standard' ? 'rgba(168, 85, 247, 0.28)' : 'rgba(168, 85, 247, 0.12)',
+                border: generationMode === 'standard' ? '1.5px solid rgba(192, 132, 252, 0.9)' : '1px solid rgba(168, 85, 247, 0.4)',
+                color: generationMode === 'standard' ? '#F3E8FF' : '#C4B5FD',
+                cursor: !selectedVideo ? 'not-allowed' : 'pointer',
+                opacity: !selectedVideo ? 0.5 : 1,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+              }}
+              title="Script Full: 1) OCR Subtitle 2) ASR 3) Speaker ID 4) Acoustic → បកប្រែខ្មែរ"
+            >
+              <Layers size={14} />
+              <span>Script Full</span>
+            </button>
+            <button
+              type="button"
+              data-testid="studio-btn-script-fast"
+              data-last-used={generationMode === 'fast_ocr' ? 'true' : 'false'}
+              onClick={() => {
+                if (!selectedVideo) return;
+                selectGenerationMode('fast_ocr');
+                if (hasExistingScript) {
+                  setShowConfirmRetranslate(true);
+                  return;
+                }
+                handleTriggerScript({ narratorGender, genre: selectedGenre, generationMode: 'fast_ocr', customPrompt: effectiveDirectionPrompt });
+              }}
+              disabled={!selectedVideo}
+              style={{
+                minHeight: 40,
+                padding: '9px 12px',
+                borderRadius: 'var(--radius-sm)',
+                fontWeight: 700,
+                fontSize: '12px',
+                background: generationMode === 'fast_ocr' ? 'rgba(234, 179, 8, 0.26)' : 'rgba(234, 179, 8, 0.10)',
+                border: generationMode === 'fast_ocr' ? '1.5px solid rgba(250, 204, 21, 0.9)' : '1px solid rgba(234, 179, 8, 0.4)',
+                color: generationMode === 'fast_ocr' ? '#FEF9C3' : '#FDE047',
+                cursor: !selectedVideo ? 'not-allowed' : 'pointer',
+                opacity: !selectedVideo ? 0.5 : 1,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 6,
+              }}
+              title="Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ"
+            >
+              <Zap size={14} />
+              <span>Script Fast</span>
+            </button>
+          </div>
+        ) : (
         <button
           type="button"
           onClick={() => {
@@ -1631,16 +1716,13 @@ export default function DubbingModeTab({
                 <span>
                   {generationMode === 'ocr_only'
                     ? 'ចាប់ Subtitle ចិន (.SRT Only · Skip Translate)'
-                    : (dubbingMode === 'dialogue'
-                      ? (generationMode === 'fast_ocr'
-                        ? 'បកប្រែ Script សន្ទនា Fast OCR (Generate)'
-                        : 'បកប្រែ Script 10-Step Full (OCR+ASR+ប្រែខ្មែរ)')
-                      : 'បង្កើត Script សម្រាយរឿង (Generate)')}
+                    : 'បង្កើត Script សម្រាយរឿង (Generate)'}
                 </span>
               </>
             )}
           </div>
         </button>
+        )}
 
         {activeEpisode && (
           <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>

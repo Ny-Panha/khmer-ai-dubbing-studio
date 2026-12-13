@@ -27,6 +27,7 @@ export default function BatchQueueSection({
   const keyThemeCount = Object.keys(KEY_THEMES).length;
   const {
     pipelineMode,
+    setPipelineMode,
     dubbingMode,
     genre,
     narratorGender,
@@ -149,6 +150,7 @@ export default function BatchQueueSection({
         episodes={episodes}
         selectedEpIds={selectedEpIds}
         setupOptions={{ pipelineMode, dubbingMode, genre, narratorGender, customDirection, separationPreset, translationProvider }}
+        onPipelineModeChange={setPipelineMode}
         separationPreset={separationPreset}
         onSeparationPresetChange={setSeparationPreset}
         cardStageView={cardStageView}
@@ -165,9 +167,6 @@ export default function BatchQueueSection({
         onSelectStageView={handleToggleSidebarStageView}
         onExitStageFocus={handleExitStageFocus}
         openStudioDialog={openStudioDialog}
-        isBatchRescanningGender={demucsPipeline.isBatchRescanningGender}
-        onBatchRescanGender={demucsPipeline.handleBatchRescanGender1By1}
-        onStopBatchRescanGender={demucsPipeline.handleStopBatchRescanGender}
       />
 
       {activeSeriesRepairJobs.length > 0 && (
@@ -238,6 +237,7 @@ export default function BatchQueueSection({
                 keyThemeCount={keyThemeCount}
                 cardStageView={cardStageView}
                 pipelineMode={pipelineMode}
+                onPipelineModeChange={setPipelineMode}
                 separationPreset={separationPreset}
                 runnerStates={runnerStates}
                 runnerLiveStats={runnerLiveStats}
@@ -253,7 +253,6 @@ export default function BatchQueueSection({
                 completedTtsEpIds={batchFields.completedTtsEpIds}
                 completedDemucsEpIds={batchFields.completedDemucsEpIds}
                 runningPipelineEpIds={batchFields.runningPipelineEpIds}
-                rescanningEpisodeIds={batchFields.rescanningEpisodeIds}
                 isBatchExecutionActive={isBatchExecutionActive}
                 isSelectionLocked={isActiveStageSelectionLocked}
                 isEpisodeFullyDone={isEpisodeFullyDone}
@@ -267,7 +266,6 @@ export default function BatchQueueSection({
                 handleKillDemucs={demucsPipeline.handleKillDemucs}
                 handleRetryEpisode={translateRepair.handleRetryEpisode}
                 handleRepairBrokenSegments={translateRepair.handleRepairBrokenSegments}
-                handleRescanEpisodeGender={demucsPipeline.handleRescanEpisodeGender}
                 handleBatchGenerateTTS={ttsRunner.handleBatchGenerateTTS}
                 handleBatchDemucsSeparation={demucsPipeline.handleBatchDemucsSeparation}
                 openStudioDialog={openStudioDialog}
