@@ -53,6 +53,7 @@ function BatchEpisodeCard({
   keyThemeCount,
   cardStageView,
   pipelineMode = 'standard',
+  onPipelineModeChange = null,
   separationPreset = null,
   runnerStates,
   runnerLiveStats,
@@ -68,7 +69,6 @@ function BatchEpisodeCard({
   completedTtsEpIds,
   completedDemucsEpIds,
   runningPipelineEpIds,
-  rescanningEpisodeIds,
   isBatchExecutionActive,
   isSelectionLocked = false,
   isEpisodeFullyDone,
@@ -82,7 +82,6 @@ function BatchEpisodeCard({
   handleKillDemucs,
   handleRetryEpisode,
   handleRepairBrokenSegments,
-  handleRescanEpisodeGender,
   handleBatchGenerateTTS,
   handleBatchDemucsSeparation,
   openStudioDialog,
@@ -173,7 +172,12 @@ function BatchEpisodeCard({
   const keyTheme = KEY_THEMES[((assignedKeyNum - 1) % keyThemeCount) + 1] || KEY_THEMES[1];
   const segmentCount = getEpisodeSegmentCount(ep);
   const { maleCueCount, femaleCueCount } = getEpisodeGenderCounts(ep);
-  const isRescanningGender = rescanningEpisodeIds.has(ep.id);
+  const step1Timing =
+    ep.scriptData?.step1Timing ||
+    ep.scriptData?.pipelineMeta?.step1Timing ||
+    activeJob?.finalResult?.step1Timing ||
+    activeJob?.finalResult?.pipelineMeta?.step1Timing ||
+    null;
   const epBrokenScan = getEpisodeBrokenSummary(ep);
   const isFullyDone = isEpisodeFullyDone(ep);
   const isAudioReady = checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats);
@@ -663,13 +667,15 @@ function BatchEpisodeCard({
                               ? 'OpenAI GPT បកប្រែរួច 100%'
                               : ((isChatGptTranslated || isImportedKhmer)
                                 ? 'Import SRT រួច 100%'
-                                : 'Gemini បកប្រែរួច 100%'))))
+                                : (step1Timing?.totalSec
+                                  ? `${step1Timing.modeLabel || (step1Timing.mode === 'fast' ? 'Script Fast' : 'Script Full')} • ${Number(step1Timing.totalSec).toFixed(1)}s`
+                                  : 'Gemini បកប្រែរួច 100%')))))
                         : (hasVideo
                           ? (isOcrOnlyModeSelected
                             ? 'មិនទាន់មាន .SRT'
                             : (pipelineMode === 'fast_ocr'
-                              ? 'Fast OCR • មិនទាន់មាន Script'
-                              : '10-Step (OCR+ASR+ប្រែខ្មែរ)'))
+                              ? 'Script Fast (គ្មាន ASR) • មិនទាន់មាន Script'
+                              : 'Script Full (OCR+ASR+Spk+Acoustic)'))
                           : 'មិនទាន់មានវីដេអូ')}
                     </div>
                   </div>
@@ -677,25 +683,78 @@ function BatchEpisodeCard({
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0, marginLeft: 'auto' }}>
                   {!hasScript ? (
-                    <button
-                      type="button"
-                      disabled={!hasVideo || isStartingBatch}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        executeBatchTranslateEnqueue([ep], { force: false });
-                      }}
-                      style={{
-                        ...ROW_ACTION_BTN,
-                        background: hasVideo
-                          ? (isOcrOnlyModeSelected ? 'rgba(16, 185, 129, 0.22)' : 'var(--primary-accent)')
-                          : 'var(--bg-elevated-panel)',
-                        border: hasVideo && isOcrOnlyModeSelected ? '1px solid rgba(52, 211, 153, 0.55)' : 'none',
-                        color: hasVideo ? (isOcrOnlyModeSelected ? '#6EE7B7' : '#0A0C10') : 'var(--text-dim)',
-                        cursor: (!hasVideo || isStartingBatch) ? 'not-allowed' : 'pointer',
-                      }}
-                    >
-                      <span>{isOcrOnlyModeSelected ? 'ចាប់ .SRT' : (pipelineMode === 'fast_ocr' ? 'បកប្រែ' : 'បកប្រែ 10-Step')}</span>
-                    </button>
+                    isOcrOnlyModeSelected ? (
+                      <button
+                        type="button"
+                        disabled={!hasVideo || isStartingBatch}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          executeBatchTranslateEnqueue([ep], { force: false, pipelineModeOverride: 'ocr_only' });
+                        }}
+                        style={{
+                          ...ROW_ACTION_BTN,
+                          background: hasVideo ? 'rgba(16, 185, 129, 0.22)' : 'var(--bg-elevated-panel)',
+                          border: hasVideo ? '1px solid rgba(52, 211, 153, 0.55)' : 'none',
+                          color: hasVideo ? '#6EE7B7' : 'var(--text-dim)',
+                          cursor: (!hasVideo || isStartingBatch) ? 'not-allowed' : 'pointer',
+                        }}
+                      >
+                        <span>ចាប់ .SRT</span>
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="ep-btn-script-full"
+                          data-last-used={pipelineMode === 'standard' ? 'true' : 'false'}
+                          disabled={!hasVideo || isStartingBatch}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPipelineModeChange?.('standard');
+                            executeBatchTranslateEnqueue([ep], { force: false, pipelineModeOverride: 'standard' });
+                          }}
+                          title="Script Full: 1) OCR Subtitle 2) ASR 3) Speaker ID 4) Acoustic → បកប្រែខ្មែរ"
+                          style={{
+                            ...ROW_ACTION_BTN,
+                            background: !hasVideo
+                              ? 'var(--bg-elevated-panel)'
+                              : (pipelineMode === 'standard' ? 'rgba(168, 85, 247, 0.28)' : 'rgba(168, 85, 247, 0.10)'),
+                            border: !hasVideo
+                              ? '1px solid var(--border-subtle)'
+                              : (pipelineMode === 'standard' ? '1.5px solid rgba(192, 132, 252, 0.85)' : '1px solid rgba(168, 85, 247, 0.35)'),
+                            color: !hasVideo ? 'var(--text-dim)' : (pipelineMode === 'standard' ? '#F3E8FF' : '#C4B5FD'),
+                            cursor: (!hasVideo || isStartingBatch) ? 'not-allowed' : 'pointer',
+                          }}
+                        >
+                          <span>Script Full</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="ep-btn-script-fast"
+                          data-last-used={pipelineMode === 'fast_ocr' ? 'true' : 'false'}
+                          disabled={!hasVideo || isStartingBatch}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPipelineModeChange?.('fast_ocr');
+                            executeBatchTranslateEnqueue([ep], { force: false, pipelineModeOverride: 'fast_ocr' });
+                          }}
+                          title="Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ"
+                          style={{
+                            ...ROW_ACTION_BTN,
+                            background: !hasVideo
+                              ? 'var(--bg-elevated-panel)'
+                              : (pipelineMode === 'fast_ocr' ? 'rgba(234, 179, 8, 0.26)' : 'rgba(234, 179, 8, 0.09)'),
+                            border: !hasVideo
+                              ? '1px solid var(--border-subtle)'
+                              : (pipelineMode === 'fast_ocr' ? '1.5px solid rgba(250, 204, 21, 0.85)' : '1px solid rgba(234, 179, 8, 0.35)'),
+                            color: !hasVideo ? 'var(--text-dim)' : (pipelineMode === 'fast_ocr' ? '#FEF9C3' : '#FDE047'),
+                            cursor: (!hasVideo || isStartingBatch) ? 'not-allowed' : 'pointer',
+                          }}
+                        >
+                          <span>Script Fast</span>
+                        </button>
+                      </>
+                    )
                   ) : (
                     <>
                       {!isOcrOnlyPending && epBrokenScan.textBrokenCount > 0 && (
@@ -717,27 +776,6 @@ function BatchEpisodeCard({
                         >
                           <Wrench size={11} />
                           <span>ជួសជុល ({epBrokenScan.textBrokenCount})</span>
-                        </button>
-                      )}
-                      {hasScript && segmentCount > 5 && femaleCueCount === 0 && (
-                        <button
-                          type="button"
-                          disabled={isRescanningGender || isBatchExecutionActive}
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            await handleRescanEpisodeGender(ep);
-                          }}
-                          title="ស្កេនបែងចែកសំឡេង ប្រុស/ស្រី ឡើងវិញ"
-                          style={{
-                            ...ROW_ACTION_BTN,
-                            background: 'var(--bg-elevated-panel)',
-                            border: '1px solid var(--border-subtle)',
-                            color: '#F472B6',
-                            cursor: isRescanningGender ? 'not-allowed' : 'pointer',
-                          }}
-                        >
-                          {isRescanningGender ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}
-                          <span>ស្កេនភេទ</span>
                         </button>
                       )}
                       <button

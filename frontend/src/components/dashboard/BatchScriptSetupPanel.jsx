@@ -132,7 +132,7 @@ function BatchScriptSetupPanel({
               type="button"
               data-testid="quick-pipeline-standard"
               onClick={() => setPipelineMode('standard')}
-              title="រត់ពេញ 10-Step (OCR + SenseVoice ASR + Reconcile + បកប្រែខ្មែរ + Save .SRT)"
+              title="Script Full: 1) OCR Subtitle 2) ASR 3) Speaker ID 4) Acoustic → បកប្រែខ្មែរ"
               style={{
                 padding: '4px 6px',
                 borderRadius: 6,
@@ -151,13 +151,13 @@ function BatchScriptSetupPanel({
               }}
             >
               <Layers size={11} />
-              <span>10-Step Full</span>
+              <span>Script Full</span>
             </button>
             <button
               type="button"
               data-testid="quick-pipeline-fast-ocr"
               onClick={() => setPipelineMode('fast_ocr')}
-              title="Fast OCR (OCR + Visual Speaker Gender + Direct Translate)"
+              title="Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ"
               style={{
                 padding: '4px 6px',
                 borderRadius: 6,
@@ -176,7 +176,7 @@ function BatchScriptSetupPanel({
               }}
             >
               <Zap size={11} />
-              <span>Fast OCR</span>
+              <span>Script Fast</span>
             </button>
             <button
               type="button"

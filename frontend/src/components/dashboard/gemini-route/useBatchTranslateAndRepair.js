@@ -176,11 +176,11 @@ export function useBatchTranslateAndRepair({
     refreshEpisodeIfOriginActive,
   });
 
-  const buildPayload = (ep, targetSeriesId, force) =>
+  const buildPayload = (ep, targetSeriesId, force, pipelineModeOverride = null) =>
     buildGenerationJobPayload({
       ep,
       seriesId: targetSeriesId,
-      pipelineMode,
+      pipelineMode: pipelineModeOverride || pipelineMode,
       dubbingMode,
       recapStyle,
       customDirection,
@@ -208,7 +208,10 @@ export function useBatchTranslateAndRepair({
     }
   };
 
-  const executeBatchTranslateEnqueue = async (episodesToTranslate, { force = false, skippedScriptedCount = 0 } = {}) => {
+  const executeBatchTranslateEnqueue = async (
+    episodesToTranslate,
+    { force = false, skippedScriptedCount = 0, pipelineModeOverride = null } = {}
+  ) => {
     try {
       setIsStartingBatch(true);
       setBatchError(null);
@@ -229,7 +232,7 @@ export function useBatchTranslateAndRepair({
       const results = await Promise.allSettled(
         episodesToProcess.map(async (rawEp) => {
           const ep = await hydrateModalEpisodeIfSummary(batchTargetSeriesId, rawEp, { needVideo: true });
-          return startGenerationJob(buildPayload(ep, batchTargetSeriesId, force));
+          return startGenerationJob(buildPayload(ep, batchTargetSeriesId, force, pipelineModeOverride));
         })
       );
 

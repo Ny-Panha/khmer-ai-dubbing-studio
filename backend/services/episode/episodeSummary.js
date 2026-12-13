@@ -389,7 +389,14 @@ function buildEpisodeSummary(ep) {
     isSummary: true,
     summaryStats,
     scriptData: ep.scriptData
-      ? { totalSegments: segments.length, updatedAt: ep.scriptData.updatedAt || 0 }
+      ? {
+          totalSegments: segments.length,
+          updatedAt: ep.scriptData.updatedAt || 0,
+          ...(ep.scriptData.generationMode ? { generationMode: ep.scriptData.generationMode } : {}),
+          ...(ep.scriptData.step1Timing || ep.scriptData.pipelineMeta?.step1Timing
+            ? { step1Timing: ep.scriptData.step1Timing || ep.scriptData.pipelineMeta.step1Timing }
+            : {}),
+        }
       : null,
   };
 }

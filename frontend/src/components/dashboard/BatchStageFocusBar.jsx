@@ -168,6 +168,7 @@ export default function BatchStageFocusBar({
   episodes = [],
   selectedEpIds = null,
   setupOptions = {},
+  onPipelineModeChange = null,
   separationPreset = 'turbo',
   onSeparationPresetChange = null,
   cardStageView = 'all',
@@ -184,9 +185,6 @@ export default function BatchStageFocusBar({
   onSelectStageView,
   onExitStageFocus,
   openStudioDialog = null,
-  isBatchRescanningGender = false,
-  onBatchRescanGender = null,
-  onStopBatchRescanGender = null,
 }) {
   const activeDemucsPreset = separationPreset || 'turbo';
   const normalizedStage = normalizeBatchStageKey(cardStageView);
@@ -247,16 +245,6 @@ export default function BatchStageFocusBar({
   const isVoiceRunning = runnerStates?.voice?.status === 'running';
   const isAutoFitRunning = runnerStates?.autofit?.status === 'running';
   const isCleanBgmRunning = runnerStates?.clean_bgm?.status === 'running';
-  const isGenderScanBlocked = Boolean(
-    isBatchRescanningGender ||
-    isActiveStageSelectionLocked ||
-    isAllRunning ||
-    isTranslateRunning ||
-    isRepairRunning ||
-    isVoiceRunning ||
-    isAutoFitRunning
-  );
-  const rescanGenderDisabled = !actionTargets.canRedo || isGenderScanBlocked;
 
   const triggerSequentialWithDialogFallback = async (stepKey, targetEps, opts) => {
     const res = await runSequentialStep(stepKey, targetEps, opts).catch((err) => ({
@@ -359,7 +347,16 @@ export default function BatchStageFocusBar({
     }
   };
 
-  const handleRunTranslatePending = async () => {
+  const handleRunTranslatePending = async (modeOverride = null) => {
+    const resolvedMode = modeOverride || effectiveSetupOptions.pipelineMode || 'standard';
+    if (modeOverride && typeof onPipelineModeChange === 'function') {
+      onPipelineModeChange(modeOverride);
+    }
+    const runOpts = {
+      ...effectiveSetupOptions,
+      pipelineMode: resolvedMode,
+      generationMode: resolvedMode,
+    };
     const unscripted = actionTargets.runUnscriptedTargets;
     const broken = actionTargets.runBrokenTextTargets;
     const scopeEps = actionTargets.hasSelection ? actionTargets.selectedEpisodes : episodes;
@@ -387,11 +384,11 @@ export default function BatchStageFocusBar({
           cancelLabel: 'បោះបង់',
         });
         if (confirmed && hasUnfinished) {
-          const { unscripted, brokenText } = partitionTranslateFallbackTargets(unfinishedSeries);
-          if (unscripted.length > 0) {
-            triggerSequentialWithDialogFallback('translate', unscripted, effectiveSetupOptions);
+          const { unscripted: fallbackUnscripted, brokenText } = partitionTranslateFallbackTargets(unfinishedSeries);
+          if (fallbackUnscripted.length > 0) {
+            triggerSequentialWithDialogFallback('translate', fallbackUnscripted, runOpts);
           } else if (brokenText.length > 0) {
-            triggerSequentialWithDialogFallback('repair', brokenText, effectiveSetupOptions);
+            triggerSequentialWithDialogFallback('repair', brokenText, runOpts);
           }
         }
       }
@@ -399,9 +396,9 @@ export default function BatchStageFocusBar({
     }
 
     if (unscripted.length > 0) {
-      triggerSequentialWithDialogFallback('translate', unscripted, effectiveSetupOptions);
+      triggerSequentialWithDialogFallback('translate', unscripted, runOpts);
     } else if (broken.length > 0) {
-      triggerSequentialWithDialogFallback('repair', broken, effectiveSetupOptions);
+      triggerSequentialWithDialogFallback('repair', broken, runOpts);
     }
   };
 
@@ -852,18 +849,37 @@ export default function BatchStageFocusBar({
                 <>
                   <button
                     type="button"
-                    data-testid="top-btn-run-translate"
-                    onClick={handleRunTranslatePending}
+                    data-testid="top-btn-script-full"
+                    data-last-used={effectiveSetupOptions.pipelineMode === 'standard' ? 'true' : 'false'}
+                    onClick={() => handleRunTranslatePending('standard')}
                     style={{
                       ...ACTION_BTN_STYLE,
-                      background: 'rgba(56, 189, 248, 0.16)',
-                      border: '1px solid rgba(56, 189, 248, 0.42)',
-                      color: '#7DD3FC',
+                      background: effectiveSetupOptions.pipelineMode === 'standard' ? 'rgba(168, 85, 247, 0.28)' : 'rgba(168, 85, 247, 0.10)',
+                      border: effectiveSetupOptions.pipelineMode === 'standard' ? '1.5px solid rgba(192, 132, 252, 0.85)' : '1px solid rgba(168, 85, 247, 0.35)',
+                      color: effectiveSetupOptions.pipelineMode === 'standard' ? '#F3E8FF' : '#C4B5FD',
+                      boxShadow: effectiveSetupOptions.pipelineMode === 'standard' ? '0 0 0 1px rgba(192, 132, 252, 0.25)' : 'none',
                     }}
-                    title={`${todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មាន .SRT / Script រួចរាល់ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់ Translate / ចាប់ .SRT លើភាគដែលមិនទាន់ធ្វើ (1-by-1)'} — ${runPendingCountTitle}`}
+                    title={`Script Full: 1) OCR Subtitle 2) ASR 3) Speaker ID 4) Acoustic → បកប្រែខ្មែរ — ${runPendingCountTitle}`}
                   >
-                    <Play size={10} fill="currentColor" />
-                    <span>{runPendingLabel}</span>
+                    <Layers size={10} />
+                    <span>{runPendingCount > 0 ? `Script Full (${runPendingCount})` : 'Script Full'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="top-btn-script-fast"
+                    data-last-used={effectiveSetupOptions.pipelineMode === 'fast_ocr' ? 'true' : 'false'}
+                    onClick={() => handleRunTranslatePending('fast_ocr')}
+                    style={{
+                      ...ACTION_BTN_STYLE,
+                      background: effectiveSetupOptions.pipelineMode === 'fast_ocr' ? 'rgba(234, 179, 8, 0.26)' : 'rgba(234, 179, 8, 0.09)',
+                      border: effectiveSetupOptions.pipelineMode === 'fast_ocr' ? '1.5px solid rgba(250, 204, 21, 0.85)' : '1px solid rgba(234, 179, 8, 0.35)',
+                      color: effectiveSetupOptions.pipelineMode === 'fast_ocr' ? '#FEF9C3' : '#FDE047',
+                      boxShadow: effectiveSetupOptions.pipelineMode === 'fast_ocr' ? '0 0 0 1px rgba(250, 204, 21, 0.25)' : 'none',
+                    }}
+                    title={`Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ — ${runPendingCountTitle}`}
+                  >
+                    <Zap size={10} />
+                    <span>{runPendingCount > 0 ? `Script Fast (${runPendingCount})` : 'Script Fast'}</span>
                   </button>
                   <button
                     type="button"
@@ -930,44 +946,6 @@ export default function BatchStageFocusBar({
                     <Wrench size={10} />
                     <span>{brokenTextCount > 0 ? `ជួសជុល (${brokenTextCount})` : 'ជួសជុល'}</span>
                   </button>
-                  {typeof onBatchRescanGender === 'function' && (
-                    isBatchRescanningGender ? (
-                      <button
-                        type="button"
-                        data-testid="top-btn-stop-rescan-gender"
-                        onClick={() => onStopBatchRescanGender?.()}
-                        style={STOP_BTN_STYLE}
-                      >
-                        <Square size={10} fill="currentColor" />
-                        <span>Stop ស្កេនភេទ</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        data-testid="top-btn-rescan-gender-batch"
-                        disabled={rescanGenderDisabled}
-                        onClick={() => onBatchRescanGender(effectiveTargetEpisodes)}
-                        style={{
-                          ...ACTION_BTN_STYLE,
-                          background: rescanGenderDisabled ? 'var(--bg-secondary-panel)' : 'rgba(244, 114, 182, 0.16)',
-                          border: rescanGenderDisabled ? '1px solid var(--border-subtle)' : '1px solid rgba(244, 114, 182, 0.45)',
-                          color: rescanGenderDisabled ? 'var(--text-dim)' : '#F9A8D4',
-                          cursor: rescanGenderDisabled ? 'not-allowed' : 'pointer',
-                          opacity: rescanGenderDisabled ? 0.5 : 1,
-                        }}
-                        title={
-                          rescanGenderDisabled
-                            ? (isGenderScanBlocked
-                              ? 'កំពុងដំណើរការ Script / សំឡេង AI — សូមរង់ចាំឱ្យចប់សិន'
-                              : redoDisabledTitle)
-                            : `ស្កេនសំឡេង ប្រុស/ស្រី 1-by-1 ដោយស្វ័យប្រវត្តិ លើ ${redoCount} ភាគដែលបានជ្រើស`
-                        }
-                      >
-                        <Sparkles size={10} />
-                        <span>{redoCount > 0 ? `ស្កេនភេទ 1-by-1 (${redoCount})` : 'ស្កេនភេទ 1-by-1'}</span>
-                      </button>
-                    )
-                  )}
                 </>
               )
             )}

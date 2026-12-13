@@ -33,7 +33,6 @@ export const SERIES_SCOPED_BATCH_DEFAULTS = Object.freeze({
   batchError: null,
   batchSuccess: null,
   batchInfo: null,
-  rescanningEpisodeIds: EMPTY_SCOPED_ID_SET,
   isGeneratingBatchTTS: false,
   activeTtsEpisodeId: null,
   activeTtsEpisodeIds: EMPTY_SCOPED_ID_SET,

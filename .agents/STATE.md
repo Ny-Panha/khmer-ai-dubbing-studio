@@ -7,10 +7,28 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-12 17:08 (UTC+7)
-- **Branch:** `main` (added automatic original laughter / non-speech vocal preservation (`skipped_non_speech` like `#69 សំឡេងសើច`) during Demucs Clean BGM Live Preview AND Final Export without ever leaking spoken Chinese dialogue or re-running Demucs)
+- **Timestamp:** 2026-12-13 19:25 (UTC+7)
+- **Branch:** `feat/step1-full-fast-no-gender-scan` (branched from `origin/main @ f855374`, `main` untouched) — removed Gender audio scan completely, reworked Step 1 into two explicit buttons (`Script Full` with ASR vs `Script Fast` with NO ASR, highlighting last-used), and added per-stage Step 1 timing proof + UI job result badges.
 
 ## Summary
+
+### 2026-12-13 19:25 — Step 1 Two-Button (`Script Full` / `Script Fast`), Timing Proof & Gender Audio Scan Removal (`feat/step1-full-fast-no-gender-scan`) ✅
+- **Removed Gender Audio Scan End-to-End:**
+  - Deleted `backend/services/episodeGenderGemini.js`, `backend/services/episodeGenderVoiceBankHydrator.js`, and `backend/tests/episode_gender_gemini_first.test.js`.
+  - Removed `POST /api/rescan-episode-gender` route from `backend/routes/scriptRoutes.js` and stripped all Gemini-audio paths from `backend/services/episodeGenderRescan.js` (retained pure acoustic pitch helper with `unverifiedSpeaker: true` on weak/ambiguous cues, zero silent default-male stamping).
+  - Removed manual `ស្កេនភេទ` / `ស្កេនភេទ 1-by-1` buttons, state, and handlers from `BatchEpisodeCard.jsx`, `BatchStageFocusBar.jsx`, `BatchQueueSection.jsx`, `useBatchPipelineActions.js`, and `geminiRouteBatchHelpers.js`.
+  - Updated `backend/tests/male_female_speaker_detection_batch.test.js` (5/5 PASS, asserting `POST /api/rescan-episode-gender` returns 404) and `backend/tests/batch_stage_selection_and_redo.test.js`.
+- **Step 1 Two Buttons (`Script Full` vs `Script Fast`) & Zero ASR in Fast:**
+  - `backend/services/pipeline/dubbingPipeline.js` & `chunkOrchestrator.js`: Removed SenseVoice ASR audio corroboration and selective ASR fallback from `fast_ocr` (`Script Fast`), so `Script Fast` runs strictly `1) OCR → 2) Acoustic Pitch + Speaker ID → Stage 6 Translation (NO ASR)` while `Script Full` runs `1) OCR → 2) ASR + Reconcile → 3) Acoustic Pitch + Speaker ID → Stage 6 Translation`.
+  - `BatchStageFocusBar.jsx`, `BatchEpisodeCard.jsx`, `BatchQueueSection.jsx`, `BatchScriptSetupPanel.jsx`, `useBatchTranslateAndRepair.js`, and `DubbingModeTab.jsx`: Exposed explicit `Script Full` and `Script Fast` buttons (never auto-run, highlight & persist last-used via `dragondub_pipeline_mode`, batch queue applies chosen mode to all selected episodes; SRT import path untouched).
+- **Per-Stage Step 1 Timing Proof & UI Display:**
+  - `backend/services/pipeline/pipelineTailRunner.js` & `backend/services/episode/episodeSummary.js`: Added structured `step1Timing` (`mode`, `modeLabel`, `totalSec`, `stages: { ocrSec, asrSec, reconcileSec, acousticSec, speakerIdSec, translateSec, validateSec }`, `geminiCalls`, `retryCount`, `cooldownCount`), logged `[Step1 Timing] ...` at the end of every Step 1 run, and persisted it into `episode-data.json` & slim episode summaries.
+  - `EpisodeTranslateProgressCard.jsx` & `BatchEpisodeCard.jsx`: Displayed `Script Fast · XX.Xs` / `Script Full · XX.Xs` in the UI job result header and episode row.
+- **Verification (Real 70s Episode `醉醒见红本，三十天约定第三季/ep_1`, backed up & restored cleanly):**
+  - **Script Fast (`fast_ocr`):** `total=137.0s` (`OCR=46.03s`, `ASR=0.00s`, `Reconcile=0.00s`, `Acoustic=0.84s`, `SpeakerID=14.57s`, `Translate=75.06s`, `GeminiCalls=8`, `32/32` stored segments, `male=21`, `female=11`, `unverified=0`).
+  - **Script Full (`dialogue`):** `total=162.58s` (`OCR=54.13s`, `ASR=12.19s`, `Reconcile=0.01s`, `Acoustic=0.65s`, `SpeakerID=20.46s`, `Translate=75.02s`, `GeminiCalls=8`, `31/31` stored segments, `male=21`, `female=10`, `unverified=0`).
+  - Note: Both runs hit Free Tier 20 RPD 429 quota on Batch 1 (`75s` cap); pre-translation wall time was **`61.4s` (Fast)** vs **`87.4s` (Full)** (`26.0s` faster with `ASR=0.00s`).
+  - `npm run check:all`: **ALL 6 GATES PASSED in 10.04s** (`179/179` core tests, Vite build, lint, syntax, Python workers).
 
 ### 2026-12-12 17:08 — Auto-Keep Original Laughter / Non-Speech (`skipped_non_speech`) in Demucs Preview & Export ✅
 - **Backend Export (`ffmpegService.js` + `nonSpeechVocalsOverlay.js`):**

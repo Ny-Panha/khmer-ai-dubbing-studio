@@ -454,7 +454,7 @@ test('5. Batch Studio UI components wire unified 5-tab toolbar, selection button
   // Shared helper imported by both focus bar and queue view hook
   assert.match(focusBar, /batchStageSelection/);
   assert.match(focusBar, /partitionTranslateFallbackTargets\(unfinishedSeries\)/);
-  assert.match(focusBar, /triggerSequentialWithDialogFallback\('repair', brokenText, effectiveSetupOptions\)/);
+  assert.match(focusBar, /triggerSequentialWithDialogFallback\('repair', brokenText, runOpts\)/);
   assert.match(queueView, /batchStageSelection/);
 
   // Uniform 3-way filters + explicit selection actions + Redo buttons for ALL 5 tabs
@@ -468,7 +468,8 @@ test('5. Batch Studio UI components wire unified 5-tab toolbar, selection button
     'btn-clear-stage-selection',
     'top-btn-run-all',
     'top-btn-reall',
-    'top-btn-run-translate',
+    'top-btn-script-full',
+    'top-btn-script-fast',
     'top-btn-retranslate',
     'top-btn-run-tts',
     'top-btn-revoice',
@@ -528,7 +529,9 @@ test('5. Batch Studio UI components wire unified 5-tab toolbar, selection button
   const dubbingFeature = fs.readFileSync(path.join(FRONTEND_SRC, 'features', 'dubbing-runner', 'useDubbingFeature.js'), 'utf8');
   assert.match(dubbingFeature, /const isEpisodeDone = useCallback\(\(ep\) => \{[\s\S]*?totalBrokenCount/);
 
-  // Batch Gender Scan 1-by-1 stays enabled while Stage 4 Clean BGM runs (not gated by global redoDisabled)
-  assert.match(focusBar, /const rescanGenderDisabled = !actionTargets\.canRedo \|\| isGenderScanBlocked;/);
-  assert.match(focusBar, /data-testid="top-btn-rescan-gender-batch"[\s\S]*?disabled=\{rescanGenderDisabled\}/);
+  // Step 1 two explicit buttons (Script Full + Script Fast) and gender audio scan removed
+  assert.match(focusBar, /data-testid="top-btn-script-full"/);
+  assert.match(focusBar, /data-testid="top-btn-script-fast"/);
+  assert.doesNotMatch(focusBar, /top-btn-rescan-gender-batch/);
+  assert.doesNotMatch(focusBar, /top-btn-stop-rescan-gender/);
 });
