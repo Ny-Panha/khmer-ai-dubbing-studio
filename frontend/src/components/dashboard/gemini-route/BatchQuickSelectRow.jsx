@@ -198,7 +198,7 @@ export default function BatchQuickSelectRow({
       {/* 2. Episode Quick-Select Row (Single Compact Row) */}
       <div
         data-testid="batch-quick-select-row"
-        style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
+        style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', flexShrink: 0 }}
       >
         <span style={{ fontSize: '0.73rem', color: '#94A3B8', fontWeight: 700 }}>ជ្រើសរើសភាគ៖</span>
 
