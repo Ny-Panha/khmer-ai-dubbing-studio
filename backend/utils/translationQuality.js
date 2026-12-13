@@ -229,6 +229,7 @@ function findDisallowedLatinWords(khmerText = '', sourceText = '', speaker = {})
   if (rawMatches.length === 0) return [];
 
   const contextTokens = extractAllowedContextNameTokens(speaker);
+  const isEnglishSource = String(speaker?.sourceLanguage || '').toLowerCase() === 'en';
 
   // Build token metadata with positions so we can detect multi-word Capitalized Pinyin name pairs (e.g. "Lin Feng", "Su Man")
   const tokens = [];
@@ -240,7 +241,7 @@ function findDisallowedLatinWords(khmerText = '', sourceText = '', speaker = {})
     if (lettersOnly.length < 2) continue;
     const isBrand = isAllowedBrandOrTechTerm(ascii);
     const isCapitalized = /^[A-Z]/.test(ascii) && !/^[A-Z]{2,}$/.test(ascii);
-    const isValidPy = isCapitalized && isValidPinyinWord(ascii);
+    const isValidPy = !isEnglishSource && isCapitalized && isValidPinyinWord(ascii);
     const lower = ascii.toLowerCase();
     const inContext = isCapitalized && contextTokens.has(lower);
     tokens.push({

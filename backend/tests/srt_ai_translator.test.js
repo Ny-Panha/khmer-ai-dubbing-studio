@@ -9,6 +9,7 @@ const path = require('path');
 const {
   parseRawSrtCues,
   selectBestSourceSrt,
+  detectSourceLanguage,
   sanitizeKhmerCueForTts,
   verifyTranslatedCues,
 } = require('../services/srtTranslator/srtQualityVerifier');
@@ -632,4 +633,283 @@ test('5) getRecommendedPacingDelayMs paces against catalog rpmLimit (5 for full 
   // Unknown model falls back to settings.rpmPerKey (15) -> no delay at 4 requests
   const unknownDelay = tracker.getRecommendedPacingDelayMs(key, now, 'custom-unknown-model');
   assert.equal(unknownDelay, 0);
+});
+
+const SAMPLE_EN_SRT = [
+  '1',
+  '00:00:00,000 --> 00:00:02,200',
+  'John Smith, why are you late again?',
+  '',
+  '2',
+  '00:00:02,400 --> 00:00:04,500',
+  'Sorry Sarah, traffic near Central Hospital was crazy.',
+  '',
+  '3',
+  '00:00:04,700 --> 00:00:06,800',
+  'Detective Miller is waiting for us right now.',
+  '',
+  '4',
+  '00:00:07,000 --> 00:00:09,000',
+  'Break a leg, John Smith!',
+].join('\n');
+
+test('EN-1) detectSourceLanguage classifies Chinese, English, mixed, and lets content override filename', () => {
+  const zhCues = parseRawSrtCues(SAMPLE_ZH_SRT).cues;
+  const enCues = parseRawSrtCues(SAMPLE_EN_SRT).cues;
+  const mixedCues = [
+    { index: 1, text: '杜英蓉你睁一只眼干什么' },
+    { index: 2, text: 'John Smith, why are you late again today?' },
+    { index: 3, text: '挑衅我呢快点说清楚' },
+    { index: 4, text: 'Detective Miller is waiting at the station.' },
+  ];
+
+  assert.equal(detectSourceLanguage(zhCues, 'drama.srt'), 'zh');
+  assert.equal(detectSourceLanguage(enCues, 'movie.en.srt'), 'en');
+  assert.equal(detectSourceLanguage(mixedCues, 'bilingual.srt'), 'mixed');
+  // Content MUST win over misleading filename
+  assert.equal(detectSourceLanguage(enCues, 'misnamed.zh-Hans.srt'), 'en');
+  assert.equal(detectSourceLanguage(zhCues, 'misnamed.en.srt'), 'zh');
+});
+
+test('EN-2) English mock job E2E: English Stage 1 + [EN] chunk prompt + allows John Smith + flags leaked English word', async () => {
+  resetAiCallerState();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srt-en-e2e-'));
+  const jobsDir = path.join(tmpRoot, 'jobs');
+  const outputDir = path.join(tmpRoot, 'SRT-KHMER');
+
+  try {
+    const capturedPrompts = [];
+    const mockClient = {
+      models: {
+        async generateContent({ contents }) {
+          const text = String(contents || '');
+          capturedPrompts.push(text);
+          // Stage 1: English Story Profile
+          if (text.includes('castVoiceSheet')) {
+            assert.match(text, /Analyze this English drama\/movie SRT/);
+            assert.match(text, /ORIGINAL English spelling/i);
+            assert.match(text, /NO Pinyin conversion/i);
+            return {
+              text: JSON.stringify({
+                storySlugEn: 'DetectiveJohnSmith',
+                storyTitleKm: 'អ្នកស៊ើបអង្កេត John Smith',
+                primaryGenre: 'horror_thriller',
+                secondaryGenre: 'modern_drama',
+                summaryKm: 'រឿងស៊ើបអង្កេតរបស់ John Smith និង Sarah។',
+                actingStyleNotes: 'ភាសានិយាយធម្មជាតិ ស្វាហាប់',
+                castVoiceSheet: [
+                  {
+                    sourceName: 'John Smith',
+                    displayName: 'John Smith',
+                    gender: 'male',
+                    role: 'Lead detective',
+                    tone: 'Calm',
+                    pronounRule: 'Uses បាទ',
+                  },
+                  {
+                    sourceName: 'Sarah',
+                    displayName: 'Sarah',
+                    gender: 'female',
+                    role: 'Partner',
+                    tone: 'Direct',
+                    pronounRule: 'Uses ចាស',
+                  },
+                ],
+                lockedGlossary: [
+                  { source: 'Central Hospital', km: 'មន្ទីរពេទ្យកណ្តាល', note: 'City hospital' },
+                ],
+                nameVariants: [],
+              }),
+            };
+          }
+          // Stage 3: Repair leaked English word "because" on cue 2
+          if (text.includes('REPAIR THE FOLLOWING')) {
+            assert.equal(text.includes('[ZH]'), false);
+            return {
+              text: JSON.stringify({
+                translations: {
+                  '2': 'សុំទោស Sarah ផ្លូវជិត មន្ទីរពេទ្យកណ្តាល ស្ទះខ្លាំងណាស់!',
+                },
+              }),
+            };
+          }
+          // Stage 2: Chunk translation — must use [EN] / englishText and never [ZH]
+          assert.match(text, /Input format: idx\|duration\|maxKhmerChars\|englishText/);
+          assert.equal(text.includes('[ZH]'), false);
+          return {
+            text: JSON.stringify({
+              translations: {
+                '1': 'John Smith ម៉េចក៏ឯងមកយឺតទៀតហើយ?',
+                '2': 'សុំទោស Sarah because ផ្លូវជិត មន្ទីរពេទ្យកណ្តាល ស្ទះខ្លាំងណាស់!',
+                '3': 'អធិការ Miller កំពុងចាំពួកយើងឥឡូវនេះហើយ។',
+                '4': 'ជូនពរឱ្យជោគជ័យណា John Smith!',
+              },
+            }),
+          };
+        },
+      },
+    };
+
+    const { job, donePromise } = startSrtTranslationJob(
+      {
+        primarySrtContent: SAMPLE_EN_SRT,
+        primaryFileName: 'movie.zh-Hans.srt', // misleading filename -> content must still detect 'en'
+        provider: 'auto',
+      },
+      { jobsDir, outputDir, mockClient }
+    );
+
+    assert.equal(job.sourceLanguage, 'en');
+    await donePromise;
+
+    const finalJob = getSrtTranslationJob(job.id, jobsDir);
+    assert.equal(finalJob.status, 'completed');
+    assert.equal(finalJob.sourceLanguage, 'en');
+    assert.equal(finalJob.verificationReport.passed, true);
+    assert.equal(finalJob.verificationReport.errorCount, 0);
+    // Repair must have been triggered for cue 2 ("because" leak)
+    assert.ok(capturedPrompts.some((p) => p.includes('REPAIR THE FOLLOWING')));
+
+    const outPath = path.join(outputDir, finalJob.outputFileName);
+    assert.ok(fs.existsSync(outPath));
+    const outStr = fs.readFileSync(outPath, 'utf8');
+    assert.match(outStr, /John Smith ម៉េចក៏ឯងមកយឺតទៀតហើយ\?/);
+    assert.equal(outStr.includes('because'), false);
+
+    // Direct verifier check: allows "John Smith" but flags ordinary leaked English word "because"
+    const enCues = parseRawSrtCues(SAMPLE_EN_SRT).cues;
+    const directBad = verifyTranslatedCues(
+      enCues,
+      {
+        1: 'John Smith ម៉េចក៏ឯងមកយឺតទៀតហើយ?',
+        2: 'សុំទោស Sarah because ផ្លូវស្ទះ!',
+        3: 'អធិការ Miller កំពុងចាំពួកយើងហើយ។',
+        4: 'ជូនពរឱ្យជោគជ័យ John Smith!',
+      },
+      { sourceLanguage: 'en', storyProfile: finalJob.storyProfile }
+    );
+    assert.equal(directBad.passed, false);
+    assert.ok(directBad.errors.some((e) => e.cue === 2 && e.code === 'DISALLOWED_LATIN'));
+    assert.equal(directBad.errors.some((e) => e.cue === 1), false, 'John Smith must be allowed');
+    assert.equal(directBad.errors.some((e) => e.cue === 4), false, 'John Smith must be allowed');
+  } finally {
+    resetAiCallerState();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('EN-3) Chinese prompt wording stays unchanged (zh regression lock)', () => {
+  const { cues } = parseRawSrtCues(SAMPLE_ZH_SRT);
+  const p1 = buildStoryProfilePrompt({ fileName: 'demo.srt', cues, sourceLanguage: 'zh' });
+  assert.match(p1, /Analyze this Chinese drama\/movie SRT/);
+  assert.match(p1, /asrHomophones/);
+
+  const p2 = buildChunkTranslatePrompt({
+    storyProfile: {
+      storySlugEn: 'GeneralsManor',
+      storyTitleKm: 'គ្រួសារមេទ័ពកំប្លែង',
+      primaryGenre: 'historical_comedy',
+      castVoiceSheet: [{ zhName: '杜英蓉', pinyinName: 'Du Yingrong', gender: 'female' }],
+    },
+    prevContext: [{ index: 1, srcText: cues[0].text, km: 'សាកល្បង' }],
+    items: [{ index: 2, durationSec: 1.5, srcText: cues[1].text }],
+    sourceLanguage: 'zh',
+  });
+  assert.match(p2, /CAST VOICE SHEET \(STRICT GENDER & PINYIN LOCK\):/);
+  assert.match(p2, /#1: \[ZH\]/);
+  assert.match(p2, /Input format: idx\|duration\|maxKhmerChars\|chineseText/);
+
+  // English chunk prompt uses [EN] and never [ZH]
+  const p2En = buildChunkTranslatePrompt({
+    storyProfile: {
+      storySlugEn: 'DetectiveStory',
+      storyTitleKm: 'ស៊ើបអង្កេត',
+      primaryGenre: 'modern_drama',
+      castVoiceSheet: [{ sourceName: 'John Smith', displayName: 'John Smith', gender: 'male' }],
+    },
+    prevContext: [{ index: 1, srcText: 'John Smith is here.', km: 'John Smith មកដល់ហើយ។' }],
+    items: [{ index: 2, durationSec: 1.5, srcText: 'Where is Sarah?' }],
+    sourceLanguage: 'en',
+  });
+  assert.match(p2En, /#1: \[EN\]/);
+  assert.match(p2En, /Input format: idx\|duration\|maxKhmerChars\|englishText/);
+  assert.equal(p2En.includes('[ZH]'), false);
+});
+
+test('EN-4) Old checkpoint without sourceLanguage resumes safely as zh', async () => {
+  resetAiCallerState();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srt-legacy-cp-'));
+  const jobsDir = path.join(tmpRoot, 'jobs');
+  const outputDir = path.join(tmpRoot, 'SRT-KHMER');
+
+  try {
+    const legacyJobId = 'srt_legacy_no_lang_1';
+    const legacyJobDir = path.join(jobsDir, legacyJobId);
+    fs.mkdirSync(legacyJobDir, { recursive: true });
+    const parsed = parseRawSrtCues(SAMPLE_ZH_SRT);
+    fs.writeFileSync(path.join(legacyJobDir, 'source.json'), JSON.stringify({ srcCues: parsed.cues, secondaryCues: null }));
+    // Deliberately omit sourceLanguage (old checkpoint schema)
+    fs.writeFileSync(
+      path.join(legacyJobDir, 'checkpoint.json'),
+      JSON.stringify({
+        id: legacyJobId,
+        status: 'failed',
+        stageCode: 'failed',
+        progress: 50,
+        sourceFileName: 'old_chinese_job.srt',
+        outputFileName: 'OldChineseDrama.km.srt',
+        explicitOutputName: true,
+        provider: 'auto',
+        customDirection: '',
+        chunkSize: 2,
+        totalCues: 4,
+        completedCues: 2,
+        totalChunks: 2,
+        completedChunks: 1,
+        storyProfile: {
+          storySlugEn: 'OldChineseDrama',
+          storyTitleKm: 'រឿងចិនចាស់',
+          primaryGenre: 'historical_comedy',
+          castVoiceSheet: [{ zhName: '杜英蓉', pinyinName: 'Du Yingrong', gender: 'female' }],
+          lockedGlossary: [{ zh: '夫人', km: 'លោកជំទាវ' }],
+          asrHomophones: [],
+        },
+        kmByIndex: {
+          '1': 'Du Yingrong ឯងបើកភ្នែកតែម្ខាងធ្វើស្អី?',
+          '2': 'ឌឺអញមែនអ្ហេ?!',
+        },
+        logs: [],
+      })
+    );
+
+    const mockClient = {
+      models: {
+        async generateContent({ contents }) {
+          const text = String(contents || '');
+          // Must resume in Chinese mode ([ZH], chineseText)
+          assert.match(text, /\[ZH\]/);
+          assert.match(text, /chineseText/);
+          return {
+            text: JSON.stringify({
+              translations: {
+                '3': 'បើកភ្នែកម្ខាងទៀតឱ្យអញភ្លាម!',
+                '4': 'លោកជំទាវ មើលនាងឌឺអញចុះ!',
+              },
+            }),
+          };
+        },
+      },
+    };
+
+    const resumed = resumeSrtTranslationJob(legacyJobId, {}, { jobsDir, outputDir, mockClient });
+    assert.equal(resumed.job.sourceLanguage, 'zh');
+    await resumed.donePromise;
+    const done = getSrtTranslationJob(legacyJobId, jobsDir);
+    assert.equal(done.status, 'completed');
+    assert.equal(done.sourceLanguage, 'zh');
+    assert.equal(done.verificationReport.passed, true);
+  } finally {
+    resetAiCallerState();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

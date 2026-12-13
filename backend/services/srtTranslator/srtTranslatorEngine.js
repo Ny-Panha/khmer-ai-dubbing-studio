@@ -14,12 +14,14 @@ const { v4: uuidv4 } = require('uuid');
 const { uploadsDir } = require('../../utils/pathUtils');
 const {
   selectBestSourceSrt,
+  detectSourceLanguage,
+  normalizeSourceLanguageOverride,
   sanitizeKhmerCueForTts,
   verifyTranslatedCues,
   buildKhmerSrtText,
 } = require('./srtQualityVerifier');
 const {
-  CORE_DUBBING_SYSTEM_INSTRUCTION,
+  getDubbingSystemInstruction,
   buildStoryProfilePrompt,
   buildChunkTranslatePrompt,
   buildRepairCuesPrompt,
@@ -85,6 +87,7 @@ function buildPublicJobSnapshot(job) {
     sourceFileName: job.sourceFileName,
     outputFileName: job.outputFileName,
     outputRelativePath: job.outputFileName ? `SRT-KHMER/${job.outputFileName}` : null,
+    sourceLanguage: job.sourceLanguage || 'zh',
     provider: job.provider,
     usedProvider: job.usedProvider || null,
     usedModel: job.usedModel || null,
@@ -120,6 +123,48 @@ function normalizeStoryProfile(raw, fallbackSlug) {
   const slug = String(obj.storySlugEn || fallbackSlug || 'KhmerDrama')
     .replace(/[^A-Za-z0-9_-]/g, '')
     .slice(0, 48) || 'KhmerDrama';
+  const castVoiceSheet = Array.isArray(obj.castVoiceSheet)
+    ? obj.castVoiceSheet.slice(0, 20).map((c) => {
+        const item = c && typeof c === 'object' ? c : {};
+        const sourceName = String(item.sourceName || item.zhName || item.name || '').trim();
+        const displayName = String(item.displayName || item.pinyinName || sourceName).trim();
+        return {
+          ...item,
+          sourceName,
+          displayName,
+          zhName: String(item.zhName || sourceName).trim(),
+          pinyinName: String(item.pinyinName || displayName).trim(),
+        };
+      })
+    : [];
+  const lockedGlossary = Array.isArray(obj.lockedGlossary)
+    ? obj.lockedGlossary.slice(0, 35).map((g) => {
+        const item = g && typeof g === 'object' ? g : {};
+        const source = String(item.source || item.zh || item.en || '').trim();
+        return {
+          ...item,
+          source,
+          zh: String(item.zh || source).trim(),
+          km: String(item.km || '').trim(),
+        };
+      })
+    : [];
+  const rawVariants = Array.isArray(obj.asrHomophones) && obj.asrHomophones.length > 0
+    ? obj.asrHomophones
+    : (Array.isArray(obj.nameVariants) ? obj.nameVariants : []);
+  const asrHomophones = rawVariants.slice(0, 25).map((h) => {
+    const item = h && typeof h === 'object' ? h : {};
+    const wrongSource = String(item.wrongSource || item.wrongZh || '').trim();
+    const correctSource = String(item.correctSource || item.correctZh || '').trim();
+    return {
+      ...item,
+      wrongSource,
+      correctSource,
+      wrongZh: String(item.wrongZh || wrongSource).trim(),
+      correctZh: String(item.correctZh || correctSource).trim(),
+      km: String(item.km || correctSource).trim(),
+    };
+  });
   return {
     storySlugEn: slug,
     storyTitleKm: String(obj.storyTitleKm || slug).trim(),
@@ -127,9 +172,10 @@ function normalizeStoryProfile(raw, fallbackSlug) {
     secondaryGenre: String(obj.secondaryGenre || '').trim(),
     summaryKm: String(obj.summaryKm || '').trim(),
     actingStyleNotes: String(obj.actingStyleNotes || '').trim(),
-    castVoiceSheet: Array.isArray(obj.castVoiceSheet) ? obj.castVoiceSheet.slice(0, 20) : [],
-    lockedGlossary: Array.isArray(obj.lockedGlossary) ? obj.lockedGlossary.slice(0, 35) : [],
-    asrHomophones: Array.isArray(obj.asrHomophones) ? obj.asrHomophones.slice(0, 25) : [],
+    castVoiceSheet,
+    lockedGlossary,
+    asrHomophones,
+    nameVariants: asrHomophones,
   };
 }
 
@@ -150,14 +196,16 @@ async function translateBatchWithSubSplit({
   signal,
   callOptions,
 }) {
+  const sourceLanguage = job.sourceLanguage || 'zh';
+  const systemInstruction = getDubbingSystemInstruction(sourceLanguage);
   const firstIdx = batchItems[0].index;
   const lastIdx = batchItems[batchItems.length - 1].index;
   const prevContext = srcCues
     .slice(Math.max(0, firstIdx - 7), firstIdx - 1)
-    .map((c) => ({ index: c.index, zh: c.text, km: kmByIndex[String(c.index)] || '' }));
+    .map((c) => ({ index: c.index, srcText: c.text, km: kmByIndex[String(c.index)] || '' }));
   const nextContext = srcCues
     .slice(lastIdx, Math.min(srcCues.length, lastIdx + 6))
-    .map((c) => ({ index: c.index, zh: c.text }));
+    .map((c) => ({ index: c.index, srcText: c.text }));
 
   const prompt = buildChunkTranslatePrompt({
     storyProfile: job.storyProfile,
@@ -165,11 +213,12 @@ async function translateBatchWithSubSplit({
     prevContext,
     nextContext,
     items: batchItems,
+    sourceLanguage,
   });
 
   const aiRes = await callAiJsonWithCascade({
     prompt,
-    systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+    systemInstruction,
     ...callOptions,
     temperature: 0.45,
     abortSignal: signal,
@@ -204,10 +253,11 @@ async function translateBatchWithSubSplit({
         prevContext,
         nextContext,
         items: subSlice,
+        sourceLanguage,
       });
       const retryRes = await callAiJsonWithCascade({
         prompt: retryPrompt,
-        systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+        systemInstruction,
         ...callOptions,
         temperature: 0.35,
         abortSignal: signal,
@@ -224,7 +274,12 @@ async function translateBatchWithSubSplit({
 }
 
 async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions, jobDir }) {
-  let report = verifyTranslatedCues(srcCues, kmByIndex);
+  const sourceLanguage = job.sourceLanguage || 'zh';
+  const systemInstruction = getDubbingSystemInstruction(sourceLanguage);
+  let report = verifyTranslatedCues(srcCues, kmByIndex, {
+    sourceLanguage,
+    storyProfile: job.storyProfile,
+  });
 
   for (let round = 1; round <= 2 && !report.passed && report.failedCueIndices.length > 0; round++) {
     job.stageCode = 'repairing';
@@ -248,15 +303,15 @@ async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions,
         const src = srcCues[idx - 1];
         const reasons = [...(errByCue.get(idx) || [])];
         if (repeatedSet.has(idx)) {
-          reasons.push('REPEATED_JUNK_KHMER: Vary this short phrase uniquely to match the exact Chinese nuance');
+          reasons.push('REPEATED_JUNK_KHMER: Vary this short phrase uniquely to match the exact source nuance');
         }
         if (reasons.length === 0) reasons.push('Ensure clean natural spoken Khmer');
         return {
           index: idx,
           durationSec: src?.durationSec || 1.5,
-          prevZh: srcCues[idx - 2]?.text || '',
-          zh: src?.text || '',
-          nextZh: srcCues[idx]?.text || '',
+          prevSrc: srcCues[idx - 2]?.text || '',
+          srcText: src?.text || '',
+          nextSrc: srcCues[idx]?.text || '',
           oldKm: kmByIndex[String(idx)] || '',
           reasons,
         };
@@ -266,10 +321,11 @@ async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions,
         storyProfile: job.storyProfile,
         customDirection: job.customDirection,
         repairItems,
+        sourceLanguage,
       });
       const res = await callAiJsonWithCascade({
         prompt,
-        systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+        systemInstruction,
         ...callOptions,
         temperature: 0.35,
         abortSignal: signal,
@@ -290,7 +346,10 @@ async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions,
       });
     }
 
-    report = verifyTranslatedCues(srcCues, kmByIndex);
+    report = verifyTranslatedCues(srcCues, kmByIndex, {
+      sourceLanguage,
+      storyProfile: job.storyProfile,
+    });
   }
 
   return report;
@@ -320,14 +379,16 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
       appendJobLog(job, `🧠 [Stage 1] វិភាគសាច់រឿងទាំងមូល (${srcCues.length} ឃ្លា)...`);
       persistState();
 
+      const sourceLanguage = job.sourceLanguage || 'zh';
       const profilePrompt = buildStoryProfilePrompt({
         fileName: job.sourceFileName,
         cues: srcCues,
         customDirection: job.customDirection,
+        sourceLanguage,
       });
       const profileRes = await callAiJsonWithCascade({
         prompt: profilePrompt,
-        systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+        systemInstruction: getDubbingSystemInstruction(sourceLanguage),
         ...callOptions,
         temperature: 0.3,
         abortSignal: signal,
@@ -341,9 +402,10 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
         job.outputFileName = sanitizeOutputFileName(job.storyProfile.storySlugEn, 'KhmerDrama');
       }
       job.progress = 12;
+      const variantLabel = sourceLanguage === 'en' ? 'Variants' : 'Homophones';
       appendJobLog(
         job,
-        `✅ ស្គាល់សាច់រឿងហើយ: [${job.storyProfile.primaryGenre}] ${job.storyProfile.storyTitleKm} • តួអង្គ ${job.storyProfile.castVoiceSheet.length} • Glossary ${job.storyProfile.lockedGlossary.length} • Homophones ${job.storyProfile.asrHomophones.length}`
+        `✅ ស្គាល់សាច់រឿងហើយ: [${job.storyProfile.primaryGenre}] ${job.storyProfile.storyTitleKm} • តួអង្គ ${job.storyProfile.castVoiceSheet.length} • Glossary ${job.storyProfile.lockedGlossary.length} • ${variantLabel} ${job.storyProfile.asrHomophones.length}`
       );
       persistState();
     } else {
@@ -360,8 +422,8 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
         return {
           index: c.index,
           durationSec: c.durationSec,
-          zh: c.text,
-          altZh: alt && alt !== c.text ? alt : null,
+          srcText: c.text,
+          altSrcText: alt && alt !== c.text ? alt : null,
         };
       });
       chunks.push(slice);
@@ -549,6 +611,7 @@ function hydrateJobsFromDisk(jobsDir = DEFAULT_JOBS_DIR) {
       try {
         const cp = JSON.parse(fs.readFileSync(cpPath, 'utf8'));
         if (!cp?.id) continue;
+        if (!cp.sourceLanguage) cp.sourceLanguage = 'zh';
         // If server restarted while job was running, mark cleanly as cancelled (resumable!)
         if (cp.status === 'running') {
           cp.status = 'cancelled';
@@ -572,6 +635,7 @@ function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
     apiKey = null,
     customDirection = '',
     chunkSize = 55,
+    sourceLanguage = 'auto',
   } = params;
 
   const jobsDir = runtimeOpts.jobsDir || DEFAULT_JOBS_DIR;
@@ -589,6 +653,13 @@ function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
   }
 
   const safeChunkSize = Math.max(20, Math.min(100, Number(chunkSize) || 55));
+  const langOverride = normalizeSourceLanguageOverride(sourceLanguage);
+  const resolvedSourceLanguage = langOverride === 'auto'
+    ? detectSourceLanguage(selection.base.cues, primaryFileName)
+    : langOverride;
+  const langDisplay = resolvedSourceLanguage === 'en'
+    ? 'English'
+    : (resolvedSourceLanguage === 'mixed' ? 'Mixed (ZH/EN)' : 'Chinese');
   const jobId = `srt_${Date.now()}_${uuidv4().slice(0, 8)}`;
   const explicitOutputName = Boolean(String(outputFileName || '').trim());
   const resolvedOutName = sanitizeOutputFileName(outputFileName || primaryFileName, 'KhmerDrama');
@@ -600,6 +671,7 @@ function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
     stage: 'កំពុងរៀបចំឯកសារ .srt...',
     progress: 1,
     sourceFileName: path.basename(String(primaryFileName || 'subtitle.srt')),
+    sourceLanguage: resolvedSourceLanguage,
     outputFileName: resolvedOutName,
     explicitOutputName,
     provider: String(provider || 'auto').toLowerCase(),
@@ -620,7 +692,7 @@ function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
     logs: [
       {
         ts: Date.now(),
-        text: `📄 ផ្ទុក .srt ជោគជ័យ: ${selection.base.totalCues} ឃ្លា (${selection.comparisonNote})`,
+        text: `📄 ផ្ទុក .srt ជោគជ័យ: ${selection.base.totalCues} ឃ្លា • ភាសាដើម: ${langDisplay} (${selection.comparisonNote})`,
       },
     ],
   };
@@ -691,6 +763,8 @@ function resumeSrtTranslationJob(jobId, overrides = {}, runtimeOpts = {}) {
 
   const job = {
     ...cp,
+    sourceLanguage: cp.sourceLanguage || 'zh',
+    storyProfile: cp.storyProfile ? normalizeStoryProfile(cp.storyProfile, cp.sourceFileName) : null,
     status: 'running',
     stageCode: 'resuming',
     stage: `♻️ កំពុងបន្តបកប្រែពីឃ្លា ${Object.keys(kmByIndex).length}/${cp.totalCues}...`,

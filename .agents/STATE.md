@@ -7,10 +7,26 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-13 15:00 (UTC+7)
-- **Branch:** `feat/srt-translator-quota-wait-retry` (SRT AI Translator quota wait-and-retry, model memory, shared quota gate, worker isolation/requeue, `paused_quota` status + UI, model-aware pacing)
+- **Timestamp:** 2026-12-13 15:25 (UTC+7)
+- **Branch:** `feat/srt-translator-english-source` (branched from `feat/srt-translator-quota-wait-retry`; added English & Mixed `.srt` -> Khmer translation with content-first language detection, parameterized prompts, English-name-aware verifier, and frontend language selector/badge)
 
 ## Summary
+
+### 2026-12-13 15:25 — SRT AI Translator English & Mixed `.srt` Source Support (`feat/srt-translator-english-source`) ✅
+- **Source Language Detection & Persistence:**
+  - `backend/services/srtTranslator/srtQualityVerifier.js`: Added `detectSourceLanguage(cues, fileName)` (`'zh' | 'en' | 'mixed'`) using Hanzi char vs Latin word content ratios (content always overrides misleading filenames; filename hints only break ties on empty/ambiguous content) + `normalizeSourceLanguageOverride()` (`'auto' | 'zh' | 'en' | 'mixed'`).
+  - `backend/services/srtTranslator/srtTranslatorEngine.js` & `backend/routes/srtTranslatorRoutes.js`: Accepted optional `sourceLanguage` (`'auto'` default), stored `sourceLanguage` on job/checkpoint/snapshot, defaulted legacy checkpoints without `sourceLanguage` to `'zh'`, switched internal chunk/context fields to `srcText`/`altSrcText` (backward-compatible with `zh`/`altZh`), and filled bidirectional `sourceName`/`displayName` <-> `zhName`/`pinyinName` in `normalizeStoryProfile()`.
+- **Parameterized Prompts (`srtSkillPromptBuilder.js`):**
+  - Kept `'zh'` prompt wording, regex hints, `[ZH]` tags, and schema 100% unchanged.
+  - Added `'en'` (`ENGLISH_DUBBING_SYSTEM_INSTRUCTION`, English Stage 1 analysis keeping original English character names with zero Pinyin/invented Chinese names, capitalized-name frequency hints, English->Khmer glossary, `[EN]` / `englishText` chunk tags, source-neutral repair prompt) and `'mixed'` support.
+- **English-Name-Aware Verifier (`srtQualityVerifier.js` + `backend/utils/translationQuality.js`):**
+  - Allowed locked cast/glossary names and capitalized proper nouns from the source cue in Khmer output while still flagging ordinary leaked English words (`the`, `you`, `because`, etc.) as `DISALLOWED_LATIN` (disabled Pinyin-syllable heuristic for `sourceLanguage === 'en'`). Made repeated-junk wording source-neutral.
+- **Frontend (`SrtTranslatorPage.jsx` + `SrtStoryProfileCard.jsx`):**
+  - Updated upload label to `.srt (zh-Hans / zh-Hant / English)`, made secondary `.srt` label generic same-language comparison, added `Auto / Chinese / English` selector, displayed detected language badge (`Chinese / English / Mixed`), and adapted `SrtStoryProfileCard` labels so English jobs never show Pinyin/ASR-homophone wording while preserving `paused_quota` + Resume flow.
+- **Verification:**
+  - `node --test backend/tests/srt_ai_translator.test.js`: **14/14 PASS**.
+  - `node --test backend/tests/srt_ai_translator.test.js backend/tests/gemini_quota_tracker.test.js backend/tests/gemini_key_pool*.test.js`: **23/23 PASS**.
+  - `npm run check:all`: **ALL 6 GATES PASSED in 7.66s (179/179 core tests, backend/frontend lint 0 errors, Vite build PASS)**.
 
 ### 2026-12-13 15:00 — SRT AI Translator Quota Cooldown Wait-and-Retry, Model Memory, Worker Isolation & `paused_quota` ✅
 - **Root Causes Fixed:**
@@ -428,13 +444,13 @@
   - `git diff --check`: **PASS** (`0` issues). Restored EP1 `episode-data.json` cleanly from backup.
 
 ## Active Environment
-- Branch: `feat/srt-translator-quota-wait-retry` (pushed to origin; not merged to `main`)
-- Backend Express API server: `http://localhost:5000` (restart required to load updated SRT translator & quota modules)
-- Frontend Vite dev server: `http://localhost:5175` (restart/Ctrl+F5 required for `paused_quota` UI)
+- Branch: `feat/srt-translator-english-source` (branched from `feat/srt-translator-quota-wait-retry`, pushed to origin; not merged to `main`)
+- Backend Express API server: `http://localhost:5000` (restart required to load updated SRT translator & verifier)
+- Frontend Vite dev server: `http://localhost:5175` (restart/Ctrl+F5 required for source-language selector & badge UI)
 
 ## Next Steps
-- Restart backend + frontend, press `Ctrl+F5`, open `/srt-translator`, and click **Resume** on the 2198/3028 job to verify it waits out 429 RPM cooldowns automatically and continues without failing.
-- Review and merge `feat/srt-translator-quota-wait-retry` to `main` once live verification passes.
+- Restart backend + frontend, press `Ctrl+F5`, test a small ~20-cue English `.srt` first (verify `English` badge and original English names preserved), then test a full English `.srt` and verify a Chinese `.srt` still shows `Chinese` and translates identically as before.
+- Review and merge when live verification passes.
 
 ---
 

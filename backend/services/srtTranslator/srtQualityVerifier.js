@@ -14,6 +14,27 @@ const {
 
 const TIMESTAMP_RE = /^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s+-->\s+(\d{2}):(\d{2}):(\d{2})[,.](\d{3})$/;
 const HANZI_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
+const HANZI_GLOBAL_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/gu;
+const LATIN_WORD_GLOBAL_RE = /[A-Za-z]{2,}/g;
+const ENGLISH_COMMON_NON_NAME_WORDS = new Set([
+  'the', 'this', 'that', 'these', 'those', 'what', 'when', 'where', 'why', 'how', 'who', 'whom', 'which',
+  'you', 'your', 'yours', 'we', 'our', 'ours', 'they', 'them', 'their', 'theirs', 'there', 'here',
+  'he', 'him', 'his', 'she', 'her', 'hers', 'it', 'its', 'my', 'mine', 'me', 'us',
+  'yes', 'no', 'not', 'but', 'and', 'or', 'for', 'nor', 'so', 'yet', 'if', 'as', 'at', 'by', 'in', 'of', 'on', 'to', 'up', 'out', 'off',
+  'are', 'is', 'am', 'was', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did',
+  'can', 'could', 'will', 'would', 'shall', 'should', 'may', 'might', 'must',
+  'don', 'didn', 'doesn', 'won', 'wouldn', 'couldn', 'shouldn', 'isn', 'aren', 'wasn', 'weren', 'haven', 'hasn', 'hadn', 'let',
+  'just', 'now', 'then', 'well', 'only', 'also', 'even', 'still', 'back', 'down', 'over', 'under', 'after', 'before',
+  'because', 'while', 'until', 'since', 'though', 'although', 'however', 'about', 'into', 'from', 'with', 'without', 'through',
+  'look', 'come', 'stop', 'wait', 'please', 'sorry', 'thank', 'thanks', 'hello', 'hey', 'okay', 'alright', 'sure', 'right',
+  'good', 'great', 'nice', 'fine', 'true', 'false', 'really', 'never', 'always', 'maybe', 'perhaps', 'probably', 'actually',
+  'nothing', 'something', 'everything', 'anything', 'someone', 'everyone', 'anyone', 'nobody', 'everybody',
+  'all', 'one', 'two', 'three', 'four', 'five', 'some', 'many', 'much', 'more', 'most', 'very', 'every', 'each', 'both', 'few',
+  'get', 'got', 'go', 'going', 'gone', 'know', 'think', 'want', 'need', 'take', 'make', 'see', 'say', 'said', 'tell', 'told',
+  'man', 'men', 'woman', 'women', 'boy', 'girl', 'kid', 'kids', 'people', 'person', 'time', 'day', 'night', 'today', 'tomorrow', 'yesterday', 'tonight',
+  'sir', 'madam', 'ma', 'mr', 'mrs', 'ms', 'miss', 'dr', 'doctor', 'professor', 'captain', 'detective', 'officer', 'agent', 'chief', 'king', 'queen', 'prince', 'princess', 'lord', 'lady',
+  'god', 'oh', 'ah', 'uh', 'um', 'hmm', 'whoa', 'wow', 'yeah', 'yep', 'nope', 'huh',
+]);
 const THAI_LAO_RE = /[\u0E00-\u0E7F\u0E80-\u0EFF]/u;
 const GREEK_RE = /[\u0370-\u03FF]/u;
 const VIET_DIACRITIC_RE = /[ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/u;
@@ -152,7 +173,80 @@ function sanitizeKhmerCueForTts(rawText = '') {
   return out;
 }
 
-function checkSingleCueErrors(text, srcText, expectedNum) {
+/**
+ * Detect authoritative source language ('zh' | 'en' | 'mixed') from cue content statistics.
+ * Filename hints are used ONLY as a tiebreak when content is empty or ambiguous; content always wins.
+ */
+function detectSourceLanguage(cues = [], fileName = '') {
+  const list = Array.isArray(cues) ? cues : [];
+  let hanziChars = 0;
+  let latinWords = 0;
+
+  for (const cue of list) {
+    const text = String(cue?.text || '');
+    if (!text) continue;
+    const hz = text.match(HANZI_GLOBAL_RE);
+    if (hz) hanziChars += hz.length;
+    const lw = text.match(LATIN_WORD_GLOBAL_RE);
+    if (lw) latinWords += lw.length;
+  }
+
+  const totalSignal = hanziChars + latinWords;
+  if (totalSignal > 0) {
+    const hanziRatio = hanziChars / totalSignal;
+    const latinRatio = latinWords / totalSignal;
+    if (hanziRatio >= 0.72 || (hanziChars >= 4 && latinWords === 0)) return 'zh';
+    if (latinRatio >= 0.72 || (latinWords >= 4 && hanziChars === 0)) return 'en';
+    if (hanziChars >= 3 && latinWords >= 3) return 'mixed';
+    if (hanziChars > 0 && latinWords === 0) return 'zh';
+    if (latinWords > 0 && hanziChars === 0) return 'en';
+  }
+
+  // Tiebreak only when content is empty or ambiguous
+  const lowerName = String(fileName || '').toLowerCase();
+  if (/(?:^|[._\-\s])(en|eng|english)(?:[._\-\s]|$)/i.test(lowerName)) return 'en';
+  if (/(?:^|[._\-\s])(zh|zh-hans|zh-hant|chs|cht|chinese|cn)(?:[._\-\s]|$)/i.test(lowerName)) return 'zh';
+  return totalSignal > 0 && hanziChars > 0 && latinWords > 0 ? 'mixed' : 'zh';
+}
+
+function normalizeSourceLanguageOverride(raw) {
+  const clean = String(raw || 'auto').trim().toLowerCase();
+  if (clean === 'zh' || clean === 'chinese') return 'zh';
+  if (clean === 'en' || clean === 'english') return 'en';
+  if (clean === 'mixed') return 'mixed';
+  return 'auto';
+}
+
+function extractAllowedNamesFromProfile(storyProfile = null) {
+  const names = [];
+  if (!storyProfile || typeof storyProfile !== 'object') return names;
+  for (const c of Array.isArray(storyProfile.castVoiceSheet) ? storyProfile.castVoiceSheet : []) {
+    if (!c) continue;
+    for (const v of [c.sourceName, c.displayName, c.zhName, c.pinyinName]) {
+      if (v && typeof v === 'string') names.push(v);
+    }
+  }
+  for (const g of Array.isArray(storyProfile.lockedGlossary) ? storyProfile.lockedGlossary : []) {
+    if (!g) continue;
+    for (const v of [g.source, g.zh, g.km]) {
+      if (v && typeof v === 'string') names.push(v);
+    }
+  }
+  return names;
+}
+
+function extractCapitalizedSourceNames(srcText = '') {
+  const names = [];
+  const matches = String(srcText || '').match(/\b[A-Z][a-z]{1,20}\b/g) || [];
+  for (const tok of matches) {
+    if (!ENGLISH_COMMON_NON_NAME_WORDS.has(tok.toLowerCase())) {
+      names.push(tok);
+    }
+  }
+  return names;
+}
+
+function checkSingleCueErrors(text, srcText, expectedNum, verifyContext = {}) {
   const errs = [];
   if (!text) return [{ cue: expectedNum, code: 'EMPTY_CUE', detail: 'Empty Khmer cue text' }];
   if (text.includes('\n')) errs.push({ cue: expectedNum, code: 'MULTI_LINE_CUE', detail: text });
@@ -166,11 +260,21 @@ function checkSingleCueErrors(text, srcText, expectedNum) {
   if (STANDALONE_RANK_A_RE.test(text)) errs.push({ cue: expectedNum, code: 'TTS_RANK_A_BUG', detail: text });
   if (GLUED_SCRIPT_RE.test(text)) errs.push({ cue: expectedNum, code: 'MISSING_SCRIPT_SPACE', detail: text });
 
-  const quality = validateKhmerTranslationQuality(text, srcText, {});
+  const sourceLanguage = verifyContext.sourceLanguage || 'zh';
+  const baseAllowed = Array.isArray(verifyContext.allowedNames) ? verifyContext.allowedNames : [];
+  const cueAllowed = sourceLanguage === 'en' || sourceLanguage === 'mixed'
+    ? [...baseAllowed, ...extractCapitalizedSourceNames(srcText)]
+    : baseAllowed;
+  const speakerCtx = {
+    sourceLanguage,
+    allowedNames: cueAllowed,
+  };
+
+  const quality = validateKhmerTranslationQuality(text, srcText, speakerCtx);
   if (!quality.valid) {
     errs.push({ cue: expectedNum, code: quality.code || 'QUALITY_FAIL', detail: quality.reason || text });
   }
-  const badLatin = findDisallowedLatinWords(text, srcText, {});
+  const badLatin = findDisallowedLatinWords(text, srcText, speakerCtx);
   if (Array.isArray(badLatin) && badLatin.length > 0) {
     errs.push({ cue: expectedNum, code: 'DISALLOWED_LATIN', detail: `[${badLatin.join(', ')}] in "${text}"` });
   }
@@ -200,18 +304,24 @@ function checkSingleCueWarnings(text, durationSec, expectedNum) {
 /**
  * Verify a list of translated cues against source cues (same hard/warning rules as verify_srt_khmer.cjs).
  */
-function verifyTranslatedCues(srcCues = [], kmByIndex = {}) {
+function verifyTranslatedCues(srcCues = [], kmByIndex = {}, options = {}) {
   const errors = [];
   const warnings = [];
   const failedCueIndices = new Set();
   const pseudoSegments = [];
+  const sourceLanguage = options.sourceLanguage || 'zh';
+  const allowedNames = [
+    ...(Array.isArray(options.allowedNames) ? options.allowedNames : []),
+    ...extractAllowedNamesFromProfile(options.storyProfile),
+  ];
+  const verifyContext = { sourceLanguage, allowedNames };
 
   for (let i = 0; i < srcCues.length; i++) {
     const src = srcCues[i];
     const expectedNum = src.index || i + 1;
     const text = String(kmByIndex[expectedNum] ?? kmByIndex[String(expectedNum)] ?? '').trim();
 
-    const cueErrs = checkSingleCueErrors(text, src.text || '', expectedNum);
+    const cueErrs = checkSingleCueErrors(text, src.text || '', expectedNum, verifyContext);
     if (cueErrs.length > 0) {
       errors.push(...cueErrs);
       failedCueIndices.add(expectedNum);
@@ -235,13 +345,13 @@ function verifyTranslatedCues(srcCues = [], kmByIndex = {}) {
   if (repeatedSet && repeatedSet.size > 0) {
     for (const junkText of repeatedSet) {
       const matching = pseudoSegments.filter((s) => s.khmerText === junkText);
-      const byZh = new Map();
+      const bySource = new Map();
       for (const m of matching) {
-        if (!byZh.has(m.chineseText)) byZh.set(m.chineseText, []);
-        byZh.get(m.chineseText).push(m.index);
+        if (!bySource.has(m.chineseText)) bySource.set(m.chineseText, []);
+        bySource.get(m.chineseText).push(m.index);
       }
-      // Keep the most frequent Chinese mapping untouched; flag minority Chinese cues for targeted variation
-      const groups = [...byZh.entries()].sort((a, b) => b[1].length - a[1].length);
+      // Keep the most frequent source mapping untouched; flag minority cues for targeted variation
+      const groups = [...bySource.entries()].sort((a, b) => b[1].length - a[1].length);
       for (let g = 1; g < groups.length; g++) {
         for (const idx of groups[g][1]) {
           failedCueIndices.add(idx);
@@ -251,7 +361,7 @@ function verifyTranslatedCues(srcCues = [], kmByIndex = {}) {
       errors.push({
         cue: groups[1]?.[1]?.[0] || 0,
         code: 'REPEATED_JUNK_KHMER',
-        detail: `Repeated >=5 times across different Chinese lines: "${junkText}"`,
+        detail: `Repeated >=5 times across different source lines: "${junkText}"`,
         text: junkText,
       });
     }
@@ -285,6 +395,9 @@ function buildKhmerSrtText(srcCues = [], kmByIndex = {}) {
 module.exports = {
   parseRawSrtCues,
   selectBestSourceSrt,
+  detectSourceLanguage,
+  normalizeSourceLanguageOverride,
+  extractAllowedNamesFromProfile,
   sanitizeKhmerCueForTts,
   verifyTranslatedCues,
   buildKhmerSrtText,

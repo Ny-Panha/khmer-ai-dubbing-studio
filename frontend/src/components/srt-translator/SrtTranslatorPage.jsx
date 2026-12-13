@@ -82,6 +82,7 @@ export default function SrtTranslatorPage({
   const [selectedLocalPath, setSelectedLocalPath] = useState(() => getInitialQueryFileParam());
 
   // Translation options
+  const [sourceLanguage, setSourceLanguage] = useState('auto');
   const [provider, setProvider] = useState('auto');
   const [outputFileName, setOutputFileName] = useState('');
   const [customDirection, setCustomDirection] = useState('');
@@ -193,7 +194,7 @@ export default function SrtTranslatorPage({
     setSplitNotice(null);
 
     if (sourceTab === 'upload' && !primarySrtContent.trim()) {
-      setFormError('សូម Upload File .srt ចិនជាមុនសិន!');
+      setFormError('សូម Upload File .srt ជាមុនសិន!');
       return;
     }
     if (sourceTab === 'downloaded' && !selectedLocalPath) {
@@ -204,6 +205,7 @@ export default function SrtTranslatorPage({
     setIsSubmitting(true);
     try {
       const payload = {
+        sourceLanguage,
         provider,
         outputFileName: outputFileName.trim(),
         customDirection: customDirection.trim(),
@@ -322,7 +324,7 @@ export default function SrtTranslatorPage({
           <form className="srt-panel srt-form-panel" onSubmit={handleStartTranslation}>
             <div className="srt-field">
               <div className="srt-label-row">
-                <span className="srt-label"><FileText size={14} /> 1. ជ្រើសរើស File Subtitle ចិន (.srt)</span>
+                <span className="srt-label"><FileText size={14} /> 1. ជ្រើសរើស File Subtitle (.srt — zh-Hans / zh-Hant / English)</span>
                 <div className="srt-seg-group">
                   <button
                     type="button"
@@ -371,7 +373,7 @@ export default function SrtTranslatorPage({
                   >
                     <Upload size={20} className="srt-accent-cyan" />
                     <span className="srt-dropzone-name">
-                      {primaryFileName || 'ចុច ឬ អូស File .srt ចិនដាក់ទីនេះ (zh-Hans / zh-Hant)'}
+                      {primaryFileName || 'ចុច ឬ អូស File .srt ដាក់ទីនេះ (zh-Hans / zh-Hant / English)'}
                     </span>
                     {primaryStats && (
                       <span className="srt-dropzone-meta">
@@ -399,7 +401,7 @@ export default function SrtTranslatorPage({
                 </select>
               )}
 
-              {/* Optional Secondary zh-Hant comparison file */}
+              {/* Optional Secondary comparison file */}
               <div className="srt-secondary-row">
                 <input
                   ref={secondaryInputRef}
@@ -415,7 +417,7 @@ export default function SrtTranslatorPage({
                 <span>
                   {secondaryFileName
                     ? `✓ ផ្ទៀងផ្ទាត់បន្ថែម: ${secondaryFileName}`
-                    : 'ស្រេចចិត្ត: បន្ថែម zh-Hant.srt ដើម្បីកែ ASR Homophone កាន់តែច្បាស់'}
+                    : 'ស្រេចចិត្ត: File .srt ទី២ (ភាសាដូចគ្នា — ឧ. zh-Hant ឬ same-language comparison)'}
                 </span>
                 <div style={{ display: 'flex', gap: 6 }}>
                   {secondaryFileName && (
@@ -435,6 +437,30 @@ export default function SrtTranslatorPage({
                   >
                     + ជ្រើស .srt ទី២
                   </button>
+                </div>
+              </div>
+            </div>
+
+            {/* 1.5 Source Language Selector */}
+            <div className="srt-field">
+              <div className="srt-label-row">
+                <span className="srt-label"><Languages size={14} /> ភាសាដើមនៃ File .srt (Source Language)</span>
+                <div className="srt-seg-group" data-testid="srt-source-language-selector">
+                  {[
+                    { id: 'auto', label: 'Auto (ស្គាល់ស្វ័យប្រវត្តិ)' },
+                    { id: 'zh', label: 'Chinese' },
+                    { id: 'en', label: 'English' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`srt-seg-btn ${sourceLanguage === opt.id ? 'active' : ''}`}
+                      onClick={() => setSourceLanguage(opt.id)}
+                      disabled={isRunning}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
                 </div>
               </div>
             </div>
@@ -560,6 +586,11 @@ export default function SrtTranslatorPage({
                 <Terminal size={15} /> ស្ថានភាព &amp; ការវិភាគសាច់រឿង AI
               </h2>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {activeJob?.sourceLanguage && (
+                  <span className="srt-status-pill" data-testid="srt-source-language-badge">
+                    🌐 {activeJob.sourceLanguage === 'en' ? 'English' : (activeJob.sourceLanguage === 'mixed' ? 'Mixed' : 'Chinese')}
+                  </span>
+                )}
                 {isPausedQuota && (
                   <span className="srt-status-pill is-warn" data-testid="srt-status-paused-quota-pill">
                     ⏸ ផ្អាក Quota ថ្ងៃនេះ
@@ -623,7 +654,10 @@ export default function SrtTranslatorPage({
             )}
 
             {/* Live Story Analysis Card */}
-            <SrtStoryProfileCard profile={activeJob?.storyProfile} />
+            <SrtStoryProfileCard
+              profile={activeJob?.storyProfile}
+              sourceLanguage={activeJob?.sourceLanguage || 'zh'}
+            />
 
             {/* Verification Gate & 1-Click Delivery */}
             {activeJob?.status === 'completed' && activeJob.outputFileName && (
