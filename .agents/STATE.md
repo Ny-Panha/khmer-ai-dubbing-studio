@@ -7,10 +7,20 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-13 19:41 (UTC+7)
-- **Branch:** `fix/voicebank-mirror-instant-switch` (merged `feat/step1-full-fast-no-gender-scan` so local workspace has BOTH Step 1 `Script Full`/`Script Fast` + Gender scan removal AND VoiceBank 4-worker parallel mirror + `Mirror X/Y` UI; `main` untouched at `f855374`).
+- **Timestamp:** 2026-12-13 20:36 (UTC+7)
+- **Branch:** `fix/voicebank-mirror-instant-switch` (merged Step 1 `Script Full`/`Script Fast` + VoiceBank 4-worker parallel mirror + sidebar UI & Khmer typo polish + Stage 6 fast-failover & 1-by-1 runner anti-stall timeouts; `main` untouched at `f855374`).
 
 ## Summary
+
+### 2026-12-13 20:36 — Stage 6 Fast-Failover (No 75s Timeout Stall) & 1-by-1 Runner Anti-Hang Timeouts ✅
+- **Root Causes Diagnosed on Live `ep_4` (70s video):**
+  1. Stage 6 burned `75s` grinding through exhausted/slow Free Tier 20 RPD models (`gemini-3.7-flash` → `3.8-flash` → `4-hydrogen` → `3-flash-preview`) with `[2s, 5s, 10s]` sleep backoffs before ever reaching `gemini-3.5-flash-lite` (which translated all 31 cues in `11s`), causing full-pipeline Auto-retry (`166.4s` total), and the recovery retry round went back to `gemini-4-hydrogen` (+22s) even after `activePrimaryModel` was already `gemini-3.5-flash-lite`.
+  2. `singleEpisodeRunners.js` (`getJobStatus` / `hydrateSingleEpisodeIfNeeded`) and `DubbingRunnerContext.jsx` (`refreshOriginEpisode`) had zero per-request timeouts, allowing a stalled socket/refresh to freeze the 1-by-1 queue at `100% DONE` without advancing to `EP5`.
+- **Fixes:**
+  - `backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`: Tightened `STAGE6_BATCH_TIMEOUT_MS` (`30s → 22s`), reduced inter-model cascade sleep (`[2000, 5000, 10000] → [400, 800, 1500]`), added fast-failover to ready Flash-Lite after 2 strong-model failures (or ≤35% budget left after ≥1 failure), kept proven `activePrimaryModel` first during recovery retry rounds, and tracked `cooldownCount` accurately.
+  - `frontend/src/features/dubbing-runner/singleEpisodeRunners.js` & `DubbingRunnerContext.jsx`: Added 10s–12s per-request `AbortController` timeouts on poll/hydration fetches and 10s `Promise.race` guards on post-episode `refreshOriginEpisode` calls so the 1-by-1 queue always advances cleanly.
+- **Verification:**
+  - Real `ep_1` (`70s`) live run: fast-failover jumped straight to `gemini-3.5-flash-lite` on Attempt 1 with **32/32 translated (`status=completed`, 0 full-pipeline retries)**; `npm run check:all`: **ALL 6 GATES PASSED in 8.30s (`179/179`)**.
 
 ### 2026-12-13 19:33 — Parallel VoiceBank Mirror Pipeline, Persistent Resume, Canonical Keys & `Mirror X/Y` UI (`fix/voicebank-mirror-instant-switch`) ✅
 - **4 Parallel Mirror Workers + Anti-Starvation & Restart Persistence:**

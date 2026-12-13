@@ -27,19 +27,44 @@ import {
   createStepResult,
 } from './dubbingExecutionAdapter';
 
-async function hydrateSingleEpisodeIfNeeded(ep, seriesId, { needVideo = false, needSegments = false } = {}) {
+function createTimedAbortSignal(parentSignal, timeoutMs) {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
+async function hydrateSingleEpisodeIfNeeded(ep, seriesId, { needVideo = false, needSegments = false, signal = null } = {}) {
   if (!ep || !seriesId || !ep.id) return ep;
   const hasVideoPath = Boolean(ep.video?.videoPath || ep.video?.videoUrl || ep.videoFile || ep.sourceVideoPath);
   const hasSegments = Array.isArray(ep.scriptData?.segments) && ep.scriptData.segments.length > 0;
   const missingVideo = needVideo && (ep.hasVideo || ep.video) && !hasVideoPath;
   const missingSegments = needSegments && !hasSegments && (ep.isSummary || checkEpisodeHasScript(ep));
   if (!missingVideo && !missingSegments) return ep;
+  const timed = createTimedAbortSignal(signal, 10000);
   try {
-    const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(ep.id)}`);
+    const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(ep.id)}`, {
+      signal: timed.signal,
+    });
     if (!res.ok) return ep;
     const data = await res.json();
     if (data?.episode) return { ...data.episode, isSummary: false };
-  } catch (_) {}
+  } catch (_) {} finally {
+    timed.cleanup();
+  }
   return ep;
 }
 
@@ -202,7 +227,13 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
       }
       throw new Error('Translation aborted by user');
     }
-    const st = await getJobStatus(jobId, { seriesId, episodeId: ep.id, signal }).catch(() => null);
+    const pollTimed = createTimedAbortSignal(signal, 12000);
+    let st = null;
+    try {
+      st = await getJobStatus(jobId, { seriesId, episodeId: ep.id, signal: pollTimed.signal }).catch(() => null);
+    } finally {
+      pollTimed.cleanup();
+    }
     const curStatus = st?.status || st?.job?.status;
     const progress = Number(st?.progress || st?.job?.progress || 0);
     const stageMsg = st?.stageMessage || st?.job?.stageMessage || '';

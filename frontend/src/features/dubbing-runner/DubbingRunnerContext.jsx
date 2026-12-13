@@ -1222,7 +1222,22 @@ export function DubbingRunnerProvider({
             failedEpIds: [...failedEpIds],
             reviewEpIds: [...reviewEpIds],
           });
-          await refreshOriginEpisode(currentEp.id).catch((refErr) => {
+  const refreshWithTimeout = (epId, timeoutMs = 10000) => {
+    let timer = null;
+    return Promise.race([
+      Promise.resolve(refreshOriginEpisode(epId)).finally(() => {
+        if (timer) clearTimeout(timer);
+      }),
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          console.warn(`[1-by-1 Runner] ⏱️ Refresh timed out after ${timeoutMs}ms for ${epId}; advancing to next episode.`);
+          resolve(null);
+        }, timeoutMs);
+      }),
+    ]);
+  };
+
+          await refreshWithTimeout(currentEp.id).catch((refErr) => {
             console.warn('[1-by-1 Runner] Refresh after review_needed notice:', refErr?.message || refErr);
           });
           continue;
@@ -1242,7 +1257,10 @@ export function DubbingRunnerProvider({
             failedEpIds: [...failedEpIds],
             reviewEpIds: [...reviewEpIds],
           });
-          await refreshOriginEpisode(currentEp.id).catch((refErr) => {
+          await Promise.race([
+            Promise.resolve(refreshOriginEpisode(currentEp.id)),
+            new Promise((resolve) => setTimeout(resolve, 10000)),
+          ]).catch((refErr) => {
             console.warn('[1-by-1 Runner] Refresh after episode failure notice:', refErr?.message || refErr);
           });
           continue;
@@ -1273,7 +1291,13 @@ export function DubbingRunnerProvider({
           failedEpIds: [...failedEpIds],
         });
 
-        await refreshOriginEpisode(currentEp.id).catch((refErr) => {
+        await Promise.race([
+          Promise.resolve(refreshOriginEpisode(currentEp.id)),
+          new Promise((resolve) => setTimeout(() => {
+            console.warn(`[1-by-1 Runner] ⏱️ Episode refresh timed out after 10s for ${currentEp.id}; continuing queue.`);
+            resolve(null);
+          }, 10000)),
+        ]).catch((refErr) => {
           console.warn('[1-by-1 Runner] Refresh after episode completion notice:', refErr?.message || refErr);
         });
       }
