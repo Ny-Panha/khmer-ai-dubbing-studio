@@ -245,7 +245,7 @@ test('Step 5: Batch Generate Studio (GeminiRouteModal) renders full 4-group Batc
   assert.match(geminiModalJsx, /Mode A: សន្ទនាតួអង្គ/);
   assert.match(geminiModalJsx, /Mode B: សម្រាយរឿង/);
   assert.match(geminiModalJsx, /🎭 កំប្លែង \/ គ្រួសារ/);
-  assert.match(geminiModalJsx, /បកប្រែឃ្លាខ្លីណែន ត្រូវចังหวាក់មាត់ 100% \(<= 5\.5 ព្យាង្គ\/វិនាទី ដោយអត្ថន័យពេញ\)/);
+  assert.match(geminiModalJsx, /បកប្រែឃ្លាខ្លីណែន ត្រូវចង្វាក់មាត់ 100% \(<= 5\.5 ព្យាង្គ\/វិនាទី ដោយអត្ថន័យពេញ\)/);
 
   // 3. State & Pipeline Wiring to startGenerationJob
   assert.match(geminiModalJsx, /generationMode:\s*pipelineMode/);
