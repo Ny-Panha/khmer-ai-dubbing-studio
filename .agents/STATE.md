@@ -23,7 +23,7 @@
   - Allowed locked cast/glossary names and capitalized proper nouns from the source cue in Khmer output while still flagging ordinary leaked English words (`the`, `you`, `because`, etc.) as `DISALLOWED_LATIN` (disabled Pinyin-syllable heuristic for `sourceLanguage === 'en'`). Made repeated-junk wording source-neutral.
 - **Frontend (`SrtTranslatorPage.jsx` + `SrtStoryProfileCard.jsx`):**
   - Updated upload label to `.srt (zh-Hans / zh-Hant / English)`, made secondary `.srt` label generic same-language comparison, added `Auto / Chinese / English` selector, displayed detected language badge (`Chinese / English / Mixed`), and adapted `SrtStoryProfileCard` labels so English jobs never show Pinyin/ASR-homophone wording while preserving `paused_quota` + Resume flow.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
+- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `node --test backend/tests/srt_ai_translator.test.js`: **14/14 PASS**.
   - `node --test backend/tests/srt_ai_translator.test.js backend/tests/gemini_quota_tracker.test.js backend/tests/gemini_key_pool*.test.js`: **23/23 PASS**.
@@ -42,7 +42,6 @@
   - `backend/services/srtTranslator/srtTranslatorEngine.js`: Caught `QUOTA_DAILY_EXHAUSTED` as resumable `paused_quota` (not `failed`), added worker isolation with chunk requeue (max 3 requeues, `completedChunks` counts successes only, missing cue ranges reported if chunks still fail after requeues), kept `chunkSize=55` and `concurrency=3` for `>300` cues unchanged.
   - `frontend/src/components/srt-translator/SrtTranslatorPage.jsx` & `SrtTranslatorPage.css`: Added `paused_quota` amber status pill, progress bar style, and paused-quota callout banner with Resume button reusing `handleResumeJob`.
   - `backend/tests/srt_ai_translator.test.js`: Added 5 new mock tests covering RPM wait-and-retry, 503 model memory & cooldown skip, daily exhaustion `paused_quota` + resume, chunk failure requeue isolation, and catalog `rpmLimit` pacing.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `node --test backend/tests/srt_ai_translator.test.js`: **10/10 PASS**.
   - `node --test backend/tests/srt_ai_translator.test.js backend/tests/gemini_quota_tracker.test.js backend/tests/gemini_key_pool*.test.js`: **19/19 PASS**.
@@ -56,7 +55,6 @@
   - `backend/workers/demucs_worker.py`: Restored clean `v3_subtitle_hybrid` behavior for `audio-separator` (`sfx_rescued = False` for zero `c s c s`, `apply_adaptive_speech_bleed_cancellation` for clean `-48 dB` Chinese dialogue removal, and `voc_wav_path=None if speech_intervals else src_vocals` so all non-subtitle gaps restore 100% crystal-clear original audio — footsteps, walking, fighting, BGM — while empty-subtitle runs still keep vocal-guard active). Retained OpenVINO Intel Iris Xe GPU FP16 acceleration.
   - `frontend/src/components/voice/VoiceSettings.jsx`: Removed redundant `<DubbingStepButton step="voice" />` card box & unused import from the `សំឡេង` inspector tab.
   - Rebuilt all **26/26** existing `no_vocals.wav` stems in place for `បន្តសាច់រឿងផ្ទាល់ពីតុលាការឈីងធានហ្វូ៖` with clean `v3_subtitle_hybrid`.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `vocal_activity_restoration.test.js` + `openvino_gpu_acceleration.test.js`: **10/10 PASS**.
   - `npm run check:all`: **ALL 6 GATES PASSED**.
@@ -77,7 +75,6 @@
     - `POST /api/webapp/admin/payments/reject`: Also edits `payment.adminMessageId` to `❌ REJECTED ដោយ Admin`.
   - `telegram_vip_bot/bot.js`: Stored `adminCaption` on bot-chat receipts too so approving them in the Mini App also edits the exact Admin DM caption.
   - `telegram_vip_bot/webapp.test.js`: Added regression test covering Mini App submit + approve for `3m` (\$2.50) and `6m` (\$4.50).
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:** `node --check` + `node --test telegram_vip_bot/*.test.js` → **34/34 PASS**. Ready to push `telegram_vip_bot/` to `main` so Render (`telegram-vip-bot-hc12`) auto-deploys.
 
 ### 2026-12-12 17:08 — Auto-Keep Original Laughter / Non-Speech (`skipped_non_speech`) in Demucs Preview & Export ✅
@@ -86,7 +83,6 @@
   - `backend/services/ffmpegService.js`: Mixes gated `vocals.wav` alongside `no_vocals.wav` + Khmer narration (`amix=inputs=3`) during Demucs exports (skipped under `youtubeSafeAudio`, `fightSfxOnly`, `soundMode=replace`, or `bgVolume <= 0.01`).
 - **Frontend Live Preview (`speechIntervals.js`, `audioSyncUtils.js`, `usePlayerAudioSync.js`):**
   - Excludes pure non-speech clips from `buildSpeakingIntervals`, adds `buildNonSpeechVocalIntervals` with spoken-dialogue subtraction, and temporarily crossfades original `<video>` audio on (muting `cleanBgAudio` so BGM never doubles) during pure laughter/non-speech windows under Demucs Clean BGM (still strictly muted during spoken dialogue, YouTube Safe Audio, Custom BGM, or manual mute).
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `oxlint --deny-warnings` on `nonSpeechVocalsOverlay.js` & `speechIntervals.js`: **0 warnings, 0 errors**.
   - `backend/tests/non_speech_laughter_preserve.test.js` (including real FFmpeg `volumedetect` verification: `> 40 dB` contrast inside vs `-90 dB` silence outside) + `frontend/src/utils/audioSyncUtils.test.js`: **25/25 PASS**.
@@ -98,19 +94,16 @@
   - `frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js`: Removed redundant `Pending-regen` backend HTTP patch when `willRegen === true` (already saved to `localStorage` and persisted by `/api/generate-audio` + `onSuccess`), eliminating lock contention and stale `audioOutdated: true` races.
   - `frontend/src/components/player/VideoPlayerPreview.jsx` & `ClipInspectorPanel.jsx`: Excluded `isVoiceSwitching` clips from `outdatedSegmentCount` and `isTextUpdated`.
   - `backend/routes/audio/ttsSingleSegmentHandler.js`: Forwarded `voiceSwitch: reqBody.voiceSwitch === true` into `generateSingleSegmentAudio` options.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:** `npm run check:all` **ALL 6 GATES PASSED** (`179/179` core tests, Vite build, lint, syntax, Python workers).
 
 ### 2026-12-12 08:12 — Fixed Voice Switch Jumping Clip Position Backward Onto VOICE 2 ✅
 - **Root Cause:** In `backend/services/ttsService.js` (`resolvePreservedAudioStart`), clips with `userCustomSpeed: true` (like `#152`) were reset from their placed `audioStartSec` back to `rawStartSec` (`268.00`), colliding with `#151` (`audioEndSec: 268.12`) and dropping `#152` onto VOICE 2. `singleClipVoiceHelpers.js` also accepted that reset `regenerated.audioStartSec`.
 - **Fix:** Preserved `segment.audioStartSec` unconditionally on `options.voiceSwitch === true` in `backend/services/ttsService.js`, locked `committedStartSec = preservedAudioStartSec` in `frontend/src/hooks/audio-dubbing/singleClipVoiceHelpers.js`, recomputed `audioEndSec` cleanly in `voiceSwitchMetadata.js`, and added regression assertion in `backend/tests/single_clip_voice_switch_autofit.test.js`.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:** `npm run check:all` **ALL 6 GATES PASSED** (`179/179` core tests, Vite build, lint, syntax, Python workers).
 
 ### 2026-12-12 08:07 — Fixed `projectStorage.js` Stripping `voiceAudioVariants` & Auto-Fit Fields (Restored 0ms Voice Switching) ✅
 - **Root Cause:** Compacting segments in `frontend/src/utils/projectStorage.js` (lines 1035–1040) dropped `voiceAudioVariants`, `deliveryVariants`, `autoStretch`, `autoFitted`, `autoStretched`, and `naturalAudioDuration` on every save/sync, wiping the client-side 0ms instant-switch cache (`variants: []`) and forcing slow backend FFmpeg roundtrips (`3–13s`) even when both voices were already generated.
 - **Fix:** Preserved `voiceAudioVariants`, `deliveryVariants`, `naturalAudioDuration`, `autoStretch`, `autoFitted`, and `autoStretched` in `frontend/src/utils/projectStorage.js`.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:** `npm run check:all` **ALL 6 GATES PASSED** (`179/179` core tests, Vite build, lint, syntax, Python workers).
 
 ### 2026-12-12 07:19 — Protected Manual User Voice Overrides During `ស្កេនភេទ` (`episodeGenderRescan.js`) ✅
@@ -119,14 +112,12 @@
   - `backend/services/episodeGenderRescan.js`: Added `isManualVoiceOverride`, `restorePreservedManualSegments`, and default `preserveManualOverrides = true` — manual voice edits are kept 100% untouched (voice, audioUrl, ttsStatus, speed) and skipped before Gemini API calls.
   - `backend/routes/scriptRoutes.js`: Passed `preserveManualOverrides: req.body?.overwriteManual !== true` and returned `preservedManualCount`.
   - `backend/tests/episode_gender_gemini_first.test.js` (6/6 PASS) & `backend/tests/male_female_speaker_detection_batch.test.js` (5/5 PASS): Added regression coverage for default manual-override protection and explicit `overwriteManual: true`.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:** `oxlint --deny-warnings` (**0 warnings, 0 errors**), `11/11` gender rescan tests PASS, `npm run check:all` **ALL 6 GATES PASSED** (`179/179`).
 
 ### 2026-12-12 06:44 — Instant 0ms VoiceBank Hydration on `ស្កេនភេទ` (`POST /api/rescan-episode-gender`) ✅
 - **Backend:**
   - `backend/services/episodeGenderVoiceBankHydrator.js` (new): Checks `khmer_tts_voice_bank` (`getCachedPhrase`) for every gender-switched/outdated `out_loud` clip (`km-KH-PisethNeural` / `km-KH-SreymomNeural`), copies cached MP3 locally into the episode `audio/` folder with provenance sidecar, and marks the clip `ttsStatus: "ready"`, `audioOutdated: false`, `audioGenerated: true` immediately (0ms Edge TTS call). Uncached clips remain `outdated` for Stage 2.
   - `backend/routes/scriptRoutes.js`: Wired `hydrateRescannedSegmentsFromVoiceBank` into `POST /api/rescan-episode-gender` and returned `hydratedFromVoiceBankCount` / `remainingOutdatedCount`.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `oxlint --deny-warnings backend/services/episodeGenderVoiceBankHydrator.js`: **0 warnings, 0 errors**.
   - `episode_gender_gemini_first.test.js` (5/5 PASS) + `male_female_speaker_detection_batch.test.js` (5/5 PASS) = **10/10 PASS**.
@@ -138,7 +129,6 @@
   - `frontend/src/hooks/audio-dubbing/useSingleClipVoiceSwitch.js` & `singleClipVoiceHelpers.js`: Always keep Auto-Fit active by default (`shouldAutoFit = !isManualSpeed`) on voice switch, pass `autoStretch: true` + `fitWindow`, reject severely-overflowing stale `1.0x` cached variants, and apply `preserveFittedClipSlotBounds`.
   - `frontend/src/hooks/audio-dubbing/voiceSwitchHelpers.js` & `voiceSwitchMetadata.js`: Added `allowDefaultAutoFit` in `resolveAutoFitVoiceSwitchWindow` with `targetEndSec` (respects dialogue slot `endSec` when a trailing Gap exists so voice switching doesn't spill `+1.0s` into the Gap, while preserving non-overlap bounds and manual custom speed opt-out).
   - `frontend/src/hooks/audio-dubbing/useSpeakerVoiceActions.js`: Enabled default `autoStretch: !seg.userCustomSpeed` and `availableSlotDuration` on speaker-wide voice switches.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `backend/tests/single_clip_voice_switch_autofit.test.js` (added `#74` trailing-gap & 1.00x-to-slower-voice regression test): **PASS**.
   - `npm run check:all`: **ALL 6 GATES PASSED** (`179/179` core tests, Vite build, backend/frontend lint, syntax, Python workers).
@@ -163,7 +153,6 @@
 - **Frontend UI & Navigation:**
   - `frontend/src/components/srt-translator/SrtTranslatorPage.jsx` + `SrtStoryProfileCard.jsx` + `SrtTranslatorPage.css` + `frontend/src/services/api/srtTranslatorApi.js`: New **`SRT AI`** route (`/srt-translator`) in `StudioNavRail.jsx`, `ModalContext.jsx`, and `App.jsx` with Upload `.srt` (+ optional `zh-Hant` comparison) or pick from `E:\BiliBili`, live Story Analysis card (plot summary, genre, cast, glossary, homophones), 3-stage progress + Resume/Cancel, 1-click **Download `.km.srt`**, and 1-click **Auto-Split into Active Series**.
   - `frontend/src/components/download/DownloadPage.jsx`: Added 1-click **`បកប្រែ SRT AI →`** shortcut button right beside `1 .srt ✓` on downloaded videos.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `backend/tests/srt_ai_translator.test.js`: **5/5 PASS** (source comparison, TTS sanitizer, quality gate, skill prompts, full 3-stage mock E2E with sub-split recovery, auto-repair, UTF-8 LF verification & disk checkpoint resume).
   - `oxlint -D no-unused-vars -D no-undef` across all 11 files: **0 errors**; `node --check`: PASS.
@@ -189,7 +178,6 @@
 - **Frontend (`frontend/src/components/download/DownloadPage.jsx`, `DownloadPage.css`, `downloadApi.js`, `App.jsx`):**
   - Removed unnecessary UI bloat (subtitle language dropdown, 4-way Cookies radio group, Chrome/Edge DPAPI selector, custom binary path input); kept only URL, Target Series Folder, conditional BiliBili `cookies.txt` upload, and live progress/speed/ETA + clean log console.
   - Fixed Cancel polling (keeps polling until backend confirms `status === 'cancelled'`) and prevented overlapping polls.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `node --test backend/tests/ytdlp_download_page.test.js`: **7/7 PASS**.
   - `npm run check:all`: **ALL 6 GATES PASSED in 9.78s (`179/179 PASS`, 0 lint errors, Vite build PASS)**.
@@ -219,7 +207,6 @@
 - **Default Upload Hardened (`ភាគ -> Import Full .SRT` in `EpisodesTab.jsx`, Image 3):**
   - `backend/routes/scriptRoutes.js`: Stamped `freshEp.lastModified = updatedAt` on `/api/dubbing/import-subtitles` and `/api/dubbing/import-full-srt-split`.
   - `frontend/src/hooks/useSeriesManager.js` & `frontend/src/components/media/EpisodesTab.jsx`: Added `{ force: true }` bypass to `refreshSeriesFromServer()` so uploading via `Import Full .SRT` immediately refreshes all 25 episodes and active episode scripts without hitting the 10-second `SERIES_LIST_FRESH_TTL_MS` cache.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `oxlint -D no-unused-vars -D no-undef` on `DubbingModeTab.jsx`, `MediaLibrary.jsx`, `EpisodesTab.jsx`, `useSeriesManager.js`: **0 errors** (0 unused vars / 0 undef).
   - `backend/tests/full_srt_auto_split.test.js`: **3/3 PASS**; `node --check backend/routes/scriptRoutes.js`: **PASS**.
@@ -266,7 +253,6 @@
   - `backend/workers/demucs_worker.py`: Added `try_enable_openvino_gpu_mdx()` wiring OpenVINO `GPU` FP16 static-shape inference (`[1, 4, 3072, 256]`) with persistent `CACHE_DIR`, env overrides (`DRAGONDUB_OPENVINO_GPU=0`, `DRAGONDUB_OPENVINO_PRECISION=f32`), and per-chunk `np.isfinite` + exception auto-fallback to CPU ONNX Runtime; reported `device: "openvino-gpu"` and `accelerator` metadata.
   - `backend/services/audioSeparationService.js`: Preserved 20m default `resolveDemucsTimeouts({}, {})` while auto-scaling `maxTimeoutMs` safely for long >10m single-file movies (up to 4h cap) and saving `device` in `provenance.json`.
   - `backend/tests/openvino_gpu_acceleration.test.js`: Added unit/regression tests for env/device guards, NaN CPU fallback, and 2h movie timeout scaling (**2/2 PASS**).
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `openvino_gpu_acceleration.test.js` (**2/2 PASS**), `vocal_activity_restoration.test.js` (**5/5 PASS**), `demucs_worker_stability_and_watchdog.test.js` (**5/5 PASS**).
   - `npm run check:all`: **ALL 6 GATES PASSED in 19.06s** (`179/179 PASS`, 0 lint errors, Python workers PASS, Vite build PASS), `git diff --check` clean.
@@ -324,7 +310,6 @@
 - **Output Created:**
   - `SRT-KHMER/YyvE8T-ak68_CangLanMecha.km.srt` (1,931/1,931 cues, 227,083 bytes, LF UTF-8 without BOM matching `FianceeSchoolBeauty.km.srt`).
   - Natural colloquial spoken Khmer dubbing tone (`អញ / ហ្អែង / ឯង / ម៉េចហា / ទៅៗ / វើយ`) + 90 upgraded comedic/playful banter & roasting lines across all 4 acts, with studio-standard Spaced Hanyu Pinyin character names and accurate Chinese-to-Khmer numbers (`1亿 = 100 លាន`, `2亿 = 200 លាន`, `10亿 = 1 ពាន់លាន`).
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - Full 1,931-cue verification against `backend/utils/translationQuality.js` (`validateKhmerTranslationQuality`, `findDisallowedLatinWords`, Hanzi/Thai/Lao leak checks, timestamp parity): **1,931/1,931 PASS (`0` errors)**.
 - **Active Environment:** No dev servers started this session.
@@ -348,7 +333,6 @@
   - `frontend/src/hooks/useSeriesManager.js`: Parallelized series summary, stale list refresh, and predicted full episode fetch in `handleSwitchSeries` under a shared `AbortController` (`episodeRequest.current`), and eliminated duplicate `applyEpisodeToWorkspace`.
   - `frontend/src/context/jobQueueStore.js` & `frontend/src/components/media/ScriptReviewTab.jsx`: Added `useOptionalSharedJobQueue()` so episode switches read live active repair jobs in 0ms from `JobQueueContext` instead of firing HTTP `GET /api/jobs?filter=active`.
   - `backend/tests/demucs_worker_stability_and_watchdog.test.js`: Raised Test 3 (non-timeout completion test) `stallTimeoutMs` from 5s → 15s to prevent Windows CPU-contention flakes during parallel `check:all`.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `npm --prefix frontend run build`: **0 warnings**, `index.js = 289.41 kB` (built in `1.21s`).
   - 6 targeted suites (`batch5_frontend_60fps_and_bundle_split`, `audioSyncUtils`, `playback_proxy_and_webaudio_0ms`, `job_queue_and_shutdown`, `batch3_frontend_p0_state_memo_playback`, `waveform_playback_sync`): **47/47 PASS (`0` fail)**.
@@ -374,7 +358,6 @@
   - `backend/middleware/mediaStream.js`: Added `304 Not Modified` for matching `If-None-Match` on non-Range, non-streamed files while keeping `Cache-Control: no-store` on video & large WAV streams.
   - `backend/routes/audio/ttsSingleSegmentHandler.js`: Kept immutable content-hashed URLs clean (no `?t=`) on normal synth so `Cache-Control: immutable` hits 100%, while still cache-busting on `forceRegen: true` or legacy filenames.
   - `backend/server.js`: Removed redundant duplicate `/api/series` body parser mount; global error handler now honors `err?.status || err?.statusCode` (400–599) instead of forcing `500`.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `node --check` on all 18 modified backend files: **0 failures**.
   - 9 targeted suites (`batch4_backend_latency_speedups`, `media_stream_segment_cache`, `single_segment_instant_regen`, `source_proxy`, `segment_speed_instant`, `auto_fit_speech_speed`, `playback_proxy_and_webaudio_0ms`, `auto_split_export`, `series_persist_and_sync`): **65/65 PASS (`0` fail)**.
@@ -397,7 +380,6 @@
   - `SponsorOverlay.jsx`: Consolidated to a single `<video>` element (no double decode/audio when chroma-key is off).
   - `stepProgressStream.js`: Reset `eventSource = null` when `EventSource.CLOSED` + added 2s clock-skew grace on `waitForStepProgress`.
   - `useSeriesManager.js`, `useWorkspaceMedia.js`, `useVideoRender.js`, `ScriptReviewTab.jsx`, `DownloadPage.jsx`, `TimelineToolbar.jsx`: Optional-chained `ep.video?.videoUrl`, added abort/token guards against stale video/render cross-episode overwrites + timer cleanup, cleared `DebouncedScriptTextarea` timer on unmount, decoupled `DownloadPage` mount effect from `customBinaryPath`, and added 8s timeout + `<video>` cleanup in `probeBrowserVideoDuration`.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `backend/tests/batch3_frontend_p0_state_memo_playback.test.js` + 5 playback/runner/audio/waveform suites: **61/61 PASS (`0` fail)**.
   - `npm run check:all`: **ALL 6 GATES PASSED in 8.16s (178/178 PASS, 0 lint errors, Vite build PASS)**.
@@ -420,7 +402,6 @@
   - Wired `registerProcess` into `ffmpegService.js`, `stage4_analyzeDialogueAudio.js`, `smartReframeService.js`, `episodeGenderRescan.js`, `mp4Faststart.js`; wired `AbortController` into `activeTtsJobs` + `cancelTtsJob` (`ttsService.js`).
   - `backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`: Added abort-aware `sleepWithAbort`, atomic temp+rename checkpoint writes, and `TRANSLATION_FAILED` flagging for unattempted trailing waves after early wave break.
   - Updated the 3 pre-existing failing tests (`stage6_translation_fallback_and_tts_guard.test.js`, `voice_switch_fast_path.test.js`, `timeline_step_d_real_app_acceptance.test.js`) and added `backend/tests/batch2_backend_data_integrity_and_process_safety.test.js`.
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - 8 targeted suites (Batch 2 + Stage 6 + voice-switch + timeline Step D + split-storage + 1-by-1 runner + auto-split + speed): **68/68 PASS** (`0` fail).
   - `node --check` (23 modified backend files): **0 failures**.
@@ -437,7 +418,6 @@
   - `P0-FE-4`: Forwarded `AbortSignal` in `generateAudioApi` (`frontend/src/services/api/audioApi.js`) and `ocrOnly` end-to-end in `generateScriptApi` (`frontend/src/services/api/pipelineApi.js`) + `/api/generate-script` (`backend/routes/scriptRoutes.js`).
   - `P0-BE-1`: Added missing `await` before all 3 delegated handlers inside `try/catch` in `backend/routes/audio/ttsGenerateRoutes.js:282-290`.
   - `P0-BE-2`: Added `clampedEnd < start` → HTTP `416` guard + outer `try/catch` on async route handlers in `backend/middleware/mediaStream.js` (keeping `Cache-Control: no-store` untouched).
-- **Viewer-Friendly Dubbing Tone Lock (2026-12-13 15:30):** Removed harsh/vulgar `អញ / ហ្អែង / អា-insults / ងាប់អញហើយ` examples from `srtSkillPromptBuilder.js` (both ZH and EN instructions + Stage 1 schemas) and `SrtTranslatorPage.jsx` placeholder; replaced with sharp, watchable Khmer dubbing tone (`យើង / ឯង`, `ខ្ញុំ / ឯង`, teasing/sarcastic/scolding — `ឌឺ, លេងសើច, ថាឱ្យ` without vulgar cursing).
 - **Verification:**
   - `backend/tests/batch1_p0_crashes_and_api_drops.test.js` + `backend/tests/media_stream_segment_cache.test.js`: **8/8 PASS**.
   - `npm --prefix frontend run lint -- --quiet` (with `no-undef: error`): **0 errors**.
