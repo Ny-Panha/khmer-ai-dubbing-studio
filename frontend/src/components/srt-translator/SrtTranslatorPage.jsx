@@ -514,7 +514,7 @@ export default function SrtTranslatorPage({
                 className="srt-textarea"
                 value={customDirection}
                 onChange={(e) => setCustomDirection(e.target.value)}
-                placeholder="ឧ. កំប្លែងលេងសើចឌឺដងគ្នាខ្លាំង ប្រើ អញ/ហ្អែង ពេលជេរគ្នា..."
+                placeholder="ឧ. កំប្លែងលេងសើចឌឺដងគ្នា ថាឱ្យបែបឈ្លាសវៃ ប្រើ យើង/ឯង មិនជេរគ្រោតគ្រាត..."
                 disabled={isRunning}
               />
             </div>
