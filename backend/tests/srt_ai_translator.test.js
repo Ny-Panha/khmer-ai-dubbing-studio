@@ -23,7 +23,12 @@ const {
   resumeSrtTranslationJob,
   getSrtTranslationJob,
 } = require('../services/srtTranslator/srtTranslatorEngine');
-const { parseStrictJsonResponse } = require('../services/srtTranslator/srtTranslatorAiCaller');
+const {
+  parseStrictJsonResponse,
+  callAiJsonWithCascade,
+  resetAiCallerState,
+} = require('../services/srtTranslator/srtTranslatorAiCaller');
+const { GeminiQuotaTracker } = require('../services/geminiQuotaTracker');
 
 const SAMPLE_ZH_SRT = [
   '1',
@@ -282,4 +287,349 @@ test('startSrtTranslationJob runs full 3-stage pipeline with sub-split recovery,
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+function buildMultiChunkSrt(cueCount) {
+  const lines = [];
+  for (let i = 1; i <= cueCount; i++) {
+    const startSec = (i - 1) * 2;
+    const endSec = startSec + 1;
+    const fmt = (sec) => {
+      const m = String(Math.floor(sec / 60)).padStart(2, '0');
+      const s = String(sec % 60).padStart(2, '0');
+      return `00:${m}:${s},000`;
+    };
+    lines.push(String(i), `${fmt(startSec)} --> ${fmt(endSec)}`, `测试台词第${i}句`, '');
+  }
+  return lines.join('\n');
+}
+
+function buildCleanTranslationsFromPrompt(promptText) {
+  const translations = {};
+  const re = /^(\d+)\|\d+(?:\.\d+)?s\|/gm;
+  let m;
+  while ((m = re.exec(String(promptText || ''))) !== null) {
+    const idx = m[1];
+    translations[idx] = `ឃ្លាសាកល្បងទី ${idx} និយាយធម្មតា!`;
+  }
+  return translations;
+}
+
+const MOCK_STORY_PROFILE_JSON = JSON.stringify({
+  storySlugEn: 'QuotaResilienceTest',
+  storyTitleKm: 'សាកល្បង Quota',
+  primaryGenre: 'modern_drama',
+  secondaryGenre: '',
+  summaryKm: 'រឿងសាកល្បងប្រព័ន្ធរង់ចាំ Quota ។',
+  actingStyleNotes: 'ធម្មជាតិ',
+  castVoiceSheet: [],
+  lockedGlossary: [],
+  asrHomophones: [],
+});
+
+test('1) All models 429 RPM (short retry) then success -> job waits, completes, never fails, no cue lost', async () => {
+  resetAiCallerState();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srt-quota-wait-'));
+  const jobsDir = path.join(tmpRoot, 'jobs');
+  const outputDir = path.join(tmpRoot, 'SRT-KHMER');
+
+  try {
+    let chunkPhaseCalls = 0;
+    const client = {
+      models: {
+        async generateContent({ model, contents }) {
+          const text = String(contents || '');
+          if (text.includes('castVoiceSheet')) {
+            return { text: MOCK_STORY_PROFILE_JSON };
+          }
+          chunkPhaseCalls++;
+          // First 2 calls (model-a and model-b in round 1) both hit 429 RPM with 1s retry
+          if (chunkPhaseCalls <= 2) {
+            const err = new Error(`429 RESOURCE_EXHAUSTED on ${model}`);
+            err.status = 429;
+            err.retryAfterSec = 1;
+            err.minCooldownSec = 1;
+            throw err;
+          }
+          return { text: JSON.stringify({ translations: buildCleanTranslationsFromPrompt(text) }) };
+        },
+      },
+    };
+
+    const { job, donePromise } = startSrtTranslationJob(
+      {
+        primarySrtContent: SAMPLE_ZH_SRT,
+        primaryFileName: 'rpm_wait.srt',
+        provider: 'gemini',
+      },
+      {
+        jobsDir,
+        outputDir,
+        mockPlan: [{ provider: 'gemini', client, models: ['gemini-3.5-flash', 'gemini-3.6-flash'] }],
+        quotaWaitConfig: { minWaitMs: 1050, maxWaitMs: 2500, jitterMs: 20, maxWaitRounds: 5 },
+        concurrency: 1,
+      }
+    );
+
+    await donePromise;
+    const finalJob = getSrtTranslationJob(job.id, jobsDir);
+    assert.equal(finalJob.status, 'completed');
+    assert.equal(finalJob.completedCues, 4);
+    assert.equal(finalJob.error, null);
+    assert.ok(
+      finalJob.logs.some((l) => /Quota cooldown|រង់ចាំ/.test(l.text)),
+      'Expected quota cooldown wait log to be recorded'
+    );
+    const outPath = path.join(outputDir, finalJob.outputFileName);
+    assert.ok(fs.existsSync(outPath));
+    const parsedOut = parseRawSrtCues(fs.readFileSync(outPath, 'utf8'));
+    assert.equal(parsedOut.totalCues, 4);
+    assert.equal(parsedOut.emptyCount, 0);
+  } finally {
+    resetAiCallerState();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('2) Model A 503 once -> next chunk starts at lastGoodModel and skips Model A while cooled', async () => {
+  resetAiCallerState();
+  const callHistory = [];
+  const logs = [];
+  let modelAFailedOnce = false;
+
+  const client = {
+    models: {
+      async generateContent({ model }) {
+        callHistory.push(model);
+        if (model === 'model-a' && !modelAFailedOnce) {
+          modelAFailedOnce = true;
+          const err = new Error('503 Service Unavailable');
+          err.status = 503;
+          err.retryAfterSec = 30;
+          throw err;
+        }
+        return { text: JSON.stringify({ ok: true, model }) };
+      },
+    },
+  };
+
+  const mockPlan = [{ provider: 'gemini', client, models: ['model-a', 'model-b'] }];
+
+  // Chunk 1: model-a returns 503 (only 1 attempt, no immediate retry), falls over to model-b
+  const res1 = await callAiJsonWithCascade({
+    prompt: 'chunk 1',
+    systemInstruction: 'sys',
+    mockPlan,
+    onLog: (m) => logs.push(m),
+  });
+  assert.equal(res1.model, 'model-b');
+  assert.deepEqual(callHistory, ['model-a', 'model-b']);
+
+  // Chunk 2: starts directly at lastGoodModel (model-b), never calls cooled model-a
+  const res2 = await callAiJsonWithCascade({
+    prompt: 'chunk 2',
+    systemInstruction: 'sys',
+    mockPlan,
+    onLog: (m) => logs.push(m),
+  });
+  assert.equal(res2.model, 'model-b');
+  assert.deepEqual(callHistory, ['model-a', 'model-b', 'model-b']);
+
+  // If model-b temporarily fails with non-cooldown error, cooled model-a is STILL skipped without HTTP call
+  const failOncePlan = [
+    {
+      provider: 'gemini',
+      models: ['model-a', 'model-b'],
+      client: {
+        models: {
+          async generateContent({ model }) {
+            callHistory.push(`p2:${model}`);
+            if (model === 'model-b') {
+              const err = new Error('400 Bad Request');
+              err.status = 400;
+              throw err;
+            }
+            return { text: JSON.stringify({ ok: true }) };
+          },
+        },
+      },
+    },
+  ];
+  await assert.rejects(
+    () =>
+      callAiJsonWithCascade({
+        prompt: 'chunk 3',
+        systemInstruction: 'sys',
+        mockPlan: failOncePlan,
+        quotaWaitConfig: { maxWaitRounds: 0 },
+        onLog: (m) => logs.push(m),
+      }),
+    /400 Bad Request/
+  );
+  assert.equal(callHistory.includes('p2:model-a'), false, 'Cooled model-a must be skipped without HTTP call');
+  assert.ok(logs.some((m) => m.includes('model-a') && m.includes('cooldown')));
+  resetAiCallerState();
+});
+
+test('3) All models daily-exhausted -> job status becomes paused_quota and checkpoint is resumable', async () => {
+  resetAiCallerState();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srt-daily-paused-'));
+  const jobsDir = path.join(tmpRoot, 'jobs');
+  const outputDir = path.join(tmpRoot, 'SRT-KHMER');
+
+  try {
+    const srt60 = buildMultiChunkSrt(45);
+    let chunkCalls = 0;
+
+    const dailyFailClient = {
+      models: {
+        async generateContent({ model, contents }) {
+          const text = String(contents || '');
+          if (text.includes('castVoiceSheet')) {
+            return { text: MOCK_STORY_PROFILE_JSON };
+          }
+          chunkCalls++;
+          // Chunk 1 succeeds, then all models report daily exhaustion on Chunk 2
+          if (chunkCalls === 1) {
+            return { text: JSON.stringify({ translations: buildCleanTranslationsFromPrompt(text) }) };
+          }
+          const err = new Error(`429 Daily RPD exhausted on ${model}`);
+          err.status = 429;
+          err.allKeysDailyExhausted = true;
+          throw err;
+        },
+      },
+    };
+
+    const { job, donePromise } = startSrtTranslationJob(
+      {
+        primarySrtContent: srt60,
+        primaryFileName: 'daily_pause.srt',
+        provider: 'gemini',
+        chunkSize: 20,
+      },
+      {
+        jobsDir,
+        outputDir,
+        mockPlan: [{ provider: 'gemini', client: dailyFailClient, models: ['gemini-3.5-flash', 'gemini-3.6-flash'] }],
+        concurrency: 1,
+      }
+    );
+
+    await donePromise;
+    const pausedJob = getSrtTranslationJob(job.id, jobsDir);
+    assert.equal(pausedJob.status, 'paused_quota');
+    assert.equal(pausedJob.stageCode, 'paused_quota');
+    assert.equal(pausedJob.canResume, true);
+    assert.equal(pausedJob.completedCues, 20);
+    assert.ok(pausedJob.completedCues < pausedJob.totalCues);
+
+    // Resume after daily quota resets
+    resetAiCallerState();
+    const healthyClient = {
+      models: {
+        async generateContent({ contents }) {
+          const text = String(contents || '');
+          assert.equal(text.includes('castVoiceSheet'), false, 'Resume must reuse checkpoint storyProfile');
+          return { text: JSON.stringify({ translations: buildCleanTranslationsFromPrompt(text) }) };
+        },
+      },
+    };
+
+    const resumed = resumeSrtTranslationJob(
+      job.id,
+      {},
+      {
+        jobsDir,
+        outputDir,
+        mockPlan: [{ provider: 'gemini', client: healthyClient, models: ['gemini-3.5-flash'] }],
+        concurrency: 1,
+      }
+    );
+    await resumed.donePromise;
+    const completedJob = getSrtTranslationJob(job.id, jobsDir);
+    assert.equal(completedJob.status, 'completed');
+    assert.equal(completedJob.completedCues, 45);
+  } finally {
+    resetAiCallerState();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('4) One chunk fails once, others succeed -> requeue succeeds, completedChunks counts successes only, job completes', async () => {
+  resetAiCallerState();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srt-requeue-test-'));
+  const jobsDir = path.join(tmpRoot, 'jobs');
+  const outputDir = path.join(tmpRoot, 'SRT-KHMER');
+
+  try {
+    const srt60 = buildMultiChunkSrt(60); // 3 chunks of 20
+    let failedChunk2Once = false;
+
+    const flakyClient = {
+      models: {
+        async generateContent({ contents }) {
+          const text = String(contents || '');
+          if (text.includes('castVoiceSheet')) {
+            return { text: MOCK_STORY_PROFILE_JSON };
+          }
+          // Fail chunk 2 (contains cue 21|) once with a non-cooldown error so worker requeues it
+          if (/^21\|/m.test(text) && !failedChunk2Once) {
+            failedChunk2Once = true;
+            const err = new Error('Simulated chunk 2 transient failure');
+            err.status = 400;
+            throw err;
+          }
+          return { text: JSON.stringify({ translations: buildCleanTranslationsFromPrompt(text) }) };
+        },
+      },
+    };
+
+    const { job, donePromise } = startSrtTranslationJob(
+      {
+        primarySrtContent: srt60,
+        primaryFileName: 'requeue_demo.srt',
+        provider: 'gemini',
+        chunkSize: 20,
+      },
+      {
+        jobsDir,
+        outputDir,
+        mockPlan: [{ provider: 'gemini', client: flakyClient, models: ['gemini-3.5-flash'] }],
+        concurrency: 3,
+      }
+    );
+
+    await donePromise;
+    const finalJob = getSrtTranslationJob(job.id, jobsDir);
+    assert.equal(finalJob.status, 'completed');
+    assert.equal(finalJob.completedChunks, 3);
+    assert.equal(finalJob.completedCues, 60);
+    assert.ok(finalJob.logs.some((l) => l.text.includes('ដាក់ចូលជួរសាកម្តងទៀត (1/3)')));
+  } finally {
+    resetAiCallerState();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('5) getRecommendedPacingDelayMs paces against catalog rpmLimit (5 for full Flash) and falls back to settings.rpmPerKey', () => {
+  const tracker = new GeminiQuotaTracker({ persistEnabled: false });
+  tracker.updateSettings({ useAllKeysFast: false, rpmPerKey: 15 });
+  const key = 'AIzaSyTestKeyForPacing12345';
+  const now = Date.now();
+  // Record 4 requests in the last 10 seconds
+  for (let i = 0; i < 4; i++) {
+    tracker.recordSuccess(key, { model: 'gemini-3.5-flash', now: now - (4 - i) * 1000 });
+  }
+  // Full Flash model has catalog rpmLimit=5 -> floor(5 * 0.8) = 4 -> pacing engages (> 0)
+  const flashDelay = tracker.getRecommendedPacingDelayMs(key, now, 'gemini-3.5-flash');
+  assert.ok(flashDelay > 0, `Expected pacing delay > 0 for 5-RPM Flash model, got ${flashDelay}`);
+
+  // Flash-Lite model has catalog rpmLimit=15 -> floor(15 * 0.8) = 12 -> no delay at 4 requests
+  const liteDelay = tracker.getRecommendedPacingDelayMs(key, now, 'gemini-3.5-flash-lite');
+  assert.equal(liteDelay, 0);
+
+  // Unknown model falls back to settings.rpmPerKey (15) -> no delay at 4 requests
+  const unknownDelay = tracker.getRecommendedPacingDelayMs(key, now, 'custom-unknown-model');
+  assert.equal(unknownDelay, 0);
 });

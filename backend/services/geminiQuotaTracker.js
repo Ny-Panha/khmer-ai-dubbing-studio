@@ -836,11 +836,21 @@ class GeminiQuotaTracker {
   /**
    * When Safe Pacing is enabled (useAllKeysFast === false), returns a bounded delay (ms)
    * if the key is approaching its 1-minute RPM cap so batch jobs avoid burst 429 errors.
+   * Uses the model's catalog rpmLimit when known, falling back to settings.rpmPerKey.
    */
-  getRecommendedPacingDelayMs(apiKey, now = Date.now()) {
+  getRecommendedPacingDelayMs(apiKey, nowOrModel = Date.now(), modelNameArg = null) {
     if (this.settings.useAllKeysFast || !apiKey) return 0;
+    const now = typeof nowOrModel === 'number' && Number.isFinite(nowOrModel) ? nowOrModel : Date.now();
+    const modelName = typeof nowOrModel === 'string' ? nowOrModel : modelNameArg;
+    const cleanModel = String(modelName || '').trim();
+    const catalogEntry = cleanModel
+      ? GEMINI_MODEL_CATALOG.find((m) => m.id === cleanModel) || null
+      : null;
     const rec = this._ensureRecord(apiKey, now);
-    const rpmLimit = Math.max(1, this.settings.rpmPerKey);
+    const catalogRpm = catalogEntry && Number.isFinite(catalogEntry.rpmLimit) && catalogEntry.rpmLimit > 0
+      ? catalogEntry.rpmLimit
+      : null;
+    const rpmLimit = Math.max(1, catalogRpm ?? this.settings.rpmPerKey);
     const rpmUsed = rec.recentTimestamps.length;
     if (rpmUsed < Math.max(2, Math.floor(rpmLimit * 0.8))) {
       return 0;

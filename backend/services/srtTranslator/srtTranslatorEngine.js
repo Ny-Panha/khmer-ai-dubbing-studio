@@ -24,12 +24,17 @@ const {
   buildChunkTranslatePrompt,
   buildRepairCuesPrompt,
 } = require('./srtSkillPromptBuilder');
-const { callAiJsonWithCascade, sleepWithAbort } = require('./srtTranslatorAiCaller');
+const {
+  QUOTA_DAILY_EXHAUSTED_CODE,
+  callAiJsonWithCascade,
+  sleepWithAbort,
+} = require('./srtTranslatorAiCaller');
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const DEFAULT_SRT_KHMER_DIR = path.join(REPO_ROOT, 'SRT-KHMER');
 const DEFAULT_JOBS_DIR = path.join(uploadsDir, 'srt_jobs');
 const MAX_JOB_LOGS = 250;
+const MAX_CHUNK_REQUEUES = 3;
 
 const activeJobs = new Map();
 const jobAbortControllers = new Map();
@@ -91,9 +96,9 @@ function buildPublicJobSnapshot(job) {
     storyProfile: job.storyProfile || null,
     verificationReport: job.verificationReport || null,
     canResume: Boolean(
-      (job.status === 'cancelled' || job.status === 'failed') &&
+      (job.status === 'cancelled' || job.status === 'failed' || job.status === 'paused_quota') &&
       job.totalCues > 0 &&
-      job.completedCues < job.totalCues
+      (job.completedCues < job.totalCues || job.status === 'paused_quota')
     ),
     error: job.error || null,
     createdAt: job.createdAt,
@@ -376,44 +381,97 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
     job.completedChunks = alreadyDoneChunks;
     job.completedCues = Object.keys(kmByIndex).filter((k) => Boolean(kmByIndex[k])).length;
 
-    const concurrency = callOptions.mockClient ? 1 : (srcCues.length > 300 ? 3 : 2);
-    let cursor = 0;
+    const concurrency = Number.isFinite(Number(callOptions.concurrency)) && Number(callOptions.concurrency) >= 1
+      ? Math.floor(Number(callOptions.concurrency))
+      : (callOptions.mockClient ? 1 : (srcCues.length > 300 ? 3 : 2));
+    const queue = pendingChunks.map((c) => ({ ...c, retries: 0 }));
+    let inFlight = 0;
+    const permanentlyFailed = [];
+    let fatalErr = null;
+
     const worker = async (workerIdx) => {
-      if (workerIdx > 0 && !callOptions.mockClient) {
+      if (workerIdx > 0 && !callOptions.mockClient && !callOptions.mockPlan) {
         await sleepWithAbort(350 * workerIdx, signal);
       }
-      while (cursor < pendingChunks.length) {
+      while (!fatalErr) {
         if (signal.aborted) {
           const abortErr = new Error('Translation job cancelled');
           abortErr.name = 'AbortError';
-          throw abortErr;
+          fatalErr = abortErr;
+          break;
         }
-        const task = pendingChunks[cursor++];
+        if (queue.length === 0) {
+          if (inFlight === 0) break;
+          await sleepWithAbort(50, signal);
+          continue;
+        }
+        const task = queue.shift();
+        inFlight++;
         const rangeLabel = `${task.items[0].index}-${task.items[task.items.length - 1].index}`;
-        job.stage = `2/3 កំពុងបកប្រែ Chunk ${job.completedChunks + 1}/${job.totalChunks} (ឃ្លា ${job.completedCues}/${job.totalCues})...`;
+        try {
+          job.stage = `2/3 កំពុងបកប្រែ Chunk ${job.completedChunks + 1}/${job.totalChunks} (ឃ្លា ${job.completedCues}/${job.totalCues})...`;
 
-        await translateBatchWithSubSplit({
-          job,
-          batchItems: task.items,
-          srcCues,
-          kmByIndex,
-          signal,
-          callOptions,
-        });
+          await translateBatchWithSubSplit({
+            job,
+            batchItems: task.items,
+            srcCues,
+            kmByIndex,
+            signal,
+            callOptions,
+          });
 
-        job.completedChunks++;
-        job.completedCues = Object.keys(kmByIndex).filter((k) => Boolean(kmByIndex[k])).length;
-        const pct = 12 + Math.round((job.completedCues / Math.max(1, job.totalCues)) * 74);
-        job.progress = Math.min(86, pct);
-        job.stage = `2/3 បកប្រែបាន ${job.completedCues}/${job.totalCues} ឃ្លា (${job.completedChunks}/${job.totalChunks} chunks)`;
-        appendJobLog(job, `✓ Chunk ${task.chunkNum}/${job.totalChunks} (ឃ្លា ${rangeLabel}) រួចរាល់ [${job.usedProvider}/${job.usedModel}]`);
-        persistState();
+          job.completedChunks++;
+          job.completedCues = Object.keys(kmByIndex).filter((k) => Boolean(kmByIndex[k])).length;
+          const pct = 12 + Math.round((job.completedCues / Math.max(1, job.totalCues)) * 74);
+          job.progress = Math.min(86, pct);
+          job.stage = `2/3 បកប្រែបាន ${job.completedCues}/${job.totalCues} ឃ្លា (${job.completedChunks}/${job.totalChunks} chunks)`;
+          appendJobLog(job, `✓ Chunk ${task.chunkNum}/${job.totalChunks} (ឃ្លា ${rangeLabel}) រួចរាល់ [${job.usedProvider}/${job.usedModel}]`);
+          persistState();
+        } catch (err) {
+          if (signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+            fatalErr = err;
+            break;
+          }
+          if (err?.code === QUOTA_DAILY_EXHAUSTED_CODE) {
+            fatalErr = err;
+            break;
+          }
+          const nextRetry = (task.retries || 0) + 1;
+          if (nextRetry <= MAX_CHUNK_REQUEUES) {
+            appendJobLog(
+              job,
+              `🔁 Chunk ${task.chunkNum}/${job.totalChunks} (ឃ្លា ${rangeLabel}) បរាជ័យ — ដាក់ចូលជួរសាកម្តងទៀត (${nextRetry}/${MAX_CHUNK_REQUEUES}): ${String(err?.message || err).slice(0, 100)}`
+            );
+            queue.push({ ...task, retries: nextRetry });
+          } else {
+            appendJobLog(
+              job,
+              `❌ Chunk ${task.chunkNum}/${job.totalChunks} (ឃ្លា ${rangeLabel}) បរាជ័យក្រោយសាក ${MAX_CHUNK_REQUEUES} ដង: ${String(err?.message || err).slice(0, 110)}`
+            );
+            permanentlyFailed.push({
+              chunkNum: task.chunkNum,
+              rangeLabel,
+              error: String(err?.message || err),
+            });
+          }
+        } finally {
+          inFlight--;
+        }
       }
     };
 
     await Promise.all(
       Array.from({ length: Math.min(concurrency, Math.max(1, pendingChunks.length)) }, (_, wIdx) => worker(wIdx))
     );
+
+    if (fatalErr) {
+      throw fatalErr;
+    }
+    if (permanentlyFailed.length > 0) {
+      permanentlyFailed.sort((a, b) => a.chunkNum - b.chunkNum);
+      const missingRanges = permanentlyFailed.map((f) => `Chunk ${f.chunkNum} (${f.rangeLabel})`).join(', ');
+      throw new Error(`បកប្រែមិនពេញលេញ — នៅខ្វះ ${permanentlyFailed.length} chunk(s): ${missingRanges}`);
+    }
 
     // ── STAGE 3: Full Studio Quality Gate + Auto-Repair ──
     job.stageCode = 'verifying';
@@ -454,13 +512,26 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
     persistState();
   } catch (err) {
     const cancelled = Boolean(signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR');
-    job.status = cancelled ? 'cancelled' : 'failed';
-    job.stageCode = cancelled ? 'cancelled' : 'failed';
-    job.error = cancelled ? null : (err?.message || 'SRT translation failed');
-    job.stage = cancelled
-      ? `🛑 បានបញ្ឈប់នៅ ${job.completedCues}/${job.totalCues} ឃ្លា (អាចចុច បន្ត បាន)`
-      : `❌ បរាជ័យ: ${job.error}`;
-    appendJobLog(job, cancelled ? '🛑 បានបញ្ឈប់ដោយអ្នកប្រើប្រាស់ — រក្សាទុក Checkpoint រួចរាល់!' : `❌ Error: ${job.error}`);
+    const pausedQuota = !cancelled && err?.code === QUOTA_DAILY_EXHAUSTED_CODE;
+    if (cancelled) {
+      job.status = 'cancelled';
+      job.stageCode = 'cancelled';
+      job.error = null;
+      job.stage = `🛑 បានបញ្ឈប់នៅ ${job.completedCues}/${job.totalCues} ឃ្លា (អាចចុច បន្ត បាន)`;
+      appendJobLog(job, '🛑 បានបញ្ឈប់ដោយអ្នកប្រើប្រាស់ — រក្សាទុក Checkpoint រួចរាល់!');
+    } else if (pausedQuota) {
+      job.status = 'paused_quota';
+      job.stageCode = 'paused_quota';
+      job.error = err?.message || 'អស់ Quota ប្រចាំថ្ងៃ (Daily RPD) គ្រប់ Model';
+      job.stage = `⏸ ផ្អាកដោយសារអស់ Quota ប្រចាំថ្ងៃ (${job.completedCues}/${job.totalCues} ឃ្លា — អាចចុច បន្ត នៅពេល Quota ត្រឡប់មកវិញ)`;
+      appendJobLog(job, `⏸ អស់ Quota ប្រចាំថ្ងៃគ្រប់ Model — ផ្អាកនៅ ${job.completedCues}/${job.totalCues} ឃ្លា និងរក្សាទុក Checkpoint រួចរាល់!`);
+    } else {
+      job.status = 'failed';
+      job.stageCode = 'failed';
+      job.error = err?.message || 'SRT translation failed';
+      job.stage = `❌ បរាជ័យ: ${job.error}`;
+      appendJobLog(job, `❌ Error: ${job.error}`);
+    }
     persistState();
   } finally {
     jobAbortControllers.delete(job.id);
@@ -506,6 +577,9 @@ function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
   const jobsDir = runtimeOpts.jobsDir || DEFAULT_JOBS_DIR;
   const outputDir = runtimeOpts.outputDir || DEFAULT_SRT_KHMER_DIR;
   const mockClient = runtimeOpts.mockClient || null;
+  const mockPlan = runtimeOpts.mockPlan || null;
+  const quotaWaitConfig = runtimeOpts.quotaWaitConfig || null;
+  const concurrency = runtimeOpts.concurrency ?? null;
 
   const selection = selectBestSourceSrt(primarySrtContent, secondarySrtContent);
   if (!selection.base || selection.base.totalCues === 0) {
@@ -571,7 +645,15 @@ function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
     kmByIndex,
     jobDir,
     outputDir,
-    callOptions: { provider: job.provider, modelName, apiKey, mockClient },
+    callOptions: {
+      provider: job.provider,
+      modelName,
+      apiKey,
+      mockClient,
+      mockPlan,
+      quotaWaitConfig,
+      concurrency,
+    },
   });
 
   return {
@@ -584,6 +666,9 @@ function resumeSrtTranslationJob(jobId, overrides = {}, runtimeOpts = {}) {
   const jobsDir = runtimeOpts.jobsDir || DEFAULT_JOBS_DIR;
   const outputDir = runtimeOpts.outputDir || DEFAULT_SRT_KHMER_DIR;
   const mockClient = runtimeOpts.mockClient || null;
+  const mockPlan = runtimeOpts.mockPlan || null;
+  const quotaWaitConfig = runtimeOpts.quotaWaitConfig || null;
+  const concurrency = runtimeOpts.concurrency ?? null;
 
   hydrateJobsFromDisk(jobsDir);
   const jobDir = path.join(jobsDir, String(jobId || ''));
@@ -628,6 +713,9 @@ function resumeSrtTranslationJob(jobId, overrides = {}, runtimeOpts = {}) {
       modelName: overrides.modelName || null,
       apiKey: overrides.apiKey || null,
       mockClient,
+      mockPlan,
+      quotaWaitConfig,
+      concurrency,
     },
   });
 

@@ -484,6 +484,20 @@
   background: #ef4444;
 }
 
+.srt-progress-fill.is-paused_quota {
+  background: linear-gradient(90deg, #f59e0b, #fbbf24);
+}
+
+.srt-quota-paused-box {
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  border-radius: var(--radius-sm);
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .srt-story-card {
   background: rgba(56, 189, 248, 0.05);
   border: 1px solid rgba(56, 189, 248, 0.28);

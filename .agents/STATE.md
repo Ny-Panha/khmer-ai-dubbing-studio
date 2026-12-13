@@ -7,10 +7,58 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-12 17:08 (UTC+7)
-- **Branch:** `main` (added automatic original laughter / non-speech vocal preservation (`skipped_non_speech` like `#69 សំឡេងសើច`) during Demucs Clean BGM Live Preview AND Final Export without ever leaking spoken Chinese dialogue or re-running Demucs)
+- **Timestamp:** 2026-12-13 15:00 (UTC+7)
+- **Branch:** `feat/srt-translator-quota-wait-retry` (SRT AI Translator quota wait-and-retry, model memory, shared quota gate, worker isolation/requeue, `paused_quota` status + UI, model-aware pacing)
 
 ## Summary
+
+### 2026-12-13 15:00 — SRT AI Translator Quota Cooldown Wait-and-Retry, Model Memory, Worker Isolation & `paused_quota` ✅
+- **Root Causes Fixed:**
+  1. `srtTranslatorAiCaller.js` restarted every chunk from the top of `TRANSLATION_CASCADE_MODELS` and retried 429/503/504 after 1.2s, hammering all 7 models × 2 attempts across 3 concurrent workers and tripping RPM cooldown on all 8 keys simultaneously.
+  2. When all models hit RPM cooldown, the cascade threw immediately instead of waiting out the earliest cooldown and retrying the same chunk.
+  3. `srtTranslatorEngine.js` rejected `Promise.all` on any single worker throw, failing the entire job.
+  4. `geminiQuotaTracker.js` paced against `settings.rpmPerKey` (15, Flash-Lite) instead of the active full Flash model's catalog `rpmLimit` (5).
+- **Changes:**
+  - `backend/services/geminiKeyManager.js`: Exposed numeric `retryAfterSec` and `minCooldownSec` on cooldown errors (`skipErr` + 429 pool exhaustion errors); passed `modelName` into `getRecommendedPacingDelayMs(currentKey, Date.now(), modelName)`.
+  - `backend/services/geminiQuotaTracker.js`: Updated `getRecommendedPacingDelayMs` to look up `modelName` in `GEMINI_MODEL_CATALOG` and pace against its `rpmLimit` (e.g. 5 for full Flash), falling back to `settings.rpmPerKey` only when unknown.
+  - `backend/services/srtTranslator/srtTranslatorAiCaller.js`: Added module-level `lastGoodModelByProvider` memory, per-model `modelCooldowns` skipping without HTTP calls (logged once per cooldown window), 1-attempt-per-model-per-round on 429/503/504 (2nd attempt only for invalid-JSON/empty/transient network), wait-and-retry rounds (up to 12 rounds, clamped 5s–65s + jitter, abortable) behind a shared quota gate so concurrent workers wait together, and typed `QUOTA_DAILY_EXHAUSTED` only when all models report `allKeysDailyExhausted`.
+  - `backend/services/srtTranslator/srtTranslatorEngine.js`: Caught `QUOTA_DAILY_EXHAUSTED` as resumable `paused_quota` (not `failed`), added worker isolation with chunk requeue (max 3 requeues, `completedChunks` counts successes only, missing cue ranges reported if chunks still fail after requeues), kept `chunkSize=55` and `concurrency=3` for `>300` cues unchanged.
+  - `frontend/src/components/srt-translator/SrtTranslatorPage.jsx` & `SrtTranslatorPage.css`: Added `paused_quota` amber status pill, progress bar style, and paused-quota callout banner with Resume button reusing `handleResumeJob`.
+  - `backend/tests/srt_ai_translator.test.js`: Added 5 new mock tests covering RPM wait-and-retry, 503 model memory & cooldown skip, daily exhaustion `paused_quota` + resume, chunk failure requeue isolation, and catalog `rpmLimit` pacing.
+- **Verification:**
+  - `node --test backend/tests/srt_ai_translator.test.js`: **10/10 PASS**.
+  - `node --test backend/tests/srt_ai_translator.test.js backend/tests/gemini_quota_tracker.test.js backend/tests/gemini_key_pool*.test.js`: **19/19 PASS**.
+  - `npm --prefix backend test` (`node --test tests/*.test.js`): **1,246 pass / 116 fail / 6 skipped (1,368 total)** — 0 failures in SRT translator or Gemini quota/key-pool suites (116 are pre-existing unrelated legacy tests).
+  - `npm run check:all`: **ALL 6 GATES PASSED in 7.75s (179/179 core tests, backend/frontend lint 0 errors, Vite build PASS)**.
+
+### 2026-12-13 12:02 — Restored Clean `v3_subtitle_hybrid` in `Demucs Turbo` (Zero `c s c s` + 100% Pure Original Gap Audio) & Cleaned `VoiceSettings.jsx` ✅
+- **Root Cause:**
+  - Running `apply_non_speech_sfx_rescue` on `audio-separator` (`UVR-MDX-NET-Voc_FT.onnx`) injected `>4500 Hz` percussive sibilance (`c s c s`) from `vocals.wav`, while `detect_vocal_activity_intervals` (RMS vocal-guard) falsely blocked original SFX/footstep/BGM restoration in non-subtitle gaps on mono videos (`L ≈ R`).
+- **Fixes:**
+  - `backend/workers/demucs_worker.py`: Restored clean `v3_subtitle_hybrid` behavior for `audio-separator` (`sfx_rescued = False` for zero `c s c s`, `apply_adaptive_speech_bleed_cancellation` for clean `-48 dB` Chinese dialogue removal, and `voc_wav_path=None if speech_intervals else src_vocals` so all non-subtitle gaps restore 100% crystal-clear original audio — footsteps, walking, fighting, BGM — while empty-subtitle runs still keep vocal-guard active). Retained OpenVINO Intel Iris Xe GPU FP16 acceleration.
+  - `frontend/src/components/voice/VoiceSettings.jsx`: Removed redundant `<DubbingStepButton step="voice" />` card box & unused import from the `សំឡេង` inspector tab.
+  - Rebuilt all **26/26** existing `no_vocals.wav` stems in place for `បន្តសាច់រឿងផ្ទាល់ពីតុលាការឈីងធានហ្វូ៖` with clean `v3_subtitle_hybrid`.
+- **Verification:**
+  - `vocal_activity_restoration.test.js` + `openvino_gpu_acceleration.test.js`: **10/10 PASS**.
+  - `npm run check:all`: **ALL 6 GATES PASSED**.
+
+### 2026-12-13 11:02 — Verified Hanxiang (`8132802129`) Live DB & Backfilled Admin DM `#866` + VIP Group Welcome `#367` ✅
+- **DB Audit:** Confirmed from live `/backup_db` JSON that **Hanxiang** (`@lululu1234567890`, `8132802129`) was already properly recorded as `3m` (`\$2.50`, `90 ថ្ងៃ`), `joinedAt: 2026-12-13T03:30:21.341Z` (`13/12/2026, 10:30`), `expiresAt: 2027-03-13T03:30:21.341Z` (`13/03/2027, 10:30`), `inviteLink: https://t.me/+zfFqw08XNjk3YTFl` — no extra days needed.
+- **Telegram Sync (backfilled pre-deploy Mini App approval):**
+  - Edited Admin DM message `#866` (chat `1625903743`) with `📅 ម៉ោង: 13/12/2026, 10:29`, `✅ APPROVED (3 ខែ • 90 ថ្ងៃ)`, `🔗 Link: https://t.me/+zfFqw08XNjk3YTFl`, `📅 ផុតកំណត់: 13/03/2027, 10:30`.
+  - Sent VIP Group Welcome message `#367` (chat `-1004237997546`, General Topic) for `Hanxiang` (`3 ខែ (90 ថ្ងៃ)`, `13/03/2027, 10:30`).
+- **Deploy Status:** Commit `f855374` live on Render `telegram-vip-bot-hc12` (`srv-dcbjug59fdbs73bqnf80`); old duplicate worker `srv-dc2grks0916s73a39vtg` confirmed deleted.
+
+### 2026-12-13 10:42 — Fixed Dragon Town VIP Bot Mini App Approval Missing VIP Group Welcome & Admin `✅ APPROVED` Edit ✅
+- **Root Cause:** Approvals done via Telegram Bot chat (`bot.js`, e.g. Pheap Hongcheu \$1.00) posted `🎉 សូមស្វាគមន៍មកកាន់ Dragon Town VIP...` to `VIP_CHANNEL_ID` (General Topic) AND edited the Admin DM receipt caption to `✅ APPROVED`. Approvals done via the **VIP Mini App** (`webappServer.js`, e.g. Hanxiang \$2.50) ONLY sent the buyer DM and skipped both the VIP Group announcement and `bot.editMessageCaption` on `payment.adminMessageId` (and Mini App receipt forwards omitted inline Approve/Reject buttons).
+- **Fixes:**
+  - `telegram_vip_bot/webappServer.js`:
+    - `POST /api/webapp/me/submit-receipt`: Added `📅 ម៉ោង`, inline `buildAdminApprovalKeyboard`, and stored `adminCaption` on the payment record.
+    - `POST /api/webapp/admin/payments/approve`: Added `postWelcomeToVipGroup(bot, vipChannelId, generalText)` (General Topic `message_thread_id: 1` with fallback) AND `bot.editMessageCaption` on `adminChatId` + `payment.adminMessageId` (`✅ APPROVED (...) + Link + ផុតកំណត់`).
+    - `POST /api/webapp/admin/payments/reject`: Also edits `payment.adminMessageId` to `❌ REJECTED ដោយ Admin`.
+  - `telegram_vip_bot/bot.js`: Stored `adminCaption` on bot-chat receipts too so approving them in the Mini App also edits the exact Admin DM caption.
+  - `telegram_vip_bot/webapp.test.js`: Added regression test covering Mini App submit + approve for `3m` (\$2.50) and `6m` (\$4.50).
+- **Verification:** `node --check` + `node --test telegram_vip_bot/*.test.js` → **34/34 PASS**. Ready to push `telegram_vip_bot/` to `main` so Render (`telegram-vip-bot-hc12`) auto-deploys.
 
 ### 2026-12-12 17:08 — Auto-Keep Original Laughter / Non-Speech (`skipped_non_speech`) in Demucs Preview & Export ✅
 - **Backend Export (`ffmpegService.js` + `nonSpeechVocalsOverlay.js`):**
@@ -380,11 +428,13 @@
   - `git diff --check`: **PASS** (`0` issues). Restored EP1 `episode-data.json` cleanly from backup.
 
 ## Active Environment
-- Frontend Vite dev server: `http://localhost:5175`
-- Backend Express API server (`scripts/safeWatch.js` -> `server.js` PID `12020`): `http://localhost:5000`
+- Branch: `feat/srt-translator-quota-wait-retry` (pushed to origin; not merged to `main`)
+- Backend Express API server: `http://localhost:5000` (restart required to load updated SRT translator & quota modules)
+- Frontend Vite dev server: `http://localhost:5175` (restart/Ctrl+F5 required for `paused_quota` UI)
 
 ## Next Steps
-- Wait for Nha to review diff / confirm before running `git commit`.
+- Restart backend + frontend, press `Ctrl+F5`, open `/srt-translator`, and click **Resume** on the 2198/3028 job to verify it waits out 429 RPM cooldowns automatically and continues without failing.
+- Review and merge `feat/srt-translator-quota-wait-retry` to `main` once live verification passes.
 
 ---
 

@@ -280,6 +280,7 @@ export default function SrtTranslatorPage({
   const downloadedSrts = Array.isArray(statusData?.downloadedSrts) ? statusData.downloadedSrts : [];
   const generatedFiles = Array.isArray(statusData?.generatedFiles) ? statusData.generatedFiles : [];
   const isRunning = activeJob?.status === 'running';
+  const isPausedQuota = activeJob?.status === 'paused_quota';
   const stageCode = activeJob?.stageCode || 'idle';
   const epCount = activeSeries?.episodes?.length || 0;
 
@@ -558,11 +559,18 @@ export default function SrtTranslatorPage({
               <h2 className="srt-section-title">
                 <Terminal size={15} /> ស្ថានភាព &amp; ការវិភាគសាច់រឿង AI
               </h2>
-              {activeJob?.usedModel && (
-                <span className="srt-status-pill is-ok">
-                  {activeJob.usedProvider}/{activeJob.usedModel}
-                </span>
-              )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {isPausedQuota && (
+                  <span className="srt-status-pill is-warn" data-testid="srt-status-paused-quota-pill">
+                    ⏸ ផ្អាក Quota ថ្ងៃនេះ
+                  </span>
+                )}
+                {activeJob?.usedModel && (
+                  <span className="srt-status-pill is-ok">
+                    {activeJob.usedProvider}/{activeJob.usedModel}
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* 3-Stage Progress Card */}
@@ -592,6 +600,27 @@ export default function SrtTranslatorPage({
                 />
               </div>
             </div>
+
+            {/* Daily Quota Paused Callout */}
+            {isPausedQuota && (
+              <div className="srt-quota-paused-box" data-testid="srt-paused-quota-banner" role="status">
+                <div className="srt-label-row">
+                  <span className="srt-label" style={{ color: '#fde68a' }}>
+                    <AlertTriangle size={15} /> ផ្អាកដោយសារអស់ Quota ប្រចាំថ្ងៃ (Checkpoint ត្រូវបានរក្សាទុក)
+                  </span>
+                  <button
+                    type="button"
+                    className="srt-btn-amber"
+                    onClick={() => handleResumeJob(activeJob.id)}
+                  >
+                    <Play size={13} /> បន្តពីឃ្លា {activeJob.completedCues}/{activeJob.totalCues}
+                  </button>
+                </div>
+                <span className="srt-sub-hint">
+                  {activeJob.error || 'គ្រប់ Model និងគ្រប់ Key អស់ Quota ប្រចាំថ្ងៃហើយ — អ្នកអាចចុច "បន្ត" ពេល Quota ត្រឡប់មកវិញ ឬប្តូរ Provider/Key ថ្មី។'}
+                </span>
+              </div>
+            )}
 
             {/* Live Story Analysis Card */}
             <SrtStoryProfileCard profile={activeJob?.storyProfile} />
@@ -698,7 +727,10 @@ export default function SrtTranslatorPage({
                       <div key={j.id} className="srt-library-row">
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div className="srt-library-name">{j.sourceFileName}</div>
-                          <div className="srt-library-meta">{j.completedCues}/{j.totalCues} ឃ្លា ({j.progress}%)</div>
+                          <div className="srt-library-meta">
+                            {j.completedCues}/{j.totalCues} ឃ្លា ({j.progress}%)
+                            {j.status === 'paused_quota' ? ' • ⏸ ផ្អាក Quota ថ្ងៃនេះ' : ''}
+                          </div>
                         </div>
                         <button
                           type="button"
