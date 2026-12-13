@@ -7,6 +7,8 @@ const crypto = require("node:crypto");
 const DEFAULT_VOICE_BANK_DIR = path.resolve(__dirname, "..", "..", "khmer_tts_voice_bank");
 const LEGACY_VOICE_BANK_DIR = "E:\\khmer_tts_voice_bank";
 const FALLBACK_VOICE_BANK_DIR = path.resolve(__dirname, "../uploads/_tts_phrase_cache");
+const CANONICAL_VOICE_BANK_RATE = "+0%";
+const CANONICAL_VOICE_BANK_PITCH = "+0Hz";
 const pendingWrites = new Map();
 let fallbackDirectoryInUse = false;
 
@@ -14,10 +16,28 @@ function normalizePhraseText(text) {
   return String(text || "").normalize("NFC").trim().replace(/\s+/g, " ");
 }
 
+function normalizeVoiceBankRate(rate) {
+  const raw = String(rate || "").trim();
+  if (!raw || raw === "default" || raw === "0%" || raw === "+0%" || raw === "-0%") {
+    return CANONICAL_VOICE_BANK_RATE;
+  }
+  return raw;
+}
+
+function normalizeVoiceBankPitch(pitch) {
+  const raw = String(pitch || "").trim();
+  if (!raw || raw === "default" || raw === "0Hz" || raw === "+0Hz" || raw === "-0Hz") {
+    return CANONICAL_VOICE_BANK_PITCH;
+  }
+  return raw;
+}
+
 function computePhraseKey(text, voiceId, rate, pitch) {
   const normalizedText = normalizePhraseText(text);
+  const normalizedRate = normalizeVoiceBankRate(rate);
+  const normalizedPitch = normalizeVoiceBankPitch(pitch);
   return crypto.createHash("sha256")
-    .update(`${normalizedText}|${voiceId}|rate=${rate || "default"}|pitch=${pitch || "default"}`)
+    .update(`${normalizedText}|${voiceId}|rate=${normalizedRate}|pitch=${normalizedPitch}`)
     .digest("hex");
 }
 
@@ -182,14 +202,31 @@ async function saveCachedPhrase({
   }
 }
 
+function hasCachedPhraseSync(text, voiceId, rate, pitch, options = {}) {
+  try {
+    const bankDir = resolveConfiguredDirectory(options);
+    const paths = getPhrasePaths(text, voiceId, rate, pitch, bankDir);
+    const stat = fs.statSync(paths.audioPath);
+    return stat.isFile() && stat.size >= 1024;
+  } catch (_) {
+    return false;
+  }
+}
+
 module.exports = {
   DEFAULT_VOICE_BANK_DIR,
   LEGACY_VOICE_BANK_DIR,
   FALLBACK_VOICE_BANK_DIR,
+  CANONICAL_VOICE_BANK_RATE,
+  CANONICAL_VOICE_BANK_PITCH,
   normalizePhraseText,
+  normalizeVoiceBankRate,
+  normalizeVoiceBankPitch,
   computePhraseKey,
+  resolveConfiguredDirectory,
   getPhrasePaths,
   getCachedPhrase,
+  hasCachedPhraseSync,
   copyCachedPhraseToTarget,
   saveCachedPhrase,
 };

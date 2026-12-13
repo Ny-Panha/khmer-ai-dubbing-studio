@@ -7,10 +7,27 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-12 17:08 (UTC+7)
-- **Branch:** `main` (added automatic original laughter / non-speech vocal preservation (`skipped_non_speech` like `#69 សំឡេងសើច`) during Demucs Clean BGM Live Preview AND Final Export without ever leaking spoken Chinese dialogue or re-running Demucs)
+- **Timestamp:** 2026-12-13 19:33 (UTC+7)
+- **Branch:** `fix/voicebank-mirror-instant-switch` (branched from `origin/main @ f855374`, `main` untouched) — fixed VoiceBank mirror pipeline for instant ~0ms voice switching (4 parallel mirror workers with anti-starvation, persistent `.pending-mirrors.json` resume across restarts, canonical rate/pitch cache keys with `+0Hz` fallback & `[VoiceBank] HIT/MISS` reason logs, and per-episode `Mirror X/Y` UI badge + `/api/tts/mirror-status`).
 
 ## Summary
+
+### 2026-12-13 19:33 — Parallel VoiceBank Mirror Pipeline, Persistent Resume, Canonical Keys & `Mirror X/Y` UI (`fix/voicebank-mirror-instant-switch`) ✅
+- **4 Parallel Mirror Workers + Anti-Starvation & Restart Persistence:**
+  - `backend/services/ttsService.js`: Replaced serial 1-worker + 300ms throttle mirror queue with `VOICE_BANK_MIRROR_CONCURRENCY = 4`, interactive-priority defer cap (`3000ms` anti-starvation), and atomic persistence to `<bankDir>/.pending-mirrors.json` + `resumePersistedVoiceBankMirrors()`.
+  - `backend/scripts/mirrorVoiceBank.js` & `backend/services/ttsVoiceBankStartupSync.js`: Resumes persisted `.pending-mirrors.json` immediately on backend startup and feeds startup mirrors through the 4-worker pool in parallel windows.
+- **Canonical Cache Key & `[VoiceBank] HIT/MISS` Diagnostics:**
+  - `backend/services/ttsPhraseCache.js`: Added `CANONICAL_VOICE_BANK_RATE ("+0%")`, `CANONICAL_VOICE_BANK_PITCH ("+0Hz")`, `normalizeVoiceBankRate`, `normalizeVoiceBankPitch`, and `hasCachedPhraseSync`.
+  - `backend/services/ttsService.js`: Always mirrors at canonical rate `"+0%"` and normalized pitch (plus `"+0Hz"` base copy when non-default pitch is used), falls back to `"+0Hz"` on lookup pitch mismatch, and logs `[VoiceBank] HIT (<ms>ms | ...)` or `[VoiceBank] MISS (<reason>: not mirrored yet / key mismatch / not in voice bank)` on every switch.
+- **Per-Episode Visible Mirror Progress (`Mirror X/Y`):**
+  - `backend/routes/audio/ttsGenerateRoutes.js`: Added `GET /api/tts/mirror-status?seriesId=...&episodeId=...` returning `{ mirrored, total, pending, inFlight, queueSize, ready }`.
+  - `backend/services/episode/episodeSummary.js` & `frontend/src/components/dashboard/BatchEpisodeCard.jsx`: Attached `summaryStats.mirrorStatus` and rendered live-polling `🔄 Mirror X/Y` → `⚡ Mirror Y/Y` badge on Step 2 Voice rows.
+- **Verification (Real `醉醒见红本，三十天约定第三季/ep_1` Segments + Isolated Temp VoiceBank, Cleaned Up):**
+  - Step 2 TTS (8 real segments): `52.83s` → `7/8` already mirrored concurrently during Step 2 → `8/8 ready: true` in `+8.63s`.
+  - Fresh-process mid-mirror restart (`.pending-mirrors.json`, 3 segments): resumed across 4 parallel workers → `3/3 ready: true` in `5.30s`.
+  - Single-segment voice switch (`#1` Piseth → Sreymom): **`[VoiceBank] HIT (9ms)`**, `ttsMs: 0`, `wallMs: 80ms`.
+  - Whole-speaker voice switch (`តួស្រី 1`: `#2` & `#7` Sreymom → Piseth): **`[VoiceBank] HIT (4ms / 7ms)`**, `ttsMs: 0`, `wallMs: 79ms / 77ms`.
+  - `tts_phrase_cache.test.js` + `tts_voice_bank_startup_sync.test.js`: **10/10 PASS**; `npm run check:all`: **ALL 6 GATES PASSED in 8.26s** (`179/179` core tests, lint 0 errors, Vite build PASS, Python workers PASS).
 
 ### 2026-12-12 17:08 — Auto-Keep Original Laughter / Non-Speech (`skipped_non_speech`) in Demucs Preview & Export ✅
 - **Backend Export (`ffmpegService.js` + `nonSpeechVocalsOverlay.js`):**

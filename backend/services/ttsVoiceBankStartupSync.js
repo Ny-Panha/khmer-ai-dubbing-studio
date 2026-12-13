@@ -108,6 +108,17 @@ async function executeStartupVoiceBankSync(options) {
   const seed = options.seedTtsPhraseCache || require("../scripts/seedTtsPhraseCache").seedTtsPhraseCache;
   const mirror = options.mirrorVoiceBank || require("../scripts/mirrorVoiceBank").mirrorVoiceBank;
 
+  let resumedMirrors;
+  try {
+    const resumeFn = options.resumePersistedVoiceBankMirrors || require("./ttsService").resumePersistedVoiceBankMirrors;
+    if (typeof resumeFn === "function") {
+      resumedMirrors = await resumeFn({ bankDir });
+    }
+  } catch (error) {
+    console.warn(`[VoiceBank] Startup mirror resume failed; continuing startup sync: ${error.message}`);
+    resumedMirrors = { error: error.message };
+  }
+
   let legacyMerge;
   try {
     legacyMerge = await merge({
@@ -139,7 +150,7 @@ async function executeStartupVoiceBankSync(options) {
     console.error(`[VoiceBank] Startup mirror failed: ${error.stack || error.message}`);
     mirroring = { error: error.message };
   }
-  return { legacyMerge, seeding, mirroring };
+  return { resumedMirrors, legacyMerge, seeding, mirroring };
 }
 
 function runStartupVoiceBankSync(options = {}) {

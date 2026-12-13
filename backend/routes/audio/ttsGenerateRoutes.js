@@ -10,12 +10,14 @@ const {
   isPlaceholderOrEmptyTtsText,
   markNonSpeechSkipped,
   getTtsJobProgress,
+  getEpisodeVoiceBankMirrorStatus,
+  getVoiceBankMirrorQueueStats,
   cancelTtsJob,
   generateVoicePreview,
   normalizeEdgeError,
 } = require("../../services/ttsService");
 const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
-const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
+const { withSeriesMetadataLock, updateEpisodeMetadataAsync, readEpisodeMetadataAsync } = require("../../services/episodeService");
 const {
   getUploadsDir,
   activeBatchStages,
@@ -294,6 +296,32 @@ async function handleGenerateAudio(req, res) {
   }
 }
 
+async function handleTtsMirrorStatus(req, res) {
+  try {
+    const { seriesId, episodeId } = req.query;
+    if (!seriesId || !episodeId) {
+      return res.json({
+        success: true,
+        ...getVoiceBankMirrorQueueStats(),
+      });
+    }
+    const cleanSeries = sanitizeProjectName(seriesId);
+    const cleanEpisode = sanitizeEpisodeId(episodeId);
+    const ep = await readEpisodeMetadataAsync(cleanSeries, cleanEpisode, { skipDiskHydration: true });
+    const segments = ep?.scriptData?.segments || ep?.scriptSegments || [];
+    const status = getEpisodeVoiceBankMirrorStatus(segments);
+    return res.json({
+      success: true,
+      seriesId: cleanSeries,
+      episodeId: cleanEpisode,
+      ...status,
+    });
+  } catch (err) {
+    console.error("[VoiceBank] Mirror status error:", err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+}
+
 function registerTtsGenerateRoutes(router) {
   router.post(["/preview-voice", "/tts/preview"], async (req, res) => {
     try {
@@ -307,6 +335,7 @@ function registerTtsGenerateRoutes(router) {
   });
 
   router.get("/tts/progress", handleTtsProgress);
+  router.get("/tts/mirror-status", handleTtsMirrorStatus);
   router.post("/tts/kill", handleTtsKill);
   router.post("/generate-audio", handleGenerateAudio);
 }

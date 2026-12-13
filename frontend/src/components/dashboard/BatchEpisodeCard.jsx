@@ -177,6 +177,41 @@ function BatchEpisodeCard({
   const epBrokenScan = getEpisodeBrokenSummary(ep);
   const isFullyDone = isEpisodeFullyDone(ep);
   const isAudioReady = checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats);
+  const initialMirrorStatus = ep.summaryStats?.mirrorStatus || ep.mirrorStatus || null;
+  const [liveMirrorStatus, setLiveMirrorStatus] = React.useState(null);
+  const effectiveMirrorStatus = liveMirrorStatus || initialMirrorStatus;
+  const mirrorSeriesId = activeSeries?.id || activeJob?.seriesId || ep?.seriesId || null;
+
+  React.useEffect(() => {
+    if (!isAudioReady || !mirrorSeriesId || !ep?.id) return undefined;
+    if (effectiveMirrorStatus?.ready && effectiveMirrorStatus.total > 0) return undefined;
+    let cancelled = false;
+    let timer = null;
+    const pollMirror = async () => {
+      try {
+        const res = await fetch(
+          `/api/tts/mirror-status?seriesId=${encodeURIComponent(mirrorSeriesId)}&episodeId=${encodeURIComponent(ep.id)}`
+        );
+        const data = await res.json().catch(() => null);
+        if (!cancelled && res.ok && data?.success && typeof data.total === 'number') {
+          setLiveMirrorStatus({
+            mirrored: data.mirrored,
+            total: data.total,
+            pending: data.pending || 0,
+            ready: Boolean(data.ready),
+          });
+          if (!data.ready && data.total > 0) {
+            timer = setTimeout(pollMirror, 3000);
+          }
+        }
+      } catch (_) {}
+    };
+    pollMirror();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [isAudioReady, mirrorSeriesId, ep?.id, effectiveMirrorStatus?.ready, effectiveMirrorStatus?.total]);
   const hasAnyVoiceForAutoFit = Boolean(isAudioReady || checkEpisodeHasAnyVoiceAudio(ep));
   const isDemucsReady = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset);
   const isAutoFitted = Boolean(hasAnyVoiceForAutoFit && checkEpisodeHasAutoFitReady(ep));
@@ -941,8 +976,35 @@ function BatchEpisodeCard({
                       <Circle size={13} color="var(--text-dim)" style={{ flexShrink: 0 }} />
                     )}
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-primary)', lineHeight: 1.3 }}>
-                        2. សំឡេងខ្មែរ AI
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-primary)', lineHeight: 1.3 }}>
+                          2. សំឡេងខ្មែរ AI
+                        </span>
+                        {isAudioReady && effectiveMirrorStatus && effectiveMirrorStatus.total > 0 && (
+                          <span
+                            data-testid="episode-mirror-status-badge"
+                            title={
+                              effectiveMirrorStatus.ready
+                                ? `VoiceBank Mirror រួច 100% (${effectiveMirrorStatus.mirrored}/${effectiveMirrorStatus.total}) — ដូរសំឡេង 0ms ភ្លាមៗ!`
+                                : `កំពុង Mirror សំឡេងផ្ទុយទៅ VoiceBank (${effectiveMirrorStatus.mirrored}/${effectiveMirrorStatus.total}) — ចប់ ${effectiveMirrorStatus.total}/${effectiveMirrorStatus.total} នឹងដូរសំឡេង 0ms`
+                            }
+                            style={{
+                              fontSize: '9.5px',
+                              fontWeight: 700,
+                              fontFamily: 'var(--font-mono)',
+                              padding: '1px 5px',
+                              borderRadius: 4,
+                              background: effectiveMirrorStatus.ready ? 'rgba(16, 185, 129, 0.16)' : 'rgba(56, 189, 248, 0.16)',
+                              border: effectiveMirrorStatus.ready ? '1px solid rgba(52, 211, 153, 0.45)' : '1px solid rgba(56, 189, 248, 0.45)',
+                              color: effectiveMirrorStatus.ready ? '#6EE7B7' : '#7DD3FC',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {effectiveMirrorStatus.ready
+                              ? `⚡ Mirror ${effectiveMirrorStatus.mirrored}/${effectiveMirrorStatus.total}`
+                              : `🔄 Mirror ${effectiveMirrorStatus.mirrored}/${effectiveMirrorStatus.total}`}
+                          </span>
+                        )}
                       </div>
                       <div style={{ fontSize: '11px', color: isAudioOutdated ? '#FBBF24' : 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {isAudioReady

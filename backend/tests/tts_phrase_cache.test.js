@@ -229,3 +229,105 @@ test("episode deletion and Auto-Fit cannot mutate the Voice Bank or another epis
     await fsp.rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+test("VoiceBank canonicalizes rate/pitch keys and falls back to +0Hz on pitch mismatch", async () => {
+  const {
+    VOICE_BANK_MIRROR_CONCURRENCY,
+    getEpisodeVoiceBankMirrorStatus,
+  } = require("../services/ttsService");
+  assert.equal(VOICE_BANK_MIRROR_CONCURRENCY, 4);
+  assert.equal(
+    computePhraseKey("សុំទោស", "km-KH-SreymomNeural", "default", "default"),
+    computePhraseKey("សុំទោស", "km-KH-SreymomNeural", "+0%", "+0Hz")
+  );
+  assert.equal(
+    computePhraseKey("សុំទោស", "km-KH-SreymomNeural", "0%", "0Hz"),
+    computePhraseKey("សុំទោស", "km-KH-SreymomNeural", "+0%", "+0Hz")
+  );
+
+  const fixture = await createFixture();
+  const epDir = path.join(fixture.root, "episode-pitch", "audio");
+  try {
+    // Save under canonical +0Hz
+    await saveCachedPhrase({
+      sourcePath: fixture.sourcePath,
+      text: "សុំទោស",
+      voiceId: "km-KH-SreymomNeural",
+      rate: "+0%",
+      pitch: "+0Hz",
+      baseDurationSec: 1.2,
+      bankDir: fixture.bankDir,
+    });
+    // Lookup requesting +2Hz must still HIT via canonical +0Hz fallback (0ms synthesis)
+    const timing = { ttsMs: 0 };
+    const result = await generateSingleSegmentAudio(
+      { ...phraseSegment("p1", "សុំទោស"), voicePitch: "+2Hz" },
+      epDir,
+      {
+        episodeId: "episode-pitch",
+        voiceBankDir: fixture.bankDir,
+        sharedCacheDir: false,
+        autoStretch: false,
+        forceVoice: true,
+        _timing: timing,
+      }
+    );
+    assert.equal(timing.voiceBankHit, true);
+    assert.equal(timing.ttsMs, 0);
+    assert.equal(result._wasNewlySynthesized, false);
+
+    // Mirror status counts opposite voice readiness accurately
+    const status = getEpisodeVoiceBankMirrorStatus(
+      [
+        { id: 1, khmerText: "សុំទោស", voiceId: "km-KH-PisethNeural" },
+        { id: 2, khmerText: "មិនទាន់មានទេ", voiceId: "km-KH-PisethNeural" },
+      ],
+      { bankDir: fixture.bankDir }
+    );
+    assert.equal(status.total, 2);
+    assert.equal(status.mirrored, 1);
+    assert.equal(status.ready, false);
+  } finally {
+    await fsp.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("persisted pending mirrors (.pending-mirrors.json) resume cleanly after simulated restart", async () => {
+  const { resumePersistedVoiceBankMirrors } = require("../services/ttsService");
+  const fixture = await createFixture();
+  try {
+    // Pre-cache one phrase and leave a second phrase in .pending-mirrors.json
+    await saveCachedPhrase({
+      sourcePath: fixture.sourcePath,
+      text: "សុំទោស",
+      voiceId: "km-KH-SreymomNeural",
+      rate: "+0%",
+      pitch: "+0Hz",
+      baseDurationSec: 1.2,
+      bankDir: fixture.bankDir,
+    });
+    const pendingFile = path.join(fixture.bankDir, ".pending-mirrors.json");
+    await fsp.writeFile(
+      pendingFile,
+      JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        items: [
+          {
+            text: "សុំទោស",
+            sourceVoiceId: "km-KH-PisethNeural",
+            oppositeVoice: "km-KH-SreymomNeural",
+            rate: "+0%",
+            pitch: "+0Hz",
+          },
+        ],
+      }),
+      "utf8"
+    );
+    const resumed = await resumePersistedVoiceBankMirrors({ bankDir: fixture.bankDir });
+    assert.equal(resumed.skipped, 1);
+    assert.equal(resumed.resumed, 0);
+    assert.equal(fs.existsSync(pendingFile), false, "Cleaned up empty .pending-mirrors.json");
+  } finally {
+    await fsp.rm(fixture.root, { recursive: true, force: true });
+  }
+});

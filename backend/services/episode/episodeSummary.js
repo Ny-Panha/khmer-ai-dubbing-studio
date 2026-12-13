@@ -377,6 +377,15 @@ function buildEpisodeSummary(ep) {
   const slimRv = buildSlimRenderedVideo(ep.renderedVideo);
   const segAudioState = computeEpisodeSegmentAudioState(ep, segments);
   const summaryStats = computeSummaryStats(ep, segments, segAudioState);
+  if (segments.length > 0) {
+    try {
+      const { getEpisodeVoiceBankMirrorStatus } = require('../ttsService');
+      const ms = getEpisodeVoiceBankMirrorStatus(segments);
+      if (ms.total > 0) {
+        summaryStats.mirrorStatus = { mirrored: ms.mirrored, total: ms.total, ready: ms.ready };
+      }
+    } catch (_) {}
+  }
 
   return {
     id: ep.id,
