@@ -14,6 +14,7 @@ const {
   computeStackedSubscription,
   buildRenewVipKeyboard,
   buildContactAdminKeyboard,
+  buildAdminApprovalKeyboard,
   formatDate,
   escapeHTML
 } = require('./ui');
@@ -771,6 +772,42 @@ function sanitizePaymentForApi(payment) {
   };
 }
 
+function buildFallbackAdminReceiptCaption(payment = {}, plan = {}) {
+  const displayName = payment.name || `User ${payment.userId || ''}`;
+  const username = payment.username ? `@${String(payment.username).replace(/^@+/, '')}` : '@គ្មាន';
+  const planTitle = payment.planTitle || plan.title || 'Dragon Town VIP';
+  const planPriceUsd = payment.planPriceUsd || plan.priceUsd || '1.00';
+  const planDays = payment.planDays || plan.days || 30;
+  const trxLine = payment.transactionId ? `\n🧾 Trx. ID: <code>${escapeHTML(payment.transactionId)}</code>` : '';
+  const timeLine = payment.createdAt || payment.requestedAt
+    ? `\n📅 ម៉ោង: <b>${escapeHTML(formatDate(payment.createdAt || payment.requestedAt))}</b>`
+    : '';
+  return (
+    `📩 <b>សំណើសុំចូល VIP ថ្មី (ពី Mini App)!</b>\n\n` +
+    `👤 ឈ្មោះ: <b>${escapeHTML(displayName)}</b>\n` +
+    `🔗 Username: ${escapeHTML(username)}\n` +
+    `🆔 User ID: <code>${escapeHTML(payment.userId || '')}</code>\n` +
+    `💰 កញ្ចប់: <b>${escapeHTML(planTitle)} ($${escapeHTML(planPriceUsd)} / ${planDays} ថ្ងៃ)</b>` +
+    `${trxLine}${timeLine}`
+  );
+}
+
+async function postWelcomeToVipGroup(bot, vipChannelId, text, logger = console) {
+  if (!bot || !vipChannelId || typeof bot.sendMessage !== 'function') return false;
+  try {
+    await bot.sendMessage(vipChannelId, text, { message_thread_id: 1, parse_mode: 'HTML' });
+    return true;
+  } catch {
+    try {
+      await bot.sendMessage(vipChannelId, text, { parse_mode: 'HTML' });
+      return true;
+    } catch (err) {
+      logger.warn(`[WebApp] Could not post VIP welcome announcement to group: ${err.message}`);
+      return false;
+    }
+  }
+}
+
 function createWebAppServer({
   db,
   bot = null,
@@ -957,22 +994,31 @@ function createWebAppServer({
           const fullName = `${tgUser.first_name || ''} ${tgUser.last_name || ''}`.trim() || `User ${tgUser.id}`;
           let photoFileId = null;
           let adminMessageId = null;
+          const adminCaption =
+            `📩 <b>សំណើសុំចូល VIP ថ្មី (ពី Mini App)!</b>\n\n` +
+            `👤 ឈ្មោះ: <b>${escapeHTML(fullName)}</b>\n` +
+            `🔗 Username: @${escapeHTML(tgUser.username || 'គ្មាន')}\n` +
+            `🆔 User ID: <code>${escapeHTML(tgUser.id)}</code>\n` +
+            `💰 កញ្ចប់: <b>${escapeHTML(plan.title)} ($${escapeHTML(plan.priceUsd)} / ${plan.days} ថ្ងៃ)</b>` +
+            (trxRaw ? `\n🧾 Trx. ID: <code>${escapeHTML(trxRaw)}</code>` : '') +
+            `\n📅 ម៉ោង: <b>${escapeHTML(formatDate(nowDate))}</b>`;
 
           // Forward slip to Admin Telegram DM if bot & adminChatId are live
           if (bot && typeof bot.sendPhoto === 'function' && adminChatId) {
             try {
+              const approvalKb = buildAdminApprovalKeyboard({
+                userId: tgUser.id,
+                paymentId,
+                selectedPlanId: plan.id,
+                config: effectiveUiConfig
+              });
               const sentMsg = await bot.sendPhoto(
                 adminChatId,
                 imgBuf,
                 {
-                  caption:
-                    `📩 <b>សំណើសុំចូល VIP ថ្មី (ពី Mini App)!</b>\n\n` +
-                    `👤 ឈ្មោះ: <b>${escapeHTML(fullName)}</b>\n` +
-                    `🔗 Username: @${escapeHTML(tgUser.username || 'គ្មាន')}\n` +
-                    `🆔 User ID: <code>${escapeHTML(tgUser.id)}</code>\n` +
-                    `💰 កញ្ចប់: <b>${escapeHTML(plan.title)} ($${escapeHTML(plan.priceUsd)} / ${plan.days} ថ្ងៃ)</b>` +
-                    (trxRaw ? `\n🧾 Trx. ID: <code>${escapeHTML(trxRaw)}</code>` : ''),
-                  parse_mode: 'HTML'
+                  caption: adminCaption,
+                  parse_mode: 'HTML',
+                  reply_markup: approvalKb
                 },
                 { filename: `receipt-${paymentId}.jpg`, contentType: mimeType }
               );
@@ -999,6 +1045,7 @@ function createWebAppServer({
             imageHash,
             photoFileId,
             adminMessageId,
+            adminCaption,
             // Store local preview only when Telegram photoFileId is unavailable (e.g. local preview)
             ...(photoFileId ? {} : { localReceiptBase64: imgBuf.toString('base64'), localReceiptMime: mimeType })
           });
@@ -1661,22 +1708,55 @@ function createWebAppServer({
             }
 
             let notified = false;
+            let groupAnnounced = false;
+            let adminReceiptUpdated = false;
+            const expiryObj = new Date(stacked.expiresAt);
             if (bot && typeof bot.sendMessage === 'function') {
-              const expiryObj = new Date(stacked.expiresAt);
+              const stackNotice = stacked.stackedFromExisting
+                ? `\n➕ <i>ថ្ងៃថ្មី (${approvedPlan.days} ថ្ងៃ) ត្រូវបានបូកបន្ថែមលើសុពលភាពចាស់រួចរាល់!</i>`
+                : '';
               const linkSection = inviteLink
-                ? `\n\n🔗 <b>Link ចូលក្រុម VIP (ប្រើបាន 1 នាក់ / 24 ម៉ោង)៖</b>\n${inviteLink}`
+                ? `\n\n🔗 <b>Link ចូលក្រុម VIP (ប្រើបាន 1 នាក់ / 24 ម៉ោង)៖</b>\n${inviteLink}\n\n⚠️ <b>ចំណាំ៖</b> Link នេះសម្រាប់ប្រើតែ <b>1 នាក់ប៉ុណ្ណោះ</b> ហើយនឹងផុតសុពលភាពភ្លាមៗពេលចុចចូលរួច!`
                 : '';
               try {
                 await bot.sendMessage(
                   targetUserId,
                   `🎉 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(approvedPlan.title)}!</b>\n\n` +
+                  `<blockquote>🌟 <b>សូមអរគុណសម្រាប់ការជាវសមាជិក VIP របស់យើងខ្ញុំ</b>\n` +
                   `⌛ <b>សុពលភាព៖ ${escapeHTML(approvedPlan.label)} (${approvedPlan.days} ថ្ងៃ)</b>\n` +
-                  `📅 <b>ផុតកំណត់៖ ${escapeHTML(formatDate(expiryObj))}</b>${linkSection}`,
+                  `📅 <b>ផុតកំណត់៖ ${escapeHTML(formatDate(expiryObj))}</b>${stackNotice}</blockquote>${linkSection}`,
                   { parse_mode: 'HTML' }
                 );
                 notified = true;
               } catch (dmErr) {
                 logger.warn(`[WebApp] Failed to DM approved user ${targetUserId}: ${dmErr.message}`);
+              }
+
+              const displayName = savedUser.name || payment.name || existingUser?.name || 'សមាជិកថ្មី';
+              const generalText =
+                `🎉 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(approvedPlan.title)}!</b>\n\n` +
+                `👤 <b>សមាជិក៖</b> ${escapeHTML(displayName)}\n` +
+                `⌛ <b>រយៈពេលសមាជិក៖</b> ${escapeHTML(approvedPlan.label)} (${approvedPlan.days} ថ្ងៃ)\n` +
+                `📅 <b>ផុតកំណត់នៅ៖</b> ${escapeHTML(formatDate(expiryObj))}\n\n` +
+                `✨ <b>សូមរីករាយជាមួយការចែករំលែក និងអត្ថប្រយោជន៍ VIP!</b> ✨`;
+              groupAnnounced = await postWelcomeToVipGroup(bot, vipChannelId, generalText, logger);
+            }
+
+            if (bot && typeof bot.editMessageCaption === 'function' && adminChatId && payment.adminMessageId) {
+              const baseCaption = payment.adminCaption || buildFallbackAdminReceiptCaption(payment, approvedPlan);
+              const linkLine = inviteLink ? `\n🔗 Link: ${inviteLink}` : '';
+              try {
+                await bot.editMessageCaption(
+                  `${baseCaption}\n\n✅ <b>APPROVED (${escapeHTML(approvedPlan.label)} • ${approvedPlan.days} ថ្ងៃ)</b>${linkLine}\n📅 ផុតកំណត់: ${escapeHTML(formatDate(expiryObj))}`,
+                  {
+                    chat_id: adminChatId,
+                    message_id: payment.adminMessageId,
+                    parse_mode: 'HTML'
+                  }
+                );
+                adminReceiptUpdated = true;
+              } catch (editErr) {
+                logger.warn(`[WebApp] Could not update Admin receipt caption for ${paymentId}: ${editErr.message}`);
               }
             }
 
@@ -1696,6 +1776,8 @@ function createWebAppServer({
               inviteLink,
               inviteError,
               notified,
+              groupAnnounced,
+              adminReceiptUpdated,
               referralReward
             });
           }
@@ -1734,6 +1816,23 @@ function createWebAppServer({
                 notified = true;
               } catch (dmErr) {
                 logger.warn(`[WebApp] Failed to DM rejected user ${payment.userId}: ${dmErr.message}`);
+              }
+            }
+
+            if (bot && typeof bot.editMessageCaption === 'function' && adminChatId && payment.adminMessageId) {
+              const baseCaption = payment.adminCaption || buildFallbackAdminReceiptCaption(payment);
+              const rejectReasonLine = reason ? `\n📌 មូលហេតុ៖ <i>${escapeHTML(reason)}</i>` : '';
+              try {
+                await bot.editMessageCaption(
+                  `${baseCaption}\n\n❌ <b>REJECTED ដោយ Admin</b>${rejectReasonLine}`,
+                  {
+                    chat_id: adminChatId,
+                    message_id: payment.adminMessageId,
+                    parse_mode: 'HTML'
+                  }
+                );
+              } catch (editErr) {
+                logger.warn(`[WebApp] Could not update rejected Admin receipt caption for ${paymentId}: ${editErr.message}`);
               }
             }
 

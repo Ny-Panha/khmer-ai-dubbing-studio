@@ -948,3 +948,105 @@ test('Render readiness: /health & /healthz, PORT override, RENDER_EXTERNAL_URL f
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }
 });
+
+test('Mini App approval for 3m ($2.50) and 6m ($4.50) posts VIP Group welcome and edits Admin DM receipt caption', async () => {
+  const { db, cleanup } = makeTempDb();
+  const sentMessages = [];
+  const editedCaptions = [];
+  const sentPhotos = [];
+
+  const mockBot = {
+    sendPhoto: async (chatId, buf, opts) => {
+      sentPhotos.push({ chatId, opts });
+      return { message_id: 5500 + sentPhotos.length, photo: [{ file_id: `file_${sentPhotos.length}` }] };
+    },
+    unbanChatMember: async () => true,
+    createChatInviteLink: async () => ({ invite_link: 'https://t.me/+mockInviteLink90d' }),
+    sendMessage: async (chatId, text, opts) => {
+      sentMessages.push({ chatId: String(chatId), text, opts });
+      return { message_id: 6600 + sentMessages.length };
+    },
+    editMessageCaption: async (caption, opts) => {
+      editedCaptions.push({ caption, opts });
+      return true;
+    }
+  };
+
+  const nowDate = new Date('2026-12-13T03:29:00.000Z');
+  const srv = await startTestServer({ db, bot: mockBot, nowDate });
+  const buyerInit = signTelegramInitData({
+    auth_date: Math.floor(nowDate.getTime() / 1000),
+    user: { id: 8132802129, first_name: 'Hanxiang', username: 'lululu1234567890' }
+  }, TEST_BOT_TOKEN);
+  const adminInit = signTelegramInitData({
+    auth_date: Math.floor(nowDate.getTime() / 1000),
+    user: ADMIN_USER
+  }, TEST_BOT_TOKEN);
+
+  try {
+    for (const { planId, expectedLabel, expectedDays } of [
+      { planId: '3m', expectedLabel: '3 ខែ', expectedDays: 90 },
+      { planId: '6m', expectedLabel: '6 ខែ', expectedDays: 180 }
+    ]) {
+      sentMessages.length = 0;
+      editedCaptions.length = 0;
+      const fakePng = Buffer.from(`fake-receipt-${planId}-${Date.now()}-${'X'.repeat(80)}`).toString('base64');
+
+      const submitRes = await fetch(`${srv.baseUrl}/api/webapp/me/submit-receipt`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-telegram-init-data': buyerInit
+        },
+        body: JSON.stringify({
+          planId,
+          imageBase64: `data:image/png;base64,${fakePng}`
+        })
+      });
+      assert.equal(submitRes.status, 200);
+      const submitBody = await submitRes.json();
+      assert.equal(submitBody.ok, true);
+      const paymentId = submitBody.payment.id;
+
+      // Receipt forwarded to Admin DM must include inline Approve/Reject keyboard
+      const lastPhoto = sentPhotos[sentPhotos.length - 1];
+      assert.ok(lastPhoto.opts.reply_markup?.inline_keyboard?.length > 0);
+
+      const approveRes = await fetch(`${srv.baseUrl}/api/webapp/admin/payments/approve`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-telegram-init-data': adminInit
+        },
+        body: JSON.stringify({ paymentId, planId })
+      });
+      assert.equal(approveRes.status, 200);
+      const approveBody = await approveRes.json();
+      assert.equal(approveBody.ok, true);
+      assert.equal(approveBody.notified, true);
+      assert.equal(approveBody.groupAnnounced, true);
+      assert.equal(approveBody.adminReceiptUpdated, true);
+
+      // 1. Buyer DM sent with invite link
+      const buyerDm = sentMessages.find(m => m.chatId === '8132802129');
+      assert.ok(buyerDm && buyerDm.text.includes('https://t.me/+mockInviteLink90d'));
+
+      // 2. VIP Group welcome announcement posted to General Topic (message_thread_id: 1)
+      const groupMsg = sentMessages.find(m => m.chatId === '-1001234567890');
+      assert.ok(groupMsg, `Expected VIP group welcome announcement for ${planId}`);
+      assert.equal(groupMsg.opts.message_thread_id, 1);
+      assert.ok(groupMsg.text.includes(`Dragon Town VIP — ${expectedLabel}`));
+      assert.ok(groupMsg.text.includes('Hanxiang'));
+      assert.ok(groupMsg.text.includes(`${expectedDays} ថ្ងៃ`));
+
+      // 3. Admin DM receipt caption edited to show APPROVED + Link + Expiry
+      assert.equal(editedCaptions.length, 1);
+      assert.equal(String(editedCaptions[0].opts.chat_id), String(ADMIN_USER.id));
+      assert.ok(editedCaptions[0].caption.includes(`APPROVED (${expectedLabel} • ${expectedDays} ថ្ងៃ)`));
+      assert.ok(editedCaptions[0].caption.includes('https://t.me/+mockInviteLink90d'));
+    }
+  } finally {
+    await srv.close();
+    cleanup();
+  }
+});

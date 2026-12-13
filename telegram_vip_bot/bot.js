@@ -753,7 +753,8 @@ async function handlePaymentReceiptSubmission({ msg, fileId, fileUniqueId, mimeT
         imageHash: imageHash || null,
         photoFileId: fileId,
         fileUniqueId: fileUniqueId,
-        adminMessageId: sentMsg.message_id
+        adminMessageId: sentMsg.message_id,
+        adminCaption: adminCaption
       });
     } catch (err) {
       console.error('Error sending slip to admin:', err.message);
