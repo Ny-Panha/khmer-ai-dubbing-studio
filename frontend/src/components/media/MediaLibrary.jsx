@@ -81,6 +81,8 @@ function MediaLibrary({
   onRenameSeries = null,
   onDeleteSeries = null,
   onRefreshSeries = null,
+  onApplyGenderScanSegments = null,
+  onToggleSegmentGender = null,
   apiKey = null,
 }) {
   const [dubbingMode, setDubbingMode] = useState('dialogue');
@@ -531,10 +533,13 @@ function MediaLibrary({
       {activeTab === 'subtitles' && (
         <ScriptReviewTab
           scriptData={scriptData}
+          selectedVideo={selectedVideo}
           seriesId={seriesId}
           episodeId={episodeId}
           apiKey={apiKey}
           onRefreshSeries={onRefreshSeries}
+          onApplyGenderScanSegments={onApplyGenderScanSegments}
+          onToggleSegmentGender={onToggleSegmentGender}
           handleBridgeGaps={handleBridgeGaps}
           handleAddSegment={handleAddSegment}
           searchQuery={searchQuery}

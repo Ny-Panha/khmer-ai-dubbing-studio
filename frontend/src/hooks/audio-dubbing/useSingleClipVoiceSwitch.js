@@ -65,6 +65,12 @@ function buildVoicePersistPatch(seg) {
     speakerGender: seg.speakerGender,
     voiceGender: seg.voiceGender,
     gender: seg.gender,
+    genderSource: seg.genderSource || 'manual',
+    ...(seg.medianHz !== undefined ? { medianHz: seg.medianHz } : {}),
+    ...(seg.confidence !== undefined ? { confidence: seg.confidence } : {}),
+    unverifiedSpeaker: Boolean(seg.unverifiedSpeaker),
+    speakerReviewNeeded: Boolean(seg.speakerReviewNeeded),
+    ...(seg.speakerStatus !== undefined ? { speakerStatus: seg.speakerStatus } : {}),
     voiceLabel: seg.voiceLabel,
     avatar: seg.avatar,
     badgeColor: seg.badgeColor,
@@ -115,6 +121,7 @@ function persistBackendVoicePatch({
   label,
   setScriptData = null,
   scriptDataRef = null,
+  isScopeCurrent = null,
 }) {
   if (!seriesId || !episodeId || !seg) return Promise.resolve(null);
   return persistSegmentPatchReliably({
@@ -127,6 +134,7 @@ function persistBackendVoicePatch({
     contextLabel: `VoiceSwitch:${label}`,
     setScriptData,
     scriptDataRef,
+    isScopeCurrent,
   });
 }
 
@@ -220,12 +228,22 @@ export function useSingleClipVoiceSwitch({
         onStateChange: (snapshotMap) => setPendingVoiceSwitches(snapshotMap),
       });
     }
+    return () => {
+      if (voiceSwitchErrorTimerRef.current) {
+        clearTimeout(voiceSwitchErrorTimerRef.current);
+        voiceSwitchErrorTimerRef.current = null;
+      }
+    };
   }, []);
 
   const cancelAllPendingVoiceSwitches = () => {
     voiceSwitchQueueRef.current?.cancelAll();
     Object.values(segmentVoiceAbortRef.current).forEach((controller) => controller.abort());
     segmentVoiceAbortRef.current = {};
+    if (voiceSwitchErrorTimerRef.current) {
+      clearTimeout(voiceSwitchErrorTimerRef.current);
+      voiceSwitchErrorTimerRef.current = null;
+    }
   };
 
   const clearVoiceSwitchError = () => {
@@ -462,13 +480,32 @@ export function useSingleClipVoiceSwitch({
       onSuccess: (regenerated) => {
         if (!regenerated || !p.isCurrentVoiceRequest()) return;
         suppressNextBackendSync(2500, `${p.seriesIdAtStart}:${p.episodeAtStart}`);
-        const rawCommittedSeg = buildCommittedVoiceSeg({
-          targetSeg: p.targetSeg, regenerated, assignedFields: p.assignedFields, existingVariants: p.existingVariants,
-          newVoiceId: p.newVoiceId, activeSpeed: p.activeSpeed, wasAutoFitted: p.shouldAutoFit, currentDelivery: p.currentDelivery,
-          currentEffect: p.currentEffect, currentKhmerText: p.currentKhmerText,
+        let committedSeg = null;
+        let liveIdx = p.segIdx;
+        const updatedSegments = p.patchTargetSegment((liveSeg) => {
+          const rawCommittedSeg = buildCommittedVoiceSeg({
+            targetSeg: liveSeg || p.targetSeg, regenerated, assignedFields: p.assignedFields, existingVariants: p.existingVariants,
+            newVoiceId: p.newVoiceId, activeSpeed: p.activeSpeed, wasAutoFitted: p.shouldAutoFit, currentDelivery: p.currentDelivery,
+            currentEffect: p.currentEffect, currentKhmerText: p.currentKhmerText,
+          });
+          committedSeg = preserveFittedClipSlotBounds(rawCommittedSeg, p.fitWindow, p.shouldAutoFit);
+          return committedSeg;
         });
-        const committedSeg = preserveFittedClipSlotBounds(rawCommittedSeg, p.fitWindow, p.shouldAutoFit);
-        const updatedSegments = p.patchTargetSegment(committedSeg);
+        if (Array.isArray(updatedSegments) && typeof p.matchesTargetSeg === 'function') {
+          const foundIdx = updatedSegments.findIndex((s, i) => p.matchesTargetSeg(s, i));
+          if (foundIdx >= 0) {
+            liveIdx = foundIdx;
+            if (!committedSeg) committedSeg = updatedSegments[foundIdx];
+          }
+        }
+        if (!committedSeg) {
+          const rawFallback = buildCommittedVoiceSeg({
+            targetSeg: p.targetSeg, regenerated, assignedFields: p.assignedFields, existingVariants: p.existingVariants,
+            newVoiceId: p.newVoiceId, activeSpeed: p.activeSpeed, wasAutoFitted: p.shouldAutoFit, currentDelivery: p.currentDelivery,
+            currentEffect: p.currentEffect, currentKhmerText: p.currentKhmerText,
+          });
+          committedSeg = preserveFittedClipSlotBounds(rawFallback, p.fitWindow, p.shouldAutoFit);
+        }
         const committedTs = Number(scriptDataRef.current?.updatedAt || Date.now());
         const stillOutdated = Array.isArray(updatedSegments) ? updatedSegments.some((s) => s.audioOutdated) : false;
         persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, updatedSegments, committedTs);
@@ -476,11 +513,12 @@ export function useSingleClipVoiceSwitch({
           seriesId: p.seriesIdAtStart,
           episodeId: p.episodeAtStart,
           seg: committedSeg,
-          segIdx: p.segIdx,
+          segIdx: liveIdx,
           updatedAt: committedTs,
           label: 'Committed-tts',
           setScriptData,
           scriptDataRef,
+          isScopeCurrent: p.isCurrentVoiceRequest,
         });
         setFullAudioUrl(null);
         setFullAudioPath(null);
@@ -505,17 +543,23 @@ export function useSingleClipVoiceSwitch({
         };
         const keptSegments = p.patchTargetSegment(exhaustedPatch);
         const exhaustedTs = Number(scriptDataRef.current?.updatedAt || Date.now());
-        const keptSeg = Array.isArray(keptSegments) ? (keptSegments[p.segIdx] || { ...p.targetSeg, ...exhaustedPatch }) : { ...p.targetSeg, ...exhaustedPatch };
+        const liveIdx = (Array.isArray(keptSegments) && typeof p.matchesTargetSeg === 'function')
+          ? keptSegments.findIndex((s, i) => p.matchesTargetSeg(s, i))
+          : p.segIdx;
+        const keptSeg = (Array.isArray(keptSegments) && liveIdx >= 0 && keptSegments[liveIdx])
+          ? keptSegments[liveIdx]
+          : { ...p.targetSeg, ...exhaustedPatch };
         persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, keptSegments, exhaustedTs);
         persistBackendVoicePatch({
           seriesId: p.seriesIdAtStart,
           episodeId: p.episodeAtStart,
           seg: keptSeg,
-          segIdx: p.segIdx,
+          segIdx: liveIdx >= 0 ? liveIdx : p.segIdx,
           updatedAt: exhaustedTs,
           label: 'Exhausted-keep-voice',
           setScriptData,
           scriptDataRef,
+          isScopeCurrent: p.isCurrentVoiceRequest,
         });
         showVoiceSwitchError(
           `⚠️ #${p.segDisplayNum} (${p.updatedVoiceLabel}) បង្កើតសំឡេងមិនបានក្រោយសាក ${statusSnapshot.attempt} ដង — រក្សាសំឡេងដែលអ្នកជ្រើសទុកដដែល (${errDetail})`

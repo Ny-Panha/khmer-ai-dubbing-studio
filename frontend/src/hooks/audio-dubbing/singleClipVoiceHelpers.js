@@ -212,10 +212,9 @@ export function buildAssignedVoiceFields(
   previousAudioFile,
   previousAudioPath
 ) {
-  const { voiceLabel, avatar, badgeColor } = resolveVoiceAppearance(newVoiceId);
-  const preservedGender = targetSeg.voiceGender || targetSeg.gender || 'unknown';
-  const defaultSpeakerGender = preservedGender === 'female' ? 'FEMALE' : (preservedGender === 'male' ? 'MALE' : 'UNKNOWN');
-  const preservedSpeakerGender = targetSeg.speakerGender || defaultSpeakerGender;
+  const { isFemale, voiceLabel, avatar, badgeColor } = resolveVoiceAppearance(newVoiceId);
+  const derivedGender = isFemale ? 'female' : 'male';
+  const derivedSpeakerGender = isFemale ? 'FEMALE' : 'MALE';
   return {
     voiceLabel,
     assignedFields: {
@@ -223,15 +222,19 @@ export function buildAssignedVoiceFields(
       voiceId: newVoiceId,
       khmerVoiceId: newVoiceId,
       voiceOverride: newVoiceId,
-      speakerGender: preservedSpeakerGender,
-      voiceGender: preservedGender,
-      gender: preservedGender,
+      speakerGender: derivedSpeakerGender,
+      voiceGender: derivedGender,
+      gender: derivedGender,
+      genderSource: 'manual',
       voiceLabel,
       avatar,
       badgeColor,
       voiceAssignmentSource: 'manual',
       userOverridden: true,
-      genderConfidence: targetSeg.genderConfidence ?? (preservedGender === 'unknown' ? 0.5 : 0.85),
+      unverifiedSpeaker: false,
+      speakerReviewNeeded: false,
+      speakerStatus: 'verified',
+      genderConfidence: targetSeg.genderConfidence ?? 1.0,
       speed: activeSpeed,
       voiceProvider: 'edge-tts',
       audioOutdated: true,

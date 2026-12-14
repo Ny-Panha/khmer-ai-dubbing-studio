@@ -735,6 +735,9 @@ function writeAudioProvenance(audioFilePath, meta = {}) {
     effectConfigKey: String(meta.effectConfigKey || buildEffectConfigKey(meta.deliveryType, meta.audioEffect, meta.effectConfig)),
     audioSignature: meta.audioSignature || null,
     audioDurationSec: typeof meta.audioDurationSec === "number" ? meta.audioDurationSec : null,
+    ...(typeof meta.naturalAudioDuration === "number" && Number.isFinite(meta.naturalAudioDuration) ? { naturalAudioDuration: meta.naturalAudioDuration } : {}),
+    ...(typeof meta.availableSlotDuration === "number" && Number.isFinite(meta.availableSlotDuration) ? { availableSlotDuration: meta.availableSlotDuration } : {}),
+    ...(typeof meta.maxAutoSpeed === "number" && Number.isFinite(meta.maxAutoSpeed) ? { maxAutoSpeed: meta.maxAutoSpeed } : {}),
     contentSha256,
     timestamp: Date.now(),
   };
@@ -1712,7 +1715,7 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
           options.onRateLimit?.({ status, err, pauseMs: EDGE_RATE_LIMIT_EPISODE_PAUSE_MS });
         } catch (_) {}
       }
-      const canRetryRateLimit = isBatch && is429Or503 && turn < batchMaxTurns && !options.signal?.aborted;
+      const canRetryRateLimit = isBatch && !options.outerRateLimitRetry && is429Or503 && turn < batchMaxTurns && !options.signal?.aborted;
       const canYieldRetry = isBatch && !is429Or503 && turn < batchMaxTurns && !options.signal?.aborted &&
         (code === "TTS_EMPTY_STREAM" || code === "TTS_TIMEOUT" || code === "ECONNRESET" || code === "ETIMEDOUT");
       if (!canRetryRateLimit && !canYieldRetry) throw err;
@@ -2018,22 +2021,34 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
     : null;
   const registryVoice = regEntry?.voiceId || regEntry?.khmerVoiceId || mapVoice || null;
   const regIsManual = Boolean(regEntry?.userOverridden) || regEntry?.voiceAssignmentSource === "manual";
-  const isExplicitSegmentManual = Boolean(segment.userOverridden || segment.voiceAssignmentSource === "manual" || segment.voiceOverride || segment.manualCharacterOverridden);
+  const isExplicitSegmentManual = Boolean(
+    segment.genderSource === "manual" ||
+    segment.userOverridden ||
+    segment.voiceAssignmentSource === "manual" ||
+    segment.voiceOverride ||
+    segment.manualCharacterOverridden
+  );
   const isManualSegment = isExplicitSegmentManual || regIsManual;
+  const isPitchScanGender = Boolean(
+    segment.genderSource === "auto" ||
+    segment.voiceAssignmentSource === "pitch_scan" ||
+    segment.genderDetectionSource === "pitch_scan"
+  );
 
   const hasVerifiedStep1 = Boolean(
     segment.speakerStatus === "verified" ||
     segment.speakerVerified === true ||
     segment.voiceAssignmentSource === "srt_gender_tag" ||
     segment.voiceAssignmentSource === "csv_gender_import" ||
+    segment.voiceAssignmentSource === "pitch_scan" ||
     segment.voiceAssignmentSource === "multimodal_verified" ||
     segment.voiceAssignmentSource === "series_glossary"
   );
-  const knownSegGender = regIsManual
-    ? (normalizeKnownGender(regEntry?.voiceGender || regEntry?.gender) || normalizeKnownGender(segment.voiceGender))
+  const knownSegGender = regIsManual && !isExplicitSegmentManual
+    ? (normalizeKnownGender(regEntry?.voiceGender || regEntry?.gender) || normalizeKnownGender(segment.gender) || normalizeKnownGender(segment.voiceGender))
     : (
-        normalizeKnownGender(segment.voiceGender) ||
         normalizeKnownGender(segment.gender) ||
+        normalizeKnownGender(segment.voiceGender) ||
         normalizeKnownGender(segment.speakerGender) ||
         normalizeKnownGender(regEntry?.voiceGender || regEntry?.gender) ||
         (hasVerifiedStep1 ? "" : normalizeKnownGender(detectSpeakerGender(speakerKeyName, "", "")))
@@ -2044,7 +2059,12 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
   if (options.forceVoice && options.voiceId) {
     rawAssignedVoice = options.voiceId;
   } else if (isExplicitSegmentManual) {
-    rawAssignedVoice = segment.voiceOverride || segment.khmerVoiceId || segment.voiceId || segment.voice || registryVoice || options.voiceId;
+    const manualGenderVoice = knownSegGender === "female"
+      ? "km-KH-SreymomNeural"
+      : (knownSegGender === "male" ? "km-KH-PisethNeural" : null);
+    rawAssignedVoice = segment.voiceOverride || manualGenderVoice || segment.khmerVoiceId || segment.voiceId || segment.voice || registryVoice || options.voiceId;
+  } else if (isPitchScanGender && (knownSegGender === "female" || knownSegGender === "male")) {
+    rawAssignedVoice = knownSegGender === "female" ? "km-KH-SreymomNeural" : "km-KH-PisethNeural";
   } else if (regIsManual && registryVoice) {
     rawAssignedVoice = registryVoice;
   } else if (segment.characterVoiceLocked || segment.characterVoiceConflict) {
@@ -2147,6 +2167,43 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
   let rawFilePath = rawPathProv.valid ? path.resolve(segment.rawAudioPath) : null;
   let rawFileName = rawFilePath ? path.basename(rawFilePath) : null;
 
+function isCachedOutputSlotCompatible(meta, {
+  speedCacheMode,
+  availableSlotDuration,
+  safeMaxAutoSpeed,
+  sourceSpeechDuration,
+}) {
+  if (speedCacheMode !== "fit") return true;
+  if (!meta || typeof meta !== "object") return false;
+  if (Number.isFinite(Number(meta.availableSlotDuration)) && Number(meta.availableSlotDuration) > 0) {
+    if (Math.abs(Number(meta.availableSlotDuration) - availableSlotDuration) > 0.05) return false;
+    if (Number.isFinite(Number(meta.maxAutoSpeed)) && Number(meta.maxAutoSpeed) > 0) {
+      if (Math.abs(Number(meta.maxAutoSpeed) - safeMaxAutoSpeed) > 0.02) return false;
+    }
+    return true;
+  }
+  const recordedApplied = Number(meta.appliedSpeed ?? 1.0);
+  const natDur = Number(meta.naturalAudioDuration || 0) || (
+    Number(meta.audioDurationSec || 0) > 0 && recordedApplied > 0
+      ? Number(meta.audioDurationSec) * recordedApplied
+      : 0
+  );
+  if (!(natDur > 0)) return false;
+  const safeSlotTarget = Math.max(0.20, parseFloat((availableSlotDuration - 0.100).toFixed(3)));
+  const ratio = natDur / safeSlotTarget;
+  if (
+    ratio <= 1.02 &&
+    natDur >= 0.80 &&
+    sourceSpeechDuration >= 0.80 &&
+    natDur < sourceSpeechDuration * 0.50 &&
+    sourceSpeechDuration <= availableSlotDuration
+  ) {
+    return false;
+  }
+  const expectedSpeed = ratio > 1.02 ? Math.min(safeMaxAutoSpeed, ratio) : 1.0;
+  return Math.abs(recordedApplied - expectedSpeed) <= 0.03;
+}
+
   // 1. Check if an exact provenance-verified cached version of this audio already exists
   let cacheCandidatePath = null;
   const outputProvExpected = {
@@ -2159,11 +2216,23 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
     deliveryType,
     effectConfigKey,
   };
-  if (!options.forceRegen && fs.existsSync(outputPath)) {
+  const allowBatchRedoOutputCache = Boolean(
+    options.batch === true &&
+    options.forceRegen === true &&
+    options.bypassPhraseCache !== true
+  );
+  if ((!options.forceRegen || allowBatchRedoOutputCache) && fs.existsSync(outputPath)) {
     const outProv = verifyAudioFileProvenance(outputPath, outputProvExpected, { uploadsDir });
     if (outProv.valid) {
-      cacheCandidatePath = outputPath;
-      cacheProvMeta = outProv.meta;
+      if (!options.forceRegen || isCachedOutputSlotCompatible(outProv.meta, {
+        speedCacheMode,
+        availableSlotDuration,
+        safeMaxAutoSpeed,
+        sourceSpeechDuration,
+      })) {
+        cacheCandidatePath = outputPath;
+        cacheProvMeta = outProv.meta;
+      }
     } else {
       invalidateContaminatedCacheFile(outputPath, outProv.reason);
     }
@@ -2400,6 +2469,8 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
               requestedSpeed: speedInfo.requested,
               interactive: options.interactive === true,
               batch: options.batch === true,
+              outerRateLimitRetry: options.outerRateLimitRetry === true,
+              onRateLimit: options.onRateLimit,
               signal: options.signal,
               _synthesisMeta: synthMeta,
               _timing: timing,
@@ -2537,6 +2608,8 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
           audioSignature: computeSegmentAudioSignature(textToSpeak, voiceId, resolvedSpeedValueForSig(speedInfo, segment), pitchStr),
           audioDurationSec: finalDuration,
           naturalAudioDuration: naturalSpeechDuration,
+          availableSlotDuration: Number(availableSlotDuration.toFixed(3)),
+          maxAutoSpeed: Number(safeMaxAutoSpeed.toFixed(3)),
         });
       } else if (!voiceMatchesRequested) {
         invalidateContaminatedCacheFile(outputPath, `voice_mismatch_requested_${voiceId}_got_${actualVoiceId}`);
@@ -2618,6 +2691,8 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
               requestedSpeed: speedInfo.requested,
               interactive: options.interactive === true,
               batch: options.batch === true,
+              outerRateLimitRetry: options.outerRateLimitRetry === true,
+              onRateLimit: options.onRateLimit,
               signal: options.signal,
               _synthesisMeta: synthMeta,
               _timing: timing,
@@ -2846,6 +2921,8 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
           audioSignature: computeSegmentAudioSignature(textToSpeak, voiceId, resolvedSpeedValueForSig(speedInfo, segment), pitchStr),
           audioDurationSec: finalDuration,
           naturalAudioDuration: naturalSpeechDuration,
+          availableSlotDuration: Number(availableSlotDuration.toFixed(3)),
+          maxAutoSpeed: Number(safeMaxAutoSpeed.toFixed(3)),
         });
       }
 
@@ -2952,9 +3029,12 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
     console.error(`[TTSService] ❌ Voice mismatch for segment #${segment.id || 'N/A'}: requested=${voiceId}, actual=${actualVoiceId}`);
   }
 
-  const incomingGender = segment.voiceGender || segment.gender;
-  const isUnknown = incomingGender === "unknown" || incomingGender === "UNKNOWN";
-  const resolvedGender = (!knownSegGender && isUnknown) ? "unknown" : (isFemale ? "female" : "male");
+  const incomingGender = segment.gender || segment.voiceGender;
+  const isUncertain = String(incomingGender || "").toLowerCase() === "uncertain";
+  const isUnknown = isUncertain || incomingGender === "unknown" || incomingGender === "UNKNOWN";
+  const resolvedGender = (!knownSegGender && !(options.forceVoice && options.voiceId) && isUnknown)
+    ? (isUncertain ? "uncertain" : "unknown")
+    : (isFemale ? "female" : "male");
   const finalConfidence = isUnknown
     ? (typeof segment.genderConfidence === "number" ? segment.genderConfidence : null)
     : (typeof segment.genderConfidence === "number" ? segment.genderConfidence : 1.0);
@@ -3168,7 +3248,7 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
     voiceGender: resolvedGender,
     speakerId: segment.speakerId || null,
     speakerName: segment.speakerName || segment.speaker || "តួអង្គ",
-    voiceAssignmentSource: options.forceVoice ? "manual" : (segment.voiceAssignmentSource || "automatic"),
+    voiceAssignmentSource: (options.forceVoice && options.voiceId) ? "manual" : (segment.voiceAssignmentSource || "automatic"),
     genderConfidence: finalConfidence,
     deliveryType,
     deliveryOverride,
@@ -3229,6 +3309,7 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
     voiceAudioVariants: updatedVariants,
     deliveryVariants: updatedDeliveryVariants,
     _wasNewlySynthesized: voiceMatchesRequested && !usedCache && !voiceBankBaseHit,
+    _rebuiltOutputFile: Boolean(voiceMatchesRequested && !usedCache),
     _provenanceVerified: Boolean(voiceMatchesRequested),
   };
 }
@@ -3549,6 +3630,7 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
               ...perSegOptions,
               signal: jobController.signal,
               batch: true,
+              outerRateLimitRetry: true,
               onRateLimit: ({ status, pauseMs } = {}) => {
                 markJobRateLimited(status || 429, pauseMs || EDGE_RATE_LIMIT_EPISODE_PAUSE_MS);
                 try { options.onRateLimit?.({ status: status || 429, pauseMs: pauseMs || EDGE_RATE_LIMIT_EPISODE_PAUSE_MS, segmentId: seg.id || idx + 1 }); } catch (_) {}

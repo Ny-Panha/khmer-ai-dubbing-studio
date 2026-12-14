@@ -7,10 +7,149 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-14 16:05 (UTC+7)
-- **Branch:** `fix/voicebank-mirror-instant-switch` (also includes `telegram_vip_bot` purge member + remove revenue/payments mode & cleaned real `data/db.json` without test user `8293490463`).
+- **Timestamp:** 2026-12-15 00:18 (UTC+7)
+- **Branch:** `feat/boy-girl-pitch-scan` (branched off `fix/voicebank-mirror-instant-switch`; NOT merged to `main`).
 
 ## Summary
+
+### 2026-12-15 00:18 — Added User-Triggered Boy/Girl Speaker Pitch Scan (`Scan boy/girl`) for OCR Segments ✅
+- **Pitch Tracker & Dependency Note:** Used existing `@ffmpeg-installer/ffmpeg` (single-pass 16 kHz mono PCM decode with `highpass=f=65,lowpass=f=1000`) + built-in pure-JS YIN fundamental frequency (`F0`) tracker (`backend/services/speakerGenderScanService.js`) — **0 new external dependencies added**. OCR zone (bottom Y 88–97%) kept 100% unchanged; zero face/mouth video detection.
+- **Backend:**
+  - `backend/services/speakerGenderScanService.js` (new): Trims `15%` from both ends of each segment's original audio `[startSec, endSec]`, rejects silent (`rms < max(0.012, peakRms * 0.12)`) and unvoiced (`d'(tau) > 0.22`) frames, measures median voiced `F0`, classifies `< 160 Hz` = `male` (`km-KH-PisethNeural`), `> 175 Hz` = `female` (`km-KH-SreymomNeural`), `160–175 Hz` (or insufficient voiced frames) = `uncertain` (never silently guessed), computes `confidence` from voiced-frame ratio + distance from threshold, and stores `gender`, `medianHz`, `confidence`, `genderSource: 'auto' | 'manual'`. Never overwrites `manual` segments.
+  - `backend/routes/audio/speakerGenderScanRoutes.js` (new) + `backend/routes/audioRoutes.js`: Added `POST /api/audio/speaker-gender-scan`, `GET /api/audio/speaker-gender-scan/progress`, and `POST /api/audio/speaker-gender-scan/stop` with live SSE/polling progress, instant `AbortSignal` Stop cancellation, `uploadsDir` containment, and locked atomic persistence (`mergeScannedSegmentsSafely` re-verifying manual locks inside `withSeriesMetadataLock`).
+  - `backend/services/ttsService.js` & `backend/routes/audio/ttsSingleSegmentHelpers.js`: Routed voice synthesis to pick `km-KH-PisethNeural` (`male`) / `km-KH-SreymomNeural` (`female`) from scanned/manual segment `gender`, honoring `genderSource: 'manual'` and preserving `uncertain` without silent guessing.
+- **Frontend:**
+  - `frontend/src/utils/speakerGenderUtils.js` (new), `frontend/src/utils/voiceCatalog.js`, `frontend/src/services/api/audioApi.js`: Added scan/progress/stop API clients, badge resolver, manual toggle patch builder, and `uncertain` classification support.
+  - `frontend/src/components/media/SpeakerGenderScanBar.jsx` (new): User-clicked **`Scan boy/girl`** button (never auto-runs), live progress bar + **`Stop`** button, summary counts, and 1-click **`សង្ស័យ`** jump pill.
+  - `frontend/src/components/media/ScriptReviewTab.jsx`, `MediaLibrary.jsx`, `App.jsx`, `singleClipVoiceHelpers.js`, `useSingleClipVoiceSwitch.js`: Added clickable boy/girl/uncertain badges showing `medianHz` + `confidence%` + manual lock icon (`🔒`), 1-click `ប្រុស`/`ស្រី` quick-picks on uncertain cues, dedicated **`សង្ស័យ`** (`script-filter-uncertain`) filter + guidance callout, and immediate `patch_segment` persistence locking `genderSource: 'manual'` so re-scans never overwrite manual overrides.
+- **Verification:**
+  - `backend/tests/speaker_gender_pitch_scan.test.js` + `male_female_speaker_detection_batch.test.js`: **11/11 PASS** — Known Male Cue = **`145.5 Hz`** (`male`, `km-KH-PisethNeural`, `58%`), Known Female Cue = **`248.4 Hz`** (`female`, `km-KH-SreymomNeural`, `99%`), Uncertain Cue = **`166.3 Hz`** (`uncertain`, `35%`, no guessed voice); manual toggle survives re-scan (`skippedManualCount: 1`); Stop endpoint aborts cleanly.
+  - Real Playwright Edge/Chromium UI verification against built `frontend/dist`: confirmed 0 auto-run requests, rendered badges (`ប្រុស · ពិសិដ្ឋ 146Hz 58%`, `ស្រី · ស្រីមុំ 248Hz 99%`, `សង្ស័យ ? 166Hz 35%`), Uncertain filter isolating only cue #3, clicking badge toggles to Female + `🔒` Manual lock, and re-running `Scan boy/girl` preserves the manual lock (`រក្សា Manual 1`) with 0 page errors.
+  - `npm run check:all`: **ALL 6 GATES PASSED in 8.72s** (`180/180` core tests, 0 lint errors, Vite build PASS, Backend & Python syntax PASS).
+- **Next Steps:** Restart Backend (`node server.js` in `backend/`) + refresh Frontend (`F5`), open **អត្ថបទ (Script Editor)** tab, click **`Scan boy/girl`**, review any **`សង្ស័យ`** (160–175 Hz) or child-voice badges, and click Generate Voice.
+
+### 2026-12-15 00:08 — Fixed Clean BGM Chinese Speech Leak & `"c/s/sh"` Sibilant Bleed (`audio-separator` MDX Peak-Mismatch Bug) ✅
+- **Root Cause (Verified Mathematically + A/B Audio Listening on `ss2` `ep_1`):**
+  1. Upstream `audio-separator 0.49.1` (`mdx_separator.py:173-200`) computes `source = self.demix(mix) * peak` then `secondary_source = (-primary_source * 1.021) + mix.T` AFTER `normalize(mix, max_peak=0.9)`. Whenever an episode's source audio has **`peak < 0.9`** (e.g. `ss2` at `peak = 0.80–0.85`), `mix` is NOT rescaled while `primary_source` IS shrunk by `× peak`, leaking **`12% – 20%` raw untouched Chinese speech** (`corr = 0.9980`, `-31.9 dB`) straight into `no_vocals.wav`! (Whereas loud `peak = 1.0` shows like `sss1`, `诡异降世`, and `醉醒见红本` had `0%` mismatch.)
+  2. `demucs_worker.py:1754` capped `apply_adaptive_speech_bleed_cancellation` at `max_freq=5000 / polish_max_freq=4500 Hz`, allowing Chinese `"c/s/sh/ch/z"` sibilants (`5000–10500 Hz`) from that leak to pass straight through untouched.
+- **Fixes:**
+  - `backend/workers/demucs_worker.py` (`separate_vocals_stems`): Pre-normalizes `separator_input.wav` to **`peak = 0.999`** (when `1e-4 < peak < 0.995`), passes `normalization_threshold=1.0` to `Separator(...)` so MDX vocal subtraction has **0% amplitude mismatch**, and rescales both returned `vocals.wav` and `no_vocals.wav` back by `1 / norm_gain` to exact 1:1 original loudness.
+  - `backend/workers/demucs_worker.py` (`main`): Extended `apply_adaptive_speech_bleed_cancellation` ceiling from `5000/4500 Hz` → **`10500 Hz`** (`min_freq=100, max_freq=10500, max_beta=0.55, polish_alpha=0.78, polish_max_att_db=-16.0, polish_min_freq=180, polish_max_freq=10500`).
+  - **Measured A/B Result on `ss2 ep_1` (`0–12s` speech vs `12–17s` chest-opening/footsteps SFX):**
+    - Raw speech leak dropped **`-31.90 dB → -54.52 dB`** (`corr: 0.9980 → 0.2018`, **-22.62 dB cleaner** before bleed cancel).
+    - Final output speech dropped to **`-61.35 dB` (`corr: -0.0295`, `46.3 dB` pure speech rejection — 0% Chinese speech & 0% `"c/s"` sibilants)** while keeping `12–17s` wood-creaking/footsteps SFX crystal clear (`-36.94 dB`).
+  - `backend/tests/vocal_activity_restoration.test.js`: Added regression test verifying quiet stereo input (`peak=0.25`) is pre-normalized to `~0.999` with `normalization_threshold=1.0` and rescaled cleanly back to original amplitude (**9/9 PASS**).
+  - **Series-Scoped Clean BGM Preset Guard (`frontend`):** Updated `useSeriesScopedBatchState.js`, `BatchStageFocusBar.jsx`, and `DubbingStepCardsBar.jsx` so `ffmpeg_fast` and `fight_sfx` are strictly manual-only per active series session and never silently persist across series via `localStorage` (`dragondub_separation_preset`) — every new series defaults cleanly to `Demucs Turbo` (`turbo`). Verified `npm run build` (`1.63s`) + `oxlint --quiet` `0` errors.
+  - **Full 60s A/B/C Benchmark on `series_1797266917520 ep_1`:**
+    - `Original`: mean `-15.09 dB`, peak `-0.83 dB`, speech(0–12s) `-14.63 dB`, SFX(12–17s) `-22.53 dB`.
+    - `A (Old Turbo)`: mean `-49.51 dB`, speech `-50.55 dB` (`corr +0.181`, audible `"c s"`), SFX `-41.59 dB`.
+    - `B2 (NEW Fixed Turbo peak=0.999 + 10.5kHz, 23s)`: mean `-52.12 dB`, peak `-6.20 dB`, speech **`-60.95 dB` (`corr -0.028`, 0% `"c s"`)**, SFX **`-42.46 dB`** — beats plain `htdemucs` (`C`: `84s`, mean `-53.39 dB`, peak `-12.63 dB`, speech `-55.71 dB`, SFX `-46.61 dB`) on speed (**3.6×**), speech cleanliness (**+5.24 dB**), AND SFX preservation (**+4.15 dB**).
+- **Next Steps:** Refresh browser (`F5`) and click **Redo (`ធ្វើឡើងវិញ`)** on `EP1` (`4. Clean BGM` → `Demucs Turbo`), then test at BGM 200%.
+
+### 2026-12-14 23:46 — Fixed Windows `EBUSY` File Lock Keeping Deleted Series/Video Alive (`sourceProxyService` Cancellation) ✅
+- **Root Cause (Verified Live on `series_1797266002004`):**
+  - Background `source-proxy` `ffmpeg.exe` (`PID 11328`) was actively encoding `series_1797266002004\episodes\ep_1\video\ep_1_source.mp4` (`2.38 GB`).
+  - When the user deleted the series in the web UI, `deleteSeries()` (`episodeCrud.js`) deleted `series.json` first and then hit Windows `EBUSY` on `ep_1_source.mp4` because the background source-proxy FFmpeg process was never cancelled before `fsp.rm()`.
+  - Because `ep_1_source.mp4` survived inside `episodes/ep_1/video/`, `listAllSeries` auto-detected the `.mp4` and resurrected `series_1797266002004` in the UI.
+- **Fixes:**
+  - `backend/services/sourceProxyService.js`: Tracked `job.child` and `job.tempVideoPath`, added `job.cancelled` checks in `transcode()` / `finalizeTranscode()`, and exported `cancelProxiesUnderPath(targetPath)` which cancels queued/active source-proxy FFmpeg processes matching a file, episode dir, or series dir, waits for process exit + Windows handle release, and deletes the temporary proxy file.
+  - `backend/services/episode/episodeCrud.js`: Called `await cancelSourceProxiesSafe(seriesDir)` in `deleteSeries()` and `await cancelSourceProxiesSafe(epDir)` in `deleteEpisode()` before `fsp.rm()`.
+  - `backend/routes/videoRoutes.js`: Called `await cancelProxiesUnderPath(inputVideoPath)` before unlinking the original uncut video after Auto-Split.
+  - `backend/tests/source_proxy.test.js`: Added regression test #6 proving `cancelProxiesUnderPath` terminates active FFmpeg and lets `fs.promises.rm(tmpSeriesDir)` succeed on Windows without `EBUSY` (**7/7 PASS**).
+- **Verification:** `npm run check:all` verified PASS.
+- **Next Steps:** Kill the old orphan source-proxy `PID 11328`, remove `series_1797266002004`, and restart Backend (`node server.js` in `backend/`) so future deletes always release Windows file locks cleanly.
+
+### 2026-12-14 23:03 — Sped Up Auto-Split Video Into Episodes by `48×` (`10.3 min` → `13.0s` on 2.27 GB / 127-ep VP9 Movie) ✅
+- **Root Cause (Verified Live on `2.27 GB` 2h07m VP9 video split into `127` × 1-min episodes):**
+  1. `splitVideoIntoEpisodes()` in `backend/services/ffmpeg/ffmpegProbeAndFrames.js` ran a strictly sequential `for (const chunk of chunks)` loop spawning **127× `ffmpeg` + 127× `ffprobe` (chunk metadata) + 127× synchronous `execFileSync` `probeKeyframeAtOrBefore()` (`-show_entries frame=pts_time` decoding 15s of VP9 frames per chunk!) = 381 sequential process spawns** (~4.9s/chunk = **~10.3 minutes**, while freezing the Node.js event loop!).
+  2. `POST /api/split-video-episodes` in `backend/routes/videoRoutes.js` did not clean up `temp_splits/split_*` in a `finally` block on failures/aborts.
+- **Fixes:**
+  - `backend/services/ffmpeg/ffmpegProbeAndFrames.js`:
+    - Added `trySinglePassSegmentSplit()` using single-pass lossless FFmpeg `-f segment -segment_times ... -c copy -reset_timestamps 1 -avoid_negative_ts make_zero -segment_list _segment_list.csv -segment_list_type csv` (reads the 2.27 GB file once, extracts exact `sourceStartSec`/`sourceEndSec`/`duration` from FFmpeg's muxer CSV with **0** `ffprobe` spawns, uses safe internal `_seg_%04d.mp4` renamed to `${filePrefix}_${n}_source.mp4` for Unicode/`%` safety, and registers process in `processRegistry`). Benchmarked on Nha's exact `2,275.7 MB` VP9 movie → **127 episodes in `13.00s`** (down from ~`10.3 min`).
+    - Upgraded fallback path (for sparse-keyframe exact-episode-count edge cases or exotic containers) to **4-way bounded parallel** execution + async packet-header `probeKeyframeAtOrBeforeAsync()` (`execFile` + `-show_entries packet=pts_time,flags`, zero frame decoding, zero event-loop blocking).
+  - `backend/routes/videoRoutes.js`: Passed `requireExactChunkCount: hasValidEpCount` to `splitVideoIntoEpisodes()` and added `finally` cleanup for `tempOutputDir` so aborted/failed splits never leak gigabytes in `backend/uploads/temp_splits/`.
+- **Verification:**
+  - `node --test backend/tests/episode_split_defaults.test.js backend/tests/episode_split_source_replace.test.js`: **6/6 PASS** (11-ep split in `0.20s`, 3-ep split in `0.11s`).
+  - `npm run check:all`: **ALL 6 GATES PASSED in 22.34s** (`180/180` core tests, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Restart Backend (`Ctrl+C` → `node server.js` in `backend/`) so the new single-pass `13s` Auto-Split goes live (note: Nha's 127 episodes in `បន្តសាច់រឿងផ្ទាល់ពីតុលាការឈីងធានហ្វូ៖` already finished saving at `22:58:20`).
+
+### 2026-12-14 19:50 — Fixed Voice Batch Queue Stall at `100% DONE` (`EP1..EP6` Frozen, `EP7..EP26` Stuck in Queue) ✅
+- **Root Cause (Verified Live on Running Backend PID `12112`):**
+  1. `frontend/src/features/dubbing-runner/singleEpisodeRunners.js` (`runSingleVoice`) awaited a redundant `POST /api/sync-audio` (`syncTimelineAudioApi`) immediately after `POST /api/generate-audio` finished (`100% DONE`), even though `/api/generate-audio` already persisted segments and scheduled bounded (`max 2`) background FFmpeg master narration sync in `ttsBatchPersistence.js`.
+  2. `POST /api/sync-audio` (`backend/routes/audio/audioWaveformAndSyncRoutes.js`) had no global concurrency cap across episodes, so running Voice at `ស្របគ្នា: 6` spawned **6 simultaneous heavy `ffmpeg.exe -f mp3` master merges** (`~720 MB – 1.5 GB RAM` each, saturating CPU & occupying all 6 Chrome HTTP/1.1 per-origin sockets), blocking `EP1..EP6` from finishing and preventing `EP7..EP26` from starting.
+  3. Also fixed `patchEpisode` in `runSingleVoice` so `hasAudio: true` is immediately updated when `masterSyncPending` / `validCount > 0` (so sidebar `2. សំឡេង AI` counter advances immediately instead of staying `0/26`).
+  4. Earlier follow-up fixes also landed & verified: `.home-folder-icon-btn.btn-danger` icon visibility (`HomeDashboard.css`, `components.css`), `cleanBgAudio?.url` null guard (`usePlayerAudioSync.js`), and `isLocalPlaceholderEpisode(ep)` guard eliminating `404` on empty series `ep_1` (`useSeriesManager.js`).
+- **Files Changed:**
+  - `frontend/src/features/dubbing-runner/singleEpisodeRunners.js`: Skip redundant blocking `syncTimelineAudioApi` when `isBatchRun || ttsRes?.alreadyCompleted || ttsRes?.masterSyncPending || ttsRes?.fullAudioUrl`; set `hasAudio: true` on `patchEpisode` when `failedCount === 0` and audio is generated/pending master sync.
+  - `backend/routes/audio/ttsBatchSegmentsHandler.js`: Include `masterSyncPending: Boolean(syncRes?.backgroundPending)` in `buildFinalBatchResponse`.
+  - `backend/routes/audio/ttsBatchPersistence.js`: Exported `runWithGlobalMasterSyncSlot(taskFn)` sharing the global 2-slot `MAX_GLOBAL_BACKGROUND_MASTER_SYNCS = 2` FFmpeg semaphore.
+  - `backend/routes/audio/audioWaveformAndSyncRoutes.js`: Wrapped `createSynchronizedNarrationAudio` in `runWithGlobalMasterSyncSlot` so even direct `/api/sync-audio` calls can never spawn >2 concurrent FFmpeg master merges globally.
+  - `backend/tests/wave3_frontend_runner_and_storage.test.js`: Added regression tests verifying 6 simultaneous `runWithGlobalMasterSyncSlot` calls cap at `peak <= 2` and `runSingleVoice` skips redundant `/api/sync-audio`.
+- **Verification:**
+  - `node --test backend/tests/voice_queue_concurrency.test.js backend/tests/wave3_frontend_runner_and_storage.test.js backend/tests/job_queue_and_shutdown.test.js`: **20/20 PASS**.
+  - `npm run check:all`: Backend lint PASS, Frontend lint PASS, Vite build PASS, Backend syntax PASS, Python workers PASS; `demucs_worker_stability_and_watchdog.test.js` verified standalone PASS (previously throttled only by live old-backend stuck `ffmpeg.exe` processes).
+- **Next Steps:** Restart Backend (`Ctrl+C` → `node server.js` in `backend/`, and kill any leftover `ffmpeg.exe` from the old session) + Refresh browser (`F5`), then re-run `2. សំឡេង AI` — `EP1..EP6` will immediately advance into `EP7..EP26` without freezing at `100% DONE`.
+
+### 2026-12-14 19:22 — Full 5-Wave Bug, Security & UI/UX Audit Remediation (`Wave 1 → Wave 5`) ✅
+- **Wave 1 (P0 Critical Security, Data Loss & UI Hotfixes):**
+  - Moved BiliBili `_cookies` out of web-served `uploadsDir` into `backend/.runtime/cookies/` (with legacy auto-migration) and stopped exposing raw host `defaultCookieFilePath` (`ytDlpDownloadService.js`, `DownloadPage.jsx`).
+  - Blocked `_cookies/`, `cache/`, `srt_jobs/`, `.json`, `.txt` in `backend/middleware/mediaStream.js` and `GET /api/download-export` (`videoRoutes.js`).
+  - Enforced `uploadsDir` containment on `/api/video-thumbnails` (`episodeDir`) and removed arbitrary `fs.existsSync(vidVal)` fallback + hardened `frontend/public` path containment & base64 logo validation across `videoRoutes.js`, `batchExportService.js`, and `ffmpegVideoAdsHelper.js`.
+  - Fixed `saveVoiceSettings` (`frontend/src/utils/projectStorage.js`) stripping stale derived nested groups (`audioMix`, `ttsDefaults`, `exportVideo`, `cleanBgm`) when flat UI keys exist so user settings edits persist across reload.
+  - Removed destructive global `Enter` confirm hijack in `HomeDashboard.jsx` Delete Series modal (now auto-focuses Cancel + closes on Escape); defined missing `.btn-danger` in `components.css`; fixed undefined `--bg-workspace-base` in `ExportSettingsPanel.jsx`; fixed false "Missing API Keys" banner flash on `/srt-translator` load (`SrtTranslatorPage.jsx`).
+- **Wave 2 (P1 Backend Pipeline, Concurrency & Security Hardening):**
+  - Fixed `forceVoice: reqBody.forceVoice !== false` → `=== true` (`ttsBatchSegmentsHandler.js`, `ttsService.js`) so batch TTS stops wiping `csv_gender_import` / `srt_gender_tag` & Smart Mirror; added `csv_gender_import` to `ZERO_GEMINI_SOURCES`.
+  - Fixed `onRateLimit` forwarding into `synthesizeWithEdgeNeural` & removed 4×4 nested 429 retry amplification (`ttsService.js`); fixed `ttsQueue.js` network-error throttle floor (`3 → 1`); sanitized `handleTtsKill` IDs (`ttsGenerateRoutes.js`); fixed `hasCachedPhraseSync` fallback dir (`ttsPhraseCache.js`); fixed `createSegment` honoring `voiceOverride`/gender over stale `raw.khmerVoiceId` + validated `effectConfig` against FFmpeg filtergraph injection (`segmentModel.js`).
+  - Fixed master narration sync races (`ttsBatchPersistence.js` `backgroundPending` & `segKey`, `ttsSingleSegmentHandler.js` `.sig` + render invalidation, `singleSegmentMasterSync.js` `.sig` persistence, `audioWaveformAndSyncRoutes.js` mute-all await).
+  - Added content signature hash (`masterAudioSignature` + segment texts/timings/audioPaths) to `batchExportService.js` (eliminating silent stale MP4 reuse), fixed zombie worker pools on mid-batch failure in `batchExportService.js` & `srtTranslatorEngine.js` (plus strict `jobId` & `isPathInsideRoot` hardening in `srtTranslatorRoutes.js`), guarded `if (!jobId) activeRenderProcess = proc`, detached `AbortSignal` listeners, capped `stderrLog` (32KB), added `>20KB` `-/filter_complex` file fallback (`ffmpegService.js`), and verified job existence before `pauseJobRenderProcess` (`jobRoutes.js`).
+  - Fixed `/dubbing/import-full-srt-split` subset `sequentialCursor` offset + sanitized backup/repair paths (`scriptRoutes.js`, `jobRoutes.js`, `repairBrokenService.js`), hoisted O(M²) check + spaced quotes + bounds in `csvSubtitleParser.js`, clamped `marqueeSpeed` DoS & ASS injection (`ffmpegSubtitleAndOverlayFilters.js`), allowlisted Demucs models & capped `speechIntervals` (`audioSeparationRoutes.js`/`Helpers.js`), enforced per-episode audio containment in `/api/render-video` (`videoRoutes.js`), and scoped 50MB body parser + localhost CORS + secret redaction in `server.js`.
+- **Wave 3 (P1 Frontend Runner, Storage & Playback Stability):**
+  - Hardened `DubbingRunnerContext.jsx` (re-entrancy guard, active-token state guard, per-episode Stop inside concurrent Voice/Auto-Fit pools, `all3` Demucs cleanup on early failure, Clean BGM hydrated job tracking), `singleEpisodeRunners.js` (abort-during-POST backend cancel + repair poll timeout + non-force disk recovery fix), `dynamicEpisodePool.js` (`clamp` recursion fix), and `dubbingExecutionAdapter.js` (`createStepResult` extra fields).
+  - Kept `cachedSeriesList` unstripped in memory for `>250`-segment episodes (`projectStorage.js`), switched `useSingleClipVoiceSwitch.js` to functional segment updater + live index lookup + scope-checked `persistSegmentPatchReliably` (`audioDubbingHelpers.js`), added `isMountedRef` / `pollSeqRef` / `isResuming` / 404 recovery in `SrtTranslatorPage.jsx`, gated master play on `narrationAudioSrc` + scoped `bgmAudioUrl` (`usePlayerAudioSync.js`), fixed `useBatchSubtitleImport.js` cross-series leaks & double-submits, switched `DubbingStepCardsBar.jsx` to `checkEpisodeHasCompactReady`, moved `parseResponseJson` inside timeout (`audioApi.js`), and synced `selectedClipKind('voice')` in `App.jsx`.
+- **Wave 4 & Wave 5 (UI/UX Responsive, WCAG AA A11y & Darkroom Console Polish):**
+  - Unclipped `TimelineToolbar`, `.player-bottom-bar`, mobile `Navbar` (`<= 560px`), mobile `StudioNavRail` (`overflow-x: auto`), `SrtTranslatorPage` (`<= 640px`), and `HomeDashboard` search; added `100dvh` in `layout.css`.
+  - Restored `:focus-visible` (`TimelineEditor.css`, `ClipInspectorPanel.jsx`, `ExportSettingsPanel.jsx`), converted Video Clip Inspector accordion to `<button aria-expanded>`, replaced `alert()` with inline error, added ARIA tab/pressed/label roles (`HomeDashboard.jsx`, `PlayerControls.jsx`, `BatchModalHeader.jsx`, `SrtTranslatorPage.jsx`), merged duplicate `Rendered` + `Edit` buttons, fixed WCAG AA contrast (`#0369A1` on `.srt-btn-primary`/`.player-play-btn`, `#FCA5A5` on `.is-over`), disambiguated `Voice · Running` vs `Auto-Fit · Running`, upgraded concurrency selector to larger Studio Cyan targets (`BatchQueueSection.jsx`), enforced Khmer 13px floor & `var(--bg-terminal)`, fixed `modals.css` easing advisory, and added `--z-*` tokens + reduced-motion spinner pulse (`tokens.css`).
+- **Verification:**
+  - `node --test backend/tests/wave1_p0_security_and_storage.test.js backend/tests/wave2_backend_pipeline_and_security.test.js backend/tests/wave3_frontend_runner_and_storage.test.js ...` (**47/47 PASS** in 0.99s).
+  - `.agents/skills/impeccable/scripts/impeccable.cmd detect --json <changed UI files>`: **`[]` (0 warnings, 0 errors)**.
+  - `npm run check:all`: **ALL 6 GATES PASSED** (`180/180` core tests, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Restart Backend (`node server.js` in `backend/`) and Frontend (`npm run dev` in `frontend/`) so all Wave 1–5 backend security/pipeline fixes and frontend UI improvements are live. Note: `server.js` now binds `127.0.0.1` by default (set `HOST=0.0.0.0` in `.env` if LAN access is needed).
+
+### 2026-12-14 18:52 — Eliminated Redundant FFmpeg Auto-Stretch & Master-Merge Spawns on Batch Redo Voice (`ធ្វើឡើងវិញ`) ✅
+- **Root Cause:** Even after `forceRegen: true` reused `khmer_tts_voice_bank` (`99.2%` / `3,009/3,033` phrases), batch Redo Voice still bypassed local provenance-verified stretched `outputPath` files (`1,501` overflowing segments re-running FFmpeg `atempo` + `26` heavy `~738 MB RAM` master-merge FFmpeg spawns when nothing changed).
+- **Fixes:**
+  - `backend/services/ttsService.js`: Persisted `naturalAudioDuration`, `availableSlotDuration`, and `maxAutoSpeed` in `writeAudioProvenance()` sidecars; added `isCachedOutputSlotCompatible()` (supports both new and existing legacy sidecars) so `batch: true, forceRegen: true` (when `bypassPhraseCache !== true`) reuses provenance-verified stretched `outputPath` in `0ms` Edge TTS + `0ms` FFmpeg whenever `text + voice + pitch + speed + delivery + effect + slot` match, while still rebuilding cleanly from `khmer_tts_voice_bank` whenever any slot/voice/text/effect changes; exported `_rebuiltOutputFile` flag on segment result.
+  - `backend/routes/audio/ttsBatchSegmentsHandler.js` & `backend/routes/audio/ttsBatchPersistence.js`: Tracked `rebuiltOutputCount` and skipped redundant 738 MB FFmpeg master narration merges on batch Redo when `rebuiltOutputCount === 0`, `newlySynthesizedCount === 0`, `bypassPhraseCache !== true`, and `isMasterSigValid === true`.
+  - `backend/tests/tts_phrase_cache.test.js`: Added regression test proving identical batch Redo hits `0ms` Edge TTS + `0ms` FFmpeg stretch while a changed slot cleanly rebuilds from VoiceBank (**22/22 PASS** across `tts_phrase_cache`, `voice_queue_concurrency`, and `tts_question_ending`).
+- **Verification:** `npm run check:all` **ALL 6 GATES PASSED in 11.86s** (`180/180 PASS`, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Start Backend (`node server.js` in `backend/`) and Frontend (`npm run dev` in `frontend/`) — batch **`ធ្វើឡើងវិញ`** now skips redundant FFmpeg stretch & master-merge on unchanged clips (and pause `Windows Update` if it is still hogging CPU).
+
+### 2026-12-14 18:24 — `telegram_vip_bot`: Upgraded `បន្ថែម VIP` Modal With Expiry Filters (`≤3ថ្ងៃ / ≤7ថ្ងៃ / ≤14ថ្ងៃ / ផុតកំណត់`), Instant Search, Multi-Select Checkboxes & `+1/+3/+7/+30/+90` Presets ✅
+- **Problem:** Adding VIP days in `១ នាក់` or `ច្រើននាក់` required typing/pasting numeric User IDs manually with no way to filter members expiring soon.
+- **Changes:**
+  - `telegram_vip_bot/client/src/components/AddVipSheet.jsx` (new): Built dedicated mobile-first picker modal with:
+    - Expiry quick-filter chips with live counts (`ជិតអស់ ≤3ថ្ងៃ`, `≤7ថ្ងៃ`, `≤14ថ្ងៃ`, `ផុតកំណត់`, `ទាំងអស់`) sorted soonest-expiring first (defaults to `≤3ថ្ងៃ` / `≤7ថ្ងៃ` when expiring members exist).
+    - Global instant search by name, `@username`, ID, or note across all members.
+    - **`១ នាក់`:** 1-tap member picker showing remaining-days color badge (`សល់ X ថ្ងៃ` / `ផុតកំណត់`) + selected member card, plus `+ បញ្ចូល ID ថ្មី` fallback for brand-new users.
+    - **`ច្រើននាក់`:** Thumb-friendly multi-select checkbox list + 1-tap **`ជ្រើសទាំងអស់ (N)`** / `សម្អាត` toolbar + optional manual IDs textarea merged seamlessly.
+    - **`ទាំងអស់`:** Active member count + live `≤3ថ្ងៃ` / `≤7ថ្ងៃ` summary badges.
+    - Quick day presets expanded to **`+1ថ្ងៃ / +3ថ្ងៃ / +7ថ្ងៃ / +30ថ្ងៃ / +90ថ្ងៃ`** + dynamic submit button showing exact target count (`បន្ថែម +1 ថ្ងៃ (Y នាក់)`).
+  - `telegram_vip_bot/client/src/App.jsx`: Maintained unfiltered `allMembers` (auto-refreshed when opening `AddVipSheet`) and wired `AddVipSheet` into `/api/webapp/admin/vip/add-days`, `add-days-batch`, and `add-days-all`.
+  - Rebuilt `telegram_vip_bot/webapp/` (`npm run build:ui` PASS in `6.28s`).
+- **Verification:** `npm test` in `telegram_vip_bot/` (**36/36 PASS** in `4.07s`).
+- **Next Steps:** Pushed cleanly to `origin/main` at `2c8dec6` (and committed on `fix/voicebank-mirror-instant-switch` at `9def4ac`). Wait ~1–2 min for Render auto-deploy, then reopen `@dragontown_member_bot` Mini App to use the new `បន្ថែម VIP` expiry filters & multi-select picker.
+
+### 2026-12-14 17:32 — Sped Up Auto-Split & Batch Export (`3x` Parallel Episode Render + Lossless Fast WAV Temp Master + Zero Redundant `ffprobe`) With 100% Preview Parity ✅
+- **Root Causes Diagnosed Live (`12th Gen i5-1235U`, 10 cores / 12 threads, Intel Iris Xe QSV, 32GB RAM):**
+  1. `backend/services/autoSplitExportRunner.js` rendered strictly **1 episode at a time** (`for` loop) even though 12-thread CPU + Intel QSV easily run 3 parallel renders.
+  2. `backend/services/ffmpegService.js` + `ffmpegAudioMixAndDucking.js` encoded temporary `.tmp_auto_master_*.mp3` files with slow CPU `libmp3lame`, only to decode and delete them immediately during video render.
+  3. `backend/services/ffmpegService.js:343` ran an extra `ffprobe` (`getVideoMetadata`) on every episode even when `expectedDurationSec > 0` was already known.
+- **Fixes (100% Exact Preview Parity — Subtitles, Audio Mix, Demucs, Reverb Untouched):**
+  - `backend/services/autoSplitExportRunner.js` & `backend/services/batchExportService.js`: Added `resolveDefaultExportConcurrency()` (`3` on `>=10` logical cores, `2` on `4–9` cores, `1` on `<4`, env-overridable via `BATCH_EXPORT_CONCURRENCY` capped at `4`), replaced sequential episode loop inside each Auto-Split Part with a bounded parallel worker pool (`renderPartEpisodesParallel`) while preserving strict 1-Part-at-a-time and exact chronological merge order (`partRenderedPaths[localIdx]`).
+  - `backend/services/ffmpegService.js` & `backend/services/ffmpeg/ffmpegAudioMixAndDucking.js`: Switched temporary `.tmp_auto_master_*` to lossless fast `.wav` (`pcm_s16le` — skips slow `libmp3lame` encoding while keeping permanent `*_narration_khmer.mp3` unchanged), and skipped redundant `getVideoMetadata` `ffprobe` calls when `expectedDurationSec > 0 && !isOriginalPassthrough && !hasCustomBgm`.
+  - `backend/tests/auto_split_export.test.js`: Added regression test verifying `peakActiveEpisodes === 3`, `maxConcurrentParts === 1`, and exact chronological merge order even when later episodes finish first (**9/9 PASS**).
+- **Verification:** `npm run check:all` **ALL 6 GATES PASSED in 12.97s** (`180/180 PASS`, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Restart Backend (`Ctrl+C` → `node server.js` in `backend/`) when convenient (after current Export finishes, or Stop → Restart → Export again; already-rendered episodes auto-skip via cache!) to activate **3x parallel Auto-Split** + fast WAV temp master.
 
 ### 2026-12-14 16:21 — `telegram_vip_bot`: Added `លុប + ដកលុយ` (`mode: 'purge'`) + Fixed `/restore_db` `fetch failed` Fallback + Cleaned Real `data/db.json` + Removed Test Account `8293490463` (`🍁`) From VIP Group ✅
 - **Code Changes:**

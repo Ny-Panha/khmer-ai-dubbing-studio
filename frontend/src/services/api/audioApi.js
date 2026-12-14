@@ -281,6 +281,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) onAbort();
   });
+  let data = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) throw cancelledError();
     const controller = new AbortController();
@@ -294,10 +295,12 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
         body: payload,
         signal: controller.signal,
       });
-      clearTimeout(timeoutId);
       if (res.status !== 502 && res.status !== 503) {
+        data = await parseResponseJson(res, 'Failed to generate single audio segment');
+        clearTimeout(timeoutId);
         break;
       }
+      clearTimeout(timeoutId);
     } catch (err) {
       clearTimeout(timeoutId);
       signal?.removeEventListener('abort', onExternalAbort);
@@ -330,7 +333,9 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     throw new Error('Failed to generate single audio segment: No response received from server');
   }
 
-  const data = await parseResponseJson(res, 'Failed to generate single audio segment');
+  if (!data) {
+    data = await parseResponseJson(res, 'Failed to generate single audio segment');
+  }
   if (signal?.aborted) throw cancelledError();
   return data.segment;
 }
@@ -456,4 +461,53 @@ export async function autoFitSpeechSpeedApi({
     }
   }
 }
+
+/**
+ * Scan original audio pitch (F0) per segment to classify boy/girl/uncertain.
+ * User-triggered only (never auto-run).
+ */
+export async function scanSpeakerGenderApi({
+  seriesId,
+  episodeId,
+  videoPath = null,
+  signal = null,
+} = {}) {
+  const res = await fetch('/api/audio/speaker-gender-scan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      seriesId,
+      episodeId,
+      ...(videoPath ? { videoPath } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  return await parseResponseJson(res, 'Failed to scan speaker gender');
+}
+
+/**
+ * Poll active speaker gender pitch scan progress for an episode.
+ */
+export async function getSpeakerGenderScanProgressApi({ seriesId, episodeId, signal = null } = {}) {
+  const params = new URLSearchParams();
+  if (seriesId) params.set('seriesId', seriesId);
+  if (episodeId) params.set('episodeId', episodeId);
+  const res = await fetch(`/api/audio/speaker-gender-scan/progress?${params.toString()}`, {
+    ...(signal ? { signal } : {}),
+  });
+  return await parseResponseJson(res, 'Failed to get speaker gender scan progress');
+}
+
+/**
+ * Stop an active speaker gender pitch scan immediately.
+ */
+export async function stopSpeakerGenderScanApi({ seriesId, episodeId } = {}) {
+  const res = await fetch('/api/audio/speaker-gender-scan/stop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ seriesId, episodeId }),
+  });
+  return await parseResponseJson(res, 'Failed to stop speaker gender scan');
+}
+
 

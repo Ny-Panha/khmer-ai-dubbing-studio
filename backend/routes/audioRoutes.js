@@ -8,6 +8,7 @@ const { registerAudioWaveformAndSyncRoutes } = require("./audio/audioWaveformAnd
 const { registerAudioSpeedAndAutoFitRoutes } = require("./audio/audioSpeedAndAutoFitRoutes");
 const { registerTtsGenerateRoutes } = require("./audio/ttsGenerateRoutes");
 const { registerAudioSeparationRoutes } = require("./audio/audioSeparationRoutes");
+const { registerSpeakerGenderScanRoutes } = require("./audio/speakerGenderScanRoutes");
 
 const router = express.Router();
 
@@ -17,6 +18,7 @@ registerAudioWaveformAndSyncRoutes(router);
 registerAudioSpeedAndAutoFitRoutes(router);
 registerTtsGenerateRoutes(router);
 registerAudioSeparationRoutes(router);
+registerSpeakerGenderScanRoutes(router);
 
 router.doesSegmentNeedTts = doesSegmentNeedTts;
 
