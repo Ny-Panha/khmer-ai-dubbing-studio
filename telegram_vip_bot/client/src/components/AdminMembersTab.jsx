@@ -159,6 +159,7 @@ export default function AdminMembersTab({
           userId: removeMember.userId,
           mode: removeMode,
           days: removeMode === 'reduce' ? Number(reduceDays) : undefined,
+          removePayments: removeMode === 'purge',
           kickFromGroup,
           notifyUser: removeNotify
         })
@@ -167,7 +168,9 @@ export default function AdminMembersTab({
       setRemoveMember(null);
       const msg = res.mode === 'reduce'
         ? `បានដក ${res.daysReduced} ថ្ងៃរួចរាល់`
-        : (res.kicked ? 'បានដក VIP & Kick ចេញពីក្រុមរួចរាល់' : 'បានដកសិទ្ធិ VIP រួចរាល់');
+        : res.mode === 'purge'
+          ? `បានលុបទិន្នន័យ & ដកលុយ $${Number(res.removedApprovedUsd || 0).toFixed(2)}${res.kicked ? ' & Kick ចេញពីក្រុម' : ''} រួចរាល់`
+          : (res.kicked ? 'បានដក VIP & Kick ចេញពីក្រុមរួចរាល់' : 'បានដកសិទ្ធិ VIP រួចរាល់');
       onShowToast(msg, 'check');
       await onRefresh();
     } catch (err) {
@@ -616,7 +619,7 @@ export default function AdminMembersTab({
         )}
       </BottomSheet>
 
-      {/* Remove / Reduce VIP Sheet */}
+      {/* Remove / Reduce / Purge VIP Sheet */}
       <BottomSheet
         open={Boolean(removeMember)}
         onClose={() => setRemoveMember(null)}
@@ -624,11 +627,11 @@ export default function AdminMembersTab({
       >
         {removeMember && (
           <form onSubmit={handleSubmitRemove} className="space-y-3.5">
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => setRemoveMode('revoke')}
-                className={`h-10 rounded-xl border text-xs font-semibold ${
+                className={`h-10 rounded-xl border px-1.5 text-[11.5px] font-semibold ${
                   removeMode === 'revoke'
                     ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
                     : 'border-white/[0.08] bg-[#0B0B0D] text-zinc-400'
@@ -639,13 +642,27 @@ export default function AdminMembersTab({
               <button
                 type="button"
                 onClick={() => setRemoveMode('reduce')}
-                className={`h-10 rounded-xl border text-xs font-semibold ${
+                className={`h-10 rounded-xl border px-1.5 text-[11.5px] font-semibold ${
                   removeMode === 'reduce'
                     ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
                     : 'border-white/[0.08] bg-[#0B0B0D] text-zinc-400'
                 }`}
               >
                 ដកចំនួនថ្ងៃ
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRemoveMode('purge');
+                  setKickFromGroup(true);
+                }}
+                className={`h-10 rounded-xl border px-1.5 text-[11.5px] font-semibold ${
+                  removeMode === 'purge'
+                    ? 'border-rose-500 bg-rose-500/20 text-rose-200'
+                    : 'border-white/[0.08] bg-[#0B0B0D] text-zinc-400'
+                }`}
+              >
+                លុប + ដកលុយ
               </button>
             </div>
             {removeMode === 'reduce' && (
@@ -659,6 +676,11 @@ export default function AdminMembersTab({
                   onChange={(e) => setReduceDays(e.target.value)}
                   className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] outline-none"
                 />
+              </div>
+            )}
+            {removeMode === 'purge' && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-[11.5px] leading-relaxed text-rose-200">
+                នឹងលុបឈ្មោះសមាជិក វិក្កយបត្រ និងចំណូល ($) ទាំងអស់របស់គាត់ចេញពី Database (សម្រាប់ Test ឬ ដកចេញទាំងស្រុង)។
               </div>
             )}
             <label className="flex items-center gap-2.5 text-xs text-zinc-300">
@@ -692,7 +714,13 @@ export default function AdminMembersTab({
                 disabled={submittingRemove}
                 className="h-11 rounded-xl bg-rose-600 text-sm font-bold text-white disabled:opacity-50"
               >
-                {submittingRemove ? '...' : removeMode === 'reduce' ? 'បញ្ជាក់ដកថ្ងៃ' : 'បញ្ជាក់ដក VIP'}
+                {submittingRemove
+                  ? '...'
+                  : removeMode === 'reduce'
+                    ? 'បញ្ជាក់ដកថ្ងៃ'
+                    : removeMode === 'purge'
+                      ? 'លុប & ដកលុយ'
+                      : 'បញ្ជាក់ដក VIP'}
               </button>
             </div>
           </form>

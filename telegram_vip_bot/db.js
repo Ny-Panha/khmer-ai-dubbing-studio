@@ -183,6 +183,106 @@ function saveUser(userData) {
   return db.users[key];
 }
 
+function deleteUserAndData(userId, { removePayments = true, removeActivityLogs = false } = {}) {
+  const uid = String(userId || '').trim();
+  if (!uid) {
+    return {
+      ok: false,
+      userId: '',
+      deletedUser: false,
+      removedPaymentsCount: 0,
+      removedApprovedPaymentsCount: 0,
+      removedApprovedUsd: 0,
+      removedSlipsCount: 0,
+      removedHashesCount: 0,
+      removedTrxIdsCount: 0,
+      removedActivityLogsCount: 0
+    };
+  }
+
+  const db = readDB();
+  const existed = Boolean(db.users[uid]);
+  if (existed) {
+    delete db.users[uid];
+  }
+  if (db.selectedPlans && Object.prototype.hasOwnProperty.call(db.selectedPlans, uid)) {
+    delete db.selectedPlans[uid];
+  }
+  if (db.bakongSessions && Object.prototype.hasOwnProperty.call(db.bakongSessions, uid)) {
+    delete db.bakongSessions[uid];
+  }
+  if (db.referrals && Object.prototype.hasOwnProperty.call(db.referrals, uid)) {
+    delete db.referrals[uid];
+  }
+
+  const removedPaymentIds = new Set();
+  let removedPaymentsCount = 0;
+  let removedApprovedPaymentsCount = 0;
+  let removedApprovedUsd = 0;
+  let removedSlipsCount = 0;
+  let removedHashesCount = 0;
+  let removedTrxIdsCount = 0;
+  let removedActivityLogsCount = 0;
+
+  if (removePayments) {
+    for (const [paymentId, payment] of Object.entries(db.payments || {})) {
+      if (payment && String(payment.userId) === uid) {
+        removedPaymentIds.add(String(paymentId));
+        removedPaymentsCount++;
+        if (payment.status === 'approved') {
+          removedApprovedPaymentsCount++;
+          const amount = Number.parseFloat(String(payment.planPriceUsd || payment.priceUsd || '0').replace(/[^0-9.]/g, ''));
+          if (Number.isFinite(amount) && amount > 0) {
+            removedApprovedUsd += amount;
+          }
+        }
+        delete db.payments[paymentId];
+      }
+    }
+
+    for (const [slipKey, rec] of Object.entries(db.usedSlips || {})) {
+      if (rec && (String(rec.userId) === uid || removedPaymentIds.has(String(rec.paymentId)))) {
+        delete db.usedSlips[slipKey];
+        removedSlipsCount++;
+      }
+    }
+
+    for (const [hashKey, rec] of Object.entries(db.usedTransactions?.byImageHash || {})) {
+      if (rec && (String(rec.userId) === uid || removedPaymentIds.has(String(rec.paymentId)))) {
+        delete db.usedTransactions.byImageHash[hashKey];
+        removedHashesCount++;
+      }
+    }
+
+    for (const [trxKey, rec] of Object.entries(db.usedTransactions?.byTransactionId || {})) {
+      if (rec && (String(rec.userId) === uid || removedPaymentIds.has(String(rec.paymentId)))) {
+        delete db.usedTransactions.byTransactionId[trxKey];
+        removedTrxIdsCount++;
+      }
+    }
+  }
+
+  if (removeActivityLogs && Array.isArray(db.activityLogs)) {
+    const beforeLen = db.activityLogs.length;
+    db.activityLogs = db.activityLogs.filter(log => !log || String(log.targetUserId) !== uid);
+    removedActivityLogsCount = beforeLen - db.activityLogs.length;
+  }
+
+  writeDB(db);
+  return {
+    ok: true,
+    userId: uid,
+    deletedUser: existed,
+    removedPaymentsCount,
+    removedApprovedPaymentsCount,
+    removedApprovedUsd: Number(removedApprovedUsd.toFixed(2)),
+    removedSlipsCount,
+    removedHashesCount,
+    removedTrxIdsCount,
+    removedActivityLogsCount
+  };
+}
+
 function getAllUsers() {
   const db = readDB();
   return Object.values(db.users);
@@ -804,6 +904,7 @@ module.exports = {
   pruneOldData,
   getUser,
   saveUser,
+  deleteUserAndData,
   getAllUsers,
   getAllPayments,
   getPaymentsByUser,

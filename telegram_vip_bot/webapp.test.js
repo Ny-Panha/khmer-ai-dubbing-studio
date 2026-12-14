@@ -1050,3 +1050,138 @@ test('Mini App approval for 3m ($2.50) and 6m ($4.50) posts VIP Group welcome an
     cleanup();
   }
 });
+
+test('POST /api/webapp/admin/vip/remove with mode=purge deletes user, payments, revenue, slips/hashes, and kicks from group without touching other members', async () => {
+  const { db, cleanup } = makeTempDb();
+  const banned = [];
+  const unbanned = [];
+  const mockBot = {
+    banChatMember: async (chatId, userId) => {
+      banned.push({ chatId: String(chatId), userId: String(userId) });
+      return true;
+    },
+    unbanChatMember: async (chatId, userId, opts) => {
+      unbanned.push({ chatId: String(chatId), userId: String(userId), opts });
+      return true;
+    }
+  };
+
+  const nowDate = new Date('2026-12-14T08:00:00.000Z');
+  db.saveUser({
+    userId: '8293490463',
+    name: 'Test Account',
+    status: 'active',
+    planId: '3m',
+    expiresAt: '2027-05-06T23:33:02.348Z'
+  });
+  db.saveUser({
+    userId: '381535371',
+    name: 'Real Buyer',
+    status: 'active',
+    planId: '1m',
+    expiresAt: '2027-01-08T12:21:46.862Z'
+  });
+  db.setSelectedPlan('8293490463', '3m');
+  db.setSelectedPlan('381535371', '1m');
+
+  const testHash1 = 'a'.repeat(64);
+  const testHash2 = 'b'.repeat(64);
+  const realHash = 'c'.repeat(64);
+  db.savePendingPayment({
+    id: 'pay_test_1',
+    userId: 8293490463,
+    name: 'Test Account',
+    planId: '1m',
+    planPriceUsd: '1.00',
+    imageHash: testHash1,
+    fileUniqueId: 'SLIP_TEST_1'
+  });
+  db.updatePayment('pay_test_1', { status: 'approved', approvedPlanId: '1m', approvedDays: 30 });
+  db.savePendingPayment({
+    id: 'pay_test_2',
+    userId: '8293490463',
+    name: 'Test Account',
+    planId: '3m',
+    planPriceUsd: '2.50',
+    imageHash: testHash2,
+    fileUniqueId: 'SLIP_TEST_2'
+  });
+  db.updatePayment('pay_test_2', { status: 'approved', approvedPlanId: '3m', approvedDays: 90 });
+
+  db.savePendingPayment({
+    id: 'pay_real_1',
+    userId: 381535371,
+    name: 'Real Buyer',
+    planId: '1m',
+    planPriceUsd: '1.00',
+    imageHash: realHash,
+    fileUniqueId: 'SLIP_REAL_1'
+  });
+  db.updatePayment('pay_real_1', { status: 'approved', approvedPlanId: '1m', approvedDays: 30 });
+
+  const srv = await startTestServer({ db, bot: mockBot, nowDate });
+  const adminInit = signTelegramInitData({
+    auth_date: Math.floor(nowDate.getTime() / 1000),
+    user: ADMIN_USER
+  }, TEST_BOT_TOKEN);
+
+  try {
+    const purgeRes = await fetch(`${srv.baseUrl}/api/webapp/admin/vip/remove`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-telegram-init-data': adminInit
+      },
+      body: JSON.stringify({
+        userId: '8293490463',
+        mode: 'purge',
+        removePayments: true,
+        kickFromGroup: true
+      })
+    });
+    assert.equal(purgeRes.status, 200);
+    const purgeBody = await purgeRes.json();
+    assert.equal(purgeBody.ok, true);
+    assert.equal(purgeBody.mode, 'purge');
+    assert.equal(purgeBody.deletedUser, true);
+    assert.equal(purgeBody.removedPaymentsCount, 2);
+    assert.equal(purgeBody.removedApprovedPaymentsCount, 2);
+    assert.equal(purgeBody.removedApprovedUsd, 3.5);
+    assert.equal(purgeBody.kicked, true);
+
+    assert.equal(banned.length, 1);
+    assert.equal(banned[0].userId, '8293490463');
+    assert.equal(unbanned.length, 1);
+    assert.equal(unbanned[0].userId, '8293490463');
+
+    // Verify DB state: test user & payments/slips/hashes gone, real buyer intact
+    const snap = db.readDB();
+    assert.equal(snap.users['8293490463'], undefined);
+    assert.equal(snap.selectedPlans['8293490463'], undefined);
+    assert.equal(snap.payments['pay_test_1'], undefined);
+    assert.equal(snap.payments['pay_test_2'], undefined);
+    assert.equal(snap.usedSlips['SLIP_TEST_1'], undefined);
+    assert.equal(snap.usedSlips['SLIP_TEST_2'], undefined);
+    assert.equal(snap.usedTransactions.byImageHash[testHash1], undefined);
+    assert.equal(snap.usedTransactions.byImageHash[testHash2], undefined);
+
+    assert.ok(snap.users['381535371']);
+    assert.ok(snap.payments['pay_real_1']);
+    assert.ok(snap.usedSlips['SLIP_REAL_1']);
+    assert.ok(snap.usedTransactions.byImageHash[realHash]);
+
+    // Verify stats revenue dropped from $4.50 to $1.00
+    const statsRes = await fetch(`${srv.baseUrl}/api/webapp/admin/stats?range=all`, {
+      headers: { 'x-telegram-init-data': adminInit }
+    });
+    assert.equal(statsRes.status, 200);
+    const statsBody = await statsRes.json();
+    assert.equal(statsBody.stats.activeCount, 1);
+    assert.equal(statsBody.stats.revenueTotalUsd, 1);
+    assert.equal(statsBody.revenueFilter.filteredRevenue, 1);
+    assert.equal(statsBody.revenueFilter.filteredPaymentsCount, 1);
+  } finally {
+    await srv.close();
+    cleanup();
+  }
+});

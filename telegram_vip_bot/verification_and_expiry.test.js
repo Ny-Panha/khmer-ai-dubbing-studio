@@ -7,6 +7,7 @@ const path = require('node:path');
 const {
   sha256Buffer,
   extractTransactionIdFromText,
+  downloadTelegramPhotoBuffer,
   buildBakongDynamicKhqr,
   checkBakongTransactionByMd5
 } = require('./paymentVerification');
@@ -777,5 +778,40 @@ test('addDaysToAllActiveUsers extends only active VIP members and reports DM del
     assert.equal(new Date(db.getUser('8003').expiresAt).getTime(), now.getTime() - 2 * 86400000);
   } finally {
     ctx.cleanup();
+  }
+});
+
+test('downloadTelegramPhotoBuffer falls back to Node IPv4 http and bot.getFileStream when fetch fails', async () => {
+  const { Readable } = require('node:stream');
+  const http = require('node:http');
+  const payload = JSON.stringify({ users: { '1': { userId: '1' } } });
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(payload);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  try {
+    const bufFromHttp = await downloadTelegramPhotoBuffer({
+      bot: { getFileLink: async () => `http://127.0.0.1:${port}/db.json` },
+      fileId: 'file_1',
+      fetchImpl: async () => { throw new TypeError('fetch failed'); }
+    });
+    assert.equal(bufFromHttp.toString('utf8'), payload);
+
+    const bufFromStream = await downloadTelegramPhotoBuffer({
+      bot: {
+        getFileLink: async () => 'http://127.0.0.1:1/unreachable.json',
+        getFileStream: () => Readable.from([Buffer.from(payload, 'utf8')])
+      },
+      fileId: 'file_2',
+      fetchImpl: async () => { throw new TypeError('fetch failed'); },
+      timeoutMs: 1500
+    });
+    assert.equal(bufFromStream.toString('utf8'), payload);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
   }
 });
