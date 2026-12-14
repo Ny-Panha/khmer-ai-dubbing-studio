@@ -402,11 +402,15 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
 
     assert.deepEqual(
       resolveInnerThoughtEffectConfig({ inGain: 0.85, outGain: 0.75, delays: "40|90", decays: "0.3|0.15" }),
-      { inGain: 0.78, outGain: 0.85, delays: "70|150|240", decays: "0.42|0.28|0.15" }
+      { inGain: 0.88, outGain: 0.65, delays: "35|75", decays: "0.24|0.12" }
+    );
+    assert.deepEqual(
+      resolveInnerThoughtEffectConfig({ inGain: 0.78, outGain: 0.85, delays: "70|150|240", decays: "0.42|0.28|0.15" }),
+      { inGain: 0.88, outGain: 0.65, delays: "35|75", decays: "0.24|0.12" }
     );
     assert.equal(
       buildEffectConfigKey("inner_thought", "inner_thought_reverb", null),
-      "inner_thought_reverb_v2_0.78_0.85_70|150|240_0.42|0.28|0.15"
+      "inner_thought_reverb_v2_0.88_0.65_35|75_0.24|0.12"
     );
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dd_thought_reverb_"));
@@ -421,7 +425,7 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
 
       const res = await applyInnerThoughtAudioEffect({ inputAudioPath: dryPath, outputPath: thoughtPath });
       assert.equal(res.effect, "inner_thought_reverb");
-      assert.deepEqual(res.effectConfig, { inGain: 0.78, outGain: 0.85, delays: "70|150|240", decays: "0.42|0.28|0.15" });
+      assert.deepEqual(res.effectConfig, { inGain: 0.88, outGain: 0.65, delays: "35|75", decays: "0.24|0.12" });
       assert.ok(res.duration > 0.85, "Inner thought reverb should include trailing echo tail");
       const dryHash = crypto.createHash("sha256").update(fs.readFileSync(dryPath)).digest("hex");
       const thoughtHash = crypto.createHash("sha256").update(fs.readFileSync(thoughtPath)).digest("hex");
@@ -482,7 +486,7 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
         deliveryType: "inner_thought",
         audioEffect: "inner_thought_reverb",
         audioPath: "/tmp/seg_1_km-KH-PisethNeural_thought_abc.mp3",
-        effectConfigKey: "inner_thought_reverb_v2_0.78_0.85_70|150|240_0.42|0.28|0.15",
+        effectConfigKey: "inner_thought_reverb_v2_0.88_0.65_35|75_0.24|0.12",
       }),
       false,
       "Current-version thought files must not be double-reverbed in mix/export"
@@ -497,7 +501,7 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
     }, null, 1000, null);
     assert.ok(dryThoughtChain.includes("highpass=f=220"), "Dry inner_thought mix chain must apply 220Hz highpass");
     assert.ok(dryThoughtChain.includes("lowpass=f=5400"), "Dry inner_thought mix chain must apply 5400Hz lowpass");
-    assert.ok(dryThoughtChain.includes("aecho=0.78:0.85:70|150|240:0.42|0.28|0.15"), "Dry inner_thought mix chain must match 70/150/240ms reverb");
+    assert.ok(dryThoughtChain.includes("aecho=0.88:0.65:35|75:0.24|0.12"), "Dry inner_thought mix chain must match 35/75ms reverb");
 
     const legacyThoughtChain = buildSegmentMixFilterChain({
       startSec: 1.0,
@@ -514,7 +518,7 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
       durSec: 1.5,
       deliveryType: "inner_thought",
       audioEffect: "inner_thought_reverb",
-      effectConfigKey: "inner_thought_reverb_v2_0.78_0.85_70|150|240_0.42|0.28|0.15",
+      effectConfigKey: "inner_thought_reverb_v2_0.88_0.65_35|75_0.24|0.12",
       audioPath: "/tmp/seg_1_thought_already.mp3",
     }, null, 1000, null);
     assert.ok(!preBakedChain.includes("aecho="), "Pre-baked _thought_ file must skip aecho in mix chain");

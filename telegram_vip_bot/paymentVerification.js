@@ -1,4 +1,6 @@
 const crypto = require('crypto');
+const https = require('https');
+const http = require('http');
 
 const DEFAULT_BAKONG_API_URL = 'https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5';
 
@@ -27,20 +29,79 @@ function extractTransactionIdFromText(text) {
   return null;
 }
 
-async function downloadTelegramPhotoBuffer({ bot, fileId, fetchImpl = fetch, timeoutMs = 8000 } = {}) {
+function downloadUrlViaNodeHttp(fileUrl, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(fileUrl);
+    const transport = parsed.protocol === 'http:' ? http : https;
+    const req = transport.get(
+      fileUrl,
+      { family: 4, timeout: timeoutMs },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          return downloadUrlViaNodeHttp(res.headers.location, timeoutMs).then(resolve, reject);
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          return reject(new Error(`HTTP ${res.statusCode} downloading Telegram file`));
+        }
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => resolve(Buffer.concat(chunks)));
+        res.on('error', reject);
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error(`Timeout (${timeoutMs}ms) downloading Telegram file`)));
+    req.on('error', reject);
+  });
+}
+
+function downloadViaBotStream(bot, fileId, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const stream = bot.getFileStream(fileId);
+    const chunks = [];
+    const timer = setTimeout(() => {
+      if (typeof stream.destroy === 'function') stream.destroy();
+      reject(new Error(`Timeout (${timeoutMs}ms) streaming Telegram file`));
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    stream.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    stream.on('end', () => {
+      clearTimeout(timer);
+      resolve(Buffer.concat(chunks));
+    });
+    stream.on('error', err => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+async function downloadTelegramPhotoBuffer({ bot, fileId, fetchImpl = fetch, timeoutMs = 15000 } = {}) {
   if (!bot || !fileId) return null;
+  const fileUrl = await bot.getFileLink(fileId);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   if (typeof timer.unref === 'function') timer.unref();
 
   try {
-    const fileUrl = await bot.getFileLink(fileId);
     const resp = await fetchImpl(fileUrl, { signal: controller.signal });
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status} fetching Telegram photo`);
     }
     const arrayBuf = await resp.arrayBuffer();
     return Buffer.from(arrayBuf);
+  } catch (fetchErr) {
+    // Fallback for Node undici IPv6 / socket reset ("fetch failed") on Render/Windows
+    try {
+      return await downloadUrlViaNodeHttp(fileUrl, timeoutMs);
+    } catch (httpErr) {
+      if (typeof bot.getFileStream === 'function') {
+        return await downloadViaBotStream(bot, fileId, timeoutMs);
+      }
+      throw fetchErr || httpErr;
+    }
   } finally {
     clearTimeout(timer);
   }

@@ -331,3 +331,144 @@ test("persisted pending mirrors (.pending-mirrors.json) resume cleanly after sim
     await fsp.rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+test("Smart Mirror skips high/medium CSV/SRT gender cues and mirrors only low-confidence/mixed cues", async () => {
+  const {
+    shouldAutoMirrorSegment,
+    getEpisodeVoiceBankMirrorStatus,
+  } = require("../services/ttsService");
+  const { mirrorVoiceBank } = require("../scripts/mirrorVoiceBank");
+
+  const highCsvSeg = {
+    id: 1,
+    khmerText: "ទុករឿងផ្លូវអូនតាមមួយឡែកសិន",
+    voiceId: "km-KH-SreymomNeural",
+    voiceAssignmentSource: "csv_gender_import",
+    csvConfidenceLevel: "high",
+    speakerStatus: "verified",
+    unverifiedSpeaker: false,
+  };
+  const mediumCsvSeg = {
+    id: 2,
+    khmerText: "មកមើលសិន",
+    voiceId: "km-KH-SreymomNeural",
+    voiceAssignmentSource: "csv_gender_import",
+    csvConfidenceLevel: "medium",
+    speakerStatus: "verified",
+    unverifiedSpeaker: false,
+  };
+  const lowCsvSeg = {
+    id: 3,
+    khmerText: "បើកវាទៅ",
+    voiceId: "km-KH-SreymomNeural",
+    voiceAssignmentSource: "csv_gender_import",
+    csvConfidenceLevel: "low",
+    speakerStatus: "review_needed",
+    unverifiedSpeaker: true,
+  };
+  const verifiedSrtTagSeg = {
+    id: 4,
+    khmerText: "ក្រាបទូលព្រះអង្គ",
+    voiceId: "km-KH-PisethNeural",
+    voiceAssignmentSource: "srt_gender_tag",
+    speakerStatus: "verified",
+    unverifiedSpeaker: false,
+  };
+  const standardOcrSeg = {
+    id: 5,
+    khmerText: "សួស្តី",
+    voiceId: "km-KH-PisethNeural",
+    voiceAssignmentSource: "automatic",
+  };
+
+  assert.equal(shouldAutoMirrorSegment(highCsvSeg), false);
+  assert.equal(shouldAutoMirrorSegment(mediumCsvSeg), false);
+  assert.equal(shouldAutoMirrorSegment(lowCsvSeg), true);
+  assert.equal(shouldAutoMirrorSegment(verifiedSrtTagSeg), false);
+  assert.equal(shouldAutoMirrorSegment(standardOcrSeg), true);
+
+  const fixture = await createFixture();
+  try {
+    // Save high-confidence CSV phrase with skipAutoMirror: true -> startup mirrorVoiceBank must skip it
+    await saveCachedPhrase({
+      sourcePath: fixture.sourcePath,
+      text: highCsvSeg.khmerText,
+      voiceId: "km-KH-SreymomNeural",
+      rate: "+0%",
+      pitch: "+0Hz",
+      baseDurationSec: 1.1,
+      skipAutoMirror: true,
+      bankDir: fixture.bankDir,
+    });
+    const startupRes = await mirrorVoiceBank({ bankDir: fixture.bankDir });
+    assert.equal(startupRes.generated, 0);
+    assert.equal(startupRes.skipped, 1);
+
+    // Episode mirror status must count ONLY the 1 low-confidence cue (not high/medium)
+    const status = getEpisodeVoiceBankMirrorStatus(
+      [highCsvSeg, mediumCsvSeg, lowCsvSeg],
+      { bankDir: fixture.bankDir }
+    );
+    assert.equal(status.total, 1);
+    assert.equal(status.mirrored, 0);
+    assert.equal(status.ready, false);
+  } finally {
+    await fsp.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("forceRegen (Redo Voice) still pulls clean 1.0x audio from Voice Bank unless bypassPhraseCache is true", async () => {
+  const fixture = await createFixture();
+  const epDir = path.join(fixture.root, "episode-redo", "audio");
+  try {
+    await saveCachedPhrase({
+      sourcePath: fixture.sourcePath,
+      text: "សុំទោស",
+      voiceId: "km-KH-SreymomNeural",
+      rate: "+0%",
+      pitch: "+0Hz",
+      baseDurationSec: 1.2,
+      bankDir: fixture.bankDir,
+    });
+
+    const timingNormal = { ttsMs: 0 };
+    const redoRes = await generateSingleSegmentAudio(
+      { ...phraseSegment("redo1", "សុំទោស"), end: "00:00:00.800" },
+      epDir,
+      {
+        episodeId: "episode-redo",
+        voiceBankDir: fixture.bankDir,
+        sharedCacheDir: false,
+        autoStretch: true,
+        maxSpeed: 3,
+        forceVoice: true,
+        forceRegen: true,
+        _timing: timingNormal,
+      }
+    );
+    assert.equal(timingNormal.voiceBankHit, true, "forceRegen should still hit VoiceBank when bypassPhraseCache is not set");
+    assert.equal(timingNormal.ttsMs, 0, "forceRegen VoiceBank hit must perform 0ms Edge TTS synthesis");
+    assert.equal(redoRes._wasNewlySynthesized, false);
+    assert.ok(redoRes.appliedSpeed > 1.001, "forceRegen should still rebuild stretched output freshly from clean 1.0x VoiceBank base");
+
+    const timingThought = { ttsMs: 0 };
+    const thoughtRedo = await generateSingleSegmentAudio(
+      { ...phraseSegment("redo2", "សុំទោស"), deliveryType: "inner_thought" },
+      epDir,
+      {
+        episodeId: "episode-redo",
+        voiceBankDir: fixture.bankDir,
+        sharedCacheDir: false,
+        autoStretch: false,
+        forceVoice: true,
+        forceRegen: true,
+        _timing: timingThought,
+      }
+    );
+    assert.equal(timingThought.voiceBankHit, true, "inner_thought forceRegen should also hit VoiceBank");
+    assert.equal(timingThought.ttsMs, 0);
+    assert.equal(thoughtRedo._wasNewlySynthesized, false);
+  } finally {
+    await fsp.rm(fixture.root, { recursive: true, force: true });
+  }
+});

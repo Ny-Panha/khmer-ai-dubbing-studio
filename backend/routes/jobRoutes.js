@@ -1,7 +1,7 @@
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
-const { uploadsDir, resolveMediaFile } = require("../utils/pathUtils");
+const { uploadsDir, resolveMediaFile, sanitizeProjectName, sanitizeEpisodeId } = require("../utils/pathUtils");
 const { extractAllGeminiKeys } = require("../services/geminiKeyManager");
 const { extractAllOpenAIKeys, resolveTranslationProvider } = require("../services/openaiClientService");
 const {
@@ -20,7 +20,14 @@ const {
   clearTransientJobApiKey,
 } = require("../services/pipeline/jobWorker");
 const { getMediaDuration, pauseJobRenderProcess, cancelJobRenderProcess } = require("../services/ffmpegService");
-const { getSeriesMetadata, updateSeriesMetadata, withSeriesMetadataLock, ensureEpisodeDirectories } = require("../services/episodeService");
+const {
+  getSeriesMetadata,
+  readSeriesManifestAsync,
+  readEpisodeMetadataAsync,
+  updateSeriesMetadata,
+  withSeriesMetadataLock,
+  ensureEpisodeDirectories,
+} = require("../services/episodeService");
 const { GENERATION_MODES } = require("../services/pipeline/pipelineTypes");
 const { scanEpisodeBrokenSegments } = require("../utils/translationQuality");
 const { buildDiskAudioChecker } = require("../services/repairBrokenService");
@@ -156,6 +163,65 @@ function closeAllJobStreams() {
   }
 }
 
+const VIDEO_EXT_RE = /\.(mp4|mkv|mov|webm|m4v|avi)$/i;
+
+async function readSeriesSpeakerMapAsync(seriesId) {
+  try {
+    const cleanSeries = sanitizeProjectName(seriesId);
+    const dataPath = path.join(uploadsDir, "projects", cleanSeries, "series-data.json");
+    const parsed = JSON.parse(await fs.promises.readFile(dataPath, "utf8"));
+    return parsed?.seriesSpeakerMap && typeof parsed.seriesSpeakerMap === "object"
+      ? parsed.seriesSpeakerMap
+      : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function resolveJobVideoPath({ videoPath, videoFileName, videoId, seriesId, episodeId, targetEp }) {
+  const candidates = [
+    videoPath,
+    videoFileName ? (path.isAbsolute(videoFileName) ? videoFileName : path.join(uploadsDir, videoFileName)) : null,
+    videoId,
+    targetEp?.video?.videoPath,
+    targetEp?.video?.videoUrl,
+    targetEp?.videoPath,
+    targetEp?.sourceVideoPath,
+    targetEp?.videoUrl,
+  ];
+
+  for (const ref of candidates) {
+    if (!ref || typeof ref !== "string") continue;
+    const resolved = resolveMediaFile(ref);
+    if (resolved && fs.existsSync(resolved)) {
+      return resolved;
+    }
+  }
+
+  // Final disk fallback: check canonical episode video directory for slim-summary callers
+  if (seriesId && episodeId) {
+    try {
+      const cleanSeries = sanitizeProjectName(seriesId);
+      const cleanEp = sanitizeEpisodeId(episodeId);
+      const epVideoDir = path.join(uploadsDir, "projects", cleanSeries, "episodes", cleanEp, "video");
+      if (fs.existsSync(epVideoDir)) {
+        const preferred = path.join(epVideoDir, `${cleanEp}_source.mp4`);
+        if (fs.existsSync(preferred)) {
+          const resolvedPreferred = resolveMediaFile(preferred);
+          if (resolvedPreferred && fs.existsSync(resolvedPreferred)) return resolvedPreferred;
+        }
+        const entries = fs.readdirSync(epVideoDir).filter((name) => VIDEO_EXT_RE.test(name)).sort();
+        for (const name of entries) {
+          const resolvedEntry = resolveMediaFile(path.join(epVideoDir, name));
+          if (resolvedEntry && fs.existsSync(resolvedEntry)) return resolvedEntry;
+        }
+      }
+    } catch (_) {}
+  }
+
+  return null;
+}
+
 router.post("/generate", async (req, res) => {
   try {
     const {
@@ -203,16 +269,32 @@ router.post("/generate", async (req, res) => {
       ? (req.body.autoDeduplicate === true || req.body.autoDeduplicate === 'true')
       : isFillMissing;
 
-    const rawVideoRef = videoPath || (videoFileName ? (path.isAbsolute(videoFileName) ? videoFileName : path.join(uploadsDir, videoFileName)) : null) || videoId;
-    const resolvedVideoPath = rawVideoRef ? resolveMediaFile(rawVideoRef) : null;
+    const [seriesManifest, targetEp, diskSeriesSpeakerMap] = await Promise.all([
+      readSeriesManifestAsync(seriesId).catch(() => null),
+      readEpisodeMetadataAsync(seriesId, episodeId, { skipDiskHydration: true }).catch(() => null),
+      readSeriesSpeakerMapAsync(seriesId),
+    ]);
+
+    const resolvedVideoPath = resolveJobVideoPath({
+      videoPath,
+      videoFileName,
+      videoId,
+      seriesId,
+      episodeId,
+      targetEp,
+    });
 
     if (!resolvedVideoPath || !fs.existsSync(resolvedVideoPath)) {
       return res.status(400).json({ success: false, error: "រកមិនឃើញ File វីដេអូសម្រាប់ដំណើរការ Job ឡើយ" });
     }
 
     // Anti-duplication Guard & Re-Translate Safety
-    const seriesMeta = getSeriesMetadata(seriesId);
-    const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(episodeId));
+    const seriesMeta = seriesManifest
+      ? {
+          ...seriesManifest,
+          ...(diskSeriesSpeakerMap ? { seriesSpeakerMap: diskSeriesSpeakerMap } : {}),
+        }
+      : null;
     const hasExistingSegments = Boolean(targetEp?.scriptData?.segments?.length > 0);
 
     if (hasExistingSegments) {
@@ -1109,6 +1191,7 @@ router.post("/:jobId/cancel", (req, res) => {
 
 router.executeJobCancellation = executeJobCancellation;
 router.closeAllJobStreams = closeAllJobStreams;
+router.resolveJobVideoPath = resolveJobVideoPath;
 
 module.exports = router;
 

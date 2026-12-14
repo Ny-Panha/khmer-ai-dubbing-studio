@@ -175,7 +175,7 @@ test('Manual clip edits (Voice switch, Video clip mute, Delivery toggle) persist
       patch: {
         deliveryType: 'inner_thought',
         audioEffect: 'inner_thought_reverb',
-        effectConfig: { inGain: 0.78, outGain: 0.85, delays: '70|150|240', decays: '0.42|0.28|0.15' },
+        effectConfig: { inGain: 0.88, outGain: 0.65, delays: '35|75', decays: '0.24|0.12' },
         effectConfigKey: 'inner_thought_v2',
         deliveryOverride: true,
       },

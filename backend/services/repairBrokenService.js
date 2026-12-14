@@ -410,9 +410,19 @@ function clearRepairedSegmentErrors(seg) {
 
 function applyRepairedTextSegmentState(candidateSeg, { isTextOnlyRepair = false, textActuallyChanged = true } = {}) {
   clearRepairedSegmentErrors(candidateSeg);
+  const syncedKhmer = getSegmentKhmerText(candidateSeg);
+  const khmerTextSync = syncedKhmer
+    ? {
+        textKh: syncedKhmer,
+        khmerTranslatedText: syncedKhmer,
+        khmerText: syncedKhmer,
+        khmer: syncedKhmer,
+      }
+    : {};
   if (isTextOnlyRepair) {
     return {
       ...candidateSeg,
+      ...khmerTextSync,
       textStatus: 'retranslated',
       reviewNeeded: false,
       translationStatus: 'translated',
@@ -428,6 +438,7 @@ function applyRepairedTextSegmentState(candidateSeg, { isTextOnlyRepair = false,
   delete candidateSeg.audioFileMissing;
   return {
     ...candidateSeg,
+    ...khmerTextSync,
     textStatus: 'retranslated',
     reviewNeeded: false,
     translationStatus: 'translated',
@@ -932,6 +943,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
           const cleanKhmer = sanitizeKhmerDialogue(String(rawKhmer).trim(), origChinese);
           const candidateSeg = {
             ...origSeg,
+            textKh: cleanKhmer,
             khmerTranslatedText: cleanKhmer,
             khmerText: cleanKhmer,
             khmer: cleanKhmer,

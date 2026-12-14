@@ -80,6 +80,27 @@ export function extractSrtFromChatGptOutput(rawText = '') {
   return cleaned.trim();
 }
 
+const BRIDGE_GENDER_TAG_REGEX =
+  /^\s*[\[\u3010]\s*(តួស្រី|ស្រី|female|woman|girl|f|女|តួប្រុស|ប្រុស|male|man|boy|m|男|mixed|ប្រុស\s*\/\s*ស្រី|ស្រី\s*\/\s*ប្រុស|ចម្រុះ|unknown|មិនច្បាស់)\s*(?:([0-9\u17E0-\u17E9]+))?\s*[\]\u3011]\s*(?:[:：៖\-–—]\s*)?/i;
+const BRIDGE_FEMALE_TOKENS = new Set(['តួស្រី', 'ស្រី', 'female', 'woman', 'girl', 'f', '女']);
+const BRIDGE_MALE_TOKENS = new Set(['តួប្រុស', 'ប្រុស', 'male', 'man', 'boy', 'm', '男']);
+
+export function extractBridgeLeadingGenderTag(rawText = '') {
+  const input = String(rawText || '').trim();
+  const match = input.match(BRIDGE_GENDER_TAG_REGEX);
+  if (!match) return { text: input, voiceGender: '', speaker: '' };
+  const token = String(match[1] || '').trim().toLowerCase().replace(/\s+/g, '');
+  const suffix = String(match[2] || '').trim();
+  const text = input.slice(match[0].length).trim();
+  if (BRIDGE_FEMALE_TOKENS.has(token)) {
+    return { text, voiceGender: 'female', speaker: suffix ? `តួស្រី ${suffix}` : 'តួស្រី' };
+  }
+  if (BRIDGE_MALE_TOKENS.has(token)) {
+    return { text, voiceGender: 'male', speaker: suffix ? `តួប្រុស ${suffix}` : 'តួប្រុស' };
+  }
+  return { text, voiceGender: '', speaker: '' };
+}
+
 /**
  * Parse raw .srt text (or ChatGPT SRT output) into structured bridge cues.
  * @param {string} rawText
@@ -158,11 +179,14 @@ export function parseBridgeSrt(rawText = '') {
       j++;
     }
 
-    const cleanText = textLines
+    const rawCleanText = textLines
       .join(' ')
       .replace(/<[^>]+>/g, '')
       .replace(/\{\\[^}]+\}/g, '')
       .trim();
+
+    const parsedTag = extractBridgeLeadingGenderTag(rawCleanText);
+    const cleanText = parsedTag.text;
 
     if (!cleanText) {
       warnings.push(`Cue #${parsedIndex ?? seqFallback} has empty text.`);
@@ -176,6 +200,8 @@ export function parseBridgeSrt(rawText = '') {
         endTimecode: formatSecondsToSrtTimecode(endSec),
         text: cleanText,
         sourceText: cleanText,
+        ...(parsedTag.voiceGender ? { voiceGender: parsedTag.voiceGender } : {}),
+        ...(parsedTag.speaker ? { speaker: parsedTag.speaker } : {}),
       });
     }
 

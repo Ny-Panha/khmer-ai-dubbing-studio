@@ -12,6 +12,7 @@ const {
   getTtsJobProgress,
   getEpisodeVoiceBankMirrorStatus,
   getVoiceBankMirrorQueueStats,
+  setBatchEpisodeConcurrencyTarget,
   cancelTtsJob,
   generateVoicePreview,
   normalizeEdgeError,
@@ -65,12 +66,19 @@ function buildActiveTtsProgressPayload(cleanSeries, cleanEpisode, total, activeJ
   const rawCurrent = activeJob ? activeJob.completed : Number(stageObj.completed || 0);
   const current = effTotal > 0 ? Math.min(effTotal, rawCurrent) : rawCurrent;
   const percent = effTotal > 0 ? Math.min(99, Math.round((current / effTotal) * 100)) : 0;
+  const rateLimitPauseUntil = Number(job.rateLimitPauseUntil || 0);
+  const rateLimited = rateLimitPauseUntil > Date.now();
   return {
     ...base,
     current,
     percent,
     lastFile: job.lastFile || null,
     stage: firstTruthy(stageObj.stage, job.stage, "synthesizing"),
+    ...(rateLimited ? {
+      rateLimited: true,
+      rateLimitStatus: job.rateLimitStatus || 429,
+      rateLimitPauseUntil,
+    } : {}),
   };
 }
 
@@ -336,6 +344,14 @@ function registerTtsGenerateRoutes(router) {
 
   router.get("/tts/progress", handleTtsProgress);
   router.get("/tts/mirror-status", handleTtsMirrorStatus);
+  router.post("/tts/concurrency", (req, res) => {
+    const requested = Number(req.body?.episodeConcurrency);
+    if (!Number.isFinite(requested) || requested < 1) {
+      return res.status(400).json({ success: false, error: "Invalid episodeConcurrency" });
+    }
+    const stats = setBatchEpisodeConcurrencyTarget(requested);
+    return res.json({ success: true, episodeConcurrency: Math.min(6, Math.floor(requested)), ...stats });
+  });
   router.post("/tts/kill", handleTtsKill);
   router.post("/generate-audio", handleGenerateAudio);
 }

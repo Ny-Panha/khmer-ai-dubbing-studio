@@ -25,8 +25,8 @@ test('Step 1: DubbingRunnerContext keeps ordinary steps sequential and bounds vo
   assert.match(ctx, /await\s+runSingleVoice/);
   assert.match(ctx, /await\s+runSingleCleanBgm/);
   assert.match(ctx, /await\s+runSingleEpisodeAll3/);
-  assert.match(ctx, /resolveEpisodeConcurrency\(stepType,\s*options\)/);
-  assert.match(ctx, /Promise\.all\(Array\.from/);
+  assert.match(ctx, /resolveEpisodeConcurrency\(stepType,\s*effectivePoolOptions\)/);
+  assert.match(ctx, /createDynamicEpisodePool\(/);
   assert.match(ctx, /entry\.activeEpIds\.add\(currentEp\.id\)/);
   assert.match(ctx, /for\s*\(const episodeId of voiceEpisodeIds\)/);
   // Auto-target behavior is non-blocking; informational status messages are allowed.
@@ -54,18 +54,19 @@ test('Step 1a: voice and Auto-Fit concurrency limits and active-card progress ar
     AUTOFIT_BATCH_EPISODE_CONCURRENCY,
   } =
     await import(pathToFileURL(path.resolve(FRONTEND_SRC, 'features', 'dubbing-runner', 'dubbingExecutionAdapter.js')).href);
-  assert.equal(VOICE_BATCH_EPISODE_CONCURRENCY, 2);
-  assert.equal(resolveEpisodeConcurrency('voice'), 2);
+  assert.equal(VOICE_BATCH_EPISODE_CONCURRENCY, 3);
+  assert.equal(resolveEpisodeConcurrency('voice'), 3);
   assert.equal(resolveEpisodeConcurrency('voice', { episodeConcurrency: 1 }), 1);
-  assert.equal(resolveEpisodeConcurrency('voice', { episodeConcurrency: 3 }), 3);
-  assert.equal(resolveEpisodeConcurrency('voice', { episodeConcurrency: 99 }), 3);
+  assert.equal(resolveEpisodeConcurrency('voice', { episodeConcurrency: 4 }), 4);
+  assert.equal(resolveEpisodeConcurrency('voice', { episodeConcurrency: 6 }), 6);
+  assert.equal(resolveEpisodeConcurrency('voice', { episodeConcurrency: 99 }), 6);
   assert.equal(resolveEpisodeConcurrency('voice', { episodeConcurrency: 0 }), 1);
-  assert.equal(AUTOFIT_BATCH_EPISODE_CONCURRENCY, 2);
-  assert.equal(resolveEpisodeConcurrency('autofit'), 2);
+  assert.equal(AUTOFIT_BATCH_EPISODE_CONCURRENCY, 3);
+  assert.equal(resolveEpisodeConcurrency('autofit'), 3);
   assert.equal(resolveEpisodeConcurrency('autofit', { episodeConcurrency: 1 }), 1);
   assert.equal(resolveEpisodeConcurrency('autofit', { episodeConcurrency: 3 }), 3);
-  assert.equal(resolveEpisodeConcurrency('autofit', { episodeConcurrency: 6 }), 3);
-  assert.equal(resolveEpisodeConcurrency('autofit', { episodeConcurrency: 99 }), 3);
+  assert.equal(resolveEpisodeConcurrency('autofit', { episodeConcurrency: 6 }), 6);
+  assert.equal(resolveEpisodeConcurrency('autofit', { episodeConcurrency: 99 }), 6);
   assert.equal(resolveEpisodeConcurrency('translate', { episodeConcurrency: 3 }), 1);
   assert.equal(resolveEpisodeConcurrency('all3', { episodeConcurrency: 3 }), 1);
 

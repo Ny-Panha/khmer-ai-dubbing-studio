@@ -7,10 +7,177 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-13 20:36 (UTC+7)
-- **Branch:** `fix/voicebank-mirror-instant-switch` (merged Step 1 `Script Full`/`Script Fast` + VoiceBank 4-worker parallel mirror + sidebar UI & Khmer typo polish + Stage 6 fast-failover & 1-by-1 runner anti-stall timeouts; `main` untouched at `f855374`).
+- **Timestamp:** 2026-12-14 16:05 (UTC+7)
+- **Branch:** `fix/voicebank-mirror-instant-switch` (also includes `telegram_vip_bot` purge member + remove revenue/payments mode & cleaned real `data/db.json` without test user `8293490463`).
 
 ## Summary
+
+### 2026-12-14 16:21 — `telegram_vip_bot`: Added `លុប + ដកលុយ` (`mode: 'purge'`) + Fixed `/restore_db` `fetch failed` Fallback + Cleaned Real `data/db.json` + Removed Test Account `8293490463` (`🍁`) From VIP Group ✅
+- **Code Changes:**
+  - `telegram_vip_bot/db.js`: Added & exported `deleteUserAndData(userId, { removePayments, removeActivityLogs })` to delete user, `selectedPlans`, `bakongSessions`, `referrals`, payments, `usedSlips`, `usedTransactions` (`byImageHash` & `byTransactionId`), and target `activityLogs`.
+  - `telegram_vip_bot/webappServer.js`: Added `mode: 'purge'` to `POST /api/webapp/admin/vip/remove` (deletes member + all payments/revenue + slips/hashes, kicks & unbans from VIP group when `kickFromGroup: true`, returns `removedPaymentsCount` & `removedApprovedUsd`).
+  - `telegram_vip_bot/paymentVerification.js`: Fixed `downloadTelegramPhotoBuffer` `fetch failed` on Render/Windows by adding automatic Node IPv4 `https.get(..., { family: 4 })` and `bot.getFileStream(fileId)` fallback (`15s` timeout).
+  - `telegram_vip_bot/client/src/components/AdminMembersTab.jsx` + rebuilt `telegram_vip_bot/webapp/`: Added 3rd button **`លុប + ដកលុយ`** in the `ដក VIP` BottomSheet (auto-checks `Kick & Unban ចេញពី VIP Group ផងដែរ`, shows warning banner & exact removed `$` toast).
+  - `telegram_vip_bot/webapp.test.js` & `verification_and_expiry.test.js`: Added regression tests for `mode: 'purge'` and `downloadTelegramPhotoBuffer` fallback (**36/36 PASS**).
+- **Real Data & Live VIP Group Cleanup (`8293490463` / `🍁`):**
+  - Replaced `telegram_vip_bot/data/db.json` with Nha's latest real production JSON and purged `8293490463` (`4` payments: 3 approved + 1 rejected, `3` slips, `3` image hashes, `1` log, `selectedPlans`). Real totals: **54 users (53 active, 1 expired)**, **57 payments (53 approved, 4 rejected)**, **Total Revenue = `$54.50`** (`0` leftovers of `8293490463`).
+  - Executed `banChatMember` → `1500ms` → `unbanChatMember(only_if_banned=true)` for `8293490463` on live `VIP_CHANNEL_ID`; verified `getChatMember` status = `"left"`.
+- **Next Steps:** Wait ~1–2 min for Render auto-deploy of `main` (`cba4c74`), then open Mini App → `🍁` (`8293490463`) → `ដកថ្ងៃ ឬ ដកសិទ្ធិ VIP` → **`លុប + ដកលុយ`** → **`លុប & ដកលុយ`** (removes test user & test money directly on Render without losing the 4:16 PM customer!).
+
+### 2026-12-14 15:20 — Added TTS-Only Khmer Repetition Sign (`ៗ`) Expansion (`មកៗ` → `មកមក`) ✅
+- **Root Cause (Verified Live on `km-KH-PisethNeural`):**
+  - Edge Khmer Neural TTS ignores `ៗ` (U+17D7): `មកៗ` synthesized to `0.277s` (identical to single `មក`), and `យឺតៗបន្តិច` synthesized to `0.611s` (single `យឺត`), whereas `មកមក` (`0.513s`) and `យឺតយឺតបន្តិច` (`0.830s`) pronounce both repetitions cleanly.
+- **Fix:**
+  - `backend/services/ttsService.js`: Added `expandKhmerRepetitionSign()` inside `normalizePhoneticsForTts()` (used by `cleanTextForTts()`), preserving stored subtitles untouched while expanding `ៗ` for TTS & VoiceBank cache keys via multi-word Khmer clause phrases (`បានហើយៗ` → `បានហើយ បានហើយ`, `មួយកន្លែងៗ` → `មួយកន្លែង មួយកន្លែង`), Node ICU `Intl.Segmenter('km', { granularity: 'word' })`, and compound-noun suffix guard (`មើលកូនៗទៅ` → `មើលកូនកូនទៅ`, `ម្ដងម្នាក់ៗ` → `ម្ដងម្នាក់ម្នាក់`).
+  - `backend/tests/tts_question_ending.test.js`: Added regression tests covering 12 real Khmer `ៗ` patterns, idempotency, and audio signature separation (**4/4 PASS**; all 67 real CSV sentences with `ៗ` verified `0` leftover `ៗ`).
+- **Verification:** `npm run check:all` **ALL 6 GATES PASSED in 11.13s** (`179/179 PASS`, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Restart Backend (`Ctrl+C` → `node server.js` in `backend/`) so `មកៗ` → `មកមក` goes live immediately.
+
+### 2026-12-14 14:38 — Softened `ក្នុងចិត្ត` (`inner_thought`) Reverb Preset Across Frontend Preview & Backend FFmpeg Export ✅
+- **Change:** Replaced the overly cavernous `70|150|240ms` (`0.42|0.28|0.15`, `inGain: 0.78`, `outGain: 0.85`) default inner-thought echo with Nha-approved softer drama reverb: `inGain: 0.88`, `outGain: 0.65`, `delays: '35|75'`, `decays: '0.24|0.12'`.
+- **Files Changed:**
+  - `backend/models/segmentModel.js` & `frontend/src/utils/voiceCacheUtils.js`: Updated `DEFAULT_INNER_THOUGHT_EFFECT_CONFIG` and expanded `LEGACY_INNER_THOUGHT_EFFECT_CONFIGS` (`40|90`, `70|150|240`, `28|60`) so existing saved `inner_thought` segments automatically upgrade to `35|75` on Preview and Export.
+  - `frontend/src/utils/webAudioScheduler.js`: Synced fallback tap defaults (`35|75`, `0.24|0.12`, `0.88`, `0.65`).
+  - `backend/tests/single_segment_instant_regen.test.js`, `backend/tests/video_clip_mute_no_leak.test.js`, `frontend/src/utils/audioSyncUtils.test.js`: Updated parity/legacy-upgrade assertions (**33/33 PASS**).
+- **Verification:** `npm run check:all` **ALL 6 GATES PASSED in 10.22s** (`179/179 PASS`, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Restart Backend (`Ctrl+C` → `node server.js` in `backend/`) so FFmpeg Export uses the new `35|75ms` preset matching live browser Preview.
+
+### 2026-12-14 13:51 — Fixed Redo Voice (`ធ្វើឡើងវិញ`) Skipping `khmer_tts_voice_bank` (`forceRegen: true` Blocked VoiceBank Lookup) ✅
+- **Root Cause (Captured on 26-EP `បន្តសាច់រឿងផ្ទាល់ពីតុលាការឈីងធានហ្វូ៖`):**
+  - `khmer_tts_voice_bank` already had **3,024 / 3,031 phrases (99.8%)** backed up (`20,082` Piseth + `20,081` Sreymom phrases).
+  - However, clicking **`ធ្វើឡើងវិញ (26)`** on `2. សំឡេង AI` sends `forceRegen: true` (`BatchStageFocusBar.jsx:473`), and `backend/services/ttsService.js:2144` had `options.forceRegen !== true` blocking `restoreVoiceBankPhrase()` (plus `if (!options.forceRegen)` at lines `2249`, `2298`, `2461`), forcing slow Edge TTS re-synthesis over the network for all 3,031 phrases instead of copying from `khmer_tts_voice_bank` in ~5ms.
+- **Fix:**
+  - `backend/services/ttsService.js`: Allowed `restoreVoiceBankPhrase()` and clean 1.0x `natural1xPath` reuse on `forceRegen: true` whenever `options.bypassPhraseCache !== true` (still rebuilding stretched output/effects/master narration freshly, and still honoring explicit `bypassPhraseCache: true` for hard network re-synthesis); also reused `natCheck.meta.audioDurationSec` to avoid extra `ffprobe` on hits.
+  - `backend/tests/tts_phrase_cache.test.js`: Added regression test verifying `forceRegen: true` hits VoiceBank (`0ms` Edge TTS) for both normal dialogue (with fresh Auto-Stretch) and `inner_thought` (**10/10 PASS**).
+- **Verification:** `npm run check:all` **ALL 6 GATES PASSED in 9.47s** (`179/179 PASS`, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Click **Stop** on the current slow Redo batch, restart Backend (`Ctrl+C` → `node server.js` in `backend/`), then click **`ធ្វើឡើងវិញ (26)`** again — 99.8% (`3,024/3,031`) will pull straight from `khmer_tts_voice_bank` in seconds!
+
+### 2026-12-14 13:44 — Fixed Full-Series Gender CSV Importing Only `1/1 ភាគ` When 1 Episode Was Selected + Added `ep_5min` Header Support ✅
+- **Root Cause (Captured on 26-EP `បន្តសាច់រឿងផ្ទាល់ពីតុលាការឈីងធានហ្វូ៖` + `QHee2u5td0A_full_srt_gender.csv`):**
+  - `useBatchSubtitleImport.js` (`handleImportGenderCsv`) filtered `/api/dubbing/import-gender-csv` by `selectedEpIds` whenever `0 < selectedList.length < episodes.length`. When only 1 episode (`ep_25`) was selected (e.g. auto-selected on a stage tab), uploading a full 26-episode CSV (`EP01..EP26`, 3,028 rows, `02:06:58`) silently sent `episodeIds: ["ep_25"]`, returning `1/1 ភាគ (👩 107 · 👨 6 · ⚠️ Low 23)` and skipping the other 25 episodes (leaving `ep_2` and `ep_3` without CSV, stuck at `24/26`).
+  - `backend/utils/csvSubtitleParser.js` did not recognize the `ep_5min` header alias (`EP01..EP26`), and `backend/routes/scriptRoutes.js` computed sequential timeline cursors over `targetEpisodes` instead of `sortedAll` (which could shift subset imports without `sourceStartSec` back to `00:00:00`).
+- **Fixes:**
+  - `frontend/src/components/dashboard/gemini-route/useBatchSubtitleImport.js` & `frontend/src/services/api/subtitlesApi.js`: Added client-side `detectMultiEpisodeCsvContent()` so uploading a multi-episode / full-series CSV via the sidebar `Upload .CSV` card automatically sends `episodeIds: null` + `autoExpandFullCsv: true` (works immediately via Vite HMR without requiring a backend restart), while single-episode CSVs still respect 1-episode selection; also resets `genderCsvSummary` on series change.
+  - `backend/utils/csvSubtitleParser.js`: Added `ep_5min` / `ep_id` / `episode_id` / `ep_label` / `episode_number` / `ep_num` header aliases, `distinctPartCount`, and `isMultiEpisodeGenderCsv()`.
+  - `backend/routes/scriptRoutes.js`: Built full movie timeline `allRanges` across `sortedAll` before filtering to `targetEpisodes`, and auto-expands `targetEpisodes` to `sortedAll` when `autoExpandFullCsv: true` and `isMultiEpisodeGenderCsv()` is true.
+  - `backend/tests/full_srt_auto_split.test.js`: Added regression test for `ep_5min` header and multi-episode vs single-episode CSV detection (**10/10 PASS**).
+- **Verification:** `npm run check:all` **ALL 6 GATES PASSED in 9.46s** (`179/179 PASS`, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Upload `QHee2u5td0A_full_srt_gender.csv` again from **`CSV ភេទ/សំឡេង → Upload .CSV`** (Vite HMR applies frontend fix immediately — should now show `26/26 ភាគ (👩 2000 · 👨 1016 · ⚠️ Low 393)` and `26/26` on the sidebar card). Restart Backend (`node server.js`) when convenient to also activate the backend `ep_5min` & timeline-offset hardening.
+
+### 2026-12-14 09:58 — Fixed `Auto-Fit request timed out after 120s` (Unbounded Background FFmpeg Master-Sync Thundering Herd) ✅
+- **Root Cause (Captured Live on `ep_34..ep_39`):**
+  - `enqueueBackgroundMasterSync` in `backend/routes/audio/ttsBatchPersistence.js` only serialized per episode (`seriesId:episodeId`) with zero global concurrency limit across episodes.
+  - When Auto-Fit ran across 122 episodes at concurrency 4–6, dozens of background `ffmpeg.exe -threads 10` master-narration merges spawned simultaneously (40–200+ threads), pegging CPU/disk at 100% and starving `withSeriesMetadataLock` past 120s.
+- **Fix:**
+  - `backend/routes/audio/ttsBatchPersistence.js`: Added global bounded semaphore (`MAX_GLOBAL_BACKGROUND_MASTER_SYNCS = 2`, env-configurable `MASTER_SYNC_CONCURRENCY` 1–3) inside `enqueueBackgroundMasterSync`, preserving per-episode latest-wins coalescing while capping simultaneous FFmpeg master merges at 2 across the entire server.
+  - `backend/tests/voice_queue_concurrency.test.js`: Added regression test proving 8 simultaneous episode enqueues cap at `peakActive === 2`.
+- **Verification:** `npm run check:all` **ALL 6 GATES PASSED** (`179/179 PASS`, 0 lint errors, Vite build PASS) + `25/25` concurrency tests PASS.
+- **Next Steps:** Restart Backend (`Ctrl+C` → `node server.js` in `backend/`) to activate the 2-slot FFmpeg master-sync cap and eliminate 120s Auto-Fit timeouts.
+
+### 2026-12-14 09:50 — Wired Step 3 (`3. Auto-Fit Speed`) to Same Live `2 / 3 / 4 / 6` Concurrency Selector & `Running X/Y` Header Badge ✅
+- **Why Safe:** Auto-Fit Speed runs 100% locally (fast MP3 header duration probe + pure JS 2-stage placement + bounded background FFmpeg master sync) with zero external API/429 risk.
+- **Changes:**
+  - `frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js`: Raised `AUTOFIT_BATCH_EPISODE_CONCURRENCY` (`2 → 3`) and max cap (`3 → 6`).
+  - `frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx`: Connected `autofit` to `voiceConcurrencyRef.current` + live `setVoiceConcurrency` (`entry.onConcurrencyChange`) so clicking `2 / 3 / 4 / 6` scales Step 3 Auto-Fit immediately while running without killing active episodes; parallelized `/api/audio/autofit-kill` on Stop.
+  - `frontend/src/components/dashboard/gemini-route/BatchQueueSection.jsx`: Added amber `Running X/Y` badge (`autofit-queue-running-badge`) alongside the selector when Step 3 Auto-Fit is running.
+- **Verification:** `npm run check:all` **ALL 6 GATES PASSED** (`179/179 PASS`, 0 lint errors, Vite build PASS) + `24/24` concurrency tests PASS.
+- **Next Steps:** Vite HMR reloads automatically (or press `F5`) — click `4` or `6` in `ស្របគ្នា:` right away while Auto-Fit is running!
+
+### 2026-12-14 09:30 — Fixed Slow Step 2 Batch TTS: Deferred VoiceBank Mirror During Active Batch + Dynamic Backend `edgeQueue` Scaling (`3→6` Slots) ✅
+- **Root Cause (Captured Live on `/api/tts/mirror-status`):**
+  - 4 background VoiceBank Mirror workers (`active: 4, queued: 45`) were competing directly inside the single global `edgeQueue` (capped at `MAX_TTS_CONCURRENCY = 3`) while EP138/139/140 were synthesizing, stealing ~50% of Edge TTS bandwidth and keeping throughput stuck at 3 total calls regardless of UI concurrency (`3/4/6`).
+- **Fixes:**
+  - `backend/services/ttsService.js`: Deferred `drainVoiceBankMirrorQueue()` whenever `activeTtsJobs.size > 0` (automatically resumes 300ms after active batch jobs finish or stop). Configured `edgeQueue` with `maxCap: 6, maxPending: 64` and `computeDesiredEdgeProviderSlots` (`2 EP → 3`, `3 EP → 4`, `4 EP → 5`, `6 EP → 6` slots, resetting to `3` when idle, still immediately dropping to `1` on 429).
+  - `backend/services/ttsQueue.js`: Added `maxCap` option (defaulting to `3` so all legacy tests stay untouched) and live `setConcurrency()` method (respects active `rateLimited` throttle).
+  - `backend/routes/audio/ttsGenerateRoutes.js`, `ttsBatchSegmentsHandler.js`, `frontend/src/services/api/audioApi.js`, `singleEpisodeRunners.js`, `DubbingRunnerContext.jsx`: Forwarded `episodeConcurrency` on `/api/generate-audio` and added `POST /api/tts/concurrency` so changing `2 / 3 / 4 / 6` in UI scales backend provider slots live.
+- **Verification:**
+  - `node --test backend/tests/voice_queue_concurrency.test.js ...` (6 suites): **63/63 PASS**.
+  - `npm run check:all`: **ALL 6 GATES PASSED in 8.44s** (`179/179 PASS`, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Restart Backend (`node server.js` in `backend/`) so VoiceBank mirror deferral + dynamic `edgeQueue` slots go live immediately.
+
+### 2026-12-14 09:21 — Episode Queue Step 2 Live Voice Concurrency Selector (`2/3/4/6`), Running Count Badge & 429/503 30s Auto-Pause + Cue Retry ✅
+- **Dynamic Concurrency Pool & Config:**
+  - `frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js`: Updated `VOICE_BATCH_EPISODE_CONCURRENCY` (`2 → 3`), added `VOICE_CONCURRENCY_OPTIONS = [2, 3, 4, 6]`, `VOICE_MAX_EPISODE_CONCURRENCY = 6`, `VOICE_RATE_LIMIT_PAUSE_MS = 30000`, `readPersistedVoiceConcurrency` / `writePersistedVoiceConcurrency` (`localStorage` key `dragondub_voice_episode_concurrency`), and `isEdgeRateLimitOr503Error`.
+  - `frontend/src/features/dubbing-runner/dynamicEpisodePool.js` (new): Dynamic worker pool supporting live scale-up (immediately starts queued episodes up to the new limit), live scale-down (never kills already-running episodes), 30s dispatch pause on 429/503 without killing active episodes, and instant `AbortSignal` Stop cleanup.
+  - `frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx`, `useDubbingFeature.js`, `singleEpisodeRunners.js`: Wired `voiceConcurrency` / `setVoiceConcurrency`, dynamic pool dispatch, SSE/response 429/503 30s pause propagation (`rateLimitPausedUntil`), and parallel `/api/tts/kill` on Stop.
+- **Episode Queue Header UI:**
+  - `frontend/src/components/dashboard/gemini-route/BatchQueueSection.jsx` & `useEpisodeQueueView.js`: Added live concurrency selector `ស្របគ្នា: [2] [3] [4] [6]` (default `3`, always clickable while running), live `Running X/Y` badge, and live `429/503 Pause XXs` countdown badge in the Episode Queue header.
+- **Backend 429/503 Cue Retry & Pause Signal:**
+  - `backend/services/ttsService.js`, `backend/routes/audio/ttsGenerateRoutes.js`, `backend/routes/audio/ttsBatchSegmentsHandler.js`: Added batch-only exponential-backoff cue retry on Edge TTS 429/503 inside `synthesizeWithEdgeNeural` and `generateBatchSegmentsAudio` (plus 429/503 support + abortable cooldown wait in sequential rescue pass) so transient 429/503 retries cues instead of failing the episode, and emits `rateLimited` / `rateLimitPauseUntil` over SSE & `/api/tts/progress`.
+- **Verification:**
+  - `backend/tests/voice_queue_concurrency.test.js` + `reusable_1by1_dubbing_feature.test.js` + `tts_queue_and_storage.test.js` + `interactive_tts.test.js`: **51/51 PASS**.
+  - `npm run check:all`: **ALL 6 GATES PASSED in 8.35s** (`179/179 PASS`, 0 lint errors, Vite build PASS, Python workers PASS).
+  - Real Chromium/Edge Playwright browser test against built `frontend/dist`: confirmed default `3`, `localStorage` persistence `"4"`, `"Running 4/6"` with 4 simultaneous generating episode cards + logs, live scale-up to `"Running 6/6"`, live scale-down to `2` without killing running episodes, and `Stop` aborting + killing all 6 active episodes cleanly.
+- **Next Steps:** Refresh browser (`F5`) for the new UI selector (and restart Backend once after the current queue finishes to activate backend 429/503 cue-level retry & SSE pause signal).
+
+### 2026-12-14 09:02 — Smart VoiceBank Mirror (Option 2: 1 Voice for High/Medium CSV/SRT Cues, 2 Voices Only for `⚠️ Low` / Mixed) ✅
+- **Backend:**
+  - `backend/services/ttsService.js`: Added `shouldAutoMirrorSegment(segment)` — skips background opposite-voice mirroring for high/medium-confidence `csv_gender_import` and verified `srt_gender_tag` cues (runs 1 voice only, cutting ~87% redundant mirror synthesis on CSV-tagged series), while still mirroring `csvConfidenceLevel === "low"`, `hasMultipleSpeakers`, `unverifiedSpeaker`, and `speakerStatus === "review_needed"` cues for `<50ms` instant switching. Updated `getEpisodeVoiceBankMirrorStatus()` so `Mirror X/Y` badges track only mirror-eligible cues.
+  - `backend/services/ttsPhraseCache.js` & `backend/scripts/mirrorVoiceBank.js`: Saved `skipAutoMirror: true` in VoiceBank phrase metadata for single-voice CSV/SRT cues so startup `mirrorVoiceBank` never re-mirrors them on restart.
+  - `backend/tests/tts_phrase_cache.test.js`: Added regression test verifying Smart Mirror policy, `skipAutoMirror: true` startup skip, and `Mirror X/Y` count filtering (**18/18 PASS** with `full_srt_auto_split.test.js`).
+- **Verification:** `npm run check:all`: **ALL 6 GATES PASSED in 8.82s** (`179/179 PASS`, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Restart Backend (`node server.js`) once so Smart Mirror activates before clicking **Run 1-by-1 (26)** on `2. សំឡេង AI`.
+
+### 2026-12-14 08:49 — Added `CSV ភេទ/សំឡេង` Upload Card Right Below `1. Script ខ្មែរ` + Full/In-Place CSV Gender Import ✅
+- **Backend (`backend/utils/csvSubtitleParser.js`, `backend/routes/scriptRoutes.js`):**
+  - Added RFC-4180 CSV parser (`parseCsvRows`, `parseGenderCsvContent`, `splitCsvCuesAcrossEpisodes`, `applyGenderCsvSliceToSegments`) supporting `QHee2u5td0A_gender.csv` format (`cue, part, start, end, gender, voice, median_f0_hz, voiced_frames, confidence, khmer_text`), quoted timestamps (`"00:00:00,166"`), and commas inside Khmer text.
+  - Added `POST /api/dubbing/import-gender-csv`: auto-splits full-movie CSV across all target episodes by `[startSec, endSec]` timeline ranges; updates existing episode scripts **in-place** (preserving manual text edits & unchanged audio while flagging `low` confidence / `mixed` cues as `reviewNeeded: true`), or creates fresh canonical Khmer segments (`0 Gemini API`) for empty episodes.
+  - Recognized `csv_gender_import` in `stage3VisionBatchRunner.js`, `ttsService.js`, `stage9_generateSegmentTTS.js`, `pipelineTypes.js`, and exposed `summaryStats.gc` in `episodeSummary.js`.
+- **Frontend (`DubbingStepCardsBar.jsx`, `BatchControlSidebar.jsx`, `useBatchSubtitleImport.js`, `subtitlesApi.js`):**
+  - Added **`CSV ភេទ/សំឡេង`** card with **`Upload .CSV`** button right below **`1. Script ខ្មែរ`** and above **`✨ ខ្លីចំអត្ថន័យ`** in the Batch sidebar, displaying progress (`X/26`) and live `👩 / 👨 / ⚠️ Low` counts.
+- **Verification:**
+  - `node --test backend/tests/full_srt_auto_split.test.js backend/tests/khmer_srt_zero_gemini.test.js`: **22/22 PASS**.
+  - `npm run check:all`: **ALL 6 GATES PASSED in 8.78s** (`179/179 PASS`, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Restart Backend (`node server.js`) once so `/api/dubbing/import-gender-csv` goes live, then click **`Upload .CSV`** right below `1. Script ខ្មែរ` and pick `QHee2u5td0A_gender.csv`.
+
+### 2026-12-14 08:38 — Auto-Detect & Strip `[ស្រី]` / `[ប្រុស]` Gender Prefix Tags on SRT/JSON Import & TTS Safety Net ✅
+- **Feature / Fix:** Uploading SRT files prefixed with `[ស្រី]` / `[ប្រុស]` (e.g. `QHee2u5td0A_gender_check.km.srt`) now automatically assigns `km-KH-SreymomNeural` (`តួស្រី`) / `km-KH-PisethNeural` (`តួប្រុស`) per cue AND cleanly strips the `[ស្រី]` / `[ប្រុស]` prefix so Edge TTS never reads the tag aloud.
+- **Files Changed:**
+  - `backend/utils/subtitleParser.js`: Added `extractLeadingGenderTag()` (supports `[ស្រី]`, `[ប្រុស]`, `[តួស្រី]`, `[តួប្រុស]`, numbered `[ស្រី 2]`/`[ប្រុស ១]`, `【...】`, `[female]`/`[male]`/`[F]`/`[M]`/`[女]`/`[男]`, plus strips `[mixed]`/`[ប្រុស/ស្រី]` as `unverifiedSpeaker: true`; preserves SFX brackets like `[សើច]` and normal words like `ស្រីស្អាត`); wired into `parseSrtContent`, `parseJsonContent`, and `splitSrtContentAcrossEpisodes` (preventing `[ស្រី]` on Chinese SRT from misclassifying as Khmer) with `genderTagSummary`.
+  - `backend/services/pipeline/pipelineTypes.js` & `backend/services/pipeline/stages/stage3VisionBatchRunner.js` & `backend/services/pipeline/stages/stage9_generateSegmentTTS.js`: Preserved `srt_gender_tag` voice/speaker/verified metadata through `createCanonicalSegment`, `deduplicateFastOcrCues` (also preventing accidental exact-text merge across opposing female/male tags), and Stage 9 TTS.
+  - `backend/routes/scriptRoutes.js`: Surfaced `genderTagSummary` (`👩 X / 👨 Y`) in `/dubbing/import-subtitles` and `/dubbing/import-full-srt-split` responses, synced `textKh`, and added leading tag parsing to `/dubbing/apply-bridge-script`.
+  - `backend/services/ttsService.js`: Added `extractLeadingGenderTag` safety net inside `cleanTextForTts()` so Edge TTS can never read `[ស្រី]`/`[ប្រុស]` aloud even on older/manually edited segments.
+  - `frontend/src/utils/chatgptSrtBridge.js`: Added `extractBridgeLeadingGenderTag()` into `parseBridgeSrt()`.
+- **Verification:**
+  - `node --test backend/tests/full_srt_auto_split.test.js backend/tests/khmer_srt_zero_gemini.test.js`: **20/20 PASS**.
+  - `npm run check:all`: **ALL 6 GATES PASSED in 10.28s** (`179/179 PASS`, 0 lint errors, Vite build PASS, Python workers PASS).
+- **Next Steps:** Restart Backend (`node server.js`) once so updated routes/parser go live, then upload `QHee2u5td0A_gender_check.km.srt` directly via **Import Full .SRT (Auto-Split)** or **Import .srt**.
+
+### 2026-12-13 22:47 — Fixed `Retry #4` / 45s Voice-Switch Stall Caused by `/api/sync-audio` FFmpeg Thundering Herd & Connection Pool Starvation ✅
+- **Root Cause (Captured Live on 120-Segment `បន្តសាច់រឿងផ្ទាល់ពីតុលាការឈីងធានហ្វូ៖/ep_2` Clip `#87`):**
+  - `#87` ALREADY had BOTH `Piseth` & `Sreymom` in VoiceBank (`119/119` mirrored; isolated `generateSingleSegmentAudio` completed in `289ms` with `20ms` VoiceBank hit).
+  - However, rapid clip edits queued multiple `POST /api/sync-audio` requests with zero client-side cancellation (`subtitlesApi.js`), clogging Chrome's 6-connection HTTP/1.1 per-origin limit so `POST /api/generate-audio` starved for 30s–45s and looped `Retry #1 → #4`.
+  - On the backend (`audioWaveformAndSyncRoutes.js`), `await persistSyncedSegmentsToSeriesJson(...)` ran **before** `activeSyncJobs.set(fullAudioPath, syncEntry)` and stale queued requests were never skipped — causing 2–3 concurrent 10-thread `ffmpeg.exe` master-sync renders (30 CPU threads!) to spawn simultaneously in waves for 5+ straight minutes.
+- **Fixes:**
+  - `frontend/src/services/api/subtitlesApi.js`: Added per-episode latest-wins `AbortController` (`inFlightSyncControllers`) to `syncTimelineAudioApi`, aborting superseded sync requests immediately so browser HTTP/1.1 connections stay free for interactive TTS/voice switches.
+  - `backend/routes/audio/audioWaveformAndSyncRoutes.js`: Added monotonic per-episode sequence (`latestSyncSeqByPath`), client-disconnect tracking (`res.on('close')`), early superseding exit (skipping stale FFmpeg renders and preventing stale metadata overwrites), and synchronous `activeSyncJobs.set(...)` lock acquisition wrapping `persistSyncedSegmentsToSeriesJson` + `createSynchronizedNarrationAudio` so at most 1 FFmpeg master-sync can ever run per episode.
+  - `backend/tests/job_queue_and_shutdown.test.js`: Added regression test (**8/8 PASS**); `npm run check:all`: **ALL 6 GATES PASSED (`179/179`)**.
+- **Next Steps:** Restart Backend (`node server.js`) once to kill any lingering stacked `ep_2` `/api/sync-audio` queue and activate the new lock/coalescing fix, then Refresh browser — switching `#87` (and `#69, #71, #73, #77`) will hit VoiceBank in `<300ms`.
+
+### 2026-12-13 21:26 — Fixed Voice Switch Skipping VoiceBank (`Non-regen` / `⚠️ Script ថ្មី`) on Repaired Segments (`textKh: ""`) ✅
+- **Root Cause (Verified on Real `醉醒见红本，三十天约定第三季/ep_1` Clip `#15`):**
+  - VoiceBank ALREADY had BOTH voices (`km-KH-PisethNeural` & `km-KH-SreymomNeural`) mirrored (`31/32` mirrored on `ep_1`, including `#15`).
+  - However, `backend/services/repairBrokenService.js:933` wrote repaired text to `khmerTranslatedText`, `khmerText`, and `khmer` without updating `textKh`, leaving `textKh: ""` on all 25 repaired segments in `ep_1`.
+  - Both `frontend/src/utils/canonicalSchemas.js:206` and `backend/models/segmentModel.js:110` used `seg.textKh ?? seg.khmerText ?? ...` — because `""` is not nullish, `getSegmentKhmerText(targetSeg)` returned `""`!
+  - In `useSingleClipVoiceSwitch.js`, `willRegen = Boolean(autoRegen && "")` became `false`, so clicking voice switch NEVER called `/api/generate-audio` / VoiceBank and instead saved a `'Non-regen'` patch (`audioUrl: null, audioOutdated: true, ttsStatus: "outdated"`), causing the false `⚠️ Script ថ្មី (1 ឃ្លា) — សំឡេងចាស់ត្រូវបានបិទ` banner on `#15`.
+- **Fixes:**
+  - `frontend/src/utils/canonicalSchemas.js` & `backend/models/segmentModel.js`: Updated `getSegmentKhmerText` and `getSegmentChineseText` to use `firstNonEmptyText(...)` so empty/whitespace `textKh`/`textZh` cleanly falls back to `khmerText`/`khmerTranslatedText`/`khmer` (and Chinese aliases).
+  - `backend/services/repairBrokenService.js`: Added `textKh: cleanKhmer` when applying repaired text and synced all 4 Khmer text fields inside `applyRepairedTextSegmentState()`.
+  - `backend/tests/single_clip_voice_switch_autofit.test.js`: Added regression test (**11/11 PASS**); `npm run check:all`: **ALL 6 GATES PASSED (`179/179`)**.
+- **Next Steps:** Vite hot-reloads the frontend fix immediately (restart backend once if needed for `repairBrokenService.js`/`segmentModel.js`); click `បង្កើតសំឡេងតាមអត្ថបទថ្មី` on `#15` (or switch voice on any repaired clip) to pull `km-KH-PisethNeural` straight from VoiceBank cache in ~10ms.
+
+### 2026-12-13 21:06 — Fixed EP11 False `400: រកមិនឃើញ File វីដេអូ` Stop & Bogus 10s Refresh Timeout Spam ✅
+- **Root Causes (Verified on Real 150-Episode Series `醉醒见红本，三十天约定第三季`):**
+  1. All 150/150 `.mp4` files exist on disk, but `series.json` stores slim summaries (`video: {}`). When `hydrateSingleEpisodeIfNeeded` in `singleEpisodeRunners.js` timed out once on `ep_11`, it swallowed the error with no retry and sent empty `videoPath: ""` / `videoId: ""` to `POST /api/jobs/generate`.
+  2. `backend/routes/jobRoutes.js` rejected empty `videoPath`/`videoId` immediately with `400` without falling back to `episode-data.json` or `episodes/<id>/video/*.mp4` on disk, and also called synchronous `getSeriesMetadata(seriesId)` reading all 150 episodes per job start.
+  3. `frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx` used raw `Promise.race` with an uncleared `setTimeout(..., 10000)` on post-episode refresh (`ep_2..ep_10`), firing bogus `⏱️ Episode refresh timed out after 10s` warnings 10s after every completed episode.
+  4. Running backend `node server.js` (PID `1232`) had been running since `7:42 PM` (before the `20:36` Stage 6 fast-failover fix), so restarting backend activates both Stage 6 fast-failover and the new `/api/jobs/generate` video fallback.
+- **Fixes:**
+  - `backend/routes/jobRoutes.js`: Added `resolveJobVideoPath()` fallback (`req.body` → `targetEp` metadata → canonical `episodes/<ep>/video/` disk scan) and replaced synchronous `getSeriesMetadata(seriesId)` in `POST /api/jobs/generate` with async single-episode `readEpisodeMetadataAsync` + `readSeriesManifestAsync` + `series-data.json`.
+  - `frontend/src/features/dubbing-runner/singleEpisodeRunners.js`: Relaxed `missingVideo` to `needVideo && !hasVideoPath`, added 1 retry with 500ms backoff on transient hydration failure, and forwarded `signal`.
+  - `frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx`: Hoisted `refreshWithTimeout()` (guaranteed `clearTimeout(timer)` in `.finally`) and reused it across all 3 post-episode refresh paths.
+  - `backend/tests/job_queue_and_shutdown.test.js`: Added regression tests for `resolveJobVideoPath`, `clearTimeout(timer)`, and hydration retry (**7/7 PASS**).
+- **Next Steps:** Restart Backend (`node server.js`) so the new `jobRoutes.js` fallback and `20:36` Stage 6 fast-failover go live, then resume 1-by-1 Translate from `EP11` (and Repair/Re-run `EP1`).
 
 ### 2026-12-13 20:36 — Stage 6 Fast-Failover (No 75s Timeout Stall) & 1-by-1 Runner Anti-Hang Timeouts ✅
 - **Root Causes Diagnosed on Live `ep_4` (70s video):**

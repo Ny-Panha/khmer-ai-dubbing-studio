@@ -226,7 +226,39 @@ async function unlinkIfPresent(filePath) {
   }
 }
 
+const latestSyncSeqByPath = new Map();
+
+function buildSyncBaseResponse({ cleanSeries, cleanEpisode, relAudioUrl, fullAudioPath, fingerprint }) {
+  return {
+    success: true,
+    projectName: cleanSeries,
+    seriesId: cleanSeries,
+    episodeId: cleanEpisode,
+    fullAudioUrl: relAudioUrl,
+    fullAudioPath,
+    fingerprint,
+  };
+}
+
+function registerClientDisconnectTracker(res) {
+  let disconnected = false;
+  const onClose = () => {
+    if (!res.writableEnded) disconnected = true;
+  };
+  if (typeof res.on === "function") {
+    res.on("close", onClose);
+  }
+  return {
+    isDisconnected: () => disconnected,
+    cleanup: () => {
+      if (typeof res.off === "function") res.off("close", onClose);
+      else if (typeof res.removeListener === "function") res.removeListener("close", onClose);
+    },
+  };
+}
+
 async function handleSyncAudio(req, res) {
+  const tracker = registerClientDisconnectTracker(res);
   try {
     const { segments = [] } = req.body;
     if (!Array.isArray(segments) || segments.length === 0) {
@@ -234,13 +266,26 @@ async function handleSyncAudio(req, res) {
     }
 
     const { audioDir, cleanName, cleanSeries, cleanEpisode, isEpisode } = resolveSyncDirectories(req.body, segments);
+    const fullAudioFilename = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanName}_narration_khmer.mp3`;
+    const fullAudioPath = path.join(audioDir, fullAudioFilename);
+    const epTag = cleanEpisode ? ` [Episode: ${cleanEpisode}]` : "";
+
+    // Monotonic per-episode sequence: latest-wins coalescing prevents stale queued edits
+    // from spawning redundant 10-thread FFmpeg renders or overwriting newer episode metadata.
+    const reqSeq = (latestSyncSeqByPath.get(fullAudioPath) || 0) + 1;
+    latestSyncSeqByPath.set(fullAudioPath, reqSeq);
+    const isSuperseded = () =>
+      tracker.isDisconnected() || latestSyncSeqByPath.get(fullAudioPath) !== reqSeq;
+
     const activeSegments = segments.filter((s) => !shouldSkipNonSpeechTts(s) && !isSegmentMuted(s));
     const syncScope = { seriesId: cleanSeries, episodeId: isEpisode ? cleanEpisode : null };
     const syncSegs = (await Promise.all(activeSegments.map((s, idx) => resolveSingleSyncableSegment(s, idx, syncScope)))).filter(Boolean);
 
-    const fullAudioFilename = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanName}_narration_khmer.mp3`;
-    const fullAudioPath = path.join(audioDir, fullAudioFilename);
-    const epTag = cleanEpisode ? ` [Episode: ${cleanEpisode}]` : "";
+    if (isSuperseded()) {
+      return tracker.isDisconnected()
+        ? undefined
+        : res.json({ success: true, superseded: true, fullAudioUrl: null, fullAudioPath: null });
+    }
 
     if (syncSegs.length === 0) {
       await unlinkIfPresent(fullAudioPath);
@@ -259,17 +304,16 @@ async function handleSyncAudio(req, res) {
     const relAudioUrl = isEpisode
       ? `/uploads/projects/${cleanSeries}/episodes/${cleanEpisode}/audio/${fullAudioFilename}`
       : `/uploads/projects/${cleanName}/audio/${fullAudioFilename}`;
-    const baseResponse = {
-      success: true,
-      projectName: cleanSeries,
-      seriesId: cleanSeries,
-      episodeId: cleanEpisode,
-      fullAudioUrl: relAudioUrl,
-      fullAudioPath,
-      fingerprint,
-    };
+    const baseResponse = buildSyncBaseResponse({
+      cleanSeries, cleanEpisode, relAudioUrl, fullAudioPath, fingerprint,
+    });
 
     if (await isMasterSyncCacheHit(fullAudioPath, metaPath, fingerprint)) {
+      if (isSuperseded()) {
+        return tracker.isDisconnected()
+          ? undefined
+          : res.json({ ...baseResponse, superseded: true, fullAudioUrl: null });
+      }
       console.log(`[Sync Audio] ✨ Cache hit for ${cleanSeries}${epTag}/audio (Fingerprint: ${fingerprint}). Skipping re-render.`);
       await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
       return res.json({ ...baseResponse, cached: true });
@@ -281,23 +325,35 @@ async function handleSyncAudio(req, res) {
       try {
         await inFlight.promise;
       } catch (_inFlightErr) {
-        // Let this caller re-evaluate cache / run fresh sync if previous job failed
+        // Let the latest surviving caller re-evaluate cache / run fresh sync if previous job failed
+      }
+      if (isSuperseded()) {
+        console.log(`[Sync Audio] ⏭️ Skipping superseded sync #${reqSeq} for ${cleanSeries}${epTag} (newer request active).`);
+        return tracker.isDisconnected()
+          ? undefined
+          : res.json({ ...baseResponse, superseded: true, fullAudioUrl: null });
       }
       if (inFlight.fingerprint === fingerprint && await isMasterSyncCacheHit(fullAudioPath, metaPath, fingerprint)) {
         await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
         return res.json({ ...baseResponse, coalesced: true });
       }
-      // Fingerprint changed while waiting — re-check cache or fall through to run fresh sync for current fingerprint
       if (await isMasterSyncCacheHit(fullAudioPath, metaPath, fingerprint)) {
         await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
         return res.json({ ...baseResponse, cached: true });
       }
     }
 
-    // Persist segment timing, lane placement, and userShifted anchor flags IMMEDIATELY before FFmpeg runs
-    await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
+    if (isSuperseded()) {
+      return tracker.isDisconnected()
+        ? undefined
+        : res.json({ ...baseResponse, superseded: true, fullAudioUrl: null });
+    }
 
+    // Claim the single-flight lock SYNCHRONOUSLY before ANY await (including metadata persist)
+    // so waking waiters can NEVER race into parallel FFmpeg master-sync runs (thundering herd).
     const syncPromise = (async () => {
+      await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
+      if (isSuperseded()) return { superseded: true };
       console.log(`[Sync Audio] Re-syncing ${syncSegs.length} audio clips in ${cleanSeries}${epTag}/audio (Fingerprint: ${fingerprint})...`);
       await createSynchronizedNarrationAudio(syncSegs, fullAudioPath);
       const masterSig = computeMasterAudioSignature(syncSegs);
@@ -315,22 +371,31 @@ async function handleSyncAudio(req, res) {
         segmentCount: syncSegs.length,
         syncedAt: Date.now(),
       });
+      return { superseded: false };
     })();
 
-    const syncEntry = { promise: syncPromise, fingerprint };
+    const syncEntry = { promise: syncPromise, fingerprint, seq: reqSeq };
     activeSyncJobs.set(fullAudioPath, syncEntry);
+    let outcome = null;
     try {
-      await syncPromise;
+      outcome = await syncPromise;
     } finally {
       if (activeSyncJobs.get(fullAudioPath) === syncEntry) {
         activeSyncJobs.delete(fullAudioPath);
       }
     }
 
+    if (tracker.isDisconnected()) return undefined;
+    if (outcome?.superseded) {
+      return res.json({ ...baseResponse, superseded: true, fullAudioUrl: null });
+    }
     return res.json(baseResponse);
   } catch (error) {
+    if (tracker.isDisconnected() || res.headersSent) return undefined;
     console.error("Audio sync error:", error);
     return res.status(500).json({ error: error.message || "Failed to re-sync timeline audio" });
+  } finally {
+    tracker.cleanup();
   }
 }
 

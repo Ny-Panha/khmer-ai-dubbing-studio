@@ -17,14 +17,21 @@ function createTtsQueue({
   now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
   getCooldownError = () => null, onTiming = () => {},
   maxPending = 32, interactiveWaitMs = 8000, batchWaitMs = 120000,
-  concurrency = DEFAULT_TTS_CONCURRENCY, recoverySuccesses = 3, isNetworkError = () => false,
+  concurrency = DEFAULT_TTS_CONCURRENCY, maxCap = MAX_TTS_CONCURRENCY,
+  recoverySuccesses = 3, isNetworkError = () => false,
 } = {}) {
   const pending = [];
   const activeJobs = new Set();
-  const requested = Number(concurrency);
-  const maxConcurrency = Number.isFinite(requested) && requested > 0
-    ? Math.max(1, Math.min(MAX_TTS_CONCURRENCY, Math.floor(requested)))
-    : DEFAULT_TTS_CONCURRENCY;
+  const hardCap = Number.isFinite(Number(maxCap)) && Number(maxCap) > 0
+    ? Math.max(1, Math.floor(Number(maxCap)))
+    : MAX_TTS_CONCURRENCY;
+  const clampConcurrency = (value, fallback = DEFAULT_TTS_CONCURRENCY) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0
+      ? Math.max(1, Math.min(hardCap, Math.floor(parsed)))
+      : Math.max(1, Math.min(hardCap, fallback));
+  };
+  let maxConcurrency = clampConcurrency(concurrency, DEFAULT_TTS_CONCURRENCY);
   let limit = maxConcurrency;
   let active = 0;
   let successes = 0;
@@ -140,8 +147,20 @@ function createTtsQueue({
       drain();
     });
   }
+  function setConcurrency(nextConcurrency) {
+    const nextMax = clampConcurrency(nextConcurrency, maxConcurrency);
+    maxConcurrency = nextMax;
+    if (!rateLimited) {
+      limit = nextMax;
+    } else if (limit > nextMax) {
+      limit = nextMax;
+    }
+    drain();
+    return { limit, maxConcurrency };
+  }
   return {
     run,
+    setConcurrency,
     stats: () => ({ active, pending: pending.length, limit, maxConcurrency }),
     hasInteractiveWork: () => Array.from(activeJobs).some(job => job.interactive) || pending.some(job => job.interactive),
   };

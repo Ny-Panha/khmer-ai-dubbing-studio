@@ -293,6 +293,7 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
     ocr: isOcrPending ? 1 : 0,
     mc: maleCueCount,
     fc: femaleCueCount,
+    gc: (ep.scriptData?.genderCsvAppliedAt || segments.some((s) => s?.voiceAssignmentSource === 'csv_gender_import')) ? 1 : 0,
   };
 }
 

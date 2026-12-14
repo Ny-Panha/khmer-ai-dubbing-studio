@@ -1280,9 +1280,16 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
     const isExactText = isExactChineseSubtitleMatch(prevText, cueText);
     const isFlickerMatch = !isExactText && isSingleCharOcrFlickerMatch(prevText, cueText);
     const hasDistinctSourceIds = Boolean(prev.sourceCueId && cue.sourceCueId && prev.sourceCueId !== cue.sourceCueId);
+    const hasConflictingExplicitGender = Boolean(
+      (prev.voiceAssignmentSource === 'srt_gender_tag' || prev.voiceAssignmentSource === 'csv_gender_import') &&
+      (cue.voiceAssignmentSource === 'srt_gender_tag' || cue.voiceAssignmentSource === 'csv_gender_import') &&
+      prev.voiceGender &&
+      cue.voiceGender &&
+      prev.voiceGender !== cue.voiceGender
+    );
     const allowCrossChunkMerge = !hasDistinctSourceIds || isCrossChunkOriginPair(prev, cue);
 
-    if (isExactText || isFlickerMatch) {
+    if (!hasConflictingExplicitGender && (isExactText || isFlickerMatch)) {
       const timeDiff = cStart - prev.startSec;
       const isChunkBoundaryRepeat = (Math.abs(timeDiff) <= 0.3) || (cStart < prev.endSec);
       const gap = parseFloat((cStart - prev.endSec).toFixed(2));
@@ -1360,6 +1367,8 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
     const hasStep1IdentifiedSpeaker = Boolean(
       isUserOverridden ||
       seg.voiceAssignmentSource === 'manual' ||
+      seg.voiceAssignmentSource === 'srt_gender_tag' ||
+      seg.voiceAssignmentSource === 'csv_gender_import' ||
       seg.voiceAssignmentSource === 'multimodal_verified' ||
       seg.voiceAssignmentSource === 'series_glossary' ||
       seg.voiceAssignmentSource === 'local_system_rule' ||

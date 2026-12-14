@@ -493,6 +493,8 @@ async function generateSegmentTTS({
       const hasVerifiedStep1 = Boolean(
         seg.speakerStatus === 'verified' ||
         seg.speakerVerified === true ||
+        seg.voiceAssignmentSource === 'srt_gender_tag' ||
+        seg.voiceAssignmentSource === 'csv_gender_import' ||
         seg.voiceAssignmentSource === 'multimodal_verified' ||
         seg.voiceAssignmentSource === 'series_glossary' ||
         seg.manualCharacterOverridden === true

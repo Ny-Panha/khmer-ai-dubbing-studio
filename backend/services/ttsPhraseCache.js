@@ -140,6 +140,7 @@ async function saveCachedPhrase({
   rate,
   pitch,
   baseDurationSec,
+  skipAutoMirror = false,
   bankDir: requestedBankDir,
 } = {}) {
   if (!sourcePath) throw new Error("Voice Bank source audio path is required");
@@ -173,6 +174,7 @@ async function saveCachedPhrase({
         pitch: pitch || "default",
         baseDurationSec: Number.isFinite(Number(baseDurationSec)) ? Number(baseDurationSec) : null,
         bytes: sourceStat.size,
+        ...(skipAutoMirror ? { skipAutoMirror: true } : {}),
         createdAt: new Date().toISOString(),
       };
       await fs.promises.copyFile(sourcePath, temporaryAudioPath);

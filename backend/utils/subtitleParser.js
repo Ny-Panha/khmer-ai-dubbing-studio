@@ -7,6 +7,136 @@
 const { createCanonicalSegment, parseTimeToSeconds, GENERATION_MODES } = require('../services/pipeline/pipelineTypes');
 
 const KHMER_UNICODE_REGEX = /[\u1780-\u17FF]/;
+const KHMER_DIGIT_MAP = {
+  '០': '0', '១': '1', '២': '2', '៣': '3', '៤': '4',
+  '៥': '5', '៦': '6', '៧': '7', '៨': '8', '៩': '9',
+};
+const LEADING_GENDER_TAG_REGEX =
+  /^\s*[\[\u3010]\s*(តួស្រី|ស្រី|female|woman|girl|f|女|តួប្រុស|ប្រុស|male|man|boy|m|男|mixed|ប្រុស\s*\/\s*ស្រី|ស្រី\s*\/\s*ប្រុស|ចម្រុះ|unknown|មិនច្បាស់)\s*(?:([0-9\u17E0-\u17E9]+))?\s*[\]\u3011]\s*(?:[:：៖\-–—]\s*)?/i;
+
+const FEMALE_TAG_TOKENS = new Set(['តួស្រី', 'ស្រី', 'female', 'woman', 'girl', 'f', '女']);
+const MALE_TAG_TOKENS = new Set(['តួប្រុស', 'ប្រុស', 'male', 'man', 'boy', 'm', '男']);
+
+function normalizeTagNumber(rawNum = '') {
+  if (!rawNum) return '';
+  return String(rawNum).replace(/[\u17E0-\u17E9]/g, (ch) => KHMER_DIGIT_MAP[ch] || ch);
+}
+
+/**
+ * Detect and strip a leading bracketed speaker gender tag such as:
+ * "[ស្រី] ទុករឿងផ្លូវអូនតាមមួយឡែកសិន" or "[ប្រុស] ឯងហ៊ានស្បថទេ".
+ * Leaves non-gender SFX tags (e.g. "[សើច]") and normal text untouched.
+ *
+ * @param {string} rawText
+ * @returns {{
+ *   text: string,
+ *   hasTag: boolean,
+ *   gender: 'female'|'male'|null,
+ *   isMixed: boolean,
+ *   speaker: string|null,
+ *   speakerId: string|null,
+ *   khmerVoiceId: string|null,
+ *   rawTag: string|null,
+ * }}
+ */
+function extractLeadingGenderTag(rawText = '') {
+  const input = String(rawText || '').trim();
+  if (!input) {
+    return {
+      text: '',
+      hasTag: false,
+      gender: null,
+      isMixed: false,
+      speaker: null,
+      speakerId: null,
+      khmerVoiceId: null,
+      rawTag: null,
+    };
+  }
+
+  const match = input.match(LEADING_GENDER_TAG_REGEX);
+  if (!match) {
+    return {
+      text: input,
+      hasTag: false,
+      gender: null,
+      isMixed: false,
+      speaker: null,
+      speakerId: null,
+      khmerVoiceId: null,
+      rawTag: null,
+    };
+  }
+
+  const token = String(match[1] || '').trim().toLowerCase().replace(/\s+/g, '');
+  const numSuffix = normalizeTagNumber(match[2] || '');
+  const cleanedText = input.slice(match[0].length).trim();
+
+  let gender = null;
+  let isMixed = false;
+  if (FEMALE_TAG_TOKENS.has(token)) {
+    gender = 'female';
+  } else if (MALE_TAG_TOKENS.has(token)) {
+    gender = 'male';
+  } else {
+    isMixed = true;
+  }
+
+  let speaker = null;
+  let speakerId = null;
+  let khmerVoiceId = null;
+  if (gender === 'female') {
+    speaker = numSuffix ? `តួស្រី ${numSuffix}` : 'តួស្រី';
+    speakerId = numSuffix ? `spk_female_${numSuffix}` : 'spk_female';
+    khmerVoiceId = 'km-KH-SreymomNeural';
+  } else if (gender === 'male') {
+    speaker = numSuffix ? `តួប្រុស ${numSuffix}` : 'តួប្រុស';
+    speakerId = numSuffix ? `spk_male_${numSuffix}` : 'spk_male';
+    khmerVoiceId = 'km-KH-PisethNeural';
+  }
+
+  return {
+    text: cleanedText,
+    hasTag: true,
+    gender,
+    isMixed,
+    speaker,
+    speakerId,
+    khmerVoiceId,
+    rawTag: match[0].trim(),
+  };
+}
+
+function buildGenderTagSegmentFields(tagInfo) {
+  if (!tagInfo || !tagInfo.hasTag) return {};
+  if (tagInfo.gender === 'female' || tagInfo.gender === 'male') {
+    return {
+      voiceGender: tagInfo.gender,
+      gender: tagInfo.gender,
+      speakerGender: tagInfo.gender.toUpperCase(),
+      khmerVoiceId: tagInfo.khmerVoiceId,
+      voiceId: tagInfo.khmerVoiceId,
+      voice: tagInfo.khmerVoiceId,
+      speaker: tagInfo.speaker,
+      speakerName: tagInfo.speaker,
+      speakerId: tagInfo.speakerId,
+      voiceAssignmentSource: 'srt_gender_tag',
+      speakerSource: 'srt_gender_tag',
+      speakerStatus: 'verified',
+      speakerVerified: true,
+      unverifiedSpeaker: false,
+      genderConfidence: 0.99,
+    };
+  }
+  if (tagInfo.isMixed) {
+    return {
+      unverifiedSpeaker: true,
+      reviewNeeded: true,
+      hasMultipleSpeakers: true,
+    };
+  }
+  return {};
+}
 
 /**
  * Check if text contains Khmer Unicode characters
@@ -70,15 +200,17 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
     const lines = block.trim().split('\n').map((line) => line.trim()).filter(Boolean);
     const timeLineIdx = lines.findIndex((line) => line.includes('-->'));
     if (timeLineIdx === -1) return false;
-    const text = lines
+    const rawBlockText = lines
       .slice(timeLineIdx + 1)
       .join(' ')
       .replace(/<[^>]+>/g, '')
       .replace(/\{\\[^}]+\}/g, '')
       .trim();
+    const { text } = extractLeadingGenderTag(rawBlockText);
     return isKhmerText(text);
   });
   const rawSegments = [];
+  const genderTagSummary = { totalTagged: 0, femaleCount: 0, maleCount: 0, mixedCount: 0 };
 
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const block = blocks[bIdx].trim();
@@ -125,16 +257,27 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
 
     // Text lines follow the timestamp line
     const textLines = lines.slice(timeLineIdx + 1);
-    const text = textLines
+    const rawJoinedText = textLines
       .join(' ')
       .replace(/<[^>]+>/g, '') // Strip HTML tags like <i>, <font>
       .replace(/\{\\[^}]+\}/g, '') // Strip ASS/SRT override tags like {\an8}
       .trim();
 
+    const tagInfo = extractLeadingGenderTag(rawJoinedText);
+    const text = tagInfo.text;
+
     if (!text) {
       warnings.push(`Block ${bIdx + 1} skipped: text line is empty.`);
       continue;
     }
+
+    if (tagInfo.hasTag) {
+      genderTagSummary.totalTagged += 1;
+      if (tagInfo.gender === 'female') genderTagSummary.femaleCount += 1;
+      else if (tagInfo.gender === 'male') genderTagSummary.maleCount += 1;
+      else if (tagInfo.isMixed) genderTagSummary.mixedCount += 1;
+    }
+    const genderFields = buildGenderTagSegmentFields(tagInfo);
 
     const hasKhmerChars = isKhmerText(text);
     const isKhmer = importMode === 'khmer_direct' ||
@@ -148,6 +291,7 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
         khmerTranslatedText: text,
         khmerText: text,
         khmer: text,
+        textKh: text,
         originalChineseText: text, // Fallback
         chineseText: text,
         text,
@@ -155,6 +299,7 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
         translationStatus: 'translated',
         status: 'translated',
         detectedLanguage: 'km',
+        ...genderFields,
       });
     } else {
       rawSegments.push({
@@ -167,6 +312,7 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
         translationStatus: skipTranslation || importMode === 'import_only' ? 'imported' : 'review_needed',
         status: skipTranslation || importMode === 'import_only' ? 'imported' : 'needs_translation',
         detectedLanguage: 'zh',
+        ...genderFields,
       });
     }
   }
@@ -191,6 +337,7 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
     validationErrors: warnings,
     warnings,
     count: canonicalSegments.length,
+    genderTagSummary,
   };
 }
 
@@ -232,14 +379,15 @@ function parseJsonContent(jsonInput, mode = GENERATION_MODES.FAST_OCR, options =
 
   const fileHasKhmer = parsedArray.some((item) => {
     if (!item || typeof item !== 'object') return false;
-    const text = String(
+    const rawItemText = String(
       item.khmerTranslatedText ?? item.khmerText ?? item.khmer ??
       item.originalChineseText ?? item.chineseText ?? item.text ?? item.originalText ?? item.content ?? ''
     );
-    return isKhmerText(text);
+    return isKhmerText(extractLeadingGenderTag(rawItemText).text);
   });
 
   const rawSegments = [];
+  const genderTagSummary = { totalTagged: 0, femaleCount: 0, maleCount: 0, mixedCount: 0 };
   for (let i = 0; i < parsedArray.length; i++) {
     const item = parsedArray[i];
     if (!item || typeof item !== 'object') continue;
@@ -248,15 +396,29 @@ function parseJsonContent(jsonInput, mode = GENERATION_MODES.FAST_OCR, options =
     let endSec = parseTimeToSeconds(item.endSec ?? item.endTime ?? item.end ?? item.to, startSec + 2.0);
     if (endSec <= startSec) endSec = startSec + 1.5;
 
-    const text = String(
+    const rawItemText = String(
       item.khmerTranslatedText ?? item.khmerText ?? item.khmer ??
       item.originalChineseText ?? item.chineseText ?? item.text ?? item.originalText ?? item.content ?? ''
     ).trim();
+    const tagInfo = extractLeadingGenderTag(rawItemText);
+    const text = tagInfo.text;
 
     if (!text) {
       warnings.push(`Item #${i + 1} skipped: empty text.`);
       continue;
     }
+
+    const hasExplicitItemGender = Boolean(
+      item.voiceGender === 'female' || item.voiceGender === 'male' ||
+      item.gender === 'female' || item.gender === 'male'
+    );
+    if (tagInfo.hasTag) {
+      genderTagSummary.totalTagged += 1;
+      if (tagInfo.gender === 'female') genderTagSummary.femaleCount += 1;
+      else if (tagInfo.gender === 'male') genderTagSummary.maleCount += 1;
+      else if (tagInfo.isMixed) genderTagSummary.mixedCount += 1;
+    }
+    const genderFields = hasExplicitItemGender ? {} : buildGenderTagSegmentFields(tagInfo);
 
     const hasKhmerField = Boolean(item.khmerTranslatedText || item.khmerText || item.khmer);
     const isKhmer = importMode === 'khmer_direct' ||
@@ -267,13 +429,15 @@ function parseJsonContent(jsonInput, mode = GENERATION_MODES.FAST_OCR, options =
     if (isKhmer) {
       rawSegments.push({
         ...item,
+        ...genderFields,
         startSec,
         endSec,
         khmerTranslatedText: text,
         khmerText: text,
         khmer: text,
-        originalChineseText: item.originalChineseText || item.chineseText || text,
-        chineseText: item.chineseText || text,
+        textKh: text,
+        originalChineseText: extractLeadingGenderTag(item.originalChineseText || item.chineseText || text).text || text,
+        chineseText: extractLeadingGenderTag(item.chineseText || text).text || text,
         text,
         source: 'external_json',
         translationStatus: 'translated',
@@ -283,6 +447,7 @@ function parseJsonContent(jsonInput, mode = GENERATION_MODES.FAST_OCR, options =
     } else {
       rawSegments.push({
         ...item,
+        ...genderFields,
         startSec,
         endSec,
         originalChineseText: text,
@@ -315,6 +480,7 @@ function parseJsonContent(jsonInput, mode = GENERATION_MODES.FAST_OCR, options =
     validationErrors: warnings,
     warnings,
     count: canonicalSegments.length,
+    genderTagSummary,
   };
 }
 
@@ -399,7 +565,7 @@ function splitSrtContentAcrossEpisodes(srtText = '', episodeRanges = []) {
     };
   }
 
-  const isKhmer = cues.some((c) => isKhmerText(c.text));
+  const isKhmer = cues.some((c) => isKhmerText(extractLeadingGenderTag(c.text).text));
   const slices = episodeRanges.map((range) => {
     const startSec = Number(range.startSec) || 0;
     const endSec = Number(range.endSec) > startSec ? Number(range.endSec) : startSec + (Number(range.durationSec) || 300);
@@ -446,6 +612,7 @@ function splitSrtContentAcrossEpisodes(srtText = '', episodeRanges = []) {
 
 module.exports = {
   isKhmerText,
+  extractLeadingGenderTag,
   parseSrtTimestamp,
   formatSrtTimestamp,
   parseSrtContent,

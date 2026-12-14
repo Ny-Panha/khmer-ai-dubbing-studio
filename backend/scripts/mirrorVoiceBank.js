@@ -48,6 +48,10 @@ async function mirrorVoiceBank({ bankDir = process.env.TTS_VOICE_BANK_DIR || DEF
       continue;
     }
     if (!metadata.text) continue;
+    if (metadata.skipAutoMirror === true) {
+      skipped++;
+      continue;
+    }
     const rate = "+0%";
     const pitch = !metadata.pitch || metadata.pitch === "default" ? "+0Hz" : metadata.pitch;
     if (await getCachedPhrase(metadata.text, oppositeVoiceId, rate, pitch, { bankDir })) {

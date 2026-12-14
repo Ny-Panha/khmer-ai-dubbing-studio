@@ -33,6 +33,7 @@ const { parseTimeToSec } = require("../models/timestampUtils");
 const { resolveInnerThoughtEffectConfig } = require("../models/segmentModel");
 const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
 const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText, getNonSpeechLabel } = require("../utils/translationQuality");
+const { extractLeadingGenderTag } = require("../utils/subtitleParser");
 const { stripPinyinDiacritics } = require("../utils/pinyinSpeakerUtils");
 const { emitStepProgress } = require("../utils/stepProgressEvents");
 const { parseMp3DurationFast } = require("../utils/mp3Duration");
@@ -413,6 +414,13 @@ function drainVoiceBankMirrorQueue() {
     voiceBankMirrorDeferredSince = 0;
     return;
   }
+  // Never steal Edge TTS provider slots while Step 2 batch episodes are actively generating.
+  // Mirroring automatically resumes as soon as all active batch jobs finish or stop.
+  if (activeTtsJobs.size > 0) {
+    voiceBankMirrorDeferredSince = 0;
+    scheduleVoiceBankMirrorDrain(1000);
+    return;
+  }
   const interactiveBusy = activeInteractiveSegmentRequests > 0 || edgeQueue.hasInteractiveWork();
   let effectiveLimit = VOICE_BANK_MIRROR_CONCURRENCY;
   if (interactiveBusy) {
@@ -480,8 +488,30 @@ function isVoiceBankAutoMirrorEnabled(env = process.env) {
   return String(env.TTS_VOICE_BANK_MIRROR_BOTH ?? "true").trim().toLowerCase() !== "false";
 }
 
+/**
+ * Smart Mirror Policy:
+ * - High/medium-confidence CSV or SRT gender-tagged cues already have verified gender -> run 1 voice only (skip opposite mirror).
+ * - Low-confidence / mixed / unverified CSV or SRT cues -> mirror opposite voice in background for instant <50ms switching.
+ * - Non-CSV/SRT cues (standard AI/OCR pipeline) keep normal auto-mirror behavior.
+ */
+function shouldAutoMirrorSegment(segment = null) {
+  if (!segment || typeof segment !== "object") return true;
+  const src = String(segment.voiceAssignmentSource || segment.speakerSource || "").trim().toLowerCase();
+  const isExplicitGenderImport = src === "csv_gender_import" || src === "srt_gender_tag";
+  if (!isExplicitGenderImport) return true;
+
+  const confLevel = String(segment.csvConfidenceLevel || "").trim().toLowerCase();
+  return Boolean(
+    confLevel === "low" ||
+    segment.hasMultipleSpeakers === true ||
+    segment.unverifiedSpeaker === true ||
+    segment.speakerStatus === "review_needed"
+  );
+}
+
 function scheduleVoiceBankMirror(text, voiceId, pitch, options = {}) {
   if (!isVoiceBankAutoMirrorEnabled()) return;
+  if (options.segment && !shouldAutoMirrorSegment(options.segment)) return;
   queueVoiceBankMirror(text, voiceId, pitch, options).catch((error) => {
     const oppositeVoice = getOppositeVoiceId(voiceId);
     console.warn(`[VoiceBank] mirror failed (${oppositeVoice}): ${error.message}`);
@@ -507,6 +537,7 @@ function getEpisodeVoiceBankMirrorStatus(segments = [], { bankDir = null } = {})
 
   for (const seg of safeSegments) {
     if (!seg || shouldSkipNonSpeechTts(seg)) continue;
+    if (!shouldAutoMirrorSegment(seg)) continue;
     const rawText = String(seg.khmerText || seg.khmerTranslatedText || seg.khmer || seg.textKh || seg.text || "").trim();
     if (!rawText) continue;
     const textToSpeak = cleanTextForTts(rawText);
@@ -960,6 +991,98 @@ function resolveKhmerVoice(requestedVoice, gender = "male") {
     : "km-KH-PisethNeural";
 }
 
+const KHMER_WORD_SEGMENTER = (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function")
+  ? new Intl.Segmenter("km", { granularity: "word" })
+  : null;
+
+const KHMER_MULTI_WORD_REPEAT_PHRASES = [
+  "មិនអីទេ", "អត់អីទេ",
+  "បានហើយ", "ដឹងហើយ", "យល់ហើយ", "ទៅហើយ", "មកហើយ", "ចប់ហើយ", "គ្រប់ហើយ", "ល្មមហើយ",
+  "ឈប់សិន", "ចាំសិន", "ចាំបន្តិច", "ទៅមុន", "មកនេះ",
+  "មួយកន្លែង", "មួយជំហាន", "មួយម៉ាត់", "មួយពាក្យ", "មួយគ្រាប់",
+  "មួយថ្ងៃ", "មួយយប់", "មួយខែ", "មួយឆ្នាំ", "មួយដង", "មួយលើក", "មួយពេល",
+];
+
+// High-frequency plural/reduplicated nouns & pronouns that ICU may fuse with a preceding verb/modifier
+// (e.g. "មើលកូនៗ" -> ICU segments "មើលកូន" as one compound; repeating only "កូន" gives "មើលកូនកូន").
+const KHMER_REDUPLICATION_COMPOUND_SUFFIXES = [
+  "ម្នាក់", "ក្មេង", "កូន", "ប្អូន", "ស្រី", "ប្រុស", "បង",
+];
+
+/**
+ * TTS-only expansion of the Khmer repetition sign "ៗ" (លេខទោ / U+17D7).
+ * Microsoft Edge Khmer Neural TTS ignores "ៗ" completely (e.g. "មកៗ" is spoken once as "មក").
+ * Expanding "មកៗ" -> "មកមក" (only for TTS, never mutating stored subtitles) ensures Edge TTS
+ * pronounces the repeated word/phrase twice cleanly and naturally.
+ */
+function expandKhmerRepetitionSign(text = "") {
+  if (!text || typeof text !== "string" || !text.includes("ៗ")) return String(text || "");
+
+  let out = "";
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const idx = text.indexOf("ៗ", cursor);
+    if (idx === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+
+    out += text.slice(cursor, idx);
+    const trimmedOut = out.replace(/[ \t]+$/, "");
+    let repeatUnit = "";
+    let joinWithSpace = false;
+
+    // 1. Known multi-word Khmer clause/phrase reduplications (e.g. "បានហើយៗ" -> "បានហើយ បានហើយ")
+    for (const phrase of KHMER_MULTI_WORD_REPEAT_PHRASES) {
+      if (trimmedOut.endsWith(phrase)) {
+        repeatUnit = phrase;
+        joinWithSpace = true;
+        break;
+      }
+    }
+
+    // 2. Single-word reduplication using ICU Khmer word segmentation on the contiguous Khmer run
+    if (!repeatUnit) {
+      const khRunMatch = trimmedOut.match(/([\u1780-\u17D3\u17DD]+)$/);
+      if (khRunMatch) {
+        const khRun = khRunMatch[1];
+        if (KHMER_WORD_SEGMENTER) {
+          const parts = [];
+          for (const seg of KHMER_WORD_SEGMENTER.segment(khRun)) {
+            if (seg.segment) parts.push(seg.segment);
+          }
+          repeatUnit = parts.length > 0 ? parts[parts.length - 1] : khRun;
+          for (const suffix of KHMER_REDUPLICATION_COMPOUND_SUFFIXES) {
+            if (repeatUnit.length > suffix.length && repeatUnit.endsWith(suffix)) {
+              repeatUnit = suffix;
+              break;
+            }
+          }
+        } else {
+          // Fallback if Intl.Segmenter is unavailable: repeat trailing Khmer syllable/cluster
+          const sylMatch = khRun.match(/([\u1780-\u17B3](?:\u17D2[\u1780-\u17B3])*[\u17B4-\u17D3\u17DD]*(?:[\u1780-\u17B3][\u17B4-\u17D3\u17DD]*)?)$/);
+          repeatUnit = sylMatch ? sylMatch[1] : khRun;
+        }
+      }
+    }
+
+    let endIdx = idx + 1;
+    while (endIdx < text.length && text[endIdx] === "ៗ") endIdx += 1;
+    const repeatCount = Math.min(2, endIdx - idx);
+
+    if (repeatUnit) {
+      for (let r = 0; r < repeatCount; r += 1) {
+        out += joinWithSpace ? ` ${repeatUnit}` : repeatUnit;
+      }
+    }
+
+    cursor = endIdx;
+  }
+
+  return out;
+}
+
 /**
  * ធ្វើ Normalization លើសូរអក្សរឡាតាំងដែល AI Edge TTS ច្រើនបញ្ចេញសូរខុស
  * ឧ. "កម្រិត A" -> "កម្រិត អា" (ជំនួសសូរអង់គ្លេស /eɪ/ "អេ" ដែលស្តាប់ទៅច្រឡំនឹង "អេស/S")
@@ -967,7 +1090,7 @@ function resolveKhmerVoice(requestedVoice, gender = "male") {
 function normalizePhoneticsForTts(text = "") {
   if (!text || typeof text !== "string") return "";
 
-  let result = text;
+  let result = expandKhmerRepetitionSign(text);
 
   // TTS-only pronunciation repair for final question particle "ឬ".
   // Do not change the stored subtitle, internal alternatives, or non-question text.
@@ -1012,7 +1135,8 @@ function normalizePhoneticsForTts(text = "") {
  * - ដកឃ្លា ១ ចន្លោះរវាងអក្សរខ្មែរ និងអក្សរឡាតាំង (ឧ. បន្ថែមWeChatខ្ញុំ -> បន្ថែម WeChat ខ្ញុំ)
  */
 function cleanTextForTts(text = "") {
-  const phoneticallyNormalized = normalizePhoneticsForTts(String(text));
+  const withoutGenderTag = extractLeadingGenderTag(String(text)).text;
+  const phoneticallyNormalized = normalizePhoneticsForTts(withoutGenderTag);
   return stripPinyinDiacritics(phoneticallyNormalized)
     .normalize("NFC")
     .replace(/([A-Za-z])([\u1780-\u17D3\u17DD\u17E0-\u17E9])/g, "$1 $2")
@@ -1135,13 +1259,45 @@ let edgeTtsRateLimitCooldownUntil = 0;
 let msEdgeRateLimitCooldownUntil = 0;
 let msEdgeConsecutiveFailures = 0;
 let edgeRateLimitStreak = 0;
+const EDGE_QUEUE_DYNAMIC_MAX_CAP = 6;
+let currentBatchEpisodeConcurrencyTarget = 0;
+
+function computeDesiredEdgeProviderSlots(episodeConcurrency = 0, activeJobsCount = 0) {
+  const baseDefault = getConfiguredTtsConcurrency();
+  const effectiveEps = Math.max(
+    Number(episodeConcurrency) || 0,
+    Number(activeJobsCount) || 0
+  );
+  if (effectiveEps <= 1) return baseDefault;
+  // Proportional safe slots for WARP/Edge TTS: 2 EP -> 3, 3 EP -> 4, 4 EP -> 5, 6 EP -> 6
+  const desired = effectiveEps >= 6 ? 6 : (effectiveEps + 1);
+  return Math.max(baseDefault, Math.min(EDGE_QUEUE_DYNAMIC_MAX_CAP, desired));
+}
+
 const edgeQueue = createTtsQueue({
   concurrency: getConfiguredTtsConcurrency(),
+  maxCap: EDGE_QUEUE_DYNAMIC_MAX_CAP,
+  maxPending: 64,
   interactiveWaitMs: 7000,
   isNetworkError: err => err?.code !== 'TTS_BUSY' && err?.code !== 'TTS_CANCELLED' && isTransientTtsError(err),
   getCooldownError: () => edgeTtsRateLimitCooldownUntil > Date.now() ? createEdgeCooldownError() : null,
   onTiming: ({ interactive, queueMs, providerMs, retryCount, active, limit, maxConcurrency }) => console.log(`[TTS timing] ${interactive ? 'single' : 'batch'} queue=${queueMs}ms provider=${providerMs}ms retry=${retryCount} active=${active} limit=${limit}/${maxConcurrency}`),
 });
+
+function syncEdgeQueueConcurrency() {
+  const targetSlots = activeTtsJobs.size > 0
+    ? computeDesiredEdgeProviderSlots(currentBatchEpisodeConcurrencyTarget, activeTtsJobs.size)
+    : getConfiguredTtsConcurrency();
+  return edgeQueue.setConcurrency(targetSlots);
+}
+
+function setBatchEpisodeConcurrencyTarget(episodeConcurrency) {
+  const parsed = Number(episodeConcurrency);
+  if (Number.isFinite(parsed) && parsed > 0) {
+    currentBatchEpisodeConcurrencyTarget = Math.max(1, Math.min(6, Math.floor(parsed)));
+  }
+  return syncEdgeQueueConcurrency();
+}
 
 function isEdgeTtsCliAvailable() {
   if (cachedEdgeTtsCliAvailable !== null) {
@@ -1491,12 +1647,48 @@ async function synthesizeEditedTextWithPython(text, voiceId, outputPath, rate, p
   }
 }
 
+const EDGE_RATE_LIMIT_EPISODE_PAUSE_MS = 30000;
+
+function isRateLimitOr503Error(err) {
+  if (!err) return false;
+  if (isRateLimit429Error(err)) return true;
+  const status = Number(err.status || err.statusCode || 0);
+  const code = String(err.code || "").toUpperCase();
+  if (status === 503 || code === "TTS_BUSY" || code === "TTS_RATE_LIMIT") return true;
+  const msg = String(err.message || err || "").toLowerCase();
+  return /\b503\b|service unavailable|too many requests|rate limit/i.test(msg);
+}
+
+function getRateLimitOr503Status(err) {
+  if (isRateLimit429Error(err) || String(err?.code || "").toUpperCase() === "TTS_RATE_LIMIT") return 429;
+  const status = Number(err?.status || err?.statusCode || 0);
+  if (status === 429 || status === 503) return status;
+  return 503;
+}
+
+function sleepAbortable(ms, signal) {
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (waitMs <= 0) return Promise.resolve(!signal?.aborted);
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, waitMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%", pitch = "+0Hz", options = {}) {
   const cleanText = cleanTextForTts(text);
   if (!cleanText) throw new Error("អត្ថបទសម្រាប់បង្កើតសំឡេងទទេ (Empty text)!");
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   const isBatch = options.batch === true;
-  const batchMaxTurns = isBatch ? 3 : 1;
+  const batchMaxTurns = isBatch ? 4 : 1;
   let turnText = cleanText;
   for (let turn = 1; turn <= batchMaxTurns; turn++) {
     try {
@@ -1513,10 +1705,27 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
       }, { interactive: !isBatch, signal: options.signal });
     } catch (err) {
       const code = String(err?.code || "").toUpperCase();
-      const is429 = Number(err?.status || err?.statusCode) === 429 || code === "TTS_RATE_LIMIT";
-      const canYieldRetry = isBatch && !is429 && turn < batchMaxTurns && !options.signal?.aborted &&
+      const is429Or503 = isRateLimitOr503Error(err);
+      if (isBatch && is429Or503) {
+        const status = getRateLimitOr503Status(err);
+        try {
+          options.onRateLimit?.({ status, err, pauseMs: EDGE_RATE_LIMIT_EPISODE_PAUSE_MS });
+        } catch (_) {}
+      }
+      const canRetryRateLimit = isBatch && is429Or503 && turn < batchMaxTurns && !options.signal?.aborted;
+      const canYieldRetry = isBatch && !is429Or503 && turn < batchMaxTurns && !options.signal?.aborted &&
         (code === "TTS_EMPTY_STREAM" || code === "TTS_TIMEOUT" || code === "ECONNRESET" || code === "ETIMEDOUT");
-      if (!canYieldRetry) throw err;
+      if (!canRetryRateLimit && !canYieldRetry) throw err;
+      if (canRetryRateLimit) {
+        const retryAfterMs = Math.max(0, Number(err?.retryAfterSec || 0) * 1000);
+        const cooldownRemainingMs = Math.max(0, edgeTtsRateLimitCooldownUntil - Date.now());
+        const expBackoffMs = Math.min(30000, 1500 * (2 ** (turn - 1))) + Math.floor(Math.random() * 400);
+        const waitMs = Math.min(35000, Math.max(expBackoffMs, retryAfterMs, cooldownRemainingMs));
+        console.warn(`[TTS] Edge TTS ${getRateLimitOr503Status(err)} on cue — backing off ${Math.round(waitMs / 1000)}s (turn ${turn}/${batchMaxTurns - 1})...`);
+        const ok = await sleepAbortable(waitMs, options.signal);
+        if (!ok) throw Object.assign(new Error("TTS request cancelled"), { code: "TTS_CANCELLED" });
+        continue;
+      }
       if (code === "TTS_EMPTY_STREAM") {
         if (!/[។!?？.,]$/u.test(turnText)) {
           turnText = turnText + "។";
@@ -1525,7 +1734,8 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
           if (stripped) turnText = stripped;
         }
       }
-      await new Promise((resolve) => setTimeout(resolve, turn === 1 ? 350 : 750));
+      const ok = await sleepAbortable(turn === 1 ? 350 : 750, options.signal);
+      if (!ok) throw Object.assign(new Error("TTS request cancelled"), { code: "TTS_CANCELLED" });
     }
   }
 }
@@ -1814,6 +2024,8 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
   const hasVerifiedStep1 = Boolean(
     segment.speakerStatus === "verified" ||
     segment.speakerVerified === true ||
+    segment.voiceAssignmentSource === "srt_gender_tag" ||
+    segment.voiceAssignmentSource === "csv_gender_import" ||
     segment.voiceAssignmentSource === "multimodal_verified" ||
     segment.voiceAssignmentSource === "series_glossary"
   );
@@ -2020,8 +2232,7 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
 
   if (
     !usedCache &&
-    !hasVerifiedNatural1x &&
-    options.forceRegen !== true &&
+    (!hasVerifiedNatural1x || options.forceRegen === true) &&
     options.bypassPhraseCache !== true &&
     (voiceId === "km-KH-PisethNeural" || voiceId === "km-KH-SreymomNeural")
   ) {
@@ -2037,7 +2248,9 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
       });
       if (restored) {
         voiceBankBaseHit = true;
-        scheduleVoiceBankMirror(textToSpeak, voiceId, pitchStr, options);
+        if (shouldAutoMirrorSegment(segment)) {
+          scheduleVoiceBankMirror(textToSpeak, voiceId, pitchStr, { ...options, segment });
+        }
         if (timing) {
           timing.voiceBankHit = true;
           timing.voiceBankHitMs = restored.elapsedMs;
@@ -2124,7 +2337,7 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
         verifyAudioFileProvenance(rawFilePath, natural1xExpected, { uploadsDir }).valid
       );
 
-      if (!options.forceRegen && !hasVerifiedThoughtBase) {
+      if ((!options.forceRegen || voiceBankBaseHit) && !hasVerifiedThoughtBase) {
         const natCheck = fs.existsSync(natural1xPath)
           ? verifyAudioFileProvenance(natural1xPath, natural1xExpected, { uploadsDir })
           : { valid: false };
@@ -2173,7 +2386,7 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
         }
       }
 
-      if (options.forceRegen || !hasVerifiedThoughtBase) {
+      if ((options.forceRegen && !voiceBankBaseHit) || !hasVerifiedThoughtBase) {
         // Always synthesize natural 1.0x speech (+0%) so exact speed is applied once via FFmpeg atempo (zero stacking/prosody drift)
         const synthMeta = {};
         const ttsStartMs = Date.now();
@@ -2231,6 +2444,7 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
           });
           if (thoughtTrimSucceeded) {
             try {
+              const allowAutoMirror = shouldAutoMirrorSegment(segment);
               const bankPath = await saveCachedPhrase({
                 sourcePath: rawFilePath,
                 text: textToSpeak,
@@ -2238,9 +2452,10 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
                 rate: "+0%",
                 pitch: pitchStr,
                 baseDurationSec: natThoughtDur,
+                ...(allowAutoMirror ? {} : { skipAutoMirror: true }),
                 ...(options.voiceBankDir ? { bankDir: options.voiceBankDir } : {}),
               });
-              if (bankPath) scheduleVoiceBankMirror(textToSpeak, voiceId, pitchStr, options);
+              if (bankPath && allowAutoMirror) scheduleVoiceBankMirror(textToSpeak, voiceId, pitchStr, { ...options, segment });
             } catch (error) {
               console.warn(`[VoiceBank] save failed; continuing without persistent cache (${error.message})`);
             }
@@ -2334,7 +2549,7 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
       let reusedNatural1x = false;
       let measuredNaturalDur = null;
       let combinedStretchRes = null;
-      if (!options.forceRegen) {
+      if (!options.forceRegen || voiceBankBaseHit) {
         const natCheck = fs.existsSync(natural1xPath)
           ? verifyAudioFileProvenance(natural1xPath, natural1xExpected, { uploadsDir })
           : { valid: false };
@@ -2342,6 +2557,9 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
           try {
             fs.copyFileSync(natural1xPath, outputPath);
             reusedNatural1x = true;
+            if (typeof natCheck.meta?.audioDurationSec === "number" && natCheck.meta.audioDurationSec > 0) {
+              measuredNaturalDur = natCheck.meta.audioDurationSec;
+            }
             actualVoiceId = natCheck.meta.actualVoiceId || voiceId;
             voiceMatchesRequested = actualVoiceId === voiceId;
             console.log(`[TTSService] ⚡ Reused verified natural 1.0x base speech for segment #${segment.id} (${fileName})`);
@@ -2472,6 +2690,7 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
           });
           if (trimSucceeded) {
             try {
+              const allowAutoMirror = shouldAutoMirrorSegment(segment);
               const bankPath = await saveCachedPhrase({
                 sourcePath: natSourceForCache,
                 text: textToSpeak,
@@ -2479,9 +2698,10 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
                 rate: "+0%",
                 pitch: pitchStr,
                 baseDurationSec: natOutDur,
+                ...(allowAutoMirror ? {} : { skipAutoMirror: true }),
                 ...(options.voiceBankDir ? { bankDir: options.voiceBankDir } : {}),
               });
-              if (bankPath) scheduleVoiceBankMirror(textToSpeak, voiceId, pitchStr, options);
+              if (bankPath && allowAutoMirror) scheduleVoiceBankMirror(textToSpeak, voiceId, pitchStr, { ...options, segment });
             } catch (error) {
               console.warn(`[VoiceBank] save failed; continuing without persistent cache (${error.message})`);
             }
@@ -3035,6 +3255,9 @@ const activeTtsJobs = new Map();
 function publishTtsProgress(jobState, status = 'running') {
   if (!jobState?.seriesId || !jobState?.episodeId) return;
   const stage = jobState.stage || 'synthesizing';
+  const now = Date.now();
+  const pauseUntil = Number(jobState.rateLimitPauseUntil || 0);
+  const rateLimited = pauseUntil > now;
   emitStepProgress({
     seriesId: jobState.seriesId,
     episodeId: jobState.episodeId,
@@ -3047,6 +3270,11 @@ function publishTtsProgress(jobState, status = 'running') {
       ? 98
       : (jobState.total > 0 ? Math.min(99, Math.round((jobState.completed / jobState.total) * 100)) : 0),
     message: stage === 'syncing' ? 'Master audio sync' : 'Generating voice',
+    ...(rateLimited ? {
+      rateLimited: true,
+      rateLimitStatus: jobState.rateLimitStatus || 429,
+      rateLimitPauseUntil: pauseUntil,
+    } : {}),
   });
 }
 
@@ -3084,6 +3312,13 @@ function cancelTtsJob(targetKey = null) {
         activeTtsJobs.delete(key);
         count++;
       }
+    }
+  }
+  if (activeTtsJobs.size === 0) {
+    currentBatchEpisodeConcurrencyTarget = 0;
+    syncEdgeQueueConcurrency();
+    if (voiceBankMirrorQueue.length > 0) {
+      scheduleVoiceBankMirrorDrain(300);
     }
   }
   return { cancelled: true, count };
@@ -3139,6 +3374,16 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     lastFile: null,
     stage: 'synthesizing',
     startedAt: Date.now(),
+    rateLimitedAt: 0,
+    rateLimitStatus: null,
+    rateLimitPauseUntil: 0,
+  };
+  const markJobRateLimited = (status = 429, pauseMs = EDGE_RATE_LIMIT_EPISODE_PAUSE_MS) => {
+    const now = Date.now();
+    jobState.rateLimitedAt = now;
+    jobState.rateLimitStatus = status;
+    jobState.rateLimitPauseUntil = Math.max(jobState.rateLimitPauseUntil || 0, now + Math.max(1000, Number(pauseMs) || EDGE_RATE_LIMIT_EPISODE_PAUSE_MS));
+    publishTtsProgress(jobState);
   };
   if (options.signal) {
     if (options.signal.aborted) {
@@ -3148,6 +3393,10 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     }
   }
   activeTtsJobs.set(jobKey, jobState);
+  if (Number.isFinite(Number(options.episodeConcurrency)) && Number(options.episodeConcurrency) > 0) {
+    currentBatchEpisodeConcurrencyTarget = Math.max(1, Math.min(6, Math.floor(Number(options.episodeConcurrency))));
+  }
+  syncEdgeQueueConcurrency();
   publishTtsProgress(jobState);
 
   // Fast pre-filter: empty/placeholder text handled immediately in 0ms
@@ -3196,15 +3445,19 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
   publishTtsProgress(jobState);
 
   // Keep 1 provider slot reserved for interactive UI clicks (voice switch / edit regen)
-  // whenever maxConcurrency > 1, so long batch runs never starve single-clip edits.
+  // whenever maxConcurrency > 1, and cap per-episode worker fanout at 2 when multiple
+  // episodes run concurrently so all active episodes progress smoothly in parallel.
   const userRequestedConcurrency = Number(options.concurrency);
-  const maxBatchSlots = edgeQueue.stats().maxConcurrency > 1
-    ? Math.max(1, edgeQueue.stats().maxConcurrency - 1)
-    : 1;
-  const baseConcurrency = Math.min(maxBatchSlots,
+  const queueMax = edgeQueue.stats().maxConcurrency;
+  const maxBatchSlots = queueMax > 1 ? Math.max(1, queueMax - 1) : 1;
+  const multiEpPerEpisodeCap = Math.max(activeTtsJobs.size, currentBatchEpisodeConcurrencyTarget) > 1 ? 2 : maxBatchSlots;
+  const baseConcurrency = Math.min(
+    maxBatchSlots,
+    multiEpPerEpisodeCap,
     Number.isFinite(userRequestedConcurrency) && userRequestedConcurrency > 0
       ? Math.max(1, Math.min(12, Math.floor(userRequestedConcurrency)))
-      : maxBatchSlots);
+      : maxBatchSlots
+  );
   // The shared queue owns all upstream concurrency/backoff. Workers may still
   // perform cache lookup and local audio processing in parallel.
 
@@ -3283,12 +3536,53 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
         perSegOptionsByIdx.set(idx, perSegOptions);
 
         const segTiming = options._batchTiming ? { trimMs: 0, autoStretchMs: 0, sharedCacheHit: false } : null;
-        results[idx] = await generateFn(seg, uploadsDir, {
-          ...perSegOptions,
-          signal: jobController.signal,
-          batch: true,
-          ...(segTiming ? { _timing: segTiming } : {}),
-        });
+        const maxCueRateLimitRetries = Number.isFinite(Number(options.maxCueRateLimitRetries))
+          ? Math.max(0, Math.floor(Number(options.maxCueRateLimitRetries)))
+          : 3;
+        const rateLimitBackoffBaseMs = Number.isFinite(Number(options.rateLimitBackoffBaseMs))
+          ? Math.max(0, Number(options.rateLimitBackoffBaseMs))
+          : 1500;
+        let cueResult = null;
+        for (let cueAttempt = 0; cueAttempt <= maxCueRateLimitRetries; cueAttempt++) {
+          try {
+            cueResult = await generateFn(seg, uploadsDir, {
+              ...perSegOptions,
+              signal: jobController.signal,
+              batch: true,
+              onRateLimit: ({ status, pauseMs } = {}) => {
+                markJobRateLimited(status || 429, pauseMs || EDGE_RATE_LIMIT_EPISODE_PAUSE_MS);
+                try { options.onRateLimit?.({ status: status || 429, pauseMs: pauseMs || EDGE_RATE_LIMIT_EPISODE_PAUSE_MS, segmentId: seg.id || idx + 1 }); } catch (_) {}
+              },
+              ...(segTiming ? { _timing: segTiming } : {}),
+            });
+            break;
+          } catch (cueErr) {
+            if (jobState.aborted || jobController.signal.aborted || cueErr?.code === "TTS_CANCELLED" || cueErr?.name === "AbortError") {
+              throw cueErr;
+            }
+            if (isRateLimitOr503Error(cueErr)) {
+              const status = getRateLimitOr503Status(cueErr);
+              markJobRateLimited(status, EDGE_RATE_LIMIT_EPISODE_PAUSE_MS);
+              try { options.onRateLimit?.({ status, pauseMs: EDGE_RATE_LIMIT_EPISODE_PAUSE_MS, segmentId: seg.id || idx + 1 }); } catch (_) {}
+              if (cueAttempt < maxCueRateLimitRetries) {
+                const retryAfterMs = Number.isFinite(Number(options.rateLimitBackoffBaseMs))
+                  ? 0
+                  : Math.max(0, Number(cueErr?.retryAfterSec || 0) * 1000);
+                const cooldownMs = Number.isFinite(Number(options.rateLimitBackoffBaseMs))
+                  ? 0
+                  : Math.max(0, edgeTtsRateLimitCooldownUntil - Date.now());
+                const expMs = rateLimitBackoffBaseMs * (2 ** cueAttempt);
+                const waitMs = Math.min(35000, Math.max(expMs, retryAfterMs, cooldownMs));
+                console.warn(`[TTSService] ⏳ Edge TTS ${status} on Seg #${seg.id || idx + 1} — retrying cue (${cueAttempt + 1}/${maxCueRateLimitRetries}) in ${waitMs}ms...`);
+                const ok = await sleepAbortable(waitMs, jobController.signal);
+                if (!ok) throw Object.assign(new Error("TTS request cancelled"), { code: "TTS_CANCELLED" });
+                continue;
+              }
+            }
+            throw cueErr;
+          }
+        }
+        results[idx] = cueResult;
         if (options._batchTiming && segTiming) {
           options._batchTiming.trimMs += segTiming.trimMs || 0;
           options._batchTiming.autoStretchMs += segTiming.autoStretchMs || 0;
@@ -3351,29 +3645,47 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
       await Promise.all(workers);
     }
 
-    // Sequential low-pressure rescue pass for isolated transient network/1006 drops
+    // Sequential low-pressure rescue pass for isolated transient network/1006/429/503 drops
     const transientFailedIndices = !options.generateSingleFn && !jobState.aborted && !options.signal?.aborted
       ? pendingIndices.filter((i) => (
           results[i]?._failed &&
-          /1006|TTS_EMPTY_STREAM|TTS_TIMEOUT|timed out|ECONNRESET|ETIMEDOUT|connection closed/i.test(String(results[i]?.error || ""))
+          /1006|429|503|TTS_EMPTY_STREAM|TTS_TIMEOUT|TTS_RATE_LIMIT|TTS_BUSY|rate limit|service unavailable|timed out|ECONNRESET|ETIMEDOUT|connection closed/i.test(String(results[i]?.error || ""))
         ))
       : [];
-    if (transientFailedIndices.length > 0 && transientFailedIndices.length <= 15 && edgeTtsRateLimitCooldownUntil <= Date.now()) {
-      console.warn(`[TTSService] 🔁 Sequential rescue pass (concurrency=1) for ${transientFailedIndices.length} transient failed segment(s)...`);
-      for (const idx of transientFailedIndices) {
-        if (jobState.aborted || options.signal?.aborted || edgeTtsRateLimitCooldownUntil > Date.now()) break;
-        await new Promise((resolve) => setTimeout(resolve, 750));
-        if (jobState.aborted || options.signal?.aborted) break;
-        const seg = segments[idx];
-        const savedOpts = perSegOptionsByIdx.get(idx) || { ...options, sharedAudioPaths };
-        try {
-          const recovered = await generateSingleSegmentAudio(seg, uploadsDir, { ...savedOpts, signal: jobController.signal, batch: true, forceRegen: true });
-          results[idx] = recovered;
-          jobState.failed = Math.max(0, jobState.failed - 1);
-          console.log(`[TTSService] ✅ Sequential rescue recovered Seg #${seg.id || idx + 1}`);
-        } catch (rescueErr) {
-          results[idx] = { ...results[idx], error: rescueErr.message };
-          console.warn(`[TTSService] ⚠️ Sequential rescue still failed Seg #${seg.id || idx + 1}: ${rescueErr.message}`);
+    if (transientFailedIndices.length > 0 && transientFailedIndices.length <= 15) {
+      if (edgeTtsRateLimitCooldownUntil > Date.now()) {
+        const cooldownWaitMs = Math.min(35000, edgeTtsRateLimitCooldownUntil - Date.now() + 250);
+        console.warn(`[TTSService] ⏸️ Waiting ${Math.round(cooldownWaitMs / 1000)}s for Edge TTS cooldown before rescuing ${transientFailedIndices.length} failed cue(s)...`);
+        await sleepAbortable(cooldownWaitMs, jobController.signal);
+      }
+      if (!jobState.aborted && !options.signal?.aborted) {
+        console.warn(`[TTSService] 🔁 Sequential rescue pass (concurrency=1) for ${transientFailedIndices.length} transient/429/503 failed segment(s)...`);
+        for (const idx of transientFailedIndices) {
+          if (jobState.aborted || options.signal?.aborted) break;
+          if (edgeTtsRateLimitCooldownUntil > Date.now()) {
+            const extraWait = Math.min(35000, edgeTtsRateLimitCooldownUntil - Date.now() + 250);
+            const okWait = await sleepAbortable(extraWait, jobController.signal);
+            if (!okWait) break;
+          }
+          const okDelay = await sleepAbortable(750, jobController.signal);
+          if (!okDelay || jobState.aborted || options.signal?.aborted) break;
+          const seg = segments[idx];
+          const savedOpts = perSegOptionsByIdx.get(idx) || { ...options, sharedAudioPaths };
+          try {
+            const recovered = await generateSingleSegmentAudio(seg, uploadsDir, {
+              ...savedOpts,
+              signal: jobController.signal,
+              batch: true,
+              forceRegen: true,
+              onRateLimit: ({ status, pauseMs } = {}) => markJobRateLimited(status || 429, pauseMs || EDGE_RATE_LIMIT_EPISODE_PAUSE_MS),
+            });
+            results[idx] = recovered;
+            jobState.failed = Math.max(0, jobState.failed - 1);
+            console.log(`[TTSService] ✅ Sequential rescue recovered Seg #${seg.id || idx + 1}`);
+          } catch (rescueErr) {
+            results[idx] = { ...results[idx], error: rescueErr.message };
+            console.warn(`[TTSService] ⚠️ Sequential rescue still failed Seg #${seg.id || idx + 1}: ${rescueErr.message}`);
+          }
         }
       }
     }
@@ -3383,6 +3695,15 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     }
     if (activeTtsJobs.get(jobKey) === jobState) {
       activeTtsJobs.delete(jobKey);
+    }
+    if (activeTtsJobs.size === 0) {
+      currentBatchEpisodeConcurrencyTarget = 0;
+      syncEdgeQueueConcurrency();
+      if (voiceBankMirrorQueue.length > 0) {
+        scheduleVoiceBankMirrorDrain(300);
+      }
+    } else {
+      syncEdgeQueueConcurrency();
     }
   }
 
@@ -3416,6 +3737,9 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
     activeConcurrency: Math.min(baseConcurrency, edgeQueue.stats().limit),
     configuredConcurrency: baseConcurrency,
     availableProviders: getAvailableTtsProviders(),
+    rateLimitDetected: Boolean(jobState.rateLimitedAt > 0),
+    rateLimitStatus: jobState.rateLimitStatus || null,
+    rateLimitPauseUntil: jobState.rateLimitPauseUntil || 0,
   };
 
   if (failedCount > 0) {
@@ -3555,12 +3879,14 @@ module.exports = {
   getSupportedVoices,
   validateVoiceId,
   resolveKhmerVoice,
+  expandKhmerRepetitionSign,
   cleanTextForTts,
   isPlaceholderOrEmptyTtsText,
   speedToEdgeRate,
   resolveSegmentSpeed,
   isTransientTtsError,
   isRateLimit429Error,
+  isRateLimitOr503Error,
   isEdgeTtsCliAvailable,
   getAvailableTtsProviders,
   pickAttemptRetryError,
@@ -3583,10 +3909,13 @@ module.exports = {
   cleanupTempFile,
   synthesizeWithEdgeNeural,
   VOICE_BANK_MIRROR_CONCURRENCY,
+  shouldAutoMirrorSegment,
   queueVoiceBankMirror,
   resumePersistedVoiceBankMirrors,
   getEpisodeVoiceBankMirrorStatus,
   getVoiceBankMirrorQueueStats,
+  computeDesiredEdgeProviderSlots,
+  setBatchEpisodeConcurrencyTarget,
   isVoiceBankAutoMirrorEnabled,
   synthesizeInteractiveEdge,
   synthesizeInteractivePreferred,

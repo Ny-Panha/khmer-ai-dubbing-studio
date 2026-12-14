@@ -235,6 +235,7 @@ async function executeBatchSynthesisPipeline(params) {
   const batchTiming = { trimMs: 0, autoStretchMs: 0, sharedCacheHits: 0 };
   let updatedSegments = await generateBatchSegmentsAudio(segments, audioDir, {
     concurrency: reqBody.concurrency ?? getConfiguredTtsConcurrency(),
+    episodeConcurrency: reqBody.episodeConcurrency,
     autoStretch: ctx.autoStretch,
     maxSpeed: ctx.maxSpeed,
     speed: ctx.hasBodySpeed ? ctx.rawBodySpeed : undefined,
@@ -285,6 +286,7 @@ async function executeBatchSynthesisPipeline(params) {
         updatedSegments, fullAudioPath, relAudioUrl: params.relAudioUrl, dirCtx, forceRegen: ctx.forceRegen,
         hasAnyFailures: failedSegments.length > 0, newlySynthesizedCount, reusedCount, batchKey, totalCount: segments.length,
       });
+  const ttsTelemetry = updatedSegments?.telemetry || null;
   const phaseTiming = {
     ttsBatchMs,
     trimMs: batchTiming.trimMs,
@@ -293,6 +295,9 @@ async function executeBatchSynthesisPipeline(params) {
     autoShortenMs,
     persistMs,
     masterMergeMs: syncRes.masterAudioMergeMs || 0,
+    rateLimitDetected: Boolean(ttsTelemetry?.rateLimitDetected),
+    rateLimitStatus: ttsTelemetry?.rateLimitStatus || null,
+    rateLimitPauseUntil: ttsTelemetry?.rateLimitPauseUntil || 0,
   };
   console.log(`[TTS Batch Timing] ${cleanSeries}/${cleanEpisode || dirCtx.cleanName}: ttsBatch=${ttsBatchMs}ms (trim=${batchTiming.trimMs}ms, autoStretch=${batchTiming.autoStretchMs}ms, sharedCacheHits=${batchTiming.sharedCacheHits}), autoShorten=${autoShortenMs}ms, persist=${persistMs}ms, masterMerge=${phaseTiming.masterMergeMs}ms`);
   return { updatedSegments, failedSegments, newlySynthesizedCount, reusedCount, syncRes, phaseTiming };
@@ -332,6 +337,9 @@ function buildFinalBatchResponse(params) {
       skippedEmptyCount: summary.skippedEmptyCount,
       masterAudioSignature: syncRes.currentMasterSig,
       masterMergeSkipped: Boolean(syncRes.narrationSynced && syncRes.masterAudioMergeMs === 0),
+      rateLimitDetected: Boolean(params.phaseTiming?.rateLimitDetected),
+      rateLimitStatus: params.phaseTiming?.rateLimitStatus || null,
+      rateLimitPauseUntil: params.phaseTiming?.rateLimitPauseUntil || 0,
     },
   };
 }

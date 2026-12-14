@@ -1411,10 +1411,15 @@ function createWebAppServer({
           if (method === 'POST' && pathname === '/api/webapp/admin/vip/remove') {
             const body = await readJsonBody(req);
             const target = String(body.userId || body.target || '').trim();
-            const mode = body.mode === 'reduce' ? 'reduce' : 'revoke';
+            const mode = body.mode === 'reduce'
+              ? 'reduce'
+              : body.mode === 'purge'
+                ? 'purge'
+                : 'revoke';
             const reduceDays = mode === 'reduce' ? Number.parseInt(String(body.days || ''), 10) : 0;
             const kickFromGroup = Boolean(body.kickFromGroup);
             const notifyUser = Boolean(body.notifyUser);
+            const removePayments = mode === 'purge' ? body.removePayments !== false : Boolean(body.removePayments);
             const note = typeof body.note === 'string' ? body.note.trim().slice(0, 300) : '';
 
             if (!target) {
@@ -1432,6 +1437,82 @@ function createWebAppServer({
 
             const existing = resolved.user;
             const targetUserId = resolved.userId;
+
+            if (mode === 'purge') {
+              if (typeof db.deleteUserAndData !== 'function') {
+                return sendJson(res, 500, { ok: false, error: 'not_supported', message: 'Database មិនគាំទ្រការលុបទាំងស្រុងទេ' });
+              }
+
+              const existingPayments = typeof db.getPaymentsByUser === 'function'
+                ? db.getPaymentsByUser(targetUserId)
+                : [];
+              let computedRemovedApprovedUsd = 0;
+              for (const p of existingPayments) {
+                if (p && p.status === 'approved') {
+                  const amount = getFilteredPaymentAmount(p, effectiveUiConfig);
+                  if (Number.isFinite(amount) && amount > 0) {
+                    computedRemovedApprovedUsd += amount;
+                  }
+                }
+              }
+
+              const purgeResult = db.deleteUserAndData(targetUserId, {
+                removePayments,
+                removeActivityLogs: true
+              });
+
+              let kicked = false;
+              let kickError = null;
+              if (kickFromGroup && bot && vipChannelId) {
+                const kickRes = await kickAndUnbanExpiredUser({
+                  bot,
+                  vipChannelId,
+                  userId: targetUserId,
+                  logger
+                });
+                kicked = Boolean(kickRes.kicked);
+                kickError = kickRes.error || null;
+              }
+
+              let notified = false;
+              if (notifyUser && bot && typeof bot.sendMessage === 'function') {
+                try {
+                  await bot.sendMessage(
+                    targetUserId,
+                    `⚠️ <b>សមាជិកភាព VIP របស់អ្នកត្រូវបានដកចេញដោយ Admin។</b>\n` +
+                    `សូមទាក់ទង Admin ឬប្រើ /start ដើម្បីចុះឈ្មោះថ្មី!`,
+                    { parse_mode: 'HTML' }
+                  );
+                  notified = true;
+                } catch (dmErr) {
+                  logger.warn(`[WebApp] Could not DM purged userId=${targetUserId}: ${dmErr.message}`);
+                }
+              }
+
+              const removedUsd = Number(
+                (removePayments ? computedRemovedApprovedUsd : 0).toFixed(2)
+              );
+              logAdminActivity(db, {
+                type: 'purge_user',
+                actorId: tgUser.id,
+                actorName,
+                targetUserId,
+                targetName: existing.name || targetUserId,
+                summary: `លុបសមាជិក ${existing.name || targetUserId}${removePayments ? ` & ដកលុយ $${removedUsd.toFixed(2)}` : ''}${kicked ? ' & Kick' : ''}`
+              });
+
+              return sendJson(res, 200, {
+                ok: true,
+                mode: 'purge',
+                deletedUser: purgeResult.deletedUser,
+                removedPaymentsCount: purgeResult.removedPaymentsCount,
+                removedApprovedPaymentsCount: purgeResult.removedApprovedPaymentsCount,
+                removedApprovedUsd: removedUsd,
+                kicked,
+                kickError,
+                notified
+              });
+            }
 
             if (mode === 'reduce') {
               if (!Number.isFinite(reduceDays) || reduceDays < 1 || reduceDays > 3650) {

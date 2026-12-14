@@ -12,13 +12,19 @@ import {
 } from '../../components/dashboard/geminiRouteHelpers';
 import {
   STEP_STATUS,
+  VOICE_MAX_EPISODE_CONCURRENCY,
+  VOICE_RATE_LIMIT_PAUSE_MS,
+  readPersistedVoiceConcurrency,
+  writePersistedVoiceConcurrency,
   normalizeDubbingOptions,
   createStepResult,
   isTransientRunnerError,
+  isEdgeRateLimitOr503Error,
   isSystemicBackendDownError,
   resolveSequentialStepContinuation,
   resolveEpisodeConcurrency,
 } from './dubbingExecutionAdapter';
+import { createDynamicEpisodePool } from './dynamicEpisodePool';
 import {
   runSingleTranslate as runSingleTranslateExec,
   runSingleTextRepair as runSingleTextRepairExec,
@@ -63,6 +69,7 @@ function createStepState(seriesId = null) {
     totalEps: 0,
     queuedEpIds: [],
     activeEpIds: [],
+    rateLimitPausedUntil: 0,
     progress: 0,
     message: '',
   };
@@ -114,6 +121,9 @@ export function DubbingRunnerProvider({
 
   // { [seriesId]: { [stepType]: runnerState } }
   const [runnerStatesBySeries, setRunnerStatesBySeries] = useState({});
+  const [voiceConcurrency, setVoiceConcurrencyState] = useState(() => readPersistedVoiceConcurrency());
+  const voiceConcurrencyRef = useRef(voiceConcurrency);
+  voiceConcurrencyRef.current = voiceConcurrency;
   // { [seriesId]: { translate: { [epId]: stats }, compact: {}, demucs: {}, tts: {}, autofit: {} } }
   const [runnerLiveStatsBySeries, setRunnerLiveStatsBySeries] = useState({});
   // Composite `${seriesId}::${episodeId}` keys so identical episode ids in two folders never collide.
@@ -130,6 +140,29 @@ export function DubbingRunnerProvider({
   const claimJobToken = useCallback((seriesId, keyType, epId, token) => {
     if (!seriesId || !keyType || !epId || !token) return;
     jobTokenRegistryRef.current.set(`${seriesId}::${keyType}::${epId}`, token);
+  }, []);
+
+  const setVoiceConcurrency = useCallback((nextVal) => {
+    const normalized = writePersistedVoiceConcurrency(nextVal);
+    voiceConcurrencyRef.current = normalized;
+    setVoiceConcurrencyState(normalized);
+    let hasRunningVoice = false;
+    for (const entry of jobRegistryRef.current.values()) {
+      if ((entry?.stepType === 'voice' || entry?.stepType === 'autofit') && typeof entry.onConcurrencyChange === 'function') {
+        if (entry.stepType === 'voice') hasRunningVoice = true;
+        try {
+          entry.onConcurrencyChange(normalized);
+        } catch (_) {}
+      }
+    }
+    if (hasRunningVoice && typeof fetch === 'function') {
+      fetch('/api/tts/concurrency', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ episodeConcurrency: normalized }),
+      }).catch(() => {});
+    }
+    return normalized;
   }, []);
 
   /* ------------------------------------------------------------------ */
@@ -287,6 +320,7 @@ export function DubbingRunnerProvider({
       markEpisodeActive: (epId) => markEpisodeActiveForSeries(originSeriesId, epId),
       markEpisodeInactive: (epId) => markEpisodeInactiveForSeries(originSeriesId, epId),
       isBatchRun: Boolean(jobMeta?.isBatchRun),
+      onRateLimitDetected: typeof jobMeta?.onRateLimitDetected === 'function' ? jobMeta.onRateLimitDetected : null,
     };
   }, [activeSeries, refreshSeriesForOrigin, patchEpisodeForOrigin, refreshEpisodeForOrigin, updateRunnerStateForSeries, updateLiveStatsForSeries, markEpisodeActiveForSeries, markEpisodeInactiveForSeries]);
 
@@ -328,6 +362,7 @@ export function DubbingRunnerProvider({
         stepType,
         token: registration.token,
         isBatchRun: Boolean(execCtx?.isBatchRun),
+        onRateLimitDetected: execCtx?.onRateLimitDetected || null,
       }));
     } finally {
       unregisterSingleJob(originSeriesId, stepType, registration.token);
@@ -908,6 +943,7 @@ export function DubbingRunnerProvider({
       completedEpIds: [],
       failedEpIds: [],
       reviewEpIds: [],
+      rateLimitPausedUntil: 0,
       force: Boolean(options.force),
       fillMissing: isFillMissingRun,
       progress: 0,
@@ -922,26 +958,63 @@ export function DubbingRunnerProvider({
       let lastStepResult = null;
       let wasCancelled = false;
       if (stepType === 'voice' || stepType === 'autofit') {
-        let nextQueueIndex = 0;
-        let stopDispatching = false;
-        let workerError = null;
         let consecutiveBackendDown = 0;
-        const voiceWorker = async () => {
-          while (!controller.signal.aborted && !stopDispatching) {
-            const idx = nextQueueIndex;
-            if (idx >= queue.length) return;
-            nextQueueIndex += 1;
-            const currentEp = queue[idx];
+        const effectivePoolOptions =
+          (options?.episodeConcurrency === undefined || options?.episodeConcurrency === null || options?.episodeConcurrency === '')
+            ? { ...options, episodeConcurrency: voiceConcurrencyRef.current }
+            : options;
+        const initialConcurrency = resolveEpisodeConcurrency(stepType, effectivePoolOptions);
+        const sleepWithAbort = (ms) => new Promise((resolve) => {
+          if (controller.signal.aborted) { resolve(false); return; }
+          const onAbort = () => { clearTimeout(timer); resolve(false); };
+          const timer = setTimeout(() => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve(true);
+          }, ms);
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+        });
+
+        let pool = null;
+        const triggerRateLimitPause = ({ status = 429, pauseUntil = null, pauseMs = VOICE_RATE_LIMIT_PAUSE_MS, episodeId = null } = {}) => {
+          if (stepType !== 'voice' || controller.signal.aborted) return;
+          const until = pool?.pauseDispatch(pauseMs, pauseUntil);
+          if (until) {
+            const secs = Math.max(1, Math.ceil((until - Date.now()) / 1000));
+            console.warn(`[Episode Queue] ⏸️ Edge TTS ${status}${episodeId ? ` (${episodeId})` : ''} — pausing new episodes for ${secs}s while active cues retry with backoff.`);
+          }
+        };
+        const poolExecCtx = {
+          ...stepExecCtx,
+          ...(stepType === 'voice' ? { onRateLimitDetected: triggerRateLimitPause } : {}),
+        };
+
+        pool = createDynamicEpisodePool({
+          items: queue,
+          initialConcurrency,
+          minConcurrency: 1,
+          maxConcurrency: VOICE_MAX_EPISODE_CONCURRENCY,
+          signal: controller.signal,
+          onDispatchPauseChange: (pausedUntil) => {
+            if (stepType === 'voice') {
+              updateRunnerState({ rateLimitPausedUntil: pausedUntil || 0 });
+            }
+          },
+          worker: async (currentEp, idx, poolCtrl) => {
             activeEpIds.add(currentEp.id);
             markEpisodeActiveForSeries(targetSeriesId, currentEp.id);
             claimJobToken(targetSeriesId, stepType, currentEp.id, token);
             claimJobToken(targetSeriesId, liveStatsType, currentEp.id, token);
             refreshOwnEntry(currentEp);
+            const queuedIdsNow = queue.slice(poolCtrl.getNextQueueIndex()).map((ep) => ep.id);
             const entry = jobRegistryRef.current.get(registryKey);
             if (entry?.token === token) {
               entry.activeEpIds.add(currentEp.id);
-              entry.queuedEpIds = queue.slice(nextQueueIndex).map((ep) => ep.id);
+              entry.queuedEpIds = queuedIdsNow;
             }
+            console.log(
+              `%c[Episode Queue] 🚀 [${targetSeriesId} EP${currentEp.episodeNumber || currentEp.id}] Starting ${stepType.toUpperCase()} (Running ${activeEpIds.size}/${queue.length}, limit=${poolCtrl.getLimit()})...`,
+              'color: #f472b6; font-weight: bold;'
+            );
             updateRunnerState({
               seriesId: targetSeriesId,
               status: 'running',
@@ -949,49 +1022,61 @@ export function DubbingRunnerProvider({
               totalEps: queue.length,
               currentEpId: currentEp.id,
               activeEpIds: [...activeEpIds],
-              queuedEpIds: queue.slice(nextQueueIndex).map((ep) => ep.id),
+              queuedEpIds: queuedIdsNow,
               completedEpIds: [...completedEpIds],
               failedEpIds: [...failedEpIds],
               reviewEpIds: [...reviewEpIds],
               message: stepType === 'autofit'
                 ? `⚡ កំពុង Auto-Fit Speed EP${currentEp.episodeNumber || currentEp.id} (${idx + 1}/${queue.length})...`
-                : `កំពុងរត់ EP${currentEp.episodeNumber || currentEp.id} (${idx + 1}/${queue.length})...`,
+                : `កំពុងរត់ EP${currentEp.episodeNumber || currentEp.id} (Running ${activeEpIds.size}/${queue.length})...`,
             });
 
             try {
               let stepResult = null;
-              const maxTransientRetries = 2;
+              const maxTransientRetries = stepType === 'voice' ? 3 : 2;
               for (let attempt = 0; attempt <= maxTransientRetries; attempt++) {
                 try {
                   stepResult = stepType === 'voice'
-                    ? await runSingleVoice(currentEp, options, controller.signal, stepExecCtx)
-                    : await runSingleAutoFitSpeed(currentEp, options, controller.signal, stepExecCtx);
+                    ? await runSingleVoice(currentEp, { ...options, episodeConcurrency: poolCtrl.getLimit() }, controller.signal, poolExecCtx)
+                    : await runSingleAutoFitSpeed(currentEp, options, controller.signal, poolExecCtx);
                   if (stepResult?.jobId) refreshOwnEntry(currentEp, stepResult.jobId);
                   const errText = String(stepResult?.error?.message || stepResult?.error || '');
+                  const isRateLimit = stepType === 'voice' && isEdgeRateLimitOr503Error(errText);
+                  if (isRateLimit) {
+                    triggerRateLimitPause({ status: /\b503\b/i.test(errText) ? 503 : 429, episodeId: currentEp.id });
+                  }
                   if (
                     stepResult && !stepResult.success && !stepResult.skipped &&
-                    isTransientRunnerError(errText) &&
+                    (isTransientRunnerError(errText) || isRateLimit) &&
                     attempt < maxTransientRetries && !controller.signal.aborted
                   ) {
-                    console.warn(`[1-by-1 Runner] ⏳ [EP${currentEp.episodeNumber || currentEp.id}] Transient backend error (${errText}), retrying (${attempt + 1}/${maxTransientRetries})...`);
-                    await new Promise((resolve) => setTimeout(resolve, 2500 * (attempt + 1)));
+                    const backoffMs = isRateLimit ? Math.min(30000, 3000 * (2 ** attempt)) : 2500 * (attempt + 1);
+                    console.warn(`[1-by-1 Runner] ⏳ [EP${currentEp.episodeNumber || currentEp.id}] Transient backend error (${errText}), retrying (${attempt + 1}/${maxTransientRetries}) in ${backoffMs}ms...`);
+                    const okSleep = await sleepWithAbort(backoffMs);
+                    if (!okSleep) break;
                     continue;
                   }
                   break;
                 } catch (stepErr) {
                   const errMsg = String(stepErr?.message || '');
+                  const isRateLimit = stepType === 'voice' && isEdgeRateLimitOr503Error(stepErr);
+                  if (isRateLimit) {
+                    triggerRateLimitPause({ status: Number(stepErr?.status) === 503 ? 503 : 429, episodeId: currentEp.id });
+                  }
                   if (
-                    isTransientRunnerError(errMsg) &&
+                    (isTransientRunnerError(errMsg) || isRateLimit) &&
                     attempt < maxTransientRetries && !controller.signal.aborted
                   ) {
-                    console.warn(`[1-by-1 Runner] ⏳ [EP${currentEp.episodeNumber || currentEp.id}] Transient network exception (${errMsg}), retrying (${attempt + 1}/${maxTransientRetries})...`);
-                    await new Promise((resolve) => setTimeout(resolve, 2500 * (attempt + 1)));
+                    const backoffMs = isRateLimit ? Math.min(30000, 3000 * (2 ** attempt)) : 2500 * (attempt + 1);
+                    console.warn(`[1-by-1 Runner] ⏳ [EP${currentEp.episodeNumber || currentEp.id}] Transient network exception (${errMsg}), retrying (${attempt + 1}/${maxTransientRetries}) in ${backoffMs}ms...`);
+                    const okSleep = await sleepWithAbort(backoffMs);
+                    if (!okSleep) break;
                     continue;
                   }
-                  if (stepType === 'autofit' && !controller.signal.aborted) {
+                  if ((stepType === 'autofit' || (stepType === 'voice' && isRateLimit)) && !controller.signal.aborted) {
                     stepResult = createStepResult({
                       status: STEP_STATUS.FAILED,
-                      error: errMsg || 'autofit step failed',
+                      error: errMsg || `${stepType} step failed`,
                     });
                     break;
                   }
@@ -1000,8 +1085,10 @@ export function DubbingRunnerProvider({
               }
 
               lastStepResult = stepResult;
-              if (stepResult && !stepResult.success && !stepResult.skipped) {
-                const failedErrText = String(stepResult?.error?.message || stepResult?.error || '');
+              const failedErrText = stepResult && !stepResult.success && !stepResult.skipped
+                ? String(stepResult?.error?.message || stepResult?.error || '')
+                : '';
+              if (failedErrText) {
                 consecutiveBackendDown = isSystemicBackendDownError(failedErrText)
                   ? consecutiveBackendDown + 1
                   : 0;
@@ -1012,11 +1099,14 @@ export function DubbingRunnerProvider({
                 stepType,
                 stepResult,
                 controller.signal.aborted,
-                { consecutiveBackendDown }
+                {
+                  consecutiveBackendDown,
+                  continueTransientFailure: stepType === 'voice' && queue.length > 1 && isEdgeRateLimitOr503Error(failedErrText),
+                }
               );
               if (continuation === 'abort') {
                 wasCancelled = true;
-                stopDispatching = true;
+                poolCtrl.stop();
                 if (!controller.signal.aborted) controller.abort();
               } else if (continuation === 'continue_review') {
                 if (!reviewEpIds.includes(currentEp.id)) reviewEpIds.push(currentEp.id);
@@ -1036,16 +1126,17 @@ export function DubbingRunnerProvider({
                 markEpisodeInactiveForSeries(targetSeriesId, currentEp.id);
               }
               const remainingActiveIds = Array.from(activeEpIds);
+              const nextQueuedIds = queue.slice(poolCtrl.getNextQueueIndex()).map((ep) => ep.id);
               const entryAfterResult = jobRegistryRef.current.get(registryKey);
               if (entryAfterResult?.token === token) {
                 entryAfterResult.episodeId = remainingActiveIds[remainingActiveIds.length - 1] || null;
-                entryAfterResult.queuedEpIds = queue.slice(nextQueueIndex).map((ep) => ep.id);
+                entryAfterResult.queuedEpIds = nextQueuedIds;
               }
               updateRunnerState({
                 status: controller.signal.aborted ? 'idle' : 'running',
                 currentEpId: remainingActiveIds[remainingActiveIds.length - 1] || null,
                 activeEpIds: remainingActiveIds,
-                queuedEpIds: queue.slice(nextQueueIndex).map((ep) => ep.id),
+                queuedEpIds: nextQueuedIds,
                 completedEpIds: [...completedEpIds],
                 failedEpIds: [...failedEpIds],
                 reviewEpIds: [...reviewEpIds],
@@ -1055,39 +1146,59 @@ export function DubbingRunnerProvider({
                   console.warn('[1-by-1 Runner] Refresh after episode completion notice:', refErr?.message || refErr);
                 });
               }
-            } catch (err) {
-              workerError = workerError || err;
-              stopDispatching = true;
             } finally {
               if (activeEpIds.delete(currentEp.id)) {
                 markEpisodeInactiveForSeries(targetSeriesId, currentEp.id);
               }
               const entryAfterEpisode = jobRegistryRef.current.get(registryKey);
               const remainingActiveIds = Array.from(activeEpIds);
+              const nextQueuedIds = queue.slice(poolCtrl.getNextQueueIndex()).map((ep) => ep.id);
               if (entryAfterEpisode?.token === token) {
                 entryAfterEpisode.episodeId = remainingActiveIds[remainingActiveIds.length - 1] || null;
-                entryAfterEpisode.queuedEpIds = queue.slice(nextQueueIndex).map((ep) => ep.id);
+                entryAfterEpisode.queuedEpIds = nextQueuedIds;
               }
               updateRunnerState({
                 status: controller.signal.aborted ? 'idle' : 'running',
                 currentEpId: remainingActiveIds[remainingActiveIds.length - 1] || null,
                 activeEpIds: remainingActiveIds,
-                queuedEpIds: queue.slice(nextQueueIndex).map((ep) => ep.id),
+                queuedEpIds: nextQueuedIds,
                 completedEpIds: [...completedEpIds],
                 failedEpIds: [...failedEpIds],
                 reviewEpIds: [...reviewEpIds],
               });
             }
-          }
-        };
+          },
+        });
 
-        const concurrency = resolveEpisodeConcurrency(stepType, options);
-        await Promise.all(Array.from(
-          { length: Math.min(concurrency, queue.length) },
-          () => voiceWorker()
-        ));
-        if (workerError) throw workerError;
+        const registeredEntry = jobRegistryRef.current.get(registryKey);
+        if (registeredEntry?.token === token) {
+          registeredEntry.onConcurrencyChange = (nextVal) => pool.setConcurrency(nextVal);
+          if (stepType === 'voice') {
+            registeredEntry.pauseDispatch = (ms, until) => pool.pauseDispatch(ms, until);
+          }
+        }
+
+        await pool.run();
       }
+
+      const refreshWithTimeout = (epId, timeoutMs = 10000) => {
+        let timer = null;
+        return Promise.race([
+          Promise.resolve(refreshOriginEpisode(epId)).finally(() => {
+            if (timer) {
+              clearTimeout(timer);
+              timer = null;
+            }
+          }),
+          new Promise((resolve) => {
+            timer = setTimeout(() => {
+              timer = null;
+              console.warn(`[1-by-1 Runner] ⏱️ Episode refresh timed out after ${Math.round(timeoutMs / 1000)}s for ${epId}; continuing queue.`);
+              resolve(null);
+            }, timeoutMs);
+          }),
+        ]);
+      };
 
       let consecutiveBackendDown = 0;
       for (let idx = usesWorkers ? queue.length : 0; idx < queue.length; idx++) {
@@ -1222,21 +1333,6 @@ export function DubbingRunnerProvider({
             failedEpIds: [...failedEpIds],
             reviewEpIds: [...reviewEpIds],
           });
-  const refreshWithTimeout = (epId, timeoutMs = 10000) => {
-    let timer = null;
-    return Promise.race([
-      Promise.resolve(refreshOriginEpisode(epId)).finally(() => {
-        if (timer) clearTimeout(timer);
-      }),
-      new Promise((resolve) => {
-        timer = setTimeout(() => {
-          console.warn(`[1-by-1 Runner] ⏱️ Refresh timed out after ${timeoutMs}ms for ${epId}; advancing to next episode.`);
-          resolve(null);
-        }, timeoutMs);
-      }),
-    ]);
-  };
-
           await refreshWithTimeout(currentEp.id).catch((refErr) => {
             console.warn('[1-by-1 Runner] Refresh after review_needed notice:', refErr?.message || refErr);
           });
@@ -1257,10 +1353,7 @@ export function DubbingRunnerProvider({
             failedEpIds: [...failedEpIds],
             reviewEpIds: [...reviewEpIds],
           });
-          await Promise.race([
-            Promise.resolve(refreshOriginEpisode(currentEp.id)),
-            new Promise((resolve) => setTimeout(resolve, 10000)),
-          ]).catch((refErr) => {
+          await refreshWithTimeout(currentEp.id).catch((refErr) => {
             console.warn('[1-by-1 Runner] Refresh after episode failure notice:', refErr?.message || refErr);
           });
           continue;
@@ -1291,19 +1384,13 @@ export function DubbingRunnerProvider({
           failedEpIds: [...failedEpIds],
         });
 
-        await Promise.race([
-          Promise.resolve(refreshOriginEpisode(currentEp.id)),
-          new Promise((resolve) => setTimeout(() => {
-            console.warn(`[1-by-1 Runner] ⏱️ Episode refresh timed out after 10s for ${currentEp.id}; continuing queue.`);
-            resolve(null);
-          }, 10000)),
-        ]).catch((refErr) => {
+        await refreshWithTimeout(currentEp.id).catch((refErr) => {
           console.warn('[1-by-1 Runner] Refresh after episode completion notice:', refErr?.message || refErr);
         });
       }
 
       if (controller.signal.aborted || wasCancelled || lastStepResult?.aborted || lastStepResult?.status === STEP_STATUS.CANCELLED || lastStepResult?.status === 'cancelled') {
-        updateRunnerState({ status: 'idle', currentEpId: null, activeEpIds: [], queuedEpIds: [], message: 'បានបញ្ឈប់ដោយអ្នកប្រើប្រាស់' });
+        updateRunnerState({ status: 'idle', currentEpId: null, activeEpIds: [], queuedEpIds: [], rateLimitPausedUntil: 0, message: 'បានបញ្ឈប់ដោយអ្នកប្រើប្រាស់' });
         return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
       }
 
@@ -1326,6 +1413,7 @@ export function DubbingRunnerProvider({
         totalEps: 0,
         activeEpIds: [],
         queuedEpIds: [],
+        rateLimitPausedUntil: 0,
         completedEpIds: [...completedEpIds],
         failedEpIds: [...failedEpIds],
         reviewEpIds: [...reviewEpIds],
@@ -1341,12 +1429,12 @@ export function DubbingRunnerProvider({
       });
     } catch (err) {
       if (controller.signal.aborted) {
-        updateRunnerState({ status: 'idle', currentEpId: null, activeEpIds: [], queuedEpIds: [], message: 'បានបញ្ឈប់ដោយអ្នកប្រើប្រាស់' });
+        updateRunnerState({ status: 'idle', currentEpId: null, activeEpIds: [], queuedEpIds: [], rateLimitPausedUntil: 0, message: 'បានបញ្ឈប់ដោយអ្នកប្រើប្រាស់' });
         return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
       }
       const errMessage = err?.message || 'ជួបបញ្ហាពេលដំណើរការ';
       console.warn(`[1-by-1 Runner] ⚠️ ${stepType.toUpperCase()} stopped with error (series ${targetSeriesId}):`, errMessage);
-      updateRunnerState({ status: 'failed', activeEpIds: [], message: errMessage });
+      updateRunnerState({ status: 'failed', activeEpIds: [], rateLimitPausedUntil: 0, message: errMessage });
       return createStepResult({ status: STEP_STATUS.FAILED, error: errMessage });
     } finally {
       const ownedEntry = jobRegistryRef.current.get(registryKey);
@@ -1428,22 +1516,27 @@ export function DubbingRunnerProvider({
           const voiceEpisodeIds = trackedActiveEpIds.length > 0
             ? trackedActiveEpIds
             : [currentEpId].filter(Boolean);
+          const killPromises = [];
           for (const episodeId of voiceEpisodeIds) {
-            const res = await fetch('/api/tts/kill', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                seriesId: targetSeriesId,
-                episodeId,
-                all: false,
-              }),
-            });
-            const result = await res.json().catch(() => ({}));
-            if (!res.ok || result.success === false) {
-              stopFailed = true;
-              stopErrorMessage = result.error || `TTS cancellation failed (HTTP ${res.status})`;
-            }
+            killPromises.push(
+              fetch('/api/tts/kill', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  seriesId: targetSeriesId,
+                  episodeId,
+                  all: false,
+                }),
+              }).then(async (res) => {
+                const result = await res.json().catch(() => ({}));
+                if (!res.ok || result.success === false) {
+                  stopFailed = true;
+                  stopErrorMessage = result.error || `TTS cancellation failed (HTTP ${res.status})`;
+                }
+              })
+            );
           }
+          await Promise.all(killPromises);
         }
         if (stepType === 'autofit') {
           const trackedActiveEpIds = trackedJob.activeEpIds instanceof Set
@@ -1452,18 +1545,21 @@ export function DubbingRunnerProvider({
           const autofitEpisodeIds = trackedActiveEpIds.length > 0
             ? trackedActiveEpIds
             : [currentEpId].filter(Boolean);
-          for (const episodeId of autofitEpisodeIds) {
-            const res = await fetch('/api/audio/autofit-kill', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ seriesId: targetSeriesId, episodeId }),
-            });
-            const result = await res.json().catch(() => ({}));
-            if (!res.ok || result.success === false) {
-              stopFailed = true;
-              stopErrorMessage = result.error || `Auto-Fit cancellation failed (HTTP ${res.status})`;
-            }
-          }
+          await Promise.all(
+            autofitEpisodeIds.map((episodeId) =>
+              fetch('/api/audio/autofit-kill', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ seriesId: targetSeriesId, episodeId }),
+              }).then(async (res) => {
+                const result = await res.json().catch(() => ({}));
+                if (!res.ok || result.success === false) {
+                  stopFailed = true;
+                  stopErrorMessage = result.error || `Auto-Fit cancellation failed (HTTP ${res.status})`;
+                }
+              })
+            )
+          );
         }
         if (stepType === 'translate' || stepType === 'repair' || stepType === 'all3') {
           const res = await fetch('/api/jobs/kill', {
@@ -1520,6 +1616,7 @@ export function DubbingRunnerProvider({
         totalEps: remainingJob?.totalEps || 0,
         activeEpIds: remainingActiveEpIds,
         queuedEpIds: remainingJob?.queuedEpIds || [],
+        rateLimitPausedUntil: 0,
         progress: 0,
         message: remainingJob
           ? `កំពុងដំណើរការ EP${remainingJob.episodeId}...`
@@ -1607,11 +1704,14 @@ export function DubbingRunnerProvider({
     runSingleEpisodeAll3,
     runSequentialStep,
     stopStep,
+    voiceConcurrency,
+    setVoiceConcurrency,
   }), [
     runnerStates, activeEpisodeIds, markEpisodeActive, markEpisodeInactive, runnerLiveStats,
     runnerStatesBySeries, runnerLiveStatsBySeries, runningRunnerJobs, activeSeriesId,
     runSingleTranslate, runSingleAutoCompact, runSingleTextRepair, runSingleVoice,
     runSingleCleanBgm, runSingleAutoFitSpeed, runSingleEpisodeAll3, runSequentialStep, stopStep,
+    voiceConcurrency, setVoiceConcurrency,
   ]);
 
   return (

@@ -51,19 +51,28 @@ async function hydrateSingleEpisodeIfNeeded(ep, seriesId, { needVideo = false, n
   if (!ep || !seriesId || !ep.id) return ep;
   const hasVideoPath = Boolean(ep.video?.videoPath || ep.video?.videoUrl || ep.videoFile || ep.sourceVideoPath);
   const hasSegments = Array.isArray(ep.scriptData?.segments) && ep.scriptData.segments.length > 0;
-  const missingVideo = needVideo && (ep.hasVideo || ep.video) && !hasVideoPath;
+  const missingVideo = needVideo && !hasVideoPath;
   const missingSegments = needSegments && !hasSegments && (ep.isSummary || checkEpisodeHasScript(ep));
   if (!missingVideo && !missingSegments) return ep;
-  const timed = createTimedAbortSignal(signal, 10000);
-  try {
-    const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(ep.id)}`, {
-      signal: timed.signal,
-    });
-    if (!res.ok) return ep;
-    const data = await res.json();
-    if (data?.episode) return { ...data.episode, isSummary: false };
-  } catch (_) {} finally {
-    timed.cleanup();
+
+  const url = `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(ep.id)}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (signal?.aborted) break;
+    const timed = createTimedAbortSignal(signal, 10000);
+    try {
+      const res = await fetch(url, { signal: timed.signal });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.episode) return { ...data.episode, isSummary: false };
+      }
+    } catch (_) {
+      // Retry once on transient timeout/network hiccup
+    } finally {
+      timed.cleanup();
+    }
+    if (attempt === 0 && !signal?.aborted) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
   }
   return ep;
 }
@@ -76,7 +85,7 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
   const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, isBatchRun = false } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
-  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true });
+  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true, signal });
   const norm = normalizeDubbingOptions(ep, 'translate', options, { activeSeries, seriesId: originSeriesId });
   const seriesId = norm.seriesId;
   const videoRef = norm.videoPath;
@@ -700,6 +709,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     markEpisodeActive,
     markEpisodeInactive,
     isBatchRun = false,
+    onRateLimitDetected = null,
   } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const norm = normalizeDubbingOptions(ep, 'voice', options, { activeSeries, seriesId: originSeriesId });
@@ -815,6 +825,16 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     poll: pollTtsProgress,
     onProgress: (pData) => {
       if (pData) {
+        if (pData.rateLimited || (Number(pData.rateLimitPauseUntil) > Date.now())) {
+          try {
+            onRateLimitDetected?.({
+              status: pData.rateLimitStatus || 429,
+              pauseUntil: Number(pData.rateLimitPauseUntil) || (Date.now() + 30000),
+              pauseMs: 30000,
+              episodeId: ep.id,
+            });
+          } catch (_) {}
+        }
         const cur = Math.max(lastReportedCurrent, pData.current || 0);
         const tot = pData.total || segments.length;
         const rawPct = pData.status === 'completed'
@@ -881,6 +901,9 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
       videoId,
       speakerMap,
       forceRegen: norm.forceRegen,
+      ...(Number.isFinite(Number(options?.episodeConcurrency)) && Number(options?.episodeConcurrency) > 0
+        ? { episodeConcurrency: Math.floor(Number(options.episodeConcurrency)) }
+        : {}),
       ...(isZeroGeminiTts ? { disableAiAutoShorten: true, isZeroGemini: true } : {}),
       signal,
     });
@@ -889,6 +912,16 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   }
 
   const isTtsSuccess = Boolean(ttsRes?.success || ttsRes?.alreadyCompleted);
+  if (ttsRes?.telemetry?.rateLimitDetected) {
+    try {
+      onRateLimitDetected?.({
+        status: ttsRes.telemetry.rateLimitStatus || 429,
+        pauseUntil: Number(ttsRes.telemetry.rateLimitPauseUntil) || (Date.now() + 30000),
+        pauseMs: 30000,
+        episodeId: ep.id,
+      });
+    } catch (_) {}
+  }
   if (!isTtsSuccess) {
     const errDetail = ttsRes?.error || 'TTS Generation failed';
     setRunnerLiveStats((prev) => ({
@@ -1187,7 +1220,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   const { activeSeries, seriesId: originSeriesId, refreshSeries, patchEpisode, refreshEpisode, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, isBatchRun = false } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
-  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true });
+  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true, signal });
   const norm = normalizeDubbingOptions(ep, 'clean_bgm', options, { activeSeries, seriesId: originSeriesId });
   const seriesId = norm.seriesId;
   const videoRef = norm.videoPath;
@@ -1842,7 +1875,7 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
   const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, refreshSeries, patchEpisode, refreshEpisode, isBatchRun = false } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
-  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needSegments: true });
+  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needSegments: true, signal });
   const norm = normalizeDubbingOptions(ep, 'translate', options, { activeSeries, seriesId: originSeriesId });
   const seriesId = norm.seriesId;
   const epId = ep.id;

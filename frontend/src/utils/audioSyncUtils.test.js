@@ -622,8 +622,17 @@ test('inner_thought delivery resolution prefers processed audio over dry rawAudi
     delays: '90|180',
     decays: '0.5|0.3',
   });
-  assert.equal(defaultKey, 'inner_thought_reverb_v2_0.78_0.85_70|150|240_0.42|0.28|0.15');
+  assert.equal(defaultKey, 'inner_thought_reverb_v2_0.88_0.65_35|75_0.24|0.12');
   assert.equal(legacyKey, defaultKey);
+  assert.equal(
+    normalizeEffectConfigKey('inner_thought', 'inner_thought_reverb', {
+      inGain: 0.78,
+      outGain: 0.85,
+      delays: '70|150|240',
+      decays: '0.42|0.28|0.15',
+    }),
+    defaultKey
+  );
   assert.notEqual(customKey, defaultKey);
   assert.equal(normalizeEffectConfigKey('out_loud', 'none', null), 'clean');
   assert.equal(shouldApplyRealtimeInnerThoughtReverb({
@@ -815,7 +824,7 @@ test('0ms dry delivery detection prevents double-reverb on _thought_ files and r
   assert.equal(isPreBakedThoughtAudioRef(resolvedDry?.audioUrl), false);
 });
 
-test('WebAudioScheduler routes dry inner_thought through 220Hz-5400Hz + 70/150/240ms reverb and hot-swaps 0ms', () => {
+test('WebAudioScheduler routes dry inner_thought through 220Hz-5400Hz + 35/75ms reverb and hot-swaps 0ms', () => {
   const ctx = createMockWebAudioContext();
   const chain = createInnerThoughtEffectChain(ctx, ctx.destination, null);
   assert.ok(chain, 'createInnerThoughtEffectChain should build real-time filter/delay chain');
@@ -823,15 +832,15 @@ test('WebAudioScheduler routes dry inner_thought through 220Hz-5400Hz + 70/150/2
   assert.equal(chain.highpass.frequency.value, 220);
   assert.equal(chain.lowpass.type, 'lowpass');
   assert.equal(chain.lowpass.frequency.value, 5400);
-  assert.equal(chain.dryGain.gain.value, 0.78);
-  assert.equal(chain.wetMasterGain.gain.value, 0.85);
+  assert.equal(chain.dryGain.gain.value, 0.88);
+  assert.equal(chain.wetMasterGain.gain.value, 0.65);
   assert.deepEqual(
     chain.delayNodes.map((d) => Math.round(d.delayTime.value * 1000)),
-    [70, 150, 240]
+    [35, 75]
   );
   assert.deepEqual(
     chain.tapGains.map((g) => g.gain.value),
-    [0.42, 0.28, 0.15]
+    [0.24, 0.12]
   );
 
   const scheduler = new WebAudioScheduler({ maxCachedBuffers: 8 });

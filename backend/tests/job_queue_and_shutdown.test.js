@@ -313,3 +313,103 @@ test('forced script translation leaves reset to backend and does not poll virtua
   ].join('\n');
   assert.doesNotMatch(geminiModalSrc, /resetEpisodeStateApi\(\{[^}]*resetType: 'script'/);
 });
+
+test('POST /api/jobs/generate resolves video path from episode metadata or disk fallback, and 1-by-1 runner clears refresh timers', () => {
+  const { uploadsDir } = require('../utils/pathUtils');
+  const projectsDir = path.join(uploadsDir, 'projects');
+
+  // Test 1: resolveJobVideoPath falls back cleanly to targetEp metadata & canonical episode video dir
+  // Find any real existing episode video file without mutating disk state
+  let realSeries = null;
+  let realEp = null;
+  let realMp4 = null;
+  if (fs.existsSync(projectsDir)) {
+    for (const sName of fs.readdirSync(projectsDir)) {
+      const epsDir = path.join(projectsDir, sName, 'episodes');
+      if (!fs.existsSync(epsDir)) continue;
+      for (const eName of fs.readdirSync(epsDir)) {
+        const candidate = path.join(epsDir, eName, 'video', `${eName}_source.mp4`);
+        if (fs.existsSync(candidate)) {
+          realSeries = sName;
+          realEp = eName;
+          realMp4 = candidate;
+          break;
+        }
+      }
+      if (realMp4) break;
+    }
+  }
+  if (realMp4) {
+    const fromTargetEp = jobRoutes.resolveJobVideoPath({
+      videoPath: '',
+      videoId: '',
+      seriesId: realSeries,
+      episodeId: realEp,
+      targetEp: { video: { videoPath: realMp4 } },
+    });
+    assert.equal(path.resolve(fromTargetEp), path.resolve(realMp4));
+
+    const fromDiskFallback = jobRoutes.resolveJobVideoPath({
+      videoPath: '',
+      videoId: '',
+      seriesId: realSeries,
+      episodeId: realEp,
+      targetEp: null,
+    });
+    assert.equal(path.resolve(fromDiskFallback), path.resolve(realMp4));
+  }
+
+  // Test 2: Missing video with nonexistent episode still returns null
+  assert.equal(
+    jobRoutes.resolveJobVideoPath({
+      videoPath: '',
+      videoId: '',
+      seriesId: '__nonexistent_series_xyz__',
+      episodeId: 'ep_99999',
+      targetEp: null,
+    }),
+    null
+  );
+
+  // Test 3: DubbingRunnerContext clears refresh timeout timer in all branches (no bogus 10s log spam)
+  const runnerCtxSrc = fs.readFileSync(
+    path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx'),
+    'utf8'
+  );
+  assert.doesNotMatch(
+    runnerCtxSrc,
+    /Promise\.race\(\[\s*Promise\.resolve\(refreshOriginEpisode\(currentEp\.id\)\)/,
+    'DubbingRunnerContext must use refreshWithTimeout (with clearTimeout) instead of raw Promise.race on currentEp.id'
+  );
+  assert.match(runnerCtxSrc, /clearTimeout\(timer\)/);
+
+  // Test 4: singleEpisodeRunners retries hydration and forwards signal
+  const singleRunnerSrc = fs.readFileSync(
+    path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/singleEpisodeRunners.js'),
+    'utf8'
+  );
+  assert.match(singleRunnerSrc, /hydrateSingleEpisodeIfNeeded\(ep, initialSeriesId, \{ needVideo: true, signal \}\)/);
+  assert.match(singleRunnerSrc, /for \(let attempt = 0; attempt < 2; attempt\+\+\)/);
+});
+
+test('POST /api/sync-audio prevents FFmpeg thundering herd and frontend aborts superseded sync requests', () => {
+  const syncRouteSrc = fs.readFileSync(
+    path.resolve(__dirname, '../routes/audio/audioWaveformAndSyncRoutes.js'),
+    'utf8'
+  );
+  assert.match(syncRouteSrc, /latestSyncSeqByPath/);
+  assert.match(syncRouteSrc, /isSuperseded\(\)/);
+  // Lock MUST be registered synchronously right after creating syncPromise (persist runs inside syncPromise)
+  const syncPromiseIdx = syncRouteSrc.indexOf('const syncPromise = (async () => {');
+  const setLockIdx = syncRouteSrc.indexOf('activeSyncJobs.set(fullAudioPath, syncEntry);');
+  const persistInsideIdx = syncRouteSrc.indexOf('await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);', syncPromiseIdx);
+  assert.ok(syncPromiseIdx > 0 && persistInsideIdx > syncPromiseIdx && setLockIdx > persistInsideIdx);
+
+  const subApiSrc = fs.readFileSync(
+    path.resolve(__dirname, '../../frontend/src/services/api/subtitlesApi.js'),
+    'utf8'
+  );
+  assert.match(subApiSrc, /inFlightSyncControllers/);
+  assert.match(subApiSrc, /prevController\.abort\(\)/);
+  assert.match(subApiSrc, /superseded:\s*true/);
+});

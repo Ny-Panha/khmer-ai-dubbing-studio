@@ -1,6 +1,6 @@
 import React from 'react';
 import { createPortal } from 'react-dom';
-import { Loader2, CheckCircle2, FileText, Mic, VolumeX, Play, Square, RotateCcw, Wrench, Zap, Sparkles, Check, X, Layers } from 'lucide-react';
+import { Loader2, CheckCircle2, FileText, FileSpreadsheet, Upload, Mic, VolumeX, Play, Square, RotateCcw, Wrench, Zap, Sparkles, Check, X, Layers } from 'lucide-react';
 import { useDubbingFeature } from './useDubbingFeature';
 import {
   checkEpisodeHasScript,
@@ -64,7 +64,39 @@ export default function DubbingStepCardsBar({
   onSelectStageView = null,
   navOnly = false,
   openStudioDialog = null,
+  genderCsvFileInputRef = null,
+  isImportingGenderCsv = false,
+  genderCsvSummary = null,
+  onImportGenderCsv = null,
 }) {
+  const localGenderCsvInputRef = React.useRef(null);
+  const resolvedGenderCsvInputRef = genderCsvFileInputRef || localGenderCsvInputRef;
+
+  const genderCsvAppliedCount = React.useMemo(() => {
+    if (!Array.isArray(episodes) || episodes.length === 0) return 0;
+    return episodes.filter((ep) => Boolean(
+      ep?.summaryStats?.gc === 1 ||
+      ep?.scriptData?.genderCsvAppliedAt ||
+      (Array.isArray(ep?.scriptData?.segments) && ep.scriptData.segments.some((s) => s?.voiceAssignmentSource === 'csv_gender_import'))
+    )).length;
+  }, [episodes]);
+
+  const genderCueTotals = React.useMemo(() => {
+    if (genderCsvSummary && (genderCsvSummary.femaleCount > 0 || genderCsvSummary.maleCount > 0)) {
+      return {
+        female: Number(genderCsvSummary.femaleCount) || 0,
+        male: Number(genderCsvSummary.maleCount) || 0,
+        low: Number(genderCsvSummary.lowConfidenceCount) || 0,
+      };
+    }
+    let female = 0;
+    let male = 0;
+    for (const ep of episodes || []) {
+      female += Number(ep?.summaryStats?.fc || 0);
+      male += Number(ep?.summaryStats?.mc || 0);
+    }
+    return { female, male, low: 0 };
+  }, [episodes, genderCsvSummary]);
   const [localSepPreset, setLocalSepPreset] = React.useState(() => {
     try {
       const saved = typeof window !== 'undefined' ? window.localStorage?.getItem('dragondub_separation_preset') : null;
@@ -484,6 +516,116 @@ export default function DubbingStepCardsBar({
           />
         </div>
       </div>
+
+      {/* ── CARD 1.25: Upload Gender/Voice .CSV (Right below 1. Script ខ្មែរ) ── */}
+      {typeof onImportGenderCsv === 'function' && (
+        <div
+          data-testid="step-row-gender-csv"
+          onClick={() => {
+            if (!isImportingGenderCsv) {
+              resolvedGenderCsvInputRef.current?.click();
+            }
+          }}
+          title="Upload File .CSV ភេទ/សំឡេង (cue, start, end, gender, voice, confidence, khmer_text) — ចាប់សំឡេង ស្រីមុំ/ពិសិដ្ឋ ស្វ័យប្រវត្តិគ្រប់ភាគ"
+          style={{
+            position: 'relative',
+            padding: navOnly ? '8px 11px 10px' : '9px 12px 11px',
+            borderRadius: 'var(--radius-sm)',
+            background: genderCsvAppliedCount > 0 ? 'rgba(6, 182, 212, 0.08)' : 'var(--bg-secondary-panel)',
+            border: isImportingGenderCsv
+              ? '1px solid #22D3EE'
+              : genderCsvAppliedCount > 0 && genderCsvAppliedCount >= stats.total && stats.total > 0
+                ? '1px solid rgba(16, 185, 129, 0.45)'
+                : '1px dashed rgba(34, 211, 238, 0.45)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 5,
+            overflow: 'hidden',
+            cursor: isImportingGenderCsv ? 'wait' : 'pointer',
+            transition: 'border-color 0.15s ease, background-color 0.15s ease',
+          }}
+        >
+          <input
+            ref={resolvedGenderCsvInputRef}
+            data-testid="input-sidebar-gender-csv"
+            type="file"
+            accept=".csv,text/csv"
+            style={{ display: 'none' }}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) onImportGenderCsv(file);
+              e.target.value = '';
+            }}
+          />
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+              {isImportingGenderCsv ? (
+                <Loader2 size={14} className="animate-spin" color="#22D3EE" />
+              ) : genderCsvAppliedCount > 0 && genderCsvAppliedCount >= stats.total && stats.total > 0 ? (
+                <CheckCircle2 size={14} color="#34D399" />
+              ) : (
+                <FileSpreadsheet size={14} color="#22D3EE" />
+              )}
+              <span style={{ fontSize: 'var(--text-sm)', fontWeight: 700, color: 'var(--text-primary)', whiteSpace: 'nowrap' }}>
+                CSV ភេទ/សំឡេង:
+              </span>
+              <span style={{ fontSize: 'var(--text-2xs)', fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                {genderCsvAppliedCount}/{stats.total}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              data-testid="btn-sidebar-upload-gender-csv"
+              disabled={isImportingGenderCsv}
+              onClick={(e) => {
+                e.stopPropagation();
+                resolvedGenderCsvInputRef.current?.click();
+              }}
+              style={{
+                fontSize: 'var(--text-2xs)',
+                fontWeight: 700,
+                padding: '2px 8px',
+                borderRadius: 'var(--radius-xs)',
+                background: 'rgba(34, 211, 238, 0.16)',
+                border: '1px solid rgba(34, 211, 238, 0.42)',
+                color: '#67E8F9',
+                cursor: isImportingGenderCsv ? 'wait' : 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                flexShrink: 0,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <Upload size={10} />
+              <span>{isImportingGenderCsv ? 'កំពុងបញ្ចូល...' : 'Upload .CSV'}</span>
+            </button>
+          </div>
+
+          {genderCsvAppliedCount > 0 && (genderCueTotals.female > 0 || genderCueTotals.male > 0) && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '10.5px', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
+              <span style={{ color: '#F9A8D4' }}>👩 {genderCueTotals.female}</span>
+              <span style={{ color: '#93C5FD' }}>👨 {genderCueTotals.male}</span>
+              {genderCueTotals.low > 0 && (
+                <span style={{ color: '#FCD34D' }}>⚠️ Low {genderCueTotals.low}</span>
+              )}
+            </div>
+          )}
+
+          <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: 2, background: 'var(--border-subtle)' }}>
+            <div
+              style={{
+                height: '100%',
+                width: `${stats.total > 0 ? Math.round((genderCsvAppliedCount / stats.total) * 100) : 0}%`,
+                background: genderCsvAppliedCount >= stats.total && stats.total > 0 ? '#10B981' : '#22D3EE',
+                transition: 'width 0.3s ease',
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* ── CARD 1.5: ✨ ខ្លីចំអត្ថន័យ (Auto Compact) ── */}
       <div

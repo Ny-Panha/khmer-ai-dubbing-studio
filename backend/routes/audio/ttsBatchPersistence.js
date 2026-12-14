@@ -80,7 +80,32 @@ function isSegmentReadyForMasterSync(s) {
 
 const pendingBatchMasterSyncs = new Map();
 const latestQueuedMasterSyncToken = new Map();
+const MAX_GLOBAL_BACKGROUND_MASTER_SYNCS = Math.max(
+  1,
+  Math.min(3, Number(process.env.MASTER_SYNC_CONCURRENCY) || 2)
+);
+let activeBackgroundMasterSyncs = 0;
+const backgroundMasterSyncWaiters = [];
 let masterSyncSeq = 0;
+
+function acquireBackgroundMasterSyncSlot() {
+  if (activeBackgroundMasterSyncs < MAX_GLOBAL_BACKGROUND_MASTER_SYNCS) {
+    activeBackgroundMasterSyncs += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    backgroundMasterSyncWaiters.push(resolve);
+  });
+}
+
+function releaseBackgroundMasterSyncSlot() {
+  const next = backgroundMasterSyncWaiters.shift();
+  if (next) {
+    next();
+    return;
+  }
+  activeBackgroundMasterSyncs = Math.max(0, activeBackgroundMasterSyncs - 1);
+}
 
 function buildBatchMasterSyncKey(seriesId, episodeId) {
   return `${String(seriesId || "default")}:${String(episodeId || "single")}`;
@@ -107,7 +132,15 @@ function enqueueBackgroundMasterSync(seriesId, episodeId, taskFn) {
       if (latestQueuedMasterSyncToken.get(key) !== myToken) {
         return;
       }
-      await taskFn();
+      await acquireBackgroundMasterSyncSlot();
+      try {
+        if (latestQueuedMasterSyncToken.get(key) !== myToken) {
+          return;
+        }
+        await taskFn();
+      } finally {
+        releaseBackgroundMasterSyncSlot();
+      }
     })
     .finally(() => {
       if (pendingBatchMasterSyncs.get(key) === bgPromise) {
@@ -283,6 +316,7 @@ module.exports = {
   syncBatchMasterNarration,
   scheduleBackgroundBatchMasterNarration,
   enqueueBackgroundMasterSync,
+  MAX_GLOBAL_BACKGROUND_MASTER_SYNCS,
   awaitPendingBatchMasterSync,
   isSpokenSegmentUnhealthy,
   persistFinalBatchAudioStatus,

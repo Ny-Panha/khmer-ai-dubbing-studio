@@ -185,6 +185,15 @@ export function getSegmentEndSec(seg, fallback = 0) {
   return parseSecValue(raw, fallback);
 }
 
+function firstNonEmptyText(...values) {
+  for (const val of values) {
+    if (val === null || val === undefined) continue;
+    const str = String(val).trim();
+    if (str) return str;
+  }
+  return '';
+}
+
 /**
  * Unified source Chinese text getter across canonical `textZh` and legacy aliases.
  * @param {Object|null|undefined} seg
@@ -192,8 +201,14 @@ export function getSegmentEndSec(seg, fallback = 0) {
  */
 export function getSegmentChineseText(seg) {
   if (!seg || typeof seg !== 'object') return '';
-  const raw = seg.textZh ?? seg.originalChineseText ?? seg.chineseText ?? seg.originalText ?? seg.original ?? seg.sourceText ?? '';
-  return String(raw || '').trim();
+  return firstNonEmptyText(
+    seg.textZh,
+    seg.originalChineseText,
+    seg.chineseText,
+    seg.originalText,
+    seg.original,
+    seg.sourceText
+  );
 }
 
 /**
@@ -203,8 +218,13 @@ export function getSegmentChineseText(seg) {
  */
 export function getSegmentKhmerText(seg) {
   if (!seg || typeof seg !== 'object') return '';
-  const raw = seg.textKh ?? seg.khmerText ?? seg.khmerTranslatedText ?? seg.khmer ?? seg.khmer_dialogue ?? '';
-  return String(raw || '').trim();
+  return firstNonEmptyText(
+    seg.textKh,
+    seg.khmerText,
+    seg.khmerTranslatedText,
+    seg.khmer,
+    seg.khmer_dialogue
+  );
 }
 
 /**
