@@ -21,6 +21,7 @@ import AdminHomeTab from './components/AdminHomeTab';
 import AdminMembersTab from './components/AdminMembersTab';
 import AdminPaymentsTab from './components/AdminPaymentsTab';
 import AdminManageTab from './components/AdminManageTab';
+import AddVipSheet from './components/AddVipSheet';
 import UserGuestView from './components/UserGuestView';
 import BottomSheet from './components/BottomSheet';
 import {
@@ -70,6 +71,7 @@ export default function App() {
 
   const [stats, setStats] = useState(null);
   const [members, setMembers] = useState([]);
+  const [allMembers, setAllMembers] = useState([]);
   const [memberFilter, setMemberFilter] = useState('all');
   const [memberSearch, setMemberSearch] = useState('');
   const [memberJoinDatePreset, setMemberJoinDatePreset] = useState('all');
@@ -87,13 +89,7 @@ export default function App() {
 
   // Shared Sheets
   const [addNewOpen, setAddNewOpen] = useState(false);
-  const [addMode, setAddMode] = useState('single'); // 'single' | 'batch' | 'all'
-  const [newTarget, setNewTarget] = useState('');
-  const [newBatchTargets, setNewBatchTargets] = useState('');
-  const [newName, setNewName] = useState('');
   const [newDays, setNewDays] = useState(30);
-  const [newNote, setNewNote] = useState('');
-  const [newNotify, setNewNotify] = useState(true);
   const [addingNew, setAddingNew] = useState(false);
 
   const [bcastOpen, setBcastOpen] = useState(false);
@@ -149,9 +145,18 @@ export default function App() {
       const data = await apiFetch(initData, `/api/webapp/admin/members?${qs.toString()}`);
       setMembers(data.members || []);
       setStats(data.stats || null);
+      if (f === 'all' && !s && !advanced.from && !advanced.to) {
+        setAllMembers(data.members || []);
+      }
     },
     [initData, memberFilter, memberSearch, memberAdvancedFilters]
   );
+
+  const loadAllMembers = useCallback(async () => {
+    const data = await apiFetch(initData, '/api/webapp/admin/members?filter=all&search=&sort=soonest');
+    setAllMembers(data.members || []);
+    if (data.stats) setStats(data.stats);
+  }, [initData]);
 
   const handleJoinDatePresetChange = preset => {
     setMemberJoinDatePreset(preset);
@@ -191,8 +196,8 @@ export default function App() {
   }, [initData]);
 
   const refreshAllAdmin = useCallback(async () => {
-    await Promise.all([refreshMe(), loadMembers(), loadPayments(), loadLogs()]);
-  }, [refreshMe, loadMembers, loadPayments, loadLogs]);
+    await Promise.all([refreshMe(), loadMembers(), loadAllMembers(), loadPayments(), loadLogs()]);
+  }, [refreshMe, loadMembers, loadAllMembers, loadPayments, loadLogs]);
 
   const bootstrap = useCallback(async () => {
     setLoading(true);
@@ -213,6 +218,7 @@ export default function App() {
           apiFetch(initData, '/api/webapp/admin/logs?limit=50')
         ]);
         setMembers(memRes.members || []);
+        setAllMembers(memRes.members || []);
         setStats(memRes.stats || null);
         setPayments(payRes.payments || []);
         setPendingPayments(payRes.payments || []);
@@ -291,53 +297,59 @@ export default function App() {
     }
   };
 
-  const handleSubmitAddNew = async (e) => {
-    e.preventDefault();
-    if (Number(newDays) < 1) return;
+  const openAddNewSheet = useCallback(() => {
+    setNewDays(30);
+    setAddNewOpen(true);
+    loadAllMembers().catch(() => {});
+  }, [loadAllMembers]);
+
+  const handleSubmitAddNew = async (payload) => {
+    const targetMode = payload?.mode || 'single';
+    const daysNum = Number(payload?.days);
+    const notifyFlag = payload?.notify !== false;
+    const noteText = String(payload?.note || '').trim();
+    if (!Number.isFinite(daysNum) || daysNum < 1) return;
     setAddingNew(true);
     try {
-      if (addMode === 'all') {
+      if (targetMode === 'all') {
         const res = await apiFetch(initData, '/api/webapp/admin/vip/add-days-all', {
           method: 'POST',
-          body: JSON.stringify({ days: Number(newDays), notifyUsers: newNotify })
+          body: JSON.stringify({ days: daysNum, notifyUsers: notifyFlag })
         });
         haptic('success');
         setAddNewOpen(false);
         showToast(`បានបន្ថែម +${res.daysAdded} ថ្ងៃជូន VIP ${res.updatedCount} នាក់`, 'check');
-      } else if (addMode === 'batch') {
-        if (!newBatchTargets.trim()) return;
+      } else if (targetMode === 'batch') {
+        const targets = Array.isArray(payload?.targets) ? payload.targets : [];
+        if (targets.length === 0) return;
         const res = await apiFetch(initData, '/api/webapp/admin/vip/add-days-batch', {
           method: 'POST',
           body: JSON.stringify({
-            targets: newBatchTargets.trim(),
-            days: Number(newDays),
-            note: newNote.trim(),
-            notifyUser: newNotify
+            targets,
+            days: daysNum,
+            note: noteText,
+            notifyUser: notifyFlag
           })
         });
         haptic('success');
         setAddNewOpen(false);
-        setNewBatchTargets('');
-        setNewNote('');
         const failInfo = res.failedTargets?.length ? ` (ខកខាន ${res.failedTargets.length})` : '';
         showToast(`បានបន្ថែម +${res.daysAdded} ថ្ងៃជូន ${res.updatedCount}/${res.totalTargets} នាក់${failInfo}`, 'check');
       } else {
-        if (!newTarget.trim()) return;
+        const singleTarget = String(payload?.target || '').trim();
+        if (!singleTarget) return;
         const res = await apiFetch(initData, '/api/webapp/admin/vip/add-days', {
           method: 'POST',
           body: JSON.stringify({
-            target: newTarget.trim(),
-            days: Number(newDays),
-            name: newName.trim(),
-            note: newNote.trim(),
-            notifyUser: newNotify
+            target: singleTarget,
+            days: daysNum,
+            name: String(payload?.name || '').trim(),
+            note: noteText,
+            notifyUser: notifyFlag
           })
         });
         haptic('success');
         setAddNewOpen(false);
-        setNewTarget('');
-        setNewName('');
-        setNewNote('');
         showToast(`បានបន្ថែម +${res.daysAdded} ថ្ងៃរួចរាល់`, 'check');
       }
       await refreshAllAdmin();
@@ -546,10 +558,7 @@ export default function App() {
                   initData={initData}
                   stats={stats}
                   pendingPayments={pendingPayments}
-                  onOpenAddNew={() => {
-                    setNewDays(30);
-                    setAddNewOpen(true);
-                  }}
+                  onOpenAddNew={openAddNewSheet}
                   onOpenBroadcast={() => setBcastOpen(true)}
                   onCreateInvite={handleCreateQuickInvite}
                   onBackupDb={handleQuickBackup}
@@ -580,10 +589,7 @@ export default function App() {
                   onSearchChange={setMemberSearch}
                   onAdvancedFiltersChange={setMemberAdvancedFilters}
                   onJoinDatePresetChange={handleJoinDatePresetChange}
-                  onOpenAddNew={() => {
-                    setNewDays(30);
-                    setAddNewOpen(true);
-                  }}
+                  onOpenAddNew={openAddNewSheet}
                   onRefresh={refreshAllAdmin}
                   onShowToast={showToast}
                   onShowInviteLink={(url) => setInviteModalUrl(url)}
@@ -613,10 +619,7 @@ export default function App() {
                   me={me}
                   catalog={me.catalog || []}
                   logs={logs}
-                  onOpenAddNew={() => {
-                    setNewDays(30);
-                    setAddNewOpen(true);
-                  }}
+                  onOpenAddNew={openAddNewSheet}
                   onRefreshAll={refreshAllAdmin}
                   onShowToast={showToast}
                   onShowInviteLink={(url) => setInviteModalUrl(url)}
@@ -705,136 +708,16 @@ export default function App() {
         </>
       )}
 
-      {/* Add VIP Sheet (Single / Batch / All Active) */}
-      <BottomSheet open={addNewOpen} onClose={() => setAddNewOpen(false)} title="បន្ថែម VIP">
-        <form onSubmit={handleSubmitAddNew} className="space-y-3.5">
-          <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/[0.08] bg-[#0B0B0D] p-1">
-            {[
-              { id: 'single', label: '១ នាក់' },
-              { id: 'batch', label: 'ច្រើននាក់' },
-              { id: 'all', label: 'ទាំងអស់' }
-            ].map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => {
-                  haptic('light');
-                  setAddMode(m.id);
-                }}
-                className={`h-8 rounded-lg text-xs font-semibold outline-none transition-colors ${
-                  addMode === m.id ? 'bg-[#F4F4F5] text-[#0B0B0D]' : 'text-zinc-400'
-                }`}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
-
-          {addMode === 'single' && (
-            <>
-              <div>
-                <label className="mb-1 block text-xs text-zinc-400">User ID ឬ @username</label>
-                <input
-                  type="text"
-                  required
-                  value={newTarget}
-                  onChange={(e) => setNewTarget(e.target.value)}
-                  placeholder="ឧ. 123456789 ឬ @username"
-                  className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] placeholder-zinc-600 outline-none focus:border-white/30"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-zinc-400">ឈ្មោះសមាជិក (Optional)</label>
-                <input
-                  type="text"
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  placeholder="ឧ. Sok Dara"
-                  className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] placeholder-zinc-600 outline-none focus:border-white/30"
-                />
-              </div>
-            </>
-          )}
-
-          {addMode === 'batch' && (
-            <div>
-              <label className="mb-1 block text-xs text-zinc-400">
-                បញ្ចូល User IDs ច្រើននាក់ (ដកឃ្លា, សញ្ញា , ឬ ចុះបន្ទាត់)
-              </label>
-              <textarea
-                rows={3}
-                required
-                value={newBatchTargets}
-                onChange={(e) => setNewBatchTargets(e.target.value)}
-                placeholder={'123456789\n987654321\n@username'}
-                className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 font-mono text-xs text-[#F4F4F5] placeholder-zinc-600 outline-none focus:border-white/30"
-              />
-            </div>
-          )}
-
-          {addMode === 'all' && (
-            <div className="rounded-xl border border-white/[0.07] bg-[#0B0B0D] px-3.5 py-2.5 text-xs text-zinc-400">
-              នឹងបូកបន្ថែមថ្ងៃជូនសមាជិក VIP ដែលកំពុងសកម្មទាំងអស់ ({stats?.activeCount || 0} នាក់)។
-            </div>
-          )}
-
-          <div className="grid grid-cols-3 gap-2">
-            {[7, 30, 90].map((d) => (
-              <button
-                key={d}
-                type="button"
-                onClick={() => {
-                  haptic('light');
-                  setNewDays(d);
-                }}
-                className={`h-10 rounded-xl border text-xs font-semibold outline-none ${
-                  Number(newDays) === d
-                    ? 'border-white/30 bg-white/[0.12] text-[#F4F4F5]'
-                    : 'border-white/[0.08] bg-[#0B0B0D] text-zinc-400'
-                }`}
-              >
-                +{d} ថ្ងៃ
-              </button>
-            ))}
-          </div>
-          <input
-            type="number"
-            min={1}
-            max={3650}
-            required
-            value={newDays}
-            onChange={(e) => setNewDays(e.target.value)}
-            className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] outline-none"
-          />
-          {addMode !== 'all' && (
-            <input
-              type="text"
-              maxLength={200}
-              value={newNote}
-              onChange={(e) => setNewNote(e.target.value)}
-              placeholder="កំណត់ចំណាំ (Optional)"
-              className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] placeholder-zinc-600 outline-none"
-            />
-          )}
-          <label className="flex items-center gap-2.5 text-xs text-zinc-300">
-            <input
-              type="checkbox"
-              checked={newNotify}
-              onChange={(e) => setNewNotify(e.target.checked)}
-              className="h-4 w-4 accent-emerald-500"
-            />
-            <span>ផ្ញើសារជូនដំណឹងទៅភ្ញៀវតាម Bot</span>
-          </label>
-          <div className="grid grid-cols-2 gap-2.5 pt-1">
-            <button type="button" onClick={() => setAddNewOpen(false)} className="h-11 rounded-xl bg-white/[0.07] text-sm font-semibold text-zinc-300">
-              បោះបង់
-            </button>
-            <button type="submit" disabled={addingNew} className="h-11 rounded-xl bg-[#F4F4F5] text-sm font-bold text-[#0B0B0D] disabled:opacity-50">
-              {addingNew ? '...' : 'បញ្ជាក់បន្ថែម'}
-            </button>
-          </div>
-        </form>
-      </BottomSheet>
+      {/* Add VIP Sheet (Single / Batch / All Active — with Expiry Filters & Picker) */}
+      <AddVipSheet
+        open={addNewOpen}
+        onClose={() => setAddNewOpen(false)}
+        members={allMembers.length > 0 ? allMembers : members}
+        stats={stats}
+        initialDays={newDays}
+        submitting={addingNew}
+        onSubmit={handleSubmitAddNew}
+      />
 
       {/* Broadcast Sheet */}
       <BottomSheet open={bcastOpen} onClose={() => setBcastOpen(false)} title="ផ្សាយដំណឹង (Broadcast)">
