@@ -915,10 +915,11 @@ export function DubbingRunnerProvider({
       }
     } else if (stepType === 'clean_bgm') {
       const targetSepPreset = options.separationPreset || 'turbo';
+      const targetCleanBgmMode = options.cleanBgmMode || null;
       if (options.force) {
         queue = candidates;
       } else {
-        queue = candidates.filter((ep) => !checkEpisodeHasDemucsReady(ep, null, null, targetSepPreset));
+        queue = candidates.filter((ep) => !checkEpisodeHasDemucsReady(ep, null, null, targetSepPreset, targetCleanBgmMode));
       }
 
       if (queue.length === 0) {

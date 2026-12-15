@@ -1813,6 +1813,12 @@ def main():
                     sfx_only=False,
                 )
                 rescue_source = rescued_no_vocals if sfx_rescued and os.path.exists(rescued_no_vocals) else suppressed_no_vocals
+            # Always preserve the pure full Demucs stem so Smart <-> Full mode switches run in 1-2s without re-running Demucs
+            dest_no_vocals_full = os.path.join(output_dir, "no_vocals_full.wav")
+            try:
+                shutil.copy2(rescue_source, dest_no_vocals_full)
+            except Exception:
+                pass
             if args.subtitle_hybrid:
                 speech_intervals = load_subtitle_speech_intervals(args.subtitle_intervals_json)
                 speech_stats = apply_subtitle_interval_audio_restoration(

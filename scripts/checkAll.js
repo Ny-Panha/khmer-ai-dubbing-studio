@@ -48,6 +48,7 @@ const CORE_TEST_FILES = [
   'backend/tests/auto_split_export.test.js',
   'backend/tests/clean_bgm_409_conflict_recovery.test.js',
   'backend/tests/demucs_worker_stability_and_watchdog.test.js',
+  'backend/tests/selective_clean_bgm.test.js',
   'backend/tests/video_clip_mute_no_leak.test.js',
   'backend/tests/stage6_fast_ocr_timeout_and_quota_cascade.test.js',
   'backend/tests/batch_stage_selection_and_redo.test.js',

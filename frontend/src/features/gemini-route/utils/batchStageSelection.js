@@ -105,7 +105,8 @@ const STAGE_DONE_CHECKERS = Object.freeze({
       ep,
       ctx.completedDemucsEpIds || null,
       ctx.demucsLiveStats || null,
-      ctx.separationPreset || null
+      ctx.separationPreset || null,
+      ctx.cleanBgmMode || null
     )
   ),
   all: isEpisodeFullyDoneDefault,

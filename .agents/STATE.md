@@ -7,11 +7,25 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-15 19:45 (UTC+7)
+- **Timestamp:** 2026-12-15 20:16 (UTC+7)
 - **Branch:** `main`
-- **Active Environment:** Frontend Vite (`http://localhost:5175`, HMR live), Backend Node (`http://127.0.0.1:5000` — restart optional for `mediaStream.js` suffix-range/error-cleanup enhancement).
+- **Active Environment:** Frontend Vite (`http://localhost:5175`, HMR live), Backend Node (`http://127.0.0.1:5000` — **restart required** so `selectiveCleanBgmService.js`, updated `audioSeparationRoutes.js`, and `mediaStream.js` load!).
 
 ## Summary
+
+### 2026-12-15 20:16 — Implemented Timestamp-Guided Selective Clean BGM (`selective_clean_bgm.wav`) + Step 4 Smart vs Full Toggle ✅
+- **Root Cause:** Existing `demucs_worker.py` `apply_subtitle_interval_audio_restoration` unioned `detect_vocal_activity_intervals(vocals.wav)` into subtitle intervals, causing Demucs to strip singing scenes (`1:31–1:38`), frog/comedy SFX (`1:14`), laughter, and cries outside CSV timestamps, and overwrote `no_vocals.wav` destructively without a fast Smart <-> Full toggle.
+- **Changes:**
+  - `backend/services/selectiveCleanBgmService.js` *(new)*: Fast streaming FFmpeg PCM synthesizer (`~0.28s` on real 65.5s `FanChaXiaoHua ep_1`!) that keeps **100% bit-exact Original Audio** outside CSV/script spoken intervals (`extractSelectiveDialogueIntervals` excludes `muted`, `skipTts`, `skipped_non_speech`, `empty_text`, and universal laughs/interjections, while supporting both bilingual & Khmer-only CSV and full CSV `sourceStartSec..sourceEndSec` bounds) and applies Demucs `no_vocals` ONLY inside spoken Chinese windows with **smooth 40ms raised-cosine crossfades** (`padBeforeMs: 40`, `padAfterMs: 60`, `mergeGapMs: 120`, `crossfadeMs: 40`), cached via `selective_clean_bgm.meta.json` interval hash.
+  - `backend/workers/demucs_worker.py`: Preserves pure `no_vocals_full.wav` before subtitle-hybrid post-processing so `Smart <-> Full` toggling runs in `<1s` without re-running Demucs.
+  - `backend/routes/audio/audioSeparationRoutes.js` & `audioSeparationHelpers.js`: Added `cleanBgmMode` (`'smart'` default vs `'full'`) to `/api/audio/separate` and `/api/audio/separation-status`, fast cached-stem remix path (skips re-running Demucs when `no_vocals.wav` is cached), and persisted `cleanBgmMode`/`selectiveApplied` into `series.json` (`bgmAudioUrl`/`cleanBgmPath`/`separationArtifacts[preset]`) so **Studio Live Preview, Proxy Preview, Single Export, and Batch Export** share 100% identical audio.
+  - Frontend Step 4 UI & Runner (`BatchStageFocusBar.jsx`, `DubbingStepCardsBar.jsx`, `BatchControlSidebar.jsx`, `BatchQueueSection.jsx`, `useSeriesScopedBatchState.js`, `useGeminiRouteController.js`, `useBatchDemucsRunner.js`, `geminiRouteApiHelpers.js`, `geminiRouteHelpers.js`, `batchStageSelection.js`, `dubbingExecutionAdapter.js`, `singleEpisodeRunners.js`, `DubbingRunnerContext.jsx`, `audioApi.js`): Added persisted toggle **`🎯 កាត់តែសំឡេងនិយាយចិន (Smart)`** vs **`🔇 កាត់ទាំងអស់ (Full)`** in Batch Step 4, mode-aware readiness checking, and instant `demucs-separation-ready` Live Preview refresh.
+  - `backend/tests/selective_clean_bgm.test.js` *(new, registered in `test:core` & `checkAll.js`)*: 4 comprehensive tests covering interval filtering, exact 40ms crossfade PCM math, real FFmpeg WAV synthesis/caching/fallback, and Step 4 UI/parity wiring.
+- **Verification:**
+  - `npm run check:all`: **ALL 6 GATES PASSED in 10.07s** (`194/194` core tests across 28 suites, Backend & Frontend `oxlint` 0 errors, Vite build PASS, Backend & Python syntax PASS).
+  - `node --test backend/tests/selective_clean_bgm.test.js backend/tests/vocal_activity_restoration.test.js`: **10/10 PASS**.
+  - Real `FanChaXiaoHua ep_1` (65.53s) read-only benchmark into `os.tmpdir()`: synthesized `selective_clean_bgm.wav` in **`0.28s`**!
+- **Next Steps:** Restart Backend (`Ctrl+C` → `node server.js` in `backend/`) and Refresh Frontend (`F5`), then open Batch Step 4 (`4. Clean BGM`), keep **`🎯 កាត់តែសំឡេងនិយាយចិន (Smart)`** active, and click **`Run 1-by-1`** (episodes with cached `no_vocals.wav` upgrade in ~0.3–1.5s each!).
 
 ### 2026-12-15 19:45 — Fixed Continuous Live Preview Audio Dropout (`#21->#26`) & Stuck `"Loading video…"` / Black Screen on Episode Switch (`EP 1 -> EP 2`) ✅
 - **Part 1 — Continuous Live Preview Audio Dropout (`segmentAudioPool.js`, `usePlayerAudioSync.js`, `webAudioScheduler.js`):**

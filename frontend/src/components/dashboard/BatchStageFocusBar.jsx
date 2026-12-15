@@ -171,6 +171,8 @@ export default function BatchStageFocusBar({
   onPipelineModeChange = null,
   separationPreset = 'turbo',
   onSeparationPresetChange = null,
+  cleanBgmMode = 'smart',
+  onCleanBgmModeChange = null,
   cardStageView = 'all',
   stageStatusFilter = 'all',
   onChangeStageStatusFilter,
@@ -187,6 +189,9 @@ export default function BatchStageFocusBar({
   openStudioDialog = null,
 }) {
   const activeDemucsPreset = separationPreset || 'turbo';
+  const activeCleanBgmMode = activeDemucsPreset === 'fight_sfx'
+    ? 'full'
+    : (cleanBgmMode || setupOptions?.cleanBgmMode || 'smart');
   const normalizedStage = normalizeBatchStageKey(cardStageView);
   const feature = useDubbingFeature(episodes, null, { separationPreset: activeDemucsPreset }) || {};
   const {
@@ -200,13 +205,14 @@ export default function BatchStageFocusBar({
     () => ({
       ...(stageCtx || {}),
       separationPreset: activeDemucsPreset,
+      cleanBgmMode: activeCleanBgmMode,
     }),
-    [stageCtx, activeDemucsPreset]
+    [stageCtx, activeDemucsPreset, activeCleanBgmMode]
   );
 
   const effectiveSetupOptions = React.useMemo(
-    () => ({ ...setupOptions, separationPreset: activeDemucsPreset }),
-    [setupOptions, activeDemucsPreset]
+    () => ({ ...setupOptions, separationPreset: activeDemucsPreset, cleanBgmMode: activeCleanBgmMode }),
+    [setupOptions, activeDemucsPreset, activeCleanBgmMode]
   );
 
   // Unified target planner across ALL 5 tabs ('all', 'translate', 'tts', 'autofit', 'demucs') + 'compact'
@@ -1112,6 +1118,61 @@ export default function BatchStageFocusBar({
                     );
                   })}
                 </div>
+                {activeDemucsPreset !== 'fight_sfx' && (
+                  <div
+                    role="group"
+                    aria-label="Clean BGM Selective Mode"
+                    data-testid="clean-bgm-mode-toggle"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                  >
+                    {[
+                      {
+                        id: 'smart',
+                        label: '🎯 កាត់តែសំឡេងនិយាយចិន (Smart)',
+                        title: 'រក្សា Original Audio 100% ក្រៅម៉ោង CSV (ភ្លេងច្រៀង, SFX កង្កែប/កំប្លែង, សើច, វាយគ្នា) — កាត់តែក្នុងចន្លោះម៉ោងនិយាយចិន ដោយ Crossfade 40ms (~1–2s ពី cache)',
+                        activeBg: 'rgba(56, 189, 248, 0.22)',
+                        activeBorder: 'rgba(56, 189, 248, 0.55)',
+                        activeColor: '#7DD3FC',
+                      },
+                      {
+                        id: 'full',
+                        label: '🔇 កាត់ទាំងអស់ (Full)',
+                        title: 'កាត់សំឡេងច្រៀង និងសំឡេងនិយាយចេញទាំងអស់ពេញវីដេអូ (Demucs Full)',
+                        activeBg: 'rgba(148, 163, 184, 0.22)',
+                        activeBorder: 'rgba(148, 163, 184, 0.55)',
+                        activeColor: '#E2E8F0',
+                      },
+                    ].map((modeOpt) => {
+                      const isModeSelected = activeCleanBgmMode === modeOpt.id;
+                      return (
+                        <button
+                          key={modeOpt.id}
+                          type="button"
+                          data-testid={`btn-clean-bgm-mode-${modeOpt.id}`}
+                          aria-pressed={isModeSelected}
+                          disabled={isCleanBgmRunning}
+                          onClick={() => onCleanBgmModeChange?.(modeOpt.id)}
+                          title={modeOpt.title}
+                          style={{
+                            height: 24,
+                            padding: '0 8px',
+                            borderRadius: 999,
+                            fontSize: '10.5px',
+                            fontWeight: isModeSelected ? 700 : 600,
+                            cursor: isCleanBgmRunning ? 'not-allowed' : 'pointer',
+                            opacity: isCleanBgmRunning && !isModeSelected ? 0.5 : 1,
+                            background: isModeSelected ? modeOpt.activeBg : 'var(--bg-elevated-panel)',
+                            border: `1px solid ${isModeSelected ? modeOpt.activeBorder : 'var(--border-subtle)'}`,
+                            color: isModeSelected ? modeOpt.activeColor : 'var(--text-secondary)',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {modeOpt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 {isCleanBgmRunning ? (
                   <button
                     type="button"

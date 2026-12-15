@@ -235,6 +235,7 @@ export function resolveEpisodeBgmForPreset(ep, expectedPreset = null) {
         bgmAudioUrl: art.bgmAudioUrl || null,
         cleanBgmPath: art.cleanBgmPath || null,
         separationPreset: preset,
+        cleanBgmMode: art.cleanBgmMode || ep.cleanBgmMode || null,
       };
     }
   }
@@ -247,6 +248,7 @@ export function resolveEpisodeBgmForPreset(ep, expectedPreset = null) {
         bgmAudioUrl: url,
         cleanBgmPath: pathVal,
         separationPreset: activePreset,
+        cleanBgmMode: ep.cleanBgmMode || null,
       };
     }
   }
@@ -300,22 +302,35 @@ export function getEpisodeMissingAudioCount(ep, { isAudioReady = null, epBrokenS
   return Number(segmentCount || 0);
 }
 
-export function checkEpisodeHasDemucsReady(ep, completedDemucsEpIds = null, demucsLiveStats = null, expectedPreset = null) {
+export function checkEpisodeHasDemucsReady(ep, completedDemucsEpIds = null, demucsLiveStats = null, expectedPreset = null, expectedCleanBgmMode = null) {
   if (!ep) return false;
   const preset = expectedPreset ? String(expectedPreset).toLowerCase() : null;
+  const desiredMode = (expectedCleanBgmMode && preset !== 'fight_sfx')
+    ? String(expectedCleanBgmMode).toLowerCase()
+    : null;
   if (demucsLiveStats && demucsLiveStats[ep.id]?.isDone) {
     const livePreset = demucsLiveStats[ep.id]?.separationPreset ? String(demucsLiveStats[ep.id].separationPreset).toLowerCase() : null;
-    if (!preset || !livePreset || livePreset === preset) return true;
+    const liveMode = demucsLiveStats[ep.id]?.cleanBgmMode ? String(demucsLiveStats[ep.id].cleanBgmMode).toLowerCase() : null;
+    if ((!preset || !livePreset || livePreset === preset) && (!desiredMode || !liveMode || liveMode === desiredMode)) {
+      return true;
+    }
   }
   if (ep.isDemucsDone === false && ep.hasDemucs === false) {
     return false;
   }
   if (preset) {
-    if (resolveEpisodeBgmForPreset(ep, preset)) return true;
-    if (Array.isArray(ep.separationPresetsReady) && ep.separationPresetsReady.includes(preset)) {
+    const resolved = resolveEpisodeBgmForPreset(ep, preset);
+    if (resolved) {
+      if (!desiredMode) return true;
+      const isSelectiveUrl = String(resolved.bgmAudioUrl || resolved.cleanBgmPath || '').includes('selective_clean_bgm.wav');
+      const actualMode = resolved.cleanBgmMode || (isSelectiveUrl ? 'smart' : 'full');
+      return actualMode === desiredMode;
+    }
+    if (!desiredMode && Array.isArray(ep.separationPresetsReady) && ep.separationPresetsReady.includes(preset)) {
       return true;
     }
     if (
+      !desiredMode &&
       (ep.hasDemucs || ep.isDemucsDone) &&
       String(ep.separationPreset || 'turbo').toLowerCase() === preset
     ) {

@@ -134,6 +134,7 @@ export function useGeminiRouteController(props) {
     episodes,
     currentSeriesId,
     separationPreset: setup.separationPreset,
+    cleanBgmMode: setup.cleanBgmMode,
     queueView,
     batchFields,
     batchSetters,

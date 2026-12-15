@@ -61,6 +61,8 @@ export default function DubbingStepCardsBar({
   setupOptions = {},
   separationPreset = null,
   onSeparationPresetChange = null,
+  cleanBgmMode = null,
+  onCleanBgmModeChange = null,
   activeStageView = 'all',
   onSelectStageView = null,
   navOnly = false,
@@ -99,8 +101,12 @@ export default function DubbingStepCardsBar({
     return { female, male, low: 0 };
   }, [episodes, genderCsvSummary]);
   const [localSepPreset, setLocalSepPreset] = React.useState('turbo');
+  const [localCleanBgmMode, setLocalCleanBgmMode] = React.useState('smart');
 
   const activeSepPreset = separationPreset || setupOptions?.separationPreset || localSepPreset;
+  const activeCleanBgmMode = activeSepPreset === 'fight_sfx'
+    ? 'full'
+    : (cleanBgmMode || setupOptions?.cleanBgmMode || localCleanBgmMode);
 
   const feature = useDubbingFeature(episodes, null, { separationPreset: activeSepPreset }) || {};
   const {
@@ -117,9 +123,16 @@ export default function DubbingStepCardsBar({
     }
   }, [onSeparationPresetChange]);
 
+  const handleSelectCleanBgmMode = React.useCallback((nextMode) => {
+    setLocalCleanBgmMode(nextMode);
+    if (typeof onCleanBgmModeChange === 'function') {
+      onCleanBgmModeChange(nextMode);
+    }
+  }, [onCleanBgmModeChange]);
+
   const effectiveSetupOptions = React.useMemo(
-    () => ({ ...setupOptions, separationPreset: activeSepPreset }),
-    [setupOptions, activeSepPreset]
+    () => ({ ...setupOptions, separationPreset: activeSepPreset, cleanBgmMode: activeCleanBgmMode }),
+    [setupOptions, activeSepPreset, activeCleanBgmMode]
   );
 
   const selectedList = React.useMemo(() => {
@@ -1217,6 +1230,70 @@ export default function DubbingStepCardsBar({
         </div>
         )}
 
+        {/* Clean BGM Smart vs Full Mode Toggle */}
+        {!navOnly && activeSepPreset !== 'fight_sfx' && (
+        <div
+          role="group"
+          aria-label="Clean BGM Selective Mode"
+          data-testid="clean-bgm-mode-bar"
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 4,
+            flexWrap: 'wrap',
+          }}
+        >
+          {[
+            {
+              id: 'smart',
+              label: '🎯 កាត់តែសំឡេងនិយាយចិន (Smart)',
+              title: 'រក្សា Original 100% ក្រៅម៉ោង CSV (ភ្លេងច្រៀង, SFX កង្កែប/កំប្លែង, សើច) — កាត់តែក្នុងម៉ោងនិយាយចិន (Crossfade 40ms)',
+              activeBg: 'rgba(56, 189, 248, 0.22)',
+              activeBorder: 'rgba(56, 189, 248, 0.55)',
+              activeColor: '#7DD3FC',
+            },
+            {
+              id: 'full',
+              label: '🔇 កាត់ទាំងអស់ (Full)',
+              title: 'កាត់សំឡេងច្រៀង និងនិយាយចេញទាំងអស់ពេញវីដេអូ (Demucs Full)',
+              activeBg: 'rgba(148, 163, 184, 0.22)',
+              activeBorder: 'rgba(148, 163, 184, 0.55)',
+              activeColor: '#E2E8F0',
+            },
+          ].map((opt) => {
+            const isSelected = activeCleanBgmMode === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`btn-card-clean-bgm-mode-${opt.id}`}
+                aria-pressed={isSelected}
+                disabled={isCleanBgmRunning}
+                onClick={() => handleSelectCleanBgmMode(opt.id)}
+                title={opt.title}
+                style={{
+                  padding: '2px 7px',
+                  borderRadius: 999,
+                  fontSize: 'var(--text-2xs)',
+                  fontWeight: isSelected ? 700 : 600,
+                  lineHeight: 1.35,
+                  cursor: isCleanBgmRunning ? 'not-allowed' : 'pointer',
+                  opacity: isCleanBgmRunning && !isSelected ? 0.5 : 1,
+                  background: isSelected ? opt.activeBg : 'var(--bg-elevated-panel)',
+                  border: `1px solid ${isSelected ? opt.activeBorder : 'var(--border-subtle)'}`,
+                  color: isSelected ? opt.activeColor : 'var(--text-secondary)',
+                  whiteSpace: 'nowrap',
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+        )}
+
         {(!navOnly || isCleanBgmRunning) && (
         <div
           onClick={(e) => e.stopPropagation()}
@@ -1242,7 +1319,7 @@ export default function DubbingStepCardsBar({
               <button
                 type="button"
                 onClick={async () => {
-                  const unseparated = targetEpisodes.filter((ep) => !checkEpisodeHasDemucsReady(ep, null, null, activeSepPreset));
+                  const unseparated = targetEpisodes.filter((ep) => !checkEpisodeHasDemucsReady(ep, null, null, activeSepPreset, activeCleanBgmMode));
                   if (unseparated.length === 0) {
                     if (typeof openStudioDialog === 'function') {
                       await openStudioDialog({

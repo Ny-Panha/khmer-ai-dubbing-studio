@@ -28,6 +28,7 @@ export function useBatchDemucsRunner({
   episodes,
   currentSeriesId,
   separationPreset,
+  cleanBgmMode = 'smart',
   queueView,
   batchFields,
   batchSetters,
@@ -156,6 +157,7 @@ export function useBatchDemucsRunner({
       targetSeriesId,
       episodeId: ep.id,
       separationPreset,
+      cleanBgmMode,
       force,
       cancellationRef,
     });

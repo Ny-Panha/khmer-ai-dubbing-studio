@@ -14,6 +14,7 @@ import {
 const PIPELINE_MODES = ['standard', 'fast_ocr', 'ocr_only'];
 const TRANSLATION_PROVIDERS = ['auto', 'openai', 'gemini'];
 const SEPARATION_PRESETS = ['turbo', 'ffmpeg_fast', 'fight_sfx'];
+const CLEAN_BGM_MODES = ['smart', 'full'];
 
 // Batch execution state (TTS, Demucs, repair, Run-All-3) is owned per folder: episode ids such
 // as ep_1/ep_3 exist in several series folders, so every field below lives in the bucket of the
@@ -144,6 +145,9 @@ export function useBatchSetupPreferences(activeEpisode, activeSeries, isOpen) {
     const valid = SEPARATION_PRESETS.includes(nextPreset) ? nextPreset : 'turbo';
     setSeparationPresetOverride({ seriesKey: activeSeriesKey, preset: valid });
   }, [activeSeriesKey]);
+  const [cleanBgmMode, setCleanBgmMode] = useState(() =>
+    readSavedLocalOption('dragondub_clean_bgm_mode', CLEAN_BGM_MODES, 'smart')
+  );
   const [dubbingMode, setDubbingMode] = useState('dialogue');
   const [recapStyle, setRecapStyle] = useState('story_recap');
   const [narratorGender, setNarratorGender] = useState('male');
@@ -158,6 +162,10 @@ export function useBatchSetupPreferences(activeEpisode, activeSeries, isOpen) {
   useEffect(() => {
     writeSavedLocalOption('dragondub_translation_provider', translationProvider);
   }, [translationProvider]);
+
+  useEffect(() => {
+    writeSavedLocalOption('dragondub_clean_bgm_mode', cleanBgmMode);
+  }, [cleanBgmMode]);
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -225,6 +233,8 @@ export function useBatchSetupPreferences(activeEpisode, activeSeries, isOpen) {
     setTranslationProvider,
     separationPreset,
     setSeparationPreset,
+    cleanBgmMode,
+    setCleanBgmMode,
     dubbingMode,
     setDubbingMode,
     recapStyle,

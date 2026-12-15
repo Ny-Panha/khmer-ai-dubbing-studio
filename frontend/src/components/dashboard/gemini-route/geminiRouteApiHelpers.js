@@ -218,7 +218,7 @@ export function resolveEpisodeVideoRef(ep, fallback = '') {
   return firstTruthy(video.videoPath, video.videoUrl, ep && ep.videoFile, ep && ep.sourceVideoPath) || fallback;
 }
 
-export async function postDemucsSeparateRequest({ videoRef, targetSeriesId, episodeId, separationPreset, force, cancellationRef }) {
+export async function postDemucsSeparateRequest({ videoRef, targetSeriesId, episodeId, separationPreset, cleanBgmMode = 'smart', force, cancellationRef }) {
   try {
     const res = await fetch('/api/audio/separate', {
       method: 'POST',
@@ -228,6 +228,7 @@ export async function postDemucsSeparateRequest({ videoRef, targetSeriesId, epis
         seriesId: targetSeriesId,
         episodeId,
         separationPreset,
+        cleanBgmMode,
         force: Boolean(force),
       }),
     });

@@ -3,11 +3,23 @@ const path = require("path");
 const { resolveMediaFile } = require("../../utils/pathUtils");
 const { measureQuietStemMakeupFilter } = require("../../services/ffmpegService");
 const audioSeparationService = require("../../services/audioSeparationService");
+const {
+  SELECTIVE_CLEAN_BGM_FILENAME,
+  SELECTIVE_CLEAN_BGM_META_FILENAME,
+  SELECTIVE_CLEAN_BGM_VERSION,
+  normalizeCleanBgmMode,
+  mergeAndPadSelectiveIntervals,
+  computeSelectiveIntervalsHash,
+  readSelectiveMeta,
+  resolveFullNoVocalsStemPath,
+  synthesizeSelectiveCleanBgm,
+} = require("../../services/selectiveCleanBgmService");
 const { getUploadsDir, configureLongRunningSocket, firstTruthy } = require("./audioHelpers");
 const {
   parseSubtitleIntervalTime,
   normalizeSubtitleSpeechIntervals,
   getEpisodeSubtitleSpeechIntervals,
+  getEpisodeCleanBgmMode,
   searchSeriesVideoFallback,
   readProvenanceJobId,
   persistCleanBgmMetadata,
@@ -54,7 +66,7 @@ function findCachedSeparationCandidate(inputVideoPath, separationPreset, scope =
 
 async function handleSeparationStatus(req, res) {
   try {
-    const { videoPath, videoFileName, videoId, seriesId, episodeId, separationPreset } = req.body;
+    const { videoPath, videoFileName, videoId, seriesId, episodeId, separationPreset, cleanBgmMode } = req.body;
     const rawVideoRef = firstTruthy(videoPath, videoId, videoFileName);
     if (!rawVideoRef) {
       return res.status(400).json({ success: false, error: "Missing video reference" });
@@ -66,33 +78,55 @@ async function handleSeparationStatus(req, res) {
     }
 
     const found = findCachedSeparationCandidate(inputVideoPath, separationPreset, videoScope);
-    const noVocalsPath = path.join(found.cacheDir, "no_vocals.wav");
+    const baseNoVocalsPath = path.join(found.cacheDir, "no_vocals.wav");
     const stemsValid = typeof audioSeparationService.validateDemucsStems === "function"
       ? audioSeparationService.validateDemucsStems(found.cacheDir)
-      : fs.existsSync(noVocalsPath);
+      : fs.existsSync(baseNoVocalsPath);
 
-    if (!stemsValid || !fs.existsSync(noVocalsPath)) {
+    if (!stemsValid || !fs.existsSync(baseNoVocalsPath)) {
       return res.json({ success: true, available: false });
     }
 
+    const effectivePreset = firstTruthy(found.separationPreset, separationPreset, "turbo");
     if (typeof audioSeparationService.ensureCachedStemSfxRescued === "function") {
-      await audioSeparationService.ensureCachedStemSfxRescued(noVocalsPath, {
-        sfxOnly: (found.separationPreset || separationPreset) === "fight_sfx",
+      await audioSeparationService.ensureCachedStemSfxRescued(baseNoVocalsPath, {
+        sfxOnly: effectivePreset === "fight_sfx",
       });
     }
+
+    const persistedMode = getEpisodeCleanBgmMode(videoScope.seriesId, videoScope.episodeId, effectivePreset);
+    const desiredMode = effectivePreset === "fight_sfx"
+      ? "full"
+      : normalizeCleanBgmMode(cleanBgmMode || persistedMode || "smart", "smart");
+    const selectivePath = path.join(found.cacheDir, SELECTIVE_CLEAN_BGM_FILENAME);
+    const fullStemPath = resolveFullNoVocalsStemPath(found.cacheDir, baseNoVocalsPath);
+    const hasSelectiveBgm = fs.existsSync(selectivePath) && fs.statSync(selectivePath).size > 44;
+
+    let activeBgmPath = baseNoVocalsPath;
+    let activeMode = "full";
+    if (desiredMode === "smart" && hasSelectiveBgm) {
+      activeBgmPath = selectivePath;
+      activeMode = "smart";
+    } else if (desiredMode === "full" && fullStemPath) {
+      activeBgmPath = fullStemPath;
+      activeMode = "full";
+    }
+
     const stemMakeup = typeof measureQuietStemMakeupFilter === "function"
-      ? await measureQuietStemMakeupFilter(noVocalsPath)
+      ? await measureQuietStemMakeupFilter(activeBgmPath)
       : { gain: 1, boostDb: 0, meanDb: null, maxDb: null };
-    const relPath = path.relative(getUploadsDir(), noVocalsPath).replace(/\\/g, "/");
+    const relPath = path.relative(getUploadsDir(), activeBgmPath).replace(/\\/g, "/");
 
     return res.json({
       success: true,
       available: true,
       noVocalsUrl: `/uploads/${relPath}`,
-      noVocalsPath,
+      noVocalsPath: activeBgmPath,
       model: found.modelKey,
       cacheModelKey: found.modelKey,
-      separationPreset: firstTruthy(found.separationPreset, separationPreset, "turbo"),
+      separationPreset: effectivePreset,
+      cleanBgmMode: activeMode,
+      hasSelectiveBgm,
       jobId: readProvenanceJobId(found.cacheDir),
       stemMakeupGain: stemMakeup.gain,
       stemMakeupBoostDb: stemMakeup.boostDb,
@@ -192,17 +226,104 @@ function buildSeparationOptions(inputVideoPath, reqBody, speechIntervals) {
   return opts;
 }
 
-function resolveSeparationSuccessPayload(sepRes, resolvedPreset, noVocalsUrl, fallbackJobId) {
+function formatUploadMediaUrl(filePath, { cacheBust = false } = {}) {
+  const relPath = path.relative(getUploadsDir(), filePath).replace(/\\/g, "/");
+  return cacheBust ? `/uploads/${relPath}?t=${Date.now()}` : `/uploads/${relPath}`;
+}
+
+function isSelectiveCacheUpToDate(cacheDir, inputVideoPath, stemPath, speechIntervals) {
+  const selectivePath = path.join(cacheDir, SELECTIVE_CLEAN_BGM_FILENAME);
+  const metaPath = path.join(cacheDir, SELECTIVE_CLEAN_BGM_META_FILENAME);
+  if (!fs.existsSync(selectivePath)) return false;
+  const meta = readSelectiveMeta(metaPath);
+  if (!meta || meta.version !== SELECTIVE_CLEAN_BGM_VERSION) return false;
+  try {
+    const merged = mergeAndPadSelectiveIntervals(speechIntervals);
+    if (merged.length === 0) return false;
+    const expectedHash = computeSelectiveIntervalsHash(merged);
+    const origMtime = Math.floor(fs.statSync(inputVideoPath).mtimeMs);
+    const stemMtime = Math.floor(fs.statSync(stemPath).mtimeMs);
+    return (
+      meta.intervalsHash === expectedHash &&
+      meta.sourceMtimeMs === origMtime &&
+      meta.noVocalsMtimeMs === stemMtime &&
+      fs.statSync(selectivePath).size > 44
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function applyCleanBgmModePostProcess({
+  inputVideoPath,
+  sepRes,
+  resolvedPreset,
+  requestedMode,
+  speechIntervals,
+  forceRemix = false,
+}) {
+  const baseNoVocalsPath = sepRes.noVocalsPath;
+  const cacheDir = path.dirname(baseNoVocalsPath);
+  const fullStemPath = resolveFullNoVocalsStemPath(cacheDir, baseNoVocalsPath) || baseNoVocalsPath;
+
+  if (resolvedPreset === "fight_sfx" || requestedMode === "full") {
+    return {
+      finalPath: fullStemPath,
+      cleanBgmMode: "full",
+      selectiveApplied: false,
+      intervalCount: 0,
+      spokenSeconds: 0,
+      remixTimeSec: 0,
+      cacheBust: fullStemPath !== baseNoVocalsPath,
+    };
+  }
+
+  if (!Array.isArray(speechIntervals) || speechIntervals.length === 0) {
+    return {
+      finalPath: baseNoVocalsPath,
+      cleanBgmMode: "full",
+      selectiveApplied: false,
+      intervalCount: 0,
+      spokenSeconds: 0,
+      remixTimeSec: 0,
+      cacheBust: false,
+    };
+  }
+
+  const selectiveRes = await synthesizeSelectiveCleanBgm({
+    originalAudioPath: inputVideoPath,
+    noVocalsPath: fullStemPath,
+    outputPath: path.join(cacheDir, SELECTIVE_CLEAN_BGM_FILENAME),
+    speechIntervals,
+    force: Boolean(forceRemix),
+  });
+
+  return {
+    finalPath: selectiveRes.outputPath,
+    cleanBgmMode: selectiveRes.mode,
+    selectiveApplied: Boolean(selectiveRes.selectiveApplied),
+    intervalCount: selectiveRes.intervalCount || 0,
+    spokenSeconds: selectiveRes.spokenSeconds || 0,
+    remixTimeSec: selectiveRes.processingTimeSec || 0,
+    cacheBust: Boolean(selectiveRes.selectiveApplied),
+  };
+}
+
+function resolveSeparationSuccessPayload(sepRes, resolvedPreset, noVocalsUrl, fallbackJobId, extra = {}) {
   return {
     success: true,
     noVocalsUrl,
-    noVocalsPath: sepRes.noVocalsPath,
+    noVocalsPath: extra.finalPath || sepRes.noVocalsPath,
     isCached: sepRes.isCached,
     model: sepRes.model,
     separationPreset: resolvedPreset,
     cacheModelKey: sepRes.cacheModelKey || null,
     jobId: firstTruthy(sepRes.jobId, fallbackJobId) || null,
-    processingTimeSec: sepRes.processingTimeSec,
+    processingTimeSec: extra.processingTimeSec ?? sepRes.processingTimeSec,
+    cleanBgmMode: extra.cleanBgmMode || "full",
+    selectiveApplied: Boolean(extra.selectiveApplied),
+    intervalCount: extra.intervalCount || 0,
+    spokenSeconds: extra.spokenSeconds || 0,
   };
 }
 
@@ -216,7 +337,19 @@ async function handleSeparateAudio(req, res) {
   let streamStarted = false;
 
   try {
-    const { videoPath, videoFileName, videoId, seriesId, episodeId, separationPreset = "turbo", jobId = null } = req.body;
+    const {
+      videoPath,
+      videoFileName,
+      videoId,
+      seriesId,
+      episodeId,
+      separationPreset = "turbo",
+      cleanBgmMode: rawCleanBgmMode = "smart",
+      force = false,
+      forceDemucs = false,
+      remixOnly = false,
+      jobId = null,
+    } = req.body;
     const rawVideoRef = firstTruthy(videoPath, videoId, videoFileName);
     const videoScope = extractVideoPathScope(rawVideoRef, seriesId, episodeId);
     const inputVideoPath = resolveSeparationVideoPath(rawVideoRef, videoScope);
@@ -227,11 +360,73 @@ async function handleSeparateAudio(req, res) {
     const epMatch = inputVideoPath.match(/projects[/\\]([^/\\]+)[/\\]episodes[/\\]([^/\\]+)/);
     const pSeriesId = epMatch?.[1] || videoScope.seriesId;
     const pEpisodeId = epMatch?.[2] || videoScope.episodeId;
+    const requestedMode = separationPreset === "fight_sfx"
+      ? "full"
+      : normalizeCleanBgmMode(rawCleanBgmMode, "smart");
+
     let speechIntervals;
     try {
       speechIntervals = resolveRequestSpeechIntervals(req.body, pSeriesId, pEpisodeId).speechIntervals;
     } catch (intervalError) {
       return res.status(400).json({ success: false, error: intervalError.message });
+    }
+
+    // Fast 1-2s selective/full remix path when Demucs stems are already cached on disk
+    if (!forceDemucs && separationPreset !== "fight_sfx") {
+      const cachedCandidate = findCachedSeparationCandidate(inputVideoPath, separationPreset, videoScope);
+      const cachedValid = cachedCandidate?.cacheDir && (
+        typeof audioSeparationService.validateDemucsStems === "function"
+          ? audioSeparationService.validateDemucsStems(cachedCandidate.cacheDir)
+          : fs.existsSync(path.join(cachedCandidate.cacheDir, "no_vocals.wav"))
+      );
+      if (cachedValid) {
+        const stemPath = resolveFullNoVocalsStemPath(cachedCandidate.cacheDir);
+        const persistedMode = getEpisodeCleanBgmMode(pSeriesId, pEpisodeId, separationPreset);
+        const hasIntervals = Array.isArray(speechIntervals) && speechIntervals.length > 0;
+        const canServeFastRemix = Boolean(
+          stemPath && (
+            !force ||
+            remixOnly ||
+            (requestedMode === "smart" && hasIntervals && !isSelectiveCacheUpToDate(cachedCandidate.cacheDir, inputVideoPath, stemPath, speechIntervals)) ||
+            (requestedMode === "full" && persistedMode !== "full" && fs.existsSync(path.join(cachedCandidate.cacheDir, "no_vocals_full.wav")))
+          )
+        );
+        if (canServeFastRemix) {
+          const fakeSepRes = {
+            noVocalsPath: path.join(cachedCandidate.cacheDir, "no_vocals.wav"),
+            isCached: true,
+            model: cachedCandidate.modelKey || "htdemucs",
+            cacheModelKey: cachedCandidate.modelKey || null,
+            separationPreset: firstTruthy(cachedCandidate.separationPreset, separationPreset, "turbo"),
+            jobId: jobId || readProvenanceJobId(cachedCandidate.cacheDir),
+            processingTimeSec: 0,
+          };
+          const post = await applyCleanBgmModePostProcess({
+            inputVideoPath,
+            sepRes: fakeSepRes,
+            resolvedPreset: fakeSepRes.separationPreset,
+            requestedMode,
+            speechIntervals,
+            forceRemix: Boolean(force || remixOnly),
+          });
+          const finalUrl = formatUploadMediaUrl(post.finalPath, { cacheBust: post.cacheBust || Boolean(force) });
+          await persistCleanBgmMetadata(
+            pSeriesId,
+            pEpisodeId,
+            fakeSepRes.separationPreset,
+            finalUrl,
+            { ...fakeSepRes, noVocalsPath: post.finalPath },
+            fakeSepRes.jobId,
+            post
+          );
+          return res.json(
+            resolveSeparationSuccessPayload(fakeSepRes, fakeSepRes.separationPreset, finalUrl, fakeSepRes.jobId, {
+              ...post,
+              processingTimeSec: post.remixTimeSec,
+            })
+          );
+        }
+      }
     }
 
     if (isSeparationServiceBusy()) {
@@ -245,11 +440,28 @@ async function handleSeparateAudio(req, res) {
     const sepRes = await audioSeparationService.separateAudio(sepOptions);
     stopHeartbeat();
 
-    const { resolvedPreset, noVocalsUrl } = validateAndFormatSeparationResult(sepRes, separationPreset, jobId);
-    await persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, noVocalsUrl, sepRes, sepOptions.jobId);
+    const { resolvedPreset } = validateAndFormatSeparationResult(sepRes, separationPreset, jobId);
+    const post = await applyCleanBgmModePostProcess({
+      inputVideoPath,
+      sepRes,
+      resolvedPreset,
+      requestedMode,
+      speechIntervals,
+      forceRemix: Boolean(force),
+    });
+    const noVocalsUrl = formatUploadMediaUrl(post.finalPath, { cacheBust: post.cacheBust });
+    const persistedSepRes = { ...sepRes, noVocalsPath: post.finalPath };
+    await persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, noVocalsUrl, persistedSepRes, sepOptions.jobId, post);
 
     if (!res.writableEnded && !res.destroyed) {
-      return res.end(JSON.stringify(resolveSeparationSuccessPayload(sepRes, resolvedPreset, noVocalsUrl, sepOptions.jobId)));
+      return res.end(
+        JSON.stringify(
+          resolveSeparationSuccessPayload(persistedSepRes, resolvedPreset, noVocalsUrl, sepOptions.jobId, {
+            ...post,
+            processingTimeSec: Number(((sepRes.processingTimeSec || 0) + (post.remixTimeSec || 0)).toFixed(2)),
+          })
+        )
+      );
     }
   } catch (err) {
     stopHeartbeat();

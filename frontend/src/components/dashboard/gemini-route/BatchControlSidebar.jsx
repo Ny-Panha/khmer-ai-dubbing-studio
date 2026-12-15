@@ -30,6 +30,8 @@ export default function BatchControlSidebar({
     setTranslationProvider,
     separationPreset,
     setSeparationPreset,
+    cleanBgmMode,
+    setCleanBgmMode,
     dubbingMode,
     setDubbingMode,
     recapStyle,
@@ -122,9 +124,11 @@ export default function BatchControlSidebar({
       <DubbingStepCardsBar
         episodes={episodes}
         selectedEpIds={selectedEpIds}
-        setupOptions={{ pipelineMode, dubbingMode, genre, narratorGender, customDirection, separationPreset, translationProvider }}
+        setupOptions={{ pipelineMode, dubbingMode, genre, narratorGender, customDirection, separationPreset, cleanBgmMode, translationProvider }}
         separationPreset={separationPreset}
         onSeparationPresetChange={setSeparationPreset}
+        cleanBgmMode={cleanBgmMode}
+        onCleanBgmModeChange={setCleanBgmMode}
         activeStageView={cardStageView}
         onSelectStageView={handleToggleSidebarStageView}
         navOnly={true}

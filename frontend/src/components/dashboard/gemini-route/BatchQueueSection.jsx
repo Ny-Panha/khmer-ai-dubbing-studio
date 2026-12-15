@@ -38,6 +38,8 @@ export default function BatchQueueSection({
     customDirection,
     separationPreset,
     setSeparationPreset,
+    cleanBgmMode,
+    setCleanBgmMode,
     translationProvider,
   } = setup;
   const {
@@ -310,10 +312,12 @@ export default function BatchQueueSection({
       <BatchStageFocusBar
         episodes={episodes}
         selectedEpIds={selectedEpIds}
-        setupOptions={{ pipelineMode, dubbingMode, genre, narratorGender, customDirection, separationPreset, translationProvider }}
+        setupOptions={{ pipelineMode, dubbingMode, genre, narratorGender, customDirection, separationPreset, cleanBgmMode, translationProvider }}
         onPipelineModeChange={setPipelineMode}
         separationPreset={separationPreset}
         onSeparationPresetChange={setSeparationPreset}
+        cleanBgmMode={cleanBgmMode}
+        onCleanBgmModeChange={setCleanBgmMode}
         cardStageView={cardStageView}
         stageStatusFilter={stageStatusFilter}
         onChangeStageStatusFilter={handleChangeStageStatusFilter}

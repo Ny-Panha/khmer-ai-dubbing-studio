@@ -141,6 +141,10 @@ export function normalizeDubbingOptions(ep, stepType, options = {}, context = {}
   const separationPreset = ['turbo', 'studio', 'ffmpeg_fast', 'fight_sfx'].includes(String(rawSepPreset).toLowerCase())
     ? String(rawSepPreset).toLowerCase()
     : 'turbo';
+  const rawCleanBgmMode = String(options.cleanBgmMode || 'smart').trim().toLowerCase();
+  const cleanBgmMode = separationPreset === 'fight_sfx'
+    ? 'full'
+    : (rawCleanBgmMode === 'full' ? 'full' : 'smart');
 
   // Build merged speakerMap with strict priority:
   // 1. Explicit options.speakerMap
@@ -192,6 +196,7 @@ export function normalizeDubbingOptions(ep, stepType, options = {}, context = {}
     speed,
     speakerMap,
     separationPreset,
+    cleanBgmMode,
     seriesGlossary: options.seriesGlossary || activeSeries?.glossary,
   };
 }

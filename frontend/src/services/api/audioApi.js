@@ -352,8 +352,8 @@ export async function updateSegmentSpeedApi({ seriesId, episodeId, segmentId, se
 /**
  * Trigger AI Vocal Separation (Demucs Turbo / Studio / FFmpeg Instant Clean BGM) for a single episode or video
  */
-export async function separateAudioApi({ videoPath, seriesId = null, episodeId = null, twoStems = 'vocals', model, separationPreset = 'turbo', force = false, jobId = null, signal } = {}) {
-  const payload = { videoPath, seriesId, episodeId, twoStems, separationPreset, force: Boolean(force) };
+export async function separateAudioApi({ videoPath, seriesId = null, episodeId = null, twoStems = 'vocals', model, separationPreset = 'turbo', cleanBgmMode = 'smart', force = false, jobId = null, signal } = {}) {
+  const payload = { videoPath, seriesId, episodeId, twoStems, separationPreset, cleanBgmMode, force: Boolean(force) };
   if (model) {
     payload.model = model;
   }
@@ -389,11 +389,17 @@ export async function getSeparationProgressApi(videoPath, { seriesId = null, epi
 /**
  * Check AI Vocal Separation final status for a given videoPath
  */
-export async function getSeparationStatusApi(videoPath, { seriesId = null, episodeId = null, separationPreset = null, signal } = {}) {
+export async function getSeparationStatusApi(videoPath, { seriesId = null, episodeId = null, separationPreset = null, cleanBgmMode = null, signal } = {}) {
   const res = await fetchInteractiveApi('/api/audio/separation-status', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ videoPath, seriesId, episodeId, ...(separationPreset ? { separationPreset } : {}) }),
+    body: JSON.stringify({
+      videoPath,
+      seriesId,
+      episodeId,
+      ...(separationPreset ? { separationPreset } : {}),
+      ...(cleanBgmMode ? { cleanBgmMode } : {}),
+    }),
     signal,
   });
   return await parseResponseJson(res, 'Failed to check separation status');

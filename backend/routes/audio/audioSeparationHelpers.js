@@ -5,7 +5,10 @@ const {
   sanitizeEpisodeId,
   resolveMediaFile,
 } = require("../../utils/pathUtils");
-const { getSegmentChineseText, shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
+const {
+  extractSelectiveDialogueIntervals,
+  normalizeCleanBgmMode,
+} = require("../../services/selectiveCleanBgmService");
 const { parseTimeToSec } = require("../../services/ffmpegService");
 const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
 const { getUploadsDir } = require("./audioHelpers");
@@ -49,14 +52,29 @@ function normalizeSubtitleSpeechIntervals(rawIntervals) {
 }
 
 function extractIntervalFromSegment(segment) {
-  if (!getSegmentChineseText(segment)) return null;
-  if (shouldSkipNonSpeechTts(segment)) return null;
-  const start = parseSubtitleIntervalTime(firstDefined(segment.audioStartSec, segment.startSeconds, segment.startSec, segment.start));
-  if (start === null) return null;
-  const explicitEnd = parseSubtitleIntervalTime(firstDefined(segment.audioEndSec, segment.endSeconds, segment.endSec, segment.end));
-  const duration = parseSubtitleIntervalTime(firstDefined(segment.audioDuration, segment.audioDurationSec, segment.duration));
-  const end = explicitEnd !== null ? explicitEnd : (Number.isFinite(duration) && duration > 0 ? start + duration : null);
-  return end !== null && end > start ? { start, end } : null;
+  const intervals = extractSelectiveDialogueIntervals([segment]);
+  return intervals.length > 0 ? intervals[0] : null;
+}
+
+function getEpisodeCleanBgmMode(seriesId, episodeId, separationPreset = null) {
+  if (!seriesId || !episodeId) return null;
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const cleanEpisode = sanitizeEpisodeId(episodeId);
+  const seriesMetaPath = path.join(getUploadsDir(), "projects", cleanSeries, "series.json");
+  try {
+    if (!fs.existsSync(seriesMetaPath)) return null;
+    const seriesManifest = JSON.parse(fs.readFileSync(seriesMetaPath, "utf8"));
+    const ep = (seriesManifest?.episodes || []).find(
+      (item) => sanitizeEpisodeId(item.id) === cleanEpisode || String(item.id) === String(episodeId)
+    );
+    if (!ep) return null;
+    const presetKey = separationPreset ? String(separationPreset).trim().toLowerCase() : null;
+    const artMode = presetKey ? ep.separationArtifacts?.[presetKey]?.cleanBgmMode : null;
+    const raw = artMode || ep.cleanBgmMode || null;
+    return raw ? normalizeCleanBgmMode(raw, "smart") : null;
+  } catch {
+    return null;
+  }
 }
 
 function getEpisodeSubtitleSpeechIntervals(seriesId, episodeId) {
@@ -149,12 +167,18 @@ function readProvenanceJobId(cacheDir) {
   }
 }
 
-async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, noVocalsUrl, sepRes, fallbackJobId) {
+async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, noVocalsUrl, sepRes, fallbackJobId, extra = {}) {
   if (!pSeriesId || !pEpisodeId) return;
   const cleanPSeries = sanitizeProjectName(pSeriesId);
   const cleanPEp = sanitizeEpisodeId(pEpisodeId);
   const metaPath = path.join(getUploadsDir(), "projects", cleanPSeries, "series.json");
   if (!fs.existsSync(metaPath)) return;
+
+  const resolvedCleanBgmMode = extra.cleanBgmMode || sepRes?.cleanBgmMode || null;
+  const selectiveApplied = Boolean(extra.selectiveApplied ?? sepRes?.selectiveApplied);
+  const intervalCount = Number.isFinite(Number(extra.intervalCount ?? sepRes?.intervalCount))
+    ? Number(extra.intervalCount ?? sepRes?.intervalCount)
+    : null;
 
   let persistedOk = false;
   await withSeriesMetadataLock(cleanPSeries, async () => {
@@ -169,6 +193,9 @@ async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, no
         model: sepRes.model || null,
         cacheModelKey: sepRes.cacheModelKey || null,
         jobId: sepRes.jobId || fallbackJobId || null,
+        ...(resolvedCleanBgmMode ? { cleanBgmMode: resolvedCleanBgmMode } : {}),
+        selectiveApplied,
+        ...(intervalCount !== null ? { selectiveIntervalCount: intervalCount } : {}),
         updatedAt: Date.now(),
       };
       targetEp.bgmAudioUrl = noVocalsUrl;
@@ -176,8 +203,11 @@ async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, no
       targetEp.isDemucsDone = true;
       targetEp.hasDemucs = true;
       targetEp.separationPreset = resolvedPreset;
+      if (resolvedCleanBgmMode) {
+        targetEp.cleanBgmMode = resolvedCleanBgmMode;
+      }
       persistedOk = true;
-      console.log(`[AudioSeparation] ✅ Auto-persisted clean BGM (${resolvedPreset}) into series.json for episode ${cleanPEp}`);
+      console.log(`[AudioSeparation] ✅ Auto-persisted clean BGM (${resolvedPreset}${resolvedCleanBgmMode ? `/${resolvedCleanBgmMode}` : ""}) into series.json for episode ${cleanPEp}`);
       return true;
     }, { skipDiskHydration: true, skipNormalize: true });
   });
@@ -191,6 +221,7 @@ module.exports = {
   parseSubtitleIntervalTime,
   normalizeSubtitleSpeechIntervals,
   getEpisodeSubtitleSpeechIntervals,
+  getEpisodeCleanBgmMode,
   searchSeriesVideoFallback,
   readProvenanceJobId,
   persistCleanBgmMetadata,

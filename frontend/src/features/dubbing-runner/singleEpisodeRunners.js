@@ -1299,7 +1299,8 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   }
 
   const separationPreset = norm.separationPreset || 'turbo';
-  const hasDemucs = checkEpisodeHasDemucsReady(ep, null, null, separationPreset);
+  const cleanBgmMode = norm.cleanBgmMode || 'smart';
+  const hasDemucs = checkEpisodeHasDemucsReady(ep, null, null, separationPreset, options.cleanBgmMode ? cleanBgmMode : null);
   if (hasDemucs && !norm.force) {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_demucs' });
   }
@@ -1308,11 +1309,14 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   let adoptedActiveJob = false;
   let adoptedFromGlobal = false;
   let adoptedJobIdKnown = true;
-  const presetLabel = separationPreset === 'ffmpeg_fast'
+  const modeTag = separationPreset === 'fight_sfx'
+    ? ''
+    : (cleanBgmMode === 'full' ? ' · Full' : ' · 🎯 Smart');
+  const presetLabel = (separationPreset === 'ffmpeg_fast'
     ? '⚡ FFmpeg Instant (5s)'
     : (separationPreset === 'fight_sfx'
       ? '⚔️ Fight SFX Only (កាត់ភ្លេងចិន)'
-      : (separationPreset === 'studio' ? '🎧 Studio Quality' : '⚡ Demucs Turbo'));
+      : (separationPreset === 'studio' ? '🎧 Studio Quality' : '⚡ Demucs Turbo'))) + modeTag;
   const displayModel = separationPreset === 'ffmpeg_fast'
     ? 'ffmpeg_fast'
     : (separationPreset === 'fight_sfx' ? 'htdemucs (4-stem SFX)' : (options.model || 'htdemucs'));
@@ -1454,6 +1458,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
         seriesId,
         episodeId: ep.id,
         separationPreset,
+        cleanBgmMode,
         force: norm.force,
         jobId: sepJobId,
         ...(options.model ? { model: options.model } : {}),
@@ -1736,6 +1741,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   if (norm.force && sepRes.jobId && sepRes.jobId !== sepJobId) {
     throw new Error(`Separation job mismatch: expected "${sepJobId}" but got "${sepRes.jobId}"`);
   }
+  const finalCleanBgmMode = sepRes.cleanBgmMode || cleanBgmMode;
   if (typeof patchEpisode === 'function') {
     try {
       patchEpisode(ep.id, (prev) => ({
@@ -1744,6 +1750,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
         bgmAudioUrl: sepRes.noVocalsUrl,
         cleanBgmPath: sepRes.noVocalsPath || prev?.cleanBgmPath || null,
         separationPreset,
+        cleanBgmMode: finalCleanBgmMode,
         separationPresetsReady: Array.from(new Set([...(prev?.separationPresetsReady || []), separationPreset])),
         separationArtifacts: {
           ...(prev?.separationArtifacts || {}),
@@ -1751,6 +1758,8 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
             bgmAudioUrl: sepRes.noVocalsUrl,
             cleanBgmPath: sepRes.noVocalsPath || null,
             separationPreset,
+            cleanBgmMode: finalCleanBgmMode,
+            selectiveApplied: Boolean(sepRes.selectiveApplied),
             completedAt: Date.now(),
           },
         },
@@ -1761,7 +1770,20 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   } else if (typeof refreshSeries === 'function') {
     await refreshSeries();
   }
-  console.log(`[Clean BGM 🔇] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់ (${separationPreset})!`);
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    try {
+      window.dispatchEvent(new CustomEvent('demucs-separation-ready', {
+        detail: {
+          seriesId,
+          episodeId: ep.id,
+          videoPath: videoRef,
+          noVocalsUrl: sepRes.noVocalsUrl,
+          cleanBgmMode: finalCleanBgmMode,
+        },
+      }));
+    } catch (_) {}
+  }
+  console.log(`[Clean BGM 🔇] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់ (${separationPreset}/${finalCleanBgmMode})!`);
   setRunnerLiveStats((prev) => ({
     ...prev,
     demucs: {
