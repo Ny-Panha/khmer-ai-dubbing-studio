@@ -31,6 +31,7 @@ const {
 const { GENERATION_MODES } = require("../services/pipeline/pipelineTypes");
 const { scanEpisodeBrokenSegments } = require("../utils/translationQuality");
 const { buildDiskAudioChecker } = require("../services/repairBrokenService");
+const { isNonRecurringSpeakerRole } = require("../models/speakerRegistry");
 const { events: stepProgressEvents, getStepProgressSnapshot } = require("../utils/stepProgressEvents");
 
 const router = express.Router();
@@ -312,8 +313,8 @@ router.post("/generate", async (req, res) => {
 
       // STEP 5: Re-Translate Safety — snapshot episode's scriptData AND series.json before overwriting
       try {
-        const seriesCleanId = String(seriesId).replace(/[/\\?%*:|"<>]/g, '_');
-        const episodeCleanId = String(episodeId).replace(/[/\\?%*:|"<>]/g, '_');
+        const seriesCleanId = sanitizeProjectName(seriesId);
+        const episodeCleanId = sanitizeEpisodeId(episodeId);
         const seriesDir = path.join(uploadsDir, 'projects', seriesCleanId);
         const episodeDir = path.join(seriesDir, 'episodes', episodeCleanId);
         const backupsDir = path.join(episodeDir, 'backups');
@@ -413,11 +414,27 @@ router.post("/generate", async (req, res) => {
       for (const ch of seriesMeta.glossary.characters) {
         if (!ch || !ch.name) continue;
         const k = String(ch.name).trim();
-        if (!mergedSeriesSpeakerMap[k] && (ch.voiceId || ch.khmerVoiceId)) {
+        const cid = ch.speakerId || ch.id || k;
+        if (isNonRecurringSpeakerRole(k, cid)) continue;
+        const resolvedVoice = ch.khmerVoiceId || ch.voiceId;
+        if (!resolvedVoice) continue;
+        const chGender = String(ch.gender || ch.voiceGender || "").toLowerCase();
+        const isFemale = chGender === "female" || chGender === "f" || chGender === "ស្រី";
+        const isMale = chGender === "male" || chGender === "m" || chGender === "ប្រុស";
+        const voiceIsFemale = String(resolvedVoice).toLowerCase().includes("sreymom");
+        if (!ch.manualCharacterOverridden && ((isFemale && !voiceIsFemale) || (isMale && voiceIsFemale))) {
+          continue;
+        }
+        const isCharManual = Boolean(ch.manualCharacterOverridden);
+        if (!mergedSeriesSpeakerMap[k]) {
           mergedSeriesSpeakerMap[k] = {
             ...ch,
-            speakerId: ch.speakerId || ch.id,
-            khmerVoiceId: ch.khmerVoiceId || ch.voiceId,
+            speakerId: cid,
+            khmerVoiceId: resolvedVoice,
+            voiceId: resolvedVoice,
+            voiceAssignmentSource: isCharManual ? "manual" : "series_glossary",
+            userOverridden: isCharManual,
+            manualCharacterOverridden: isCharManual,
           };
         }
       }
@@ -871,6 +888,10 @@ router.get("/:jobId/status", (req, res) => {
 router.post("/:jobId/pause", (req, res) => {
   const { jobId } = req.params;
   try {
+    const existing = getJob(jobId);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: `រកមិនឃើញ Job #${jobId} ឡើយ` });
+    }
     pauseJobRenderProcess(jobId);
     const job = pauseJob(jobId);
     if (!job) {

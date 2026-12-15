@@ -201,6 +201,18 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
     },
   }));
 
+  // If user clicked Stop while startGenerationJob POST was in flight, cancel backend job immediately
+  if (signal?.aborted) {
+    try {
+      await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ seriesId, episodeId: ep.id }),
+      });
+    } catch (_) {}
+    throw new Error('Translation aborted by user');
+  }
+
   // Poll until 100% completed on disk
   let lastLoggedProgress = -1;
   while (!signal?.aborted) {
@@ -501,6 +513,17 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
     const pollIntervalMs = Number(options?.pollIntervalMs) > 0 ? Number(options.pollIntervalMs) : 1500;
     let lastLoggedRepair = -1;
 
+    if (signal?.aborted) {
+      try {
+        await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ seriesId, episodeId: ep.id }),
+        });
+      } catch (_) {}
+      return createStepResult({ status: STEP_STATUS.CANCELLED, jobId, reason: 'aborted' });
+    }
+
     while (!signal?.aborted) {
       await new Promise((resolve) => {
         if (signal?.aborted) return resolve();
@@ -548,7 +571,13 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
         return createStepResult({ status: STEP_STATUS.CANCELLED, jobId, reason: 'aborted' });
       }
 
-      const statusRes = await getJobStatus(jobId, { seriesId, episodeId: ep.id, signal }).catch(() => null);
+      const repairPollTimed = createTimedAbortSignal(signal, 12000);
+      let statusRes = null;
+      try {
+        statusRes = await getJobStatus(jobId, { seriesId, episodeId: ep.id, signal: repairPollTimed.signal }).catch(() => null);
+      } finally {
+        repairPollTimed.cleanup();
+      }
       if (!statusRes) continue;
 
       const curStatus = statusRes?.status || statusRes?.job?.status;
@@ -940,23 +969,36 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     throw new Error(errDetail);
   }
 
-  // Sync timeline audio tracks with returned updated segments (persists successful clips even on partial fail)
+  // Sync timeline audio tracks ONLY if backend /api/generate-audio did not already sync or schedule master narration.
+  // In batch runs, /api/generate-audio persists segments and runs bounded (max 2) background FFmpeg master merge;
+  // awaiting /api/sync-audio here for 6 concurrent episodes spawns 6 simultaneous heavy FFmpeg merges and stalls the queue at 100%.
   const finalSegments = Array.isArray(ttsRes?.segments) && ttsRes.segments.length > 0
     ? ttsRes.segments
     : segments;
-  try {
-    if (typeof syncTimelineAudioApi === 'function') {
-      await syncTimelineAudioApi(finalSegments, ep.title || `EP${ep.episodeNumber || ep.id}`, videoId, ep.id, seriesId);
-    }
-  } catch (_) {}
+  const backendHandledMasterSync = Boolean(
+    isBatchRun ||
+    ttsRes?.alreadyCompleted ||
+    ttsRes?.masterSyncPending ||
+    ttsRes?.fullAudioUrl
+  );
+  if (!backendHandledMasterSync) {
+    try {
+      if (typeof syncTimelineAudioApi === 'function') {
+        await syncTimelineAudioApi(finalSegments, ep.title || `EP${ep.episodeNumber || ep.id}`, videoId, ep.id, seriesId);
+      }
+    } catch (_) {}
+  }
 
   const failedCount = Number(ttsRes?.failedCount || 0);
   if (typeof patchEpisode === 'function') {
     try {
       patchEpisode(ep.id, {
         scriptData: { segments: finalSegments, updatedAt: Date.now() },
-        ...(ttsRes?.fullAudioUrl ? { fullAudioUrl: ttsRes.fullAudioUrl, hasAudio: failedCount === 0 } : {}),
+        ...(ttsRes?.fullAudioUrl ? { fullAudioUrl: ttsRes.fullAudioUrl } : {}),
         ...(ttsRes?.fullAudioPath ? { fullAudioPath: ttsRes.fullAudioPath } : {}),
+        ...(failedCount === 0 && (ttsRes?.fullAudioUrl || ttsRes?.masterSyncPending || Number(ttsRes?.validCount || 0) > 0)
+          ? { hasAudio: true }
+          : {}),
         audioGenerated: failedCount === 0,
         audioOutdated: failedCount > 0,
       }, { syncWorkspace: true });
@@ -1235,6 +1277,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_demucs' });
   }
   let sepJobId = `sep_${ep.id}_${separationPreset}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  try { ctx.updateTrackedJob?.({ videoRef, jobId: sepJobId }); } catch (_) {}
   let adoptedActiveJob = false;
   let adoptedFromGlobal = false;
   let adoptedJobIdKnown = true;
@@ -1512,7 +1555,10 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   try {
     sepRes = await triggerSeparateAudioWithLiveProgress();
   } catch (err) {
-    if (signal?.aborted) throw err;
+    if (signal?.aborted) {
+      await killSeparationApi({ videoPath: videoRef, jobId: sepJobId, seriesId, episodeId: ep.id }).catch(() => {});
+      throw err;
+    }
     const isFatal = /memory|alloc_cpu|DefaultCPUAllocator|refused|code 1/i.test(String(err?.message || ''));
     if (isFatal) throw err;
     if (isSeparationConflictError(err)) {
@@ -1660,7 +1706,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   if (sepRes.separationPreset && sepRes.separationPreset !== separationPreset) {
     throw new Error(`Separation preset mismatch: expected "${separationPreset}" but got "${sepRes.separationPreset}"`);
   }
-  if (sepRes.jobId && sepRes.jobId !== sepJobId) {
+  if (norm.force && sepRes.jobId && sepRes.jobId !== sepJobId) {
     throw new Error(`Separation job mismatch: expected "${sepJobId}" but got "${sepRes.jobId}"`);
   }
   if (typeof patchEpisode === 'function') {

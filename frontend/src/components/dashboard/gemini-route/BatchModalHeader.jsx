@@ -101,23 +101,15 @@ export default function BatchModalHeader({
       <button
         type="button"
         onClick={onClose}
-        className="btn-tactile"
+        aria-label="បិទផ្ទាំងផលិតរឿងជាឈុត"
+        className="btn-danger-ghost"
         style={{
           width: 32,
           height: 32,
-          borderRadius: 8,
-          background: CLOSE_DEFAULT_STYLE.background,
-          border: `1px solid ${CLOSE_DEFAULT_STYLE.borderColor}`,
-          color: CLOSE_DEFAULT_STYLE.color,
-          cursor: 'pointer',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          transition: 'all 0.15s ease',
+          borderRadius: 'var(--radius-sm)',
+          border: '1px solid var(--border-subtle)',
           flexShrink: 0,
         }}
-        onMouseEnter={(e) => Object.assign(e.currentTarget.style, CLOSE_HOVER_STYLE)}
-        onMouseLeave={(e) => Object.assign(e.currentTarget.style, CLOSE_DEFAULT_STYLE)}
         title="បិទ (ESC)"
       >
         <X size={16} />

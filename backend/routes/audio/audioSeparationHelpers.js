@@ -5,9 +5,9 @@ const {
   sanitizeEpisodeId,
   resolveMediaFile,
 } = require("../../utils/pathUtils");
-const { getSegmentChineseText } = require("../../utils/translationQuality");
+const { getSegmentChineseText, shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
 const { parseTimeToSec } = require("../../services/ffmpegService");
-const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata } = require("../../services/episodeService");
+const { getSeriesMetadata, withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
 const { getUploadsDir } = require("./audioHelpers");
 
 function firstDefined(...values) {
@@ -26,9 +26,14 @@ function parseSubtitleIntervalTime(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+const MAX_SPEECH_INTERVALS = 10000;
+
 function normalizeSubtitleSpeechIntervals(rawIntervals) {
   if (!Array.isArray(rawIntervals)) {
     throw new TypeError("speechIntervals must be an array of start/end intervals");
+  }
+  if (rawIntervals.length > MAX_SPEECH_INTERVALS) {
+    throw new RangeError(`speechIntervals exceeds maximum allowed length (${MAX_SPEECH_INTERVALS})`);
   }
   const intervals = [];
   for (let index = 0; index < rawIntervals.length; index += 1) {
@@ -45,6 +50,7 @@ function normalizeSubtitleSpeechIntervals(rawIntervals) {
 
 function extractIntervalFromSegment(segment) {
   if (!getSegmentChineseText(segment)) return null;
+  if (shouldSkipNonSpeechTts(segment)) return null;
   const start = parseSubtitleIntervalTime(firstDefined(segment.audioStartSec, segment.startSeconds, segment.startSec, segment.start));
   if (start === null) return null;
   const explicitEnd = parseSubtitleIntervalTime(firstDefined(segment.audioEndSec, segment.endSeconds, segment.endSec, segment.end));
@@ -55,10 +61,23 @@ function extractIntervalFromSegment(segment) {
 
 function getEpisodeSubtitleSpeechIntervals(seriesId, episodeId) {
   if (!seriesId || !episodeId) return null;
-  const series = getSeriesMetadata(sanitizeProjectName(seriesId), { forceDisk: true });
-  const episode = (series?.episodes || []).find(
-    (item) => sanitizeEpisodeId(item.id) === sanitizeEpisodeId(episodeId) || String(item.id) === String(episodeId)
-  );
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const cleanEpisode = sanitizeEpisodeId(episodeId);
+  let episode = null;
+  const epDataPath = path.join(getUploadsDir(), "projects", cleanSeries, "episodes", cleanEpisode, "episode-data.json");
+  try {
+    if (fs.existsSync(epDataPath)) {
+      episode = JSON.parse(fs.readFileSync(epDataPath, "utf8"));
+    }
+  } catch (_err) {
+    episode = null;
+  }
+  if (!episode) {
+    const series = getSeriesMetadata(cleanSeries, { forceDisk: true, skipHydration: true });
+    episode = (series?.episodes || []).find(
+      (item) => sanitizeEpisodeId(item.id) === cleanEpisode || String(item.id) === String(episodeId)
+    );
+  }
   const savedIntervals = episode?.subtitleIntervals || episode?.scriptData?.subtitleIntervals;
   if (Array.isArray(savedIntervals)) return normalizeSubtitleSpeechIntervals(savedIntervals);
 
@@ -131,11 +150,8 @@ async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, no
   if (!fs.existsSync(metaPath)) return;
 
   let persistedOk = false;
-  await withSeriesMetadataLock(cleanPSeries, () => {
-    updateSeriesMetadata(cleanPSeries, (sMeta) => {
-      const targetEp = (sMeta?.episodes || []).find(
-        (e) => sanitizeEpisodeId(e.id) === cleanPEp || String(e.id) === String(pEpisodeId)
-      );
+  await withSeriesMetadataLock(cleanPSeries, async () => {
+    await updateEpisodeMetadataAsync(cleanPSeries, cleanPEp, (targetEp) => {
       if (!targetEp) return false;
       if (!targetEp.separationArtifacts || typeof targetEp.separationArtifacts !== "object") {
         targetEp.separationArtifacts = {};
@@ -156,7 +172,7 @@ async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, no
       persistedOk = true;
       console.log(`[AudioSeparation] ✅ Auto-persisted clean BGM (${resolvedPreset}) into series.json for episode ${cleanPEp}`);
       return true;
-    });
+    }, { skipDiskHydration: true, skipNormalize: true });
   });
 
   if (!persistedOk) {

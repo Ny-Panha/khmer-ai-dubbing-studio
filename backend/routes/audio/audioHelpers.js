@@ -114,11 +114,12 @@ function firstTruthy(...values) {
   for (const val of values) {
     if (val) return val;
   }
-  return undefined;
+  return values.length > 0 ? values[values.length - 1] : undefined;
 }
 
 function getRawSegmentText(seg) {
-  return firstTruthy(seg?.khmer, seg?.khmerText, seg?.khmerTranslatedText, seg?.text, "");
+  const raw = firstTruthy(seg?.khmer, seg?.khmerText, seg?.khmerTranslatedText, seg?.text, "");
+  return typeof raw === "string" ? raw : (raw === null || raw === undefined ? "" : String(raw));
 }
 
 function isSpokenSegment(seg) {

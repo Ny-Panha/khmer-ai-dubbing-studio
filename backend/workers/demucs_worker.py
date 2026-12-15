@@ -520,10 +520,31 @@ def separate_vocals_stems(backend="demucs", **kwargs):
     if extract.returncode != 0:
         raise RuntimeError(f"Could not prepare audio-separator input: {extract.stderr.strip()}")
 
+    # Work around upstream audio-separator MDXSeparator amplitude-mismatch bug:
+    # MDXSeparator computes `source = demix(mix) * peak` then `secondary = -source * compensate + mix`,
+    # which leaves `(1 - peak * compensate)` untouched raw speech in Instrumental whenever input peak < 0.9.
+    # Pre-normalizing input to peak=0.999 with normalization_threshold=1.0 makes subtraction exact (0% mismatch),
+    # then both output stems are rescaled back by 1/norm_gain to exact original loudness.
+    norm_gain = 1.0
+    try:
+        inp_arr, inp_sr = sf.read(separator_input, dtype="float32")
+        inp_peak = float(np.max(np.abs(inp_arr))) if inp_arr.size > 0 else 0.0
+        if 1e-4 < inp_peak < 0.995:
+            norm_gain = 0.999 / inp_peak
+            sf.write(
+                separator_input,
+                np.clip(inp_arr * norm_gain, -1.0, 1.0).astype(np.float32),
+                inp_sr,
+                subtype="FLOAT",
+            )
+    except Exception:
+        norm_gain = 1.0
+
     emit_stage_stderr(f"loading model {model_filename}...")
     separator = separator_class(
         output_dir=generated_dir,
         output_format="WAV",
+        normalization_threshold=1.0,
         mdx_params={"hop_length": 1024, "segment_size": 256, "overlap": 0.15, "batch_size": 1, "enable_denoise": False},
     )
     separator.load_model(model_filename=model_filename)
@@ -574,8 +595,19 @@ def separate_vocals_stems(backend="demucs", **kwargs):
 
     normalized_vocals = os.path.join(output_dir, "vocals.wav")
     normalized_no_vocals = os.path.join(output_dir, "no_vocals.wav")
-    shutil.copy2(vocals_path, normalized_vocals)
-    shutil.copy2(instrumental_path, normalized_no_vocals)
+    if abs(norm_gain - 1.0) > 1e-4:
+        inv_gain = np.float32(1.0 / norm_gain)
+        for src_p, dst_p in ((vocals_path, normalized_vocals), (instrumental_path, normalized_no_vocals)):
+            stem_arr, stem_sr = sf.read(src_p, dtype="float32")
+            sf.write(
+                dst_p,
+                np.clip(stem_arr * inv_gain, -1.0, 1.0).astype(np.float32),
+                stem_sr,
+                subtype="PCM_16",
+            )
+    else:
+        shutil.copy2(vocals_path, normalized_vocals)
+        shutil.copy2(instrumental_path, normalized_no_vocals)
     return normalized_vocals, normalized_no_vocals
 
 
@@ -1748,21 +1780,21 @@ def main():
             )
         else:
             if selected_backend == "audio-separator":
-                # Phase-coherent adaptive speech-bleed cancellation (120-5000 Hz) + speech-gated
-                # residual polish removes ~20% dry-dialogue bleed from UVR-MDX-NET-Voc_FT while
-                # preserving uncorrelated BGM, piano, and impact SFX un-hollowed.
+                # Phase-coherent adaptive speech-bleed cancellation (100-10500 Hz) + speech-gated
+                # residual polish eliminates remaining vocal whispers & high-band Chinese sibilants ("c/s/sh/ch")
+                # while keeping uncorrelated BGM, piano, footsteps, and combat SFX intact.
                 apply_adaptive_speech_bleed_cancellation(
                     src_no_vocals,
                     src_vocals,
                     suppressed_no_vocals,
-                    min_freq=120,
-                    max_freq=5000,
-                    max_beta=0.45,
+                    min_freq=100,
+                    max_freq=10500,
+                    max_beta=0.55,
                     smooth_frames=9,
-                    polish_alpha=0.72,
-                    polish_max_att_db=-14.0,
-                    polish_min_freq=200,
-                    polish_max_freq=4500,
+                    polish_alpha=0.78,
+                    polish_max_att_db=-16.0,
+                    polish_min_freq=180,
+                    polish_max_freq=10500,
                 )
                 rescue_source = suppressed_no_vocals
                 sfx_rescued = False

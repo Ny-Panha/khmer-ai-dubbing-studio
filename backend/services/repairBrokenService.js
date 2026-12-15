@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { getConfiguredTtsConcurrency } = require('./ttsQueue');
-const { uploadsDir: DEFAULT_UPLOADS_DIR } = require('../utils/pathUtils');
+const { uploadsDir: DEFAULT_UPLOADS_DIR, sanitizeProjectName, sanitizeEpisodeId } = require('../utils/pathUtils');
 const {
   getSegmentKhmerText,
   getSegmentChineseText,
@@ -26,7 +26,9 @@ const {
 } = require('../models/speakerRegistry');
 const {
   getSeriesMetadata,
-  updateSeriesMetadata,
+  readSeriesManifestAsync,
+  readEpisodeMetadataAsync,
+  updateEpisodeMetadataAsync,
   withSeriesMetadataLock,
   ensureEpisodeDirectories,
 } = require('./episodeService');
@@ -231,6 +233,23 @@ function buildSeriesGlossaryPromptForRepair(seriesMeta = null) {
   return `\n[SERIES CHARACTER GLOSSARY (LOCKED PINYIN)]: ${list}`;
 }
 
+function buildRepairRejectionGuidance(rejectionReason = '') {
+  const reason = String(rejectionReason || '').trim();
+  if (!reason) return '';
+  if (reason.includes('NO_KHMER_LETTERS_FOR_DIALOGUE')) {
+    return (
+      `CRITICAL: ការបកប្រែលើកមុនជាប់ NO_KHMER_LETTERS_FOR_DIALOGUE ព្រោះគ្មានអក្សរខ្មែរសោះ (មានតែអក្សរឡាតាំង ឧ. "Ye Chen")! ` +
+      `ឃ្លាចិនមានពាក្យសន្ទនា ឬពាក្យឧទាន/បញ្ជាក់ (ដូច 呢, 吧, 吗, 喂, 啊, 我, 你) ជាមួយឈ្មោះតួអង្គ — ` +
+      `ត្រូវតែបញ្ចូលពាក្យខ្មែរធម្មជាតិយ៉ាងតិច ១ ពាក្យ (ឧ. "呢夜辰" ➜ "នែ! Ye Chen" ឬ "ចុះ Ye Chen?" ឬ "អេ Ye Chen!", "林峰吧" ➜ "គឺ Lin Feng មែនទេ?") ` +
+      `ហាមដាច់ខាតបញ្ចេញតែអក្សរឡាតាំងដោយគ្មានអក្សរខ្មែរ!`
+    );
+  }
+  return (
+    `CRITICAL: កុំឱ្យជាប់ error នេះម្ដងទៀត — បើជាប់អក្សរឡាតាំងក្រៅ whitelist ដូចជាឈ្មោះសណ្ឋាគារ/ក្រុមហ៊ុន/សាច់ក្រណាត់ ` +
+    `ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ ១០០% ដូច 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់ ហាមមានអក្សរ A-Z ដាច់ខាត!`
+  );
+}
+
 function buildBatchTranslationPrompt(inputLines, glossaryPrompt = '') {
   return `អ្នកគឺជាអ្នកដឹកនាំការបញ្ចូលសំឡេង និងជាអ្នកជំនាញបកប្រែកុនភាគចិន-ខ្មែរអាជីព។
 សូមបកប្រែប្រយោគចិនទាំងអស់ខាងក្រោមនេះជាភាសាខ្មែរសម្រាប់បញ្ចូលសំឡេងកុនភាគ (Cinema Drama Spoken Khmer) ឱ្យបានត្រឹមត្រូវន័យដើម ១០០% (ហាមបកខុសចំនួនលេខ, ហាមច្រឡំអត្ថន័យ) ស្របតាមបរិបទជាក់ស្តែងនៃសាច់រឿង។${glossaryPrompt}
@@ -245,7 +264,7 @@ ${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 4. ហាមដាច់ខាតកុំប្រើពាក្យបំពេញទទេដូចជា "សន្ទនា", "សូមរង់ចាំ", "សូមរង់..." ឬ "..." ឱ្យសោះ!
 5. ហាមដាច់ខាតកុំបកប្រែចេញអត្ថបទខ្មែរដូចគ្នាលើបន្ទាត់ដែលប្រយោគចិនខុសគ្នា!
 6. ហាមមានតួអក្សរចិន (\u4E00-\u9FFF), តួអក្សរថៃ/ឡាវ/វៀតណាម, ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer (ដូចជា soursdey) នៅក្នុង "khmerText" ដាច់ខាត! អនុញ្ញាតអក្សរឡាតាំងតែ **ពាក្យ Brand/Tech ក្នុង whitelist** (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និង **ឈ្មោះតួអង្គជា Spaced Hanyu Pinyin** (Lin Feng, Su Mei, Zhang Jingjing) ប៉ុណ្ណោះ។ ពាក្យបច្ចេកទេស/តួនាទីទូទៅក្រៅ whitelist (ដូចជា Hacker, Boss, System, Level, Skill) ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ (ឧ. 黑客 ➜ "ហេកឃើ" ឬ "អ្នកលួចចូលប្រព័ន្ធ", 系统 ➜ "ប្រព័ន្ធ") — ហាមទុកជាអក្សរអង់គ្លេសឡើយ! បើមាន "rejectionReason" សូមកែឱ្យផុតពីមូលហេតុនោះ ១០០%។
-7. ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ មានតែលេខ ឬមានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា ",០០០", "៤៧", "! 47 !", "។", "!", "?") នៅពេលឃ្លាចិនដើមជាប្រយោគសន្ទនា! គ្រប់ id ទាំងអស់ត្រូវតែមានពាក្យខ្មែរពិតប្រាកដដែលអាចអានជាសំឡេងបាន ១០០%។
+7. ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ មានតែលេខ មានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា ",០០០", "៤៧", "! 47 !", "។", "!", "?") ឬមានតែអក្សរឡាតាំងសុទ្ធពេលឃ្លាចិនមានពាក្យសន្ទនា/ពាក្យឧទានដូច 呢/吧/吗/我/你! បើឃ្លាខ្លីមានពាក្យឧទាន ឬពាក្យសន្ទនាភ្ជាប់ឈ្មោះតួអង្គ (ឧ. "呢夜辰", "夜辰呢", "林峰吧") ត្រូវបញ្ចូលពាក្យខ្មែរផង (ឧ. "នែ! Ye Chen", "ចុះ Ye Chen?", "គឺ Lin Feng មែនទេ?") — ហាមទុកតែ "Ye Chen" ដោយគ្មានអក្សរខ្មែរឡើយ។ គ្រប់ id ទាំងអស់ត្រូវតែមានពាក្យខ្មែរពិតប្រាកដដែលអាចអានជាសំឡេងបាន ១០០%។
 8. បើបន្ទាត់ណាមាន "speakerGender": "male" ត្រូវប្រើ "បាទ" (ហាម "ចាស") និងបើ "speakerGender": "female" ត្រូវប្រើ "ចាស" (ហាម "បាទ") សម្រាប់ពាក្យឆ្លើយតប "是/好/对" — ត្រូវគោរពតាម "speakerGender" ជាធំ ទោះបីឈ្មោះ "speaker" សរសេរផ្សេងក៏ដោយ!
 
 បញ្ជីប្រយោគត្រូវបកប្រែ៖
@@ -272,7 +291,7 @@ ${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 - sourceChineseToTranslate: ${JSON.stringify(line.sourceChineseToTranslate)}
 ${line.prevContext ? `- prevContext: ${JSON.stringify(line.prevContext)}` : ''}
 ${line.nextContext ? `- nextContext: ${JSON.stringify(line.nextContext)}` : ''}
-${line.rejectionReason ? `- previousAttemptRejectedBecause: ${JSON.stringify(line.rejectionReason)} (CRITICAL: កុំឱ្យជាប់ error នេះម្ដងទៀត — បើជាប់អក្សរឡាតាំងក្រៅ whitelist ដូចជាឈ្មោះសណ្ឋាគារ/ក្រុមហ៊ុន/សាច់ក្រណាត់ ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ ១០០% ដូច 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់ ហាមមានអក្សរ A-Z ដាច់ខាត!)` : ''}
+${line.rejectionReason ? `- previousAttemptRejectedBecause: ${JSON.stringify(line.rejectionReason)} (${buildRepairRejectionGuidance(line.rejectionReason)})` : ''}
 - speaker: ${JSON.stringify(line.speaker || 'តួអង្គ')}
 ${line.speakerGender ? `- speakerGender: ${JSON.stringify(line.speakerGender)} (${line.speakerGender === 'male' ? 'MALE voice — for "是/好/对", MUST use "បាទ" or gender-neutral, NEVER "ចាស"' : 'FEMALE voice — for "是/好/对", MUST use "ចាស" or gender-neutral, NEVER "បាទ"'})` : ''}
 - maxKhmerWords: ${line.maxKhmerWords}
@@ -505,8 +524,28 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     throw createAbortError();
   }
 
-  const seriesMeta = getSeriesMetadata(seriesId, { forceDisk: true, projectsDir });
-  const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(episodeId));
+  const cleanSeriesForRead = sanitizeProjectName(seriesId);
+  let seriesMeta = await readSeriesManifestAsync(cleanSeriesForRead, { projectsDir });
+  let targetEp = seriesMeta
+    ? await readEpisodeMetadataAsync(cleanSeriesForRead, episodeId, { projectsDir, skipDiskHydration: true })
+    : null;
+  if (seriesMeta) {
+    const seriesDataPath = path.join(projectsDir, cleanSeriesForRead, 'series-data.json');
+    try {
+      const parsedSeriesData = JSON.parse(await fs.promises.readFile(seriesDataPath, 'utf8'));
+      if (parsedSeriesData && typeof parsedSeriesData === 'object') {
+        seriesMeta = { ...seriesMeta, ...parsedSeriesData };
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        console.warn(`[RepairBroken] series-data.json notice for ${seriesId}:`, err.message);
+      }
+    }
+  }
+  if (!targetEp) {
+    seriesMeta = getSeriesMetadata(seriesId, { forceDisk: true, projectsDir, skipHydration: true });
+    targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(episodeId));
+  }
   if (!targetEp || !targetEp.scriptData || !Array.isArray(targetEp.scriptData.segments)) {
     const err = new Error(`Episode ${episodeId} has no stored script segments to repair`);
     err.nonRetryable = true;
@@ -515,11 +554,15 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
 
   const episodeNumber = cfg.episodeNumber || targetEp.episodeNumber || null;
 
+  const cleanRepairSeries = sanitizeProjectName(seriesId);
+  const cleanRepairEpisode = sanitizeEpisodeId(episodeId);
   const epDirInfo =
     projectsDir === path.join(DEFAULT_UPLOADS_DIR, 'projects')
-      ? ensureEpisodeDirectories(seriesId, episodeId)
+      ? ensureEpisodeDirectories(cleanRepairSeries, cleanRepairEpisode)
       : {
-          audioDir: path.join(projectsDir, seriesId, 'episodes', episodeId, 'audio'),
+          audioDir: path.join(projectsDir, cleanRepairSeries, 'episodes', cleanRepairEpisode, 'audio'),
+          cleanSeries: cleanRepairSeries,
+          cleanEpisode: cleanRepairEpisode,
         };
   if (!fs.existsSync(epDirInfo.audioDir)) {
     fs.mkdirSync(epDirInfo.audioDir, { recursive: true });
@@ -567,10 +610,10 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     await withSeriesMetadataLock(
       seriesId,
       () =>
-        updateSeriesMetadata(
+        updateEpisodeMetadataAsync(
           seriesId,
-          (freshSeries) => {
-            const ep = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
+          episodeId,
+          (ep) => {
             if (!ep || !ep.scriptData) return false;
             ep.scriptData.segments = workingSegments;
             ep.scriptData.hasScript = workingSegments.length > 0;
@@ -579,7 +622,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
             ep.lastModified = Date.now();
             return true;
           },
-          { projectsDir }
+          { projectsDir, skipDiskHydration: true, skipNormalize: true }
         ),
       { projectsDir }
     );
@@ -743,10 +786,10 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
       await withSeriesMetadataLock(
         seriesId,
         () =>
-          updateSeriesMetadata(
+          updateEpisodeMetadataAsync(
             seriesId,
-            (freshSeries) => {
-              const ep = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
+            episodeId,
+            (ep) => {
               if (!ep || !ep.scriptData) return false;
               ep.scriptData.segments = workingSegments;
               ep.scriptData.hasScript = workingSegments.length > 0;
@@ -756,7 +799,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
               ep.lastModified = Date.now();
               return true;
             },
-            { projectsDir }
+            { projectsDir, skipDiskHydration: true, skipNormalize: true }
           ),
         { projectsDir }
       );
@@ -1136,10 +1179,10 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
         await withSeriesMetadataLock(
           seriesId,
           () =>
-            updateSeriesMetadata(
+            updateEpisodeMetadataAsync(
               seriesId,
-              (freshSeries) => {
-                const ep = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
+              episodeId,
+              (ep) => {
                 if (!ep || !ep.scriptData) return false;
                 const changedByKey = new Map();
                 workingSegments.forEach((seg, idx) => {
@@ -1160,7 +1203,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
                 ep.lastModified = Date.now();
                 return true;
               },
-              { projectsDir }
+              { projectsDir, skipDiskHydration: true, skipNormalize: true }
             ),
           { projectsDir }
         );
@@ -1318,9 +1361,11 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
   }
 
   // Rebuild master narration if any segment audio was newly synthesized
-  const narrationFilename = `${episodeId}_narration_khmer.mp3`;
+  const safeEpId = epDirInfo.cleanEpisode || cleanRepairEpisode;
+  const safeSeriesId = epDirInfo.cleanSeries || cleanRepairSeries;
+  const narrationFilename = `${safeEpId}_narration_khmer.mp3`;
   const fullAudioPath = path.join(epDirInfo.audioDir, narrationFilename);
-  const relAudioUrl = `/uploads/projects/${seriesId}/episodes/${episodeId}/audio/${narrationFilename}`;
+  const relAudioUrl = `/uploads/projects/${safeSeriesId}/episodes/${safeEpId}/audio/${narrationFilename}`;
   let narrationSynced = fs.existsSync(fullAudioPath);
 
   if (repairVoice && !skipTts && voiceFixed > 0) {
@@ -1407,57 +1452,61 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
     finalRepairStats
   );
 
-  await withSeriesMetadataLock(
-    seriesId,
-    () =>
-      updateSeriesMetadata(
-        seriesId,
-        (freshSeries) => {
-          const ep = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
-          if (!ep || !ep.scriptData) return false;
-          const changedByKey = new Map();
-          workingSegments.forEach((seg, idx) => {
-            const key = getRepairSegKey(seg, idx);
-            if (initialSegSnapshots.get(key) !== JSON.stringify(seg)) {
-              changedByKey.set(key, seg);
-            }
-          });
-          const freshSegs = Array.isArray(ep.scriptData.segments) ? ep.scriptData.segments : [];
-          const mergedSegs = freshSegs
-            .filter((s, idx) => !droppedSegKeys.has(getRepairSegKey(s, idx)))
-            .map((s, idx) => changedByKey.get(getRepairSegKey(s, idx)) || s);
-          ep.scriptData.segments = mergedSegs;
-          ep.scriptData.hasScript = mergedSegs.length > 0;
-          ep.scriptData.totalSegments = mergedSegs.length;
-          ep.scriptData.updatedAt = Date.now();
-          ep.lastModified = Date.now();
+  const hasRepairChangesToPersist =
+    droppedJunkCount > 0 || textFixed > 0 || voiceFixed > 0 || narrationSynced || finalScan.totalBrokenCount === 0;
+  if (hasRepairChangesToPersist) {
+    await withSeriesMetadataLock(
+      seriesId,
+      () =>
+        updateEpisodeMetadataAsync(
+          seriesId,
+          episodeId,
+          (ep) => {
+            if (!ep || !ep.scriptData) return false;
+            const changedByKey = new Map();
+            workingSegments.forEach((seg, idx) => {
+              const key = getRepairSegKey(seg, idx);
+              if (initialSegSnapshots.get(key) !== JSON.stringify(seg)) {
+                changedByKey.set(key, seg);
+              }
+            });
+            const freshSegs = Array.isArray(ep.scriptData.segments) ? ep.scriptData.segments : [];
+            const mergedSegs = freshSegs
+              .filter((s, idx) => !droppedSegKeys.has(getRepairSegKey(s, idx)))
+              .map((s, idx) => changedByKey.get(getRepairSegKey(s, idx)) || s);
+            ep.scriptData.segments = mergedSegs;
+            ep.scriptData.hasScript = mergedSegs.length > 0;
+            ep.scriptData.totalSegments = mergedSegs.length;
+            ep.scriptData.updatedAt = Date.now();
+            ep.lastModified = Date.now();
 
-          if (isTextOnlyRepair) {
-            if (textFixed > recoveredAudioCount) {
-              ep.audioOutdated = true;
-            } else if (recoveredAudioCount > 0 && finalScan.totalBrokenCount === 0) {
-              ep.audioOutdated = false;
+            if (isTextOnlyRepair) {
+              if (textFixed > recoveredAudioCount) {
+                ep.audioOutdated = true;
+              } else if (recoveredAudioCount > 0 && finalScan.totalBrokenCount === 0) {
+                ep.audioOutdated = false;
+              }
+            } else {
+              if (narrationSynced && (voiceFixed > 0 || finalScan.totalBrokenCount === 0)) {
+                ep.hasAudio = true;
+                ep.fullAudioUrl = relAudioUrl;
+                ep.fullAudioPath = fullAudioPath;
+              }
+              if (finalScan.totalBrokenCount === 0 && workingSegments.length > 0) {
+                ep.audioGenerated = true;
+                ep.hasAudio = true;
+                ep.audioOutdated = false;
+              } else if (finalScan.voiceBrokenCount > 0) {
+                ep.audioOutdated = true;
+              }
             }
-          } else {
-            if (narrationSynced && (voiceFixed > 0 || finalScan.totalBrokenCount === 0)) {
-              ep.hasAudio = true;
-              ep.fullAudioUrl = relAudioUrl;
-              ep.fullAudioPath = fullAudioPath;
-            }
-            if (finalScan.totalBrokenCount === 0 && workingSegments.length > 0) {
-              ep.audioGenerated = true;
-              ep.hasAudio = true;
-              ep.audioOutdated = false;
-            } else if (finalScan.voiceBrokenCount > 0) {
-              ep.audioOutdated = true;
-            }
-          }
-          return true;
-        },
-        { projectsDir }
-      ),
-    { projectsDir }
-  );
+            return true;
+          },
+          { projectsDir, skipDiskHydration: true, skipNormalize: true }
+        ),
+      { projectsDir }
+    );
+  }
 
   if (remainingCount > 0) {
     const message = quotaExhausted

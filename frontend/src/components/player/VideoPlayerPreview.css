@@ -322,8 +322,12 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
-  height: 44px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  column-gap: 8px;
+  padding: 4px 12px;
+  min-height: 44px;
+  height: auto;
   border-top: 1px solid var(--line);
   background: rgba(18, 20, 29, 0.88);
   backdrop-filter: blur(12px);
@@ -358,25 +362,25 @@
   color: var(--ink-dim);
 }
 
-/* Studio Precision Play Button (Height 36px, Radius 6px) */
+/* Studio Precision Play Button (Height 36px, Radius 6px, WCAG AA 5.9:1) */
 .player-play-btn {
-  background: #0284c7;
-  color: #ffffff;
-  border: none;
-  border-radius: 6px;
+  background: var(--btn-primary-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--btn-primary-border);
+  border-radius: var(--radius-sm);
   width: 36px;
   height: 36px;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: var(--transition-fast);
   flex-shrink: 0;
   box-shadow: none;
 }
 
 .player-play-btn:hover:not(:disabled) {
-  background: #0369a1;
+  background: var(--btn-primary-hover);
   box-shadow: none;
 }
 

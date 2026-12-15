@@ -472,3 +472,115 @@ test("forceRegen (Redo Voice) still pulls clean 1.0x audio from Voice Bank unles
     await fsp.rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+test("batch forceRegen reuses provenance-verified stretched MP3 (0ms FFmpeg) when slot/speed/voice match, and rebuilds from VoiceBank when slot changes", async () => {
+  const fixture = await createFixture();
+  const epDir = path.join(fixture.root, "episode-batch-redo", "audio");
+  try {
+    await saveCachedPhrase({
+      sourcePath: fixture.sourcePath,
+      text: "សុំទោស",
+      voiceId: "km-KH-SreymomNeural",
+      rate: "+0%",
+      pitch: "+0Hz",
+      baseDurationSec: 1.2,
+      bankDir: fixture.bankDir,
+    });
+
+    // First batch run builds stretched outputPath (1.2s -> 0.8s slot) from VoiceBank
+    const segShort = { ...phraseSegment("b1", "សុំទោស"), end: "00:00:00.800" };
+    const timingFirst = { ttsMs: 0, autoStretchMs: 0 };
+    const firstRes = await generateSingleSegmentAudio(segShort, epDir, {
+      episodeId: "episode-batch-redo",
+      voiceBankDir: fixture.bankDir,
+      sharedCacheDir: false,
+      autoStretch: true,
+      maxSpeed: 3,
+      forceVoice: true,
+      batch: true,
+      forceRegen: true,
+      _timing: timingFirst,
+    });
+    assert.equal(timingFirst.voiceBankHit, true);
+    assert.equal(timingFirst.ttsMs, 0);
+    assert.equal(firstRes._rebuiltOutputFile, true);
+    assert.ok(firstRes.appliedSpeed > 1.001);
+
+    // Second batch Redo with identical text/voice/slot/maxSpeed -> 0ms Edge TTS AND 0ms FFmpeg stretch!
+    const timingSecond = { ttsMs: 0, autoStretchMs: 0 };
+    const secondRes = await generateSingleSegmentAudio(segShort, epDir, {
+      episodeId: "episode-batch-redo",
+      voiceBankDir: fixture.bankDir,
+      sharedCacheDir: false,
+      autoStretch: true,
+      maxSpeed: 3,
+      forceVoice: true,
+      batch: true,
+      forceRegen: true,
+      _timing: timingSecond,
+    });
+    assert.equal(timingSecond.cacheHit, true, "Identical batch forceRegen must reuse verified stretched outputPath");
+    assert.equal(timingSecond.ttsMs, 0);
+    assert.equal(timingSecond.autoStretchMs, 0, "Must skip redundant FFmpeg autoStretch when slot & speed match");
+    assert.equal(secondRes._rebuiltOutputFile, false);
+    assert.equal(secondRes._wasNewlySynthesized, false);
+    assert.equal(secondRes.audioPath, firstRes.audioPath);
+
+    // Third batch Redo with changed slot duration (0.8s -> 2.0s, no stretch needed) -> must NOT reuse stretched file; rebuilds from VoiceBank!
+    const segLong = { ...phraseSegment("b1", "សុំទោស"), end: "00:00:02.000" };
+    const timingThird = { ttsMs: 0, autoStretchMs: 0 };
+    const thirdRes = await generateSingleSegmentAudio(segLong, epDir, {
+      episodeId: "episode-batch-redo",
+      voiceBankDir: fixture.bankDir,
+      sharedCacheDir: false,
+      autoStretch: true,
+      maxSpeed: 3,
+      forceVoice: true,
+      batch: true,
+      forceRegen: true,
+      _timing: timingThird,
+    });
+    assert.equal(timingThird.voiceBankHit, true, "Changed slot must rebuild cleanly from VoiceBank 1.0x");
+    assert.equal(timingThird.ttsMs, 0);
+    assert.equal(thirdRes._rebuiltOutputFile, true);
+    assert.equal(thirdRes.appliedSpeed, 1);
+  } finally {
+    await fsp.rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test("Voice Bank ignores invisible Khmer ZWSP (\\u200B) and neutral trailing ។ without confusing ? or !", async () => {
+  const fixture = await createFixture();
+  try {
+    await saveCachedPhrase({
+      sourcePath: fixture.sourcePath,
+      text: "ខ្ញុំ\u200Bអត់ដឹងទេ។",
+      voiceId: "km-KH-SreymomNeural",
+      rate: "+0%",
+      pitch: "+0Hz",
+      baseDurationSec: 1.2,
+      bankDir: fixture.bankDir,
+    });
+
+    assert.ok(
+      await getCachedPhrase("ខ្ញុំអត់ដឹងទេ។", "km-KH-SreymomNeural", "+0%", "+0Hz", { bankDir: fixture.bankDir }),
+      "Clean Khmer text without ZWSP must hit entry saved with ZWSP"
+    );
+    assert.ok(
+      await getCachedPhrase("ខ្ញុំអត់ដឹងទេ", "km-KH-SreymomNeural", "+0%", "+0Hz", { bankDir: fixture.bankDir }),
+      "Neutral period-less Khmer text must hit entry ending with ។"
+    );
+    assert.equal(
+      await getCachedPhrase("ខ្ញុំអត់ដឹងទេ?", "km-KH-SreymomNeural", "+0%", "+0Hz", { bankDir: fixture.bankDir }),
+      null,
+      "Question mark intonation must NOT falsely hit neutral period entry"
+    );
+    assert.equal(
+      await getCachedPhrase("ខ្ញុំអត់ដឹងទេ!", "km-KH-SreymomNeural", "+0%", "+0Hz", { bankDir: fixture.bankDir }),
+      null,
+      "Exclamation mark intonation must NOT falsely hit neutral period entry"
+    );
+  } finally {
+    await fsp.rm(fixture.root, { recursive: true, force: true });
+  }
+});

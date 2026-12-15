@@ -128,8 +128,10 @@ export default function DownloadPage({ onNavigateRoute = null }) {
       if (data.baseDir) {
         setBaseDir(data.baseDir);
       }
-      if (data.defaultCookieFilePath) {
-        setCookieFilePath((prev) => prev || data.defaultCookieFilePath);
+      if (data.hasDefaultCookies || data.defaultCookieFilePath) {
+        if (data.defaultCookieFilePath) {
+          setCookieFilePath((prev) => prev || data.defaultCookieFilePath);
+        }
         setCookieFileName((prev) => prev || data.defaultCookieFileName || 'cookies.txt');
       }
     } catch (err) {

@@ -4,7 +4,7 @@ const { spawn } = require('child_process');
 const crypto = require('node:crypto');
 const os = require('node:os');
 const { uploadsDir, isSafeUploadPathAsync } = require('../utils/pathUtils');
-const { registerProcess } = require('../utils/processRegistry');
+const { registerProcess, unregisterProcess, terminateChildProcess } = require('../utils/processRegistry');
 const { FFMPEG_PATH, getMediaInfo } = require('./ffmpegService');
 const { readEpisodeMetadataAsync } = require('./episodeService');
 
@@ -215,12 +215,17 @@ async function transcode(job) {
     const info = await getMediaInfo(sourcePath);
     sourceDuration = Number(info.format?.duration || 0);
   }
+  if (job.cancelled) {
+    finishJob(job);
+    return;
+  }
   const proxyDir = path.join(sourceProxiesDir, sourceHash);
   await fs.promises.mkdir(proxyDir, { recursive: true });
 
   const finalVideoPath = path.join(proxyDir, 'source-proxy.mp4');
   const manifestPath = path.join(proxyDir, 'source-proxy.json');
   const tempVideoPath = path.join(proxyDir, `temp_source-proxy_${Date.now()}_${process.pid}.mp4`);
+  job.tempVideoPath = tempVideoPath;
 
   const ffmpegArgs = [
     '-nostdin',
@@ -250,6 +255,7 @@ async function transcode(job) {
   console.log(`[SourceProxy] 🚀 Starting background transcode for hash ${sourceHash.slice(0, 12)} (${sourcePath})`);
 
   const child = spawn(FFMPEG_PATH, ffmpegArgs, { windowsHide: true });
+  job.child = child;
   if (child.pid) {
     try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch (_) {}
   }
@@ -298,6 +304,11 @@ async function transcode(job) {
 
   async function finalizeTranscode(code) {
     const renderSeconds = (Date.now() - job.startTime) / 1000;
+    if (job.cancelled) {
+      await fs.promises.unlink(tempVideoPath).catch(() => {});
+      finishJob(job);
+      return;
+    }
     if (code === 0 && await pathIsFile(tempVideoPath)) {
       try {
         const info = await getMediaInfo(tempVideoPath);
@@ -408,11 +419,79 @@ async function getStatus(seriesId, episodeId, options = {}) {
   };
 }
 
+function isPathMatchingOrInside(candidatePath, targetPath) {
+  if (!candidatePath || !targetPath) return false;
+  const normCandidate = path.resolve(candidatePath).toLowerCase();
+  const normTarget = path.resolve(targetPath).toLowerCase().replace(/[\\/]+$/, '');
+  return normCandidate === normTarget || normCandidate.startsWith(normTarget + path.sep);
+}
+
+/**
+ * Cancel any queued or active source-proxy FFmpeg transcode reading from targetPath
+ * (a file, episode directory, or series directory) and wait for the child process to exit
+ * so Windows releases file handles before unlink/rm runs.
+ */
+async function cancelProxiesUnderPath(targetPath) {
+  if (!targetPath) return 0;
+  let cancelledCount = 0;
+
+  if (latestWaitingJob && isPathMatchingOrInside(latestWaitingJob.sourcePath, targetPath)) {
+    latestWaitingJob.cancelled = true;
+    latestWaitingJob.status = 'cancelled';
+    latestWaitingJob = null;
+    cancelledCount++;
+  }
+
+  const exitWaits = [];
+  for (const job of Array.from(activeJobs.values())) {
+    if (!isPathMatchingOrInside(job.sourcePath, targetPath)) continue;
+    job.cancelled = true;
+    job.status = 'cancelled';
+    cancelledCount++;
+    const child = job.child;
+    if (child && child.exitCode === null && !child.killed) {
+      const exitPromise = new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, 2500);
+        if (typeof timer.unref === 'function') timer.unref();
+        child.once('close', done);
+        child.once('exit', done);
+      });
+      unregisterProcess(child);
+      terminateChildProcess(child);
+      exitWaits.push(exitPromise);
+    }
+    if (job.tempVideoPath) {
+      fs.promises.unlink(job.tempVideoPath).catch(() => {});
+    }
+    activeJobs.delete(job.sourceHash);
+  }
+
+  if (exitWaits.length > 0) {
+    await Promise.all(exitWaits);
+    // Allow Windows kernel a brief window to release closed file descriptors
+    await new Promise((r) => setTimeout(r, 150));
+    runNextJob();
+  }
+
+  if (cancelledCount > 0) {
+    console.log(`[SourceProxy] 🛑 Cancelled ${cancelledCount} background source-proxy job(s) under ${targetPath}`);
+  }
+  return cancelledCount;
+}
+
 module.exports = {
   getStatus,
   resolveSourceVideoPath,
   getSourceContentHash,
   getValidCachedProxy,
   startTranscodeJob,
+  cancelProxiesUnderPath,
   activeJobs,
 };

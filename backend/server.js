@@ -61,9 +61,32 @@ const highPayloadUrlEncodedParser = express.urlencoded({ extended: true, limit: 
 // Handle upload CORS and preflights before the global CORS middleware.
 app.use("/uploads", mediaStreamMiddleware);
 
-// Enable CORS & scoped JSON parsing
-app.use(cors());
-app.use("/api", highPayloadJsonParser, highPayloadUrlEncodedParser);
+// Enable CORS (localhost/127.0.0.1 by default; extend via ALLOWED_ORIGINS env var) & scoped JSON parsing
+const configuredCorsOrigins = String(process.env.ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+const LOCAL_DEV_ORIGIN_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || LOCAL_DEV_ORIGIN_RE.test(origin) || configuredCorsOrigins.includes(origin) || configuredCorsOrigins.includes("*")) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  },
+  exposedHeaders: ["ETag", "Retry-After"],
+  maxAge: 86400,
+}));
+const HIGH_PAYLOAD_ROUTE_PREFIXES = [
+  "/api/series",
+  "/api/dubbing",
+  "/api/srt-translator",
+  "/api/generate-audio",
+  "/api/sync-audio",
+  "/api/render-video",
+  "/api/render-batch",
+];
+app.use(HIGH_PAYLOAD_ROUTE_PREFIXES, highPayloadJsonParser, highPayloadUrlEncodedParser);
 app.use(standardJsonParser);
 app.use(express.urlencoded({ extended: true, limit: "5mb" }));
 app.use(validateJsonBodyEnvelope);
@@ -78,13 +101,21 @@ app.use("/api/series", seriesRoutes);
 app.use("/api/download", downloadRoutes);
 app.use("/api/srt-translator", srtTranslatorRoutes);
 
+function redactSecretsFromMessage(rawMsg) {
+  return String(rawMsg || "Internal Server Error")
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, "[REDACTED_API_KEY]")
+    .replace(/\bsk-[0-9A-Za-z\-_]{16,}\b/g, "[REDACTED_API_KEY]")
+    .replace(/(Bearer\s+)[0-9A-Za-z\-._~+/]+=*/gi, "$1[REDACTED]");
+}
+
 // Global Error Handler
 app.use((err, req, res, _next) => {
-  console.error("[Global Error Caught]:", err);
+  console.error("[Global Error Caught]:", redactSecretsFromMessage(err?.message || err));
   if (!res.headersSent) {
     const rawStatus = Number(err?.status || err?.statusCode);
     const statusCode = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
-    res.status(statusCode).json({ success: false, error: err.message || "Internal Server Error" });
+    res.status(statusCode).json({ success: false, error: redactSecretsFromMessage(err?.message || "Internal Server Error") });
   }
 });
 
@@ -133,10 +164,11 @@ if (require.main === module) {
   // Register canonical pipeline worker BEFORE listening so queued/recovered jobs start cleanly in worker slots
   ensurePipelineWorkerRegistered(productionJobQueue);
 
+  const HOST = process.env.HOST || "127.0.0.1";
   const startListen = (retries = 5) => {
-    server = app.listen(PORT, "0.0.0.0", () => {
+    server = app.listen(PORT, HOST, () => {
       isServerReady = true;
-      console.log(`🚀 Khmer AI Dubbing Backend running on http://localhost:${PORT}`);
+      console.log(`🚀 Khmer AI Dubbing Backend running on http://${HOST === "0.0.0.0" ? "localhost" : HOST}:${PORT}`);
       if (!startupVoiceBankSyncScheduled &&
           process.env.NODE_ENV !== "test" &&
           !process.env.NODE_TEST_CONTEXT) {

@@ -15,7 +15,7 @@ const { shouldSkipNonSpeechTts, isPureDescriptiveSoundLabel } = require("./trans
 const FADE_SEC = 0.04;
 const SPOKEN_GUARD_SEC = 0.04;
 const MIN_WINDOW_SEC = 0.08;
-const MAX_FFMPEG_WINDOWS = 60;
+const MAX_FFMPEG_WINDOWS = 120;
 
 function hasGeneratedKhmerAudio(seg) {
   return Boolean(seg && (seg.audioUrl || seg.audioPath || seg.audioFile));
@@ -147,8 +147,21 @@ function resolveSiblingVocalsPath(separatedBgAudioPath) {
 }
 
 /**
+ * Combine additive terms as a balanced binary tree so FFmpeg's expression parser
+ * stays O(log N) deep even with 100+ non-speech/interjection windows.
+ */
+function buildBalancedSumExpr(terms) {
+  if (terms.length === 1) return terms[0];
+  const mid = Math.floor(terms.length / 2);
+  const left = buildBalancedSumExpr(terms.slice(0, mid));
+  const right = buildBalancedSumExpr(terms.slice(mid));
+  return `(${left}+${right})`;
+}
+
+/**
  * Build a smooth FFmpeg volume expression that passes vocals.wav ONLY during
- * pure non-speech windows [start, end] with 40ms fade-in/out ramps and 0 everywhere else.
+ * pure non-speech / universal interjection windows [start, end] with 40ms
+ * fade-in/out ramps and 0 everywhere else.
  */
 function buildNonSpeechVocalsGateFilter(windows = [], gain = 0.85) {
   if (!Array.isArray(windows) || windows.length === 0) return null;
@@ -169,7 +182,7 @@ function buildNonSpeechVocalsGateFilter(windows = [], gain = 0.85) {
     return `(between(t,${s},${fInEnd})*(t-${s})/${f}+between(t,${fInEnd},${fOutStart})+between(t,${fOutStart},${e})*(${e}-t)/${f})`;
   });
 
-  const expr = `${safeGain}*min(1,${terms.join("+")})`;
+  const expr = `${safeGain}*min(1,${buildBalancedSumExpr(terms)})`;
   return `volume=eval=frame:volume='${expr}'`;
 }
 

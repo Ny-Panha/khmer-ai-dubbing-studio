@@ -17,6 +17,8 @@ const {
 const { buildEpisodeManifest } = require('./episodeSummary');
 const {
   atomicWriteJsonAsync,
+  atomicWriteJsonIfChangedAsync,
+  recordSidecarCacheFromDiskAsync,
   getEpisodeDataPath,
   extractEpisodeData,
   ensurePhase3Backup,
@@ -34,19 +36,41 @@ function notifySeriesListCacheInvalidated(seriesId, projectsDir) {
   } catch (_) {}
 }
 
+const JSON_READ_RETRY_DELAYS_MS = [20, 45, 90];
+
+async function readJsonFileWithRetryAsync(filePath) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= JSON_READ_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      const raw = await fsp.readFile(filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      return { raw, parsed };
+    } catch (err) {
+      if (err.code === 'ENOENT') return null;
+      lastErr = err;
+      const isTransient = err instanceof SyntaxError ||
+        err.code === 'EPERM' ||
+        err.code === 'EBUSY' ||
+        err.code === 'EACCES';
+      if (isTransient && attempt < JSON_READ_RETRY_DELAYS_MS.length) {
+        await new Promise((resolve) => setTimeout(resolve, JSON_READ_RETRY_DELAYS_MS[attempt]));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 async function readSeriesManifestAsync(seriesId, options = {}) {
   const cleanSeries = sanitizeProjectName(seriesId);
   const projectsDir = options.projectsDir || getProjectsDir();
   const metaPath = path.join(projectsDir, cleanSeries, 'series.json');
-  try {
-    const raw = await fsp.readFile(metaPath, 'utf8');
-    const manifest = sanitizeSeriesEpisodes(JSON.parse(raw));
-    if (!Array.isArray(manifest.episodes)) manifest.episodes = [];
-    return manifest;
-  } catch (err) {
-    if (err.code === 'ENOENT') return null;
-    throw err;
-  }
+  const loaded = await readJsonFileWithRetryAsync(metaPath);
+  if (!loaded) return null;
+  const manifest = sanitizeSeriesEpisodes(loaded.parsed);
+  if (!Array.isArray(manifest.episodes)) manifest.episodes = [];
+  return manifest;
 }
 
 async function persistHydratedEpisodeBestEffort(loaded, dataPath) {
@@ -68,12 +92,11 @@ async function readEpisodeFromManifestAsync(seriesId, episode, options = {}) {
   const dataPath = getEpisodeDataPath(seriesDir, episode.id);
   let loaded = episode;
   let hadDataFile = false;
-  try {
-    const data = JSON.parse(await fsp.readFile(dataPath, 'utf8'));
-    loaded = { ...episode, ...data, id: episode.id, isSummary: false };
+  const loadedData = await readJsonFileWithRetryAsync(dataPath);
+  if (loadedData) {
+    await recordSidecarCacheFromDiskAsync(dataPath, loadedData.raw);
+    loaded = { ...episode, ...loadedData.parsed, id: episode.id, isSummary: false };
     hadDataFile = true;
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
   }
 
   const shouldSkipDiskHydration = options.skipDiskHydration === true || options.skipHydration === true;
@@ -169,7 +192,7 @@ async function saveEpisodeDataAndManifestAsync(series, episode, options = {}) {
   const normalizedEpisode = options.skipNormalize ? episode : normalizeEpisodeForStorage(episode);
   const episodeData = extractEpisodeData(normalizedEpisode);
   const episodePath = getEpisodeDataPath(seriesDir, normalizedEpisode.id);
-  await atomicWriteJsonAsync(episodePath, episodeData);
+  await atomicWriteJsonIfChangedAsync(episodePath, episodeData);
   const manifest = {
     ...migratedSeries,
     episodes: (migratedSeries.episodes || []).map((ep) =>
@@ -178,7 +201,7 @@ async function saveEpisodeDataAndManifestAsync(series, episode, options = {}) {
   };
   await atomicWriteJsonAsync(metaPath, manifest);
   notifySeriesListCacheInvalidated(cleanSeries, projectsDir);
-  return { manifest, episodePath, metaPath };
+  return { manifest, episodePath, metaPath, normalizedEpisode };
 }
 
 async function persistManifestEpisodesAsync(episodes, seriesDir) {
@@ -190,7 +213,7 @@ async function persistManifestEpisodesAsync(episodes, seriesDir) {
       manifestEpisodes.push(ep);
       continue;
     }
-    await atomicWriteJsonAsync(getEpisodeDataPath(seriesDir, ep.id), episodeData);
+    await atomicWriteJsonIfChangedAsync(getEpisodeDataPath(seriesDir, ep.id), episodeData);
     manifestEpisodes.push(buildEpisodeManifest(ep));
   }
   return manifestEpisodes;
@@ -217,7 +240,7 @@ async function saveSeriesMetadataAsync(series, options = {}) {
 
   const manifestEpisodes = await persistManifestEpisodesAsync(manifest.episodes, seriesDir);
   if (hasSpeakerMap) {
-    await atomicWriteJsonAsync(path.join(seriesDir, 'series-data.json'), {
+    await atomicWriteJsonIfChangedAsync(path.join(seriesDir, 'series-data.json'), {
       seriesSpeakerMap: fullSeries.seriesSpeakerMap,
     });
   }
@@ -290,9 +313,27 @@ async function updateEpisodeMetadataAsync(seriesId, episodeId, mutatorFn, option
   if (outcome === false) return targetEp;
 
   const nextEpisode = (outcome && typeof outcome === 'object' && outcome.id) ? outcome : targetEp;
-  await saveEpisodeDataAndManifestAsync(manifest, nextEpisode, { ...options, projectsDir });
-  seriesMetadataCache.delete(cacheKey);
-  return nextEpisode;
+  const saved = await saveEpisodeDataAndManifestAsync(manifest, nextEpisode, { ...options, projectsDir });
+  const cachedSeries = seriesMetadataCache.get(cacheKey);
+  if (cachedSeries?.data && Array.isArray(cachedSeries.data.episodes)) {
+    const epIdx = cachedSeries.data.episodes.findIndex(
+      (ep) => sanitizeEpisodeId(ep.id) === cleanEpisode || String(ep.id) === String(episodeId)
+    );
+    if (epIdx >= 0) {
+      cachedSeries.data.episodes[epIdx] = saved.normalizedEpisode || nextEpisode;
+      try {
+        const stat = await fsp.stat(saved.metaPath);
+        cachedSeries.mtimeMs = stat.mtimeMs;
+        cachedSeries.size = stat.size;
+        cachedSeries.lastCheckTime = Date.now();
+      } catch (_err) {
+        seriesMetadataCache.delete(cacheKey);
+      }
+    } else {
+      seriesMetadataCache.delete(cacheKey);
+    }
+  }
+  return saved.normalizedEpisode || nextEpisode;
 }
 
 module.exports = {

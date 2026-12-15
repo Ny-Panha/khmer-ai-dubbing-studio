@@ -25,8 +25,13 @@ const MIXED_VALUES = new Set([
  * @param {string} rawText
  * @returns {Array<Array<string>>}
  */
+const MAX_CSV_BYTES = 5 * 1024 * 1024;
+const MAX_CSV_ROWS = 20000;
+const MAX_CSV_COLS = 64;
+
 function parseCsvRows(rawText = '') {
-  const text = String(rawText || '').replace(/^\uFEFF/, '');
+  const rawStr = String(rawText || '');
+  const text = (rawStr.length > MAX_CSV_BYTES ? rawStr.slice(0, MAX_CSV_BYTES) : rawStr).replace(/^\uFEFF/, '');
   if (!text.trim()) return [];
 
   const rows = [];
@@ -51,20 +56,23 @@ function parseCsvRows(rawText = '') {
       continue;
     }
 
-    if (ch === '"' && field.length === 0) {
+    if (ch === '"' && field.trim().length === 0) {
+      field = '';
       inQuotes = true;
     } else if (ch === ',') {
-      row.push(field);
+      if (row.length < MAX_CSV_COLS) row.push(field);
       field = '';
     } else if (ch === '\r') {
       if (text[i + 1] === '\n') i += 1;
-      row.push(field);
+      if (row.length < MAX_CSV_COLS) row.push(field);
       if (row.some((c) => c.trim().length > 0)) rows.push(row);
+      if (rows.length >= MAX_CSV_ROWS) return rows;
       row = [];
       field = '';
     } else if (ch === '\n') {
-      row.push(field);
+      if (row.length < MAX_CSV_COLS) row.push(field);
       if (row.some((c) => c.trim().length > 0)) rows.push(row);
+      if (rows.length >= MAX_CSV_ROWS) return rows;
       row = [];
       field = '';
     } else {
@@ -72,8 +80,8 @@ function parseCsvRows(rawText = '') {
     }
   }
 
-  row.push(field);
-  if (row.some((c) => c.trim().length > 0)) rows.push(row);
+  if (row.length < MAX_CSV_COLS) row.push(field);
+  if (row.some((c) => c.trim().length > 0) && rows.length < MAX_CSV_ROWS) rows.push(row);
   return rows;
 }
 
@@ -353,7 +361,8 @@ function splitCsvCuesAcrossEpisodes(cues = [], episodeRanges = []) {
       if (overlapEnd - overlapStart < 0.08) continue;
 
       const relStart = parseFloat(Math.max(0, cue.startSec - rangeStart).toFixed(3));
-      const relEnd = parseFloat(Math.min(epDur, Math.max(relStart + 0.12, cue.endSec - rangeStart)).toFixed(3));
+      const relEnd = parseFloat(Math.min(epDur, Math.max(0, cue.endSec - rangeStart)).toFixed(3));
+      if (relStart >= epDur - 0.08 || relEnd - relStart < 0.08) continue;
       epCues.push({
         ...cue,
         startSec: relStart,
@@ -527,12 +536,13 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
   }
 
   // Create canonical segments directly from CSV (0 Gemini API)
+  const sliceHasKhmer = sliceCues.some((c) => isKhmerText(c.text));
   const rawCanonical = sliceCues
     .filter((c) => Boolean(c.text || c.chineseText))
     .map((cue, idx) => {
       const patch = buildSegmentPatchFromCsvCue(cue, defaultGender);
       const text = cue.text || cue.chineseText;
-      const isKm = isKhmerText(text) || sliceCues.some((c) => isKhmerText(c.text));
+      const isKm = isKhmerText(text) || sliceHasKhmer;
       return createCanonicalSegment(
         {
           startSec: cue.startSec,

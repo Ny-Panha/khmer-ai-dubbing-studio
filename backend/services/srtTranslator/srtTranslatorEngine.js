@@ -65,9 +65,14 @@ function appendJobLog(job, message) {
 function saveCheckpoint(jobDir, state) {
   ensureDirSync(jobDir);
   const target = path.join(jobDir, 'checkpoint.json');
-  const tmp = `${target}.tmp`;
+  const tmp = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
-  fs.renameSync(tmp, target);
+  try {
+    fs.renameSync(tmp, target);
+  } catch (_renameErr) {
+    fs.copyFileSync(tmp, target);
+    try { fs.unlinkSync(tmp); } catch (_) {}
+  }
 }
 
 function buildPublicJobSnapshot(job) {
@@ -411,9 +416,19 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
       }
     };
 
-    await Promise.all(
-      Array.from({ length: Math.min(concurrency, Math.max(1, pendingChunks.length)) }, (_, wIdx) => worker(wIdx))
+    const stage2Workers = Array.from(
+      { length: Math.min(concurrency, Math.max(1, pendingChunks.length)) },
+      (_, wIdx) => worker(wIdx)
     );
+    try {
+      await Promise.all(stage2Workers);
+    } catch (stage2Err) {
+      if (!signal.aborted) {
+        try { controller.abort(); } catch (_) {}
+      }
+      await Promise.allSettled(stage2Workers);
+      throw stage2Err;
+    }
 
     // ── STAGE 3: Full Studio Quality Gate + Auto-Repair ──
     job.stageCode = 'verifying';
@@ -461,7 +476,11 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
       ? `🛑 បានបញ្ឈប់នៅ ${job.completedCues}/${job.totalCues} ឃ្លា (អាចចុច បន្ត បាន)`
       : `❌ បរាជ័យ: ${job.error}`;
     appendJobLog(job, cancelled ? '🛑 បានបញ្ឈប់ដោយអ្នកប្រើប្រាស់ — រក្សាទុក Checkpoint រួចរាល់!' : `❌ Error: ${job.error}`);
-    persistState();
+    try {
+      persistState();
+    } catch (persistErr) {
+      console.warn('[SrtTranslator] Failed to persist terminal checkpoint:', persistErr.message);
+    }
   } finally {
     jobAbortControllers.delete(job.id);
   }
@@ -585,17 +604,31 @@ function resumeSrtTranslationJob(jobId, overrides = {}, runtimeOpts = {}) {
   const outputDir = runtimeOpts.outputDir || DEFAULT_SRT_KHMER_DIR;
   const mockClient = runtimeOpts.mockClient || null;
 
+  const cleanJobId = String(jobId || '').trim();
+  if (!/^srt_[A-Za-z0-9_-]+$/.test(cleanJobId)) {
+    const err = new Error(`Invalid SRT Translator Job ID "${cleanJobId}"`);
+    err.status = 400;
+    throw err;
+  }
+
   hydrateJobsFromDisk(jobsDir);
-  const jobDir = path.join(jobsDir, String(jobId || ''));
+  const resolvedJobsRoot = path.resolve(jobsDir);
+  const jobDir = path.resolve(resolvedJobsRoot, cleanJobId);
+  const relJobDir = path.relative(resolvedJobsRoot, jobDir);
+  if (!relJobDir || relJobDir.startsWith('..') || path.isAbsolute(relJobDir)) {
+    const err = new Error(`Invalid SRT Translator Job path`);
+    err.status = 400;
+    throw err;
+  }
   const cpPath = path.join(jobDir, 'checkpoint.json');
   const srcPath = path.join(jobDir, 'source.json');
   if (!fs.existsSync(cpPath) || !fs.existsSync(srcPath)) {
-    const err = new Error(`រកមិនឃើញ Checkpoint សម្រាប់ Job "${jobId}" ទេ`);
+    const err = new Error(`រកមិនឃើញ Checkpoint សម្រាប់ Job "${cleanJobId}" ទេ`);
     err.status = 404;
     throw err;
   }
 
-  const existing = activeJobs.get(jobId);
+  const existing = activeJobs.get(cleanJobId);
   if (existing && existing.status === 'running') {
     return { job: buildPublicJobSnapshot(existing), donePromise: null };
   }
@@ -606,6 +639,8 @@ function resumeSrtTranslationJob(jobId, overrides = {}, runtimeOpts = {}) {
 
   const job = {
     ...cp,
+    id: cleanJobId,
+    outputFileName: sanitizeOutputFileName(cp.outputFileName || cp.sourceFileName, 'KhmerDrama'),
     status: 'running',
     stageCode: 'resuming',
     stage: `♻️ កំពុងបន្តបកប្រែពីឃ្លា ${Object.keys(kmByIndex).length}/${cp.totalCues}...`,
@@ -615,7 +650,7 @@ function resumeSrtTranslationJob(jobId, overrides = {}, runtimeOpts = {}) {
     logs: Array.isArray(cp.logs) ? cp.logs : [],
   };
   delete job.kmByIndex;
-  activeJobs.set(jobId, job);
+  activeJobs.set(cleanJobId, job);
 
   const promise = runJobPipeline(job, {
     srcCues: srcBundle.srcCues || [],

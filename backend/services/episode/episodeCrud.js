@@ -118,6 +118,19 @@ function cancelSeriesJobsOnDelete(cleanSeries) {
   }
 }
 
+async function cancelSourceProxiesSafe(targetPath) {
+  if (!targetPath) return 0;
+  try {
+    const proxyMod = require('../sourceProxyService');
+    if (typeof proxyMod?.cancelProxiesUnderPath === 'function') {
+      return await proxyMod.cancelProxiesUnderPath(targetPath);
+    }
+  } catch (err) {
+    console.warn('[EpisodeService] Non-fatal source-proxy cancel warning:', err.message);
+  }
+  return 0;
+}
+
 /**
  * Delete an entire series and remove its directory from disk atomically.
  */
@@ -131,6 +144,7 @@ async function deleteSeries(seriesId, options = {}) {
 
   seriesMetadataCache.delete(buildSeriesCacheKey(cleanSeries, projectsDir));
   cancelSeriesJobsOnDelete(cleanSeries);
+  await cancelSourceProxiesSafe(seriesDir);
 
   if (fs.existsSync(projectsDir)) {
     if (!isSafeUploadPath(seriesDir, projectsDir)) {
@@ -208,6 +222,7 @@ async function deleteEpisode(seriesId, episodeId, options = {}) {
   const targetEp = (series.episodes || []).find((e) => String(e.id) === cleanEp);
   if (!targetEp) {
     if (fs.existsSync(episodesRoot) && isSafeUploadPath(epDir, episodesRoot)) {
+      await cancelSourceProxiesSafe(epDir);
       await fsp.rm(epDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
     return {
@@ -230,6 +245,7 @@ async function deleteEpisode(seriesId, episodeId, options = {}) {
   await saveSeriesMetadataAsync(series, { projectsDir });
 
   if (fs.existsSync(episodesRoot) && isSafeUploadPath(epDir, episodesRoot)) {
+    await cancelSourceProxiesSafe(epDir);
     await fsp.rm(epDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 

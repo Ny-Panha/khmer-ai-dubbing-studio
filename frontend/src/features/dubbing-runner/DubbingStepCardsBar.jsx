@@ -8,6 +8,7 @@ import {
   checkEpisodeHasAnyVoiceAudio,
   checkEpisodeHasDemucsReady,
   checkEpisodeHasAutoFitReady,
+  checkEpisodeHasCompactReady,
   getEpisodeBrokenSummary,
   getEpisodeTranslateBucket,
   isEpisodeOcrOnlyPending,
@@ -97,14 +98,7 @@ export default function DubbingStepCardsBar({
     }
     return { female, male, low: 0 };
   }, [episodes, genderCsvSummary]);
-  const [localSepPreset, setLocalSepPreset] = React.useState(() => {
-    try {
-      const saved = typeof window !== 'undefined' ? window.localStorage?.getItem('dragondub_separation_preset') : null;
-      return ['turbo', 'ffmpeg_fast', 'fight_sfx'].includes(saved) ? saved : 'turbo';
-    } catch (_) {
-      return 'turbo';
-    }
-  });
+  const [localSepPreset, setLocalSepPreset] = React.useState('turbo');
 
   const activeSepPreset = separationPreset || setupOptions?.separationPreset || localSepPreset;
 
@@ -118,11 +112,6 @@ export default function DubbingStepCardsBar({
 
   const handleSelectSepPreset = React.useCallback((nextId) => {
     setLocalSepPreset(nextId);
-    try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.setItem('dragondub_separation_preset', nextId);
-      }
-    } catch (_) {}
     if (typeof onSeparationPresetChange === 'function') {
       onSeparationPresetChange(nextId);
     }
@@ -1416,7 +1405,7 @@ export default function DubbingStepCardsBar({
                 data-testid="btn-confirm-compact-now-batch"
                 onClick={() => {
                   setShowCompactConfirm(false);
-                  const uncompacted = targetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && !ep.scriptData?.autoCompacted);
+                  const uncompacted = targetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && !checkEpisodeHasCompactReady(ep));
                   if (uncompacted.length === 0) {
                     if (typeof openStudioDialog === 'function') {
                       openStudioDialog({

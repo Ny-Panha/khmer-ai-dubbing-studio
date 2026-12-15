@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const crypto = require("crypto");
 const { isSegmentMuted } = require("../models/segmentModel");
 const {
   uploadsDir,
@@ -35,6 +36,7 @@ const {
   partitionEpisodesByDuration,
 } = require("../utils/autoSplitExportUtils");
 const {
+  resolveDefaultExportConcurrency,
   buildInitialAutoSplitPartStates,
   probeMissingEpisodeDurations,
   markUnfinishedPartsCancelled,
@@ -104,25 +106,35 @@ function resolveLogoInputForBatch(logoSettings, workDir) {
     return { logoPath: null, tempLogoFile: null };
   }
 
+  const frontendPublicDir = path.resolve(__dirname, "../../frontend/public");
+  const ALLOWED_BASE64_LOGO_EXTS = new Set(["png", "jpeg", "jpg", "webp", "gif"]);
+  const MAX_LOGO_BYTES = 5 * 1024 * 1024;
+
   if (imgVal.startsWith("data:image")) {
     const matches = imgVal.match(/^data:image\/([a-zA-Z0-9]+);base64,(.+)$/);
-    if (matches) {
-      const ext = matches[1] === "jpeg" ? "jpg" : matches[1];
-      if (!fs.existsSync(workDir)) fs.mkdirSync(workDir, { recursive: true });
-      const tempLogoFile = path.join(
-        workDir,
-        `.tmp_batch_logo_${Date.now()}_${Math.random().toString(36).substring(2, 6)}.${ext}`
-      );
-      fs.writeFileSync(tempLogoFile, Buffer.from(matches[2], "base64"));
-      return { logoPath: tempLogoFile, tempLogoFile };
+    const rawExt = matches ? matches[1].toLowerCase() : "";
+    if (matches && ALLOWED_BASE64_LOGO_EXTS.has(rawExt)) {
+      const decodedBuf = Buffer.from(matches[2], "base64");
+      if (decodedBuf.length > 0 && decodedBuf.length <= MAX_LOGO_BYTES) {
+        const ext = rawExt === "jpeg" ? "jpg" : rawExt;
+        if (!fs.existsSync(workDir)) fs.mkdirSync(workDir, { recursive: true });
+        const tempLogoFile = path.join(
+          workDir,
+          `.tmp_batch_logo_${Date.now()}_${Math.random().toString(36).substring(2, 6)}.${ext}`
+        );
+        fs.writeFileSync(tempLogoFile, decodedBuf);
+        return { logoPath: tempLogoFile, tempLogoFile };
+      }
     }
     return { logoPath: null, tempLogoFile: null };
   }
 
-  const candidate1 = path.join(__dirname, "../../frontend/public", imgVal.replace(/^\//, ""));
+  const candidate1 = path.resolve(frontendPublicDir, imgVal.replace(/^[/\\]+/, ""));
   const candidate2 = path.join(uploadsDir, path.basename(imgVal));
   const candidate3 = resolveMediaFile(imgVal);
-  if (fs.existsSync(candidate1)) return { logoPath: candidate1, tempLogoFile: null };
+  if (fs.existsSync(candidate1) && isSafeUploadPath(candidate1, frontendPublicDir)) {
+    return { logoPath: candidate1, tempLogoFile: null };
+  }
   if (fs.existsSync(candidate2) && isSafeUploadPath(candidate2, uploadsDir)) {
     return { logoPath: candidate2, tempLogoFile: null };
   }
@@ -144,11 +156,12 @@ function resolveSponsorInputForBatch(sponsorSettings) {
   if (!vidVal || typeof vidVal !== "string") {
     return null;
   }
-  const candidate1 = path.join(__dirname, "../../frontend/public", vidVal.replace(/^\//, ""));
+  const frontendPublicDir = path.resolve(__dirname, "../../frontend/public");
+  const candidate1 = path.resolve(frontendPublicDir, vidVal.replace(/^[/\\]+/, ""));
   const candidate2 = path.join(uploadsDir, path.basename(vidVal));
   const candidate3 = path.join(uploadsDir, "sponsor", path.basename(vidVal));
   const candidate4 = resolveMediaFile(vidVal);
-  if (fs.existsSync(candidate1)) return candidate1;
+  if (fs.existsSync(candidate1) && isSafeUploadPath(candidate1, frontendPublicDir)) return candidate1;
   if (fs.existsSync(candidate2) && isSafeUploadPath(candidate2, uploadsDir)) return candidate2;
   if (fs.existsSync(candidate3) && isSafeUploadPath(candidate3, uploadsDir)) return candidate3;
   if (candidate4 && fs.existsSync(candidate4) && isSafeUploadPath(candidate4, uploadsDir)) return candidate4;
@@ -744,6 +757,7 @@ async function runBatchExportWorker({
   const episodeProgressByIdx = new Array(totalCount).fill(0);
   const pendingTempPaths = new Set();
   let mergedTempOrTargetPath = null;
+  let workerFailureAbort = false;
 
   const recomputeOverallRenderProgress = () => {
     if (totalCount <= 0) return 1;
@@ -814,6 +828,25 @@ async function runBatchExportWorker({
       aspectRatio: epAspectRatio,
       verticalStyle,
     });
+    const currentContentSignature = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          masterSig: epPlan.rawEpisode.masterAudioSignature || null,
+          scriptUpdatedAt: epPlan.rawEpisode.scriptData?.updatedAt || null,
+          segs: (epPlan.preparedSegments || []).map((s) => ({
+            id: s.id ?? s.segmentId ?? null,
+            st: Number(s.audioStartSec ?? s.startSec ?? 0),
+            en: Number(s.audioEndSec ?? s.endSec ?? 0),
+            kh: s.textKh || s.khmerText || s.khmer || "",
+            ap: s.audioPath || s.audioFile || "",
+            sp: Number(s.appliedSpeed ?? s.speed ?? 1),
+            mu: Boolean(s.muted || s.isMuted),
+          })),
+        })
+      )
+      .digest("hex")
+      .slice(0, 16);
 
     const renderInvalidatedAt = Number(epPlan.rawEpisode.renderInvalidatedAt || 0);
     let previous = epPlan.rawEpisode.renderedVideo || null;
@@ -836,8 +869,10 @@ async function runBatchExportWorker({
         const stat = fs.statSync(epOutputPath);
         const sameVisual = !previous?.burnedVisualFingerprint || previous.burnedVisualFingerprint === currentVisualFingerprint;
         const sameVisuals = previous?.batchVisualSignature === batchVisualSignature;
+        const sameContent = !previous?.contentSignature || previous.contentSignature === currentContentSignature;
         const sameBurn =
           sameVisuals &&
+          sameContent &&
           previous?.outputFilename === epOutputFilename &&
           previous.renderedAt === stat.mtime.getTime() &&
           sameVisual &&
@@ -952,6 +987,9 @@ async function runBatchExportWorker({
         }
       } finally {
         if (slotPendingPath) {
+          if (fs.existsSync(slotPendingPath)) {
+            await fs.promises.unlink(slotPendingPath).catch(() => {});
+          }
           pendingTempPaths.delete(slotPendingPath);
         }
       }
@@ -979,6 +1017,7 @@ async function runBatchExportWorker({
       aspectRatio: epAspectRatio,
       verticalStyle,
       burnedVisualFingerprint: currentVisualFingerprint,
+      contentSignature: currentContentSignature,
     };
 
     try {
@@ -1064,6 +1103,7 @@ async function runBatchExportWorker({
         targetDownloadsDir,
         explicitDownloadsCopy,
         renderEpisodeSlot: renderSingleEpisodeSlot,
+        episodeConcurrency: resolveDefaultExportConcurrency(),
         mergeVideosConcatFn: mergeVideosConcat,
         getMediaDurationFn: getMediaDuration,
         persistProbedDurations: async (probedMap) => {
@@ -1108,7 +1148,7 @@ async function runBatchExportWorker({
 
     const BATCH_EXPORT_CONCURRENCY = Math.min(
       totalCount,
-      Math.max(1, Number(process.env.BATCH_EXPORT_CONCURRENCY) || 2)
+      resolveDefaultExportConcurrency()
     );
     let nextSlotIdx = 0;
     const workers = Array.from({ length: BATCH_EXPORT_CONCURRENCY }, async () => {
@@ -1123,7 +1163,20 @@ async function runBatchExportWorker({
         await renderSingleEpisodeSlot(slotIdx);
       }
     });
-    await Promise.all(workers);
+    try {
+      await Promise.all(workers);
+    } catch (workerErr) {
+      // Abort sibling workers and cancel FFmpeg immediately so no zombie renders outlive a failed batch,
+      // while distinguishing real worker failures from user-initiated cancellations.
+      const isUserCancel = workerErr?.name === "AbortError" || signal.aborted;
+      if (!isUserCancel) {
+        workerFailureAbort = true;
+        try { controller.abort(); } catch (_) {}
+      }
+      try { cancelJobRenderProcess(job.jobId); } catch (_) {}
+      await Promise.allSettled(workers);
+      throw workerErr;
+    }
 
     const renderedFilePaths = renderedFilePathsByIdx.filter(Boolean);
     job.outputs = outputsByIdx.filter(Boolean);
@@ -1242,7 +1295,7 @@ async function runBatchExportWorker({
 
     return job;
   } catch (err) {
-    if (err?.name === "AbortError" || signal.aborted) {
+    if (!workerFailureAbort && (err?.name === "AbortError" || signal.aborted)) {
       job.status = "cancelled";
       job.stage = "🛑 បានបញ្ឈប់ការ Export (Cancelled)";
       job.error = null;
@@ -1250,6 +1303,7 @@ async function runBatchExportWorker({
         try { fs.unlinkSync(mergedTempOrTargetPath); } catch (_) { }
       }
     } else {
+      console.error(`[BatchExport] ❌ Batch export failed (${job.jobId}):`, err);
       job.status = "failed";
       job.error = err?.message || "Batch export failed";
       job.stage = `❌ បរាជ័យ៖ ${job.error}`;

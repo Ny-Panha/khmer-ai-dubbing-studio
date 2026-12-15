@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useRef, useCallback, useMemo } from 'react';
 import { killSeparationApi } from '../../services/api';
+import { fetchInteractiveApi } from '../../services/api/client';
 import {
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
@@ -290,7 +291,8 @@ export function DubbingRunnerProvider({
           const patched = typeof updates === 'function' ? updates(prevState) : updates;
           if (!patched) return prevState;
           // A superseded job must not write progress for an episode now owned by a newer job.
-          if (patched.currentEpId && !isTokenCurrent(step, patched.currentEpId)) return prevState;
+          const scopedEpId = patched.currentEpId || prevState?.currentEpId;
+          if (scopedEpId && !isTokenCurrent(step, scopedEpId)) return prevState;
           return patched;
         });
       },
@@ -321,6 +323,7 @@ export function DubbingRunnerProvider({
       markEpisodeInactive: (epId) => markEpisodeInactiveForSeries(originSeriesId, epId),
       isBatchRun: Boolean(jobMeta?.isBatchRun),
       onRateLimitDetected: typeof jobMeta?.onRateLimitDetected === 'function' ? jobMeta.onRateLimitDetected : null,
+      updateTrackedJob: typeof jobMeta?.updateTrackedJob === 'function' ? jobMeta.updateTrackedJob : null,
     };
   }, [activeSeries, refreshSeriesForOrigin, patchEpisodeForOrigin, refreshEpisodeForOrigin, updateRunnerStateForSeries, updateLiveStatsForSeries, markEpisodeActiveForSeries, markEpisodeInactiveForSeries]);
 
@@ -357,12 +360,26 @@ export function DubbingRunnerProvider({
     const originSeriesId = execCtx?.seriesId || activeSeries?.id || ep?.seriesId || FALLBACK_SERIES_ID;
     const originSeriesSnapshot = execCtx?.activeSeries || (activeSeries?.id === originSeriesId ? activeSeries : null);
     const registration = registerSingleJob(originSeriesId, stepType, ep, signal, execCtx?.jobToken);
+    const updateTrackedJob = ({ videoRef: nextVideoRef, jobId: nextJobId } = {}) => {
+      const singleEntry = singleJobRegistryRef.current.get(singleJobKeyFor(originSeriesId, stepType, ep?.id || ''));
+      if (singleEntry && singleEntry.token === registration.token) {
+        if (nextVideoRef) singleEntry.videoRef = nextVideoRef;
+        if (nextJobId) singleEntry.jobId = nextJobId;
+      }
+      const seqEntry = jobRegistryRef.current.get(jobKeyFor(originSeriesId, stepType));
+      if (seqEntry && seqEntry.token === registration.token) {
+        if (nextVideoRef) seqEntry.videoRef = nextVideoRef;
+        if (nextJobId) seqEntry.jobId = nextJobId;
+      }
+      try { execCtx?.updateTrackedJob?.({ videoRef: nextVideoRef, jobId: nextJobId }); } catch (_) {}
+    };
     try {
       return await executor(ep, options, registration.signal, makeRunContext(originSeriesId, originSeriesSnapshot, {
         stepType,
         token: registration.token,
         isBatchRun: Boolean(execCtx?.isBatchRun),
         onRateLimitDetected: execCtx?.onRateLimitDetected || null,
+        updateTrackedJob,
       }));
     } finally {
       unregisterSingleJob(originSeriesId, stepType, registration.token);
@@ -471,11 +488,27 @@ export function DubbingRunnerProvider({
         message: `[EP${ep.episodeNumber || ep.id}] ដំណើរការទាំង 3 ជំហាន...`,
       });
 
+      const bgmController = new AbortController();
+      const onParentAbortForBgm = () => {
+        try { bgmController.abort(); } catch (_) {}
+      };
+      if (effectiveSignal) {
+        if (effectiveSignal.aborted) bgmController.abort();
+        else effectiveSignal.addEventListener('abort', onParentAbortForBgm, { once: true });
+      }
+      let trackedBgmMeta = { videoRef: resolveEpisodeVideoRef(ep), jobId: '' };
       try {
         // 1. Kick off Clean BGM in parallel if not already cached and not skipped
         if ((!hasDemucs || norm.force) && !options.skipCleanBgm) {
           stepsStatus.clean_bgm = { status: 'running' };
-          bgmPromise = runSingleCleanBgm(ep, options, effectiveSignal, originExecCtx).catch((bgmErr) => ({
+          const bgmExecCtx = {
+            ...originExecCtx,
+            updateTrackedJob: ({ videoRef: nextV, jobId: nextJ } = {}) => {
+              if (nextV) trackedBgmMeta.videoRef = nextV;
+              if (nextJ) trackedBgmMeta.jobId = nextJ;
+            },
+          };
+          bgmPromise = runSingleCleanBgm(ep, options, bgmController.signal, bgmExecCtx).catch((bgmErr) => ({
             success: false,
             error: bgmErr?.message || 'Clean BGM separation failed',
           }));
@@ -719,6 +752,21 @@ export function DubbingRunnerProvider({
           steps: stepsStatus,
         };
       } finally {
+        if (effectiveSignal) {
+          effectiveSignal.removeEventListener('abort', onParentAbortForBgm);
+        }
+        // Prevent orphaned Demucs run when Translate or Voice exits early with failure
+        if (bgmPromise && stepsStatus.clean_bgm?.status === 'running') {
+          try { bgmController.abort(); } catch (_) {}
+          if (trackedBgmMeta.videoRef) {
+            killSeparationApi({
+              videoPath: trackedBgmMeta.videoRef,
+              jobId: trackedBgmMeta.jobId || trackedBgmMeta.videoRef,
+              seriesId,
+              episodeId: ep.id,
+            }).catch(() => {});
+          }
+        }
         ctx.markEpisodeInactive(ep.id);
         updateRunnerState('all3', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));
       }
@@ -736,7 +784,18 @@ export function DubbingRunnerProvider({
     const originSeriesSnapshot = execCtx?.activeSeries || activeSeries;
     const originSeriesId = execCtx?.seriesId || originSeriesSnapshot?.id || FALLBACK_SERIES_ID;
     const originExecCtx = { seriesId: originSeriesId, activeSeries: originSeriesSnapshot };
-    const updateRunnerState = (updates) => updateRunnerStateForSeries(originSeriesId, stepType, updates);
+    const registryKeyEarly = jobKeyFor(originSeriesId, stepType);
+    const existingRunningJob = jobRegistryRef.current.get(registryKeyEarly);
+    if (existingRunningJob && !existingRunningJob.controller?.signal?.aborted) {
+      return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_running' });
+    }
+    let activeRunToken = null;
+    const updateRunnerState = (updates) => {
+      if (activeRunToken && jobRegistryRef.current.get(registryKeyEarly)?.token !== activeRunToken) {
+        return;
+      }
+      updateRunnerStateForSeries(originSeriesId, stepType, updates);
+    };
     const refreshOriginEpisode = refreshEpisodeForOrigin(originSeriesId);
 
     const allEpisodes = Array.isArray(originSeriesSnapshot?.episodes) ? originSeriesSnapshot.episodes : [];
@@ -905,6 +964,8 @@ export function DubbingRunnerProvider({
     // One abort controller + immutable origin payload per (series, step) running job.
     const controller = new AbortController();
     const token = createJobToken();
+    activeRunToken = token;
+    const episodeControllers = new Map();
     const stepExecCtx = { ...originExecCtx, jobToken: token, isBatchRun: true };
     const registryKey = jobKeyFor(targetSeriesId, stepType);
     const liveStatsType = STEP_LIVE_STATS_TYPE[stepType] || null;
@@ -915,6 +976,7 @@ export function DubbingRunnerProvider({
       videoRef: resolveEpisodeVideoRef(currentEp),
       jobId: '',
       controller,
+      episodeControllers,
       token,
       activeEpIds,
       queuedEpIds: initialRemainingIds,
@@ -1031,14 +1093,26 @@ export function DubbingRunnerProvider({
                 : `កំពុងរត់ EP${currentEp.episodeNumber || currentEp.id} (Running ${activeEpIds.size}/${queue.length})...`,
             });
 
+            const epController = new AbortController();
+            const onBatchAbortForEp = () => {
+              try { epController.abort(); } catch (_) {}
+            };
+            if (controller.signal.aborted) epController.abort();
+            else controller.signal.addEventListener('abort', onBatchAbortForEp, { once: true });
+            episodeControllers.set(currentEp.id, epController);
+
             try {
               let stepResult = null;
               const maxTransientRetries = stepType === 'voice' ? 3 : 2;
               for (let attempt = 0; attempt <= maxTransientRetries; attempt++) {
+                if (epController.signal.aborted) {
+                  stepResult = createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
+                  break;
+                }
                 try {
                   stepResult = stepType === 'voice'
-                    ? await runSingleVoice(currentEp, { ...options, episodeConcurrency: poolCtrl.getLimit() }, controller.signal, poolExecCtx)
-                    : await runSingleAutoFitSpeed(currentEp, options, controller.signal, poolExecCtx);
+                    ? await runSingleVoice(currentEp, { ...options, episodeConcurrency: poolCtrl.getLimit() }, epController.signal, poolExecCtx)
+                    : await runSingleAutoFitSpeed(currentEp, options, epController.signal, poolExecCtx);
                   if (stepResult?.jobId) refreshOwnEntry(currentEp, stepResult.jobId);
                   const errText = String(stepResult?.error?.message || stepResult?.error || '');
                   const isRateLimit = stepType === 'voice' && isEdgeRateLimitOr503Error(errText);
@@ -1048,16 +1122,20 @@ export function DubbingRunnerProvider({
                   if (
                     stepResult && !stepResult.success && !stepResult.skipped &&
                     (isTransientRunnerError(errText) || isRateLimit) &&
-                    attempt < maxTransientRetries && !controller.signal.aborted
+                    attempt < maxTransientRetries && !epController.signal.aborted
                   ) {
                     const backoffMs = isRateLimit ? Math.min(30000, 3000 * (2 ** attempt)) : 2500 * (attempt + 1);
                     console.warn(`[1-by-1 Runner] ⏳ [EP${currentEp.episodeNumber || currentEp.id}] Transient backend error (${errText}), retrying (${attempt + 1}/${maxTransientRetries}) in ${backoffMs}ms...`);
                     const okSleep = await sleepWithAbort(backoffMs);
-                    if (!okSleep) break;
+                    if (!okSleep || epController.signal.aborted) break;
                     continue;
                   }
                   break;
                 } catch (stepErr) {
+                  if (epController.signal.aborted) {
+                    stepResult = createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
+                    break;
+                  }
                   const errMsg = String(stepErr?.message || '');
                   const isRateLimit = stepType === 'voice' && isEdgeRateLimitOr503Error(stepErr);
                   if (isRateLimit) {
@@ -1065,12 +1143,12 @@ export function DubbingRunnerProvider({
                   }
                   if (
                     (isTransientRunnerError(errMsg) || isRateLimit) &&
-                    attempt < maxTransientRetries && !controller.signal.aborted
+                    attempt < maxTransientRetries && !epController.signal.aborted
                   ) {
                     const backoffMs = isRateLimit ? Math.min(30000, 3000 * (2 ** attempt)) : 2500 * (attempt + 1);
                     console.warn(`[1-by-1 Runner] ⏳ [EP${currentEp.episodeNumber || currentEp.id}] Transient network exception (${errMsg}), retrying (${attempt + 1}/${maxTransientRetries}) in ${backoffMs}ms...`);
                     const okSleep = await sleepWithAbort(backoffMs);
-                    if (!okSleep) break;
+                    if (!okSleep || epController.signal.aborted) break;
                     continue;
                   }
                   if ((stepType === 'autofit' || (stepType === 'voice' && isRateLimit)) && !controller.signal.aborted) {
@@ -1147,6 +1225,10 @@ export function DubbingRunnerProvider({
                 });
               }
             } finally {
+              controller.signal.removeEventListener('abort', onBatchAbortForEp);
+              if (episodeControllers.get(currentEp.id) === epController) {
+                episodeControllers.delete(currentEp.id);
+              }
               if (activeEpIds.delete(currentEp.id)) {
                 markEpisodeInactiveForSeries(targetSeriesId, currentEp.id);
               }
@@ -1474,6 +1556,45 @@ export function DubbingRunnerProvider({
     const trackedJob = (sequentialMatches && sequentialEntry) || singleMatches[singleMatches.length - 1] ||
       (!requestedEpisodeId && !requestedJobId ? sequentialEntry : null);
 
+    // Per-episode Stop inside a concurrent Voice/Auto-Fit batch pool:
+    // abort & kill ONLY the requested episode so sibling episodes and queued items continue unaffected.
+    const isSingleEpInsideConcurrentPool = Boolean(
+      requestedEpisodeId &&
+      trackedJob &&
+      trackedJob === sequentialEntry &&
+      (stepType === 'voice' || stepType === 'autofit') &&
+      trackedJob.episodeControllers instanceof Map &&
+      trackedJob.episodeControllers.has(requestedEpisodeId) &&
+      (trackedJob.activeEpIds?.size > 1 || (trackedJob.queuedEpIds?.length || 0) > 0)
+    );
+    if (isSingleEpInsideConcurrentPool) {
+      const epCtrl = trackedJob.episodeControllers.get(requestedEpisodeId);
+      try { epCtrl?.abort(); } catch (_) {}
+      const targetSeriesId = trackedJob.seriesId || lookupSeriesId;
+      const killUrl = stepType === 'autofit' ? '/api/audio/autofit-kill' : '/api/tts/kill';
+      const killBody = stepType === 'autofit'
+        ? { seriesId: targetSeriesId, episodeId: requestedEpisodeId }
+        : { seriesId: targetSeriesId, episodeId: requestedEpisodeId, all: false };
+      let stopFailed = false;
+      try {
+        const res = await fetchInteractiveApi(killUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(killBody),
+        });
+        const result = await res.json().catch(() => ({}));
+        if (!res.ok || result.success === false) stopFailed = true;
+      } catch (_) {
+        stopFailed = true;
+      }
+      return {
+        success: !stopFailed,
+        stopped: true,
+        seriesId: targetSeriesId,
+        episodeId: requestedEpisodeId,
+      };
+    }
+
     // 1. Abort the exact in-flight client loop owned by this folder's job.
     if (trackedJob?.controller) {
       try { trackedJob.controller.abort(); } catch (_) {}
@@ -1519,7 +1640,7 @@ export function DubbingRunnerProvider({
           const killPromises = [];
           for (const episodeId of voiceEpisodeIds) {
             killPromises.push(
-              fetch('/api/tts/kill', {
+              fetchInteractiveApi('/api/tts/kill', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -1547,7 +1668,7 @@ export function DubbingRunnerProvider({
             : [currentEpId].filter(Boolean);
           await Promise.all(
             autofitEpisodeIds.map((episodeId) =>
-              fetch('/api/audio/autofit-kill', {
+              fetchInteractiveApi('/api/audio/autofit-kill', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ seriesId: targetSeriesId, episodeId }),
@@ -1562,7 +1683,7 @@ export function DubbingRunnerProvider({
           );
         }
         if (stepType === 'translate' || stepType === 'repair' || stepType === 'all3') {
-          const res = await fetch('/api/jobs/kill', {
+          const res = await fetchInteractiveApi('/api/jobs/kill', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({

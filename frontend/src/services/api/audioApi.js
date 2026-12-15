@@ -3,7 +3,7 @@
  * DragonDub AI Studio - Frontend Services
  */
 
-import { parseResponseJson } from './client.js';
+import { parseResponseJson, fetchInteractiveApi } from './client.js';
 
 const interactiveTtsInFlight = new Map();
 const INTERACTIVE_TTS_SAFETY_TIMEOUT_MS = 45000;
@@ -31,7 +31,7 @@ function requestInteractiveTts(payload, signal, timeoutMs = INTERACTIVE_TTS_SAFE
         controller.abort();
       }, effectiveTimeoutMs);
       try {
-        const res = await fetch('/api/generate-audio', {
+        const res = await fetchInteractiveApi('/api/generate-audio', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, signal: controller.signal,
         });
         const data = await parseResponseJson(res, 'Failed to generate single audio segment');
@@ -96,7 +96,7 @@ export async function fetchTtsVoices() {
  * @param {string} [params.speed='normal']
  */
 export async function previewVoiceApi({ text, voiceId = 'km-KH-PisethNeural', speed = 'normal' }) {
-  const res = await fetch('/api/tts/preview', {
+  const res = await fetchInteractiveApi('/api/tts/preview', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, voiceId, speed }),
@@ -289,7 +289,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     const onExternalAbort = () => controller.abort();
     signal?.addEventListener('abort', onExternalAbort, { once: true });
     try {
-      res = await fetch('/api/generate-audio', {
+      res = await fetchInteractiveApi('/api/generate-audio', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: payload,
@@ -341,7 +341,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
 }
 
 export async function updateSegmentSpeedApi({ seriesId, episodeId, segmentId, segmentUid, speed, metadataOnly = true }) {
-  const res = await fetch('/api/audio/segment-speed', {
+  const res = await fetchInteractiveApi('/api/audio/segment-speed', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ seriesId, episodeId, segmentId, segmentUid, speed, metadataOnly }),
@@ -399,7 +399,7 @@ export async function getSeparationStatusApi(videoPath, { seriesId = null, episo
  * Kill active AI Vocal Separation process
  */
 export async function killSeparationApi({ videoPath = '', jobId = '', seriesId = null, episodeId = null } = {}) {
-  const res = await fetch('/api/audio/separate-kill', {
+  const res = await fetchInteractiveApi('/api/audio/separate-kill', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ videoPath, jobId, seriesId, episodeId }),
@@ -502,7 +502,7 @@ export async function getSpeakerGenderScanProgressApi({ seriesId, episodeId, sig
  * Stop an active speaker gender pitch scan immediately.
  */
 export async function stopSpeakerGenderScanApi({ seriesId, episodeId } = {}) {
-  const res = await fetch('/api/audio/speaker-gender-scan/stop', {
+  const res = await fetchInteractiveApi('/api/audio/speaker-gender-scan/stop', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ seriesId, episodeId }),

@@ -1,4 +1,5 @@
 import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
+import { fetchInteractiveApi } from '../services/api/client.js';
 import {
   loadSeriesList,
   saveSeriesList,
@@ -33,7 +34,7 @@ import { fetchVideoThumbnails, deleteSeriesApi, renameSeriesApi, applyScopedVide
 import { normalizeClips, sanitizeScriptData } from '../utils/timelineUtils';
 import { isAudioUrlForEpisodeScope } from '../utils/audioSyncUtils';
 import { loadEpisodeTimelineViewState } from '../utils/timelineViewState';
-import { applySpeakerVoiceToSegments } from '../utils/speakerUtils';
+import { applySpeakerVoiceToSegments, isNonRecurringSpeakerRole } from '../utils/speakerUtils';
 import { prefetchSourceProxyStatus } from './useSourceProxy';
 
 function prepareEpisode(ep, targetSeries) {
@@ -43,6 +44,7 @@ function prepareEpisode(ep, targetSeries) {
     const sid = String(id || '').trim();
     if (!nm || nm === 'តួអង្គ' || nm === 'unknown' || nm === 'speaker' || /^speaker[\s_-]*\d+$/i.test(nm)) return true;
     if (/^spk_(?:ocr|review|generic|unknown)_\d+$/i.test(sid) || /^spk_\d+$/i.test(sid)) return true;
+    if (isNonRecurringSpeakerRole(name, sid)) return true;
     return false;
   };
   if (targetSeries?.seriesSpeakerMap && typeof targetSeries.seriesSpeakerMap === 'object') {
@@ -62,6 +64,15 @@ function prepareEpisode(ep, targetSeries) {
       if (key && !isIgnoredEntry(cName, key) && (c.voiceId || c.khmerVoiceId) && !seriesSpeakerMap[key]) {
         const isFemale = (c.gender === 'female' || c.gender === 'FEMALE');
         const isMale = (c.gender === 'male' || c.gender === 'MALE');
+        const resolvedVoice = c.voiceId || c.khmerVoiceId;
+        const voiceIsFemale = String(resolvedVoice || '').toLowerCase().includes('sreymom');
+        const voiceContradictsGender = (isFemale && !voiceIsFemale) || (isMale && voiceIsFemale);
+        // Legacy glossary entries poisoned by single-clip overrides have userOverridden=true
+        // without manualCharacterOverridden=true and a voice contradicting their declared gender.
+        if (!c.manualCharacterOverridden && voiceContradictsGender) {
+          return;
+        }
+        const isCharManual = Boolean(c.manualCharacterOverridden);
         seriesSpeakerMap[key] = {
           id: key,
           speakerId: key,
@@ -70,22 +81,43 @@ function prepareEpisode(ep, targetSeries) {
           name: cName || key,
           gender: isFemale ? 'FEMALE' : (isMale ? 'MALE' : 'UNKNOWN'),
           voiceGender: isFemale ? 'female' : (isMale ? 'male' : 'unknown'),
-          voiceId: c.voiceId || c.khmerVoiceId,
+          voiceId: resolvedVoice,
           khmerVoiceId: c.khmerVoiceId || c.voiceId,
-          voiceAssignmentSource: c.voiceAssignmentSource || 'series_glossary',
-          userOverridden: Boolean(c.userOverridden),
-          manualCharacterOverridden: Boolean(c.manualCharacterOverridden),
+          voiceAssignmentSource: isCharManual ? 'manual' : 'series_glossary',
+          userOverridden: isCharManual,
+          manualCharacterOverridden: isCharManual,
         };
       }
     });
   }
+  const cleanEpRegistry = {};
+  if (ep.speakerRegistry && typeof ep.speakerRegistry === 'object') {
+    Object.entries(ep.speakerRegistry).forEach(([k, v]) => {
+      if (!v || typeof v !== 'object') return;
+      const vName = v.speakerName || v.name || '';
+      const vId = v.speakerId || v.id || k;
+      if (isNonRecurringSpeakerRole(vName, vId) && !v.manualCharacterOverridden) {
+        // Strip poisoned manual lock on generic role registry entries while keeping display metadata
+        cleanEpRegistry[k] = {
+          ...v,
+          userOverridden: false,
+          voiceAssignmentSource: v.voiceAssignmentSource === 'manual' ? 'automatic' : (v.voiceAssignmentSource || 'automatic'),
+        };
+        return;
+      }
+      cleanEpRegistry[k] = v;
+    });
+  }
   const activeRegistry = {
     ...seriesSpeakerMap,
-    ...(ep.speakerRegistry || {}),
+    ...cleanEpRegistry,
   };
   const script = sanitizeScriptData(ep.scriptData);
-  if (script?.segments && Object.keys(activeRegistry).length) {
-    script.segments = applySpeakerVoiceToSegments(script.segments, activeRegistry);
+  if (script?.segments && (Object.keys(activeRegistry).length || script.segments.length)) {
+    script.segments = applySpeakerVoiceToSegments(script.segments, activeRegistry, {
+      preserveGeneratedAudio: true,
+      healPoisonedVoiceMismatch: true,
+    });
   }
   const scriptMaxEnd = (ep.scriptData?.segments || []).reduce((max, s) => {
     const end = Number(s.audioEndSec) || Number(s.endSec) || (Number(s.startSec) || 0) + (Number(s.audioDurationSec) || 3.0);
@@ -221,10 +253,29 @@ function writeCachedSeriesListEtag(etag) {
   } catch (_) {}
 }
 
+function isLocalPlaceholderEpisode(ep) {
+  if (!ep || ep.isSummary) return false;
+  const hasAnyMedia = Boolean(
+    ep.hasVideo ||
+    ep.video ||
+    ep.videoPath ||
+    ep.sourceVideoPath ||
+    ep.videoFile ||
+    ep.hasScript ||
+    ep.hasAudio ||
+    ep.audioGenerated ||
+    ep.fullAudioUrl ||
+    ep.renderedVideo ||
+    (Array.isArray(ep.scriptData?.segments) && ep.scriptData.segments.length > 0) ||
+    Number(ep.scriptData?.totalSegments || ep.totalSegments || 0) > 0
+  );
+  return !hasAnyMedia && (ep.status === 'idle' || !ep.status);
+}
+
 async function fetchEpisode(seriesId, episodeId, signal, priority, previous) {
   const url = `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}`;
   const etag = previous && episodeEtags.get(previous);
-  const res = await fetch(url, {
+  const res = await fetchInteractiveApi(url, {
     signal, priority, cache: 'no-store',
     headers: etag ? { 'If-None-Match': etag } : undefined,
   });
@@ -659,8 +710,9 @@ export function useSeriesManager({
                 !targetEp.isSummary &&
                 !targetEp.hasVideo &&
                 !targetEp.video;
+              const isLocalPlaceholderEp = isLocalPlaceholderSeries || isLocalPlaceholderEpisode(targetEp);
               const needGlossary = !isLocalPlaceholderSeries && (!Array.isArray(targetSeries.glossary?.characters) || targetSeries.glossary.characters.length === 0);
-              const needFullEp = !isLocalPlaceholderSeries && Boolean(targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments));
+              const needFullEp = !isLocalPlaceholderEp && Boolean(targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments));
               if (needGlossary || needFullEp) {
                 const [seriesSumRes, fullEp] = await Promise.all([
                   needGlossary
@@ -750,7 +802,7 @@ export function useSeriesManager({
             if (targetSeries && targetEp) {
               try {
                 const needGlossary = !Array.isArray(targetSeries.glossary?.characters) || targetSeries.glossary.characters.length === 0;
-                const needFullEp = Boolean(targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments));
+                const needFullEp = !isLocalPlaceholderEpisode(targetEp) && Boolean(targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments));
                 const [seriesSumRes, fullEp] = await Promise.all([
                   needGlossary
                     ? fetch(`/api/series/${encodeURIComponent(targetSeries.id)}?summary=1&includeGlossary=1`).then((r) => r.json()).catch(() => null)
@@ -1117,7 +1169,9 @@ export function useSeriesManager({
       // fetch in parallel with a shared AbortSignal instead of a 3-step sequential waterfall.
       const shouldRefreshList = Date.now() - lastSeriesListSyncAtRef.current > SERIES_LIST_FRESH_TTL_MS;
       const shouldPrefetchFullEp = Boolean(
-        optimisticEpId && (targetEp?.isSummary || !Array.isArray(targetEp?.scriptData?.segments))
+        optimisticEpId &&
+        !isLocalPlaceholderEpisode(targetEp) &&
+        (targetEp?.isSummary || !Array.isArray(targetEp?.scriptData?.segments))
       );
 
       const [seriesResData, allListResult, prefetchedEp] = await Promise.all([
@@ -1194,7 +1248,7 @@ export function useSeriesManager({
         if (prefetchedEp && String(targetEp.id) === String(optimisticEpId)) {
           targetEp = { ...prefetchedEp, isSummary: false };
           didHydrateFreshEp = true;
-        } else if (targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments)) {
+        } else if (!isLocalPlaceholderEpisode(targetEp) && (targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments))) {
           try {
             const fullEp = await fetchEpisode(targetSeries.id, targetEp.id, switchController.signal, 'high', targetEp);
             if (switchSeriesSeqRef.current !== currentSeq || switchController.signal.aborted) return;

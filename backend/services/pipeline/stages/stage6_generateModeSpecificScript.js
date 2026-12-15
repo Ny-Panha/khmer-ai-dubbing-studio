@@ -365,6 +365,13 @@ function buildSingleLineRescueFeedback(qualityRes = null, candidateKhmer = '') {
       `(e.g., 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់).`
     );
   }
+  if (code === 'NO_KHMER_LETTERS_FOR_DIALOGUE') {
+    return (
+      `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED because it contained ZERO Khmer letters. ` +
+      `Because the Chinese source includes a dialogue word/particle (such as 呢, 吧, 吗, 我, 你) alongside a name, you MUST include at least one natural spoken Khmer word ` +
+      `(e.g., "呢夜辰" ➜ "នែ! Ye Chen" or "ចុះ Ye Chen?", "林峰吧" ➜ "គឺ Lin Feng មែនទេ?") — NEVER output Latin-only without Khmer letters.`
+    );
+  }
   return (
     `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED (${code}${reason ? `: ${reason}` : ''}). ` +
     `Fix that exact issue and return ONE complete, natural spoken Khmer line.`

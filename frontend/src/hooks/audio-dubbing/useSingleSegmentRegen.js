@@ -16,6 +16,7 @@ import { saveTimelineOperationToLocalStorage } from '../../utils/projectStorage'
 import { buildSingleRegenMergedSegment } from './ttsBatchHelpers';
 import { findSharedAudioFiles, resolveAutoFitVoiceSwitchWindow } from './voiceSwitchHelpers';
 import { resolveVoiceSwitchSynthesisSettings, preserveFittedClipSlotBounds } from './voiceSwitchMetadata.js';
+import { buildAlignedAcknowledgmentTextPatch } from '../../utils/translationQuality';
 
 function focusInspectorKhmerTextarea() {
   setTimeout(() => {
@@ -209,7 +210,13 @@ export function useSingleSegmentRegen({
     const targetEntry = resolveTargetSegmentEntry(scriptDataRef, scriptData, segId, targetIndex);
     if (!targetEntry) return null;
     const { currentScript, segIdx, baseSeg } = targetEntry;
-    const textToUse = resolveCandidateText(baseSeg, overrideText);
+    const rawCandidateText = resolveCandidateText(baseSeg, overrideText);
+    const resolvedVoiceForAck = resolveSegmentVoiceId(baseSeg);
+    const ackTargetGender = String(resolvedVoiceForAck || '').toLowerCase().includes('sreymom') ? 'female' : 'male';
+    const alignedAckPatch = overrideText === null
+      ? buildAlignedAcknowledgmentTextPatch(baseSeg, ackTargetGender)
+      : null;
+    const textToUse = alignedAckPatch?.khmerText || rawCandidateText;
     if (!textToUse) {
       handleEmptyTextGuard(baseSeg, segIdx);
       return null;

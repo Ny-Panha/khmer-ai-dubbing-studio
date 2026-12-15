@@ -179,12 +179,16 @@ function sendSeparationErrorResponse(res, err, streamStarted) {
   return res.status(500).json({ success: false, error: err.message });
 }
 
+const ALLOWED_DEMUCS_MODELS = new Set(["htdemucs", "htdemucs_ft", "mdx_extra", "mdx_extra_q", "ffmpeg_fast"]);
+
 function buildSeparationOptions(inputVideoPath, reqBody, speechIntervals) {
   const { seriesId, episodeId, separationPreset = "turbo", model, force = false, jobId = null } = reqBody;
   const opts = { audioPath: inputVideoPath, seriesId, episodeId, separationPreset, force: Boolean(force) };
   if (speechIntervals !== null && speechIntervals !== undefined) opts.speechIntervals = speechIntervals;
   if (jobId) opts.jobId = String(jobId);
-  if (model) opts.model = model;
+  if (model && typeof model === "string" && ALLOWED_DEMUCS_MODELS.has(model.trim())) {
+    opts.model = model.trim();
+  }
   return opts;
 }
 

@@ -1,4 +1,5 @@
 import { resolveVoiceMeta, resolveSegmentGender } from './voiceCatalog.js';
+import { buildAlignedAcknowledgmentTextPatch } from './translationQuality.js';
 
 export const VOICE_ID_BY_GENDER = Object.freeze({
   male: 'km-KH-PisethNeural',
@@ -127,6 +128,7 @@ export function buildManualGenderTogglePatch(seg, explicitGender = null) {
   const prevVoice = seg?.voiceOverride || seg?.voiceId || seg?.khmerVoiceId || seg?.voice || '';
   const hasExistingAudio = Boolean(seg?.audioUrl || seg?.audioPath || seg?.audioFile || seg?.audioGenerated);
   const voiceChanged = prevVoice !== nextVoiceId;
+  const alignedAckPatch = buildAlignedAcknowledgmentTextPatch(seg, nextGender);
 
   return {
     gender: nextGender,
@@ -147,6 +149,7 @@ export function buildManualGenderTogglePatch(seg, explicitGender = null) {
     voiceLabel: nextGender === 'female' ? 'ស្រីមុំ (Sreymom)' : 'ពិសិដ្ឋ (Piseth)',
     avatar: nextGender === 'female' ? '👩' : '👨',
     badgeColor: nextGender === 'female' ? '#ec4899' : '#38bdf8',
+    ...(alignedAckPatch || {}),
     ...(seg?.medianHz !== undefined ? { medianHz: seg.medianHz } : {}),
     ...(seg?.confidence !== undefined ? { confidence: seg.confidence } : {}),
     ...(voiceChanged && hasExistingAudio

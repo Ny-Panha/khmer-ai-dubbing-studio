@@ -519,8 +519,13 @@
   .navbar-panel-toggles {
     display: none;
   }
+  .navbar-series-switcher,
+  .navbar-series-select {
+    max-width: 120px;
+    min-width: 0;
+  }
   .navbar-ep-select {
-    max-width: 145px;
+    max-width: 130px;
   }
 }
 
@@ -530,20 +535,21 @@
     gap: 6px;
   }
   .navbar-ep-step-btn,
-  .navbar-aspect-toggle {
+  .navbar-aspect-toggle,
+  .navbar-series-switcher {
     display: none;
   }
   .navbar-ep-select {
-    max-width: 132px;
+    max-width: 124px;
     padding: 2px 6px;
-    font-size: 0.78rem;
+    font-size: var(--text-sm);
   }
   .status-chip {
     padding: 0 7px;
   }
   .navbar-export-btn {
-    padding: 0 9px;
-    font-size: 0.78rem;
+    padding: 0 10px;
+    font-size: var(--text-sm);
   }
   .navbar-export-popover {
     width: min(284px, calc(100vw - 16px));

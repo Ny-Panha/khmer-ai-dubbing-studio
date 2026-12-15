@@ -1881,6 +1881,7 @@ export default function App() {
                 onChangeSelectedEpIds={setExportStudioSelectedEpIds}
                 allowOriginalAudio={exportStudioAllowOriginalAudio}
                 onChangeAllowOriginalAudio={setExportStudioAllowOriginalAudio}
+                onRefreshSeries={series.refreshSeriesFromServer}
               />
             </Suspense>
           )}

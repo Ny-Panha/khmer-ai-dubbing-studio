@@ -106,7 +106,7 @@ function createTtsQueue({
           successes = 0;
           pressureEpoch++;
           if (++networkErrors >= 2 && !rateLimited) {
-            limit = Math.min(maxConcurrency, Math.max(3, Math.min(limit, Math.floor(limit / 2))));
+            limit = Math.min(maxConcurrency, Math.max(1, Math.min(limit, Math.floor(limit / 2))));
           }
         } else {
           successes = 0;

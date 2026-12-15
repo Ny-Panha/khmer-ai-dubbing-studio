@@ -3,7 +3,7 @@
  * DragonDub AI Studio - Frontend Services
  */
 
-import { parseResponseJson, notifyBackendOffline, notifyBackendOnline } from './client.js';
+import { parseResponseJson, notifyBackendOffline, notifyBackendOnline, fetchInteractiveApi } from './client.js';
 
 /**
  * Extract genuine media metadata via FFprobe
@@ -286,7 +286,7 @@ export async function persistTimelineOperationApi({ seriesId, episodeId, keepali
     const body = JSON.stringify(operation);
     // Browsers reject fetch({ keepalive: true }) above 64 KiB; enable keepalive when payload is compact.
     const canKeepalive = Boolean(keepalive) && body.length < 60000;
-    const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/timeline`, {
+    const res = await fetchInteractiveApi(`/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/timeline`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body,

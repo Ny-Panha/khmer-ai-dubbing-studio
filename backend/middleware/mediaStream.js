@@ -244,9 +244,32 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
 
 const IMAGE_EXT_REGEX = /\.(?:jpe?g|png|webp|gif|svg|avif)$/i;
 const IMAGE_CACHE_CONTROL = "public, max-age=86400";
+const ALLOWED_UPLOAD_SERVE_EXT_REGEX = /\.(?:mp4|mov|mkv|webm|mp3|wav|ogg|m4a|aac|jpe?g|png|webp|gif|svg|avif|srt|vtt|ass)$/i;
+const BLOCKED_INTERNAL_UPLOAD_PATH_REGEX = /(?:^|\/)(?:_cookies|cache|srt_jobs)(?:\/|$)/i;
+
+function isAllowedPublicUploadAsset(reqRelPath) {
+  const norm = String(reqRelPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!norm || norm.includes("\0")) return false;
+  if (BLOCKED_INTERNAL_UPLOAD_PATH_REGEX.test(norm)) return false;
+  return ALLOWED_UPLOAD_SERVE_EXT_REGEX.test(norm);
+}
+
+// Guard static & fallback routes: only serve allowlisted media/image/subtitle assets, never cookies or internal JSONs
+router.use((req, res, next) => {
+  const decoded = safeDecodeURI(req.path || "").replace(/^\/+/, "");
+  if (!decoded || !isAllowedPublicUploadAsset(decoded)) {
+    return res.status(403).send("Forbidden: Access denied");
+  }
+  const directPath = path.resolve(uploadsDir, decoded);
+  if (!isSafeUploadPath(directPath, uploadsDir)) {
+    return res.status(403).send("Forbidden: Access denied");
+  }
+  return next();
+});
 
 // Standard static files middleware (cache posters/thumbnails/images for 24h so UI never floods revalidation requests)
 router.use(express.static(uploadsDir, {
+  dotfiles: "deny",
   setHeaders: (res, servedPath) => {
     if (IMAGE_EXT_REGEX.test(servedPath)) {
       res.setHeader("Cache-Control", IMAGE_CACHE_CONTROL);

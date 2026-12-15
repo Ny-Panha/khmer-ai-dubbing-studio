@@ -209,9 +209,11 @@ export function createStepResult({
   jobId = null,
   reason = null,
   count = 0,
+  ...extra
 } = {}) {
   const isSuccess = status === STEP_STATUS.COMPLETED || status === STEP_STATUS.SKIPPED;
   return {
+    ...extra,
     success: isSuccess,
     status,
     completed: status === STEP_STATUS.COMPLETED,

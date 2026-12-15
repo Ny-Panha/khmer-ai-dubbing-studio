@@ -32,7 +32,7 @@ const {
 const { parseTimeToSec } = require("../models/timestampUtils");
 const { resolveInnerThoughtEffectConfig } = require("../models/segmentModel");
 const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
-const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText, getNonSpeechLabel } = require("../utils/translationQuality");
+const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, alignAcknowledgmentGenderToSegment, getSegmentChineseText, getNonSpeechLabel } = require("../utils/translationQuality");
 const { extractLeadingGenderTag } = require("../utils/subtitleParser");
 const { stripPinyinDiacritics } = require("../utils/pinyinSpeakerUtils");
 const { emitStepProgress } = require("../utils/stepProgressEvents");
@@ -1142,6 +1142,7 @@ function cleanTextForTts(text = "") {
   const phoneticallyNormalized = normalizePhoneticsForTts(withoutGenderTag);
   return stripPinyinDiacritics(phoneticallyNormalized)
     .normalize("NFC")
+    .replace(/[\u200B-\u200D\uFEFF]+/g, "")
     .replace(/([A-Za-z])([\u1780-\u17D3\u17DD\u17E0-\u17E9])/g, "$1 $2")
     .replace(/([\u1780-\u17D3\u17DD\u17E0-\u17E9])([A-Za-z])/g, "$1 $2")
     .replace(/[*_~`#<>[\]{}|\\]/g, " ")
@@ -1984,8 +1985,14 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
   const edgeSynthRate = "+0%";
   const effectiveAutoStretch = Boolean(autoStretch) && !hasExplicitUserSpeed && edgeSynthRate === "+0%";
 
-  const rawText = segment.khmer || segment.khmerText || segment.khmerTranslatedText || segment.text || "";
-  const acknowledgment = validateKhmerAcknowledgment(rawText, getSegmentChineseText(segment), segment);
+  let rawText = segment.khmer || segment.khmerText || segment.khmerTranslatedText || segment.text || "";
+  let acknowledgment = validateKhmerAcknowledgment(rawText, getSegmentChineseText(segment), segment);
+  if (!acknowledgment.valid && acknowledgment.code === "ACKNOWLEDGMENT_GENDER_MISMATCH" && (options.voiceSwitch || options.forceVoice)) {
+    if (alignAcknowledgmentGenderToSegment(segment)) {
+      rawText = segment.khmer || segment.khmerText || segment.khmerTranslatedText || segment.text || "";
+      acknowledgment = validateKhmerAcknowledgment(rawText, getSegmentChineseText(segment), segment);
+    }
+  }
   if (!acknowledgment.valid) {
     const err = new Error(acknowledgment.reason);
     err.code = acknowledgment.code;

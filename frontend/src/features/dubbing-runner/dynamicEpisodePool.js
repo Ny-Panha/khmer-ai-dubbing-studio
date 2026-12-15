@@ -24,10 +24,16 @@ export function createDynamicEpisodePool({
   worker,
 }) {
   const queue = Array.isArray(items) ? items : [];
+  const safeMin = Math.max(1, Number.isFinite(Number(minConcurrency)) ? Math.floor(Number(minConcurrency)) : 1);
+  const safeMax = Math.max(safeMin, Number.isFinite(Number(maxConcurrency)) ? Math.floor(Number(maxConcurrency)) : 6);
+  const parsedInitial = Number(initialConcurrency);
+  const defaultLimit = Number.isFinite(parsedInitial)
+    ? Math.max(safeMin, Math.min(safeMax, Math.floor(parsedInitial)))
+    : Math.max(safeMin, Math.min(safeMax, 3));
   const clamp = (value) => {
     const parsed = Number(value);
-    if (!Number.isFinite(parsed)) return clamp(initialConcurrency);
-    return Math.max(minConcurrency, Math.min(maxConcurrency, Math.floor(parsed)));
+    if (!Number.isFinite(parsed)) return defaultLimit;
+    return Math.max(safeMin, Math.min(safeMax, Math.floor(parsed)));
   };
 
   let limit = clamp(initialConcurrency);

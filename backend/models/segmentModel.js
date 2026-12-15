@@ -467,7 +467,7 @@ function createSegment(raw = {}, index = 0, defaultMode = 'dialogue') {
   const genderConfidence = typeof raw.genderConfidence === 'number' && raw.genderConfidence !== 0.5
     ? raw.genderConfidence
     : (voiceGender === 'unknown' ? null : 0.85);
-  const khmerVoiceId = raw.khmerVoiceId || voiceId;
+  const khmerVoiceId = voiceId;
   const voiceAssignmentSource = raw.voiceAssignmentSource || (isManual ? 'manual' : (voiceGender === 'unknown' ? 'fallback' : 'automatic'));
 
   // Inner-Thought & Delivery Classification metadata
@@ -551,7 +551,7 @@ function createSegment(raw = {}, index = 0, defaultMode = 'dialogue') {
     status,
     translationStatus,
     ttsStatus,
-    audioOutdated: ttsStatus === 'outdated',
+    audioOutdated: Boolean(raw.audioOutdated || ttsStatus === 'outdated'),
     reviewNeeded: Boolean(isMicroDuration || raw.reviewNeeded || translationStatus === 'review_needed' || voiceGender === 'unknown'),
     isFallback: Boolean(raw.isFallback || (voiceGender === 'unknown' && !isManual)),
     uncertainTiming: Boolean(isMicroDuration || raw.uncertainTiming),
@@ -665,15 +665,29 @@ function isLegacyInnerThoughtDefaults(cfg) {
   );
 }
 
+const SAFE_ECHO_LIST_RE = /^\d+(?:\.\d+)?(?:\|\d+(?:\.\d+)?){0,7}$/;
+
 function resolveInnerThoughtEffectConfig(rawConfig = null) {
   if (!rawConfig || typeof rawConfig !== 'object' || isLegacyInnerThoughtDefaults(rawConfig)) {
     return { ...DEFAULT_INNER_THOUGHT_EFFECT_CONFIG };
   }
+  const parsedInGain = Number(rawConfig.inGain);
+  const parsedOutGain = Number(rawConfig.outGain);
+  const rawDelays = String(rawConfig.delays ?? '').trim();
+  const rawDecays = String(rawConfig.decays ?? '').trim();
   return {
-    inGain: rawConfig.inGain ?? DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.inGain,
-    outGain: rawConfig.outGain ?? DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.outGain,
-    delays: rawConfig.delays || DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.delays,
-    decays: rawConfig.decays || DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.decays,
+    inGain: Number.isFinite(parsedInGain)
+      ? Math.max(0.05, Math.min(1.0, parsedInGain))
+      : DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.inGain,
+    outGain: Number.isFinite(parsedOutGain)
+      ? Math.max(0.05, Math.min(1.0, parsedOutGain))
+      : DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.outGain,
+    delays: SAFE_ECHO_LIST_RE.test(rawDelays)
+      ? rawDelays
+      : DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.delays,
+    decays: SAFE_ECHO_LIST_RE.test(rawDecays)
+      ? rawDecays
+      : DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.decays,
   };
 }
 

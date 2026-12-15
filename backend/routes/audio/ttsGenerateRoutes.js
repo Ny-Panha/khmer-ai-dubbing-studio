@@ -137,7 +137,9 @@ async function handleTtsProgress(req, res) {
 function handleTtsKill(req, res) {
   try {
     const { seriesId, episodeId, all } = req.body || {};
-    const key = all ? "all" : ((seriesId && episodeId) ? `${seriesId}:${episodeId}` : (seriesId || null));
+    const cleanSeries = seriesId ? sanitizeProjectName(seriesId) : null;
+    const cleanEpisode = episodeId ? sanitizeEpisodeId(episodeId) : null;
+    const key = all ? "all" : ((cleanSeries && cleanEpisode) ? `${cleanSeries}:${cleanEpisode}` : (cleanSeries || null));
     if (!key) {
       return res.status(400).json({ success: false, error: "Missing TTS cancellation scope" });
     }

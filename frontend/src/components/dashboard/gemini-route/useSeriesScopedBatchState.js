@@ -134,9 +134,16 @@ export function useBatchSetupPreferences(activeEpisode, activeSeries, isOpen) {
   const [translationProvider, setTranslationProvider] = useState(() =>
     readSavedLocalOption('dragondub_translation_provider', TRANSLATION_PROVIDERS, 'auto')
   );
-  const [separationPreset, setSeparationPreset] = useState(() =>
-    readSavedLocalOption('dragondub_separation_preset', SEPARATION_PRESETS, 'turbo')
-  );
+  // Keep ffmpeg_fast and fight_sfx manual-only per series session: never silently persist them across series
+  const activeSeriesKey = activeSeries?.id || '';
+  const [separationPresetOverride, setSeparationPresetOverride] = useState({ seriesKey: activeSeriesKey, preset: 'turbo' });
+  const separationPreset = separationPresetOverride.seriesKey === activeSeriesKey
+    ? separationPresetOverride.preset
+    : 'turbo';
+  const setSeparationPreset = useCallback((nextPreset) => {
+    const valid = SEPARATION_PRESETS.includes(nextPreset) ? nextPreset : 'turbo';
+    setSeparationPresetOverride({ seriesKey: activeSeriesKey, preset: valid });
+  }, [activeSeriesKey]);
   const [dubbingMode, setDubbingMode] = useState('dialogue');
   const [recapStyle, setRecapStyle] = useState('story_recap');
   const [narratorGender, setNarratorGender] = useState('male');
@@ -151,10 +158,6 @@ export function useBatchSetupPreferences(activeEpisode, activeSeries, isOpen) {
   useEffect(() => {
     writeSavedLocalOption('dragondub_translation_provider', translationProvider);
   }, [translationProvider]);
-
-  useEffect(() => {
-    writeSavedLocalOption('dragondub_separation_preset', separationPreset);
-  }, [separationPreset]);
 
   useEffect(() => {
     if (!isOpen) return undefined;

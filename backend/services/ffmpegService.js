@@ -6,6 +6,7 @@ const path = require("path");
 const fs = require("fs");
 const { isSegmentMuted, getSegmentStartSec, getSegmentEndSec } = require("../models/segmentModel");
 const {
+  isPureNonSpeechSegment,
   extractNonSpeechVocalWindows,
   resolveSiblingVocalsPath,
   buildNonSpeechVocalsGateFilter,
@@ -300,10 +301,10 @@ async function renderDubbedVideoWithDucking(options = {}) {
     // auto-assemble master narration audio using bounded hierarchical batching (BATCH_SIZE = 40)
     // to strictly prevent Windows CreateProcessW 32,767 character command-line overflow!
     if (!isOriginalPassthrough && !hasValidMasterAudio && (validSegments.length > 20 || options.enableDemucs || hasCustomBgm || Boolean(separatedBgAudioPath))) {
-      console.log(`[FFmpegService] ⚠️ Master audio track not pre-rendered for ${validSegments.length} segments. Auto-assembling master narration track...`);
+      console.log(`[FFmpegService] ⚠️ Master audio track not pre-rendered for ${validSegments.length} segments. Auto-assembling master narration track (fast WAV)...`);
       const autoMasterAudioPath = path.join(
         outDir,
-        `.tmp_auto_master_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.mp3`
+        `.tmp_auto_master_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.wav`
       );
       let builtPath = null;
       try {
@@ -340,7 +341,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
       .sort((a, b) => Number(a.start) - Number(b.start));
 
     let probedMeta = null;
-    if (isOriginalPassthrough || onProgress || hasCustomBgm || Boolean(separatedBgAudioPath && !youtubeSafeAudio)) {
+    if (isOriginalPassthrough || hasCustomBgm || !(expectedDurationSec > 0)) {
       try {
         probedMeta = await getVideoMetadata(inputVideoPath);
       } catch (_) { }
@@ -392,11 +393,12 @@ async function renderDubbedVideoWithDucking(options = {}) {
       const effectiveBgDuck = mixPolicy.effectiveBgDuck;
       const effectiveBgNormal = mixPolicy.effectiveBgNormal;
       const effectiveFightSfxOnly = mixPolicy.effectiveFightSfxOnly;
+      const spokenSegmentsForDucking = validSegments.filter((seg) => !isPureNonSpeechSegment(seg));
       const buildBgGainFilter = (duckVol = effectiveBgDuck, normalVol = effectiveBgNormal, clipsForMute = mixPolicy.effectiveMutedClips) => (
         safeBgVol <= 0.005
           ? "volume=0.0"
-          : ((validSegments.length > 0 && soundMode === "ducking")
-              ? buildDynamicDuckingFilter(validSegments, duckVol, normalVol, clipsForMute)
+          : ((spokenSegmentsForDucking.length > 0 && soundMode === "ducking")
+              ? buildDynamicDuckingFilter(spokenSegmentsForDucking, duckVol, normalVol, clipsForMute)
               : `volume=${duckVol.toFixed(3)}`)
       );
 
@@ -473,7 +475,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
         if (siblingVocalsPath && nonSpeechGateFilter) {
           const vocalsInputIdx = args.reduce((acc, curr) => (curr === "-i" ? acc + 1 : acc), 0);
           args.push("-i", getSafeCliPath(siblingVocalsPath));
-          console.log(`[FFmpegService] 😂 Preserving original non-speech vocals (laughter/SFX) on ${nonSpeechWindows.length} window(s) from vocals.wav`);
+          console.log(`[FFmpegService] 😂 Preserving original non-speech/interjection vocals (laughter/wow/oh/huh/SFX) on ${nonSpeechWindows.length} window(s) from vocals.wav`);
           filterComplexParts.push(
             `[2:a]${preFilter}${bgFilter}[clean_bg]`,
             `[${vocalsInputIdx}:a]${TTS_AUDIO_NORMALIZE_FILTER},${nonSpeechGateFilter}[non_speech_vocals]`,
@@ -490,7 +492,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
           throw new Error("AI Vocal Separation (Demucs) stem is missing. Rendering cancelled to prevent original Chinese dialogue leak.");
         }
         const rawBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(2.0, Number((bgVolume * 1.5).toFixed(2)));
-        const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, rawBgNormal, validClips);
+        const duckFilter = buildDynamicDuckingFilter(spokenSegmentsForDucking, bgVolume, rawBgNormal, validClips);
         if (soundMode === "replace" || bgVolume <= 0.01 || youtubeSafeAudio) {
           if (youtubeSafeAudio) {
             console.log(`[FFmpegService] 🛡️ YouTube Safe Audio active: muting original drama OST completely (volume=0.0)`);
@@ -730,7 +732,10 @@ async function renderDubbedVideoWithDucking(options = {}) {
     const hasCornerMask = Boolean(cornerMask && (cornerMask.enabled || cornerMask.enableCornerMask));
     const isBlurCornerMask = Boolean(hasCornerMask && String(cornerMask.style || "badge").toLowerCase() === "blur");
     const hasAssCornerMask = Boolean(hasCornerMask && !isBlurCornerMask);
-    const hasBurnableSubs = Boolean(burnSubtitles && validSegments.length > 0);
+    const burnableSubtitleSegments = validSegments.filter((seg) => (
+      !isPureNonSpeechSegment(seg) || seg.manualTextOverridden || seg.translationSource === "manual"
+    ));
+    const hasBurnableSubs = Boolean(burnSubtitles && burnableSubtitleSegments.length > 0);
     const shouldBurnAss = Boolean(hasBurnableSubs || hasAntiTheft || hasAssCornerMask);
     const isSourcePortrait = Boolean(
       sourceDimensions &&
@@ -842,7 +847,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
       }
 
       generateKhmerAssSubtitleFile({
-        segments: burnSubtitles ? validSegments : [],
+        segments: burnSubtitles ? burnableSubtitleSegments : [],
         outputPath: tempAssPath,
         fontName: subtitleOptions.fontName || "Khmer OS Battambang",
         fontSize: subtitleOptions.fontSize,
@@ -1045,8 +1050,17 @@ async function renderDubbedVideoWithDucking(options = {}) {
     filterComplexParts.forEach((p, idx) => console.log(`[FFmpegService] Part [${idx}] len=${p.length}: ${p.slice(0, 100)}`));
     const fullFilterString = filterComplexParts.join(";");
 
-    // In modern FFmpeg, pass filter complex graph directly to -filter_complex (prevents unrecognized option filter_complex_script error)
-    args.push("-filter_complex", fullFilterString);
+    // Write huge filtergraphs (> 20KB) to a filter file so Windows CreateProcessW 32,767-char CLI limit is never exceeded
+    if (fullFilterString.length > 20000) {
+      tempFilterScriptPath = path.join(
+        path.dirname(outputVideoPath),
+        `.tmp_filter_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.txt`
+      );
+      fs.writeFileSync(tempFilterScriptPath, fullFilterString, "utf8");
+      args.push("-/filter_complex", getSafeCliPath(tempFilterScriptPath));
+    } else {
+      args.push("-filter_complex", fullFilterString);
+    }
 
     args.push("-map", videoMapArg, "-map", audioMapArg);
 
@@ -1121,11 +1135,21 @@ async function renderDubbedVideoWithDucking(options = {}) {
         }
         return reject(new Error(`FFmpeg Spawn Failed: ${spawnErr.message}`));
       }
-    activeRenderProcess = proc;
+    if (!jobId) {
+      activeRenderProcess = proc;
+    }
     const regRecord = { proc, tempOutputPath: tempOutputVideoPath, interrupted: false, paused: false, cancelled: false };
     if (jobId) {
       registerJobRenderRecord(jobId, regRecord);
     }
+
+    let onSignalAbort = null;
+    const detachSignalListener = () => {
+      if (options.signal && onSignalAbort) {
+        try { options.signal.removeEventListener("abort", onSignalAbort); } catch (_) {}
+        onSignalAbort = null;
+      }
+    };
 
     if (options.signal) {
       if (options.signal.aborted) {
@@ -1138,24 +1162,22 @@ async function renderDubbedVideoWithDucking(options = {}) {
         abortErr.name = "AbortError";
         return reject(abortErr);
       }
-      options.signal.addEventListener(
-        "abort",
-        () => {
-          try {
-            clearInterval(renderWatchdog);
-            regRecord.interrupted = true;
-            regRecord.cancelled = true;
-            proc.kill("SIGTERM");
-          } catch (_) { }
-          if (fs.existsSync(tempOutputVideoPath)) {
-            try { fs.unlinkSync(tempOutputVideoPath); } catch (_) { }
-          }
-          if (jobId) unregisterJobRenderRecord(jobId, regRecord);
-        },
-        { once: true }
-      );
+      onSignalAbort = () => {
+        try {
+          clearInterval(renderWatchdog);
+          regRecord.interrupted = true;
+          regRecord.cancelled = true;
+          proc.kill("SIGTERM");
+        } catch (_) { }
+        if (fs.existsSync(tempOutputVideoPath)) {
+          try { fs.unlinkSync(tempOutputVideoPath); } catch (_) { }
+        }
+        if (jobId) unregisterJobRenderRecord(jobId, regRecord);
+      };
+      options.signal.addEventListener("abort", onSignalAbort, { once: true });
     }
     let stderrLog = "";
+    const MAX_STDERR_CHARS = 32768;
     let lastActivityTime = Date.now();
     const renderWatchdog = setInterval(() => {
       if (Date.now() - lastActivityTime > 120000 && !regRecord.cancelled && !regRecord.interrupted) {
@@ -1171,6 +1193,9 @@ async function renderDubbedVideoWithDucking(options = {}) {
       lastActivityTime = Date.now();
       const text = data.toString();
       stderrLog += text;
+      if (stderrLog.length > MAX_STDERR_CHARS) {
+        stderrLog = stderrLog.slice(-MAX_STDERR_CHARS);
+      }
       const timeMatch = text.match(/time=\s*(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?/i);
       if (timeMatch) {
         const hh = Number(timeMatch[1]) || 0;
@@ -1192,6 +1217,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
 
     proc.on("close", (code) => {
       clearInterval(renderWatchdog);
+      detachSignalListener();
       if (jobId) unregisterJobRenderRecord(jobId, regRecord);
       if (activeRenderProcess === proc) activeRenderProcess = null;
 
@@ -1253,6 +1279,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
 
     proc.on("error", (err) => {
       clearInterval(renderWatchdog);
+      detachSignalListener();
       if (jobId) unregisterJobRenderRecord(jobId, regRecord);
       if (activeRenderProcess === proc) activeRenderProcess = null;
       if (fs.existsSync(tempOutputVideoPath)) {

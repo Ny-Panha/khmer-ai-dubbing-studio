@@ -1090,13 +1090,6 @@ export default function BatchStageFocusBar({
                         type="button"
                         disabled={isCleanBgmRunning}
                         onClick={() => {
-                          try {
-                            if (typeof window !== 'undefined' && window.localStorage) {
-                              window.localStorage.setItem('dragondub_separation_preset', opt.id);
-                            }
-                          } catch {
-                            // ignore storage errors
-                          }
                           onSeparationPresetChange?.(opt.id);
                         }}
                         title={opt.title}

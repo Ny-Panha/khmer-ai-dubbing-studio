@@ -43,6 +43,26 @@ import {
   preserveFittedClipSlotBounds,
 } from './voiceSwitchMetadata.js';
 
+function notifyVoiceSwitchHotSwap({ seriesId, episodeId, oldAudioUrl, seg }) {
+  if (typeof window === 'undefined' || !seg?.audioUrl) return;
+  try {
+    window.dispatchEvent(new CustomEvent('segment-audio-updated', {
+      detail: {
+        seriesId,
+        episodeId,
+        segmentId: seg.id,
+        segmentUid: seg._uid,
+        oldAudioUrl: oldAudioUrl || null,
+        newAudioUrl: seg.audioUrl,
+        audioStartSec: seg.audioStartSec ?? seg.startSec ?? 0,
+        segment: seg,
+      },
+    }));
+  } catch (_err) {
+    // Non-fatal custom event guard
+  }
+}
+
 function persistLocalVoiceSegments(targetSeriesId, targetEpisodeId, segments, updatedAt = null) {
   if (!targetSeriesId || !targetEpisodeId || !Array.isArray(segments)) return;
   try {
@@ -80,12 +100,16 @@ function buildVoicePersistPatch(seg) {
     ...(seg.speed !== undefined ? { speed: seg.speed } : {}),
     ...(seg.voiceProvider ? { voiceProvider: seg.voiceProvider } : {}),
     audioOutdated: Boolean(seg.audioOutdated),
+    isVoiceSwitching: Boolean(seg.isVoiceSwitching),
+    ...(seg.ttsStatus !== undefined ? { ttsStatus: seg.ttsStatus } : {}),
     ...(seg.previousAudioUrl !== undefined ? { previousAudioUrl: seg.previousAudioUrl } : {}),
     ...(seg.previousAudioFile !== undefined ? { previousAudioFile: seg.previousAudioFile } : {}),
     ...(seg.previousAudioPath !== undefined ? { previousAudioPath: seg.previousAudioPath } : {}),
     ...(seg.audioUrl !== undefined ? { audioUrl: seg.audioUrl } : {}),
     ...(seg.audioFile !== undefined ? { audioFile: seg.audioFile } : {}),
+    ...(seg.audioFileName !== undefined ? { audioFileName: seg.audioFileName } : {}),
     ...(seg.audioPath !== undefined ? { audioPath: seg.audioPath } : {}),
+    ...(seg.audioFileMissing !== undefined ? { audioFileMissing: Boolean(seg.audioFileMissing) } : {}),
     ...(seg.rawAudioPath !== undefined ? { rawAudioPath: seg.rawAudioPath } : {}),
     ...(seg.rawAudioFile !== undefined ? { rawAudioFile: seg.rawAudioFile } : {}),
     ...(seg.rawVoiceId !== undefined ? { rawVoiceId: seg.rawVoiceId } : {}),
@@ -108,6 +132,13 @@ function buildVoicePersistPatch(seg) {
     ...(seg.audioOverrun !== undefined ? { audioOverrun: Boolean(seg.audioOverrun) } : {}),
     ...(seg.textStatus !== undefined ? { textStatus: seg.textStatus } : {}),
     ...(seg.regenError !== undefined ? { regenError: seg.regenError } : {}),
+    ...(seg._ackGenderAutoAligned ? {
+      khmer: seg.khmer,
+      khmerText: seg.khmerText,
+      khmerTranslatedText: seg.khmerTranslatedText,
+      ...(seg.textKh !== undefined ? { textKh: seg.textKh } : {}),
+      translationWarning: null,
+    } : {}),
     ...(seg.voiceAudioVariants ? { voiceAudioVariants: seg.voiceAudioVariants } : {}),
   };
 }
@@ -145,13 +176,6 @@ function prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voi
   const fitWindow = shouldAutoFit
     ? resolveAutoFitVoiceSwitchWindow(liveSegments, segIdx, { allowDefaultAutoFit: true })
     : null;
-  const currentKhmerText = readSegmentKhmerText(targetSeg);
-  const willRegen = Boolean(autoRegen && currentKhmerText);
-  const spkKey = firstTruthy(targetSeg.speakerId, targetSeg.speaker);
-  const speakerEntryPatch = null;
-  const prevSpeakerEntry = spkKey && speakerRegistry ? speakerRegistry[spkKey] : null;
-  void prevSpeakerEntry;
-
   const previousAudioUrl = targetSeg.audioUrl || targetSeg.previousAudioUrl || null;
   const previousAudioFile = firstTruthy(targetSeg.audioFile, targetSeg.previousAudioFile);
   const previousAudioPath = firstTruthy(targetSeg.audioPath, targetSeg.previousAudioPath);
@@ -159,6 +183,12 @@ function prepareVoiceSwitchContext(targetSeg, segIdx, newVoiceId, autoRegen, voi
   const { voiceLabel: updatedVoiceLabel, assignedFields } = buildAssignedVoiceFields(
     targetSeg, newVoiceId, activeSpeed, previousAudioUrl, previousAudioFile, previousAudioPath
   );
+  const currentKhmerText = firstTruthy(assignedFields.khmerText, readSegmentKhmerText(targetSeg)) || '';
+  const willRegen = Boolean(autoRegen && currentKhmerText);
+  const spkKey = firstTruthy(targetSeg.speakerId, targetSeg.speaker);
+  const speakerEntryPatch = null;
+  const prevSpeakerEntry = spkKey && speakerRegistry ? speakerRegistry[spkKey] : null;
+  void prevSpeakerEntry;
   const { deliveryType: currentDelivery, audioEffect: currentEffect } = resolveEffectiveDelivery(targetSeg);
   const currentVoice = firstTruthy(targetSeg.voiceOverride, targetSeg.khmerVoiceId, targetSeg.voiceId, targetSeg.voice);
   const existingVariants = buildSegmentVoiceVariantsSnapshot(
@@ -302,6 +332,12 @@ export function useSingleClipVoiceSwitch({
     const instantSegments = p.patchTargetSegment(instantSeg) || p.liveSegments;
     const commitTs = Number(scriptDataRef.current?.updatedAt || Date.now());
     invalidateRendered();
+    notifyVoiceSwitchHotSwap({
+      seriesId: p.seriesIdAtStart,
+      episodeId: p.episodeAtStart,
+      oldAudioUrl: p.previousAudioUrl || p.targetSeg?.audioUrl || null,
+      seg: instantSeg,
+    });
     persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, instantSegments, commitTs);
     persistBackendVoicePatch({
       seriesId: p.seriesIdAtStart,
@@ -508,6 +544,12 @@ export function useSingleClipVoiceSwitch({
         }
         const committedTs = Number(scriptDataRef.current?.updatedAt || Date.now());
         const stillOutdated = Array.isArray(updatedSegments) ? updatedSegments.some((s) => s.audioOutdated) : false;
+        notifyVoiceSwitchHotSwap({
+          seriesId: p.seriesIdAtStart,
+          episodeId: p.episodeAtStart,
+          oldAudioUrl: p.previousAudioUrl || p.targetSeg?.audioUrl || null,
+          seg: committedSeg,
+        });
         persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, updatedSegments, committedTs);
         persistBackendVoicePatch({
           seriesId: p.seriesIdAtStart,

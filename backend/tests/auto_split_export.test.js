@@ -13,7 +13,10 @@ const {
   buildAutoSplitPartFilename,
   formatDurationShort,
 } = require('../utils/autoSplitExportUtils');
-const { runAutoSplitPartsSequential } = require('../services/autoSplitExportRunner');
+const {
+  resolveDefaultExportConcurrency,
+  runAutoSplitPartsSequential,
+} = require('../services/autoSplitExportRunner');
 
 test('partitionEpisodesByDuration: splits 147 short episodes (~90s each) cleanly under 1h 55m with zero drops', () => {
   const episodes = Array.from({ length: 147 }, (_, idx) => ({
@@ -398,6 +401,101 @@ test('runAutoSplitPartsSequential: cancellation during Part 2 keeps completed Pa
     assert.equal(job.parts[0].status, 'completed', 'Completed Part 1 must stay completed on cancel');
     assert.ok(fs.existsSync(path.join(exportsDir, 'Cancel_Drama_Part1_EP1.mp4')));
     assert.equal(job.parts[1].status, 'cancelled');
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch (_cleanupErr) {
+      // Ignore temp cleanup error
+    }
+  }
+});
+
+test('runAutoSplitPartsSequential: renders episodes in parallel within each Part while preserving strict chronological merge order and 1-Part-at-a-time', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd_autosplit_parallel_'));
+  const exportsDir = path.join(tmpDir, 'exports');
+  fs.mkdirSync(exportsDir, { recursive: true });
+
+  try {
+    assert.equal(resolveDefaultExportConcurrency(3), 3);
+    assert.equal(resolveDefaultExportConcurrency(99), 4);
+
+    const plan = {
+      eligible: Array.from({ length: 6 }, (_, idx) => ({
+        episodeId: `ep_${idx + 1}`,
+        episodeNumber: idx + 1,
+        title: `EP${idx + 1}`,
+        durationSec: 100,
+        inputVideoPath: path.join(tmpDir, `${idx + 1}.mp4`),
+      })),
+      skipped: [],
+    };
+
+    const job = {
+      jobId: 'batch_par_test',
+      seriesId: 'par_drama',
+      mode: 'auto_split',
+      status: 'running',
+      progress: 1,
+      stage: '',
+      parts: [],
+      outputs: [],
+      skippedEpisodes: [],
+    };
+
+    let activeEpisodes = 0;
+    let peakActiveEpisodes = 0;
+    let maxConcurrentParts = 0;
+    const mergedOrderByPart = [];
+
+    const controller = new AbortController();
+    const pendingTempPaths = new Set();
+
+    await runAutoSplitPartsSequential({
+      job,
+      plan,
+      seriesTitle: 'Par Drama',
+      cleanSeries: 'par_drama',
+      exportsDir,
+      maxDurationSec: 300, // Part 1 = EP1-3, Part 2 = EP4-6
+      batchForcedAspectRatio: '16:9',
+      mergeTargetDimensions: { width: 1920, height: 1080 },
+      verticalStyle: 'pad',
+      applyAdToMerged: false,
+      rawVideoAd: null,
+      targetDownloadsDir: null,
+      explicitDownloadsCopy: false,
+      episodeConcurrency: 3,
+      renderEpisodeSlot: async (slotIdx, hooks) => {
+        const ep = plan.eligible[slotIdx];
+        const runningPartsNow = job.parts.filter((p) => p.status === 'running').length;
+        maxConcurrentParts = Math.max(maxConcurrentParts, runningPartsNow);
+        activeEpisodes += 1;
+        peakActiveEpisodes = Math.max(peakActiveEpisodes, activeEpisodes);
+        // Deliberately make earlier episodes finish slower than later ones to verify output order
+        const delayMs = (3 - (slotIdx % 3)) * 20;
+        await new Promise((r) => setTimeout(r, delayMs));
+        hooks?.onSlotProgress?.(100, ep, false);
+        activeEpisodes -= 1;
+        const outPath = path.join(tmpDir, `rendered_ep_${ep.episodeNumber}.mp4`);
+        fs.writeFileSync(outPath, `ep-${ep.episodeNumber}`);
+        return outPath;
+      },
+      mergeVideosConcatFn: async ({ inputVideoPaths, outputVideoPath }) => {
+        mergedOrderByPart.push(inputVideoPaths.map((p) => path.basename(p)));
+        fs.writeFileSync(outputVideoPath, 'merged');
+        return { success: true, mergedCount: inputVideoPaths.length, fastCopy: true, renderTimeSeconds: 0.1 };
+      },
+      getMediaDurationFn: async () => 100,
+      signal: controller.signal,
+      pendingTempPaths,
+    });
+
+    assert.equal(maxConcurrentParts, 1, 'Strictly 1 Part must run at a time');
+    assert.equal(peakActiveEpisodes, 3, 'Should run 3 episodes concurrently inside each Part');
+    assert.deepEqual(mergedOrderByPart, [
+      ['rendered_ep_1.mp4', 'rendered_ep_2.mp4', 'rendered_ep_3.mp4'],
+      ['rendered_ep_4.mp4', 'rendered_ep_5.mp4', 'rendered_ep_6.mp4'],
+    ]);
   } finally {
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });

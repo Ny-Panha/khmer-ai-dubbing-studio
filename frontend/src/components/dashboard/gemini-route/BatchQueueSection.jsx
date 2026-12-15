@@ -166,7 +166,7 @@ export default function BatchQueueSection({
               title={`កំពុងបង្កើតសំឡេង AI ស្របគ្នា ${voiceActiveCount} ភាគ ក្នុងចំណោម ${voiceTotalCount} ភាគ (Limit: ${voiceConcurrency})`}
             >
               <Loader2 size={11} className="animate-spin" color="#F472B6" />
-              <span>Running {voiceActiveCount}/{voiceTotalCount}</span>
+              <span>Voice · Running {voiceActiveCount}/{voiceTotalCount}</span>
             </span>
           )}
           {isAutofitQueueRunning && autofitTotalCount > 0 && (
@@ -189,7 +189,7 @@ export default function BatchQueueSection({
               title={`កំពុង Auto-Fit Speed ស្របគ្នា ${autofitActiveCount} ភាគ ក្នុងចំណោម ${autofitTotalCount} ភាគ (Limit: ${voiceConcurrency})`}
             >
               <Loader2 size={11} className="animate-spin" color="#FBBF24" />
-              <span>Running {autofitActiveCount}/{autofitTotalCount}</span>
+              <span>Auto-Fit · Running {autofitActiveCount}/{autofitTotalCount}</span>
             </span>
           )}
           {isVoiceQueueRunning && rateLimitPauseRemainingSec > 0 && (
@@ -267,7 +267,7 @@ export default function BatchQueueSection({
               border: '1px solid var(--border-subtle)',
             }}
           >
-            <span style={{ fontSize: 'var(--text-2xs)', fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+            <span style={{ fontSize: 'var(--text-sm)', lineHeight: 1.5, fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
               ស្របគ្នា:
             </span>
             {VOICE_CONCURRENCY_OPTIONS.map((countOption) => {
@@ -280,21 +280,21 @@ export default function BatchQueueSection({
                   aria-pressed={isSelected}
                   onClick={() => setVoiceConcurrency?.(countOption)}
                   style={{
-                    minWidth: 22,
-                    height: 20,
-                    padding: '0 6px',
-                    borderRadius: 4,
-                    fontSize: '11px',
+                    minWidth: 28,
+                    height: 26,
+                    padding: '0 7px',
+                    borderRadius: 'var(--radius-xs)',
+                    fontSize: '12px',
                     fontFamily: 'var(--font-mono)',
                     fontVariantNumeric: 'tabular-nums',
                     fontWeight: 700,
                     cursor: 'pointer',
-                    background: isSelected ? 'rgba(244, 114, 182, 0.24)' : 'transparent',
-                    border: isSelected ? '1px solid rgba(244, 114, 182, 0.65)' : '1px solid transparent',
-                    color: isSelected ? '#F9A8D4' : 'var(--text-secondary)',
+                    background: isSelected ? 'var(--bg-active-card)' : 'transparent',
+                    border: isSelected ? '1px solid var(--primary-accent)' : '1px solid transparent',
+                    color: isSelected ? 'var(--primary-accent)' : 'var(--text-secondary)',
                     transition: 'var(--transition-fast)',
                   }}
-                  title={`ដំណើរការបង្កើតសំឡេង AI ស្របគ្នា ${countOption} ភាគម្ដង`}
+                  title={`ដំណើរការ 2. សំឡេង AI & 3. Auto-Fit Speed ស្របគ្នា ${countOption} ភាគម្ដង`}
                 >
                   {countOption}
                 </button>

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
+const crypto = require('crypto');
 const {
   EPISODE_MANIFEST_KEYS,
   EPISODE_SIDECAR_OVERRIDE_KEYS,
@@ -9,48 +10,176 @@ const {
   safeUnlinkSync,
 } = require('./episodeLocking');
 
+const MAX_SIDECAR_CACHE_ENTRIES = 4000;
+const sidecarContentCache = new Map();
+
+function hashJsonString(jsonStr) {
+  return crypto.createHash('sha1').update(jsonStr).digest('hex');
+}
+
+function setSidecarCacheEntry(resolvedPath, entry) {
+  if (sidecarContentCache.size >= MAX_SIDECAR_CACHE_ENTRIES && !sidecarContentCache.has(resolvedPath)) {
+    const oldestKey = sidecarContentCache.keys().next().value;
+    if (oldestKey !== undefined) sidecarContentCache.delete(oldestKey);
+  }
+  sidecarContentCache.set(resolvedPath, entry);
+}
+
+function recordSidecarCacheFromDiskSync(filePath, rawJson) {
+  if (!filePath || typeof rawJson !== 'string') return;
+  try {
+    const resolvedPath = path.resolve(filePath);
+    const stat = fs.statSync(resolvedPath);
+    setSidecarCacheEntry(resolvedPath, {
+      sha1: hashJsonString(rawJson),
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    });
+  } catch (_err) {}
+}
+
+async function recordSidecarCacheFromDiskAsync(filePath, rawJson) {
+  if (!filePath || typeof rawJson !== 'string') return;
+  try {
+    const resolvedPath = path.resolve(filePath);
+    const stat = await fsp.stat(resolvedPath);
+    setSidecarCacheEntry(resolvedPath, {
+      sha1: hashJsonString(rawJson),
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    });
+  } catch (_err) {}
+}
+
+function clearSidecarContentCacheForTesting() {
+  sidecarContentCache.clear();
+}
+
 function buildTempFilePath(filePath) {
   const dir = path.dirname(filePath);
   const rand = Math.random().toString(36).substring(2, 7);
   return path.join(dir, `.tmp_${path.basename(filePath)}_${Date.now()}_${rand}`);
 }
 
-async function atomicWriteJsonAsync(filePath, data) {
-  const dir = path.dirname(filePath);
-  await fsp.mkdir(dir, { recursive: true });
-  const tempPath = buildTempFilePath(filePath);
-  await fsp.writeFile(tempPath, JSON.stringify(data), 'utf8');
-  try {
-    await fsp.rename(tempPath, filePath);
-  } catch (renameErr) {
-    try {
-      await fsp.copyFile(tempPath, filePath);
-      await fsp.unlink(tempPath);
-    } catch (copyErr) {
-      await safeUnlinkAsync(tempPath);
-      copyErr.cause = renameErr;
-      throw copyErr;
-    }
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [15, 30, 50, 80, 120, 180];
+
+function isTransientFsLockError(err) {
+  const code = err?.code;
+  return code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+}
+
+function sleepSyncBestEffort(ms) {
+  const deadline = Date.now() + Math.max(1, ms);
+  while (Date.now() < deadline) {
+    // Brief bounded spin for Windows antivirus/reader file handle release during sync atomic rename
   }
 }
 
-function atomicWriteJsonSync(filePath, data) {
+async function atomicWriteJsonStringAsync(filePath, jsonStr) {
+  const dir = path.dirname(filePath);
+  await fsp.mkdir(dir, { recursive: true });
+  const tempPath = buildTempFilePath(filePath);
+  await fsp.writeFile(tempPath, jsonStr, 'utf8');
+  let lastRenameErr = null;
+  for (let attempt = 0; attempt <= WINDOWS_RENAME_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      await fsp.rename(tempPath, filePath);
+      return;
+    } catch (renameErr) {
+      lastRenameErr = renameErr;
+      if (isTransientFsLockError(renameErr) && attempt < WINDOWS_RENAME_RETRY_DELAYS_MS.length) {
+        await new Promise((resolve) => setTimeout(resolve, WINDOWS_RENAME_RETRY_DELAYS_MS[attempt]));
+        continue;
+      }
+      break;
+    }
+  }
+  try {
+    await fsp.copyFile(tempPath, filePath);
+    await fsp.unlink(tempPath);
+  } catch (copyErr) {
+    await safeUnlinkAsync(tempPath);
+    copyErr.cause = lastRenameErr;
+    throw copyErr;
+  }
+}
+
+function atomicWriteJsonStringSync(filePath, jsonStr) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tempPath = buildTempFilePath(filePath);
-  fs.writeFileSync(tempPath, JSON.stringify(data), 'utf8');
-  try {
-    fs.renameSync(tempPath, filePath);
-  } catch (renameErr) {
+  fs.writeFileSync(tempPath, jsonStr, 'utf8');
+  let lastRenameErr = null;
+  const syncRetryDelays = [10, 20, 40];
+  for (let attempt = 0; attempt <= syncRetryDelays.length; attempt++) {
     try {
-      fs.copyFileSync(tempPath, filePath);
-      fs.unlinkSync(tempPath);
-    } catch (copyErr) {
-      safeUnlinkSync(tempPath);
-      copyErr.cause = renameErr;
-      throw copyErr;
+      fs.renameSync(tempPath, filePath);
+      return;
+    } catch (renameErr) {
+      lastRenameErr = renameErr;
+      if (isTransientFsLockError(renameErr) && attempt < syncRetryDelays.length) {
+        sleepSyncBestEffort(syncRetryDelays[attempt]);
+        continue;
+      }
+      break;
     }
   }
+  try {
+    fs.copyFileSync(tempPath, filePath);
+    fs.unlinkSync(tempPath);
+  } catch (copyErr) {
+    safeUnlinkSync(tempPath);
+    copyErr.cause = lastRenameErr;
+    throw copyErr;
+  }
+}
+
+async function atomicWriteJsonAsync(filePath, data) {
+  const jsonStr = JSON.stringify(data);
+  await atomicWriteJsonStringAsync(filePath, jsonStr);
+  await recordSidecarCacheFromDiskAsync(filePath, jsonStr);
+}
+
+function atomicWriteJsonSync(filePath, data) {
+  const jsonStr = JSON.stringify(data);
+  atomicWriteJsonStringSync(filePath, jsonStr);
+  recordSidecarCacheFromDiskSync(filePath, jsonStr);
+}
+
+async function atomicWriteJsonIfChangedAsync(filePath, data) {
+  const resolvedPath = path.resolve(filePath);
+  const jsonStr = JSON.stringify(data);
+  const nextSha1 = hashJsonString(jsonStr);
+  const cached = sidecarContentCache.get(resolvedPath);
+  if (cached && cached.sha1 === nextSha1) {
+    try {
+      const stat = await fsp.stat(resolvedPath);
+      if (stat.size === cached.size && stat.mtimeMs === cached.mtimeMs) {
+        return false;
+      }
+    } catch (_err) {}
+  }
+  await atomicWriteJsonStringAsync(resolvedPath, jsonStr);
+  await recordSidecarCacheFromDiskAsync(resolvedPath, jsonStr);
+  return true;
+}
+
+function atomicWriteJsonIfChangedSync(filePath, data) {
+  const resolvedPath = path.resolve(filePath);
+  const jsonStr = JSON.stringify(data);
+  const nextSha1 = hashJsonString(jsonStr);
+  const cached = sidecarContentCache.get(resolvedPath);
+  if (cached && cached.sha1 === nextSha1) {
+    try {
+      const stat = fs.statSync(resolvedPath);
+      if (stat.size === cached.size && stat.mtimeMs === cached.mtimeMs) {
+        return false;
+      }
+    } catch (_err) {}
+  }
+  atomicWriteJsonStringSync(resolvedPath, jsonStr);
+  recordSidecarCacheFromDiskSync(resolvedPath, jsonStr);
+  return true;
 }
 
 function getEpisodeDataPath(seriesDir, episodeId) {
@@ -117,6 +246,11 @@ function compactRedundantEpisodeScriptCopies(seriesObj) {
 module.exports = {
   atomicWriteJsonAsync,
   atomicWriteJsonSync,
+  atomicWriteJsonIfChangedAsync,
+  atomicWriteJsonIfChangedSync,
+  recordSidecarCacheFromDiskSync,
+  recordSidecarCacheFromDiskAsync,
+  clearSidecarContentCacheForTesting,
   getEpisodeDataPath,
   extractEpisodeData,
   ensurePhase3Backup,

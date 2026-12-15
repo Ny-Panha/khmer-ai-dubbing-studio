@@ -86,19 +86,32 @@ export function useBatchSubtitleImport({
   const subtitleFileInputRef = useRef(null);
   const fullSrtFileInputRef = useRef(null);
   const genderCsvFileInputRef = useRef(null);
+  const activeSeriesIdRef = useRef(currentSeriesId);
+  activeSeriesIdRef.current = currentSeriesId;
+  const importBusyRef = useRef(false);
 
   useEffect(() => {
     setGenderCsvSummary(null);
+    setImportErrors([]);
+    setImportSuccess(null);
   }, [currentSeriesId]);
 
   const applyImportedEpisodePatch = async (importSeriesId, targetEpId, res) => {
     if (typeof onPatchEpisode === 'function') {
       const registryPatch = res.speakerRegistry ? { speakerRegistry: res.speakerRegistry } : {};
+      const clearOcrFlags = res.isKhmerDirect
+        ? { status: 'translated', generationMode: 'dialogue' }
+        : {};
       onPatchEpisode(
         importSeriesId,
         targetEpId,
         {
-          scriptData: { segments: res.segments, updatedAt: Date.now() },
+          ...clearOcrFlags,
+          scriptData: {
+            segments: res.segments,
+            updatedAt: Date.now(),
+            ...(res.isKhmerDirect ? { ocrOnly: false, source: 'imported_khmer_subtitles' } : {}),
+          },
           ...registryPatch,
           audioOutdated: true,
         },
@@ -110,7 +123,8 @@ export function useBatchSubtitleImport({
   };
 
   const handleImportBatchSubtitleFile = async (file, importMode = 'auto', targetEpisodeOverride = null) => {
-    if (!file) return;
+    if (!file || importBusyRef.current) return;
+    importBusyRef.current = true;
     setImportErrors([]);
     setImportSuccess(null);
     setBatchError(null);
@@ -143,25 +157,31 @@ export function useBatchSubtitleImport({
 
       if (res.success && res.segments) {
         const successMsg = buildImportSuccessMessage(res, targetEpLabel);
-        setImportSuccess(successMsg);
-        setBatchSuccess(successMsg);
+        if (activeSeriesIdRef.current === importSeriesId) {
+          setImportSuccess(successMsg);
+          setBatchSuccess(successMsg);
+        }
         await applyImportedEpisodePatch(importSeriesId, targetEpId, res);
       }
-      if (Array.isArray(res.validationErrors) && res.validationErrors.length > 0) {
+      if (Array.isArray(res.validationErrors) && res.validationErrors.length > 0 && activeSeriesIdRef.current === importSeriesId) {
         setImportErrors(res.validationErrors);
         setBatchError(res.validationErrors[0]);
       }
     } catch (err) {
-      const errList = (err.data && err.data.validationErrors) || [err.message || 'Import Subtitle failed'];
-      setImportErrors(errList);
-      setBatchError(errList[0]);
+      if (activeSeriesIdRef.current === importSeriesId) {
+        const errList = (err.data && err.data.validationErrors) || [err.message || 'Import Subtitle failed'];
+        setImportErrors(errList);
+        setBatchError(errList[0]);
+      }
     } finally {
+      importBusyRef.current = false;
       setIsImportingSubtitles(false);
     }
   };
 
   const handleImportFullSrtSplit = async (file, importMode = 'auto') => {
-    if (!file) return;
+    if (!file || importBusyRef.current) return;
+    importBusyRef.current = true;
     setImportErrors([]);
     setImportSuccess(null);
     setBatchError(null);
@@ -187,23 +207,29 @@ export function useBatchSubtitleImport({
 
       if (res.success) {
         const successMsg = res.message || `កាត់ & Import Full .SRT ចូល ${res.updatedCount || 0} ភាគជោគជ័យ!`;
-        setImportSuccess(successMsg);
-        setBatchSuccess(successMsg);
+        if (activeSeriesIdRef.current === importSeriesId) {
+          setImportSuccess(successMsg);
+          setBatchSuccess(successMsg);
+        }
         if (typeof refreshSeriesIfOriginActive === 'function') {
           await refreshSeriesIfOriginActive(importSeriesId);
         }
       }
     } catch (err) {
-      const errList = (err.data && err.data.validationErrors) || [err.message || 'Auto-Split Full .SRT failed'];
-      setImportErrors(errList);
-      setBatchError(errList[0]);
+      if (activeSeriesIdRef.current === importSeriesId) {
+        const errList = (err.data && err.data.validationErrors) || [err.message || 'Auto-Split Full .SRT failed'];
+        setImportErrors(errList);
+        setBatchError(errList[0]);
+      }
     } finally {
+      importBusyRef.current = false;
       setIsImportingSubtitles(false);
     }
   };
 
   const handleImportGenderCsv = async (file) => {
-    if (!file) return;
+    if (!file || importBusyRef.current) return;
+    importBusyRef.current = true;
     setImportErrors([]);
     setImportSuccess(null);
     setBatchError(null);
@@ -234,22 +260,27 @@ export function useBatchSubtitleImport({
 
       if (res.success) {
         const successMsg = res.message || `Import CSV ភេទ/សំឡេង ជោគជ័យ (${res.updatedCount || 0} ភាគ)!`;
-        setImportSuccess(successMsg);
-        setBatchSuccess(successMsg);
-        setGenderCsvSummary({
-          updatedCount: res.updatedCount || 0,
-          totalEpisodes: res.totalEpisodes || episodes.length,
-          ...(res.genderCsvSummary || {}),
-        });
+        if (activeSeriesIdRef.current === importSeriesId) {
+          setImportSuccess(successMsg);
+          setBatchSuccess(successMsg);
+          setGenderCsvSummary({
+            updatedCount: res.updatedCount || 0,
+            totalEpisodes: res.totalEpisodes || episodes.length,
+            ...(res.genderCsvSummary || {}),
+          });
+        }
         if (typeof refreshSeriesIfOriginActive === 'function') {
           await refreshSeriesIfOriginActive(importSeriesId);
         }
       }
     } catch (err) {
-      const errList = (err.data && err.data.validationErrors) || [err.message || 'Import CSV ភេទ/សំឡេង បរាជ័យ'];
-      setImportErrors(errList);
-      setBatchError(errList[0]);
+      if (activeSeriesIdRef.current === importSeriesId) {
+        const errList = (err.data && err.data.validationErrors) || [err.message || 'Import CSV ភេទ/សំឡេង បរាជ័យ'];
+        setImportErrors(errList);
+        setBatchError(errList[0]);
+      }
     } finally {
+      importBusyRef.current = false;
       setIsImportingGenderCsv(false);
     }
   };

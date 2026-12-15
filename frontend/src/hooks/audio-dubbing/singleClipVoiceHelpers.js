@@ -11,6 +11,7 @@ import {
   buildVoiceVariantEntry,
   addCacheBuster,
 } from './audioDubbingHelpers.js';
+import { buildAlignedAcknowledgmentTextPatch } from '../../utils/translationQuality.js';
 
 export function buildVoiceSnapshot(targetSeg) {
   return {
@@ -60,12 +61,16 @@ export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant,
     : (hasMatchingCachedBounds
       ? Number(cachedVariant.audioEndSec)
       : parseFloat((preservedAudioStartSec + hitDur).toFixed(2)));
+  const freshInstantAudioUrl = addCacheBuster(cachedVariant.audioUrl) || cachedVariant.audioUrl;
+  const nextAudioFile = cachedVariant.audioFile || targetSeg.audioFile;
   return {
     ...targetSeg,
     ...assignedFields,
-    audioUrl: cachedVariant.audioUrl,
-    audioFile: cachedVariant.audioFile || targetSeg.audioFile,
+    audioUrl: freshInstantAudioUrl,
+    audioFile: nextAudioFile,
+    audioFileName: nextAudioFile || null,
     audioPath: cachedVariant.audioPath || targetSeg.audioPath,
+    audioFileMissing: false,
     rawAudioPath: null,
     rawAudioFile: null,
     rawVoiceId: newVoiceId,
@@ -177,7 +182,9 @@ export function buildCommittedVoiceSeg({
     ...assignedFields,
     audioUrl: freshAudioUrl,
     audioFile: regenerated.audioFile,
+    audioFileName: regenerated.audioFileName || regenerated.audioFile || null,
     audioPath: regenerated.audioPath,
+    audioFileMissing: false,
     rawAudioPath: regenerated.rawAudioPath,
     rawAudioFile: regenerated.rawAudioFile,
     rawVoiceId: regenerated.rawVoiceId || returnedActualVoice,
@@ -215,6 +222,7 @@ export function buildAssignedVoiceFields(
   const { isFemale, voiceLabel, avatar, badgeColor } = resolveVoiceAppearance(newVoiceId);
   const derivedGender = isFemale ? 'female' : 'male';
   const derivedSpeakerGender = isFemale ? 'FEMALE' : 'MALE';
+  const alignedAckPatch = buildAlignedAcknowledgmentTextPatch(targetSeg, derivedGender);
   return {
     voiceLabel,
     assignedFields: {
@@ -241,6 +249,7 @@ export function buildAssignedVoiceFields(
       previousAudioUrl,
       previousAudioFile,
       previousAudioPath,
+      ...(alignedAckPatch || {}),
     },
   };
 }

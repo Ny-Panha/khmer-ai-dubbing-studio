@@ -13,7 +13,25 @@ const pendingWrites = new Map();
 let fallbackDirectoryInUse = false;
 
 function normalizePhraseText(text) {
-  return String(text || "").normalize("NFC").trim().replace(/\s+/g, " ");
+  return String(text || "")
+    .normalize("NFC")
+    .replace(/[\u200B-\u200D\uFEFF]+/g, "")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function getLookupCandidateTexts(text) {
+  const normalized = normalizePhraseText(text);
+  if (!normalized) return [];
+  const candidates = [normalized];
+  if (/[?!？！…]$|\.\.\.$/.test(normalized)) return candidates;
+  if (normalized.endsWith("។")) {
+    const withoutPeriod = normalized.slice(0, -1).trim();
+    if (withoutPeriod) candidates.push(withoutPeriod);
+  } else if (!/[.,;:]$/.test(normalized)) {
+    candidates.push(`${normalized}។`);
+  }
+  return candidates;
 }
 
 function normalizeVoiceBankRate(rate) {
@@ -91,12 +109,15 @@ async function useFallbackDirectory(configuredDir, options = {}) {
 async function getCachedPhrase(text, voiceId, rate, pitch, options = {}) {
   let bankDir = resolveConfiguredDirectory(options);
   bankDir = await useFallbackDirectory(bankDir, options);
-  const paths = getPhrasePaths(text, voiceId, rate, pitch, bankDir);
-  try {
-    const stat = await fs.promises.stat(paths.audioPath);
-    if (stat.isFile() && stat.size >= 1024) return paths.audioPath;
-  } catch (error) {
-    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+  const candidates = getLookupCandidateTexts(text);
+  for (const candidateText of candidates) {
+    const paths = getPhrasePaths(candidateText, voiceId, rate, pitch, bankDir);
+    try {
+      const stat = await fs.promises.stat(paths.audioPath);
+      if (stat.isFile() && stat.size >= 1024) return paths.audioPath;
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+    }
   }
   return null;
 }
@@ -206,10 +227,18 @@ async function saveCachedPhrase({
 
 function hasCachedPhraseSync(text, voiceId, rate, pitch, options = {}) {
   try {
-    const bankDir = resolveConfiguredDirectory(options);
-    const paths = getPhrasePaths(text, voiceId, rate, pitch, bankDir);
-    const stat = fs.statSync(paths.audioPath);
-    return stat.isFile() && stat.size >= 1024;
+    let bankDir = resolveConfiguredDirectory(options);
+    if (!options.bankDir && !process.env.TTS_VOICE_BANK_DIR && (fallbackDirectoryInUse || process.platform !== "win32")) {
+      bankDir = FALLBACK_VOICE_BANK_DIR;
+    }
+    for (const candidateText of getLookupCandidateTexts(text)) {
+      const paths = getPhrasePaths(candidateText, voiceId, rate, pitch, bankDir);
+      try {
+        const stat = fs.statSync(paths.audioPath);
+        if (stat.isFile() && stat.size >= 1024) return true;
+      } catch (_) {}
+    }
+    return false;
   } catch (_) {
     return false;
   }

@@ -1,7 +1,23 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+
+function resolveDefaultExportConcurrency(requestedConcurrency) {
+  const explicit = Number(requestedConcurrency);
+  if (Number.isFinite(explicit) && explicit >= 1) {
+    return Math.min(4, Math.floor(explicit));
+  }
+  const envVal = Number(process.env.BATCH_EXPORT_CONCURRENCY);
+  if (Number.isFinite(envVal) && envVal >= 1) {
+    return Math.min(4, Math.floor(envVal));
+  }
+  const logicalCores = typeof os.cpus === 'function' ? os.cpus().length : 4;
+  if (logicalCores >= 10) return 3;
+  if (logicalCores >= 4) return 2;
+  return 1;
+}
 const {
   DEFAULT_AUTO_SPLIT_MAX_SEC,
   normalizeMaxDurationSec,
@@ -125,40 +141,63 @@ async function copyPartToExplicitDownloads(outputPath, filename, targetDownloads
   }
 }
 
-async function renderPartEpisodesSequential({
+async function renderPartEpisodesParallel({
   partState,
   slotIndices,
   job,
   totalParts,
   totalEpisodes,
   renderEpisodeSlot,
+  episodeConcurrency,
   signal,
 }) {
   const partEpCount = slotIndices.length;
   const partEpPercents = new Array(partEpCount).fill(0);
-  const partRenderedPaths = [];
+  const partRenderedPaths = new Array(partEpCount);
+  const workerCount = Math.min(
+    Math.max(1, partEpCount),
+    resolveDefaultExportConcurrency(episodeConcurrency)
+  );
+  let completedCount = 0;
 
   const updatePartRenderProgress = (partEpIdx, epPct, epPlan, reused) => {
     partEpPercents[partEpIdx] = epPct;
     const avgPct = partEpPercents.reduce((sum, v) => sum + v, 0) / Math.max(1, partEpCount);
     partState.progress = Math.max(1, Math.min(80, Math.round((avgPct / 100) * 80)));
     job.progress = Math.max(job.progress, computeOverallPartsProgress(job.parts, totalEpisodes));
+    const parallelTag = workerCount > 1 ? ` · ${workerCount} ភាគស្របគ្នា (${completedCount}/${partEpCount})` : '';
     job.stage = reused
-      ? `កំពុង Render Part ${partState.partIndex}/${totalParts} (${partState.epRangeLabel}) — EP${epPlan.episodeNumber} រួចស្រាប់ (Skip)...`
-      : `កំពុង Render Part ${partState.partIndex}/${totalParts} (${partState.epRangeLabel}) — EP${epPlan.episodeNumber} (${epPct}%)...`;
+      ? `កំពុង Render Part ${partState.partIndex}/${totalParts} (${partState.epRangeLabel}) — EP${epPlan.episodeNumber} រួចស្រាប់ (Skip)${parallelTag}...`
+      : `កំពុង Render Part ${partState.partIndex}/${totalParts} (${partState.epRangeLabel}) — EP${epPlan.episodeNumber} (${epPct}%)${parallelTag}...`;
     job.updatedAt = Date.now();
   };
 
-  for (let localIdx = 0; localIdx < partEpCount; localIdx += 1) {
-    if (signal?.aborted) throw makeAbortError();
-    const slotIdx = slotIndices[localIdx];
-    const epOutputPath = await renderEpisodeSlot(slotIdx, {
-      onSlotProgress: (epPct, epPlan, reused) =>
-        updatePartRenderProgress(localIdx, epPct, epPlan, reused),
-    });
-    partRenderedPaths.push(epOutputPath);
-  }
+  let nextLocalIdx = 0;
+  let firstError = null;
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      if (firstError) return;
+      if (signal?.aborted) throw makeAbortError();
+      const localIdx = nextLocalIdx;
+      nextLocalIdx += 1;
+      if (localIdx >= partEpCount) return;
 
+      const slotIdx = slotIndices[localIdx];
+      try {
+        const epOutputPath = await renderEpisodeSlot(slotIdx, {
+          onSlotProgress: (epPct, epPlan, reused) =>
+            updatePartRenderProgress(localIdx, epPct, epPlan, reused),
+        });
+        partRenderedPaths[localIdx] = epOutputPath;
+        completedCount += 1;
+      } catch (err) {
+        if (!firstError) firstError = err;
+        throw err;
+      }
+    }
+  });
+
+  await Promise.all(workers);
   return partRenderedPaths;
 }
 
@@ -307,7 +346,7 @@ async function ensureDurationsAndBuildParts(job, plan, maxDurationSec, {
 }
 
 async function executeSingleAutoSplitPart(partState, slotIndices, ctx) {
-  const { job, totalParts, totalEpisodes, renderEpisodeSlot, signal } = ctx;
+  const { job, totalParts, totalEpisodes, renderEpisodeSlot, episodeConcurrency, signal } = ctx;
   partState.status = 'running';
   partState.progress = 1;
   job.currentPartIndex = partState.partIndex;
@@ -316,13 +355,14 @@ async function executeSingleAutoSplitPart(partState, slotIndices, ctx) {
   job.updatedAt = Date.now();
 
   try {
-    const partRenderedPaths = await renderPartEpisodesSequential({
+    const partRenderedPaths = await renderPartEpisodesParallel({
       partState,
       slotIndices,
       job,
       totalParts,
       totalEpisodes,
       renderEpisodeSlot,
+      episodeConcurrency,
       signal,
     });
 
@@ -397,6 +437,7 @@ async function runAutoSplitPartsSequential(options) {
 }
 
 module.exports = {
+  resolveDefaultExportConcurrency,
   buildInitialAutoSplitPartStates,
   probeMissingEpisodeDurations,
   computeOverallPartsProgress,

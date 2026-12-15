@@ -16,6 +16,7 @@ body,
 #root {
   width: 100%;
   height: 100vh;
+  height: 100dvh;
   max-width: 100%;
   margin: 0;
   padding: 0;
@@ -41,7 +42,9 @@ body {
   width: 100%;
   max-width: 100vw;
   height: 100vh;
+  height: 100dvh;
   max-height: 100vh;
+  max-height: 100dvh;
   overflow: hidden;
   background: var(--bg-desktop);
   color: var(--text-primary);
@@ -58,6 +61,7 @@ body {
   width: 100%;
   min-width: 0;
   height: calc(100vh - 48px);
+  height: calc(100dvh - 48px);
   min-height: 0;
   overflow: hidden;
   background: var(--bg-desktop);

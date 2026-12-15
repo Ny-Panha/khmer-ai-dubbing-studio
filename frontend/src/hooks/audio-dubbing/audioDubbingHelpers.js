@@ -308,6 +308,7 @@ export function persistSegmentPatchReliably({
   contextLabel = 'useAudioDubbing',
   setScriptData = null,
   scriptDataRef = null,
+  isScopeCurrent = null,
 } = {}) {
   if (!seriesId || !episodeId || !seg || !patch || typeof patch !== 'object') {
     return Promise.resolve(null);
@@ -337,7 +338,8 @@ export function persistSegmentPatchReliably({
   })
     .then((res) => {
       clearPendingTimelinePersist(seriesId, episodeId, updatedAt, pendingKey);
-      if (res?.updatedAt) {
+      const stillInScope = typeof isScopeCurrent === 'function' ? Boolean(isScopeCurrent()) : true;
+      if (res?.updatedAt && stillInScope) {
         if (scriptDataRef?.current) {
           scriptDataRef.current = {
             ...scriptDataRef.current,

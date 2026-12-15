@@ -111,20 +111,15 @@ export const ENGLISH_BRAND_AND_PINYIN_NAME_RULES = `ENGLISH BRAND/TECH TERMS & H
 export const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS & NATURAL DUBBING RULES:
 - Understand the original audio emotion, speaker tone, character relationship, and surrounding dialogue before translating.
 - Choose EXACTLY ONE final, natural, concise Khmer line per sourceCueId (balancing natural spoken dialogue, lip-sync pacing, and emotional delivery — never output multiple alternatives).
-- Translate spoken dialogue, meaningful interjections and hesitation into natural Khmer. For a cue containing only sounds (including 嗯咳咳, 呃咳咳, cough with sniffing, sneezing, breathing, crying, yawning, groaning, or explicit environmental sound labels), use the local non-speech category, never phonetic imitation or spoken narration. Do not remove genuine replies such as 嗯, 哦, 啊, 哼, 喂, or 嗯好. For mixed cues like 咳咳，我没事, omit the cough and translate the actual dialogue; preserve negation and every spoken fact. For standalone non-speech coughs, sneezes, breathing and pure laughter, return the corresponding Khmer sound label (not a phonetic imitation); these cues must not be synthesized. For mixed dialogue and sound effects, translate only the spoken words.
-- Preserve meaningful spoken repetitions, hesitation, and emotional intensity. Do not imitate standalone non-speech effects.
-- Use descriptive sound labels only for standalone non-speech cues, never for actual spoken dialogue.
-- Context-aware examples (adapt tone & intensity to scene):
-  * 哈哈哈 -> សំឡេងសើច (pure laughter; skip TTS)
-  * 呵呵 / hehehe -> ហេហេហេ... / ហ៊ីហ៊ី...
-  * 呢呢呢 -> អឹ... អឺ... / នែ... នែ... (តាមបរិបទស្ទាក់ស្ទើរ/អង្វរ)
-  * 啊 / 呀啊 -> អា៎! / យ៉ា៎! / អូយ! (តាមអារម្មណ៍ភ្ញាក់ផ្អើល ឬឈឺចាប់)
-  * 啊啊啊 -> អា៎! អា៎! អា៎!
-  * 啊呃啊 -> អា៎... អឺ... អា៎!
+- Translate spoken dialogue and meaningful replies into natural Khmer. For a cue containing ONLY sounds or universal interjections/exclamations anyone understands directly from the original actor's voice (laughter like 哈哈/哈哈哈/呵呵/嘿嘿/嘻嘻, universal exclamations like 哇/哇哦/哦/喔/噢/哈/啊/呀/哎/哎呀/哎呦/唉/嗯/哼/呃/咦/诶/嘘/啧/嘶/wow/ohh/orr/haa/huh, coughs, sneezes, breathing, crying, yawning, groaning, or explicit environmental sound labels), use the local non-speech category (សំឡេងសើច, សំឡេងឧទាន, សំឡេងក្អក, etc.), never phonetic imitation or spoken narration; these cues skip TTS so the original actor's real voice is preserved. Do NOT skip genuine spoken replies or words such as 喂, 是, 好, 行, 嗯好, 哎好, 好啊, 是啊, or mixed cues like 咳咳，我没事 / 哇，好漂亮 / 哈哈哈你真有趣 — for mixed cues, translate the actual spoken dialogue cleanly and preserve negation and every spoken fact.
+- Preserve meaningful spoken repetitions, hesitation, and emotional intensity in real dialogue. Do not imitate standalone non-speech effects.
+- Use descriptive sound labels only for standalone non-speech or universal interjection cues, never for actual spoken dialogue.
+- Context-aware examples:
+  * 哈哈 / 哈哈哈 / 呵呵 / 嘿嘿 / 嘻嘻 -> សំឡេងសើច (laughter; skip TTS & keep original voice)
+  * 哇 / 哇哦 / 哦 / 喔 / 哈？ / 啊 / 嗯 / 哼 / 呃 / 咦 / 嘘 / 哎呀 / 哎呦 -> សំឡេងឧទាន (universal interjection; skip TTS & keep original voice)
   * 咳咳咳 -> សំឡេងក្អក (non-speech; skip TTS)
-  * 嗯嗯嗯 -> អ៊ឹម... អ៊ឹម...
-  * 哼 -> ហ៊ឹស!
-  * 唉 -> ហ៊ឺ...
+  * 喂 / 嗯好 / 哎好 / 好啊 / 是啊 -> translate naturally into spoken Khmer (NEVER skip)
+  * 哇，好漂亮 / 哈哈哈你真有趣 -> translate the spoken dialogue naturally into Khmer (NEVER skip)
 - Do not leave untranslated general English sentences, Chinese Hanzi, Thai/Lao script, or Romanized Khmer in spoken Khmer dialogue (ONLY whitelisted English Brand/Tech terms like WeChat/TikTok/WiFi/VIP/CEO/App/Live/QR/Facebook/YouTube/Telegram and capitalized Spaced Hanyu Pinyin character names like Lin Feng / Zhang Jingjing are allowed).
 - ROMANTIC / COUPLE PRONOUN RULE (សព្វនាមសង្សារ/ប្ដីប្រពន្ធ/មនុស្សស្រឡាញ់គ្នា): When two characters are lovers, dating, engaged, married, or speaking affectionately as a romantic couple in Chinese (我/你), ALWAYS use natural Khmer "បង / អូន" (male ➜ female: self="បង", partner="អូន"; female ➜ male: self="អូន", partner="បង"). NEVER use generic/cold "ខ្ញុំ / អ្នក" between lovers unless the scene is an explicit breakup, cold estrangement, or bitter fight (e.g. female to boyfriend "我哪说什么了你怕啥" ➜ "អូននិយាយអីទៅ? បងខ្លាចស្អីគេ?").
 - Preserve strict 1:1 sourceCueId mapping, character identity, and assigned voice; match original cue duration closely.`;
@@ -268,12 +263,13 @@ export function isValidPureAllowedLatinCue(khmerText = '', sourceText = '', spea
   return true;
 }
 const EXPRESSIVE_CHINESE_VOCALIZATION_REGEX =
-  /^(?:[\s啊哦嗯哈呵呀哇哎咦哼咳嘘嘿嘎呜唉呃唔呐嘛嗨哟喂嗷嘶哧咻嗚]+|[\s呢]{2,})[啊哦嗯哈呵呀哇哎咦哼咳嘘嘿嘎呜唉呃唔呐嘛嗨哟喂嗷嘶哧咻嗚呢\s!！?？.。…~～、，,\-—]*$/u;
+  /^(?:[\s啊哦喔噢嗯哈呵呀哇哎咦诶欸哼咳嘘噓嘿嘻嘎呜唉呃唔呐嘛嗨哟呦喂嗷嘶哧咻嗚啧嘖呸]+|[\s呢]{2,})[啊哦喔噢嗯哈呵呀哇哎咦诶欸哼咳嘘噓嘿嘻嘎呜唉呃唔呐嘛嗨哟呦喂嗷嘶哧咻嗚啧嘖呸呢\s!！?？.。…~～、，,\-—]*$/u;
 const EXPRESSIVE_LATIN_VOCALIZATION_REGEX =
-  /^(?:(?:ha){2,}|(?:he){2,}|(?:hi){2,}|(?:ho){2,}|h+m{2,}|u+m{2,}|u+h{2,}|a+h{2,}|e+h{2,}|o+h{2,}|sh{2,}|pfft+|tsk+|ahem+|argh+|ouch+|sigh+|haha+|hehe+)(?:[\s,!?.…~\-—]+(?:(?:ha){2,}|(?:he){2,}|(?:hi){2,}|(?:ho){2,}|h+m+|u+m+|u+h+|a+h+|e+h+|o+h+|e+r+|sh+|pfft+|tsk+|ahem+|argh+|ouch+|sigh+|haha+|hehe+))*[\s!?.…~\-—]*$|^(?:uh|ah|oh|eh|hm|um)+[\s,!?.…~\-—]+(?:uh|ah|oh|eh|hm|um)+[\s!?.…~\-—]*$/i;
+  /^(?:(?:ha){2,}|(?:he){2,}|(?:hi){2,}|(?:ho){2,}|w+o+w+|wh?o+a+h*|h+u+h+|h+m+p+h+|h+m+|u+m+|u+h+|a+h+|e+h+|o+h+|o+r{2,}|o+o+h+|h+a+|s+h{2,}|p+f{2,}t*|t+s+k+|ahem+|a+r+g+h+|o+u+c+h+|u+g+h+|o+o+f+|s+i+g+h+|a+i+y+[ao]+|haha+|hehe+)(?:[\s,!?.…~\-—]+(?:(?:ha){2,}|(?:he){2,}|(?:hi){2,}|(?:ho){2,}|w+o+w+|wh?o+a+h*|h+u+h+|h+m+p+h+|h+m+|u+m+|u+h+|a+h+|e+h+|o+h+|o+r{2,}|o+o+h+|h+a+|e+r+|s+h{2,}|p+f{2,}t*|t+s+k+|ahem+|a+r+g+h+|o+u+c+h+|u+g+h+|o+o+f+|s+i+g+h+|a+i+y+[ao]+|haha+|hehe+))*[\s!?.…~\-—]*$|^(?:uh|ah|oh|eh|hm|um)+[\s,!?.…~\-—]+(?:uh|ah|oh|eh|hm|um)+[\s!?.…~\-—]*$/i;
 const DESCRIPTIVE_SOUND_LABELS = new Set([
   'សើច',
   'សំឡេងសើច',
+  'សំឡេងឧទាន',
   'យំ',
   'សំឡេងយំ',
   'ក្អក',
@@ -290,13 +286,15 @@ const NON_SPEECH_RULES = [
   ['សំឡេងក្អក', /^(?:[嗯呃唔啊哦哎欸诶]*(?:咳+|咳嗽(?:声|聲)?|清嗓(?:子)?(?:声|聲)?|干咳|乾咳|轻咳|輕咳|咳嗽声|咳嗽聲)[嗯呃唔]*(?:咳+)?|cough(?:ing)?|ahem|សំឡេងក្អក)$/iu],
   ['សំឡេងកណ្ដាស់', /^(?:[嗯呃]*(?:打)?[喷噴]嚏(?:声|聲)?|阿嚏+|啊嚏+|sneeze|sneezing|សំឡេងកណ្ដាស់)$/iu],
   ['សំឡេងដកដង្ហើម', /^(?:喘息(?:声|聲)?|喘气声|喘氣聲|呼吸声|呼吸聲|倒吸一口凉气|倒吸一口涼氣|breathing|សំឡេងដកដង្ហើម)$/iu],
-  ['សំឡេងសើច', /^(?:哈{2,}|呵{3,}|嘿嘿嘿+|笑声|笑聲|大笑声|大笑聲|轻笑声|輕笑聲|laughter|(?:ha){2,}|សំឡេងសើច)$/iu],
+  ['សំឡេងសើច', /^(?:哈{2,}|呵{2,}|嘿{2,}|嘻{2,}|嘎{2,}|噗[嗤哧]|噗哈+|笑声|笑聲|大笑声|大笑聲|轻笑声|輕笑聲|laughter|(?:ha){2,}|(?:he){2,}|(?:hi){2,}|(?:ho){2,}|haha+|hehe+|សំឡេងសើច)$/iu],
   ['សំឡេងយំ', /^(?:哭声|哭聲|抽泣(?:声|聲)?|啜泣(?:声|聲)?|呜咽(?:声|聲)?|嗚咽(?:声|聲)?|[呜嗚]{2,}|crying|sobbing|សំឡេងយំ)$/iu],
   ['សំឡេងដកដង្ហើមធំ', /^(?:叹气声|嘆氣聲|叹息声|嘆息聲|sighing|សំឡេងដកដង្ហើមធំ)$/iu],
   ['សំឡេងស្រូបសំបោរ', /^(?:吸鼻涕(?:声|聲)?|吸鼻子(?:声|聲)?|抽鼻子(?:声|聲)?|擤鼻涕(?:声|聲)?|sniffing|សំឡេងស្រូបសំបោរ)$/iu],
   ['សំឡេងស្ងាប', /^(?:打哈欠(?:声|聲)?|打呵欠(?:声|聲)?|哈欠声|哈欠聲|yawning|សំឡេងស្ងាប)$/iu],
   ['សំឡេងថ្ងូរ', /^(?:呻吟声|呻吟聲|groaning|សំឡេងថ្ងូរ)$/iu],
-  ['សំឡេងបរិយាកាស', /^(?:敲门声|敲門聲|门铃声|門鈴聲|电话铃声|電話鈴聲|脚步声|腳步聲|掌声|掌聲|鼓掌声|鼓掌聲|犬吠声|犬吠聲|狗叫声|狗叫聲|雷声|雷聲|雨声|雨聲|风声|風聲|爆炸声|爆炸聲|枪声|槍聲|玻璃碎裂声|玻璃碎裂聲|背景音乐|背景音樂|音效|សំឡេងបរិយាកាស)$/iu],
+  ['សំឡេងពោះរូស', /^(?:(?:咕[噜嚕])+|肚子(?:咕[噜嚕]|叫|响|響)(?:声|聲)?|胃(?:咕[噜嚕]|叫)(?:声|聲)?|stomach\s*(?:growl(?:ing)?|rumbl(?:e|ing))|សំឡេងពោះ(?:រូស|កូរ|រ៉ូស))$/iu],
+  ['សំឡេងបរិយាកាស', /^(?:敲门声|敲門聲|门铃声|門鈴聲|电话铃声|電話鈴聲|脚步声|腳步聲|掌声|掌聲|鼓掌声|鼓掌聲|犬吠声|犬吠聲|狗叫声|狗叫聲|雷声|雷聲|雨声|雨聲|风声|風聲|爆炸声|爆炸聲|枪声|槍聲|玻璃碎裂声|玻璃碎裂聲|背景音乐|背景音樂|音效|打嗝(?:声|聲)?|打呼[噜嚕]?(?:声|聲)?|呼[噜嚕](?:声|聲)?|鼾(?:声|聲)|咽口水(?:声|聲)?|吞咽(?:声|聲)?|吞嚥(?:声|聲)?|心跳(?:声|聲)|扑通(?:扑通)?|撲通(?:撲通)?|咔[嚓擦]|哗啦(?:哗啦)?|嘩啦(?:嘩啦)?|叮咚|叮[铃鈴]|哐当|哐當|咣当|嘎吱|吱呀|巴掌(?:声|聲)|耳光(?:声|聲)|马蹄(?:声|聲)|馬蹄(?:声|聲)|水流(?:声|聲)|钟声|鐘聲|铃声|鈴聲|手机响|手機響|砰+|啪+|咚+|唰+|嗖+|咻+|សំឡេងបរិយាកាស)$/iu],
+  ['សំឡេងឧទាន', /^(?:[哇哦喔噢嗷哈啊呀哎唉哟呦嗯哼呃咦诶欸唔嘿嘘噓啧嘖嘶呸]+|w+o+w+|wh?o+a+h*|o+h+|o+r{2,}|o+o+h+|h+a+|a+h+|h+u+h+|h+m+|u+h+|u+m+|e+h+|h+m+p+h+|s+h{2,}|t+s+k+|p+f{2,}t*|o+u+c+h+|a+r+g+h+|u+g+h+|o+o+f+|s+i+g+h+|a+i+y+[ao]+|សំឡេងឧទាន)$/iu],
 ];
 const BRACKETED_SOUND_RULES = [
   ['សំឡេងដកដង្ហើមធំ', /^(?:叹气|嘆氣|叹息|嘆息)$/u],
@@ -304,7 +302,8 @@ const BRACKETED_SOUND_RULES = [
   ['សំឡេងសើច', /^(?:笑|大笑|轻笑|輕笑|冷笑|苦笑)$/u],
   ['សំឡេងយំ', /^(?:哭|哭泣|哭笑|大哭)$/u],
   ['សំឡេងថ្ងូរ', /^(?:呻吟|痛苦呻吟)$/u],
-  ['សំឡេងបរិយាកាស', /^(?:敲门|敲門|门铃|門鈴|电话铃响|電話鈴響|鼓掌|狗叫|雷鸣|雷鳴|音乐|音樂|玻璃碎裂|沉默|安静|安靜)$/u],
+  ['សំឡេងពោះរូស', /^(?:(?:咕[噜嚕])+|肚子叫|肚子响|肚子響|肚子咕[噜嚕])$/u],
+  ['សំឡេងបរិយាកាស', /^(?:敲门|敲門|门铃|門鈴|电话铃响|電話鈴響|鼓掌|狗叫|雷鸣|雷鳴|音乐|音樂|玻璃碎裂|沉默|安静|安靜|打嗝|打呼[噜嚕]?|咽口水|吞咽|吞嚥|心跳)$/u],
 ];
 
 export function getNonSpeechLabel(source = '') {
@@ -339,7 +338,12 @@ export function getNonSpeechLabel(source = '') {
 export function shouldSkipNonSpeechTts(seg = {}) {
   if (!seg || typeof seg !== 'object' || seg.userAdded || seg.manualTextOverridden || seg.translationSource === 'manual') return false;
   const source = getSegmentChineseText(seg) || String(seg.spokenAudioText || '').trim();
-  return Boolean(getNonSpeechLabel(source));
+  if (getNonSpeechLabel(source)) return true;
+  const km = getSegmentKhmerText(seg);
+  if (km && getNonSpeechLabel(km) && (!source || (!/[我你他她它们們这這那什什么麼怎谁誰吗嗎]/u.test(source) && source.length <= 8))) {
+    return true;
+  }
+  return false;
 }
 
 export function isExpressiveVocalizationSource(text = '') {
@@ -403,6 +407,45 @@ export function validateKhmerAcknowledgment(khmerText = '', sourceText = '', spe
     return { valid: false, code: 'ACKNOWLEDGMENT_GENDER_MISMATCH', reason: 'Use the verified speaker response or a natural gender-neutral response' };
   }
   return { valid: true, code: null };
+}
+
+/**
+ * When a user switches a clip's voice/gender between male and female on a standalone
+ * acknowledgment cue (e.g. 是 / 好的 / 嗯 -> បាទ។ <-> ចាស។), return an immutable text
+ * patch aligning បាទ <-> ចាស to the target gender while preserving punctuation.
+ */
+export function buildAlignedAcknowledgmentTextPatch(seg, targetGender = '') {
+  if (!seg || typeof seg !== 'object' || seg.userAdded || seg.manualTextOverridden || seg.translationSource === 'manual') {
+    return null;
+  }
+  const g = String(targetGender || '').trim().toLowerCase();
+  if (g !== 'male' && g !== 'female') return null;
+  const cn = String(seg.chineseText || seg.originalChineseText || seg.originalText || seg.original || seg.textZh || '').trim();
+  const km = String(seg.khmerText || seg.khmer || seg.khmerTranslatedText || seg.textKh || '').trim();
+  if (!cn || !km) return null;
+  const ackRes = validateKhmerAcknowledgment(km, cn, {
+    ...seg,
+    verifiedSpeakerGender: g,
+    gender: g,
+    voiceGender: g,
+    speakerGender: g === 'female' ? 'FEMALE' : 'MALE',
+    speakerReviewNeeded: false,
+    unverifiedSpeaker: false,
+    characterVoiceConflict: false,
+    speakerStatus: 'verified',
+  });
+  if (ackRes.valid || ackRes.code !== 'ACKNOWLEDGMENT_GENDER_MISMATCH') return null;
+  const trail = km.match(/([.…។!?？！]+)$/)?.[1] || '។';
+  const aligned = g === 'male' ? `បាទ${trail}` : `ចាស${trail}`;
+  if (aligned === km) return null;
+  return {
+    khmer: aligned,
+    khmerText: aligned,
+    khmerTranslatedText: aligned,
+    ...(seg.textKh !== undefined ? { textKh: aligned } : {}),
+    ...(seg.translationWarning === 'ACKNOWLEDGMENT_GENDER_MISMATCH' ? { translationWarning: null } : {}),
+    _ackGenderAutoAligned: true,
+  };
 }
 
 export function validateKhmerTranslationQuality(khmerText = '', sourceText = '', speaker = {}) {

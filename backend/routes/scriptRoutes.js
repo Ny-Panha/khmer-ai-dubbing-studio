@@ -3,7 +3,7 @@ const { validateKhmerAcknowledgment } = require("../utils/translationQuality");
 const fs = require("fs");
 const path = require("path");
 const { isSegmentSkipTts, getSegmentKhmerText } = require("../models/segmentModel");
-const { uploadsDir, getFileSha256, resolveMediaFile, ensureProjectDirs } = require("../utils/pathUtils");
+const { uploadsDir, getFileSha256, resolveMediaFile, ensureProjectDirs, sanitizeProjectName, sanitizeEpisodeId } = require("../utils/pathUtils");
 const {
   extractAllGeminiKeys,
   createSmartGenAIClient,
@@ -19,7 +19,7 @@ const {
 } = require("../services/openaiClientService");
 const { generateModeSpecificScript } = require("../services/pipeline/stages/stage6_generateModeSpecificScript");
 const { translateAndValidateKhmer } = require("../services/pipeline/stages/stage7_translateAndValidateKhmer");
-const { syncSegmentsWithSpeakerRegistry } = require("../models/speakerRegistry");
+const { syncSegmentsWithSpeakerRegistry, isNonRecurringSpeakerRole } = require("../models/speakerRegistry");
 const {
   generateStorytellingScript,
   retranslateSingleDialogue,
@@ -164,7 +164,8 @@ router.post("/generate-script", async (req, res) => {
         if (Array.isArray(seriesGlossary.characters)) {
           for (const char of seriesGlossary.characters) {
             const key = char.id || char.speakerId || char.name;
-            if (key) {
+            const charName = char.khmerName || char.name || "";
+            if (key && !isNonRecurringSpeakerRole(charName, key)) {
               const existing = resolvedSeriesSpeakerMap[key];
               // Never overwrite an explicit manual assignment or user override with an unconfirmed glossary entry
               if (existing && (existing.userOverridden || existing.voiceAssignmentSource === "manual")) {
@@ -175,16 +176,22 @@ router.post("/generate-script", async (req, res) => {
               const isMale = charGender === "male" || charGender === "m" || charGender === "ប្រុស";
               const resolvedGender = isFemale ? "female" : (isMale ? "male" : "unknown");
               const resolvedVoice = char.khmerVoiceId || char.voiceId || (isFemale ? "km-KH-SreymomNeural" : "km-KH-PisethNeural");
+              const voiceIsFemale = String(resolvedVoice).toLowerCase().includes("sreymom");
+              if (!char.manualCharacterOverridden && ((isFemale && !voiceIsFemale) || (isMale && voiceIsFemale))) {
+                continue;
+              }
+              const isCharManual = Boolean(char.manualCharacterOverridden);
               resolvedSeriesSpeakerMap[key] = {
                 speakerId: key,
-                speakerName: char.khmerName || char.name || key,
+                speakerName: charName || key,
                 voiceGender: resolvedGender,
                 gender: resolvedGender,
                 speakerGender: resolvedGender === "female" ? "FEMALE" : (resolvedGender === "male" ? "MALE" : "UNKNOWN"),
                 khmerVoiceId: resolvedVoice,
                 voiceId: resolvedVoice,
-                voiceAssignmentSource: char.voiceAssignmentSource || "series_glossary",
-                userOverridden: Boolean(char.userOverridden || char.voiceAssignmentSource === "manual"),
+                voiceAssignmentSource: isCharManual ? "manual" : "series_glossary",
+                userOverridden: isCharManual,
+                manualCharacterOverridden: isCharManual,
               };
             }
           }
@@ -735,7 +742,8 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
     const seriesMeta = getSeriesMetadata(seriesId);
     const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(episodeId));
     if (targetEp?.scriptData?.segments?.length > 0) {
-      if (!force || (confirmed !== true && force !== true)) {
+      const isConfirmed = force === true || force === "true" || confirmed === true || confirmed === "true";
+      if (!isConfirmed) {
         return res.status(409).json({
           success: false,
           requireConfirmation: true,
@@ -749,8 +757,8 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
 
       // Snapshot backups before overwrite
       try {
-        const seriesCleanId = String(seriesId).replace(/[/\\?%*:|"<>]/g, '_');
-        const episodeCleanId = String(episodeId).replace(/[/\\?%*:|"<>]/g, '_');
+        const seriesCleanId = sanitizeProjectName(seriesId);
+        const episodeCleanId = sanitizeEpisodeId(episodeId);
         const seriesDir = path.join(uploadsDir, 'projects', seriesCleanId);
         const episodeDir = path.join(seriesDir, 'episodes', episodeCleanId);
         const backupsDir = path.join(episodeDir, 'backups');
@@ -970,10 +978,11 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
       });
     }
 
-    // Build exact [startSec, endSec] range for each target episode
-    const ranges = [];
+    // Build exact [startSec, endSec] range across ALL sorted episodes first so subset imports
+    // preserve true movie timeline offsets even when sourceStartSec/sourceEndSec are absent.
+    const allRanges = [];
     let sequentialCursor = 0;
-    for (const ep of targetEpisodes) {
+    for (const ep of sortedAll) {
       let epDur = Number(ep.duration || ep.video?.durationSec || ep.metadata?.durationSec || 0);
       if (!(epDur > 0)) {
         const videoRef = ep.sourceVideoPath || ep.video?.videoPath || ep.videoFile || ep.video?.videoUrl;
@@ -996,7 +1005,7 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
       const endSec = hasExactBounds ? Number(ep.sourceEndSec) : sequentialCursor + epDur;
       sequentialCursor = endSec;
 
-      ranges.push({
+      allRanges.push({
         episodeId: ep.id,
         episodeNumber: ep.episodeNumber,
         startSec,
@@ -1004,6 +1013,10 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
         durationSec: hasExactBounds ? endSec - startSec : epDur,
       });
     }
+
+    const ranges = idFilterSet
+      ? allRanges.filter((r) => idFilterSet.has(String(r.episodeId)))
+      : allRanges;
 
     const splitResult = splitSrtContentAcrossEpisodes(fileContent, ranges);
     if (!splitResult.success) {
@@ -1398,8 +1411,8 @@ router.post("/dubbing/apply-bridge-script", async (req, res) => {
     // Backup existing script before replacing
     if (targetEp?.scriptData?.segments?.length > 0) {
       try {
-        const seriesCleanId = String(seriesId).replace(/[/\\?%*:|"<>]/g, "_");
-        const episodeCleanId = String(episodeId).replace(/[/\\?%*:|"<>]/g, "_");
+        const seriesCleanId = sanitizeProjectName(seriesId);
+        const episodeCleanId = sanitizeEpisodeId(episodeId);
         const seriesDir = path.join(uploadsDir, "projects", seriesCleanId);
         const episodeDir = path.join(seriesDir, "episodes", episodeCleanId);
         const backupsDir = path.join(episodeDir, "backups");
@@ -1800,10 +1813,12 @@ router.post(["/dubbing/repair-introductions", "/repair-introductions"], async (r
     const { repairEpisodeIntroductions } = require("../services/pipeline/introductionRepairService");
     const { generateSegmentTTS } = require("../services/pipeline/stages/stage9_generateSegmentTTS");
 
+    const cleanSeriesId = sanitizeProjectName(seriesId);
+    const cleanEpisodeId = sanitizeEpisodeId(episodeId);
     const sampleWithAudio = (targetEp.scriptData?.segments || targetEp.scriptSegments || []).find((s) => s?.audioPath);
     const segAudioDir = sampleWithAudio?.audioPath
       ? path.dirname(sampleWithAudio.audioPath)
-      : path.join(uploadsDir, "projects", String(seriesId), "episodes", String(episodeId), "audio", "segments");
+      : path.join(uploadsDir, "projects", cleanSeriesId, "episodes", cleanEpisodeId, "audio");
 
     const synthesizeSingleSegmentFn = synthesizeMissingAudio
       ? async ({ segment }) => {

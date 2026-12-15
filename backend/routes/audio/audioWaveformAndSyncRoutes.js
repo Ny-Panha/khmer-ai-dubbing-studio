@@ -17,6 +17,7 @@ const {
   extractSeriesEpisodeFromSegments,
   firstTruthy,
 } = require("./audioHelpers");
+const { runWithGlobalMasterSyncSlot } = require("./ttsBatchPersistence");
 
 function resolveSyncSegmentStartSec(seg, idx) {
   if (typeof seg.audioStartSec === "number" && !isNaN(seg.audioStartSec)) return seg.audioStartSec;
@@ -288,7 +289,15 @@ async function handleSyncAudio(req, res) {
     }
 
     if (syncSegs.length === 0) {
-      await unlinkIfPresent(fullAudioPath);
+      const existingSync = activeSyncJobs.get(fullAudioPath);
+      if (existingSync?.promise) {
+        try { await existingSync.promise; } catch (_err) {}
+      }
+      await Promise.all([
+        unlinkIfPresent(fullAudioPath),
+        unlinkIfPresent(`${fullAudioPath}.sig`),
+        unlinkIfPresent(`${fullAudioPath}.meta.json`),
+      ]);
       return res.json({
         success: true,
         projectName: cleanSeries,
@@ -354,8 +363,13 @@ async function handleSyncAudio(req, res) {
     const syncPromise = (async () => {
       await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
       if (isSuperseded()) return { superseded: true };
-      console.log(`[Sync Audio] Re-syncing ${syncSegs.length} audio clips in ${cleanSeries}${epTag}/audio (Fingerprint: ${fingerprint})...`);
-      await createSynchronizedNarrationAudio(syncSegs, fullAudioPath);
+      const ranSync = await runWithGlobalMasterSyncSlot(async () => {
+        if (isSuperseded()) return false;
+        console.log(`[Sync Audio] Re-syncing ${syncSegs.length} audio clips in ${cleanSeries}${epTag}/audio (Fingerprint: ${fingerprint})...`);
+        await createSynchronizedNarrationAudio(syncSegs, fullAudioPath);
+        return true;
+      });
+      if (!ranSync || isSuperseded()) return { superseded: true };
       const masterSig = computeMasterAudioSignature(syncSegs);
       if (masterSig) {
         try {

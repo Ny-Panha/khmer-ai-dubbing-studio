@@ -147,11 +147,19 @@
     min-width: 0;
     height: 54px;
     flex-direction: row;
-    justify-content: space-around;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
     padding: 4px 6px;
     border-right: none;
     border-top: 1px solid var(--border-subtle);
     z-index: 90;
+  }
+
+  .studio-nav-rail::-webkit-scrollbar {
+    display: none;
   }
 
   .nav-rail-group {

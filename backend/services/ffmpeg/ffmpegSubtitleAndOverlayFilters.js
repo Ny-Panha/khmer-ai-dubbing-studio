@@ -3,6 +3,7 @@ const fs = require("fs");
 const { buildDynamicVerticalCropXExpr } = require("../smartReframeService");
 const { parseTimeToSec, toSrtTime } = require("../../models/timestampUtils");
 const { getSafeCliPath } = require("./ffmpegProbeAndFrames");
+const { isPureNonSpeechSegment } = require("../../utils/nonSpeechVocalsOverlay");
 
 
 function hexToAssColor(hexColor = "#FFFFFF", alphaHex = "00") {
@@ -87,7 +88,7 @@ function resolveAssSubtitleLayoutDefaults({
 function generateKhmerAssSubtitleFile({
   segments = [],
   outputPath,
-  fontName = "Khmer OS Battambang",
+  fontName: rawFontName = "Khmer OS Battambang",
   fontSize = null,
   subtitleSize = null,
   textColor = "#FFFFFF",
@@ -101,6 +102,10 @@ function generateKhmerAssSubtitleFile({
   totalDuration = null,
   sourceDimensions = null,
 }) {
+  const fontName = String(rawFontName || "Khmer OS Battambang")
+    .replace(/[\r\n,{}]/g, " ")
+    .trim()
+    .slice(0, 64) || "Khmer OS Battambang";
   const layoutDefaults = resolveAssSubtitleLayoutDefaults({
     aspectRatio,
     verticalStyle,
@@ -261,22 +266,26 @@ Style: AntiTheftWatermark,${fontName},${watermarkFontSize},${watermarkAssColor},
 
       const speed = antiTheft.marqueeSpeed || "normal";
       const parsedSpeed = parseFloat(speed);
-      const cycleDuration = (!isNaN(parsedSpeed) && parsedSpeed > 0)
+      const rawCycleDuration = (Number.isFinite(parsedSpeed) && parsedSpeed > 0)
         ? parsedSpeed
         : (speed === "fast" ? 9 : (speed === "slow" ? 20 : 13));
+      const cycleDuration = Math.max(3, Math.min(60, rawCycleDuration));
 
       const startX = playResX + 80;
       const estTextWidth = Math.max(playResX, repeatedMarquee.length * marqueeFontSize * 0.65);
       const endX = -Math.round(estTextWidth + 120);
 
       let t = 0;
-      while (t < maxTimeSec) {
+      const MAX_MARQUEE_EVENTS = 2000;
+      let marqueeEventCount = 0;
+      while (t < maxTimeSec && marqueeEventCount < MAX_MARQUEE_EVENTS) {
         const tStartAss = formatSecondsToAssTime(t);
         const tEndAss = formatSecondsToAssTime(Math.min(maxTimeSec, t + cycleDuration));
         antiTheftEvents.push(
           `Dialogue: 3,${tStartAss},${tEndAss},AntiTheftMarquee,,0,0,0,,{\\q2\\an4\\move(${startX},${textY},${endX},${textY})}${repeatedMarquee}`
         );
         t += cycleDuration;
+        marqueeEventCount += 1;
       }
     }
   }
@@ -384,7 +393,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 `;
 
   const dialogueLines = segments
-    .filter((seg) => (seg.khmerText || seg.khmer) && String(seg.khmerText || seg.khmer).trim().length > 0)
+    .filter((seg) => {
+      if (!seg || typeof seg !== "object") return false;
+      if (isPureNonSpeechSegment(seg) && !seg.manualTextOverridden && seg.translationSource !== "manual") {
+        return false;
+      }
+      return Boolean((seg.khmerText || seg.khmer) && String(seg.khmerText || seg.khmer).trim().length > 0);
+    })
     .map((seg) => {
       const hasVoice = Boolean(
         seg.audioUrl || seg.audioPath || seg.rawAudioPath || seg.audioFile || seg.rawAudioFile ||
@@ -423,7 +438,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const startAss = formatSecondsToAssTime(startSec);
       const endAss = formatSecondsToAssTime(endSec);
       const cleanText = sanitizeKhmerSubtitleText(seg.khmerText || seg.khmer);
-      const speakerName = String(seg.speaker || seg.speakerName || "Speaker").replace(/,/g, " ");
+      const speakerName = String(seg.speaker || seg.speakerName || "Speaker")
+        .replace(/[\r\n,{}]/g, " ")
+        .trim()
+        .slice(0, 64) || "Speaker";
 
       return `Dialogue: 0,${startAss},${endAss},Default,${speakerName},0,0,0,,{\\fad(0,0)}${cleanText}`;
     });

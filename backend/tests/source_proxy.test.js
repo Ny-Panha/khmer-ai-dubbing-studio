@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { uploadsDir } = require('../utils/pathUtils');
@@ -150,5 +151,36 @@ test('Source Proxy Suite: Validation, Cache Hits, Deduplication, and Keyframe De
     assert.equal(first.status, 'ready');
     assert.equal(last.status, 'ready');
     assert.equal(fs.existsSync(path.join(uploadsDir, 'source_proxies', hashes[1])), false);
+  });
+
+  await t.test('6. cancelProxiesUnderPath terminates active source-proxy ffmpeg so locked series folder can be deleted cleanly on Windows', async () => {
+    const tmpSeriesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proxy_del_lock_'));
+    const vidDir = path.join(tmpSeriesDir, 'episodes', 'ep_1', 'video');
+    fs.mkdirSync(vidDir, { recursive: true });
+    const srcVid = path.join(vidDir, 'ep_1_source.mp4');
+    // Generate a 10s video so ffmpeg stays active long enough to be cancelled
+    execFileSync(FFMPEG_PATH, [
+      '-y', '-f', 'lavfi', '-i', 'testsrc=duration=10:size=320x240:rate=25',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=10',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', srcVid
+    ], { stdio: 'ignore', windowsHide: true });
+
+    const hash = `cancel_lock_${Date.now()}`;
+    const proxyOutDir = path.join(uploadsDir, 'source_proxies', hash);
+    try {
+      const job = sourceProxy.startTranscodeJob(srcVid, hash, 10);
+      assert.equal(job.status, 'transcoding');
+      const cancelled = await sourceProxy.cancelProxiesUnderPath(tmpSeriesDir);
+      assert.ok(cancelled >= 1, 'Expected active source-proxy job to be cancelled');
+      assert.equal(job.status, 'cancelled');
+      assert.equal(sourceProxy.activeJobs.has(hash), false);
+
+      // Must delete cleanly without EBUSY on Windows
+      await fs.promises.rm(tmpSeriesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      assert.equal(fs.existsSync(tmpSeriesDir), false, 'Series directory must be removed after cancelling source proxy');
+    } finally {
+      fs.rmSync(tmpSeriesDir, { recursive: true, force: true });
+      fs.rmSync(proxyOutDir, { recursive: true, force: true });
+    }
   });
 });

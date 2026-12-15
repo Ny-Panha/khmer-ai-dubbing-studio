@@ -92,6 +92,7 @@ export default function SrtTranslatorPage({
   const [formError, setFormError] = useState(null);
   const [splitNotice, setSplitNotice] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isResuming, setIsResuming] = useState(false);
   const [isSplittingToSeries, setIsSplittingToSeries] = useState(false);
 
   const primaryInputRef = useRef(null);
@@ -99,19 +100,24 @@ export default function SrtTranslatorPage({
   const logBoxRef = useRef(null);
   const pollTimerRef = useRef(null);
   const pollBusyRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const pollSeqRef = useRef(0);
 
   const loadStatus = useCallback(async () => {
     try {
       const data = await getSrtTranslatorStatusApi();
+      if (!isMountedRef.current) return;
       setStatusData(data);
       const downloaded = Array.isArray(data?.downloadedSrts) ? data.downloadedSrts : [];
       setSelectedLocalPath((prev) => prev || (downloaded[0]?.filePath || ''));
     } catch (err) {
+      if (!isMountedRef.current) return;
       setFormError(err.message || 'មិនអាចភ្ជាប់ទៅ SRT Translator API បានទេ');
     }
   }, []);
 
   const stopPolling = useCallback(() => {
+    pollSeqRef.current += 1;
     if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -120,22 +126,40 @@ export default function SrtTranslatorPage({
   }, []);
 
   const startPollingJob = useCallback((jobId) => {
+    if (!isMountedRef.current || !jobId) return;
     stopPolling();
+    const mySeq = pollSeqRef.current;
+    let consecutiveErrors = 0;
     const pollOnce = async () => {
-      if (pollBusyRef.current) return;
+      if (pollBusyRef.current || !isMountedRef.current || pollSeqRef.current !== mySeq) return;
       pollBusyRef.current = true;
       try {
         const res = await getSrtTranslationJobApi(jobId);
+        if (!isMountedRef.current || pollSeqRef.current !== mySeq) return;
+        consecutiveErrors = 0;
         if (res?.job) {
           setActiveJob(res.job);
           if (res.job.status !== 'running') {
             stopPolling();
             loadStatus();
-            listSrtTranslationJobsApi().then((r) => setRecentJobs(r?.jobs || [])).catch(() => {});
+            listSrtTranslationJobsApi()
+              .then((r) => { if (isMountedRef.current) setRecentJobs(r?.jobs || []); })
+              .catch(() => {});
           }
         }
-      } catch (_) {
-        // tolerate transient hiccup
+      } catch (pollErr) {
+        if (!isMountedRef.current || pollSeqRef.current !== mySeq) return;
+        consecutiveErrors += 1;
+        const isNotFound = Number(pollErr?.status) === 404 || /404|រកមិនឃើញ/.test(String(pollErr?.message || ''));
+        if (isNotFound || consecutiveErrors >= 5) {
+          stopPolling();
+          setActiveJob((prev) => (prev && prev.id === jobId && prev.status === 'running'
+            ? { ...prev, status: 'failed', error: pollErr?.message || 'Lost connection to translation job' }
+            : prev));
+          setFormError(isNotFound
+            ? 'រកមិនឃើញ SRT Translator Job លើ Backend ទេ (អាចមកពី Backend Restart) — សូមចុច បន្ត ឬ ចាប់ផ្តើមថ្មី'
+            : (pollErr?.message || 'បាត់ការភ្ជាប់ទៅ Backend'));
+        }
       } finally {
         pollBusyRef.current = false;
       }
@@ -145,9 +169,11 @@ export default function SrtTranslatorPage({
   }, [stopPolling, loadStatus]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     loadStatus();
     listSrtTranslationJobsApi()
       .then((res) => {
+        if (!isMountedRef.current) return;
         const list = Array.isArray(res?.jobs) ? res.jobs : [];
         setRecentJobs(list);
         const running = list.find((j) => j.status === 'running') || list[0] || null;
@@ -157,7 +183,10 @@ export default function SrtTranslatorPage({
         }
       })
       .catch(() => {});
-    return () => stopPolling();
+    return () => {
+      isMountedRef.current = false;
+      stopPolling();
+    };
   }, [loadStatus, startPollingJob, stopPolling]);
 
   useEffect(() => {
@@ -217,14 +246,15 @@ export default function SrtTranslatorPage({
       }
 
       const res = await startSrtTranslationApi(payload);
+      if (!isMountedRef.current) return;
       if (res?.job) {
         setActiveJob(res.job);
         startPollingJob(res.job.id);
       }
     } catch (err) {
-      setFormError(err.message || 'មិនអាចចាប់ផ្តើមបកប្រែ .srt បានទេ');
+      if (isMountedRef.current) setFormError(err.message || 'មិនអាចចាប់ផ្តើមបកប្រែ .srt បានទេ');
     } finally {
-      setIsSubmitting(false);
+      if (isMountedRef.current) setIsSubmitting(false);
     }
   };
 
@@ -232,23 +262,31 @@ export default function SrtTranslatorPage({
     if (!activeJob?.id) return;
     try {
       const res = await cancelSrtTranslationJobApi(activeJob.id);
-      if (res?.job) setActiveJob(res.job);
+      if (!isMountedRef.current) return;
+      if (res?.job) {
+        setActiveJob(res.job);
+        if (res.job.status !== 'running') stopPolling();
+      }
     } catch (err) {
-      setFormError(err.message || 'Cancel បរាជ័យ');
+      if (isMountedRef.current) setFormError(err.message || 'Cancel បរាជ័យ');
     }
   };
 
   const handleResumeJob = async (jobId) => {
-    if (!jobId) return;
+    if (!jobId || isResuming) return;
     setFormError(null);
+    setIsResuming(true);
     try {
       const res = await resumeSrtTranslationJobApi(jobId, { provider });
+      if (!isMountedRef.current) return;
       if (res?.job) {
         setActiveJob(res.job);
         startPollingJob(res.job.id);
       }
     } catch (err) {
-      setFormError(err.message || 'Resume បរាជ័យ');
+      if (isMountedRef.current) setFormError(err.message || 'Resume បរាជ័យ');
+    } finally {
+      if (isMountedRef.current) setIsResuming(false);
     }
   };
 
@@ -275,6 +313,7 @@ export default function SrtTranslatorPage({
     }
   };
 
+  const isLoadingStatus = statusData === null;
   const providers = statusData?.providers || {};
   const hasAnyKey = Boolean(providers.openai?.available || providers.gemini?.available);
   const downloadedSrts = Array.isArray(statusData?.downloadedSrts) ? statusData.downloadedSrts : [];
@@ -300,14 +339,14 @@ export default function SrtTranslatorPage({
             </div>
 
             <div className="srt-header-badges">
-              <span className={`srt-status-pill ${statusData?.skill?.skillLoaded ? 'is-ok' : 'is-warn'}`}>
-                <Sparkles size={12} /> srt-khmer Skill {statusData?.skill?.skillLoaded ? 'Active' : 'Builtin'}
+              <span className={`srt-status-pill ${statusData?.skill?.skillLoaded ? 'is-ok' : isLoadingStatus ? '' : 'is-warn'}`}>
+                <Sparkles size={12} /> srt-khmer Skill {isLoadingStatus ? '...' : (statusData?.skill?.skillLoaded ? 'Active' : 'Builtin')}
               </span>
               <span className={`srt-status-pill ${providers.openai?.available ? 'is-ok' : ''}`}>
-                GPT: {providers.openai?.keyCount || 0} key
+                GPT: {isLoadingStatus ? '…' : `${providers.openai?.keyCount || 0} key`}
               </span>
               <span className={`srt-status-pill ${providers.gemini?.available ? 'is-ok' : ''}`}>
-                Gemini: {providers.gemini?.keyCount || 0} key
+                Gemini: {isLoadingStatus ? '…' : `${providers.gemini?.keyCount || 0} key`}
               </span>
               <button type="button" className="srt-btn-secondary" onClick={loadStatus}>
                 <RefreshCw size={13} /> ពិនិត្យឡើងវិញ
@@ -361,7 +400,12 @@ export default function SrtTranslatorPage({
                     data-testid="srt-upload-dropzone"
                     className={`srt-dropzone ${primarySrtContent ? 'is-loaded' : ''}`}
                     onClick={() => !isRunning && primaryInputRef.current?.click()}
-                    onKeyDown={(e) => { if (e.key === 'Enter' && !isRunning) primaryInputRef.current?.click(); }}
+                    onKeyDown={(e) => {
+                      if ((e.key === 'Enter' || e.key === ' ') && !isRunning) {
+                        e.preventDefault();
+                        primaryInputRef.current?.click();
+                      }
+                    }}
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={(e) => {
                       e.preventDefault();
@@ -492,7 +536,7 @@ export default function SrtTranslatorPage({
               />
             </div>
 
-            {!hasAnyKey && (
+            {!isLoadingStatus && !hasAnyKey && (
               <div className="srt-error-banner">
                 <AlertTriangle size={15} />
                 <span>មិនទាន់មាន GEMINI_API_KEY ឬ OPENAI_API_KEY ក្នុង backend/.env ទេ — សូមបន្ថែម Key ជាមុនសិន។</span>
@@ -528,7 +572,7 @@ export default function SrtTranslatorPage({
                 type="submit"
                 data-testid="srt-start-translate-btn"
                 className="srt-btn-primary"
-                disabled={isRunning || isSubmitting || !hasAnyKey}
+                disabled={isRunning || isSubmitting || isLoadingStatus || !hasAnyKey}
               >
                 <Sparkles size={15} />
                 {isSubmitting ? 'កំពុងចាប់ផ្តើម...' : isRunning ? 'កំពុងវិភាគ & បកប្រែ...' : 'វិភាគសាច់រឿង & បកប្រែជា .km.srt'}
