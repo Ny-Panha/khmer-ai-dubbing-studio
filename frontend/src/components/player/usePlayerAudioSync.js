@@ -93,6 +93,30 @@ function buildMemoizedPlaybackPlan(segments, preferWebAudio, webAudioSupported) 
   };
 }
 
+function stripUrlQueryAndOrigin(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const withoutQuery = rawUrl.trim().split(/[?#]/, 1)[0].replace(/\\/g, '/');
+  try {
+    if (/^https?:\/\//i.test(withoutQuery)) {
+      return decodeURIComponent(new URL(withoutQuery).pathname).toLowerCase();
+    }
+    return decodeURIComponent(withoutQuery).toLowerCase();
+  } catch {
+    return withoutQuery.toLowerCase();
+  }
+}
+
+function appendCacheBusterToUrl(rawUrl, ts = Date.now()) {
+  if (!rawUrl || typeof rawUrl !== 'string') return rawUrl;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return trimmed;
+  const [base, hashPart] = trimmed.split('#');
+  const [pathPart, queryPart] = base.split('?');
+  const params = new URLSearchParams(queryPart || '');
+  params.set('t', String(ts));
+  return `${pathPart}?${params.toString()}${hashPart ? `#${hashPart}` : ''}`;
+}
+
 /**
  * Custom hook encapsulating VideoPlayerPreview's real-time audio synchronization engine:
  * - WebAudioScheduler + HTMLAudio pool segment playback with 60Hz RAF sync
@@ -121,6 +145,7 @@ export function usePlayerAudioSync({
   voiceSettings,
   bgmAudioUrl = null,
   separationPreset = 'turbo',
+  cleanBgmMode = null,
   videoClips,
   isVideoTrackMuted = false,
   isVoiceTrackMuted = false,
@@ -161,16 +186,30 @@ export function usePlayerAudioSync({
   const scopedBgmAudioUrl = (bgmAudioUrl && isAudioUrlForEpisodeScope(bgmAudioUrl, seriesId, episodeId))
     ? bgmAudioUrl
     : null;
-  const scopedLocalCleanBg =
+  const scopedLocalCleanBgObj =
     cleanBgAudio?.url &&
     videoRefName &&
     cleanBgAudio.videoPath === videoRefName &&
     (!cleanBgAudio.seriesId || cleanBgAudio.seriesId === seriesId) &&
     (!cleanBgAudio.episodeId || cleanBgAudio.episodeId === episodeId) &&
+    (!cleanBgAudio.separationPreset || !separationPreset || cleanBgAudio.separationPreset === separationPreset) &&
     isAudioUrlForEpisodeScope(cleanBgAudio.url, seriesId, episodeId)
-      ? cleanBgAudio.url
+      ? cleanBgAudio
       : null;
-  const cleanBgAudioUrl = allowCleanBgm ? (scopedBgmAudioUrl || scopedLocalCleanBg) : null;
+  // Prefer fresh local cleanBgAudio (updated from separation-status / demucs-separation-ready)
+  // over potentially stale episode.bgmAudioUrl so preview never stays stuck on an old stem URL.
+  const cleanBgAudioUrl = allowCleanBgm
+    ? (scopedLocalCleanBgObj?.url || scopedBgmAudioUrl)
+    : null;
+  const activeCleanBgmMode = (
+    separationPreset === 'fight_sfx' || voiceSettings?.fightSfxOnly
+      ? 'full'
+      : (
+          scopedLocalCleanBgObj?.cleanBgmMode ||
+          cleanBgmMode ||
+          (String(cleanBgAudioUrl || '').toLowerCase().includes('selective_clean_bgm.wav') ? 'smart' : 'full')
+        )
+  );
   const effectiveDemucsEnabled = Boolean(cleanBgAudioUrl);
 
   // Route HTMLAudioElement through a Web Audio GainNode + Peak Limiter for the 200% volume range.
@@ -1086,7 +1125,7 @@ export function usePlayerAudioSync({
     };
   }, [abortPendingSegmentLoads]);
 
-  // 🎧 AI Vocal Separation (Demucs): Fetch separated clean BGM (no_vocals.wav) & quiet-stem makeup gain
+  // 🎧 AI Vocal Separation (Demucs): Fetch separated clean BGM & reconcile stale episode URLs
   useEffect(() => {
     if (!allowCleanBgm || !videoRefName) {
       setCleanBgAudio(null);
@@ -1096,8 +1135,20 @@ export function usePlayerAudioSync({
     const validEpisodeBgm = bgmAudioUrl && isAudioUrlForEpisodeScope(bgmAudioUrl, seriesId, episodeId)
       ? bgmAudioUrl
       : null;
+    const effectivePreset = separationPreset || 'turbo';
+    const inferredPropMode = effectivePreset === 'fight_sfx'
+      ? 'full'
+      : (cleanBgmMode || (String(validEpisodeBgm || '').toLowerCase().includes('selective_clean_bgm.wav') ? 'smart' : null));
     if (validEpisodeBgm) {
-      setCleanBgAudio({ videoPath: videoRefName, seriesId, episodeId, url: validEpisodeBgm });
+      setCleanBgAudio({
+        videoPath: videoRefName,
+        seriesId,
+        episodeId,
+        separationPreset: effectivePreset,
+        cleanBgmMode: inferredPropMode,
+        selectiveApplied: inferredPropMode === 'smart' && String(validEpisodeBgm).toLowerCase().includes('selective_clean_bgm.wav'),
+        url: validEpisodeBgm,
+      });
     } else {
       setCleanBgAudio(null);
     }
@@ -1111,7 +1162,8 @@ export function usePlayerAudioSync({
         videoPath: videoRefName,
         seriesId,
         episodeId,
-        separationPreset: separationPreset || 'turbo',
+        separationPreset: effectivePreset,
+        ...(cleanBgmMode ? { cleanBgmMode } : {}),
       }),
       signal: controller.signal,
     })
@@ -1123,12 +1175,42 @@ export function usePlayerAudioSync({
         if (controller.signal.aborted) return;
         if (data?.success && data?.available && data?.noVocalsUrl &&
             isAudioUrlForEpisodeScope(data.noVocalsUrl, seriesId, episodeId)) {
-          const fullUrl = data.noVocalsUrl;
           setCleanBgMakeupGain(1);
-          if (!validEpisodeBgm) {
-            console.log('[VideoPlayerPreview] 🎧 Found separated clean BGM:', fullUrl);
-            setCleanBgAudio({ videoPath: videoRefName, seriesId, episodeId, url: fullUrl });
+          if (data.legacyStemWarning) {
+            console.warn('[VideoPlayerPreview] ⚠️ Legacy Clean BGM stem:', data.legacyStemWarning);
           }
+          const statusPreset = data.separationPreset || effectivePreset;
+          const statusMode = data.cleanBgmMode || inferredPropMode || (
+            String(data.noVocalsUrl).toLowerCase().includes('selective_clean_bgm.wav') ? 'smart' : 'full'
+          );
+          const statusBase = stripUrlQueryAndOrigin(data.noVocalsUrl);
+          const episodeBase = stripUrlQueryAndOrigin(validEpisodeBgm);
+          const urlDiffers = !validEpisodeBgm || (statusBase && statusBase !== episodeBase);
+          const nextUrl = urlDiffers ? appendCacheBusterToUrl(data.noVocalsUrl) : validEpisodeBgm;
+          if (urlDiffers) {
+            console.log(
+              `[VideoPlayerPreview] 🎧 Updating clean BGM from separation-status (${statusPreset}/${statusMode}):`,
+              nextUrl,
+              validEpisodeBgm ? `(replaced stale: ${validEpisodeBgm})` : ''
+            );
+          } else {
+            console.log(
+              `[VideoPlayerPreview] 🎧 Verified clean BGM (${statusPreset}/${statusMode}):`,
+              nextUrl
+            );
+          }
+          setCleanBgAudio({
+            videoPath: videoRefName,
+            seriesId,
+            episodeId,
+            separationPreset: statusPreset,
+            cleanBgmMode: statusMode,
+            selectiveApplied: Boolean(data.selectiveApplied),
+            hasPureFullStem: data.hasPureFullStem,
+            isLegacyStem: Boolean(data.isLegacyStem),
+            legacyStemWarning: data.legacyStemWarning || null,
+            url: nextUrl,
+          });
         } else {
           setCleanBgMakeupGain(1);
           if (!validEpisodeBgm) setCleanBgAudio(null);
@@ -1143,23 +1225,47 @@ export function usePlayerAudioSync({
     return () => {
       controller.abort();
     };
-  }, [videoRefName, allowCleanBgm, bgmAudioUrl, separationPreset, seriesId, episodeId]);
+  }, [videoRefName, allowCleanBgm, bgmAudioUrl, separationPreset, cleanBgmMode, seriesId, episodeId]);
 
-  // Listen for instant Demucs separation completed event from DubbingModeTab
+  // Listen for instant Demucs separation completed event from DubbingModeTab / singleEpisodeRunners
   useEffect(() => {
     const handleSepReady = (e) => {
-      if (e.detail?.seriesId && seriesId && String(e.detail.seriesId) !== String(seriesId)) return;
-      if (e.detail?.episodeId && episodeId && String(e.detail.episodeId) !== String(episodeId)) return;
-      if (e.detail?.videoPath === videoRefName && e.detail?.noVocalsUrl &&
-          isAudioUrlForEpisodeScope(e.detail.noVocalsUrl, seriesId, episodeId)) {
-        const fullUrl = e.detail.noVocalsUrl;
-        console.log('[VideoPlayerPreview] 🎧 Instant event received clean BGM:', fullUrl);
-        setCleanBgAudio({ videoPath: videoRefName, seriesId, episodeId, url: fullUrl });
+      const detail = e?.detail;
+      if (!detail?.noVocalsUrl) return;
+      if (detail.seriesId && seriesId && String(detail.seriesId) !== String(seriesId)) return;
+      if (detail.episodeId && episodeId && String(detail.episodeId) !== String(episodeId)) return;
+      const sameEpisodeScope = Boolean(
+        seriesId && episodeId &&
+        String(detail.seriesId || '') === String(seriesId) &&
+        String(detail.episodeId || '') === String(episodeId)
+      );
+      if ((detail.videoPath === videoRefName || sameEpisodeScope) &&
+          isAudioUrlForEpisodeScope(detail.noVocalsUrl, seriesId, episodeId)) {
+        const bustedUrl = appendCacheBusterToUrl(detail.noVocalsUrl);
+        const eventMode = detail.cleanBgmMode || (
+          String(detail.noVocalsUrl).toLowerCase().includes('selective_clean_bgm.wav') ? 'smart' : 'full'
+        );
+        console.log(
+          `[VideoPlayerPreview] 🎧 Instant event received clean BGM (${detail.separationPreset || separationPreset || 'turbo'}/${eventMode}):`,
+          bustedUrl
+        );
+        setCleanBgAudio({
+          videoPath: videoRefName,
+          seriesId,
+          episodeId,
+          separationPreset: detail.separationPreset || separationPreset || 'turbo',
+          cleanBgmMode: eventMode,
+          selectiveApplied: Boolean(detail.selectiveApplied ?? (eventMode === 'smart' && bustedUrl.toLowerCase().includes('selective_clean_bgm.wav'))),
+          hasPureFullStem: detail.hasPureFullStem,
+          isLegacyStem: Boolean(detail.isLegacyStem),
+          legacyStemWarning: detail.legacyStemWarning || null,
+          url: bustedUrl,
+        });
       }
     };
     window.addEventListener('demucs-separation-ready', handleSepReady);
     return () => window.removeEventListener('demucs-separation-ready', handleSepReady);
-  }, [videoRefName, seriesId, episodeId]);
+  }, [videoRefName, seriesId, episodeId, separationPreset]);
 
   // Immediately hot-swap single-segment regenerated audio in WebAudio/HTMLAudio caches
   useEffect(() => {
@@ -2585,6 +2691,7 @@ export function usePlayerAudioSync({
       isDemucsActive,
       isVideoTrackMuted,
       isNonSpeechAudioWindow,
+      cleanBgmMode: activeCleanBgmMode,
     });
     const { isCurrentVideoClipMuted } = audioPlan;
 
@@ -2625,7 +2732,7 @@ export function usePlayerAudioSync({
       });
     }
     return isCurrentVideoClipMuted;
-  }, [audioGenerated, audioOutdated, fullAudioUrl, effectiveAudioBaked, speakingIntervals, nonSpeechIntervals, voiceSettings, separationPreset, videoClips, hasMutedVideoClips, hasAdVideoClips, isVideoTrackMuted, isVoiceTrackMuted, videoRef, cleanBgAudioUrl, cleanBgMakeupGain, effectiveDemucsEnabled, applyCleanBgGain, applyNarrationGain, applyVideoOriginalGain]);
+  }, [audioGenerated, audioOutdated, fullAudioUrl, effectiveAudioBaked, speakingIntervals, nonSpeechIntervals, voiceSettings, separationPreset, activeCleanBgmMode, videoClips, hasMutedVideoClips, hasAdVideoClips, isVideoTrackMuted, isVoiceTrackMuted, videoRef, cleanBgAudioUrl, cleanBgMakeupGain, effectiveDemucsEnabled, applyCleanBgGain, applyNarrationGain, applyVideoOriginalGain]);
 
   syncLiveDuckingRef.current = syncLiveDuckingAtTime;
 
@@ -2663,6 +2770,7 @@ export function usePlayerAudioSync({
         isDemucsActive: isDemucsNow,
         isVideoTrackMuted,
         isNonSpeechAudioWindow: isNonSpeechNow,
+        cleanBgmMode: activeCleanBgmMode,
       }).gateKey;
       const nowMs = performance.now();
       // 0ms instant mute/unmute transition across muted video clips (#7 🔇, Gap 🔇); throttle steady-state updates to 120ms.
@@ -2672,13 +2780,15 @@ export function usePlayerAudioSync({
         syncLiveDuckingAtTime(liveTime);
       }
     });
-  }, [subscribePlayhead, hasSegmentAudios, preloadSegmentsAroundTime, syncLiveDuckingAtTime, speakingIntervals, nonSpeechIntervals, voiceSettings, videoClips, hasMutedVideoClips, effectiveDemucsEnabled, isVideoTrackMuted]);
+  }, [subscribePlayhead, hasSegmentAudios, preloadSegmentsAroundTime, syncLiveDuckingAtTime, speakingIntervals, nonSpeechIntervals, voiceSettings, videoClips, hasMutedVideoClips, effectiveDemucsEnabled, activeCleanBgmMode, isVideoTrackMuted]);
 
   return {
     narrationAudioRef,
     narrationAudioSrc,
     cleanBgAudioRef,
     cleanBgAudioUrl,
+    activeCleanBgmMode,
+    legacyCleanBgmWarning: scopedLocalCleanBgObj?.legacyStemWarning || null,
     cleanBgMakeupGain,
     applyCleanBgGain,
     applyNarrationGain,

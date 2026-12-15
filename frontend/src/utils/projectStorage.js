@@ -1075,12 +1075,19 @@ function trimSegmentForStorage(s) {
   };
 }
 
-function buildCompactVideoMeta(video) {
-  if (!video || typeof video !== 'object') return null;
+function buildCompactVideoMeta(video, fallbackVideoUrl = null) {
+  const safeFallbackUrl = typeof fallbackVideoUrl === 'string' && fallbackVideoUrl.trim() ? fallbackVideoUrl.trim() : null;
+  if (!video || typeof video !== 'object') {
+    return safeFallbackUrl ? { videoUrl: safeFallbackUrl } : null;
+  }
   const out = {};
   if (video.videoId) out.videoId = video.videoId;
   if (video.fileName) out.fileName = video.fileName;
   if (video.videoPath) out.videoPath = video.videoPath;
+  const resolvedVideoUrl = (typeof video.videoUrl === 'string' && video.videoUrl.trim())
+    ? video.videoUrl.trim()
+    : safeFallbackUrl;
+  if (resolvedVideoUrl) out.videoUrl = resolvedVideoUrl;
   if (video.width) out.width = video.width;
   if (video.height) out.height = video.height;
   if (video.duration) out.duration = video.duration;
@@ -1181,7 +1188,7 @@ function createStorageOptimizedSeriesList(seriesList) {
           ep.cleanBgmPath ||
           (Array.isArray(ep.separationPresetsReady) && ep.separationPresetsReady.length > 0)
         );
-        const compactVideo = buildCompactVideoMeta(ep.video);
+        const compactVideo = buildCompactVideoMeta(ep.video, ep.videoUrl || ep.videoFile || null);
         const cleanVoiceSettings = ep.voiceSettings && typeof ep.voiceSettings === 'object' && !Array.isArray(ep.voiceSettings)
           ? stripLogoSettings(ep.voiceSettings)
           : null;
@@ -1205,6 +1212,7 @@ function createStorageOptimizedSeriesList(seriesList) {
             ...(ep.autoFitVersion ? { autoFitVersion: ep.autoFitVersion } : {}),
             ...(resolvedDemucsDone ? { isDemucsDone: true, hasDemucs: true } : {}),
             ...(ep.separationPreset ? { separationPreset: ep.separationPreset } : {}),
+            ...(ep.cleanBgmMode ? { cleanBgmMode: ep.cleanBgmMode } : {}),
             ...(Array.isArray(ep.separationPresetsReady) ? { separationPresetsReady: ep.separationPresetsReady } : {}),
             ...(ep.renderedVideo ? { renderedVideo: sanitizeRenderedVideo(ep.renderedVideo) } : {}),
             ...(ep.renderInvalidatedAt ? { renderInvalidatedAt: ep.renderInvalidatedAt } : {}),
@@ -1253,7 +1261,9 @@ function createStorageOptimizedSeriesList(seriesList) {
             ...(ep.autoFitVersion ? { autoFitVersion: ep.autoFitVersion } : {}),
             ...(resolvedDemucsDone ? { isDemucsDone: true, hasDemucs: true } : {}),
             ...(ep.separationPreset ? { separationPreset: ep.separationPreset } : {}),
+            ...(ep.cleanBgmMode ? { cleanBgmMode: ep.cleanBgmMode } : {}),
             ...(Array.isArray(ep.separationPresetsReady) ? { separationPresetsReady: ep.separationPresetsReady } : {}),
+            ...(ep.separationArtifacts ? { separationArtifacts: ep.separationArtifacts } : {}),
             ...(ep.bgmAudioUrl ? { bgmAudioUrl: ep.bgmAudioUrl } : {}),
             ...(ep.cleanBgmPath ? { cleanBgmPath: ep.cleanBgmPath } : {}),
             ...(ep.isAudioOutdated !== undefined ? { isAudioOutdated: Boolean(ep.isAudioOutdated) } : {}),
@@ -1312,6 +1322,7 @@ function createStorageOptimizedSeriesList(seriesList) {
             ...(ep.autoFitVersion ? { autoFitVersion: ep.autoFitVersion } : {}),
             ...(resolvedDemucsDone ? { isDemucsDone: true, hasDemucs: true } : {}),
             ...(ep.separationPreset ? { separationPreset: ep.separationPreset } : {}),
+            ...(ep.cleanBgmMode ? { cleanBgmMode: ep.cleanBgmMode } : {}),
             ...(Array.isArray(ep.separationPresetsReady) ? { separationPresetsReady: ep.separationPresetsReady } : {}),
             fullAudioUrl: ep.fullAudioUrl || null,
             fullAudioPath: ep.fullAudioPath || null,
@@ -1354,6 +1365,7 @@ function createStorageOptimizedSeriesList(seriesList) {
           ...(resolvedAudioOutdated ? { audioOutdated: true } : {}),
           ...(resolvedDemucsDone ? { isDemucsDone: true, hasDemucs: true } : {}),
           ...(ep.separationPreset ? { separationPreset: ep.separationPreset } : {}),
+          ...(ep.cleanBgmMode ? { cleanBgmMode: ep.cleanBgmMode } : {}),
           ...(Array.isArray(ep.separationPresetsReady) ? { separationPresetsReady: ep.separationPresetsReady } : {}),
           renderedVideo: sanitizeRenderedVideo(ep.renderedVideo),
           ...(ep.renderInvalidatedAt ? { renderInvalidatedAt: ep.renderInvalidatedAt } : {}),
@@ -1429,6 +1441,7 @@ export function saveSeriesList(seriesList) {
               ...(e.autoFitVersion ? { autoFitVersion: e.autoFitVersion } : {}),
               ...(demucsDone ? { isDemucsDone: true, hasDemucs: true } : {}),
               ...(e.separationPreset ? { separationPreset: e.separationPreset } : {}),
+              ...(e.cleanBgmMode ? { cleanBgmMode: e.cleanBgmMode } : {}),
               ...(Array.isArray(e.separationPresetsReady) ? { separationPresetsReady: e.separationPresetsReady } : {}),
               ...(e.renderedVideo ? { renderedVideo: sanitizeRenderedVideo(e.renderedVideo) } : {}),
               ...(summaryStats ? { isSummary: true, summaryStats } : {}),

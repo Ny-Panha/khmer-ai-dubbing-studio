@@ -1173,6 +1173,32 @@ export default function BatchStageFocusBar({
                     })}
                   </div>
                 )}
+                {activeDemucsPreset !== 'fight_sfx' && activeCleanBgmMode === 'smart' && episodes.some((ep) => {
+                  const art = ep?.separationArtifacts?.[activeDemucsPreset];
+                  return Boolean(
+                    art?.isLegacyStem ||
+                    art?.legacyStemWarning ||
+                    stageCtx?.demucsLiveStats?.[ep.id]?.legacyStemWarning ||
+                    feature?.runnerLiveStats?.demucs?.[ep.id]?.legacyStemWarning
+                  );
+                }) && (
+                  <span
+                    data-testid="clean-bgm-legacy-stem-warning"
+                    title="Cache ចាស់គ្មាន no_vocals_full.wav (no_vocals.wav អាចជា subtitle-hybrid) — ចុច Run 1-by-1 ឬ ធ្វើឡើងវិញ ដើម្បីរត់ Demucs ១ ដង"
+                    style={{
+                      fontSize: '10.5px',
+                      fontWeight: 600,
+                      color: '#FDE68A',
+                      background: 'rgba(245, 158, 11, 0.16)',
+                      border: '1px solid rgba(245, 158, 11, 0.4)',
+                      borderRadius: 6,
+                      padding: '2px 7px',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    ⚠️ Cache ចាស់ (គ្មាន no_vocals_full.wav) — ត្រូវរត់ Demucs ១ ដង
+                  </span>
+                )}
                 {isCleanBgmRunning ? (
                   <button
                     type="button"

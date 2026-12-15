@@ -168,12 +168,21 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
   }
   await fs.promises.writeFile(path.join(dir, 'parts.txt'), parts.join('\n'));
   const args = ['-f', 'concat', '-i', path.join(dir, 'parts.txt')];
+  const inferredProxyCleanBgmMode = Boolean(
+    effectiveStem && !isCustomBgm && String(effectiveStem).toLowerCase().includes('selective_clean_bgm.wav')
+  )
+    ? 'smart'
+    : 'full';
+  const effectiveCleanBgmMode = (settings?.fightSfxOnly || String(settings?.separationPreset || '').toLowerCase() === 'fight_sfx')
+    ? 'full'
+    : (String(settings?.cleanBgmMode || inferredProxyCleanBgmMode).trim().toLowerCase() === 'smart' ? 'smart' : 'full');
   const mixPolicy = resolveAudioMixPolicy({
     bgVolume: settings.duckingVolume,
     khmerVolume: settings.khmerVolume ?? 1.3,
     youtubeSafeAudio,
     fightSfxOnly: Boolean(settings.fightSfxOnly),
     separationPreset: settings.separationPreset || 'turbo',
+    cleanBgmMode: effectiveCleanBgmMode,
     isSeparatedStem: Boolean(effectiveStem && !isCustomBgm),
     isCustomBgm,
     videoClips: clips,

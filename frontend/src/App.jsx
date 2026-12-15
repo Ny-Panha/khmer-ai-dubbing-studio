@@ -667,6 +667,18 @@ export default function App() {
     ? series.activeEpisode.separationPreset
     : 'turbo';
   const resolvedStudioBgm = resolveEpisodeBgmForPreset(series.activeEpisode, desiredStudioPreset);
+  const resolvedStudioCleanBgmMode = desiredStudioPreset === 'fight_sfx'
+    ? 'full'
+    : (resolvedStudioBgm?.cleanBgmMode || series.activeEpisode?.cleanBgmMode || (
+        String(resolvedStudioBgm?.bgmAudioUrl || resolvedStudioBgm?.cleanBgmPath || '').toLowerCase().includes('selective_clean_bgm.wav')
+          ? 'smart'
+          : null
+      ));
+  const effectiveProxySettings = useMemo(() => ({
+    ...proxySettings,
+    separationPreset: desiredStudioPreset,
+    ...(resolvedStudioCleanBgmMode ? { cleanBgmMode: resolvedStudioCleanBgmMode } : {}),
+  }), [proxySettings, desiredStudioPreset, resolvedStudioCleanBgmMode]);
   const playbackEffectiveRenderedVideo = (
     isRenderedRatioMismatch(prevRawRendered, currentAspectRatio, { width: srcW, height: srcH }) ||
     isRenderedYoutubeTransformMismatch(prevRawRendered, voiceSettings)
@@ -677,7 +689,7 @@ export default function App() {
     playbackEffectiveRenderedVideo ? 'rendered' : 'live';
   const proxy = useProxyPreview({
     seriesId: series.seriesId, episodeId: series.episodeId, videoUrl: media.selectedVideo?.videoUrl,
-    clips: media.videoClips, segments: scriptData?.segments, settings: proxySettings,
+    clips: media.videoClips, segments: scriptData?.segments, settings: effectiveProxySettings,
     framing: scriptData?.framingOverrides, keyframes: scriptData?.framingKeyframes,
     logo: globalLogoSettings, aspectRatio: currentAspectRatio,
     active: !isHomeRoute && previewMode === 'proxy', videoRef,
@@ -1658,6 +1670,7 @@ export default function App() {
                   onChangePlaybackRate={playback.setPlaybackRate}
                   bgmAudioUrl={resolvedStudioBgm?.bgmAudioUrl || null}
                   separationPreset={desiredStudioPreset}
+                  cleanBgmMode={resolvedStudioCleanBgmMode}
                   ocrRegion={series.activeSeries?.ocrRegion || null}
                   onUpdateOcrRegion={series.updateSeriesOcrRegion}
                 />

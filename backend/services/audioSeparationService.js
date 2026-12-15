@@ -389,6 +389,21 @@ function logSeparationProgressMismatch(mismatchKey, jobScope, extra = {}) {
   console.log(formatSeparationLog('⚠️ progress-mismatch', jobScope, extra));
 }
 
+function updateSeparationProgressResult(mediaRef, patch = {}) {
+  const cleanKey = getScopedSeparationKey(mediaRef, {
+    seriesId: patch.seriesId,
+    episodeId: patch.episodeId,
+  }) || normalizeSeparationKey(mediaRef);
+  if (!cleanKey) return;
+  const existing = activeSeparationProgress.get(cleanKey) || {};
+  setSeparationProgress(cleanKey, {
+    ...existing,
+    ...patch,
+    status: 'completed',
+    progress: 100,
+  });
+}
+
 function getSeparationProgress(mediaRef, scope = {}) {
   const requestedSeriesId = scope && scope.seriesId ? String(scope.seriesId) : null;
   const requestedEpisodeId = scope && scope.episodeId ? String(scope.episodeId) : null;
@@ -1110,6 +1125,9 @@ async function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetC
           progress: 100,
           message: `🎉 FFmpeg Instant Clean BGM 100% Complete in ${processingTimeSec}s!`,
         });
+        try {
+          fs.copyFileSync(destNoVocals, path.join(targetDir, 'no_vocals_full.wav'));
+        } catch (_) {}
         try {
           fs.writeFileSync(path.join(targetDir, 'provenance.json'), JSON.stringify({
             jobId,
@@ -2182,6 +2200,7 @@ module.exports = {
   getSeparationCacheDir,
   findAnyCachedSeparationDir,
   getSeparationProgress,
+  updateSeparationProgressResult,
   getScopedSeparationKey,
   isSeparationBusy,
   getSeparationQueueLength,

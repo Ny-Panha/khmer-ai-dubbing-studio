@@ -1162,8 +1162,19 @@ function sleepWithAbort(ms, signal) {
   });
 }
 
-async function inspectSeparationConflictOnce({ videoRef, seriesId, episodeId, separationPreset, force, signal }) {
+export function isSelectiveCompletionVerified(payload) {
+  return Boolean(
+    payload &&
+    String(payload.cleanBgmMode || '').trim().toLowerCase() === 'smart' &&
+    payload.selectiveApplied === true &&
+    typeof payload.noVocalsUrl === 'string' &&
+    payload.noVocalsUrl.includes('selective_clean_bgm.wav')
+  );
+}
+
+async function inspectSeparationConflictOnce({ videoRef, seriesId, episodeId, separationPreset, cleanBgmMode = 'smart', force, signal }) {
   const matchScope = { seriesId, episodeId, separationPreset };
+  const expectsSelective = cleanBgmMode === 'smart' && separationPreset !== 'fight_sfx';
   const scopedProg = await getSeparationProgressApi(videoRef, {
     seriesId,
     episodeId,
@@ -1189,7 +1200,8 @@ async function inspectSeparationConflictOnce({ videoRef, seriesId, episodeId, se
       !force &&
       scopedProg?.status === 'completed' &&
       scopedProg?.noVocalsUrl &&
-      isSameEpisodeSeparationJob(scopedProg, matchScope)
+      isSameEpisodeSeparationJob(scopedProg, matchScope) &&
+      (!expectsSelective || isSelectiveCompletionVerified(scopedProg))
     ) {
       return { action: 'completed', progress: scopedProg };
     }
@@ -1213,13 +1225,14 @@ async function resolveSeparationConflict({
   seriesId,
   videoRef,
   separationPreset,
+  cleanBgmMode = 'smart',
   force,
   signal,
   pollIntervalMs = SEPARATION_CONFLICT_POLL_MS,
   waitTimeoutMs = SEPARATION_CONFLICT_WAIT_TIMEOUT_MS,
   onWaiting = null,
 }) {
-  const inspectParams = { videoRef, seriesId, episodeId: ep.id, separationPreset, force, signal };
+  const inspectParams = { videoRef, seriesId, episodeId: ep.id, separationPreset, cleanBgmMode, force, signal };
   const initialDecision = await inspectSeparationConflictOnce(inspectParams);
   if (initialDecision.action !== 'wait' && initialDecision.action !== 'unreachable') {
     return initialDecision;
@@ -1300,9 +1313,30 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
 
   const separationPreset = norm.separationPreset || 'turbo';
   const cleanBgmMode = norm.cleanBgmMode || 'smart';
+  const expectsSelective = cleanBgmMode === 'smart' && separationPreset !== 'fight_sfx';
   const hasDemucs = checkEpisodeHasDemucsReady(ep, null, null, separationPreset, options.cleanBgmMode ? cleanBgmMode : null);
+  let legacyStemUpgradeReason = null;
   if (hasDemucs && !norm.force) {
-    return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_demucs' });
+    const presetArt = ep?.separationArtifacts?.[separationPreset] || null;
+    const knownPureFull = presetArt?.hasPureFullStem === true;
+    if (expectsSelective && !knownPureFull) {
+      const quickStatus = await getSeparationStatusApi(videoRef, {
+        seriesId,
+        episodeId: ep.id,
+        separationPreset,
+        cleanBgmMode,
+        signal,
+      }).catch(() => null);
+      if (quickStatus?.available && quickStatus?.isLegacyStem) {
+        legacyStemUpgradeReason = quickStatus.legacyStemWarning ||
+          'Cache ចាស់គ្មាន no_vocals_full.wav (no_vocals.wav អាចជា subtitle-hybrid) — ត្រូវរត់ Demucs ឡើងវិញ ១ ដង';
+        console.warn(`[Clean BGM 🔇] ⚠️ EP${ep.episodeNumber || ep.id}: ${legacyStemUpgradeReason}`);
+      } else {
+        return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_demucs' });
+      }
+    } else {
+      return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_demucs' });
+    }
   }
   let sepJobId = `sep_${ep.id}_${separationPreset}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   try { ctx.updateTrackedJob?.({ videoRef, jobId: sepJobId }); } catch (_) {}
@@ -1339,12 +1373,18 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
           {
             time: new Date().toLocaleTimeString(),
             progress: 5,
-            message: `🎧 [EP${ep.episodeNumber || ep.id}] ចាប់ផ្ដើមបំបែកសំឡេងដើម (${presetLabel} / ${displayModel})...`,
+            message: legacyStemUpgradeReason
+              ? `⚠️ [EP${ep.episodeNumber || ep.id}] ${legacyStemUpgradeReason}`
+              : `🎧 [EP${ep.episodeNumber || ep.id}] ចាប់ផ្ដើមបំបែកសំឡេងដើម (${presetLabel} / ${displayModel})...`,
           },
         ],
-        message: separationPreset === 'ffmpeg_fast' ? '⚡ FFmpeg Instant Center-Vocal Cut...' : `${presetLabel} Stem Separation...`,
+        message: legacyStemUpgradeReason
+          ? `⚠️ Cache ចាស់ (គ្មាន no_vocals_full.wav) — កំពុងរត់ Demucs ១ ដង...`
+          : (separationPreset === 'ffmpeg_fast' ? '⚡ FFmpeg Instant Center-Vocal Cut...' : `${presetLabel} Stem Separation...`),
         model: displayModel,
         separationPreset,
+        cleanBgmMode,
+        legacyStemWarning: legacyStemUpgradeReason || null,
         isDone: false,
         isFailed: false,
       },
@@ -1414,20 +1454,31 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
             });
           }
 
-          const isDoneVerified = Boolean(
-            prog.status === 'completed' ||
-            (prog.isDone && prog.noVocalsUrl) ||
-            (pct >= 100 && prog.noVocalsUrl)
+          const isDoneVerified = expectsSelective
+            ? isSelectiveCompletionVerified(prog)
+            : Boolean(
+                prog.status === 'completed' ||
+                (prog.isDone && prog.noVocalsUrl) ||
+                (pct >= 100 && prog.noVocalsUrl)
+              );
+          const waitingForSelectivePostProcess = Boolean(
+            expectsSelective && !isDoneVerified && (prog.status === 'completed' || prog.isDone || pct >= 100)
           );
+          const displayPct = waitingForSelectivePostProcess
+            ? 99
+            : (pct > 0 ? pct : (prevEp.percent || 5));
 
           return {
             ...prev,
             demucs: {
               ...prev.demucs,
               [ep.id]: {
-                percent: pct > 0 ? pct : (prevEp.percent || 5),
+                ...prevEp,
+                percent: displayPct,
                 logs: mergedLogs.slice(-60),
-                message: prog.message || `Demucs Separation: ${pct}%`,
+                message: waitingForSelectivePostProcess
+                  ? '🎯 កំពុងផ្សំ Selective Clean BGM (រង់ចាំ post-process)...'
+                  : (prog.message || `Demucs Separation: ${pct}%`),
                 model: prog.model || options.model || 'htdemucs',
                 isDone: isDoneVerified,
                 isFailed: Boolean(prog.status === 'error' || prog.isFailed),
@@ -1503,6 +1554,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
         seriesId,
         episodeId: ep.id,
         separationPreset,
+        cleanBgmMode,
         force: norm.force,
         signal,
       });
@@ -1521,6 +1573,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
       seriesId,
       videoRef,
       separationPreset,
+      cleanBgmMode,
       force: norm.force,
       signal,
       pollIntervalMs: Number(options.conflictPollIntervalMs) > 0
@@ -1570,6 +1623,11 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
         noVocalsUrl: doneProg.noVocalsUrl,
         noVocalsPath: doneProg.noVocalsPath,
         separationPreset: doneProg.separationPreset || separationPreset,
+        cleanBgmMode: doneProg.cleanBgmMode ?? null,
+        selectiveApplied: Boolean(doneProg.selectiveApplied),
+        hasPureFullStem: doneProg.hasPureFullStem,
+        isLegacyStem: Boolean(doneProg.isLegacyStem),
+        legacyStemWarning: doneProg.legacyStemWarning || null,
         jobId: doneProg.jobId || sepJobId,
       };
     }
@@ -1605,6 +1663,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   if (!sepRes?.success || !sepRes?.noVocalsUrl) {
     let idleCount = 0;
     let unreachableCount = 0;
+    let selectivePostProcessWaitTicks = 0;
     let hadProgress = adoptedActiveJob;
 
     const tryRecoverCompletedStemFromDisk = async () => {
@@ -1613,6 +1672,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
         seriesId,
         episodeId: ep.id,
         separationPreset,
+        cleanBgmMode,
         signal,
       }).catch(() => null);
       if (
@@ -1621,11 +1681,19 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
         (!diskStatus.separationPreset || diskStatus.separationPreset === separationPreset) &&
         (!norm.force || (diskStatus.jobId && diskStatus.jobId === sepJobId))
       ) {
+        if (expectsSelective && !isSelectiveCompletionVerified(diskStatus)) {
+          return null;
+        }
         return {
           success: true,
           noVocalsUrl: diskStatus.noVocalsUrl,
           noVocalsPath: diskStatus.noVocalsPath,
           separationPreset: diskStatus.separationPreset || separationPreset,
+          cleanBgmMode: diskStatus.cleanBgmMode ?? null,
+          selectiveApplied: Boolean(diskStatus.selectiveApplied),
+          hasPureFullStem: diskStatus.hasPureFullStem,
+          isLegacyStem: Boolean(diskStatus.isLegacyStem),
+          legacyStemWarning: diskStatus.legacyStemWarning || null,
           jobId: diskStatus.jobId || null,
           recoveredFromDisk: true,
         };
@@ -1664,39 +1732,113 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
         const pct = Math.min(100, Math.max(0, Number(prog.progress || prog.percent || 0)));
         if (pct > 0) hadProgress = true;
         handleDemucsProgress(prog);
-        updateRunnerState('clean_bgm', { progress: pct });
+        updateRunnerState('clean_bgm', {
+          progress: expectsSelective && (prog.status === 'completed' || pct >= 100) && !isSelectiveCompletionVerified(prog)
+            ? 99
+            : pct,
+        });
 
-        let outputProgress = prog;
-        if (prog.status === 'completed' && !prog.noVocalsUrl) {
-          const diskStatus = await getSeparationStatusApi(videoRef, {
-            seriesId,
-            episodeId: ep.id,
-            separationPreset,
-            signal,
-          }).catch(() => null);
-          if (diskStatus?.noVocalsUrl) {
-            outputProgress = {
-              ...diskStatus,
-              ...prog,
-              noVocalsUrl: prog.noVocalsUrl || diskStatus.noVocalsUrl,
-              noVocalsPath: prog.noVocalsPath || diskStatus.noVocalsPath,
+        const progressReachedDone = Boolean(prog.status === 'completed' || prog.isDone || pct >= 100);
+        if (expectsSelective) {
+          // In Smart mode, progress-only "completed" with full no_vocals.wav is NOT done yet:
+          // wait until separation-status confirms cleanBgmMode=smart AND selectiveApplied=true AND selective_clean_bgm.wav.
+          if (isSelectiveCompletionVerified(prog)) {
+            sepRes = {
+              success: true,
+              noVocalsUrl: prog.noVocalsUrl,
+              noVocalsPath: prog.noVocalsPath,
+              separationPreset: prog.separationPreset || separationPreset,
+              cleanBgmMode: prog.cleanBgmMode ?? null,
+              selectiveApplied: Boolean(prog.selectiveApplied),
+              hasPureFullStem: prog.hasPureFullStem,
+              isLegacyStem: Boolean(prog.isLegacyStem),
+              legacyStemWarning: prog.legacyStemWarning || null,
+              jobId: prog.jobId || sepJobId,
             };
+            break;
           }
-        }
-        const isFinished = Boolean(
-          outputProgress.noVocalsUrl &&
-          (prog.status === 'completed' || prog.isDone || pct >= 100)
-        );
+          if (progressReachedDone) {
+            const diskStatus = await getSeparationStatusApi(videoRef, {
+              seriesId,
+              episodeId: ep.id,
+              separationPreset,
+              cleanBgmMode,
+              signal,
+            }).catch(() => null);
+            if (
+              diskStatus?.available &&
+              (!diskStatus.separationPreset || diskStatus.separationPreset === separationPreset) &&
+              isSelectiveCompletionVerified(diskStatus)
+            ) {
+              sepRes = {
+                success: true,
+                noVocalsUrl: diskStatus.noVocalsUrl,
+                noVocalsPath: diskStatus.noVocalsPath,
+                separationPreset: diskStatus.separationPreset || separationPreset,
+                cleanBgmMode: diskStatus.cleanBgmMode ?? null,
+                selectiveApplied: Boolean(diskStatus.selectiveApplied),
+                hasPureFullStem: diskStatus.hasPureFullStem,
+                isLegacyStem: Boolean(diskStatus.isLegacyStem),
+                legacyStemWarning: diskStatus.legacyStemWarning || null,
+                jobId: diskStatus.jobId || prog.jobId || sepJobId,
+                recoveredFromDisk: true,
+              };
+              break;
+            }
+            selectivePostProcessWaitTicks += 1;
+            const maxSelectiveWaitTicks = Number(options.selectiveWaitMaxTicks) > 0
+              ? Number(options.selectiveWaitMaxTicks)
+              : 60;
+            const selectiveWaitMs = Number(options.selectiveWaitPollMs) > 0
+              ? Number(options.selectiveWaitPollMs)
+              : 500;
+            if (selectivePostProcessWaitTicks >= maxSelectiveWaitTicks) {
+              throw new Error('Timed out waiting for Smart selective_clean_bgm.wav post-process to complete');
+            }
+            await sleepWithAbort(selectiveWaitMs, signal);
+            continue;
+          }
+        } else {
+          let outputProgress = prog;
+          if (prog.status === 'completed' && !prog.noVocalsUrl) {
+            const diskStatus = await getSeparationStatusApi(videoRef, {
+              seriesId,
+              episodeId: ep.id,
+              separationPreset,
+              cleanBgmMode,
+              signal,
+            }).catch(() => null);
+            if (diskStatus?.noVocalsUrl) {
+              outputProgress = {
+                ...diskStatus,
+                ...prog,
+                noVocalsUrl: prog.noVocalsUrl || diskStatus.noVocalsUrl,
+                noVocalsPath: prog.noVocalsPath || diskStatus.noVocalsPath,
+                cleanBgmMode: prog.cleanBgmMode ?? diskStatus.cleanBgmMode ?? null,
+                selectiveApplied: Boolean(prog.selectiveApplied ?? diskStatus.selectiveApplied),
+              };
+            }
+          }
+          const isFinished = Boolean(
+            outputProgress.noVocalsUrl &&
+            progressReachedDone
+          );
 
-        if (isFinished) {
-          sepRes = {
-            success: true,
-            noVocalsUrl: outputProgress.noVocalsUrl,
-            noVocalsPath: outputProgress.noVocalsPath,
-            separationPreset: outputProgress.separationPreset || prog.separationPreset || separationPreset,
-            jobId: outputProgress.jobId || sepJobId,
-          };
-          break;
+          if (isFinished) {
+            sepRes = {
+              success: true,
+              noVocalsUrl: outputProgress.noVocalsUrl,
+              noVocalsPath: outputProgress.noVocalsPath,
+              separationPreset: outputProgress.separationPreset || prog.separationPreset || separationPreset,
+              cleanBgmMode: outputProgress.cleanBgmMode ?? null,
+              selectiveApplied: Boolean(outputProgress.selectiveApplied),
+              hasPureFullStem: outputProgress.hasPureFullStem,
+              isLegacyStem: Boolean(outputProgress.isLegacyStem),
+              legacyStemWarning: outputProgress.legacyStemWarning || null,
+              jobId: outputProgress.jobId || sepJobId,
+            };
+            break;
+          }
         }
         if (prog.status === 'error' || prog.isFailed) {
           console.error(`[Clean BGM 🔇] ❌ EP${ep.episodeNumber || ep.id} បរាជ័យ:`, prog.error || prog.message);
@@ -1741,7 +1883,21 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   if (norm.force && sepRes.jobId && sepRes.jobId !== sepJobId) {
     throw new Error(`Separation job mismatch: expected "${sepJobId}" but got "${sepRes.jobId}"`);
   }
-  const finalCleanBgmMode = sepRes.cleanBgmMode || cleanBgmMode;
+  if (expectsSelective && !sepRes.fallbackToFull && !isSelectiveCompletionVerified(sepRes)) {
+    throw new Error(
+      `Smart Clean BGM completion requires selective_clean_bgm.wav with cleanBgmMode=smart and selectiveApplied=true (got mode=${sepRes.cleanBgmMode}, selectiveApplied=${Boolean(sepRes.selectiveApplied)}, url=${sepRes.noVocalsUrl})`
+    );
+  }
+  const finalCleanBgmMode = sepRes.cleanBgmMode || (
+    sepRes.selectiveApplied && String(sepRes.noVocalsUrl || '').includes('selective_clean_bgm.wav')
+      ? 'smart'
+      : 'full'
+  );
+  const finalSelectiveApplied = Boolean(sepRes.selectiveApplied);
+  const finalLegacyWarning = sepRes.legacyStemWarning || legacyStemUpgradeReason || null;
+  if (sepRes.legacyStemWarning) {
+    console.warn(`[Clean BGM 🔇] ⚠️ EP${ep.episodeNumber || ep.id}: ${sepRes.legacyStemWarning}`);
+  }
   if (typeof patchEpisode === 'function') {
     try {
       patchEpisode(ep.id, (prev) => ({
@@ -1759,7 +1915,10 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
             cleanBgmPath: sepRes.noVocalsPath || null,
             separationPreset,
             cleanBgmMode: finalCleanBgmMode,
-            selectiveApplied: Boolean(sepRes.selectiveApplied),
+            selectiveApplied: finalSelectiveApplied,
+            ...(sepRes.hasPureFullStem !== undefined ? { hasPureFullStem: Boolean(sepRes.hasPureFullStem) } : {}),
+            ...(sepRes.isLegacyStem !== undefined ? { isLegacyStem: Boolean(sepRes.isLegacyStem) } : {}),
+            ...(finalLegacyWarning ? { legacyStemWarning: finalLegacyWarning } : {}),
             completedAt: Date.now(),
           },
         },
@@ -1778,12 +1937,17 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
           episodeId: ep.id,
           videoPath: videoRef,
           noVocalsUrl: sepRes.noVocalsUrl,
+          separationPreset,
           cleanBgmMode: finalCleanBgmMode,
+          selectiveApplied: finalSelectiveApplied,
+          hasPureFullStem: sepRes.hasPureFullStem,
+          isLegacyStem: Boolean(sepRes.isLegacyStem),
+          legacyStemWarning: finalLegacyWarning,
         },
       }));
     } catch (_) {}
   }
-  console.log(`[Clean BGM 🔇] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់ (${separationPreset}/${finalCleanBgmMode})!`);
+  console.log(`[Clean BGM 🔇] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់ (${separationPreset}/${finalCleanBgmMode}, selective=${finalSelectiveApplied}, url=${sepRes.noVocalsUrl})!`);
   setRunnerLiveStats((prev) => ({
     ...prev,
     demucs: {
@@ -1793,13 +1957,23 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
         percent: 100,
         isDone: true,
         isFailed: false,
-        message: 'Clean BGM រួចរាល់ ១០០%',
+        cleanBgmMode: finalCleanBgmMode,
+        selectiveApplied: finalSelectiveApplied,
+        legacyStemWarning: finalLegacyWarning,
+        message: sepRes.legacyStemRerunTriggered
+          ? 'Clean BGM រួចរាល់ ១០០% (បានបង្កើត no_vocals_full.wav ថ្មី)'
+          : 'Clean BGM រួចរាល់ ១០០%',
         logs: [
           ...(prev.demucs?.[ep.id]?.logs || []),
+          ...(finalLegacyWarning ? [{
+            time: new Date().toLocaleTimeString(),
+            progress: 99,
+            message: `⚠️ ${finalLegacyWarning}`,
+          }] : []),
           {
             time: new Date().toLocaleTimeString(),
             progress: 100,
-            message: '🎉 [AudioSeparation] ✅ Clean BGM រួចរាល់ 100%!',
+            message: `🎉 [AudioSeparation] ✅ Clean BGM រួចរាល់ 100% (${finalCleanBgmMode})!`,
           },
         ],
       },

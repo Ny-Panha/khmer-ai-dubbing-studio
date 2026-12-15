@@ -263,6 +263,7 @@ async function mergeSingleEpisodeForSync(incEp, diskEp, projectsDir, seriesId = 
     generationMode: incEp.generationMode || diskEp.generationMode,
     bgmAudioUrl: resolveEpisodeAudioField(incEp.bgmAudioUrl, diskEp.bgmAudioUrl, diskEp.id, false, seriesId),
     cleanBgmPath: resolveEpisodeAudioField(incEp.cleanBgmPath, diskEp.cleanBgmPath, diskEp.id, false, seriesId),
+    cleanBgmMode: incEp.cleanBgmMode || diskEp.cleanBgmMode || null,
     isDemucsDone: Boolean(incEp.isDemucsDone || diskEp.isDemucsDone),
     hasDemucs: Boolean(incEp.hasDemucs || diskEp.hasDemucs),
     renderedVideo: renderAndSettings.resolvedRenderedVideo,

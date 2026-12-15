@@ -379,12 +379,23 @@ async function renderDubbedVideoWithDucking(options = {}) {
       }
       args.push("-i", getSafeCliPath(activeMasterAudio));
       const isSeparatedStem = Boolean(!youtubeSafeAudio && !hasCustomBgm && separatedBgAudioPath && fs.existsSync(separatedBgAudioPath));
+      const inferredStemIsSelective = Boolean(
+        isSeparatedStem &&
+        String(separatedBgAudioPath || "").toLowerCase().includes("selective_clean_bgm.wav")
+      );
+      const requestedCleanBgmMode = String(options.cleanBgmMode || "").trim().toLowerCase();
+      const effectiveCleanBgmMode = (fightSfxOnly || String(options.separationPreset || "").toLowerCase() === "fight_sfx")
+        ? "full"
+        : (requestedCleanBgmMode === "smart" || requestedCleanBgmMode === "full"
+            ? requestedCleanBgmMode
+            : (inferredStemIsSelective ? "smart" : "full"));
       const mixPolicy = resolveAudioMixPolicy({
         bgVolume,
         khmerVolume,
         youtubeSafeAudio,
         fightSfxOnly,
         separationPreset: options.separationPreset || (fightSfxOnly ? "fight_sfx" : "turbo"),
+        cleanBgmMode: effectiveCleanBgmMode,
         isSeparatedStem,
         isCustomBgm: hasCustomBgm,
         videoClips: validClips,
@@ -399,7 +410,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
           ? "volume=0.0"
           : ((spokenSegmentsForDucking.length > 0 && soundMode === "ducking")
               ? buildDynamicDuckingFilter(spokenSegmentsForDucking, duckVol, normalVol, clipsForMute)
-              : `volume=${duckVol.toFixed(3)}`)
+              : `volume=${(mixPolicy.isSelectiveSmart ? normalVol : duckVol).toFixed(3)}`)
       );
 
       if (hasCustomBgm) {
@@ -461,7 +472,9 @@ async function renderDubbedVideoWithDucking(options = {}) {
         const preFilter = (effectiveFightSfxOnly && safeBgVol > 0.005)
           ? `${buildFightSfxAudioFilter()},`
           : `${TTS_AUDIO_NORMALIZE_FILTER},`;
-        const nonSpeechWindows = (!effectiveFightSfxOnly && safeBgVol > 0.005)
+        // In Smart selective mode, selective_clean_bgm.wav already retains 100% original audio
+        // outside spoken intervals (including non-speech reactions), so do not double-mix vocals.wav.
+        const nonSpeechWindows = (!effectiveFightSfxOnly && !mixPolicy.isSelectiveSmart && safeBgVol > 0.005)
           ? extractNonSpeechVocalWindows(segments, { mutedClips: mixPolicy.effectiveMutedClips })
           : [];
         const siblingVocalsPath = nonSpeechWindows.length > 0
@@ -470,7 +483,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
         const nonSpeechGateFilter = siblingVocalsPath
           ? buildNonSpeechVocalsGateFilter(nonSpeechWindows, Math.min(1.0, Math.max(0.75, effectiveBgNormal)))
           : null;
-        console.log(`[FFmpegService] ${effectiveFightSfxOnly ? '⚔️ Mixing Demucs + Fight SFX Only' : '🎚️ Mixing Demucs separated BGM'} (duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
+        console.log(`[FFmpegService] ${effectiveFightSfxOnly ? '⚔️ Mixing Demucs + Fight SFX Only' : (mixPolicy.isSelectiveSmart ? '🎯 Mixing Smart Selective Clean BGM' : '🎚️ Mixing Demucs separated BGM')} (mode: ${mixPolicy.cleanBgmMode}, duck: ${effectiveBgDuck.toFixed(2)}, normal: ${effectiveBgNormal.toFixed(2)}) + Khmer voice (volume: ${khmerVolume.toFixed(2)})`);
         filterComplexParts.push(`[1:a]${TTS_AUDIO_NORMALIZE_FILTER},volume=${khmerVolume.toFixed(2)}[khmer_bus]`);
         if (siblingVocalsPath && nonSpeechGateFilter) {
           const vocalsInputIdx = args.reduce((acc, curr) => (curr === "-i" ? acc + 1 : acc), 0);

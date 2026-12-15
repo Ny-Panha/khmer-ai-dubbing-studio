@@ -92,6 +92,7 @@ function VideoPlayerPreview({
   onChangePlaybackRate = null,
   bgmAudioUrl = null,
   separationPreset = 'turbo',
+  cleanBgmMode = null,
   ocrRegion = null,
   onUpdateOcrRegion = null,
 }) {
@@ -189,6 +190,7 @@ function VideoPlayerPreview({
     narrationAudioSrc,
     cleanBgAudioRef,
     cleanBgAudioUrl,
+    legacyCleanBgmWarning,
     applyCleanBgGain,
     applyNarrationGain,
     syncLiveDuckingAtTime,
@@ -230,6 +232,7 @@ function VideoPlayerPreview({
     voiceSettings,
     bgmAudioUrl,
     separationPreset,
+    cleanBgmMode,
     videoClips,
     isVideoTrackMuted,
     isVoiceTrackMuted,
@@ -480,6 +483,8 @@ function VideoPlayerPreview({
     };
   }, [videoRef]);
 
+  const hasCurrentVideoSrc = Boolean(currentVideoSrc);
+
   useLayoutEffect(() => {
     const audio = cleanBgAudioRef?.current;
     if (!audio) return undefined;
@@ -540,7 +545,7 @@ function VideoPlayerPreview({
       audio.removeAttribute('src');
       audio.load();
     };
-  }, [externalBgAudioSrc, cleanBgAudioRef, videoRef]);
+  }, [externalBgAudioSrc, hasCurrentVideoSrc, cleanBgAudioRef, videoRef]);
 
   useLayoutEffect(() => {
     const narration = narrationAudioRef?.current;
@@ -1724,6 +1729,30 @@ function VideoPlayerPreview({
                 <div className="player-video-recovery-indicator" role="status" aria-live="polite">
                   <Loader2 size={20} className="animate-spin" />
                   <span>Loading video…</span>
+                </div>
+              )}
+              {!renderedVideo && legacyCleanBgmWarning && !(outdatedSegmentCount > 0 || (audioOutdated && !hasSegmentAudios && Boolean(fullAudioUrl))) && (
+                <div
+                  data-testid="player-legacy-bgm-warning"
+                  role="status"
+                  title={legacyCleanBgmWarning}
+                  style={{
+                    position: 'absolute',
+                    top: 10,
+                    left: 10,
+                    zIndex: 18,
+                    padding: '4px 10px',
+                    borderRadius: 6,
+                    background: 'rgba(120, 53, 15, 0.92)',
+                    border: '1px solid rgba(251, 191, 36, 0.55)',
+                    color: '#FEF3C7',
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    maxWidth: '80%',
+                    pointerEvents: 'none',
+                  }}
+                >
+                  ⚠️ {legacyCleanBgmWarning}
                 </div>
               )}
               {!renderedVideo && (outdatedSegmentCount > 0 || (audioOutdated && !hasSegmentAudios && Boolean(fullAudioUrl))) && (

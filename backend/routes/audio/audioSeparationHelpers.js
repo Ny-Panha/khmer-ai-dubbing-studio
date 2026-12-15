@@ -60,6 +60,32 @@ function getEpisodeCleanBgmMode(seriesId, episodeId, separationPreset = null) {
   if (!seriesId || !episodeId) return null;
   const cleanSeries = sanitizeProjectName(seriesId);
   const cleanEpisode = sanitizeEpisodeId(episodeId);
+  const presetKey = separationPreset ? String(separationPreset).trim().toLowerCase() : null;
+  const pickMode = (ep) => {
+    if (!ep || typeof ep !== "object") return null;
+    const artMode = presetKey ? ep.separationArtifacts?.[presetKey]?.cleanBgmMode : null;
+    const raw = artMode || ep.cleanBgmMode || null;
+    if (raw) return normalizeCleanBgmMode(raw, "smart");
+    const artRef = presetKey
+      ? (ep.separationArtifacts?.[presetKey]?.bgmAudioUrl || ep.separationArtifacts?.[presetKey]?.cleanBgmPath)
+      : null;
+    const epRef = artRef || ep.bgmAudioUrl || ep.cleanBgmPath || "";
+    if (String(epRef).toLowerCase().includes("selective_clean_bgm.wav")) return "smart";
+    return null;
+  };
+
+  // Read episode-data.json first (where separationArtifacts and cleanBgmMode are persisted)
+  const epDataPath = path.join(getUploadsDir(), "projects", cleanSeries, "episodes", cleanEpisode, "episode-data.json");
+  try {
+    if (fs.existsSync(epDataPath)) {
+      const epData = JSON.parse(fs.readFileSync(epDataPath, "utf8"));
+      const mode = pickMode(epData);
+      if (mode) return mode;
+    }
+  } catch {
+    // Fallback to series.json below
+  }
+
   const seriesMetaPath = path.join(getUploadsDir(), "projects", cleanSeries, "series.json");
   try {
     if (!fs.existsSync(seriesMetaPath)) return null;
@@ -67,11 +93,7 @@ function getEpisodeCleanBgmMode(seriesId, episodeId, separationPreset = null) {
     const ep = (seriesManifest?.episodes || []).find(
       (item) => sanitizeEpisodeId(item.id) === cleanEpisode || String(item.id) === String(episodeId)
     );
-    if (!ep) return null;
-    const presetKey = separationPreset ? String(separationPreset).trim().toLowerCase() : null;
-    const artMode = presetKey ? ep.separationArtifacts?.[presetKey]?.cleanBgmMode : null;
-    const raw = artMode || ep.cleanBgmMode || null;
-    return raw ? normalizeCleanBgmMode(raw, "smart") : null;
+    return pickMode(ep);
   } catch {
     return null;
   }
@@ -179,6 +201,13 @@ async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, no
   const intervalCount = Number.isFinite(Number(extra.intervalCount ?? sepRes?.intervalCount))
     ? Number(extra.intervalCount ?? sepRes?.intervalCount)
     : null;
+  const hasPureFullStem = extra.hasPureFullStem !== undefined
+    ? Boolean(extra.hasPureFullStem)
+    : (sepRes?.hasPureFullStem !== undefined ? Boolean(sepRes.hasPureFullStem) : undefined);
+  const isLegacyStem = extra.isLegacyStem !== undefined
+    ? Boolean(extra.isLegacyStem)
+    : (sepRes?.isLegacyStem !== undefined ? Boolean(sepRes.isLegacyStem) : undefined);
+  const legacyStemWarning = extra.legacyStemWarning || sepRes?.legacyStemWarning || null;
 
   let persistedOk = false;
   await withSeriesMetadataLock(cleanPSeries, async () => {
@@ -195,6 +224,9 @@ async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, no
         jobId: sepRes.jobId || fallbackJobId || null,
         ...(resolvedCleanBgmMode ? { cleanBgmMode: resolvedCleanBgmMode } : {}),
         selectiveApplied,
+        ...(hasPureFullStem !== undefined ? { hasPureFullStem } : {}),
+        ...(isLegacyStem !== undefined ? { isLegacyStem } : {}),
+        ...(legacyStemWarning ? { legacyStemWarning } : {}),
         ...(intervalCount !== null ? { selectiveIntervalCount: intervalCount } : {}),
         updatedAt: Date.now(),
       };

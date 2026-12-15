@@ -7,11 +7,12 @@ const {
   SELECTIVE_CLEAN_BGM_FILENAME,
   SELECTIVE_CLEAN_BGM_META_FILENAME,
   SELECTIVE_CLEAN_BGM_VERSION,
+  LEGACY_SUBTITLE_HYBRID_STEM_WARNING,
   normalizeCleanBgmMode,
   mergeAndPadSelectiveIntervals,
   computeSelectiveIntervalsHash,
   readSelectiveMeta,
-  resolveFullNoVocalsStemPath,
+  inspectCachedFullStem,
   synthesizeSelectiveCleanBgm,
 } = require("../../services/selectiveCleanBgmService");
 const { getUploadsDir, configureLongRunningSocket, firstTruthy } = require("./audioHelpers");
@@ -99,17 +100,37 @@ async function handleSeparationStatus(req, res) {
       ? "full"
       : normalizeCleanBgmMode(cleanBgmMode || persistedMode || "smart", "smart");
     const selectivePath = path.join(found.cacheDir, SELECTIVE_CLEAN_BGM_FILENAME);
-    const fullStemPath = resolveFullNoVocalsStemPath(found.cacheDir, baseNoVocalsPath);
+    const stemInfo = inspectCachedFullStem(found.cacheDir, baseNoVocalsPath);
     const hasSelectiveBgm = fs.existsSync(selectivePath) && fs.statSync(selectivePath).size > 44;
+    const selectiveMeta = hasSelectiveBgm ? readSelectiveMeta(path.join(found.cacheDir, SELECTIVE_CLEAN_BGM_META_FILENAME)) : null;
 
     let activeBgmPath = baseNoVocalsPath;
     let activeMode = "full";
+    let selectiveApplied = false;
     if (desiredMode === "smart" && hasSelectiveBgm) {
       activeBgmPath = selectivePath;
       activeMode = "smart";
-    } else if (desiredMode === "full" && fullStemPath) {
-      activeBgmPath = fullStemPath;
+      selectiveApplied = true;
+    } else if (desiredMode === "full") {
+      // Use genuine no_vocals_full.wav when available; otherwise serve legacy no_vocals.wav with explicit legacy flags
+      activeBgmPath = stemInfo.hasPureFullStem ? stemInfo.pureFullStemPath : baseNoVocalsPath;
       activeMode = "full";
+      selectiveApplied = false;
+    }
+
+    const selectiveBuiltFromPure = Boolean(
+      hasSelectiveBgm && selectiveMeta?.sourceStemKind === "no_vocals_full"
+    );
+    const isLegacyStem = effectivePreset === "fight_sfx"
+      ? false
+      : (!stemInfo.hasPureFullStem || (selectiveApplied && !selectiveBuiltFromPure));
+    const legacyStemWarning = isLegacyStem
+      ? (stemInfo.warning || LEGACY_SUBTITLE_HYBRID_STEM_WARNING)
+      : null;
+    if (isLegacyStem) {
+      console.warn(
+        `[AudioSeparation] ⚠️ separation-status legacy cache (${videoScope.seriesId || "unknown"}/${videoScope.episodeId || "unknown"}, preset=${effectivePreset}): no_vocals_full.wav missing — existing no_vocals.wav may be subtitle-hybrid.`
+      );
     }
 
     const stemMakeup = typeof measureQuietStemMakeupFilter === "function"
@@ -126,7 +147,13 @@ async function handleSeparationStatus(req, res) {
       cacheModelKey: found.modelKey,
       separationPreset: effectivePreset,
       cleanBgmMode: activeMode,
+      selectiveApplied,
       hasSelectiveBgm,
+      hasPureFullStem: stemInfo.hasPureFullStem,
+      isLegacyStem,
+      needsDemucsRerun: isLegacyStem,
+      sourceStemKind: stemInfo.stemKind,
+      legacyStemWarning,
       jobId: readProvenanceJobId(found.cacheDir),
       stemMakeupGain: stemMakeup.gain,
       stemMakeupBoostDb: stemMakeup.boostDb,
@@ -237,6 +264,8 @@ function isSelectiveCacheUpToDate(cacheDir, inputVideoPath, stemPath, speechInte
   if (!fs.existsSync(selectivePath)) return false;
   const meta = readSelectiveMeta(metaPath);
   if (!meta || meta.version !== SELECTIVE_CLEAN_BGM_VERSION) return false;
+  const expectedStemKind = path.basename(stemPath) === "no_vocals_full.wav" ? "no_vocals_full" : "legacy_no_vocals";
+  if ((meta.sourceStemKind || "legacy_no_vocals") !== expectedStemKind) return false;
   try {
     const merged = mergeAndPadSelectiveIntervals(speechIntervals);
     if (merged.length === 0) return false;
@@ -264,25 +293,36 @@ async function applyCleanBgmModePostProcess({
 }) {
   const baseNoVocalsPath = sepRes.noVocalsPath;
   const cacheDir = path.dirname(baseNoVocalsPath);
-  const fullStemPath = resolveFullNoVocalsStemPath(cacheDir, baseNoVocalsPath) || baseNoVocalsPath;
+  const stemInfo = inspectCachedFullStem(cacheDir, baseNoVocalsPath);
+  const effectiveStemPath = stemInfo.hasPureFullStem ? stemInfo.pureFullStemPath : baseNoVocalsPath;
 
   if (resolvedPreset === "fight_sfx" || requestedMode === "full") {
+    const isLegacyFull = resolvedPreset !== "fight_sfx" && !stemInfo.hasPureFullStem;
     return {
-      finalPath: fullStemPath,
+      finalPath: resolvedPreset === "fight_sfx" ? baseNoVocalsPath : effectiveStemPath,
       cleanBgmMode: "full",
       selectiveApplied: false,
+      hasPureFullStem: stemInfo.hasPureFullStem,
+      isLegacyStem: isLegacyFull,
+      sourceStemKind: stemInfo.stemKind,
+      legacyStemWarning: isLegacyFull ? (stemInfo.warning || LEGACY_SUBTITLE_HYBRID_STEM_WARNING) : null,
       intervalCount: 0,
       spokenSeconds: 0,
       remixTimeSec: 0,
-      cacheBust: fullStemPath !== baseNoVocalsPath,
+      cacheBust: stemInfo.hasPureFullStem && effectiveStemPath !== baseNoVocalsPath,
     };
   }
 
   if (!Array.isArray(speechIntervals) || speechIntervals.length === 0) {
     return {
-      finalPath: baseNoVocalsPath,
+      finalPath: effectiveStemPath,
       cleanBgmMode: "full",
       selectiveApplied: false,
+      fallbackToFull: true,
+      hasPureFullStem: stemInfo.hasPureFullStem,
+      isLegacyStem: !stemInfo.hasPureFullStem,
+      sourceStemKind: stemInfo.stemKind,
+      legacyStemWarning: !stemInfo.hasPureFullStem ? (stemInfo.warning || LEGACY_SUBTITLE_HYBRID_STEM_WARNING) : null,
       intervalCount: 0,
       spokenSeconds: 0,
       remixTimeSec: 0,
@@ -292,7 +332,7 @@ async function applyCleanBgmModePostProcess({
 
   const selectiveRes = await synthesizeSelectiveCleanBgm({
     originalAudioPath: inputVideoPath,
-    noVocalsPath: fullStemPath,
+    noVocalsPath: effectiveStemPath,
     outputPath: path.join(cacheDir, SELECTIVE_CLEAN_BGM_FILENAME),
     speechIntervals,
     force: Boolean(forceRemix),
@@ -302,6 +342,11 @@ async function applyCleanBgmModePostProcess({
     finalPath: selectiveRes.outputPath,
     cleanBgmMode: selectiveRes.mode,
     selectiveApplied: Boolean(selectiveRes.selectiveApplied),
+    fallbackToFull: Boolean(selectiveRes.fallbackToFull),
+    hasPureFullStem: stemInfo.hasPureFullStem,
+    isLegacyStem: !stemInfo.hasPureFullStem,
+    sourceStemKind: selectiveRes.sourceStemKind || stemInfo.stemKind,
+    legacyStemWarning: !stemInfo.hasPureFullStem ? (stemInfo.warning || LEGACY_SUBTITLE_HYBRID_STEM_WARNING) : null,
     intervalCount: selectiveRes.intervalCount || 0,
     spokenSeconds: selectiveRes.spokenSeconds || 0,
     remixTimeSec: selectiveRes.processingTimeSec || 0,
@@ -322,6 +367,12 @@ function resolveSeparationSuccessPayload(sepRes, resolvedPreset, noVocalsUrl, fa
     processingTimeSec: extra.processingTimeSec ?? sepRes.processingTimeSec,
     cleanBgmMode: extra.cleanBgmMode || "full",
     selectiveApplied: Boolean(extra.selectiveApplied),
+    fallbackToFull: Boolean(extra.fallbackToFull),
+    hasPureFullStem: extra.hasPureFullStem !== undefined ? Boolean(extra.hasPureFullStem) : undefined,
+    isLegacyStem: Boolean(extra.isLegacyStem),
+    sourceStemKind: extra.sourceStemKind || null,
+    legacyStemRerunTriggered: Boolean(extra.legacyStemRerunTriggered),
+    legacyStemWarning: extra.legacyStemWarning || null,
     intervalCount: extra.intervalCount || 0,
     spokenSeconds: extra.spokenSeconds || 0,
   };
@@ -371,7 +422,12 @@ async function handleSeparateAudio(req, res) {
       return res.status(400).json({ success: false, error: intervalError.message });
     }
 
-    // Fast 1-2s selective/full remix path when Demucs stems are already cached on disk
+    // Fast 1-2s selective/full remix path when Demucs stems are already cached on disk.
+    // STRICT GUARD: When Smart mode is requested and only legacy `no_vocals.wav` exists (no `no_vocals_full.wav`),
+    // log a clear warning and force ONE Demucs re-run to build a pure `no_vocals_full.wav` stem instead of
+    // silently treating legacy subtitle-hybrid `no_vocals.wav` as a pure full stem.
+    let legacyStemRerunTriggered = false;
+    let legacyStemWarningForResponse = null;
     if (!forceDemucs && separationPreset !== "fight_sfx") {
       const cachedCandidate = findCachedSeparationCandidate(inputVideoPath, separationPreset, videoScope);
       const cachedValid = cachedCandidate?.cacheDir && (
@@ -380,51 +436,75 @@ async function handleSeparateAudio(req, res) {
           : fs.existsSync(path.join(cachedCandidate.cacheDir, "no_vocals.wav"))
       );
       if (cachedValid) {
-        const stemPath = resolveFullNoVocalsStemPath(cachedCandidate.cacheDir);
+        const stemInfo = inspectCachedFullStem(cachedCandidate.cacheDir);
         const persistedMode = getEpisodeCleanBgmMode(pSeriesId, pEpisodeId, separationPreset);
         const hasIntervals = Array.isArray(speechIntervals) && speechIntervals.length > 0;
-        const canServeFastRemix = Boolean(
-          stemPath && (
-            !force ||
-            remixOnly ||
-            (requestedMode === "smart" && hasIntervals && !isSelectiveCacheUpToDate(cachedCandidate.cacheDir, inputVideoPath, stemPath, speechIntervals)) ||
-            (requestedMode === "full" && persistedMode !== "full" && fs.existsSync(path.join(cachedCandidate.cacheDir, "no_vocals_full.wav")))
-          )
-        );
-        if (canServeFastRemix) {
-          const fakeSepRes = {
-            noVocalsPath: path.join(cachedCandidate.cacheDir, "no_vocals.wav"),
-            isCached: true,
-            model: cachedCandidate.modelKey || "htdemucs",
-            cacheModelKey: cachedCandidate.modelKey || null,
-            separationPreset: firstTruthy(cachedCandidate.separationPreset, separationPreset, "turbo"),
-            jobId: jobId || readProvenanceJobId(cachedCandidate.cacheDir),
-            processingTimeSec: 0,
-          };
-          const post = await applyCleanBgmModePostProcess({
-            inputVideoPath,
-            sepRes: fakeSepRes,
-            resolvedPreset: fakeSepRes.separationPreset,
-            requestedMode,
-            speechIntervals,
-            forceRemix: Boolean(force || remixOnly),
-          });
-          const finalUrl = formatUploadMediaUrl(post.finalPath, { cacheBust: post.cacheBust || Boolean(force) });
-          await persistCleanBgmMetadata(
-            pSeriesId,
-            pEpisodeId,
-            fakeSepRes.separationPreset,
-            finalUrl,
-            { ...fakeSepRes, noVocalsPath: post.finalPath },
-            fakeSepRes.jobId,
-            post
+
+        if (requestedMode === "smart" && !stemInfo.hasPureFullStem) {
+          legacyStemRerunTriggered = true;
+          legacyStemWarningForResponse = stemInfo.warning || LEGACY_SUBTITLE_HYBRID_STEM_WARNING;
+          console.warn(
+            `[AudioSeparation] ⚠️ Legacy cache detected for ${pSeriesId || "unknown"}/${pEpisodeId || "unknown"} (${cachedCandidate.cacheDir}): no_vocals_full.wav is missing (no_vocals.wav may be subtitle-hybrid). Forcing one Demucs re-run to build pure no_vocals_full.wav before Smart selective mix.`
           );
-          return res.json(
-            resolveSeparationSuccessPayload(fakeSepRes, fakeSepRes.separationPreset, finalUrl, fakeSepRes.jobId, {
-              ...post,
-              processingTimeSec: post.remixTimeSec,
-            })
+        } else {
+          const stemPath = stemInfo.hasPureFullStem
+            ? stemInfo.pureFullStemPath
+            : stemInfo.legacyStemPath;
+          const canServeFastRemix = Boolean(
+            stemPath && (
+              (requestedMode === "smart" && stemInfo.hasPureFullStem && (
+                !force ||
+                remixOnly ||
+                persistedMode !== "smart" ||
+                (hasIntervals && !isSelectiveCacheUpToDate(cachedCandidate.cacheDir, inputVideoPath, stemPath, speechIntervals))
+              )) ||
+              (requestedMode === "full" && (
+                !force ||
+                remixOnly ||
+                (persistedMode !== "full" && stemInfo.hasPureFullStem)
+              ))
+            )
           );
+          if (canServeFastRemix) {
+            if (requestedMode === "full" && !stemInfo.hasPureFullStem) {
+              console.warn(
+                `[AudioSeparation] ⚠️ Serving legacy no_vocals.wav for Full mode on ${pSeriesId || "unknown"}/${pEpisodeId || "unknown"} (no_vocals_full.wav missing; run Force Demucs to upgrade).`
+              );
+            }
+            const fakeSepRes = {
+              noVocalsPath: path.join(cachedCandidate.cacheDir, "no_vocals.wav"),
+              isCached: true,
+              model: cachedCandidate.modelKey || "htdemucs",
+              cacheModelKey: cachedCandidate.modelKey || null,
+              separationPreset: firstTruthy(cachedCandidate.separationPreset, separationPreset, "turbo"),
+              jobId: jobId || readProvenanceJobId(cachedCandidate.cacheDir),
+              processingTimeSec: 0,
+            };
+            const post = await applyCleanBgmModePostProcess({
+              inputVideoPath,
+              sepRes: fakeSepRes,
+              resolvedPreset: fakeSepRes.separationPreset,
+              requestedMode,
+              speechIntervals,
+              forceRemix: Boolean(force || remixOnly),
+            });
+            const finalUrl = formatUploadMediaUrl(post.finalPath, { cacheBust: true });
+            await persistCleanBgmMetadata(
+              pSeriesId,
+              pEpisodeId,
+              fakeSepRes.separationPreset,
+              finalUrl,
+              { ...fakeSepRes, noVocalsPath: post.finalPath },
+              fakeSepRes.jobId,
+              post
+            );
+            return res.json(
+              resolveSeparationSuccessPayload(fakeSepRes, fakeSepRes.separationPreset, finalUrl, fakeSepRes.jobId, {
+                ...post,
+                processingTimeSec: post.remixTimeSec,
+              })
+            );
+          }
         }
       }
     }
@@ -437,6 +517,9 @@ async function handleSeparateAudio(req, res) {
     streamStarted = true;
 
     const sepOptions = buildSeparationOptions(inputVideoPath, req.body, speechIntervals);
+    if (legacyStemRerunTriggered || forceDemucs) {
+      sepOptions.force = true;
+    }
     const sepRes = await audioSeparationService.separateAudio(sepOptions);
     stopHeartbeat();
 
@@ -447,17 +530,36 @@ async function handleSeparateAudio(req, res) {
       resolvedPreset,
       requestedMode,
       speechIntervals,
-      forceRemix: Boolean(force),
+      forceRemix: Boolean(force || legacyStemRerunTriggered),
     });
-    const noVocalsUrl = formatUploadMediaUrl(post.finalPath, { cacheBust: post.cacheBust });
+    const noVocalsUrl = formatUploadMediaUrl(post.finalPath, { cacheBust: true });
     const persistedSepRes = { ...sepRes, noVocalsPath: post.finalPath };
-    await persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, noVocalsUrl, persistedSepRes, sepOptions.jobId, post);
+    const finalPostMeta = {
+      ...post,
+      legacyStemRerunTriggered,
+      legacyStemWarning: post.legacyStemWarning || (legacyStemRerunTriggered ? legacyStemWarningForResponse : null),
+    };
+    await persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, noVocalsUrl, persistedSepRes, sepOptions.jobId, finalPostMeta);
+    if (typeof audioSeparationService.updateSeparationProgressResult === "function") {
+      audioSeparationService.updateSeparationProgressResult(inputVideoPath, {
+        seriesId: pSeriesId,
+        episodeId: pEpisodeId,
+        jobId: firstTruthy(sepRes.jobId, sepOptions.jobId),
+        separationPreset: resolvedPreset,
+        noVocalsPath: post.finalPath,
+        cleanBgmMode: post.cleanBgmMode,
+        selectiveApplied: Boolean(post.selectiveApplied),
+        hasPureFullStem: Boolean(post.hasPureFullStem),
+        isLegacyStem: Boolean(post.isLegacyStem),
+        legacyStemWarning: finalPostMeta.legacyStemWarning,
+      });
+    }
 
     if (!res.writableEnded && !res.destroyed) {
       return res.end(
         JSON.stringify(
           resolveSeparationSuccessPayload(persistedSepRes, resolvedPreset, noVocalsUrl, sepOptions.jobId, {
-            ...post,
+            ...finalPostMeta,
             processingTimeSec: Number(((sepRes.processingTimeSec || 0) + (post.remixTimeSec || 0)).toFixed(2)),
           })
         )
@@ -513,6 +615,11 @@ function resolveSeparationProgressPayload(progressData, scopedView) {
     logs: data.logs,
     noVocalsUrl: resolveNoVocalsUrlIfExists(data.noVocalsPath),
     noVocalsPath: data.noVocalsPath,
+    cleanBgmMode: data.cleanBgmMode || null,
+    selectiveApplied: Boolean(data.selectiveApplied),
+    hasPureFullStem: data.hasPureFullStem !== undefined ? Boolean(data.hasPureFullStem) : undefined,
+    isLegacyStem: Boolean(data.isLegacyStem),
+    legacyStemWarning: data.legacyStemWarning || null,
     activeMedia: resolveActiveMediaForProgress(progressData, scopedView),
     seriesId: data.seriesId,
     episodeId: data.episodeId,

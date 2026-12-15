@@ -286,10 +286,23 @@ function request(seriesId, episodeId, snapshot) {
     } catch { /* skip individual missing audio cleanly without aborting proxy */ }
   }
   const silentSegments = segments.filter(v => !audible(v));
+  const effectiveCleanBgmMode = effectiveFightSfxOnly
+    ? 'full'
+    : (
+        String(
+          settings?.cleanBgmMode ||
+          ep?.separationArtifacts?.[effectiveSeparationPreset]?.cleanBgmMode ||
+          ep?.cleanBgmMode ||
+          (String(stem || '').toLowerCase().includes('selective_clean_bgm.wav') ? 'smart' : 'full')
+        ).trim().toLowerCase() === 'smart'
+          ? 'smart'
+          : 'full'
+      );
   const resolvedSettings = {
     ...settings,
     separationPreset: effectiveSeparationPreset,
     fightSfxOnly: effectiveFightSfxOnly,
+    cleanBgmMode: effectiveCleanBgmMode,
   };
   const input = { source, stem, clips, voices, settings: resolvedSettings, editSignature: snapshot.editSignature };
   if (silentSegments.length) input.silentSegments = silentSegments;
@@ -297,8 +310,8 @@ function request(seriesId, episodeId, snapshot) {
   const signature = fingerprint(files);
   const demucsModeTag = customBgmRef
     ? 'custombgm'
-    : (stem ? effectiveSeparationPreset : 'orig');
-  const cacheVersion = settings.youtubeSafeAudio ? 'proxy-6-ytsafe' : `proxy-6-${demucsModeTag}`;
+    : (stem ? `${effectiveSeparationPreset}-${effectiveCleanBgmMode}` : 'orig');
+  const cacheVersion = settings.youtubeSafeAudio ? 'proxy-7-ytsafe' : `proxy-7-${demucsModeTag}`;
   const id = crypto.createHash('sha256').update(cacheVersion).update(JSON.stringify(input)).update(signature).digest('hex');
   const existing = latest.get(dir);
 

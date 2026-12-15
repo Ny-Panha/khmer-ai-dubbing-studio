@@ -340,6 +340,24 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
     resolvedBgmPath = null;
     resolvedBgmPreset = null;
   }
+  const inferredBatchCleanBgmMode = Boolean(
+    resolvedBgmPath && String(resolvedBgmPath).toLowerCase().includes("selective_clean_bgm.wav")
+  )
+    ? "smart"
+    : "full";
+  const resolvedBgmCleanMode = (targetPreset === "fight_sfx")
+    ? "full"
+    : (
+        String(
+          override?.cleanBgmMode ||
+          exportOptions?.cleanBgmMode ||
+          presetArt?.cleanBgmMode ||
+          ep.cleanBgmMode ||
+          inferredBatchCleanBgmMode
+        ).trim().toLowerCase() === "smart"
+          ? "smart"
+          : "full"
+      );
 
   return {
     episodeId: ep.id,
@@ -354,6 +372,7 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
     videoClips: Array.isArray(override?.videoClips) ? override.videoClips : (ep.videoClips || []),
     separatedBgAudioPath: resolvedBgmPath,
     separatedBgPreset: resolvedBgmPreset,
+    separatedBgCleanBgmMode: resolvedBgmPath ? resolvedBgmCleanMode : "full",
     videoMetaWidth: Number(ep.metadata?.width || ep.video?.width) || 0,
     videoMetaHeight: Number(ep.metadata?.height || ep.video?.height) || 0,
     durationSec: Number(ep.duration || ep.metadata?.durationSec || ep.video?.durationSec) || 0,
@@ -834,6 +853,8 @@ async function runBatchExportWorker({
         JSON.stringify({
           masterSig: epPlan.rawEpisode.masterAudioSignature || null,
           scriptUpdatedAt: epPlan.rawEpisode.scriptData?.updatedAt || null,
+          bgmPath: epPlan.separatedBgAudioPath || null,
+          cleanBgmMode: epPlan.separatedBgCleanBgmMode || null,
           segs: (epPlan.preparedSegments || []).map((s) => ({
             id: s.id ?? s.segmentId ?? null,
             st: Number(s.audioStartSec ?? s.startSec ?? 0),
@@ -946,6 +967,7 @@ async function runBatchExportWorker({
           separatedBgAudioPath: hasPreSeparatedBgm ? epPlan.separatedBgAudioPath : null,
           fightSfxOnly: epPlan.hasVoice && !youtubeSafeAudio ? Boolean(fightSfxOnly || targetPreset === 'fight_sfx') : false,
           separationPreset: targetPreset,
+          cleanBgmMode: hasPreSeparatedBgm ? (epPlan.separatedBgCleanBgmMode || 'full') : 'full',
           bgVolume: effectiveBgVolume,
           khmerVolume: effectiveKhmerVolume,
           burnSubtitles: epPlan.hasVoice ? burnSubtitles : false,

@@ -192,19 +192,29 @@ function mergeServerSummarySeriesList(prevList, incomingList) {
           Boolean(srvEp.audioOutdated) === Boolean(prevEp.audioOutdated) &&
           Boolean(srvEp.autoFitted) === Boolean(prevEp.autoFitted) &&
           Boolean(srvEp.isDemucsDone) === Boolean(prevEp.isDemucsDone) &&
-          Boolean(srvEp.renderedVideo) === Boolean(prevEp.renderedVideo);
+          Boolean(srvEp.renderedVideo) === Boolean(prevEp.renderedVideo) &&
+          (srvEp.cleanBgmMode || null) === (prevEp.cleanBgmMode || null) &&
+          (srvEp.separationPreset || null) === (prevEp.separationPreset || null);
         const srvClipsAt = Number(srvEp.videoClipsUpdatedAt || 0);
         const prevClipsAt = Number(prevEp.videoClipsUpdatedAt || 0);
         const missingLocalClips = Boolean(
           srvEp.hasVideoClips && (!Array.isArray(prevEp.videoClips) || prevEp.videoClips.length === 0)
         );
-        if (sameFlags && !missingLocalClips && srvClipsAt <= prevClipsAt && srvMod <= prevMod && srvScriptAt <= prevScriptAt && srvSegs === prevSegs) {
+        const missingLocalVideo = Boolean(
+          srvEp.hasVideo && !(prevEp.video?.videoUrl || prevEp.videoUrl || prevEp.videoFile || prevEp.video?.videoId)
+        );
+        const missingLocalBgm = Boolean(
+          (srvEp.isDemucsDone || srvEp.hasDemucs) && !prevEp.bgmAudioUrl
+        );
+        if (sameFlags && !missingLocalClips && !missingLocalVideo && !missingLocalBgm && srvClipsAt <= prevClipsAt && srvMod <= prevMod && srvScriptAt <= prevScriptAt && srvSegs === prevSegs) {
           return {
             ...prevEp,
             status: srvEp.status || prevEp.status,
             title: srvEp.title || prevEp.title,
             displayTitle: srvEp.displayTitle || prevEp.displayTitle,
             separationPreset: srvEp.separationPreset || prevEp.separationPreset,
+            cleanBgmMode: srvEp.cleanBgmMode || prevEp.cleanBgmMode,
+            bgmAudioUrl: prevEp.bgmAudioUrl || srvEp.bgmAudioUrl || null,
             separationPresetsReady: Array.isArray(srvEp.separationPresetsReady)
               ? srvEp.separationPresetsReady
               : (srvEp.isDemucsDone ? prevEp.separationPresetsReady : []),
@@ -270,6 +280,17 @@ function isLocalPlaceholderEpisode(ep) {
     Number(ep.scriptData?.totalSegments || ep.totalSegments || 0) > 0
   );
   return !hasAnyMedia && (ep.status === 'idle' || !ep.status);
+}
+
+function needsFullEpisodeHydration(ep) {
+  if (!ep || isLocalPlaceholderEpisode(ep)) return false;
+  if (ep.isSummary || !Array.isArray(ep.scriptData?.segments)) return true;
+  const hasPlayableVideoRef = Boolean(
+    ep.video?.videoUrl || ep.videoUrl || ep.videoFile || ep.video?.videoId
+  );
+  if (ep.hasVideo && !hasPlayableVideoRef) return true;
+  if ((ep.isDemucsDone || ep.hasDemucs) && !ep.bgmAudioUrl) return true;
+  return false;
 }
 
 async function fetchEpisode(seriesId, episodeId, signal, priority, previous) {
@@ -464,13 +485,14 @@ export function useSeriesManager({
     }
 
     if (cb.setSelectedVideo) {
+      const topVideoUrl = ep.videoUrl || ep.videoFile || null;
       const resolvedVid = ep.video ? {
         ...ep.video,
-        videoUrl: ep.video.videoUrl || ep.videoFile || (ep.video.videoId ? (ep.video.videoId.startsWith('/') ? ep.video.videoId : `/uploads/${ep.video.videoId}`) : null),
-      } : (ep.videoFile ? {
+        videoUrl: ep.video.videoUrl || topVideoUrl || (ep.video.videoId ? (ep.video.videoId.startsWith('/') ? ep.video.videoId : `/uploads/${ep.video.videoId}`) : null),
+      } : (topVideoUrl ? {
         videoId: ep.id,
         fileName: ep.originalFilename || ep.title,
-        videoUrl: ep.videoFile,
+        videoUrl: topVideoUrl,
         videoPath: ep.sourceVideoPath,
       } : null);
       cb.setSelectedVideo(resolvedVid);
@@ -624,7 +646,7 @@ export function useSeriesManager({
     // Auto-align left workflow tab to the episode's actual stage:
     // If episode has no video yet, automatically open Step 1 (media) so user can import video directly!
     if (cb.setLeftTab && !options.preserveTab) {
-      if (!ep.video?.videoId && !ep.video?.videoUrl) {
+      if (!ep.video?.videoId && !ep.video?.videoUrl && !ep.videoUrl && !ep.videoFile) {
         cb.setLeftTab('media');
       } else if (ep.scriptData?.segments?.length > 0) {
         cb.setLeftTab('subtitles');
@@ -712,7 +734,7 @@ export function useSeriesManager({
                 !targetEp.video;
               const isLocalPlaceholderEp = isLocalPlaceholderSeries || isLocalPlaceholderEpisode(targetEp);
               const needGlossary = !isLocalPlaceholderSeries && (!Array.isArray(targetSeries.glossary?.characters) || targetSeries.glossary.characters.length === 0);
-              const needFullEp = !isLocalPlaceholderEp && Boolean(targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments));
+              const needFullEp = needsFullEpisodeHydration(targetEp);
               if (needGlossary || needFullEp) {
                 const [seriesSumRes, fullEp] = await Promise.all([
                   needGlossary
@@ -802,7 +824,7 @@ export function useSeriesManager({
             if (targetSeries && targetEp) {
               try {
                 const needGlossary = !Array.isArray(targetSeries.glossary?.characters) || targetSeries.glossary.characters.length === 0;
-                const needFullEp = !isLocalPlaceholderEpisode(targetEp) && Boolean(targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments));
+                const needFullEp = needsFullEpisodeHydration(targetEp);
                 const [seriesSumRes, fullEp] = await Promise.all([
                   needGlossary
                     ? fetch(`/api/series/${encodeURIComponent(targetSeries.id)}?summary=1&includeGlossary=1`).then((r) => r.json()).catch(() => null)
@@ -1040,7 +1062,8 @@ export function useSeriesManager({
         // Initial series hydration already supplied full data. Only compare fields used by the workspace.
         const fields = ['scriptData', 'video', 'metadata', 'duration', 'videoClips', 'videoClipsUpdatedAt',
           'fullAudioUrl', 'fullAudioPath', 'audioGenerated', 'audioOutdated', 'speakerRegistry',
-          'voiceSettings', 'videoEditSettings', 'renderedVideo', 'bgmAudioUrl', 'videoFile', 'sourceVideoPath'];
+          'voiceSettings', 'videoEditSettings', 'renderedVideo', 'bgmAudioUrl', 'cleanBgmMode',
+          'separationPreset', 'separationArtifacts', 'videoFile', 'sourceVideoPath'];
         if (prepared.complete && fields.every((key) => JSON.stringify(mergedEpFromServer[key]) === JSON.stringify(cached[key]))) {
           if (episodeEtags.has(ep)) episodeEtags.set(cached, episodeEtags.get(ep));
           return;
@@ -1248,7 +1271,7 @@ export function useSeriesManager({
         if (prefetchedEp && String(targetEp.id) === String(optimisticEpId)) {
           targetEp = { ...prefetchedEp, isSummary: false };
           didHydrateFreshEp = true;
-        } else if (!isLocalPlaceholderEpisode(targetEp) && (targetEp.isSummary || !Array.isArray(targetEp.scriptData?.segments))) {
+        } else if (needsFullEpisodeHydration(targetEp)) {
           try {
             const fullEp = await fetchEpisode(targetSeries.id, targetEp.id, switchController.signal, 'high', targetEp);
             if (switchSeriesSeqRef.current !== currentSeq || switchController.signal.aborted) return;

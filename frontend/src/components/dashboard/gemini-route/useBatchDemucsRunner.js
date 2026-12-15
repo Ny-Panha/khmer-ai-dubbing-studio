@@ -101,6 +101,7 @@ export function useBatchDemucsRunner({
   const recordDemucsEpisodeSuccess = (ep, sepResult) => {
     ep.bgmAudioUrl = sepResult.noVocalsUrl;
     ep.cleanBgmPath = sepResult.noVocalsPath;
+    if (sepResult.cleanBgmMode) ep.cleanBgmMode = sepResult.cleanBgmMode;
     ep.isDemucsDone = true;
     ep.hasDemucs = true;
     setCompletedDemucsEpIds((prev) => new Set([...prev, ep.id]));
@@ -109,9 +110,13 @@ export function useBatchDemucsRunner({
       [ep.id]: {
         percent: 100,
         isDone: true,
+        cleanBgmMode: sepResult.cleanBgmMode || null,
+        selectiveApplied: Boolean(sepResult.selectiveApplied),
+        legacyStemWarning: sepResult.legacyStemWarning || null,
         message: 'Clean BGM រួចរាល់ ១០០%',
         logs: [
           ...((prev[ep.id] && prev[ep.id].logs) || []),
+          ...(sepResult.legacyStemWarning ? [{ time: new Date().toLocaleTimeString(), progress: 99, message: `⚠️ ${sepResult.legacyStemWarning}` }] : []),
           { time: new Date().toLocaleTimeString(), progress: 100, message: '✅ បំបែកសំឡេងដើម (Clean BGM) សម្រេចជោគជ័យ ១០០%!' },
         ],
       },
@@ -168,6 +173,8 @@ export function useBatchDemucsRunner({
         videoRef,
         targetSeriesId,
         episodeId: ep.id,
+        separationPreset,
+        cleanBgmMode,
         demucsStartedAt,
         pollDemucsProgress,
         waitController,

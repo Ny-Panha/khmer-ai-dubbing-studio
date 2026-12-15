@@ -524,14 +524,128 @@ function readSelectiveMeta(metaPath) {
   }
 }
 
-function resolveFullNoVocalsStemPath(cacheDir, fallbackNoVocalsPath = null) {
+const LEGACY_SUBTITLE_HYBRID_STEM_WARNING =
+  "Cache ចាស់គ្មាន no_vocals_full.wav (no_vocals.wav អាចជា subtitle-hybrid មានសំឡេងចិនលាយ) — ត្រូវរត់ Demucs ឡើងវិញ ១ ដងដើម្បីបង្កើត pure full stem។";
+
+/**
+ * Inspect a Demucs separation cache directory to distinguish a true pure full stem
+ * (`no_vocals_full.wav`) from a legacy `no_vocals.wav` stem (which may be subtitle-hybrid).
+ * NEVER labels a legacy `no_vocals.wav` file as `no_vocals_full`.
+ */
+function inspectCachedFullStem(cacheDir, fallbackNoVocalsPath = null) {
   if (cacheDir) {
     const pureFull = path.join(cacheDir, FULL_NO_VOCALS_FILENAME);
-    if (fs.existsSync(pureFull)) return pureFull;
-    const standardNv = path.join(cacheDir, "no_vocals.wav");
-    if (fs.existsSync(standardNv)) return standardNv;
+    try {
+      if (fs.existsSync(pureFull) && fs.statSync(pureFull).size > 44) {
+        return {
+          pureFullStemPath: pureFull,
+          legacyStemPath: null,
+          hasPureFullStem: true,
+          isLegacyStem: false,
+          isLegacySubtitleHybrid: false,
+          stemKind: "no_vocals_full",
+          warning: null,
+        };
+      }
+    } catch {
+      // ignore stat errors
+    }
   }
-  return fallbackNoVocalsPath && fs.existsSync(fallbackNoVocalsPath) ? fallbackNoVocalsPath : null;
+
+  let legacyStemPath = null;
+  if (cacheDir) {
+    const standardNv = path.join(cacheDir, "no_vocals.wav");
+    try {
+      if (fs.existsSync(standardNv) && fs.statSync(standardNv).size > 44) {
+        legacyStemPath = standardNv;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!legacyStemPath && fallbackNoVocalsPath) {
+    try {
+      if (fs.existsSync(fallbackNoVocalsPath) && fs.statSync(fallbackNoVocalsPath).size > 44) {
+        if (path.basename(fallbackNoVocalsPath) === FULL_NO_VOCALS_FILENAME) {
+          return {
+            pureFullStemPath: fallbackNoVocalsPath,
+            legacyStemPath: null,
+            hasPureFullStem: true,
+            isLegacyStem: false,
+            isLegacySubtitleHybrid: false,
+            stemKind: "no_vocals_full",
+            warning: null,
+          };
+        }
+        legacyStemPath = fallbackNoVocalsPath;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  let isLegacySubtitleHybrid = Boolean(legacyStemPath);
+  if (cacheDir && legacyStemPath) {
+    try {
+      const provPath = path.join(cacheDir, "provenance.json");
+      if (fs.existsSync(provPath)) {
+        const prov = JSON.parse(fs.readFileSync(provPath, "utf8"));
+        const ver = String(prov?.audioProcessingVersion || "").toLowerCase();
+        const modelKey = String(prov?.cacheModelKey || "").toLowerCase();
+        if (ver.includes("subtitle_hybrid") || modelKey.includes("subtitle_hybrid")) {
+          isLegacySubtitleHybrid = true;
+        }
+      }
+    } catch {
+      // keep conservative warning when no_vocals_full.wav is absent
+    }
+  }
+
+  return {
+    pureFullStemPath: null,
+    legacyStemPath,
+    hasPureFullStem: false,
+    isLegacyStem: Boolean(legacyStemPath),
+    isLegacySubtitleHybrid,
+    stemKind: legacyStemPath ? "legacy_no_vocals" : null,
+    warning: legacyStemPath ? LEGACY_SUBTITLE_HYBRID_STEM_WARNING : null,
+  };
+}
+
+/**
+ * Resolve ONLY a verified pure full stem (`no_vocals_full.wav`).
+ * Returns `null` when only a legacy `no_vocals.wav` exists — never aliases legacy stems as `no_vocals_full`.
+ */
+function resolveFullNoVocalsStemPath(cacheDir) {
+  return inspectCachedFullStem(cacheDir).pureFullStemPath;
+}
+
+/**
+ * Atomically replace destination WAV with Windows EPERM/EBUSY retry + in-place copy fallback.
+ */
+async function replaceOutputWavSafely(tmpPath, destPath) {
+  const retryDelaysMs = [80, 160, 240, 320, 400];
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+    try {
+      fs.renameSync(tmpPath, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const isLockErr = err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES";
+      if (!isLockErr || attempt === retryDelaysMs.length) break;
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+    }
+  }
+  const isLockErr = lastErr?.code === "EPERM" || lastErr?.code === "EBUSY" || lastErr?.code === "EACCES";
+  if (isLockErr) {
+    fs.copyFileSync(tmpPath, destPath);
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch (_) {}
+    return;
+  }
+  throw lastErr;
 }
 
 /**
@@ -586,6 +700,8 @@ async function synthesizeSelectiveCleanBgm({
 
   const origStat = fs.statSync(originalAudioPath);
   const nvStat = fs.statSync(noVocalsPath);
+  const sourceStemFile = path.basename(noVocalsPath);
+  const sourceStemKind = sourceStemFile === FULL_NO_VOCALS_FILENAME ? "no_vocals_full" : "legacy_no_vocals";
   const intervalsHash = computeSelectiveIntervalsHash(mergedIntervals, {
     padBeforeMs,
     padAfterMs,
@@ -595,12 +711,14 @@ async function synthesizeSelectiveCleanBgm({
 
   if (!force && fs.existsSync(resolvedOutPath)) {
     const existingMeta = readSelectiveMeta(metaPath);
+    const metaStemKind = existingMeta?.sourceStemKind || "legacy_no_vocals";
     if (
       existingMeta &&
       existingMeta.version === SELECTIVE_CLEAN_BGM_VERSION &&
       existingMeta.intervalsHash === intervalsHash &&
       existingMeta.sourceMtimeMs === Math.floor(origStat.mtimeMs) &&
       existingMeta.noVocalsMtimeMs === Math.floor(nvStat.mtimeMs) &&
+      metaStemKind === sourceStemKind &&
       fs.statSync(resolvedOutPath).size > 44
     ) {
       return {
@@ -610,6 +728,8 @@ async function synthesizeSelectiveCleanBgm({
         selectiveApplied: true,
         fallbackToFull: false,
         isCached: true,
+        sourceStemKind,
+        sourceStemFile,
         intervalCount: existingMeta.intervalCount ?? mergedIntervals.length,
         spokenSeconds: existingMeta.spokenSeconds ?? 0,
         totalSeconds: existingMeta.totalSeconds ?? 0,
@@ -701,7 +821,7 @@ async function synthesizeSelectiveCleanBgm({
     fs.closeSync(outFd);
     outFd = null;
 
-    fs.renameSync(tmpWavPath, resolvedOutPath);
+    await replaceOutputWavSafely(tmpWavPath, resolvedOutPath);
 
     const totalSeconds = Number((totalFramesWritten / sampleRate).toFixed(2));
     const spokenSeconds = Number(
@@ -711,6 +831,8 @@ async function synthesizeSelectiveCleanBgm({
     const meta = {
       version: SELECTIVE_CLEAN_BGM_VERSION,
       mode: "smart",
+      sourceStemKind,
+      sourceStemFile,
       intervalsHash,
       intervalCount: mergedIntervals.length,
       spokenSeconds,
@@ -738,6 +860,8 @@ async function synthesizeSelectiveCleanBgm({
       selectiveApplied: true,
       fallbackToFull: false,
       isCached: false,
+      sourceStemKind,
+      sourceStemFile,
       intervalCount: mergedIntervals.length,
       spokenSeconds,
       totalSeconds,
@@ -764,6 +888,7 @@ module.exports = {
   SELECTIVE_CLEAN_BGM_META_FILENAME,
   FULL_NO_VOCALS_FILENAME,
   SELECTIVE_CLEAN_BGM_VERSION,
+  LEGACY_SUBTITLE_HYBRID_STEM_WARNING,
   DEFAULT_SELECTIVE_OPTIONS,
   CLEAN_BGM_MODES,
   normalizeCleanBgmMode,
@@ -775,6 +900,7 @@ module.exports = {
   readWavHeaderInfo,
   buildWavHeaderBuffer,
   readSelectiveMeta,
+  inspectCachedFullStem,
   resolveFullNoVocalsStemPath,
   synthesizeSelectiveCleanBgm,
 };

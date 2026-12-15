@@ -1005,6 +1005,7 @@ function resolveAudioMixPolicy({
   youtubeSafeAudio = false,
   fightSfxOnly = false,
   separationPreset = "turbo",
+  cleanBgmMode = "full",
   isSeparatedStem = false,
   isCustomBgm = false,
   videoClips = [],
@@ -1015,12 +1016,27 @@ function resolveAudioMixPolicy({
   const effectiveFightSfxOnly = Boolean(
     !youtubeSafeAudio && !isCustomBgm && (fightSfxOnly || normalizedPreset === "fight_sfx")
   );
+  const normalizedCleanBgmMode = (
+    !effectiveFightSfxOnly &&
+    String(cleanBgmMode || "full").trim().toLowerCase() === "smart"
+  )
+    ? "smart"
+    : "full";
+  const isSelectiveSmart = Boolean(
+    normalizedCleanBgmMode === "smart" &&
+    isSeparatedStem &&
+    !isCustomBgm &&
+    !youtubeSafeAudio &&
+    !effectiveFightSfxOnly
+  );
   const effectiveBgDuck = safeBgVol <= 0.005
     ? 0
     : safeBgVol;
   const effectiveBgNormal = safeBgVol <= 0.005
     ? 0
-    : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3)));
+    : (isSelectiveSmart
+        ? Math.min(2.0, Number(Math.max(1.0, safeBgVol).toFixed(3)))
+        : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3))));
   const rawKhmer = Number(khmerVolume);
   const safeKhmerVol = Number.isFinite(rawKhmer) ? Math.max(0, Math.min(3.0, rawKhmer)) : 1.3;
   const clipsArr = Array.isArray(videoClips) ? videoClips : [];
@@ -1035,6 +1051,8 @@ function resolveAudioMixPolicy({
     effectiveBgNormal,
     safeKhmerVol,
     separationPreset: normalizedPreset,
+    cleanBgmMode: normalizedCleanBgmMode,
+    isSelectiveSmart,
     effectiveFightSfxOnly,
     effectiveMutedClips,
   };

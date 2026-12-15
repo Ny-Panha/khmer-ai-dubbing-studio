@@ -1294,6 +1294,31 @@ export default function DubbingStepCardsBar({
         </div>
         )}
 
+        {!navOnly && activeSepPreset !== 'fight_sfx' && activeCleanBgmMode === 'smart' && targetEpisodes.some((ep) => {
+          const art = ep?.separationArtifacts?.[activeSepPreset];
+          return Boolean(
+            art?.isLegacyStem ||
+            art?.legacyStemWarning ||
+            feature?.runnerLiveStats?.demucs?.[ep.id]?.legacyStemWarning
+          );
+        }) && (
+          <div
+            data-testid="card-clean-bgm-legacy-warning"
+            style={{
+              fontSize: '10.5px',
+              fontWeight: 600,
+              color: '#FDE68A',
+              background: 'rgba(245, 158, 11, 0.14)',
+              border: '1px solid rgba(245, 158, 11, 0.38)',
+              borderRadius: 6,
+              padding: '4px 8px',
+              lineHeight: 1.35,
+            }}
+          >
+            ⚠️ Cache ចាស់គ្មាន no_vocals_full.wav (no_vocals.wav អាចជា subtitle-hybrid) — ចុច Run 1-by-1 ឬ ធ្វើឡើងវិញ ដើម្បីរត់ Demucs ១ ដង
+          </div>
+        )}
+
         {(!navOnly || isCleanBgmRunning) && (
         <div
           onClick={(e) => e.stopPropagation()}

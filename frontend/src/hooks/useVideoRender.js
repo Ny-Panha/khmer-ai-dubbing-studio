@@ -643,6 +643,15 @@ export function useVideoRender({
         !activeSettings.youtubeSafeAudio &&
         (activeSettings.fightSfxOnly || activeSepPreset === 'fight_sfx')
       );
+      const activePresetArtifact = activeEpisode?.separationArtifacts?.[activeSepPreset] || null;
+      const inferredRenderCleanBgmMode = String(
+        activePresetArtifact?.bgmAudioUrl || activePresetArtifact?.cleanBgmPath || activeEpisode?.bgmAudioUrl || activeEpisode?.cleanBgmPath || ''
+      ).toLowerCase().includes('selective_clean_bgm.wav')
+        ? 'smart'
+        : 'full';
+      const activeCleanBgmMode = effectiveFightSfxOnly
+        ? 'full'
+        : (activePresetArtifact?.cleanBgmMode || activeEpisode?.cleanBgmMode || inferredRenderCleanBgmMode);
       const result = await renderVideoApi({
         videoId: selectedVideo.videoId,
         projectName: dramaName,
@@ -656,6 +665,7 @@ export function useVideoRender({
         khmerVolume: activeSettings.khmerVolume,
         enableDemucs: false,
         separationPreset: effectiveFightSfxOnly ? 'fight_sfx' : activeSepPreset,
+        cleanBgmMode: activeCleanBgmMode,
         fightSfxOnly: effectiveFightSfxOnly,
         enableCustomBgm: Boolean(activeSettings.enableCustomBgm && (activeSettings.customBgmPath || activeSettings.customBgmUrl)),
         customBgmPath: activeSettings.customBgmPath || null,

@@ -961,7 +961,16 @@ export default function VoiceSettings({
               speakingIntervals,
               bgStartSec + vAudio.currentTime
             );
-            const targetVol = isSpeaking ? liveDuck : (liveDuck <= 0.05 ? liveDuck : liveDuck * 1.4);
+            const isSmartSelectiveBg = Boolean(
+              !hasCustomLoop &&
+              !liveCur.fightSfxOnly &&
+              String(bgUrl || '').toLowerCase().includes('selective_clean_bgm.wav')
+            );
+            const targetVol = isSpeaking
+              ? liveDuck
+              : (isSmartSelectiveBg
+                  ? Math.max(1.0, liveDuck)
+                  : (liveDuck <= 0.05 ? liveDuck : liveDuck * 1.4));
             applyLiveTestVolumes(Math.min(2, Math.max(0, targetVol)), null);
           };
 

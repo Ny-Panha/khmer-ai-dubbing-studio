@@ -210,7 +210,7 @@ test('409 Conflict on same episode adopts existing active jobId and resolves cle
   const harness = createRunnerCtx();
   const result = await runSingleCleanBgm(
     createTestEpisode('ep_63', 63),
-    { separationPreset: 'turbo' },
+    { separationPreset: 'turbo', cleanBgmMode: 'full' },
     null,
     harness.ctx
   );
@@ -289,7 +289,7 @@ test('409 Conflict adopts active jobId by sep_${episodeId}_ prefix and survives 
   const harness = createRunnerCtx();
   const result = await runSingleCleanBgm(
     createTestEpisode('ep_63', 63),
-    { separationPreset: 'turbo', force: true },
+    { separationPreset: 'turbo', cleanBgmMode: 'full', force: true },
     null,
     harness.ctx
   );
@@ -379,7 +379,7 @@ test('409 Conflict when a different episode holds Demucs lock waits cleanly unti
   const harness = createRunnerCtx();
   const result = await runSingleCleanBgm(
     createTestEpisode('ep_63', 63),
-    { separationPreset: 'turbo', conflictPollIntervalMs: 10, conflictWaitTimeoutMs: 2000 },
+    { separationPreset: 'turbo', cleanBgmMode: 'full', conflictPollIntervalMs: 10, conflictWaitTimeoutMs: 2000 },
     null,
     harness.ctx
   );
@@ -514,7 +514,7 @@ test('409 Conflict does NOT adopt an active job for the same episode running a d
   const harness = createRunnerCtx();
   const result = await runSingleCleanBgm(
     createTestEpisode('ep_63', 63),
-    { separationPreset: 'turbo', conflictPollIntervalMs: 10, conflictWaitTimeoutMs: 2000 },
+    { separationPreset: 'turbo', cleanBgmMode: 'full', conflictPollIntervalMs: 10, conflictWaitTimeoutMs: 2000 },
     null,
     harness.ctx
   );
@@ -522,4 +522,102 @@ test('409 Conflict does NOT adopt an active job for the same episode running a d
   assert.equal(result.status, 'completed');
   assert.equal(result.data.separationPreset, 'turbo');
   assert.equal(separatePostCount, 2, 'Different preset on same episode must wait and retry, never adopt');
+});
+
+test('Smart mode keeps waiting on progress-only full no_vocals.wav until separation-status confirms selective_clean_bgm.wav + selectiveApplied=true', async (t) => {
+  const { runSingleCleanBgm } = await loadSingleEpisodeRunners();
+  const origFetch = global.fetch;
+  t.after(() => {
+    global.fetch = origFetch;
+  });
+
+  const existingJobId = 'sep_ep_63_turbo_smart_race_999';
+  const fullUrl = '/uploads/cache/separation/ep63_race/no_vocals.wav';
+  const selectiveUrl = '/uploads/cache/separation/ep63_race/selective_clean_bgm.wav?t=12345';
+  let statusCalls = 0;
+  const seenStatusBodies = [];
+
+  global.fetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    if (urlStr.includes('/api/audio/separate') && !urlStr.includes('/separate-kill')) {
+      return createJsonResponse({ success: false, busy: true, error: 'Demucs busy' }, 409);
+    }
+    if (urlStr.includes('/api/audio/separation-progress')) {
+      const parsed = new URL(urlStr, 'http://localhost');
+      const requestedJobId = parsed.searchParams.get('jobId');
+      if (!requestedJobId) {
+        return createJsonResponse({
+          success: true,
+          status: 'separating',
+          progress: 90,
+          seriesId: 'series_conflict',
+          episodeId: 'ep_63',
+          separationPreset: 'turbo',
+          jobId: existingJobId,
+        });
+      }
+      // Progress reports Demucs completed with FULL no_vocals.wav before selective post-process finishes!
+      return createJsonResponse({
+        success: true,
+        status: 'completed',
+        progress: 100,
+        seriesId: 'series_conflict',
+        episodeId: 'ep_63',
+        separationPreset: 'turbo',
+        jobId: existingJobId,
+        noVocalsUrl: fullUrl,
+        noVocalsPath: '/tmp/ep63_race/no_vocals.wav',
+      });
+    }
+    if (urlStr.includes('/api/audio/separation-status')) {
+      statusCalls += 1;
+      seenStatusBodies.push(JSON.parse(init.body || '{}'));
+      if (statusCalls === 1) {
+        // Selective post-process still running -> status still reports full stem
+        return createJsonResponse({
+          success: true,
+          available: true,
+          noVocalsUrl: fullUrl,
+          noVocalsPath: '/tmp/ep63_race/no_vocals.wav',
+          separationPreset: 'turbo',
+          cleanBgmMode: 'full',
+          selectiveApplied: false,
+          jobId: existingJobId,
+        });
+      }
+      // Selective post-process finished!
+      return createJsonResponse({
+        success: true,
+        available: true,
+        noVocalsUrl: selectiveUrl,
+        noVocalsPath: '/tmp/ep63_race/selective_clean_bgm.wav',
+        separationPreset: 'turbo',
+        cleanBgmMode: 'smart',
+        selectiveApplied: true,
+        hasPureFullStem: true,
+        isLegacyStem: false,
+        jobId: existingJobId,
+      });
+    }
+    throw new Error(`Unexpected fetch URL: ${urlStr}`);
+  };
+
+  const harness = createRunnerCtx();
+  const result = await runSingleCleanBgm(
+    createTestEpisode('ep_63', 63),
+    { separationPreset: 'turbo', cleanBgmMode: 'smart', selectiveWaitPollMs: 10, selectiveWaitMaxTicks: 10 },
+    null,
+    harness.ctx
+  );
+
+  assert.equal(result.status, 'completed');
+  assert.equal(statusCalls, 2, 'Must keep waiting past full-stem status until selective_clean_bgm.wav is ready');
+  assert.equal(seenStatusBodies[0].cleanBgmMode, 'smart');
+  assert.equal(result.data.noVocalsUrl, selectiveUrl);
+  assert.equal(result.data.cleanBgmMode, 'smart');
+  assert.equal(result.data.selectiveApplied, true);
+  assert.equal(harness.patchedEpisodes.length, 1);
+  assert.equal(harness.patchedEpisodes[0].next.bgmAudioUrl, selectiveUrl);
+  assert.equal(harness.patchedEpisodes[0].next.cleanBgmMode, 'smart');
+  assert.equal(harness.patchedEpisodes[0].next.separationArtifacts.turbo.selectiveApplied, true);
 });

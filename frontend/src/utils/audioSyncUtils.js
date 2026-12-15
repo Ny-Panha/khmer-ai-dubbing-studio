@@ -922,8 +922,18 @@ export function computeLiveVideoAudioPlan({
   isDemucsActive = false,
   isVideoTrackMuted = false,
   isNonSpeechAudioWindow = false,
+  cleanBgmMode = 'full',
 } = {}) {
   const safeDuck = Number.isFinite(Number(duckVal)) ? Math.max(0, Number(duckVal)) : 0.15;
+  const normalizedCleanBgmMode = String(cleanBgmMode || 'full').trim().toLowerCase() === 'smart'
+    ? 'smart'
+    : 'full';
+  const isSelectiveSmart = Boolean(
+    normalizedCleanBgmMode === 'smart' &&
+    isDemucsActive &&
+    !isCustomBgmActive &&
+    !isYoutubeSafeAudio
+  );
   const isCurrentVideoClipMuted = isVideoClipMutedAtTime(videoClips, time, {
     ignoreAutoMutedDialogue: false,
   });
@@ -932,11 +942,13 @@ export function computeLiveVideoAudioPlan({
   });
 
   // Preserve pure non-speech vocalizations (e.g. laughter, crying) from original audio
-  // during Demucs Clean BGM preview while never overlapping spoken Chinese dialogue.
+  // during Full Demucs Clean BGM preview while never overlapping spoken Chinese dialogue.
+  // In Smart selective mode, selective_clean_bgm.wav already preserves 100% original audio outside speech.
   const keepOriginalNonSpeech = Boolean(
     isNonSpeechAudioWindow &&
     !isSpeaking &&
     isDemucsActive &&
+    !isSelectiveSmart &&
     !isCustomBgmActive &&
     !isYoutubeSafeAudio &&
     !isVideoTrackMuted &&
@@ -977,11 +989,19 @@ export function computeLiveVideoAudioPlan({
     bgGain = 0;
   } else if (isDemucsActive) {
     bgMuted = false;
-    bgGain = isSpeaking
-      ? Math.min(2.0, Math.max(0, safeDuck))
-      : (hasSpeakingIntervals && safeDuck > 0.05
-          ? Math.min(2.0, safeDuck * 1.4)
-          : Math.min(2.0, Math.max(0, safeDuck)));
+    if (isSelectiveSmart) {
+      // Smart selective BGM: play at 100% original level (or user boost >100%) outside speech intervals,
+      // and duck only while Khmer dialogue is actively speaking.
+      bgGain = (hasSpeakingIntervals && isSpeaking)
+        ? Math.min(2.0, Math.max(0, safeDuck))
+        : Math.min(2.0, Math.max(1.0, safeDuck));
+    } else {
+      bgGain = isSpeaking
+        ? Math.min(2.0, Math.max(0, safeDuck))
+        : (hasSpeakingIntervals && safeDuck > 0.05
+            ? Math.min(2.0, safeDuck * 1.4)
+            : Math.min(2.0, Math.max(0, safeDuck)));
+    }
   } else {
     bgMuted = true;
     bgGain = 0;
@@ -991,10 +1011,12 @@ export function computeLiveVideoAudioPlan({
     isCurrentVideoClipMuted,
     isBgClipMuted,
     keepOriginalNonSpeech,
+    isSelectiveSmart,
+    cleanBgmMode: normalizedCleanBgmMode,
     videoMuted,
     videoGain,
     bgMuted,
     bgGain,
-    gateKey: `${videoMuted ? 1 : 0}|${bgMuted ? 1 : 0}|${isSpeaking ? 1 : 0}|${keepOriginalNonSpeech ? 1 : 0}`,
+    gateKey: `${videoMuted ? 1 : 0}|${bgMuted ? 1 : 0}|${isSpeaking ? 1 : 0}|${keepOriginalNonSpeech ? 1 : 0}|${isSelectiveSmart ? 1 : 0}`,
   };
 }

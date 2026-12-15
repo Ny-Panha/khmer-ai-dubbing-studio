@@ -298,7 +298,7 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
 }
 
 const OPTIONAL_COPY_KEYS = [
-  'duration', 'generationMode', 'autoFitVersion', 'separationPreset', 'lastModified', 'videoClipsUpdatedAt',
+  'duration', 'generationMode', 'autoFitVersion', 'separationPreset', 'cleanBgmMode', 'lastModified', 'videoClipsUpdatedAt',
 ];
 
 function buildOptionalEpisodeFlags(ep, separationPresetsReady, slimRv, segAudioState = null, summaryStats = null) {

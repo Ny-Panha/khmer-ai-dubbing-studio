@@ -495,6 +495,23 @@ router.post("/render-video", async (req, res) => {
     const effectiveEnableDemucs = Boolean(
       !effectiveYoutubeTransform.youtubeSafeAudio && (hasPreSeparatedBgm || enableDemucs)
     );
+    const inferredExportCleanBgmMode = Boolean(
+      hasPreSeparatedBgm && String(resolvedEpBgmPath || "").toLowerCase().includes("selective_clean_bgm.wav")
+    )
+      ? "smart"
+      : "full";
+    const resolvedCleanBgmMode = effectiveFightSfxOnly
+      ? "full"
+      : (
+          String(
+            req.body?.cleanBgmMode ||
+            artifactEntry?.cleanBgmMode ||
+            epMetaForBgm?.cleanBgmMode ||
+            inferredExportCleanBgmMode
+          ).trim().toLowerCase() === "smart"
+            ? "smart"
+            : "full"
+        );
 
       renderResult = await renderDubbedVideoWithDucking({
         inputVideoPath,
@@ -505,6 +522,7 @@ router.post("/render-video", async (req, res) => {
         soundMode,
         enableDemucs: effectiveEnableDemucs,
         separationPreset: effectiveSeparationPreset,
+        cleanBgmMode: hasPreSeparatedBgm ? resolvedCleanBgmMode : "full",
         ...(hasPreSeparatedBgm ? { separatedBgAudioPath: resolvedEpBgmPath } : {}),
         fightSfxOnly: effectiveFightSfxOnly,
         bgVolume: effectiveBgVolume,

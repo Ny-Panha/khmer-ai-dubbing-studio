@@ -21,7 +21,7 @@ function isSafeUploadPath(targetPath, allowedRoot) {
 const EPISODE_MANIFEST_KEYS = new Set([
   'id', 'episodeNumber', 'title', 'displayTitle', 'status', 'duration', 'generationMode',
   'hasVideo', 'video', 'audioGenerated', 'hasAudio', 'audioOutdated', 'autoFitted',
-  'autoFitVersion', 'isDemucsDone', 'hasDemucs', 'separationPreset', 'separationPresetsReady',
+  'autoFitVersion', 'isDemucsDone', 'hasDemucs', 'separationPreset', 'cleanBgmMode', 'separationPresetsReady',
   'renderedVideo', 'renderInvalidatedAt', 'videoEditSettings', 'lastModified', 'isSummary',
   'summaryStats', 'scriptData', 'hasVideoClips', 'videoClipsCount', 'videoClipsUpdatedAt', 'speakerRegistryCount',
 ]);

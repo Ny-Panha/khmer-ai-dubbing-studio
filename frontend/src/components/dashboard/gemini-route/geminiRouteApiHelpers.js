@@ -247,15 +247,33 @@ export async function postDemucsSeparateRequest({ videoRef, targetSeriesId, epis
   }
 }
 
-async function checkFinalSeparationStatus({ videoRef, targetSeriesId, episodeId }) {
+async function checkFinalSeparationStatus({ videoRef, targetSeriesId, episodeId, separationPreset = null, cleanBgmMode = null }) {
   const stRes = await fetch('/api/audio/separation-status', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ videoPath: videoRef, seriesId: targetSeriesId, episodeId }),
+    body: JSON.stringify({
+      videoPath: videoRef,
+      seriesId: targetSeriesId,
+      episodeId,
+      ...(separationPreset ? { separationPreset } : {}),
+      ...(cleanBgmMode ? { cleanBgmMode } : {}),
+    }),
   });
   const stData = await stRes.json().catch(() => ({}));
   if (stRes.ok && stData.success && stData.available && stData.noVocalsUrl) {
-    return { sepResult: { success: true, noVocalsUrl: stData.noVocalsUrl, noVocalsPath: stData.noVocalsPath }, postErrorMsg: null };
+    return {
+      sepResult: {
+        success: true,
+        noVocalsUrl: stData.noVocalsUrl,
+        noVocalsPath: stData.noVocalsPath,
+        cleanBgmMode: stData.cleanBgmMode ?? null,
+        selectiveApplied: Boolean(stData.selectiveApplied),
+        hasPureFullStem: stData.hasPureFullStem,
+        isLegacyStem: Boolean(stData.isLegacyStem),
+        legacyStemWarning: stData.legacyStemWarning || null,
+      },
+      postErrorMsg: null,
+    };
   }
   return { sepResult: null, postErrorMsg: 'Connection lost during separation' };
 }
@@ -264,13 +282,17 @@ export async function waitForDemucsRecovery({
   videoRef,
   targetSeriesId,
   episodeId,
+  separationPreset = null,
+  cleanBgmMode = null,
   demucsStartedAt,
   pollDemucsProgress,
   waitController,
   latestProgressBox,
   cancellationRef,
 }) {
+  const expectsSelective = cleanBgmMode === 'smart' && separationPreset !== 'fight_sfx';
   let consecutiveErrors = 0;
+  let selectiveWaitTicks = 0;
   while (!cancellationRef.current) {
     try {
       const dpData =
@@ -293,7 +315,28 @@ export async function waitForDemucsRecovery({
       }
       consecutiveErrors = 0;
       if (dpData.status === 'completed' || dpData.status === 'idle') {
-        return await checkFinalSeparationStatus({ videoRef, targetSeriesId, episodeId });
+        const finalCheck = await checkFinalSeparationStatus({
+          videoRef,
+          targetSeriesId,
+          episodeId,
+          separationPreset,
+          cleanBgmMode,
+        });
+        const isSelectiveReady = Boolean(
+          finalCheck.sepResult &&
+          finalCheck.sepResult.cleanBgmMode === 'smart' &&
+          finalCheck.sepResult.selectiveApplied === true &&
+          String(finalCheck.sepResult.noVocalsUrl || '').includes('selective_clean_bgm.wav')
+        );
+        if (expectsSelective && !isSelectiveReady) {
+          selectiveWaitTicks += 1;
+          if (selectiveWaitTicks >= 60) {
+            return { sepResult: null, postErrorMsg: 'Smart selective Clean BGM post-process timed out' };
+          }
+          await new Promise((r) => setTimeout(r, 500));
+          continue;
+        }
+        return finalCheck;
       }
       if (dpData.status === 'error') {
         return { sepResult: null, postErrorMsg: dpData.message || 'Demucs failed on server' };

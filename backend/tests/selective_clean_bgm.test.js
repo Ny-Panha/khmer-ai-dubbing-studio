@@ -12,8 +12,11 @@ const {
   compileSelectiveFrameRanges,
   mixSelectiveInt16Buffers,
   buildWavHeaderBuffer,
+  inspectCachedFullStem,
+  resolveFullNoVocalsStemPath,
   synthesizeSelectiveCleanBgm,
 } = require("../services/selectiveCleanBgmService");
+const { resolveAudioMixPolicy } = require("../services/ffmpeg/ffmpegAudioMixAndDucking");
 
 const ROOT_DIR = path.resolve(__dirname, "../..");
 
@@ -282,4 +285,132 @@ test("4. Frontend Step 4 UI toggle, readiness helpers, and Preview/Export parity
   assert.ok(cardsBarSrc.includes("🔇 កាត់ទាំងអស់ (Full)"));
   assert.ok(routesSrc.includes("synthesizeSelectiveCleanBgm"));
   assert.ok(routesSrc.includes("SELECTIVE_CLEAN_BGM_FILENAME"));
+});
+
+test("5. Bug 1: Smart selective mode plays 100% original outside speech in Preview & Export while Full mode keeps 1.4x ducking", async () => {
+  const audioSyncUrl = pathToFileURL(path.join(ROOT_DIR, "frontend/src/utils/audioSyncUtils.js")).href;
+  const { computeLiveVideoAudioPlan } = await import(audioSyncUrl);
+
+  // Preview Smart mode at 15% default: speaking ducks to 0.15, song/SFX gap plays at 1.0 (100% original!)
+  const previewSmartSpeak15 = computeLiveVideoAudioPlan({
+    time: 5.0, duckVal: 0.15, isSpeaking: true, hasSpeakingIntervals: true,
+    isDemucsActive: true, cleanBgmMode: "smart",
+  });
+  const previewSmartGap15 = computeLiveVideoAudioPlan({
+    time: 18.0, duckVal: 0.15, isSpeaking: false, hasSpeakingIntervals: true,
+    isDemucsActive: true, cleanBgmMode: "smart",
+  });
+  assert.equal(previewSmartSpeak15.bgGain, 0.15);
+  assert.equal(previewSmartGap15.bgGain, 1.0);
+  assert.equal(previewSmartGap15.isSelectiveSmart, true);
+
+  // Preview Smart mode at BGM 100%: song/SFX gap plays at 1.0 (NOT overdriven 1.4)
+  const previewSmartGap100 = computeLiveVideoAudioPlan({
+    time: 18.0, duckVal: 1.0, isSpeaking: false, hasSpeakingIntervals: true,
+    isDemucsActive: true, cleanBgmMode: "smart",
+  });
+  assert.equal(previewSmartGap100.bgGain, 1.0);
+
+  // Preview Smart mode at 0% muted: stays muted
+  const previewSmartMuted = computeLiveVideoAudioPlan({
+    time: 18.0, duckVal: 0, isSpeaking: false, hasSpeakingIntervals: true,
+    isDemucsActive: true, cleanBgmMode: "smart",
+  });
+  assert.equal(previewSmartMuted.bgMuted, true);
+  assert.equal(previewSmartMuted.bgGain, 0);
+
+  // Preview Full mode keeps existing duckVal / duckVal*1.4 behavior
+  const previewFullGap15 = computeLiveVideoAudioPlan({
+    time: 18.0, duckVal: 0.15, isSpeaking: false, hasSpeakingIntervals: true,
+    isDemucsActive: true, cleanBgmMode: "full",
+  });
+  assert.equal(Number(previewFullGap15.bgGain.toFixed(3)), 0.21);
+
+  // Backend resolveAudioMixPolicy parity with Live Preview
+  const exportSmart15 = resolveAudioMixPolicy({
+    bgVolume: 0.15, separationPreset: "turbo", cleanBgmMode: "smart", isSeparatedStem: true,
+  });
+  assert.equal(exportSmart15.isSelectiveSmart, true);
+  assert.equal(exportSmart15.effectiveBgDuck, 0.15);
+  assert.equal(exportSmart15.effectiveBgNormal, 1.0);
+
+  const exportSmart100 = resolveAudioMixPolicy({
+    bgVolume: 1.0, separationPreset: "turbo", cleanBgmMode: "smart", isSeparatedStem: true,
+  });
+  assert.equal(exportSmart100.effectiveBgDuck, 1.0);
+  assert.equal(exportSmart100.effectiveBgNormal, 1.0);
+
+  const exportFull15 = resolveAudioMixPolicy({
+    bgVolume: 0.15, separationPreset: "turbo", cleanBgmMode: "full", isSeparatedStem: true,
+  });
+  assert.equal(exportFull15.isSelectiveSmart, false);
+  assert.equal(exportFull15.effectiveBgDuck, 0.15);
+  assert.equal(exportFull15.effectiveBgNormal, 0.21);
+
+  // Smart mode does not double-mix vocals or flip <video> on non-speech windows
+  const smartNonSpeech = computeLiveVideoAudioPlan({
+    time: 25.5, duckVal: 0.4, isSpeaking: false, hasSpeakingIntervals: true,
+    isDemucsActive: true, isNonSpeechAudioWindow: true, cleanBgmMode: "smart",
+  });
+  assert.equal(smartNonSpeech.keepOriginalNonSpeech, false);
+  assert.equal(smartNonSpeech.videoMuted, true);
+  assert.equal(smartNonSpeech.bgMuted, false);
+  assert.equal(smartNonSpeech.bgGain, 1.0);
+});
+
+test("6. Bug 2 & 3: Smart completion rejects progress-only full no_vocals.wav and usePlayerAudioSync replaces stale URL from status", async () => {
+  const runnersSrc = fs.readFileSync(
+    path.join(ROOT_DIR, "frontend/src/features/dubbing-runner/singleEpisodeRunners.js"),
+    "utf8"
+  );
+  const playerSyncSrc = fs.readFileSync(
+    path.join(ROOT_DIR, "frontend/src/components/player/usePlayerAudioSync.js"),
+    "utf8"
+  );
+
+  // Bug 2 static contract
+  assert.ok(runnersSrc.includes("export function isSelectiveCompletionVerified"));
+  assert.ok(runnersSrc.includes("selective_clean_bgm.wav"));
+  assert.ok(runnersSrc.includes("cleanBgmMode: diskStatus.cleanBgmMode ?? null"));
+  assert.ok(runnersSrc.includes("selectiveApplied: Boolean(diskStatus.selectiveApplied)"));
+
+  // Bug 3 static contract
+  assert.ok(playerSyncSrc.includes("cleanBgmMode = null"));
+  assert.ok(playerSyncSrc.includes("scopedLocalCleanBgObj?.url || scopedBgmAudioUrl"));
+  assert.ok(playerSyncSrc.includes("appendCacheBusterToUrl(data.noVocalsUrl)"));
+  assert.ok(playerSyncSrc.includes("...(cleanBgmMode ? { cleanBgmMode } : {})"));
+  assert.ok(playerSyncSrc.includes("cleanBgmMode: activeCleanBgmMode"));
+});
+
+test("7. Bug 4: Legacy cache without no_vocals_full.wav is flagged honestly and never labeled as no_vocals_full", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kads_legacy_stem_"));
+  try {
+    const legacyNv = path.join(tmpDir, "no_vocals.wav");
+    createSyntheticToneWav(legacyNv, { durationSec: 0.5, amplitude: 8000 });
+    fs.writeFileSync(
+      path.join(tmpDir, "provenance.json"),
+      JSON.stringify({ audioProcessingVersion: "v5_subtitle_hybrid_vocal_guard", cacheModelKey: "htdemucs_subtitle_hybrid_v3" })
+    );
+
+    const legacyInfo = inspectCachedFullStem(tmpDir, legacyNv);
+    assert.equal(legacyInfo.hasPureFullStem, false);
+    assert.equal(legacyInfo.isLegacyStem, true);
+    assert.equal(legacyInfo.isLegacySubtitleHybrid, true);
+    assert.equal(legacyInfo.stemKind, "legacy_no_vocals");
+    assert.equal(legacyInfo.pureFullStemPath, null);
+    assert.ok(legacyInfo.warning && legacyInfo.warning.includes("no_vocals_full.wav"));
+    assert.equal(resolveFullNoVocalsStemPath(tmpDir), null, "Must NEVER return legacy no_vocals.wav as no_vocals_full");
+
+    // Once genuine no_vocals_full.wav is created by Demucs, it is recognized cleanly
+    const pureFull = path.join(tmpDir, "no_vocals_full.wav");
+    createSyntheticToneWav(pureFull, { durationSec: 0.5, amplitude: 6000 });
+    const pureInfo = inspectCachedFullStem(tmpDir, legacyNv);
+    assert.equal(pureInfo.hasPureFullStem, true);
+    assert.equal(pureInfo.isLegacyStem, false);
+    assert.equal(pureInfo.stemKind, "no_vocals_full");
+    assert.equal(pureInfo.pureFullStemPath, pureFull);
+    assert.equal(resolveFullNoVocalsStemPath(tmpDir), pureFull);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
