@@ -70,6 +70,7 @@ export function buildSegmentVoiceVariantsSnapshot(seg, currentVoiceKey, activeSp
     effectConfig: seg.effectConfig || null,
     text: currentKhmerText,
     textHash: undefined,
+    audioSignature: seg.audioSignature ?? null,
     provenanceVerified: Boolean(
       seg.actualVoiceId === currentVoiceKey ||
       existingVerified ||

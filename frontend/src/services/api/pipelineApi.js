@@ -3,7 +3,7 @@
  * DragonDub AI Studio - Frontend Services
  */
 
-import { parseResponseJson } from './client.js';
+import { parseResponseJson, fetchResilientGet } from './client.js';
 
 /**
  * Generate Khmer Storytelling Script using Gemini AI
@@ -161,7 +161,11 @@ export async function fetchGeminiKeysStatusApi({ probe = 'models', model = '', a
   if (model) params.set('model', model);
   if (allModels) params.set('allModels', 'true');
   const qs = params.toString();
-  const res = await fetch(`/api/gemini/keys-status${qs ? `?${qs}` : ''}`, { signal });
+  const res = await fetchResilientGet(
+    `/api/gemini/keys-status${qs ? `?${qs}` : ''}`,
+    { signal, cache: 'no-store' },
+    { retryDelaysMs: probe === 'stats' ? [450, 1200] : [450, 1200, 2500] }
+  );
   return await parseResponseJson(res, 'Failed to fetch Gemini keys status');
 }
 

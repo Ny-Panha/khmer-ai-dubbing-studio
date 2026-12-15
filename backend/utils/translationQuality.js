@@ -37,10 +37,28 @@ const ALLOWED_ENGLISH_BRAND_TECH_TERMS = new Set([
   'email', 'e-mail', 'sms', 'gps', 'cctv', 'dna', 'icu', 'mri', 'ct',
   'id', 'pin', 'atm', 'usb', 'pdf', 'ai', 'vr', 'ar', '3g', '4g', '5g',
   'ktv', 'tv', 'mv', 'dj', 'mc', 'sim', 'bluetooth',
-  'bmw', 'benz', 'mercedes', 'ferrari', 'porsche', 'audi', 'tesla',
+  'bmw', 'benz', 'mercedes', 'mercedes-benz', 'ferrari', 'porsche', 'audi', 'tesla',
+  'rolls-royce', 'land-rover', 'range-rover', 'maybach', 'bentley', 'lamborghini', 'maserati', 'bugatti',
+  'lexus', 'toyota', 'honda', 'cadillac', 'volvo', 'jaguar', 'chevrolet', 'nissan', 'mazda', 'subaru', 'hyundai', 'volkswagen', 'byd',
+  'xiaomi', 'huawei', 'samsung', 'sony',
   'gucci', 'chanel', 'hermes', 'dior', 'lv', 'prada', 'rolex', 'cartier',
-  'starbucks', 'kfc', 'shopee', 'lazada', 'grab', 'uber',
+  'burberry', 'versace', 'armani', 'balenciaga', 'fendi', 'tiffany', 'bulgari', 'ysl', 'givenchy', 'valentino',
+  'starbucks', 'kfc', 'mcdonalds', 'coca-cola', 'pepsi', 'disney', 'nike', 'adidas',
+  'shopee', 'lazada', 'grab', 'uber',
   'b1', 'b2', 'b3', 'f1', 'v1', 'v2', 'ss', 'sss', 'sr', 'ssr', 'ur', 'npc', 'pk', 'ko',
+]);
+
+// Multi-word global brand phrases allowed ONLY when tokens appear adjacently
+// (so generic single words like "land", "range", "rover", "rolls" remain rejected alone).
+const ALLOWED_ENGLISH_BRAND_PHRASES = new Set([
+  'land rover',
+  'range rover',
+  'rolls royce',
+  'mercedes benz',
+  'aston martin',
+  'alfa romeo',
+  'louis vuitton',
+  'coca cola',
 ]);
 
 // Common standalone English / Romanized-Khmer words that happen to overlap 1 Pinyin syllable
@@ -53,11 +71,11 @@ const STANDALONE_NON_PINYIN_STOPWORDS = new Set([
 ]);
 
 const ENGLISH_BRAND_AND_PINYIN_NAME_RULES = `ENGLISH BRAND/TECH TERMS & HANYU PINYIN CHARACTER NAMES (MANDATORY):
-- English Brands & Tech Terms (WHITELIST ONLY): Keep ONLY universal App, Tech, and Acronym terms in proper English inside khmerText (e.g., 微信 -> WeChat, 抖音 -> TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, iPhone, CCTV, ICU, DNA, GPS, ATM, SMS, Email). Example: "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។".
-- Foreign Hotels, Places, Fabrics & Non-Whitelist Loanwords (PURE KHMER SCRIPT ONLY): Write ALL foreign hotel, restaurant, company, car, clothing, fabric, social-feed, and place loanwords phonetically or naturally in PURE KHMER SCRIPT — NEVER in English/Latin letters (e.g. 科尔顿大饭店 -> សណ្ឋាគារកូលតុន, 希尔顿 -> សណ្ឋាគារហ៊ីលតុន, 莫代尔 -> ក្រណាត់ម៉ូដាល់, 朋友圈 -> ផុសក្នុង WeChat ឬ ផុសថ្មីៗ [NEVER write "Moments"]).
+- English Brands & Tech Terms (WHITELIST ONLY): Keep ONLY universal App, Tech, Luxury/Car Brand, and Acronym terms in proper English inside khmerText (e.g., 微信 -> WeChat, 抖音 -> TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, iPhone, CCTV, ICU, DNA, GPS, ATM, SMS, Email, BMW, Mercedes, Rolls-Royce, Land Rover, Range Rover, Porsche, Ferrari, Gucci). Example: "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។".
+- Foreign Hotels, Places, Fabrics, Cartoon/Foreign Names & Non-Whitelist Loanwords (PURE KHMER SCRIPT ONLY): Write ALL non-Chinese foreign/Western/Japanese/cartoon/pet character names (e.g., 乌萨奇/Usagi -> អ៊ូសាហ្គី, 汤姆/Tom -> ថម, 杰瑞/Jerry -> ជេរី, 斯帕克/Spike -> ស្ប៉ៃក៍, 杰克/Jack -> ជែក) AND foreign hotel, restaurant, company, clothing, fabric, and social-feed loanwords phonetically or naturally in PURE KHMER SCRIPT — NEVER in English/Latin letters and NEVER split foreign names into fake Pinyin (e.g. NEVER write "Usagi", "U sa gi", "Tom", "Jerry", "Spike", "Colton", "Hilton", "Modal", "Moments"; write 科尔顿大饭店 -> សណ្ឋាគារកូលតុន, 莫代尔 -> ក្រណាត់ម៉ូដាល់, 朋友圈 -> ផុសក្នុង WeChat ឬ ផុសថ្មីៗ).
 - Chinese Character Names in Spaced Hanyu Pinyin: Write ALL Chinese character names in capitalized Spaced Hanyu Pinyin (space between surname and given name or reduplicated pet name so TTS pronounces every syllable cleanly: 林峰 -> Lin Feng, 苏梅 -> Su Mei, 章菁菁 -> Zhang Jingjing, 灿灿 -> Can Can; NEVER glue like "Linfeng" or "Cancan"). Translate honorifics/titles into natural Khmer attached to the Pinyin name (e.g., 林总 -> លោកប្រធាន Lin, 林峰哥哥 -> បងប្រុស Lin Feng, 师兄 -> សិស្សច្បង).
 - SERIES GLOSSARY PINYIN LOCK: Always keep the EXACT same Pinyin spelling for every character across ALL episodes per SERIES GLOSSARY (never drift e.g. Lin Feng -> Lin Fong).
-- STRICT PROHIBITIONS RETAINED: Still strictly FORBID general English sentences/words, non-whitelist English brand/hotel/place/social words (like Colton, Grand, Hilton, Modal, Moments), Chinese characters (\\u4E00-\\u9FFF), Thai/Lao/Greek/Vietnamese script, and Romanized Khmer (e.g. soursdey, Koman, bong, oun) inside khmerText.`;
+- STRICT PROHIBITIONS RETAINED: Still strictly FORBID general English sentences, English verbs/slang mixed into Khmer (e.g., 没加 -> អត់ទាន់បានបន្ថែមគ្នាទេ, NEVER write "add", "ok", "check", "save", "share"), non-whitelist foreign/cartoon names or hotel/place/social words (like Usagi, Tom, Jerry, Spike, Colton, Grand, Hilton, Modal, Moments), Chinese characters (\\u4E00-\\u9FFF), Thai/Lao/Greek/Vietnamese script, and Romanized Khmer (e.g. soursdey, Koman, bong, oun) inside khmerText.`;
 
 const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS & NATURAL DUBBING RULES:
 - Understand the original audio emotion, speaker tone, character relationship, and surrounding dialogue before translating.
@@ -195,6 +213,20 @@ function isAllowedBrandOrTechTerm(token = '') {
   return ALLOWED_ENGLISH_BRAND_TECH_TERMS.has(clean);
 }
 
+function markAllowedBrandPhraseTokens(km, tokens) {
+  const matched = new Array(tokens.length).fill(false);
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const a = tokens[i];
+    const b = tokens[i + 1];
+    const between = km.slice(a.end, b.start);
+    if (/^\s+$/.test(between) && ALLOWED_ENGLISH_BRAND_PHRASES.has(`${a.lower} ${b.lower}`)) {
+      matched[i] = true;
+      matched[i + 1] = true;
+    }
+  }
+  return matched;
+}
+
 /**
  * Extracts known character Pinyin/alias tokens from optional speaker/glossary context.
  */
@@ -284,10 +316,12 @@ function findDisallowedLatinWords(khmerText = '', sourceText = '', speaker = {})
     }
   }
 
+  const inAllowedBrandPhrase = markAllowedBrandPhraseTokens(km, tokens);
+
   const disallowed = [];
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
-    if (t.isBrand || t.inContext) continue;
+    if (t.isBrand || t.inContext || inAllowedBrandPhrase[i]) continue;
     if (inPinyinPair[i]) continue;
     if (t.isValidPy && !t.isStopword) continue;
     disallowed.push(t.raw);
@@ -299,7 +333,7 @@ const NON_NAME_SENTENCE_HANZI_REGEX = /[我你他她它们們吗嗎呢吧的了�
 
 /**
  * Checks whether a Khmer-less translation for a short Chinese cue is legitimately
- * a pure English Brand/Tech term (e.g., "微信" -> "WeChat", "WiFi") or a pure
+ * a pure English Brand/Tech term (e.g., "微信" -> "WeChat", "WiFi", "路虎攬勝" -> "Range Rover") or a pure
  * Spaced Hanyu Pinyin character-name callout (e.g., "沈念" -> "Shen Nian",
  * "林峰！" -> "Lin Feng!", "章菁菁" -> "Zhang Jingjing").
  * Still rejects romanized dialogue sentences ("你好吗" -> "Ni Hao Ma") or long lines (> 6 Hanzi).
@@ -310,15 +344,24 @@ function isValidPureAllowedLatinCue(khmerText = '', sourceText = '', speaker = {
   if (!km || !cn) return false;
 
   const rawMatches = [...km.matchAll(LATIN_WORD_REGEX)];
-  const meaningfulTokens = rawMatches
-    .map((m) => stripPinyinDiacritics(m[0]))
-    .filter((tok) => tok.replace(/[^A-Za-z]/g, '').length >= 2);
+  const meaningfulTokens = [];
+  for (const m of rawMatches) {
+    const ascii = stripPinyinDiacritics(m[0]);
+    if (ascii.replace(/[^A-Za-z]/g, '').length < 2) continue;
+    meaningfulTokens.push({
+      ascii,
+      lower: ascii.toLowerCase(),
+      start: m.index,
+      end: m.index + m[0].length,
+    });
+  }
   if (meaningfulTokens.length === 0) return false;
 
   if (findDisallowedLatinWords(km, cn, speaker).length > 0) return false;
 
   const hanziCount = (cn.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
-  if (meaningfulTokens.every((tok) => isAllowedBrandOrTechTerm(tok))) {
+  const inAllowedBrandPhrase = markAllowedBrandPhraseTokens(km, meaningfulTokens);
+  if (meaningfulTokens.every((tok, idx) => isAllowedBrandOrTechTerm(tok.ascii) || inAllowedBrandPhrase[idx])) {
     return hanziCount <= 6;
   }
 
@@ -808,6 +851,7 @@ module.exports = {
   alignAcknowledgmentGenderToSegment,
   isSuspiciouslyShortKhmerTranslation,
   ALLOWED_ENGLISH_BRAND_TECH_TERMS,
+  ALLOWED_ENGLISH_BRAND_PHRASES,
   ENGLISH_BRAND_AND_PINYIN_NAME_RULES,
   isAllowedBrandOrTechTerm,
   findDisallowedLatinWords,

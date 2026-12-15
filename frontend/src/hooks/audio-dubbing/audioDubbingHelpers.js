@@ -213,6 +213,7 @@ export function buildVoiceVariantEntry({
   effectConfig = null,
   text,
   textHash = null,
+  audioSignature = null,
   provenanceVerified = true,
 }) {
   return {
@@ -238,6 +239,7 @@ export function buildVoiceVariantEntry({
     effectConfigKey: normalizeEffectConfigKey(deliveryType, audioEffect, effectConfig),
     text,
     ...(textHash !== undefined ? { textHash } : {}),
+    ...(audioSignature ? { audioSignature } : {}),
     provenanceVerified: Boolean(provenanceVerified),
     timestamp: Date.now(),
   };

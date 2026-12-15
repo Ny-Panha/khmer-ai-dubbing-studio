@@ -1,5 +1,5 @@
 import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
-import { fetchInteractiveApi } from '../services/api/client.js';
+import { fetchResilientGet } from '../services/api/client.js';
 import {
   loadSeriesList,
   saveSeriesList,
@@ -275,7 +275,7 @@ function isLocalPlaceholderEpisode(ep) {
 async function fetchEpisode(seriesId, episodeId, signal, priority, previous) {
   const url = `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}`;
   const etag = previous && episodeEtags.get(previous);
-  const res = await fetchInteractiveApi(url, {
+  const res = await fetchResilientGet(url, {
     signal, priority, cache: 'no-store',
     headers: etag ? { 'If-None-Match': etag } : undefined,
   });
@@ -1771,10 +1771,11 @@ export function useSeriesManager({
     const epId = targetEpisodeId || activeEpisodeIdRef.current;
     if (!sId || !epId) return null;
     try {
-      const serverEp = await fetchEpisode(sId, epId, undefined, 'high', null);
+      const serverEp = await fetchEpisode(sId, epId, options?.signal, 'high', null);
       if (!serverEp) return null;
       return patchEpisodeInSeries(sId, epId, { ...serverEp, isSummary: false }, options);
     } catch (err) {
+      if (err?.name === 'AbortError' || options?.signal?.aborted) return null;
       console.warn('[useSeriesManager] refreshEpisodeFromServer error:', err?.message || err);
       return null;
     }
@@ -1805,7 +1806,7 @@ export function useSeriesManager({
         const headers = !force && hasCached && seriesListEtagRef.current
           ? { 'If-None-Match': seriesListEtagRef.current }
           : undefined;
-        const res = await fetch(url, { headers });
+        const res = await fetchResilientGet(url, { headers });
         lastSeriesListSyncAtRef.current = Date.now();
         if (res.status === 304) {
           return latestSeriesListRef.current;
@@ -1858,7 +1859,7 @@ export function useSeriesManager({
         ? refreshedList.find((s) => s && s.id === activeSeriesIdState)
         : null;
       if (!targetServerSeries || !targetServerSeries.glossary?.characters?.length) {
-        const res = await fetch(`/api/series/${encodeURIComponent(activeSeriesIdState)}?summary=1&includeGlossary=1`);
+        const res = await fetchResilientGet(`/api/series/${encodeURIComponent(activeSeriesIdState)}?summary=1&includeGlossary=1`);
         const data = await res.json();
         if (data?.success && data.series) {
           const [healedSingle] = sanitizeAndHealSeriesList([data.series]) || [data.series];

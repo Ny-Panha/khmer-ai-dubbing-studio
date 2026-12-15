@@ -12,6 +12,7 @@ const {
 } = require('../utils/pinyinSpeakerUtils');
 const {
   ALLOWED_ENGLISH_BRAND_TECH_TERMS,
+  ALLOWED_ENGLISH_BRAND_PHRASES,
   validateKhmerTranslationQuality,
   findDisallowedLatinWords,
   isValidPureAllowedLatinCue,
@@ -19,9 +20,15 @@ const {
   scanEpisodeBrokenSegments,
 } = require('../utils/translationQuality');
 const { translateAndValidateKhmer } = require('../services/pipeline/stages/stage7_translateAndValidateKhmer');
-const { generateModeSpecificScript } = require('../services/pipeline/stages/stage6_generateModeSpecificScript');
+const {
+  generateModeSpecificScript,
+  buildSingleLineRescueFeedback,
+} = require('../services/pipeline/stages/stage6_generateModeSpecificScript');
 const { cleanKhmerSpokenText } = require('../services/pipeline/stages/stage6PromptAndConsistency');
 const { cleanTextForTts } = require('../services/ttsService');
+const { runRepairBrokenSegmentsJob } = require('../services/repairBrokenService');
+const { saveSeriesMetadata, getSeriesMetadata } = require('../services/episodeService');
+const os = require('node:os');
 
 test('1. Hanyu Pinyin syllable validator accepts real Pinyin names and rejects English/Romanized-Khmer words', () => {
   for (const good of ['Lin', 'Feng', 'Su', 'Mei', 'Zhang', 'Jingjing', 'Chuan', 'Lín', 'Chuān', 'Zhāng', 'Jīngjīng', 'Ouyang', 'Zeng', 'Zhiwei']) {
@@ -311,4 +318,220 @@ test('7. Frontend ESM translationQuality.js matches Backend CommonJS 100% (Brand
   assert.deepEqual(feScan.textBrokenSegmentIds, beScan.textBrokenSegmentIds);
   assert.deepEqual(feScan.voiceBrokenSegmentIds, beScan.voiceBrokenSegmentIds);
   assert.equal(feScan.totalBrokenCount, beScan.totalBrokenCount);
+});
+
+test('8. Global luxury car brands & multi-word brand phrases (Rolls-Royce, Land Rover, Range Rover) pass 100% parity while standalone generic/foreign words remain rejected', async () => {
+  const frontendTqUrl = pathToFileURL(
+    path.resolve(__dirname, '../../frontend/src/utils/translationQuality.js')
+  ).href;
+  const fe = await import(frontendTqUrl);
+
+  assert.deepEqual(
+    Array.from(fe.ALLOWED_ENGLISH_BRAND_PHRASES).sort(),
+    Array.from(ALLOWED_ENGLISH_BRAND_PHRASES).sort(),
+    'ALLOWED_ENGLISH_BRAND_PHRASES must match 100% between backend and frontend'
+  );
+
+  const allowedBrandCases = [
+    ['比劳斯莱斯的后排还得劲', 'ស្រួលជាងកៅអីក្រោយ Rolls-Royce ទៀត'],
+    ['比劳斯莱斯的后排还得劲', 'ស្រួលជាងកៅអីក្រោយ Rolls Royce ទៀត'],
+    ['兄弟開路虎的感覺嗎？', 'អារម្មណ៍ដែលបងប្អូនបើកឡាន Land Rover នោះ?'],
+    ['我都沒開上攬勝', 'ខ្ញុំមិនទាន់បានបើក Range Rover ផង'],
+    ['路虎攬勝', 'Range Rover'],
+    ['迈巴赫来了', 'ឡាន Maybach មកដល់ហើយ'],
+    ['宾利和兰博基尼', 'ឡាន Bentley និង Lamborghini'],
+  ];
+  for (const [cn, km] of allowedBrandCases) {
+    const beRes = validateKhmerTranslationQuality(km, cn);
+    const feRes = fe.validateKhmerTranslationQuality(km, cn);
+    assert.equal(beRes.valid, true, `Backend rejected valid brand "${km}" (${beRes.code}: ${beRes.reason})`);
+    assert.equal(feRes.valid, true, `Frontend rejected valid brand "${km}" (${feRes.code}: ${feRes.reason})`);
+    assert.deepEqual(findDisallowedLatinWords(km, cn), []);
+    assert.deepEqual(fe.findDisallowedLatinWords(km, cn), []);
+  }
+
+  // Standalone tokens from brand phrases ("Land", "Rover"), general English verbs ("add"),
+  // and foreign/cartoon names or fake-Pinyin splits ("Usagi", "U sa gi", "Tom", "Jerry", "Spike", "Spark") must stay rejected
+  const rejectedCases = [
+    ['土地很大', 'Land នេះធំណាស់', 'FOREIGN_LATIN_LEAK'],
+    ['兄弟开路虎', 'បងប្អូនបើកឡាន Rover', 'FOREIGN_LATIN_LEAK'],
+    ['对 之前一直没加', 'មែន មុននេះអត់ទាន់ add ទេ', 'FOREIGN_LATIN_LEAK'],
+    ['我想要乌萨奇', 'ខ្ញុំចង់បាន Usagi', 'FOREIGN_LATIN_LEAK'],
+    ['我想要乌萨奇', 'ខ្ញុំចង់បាន U sa gi', 'FOREIGN_LATIN_LEAK'],
+    ['乌萨奇', 'Usagi?', 'NO_KHMER_LETTERS_FOR_DIALOGUE'],
+    ['汤姆', 'Tom?', 'NO_KHMER_LETTERS_FOR_DIALOGUE'],
+    ['那是不是还有杰瑞', 'អញ្ចឹងមាន Jerry ដែរមែនទេ?', 'FOREIGN_LATIN_LEAK'],
+    ['斯帕克应该在一楼', 'Spike គួរនៅជាន់ទី 1', 'FOREIGN_LATIN_LEAK'],
+    ['斯帕克应该在一楼', 'Spark គួរនៅជាន់ទី 1', 'FOREIGN_LATIN_LEAK'],
+  ];
+  for (const [cn, km, expectedCode] of rejectedCases) {
+    const beRes = validateKhmerTranslationQuality(km, cn);
+    const feRes = fe.validateKhmerTranslationQuality(km, cn);
+    assert.equal(beRes.valid, false, `Backend should reject "${km}"`);
+    assert.equal(beRes.code, expectedCode, `Backend code mismatch on "${km}": got ${beRes.code}`);
+    assert.equal(feRes.valid, false, `Frontend should reject "${km}"`);
+    assert.equal(feRes.code, expectedCode, `Frontend code mismatch on "${km}": got ${feRes.code}`);
+  }
+});
+
+test('9. Repair pre-seeds forbiddenLatinWords on Pass 1 and escalates to strict pure-Khmer rescue on repeated Latin/no-Khmer leaks (add, Usagi, Tom, Jerry, Spike)', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dragondub-strict-khmer-repair-'));
+  const projectsDir = path.join(tmpRoot, 'projects');
+  fs.mkdirSync(projectsDir, { recursive: true });
+  const seriesId = 'series_latin_leak_escalation';
+  const episodeId = 'ep_32';
+
+  try {
+    saveSeriesMetadata(
+      {
+        id: seriesId,
+        title: 'Strict Pure Khmer Repair Test',
+        episodes: [
+          {
+            id: episodeId,
+            episodeNumber: 32,
+            title: 'EP32',
+            scriptData: {
+              hasScript: true,
+              segments: [
+                {
+                  id: 1,
+                  startSec: 0,
+                  endSec: 2,
+                  chineseText: '对 之前一直没加',
+                  khmerText: 'មែន មុននេះអត់ទាន់ add ទេ',
+                  ttsStatus: 'pending',
+                },
+                {
+                  id: 2,
+                  startSec: 2,
+                  endSec: 4,
+                  chineseText: '我想要乌萨奇',
+                  khmerText: 'ខ្ញុំចង់បាន Usagi',
+                  ttsStatus: 'pending',
+                },
+                {
+                  id: 3,
+                  startSec: 4,
+                  endSec: 5.5,
+                  chineseText: '乌萨奇',
+                  khmerText: 'Usagi?',
+                  ttsStatus: 'pending',
+                },
+                {
+                  id: 4,
+                  startSec: 5.5,
+                  endSec: 7.5,
+                  chineseText: '斯帕克应该在一楼',
+                  khmerText: 'Spike គួរនៅជាន់ទី 1',
+                  ttsStatus: 'pending',
+                },
+              ],
+            },
+          },
+        ],
+      },
+      { projectsDir }
+    );
+
+    const calls = [];
+    const mockAiClient = {
+      models: {
+        generateContent: async ({ contents, config }) => {
+          const promptText = Array.isArray(contents) ? contents.join('\n') : String(contents || '');
+          const sysText = String(config?.systemInstruction || '');
+          calls.push({ promptText, sysText });
+
+          // Pass 1 (Batch): fixes #1 immediately using pre-seeded forbiddenLatinWords, still fails #2/#3/#4
+          if (calls.length === 1) {
+            return {
+              text: JSON.stringify([
+                { id: 1, khmerText: 'មែនហើយ មុននេះអត់ទាន់បានបន្ថែមគ្នាទេ។' },
+                { id: 2, khmerText: 'ខ្ញុំចង់បាន U sa gi' },
+                { id: 3, khmerText: 'Usagi?' },
+                { id: 4, khmerText: 'Spark គួរនៅជាន់ទី 1' },
+              ]),
+            };
+          }
+          // Pass 2 (Retry Batch): still leaks on #2/#3/#4 to force single-line rescue
+          if (calls.length === 2) {
+            return {
+              text: JSON.stringify([
+                { id: 2, khmerText: 'ខ្ញុំចង់បាន U sa gi' },
+                { id: 3, khmerText: 'Usagi?' },
+                { id: 4, khmerText: 'Spark គួរនៅជាន់ទី 1' },
+              ]),
+            };
+          }
+          // Single-line rescue: fail attempt 0 to trigger attempt 1 STRICT PURE KHMER mode!
+          if (promptText.includes('STRICT PURE KHMER REPAIR')) {
+            if (promptText.includes('sourceChineseToTranslate: "我想要乌萨奇"')) {
+              return { text: JSON.stringify({ id: 2, khmerText: 'ខ្ញុំចង់បានអ៊ូសាហ្គី។' }) };
+            }
+            if (promptText.includes('sourceChineseToTranslate: "乌萨奇"')) {
+              return { text: JSON.stringify({ id: 3, khmerText: 'អ៊ូសាហ្គី?' }) };
+            }
+            return { text: JSON.stringify({ id: 4, khmerText: 'ស្ប៉ៃក៍គួរនៅជាន់ទីមួយ។' }) };
+          }
+          // Single-line attempt 0 intentionally leaks again to verify strict pure-Khmer escalation
+          if (promptText.includes('sourceChineseToTranslate: "我想要乌萨奇"')) {
+            return { text: JSON.stringify({ id: 2, khmerText: 'ខ្ញុំចង់បាន Usagi' }) };
+          }
+          if (promptText.includes('sourceChineseToTranslate: "乌萨奇"')) {
+            return { text: JSON.stringify({ id: 3, khmerText: 'Usagi?' }) };
+          }
+          return { text: JSON.stringify({ id: 4, khmerText: 'Spike គួរនៅជាន់ទី 1' }) };
+        },
+      },
+    };
+
+    const result = await runRepairBrokenSegmentsJob(
+      {
+        jobId: 'job_strict_khmer_test',
+        seriesId,
+        episodeId,
+        config: { repairText: true, repairVoice: false, skipTts: true },
+      },
+      {
+        projectsDir,
+        baseUploadsDir: tmpRoot,
+        aiClient: mockAiClient,
+        fallbackModels: ['gemini-3.5-flash-lite'],
+      }
+    );
+
+    assert.equal(result.status, 'completed');
+    assert.equal(result.textFixed, 4);
+    assert.equal(result.remainingCount, 0);
+
+    // Pass 1 must ALREADY include pre-seeded forbiddenLatinWords & previousRejectedText
+    assert.match(calls[0].promptText, /forbiddenLatinWords/);
+    assert.match(calls[0].promptText, /"add"/);
+    assert.match(calls[0].promptText, /"Usagi"/);
+    assert.match(calls[0].promptText, /CRITICAL REPAIR OVERRIDE/);
+
+    // Final single-line rescue must switch to STRICT PURE KHMER prompt + clean system instruction (no conflicting Pinyin rule!)
+    const strictCalls = calls.filter((c) => c.promptText.includes('STRICT PURE KHMER REPAIR'));
+    assert.equal(strictCalls.length, 3, 'Expected strict pure-Khmer escalation on all 3 stubborn lines (#2, #3, #4)');
+    for (const sc of strictCalls) {
+      assert.match(sc.sysText, /ZERO English\/Latin\/Pinyin\/Romaji letters/);
+      assert.doesNotMatch(sc.sysText, /Spaced Hanyu Pinyin/);
+    }
+
+    const refreshed = getSeriesMetadata(seriesId, { projectsDir, forceDisk: true });
+    const segs = refreshed.episodes[0].scriptData.segments;
+    assert.equal(segs[0].khmerText, 'មែនហើយ មុននេះអត់ទាន់បានបន្ថែមគ្នាទេ។');
+    assert.equal(segs[1].khmerText, 'ខ្ញុំចង់បានអ៊ូសាហ្គី។');
+    assert.equal(segs[2].khmerText, 'អ៊ូសាហ្គី?');
+    assert.equal(segs[3].khmerText, 'ស្ប៉ៃក៍គួរនៅជាន់ទីមួយ។');
+
+    // Stage 6 feedback for NO_KHMER_LETTERS_FOR_DIALOGUE on non-Pinyin foreign name must instruct PURE KHMER SCRIPT
+    const qUsagiCue = validateKhmerTranslationQuality('Usagi?', '乌萨奇');
+    assert.equal(qUsagiCue.code, 'NO_KHMER_LETTERS_FOR_DIALOGUE');
+    const stage6Fb = buildSingleLineRescueFeedback(qUsagiCue, 'Usagi?', '乌萨奇');
+    assert.match(stage6Fb, /PURE KHMER SCRIPT/);
+    assert.match(stage6Fb, /Usagi/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

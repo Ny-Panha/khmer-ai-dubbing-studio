@@ -180,9 +180,16 @@ async function handleMetadataOnlySpeedUpdate(ctx) {
   return { success: true, segment: responseSegment, audioOutdated: true };
 }
 
-function resolveRetimingSource(segment) {
-  const existingAudioPath = resolveMediaFile(firstTruthy(segment.audioPath, segment.audioFile, segment.audioUrl));
-  const rawAudioPath = resolveMediaFile(firstTruthy(segment.rawAudioPath, segment.rawAudioFile));
+function resolveRetimingSource(segment, scope = null) {
+  const existingRef = firstTruthy(segment.audioPath, segment.audioFile, segment.audioUrl);
+  const rawRef = firstTruthy(segment.rawAudioPath, segment.rawAudioFile);
+  const scopeFor = (ref) => (
+    scope && ref && !path.isAbsolute(ref) && !/^[/\\]?uploads[/\\]/i.test(String(ref))
+      ? scope
+      : {}
+  );
+  const existingAudioPath = resolveMediaFile(existingRef, scopeFor(existingRef));
+  const rawAudioPath = resolveMediaFile(rawRef, scopeFor(rawRef));
   const rawText = String(getRawSegmentText(segment));
   const rawTextHash = computeTextSha256(rawText);
   const requestedVoice = firstTruthy(segment.voiceId, segment.khmerVoiceId, segment.actualVoiceId);
@@ -346,7 +353,10 @@ function validateSegmentSpeedRequest(body) {
 
 async function executeFfmpegSpeedRetiming(params) {
   const { cleanSeries, cleanEpisode, segment, segments, segmentIndex, segmentUid, segmentId, speed, jobKey, jobSeq, setOutputPath } = params;
-  const { sourcePath, canUseNaturalAudio, rawTextHash, initialVoiceIdentity } = resolveRetimingSource(segment);
+  const { sourcePath, canUseNaturalAudio, rawTextHash, initialVoiceIdentity } = resolveRetimingSource(segment, {
+    seriesId: cleanSeries,
+    episodeId: cleanEpisode,
+  });
   if (!sourcePath || !isInsideUploadsRoot(sourcePath)) {
     return { status: 409, body: { success: false, error: "The segment has no available audio file to retime" } };
   }

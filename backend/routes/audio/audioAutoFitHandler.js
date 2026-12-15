@@ -9,14 +9,18 @@ const {
 const {
   MAX_NATURAL_SPEED,
   DEFAULT_BREATHING_GAP_SEC,
-  extractCleanAudioCandidate,
+  stripUrlQuery,
   resolveSegmentBaseAudioDuration,
   computeTwoStageAutoFitPlacement,
 } = require("../../utils/autoFitPlacement");
 const { parseTimeToSec, getMediaDuration } = require("../../services/ffmpegService");
 const { parseMp3DurationFast } = require("../../utils/mp3Duration");
 const { getUploadsDir, firstTruthy } = require("./audioHelpers");
-const { clearWaveformFields, appendAutoFitProgressLog } = require("./audioAutoFitPersistence");
+const {
+  resolveAutoFitSegmentAudioPath,
+  clearWaveformFields,
+  appendAutoFitProgressLog,
+} = require("./audioAutoFitPersistence");
 
 const r3 = (n) => parseFloat(Number(n || 0).toFixed(3));
 
@@ -41,13 +45,13 @@ function createAllowedAutoFitAudioPathChecker(seriesId, episodeId) {
   };
 }
 
-function buildAutoFitWorkItems(updatedSegments, targetSet, isAllowedAutoFitAudioPath) {
+function buildAutoFitWorkItems(updatedSegments, targetSet, isAllowedAutoFitAudioPath, scope = null) {
   const workItems = [];
   for (let i = 0; i < updatedSegments.length; i++) {
     const seg = { ...updatedSegments[i] };
     if (targetSet && !targetSet.has(String(seg.id ?? i))) continue;
-    const resolvedAudio = resolveMediaFile(extractCleanAudioCandidate(seg));
-    if (!resolvedAudio || !isAllowedAutoFitAudioPath(resolvedAudio) || !fs.existsSync(resolvedAudio)) continue;
+    const resolvedAudio = resolveAutoFitSegmentAudioPath(seg, scope, isAllowedAutoFitAudioPath);
+    if (!resolvedAudio) continue;
     const slotStart = typeof seg.startSec === "number" ? seg.startSec : parseTimeToSec(seg.start, i * 4);
     const slotEnd = typeof seg.endSec === "number" ? seg.endSec : parseTimeToSec(seg.end, slotStart + 2.5);
     workItems.push({
@@ -88,8 +92,12 @@ async function getAutoFitAudioDuration(filePath, durationProbe = getMediaDuratio
   return durationProbe(filePath);
 }
 
-async function restoreRawBaseAudioIfSafe(seg, resolvedAudio, priorFileSpeed, isAllowedAutoFitAudioPath, durationProbe = getMediaDuration) {
-  const resolvedRawCandidate = seg.rawAudioPath ? resolveMediaFile(seg.rawAudioPath) : null;
+async function restoreRawBaseAudioIfSafe(seg, resolvedAudio, priorFileSpeed, isAllowedAutoFitAudioPath, durationProbe = getMediaDuration, scope = null) {
+  const rawCandidate = seg.rawAudioPath ? stripUrlQuery(seg.rawAudioPath) : null;
+  const rawScope = rawCandidate && !path.isAbsolute(rawCandidate) && !/^[/\\]?uploads[/\\]/i.test(rawCandidate)
+    ? (scope || {})
+    : {};
+  const resolvedRawCandidate = rawCandidate ? resolveMediaFile(rawCandidate, rawScope) : null;
   const cleanBasePath = (
     resolvedRawCandidate &&
     isAllowedAutoFitAudioPath(resolvedRawCandidate) &&
@@ -114,11 +122,11 @@ async function restoreRawBaseAudioIfSafe(seg, resolvedAudio, priorFileSpeed, isA
   return { restored: false, fileDur: null };
 }
 
-async function probeSingleAutoFitItem(item, isAllowedAutoFitAudioPath, durationProbe = getMediaDuration) {
+async function probeSingleAutoFitItem(item, isAllowedAutoFitAudioPath, durationProbe = getMediaDuration, scope = null) {
   const { seg, resolvedAudio, slotDur } = item;
   const probedBefore = await getAutoFitAudioDuration(resolvedAudio, durationProbe).catch(() => null);
   const initialFileSpeed = inferAudioFileSpeed(seg, probedBefore || 0);
-  const restoredRes = await restoreRawBaseAudioIfSafe(seg, resolvedAudio, initialFileSpeed, isAllowedAutoFitAudioPath, durationProbe);
+  const restoredRes = await restoreRawBaseAudioIfSafe(seg, resolvedAudio, initialFileSpeed, isAllowedAutoFitAudioPath, durationProbe, scope);
 
   if (restoredRes.restored && restoredRes.fileDur > 0) {
     const dur = r3(restoredRes.fileDur);
@@ -133,7 +141,7 @@ async function probeSingleAutoFitItem(item, isAllowedAutoFitAudioPath, durationP
   return { baseDur: fallbackBase, fileSpeed: fallbackFileSpeed, fileDur: r3(fallbackBase / fallbackFileSpeed), restoredRawAudio: false };
 }
 
-async function probeAutoFitDurationsInParallel(workItems, abortState, isAllowedAutoFitAudioPath = null) {
+async function probeAutoFitDurationsInParallel(workItems, abortState, isAllowedAutoFitAudioPath = null, scope = null) {
   const probedMap = new Map();
   if (workItems.length === 0) return probedMap;
   const allowCheck = typeof isAllowedAutoFitAudioPath === "function" ? isAllowedAutoFitAudioPath : () => false;
@@ -144,7 +152,7 @@ async function probeAutoFitDurationsInParallel(workItems, abortState, isAllowedA
     Array.from({ length: probeWorkers }, async () => {
       while (probeCursor < workItems.length && !abortState.aborted) {
         const item = workItems[probeCursor++];
-        const timing = await probeSingleAutoFitItem(item, allowCheck);
+        const timing = await probeSingleAutoFitItem(item, allowCheck, getMediaDuration, scope);
         item.currentDur = timing.baseDur;
         probedMap.set(item.idx, timing);
       }

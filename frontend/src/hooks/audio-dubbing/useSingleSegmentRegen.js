@@ -17,6 +17,7 @@ import { buildSingleRegenMergedSegment } from './ttsBatchHelpers';
 import { findSharedAudioFiles, resolveAutoFitVoiceSwitchWindow } from './voiceSwitchHelpers';
 import { resolveVoiceSwitchSynthesisSettings, preserveFittedClipSlotBounds } from './voiceSwitchMetadata.js';
 import { buildAlignedAcknowledgmentTextPatch } from '../../utils/translationQuality';
+import { resolveMediaUrl } from '../../utils/mediaUrls';
 
 function focusInspectorKhmerTextarea() {
   setTimeout(() => {
@@ -122,8 +123,8 @@ function notifySegmentAudioHotSwap({ seriesId, episodeId, oldAudioUrl, merged })
         episodeId,
         segmentId: merged.id,
         segmentUid: merged._uid,
-        oldAudioUrl: oldAudioUrl || null,
-        newAudioUrl: merged.audioUrl,
+        oldAudioUrl: oldAudioUrl ? resolveMediaUrl(oldAudioUrl) : null,
+        newAudioUrl: resolveMediaUrl(merged.audioUrl),
         audioStartSec: merged.audioStartSec ?? merged.startSec ?? 0,
         segment: merged,
       },

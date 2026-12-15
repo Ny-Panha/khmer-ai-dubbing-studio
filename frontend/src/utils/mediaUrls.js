@@ -1,4 +1,4 @@
-const DEFAULT_DEV_BACKEND_URL = 'http://localhost:5000';
+const DEFAULT_DEV_BACKEND_URL = 'http://127.0.0.1:5000';
 
 export function resolveMediaUrl(value) {
   if (typeof value !== 'string' || value.length === 0) return value;
@@ -16,7 +16,12 @@ export function resolveMediaUrl(value) {
   } else {
     try {
       const parsed = new URL(value, origin);
-      if (parsed.origin === origin && (parsed.pathname.startsWith('/uploads/') || parsed.pathname === '/uploads')) {
+      const isLocalBackendOrigin =
+        parsed.port === '5000' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+      if (
+        (parsed.origin === origin || isLocalBackendOrigin) &&
+        (parsed.pathname.startsWith('/uploads/') || parsed.pathname === '/uploads')
+      ) {
         uploadPath = `${parsed.pathname}${parsed.search}${parsed.hash}`;
       }
     } catch (error) {

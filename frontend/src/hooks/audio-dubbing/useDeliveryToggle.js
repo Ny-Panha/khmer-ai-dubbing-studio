@@ -9,6 +9,7 @@ import {
   resolveDryAudioFieldsForOutLoud,
 } from '../../utils/voiceCacheUtils';
 import { resolveSegmentAudioUrl } from '../../utils/audioSyncUtils';
+import { resolveMediaUrl } from '../../utils/mediaUrls';
 import { suppressNextBackendSync } from '../../utils/projectStorage';
 import {
   retryEditedClipTts,
@@ -88,8 +89,8 @@ function notifyDeliveryAudioHotSwap({ seriesId, episodeId, oldAudioUrl, committe
         episodeId,
         segmentId: committedSeg.id,
         segmentUid: committedSeg._uid,
-        oldAudioUrl: oldAudioUrl || null,
-        newAudioUrl: committedSeg.audioUrl,
+        oldAudioUrl: oldAudioUrl ? resolveMediaUrl(oldAudioUrl) : null,
+        newAudioUrl: resolveMediaUrl(committedSeg.audioUrl),
         audioStartSec: committedSeg.audioStartSec ?? committedSeg.startSec ?? 0,
         deliveryOnly: Boolean(deliveryOnly),
         audioFileUnchanged,

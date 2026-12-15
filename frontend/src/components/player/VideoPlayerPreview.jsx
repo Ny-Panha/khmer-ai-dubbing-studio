@@ -10,6 +10,11 @@ import { isVideoClipMutedAtTime } from '../../utils/audioSyncUtils';
 import { isPureNonSpeechSegment } from '../../utils/speechIntervals';
 import { usePlayerAudioSync } from './usePlayerAudioSync';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
+import {
+  NextEpisodeVideoPreloader,
+  shouldPreloadNextEpisodeVideo,
+  captureVideoFrameDataUrl,
+} from '../../utils/videoPreloadUtils';
 
 import { PlayerBottomBar } from './PlayerControls';
 import LiveSubtitleOverlay from './LiveSubtitleOverlay';
@@ -82,6 +87,7 @@ function VideoPlayerPreview({
   isVoiceTrackMuted = false,
   autoNextEpisode = true,
   onToggleAutoNextEpisode = null,
+  nextEpisodeVideoUrl = null,
   playbackRate = 1,
   onChangePlaybackRate = null,
   bgmAudioUrl = null,
@@ -95,11 +101,23 @@ function VideoPlayerPreview({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [isRecoveringVideo, setIsRecoveringVideo] = useState(false);
+  const [transitionPosterUrl, setTransitionPosterUrl] = useState(null);
   const [uploadError, setUploadError] = useState(null);
   const [canvasBounds, setCanvasBounds] = useState({ width: 0, height: 0 });
   const containerRef = useRef(null);
   const canvasContainerRef = useRef(null);
   const videoRecoveryRef = useRef(null);
+  const nextEpisodePreloaderRef = useRef(null);
+  const getNextEpisodePreloader = useCallback(() => {
+    if (!nextEpisodePreloaderRef.current || nextEpisodePreloaderRef.current.destroyed) {
+      nextEpisodePreloaderRef.current = new NextEpisodeVideoPreloader({ maxPosters: 6, maxWarmed: 12 });
+    }
+    return nextEpisodePreloaderRef.current;
+  }, []);
+  useEffect(() => () => {
+    nextEpisodePreloaderRef.current?.destroy();
+    nextEpisodePreloaderRef.current = null;
+  }, []);
 
   const srcW = Number(videoMetadata?.width || selectedVideo?.width) || videoMeta.width || 0;
   const srcH = Number(videoMetadata?.height || selectedVideo?.height) || videoMeta.height || 0;
@@ -400,25 +418,57 @@ function VideoPlayerPreview({
       : (!voiceSettings?.youtubeSafeAudio ? cleanBgAudioUrl : null))
     : null);
 
+  const resolvedNextEpisodeVideoUrl = resolveMediaUrl(nextEpisodeVideoUrl);
+  const selectedThumbnailPosterUrl = resolveMediaUrl(selectedVideo?.thumbnailUrl);
+
+  const maybePreloadNextEpisode = useCallback((liveTime = currentTimeRef.current) => {
+    if (!resolvedNextEpisodeVideoUrl || resolvedNextEpisodeVideoUrl === currentVideoSrc) return;
+    const video = videoRef?.current;
+    if (!video) return;
+    const dur = Number.isFinite(duration) && duration > 0 ? duration : (video.duration || 0);
+    const shouldWarm = shouldPreloadNextEpisodeVideo({
+      nextVideoUrl: resolvedNextEpisodeVideoUrl,
+      currentVideoUrl: currentVideoSrc,
+      currentVideoReadyState: video.readyState,
+      currentTime: Number.isFinite(liveTime) ? liveTime : (video.currentTime || 0),
+      duration: dur,
+      isPlaying: Boolean(isPlaying || !video.paused),
+      isVideoSeeking: Boolean(video.seeking),
+      isVideoBuffering: Boolean(isRecoveringVideo),
+    });
+    if (shouldWarm) {
+      getNextEpisodePreloader().warm(resolvedNextEpisodeVideoUrl, { capturePoster: true });
+    }
+  }, [resolvedNextEpisodeVideoUrl, currentVideoSrc, videoRef, duration, isPlaying, isRecoveringVideo, getNextEpisodePreloader, currentTimeRef]);
+
   useLayoutEffect(() => {
     const video = videoRef?.current;
     if (!video) return;
     const prevSrc = video.getAttribute('src');
     if (currentVideoSrc) {
       if (prevSrc !== currentVideoSrc) {
+        nextEpisodePreloaderRef.current?.abort();
+        const cachedPoster =
+          nextEpisodePreloaderRef.current?.getPoster(currentVideoSrc) ||
+          selectedThumbnailPosterUrl ||
+          captureVideoFrameDataUrl(video);
+        setTransitionPosterUrl(cachedPoster || null);
         if (prevSrc) {
           releaseAudioForVideoSourceChange();
           video.pause();
         }
         video.setAttribute('src', currentVideoSrc);
+        video.load();
       }
     } else if (prevSrc) {
+      nextEpisodePreloaderRef.current?.abort();
+      setTransitionPosterUrl(null);
       releaseAudioForVideoSourceChange();
       video.pause();
       video.removeAttribute('src');
       video.load();
     }
-  }, [currentVideoSrc, videoRef, releaseAudioForVideoSourceChange]);
+  }, [currentVideoSrc, selectedThumbnailPosterUrl, videoRef, releaseAudioForVideoSourceChange]);
 
   useLayoutEffect(() => {
     return () => {
@@ -545,16 +595,70 @@ function VideoPlayerPreview({
     videoRecoveryRef.current = null;
   }, []);
 
+  const maybePreloadNextEpisodeRef = useRef(maybePreloadNextEpisode);
+  maybePreloadNextEpisodeRef.current = maybePreloadNextEpisode;
+
+  // Guarantee "Loading video..." clears as soon as frames are available (even on episode switches or cached readyState >= 2)
+  useEffect(() => {
+    const video = videoRef?.current;
+    if (!video || !currentVideoSrc) {
+      setIsRecoveringVideo(false);
+      return undefined;
+    }
+    const clearIfReady = () => {
+      if (video.readyState >= 2) {
+        setIsRecoveringVideo(false);
+        maybePreloadNextEpisodeRef.current?.(currentTimeRef.current);
+      }
+    };
+    const clearOnError = () => setIsRecoveringVideo(false);
+
+    clearIfReady();
+    video.addEventListener('loadeddata', clearIfReady);
+    video.addEventListener('canplay', clearIfReady);
+    video.addEventListener('seeked', clearIfReady);
+    video.addEventListener('playing', clearIfReady);
+    video.addEventListener('error', clearOnError);
+    return () => {
+      video.removeEventListener('loadeddata', clearIfReady);
+      video.removeEventListener('canplay', clearIfReady);
+      video.removeEventListener('seeked', clearIfReady);
+      video.removeEventListener('playing', clearIfReady);
+      video.removeEventListener('error', clearOnError);
+    };
+  }, [currentVideoSrc, episodeSourceKey, videoRef, currentTimeRef]);
+
+  // Silently preload EP + 1 when idle on a ready episode or once playback enters the final 12 seconds
+  useEffect(() => {
+    if (!resolvedNextEpisodeVideoUrl) return undefined;
+    maybePreloadNextEpisodeRef.current?.(currentTimeRef.current);
+    if (typeof subscribePlayhead !== 'function') return undefined;
+    return subscribePlayhead((liveTime) => {
+      maybePreloadNextEpisodeRef.current?.(liveTime);
+    });
+  }, [subscribePlayhead, resolvedNextEpisodeVideoUrl, currentVideoSrc, isPlaying, currentTimeRef]);
+
   const handleVideoReady = useCallback((e) => {
     const video = e?.currentTarget || videoRef?.current;
-    if (video?.readyState >= 2) setIsRecoveringVideo(false);
+    if (video?.readyState >= 2) {
+      setIsRecoveringVideo(false);
+      if (currentVideoSrc && (video.currentTime || 0) <= 0.15) {
+        const preloader = getNextEpisodePreloader();
+        if (!preloader.getPoster(currentVideoSrc)) {
+          const framePoster = captureVideoFrameDataUrl(video);
+          if (framePoster) preloader.rememberPoster(currentVideoSrc, framePoster);
+        }
+      }
+      maybePreloadNextEpisode(currentTimeRef.current);
+    }
     syncLiveDuckingAtTime(currentTimeRef.current);
-  }, [videoRef, syncLiveDuckingAtTime, currentTimeRef]);
+  }, [videoRef, currentVideoSrc, getNextEpisodePreloader, maybePreloadNextEpisode, syncLiveDuckingAtTime, currentTimeRef]);
 
   const handleInternalLoadedMetadata = (e) => {
     if (onLoadedMetadata) onLoadedMetadata(e);
     syncLiveDuckingAtTime(currentTimeRef.current);
     const v = e.target;
+    if (v?.readyState >= 2) setIsRecoveringVideo(false);
     if (v && v.videoWidth && v.videoHeight) {
       const r = v.videoWidth / v.videoHeight;
       setVideoMeta({
@@ -1568,10 +1672,18 @@ function VideoPlayerPreview({
                   ? 'contrast(1.05) brightness(1.015) saturate(1.08)'
                   : 'none';
 
+                const activePosterUrl =
+                  transitionPosterUrl ||
+                  nextEpisodePreloaderRef.current?.getPoster(currentVideoSrc) ||
+                  selectedThumbnailPosterUrl ||
+                  undefined;
+
                 return (
                   <video
                     ref={videoRef}
                     preload="auto"
+                    playsInline
+                    poster={activePosterUrl}
                     crossOrigin="anonymous"
                     muted={shouldMuteVideoEl}
                     onTimeUpdate={handleInternalTimeUpdate}

@@ -42,8 +42,9 @@ import {
   resolveVoiceSwitchSynthesisSettings,
   preserveFittedClipSlotBounds,
 } from './voiceSwitchMetadata.js';
+import { resolveMediaUrl } from '../../utils/mediaUrls';
 
-function notifyVoiceSwitchHotSwap({ seriesId, episodeId, oldAudioUrl, seg }) {
+function notifyVoiceSwitchHotSwap({ seriesId, episodeId, oldAudioUrl, seg, instantCacheHit = false }) {
   if (typeof window === 'undefined' || !seg?.audioUrl) return;
   try {
     window.dispatchEvent(new CustomEvent('segment-audio-updated', {
@@ -52,9 +53,10 @@ function notifyVoiceSwitchHotSwap({ seriesId, episodeId, oldAudioUrl, seg }) {
         episodeId,
         segmentId: seg.id,
         segmentUid: seg._uid,
-        oldAudioUrl: oldAudioUrl || null,
-        newAudioUrl: seg.audioUrl,
+        oldAudioUrl: oldAudioUrl ? resolveMediaUrl(oldAudioUrl) : null,
+        newAudioUrl: resolveMediaUrl(seg.audioUrl),
         audioStartSec: seg.audioStartSec ?? seg.startSec ?? 0,
+        instantCacheHit: Boolean(instantCacheHit),
         segment: seg,
       },
     }));
@@ -100,6 +102,7 @@ function buildVoicePersistPatch(seg) {
     ...(seg.speed !== undefined ? { speed: seg.speed } : {}),
     ...(seg.voiceProvider ? { voiceProvider: seg.voiceProvider } : {}),
     audioOutdated: Boolean(seg.audioOutdated),
+    voiceMismatch: Boolean(seg.voiceMismatch),
     isVoiceSwitching: Boolean(seg.isVoiceSwitching),
     ...(seg.ttsStatus !== undefined ? { ttsStatus: seg.ttsStatus } : {}),
     ...(seg.previousAudioUrl !== undefined ? { previousAudioUrl: seg.previousAudioUrl } : {}),
@@ -114,6 +117,7 @@ function buildVoicePersistPatch(seg) {
     ...(seg.rawAudioFile !== undefined ? { rawAudioFile: seg.rawAudioFile } : {}),
     ...(seg.rawVoiceId !== undefined ? { rawVoiceId: seg.rawVoiceId } : {}),
     ...(seg.actualVoiceId !== undefined ? { actualVoiceId: seg.actualVoiceId } : {}),
+    ...(seg.audioSignature !== undefined ? { audioSignature: seg.audioSignature } : {}),
     ...(seg.audioDurationSec !== undefined ? { audioDurationSec: seg.audioDurationSec } : {}),
     ...(seg.audioDuration !== undefined ? { audioDuration: seg.audioDuration } : {}),
     ...(seg.finalAudioDuration !== undefined ? { finalAudioDuration: seg.finalAudioDuration } : {}),
@@ -337,6 +341,7 @@ export function useSingleClipVoiceSwitch({
       episodeId: p.episodeAtStart,
       oldAudioUrl: p.previousAudioUrl || p.targetSeg?.audioUrl || null,
       seg: instantSeg,
+      instantCacheHit: true,
     });
     persistLocalVoiceSegments(p.seriesIdAtStart, p.episodeAtStart, instantSegments, commitTs);
     persistBackendVoicePatch({

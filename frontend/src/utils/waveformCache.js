@@ -3,7 +3,69 @@ import { resolveSegmentAudioUrl } from './audioSyncUtils.js';
 
 // Bounded LRU cache of real decoded waveform peaks keyed by [seriesId, episodeId, audioUrl, audioSignature].
 export const decodedPeaks = new Map();
+const decodedPeaksByMediaPath = new Map();
+const decodedPeaksByExactPath = new Map();
 const loadedEpisodes = new Map(); // `${seriesId}::${episodeId}` -> Promise<void> | true
+
+function extractNormalizedWaveformUrl(url, { keepQuery = false } = {}) {
+  if (!url || typeof url !== 'string') return null;
+  const trimmed = url.trim().split('#')[0];
+  if (!trimmed) return null;
+  const stripQuery = (value) => (keepQuery ? value : value.split('?')[0]);
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return keepQuery ? `${parsed.pathname}${parsed.search}` : parsed.pathname;
+    } catch (_err) {
+      return stripQuery(trimmed);
+    }
+  }
+  return stripQuery(trimmed);
+}
+
+function isContentHashedWaveformPath(pathname) {
+  if (!pathname || typeof pathname !== 'string') return false;
+  const fileName = pathname.split('/').pop() || '';
+  return /\.mp3$/i.test(fileName) && (
+    /^(?:ep_[a-z0-9_-]+_)?seg_[a-z0-9_-]+_[a-z0-9_-]+_(?:voice|thought|raw)_[a-f0-9]{8}\.mp3$/i.test(fileName) ||
+    /^segment_[a-z0-9_-]+_speed_[0-9]+(?:\.[0-9]+)?_[0-9]+\.mp3$/i.test(fileName)
+  );
+}
+
+function setBoundedMapEntry(map, key, val, limit = 1024) {
+  if (!key) return;
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= limit) map.delete(map.keys().next().value);
+  map.set(key, val);
+}
+
+function indexWaveformFallbackKeys(key, peaks) {
+  if (typeof key !== 'string' || !Array.isArray(peaks) || peaks.length === 0) return;
+  try {
+    const parsed = JSON.parse(key);
+    if (!Array.isArray(parsed) || parsed.length < 3) return;
+    const [seriesId, episodeId, rawUrl, sig = null] = parsed;
+    if (!seriesId || !episodeId || typeof rawUrl !== 'string') return;
+    const exactPath = extractNormalizedWaveformUrl(rawUrl, { keepQuery: true });
+    if (exactPath) {
+      setBoundedMapEntry(
+        decodedPeaksByExactPath,
+        JSON.stringify([seriesId, episodeId, exactPath, sig || null]),
+        peaks
+      );
+    }
+    const basePath = extractNormalizedWaveformUrl(rawUrl, { keepQuery: false });
+    if (basePath && isContentHashedWaveformPath(basePath)) {
+      setBoundedMapEntry(
+        decodedPeaksByMediaPath,
+        JSON.stringify([seriesId, episodeId, basePath]),
+        peaks
+      );
+    }
+  } catch (_err) {
+    // Ignore non-JSON keys (e.g., BGM waveform keys)
+  }
+}
 
 export function resolveSegAudioUrl(seg, seriesId = null, episodeId = null) {
   return resolveSegmentAudioUrl(seg, seriesId, episodeId);
@@ -19,10 +81,34 @@ export function storedPeaks(seg) {
     .find((peaks) => Array.isArray(peaks) && peaks.length > 0) || null;
 }
 
+export function getCachedWaveformPeaks(seriesId, episodeId, seg) {
+  const inline = storedPeaks(seg);
+  if (inline) return inline;
+  const key = waveformKey(seriesId, episodeId, seg);
+  const exact = decodedPeaks.get(key);
+  if (exact) return exact;
+  const resolvedUrl = resolveSegAudioUrl(seg, seriesId, episodeId);
+  if (!resolvedUrl) return undefined;
+  const exactPath = extractNormalizedWaveformUrl(resolvedUrl, { keepQuery: true });
+  if (exactPath) {
+    const originAgnosticHit = decodedPeaksByExactPath.get(
+      JSON.stringify([seriesId, episodeId, exactPath, seg?.audioSignature || null])
+    );
+    if (originAgnosticHit) return originAgnosticHit;
+  }
+  const basePath = extractNormalizedWaveformUrl(resolvedUrl, { keepQuery: false });
+  if (basePath && isContentHashedWaveformPath(basePath)) {
+    const immutableHit = decodedPeaksByMediaPath.get(
+      JSON.stringify([seriesId, episodeId, basePath])
+    );
+    if (immutableHit) return immutableHit;
+  }
+  return undefined;
+}
+
 function setBoundedPeak(key, peaks) {
-  if (decodedPeaks.has(key)) decodedPeaks.delete(key);
-  else if (decodedPeaks.size >= 1024) decodedPeaks.delete(decodedPeaks.keys().next().value);
-  decodedPeaks.set(key, peaks);
+  setBoundedMapEntry(decodedPeaks, key, peaks, 1024);
+  indexWaveformFallbackKeys(key, peaks);
 }
 
 export function measurePeaks(buffer, maxBins = 128) {
@@ -144,7 +230,7 @@ export async function ensureWaveformPeaks({
   for (let idx = 0; idx < segments.length; idx++) {
     const seg = segments[idx];
     const url = resolveSegAudioUrl(seg, seriesId, episodeId);
-    if (!url || storedPeaks(seg)) continue;
+    if (!url || getCachedWaveformPeaks(seriesId, episodeId, seg)) continue;
     const key = waveformKey(seriesId, episodeId, seg);
     if (decodedPeaks.has(key)) continue;
     const start = seg.audioStartSec ?? seg.startSec ?? parseTimeToSeconds(seg.start, idx * 4);
@@ -176,19 +262,31 @@ export async function ensureWaveformPeaks({
       }
       const item = queue[cursor++];
       if (!item || decodedPeaks.has(item.key)) continue;
-      try {
-        const res = await fetch(item.url, { signal, cache: 'force-cache', priority: 'low' });
-        if (!res.ok || signal?.aborted) continue;
-        const bytes = await res.arrayBuffer();
-        if (shouldPauseWaveformWork(signal, shouldPause)) return;
-        const buffer = await ctx.decodeAudioData(bytes);
-        if (shouldPauseWaveformWork(signal, shouldPause)) return;
-        const peaks = measurePeaks(buffer);
-        setBoundedPeak(item.key, peaks);
-        newlyDecoded.set(item.key, peaks);
-        scheduleFlush();
-      } catch (_) {
-        if (signal?.aborted) return;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const res = await fetch(item.url, { signal, cache: 'force-cache', priority: 'low' });
+          if (!res.ok || signal?.aborted) {
+            if (attempt === 0 && !signal?.aborted) {
+              await new Promise((r) => setTimeout(r, 150));
+              continue;
+            }
+            break;
+          }
+          const bytes = await res.arrayBuffer();
+          if (shouldPauseWaveformWork(signal, shouldPause)) return;
+          const buffer = await ctx.decodeAudioData(bytes);
+          if (shouldPauseWaveformWork(signal, shouldPause)) return;
+          const peaks = measurePeaks(buffer);
+          setBoundedPeak(item.key, peaks);
+          newlyDecoded.set(item.key, peaks);
+          scheduleFlush();
+          break;
+        } catch (_) {
+          if (signal?.aborted) return;
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
       }
     }
   };
@@ -205,6 +303,57 @@ export async function ensureWaveformPeaks({
   if (newlyDecoded.size > 0 && !signal?.aborted) {
     void persistEpisodeWaveformPeaks(seriesId, episodeId, newlyDecoded, signal);
   }
+}
+
+export async function ensureSingleSegmentWaveformPeaks({
+  seriesId,
+  episodeId,
+  segment,
+  signal,
+  onReady = null,
+}) {
+  if (!seriesId || !episodeId || !segment || signal?.aborted) return null;
+  const cached = getCachedWaveformPeaks(seriesId, episodeId, segment);
+  if (cached) {
+    const exactKey = waveformKey(seriesId, episodeId, segment);
+    if (!decodedPeaks.has(exactKey)) setBoundedPeak(exactKey, cached);
+    onReady?.();
+    return cached;
+  }
+
+  const url = resolveSegAudioUrl(segment, seriesId, episodeId);
+  if (!url) return null;
+  const ctx = getDecodeContext();
+  if (!ctx) return null;
+
+  const key = waveformKey(seriesId, episodeId, segment);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await fetch(url, { signal, cache: 'default' });
+      if (!res.ok || signal?.aborted) {
+        if (attempt === 0 && !signal?.aborted) {
+          await new Promise((r) => setTimeout(r, 150));
+          continue;
+        }
+        return null;
+      }
+      const bytes = await res.arrayBuffer();
+      if (signal?.aborted) return null;
+      const buffer = await ctx.decodeAudioData(bytes);
+      if (signal?.aborted) return null;
+      const peaks = measurePeaks(buffer);
+      setBoundedPeak(key, peaks);
+      onReady?.();
+      void persistEpisodeWaveformPeaks(seriesId, episodeId, new Map([[key, peaks]]), signal);
+      return peaks;
+    } catch (_) {
+      if (signal?.aborted) return null;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    }
+  }
+  return null;
 }
 
 const MAX_BROWSER_DECODE_BYTES = 8 * 1024 * 1024; // Never download/decode 50-100MB raw Demucs WAVs on the main thread

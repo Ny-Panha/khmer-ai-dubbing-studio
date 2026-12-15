@@ -13,6 +13,7 @@ import {
   normalizeEffectConfigKey,
   shouldApplyRealtimeInnerThoughtReverb,
 } from './voiceCacheUtils.js';
+import { resolveMediaUrl } from './mediaUrls.js';
 
 let sharedAudioContext = null;
 
@@ -563,6 +564,30 @@ export const DEFAULT_PRELOAD_MAX_CLIPS = 6;
 export const DEFAULT_MAX_CONCURRENT_DECODES = 2;
 export const PRELOAD_THROTTLE_MS = 500;
 
+export function normalizeMediaPathBase(url) {
+  if (!url || typeof url !== 'string') return null;
+  const trimmed = url.trim().split('#')[0].split('?')[0];
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      return new URL(trimmed).pathname;
+    } catch (_err) {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
+export function isImmutableContentHashedAudioUrl(url) {
+  const base = normalizeMediaPathBase(url);
+  if (!base) return false;
+  const fileName = base.split('/').pop() || '';
+  return /\.mp3$/i.test(fileName) && (
+    /^(?:ep_[a-z0-9_-]+_)?seg_[a-z0-9_-]+_[a-z0-9_-]+_(?:voice|thought|raw)_[a-f0-9]{8}\.mp3$/i.test(fileName) ||
+    /^segment_[a-z0-9_-]+_speed_[0-9]+(?:\.[0-9]+)?_[0-9]+\.mp3$/i.test(fileName)
+  );
+}
+
 /**
  * ConCaT-Inspired Bounded AudioBuffer LRU Cache
  * Keeps at most `maxBuffers` decoded AudioBuffer instances in memory.
@@ -624,7 +649,7 @@ export class AudioBufferLRUCache {
       return this.inflight.get(url);
     }
 
-    // Share the decode cap across playback, idle pre-warm, and variant preload callers.
+    // Share the strict concurrent decode limit across all callers so Chrome's socket pool stays bounded.
     const limit = this.maxConcurrent;
     if (this.activeLoads.size >= limit) return null;
 
@@ -682,12 +707,38 @@ export class AudioBufferLRUCache {
     return promise;
   }
 
-  evictByUrl(url) {
+  aliasImmutableUrl(targetUrl) {
+    if (!targetUrl || typeof targetUrl !== 'string') return null;
+    const direct = this.get(targetUrl);
+    if (direct) return direct;
+    if (!isImmutableContentHashedAudioUrl(targetUrl)) return null;
+    const targetBase = normalizeMediaPathBase(targetUrl);
+    if (!targetBase) return null;
+    for (const [cachedUrl, entry] of this.cache.entries()) {
+      if (entry?.buffer && normalizeMediaPathBase(cachedUrl) === targetBase) {
+        this.set(targetUrl, entry.buffer, entry.leadSkipSec || 0);
+        return this.get(targetUrl);
+      }
+    }
+    return null;
+  }
+
+  evictByUrl(url, { keepExactUrl = null } = {}) {
     if (!url || typeof url !== 'string') return;
+    const resolved = resolveMediaUrl(url) || url;
     const baseUrl = url.split('?')[0];
-    const matchesUrl = (key) => key === url || (baseUrl && key.split('?')[0] === baseUrl);
+    const resolvedBase = resolved.split('?')[0];
+    const normPath = normalizeMediaPathBase(resolved);
+    const matchesUrl = (key) => {
+      if (keepExactUrl && key === keepExactUrl) return false;
+      if (key === url || key === resolved) return true;
+      const keyBase = key.split('?')[0];
+      if ((baseUrl && keyBase === baseUrl) || (resolvedBase && keyBase === resolvedBase)) return true;
+      return Boolean(normPath && normalizeMediaPathBase(key) === normPath);
+    };
     const keys = new Set([
-      url,
+      ...(keepExactUrl && url === keepExactUrl ? [] : [url]),
+      ...(keepExactUrl && resolved === keepExactUrl ? [] : [resolved]),
       ...Array.from(this.cache.keys()).filter(matchesUrl),
       ...Array.from(this.inflight.keys()).filter(matchesUrl),
       ...Array.from(this.failedAt.keys()).filter(matchesUrl),
@@ -988,19 +1039,20 @@ export class WebAudioScheduler {
     const targetKeys = new Set();
     if (segmentUid !== null && segmentUid !== undefined) targetKeys.add(String(segmentUid));
     if (segmentId !== null && segmentId !== undefined) targetKeys.add(String(segmentId));
-    const urlBase = typeof audioUrl === 'string' ? audioUrl.split('?')[0] : null;
+    const resolvedAudioUrl = audioUrl ? resolveMediaUrl(audioUrl) : null;
+    const urlBase = normalizeMediaPathBase(resolvedAudioUrl);
 
     for (const [key, item] of this.scheduledNodes.entries()) {
-      const itemBase = typeof item?.url === 'string' ? item.url.split('?')[0] : null;
+      const itemBase = normalizeMediaPathBase(item?.url);
       const keyMatch = targetKeys.has(key)
         || (segmentUid !== null && segmentUid !== undefined && String(item.segUid) === String(segmentUid))
         || (segmentId !== null && segmentId !== undefined && String(item.segId) === String(segmentId))
         || (urlBase && itemBase === urlBase);
       if (!keyMatch) continue;
 
-      const segStub = { deliveryType, audioEffect, effectConfig, audioUrl: item.url || audioUrl };
-      const useRealtimeReverb = shouldApplyRealtimeInnerThoughtReverb(segStub, item.url || audioUrl);
-      const nextEffectSignature = buildSegmentEffectSignature(segStub, item.url || audioUrl);
+      const segStub = { deliveryType, audioEffect, effectConfig, audioUrl: item.url || resolvedAudioUrl };
+      const useRealtimeReverb = shouldApplyRealtimeInnerThoughtReverb(segStub, item.url || resolvedAudioUrl);
+      const nextEffectSignature = buildSegmentEffectSignature(segStub, item.url || resolvedAudioUrl);
       this.applyNodeEffectRouting(item, useRealtimeReverb, effectConfig, nextEffectSignature);
     }
   }
@@ -1012,13 +1064,17 @@ export class WebAudioScheduler {
     newAudioUrl = null,
     deliveryOnly = false,
     audioFileUnchanged = false,
+    instantCacheHit = false,
+    keepIfAlreadyLoaded = false,
     deliveryType = null,
     audioEffect = null,
     effectConfig = null,
     segment = null,
   } = {}) {
-    const oldBase = typeof oldAudioUrl === 'string' ? oldAudioUrl.split('?')[0] : null;
-    const newBase = typeof newAudioUrl === 'string' ? newAudioUrl.split('?')[0] : null;
+    const resolvedOldUrl = oldAudioUrl ? resolveMediaUrl(oldAudioUrl) : null;
+    const resolvedNewUrl = newAudioUrl ? resolveMediaUrl(newAudioUrl) : null;
+    const oldBase = normalizeMediaPathBase(resolvedOldUrl);
+    const newBase = normalizeMediaPathBase(resolvedNewUrl);
     const sameDryFileDeliverySwap = Boolean(
       deliveryOnly && (audioFileUnchanged || (oldBase && newBase && oldBase === newBase))
     );
@@ -1027,7 +1083,7 @@ export class WebAudioScheduler {
       this.updateSegmentDelivery({
         segmentId,
         segmentUid,
-        audioUrl: newAudioUrl || oldAudioUrl,
+        audioUrl: resolvedNewUrl || resolvedOldUrl,
         deliveryType: deliveryType || segment?.deliveryType || 'out_loud',
         audioEffect: audioEffect ?? segment?.audioEffect ?? null,
         effectConfig: effectConfig ?? segment?.effectConfig ?? null,
@@ -1035,8 +1091,26 @@ export class WebAudioScheduler {
       return;
     }
 
-    if (oldAudioUrl) this.lruCache.evictByUrl(oldAudioUrl);
-    if (newAudioUrl) this.lruCache.evictByUrl(newAudioUrl);
+    const isCrossVariantInstantSwitch = Boolean(
+      instantCacheHit && oldBase && newBase && oldBase !== newBase && isImmutableContentHashedAudioUrl(resolvedNewUrl)
+    );
+    const newAlreadyLoadedOrInflight = Boolean(
+      keepIfAlreadyLoaded &&
+      resolvedNewUrl &&
+      (this.lruCache.has(resolvedNewUrl) || this.lruCache.inflight.has(resolvedNewUrl))
+    );
+    const aliasedInstantEntry = isCrossVariantInstantSwitch
+      ? this.lruCache.aliasImmutableUrl(resolvedNewUrl)
+      : null;
+
+    if (!isCrossVariantInstantSwitch && resolvedOldUrl) {
+      this.lruCache.evictByUrl(resolvedOldUrl, {
+        keepExactUrl: newAlreadyLoadedOrInflight ? resolvedNewUrl : null,
+      });
+    }
+    if (resolvedNewUrl && !aliasedInstantEntry && !newAlreadyLoadedOrInflight) {
+      this.lruCache.evictByUrl(resolvedNewUrl);
+    }
     this.lastSyncArgs = null;
     this.pendingAutoScheduleKeys.clear();
 
@@ -1045,15 +1119,27 @@ export class WebAudioScheduler {
     if (segmentId !== null && segmentId !== undefined) targetKeys.add(String(segmentId));
 
     for (const [key, item] of Array.from(this.scheduledNodes.entries())) {
-      const itemBase = typeof item?.url === 'string' ? item.url.split('?')[0] : null;
-      if (targetKeys.has(key) || (oldAudioUrl && item?.url === oldAudioUrl) || (oldBase && itemBase === oldBase)) {
+      const itemBase = normalizeMediaPathBase(item?.url);
+      if (targetKeys.has(key) || (resolvedOldUrl && item?.url === resolvedOldUrl) || (oldBase && itemBase === oldBase)) {
         stopScheduledNodeItem(item);
         this.scheduledNodes.delete(key);
       }
     }
 
-    if (newAudioUrl && this.ctx && this.ctx.state !== 'closed') {
-      void this.lruCache.loadAndDecode(newAudioUrl, this.ctx, { priority: true });
+    if (resolvedNewUrl && !this.lruCache.has(resolvedNewUrl) && !this.lruCache.inflight.has(resolvedNewUrl)) {
+      this.cancelIdlePrewarm();
+      const ctx = (this.ctx && this.ctx.state !== 'closed') ? this.ctx : this.ensureContext();
+      if (ctx && ctx.state !== 'closed') {
+        const triggerPriorityDecode = () => {
+          if (this.ctx !== ctx || ctx.state === 'closed') return;
+          if (this.lruCache.has(resolvedNewUrl) || this.lruCache.inflight.has(resolvedNewUrl)) return;
+          void this.lruCache.loadAndDecode(resolvedNewUrl, ctx, { priority: true });
+        };
+        const started = this.lruCache.loadAndDecode(resolvedNewUrl, ctx, { priority: true });
+        if (started === null && this.lruCache.inflight.size > 0) {
+          Promise.race(this.lruCache.inflight.values()).finally(triggerPriorityDecode);
+        }
+      }
     }
   }
 
@@ -1104,11 +1190,33 @@ export class WebAudioScheduler {
     this.lastPreloadMs = nowPerf;
 
     const upcoming = collectPreloadCandidates(segments, now, lookaheadSec, maxClips, { seriesId, episodeId });
+    this._latestLookaheadUrls = upcoming.map((item) => item.rawUrl).filter(Boolean);
+    // Reserve 1 urgent decode slot for active playhead clips whenever playback is active.
+    const bgDecodeCap = this.isPlaybackActive
+      ? Math.max(1, (this.lruCache.maxConcurrent || 2) - 1)
+      : (this.lruCache.maxConcurrent || 2);
+    const pumpNext = () => {
+      if (this._destroyed || !this.isPlaybackActive || this.ctx !== ctx) return;
+      const queue = this._latestLookaheadUrls || [];
+      for (const queuedUrl of queue) {
+        if (this.lruCache.inflight.size >= bgDecodeCap) break;
+        if (!this.lruCache.has(queuedUrl) && !this.lruCache.inflight.has(queuedUrl)) {
+          const p = this.lruCache.loadAndDecode(queuedUrl, ctx);
+          if (p && typeof p.finally === 'function') {
+            p.finally(pumpNext);
+          }
+        }
+      }
+    };
+
     let started = 0;
     for (const { rawUrl } of upcoming) {
-      if (this.lruCache.inflight.size >= this.lruCache.maxConcurrent) break;
+      if (this.lruCache.inflight.size >= bgDecodeCap) break;
       if (!this.lruCache.has(rawUrl) && !this.lruCache.inflight.has(rawUrl)) {
-        this.lruCache.loadAndDecode(rawUrl, ctx);
+        const decodePromise = this.lruCache.loadAndDecode(rawUrl, ctx);
+        if (decodePromise && typeof decodePromise.finally === 'function' && this.isPlaybackActive) {
+          decodePromise.finally(pumpNext);
+        }
         started += 1;
       }
     }
@@ -1242,23 +1350,22 @@ export class WebAudioScheduler {
     if (!segment) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
-    if (segment.audioUrl && !this.lruCache.has(segment.audioUrl)) {
-      this.lruCache.loadAndDecode(segment.audioUrl, ctx);
-    }
+    const preloadOne = (raw) => {
+      if (!raw) return;
+      const resolved = resolveMediaUrl(raw);
+      if (resolved && !this.lruCache.has(resolved)) {
+        this.lruCache.loadAndDecode(resolved, ctx);
+      }
+    };
+    preloadOne(segment.audioUrl);
     if (segment.voiceAudioVariants && typeof segment.voiceAudioVariants === 'object') {
       for (const vKey of Object.keys(segment.voiceAudioVariants)) {
-        const variantUrl = segment.voiceAudioVariants[vKey]?.audioUrl;
-        if (variantUrl && !this.lruCache.has(variantUrl)) {
-          this.lruCache.loadAndDecode(variantUrl, ctx);
-        }
+        preloadOne(segment.voiceAudioVariants[vKey]?.audioUrl);
       }
     }
     if (segment.deliveryVariants && typeof segment.deliveryVariants === 'object') {
       for (const dKey of Object.keys(segment.deliveryVariants)) {
-        const variantUrl = segment.deliveryVariants[dKey]?.audioUrl;
-        if (variantUrl && !this.lruCache.has(variantUrl)) {
-          this.lruCache.loadAndDecode(variantUrl, ctx);
-        }
+        preloadOne(segment.deliveryVariants[dKey]?.audioUrl);
       }
     }
   }
@@ -1383,6 +1490,7 @@ export class WebAudioScheduler {
     seriesId = null,
     episodeId = null,
     htmlAudioOnlyKeys = [],
+    preloadFallbackKeys = [],
     khmerVolume = 1.0,
     isKhmerMuted = false,
     lookaheadSec = 2.2,
@@ -1405,6 +1513,7 @@ export class WebAudioScheduler {
       seriesId,
       episodeId,
       htmlAudioOnlyKeys,
+      preloadFallbackKeys,
       khmerVolume,
       isKhmerMuted,
       lookaheadSec,
@@ -1413,6 +1522,7 @@ export class WebAudioScheduler {
     };
 
     const htmlAudioOnlyKeySet = new Set(htmlAudioOnlyKeys);
+    const preloadFallbackKeySet = new Set(preloadFallbackKeys);
     this.htmlAudioOnlyKeys = htmlAudioOnlyKeySet;
 
     // Guard against suspended AudioContext (e.g. autoplay policy / device suspend):
@@ -1587,6 +1697,13 @@ export class WebAudioScheduler {
         if (this.scheduledNodes.has(segKey)) {
           stopScheduledNodeItem(this.scheduledNodes.get(segKey));
           this.scheduledNodes.delete(segKey);
+        }
+        // Uncached WebAudio fallback clips still need background decode so subsequent plays
+        // run at 0ms in WebAudio instead of missing the cache forever.
+        if (preloadFallbackKeySet.has(segKey) && !cachedEntry && rawUrl && ctx.state !== 'closed') {
+          if (!this.lruCache.aliasImmutableUrl(rawUrl)) {
+            void this.lruCache.loadAndDecode(rawUrl, ctx, { priority: true });
+          }
         }
         continue;
       }

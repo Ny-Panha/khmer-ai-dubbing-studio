@@ -12,6 +12,7 @@ import {
   addCacheBuster,
 } from './audioDubbingHelpers.js';
 import { buildAlignedAcknowledgmentTextPatch } from '../../utils/translationQuality.js';
+import { resolveMediaUrl } from '../../utils/mediaUrls.js';
 
 export function buildVoiceSnapshot(targetSeg) {
   return {
@@ -75,7 +76,7 @@ export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant,
     rawAudioFile: null,
     rawVoiceId: newVoiceId,
     actualVoiceId: newVoiceId,
-    audioSignature: null,
+    audioSignature: cachedVariant.audioSignature ?? null,
     audioDurationSec: hitDur,
     audioDuration: hitDur,
     finalAudioDuration: cachedVariant.finalAudioDuration ?? hitDur,
@@ -96,6 +97,8 @@ export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant,
     trackRow: targetSeg.trackRow,
     trackId: targetSeg.trackId,
     audioOutdated: false,
+    voiceMismatch: false,
+    ttsStatus: 'ready',
     textStatus: 'ready',
     isVoiceSwitching: false,
     voiceSwitchRetryCount: 0,
@@ -173,6 +176,7 @@ export function buildCommittedVoiceSeg({
       effectConfig: targetSeg.effectConfig || null,
       text: currentKhmerText,
       textHash: regenerated.textHash || null,
+      audioSignature: regenerated.audioSignature ?? null,
       provenanceVerified: true,
     }),
   };
@@ -202,6 +206,8 @@ export function buildCommittedVoiceSeg({
     trackRow: targetSeg.trackRow,
     trackId: targetSeg.trackId,
     audioOutdated: false,
+    voiceMismatch: false,
+    ttsStatus: 'ready',
     textStatus: 'ready',
     isVoiceSwitching: false,
     voiceSwitchRetryCount: 0,
@@ -300,13 +306,14 @@ export function checkLocalVoiceVariantHit(cachedVariant, newVoiceId, ctx, target
     effectConfig: targetSeg.effectConfig || null,
     slotStartSec: ctx.fitWindow?.startSec ?? targetSeg.startSec ?? targetSeg.audioStartSec,
     slotEndSec: ctx.fitWindow?.targetEndSec ?? ctx.fitWindow?.endSec ?? targetSeg.endSec,
+    allowDryVoiceForRealtimeInnerThought: true,
   });
 }
 
 export async function isCachedVoiceVariantAvailable(cachedVariant) {
   if (!cachedVariant?.audioUrl) return false;
   try {
-    const response = await fetch(cachedVariant.audioUrl, { method: 'HEAD' });
+    const response = await fetch(resolveMediaUrl(cachedVariant.audioUrl), { method: 'HEAD' });
     return response.ok;
   } catch (err) {
     console.warn('[useAudioDubbing] Cached voice audio could not be verified; regenerating instead:', err);

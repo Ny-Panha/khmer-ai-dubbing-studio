@@ -28,6 +28,7 @@ const {
   KHMER_TRANSLATION_POLICY_VERSION,
   isSuspiciouslyShortKhmerTranslation,
   validateKhmerTranslationQuality,
+  findDisallowedLatinWords,
 } = require('../../../utils/translationQuality');
 const {
   toSpacedAsciiPinyin,
@@ -353,19 +354,32 @@ function buildStage6SeriesGlossaryPrompt(seriesGlossary = {}) {
   return out;
 }
 
-function buildSingleLineRescueFeedback(qualityRes = null, candidateKhmer = '') {
+function buildSingleLineRescueFeedback(qualityRes = null, candidateKhmer = '', sourceChinese = '', speaker = {}) {
   if (!qualityRes || qualityRes.valid) return '';
   const code = String(qualityRes.code || 'VALIDATION_FAILED');
   const reason = String(qualityRes.reason || '').trim();
   const prevSnippet = String(candidateKhmer || '').trim().slice(0, 120);
+  const disallowed = candidateKhmer ? findDisallowedLatinWords(candidateKhmer, sourceChinese, speaker) : [];
+  const disallowedStr = disallowed.length > 0 ? disallowed.map((w) => JSON.stringify(w)).join(', ') : '';
+
   if (code === 'FOREIGN_LATIN_LEAK') {
     return (
       `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED because ${reason}. ` +
-      `You MUST rewrite EVERY foreign hotel/brand/fabric/loanword phonetically in PURE KHMER SCRIPT with ZERO English/Latin letters ` +
-      `(e.g., 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់).`
+      `${disallowedStr ? `BANNED Latin word(s): ${disallowedStr}. ` : ''}` +
+      `You MUST translate EVERY English verb/slang into natural Khmer (e.g., 没加 ➜ អត់ទាន់បានបន្ថែមគ្នាទេ, NEVER "add") ` +
+      `and rewrite EVERY foreign/Western/Japanese/cartoon character name, hotel, brand, fabric, or loanword phonetically in PURE KHMER SCRIPT with ZERO English/Latin letters ` +
+      `(e.g., 乌萨奇/Usagi ➜ អ៊ូសាហ្គី, 汤姆/Tom ➜ ថម, 杰瑞/Jerry ➜ ជេរី, 斯帕克/Spike ➜ ស្ប៉ៃក៍, 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់). ` +
+      `NEVER split foreign names into fake Pinyin (NEVER "U sa gi") and NEVER swap to another English word (NEVER "Spark").`
     );
   }
   if (code === 'NO_KHMER_LETTERS_FOR_DIALOGUE') {
+    if (disallowed.length > 0) {
+      return (
+        `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED because it contained ZERO Khmer letters AND used disallowed Latin word(s) (${disallowedStr}). ` +
+        `Rewrite the entire cue in PURE KHMER SCRIPT with ZERO English/Latin letters (e.g., "乌萨奇" ➜ "អ៊ូសាហ្គី?", "汤姆" ➜ "ថម?" ឬ "ថមមែនទេ?"). ` +
+        `NEVER keep or split foreign names in Latin.`
+      );
+    }
     return (
       `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED because it contained ZERO Khmer letters. ` +
       `Because the Chinese source includes a dialogue word/particle (such as 呢, 吧, 吗, 我, 你) alongside a name, you MUST include at least one natural spoken Khmer word ` +
@@ -1626,10 +1640,17 @@ Return ONE JSON object ONLY (no array, no extra commentary):
 
           const initialRej = rejectedByGlobalIdx.get(globalIdx);
           let lineRescued = false;
+          let lastRejectCode = initialRej?.quality?.code || '';
           let lastRejectFeedback = initialRej
-            ? buildSingleLineRescueFeedback(initialRej.quality, initialRej.candidateKhmer)
+            ? buildSingleLineRescueFeedback(
+                initialRej.quality,
+                initialRej.candidateKhmer,
+                payloadItem.sourceChineseToTranslate,
+                dialogueList[globalIdx]
+              )
             : '';
-          for (const candidateModel of rescueModelQueue) {
+          for (let rescueAttemptIdx = 0; rescueAttemptIdx < rescueModelQueue.length; rescueAttemptIdx++) {
+            const candidateModel = rescueModelQueue[rescueAttemptIdx];
             if (signal?.aborted) {
               throw createStage6AbortError('Stage 6 Mode A aborted during single-line rescue');
             }
@@ -1639,9 +1660,27 @@ Return ONE JSON object ONLY (no array, no extra commentary):
                 recoveryBudgetExceeded = true;
                 break;
               }
-              const effectiveSinglePrompt = lastRejectFeedback
-                ? `${singlePrompt}\n\n${lastRejectFeedback}`
-                : singlePrompt;
+              const escalatePureKhmer =
+                rescueAttemptIdx > 0 &&
+                (lastRejectCode === 'FOREIGN_LATIN_LEAK' || lastRejectCode === 'NO_KHMER_LETTERS_FOR_DIALOGUE');
+              const effectiveSinglePrompt = escalatePureKhmer
+                ? `RECOVER SINGLE MISSING KHMER LINE (#${payloadItem.index}) — STRICT PURE KHMER SCRIPT ONLY (ZERO A-Z LATIN LETTERS ALLOWED):
+- sourceChineseToTranslate: ${JSON.stringify(payloadItem.sourceChineseToTranslate)}
+${payloadItem.prevContext ? `- prevContext: ${JSON.stringify(payloadItem.prevContext)}` : ''}
+${payloadItem.nextContext ? `- nextContext: ${JSON.stringify(payloadItem.nextContext)}` : ''}
+- speakerHint: ${JSON.stringify(payloadItem.speaker)}
+- detectedGender: ${JSON.stringify(payloadItem.detectedGender)}
+
+${lastRejectFeedback}
+
+STRICT RULE: Output 100% PURE KHMER SCRIPT in "khmerText" with ZERO English/Latin A-Z letters (translate English verbs into Khmer and write foreign/cartoon/hotel/fabric names phonetically in Khmer script).
+Return ONE JSON object ONLY:
+{
+  "speaker": "តួឯកប្រុស",
+  "gender": "male",
+  "khmerText": "ប្រយោគបកប្រែជាអក្សរខ្មែរសុទ្ធ ១០០%"
+}`
+                : (lastRejectFeedback ? `${singlePrompt}\n\n${lastRejectFeedback}` : singlePrompt);
               const resp = await callStage6GenerateWithTimeout(
                 aiClient,
                 {
@@ -1669,9 +1708,12 @@ Return ONE JSON object ONLY (no array, no extra commentary):
                 );
                 const candKh = cleanKhmerDialogueText(candidate.khmerText || candidate.khmerTranslatedText || candidate.khmer || candidate.khmer_dialogue || '');
                 if (wasOnlyShort && (!candKh || isSuspiciouslyShortKhmerTranslation(srcCn, candKh))) {
+                  lastRejectCode = 'TOO_SHORT';
                   lastRejectFeedback = buildSingleLineRescueFeedback(
                     { valid: false, code: 'TOO_SHORT', reason: 'Translation was too short compared to source Chinese dialogue' },
-                    candKh
+                    candKh,
+                    srcCn,
+                    targetSeg
                   );
                   continue;
                 }
@@ -1679,7 +1721,8 @@ Return ONE JSON object ONLY (no array, no extra commentary):
                   ? validateKhmerTranslationQuality(candKh, srcCn, targetSeg)
                   : { valid: false, code: 'EMPTY_TRANSLATION', reason: 'Empty Khmer translation' };
                 if (!preQuality.valid) {
-                  lastRejectFeedback = buildSingleLineRescueFeedback(preQuality, candKh);
+                  lastRejectCode = preQuality.code || 'INVALID';
+                  lastRejectFeedback = buildSingleLineRescueFeedback(preQuality, candKh, srcCn, targetSeg);
                   console.warn(`[Stage 6 Mode A] Single-line rescue #${payloadItem.index} rejected on '${candidateModel}' (${preQuality.code || 'INVALID'}) — retrying with explicit correction.`);
                   continue;
                 }

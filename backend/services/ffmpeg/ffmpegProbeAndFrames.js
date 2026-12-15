@@ -1336,13 +1336,25 @@ async function getOrCreateVideoThumbnails(videoPath, episodeDir = null, duration
   const uploadsRoot = path.resolve(__dirname, '../../uploads');
   const thumbPrefix = 'thumb1s_';
 
-  // Check if accurate 1s-resolution thumbnails already exist
+  // Check if accurate 1s-resolution thumbnails already exist and match the current video
   const existingFiles = fs.readdirSync(thumbDir)
     .filter(f => f.startsWith(thumbPrefix) && f.endsWith('.jpg'))
     .sort();
 
   const minExpectedThumbs = Math.min(10, Math.max(1, Math.floor(totalDur * 0.4)));
-  if (existingFiles.length >= minExpectedThumbs) {
+  const maxExpectedThumbs = Math.max(25, Math.ceil(totalDur * 1.5) + 10);
+  let isCacheStale = existingFiles.length > maxExpectedThumbs;
+  if (!isCacheStale && existingFiles.length >= minExpectedThumbs) {
+    try {
+      const videoMtimeMs = fs.statSync(videoPath).mtimeMs;
+      const sampleThumbMtimeMs = fs.statSync(path.join(thumbDir, existingFiles[0])).mtimeMs;
+      if (videoMtimeMs > sampleThumbMtimeMs + 2000) {
+        isCacheStale = true;
+      }
+    } catch (_) {}
+  }
+
+  if (!isCacheStale && existingFiles.length >= minExpectedThumbs) {
     const step = totalDur / existingFiles.length;
     return existingFiles.map((f, idx) => {
       const fullPath = path.join(thumbDir, f);
@@ -1354,6 +1366,14 @@ async function getOrCreateVideoThumbnails(videoPath, episodeDir = null, duration
         filePath: fullPath,
       };
     });
+  }
+
+  if (isCacheStale && existingFiles.length > 0) {
+    for (const staleFile of existingFiles) {
+      try {
+        fs.unlinkSync(path.join(thumbDir, staleFile));
+      } catch (_) {}
+    }
   }
 
   // Extract keyframes using FFmpeg at 1 fps (<=10min) or 0.5 fps (>10min)

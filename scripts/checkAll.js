@@ -54,6 +54,8 @@ const CORE_TEST_FILES = [
   'backend/tests/fill_missing_script_merge_and_dedup.test.js',
   'backend/tests/cross_series_audio_isolation.test.js',
   'frontend/src/utils/audioSyncUtils.test.js',
+  'frontend/src/utils/segmentAudioPool.test.js',
+  'frontend/src/utils/videoPreloadUtils.test.js',
   'frontend/src/utils/waveformCache.test.js',
 ];
 

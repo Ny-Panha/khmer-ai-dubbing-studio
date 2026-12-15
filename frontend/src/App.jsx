@@ -9,6 +9,7 @@ import MediaLibrary from './components/media/MediaLibrary';
 import VideoPlayerPreview from './components/player/VideoPlayerPreview';
 import VoiceSettings from './components/voice/VoiceSettings';
 import { resolveEpisodeBgmForPreset } from './components/dashboard/geminiRouteHelpers';
+import { resolveNextEpisodeVideoSource } from './utils/videoPreloadUtils';
 
 // P1-FE-4: Route & heavy modal code-splitting so initial Studio boot stays lean (< 600 kB main chunk)
 const HomeDashboard = lazy(() => import('./components/layout/HomeDashboard'));
@@ -631,6 +632,14 @@ export default function App() {
     clearHistory: handleClearHistory,
     handleClearVideo: media.handleClearVideo,
   });
+
+  const nextEpisodeVideoInfo = useMemo(
+    () => resolveNextEpisodeVideoSource({
+      episodes: series.activeSeries?.episodes,
+      currentEpisodeId: series.episodeId,
+    }),
+    [series.activeSeries?.episodes, series.episodeId]
+  );
 
   const srcW = Number(media.videoMetadata?.width || media.selectedVideo?.width || series.activeEpisode?.metadata?.width || series.activeEpisode?.video?.width) || 0;
   const srcH = Number(media.videoMetadata?.height || media.selectedVideo?.height || series.activeEpisode?.metadata?.height || series.activeEpisode?.video?.height) || 0;
@@ -1644,6 +1653,7 @@ export default function App() {
                   isVoiceTrackMuted={isVoiceTrackMuted}
                   autoNextEpisode={autoNextEpisode}
                   onToggleAutoNextEpisode={handleToggleAutoNextEpisode}
+                  nextEpisodeVideoUrl={nextEpisodeVideoInfo?.rawVideoUrl || null}
                   playbackRate={playback.playbackRate}
                   onChangePlaybackRate={playback.setPlaybackRate}
                   bgmAudioUrl={resolvedStudioBgm?.bgmAudioUrl || null}

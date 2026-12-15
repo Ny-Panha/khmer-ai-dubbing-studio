@@ -114,6 +114,7 @@ export function isVerifiedVoiceVariantHit(
     appliedSpeed,
     slotStartSec,
     slotEndSec,
+    allowDryVoiceForRealtimeInnerThought = false,
   } = {}
 ) {
   if (!variant || typeof variant !== 'object' || !variant.audioUrl || !targetVoiceId) {
@@ -202,11 +203,24 @@ export function isVerifiedVoiceVariantHit(
   }
   const expectedDelivery = deliveryType || 'out_loud';
   const variantDelivery = variant.deliveryType || 'out_loud';
+  const expectedEffect = audioEffect || (expectedDelivery === 'inner_thought' ? 'inner_thought_reverb' : 'none');
+  const variantEffect = variant.audioEffect || (variantDelivery === 'inner_thought' ? 'inner_thought_reverb' : 'none');
+  if (allowDryVoiceForRealtimeInnerThought && !isPreBakedThoughtAudioRef(ref)) {
+    const canApplyRealtimeThoughtOnDryVariant =
+      expectedDelivery === 'inner_thought' &&
+      variantDelivery !== 'inner_thought' &&
+      variantEffect === 'none';
+    const canPlayDryVariantOutLoud =
+      expectedDelivery !== 'inner_thought' &&
+      expectedEffect === 'none' &&
+      variantDelivery === 'inner_thought';
+    if (canApplyRealtimeThoughtOnDryVariant || canPlayDryVariantOutLoud) {
+      return true;
+    }
+  }
   if (variantDelivery !== expectedDelivery) {
     return false;
   }
-  const expectedEffect = audioEffect || (expectedDelivery === 'inner_thought' ? 'inner_thought_reverb' : 'none');
-  const variantEffect = variant.audioEffect || (variantDelivery === 'inner_thought' ? 'inner_thought_reverb' : 'none');
   if (variantEffect !== expectedEffect) {
     return false;
   }

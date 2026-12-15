@@ -902,7 +902,14 @@ router.post("/split-video-episodes", async (req, res) => {
         }
         usedChunkIds.add(epId.toLowerCase());
 
-        const { videoDir } = ensureEpisodeDirectories(cleanSeries, epId);
+        const { episodeDir, videoDir } = ensureEpisodeDirectories(cleanSeries, epId);
+        // Clear any stale pre-split thumbnails in reused episode folders (e.g., ep_1 after Auto-Split)
+        try {
+          const epThumbDir = path.join(episodeDir, "thumbnails");
+          if (fs.existsSync(epThumbDir)) {
+            await fs.promises.rm(epThumbDir, { recursive: true, force: true });
+          }
+        } catch (_) {}
         let epVideoFilename = `${cleanSeries}_${epId}_source.mp4`;
         let epVideoDestPath = path.join(videoDir, epVideoFilename);
 

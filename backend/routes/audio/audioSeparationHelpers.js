@@ -7,7 +7,7 @@ const {
 } = require("../../utils/pathUtils");
 const { getSegmentChineseText, shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
 const { parseTimeToSec } = require("../../services/ffmpegService");
-const { getSeriesMetadata, withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
+const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
 const { getUploadsDir } = require("./audioHelpers");
 
 function firstDefined(...values) {
@@ -73,10 +73,17 @@ function getEpisodeSubtitleSpeechIntervals(seriesId, episodeId) {
     episode = null;
   }
   if (!episode) {
-    const series = getSeriesMetadata(cleanSeries, { forceDisk: true, skipHydration: true });
-    episode = (series?.episodes || []).find(
-      (item) => sanitizeEpisodeId(item.id) === cleanEpisode || String(item.id) === String(episodeId)
-    );
+    const seriesMetaPath = path.join(getUploadsDir(), "projects", cleanSeries, "series.json");
+    try {
+      if (fs.existsSync(seriesMetaPath)) {
+        const seriesManifest = JSON.parse(fs.readFileSync(seriesMetaPath, "utf8"));
+        episode = (seriesManifest?.episodes || []).find(
+          (item) => sanitizeEpisodeId(item.id) === cleanEpisode || String(item.id) === String(episodeId)
+        );
+      }
+    } catch (_err) {
+      episode = null;
+    }
   }
   const savedIntervals = episode?.subtitleIntervals || episode?.scriptData?.subtitleIntervals;
   if (Array.isArray(savedIntervals)) return normalizeSubtitleSpeechIntervals(savedIntervals);

@@ -6,7 +6,13 @@ import { isGapClip, isAdClip } from '../../utils/timelineOps';
 import { buildNextSpokenSegmentStartMap, resolveRenderedVoiceDuration, resolveSegmentAudioUrl } from '../../utils/audioSyncUtils';
 import { uploadVideoFile } from '../../services/api';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
-import { decodedPeaks, waveformKey, storedPeaks, ensureWaveformPeaks, ensureAudioUrlPeaks } from '../../utils/waveformCache';
+import {
+  decodedPeaks,
+  getCachedWaveformPeaks,
+  ensureWaveformPeaks,
+  ensureSingleSegmentWaveformPeaks,
+  ensureAudioUrlPeaks,
+} from '../../utils/waveformCache';
 import {
   getActiveDraftPreview,
   getSegmentSpeedDraftPreviewKey,
@@ -289,6 +295,73 @@ const MemoizedVoiceWaveformBars = React.memo(function MemoizedVoiceWaveformBars(
 
 const loadedFilmstripThumbUrls = new Set();
 const mountedFilmstripThumbUrls = new Set();
+const FILMSTRIP_RETRY_DELAYS_MS = [600, 1500, 3000];
+
+const FilmstripThumbImg = React.memo(function FilmstripThumbImg({ src }) {
+  const [retryState, setRetryState] = React.useState({ src, attempt: 0, failed: false });
+  const retryTimerRef = React.useRef(null);
+
+  const effectiveAttempt = retryState.src === src ? retryState.attempt : 0;
+  const isFailed = retryState.src === src ? retryState.failed : false;
+
+  React.useEffect(() => {
+    return () => {
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, [src]);
+
+  React.useEffect(() => {
+    if (!isFailed || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return undefined;
+    }
+    const handleOnline = () => {
+      setRetryState({ src, attempt: FILMSTRIP_RETRY_DELAYS_MS.length + 1, failed: false });
+    };
+    window.addEventListener('online', handleOnline, { once: true });
+    return () => window.removeEventListener('online', handleOnline);
+  }, [isFailed, src]);
+
+  if (isFailed) {
+    return <div className="filmstrip-placeholder-pattern" />;
+  }
+
+  const effectiveSrc = effectiveAttempt > 0
+    ? `${src}${src.includes('?') ? '&' : '?'}retry=${effectiveAttempt}`
+    : src;
+
+  return (
+    <img
+      src={effectiveSrc}
+      alt="frame"
+      className="filmstrip-img"
+      loading="lazy"
+      decoding="async"
+      fetchPriority="low"
+      onLoad={() => {
+        if (loadedFilmstripThumbUrls.size > 1500) loadedFilmstripThumbUrls.clear();
+        loadedFilmstripThumbUrls.add(src);
+      }}
+      onError={() => {
+        if (effectiveAttempt < FILMSTRIP_RETRY_DELAYS_MS.length) {
+          const delayMs = FILMSTRIP_RETRY_DELAYS_MS[effectiveAttempt];
+          if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = setTimeout(() => {
+            retryTimerRef.current = null;
+            setRetryState((prev) => {
+              const cur = prev.src === src ? prev.attempt : 0;
+              return { src, attempt: cur + 1, failed: false };
+            });
+          }, delayMs);
+        } else {
+          setRetryState({ src, attempt: effectiveAttempt, failed: true });
+        }
+      }}
+    />
+  );
+});
 
 const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
   videoThumbnails,
@@ -322,18 +395,7 @@ const MemoVideoFilmstrip = React.memo(function MemoVideoFilmstrip({
     return (
       <div key={fIdx} className="filmstrip-thumb-cell">
         {canRenderImg ? (
-          <img
-            src={thumbSrc}
-            alt="frame"
-            className="filmstrip-img"
-            loading="lazy"
-            decoding="async"
-            fetchPriority="low"
-            onLoad={() => {
-              if (loadedFilmstripThumbUrls.size > 1500) loadedFilmstripThumbUrls.clear();
-              loadedFilmstripThumbUrls.add(thumbSrc);
-            }}
-          />
+          <FilmstripThumbImg src={thumbSrc} />
         ) : (
           <div className="filmstrip-placeholder-pattern" />
         )}
@@ -1160,7 +1222,7 @@ function TimelineTracksCanvas({
     const controller = new AbortController();
     void ensureAudioUrlPeaks({
       key: activeBgmPeaksKey,
-      url: activeBgmAudioUrl,
+      url: resolveMediaUrl(activeBgmAudioUrl),
       binCount: 240,
       signal: controller.signal,
       onReady: refreshPeaks,
@@ -1217,6 +1279,34 @@ function TimelineTracksCanvas({
       if (timer !== null) clearTimeout(timer);
     };
   }, [videoReady, episodeId, seriesId, scriptSegments, isPlaying, isScrubbing, videoSeeking, seekVersion, videoRef, visibleRange]);
+
+  React.useEffect(() => {
+    if (!seriesId || !episodeId || typeof window === 'undefined') return undefined;
+    const controller = new AbortController();
+    const handleSegmentAudioUpdated = (event) => {
+      const detail = event?.detail;
+      if (!detail?.newAudioUrl) return;
+      if (detail.seriesId && String(detail.seriesId) !== String(seriesId)) return;
+      if (detail.episodeId && String(detail.episodeId) !== String(episodeId)) return;
+      const targetSegment = detail.segment || {
+        id: detail.segmentId,
+        _uid: detail.segmentUid,
+        audioUrl: detail.newAudioUrl,
+      };
+      void ensureSingleSegmentWaveformPeaks({
+        seriesId,
+        episodeId,
+        segment: targetSegment,
+        signal: controller.signal,
+        onReady: refreshPeaks,
+      });
+    };
+    window.addEventListener('segment-audio-updated', handleSegmentAudioUpdated);
+    return () => {
+      controller.abort();
+      window.removeEventListener('segment-audio-updated', handleSegmentAudioUpdated);
+    };
+  }, [seriesId, episodeId]);
 
   React.useEffect(() => {
     if (!videoReady || isPlaying || isScrubbing || videoSeeking || videoRef?.current?.seeking || !scriptSegments || scriptSegments.length === 0 || typeof Audio === 'undefined') return;
@@ -1647,7 +1737,7 @@ function TimelineTracksCanvas({
     const clipMoveDelta = isClipMovingAssociated ? (dragState.currentStart - dragState.origStart) : null;
     const audioUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
     const probedDuration = audioUrl ? PROBED_AUDIO_DURATION_CACHE.get(audioUrl) : null;
-    const peaksArray = storedPeaks(seg) || decodedPeaks.get(waveformKey(seriesId, episodeId, seg));
+    const peaksArray = getCachedWaveformPeaks(seriesId, episodeId, seg);
     const isFemale = resolveSegmentIsFemale(seg, speakerRegistry, voiceSettings?.voiceId);
 
     return (

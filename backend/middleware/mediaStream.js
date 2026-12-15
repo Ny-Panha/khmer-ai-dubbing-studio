@@ -173,6 +173,7 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
     res.on('close', () => {
       if (!fileStream.destroyed) fileStream.destroy();
     });
+    res.on('error', destroyStream);
     fileStream.on('error', () => {
       destroyStream();
       if (!res.headersSent) {
@@ -200,8 +201,22 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
   }
 
   const parts = range.replace(/bytes=/, "").split("-");
-  const start = parseInt(parts[0], 10);
-  const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+  let start;
+  let end;
+  const isSuffixRange = parts[0] === "" && Boolean(parts[1]);
+  if (isSuffixRange) {
+    const suffixLength = parseInt(parts[1], 10);
+    if (!isNaN(suffixLength) && suffixLength > 0) {
+      start = Math.max(0, fileSize - suffixLength);
+      end = fileSize - 1;
+    } else {
+      start = NaN;
+      end = fileSize - 1;
+    }
+  } else {
+    start = parseInt(parts[0], 10);
+    end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+  }
 
   if (isNaN(start) || start >= fileSize || start < 0) {
     res.writeHead(200, {

@@ -1,10 +1,16 @@
 const fs = require("fs");
 const path = require("path");
-const { ensureProjectDirs, resolveMediaFile } = require("../../utils/pathUtils");
+const {
+  resolveMediaFile,
+  ensureProjectDirs,
+  sanitizeProjectName,
+  sanitizeEpisodeId,
+} = require("../../utils/pathUtils");
 const { isSegmentMuted } = require("../../models/segmentModel");
 const { computeMasterAudioSignature } = require("../../services/ttsService");
 const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
 const {
+  stripUrlQuery,
   extractCleanAudioCandidate,
   promoteNonCollidingClipsToMainTrack,
 } = require("../../utils/autoFitPlacement");
@@ -87,12 +93,53 @@ function segmentMatchesTargetSet(segment, idx, targetSet) {
   return targetSet.has(String(idx));
 }
 
+function buildAutoFitMediaScope(seriesId, episodeId) {
+  const cleanSeries = seriesId ? sanitizeProjectName(seriesId) : null;
+  const cleanEpisode = episodeId ? sanitizeEpisodeId(episodeId) : null;
+  return cleanSeries || cleanEpisode ? { seriesId: cleanSeries, episodeId: cleanEpisode } : null;
+}
+
+function resolveAutoFitSegmentAudioPath(seg, scope = null, isAllowedAutoFitAudioPath = null) {
+  if (!seg || typeof seg !== "object") return null;
+  const allow = typeof isAllowedAutoFitAudioPath === "function" ? isAllowedAutoFitAudioPath : () => true;
+  const directCandidates = [
+    typeof seg.audioPath === "string" ? stripUrlQuery(seg.audioPath) : null,
+    typeof seg.audioUrl === "string" && /^\/uploads\//i.test(seg.audioUrl) ? stripUrlQuery(seg.audioUrl) : null,
+  ].filter(Boolean);
+  for (const direct of directCandidates) {
+    const resolved = resolveMediaFile(direct);
+    if (resolved && allow(resolved) && fs.existsSync(resolved)) return resolved;
+  }
+
+  const candidate = extractCleanAudioCandidate(seg);
+  if (!candidate) return null;
+  const cleanScope = scope && (scope.seriesId || scope.episodeId)
+    ? buildAutoFitMediaScope(scope.seriesId, scope.episodeId)
+    : null;
+  if (cleanScope) {
+    const scopedResolved = resolveMediaFile(candidate, cleanScope);
+    if (scopedResolved && allow(scopedResolved) && fs.existsSync(scopedResolved)) return scopedResolved;
+    // Fast direct check for shared /uploads/cache/ files without crawling every project directory.
+    const cacheCandidate = path.join(getUploadsDir(), "cache", path.basename(candidate));
+    const resolvedCache = resolveMediaFile(cacheCandidate);
+    if (resolvedCache && allow(resolvedCache) && fs.existsSync(resolvedCache)) return resolvedCache;
+    return null;
+  }
+
+  const resolvedUnscoped = resolveMediaFile(candidate);
+  return resolvedUnscoped && allow(resolvedUnscoped) && fs.existsSync(resolvedUnscoped) ? resolvedUnscoped : null;
+}
+
 async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments, changed, options = {}) {
+  if (options?.abortState?.aborted) return updatedSegments.map(stripInternalAutoFitFlag);
   const targetSet = options?.targetSet instanceof Set && options.targetSet.size > 0
     ? options.targetSet
     : null;
   let cleanedSegments = updatedSegments.map(stripInternalAutoFitFlag);
-  await withSeriesMetadataLock(seriesId, () => updateEpisodeMetadataAsync(seriesId, episodeId, (latestEp) => {
+  await withSeriesMetadataLock(seriesId, () => {
+    if (options?.abortState?.aborted) return false;
+    return updateEpisodeMetadataAsync(seriesId, episodeId, (latestEp) => {
+    if (options?.abortState?.aborted) return false;
     if (!latestEp?.scriptData || !Array.isArray(latestEp.scriptData.segments)) return false;
 
     const fittedByIdentity = new Map(updatedSegments.map((segment) => [
@@ -139,13 +186,14 @@ async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments
     }
     if (changed) invalidateEpisodeRenderCache(latestEp);
     return true;
-  }, { skipDiskHydration: true, skipNormalize: true }));
+  }, { skipDiskHydration: true, skipNormalize: true });
+  });
   return cleanedSegments;
 }
 
-function buildAutoFitSyncSegment(seg) {
-  const foundPath = resolveMediaFile(extractCleanAudioCandidate(seg));
-  if (!foundPath || !fs.existsSync(foundPath)) return null;
+function buildAutoFitSyncSegment(seg, scope = null) {
+  const foundPath = resolveAutoFitSegmentAudioPath(seg, scope);
+  if (!foundPath) return null;
   return {
     ...seg,
     audioPath: foundPath,
@@ -165,9 +213,10 @@ function resolveAutoFitMasterTarget(seriesId, episodeId, updatedSegments, fitTs)
   const { audioDir, cleanSeries, cleanEpisode, isEpisode } = ensureProjectDirs(seriesId, episodeId, seriesId);
   const fullAudioFilename = isEpisode ? `${cleanEpisode}_narration_khmer.mp3` : `${cleanSeries}_narration_khmer.mp3`;
   const fullAudioPath = path.join(audioDir, fullAudioFilename);
+  const mediaScope = buildAutoFitMediaScope(cleanSeries, isEpisode ? cleanEpisode : null);
   const syncSegs = updatedSegments
     .filter((s) => !shouldSkipNonSpeechTts(s) && !isSegmentMuted(s))
-    .map(buildAutoFitSyncSegment)
+    .map((s) => buildAutoFitSyncSegment(s, mediaScope))
     .filter(Boolean);
   const relAudioUrl = isEpisode
     ? `/uploads/projects/${cleanSeries}/episodes/${cleanEpisode}/audio/${fullAudioFilename}?t=${fitTs}`
@@ -296,6 +345,8 @@ function scheduleBackgroundAutoFitMasterNarration(
 }
 
 module.exports = {
+  buildAutoFitMediaScope,
+  resolveAutoFitSegmentAudioPath,
   clearWaveformFields,
   appendAutoFitProgressLog,
   persistAutoFitSegmentsLocked,

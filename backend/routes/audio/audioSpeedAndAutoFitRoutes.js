@@ -1,6 +1,6 @@
 const fs = require("fs");
 const { MAX_NATURAL_SPEED } = require("../../utils/autoFitPlacement");
-const { readEpisodeMetadataAsync, getSeriesMetadata } = require("../../services/episodeService");
+const { readSeriesManifestAsync, readEpisodeMetadataAsync } = require("../../services/episodeService");
 const {
   autoFitProgressMap,
   autoFitAbortMap,
@@ -14,6 +14,7 @@ const {
   runTwoStageAutoFitPass,
 } = require("./audioAutoFitHandler");
 const {
+  buildAutoFitMediaScope,
   persistAutoFitSegmentsLocked,
   resyncAutoFitMasterNarration,
   scheduleBackgroundAutoFitMasterNarration,
@@ -41,11 +42,14 @@ async function resolveAutoFitInput(seriesId, episodeId, clientSegments) {
     ? await readEpisodeMetadataAsync(seriesId, episodeId, { skipDiskHydration: true })
     : null;
   if (!ep) {
-    const seriesData = await getSeriesMetadata(seriesId);
-    if (!seriesData) return { status: 404, error: `Series not found: ${seriesId}` };
-    ep = (seriesData.episodes || []).find(
+    const manifest = await readSeriesManifestAsync(seriesId);
+    if (!manifest) return { status: 404, error: `Series not found: ${seriesId}` };
+    const matched = (manifest.episodes || []).find(
       (e) => String(e.id) === String(episodeId) || Number(e.episodeNumber) === Number(episodeId)
     );
+    if (matched) {
+      ep = (await readEpisodeMetadataAsync(seriesId, matched.id, { skipDiskHydration: true })) || matched;
+    }
   }
   if (!ep) return { status: 404, error: `Episode not found: ${episodeId}` };
 
@@ -154,7 +158,11 @@ async function persistAndSyncAutoFitResult({
   targetSet,
   fitTs,
   progressKey,
+  abortState = null,
 }) {
+  if (abortState?.aborted) {
+    return { updatedSegments: placementRes.segments, syncedFullAudioUrl: null, masterSyncPending: false, aborted: true };
+  }
   const anyChanged = placementRes.changedCount > 0 || placementRes.fittedCount > 0 || placementRes.realignedCount > 0;
   const needsMasterResync = shouldResyncAutoFitMaster(ep, anyChanged);
   const runMasterSyncBlocking = reqBody?.syncMasterBlocking === true ||
@@ -163,7 +171,7 @@ async function persistAndSyncAutoFitResult({
   let syncedFullAudioPath = null;
   let masterSyncPending = false;
 
-  if (needsMasterResync && !runMasterSyncBlocking) {
+  if (needsMasterResync && !runMasterSyncBlocking && !abortState?.aborted) {
     const scheduled = scheduleBackgroundAutoFitMasterNarration(seriesId, episodeId, placementRes.segments, fitTs, progressKey);
     syncedFullAudioUrl = scheduled.fullAudioUrl;
     syncedFullAudioPath = scheduled.fullAudioPath || null;
@@ -175,18 +183,28 @@ async function persistAndSyncAutoFitResult({
     fullAudioUrl: syncedFullAudioUrl,
     fullAudioPath: syncedFullAudioPath,
     clearAudioOutdated: Boolean(needsMasterResync && syncedFullAudioUrl),
+    abortState,
   });
 
-  if (needsMasterResync && runMasterSyncBlocking) {
+  if (needsMasterResync && runMasterSyncBlocking && !abortState?.aborted) {
     syncedFullAudioUrl = await resyncAutoFitMasterNarration(seriesId, episodeId, updatedSegments, fitTs, progressKey);
   }
-  return { updatedSegments, syncedFullAudioUrl, masterSyncPending };
+  return { updatedSegments, syncedFullAudioUrl, masterSyncPending, aborted: Boolean(abortState?.aborted) };
 }
 
 async function handleAutoFitSpeed(req, res) {
   const { seriesId, episodeId, maxSpeed = MAX_NATURAL_SPEED, targetSegmentIds = null, segments: clientSegments = null } = req.body;
   const cappedMaxSpeed = Math.min(MAX_NATURAL_SPEED, Math.max(1.0, Number(maxSpeed) || MAX_NATURAL_SPEED));
   const progressKey = `${seriesId}:${episodeId}`;
+  const abortState = { aborted: false };
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      abortState.aborted = true;
+    }
+  };
+  if (typeof res.on === "function") {
+    res.on("close", onResClose);
+  }
 
   try {
     const resolved = await resolveAutoFitInput(seriesId, episodeId, clientSegments);
@@ -195,19 +213,21 @@ async function handleAutoFitSpeed(req, res) {
 
     initAutoFitProgressState(progressKey, seriesId, episodeId, ep, segments.length);
     const targetSet = Array.isArray(targetSegmentIds) && targetSegmentIds.length > 0 ? new Set(targetSegmentIds.map(String)) : null;
-    const abortState = { aborted: false };
     autoFitAbortMap.set(progressKey, abortState);
 
     const fitTs = Date.now();
-    const isAllowedAutoFitAudioPath = createAllowedAutoFitAudioPathChecker(seriesId, ep.id || episodeId);
-    const workItems = buildAutoFitWorkItems([...segments], targetSet, isAllowedAutoFitAudioPath);
+    const resolvedEpisodeId = ep.id || episodeId;
+    const mediaScope = buildAutoFitMediaScope(seriesId, resolvedEpisodeId);
+    const isAllowedAutoFitAudioPath = createAllowedAutoFitAudioPathChecker(seriesId, resolvedEpisodeId);
+    const workItems = buildAutoFitWorkItems([...segments], targetSet, isAllowedAutoFitAudioPath, mediaScope);
 
-    const probedMap = await probeAutoFitDurationsInParallel(workItems, abortState, isAllowedAutoFitAudioPath);
+    const probedMap = await probeAutoFitDurationsInParallel(workItems, abortState, isAllowedAutoFitAudioPath, mediaScope);
     if (abortState.aborted) {
       recordAutoFitCancellation(progressKey, seriesId, episodeId, probedMap.size, segments.length, 0);
-      return res.status(499).json({ success: false, cancelled: true, error: "Cancelled by user" });
+      return res.writableEnded || res.destroyed
+        ? undefined
+        : res.status(499).json({ success: false, cancelled: true, error: "Cancelled by user" });
     }
-    autoFitAbortMap.delete(progressKey);
 
     const placementRes = runTwoStageAutoFitPass([...segments], probedMap, {
       cappedMaxSpeed,
@@ -218,7 +238,7 @@ async function handleAutoFitSpeed(req, res) {
       episodeId,
       totalDuration: resolveEpisodeTotalDuration(req.body, ep),
     });
-    const { updatedSegments, syncedFullAudioUrl, masterSyncPending } = await persistAndSyncAutoFitResult({
+    const { updatedSegments, syncedFullAudioUrl, masterSyncPending, aborted } = await persistAndSyncAutoFitResult({
       reqBody: req.body,
       ep,
       seriesId,
@@ -227,7 +247,14 @@ async function handleAutoFitSpeed(req, res) {
       targetSet,
       fitTs,
       progressKey,
+      abortState,
     });
+    if (aborted || abortState.aborted) {
+      recordAutoFitCancellation(progressKey, seriesId, episodeId, segments.length, segments.length, placementRes.fittedCount);
+      return res.writableEnded || res.destroyed
+        ? undefined
+        : res.status(499).json({ success: false, cancelled: true, error: "Cancelled by user" });
+    }
 
     return res.json({
       ...finalizeAutoFitSuccessResponse({
@@ -238,7 +265,16 @@ async function handleAutoFitSpeed(req, res) {
   } catch (error) {
     console.error("[Auto-Fit Speed] Error:", error);
     recordAutoFitFailure(progressKey, seriesId, episodeId, error);
-    return res.status(500).json({ success: false, error: error.message || "Failed to auto-fit speed" });
+    return res.writableEnded || res.destroyed
+      ? undefined
+      : res.status(500).json({ success: false, error: error.message || "Failed to auto-fit speed" });
+  } finally {
+    if (typeof res.removeListener === "function") {
+      res.removeListener("close", onResClose);
+    }
+    if (autoFitAbortMap.get(progressKey) === abortState) {
+      autoFitAbortMap.delete(progressKey);
+    }
   }
 }
 

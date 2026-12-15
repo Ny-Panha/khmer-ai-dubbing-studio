@@ -9,11 +9,11 @@ const {
   isNonChineseAsrHallucination,
   scanEpisodeBrokenSegments,
   validateKhmerTranslationQuality,
+  findDisallowedLatinWords,
   verifiedDialogueGender,
   alignAcknowledgmentGenderToSegment,
   EXPRESSIVE_KHMER_DUBBING_RULES,
   KHMER_SEMANTIC_FIDELITY_RULES,
-  ENGLISH_BRAND_AND_PINYIN_NAME_RULES,
 } = require('../utils/translationQuality');
 const {
   toSpacedAsciiPinyin,
@@ -233,24 +233,89 @@ function buildSeriesGlossaryPromptForRepair(seriesMeta = null) {
   return `\n[SERIES CHARACTER GLOSSARY (LOCKED PINYIN)]: ${list}`;
 }
 
-function buildRepairRejectionGuidance(rejectionReason = '') {
+const STRICT_PURE_KHMER_REPAIR_SYSTEM_PROMPT = `អ្នកគឺជាអ្នកបកប្រែភាសាចិន-ខ្មែរសម្រាប់ Dubbing កុនភាគ។
+ច្បាប់ដាច់ខាតតែមួយគត់៖ អត្ថបទ "khmerText" ត្រូវតែសរសេរជាអក្សរខ្មែរសុទ្ធ ១០០% ដោយគ្មានអក្សរឡាតាំង A-Z / a-z សូម្បីតែ ១ តួអក្សរឡើយ (ZERO English/Latin/Pinyin/Romaji letters)!
+- បកប្រែពាក្យអង់គ្លេស/កិរិយាស័ព្ទទូទៅជាខ្មែរធម្មជាតិ (ឧ. 没加 ➜ អត់ទាន់បានបន្ថែមគ្នាទេ — ហាមសរសេរ "add", "ok", "check", "save")។
+- សរសេរឈ្មោះតួអង្គបរទេស/គំនូរជីវចល/សត្វចិញ្ចឹម/ជប៉ុន/អឺរ៉ុប និងឈ្មោះសណ្ឋាគារ/ក្រណាត់ តាមសំឡេងជាអក្សរខ្មែរសុទ្ធ (ឧ. 乌萨奇/Usagi ➜ អ៊ូសាហ្គី, 汤姆/Tom ➜ ថម, 杰瑞/Jerry ➜ ជេរី, 斯帕克/Spike ➜ ស្ប៉ៃក៍, 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់)។
+- ហាមដាច់ខាតបំបែកឈ្មោះបរទេសជាព្យាង្គឡាតាំងក្លែងក្លាយ (ហាម "U sa gi") ឬប្ដូរជាពាក្យអង់គ្លេសផ្សេង (ហាម "Spark")។
+- ប្រើ JSON Object តែមួយគត់៖ {"id": ..., "khmerText": "..."}។`;
+
+function extractForbiddenLatinWords(rejectionReason = '', previousRejectedText = '', sourceText = '', speaker = {}) {
+  const seen = new Set();
+  const list = [];
+  const addWord = (word) => {
+    const clean = String(word || '').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      list.push(clean);
+    }
+  };
+
+  if (previousRejectedText) {
+    for (const tok of findDisallowedLatinWords(previousRejectedText, sourceText, speaker)) {
+      addWord(tok);
+    }
+  }
+
+  const m = String(rejectionReason || '').match(/Disallowed Latin word\(s\) in Khmer dialogue \(([^)]+)\)/i);
+  if (m && m[1]) {
+    for (const part of m[1].split(',')) {
+      addWord(part);
+    }
+  }
+
+  return list;
+}
+
+function isLatinOrNoKhmerRejection(rejectionReason = '') {
+  const reason = String(rejectionReason || '');
+  return reason.includes('FOREIGN_LATIN_LEAK') || reason.includes('NO_KHMER_LETTERS_FOR_DIALOGUE');
+}
+
+function buildRepairRejectionGuidance(rejectionReason = '', { previousRejectedText = '', forbiddenLatinWords = [] } = {}) {
   const reason = String(rejectionReason || '').trim();
   if (!reason) return '';
+  const banned = Array.isArray(forbiddenLatinWords) && forbiddenLatinWords.length > 0
+    ? forbiddenLatinWords
+    : extractForbiddenLatinWords(reason, previousRejectedText);
+  const bannedStr = banned.length > 0 ? banned.map((w) => JSON.stringify(w)).join(', ') : '';
+
   if (reason.includes('NO_KHMER_LETTERS_FOR_DIALOGUE')) {
+    if (banned.length > 0) {
+      return (
+        `CRITICAL: ការបកប្រែលើកមុនជាប់ NO_KHMER_LETTERS_FOR_DIALOGUE ព្រោះគ្មានអក្សរខ្មែរសោះ ហើយប្រើពាក្យឡាតាំងដែលហាមឃាត់ (${bannedStr})! ` +
+        `ហាមដាច់ខាតរក្សា ឬបំបែកពាក្យទាំងនេះជាអក្សរឡាតាំង (ហាម "Usagi", "U sa gi", "Tom") — ` +
+        `ត្រូវសរសេរឈ្មោះបរទេស/គំនូរជីវចលទាំងស្រុងជាអក្សរខ្មែរសុទ្ធតាមសំឡេង ១០០% (ឧ. "乌萨奇" ➜ "អ៊ូសាហ្គី?", "汤姆" ➜ "ថម?" ឬ "ថមមែនទេ?") ដោយគ្មានអក្សរ A-Z ដាច់ខាត!`
+      );
+    }
     return (
       `CRITICAL: ការបកប្រែលើកមុនជាប់ NO_KHMER_LETTERS_FOR_DIALOGUE ព្រោះគ្មានអក្សរខ្មែរសោះ (មានតែអក្សរឡាតាំង ឧ. "Ye Chen")! ` +
-      `ឃ្លាចិនមានពាក្យសន្ទនា ឬពាក្យឧទាន/បញ្ជាក់ (ដូច 呢, 吧, 吗, 喂, 啊, 我, 你) ជាមួយឈ្មោះតួអង្គ — ` +
-      `ត្រូវតែបញ្ចូលពាក្យខ្មែរធម្មជាតិយ៉ាងតិច ១ ពាក្យ (ឧ. "呢夜辰" ➜ "នែ! Ye Chen" ឬ "ចុះ Ye Chen?" ឬ "អេ Ye Chen!", "林峰吧" ➜ "គឺ Lin Feng មែនទេ?") ` +
-      `ហាមដាច់ខាតបញ្ចេញតែអក្សរឡាតាំងដោយគ្មានអក្សរខ្មែរ!`
+      `បើឃ្លាចិនជាឈ្មោះតួអង្គចិនភ្ជាប់ពាក្យសន្ទនា/ឧទាន (ដូច 呢, 吧, 吗, 喂, 啊, 我, 你) ត្រូវតែបញ្ចូលពាក្យខ្មែរធម្មជាតិយ៉ាងតិច ១ ពាក្យ (ឧ. "呢夜辰" ➜ "នែ! Ye Chen" ឬ "ចុះ Ye Chen?" ឬ "អេ Ye Chen!", "林峰吧" ➜ "គឺ Lin Feng មែនទេ?") — ` +
+      `តែបើជាឈ្មោះបរទេស/គំនូរជីវចល/ជប៉ុន (ដូច 乌萨奇/Usagi, 汤姆/Tom) ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធតាមសំឡេង (ឧ. "អ៊ូសាហ្គី?", "ថម?") ហាមមានអក្សរ A-Z ដាច់ខាត!`
     );
   }
   return (
-    `CRITICAL: កុំឱ្យជាប់ error នេះម្ដងទៀត — បើជាប់អក្សរឡាតាំងក្រៅ whitelist ដូចជាឈ្មោះសណ្ឋាគារ/ក្រុមហ៊ុន/សាច់ក្រណាត់ ` +
-    `ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ ១០០% ដូច 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់ ហាមមានអក្សរ A-Z ដាច់ខាត!`
+    `CRITICAL: កុំឱ្យជាប់ FOREIGN_LATIN_LEAK ម្ដងទៀត${bannedStr ? ` — ហាមប្រើពាក្យឡាតាំងទាំងនេះដាច់ខាត: ${bannedStr}` : ''}! ` +
+    `ពាក្យអង់គ្លេសទូទៅ/កិរិយាស័ព្ទ (ឧ. add, ok, check, save) ត្រូវបកជាខ្មែរធម្មជាតិ (对 之前一直没加 ➜ មែនហើយ មុននេះអត់ទាន់បានបន្ថែមគ្នាទេ); ` +
+    `ឈ្មោះបរទេស/គំនូរជីវចល/ជប៉ុន/អឺរ៉ុប និងឈ្មោះសណ្ឋាគារ/ក្រុមហ៊ុន/សាច់ក្រណាត់ក្រៅ whitelist ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធតាមសំឡេង ១០០% ` +
+    `(ឧ. 乌萨奇/Usagi ➜ អ៊ូសាហ្គី, 汤姆/Tom ➜ ថម, 杰瑞/Jerry ➜ ជេរី, 斯帕克/Spike ➜ ស្ប៉ៃក៍, 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់) — ` +
+    `ហាមដាច់ខាតបំបែកឈ្មោះបរទេសជា Pinyin ក្លែងក្លាយ (ហាម "U sa gi") ឬប្ដូរជាពាក្យអង់គ្លេសផ្សេង (ហាម "Spark")!`
   );
 }
 
 function buildBatchTranslationPrompt(inputLines, glossaryPrompt = '') {
+  const hasLatinOrNoKhmerIssue = Array.isArray(inputLines) && inputLines.some(
+    (l) => isLatinOrNoKhmerRejection(l?.rejectionReason) || (Array.isArray(l?.forbiddenLatinWords) && l.forbiddenLatinWords.length > 0)
+  );
+  const repairOverrideBlock = hasLatinOrNoKhmerIssue
+    ? `\nCRITICAL REPAIR OVERRIDE (សម្រាប់ឃ្លាដែលមាន "rejectionReason" / "forbiddenLatinWords" / "previousRejectedText"):
+- បើឃ្លាណាមាន "forbiddenLatinWords" ឬ "FOREIGN_LATIN_LEAK" ឬ "NO_KHMER_LETTERS_FOR_DIALOGUE"៖ ហាមប្រើពាក្យឡាតាំងក្នុង "forbiddenLatinWords" ម្ដងទៀតដាច់ខាត!
+- ពាក្យអង់គ្លេសទូទៅ/កិរិយាស័ព្ទ (ដូច add, ok, check, save) ➜ បកជាខ្មែរធម្មជាតិ (ឧ. "对 之前一直没加" ➜ "មែនហើយ មុននេះអត់ទាន់បានបន្ថែមគ្នាទេ។")។
+- ឈ្មោះបរទេស/គំនូរជីវចល/ជប៉ុន/អឺរ៉ុប/សត្វចិញ្ចឹមក្រៅ whitelist (ដូច Usagi, Tom, Jerry, Spike, Colton, Modal) មិនមែនជា Pinyin ចិនទេ ➜ សរសេរតាមសំឡេងជាអក្សរខ្មែរសុទ្ធ ១០០% (ឧ. 乌萨奇 ➜ អ៊ូសាហ្គី, 汤姆 ➜ ថម, 杰瑞 ➜ ជេរី, 斯帕克 ➜ ស្ប៉ៃក៍) — ហាមបំបែកជា "U sa gi" ឬប្ដូរជា "Spark" ដាច់ខាត!\n`
+    : '';
+
   return `អ្នកគឺជាអ្នកដឹកនាំការបញ្ចូលសំឡេង និងជាអ្នកជំនាញបកប្រែកុនភាគចិន-ខ្មែរអាជីព។
 សូមបកប្រែប្រយោគចិនទាំងអស់ខាងក្រោមនេះជាភាសាខ្មែរសម្រាប់បញ្ចូលសំឡេងកុនភាគ (Cinema Drama Spoken Khmer) ឱ្យបានត្រឹមត្រូវន័យដើម ១០០% (ហាមបកខុសចំនួនលេខ, ហាមច្រឡំអត្ថន័យ) ស្របតាមបរិបទជាក់ស្តែងនៃសាច់រឿង។${glossaryPrompt}
 
@@ -259,14 +324,13 @@ function buildBatchTranslationPrompt(inputLines, glossaryPrompt = '') {
 2. "prevContext" / "nextContext" (បើមាន) គឺសម្រាប់តែជាបរិបទជួយយល់ន័យឱ្យកាន់តែច្បាស់ប៉ុណ្ណោះ។ ហាមដាច់ខាតកុំយកបរិបទមកបកប្រែជំនួស "sourceChineseToTranslate"!
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${KHMER_SEMANTIC_FIDELITY_RULES}
-${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 3. "maxKhmerWords" គឺជាគោលដៅណែនាំទន់ (SOFT TARGET) ប៉ុណ្ណោះ — ត្រូវបកប្រែអត្ថន័យដើមឱ្យពេញលេញ និងត្រឹមត្រូវជាមុន ហាមកាត់ន័យ ឬទុកតែលេខ/សញ្ញាវណ្ណយុត្តិឡើយ។
 4. ហាមដាច់ខាតកុំប្រើពាក្យបំពេញទទេដូចជា "សន្ទនា", "សូមរង់ចាំ", "សូមរង់..." ឬ "..." ឱ្យសោះ!
 5. ហាមដាច់ខាតកុំបកប្រែចេញអត្ថបទខ្មែរដូចគ្នាលើបន្ទាត់ដែលប្រយោគចិនខុសគ្នា!
-6. ហាមមានតួអក្សរចិន (\u4E00-\u9FFF), តួអក្សរថៃ/ឡាវ/វៀតណាម, ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer (ដូចជា soursdey) នៅក្នុង "khmerText" ដាច់ខាត! អនុញ្ញាតអក្សរឡាតាំងតែ **ពាក្យ Brand/Tech ក្នុង whitelist** (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និង **ឈ្មោះតួអង្គជា Spaced Hanyu Pinyin** (Lin Feng, Su Mei, Zhang Jingjing) ប៉ុណ្ណោះ។ ពាក្យបច្ចេកទេស/តួនាទីទូទៅក្រៅ whitelist (ដូចជា Hacker, Boss, System, Level, Skill) ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ (ឧ. 黑客 ➜ "ហេកឃើ" ឬ "អ្នកលួចចូលប្រព័ន្ធ", 系统 ➜ "ប្រព័ន្ធ") — ហាមទុកជាអក្សរអង់គ្លេសឡើយ! បើមាន "rejectionReason" សូមកែឱ្យផុតពីមូលហេតុនោះ ១០០%។
-7. ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ មានតែលេខ មានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា ",០០០", "៤៧", "! 47 !", "។", "!", "?") ឬមានតែអក្សរឡាតាំងសុទ្ធពេលឃ្លាចិនមានពាក្យសន្ទនា/ពាក្យឧទានដូច 呢/吧/吗/我/你! បើឃ្លាខ្លីមានពាក្យឧទាន ឬពាក្យសន្ទនាភ្ជាប់ឈ្មោះតួអង្គ (ឧ. "呢夜辰", "夜辰呢", "林峰吧") ត្រូវបញ្ចូលពាក្យខ្មែរផង (ឧ. "នែ! Ye Chen", "ចុះ Ye Chen?", "គឺ Lin Feng មែនទេ?") — ហាមទុកតែ "Ye Chen" ដោយគ្មានអក្សរខ្មែរឡើយ។ គ្រប់ id ទាំងអស់ត្រូវតែមានពាក្យខ្មែរពិតប្រាកដដែលអាចអានជាសំឡេងបាន ១០០%។
+6. ហាមមានតួអក្សរចិន (\u4E00-\u9FFF), តួអក្សរថៃ/ឡាវ/វៀតណាម, ប្រយោគអង់គ្លេសទូទៅ, កិរិយាស័ព្ទអង់គ្លេស (add/ok/check/save), ឈ្មោះបរទេស/គំនូរជីវចលជាអក្សរឡាតាំង (Usagi/Tom/Jerry/Spike) ឬ Romanized Khmer (soursdey) នៅក្នុង "khmerText" ដាច់ខាត! អនុញ្ញាតអក្សរឡាតាំងតែ **ពាក្យ Brand/Tech ក្នុង whitelist** (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, BMW, Rolls-Royce, Land Rover, Range Rover) និង **ឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin** (Lin Feng, Su Mei, Zhang Jingjing) ប៉ុណ្ណោះ។ ពាក្យ/ឈ្មោះបរទេសក្រៅ whitelist (ដូច Hacker, Boss, System, Usagi, Tom, Jerry, Spike, Colton, Modal) ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ (ឧ. 黑客 ➜ "ហេកឃើ", 乌萨奇 ➜ "អ៊ូសាហ្គី", 汤姆 ➜ "ថម", 杰瑞 ➜ "ជេរី", 斯帕克 ➜ "ស្ប៉ៃក៍")។ បើមាន "rejectionReason" សូមកែឱ្យផុតពីមូលហេតុនោះ ១០០%។
+7. ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ មានតែលេខ មានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា ",០០០", "៤៧", "! 47 !", "។", "!", "?") ឬមានតែអក្សរឡាតាំងសុទ្ធពេលឃ្លាចិនមានពាក្យសន្ទនា/ពាក្យឧទានដូច 呢/吧/吗/我/你 ឬជាឈ្មោះបរទេស/គំនូរជីវចល (ឧ. "乌萨奇" ➜ "អ៊ូសាហ្គី?", "汤姆" ➜ "ថម?")! បើឃ្លាខ្លីមានពាក្យឧទាន ឬពាក្យសន្ទនាភ្ជាប់ឈ្មោះតួអង្គចិន (ឧ. "呢夜辰", "夜辰呢", "林峰吧") ត្រូវបញ្ចូលពាក្យខ្មែរផង (ឧ. "នែ! Ye Chen", "ចុះ Ye Chen?", "គឺ Lin Feng មែនទេ?") — ហាមទុកតែ "Ye Chen" ដោយគ្មានអក្សរខ្មែរឡើយ។ គ្រប់ id ទាំងអស់ត្រូវតែមានពាក្យខ្មែរពិតប្រាកដដែលអាចអានជាសំឡេងបាន ១០០%។
 8. បើបន្ទាត់ណាមាន "speakerGender": "male" ត្រូវប្រើ "បាទ" (ហាម "ចាស") និងបើ "speakerGender": "female" ត្រូវប្រើ "ចាស" (ហាម "បាទ") សម្រាប់ពាក្យឆ្លើយតប "是/好/对" — ត្រូវគោរពតាម "speakerGender" ជាធំ ទោះបីឈ្មោះ "speaker" សរសេរផ្សេងក៏ដោយ!
-
+${repairOverrideBlock}
 បញ្ជីប្រយោគត្រូវបកប្រែ៖
 ${JSON.stringify(inputLines, null, 2)}
 
@@ -280,18 +344,25 @@ ${JSON.stringify(inputLines, null, 2)}
 }
 
 function buildSingleLineRepairPrompt(line, glossaryPrompt = '') {
+  const guidance = line.rejectionReason
+    ? buildRepairRejectionGuidance(line.rejectionReason, {
+        previousRejectedText: line.previousRejectedText,
+        forbiddenLatinWords: line.forbiddenLatinWords,
+      })
+    : '';
   return `អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ នេះជាការបកប្រែឃ្លាសន្ទនារឿងភាគសម្រាប់ Dubbing — ទោះបីជាឃ្លាកំហឹង/ជេរប្រមាថក្នុងរឿង ពាក្យ OCR ខ្លីៗ ឬឃ្លាមិនទាន់ចប់ន័យ ក៏ត្រូវបកប្រែជាភាសាខ្មែរធម្មជាតិ ១០០% ហាមរំលង ឬទុកទទេជាដាច់ខាត។${glossaryPrompt}
-- រក្សាពាក្យ Brand/Tech ក្នុង whitelist ជា English (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និងឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin (Lin Feng, Zhang Jingjing) ដោយបកតែគោរមងារជាខ្មែរ (លោកប្រធាន Lin, បងប្រុស Lin Feng) — ហាមអក្សរចិន ថៃ ឡាវ វៀតណាម ពាក្យអង់គ្លេសក្រៅ whitelist (ដូចជា Hacker, Boss, System, Level, Skill ត្រូវសរសេរជាខ្មែរ "ហេកឃើ/អ្នកលួចចូលប្រព័ន្ធ", "មេ", "ប្រព័ន្ធ") ឬ Romanized Khmer!
-- ឧទាហរណ៍៖ "都滚蛋吧" -> "នាំគ្នាចេញទៅឱ្យអស់ទៅ!" | "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។" | "可能有黑客进化者在监听" -> "ប្រហែលមានអ្នកវិវត្តន៍ហេកឃើកំពុងលួចស្ដាប់"
+- រក្សាពាក្យ Brand/Tech ក្នុង whitelist ជា English (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, BMW, Rolls-Royce, Land Rover, Range Rover) និងឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin (Lin Feng, Zhang Jingjing) ដោយបកតែគោរមងារជាខ្មែរ (លោកប្រធាន Lin, បងប្រុស Lin Feng) — ហាមអក្សរចិន ថៃ ឡាវ វៀតណាម, ពាក្យ/កិរិយាស័ព្ទអង់គ្លេសទូទៅ (add/ok/check/save), ឈ្មោះបរទេស/គំនូរជីវចល/ជប៉ុនក្រៅ whitelist (Usagi/Tom/Jerry/Spike/Colton/Modal ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ "អ៊ូសាហ្គី", "ថម", "ជេរី", "ស្ប៉ៃក៍", "កូលតុន", "ម៉ូដាល់" ហាមបំបែកជា "U sa gi") ឬ Romanized Khmer!
+- ឧទាហរណ៍៖ "都滚蛋吧" -> "នាំគ្នាចេញទៅឱ្យអស់ទៅ!" | "对 之前一直没加" -> "មែនហើយ មុននេះអត់ទាន់បានបន្ថែមគ្នាទេ។" | "我想要乌萨奇" -> "ខ្ញុំចង់បានអ៊ូសាហ្គី។" | "这就是杰瑞" -> "នេះគឺជេរី។" | "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។"
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${KHMER_SEMANTIC_FIDELITY_RULES}
-${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 
 ឃ្លាត្រូវជួសជុល (#${line.id}):
 - sourceChineseToTranslate: ${JSON.stringify(line.sourceChineseToTranslate)}
 ${line.prevContext ? `- prevContext: ${JSON.stringify(line.prevContext)}` : ''}
 ${line.nextContext ? `- nextContext: ${JSON.stringify(line.nextContext)}` : ''}
-${line.rejectionReason ? `- previousAttemptRejectedBecause: ${JSON.stringify(line.rejectionReason)} (${buildRepairRejectionGuidance(line.rejectionReason)})` : ''}
+${line.previousRejectedText ? `- previousRejectedText (DO NOT REPEAT): ${JSON.stringify(line.previousRejectedText)}` : ''}
+${Array.isArray(line.forbiddenLatinWords) && line.forbiddenLatinWords.length > 0 ? `- forbiddenLatinWords (BANNED — rewrite into PURE KHMER SCRIPT): ${JSON.stringify(line.forbiddenLatinWords)}` : ''}
+${line.rejectionReason ? `- previousAttemptRejectedBecause: ${JSON.stringify(line.rejectionReason)} (${guidance})` : ''}
 - speaker: ${JSON.stringify(line.speaker || 'តួអង្គ')}
 ${line.speakerGender ? `- speakerGender: ${JSON.stringify(line.speakerGender)} (${line.speakerGender === 'male' ? 'MALE voice — for "是/好/对", MUST use "បាទ" or gender-neutral, NEVER "ចាស"' : 'FEMALE voice — for "是/好/对", MUST use "ចាស" or gender-neutral, NEVER "បាទ"'})` : ''}
 - maxKhmerWords: ${line.maxKhmerWords}
@@ -300,6 +371,34 @@ Return ONE JSON object ONLY (no extra commentary):
 {
   "id": ${typeof line.id === 'number' ? line.id : JSON.stringify(line.id)},
   "khmerText": "អត្ថបទខ្មែរពេញលេញ"
+}`;
+}
+
+function buildStrictPureKhmerRepairPrompt(line) {
+  const banned = Array.isArray(line.forbiddenLatinWords) && line.forbiddenLatinWords.length > 0
+    ? line.forbiddenLatinWords
+    : extractForbiddenLatinWords(line.rejectionReason, line.previousRejectedText, line.sourceChineseToTranslate);
+  return `STRICT PURE KHMER REPAIR (FINAL RESCUE — ZERO LATIN A-Z LETTERS ALLOWED):
+បកប្រែឃ្លាចិនខាងក្រោមជាអក្សរខ្មែរសុទ្ធ ១០០% ដោយហាមមានអក្សរឡាតាំង A-Z ឬ a-z សូម្បីតែ ១ តួអក្សរក្នុង "khmerText" ដាច់ខាត!
+- បើឃ្លាដើមមានពាក្យអង់គ្លេស/កិរិយាស័ព្ទ (ឧ. 没加 -> "អត់ទាន់បានបន្ថែមគ្នាទេ", ហាម "add") ត្រូវបកជាខ្មែរធម្មជាតិ។
+- បើឃ្លាដើមមានឈ្មោះបរទេស/គំនូរជីវចល/ជប៉ុន/អឺរ៉ុប/សត្វចិញ្ចឹម/សណ្ឋាគារ/ក្រណាត់ ត្រូវសរសេរតាមសំឡេងជាអក្សរខ្មែរសុទ្ធ (ឧ. 乌萨奇 ➜ អ៊ូសាហ្គី, 汤姆 ➜ ថម, 杰瑞 ➜ ជេរី, 斯帕克 ➜ ស្ប៉ៃក៍, 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់)។
+- ហាមបំបែកពាក្យបរទេសជាឡាតាំង (ហាម "U sa gi") និងហាមប្ដូរជាពាក្យអង់គ្លេសផ្សេង (ហាម "Spark")។
+- រក្សាអត្ថន័យដើម និងអារម្មណ៍សន្ទនាឱ្យធម្មជាតិ ខ្លីចំអត្ថន័យ។
+
+ឃ្លាត្រូវជួសជុល (#${line.id}):
+- sourceChineseToTranslate: ${JSON.stringify(line.sourceChineseToTranslate)}
+${line.prevContext ? `- prevContext: ${JSON.stringify(line.prevContext)}` : ''}
+${line.nextContext ? `- nextContext: ${JSON.stringify(line.nextContext)}` : ''}
+${line.previousRejectedText ? `- previousRejectedText (FAILED — DO NOT OUTPUT ANY LATIN): ${JSON.stringify(line.previousRejectedText)}` : ''}
+${banned.length > 0 ? `- bannedLatinWords: ${JSON.stringify(banned)}` : ''}
+${line.rejectionReason ? `- rejectionReason: ${JSON.stringify(line.rejectionReason)}` : ''}
+- speaker: ${JSON.stringify(line.speaker || 'តួអង្គ')}
+${line.speakerGender ? `- speakerGender: ${JSON.stringify(line.speakerGender)} (${line.speakerGender === 'male' ? 'MALE voice: use បាទ, NEVER ចាស' : 'FEMALE voice: use ចាស, NEVER បាទ'})` : ''}
+
+Return ONE JSON object ONLY with PURE KHMER SCRIPT (0 A-Z letters):
+{
+  "id": ${typeof line.id === 'number' ? line.id : JSON.stringify(line.id)},
+  "khmerText": "អត្ថបទខ្មែរសុទ្ធ ១០០%"
 }`;
 }
 
@@ -875,12 +974,27 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
           segIdx + 1 < workingSegments.length ? getSegmentChineseText(workingSegments[segIdx + 1]) : '';
 
         const verifiedGender = verifiedDialogueGender(seg);
+        const existingKhmer = getSegmentKhmerText(seg);
+        let initialRejectionMeta = {};
+        if (existingKhmer) {
+          const existingQuality = validateKhmerTranslationQuality(existingKhmer, sourceToTranslate, seg);
+          if (!existingQuality.valid) {
+            const existingReason = `${existingQuality.code || 'TEXT_BROKEN'}: ${existingQuality.reason || existingQuality.code || 'TEXT_BROKEN'}`;
+            const existingForbidden = extractForbiddenLatinWords(existingReason, existingKhmer, sourceToTranslate, seg);
+            initialRejectionMeta = {
+              previousRejectedText: existingKhmer,
+              rejectionReason: existingReason,
+              ...(existingForbidden.length > 0 ? { forbiddenLatinWords: existingForbidden } : {}),
+            };
+          }
+        }
         indexBySegId.set(String(segId), segIdx);
         inputLines.push({
           id: segId,
           sourceChineseToTranslate: sourceToTranslate,
           ...(prevChinese ? { prevContext: prevChinese } : {}),
           ...(nextChinese ? { nextContext: nextChinese } : {}),
+          ...initialRejectionMeta,
           speaker: seg.speaker || seg.speakerName || 'តួអង្គ',
           ...(verifiedGender ? { speakerGender: verifiedGender } : {}),
           durationSec: parseFloat(effectiveDur.toFixed(2)),
@@ -958,6 +1072,8 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
       let batchFixedCount = 0;
       const resolvedSegIndices = new Set();
       const rejectionBySegId = new Map();
+      const rejectedTextBySegId = new Map();
+      const forbiddenLatinBySegId = new Map();
       const applyParsedRepairItems = (parsedPayload, expectedLines = inputLines) => {
         const matched = resolveRepairBatchMatches(parsedPayload, expectedLines);
         for (let i = 0; i < expectedLines.length; i++) {
@@ -996,8 +1112,17 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
           if (isSegmentTextBroken(candidateSeg)) {
             const qRes = validateKhmerTranslationQuality(cleanKhmer, origChinese, candidateSeg);
             const reasonText = qRes?.reason || qRes?.code || 'TEXT_BROKEN';
-            rejectionBySegId.set(String(line.id), `${qRes?.code || 'TEXT_BROKEN'}: ${reasonText}`);
-            repairFailureReasons.set(String(line.id), `${qRes?.code || 'TEXT_BROKEN'}: ${reasonText}`);
+            const fullReason = `${qRes?.code || 'TEXT_BROKEN'}: ${reasonText}`;
+            const segKey = String(line.id);
+            const disallowed = extractForbiddenLatinWords(fullReason, cleanKhmer, origChinese, candidateSeg);
+            rejectionBySegId.set(segKey, fullReason);
+            rejectedTextBySegId.set(segKey, cleanKhmer);
+            if (disallowed.length > 0) {
+              const prevSet = new Set(forbiddenLatinBySegId.get(segKey) || []);
+              for (const w of disallowed) prevSet.add(w);
+              forbiddenLatinBySegId.set(segKey, [...prevSet]);
+            }
+            repairFailureReasons.set(segKey, fullReason);
             console.warn(
               `[RepairBroken] ⚠️ Rejected candidate for ${seriesId}/${episodeId} seg #${line.id} (${qRes?.code || 'TEXT_BROKEN'}): "${cleanKhmer.slice(0, 80)}" — ${reasonText}`
             );
@@ -1019,6 +1144,22 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
 
       applyParsedRepairItems(parsedItems, inputLines);
 
+      const enrichLineWithLatestRejection = (line) => {
+        const segKey = String(line.id);
+        const latestReason = rejectionBySegId.get(segKey) || line.rejectionReason || null;
+        const latestRejectedText = rejectedTextBySegId.get(segKey) || line.previousRejectedText || null;
+        const mergedForbidden = Array.from(new Set([
+          ...(Array.isArray(line.forbiddenLatinWords) ? line.forbiddenLatinWords : []),
+          ...(forbiddenLatinBySegId.get(segKey) || []),
+        ]));
+        return {
+          ...line,
+          ...(latestReason ? { rejectionReason: latestReason } : {}),
+          ...(latestRejectedText ? { previousRejectedText: latestRejectedText } : {}),
+          ...(mergedForbidden.length > 0 ? { forbiddenLatinWords: mergedForbidden } : {}),
+        };
+      };
+
       // Focused retry + single-line rescue for omitted/punctuation-only lines during live AI translation (or when explicitly enabled)
       const allowRetryPass = typeof deps.translateBatchFn !== 'function' || deps.enableInJobRetry === true;
       if (allowRetryPass && !quotaExhausted) {
@@ -1027,11 +1168,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
             const idx = indexBySegId.get(String(line.id));
             return idx !== undefined && !resolvedSegIndices.has(idx);
           })
-          .map((line) => (
-            rejectionBySegId.has(String(line.id))
-              ? { ...line, rejectionReason: rejectionBySegId.get(String(line.id)) }
-              : line
-          ));
+          .map(enrichLineWithLatestRejection);
         if (retryLines.length > 0) {
           const RETRY_SLICE_SIZE = 10;
           for (let rs = 0; rs < retryLines.length; rs += RETRY_SLICE_SIZE) {
@@ -1089,11 +1226,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
               const idx = indexBySegId.get(String(line.id));
               return idx !== undefined && !resolvedSegIndices.has(idx);
             })
-            .map((line) => (
-              rejectionBySegId.has(String(line.id))
-                ? { ...line, rejectionReason: rejectionBySegId.get(String(line.id)) }
-                : line
-            ));
+            .map(enrichLineWithLatestRejection);
           if (stillUnresolved.length > 0 && !quotaExhausted) {
             const singleTargets = stillUnresolved.slice(0, 15);
             for (const singleLine of singleTargets) {
@@ -1108,8 +1241,11 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
                   throw createAbortError();
                 }
                 if (quotaExhausted) break;
-                const latestReason = rejectionBySegId.get(String(singleLine.id)) || singleLine.rejectionReason || null;
-                const attemptLine = latestReason ? { ...singleLine, rejectionReason: latestReason } : singleLine;
+                const attemptLine = enrichLineWithLatestRejection(singleLine);
+                const useStrictPureKhmer =
+                  singleAttempt > 0 &&
+                  (isLatinOrNoKhmerRejection(attemptLine.rejectionReason) ||
+                    (Array.isArray(attemptLine.forbiddenLatinWords) && attemptLine.forbiddenLatinWords.length > 0));
                 try {
                   let singleParsed = null;
                   if (typeof deps.translateBatchFn === 'function') {
@@ -1119,24 +1255,30 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
                       isRetry: true,
                       isSingleLine: true,
                       singleAttempt,
+                      strictPureKhmer: useStrictPureKhmer,
                       signal: abortSignal,
                     });
                   } else {
-                    const singlePrompt = buildSingleLineRepairPrompt(attemptLine, repairGlossaryPrompt);
+                    const singlePrompt = useStrictPureKhmer
+                      ? buildStrictPureKhmerRepairPrompt(attemptLine)
+                      : buildSingleLineRepairPrompt(attemptLine, repairGlossaryPrompt);
+                    const singleSystemInstruction = useStrictPureKhmer
+                      ? STRICT_PURE_KHMER_REPAIR_SYSTEM_PROMPT
+                      : KHMER_DUBBING_BASE_SYSTEM_PROMPT;
                     const { response: singleRes } = await generateContentWithModelFallback(
                       aiClient,
                       primaryModel,
                       () => ({
                         contents: [singlePrompt],
                         config: {
-                          systemInstruction: KHMER_DUBBING_BASE_SYSTEM_PROMPT,
+                          systemInstruction: singleSystemInstruction,
                           temperature: singleAttempt > 0 ? 0.1 : 0.25,
                           responseMimeType: 'application/json',
                         },
                       }),
                       {
                         models: fallbackModels,
-                        logTag: 'repairBrokenSegmentsSingleLine',
+                        logTag: useStrictPureKhmer ? 'repairBrokenSegmentsStrictPureKhmer' : 'repairBrokenSegmentsSingleLine',
                         timeoutMs: deps.timeoutMs ?? 45000,
                       }
                     );
@@ -1560,5 +1702,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
 module.exports = {
   REPAIR_BATCH_SIZE,
   buildDiskAudioChecker,
+  buildRepairRejectionGuidance,
+  buildStrictPureKhmerRepairPrompt,
   runRepairBrokenSegmentsJob,
 };

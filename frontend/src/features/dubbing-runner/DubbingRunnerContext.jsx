@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useRef, useCallback, useMemo } from 'react';
 import { killSeparationApi } from '../../services/api';
-import { fetchInteractiveApi } from '../../services/api/client';
+import { fetchInteractiveApi, fetchResilientGet } from '../../services/api/client';
 import {
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
@@ -580,7 +580,10 @@ export function DubbingRunnerProvider({
         // Hydrate fresh episode from server to ensure fresh script segments reach Voice TTS
         let freshEp = ep;
         try {
-          const epRes = await fetch(`/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(ep.id)}`);
+          const epRes = await fetchResilientGet(
+            `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(ep.id)}`,
+            { signal: effectiveSignal, cache: 'no-store' }
+          );
           if (epRes.ok) {
             const epData = await epRes.json();
             if (epData?.episode) freshEp = epData.episode;
@@ -1019,10 +1022,38 @@ export function DubbingRunnerProvider({
     try {
       let lastStepResult = null;
       let wasCancelled = false;
+      const refreshWithTimeout = (epId, timeoutMs = 15000) => {
+        if (controller.signal.aborted) return Promise.resolve(null);
+        const refreshController = new AbortController();
+        const onBatchAbort = () => {
+          try { refreshController.abort(); } catch (_) {}
+        };
+        controller.signal.addEventListener('abort', onBatchAbort, { once: true });
+        let timer = null;
+        return Promise.race([
+          Promise.resolve(refreshOriginEpisode(epId, { signal: refreshController.signal })).finally(() => {
+            if (timer) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            controller.signal.removeEventListener('abort', onBatchAbort);
+          }),
+          new Promise((resolve) => {
+            timer = setTimeout(() => {
+              timer = null;
+              try { refreshController.abort(); } catch (_) {}
+              controller.signal.removeEventListener('abort', onBatchAbort);
+              console.warn(`[1-by-1 Runner] ⏱️ Episode refresh timed out after ${Math.round(timeoutMs / 1000)}s for ${epId}; continuing queue.`);
+              resolve(null);
+            }, timeoutMs);
+          }),
+        ]);
+      };
+
       if (stepType === 'voice' || stepType === 'autofit') {
         let consecutiveBackendDown = 0;
         const effectivePoolOptions =
-          (options?.episodeConcurrency === undefined || options?.episodeConcurrency === null || options?.episodeConcurrency === '')
+          (stepType === 'voice' && (options?.episodeConcurrency === undefined || options?.episodeConcurrency === null || options?.episodeConcurrency === ''))
             ? { ...options, episodeConcurrency: voiceConcurrencyRef.current }
             : options;
         const initialConcurrency = resolveEpisodeConcurrency(stepType, effectivePoolOptions);
@@ -1220,7 +1251,7 @@ export function DubbingRunnerProvider({
                 reviewEpIds: [...reviewEpIds],
               });
               if (continuation !== 'abort') {
-                await refreshOriginEpisode(currentEp.id).catch((refErr) => {
+                await refreshWithTimeout(currentEp.id).catch((refErr) => {
                   console.warn('[1-by-1 Runner] Refresh after episode completion notice:', refErr?.message || refErr);
                 });
               }
@@ -1262,25 +1293,6 @@ export function DubbingRunnerProvider({
 
         await pool.run();
       }
-
-      const refreshWithTimeout = (epId, timeoutMs = 10000) => {
-        let timer = null;
-        return Promise.race([
-          Promise.resolve(refreshOriginEpisode(epId)).finally(() => {
-            if (timer) {
-              clearTimeout(timer);
-              timer = null;
-            }
-          }),
-          new Promise((resolve) => {
-            timer = setTimeout(() => {
-              timer = null;
-              console.warn(`[1-by-1 Runner] ⏱️ Episode refresh timed out after ${Math.round(timeoutMs / 1000)}s for ${epId}; continuing queue.`);
-              resolve(null);
-            }, timeoutMs);
-          }),
-        ]);
-      };
 
       let consecutiveBackendDown = 0;
       for (let idx = usesWorkers ? queue.length : 0; idx < queue.length; idx++) {
@@ -1435,9 +1447,11 @@ export function DubbingRunnerProvider({
             failedEpIds: [...failedEpIds],
             reviewEpIds: [...reviewEpIds],
           });
-          await refreshWithTimeout(currentEp.id).catch((refErr) => {
-            console.warn('[1-by-1 Runner] Refresh after episode failure notice:', refErr?.message || refErr);
-          });
+          if (!/Episode hydration timed out/i.test(String(errDetail || ''))) {
+            await refreshWithTimeout(currentEp.id).catch((refErr) => {
+              console.warn('[1-by-1 Runner] Refresh after episode failure notice:', refErr?.message || refErr);
+            });
+          }
           continue;
         }
         if (continuation === 'halt_failed') {

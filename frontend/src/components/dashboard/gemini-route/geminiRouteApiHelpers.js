@@ -1,4 +1,5 @@
 import { fetchJobStatusApi } from '../../../services/api';
+import { fetchResilientGet } from '../../../services/api/client';
 import { waitForStepProgress } from '../../../services/stepProgressStream';
 import { hasEpisodeVideo, checkEpisodeHasScript } from '../geminiRouteHelpers';
 import { firstTruthy } from './geminiRouteBatchHelpers';
@@ -24,7 +25,10 @@ export async function hydrateModalEpisodeIfSummary(targetSeriesId, ep, { needVid
   if (isEpisodeAlreadyHydrated(ep, needVideo, needSegments)) return ep;
 
   try {
-    const res = await fetch(`/api/series/${encodeURIComponent(targetSeriesId)}/episodes/${encodeURIComponent(ep.id)}`);
+    const res = await fetchResilientGet(
+      `/api/series/${encodeURIComponent(targetSeriesId)}/episodes/${encodeURIComponent(ep.id)}`,
+      { cache: 'no-store' }
+    );
     const data = await res.json();
     if (data && data.success && data.episode) return { ...data.episode, isSummary: false };
   } catch (err) {
@@ -36,7 +40,7 @@ export async function hydrateModalEpisodeIfSummary(targetSeriesId, ep, { needVid
 export async function fetchFreshServerEpisodes(targetSeriesId) {
   if (!targetSeriesId) return [];
   try {
-    const sRes = await fetch(`/api/series/${targetSeriesId}?summary=1`);
+    const sRes = await fetchResilientGet(`/api/series/${encodeURIComponent(targetSeriesId)}?summary=1`, { cache: 'no-store' });
     const sData = await sRes.json();
     if (sData?.success && Array.isArray(sData.series?.episodes)) {
       return sData.series.episodes;
@@ -61,7 +65,10 @@ export async function resolveEpisodeSegmentsForTts(targetSeriesId, ep, serverEp)
   if (segs.length > 0) return segs;
 
   try {
-    const epRes = await fetch(`/api/series/${encodeURIComponent(targetSeriesId)}/episodes/${encodeURIComponent(ep.id)}`);
+    const epRes = await fetchResilientGet(
+      `/api/series/${encodeURIComponent(targetSeriesId)}/episodes/${encodeURIComponent(ep.id)}`,
+      { cache: 'no-store' }
+    );
     const epData = await epRes.json();
     const fetchedSegs = getEpisodeSegments(epData && epData.episode);
     if (fetchedSegs.length > 0) return fetchedSegs;

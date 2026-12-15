@@ -22,6 +22,23 @@ const subscribers = new Set();
 let activePollSubscribers = 0;
 let sharedPollTimer = null;
 let pollIntervalCurrentMs = 6000;
+let statsCheckInFlight = false;
+let consecutiveStatsFailures = 0;
+let statsBackoffUntil = 0;
+let onlineRecoveryTimer = null;
+let onlineListenerAttached = false;
+
+function handleWindowOnlineForQuota() {
+  consecutiveStatsFailures = 0;
+  statsBackoffUntil = 0;
+  if (onlineRecoveryTimer) clearTimeout(onlineRecoveryTimer);
+  onlineRecoveryTimer = setTimeout(() => {
+    onlineRecoveryTimer = null;
+    if (activePollSubscribers > 0 && (typeof document === 'undefined' || !document.hidden)) {
+      void runQuotaCheck('stats');
+    }
+  }, 250);
+}
 
 function updateStore(patch) {
   const next = typeof patch === 'function' ? patch(storeState) : patch;
@@ -56,9 +73,19 @@ export async function runQuotaCheck(probeMode = 'models', { allModels = false } 
           ? 'stats'
           : 'models';
 
-  // Skip background stats tick if a manual/live probe is already in flight
-  if (safeMode === 'stats' && (storeState.isCheckingQuota || storeState.isTestingMatrix)) {
-    return null;
+  // Skip background stats tick if a manual/live probe or prior stats tick is in flight,
+  // browser is currently offline, or exponential backoff after a transient network error is active.
+  if (safeMode === 'stats') {
+    if (storeState.isCheckingQuota || storeState.isTestingMatrix || statsCheckInFlight) {
+      return null;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return null;
+    }
+    if (Date.now() < statsBackoffUntil) {
+      return null;
+    }
+    statsCheckInFlight = true;
   }
 
   try {
@@ -75,6 +102,8 @@ export async function runQuotaCheck(probeMode = 'models', { allModels = false } 
     });
 
     if (res && res.success) {
+      consecutiveStatsFailures = 0;
+      statsBackoffUntil = 0;
       const now = Date.now();
       updateStore({
         keysHealth: res,
@@ -89,8 +118,16 @@ export async function runQuotaCheck(probeMode = 'models', { allModels = false } 
   } catch (err) {
     if (err?.name !== 'AbortError') {
       if (safeMode === 'stats') {
-        // Quiet non-blocking warning for background telemetry polling
-        console.warn('[Gemini Quota Monitor] Background stats check skipped (backend temporarily busy or reconnecting):', err?.message || err);
+        consecutiveStatsFailures += 1;
+        const backoffMs = Math.min(30000, 3000 * (2 ** Math.min(consecutiveStatsFailures - 1, 3)));
+        statsBackoffUntil = Date.now() + backoffMs;
+        // Log only on the first transient miss to avoid spamming console during VPN/Wi-Fi reconnects
+        if (consecutiveStatsFailures === 1) {
+          console.warn(
+            '[Gemini Quota Monitor] Background stats check skipped (backend temporarily busy or reconnecting):',
+            err?.message || err
+          );
+        }
       } else {
         console.error('Failed to check keys quota:', err);
         updateStore({ quotaError: err?.message || 'មិនអាចពិនិត្យ Quota Keys បានទេ' });
@@ -98,7 +135,9 @@ export async function runQuotaCheck(probeMode = 'models', { allModels = false } 
     }
     return null;
   } finally {
-    if (safeMode !== 'stats') {
+    if (safeMode === 'stats') {
+      statsCheckInFlight = false;
+    } else {
       updateStore({
         isCheckingQuota: false,
         ...(safeMode === 'matrix' ? { isTestingMatrix: false } : {}),
@@ -129,20 +168,35 @@ export function useGeminiQuotaMonitor({
     }
 
     activePollSubscribers += 1;
+    if (!onlineListenerAttached && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('online', handleWindowOnlineForQuota);
+      onlineListenerAttached = true;
+    }
     const desiredMs = Math.max(3000, Number(pollIntervalMs) || 6000);
     if (!sharedPollTimer || desiredMs < pollIntervalCurrentMs) {
       if (sharedPollTimer) clearInterval(sharedPollTimer);
       pollIntervalCurrentMs = desiredMs;
       sharedPollTimer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
         runQuotaCheck('stats');
       }, pollIntervalCurrentMs);
     }
 
     return () => {
       activePollSubscribers = Math.max(0, activePollSubscribers - 1);
-      if (activePollSubscribers === 0 && sharedPollTimer) {
-        clearInterval(sharedPollTimer);
-        sharedPollTimer = null;
+      if (activePollSubscribers === 0) {
+        if (sharedPollTimer) {
+          clearInterval(sharedPollTimer);
+          sharedPollTimer = null;
+        }
+        if (onlineRecoveryTimer) {
+          clearTimeout(onlineRecoveryTimer);
+          onlineRecoveryTimer = null;
+        }
+        if (onlineListenerAttached && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('online', handleWindowOnlineForQuota);
+          onlineListenerAttached = false;
+        }
       }
     };
   }, [enabled, initialProbe, pollIntervalMs]);

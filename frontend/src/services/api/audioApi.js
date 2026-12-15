@@ -3,7 +3,7 @@
  * DragonDub AI Studio - Frontend Services
  */
 
-import { parseResponseJson, fetchInteractiveApi } from './client.js';
+import { parseResponseJson, fetchInteractiveApi, fetchResilientGet } from './client.js';
 
 const interactiveTtsInFlight = new Map();
 const INTERACTIVE_TTS_SAFETY_TIMEOUT_MS = 45000;
@@ -378,7 +378,11 @@ export async function getSeparationProgressApi(videoPath, { seriesId = null, epi
   if (episodeId) params.set('episodeId', episodeId);
   if (separationPreset) params.set('separationPreset', separationPreset);
   if (jobId) params.set('jobId', jobId);
-  const res = await fetch(`/api/audio/separation-progress?${params.toString()}`, { signal });
+  const res = await fetchResilientGet(
+    `/api/audio/separation-progress?${params.toString()}`,
+    { signal },
+    { retryDelaysMs: [350] }
+  );
   return await parseResponseJson(res, 'Failed to get separation progress');
 }
 
@@ -386,7 +390,7 @@ export async function getSeparationProgressApi(videoPath, { seriesId = null, epi
  * Check AI Vocal Separation final status for a given videoPath
  */
 export async function getSeparationStatusApi(videoPath, { seriesId = null, episodeId = null, separationPreset = null, signal } = {}) {
-  const res = await fetch('/api/audio/separation-status', {
+  const res = await fetchInteractiveApi('/api/audio/separation-status', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ videoPath, seriesId, episodeId, ...(separationPreset ? { separationPreset } : {}) }),
@@ -451,6 +455,13 @@ export async function autoFitSpeechSpeedApi({
     return await parseResponseJson(res, 'Failed to auto-fit speech speed');
   } catch (err) {
     if (timedOut) {
+      if (seriesId && episodeId) {
+        fetchInteractiveApi('/api/audio/autofit-kill', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ seriesId, episodeId }),
+        }).catch(() => {});
+      }
       throw new Error(`Auto-Fit request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`);
     }
     throw err;
