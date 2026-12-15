@@ -465,3 +465,80 @@ test("6. Frontend UI & helpers: never auto-runs, exposes Scan boy/girl + Stop + 
   assert.match(scriptReviewSrc, /mode: 'uncertain'/);
   assert.match(scriptReviewSrc, /uncertain-segments-callout/);
 });
+
+test("7. Script Fast skips visual SpeakerID & auto pitch scan (0 Gemini calls; user clicks Scan boy/girl instead)", async () => {
+  const { enrichAndIdentifySpeakers } = require("../services/pipeline/pipelineTailRunner");
+  const { GENERATION_MODES } = require("../services/pipeline/pipelineTypes");
+
+  let geminiCalls = 0;
+  const mockClient = {
+    models: {
+      generateContent: async () => {
+        geminiCalls += 1;
+        throw new Error("Visual SpeakerID must NOT call Gemini in Script Fast");
+      },
+    },
+  };
+
+  const logs = [];
+  const res = await enrichAndIdentifySpeakers({
+    cues: [
+      { id: 1, startSec: 0, endSec: 2.0, chineseText: "你好" },
+      { id: 2, startSec: 2.5, endSec: 4.5, chineseText: "你是谁" },
+    ],
+    videoPath: __filename,
+    aiClient: mockClient,
+    mode: GENERATION_MODES.FAST_OCR,
+    effectiveMode: GENERATION_MODES.FAST_OCR,
+    onSpeakerLog: (msg) => logs.push(msg),
+  });
+
+  assert.equal(geminiCalls, 0, "Script Fast must make 0 Gemini visual SpeakerID calls");
+  assert.equal(res.speakerIdentificationCalls, 0);
+  assert.equal(res.speakerIdMs, 0);
+  assert.equal(res.acousticMs, 0);
+  assert.equal(res.cues.length, 2);
+  assert.equal(res.speakerIdentificationStats?.skipped, true);
+  assert.ok(logs.some((m) => m.includes("Scan boy/girl")));
+});
+
+test("8. Script Fast Stage 6 uses gemini-3.5-flash-lite first (no 20-RPD Flash cooldown stall)", async () => {
+  const { generateModeSpecificScript } = require("../services/pipeline/stages/stage6_generateModeSpecificScript");
+  const { buildStage6OrderedModels, STAGE6_CASCADE_MODELS } = require("../services/pipeline/stages/stage6PromptAndConsistency");
+  const { GENERATION_MODES } = require("../services/pipeline/pipelineTypes");
+
+  const liteOrdered = buildStage6OrderedModels("gemini-3.5-flash-lite", STAGE6_CASCADE_MODELS, null, null, [], { preferFlashLite: true });
+  assert.equal(liteOrdered[0], "gemini-3.5-flash-lite", "preferFlashLite must put gemini-3.5-flash-lite first");
+  assert.ok(liteOrdered.indexOf("gemini-3.5-flash-lite") < liteOrdered.indexOf("gemini-3.5-flash"));
+
+  const attempted = [];
+  const res = await generateModeSpecificScript({
+    mode: GENERATION_MODES.MODE_A_DIALOGUE,
+    generationMode: GENERATION_MODES.FAST_OCR,
+    reconciledSegments: [
+      { id: 1, segmentId: 1, sourceCueId: "cue_1", startSec: 0.5, endSec: 2.5, duration: 2.0, originalChineseText: "快点过来" },
+    ],
+    durationSec: 5,
+    aiClient: {
+      models: {
+        generateContent: async ({ model }) => {
+          attempted.push(model);
+          return {
+            text: JSON.stringify({
+              summary: "សង្ខេប",
+              detectedGenre: "modern",
+              segments: [{ index: 1, speaker: "តួអង្គ", gender: "male", khmerText: "ប្រញាប់មកទីនេះ!" }],
+            }),
+          };
+        },
+      },
+    },
+    modelName: "gemini-3.5-flash-lite",
+    useTranslationCache: false,
+    retryDelayMs: 0,
+  });
+
+  assert.deepEqual(attempted, ["gemini-3.5-flash-lite"], "Script Fast must translate directly on gemini-3.5-flash-lite first");
+  assert.equal(res.scriptSegments[0].khmerTranslatedText, "ប្រញាប់មកទីនេះ!");
+});
+

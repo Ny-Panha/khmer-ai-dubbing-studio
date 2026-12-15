@@ -201,6 +201,7 @@ async function enrichAndIdentifySpeakers({
   onSpeakerLog = null,
   logContext = 'Pipeline',
   trackRunningMap = false,
+  enableVisualSpeakerId = false,
 }) {
   let updatedCues = cues;
   let speakerIdentificationCalls = 0;
@@ -215,6 +216,26 @@ async function enrichAndIdentifySpeakers({
       cues: updatedCues,
       speakerIdentificationCalls,
       speakerIdentificationStats,
+      runningSeriesSpeakerMap: nextSeriesSpeakerMap,
+      acousticMs: 0,
+      speakerIdMs: 0,
+      f0DurationMs: 0,
+    };
+  }
+
+  // Script Fast skips slow Gemini Vision face/mouth SpeakerID (22-78s, 3-8 API calls)
+  // and never auto-runs gender scan — users trigger the dedicated "Scan boy/girl" F0 button instead.
+  if (effectiveMode === GENERATION_MODES.FAST_OCR && !enableVisualSpeakerId) {
+    console.log(`[${logContext}] ⚡ Script Fast: skipped visual SpeakerID & auto pitch scan (0 Gemini calls; use 'Scan boy/girl' button when needed).`);
+    if (typeof onSpeakerLog === 'function') {
+      try {
+        onSpeakerLog('⚡ រំលង SpeakerID មើលមុខ/មាត់ (ប្រើប៊ូតុង Scan boy/girl វាស់ Hz ជំនួស)');
+      } catch (_) {}
+    }
+    return {
+      cues: updatedCues,
+      speakerIdentificationCalls: 0,
+      speakerIdentificationStats: { skipped: true, reason: 'fast_ocr_use_pitch_scan_button' },
       runningSeriesSpeakerMap: nextSeriesSpeakerMap,
       acousticMs: 0,
       speakerIdMs: 0,

@@ -7,10 +7,21 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-15 00:18 (UTC+7)
+- **Timestamp:** 2026-12-15 07:11 (UTC+7)
 - **Branch:** `feat/boy-girl-pitch-scan` (branched off `fix/voicebank-mirror-instant-switch`; NOT merged to `main`).
 
 ## Summary
+
+### 2026-12-15 07:11 — Sped Up Step 1 `Script Fast` (`117–178s` → `~50–60s` per 1-min EP): Disabled Visual `SpeakerID` & Prioritized `gemini-3.5-flash-lite` ✅
+- **Root Cause (Captured Live on `ep_17`–`ep_22` ~60s episodes):**
+  1. `pipelineTailRunner.js` (`enrichAndIdentifySpeakers`) still ran Gemini Vision face/mouth `SpeakerID` on 100% of cues (`31–38` cues, `3–8` extra Gemini Vision calls = **`22s–78s`**) during `Script Fast`, even though `Scan boy/girl` F0 pitch scan now replaces it.
+  2. `stage6_generateModeSpecificScript.js` blocked `gemini-3.5-flash-lite` (500 RPD/key) and forced `Script Fast` onto 20-RPD `gemini-3.5-flash` → hitting `2–4` cooldown/failover stalls (`37s–57s`) before falling back to `gemini-3.5-flash-lite` (~10s).
+- **Fixes:**
+  - `backend/services/pipeline/pipelineTailRunner.js`: Skipped visual `SpeakerID` & auto pitch scan when `effectiveMode === GENERATION_MODES.FAST_OCR` (`0` Gemini Vision SpeakerID calls; users click **`Scan boy/girl`** when needed).
+  - `backend/services/pipeline/stages/stage6PromptAndConsistency.js` & `stage6_generateModeSpecificScript.js`: Added `{ preferFlashLite: true }` ordering option and enabled `gemini-3.5-flash-lite`-first translation in `Script Fast` (default/auto/flash-lite model), while preserving strong-Flash-first cascade for `Script Full` and explicit full-Flash overrides.
+  - `backend/tests/speaker_gender_pitch_scan.test.js`: Added regression tests #7 & #8 (**14/14 PASS** alongside `stage6_fast_ocr_timeout_and_quota_cascade.test.js`).
+- **Verification:** `npm run check:all` **ALL 6 GATES PASSED in 12.13s** (`180/180` core tests, 0 lint errors, Vite build PASS).
+- **Next Steps:** Restart Backend (`Ctrl+C` → `node server.js` in `backend/`) so `Script Fast` immediately drops from ~2–3 min to ~50–60s per 1-min episode!
 
 ### 2026-12-15 00:18 — Added User-Triggered Boy/Girl Speaker Pitch Scan (`Scan boy/girl`) for OCR Segments ✅
 - **Pitch Tracker & Dependency Note:** Used existing `@ffmpeg-installer/ffmpeg` (single-pass 16 kHz mono PCM decode with `highpass=f=65,lowpass=f=1000`) + built-in pure-JS YIN fundamental frequency (`F0`) tracker (`backend/services/speakerGenderScanService.js`) — **0 new external dependencies added**. OCR zone (bottom Y 88–97%) kept 100% unchanged; zero face/mouth video detection.

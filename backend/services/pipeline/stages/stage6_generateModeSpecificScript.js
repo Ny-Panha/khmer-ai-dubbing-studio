@@ -427,25 +427,31 @@ async function generateModeSpecificScript({
     } catch (_) {}
   };
 
+  const isFastOcrMode = generationMode === GENERATION_MODES.FAST_OCR;
   const isOpenAIClient = Boolean(aiClient?.isOpenAI || aiClient?.provider === 'openai');
   const cleanReqModel = String(modelName || '').trim();
+  const preferFastLite = !isOpenAIClient && isFastOcrMode && (!cleanReqModel || cleanReqModel === 'auto' || isFlashLiteModel(cleanReqModel));
   const candidateInitialModel = isOpenAIClient
     ? resolveOpenAIPrimaryModel(cleanReqModel)
-    : ((cleanReqModel && cleanReqModel !== 'auto')
-      ? cleanReqModel
-      : geminiQuotaTracker.getPreferredPrimaryModel(STAGE6_CASCADE_MODELS[0]));
-  const resolvedInitialModel = (!isOpenAIClient && isFlashLiteModel(candidateInitialModel))
+    : (preferFastLite
+      ? (isFlashLiteModel(cleanReqModel) ? cleanReqModel : 'gemini-3.5-flash-lite')
+      : ((cleanReqModel && cleanReqModel !== 'auto')
+        ? cleanReqModel
+        : geminiQuotaTracker.getPreferredPrimaryModel(STAGE6_CASCADE_MODELS[0])));
+  const resolvedInitialModel = (!isOpenAIClient && !preferFastLite && isFlashLiteModel(candidateInitialModel))
     ? STAGE6_CASCADE_MODELS[0]
     : candidateInitialModel;
-  if (!isOpenAIClient && isFlashLiteModel(candidateInitialModel)) {
+  if (preferFastLite) {
+    console.log(`[Stage 6] ⚡ Script Fast: using fast high-quota '${resolvedInitialModel}' first (skipping 20-RPD Flash cooldown waits).`);
+  } else if (!isOpenAIClient && isFlashLiteModel(candidateInitialModel)) {
     console.log(`[Stage 6] 🔒 Upgraded weak model '${candidateInitialModel}' ➜ '${resolvedInitialModel}' (flash-lite is blocked for Stage 6 translation).`);
   }
   const effectiveFallbackModels = isOpenAIClient
     ? resolveOpenAICascadeModels(resolvedInitialModel)
     : fallbackModels;
   const poolKeys = Array.isArray(aiClient?.pool?.keys) ? aiClient.pool.keys : [];
+  const modelOrderOpts = { preferFlashLite: preferFastLite };
 
-  const isFastOcrMode = generationMode === GENERATION_MODES.FAST_OCR;
   const isForce = Boolean(force || forceRegen);
   const normMode = (mode === GENERATION_MODES.MODE_B_RECAP || mode === 'cinematic_recap' || mode === 'recap')
     ? GENERATION_MODES.MODE_B_RECAP
@@ -997,9 +1003,9 @@ Return JSON ONLY matching this schema:
 }
 `;
 
-      let orderedBatchModels = buildStage6OrderedModels(activePrimaryModel, effectiveFallbackModels, retiredModels, quotaDemotedModels, poolKeys);
+      let orderedBatchModels = buildStage6OrderedModels(activePrimaryModel, effectiveFallbackModels, retiredModels, quotaDemotedModels, poolKeys, modelOrderOpts);
       if (orderedBatchModels.length === 0) {
-        orderedBatchModels = buildStage6OrderedModels(resolvedInitialModel, effectiveFallbackModels, null, null, poolKeys);
+        orderedBatchModels = buildStage6OrderedModels(resolvedInitialModel, effectiveFallbackModels, null, null, poolKeys, modelOrderOpts);
       }
 
       let recovered = false;
@@ -1378,7 +1384,8 @@ Return JSON ONLY matching this schema:
           effectiveFallbackModels,
           retiredModels,
           quotaDemotedModels,
-          poolKeys
+          poolKeys,
+          modelOrderOpts
         ).slice(0, 6);
         // If strong models already failed in main batches and activePrimaryModel is Flash-Lite,
         // keep the proven working Flash-Lite model first instead of burning another 22s on slow Flash models.
@@ -1603,7 +1610,8 @@ Return ONE JSON object ONLY (no array, no extra commentary):
             effectiveFallbackModels,
             retiredModels,
             quotaDemotedModels,
-            poolKeys
+            poolKeys,
+            modelOrderOpts
           ).slice(0, 6);
           const rescueModelQueue = orderedSingleModels.length === 1
             ? [orderedSingleModels[0], orderedSingleModels[0]]
@@ -1896,7 +1904,7 @@ Return JSON ONLY:
     let summary = 'សម្រាយរឿងបែបកុនភាគខ្មែរ';
     let segmentsOut = [];
 
-    const modeBModels = buildStage6OrderedModels(resolvedInitialModel, effectiveFallbackModels, null, null, poolKeys);
+    const modeBModels = buildStage6OrderedModels(resolvedInitialModel, effectiveFallbackModels, null, null, poolKeys, modelOrderOpts);
     let lastModeBErr = null;
     const modeBStartedAt = Date.now();
 
