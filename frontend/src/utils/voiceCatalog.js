@@ -14,7 +14,7 @@ function normalizeGender(value) {
   const g = String(value || '').trim().toLowerCase();
   if (g === 'female' || g === 'f' || g === 'woman') return 'FEMALE';
   if (g === 'male' || g === 'm' || g === 'man') return 'MALE';
-  if (g === 'unknown' || g === 'unverified' || g === 'none' || g === 'n/a') return 'UNKNOWN';
+  if (g === 'unknown' || g === 'uncertain' || g === 'unverified' || g === 'none' || g === 'n/a') return 'UNKNOWN';
   return null;
 }
 

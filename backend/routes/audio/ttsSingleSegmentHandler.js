@@ -67,12 +67,18 @@ function invalidateStaleMasterNarration(targetEp, dirCtx) {
   targetEp.fullAudioUrl = null;
   targetEp.fullAudioPath = null;
   targetEp.masterAudioSignature = null;
+  if (targetEp.renderedVideo !== null) {
+    const prevRenderedAt = Number(targetEp.renderedVideo?.renderedAt || 0);
+    targetEp.renderedVideo = null;
+    targetEp.renderInvalidatedAt = Math.max(Date.now(), Number(targetEp.renderInvalidatedAt || 0) + 1, prevRenderedAt > 0 ? prevRenderedAt + 1 : 0);
+  }
   const staleMasterName = dirCtx.isEpisode
     ? `${dirCtx.cleanEpisode}_narration_khmer.mp3`
     : `${dirCtx.cleanName}_narration_khmer.mp3`;
   const staleMasterPath = path.join(dirCtx.audioDir, staleMasterName);
   fs.promises.unlink(staleMasterPath).catch(() => undefined);
   fs.promises.unlink(`${staleMasterPath}.meta.json`).catch(() => undefined);
+  fs.promises.unlink(`${staleMasterPath}.sig`).catch(() => undefined);
 }
 
 async function persistSingleSegmentResult(params) {

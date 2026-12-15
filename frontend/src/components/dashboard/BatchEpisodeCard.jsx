@@ -53,6 +53,7 @@ function BatchEpisodeCard({
   keyThemeCount,
   cardStageView,
   pipelineMode = 'standard',
+  onPipelineModeChange = null,
   separationPreset = null,
   runnerStates,
   runnerLiveStats,
@@ -68,7 +69,6 @@ function BatchEpisodeCard({
   completedTtsEpIds,
   completedDemucsEpIds,
   runningPipelineEpIds,
-  rescanningEpisodeIds,
   isBatchExecutionActive,
   isSelectionLocked = false,
   isEpisodeFullyDone,
@@ -82,7 +82,6 @@ function BatchEpisodeCard({
   handleKillDemucs,
   handleRetryEpisode,
   handleRepairBrokenSegments,
-  handleRescanEpisodeGender,
   handleBatchGenerateTTS,
   handleBatchDemucsSeparation,
   openStudioDialog,
@@ -173,10 +172,50 @@ function BatchEpisodeCard({
   const keyTheme = KEY_THEMES[((assignedKeyNum - 1) % keyThemeCount) + 1] || KEY_THEMES[1];
   const segmentCount = getEpisodeSegmentCount(ep);
   const { maleCueCount, femaleCueCount } = getEpisodeGenderCounts(ep);
-  const isRescanningGender = rescanningEpisodeIds.has(ep.id);
+  const step1Timing =
+    ep.scriptData?.step1Timing ||
+    ep.scriptData?.pipelineMeta?.step1Timing ||
+    activeJob?.finalResult?.step1Timing ||
+    activeJob?.finalResult?.pipelineMeta?.step1Timing ||
+    null;
   const epBrokenScan = getEpisodeBrokenSummary(ep);
   const isFullyDone = isEpisodeFullyDone(ep);
   const isAudioReady = checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats);
+  const initialMirrorStatus = ep.summaryStats?.mirrorStatus || ep.mirrorStatus || null;
+  const [liveMirrorStatus, setLiveMirrorStatus] = React.useState(null);
+  const effectiveMirrorStatus = liveMirrorStatus || initialMirrorStatus;
+  const mirrorSeriesId = activeSeries?.id || activeJob?.seriesId || ep?.seriesId || null;
+
+  React.useEffect(() => {
+    if (!isAudioReady || !mirrorSeriesId || !ep?.id) return undefined;
+    if (effectiveMirrorStatus?.ready && effectiveMirrorStatus.total > 0) return undefined;
+    let cancelled = false;
+    let timer = null;
+    const pollMirror = async () => {
+      try {
+        const res = await fetch(
+          `/api/tts/mirror-status?seriesId=${encodeURIComponent(mirrorSeriesId)}&episodeId=${encodeURIComponent(ep.id)}`
+        );
+        const data = await res.json().catch(() => null);
+        if (!cancelled && res.ok && data?.success && typeof data.total === 'number') {
+          setLiveMirrorStatus({
+            mirrored: data.mirrored,
+            total: data.total,
+            pending: data.pending || 0,
+            ready: Boolean(data.ready),
+          });
+          if (!data.ready && data.total > 0) {
+            timer = setTimeout(pollMirror, 3000);
+          }
+        }
+      } catch (_) {}
+    };
+    pollMirror();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [isAudioReady, mirrorSeriesId, ep?.id, effectiveMirrorStatus?.ready, effectiveMirrorStatus?.total]);
   const hasAnyVoiceForAutoFit = Boolean(isAudioReady || checkEpisodeHasAnyVoiceAudio(ep));
   const isDemucsReady = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset);
   const isAutoFitted = Boolean(hasAnyVoiceForAutoFit && checkEpisodeHasAutoFitReady(ep));
@@ -663,13 +702,15 @@ function BatchEpisodeCard({
                               ? 'OpenAI GPT បកប្រែរួច 100%'
                               : ((isChatGptTranslated || isImportedKhmer)
                                 ? 'Import SRT រួច 100%'
-                                : 'Gemini បកប្រែរួច 100%'))))
+                                : (step1Timing?.totalSec
+                                  ? `${step1Timing.modeLabel || (step1Timing.mode === 'fast' ? 'Script Fast' : 'Script Full')} • ${Number(step1Timing.totalSec).toFixed(1)}s`
+                                  : 'Gemini បកប្រែរួច 100%')))))
                         : (hasVideo
                           ? (isOcrOnlyModeSelected
                             ? 'មិនទាន់មាន .SRT'
                             : (pipelineMode === 'fast_ocr'
-                              ? 'Fast OCR • មិនទាន់មាន Script'
-                              : '10-Step (OCR+ASR+ប្រែខ្មែរ)'))
+                              ? 'Script Fast (គ្មាន ASR) • មិនទាន់មាន Script'
+                              : 'Script Full (OCR+ASR+Spk+Acoustic)'))
                           : 'មិនទាន់មានវីដេអូ')}
                     </div>
                   </div>
@@ -677,25 +718,78 @@ function BatchEpisodeCard({
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0, marginLeft: 'auto' }}>
                   {!hasScript ? (
-                    <button
-                      type="button"
-                      disabled={!hasVideo || isStartingBatch}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        executeBatchTranslateEnqueue([ep], { force: false });
-                      }}
-                      style={{
-                        ...ROW_ACTION_BTN,
-                        background: hasVideo
-                          ? (isOcrOnlyModeSelected ? 'rgba(16, 185, 129, 0.22)' : 'var(--primary-accent)')
-                          : 'var(--bg-elevated-panel)',
-                        border: hasVideo && isOcrOnlyModeSelected ? '1px solid rgba(52, 211, 153, 0.55)' : 'none',
-                        color: hasVideo ? (isOcrOnlyModeSelected ? '#6EE7B7' : '#0A0C10') : 'var(--text-dim)',
-                        cursor: (!hasVideo || isStartingBatch) ? 'not-allowed' : 'pointer',
-                      }}
-                    >
-                      <span>{isOcrOnlyModeSelected ? 'ចាប់ .SRT' : (pipelineMode === 'fast_ocr' ? 'បកប្រែ' : 'បកប្រែ 10-Step')}</span>
-                    </button>
+                    isOcrOnlyModeSelected ? (
+                      <button
+                        type="button"
+                        disabled={!hasVideo || isStartingBatch}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          executeBatchTranslateEnqueue([ep], { force: false, pipelineModeOverride: 'ocr_only' });
+                        }}
+                        style={{
+                          ...ROW_ACTION_BTN,
+                          background: hasVideo ? 'rgba(16, 185, 129, 0.22)' : 'var(--bg-elevated-panel)',
+                          border: hasVideo ? '1px solid rgba(52, 211, 153, 0.55)' : 'none',
+                          color: hasVideo ? '#6EE7B7' : 'var(--text-dim)',
+                          cursor: (!hasVideo || isStartingBatch) ? 'not-allowed' : 'pointer',
+                        }}
+                      >
+                        <span>ចាប់ .SRT</span>
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="ep-btn-script-full"
+                          data-last-used={pipelineMode === 'standard' ? 'true' : 'false'}
+                          disabled={!hasVideo || isStartingBatch}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPipelineModeChange?.('standard');
+                            executeBatchTranslateEnqueue([ep], { force: false, pipelineModeOverride: 'standard' });
+                          }}
+                          title="Script Full: 1) OCR Subtitle 2) ASR 3) Speaker ID 4) Acoustic → បកប្រែខ្មែរ"
+                          style={{
+                            ...ROW_ACTION_BTN,
+                            background: !hasVideo
+                              ? 'var(--bg-elevated-panel)'
+                              : (pipelineMode === 'standard' ? 'rgba(168, 85, 247, 0.28)' : 'rgba(168, 85, 247, 0.10)'),
+                            border: !hasVideo
+                              ? '1px solid var(--border-subtle)'
+                              : (pipelineMode === 'standard' ? '1.5px solid rgba(192, 132, 252, 0.85)' : '1px solid rgba(168, 85, 247, 0.35)'),
+                            color: !hasVideo ? 'var(--text-dim)' : (pipelineMode === 'standard' ? '#F3E8FF' : '#C4B5FD'),
+                            cursor: (!hasVideo || isStartingBatch) ? 'not-allowed' : 'pointer',
+                          }}
+                        >
+                          <span>Script Full</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="ep-btn-script-fast"
+                          data-last-used={pipelineMode === 'fast_ocr' ? 'true' : 'false'}
+                          disabled={!hasVideo || isStartingBatch}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPipelineModeChange?.('fast_ocr');
+                            executeBatchTranslateEnqueue([ep], { force: false, pipelineModeOverride: 'fast_ocr' });
+                          }}
+                          title="Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ"
+                          style={{
+                            ...ROW_ACTION_BTN,
+                            background: !hasVideo
+                              ? 'var(--bg-elevated-panel)'
+                              : (pipelineMode === 'fast_ocr' ? 'rgba(234, 179, 8, 0.26)' : 'rgba(234, 179, 8, 0.09)'),
+                            border: !hasVideo
+                              ? '1px solid var(--border-subtle)'
+                              : (pipelineMode === 'fast_ocr' ? '1.5px solid rgba(250, 204, 21, 0.85)' : '1px solid rgba(234, 179, 8, 0.35)'),
+                            color: !hasVideo ? 'var(--text-dim)' : (pipelineMode === 'fast_ocr' ? '#FEF9C3' : '#FDE047'),
+                            cursor: (!hasVideo || isStartingBatch) ? 'not-allowed' : 'pointer',
+                          }}
+                        >
+                          <span>Script Fast</span>
+                        </button>
+                      </>
+                    )
                   ) : (
                     <>
                       {!isOcrOnlyPending && epBrokenScan.textBrokenCount > 0 && (
@@ -717,27 +811,6 @@ function BatchEpisodeCard({
                         >
                           <Wrench size={11} />
                           <span>ជួសជុល ({epBrokenScan.textBrokenCount})</span>
-                        </button>
-                      )}
-                      {hasScript && segmentCount > 5 && femaleCueCount === 0 && (
-                        <button
-                          type="button"
-                          disabled={isRescanningGender || isBatchExecutionActive}
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            await handleRescanEpisodeGender(ep);
-                          }}
-                          title="ស្កេនបែងចែកសំឡេង ប្រុស/ស្រី ឡើងវិញ"
-                          style={{
-                            ...ROW_ACTION_BTN,
-                            background: 'var(--bg-elevated-panel)',
-                            border: '1px solid var(--border-subtle)',
-                            color: '#F472B6',
-                            cursor: isRescanningGender ? 'not-allowed' : 'pointer',
-                          }}
-                        >
-                          {isRescanningGender ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}
-                          <span>ស្កេនភេទ</span>
                         </button>
                       )}
                       <button
@@ -941,8 +1014,35 @@ function BatchEpisodeCard({
                       <Circle size={13} color="var(--text-dim)" style={{ flexShrink: 0 }} />
                     )}
                     <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-primary)', lineHeight: 1.3 }}>
-                        2. សំឡេងខ្មែរ AI
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-primary)', lineHeight: 1.3 }}>
+                          2. សំឡេងខ្មែរ AI
+                        </span>
+                        {isAudioReady && effectiveMirrorStatus && effectiveMirrorStatus.total > 0 && (
+                          <span
+                            data-testid="episode-mirror-status-badge"
+                            title={
+                              effectiveMirrorStatus.ready
+                                ? `VoiceBank Mirror រួច 100% (${effectiveMirrorStatus.mirrored}/${effectiveMirrorStatus.total}) — ដូរសំឡេង 0ms ភ្លាមៗ!`
+                                : `កំពុង Mirror សំឡេងផ្ទុយទៅ VoiceBank (${effectiveMirrorStatus.mirrored}/${effectiveMirrorStatus.total}) — ចប់ ${effectiveMirrorStatus.total}/${effectiveMirrorStatus.total} នឹងដូរសំឡេង 0ms`
+                            }
+                            style={{
+                              fontSize: '9.5px',
+                              fontWeight: 700,
+                              fontFamily: 'var(--font-mono)',
+                              padding: '1px 5px',
+                              borderRadius: 4,
+                              background: effectiveMirrorStatus.ready ? 'rgba(16, 185, 129, 0.16)' : 'rgba(56, 189, 248, 0.16)',
+                              border: effectiveMirrorStatus.ready ? '1px solid rgba(52, 211, 153, 0.45)' : '1px solid rgba(56, 189, 248, 0.45)',
+                              color: effectiveMirrorStatus.ready ? '#6EE7B7' : '#7DD3FC',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {effectiveMirrorStatus.ready
+                              ? `⚡ Mirror ${effectiveMirrorStatus.mirrored}/${effectiveMirrorStatus.total}`
+                              : `🔄 Mirror ${effectiveMirrorStatus.mirrored}/${effectiveMirrorStatus.total}`}
+                          </span>
+                        )}
                       </div>
                       <div style={{ fontSize: '11px', color: isAudioOutdated ? '#FBBF24' : 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {isAudioReady

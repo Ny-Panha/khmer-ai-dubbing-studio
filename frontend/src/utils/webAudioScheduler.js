@@ -39,21 +39,21 @@ export const INNER_THOUGHT_MAKEUP_GAIN = 1.3;
 
 export function parseInnerThoughtTapParams(effectConfig = null) {
   const cfg = resolveInnerThoughtEffectConfig(effectConfig);
-  const delays = String(cfg.delays || '70|150|240')
+  const delays = String(cfg.delays || '35|75')
     .split('|')
     .map((v) => Number(v))
     .filter((v) => Number.isFinite(v) && v > 0);
-  const decays = String(cfg.decays || '0.42|0.28|0.15')
+  const decays = String(cfg.decays || '0.24|0.12')
     .split('|')
     .map((v) => Number(v));
   return {
     config: cfg,
-    inGain: Number.isFinite(Number(cfg.inGain)) ? Number(cfg.inGain) : 0.78,
-    outGain: Number.isFinite(Number(cfg.outGain)) ? Number(cfg.outGain) : 0.85,
-    taps: (delays.length > 0 ? delays : [70, 150, 240]).map((delayMs, idx) => ({
+    inGain: Number.isFinite(Number(cfg.inGain)) ? Number(cfg.inGain) : 0.88,
+    outGain: Number.isFinite(Number(cfg.outGain)) ? Number(cfg.outGain) : 0.65,
+    taps: (delays.length > 0 ? delays : [35, 75]).map((delayMs, idx) => ({
       delayMs,
       delaySec: Math.max(0.001, delayMs / 1000),
-      decay: Number.isFinite(decays[idx]) ? Math.max(0, Math.min(1, decays[idx])) : 0.2,
+      decay: Number.isFinite(decays[idx]) ? Math.max(0, Math.min(1, decays[idx])) : 0.12,
     })),
   };
 }
@@ -69,7 +69,7 @@ export function buildSegmentEffectSignature(seg, resolvedUrl = null) {
 
 /**
  * Real-time Web Audio internal-monologue chain matching FFmpeg `applyInnerThoughtAudioEffect`:
- * highpass 220Hz -> lowpass 5400Hz -> dry + multi-tap 70ms/150ms/240ms delay mix -> 1.30x + limiter.
+ * highpass 220Hz -> lowpass 5400Hz -> dry + multi-tap 35ms/75ms delay mix -> 1.30x + limiter.
  * Safely returns null on minimal mock AudioContexts lacking BiquadFilter/Delay support.
  */
 export function createInnerThoughtEffectChain(ctx, destinationNode, effectConfig = null) {
@@ -170,7 +170,7 @@ export function createInnerThoughtEffectChain(ctx, destinationNode, effectConfig
       const nodes = [inputGain, highpass, lowpass, dryGain, wetMasterGain, outputGain, limiter, ...delayNodes, ...tapGains];
       for (const n of nodes) {
         if (!n || typeof n.disconnect !== 'function') continue;
-        try { n.disconnect(); } catch (_err) {}
+        try { n.disconnect(); } catch (_err) { }
       }
     },
   };
@@ -225,7 +225,7 @@ export function syncMediaElementInnerThoughtEffect(el, {
     }
     el.muted = false;
     el.volume = 1.0;
-  } catch (_err) {}
+  } catch (_err) { }
 
   const desiredKey = enableReverb
     ? normalizeEffectConfigKey('inner_thought', 'inner_thought_reverb', effectConfig)
@@ -235,7 +235,7 @@ export function syncMediaElementInnerThoughtEffect(el, {
     return true;
   }
 
-  try { state.routeGain.disconnect(); } catch (_err) {}
+  try { state.routeGain.disconnect(); } catch (_err) { }
   if (state.effectChain) {
     state.effectChain.disconnect();
     state.effectChain = null;
@@ -262,9 +262,9 @@ export function disconnectMediaElementInnerThoughtEffect(el, stateMap) {
   if (!el || !stateMap) return;
   const state = stateMap.get(el);
   if (!state) return;
-  try { state.sourceNode?.disconnect(); } catch (_err) {}
-  try { state.routeGain?.disconnect(); } catch (_err) {}
-  try { state.effectChain?.disconnect(); } catch (_err) {}
+  try { state.sourceNode?.disconnect(); } catch (_err) { }
+  try { state.routeGain?.disconnect(); } catch (_err) { }
+  try { state.effectChain?.disconnect(); } catch (_err) { }
   stateMap.delete(el);
 }
 
@@ -492,11 +492,11 @@ export function scheduleCrossfadeGainEnvelope(
   const safeTarget = Number.isFinite(targetGain) && targetGain > 0 ? targetGain : 0;
 
   if (typeof gainParam.cancelScheduledValues === 'function') {
-    try { gainParam.cancelScheduledValues(ctxNow); } catch (_) {}
+    try { gainParam.cancelScheduledValues(ctxNow); } catch (_) { }
   }
 
   if (safeTarget <= 0) {
-    try { gainParam.setValueAtTime(0, ctxNow); } catch (_) {}
+    try { gainParam.setValueAtTime(0, ctxNow); } catch (_) { }
     return;
   }
 
@@ -788,12 +788,12 @@ function retireCompletedNodeItem(item) {
     stopScheduledNodeItem(item);
     return;
   }
-  try { item.sourceNode?.disconnect(); } catch (_err) {}
+  try { item.sourceNode?.disconnect(); } catch (_err) { }
   const timer = setTimeout(() => {
     try {
       item.gainNode?.disconnect();
       item.effectChain?.disconnect();
-    } catch (_err) {}
+    } catch (_err) { }
   }, 380);
   if (typeof timer?.unref === 'function') timer.unref();
 }
@@ -945,7 +945,7 @@ export class WebAudioScheduler {
       gainParam.setValueAtTime(target, this.ctx.currentTime);
       this.lastMasterGainParam = gainParam;
       this.lastMasterGainValue = target;
-    } catch (_) {}
+    } catch (_) { }
   }
 
   routeSegmentGainNode(gainNode, ctx, useRealtimeReverb = false, effectConfig = null) {
@@ -966,7 +966,7 @@ export class WebAudioScheduler {
     if (item.effectSignature === nextEffectSignature) return;
     try {
       item.gainNode.disconnect();
-    } catch (_err) {}
+    } catch (_err) { }
     if (item.effectChain) {
       item.effectChain.disconnect();
       item.effectChain = null;
@@ -1060,7 +1060,7 @@ export class WebAudioScheduler {
   cancelIdlePrewarm() {
     this.idlePrewarmToken += 1;
     if (typeof this.idlePrewarmCancel === 'function') {
-      try { this.idlePrewarmCancel(); } catch (_err) {}
+      try { this.idlePrewarmCancel(); } catch (_err) { }
     }
     this.idlePrewarmCancel = null;
   }
@@ -1603,13 +1603,13 @@ export class WebAudioScheduler {
         : effectiveSegEnd;
       const crossfadePlan = (isEndClamped && !rawCrossfadePlan.fadeOut && (playbackEnd - segStart) > 0.04)
         ? {
-            ...rawCrossfadePlan,
-            fadeOut: {
-              startSec: Number((playbackEnd - 0.015).toFixed(3)),
-              endSec: Number(playbackEnd.toFixed(3)),
-              durSec: 0.015,
-            },
-          }
+          ...rawCrossfadePlan,
+          fadeOut: {
+            startSec: Number((playbackEnd - 0.015).toFixed(3)),
+            endSec: Number(playbackEnd.toFixed(3)),
+            durSec: 0.015,
+          },
+        }
         : rawCrossfadePlan;
 
       // Once clip has faded completely to 0% or finished playing, retire cleanly (preserving reverb tail)
@@ -1661,13 +1661,13 @@ export class WebAudioScheduler {
               : decodedEnd;
             const asyncCrossfadePlan = (decodedWin.isEndClamped && !rawCrossfadePlan.fadeOut && (hardCappedEnd - segStart) > 0.04)
               ? {
-                  ...rawCrossfadePlan,
-                  fadeOut: {
-                    startSec: Number((hardCappedEnd - 0.015).toFixed(3)),
-                    endSec: Number(hardCappedEnd.toFixed(3)),
-                    durSec: 0.015,
-                  },
-                }
+                ...rawCrossfadePlan,
+                fadeOut: {
+                  startSec: Number((hardCappedEnd - 0.015).toFixed(3)),
+                  endSec: Number(hardCappedEnd.toFixed(3)),
+                  durSec: 0.015,
+                },
+              }
               : rawCrossfadePlan;
 
             if (liveNow >= (segStart - 0.1) && liveNow < (hardCappedEnd - 0.05)) {
@@ -1733,7 +1733,7 @@ export class WebAudioScheduler {
               });
               item.crossfadeSig = crossfadeSig;
               item.segEnd = playbackEnd;
-            } catch (_) {}
+            } catch (_) { }
           }
 
           // Measure audio drift relative to video playhead
@@ -1808,9 +1808,9 @@ export class WebAudioScheduler {
     this.ctx = null;
     this.masterGain = null;
     if (context && context === sharedAudioContext) {
-      try { closeSharedAudioContext()?.catch(() => {}); } catch (_) {}
+      try { closeSharedAudioContext()?.catch(() => { }); } catch (_) { }
     } else if (context && context.state !== 'closed') {
-      try { context.close()?.catch(() => {}); } catch (_) {}
+      try { context.close()?.catch(() => { }); } catch (_) { }
     }
   }
 }

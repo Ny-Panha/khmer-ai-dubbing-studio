@@ -600,24 +600,18 @@ export default function HomeDashboard({
     }
   }, [deleteTargetFolder, onDeleteSeries, openedFolderId]);
 
-  const confirmDeleteBtnRef = useRef(null);
+  const cancelDeleteBtnRef = useRef(null);
 
-  // Keyboard shortcut: Press Enter / NumpadEnter to confirm delete, Escape to cancel
+  // Safe keyboard handling: auto-focus Cancel and close on Escape (never hijack Enter on Cancel)
   useEffect(() => {
     if (!deleteTargetFolder) return;
 
     const timer = setTimeout(() => {
-      confirmDeleteBtnRef.current?.focus();
+      cancelDeleteBtnRef.current?.focus();
     }, 50);
 
     const handleKeyDown = (e) => {
-      if (e.key === 'Enter' || e.key === 'NumpadEnter') {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!isDeletingFolder) {
-          handleConfirmDeleteFolder();
-        }
-      } else if (e.key === 'Escape') {
+      if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         if (!isDeletingFolder) {
@@ -631,7 +625,7 @@ export default function HomeDashboard({
       clearTimeout(timer);
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [deleteTargetFolder, isDeletingFolder, handleConfirmDeleteFolder]);
+  }, [deleteTargetFolder, isDeletingFolder]);
 
   return (
     <div data-testid="home-dashboard-view" className="home-dashboard-view">
@@ -1038,9 +1032,11 @@ export default function HomeDashboard({
                     <span className="home-folder-count-badge">{openedMetrics.totalEps} ភាគ</span>
                   </div>
 
-                  <div className="home-filter-tabs" role="tablist">
+                  <div className="home-filter-tabs" role="tablist" aria-label="តម្រងស្ថានភាពភាគ">
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={filterTab === 'all'}
                       onClick={() => setFilterTab('all')}
                       className={`home-filter-tab ${filterTab === 'all' ? 'active' : ''}`}
                     >
@@ -1048,6 +1044,8 @@ export default function HomeDashboard({
                     </button>
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={filterTab === 'incomplete'}
                       onClick={() => setFilterTab('incomplete')}
                       className={`home-filter-tab tab-warn ${filterTab === 'incomplete' ? 'active' : ''}`}
                       title={READINESS_TOOLTIP}
@@ -1056,6 +1054,8 @@ export default function HomeDashboard({
                     </button>
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={filterTab === 'autofit_todo'}
                       onClick={() => setFilterTab('autofit_todo')}
                       className={`home-filter-tab tab-amber ${filterTab === 'autofit_todo' ? 'active' : ''}`}
                     >
@@ -1063,6 +1063,8 @@ export default function HomeDashboard({
                     </button>
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={filterTab === 'ready'}
                       onClick={() => setFilterTab('ready')}
                       className={`home-filter-tab tab-success ${filterTab === 'ready' ? 'active' : ''}`}
                       title={READINESS_TOOLTIP}
@@ -1071,6 +1073,8 @@ export default function HomeDashboard({
                     </button>
                     <button
                       type="button"
+                      role="tab"
+                      aria-selected={filterTab === 'rendered'}
                       onClick={() => setFilterTab('rendered')}
                       className={`home-filter-tab ${filterTab === 'rendered' ? 'active' : ''}`}
                     >
@@ -1081,12 +1085,13 @@ export default function HomeDashboard({
 
                 <div className="home-toolbar-right">
                   <div className="home-search-box">
-                    <Search size={13} className="home-search-icon" />
+                    <Search size={13} className="home-search-icon" aria-hidden="true" />
                     <input
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                       placeholder="ស្វែងរកភាគក្នុង Folder (ឧ. 12 ឬ EP12)..."
+                      aria-label="ស្វែងរកភាគក្នុង Folder"
                       className="home-search-input"
                     />
                   </div>
@@ -1095,6 +1100,8 @@ export default function HomeDashboard({
                     <button
                       type="button"
                       onClick={() => setViewMode('grid')}
+                      aria-label="បង្ហាញជា Grid"
+                      aria-pressed={viewMode === 'grid'}
                       className={`home-view-btn ${viewMode === 'grid' ? 'active' : ''}`}
                       title="Compact Cards Grid"
                     >
@@ -1103,6 +1110,8 @@ export default function HomeDashboard({
                     <button
                       type="button"
                       onClick={() => setViewMode('list')}
+                      aria-label="បង្ហាញជាតារាង (Table List)"
+                      aria-pressed={viewMode === 'list'}
                       className={`home-view-btn ${viewMode === 'list' ? 'active' : ''}`}
                       title="Table List"
                     >
@@ -1309,7 +1318,9 @@ export default function HomeDashboard({
 
               <div className="home-delete-modal-footer">
                 <button
+                  ref={cancelDeleteBtnRef}
                   type="button"
+                  autoFocus
                   data-testid="btn-cancel-delete-folder"
                   onClick={() => setDeleteTargetFolder(null)}
                   disabled={isDeletingFolder}
@@ -1318,14 +1329,11 @@ export default function HomeDashboard({
                   បោះបង់
                 </button>
                 <button
-                  ref={confirmDeleteBtnRef}
                   type="button"
-                  autoFocus
                   data-testid="btn-confirm-delete-folder"
                   onClick={handleConfirmDeleteFolder}
                   disabled={isDeletingFolder}
                   className="home-btn-danger-confirm"
-                  title="ចុច Enter ដើម្បីលុប"
                 >
                   <Trash2 size={14} />
                   <span>{isDeletingFolder ? 'កំពុងលុប...' : 'លុប Folder ចោល'}</span>

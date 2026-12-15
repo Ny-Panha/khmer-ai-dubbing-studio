@@ -210,3 +210,46 @@ test('Clean BGM turbo cache key bumped to subtitle_hybrid_v3 so legacy stems are
   assert.notEqual(newV3Dir, fightDir, 'turbo cache must stay isolated from fight_sfx');
   assert.equal(findAnyCachedSeparationDir(fakeMedia, 'turbo').modelKey, 'htdemucs_subtitle_hybrid_v3');
 });
+
+test('separate_vocals_stems pre-normalizes quiet audio to peak=0.999 with normalization_threshold=1.0 and rescales stems back', () => {
+  const workerPath = path.resolve(__dirname, '../workers/demucs_worker.py');
+  const tempDir = path.join(os.tmpdir(), `audio-sep-peakfix-${process.pid}-${Date.now()}`);
+  const pyCode = [
+    'import importlib.util, json, os, types, numpy as np, soundfile as sf',
+    `spec=importlib.util.spec_from_file_location('worker', r'${workerPath}')`,
+    'worker=importlib.util.module_from_spec(spec); spec.loader.exec_module(worker)',
+    `root=r'${tempDir}'; os.makedirs(root, exist_ok=True); os.environ["FFMPEG_PATH"]=r'${FFMPEG_PATH}'`,
+    'sr=44100; t=np.arange(sr, dtype=np.float32)/sr; sig=(0.25*np.sin(2*np.pi*440*t)).astype(np.float32)',
+    'source=os.path.join(root,"quiet.wav"); sf.write(source, np.column_stack([sig, sig]), sr, subtype="PCM_16")',
+    'captured={}',
+    'fake=types.ModuleType("audio_separator.separator")',
+    'class Separator:',
+    ' def __init__(self, output_dir, output_format, **kwargs):',
+    '  self.output_dir=output_dir; captured["normThresh"]=kwargs.get("normalization_threshold")',
+    ' def load_model(self, model_filename): pass',
+    ' def separate(self, input_path):',
+    '  arr, s = sf.read(input_path, dtype="float32")',
+    '  captured["inputPeak"]=float(np.max(np.abs(arr)))',
+    '  vocals=os.path.join(self.output_dir,"separator_input_(Vocals).wav")',
+    '  inst=os.path.join(self.output_dir,"separator_input_(Instrumental).wav")',
+    '  sf.write(vocals, arr*0.8, s, subtype="FLOAT"); sf.write(inst, arr*0.2, s, subtype="FLOAT")',
+    '  return [vocals,inst]',
+    'fake.Separator=Separator; original_import=worker.importlib.import_module',
+    'worker.importlib.import_module=lambda name: fake if name == "audio_separator.separator" else original_import(name)',
+    'v,n=worker.separate_vocals_stems("audio-separator", model_filename="UVR-MDX-NET-Voc_FT.onnx", input_audio=source, output_dir=os.path.join(root,"out"))',
+    'va,_=sf.read(v, dtype="float32"); na,_=sf.read(n, dtype="float32")',
+    'captured["vocPeak"]=float(np.max(np.abs(va))); captured["instPeak"]=float(np.max(np.abs(na)))',
+    'print(json.dumps(captured))',
+  ].join('\n');
+  let result;
+  try {
+    result = JSON.parse(execFileSync(resolvePythonBinary(), ['-c', pyCode], { encoding: 'utf8' }).trim().split(/\r?\n/).pop());
+  } finally {
+    require('node:fs').rmSync(tempDir, { recursive: true, force: true });
+  }
+
+  assert.equal(result.normThresh, 1.0, 'Separator must receive normalization_threshold=1.0');
+  assert.ok(result.inputPeak > 0.99 && result.inputPeak <= 1.0, `Input must be pre-normalized near 0.999 (got ${result.inputPeak})`);
+  assert.ok(Math.abs(result.vocPeak - 0.20) < 0.01, `Vocals must rescale back to 0.25*0.8=0.20 (got ${result.vocPeak})`);
+  assert.ok(Math.abs(result.instPeak - 0.05) < 0.01, `Instrumental must rescale back to 0.25*0.2=0.05 (got ${result.instPeak})`);
+});

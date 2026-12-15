@@ -541,44 +541,37 @@ export const PlayerBottomBar = React.memo(function PlayerBottomBar({
         </div>
 
         {renderedVideo && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-            <button
-              type="button"
-              onClick={() => {
-                if (onResetToPreview) onResetToPreview();
-              }}
-              style={{
-                fontSize: '0.72rem',
-                background: 'rgba(34, 197, 94, 0.2)',
-                color: '#4ade80',
-                padding: '2px 6px',
-                borderRadius: 4,
-                fontWeight: 600,
-                border: '1px solid rgba(74, 222, 128, 0.3)',
-                cursor: 'pointer',
-              }}
-              title="វីដេអូ Rendered — ចុចដើម្បីត្រឡប់ Edit"
-            >
-              🎬 Rendered
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (onResetToPreview) onResetToPreview();
-              }}
-              className="player-control-btn"
-              style={{ color: '#38bdf8', padding: '2px 6px', fontSize: '0.72rem', fontWeight: 600 }}
-              title="ត្រឡប់ទៅ Live Preview"
-            >
-              ↺ Edit
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (onResetToPreview) onResetToPreview();
+            }}
+            style={{
+              fontSize: 'var(--text-xs)',
+              lineHeight: 1.4,
+              background: 'rgba(16, 185, 129, 0.16)',
+              color: '#6EE7B7',
+              padding: '4px 8px',
+              borderRadius: 'var(--radius-xs)',
+              fontWeight: 600,
+              border: '1px solid rgba(52, 211, 153, 0.4)',
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+            }}
+            title="វីដេអូ Rendered — ចុចដើម្បីត្រឡប់ទៅ Live Preview (Edit)"
+          >
+            <span>Rendered</span>
+            <span style={{ color: 'var(--primary-accent)' }}>↺ Edit</span>
+          </button>
         )}
 
         {toggleFullscreen && (
           <button
             type="button"
             onClick={toggleFullscreen}
+            aria-label={isFullscreen ? 'ចាកចេញពី Fullscreen' : 'ពង្រីកពេញអេក្រង់ (Fullscreen)'}
             className={`player-control-btn icon-only ${isFullscreen ? 'active-full' : ''}`}
             title={isFullscreen ? 'ចាកចេញពី Fullscreen (Exit Fullscreen / Esc)' : 'ពង្រីកពេញអេក្រង់ (Toggle Fullscreen ⛶)'}
           >

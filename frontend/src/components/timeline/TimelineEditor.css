@@ -21,17 +21,31 @@
 
 /* Modern Clean Workstation Toolbar */
 .capcut-timeline-toolbar {
-  height: 38px;
   min-height: 38px;
+  height: auto;
   background: var(--bg-primary-panel);
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
+  padding: 4px 12px;
   flex-shrink: 0;
   user-select: none;
   gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.capcut-timeline-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (max-width: 960px) {
+  .capcut-timeline-toolbar {
+    flex-wrap: wrap;
+    padding: 6px 10px;
+    row-gap: 6px;
+  }
 }
 
 .toolbar-left-actions {
@@ -493,10 +507,9 @@
   border-color: rgba(255, 255, 255, 0.15);
 }
 
-.track-ctrl-mini-btn:focus,
 .track-ctrl-mini-btn:focus-visible {
-  outline: none !important;
-  box-shadow: none !important;
+  outline: 2px solid var(--primary-accent);
+  outline-offset: 1px;
 }
 
 .track-ctrl-mini-btn.is-active,
@@ -1195,9 +1208,9 @@
   font-size: 11px;
 }
 
-/* OVER clips: label text in mark-out red oklch(0.61 0.22 29) — clip bg does NOT change */
+/* OVER clips: high-contrast coral-red (#FCA5A5 >= 6.5:1) — clip bg does NOT change */
 .clip-label-text.is-over {
-  color: oklch(0.61 0.22 29) !important;
+  color: #FCA5A5 !important;
 }
 
 /* Audio overrun warning (>40% clamped on Lane 0) */

@@ -16,6 +16,8 @@ const {
 const { buildEpisodeManifest } = require('./episodeSummary');
 const {
   atomicWriteJsonSync,
+  atomicWriteJsonIfChangedSync,
+  recordSidecarCacheFromDiskSync,
   getEpisodeDataPath,
   extractEpisodeData,
   ensurePhase3BackupSync,
@@ -39,7 +41,10 @@ function sortEpisodeDirEntries(epBaseDir) {
 
 function hydrateSidecarsSync(sanitized, seriesDir) {
   try {
-    const seriesData = JSON.parse(fs.readFileSync(path.join(seriesDir, 'series-data.json'), 'utf8'));
+    const seriesDataPath = path.join(seriesDir, 'series-data.json');
+    const rawSeriesData = fs.readFileSync(seriesDataPath, 'utf8');
+    recordSidecarCacheFromDiskSync(seriesDataPath, rawSeriesData);
+    const seriesData = JSON.parse(rawSeriesData);
     Object.assign(sanitized, seriesData);
   } catch (err) {
     if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
@@ -47,7 +52,10 @@ function hydrateSidecarsSync(sanitized, seriesDir) {
   for (const ep of sanitized.episodes) {
     if (!ep?.id) continue;
     try {
-      const episodeData = JSON.parse(fs.readFileSync(getEpisodeDataPath(seriesDir, ep.id), 'utf8'));
+      const epDataPath = getEpisodeDataPath(seriesDir, ep.id);
+      const rawEpisodeData = fs.readFileSync(epDataPath, 'utf8');
+      recordSidecarCacheFromDiskSync(epDataPath, rawEpisodeData);
+      const episodeData = JSON.parse(rawEpisodeData);
       Object.assign(ep, episodeData, { isSummary: false });
       Object.assign(ep, normalizeEpisodeForStorage(ep));
     } catch (err) {
@@ -153,7 +161,7 @@ function persistManifestEpisodesSync(episodes, seriesDir) {
       manifestEpisodes.push(ep);
       continue;
     }
-    atomicWriteJsonSync(getEpisodeDataPath(seriesDir, ep.id), episodeData);
+    atomicWriteJsonIfChangedSync(getEpisodeDataPath(seriesDir, ep.id), episodeData);
     manifestEpisodes.push(buildEpisodeManifest(ep));
   }
   return manifestEpisodes;
@@ -186,7 +194,7 @@ function saveSeriesMetadata(series, options = {}) {
   ensurePhase3BackupSync(metaPath);
   const manifest = { ...sanitized, episodes: [] };
   if (sanitized.seriesSpeakerMap !== undefined) {
-    atomicWriteJsonSync(path.join(seriesDir, 'series-data.json'), {
+    atomicWriteJsonIfChangedSync(path.join(seriesDir, 'series-data.json'), {
       seriesSpeakerMap: sanitized.seriesSpeakerMap,
     });
     manifest.seriesSpeakerMapCount = Object.keys(sanitized.seriesSpeakerMap || {}).length;

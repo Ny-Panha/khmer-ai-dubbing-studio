@@ -293,6 +293,7 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
     ocr: isOcrPending ? 1 : 0,
     mc: maleCueCount,
     fc: femaleCueCount,
+    gc: (ep.scriptData?.genderCsvAppliedAt || segments.some((s) => s?.voiceAssignmentSource === 'csv_gender_import')) ? 1 : 0,
   };
 }
 
@@ -377,6 +378,15 @@ function buildEpisodeSummary(ep) {
   const slimRv = buildSlimRenderedVideo(ep.renderedVideo);
   const segAudioState = computeEpisodeSegmentAudioState(ep, segments);
   const summaryStats = computeSummaryStats(ep, segments, segAudioState);
+  if (segments.length > 0) {
+    try {
+      const { getEpisodeVoiceBankMirrorStatus } = require('../ttsService');
+      const ms = getEpisodeVoiceBankMirrorStatus(segments);
+      if (ms.total > 0) {
+        summaryStats.mirrorStatus = { mirrored: ms.mirrored, total: ms.total, ready: ms.ready };
+      }
+    } catch (_) {}
+  }
 
   return {
     id: ep.id,
@@ -389,7 +399,14 @@ function buildEpisodeSummary(ep) {
     isSummary: true,
     summaryStats,
     scriptData: ep.scriptData
-      ? { totalSegments: segments.length, updatedAt: ep.scriptData.updatedAt || 0 }
+      ? {
+          totalSegments: segments.length,
+          updatedAt: ep.scriptData.updatedAt || 0,
+          ...(ep.scriptData.generationMode ? { generationMode: ep.scriptData.generationMode } : {}),
+          ...(ep.scriptData.step1Timing || ep.scriptData.pipelineMeta?.step1Timing
+            ? { step1Timing: ep.scriptData.step1Timing || ep.scriptData.pipelineMeta.step1Timing }
+            : {}),
+        }
       : null,
   };
 }

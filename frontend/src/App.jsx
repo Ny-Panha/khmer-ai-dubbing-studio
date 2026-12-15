@@ -133,6 +133,8 @@ import {
   readLegacyVoiceSettingsRaw,
   saveVoiceSettings,
   saveEpisodeState,
+  saveTimelineOperationToLocalStorage,
+  suppressNextBackendSync,
   resolveDefaultAspectRatio,
   isRenderedRatioMismatch,
   isRenderedYoutubeTransformMismatch,
@@ -160,6 +162,8 @@ import {
 } from './utils/logoSettingsStorage';
 import { isSegmentMatch, resolveVoiceClipStartSec } from './utils/timelineUtils';
 import { parseTimeToSeconds } from './utils/timestampUtils';
+import { buildManualGenderTogglePatch } from './utils/speakerGenderUtils';
+import { persistSegmentPatchReliably } from './hooks/audio-dubbing/audioDubbingHelpers';
 import { JobQueueProvider } from './context/JobQueueContext';
 import { StudioProvider } from './context/StudioContext';
 import { ModalProvider, useModalState } from './context/ModalContext';
@@ -926,6 +930,104 @@ export default function App() {
   // Audio Dubbing callbacks
   const handleGenerateAudio = useCallback((...args) => audioRef.current.handleGenerateAudio?.(...args), []);
   const handleToggleDeliveryType = useCallback((...args) => audioRef.current.handleToggleDeliveryType?.(...args), []);
+
+  // Boy/Girl Pitch Scan: apply scanned segments & manual badge toggle (persisted immediately)
+  const handleApplyGenderScanSegments = useCallback((scannedSegments, serverUpdatedAt = null, summary = null) => {
+    if (!Array.isArray(scannedSegments)) return;
+    const sId = seriesRef.current?.seriesId;
+    const eId = seriesRef.current?.episodeId;
+    const prevScript = scriptDataRef.current || {};
+    const prevTs = Number(prevScript.updatedAt || 0);
+    const nextUpdatedAt = Math.max(Number(serverUpdatedAt) || Date.now(), prevTs + 1);
+    const nextScriptObj = {
+      ...prevScript,
+      segments: scannedSegments,
+      hasScript: scannedSegments.length > 0,
+      totalSegments: scannedSegments.length,
+      updatedAt: nextUpdatedAt,
+    };
+    scriptDataRef.current = nextScriptObj;
+    setScriptData(nextScriptObj);
+
+    const voiceChanged = Number(summary?.changedVoiceCount || 0) > 0;
+    if (sId && eId) {
+      suppressNextBackendSync(3000, `${sId}:${eId}`);
+      try {
+        saveTimelineOperationToLocalStorage(sId, eId, {
+          segments: scannedSegments,
+          updatedAt: nextUpdatedAt,
+          invalidateMaster: voiceChanged,
+        });
+      } catch (_) {}
+      seriesRef.current?.patchEpisodeInSeries?.(eId, {
+        scriptData: nextScriptObj,
+        ...(voiceChanged && audioRef.current?.audioGenerated ? { audioOutdated: true, isAudioOutdated: true } : {}),
+        lastModified: nextUpdatedAt,
+      });
+    }
+    if (voiceChanged) {
+      invalidateRenderedPreview(eId);
+      if (audioRef.current?.audioGenerated) {
+        audioRef.current.setAudioOutdated?.(true);
+        audioRef.current.setFullAudioUrl?.(null);
+        audioRef.current.setFullAudioPath?.(null);
+      }
+    }
+  }, [invalidateRenderedPreview]);
+
+  const handleToggleSegmentGender = useCallback((segIndex, explicitGender = null) => {
+    const sId = seriesRef.current?.seriesId;
+    const eId = seriesRef.current?.episodeId;
+    const prevScript = scriptDataRef.current;
+    if (!prevScript || !Array.isArray(prevScript.segments) || segIndex < 0 || segIndex >= prevScript.segments.length) {
+      return;
+    }
+    const targetSeg = prevScript.segments[segIndex];
+    const patch = buildManualGenderTogglePatch(targetSeg, explicitGender);
+    const nextSegments = prevScript.segments.map((seg, idx) => (idx === segIndex ? { ...seg, ...patch } : seg));
+    const nextUpdatedAt = Math.max(Date.now(), Number(prevScript.updatedAt || 0) + 1);
+    const nextScriptObj = {
+      ...prevScript,
+      segments: nextSegments,
+      updatedAt: nextUpdatedAt,
+    };
+    scriptDataRef.current = nextScriptObj;
+    setScriptData(nextScriptObj);
+
+    const voiceChanged = Boolean(patch.audioOutdated);
+    if (sId && eId) {
+      suppressNextBackendSync(3500, `${sId}:${eId}`);
+      try {
+        saveTimelineOperationToLocalStorage(sId, eId, {
+          segments: nextSegments,
+          updatedAt: nextUpdatedAt,
+          invalidateMaster: voiceChanged,
+        });
+      } catch (_) {}
+      seriesRef.current?.patchEpisodeInSeries?.(eId, {
+        scriptData: nextScriptObj,
+        ...(voiceChanged ? { audioOutdated: true, isAudioOutdated: true } : {}),
+        lastModified: nextUpdatedAt,
+      });
+      persistSegmentPatchReliably({
+        seriesId: sId,
+        episodeId: eId,
+        seg: targetSeg,
+        segIdx: segIndex,
+        patch,
+        updatedAt: nextUpdatedAt,
+        contextLabel: 'GenderBadgeToggle',
+        setScriptData,
+        scriptDataRef,
+      });
+    }
+    if (voiceChanged) {
+      invalidateRenderedPreview(eId);
+      audioRef.current?.setAudioOutdated?.(true);
+      audioRef.current?.setFullAudioUrl?.(null);
+      audioRef.current?.setFullAudioPath?.(null);
+    }
+  }, [invalidateRenderedPreview]);
   const handleUpdateVoiceSettings = useCallback((newSettings) => {
     const prevSettings = voiceSettingsRef.current || EMPTY_OBJECT;
     const prevRatio = sanitizeAspectRatio(prevSettings?.aspectRatio);
@@ -1072,6 +1174,9 @@ export default function App() {
   // selects card/Inspector, syncs activeClipId, seeks playhead + video preview, and centers timeline view (no autoplay).
   const handleSelectSegmentFromScript = useCallback((segKey, segObj = null, idxHint = null) => {
     mediaRef.current.setSelectedSegmentId?.(segKey);
+    if (segKey !== null && segKey !== undefined) {
+      mediaRef.current.setSelectedClipKind?.('voice');
+    }
     if (segKey === null || segKey === undefined) return;
 
     const segs = scriptDataRef.current?.segments || EMPTY_SEGMENTS;
@@ -1480,6 +1585,8 @@ export default function App() {
                   onRenameSeries={handleRenameSeries}
                   onDeleteSeries={handleDeleteSeries}
                   onRefreshSeries={series.refreshSeriesFromServer}
+                  onApplyGenderScanSegments={handleApplyGenderScanSegments}
+                  onToggleSegmentGender={handleToggleSegmentGender}
                 />
               </ErrorBoundary>
             </div>
@@ -1774,6 +1881,7 @@ export default function App() {
                 onChangeSelectedEpIds={setExportStudioSelectedEpIds}
                 allowOriginalAudio={exportStudioAllowOriginalAudio}
                 onChangeAllowOriginalAudio={setExportStudioAllowOriginalAudio}
+                onRefreshSeries={series.refreshSeriesFromServer}
               />
             </Suspense>
           )}

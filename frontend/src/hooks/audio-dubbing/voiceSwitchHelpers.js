@@ -1,4 +1,4 @@
-import { getSpeakerId, detectSpeakerGender } from '../../utils/speakerUtils.js';
+import { getSpeakerId, detectSpeakerGender, isNonRecurringSpeakerRole } from '../../utils/speakerUtils.js';
 import {
   isVerifiedVoiceVariantHit,
   isVerifiedSegmentAudioForVoice,
@@ -151,6 +151,7 @@ export function buildUpdatedSpeakerRegistryEntry(existing, speakerId, targetName
     badgeColor: appearance.badgeColor,
     speed: newSpeed,
     userOverridden: true,
+    manualCharacterOverridden: !isNonRecurringSpeakerRole(displayName, speakerId),
     voiceAssignmentSource: 'manual',
   };
 }
@@ -197,13 +198,16 @@ export function buildSpeakerVoiceUpdatePlan({
 
 function resolveSpeakerAudioSnapshot(seg, cachedVariant, isLocalCacheHit) {
   if (isLocalCacheHit) {
+    const nextFile = firstTruthy(cachedVariant.audioFile, seg.audioFile);
     return {
       audioUrl: cachedVariant.audioUrl,
-      audioFile: firstTruthy(cachedVariant.audioFile, seg.audioFile),
+      audioFile: nextFile,
+      audioFileName: nextFile || null,
       audioPath: firstTruthy(cachedVariant.audioPath, seg.audioPath),
+      audioFileMissing: false,
       audioDurationSec: firstTruthy(cachedVariant.audioDurationSec, seg.audioDurationSec),
       previousAudioUrl: cachedVariant.audioUrl,
-      previousAudioFile: firstTruthy(cachedVariant.audioFile, seg.audioFile),
+      previousAudioFile: nextFile,
       previousAudioPath: firstTruthy(cachedVariant.audioPath, seg.audioPath),
     };
   }

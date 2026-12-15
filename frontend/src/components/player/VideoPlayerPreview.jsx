@@ -7,6 +7,7 @@ import { uploadVideoFile } from '../../services/api';
 import { resolveDefaultAspectRatio, inferRenderedAspectRatio, sanitizeAspectRatio } from '../../utils/projectStorage';
 import { subscribeDraftPreview } from '../../utils/sliderDraftPreview';
 import { isVideoClipMutedAtTime } from '../../utils/audioSyncUtils';
+import { isPureNonSpeechSegment } from '../../utils/speechIntervals';
 import { usePlayerAudioSync } from './usePlayerAudioSync';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
 
@@ -635,7 +636,9 @@ function VideoPlayerPreview({
   // Pre-index segment intervals once per script update for O(log N) lookup during playback
   const indexedSegments = React.useMemo(() => {
     if (!scriptData?.segments || scriptData.segments.length === 0) return [];
-    const list = scriptData.segments.map((seg, idx) => {
+    const list = scriptData.segments
+      .filter((seg) => seg && (!isPureNonSpeechSegment(seg) || seg.manualTextOverridden || seg.translationSource === 'manual'))
+      .map((seg, idx) => {
       const isOutdatedAudio = Boolean(seg.audioOutdated === true || seg.ttsStatus === 'outdated');
       const hasVoice = !isOutdatedAudio && Boolean(
         seg.audioUrl ||

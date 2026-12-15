@@ -129,6 +129,10 @@ export default function BatchControlSidebar({
         onSelectStageView={handleToggleSidebarStageView}
         navOnly={true}
         openStudioDialog={openStudioDialog}
+        genderCsvFileInputRef={translateRepair.genderCsvFileInputRef}
+        isImportingGenderCsv={translateRepair.isImportingGenderCsv}
+        genderCsvSummary={translateRepair.genderCsvSummary}
+        onImportGenderCsv={translateRepair.handleImportGenderCsv}
       />
 
       <BatchActionsToolbar

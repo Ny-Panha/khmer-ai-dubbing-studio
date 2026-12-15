@@ -16,15 +16,16 @@ function resolveAdMediaPath(adClipOrSettings) {
     adClipOrSettings.videoAdUrl;
   if (!raw || typeof raw !== "string") return null;
 
+  const frontendPublicDir = path.resolve(__dirname, "../../../frontend/public");
   const candidates = [
     raw,
     resolveMediaFile(raw),
     path.join(uploadsDir, "sponsor", path.basename(raw)),
-    path.join(__dirname, "../../../frontend/public", raw.replace(/^\//, "")),
+    path.resolve(frontendPublicDir, raw.replace(/^[/\\]+/, "")),
   ];
   for (const c of candidates) {
     if (c && fs.existsSync(c)) {
-      if (isSafeUploadPath(c, uploadsDir) || c.includes(`${path.sep}frontend${path.sep}public${path.sep}`)) {
+      if (isSafeUploadPath(c, uploadsDir) || isSafeUploadPath(c, frontendPublicDir)) {
         return c;
       }
     }

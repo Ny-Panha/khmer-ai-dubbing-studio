@@ -24,11 +24,28 @@ const {
 
 const router = express.Router();
 
+const MAX_SRT_FILE_BYTES = 10 * 1024 * 1024; // 10MB cap
+
 function isPathInsideRoot(candidatePath, allowedRoot) {
-  const resolvedCandidate = path.resolve(String(candidatePath || ''));
-  const resolvedRoot = path.resolve(String(allowedRoot || ''));
-  const rel = path.relative(resolvedRoot, resolvedCandidate);
-  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+  const raw = String(candidatePath || '');
+  if (!raw || raw.includes('\0')) return false;
+  try {
+    const resolvedRoot = fs.existsSync(allowedRoot)
+      ? fs.realpathSync(path.resolve(String(allowedRoot || '')))
+      : path.resolve(String(allowedRoot || ''));
+    const resolvedCandidate = fs.existsSync(raw)
+      ? fs.realpathSync(path.resolve(raw))
+      : path.resolve(raw);
+    const normRoot = process.platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
+    const normCand = process.platform === 'win32' ? resolvedCandidate.toLowerCase() : resolvedCandidate;
+    const rel = path.relative(normRoot, normCand);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+    const segments = rel.split(/[\\/]+/);
+    if (segments.some((seg) => seg.startsWith('.'))) return false;
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 function resolveAllowedLocalSrtPath(rawPath) {
@@ -106,6 +123,13 @@ router.post('/start', (req, res) => {
           error: 'រកមិនឃើញ File .srt ឬទីតាំង File មិនត្រូវបានអនុញ្ញាត!',
         });
       }
+      const stat = fs.statSync(safePath);
+      if (stat.size > MAX_SRT_FILE_BYTES) {
+        return res.status(413).json({
+          success: false,
+          error: 'File .srt ធំពេក (កំណត់អតិបរមា 10MB)!',
+        });
+      }
       primarySrtContent = fs.readFileSync(safePath, 'utf8');
       primaryFileName = path.basename(safePath);
     }
@@ -117,7 +141,7 @@ router.post('/start', (req, res) => {
       });
     }
 
-    const { job } = startSrtTranslationJob({
+    const { job, donePromise } = startSrtTranslationJob({
       primarySrtContent,
       primaryFileName,
       secondarySrtContent: typeof body.secondarySrtContent === 'string' ? body.secondarySrtContent : null,
@@ -127,6 +151,9 @@ router.post('/start', (req, res) => {
       apiKey: body.apiKey || null,
       customDirection: body.customDirection || '',
       chunkSize: body.chunkSize || 55,
+    });
+    donePromise?.catch((bgErr) => {
+      console.error('[SrtTranslatorRoute] Background job error:', bgErr?.message || bgErr);
     });
 
     res.status(202).json({ success: true, job });
@@ -162,10 +189,13 @@ router.post('/jobs/:jobId/cancel', (req, res) => {
 router.post('/jobs/:jobId/resume', (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const { job } = resumeSrtTranslationJob(req.params.jobId, {
+    const { job, donePromise } = resumeSrtTranslationJob(req.params.jobId, {
       provider: body.provider || undefined,
       modelName: body.modelName || null,
       apiKey: body.apiKey || null,
+    });
+    donePromise?.catch((bgErr) => {
+      console.error('[SrtTranslatorRoute] Background resume error:', bgErr?.message || bgErr);
     });
     res.status(202).json({ success: true, job });
   } catch (err) {
@@ -182,6 +212,10 @@ router.get('/read/:fileName', (req, res) => {
   const fullPath = path.join(DEFAULT_SRT_KHMER_DIR, safeName);
   if (!isPathInsideRoot(fullPath, DEFAULT_SRT_KHMER_DIR) || !fs.existsSync(fullPath)) {
     return res.status(404).json({ success: false, error: 'រកមិនឃើញ File .km.srt នេះទេ' });
+  }
+  const stat = fs.statSync(fullPath);
+  if (stat.size > MAX_SRT_FILE_BYTES) {
+    return res.status(413).json({ success: false, error: 'File .km.srt ធំពេក (max 10MB)' });
   }
   const content = fs.readFileSync(fullPath, 'utf8');
   res.set('Cache-Control', 'no-store').json({

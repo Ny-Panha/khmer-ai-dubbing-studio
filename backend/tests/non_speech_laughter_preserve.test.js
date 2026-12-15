@@ -158,3 +158,79 @@ test("3. Frontend Live Preview unmutes original laughter during Demucs Clean BGM
   assert.equal(ytSafe.videoMuted, true);
   assert.equal(ytSafe.bgMuted, true);
 });
+
+test("4. Universal interjections (哇/wow, 哦/ohh/orr, 哈?/haa?, 嗯/huh, 嘿嘿) stay unmuted in Export + Preview, scale to 80 windows, and stay hidden in ASS subtitles", async () => {
+  const { generateKhmerAssSubtitleFile } = require("../services/ffmpeg/ffmpegSubtitleAndOverlayFilters");
+  const {
+    buildSpeakingIntervals,
+    buildNonSpeechVocalIntervals,
+    findIntervalAtTime,
+  } = await import(pathToFileURL(path.join(rootDir, "frontend/src/utils/speechIntervals.js")).href);
+
+  const segments = [
+    { id: 1, startSec: 1.0, endSec: 2.4, originalChineseText: "快看那是什么", khmerText: "ឆាប់មើលទៅ នោះជាអី?", audioUrl: "/1.mp3" },
+    { id: 2, startSec: 3.0, endSec: 3.7, originalChineseText: "哇！", khmerText: "សំឡេងឧទាន", ttsStatus: "skipped_non_speech" },
+    { id: 3, startSec: 4.5, endSec: 5.1, originalChineseText: "哈？", khmerText: "សំឡេងឧទាន", ttsStatus: "skipped_non_speech" },
+    { id: 4, startSec: 6.0, endSec: 6.6, originalChineseText: "哦", khmerText: "សំឡេងឧទាន" },
+    { id: 5, startSec: 7.5, endSec: 8.2, originalChineseText: "huh?", khmerText: "សំឡេងឧទាន" },
+    { id: 6, startSec: 9.0, endSec: 9.8, originalChineseText: "嘿嘿", khmerText: "សំឡេងសើច" },
+    // Mixed real dialogue with interjection prefix -> MUST stay spoken Khmer (NOT unmuted!)
+    { id: 7, startSec: 11.0, endSec: 12.6, originalChineseText: "哇，太好看了", khmerText: "វ៉ាវ ស្អាតខ្លាំងណាស់!", audioUrl: "/7.mp3" },
+    // Manual user override on 嗯 -> MUST stay spoken Khmer & visible in subtitles
+    { id: 8, startSec: 13.5, endSec: 14.2, originalChineseText: "嗯", khmerText: "ចាស។", manualTextOverridden: true, audioUrl: "/8.mp3" },
+  ];
+
+  // Backend FFmpeg Export windows
+  const windows = extractNonSpeechVocalWindows(segments);
+  assert.deepEqual(windows, [
+    { start: 3.0, end: 3.7 },
+    { start: 4.5, end: 5.1 },
+    { start: 6.0, end: 6.6 },
+    { start: 7.5, end: 8.2 },
+    { start: 9.0, end: 9.8 },
+  ]);
+
+  // Frontend Live Preview intervals
+  const speaking = buildSpeakingIntervals(segments);
+  const nonSpeech = buildNonSpeechVocalIntervals(segments);
+  for (const t of [3.3, 4.8, 6.3, 7.8, 9.4]) {
+    assert.equal(findIntervalAtTime(speaking, t), false, `Universal interjection at ${t}s must not duck as Khmer speech`);
+    assert.equal(findIntervalAtTime(nonSpeech, t), true, `Universal interjection at ${t}s must preserve original audio`);
+  }
+  assert.equal(findIntervalAtTime(nonSpeech, 11.8), false, "Mixed dialogue 哇，太好看了 must stay muted in Clean BGM");
+  assert.equal(findIntervalAtTime(nonSpeech, 13.8), false, "Manual override on 嗯 must stay dubbed in Khmer");
+
+  // Balanced expression tree with 80 windows compiles & runs cleanly in real FFmpeg
+  const manyWindows = Array.from({ length: 80 }, (_, idx) => ({
+    start: Number((idx * 1.0 + 0.1).toFixed(2)),
+    end: Number((idx * 1.0 + 0.5).toFixed(2)),
+  }));
+  const bigFilter = buildNonSpeechVocalsGateFilter(manyWindows, 0.85);
+  assert.ok(bigFilter && bigFilter.startsWith("volume=eval=frame:volume="));
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "interjection-gate-"));
+  try {
+    const testOut = path.join(tempDir, "many.wav");
+    const run = spawnSync(ffmpegInstaller.path, [
+      "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
+      "-af", bigFilter,
+      "-c:a", "pcm_s16le", testOut,
+    ], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    const inWinDb = measureMeanDb(testOut, 0.2, 0.2);
+    const outWinDb = measureMeanDb(testOut, 0.65, 0.25);
+    assert.ok(inWinDb > outWinDb + 40, `Expected 80-window balanced gate to pass audio inside window (${inWinDb} dB vs ${outWinDb} dB)`);
+
+    // ASS subtitles must hide internal sound labels (សំឡេងឧទាន / សំឡេងសើច) while keeping real & manually overridden dialogue
+    const assPath = path.join(tempDir, "subs.ass");
+    generateKhmerAssSubtitleFile({ segments, outputPath: assPath });
+    const assText = fs.readFileSync(assPath, "utf8");
+    assert.match(assText, /ឆាប់មើលទៅ នោះជាអី\?/);
+    assert.match(assText, /វ៉ាវ ស្អាតខ្លាំងណាស់!/);
+    assert.match(assText, /ចាស។/);
+    assert.doesNotMatch(assText, /សំឡេងឧទាន/);
+    assert.doesNotMatch(assText, /សំឡេងសើច/);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

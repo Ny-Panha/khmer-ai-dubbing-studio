@@ -51,6 +51,7 @@ function BatchScriptSetupPanel({
       borderRadius: 10,
       border: '1px solid rgba(255, 255, 255, 0.08)',
       overflow: 'hidden',
+      flexShrink: 0,
     }}
   >
     {/* Single Summary Line Collapsible Trigger */}
@@ -67,7 +68,7 @@ function BatchScriptSetupPanel({
         : (translationProvider === 'gemini'
           ? '✨ Gemini'
           : (healthAiStatus?.openaiConfigured ? `⚡ Auto (GPT: ${healthAiStatus?.openaiModel || 'gpt-4o-mini'})` : '⚡ Auto'));
-      const summaryLine = `${pipelineMode === 'ocr_only' ? '📄 Subtitle ចិន (.SRT Only · មិនបកប្រែ)' : (pipelineMode === 'fast_ocr' ? '⚡ Fast OCR' : '🎯 10-Step Full (OCR+ASR+ប្រែខ្មែរ)')} • ${providerLabel} • ${dubbingMode === 'dialogue' ? 'Mode A: សន្ទនាតួអង្គ' : 'Mode B: សម្រាយរឿង'} • ${selectedGenreObj.label} • ${directionSummary}`;
+      const summaryLine = `${pipelineMode === 'ocr_only' ? '📄 Subtitle ចិន (.SRT Only · មិនបកប្រែ)' : (pipelineMode === 'fast_ocr' ? '⚡ Script Fast (គ្មាន ASR)' : '🎯 Script Full (OCR+ASR+Spk+Acoustic)')} • ${providerLabel} • ${dubbingMode === 'dialogue' ? 'Mode A: សន្ទនាតួអង្គ' : 'Mode B: សម្រាយរឿង'} • ${selectedGenreObj.label} • ${directionSummary}`;
       const modeAccent = pipelineMode === 'ocr_only' ? '#34D399' : (pipelineMode === 'fast_ocr' ? '#FACC15' : '#C084FC');
       return (
         <div style={{ display: 'flex', flexDirection: 'column' }}>
@@ -122,9 +123,9 @@ function BatchScriptSetupPanel({
             data-testid="batch-quick-pipeline-switcher"
             style={{
               display: 'grid',
-              gridTemplateColumns: '1.25fr 1fr 1fr',
-              gap: 4,
-              padding: '0 8px 8px',
+              gridTemplateColumns: '1fr 1fr auto',
+              gap: 6,
+              padding: '2px 10px 10px',
               borderBottom: isScriptSetupExpanded ? '1px solid rgba(255, 255, 255, 0.06)' : 'none',
             }}
           >
@@ -132,51 +133,53 @@ function BatchScriptSetupPanel({
               type="button"
               data-testid="quick-pipeline-standard"
               onClick={() => setPipelineMode('standard')}
-              title="រត់ពេញ 10-Step (OCR + SenseVoice ASR + Reconcile + បកប្រែខ្មែរ + Save .SRT)"
+              title="Script Full: 1) OCR Subtitle 2) ASR 3) Speaker ID 4) Acoustic → បកប្រែខ្មែរ"
               style={{
-                padding: '4px 6px',
-                borderRadius: 6,
-                fontSize: '0.67rem',
+                minHeight: 30,
+                padding: '5px 8px',
+                borderRadius: 7,
+                fontSize: '0.72rem',
                 fontWeight: pipelineMode === 'standard' ? 800 : 600,
-                background: pipelineMode === 'standard' ? 'rgba(168, 85, 247, 0.22)' : 'rgba(255, 255, 255, 0.04)',
-                color: pipelineMode === 'standard' ? '#E9D5FF' : '#94A3B8',
-                border: pipelineMode === 'standard' ? '1px solid rgba(168, 85, 247, 0.6)' : '1px solid rgba(255, 255, 255, 0.07)',
+                background: pipelineMode === 'standard' ? 'rgba(168, 85, 247, 0.28)' : 'rgba(255, 255, 255, 0.04)',
+                color: pipelineMode === 'standard' ? '#F3E8FF' : '#94A3B8',
+                border: pipelineMode === 'standard' ? '1.5px solid rgba(192, 132, 252, 0.8)' : '1px solid rgba(255, 255, 255, 0.09)',
                 cursor: 'pointer',
                 display: 'inline-flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                gap: 4,
+                gap: 5,
                 whiteSpace: 'nowrap',
                 transition: 'all 0.15s ease',
               }}
             >
-              <Layers size={11} />
-              <span>10-Step Full</span>
+              <Layers size={12} />
+              <span>Script Full</span>
             </button>
             <button
               type="button"
               data-testid="quick-pipeline-fast-ocr"
               onClick={() => setPipelineMode('fast_ocr')}
-              title="Fast OCR (OCR + Visual Speaker Gender + Direct Translate)"
+              title="Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ"
               style={{
-                padding: '4px 6px',
-                borderRadius: 6,
-                fontSize: '0.67rem',
+                minHeight: 30,
+                padding: '5px 8px',
+                borderRadius: 7,
+                fontSize: '0.72rem',
                 fontWeight: pipelineMode === 'fast_ocr' ? 800 : 600,
-                background: pipelineMode === 'fast_ocr' ? 'rgba(234, 179, 8, 0.2)' : 'rgba(255, 255, 255, 0.04)',
+                background: pipelineMode === 'fast_ocr' ? 'rgba(234, 179, 8, 0.24)' : 'rgba(255, 255, 255, 0.04)',
                 color: pipelineMode === 'fast_ocr' ? '#FEF08A' : '#94A3B8',
-                border: pipelineMode === 'fast_ocr' ? '1px solid rgba(234, 179, 8, 0.55)' : '1px solid rgba(255, 255, 255, 0.07)',
+                border: pipelineMode === 'fast_ocr' ? '1.5px solid rgba(250, 204, 21, 0.8)' : '1px solid rgba(255, 255, 255, 0.09)',
                 cursor: 'pointer',
                 display: 'inline-flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                gap: 4,
+                gap: 5,
                 whiteSpace: 'nowrap',
                 transition: 'all 0.15s ease',
               }}
             >
-              <Zap size={11} />
-              <span>Fast OCR</span>
+              <Zap size={12} />
+              <span>Script Fast</span>
             </button>
             <button
               type="button"
@@ -184,13 +187,14 @@ function BatchScriptSetupPanel({
               onClick={() => setPipelineMode('ocr_only')}
               title="ចាប់តែ Subtitle ចិន .SRT (Skip Translate)"
               style={{
-                padding: '4px 6px',
-                borderRadius: 6,
-                fontSize: '0.67rem',
+                minHeight: 30,
+                padding: '5px 8px',
+                borderRadius: 7,
+                fontSize: '0.70rem',
                 fontWeight: pipelineMode === 'ocr_only' ? 800 : 600,
-                background: pipelineMode === 'ocr_only' ? 'rgba(16, 185, 129, 0.2)' : 'rgba(255, 255, 255, 0.04)',
+                background: pipelineMode === 'ocr_only' ? 'rgba(16, 185, 129, 0.22)' : 'rgba(255, 255, 255, 0.04)',
                 color: pipelineMode === 'ocr_only' ? '#A7F3D0' : '#94A3B8',
-                border: pipelineMode === 'ocr_only' ? '1px solid rgba(52, 211, 153, 0.55)' : '1px solid rgba(255, 255, 255, 0.07)',
+                border: pipelineMode === 'ocr_only' ? '1.5px solid rgba(52, 211, 153, 0.75)' : '1px solid rgba(255, 255, 255, 0.09)',
                 cursor: 'pointer',
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -200,8 +204,8 @@ function BatchScriptSetupPanel({
                 transition: 'all 0.15s ease',
               }}
             >
-              <FileText size={11} />
-              <span>.SRT Only</span>
+              <FileText size={12} />
+              <span>.SRT</span>
             </button>
           </div>
         </div>
@@ -248,7 +252,7 @@ function BatchScriptSetupPanel({
               title="រត់ពេញ 10-Step (OCR + SenseVoice ASR + Reconcile + តួអង្គ/ភេទ + បកប្រែខ្មែរ + Save .SRT)"
             >
               <Layers size={12} />
-              <span>10-Step Full</span>
+              <span>Script Full</span>
               <span
                 data-testid="batch-standard-summary-pill"
                 style={{
@@ -260,7 +264,7 @@ function BatchScriptSetupPanel({
                   background: pipelineMode === 'standard' ? 'rgba(168, 85, 247, 0.24)' : 'rgba(255, 255, 255, 0.06)',
                 }}
               >
-                OCR + ASR + បកប្រែខ្មែរ
+                OCR + ASR + Speaker ID + Acoustic
               </span>
               {pipelineMode === 'standard' && <Check size={11} />}
             </button>
@@ -282,10 +286,10 @@ function BatchScriptSetupPanel({
                 gap: 6,
                 transition: 'all 0.15s ease',
               }}
-              title="Direct Subtitles (OCR ➡️ Translate, 1 Cue = 1 Segment)"
+              title="Script Fast: OCR + Speaker ID + Acoustic (គ្មាន ASR)"
             >
               <Zap size={12} />
-              <span>Fast OCR Mode</span>
+              <span>Script Fast</span>
               <span
                 data-testid="batch-fast-ocr-summary-pill"
                 style={{
@@ -297,7 +301,7 @@ function BatchScriptSetupPanel({
                   background: pipelineMode === 'fast_ocr' ? 'rgba(234, 179, 8, 0.2)' : 'rgba(255, 255, 255, 0.06)',
                 }}
               >
-                (OCR + Visual Speaker Gender + Direct Translate)
+                OCR + Speaker ID + Acoustic (គ្មាន ASR)
               </span>
               {pipelineMode === 'fast_ocr' && <Check size={11} />}
             </button>

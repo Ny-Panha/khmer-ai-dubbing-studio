@@ -82,14 +82,27 @@ router.post("/video-thumbnails", async (req, res) => {
       return res.status(404).json({ error: "Video file not found" });
     }
 
-    // Determine episode directory if provided or deduce from path
-    let targetEpisodeDir = episodeDir;
-    if (!targetEpisodeDir && resolvedVideoPath.includes("episodes")) {
+    // Determine episode directory safely inside uploadsDir (never trust arbitrary client paths)
+    let targetEpisodeDir = null;
+    if (episodeDir && typeof episodeDir === "string") {
+      const candidateEpDir = path.resolve(episodeDir);
+      if (!isSafeUploadPath(candidateEpDir, uploadsDir)) {
+        return res.status(403).json({ error: "Access denied: episodeDir outside uploads directory" });
+      }
+      targetEpisodeDir = candidateEpDir;
+    } else if (resolvedVideoPath.includes("episodes")) {
       const match = resolvedVideoPath.match(/^(.*episodes[/\\][^/\\]+)/);
-      if (match) targetEpisodeDir = match[1];
+      if (match && isSafeUploadPath(path.resolve(match[1]), uploadsDir)) {
+        targetEpisodeDir = path.resolve(match[1]);
+      }
     }
 
-    const thumbnails = await getOrCreateVideoThumbnails(resolvedVideoPath, targetEpisodeDir, duration);
+    const parsedDuration = Number(duration);
+    const safeDuration = Number.isFinite(parsedDuration) && parsedDuration > 0
+      ? Math.min(86400, Math.max(0.1, parsedDuration))
+      : undefined;
+
+    const thumbnails = await getOrCreateVideoThumbnails(resolvedVideoPath, targetEpisodeDir, safeDuration);
     res.json({ success: true, count: thumbnails.length, thumbnails });
   } catch (err) {
     console.error("Timeline thumbnail generation error:", err);
@@ -178,10 +191,15 @@ router.post("/render-video", async (req, res) => {
     const effectiveBgVolume = bgVolume !== null ? Number(bgVolume) : Number(duckingVolume);
     const effectiveKhmerVolume = Number(khmerVolume) || 1.3;
 
-    // Map segments with resolved audio paths
+    // Map segments with resolved audio paths (strictly episode-scoped when rendering an episode)
     const preparedSegments = segments.map((seg) => {
       const audioCandidate = seg.audioPath || seg.audioFile || (seg.audioUrl ? path.basename(seg.audioUrl) : null);
-      const resolvedAudio = audioCandidate ? resolveMediaFile(audioCandidate) : null;
+      let resolvedAudio = audioCandidate
+        ? resolveMediaFile(audioCandidate, isEpisode ? { seriesId: cleanSeries, episodeId: cleanEpisode } : undefined)
+        : null;
+      if (resolvedAudio && isEpisode && !isSafeUploadPath(resolvedAudio, audioDir)) {
+        resolvedAudio = null;
+      }
       return {
         ...seg,
         audioPath: resolvedAudio,
@@ -342,24 +360,31 @@ router.post("/render-video", async (req, res) => {
     let effectiveYoutubeTransform;
     let exportReadiness;
     try {
+    const frontendPublicDir = path.resolve(__dirname, "../../frontend/public");
+    const ALLOWED_BASE64_LOGO_EXTS = new Set(["png", "jpeg", "jpg", "webp", "gif"]);
+    const MAX_LOGO_BYTES = 5 * 1024 * 1024;
     const rawLogo = logoSettings || getEffectiveGlobalLogoSettingsForExport() || null;
     if (rawLogo && (rawLogo.enabled || rawLogo.enableLogo) && (rawLogo.image || rawLogo.logoImage)) {
       const imgVal = rawLogo.image || rawLogo.logoImage;
       if (typeof imgVal === "string" && imgVal.startsWith("data:image")) {
         const matches = imgVal.match(/^data:image\/([a-zA-Z0-9]+);base64,(.+)$/);
-        if (matches) {
-          const ext = matches[1] === "jpeg" ? "jpg" : matches[1];
-          tempLogoFile = path.join(videoDir, `temp_logo_${Date.now()}_${Math.random().toString(36).substring(2, 6)}.${ext}`);
-          fs.writeFileSync(tempLogoFile, Buffer.from(matches[2], "base64"));
-          resolvedLogoPath = tempLogoFile;
+        const rawExt = matches ? matches[1].toLowerCase() : "";
+        if (matches && ALLOWED_BASE64_LOGO_EXTS.has(rawExt)) {
+          const decodedBuf = Buffer.from(matches[2], "base64");
+          if (decodedBuf.length > 0 && decodedBuf.length <= MAX_LOGO_BYTES) {
+            const ext = rawExt === "jpeg" ? "jpg" : rawExt;
+            tempLogoFile = path.join(videoDir, `temp_logo_${Date.now()}_${Math.random().toString(36).substring(2, 6)}.${ext}`);
+            fs.writeFileSync(tempLogoFile, decodedBuf);
+            resolvedLogoPath = tempLogoFile;
+          }
         }
       } else if (typeof imgVal === "string") {
-        const candidate1 = path.join(__dirname, "../../frontend/public", imgVal.replace(/^\//, ""));
+        const candidate1 = path.resolve(frontendPublicDir, imgVal.replace(/^[/\\]+/, ""));
         const candidate2 = path.join(uploadsDir, path.basename(imgVal));
         const candidate3 = resolveMediaFile(imgVal);
-        if (fs.existsSync(candidate1)) resolvedLogoPath = candidate1;
-        else if (fs.existsSync(candidate2)) resolvedLogoPath = candidate2;
-        else if (candidate3 && fs.existsSync(candidate3)) resolvedLogoPath = candidate3;
+        if (fs.existsSync(candidate1) && isSafeUploadPath(candidate1, frontendPublicDir)) resolvedLogoPath = candidate1;
+        else if (fs.existsSync(candidate2) && isSafeUploadPath(candidate2, uploadsDir)) resolvedLogoPath = candidate2;
+        else if (candidate3 && fs.existsSync(candidate3) && isSafeUploadPath(candidate3, uploadsDir)) resolvedLogoPath = candidate3;
       }
     }
 
@@ -369,15 +394,14 @@ router.post("/render-video", async (req, res) => {
     if (rawSponsor && (rawSponsor.enableSponsor || rawSponsor.enabled) && (rawSponsor.sponsorVideoUrl || rawSponsor.sponsorVideoPath || rawSponsor.videoUrl || rawSponsor.videoPath)) {
       const vidVal = rawSponsor.sponsorVideoPath || rawSponsor.videoPath || rawSponsor.sponsorVideoUrl || rawSponsor.videoUrl;
       if (typeof vidVal === "string") {
-        const candidate1 = path.join(__dirname, "../../frontend/public", vidVal.replace(/^\//, ""));
+        const candidate1 = path.resolve(frontendPublicDir, vidVal.replace(/^[/\\]+/, ""));
         const candidate2 = path.join(uploadsDir, path.basename(vidVal));
         const candidate3 = path.join(uploadsDir, "sponsor", path.basename(vidVal));
         const candidate4 = resolveMediaFile(vidVal);
-        if (fs.existsSync(candidate1)) resolvedSponsorPath = candidate1;
-        else if (fs.existsSync(candidate2)) resolvedSponsorPath = candidate2;
-        else if (fs.existsSync(candidate3)) resolvedSponsorPath = candidate3;
-        else if (candidate4 && fs.existsSync(candidate4)) resolvedSponsorPath = candidate4;
-        else if (fs.existsSync(vidVal)) resolvedSponsorPath = vidVal;
+        if (fs.existsSync(candidate1) && isSafeUploadPath(candidate1, frontendPublicDir)) resolvedSponsorPath = candidate1;
+        else if (fs.existsSync(candidate2) && isSafeUploadPath(candidate2, uploadsDir)) resolvedSponsorPath = candidate2;
+        else if (fs.existsSync(candidate3) && isSafeUploadPath(candidate3, uploadsDir)) resolvedSponsorPath = candidate3;
+        else if (candidate4 && fs.existsSync(candidate4) && isSafeUploadPath(candidate4, uploadsDir)) resolvedSponsorPath = candidate4;
       }
     }
 
@@ -579,6 +603,13 @@ router.get("/download-export", (req, res) => {
       return res.status(403).json({ success: false, error: "Access denied: path outside uploads directory" });
     }
 
+    const relFromUploads = path.relative(path.resolve(uploadsDir), path.resolve(resolvedPath)).replace(/\\/g, "/");
+    const isBlockedInternal = /(?:^|\/)(?:_cookies|cache|srt_jobs)(?:\/|$)/i.test(relFromUploads);
+    const isAllowedExportExt = /\.(?:mp4|mov|mkv|webm|mp3|wav|ogg|m4a|aac|srt|vtt|ass|jpe?g|png|webp)$/i.test(resolvedPath);
+    if (isBlockedInternal || !isAllowedExportExt) {
+      return res.status(403).json({ success: false, error: "Access denied: non-exportable file type" });
+    }
+
     if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
       return res.status(404).json({ success: false, error: "Export file not found" });
     }
@@ -763,6 +794,7 @@ function findSourceEpisodeIndex(existingEpisodes = [], rawVideoRef, inputVideoPa
  * 4. Auto-Split Long Video (1-2 Hours) into Episodes
  */
 router.post("/split-video-episodes", async (req, res) => {
+  let tempOutputDir = null;
   try {
     if (req.socket) {
       req.socket.setTimeout(0);
@@ -813,7 +845,7 @@ router.post("/split-video-episodes", async (req, res) => {
     const targetSeries = seriesId || "drama_project";
     const cleanSeries = sanitizeProjectName(targetSeries);
 
-    const tempOutputDir = path.join(uploadsDir, "temp_splits", `split_${Date.now()}`);
+    tempOutputDir = path.join(uploadsDir, "temp_splits", `split_${Date.now()}`);
     fs.mkdirSync(tempOutputDir, { recursive: true });
 
     const chunks = await splitVideoIntoEpisodes({
@@ -821,6 +853,7 @@ router.post("/split-video-episodes", async (req, res) => {
       targetDurationSec,
       outputDir: tempOutputDir,
       filePrefix: cleanSeries,
+      requireExactChunkCount: hasValidEpCount,
     });
 
     const splitPersistResult = await withSeriesMetadataLock(cleanSeries, async () => {
@@ -1006,6 +1039,10 @@ router.post("/split-video-episodes", async (req, res) => {
       );
       if (!isPathUsedByChunks && isSafeUploadPath(inputVideoPath, uploadsDir)) {
         try {
+          const { cancelProxiesUnderPath } = require("../services/sourceProxyService");
+          await cancelProxiesUnderPath(inputVideoPath);
+        } catch (_) {}
+        try {
           fs.unlinkSync(inputVideoPath);
           console.log(`[Split Endpoint] 🗑️ Cleaned up original uncut source video: ${inputVideoPath}`);
         } catch (delErr) {
@@ -1029,6 +1066,10 @@ router.post("/split-video-episodes", async (req, res) => {
   } catch (err) {
     console.error("[Split Video Error]:", err);
     res.status(500).json({ success: false, error: err.message });
+  } finally {
+    if (tempOutputDir) {
+      fs.promises.rm(tempOutputDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 });
 

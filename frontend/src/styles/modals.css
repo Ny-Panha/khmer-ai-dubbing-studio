@@ -272,7 +272,7 @@
   line-height: var(--khmer-line-height);
   max-width: 92vw;
   pointer-events: auto;
-  animation: bannerFadeIn 0.2s var(--spring-ease);
+  animation: bannerFadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .backend-offline-banner button {

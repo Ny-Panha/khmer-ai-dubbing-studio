@@ -80,10 +80,15 @@ function buildResolvedVoiceMetadata(segment, targetVoice, resolvedGender, isManu
 function resolveSingleSegmentVoiceContext(segment, reqBody, rawBodyVoiceId) {
   const segGender = resolveSegmentGenderForTts(segment);
   const requestedVoice = rawBodyVoiceId || null;
-  const isSegManual = Boolean(segment.userOverridden || segment.voiceAssignmentSource === "manual" || segment.voiceOverride);
+  const isSegManual = Boolean(
+    segment.genderSource === "manual" ||
+    segment.userOverridden ||
+    segment.voiceAssignmentSource === "manual" ||
+    segment.voiceOverride
+  );
   const isManual = Boolean(reqBody.forceVoice === true || (reqBody.forceVoice === undefined && requestedVoice) || isSegManual);
   const targetVoice = resolveTargetVoiceId(segment, requestedVoice, isSegManual, segGender);
-  const resolvedGender = segGender !== "unknown" ? segGender : firstTruthy(segment.voiceGender, segment.gender, "unknown");
+  const resolvedGender = segGender !== "unknown" ? segGender : firstTruthy(segment.gender, segment.voiceGender, "unknown");
   const resolvedVoiceMeta = buildResolvedVoiceMetadata(segment, targetVoice, resolvedGender, isManual);
   return { isManual, targetVoice, resolvedVoiceMeta };
 }

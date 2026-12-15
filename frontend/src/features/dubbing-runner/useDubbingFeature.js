@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from 'react';
 import { useDubbingRunnerContext } from './DubbingRunnerContext';
+import { VOICE_BATCH_EPISODE_CONCURRENCY } from './dubbingExecutionAdapter';
 import {
   computeBatchSidebarStats,
   isEpisodeDoneForBatchStage,
@@ -50,6 +51,8 @@ export function useDubbingFeature(episodes = [], activeSeries = null, options = 
     runSingleEpisodeAll3 = warnMissingProvider('runSingleEpisodeAll3'),
     runSequentialStep = warnMissingProvider('runSequentialStep'),
     stopStep = async () => {},
+    voiceConcurrency = VOICE_BATCH_EPISODE_CONCURRENCY,
+    setVoiceConcurrency = () => VOICE_BATCH_EPISODE_CONCURRENCY,
     ...restContext
   } = safeContext;
 
@@ -65,6 +68,8 @@ export function useDubbingFeature(episodes = [], activeSeries = null, options = 
     runSingleEpisodeAll3,
     runSequentialStep,
     stopStep,
+    voiceConcurrency,
+    setVoiceConcurrency,
     ...restContext,
     stats,
     isEpisodeDone,

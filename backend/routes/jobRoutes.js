@@ -1,7 +1,7 @@
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
-const { uploadsDir, resolveMediaFile } = require("../utils/pathUtils");
+const { uploadsDir, resolveMediaFile, sanitizeProjectName, sanitizeEpisodeId } = require("../utils/pathUtils");
 const { extractAllGeminiKeys } = require("../services/geminiKeyManager");
 const { extractAllOpenAIKeys, resolveTranslationProvider } = require("../services/openaiClientService");
 const {
@@ -20,10 +20,18 @@ const {
   clearTransientJobApiKey,
 } = require("../services/pipeline/jobWorker");
 const { getMediaDuration, pauseJobRenderProcess, cancelJobRenderProcess } = require("../services/ffmpegService");
-const { getSeriesMetadata, updateSeriesMetadata, withSeriesMetadataLock, ensureEpisodeDirectories } = require("../services/episodeService");
+const {
+  getSeriesMetadata,
+  readSeriesManifestAsync,
+  readEpisodeMetadataAsync,
+  updateSeriesMetadata,
+  withSeriesMetadataLock,
+  ensureEpisodeDirectories,
+} = require("../services/episodeService");
 const { GENERATION_MODES } = require("../services/pipeline/pipelineTypes");
 const { scanEpisodeBrokenSegments } = require("../utils/translationQuality");
 const { buildDiskAudioChecker } = require("../services/repairBrokenService");
+const { isNonRecurringSpeakerRole } = require("../models/speakerRegistry");
 const { events: stepProgressEvents, getStepProgressSnapshot } = require("../utils/stepProgressEvents");
 
 const router = express.Router();
@@ -156,6 +164,65 @@ function closeAllJobStreams() {
   }
 }
 
+const VIDEO_EXT_RE = /\.(mp4|mkv|mov|webm|m4v|avi)$/i;
+
+async function readSeriesSpeakerMapAsync(seriesId) {
+  try {
+    const cleanSeries = sanitizeProjectName(seriesId);
+    const dataPath = path.join(uploadsDir, "projects", cleanSeries, "series-data.json");
+    const parsed = JSON.parse(await fs.promises.readFile(dataPath, "utf8"));
+    return parsed?.seriesSpeakerMap && typeof parsed.seriesSpeakerMap === "object"
+      ? parsed.seriesSpeakerMap
+      : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function resolveJobVideoPath({ videoPath, videoFileName, videoId, seriesId, episodeId, targetEp }) {
+  const candidates = [
+    videoPath,
+    videoFileName ? (path.isAbsolute(videoFileName) ? videoFileName : path.join(uploadsDir, videoFileName)) : null,
+    videoId,
+    targetEp?.video?.videoPath,
+    targetEp?.video?.videoUrl,
+    targetEp?.videoPath,
+    targetEp?.sourceVideoPath,
+    targetEp?.videoUrl,
+  ];
+
+  for (const ref of candidates) {
+    if (!ref || typeof ref !== "string") continue;
+    const resolved = resolveMediaFile(ref);
+    if (resolved && fs.existsSync(resolved)) {
+      return resolved;
+    }
+  }
+
+  // Final disk fallback: check canonical episode video directory for slim-summary callers
+  if (seriesId && episodeId) {
+    try {
+      const cleanSeries = sanitizeProjectName(seriesId);
+      const cleanEp = sanitizeEpisodeId(episodeId);
+      const epVideoDir = path.join(uploadsDir, "projects", cleanSeries, "episodes", cleanEp, "video");
+      if (fs.existsSync(epVideoDir)) {
+        const preferred = path.join(epVideoDir, `${cleanEp}_source.mp4`);
+        if (fs.existsSync(preferred)) {
+          const resolvedPreferred = resolveMediaFile(preferred);
+          if (resolvedPreferred && fs.existsSync(resolvedPreferred)) return resolvedPreferred;
+        }
+        const entries = fs.readdirSync(epVideoDir).filter((name) => VIDEO_EXT_RE.test(name)).sort();
+        for (const name of entries) {
+          const resolvedEntry = resolveMediaFile(path.join(epVideoDir, name));
+          if (resolvedEntry && fs.existsSync(resolvedEntry)) return resolvedEntry;
+        }
+      }
+    } catch (_) {}
+  }
+
+  return null;
+}
+
 router.post("/generate", async (req, res) => {
   try {
     const {
@@ -203,16 +270,32 @@ router.post("/generate", async (req, res) => {
       ? (req.body.autoDeduplicate === true || req.body.autoDeduplicate === 'true')
       : isFillMissing;
 
-    const rawVideoRef = videoPath || (videoFileName ? (path.isAbsolute(videoFileName) ? videoFileName : path.join(uploadsDir, videoFileName)) : null) || videoId;
-    const resolvedVideoPath = rawVideoRef ? resolveMediaFile(rawVideoRef) : null;
+    const [seriesManifest, targetEp, diskSeriesSpeakerMap] = await Promise.all([
+      readSeriesManifestAsync(seriesId).catch(() => null),
+      readEpisodeMetadataAsync(seriesId, episodeId, { skipDiskHydration: true }).catch(() => null),
+      readSeriesSpeakerMapAsync(seriesId),
+    ]);
+
+    const resolvedVideoPath = resolveJobVideoPath({
+      videoPath,
+      videoFileName,
+      videoId,
+      seriesId,
+      episodeId,
+      targetEp,
+    });
 
     if (!resolvedVideoPath || !fs.existsSync(resolvedVideoPath)) {
       return res.status(400).json({ success: false, error: "រកមិនឃើញ File វីដេអូសម្រាប់ដំណើរការ Job ឡើយ" });
     }
 
     // Anti-duplication Guard & Re-Translate Safety
-    const seriesMeta = getSeriesMetadata(seriesId);
-    const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(episodeId));
+    const seriesMeta = seriesManifest
+      ? {
+          ...seriesManifest,
+          ...(diskSeriesSpeakerMap ? { seriesSpeakerMap: diskSeriesSpeakerMap } : {}),
+        }
+      : null;
     const hasExistingSegments = Boolean(targetEp?.scriptData?.segments?.length > 0);
 
     if (hasExistingSegments) {
@@ -230,8 +313,8 @@ router.post("/generate", async (req, res) => {
 
       // STEP 5: Re-Translate Safety — snapshot episode's scriptData AND series.json before overwriting
       try {
-        const seriesCleanId = String(seriesId).replace(/[/\\?%*:|"<>]/g, '_');
-        const episodeCleanId = String(episodeId).replace(/[/\\?%*:|"<>]/g, '_');
+        const seriesCleanId = sanitizeProjectName(seriesId);
+        const episodeCleanId = sanitizeEpisodeId(episodeId);
         const seriesDir = path.join(uploadsDir, 'projects', seriesCleanId);
         const episodeDir = path.join(seriesDir, 'episodes', episodeCleanId);
         const backupsDir = path.join(episodeDir, 'backups');
@@ -331,11 +414,27 @@ router.post("/generate", async (req, res) => {
       for (const ch of seriesMeta.glossary.characters) {
         if (!ch || !ch.name) continue;
         const k = String(ch.name).trim();
-        if (!mergedSeriesSpeakerMap[k] && (ch.voiceId || ch.khmerVoiceId)) {
+        const cid = ch.speakerId || ch.id || k;
+        if (isNonRecurringSpeakerRole(k, cid)) continue;
+        const resolvedVoice = ch.khmerVoiceId || ch.voiceId;
+        if (!resolvedVoice) continue;
+        const chGender = String(ch.gender || ch.voiceGender || "").toLowerCase();
+        const isFemale = chGender === "female" || chGender === "f" || chGender === "ស្រី";
+        const isMale = chGender === "male" || chGender === "m" || chGender === "ប្រុស";
+        const voiceIsFemale = String(resolvedVoice).toLowerCase().includes("sreymom");
+        if (!ch.manualCharacterOverridden && ((isFemale && !voiceIsFemale) || (isMale && voiceIsFemale))) {
+          continue;
+        }
+        const isCharManual = Boolean(ch.manualCharacterOverridden);
+        if (!mergedSeriesSpeakerMap[k]) {
           mergedSeriesSpeakerMap[k] = {
             ...ch,
-            speakerId: ch.speakerId || ch.id,
-            khmerVoiceId: ch.khmerVoiceId || ch.voiceId,
+            speakerId: cid,
+            khmerVoiceId: resolvedVoice,
+            voiceId: resolvedVoice,
+            voiceAssignmentSource: isCharManual ? "manual" : "series_glossary",
+            userOverridden: isCharManual,
+            manualCharacterOverridden: isCharManual,
           };
         }
       }
@@ -789,6 +888,10 @@ router.get("/:jobId/status", (req, res) => {
 router.post("/:jobId/pause", (req, res) => {
   const { jobId } = req.params;
   try {
+    const existing = getJob(jobId);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: `រកមិនឃើញ Job #${jobId} ឡើយ` });
+    }
     pauseJobRenderProcess(jobId);
     const job = pauseJob(jobId);
     if (!job) {
@@ -1109,6 +1212,7 @@ router.post("/:jobId/cancel", (req, res) => {
 
 router.executeJobCancellation = executeJobCancellation;
 router.closeAllJobStreams = closeAllJobStreams;
+router.resolveJobVideoPath = resolveJobVideoPath;
 
 module.exports = router;
 

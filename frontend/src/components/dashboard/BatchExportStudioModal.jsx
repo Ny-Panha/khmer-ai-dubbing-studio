@@ -20,6 +20,8 @@ function checkEpHasVideo(ep) {
   return Boolean(
     ep?.hasVideo ||
     ep?.video?.hasVideo ||
+    Number(ep?.video?.width) > 0 ||
+    Number(ep?.video?.duration) > 0 ||
     ep?.sourceVideoPath ||
     ep?.video?.videoPath ||
     ep?.video?.videoId ||
@@ -44,12 +46,20 @@ export default function BatchExportStudioModal({
   selectedEpIds = [],
   onChangeSelectedEpIds = null,
   allowOriginalAudio = false,
+  onRefreshSeries = null,
 }) {
   const [probedDurationsBySeries, setProbedDurationsBySeries] = useState({});
   const [isProbingDurations, setIsProbingDurations] = useState(false);
 
   const activeSeriesIdKey = activeSeries?.id ? String(activeSeries.id) : '';
   const probedDurations = activeSeriesIdKey ? (probedDurationsBySeries[activeSeriesIdKey] || null) : null;
+
+  // Always hydrate fresh server summary when Export Studio opens so inactive episodes
+  // compacted in localStorage never display stale Script/Demucs/Video flags.
+  useEffect(() => {
+    if (!isOpen || !activeSeriesIdKey || typeof onRefreshSeries !== 'function') return;
+    Promise.resolve(onRefreshSeries({ force: true })).catch(() => {});
+  }, [isOpen, activeSeriesIdKey, onRefreshSeries]);
 
   const seriesEpisodes = useMemo(() => {
     const list = Array.isArray(activeSeries?.episodes) ? [...activeSeries.episodes] : [];

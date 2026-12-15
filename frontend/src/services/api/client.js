@@ -4,6 +4,45 @@
  */
 
 let lastNotifiedBackendState = null;
+let directInteractiveFallbackUntil = 0;
+
+const LOCAL_DIRECT_BACKEND_ORIGIN = 'http://127.0.0.1:5000';
+const DIRECT_INTERACTIVE_FALLBACK_TTL_MS = 60000;
+
+/**
+ * In local Vite dev (`localhost:5175` / `127.0.0.1:5175`), Chrome enforces a 6-socket HTTP/1.1
+ * pool per origin. When batch Voice + Auto-Fit + SSE occupy all 6 sockets on `:5175`, interactive
+ * clicks (single-segment VoiceBank regen, voice switch, episode load, Stop) can stall 45s in
+ * Chrome's socket queue. Routing interactive requests directly to loopback `:5000` gives them a
+ * separate 6-socket origin pool, with automatic fallback to same-origin `/api/...`.
+ */
+export function resolveInteractiveApiUrl(path) {
+  if (typeof path !== 'string' || !path.startsWith('/api/')) return path;
+  if (typeof window === 'undefined' || !window.location) return path;
+  if (Date.now() < directInteractiveFallbackUntil) return path;
+  const host = String(window.location.hostname || '').toLowerCase();
+  const port = String(window.location.port || '');
+  if ((host === 'localhost' || host === '127.0.0.1') && port === '5175') {
+    return `${LOCAL_DIRECT_BACKEND_ORIGIN}${path}`;
+  }
+  return path;
+}
+
+export async function fetchInteractiveApi(path, init = undefined) {
+  const targetUrl = resolveInteractiveApiUrl(path);
+  if (targetUrl === path) {
+    return fetch(path, init);
+  }
+  try {
+    return await fetch(targetUrl, init);
+  } catch (err) {
+    if (init?.signal?.aborted || err?.name === 'AbortError') {
+      throw err;
+    }
+    directInteractiveFallbackUntil = Date.now() + DIRECT_INTERACTIVE_FALLBACK_TTL_MS;
+    return fetch(path, init);
+  }
+}
 
 export function notifyBackendOffline() {
   if (typeof window !== 'undefined' && lastNotifiedBackendState !== 'offline') {
@@ -92,7 +131,7 @@ export async function parseResponseJson(res, defaultErrMsg = 'Request failed') {
  */
 export async function checkBackendHealth({ signal } = {}) {
   try {
-    const res = await fetch('/api/health', { signal, cache: 'no-store' });
+    const res = await fetchInteractiveApi('/api/health', { signal, cache: 'no-store' });
     if (!res.ok) {
       notifyBackendOffline();
       return { online: false, data: null };

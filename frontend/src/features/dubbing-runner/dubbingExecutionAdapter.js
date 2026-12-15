@@ -13,8 +13,45 @@ export const STEP_STATUS = {
   REVIEW_NEEDED: 'review_needed',
 };
 
-export const VOICE_BATCH_EPISODE_CONCURRENCY = 2;
-export const AUTOFIT_BATCH_EPISODE_CONCURRENCY = 2;
+export const VOICE_CONCURRENCY_OPTIONS = [2, 3, 4, 6];
+export const VOICE_BATCH_EPISODE_CONCURRENCY = 3;
+export const VOICE_MAX_EPISODE_CONCURRENCY = 6;
+export const VOICE_CONCURRENCY_STORAGE_KEY = 'dragondub_voice_episode_concurrency';
+export const VOICE_RATE_LIMIT_PAUSE_MS = 30000;
+export const AUTOFIT_BATCH_EPISODE_CONCURRENCY = 3;
+
+export function normalizeVoiceConcurrencyOption(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return VOICE_BATCH_EPISODE_CONCURRENCY;
+  const rounded = Math.floor(parsed);
+  if (VOICE_CONCURRENCY_OPTIONS.includes(rounded)) return rounded;
+  return VOICE_BATCH_EPISODE_CONCURRENCY;
+}
+
+export function readPersistedVoiceConcurrency(storage = null) {
+  try {
+    const store = storage || (typeof window !== 'undefined' ? window.localStorage : null);
+    if (!store || typeof store.getItem !== 'function') return VOICE_BATCH_EPISODE_CONCURRENCY;
+    const raw = store.getItem(VOICE_CONCURRENCY_STORAGE_KEY);
+    if (raw === null || raw === undefined || raw === '') return VOICE_BATCH_EPISODE_CONCURRENCY;
+    return normalizeVoiceConcurrencyOption(raw);
+  } catch (_) {
+    return VOICE_BATCH_EPISODE_CONCURRENCY;
+  }
+}
+
+export function writePersistedVoiceConcurrency(value, storage = null) {
+  const normalized = normalizeVoiceConcurrencyOption(value);
+  try {
+    const store = storage || (typeof window !== 'undefined' ? window.localStorage : null);
+    if (store && typeof store.setItem === 'function') {
+      store.setItem(VOICE_CONCURRENCY_STORAGE_KEY, String(normalized));
+    }
+  } catch (_) {
+    // Ignore storage errors (private browsing / quota exceeded)
+  }
+  return normalized;
+}
 
 export function resolveEpisodeConcurrency(stepType, options = {}) {
   const requested = options?.episodeConcurrency;
@@ -24,7 +61,7 @@ export function resolveEpisodeConcurrency(stepType, options = {}) {
     }
     const parsed = Number(requested);
     return Number.isFinite(parsed)
-      ? Math.max(1, Math.min(3, Math.floor(parsed)))
+      ? Math.max(1, Math.min(VOICE_MAX_EPISODE_CONCURRENCY, Math.floor(parsed)))
       : AUTOFIT_BATCH_EPISODE_CONCURRENCY;
   }
   if (stepType === 'voice') {
@@ -33,7 +70,7 @@ export function resolveEpisodeConcurrency(stepType, options = {}) {
     }
     const parsed = Number(requested);
     return Number.isFinite(parsed)
-      ? Math.max(1, Math.min(3, Math.floor(parsed)))
+      ? Math.max(1, Math.min(VOICE_MAX_EPISODE_CONCURRENCY, Math.floor(parsed)))
       : VOICE_BATCH_EPISODE_CONCURRENCY;
   }
   return 1;
@@ -172,9 +209,11 @@ export function createStepResult({
   jobId = null,
   reason = null,
   count = 0,
+  ...extra
 } = {}) {
   const isSuccess = status === STEP_STATUS.COMPLETED || status === STEP_STATUS.SKIPPED;
   return {
+    ...extra,
     success: isSuccess,
     status,
     completed: status === STEP_STATUS.COMPLETED,
@@ -191,6 +230,7 @@ export function createStepResult({
 }
 
 const TRANSIENT_RUNNER_ERROR_RE = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|429|500|502|503|504|timeout|timed out|temporarily unreachable|Failed to fetch|network|ended unexpectedly|temporarily interrupted/i;
+const EDGE_RATE_LIMIT_OR_503_RE = /\b429\b|\b503\b|TTS_RATE_LIMIT|TTS_BUSY|TTS_EMPTY_STREAM|too many requests|rate limit|service unavailable/i;
 const SYSTEMIC_BACKEND_DOWN_RE = /ECONNREFUSED|Failed to fetch|temporarily unreachable|NetworkError/i;
 
 export function isTransientRunnerError(errOrText) {
@@ -198,6 +238,21 @@ export function isTransientRunnerError(errOrText) {
     ? errOrText
     : String(errOrText?.message || errOrText || '');
   return Boolean(text && TRANSIENT_RUNNER_ERROR_RE.test(text));
+}
+
+export function isEdgeRateLimitOr503Error(errOrText) {
+  if (!errOrText) return false;
+  if (typeof errOrText === 'object') {
+    const status = Number(errOrText.status || errOrText.statusCode || 0);
+    const code = String(errOrText.code || errOrText.data?.code || '').toUpperCase();
+    if (status === 429 || status === 503 || code === 'TTS_RATE_LIMIT' || code === 'TTS_BUSY') {
+      return true;
+    }
+  }
+  const text = typeof errOrText === 'string'
+    ? errOrText
+    : String(errOrText?.message || errOrText?.error || errOrText || '');
+  return Boolean(text && EDGE_RATE_LIMIT_OR_503_RE.test(text));
 }
 
 export function isSystemicBackendDownError(errOrText) {
@@ -213,7 +268,7 @@ export function isSystemicBackendDownError(errOrText) {
  * - Returns `'continue_review'` when an episode returns REVIEW_NEEDED on steps that support continuing
  *   (`translate`, `repair`, `voice`, `autofit`).
  * - Returns `'continue_failed'` for recoverable Auto-Fit/Clean BGM errors or opted-in transient
- *   translation failures so remaining queued episodes can keep running.
+ *   translation/voice failures so remaining queued episodes can keep running.
  * - Returns `'halt_failed'` for fatal errors on other steps, or `'completed'` on success/skip.
  */
 export function resolveSequentialStepContinuation(stepType, stepResult, aborted = false, opts = {}) {
@@ -232,7 +287,7 @@ export function resolveSequentialStepContinuation(stepType, stepResult, aborted 
   ) {
     return 'continue_review';
   }
-  if (stepType === 'translate' && opts?.continueTransientFailure) {
+  if ((stepType === 'translate' || stepType === 'voice') && opts?.continueTransientFailure) {
     const consecutiveBackendDown = Number(opts?.consecutiveBackendDown || 0);
     return consecutiveBackendDown >= 3 ? 'halt_failed' : 'continue_failed';
   }

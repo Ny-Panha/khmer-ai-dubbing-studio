@@ -473,4 +473,38 @@ describe('Auto-Fit metadata during single-clip voice switching', () => {
     );
     assert.equal(manualWindow, null);
   });
+
+  it('skips empty textKh/textZh when reading repaired segments so voice switch hits VoiceBank instead of Non-regen', async () => {
+    const {
+      getSegmentKhmerText: feGetKhmer,
+      getSegmentChineseText: feGetChinese,
+    } = await import(
+      pathToFileURL(path.join(rootDir, 'frontend/src/utils/canonicalSchemas.js')).href
+    );
+    const {
+      getSegmentKhmerText: beGetKhmer,
+      getSegmentChineseText: beGetChinese,
+    } = require(path.join(rootDir, 'backend/models/segmentModel.js'));
+
+    const repairedSeg = {
+      id: 15,
+      textZh: '',
+      chineseText: '校花对林川也太好了',
+      textKh: '',
+      khmerText: 'បវរកញ្ញាថ្នាក់យើងល្អចំពោះ Lin Chuan ខ្លាំងណាស់។',
+      khmerTranslatedText: 'បវរកញ្ញាថ្នាក់យើងល្អចំពោះ Lin Chuan ខ្លាំងណាស់។',
+    };
+
+    assert.equal(feGetKhmer(repairedSeg), repairedSeg.khmerText);
+    assert.equal(beGetKhmer(repairedSeg), repairedSeg.khmerText);
+    assert.equal(feGetChinese(repairedSeg), repairedSeg.chineseText);
+    assert.equal(beGetChinese(repairedSeg), repairedSeg.chineseText);
+
+    const fs = require('node:fs');
+    const repairSrc = fs.readFileSync(
+      path.join(rootDir, 'backend/services/repairBrokenService.js'),
+      'utf8'
+    );
+    assert.match(repairSrc, /textKh:\s*cleanKhmer/);
+  });
 });

@@ -133,6 +133,11 @@
   --transition-normal: background-color 0.22s cubic-bezier(0.16, 1, 0.3, 1),
     border-color 0.22s cubic-bezier(0.16, 1, 0.3, 1),
     color 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  /* Z-Index Scale */
+  --z-modal: 100;
+  --z-popover: 140;
+  --z-confirm: 200;
+  --z-toast: 300;
 }
 
 /* Browser Surface Theming */
@@ -152,7 +157,7 @@ textarea {
   outline-offset: 2px;
 }
 
-/* Purposeful Reduced Motion Support (preserves state visibility without motion sickness) */
+/* Purposeful Reduced Motion Support (preserves subtle loading state visibility without motion sickness) */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -162,4 +167,13 @@ textarea {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+
+  .animate-spin {
+    animation: reducedMotionPulse 1.6s ease-in-out infinite !important;
+  }
+}
+
+@keyframes reducedMotionPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
 }

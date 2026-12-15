@@ -3,7 +3,7 @@
  * DragonDub AI Studio - Frontend Services
  */
 
-import { parseResponseJson } from './client.js';
+import { parseResponseJson, fetchInteractiveApi } from './client.js';
 
 const interactiveTtsInFlight = new Map();
 const INTERACTIVE_TTS_SAFETY_TIMEOUT_MS = 45000;
@@ -31,7 +31,7 @@ function requestInteractiveTts(payload, signal, timeoutMs = INTERACTIVE_TTS_SAFE
         controller.abort();
       }, effectiveTimeoutMs);
       try {
-        const res = await fetch('/api/generate-audio', {
+        const res = await fetchInteractiveApi('/api/generate-audio', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, signal: controller.signal,
         });
         const data = await parseResponseJson(res, 'Failed to generate single audio segment');
@@ -96,7 +96,7 @@ export async function fetchTtsVoices() {
  * @param {string} [params.speed='normal']
  */
 export async function previewVoiceApi({ text, voiceId = 'km-KH-PisethNeural', speed = 'normal' }) {
-  const res = await fetch('/api/tts/preview', {
+  const res = await fetchInteractiveApi('/api/tts/preview', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, voiceId, speed }),
@@ -123,6 +123,9 @@ export async function generateAudioApi(params) {
   const autoShortenOverflow = isObject && params.autoShortenOverflow !== undefined ? params.autoShortenOverflow : undefined;
   const disableAiAutoShorten = isObject && params.disableAiAutoShorten !== undefined ? Boolean(params.disableAiAutoShorten) : undefined;
   const isZeroGemini = isObject && params.isZeroGemini !== undefined ? Boolean(params.isZeroGemini) : undefined;
+  const episodeConcurrency = isObject && Number.isFinite(Number(params.episodeConcurrency)) && Number(params.episodeConcurrency) > 0
+    ? Math.floor(Number(params.episodeConcurrency))
+    : undefined;
   const signal = isObject ? params.signal : undefined;
 
   const res = await fetch('/api/generate-audio', {
@@ -141,6 +144,7 @@ export async function generateAudioApi(params) {
       autoShortenOverflow,
       disableAiAutoShorten,
       isZeroGemini,
+      ...(episodeConcurrency ? { episodeConcurrency } : {}),
     }),
   });
 
@@ -277,6 +281,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) onAbort();
   });
+  let data = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) throw cancelledError();
     const controller = new AbortController();
@@ -284,16 +289,18 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     const onExternalAbort = () => controller.abort();
     signal?.addEventListener('abort', onExternalAbort, { once: true });
     try {
-      res = await fetch('/api/generate-audio', {
+      res = await fetchInteractiveApi('/api/generate-audio', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: payload,
         signal: controller.signal,
       });
-      clearTimeout(timeoutId);
       if (res.status !== 502 && res.status !== 503) {
+        data = await parseResponseJson(res, 'Failed to generate single audio segment');
+        clearTimeout(timeoutId);
         break;
       }
+      clearTimeout(timeoutId);
     } catch (err) {
       clearTimeout(timeoutId);
       signal?.removeEventListener('abort', onExternalAbort);
@@ -326,13 +333,15 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     throw new Error('Failed to generate single audio segment: No response received from server');
   }
 
-  const data = await parseResponseJson(res, 'Failed to generate single audio segment');
+  if (!data) {
+    data = await parseResponseJson(res, 'Failed to generate single audio segment');
+  }
   if (signal?.aborted) throw cancelledError();
   return data.segment;
 }
 
 export async function updateSegmentSpeedApi({ seriesId, episodeId, segmentId, segmentUid, speed, metadataOnly = true }) {
-  const res = await fetch('/api/audio/segment-speed', {
+  const res = await fetchInteractiveApi('/api/audio/segment-speed', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ seriesId, episodeId, segmentId, segmentUid, speed, metadataOnly }),
@@ -390,7 +399,7 @@ export async function getSeparationStatusApi(videoPath, { seriesId = null, episo
  * Kill active AI Vocal Separation process
  */
 export async function killSeparationApi({ videoPath = '', jobId = '', seriesId = null, episodeId = null } = {}) {
-  const res = await fetch('/api/audio/separate-kill', {
+  const res = await fetchInteractiveApi('/api/audio/separate-kill', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ videoPath, jobId, seriesId, episodeId }),
@@ -452,4 +461,53 @@ export async function autoFitSpeechSpeedApi({
     }
   }
 }
+
+/**
+ * Scan original audio pitch (F0) per segment to classify boy/girl/uncertain.
+ * User-triggered only (never auto-run).
+ */
+export async function scanSpeakerGenderApi({
+  seriesId,
+  episodeId,
+  videoPath = null,
+  signal = null,
+} = {}) {
+  const res = await fetch('/api/audio/speaker-gender-scan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      seriesId,
+      episodeId,
+      ...(videoPath ? { videoPath } : {}),
+    }),
+    ...(signal ? { signal } : {}),
+  });
+  return await parseResponseJson(res, 'Failed to scan speaker gender');
+}
+
+/**
+ * Poll active speaker gender pitch scan progress for an episode.
+ */
+export async function getSpeakerGenderScanProgressApi({ seriesId, episodeId, signal = null } = {}) {
+  const params = new URLSearchParams();
+  if (seriesId) params.set('seriesId', seriesId);
+  if (episodeId) params.set('episodeId', episodeId);
+  const res = await fetch(`/api/audio/speaker-gender-scan/progress?${params.toString()}`, {
+    ...(signal ? { signal } : {}),
+  });
+  return await parseResponseJson(res, 'Failed to get speaker gender scan progress');
+}
+
+/**
+ * Stop an active speaker gender pitch scan immediately.
+ */
+export async function stopSpeakerGenderScanApi({ seriesId, episodeId } = {}) {
+  const res = await fetchInteractiveApi('/api/audio/speaker-gender-scan/stop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ seriesId, episodeId }),
+  });
+  return await parseResponseJson(res, 'Failed to stop speaker gender scan');
+}
+
 

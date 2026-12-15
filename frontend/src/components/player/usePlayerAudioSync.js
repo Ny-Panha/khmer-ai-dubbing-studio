@@ -149,9 +149,19 @@ export function usePlayerAudioSync({
   const cleanBgMakeupGainRef = useRef(1);
   cleanBgMakeupGainRef.current = cleanBgMakeupGain;
   const allowCleanBgm = !voiceSettings?.enableCustomBgm && !voiceSettings?.youtubeSafeAudio;
-  const cleanBgAudioUrl = allowCleanBgm
-    ? (bgmAudioUrl || (cleanBgAudio?.videoPath === videoRefName ? cleanBgAudio?.url : null))
+  const scopedBgmAudioUrl = (bgmAudioUrl && isAudioUrlForEpisodeScope(bgmAudioUrl, seriesId, episodeId))
+    ? bgmAudioUrl
     : null;
+  const scopedLocalCleanBg =
+    cleanBgAudio?.url &&
+    videoRefName &&
+    cleanBgAudio.videoPath === videoRefName &&
+    (!cleanBgAudio.seriesId || cleanBgAudio.seriesId === seriesId) &&
+    (!cleanBgAudio.episodeId || cleanBgAudio.episodeId === episodeId) &&
+    isAudioUrlForEpisodeScope(cleanBgAudio.url, seriesId, episodeId)
+      ? cleanBgAudio.url
+      : null;
+  const cleanBgAudioUrl = allowCleanBgm ? (scopedBgmAudioUrl || scopedLocalCleanBg) : null;
   const effectiveDemucsEnabled = Boolean(cleanBgAudioUrl);
 
   // Route HTMLAudioElement through a Web Audio GainNode + Peak Limiter for the 200% volume range.
@@ -1952,6 +1962,8 @@ export function usePlayerAudioSync({
   // Helper: Idempotent audio play to prevent promise rejection warnings & duplicate starts
   const safePlayNarration = (a) => {
     if (!a || !a.paused || isPlayPendingRef.current) return;
+    const rawAttrSrc = typeof a.getAttribute === 'function' ? a.getAttribute('src') : a.src;
+    if (!rawAttrSrc) return;
     const nowTime = currentTimeRef.current;
     if (a.duration && Number.isFinite(a.duration) && nowTime >= a.duration) return;
 
@@ -2019,7 +2031,7 @@ export function usePlayerAudioSync({
     }
 
     const a = narrationAudioRef.current;
-    if (!a || !fullAudioUrl || hasSegmentAudios) return;
+    if (!a || !narrationAudioSrc || hasSegmentAudios) return;
 
     if (canAdvance) {
       const targetTime = (v && Array.isArray(videoClips) && videoClips.length > 0)
@@ -2044,7 +2056,7 @@ export function usePlayerAudioSync({
       }
       a.playbackRate = v?.playbackRate || 1.0;
     }
-  }, [isPlaying, effectiveAudioBaked, audioGenerated, fullAudioUrl, hasSegmentAudios, videoClips, videoRef, cleanBgAudioUrl, voiceSettings?.enableDemucs, voiceSettings?.enableCustomBgm, voiceSettings?.customBgmUrl]);
+  }, [isPlaying, effectiveAudioBaked, audioGenerated, fullAudioUrl, narrationAudioSrc, hasSegmentAudios, videoClips, videoRef, cleanBgAudioUrl, voiceSettings?.enableDemucs, voiceSettings?.enableCustomBgm, voiceSettings?.customBgmUrl]);
 
   // Sync event hooks on video element (Robust 3-Tier Sync: 0-40ms lock, 40-450ms hysteresis nudge, >450ms seek)
   useEffect(() => {

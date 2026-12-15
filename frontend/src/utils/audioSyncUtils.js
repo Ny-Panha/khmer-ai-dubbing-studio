@@ -91,13 +91,31 @@ function selectVoiceMatchingAudioRef(segment, candidates) {
   if (!expectedVoiceId || !firstVoiceId || firstVoiceId === expectedVoiceId.toLowerCase()) {
     return candidates[0];
   }
-  return [segment?.audioPath, segment?.audioFile]
-    .find((value) => getGeneratedVoiceId(value) === expectedVoiceId.toLowerCase()) || null;
+  const expectedLower = expectedVoiceId.toLowerCase();
+  const directMatch = [segment?.audioPath, segment?.audioFile]
+    .find((value) => getGeneratedVoiceId(value) === expectedLower);
+  if (directMatch) return directMatch;
+
+  const verifiedVariant = Object.values(segment?.voiceAudioVariants || {}).find((item) =>
+    item?.provenanceVerified === true &&
+    String(item.voiceId || item.actualVoiceId || '').toLowerCase() === expectedLower
+  );
+  const variantRef = verifiedVariant?.audioUrl || verifiedVariant?.audioPath || verifiedVariant?.audioFile;
+  return variantRef && getGeneratedVoiceId(variantRef) === expectedLower ? variantRef : null;
 }
 
 function getCurrentVoiceVariantAudioRef(segment, audioRef) {
   const fileVoiceId = getGeneratedVoiceId(segment?.audioFileName);
-  if (!fileVoiceId || fileVoiceId === getGeneratedVoiceId(audioRef)) return null;
+  const activeRefVoiceId = getGeneratedVoiceId(audioRef);
+  if (!fileVoiceId || fileVoiceId === activeRefVoiceId) return null;
+  const expectedVoiceId = [segment?.voiceOverride, segment?.voiceId, segment?.khmerVoiceId, segment?.voice]
+    .find((value) => typeof value === 'string' && /^km-KH-[A-Za-z0-9]+Neural$/i.test(value.trim()));
+  // Never let a stale audioFileName override an active audioUrl that already matches
+  // the segment's current voiceId (e.g. instant cache-hit voice switch A -> B -> A),
+  // unless the active file itself is marked missing on disk.
+  if (!segment?.audioFileMissing && expectedVoiceId && activeRefVoiceId === expectedVoiceId.toLowerCase()) {
+    return null;
+  }
   const variant = Object.values(segment?.voiceAudioVariants || {}).find((item) =>
     item?.provenanceVerified === true &&
     String(item.voiceId || item.actualVoiceId || '').toLowerCase() === fileVoiceId

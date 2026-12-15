@@ -11,7 +11,12 @@ const {
 } = require("../../services/ttsService");
 const { reconcileCharacterVoices } = require("../../models/speakerRegistry");
 const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
-const { getSeriesMetadata, withSeriesMetadataLock, updateSeriesMetadata } = require("../../services/episodeService");
+const {
+  readSeriesManifestAsync,
+  readEpisodeMetadataAsync,
+  withSeriesMetadataLock,
+  updateEpisodeMetadataAsync,
+} = require("../../services/episodeService");
 const { getGeminiClient } = require("../../services/geminiService");
 const { getConfiguredTtsConcurrency } = require("../../services/ttsQueue");
 const {
@@ -37,11 +42,11 @@ const {
   persistFinalBatchAudioStatus,
 } = require("./ttsBatchPersistence");
 
-const ZERO_GEMINI_SOURCES = new Set(["chatgpt_srt_bridge", "imported_khmer_subtitles", "khmer_direct"]);
+const ZERO_GEMINI_SOURCES = new Set(["chatgpt_srt_bridge", "imported_khmer_subtitles", "khmer_direct", "csv_gender_import"]);
 
 function mapFastPathSegment(s, audioDir, uploadsRoot, rawBodyVoiceId) {
   if (shouldSkipNonSpeechTts(s)) return markNonSpeechSkipped(s);
-  const raw = getRawSegmentText(s);
+  const raw = String(getRawSegmentText(s) ?? "");
   if (!raw.trim() || s.ttsStatus === "empty_text" || isPlaceholderOrEmptyTtsText(raw)) {
     return { ...s, audioUrl: null, audioPath: null, audioFile: null, ttsStatus: "empty_text", audioGenerated: false, audioOutdated: true };
   }
@@ -67,10 +72,9 @@ async function persistFastPathFlagsIfNeeded(dirCtx, relAudioUrl, fullAudioPath) 
   if (!isEpisode || !cleanSeries || !cleanEpisode) return;
   try {
     const metaPath = path.join(getUploadsDir(), "projects", cleanSeries, "series.json");
-    await withSeriesMetadataLock(cleanSeries, () => {
+    await withSeriesMetadataLock(cleanSeries, async () => {
       if (!fs.existsSync(metaPath)) return;
-      updateSeriesMetadata(cleanSeries, (seriesMeta) => {
-        const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
+      await updateEpisodeMetadataAsync(cleanSeries, cleanEpisode, (targetEp) => {
         if (!targetEp || (targetEp.audioGenerated && targetEp.fullAudioUrl && !targetEp.audioOutdated)) return false;
         targetEp.audioGenerated = true;
         targetEp.audioOutdated = false;
@@ -78,10 +82,44 @@ async function persistFastPathFlagsIfNeeded(dirCtx, relAudioUrl, fullAudioPath) 
         targetEp.fullAudioPath = fullAudioPath;
         targetEp.hasAudio = true;
         return true;
-      });
+      }, { skipDiskHydration: true, skipNormalize: true });
     });
   } catch (_err) {
     // Non-fatal fast-path metadata sync
+  }
+}
+
+async function loadBatchSeriesContextAsync(cleanSeries, cleanEpisode) {
+  if (!cleanSeries) return { seriesMeta: null, seriesSpeakerMap: {} };
+  try {
+    const manifest = await readSeriesManifestAsync(cleanSeries);
+    if (!manifest) return { seriesMeta: null, seriesSpeakerMap: {} };
+    let seriesSpeakerMap = manifest.seriesSpeakerMap && typeof manifest.seriesSpeakerMap === "object"
+      ? manifest.seriesSpeakerMap
+      : {};
+    const seriesDataPath = path.join(getUploadsDir(), "projects", cleanSeries, "series-data.json");
+    try {
+      const rawSeriesData = await fs.promises.readFile(seriesDataPath, "utf8");
+      const parsedSeriesData = JSON.parse(rawSeriesData);
+      if (parsedSeriesData?.seriesSpeakerMap && typeof parsedSeriesData.seriesSpeakerMap === "object") {
+        seriesSpeakerMap = parsedSeriesData.seriesSpeakerMap;
+      }
+    } catch (err) {
+      if (err.code !== "ENOENT") {
+        console.warn("[TTS] series-data.json read notice:", err.message);
+      }
+    }
+    const targetEp = cleanEpisode
+      ? await readEpisodeMetadataAsync(cleanSeries, cleanEpisode, { skipDiskHydration: true, skipNormalize: true })
+      : null;
+    const seriesMeta = {
+      ...manifest,
+      seriesSpeakerMap,
+      episodes: targetEp ? [targetEp] : (manifest.episodes || []),
+    };
+    return { seriesMeta, seriesSpeakerMap };
+  } catch (_err) {
+    return { seriesMeta: null, seriesSpeakerMap: {} };
   }
 }
 
@@ -235,6 +273,7 @@ async function executeBatchSynthesisPipeline(params) {
   const batchTiming = { trimMs: 0, autoStretchMs: 0, sharedCacheHits: 0 };
   let updatedSegments = await generateBatchSegmentsAudio(segments, audioDir, {
     concurrency: reqBody.concurrency ?? getConfiguredTtsConcurrency(),
+    episodeConcurrency: reqBody.episodeConcurrency,
     autoStretch: ctx.autoStretch,
     maxSpeed: ctx.maxSpeed,
     speed: ctx.hasBodySpeed ? ctx.rawBodySpeed : undefined,
@@ -247,7 +286,7 @@ async function executeBatchSynthesisPipeline(params) {
     deferProgressCompletion: true,
     forceRegen: Boolean(ctx.forceRegen),
     bypassPhraseCache: reqBody.bypassPhraseCache === true,
-    forceVoice: reqBody.forceVoice !== false,
+    forceVoice: reqBody.forceVoice === true,
     _batchTiming: batchTiming,
   });
   const ttsBatchMs = Date.now() - ttsBatchStart;
@@ -270,7 +309,9 @@ async function executeBatchSynthesisPipeline(params) {
 
   const failedSegments = (updatedSegments || []).filter(isSpokenSegmentUnhealthy);
   const newlySynthesizedCount = (updatedSegments || []).filter((s) => s?._wasNewlySynthesized).length;
+  const rebuiltOutputCount = (updatedSegments || []).filter((s) => s?._wasNewlySynthesized || s?._rebuiltOutputFile).length;
   const reusedCount = (updatedSegments || []).filter((s) => s?.audioGenerated && !s._wasNewlySynthesized && !s._failed).length;
+  const bypassPhraseCache = reqBody.bypassPhraseCache === true;
 
   const persistStart = Date.now();
   await persistImmediateBatchSegments(dirCtx, updatedSegments, failedSegments.length > 0);
@@ -278,13 +319,14 @@ async function executeBatchSynthesisPipeline(params) {
   const awaitMasterSync = reqBody.awaitMasterSync === true || reqBody.syncMasterImmediately === true;
   const syncRes = awaitMasterSync
     ? await syncBatchMasterNarration({
-        updatedSegments, fullAudioPath, dirCtx, forceRegen: ctx.forceRegen,
+        updatedSegments, fullAudioPath, dirCtx, forceRegen: ctx.forceRegen, bypassPhraseCache, rebuiltOutputCount,
         hasAnyFailures: failedSegments.length > 0, newlySynthesizedCount, reusedCount, batchKey, totalCount: segments.length,
       })
     : scheduleBackgroundBatchMasterNarration({
-        updatedSegments, fullAudioPath, relAudioUrl: params.relAudioUrl, dirCtx, forceRegen: ctx.forceRegen,
+        updatedSegments, fullAudioPath, relAudioUrl: params.relAudioUrl, dirCtx, forceRegen: ctx.forceRegen, bypassPhraseCache, rebuiltOutputCount,
         hasAnyFailures: failedSegments.length > 0, newlySynthesizedCount, reusedCount, batchKey, totalCount: segments.length,
       });
+  const ttsTelemetry = updatedSegments?.telemetry || null;
   const phaseTiming = {
     ttsBatchMs,
     trimMs: batchTiming.trimMs,
@@ -293,6 +335,9 @@ async function executeBatchSynthesisPipeline(params) {
     autoShortenMs,
     persistMs,
     masterMergeMs: syncRes.masterAudioMergeMs || 0,
+    rateLimitDetected: Boolean(ttsTelemetry?.rateLimitDetected),
+    rateLimitStatus: ttsTelemetry?.rateLimitStatus || null,
+    rateLimitPauseUntil: ttsTelemetry?.rateLimitPauseUntil || 0,
   };
   console.log(`[TTS Batch Timing] ${cleanSeries}/${cleanEpisode || dirCtx.cleanName}: ttsBatch=${ttsBatchMs}ms (trim=${batchTiming.trimMs}ms, autoStretch=${batchTiming.autoStretchMs}ms, sharedCacheHits=${batchTiming.sharedCacheHits}), autoShorten=${autoShortenMs}ms, persist=${persistMs}ms, masterMerge=${phaseTiming.masterMergeMs}ms`);
   return { updatedSegments, failedSegments, newlySynthesizedCount, reusedCount, syncRes, phaseTiming };
@@ -310,6 +355,7 @@ function buildFinalBatchResponse(params) {
     speed,
     fullAudioUrl: masterExists ? relAudioUrl : null,
     fullAudioPath: masterExists ? fullAudioPath : null,
+    masterSyncPending: Boolean(syncRes?.backgroundPending),
     segments: updatedSegments,
     skippedEmptyCount: summary.skippedEmptyCount,
     skippedNonSpeechCount: summary.skippedNonSpeechCount,
@@ -332,6 +378,9 @@ function buildFinalBatchResponse(params) {
       skippedEmptyCount: summary.skippedEmptyCount,
       masterAudioSignature: syncRes.currentMasterSig,
       masterMergeSkipped: Boolean(syncRes.narrationSynced && syncRes.masterAudioMergeMs === 0),
+      rateLimitDetected: Boolean(params.phaseTiming?.rateLimitDetected),
+      rateLimitStatus: params.phaseTiming?.rateLimitStatus || null,
+      rateLimitPauseUntil: params.phaseTiming?.rateLimitPauseUntil || 0,
     },
   };
 }
@@ -380,8 +429,9 @@ async function handleBatchSegmentsTts(req, res, ctx) {
   const { inputSegments, rawBodyVoiceId, speed, forceRegen, dirCtx } = ctx;
   const { audioDir, cleanSeries, cleanEpisode, isEpisode } = dirCtx;
 
-  const seriesMeta = isEpisode && cleanSeries ? getSeriesMetadata(cleanSeries) : null;
-  const seriesSpeakerMap = seriesMeta?.seriesSpeakerMap || {};
+  const { seriesMeta, seriesSpeakerMap } = isEpisode && cleanSeries
+    ? await loadBatchSeriesContextAsync(cleanSeries, cleanEpisode)
+    : { seriesMeta: null, seriesSpeakerMap: {} };
   const segments = reconcileCharacterVoices(inputSegments, seriesSpeakerMap).segments;
   const { fullAudioPath, relAudioUrl } = resolveBatchPaths(dirCtx);
 
@@ -416,6 +466,7 @@ async function handleBatchSegmentsTts(req, res, ctx) {
     hasAnyFailures: result.failedSegments.length > 0,
     narrationSynced: result.syncRes.narrationSynced,
     currentMasterSig: result.syncRes.currentMasterSig,
+    backgroundPending: Boolean(result.syncRes.backgroundPending),
   });
 
   const summary = buildBatchSummaryPayload(result.updatedSegments, result.failedSegments);

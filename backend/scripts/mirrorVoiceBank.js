@@ -34,6 +34,7 @@ async function mirrorVoiceBank({ bankDir = process.env.TTS_VOICE_BANK_DIR || DEF
   let generated = 0;
   let skipped = 0;
 
+  const pendingPromises = [];
   for (const metadataPath of metadataFiles) {
     const sourceVoiceId = path.basename(path.dirname(metadataPath));
     const oppositeVoiceId = VOICE_PAIRS[sourceVoiceId];
@@ -47,25 +48,37 @@ async function mirrorVoiceBank({ bankDir = process.env.TTS_VOICE_BANK_DIR || DEF
       continue;
     }
     if (!metadata.text) continue;
-    const rate = !metadata.rate || metadata.rate === "default" ? "+0%" : metadata.rate;
+    if (metadata.skipAutoMirror === true) {
+      skipped++;
+      continue;
+    }
+    const rate = "+0%";
     const pitch = !metadata.pitch || metadata.pitch === "default" ? "+0Hz" : metadata.pitch;
     if (await getCachedPhrase(metadata.text, oppositeVoiceId, rate, pitch, { bankDir })) {
       skipped++;
       continue;
     }
 
-    try {
-      const saved = await queueVoiceBankMirror(metadata.text, sourceVoiceId, pitch, { rate, voiceBankDir: bankDir });
-      if (saved) {
-        generated++;
-        console.log(`[VoiceBank mirror] Created ${oppositeVoiceId}: ${metadata.text}`);
-      } else {
-        skipped++;
-      }
-    } catch (error) {
-      console.warn(`[VoiceBank mirror] Failed for ${metadata.text} (${oppositeVoiceId}): ${error.message}`);
+    const jobPromise = queueVoiceBankMirror(metadata.text, sourceVoiceId, pitch, { rate, voiceBankDir: bankDir })
+      .then((saved) => {
+        if (saved) {
+          generated++;
+        } else {
+          skipped++;
+        }
+      })
+      .catch((error) => {
+        console.warn(`[VoiceBank mirror] Failed for ${metadata.text} (${oppositeVoiceId}): ${error.message}`);
+      });
+    pendingPromises.push(jobPromise);
+
+    // Flush in bounded windows so memory stays low while keeping all 4 parallel mirror workers saturated
+    if (pendingPromises.length >= 16) {
+      await Promise.allSettled(pendingPromises.splice(0, pendingPromises.length));
     }
-    await new Promise((resolve) => setImmediate(resolve));
+  }
+  if (pendingPromises.length > 0) {
+    await Promise.allSettled(pendingPromises);
   }
 
   console.log(`[VoiceBank mirror] Generated=${generated}, already present=${skipped}`);

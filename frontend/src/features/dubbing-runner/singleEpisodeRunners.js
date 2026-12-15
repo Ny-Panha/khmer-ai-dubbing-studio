@@ -27,19 +27,53 @@ import {
   createStepResult,
 } from './dubbingExecutionAdapter';
 
-async function hydrateSingleEpisodeIfNeeded(ep, seriesId, { needVideo = false, needSegments = false } = {}) {
+function createTimedAbortSignal(parentSignal, timeoutMs) {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
+async function hydrateSingleEpisodeIfNeeded(ep, seriesId, { needVideo = false, needSegments = false, signal = null } = {}) {
   if (!ep || !seriesId || !ep.id) return ep;
   const hasVideoPath = Boolean(ep.video?.videoPath || ep.video?.videoUrl || ep.videoFile || ep.sourceVideoPath);
   const hasSegments = Array.isArray(ep.scriptData?.segments) && ep.scriptData.segments.length > 0;
-  const missingVideo = needVideo && (ep.hasVideo || ep.video) && !hasVideoPath;
+  const missingVideo = needVideo && !hasVideoPath;
   const missingSegments = needSegments && !hasSegments && (ep.isSummary || checkEpisodeHasScript(ep));
   if (!missingVideo && !missingSegments) return ep;
-  try {
-    const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(ep.id)}`);
-    if (!res.ok) return ep;
-    const data = await res.json();
-    if (data?.episode) return { ...data.episode, isSummary: false };
-  } catch (_) {}
+
+  const url = `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(ep.id)}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (signal?.aborted) break;
+    const timed = createTimedAbortSignal(signal, 10000);
+    try {
+      const res = await fetch(url, { signal: timed.signal });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.episode) return { ...data.episode, isSummary: false };
+      }
+    } catch (_) {
+      // Retry once on transient timeout/network hiccup
+    } finally {
+      timed.cleanup();
+    }
+    if (attempt === 0 && !signal?.aborted) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
   return ep;
 }
 
@@ -51,7 +85,7 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
   const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, isBatchRun = false } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
-  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true });
+  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true, signal });
   const norm = normalizeDubbingOptions(ep, 'translate', options, { activeSeries, seriesId: originSeriesId });
   const seriesId = norm.seriesId;
   const videoRef = norm.videoPath;
@@ -167,6 +201,18 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
     },
   }));
 
+  // If user clicked Stop while startGenerationJob POST was in flight, cancel backend job immediately
+  if (signal?.aborted) {
+    try {
+      await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ seriesId, episodeId: ep.id }),
+      });
+    } catch (_) {}
+    throw new Error('Translation aborted by user');
+  }
+
   // Poll until 100% completed on disk
   let lastLoggedProgress = -1;
   while (!signal?.aborted) {
@@ -202,7 +248,13 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
       }
       throw new Error('Translation aborted by user');
     }
-    const st = await getJobStatus(jobId, { seriesId, episodeId: ep.id, signal }).catch(() => null);
+    const pollTimed = createTimedAbortSignal(signal, 12000);
+    let st = null;
+    try {
+      st = await getJobStatus(jobId, { seriesId, episodeId: ep.id, signal: pollTimed.signal }).catch(() => null);
+    } finally {
+      pollTimed.cleanup();
+    }
     const curStatus = st?.status || st?.job?.status;
     const progress = Number(st?.progress || st?.job?.progress || 0);
     const stageMsg = st?.stageMessage || st?.job?.stageMessage || '';
@@ -461,6 +513,17 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
     const pollIntervalMs = Number(options?.pollIntervalMs) > 0 ? Number(options.pollIntervalMs) : 1500;
     let lastLoggedRepair = -1;
 
+    if (signal?.aborted) {
+      try {
+        await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ seriesId, episodeId: ep.id }),
+        });
+      } catch (_) {}
+      return createStepResult({ status: STEP_STATUS.CANCELLED, jobId, reason: 'aborted' });
+    }
+
     while (!signal?.aborted) {
       await new Promise((resolve) => {
         if (signal?.aborted) return resolve();
@@ -508,7 +571,13 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
         return createStepResult({ status: STEP_STATUS.CANCELLED, jobId, reason: 'aborted' });
       }
 
-      const statusRes = await getJobStatus(jobId, { seriesId, episodeId: ep.id, signal }).catch(() => null);
+      const repairPollTimed = createTimedAbortSignal(signal, 12000);
+      let statusRes = null;
+      try {
+        statusRes = await getJobStatus(jobId, { seriesId, episodeId: ep.id, signal: repairPollTimed.signal }).catch(() => null);
+      } finally {
+        repairPollTimed.cleanup();
+      }
       if (!statusRes) continue;
 
       const curStatus = statusRes?.status || statusRes?.job?.status;
@@ -669,6 +738,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     markEpisodeActive,
     markEpisodeInactive,
     isBatchRun = false,
+    onRateLimitDetected = null,
   } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const norm = normalizeDubbingOptions(ep, 'voice', options, { activeSeries, seriesId: originSeriesId });
@@ -784,6 +854,16 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     poll: pollTtsProgress,
     onProgress: (pData) => {
       if (pData) {
+        if (pData.rateLimited || (Number(pData.rateLimitPauseUntil) > Date.now())) {
+          try {
+            onRateLimitDetected?.({
+              status: pData.rateLimitStatus || 429,
+              pauseUntil: Number(pData.rateLimitPauseUntil) || (Date.now() + 30000),
+              pauseMs: 30000,
+              episodeId: ep.id,
+            });
+          } catch (_) {}
+        }
         const cur = Math.max(lastReportedCurrent, pData.current || 0);
         const tot = pData.total || segments.length;
         const rawPct = pData.status === 'completed'
@@ -850,6 +930,9 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
       videoId,
       speakerMap,
       forceRegen: norm.forceRegen,
+      ...(Number.isFinite(Number(options?.episodeConcurrency)) && Number(options?.episodeConcurrency) > 0
+        ? { episodeConcurrency: Math.floor(Number(options.episodeConcurrency)) }
+        : {}),
       ...(isZeroGeminiTts ? { disableAiAutoShorten: true, isZeroGemini: true } : {}),
       signal,
     });
@@ -858,6 +941,16 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   }
 
   const isTtsSuccess = Boolean(ttsRes?.success || ttsRes?.alreadyCompleted);
+  if (ttsRes?.telemetry?.rateLimitDetected) {
+    try {
+      onRateLimitDetected?.({
+        status: ttsRes.telemetry.rateLimitStatus || 429,
+        pauseUntil: Number(ttsRes.telemetry.rateLimitPauseUntil) || (Date.now() + 30000),
+        pauseMs: 30000,
+        episodeId: ep.id,
+      });
+    } catch (_) {}
+  }
   if (!isTtsSuccess) {
     const errDetail = ttsRes?.error || 'TTS Generation failed';
     setRunnerLiveStats((prev) => ({
@@ -876,23 +969,36 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     throw new Error(errDetail);
   }
 
-  // Sync timeline audio tracks with returned updated segments (persists successful clips even on partial fail)
+  // Sync timeline audio tracks ONLY if backend /api/generate-audio did not already sync or schedule master narration.
+  // In batch runs, /api/generate-audio persists segments and runs bounded (max 2) background FFmpeg master merge;
+  // awaiting /api/sync-audio here for 6 concurrent episodes spawns 6 simultaneous heavy FFmpeg merges and stalls the queue at 100%.
   const finalSegments = Array.isArray(ttsRes?.segments) && ttsRes.segments.length > 0
     ? ttsRes.segments
     : segments;
-  try {
-    if (typeof syncTimelineAudioApi === 'function') {
-      await syncTimelineAudioApi(finalSegments, ep.title || `EP${ep.episodeNumber || ep.id}`, videoId, ep.id, seriesId);
-    }
-  } catch (_) {}
+  const backendHandledMasterSync = Boolean(
+    isBatchRun ||
+    ttsRes?.alreadyCompleted ||
+    ttsRes?.masterSyncPending ||
+    ttsRes?.fullAudioUrl
+  );
+  if (!backendHandledMasterSync) {
+    try {
+      if (typeof syncTimelineAudioApi === 'function') {
+        await syncTimelineAudioApi(finalSegments, ep.title || `EP${ep.episodeNumber || ep.id}`, videoId, ep.id, seriesId);
+      }
+    } catch (_) {}
+  }
 
   const failedCount = Number(ttsRes?.failedCount || 0);
   if (typeof patchEpisode === 'function') {
     try {
       patchEpisode(ep.id, {
         scriptData: { segments: finalSegments, updatedAt: Date.now() },
-        ...(ttsRes?.fullAudioUrl ? { fullAudioUrl: ttsRes.fullAudioUrl, hasAudio: failedCount === 0 } : {}),
+        ...(ttsRes?.fullAudioUrl ? { fullAudioUrl: ttsRes.fullAudioUrl } : {}),
         ...(ttsRes?.fullAudioPath ? { fullAudioPath: ttsRes.fullAudioPath } : {}),
+        ...(failedCount === 0 && (ttsRes?.fullAudioUrl || ttsRes?.masterSyncPending || Number(ttsRes?.validCount || 0) > 0)
+          ? { hasAudio: true }
+          : {}),
         audioGenerated: failedCount === 0,
         audioOutdated: failedCount > 0,
       }, { syncWorkspace: true });
@@ -1156,7 +1262,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   const { activeSeries, seriesId: originSeriesId, refreshSeries, patchEpisode, refreshEpisode, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, isBatchRun = false } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
-  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true });
+  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needVideo: true, signal });
   const norm = normalizeDubbingOptions(ep, 'clean_bgm', options, { activeSeries, seriesId: originSeriesId });
   const seriesId = norm.seriesId;
   const videoRef = norm.videoPath;
@@ -1171,6 +1277,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_demucs' });
   }
   let sepJobId = `sep_${ep.id}_${separationPreset}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  try { ctx.updateTrackedJob?.({ videoRef, jobId: sepJobId }); } catch (_) {}
   let adoptedActiveJob = false;
   let adoptedFromGlobal = false;
   let adoptedJobIdKnown = true;
@@ -1448,7 +1555,10 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   try {
     sepRes = await triggerSeparateAudioWithLiveProgress();
   } catch (err) {
-    if (signal?.aborted) throw err;
+    if (signal?.aborted) {
+      await killSeparationApi({ videoPath: videoRef, jobId: sepJobId, seriesId, episodeId: ep.id }).catch(() => {});
+      throw err;
+    }
     const isFatal = /memory|alloc_cpu|DefaultCPUAllocator|refused|code 1/i.test(String(err?.message || ''));
     if (isFatal) throw err;
     if (isSeparationConflictError(err)) {
@@ -1596,7 +1706,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
   if (sepRes.separationPreset && sepRes.separationPreset !== separationPreset) {
     throw new Error(`Separation preset mismatch: expected "${separationPreset}" but got "${sepRes.separationPreset}"`);
   }
-  if (sepRes.jobId && sepRes.jobId !== sepJobId) {
+  if (norm.force && sepRes.jobId && sepRes.jobId !== sepJobId) {
     throw new Error(`Separation job mismatch: expected "${sepJobId}" but got "${sepRes.jobId}"`);
   }
   if (typeof patchEpisode === 'function') {
@@ -1811,7 +1921,7 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
   const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, refreshSeries, patchEpisode, refreshEpisode, isBatchRun = false } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
-  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needSegments: true });
+  ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, { needSegments: true, signal });
   const norm = normalizeDubbingOptions(ep, 'translate', options, { activeSeries, seriesId: originSeriesId });
   const seriesId = norm.seriesId;
   const epId = ep.id;

@@ -467,6 +467,36 @@ function isPlaceholderSpeakerName(str = "") {
 /**
  * Generic/episodic crowd or numbered descriptors that must NEVER pollute cross-episode seriesSpeakerMap.
  */
+const GENERIC_ROLE_SPEAKER_NAME_PATTERNS = [
+  /^(?:តួអង្គ|តួ|តួស្រី|តួប្រុស|តួឯកស្រី|តួឯកប្រុស|តួរងស្រី|តួរងប្រុស)(?:វ័យក្មេង|ចំណាស់|តូច|ធំ)?(?:\s*(?:ទី)?\s*[\d១២៣៤៥៦៧៨៩០]+)?$/u,
+  /^(?:អ្នករៀបរាប់|អ្នកសម្រាយរឿង|អ្នកនិទាន|ពិធីករ|ប្រព័ន្ធ(?:\s*ai|ជំនួយ|ណែនាំ|សំឡេង)?)$/iu,
+  /^(?:អ្នកបម្រើ|អង្គរក្ស|កងការពារ|ទាហាន|អ្នកភូមិ|អ្នកទស្សនា|អ្នកគាំទ្រ|ជំនួយការ|មន្ត្រី|អ្នកលេង|អ៊ំស្រី|អ៊ំប្រុស|មនុស្សប្រុស|មនុស្សស្រី|នារី|ស្ត្រី|បុរស|ក្មេងប្រុស|ក្មេងស្រី|បុរសចំណាស់|យាយចាស់|តាចាស់|មនុស្សម្នាក់|អនាមិក|សំឡេងអនាមិក)(?:\s*(?:ទី)?\s*[\d១២៣៤៥៦៧៨៩០]+)?$/u,
+  /^(?:unknown|speaker|default(?:\s+speaker)?|narrator|system|ai\s*system|announcer|crowd|male|female|man|woman|boy|girl|servant|guard|soldier|villager)(?:[\s_-]*\d+)?$/i,
+  /^(?:男子|女子|路人|旁白|女鬼|男鬼|老头|老太太|观众|网友|村民|系统|系统提示)\d*$/u,
+];
+
+const GENERIC_ROLE_SPEAKER_ID_PATTERNS = [
+  /^spk_(?:ocr|review|generic|unknown)_\d+$/i,
+  /^spk_\d+$/i,
+  /^(?:spk|char)_unnamed_/i,
+  /^spk_narrator$/i,
+  /^spk_(?:male|female)_(?:តួប្រុស|តួស្រី|តួឯកប្រុស|តួឯកស្រី|តួរងប្រុស|តួរងស្រី)(?:វ័យក្មេង|ចំណាស់)?(?:$|_|[\d១២៣៤៥៦៧៨៩០])/u,
+  /^spk_(?:male|female)_(?:អ្នកបម្រើ|អង្គរក្ស|អ៊ំស្រី|អ៊ំប្រុស|មនុស្សប្រុស|មនុស្សស្រី)(?:$|_|[\d១២៣៤៥៦៧៨៩០])/u,
+];
+
+/**
+ * Returns true for generic/role/unnamed speaker labels that must NEVER be globally
+ * voice-locked across episodes in series.glossary.characters or seriesSpeakerMap.
+ */
+function isNonRecurringSpeakerRole(name = "", id = "") {
+  const nm = String(name || "").trim().toLowerCase();
+  const sid = String(id || "").trim().toLowerCase();
+  if (!nm && !sid) return true;
+  if (sid && GENERIC_ROLE_SPEAKER_ID_PATTERNS.some((re) => re.test(sid))) return true;
+  if (!nm) return true;
+  return GENERIC_ROLE_SPEAKER_NAME_PATTERNS.some((re) => re.test(nm));
+}
+
 function isEpisodicRoleSpeakerName(str = "") {
   const s = String(str || "").trim().toLowerCase();
   if (!s) return false;
@@ -1315,4 +1345,5 @@ module.exports = {
   buildSpeakerRegistry,
   applySpeakerVoiceToSegments,
   isEpisodicRoleSpeakerName,
+  isNonRecurringSpeakerRole,
 };

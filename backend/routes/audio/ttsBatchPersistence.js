@@ -6,7 +6,7 @@ const {
 } = require("../../services/ttsService");
 const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText } = require("../../utils/translationQuality");
 const { createSynchronizedNarrationAudio, parseTimeToSec } = require("../../services/ffmpegService");
-const { withSeriesMetadataLock, updateSeriesMetadata } = require("../../services/episodeService");
+const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
 const {
   getUploadsDir,
   activeBatchStages,
@@ -44,10 +44,9 @@ async function persistImmediateBatchSegments(dirCtx, updatedSegments, hasAnyFail
   if (!isEpisode || !cleanSeries || !cleanEpisode) return;
   try {
     const metaPath = path.join(getUploadsDir(), "projects", cleanSeries, "series.json");
-    await withSeriesMetadataLock(cleanSeries, () => {
+    await withSeriesMetadataLock(cleanSeries, async () => {
       if (!fs.existsSync(metaPath)) return;
-      updateSeriesMetadata(cleanSeries, (seriesMeta) => {
-        const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
+      await updateEpisodeMetadataAsync(cleanSeries, cleanEpisode, (targetEp) => {
         if (!targetEp) return false;
         if (!targetEp.scriptData) targetEp.scriptData = {};
         if (Array.isArray(targetEp.scriptData.segments) && targetEp.scriptData.segments.length > updatedSegments.length) {
@@ -65,7 +64,7 @@ async function persistImmediateBatchSegments(dirCtx, updatedSegments, hasAnyFail
         invalidateEpisodeRenderCache(targetEp);
         console.log(`[TTS] Immediately persisted ${targetEp.scriptData.segments.length} segments with audio to series.json for episode ${cleanEpisode}`);
         return true;
-      });
+      }, { skipDiskHydration: true, skipNormalize: true });
     });
   } catch (saveErr) {
     console.warn("[TTS] Error saving updated segments to series.json:", saveErr.message);
@@ -80,7 +79,41 @@ function isSegmentReadyForMasterSync(s) {
 
 const pendingBatchMasterSyncs = new Map();
 const latestQueuedMasterSyncToken = new Map();
+const MAX_GLOBAL_BACKGROUND_MASTER_SYNCS = Math.max(
+  1,
+  Math.min(3, Number(process.env.MASTER_SYNC_CONCURRENCY) || 2)
+);
+let activeBackgroundMasterSyncs = 0;
+const backgroundMasterSyncWaiters = [];
 let masterSyncSeq = 0;
+
+function acquireBackgroundMasterSyncSlot() {
+  if (activeBackgroundMasterSyncs < MAX_GLOBAL_BACKGROUND_MASTER_SYNCS) {
+    activeBackgroundMasterSyncs += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    backgroundMasterSyncWaiters.push(resolve);
+  });
+}
+
+function releaseBackgroundMasterSyncSlot() {
+  const next = backgroundMasterSyncWaiters.shift();
+  if (next) {
+    next();
+    return;
+  }
+  activeBackgroundMasterSyncs = Math.max(0, activeBackgroundMasterSyncs - 1);
+}
+
+async function runWithGlobalMasterSyncSlot(taskFn) {
+  await acquireBackgroundMasterSyncSlot();
+  try {
+    return await taskFn();
+  } finally {
+    releaseBackgroundMasterSyncSlot();
+  }
+}
 
 function buildBatchMasterSyncKey(seriesId, episodeId) {
   return `${String(seriesId || "default")}:${String(episodeId || "single")}`;
@@ -107,7 +140,15 @@ function enqueueBackgroundMasterSync(seriesId, episodeId, taskFn) {
       if (latestQueuedMasterSyncToken.get(key) !== myToken) {
         return;
       }
-      await taskFn();
+      await acquireBackgroundMasterSyncSlot();
+      try {
+        if (latestQueuedMasterSyncToken.get(key) !== myToken) {
+          return;
+        }
+        await taskFn();
+      } finally {
+        releaseBackgroundMasterSyncSlot();
+      }
     })
     .finally(() => {
       if (pendingBatchMasterSyncs.get(key) === bgPromise) {
@@ -122,7 +163,7 @@ function enqueueBackgroundMasterSync(seriesId, episodeId, taskFn) {
 }
 
 function scheduleBackgroundBatchMasterNarration(params) {
-  const { updatedSegments, fullAudioPath, relAudioUrl, dirCtx, forceRegen, hasAnyFailures, newlySynthesizedCount, reusedCount } = params;
+  const { updatedSegments, fullAudioPath, relAudioUrl, dirCtx, forceRegen, bypassPhraseCache = false, rebuiltOutputCount = 0, hasAnyFailures, newlySynthesizedCount, reusedCount } = params;
   const { cleanSeries, cleanEpisode, isEpisode } = dirCtx;
   const syncSegments = updatedSegments.filter(isSegmentReadyForMasterSync).map((s, idx) => ({
     ...s,
@@ -133,7 +174,15 @@ function scheduleBackgroundBatchMasterNarration(params) {
   const recordedMasterSig = readRecordedMasterSignature(fullAudioPath, isEpisode, cleanSeries, cleanEpisode);
   const isMasterSigValid = Boolean(currentMasterSig && recordedMasterSig === currentMasterSig);
 
-  if (!forceRegen && !hasAnyFailures && newlySynthesizedCount === 0 && fs.existsSync(fullAudioPath) && fs.statSync(fullAudioPath).size > 1000 && isMasterSigValid) {
+  const canSkipRedundantMasterMerge =
+    !hasAnyFailures &&
+    newlySynthesizedCount === 0 &&
+    (!forceRegen || (!bypassPhraseCache && rebuiltOutputCount === 0)) &&
+    fs.existsSync(fullAudioPath) &&
+    fs.statSync(fullAudioPath).size > 1000 &&
+    isMasterSigValid;
+
+  if (canSkipRedundantMasterMerge) {
     console.log(`[TTS] ⚡ Master Audio Signature matched (${currentMasterSig.substring(0, 8)}) and all ${reusedCount} clips verified. Skipping redundant master audio merge.`);
     return { narrationSynced: true, masterAudioMergeMs: 0, currentMasterSig, backgroundPending: false };
   }
@@ -166,7 +215,7 @@ function scheduleBackgroundBatchMasterNarration(params) {
 }
 
 async function syncBatchMasterNarration(params) {
-  const { updatedSegments, fullAudioPath, dirCtx, forceRegen, hasAnyFailures, newlySynthesizedCount, reusedCount, batchKey, totalCount } = params;
+  const { updatedSegments, fullAudioPath, dirCtx, forceRegen, bypassPhraseCache = false, rebuiltOutputCount = 0, hasAnyFailures, newlySynthesizedCount, reusedCount, batchKey, totalCount } = params;
   const { cleanSeries, cleanEpisode, isEpisode } = dirCtx;
   const syncSegments = updatedSegments.filter(isSegmentReadyForMasterSync).map((s, idx) => ({
     ...s,
@@ -177,7 +226,15 @@ async function syncBatchMasterNarration(params) {
   const recordedMasterSig = readRecordedMasterSignature(fullAudioPath, isEpisode, cleanSeries, cleanEpisode);
   const isMasterSigValid = Boolean(currentMasterSig && recordedMasterSig === currentMasterSig);
 
-  if (!forceRegen && !hasAnyFailures && newlySynthesizedCount === 0 && fs.existsSync(fullAudioPath) && fs.statSync(fullAudioPath).size > 1000 && isMasterSigValid) {
+  const canSkipRedundantMasterMerge =
+    !hasAnyFailures &&
+    newlySynthesizedCount === 0 &&
+    (!forceRegen || (!bypassPhraseCache && rebuiltOutputCount === 0)) &&
+    fs.existsSync(fullAudioPath) &&
+    fs.statSync(fullAudioPath).size > 1000 &&
+    isMasterSigValid;
+
+  if (canSkipRedundantMasterMerge) {
     console.log(`[TTS] ⚡ Master Audio Signature matched (${currentMasterSig.substring(0, 8)}) and all ${reusedCount} clips verified. Skipping redundant master audio merge.`);
     return { narrationSynced: true, masterAudioMergeMs: 0, currentMasterSig };
   }
@@ -224,23 +281,32 @@ function isSpokenSegmentUnhealthy(s) {
 function mergeUpdatedSegmentsIntoEpisode(targetEp, updatedSegments) {
   if (!Array.isArray(updatedSegments) || updatedSegments.length === 0) return;
   if (!Array.isArray(targetEp.scriptData?.segments)) return;
-  const segMap = new Map(updatedSegments.map((s) => [String(s.id), s]));
+  const segKey = (s) => String(s?.id ?? s?.segmentId ?? s?.index);
+  const segMap = new Map(updatedSegments.map((s) => [segKey(s), s]));
   targetEp.scriptData.segments = targetEp.scriptData.segments.map((s) => {
-    const fresh = segMap.get(String(s.id));
+    const fresh = segMap.get(segKey(s));
     return fresh ? { ...s, ...fresh } : s;
   });
 }
 
 function applyFinalBatchMetadataToEpisode(targetEp, updatedSegments, fullAudioPath, relAudioUrl, params) {
-  const { hasAnyFailures, narrationSynced, currentMasterSig, skipSegmentMerge = false } = params;
+  const { hasAnyFailures, narrationSynced, currentMasterSig, skipSegmentMerge = false, backgroundPending = false } = params;
   if (!skipSegmentMerge) {
     mergeUpdatedSegmentsIntoEpisode(targetEp, updatedSegments);
   }
   targetEp.audioGenerated = !hasAnyFailures && updatedSegments.some((s) => s.audioGenerated);
-  targetEp.hasAudio = fs.existsSync(fullAudioPath);
-  if (targetEp.hasAudio) {
-    targetEp.fullAudioUrl = relAudioUrl;
-    targetEp.fullAudioPath = fullAudioPath;
+  if (backgroundPending) {
+    // Background FFmpeg master merge is still running; preserve segment-level audio availability
+    // and avoid publishing a stale pre-merge fullAudioUrl or flipping hasAudio back to false.
+    targetEp.hasAudio = Boolean(
+      targetEp.hasAudio || updatedSegments.some((s) => s.audioPath && fs.existsSync(s.audioPath))
+    );
+  } else {
+    targetEp.hasAudio = fs.existsSync(fullAudioPath);
+    if (targetEp.hasAudio) {
+      targetEp.fullAudioUrl = relAudioUrl;
+      targetEp.fullAudioPath = fullAudioPath;
+    }
   }
   if (narrationSynced && currentMasterSig) targetEp.masterAudioSignature = currentMasterSig;
   const hasRemainingOutdated = Array.isArray(targetEp.scriptData?.segments) &&
@@ -261,15 +327,14 @@ async function persistFinalBatchAudioStatus(dirCtx, updatedSegments, fullAudioPa
 
   try {
     const metaPath = path.join(getUploadsDir(), "projects", cleanSeries, "series.json");
-    await withSeriesMetadataLock(cleanSeries, () => {
+    await withSeriesMetadataLock(cleanSeries, async () => {
       if (!fs.existsSync(metaPath)) return;
-      updateSeriesMetadata(cleanSeries, (seriesMeta) => {
-        const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(cleanEpisode));
+      await updateEpisodeMetadataAsync(cleanSeries, cleanEpisode, (targetEp) => {
         if (!targetEp) return false;
         applyFinalBatchMetadataToEpisode(targetEp, updatedSegments, fullAudioPath, relAudioUrl, params);
         console.log(`[TTS] Auto-persisted audioGenerated=${targetEp.audioGenerated} (audioOutdated=${Boolean(targetEp.audioOutdated)}) in series.json for episode ${cleanEpisode}`);
         return true;
-      });
+      }, { skipDiskHydration: true, skipNormalize: true });
     });
   } catch (saveErr) {
     console.warn("[TTS] Could not persist audio status in series.json:", saveErr.message);
@@ -283,6 +348,8 @@ module.exports = {
   syncBatchMasterNarration,
   scheduleBackgroundBatchMasterNarration,
   enqueueBackgroundMasterSync,
+  runWithGlobalMasterSyncSlot,
+  MAX_GLOBAL_BACKGROUND_MASTER_SYNCS,
   awaitPendingBatchMasterSync,
   isSpokenSegmentUnhealthy,
   persistFinalBatchAudioStatus,

@@ -94,7 +94,7 @@ export const SMART_PROMPT_CHIPS = [
 export const DEFAULT_BATCH_PRESET_IDS = Object.freeze(['auto_face_gender', 'strict_lipsync']);
 
 export const DEFAULT_BATCH_DIRECTION =
-  'កំណត់ភេទតួអង្គតាមមុខមាត់ក្នុងវីដេអូ និងវេនសន្ទនា (Auto Face Gender & Turn-Taking) • បកប្រែឃ្លាខ្លីណែន ត្រូវចังหวាក់មាត់ 100% (<= 5.5 ព្យាង្គ/វិនាទី ដោយអត្ថន័យពេញ)';
+  'កំណត់ភេទតួអង្គតាមមុខមាត់ក្នុងវីដេអូ និងវេនសន្ទនា (Auto Face Gender & Turn-Taking) • បកប្រែឃ្លាខ្លីណែន ត្រូវចង្វាក់មាត់ 100% (<= 5.5 ព្យាង្គ/វិនាទី ដោយអត្ថន័យពេញ)';
 
 /**
  * Normalize drama genre string to standard supported ID
@@ -217,7 +217,8 @@ export function parseDirectionPrompt(rawString = '') {
   }
 
   const foundIds = [];
-  let remaining = str;
+  // Auto-heal legacy Thai character typo ('ចังหวាក់' -> 'ចង្វាក់') in old saved prompts
+  let remaining = str.replace(/ចังหวាក់/g, 'ចង្វាក់');
 
   // Check known presets by exact promptText
   for (const chip of SMART_PROMPT_CHIPS) {

@@ -201,11 +201,14 @@ async function enrichAndIdentifySpeakers({
   onSpeakerLog = null,
   logContext = 'Pipeline',
   trackRunningMap = false,
+  enableVisualSpeakerId = false,
 }) {
   let updatedCues = cues;
   let speakerIdentificationCalls = 0;
   let speakerIdentificationStats = null;
   let nextSeriesSpeakerMap = seriesSpeakerMap;
+  let acousticMs = 0;
+  let speakerIdMs = 0;
   const f0Start = Date.now();
 
   if (!videoPath || !Array.isArray(updatedCues) || updatedCues.length === 0) {
@@ -214,15 +217,40 @@ async function enrichAndIdentifySpeakers({
       speakerIdentificationCalls,
       speakerIdentificationStats,
       runningSeriesSpeakerMap: nextSeriesSpeakerMap,
+      acousticMs: 0,
+      speakerIdMs: 0,
+      f0DurationMs: 0,
+    };
+  }
+
+  // Script Fast skips slow Gemini Vision face/mouth SpeakerID (22-78s, 3-8 API calls)
+  // and never auto-runs gender scan — users trigger the dedicated "Scan boy/girl" F0 button instead.
+  if (effectiveMode === GENERATION_MODES.FAST_OCR && !enableVisualSpeakerId) {
+    console.log(`[${logContext}] ⚡ Script Fast: skipped visual SpeakerID & auto pitch scan (0 Gemini calls; use 'Scan boy/girl' button when needed).`);
+    if (typeof onSpeakerLog === 'function') {
+      try {
+        onSpeakerLog('⚡ រំលង SpeakerID មើលមុខ/មាត់ (ប្រើប៊ូតុង Scan boy/girl វាស់ Hz ជំនួស)');
+      } catch (_) {}
+    }
+    return {
+      cues: updatedCues,
+      speakerIdentificationCalls: 0,
+      speakerIdentificationStats: { skipped: true, reason: 'fast_ocr_use_pitch_scan_button' },
+      runningSeriesSpeakerMap: nextSeriesSpeakerMap,
+      acousticMs: 0,
+      speakerIdMs: 0,
       f0DurationMs: 0,
     };
   }
 
   try {
+    const pitchStart = Date.now();
     const pitchOpts = durationSec > 0 ? { startOffsetSec, durationSec, signal } : { signal };
     await enrichCuesWithAcousticPitch(videoPath, updatedCues, pitchOpts);
+    acousticMs = Date.now() - pitchStart;
 
     if (effectiveMode !== GENERATION_MODES.MODE_B_RECAP) {
+      const spkStart = Date.now();
       const spkRes = await identifySpeakersForCues({
         cues: updatedCues,
         videoPath,
@@ -240,6 +268,7 @@ async function enrichAndIdentifySpeakers({
         signal,
         ...(typeof onSpeakerLog === 'function' ? { onLog: onSpeakerLog } : {}),
       });
+      speakerIdMs = Date.now() - spkStart;
       if (Array.isArray(spkRes?.cues) && spkRes.cues.length === updatedCues.length) {
         updatedCues = spkRes.cues;
         speakerIdentificationCalls = Number(spkRes.geminiCallsCount || 0);
@@ -262,7 +291,7 @@ async function enrichAndIdentifySpeakers({
       const avgF0 = voicedCues.length > 0
         ? Math.round(voicedCues.reduce((acc, c) => acc + c.acousticF0, 0) / voicedCues.length)
         : 0;
-      console.log(`[${logContext}] 🎙️ Fast OCR Acoustic F0 Pitch: Male=${maleCount} cues, Female=${femaleCount} cues (avg F0: ${avgF0}Hz)`);
+      console.log(`[${logContext}] 🎙️ Script Fast Acoustic F0 Pitch: Male=${maleCount} cues, Female=${femaleCount} cues (avg F0: ${avgF0}Hz)`);
     }
   } catch (err) {
     if (err?.name === 'AbortError' || signal?.aborted) throw err;
@@ -274,6 +303,8 @@ async function enrichAndIdentifySpeakers({
     speakerIdentificationCalls,
     speakerIdentificationStats,
     runningSeriesSpeakerMap: nextSeriesSpeakerMap,
+    acousticMs,
+    speakerIdMs,
     f0DurationMs: Date.now() - f0Start,
   };
 }
@@ -351,7 +382,9 @@ async function finalizeOcrOnlySrtPipeline({
       verifiedChineseSrtPath,
       fileHash: ingestResult.fileHash,
       durationSec,
-      ...(totalChunks != null ? { totalChunks } : { totalTimeMs }),
+      totalTimeMs,
+      ...(totalChunks != null ? { totalChunks } : {}),
+      step1Timing,
       completedAt: Date.now(),
       ...(fillMissingReport ? { fillMissingReport } : {}),
       ...(pipelinePerformance ? { pipelinePerformance } : {}),
@@ -607,15 +640,6 @@ async function finalizeStages6To10AndPersist({
   });
 
   const totalTimeMs = Date.now() - pipelineStartTime;
-  if (pipelineStageDurations) {
-    const totalSec = (totalTimeMs / 1000).toFixed(1);
-    const frameSec = ((pipelineStageDurations.ffmpegPrepassMs || 0) / 1000).toFixed(1);
-    const f0Sec = ((pipelineStageDurations.f0Ms || 0) / 1000).toFixed(1);
-    const ocrSec = (pipelineStageDurations.ocrMs / 1000).toFixed(1);
-    const transSec = (stage6ScriptMs / 1000).toFixed(1);
-    console.log(`[Turbo Pipeline] ✅ Script generated in ${totalSec}s (FFmpeg+Frames: ${frameSec}s, Acoustic F0: ${f0Sec}s, Stage 3 Vision OCR: ${ocrSec}s, Stage 6 Khmer Translation: ${transSec}s)`);
-  }
-
   const transUsage = scriptResult?.usage || { requests: 0, promptTokens: 0, outputTokens: 0, totalTokens: 0 };
   const combinedUsage = {
     ocrRequests: ocrUsage.requests || 0,
@@ -632,6 +656,50 @@ async function finalizeStages6To10AndPersist({
     totalOutputTokens: (ocrUsage.outputTokens || 0) + (transUsage.outputTokens || 0),
     totalTokens: (ocrUsage.totalTokens || 0) + (transUsage.totalTokens || 0),
   };
+
+  const isFastScriptMode = mode === GENERATION_MODES.FAST_OCR;
+  const step1ModeLabel = isFastScriptMode ? 'Script Fast' : 'Script Full';
+  const stageRetryCount =
+    Number(pipelineStageDurations?.ocrRetriesCount || 0) +
+    Number(transUsage.retryRequests || 0) +
+    Number(transUsage.rescueRequests || 0);
+  const stageCooldownCount =
+    Number(pipelineStageDurations?.cooldownCount || 0) +
+    Number(transUsage.cooldownCount || 0);
+  const step1Timing = {
+    mode: isFastScriptMode ? 'fast' : 'full',
+    modeLabel: step1ModeLabel,
+    generationMode: mode,
+    totalMs: totalTimeMs,
+    totalSec: Number((totalTimeMs / 1000).toFixed(2)),
+    stages: {
+      ocrSec: Number(((pipelineStageDurations?.ocrMs || 0) / 1000).toFixed(2)),
+      asrSec: Number(((pipelineStageDurations?.asrMs || 0) / 1000).toFixed(2)),
+      reconcileSec: Number(((pipelineStageDurations?.reconcileMs || 0) / 1000).toFixed(2)),
+      acousticSec: Number(((pipelineStageDurations?.acousticMs || 0) / 1000).toFixed(2)),
+      speakerIdSec: Number(((pipelineStageDurations?.speakerIdMs || 0) / 1000).toFixed(2)),
+      translateSec: Number(((stage6ScriptMs || 0) / 1000).toFixed(2)),
+      validateSec: Number((((stage7ValidationMs || 0) + (stage8TimingMs || 0)) / 1000).toFixed(2)),
+    },
+    geminiCalls: combinedUsage.totalRequests,
+    ocrCalls: combinedUsage.ocrRequests,
+    speakerIdCalls: combinedUsage.speakerIdentificationRequests,
+    translationCalls: combinedUsage.translationRequests,
+    retryCount: stageRetryCount,
+    cooldownCount: stageCooldownCount,
+  };
+  const timingSummaryLine =
+    `[Step1 Timing] mode=${step1Timing.modeLabel} | total=${step1Timing.totalSec.toFixed(1)}s` +
+    ` | OCR=${step1Timing.stages.ocrSec.toFixed(1)}s` +
+    ` | ASR=${step1Timing.stages.asrSec.toFixed(1)}s` +
+    ` | Reconcile=${step1Timing.stages.reconcileSec.toFixed(1)}s` +
+    ` | Acoustic=${step1Timing.stages.acousticSec.toFixed(1)}s` +
+    ` | SpeakerID=${step1Timing.stages.speakerIdSec.toFixed(1)}s` +
+    ` | Translate=${step1Timing.stages.translateSec.toFixed(1)}s` +
+    ` | GeminiCalls=${step1Timing.geminiCalls} (OCR=${step1Timing.ocrCalls}, SpkID=${step1Timing.speakerIdCalls}, Trans=${step1Timing.translationCalls})` +
+    ` | Retries=${step1Timing.retryCount} | Cooldowns=${step1Timing.cooldownCount}`;
+  console.log(timingSummaryLine);
+  report('step1Timing', 99, timingSummaryLine);
 
   const hasMergedOrDeduped = Boolean(
     isFillMissing || (fillMissingReport && fillMissingReport.removedDuplicatesCount > 0)
@@ -672,6 +740,7 @@ async function finalizeStages6To10AndPersist({
     status: pipelineFinalStatus,
     mode: scriptResult.mode,
     generationMode: mode,
+    step1Timing,
     genre: scriptResult.genre || genre,
     detectedGenre: scriptResult.detectedGenre || scriptResult.genre || genre,
     summary: scriptResult.summary,
@@ -700,7 +769,9 @@ async function finalizeStages6To10AndPersist({
       verifiedChineseSrtPath,
       fileHash: ingestResult.fileHash,
       durationSec,
-      ...(totalChunks != null ? { totalChunks } : { totalTimeMs }),
+      totalTimeMs,
+      ...(totalChunks != null ? { totalChunks } : {}),
+      step1Timing,
       completedAt: Date.now(),
       assSubtitlePath: exportPrep.assSubtitlePath,
       srtSubtitlePath: exportPrep.srtSubtitlePath,
@@ -747,10 +818,10 @@ async function finalizeStages6To10AndPersist({
 
   if (jobId) {
     const completeMsg = isFillMissing && fillMissingReport
-      ? `Fill Missing completed: ${finalizedSegments.length} segments (kept ${fillMissingReport.keptExistingCount}, +${fillMissingReport.addedCount} added, -${fillMissingReport.removedDuplicatesCount} duplicates removed).`
+      ? `Fill Missing completed (${step1Timing.modeLabel} · ${step1Timing.totalSec.toFixed(1)}s): ${finalizedSegments.length} segments (kept ${fillMissingReport.keptExistingCount}, +${fillMissingReport.addedCount} added, -${fillMissingReport.removedDuplicatesCount} duplicates removed).`
       : (totalChunks != null
-        ? `Successfully processed ${finalizedSegments.length} segments across ${totalChunks} chunks.`
-        : `Pipeline completed with ${finalizedSegments.length} segments.`);
+        ? `${step1Timing.modeLabel} completed in ${step1Timing.totalSec.toFixed(1)}s (${finalizedSegments.length} segments across ${totalChunks} chunks).`
+        : `${step1Timing.modeLabel} completed in ${step1Timing.totalSec.toFixed(1)}s (${finalizedSegments.length} segments).`);
     updateJob(jobId, {
       status: pipelineFinalStatus,
       progress: isPipelineComplete ? 100 : 99,

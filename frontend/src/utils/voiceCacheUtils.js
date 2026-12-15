@@ -27,27 +27,44 @@ export function normalizeVoiceSpeedKey(speed) {
   return String(speed);
 }
 
-export const LEGACY_INNER_THOUGHT_EFFECT_CONFIG = Object.freeze({
-  inGain: 0.85,
-  outGain: 0.75,
-  delays: '40|90',
-  decays: '0.3|0.15',
-});
+export const LEGACY_INNER_THOUGHT_EFFECT_CONFIGS = Object.freeze([
+  Object.freeze({
+    inGain: 0.85,
+    outGain: 0.75,
+    delays: '40|90',
+    decays: '0.3|0.15',
+  }),
+  Object.freeze({
+    inGain: 0.78,
+    outGain: 0.85,
+    delays: '70|150|240',
+    decays: '0.42|0.28|0.15',
+  }),
+  Object.freeze({
+    inGain: 0.9,
+    outGain: 0.55,
+    delays: '28|60',
+    decays: '0.18|0.08',
+  }),
+]);
+
+export const LEGACY_INNER_THOUGHT_EFFECT_CONFIG = LEGACY_INNER_THOUGHT_EFFECT_CONFIGS[0];
 
 export const DEFAULT_INNER_THOUGHT_EFFECT_CONFIG = Object.freeze({
-  inGain: 0.78,
-  outGain: 0.85,
-  delays: '70|150|240',
-  decays: '0.42|0.28|0.15',
+  inGain: 0.88,
+  outGain: 0.65,
+  delays: '35|75',
+  decays: '0.24|0.12',
 });
 
 function isLegacyInnerThoughtDefaults(cfg) {
   if (!cfg || typeof cfg !== 'object') return false;
-  return (
-    Number(cfg.inGain) === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.inGain &&
-    Number(cfg.outGain) === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.outGain &&
-    String(cfg.delays || '') === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.delays &&
-    String(cfg.decays || '') === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.decays
+  return LEGACY_INNER_THOUGHT_EFFECT_CONFIGS.some(
+    (legacy) =>
+      Number(cfg.inGain) === legacy.inGain &&
+      Number(cfg.outGain) === legacy.outGain &&
+      String(cfg.delays || '') === legacy.delays &&
+      String(cfg.decays || '') === legacy.decays
   );
 }
 

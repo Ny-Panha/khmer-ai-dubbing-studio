@@ -3,7 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Search, X, Play, Pause, RefreshCw, Trash2, Subtitles, AlertCircle, AlertTriangle,
   User, UserCheck, Volume2, Sparkles, CheckCircle2,
-  Loader2, MessageSquare, Wrench
+  Loader2, MessageSquare, Wrench, Lock
 } from 'lucide-react';
 import { parseTimeToSeconds } from '../../utils/timestampUtils';
 import { formatMinSec } from '../../utils/timestampUtils';
@@ -24,6 +24,11 @@ import {
   scanEpisodeBrokenSegments,
 } from '../../utils/translationQuality';
 import { resolveVoiceMeta, resolveSegmentGender } from '../../utils/voiceCatalog';
+import {
+  isSegmentGenderUncertain,
+  resolveSegmentGenderBadgeState,
+} from '../../utils/speakerGenderUtils';
+import SpeakerGenderScanBar from './SpeakerGenderScanBar';
 
 function DebouncedScriptTextarea({ value, onChange, onBlur, placeholder, className, style, rows = 2 }) {
   const [localVal, setLocalVal] = React.useState(value || '');
@@ -98,6 +103,7 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
   onTranslateSegment,
   handleDeleteSegment,
   onToggleDeliveryType,
+  onToggleSegmentGender,
 }) {
   const [isTranslating, setIsTranslating] = React.useState(false);
   const segmentNumber = seg.segmentId ?? seg.id ?? idx + 1;
@@ -159,8 +165,27 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
   };
 
   const voiceMeta = resolveVoiceMeta(seg);
-  const isFemaleVoice = voiceMeta.gender === 'FEMALE';
+  const badge = resolveSegmentGenderBadgeState(seg);
+  const isFemaleVoice = badge.gender === 'female';
+  const isUncertainVoice = badge.isUncertain;
   const speakerDisplayName = cleanKhmerText(seg.speakerName || seg.speaker || '');
+  const badgeBg = isUncertainVoice
+    ? 'rgba(245, 158, 11, 0.14)'
+    : (isFemaleVoice ? 'rgba(244, 114, 182, 0.12)' : 'rgba(56, 189, 248, 0.12)');
+  const badgeColor = isUncertainVoice
+    ? '#FCD34D'
+    : (isFemaleVoice ? '#F472B6' : '#7DD3FC');
+  const badgeBorder = isUncertainVoice
+    ? 'rgba(245, 158, 11, 0.42)'
+    : (isFemaleVoice ? 'rgba(244, 114, 182, 0.34)' : 'rgba(56, 189, 248, 0.34)');
+  const badgeTooltip = [
+    speakerDisplayName || null,
+    badge.label,
+    badge.medianHz !== null ? `${badge.medianHz} Hz` : null,
+    badge.confidencePct !== null ? `Confidence ${badge.confidencePct}%` : null,
+    badge.isManual ? 'Manual (ចាក់សោ — Scan ម្ដងទៀតមិនជាន់ទេ)' : (badge.genderSource === 'auto' ? 'Auto pitch scan' : null),
+    'ចុចដើម្បីប្ដូរភេទ ប្រុស/ស្រី និងចាក់សោ Manual',
+  ].filter(Boolean).join(' • ');
 
   return (
     <div
@@ -206,32 +231,134 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
             />
           </div>
 
-          {/* Single Clean Voice & Speaker Chip */}
-          <span
+          {/* Clickable Boy/Girl/Uncertain Badge + Median Hz + Confidence + Manual Lock */}
+          <button
+            type="button"
             data-testid="segment-voice-chip"
+            data-gender-badge="true"
+            data-gender={badge.gender}
+            data-gender-source={badge.isManual ? 'manual' : (badge.genderSource || 'none')}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onToggleSegmentGender) {
+                onToggleSegmentGender(idx, null);
+              }
+            }}
             style={{
               fontSize: '11.5px',
               padding: '2px 7px',
               borderRadius: 'var(--radius-xs)',
-              background: isFemaleVoice ? 'rgba(244, 114, 182, 0.12)' : 'rgba(56, 189, 248, 0.12)',
-              color: isFemaleVoice ? '#F472B6' : '#7DD3FC',
-              border: `1px solid ${isFemaleVoice ? 'rgba(244, 114, 182, 0.28)' : 'rgba(56, 189, 248, 0.28)'}`,
+              background: badgeBg,
+              color: badgeColor,
+              border: `1px solid ${badgeBorder}`,
               fontWeight: 600,
               display: 'inline-flex',
               alignItems: 'center',
               gap: 4,
-              maxWidth: 135,
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
+              maxWidth: '100%',
+              cursor: onToggleSegmentGender ? 'pointer' : 'default',
               whiteSpace: 'nowrap',
+              transition: 'var(--transition-fast)',
             }}
-            title={`${speakerDisplayName ? `${speakerDisplayName} • ` : ''}${voiceMeta.label} (${voiceMeta.id})`}
+            title={badgeTooltip}
+            aria-label={badgeTooltip}
           >
-            {isFemaleVoice ? <UserCheck size={10} strokeWidth={2.4} /> : <User size={10} strokeWidth={2.4} />}
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {voiceMeta.label}
+            {isUncertainVoice ? (
+              <AlertTriangle size={10} strokeWidth={2.4} style={{ flexShrink: 0 }} />
+            ) : isFemaleVoice ? (
+              <UserCheck size={10} strokeWidth={2.4} style={{ flexShrink: 0 }} />
+            ) : (
+              <User size={10} strokeWidth={2.4} style={{ flexShrink: 0 }} />
+            )}
+            <span>{badge.hasScanData || isUncertainVoice ? badge.label : voiceMeta.label}</span>
+            {badge.medianHz !== null && (
+              <span
+                data-testid="segment-pitch-hz"
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '10.5px',
+                  opacity: 0.92,
+                  paddingLeft: 3,
+                  borderLeft: `1px solid ${badgeBorder}`,
+                }}
+              >
+                {badge.medianHz}Hz
+              </span>
+            )}
+            {badge.confidencePct !== null && (badge.hasScanData || isUncertainVoice) && (
+              <span
+                data-testid="segment-pitch-confidence"
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '10px',
+                  opacity: 0.85,
+                }}
+              >
+                {badge.confidencePct}%
+              </span>
+            )}
+            {badge.isManual && (
+              <Lock
+                size={9}
+                strokeWidth={2.6}
+                data-testid="segment-gender-manual-lock"
+                style={{ flexShrink: 0, opacity: 0.9 }}
+                aria-label="Manual locked"
+              />
+            )}
+          </button>
+
+          {/* 1-Click Male / Female quick pick for Uncertain (160-175 Hz) segments */}
+          {isUncertainVoice && onToggleSegmentGender && (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              <button
+                type="button"
+                data-testid="uncertain-pick-male"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSegmentGender(idx, 'male');
+                }}
+                style={{
+                  height: 20,
+                  padding: '0 6px',
+                  fontSize: '10.5px',
+                  fontWeight: 700,
+                  borderRadius: 'var(--radius-xs)',
+                  border: '1px solid rgba(56, 189, 248, 0.45)',
+                  background: 'rgba(56, 189, 248, 0.12)',
+                  color: '#7DD3FC',
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                }}
+                title="កំណត់ជា ប្រុស (Piseth) និងចាក់សោ Manual"
+              >
+                ប្រុស
+              </button>
+              <button
+                type="button"
+                data-testid="uncertain-pick-female"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSegmentGender(idx, 'female');
+                }}
+                style={{
+                  height: 20,
+                  padding: '0 6px',
+                  fontSize: '10.5px',
+                  fontWeight: 700,
+                  borderRadius: 'var(--radius-xs)',
+                  border: '1px solid rgba(244, 114, 182, 0.45)',
+                  background: 'rgba(244, 114, 182, 0.12)',
+                  color: '#F472B6',
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                }}
+                title="កំណត់ជា ស្រី (Sreymom) និងចាក់សោ Manual"
+              >
+                ស្រី
+              </button>
             </span>
-          </span>
+          )}
 
           {/* Essential Status Indicator Only (Broken / Generating / Outdated / Ready Dot) */}
           {isNonSpeech ? (
@@ -437,10 +564,13 @@ function resolveOriginalSegmentIndex(segments, seg, fallbackIdx = 0) {
 
 function ScriptReviewTab({
   scriptData,
+  selectedVideo = null,
   seriesId = null,
   episodeId = null,
   apiKey = null,
   onRefreshSeries = null,
+  onApplyGenderScanSegments = null,
+  onToggleSegmentGender = null,
   searchQuery,
   setSearchQuery,
   filteredSegments = [],
@@ -684,18 +814,27 @@ function ScriptReviewTab({
     return { total, translated, untranslated, reviewNeeded };
   }, [totalSegments, brokenScan.textBrokenCount, repeatedJunkSet]);
 
-  // One pass: resolve true gender per visible segment (NEVER count unknown gender as male)
+  // One pass: resolve true gender per visible segment (NEVER count uncertain/unknown gender as male)
   const voiceGenderCounts = React.useMemo(() => {
     let male = 0;
     let female = 0;
+    let uncertain = 0;
     let unknown = 0;
+    let hasPitchScan = false;
     for (const seg of filteredSegments) {
+      if (seg?.genderSource === 'auto' || typeof seg?.medianHz === 'number') {
+        hasPitchScan = true;
+      }
+      if (isSegmentGenderUncertain(seg)) {
+        uncertain += 1;
+        continue;
+      }
       const g = resolveSegmentGender(seg);
       if (g === 'FEMALE') female += 1;
       else if (g === 'MALE') male += 1;
       else unknown += 1;
     }
-    return { male, female, unknown };
+    return { male, female, uncertain, unknown, hasPitchScan };
   }, [filteredSegments]);
 
   const displayedSegments = React.useMemo(() => {
@@ -705,6 +844,9 @@ function ScriptReviewTab({
           isSegmentTextBroken(seg, repeatedJunkSet) ||
           isSegmentVoiceBroken(seg, { repeatedJunkSet })
       );
+    }
+    if (filterMode === 'uncertain') {
+      return filteredSegments.filter((seg) => isSegmentGenderUncertain(seg));
     }
     if (filterMode === 'review') {
       return filteredSegments.filter(
@@ -721,7 +863,7 @@ function ScriptReviewTab({
     }
     if (filterMode === 'male' || filterMode === 'female' || filterMode === 'unknown') {
       const wanted = filterMode === 'female' ? 'FEMALE' : (filterMode === 'male' ? 'MALE' : 'UNKNOWN');
-      return filteredSegments.filter((seg) => resolveSegmentGender(seg) === wanted);
+      return filteredSegments.filter((seg) => !isSegmentGenderUncertain(seg) && resolveSegmentGender(seg) === wanted);
     }
     return filteredSegments;
   }, [filteredSegments, filterMode, repeatedJunkSet]);
@@ -885,6 +1027,19 @@ function ScriptReviewTab({
         </div>
       )}
 
+      {/* ── User-Triggered Boy/Girl Pitch Scan Bar (Never Auto-Run) ── */}
+      {totalSegments.length > 0 && (
+        <SpeakerGenderScanBar
+          seriesId={seriesId}
+          episodeId={episodeId}
+          videoPath={selectedVideo?.videoPath || selectedVideo?.videoUrl || selectedVideo?.filePath || null}
+          segments={totalSegments}
+          onApplyScannedSegments={onApplyGenderScanSegments}
+          onSelectUncertainFilter={() => setFilterMode((prev) => (prev === 'uncertain' ? 'all' : 'uncertain'))}
+          isUncertainFilterActive={filterMode === 'uncertain'}
+        />
+      )}
+
       {/* ── Row 1: Filter Pills (Clean Single-Row Darkroom Bar) ── */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', marginBottom: 8, flexShrink: 0 }}>
         <button
@@ -914,6 +1069,9 @@ function ScriptReviewTab({
         {[
           { mode: 'male', icon: <User size={11} strokeWidth={2.4} />, label: 'ប្រុស', count: voiceGenderCounts.male, tone: '56, 189, 248', text: '#7DD3FC' },
           { mode: 'female', icon: <UserCheck size={11} strokeWidth={2.4} />, label: 'ស្រី', count: voiceGenderCounts.female, tone: '244, 114, 182', text: '#F472B6' },
+          ...((voiceGenderCounts.uncertain > 0 || voiceGenderCounts.hasPitchScan)
+            ? [{ mode: 'uncertain', icon: <AlertTriangle size={11} strokeWidth={2.4} />, label: 'សង្ស័យ', count: voiceGenderCounts.uncertain, tone: '245, 158, 11', text: '#FCD34D' }]
+            : []),
           ...(voiceGenderCounts.unknown > 0
             ? [{ mode: 'unknown', icon: <AlertTriangle size={11} strokeWidth={2.4} />, label: 'មិនស្គាល់', count: voiceGenderCounts.unknown, tone: '148, 163, 184', text: '#CBD5E1' }]
             : []),
@@ -986,6 +1144,26 @@ function ScriptReviewTab({
           );
         })()}
       </div>
+
+      {/* Uncertain Segments Guidance Callout */}
+      {filterMode === 'uncertain' && (
+        <div
+          data-testid="uncertain-segments-callout"
+          style={{
+            marginBottom: 6,
+            padding: '4px 8px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'rgba(245, 158, 11, 0.10)',
+            border: '1px solid rgba(245, 158, 11, 0.35)',
+            color: '#FDE68A',
+            fontSize: '11px',
+            lineHeight: 1.4,
+            flexShrink: 0,
+          }}
+        >
+          ឃ្លាសង្ស័យ (160–175 Hz / សំឡេងតិច) — មិនទាយលាក់ទេ។ ចុច <strong>ប្រុស</strong> ឬ <strong>ស្រី</strong> ដើម្បីចាក់សោ Manual។
+        </div>
+      )}
 
       {/* Search Bar */}
       {scriptData?.segments && scriptData.segments.length > 3 && (
@@ -1096,6 +1274,7 @@ function ScriptReviewTab({
                     onTranslateSegment={onTranslateSegment}
                     handleDeleteSegment={handleDeleteSegment}
                     onToggleDeliveryType={onToggleDeliveryType}
+                    onToggleSegmentGender={onToggleSegmentGender}
                   />
                 </div>
               );
@@ -1111,9 +1290,11 @@ function ScriptReviewTab({
               គ្រប់ឃ្លាទាំងអស់មានអត្ថបទខ្មែររួចរាល់ហើយ! (All segments have Khmer text)
             </p>
           </div>
-        ) : (filterMode === 'male' || filterMode === 'female' || filterMode === 'unknown') ? (
+        ) : (filterMode === 'male' || filterMode === 'female' || filterMode === 'uncertain' || filterMode === 'unknown') ? (
           <div style={{ textAlign: 'center', padding: '24px 15px', color: 'var(--text-dim)', fontSize: '0.78rem', border: '1px dashed var(--border-subtle)', borderRadius: 'var(--radius-sm)' }}>
-            គ្មានឃ្លា{filterMode === 'female' ? 'សំឡេងស្រី' : (filterMode === 'male' ? 'សំឡេងប្រុស' : 'ភេទមិនស្គាល់')}ទេ
+            {filterMode === 'uncertain'
+              ? '✅ គ្មានឃ្លាសង្ស័យ (160–175 Hz) នៅសល់ទេ!'
+              : `គ្មានឃ្លា${filterMode === 'female' ? 'សំឡេងស្រី' : (filterMode === 'male' ? 'សំឡេងប្រុស' : 'ភេទមិនស្គាល់')}ទេ`}
           </div>
         ) : (
           <div style={{ textAlign: 'center', padding: '30px 15px', color: 'var(--text-muted)', border: '1px dashed var(--border-subtle)', borderRadius: 'var(--radius-sm)' }}>

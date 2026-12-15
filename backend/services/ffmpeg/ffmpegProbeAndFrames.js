@@ -1,4 +1,4 @@
-const { spawn, spawnSync, execFileSync } = require("child_process");
+const { spawn, spawnSync, execFile, execFileSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
@@ -964,38 +964,177 @@ async function detectSubtitleChangePoints(inputVideoPath, startSec = 0, duration
 
 
 /**
- * Splits a long video (e.g. 1-2 hours) into episode clips of specified duration (e.g. 8 mins)
- * using lossless fast stream copy (-c copy). Takes just a few seconds!
+ * Splits a long video (e.g. 1-2 hours) into episode clips of specified duration (e.g. 1-8 mins)
+ * using single-pass lossless stream copy (-f segment -c copy) with exact muxer CSV timestamps.
+ * Falls back to bounded-parallel per-chunk copy/re-encode only when single-pass segment cannot match
+ * an exact requested episode count (e.g. sparse keyframes) or fails on an exotic container.
  */
-function probeKeyframeAtOrBefore(inputVideoPath, targetSec) {
-  if (!Number.isFinite(targetSec) || targetSec <= 0) return 0;
-  try {
+function probeKeyframeAtOrBeforeAsync(inputVideoPath, targetSec) {
+  if (!Number.isFinite(targetSec) || targetSec <= 0) return Promise.resolve(0);
+  return new Promise((resolve) => {
     const safeIn = getSafeCliPath(inputVideoPath);
     const readStart = Math.max(0, targetSec - 15).toFixed(3);
     const readEnd = (targetSec + 0.5).toFixed(3);
-    const raw = execFileSync(
+    execFile(
       FFPROBE_PATH,
       [
         "-v", "error",
         "-read_intervals", `${readStart}%${readEnd}`,
-        "-skip_frame", "nokey",
         "-select_streams", "v:0",
-        "-show_entries", "frame=pts_time",
+        "-show_entries", "packet=pts_time,flags",
         "-of", "csv=p=0",
         safeIn,
       ],
-      { encoding: "utf8", windowsHide: true }
+      { encoding: "utf8", windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) return resolve(targetSec);
+        const candidates = stdout
+          .trim()
+          .split(/\r?\n/)
+          .map((line) => {
+            const parts = line.split(",");
+            const pts = parseFloat(parts[0]);
+            const flags = String(parts[1] || "");
+            return flags.includes("K") && Number.isFinite(pts) ? pts : NaN;
+          })
+          .filter((t) => Number.isFinite(t) && t <= targetSec + 0.05)
+          .sort((a, b) => a - b);
+        resolve(candidates.length > 0 ? candidates[candidates.length - 1] : targetSec);
+      }
     );
-    const candidates = raw
-      .trim()
-      .split(/\r?\n/)
-      .map((line) => parseFloat(line.replace(/,/g, "")))
-      .filter((t) => Number.isFinite(t) && t <= targetSec + 0.05)
-      .sort((a, b) => a - b);
-    return candidates.length > 0 ? candidates[candidates.length - 1] : targetSec;
-  } catch (_) {
-    return targetSec;
+  });
+}
+
+async function trySinglePassSegmentSplit({
+  inputVideoPath,
+  chunks,
+  targetDurationSec,
+  outputDir,
+  filePrefix,
+  requireExactChunkCount = false,
+}) {
+  if (!Array.isArray(chunks) || chunks.length < 2) return null;
+
+  const safeIn = getSafeCliPath(inputVideoPath);
+  const segListPath = path.join(outputDir, "_segment_list.csv");
+  const segPattern = path.join(outputDir, "_seg_%04d.mp4");
+  const cutPoints = chunks.slice(1).map((c) => Number(c.start).toFixed(3));
+
+  const args = [
+    "-hide_banner",
+    "-loglevel", "error",
+    "-y",
+    "-i", safeIn,
+    "-map", "0:v:0",
+    "-map", "0:a:0?",
+    "-c", "copy",
+    "-f", "segment",
+    "-reset_timestamps", "1",
+    "-avoid_negative_ts", "make_zero",
+    "-segment_list", getSafeCliPath(segListPath),
+    "-segment_list_type", "csv",
+  ];
+
+  if (cutPoints.length <= 500) {
+    args.push("-segment_times", cutPoints.join(","));
+  } else {
+    args.push("-segment_time", String(Number(targetDurationSec).toFixed(3)));
   }
+  args.push(getSafeCliPath(segPattern));
+
+  const cleanupTempSegFiles = async (rows = []) => {
+    await fs.promises.unlink(segListPath).catch(() => {});
+    for (const r of rows) {
+      if (r?.segPath) await fs.promises.unlink(r.segPath).catch(() => {});
+    }
+    try {
+      const leftover = await fs.promises.readdir(outputDir);
+      await Promise.all(
+        leftover
+          .filter((name) => /^_seg_\d+\.mp4$/i.test(name))
+          .map((name) => fs.promises.unlink(path.join(outputDir, name)).catch(() => {}))
+      );
+    } catch (_) {}
+  };
+
+  const exitCode = await new Promise((resolve) => {
+    const proc = spawn(FFMPEG_PATH, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+    if (proc?.pid) registerProcess(proc, { type: "ffmpeg" });
+    proc.stderr.on("data", () => {});
+    proc.on("error", () => {
+      unregisterProcess(proc);
+      resolve(-1);
+    });
+    proc.on("close", (code) => {
+      unregisterProcess(proc);
+      resolve(code);
+    });
+  });
+
+  if (exitCode !== 0 || !fs.existsSync(segListPath)) {
+    await cleanupTempSegFiles();
+    return null;
+  }
+
+  let csvRaw = "";
+  try {
+    csvRaw = await fs.promises.readFile(segListPath, "utf8");
+  } catch (_) {
+    await cleanupTempSegFiles();
+    return null;
+  }
+
+  const parsedRows = [];
+  for (const rawLine of csvRaw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(",");
+    if (parts.length < 3) continue;
+    const segName = parts[0].trim();
+    const startSec = parseFloat(parts[1]);
+    const endSec = parseFloat(parts[2]);
+    const segPath = path.join(outputDir, path.basename(segName));
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) continue;
+    try {
+      const st = await fs.promises.stat(segPath);
+      if (!st.isFile() || st.size <= 0) continue;
+    } catch (_) {
+      continue;
+    }
+    parsedRows.push({ segPath, startSec, endSec, duration: endSec - startSec });
+  }
+
+  if (parsedRows.length === 0 || (requireExactChunkCount && parsedRows.length !== chunks.length)) {
+    await cleanupTempSegFiles(parsedRows);
+    return null;
+  }
+
+  await fs.promises.unlink(segListPath).catch(() => {});
+
+  const results = new Array(parsedRows.length);
+  await Promise.all(
+    parsedRows.map(async (row, idx) => {
+      const epNumber = idx + 1;
+      const outputFilename = `${filePrefix}_${epNumber}_source.mp4`;
+      const outputPath = path.join(outputDir, outputFilename);
+      await fs.promises.rename(row.segPath, outputPath);
+      const sourceStartSec = Number(row.startSec.toFixed(3));
+      const sourceEndSec = Number(row.endSec.toFixed(3));
+      const duration = Number(Math.max(0.05, row.duration).toFixed(3));
+      results[idx] = {
+        episodeNumber: epNumber,
+        start: sourceStartSec,
+        end: sourceEndSec,
+        duration,
+        sourceStartSec,
+        sourceEndSec,
+        outputFilename,
+        outputPath,
+      };
+    })
+  );
+
+  return results;
 }
 
 async function splitVideoIntoEpisodes({
@@ -1003,6 +1142,7 @@ async function splitVideoIntoEpisodes({
   targetDurationSec,
   outputDir,
   filePrefix = "ep",
+  requireExactChunkCount = false,
 }) {
   if (!targetDurationSec || Number(targetDurationSec) <= 0) {
     throw new Error("targetDurationSec must be specified and greater than 0");
@@ -1052,11 +1192,32 @@ async function splitVideoIntoEpisodes({
     epIndex++;
   }
 
-  console.log(`[FFmpegService] ✂️ Splitting video (${totalDuration.toFixed(1)}s) into ${chunks.length} episodes (${(targetDurationSec / 60).toFixed(0)} min/ep)...`);
+  const splitStartMs = Date.now();
+  console.log(`[FFmpegService] ✂️ Splitting video (${totalDuration.toFixed(1)}s) into ${chunks.length} episodes (${(targetDurationSec / 60).toFixed(1)} min/ep)...`);
 
-  const results = [];
-  for (const chunk of chunks) {
-    const safeIn = getSafeCliPath(inputVideoPath);
+  // Fast Path: Single-pass lossless FFmpeg segment muxer (~10-15s even for 2-hour / 128-ep VP9 videos)
+  const fastResults = await trySinglePassSegmentSplit({
+    inputVideoPath,
+    chunks,
+    targetDurationSec,
+    outputDir,
+    filePrefix,
+    requireExactChunkCount,
+  });
+  if (fastResults && fastResults.length > 0) {
+    const elapsedSec = ((Date.now() - splitStartMs) / 1000).toFixed(2);
+    console.log(`[FFmpegService] ✅ Single-pass split completed into ${fastResults.length} episodes in ${elapsedSec}s!`);
+    return fastResults;
+  }
+
+  // Fallback Path: Bounded-parallel per-chunk lossless copy (or QSV/x264 re-encode) with async packet keyframe probe
+  const results = new Array(chunks.length);
+  const safeIn = getSafeCliPath(inputVideoPath);
+  const concurrency = Math.min(4, Math.max(1, chunks.length));
+  let cursor = 0;
+
+  const processChunk = async (idx) => {
+    const chunk = chunks[idx];
     const safeOut = getSafeCliPath(chunk.outputPath);
 
     const args = [
@@ -1072,8 +1233,10 @@ async function splitVideoIntoEpisodes({
     let usedFallbackReencode = false;
     await new Promise((resolve, reject) => {
       const proc = spawn(FFMPEG_PATH, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
-            proc.stderr.on("data", () => {}); // drain stderr so the pipe never blocks
+      if (proc?.pid) registerProcess(proc, { type: "ffmpeg" });
+      proc.stderr.on("data", () => {}); // drain stderr so the pipe never blocks
       proc.on("close", (code) => {
+        unregisterProcess(proc);
         if (code === 0 && fs.existsSync(chunk.outputPath)) {
           resolve();
         } else {
@@ -1091,8 +1254,13 @@ async function splitVideoIntoEpisodes({
             safeOut,
           ];
           const proc2 = spawn(FFMPEG_PATH, fallbackArgs, { stdio: "ignore", windowsHide: true });
-          proc2.on("error", reject);
+          if (proc2?.pid) registerProcess(proc2, { type: "ffmpeg" });
+          proc2.on("error", (e) => {
+            unregisterProcess(proc2);
+            reject(e);
+          });
           proc2.on("close", (c2) => {
+            unregisterProcess(proc2);
             if (c2 === 0 && fs.existsSync(chunk.outputPath)) {
               resolve();
             } else {
@@ -1101,31 +1269,42 @@ async function splitVideoIntoEpisodes({
           });
         }
       });
-      proc.on("error", reject);
+      proc.on("error", (e) => {
+        unregisterProcess(proc);
+        reject(e);
+      });
     });
 
-    let actualDuration = chunk.duration;
-    try {
-      const chunkMeta = await getVideoMetadata(chunk.outputPath);
-      if (chunkMeta?.duration > 0) {
-        actualDuration = chunkMeta.duration;
-      }
-    } catch (_) {}
-
-    const sourceStartSec = usedFallbackReencode
-      ? chunk.start
-      : probeKeyframeAtOrBefore(inputVideoPath, chunk.start);
+    const [chunkMeta, sourceStartRaw] = await Promise.all([
+      getVideoMetadata(chunk.outputPath).catch(() => null),
+      usedFallbackReencode
+        ? Promise.resolve(chunk.start)
+        : probeKeyframeAtOrBeforeAsync(inputVideoPath, chunk.start),
+    ]);
+    const actualDuration = chunkMeta?.duration > 0 ? chunkMeta.duration : chunk.duration;
+    const sourceStartSec = Number(sourceStartRaw.toFixed(3));
     const sourceEndSec = Number((sourceStartSec + actualDuration).toFixed(3));
 
-    results.push({
+    results[idx] = {
       ...chunk,
       duration: Number(actualDuration.toFixed(3)),
-      sourceStartSec: Number(sourceStartSec.toFixed(3)),
+      sourceStartSec,
       sourceEndSec,
-    });
-  }
+    };
+  };
 
-  console.log(`[FFmpegService] ✅ Successfully split video into ${results.length} episodes!`);
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (true) {
+        const nextIdx = cursor++;
+        if (nextIdx >= chunks.length) break;
+        await processChunk(nextIdx);
+      }
+    })
+  );
+
+  const elapsedSec = ((Date.now() - splitStartMs) / 1000).toFixed(2);
+  console.log(`[FFmpegService] ✅ Successfully split video into ${results.length} episodes in ${elapsedSec}s!`);
   return results;
 }
 

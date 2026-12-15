@@ -1616,9 +1616,10 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
   if (!fs.existsSync(outDir)) {
     fs.mkdirSync(outDir, { recursive: true });
   }
+  const outputIsWav = path.extname(String(outputAudioPath || "")).toLowerCase() === ".wav";
   const tempOutputPath = path.join(
     outDir,
-    `.tmp_sync_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.mp3`
+    `.tmp_sync_${Date.now()}_${Math.random().toString(36).substring(2, 7)}${outputIsWav ? ".wav" : ".mp3"}`
   );
   const safeTempPath = getSafeCliPath(tempOutputPath);
 
@@ -1691,12 +1692,16 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
       if (startMs > 0) filters.push(`adelay=${startMs}|${startMs}`);
       const filterGraph = joinFilterParts(filters);
       return await new Promise((resolve, reject) => {
-        addAudioInput(ffmpeg(), validSegs[0].audioPath)
+        const singleCmd = addAudioInput(ffmpeg(), validSegs[0].audioPath)
           .audioFilters([filterGraph])
-          .audioCodec("libmp3lame")
           .audioFrequency(44100)
-          .audioChannels(2)
-          .audioBitrate("192k")
+          .audioChannels(2);
+        if (outputIsWav) {
+          singleCmd.outputOptions(["-c:a", "pcm_s16le", "-f", "wav"]);
+        } else {
+          singleCmd.audioCodec("libmp3lame").audioBitrate("192k");
+        }
+        singleCmd
           .output(safeTempPath)
           .on("end", () => {
             finalizeAtomicSwap();
@@ -1919,7 +1924,7 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
 
       if (preparedAllSegs.length <= BATCH_SIZE) {
         // Direct Single Pass
-        const singleOut = await mixBatch(preparedAllSegs, tempOutputPath, false);
+        const singleOut = await mixBatch(preparedAllSegs, tempOutputPath, outputIsWav);
         if (!singleOut) {
           throw new Error("No valid audio files remained during synchronization");
         }
@@ -1964,8 +1969,13 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
               : `${normLabels.join("")}amix=inputs=${M}:duration=longest:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[outa]`;
             const mixFilter = [...normParts, mixOutput].filter(Boolean).join(";");
             finalCmd.complexFilter(mixFilter);
-            finalCmd.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-q:a 2"]);
-            finalCmd.audioCodec("libmp3lame")
+            if (outputIsWav) {
+              finalCmd.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-c:a pcm_s16le", "-f wav"]);
+            } else {
+              finalCmd.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-q:a 2"]);
+              finalCmd.audioCodec("libmp3lame");
+            }
+            finalCmd
               .output(safeTempPath)
               .on("start", function () {
                 applyBelowNormalPriority(this.ffmpegProc);

@@ -10,12 +10,15 @@ const {
   isPlaceholderOrEmptyTtsText,
   markNonSpeechSkipped,
   getTtsJobProgress,
+  getEpisodeVoiceBankMirrorStatus,
+  getVoiceBankMirrorQueueStats,
+  setBatchEpisodeConcurrencyTarget,
   cancelTtsJob,
   generateVoicePreview,
   normalizeEdgeError,
 } = require("../../services/ttsService");
 const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
-const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
+const { withSeriesMetadataLock, updateEpisodeMetadataAsync, readEpisodeMetadataAsync } = require("../../services/episodeService");
 const {
   getUploadsDir,
   activeBatchStages,
@@ -63,12 +66,19 @@ function buildActiveTtsProgressPayload(cleanSeries, cleanEpisode, total, activeJ
   const rawCurrent = activeJob ? activeJob.completed : Number(stageObj.completed || 0);
   const current = effTotal > 0 ? Math.min(effTotal, rawCurrent) : rawCurrent;
   const percent = effTotal > 0 ? Math.min(99, Math.round((current / effTotal) * 100)) : 0;
+  const rateLimitPauseUntil = Number(job.rateLimitPauseUntil || 0);
+  const rateLimited = rateLimitPauseUntil > Date.now();
   return {
     ...base,
     current,
     percent,
     lastFile: job.lastFile || null,
     stage: firstTruthy(stageObj.stage, job.stage, "synthesizing"),
+    ...(rateLimited ? {
+      rateLimited: true,
+      rateLimitStatus: job.rateLimitStatus || 429,
+      rateLimitPauseUntil,
+    } : {}),
   };
 }
 
@@ -127,7 +137,9 @@ async function handleTtsProgress(req, res) {
 function handleTtsKill(req, res) {
   try {
     const { seriesId, episodeId, all } = req.body || {};
-    const key = all ? "all" : ((seriesId && episodeId) ? `${seriesId}:${episodeId}` : (seriesId || null));
+    const cleanSeries = seriesId ? sanitizeProjectName(seriesId) : null;
+    const cleanEpisode = episodeId ? sanitizeEpisodeId(episodeId) : null;
+    const key = all ? "all" : ((cleanSeries && cleanEpisode) ? `${cleanSeries}:${cleanEpisode}` : (cleanSeries || null));
     if (!key) {
       return res.status(400).json({ success: false, error: "Missing TTS cancellation scope" });
     }
@@ -294,6 +306,32 @@ async function handleGenerateAudio(req, res) {
   }
 }
 
+async function handleTtsMirrorStatus(req, res) {
+  try {
+    const { seriesId, episodeId } = req.query;
+    if (!seriesId || !episodeId) {
+      return res.json({
+        success: true,
+        ...getVoiceBankMirrorQueueStats(),
+      });
+    }
+    const cleanSeries = sanitizeProjectName(seriesId);
+    const cleanEpisode = sanitizeEpisodeId(episodeId);
+    const ep = await readEpisodeMetadataAsync(cleanSeries, cleanEpisode, { skipDiskHydration: true });
+    const segments = ep?.scriptData?.segments || ep?.scriptSegments || [];
+    const status = getEpisodeVoiceBankMirrorStatus(segments);
+    return res.json({
+      success: true,
+      seriesId: cleanSeries,
+      episodeId: cleanEpisode,
+      ...status,
+    });
+  } catch (err) {
+    console.error("[VoiceBank] Mirror status error:", err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+}
+
 function registerTtsGenerateRoutes(router) {
   router.post(["/preview-voice", "/tts/preview"], async (req, res) => {
     try {
@@ -307,6 +345,15 @@ function registerTtsGenerateRoutes(router) {
   });
 
   router.get("/tts/progress", handleTtsProgress);
+  router.get("/tts/mirror-status", handleTtsMirrorStatus);
+  router.post("/tts/concurrency", (req, res) => {
+    const requested = Number(req.body?.episodeConcurrency);
+    if (!Number.isFinite(requested) || requested < 1) {
+      return res.status(400).json({ success: false, error: "Invalid episodeConcurrency" });
+    }
+    const stats = setBatchEpisodeConcurrencyTarget(requested);
+    return res.json({ success: true, episodeConcurrency: Math.min(6, Math.floor(requested)), ...stats });
+  });
   router.post("/tts/kill", handleTtsKill);
   router.post("/generate-audio", handleGenerateAudio);
 }

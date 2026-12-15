@@ -3,15 +3,16 @@ const assert = require('node:assert/strict');
 const { shouldSkipNonSpeechTts, getNonSpeechLabel, scanEpisodeBrokenSegments, validateKhmerTranslationQuality } = require('../utils/translationQuality');
 const { generateBatchSegmentsAudio, generateSingleSegmentAudio } = require('../services/ttsService');
 
-test('standalone non-speech skips; real dialogue and mixed cues remain eligible', () => {
-  for (const source of ['咳咳咳', '咳，咳！', '【咳嗽声】', '阿嚏', '呼吸声', '哈哈哈']) {
+test('standalone non-speech & universal interjections skip; real dialogue and mixed cues remain eligible', () => {
+  for (const source of ['咳咳咳', '咳，咳！', '【咳嗽声】', '阿嚏', '呼吸声', '哈哈哈', '嘿嘿', '呵呵', '嘻嘻', '哇！', '哇哦', '哦', '喔', '哈？', '啊！', '嗯', '哼', '呃', '咦？', '嘘', '哎呀', '哎呦', 'wow', 'ohh', 'orr', 'haa?', 'huh?']) {
     assert.equal(shouldSkipNonSpeechTts({ originalChineseText: source }), true, source);
     assert.equal(validateKhmerTranslationQuality(getNonSpeechLabel(source), source).valid, true);
   }
-  for (const source of ['你怎么咳嗽了', '咳咳，你没事吧', '嗯', '啊', '我很好']) {
+  for (const source of ['你怎么咳嗽了', '咳咳，你没事吧', '喂', '是', '好', '嗯好', '哎好', '好啊', '哇，好漂亮', '啊，你怎么来了', '我很好', 'or', 'a', 'no', 'yes']) {
     assert.equal(shouldSkipNonSpeechTts({ originalChineseText: source }), false, source);
   }
   assert.equal(shouldSkipNonSpeechTts({ originalChineseText: '咳咳', manualTextOverridden: true }), false);
+  assert.equal(shouldSkipNonSpeechTts({ originalChineseText: '哇', manualTextOverridden: true }), false);
 });
 
 test('intentional sound-only cue is neither text-broken nor voice-broken', () => {
@@ -66,8 +67,8 @@ test('expanded Chinese sound classifier: full-cue matching and backend/frontend 
   const vm = require('node:vm');
   const frontSource = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/utils/translationQuality.js'), 'utf8');
   const front = vm.runInNewContext(frontSource.replace(/^export /gm, '') + '\n({getNonSpeechLabel, shouldSkipNonSpeechTts, validateKhmerTranslationQuality});');
-  const skip = ['咳咳咳','嗯咳咳咳','嗯，咳咳','呃咳咳','啊咳咳','【咳嗽声】','[咳嗽 吸鼻涕]','阿嚏','打噴嚏聲','喘氣聲','呼吸声','哈哈哈','嘿嘿嘿','哭声','抽泣','嗚嗚嗚','叹气声','[嘆氣]','吸鼻涕','打呵欠','呻吟声','[敲门]','门铃声','脚步声','[背景音乐]','玻璃碎裂声','[小明的笑聲]','[咳嗽][吸鼻涕]'];
-  const keep = ['嗯','啊','哦','哼','喂','嗯好','哎好','咳咳，我没事','你怎么咳嗽了','我想哭','别笑','哈哈哈你真有趣','[咳嗽]我没事','[旁白]这是我家','[男人]你过来','快深呼吸','叹气','别打喷嚏','我听到门铃声','请敲门'];
+  const skip = ['咳咳咳','嗯咳咳咳','嗯，咳咳','呃咳咳','啊咳咳','【咳嗽声】','[咳嗽 吸鼻涕]','阿嚏','打噴嚏聲','喘氣聲','呼吸声','哈哈','哈哈哈','呵呵','嘿嘿','嘿嘿嘿','嘻嘻','噗嗤','哭声','抽泣','嗚嗚嗚','叹气声','[嘆氣]','吸鼻涕','打呵欠','呻吟声','[敲门]','门铃声','脚步声','[背景音乐]','玻璃碎裂声','[小明的笑聲]','[咳嗽][吸鼻涕]','咕噜~','咕噜咕噜','[肚子叫]','扑通','咔嚓','打嗝','打呼噜','心跳声','哇','哇！','哇哦','哦','哦！','喔','噢','哈','哈？','啊','啊啊啊','嗯','嗯嗯','哼','哼哼','呃','咦','诶','欸','唔','哎','哎呀','哎呦','唉','嘘','啧啧','嘶','呸','wow','whoa','woah','oh','ohh','orr','ha','haa?','ah','huh?','hmm','uh','hmph','shh','aiya'];
+  const keep = ['喂','是','好','行','嗯好','哎好','好啊','是啊','哇塞','哇靠','哇，好漂亮','啊，你怎么来了','咳咳，我没事','你怎么咳嗽了','我想哭','别笑','哈哈哈你真有趣','[咳嗽]我没事','[旁白]这是我家','[男人]你过来','快深呼吸','叹气','别打喷嚏','我听到门铃声','请敲门','你们肚子还会接话','什么声音野人','这声音','声音也大些','or','a','no','yes','ok','hi','hey'];
   for (const source of skip) {
     const seg = { originalChineseText: source };
     const label = getNonSpeechLabel(source);
@@ -78,6 +79,10 @@ test('expanded Chinese sound classifier: full-cue matching and backend/frontend 
     assert.equal(validateKhmerTranslationQuality(label, source).valid, true, source);
     assert.equal(front.validateKhmerTranslationQuality(label, source).valid, true, source);
   }
+  assert.equal(shouldSkipNonSpeechTts({ originalChineseText: '咕噜~', khmerText: 'សំឡេងពោះរូស~' }), true);
+  assert.equal(front.shouldSkipNonSpeechTts({ originalChineseText: '咕噜~', khmerText: 'សំឡេងពោះរូស~' }), true);
+  assert.equal(shouldSkipNonSpeechTts({ originalChineseText: '什么声音', khmerText: 'សំឡេងអីហ៎?' }), false);
+  assert.equal(front.shouldSkipNonSpeechTts({ originalChineseText: '什么声音', khmerText: 'សំឡេងអីហ៎?' }), false);
   for (const source of keep) {
     const seg = { originalChineseText: source };
     assert.equal(shouldSkipNonSpeechTts(seg), false, source);

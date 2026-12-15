@@ -196,16 +196,21 @@ export default function ClipInspectorPanel({
 
     return (
       <div className="clip-inspector-section" style={{ marginBottom: 12, border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)', background: 'var(--bg-secondary-panel)', overflow: 'hidden' }}>
-        <div
+        <button
+          type="button"
           onClick={onToggle}
+          aria-expanded={isOpen}
           style={{
+            width: '100%',
+            border: 'none',
+            borderBottom: isOpen ? '1px solid var(--border-subtle)' : 'none',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '10px 12px',
             background: 'var(--bg-elevated-panel)',
             cursor: 'pointer',
-            borderBottom: isOpen ? '1px solid var(--border-subtle)' : 'none',
+            textAlign: 'left',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
@@ -217,8 +222,8 @@ export default function ClipInspectorPanel({
               {durSec.toFixed(2)}s
             </span>
           </div>
-          <span style={{ fontSize: '11px', color: 'var(--text-secondary)', flexShrink: 0 }}>{isOpen ? 'បង្រួម' : 'ពង្រីក'}</span>
-        </div>
+          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)', flexShrink: 0 }}>{isOpen ? 'បង្រួម' : 'ពង្រីក'}</span>
+        </button>
 
         {isOpen && (
           <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -473,7 +478,7 @@ export default function ClipInspectorPanel({
     if (isNonSpeech) return;
     if (!textToTranslate || isRetranslating) {
       if (!textToTranslate) {
-        alert('មិនមានអត្ថបទចិនដើមសម្រាប់បកប្រែឡើយ!');
+        setRetranslateError('មិនមានអត្ថបទចិនដើមសម្រាប់បកប្រែឡើយ!');
       }
       return;
     }
@@ -788,8 +793,7 @@ export default function ClipInspectorPanel({
               : (isError ? '1px solid var(--color-error)' : (isVoiceUpdated ? '1px solid var(--color-success)' : (isTextUpdated ? '1px solid rgba(245, 158, 11, 0.55)' : '1px solid var(--border-subtle)'))),
             borderRadius: 'var(--radius-xs)',
             padding: '7px 9px',
-            lineHeight: 1.6,
-            outline: 'none',
+            lineHeight: 1.65,
             resize: 'vertical',
             fontFamily: 'var(--font-sans)',
           }}

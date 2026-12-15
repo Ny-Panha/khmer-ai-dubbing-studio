@@ -89,6 +89,15 @@ function getSegmentEndSec(seg, fallback = 0) {
   return parseTimeToSec(raw, fallback);
 }
 
+function firstNonEmptyText(...values) {
+  for (const val of values) {
+    if (val === null || val === undefined) continue;
+    const str = String(val).trim();
+    if (str) return str;
+  }
+  return '';
+}
+
 /**
  * Unified source Chinese text getter across canonical (`textZh`) and legacy aliases.
  * @param {Object|null|undefined} seg
@@ -96,8 +105,14 @@ function getSegmentEndSec(seg, fallback = 0) {
  */
 function getSegmentChineseText(seg) {
   if (!seg || typeof seg !== 'object') return '';
-  const raw = seg.textZh ?? seg.originalChineseText ?? seg.chineseText ?? seg.originalText ?? seg.original ?? seg.sourceText ?? '';
-  return String(raw || '').trim();
+  return firstNonEmptyText(
+    seg.textZh,
+    seg.originalChineseText,
+    seg.chineseText,
+    seg.originalText,
+    seg.original,
+    seg.sourceText
+  );
 }
 
 /**
@@ -107,8 +122,13 @@ function getSegmentChineseText(seg) {
  */
 function getSegmentKhmerText(seg) {
   if (!seg || typeof seg !== 'object') return '';
-  const raw = seg.textKh ?? seg.khmerText ?? seg.khmerTranslatedText ?? seg.khmer ?? seg.khmer_dialogue ?? '';
-  return String(raw || '').trim();
+  return firstNonEmptyText(
+    seg.textKh,
+    seg.khmerText,
+    seg.khmerTranslatedText,
+    seg.khmer,
+    seg.khmer_dialogue
+  );
 }
 
 /**
@@ -447,7 +467,7 @@ function createSegment(raw = {}, index = 0, defaultMode = 'dialogue') {
   const genderConfidence = typeof raw.genderConfidence === 'number' && raw.genderConfidence !== 0.5
     ? raw.genderConfidence
     : (voiceGender === 'unknown' ? null : 0.85);
-  const khmerVoiceId = raw.khmerVoiceId || voiceId;
+  const khmerVoiceId = voiceId;
   const voiceAssignmentSource = raw.voiceAssignmentSource || (isManual ? 'manual' : (voiceGender === 'unknown' ? 'fallback' : 'automatic'));
 
   // Inner-Thought & Delivery Classification metadata
@@ -531,7 +551,7 @@ function createSegment(raw = {}, index = 0, defaultMode = 'dialogue') {
     status,
     translationStatus,
     ttsStatus,
-    audioOutdated: ttsStatus === 'outdated',
+    audioOutdated: Boolean(raw.audioOutdated || ttsStatus === 'outdated'),
     reviewNeeded: Boolean(isMicroDuration || raw.reviewNeeded || translationStatus === 'review_needed' || voiceGender === 'unknown'),
     isFallback: Boolean(raw.isFallback || (voiceGender === 'unknown' && !isManual)),
     uncertainTiming: Boolean(isMicroDuration || raw.uncertainTiming),
@@ -604,39 +624,70 @@ function normalizeSegmentList(segments, defaultMode = 'dialogue') {
   });
 }
 
-const LEGACY_INNER_THOUGHT_EFFECT_CONFIG = Object.freeze({
-  inGain: 0.85,
-  outGain: 0.75,
-  delays: '40|90',
-  decays: '0.3|0.15',
-});
+const LEGACY_INNER_THOUGHT_EFFECT_CONFIGS = Object.freeze([
+  Object.freeze({
+    inGain: 0.85,
+    outGain: 0.75,
+    delays: '40|90',
+    decays: '0.3|0.15',
+  }),
+  Object.freeze({
+    inGain: 0.78,
+    outGain: 0.85,
+    delays: '70|150|240',
+    decays: '0.42|0.28|0.15',
+  }),
+  Object.freeze({
+    inGain: 0.9,
+    outGain: 0.55,
+    delays: '28|60',
+    decays: '0.18|0.08',
+  }),
+]);
+
+const LEGACY_INNER_THOUGHT_EFFECT_CONFIG = LEGACY_INNER_THOUGHT_EFFECT_CONFIGS[0];
 
 const DEFAULT_INNER_THOUGHT_EFFECT_CONFIG = Object.freeze({
-  inGain: 0.78,
-  outGain: 0.85,
-  delays: '70|150|240',
-  decays: '0.42|0.28|0.15',
+  inGain: 0.88,
+  outGain: 0.65,
+  delays: '35|75',
+  decays: '0.24|0.12',
 });
 
 function isLegacyInnerThoughtDefaults(cfg) {
   if (!cfg || typeof cfg !== 'object') return false;
-  return (
-    Number(cfg.inGain) === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.inGain &&
-    Number(cfg.outGain) === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.outGain &&
-    String(cfg.delays || '') === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.delays &&
-    String(cfg.decays || '') === LEGACY_INNER_THOUGHT_EFFECT_CONFIG.decays
+  return LEGACY_INNER_THOUGHT_EFFECT_CONFIGS.some(
+    (legacy) =>
+      Number(cfg.inGain) === legacy.inGain &&
+      Number(cfg.outGain) === legacy.outGain &&
+      String(cfg.delays || '') === legacy.delays &&
+      String(cfg.decays || '') === legacy.decays
   );
 }
+
+const SAFE_ECHO_LIST_RE = /^\d+(?:\.\d+)?(?:\|\d+(?:\.\d+)?){0,7}$/;
 
 function resolveInnerThoughtEffectConfig(rawConfig = null) {
   if (!rawConfig || typeof rawConfig !== 'object' || isLegacyInnerThoughtDefaults(rawConfig)) {
     return { ...DEFAULT_INNER_THOUGHT_EFFECT_CONFIG };
   }
+  const parsedInGain = Number(rawConfig.inGain);
+  const parsedOutGain = Number(rawConfig.outGain);
+  const rawDelays = String(rawConfig.delays ?? '').trim();
+  const rawDecays = String(rawConfig.decays ?? '').trim();
   return {
-    inGain: rawConfig.inGain ?? DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.inGain,
-    outGain: rawConfig.outGain ?? DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.outGain,
-    delays: rawConfig.delays || DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.delays,
-    decays: rawConfig.decays || DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.decays,
+    inGain: Number.isFinite(parsedInGain)
+      ? Math.max(0.05, Math.min(1.0, parsedInGain))
+      : DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.inGain,
+    outGain: Number.isFinite(parsedOutGain)
+      ? Math.max(0.05, Math.min(1.0, parsedOutGain))
+      : DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.outGain,
+    delays: SAFE_ECHO_LIST_RE.test(rawDelays)
+      ? rawDelays
+      : DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.delays,
+    decays: SAFE_ECHO_LIST_RE.test(rawDecays)
+      ? rawDecays
+      : DEFAULT_INNER_THOUGHT_EFFECT_CONFIG.decays,
   };
 }
 

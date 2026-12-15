@@ -10,7 +10,7 @@ import {
 /**
  * Supported Genre Options & Batch Direction (canonical from dramaGenrePresets.js)
  * - 🎭 កំប្លែង / គ្រួសារ
- * - បកប្រែឃ្លាខ្លីណែន ត្រូវចังหวាក់មាត់ 100% (<= 5.5 ព្យាង្គ/វិនាទី ដោយអត្ថន័យពេញ)
+ * - បកប្រែឃ្លាខ្លីណែន ត្រូវចង្វាក់មាត់ 100% (<= 5.5 ព្យាង្គ/វិនាទី ដោយអត្ថន័យពេញ)
  */
 
 export const EMPTY_EPISODES = [];
@@ -33,7 +33,6 @@ export const SERIES_SCOPED_BATCH_DEFAULTS = Object.freeze({
   batchError: null,
   batchSuccess: null,
   batchInfo: null,
-  rescanningEpisodeIds: EMPTY_SCOPED_ID_SET,
   isGeneratingBatchTTS: false,
   activeTtsEpisodeId: null,
   activeTtsEpisodeIds: EMPTY_SCOPED_ID_SET,

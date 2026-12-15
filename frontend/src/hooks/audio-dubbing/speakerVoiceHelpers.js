@@ -34,6 +34,8 @@ export function buildSpeakerCommittedSeg(seg, res, { newVoiceId, returnedSpeaker
     ...seg,
     ...(res || {}),
     audioUrl: cacheBustedUrl || seg.audioUrl,
+    audioFileName: res?.audioFileName || res?.audioFile || seg.audioFile || null,
+    audioFileMissing: false,
     voiceId: newVoiceId,
     khmerVoiceId: newVoiceId,
     voice: newVoiceId,

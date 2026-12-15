@@ -1638,7 +1638,19 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
   for (let i = 0; i < result.length; i++) {
     const s = result[i];
     const source = smartReviewSource(s);
-    if (!source || s.userAdded || shouldSkipNonSpeechTts(s)) continue;
+    if (shouldSkipNonSpeechTts(s)) {
+      const label = getNonSpeechLabel(smartChineseSource(s) || s.spokenAudioText || smartText(s));
+      result[i] = {
+        ...s,
+        ...(label ? { textKh: label, khmerTranslatedText: label, khmerText: label, khmer: label } : {}),
+        skipTts: true,
+        skipTTS: true,
+        translationStyle: 'compact',
+        audioOutdated: Boolean(s.audioPath || s.audioUrl || s.audioFile || s.audioOutdated),
+      };
+      continue;
+    }
+    if (!source || s.userAdded) continue;
     if (s.id == null || ids.has(String(s.id))) throw new Error('Smart compact: missing or duplicate input id');
     ids.add(String(s.id));
     if (isSmartCompactReviewed(s)) continue;

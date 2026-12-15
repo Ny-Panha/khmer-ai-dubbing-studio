@@ -1,5 +1,6 @@
 import { SCHEMA_VERSION } from './timestampUtils.js';
 import { mergeSegmentSpeedAudioResult, isAudioUrlForEpisodeScope } from './audioSyncUtils.js';
+import { isNonRecurringSpeakerRole } from './speakerUtils.js';
 import { syncSeriesApi, deleteEpisodeApi, persistTimelineOperationApi } from '../services/api.js';
 import { stripLogoSettings } from './logoSettingsStorage.js';
 import {
@@ -465,11 +466,31 @@ export function loadSavedVoiceSettings() {
 export function saveVoiceSettings(settings) {
   try {
     if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return;
+    // Strip stale derived nested mirrors when top-level flat UI keys are present,
+    // so flat UI updates (aspectRatio, bgVolume, khmerVolume, voiceId, zoomScale, etc.)
+    // are never reverted by older audioMix/ttsDefaults/exportVideo/cleanBgm snapshots.
+    const {
+      audioMix: rawAudioMix,
+      ttsDefaults: rawTtsDefaults,
+      exportVideo: rawExportVideo,
+      cleanBgm: rawCleanBgm,
+      ...flatRest
+    } = settings;
+    const hasFlatKeys = Object.keys(flatRest).length > 0;
+    const baseSettings = hasFlatKeys
+      ? flatRest
+      : {
+          ...(rawAudioMix ? { audioMix: rawAudioMix } : {}),
+          ...(rawTtsDefaults ? { ttsDefaults: rawTtsDefaults } : {}),
+          ...(rawExportVideo ? { exportVideo: rawExportVideo } : {}),
+          ...(rawCleanBgm ? { cleanBgm: rawCleanBgm } : {}),
+        };
+    const effectiveAspectRatio = settings.aspectRatio ?? rawExportVideo?.aspectRatio;
     const normalized = normalizeVoiceSettings(
       stripLogoSettings({
-        ...settings,
+        ...baseSettings,
         enableDemucs: true,
-        aspectRatio: sanitizeAspectRatio(settings.aspectRatio),
+        aspectRatio: sanitizeAspectRatio(effectiveAspectRatio),
       }),
       { preserveFlatLegacy: true }
     );
@@ -808,7 +829,11 @@ export function sanitizeAndHealSeriesList(list) {
 
   if (hasChanges) {
     try {
-      localStorage.setItem(STORAGE_SERIES_LIST_KEY, JSON.stringify(list));
+      const optimizedHealed = createStorageOptimizedSeriesList(list);
+      const serializedHealed = JSON.stringify(optimizedHealed);
+      if (serializedHealed.length <= 1200000) {
+        localStorage.setItem(STORAGE_SERIES_LIST_KEY, serializedHealed);
+      }
     } catch {}
   }
   return list;
@@ -1050,10 +1075,82 @@ function trimSegmentForStorage(s) {
   };
 }
 
+function buildCompactVideoMeta(video) {
+  if (!video || typeof video !== 'object') return null;
+  const out = {};
+  if (video.videoId) out.videoId = video.videoId;
+  if (video.fileName) out.fileName = video.fileName;
+  if (video.videoPath) out.videoPath = video.videoPath;
+  if (video.width) out.width = video.width;
+  if (video.height) out.height = video.height;
+  if (video.duration) out.duration = video.duration;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function deriveCompactSummaryStats(ep, totalCount, resolvedAudioGenerated, resolvedAudioOutdated) {
+  if (ep?.summaryStats && typeof ep.summaryStats === 'object') {
+    return ep.summaryStats;
+  }
+  const segs = Array.isArray(ep?.scriptData?.segments) ? ep.scriptData.segments : [];
+  if (segs.length > 0) {
+    let spoken = 0;
+    let ready = 0;
+    let missing = 0;
+    let maleCount = 0;
+    let femaleCount = 0;
+    for (const s of segs) {
+      if (!s || typeof s !== 'object') continue;
+      const vid = String(s.voiceId || s.khmerVoiceId || '').toLowerCase();
+      const g = String(s.gender || s.voiceGender || s.speakerGender || '').toLowerCase();
+      if (g === 'female' || vid.includes('sreymom')) femaleCount += 1;
+      else maleCount += 1;
+      const skip = Boolean(s.skipTts === true || s.skipTTS === true || s.ttsStatus === 'skipped_non_speech' || s.ttsStatus === 'empty_text');
+      const txt = String(s.khmerText || s.khmer || s.khmerTranslatedText || s.textKh || s.text || '').trim();
+      if (skip || !txt) continue;
+      spoken += 1;
+      const hasRef = Boolean(s.audioUrl || s.audioPath || s.audioFile);
+      const isBad = s.audioOutdated === true || s.ttsStatus === 'outdated' || s.ttsStatus === 'failed' || s.ttsStatus === 'error' || s.audioFileMissing === true;
+      if (hasRef && !isBad) ready += 1;
+      else missing += 1;
+    }
+    const ar = spoken > 0 ? (missing === 0 ? 1 : 0) : (resolvedAudioGenerated && !resolvedAudioOutdated ? 1 : 0);
+    return {
+      n: segs.length,
+      tb: 0,
+      vb: missing,
+      b: missing,
+      av: ready > 0 || resolvedAudioGenerated ? 1 : 0,
+      ar,
+      vr: ready,
+      sc: spoken,
+      vm: missing,
+      af: ep.autoFitted ? 1 : 0,
+      mc: maleCount,
+      fc: femaleCount,
+    };
+  }
+  if (totalCount > 0) {
+    const ar = resolvedAudioGenerated && !resolvedAudioOutdated ? 1 : 0;
+    return {
+      n: totalCount,
+      tb: 0,
+      vb: 0,
+      b: 0,
+      av: ar,
+      ar,
+      vr: ar ? totalCount : 0,
+      sc: totalCount,
+      vm: ar ? 0 : totalCount,
+      af: ep?.autoFitted ? 1 : 0,
+    };
+  }
+  return null;
+}
+
 /**
  * Optimizes seriesList for localStorage:
  * Offloads bulky 5,000+ segment arrays of inactive episodes from localStorage,
- * preserving lightweight summary markers (hasScript, totalSegments, status).
+ * preserving lightweight summary markers (hasScript, totalSegments, status, summaryStats, Demucs, video).
  * Full segments are safely persisted and retrieved from the server truth (series.json).
  */
 function createStorageOptimizedSeriesList(seriesList) {
@@ -1072,10 +1169,19 @@ function createStorageOptimizedSeriesList(seriesList) {
       ...(series.ocrRegion ? { ocrRegion: series.ocrRegion } : {}),
       episodes: (series.episodes || []).map((ep) => {
         const hasSegments = Array.isArray(ep.scriptData?.segments) && ep.scriptData.segments.length > 0;
-        const totalCount = ep.scriptData?.segments?.length || ep.scriptData?.totalSegments || 0;
+        const totalCount = ep.scriptData?.segments?.length || ep.segmentCount || ep.scriptData?.totalSegments || ep.summaryStats?.n || 0;
         const resolvedAudioOutdated = Boolean(ep.audioOutdated);
         const resolvedAudioGenerated = Boolean(ep.audioGenerated || (!resolvedAudioOutdated && ep.fullAudioUrl));
         const resolvedHasAudio = Boolean(ep.hasAudio || resolvedAudioGenerated);
+        const resolvedHasVideo = Boolean(ep.hasVideo || ep.video || ep.videoFile || ep.sourceVideoPath);
+        const resolvedDemucsDone = Boolean(
+          ep.isDemucsDone ||
+          ep.hasDemucs ||
+          ep.bgmAudioUrl ||
+          ep.cleanBgmPath ||
+          (Array.isArray(ep.separationPresetsReady) && ep.separationPresetsReady.length > 0)
+        );
+        const compactVideo = buildCompactVideoMeta(ep.video);
         const cleanVoiceSettings = ep.voiceSettings && typeof ep.voiceSettings === 'object' && !Array.isArray(ep.voiceSettings)
           ? stripLogoSettings(ep.voiceSettings)
           : null;
@@ -1090,15 +1196,14 @@ function createStorageOptimizedSeriesList(seriesList) {
             ...(ep.duration ? { duration: ep.duration } : {}),
             status: ep.status || 'idle',
             ...(ep.generationMode ? { generationMode: ep.generationMode } : {}),
-            hasVideo: Boolean(ep.hasVideo || ep.video),
-            video: ep.video || null,
+            hasVideo: resolvedHasVideo,
+            video: compactVideo,
             ...(ep.audioGenerated ? { audioGenerated: true } : {}),
             ...(ep.hasAudio ? { hasAudio: true } : {}),
             ...(ep.audioOutdated ? { audioOutdated: true } : {}),
             ...(ep.autoFitted ? { autoFitted: true } : {}),
             ...(ep.autoFitVersion ? { autoFitVersion: ep.autoFitVersion } : {}),
-            ...(ep.isDemucsDone ? { isDemucsDone: true } : {}),
-            ...(ep.hasDemucs ? { hasDemucs: true } : {}),
+            ...(resolvedDemucsDone ? { isDemucsDone: true, hasDemucs: true } : {}),
             ...(ep.separationPreset ? { separationPreset: ep.separationPreset } : {}),
             ...(Array.isArray(ep.separationPresetsReady) ? { separationPresetsReady: ep.separationPresetsReady } : {}),
             ...(ep.renderedVideo ? { renderedVideo: sanitizeRenderedVideo(ep.renderedVideo) } : {}),
@@ -1107,8 +1212,8 @@ function createStorageOptimizedSeriesList(seriesList) {
             ...(ep.lastModified ? { lastModified: ep.lastModified } : {}),
             ...(ep.videoClipsUpdatedAt ? { videoClipsUpdatedAt: ep.videoClipsUpdatedAt } : {}),
             ...(ep.hasVideoClips !== undefined ? { hasVideoClips: Boolean(ep.hasVideoClips) } : {}),
-            hasScript: Boolean(ep.hasScript),
-            segmentCount: Number(ep.segmentCount) || 0,
+            hasScript: Boolean(ep.hasScript || totalCount > 0),
+            segmentCount: Number(ep.segmentCount || totalCount) || 0,
             isSummary: true,
             summaryStats: ep.summaryStats,
             scriptData: ep.scriptData || null,
@@ -1136,13 +1241,21 @@ function createStorageOptimizedSeriesList(seriesList) {
             displayTitle: ep.displayTitle,
             duration: ep.duration || 0,
             status: ep.status || 'idle',
-            video: ep.video ? { videoId: ep.video.videoId, fileName: ep.video.fileName, videoPath: ep.video.videoPath, duration: ep.video.duration } : null,
+            hasVideo: resolvedHasVideo,
+            video: compactVideo,
             videoFile: ep.videoFile || null,
             sourceVideoPath: ep.sourceVideoPath || null,
             originalFilename: ep.originalFilename || null,
             audioGenerated: resolvedAudioGenerated,
             hasAudio: resolvedHasAudio,
             audioOutdated: resolvedAudioOutdated,
+            ...(ep.autoFitted ? { autoFitted: true } : {}),
+            ...(ep.autoFitVersion ? { autoFitVersion: ep.autoFitVersion } : {}),
+            ...(resolvedDemucsDone ? { isDemucsDone: true, hasDemucs: true } : {}),
+            ...(ep.separationPreset ? { separationPreset: ep.separationPreset } : {}),
+            ...(Array.isArray(ep.separationPresetsReady) ? { separationPresetsReady: ep.separationPresetsReady } : {}),
+            ...(ep.bgmAudioUrl ? { bgmAudioUrl: ep.bgmAudioUrl } : {}),
+            ...(ep.cleanBgmPath ? { cleanBgmPath: ep.cleanBgmPath } : {}),
             ...(ep.isAudioOutdated !== undefined ? { isAudioOutdated: Boolean(ep.isAudioOutdated) } : {}),
             ...(ep.masterAudioSignature !== undefined ? { masterAudioSignature: ep.masterAudioSignature } : {}),
             fullAudioUrl: ep.fullAudioUrl || null,
@@ -1177,8 +1290,9 @@ function createStorageOptimizedSeriesList(seriesList) {
           };
         }
 
-        // For inactive episodes, keep metadata & summary count without the 4MB segment array
-        if (hasSegments || (ep.scriptData?.hasScript && totalCount > 0)) {
+        // For inactive episodes, offload bulky segment arrays as a valid summary record (NEVER empty segments: [] without summaryStats!)
+        const summaryStats = deriveCompactSummaryStats(ep, totalCount, resolvedAudioGenerated, resolvedAudioOutdated);
+        if (hasSegments || totalCount > 0 || summaryStats) {
           return {
             id: ep.id,
             episodeNumber: ep.episodeNumber,
@@ -1186,13 +1300,19 @@ function createStorageOptimizedSeriesList(seriesList) {
             displayTitle: ep.displayTitle,
             duration: ep.duration || 0,
             status: (ep.status === 'uploaded' || !ep.status) ? 'translated' : ep.status,
-            video: ep.video ? { videoId: ep.video.videoId, fileName: ep.video.fileName, videoPath: ep.video.videoPath, duration: ep.video.duration } : null,
+            hasVideo: resolvedHasVideo,
+            video: compactVideo,
             videoFile: ep.videoFile || null,
             sourceVideoPath: ep.sourceVideoPath || null,
             originalFilename: ep.originalFilename || null,
             audioGenerated: resolvedAudioGenerated,
             hasAudio: resolvedHasAudio,
             audioOutdated: resolvedAudioOutdated,
+            ...(ep.autoFitted ? { autoFitted: true } : {}),
+            ...(ep.autoFitVersion ? { autoFitVersion: ep.autoFitVersion } : {}),
+            ...(resolvedDemucsDone ? { isDemucsDone: true, hasDemucs: true } : {}),
+            ...(ep.separationPreset ? { separationPreset: ep.separationPreset } : {}),
+            ...(Array.isArray(ep.separationPresetsReady) ? { separationPresetsReady: ep.separationPresetsReady } : {}),
             fullAudioUrl: ep.fullAudioUrl || null,
             fullAudioPath: ep.fullAudioPath || null,
             renderedVideo: sanitizeRenderedVideo(ep.renderedVideo),
@@ -1203,6 +1323,9 @@ function createStorageOptimizedSeriesList(seriesList) {
             generationMode: ep.generationMode || ep.scriptData?.generationMode,
             lastModified: ep.lastModified,
             updatedAt: ep.updatedAt,
+            hasScript: Boolean(ep.hasScript || totalCount > 0),
+            segmentCount: Number(totalCount) || 0,
+            ...(summaryStats ? { isSummary: true, summaryStats } : {}),
             scriptData: {
               mode: ep.scriptData?.mode || 'dialogue',
               generationMode: ep.scriptData?.generationMode || ep.generationMode,
@@ -1210,7 +1333,6 @@ function createStorageOptimizedSeriesList(seriesList) {
               hasScript: totalCount > 0,
               totalSegments: totalCount,
               updatedAt: ep.scriptData?.updatedAt || 0,
-              segments: [], // Offload bulky array from localStorage to backend server truth (series.json)
             },
           };
         }
@@ -1222,10 +1344,17 @@ function createStorageOptimizedSeriesList(seriesList) {
           displayTitle: ep.displayTitle,
           duration: ep.duration || 0,
           status: ep.status || 'idle',
-          video: ep.video ? { videoId: ep.video.videoId, fileName: ep.video.fileName, videoPath: ep.video.videoPath, duration: ep.video.duration } : null,
+          hasVideo: resolvedHasVideo,
+          video: compactVideo,
           videoFile: ep.videoFile || null,
           sourceVideoPath: ep.sourceVideoPath || null,
           originalFilename: ep.originalFilename || null,
+          ...(resolvedAudioGenerated ? { audioGenerated: true } : {}),
+          ...(resolvedHasAudio ? { hasAudio: true } : {}),
+          ...(resolvedAudioOutdated ? { audioOutdated: true } : {}),
+          ...(resolvedDemucsDone ? { isDemucsDone: true, hasDemucs: true } : {}),
+          ...(ep.separationPreset ? { separationPreset: ep.separationPreset } : {}),
+          ...(Array.isArray(ep.separationPresetsReady) ? { separationPresetsReady: ep.separationPresetsReady } : {}),
           renderedVideo: sanitizeRenderedVideo(ep.renderedVideo),
           ...(ep.renderInvalidatedAt ? { renderInvalidatedAt: ep.renderInvalidatedAt } : {}),
           ...(ep.videoEditSettings ? { videoEditSettings: ep.videoEditSettings } : {}),
@@ -1255,14 +1384,15 @@ export function saveSeriesList(seriesList) {
     }
     localStorage.setItem(STORAGE_SERIES_LIST_KEY, serialized);
     cachedRawSeriesString = serialized;
-    cachedSeriesList = sanitizeAndHealSeriesList(optimized);
+    // Keep unstripped segments in memory so >250-segment episodes never lose segments on subsequent metadata saves
+    cachedSeriesList = sanitizeAndHealSeriesList(seriesList);
   } catch (err) {
     if (err.name === 'QuotaExceededError' || err.code === 22 || err.number === -2147024882) {
       console.warn('[Storage] Applying compact summary save to avoid QuotaExceededError...');
       try {
         cleanStaleStorageKeys();
         
-        // Ultra-compact fallback: keep only structural ids, titles, and summaryStats
+        // Ultra-compact fallback: keep structural ids, titles, video/Demucs flags, and valid summaryStats
         const ultraCompact = seriesList.map((s) => ({
           id: s.id,
           title: s.title,
@@ -1271,6 +1401,15 @@ export function saveSeriesList(seriesList) {
           episodes: (s.episodes || []).map((e) => {
             const isOutdated = Boolean(e.audioOutdated);
             const hasGen = Boolean(e.audioGenerated || (!isOutdated && e.fullAudioUrl));
+            const totalSegs = e.segmentCount || e.scriptData?.segments?.length || e.scriptData?.totalSegments || e.summaryStats?.n || 0;
+            const summaryStats = deriveCompactSummaryStats(e, totalSegs, hasGen, isOutdated);
+            const demucsDone = Boolean(
+              e.isDemucsDone ||
+              e.hasDemucs ||
+              e.bgmAudioUrl ||
+              e.cleanBgmPath ||
+              (Array.isArray(e.separationPresetsReady) && e.separationPresetsReady.length > 0)
+            );
             return {
               id: e.id,
               episodeNumber: e.episodeNumber,
@@ -1278,19 +1417,26 @@ export function saveSeriesList(seriesList) {
               displayTitle: e.displayTitle,
               duration: e.duration || 0,
               status: e.status || 'idle',
-              hasVideo: Boolean(e.hasVideo || e.video),
-              video: e.video ? { videoId: e.video.videoId, fileName: e.video.fileName, width: e.video.width, height: e.video.height, duration: e.video.duration } : null,
-              hasScript: Boolean(e.hasScript || (e.scriptData?.segments?.length || e.scriptData?.totalSegments || 0) > 0),
-              totalSegments: e.segmentCount || e.scriptData?.segments?.length || e.scriptData?.totalSegments || 0,
+              hasVideo: Boolean(e.hasVideo || e.video || e.videoFile || e.sourceVideoPath),
+              video: buildCompactVideoMeta(e.video),
+              hasScript: Boolean(e.hasScript || totalSegs > 0),
+              segmentCount: totalSegs,
+              totalSegments: totalSegs,
               audioGenerated: hasGen,
               hasAudio: Boolean(e.hasAudio || hasGen),
               audioOutdated: isOutdated,
-              ...(e.isSummary && e.summaryStats ? { isSummary: true, summaryStats: e.summaryStats } : {}),
+              ...(e.autoFitted ? { autoFitted: true } : {}),
+              ...(e.autoFitVersion ? { autoFitVersion: e.autoFitVersion } : {}),
+              ...(demucsDone ? { isDemucsDone: true, hasDemucs: true } : {}),
+              ...(e.separationPreset ? { separationPreset: e.separationPreset } : {}),
+              ...(Array.isArray(e.separationPresetsReady) ? { separationPresetsReady: e.separationPresetsReady } : {}),
+              ...(e.renderedVideo ? { renderedVideo: sanitizeRenderedVideo(e.renderedVideo) } : {}),
+              ...(summaryStats ? { isSummary: true, summaryStats } : {}),
               scriptData: e.scriptData
                 ? {
                     mode: e.scriptData.mode,
-                    hasScript: (e.scriptData.segments?.length || e.scriptData.totalSegments || 0) > 0,
-                    totalSegments: e.scriptData.segments?.length || e.scriptData.totalSegments || 0,
+                    hasScript: totalSegs > 0,
+                    totalSegments: totalSegs,
                     updatedAt: e.scriptData.updatedAt || 0,
                   }
                 : null,
@@ -1300,7 +1446,7 @@ export function saveSeriesList(seriesList) {
         const serializedUltra = JSON.stringify(ultraCompact);
         localStorage.setItem(STORAGE_SERIES_LIST_KEY, serializedUltra);
         cachedRawSeriesString = serializedUltra;
-        cachedSeriesList = sanitizeAndHealSeriesList(ultraCompact);
+        cachedSeriesList = sanitizeAndHealSeriesList(seriesList);
         console.log('[Storage] ✅ Ultra-compact series list saved cleanly to localStorage.');
       } catch (_innerErr) {
         console.warn('[Storage] Could not write to localStorage; server truth is safely active on disk.');
@@ -2175,7 +2321,10 @@ export function saveEpisodeState(seriesId, episodeId, stateData, options = {}) {
       updatedEp.status = 'completed';
     } else if (updatedEp.audioGenerated && !updatedEp.audioOutdated) {
       updatedEp.status = 'voicing';
-    } else if (Array.isArray(updatedEp.scriptData?.segments) && updatedEp.scriptData.segments.length > 0) {
+    } else if (
+      (Array.isArray(updatedEp.scriptData?.segments) && updatedEp.scriptData.segments.length > 0) ||
+      Number(updatedEp.scriptData?.totalSegments || updatedEp.totalSegments || 0) > 0
+    ) {
       updatedEp.status = 'translated';
     } else if (updatedEp.video?.videoId || updatedEp.video?.videoUrl) {
       updatedEp.status = 'uploaded';
@@ -2196,14 +2345,24 @@ export function saveEpisodeState(seriesId, episodeId, stateData, options = {}) {
         stateData.scriptData || prevEp.scriptData,
         stateData.speakerRegistry || prevEp.speakerRegistry
       );
-      if (extracted.characters.length > 0) {
-        const mergedCharacters = [...(series.glossary?.characters || [])];
+      const baseExistingChars = (series.glossary?.characters || []).filter((m) => {
+        if (!m || isNonRecurringSpeakerRole(m.name || m.khmerName, m.id || m.speakerId)) return false;
+        const g = String(m.gender || '').toLowerCase();
+        const v = String(m.voiceId || m.khmerVoiceId || '').toLowerCase();
+        const vFem = v.includes('sreymom');
+        if (!m.manualCharacterOverridden && v && ((g === 'female' && !vFem) || (g === 'male' && vFem))) {
+          return false;
+        }
+        return true;
+      });
+      if (extracted.characters.length > 0 || baseExistingChars.length !== (series.glossary?.characters || []).length) {
+        const mergedCharacters = [...baseExistingChars];
         for (const ch of extracted.characters) {
           const existingIdx = mergedCharacters.findIndex((m) => m.name.toLowerCase() === ch.name.toLowerCase());
           if (existingIdx !== -1) {
             const existing = mergedCharacters[existingIdx];
-            const isExistingManual = Boolean(existing.userOverridden || existing.voiceAssignmentSource === 'manual');
-            const isNewManual = Boolean(ch.userOverridden || ch.voiceAssignmentSource === 'manual');
+            const isExistingManual = Boolean(existing.manualCharacterOverridden || existing.userOverridden || existing.voiceAssignmentSource === 'manual');
+            const isNewManual = Boolean(ch.manualCharacterOverridden || ch.userOverridden || ch.voiceAssignmentSource === 'manual');
             mergedCharacters[existingIdx] = {
               ...existing,
               ...ch,
@@ -2212,6 +2371,7 @@ export function saveEpisodeState(seriesId, episodeId, stateData, options = {}) {
               khmerVoiceId: isExistingManual ? (existing.khmerVoiceId || existing.voiceId) : (isNewManual ? (ch.khmerVoiceId || ch.voiceId) : (existing.khmerVoiceId || ch.voiceId)),
               voiceAssignmentSource: isExistingManual ? 'manual' : (isNewManual ? 'manual' : (existing.voiceAssignmentSource || ch.voiceAssignmentSource || 'series_glossary')),
               userOverridden: isExistingManual || isNewManual,
+              manualCharacterOverridden: Boolean(existing.manualCharacterOverridden || ch.manualCharacterOverridden),
             };
           } else {
             mergedCharacters.push(ch);
@@ -2417,14 +2577,17 @@ export function extractGlossaryFromEpisode(scriptData, speakerRegistry) {
   };
 
   const isIgnoredPlaceholderOrPositional = (name, id, entry = null) => {
-    const isManual = Boolean(entry?.userOverridden || entry?.manualCharacterOverridden);
+    const isCharManual = Boolean(entry?.manualCharacterOverridden);
     const nm = String(name || '').trim().toLowerCase();
     const sid = String(id || '').trim();
     const cid = String(entry?.characterId || '').trim();
     if (!nm || nm === 'unknown' || nm === 'តួអង្គ' || nm === 'តួ' || nm === 'speaker' || /^speaker[\s_-]*\d+$/i.test(nm)) return true;
     if (/^spk_(?:ocr|review|generic|unknown)_\d+$/i.test(sid) || /^spk_\d+$/i.test(sid)) return true;
-    if (!isManual && (/^(?:spk|char)_unnamed_/i.test(sid) || /^(?:spk|char)_unnamed_/i.test(cid))) return true;
-    if (!isManual && (entry?.hasVerifiedName === false || (typeof entry?.characterNameConfidence === 'number' && entry.characterNameConfidence < 0.72))) return true;
+    // Generic/role/unnamed speakers (e.g. "តួស្រី", "តួប្រុស", "តួប្រុស 1", "អ្នកបម្រើ", "spk_unnamed_*")
+    // must NEVER pollute cross-episode series glossary even if a single clip was overridden.
+    if (isNonRecurringSpeakerRole(name, sid) || isNonRecurringSpeakerRole(name, cid)) return true;
+    if (!isCharManual && (/^(?:spk|char)_unnamed_/i.test(sid) || /^(?:spk|char)_unnamed_/i.test(cid))) return true;
+    if (!isCharManual && !entry?.userOverridden && (entry?.hasVerifiedName === false || (typeof entry?.characterNameConfidence === 'number' && entry.characterNameConfidence < 0.72))) return true;
     return false;
   };
 
@@ -2436,7 +2599,7 @@ export function extractGlossaryFromEpisode(scriptData, speakerRegistry) {
       if (segSpeakerNames.size > 0 && !segSpeakerNames.has(spkName) && !segSpeakerNames.has(spk.id)) {
         return;
       }
-      const isManual = Boolean(spk.userOverridden || spk.voiceAssignmentSource === 'manual');
+      const isManual = Boolean(spk.manualCharacterOverridden || spk.userOverridden || spk.voiceAssignmentSource === 'manual');
       characters.push({
         id: spkId,
         speakerId: spkId,
@@ -2449,6 +2612,7 @@ export function extractGlossaryFromEpisode(scriptData, speakerRegistry) {
         khmerVoiceId: spk.khmerVoiceId || spk.voiceId || null,
         voiceAssignmentSource: isManual ? 'manual' : (spk.voiceAssignmentSource || 'automatic'),
         userOverridden: isManual,
+        manualCharacterOverridden: Boolean(spk.manualCharacterOverridden),
       });
     }
   });
@@ -2457,7 +2621,11 @@ export function extractGlossaryFromEpisode(scriptData, speakerRegistry) {
     const rawSpeaker = (seg.speaker || seg.speakerName || '').trim();
     const segSpkId = seg.speakerId || rawSpeaker;
     if (!isIgnoredPlaceholderOrPositional(rawSpeaker, segSpkId, seg) && !characters.some((c) => c.name === rawSpeaker)) {
-      const isManual = Boolean(seg.userOverridden || seg.voiceAssignmentSource === 'manual' || seg.voiceOverride);
+      // Single-clip manual overrides (without manualCharacterOverridden) are clip-scoped ONLY and must NEVER
+      // overwrite or seed the series-wide character voice in glossary.characters.
+      const isCharManual = Boolean(seg.manualCharacterOverridden);
+      const isClipOnlyOverride = !isCharManual && Boolean(seg.userOverridden || seg.voiceAssignmentSource === 'manual' || seg.voiceOverride || seg.genderSource === 'manual');
+      if (isClipOnlyOverride) return;
       characters.push({
         id: segSpkId,
         speakerId: segSpkId,
@@ -2466,10 +2634,11 @@ export function extractGlossaryFromEpisode(scriptData, speakerRegistry) {
         khmerName: rawSpeaker,
         aliases: Array.isArray(seg.aliases) ? seg.aliases : [rawSpeaker],
         gender: detectGender(seg, rawSpeaker, 'unknown'),
-        voiceId: isManual ? (seg.voiceOverride || seg.voiceId || seg.khmerVoiceId || null) : (seg.voiceId || seg.khmerVoiceId || null),
-        khmerVoiceId: isManual ? (seg.voiceOverride || seg.khmerVoiceId || seg.voiceId || null) : (seg.khmerVoiceId || seg.voiceId || null),
-        voiceAssignmentSource: isManual ? 'manual' : (seg.voiceAssignmentSource || 'automatic'),
-        userOverridden: isManual,
+        voiceId: isCharManual ? (seg.voiceOverride || seg.voiceId || seg.khmerVoiceId || null) : (seg.voiceId || seg.khmerVoiceId || null),
+        khmerVoiceId: isCharManual ? (seg.voiceOverride || seg.khmerVoiceId || seg.voiceId || null) : (seg.khmerVoiceId || seg.voiceId || null),
+        voiceAssignmentSource: isCharManual ? 'manual' : (seg.voiceAssignmentSource || 'automatic'),
+        userOverridden: isCharManual,
+        manualCharacterOverridden: isCharManual,
       });
     }
   });

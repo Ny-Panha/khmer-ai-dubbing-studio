@@ -15,7 +15,6 @@ const {
 const { analyzeDialogueAudio } = require('./stages/stage4_analyzeDialogueAudio');
 const {
   reconcileTimelineEvidence,
-  corroborateOcrCuesWithAsr,
 } = require('./stages/stage5_reconcileTimelineEvidence');
 const { runChunkedDubbingPipeline } = require('./chunkOrchestrator');
 const { updateJob } = require('./jobManager');
@@ -205,6 +204,7 @@ async function runDubbingPipeline({
     : 'កំពុងស្កេនរកអក្សរចិន Subtitles និងចំណងជើងលើវីដេអូទាំងមូល (Visual OCR)...');
   const isFastOcr = effectivePipelineMode === GENERATION_MODES.FAST_OCR;
   const resolvedOcrMode = resolveOcrEngineMode({ ocrMode });
+  const stage3Start = Date.now();
   const ocrResult = await extractChineseSubtitles({
     videoPath: ingestResult.videoPath,
     durationSec,
@@ -223,32 +223,32 @@ async function runDubbingPipeline({
     videoWidth: mediaAnalysis?.width || null,
     videoHeight: mediaAnalysis?.height || null,
   });
+  const stage3OcrMs = Date.now() - stage3Start;
+  const pipelineStageDurations = {
+    ocrMs: stage3OcrMs,
+    asrMs: 0,
+    reconcileMs: 0,
+    acousticMs: 0,
+    speakerIdMs: 0,
+    f0Ms: 0,
+    ffmpegPrepassMs: ocrResult?.ocrMeta?.performance?.ffmpegPrepassMs || ocrResult?.ocrMeta?.performance?.frameExtractionMs || 0,
+    ocrRetriesCount: Number(ocrResult?.ocrMeta?.retriesCount || ocrResult?.ocrMeta?.performance?.retriesCount || 0),
+    cooldownCount: Number(ocrResult?.ocrMeta?.cooldownCount || 0),
+  };
 
   checkAbort();
 
   let inputSegmentsForScript = [];
   let reconciliation = null;
-
-  const hasUnresolvedOcr = Boolean(
-    ocrResult?.hasUnresolvedFrames ||
-    ocrResult?.ocrMeta?.hasUnresolvedFrames ||
-    ocrResult?.isComplete === false ||
-    ocrResult?.ocrMeta?.isComplete === false ||
-    (ocrResult?.ocrMeta?.unresolvedFramesCount > 0)
-  );
   const detectedCuesCount = Array.isArray(ocrResult?.visualSegments) ? ocrResult.visualSegments.length : 0;
-  const needsSelectiveAsrFallback = !isOcrOnly && effectivePipelineMode === GENERATION_MODES.FAST_OCR && (detectedCuesCount === 0 || hasUnresolvedOcr);
 
-  if (effectivePipelineMode === GENERATION_MODES.FAST_OCR && !needsSelectiveAsrFallback) {
+  if (effectivePipelineMode === GENERATION_MODES.FAST_OCR) {
     // ==========================================
-    // ⚡ FAST OCR BYPASS: SKIP STAGES 4 & 5
-    // Direct Vision Subtitle to Translation Pipeline (clean OCR with 0 unresolved frames)
+    // ⚡ SCRIPT FAST: OCR -> Acoustic Pitch + Speaker ID -> Stage 6 Translate (NO ASR)
     // ==========================================
-    console.log(`[Pipeline] ⚡ Fast OCR Mode activated: Bypassing Stage 4 (ASR) & Stage 5 (Reconciliation) for Episode ${ingestResult.episodeId}`);
-    report('analyzeDialogueAudio', 50, isOcrOnly
-      ? '📄 Subtitle ចិន (.SRT): រំលង SenseVoice ASR — កំពុងផ្ទៀងភេទប្រុស/ស្រី (Pitch)...'
-      : '⚡ Fast OCR: រំលង Stage 4 Audio Diarization (Skipped - CPU Saved)');
-    report('reconcileTimelineEvidence', 65, '⚡ Fast OCR: រំលង Stage 5 Reconcile (Skipped)');
+    console.log(`[Pipeline] ⚡ Script Fast activated: Skipping Stage 4 (ASR) & Stage 5 (Reconciliation) for Episode ${ingestResult.episodeId}`);
+    report('analyzeDialogueAudio', 50, '⚡ Script Fast: រំលង Stage 4 ASR (NO ASR)');
+    report('reconcileTimelineEvidence', 65, '⚡ Script Fast: រំលង Stage 5 Reconcile (Skipped)');
 
     if (jobId) {
       updateJob(jobId, {
@@ -260,37 +260,9 @@ async function runDubbingPipeline({
     }
 
     inputSegmentsForScript = deduplicateFastOcrCues(ocrResult.visualSegments || [], narratorGender);
-
-    // Step 1A: Corroborate OCR subtitles against local SenseVoice spoken Chinese audio (skipped in fast OCR-Only mode)
-    if (!isOcrOnly && ingestResult?.videoPath && fs.existsSync(ingestResult.videoPath) && inputSegmentsForScript.length > 0 && effectivePipelineMode !== GENERATION_MODES.MODE_B_RECAP) {
-      try {
-        report('analyzeDialogueAudio', 50, '🎙️ កំពុងផ្ទៀង Chinese Subtitle OCR ជាមួយសំឡេងចិនដើម (Audio Corroboration)...');
-        const audioAnalysis = await analyzeDialogueAudio({
-          videoPath: ingestResult.videoPath,
-          durationSec,
-          aiClient,
-          modelName: chosenModel,
-          startOffsetSec: 0,
-          force: shouldForceScan,
-          signal,
-        });
-        const audioSegs = Array.isArray(audioAnalysis?.audioSegments) ? audioAnalysis.audioSegments : [];
-        if (audioSegs.length > 0) {
-          const corr = corroborateOcrCuesWithAsr(inputSegmentsForScript, audioSegs);
-          inputSegmentsForScript = corr.cues;
-          console.log(
-            `[Pipeline] 🎙️ OCR+Audio Corroboration: ${corr.corroboratedCount}/${inputSegmentsForScript.length} matched spoken Chinese, ${corr.healedCount} typo(s) healed, ${corr.mergedFlickerCount} flicker(s) merged`
-          );
-        }
-      } catch (asrErr) {
-        if (asrErr?.name === 'AbortError' || signal?.aborted) throw asrErr;
-        console.warn('[Pipeline] Fast OCR audio corroboration skipped gracefully:', asrErr.message);
-      }
-    }
-
     const storedSegmentsCount = inputSegmentsForScript.length;
 
-    // Step 1B: Enrich Fast OCR cues with Acoustic F0 Pitch & Speaker ID
+    // Step 1B: Enrich Script Fast cues with Acoustic F0 Pitch & Speaker ID (NO ASR)
     const spkEnrich = await enrichAndIdentifySpeakers({
       cues: inputSegmentsForScript,
       videoPath: ingestResult?.videoPath,
@@ -311,17 +283,18 @@ async function runDubbingPipeline({
     inputSegmentsForScript = spkEnrich.cues;
     speakerIdentificationCalls += spkEnrich.speakerIdentificationCalls;
     speakerIdentificationStats = spkEnrich.speakerIdentificationStats || speakerIdentificationStats;
+    pipelineStageDurations.acousticMs += Number(spkEnrich.acousticMs || 0);
+    pipelineStageDurations.speakerIdMs += Number(spkEnrich.speakerIdMs || 0);
+    pipelineStageDurations.f0Ms += Number(spkEnrich.f0DurationMs || 0);
 
     console.log(`[Pipeline] cues detected: ${detectedCuesCount} -> segments stored: ${storedSegmentsCount}`);
     if (detectedCuesCount !== storedSegmentsCount) {
-      console.warn(`[Pipeline] ⚠️ WARNING: Fast OCR 1:1 rule mismatch! cues detected: ${detectedCuesCount} -> segments stored: ${storedSegmentsCount} (${detectedCuesCount} != ${storedSegmentsCount})`);
+      console.warn(`[Pipeline] ⚠️ WARNING: Script Fast 1:1 rule mismatch! cues detected: ${detectedCuesCount} -> segments stored: ${storedSegmentsCount} (${detectedCuesCount} != ${storedSegmentsCount})`);
     }
   } else {
-    if (needsSelectiveAsrFallback) {
-      console.warn(`[Pipeline] 🎙️ Fast OCR selective ASR fallback triggered (visualCues=${detectedCuesCount}, unresolvedFrames=${ocrResult?.ocrMeta?.unresolvedFramesCount || 0}). Running Stage 4-5 to prevent missed dialogue.`);
-    }
-    // Stage 4: Analyze Dialogue Audio & Diarization
+    // Stage 4: Analyze Dialogue Audio & Diarization (Script Full)
     report('analyzeDialogueAudio', 50, 'កំពុងស្រង់ & វិភាគសំឡេងសន្ទនាចិនដើម និងភេទសំឡេង (Audio Diarization)...');
+    const stage4Start = Date.now();
     const audioAnalysis = await analyzeDialogueAudio({
       videoPath: ingestResult.videoPath,
       durationSec,
@@ -331,6 +304,7 @@ async function runDubbingPipeline({
       force: shouldForceScan,
       signal,
     });
+    pipelineStageDurations.asrMs = Date.now() - stage4Start;
 
     const engineNotice = audioAnalysis?.audioMeta?.asrEngineUsed || 'unknown';
     const wallSec = audioAnalysis?.audioMeta?.wallTimeMs
@@ -343,12 +317,14 @@ async function runDubbingPipeline({
 
     // Stage 5: Reconcile Timeline Evidence & Legitimate Silence
     report('reconcileTimelineEvidence', 65, 'កំពុងផ្គូផ្គងភស្តុតាង Visual OCR & Audio និងរក្សាចន្លោះស្ងាត់ធម្មជាតិ...');
+    const stage5Start = Date.now();
     reconciliation = await reconcileTimelineEvidence({
       visualSegments: ocrResult.visualSegments,
       audioSegments: audioAnalysis.audioSegments,
       rawObservations: ocrResult.rawObservations,
       durationSec,
     });
+    pipelineStageDurations.reconcileMs = Date.now() - stage5Start;
 
     inputSegmentsForScript = (reconciliation.reconciledSegments || []).filter(
       (seg) => !isNonChineseAsrHallucination(seg)
@@ -373,7 +349,10 @@ async function runDubbingPipeline({
     inputSegmentsForScript = spkEnrich.cues;
     speakerIdentificationCalls += spkEnrich.speakerIdentificationCalls;
     speakerIdentificationStats = spkEnrich.speakerIdentificationStats || speakerIdentificationStats;
-    console.log(`[Pipeline] cues detected: ${ocrResult.visualSegments?.length || 0} -> segments stored: ${inputSegmentsForScript.length} (Standard mode)`);
+    pipelineStageDurations.acousticMs += Number(spkEnrich.acousticMs || 0);
+    pipelineStageDurations.speakerIdMs += Number(spkEnrich.speakerIdMs || 0);
+    pipelineStageDurations.f0Ms += Number(spkEnrich.f0DurationMs || 0);
+    console.log(`[Pipeline] cues detected: ${ocrResult.visualSegments?.length || 0} -> segments stored: ${inputSegmentsForScript.length} (Script Full)`);
   }
 
   checkAbort();
@@ -439,6 +418,7 @@ async function runDubbingPipeline({
       visualObservationsCount: ocrResult?.ocrMeta?.totalObservations || 0,
     },
     pipelineStartTime: startTime,
+    pipelineStageDurations,
     stage6Progress: 75,
     logContext: 'Pipeline',
     signal,

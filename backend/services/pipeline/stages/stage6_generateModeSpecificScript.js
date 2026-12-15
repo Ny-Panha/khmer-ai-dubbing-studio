@@ -90,11 +90,11 @@ const {
   mergeAndDeduplicateScriptSegments,
 } = require('../scriptMergeAndDedup');
 
-const STAGE6_BATCH_TIMEOUT_MS = Number(process.env.STAGE6_BATCH_TIMEOUT_MS) || 30000;
+const STAGE6_BATCH_TIMEOUT_MS = Number(process.env.STAGE6_BATCH_TIMEOUT_MS) || 22000;
 const STAGE6_RESCUE_TIMEOUT_MS = Number(process.env.STAGE6_RESCUE_TIMEOUT_MS) || 18000;
 const STAGE6_BATCH_TOTAL_BUDGET_MS = Number(process.env.STAGE6_BATCH_TOTAL_BUDGET_MS) || 75000;
 const STAGE6_RECOVERY_TOTAL_BUDGET_MS = Number(process.env.STAGE6_RECOVERY_TOTAL_BUDGET_MS) || 60000;
-const STAGE6_TRANSIENT_BACKOFF_MS = [2000, 5000, 10000];
+const STAGE6_TRANSIENT_BACKOFF_MS = [400, 800, 1500];
 
 function isStage6UnavailableError(err) {
   const status = Number(err?.status || err?.statusCode);
@@ -365,6 +365,13 @@ function buildSingleLineRescueFeedback(qualityRes = null, candidateKhmer = '') {
       `(e.g., 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់).`
     );
   }
+  if (code === 'NO_KHMER_LETTERS_FOR_DIALOGUE') {
+    return (
+      `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED because it contained ZERO Khmer letters. ` +
+      `Because the Chinese source includes a dialogue word/particle (such as 呢, 吧, 吗, 我, 你) alongside a name, you MUST include at least one natural spoken Khmer word ` +
+      `(e.g., "呢夜辰" ➜ "នែ! Ye Chen" or "ចុះ Ye Chen?", "林峰吧" ➜ "គឺ Lin Feng មែនទេ?") — NEVER output Latin-only without Khmer letters.`
+    );
+  }
   return (
     `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED (${code}${reason ? `: ${reason}` : ''}). ` +
     `Fix that exact issue and return ONE complete, natural spoken Khmer line.`
@@ -427,25 +434,31 @@ async function generateModeSpecificScript({
     } catch (_) {}
   };
 
+  const isFastOcrMode = generationMode === GENERATION_MODES.FAST_OCR;
   const isOpenAIClient = Boolean(aiClient?.isOpenAI || aiClient?.provider === 'openai');
   const cleanReqModel = String(modelName || '').trim();
+  const preferFastLite = !isOpenAIClient && isFastOcrMode && (!cleanReqModel || cleanReqModel === 'auto' || isFlashLiteModel(cleanReqModel));
   const candidateInitialModel = isOpenAIClient
     ? resolveOpenAIPrimaryModel(cleanReqModel)
-    : ((cleanReqModel && cleanReqModel !== 'auto')
-      ? cleanReqModel
-      : geminiQuotaTracker.getPreferredPrimaryModel(STAGE6_CASCADE_MODELS[0]));
-  const resolvedInitialModel = (!isOpenAIClient && isFlashLiteModel(candidateInitialModel))
+    : (preferFastLite
+      ? (isFlashLiteModel(cleanReqModel) ? cleanReqModel : 'gemini-3.5-flash-lite')
+      : ((cleanReqModel && cleanReqModel !== 'auto')
+        ? cleanReqModel
+        : geminiQuotaTracker.getPreferredPrimaryModel(STAGE6_CASCADE_MODELS[0])));
+  const resolvedInitialModel = (!isOpenAIClient && !preferFastLite && isFlashLiteModel(candidateInitialModel))
     ? STAGE6_CASCADE_MODELS[0]
     : candidateInitialModel;
-  if (!isOpenAIClient && isFlashLiteModel(candidateInitialModel)) {
+  if (preferFastLite) {
+    console.log(`[Stage 6] ⚡ Script Fast: using fast high-quota '${resolvedInitialModel}' first (skipping 20-RPD Flash cooldown waits).`);
+  } else if (!isOpenAIClient && isFlashLiteModel(candidateInitialModel)) {
     console.log(`[Stage 6] 🔒 Upgraded weak model '${candidateInitialModel}' ➜ '${resolvedInitialModel}' (flash-lite is blocked for Stage 6 translation).`);
   }
   const effectiveFallbackModels = isOpenAIClient
     ? resolveOpenAICascadeModels(resolvedInitialModel)
     : fallbackModels;
   const poolKeys = Array.isArray(aiClient?.pool?.keys) ? aiClient.pool.keys : [];
+  const modelOrderOpts = { preferFlashLite: preferFastLite };
 
-  const isFastOcrMode = generationMode === GENERATION_MODES.FAST_OCR;
   const isForce = Boolean(force || forceRegen);
   const normMode = (mode === GENERATION_MODES.MODE_B_RECAP || mode === 'cinematic_recap' || mode === 'recap')
     ? GENERATION_MODES.MODE_B_RECAP
@@ -456,6 +469,7 @@ async function generateModeSpecificScript({
     attempts: 0,
     retryRequests: 0,
     rescueRequests: 0,
+    cooldownCount: 0,
     promptTokens: 0,
     outputTokens: 0,
     totalTokens: 0,
@@ -996,9 +1010,9 @@ Return JSON ONLY matching this schema:
 }
 `;
 
-      let orderedBatchModels = buildStage6OrderedModels(activePrimaryModel, effectiveFallbackModels, retiredModels, quotaDemotedModels, poolKeys);
+      let orderedBatchModels = buildStage6OrderedModels(activePrimaryModel, effectiveFallbackModels, retiredModels, quotaDemotedModels, poolKeys, modelOrderOpts);
       if (orderedBatchModels.length === 0) {
-        orderedBatchModels = buildStage6OrderedModels(resolvedInitialModel, effectiveFallbackModels, null, null, poolKeys);
+        orderedBatchModels = buildStage6OrderedModels(resolvedInitialModel, effectiveFallbackModels, null, null, poolKeys, modelOrderOpts);
       }
 
       let recovered = false;
@@ -1011,6 +1025,7 @@ Return JSON ONLY matching this schema:
         { phase: 'batch_start', batchNum, totalBatches, modelName: firstBatchModel }
       );
 
+      let strongTransientFailures = 0;
       for (let mIdx = 0; mIdx < orderedBatchModels.length; mIdx++) {
         if (signal?.aborted) {
           throw createStage6AbortError(`Stage 6 Mode A aborted during batch ${batchNum}`);
@@ -1031,6 +1046,20 @@ Return JSON ONLY matching this schema:
             message: budgetMsg,
           });
           break;
+        }
+        // Fast-failover guard: after 2 strong-model failures (429/503/timeout) or when <= 35% of budget remains (after >= 1 failure),
+        // jump straight to the first Flash-Lite model instead of burning the rest of the 75s budget on slow/exhausted Flash pools.
+        const lowBudgetCutoffMs = Math.min(25000, effectiveBatchTotalBudgetMs * 0.35);
+        if (
+          !isOpenAIClient &&
+          !isFlashLiteModel(orderedBatchModels[mIdx]) &&
+          (strongTransientFailures >= 2 || (strongTransientFailures >= 1 && remainingBatchMs <= lowBudgetCutoffMs))
+        ) {
+          const liteIdx = orderedBatchModels.findIndex((m, idx) => idx > mIdx && isFlashLiteModel(m));
+          if (liteIdx !== -1) {
+            console.log(`[Stage 6 Mode A] ⚡ Fast-failover Batch ${batchNum}/${totalBatches}: skipping remaining slow Flash models -> '${orderedBatchModels[liteIdx]}'`);
+            mIdx = liteIdx;
+          }
         }
         const candidateModel = orderedBatchModels[mIdx];
         if (mIdx > 0) {
@@ -1166,7 +1195,13 @@ Return JSON ONLY matching this schema:
             const isTimeout = isStage6DeadlineError(err);
 
             if (isNotFound) retiredModels.add(candidateModel);
-            if (isQuota || isUnavailable || isTimeout) quotaDemotedModels.add(candidateModel);
+            if (isQuota || isUnavailable || isTimeout) {
+              quotaDemotedModels.add(candidateModel);
+              usageStats.cooldownCount += 1;
+              if (!isOpenAIClient && !isFlashLiteModel(candidateModel)) {
+                strongTransientFailures += 1;
+              }
+            }
 
             // Avoid retrying overloaded models; the next cascade attempt receives bounded backoff below.
             const canRetrySameModel = !isNotFound && !isQuota && !isUnavailable && !isTimeout && attempt + 1 < maxSameModelAttempts;
@@ -1351,13 +1386,22 @@ Return JSON ONLY matching this schema:
           const rBatchNum = Math.floor(rStart / RETRY_BATCH_SIZE) + 1;
           let pendingSlice = roundMissingIndices.slice(rStart, rStart + RETRY_BATCH_SIZE);
 
-        const orderedRetryModels = buildStage6OrderedModels(
+        let orderedRetryModels = buildStage6OrderedModels(
           activePrimaryModel,
           effectiveFallbackModels,
           retiredModels,
           quotaDemotedModels,
-          poolKeys
+          poolKeys,
+          modelOrderOpts
         ).slice(0, 6);
+        // If strong models already failed in main batches and activePrimaryModel is Flash-Lite,
+        // keep the proven working Flash-Lite model first instead of burning another 22s on slow Flash models.
+        if (!isOpenAIClient && isFlashLiteModel(activePrimaryModel)) {
+          orderedRetryModels = [
+            activePrimaryModel,
+            ...orderedRetryModels.filter((m) => m !== activePrimaryModel),
+          ];
+        }
 
         let zeroMatchAttempts = 0;
         for (const candidateModel of orderedRetryModels) {
@@ -1573,7 +1617,8 @@ Return ONE JSON object ONLY (no array, no extra commentary):
             effectiveFallbackModels,
             retiredModels,
             quotaDemotedModels,
-            poolKeys
+            poolKeys,
+            modelOrderOpts
           ).slice(0, 6);
           const rescueModelQueue = orderedSingleModels.length === 1
             ? [orderedSingleModels[0], orderedSingleModels[0]]
@@ -1866,7 +1911,7 @@ Return JSON ONLY:
     let summary = 'សម្រាយរឿងបែបកុនភាគខ្មែរ';
     let segmentsOut = [];
 
-    const modeBModels = buildStage6OrderedModels(resolvedInitialModel, effectiveFallbackModels, null, null, poolKeys);
+    const modeBModels = buildStage6OrderedModels(resolvedInitialModel, effectiveFallbackModels, null, null, poolKeys, modelOrderOpts);
     let lastModeBErr = null;
     const modeBStartedAt = Date.now();
 

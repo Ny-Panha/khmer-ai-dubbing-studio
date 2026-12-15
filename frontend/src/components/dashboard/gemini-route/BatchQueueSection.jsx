@@ -1,7 +1,11 @@
-import React from 'react';
-import { Loader2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Loader2, PauseCircle } from 'lucide-react';
 import BatchEpisodeCard from '../BatchEpisodeCard';
 import BatchStageFocusBar from '../BatchStageFocusBar';
+import {
+  VOICE_CONCURRENCY_OPTIONS,
+  VOICE_BATCH_EPISODE_CONCURRENCY,
+} from '../../../features/dubbing-runner/dubbingExecutionAdapter';
 import { KEY_THEMES } from './geminiRouteBatchHelpers';
 import { DismissibleNotificationBanner, QueueEmptyState } from './BatchQueueBanners';
 
@@ -27,6 +31,7 @@ export default function BatchQueueSection({
   const keyThemeCount = Object.keys(KEY_THEMES).length;
   const {
     pipelineMode,
+    setPipelineMode,
     dubbingMode,
     genre,
     narratorGender,
@@ -56,6 +61,8 @@ export default function BatchQueueSection({
     runnerStopStep,
     runSingleAutoFitSpeed,
     runSingleAutoCompact,
+    voiceConcurrency = VOICE_BATCH_EPISODE_CONCURRENCY,
+    setVoiceConcurrency = null,
     queueColRef,
     toggleSelect,
     handleToggleSidebarStageView,
@@ -70,6 +77,41 @@ export default function BatchQueueSection({
 
   const runningRepairCount = activeSeriesRepairJobs.filter((j) => j.status === 'running').length;
   const queuedRepairCount = activeSeriesRepairJobs.filter((j) => j.status === 'queued').length;
+
+  const voiceRunnerState = runnerStates?.voice || null;
+  const isVoiceQueueRunning = voiceRunnerState?.status === 'running';
+  const voiceActiveCount = Array.isArray(voiceRunnerState?.activeEpIds)
+    ? voiceRunnerState.activeEpIds.length
+    : (voiceRunnerState?.currentEpId ? 1 : 0);
+  const voiceTotalCount = Number(voiceRunnerState?.totalEps) || (
+    voiceActiveCount + (Array.isArray(voiceRunnerState?.queuedEpIds) ? voiceRunnerState.queuedEpIds.length : 0)
+  );
+  const voiceRateLimitPausedUntil = Number(voiceRunnerState?.rateLimitPausedUntil || 0);
+
+  const autofitRunnerState = runnerStates?.autofit || null;
+  const isAutofitQueueRunning = autofitRunnerState?.status === 'running';
+  const autofitActiveCount = Array.isArray(autofitRunnerState?.activeEpIds)
+    ? autofitRunnerState.activeEpIds.length
+    : (autofitRunnerState?.currentEpId ? 1 : 0);
+  const autofitTotalCount = Number(autofitRunnerState?.totalEps) || (
+    autofitActiveCount + (Array.isArray(autofitRunnerState?.queuedEpIds) ? autofitRunnerState.queuedEpIds.length : 0)
+  );
+
+  const [pauseNowMs, setPauseNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!voiceRateLimitPausedUntil || voiceRateLimitPausedUntil <= Date.now()) return undefined;
+    setPauseNowMs(Date.now());
+    const id = setInterval(() => {
+      const now = Date.now();
+      setPauseNowMs(now);
+      if (now >= voiceRateLimitPausedUntil) clearInterval(id);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [voiceRateLimitPausedUntil]);
+
+  const rateLimitPauseRemainingSec = voiceRateLimitPausedUntil > pauseNowMs
+    ? Math.max(1, Math.ceil((voiceRateLimitPausedUntil - pauseNowMs) / 1000))
+    : 0;
 
   return (
     <section className="batch-studio-queue-col" ref={queueColRef}>
@@ -104,6 +146,75 @@ export default function BatchQueueSection({
           >
             {selectedTargetEpisodes.length}/{episodes.length} selected
           </span>
+          {isVoiceQueueRunning && voiceTotalCount > 0 && (
+            <span
+              data-testid="voice-queue-running-badge"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '2px 8px',
+                borderRadius: 'var(--radius-xs)',
+                background: 'rgba(244, 114, 182, 0.16)',
+                border: '1px solid rgba(244, 114, 182, 0.45)',
+                color: '#F9A8D4',
+                fontFamily: 'var(--font-mono)',
+                fontVariantNumeric: 'tabular-nums',
+                fontSize: 'var(--text-2xs)',
+                fontWeight: 700,
+              }}
+              title={`កំពុងបង្កើតសំឡេង AI ស្របគ្នា ${voiceActiveCount} ភាគ ក្នុងចំណោម ${voiceTotalCount} ភាគ (Limit: ${voiceConcurrency})`}
+            >
+              <Loader2 size={11} className="animate-spin" color="#F472B6" />
+              <span>Voice · Running {voiceActiveCount}/{voiceTotalCount}</span>
+            </span>
+          )}
+          {isAutofitQueueRunning && autofitTotalCount > 0 && (
+            <span
+              data-testid="autofit-queue-running-badge"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '2px 8px',
+                borderRadius: 'var(--radius-xs)',
+                background: 'rgba(245, 158, 11, 0.16)',
+                border: '1px solid rgba(245, 158, 11, 0.48)',
+                color: '#FDE68A',
+                fontFamily: 'var(--font-mono)',
+                fontVariantNumeric: 'tabular-nums',
+                fontSize: 'var(--text-2xs)',
+                fontWeight: 700,
+              }}
+              title={`កំពុង Auto-Fit Speed ស្របគ្នា ${autofitActiveCount} ភាគ ក្នុងចំណោម ${autofitTotalCount} ភាគ (Limit: ${voiceConcurrency})`}
+            >
+              <Loader2 size={11} className="animate-spin" color="#FBBF24" />
+              <span>Auto-Fit · Running {autofitActiveCount}/{autofitTotalCount}</span>
+            </span>
+          )}
+          {isVoiceQueueRunning && rateLimitPauseRemainingSec > 0 && (
+            <span
+              data-testid="voice-queue-rate-limit-pause-badge"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '2px 8px',
+                borderRadius: 'var(--radius-xs)',
+                background: 'rgba(245, 158, 11, 0.16)',
+                border: '1px solid rgba(245, 158, 11, 0.48)',
+                color: '#FCD34D',
+                fontFamily: 'var(--font-mono)',
+                fontVariantNumeric: 'tabular-nums',
+                fontSize: 'var(--text-2xs)',
+                fontWeight: 700,
+              }}
+              title="Edge TTS 429/503 — ផ្អាកការចាប់ផ្តើមភាគថ្មី 30 វិនាទី ហើយព្យាយាមបង្កើតឃ្លាដែលបរាជ័យឡើងវិញដោយស្វ័យប្រវត្តិ"
+            >
+              <PauseCircle size={11} color="#FBBF24" />
+              <span>429/503 Pause {rateLimitPauseRemainingSec}s</span>
+            </span>
+          )}
           {episodeFilterMode === 'incomplete' && (
             <>
               <span
@@ -140,15 +251,67 @@ export default function BatchQueueSection({
             </>
           )}
         </div>
-        <span style={{ fontSize: 'var(--text-sm)', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
-          {overallStagePercent}% Ready
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div
+            data-testid="voice-concurrency-selector"
+            role="group"
+            aria-label="Episode queue concurrency (Voice & Auto-Fit)"
+            title="ចំនួនភាគដំណើរការស្របគ្នា (2. សំឡេង AI & 3. Auto-Fit Speed) — ប្តូរភ្លាមបានពេលកំពុងរត់"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              padding: '2px 6px',
+              borderRadius: 'var(--radius-xs)',
+              background: 'var(--bg-secondary-panel)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <span style={{ fontSize: 'var(--text-sm)', lineHeight: 1.5, fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+              ស្របគ្នា:
+            </span>
+            {VOICE_CONCURRENCY_OPTIONS.map((countOption) => {
+              const isSelected = Number(voiceConcurrency) === countOption;
+              return (
+                <button
+                  key={countOption}
+                  type="button"
+                  data-testid={`voice-concurrency-btn-${countOption}`}
+                  aria-pressed={isSelected}
+                  onClick={() => setVoiceConcurrency?.(countOption)}
+                  style={{
+                    minWidth: 28,
+                    height: 26,
+                    padding: '0 7px',
+                    borderRadius: 'var(--radius-xs)',
+                    fontSize: '12px',
+                    fontFamily: 'var(--font-mono)',
+                    fontVariantNumeric: 'tabular-nums',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    background: isSelected ? 'var(--bg-active-card)' : 'transparent',
+                    border: isSelected ? '1px solid var(--primary-accent)' : '1px solid transparent',
+                    color: isSelected ? 'var(--primary-accent)' : 'var(--text-secondary)',
+                    transition: 'var(--transition-fast)',
+                  }}
+                  title={`ដំណើរការ 2. សំឡេង AI & 3. Auto-Fit Speed ស្របគ្នា ${countOption} ភាគម្ដង`}
+                >
+                  {countOption}
+                </button>
+              );
+            })}
+          </div>
+          <span style={{ fontSize: 'var(--text-sm)', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
+            {overallStagePercent}% Ready
+          </span>
+        </div>
       </div>
 
       <BatchStageFocusBar
         episodes={episodes}
         selectedEpIds={selectedEpIds}
         setupOptions={{ pipelineMode, dubbingMode, genre, narratorGender, customDirection, separationPreset, translationProvider }}
+        onPipelineModeChange={setPipelineMode}
         separationPreset={separationPreset}
         onSeparationPresetChange={setSeparationPreset}
         cardStageView={cardStageView}
@@ -165,9 +328,6 @@ export default function BatchQueueSection({
         onSelectStageView={handleToggleSidebarStageView}
         onExitStageFocus={handleExitStageFocus}
         openStudioDialog={openStudioDialog}
-        isBatchRescanningGender={demucsPipeline.isBatchRescanningGender}
-        onBatchRescanGender={demucsPipeline.handleBatchRescanGender1By1}
-        onStopBatchRescanGender={demucsPipeline.handleStopBatchRescanGender}
       />
 
       {activeSeriesRepairJobs.length > 0 && (
@@ -238,6 +398,7 @@ export default function BatchQueueSection({
                 keyThemeCount={keyThemeCount}
                 cardStageView={cardStageView}
                 pipelineMode={pipelineMode}
+                onPipelineModeChange={setPipelineMode}
                 separationPreset={separationPreset}
                 runnerStates={runnerStates}
                 runnerLiveStats={runnerLiveStats}
@@ -253,7 +414,6 @@ export default function BatchQueueSection({
                 completedTtsEpIds={batchFields.completedTtsEpIds}
                 completedDemucsEpIds={batchFields.completedDemucsEpIds}
                 runningPipelineEpIds={batchFields.runningPipelineEpIds}
-                rescanningEpisodeIds={batchFields.rescanningEpisodeIds}
                 isBatchExecutionActive={isBatchExecutionActive}
                 isSelectionLocked={isActiveStageSelectionLocked}
                 isEpisodeFullyDone={isEpisodeFullyDone}
@@ -267,7 +427,6 @@ export default function BatchQueueSection({
                 handleKillDemucs={demucsPipeline.handleKillDemucs}
                 handleRetryEpisode={translateRepair.handleRetryEpisode}
                 handleRepairBrokenSegments={translateRepair.handleRepairBrokenSegments}
-                handleRescanEpisodeGender={demucsPipeline.handleRescanEpisodeGender}
                 handleBatchGenerateTTS={ttsRunner.handleBatchGenerateTTS}
                 handleBatchDemucsSeparation={demucsPipeline.handleBatchDemucsSeparation}
                 openStudioDialog={openStudioDialog}

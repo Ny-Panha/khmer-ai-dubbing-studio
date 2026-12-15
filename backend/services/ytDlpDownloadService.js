@@ -28,10 +28,25 @@ function getDownloadBaseDir() {
 }
 
 function getCookiesStorageDir() {
-  const dir = path.join(uploadsDir, "_cookies");
+  const dir = path.resolve(__dirname, "..", ".runtime", "cookies");
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
+  // One-time migration from legacy web-accessible uploads/_cookies directory
+  try {
+    const legacyDir = path.join(uploadsDir, "_cookies");
+    if (fs.existsSync(legacyDir)) {
+      const legacyFiles = fs.readdirSync(legacyDir).filter((n) => n.toLowerCase().endsWith(".txt"));
+      for (const name of legacyFiles) {
+        const src = path.join(legacyDir, name);
+        const dest = path.join(dir, path.basename(name));
+        if (!fs.existsSync(dest)) {
+          fs.copyFileSync(src, dest);
+        }
+        try { fs.unlinkSync(src); } catch (_) {}
+      }
+    }
+  } catch (_) {}
   return dir;
 }
 
@@ -265,11 +280,13 @@ function checkYtDlpStatus() {
       if (settled) return;
       settled = true;
       const defaultCookie = findDefaultCookiesFile();
+      const hasDefaultCookies = Boolean(defaultCookie.cookieFilePath);
       resolve({
         ...payload,
         baseDir: getDownloadBaseDir(),
-        defaultCookieFilePath: defaultCookie.cookieFilePath || null,
-        defaultCookieFileName: defaultCookie.fileName || null,
+        hasDefaultCookies,
+        defaultCookieFilePath: null,
+        defaultCookieFileName: hasDefaultCookies ? "cookies.txt" : null,
       });
     };
 

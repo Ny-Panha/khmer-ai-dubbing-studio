@@ -70,6 +70,8 @@ export function useEpisodeQueueView({
     stopStep: runnerStopStep,
     runSingleAutoFitSpeed,
     runSingleAutoCompact,
+    voiceConcurrency,
+    setVoiceConcurrency,
   } = useDubbingFeature(episodes);
 
   const jobsByEpisodeId = useMemo(
@@ -418,6 +420,8 @@ export function useEpisodeQueueView({
     runnerStopStep,
     runSingleAutoFitSpeed,
     runSingleAutoCompact,
+    voiceConcurrency,
+    setVoiceConcurrency,
     jobsByEpisodeId,
     activeSeriesTranslateJobs,
     hasActiveTranslateQueue,

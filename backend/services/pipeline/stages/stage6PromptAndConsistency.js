@@ -1277,7 +1277,15 @@ function isTimeoutLikeError(err) {
   );
 }
 
-function buildStage6OrderedModels(preferredModel = STAGE6_CASCADE_MODELS[0], fallbackModels = STAGE6_CASCADE_MODELS, retiredModels = null, quotaDemotedModels = null, poolKeys = []) {
+function buildStage6OrderedModels(
+  preferredModel = STAGE6_CASCADE_MODELS[0],
+  fallbackModels = STAGE6_CASCADE_MODELS,
+  retiredModels = null,
+  quotaDemotedModels = null,
+  poolKeys = [],
+  options = {}
+) {
+  const preferFlashLite = Boolean(options && options.preferFlashLite === true);
   const isOpenAIRoute = isOpenAIModel(preferredModel);
   const seen = new Set();
   const strongList = [];
@@ -1285,7 +1293,9 @@ function buildStage6OrderedModels(preferredModel = STAGE6_CASCADE_MODELS[0], fal
   const rawFallbacks = Array.isArray(fallbackModels) ? fallbackModels : STAGE6_CASCADE_MODELS;
   const sourceModels = isOpenAIRoute
     ? [preferredModel, ...rawFallbacks]
-    : [preferredModel, ...rawFallbacks, ...STAGE6_CASCADE_MODELS, ...STAGE6_EMERGENCY_LITE_FALLBACKS];
+    : (preferFlashLite
+      ? [preferredModel, ...STAGE6_EMERGENCY_LITE_FALLBACKS, ...rawFallbacks, ...STAGE6_CASCADE_MODELS]
+      : [preferredModel, ...rawFallbacks, ...STAGE6_CASCADE_MODELS, ...STAGE6_EMERGENCY_LITE_FALLBACKS]);
   for (const m of sourceModels) {
     const cleanM = String(m || '').trim();
     if (!cleanM || seen.has(cleanM)) continue;
@@ -1302,10 +1312,9 @@ function buildStage6OrderedModels(preferredModel = STAGE6_CASCADE_MODELS[0], fal
   }
 
   // Real Gemini key pool path: consult live per-(key, model) quota & 503/504 availability.
-  // 1) Ready strong Flash models ALWAYS go first (maximum translation quality).
-  // 2) If all strong Flash models are daily-exhausted or recently 503/504 busy, jump straight
-  //    to ready Flash-Lite models instead of stalling 3+ minutes on dead strong models.
-  // 3) Daily-exhausted (0/N keys until PT midnight) models are skipped whenever any live model exists.
+  // - Default (Script Full / explicit strong Flash): ready strong Flash first, then ready Flash-Lite.
+  // - Script Fast (preferFlashLite=true): ready Flash-Lite (500 RPD/key, ~8-10s) first, then strong Flash fallback.
+  // - Daily-exhausted (0/N keys until PT midnight) models are skipped whenever any live model exists.
   if (!isOpenAIRoute && Array.isArray(poolKeys) && poolKeys.length > 0 && typeof geminiQuotaTracker?.getModelAvailabilityTier === 'function') {
     const now = Date.now();
     const readyStrong = [];
@@ -1334,7 +1343,9 @@ function buildStage6OrderedModels(preferredModel = STAGE6_CASCADE_MODELS[0], fal
     classifyGroup(strongList, readyStrong, degradedStrong);
     classifyGroup(liteList, readyLite, degradedLite);
 
-    const prioritized = [...readyStrong, ...readyLite, ...degradedStrong, ...degradedLite];
+    const prioritized = preferFlashLite
+      ? [...readyLite, ...readyStrong, ...degradedLite, ...degradedStrong]
+      : [...readyStrong, ...readyLite, ...degradedStrong, ...degradedLite];
     if (prioritized.length > 0) {
       return prioritized;
     }
@@ -1349,16 +1360,16 @@ function buildStage6OrderedModels(preferredModel = STAGE6_CASCADE_MODELS[0], fal
     orderedStrong = geminiQuotaTracker.prioritizeAvailableModels(orderedStrong, poolKeys);
     orderedLite = geminiQuotaTracker.prioritizeAvailableModels(orderedLite, poolKeys);
   }
-  // Always keep strong full Flash models ahead of emergency Flash-Lite fallbacks,
-  // unless strong models have already been demoted (503/429/504) during this run.
   if (!quotaDemotedModels || quotaDemotedModels.size === 0) {
-    return [...orderedStrong, ...orderedLite];
+    return preferFlashLite ? [...orderedLite, ...orderedStrong] : [...orderedStrong, ...orderedLite];
   }
   const healthyStrong = orderedStrong.filter((m) => !quotaDemotedModels.has(m));
   const healthyLite = orderedLite.filter((m) => !quotaDemotedModels.has(m));
   const demotedStrong = orderedStrong.filter((m) => quotaDemotedModels.has(m));
   const demotedLite = orderedLite.filter((m) => quotaDemotedModels.has(m));
-  return [...healthyStrong, ...healthyLite, ...demotedStrong, ...demotedLite];
+  return preferFlashLite
+    ? [...healthyLite, ...healthyStrong, ...demotedLite, ...demotedStrong]
+    : [...healthyStrong, ...healthyLite, ...demotedStrong, ...demotedLite];
 }
 
 function extractJsonSliceFromText(text = '') {

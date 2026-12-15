@@ -63,7 +63,7 @@ async function filterAccessibleSyncSegmentsAsync(allSegments, updatedById) {
   return checks.filter(Boolean);
 }
 
-async function persistBackgroundMasterUrl(dirCtx, fullAudioUrl, fullAudioPath, deps) {
+async function persistBackgroundMasterUrl(dirCtx, fullAudioUrl, fullAudioPath, deps, masterAudioSignature = null) {
   if (!dirCtx.isEpisode || !dirCtx.cleanSeries || !dirCtx.cleanEpisode) return;
   try {
     await deps.withSeriesMetadataLock(dirCtx.cleanSeries, async () => {
@@ -74,6 +74,9 @@ async function persistBackgroundMasterUrl(dirCtx, fullAudioUrl, fullAudioPath, d
           if (!targetEp?.scriptData || !Array.isArray(targetEp.scriptData.segments)) return false;
           targetEp.fullAudioUrl = fullAudioUrl;
           targetEp.fullAudioPath = fullAudioPath;
+          if (masterAudioSignature) {
+            targetEp.masterAudioSignature = masterAudioSignature;
+          }
           if (!hasAnyRemainingOutdatedSpokenSegment(targetEp.scriptData.segments)) {
             targetEp.audioOutdated = false;
           }
@@ -139,8 +142,16 @@ async function runCoalescedMasterSync(key, entry) {
     if (syncSegments.length > 0 && !entry.cancelled) {
       await deps.createSynchronizedNarrationAudio(syncSegments, fullAudioPath);
       if (!entry.cancelled && entry.version === runVersion) {
+        let masterSig = null;
+        try {
+          const { computeMasterAudioSignature } = require("../../services/ttsService");
+          masterSig = computeMasterAudioSignature(syncSegments);
+          if (masterSig) {
+            await fs.promises.writeFile(`${fullAudioPath}.sig`, masterSig, "utf8");
+          }
+        } catch (_sigErr) {}
         const fullAudioUrl = buildMasterAudioUrl(dirCtx, fullAudioFilename);
-        await persistBackgroundMasterUrl(dirCtx, fullAudioUrl, fullAudioPath, deps);
+        await persistBackgroundMasterUrl(dirCtx, fullAudioUrl, fullAudioPath, deps, masterSig);
       }
     }
   } catch (syncErr) {

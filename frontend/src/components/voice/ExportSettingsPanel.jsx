@@ -585,14 +585,14 @@ function ExportSettingsPanel({
                     placeholder="បញ្ចូលអក្សរដើម្បីបាំងពីលើ (ឬទុកទំនេរ)..."
                     style={{
                       width: '100%',
-                      background: 'var(--bg-workspace-base)',
+                      background: 'var(--bg-desktop)',
                       border: '1px solid var(--border-subtle)',
                       color: 'var(--text-primary)',
-                      borderRadius: 5,
-                      padding: '5px 8px',
-                      fontSize: '0.72rem',
+                      borderRadius: 'var(--radius-sm)',
+                      padding: '6px 10px',
+                      fontSize: 'var(--text-sm)',
+                      lineHeight: 'var(--khmer-line-height)',
                       fontFamily: 'inherit',
-                      outline: 'none',
                     }}
                   />
                 </div>
@@ -1480,9 +1480,10 @@ function ExportSettingsPanel({
                     className="inspector-input"
                     style={{
                       width: '100%',
-                      fontSize: '0.76rem',
-                      padding: '5px 8px',
-                      background: 'var(--bg-workspace-base)',
+                      fontSize: 'var(--text-sm)',
+                      lineHeight: 'var(--khmer-line-height)',
+                      padding: '6px 10px',
+                      background: 'var(--bg-desktop)',
                       border: '1px solid var(--border-subtle)',
                       borderRadius: 5,
                       color: 'var(--text-primary)',
