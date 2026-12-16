@@ -4,7 +4,7 @@ services:
     runtime: node
     region: singapore
     rootDir: telegram_vip_bot
-    buildCommand: npm ci && npm --prefix client ci && npm run build:ui
+    buildCommand: npm ci --include=dev && npm --prefix client ci --include=dev && npm run build:ui
     startCommand: node bot.js
     healthCheckPath: /health
     disk:
