@@ -72,6 +72,42 @@ test('sanitizeKhmerCueForTts cleans Pinyin diacritics, Edge TTS rank A, symbols,
   );
 });
 
+test('quality-gate failure is terminal failed and does not write an output SRT', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srt_quality_gate_'));
+  const jobsDir = path.join(tmpRoot, 'jobs');
+  const outputDir = path.join(tmpRoot, 'output');
+  const mockClient = {
+    models: {
+      async generateContent({ contents }) {
+        const text = String(contents || '');
+        if (text.includes('castVoiceSheet')) {
+          return { text: JSON.stringify({ storySlugEn: 'QualityGate', summaryKm: 'test', castVoiceSheet: [], lockedGlossary: [], asrHomophones: [] }) };
+        }
+        return { text: JSON.stringify({ translations: {
+          '1': 'bad english', '2': 'bad english', '3': 'bad english', '4': 'bad english',
+        } }) };
+      },
+    },
+  };
+
+  try {
+    const { job, donePromise } = startSrtTranslationJob({
+      primarySrtContent: SAMPLE_ZH_SRT,
+      primaryFileName: 'quality-gate.zh.srt',
+      provider: 'auto',
+    }, { jobsDir, outputDir, mockClient });
+    await donePromise;
+    const finalJob = getSrtTranslationJob(job.id, jobsDir);
+    assert.equal(finalJob.status, 'failed');
+    assert.equal(finalJob.stageCode, 'failed');
+    assert.ok(finalJob.progress < 100);
+    assert.equal(finalJob.verificationReport.passed, false);
+    assert.equal(fs.existsSync(path.join(outputDir, finalJob.outputFileName)), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 test('verifyTranslatedCues catches Hanzi leak, disallowed English, and repeated junk while passing clean spoken Khmer', () => {
   const { cues } = parseRawSrtCues(SAMPLE_ZH_SRT);
   const badRes = verifyTranslatedCues(cues, {

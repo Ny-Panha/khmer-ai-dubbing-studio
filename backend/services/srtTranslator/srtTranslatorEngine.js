@@ -447,6 +447,14 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
       sampleWarnings: report.warnings.slice(0, 15),
     };
 
+    if (!report.passed) {
+      const qualityError = new Error(
+        `SRT quality verification failed: ${report.errorCount} errors across ${report.totalCues} cues`
+      );
+      qualityError.code = 'SRT_QUALITY_GATE_FAILED';
+      throw qualityError;
+    }
+
     // ── STAGE 4: Write Clean UTF-8 (No BOM) LF .km.srt to SRT-KHMER/ ──
     ensureDirSync(outputDir);
     const outPath = path.join(outputDir, job.outputFileName);
