@@ -16,6 +16,7 @@ function createEmptyDB() {
     selectedPlans: {},
     bakongSessions: {},
     activityLogs: [],
+    dayHistory: [],
     catalog: [],
     settings: {
       referralBonusDays: 3,
@@ -43,6 +44,7 @@ function normalizeDBShape(data) {
   if (!safe.selectedPlans || typeof safe.selectedPlans !== 'object') safe.selectedPlans = {};
   if (!safe.bakongSessions || typeof safe.bakongSessions !== 'object') safe.bakongSessions = {};
   if (!Array.isArray(safe.activityLogs)) safe.activityLogs = [];
+  if (!Array.isArray(safe.dayHistory)) safe.dayHistory = [];
   if (!Array.isArray(safe.catalog)) safe.catalog = [];
   if (!safe.settings || typeof safe.settings !== 'object') {
     safe.settings = { referralBonusDays: 3, announcementBanner: '' };
@@ -196,7 +198,8 @@ function deleteUserAndData(userId, { removePayments = true, removeActivityLogs =
       removedSlipsCount: 0,
       removedHashesCount: 0,
       removedTrxIdsCount: 0,
-      removedActivityLogsCount: 0
+      removedActivityLogsCount: 0,
+      removedDayHistoryCount: 0
     };
   }
 
@@ -223,6 +226,7 @@ function deleteUserAndData(userId, { removePayments = true, removeActivityLogs =
   let removedHashesCount = 0;
   let removedTrxIdsCount = 0;
   let removedActivityLogsCount = 0;
+  let removedDayHistoryCount = 0;
 
   if (removePayments) {
     for (const [paymentId, payment] of Object.entries(db.payments || {})) {
@@ -268,6 +272,12 @@ function deleteUserAndData(userId, { removePayments = true, removeActivityLogs =
     removedActivityLogsCount = beforeLen - db.activityLogs.length;
   }
 
+  if (removeActivityLogs && Array.isArray(db.dayHistory)) {
+    const beforeDayLen = db.dayHistory.length;
+    db.dayHistory = db.dayHistory.filter(entry => !entry || String(entry.userId) !== uid);
+    removedDayHistoryCount = beforeDayLen - db.dayHistory.length;
+  }
+
   writeDB(db);
   return {
     ok: true,
@@ -279,7 +289,8 @@ function deleteUserAndData(userId, { removePayments = true, removeActivityLogs =
     removedSlipsCount,
     removedHashesCount,
     removedTrxIdsCount,
-    removedActivityLogsCount
+    removedActivityLogsCount,
+    removedDayHistoryCount
   };
 }
 
@@ -336,6 +347,74 @@ function getActivityLogs(limit = 50) {
   const db = readDB();
   const max = Number.isFinite(Number(limit)) ? Math.max(1, Math.min(200, Number(limit))) : 50;
   return (db.activityLogs || []).slice(-max).reverse();
+}
+
+const MAX_DAY_HISTORY = 2000;
+
+function appendDayHistory({
+  userId = null,
+  days = 0,
+  action = 'add',
+  source = 'admin',
+  reason = '',
+  actorId = null,
+  actorName = '',
+  previousExpiresAt = null,
+  newExpiresAt = null,
+  createdAt = null,
+  type = null,
+  caption = null,
+  admin = null,
+  addedAt = null,
+  oldExpiry = null,
+  newExpiry = null
+} = {}) {
+  const uid = String(userId || '').trim();
+  const parsedDays = Number.parseInt(String(days), 10);
+  if (!uid || !Number.isFinite(parsedDays) || parsedDays === 0) {
+    return null;
+  }
+  const normalizedAction = action === 'reduce' || parsedDays < 0 ? 'reduce' : 'add';
+  const parsedDate = createdAt ? new Date(createdAt) : new Date();
+  const isoCreatedAt = Number.isNaN(parsedDate.getTime()) ? new Date().toISOString() : parsedDate.toISOString();
+
+  const db = readDB();
+  const entry = {
+    id: `dh_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    userId: uid,
+    type: type || (normalizedAction === 'add' && String(source || '').startsWith('admin') ? 'admin_grant' : 'day_adjustment'),
+    days: parsedDays,
+    action: normalizedAction,
+    source: String(source || 'admin').trim().slice(0, 60) || 'admin',
+    reason: String(reason || caption || '').trim().slice(0, 240),
+    caption: String(caption || reason || '').trim().slice(0, 240),
+    admin: String(admin || actorName || actorId || '').trim().slice(0, 120) || null,
+    actorId: actorId ? String(actorId).trim() : null,
+    actorName: String(actorName || '').trim().slice(0, 120),
+    added_at: addedAt || isoCreatedAt,
+    old_expiry: oldExpiry || (previousExpiresAt ? String(previousExpiresAt) : null),
+    new_expiry: newExpiry || (newExpiresAt ? String(newExpiresAt) : null),
+    previousExpiresAt: previousExpiresAt ? String(previousExpiresAt) : null,
+    newExpiresAt: newExpiresAt ? String(newExpiresAt) : null,
+    createdAt: isoCreatedAt
+  };
+  db.dayHistory.push(entry);
+  if (db.dayHistory.length > MAX_DAY_HISTORY) {
+    db.dayHistory = db.dayHistory.slice(-MAX_DAY_HISTORY);
+  }
+  writeDB(db);
+  return entry;
+}
+
+function getDayHistoryByUser(userId, limit = 50) {
+  const uid = String(userId || '').trim();
+  if (!uid) return [];
+  const max = Number.isFinite(Number(limit)) ? Math.max(1, Math.min(200, Number(limit))) : 50;
+  const db = readDB();
+  return (db.dayHistory || [])
+    .filter(item => item && String(item.userId) === uid)
+    .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())
+    .slice(0, max);
 }
 
 function getCatalog() {
@@ -910,6 +989,8 @@ module.exports = {
   getPaymentsByUser,
   appendActivityLog,
   getActivityLogs,
+  appendDayHistory,
+  getDayHistoryByUser,
   getCatalog,
   addCatalogItem,
   deleteCatalogItem,

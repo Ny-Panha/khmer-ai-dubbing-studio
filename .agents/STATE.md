@@ -6,12 +6,138 @@
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
 ## Last Session
-- **Tool:** Antigravity IDE
-- **Timestamp:** 2026-12-15 23:14 (UTC+7)
-- **Branch:** `fix/selective-clean-bgm-ducking-race`
-- **Active Environment:** Frontend Vite (`http://localhost:5175`, HMR live), Backend Node (`http://127.0.0.1:5000`, `selectiveCleanBgmService.js` updated on disk with `replaceOutputWavSafely` — restart `:5000` when current `BirthdayBreakup` queue finishes to load Windows `EPERM` fallback).
+- **Tool:** Claude Code
+- **Timestamp:** 2026-12-16 (UTC+7)
+- **Branch:** `fix/studio-audit-fable`
+- **Active Environment:** No new server or external service started by this session.
 
 ## Summary
+- Added the requested user history switch in `telegram_vip_bot/client/src/components/UserGuestView.jsx`: default `Topup` and second tab `ថែមថ្ងៃ`; topup records remain separate and unchanged, while only `type: admin_grant` records show days, date, admin, caption, and expiry transition. Empty state is `មិនទាន់មាន admin ថែមថ្ងៃទេ`.
+- Extended `telegram_vip_bot/db.js` day-history records with normalized `admin_grant` fields (`type`, `admin`, `added_at`, `caption`, `old_expiry`, `new_expiry`) while retaining legacy fields for compatibility.
+- Updated `telegram_vip_bot/expiry.js` so admin add-days records persist normalized grant metadata. Existing authenticated `/api/webapp/me` scoping remains enforced through `getDayHistoryByUser(tgUser.id)`.
+- Verification: `node --test telegram_vip_bot/webapp.test.js` passed **13/13**; syntax checks passed for `db.js`, `expiry.js`, and `webappServer.js`; `git diff --check` passed.
+- No commit, push, merge, server start, screenshot, or deletion was performed. Existing worktree changes were preserved.
+
+## Active Environment
+- No new dev server or external runtime was started by this session.
+- Branch remains `fix/studio-audit-fable`.
+
+## Next Steps
+- Build/restart the Telegram Mini App and verify visually in a normal Telegram user session; capture the requested screenshot if browser/Telegram access is available.
+- Review the combined working-tree diff before any commit.
+- Do not merge to `main`; only push `fix/studio-audit-fable` if explicitly proceeding with the original delivery request.
+
+### Previous Colab/TTS Notes (2026-12-16)
+- Colab GPU attachment was blocked by usage limits; do not retry GPU or run the benchmark on CPU in that task.
+- Existing protected checkpoint and dataset notes remain below for reference.
+
+
+- **Safety Confirmed on Google Drive (from prior mounted runtime; re-confirm after remount):**
+  - Immutable backup verified: `/content/drive/MyDrive/Khmer_TTS_Voice_Training/backups/km-KH-PisethNeural_ckpt1000_safe/` (`checkpoint-1000`, `config.json`, `vocab.json`, `tokenizer_config.json`, `added_tokens.json`, `preprocessor_config.json`).
+  - Active checkpoints verified: `checkpoint-500`, `checkpoint-1000` (`145.31 MB`), **`checkpoint-1500`** (`145.31 MB`, `lr=1e-5`, `step_loss_mel=0.283..0.306`).
+- **Dataset Source, Text & Silence Findings:**
+  - Source Edge MP3s: `mp3`, `44100 Hz`, stereo (`2 ch`), `100–115 kbps` VBR (`113.4 kbps` on ref clip) with real native `24 kHz` neural audio up to `12 kHz` (`7.5–12 kHz = +6.31 dB`, brick-wall `-24.50 dB` above `12 kHz`), downsampled to `16000 Hz` mono `PCM_16` for MMS-VITS (`model.config.sampling_rate=16000`).
+  - Training text: no word-by-word spaces (`avg_spaces=0.244`, `avg_zwsp=0.000`), identical normalization both sides.
+  - Training WAV silence (`N=100` on Colab / `N=150` local): `lead mean=34.8ms, max=40ms (>50ms: 0/100)`; `trail mean=32.9ms, max=40ms (>50ms: 0/100)`; `internal_max_gap mean=76.9ms, p95=110ms`.
+- **Prosody & `noise_scale` Grid on `checkpoint-1500` (NO EQ — only silence trim + `-16 LUFS / -1 dBTP`):**
+  - Saved all grid WAVs + eval checkpoints to Google Drive (`/content/drive/MyDrive/Khmer_TTS_Voice_Training/eval_step3_noeq/`).
+  - Best prosody params matching Edge (`4.07s`) within `±5%`: **`length_scale=1.05, noise_scale=0.5, noise_scale_w=0.8`** → **`4.01s (-1.5% vs Edge)`**, `pauses>=100ms: 0`, `maxGap=60ms` (vs Edge `70ms`).
+- **Honest Ceiling Check — Scale-Invariant PSD (`dB/Hz`, all `-16 LUFS`, NO EQ):**
+  - `Edge TTS Native (24k/44.1kHz)`: `dur=4.07s | Low=-46.3 | Mid=-59.1 | Hi(2.5-7.5k)=-78.0 | Air(7.5-12k)=-82.3 dB/Hz`
+  - `Edge TTS Downsampled (16kHz)`: `dur=4.07s | Low=-46.3 | Mid=-59.1 | Hi(2.5-7.5k)=-78.0 | Air(7.5-12k)=-93.0 dB/Hz`
+  - `MMS-VITS ckpt-1500 No-EQ (16kHz)`: `dur=4.01s | Low=-45.5 | Mid=-59.3 | Hi(2.5-7.5k)=-77.6 | Air(7.5-12k)=-93.9 dB/Hz`
+  - **`VoxPocket-TTS-Khmer ZeroShot Piseth (44.1kHz)`**: **`dur=4.04s (-0.7%) | Low=-45.9 | Mid=-58.2 | Hi(2.5-7.5k)=-78.4 | Air(7.5-12k)=-82.6 dB/Hz`** (within `0.3 dB` of Edge Native in `7.5–12 kHz` air band, `7s` on T4, zero training needed; also supports Sreymom cloning, English words, and emotions).
+  - Note on Track B `F5-TTS`: both `F5TTS_v1_Base` and `REaksaa/F5-TTS-Khmer` have `0` Khmer Unicode characters in `vocab.txt` (require custom G2P or training from scratch), whereas `muyleanging/VoxPocket-TTS-Khmer` (Apache 2.0, `44.1 kHz`) works natively out-of-the-box on raw Khmer text.
+- **Verdict & Synced Files:**
+  - **Verdict:** MMS-VITS `16 kHz` already hit the physical `8 kHz` Nyquist ceiling (cannot match `24 kHz` Edge crispness even with more training or EQ). Recommend switching studio voice cloning to **`VoxPocket-TTS-Khmer` (`44.1 kHz`)** (playable right now in Colab **Cell 16**).
+  - Updated [`build_colab_notebook.py`](file:///C:/Users/nhastar/.gemini/antigravity/brain/f86878da-0b02-4bbc-b032-6339d5ce4c81/scratch/build_colab_notebook.py) & [`khmer_tts_voice_bank/Khmer_TTS_Piseth_Sreymom_Colab.ipynb`](file:///e:/khmer_ai_dubbing_studio/khmer_tts_voice_bank/Khmer_TTS_Piseth_Sreymom_Colab.ipynb) (Crisp EQ removed; best No-EQ MMS function + Track B `VoxPocket-TTS-Khmer` 44.1 kHz function added; all 9 code cells syntax-verified).
+- **Next Steps:**
+  - Nha listens to the 3 players in Colab **Cell 16** (`Edge Native` vs `MMS ckpt-1500 16kHz` vs `VoxPocket 44.1kHz Zero-Shot Piseth`) and confirms whether to adopt `VoxPocket-TTS-Khmer` (for both Piseth & Sreymom, zero-shot or fine-tuned) into `khmer_ai_dubbing_studio`.
+  - Existing pending Studio item: Restart Backend (`node server.js` in `backend/`) once active `BingShanJiaoShou` batch finishes and click `📋 Copy Settings` (`Burn Subtitles` off).
+
+### 2026-12-16 16:47 — Ran Edge vs `checkpoint-1000` A/B Crisp EQ Test & Resumed Step 3 Half-LR (`1e-5`) Training ✅
+- **A/B Comparison in Colab Cell 14** (sentence: `'បូករួមទាំងឋានៈជាកងទ័ពបម្រុងរបស់ខ្ញុំនៅទីស្នាក់ការកណ្តាលឥឡូវនេះ'`, all normalized to `-16 LUFS / -1 dBTP`, `Audio(..., normalize=False)`):
+  1. `Edge TTS Original (-16 LUFS)`: `dur=4.07s | Low(80-500)=43.9 | Mid(0.5-2.5k)=31.1 | High(2.5-7.5k)=12.2 dB`
+  2. `checkpoint-1000 No-EQ (-16 LUFS)`: `dur=3.71s | Low(80-500)=44.2 | Mid(0.5-2.5k)=30.8 | High(2.5-7.5k)=12.6 dB`
+  3. `checkpoint-1000 + Crisp EQ (-16 LUFS)`: `dur=3.71s | Low(80-500)=43.3 | Mid(0.5-2.5k)=30.9 | High(2.5-7.5k)=16.6 dB` (`highpass=f=90`, `-3 dB @ 220 Hz`, `+3.5 dB @ 3.2 kHz`, `+4 dB treble @ 5.2 kHz`)
+- **Step 3 Training Resumed Cleanly on Colab Tesla T4:**
+  - Updated **Cell 11** to `learning_rate=1e-5`, `logging_steps=100`, and patched `run_vits_finetuning.py` right after `accelerator.load_state(...)` to override restored optimizer `lr` to `training_args.learning_rate` (`1e-5`).
+  - Verified **Cell 12** live: `Resuming from checkpoint checkpoint-1000` -> `Steps: 1011/51200` (`3.07s/it`, **`lr=1e-5`**, `step_loss_mel=0.301`, `0` errors); auto-saves to Google Drive every `500` steps (`checkpoint-1500`, `checkpoint-2000`, ...).
+- **Local Notebook Synced & Verified:**
+  - Rebuilt & syntax-checked all 9 code cells via [`build_colab_notebook.py`](file:///C:/Users/nhastar/.gemini/antigravity/brain/f86878da-0b02-4bbc-b032-6339d5ce4c81/scratch/build_colab_notebook.py) (with `crisp_eq=True` in `generate_khmer_tts()` and Step 3 `1e-5` config) and copied to [`khmer_tts_voice_bank/Khmer_TTS_Piseth_Sreymom_Colab.ipynb`](file:///e:/khmer_ai_dubbing_studio/khmer_tts_voice_bank/Khmer_TTS_Piseth_Sreymom_Colab.ipynb).
+- **Next Steps:**
+  - Keep Brave debug window open while Step 3 trains to `checkpoint-1500` / `2000` / `2500+` (~25 min per 500 steps; each checkpoint auto-saves to Drive).
+  - Listen to the 3 A/B Audio players in **Cell 14** now, and re-run Cell 14 once `checkpoint-1500` or `checkpoint-2000` finishes to hear the clearer voice.
+  - Existing pending Studio item: Restart Backend (`node server.js` in `backend/`) once active `BingShanJiaoShou` batch finishes and click `📋 Copy Settings` (`Burn Subtitles` off).
+
+### 2026-12-16 16:37 — Backed Up `checkpoint-1000`, Ran Step 1–2 Diagnosis & Inference Grid, & Installed `generate_khmer_tts()` ✅
+- **Step 0 — Drive Safety Backup Verified:**
+  - Active checkpoints on Drive: `checkpoint-500`, `checkpoint-1000` (reached Step `1031`, validation passed cleanly with `plot.py` fix).
+  - Safe backup created at `/content/drive/MyDrive/Khmer_TTS_Voice_Training/backups/km-KH-PisethNeural_ckpt1000_safe/`: `checkpoint-1000/model.safetensors` (`145.31 MB`), `model_1.safetensors` (`187.00 MB`), `optimizer.bin` (`291.13 MB`), `optimizer_1.bin` (`374.07 MB`), `random_states_0.pkl` (`0.01 MB`), `config.json`, `tokenizer_config.json`, `vocab.json`, `added_tokens.json`, `preprocessor_config.json`.
+- **Step 1 — Diagnosis Numbers (`checkpoint-1000`):**
+  1. **Sample Rates (no mismatch):** `training_wav=16000 Hz`, `edge_mp3=44100 Hz`, `model.config.sampling_rate=16000 Hz`, `output_wav=16000 Hz`.
+  2. **Loudness (short clip `'ម៉ាក់មិនគេចទេ ម៉ាក់ជាម៉ាក់ឯង'`):** Training WAV `1.73s / RMS -24.35 dB / Peak -9.96 dB`; Edge MP3 `1.73s / RMS -24.35 dB / Peak -9.96 dB`; Raw `checkpoint-1000` `1.66s / RMS -24.86 dB / Peak -9.28 dB` (loud playback in Colab was caused by `IPython.display.Audio` default `normalize=True` boosting peak to `0 dBFS`!).
+  3. **Default Params:** `speaking_rate=1.0` (`length_scale=1.0`), `noise_scale=0.667`, `noise_scale_duration=0.8`.
+  4. **Text & Silence:** `avg_spaces/clip=0.24`, `avg_spaces/char=0.0089` (no word-by-word spaces), `avg_lead_sil=39.6 ms`, `avg_trail_sil=54.6 ms` (no long padding); `vocab.json` has `74` tokens with only `'1'` among digits (numbers/names must be written in Khmer words).
+  5. **Training State:** `checkpoint-1000` is `~0.78 epochs` of `20,471` clips (`LR=2e-5`, `loss_mel` still dropping `0.390 -> 0.364 -> 0.320 -> 0.314 -> 0.305` — undertrained).
+- **Step 2 — Inference Grid + Final Function:**
+  - Generated & saved `51` test WAVs (`length_scale` `1.0/0.9/0.85/0.8`, `noise_scale` `0.667/0.5/0.4`, `noise_scale_w` `0.8/0.6`, silence-trimmed + `-16 LUFS / -1 dBTP`) to `/content/drive/MyDrive/Khmer_TTS_Voice_Training/inference_tests_ckpt1000/`.
+  - Closest duration match: `ls=1.0` (`5.3%` err vs Edge); fastest natural match within `10%` of Edge: `ls=0.9` (`speaking_rate=1.111`, `8.7–9.0%` err) with `noise_scale=0.5`, `noise_scale_w=0.6`.
+  - Installed `generate_khmer_tts()` in **Cell 14** and synced to Drive (`All changes saved`), [`khmer_tts_voice_bank/Khmer_TTS_Piseth_Sreymom_Colab.ipynb`](file:///e:/khmer_ai_dubbing_studio/khmer_tts_voice_bank/Khmer_TTS_Piseth_Sreymom_Colab.ipynb), and [`build_colab_notebook.py`](file:///C:/Users/nhastar/.gemini/antigravity/brain/f86878da-0b02-4bbc-b032-6339d5ce4c81/scratch/build_colab_notebook.py).
+- **Next Steps:**
+  - Listen to Cell 14 (`checkpoint-1000` with `ls=0.9, ns=0.5, nsw=0.6`, `-16 LUFS`, `normalize=False`) and test WAVs in Drive `inference_tests_ckpt1000/`.
+  - If still muffled (expected at `0.78` epochs), proceed to **Step 3**: resume training from `checkpoint-1000` with half LR (`1e-5`) to `3,000–5,000` steps.
+  - Existing pending Studio item: Restart Backend (`node server.js` in `backend/`) once active `BingShanJiaoShou` batch finishes and click `📋 Copy Settings` (`Burn Subtitles` off).
+
+### 2026-12-16 13:50 — Fixed `Burn Subtitles` & Scoped Export Settings Not Copying Across Episodes / New Episodes ✅
+- **Root Causes:**
+  1. `Copy Settings` (`Apply Settings To`: `episode` / `folder` / `global`) only copied the 4 `YouTube Safe Edit` keys (`enableMirrorFlip`, `zoomScale`, `enableColorGrade`, `youtubeSafeAudio`), ignoring `burnSubtitles`, `subtitleStyle`, `subtitleColor`, `subtitleSize`, `verticalStyle`, Sponsor Ads, and Video Ads — so switching episodes or creating new episodes reset `Burn Subtitles` back to `true`.
+  2. `VoiceSettings.jsx` `handleChange` preserved stale nested `exportVideo` (`burnSubtitles: true`) alongside flat `burnSubtitles: false`, causing `episodeModel.js` `normalizeVoiceSettings` (`srcExp.burnSubtitles ?? src.burnSubtitles`) to revert `burnSubtitles` back to `true` on disk during `/sync`.
+  3. `ExportSettingsPanel.jsx:2064` called `onApplyVideoEditSettings(videoEditScope)` (string) instead of `{ scope: videoEditScope, settings }`.
+- **Fixes:**
+  - `backend/services/globalLogoSettingsService.js` & `frontend/src/utils/projectStorage.js`: Added `SCOPED_EXPORT_SETTING_KEYS`, `extractScopedExportSettings`, `normalizeScopedVideoEditSettings`, `areScopedVideoEditSettingsEqual`, and `stripDerivedVoiceSettingGroups` (reused in `saveVoiceSettings`, `saveEpisodeState`, `applyVideoEditSettingsToSeriesList`, and `resolveStickyVoiceSettings` — preserving `youtubeTransform` comparison parity in `areVideoEditSettingsEqual`).
+  - `backend/services/episode/episodeVideoSettings.js`, `episodeCrud.js`, `episodeSync.js`, `backend/routes/videoRoutes.js`: Extended `applyScopedVideoEditSettings`, `getInheritedVideoEditSettings`, `applyInheritedVideoEditToNewEpisode`, and `split-video-episodes` to persist & inherit scoped export settings (including `burnSubtitles`), invalidated stale `renderedVideo` on `burnSubtitles` change, and stripped stale derived nested voice groups in `episodeSync.js` / `applyVideoEditPatchToEpisode`.
+  - `frontend/src/hooks/useSeriesManager.js`, `frontend/src/App.jsx`, `frontend/src/components/voice/VoiceSettings.jsx`, `ExportSettingsPanel.jsx`: Stripped stale derived nested voice groups in `VoiceSettings.handleChange` & `App.jsx`, wired `SCOPED_EXPORT_SETTING_KEYS` into scoped apply + `handleApplyVideoEditScope`, fixed `ExportSettingsPanel` `Copy Settings` payload (`{ scope, settings }`), and prevented `Current Episode Only` or Folder A `burnSubtitles: false` from bleeding into untouched episodes or Folder B.
+  - `backend/tests/scoped_export_burn_subtitles.test.js` *(new, registered in `test:core` & `scripts/checkAll.js`)*: 4 comprehensive tests covering stale `exportVideo` sync guard, backend `folder`/`episode`/`global` + `createNewEpisode` inheritance, frontend `projectStorage` scoping + isolation, and UI wiring.
+- **Verification:**
+  - `node --test backend/tests/scoped_export_burn_subtitles.test.js`: **4/4 PASS** (`1.36s`).
+  - `npm run check:all`: Backend lint (`7.33s`), Frontend lint (`14.31s`), Vite build (`19.05s`), Backend syntax (`6/6`), Python workers (`5/5`) ALL PASS; note under 29-way parallel `node --test` CPU contention `demucs_worker_stability_and_watchdog.test.js` hit its 1.5s/15s Python spawn stall timeout, and passed **6/6** standalone (`8.86s`) and **202/202 PASS** across all 29 core suites with `--test-concurrency=4` (`28.95s`). Zero leftover test projects in `backend/uploads/projects/`.
+- **Next Steps:** Restart Backend (`Ctrl+C` → `node server.js` in `backend/`) once active `BingShanJiaoShou` batch finishes, refresh Studio (`F5`), then uncheck `Burn Subtitles` (with `All Episodes in BingShanJiaoShou (115)` selected) and click `📋 Copy Settings` once.
+
+### 2026-12-16 12:25 — Packaged & Uploaded Piseth/Sreymom TTS Datasets + Google Colab Notebook to Google Drive ✅
+- **Voice Bank Audit (`khmer_tts_voice_bank/`):**
+  - `km-KH-PisethNeural`: **28,372** paired `.mp3`+`.json` (`13.85 hrs`, `649.43 MB` raw MP3; **26,540** clean `1.0x` Khmer clips = `13.27 hrs`).
+  - `km-KH-SreymomNeural`: **28,845** paired `.mp3`+`.json` (`14.54 hrs`, `633.24 MB` raw MP3; **27,029** clean `1.0x` Khmer clips = `13.95 hrs`).
+- **Standard Dataset Archives & Colab Notebook Built (`scratch/export/`):**
+  - Each ZIP contains `audio/<id>.mp3`, `metadata_clean.csv`, `metadata_ljspeech_clean.csv`, `metadata_all.csv`, `metadata_full.jsonl`, and `README.md`.
+  - Created syntax-verified `Khmer_TTS_Piseth_Sreymom_Colab.ipynb` supporting Google Drive mount, parallel FFmpeg MP3->mono WAV conversion (`16000`/`22050`/`24000 Hz`), `facebook/mms-tts-khm` vocab filtering (`is_uroman: false`), Hugging Face `AudioFolder` + LJSpeech + F5-TTS CSV generation, and Track A `ylacombe/finetune-hf-vits` (`facebook/mms-tts-khm`) training with Drive checkpoint resume.
+- **Uploaded to Google Drive (`https://drive.google.com/drive/folders/1JgJX1bRI7bf4nvibjWOVVs56DT6ws7X1`):**
+  - `Khmer_TTS_Piseth_Sreymom_Colab.ipynb` (`1RE_J3Ik1BnWTGKSk2VszCHMOYrKt7_Ve`, Colab link: `https://colab.research.google.com/drive/1RE_J3Ik1BnWTGKSk2VszCHMOYrKt7_Ve`)
+  - `km-KH-PisethNeural_dataset.zip` (`1L_aGALhA6g_7Xnc9O-ZRFH1fal0WHXVK`, `664.3 MB`)
+  - `km-KH-SreymomNeural_dataset.zip` (`1O_fwG88NnU1U9BqCs70NeozSxwrLtnVI`, `648.4 MB`)
+  - `dataset_manifest.json` (`1TZoyEoPLZf9dGAFnW11C6iWYcFJVC3Wz`, `978 B`)
+- **Next Steps:** Open the Colab notebook link, select GPU runtime (T4/L4/A100), pick `km-KH-PisethNeural` or `km-KH-SreymomNeural`, and run Steps 1–4 + Track A training; existing repo pending items (`telegram_vip_bot` restart & `fix/selective-clean-bgm-ducking-race` merge) remain untouched.
+
+### 2026-12-16 11:51 — Added VIP Day Grant & Adjustment History (`myDayHistory`) + Admin Reason Inputs in `telegram_vip_bot` ✅
+- **Database & Expiry Tracking (`telegram_vip_bot/db.js`, `expiry.js`):**
+  - Added `dayHistory` store, `appendDayHistory()`, `getDayHistoryByUser()`, and `deleteUserAndData()` purge cleanup in `db.js`.
+  - Wired `addDaysToUser()`, `addDaysToAllActiveUsers()`, `exp_grace3d`, and `buildBonusDaysNoticeText()` in `expiry.js` to automatically log added days (`+days`), date/time, source, actor, new expiry, and optional custom `reason` (also shown in Bot DM when provided).
+- **Backend & Bot Wiring (`telegram_vip_bot/webappServer.js`, `bot.js`):**
+  - Returned `myDayHistory` on `GET /api/webapp/me`.
+  - Recorded day history across `/api/webapp/admin/vip/add-days`, `/api/webapp/admin/vip/add-days-all`, `/api/webapp/admin/vip/add-days-batch`, `/api/webapp/admin/vip/remove` (`mode === 'reduce'`), `/api/webapp/admin/payments/approve` (referral bonus), plus Bot `activateVipSubscription`, `add_days_confirm`, and `add_days_all_confirm`.
+- **Mini App Admin & User History UI (`AddVipSheet.jsx`, `AdminMembersTab.jsx`, `AdminManageTab.jsx`, `App.jsx`, `UserGuestView.jsx`):**
+  - Added `មូលហេតុបន្ថែមថ្ងៃ` input + quick preset chips in `AddVipSheet.jsx`, `AdminMembersTab.jsx` (both extend & reduce sheets), and `AdminManageTab.jsx` (`Bulk Days Sheet`), keeping zero emoji pictographs.
+  - Upgraded User Tab 3 (`ប្រវត្តិ` in `UserGuestView.jsx`) with `ទាំងអស់ / ថ្ងៃ VIP / បង់ប្រាក់` filter pills and chronological cards displaying days (`+X ថ្ងៃ` / `-X ថ្ងៃ`), date & time (`formatDisplayDateTime`), reason (`មូលហេតុ`), actor (`ដោយ ...`), and new expiry date.
+- **Verification:**
+  - `node --check` passed on `db.js`, `expiry.js`, `webappServer.js`, `bot.js`.
+  - `npm --prefix telegram_vip_bot run build:ui` built `telegram_vip_bot/webapp/` cleanly in `3.00s`.
+  - `npm --prefix telegram_vip_bot test`: **37/37 PASS** (`ui.test.js`, `verification_and_expiry.test.js`, `webapp.test.js` including new `myDayHistory` + zero-emoji checks).
+- **Next Steps:** Restart/deploy `telegram_vip_bot` so users see the updated Mini App `ប្រវត្តិ` tab live (note: existing `db.json` has no retroactive `dayHistory` for past manual additions before this update; all new day grants/adjustments are recorded automatically).
+
+### 2026-12-16 10:20 — Created 16:9 Banner for `FanChaXiaoHua` (ស្រីស្អាតទឹកកកប្រចាំសាលា មុខត្រជាក់ ក្នុងចិត្តស្រឡាញ់ខ្ញុំ) ✅
+- **Master Banner Saved:** [`banner/FanChaXiaoHua_Banner.jpg`](file:///e:/khmer_ai_dubbing_studio/banner/FanChaXiaoHua_Banner.jpg) (`1344x756` JPEG, 16:9 widescreen, `681,315` bytes).
+- **Design Details:** 3D CGI donghua key-art banner preserving exact likenesses of Lin Qingxue (platinum-blonde hair, black blazer, geometric earrings, layered silver necklaces, icy blue rim light & frost particles) and Su Zhou (messy dark hair, `1 8 9 8` off-white tee, silver pendant, warm golden sunset glow) on a twilight university glass skybridge with zero text clutter.
+- **Next Steps:** Use `banner/FanChaXiaoHua_Banner.jpg` for cover/promo, or ask if Khmer title text overlay is needed; code review/merge on `fix/selective-clean-bgm-ducking-race` remains pending.
 
 ### 2026-12-15 23:14 — Fixed Selective Clean BGM Ducking, Completion Race, Stale Preview URL & Legacy Cache Stem on `fix/selective-clean-bgm-ducking-race` ✅
 - **Fixes Applied (branch `fix/selective-clean-bgm-ducking-race`, not merged to `main`):**
@@ -991,3 +1117,57 @@
 ---
 
 > Historical sessions (Nov 2026 – 2026-12-09) archived in [STATE_ARCHIVE_2026_11_12.md](./archive/STATE_ARCHIVE_2026_11_12.md).
+
+
+### 2026-12-16 20:30 — Prepared Kaggle GPU fallback benchmark
+- Created `khmer_tts_voice_bank/Khmer_TTS_Piseth_Sreymom_Kaggle_Benchmark.ipynb` without changing Studio source files.
+- Notebook is self-contained/resumable and Drive-independent: GPU diagnostic gate, Kaggle `/kaggle/input` path configuration, bounded package/version diagnostics, one-sentence VoxPocket smoke gate, five-sentence Edge vs MMS checkpoint-1500 vs VoxPocket ASR benchmark, and bounded controlled grid.
+- No upload, publishing, private Drive URL/token, or checkpoint modification was performed. Notebook was JSON/Python-syntax validated locally but not executed because this environment has no Kaggle runtime/GPU.
+
+## Active Environment
+- Colab remains **BLOCKED — GPU usage limit/quota attach failure**; no retries performed.
+- Kaggle notebook is local-only and not uploaded or published.
+
+## Next Steps
+- Attach the user-owned private Kaggle Dataset, set `INPUT_ROOT`/checkpoint paths, then run the first GPU diagnostic cell.
+- If GPU is unavailable, stop; do not run the benchmark on CPU.
+
+### 2026-12-16 20:35 — Final Colab GPU attempt blocked; Kaggle fallback prepared
+- **Colab GPU outcome:** Completed the requested one-time reset (`Disconnect and delete runtime`), waited about one minute, and reconnected with T4 selected. Colab showed the exact blocker: `Cannot connect to GPU backend` / `You cannot currently connect to a GPU due to usage limits in Colab.` No further retries will be made.
+- **Drive/checkpoint verification:** Not performed in this final attempt because no runtime attached. No Drive mount or checkpoint files were modified. The previously verified protected checkpoints remain recorded as `checkpoint-1500` (`145.31 MB`) and the safe `checkpoint-1000` backup (`145.31 MB`), but they were not re-verified after this failed reconnect.
+- **Smoke/benchmark status:** No diagnostic cell, VoxPocket smoke test, five-sentence ASR benchmark, or CPU benchmark ran in this attempt.
+- **Kaggle fallback created:** `/e/khmer_ai_dubbing_studio/khmer_tts_voice_bank/Khmer_TTS_Piseth_Sreymom_Kaggle_Benchmark.ipynb` (also repo path `khmer_tts_voice_bank/Khmer_TTS_Piseth_Sreymom_Kaggle_Benchmark.ipynb`). It contains a GPU diagnostic gate, Kaggle `/kaggle/input` configuration, bounded VoxPocket smoke test, and five-sentence ASR benchmark for the Edge/MMS checkpoint-1500/VoxPocket comparison. The notebook was JSON/Python-syntax validated locally but not executed without Kaggle GPU access.
+- **Upload status:** **No upload, publishing, private Drive URL/token sharing, or data transfer occurred.** The notebook is local-only.
+
+## Active Environment
+- Colab: **BLOCKED — GPU usage limit/quota attach failure**; no runtime is attached.
+- Kaggle fallback: local notebook only; no Kaggle session or GPU is active.
+- Existing Studio services remain documented above (`http://localhost:5175` frontend and `http://localhost:5000` backend); this task started no programs.
+
+## Next Steps
+- If proceeding, attach the user-owned private Kaggle Dataset containing the existing dataset ZIPs/checkpoints, set `INPUT_ROOT` and checkpoint paths in the fallback notebook, and run only its first GPU diagnostic cell.
+- If Kaggle is CPU-only, stop without running the smoke test or benchmark. Do not upload the user's data anywhere else without explicit permission.
+
+### 2026-12-16 — Final Kaggle package verification
+- **Result: PARTIAL / not upload-ready.** Verified local staging at `/e/khmer_ai_dubbing_studio/khmer_tts_voice_bank/kaggle_upload/khmer-tts-piseth-sreymom-benchmark/`; there is no ZIP because MMS `checkpoint-1500` is absent. Do not upload until it is copied into `checkpoint-1500/` and inventoried.
+- Verified staged files and byte sizes: notebook `18,460`; `MISSING_CHECKPOINT.txt` `76`; Piseth `metadata.json` `407`, `reference.mp3` `74,320`, `reference.txt` `207`; Sreymom `metadata.json` `406`, `reference.mp3` `66,438`, `reference.txt` `204`. Total `160,518` bytes.
+- No full `664 MB` / `648 MB` datasets are present. They remain excluded because this notebook is inference-only and uses one packaged reference per selected speaker; it does not train or calculate corpus-wide statistics.
+- Notebook path alignment verified: `INPUT_ROOT=/kaggle/input/khmer-tts-piseth-sreymom-benchmark`, references under `references/<speaker>/`, checkpoint expected at `checkpoint-1500/`, and optional Edge directory expected at `edge_samples/`. First executable cell is the GPU gate (`nvidia-smi`, `torch.cuda.is_available()`, hard stop on CPU). Internet-required installs are `voxcpm`, `soundfile`, `transformers`, `safetensors`, and `faster-whisper`; public model downloads are documented.
+- Privacy scan found no private URLs, tokens, cookies, or credentials in the package text. README now contains the complete inventory, upload blocker, and private-only workflow. No upload or publication occurred.
+- Verification found no unrelated source changes in the package task; the pre-existing working tree contains unrelated modified files outside this package.
+
+## Active Environment
+- Colab remains blocked by GPU quota; no Kaggle session or GPU is active.
+- No program was started by this verification. Existing Studio services are unchanged.
+
+## Next Steps
+1. Copy the authorized MMS `checkpoint-1500/` into `/e/khmer_ai_dubbing_studio/khmer_tts_voice_bank/kaggle_upload/khmer-tts-piseth-sreymom-benchmark/checkpoint-1500/`.
+2. Verify and record every checkpoint file and size, then create the ZIP/package only after the checkpoint is present.
+3. Create a **Private** Kaggle Dataset, verify phone, attach notebook, set GPU T4 and Internet ON, Run All, and download `/kaggle/working/khmer_benchmark/` results ZIP. Never make the dataset public.
+
+- Local staging folder: `khmer_tts_voice_bank/kaggle_upload/khmer-tts-piseth-sreymom-benchmark/`.
+- Notebook updated to use `/kaggle/input/khmer-tts-piseth-sreymom-benchmark/`, with the GPU diagnostic gate still the first executable cell; JSON and all code-cell AST validation passed.
+- Packaged private reference clips and exact transcripts: Piseth `reference.mp3` 74,320 bytes / `reference.txt` 207 bytes; Sreymom `reference.mp3` 66,438 bytes / `reference.txt` 204 bytes; metadata files 407 and 406 bytes.
+- Full datasets were excluded because this is inference-only and needs one reference clip per selected speaker, not corpus training/statistics.
+- MMS `checkpoint-1500` was not found locally, and no Edge five-sentence samples were found. Therefore no ZIP was created and the staging folder is not upload-ready. `README.md` contains the blocker and exact private Kaggle steps.
+- No Kaggle upload, publication, external transfer, checkpoint overwrite, source deletion, or unrelated Studio change was performed.

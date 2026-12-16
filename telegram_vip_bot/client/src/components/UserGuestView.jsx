@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   ArrowSquareOut,
+  CalendarPlus,
   Check,
   ChatCircleDots,
   Copy,
@@ -72,6 +73,7 @@ export default function UserGuestView({
   const [slipTrxId, setSlipTrxId] = useState('');
   const [submittingSlip, setSubmittingSlip] = useState(false);
   const [idCopied, setIdCopied] = useState(false);
+  const [historyFilter, setHistoryFilter] = useState('topup'); // 'topup' | 'days'
   const fileInputRef = useRef(null);
   const copyIdTimerRef = useRef(null);
 
@@ -588,52 +590,43 @@ export default function UserGuestView({
         </div>
       )}
 
-      {/* ==================== TAB 3: PAYMENT HISTORY ==================== */}
-      {userTab === 'library' && (
-        <div className="space-y-4">
-          <div className="px-0.5">
-            <h2 className="text-[16px] font-semibold text-[#F4F4F5]">ប្រវត្តិបង់ប្រាក់</h2>
-            <p className="text-xs text-zinc-500">វិក្កយបត្រទាំងអស់ដែលអ្នកបានផ្ញើ</p>
-          </div>
-
-          {!me?.myPayments || me.myPayments.length === 0 ? (
-            <div className="flex items-center gap-3 rounded-2xl border border-white/[0.07] bg-[#161618] px-4 py-6 text-zinc-400">
-              <Receipt size={22} weight="duotone" className="shrink-0 text-zinc-500" />
-              <div>
-                <div className="text-sm font-medium text-zinc-300">មិនទាន់មានប្រវត្តិបង់ប្រាក់ទេ</div>
-                <div className="text-xs text-zinc-500">វិក្កយបត្រដែលអ្នកផ្ញើនឹងបង្ហាញនៅទីនេះ។</div>
+      {/* ==================== TAB 3: TOPUP & ADMIN-GRANTED DAYS HISTORY ==================== */}
+      {userTab === 'library' && (() => {
+        const myPayments = Array.isArray(me?.myPayments) ? me.myPayments : [];
+        const myDayHistory = (Array.isArray(me?.myDayHistory) ? me.myDayHistory : [])
+          .filter((item) => item?.type === 'admin_grant');
+        const visibleEntries = historyFilter === 'days' ? myDayHistory : myPayments;
+        const filterPills = [
+          { id: 'topup', label: 'Topup', count: myPayments.length },
+          { id: 'days', label: 'ថែមថ្ងៃ', count: myDayHistory.length }
+        ];
+        return (
+          <div className="space-y-4">
+            <div className="space-y-2.5 px-0.5">
+              <div><h2 className="text-[16px] font-semibold text-[#F4F4F5]">ប្រវត្តិគណនី VIP</h2><p className="text-xs text-zinc-500">ប្រវត្តិ Topup និងថ្ងៃ VIP ដែល Admin បានបន្ថែមជូនអ្នក</p></div>
+              <div role="tablist" aria-label="ប្រវត្តិ VIP" className="grid grid-cols-2 gap-1 rounded-xl border border-white/[0.08] bg-[#0B0B0D] p-1">
+                {filterPills.map((pill) => { const active = historyFilter === pill.id; return <button key={pill.id} type="button" role="tab" aria-selected={active} onClick={() => { haptic('light'); setHistoryFilter(pill.id); }} className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${active ? 'bg-gradient-to-br from-[#F5C451] to-[#D99B26] text-[#111214]' : 'text-zinc-400 active:bg-white/[0.05]'}`}><span>{pill.label}</span><span className={`rounded-full px-1.5 py-0.5 text-[10px] tabular-nums ${active ? 'bg-black/15' : 'bg-white/[0.06]'}`}>{pill.count}</span></button>; })}
               </div>
             </div>
-          ) : (
-            <div className="divide-y divide-white/[0.06] overflow-hidden rounded-2xl border border-white/[0.07] bg-[#161618]">
-              {me.myPayments.map((p) => (
+            {visibleEntries.length === 0 ? <div className="flex items-center gap-3 rounded-2xl border border-white/[0.07] bg-[#161618] px-4 py-6 text-zinc-400">{historyFilter === 'days' ? <CalendarPlus size={22} weight="duotone" className="shrink-0 text-zinc-500" /> : <Receipt size={22} weight="duotone" className="shrink-0 text-zinc-500" />}<div><div className="text-sm font-medium text-zinc-300">{historyFilter === 'days' ? 'មិនទាន់មាន admin ថែមថ្ងៃទេ' : 'មិនទាន់មានប្រវត្តិ Topup ទេ'}</div><div className="text-xs text-zinc-500">{historyFilter === 'days' ? 'ពេល Admin បន្ថែមថ្ងៃ VIP ជូនអ្នក វានឹងបង្ហាញនៅទីនេះ។' : 'វិក្កយបត្រ Topup របស់អ្នកនឹងបង្ហាញនៅទីនេះ។'}</div></div></div> : <div className="divide-y divide-white/[0.06] overflow-hidden rounded-2xl border border-white/[0.07] bg-[#161618]">
+              {historyFilter === 'days' ? visibleEntries.map((d) => { const daysNum = Number(d.days || 0); const daysText = daysNum > 0 ? `+${daysNum} ថ្ងៃ` : `${daysNum} ថ្ងៃ`; const oldExpiry = d.old_expiry || d.previousExpiresAt; const newExpiry = d.new_expiry || d.newExpiresAt; return <div key={d.id || `day_${d.added_at || d.createdAt}`} className="flex items-start gap-3 px-4 py-3.5"><span className="mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-emerald-500/25 bg-emerald-500/10 text-emerald-400"><CalendarPlus size={16} weight="duotone" /></span><div className="min-w-0"><div className="text-[13.5px] font-semibold leading-snug text-[#F4F4F5]">Admin ថែម VIP {daysText}</div><div className="mt-1 text-xs text-zinc-400">{formatDisplayDateTime(d.added_at || d.createdAt)} • ដោយ {d.admin || d.actorName || 'Admin'}</div><div className="mt-0.5 text-[11px] text-zinc-400">{d.caption || d.reason || 'Admin បន្ថែមថ្ងៃ VIP'}</div>{(oldExpiry || newExpiry) && <div className="mt-0.5 text-[11px] text-zinc-500">{oldExpiry ? formatDisplayDate(oldExpiry) : '-'} → {newExpiry ? formatDisplayDate(newExpiry) : '-'}</div>}</div></div>; }) : visibleEntries.map((p) => (
                 <div key={p.id} className="flex items-center justify-between gap-3 px-4 py-3">
                   <div className="min-w-0">
-                    <div className="truncate text-[14px] font-semibold text-[#F4F4F5]">
-                      {p.planTitle} (${p.planPriceUsd})
-                    </div>
+                    <div className="truncate text-[14px] font-semibold text-[#F4F4F5]">{p.planTitle} (${p.planPriceUsd})</div>
                     <div className="mt-0.5 truncate text-xs text-zinc-500">
                       {formatDisplayDateTime(p.requestedAt)}
                       {p.rejectReason ? ` • ${p.rejectReason}` : p.transactionId ? ` • ${p.transactionId}` : ''}
                     </div>
                   </div>
-                  <span
-                    className={`shrink-0 text-xs font-semibold ${
-                      p.status === 'approved'
-                        ? 'text-emerald-400'
-                        : p.status === 'rejected'
-                          ? 'text-rose-400'
-                          : 'text-[#E5B84B]'
-                    }`}
-                  >
+                  <span className={`shrink-0 text-xs font-semibold ${p.status === 'approved' ? 'text-emerald-400' : p.status === 'rejected' ? 'text-rose-400' : 'text-[#E5B84B]'}`}>
                     {p.status === 'approved' ? 'អនុម័ត' : p.status === 'rejected' ? 'បដិសេធ' : 'រង់ចាំ'}
                   </span>
                 </div>
               ))}
-            </div>
-          )}
-        </div>
-      )}
+            </div>}
+          </div>
+        );
+      })()}
     </div>
   );
 }

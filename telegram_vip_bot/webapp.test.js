@@ -42,7 +42,7 @@ function makeTempDb() {
   };
 }
 
-async function startTestServer({ db, bot = null, nowDate = new Date('2026-12-08T00:00:00Z') }) {
+async function startTestServer({ db, bot = null, nowDate = new Date('2026-12-08T00:00:00Z'), nowProvider = null }) {
   const server = createWebAppServer({
     db,
     bot,
@@ -59,7 +59,7 @@ async function startTestServer({ db, bot = null, nowDate = new Date('2026-12-08T
     },
     vipChannelId: '-1001234567890',
     adminChatId: String(ADMIN_USER.id),
-    nowProvider: () => nowDate,
+    nowProvider: nowProvider || (() => nowDate),
     logger: { log: () => {}, warn: () => {}, error: () => {} }
   });
 
@@ -823,6 +823,7 @@ test('Mini App new features: payment approval/rejection, revenue stats, broadcas
     const clientFiles = [
       path.join(__dirname, 'client', 'index.html'),
       path.join(__dirname, 'client', 'src', 'App.jsx'),
+      path.join(__dirname, 'client', 'src', 'components', 'AddVipSheet.jsx'),
       path.join(__dirname, 'client', 'src', 'components', 'BottomSheet.jsx'),
       path.join(__dirname, 'client', 'src', 'components', 'AdminHomeTab.jsx'),
       path.join(__dirname, 'client', 'src', 'components', 'AdminMembersTab.jsx'),
@@ -1183,5 +1184,140 @@ test('POST /api/webapp/admin/vip/remove with mode=purge deletes user, payments, 
   } finally {
     await srv.close();
     cleanup();
+  }
+});
+
+test('User /api/webapp/me exposes myDayHistory for admin add-days, bulk add, reduce-days, and referral bonuses with timestamps and reasons', async () => {
+  const ctx = makeTempDb();
+  let tick = 0;
+  const baseMs = new Date('2026-12-16T04:00:00Z').getTime();
+  const nowProvider = () => new Date(baseMs + (tick++) * 60000);
+  const nowSec = Math.floor(baseMs / 1000);
+
+  const sentDms = [];
+  const mockBot = {
+    sendMessage: async (chatId, text) => {
+      sentDms.push({ chatId: String(chatId), text });
+      return { message_id: sentDms.length };
+    },
+    unbanChatMember: async () => {},
+    createChatInviteLink: async () => ({ invite_link: 'https://t.me/+MockRefInvite' })
+  };
+
+  ctx.db.saveUser({
+    userId: String(REGULAR_USER.id),
+    name: 'Regular Viewer',
+    username: REGULAR_USER.username,
+    status: 'active',
+    expiresAt: new Date(baseMs + 5 * 86400000).toISOString()
+  });
+
+  // Referrer link recorded before friend pays
+  ctx.db.recordReferral({ referrerId: String(REGULAR_USER.id), referredUserId: '777001' });
+  ctx.db.savePendingPayment({
+    id: 'pay_ref_friend_1',
+    userId: '777001',
+    name: 'Invited Friend',
+    planId: '1m',
+    planTitle: 'Dragon Town VIP — 1 ខែ',
+    planDays: 30,
+    planPriceUsd: '1.00'
+  });
+
+  const srv = await startTestServer({ db: ctx.db, bot: mockBot, nowProvider });
+  const adminInitData = signTelegramInitData({ auth_date: nowSec - 5, user: ADMIN_USER }, TEST_BOT_TOKEN);
+  const userInitData = signTelegramInitData({ auth_date: nowSec - 5, user: REGULAR_USER }, TEST_BOT_TOKEN);
+
+  try {
+    // 1. Admin adds +7 days with explicit reason while preserving separate member note
+    const addRes = await fetch(`${srv.baseUrl}/api/webapp/admin/vip/add-days`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        target: String(REGULAR_USER.id),
+        days: 7,
+        reason: 'កាដូពិសេស',
+        note: 'VIP note stays clean',
+        notifyUser: true
+      })
+    });
+    assert.equal(addRes.status, 200);
+    assert.match(sentDms[0].text, /កាដូពិសេស/);
+
+    // 2. Admin bulk adds +2 days to all active VIPs with reason
+    const allRes = await fetch(`${srv.baseUrl}/api/webapp/admin/vip/add-days-all`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        days: 2,
+        reason: 'សំណងថ្ងៃប្រព័ន្ធ',
+        notifyUsers: false
+      })
+    });
+    assert.equal(allRes.status, 200);
+
+    // 3. Admin approves invited friend's payment -> REGULAR_USER receives +3 referral bonus days
+    const appRes = await fetch(`${srv.baseUrl}/api/webapp/admin/payments/approve`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paymentId: 'pay_ref_friend_1' })
+    });
+    assert.equal(appRes.status, 200);
+
+    // 4. Admin reduces 1 day with reason
+    const redRes = await fetch(`${srv.baseUrl}/api/webapp/admin/vip/remove`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: String(REGULAR_USER.id),
+        mode: 'reduce',
+        days: 1,
+        reason: 'កែតម្រូវថ្ងៃខុស'
+      })
+    });
+    assert.equal(redRes.status, 200);
+
+    // 5. User fetches /api/webapp/me and sees all 4 day-history records newest-first with days, timestamp, and reason
+    const meRes = await fetch(`${srv.baseUrl}/api/webapp/me`, {
+      headers: { 'X-Telegram-Init-Data': userInitData }
+    });
+    assert.equal(meRes.status, 200);
+    const meJson = await meRes.json();
+    assert.equal(meJson.myDayHistory.length, 4);
+
+    assert.equal(meJson.myDayHistory[0].days, -1);
+    assert.equal(meJson.myDayHistory[0].action, 'reduce');
+    assert.equal(meJson.myDayHistory[0].reason, 'កែតម្រូវថ្ងៃខុស');
+    assert.ok(meJson.myDayHistory[0].createdAt);
+
+    assert.equal(meJson.myDayHistory[1].days, 3);
+    assert.equal(meJson.myDayHistory[1].source, 'referral');
+    assert.match(meJson.myDayHistory[1].reason, /រង្វាន់ណែនាំមិត្ត/);
+
+    assert.equal(meJson.myDayHistory[2].days, 2);
+    assert.equal(meJson.myDayHistory[2].source, 'admin_all');
+    assert.equal(meJson.myDayHistory[2].reason, 'សំណងថ្ងៃប្រព័ន្ធ');
+
+    assert.equal(meJson.myDayHistory[3].days, 7);
+    assert.equal(meJson.myDayHistory[3].source, 'admin_webapp');
+    assert.equal(meJson.myDayHistory[3].reason, 'កាដូពិសេស');
+    assert.equal(meJson.myDayHistory[3].actorName, 'Nha');
+
+    // 6. Purging user cleans dayHistory too
+    const purgeRes = await fetch(`${srv.baseUrl}/api/webapp/admin/vip/remove`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: String(REGULAR_USER.id),
+        mode: 'purge',
+        removePayments: true,
+        kickFromGroup: false
+      })
+    });
+    assert.equal(purgeRes.status, 200);
+    assert.equal(ctx.db.getDayHistoryByUser(REGULAR_USER.id).length, 0);
+  } finally {
+    await srv.close();
+    ctx.cleanup();
   }
 });

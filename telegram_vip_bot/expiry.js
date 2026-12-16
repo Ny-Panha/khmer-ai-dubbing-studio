@@ -361,7 +361,8 @@ async function handleAdminExpiryAction({
   }
 
   if (action === 'exp_grace3d') {
-    const existingExpiryMs = getUserExpiresAt(latestUser)?.getTime() || 0;
+    const existingExpiry = getUserExpiresAt(latestUser);
+    const existingExpiryMs = existingExpiry?.getTime() || 0;
     const newExpiresAt = new Date(Math.max(nowDate.getTime(), existingExpiryMs) + THREE_DAYS_MS);
     const nextIso = newExpiresAt.toISOString();
 
@@ -381,6 +382,19 @@ async function handleAdminExpiryAction({
       reminderSent: true,
       adminNotifiedExpired: false
     });
+
+    if (typeof db.appendDayHistory === 'function') {
+      db.appendDayHistory({
+        userId,
+        days: 3,
+        action: 'add',
+        source: 'admin_grace',
+        reason: 'Admin ពន្យារពេលបន្ថែម 3 ថ្ងៃ',
+        previousExpiresAt: existingExpiry ? existingExpiry.toISOString() : null,
+        newExpiresAt: nextIso,
+        createdAt: nowDate.toISOString()
+      });
+    }
 
     try {
       await bot.sendMessage(
@@ -463,12 +477,33 @@ function resolveTargetUserRecord(db, target) {
   return { userId: String(found.userId), user: found, error: null };
 }
 
-function buildBonusDaysNoticeText({ days, newExpiresAt, nowDate, brandName = 'Dragon Town VIP' }) {
+function resolveDefaultDayReason(source = 'admin') {
+  switch (source) {
+    case 'referral':
+      return 'រង្វាន់ណែនាំមិត្ត';
+    case 'admin_all':
+      return 'Admin បន្ថែមថ្ងៃជូន VIP ទាំងអស់';
+    case 'admin_bot_all':
+      return 'Admin បន្ថែមថ្ងៃជូន VIP ទាំងអស់ (Bot)';
+    case 'admin_batch':
+      return 'Admin បន្ថែមថ្ងៃជាក្រុម';
+    case 'admin_grace':
+      return 'Admin ពន្យារពេលបន្ថែម 3 ថ្ងៃ';
+    case 'admin_bot':
+      return 'Admin បន្ថែមថ្ងៃតាម Bot';
+    default:
+      return 'Admin បន្ថែមថ្ងៃ VIP';
+  }
+}
+
+function buildBonusDaysNoticeText({ days, newExpiresAt, nowDate, brandName = 'Dragon Town VIP', reason = '' }) {
   const daysLeft = Math.max(1, Math.ceil((newExpiresAt.getTime() - nowDate.getTime()) / DAY_MS));
+  const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+  const reasonLine = cleanReason ? `\n📝 មូលហេតុ៖ <b>${escapeHTML(cleanReason)}</b>` : '';
   return (
     `🎁 <b>Admin បានបន្ថែមសុពលភាព VIP ជូនអ្នកចំនួន ${days} ថ្ងៃ!</b>\n\n` +
     `<blockquote>📅 ផុតកំណត់ថ្មី៖ <b>${escapeHTML(formatDate(newExpiresAt))}</b>\n` +
-    `⏳ នៅសល់សរុប៖ <b>${daysLeft} ថ្ងៃ</b></blockquote>\n\n` +
+    `⏳ នៅសល់សរុប៖ <b>${daysLeft} ថ្ងៃ</b>${reasonLine}</blockquote>\n\n` +
     `🙏 សូមអរគុណសម្រាប់ការគាំទ្រ <b>${escapeHTML(brandName)}</b>!`
   );
 }
@@ -481,7 +516,12 @@ async function addDaysToUser({
   uiConfig = {},
   notifyUser = true,
   now = new Date(),
-  logger = console
+  logger = console,
+  reason = '',
+  source = 'admin',
+  actorId = null,
+  actorName = '',
+  recordHistory = true
 } = {}) {
   const parsedDays = Number.parseInt(String(days), 10);
   if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > MAX_ADD_DAYS) {
@@ -521,12 +561,36 @@ async function addDaysToUser({
     adminNotifiedExpired: false
   });
 
+  const cleanReason = typeof reason === 'string' ? reason.trim().slice(0, 240) : '';
+  const effectiveReason = cleanReason || resolveDefaultDayReason(source);
+
+  if (recordHistory !== false && typeof db.appendDayHistory === 'function') {
+    db.appendDayHistory({
+      userId,
+      days: parsedDays,
+      action: 'add',
+      source,
+      reason: effectiveReason,
+      caption: effectiveReason,
+      type: 'admin_grant',
+      admin: actorName || actorId || 'Admin',
+      addedAt: nowDate.toISOString(),
+      oldExpiry: existingExpiry ? existingExpiry.toISOString() : null,
+      newExpiry: nextIso,
+      actorId,
+      actorName,
+      previousExpiresAt: existingExpiry ? existingExpiry.toISOString() : null,
+      newExpiresAt: nextIso,
+      createdAt: nowDate.toISOString()
+    });
+  }
+
   let notified = false;
   if (notifyUser && bot && typeof bot.sendMessage === 'function') {
     try {
       await bot.sendMessage(
         userId,
-        buildBonusDaysNoticeText({ days: parsedDays, newExpiresAt, nowDate, brandName }),
+        buildBonusDaysNoticeText({ days: parsedDays, newExpiresAt, nowDate, brandName, reason: cleanReason }),
         { parse_mode: 'HTML' }
       );
       notified = true;
@@ -554,7 +618,12 @@ async function addDaysToAllActiveUsers({
   uiConfig = {},
   notifyUsers = true,
   now = new Date(),
-  logger = console
+  logger = console,
+  reason = '',
+  source = 'admin_all',
+  actorId = null,
+  actorName = '',
+  recordHistory = true
 } = {}) {
   const parsedDays = Number.parseInt(String(days), 10);
   if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > MAX_ADD_DAYS) {
@@ -578,7 +647,12 @@ async function addDaysToAllActiveUsers({
       uiConfig,
       notifyUser: notifyUsers,
       now: nowDate,
-      logger
+      logger,
+      reason,
+      source,
+      actorId,
+      actorName,
+      recordHistory
     });
     if (res.ok) {
       updatedCount++;
