@@ -668,7 +668,7 @@ function serveStaticFile(req, res, webappDir, pathname) {
     const content = fs.readFileSync(targetPath);
     res.writeHead(200, {
       'Content-Type': contentType,
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+      'Cache-Control': ext === '.html' ? 'no-store, max-age=0' : 'public, max-age=31536000, immutable',
       'X-Content-Type-Options': 'nosniff'
     });
     res.end(content);
