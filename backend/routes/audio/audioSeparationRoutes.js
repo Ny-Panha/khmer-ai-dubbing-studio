@@ -101,8 +101,23 @@ async function handleSeparationStatus(req, res) {
       : normalizeCleanBgmMode(cleanBgmMode || persistedMode || "smart", "smart");
     const selectivePath = path.join(found.cacheDir, SELECTIVE_CLEAN_BGM_FILENAME);
     const stemInfo = inspectCachedFullStem(found.cacheDir, baseNoVocalsPath);
-    const hasSelectiveBgm = fs.existsSync(selectivePath) && fs.statSync(selectivePath).size > 44;
-    const selectiveMeta = hasSelectiveBgm ? readSelectiveMeta(path.join(found.cacheDir, SELECTIVE_CLEAN_BGM_META_FILENAME)) : null;
+    const hasSelectiveArtifact = fs.existsSync(selectivePath) && fs.statSync(selectivePath).size > 44;
+    const selectiveMeta = hasSelectiveArtifact
+      ? readSelectiveMeta(path.join(found.cacheDir, SELECTIVE_CLEAN_BGM_META_FILENAME))
+      : null;
+    let speechIntervals = [];
+    try {
+      speechIntervals = resolveRequestSpeechIntervals(req.body, videoScope.seriesId, videoScope.episodeId).speechIntervals;
+    } catch (_intervalError) {
+      speechIntervals = [];
+    }
+    const selectiveStemPath = stemInfo.hasPureFullStem ? stemInfo.pureFullStemPath : baseNoVocalsPath;
+    const hasSelectiveBgm = hasSelectiveArtifact && stemInfo.hasPureFullStem && isSelectiveCacheUpToDate(
+      found.cacheDir,
+      inputVideoPath,
+      selectiveStemPath,
+      speechIntervals
+    );
 
     let activeBgmPath = baseNoVocalsPath;
     let activeMode = "full";

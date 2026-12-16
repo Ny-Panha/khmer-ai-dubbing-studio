@@ -20,19 +20,59 @@ const {
   scheduleBackgroundAutoFitMasterNarration,
 } = require("./audioAutoFitPersistence");
 
+async function persistAutoFitRuntimeState(seriesId, episodeId, state) {
+  if (!seriesId || !episodeId) return;
+  try {
+    await updateEpisodeMetadataAsync(seriesId, episodeId, (latestEp) => {
+      latestEp.autoFitRuntime = {
+        status: state.status,
+        progress: Number(state.progress) || 0,
+        current: Number(state.current) || 0,
+        total: Number(state.total) || 0,
+        fittedCount: Number(state.fittedCount) || 0,
+        message: state.message || "",
+        updatedAt: Date.now(),
+      };
+      return true;
+    }, { skipDiskHydration: true, skipNormalize: true });
+  } catch (error) {
+    console.warn(`[Auto-Fit Speed] Could not persist runtime state: ${error.message}`);
+  }
+}
+
+function getAutoFitRuntimeState(ep) {
+  const state = ep?.autoFitRuntime;
+  if (!state || !["running", "recovering", "completed", "cancelled", "error"].includes(state.status)) return null;
+  return {
+    status: state.status === "running" ? "recovering" : state.status,
+    progress: Number(state.progress) || 0,
+    current: Number(state.current) || 0,
+    total: Number(state.total) || 0,
+    fittedCount: Number(state.fittedCount) || 0,
+    message: state.status === "running"
+      ? "Auto-Fit ត្រូវបានផ្អាកដោយ backend restart — សូមដំណើរការ Auto-Fit ម្តងទៀត"
+      : (state.message || ""),
+    logs: [],
+  };
+}
+
 function recordAutoFitCancellation(progressKey, seriesId, episodeId, processedCount, totalSegments, fittedCount) {
   autoFitAbortMap.delete(progressKey);
   const cancelLogs = autoFitProgressMap.get(progressKey)?.logs || [];
   cancelLogs.push({ time: new Date().toLocaleTimeString(), message: "🛑 បានបញ្ឈប់ Auto-Fit ដោយអ្នកប្រើប្រាស់" });
-  autoFitProgressMap.set(progressKey, {
+  const cancellationState = {
     status: "cancelled",
     progress: 0,
     current: processedCount,
     total: totalSegments,
     fittedCount,
     message: "🛑 បានបញ្ឈប់ Auto-Fit",
+  };
+  autoFitProgressMap.set(progressKey, {
+    ...cancellationState,
     logs: cancelLogs,
   });
+  void persistAutoFitRuntimeState(seriesId, episodeId, cancellationState);
   publishAutoFitProgress(seriesId, episodeId, autoFitProgressMap.get(progressKey));
 }
 
@@ -62,19 +102,23 @@ async function resolveAutoFitInput(seriesId, episodeId, clientSegments) {
   return { ep, segments };
 }
 
-function initAutoFitProgressState(progressKey, seriesId, episodeId, ep, totalSegments) {
-  autoFitProgressMap.set(progressKey, {
+async function initAutoFitProgressState(progressKey, seriesId, episodeId, ep, totalSegments) {
+  const runtimeState = {
     status: "running",
     progress: 5,
     current: 0,
     total: totalSegments,
     fittedCount: 0,
     message: `កំពុងវិភាគសំឡេង ${totalSegments} ឃ្លា...`,
+  };
+  autoFitProgressMap.set(progressKey, {
+    ...runtimeState,
     logs: [{
       time: new Date().toLocaleTimeString(),
       message: `⚡ [EP${ep.episodeNumber || ep.id}] ចាប់ផ្តើមវិភាគសំឡេង 2-Stage Auto-Fit (${totalSegments} segments)...`,
     }],
   });
+  await persistAutoFitRuntimeState(seriesId, episodeId, runtimeState);
   publishAutoFitProgress(seriesId, episodeId, autoFitProgressMap.get(progressKey));
 }
 
@@ -88,18 +132,23 @@ function finalizeAutoFitSuccessResponse(params) {
     message: `✅ Auto-Fit Speed ជោគជ័យ: បានពន្លឿន ${placementRes.speedAdjustedCount} ឃ្លា${realignSuffix} លើ VOICE 1 ដោយគ្មានការជាន់ពាក្យ ឬស៊ីដាច់ពាក្យ`,
   });
 
-  autoFitProgressMap.set(progressKey, {
+  const successState = {
     status: "completed",
     progress: 100,
     current: segments.length,
     total: segments.length,
     fittedCount: placementRes.fittedCount,
+    message: `✅ Auto-Fit រួចរាល់: បានពន្លឿន ${placementRes.speedAdjustedCount} ឃ្លា${bulletSuffix}`,
+  };
+  autoFitProgressMap.set(progressKey, {
+    ...successState,
     speedAdjustedCount: placementRes.speedAdjustedCount,
     rippledCount: placementRes.rippledCount,
     realignedCount: placementRes.realignedCount,
-    message: `✅ Auto-Fit រួចរាល់: បានពន្លឿន ${placementRes.speedAdjustedCount} ឃ្លា${bulletSuffix}`,
+    message: successState.message,
     logs: finalLogs,
   });
+  void persistAutoFitRuntimeState(seriesId, episodeId, successState);
   publishAutoFitProgress(seriesId, episodeId, autoFitProgressMap.get(progressKey));
 
   const noOverlapNote = placementRes.realignedCount > 0 ? ` និងតម្រៀប ${placementRes.realignedCount} ឃ្លាលើ VOICE 1` : "";
@@ -126,6 +175,14 @@ function recordAutoFitFailure(progressKey, seriesId, episodeId, error) {
   pEntryErr.status = "error";
   pEntryErr.error = error.message;
   pEntryErr.logs.push({ time: new Date().toLocaleTimeString(), message: `❌ បរាជ័យ: ${error.message}` });
+  void persistAutoFitRuntimeState(seriesId, episodeId, {
+    status: "error",
+    progress: pEntryErr.progress,
+    current: pEntryErr.current,
+    total: pEntryErr.total,
+    fittedCount: pEntryErr.fittedCount,
+    message: error.message,
+  });
   publishAutoFitProgress(seriesId, episodeId, pEntryErr);
 }
 
@@ -211,7 +268,7 @@ async function handleAutoFitSpeed(req, res) {
     if (resolved.error) return res.status(resolved.status).json({ success: false, error: resolved.error });
     const { ep, segments } = resolved;
 
-    initAutoFitProgressState(progressKey, seriesId, episodeId, ep, segments.length);
+    await initAutoFitProgressState(progressKey, seriesId, episodeId, ep, segments.length);
     const targetSet = Array.isArray(targetSegmentIds) && targetSegmentIds.length > 0 ? new Set(targetSegmentIds.map(String)) : null;
     autoFitAbortMap.set(progressKey, abortState);
 
@@ -278,10 +335,20 @@ async function handleAutoFitSpeed(req, res) {
   }
 }
 
-function handleAutoFitProgress(req, res) {
+async function handleAutoFitProgress(req, res) {
   try {
     const { seriesId, episodeId } = req.query;
-    const entry = autoFitProgressMap.get(`${seriesId}:${episodeId}`) || {
+    const progressKey = `${seriesId}:${episodeId}`;
+    let entry = autoFitProgressMap.get(progressKey);
+    if (!entry && seriesId && episodeId) {
+      const ep = await readEpisodeMetadataAsync(seriesId, episodeId, { skipDiskHydration: true });
+      const persisted = getAutoFitRuntimeState(ep);
+      if (persisted) {
+        entry = persisted;
+        autoFitProgressMap.set(progressKey, entry);
+      }
+    }
+    entry ||= {
       status: "idle",
       progress: 0,
       current: 0,

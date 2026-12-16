@@ -347,7 +347,7 @@ function buildFinalBatchResponse(params) {
   const { dirCtx, rawBodyVoiceId, speed, fullAudioPath, relAudioUrl, updatedSegments, summary, batchStartTime, segmentsCount, reusedCount, newlySynthesizedCount, syncRes } = params;
   const masterExists = fs.existsSync(fullAudioPath);
   return {
-    success: true,
+    success: summary.failedCount === 0,
     projectName: dirCtx.cleanSeries,
     seriesId: dirCtx.cleanSeries,
     episodeId: dirCtx.cleanEpisode,
