@@ -6,10 +6,63 @@ const {
   renderDubbedVideoWithDucking,
   getVideoDimensionsFast,
   resolveRenderAspectRatio,
-  getMediaDuration,
+  getVideoMetadata,
 } = require('../../ffmpegService');
 const { saveCheckpoint } = require('../checkpointManager');
 const { scanEpisodeBrokenSegments } = require('../../../utils/translationQuality');
+
+async function validateRenderedOutput(outputVideoPath, { requireAudio = false } = {}) {
+  const result = {
+    valid: false,
+    reason: null,
+    checks: {
+      exists: false,
+      regularFile: false,
+      size: false,
+      probe: false,
+      videoStream: false,
+      audioStream: !requireAudio,
+      duration: false,
+    },
+    renderedSizeBytes: 0,
+    renderedDurationSec: 0,
+    metadata: null,
+  };
+
+  if (!outputVideoPath || typeof outputVideoPath !== 'string') {
+    result.reason = 'OUTPUT_PATH_MISSING';
+    return result;
+  }
+  try {
+    result.checks.exists = fs.existsSync(outputVideoPath);
+    if (!result.checks.exists) {
+      result.reason = 'OUTPUT_NOT_FOUND';
+      return result;
+    }
+    const stat = fs.statSync(outputVideoPath);
+    result.checks.regularFile = stat.isFile();
+    result.renderedSizeBytes = stat.size;
+    result.checks.size = result.renderedSizeBytes > 100000;
+    if (!result.checks.regularFile || !result.checks.size) {
+      result.reason = 'OUTPUT_TOO_SMALL_OR_NOT_FILE';
+      return result;
+    }
+    result.metadata = await getVideoMetadata(outputVideoPath);
+    result.checks.probe = true;
+    result.renderedDurationSec = Number(result.metadata?.durationSec || result.metadata?.duration || 0);
+    result.checks.videoStream = Number(result.metadata?.width) > 0 && Number(result.metadata?.height) > 0;
+    result.checks.audioStream = !requireAudio || Boolean(result.metadata?.hasAudio);
+    result.checks.duration = Number.isFinite(result.renderedDurationSec) && result.renderedDurationSec > 0;
+    if (!result.checks.videoStream) result.reason = 'VIDEO_STREAM_INVALID';
+    else if (!result.checks.audioStream) result.reason = 'AUDIO_STREAM_MISSING';
+    else if (!result.checks.duration) result.reason = 'DURATION_INVALID';
+    else result.valid = true;
+  } catch (err) {
+    result.reason = 'FFPROBE_FAILED';
+    result.error = err?.message || String(err);
+  }
+  return result;
+}
 
 function buildExportReadinessReport(segments = [], { checkAudioOnDisk = false, hasMasterAudio = false } = {}) {
   const safeSegs = Array.isArray(segments) ? segments : [];
@@ -50,7 +103,10 @@ function buildExportReadinessReport(segments = [], { checkAudioOnDisk = false, h
     missingOrFailedAudioSegmentIds: scan.voiceBrokenSegmentIds,
     reviewNeededCount: reviewNeededSegmentIds.length,
     reviewNeededSegmentIds,
-    hasIncompleteDialogue: scan.textBrokenCount > 0 || (checkAudioOnDisk && !hasMasterAudio && scan.voiceBrokenCount > 0),
+    hasIncompleteDialogue:
+      scan.textBrokenCount > 0
+      || reviewNeededSegmentIds.length > 0
+      || (checkAudioOnDisk && !hasMasterAudio && scan.voiceBrokenCount > 0),
     reviewNeeded: reviewWarnings.length > 0,
     reviewWarnings,
   };
@@ -189,18 +245,8 @@ async function previewAndExport({
 
     outputVideoPath = renderRes.outputVideoPath;
 
-    // Validate rendered video with FFprobe
-    if (outputVideoPath && fs.existsSync(outputVideoPath)) {
-      const stat = fs.statSync(outputVideoPath);
-      const renderedDur = await getMediaDuration(outputVideoPath).catch(() => 0);
-      validationResult = {
-        valid: stat.size > 100000 && renderedDur > 0,
-        renderedSizeBytes: stat.size,
-        renderedDurationSec: renderedDur,
-      };
-    } else {
-      validationResult = { valid: false, error: 'Rendered video file not created' };
-    }
+    // Validate rendered video with FFprobe and basic media-contract checks
+    validationResult = await validateRenderedOutput(outputVideoPath);
   }
 
   // 3. Persist Stage 10 Checkpoint if Job ID provided
@@ -219,6 +265,11 @@ async function previewAndExport({
           outputVideoPath,
           validationResult,
           exportReadiness,
+        },
+        artifacts: {
+          assSubtitlePath: assExists ? assPath : null,
+          srtSubtitlePath: srtExists ? srtPath : null,
+          outputVideoPath: validationResult.valid ? outputVideoPath : null,
         },
         baseUploadsDir,
       });

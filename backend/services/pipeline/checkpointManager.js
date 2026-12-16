@@ -60,7 +60,7 @@ function validateCheckpointSchema(cp) {
   if (!cp.episodeId || typeof cp.episodeId !== 'string') return false;
   if (!cp.stage || typeof cp.stage !== 'string') return false;
   if (!cp.videoFingerprint || typeof cp.videoFingerprint !== 'string') return false;
-  if (!['in_progress', 'completed'].includes(cp.stageStatus)) return false;
+  if (!['in_progress', 'completed', 'review_needed'].includes(cp.stageStatus)) return false;
   return true;
 }
 
@@ -89,10 +89,15 @@ function validateCheckpointIntegrity(checkpoint, expectedContext = {}) {
   if (checkpoint.artifacts && typeof checkpoint.artifacts === 'object') {
     for (const [artKey, artPath] of Object.entries(checkpoint.artifacts)) {
       if (typeof artPath === 'string' && artPath) {
-        // Enforce path containment within project base
-        if (expectedContext.baseUploadsDir && !artPath.startsWith(expectedContext.baseUploadsDir)) {
-          // Check if outside expected directory
-          return { valid: false, reason: `ARTIFACT_OUTSIDE_BASE: ${artKey}` };
+        if (expectedContext.baseUploadsDir) {
+          const basePath = path.resolve(expectedContext.baseUploadsDir);
+          const artifactPath = path.resolve(artPath);
+          const relativePath = path.relative(basePath, artifactPath);
+          const outsideBase = relativePath.startsWith('..')
+            || path.isAbsolute(relativePath);
+          if (outsideBase) {
+            return { valid: false, reason: `ARTIFACT_OUTSIDE_BASE: ${artKey}` };
+          }
         }
         if (expectedContext.requireArtifactsExist && !fs.existsSync(artPath)) {
           return { valid: false, reason: `MISSING_ARTIFACT: ${artKey}` };
