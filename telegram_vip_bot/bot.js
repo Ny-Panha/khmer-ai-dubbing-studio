@@ -48,6 +48,7 @@ const {
   DEFAULT_BAKONG_API_URL,
   sha256Buffer,
   extractTransactionIdFromText,
+  verifyBakongPaidAmount,
   downloadTelegramPhotoBuffer,
   extractTransactionIdWithGemini,
   buildBakongDynamicKhqr,
@@ -334,7 +335,9 @@ async function activateVipSubscription({
         days: refRes.bonusDays,
         uiConfig: UI_CONFIG,
         notifyUser: true,
-        logger: console
+        logger: console,
+        reason: `រង្វាន់ណែនាំមិត្ត (+${refRes.bonusDays} ថ្ងៃ)`,
+        source: 'referral'
       }).catch(() => {});
     }
   }
@@ -559,6 +562,20 @@ async function handleBakongVerifyClick(query, planId) {
   });
 
   if (result.paid) {
+    const amountCheck = verifyBakongPaidAmount({
+      paidAmount: result.amount,
+      paidCurrency: result.currency,
+      expectedUsd: plan.priceUsd
+    });
+    if (!amountCheck.valid) {
+      await bot.sendMessage(
+        chatId,
+        `⚠️ <b>ទឹកប្រាក់ Bakong មិនគ្រប់តាមកញ្ចប់ ${escapeHTML(plan.label)} ($${escapeHTML(plan.priceUsd)}) ទេ!</b>\nសូមផ្ញើ Screenshot មក Admin ត្រួតពិនិត្យដោយផ្ទាល់។`,
+        { parse_mode: 'HTML', reply_markup: buildContactAdminKeyboard(UI_CONFIG) }
+      );
+      return;
+    }
+
     const dup = db.findDuplicateTransaction({ transactionId: result.transactionId });
     if (dup.duplicate) {
       await bot.sendMessage(chatId, DUPLICATE_RECEIPT_MESSAGE, { parse_mode: 'HTML' });
@@ -615,12 +632,23 @@ async function handleBakongVerifyClick(query, planId) {
       });
 
       if (pollRes.paid) {
+        const targetPlan = resolvePlan(latestSession.planId, UI_CONFIG);
+        const amountCheck = verifyBakongPaidAmount({
+          paidAmount: pollRes.amount,
+          paidCurrency: pollRes.currency,
+          expectedUsd: targetPlan.priceUsd
+        });
+        if (!amountCheck.valid) {
+          clearInterval(poller);
+          activeBakongPollers.delete(String(userId));
+          return;
+        }
+
         clearInterval(poller);
         activeBakongPollers.delete(String(userId));
         const dup = db.findDuplicateTransaction({ transactionId: pollRes.transactionId });
         if (dup.duplicate) return;
 
-        const targetPlan = resolvePlan(latestSession.planId, UI_CONFIG);
         const fullName = `${query.from.first_name || ''} ${query.from.last_name || ''}`.trim();
         try {
           await activateVipSubscription({
@@ -704,6 +732,32 @@ async function handlePaymentReceiptSubmission({ msg, fileId, fileUniqueId, mimeT
 
   const paymentId = `pay_${Date.now()}`;
   const selectedPlan = resolvePlan(db.getSelectedPlan(userId), UI_CONFIG);
+  const trxLine = transactionId ? `\n🧾 Trx. ID: <code>${escapeHTML(transactionId)}</code>` : '';
+  const hashShort = imageHash ? `\n🔐 SHA-256: <code>${imageHash.slice(0, 12)}...</code>` : '';
+  const adminCaption = `📩 <b>សំណើសុំចូល VIP ថ្មី!</b>\n\n` +
+    `👤 ឈ្មោះ: <b>${escapeHTML(user.first_name || '')} ${escapeHTML(user.last_name || '')}</b>\n` +
+    `🔗 Username: @${escapeHTML(user.username || 'គ្មាន')}\n` +
+    `🆔 User ID: <code>${userId}</code>\n` +
+    `💰 កញ្ចប់ជ្រើសរើស: <b>${escapeHTML(selectedPlan.title)} ($${escapeHTML(selectedPlan.priceUsd)} / ${selectedPlan.days} ថ្ងៃ)</b>${trxLine}${hashShort}\n` +
+    `📅 ម៉ោង: <b>${formatDate(new Date())}</b>`;
+
+  // Persist payment record & duplicate locks BEFORE sending confirmation or forwarding to Admin
+  db.savePendingPayment({
+    id: paymentId,
+    userId: userId,
+    name: `${user.first_name || ''} ${user.last_name || ''}`.trim(),
+    username: user.username || null,
+    planId: selectedPlan.id,
+    planTitle: selectedPlan.title,
+    planDays: selectedPlan.days,
+    planPriceUsd: selectedPlan.priceUsd,
+    transactionId: transactionId || null,
+    imageHash: imageHash || null,
+    photoFileId: fileId,
+    fileUniqueId: fileUniqueId,
+    adminMessageId: null,
+    adminCaption: adminCaption
+  });
 
   // Notify User
   const receivedView = buildPaymentReceivedView(UI_CONFIG, {
@@ -717,15 +771,6 @@ async function handlePaymentReceiptSubmission({ msg, fileId, fileUniqueId, mimeT
 
   // Forward slip to Admin for 1-Click Approval
   if (ADMIN_CHAT_ID) {
-    const trxLine = transactionId ? `\n🧾 Trx. ID: <code>${escapeHTML(transactionId)}</code>` : '';
-    const hashShort = imageHash ? `\n🔐 SHA-256: <code>${imageHash.slice(0, 12)}...</code>` : '';
-    const adminCaption = `📩 <b>សំណើសុំចូល VIP ថ្មី!</b>\n\n` +
-      `👤 ឈ្មោះ: <b>${escapeHTML(user.first_name || '')} ${escapeHTML(user.last_name || '')}</b>\n` +
-      `🔗 Username: @${escapeHTML(user.username || 'គ្មាន')}\n` +
-      `🆔 User ID: <code>${userId}</code>\n` +
-      `💰 កញ្ចប់ជ្រើសរើស: <b>${escapeHTML(selectedPlan.title)} ($${escapeHTML(selectedPlan.priceUsd)} / ${selectedPlan.days} ថ្ងៃ)</b>${trxLine}${hashShort}\n` +
-      `📅 ម៉ោង: <b>${formatDate(new Date())}</b>`;
-
     const inlineKeyboard = buildAdminApprovalKeyboard({
       userId,
       paymentId,
@@ -739,23 +784,9 @@ async function handlePaymentReceiptSubmission({ msg, fileId, fileUniqueId, mimeT
         parse_mode: 'HTML',
         reply_markup: inlineKeyboard
       });
-
-      db.savePendingPayment({
-        id: paymentId,
-        userId: userId,
-        name: `${user.first_name || ''} ${user.last_name || ''}`.trim(),
-        username: user.username || null,
-        planId: selectedPlan.id,
-        planTitle: selectedPlan.title,
-        planDays: selectedPlan.days,
-        planPriceUsd: selectedPlan.priceUsd,
-        transactionId: transactionId || null,
-        imageHash: imageHash || null,
-        photoFileId: fileId,
-        fileUniqueId: fileUniqueId,
-        adminMessageId: sentMsg.message_id,
-        adminCaption: adminCaption
-      });
+      if (sentMsg?.message_id) {
+        db.updatePayment(paymentId, { adminMessageId: sentMsg.message_id });
+      }
     } catch (err) {
       console.error('Error sending slip to admin:', err.message);
     }
@@ -814,15 +845,17 @@ bot.onText(/\/start(?:\s+(.+))?/, async (msg, match) => {
   const existingExpiry = user ? new Date(user.expiresAt || user.expiryDate || 0) : null;
 
   try {
-    if (msg.chat.type === 'private') {
-      const dockText = isAdmin
-        ? `🎛 <b>Admin Menu Ready!</b> ប្រើប៊ូតុងខាងក្រោមសម្រាប់គ្រប់គ្រង និងមើល UI ភ្ញៀវ 👇`
-        : `👋 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(BRAND_NAME)}!</b>\nប្រើប៊ូតុងខាងក្រោមដើម្បីទិញ ឬពិនិត្យស្ថានភាព VIP បានគ្រប់ពេល 👇`;
-      await bot.sendMessage(chatId, dockText, {
-        parse_mode: 'HTML',
-        reply_markup: isAdmin ? buildAdminReplyKeyboard(UI_CONFIG) : buildCustomerReplyKeyboard(UI_CONFIG)
-      });
+    if (msg.chat.type !== 'private') {
+      return;
     }
+
+    const dockText = isAdmin
+      ? `🎛 <b>Admin Menu Ready!</b> ប្រើប៊ូតុងខាងក្រោមសម្រាប់គ្រប់គ្រង និងមើល UI ភ្ញៀវ 👇`
+      : `👋 <b>សូមស្វាគមន៍មកកាន់ ${escapeHTML(BRAND_NAME)}!</b>\nប្រើប៊ូតុងខាងក្រោមដើម្បីទិញ ឬពិនិត្យស្ថានភាព VIP បានគ្រប់ពេល 👇`;
+    await bot.sendMessage(chatId, dockText, {
+      parse_mode: 'HTML',
+      reply_markup: isAdmin ? buildAdminReplyKeyboard(UI_CONFIG) : buildCustomerReplyKeyboard(UI_CONFIG)
+    });
 
     if (user && user.status === 'active' && existingExpiry && existingExpiry > new Date()) {
       await sendVipStatus(chatId, userId, msg.from.first_name || '');
@@ -924,8 +957,20 @@ bot.on('callback_query', async (query) => {
       return bot.answerCallbackQuery(query.id, { text: '❌ Error: VIP_CHANNEL_ID មិនទាន់ដាក់ក្នុង .env ទេ!', show_alert: true });
     }
 
+    let claimedPayment = null;
+    if (paymentId && typeof db.claimPendingPayment === 'function') {
+      const claim = db.claimPendingPayment(paymentId, { targetStatus: 'approving', approvedBy: query.from.id });
+      if (!claim.ok) {
+        const msg = claim.reason === 'not_found'
+          ? '⚠️ រកមិនឃើញវិក្កយបត្រនេះក្នុង Database ទេ!'
+          : '⚠️ វិក្កយបត្រនេះត្រូវបានចាត់ចែងរួចហើយ!';
+        return bot.answerCallbackQuery(query.id, { text: msg, show_alert: true });
+      }
+      claimedPayment = claim.payment;
+    }
+
     try {
-      const paymentInfo = db.getPayment(paymentId);
+      const paymentInfo = claimedPayment || db.getPayment(paymentId);
       const approvedPlan = resolvePlan(requestedPlanId || paymentInfo?.planId || DEFAULT_PLAN_ID, UI_CONFIG);
       const activation = await activateVipSubscription({
         targetUserId,
@@ -950,11 +995,24 @@ bot.on('callback_query', async (query) => {
 
       bot.answerCallbackQuery(query.id, { text: `✅ បាន Approve កញ្ចប់ ${approvedPlan.label} និងផ្ញើ Link រួចរាល់!` });
     } catch (err) {
+      if (paymentId && typeof db.releasePendingPaymentClaim === 'function') {
+        db.releasePendingPaymentClaim(paymentId);
+      }
       console.error('Error creating invite link or sending to user:', err.message);
       bot.answerCallbackQuery(query.id, { text: `❌ Error: ${err.message}`, show_alert: true });
     }
   } else if (action === 'reject') {
-    db.updatePayment(paymentId, { status: 'rejected' });
+    if (paymentId && typeof db.claimPendingPayment === 'function') {
+      const claim = db.claimPendingPayment(paymentId, { targetStatus: 'rejected', rejectedBy: query.from.id });
+      if (!claim.ok) {
+        const msg = claim.reason === 'already_approved'
+          ? '⛔ វិក្កយបត្រនេះបាន Approve រួចហើយ មិនអាច Reject បានទេ!'
+          : '⚠️ វិក្កយបត្រនេះត្រូវបានចាត់ចែងរួចហើយ!';
+        return bot.answerCallbackQuery(query.id, { text: msg, show_alert: true });
+      }
+    } else {
+      db.updatePayment(paymentId, { status: 'rejected' });
+    }
 
     const rejectOpts = { parse_mode: 'HTML' };
     const contactKb = buildContactAdminKeyboard(UI_CONFIG);
@@ -1123,6 +1181,7 @@ bot.on('callback_query', async (query) => {
   } else if (action === 'add_days_confirm') {
     pendingAdminAddDays.delete(String(query.from.id));
     try {
+      const botActorName = `${query.from?.first_name || ''} ${query.from?.last_name || ''}`.trim() || query.from?.username || 'Admin';
       const res = await addDaysToUser({
         db,
         bot,
@@ -1130,7 +1189,11 @@ bot.on('callback_query', async (query) => {
         days: parsed.days,
         uiConfig: UI_CONFIG,
         notifyUser: true,
-        logger: console
+        logger: console,
+        reason: 'Admin បន្ថែមថ្ងៃតាម Bot',
+        source: 'admin_bot',
+        actorId: query.from?.id,
+        actorName: botActorName
       });
 
       if (!res.ok) {
@@ -1173,6 +1236,7 @@ bot.on('callback_query', async (query) => {
     pendingAdminAddDays.delete(String(query.from.id));
     try {
       const days = parsed.days;
+      const botActorName = `${query.from?.first_name || ''} ${query.from?.last_name || ''}`.trim() || query.from?.username || 'Admin';
       await bot.answerCallbackQuery(query.id, { text: `⏳ កំពុងបន្ថែម +${days} ថ្ងៃឲ្យសមាជិក VIP ទាំងអស់...` });
 
       const res = await addDaysToAllActiveUsers({
@@ -1181,7 +1245,11 @@ bot.on('callback_query', async (query) => {
         days,
         uiConfig: UI_CONFIG,
         notifyUsers: true,
-        logger: console
+        logger: console,
+        reason: 'Admin បន្ថែមថ្ងៃជូន VIP ទាំងអស់ (Bot)',
+        source: 'admin_bot_all',
+        actorId: query.from?.id,
+        actorName: botActorName
       });
 
       if (!res.ok) {

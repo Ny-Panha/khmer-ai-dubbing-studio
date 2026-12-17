@@ -11,6 +11,7 @@ import BottomSheet from './BottomSheet';
 import { haptic, initialsFromName } from '../utils/telegram';
 
 const DAY_PRESETS = [1, 3, 7, 30, 90];
+const REASON_PRESETS = ['កាដូពិសេស', 'ទិញផ្ទាល់ជាមួយ Admin', 'សំណងថ្ងៃប្រព័ន្ធ', 'បន្ថែមបុណ្យទាន'];
 
 const shortDateFormatter = new Intl.DateTimeFormat('en-GB', {
   timeZone: 'Asia/Phnom_Penh',
@@ -126,6 +127,7 @@ export default function AddVipSheet({
 
   // Common form state
   const [days, setDays] = useState(initialDays);
+  const [reason, setReason] = useState('');
   const [note, setNote] = useState('');
   const [notify, setNotify] = useState(true);
 
@@ -171,6 +173,7 @@ export default function AddVipSheet({
     setSelectedBatchIds([]);
     setShowManualBatch(false);
     setManualBatchText('');
+    setReason('');
     setNote('');
     setNotify(true);
     // Default to expiring <=3d if any exist, otherwise <=7d, otherwise all (sorted soonest first)
@@ -311,6 +314,7 @@ export default function AddVipSheet({
       onSubmit?.({
         mode: 'all',
         days: numericDays,
+        reason: reason.trim(),
         notify
       });
       return;
@@ -320,6 +324,7 @@ export default function AddVipSheet({
         mode: 'batch',
         targets: combinedBatchTargets,
         days: numericDays,
+        reason: reason.trim(),
         note: note.trim(),
         notify
       });
@@ -330,6 +335,7 @@ export default function AddVipSheet({
       target: singleManualMode ? manualTarget.trim() : (selectedSingleId || manualTarget.trim()),
       name: singleManualMode ? manualName.trim() : (selectedSingleMember?.name || manualName.trim()),
       days: numericDays,
+      reason: reason.trim(),
       note: note.trim(),
       notify
     });
@@ -756,12 +762,43 @@ export default function AddVipSheet({
                 maxLength={200}
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder="កំណត់ចំណាំ (Optional)"
+                placeholder="កំណត់ចំណាំសមាជិក (Optional)"
                 className="h-10 min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3 text-xs text-[#F4F4F5] placeholder-zinc-600 outline-none focus:border-white/30"
               />
             ) : (
               <span className="text-xs text-zinc-400">ថ្ងៃបន្ថែមជូនសមាជិកសកម្មគ្រប់គ្នា</span>
             )}
+          </div>
+
+          {/* Reason shown in user history */}
+          <div className="space-y-1.5 pt-0.5">
+            <input
+              type="text"
+              maxLength={240}
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="មូលហេតុបន្ថែមថ្ងៃ (បង្ហាញក្នុងប្រវត្តិភ្ញៀវ)"
+              className="h-10 w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3 text-xs text-[#F4F4F5] placeholder-zinc-600 outline-none focus:border-[#E5B84B]/60"
+            />
+            <div className="no-scrollbar flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5">
+              {REASON_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => {
+                    haptic('light');
+                    setReason(preset);
+                  }}
+                  className={`shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    reason === preset
+                      ? 'border-[#E5B84B]/50 bg-[#E5B84B]/15 text-[#E5B84B]'
+                      : 'border-white/[0.08] bg-[#0B0B0D] text-zinc-400 active:bg-white/[0.06]'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 

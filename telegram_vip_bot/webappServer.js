@@ -832,7 +832,16 @@ function createWebAppServer({
 
     // Health check endpoints (public, no secrets — Render healthCheckPath & UptimeRobot)
     if (method === 'GET' && (pathname === '/health' || pathname === '/healthz')) {
-      return sendJson(res, 200, { ok: true, service: 'telegram-vip-bot' });
+      try {
+        if (!db || typeof db.readDB !== 'function') {
+          throw new Error('database_unavailable');
+        }
+        db.readDB();
+        return sendJson(res, 200, { ok: true, service: 'telegram-vip-bot' });
+      } catch (err) {
+        logger.error(`[WebApp] Health check failed: ${err.message}`);
+        return sendJson(res, 503, { ok: false, service: 'telegram-vip-bot', error: 'dependency_unavailable' });
+      }
     }
 
     // API routes (all require verified Telegram WebApp initData)
@@ -879,7 +888,10 @@ function createWebAppServer({
             hasKhqr: Boolean(resolveSafeKhqrAssetPath(p))
           }));
           const myPayments = typeof db.getPaymentsByUser === 'function'
-            ? db.getPaymentsByUser(tgUser.id).slice(0, 12).map(sanitizePaymentForApi)
+            ? db.getPaymentsByUser(tgUser.id).map(sanitizePaymentForApi)
+            : [];
+          const myDayHistory = typeof db.getDayHistoryByUser === 'function'
+            ? db.getDayHistoryByUser(tgUser.id, 50)
             : [];
           const referralStats = typeof db.getReferralStatsForUser === 'function'
             ? db.getReferralStatsForUser(tgUser.id)
@@ -916,6 +928,7 @@ function createWebAppServer({
             },
             plans,
             myPayments,
+            myDayHistory,
             referral: {
               code: String(tgUser.id),
               bonusDays: Number(appSettings.referralBonusDays ?? 3),
@@ -1003,6 +1016,25 @@ function createWebAppServer({
             (trxRaw ? `\n🧾 Trx. ID: <code>${escapeHTML(trxRaw)}</code>` : '') +
             `\n📅 ម៉ោង: <b>${escapeHTML(formatDate(nowDate))}</b>`;
 
+          // Persist and lock duplicate transaction/image hash BEFORE awaiting Telegram forwarding
+          let savedPayment = db.savePendingPayment({
+            id: paymentId,
+            userId: tgUser.id,
+            name: fullName,
+            username: tgUser.username || null,
+            planId: plan.id,
+            planTitle: plan.title,
+            planDays: plan.days,
+            planPriceUsd: plan.priceUsd,
+            transactionId: trxRaw || null,
+            imageHash,
+            photoFileId: null,
+            adminMessageId: null,
+            adminCaption,
+            localReceiptBase64: imgBuf.toString('base64'),
+            localReceiptMime: mimeType
+          });
+
           // Forward slip to Admin Telegram DM if bot & adminChatId are live
           if (bot && typeof bot.sendPhoto === 'function' && adminChatId) {
             try {
@@ -1027,28 +1059,17 @@ function createWebAppServer({
                 photoFileId = photos[photos.length - 1].file_id;
               }
               adminMessageId = sentMsg?.message_id || null;
+              if (photoFileId || adminMessageId) {
+                savedPayment = db.updatePayment(paymentId, {
+                  photoFileId,
+                  adminMessageId,
+                  ...(photoFileId ? { localReceiptBase64: undefined, localReceiptMime: undefined } : {})
+                }) || savedPayment;
+              }
             } catch (fwdErr) {
               logger.warn(`[WebApp] Could not forward in-app receipt to Admin DM: ${fwdErr.message}`);
             }
           }
-
-          const savedPayment = db.savePendingPayment({
-            id: paymentId,
-            userId: tgUser.id,
-            name: fullName,
-            username: tgUser.username || null,
-            planId: plan.id,
-            planTitle: plan.title,
-            planDays: plan.days,
-            planPriceUsd: plan.priceUsd,
-            transactionId: trxRaw || null,
-            imageHash,
-            photoFileId,
-            adminMessageId,
-            adminCaption,
-            // Store local preview only when Telegram photoFileId is unavailable (e.g. local preview)
-            ...(photoFileId ? {} : { localReceiptBase64: imgBuf.toString('base64'), localReceiptMime: mimeType })
-          });
 
           return sendJson(res, 200, {
             ok: true,
@@ -1157,6 +1178,8 @@ function createWebAppServer({
             const target = String(body.userId || body.target || '').trim();
             const days = Number.parseInt(String(body.days || ''), 10);
             const note = typeof body.note === 'string' ? body.note.trim().slice(0, 300) : '';
+            const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 240) : '';
+            const effectiveReason = reason || note || 'Admin បន្ថែមថ្ងៃ VIP';
             const notifyUser = body.notifyUser !== false;
             const optionalName = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
             const optionalUsername = typeof body.username === 'string' ? body.username.trim().replace(/^@+/, '').slice(0, 64) : '';
@@ -1176,7 +1199,11 @@ function createWebAppServer({
               uiConfig,
               notifyUser,
               now: nowDate,
-              logger
+              logger,
+              reason: effectiveReason,
+              source: 'admin_webapp',
+              actorId: tgUser.id,
+              actorName
             });
 
             if (!resAdd.ok) {
@@ -1206,7 +1233,7 @@ function createWebAppServer({
               actorName,
               targetUserId: resAdd.userId,
               targetName: finalUser.name || resAdd.userId,
-              summary: `បន្ថែម +${resAdd.daysAdded} ថ្ងៃ ដល់ ${finalUser.name || resAdd.userId}`
+              summary: `បន្ថែម +${resAdd.daysAdded} ថ្ងៃ ដល់ ${finalUser.name || resAdd.userId}${reason || note ? ` (${reason || note})` : ''}`
             });
 
             return sendJson(res, 200, {
@@ -1222,6 +1249,8 @@ function createWebAppServer({
           if (method === 'POST' && pathname === '/api/webapp/admin/vip/add-days-all') {
             const body = await readJsonBody(req);
             const days = Number.parseInt(String(body.days || ''), 10);
+            const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 240) : '';
+            const effectiveReason = reason || 'Admin បន្ថែមថ្ងៃជូន VIP ទាំងអស់';
             const notifyUsers = body.notifyUsers !== false;
             if (!Number.isFinite(days) || days < 1 || days > 3650) {
               return sendJson(res, 400, { ok: false, error: 'invalid_days', message: 'ចំនួនថ្ងៃត្រូវនៅចន្លោះ 1 ដល់ 3650' });
@@ -1234,14 +1263,18 @@ function createWebAppServer({
               uiConfig,
               notifyUsers,
               now: nowDate,
-              logger
+              logger,
+              reason: effectiveReason,
+              source: 'admin_all',
+              actorId: tgUser.id,
+              actorName
             });
 
             logAdminActivity(db, {
               type: 'add_days_all',
               actorId: tgUser.id,
               actorName,
-              summary: `បន្ថែម +${days} ថ្ងៃ ជូន VIP សកម្ម ${bulkRes.updatedCount} នាក់`
+              summary: `បន្ថែម +${days} ថ្ងៃ ជូន VIP សកម្ម ${bulkRes.updatedCount} នាក់${reason ? ` (${reason})` : ''}`
             });
 
             return sendJson(res, 200, {
@@ -1258,6 +1291,8 @@ function createWebAppServer({
             const body = await readJsonBody(req);
             const days = Number.parseInt(String(body.days || ''), 10);
             const note = typeof body.note === 'string' ? body.note.trim().slice(0, 300) : '';
+            const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 240) : '';
+            const effectiveReason = reason || note || 'Admin បន្ថែមថ្ងៃជាក្រុម';
             const notifyUser = body.notifyUser !== false;
             const rawList = Array.isArray(body.targets)
               ? body.targets
@@ -1282,7 +1317,11 @@ function createWebAppServer({
                 uiConfig: effectiveUiConfig,
                 notifyUser,
                 now: nowDate,
-                logger
+                logger,
+                reason: effectiveReason,
+                source: 'admin_batch',
+                actorId: tgUser.id,
+                actorName
               });
               if (r.ok) {
                 if (note) db.saveUser({ userId: r.userId, note });
@@ -1296,7 +1335,7 @@ function createWebAppServer({
               type: 'add_days',
               actorId: tgUser.id,
               actorName,
-              summary: `បន្ថែម +${days} ថ្ងៃ ជូន ${updatedCount}/${uniqueTargets.length} នាក់`
+              summary: `បន្ថែម +${days} ថ្ងៃ ជូន ${updatedCount}/${uniqueTargets.length} នាក់${reason || note ? ` (${reason || note})` : ''}`
             });
 
             return sendJson(res, 200, {
@@ -1320,6 +1359,14 @@ function createWebAppServer({
             if (typeof body.note === 'string') patch.note = body.note.trim().slice(0, 300);
             if (typeof body.name === 'string' && body.name.trim()) patch.name = body.name.trim().slice(0, 120);
             const saved = db.saveUser(patch);
+            logAdminActivity(db, {
+              type: 'update_member',
+              actorId: tgUser.id,
+              actorName,
+              targetUserId: resolved.userId,
+              targetName: saved.name || resolved.userId,
+              summary: `កែព័ត៌មាន/ចំណាំសមាជិក ${saved.name || resolved.userId}`
+            });
             return sendJson(res, 200, {
               ok: true,
               member: classifyMemberRecord(saved, nowDate)
@@ -1421,6 +1468,7 @@ function createWebAppServer({
             const notifyUser = Boolean(body.notifyUser);
             const removePayments = mode === 'purge' ? body.removePayments !== false : Boolean(body.removePayments);
             const note = typeof body.note === 'string' ? body.note.trim().slice(0, 300) : '';
+            const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 240) : '';
 
             if (!target) {
               return sendJson(res, 400, { ok: false, error: 'invalid_target', message: 'សូមបញ្ចូល User ID ឬ @username' });
@@ -1546,13 +1594,28 @@ function createWebAppServer({
                 kickError = kickRes.error || null;
               }
 
+              if (typeof db.appendDayHistory === 'function') {
+                db.appendDayHistory({
+                  userId: targetUserId,
+                  days: -reduceDays,
+                  action: 'reduce',
+                  source: 'admin_reduce',
+                  reason: reason || note || 'Admin ដកចំនួនថ្ងៃ VIP',
+                  actorId: tgUser.id,
+                  actorName,
+                  previousExpiresAt: currentExpiry ? currentExpiry.toISOString() : null,
+                  newExpiresAt: nextDate.toISOString(),
+                  createdAt: nowDate.toISOString()
+                });
+              }
+
               logAdminActivity(db, {
                 type: 'reduce_days',
                 actorId: tgUser.id,
                 actorName,
                 targetUserId,
                 targetName: saved.name || targetUserId,
-                summary: `ដក -${reduceDays} ថ្ងៃ ពី ${saved.name || targetUserId}`
+                summary: `ដក -${reduceDays} ថ្ងៃ ពី ${saved.name || targetUserId}${reason || note ? ` (${reason || note})` : ''}`
               });
 
               return sendJson(res, 200, {
@@ -1697,13 +1760,30 @@ function createWebAppServer({
             if (!paymentId || typeof db.getPayment !== 'function') {
               return sendJson(res, 400, { ok: false, error: 'invalid_payment_id', message: 'Payment ID មិនត្រឹមត្រូវ' });
             }
-            const payment = db.getPayment(paymentId);
-            if (!payment) {
-              return sendJson(res, 404, { ok: false, error: 'payment_not_found', message: 'រកមិនឃើញវិក្កយបត្រនេះទេ' });
+            const claim = typeof db.claimPendingPayment === 'function'
+              ? db.claimPendingPayment(paymentId, { targetStatus: 'approving', approvedBy: tgUser.id })
+              : (() => {
+                  const p = db.getPayment(paymentId);
+                  if (!p) return { ok: false, reason: 'not_found', payment: null };
+                  if (p.status === 'approved') return { ok: false, reason: 'already_approved', payment: p };
+                  if (p.status === 'approving') return { ok: false, reason: 'already_processing', payment: p };
+                  if (p.status !== 'pending') return { ok: false, reason: 'invalid_payment_state', payment: p };
+                  return { ok: true, payment: db.updatePayment(paymentId, { status: 'approving', approvedBy: tgUser.id }) };
+                })();
+            if (!claim.ok) {
+              if (claim.reason === 'not_found') {
+                return sendJson(res, 404, { ok: false, error: 'payment_not_found', message: 'រកមិនឃើញវិក្កយបត្រនេះទេ' });
+              }
+              if (claim.reason === 'already_approved') {
+                return sendJson(res, 409, { ok: false, error: 'already_approved', message: 'វិក្កយបត្រនេះបាន Approve រួចហើយ' });
+              }
+              return sendJson(res, 409, {
+                ok: false,
+                error: claim.reason || 'invalid_payment_state',
+                message: 'វិក្កយបត្រនេះកំពុងដំណើរការ ឬមិនអាច Approve បានទេ'
+              });
             }
-            if (payment.status === 'approved') {
-              return sendJson(res, 409, { ok: false, error: 'already_approved', message: 'វិក្កយបត្រនេះបាន Approve រួចហើយ' });
-            }
+            const payment = claim.payment;
 
             const approvedPlan = resolvePlan(body.planId || payment.planId || DEFAULT_PLAN_ID, effectiveUiConfig);
             const targetUserId = String(payment.userId);
@@ -1712,41 +1792,50 @@ function createWebAppServer({
 
             let inviteLink = null;
             let inviteError = null;
-            if (bot && vipChannelId) {
-              if (typeof bot.unbanChatMember === 'function') {
-                await bot.unbanChatMember(vipChannelId, targetUserId, { only_if_banned: true }).catch(() => {});
-              }
-              if (typeof bot.createChatInviteLink === 'function') {
-                try {
-                  const linkObj = await bot.createChatInviteLink(vipChannelId, {
-                    member_limit: 1,
-                    expire_date: Math.floor(nowDate.getTime() / 1000) + 86400,
-                    name: `VIP-${targetUserId}`
-                  });
-                  inviteLink = linkObj?.invite_link || null;
-                } catch (err) {
-                  inviteError = err.message;
+            let userSaved = false;
+            try {
+              if (bot && vipChannelId) {
+                if (typeof bot.unbanChatMember === 'function') {
+                  await bot.unbanChatMember(vipChannelId, targetUserId, { only_if_banned: true }).catch(() => {});
+                }
+                if (typeof bot.createChatInviteLink === 'function') {
+                  try {
+                    const linkObj = await bot.createChatInviteLink(vipChannelId, {
+                      member_limit: 1,
+                      expire_date: Math.floor(nowDate.getTime() / 1000) + 86400,
+                      name: `VIP-${targetUserId}`
+                    });
+                    inviteLink = linkObj?.invite_link || null;
+                  } catch (err) {
+                    inviteError = err.message;
+                  }
                 }
               }
-            }
 
-            const savedUser = db.saveUser({
-              userId: targetUserId,
-              name: payment.name || existingUser?.name || undefined,
-              username: payment.username || existingUser?.username || undefined,
-              planId: stacked.planId,
-              planName: stacked.planName,
-              planDays: stacked.planDays,
-              durationDays: stacked.durationDays,
-              joinedAt: stacked.joinedAt,
-              expiresAt: stacked.expiresAt,
-              expiryDate: stacked.expiryDate,
-              status: 'active',
-              ...(inviteLink ? { inviteLink } : {}),
-              warned3d: false,
-              reminderSent: false,
-              adminNotifiedExpired: false
-            });
+              var savedUser = db.saveUser({
+                userId: targetUserId,
+                name: payment.name || existingUser?.name || undefined,
+                username: payment.username || existingUser?.username || undefined,
+                planId: stacked.planId,
+                planName: stacked.planName,
+                planDays: stacked.planDays,
+                durationDays: stacked.durationDays,
+                joinedAt: stacked.joinedAt,
+                expiresAt: stacked.expiresAt,
+                expiryDate: stacked.expiryDate,
+                status: 'active',
+                ...(inviteLink ? { inviteLink } : {}),
+                warned3d: false,
+                reminderSent: false,
+                adminNotifiedExpired: false
+              });
+              userSaved = true;
+            } catch (approveErr) {
+              if (!userSaved && typeof db.releasePendingPaymentClaim === 'function') {
+                db.releasePendingPaymentClaim(paymentId);
+              }
+              throw approveErr;
+            }
 
             const updatedPayment = db.updatePayment(paymentId, {
               status: 'approved',
@@ -1782,7 +1871,11 @@ function createWebAppServer({
                   uiConfig: effectiveUiConfig,
                   notifyUser: true,
                   now: nowDate,
-                  logger
+                  logger,
+                  reason: `រង្វាន់ណែនាំមិត្ត (+${refRes.bonusDays} ថ្ងៃ)`,
+                  source: 'referral',
+                  actorId: tgUser.id,
+                  actorName
                 });
                 referralReward = refRes;
               }
@@ -1872,15 +1965,26 @@ function createWebAppServer({
             if (!paymentId || typeof db.getPayment !== 'function') {
               return sendJson(res, 400, { ok: false, error: 'invalid_payment_id', message: 'Payment ID មិនត្រឹមត្រូវ' });
             }
-            const payment = db.getPayment(paymentId);
-            if (!payment) {
-              return sendJson(res, 404, { ok: false, error: 'payment_not_found', message: 'រកមិនឃើញវិក្កយបត្រនេះទេ' });
+            const claim = typeof db.claimPendingPayment === 'function'
+              ? db.claimPendingPayment(paymentId, { targetStatus: 'rejected', rejectReason: reason, rejectedBy: tgUser.id })
+              : (() => {
+                  const p = db.getPayment(paymentId);
+                  if (!p) return { ok: false, reason: 'not_found', payment: null };
+                  if (p.status === 'approved') return { ok: false, reason: 'already_approved', payment: p };
+                  if (p.status !== 'pending') return { ok: false, reason: 'invalid_payment_state', payment: p };
+                  return { ok: true, payment: db.updatePayment(paymentId, { status: 'rejected', rejectReason: reason, rejectedBy: tgUser.id }) };
+                })();
+            if (!claim.ok) {
+              if (claim.reason === 'not_found') {
+                return sendJson(res, 404, { ok: false, error: 'payment_not_found', message: 'រកមិនឃើញវិក្កយបត្រនេះទេ' });
+              }
+              if (claim.reason === 'already_approved') {
+                return sendJson(res, 409, { ok: false, error: 'already_approved', message: 'វិក្កយបត្រនេះបាន Approve រួចហើយ' });
+              }
+              return sendJson(res, 409, { ok: false, error: claim.reason || 'invalid_payment_state', message: 'វិក្កយបត្រនេះមិនអាច Reject បានទេ' });
             }
-            const updatedPayment = db.updatePayment(paymentId, {
-              status: 'rejected',
-              rejectReason: reason,
-              rejectedBy: tgUser.id
-            });
+            const payment = claim.payment;
+            const updatedPayment = payment;
 
             let notified = false;
             if (notifyUser && bot && typeof bot.sendMessage === 'function') {

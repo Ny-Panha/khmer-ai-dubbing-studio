@@ -46,20 +46,32 @@ async function kickAndUnbanExpiredUser({
 } = {}) {
   try {
     await bot.banChatMember(vipChannelId, userId);
+  } catch (err) {
+    const errMsg = err?.response?.body?.description || err?.message || 'unknown error';
+    logger.warn(`[VIP Expiry] Kick warning for userId=${userId}: ${errMsg}`);
+    return {
+      kicked: false,
+      unbanned: false,
+      ignorable: isIgnorableKickError(err),
+      error: errMsg
+    };
+  }
+
+  try {
     if (unbanDelayMs > 0) {
       await sleep(unbanDelayMs);
     }
     await bot.unbanChatMember(vipChannelId, userId, { only_if_banned: true });
     logger.log(`[VIP Expiry] Kicked & unbanned userId=${userId}`);
     return { kicked: true, unbanned: true, error: null };
-  } catch (err) {
-    const errMsg = err?.response?.body?.description || err?.message || 'unknown error';
-    logger.warn(`[VIP Expiry] Kick/unban warning for userId=${userId}: ${errMsg}`);
+  } catch (unbanErr) {
+    const unbanErrMsg = unbanErr?.response?.body?.description || unbanErr?.message || 'unknown error';
+    logger.warn(`[VIP Expiry] Kicked userId=${userId}, but unban failed: ${unbanErrMsg}`);
     return {
-      kicked: false,
+      kicked: true,
       unbanned: false,
-      ignorable: isIgnorableKickError(err),
-      error: errMsg
+      ignorable: isIgnorableKickError(unbanErr),
+      error: unbanErrMsg
     };
   }
 }

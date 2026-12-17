@@ -83,6 +83,7 @@ export function formatDisplayDate(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return 'មិនមាន';
   return d.toLocaleDateString('en-GB', {
+    timeZone: 'Asia/Phnom_Penh',
     day: '2-digit',
     month: '2-digit',
     year: 'numeric'
@@ -94,6 +95,7 @@ export function formatDisplayDateTime(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '-';
   return d.toLocaleString('en-GB', {
+    timeZone: 'Asia/Phnom_Penh',
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',

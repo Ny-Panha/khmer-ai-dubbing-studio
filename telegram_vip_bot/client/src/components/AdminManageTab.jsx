@@ -56,6 +56,7 @@ export default function AdminManageTab({
 }) {
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkDays, setBulkDays] = useState(7);
+  const [bulkReason, setBulkReason] = useState('');
   const [bulkNotify, setBulkNotify] = useState(true);
   const [bulkBusy, setBulkBusy] = useState(false);
 
@@ -103,10 +104,11 @@ export default function AdminManageTab({
     try {
       const res = await apiFetch(initData, '/api/webapp/admin/vip/add-days-all', {
         method: 'POST',
-        body: JSON.stringify({ days: Number(bulkDays), notifyUsers: bulkNotify })
+        body: JSON.stringify({ days: Number(bulkDays), reason: bulkReason.trim(), notifyUsers: bulkNotify })
       });
       haptic('success');
       setBulkOpen(false);
+      setBulkReason('');
       onShowToast(`បានបន្ថែម +${res.daysAdded} ថ្ងៃជូន ${res.updatedCount} នាក់`, 'check');
       await onRefreshAll();
     } catch (err) {
@@ -294,6 +296,33 @@ export default function AdminManageTab({
             onChange={(e) => setBulkDays(e.target.value)}
             className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] outline-none focus:border-[#E5B84B]"
           />
+          <input
+            type="text"
+            maxLength={240}
+            value={bulkReason}
+            onChange={(e) => setBulkReason(e.target.value)}
+            placeholder="មូលហេតុបន្ថែមថ្ងៃ (បង្ហាញក្នុងប្រវត្តិភ្ញៀវ)"
+            className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] placeholder-zinc-600 outline-none focus:border-[#E5B84B]"
+          />
+          <div className="no-scrollbar flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5">
+            {['កាដូពិសេស', 'សំណងថ្ងៃប្រព័ន្ធ', 'បន្ថែមបុណ្យទាន'].map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => {
+                  haptic('light');
+                  setBulkReason(preset);
+                }}
+                className={`shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+                  bulkReason === preset
+                    ? 'border-[#E5B84B]/50 bg-[#E5B84B]/15 text-[#E5B84B]'
+                    : 'border-white/[0.08] bg-[#0B0B0D] text-zinc-400'
+                }`}
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
           <label className="flex items-center gap-2.5 text-xs text-zinc-300">
             <input
               type="checkbox"
