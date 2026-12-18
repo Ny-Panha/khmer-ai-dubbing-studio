@@ -48,6 +48,7 @@ export function useEpisodeQueueView({
   activeJobs,
   batchFields,
   separationPreset,
+  cleanBgmMode = 'smart',
   currentAspectRatio,
   voiceSettings,
 }) {
@@ -117,15 +118,27 @@ export function useEpisodeQueueView({
       : { cardStageView: 'all', episodeFilterMode: 'all', stageStatusFilter: 'all' };
 
   const { cardStageView, episodeFilterMode, stageStatusFilter } = activeFilters;
-  const isActiveStageSelectionLocked = getIsActiveStageSelectionLocked(cardStageView, {
-    isBatchExecutionActive,
-    isStartingBatch,
-    hasActiveTranslateQueue,
-    isRepairBusy,
-    isGeneratingBatchTTS,
-    isSeparatingBatchDemucs,
-    runnerStates,
-  });
+  const stageLockState = useMemo(
+    () => ({
+      isBatchExecutionActive,
+      isStartingBatch,
+      hasActiveTranslateQueue,
+      isRepairBusy,
+      isGeneratingBatchTTS,
+      isSeparatingBatchDemucs,
+      runnerStates,
+    }),
+    [
+      isBatchExecutionActive,
+      isStartingBatch,
+      hasActiveTranslateQueue,
+      isRepairBusy,
+      isGeneratingBatchTTS,
+      isSeparatingBatchDemucs,
+      runnerStates,
+    ]
+  );
+  const isActiveStageSelectionLocked = getIsActiveStageSelectionLocked(cardStageView, stageLockState);
 
   const {
     selectedEpIds,
@@ -181,6 +194,7 @@ export function useEpisodeQueueView({
     if (queueColRef.current) queueColRef.current.scrollTop = 0;
   }, []);
 
+  const effectiveCleanBgmMode = separationPreset === 'fight_sfx' ? 'full' : (cleanBgmMode || 'smart');
   const stageCtx = useMemo(
     () => ({
       completedTtsEpIds,
@@ -188,9 +202,10 @@ export function useEpisodeQueueView({
       completedDemucsEpIds,
       demucsLiveStats,
       separationPreset,
+      cleanBgmMode: effectiveCleanBgmMode,
       isEpisodeFullyDone,
     }),
-    [completedTtsEpIds, ttsLiveStats, completedDemucsEpIds, demucsLiveStats, separationPreset, isEpisodeFullyDone]
+    [completedTtsEpIds, ttsLiveStats, completedDemucsEpIds, demucsLiveStats, separationPreset, effectiveCleanBgmMode, isEpisodeFullyDone]
   );
 
   const stageSummary = useMemo(
@@ -235,12 +250,13 @@ export function useEpisodeQueueView({
         stageStatusFilter: transition.stageStatusFilter,
         episodeFilterMode: transition.episodeFilterMode,
       });
-      if (!isActiveStageSelectionLocked && transition.selectedIds) {
+      const isNextStageSelectionLocked = getIsActiveStageSelectionLocked(transition.cardStageView, stageLockState);
+      if (!isNextStageSelectionLocked && transition.selectedIds) {
         setSelectedEpIds(transition.selectedIds);
       }
       scrollQueueToTop();
     },
-    [episodes, cardStageView, stageStatusFilter, selectedEpIds, stageCtx, patchFilters, isActiveStageSelectionLocked, setSelectedEpIds, scrollQueueToTop]
+    [episodes, cardStageView, stageStatusFilter, selectedEpIds, stageCtx, patchFilters, stageLockState, setSelectedEpIds, scrollQueueToTop]
   );
 
   const handleExitStageFocus = useCallback(() => {
@@ -258,11 +274,12 @@ export function useEpisodeQueueView({
       stageStatusFilter: 'all',
       episodeFilterMode: 'all',
     });
-    if (!isActiveStageSelectionLocked && transition.selectedIds) {
+    const isNextStageSelectionLocked = getIsActiveStageSelectionLocked('all', stageLockState);
+    if (!isNextStageSelectionLocked && transition.selectedIds) {
       setSelectedEpIds(transition.selectedIds);
     }
     scrollQueueToTop();
-  }, [episodes, cardStageView, stageStatusFilter, selectedEpIds, stageCtx, patchFilters, isActiveStageSelectionLocked, setSelectedEpIds, scrollQueueToTop]);
+  }, [episodes, cardStageView, stageStatusFilter, selectedEpIds, stageCtx, patchFilters, stageLockState, setSelectedEpIds, scrollQueueToTop]);
 
   // Select ALL episodes in the active tab (including already-done episodes — for Redo!) without leaving the tab.
   const handleSelectAndShowAllEpisodes = useCallback(() => {

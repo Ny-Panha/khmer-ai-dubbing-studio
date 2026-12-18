@@ -1321,8 +1321,214 @@ function reconcileCharacterVoices(segments = [], seriesMap = {}) {
   return { segments: out, changedCount, conflictCount };
 }
 
+const RELATIONSHIP_VALID_TYPES = new Set([
+  "couple",
+  "parent_child",
+  "grandparent_grandchild",
+  "sibling",
+  "boss_staff",
+  "friend",
+  "enemy",
+  "stranger",
+  "self_monologue",
+]);
+
+function normalizeRelationshipEntityKey(value = "") {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  const slug = toAsciiPinyinSlug(raw);
+  if (slug) return slug;
+  return stripPinyinDiacritics(raw)
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeRelationshipTypeValue(rawType = "") {
+  const clean = String(rawType || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (!clean) return "stranger";
+  if (RELATIONSHIP_VALID_TYPES.has(clean)) return clean;
+  const aliasMap = {
+    lovers: "couple",
+    lover: "couple",
+    romantic: "couple",
+    spouse: "couple",
+    married: "couple",
+    husband_wife: "couple",
+    parent: "parent_child",
+    child: "parent_child",
+    family: "parent_child",
+    grandparent: "grandparent_grandchild",
+    grandchild: "grandparent_grandchild",
+    siblings: "sibling",
+    brother_sister: "sibling",
+    senior_junior: "sibling",
+    workplace: "boss_staff",
+    boss: "boss_staff",
+    colleague: "boss_staff",
+    respect: "boss_staff",
+    friends: "friend",
+    peer: "friend",
+    casual: "friend",
+    hostile: "enemy",
+    rival: "enemy",
+    fight: "enemy",
+    rude: "enemy",
+    public: "stranger",
+    unknown: "stranger",
+    monologue: "self_monologue",
+    inner_thought: "self_monologue",
+    alone: "self_monologue",
+  };
+  return aliasMap[clean] || "stranger";
+}
+
+function normalizeRelationships(rawRelationships = []) {
+  const sourceList = Array.isArray(rawRelationships)
+    ? rawRelationships
+    : (rawRelationships && typeof rawRelationships === "object" ? Object.values(rawRelationships) : []);
+  const byDirectedKey = new Map();
+
+  for (const item of sourceList) {
+    if (!item || typeof item !== "object") continue;
+    const from = String(item.from ?? item.speaker ?? "").trim();
+    const to = String(item.to ?? item.addressee ?? "").trim();
+    if (!from || !to) continue;
+
+    const fromKey = normalizeRelationshipEntityKey(from);
+    const toKey = normalizeRelationshipEntityKey(to);
+    if (!fromKey || !toKey) continue;
+
+    const relationshipType = normalizeRelationshipTypeValue(
+      item.relationshipType ?? item.relationship ?? item.relation ?? "stranger"
+    );
+    const selfKh = String(item.selfKh ?? item.self ?? item.pronounPair?.self ?? "").trim();
+    const otherKh = String(item.otherKh ?? item.other ?? item.pronounPair?.other ?? "").trim();
+    const reverseSelfKh = String(item.reverseSelfKh ?? "").trim();
+    const reverseOtherKh = String(item.reverseOtherKh ?? "").trim();
+    const notes = String(item.notes ?? "").trim();
+    const directedKey = `${fromKey}__-> __${toKey}`;
+    const id = String(item.id || `rel_${fromKey.replace(/[^a-z0-9\u1780-\u17FF]+/giu, "_")}__${toKey.replace(/[^a-z0-9\u1780-\u17FF]+/giu, "_")}`).trim();
+
+    byDirectedKey.set(directedKey, {
+      id,
+      from,
+      to,
+      relationshipType,
+      selfKh,
+      otherKh,
+      ...(reverseSelfKh ? { reverseSelfKh } : {}),
+      ...(reverseOtherKh ? { reverseOtherKh } : {}),
+      ...(notes ? { notes } : {}),
+    });
+  }
+
+  return Array.from(byDirectedKey.values());
+}
+
+function lookupRelationshipPronounPair(relationships = [], speaker = "", addressee = "") {
+  const normalized = normalizeRelationships(relationships);
+  if (normalized.length === 0) return null;
+
+  const spkKey = normalizeRelationshipEntityKey(speaker);
+  const addrKey = normalizeRelationshipEntityKey(addressee);
+  if (!spkKey || !addrKey) return null;
+
+  // 1. Direct forward match: from == speaker && to == addressee
+  for (const entry of normalized) {
+    const fromKey = normalizeRelationshipEntityKey(entry.from);
+    const toKey = normalizeRelationshipEntityKey(entry.to);
+    if (fromKey === spkKey && toKey === addrKey) {
+      const pronounPair = (entry.selfKh || entry.otherKh)
+        ? { self: entry.selfKh, other: entry.otherKh }
+        : null;
+      return {
+        from: entry.from,
+        to: entry.to,
+        relationshipType: entry.relationshipType,
+        pronounPair,
+        direction: "forward",
+        entry,
+      };
+    }
+  }
+
+  // 2. Reverse match: from == addressee && to == speaker
+  for (const entry of normalized) {
+    const fromKey = normalizeRelationshipEntityKey(entry.from);
+    const toKey = normalizeRelationshipEntityKey(entry.to);
+    if (fromKey === addrKey && toKey === spkKey) {
+      let revSelf = String(entry.reverseSelfKh || "").trim();
+      let revOther = String(entry.reverseOtherKh || "").trim();
+      if (!revSelf && !revOther) {
+        if (entry.relationshipType === "couple" && entry.selfKh && entry.otherKh) {
+          revSelf = entry.otherKh;
+          revOther = entry.selfKh;
+        } else if (["friend", "enemy", "stranger"].includes(entry.relationshipType) && (entry.selfKh || entry.otherKh)) {
+          revSelf = entry.selfKh;
+          revOther = entry.otherKh;
+        } else if (entry.selfKh && entry.otherKh) {
+          revSelf = entry.otherKh;
+          revOther = entry.selfKh;
+        }
+      }
+      const pronounPair = (revSelf || revOther)
+        ? { self: revSelf, other: revOther }
+        : null;
+      return {
+        from: entry.to,
+        to: entry.from,
+        relationshipType: entry.relationshipType,
+        pronounPair,
+        direction: "reverse",
+        entry,
+      };
+    }
+  }
+
+  return null;
+}
+
+function mergeSeriesRelationships(existing = [], incoming = []) {
+  const baseList = normalizeRelationships(existing);
+  const nextList = normalizeRelationships(incoming);
+  const merged = new Map();
+
+  for (const entry of baseList) {
+    const key = `${normalizeRelationshipEntityKey(entry.from)}__->__${normalizeRelationshipEntityKey(entry.to)}`;
+    merged.set(key, { ...entry });
+  }
+
+  for (const entry of nextList) {
+    const key = `${normalizeRelationshipEntityKey(entry.from)}__->__${normalizeRelationshipEntityKey(entry.to)}`;
+    const prev = merged.get(key);
+    if (!prev) {
+      merged.set(key, { ...entry });
+    } else {
+      merged.set(key, {
+        ...prev,
+        ...entry,
+        id: prev.id || entry.id,
+        from: entry.from || prev.from,
+        to: entry.to || prev.to,
+        relationshipType: entry.relationshipType || prev.relationshipType,
+        selfKh: entry.selfKh || prev.selfKh || "",
+        otherKh: entry.otherKh || prev.otherKh || "",
+        ...((entry.reverseSelfKh || prev.reverseSelfKh) ? { reverseSelfKh: entry.reverseSelfKh || prev.reverseSelfKh } : {}),
+        ...((entry.reverseOtherKh || prev.reverseOtherKh) ? { reverseOtherKh: entry.reverseOtherKh || prev.reverseOtherKh } : {}),
+        ...((entry.notes || prev.notes) ? { notes: entry.notes || prev.notes } : {}),
+      });
+    }
+  }
+
+  return Array.from(merged.values());
+}
+
 module.exports = {
   reconcileCharacterVoices,
+  normalizeRelationships,
+  lookupRelationshipPronounPair,
+  mergeSeriesRelationships,
   FEMALE_KEYWORDS,
   MALE_KEYWORDS,
   KHMER_FEMALE_PRONOUNS,

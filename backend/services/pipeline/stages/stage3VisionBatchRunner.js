@@ -5,7 +5,8 @@ const { promisify } = require('node:util');
 const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
 const execFileAsync = promisify(execFile);
 const { formatSecondsToTimecode } = require('../pipelineTypes');
-const { createAbortError } = require('../../../utils/asyncSemaphore');
+const { createAbortError, createSemaphore } = require('../../../utils/asyncSemaphore');
+const visionCropSemaphore = createSemaphore(6, 'vision-crop');
 const { VISION_CASCADE_MODELS } = require('../../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const {
@@ -34,6 +35,82 @@ function sleepOrAbort(ms, signal) {
     };
     signal.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+const VALID_SCENE_RELATION_HINTS = new Set([
+  'couple',
+  'family_elder',
+  'workplace',
+  'hostile',
+  'casual',
+  'alone',
+]);
+
+const SCENE_RELATION_HINT_ALIASES = {
+  intimate: 'couple',
+  'intimate/couple': 'couple',
+  romantic: 'couple',
+  lover: 'couple',
+  lovers: 'couple',
+  husband_wife: 'couple',
+  married: 'couple',
+  'family/elder': 'family_elder',
+  family: 'family_elder',
+  elder: 'family_elder',
+  grandparent: 'family_elder',
+  grandparent_grandchild: 'family_elder',
+  parent: 'family_elder',
+  parent_child: 'family_elder',
+  office: 'workplace',
+  boss: 'workplace',
+  boss_staff: 'workplace',
+  corporate: 'workplace',
+  business: 'workplace',
+  'argument/hostile': 'hostile',
+  argument: 'hostile',
+  fight: 'hostile',
+  fighting: 'hostile',
+  enemy: 'hostile',
+  angry: 'hostile',
+  confrontation: 'hostile',
+  conflict: 'hostile',
+  friend: 'casual',
+  friends: 'casual',
+  friendly: 'casual',
+  peer: 'casual',
+  peers: 'casual',
+  neutral: 'casual',
+  everyday: 'casual',
+  inner_thought: 'alone',
+  self_monologue: 'alone',
+  monologue: 'alone',
+  solo: 'alone',
+  solitary: 'alone',
+  self: 'alone',
+};
+
+function normalizeListenerVisualHint(raw) {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'null' || lower === 'none' || lower === 'unknown' || lower === 'n/a') {
+    return null;
+  }
+  return trimmed.slice(0, 120);
+}
+
+function normalizeSceneRelationHint(raw) {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim().toLowerCase();
+  if (!trimmed || trimmed === 'null' || trimmed === 'none' || trimmed === 'unknown' || trimmed === 'n/a') {
+    return null;
+  }
+  const underscored = trimmed.replace(/[\s-]+/g, '_');
+  if (VALID_SCENE_RELATION_HINTS.has(underscored)) return underscored;
+  if (SCENE_RELATION_HINT_ALIASES[trimmed]) return SCENE_RELATION_HINT_ALIASES[trimmed];
+  if (SCENE_RELATION_HINT_ALIASES[underscored]) return SCENE_RELATION_HINT_ALIASES[underscored];
+  return null;
 }
 
 const defaultCacheDir = path.resolve(__dirname, '../../../uploads/cache');
@@ -184,7 +261,7 @@ function isCrossChunkOriginPair(cueA, cueB) {
 
 function normalizeChineseChars(str = '') {
   return String(str)
-    .replace(/[\s\r\n\t,，.。!！?？:：;；"'"'《》「」『』【】〖〗〈〉〔〕［］｛｝\(\)（）—–\-_·、…⋯]/g, '')
+    .replace(/[\s\r\n\t,，.。!！?？:：;；"'"'《》「」『』【】〖〗〈〉〔〕［］｛｝()（）—–\-_·、…⋯]/g, '')
     .trim();
 }
 
@@ -213,7 +290,7 @@ function stripDecorativeSubtitleNoise(str = '') {
 
   cleaned = cleaned
     .replace(/^《第[0-9一二三四五六七八九十百千万]+[集话章]》$/, '')
-    .replace(/^[【〖『\[]([^】〗』\]]+)[】〗』\]]$/, '$1')
+    .replace(/^[【〖『[]([^】〗』\]]+)[】〗』\]]$/, '$1')
     .trim();
   return cleaned;
 }
@@ -458,6 +535,20 @@ function mergeFuzzyOcrCuePair(first, second) {
   } else if (preferredCue.ocrConfidence) {
     merged.ocrConfidence = preferredCue.ocrConfidence;
   }
+  const mergedListenerHint = normalizeListenerVisualHint(first.listenerVisualHint)
+    || normalizeListenerVisualHint(second.listenerVisualHint);
+  if (mergedListenerHint) {
+    merged.listenerVisualHint = mergedListenerHint;
+  }
+  const mergedSceneHint = normalizeSceneRelationHint(first.sceneRelationHint)
+    || normalizeSceneRelationHint(second.sceneRelationHint);
+  if (mergedSceneHint) {
+    merged.sceneRelationHint = mergedSceneHint;
+  }
+  if (!merged.addressee && second.addressee) merged.addressee = second.addressee;
+  if (!merged.addresseeId && second.addresseeId) merged.addresseeId = second.addresseeId;
+  if (!merged.relationshipType && second.relationshipType) merged.relationshipType = second.relationshipType;
+  if (!merged.pronounPair && second.pronounPair) merged.pronounPair = second.pronounPair;
   return merged;
 }
 
@@ -927,6 +1018,8 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
             visualGender: 'unknown',
             speakerGender: 'unknown',
             speakerVisualHint: '',
+            listenerVisualHint: null,
+            sceneRelationHint: null,
             deliveryType: 'dialogue',
             genderConfidence: 0.5,
             ocrStatus: 'completed_empty',
@@ -949,6 +1042,8 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
             visualGender: 'unknown',
             speakerGender: 'UNKNOWN',
             speakerVisualHint: '',
+            listenerVisualHint: null,
+            sceneRelationHint: null,
             deliveryType: 'dialogue',
             genderConfidence: 0.5,
             ocrStatus: 'missing',
@@ -975,6 +1070,8 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
         ? Math.min(1.0, Math.max(0.0, f.genderConfidence))
         : (validGender === 'unknown' ? 0.5 : 0.85);
       const speakerVisualHint = String(f.speakerVisualHint || '').trim();
+      const listenerVisualHint = normalizeListenerVisualHint(f.listenerVisualHint);
+      const sceneRelationHint = normalizeSceneRelationHint(f.sceneRelationHint);
       const rawOrientation = String(f.orientation || 'horizontal').toLowerCase();
       const validOrientation = rawOrientation === 'vertical' ? 'vertical' : 'horizontal';
       const validTextRegion = String(f.textRegion || 'center_bottom').trim().toLowerCase();
@@ -1013,6 +1110,8 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
         visualGender: validGender,
         speakerGender: validGender,
         speakerVisualHint,
+        listenerVisualHint,
+        sceneRelationHint,
         deliveryType: validDelivery,
         genderConfidence: conf,
         ocrStatus,
@@ -1037,6 +1136,8 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
           visualGender: 'unknown',
           speakerGender: 'unknown',
           speakerVisualHint: '',
+          listenerVisualHint: null,
+          sceneRelationHint: null,
           deliveryType: 'dialogue',
           genderConfidence: 0.5,
           ocrStatus: 'completed_empty',
@@ -1059,6 +1160,8 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
           visualGender: 'unknown',
           speakerGender: 'UNKNOWN',
           speakerVisualHint: '',
+          listenerVisualHint: null,
+          sceneRelationHint: null,
           deliveryType: 'dialogue',
           genderConfidence: 0.5,
           ocrStatus: 'missing',
@@ -1091,19 +1194,37 @@ function parseVisionResponseFrames(resp, batchFrames = [], _options = {}) {
  * @returns {Promise<{ rawObservations: Array, visualSegments: Array, ocrMeta: object }>}
  */
 
-// Helper: Build Vision OCR prompt contents for a batch of frames
+// Helper: Read an already-cropped OCR-zone JPEG directly (0 extra FFmpeg spawns) while failing closed on missing/invalid data.
+async function readPreCroppedOcrJpeg(filePath, signal) {
+  if (signal?.aborted) throw createAbortError('Stage 3 OCR aborted');
+  const buf = await fs.promises.readFile(filePath);
+  if (!buf || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+    throw new Error('Stage 3 OCR pre-cropped frame invalid: not a JPEG');
+  }
+  return buf;
+}
+
+// Helper: Build Vision OCR prompt contents for a batch of frames (strictly OCR-zone cropped, OCR-only prompt)
 async function buildVisionBatchContents(batch, { signal, ocrRoi = null } = {}) {
+  if (!Array.isArray(batch) || batch.length === 0) return null;
+  const croppedBuffers = await Promise.all(
+    batch.map((item) =>
+      item.alreadyCropped === true
+        ? readPreCroppedOcrJpeg(item.filePath, signal)
+        : visionCropSemaphore.run(() => cropBottomOcrJpeg(item.filePath, signal, ocrRoi), { signal })
+    )
+  );
   const contents = [];
-  for (const item of batch) {
+  for (let i = 0; i < batch.length; i++) {
+    const item = batch[i];
     // Fail closed on missing/undecodable input; never send an uncropped frame.
-    const imgBuffer = await cropBottomOcrJpeg(item.filePath, signal, ocrRoi);
     contents.push({
       text: `[FRAME_TIMESTAMP: ${item.timestampSec.toFixed(2)}s | Timecode: ${formatSecondsToTimecode(item.timestampSec)}]`,
     });
     contents.push({
       inlineData: {
         mimeType: 'image/jpeg',
-        data: imgBuffer.toString('base64'),
+        data: croppedBuffers[i].toString('base64'),
       },
     });
   }
@@ -1115,51 +1236,27 @@ async function buildVisionBatchContents(batch, { signal, ocrRoi = null } = {}) {
   const xMaxPct = Math.round((ocrRoi?.roiXMax ?? 1.00) * 100);
 
   contents.push({
-    text: `You are an expert Chinese dialogue subtitle OCR engine.
-Analyze these ${batch.length} sequential subtitle-zone image crops at the specified timestamps.
-
-TASK:
-Detect ONLY horizontal burned-in Chinese spoken/inner-thought dialogue subtitles. Each input image has ALREADY been physically cropped to Y: ${yMinPct}%–${yMaxPct}%, X: ${xMinPct}%–${xMaxPct}% of the original frame.
+    text: `You are a fast, exact Chinese subtitle OCR engine.
+Read ONLY horizontal burned-in Chinese dialogue subtitles inside these ${batch.length} OCR-zone crops (already cropped to Y: ${yMinPct}%–${yMaxPct}%, X: ${xMinPct}%–${xMaxPct}%).
 
 RULES:
-1. BOTTOM-ONLY SUBTITLE REGION: Examine the ENTIRE supplied crop. Do NOT crop it again. Accept left-aligned, centered, right-aligned and stacked horizontal dialogue subtitles.
-2. STRICTLY IGNORE EVERYTHING OUTSIDE BOTTOM DIALOGUE:
-   - IGNORE vertical character nameplates & introduction cards (e.g., "女主·姜薇").
-   - IGNORE top-center titles, location banners, and time cards.
-   - IGNORE right-side/left-side vertical disclaimers (e.g., "内容虚构切勿带进现实").
-   - IGNORE watermarks, channel handles, corner IDs, red seals, promo/outro banners (e.g., "精美动画10分钟后续为有声小说", "下集更精彩", "点赞收藏"), and non-dialogue overlays.
-   - IGNORE vertical text fragments protruding into the bottom region.
-3. If the bottom 30% dialogue region has NO horizontal Chinese dialogue subtitle (even if vertical nameplates or side disclaimers exist elsewhere in the frame), you MUST return "hasText": false, "textZh": "", "chineseText": "".
-4. "textCategory": "dialogue"
-5. "orientation": "horizontal"
-6. "textRegion": "center_bottom" | "left_bottom" | "right_bottom"
-7. "position": "bottom_subtitle"
-8. "isSharp": true if crisply readable, false if motion-blurred or mid-fade.
-9. "visualGender" and "speakerGender": return "unknown"; full-frame speaker identification is a separate stage.
-10. "speakerVisualHint": return an empty string; do not infer speaker identity from a subtitle crop.
-11. "deliveryType": "dialogue" | "inner_thought" | "narration".
-12. "genderConfidence": Number between 0.0 and 1.0.
-13. Preserve exact recognized Chinese characters in the bottom subtitle zone. Never invent text or skip real spoken bottom dialogue.
+1. Read the entire supplied crop as-is. Do NOT infer faces, speaker gender, listeners, or scene context (handled separately by audio pitch).
+2. IGNORE watermarks, channel handles, corner IDs, red seals, vertical text fragments, titles/banners, and promo overlays (e.g. "内容虚构切勿带进现实", "下集更精彩", "点赞收藏").
+3. If there is NO horizontal Chinese dialogue subtitle in the crop, return "hasText": false, "textZh": "".
+4. "isSharp": true if crisply readable, false if motion-blurred or mid-fade.
+5. "deliveryType": "dialogue" | "inner_thought" | "narration".
+6. Preserve exact Chinese characters. Never invent or skip spoken subtitle text.
 
-Return JSON ONLY matching this schema:
+Return JSON ONLY:
 {
   "frames": [
-{
-  "timestampSec": 39.5,
-  "hasText": true,
-  "textZh": "我们今天必须完成这项工作",
-  "chineseText": "我们今天必须完成这项工作",
-  "position": "bottom_subtitle",
-  "textCategory": "dialogue",
-  "orientation": "horizontal",
-  "textRegion": "center_bottom",
-  "isSharp": true,
-  "visualGender": "unknown",
-  "speakerGender": "unknown",
-  "speakerVisualHint": "",
-  "deliveryType": "dialogue",
-  "genderConfidence": 0.5
-}
+    {
+      "timestampSec": 39.5,
+      "hasText": true,
+      "textZh": "我们今天必须完成这项工作",
+      "isSharp": true,
+      "deliveryType": "dialogue"
+    }
   ]
 }`,
   });
@@ -1267,6 +1364,8 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
         khmer: cue.khmer || cue.khmerTranslatedText || cue.khmerText || '',
         visualGender: cue.visualGender || 'unknown',
         speakerVisualHint: cue.speakerVisualHint || '',
+        listenerVisualHint: normalizeListenerVisualHint(cue.listenerVisualHint),
+        sceneRelationHint: normalizeSceneRelationHint(cue.sceneRelationHint),
         deliveryType: cue.deliveryType || 'dialogue',
         source: cue.source || 'visual_ocr',
         evidenceSource: cue.evidenceSource || 'visual_ocr',
@@ -1327,6 +1426,16 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
         if (!prev.speakerVisualHint && cue.speakerVisualHint) {
           prev.speakerVisualHint = cue.speakerVisualHint;
         }
+        if (!prev.listenerVisualHint && cue.listenerVisualHint) {
+          prev.listenerVisualHint = normalizeListenerVisualHint(cue.listenerVisualHint);
+        }
+        if (!prev.sceneRelationHint && cue.sceneRelationHint) {
+          prev.sceneRelationHint = normalizeSceneRelationHint(cue.sceneRelationHint);
+        }
+        if (!prev.addressee && cue.addressee) prev.addressee = cue.addressee;
+        if (!prev.addresseeId && cue.addresseeId) prev.addresseeId = cue.addresseeId;
+        if (!prev.relationshipType && cue.relationshipType) prev.relationshipType = cue.relationshipType;
+        if (!prev.pronounPair && cue.pronounPair) prev.pronounPair = cue.pronounPair;
         if ((!prev.deliveryType || prev.deliveryType === 'dialogue') && cue.deliveryType && cue.deliveryType !== 'dialogue') {
           prev.deliveryType = cue.deliveryType;
         }
@@ -1353,6 +1462,8 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
       khmer: cue.khmer || cue.khmerTranslatedText || cue.khmerText || '',
       visualGender: cue.visualGender || 'unknown',
       speakerVisualHint: cue.speakerVisualHint || '',
+      listenerVisualHint: normalizeListenerVisualHint(cue.listenerVisualHint),
+      sceneRelationHint: normalizeSceneRelationHint(cue.sceneRelationHint),
       deliveryType: cue.deliveryType || 'dialogue',
       source: cue.source || 'visual_ocr',
       evidenceSource: cue.evidenceSource || 'visual_ocr',
@@ -1441,6 +1552,8 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
 
       visualGender: seg.visualGender || 'unknown',
       speakerVisualHint: seg.speakerVisualHint || '',
+      listenerVisualHint: normalizeListenerVisualHint(seg.listenerVisualHint),
+      sceneRelationHint: normalizeSceneRelationHint(seg.sceneRelationHint),
       deliveryType: seg.deliveryType || 'dialogue',
 
       ocrConfidence: seg.ocrConfidence || 'high',
@@ -1493,6 +1606,9 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
 
 module.exports = {
   OCR_SCOPE_VERSION,
+  VALID_SCENE_RELATION_HINTS,
+  normalizeListenerVisualHint,
+  normalizeSceneRelationHint,
   isBottomDialogueOcrCue,
   scopeBottomOcrObservation,
   sleepOrAbort,

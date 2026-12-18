@@ -1,12 +1,16 @@
 const test = require('node:test');
 const assert = require('node:assert');
-
-
-
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 
 const {
   callGeminiVisionWithRetry,
-  } = require('../services/pipeline/stages/stage3_extractChineseSubtitles');
+} = require('../services/pipeline/stages/stage3_extractChineseSubtitles');
+const ocrService = require('../services/ocr/localChineseOcrService');
+const ffmpegService = require('../services/ffmpegService');
+const { resolvePythonBinary } = require('../services/audioSeparationService');
 
 test('Stage 3 Smart OCR & Performance Telemetry Suite', async (t) => {
   await t.test('1. Point 1: lastSuccessfulVisionModel affinity remembers and reuses successful model', async () => {
@@ -170,5 +174,145 @@ test('Stage 3 Smart OCR & Performance Telemetry Suite', async (t) => {
 
     assert.deepStrictEqual(timesToExtract, [4.0, 5.0], 'Must only extract unresolved frames [4.0, 5.0]');
     assert.strictEqual(timesToExtract.length, 2, 'Avoids decoding the 3 already-verified frames');
+  });
+
+  await t.test('7. buildOcrWorkerEnv overrides BLAS/OpenMP thread counts per worker', () => {
+    const env = ocrService.buildOcrWorkerEnv(3);
+    assert.strictEqual(env.OMP_NUM_THREADS, '3');
+    assert.strictEqual(env.MKL_NUM_THREADS, '3');
+    assert.strictEqual(env.OPENBLAS_NUM_THREADS, '3');
+    assert.strictEqual(env.OMP_WAIT_POLICY, 'PASSIVE');
+  });
+
+  await t.test('8. callGeminiVisionWithRetry omits thinkingConfig on Vision OCR calls', async () => {
+    const seenConfigs = [];
+    const mockAiClient = {
+      models: {
+        generateContent: async ({ config }) => {
+          seenConfigs.push(config);
+          return { text: '{"frames":[{"timestampSec":1.0,"hasText":true,"textZh":"你好","isSharp":true}]}' };
+        },
+      },
+    };
+
+    const resp = await callGeminiVisionWithRetry(
+      mockAiClient,
+      'gemini-3.5-flash-lite',
+      [{ text: 'frame' }],
+      1
+    );
+    assert.ok(resp.text.includes('你好'));
+    assert.strictEqual(seenConfigs.length, 1);
+    assert.strictEqual(seenConfigs[0].thinkingConfig, undefined);
+  });
+
+  await t.test('9. Python is_same_subtitle_roi tolerates mild codec jitter while rejecting new strokes', (subT) => {
+    const pyBin = resolvePythonBinary();
+    const script = [
+      'import sys, numpy as np',
+      'sys.path.insert(0, sys.argv[1])',
+      'from local_chinese_ocr_worker import is_same_subtitle_roi',
+      'base = np.full((60, 240, 3), 24, dtype=np.uint8)',
+      'base[20:40, 60:180] = 230',
+      'jitter = base.copy()',
+      'jitter[::3, ::3] = np.clip(jitter[::3, ::3].astype(np.int16) + 2, 0, 255).astype(np.uint8)',
+      'new_stroke = base.copy()',
+      'new_stroke[42:46, 80:110] = 240',
+      'assert is_same_subtitle_roi(jitter, base) is True',
+      'assert is_same_subtitle_roi(new_stroke, base) is False',
+    ].join('\n');
+    const res = spawnSync(pyBin, ['-c', script, path.resolve(__dirname, '../workers')], { encoding: 'utf8', windowsHide: true });
+    if (res.error?.code === 'ENOENT') return subT.skip('Python unavailable');
+    assert.strictEqual(res.status, 0, res.stderr || res.error?.message);
+  });
+
+  await t.test('10. Warm RapidOCR worker pool reuses worker across calls and shuts down cleanly', async (subT) => {
+    const avail = await ocrService.isLocalChineseOcrAvailable();
+    if (!avail) return subT.skip('RapidOCR unavailable');
+    ocrService.shutdownWarmOcrWorkers();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warm_ocr_pool_'));
+    subT.after(() => {
+      ocrService.shutdownWarmOcrWorkers();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+    const imgPath = path.join(tmpDir, 'frame.ppm');
+    fs.writeFileSync(imgPath, Buffer.concat([Buffer.from('P6\n64 40\n255\n'), Buffer.alloc(64 * 40 * 3, 20)]));
+
+    const run1 = await ocrService.runLocalChineseOcr({
+      frames: [{ id: 'a', filePath: imgPath, timestampSec: 1.0, cueIndex: 1 }],
+      options: { workerCount: 1, intraOpNumThreads: 2 },
+    });
+    assert.strictEqual(run1.success, true);
+    assert.ok(run1.workerStartupMs >= 0);
+
+    const run2 = await ocrService.runLocalChineseOcr({
+      frames: [{ id: 'b', filePath: imgPath, timestampSec: 2.0, cueIndex: 2 }],
+      options: { workerCount: 1, intraOpNumThreads: 2 },
+    });
+    assert.strictEqual(run2.success, true);
+    assert.strictEqual(run2.workerStartupMs, 0, 'Warm pooled worker should have 0ms startup on reuse');
+    assert.strictEqual(run2.rapidOcrInitMs, 0, 'Warm pooled worker should have 0ms RapidOCR init on reuse');
+  });
+
+  await t.test('11. Fast OCR skips redundant sampleB and baseline frames on static cueStates', async (subT) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fast_ocr_sched_'));
+    subT.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const videoPath = path.join(tmpDir, 'mock.mp4');
+    fs.writeFileSync(videoPath, 'mock');
+    const framePath = path.join(tmpDir, 'frame.ppm');
+    fs.writeFileSync(framePath, Buffer.concat([Buffer.from('P6\n64 40\n255\n'), Buffer.alloc(64 * 40 * 3, 20)]));
+
+    const cues = [
+      { cueIndex: 1, startSec: 0.0, endSec: 2.2, duration: 2.2, sampleASec: 0.12, sampleBSec: 1.1, sampleTieSec: 1.65 },
+      { cueIndex: 2, startSec: 2.2, endSec: 4.4, duration: 2.2, sampleASec: 2.32, sampleBSec: 3.3, sampleTieSec: 3.85 },
+    ];
+    const frameDiffs = Array.from({ length: 23 }, (_, idx) => {
+      const ts = Number((idx * 0.2).toFixed(2));
+      const isEdge = Math.abs(ts - 2.2) <= 0.05;
+      return { timestampSec: ts, subDiff: isEdge ? 15.0 : 0.2, brightChangeRatio: isEdge ? 0.01 : 0.0 };
+    });
+    subT.mock.method(ffmpegService, 'detectSubtitleChangePoints', async () => ({
+      cueStates: cues,
+      changePoints: [{ timestampSec: 2.2, subDiff: 15.0 }],
+      frameDiffs,
+    }));
+    const extractedTimes = [];
+    subT.mock.method(ffmpegService, 'extractFramesAtTimestamps', async (_vp, times) => {
+      extractedTimes.push(...times);
+      return times.map((timestampSec) => ({ timestampSec, filePath: framePath }));
+    });
+    subT.mock.method(ocrService, 'isLocalChineseOcrAvailable', async () => true);
+    subT.mock.method(ocrService, 'runLocalChineseOcr', async ({ frames }) => ({
+      results: frames.map((f) => ({
+        timestampSec: f.timestampSec,
+        hasText: true,
+        textZh: f.timestampSec < 2.2 ? '第一句字幕' : '第二句字幕',
+        chineseText: f.timestampSec < 2.2 ? '第一句字幕' : '第二句字幕',
+        confidence: 0.96,
+        ocrStatus: 'verified_text',
+      })),
+      actualOcrFramesCount: frames.length,
+    }));
+
+    const stage3Path = require.resolve('../services/pipeline/stages/stage3_extractChineseSubtitles');
+    delete require.cache[stage3Path];
+    const freshStage3 = require('../services/pipeline/stages/stage3_extractChineseSubtitles');
+    subT.after(() => {
+      delete require.cache[stage3Path];
+    });
+
+    const res = await freshStage3.extractChineseSubtitles({
+      videoPath,
+      durationSec: 4.4,
+      aiClient: { models: { generateContent: async () => ({ text: '{"frames":[]}' }) } },
+      isFastOcrMode: true,
+      generationMode: 'fast_ocr',
+      force: true,
+      cacheDir: tmpDir,
+      videoWidth: 640,
+      videoHeight: 360,
+    });
+    assert.deepStrictEqual(extractedTimes, [1.1, 3.3]);
+    assert.strictEqual(res.visualSegments.length, 2);
   });
 });

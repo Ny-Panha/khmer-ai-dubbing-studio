@@ -308,13 +308,14 @@ export default function App() {
     const daysNum = Number(payload?.days);
     const notifyFlag = payload?.notify !== false;
     const noteText = String(payload?.note || '').trim();
+    const reasonText = String(payload?.reason || '').trim();
     if (!Number.isFinite(daysNum) || daysNum < 1) return;
     setAddingNew(true);
     try {
       if (targetMode === 'all') {
         const res = await apiFetch(initData, '/api/webapp/admin/vip/add-days-all', {
           method: 'POST',
-          body: JSON.stringify({ days: daysNum, notifyUsers: notifyFlag })
+          body: JSON.stringify({ days: daysNum, reason: reasonText, notifyUsers: notifyFlag })
         });
         haptic('success');
         setAddNewOpen(false);
@@ -327,6 +328,7 @@ export default function App() {
           body: JSON.stringify({
             targets,
             days: daysNum,
+            reason: reasonText,
             note: noteText,
             notifyUser: notifyFlag
           })
@@ -344,6 +346,7 @@ export default function App() {
             target: singleTarget,
             days: daysNum,
             name: String(payload?.name || '').trim(),
+            reason: reasonText,
             note: noteText,
             notifyUser: notifyFlag
           })

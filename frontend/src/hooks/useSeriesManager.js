@@ -3,6 +3,7 @@ import { fetchResilientGet } from '../services/api/client.js';
 import {
   loadSeriesList,
   saveSeriesList,
+  scheduleSaveSeriesList,
   getActiveSeriesId,
   setActiveSeriesId,
   getActiveEpisodeId,
@@ -20,10 +21,12 @@ import {
   resolveStickyVoiceSettings,
   sanitizeRenderedVideo,
   isRenderedYoutubeTransformMismatch,
-  normalizeVideoEditSettings,
+  normalizeScopedVideoEditSettings,
   resolveEffectiveVideoEditSettings,
   applyVideoEditSettingsToSeriesList,
+  loadGlobalVideoEditSettingsRecord,
   saveGlobalVideoEditSettings,
+  stripDerivedVoiceSettingGroups,
   sanitizeAndHealSeriesList,
   flushAllPendingTimelinePersists,
   restorePendingEpisodeSyncs,
@@ -160,6 +163,27 @@ function prepareEpisode(ep, targetSeries) {
   return { episode: ep, script, registry: activeRegistry, epDur, clips: preparedClips };
 }
 
+function mergeGlossaryPreservingFields(incomingGlossary, prevGlossary) {
+  const inc = incomingGlossary && typeof incomingGlossary === 'object' ? incomingGlossary : null;
+  const prev = prevGlossary && typeof prevGlossary === 'object' ? prevGlossary : null;
+  if (!inc && !prev) return { characters: [], terms: [], relationships: [] };
+  if (!inc) return prev;
+  if (!prev) return inc;
+  const incChars = Array.isArray(inc.characters) && inc.characters.length > 0 ? inc.characters : null;
+  const prevChars = Array.isArray(prev.characters) && prev.characters.length > 0 ? prev.characters : null;
+  const incTerms = Array.isArray(inc.terms) && inc.terms.length > 0 ? inc.terms : null;
+  const prevTerms = Array.isArray(prev.terms) && prev.terms.length > 0 ? prev.terms : null;
+  const incRels = Array.isArray(inc.relationships) ? inc.relationships : null;
+  const prevRels = Array.isArray(prev.relationships) ? prev.relationships : null;
+  return {
+    ...prev,
+    ...inc,
+    characters: incChars || prevChars || [],
+    terms: incTerms || prevTerms || [],
+    relationships: incRels !== null ? incRels : (prevRels || []),
+  };
+}
+
 function mergeServerSummarySeriesList(prevList, incomingList) {
   const prevById = new Map((Array.isArray(prevList) ? prevList : []).filter(Boolean).map((s) => [s.id, s]));
   return (Array.isArray(incomingList) ? incomingList : []).map((srvSeries) => {
@@ -168,11 +192,7 @@ function mergeServerSummarySeriesList(prevList, incomingList) {
     if (!prevSeries) return srvSeries;
 
     const prevEpById = new Map((prevSeries.episodes || []).filter(Boolean).map((ep) => [String(ep.id), ep]));
-    const srvChars = srvSeries.glossary?.characters;
-    const prevChars = prevSeries.glossary?.characters;
-    const mergedGlossary = (Array.isArray(srvChars) && srvChars.length > 0)
-      ? srvSeries.glossary
-      : (Array.isArray(prevChars) && prevChars.length > 0 ? prevSeries.glossary : (srvSeries.glossary || prevSeries.glossary));
+    const mergedGlossary = mergeGlossaryPreservingFields(srvSeries.glossary, prevSeries.glossary);
 
     const mergedEpisodes = (srvSeries.episodes || []).map((srvEp) => {
       if (!srvEp) return srvEp;
@@ -433,12 +453,81 @@ export function useSeriesManager({
   // Helper to apply an episode state to the React workspace (stable reference)
   const applyEpisodeToWorkspace = useCallback((ep, explicitSeriesId = null, options = {}) => {
     if (!ep) return;
+    const preservePlaybackContext = Boolean(options.preservePlaybackContext);
+    const cb = callbacksRef.current;
+    const resolvedSeriesId = explicitSeriesId || activeSeriesIdRef.current || getActiveSeriesId();
+
+    if (preservePlaybackContext) {
+      const series = latestSeriesListRef.current.find((s) => s.id === resolvedSeriesId);
+      const workspace = options.prepared || readWorkspace(series, ep);
+      const cleanScript = workspace.script && Array.isArray(workspace.script.segments)
+        ? {
+            ...workspace.script,
+            segments: workspace.script.segments.map((seg) => {
+              if (!seg || typeof seg !== 'object') return seg;
+              const badAudio = (seg.audioUrl && !isAudioUrlForEpisodeScope(seg.audioUrl, resolvedSeriesId, ep.id)) ||
+                (seg.audioPath && !isAudioUrlForEpisodeScope(seg.audioPath, resolvedSeriesId, ep.id));
+              if (!badAudio && !(seg.rawAudioPath && !isAudioUrlForEpisodeScope(seg.rawAudioPath, resolvedSeriesId, ep.id))) {
+                return seg;
+              }
+              return {
+                ...seg,
+                ...(badAudio ? { audioUrl: null, audioPath: null, audioFile: null, audioGenerated: false } : {}),
+                ...(seg.rawAudioPath && !isAudioUrlForEpisodeScope(seg.rawAudioPath, resolvedSeriesId, ep.id)
+                  ? { rawAudioPath: null, rawAudioFile: null }
+                  : {}),
+              };
+            }),
+          }
+        : workspace.script;
+      if (workspace.registry && Object.keys(workspace.registry).length > 0) {
+        cb.setSpeakerRegistry?.(workspace.registry);
+      }
+      if (cleanScript) {
+        cb.setScriptData?.(cleanScript);
+      }
+      if (cb.setAudioGenerated) {
+        cb.setAudioGenerated(Boolean(ep.audioGenerated));
+      }
+      if (cb.setAudioOutdated) {
+        cb.setAudioOutdated(Boolean(ep.audioOutdated || ep.isAudioOutdated));
+      }
+      const isMatchingEpAudio = (audioRef) => {
+        if (!audioRef || typeof audioRef !== 'string') return false;
+        if (!isAudioUrlForEpisodeScope(audioRef, resolvedSeriesId, ep.id)) return false;
+        if (audioRef.includes('/episodes/') || audioRef.includes('\\episodes\\')) {
+          return audioRef.includes(`/episodes/${ep.id}/`) || audioRef.includes(`\\episodes\\${ep.id}\\`);
+        }
+        return false;
+      };
+      if (cb.setFullAudioPath) {
+        cb.setFullAudioPath(isMatchingEpAudio(ep.fullAudioPath) ? ep.fullAudioPath : null);
+      }
+      if (cb.setFullAudioUrl) {
+        cb.setFullAudioUrl(isMatchingEpAudio(ep.fullAudioUrl) ? ep.fullAudioUrl : null);
+      }
+      if (options.videoClipsChanged) {
+        if (cb.hydrateVideoClips) {
+          cb.hydrateVideoClips(workspace.clips || [], ep.videoClipsUpdatedAt || 0);
+        } else {
+          cb.setVideoClips?.(workspace.clips || []);
+          cb.setVideoClipsUpdatedAt?.(Number(ep.videoClipsUpdatedAt || 0));
+        }
+      }
+      if (options.renderedVideoChanged && cb.setRenderedVideo) {
+        const resolvedVe = resolveEffectiveVideoEditSettings({ episode: ep, series });
+        const cleanRv = sanitizeRenderedVideo(ep.renderedVideo);
+        cb.setRenderedVideo(
+          cleanRv && isRenderedYoutubeTransformMismatch(cleanRv, resolvedVe) ? null : cleanRv
+        );
+      }
+      return;
+    }
+
     workspaceBaseline.current = null;
     thumbnailRequest.current?.abort();
     const controller = new AbortController();
     thumbnailRequest.current = controller;
-    const cb = callbacksRef.current;
-    const resolvedSeriesId = explicitSeriesId || activeSeriesIdRef.current || getActiveSeriesId();
 
     // If episode has no video yet (e.g. freshly created or reset episode), purge workspace cleanly
     if (!ep.video && !(ep.isSummary && ep.hasVideo)) {
@@ -732,7 +821,6 @@ export function useSeriesManager({
                 !targetEp.isSummary &&
                 !targetEp.hasVideo &&
                 !targetEp.video;
-              const isLocalPlaceholderEp = isLocalPlaceholderSeries || isLocalPlaceholderEpisode(targetEp);
               const needGlossary = !isLocalPlaceholderSeries && (!Array.isArray(targetSeries.glossary?.characters) || targetSeries.glossary.characters.length === 0);
               const needFullEp = needsFullEpisodeHydration(targetEp);
               if (needGlossary || needFullEp) {
@@ -752,7 +840,7 @@ export function useSeriesManager({
                       if (s.id !== targetSeries.id) return s;
                       return {
                         ...s,
-                        ...(serverGlossary ? { glossary: serverGlossary } : {}),
+                        ...(serverGlossary ? { glossary: mergeGlossaryPreservingFields(serverGlossary, s.glossary) } : {}),
                         episodes: (s.episodes || []).map((item) => (
                           item.id === targetEp.id && fullEp ? { ...fullEp, isSummary: false } : item
                         )),
@@ -841,7 +929,7 @@ export function useSeriesManager({
                       if (s.id !== targetSeries.id) return s;
                       return {
                         ...s,
-                        ...(serverGlossary ? { glossary: serverGlossary } : {}),
+                        ...(serverGlossary ? { glossary: mergeGlossaryPreservingFields(serverGlossary, s.glossary) } : {}),
                         episodes: (s.episodes || []).map((item) => (
                           item.id === targetEp.id && fullEp ? { ...fullEp, isSummary: false } : item
                         )),
@@ -1703,7 +1791,21 @@ export function useSeriesManager({
       (nextSegLen > 0 || audioOrBgmChanged || videoChanged) &&
       (workspaceSegLen === 0 || nextSegLen !== prevSegLen || nextUpdatedAt > prevUpdatedAt || audioOrBgmChanged || videoChanged)
     ) {
-      applyEpisodeToWorkspace(currentActiveEp);
+      const isSameActiveEpisodeInPlace = Boolean(
+        !videoChanged &&
+        prevActiveEp &&
+        String(prevActiveEp.id) === String(currentActiveEp.id) &&
+        String(currentActiveEp.id) === String(activeEpisodeIdRef.current)
+      );
+      if (isSameActiveEpisodeInPlace) {
+        applyEpisodeToWorkspace(currentActiveEp, null, {
+          preservePlaybackContext: true,
+          videoClipsChanged,
+          renderedVideoChanged: serverRvUrl !== prevRvUrl,
+        });
+      } else {
+        applyEpisodeToWorkspace(currentActiveEp);
+      }
     }
   }, [applyEpisodeToWorkspace]);
 
@@ -1758,6 +1860,7 @@ export function useSeriesManager({
     const prevTargetEp = (currentSeries?.episodes || []).find((ep) => ep && String(ep.id) === String(targetEpisodeId)) || null;
     const patchedTargetEp = prevTargetEp ? buildPatchedEpisode(prevTargetEp) : null;
 
+    let nextListForSave = null;
     setSeriesList((prevList) => {
       const list = Array.isArray(prevList) ? prevList : [];
       const nextList = list.map((s) => {
@@ -1772,9 +1875,24 @@ export function useSeriesManager({
         });
         return changed ? { ...s, episodes: nextEpisodes } : s;
       });
-      try { saveSeriesList(nextList); } catch (_) {}
+      nextListForSave = nextList;
       return nextList;
     });
+    if (nextListForSave) {
+      try { scheduleSaveSeriesList(nextListForSave); } catch (_) {}
+    } else if (patchedTargetEp && currentSeries) {
+      const optimisticList = currentList.map((s) =>
+        s.id !== sId
+          ? s
+          : {
+              ...s,
+              episodes: (s.episodes || []).map((ep) =>
+                String(ep.id) === String(targetEpisodeId) ? patchedTargetEp : ep
+              ),
+            }
+      );
+      try { scheduleSaveSeriesList(optimisticList); } catch (_) {}
+    }
 
     if (
       patchedTargetEp &&
@@ -1810,7 +1928,7 @@ export function useSeriesManager({
       const merged = mergeServerSummarySeriesList(latestSeriesListRef.current, healed);
       lastSeriesListSyncAtRef.current = Date.now();
       setSeriesList(merged);
-      try { saveSeriesList(merged); } catch (_) {}
+      try { scheduleSaveSeriesList(merged); } catch (_) {}
       return merged;
     }
 
@@ -1844,7 +1962,7 @@ export function useSeriesManager({
           const healed = sanitizeAndHealSeriesList(data.series);
           const merged = mergeServerSummarySeriesList(latestSeriesListRef.current, healed);
           setSeriesList(merged);
-          try { saveSeriesList(merged); } catch (_) {}
+          try { scheduleSaveSeriesList(merged); } catch (_) {}
           return merged;
         }
       } catch (err) {
@@ -1888,11 +2006,15 @@ export function useSeriesManager({
           const [healedSingle] = sanitizeAndHealSeriesList([data.series]) || [data.series];
           const mergedSingle = mergeServerSummarySeriesList(latestSeriesListRef.current, [healedSingle])[0];
           targetServerSeries = mergedSingle;
+          let nextSeriesListForSave = null;
           setSeriesList((prevList) => {
             const next = (prevList || []).map((s) => (s.id === mergedSingle.id ? mergedSingle : s));
-            try { saveSeriesList(next); } catch (_) {}
+            nextSeriesListForSave = next;
             return next;
           });
+          if (nextSeriesListForSave) {
+            try { scheduleSaveSeriesList(nextSeriesListForSave); } catch (_) {}
+          }
         }
       }
       if (targetServerSeries) {
@@ -1910,8 +2032,8 @@ export function useSeriesManager({
     } catch (_) {}
   }, [activeSeriesIdState, fetchAllSeriesFromServer, refreshEpisodeFromServer, syncActiveWorkspaceIfNeeded]);
 
-  // Get series glossary (characters and terms from EP1 or entire series)
-  const seriesGlossary = activeSeries?.glossary || { characters: [], terms: [] };
+  // Get series glossary (characters, terms, and relationships across series)
+  const seriesGlossary = activeSeries?.glossary || { characters: [], terms: [], relationships: [] };
 
   // Apply only the 4 Video Edit Settings (Mirror Flip, Zoom, Color Grade, Mute Original OST)
   // to the explicit target scope ('episode' | 'folder' | 'global') without touching scripts, audio, or timeline.
@@ -1927,7 +2049,10 @@ export function useSeriesManager({
     const ts = Math.max(Date.now(), Number(updatedAt) || 0, lastVideoEditMutationAtRef.current + 1);
     lastVideoEditMutationAtRef.current = ts;
 
-    const normalizedEdit = normalizeVideoEditSettings(settings);
+    const existingScopeFallback = normScope === 'global'
+      ? (loadGlobalVideoEditSettingsRecord().initialized ? loadGlobalVideoEditSettingsRecord().settings : null)
+      : ((latestSeriesListRef.current || []).find((s) => s && String(s.id) === String(targetSeriesId))?.videoEditSettings || null);
+    const normalizedEdit = normalizeScopedVideoEditSettings(settings, existingScopeFallback);
     if (normScope === 'global') {
       saveGlobalVideoEditSettings(normalizedEdit, { updatedAt: ts });
     }
@@ -1945,10 +2070,12 @@ export function useSeriesManager({
     });
 
     if (callbacksRef.current.setVoiceSettings) {
-      callbacksRef.current.setVoiceSettings((prev) => ({
-        ...(prev || {}),
-        ...normalizedEdit,
-      }));
+      callbacksRef.current.setVoiceSettings((prev) =>
+        stripDerivedVoiceSettingGroups({
+          ...(prev || {}),
+          ...normalizedEdit,
+        })
+      );
     }
 
     if (callbacksRef.current.setRenderedVideo) {
@@ -2014,6 +2141,56 @@ export function useSeriesManager({
     }
   }, []);
 
+  const updateSeriesGlossaryRelationships = useCallback(async (nextRelationships = []) => {
+    const targetSeriesId = activeSeriesIdRef.current;
+    if (!targetSeriesId) return { success: false, error: 'No active series' };
+
+    const sanitizedList = Array.isArray(nextRelationships) ? nextRelationships : [];
+    let syncedPayload = null;
+
+    setSeriesList((prevList) => {
+      const nextList = (prevList || []).map((s) => {
+        if (!s || s.id !== targetSeriesId) return s;
+        const nextGlossary = {
+          characters: [],
+          terms: [],
+          ...(s.glossary && typeof s.glossary === 'object' ? s.glossary : {}),
+          relationships: sanitizedList,
+        };
+        syncedPayload = {
+          id: s.id,
+          title: s.title,
+          glossary: nextGlossary,
+          episodes: [],
+        };
+        return {
+          ...s,
+          glossary: nextGlossary,
+        };
+      });
+      try { saveSeriesList(nextList); } catch (_) {}
+      return nextList;
+    });
+
+    if (!syncedPayload) return { success: false, error: 'Series not found' };
+
+    try {
+      const res = await fetch(`/api/series/${encodeURIComponent(targetSeriesId)}/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+        body: JSON.stringify({ series: syncedPayload }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        return { success: false, error: errData?.error || `Sync failed (${res.status})` };
+      }
+      return { success: true };
+    } catch (err) {
+      console.warn('[useSeriesManager] Failed to persist series glossary relationships:', err?.message || err);
+      return { success: false, error: err?.message || 'Persist failed' };
+    }
+  }, []);
+
   return {
     seriesList,
     activeSeries,
@@ -2037,5 +2214,6 @@ export function useSeriesManager({
     getCurrentWorkspaceSnapshot,
     applyVideoEditSettingsToScope,
     updateSeriesOcrRegion,
+    updateSeriesGlossaryRelationships,
   };
 }

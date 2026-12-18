@@ -150,7 +150,7 @@ const FOREIGN_SCRIPT_LEAK_REGEX = /[\u3400-\u4dbf\u4e00-\u9fff\u0370-\u03FF\u1F0
 const KHMER_LETTER_REGEX = /[\u1780-\u17B3]/;
 const KHMER_LETTER_GLOBAL_REGEX = /[\u1780-\u17B3]/g;
 const ANY_DIGIT_REGEX = /[0-9\u17E0-\u17E9\uFF10-\uFF19]/;
-const NUMERIC_AND_PUNCT_ONLY_REGEX = /^[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,!?;:\-–—…%$€¥£+*/=()\[\]{}"'«»។៕៖ៗ៘~～、，。！？：；]+$/u;
+const NUMERIC_AND_PUNCT_ONLY_REGEX = /^[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,!?;:\-–—…%$€¥£+*/=()[\]{}"'«»។៕៖ៗ៘~～、，。！？：；]+$/u;
 const MALFORMED_NUMERIC_FRAGMENT_REGEX = /^\s*[,،.]+\s*[0-9\u17E0-\u17E9\uFF10-\uFF19]+|^[\s!?;:។៕]+[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,]+[\s!?;:។៕]+$/u;
 const LATIN_WORD_REGEX = /[A-Za-z\u00C0-\u024F0-9]+(?:-[A-Za-z\u00C0-\u024F0-9]+)*/g;
 const NON_NAME_SENTENCE_HANZI_REGEX = /[我你他她它们們吗嗎呢吧的了不没沒这這什什么麼怎谁誰]/u;
@@ -354,7 +354,7 @@ export function getNonSpeechLabel(source = '') {
   const raw = String(source || '').normalize('NFKC').trim();
   if (!raw) return '';
   const bracketed = /^(?:\[.*\]|\(.*\)|【.*】)$/su.test(raw);
-  const inner = raw.replace(/[\]】)]\s*[\[【(]/gu, ' ').replace(/[\[\]【】()]/gu, '');
+  const inner = raw.replace(/[\]】)]\s*[[【(]/gu, ' ').replace(/[[\]【】()]/gu, '');
   const compact = value => value.replace(/[\s，。！？、,.!?…~～\-—：:；;]+/gu, '');
   const classify = value => {
     const s = compact(value);
@@ -402,7 +402,7 @@ export function isExpressiveVocalizationSource(text = '') {
 export function isPureDescriptiveSoundLabel(khmerText = '') {
   const norm = String(khmerText || '')
     .normalize('NFC')
-    .replace(/^[\[\(（【]+|[\]\)）】]+$/g, '')
+    .replace(/^[[(（【]+|[\])）】]+$/g, '')
     .replace(/[\s.…។!?,:;~'"«»\-–—]+$/gu, '')
     .trim();
   if (!norm) return false;
@@ -438,7 +438,7 @@ export function verifiedDialogueGender(segment = {}) {
 
 // Only inspect standalone acknowledgments, not sentences quoting these words.
 export function validateKhmerAcknowledgment(khmerText = '', sourceText = '', speaker = {}) {
-  const km = String(khmerText || '').normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF។៕!?？！，,.\u2026៖:;\/|]+/gu, '');
+  const km = String(khmerText || '').normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF។៕!?？！，,.\u2026៖:;/|]+/gu, '');
   const cn = String(sourceText || '').replace(/[\s，。！？、,.!?…~～]/gu, '');
   const male = 'បាទ', female = 'ចាស';
   const femaleAlt = 'ចា៎ស';
@@ -687,6 +687,7 @@ export function isNonChineseAsrHallucination(seg) {
 export function isSegmentTextBroken(seg, repeatedJunkSet = null) {
   if (shouldSkipNonSpeechTts(seg)) return false;
   if (!seg || typeof seg !== 'object') return true;
+  if (seg.ttsStatus === 'skipped_non_speech' || seg.status === 'skipped_non_speech') return false;
   const km = getSegmentKhmerText(seg);
   const cn = getSegmentChineseText(seg);
   if (!validateKhmerTranslationQuality(km, cn, seg).valid) return true;
@@ -697,6 +698,15 @@ export function isSegmentTextBroken(seg, repeatedJunkSet = null) {
 export function isSegmentVoiceBroken(seg, { repeatedJunkSet = null, audioExistsOnDisk = null } = {}) {
   if (shouldSkipNonSpeechTts(seg)) return false;
   if (!seg || typeof seg !== 'object') return false;
+  if (
+    seg.skipTts === true ||
+    seg.skipTTS === true ||
+    seg.ttsStatus === 'skipped_non_speech' ||
+    seg.status === 'skipped_non_speech' ||
+    seg.ttsStatus === 'empty_text'
+  ) {
+    return false;
+  }
   if (isSegmentTextBroken(seg, repeatedJunkSet)) return false;
 
   const hasAudioRef = Boolean(seg.audioUrl || seg.audioFile || seg.audioPath);

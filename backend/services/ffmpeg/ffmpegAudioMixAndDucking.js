@@ -1008,6 +1008,7 @@ function resolveAudioMixPolicy({
   cleanBgmMode = "full",
   isSeparatedStem = false,
   isCustomBgm = false,
+  exactBgVolume = false,
   videoClips = [],
 } = {}) {
   const rawBg = Number(bgVolume);
@@ -1034,9 +1035,11 @@ function resolveAudioMixPolicy({
     : safeBgVol;
   const effectiveBgNormal = safeBgVol <= 0.005
     ? 0
-    : (isSelectiveSmart
+    : (exactBgVolume
+        ? safeBgVol
+        : (isSelectiveSmart
         ? Math.min(2.0, Number(Math.max(1.0, safeBgVol).toFixed(3)))
-        : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3))));
+        : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3)))));
   const rawKhmer = Number(khmerVolume);
   const safeKhmerVol = Number.isFinite(rawKhmer) ? Math.max(0, Math.min(3.0, rawKhmer)) : 1.3;
   const clipsArr = Array.isArray(videoClips) ? videoClips : [];
@@ -1910,10 +1913,11 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
           const filterStr = [...filterParts, mixFilter].filter(Boolean).join(";");
           command.complexFilter(filterStr);
 
+          const mixThreads = String(getSafeThreads());
           if (isWav) {
-            command.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-c:a pcm_s16le", "-f wav"]);
+            command.outputOptions(["-map [outa]", "-threads", mixThreads, "-ar 44100", "-ac 2", "-c:a pcm_s16le", "-f wav"]);
           } else {
-            command.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-q:a 2"]);
+            command.outputOptions(["-map [outa]", "-threads", mixThreads, "-ar 44100", "-ac 2", "-q:a 2"]);
             command.audioCodec("libmp3lame");
           }
 
@@ -1987,10 +1991,11 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
               : `${normLabels.join("")}amix=inputs=${M}:duration=longest:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[outa]`;
             const mixFilter = [...normParts, mixOutput].filter(Boolean).join(";");
             finalCmd.complexFilter(mixFilter);
+            const finalMixThreads = String(getSafeThreads());
             if (outputIsWav) {
-              finalCmd.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-c:a pcm_s16le", "-f wav"]);
+              finalCmd.outputOptions(["-map [outa]", "-threads", finalMixThreads, "-ar 44100", "-ac 2", "-c:a pcm_s16le", "-f wav"]);
             } else {
-              finalCmd.outputOptions(["-map [outa]", "-threads", String(getSafeThreads()), "-ar 44100", "-ac 2", "-q:a 2"]);
+              finalCmd.outputOptions(["-map [outa]", "-threads", finalMixThreads, "-ar 44100", "-ac 2", "-q:a 2"]);
               finalCmd.audioCodec("libmp3lame");
             }
             finalCmd

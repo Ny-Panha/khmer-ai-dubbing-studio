@@ -2,18 +2,6 @@ import React from 'react';
 import { Cpu, X } from 'lucide-react';
 import { computeHeaderQuotaBadge } from './geminiRouteBatchHelpers';
 
-const CLOSE_DEFAULT_STYLE = {
-  background: 'rgba(255, 255, 255, 0.04)',
-  borderColor: 'rgba(255, 255, 255, 0.08)',
-  color: '#94A3B8',
-};
-
-const CLOSE_HOVER_STYLE = {
-  background: 'rgba(248, 113, 113, 0.14)',
-  borderColor: 'rgba(248, 113, 113, 0.35)',
-  color: '#F87171',
-};
-
 export default function BatchModalHeader({
   keysHealth,
   quotaNowMs,

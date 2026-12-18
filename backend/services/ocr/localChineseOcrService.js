@@ -18,18 +18,41 @@ const { DEFAULT_OCR_ROI } = require('./ocrRoiResolver');
 
 let cachedAvailability = null;
 let lastAvailabilityCheckTime = 0;
-const AVAILABILITY_TTL_MS = 60000; // 1 minute cache
+const POSITIVE_AVAILABILITY_TTL_MS = 10 * 60 * 1000; // 10 minutes for verified ready runtime
+const NEGATIVE_AVAILABILITY_TTL_MS = 15000; // 15 seconds retry window on failure
+
+function markLocalChineseOcrReady() {
+  cachedAvailability = { available: true, engine: 'rapidocr-onnxruntime', status: 'ready' };
+  lastAvailabilityCheckTime = Date.now();
+}
+
+function buildOcrWorkerEnv(threadsPerWorker = 2) {
+  const safeThreads = String(Math.max(1, Math.min(8, Number(threadsPerWorker) || 2)));
+  return {
+    ...buildWorkerEnv(),
+    OMP_NUM_THREADS: safeThreads,
+    MKL_NUM_THREADS: safeThreads,
+    OPENBLAS_NUM_THREADS: safeThreads,
+    OMP_WAIT_POLICY: 'PASSIVE',
+    KMP_BLOCKTIME: '0',
+  };
+}
 
 /**
  * Check if local Chinese OCR (RapidOCR) is installed and available in the Python runtime.
- * Caches result for 60 seconds to avoid repeating process spawns on every frame.
+ * Caches result to avoid repeating process spawns on every episode.
  * 
  * @param {boolean} [force=false]
  * @returns {Promise<{ available: boolean, engine: string, status?: string, error?: string }>}
  */
 function checkLocalChineseOcrStatus(force = false) {
   const now = Date.now();
-  if (!force && cachedAvailability !== null && (now - lastAvailabilityCheckTime < AVAILABILITY_TTL_MS)) {
+  if (!force && hasReadyWarmWorker()) {
+    markLocalChineseOcrReady();
+    return Promise.resolve(cachedAvailability);
+  }
+  const activeTtl = cachedAvailability?.available ? POSITIVE_AVAILABILITY_TTL_MS : NEGATIVE_AVAILABILITY_TTL_MS;
+  if (!force && cachedAvailability !== null && (now - lastAvailabilityCheckTime < activeTtl)) {
     return Promise.resolve(cachedAvailability);
   }
 
@@ -47,7 +70,7 @@ function checkLocalChineseOcrStatus(force = false) {
       const child = execFile(pythonBin, [workerPath, '--check'], {
         timeout: 8000,
         windowsHide: true,
-        env: buildWorkerEnv(),
+        env: buildOcrWorkerEnv(1),
       }, (err, stdout) => {
         if (err) {
           cachedAvailability = { available: false, engine: 'none', error: err.message };
@@ -116,6 +139,10 @@ class PersistentChineseOcrWorker {
     }
 
     const startTime = Date.now();
+    const threadsPerWorker = Math.max(
+      1,
+      Math.min(8, Number(this.options.intraOpNumThreads || process.env.RAPIDOCR_INTRA_OP_THREADS || 2))
+    );
     const args = [
       this.workerPath,
       '--persistent',
@@ -124,7 +151,7 @@ class PersistentChineseOcrWorker {
       '--roi_ymax', String(this.options.roiYMax ?? DEFAULT_OCR_ROI.roiYMax),
       '--roi_xmin', String(this.options.roiXMin ?? DEFAULT_OCR_ROI.roiXMin),
       '--roi_xmax', String(this.options.roiXMax ?? DEFAULT_OCR_ROI.roiXMax),
-      '--intra_op_num_threads', String(this.options.intraOpNumThreads || process.env.RAPIDOCR_INTRA_OP_THREADS || 2),
+      '--intra_op_num_threads', String(threadsPerWorker),
     ];
 
     return new Promise((resolve, reject) => {
@@ -134,7 +161,7 @@ class PersistentChineseOcrWorker {
         this.child = spawn(this.pythonBin, args, {
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
-          env: buildWorkerEnv(),
+          env: buildOcrWorkerEnv(threadsPerWorker),
         });
         applyBelowNormalPriority(this.child);
       } catch (err) {
@@ -185,6 +212,7 @@ class PersistentChineseOcrWorker {
                   this.rapidOcrInitMs = msg.initMs || 0;
                   this.workerCpuMs = msg.workerCpuMs || 0;
                   this.workerStartupMs = Date.now() - startTime;
+                  markLocalChineseOcrReady();
                   if (signal) signal.removeEventListener('abort', onAbort);
                   resolve(this);
                 }
@@ -308,6 +336,22 @@ class PersistentChineseOcrWorker {
     });
   }
 
+  setIdle(idle) {
+    if (!this.child) return;
+    if (idle) {
+      this.onProgressCb = null;
+      this.child.unref?.();
+      this.child.stdin?.unref?.();
+      this.child.stdout?.unref?.();
+      this.child.stderr?.unref?.();
+    } else {
+      this.child.ref?.();
+      this.child.stdin?.ref?.();
+      this.child.stdout?.ref?.();
+      this.child.stderr?.ref?.();
+    }
+  }
+
   terminate() {
     if (this.isTerminated) return;
     this.isTerminated = true;
@@ -321,6 +365,7 @@ class PersistentChineseOcrWorker {
           try { terminateChildProcess(this.child); } catch (_) {}
         }
       }, 300);
+      timer.unref?.();
       this.closed.then(() => clearTimeout(timer));
     }
   }
@@ -329,6 +374,115 @@ class PersistentChineseOcrWorker {
     this.terminate();
     await this.closed;
   }
+}
+
+const originalWorkerStart = PersistentChineseOcrWorker.prototype.start;
+const warmWorkerPool = [];
+const MAX_WARM_WORKERS = 4;
+const WARM_WORKER_IDLE_MS = Number(process.env.RAPIDOCR_WARM_IDLE_MS) || 90000;
+let warmPoolHooksRegistered = false;
+
+function isWorkerAliveForPool(worker) {
+  return Boolean(
+    worker &&
+    !worker.isTerminated &&
+    worker.isReady &&
+    worker.child &&
+    worker.child.exitCode === null &&
+    worker.child.signalCode === null
+  );
+}
+
+function hasReadyWarmWorker() {
+  return warmWorkerPool.some((entry) => isWorkerAliveForPool(entry.worker));
+}
+
+function shutdownWarmOcrWorkers() {
+  while (warmWorkerPool.length > 0) {
+    const entry = warmWorkerPool.pop();
+    if (entry?.idleTimer) clearTimeout(entry.idleTimer);
+    try {
+      entry?.worker?.terminate();
+    } catch (_) {}
+  }
+}
+
+function shutdownWarmOcrWorkersSync() {
+  while (warmWorkerPool.length > 0) {
+    const entry = warmWorkerPool.pop();
+    if (entry?.idleTimer) clearTimeout(entry.idleTimer);
+    try {
+      if (entry?.worker?.child && entry.worker.child.exitCode === null && entry.worker.child.signalCode === null) {
+        terminateChildProcess(entry.worker.child);
+      }
+    } catch (_) {}
+  }
+}
+
+function ensureWarmPoolShutdownHooks() {
+  if (warmPoolHooksRegistered) return;
+  warmPoolHooksRegistered = true;
+  process.once('beforeExit', shutdownWarmOcrWorkers);
+  process.once('exit', shutdownWarmOcrWorkersSync);
+}
+
+function leaseWarmWorker(poolKey, options) {
+  if (options?._disableWarmPool || PersistentChineseOcrWorker.prototype.start !== originalWorkerStart) {
+    return null;
+  }
+  for (let i = warmWorkerPool.length - 1; i >= 0; i--) {
+    const entry = warmWorkerPool[i];
+    if (!isWorkerAliveForPool(entry.worker)) {
+      clearTimeout(entry.idleTimer);
+      warmWorkerPool.splice(i, 1);
+      continue;
+    }
+    if (entry.key === poolKey) {
+      clearTimeout(entry.idleTimer);
+      warmWorkerPool.splice(i, 1);
+      entry.worker.options = {
+        ...entry.worker.options,
+        roiYMin: options.roiYMin,
+        roiYMax: options.roiYMax,
+        roiXMin: options.roiXMin,
+        roiXMax: options.roiXMax,
+      };
+      entry.worker.setIdle(false);
+      return entry.worker;
+    }
+  }
+  return null;
+}
+
+function returnWarmWorker(worker, poolKey, options) {
+  if (
+    options?._disableWarmPool ||
+    PersistentChineseOcrWorker.prototype.start !== originalWorkerStart ||
+    !isWorkerAliveForPool(worker)
+  ) {
+    return false;
+  }
+  ensureWarmPoolShutdownHooks();
+  while (warmWorkerPool.length >= MAX_WARM_WORKERS) {
+    const evicted = warmWorkerPool.shift();
+    if (evicted?.idleTimer) clearTimeout(evicted.idleTimer);
+    try { evicted?.worker?.terminate(); } catch (_) {}
+  }
+  worker.setIdle(true);
+  const entry = {
+    worker,
+    key: poolKey,
+    lastUsedAt: Date.now(),
+    idleTimer: null,
+  };
+  entry.idleTimer = setTimeout(() => {
+    const idx = warmWorkerPool.indexOf(entry);
+    if (idx !== -1) warmWorkerPool.splice(idx, 1);
+    try { worker.terminate(); } catch (_) {}
+  }, WARM_WORKER_IDLE_MS);
+  entry.idleTimer.unref?.();
+  warmWorkerPool.push(entry);
+  return true;
 }
 
 /**
@@ -356,6 +510,10 @@ async function executeLegacyBatch({
 
   fs.writeFileSync(batchInputFile, JSON.stringify({ frames: batchSlice }, null, 2), 'utf8');
 
+  const legacyThreads = Math.max(
+    1,
+    Math.min(8, Number(intraOpNumThreads || process.env.RAPIDOCR_INTRA_OP_THREADS || 2))
+  );
   const batchArgs = [
     workerPath,
     '--input_json', batchInputFile,
@@ -365,7 +523,7 @@ async function executeLegacyBatch({
     '--roi_ymax', String(roiYMax),
     '--roi_xmin', String(roiXMin),
     '--roi_xmax', String(roiXMax),
-    '--intra_op_num_threads', String(intraOpNumThreads || process.env.RAPIDOCR_INTRA_OP_THREADS || 2),
+    '--intra_op_num_threads', String(legacyThreads),
   ];
 
   return new Promise((resolveBatch, rejectBatch) => {
@@ -375,7 +533,7 @@ async function executeLegacyBatch({
     const child = spawn(pythonBin, batchArgs, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: buildWorkerEnv(),
+      env: buildOcrWorkerEnv(legacyThreads),
     });
     applyBelowNormalPriority(child);
 
@@ -532,12 +690,17 @@ async function runLocalChineseOcr({
     : (Number(process.env.RAPIDOCR_DET_LIMIT_SIDE_LEN) || 320);
   const BATCH_SIZE = Math.min(100, Math.max(10, options.batchSize || 60));
 
-  // 0. Parallel multi-worker fast path for large cold-cache frame sets on multi-core CPUs
+  // 0. Parallel multi-worker fast path: 1 warm worker for <120 frames (avoids CPU thrashing across concurrent episodes), max 2 workers for >=120 frames
+  const cpuCount = os.cpus()?.length || 2;
   const requestedWorkers = Number(options.workerCount || process.env.RAPIDOCR_WORKERS || 0);
-  const autoWorkers = Math.min(6, Math.max(1, Math.floor((os.cpus()?.length || 2) / 2)));
+  const autoWorkers = frames.length >= 120 ? Math.min(2, Math.max(1, Math.floor(cpuCount / 4))) : 1;
   const parallelWorkerCount = requestedWorkers > 0
-    ? Math.min(6, requestedWorkers)
-    : (frames.length >= 90 ? autoWorkers : 1);
+    ? Math.min(4, requestedWorkers)
+    : autoWorkers;
+  const resolvedThreadsPerWorker = Math.max(
+    1,
+    Math.min(4, Number(options.intraOpNumThreads) || (parallelWorkerCount === 1 ? Math.max(2, Math.floor(cpuCount / 3)) : Math.floor(cpuCount / parallelWorkerCount)))
+  );
 
   if (parallelWorkerCount > 1 && !options._isParallelSlice) {
     const sliceSize = Math.ceil(frames.length / parallelWorkerCount);
@@ -551,7 +714,12 @@ async function runLocalChineseOcr({
       slices.map((sl, wIdx) =>
         runLocalChineseOcr({
           frames: sl,
-          options: { ...options, workerCount: 1, intraOpNumThreads: 1, _isParallelSlice: true },
+          options: {
+            ...options,
+            workerCount: 1,
+            intraOpNumThreads: resolvedThreadsPerWorker,
+            _isParallelSlice: true,
+          },
           signal,
           onBatchComplete,
           onProgress: (p) => {
@@ -619,30 +787,36 @@ async function runLocalChineseOcr({
     processedCount += expectedCount;
   }
 
-  // 1. Attempt Persistent Worker (One-time RapidOCR model initialization)
-  let persistentWorker = null;
+  // 1. Lease warm server-scoped worker or start a new Persistent Worker
+  const workerOptions = {
+    detLimitSideLen,
+    roiYMin,
+    roiYMax,
+    roiXMin,
+    roiXMax,
+    intraOpNumThreads: resolvedThreadsPerWorker,
+  };
+  const poolKey = `${detLimitSideLen}:${resolvedThreadsPerWorker}`;
+  let persistentWorker = leaseWarmWorker(poolKey, workerOptions);
   let persistentWorkerFailed = false;
+  let shouldReturnToPool = false;
 
-  try {
-    persistentWorker = new PersistentChineseOcrWorker({
-      detLimitSideLen,
-      roiYMin,
-      roiYMax,
-      roiXMin,
-      roiXMax,
-    });
-    await persistentWorker.start(signal);
-    workerStartupMs = persistentWorker.workerStartupMs;
-    rapidOcrInitMs = persistentWorker.rapidOcrInitMs;
-    workerCpuMs = persistentWorker.workerCpuMs;
-  } catch (workerStartErr) {
-    await persistentWorker?.stop();
-    persistentWorker = null;
-    if (signal?.aborted || workerStartErr?.name === 'AbortError') {
-      throw workerStartErr?.name === 'AbortError' ? workerStartErr : createAbortError('Local Chinese OCR aborted');
+  if (!persistentWorker) {
+    try {
+      persistentWorker = new PersistentChineseOcrWorker(workerOptions);
+      await persistentWorker.start(signal);
+      workerStartupMs = persistentWorker.workerStartupMs;
+      rapidOcrInitMs = persistentWorker.rapidOcrInitMs;
+      workerCpuMs = persistentWorker.workerCpuMs;
+    } catch (workerStartErr) {
+      await persistentWorker?.stop();
+      persistentWorker = null;
+      if (signal?.aborted || workerStartErr?.name === 'AbortError') {
+        throw workerStartErr?.name === 'AbortError' ? workerStartErr : createAbortError('Local Chinese OCR aborted');
+      }
+      console.warn(`[Local OCR] Persistent worker failed to start (${workerStartErr.message}). Falling back to legacy CLI mode.`);
+      persistentWorkerFailed = true;
     }
-    console.warn(`[Local OCR] Persistent worker failed to start (${workerStartErr.message}). Falling back to legacy CLI mode.`);
-    persistentWorkerFailed = true;
   }
 
   try {
@@ -676,6 +850,7 @@ async function runLocalChineseOcr({
           );
 
           collectBatch(batchRes, batchSlice.length);
+          markLocalChineseOcrReady();
         } catch (batchErr) {
           if (signal?.aborted || batchErr?.name === 'AbortError') {
             throw batchErr?.name === 'AbortError' ? batchErr : createAbortError('Local Chinese OCR aborted');
@@ -687,6 +862,9 @@ async function runLocalChineseOcr({
           break; // Break loop to handle remaining frames in legacy fallback
         }
         onBatchComplete?.(batchRes.results);
+      }
+      if (!persistentWorkerFailed && persistentWorker && !signal?.aborted && processedCount === frames.length) {
+        shouldReturnToPool = true;
       }
     }
 
@@ -715,7 +893,7 @@ async function runLocalChineseOcr({
             roiYMax,
             roiXMin,
             roiXMax,
-            intraOpNumThreads: options.intraOpNumThreads,
+            intraOpNumThreads: resolvedThreadsPerWorker,
             tempDir,
             signal,
             onProgress,
@@ -737,7 +915,10 @@ async function runLocalChineseOcr({
     }
   } finally {
     if (persistentWorker) {
-      try { await persistentWorker.stop(); } catch (_) {}
+      const pooled = shouldReturnToPool && returnWarmWorker(persistentWorker, poolKey, options);
+      if (!pooled) {
+        try { await persistentWorker.stop(); } catch (_) {}
+      }
       persistentWorker = null;
     }
   }
@@ -770,4 +951,6 @@ module.exports = {
   isLocalChineseOcrAvailable,
   PersistentChineseOcrWorker,
   runLocalChineseOcr,
+  shutdownWarmOcrWorkers,
+  buildOcrWorkerEnv,
 };

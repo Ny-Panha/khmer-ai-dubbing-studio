@@ -1,9 +1,18 @@
+import { resolveInteractiveApiUrl } from './api/client.js';
+
 const subscriptions = new Set();
 const streamSubscribers = new Set();
 let eventSource = null;
 let lastInitPayload = null;
+let directStreamFallbackUntil = 0;
 
-const TERMINAL_STATUSES = new Set(['completed', 'partial', 'error', 'failed', 'cancelled']);
+const DIRECT_STREAM_FALLBACK_TTL_MS = 60000;
+const TERMINAL_STATUSES = new Set(['completed', 'review_needed', 'partial', 'error', 'failed', 'cancelled']);
+
+function resolveJobsStreamUrl() {
+  if (Date.now() < directStreamFallbackUntil) return '/api/jobs/stream';
+  return resolveInteractiveApiUrl('/api/jobs/stream');
+}
 
 function stopFallback(subscription) {
   if (subscription.fallbackTimer) {
@@ -74,10 +83,13 @@ function connect({ forceReconnect = false } = {}) {
   }
 
   try {
-    const es = new EventSource('/api/jobs/stream');
+    const streamUrl = resolveJobsStreamUrl();
+    let hasOpened = false;
+    const es = new EventSource(streamUrl);
     eventSource = es;
     es.addEventListener('open', () => {
       if (eventSource !== es) return;
+      hasOpened = true;
       subscriptions.forEach(stopFallback);
       streamSubscribers.forEach((sub) => sub.onOpen?.());
     });
@@ -143,6 +155,11 @@ function connect({ forceReconnect = false } = {}) {
           // ignore close errors
         }
         eventSource = null;
+      }
+      if (!hasOpened && streamUrl !== '/api/jobs/stream') {
+        directStreamFallbackUntil = Date.now() + DIRECT_STREAM_FALLBACK_TTL_MS;
+        connect({ forceReconnect: true });
+        return;
       }
       subscriptions.forEach(runFallback);
       streamSubscribers.forEach((sub) => sub.onError?.());

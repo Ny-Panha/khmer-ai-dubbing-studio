@@ -44,6 +44,7 @@ const {
   getEffectiveGlobalLogoSettingsForExport,
   getEffectiveGlobalCornerMaskForExport,
   getEffectiveGlobalAntiTheftForExport,
+  normalizeScopedVideoEditSettings,
 } = require("../services/globalLogoSettingsService");
 
 const router = express.Router();
@@ -157,6 +158,7 @@ router.post("/render-video", async (req, res) => {
       duckingVolume = 0.15,
       bgVolume = null,
       khmerVolume = 1.3,
+      exactBgVolume = false,
       enableDemucs = false,
       fightSfxOnly = false,
       burnSubtitles = true,
@@ -495,7 +497,7 @@ router.post("/render-video", async (req, res) => {
     const effectiveEnableDemucs = Boolean(
       !effectiveYoutubeTransform.youtubeSafeAudio && (hasPreSeparatedBgm || enableDemucs)
     );
-    const inferredExportCleanBgmMode = Boolean(
+    const inferredExportCleanBgmMode = (
       hasPreSeparatedBgm && String(resolvedEpBgmPath || "").toLowerCase().includes("selective_clean_bgm.wav")
     )
       ? "smart"
@@ -527,6 +529,7 @@ router.post("/render-video", async (req, res) => {
         fightSfxOnly: effectiveFightSfxOnly,
         bgVolume: effectiveBgVolume,
         khmerVolume: effectiveKhmerVolume,
+        exactBgVolume: Boolean(exactBgVolume),
         burnSubtitles: Boolean(burnSubtitles),
         subtitleOptions: finalSubOptions,
         aspectRatio: targetAspectRatio,
@@ -660,6 +663,7 @@ router.post("/render-batch", async (req, res) => {
       allowOriginalAudio = false,
       exportSettings = {},
       episodeOverrides = {},
+      episodeExportSettings = {},
     } = req.body || {};
 
     const job = await startBatchExportJob({
@@ -671,6 +675,7 @@ router.post("/render-batch", async (req, res) => {
       allowOriginalAudio: Boolean(allowOriginalAudio),
       exportSettings,
       episodeOverrides,
+      episodeExportSettings,
     });
 
     return res.json({ success: true, job });
@@ -898,6 +903,9 @@ router.post("/split-video-episodes", async (req, res) => {
       const usedChunkIds = new Set();
       const folderInheritedVe = currentSeries.videoEditSettings || getInheritedVideoEditSettings(cleanSeries, null);
       const hasInheritedVe = Boolean(currentSeries.videoEditSettings || folderInheritedVe);
+      const normalizedInheritedVe = hasInheritedVe && folderInheritedVe
+        ? normalizeScopedVideoEditSettings(folderInheritedVe)
+        : null;
 
       const builtEpisodes = [];
 
@@ -993,20 +1001,14 @@ router.post("/split-video-episodes", async (req, res) => {
           videoClips: [],
           activeClipId: null,
           selectedSegmentId: null,
-          ...(hasInheritedVe && folderInheritedVe ? {
+          ...(normalizedInheritedVe ? {
             videoEditSettings: {
-              enableMirrorFlip: Boolean(folderInheritedVe.enableMirrorFlip),
-              zoomScale: Number(folderInheritedVe.zoomScale) || 1.0,
-              enableColorGrade: Boolean(folderInheritedVe.enableColorGrade),
-              youtubeSafeAudio: Boolean(folderInheritedVe.youtubeSafeAudio),
+              ...normalizedInheritedVe,
               updatedAt: Number(folderInheritedVe.updatedAt) || Date.now(),
               scope: currentSeries.videoEditSettings ? "folder" : "global",
             },
             voiceSettings: {
-              enableMirrorFlip: Boolean(folderInheritedVe.enableMirrorFlip),
-              zoomScale: Number(folderInheritedVe.zoomScale) || 1.0,
-              enableColorGrade: Boolean(folderInheritedVe.enableColorGrade),
-              youtubeSafeAudio: Boolean(folderInheritedVe.youtubeSafeAudio),
+              ...normalizedInheritedVe,
             },
           } : {}),
         };

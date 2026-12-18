@@ -220,7 +220,11 @@ export default function DubbingModeTab({
         const res = await fetch('/api/audio/separate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ videoPath: videoRefName, seriesId: progressSeriesId, episodeId: progressEpisodeId }),
+          body: JSON.stringify({
+            videoPath: videoRefName,
+            seriesId: progressSeriesId,
+            episodeId: progressEpisodeId,
+          }),
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.success && data.noVocalsUrl) {

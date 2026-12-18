@@ -73,6 +73,13 @@ function sanitizeExportSegment(text, fallback = "Drama") {
   return cleaned || fallback;
 }
 
+function normalizeBatchBgVolume(rawValue, fallback = 0.15) {
+  if (rawValue === null || rawValue === undefined || rawValue === "") return fallback;
+  const numericValue = Number(rawValue);
+  if (!Number.isFinite(numericValue)) return fallback;
+  return Math.max(0, Math.min(2.0, numericValue));
+}
+
 function isGenericOrCorruptedSeriesTitle(title) {
   if (!title || typeof title !== "string") return true;
   const trimmed = title.trim();
@@ -180,6 +187,31 @@ function isWithinDirectory(candidatePath, dirPath) {
   } catch (_) {
     return false;
   }
+}
+
+function clampBatchBgVolume(value, fallback = null) {
+  if (value !== null && value !== undefined && value !== "") {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return Math.max(0, Math.min(2.0, parsed));
+  }
+  if (fallback !== null && fallback !== undefined && fallback !== "") {
+    const fallbackValue = Number(fallback);
+    if (Number.isFinite(fallbackValue)) return Math.max(0, Math.min(2.0, fallbackValue));
+  }
+  return null;
+}
+
+function resolveExplicitBatchEpisodeBgVolume(override = null, fallback = 0.15) {
+  const candidates = [
+    override?.audioMix?.bgVolume,
+    override?.bgVolume,
+    override?.duckingVolume,
+  ];
+  for (const candidate of candidates) {
+    const resolved = clampBatchBgVolume(candidate);
+    if (resolved !== null) return resolved;
+  }
+  return clampBatchBgVolume(fallback, 0.15);
 }
 
 /**
@@ -340,7 +372,7 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
     resolvedBgmPath = null;
     resolvedBgmPreset = null;
   }
-  const inferredBatchCleanBgmMode = Boolean(
+  const inferredBatchCleanBgmMode = (
     resolvedBgmPath && String(resolvedBgmPath).toLowerCase().includes("selective_clean_bgm.wav")
   )
     ? "smart"
@@ -378,6 +410,10 @@ function inspectEpisodeExportReadiness(cleanSeries, ep, indexFallback = 0, overr
     durationSec: Number(ep.duration || ep.metadata?.durationSec || ep.video?.durationSec) || 0,
     hasVideo: true,
     hasVoice,
+    bgVolume: resolveExplicitBatchEpisodeBgVolume(
+      override,
+      exportOptions?.bgVolume ?? exportOptions?.duckingVolume ?? 0.15
+    ),
     skipReason: hasVoice ? null : "មិនទាន់មានសំឡេងខ្មែរ (No Voice)",
     rawEpisode: ep,
   };
@@ -515,6 +551,7 @@ async function startBatchExportJob({
   allowOriginalAudio = false,
   exportSettings = {},
   episodeOverrides = {},
+  episodeExportSettings = {},
   downloadsDir = null,
 }) {
   if (!seriesId) {
@@ -643,6 +680,7 @@ async function startBatchExportJob({
     plan,
     seriesTitle: seriesDisplayTitle,
     exportSettings,
+    episodeExportSettings,
     controller,
     downloadsDir,
     explicitDownloadsCopy: Boolean(downloadsDir || process.env.DRAGONDUB_DOWNLOADS_DIR),
@@ -664,6 +702,7 @@ async function runBatchExportWorker({
   plan,
   seriesTitle,
   exportSettings = {},
+  episodeExportSettings = {},
   controller,
   downloadsDir = null,
   explicitDownloadsCopy = false,
@@ -734,11 +773,21 @@ async function runBatchExportWorker({
   }
 
   const verticalStyle = exportSettings.verticalStyle || "pad";
-  const effectiveBgVolume =
+  const requestedBgVolume =
     exportSettings.bgVolume !== undefined && exportSettings.bgVolume !== null
       ? Number(exportSettings.bgVolume)
       : (exportSettings.duckingVolume !== undefined ? Number(exportSettings.duckingVolume) : 0.15);
-  const effectiveKhmerVolume = Number(exportSettings.khmerVolume) || 1.3;
+  // Invalid API values must not fall through to the legacy FFmpeg default.
+  const effectiveBgVolume = normalizeBatchBgVolume(requestedBgVolume);
+  const hasExplicitKhmer =
+    exportSettings.khmerVolume !== undefined &&
+    exportSettings.khmerVolume !== null &&
+    exportSettings.khmerVolume !== "";
+  const rawKhmerVolume = hasExplicitKhmer ? Number(exportSettings.khmerVolume) : NaN;
+  const effectiveKhmerVolume = Number.isFinite(rawKhmerVolume)
+    ? Math.max(0, Math.min(3.0, rawKhmerVolume))
+    : 1.3;
+  const exactBgVolume = exportSettings.exactBgVolume === true;
   const soundMode = exportSettings.soundMode || "ducking";
   const burnSubtitles = exportSettings.burnSubtitles !== false;
   const subtitleColor = exportSettings.subtitleColor || "white";
@@ -764,6 +813,7 @@ async function runBatchExportWorker({
     customBgmPath: resolvedCustomBgmPath,
     soundMode,
     effectiveBgVolume,
+    exactBgVolume,
     effectiveKhmerVolume,
     enableDemucs,
     fightSfxOnly,
@@ -839,6 +889,17 @@ async function runBatchExportWorker({
       marginV: exportSettings.subtitleOptions?.marginV || null,
     };
 
+    const episodeBgVolume = resolveExplicitBatchEpisodeBgVolume(
+      episodeExportSettings?.[String(epPlan.episodeId)] || null,
+      effectiveBgVolume
+    );
+    // Keep the batch-level signature for compatibility, then add the episode's
+    // audio setting so changing one episode invalidates only that episode.
+    const episodeBatchVisualSignature = JSON.stringify({
+      batchVisualSignature,
+      effectiveBgVolume: episodeBgVolume,
+    });
+
     const burnedSubtitleOptions = epPlan.hasVoice && burnSubtitles ? subtitleOptions : null;
     const currentVisualFingerprint = computeVisualFingerprint({
       logo: rawLogo,
@@ -889,7 +950,7 @@ async function runBatchExportWorker({
       try {
         const stat = fs.statSync(epOutputPath);
         const sameVisual = !previous?.burnedVisualFingerprint || previous.burnedVisualFingerprint === currentVisualFingerprint;
-        const sameVisuals = previous?.batchVisualSignature === batchVisualSignature;
+        const sameVisuals = previous?.batchVisualSignature === episodeBatchVisualSignature;
         const sameContent = !previous?.contentSignature || previous.contentSignature === currentContentSignature;
         const sameBurn =
           sameVisuals &&
@@ -968,8 +1029,9 @@ async function runBatchExportWorker({
           fightSfxOnly: epPlan.hasVoice && !youtubeSafeAudio ? Boolean(fightSfxOnly || targetPreset === 'fight_sfx') : false,
           separationPreset: targetPreset,
           cleanBgmMode: hasPreSeparatedBgm ? (epPlan.separatedBgCleanBgmMode || 'full') : 'full',
-          bgVolume: effectiveBgVolume,
+          bgVolume: episodeBgVolume,
           khmerVolume: effectiveKhmerVolume,
+          exactBgVolume,
           burnSubtitles: epPlan.hasVoice ? burnSubtitles : false,
           subtitleOptions,
           aspectRatio: epAspectRatio,
@@ -1033,7 +1095,7 @@ async function runBatchExportWorker({
       downloadUrl,
       renderedAt,
       burnedSubtitleOptions,
-      batchVisualSignature,
+      batchVisualSignature: episodeBatchVisualSignature,
       youtubeTransform,
       usedOriginalAudio: epPlan.useOriginalAudio,
       aspectRatio: epAspectRatio,
@@ -1468,4 +1530,5 @@ module.exports = {
   cancelBatchExportJob,
   cancelAllBatchExportJobs,
   probeSeriesEpisodeDurations,
+  resolveExplicitBatchEpisodeBgVolume,
 };

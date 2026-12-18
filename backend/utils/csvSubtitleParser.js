@@ -20,6 +20,178 @@ const MIXED_VALUES = new Set([
   'mixed', 'both', 'ប្រុស/ស្រី', 'ស្រី/ប្រុស', 'ចម្រុះ', 'unknown', 'មិនច្បាស់',
 ]);
 
+const VALID_RELATIONSHIP_TYPES = new Set([
+  'couple',
+  'parent_child',
+  'grandparent_grandchild',
+  'sibling',
+  'boss_staff',
+  'friend',
+  'enemy',
+  'stranger',
+  'self_monologue',
+]);
+
+const RELATIONSHIP_TYPE_ALIASES = {
+  // Couple
+  lover: 'couple',
+  lovers: 'couple',
+  romantic: 'couple',
+  spouse: 'couple',
+  husband_wife: 'couple',
+  married: 'couple',
+  bf_gf: 'couple',
+  'ប្ដីប្រពន្ធ': 'couple',
+  'ប្តីប្រពន្ធ': 'couple',
+  'ប្ដី_ប្រពន្ធ': 'couple',
+  'ប្តី_ប្រពន្ធ': 'couple',
+  'ប្ដី/ប្រពន្ធ': 'couple',
+  'ប្តី/ប្រពន្ធ': 'couple',
+  'សង្សារ': 'couple',
+  'គូស្នេហ៍': 'couple',
+  '夫妻': 'couple',
+  '情侣': 'couple',
+  // Parent-child
+  parent: 'parent_child',
+  child: 'parent_child',
+  family_parent: 'parent_child',
+  mom_child: 'parent_child',
+  dad_child: 'parent_child',
+  mother_child: 'parent_child',
+  father_child: 'parent_child',
+  'កូន_ប៉ាម៉ាក់': 'parent_child',
+  'កូនប៉ាម៉ាក់': 'parent_child',
+  'ឪពុកម្តាយ': 'parent_child',
+  'ឪពុកម្ដាយ': 'parent_child',
+  'ប៉ាម៉ាក់': 'parent_child',
+  'ម៉ាក់_កូន': 'parent_child',
+  'ប៉ា_កូន': 'parent_child',
+  '父子': 'parent_child',
+  '母子': 'parent_child',
+  '父女': 'parent_child',
+  '母女': 'parent_child',
+  // Grandparent-grandchild
+  grandparent: 'grandparent_grandchild',
+  grandchild: 'grandparent_grandchild',
+  grandpa: 'grandparent_grandchild',
+  grandma: 'grandparent_grandchild',
+  family_elder: 'grandparent_grandchild',
+  elder_family: 'grandparent_grandchild',
+  'ចៅ_លោកតា': 'grandparent_grandchild',
+  'ចៅ_លោកយាយ': 'grandparent_grandchild',
+  'តាចៅ': 'grandparent_grandchild',
+  'យាយចៅ': 'grandparent_grandchild',
+  'លោកតា': 'grandparent_grandchild',
+  'លោកយាយ': 'grandparent_grandchild',
+  '爷孙': 'grandparent_grandchild',
+  '祖孙': 'grandparent_grandchild',
+  // Sibling
+  siblings: 'sibling',
+  brother: 'sibling',
+  sister: 'sibling',
+  older_younger: 'sibling',
+  senior_junior: 'sibling',
+  'បងប្អូន': 'sibling',
+  'បង_ប្អូន': 'sibling',
+  '兄妹': 'sibling',
+  '姐弟': 'sibling',
+  '兄弟': 'sibling',
+  '姐妹': 'sibling',
+  // Boss-staff / workplace
+  boss: 'boss_staff',
+  staff: 'boss_staff',
+  workplace: 'boss_staff',
+  office: 'boss_staff',
+  manager: 'boss_staff',
+  ceo: 'boss_staff',
+  employee: 'boss_staff',
+  superior: 'boss_staff',
+  'មេ_កូនចៅ': 'boss_staff',
+  'មេកូនចៅ': 'boss_staff',
+  'ចៅហ្វាយ': 'boss_staff',
+  'ការងារ': 'boss_staff',
+  '上下级': 'boss_staff',
+  '老板': 'boss_staff',
+  // Friend
+  friends: 'friend',
+  bestie: 'friend',
+  peer: 'friend',
+  casual: 'friend',
+  'មិត្តភក្តិ': 'friend',
+  'មិត្តភក្ដិ': 'friend',
+  'មិត្ត': 'friend',
+  '朋友': 'friend',
+  '闺蜜': 'friend',
+  // Enemy / hostile
+  rival: 'enemy',
+  hostile: 'enemy',
+  fight: 'enemy',
+  villain: 'enemy',
+  argument: 'enemy',
+  rude: 'enemy',
+  'សត្រូវ': 'enemy',
+  'ឈ្លោះ': 'enemy',
+  'សត្រូវ_ឈ្លោះ': 'enemy',
+  '敌人': 'enemy',
+  '仇人': 'enemy',
+  // Stranger / public
+  unknown: 'stranger',
+  public: 'stranger',
+  formal: 'stranger',
+  'អ្នកដទៃ': 'stranger',
+  'មនុស្សចម្លែក': 'stranger',
+  '陌生人': 'stranger',
+  // Self monologue
+  self: 'self_monologue',
+  monologue: 'self_monologue',
+  inner_thought: 'self_monologue',
+  alone: 'self_monologue',
+  thought: 'self_monologue',
+  'គិតក្នុងចិត្ត': 'self_monologue',
+  'និយាយម្នាក់ឯង': 'self_monologue',
+  '内心独白': 'self_monologue',
+  '自言自语': 'self_monologue',
+};
+
+function normalizeCsvRelationshipType(raw = '') {
+  const trimmed = String(raw || '').trim().toLowerCase();
+  if (!trimmed || trimmed === 'null' || trimmed === 'none' || trimmed === 'n/a') return null;
+  const underscored = trimmed.replace(/[\s-]+/g, '_');
+  if (VALID_RELATIONSHIP_TYPES.has(underscored)) return underscored;
+  if (RELATIONSHIP_TYPE_ALIASES[trimmed]) return RELATIONSHIP_TYPE_ALIASES[trimmed];
+  if (RELATIONSHIP_TYPE_ALIASES[underscored]) return RELATIONSHIP_TYPE_ALIASES[underscored];
+  return null;
+}
+
+function parseCsvPronounPair(rawPair = '', rawSelf = '', rawOther = '') {
+  let self = String(rawSelf || '').trim();
+  let other = String(rawOther || '').trim();
+  const pairStr = String(rawPair || '').trim();
+
+  if (pairStr && (!self || !other)) {
+    const parts = pairStr
+      .split(/\s*(?:\/|\||->|→|:)\s*/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length >= 2) {
+      if (!self) self = parts[0];
+      if (!other) other = parts[1];
+    } else if (parts.length === 1 && !self) {
+      self = parts[0];
+    }
+  }
+
+  if (!self && !other) return null;
+  return { self: self || '', other: other || '' };
+}
+
+function buildCsvAddresseeId(addressee = '') {
+  const clean = String(addressee || '').trim();
+  if (!clean) return null;
+  const slug = clean.toLowerCase().replace(/[^a-z0-9\u1780-\u17ff]+/g, '_').replace(/^_+|_+$/g, '');
+  return slug ? `spk_csv_${slug}` : null;
+}
+
 /**
  * RFC-4180 compliant CSV parser (supports quoted fields, escaped "", embedded commas/newlines).
  * @param {string} rawText
@@ -86,7 +258,7 @@ function parseCsvRows(rawText = '') {
 }
 
 function normalizeHeaderKey(raw = '') {
-  return String(raw || '').trim().toLowerCase().replace(/[\s\-]+/g, '_');
+  return String(raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
 }
 
 function resolveCsvGenderAndVoice(rawGender = '', rawVoice = '') {
@@ -200,6 +372,11 @@ function parseGenderCsvContent(csvText = '') {
     speaker: findColumnIndex(headers, ['speaker', 'speaker_name', 'character', 'role']),
     khmerText: findColumnIndex(headers, ['khmer_text', 'khmer', 'khmertext', 'text_kh', 'khmer_translated_text', 'text', 'subtitle', 'dialogue']),
     chineseText: findColumnIndex(headers, ['chinese_text', 'zh_text', 'text_zh', 'original_text', 'source_text']),
+    addressee: findColumnIndex(headers, ['addressee', 'listener', 'to_speaker', 'target', 'និយាយជាមួយ']),
+    relationship: findColumnIndex(headers, ['relationship', 'relation', 'rel', 'relationship_type', 'ទំនាក់ទំនង']),
+    pronoun: findColumnIndex(headers, ['pronoun', 'pronouns', 'pronoun_pair', 'សព្វនាម']),
+    selfPronoun: findColumnIndex(headers, ['self_pronoun', 'self_pronoun_kh', 'self_kh', 'សព្វនាមខ្លួន']),
+    addressPronoun: findColumnIndex(headers, ['address_pronoun', 'other_pronoun', 'address_pronoun_kh', 'other_kh', 'សព្វនាមដៃគូ']),
   };
 
   if (colIdx.start === -1 || (colIdx.gender === -1 && colIdx.voice === -1)) {
@@ -215,7 +392,7 @@ function parseGenderCsvContent(csvText = '') {
   }
 
   const cues = [];
-  const summary = { total: 0, femaleCount: 0, maleCount: 0, mixedCount: 0, lowConfidenceCount: 0 };
+  const summary = { total: 0, femaleCount: 0, maleCount: 0, mixedCount: 0, lowConfidenceCount: 0, pronounHintCount: 0 };
   const distinctParts = new Set();
   let hasKhmerText = false;
   let hasAnyText = false;
@@ -259,6 +436,15 @@ function parseGenderCsvContent(csvText = '') {
     const voicedFramesRaw = readCell(colIdx.voicedFrames);
     const voicedFrames = voicedFramesRaw && Number.isFinite(Number(voicedFramesRaw)) ? Number(voicedFramesRaw) : null;
     const customSpeaker = readCell(colIdx.speaker);
+    const addresseeRaw = readCell(colIdx.addressee);
+    const addressee = addresseeRaw || null;
+    const addresseeId = addressee ? buildCsvAddresseeId(addressee) : null;
+    const relationshipType = normalizeCsvRelationshipType(readCell(colIdx.relationship));
+    const pronounPair = parseCsvPronounPair(
+      readCell(colIdx.pronoun),
+      readCell(colIdx.selfPronoun),
+      readCell(colIdx.addressPronoun)
+    );
     const cueNumberRaw = readCell(colIdx.cue);
     const cueNumber = cueNumberRaw && Number.isFinite(Number(cueNumberRaw)) ? Number(cueNumberRaw) : cues.length + 1;
 
@@ -267,6 +453,7 @@ function parseGenderCsvContent(csvText = '') {
     else if (gender === 'male') summary.maleCount += 1;
     if (isMixed) summary.mixedCount += 1;
     if (conf.level === 'low') summary.lowConfidenceCount += 1;
+    if (addressee || relationshipType || pronounPair) summary.pronounHintCount += 1;
     if (cleanText) {
       hasAnyText = true;
       if (isKhmerText(cleanText)) hasKhmerText = true;
@@ -289,6 +476,10 @@ function parseGenderCsvContent(csvText = '') {
       medianF0Hz,
       voicedFrames,
       speaker: customSpeaker || (gender === 'female' ? 'តួស្រី' : (gender === 'male' ? 'តួប្រុស' : '')),
+      addressee,
+      addresseeId,
+      relationshipType,
+      pronounPair,
       text: cleanText,
       chineseText: rawZhText,
     });
@@ -414,6 +605,11 @@ function buildSegmentPatchFromCsvCue(cue, defaultGender = 'male') {
     speakerVerified: !isUncertain,
     unverifiedSpeaker: isUncertain,
     ...(cue.isMixed ? { hasMultipleSpeakers: true } : {}),
+    ...(cue.addressee ? { addressee: cue.addressee, addresseeId: cue.addresseeId || buildCsvAddresseeId(cue.addressee) } : {}),
+    ...(cue.relationshipType ? { relationshipType: cue.relationshipType } : {}),
+    ...(cue.pronounPair && (cue.pronounPair.self || cue.pronounPair.other)
+      ? { pronounPair: { self: cue.pronounPair.self || '', other: cue.pronounPair.other || '' } }
+      : {}),
   };
 }
 
@@ -602,6 +798,9 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
 }
 
 module.exports = {
+  VALID_RELATIONSHIP_TYPES,
+  normalizeCsvRelationshipType,
+  parseCsvPronounPair,
   parseCsvRows,
   parseGenderCsvContent,
   isMultiEpisodeGenderCsv,

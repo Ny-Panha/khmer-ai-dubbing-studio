@@ -928,20 +928,21 @@ async function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetC
       {
         time: new Date().toLocaleTimeString(),
         progress: 5,
-        message: '⚡ Starting FFmpeg Instant Clean BGM (Center-Vocal Cut + Stereo Bass Preservation)...',
+        message: '💻 Local · ⚡ Starting FFmpeg Instant Clean BGM (Center-Vocal Cut + Stereo Bass Preservation)...',
       },
     ];
     setSeparationProgress(cleanKey, {
       progress: 5,
       status: 'separating',
-      message: '⚡ FFmpeg Instant Clean BGM (5s)...',
+      executionTarget: 'local',
+      message: '💻 Local · ⚡ FFmpeg Instant Clean BGM (5s)...',
       model: 'ffmpeg_fast',
       separationPreset: 'ffmpeg_fast',
       logs: initialLogs,
     });
 
     if (onProgress) {
-      onProgress({ phase: 'starting', progress: 5, message: '⚡ Launching FFmpeg Instant Clean BGM...' });
+      onProgress({ phase: 'starting', progress: 5, message: '💻 Local · ⚡ Launching FFmpeg Instant Clean BGM...' });
     }
 
     const ffmpegBin = resolveFfmpegBinary();
@@ -1024,18 +1025,19 @@ async function executeFfmpegFastSeparation(options, targetDir, cleanKey, presetC
           curLogs.push({
             time: new Date().toLocaleTimeString(),
             progress: pct,
-            message: `⚡ FFmpeg Instant BGM: ${pct}%`,
+            message: `💻 Local · ⚡ FFmpeg Instant BGM: ${pct}%`,
           });
         }
         setSeparationProgress(cleanKey, {
           progress: pct,
           status: 'separating',
-          message: `⚡ FFmpeg Instant BGM: ${pct}%`,
+          executionTarget: 'local',
+          message: `💻 Local · ⚡ FFmpeg Instant BGM: ${pct}%`,
           model: 'ffmpeg_fast',
           separationPreset: 'ffmpeg_fast',
           logs: curLogs.slice(-60),
         });
-        if (onProgress) onProgress({ phase: 'separating', progress: pct, message: `FFmpeg Instant BGM: ${pct}%` });
+        if (onProgress) onProgress({ phase: 'separating', progress: pct, message: `💻 Local · FFmpeg Instant BGM: ${pct}%` });
       }
     });
 
@@ -1247,13 +1249,14 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       {
         time: new Date().toLocaleTimeString(),
         progress: 1,
-        message: `🎧 Starting ${presetLabel} separation (Model: ${model}, CPU: ${presetConfig.jobs} ${presetConfig.jobs === 1 ? 'job' : 'jobs'} × ${presetConfig.threadsPerJob} threads)...`,
+        message: `💻 Local · 🎧 Starting ${presetLabel} separation (Model: ${model}, CPU: ${presetConfig.jobs} ${presetConfig.jobs === 1 ? 'job' : 'jobs'} × ${presetConfig.threadsPerJob} threads)...`,
       },
     ];
     setSeparationProgress(cleanKey, {
       progress: 1,
       status: 'separating',
-      message: `Starting ${presetLabel} separation...`,
+      executionTarget: 'local',
+      message: `💻 Local · Starting ${presetLabel} separation...`,
       model,
       separationPreset,
       logs: initialLogs,
@@ -1422,6 +1425,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
       setSeparationProgress(cleanKey, {
         progress: clampedPct,
         status: 'separating',
+        executionTarget: 'local',
         message,
         model,
         separationPreset,
@@ -1459,17 +1463,17 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
           const passSuffix = totalPasses > 1 ? ` (Model ${currentPass}/${totalPasses})` : '';
           recordProgressUpdate(
             monotonicPct,
-            `Demucs Separation: ${monotonicPct}%${passSuffix}`,
-            `⏳ Demucs Progress: ${monotonicPct}%${passSuffix}`
+            `💻 Local · Demucs Separation: ${monotonicPct}%${passSuffix}`,
+            `⏳ 💻 Local · Demucs Progress: ${monotonicPct}%${passSuffix}`
           );
-          console.log(`[AudioSeparation] ⏳ Demucs Progress: ${monotonicPct}%${passSuffix}`);
+          console.log(`[AudioSeparation] ⏳ 💻 Local · Demucs Progress: ${monotonicPct}%${passSuffix}`);
           return;
         }
       }
       const stage = detectDemucsStageUpdate(trimmed);
       if (stage) {
         const nextPct = Math.max(lastReportedPct, stage.minPct);
-        recordProgressUpdate(nextPct, stage.message, `⏳ ${stage.message}`);
+        recordProgressUpdate(nextPct, `💻 Local · ${stage.message}`, `⏳ 💻 Local · ${stage.message}`);
       }
     };
 
@@ -1667,11 +1671,12 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
           curLogs.push({
             time: new Date().toLocaleTimeString(),
             progress: 100,
-            message: '🎉 Demucs Separation 100% Complete (Clean BGM Ready)',
+            message: '🎉 💻 Local · Demucs Separation 100% Complete (Clean BGM Ready)',
           });
           try {
             fs.writeFileSync(path.join(targetDir, 'provenance.json'), JSON.stringify({
               jobId,
+              engine: 'local',
               separationPreset,
               cacheModelKey: presetConfig.cacheModelKey,
               suppressResiduals: presetConfig.suppressResiduals,
@@ -1684,7 +1689,8 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
           setSeparationProgress(cleanKey, {
             progress: 100,
             status: 'completed',
-            message: 'Separation Completed 100%',
+            executionTarget: 'local',
+            message: '💻 Local · Clean BGM រួចរាល់ 100%',
             model,
             separationPreset,
             cacheModelKey: presetConfig.cacheModelKey,
@@ -1702,6 +1708,7 @@ function executeDemucsWorker(options, targetDir, cleanKey) {
           }));
           resolve({
             ...parsed,
+            engine: 'local',
             separationPreset,
             cacheModelKey: presetConfig.cacheModelKey,
             jobId,
@@ -1969,7 +1976,15 @@ function killSeparationJob(identifier, scope = {}) {
   const killTarget = identifier === 'all' ? 'all' : targetClean;
 
   const terminateProcess = (proc) => {
-    if (!proc || !proc.pid) return;
+    if (!proc) return;
+    if (typeof proc.abort === 'function') {
+      try {
+        proc.abort();
+        killed++;
+      } catch (_) {}
+      return;
+    }
+    if (!proc.pid) return;
     try {
       if (process.platform === 'win32') {
         const { execSync } = require('child_process');
@@ -1993,8 +2008,12 @@ function killSeparationJob(identifier, scope = {}) {
 
     // 2. Terminate all active jobs
     const seenPids = new Set();
+    const seenHandles = new Set();
     for (const [, proc] of activeSeparationJobs.entries()) {
-      if (proc && proc.pid && !seenPids.has(proc.pid)) {
+      if (proc && typeof proc.abort === 'function' && !seenHandles.has(proc)) {
+        seenHandles.add(proc);
+        terminateProcess(proc);
+      } else if (proc && proc.pid && !seenPids.has(proc.pid)) {
         seenPids.add(proc.pid);
         terminateProcess(proc);
       }

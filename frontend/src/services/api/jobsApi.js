@@ -3,13 +3,13 @@
  * DragonDub AI Studio - Frontend Services
  */
 
-import { parseResponseJson } from './client.js';
+import { parseResponseJson, fetchInteractiveApi, fetchResilientGet } from './client.js';
 
 /**
  * Start Background Dubbing Pipeline Job (Async / Non-blocking)
  */
 export async function startGenerationJob(params = {}) {
-  const res = await fetch('/api/jobs/generate', {
+  const res = await fetchInteractiveApi('/api/jobs/generate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -25,7 +25,7 @@ export async function getJobStatus(jobId, { seriesId, episodeId, signal } = {}) 
   if (seriesId) query.set('seriesId', seriesId);
   if (episodeId) query.set('episodeId', episodeId);
   const qs = query.toString() ? `?${query.toString()}` : '';
-  const res = await fetch(`/api/jobs/${jobId}/status${qs}`, { signal });
+  const res = await fetchResilientGet(`/api/jobs/${jobId}/status${qs}`, { signal });
   return await parseResponseJson(res, `Failed to poll status for job ${jobId}`);
 }
 
@@ -33,7 +33,7 @@ export async function getJobStatus(jobId, { seriesId, episodeId, signal } = {}) 
  * Cancel Background Dubbing Job
  */
 export async function cancelJobApi(jobId) {
-  const res = await fetch(`/api/jobs/${jobId}/cancel`, {
+  const res = await fetchInteractiveApi(`/api/jobs/${jobId}/cancel`, {
     method: 'POST',
   });
   return await parseResponseJson(res, `Failed to cancel job ${jobId}`);
@@ -44,7 +44,7 @@ export async function cancelJobApi(jobId) {
  */
 export async function fetchJobsListApi({ filter, signal } = {}) {
   const qs = filter && filter !== 'all' ? `?filter=${encodeURIComponent(filter)}` : '';
-  const res = await fetch(`/api/jobs${qs}`, { signal });
+  const res = await fetchResilientGet(`/api/jobs${qs}`, { signal });
   return await parseResponseJson(res, 'Failed to fetch jobs list');
 }
 
@@ -52,7 +52,7 @@ export async function fetchJobsListApi({ filter, signal } = {}) {
  * Pause a running or queued job
  */
 export async function pauseJobApi(jobId) {
-  const res = await fetch(`/api/jobs/${jobId}/pause`, {
+  const res = await fetchInteractiveApi(`/api/jobs/${jobId}/pause`, {
     method: 'POST',
   });
   return await parseResponseJson(res, `Failed to pause job ${jobId}`);
@@ -62,7 +62,7 @@ export async function pauseJobApi(jobId) {
  * Resume a paused or failed job
  */
 export async function resumeJobApi(jobId) {
-  const res = await fetch(`/api/jobs/${jobId}/resume`, {
+  const res = await fetchInteractiveApi(`/api/jobs/${jobId}/resume`, {
     method: 'POST',
   });
   return await parseResponseJson(res, `Failed to resume job ${jobId}`);
@@ -72,7 +72,7 @@ export async function resumeJobApi(jobId) {
  * Retry a failed or cancelled job
  */
 export async function retryJobApi(jobId) {
-  const res = await fetch(`/api/jobs/${jobId}/retry`, {
+  const res = await fetchInteractiveApi(`/api/jobs/${jobId}/retry`, {
     method: 'POST',
   });
   return await parseResponseJson(res, `Failed to retry job ${jobId}`);
@@ -83,7 +83,7 @@ export async function retryJobApi(jobId) {
  * @param {Object} payload
  */
 export async function startBatchRenderApi(payload = {}) {
-  const res = await fetch('/api/render-batch', {
+  const res = await fetchInteractiveApi('/api/render-batch', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -100,7 +100,7 @@ export async function fetchBatchRenderProgressApi(jobId, seriesId = null, { sign
   const query = new URLSearchParams();
   if (jobId) query.set('jobId', jobId);
   if (seriesId) query.set('seriesId', seriesId);
-  const res = await fetch(`/api/render-batch/progress?${query.toString()}`, { signal });
+  const res = await fetchResilientGet(`/api/render-batch/progress?${query.toString()}`, { signal });
   return await parseResponseJson(res, 'Failed to fetch batch export progress');
 }
 
@@ -110,7 +110,7 @@ export async function fetchBatchRenderProgressApi(jobId, seriesId = null, { sign
  */
 export async function fetchLatestBatchRenderApi(seriesId, { signal } = {}) {
   if (!seriesId) return { success: true, job: null };
-  const res = await fetch(`/api/render-batch/latest?seriesId=${encodeURIComponent(seriesId)}`, { signal });
+  const res = await fetchResilientGet(`/api/render-batch/latest?seriesId=${encodeURIComponent(seriesId)}`, { signal });
   return await parseResponseJson(res, 'Failed to fetch latest batch export job');
 }
 
@@ -118,7 +118,7 @@ export async function fetchLatestBatchRenderApi(seriesId, { signal } = {}) {
  * Cancel / Kill an active Batch Export / Merge job
  */
 export async function killBatchRenderApi({ jobId = null, seriesId = null } = {}) {
-  const res = await fetch('/api/render-batch/kill', {
+  const res = await fetchInteractiveApi('/api/render-batch/kill', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jobId, seriesId }),
@@ -132,7 +132,7 @@ export async function killBatchRenderApi({ jobId = null, seriesId = null } = {})
  */
 export async function fetchBatchEpisodeDurationsApi(seriesId, { signal } = {}) {
   if (!seriesId) return { success: true, durations: {}, probedCount: 0 };
-  const res = await fetch(`/api/render-batch/durations?seriesId=${encodeURIComponent(seriesId)}`, { signal });
+  const res = await fetchResilientGet(`/api/render-batch/durations?seriesId=${encodeURIComponent(seriesId)}`, { signal });
   return await parseResponseJson(res, 'Failed to fetch episode durations');
 }
 
@@ -163,7 +163,7 @@ export async function startRepairBrokenJobApi({
   if (repairVoice !== undefined) payload.repairVoice = Boolean(repairVoice);
   if (skipTts !== undefined) payload.skipTts = Boolean(skipTts);
 
-  const res = await fetch('/api/jobs/repair-broken', {
+  const res = await fetchInteractiveApi('/api/jobs/repair-broken', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -179,7 +179,7 @@ export async function fetchJobStatusApi(jobId, { seriesId = null, episodeId = nu
   if (seriesId) params.set('seriesId', seriesId);
   if (episodeId) params.set('episodeId', episodeId);
   const qs = params.toString();
-  const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/status${qs ? `?${qs}` : ''}`, { signal });
+  const res = await fetchResilientGet(`/api/jobs/${encodeURIComponent(jobId)}/status${qs ? `?${qs}` : ''}`, { signal });
   return await parseResponseJson(res, `Failed to fetch status for job ${jobId}`);
 }
 

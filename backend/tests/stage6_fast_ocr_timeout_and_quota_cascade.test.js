@@ -9,6 +9,7 @@ const { pathToFileURL } = require('node:url');
 
 const {
   generateModeSpecificScript,
+  resetStage6ModelCache,
   callStage6GenerateWithTimeout,
 } = require('../services/pipeline/stages/stage6_generateModeSpecificScript');
 const {
@@ -617,4 +618,263 @@ test('6. Playback/timeline pacing across closely spaced clips (#11 -> #12 -> #13
   });
   assert.equal(plan.videoMuted, true);
   assert.equal(plan.bgMuted, false);
+});
+
+test('7. Step 1 Stage 6 Fast optimizations: zero thinkingBudget, cached winning Lite model, degradedLite before readyStrong, compact trimmed payload, and zero cascade sleep', async () => {
+  const snap = snapshotQuotaTracker();
+  resetStage6ModelCache();
+  geminiQuotaTracker.persistEnabled = false;
+  geminiQuotaTracker.keys.clear();
+  geminiQuotaTracker.models.clear();
+  geminiQuotaTracker.modelQuotaAliases.clear();
+
+  const keys = [
+    'AIzaSyFastOptKey_1_1111111111',
+    'AIzaSyFastOptKey_2_2222222222',
+  ];
+
+  try {
+    // A. In fast_ocr (preferFlashLite=true), degradedLite stays ahead of slow readyStrong
+    const now = Date.now();
+    geminiQuotaTracker.recordModelProbeStatus('gemini-3.5-flash-lite', { statusCode: 503, message: 'High demand', latencyMs: 3000, now });
+    geminiQuotaTracker.recordModelProbeStatus('gemini-3.1-flash-lite', { statusCode: 503, message: 'High demand', latencyMs: 3000, now });
+    geminiQuotaTracker.recordModelProbeStatus('gemini-flash-lite-latest', { statusCode: 503, message: 'High demand', latencyMs: 3000, now });
+    const fastOrdered = buildStage6OrderedModels('gemini-3.5-flash-lite', STAGE6_CASCADE_MODELS, null, null, keys, { preferFlashLite: true });
+    assert.ok(
+      fastOrdered.indexOf('gemini-3.1-flash-lite') < fastOrdered.indexOf('gemini-3.5-flash'),
+      `Expected degradedLite ahead of readyStrong in fast_ocr, got: ${fastOrdered.join(', ')}`
+    );
+
+    // B. Reset model status for clean Stage 6 runtime check:
+    // Ep 1 fails on 3.5-flash-lite (503) and succeeds on 3.1-flash-lite with 0ms cascade sleep,
+    // passing thinkingBudget: 0 and compact JSON without null/empty fast_ocr bloat.
+    // Ep 2 reuses cached 3.1-flash-lite directly in 1 call without wasting time on 3.5-flash-lite.
+    geminiQuotaTracker.models.clear();
+    const ep1Attempts = [];
+    const ep2Attempts = [];
+    let capturedPrompt = '';
+    let capturedConfig = null;
+
+    const makeMockClient = (logArr) => ({
+      pool: { keys },
+      models: {
+        generateContent: async ({ model, contents, config }) => {
+          logArr.push(model);
+          if (model === 'gemini-3.5-flash-lite') {
+            geminiQuotaTracker.recordModelProbeStatus(model, { statusCode: 503, message: '503 high demand', latencyMs: 200 });
+            const err = new Error('503 UNAVAILABLE: high demand');
+            err.status = 503;
+            throw err;
+          }
+          capturedPrompt = String(contents?.[0] || '');
+          capturedConfig = config;
+          return {
+            text: JSON.stringify({
+              summary: 'សង្ខេប',
+              detectedGenre: 'modern',
+              segments: [
+                { index: 1, speaker: 'តួប្រុស', gender: 'male', khmerText: 'សួស្តីអ្នកទាំងអស់គ្នា តើយើងទៅណាឥឡូវ?' },
+              ],
+            }),
+          };
+        },
+      },
+    });
+
+    const t0 = Date.now();
+    await generateModeSpecificScript({
+      mode: GENERATION_MODES.MODE_A_DIALOGUE,
+      generationMode: GENERATION_MODES.FAST_OCR,
+      reconciledSegments: makeTestCues(1),
+      durationSec: 5,
+      aiClient: makeMockClient(ep1Attempts),
+      modelName: 'gemini-3.5-flash-lite',
+      useTranslationCache: false,
+      retryDelayMs: 1500,
+    });
+    const ep1Ms = Date.now() - t0;
+
+    assert.deepEqual(ep1Attempts, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+    assert.ok(ep1Ms < 350, `Fast OCR model cascade must skip backoff sleep on model switch (took ${ep1Ms}ms)`);
+    assert.equal(capturedConfig?.thinkingConfig?.thinkingBudget, 0, 'Stage 6 must pass thinkingBudget: 0 for Flash-Lite');
+
+    // Verify compact trimmed JSON payload in fast_ocr
+    const payloadMatch = capturedPrompt.match(/INPUT SEGMENTS TO TRANSLATE \(Batch 1\):\n([^\n]+)\n\nReturn JSON ONLY/);
+    assert.ok(payloadMatch, 'Prompt must serialize compact single-line JSON array for dialoguePayload');
+    const parsedPayload = JSON.parse(payloadMatch[1]);
+    assert.equal(parsedPayload.length, 1);
+    assert.equal(parsedPayload[0].acousticPitchHz, undefined);
+    assert.equal(parsedPayload[0].cueVoicePitchTag, undefined);
+    assert.equal(parsedPayload[0].cueVisualFaceTag, undefined);
+    assert.equal(parsedPayload[0].speakerVisualHint, undefined);
+    assert.equal(parsedPayload[0].surroundingAudioContext, undefined);
+    assert.equal(parsedPayload[0].ocrSubtitleText, undefined);
+    assert.equal(parsedPayload[0].startTime, undefined);
+
+    // Ep 2 reuses winning 3.1-flash-lite immediately
+    await generateModeSpecificScript({
+      mode: GENERATION_MODES.MODE_A_DIALOGUE,
+      generationMode: GENERATION_MODES.FAST_OCR,
+      reconciledSegments: makeTestCues(1),
+      durationSec: 5,
+      aiClient: makeMockClient(ep2Attempts),
+      modelName: 'gemini-3.5-flash-lite',
+      useTranslationCache: false,
+    });
+    assert.deepEqual(ep2Attempts, ['gemini-3.1-flash-lite'], 'Subsequent episode must reuse cached winning Lite model immediately');
+  } finally {
+    resetStage6ModelCache();
+    restoreQuotaTracker(snap);
+  }
+});
+
+test('8. Stage 6 callStage6GenerateWithTimeout retries without thinkingConfig on generic 400 INVALID_ARGUMENT and caches model', async () => {
+  resetStage6ModelCache();
+  const seenConfigs = [];
+  const fakeAiClient = {
+    models: {
+      generateContent: async ({ config }) => {
+        seenConfigs.push({ hasThinkingConfig: Boolean(config?.thinkingConfig), thinkingConfig: config?.thinkingConfig || null });
+        if (config?.thinkingConfig) {
+          const err = new Error('Request contains an invalid argument.');
+          err.status = 400;
+          err.error = { code: 400, message: 'Request contains an invalid argument.', status: 'INVALID_ARGUMENT' };
+          throw err;
+        }
+        return { text: '{"ok":true}' };
+      },
+    },
+  };
+
+  try {
+    const first = await callStage6GenerateWithTimeout(
+      fakeAiClient,
+      { model: 'gemini-3.1-flash-lite', contents: ['hi'], config: { temperature: 0.2 } },
+      { timeoutMs: 2000, modelName: 'gemini-3.1-flash-lite' }
+    );
+    assert.equal(first.text, '{"ok":true}');
+    assert.equal(seenConfigs.length, 2, 'First call must try with thinkingConfig, catch generic 400, and retry once without it');
+    assert.equal(seenConfigs[0].hasThinkingConfig, true);
+    assert.equal(seenConfigs[1].hasThinkingConfig, false);
+
+    // Second call for the same cached rejecting model must skip thinkingConfig upfront (1 request only)
+    const second = await callStage6GenerateWithTimeout(
+      fakeAiClient,
+      { model: 'gemini-3.1-flash-lite', contents: ['hi2'], config: { temperature: 0.2 } },
+      { timeoutMs: 2000, modelName: 'gemini-3.1-flash-lite' }
+    );
+    assert.equal(second.text, '{"ok":true}');
+    assert.equal(seenConfigs.length, 3, 'Cached rejecting model must not send thinkingConfig on subsequent calls');
+    assert.equal(seenConfigs[2].hasThinkingConfig, false);
+  } finally {
+    resetStage6ModelCache();
+  }
+});
+
+test('9. Fast OCR caps strong-model fallbacks to <= 2 and caps strong attempt timeout to <= 10000ms', async () => {
+  const snap = snapshotQuotaTracker();
+  resetStage6ModelCache();
+  geminiQuotaTracker.persistEnabled = false;
+  geminiQuotaTracker.keys.clear();
+  geminiQuotaTracker.models.clear();
+  geminiQuotaTracker.modelQuotaAliases.clear();
+
+  const keys = [
+    'AIzaSyCapStrongKey_1_11111111',
+    'AIzaSyCapStrongKey_2_22222222',
+  ];
+
+  try {
+    // A. Both poolKeys and non-poolKeys branches cap strong models to <= 2 in preferFlashLite mode
+    const orderedWithPool = buildStage6OrderedModels(
+      'gemini-3.5-flash-lite',
+      STAGE6_CASCADE_MODELS,
+      null,
+      null,
+      keys,
+      { preferFlashLite: true }
+    );
+    const strongWithPool = orderedWithPool.filter((m) => !/flash-lite/i.test(m));
+    assert.ok(strongWithPool.length <= 2, `Expected <= 2 strong fallbacks with pool, got ${strongWithPool.length}: ${strongWithPool.join(', ')}`);
+
+    const demoted = new Set(['gemini-3.5-flash-lite', 'gemini-3.5-flash']);
+    const orderedNoPool = buildStage6OrderedModels(
+      'gemini-3.5-flash-lite',
+      STAGE6_CASCADE_MODELS,
+      null,
+      demoted,
+      [],
+      { preferFlashLite: true }
+    );
+    const strongNoPool = orderedNoPool.filter((m) => !/flash-lite/i.test(m));
+    assert.ok(strongNoPool.length <= 2, `Expected <= 2 strong fallbacks without pool, got ${strongNoPool.length}: ${strongNoPool.join(', ')}`);
+    assert.ok(
+      orderedNoPool.indexOf('gemini-3.5-flash-lite') < orderedNoPool.indexOf(strongNoPool[0]),
+      `Expected demoted Lite models ahead of strong fallbacks, got: ${orderedNoPool.join(', ')}`
+    );
+
+    // B. Runtime fast_ocr cascade tries Lite models first, stops after <= 2 strong models, and caps strong timeoutMs to <= 10000ms
+    const attemptedModels = [];
+    const seenTimeoutDelays = [];
+    const origSetTimeout = global.setTimeout;
+
+    global.setTimeout = function wrappedSetTimeout(fn, delay, ...rest) {
+      if (Number.isFinite(delay) && delay >= 1000) {
+        seenTimeoutDelays.push({ attemptIndex: attemptedModels.length, delay });
+      }
+      return origSetTimeout.call(this, fn, delay, ...rest);
+    };
+
+    try {
+      const mockClient = {
+        pool: { keys },
+        models: {
+          generateContent: async ({ model }) => {
+            attemptedModels.push(model);
+            if (/flash-lite/i.test(model) || model === 'gemini-3.5-flash') {
+              const err = new Error('429 RESOURCE_EXHAUSTED');
+              err.status = 429;
+              throw err;
+            }
+            return {
+              text: JSON.stringify({
+                summary: 'សង្ខេប',
+                detectedGenre: 'modern',
+                segments: [
+                  { index: 1, speaker: 'តួប្រុស', gender: 'male', khmerText: 'សួស្តីអ្នកទាំងអស់គ្នា តើយើងទៅណាឥឡូវ?' },
+                ],
+              }),
+            };
+          },
+        },
+      };
+
+      const res = await generateModeSpecificScript({
+        mode: GENERATION_MODES.MODE_A_DIALOGUE,
+        generationMode: GENERATION_MODES.FAST_OCR,
+        reconciledSegments: makeTestCues(1),
+        durationSec: 5,
+        aiClient: mockClient,
+        modelName: 'gemini-3.5-flash-lite',
+        useTranslationCache: false,
+        retryDelayMs: 0,
+      });
+
+      assert.equal(res.scriptSegments.length, 1);
+      const strongAttempted = attemptedModels.filter((m) => !/flash-lite/i.test(m));
+      assert.ok(strongAttempted.length <= 2, `Expected at most 2 strong models attempted, got ${strongAttempted.join(', ')}`);
+      const strongTimeouts = seenTimeoutDelays
+        .map((x) => ({ model: attemptedModels[x.attemptIndex], delay: x.delay }))
+        .filter((x) => x.model && !/flash-lite/i.test(x.model));
+      assert.ok(strongTimeouts.length > 0, 'Expected recorded setTimeout calls for strong fallback attempt');
+      for (const entry of strongTimeouts) {
+        assert.ok(entry.delay <= 10000, `Expected fast_ocr strong fallback timeout <= 10000ms for ${entry.model}, got ${entry.delay}ms`);
+      }
+    } finally {
+      global.setTimeout = origSetTimeout;
+    }
+  } finally {
+    resetStage6ModelCache();
+    restoreQuotaTracker(snap);
+  }
 });

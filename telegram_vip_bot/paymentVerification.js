@@ -283,11 +283,39 @@ async function checkBakongTransactionByMd5({
   }
 }
 
+function verifyBakongPaidAmount({ paidAmount, paidCurrency, expectedUsd, khrPerUsd = 4000 } = {}) {
+  const expected = Number.parseFloat(String(expectedUsd ?? '0').replace(/[^0-9.]/g, ''));
+  if (!Number.isFinite(expected) || expected <= 0) {
+    return { valid: true, reason: null };
+  }
+  if (paidAmount === undefined || paidAmount === null || paidAmount === '') {
+    return { valid: true, reason: null };
+  }
+  const amountNum = Number(paidAmount);
+  if (!Number.isFinite(amountNum) || amountNum <= 0) {
+    return { valid: false, reason: 'invalid_amount' };
+  }
+  const currency = String(paidCurrency || 'USD').trim().toUpperCase();
+  if (currency === 'USD') {
+    return amountNum >= expected - 0.01
+      ? { valid: true, reason: null }
+      : { valid: false, reason: 'underpaid_usd' };
+  }
+  if (currency === 'KHR') {
+    const minKhr = expected * khrPerUsd * 0.97;
+    return amountNum >= minKhr
+      ? { valid: true, reason: null }
+      : { valid: false, reason: 'underpaid_khr' };
+  }
+  return { valid: false, reason: 'unsupported_currency' };
+}
+
 module.exports = {
   DEFAULT_BAKONG_API_URL,
   sha256Buffer,
   md5Text,
   extractTransactionIdFromText,
+  verifyBakongPaidAmount,
   downloadTelegramPhotoBuffer,
   extractTransactionIdWithGemini,
   crc16Ccitt,

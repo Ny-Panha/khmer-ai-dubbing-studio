@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
 const { spawn } = require('node:child_process');
+const { applyBelowNormalPriority } = require('../utils/workerProcessUtils');
 
 const WORKER_SCRIPT = path.resolve(__dirname, '../workers/edge_tts_worker.py');
 const PYTHON_EXECUTABLE = process.env.PYTHON_EXECUTABLE || 'python';
@@ -91,6 +92,7 @@ function getOrStartPersistentWorker() {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
     });
+    applyBelowNormalPriority(child);
   } catch (_) {
     workerUnavailable = true;
     return null;

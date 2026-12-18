@@ -375,6 +375,8 @@ function resolveSeparationSuccessPayload(sepRes, resolvedPreset, noVocalsUrl, fa
     noVocalsUrl,
     noVocalsPath: extra.finalPath || sepRes.noVocalsPath,
     isCached: sepRes.isCached,
+    engine: sepRes.engine || "local",
+    executionTarget: "local",
     model: sepRes.model,
     separationPreset: resolvedPreset,
     cacheModelKey: sepRes.cacheModelKey || null,
@@ -627,6 +629,7 @@ function resolveSeparationProgressPayload(progressData, scopedView) {
     error: data.error,
     model: data.model,
     separationPreset: data.separationPreset,
+    executionTarget: data.executionTarget || null,
     logs: data.logs,
     noVocalsUrl: resolveNoVocalsUrlIfExists(data.noVocalsPath),
     noVocalsPath: data.noVocalsPath,
@@ -685,5 +688,6 @@ module.exports = {
   parseSubtitleIntervalTime,
   normalizeSubtitleSpeechIntervals,
   getEpisodeSubtitleSpeechIntervals,
+  buildSeparationOptions,
   registerAudioSeparationRoutes,
 };

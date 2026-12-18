@@ -742,6 +742,62 @@ const VIDEO_EDIT_SETTING_KEYS = Object.freeze([
   "youtubeSafeAudio",
 ]);
 
+const SCOPED_EXPORT_BOOLEAN_KEYS = new Set([
+  "burnSubtitles",
+  "enableSponsor",
+  "sponsorChromaKey",
+  "sponsorMuteAudio",
+  "enableVideoAds",
+  "videoAdHasAudio",
+]);
+
+const SCOPED_EXPORT_NUMBER_KEYS = new Set([
+  "sponsorChromaSimilarity",
+  "sponsorXPercent",
+  "sponsorYPercent",
+  "sponsorIntervalSec",
+  "sponsorDurationSec",
+  "sponsorStartSec",
+  "sponsorEndSec",
+  "sponsorScale",
+  "sponsorVolume",
+  "videoAdDuration",
+  "videoAdVolume",
+]);
+
+const SCOPED_EXPORT_SETTING_KEYS = Object.freeze([
+  "burnSubtitles",
+  "subtitleStyle",
+  "subtitleColor",
+  "subtitleSize",
+  "verticalStyle",
+  "enableSponsor",
+  "sponsorVideoUrl",
+  "sponsorVideoPath",
+  "sponsorChromaKey",
+  "sponsorChromaSimilarity",
+  "sponsorPosition",
+  "sponsorXPercent",
+  "sponsorYPercent",
+  "sponsorTimingMode",
+  "sponsorIntervalSec",
+  "sponsorDurationSec",
+  "sponsorStartSec",
+  "sponsorEndSec",
+  "sponsorScale",
+  "sponsorMuteAudio",
+  "sponsorVolume",
+  "enableVideoAds",
+  "videoAdUrl",
+  "videoAdPath",
+  "videoAdName",
+  "videoAdDuration",
+  "videoAdHasAudio",
+  "videoAdPlacement",
+  "videoAdVolume",
+  "videoAdApplyTo",
+]);
+
 const DEFAULT_GLOBAL_VIDEO_EDIT_SETTINGS = Object.freeze({
   enableMirrorFlip: false,
   zoomScale: 1.0,
@@ -770,6 +826,59 @@ function normalizeVideoEditSettings(input, fallback = DEFAULT_GLOBAL_VIDEO_EDIT_
   };
 }
 
+function parseExplicitBoolean(rawVal) {
+  if (typeof rawVal === "boolean") return rawVal;
+  if (typeof rawVal === "number") return rawVal !== 0;
+  if (typeof rawVal === "string") {
+    const norm = rawVal.trim().toLowerCase();
+    if (!norm || norm === "false" || norm === "0" || norm === "no" || norm === "off") return false;
+    if (norm === "true" || norm === "1" || norm === "yes" || norm === "on") return true;
+  }
+  return Boolean(rawVal);
+}
+
+function normalizeScopedExportKeyValue(key, rawVal) {
+  if (rawVal === undefined) return undefined;
+  if (SCOPED_EXPORT_BOOLEAN_KEYS.has(key)) {
+    return parseExplicitBoolean(rawVal);
+  }
+  if (SCOPED_EXPORT_NUMBER_KEYS.has(key)) {
+    if (rawVal === null || rawVal === "") return null;
+    const n = Number(rawVal);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (rawVal === null) return null;
+  return String(rawVal);
+}
+
+function extractScopedExportSettings(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  const out = {};
+  const srcExp = obj.exportVideo && typeof obj.exportVideo === "object" && !Array.isArray(obj.exportVideo)
+    ? obj.exportVideo
+    : null;
+  for (const key of SCOPED_EXPORT_SETTING_KEYS) {
+    const rawVal = Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined
+      ? obj[key]
+      : (srcExp && Object.prototype.hasOwnProperty.call(srcExp, key) && srcExp[key] !== undefined ? srcExp[key] : undefined);
+    if (rawVal !== undefined) {
+      out[key] = normalizeScopedExportKeyValue(key, rawVal);
+    }
+  }
+  return out;
+}
+
+function normalizeScopedVideoEditSettings(input, fallback = DEFAULT_GLOBAL_VIDEO_EDIT_SETTINGS) {
+  const youtubeBase = normalizeVideoEditSettings(input, fallback);
+  const fallbackExport = extractScopedExportSettings(fallback);
+  const inputExport = extractScopedExportSettings(input);
+  return {
+    ...youtubeBase,
+    ...fallbackExport,
+    ...inputExport,
+  };
+}
+
 function areVideoEditSettingsEqual(a, b) {
   const normA = normalizeVideoEditSettings(a);
   const normB = normalizeVideoEditSettings(b);
@@ -779,6 +888,19 @@ function areVideoEditSettingsEqual(a, b) {
     normA.enableColorGrade === normB.enableColorGrade &&
     normA.youtubeSafeAudio === normB.youtubeSafeAudio
   );
+}
+
+function areScopedVideoEditSettingsEqual(a, b) {
+  if (!areVideoEditSettingsEqual(a, b)) return false;
+  const expA = extractScopedExportSettings(a);
+  const expB = extractScopedExportSettings(b);
+  const keys = new Set([...Object.keys(expA), ...Object.keys(expB)]);
+  for (const key of keys) {
+    const valA = expA[key] !== undefined ? expA[key] : (key === "burnSubtitles" ? true : undefined);
+    const valB = expB[key] !== undefined ? expB[key] : (key === "burnSubtitles" ? true : undefined);
+    if (valA !== valB) return false;
+  }
+  return true;
 }
 
 function extractVideoEditSettings(obj) {
@@ -813,7 +935,7 @@ function readGlobalVideoEditSettings(storagePath = getDefaultVideoEditStoragePat
     }
     return {
       initialized: true,
-      settings: normalizeVideoEditSettings(payload),
+      settings: normalizeScopedVideoEditSettings(payload),
       updatedAt: Number(parsed?.updatedAt) || 0,
     };
   } catch (_) {
@@ -828,7 +950,7 @@ function readGlobalVideoEditSettings(storagePath = getDefaultVideoEditStoragePat
 function writeGlobalVideoEditSettings(input, options = {}) {
   const storagePath = options.storagePath || getDefaultVideoEditStoragePath();
   const existing = readGlobalVideoEditSettings(storagePath);
-  const normalized = normalizeVideoEditSettings(input, existing.settings || DEFAULT_GLOBAL_VIDEO_EDIT_SETTINGS);
+  const normalized = normalizeScopedVideoEditSettings(input, existing.settings || DEFAULT_GLOBAL_VIDEO_EDIT_SETTINGS);
   const incomingUpdatedAt = Number(options.updatedAt) || Date.now();
   if (existing.initialized && existing.updatedAt > incomingUpdatedAt) {
     return existing;
@@ -864,6 +986,7 @@ module.exports = {
   BANNER_SETTING_KEYS,
   CUSTOMIZE_SETTING_KEYS,
   VIDEO_EDIT_SETTING_KEYS,
+  SCOPED_EXPORT_SETTING_KEYS,
   DEFAULT_GLOBAL_LOGO_SETTINGS,
   DEFAULT_GLOBAL_MASK_SETTINGS,
   DEFAULT_GLOBAL_BANNER_SETTINGS,
@@ -876,8 +999,11 @@ module.exports = {
   normalizeGlobalBannerSettings,
   normalizeGlobalCustomizeSettings,
   normalizeVideoEditSettings,
+  normalizeScopedVideoEditSettings,
   areVideoEditSettingsEqual,
+  areScopedVideoEditSettingsEqual,
   extractVideoEditSettings,
+  extractScopedExportSettings,
   stripLogoSettingsFromObject,
   stripCustomizeSettingsFromObject,
   readGlobalLogoSettings,

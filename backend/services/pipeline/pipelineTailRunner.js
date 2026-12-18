@@ -334,6 +334,7 @@ async function finalizeOcrOnlySrtPipeline({
   autoDeduplicate = undefined,
   existingSegmentsOverride = null,
   pipelinePerformance = null,
+  step1Timing = null,
   report,
 }) {
   const isFillMissing = Boolean(fillMissing);
@@ -384,7 +385,7 @@ async function finalizeOcrOnlySrtPipeline({
       durationSec,
       totalTimeMs,
       ...(totalChunks != null ? { totalChunks } : {}),
-      step1Timing,
+      ...(step1Timing ? { step1Timing } : {}),
       completedAt: Date.now(),
       ...(fillMissingReport ? { fillMissingReport } : {}),
       ...(pipelinePerformance ? { pipelinePerformance } : {}),
@@ -771,7 +772,7 @@ async function finalizeStages6To10AndPersist({
       durationSec,
       totalTimeMs,
       ...(totalChunks != null ? { totalChunks } : {}),
-      step1Timing,
+      ...(step1Timing ? { step1Timing } : {}),
       completedAt: Date.now(),
       assSubtitlePath: exportPrep.assSubtitlePath,
       srtSubtitlePath: exportPrep.srtSubtitlePath,

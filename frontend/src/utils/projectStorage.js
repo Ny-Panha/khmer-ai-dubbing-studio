@@ -28,6 +28,62 @@ export const VIDEO_EDIT_SETTING_KEYS = Object.freeze([
   'youtubeSafeAudio',
 ]);
 
+const SCOPED_EXPORT_BOOLEAN_KEYS = new Set([
+  'burnSubtitles',
+  'enableSponsor',
+  'sponsorChromaKey',
+  'sponsorMuteAudio',
+  'enableVideoAds',
+  'videoAdHasAudio',
+]);
+
+const SCOPED_EXPORT_NUMBER_KEYS = new Set([
+  'sponsorChromaSimilarity',
+  'sponsorXPercent',
+  'sponsorYPercent',
+  'sponsorIntervalSec',
+  'sponsorDurationSec',
+  'sponsorStartSec',
+  'sponsorEndSec',
+  'sponsorScale',
+  'sponsorVolume',
+  'videoAdDuration',
+  'videoAdVolume',
+]);
+
+export const SCOPED_EXPORT_SETTING_KEYS = Object.freeze([
+  'burnSubtitles',
+  'subtitleStyle',
+  'subtitleColor',
+  'subtitleSize',
+  'verticalStyle',
+  'enableSponsor',
+  'sponsorVideoUrl',
+  'sponsorVideoPath',
+  'sponsorChromaKey',
+  'sponsorChromaSimilarity',
+  'sponsorPosition',
+  'sponsorXPercent',
+  'sponsorYPercent',
+  'sponsorTimingMode',
+  'sponsorIntervalSec',
+  'sponsorDurationSec',
+  'sponsorStartSec',
+  'sponsorEndSec',
+  'sponsorScale',
+  'sponsorMuteAudio',
+  'sponsorVolume',
+  'enableVideoAds',
+  'videoAdUrl',
+  'videoAdPath',
+  'videoAdName',
+  'videoAdDuration',
+  'videoAdHasAudio',
+  'videoAdPlacement',
+  'videoAdVolume',
+  'videoAdApplyTo',
+]);
+
 export const VALID_VIDEO_EDIT_SCOPES = Object.freeze(['episode', 'folder', 'global']);
 
 export const DEFAULT_VIDEO_EDIT_SETTINGS = Object.freeze({
@@ -41,8 +97,8 @@ export const DEFAULT_VOICE_SETTINGS = {
   voiceId: 'km-KH-PisethNeural',
   speed: 'normal',
   previewText: 'សួស្តី! នេះជាសំឡេងខ្មែរ AI សម្រាប់បញ្ចូលសំឡេងរឿងភាគ',
-  bgVolume: 0.40,
-  duckingVolume: 0.40,
+  bgVolume: 0.15,
+  duckingVolume: 0.15,
   khmerVolume: 1.3,
   enableDemucs: true,
   burnSubtitles: true,
@@ -98,8 +154,73 @@ export const STICKY_CUSTOMIZE_SETTING_KEYS = Object.freeze([
   'marqueeTextColor', 'antiTheftSize', 'antiTheftHeight', 'antiTheftBottomPercent', 'antiTheftBgStyle', 'antiTheftBlur',
   'enableWatermark', 'watermarkText', 'watermarkPosition', 'watermarkColor',
   'enableCustomBgm', 'customBgmUrl', 'customBgmPath', 'customBgmName', 'customBgmDuration',
-  'duckingVolume', 'khmerVolume',
+  'bgVolume', 'duckingVolume', 'khmerVolume',
 ]);
+
+export function stripDerivedVoiceSettingGroups(settings) {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return settings;
+  const {
+    audioMix: _rawAudioMix,
+    ttsDefaults: _rawTtsDefaults,
+    exportVideo: _rawExportVideo,
+    cleanBgm: _rawCleanBgm,
+    ...flatRest
+  } = settings;
+  return Object.keys(flatRest).length > 0 ? flatRest : settings;
+}
+
+export function extractVideoEditSettings(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const out = {};
+  for (const key of VIDEO_EDIT_SETTING_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined) {
+      out[key] = obj[key];
+    }
+  }
+  return out;
+}
+
+function parseExplicitBoolean(rawVal) {
+  if (typeof rawVal === 'boolean') return rawVal;
+  if (typeof rawVal === 'number') return rawVal !== 0;
+  if (typeof rawVal === 'string') {
+    const norm = rawVal.trim().toLowerCase();
+    if (!norm || norm === 'false' || norm === '0' || norm === 'no' || norm === 'off') return false;
+    if (norm === 'true' || norm === '1' || norm === 'yes' || norm === 'on') return true;
+  }
+  return Boolean(rawVal);
+}
+
+function normalizeScopedExportKeyValue(key, rawVal) {
+  if (rawVal === undefined) return undefined;
+  if (SCOPED_EXPORT_BOOLEAN_KEYS.has(key)) {
+    return parseExplicitBoolean(rawVal);
+  }
+  if (SCOPED_EXPORT_NUMBER_KEYS.has(key)) {
+    if (rawVal === null || rawVal === '') return null;
+    const n = Number(rawVal);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (rawVal === null) return null;
+  return String(rawVal);
+}
+
+export function extractScopedExportSettings(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const out = {};
+  const srcExp = obj.exportVideo && typeof obj.exportVideo === 'object' && !Array.isArray(obj.exportVideo)
+    ? obj.exportVideo
+    : null;
+  for (const key of SCOPED_EXPORT_SETTING_KEYS) {
+    const rawVal = Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined
+      ? obj[key]
+      : (srcExp && Object.prototype.hasOwnProperty.call(srcExp, key) && srcExp[key] !== undefined ? srcExp[key] : undefined);
+    if (rawVal !== undefined) {
+      out[key] = normalizeScopedExportKeyValue(key, rawVal);
+    }
+  }
+  return out;
+}
 
 export function normalizeVideoEditSettings(input, fallback = DEFAULT_VIDEO_EDIT_SETTINGS) {
   const base = fallback && typeof fallback === 'object' ? fallback : DEFAULT_VIDEO_EDIT_SETTINGS;
@@ -119,6 +240,17 @@ export function normalizeVideoEditSettings(input, fallback = DEFAULT_VIDEO_EDIT_
   };
 }
 
+export function normalizeScopedVideoEditSettings(input, fallback = DEFAULT_VIDEO_EDIT_SETTINGS) {
+  const youtubeBase = normalizeVideoEditSettings(input, fallback);
+  const fallbackExport = extractScopedExportSettings(fallback);
+  const inputExport = extractScopedExportSettings(input);
+  return {
+    ...youtubeBase,
+    ...fallbackExport,
+    ...inputExport,
+  };
+}
+
 export function areVideoEditSettingsEqual(a, b) {
   const normA = normalizeVideoEditSettings(a);
   const normB = normalizeVideoEditSettings(b);
@@ -128,6 +260,19 @@ export function areVideoEditSettingsEqual(a, b) {
     normA.enableColorGrade === normB.enableColorGrade &&
     normA.youtubeSafeAudio === normB.youtubeSafeAudio
   );
+}
+
+export function areScopedVideoEditSettingsEqual(a, b) {
+  if (!areVideoEditSettingsEqual(a, b)) return false;
+  const expA = extractScopedExportSettings(a);
+  const expB = extractScopedExportSettings(b);
+  const keys = new Set([...Object.keys(expA), ...Object.keys(expB)]);
+  for (const key of keys) {
+    const valA = expA[key] !== undefined ? expA[key] : (key === 'burnSubtitles' ? true : undefined);
+    const valB = expB[key] !== undefined ? expB[key] : (key === 'burnSubtitles' ? true : undefined);
+    if (valA !== valB) return false;
+  }
+  return true;
 }
 
 export function isRenderedYoutubeTransformMismatch(renderedVideo, activeSettings = null) {
@@ -172,7 +317,7 @@ export function loadGlobalVideoEditSettingsRecord() {
     }
     return {
       initialized: true,
-      settings: normalizeVideoEditSettings(payload),
+      settings: normalizeScopedVideoEditSettings(payload),
       updatedAt: Number(parsed?.updatedAt) || 0,
     };
   } catch {
@@ -182,7 +327,7 @@ export function loadGlobalVideoEditSettingsRecord() {
 
 export function saveGlobalVideoEditSettings(settings, { updatedAt = Date.now() } = {}) {
   const existing = loadGlobalVideoEditSettingsRecord();
-  const normalized = normalizeVideoEditSettings(settings, existing.settings);
+  const normalized = normalizeScopedVideoEditSettings(settings, existing.settings);
   const ts = Math.max(Number(updatedAt) || Date.now(), Number(existing.updatedAt || 0));
   try {
     if (typeof localStorage !== 'undefined') {
@@ -199,6 +344,10 @@ export function resolveEffectiveVideoEditSettings({
   episode = null,
   series = null,
 } = {}) {
+  const globalRec = loadGlobalVideoEditSettingsRecord();
+  const globalVe = globalRec.initialized ? globalRec.settings : null;
+  const globalAt = Number(globalRec.updatedAt || 0);
+
   const folderVe = series?.videoEditSettings && typeof series.videoEditSettings === 'object'
     ? series.videoEditSettings
     : null;
@@ -209,14 +358,20 @@ export function resolveEffectiveVideoEditSettings({
     : null;
   const epAt = Number(epVe?.updatedAt || 0);
 
-  if (epVe && epVe.scope === 'episode' && epAt >= folderAt) {
-    return normalizeVideoEditSettings(epVe);
+  if (epVe && epVe.scope === 'episode' && epAt >= folderAt && epAt >= globalAt) {
+    const lowerBase = folderVe && folderAt >= globalAt
+      ? normalizeScopedVideoEditSettings(folderVe, globalVe)
+      : normalizeScopedVideoEditSettings(globalVe);
+    return normalizeScopedVideoEditSettings(epVe, lowerBase);
   }
-  if (folderVe) {
-    return normalizeVideoEditSettings(folderVe);
+  if (folderVe && folderAt >= globalAt) {
+    return normalizeScopedVideoEditSettings(folderVe, globalVe);
+  }
+  if (globalVe && globalAt > 0) {
+    return normalizeScopedVideoEditSettings(globalVe);
   }
   if (epVe) {
-    return normalizeVideoEditSettings(epVe);
+    return normalizeScopedVideoEditSettings(epVe);
   }
   return { ...DEFAULT_VIDEO_EDIT_SETTINGS };
 }
@@ -230,25 +385,36 @@ export function applyVideoEditSettingsToSeriesList(seriesList, {
 } = {}) {
   if (!Array.isArray(seriesList)) return [];
   const normScope = VALID_VIDEO_EDIT_SCOPES.includes(scope) ? scope : 'folder';
-  const normalizedEdit = normalizeVideoEditSettings(settings);
   const ts = Number(updatedAt) || Date.now();
-  const scopedRecord = { ...normalizedEdit, updatedAt: ts };
+  const targetSeriesObj = seriesList.find((s) => s && String(s.id) === String(seriesId)) || null;
+  const globalFallback = normScope === 'global'
+    ? (loadGlobalVideoEditSettingsRecord().initialized ? loadGlobalVideoEditSettingsRecord().settings : null)
+    : targetSeriesObj?.videoEditSettings;
+  const normalizedScopeEdit = normalizeScopedVideoEditSettings(settings, globalFallback);
+  const scopedRecord = { ...normalizedScopeEdit, updatedAt: ts };
 
   const patchEpisode = (ep, epScope) => {
     const prevEffective = ep.videoEditSettings
-      ? normalizeVideoEditSettings(ep.videoEditSettings)
-      : (ep.voiceSettings ? normalizeVideoEditSettings(ep.voiceSettings) : { ...DEFAULT_VIDEO_EDIT_SETTINGS });
-    const changed = !areVideoEditSettingsEqual(prevEffective, normalizedEdit);
-    const rvMismatch = isRenderedYoutubeTransformMismatch(ep.renderedVideo, normalizedEdit);
+      ? normalizeScopedVideoEditSettings(ep.videoEditSettings, ep.voiceSettings)
+      : (ep.voiceSettings ? normalizeScopedVideoEditSettings(ep.voiceSettings) : { ...DEFAULT_VIDEO_EDIT_SETTINGS });
+    const existingEpExport = extractScopedExportSettings(ep.videoEditSettings || ep.voiceSettings);
+    const incomingExport = extractScopedExportSettings(normalizedScopeEdit);
+    const mergedEpEdit = {
+      ...normalizeVideoEditSettings(normalizedScopeEdit),
+      ...existingEpExport,
+      ...incomingExport,
+    };
+    const changed = !areScopedVideoEditSettingsEqual(prevEffective, mergedEpEdit);
+    const rvMismatch = isRenderedYoutubeTransformMismatch(ep.renderedVideo, mergedEpEdit);
     const invalidateRender = changed || rvMismatch;
     const prevRenderedAt = Number(ep.renderedVideo?.renderedAt || 0);
-    const nextVoice = stripLogoSettings({
+    const nextVoice = stripDerivedVoiceSettingGroups(stripLogoSettings({
       ...(ep.voiceSettings && typeof ep.voiceSettings === 'object' ? ep.voiceSettings : {}),
-      ...normalizedEdit,
-    });
+      ...mergedEpEdit,
+    }));
     const nextEp = {
       ...ep,
-      videoEditSettings: { ...normalizedEdit, updatedAt: ts, scope: epScope },
+      videoEditSettings: { ...mergedEpEdit, updatedAt: ts, scope: epScope },
       voiceSettings: nextVoice,
       lastModified: Math.max(ts, Number(ep.lastModified || 0) + 1),
     };
@@ -390,16 +556,16 @@ export function resolveStickyVoiceSettings({
   const safeGlobal = savedGlobalSettings && typeof savedGlobalSettings === 'object' && !Array.isArray(savedGlobalSettings)
     ? savedGlobalSettings
     : null;
-  const base = stripLogoSettings({
+  const base = stripDerivedVoiceSettingGroups(stripLogoSettings({
     ...DEFAULT_VOICE_SETTINGS,
     ...safePrev,
-  });
+  }));
   const stickyRatio =
     sanitizeAspectRatio(base.aspectRatio) ||
     sanitizeAspectRatio(safeGlobal?.aspectRatio) ||
     null;
   const epClean = episodeVoiceSettings && typeof episodeVoiceSettings === 'object' && !Array.isArray(episodeVoiceSettings)
-    ? stripLogoSettings({ ...episodeVoiceSettings })
+    ? stripDerivedVoiceSettingGroups(stripLogoSettings({ ...episodeVoiceSettings }))
     : {};
   delete epClean.aspectRatio;
   // Current global Customize values win across episode switches. Only explicitly
@@ -410,11 +576,33 @@ export function resolveStickyVoiceSettings({
       stickyCustomize[key] = safeGlobal[key];
     }
   }
-  const effectiveVideoEdit = resolvedVideoEditSettings
-    ? normalizeVideoEditSettings(resolvedVideoEditSettings)
+  const stickyBgVol =
+    stickyCustomize.bgVolume !== undefined
+      ? stickyCustomize.bgVolume
+      : stickyCustomize.duckingVolume;
+  if (stickyBgVol !== undefined) {
+    stickyCustomize.bgVolume = stickyBgVol;
+    stickyCustomize.duckingVolume = stickyBgVol;
+  }
+  const hasResolvedVe = Boolean(resolvedVideoEditSettings && typeof resolvedVideoEditSettings === 'object');
+  const effectiveVideoEdit = hasResolvedVe
+    ? normalizeScopedVideoEditSettings(resolvedVideoEditSettings)
     : {};
+  const scopedExportDefaults = {};
+  if (hasResolvedVe) {
+    for (const key of SCOPED_EXPORT_SETTING_KEYS) {
+      if (
+        !Object.prototype.hasOwnProperty.call(epClean, key) &&
+        !Object.prototype.hasOwnProperty.call(effectiveVideoEdit, key) &&
+        Object.prototype.hasOwnProperty.call(DEFAULT_VOICE_SETTINGS, key)
+      ) {
+        scopedExportDefaults[key] = DEFAULT_VOICE_SETTINGS[key];
+      }
+    }
+  }
   return {
     ...base,
+    ...scopedExportDefaults,
     ...epClean,
     ...stickyCustomize,
     ...effectiveVideoEdit,
@@ -469,23 +657,8 @@ export function saveVoiceSettings(settings) {
     // Strip stale derived nested mirrors when top-level flat UI keys are present,
     // so flat UI updates (aspectRatio, bgVolume, khmerVolume, voiceId, zoomScale, etc.)
     // are never reverted by older audioMix/ttsDefaults/exportVideo/cleanBgm snapshots.
-    const {
-      audioMix: rawAudioMix,
-      ttsDefaults: rawTtsDefaults,
-      exportVideo: rawExportVideo,
-      cleanBgm: rawCleanBgm,
-      ...flatRest
-    } = settings;
-    const hasFlatKeys = Object.keys(flatRest).length > 0;
-    const baseSettings = hasFlatKeys
-      ? flatRest
-      : {
-          ...(rawAudioMix ? { audioMix: rawAudioMix } : {}),
-          ...(rawTtsDefaults ? { ttsDefaults: rawTtsDefaults } : {}),
-          ...(rawExportVideo ? { exportVideo: rawExportVideo } : {}),
-          ...(rawCleanBgm ? { cleanBgm: rawCleanBgm } : {}),
-        };
-    const effectiveAspectRatio = settings.aspectRatio ?? rawExportVideo?.aspectRatio;
+    const baseSettings = stripDerivedVoiceSettingGroups(settings);
+    const effectiveAspectRatio = settings.aspectRatio ?? settings.exportVideo?.aspectRatio;
     const normalized = normalizeVoiceSettings(
       stripLogoSettings({
         ...baseSettings,
@@ -870,6 +1043,7 @@ export function loadSeriesList() {
       if (Array.isArray(parsed) && parsed.length > 0) {
         cachedRawSeriesString = raw;
         cachedSeriesList = sanitizeAndHealSeriesList(parsed);
+        cachedRawSeriesString = localStorage.getItem(STORAGE_SERIES_LIST_KEY) || cachedRawSeriesString;
         return cachedSeriesList;
       }
     }
@@ -1378,11 +1552,91 @@ function createStorageOptimizedSeriesList(seriesList) {
   });
 }
 
+let pendingSeriesListToSave = null;
+let pendingSeriesSaveTimer = null;
+let pendingSeriesSaveIdleId = null;
+let seriesSaveLifecycleAttached = false;
+
+function cancelPendingSeriesListSave() {
+  if (pendingSeriesSaveTimer !== null) {
+    clearTimeout(pendingSeriesSaveTimer);
+    pendingSeriesSaveTimer = null;
+  }
+  if (pendingSeriesSaveIdleId !== null && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+    try { window.cancelIdleCallback(pendingSeriesSaveIdleId); } catch (_) {}
+    pendingSeriesSaveIdleId = null;
+  }
+}
+
+export function flushPendingSeriesListSave() {
+  cancelPendingSeriesListSave();
+  const list = pendingSeriesListToSave;
+  pendingSeriesListToSave = null;
+  if (Array.isArray(list)) {
+    saveSeriesList(list);
+  }
+}
+
+function ensureSeriesSaveLifecycleListeners() {
+  if (seriesSaveLifecycleAttached || typeof window === 'undefined') return;
+  seriesSaveLifecycleAttached = true;
+  const flushNow = () => {
+    try { flushPendingSeriesListSave(); } catch (_) {}
+  };
+  window.addEventListener('beforeunload', flushNow);
+  window.addEventListener('pagehide', flushNow);
+  window.addEventListener('timeline-playback-paused', flushNow);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) flushNow();
+    });
+  }
+}
+
+/**
+ * Debounced, playback-aware saveSeriesList so background episode patches (Voice / Step 4)
+ * never run synchronous JSON.stringify + localStorage.setItem on the main thread during video playback.
+ */
+export function scheduleSaveSeriesList(seriesList, { delayMs = 1000 } = {}) {
+  if (!Array.isArray(seriesList)) return;
+  if (typeof window === 'undefined') {
+    saveSeriesList(seriesList);
+    return;
+  }
+  ensureSeriesSaveLifecycleListeners();
+  pendingSeriesListToSave = seriesList;
+  cancelPendingSeriesListSave();
+
+  const runWhenSafe = () => {
+    pendingSeriesSaveTimer = null;
+    if (!pendingSeriesListToSave) return;
+    if (window.__timelineIsPlaying) {
+      pendingSeriesSaveTimer = setTimeout(runWhenSafe, 1200);
+      return;
+    }
+    if (typeof window.requestIdleCallback === 'function') {
+      pendingSeriesSaveIdleId = window.requestIdleCallback(
+        () => {
+          pendingSeriesSaveIdleId = null;
+          flushPendingSeriesListSave();
+        },
+        { timeout: 1500 }
+      );
+    } else {
+      flushPendingSeriesListSave();
+    }
+  };
+
+  pendingSeriesSaveTimer = setTimeout(runWhenSafe, Math.max(50, Number(delayMs) || 1000));
+}
+
 /**
  * Save series list to localStorage with quota-safety and automatic payload trimming
  */
 export function saveSeriesList(seriesList) {
   if (!Array.isArray(seriesList)) return;
+  cancelPendingSeriesListSave();
+  pendingSeriesListToSave = null;
   try {
     const optimized = createStorageOptimizedSeriesList(seriesList);
     const serialized = JSON.stringify(optimized);
@@ -1395,9 +1649,9 @@ export function saveSeriesList(seriesList) {
       throw quotaErr;
     }
     localStorage.setItem(STORAGE_SERIES_LIST_KEY, serialized);
-    cachedRawSeriesString = serialized;
     // Keep unstripped segments in memory so >250-segment episodes never lose segments on subsequent metadata saves
     cachedSeriesList = sanitizeAndHealSeriesList(seriesList);
+    cachedRawSeriesString = localStorage.getItem(STORAGE_SERIES_LIST_KEY) || serialized;
   } catch (err) {
     if (err.name === 'QuotaExceededError' || err.code === 22 || err.number === -2147024882) {
       console.warn('[Storage] Applying compact summary save to avoid QuotaExceededError...');
@@ -1458,8 +1712,8 @@ export function saveSeriesList(seriesList) {
         }));
         const serializedUltra = JSON.stringify(ultraCompact);
         localStorage.setItem(STORAGE_SERIES_LIST_KEY, serializedUltra);
-        cachedRawSeriesString = serializedUltra;
         cachedSeriesList = sanitizeAndHealSeriesList(seriesList);
+        cachedRawSeriesString = localStorage.getItem(STORAGE_SERIES_LIST_KEY) || serializedUltra;
         console.log('[Storage] ✅ Ultra-compact series list saved cleanly to localStorage.');
       } catch (_innerErr) {
         console.warn('[Storage] Could not write to localStorage; server truth is safely active on disk.');
@@ -2285,10 +2539,10 @@ export function saveEpisodeState(seriesId, episodeId, stateData, options = {}) {
       ? stateData.voiceSettings
       : prevEp.voiceSettings;
     const sanitizedVoiceSettings = rawVoiceSettings && typeof rawVoiceSettings === 'object' && !Array.isArray(rawVoiceSettings)
-      ? stripLogoSettings({ ...rawVoiceSettings, aspectRatio: sanitizeAspectRatio(rawVoiceSettings.aspectRatio) })
-      : (rawVoiceSettings === null ? null : stripLogoSettings(prevEp.voiceSettings) || null);
+      ? stripDerivedVoiceSettingGroups(stripLogoSettings({ ...rawVoiceSettings, aspectRatio: sanitizeAspectRatio(rawVoiceSettings.aspectRatio) }))
+      : (rawVoiceSettings === null ? null : stripDerivedVoiceSettingGroups(stripLogoSettings(prevEp.voiceSettings)) || null);
     if (mergedVideoEditSettings && prevVeAt > incVeAt && sanitizedVoiceSettings && typeof sanitizedVoiceSettings === 'object') {
-      Object.assign(sanitizedVoiceSettings, normalizeVideoEditSettings(mergedVideoEditSettings));
+      Object.assign(sanitizedVoiceSettings, normalizeScopedVideoEditSettings(mergedVideoEditSettings));
     }
 
     const updatedEp = {
@@ -2452,12 +2706,15 @@ export function addNewEpisodeToSeries(seriesId, customTitle = null) {
   const nextNum = getNextAvailableEpisodeNumber(existing);
   const safeTitle = (typeof customTitle === 'string' && customTitle.trim()) ? customTitle.trim() : null;
   const newEp = createDefaultEpisode(nextNum, safeTitle || `ភាគទី ${nextNum} (EP${nextNum})`, null, existing);
-  if (series.videoEditSettings) {
-    const inheritedVe = normalizeVideoEditSettings(series.videoEditSettings);
+  const globalRec = loadGlobalVideoEditSettingsRecord();
+  const folderAt = Number(series.videoEditSettings?.updatedAt || 0);
+  const globalAt = globalRec.initialized ? Number(globalRec.updatedAt || 0) : 0;
+  if (series.videoEditSettings || globalRec.initialized) {
+    const inheritedVe = resolveEffectiveVideoEditSettings({ episode: null, series });
     newEp.videoEditSettings = {
       ...inheritedVe,
-      updatedAt: Number(series.videoEditSettings?.updatedAt || Date.now()),
-      scope: 'folder',
+      updatedAt: Math.max(folderAt, globalAt, Date.now()),
+      scope: series.videoEditSettings && folderAt >= globalAt ? 'folder' : 'global',
     };
     newEp.voiceSettings = {
       ...inheritedVe,

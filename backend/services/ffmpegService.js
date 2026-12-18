@@ -223,6 +223,8 @@ async function renderDubbedVideoWithDucking(options = {}) {
   const soundMode = options.soundMode || "ducking";
   const bgVolume = getCanonicalBgVolume(options, 0.15);
   const khmerVolume = getCanonicalKhmerVolume(options, 1.3);
+  // Exported videos honor the selected BGM slider uniformly across speech and gaps.
+  const exactBgVolume = options.exactBgVolume === true;
   const burnSubtitles = options.burnSubtitles !== false;
   const subtitleOptions = options.subtitleOptions || (options.subtitlePath ? { assSubtitlePath: options.subtitlePath } : {});
   const subtitleStyle = subtitleOptions?.subtitleStyle || options?.subtitleStyle || "banner";
@@ -398,6 +400,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
         cleanBgmMode: effectiveCleanBgmMode,
         isSeparatedStem,
         isCustomBgm: hasCustomBgm,
+        exactBgVolume,
         videoClips: validClips,
       });
       const safeBgVol = mixPolicy.safeBgVol;
@@ -504,7 +507,9 @@ async function renderDubbedVideoWithDucking(options = {}) {
         if (options.enableDemucs && !youtubeSafeAudio && soundMode !== "replace" && safeBgVol > 0.01) {
           throw new Error("AI Vocal Separation (Demucs) stem is missing. Rendering cancelled to prevent original Chinese dialogue leak.");
         }
-        const rawBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(2.0, Number((bgVolume * 1.5).toFixed(2)));
+        const rawBgNormal = exactBgVolume
+          ? bgVolume
+          : (bgVolume <= 0.05 ? bgVolume : Math.min(2.0, Number((bgVolume * 1.4).toFixed(3))));
         const duckFilter = buildDynamicDuckingFilter(spokenSegmentsForDucking, bgVolume, rawBgNormal, validClips);
         if (soundMode === "replace" || bgVolume <= 0.01 || youtubeSafeAudio) {
           if (youtubeSafeAudio) {
@@ -655,7 +660,9 @@ async function renderDubbedVideoWithDucking(options = {}) {
           `[muted_bg][khmer_bus]amix=inputs=2:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
         );
       } else {
-        const effectiveBgNormal = bgVolume <= 0.05 ? bgVolume : Math.min(2.0, Number((bgVolume * 1.5).toFixed(2)));
+        const effectiveBgNormal = exactBgVolume
+          ? bgVolume
+          : (bgVolume <= 0.05 ? bgVolume : Math.min(2.0, Number((bgVolume * 1.4).toFixed(3))));
         const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, effectiveBgNormal);
         const preFilter = fightSfxOnly
           ? `${buildFightSfxAudioFilter()},`

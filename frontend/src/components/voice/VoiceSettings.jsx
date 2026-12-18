@@ -12,14 +12,13 @@ import {
 } from '../../utils/voiceCacheUtils';
 import { isSegmentAutoFitted } from '../../hooks/audio-dubbing/voiceSwitchMetadata.js';
 import { createInnerThoughtEffectChain } from '../../utils/webAudioScheduler';
-import {
-  getSegmentRelativePlaybackRate,
-  getSegmentRelativePlaybackRateForSegment,
-} from '../../utils/audioSyncUtils';
+import { getSegmentRelativePlaybackRate } from '../../utils/audioSyncUtils';
 import AudioDuckingPanel from './AudioDuckingPanel';
 import ExportSettingsPanel from './ExportSettingsPanel';
 import { resolveEpisodeBgmForPreset } from '../dashboard/geminiRouteHelpers';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
+import { getCanonicalBgVolume, getCanonicalKhmerVolume } from '../../utils/canonicalSchemas';
+import { stripDerivedVoiceSettingGroups } from '../../utils/projectStorage';
 import { DubbingStepButton } from '../../features/dubbing-runner';
 import './VoiceSettings.css';
 
@@ -645,19 +644,6 @@ export default function VoiceSettings({
         if (isCurrentRequest()) {
           setRegenStatusMap((prev) => ({ ...prev, [segKey]: result ? 'ready' : 'error' }));
         }
-        if (wasPlaying && result?.audioUrl && isCurrentRequest()) {
-          const playbackSegment = {
-            ...seg,
-            ...result,
-            userCustomSpeed: result.userCustomSpeed ?? seg?.userCustomSpeed,
-          };
-          playSegmentAudio(
-            result.audioUrl,
-            segIdOrIndex,
-            false,
-            getSegmentRelativePlaybackRateForSegment(playbackSegment)
-          );
-        }
         return result;
       } catch (error) {
         if (isCurrentRequest()) {
@@ -666,7 +652,7 @@ export default function VoiceSettings({
         throw error;
       }
     }
-  }, [onUpdateSegmentVoice, selectedSegmentIndex, scriptData?.segments, settings?.speed, playingSegmentId, playSegmentAudio, regenScope]);
+  }, [onUpdateSegmentVoice, selectedSegmentIndex, scriptData?.segments, settings?.speed, playingSegmentId, regenScope]);
 
   const handleClipSpeedChange = useCallback((segIdOrIndex, newSpeed, targetIndex = null) => {
     if (!onUpdateSegmentSpeed) return;
@@ -756,10 +742,10 @@ export default function VoiceSettings({
     const isYtSafe = Boolean(cur.youtubeSafeAudio && !hasCustomLoop);
     const duckVal = duckOverride !== null && Number.isFinite(Number(duckOverride))
       ? Math.max(0, Math.min(2, Number(duckOverride)))
-      : (liveTestDuckRef.current !== null ? liveTestDuckRef.current : (cur.duckingVolume !== undefined ? Number(cur.duckingVolume) : 0.15));
+      : (liveTestDuckRef.current !== null ? liveTestDuckRef.current : getCanonicalBgVolume(cur, 0.15));
     const khmerVal = khmerOverride !== null && Number.isFinite(Number(khmerOverride))
       ? Math.max(0, Math.min(2.0, Number(khmerOverride)))
-      : (liveTestKhmerRef.current !== null ? liveTestKhmerRef.current : (cur.khmerVolume !== undefined ? Number(cur.khmerVolume) : 1.0));
+      : (liveTestKhmerRef.current !== null ? liveTestKhmerRef.current : getCanonicalKhmerVolume(cur, 1.3));
 
     if (voiceGainNodeRef.current) {
       try {
@@ -807,12 +793,19 @@ export default function VoiceSettings({
 
   const handleChange = (field, value) => {
     const patch = (field && typeof field === 'object' && !Array.isArray(field))
-      ? field
+      ? { ...field }
       : { [field]: value };
-    const nextSettings = {
+    const hasDuck = Object.prototype.hasOwnProperty.call(patch, 'duckingVolume');
+    const hasBg = Object.prototype.hasOwnProperty.call(patch, 'bgVolume');
+    if (hasDuck && !hasBg) {
+      patch.bgVolume = patch.duckingVolume;
+    } else if (hasBg && !hasDuck) {
+      patch.duckingVolume = patch.bgVolume;
+    }
+    const nextSettings = stripDerivedVoiceSettingGroups({
       ...(latestSettingsRef.current || {}),
       ...patch,
-    };
+    });
     latestSettingsRef.current = nextSettings;
     onUpdateSettings(nextSettings);
 
@@ -820,9 +813,9 @@ export default function VoiceSettings({
       liveTestKhmerRef.current = null;
       applyLiveTestVolumes(null, patch.khmerVolume);
     }
-    if (Object.prototype.hasOwnProperty.call(patch, 'duckingVolume') || Object.prototype.hasOwnProperty.call(patch, 'youtubeSafeAudio')) {
+    if (hasDuck || hasBg || Object.prototype.hasOwnProperty.call(patch, 'youtubeSafeAudio')) {
       liveTestDuckRef.current = null;
-      applyLiveTestVolumes(nextSettings.duckingVolume, null);
+      applyLiveTestVolumes(getCanonicalBgVolume(nextSettings, 0.15), null);
     }
   };
 
@@ -892,7 +885,7 @@ export default function VoiceSettings({
       voiceAudioRef.current = vAudio;
 
       const curSettings = latestSettingsRef.current || settings || {};
-      const khmerBoost = curSettings.khmerVolume !== undefined ? Number(curSettings.khmerVolume) : 1.0;
+      const khmerBoost = getCanonicalKhmerVolume(curSettings, 1.3);
       const hasCustomLoop = Boolean(curSettings.enableCustomBgm && curSettings.customBgmUrl);
       // Wire Web Audio GainNode so 20%–200% boost & real-time slider dragging actually work!
       let audioContext = null;
@@ -938,7 +931,7 @@ export default function VoiceSettings({
         : 0;
       const initialDuck = (curSettings.youtubeSafeAudio && !hasCustomLoop)
         ? 0
-        : (curSettings.duckingVolume !== undefined ? Number(curSettings.duckingVolume) : 0.15);
+        : getCanonicalBgVolume(curSettings, 0.15);
 
       if (bgUrl) {
         try {
@@ -956,7 +949,7 @@ export default function VoiceSettings({
             const liveCur = latestSettingsRef.current || {};
             const liveDuck = liveTestDuckRef.current !== null
               ? liveTestDuckRef.current
-              : (liveCur.duckingVolume !== undefined ? Number(liveCur.duckingVolume) : 0.15);
+              : getCanonicalBgVolume(liveCur, 0.15);
             const isSpeaking = matchedSeg || findIntervalAtTime(
               speakingIntervals,
               bgStartSec + vAudio.currentTime

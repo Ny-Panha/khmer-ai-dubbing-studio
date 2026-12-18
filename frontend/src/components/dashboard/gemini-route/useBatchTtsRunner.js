@@ -1,6 +1,8 @@
 import { resetEpisodeStateApi } from '../../../services/api';
+import { fetchInteractiveApi } from '../../../services/api/client';
 import { subscribeToStepProgress } from '../../../services/stepProgressStream';
 import { checkEpisodeHasScript, checkEpisodeHasAudioReady } from '../geminiRouteHelpers';
+import { sortEpisodesNumerically } from '../../../features/gemini-route/utils/batchStageSelection';
 import {
   firstTruthy,
   buildEpisodeSpeakerVoiceMap,
@@ -100,7 +102,7 @@ function resolveBatchTtsTargetEpisodes(episodes, episodesOverride, selectedEpIds
     targetEpisodes = unAudio.length > 0 ? unAudio : episodes.filter((ep) => checkEpisodeHasScript(ep));
     if (targetEpisodes.length > 0) setSelectedEpIds(new Set(targetEpisodes.map((e) => e.id)));
   }
-  return targetEpisodes;
+  return sortEpisodesNumerically(targetEpisodes);
 }
 
 export function useBatchTtsRunner({
@@ -325,7 +327,7 @@ export function useBatchTtsRunner({
     try {
       const targetSeriesId = (targetEp && targetEp.seriesId) || currentSeriesId;
       const targetEpisodeId = (targetEp && targetEp.id) || null;
-      const response = await fetch('/api/tts/kill', {
+      const response = await fetchInteractiveApi('/api/tts/kill', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ seriesId: targetSeriesId, episodeId: targetEpisodeId || undefined, all: false }),

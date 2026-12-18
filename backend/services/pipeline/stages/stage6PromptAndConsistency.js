@@ -1,7 +1,12 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { formatSecondsToTimecode } = require('../pipelineTypes');
+const {
+  formatSecondsToTimecode,
+  normalizeRelationshipType,
+  normalizePronounPair,
+  normalizeSceneRelationHint,
+} = require('../pipelineTypes');
 const { detectSpeakerGender, reconcileCharacterVoices } = require('../../../models/speakerRegistry');
 const { toAsciiPinyinSlug } = require('../../../utils/pinyinSpeakerUtils');
 const { TRANSLATION_CASCADE_MODELS, isFlashLiteModel } = require('../../geminiModelCatalog');
@@ -35,12 +40,22 @@ function getCueDurationBucket(durationSec = null) {
   return 'long';
 }
 
+function formatPronounPairCacheToken(pronounPair = null) {
+  const norm = normalizePronounPair(pronounPair);
+  if (!norm) return '';
+  return `${norm.self}/${norm.other}`.toLowerCase();
+}
+
 function getTranslationCacheKey(chineseSource, {
   seriesId = 'default',
   glossaryHash = '',
   mode = 'dialogue',
   speaker = '',
   voiceGender = '',
+  addresseeId = '',
+  addressee = '',
+  relationshipType = '',
+  pronounPair = null,
   prevContext = '',
   translationStyle = 'compact',
   durationSec = null,
@@ -53,6 +68,10 @@ function getTranslationCacheKey(chineseSource, {
   const sId = String(seriesId || 'default').trim();
   const spk = String(speaker || '').trim().toLowerCase();
   const gen = String(voiceGender || '').trim().toLowerCase();
+  const addrId = String(addresseeId || '').trim().toLowerCase();
+  const addr = String(addressee || '').trim().toLowerCase();
+  const rel = String(normalizeRelationshipType(relationshipType) || relationshipType || '').trim().toLowerCase();
+  const pronounToken = formatPronounPairCacheToken(pronounPair);
   const style = String(translationStyle || 'compact').trim().toLowerCase();
   const durBucket = getCueDurationBucket(durationSec);
   const prevNorm = String(prevContext || '')
@@ -62,7 +81,7 @@ function getTranslationCacheKey(chineseSource, {
     .substring(0, 32);
 
   return crypto.createHash('sha256')
-    .update(`${schemaVersion}__${norm}__${sId}__${glossaryHash}__${mode}__${style}__${durBucket}__${spk}__${gen}__${prevNorm}`)
+    .update(`${schemaVersion}__${norm}__${sId}__${glossaryHash}__${mode}__${style}__${durBucket}__${spk}__${gen}__${addrId}__${addr}__${rel}__${pronounToken}__${prevNorm}`)
     .digest('hex')
     .substring(0, 16);
 }
@@ -98,6 +117,10 @@ function setCachedTranslation(chineseSource, {
   khmerText,
   speaker,
   voiceGender,
+  addresseeId = null,
+  addressee = null,
+  relationshipType = null,
+  pronounPair = null,
   seriesId = 'default',
   glossaryHash = '',
   mode = 'dialogue',
@@ -107,12 +130,18 @@ function setCachedTranslation(chineseSource, {
   schemaVersion = KHMER_TRANSLATION_POLICY_VERSION,
 } = {}) {
   if (!chineseSource || !khmerText || isPlaceholderTranslationText(khmerText, chineseSource) || isSuspiciouslyShortKhmerTranslation(chineseSource, khmerText)) return;
+  const normRelType = normalizeRelationshipType(relationshipType);
+  const normPronounPair = normalizePronounPair(pronounPair);
   const key = getTranslationCacheKey(chineseSource, {
     seriesId,
     glossaryHash,
     mode,
     speaker,
     voiceGender,
+    addresseeId: addresseeId || '',
+    addressee: addressee || '',
+    relationshipType: normRelType || '',
+    pronounPair: normPronounPair,
     prevContext,
     translationStyle,
     durationSec,
@@ -128,6 +157,10 @@ function setCachedTranslation(chineseSource, {
       khmerText,
       speaker: speaker || 'តួអង្គ',
       voiceGender: voiceGender || 'unknown',
+      addresseeId: addresseeId || null,
+      addressee: addressee || null,
+      relationshipType: normRelType || null,
+      pronounPair: normPronounPair || null,
       prevContext: prevContext || '',
       seriesId,
       timestamp: Date.now(),
@@ -141,7 +174,7 @@ const STAGE6_EMERGENCY_LITE_FALLBACKS = ['gemini-3.5-flash-lite', 'gemini-3.1-fl
 
 function sanitizeStage6ErrorMsg(err) {
   return String(err?.message || err || 'Unknown error')
-    .replace(/key=[a-zA-Z0-9_\-]+/gi, 'key=[REDACTED]');
+    .replace(/key=[a-zA-Z0-9_-]+/gi, 'key=[REDACTED]');
 }
 
 function isModelNotFoundError(err) {
@@ -198,8 +231,8 @@ function cleanKhmerSpokenText(str = '') {
 
 function cleanKhmerDialogueText(str = '') {
   let cleaned = cleanKhmerSpokenText(str);
-  const speakerPrefix = /^\s*(?:[\[({<「『【"']\s*)?(?:តួឯកប្រុស|តួឯកស្រី|តួប្រុស|តួស្រី|តួអង្គ|អ្នកនិយាយ|speaker|character|voice)(?:[\s_:#-]*(?:ទី|លេខ|#)?\s*[0-9០-៩]+)?\s*(?:[\])}>」』】"']\s*)?(?:[:：៖=|–—-]\s*|\s+|$)/iu;
-  const inlineNumberedRoleTag = /(?:[\[({<「『【"']\s*)?(?:តួឯកប្រុស|តួឯកស្រី|តួប្រុស|តួស្រី|តួអង្គ|អ្នកនិយាយ|speaker|character|voice)[\s_:#-]*(?:ទី|លេខ|#)?\s*[0-9០-៩]+\s*(?:[\])}>」』】"']\s*)?(?:[:：៖=|–—-]\s*)?/giu;
+  const speakerPrefix = /^\s*(?:[[({<「『【"']\s*)?(?:តួឯកប្រុស|តួឯកស្រី|តួប្រុស|តួស្រី|តួអង្គ|អ្នកនិយាយ|speaker|character|voice)(?:[\s_:#-]*(?:ទី|លេខ|#)?\s*[0-9០-៩]+)?\s*(?:[\])}>」』】"']\s*)?(?:[:：៖=|–—-]\s*|\s+|$)/iu;
+  const inlineNumberedRoleTag = /(?:[[({<「『【"']\s*)?(?:តួឯកប្រុស|តួឯកស្រី|តួប្រុស|តួស្រី|តួអង្គ|អ្នកនិយាយ|speaker|character|voice)[\s_:#-]*(?:ទី|លេខ|#)?\s*[0-9០-៩]+\s*(?:[\])}>」』】"']\s*)?(?:[:：៖=|–—-]\s*)?/giu;
   let previous;
   do {
     previous = cleaned;
@@ -596,6 +629,12 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
     speaker: cleanSpk,
     speakerName: cleanSpk,
     speakerId: safeSpeakerId,
+    addresseeId: raw.addresseeId ? String(raw.addresseeId).trim() : null,
+    addressee: raw.addressee ? String(raw.addressee).trim() : null,
+    relationshipType: normalizeRelationshipType(raw.relationshipType ?? raw.relationship ?? null),
+    pronounPair: normalizePronounPair(raw.pronounPair ?? null),
+    listenerVisualHint: raw.listenerVisualHint ? String(raw.listenerVisualHint).trim() : null,
+    sceneRelationHint: normalizeSceneRelationHint(raw.sceneRelationHint ?? null),
     voiceGender: resolvedGender,
     gender: displayVoiceMeta.gender,
     speakerGender: displayVoiceMeta.speakerGender,
@@ -707,6 +746,16 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
   const finalTranslated = !isPlaceholderTranslationText(condensed, targetChinese, targetSeg)
     ? condensed
     : (!isPlaceholderTranslationText(usableTranslated, targetChinese, targetSeg) ? usableTranslated : '');
+
+  // Preserve/emit addressee, relationshipType, and pronounPair (never overwrite already-locked values)
+  const incomingAddresseeId = t.addresseeId ? String(t.addresseeId).trim() : null;
+  const incomingAddressee = t.addressee ? cleanKhmerSpokenText(String(t.addressee)) : null;
+  const incomingRelType = normalizeRelationshipType(t.relationshipType ?? t.relationship ?? null);
+  const incomingPronounPair = normalizePronounPair(t.pronounPair ?? null);
+  if (!targetSeg.addresseeId && incomingAddresseeId) targetSeg.addresseeId = incomingAddresseeId;
+  if (!targetSeg.addressee && incomingAddressee) targetSeg.addressee = incomingAddressee;
+  if (!targetSeg.relationshipType && incomingRelType) targetSeg.relationshipType = incomingRelType;
+  if (!targetSeg.pronounPair && incomingPronounPair) targetSeg.pronounPair = incomingPronounPair;
 
   if (hasManualSpeakerOrVoiceOverride(targetSeg)) {
     // Manual speaker/character/voice override keeps speaker/gender/voice untouched,
@@ -1277,6 +1326,8 @@ function isTimeoutLikeError(err) {
   );
 }
 
+const FAST_OCR_MAX_STRONG_FALLBACKS = 2;
+
 function buildStage6OrderedModels(
   preferredModel = STAGE6_CASCADE_MODELS[0],
   fallbackModels = STAGE6_CASCADE_MODELS,
@@ -1287,6 +1338,15 @@ function buildStage6OrderedModels(
 ) {
   const preferFlashLite = Boolean(options && options.preferFlashLite === true);
   const isOpenAIRoute = isOpenAIModel(preferredModel);
+  const rawMaxStrong = options && Object.prototype.hasOwnProperty.call(options, 'maxStrongFallbacks')
+    ? options.maxStrongFallbacks
+    : (preferFlashLite ? FAST_OCR_MAX_STRONG_FALLBACKS : Infinity);
+  const maxStrongCap = Number.isFinite(Number(rawMaxStrong)) && Number(rawMaxStrong) >= 0
+    ? Math.floor(Number(rawMaxStrong))
+    : Infinity;
+  const capStrong = preferFlashLite && !isOpenAIRoute && Number.isFinite(maxStrongCap)
+    ? (list) => list.slice(0, maxStrongCap)
+    : (list) => list;
   const seen = new Set();
   const strongList = [];
   const liteList = [];
@@ -1344,7 +1404,7 @@ function buildStage6OrderedModels(
     classifyGroup(liteList, readyLite, degradedLite);
 
     const prioritized = preferFlashLite
-      ? [...readyLite, ...readyStrong, ...degradedLite, ...degradedStrong]
+      ? [...readyLite, ...degradedLite, ...capStrong([...readyStrong, ...degradedStrong])]
       : [...readyStrong, ...readyLite, ...degradedStrong, ...degradedLite];
     if (prioritized.length > 0) {
       return prioritized;
@@ -1361,14 +1421,14 @@ function buildStage6OrderedModels(
     orderedLite = geminiQuotaTracker.prioritizeAvailableModels(orderedLite, poolKeys);
   }
   if (!quotaDemotedModels || quotaDemotedModels.size === 0) {
-    return preferFlashLite ? [...orderedLite, ...orderedStrong] : [...orderedStrong, ...orderedLite];
+    return preferFlashLite ? [...orderedLite, ...capStrong(orderedStrong)] : [...orderedStrong, ...orderedLite];
   }
   const healthyStrong = orderedStrong.filter((m) => !quotaDemotedModels.has(m));
   const healthyLite = orderedLite.filter((m) => !quotaDemotedModels.has(m));
   const demotedStrong = orderedStrong.filter((m) => quotaDemotedModels.has(m));
   const demotedLite = orderedLite.filter((m) => quotaDemotedModels.has(m));
   return preferFlashLite
-    ? [...healthyLite, ...healthyStrong, ...demotedLite, ...demotedStrong]
+    ? [...healthyLite, ...demotedLite, ...capStrong([...healthyStrong, ...demotedStrong])]
     : [...healthyStrong, ...healthyLite, ...demotedStrong, ...demotedLite];
 }
 
@@ -1756,6 +1816,12 @@ function buildRetrySegmentPayload(dialogueList, globalIdx) {
     maxKhmerChars: budget.maxKhmerChars,
     speaker: s.speaker || 'តួអង្គ',
     detectedGender: s.voiceGender || 'unknown',
+    ...(s.addresseeId ? { addresseeId: s.addresseeId } : {}),
+    ...(s.addressee ? { addressee: s.addressee } : {}),
+    ...(s.relationshipType ? { relationshipType: s.relationshipType } : {}),
+    ...(s.pronounPair ? { pronounPair: s.pronounPair } : {}),
+    ...(s.listenerVisualHint ? { listenerVisualHint: s.listenerVisualHint } : {}),
+    ...(s.sceneRelationHint ? { sceneRelationHint: s.sceneRelationHint } : {}),
   };
 }
 

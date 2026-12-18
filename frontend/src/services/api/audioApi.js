@@ -84,7 +84,7 @@ function requestInteractiveTts(payload, signal, timeoutMs = INTERACTIVE_TTS_SAFE
  * Fetch verified supported TTS voices from backend
  */
 export async function fetchTtsVoices() {
-  const res = await fetch('/api/tts/voices');
+  const res = await fetchResilientGet('/api/tts/voices');
   return await parseResponseJson(res, 'Failed to fetch supported TTS voices');
 }
 
@@ -242,7 +242,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     ...(maxSpeed !== undefined ? { maxSpeed } : {}),
     ...(skipPeerDiskScan ? { skipPeerDiskScan: true } : {}),
     ...(preserveTrim !== undefined ? { preserveTrim } : {}),
-    ...(interactive ? { interactive: true } : {}),
+    ...(isObj && options.interactive === false ? { interactive: false } : (interactive ? { interactive: true } : {})),
     ...(sharedAudioFiles ? { sharedAudioFiles } : {}),
     ...(speakerUpdate ? { speakerUpdate } : {}),
     ...(voiceSwitch ? { voiceSwitch: true } : {}),
@@ -268,11 +268,12 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     name: 'AbortError',
     code: 'TTS_CANCELLED',
   });
-  const waitBeforeRetry = () => new Promise((resolve, reject) => {
+  const waitBeforeRetry = (delayMs = 1500) => new Promise((resolve, reject) => {
+    const safeDelay = Math.max(500, Math.min(8000, Number(delayMs) || 1500));
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
       resolve();
-    }, 1000);
+    }, safeDelay);
     const onAbort = () => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
@@ -281,6 +282,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) onAbort();
   });
+  const isRetryableHttpStatus = (status) => status === 502 || status === 503 || status === 504;
   let data = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) throw cancelledError();
@@ -295,7 +297,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
         body: payload,
         signal: controller.signal,
       });
-      if (res.status !== 502 && res.status !== 503) {
+      if (!isRetryableHttpStatus(res.status)) {
         data = await parseResponseJson(res, 'Failed to generate single audio segment');
         clearTimeout(timeoutId);
         break;
@@ -307,7 +309,7 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
       if (signal?.aborted) throw cancelledError();
       lastErr = err;
       if (attempt + 1 < maxAttempts) {
-        await waitBeforeRetry();
+        await waitBeforeRetry(1500);
         continue;
       }
       if (err.name === 'AbortError') {
@@ -317,8 +319,10 @@ export async function generateSingleSegmentAudio(segment, options = {}) {
     } finally {
       signal?.removeEventListener('abort', onExternalAbort);
     }
-    if (attempt + 1 < maxAttempts && (res.status === 502 || res.status === 503)) {
-      await waitBeforeRetry();
+    if (attempt + 1 < maxAttempts && isRetryableHttpStatus(res.status)) {
+      const retryAfterSec = Number(res.headers?.get?.('Retry-After'));
+      const retryDelayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : 2000;
+      await waitBeforeRetry(retryDelayMs);
     }
   }
 
@@ -360,7 +364,7 @@ export async function separateAudioApi({ videoPath, seriesId = null, episodeId =
   if (jobId) {
     payload.jobId = jobId;
   }
-  const res = await fetch('/api/audio/separate', {
+  const res = await fetchInteractiveApi('/api/audio/separate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -480,23 +484,31 @@ export async function autoFitSpeechSpeedApi({
 }
 
 /**
- * Scan original audio pitch (F0) per segment to classify boy/girl/uncertain.
+ * Scan audio pitch (F0) per segment to classify boy/girl/uncertain.
+ * Auto-prefers Step 4 vocals.wav stem on backend; falls back to original video/audio.
+ * Supports both Studio (with optional segments + videoPath/videoUrl) and Batch ({ seriesId, episodeId }).
  * User-triggered only (never auto-run).
  */
 export async function scanSpeakerGenderApi({
   seriesId,
   episodeId,
+  segments = null,
   videoPath = null,
+  videoUrl = null,
   signal = null,
 } = {}) {
-  const res = await fetch('/api/audio/speaker-gender-scan', {
+  const resolvedVideoPath = videoPath || videoUrl || null;
+  const payload = {
+    seriesId,
+    episodeId,
+    ...(resolvedVideoPath ? { videoPath: resolvedVideoPath } : {}),
+    ...(videoUrl ? { videoUrl } : {}),
+    ...(Array.isArray(segments) && segments.length > 0 ? { segments } : {}),
+  };
+  const res = await fetchInteractiveApi('/api/audio/speaker-gender-scan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      seriesId,
-      episodeId,
-      ...(videoPath ? { videoPath } : {}),
-    }),
+    body: JSON.stringify(payload),
     ...(signal ? { signal } : {}),
   });
   return await parseResponseJson(res, 'Failed to scan speaker gender');
@@ -509,7 +521,7 @@ export async function getSpeakerGenderScanProgressApi({ seriesId, episodeId, sig
   const params = new URLSearchParams();
   if (seriesId) params.set('seriesId', seriesId);
   if (episodeId) params.set('episodeId', episodeId);
-  const res = await fetch(`/api/audio/speaker-gender-scan/progress?${params.toString()}`, {
+  const res = await fetchResilientGet(`/api/audio/speaker-gender-scan/progress?${params.toString()}`, {
     ...(signal ? { signal } : {}),
   });
   return await parseResponseJson(res, 'Failed to get speaker gender scan progress');
@@ -526,5 +538,4 @@ export async function stopSpeakerGenderScanApi({ seriesId, episodeId } = {}) {
   });
   return await parseResponseJson(res, 'Failed to stop speaker gender scan');
 }
-
 

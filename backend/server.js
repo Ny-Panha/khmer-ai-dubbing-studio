@@ -1,3 +1,7 @@
+// Raise libuv threadpool before loading fs/http so /uploads Range streams never queue behind async FS/DNS ops
+if (!process.env.UV_THREADPOOL_SIZE) {
+  process.env.UV_THREADPOOL_SIZE = "16";
+}
 const path = require("path");
 require("dotenv").config({ path: path.join(__dirname, "..", ".env"), override: true });
 require("dotenv").config({ path: path.join(__dirname, ".env"), override: true });

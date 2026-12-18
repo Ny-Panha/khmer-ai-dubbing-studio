@@ -61,7 +61,7 @@ def create_engine(rapidocr, det_limit_side_len, threads=None):
     if threads is None:
         raw_env = os.environ.get("RAPIDOCR_INTRA_OP_THREADS", "2")
         threads = int(raw_env) if raw_env.isdigit() else 2
-    if threads not in (0, 1, 2, 4):
+    if threads < 0 or threads > 8:
         threads = 2
     import cv2
     cv2.setNumThreads(1)
@@ -83,7 +83,7 @@ def peak_rss_mb():
 def check_engine():
     try:
         from rapidocr_onnxruntime import RapidOCR
-        create_engine(RapidOCR, 480)
+        create_engine(RapidOCR, 320, threads=1)
         return {
             "available": True,
             "engine": "rapidocr-onnxruntime",
@@ -389,6 +389,26 @@ def read_ocr_result(roi, ocr_res):
         }
 
 
+def is_same_subtitle_roi(roi, prev_roi) -> bool:
+    """
+    Compare decoded subtitle ROI pixels with codec-jitter tolerance while strictly
+    blocking dedup whenever any high-contrast stroke change (>45/255) appears.
+    """
+    import cv2
+    import numpy as np
+
+    if prev_roi is None or roi is None or roi.shape != prev_roi.shape:
+        return False
+    if np.array_equal(roi, prev_roi):
+        return True
+    diff = cv2.absdiff(roi, prev_roi)
+    if int(np.count_nonzero(diff > 45)) > 0:
+        return False
+    mean_diff = float(diff.mean())
+    changed_ratio = float(np.count_nonzero(diff > 18)) / float(diff.size)
+    return mean_diff <= 2.2 and changed_ratio <= 0.004
+
+
 def process_frames_batch(frames, engine, args, roi_ymin, roi_ymax, roi_xmin, roi_xmax, batch_id=""):
     """
     Processes a slice of candidate frames using the already-initialized engine.
@@ -470,11 +490,11 @@ def process_frames_batch(frames, engine, args, roi_ymin, roi_ymax, roi_xmin, roi
                 roi = img[y_min:y_max, x_min:x_max]
 
             # An edit outside the previous text box can add a second line.
-            # Compare every pixel RapidOCR would see, including its original color.
+            # Compare decoded ROI pixels with strict stroke-change guard.
             is_deduped = (
                 type(cue_idx) is int and cue_idx > 0 and cue_idx == prev_cue_idx
                 and prev_roi is not None and prev_res["hasText"]
-                and np.array_equal(roi, prev_roi)
+                and is_same_subtitle_roi(roi, prev_roi)
             )
 
             if is_deduped:

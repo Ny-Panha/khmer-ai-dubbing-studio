@@ -244,7 +244,7 @@ function writeSharedTrimmedTtsCache({
   }
 }
 
-const VOICE_BANK_MIRROR_CONCURRENCY = 4;
+const VOICE_BANK_MIRROR_CONCURRENCY = 2;
 const VOICE_BANK_MIRROR_MAX_DEFER_MS = 3000;
 const PENDING_MIRRORS_FILENAME = ".pending-mirrors.json";
 const pendingVoiceBankMirrors = new Map();
@@ -355,7 +355,7 @@ async function resumePersistedVoiceBankMirrors({ bankDir = null } = {}) {
   return { resumed, skipped };
 }
 
-async function synthesizeVoiceBankMirror({ text, oppositeVoice, rate, pitch, mirrorKey, options }) {
+async function synthesizeVoiceBankMirror({ text, oppositeVoice, pitch, mirrorKey, options }) {
   const bankOptions = options.voiceBankDir ? { bankDir: options.voiceBankDir } : {};
   const canonicalRate = CANONICAL_VOICE_BANK_RATE;
   const canonicalPitch = normalizeVoiceBankPitch(pitch);
@@ -1124,7 +1124,7 @@ function normalizePhoneticsForTts(text = "") {
   // 2. Standalone uppercase letter 'A' when isolated or adjacent to Khmer characters
   // Avoid modifying words like AI, API, ASR, Apple, Auto, BGM, etc.
   result = result.replace(
-    /(^|[\s\u1780-\u17FF(«"“'—–\-])A(?=[\s\u1780-\u17FF.,!?);:»”'—–\-+]|$)/g,
+    /(^|[\s\u1780-\u17FF(«"“'—–-])A(?=[\s\u1780-\u17FF.,!?);:»”'—–\-+]|$)/g,
     "$1អា"
   );
 
@@ -1691,6 +1691,7 @@ async function synthesizeWithEdgeNeural(text, voiceId, outputPath, rate = "+0%",
   const cleanText = cleanTextForTts(text);
   if (!cleanText) throw new Error("អត្ថបទសម្រាប់បង្កើតសំឡេងទទេ (Empty text)!");
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+
   const isBatch = options.batch === true;
   const batchMaxTurns = isBatch ? 4 : 1;
   let turnText = cleanText;
@@ -2213,6 +2214,7 @@ function isCachedOutputSlotCompatible(meta, {
 
   // 1. Check if an exact provenance-verified cached version of this audio already exists
   let cacheCandidatePath = null;
+  let localCacheInvalidated = false;
   const outputProvExpected = {
     voiceId,
     textHash,
@@ -2242,6 +2244,7 @@ function isCachedOutputSlotCompatible(meta, {
       }
     } else {
       invalidateContaminatedCacheFile(outputPath, outProv.reason);
+      localCacheInvalidated = true;
     }
   }
   if (!cacheCandidatePath && !options.forceRegen &&
@@ -2301,6 +2304,7 @@ function isCachedOutputSlotCompatible(meta, {
     const natCheck = verifyAudioFileProvenance(natural1xPath, natural1xExpected, { uploadsDir });
     if (!natCheck.valid) {
       invalidateContaminatedCacheFile(natural1xPath, `base1x:${natCheck.reason}`);
+      localCacheInvalidated = true;
     } else {
       hasVerifiedNatural1x = true;
     }
@@ -2308,6 +2312,7 @@ function isCachedOutputSlotCompatible(meta, {
 
   if (
     !usedCache &&
+    !localCacheInvalidated &&
     (!hasVerifiedNatural1x || options.forceRegen === true) &&
     options.bypassPhraseCache !== true &&
     (voiceId === "km-KH-PisethNeural" || voiceId === "km-KH-SreymomNeural")
@@ -2472,6 +2477,7 @@ function isCachedOutputSlotCompatible(meta, {
             await synthesizeWithGoogleFallback(textToSpeak, rawFilePath, { _synthesisMeta: synthMeta, _timing: timing });
             actualVoiceId = "google-km-standard";
           } else {
+            // Never silently substitute a different neural voice.
             await synthesizeWithEdgeNeural(textToSpeak, voiceId, rawFilePath, "+0%", pitchStr, {
               requestedSpeed: speedInfo.requested,
               interactive: options.interactive === true,
@@ -2484,8 +2490,6 @@ function isCachedOutputSlotCompatible(meta, {
             });
             actualVoiceId = synthMeta.actualVoiceId || voiceId;
           }
-        } catch (edgeErr) {
-          throw edgeErr; // Never silently substitute a different neural voice.
         } finally {
           if (timing) {
             const probeDelta = timing.ffprobeMs - probeBeforeTts;
@@ -2694,6 +2698,7 @@ function isCachedOutputSlotCompatible(meta, {
             await synthesizeWithGoogleFallback(textToSpeak, outputPath, { _synthesisMeta: synthMeta, _timing: timing });
             actualVoiceId = "google-km-standard";
           } else {
+            // Never silently substitute a different neural voice.
             await synthesizeWithEdgeNeural(textToSpeak, voiceId, outputPath, "+0%", pitchStr, {
               requestedSpeed: speedInfo.requested,
               interactive: options.interactive === true,
@@ -2706,8 +2711,6 @@ function isCachedOutputSlotCompatible(meta, {
             });
             actualVoiceId = synthMeta.actualVoiceId || voiceId;
           }
-        } catch (edgeErr) {
-          throw edgeErr; // Never silently substitute a different neural voice.
         } finally {
           if (timing) {
             const probeDelta = timing.ffprobeMs - probeBeforeTts;

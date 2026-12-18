@@ -197,7 +197,8 @@ export function checkEpisodeHasAudioReady(ep, completedTtsEpIds = null, ttsLiveS
       const hasAudioRef = Boolean(s.audioUrl || s.audioPath || s.audioFile);
       const statusLower = String(s.ttsStatus || s.status || '').trim().toLowerCase();
       const isOutdated = s.audioOutdated === true || statusLower === 'outdated';
-      const isFailed = failedStatuses.has(statusLower) || s.audioFileMissing === true || s._failed === true;
+      const isExplicitlyReady = hasAudioRef && !isOutdated && s.audioFileMissing !== true && (statusLower === 'ready' || statusLower === 'audio_ready') && s.audioGenerated !== false;
+      const isFailed = failedStatuses.has(statusLower) || s.audioFileMissing === true || (s._failed === true && !isExplicitlyReady);
       if (!hasAudioRef || isOutdated || isFailed) {
         missingCount += 1;
       }
@@ -221,7 +222,7 @@ export function checkEpisodeHasAudioReady(ep, completedTtsEpIds = null, ttsLiveS
   }
 
   if (ep.audioOutdated) return false;
-  if (Boolean(ep.audioGenerated || ep.fullAudioUrl || ep.hasAudio)) return true;
+  if (ep.audioGenerated || ep.fullAudioUrl || ep.hasAudio) return true;
   return Boolean(completedTtsEpIds && typeof completedTtsEpIds.has === 'function' && completedTtsEpIds.has(ep.id));
 }
 
@@ -290,7 +291,8 @@ export function getEpisodeMissingAudioCount(ep, { isAudioReady = null, epBrokenS
       const hasAudioRef = Boolean(s.audioUrl || s.audioPath || s.audioFile);
       const statusLower = String(s.ttsStatus || s.status || '').trim().toLowerCase();
       const isOutdated = s.audioOutdated === true || statusLower === 'outdated';
-      const isFailed = failedStatuses.has(statusLower) || s.audioFileMissing === true || s._failed === true;
+      const isExplicitlyReady = hasAudioRef && !isOutdated && s.audioFileMissing !== true && (statusLower === 'ready' || statusLower === 'audio_ready') && s.audioGenerated !== false;
+      const isFailed = failedStatuses.has(statusLower) || s.audioFileMissing === true || (s._failed === true && !isExplicitlyReady);
       if (!hasAudioRef || isOutdated || isFailed) {
         missingCount += 1;
       }
@@ -323,18 +325,17 @@ export function checkEpisodeHasDemucsReady(ep, completedDemucsEpIds = null, demu
     if (resolved) {
       if (!desiredMode) return true;
       const isSelectiveUrl = String(resolved.bgmAudioUrl || resolved.cleanBgmPath || '').includes('selective_clean_bgm.wav');
-      const actualMode = resolved.cleanBgmMode || (isSelectiveUrl ? 'smart' : 'full');
+      const actualMode = String(resolved.cleanBgmMode || (isSelectiveUrl ? 'smart' : 'full')).toLowerCase();
       return actualMode === desiredMode;
     }
-    if (!desiredMode && Array.isArray(ep.separationPresetsReady) && ep.separationPresetsReady.includes(preset)) {
-      return true;
-    }
-    if (
-      !desiredMode &&
-      (ep.hasDemucs || ep.isDemucsDone) &&
-      String(ep.separationPreset || 'turbo').toLowerCase() === preset
-    ) {
-      return true;
+    const hasPresetInSummary =
+      (Array.isArray(ep.separationPresetsReady) &&
+        ep.separationPresetsReady.some((p) => String(p || '').toLowerCase() === preset)) ||
+      ((ep.hasDemucs || ep.isDemucsDone) && String(ep.separationPreset || 'turbo').toLowerCase() === preset);
+    if (hasPresetInSummary) {
+      if (!desiredMode) return true;
+      const summaryMode = String(ep.cleanBgmMode || 'full').toLowerCase();
+      return summaryMode === desiredMode;
     }
     return false;
   }

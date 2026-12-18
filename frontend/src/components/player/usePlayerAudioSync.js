@@ -32,6 +32,7 @@ import {
 import { createAudioRecoveryManager } from '../../utils/audioAutoRecovery';
 import { buildSpeakingIntervals, buildNonSpeechVocalIntervals, findIntervalAtTime } from '../../utils/speechIntervals';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
+import { getCanonicalBgVolume } from '../../utils/canonicalSchemas';
 import { shouldApplyRealtimeInnerThoughtReverb } from '../../utils/voiceCacheUtils';
 import {
   SegmentAudioBlobCache,
@@ -179,6 +180,7 @@ export function usePlayerAudioSync({
   const videoGainGraphRef = useRef({ el: null, ctx: null, gainNode: null, limiter: null });
   const videoRefName = selectedVideo?.videoUrl || selectedVideo?.filePath || selectedVideo?.fileName || selectedVideo?.name;
   const [cleanBgAudio, setCleanBgAudio] = useState(null);
+  const lastSepReadyRef = useRef({ key: '', at: 0 });
   const [cleanBgMakeupGain, setCleanBgMakeupGain] = useState(1);
   const cleanBgMakeupGainRef = useRef(1);
   cleanBgMakeupGainRef.current = cleanBgMakeupGain;
@@ -916,7 +918,7 @@ export function usePlayerAudioSync({
     }
 
     const upcoming = enginePlan.htmlAudioSegments
-      .filter((seg) => seg && !seg.muted && !seg.isMuted && !isSegmentVoiceSwitching(seg) && !seg.audioOutdated && seg.ttsStatus !== 'outdated')
+      .filter((seg) => seg && !seg.muted && !seg.isMuted && !isSegmentVoiceSwitching(seg) && !seg.audioOutdated && !seg.audioFileMissing && seg.ttsStatus !== 'outdated' && seg.ttsStatus !== 'pending')
       .map((seg) => {
         const s = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec)) ? seg.audioStartSec : (seg.startSec || 0);
         const rawDur = (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
@@ -1139,18 +1141,42 @@ export function usePlayerAudioSync({
     const inferredPropMode = effectivePreset === 'fight_sfx'
       ? 'full'
       : (cleanBgmMode || (String(validEpisodeBgm || '').toLowerCase().includes('selective_clean_bgm.wav') ? 'smart' : null));
+    const validEpisodeBgmBase = stripUrlQueryAndOrigin(validEpisodeBgm);
     if (validEpisodeBgm) {
-      setCleanBgAudio({
-        videoPath: videoRefName,
-        seriesId,
-        episodeId,
-        separationPreset: effectivePreset,
-        cleanBgmMode: inferredPropMode,
-        selectiveApplied: inferredPropMode === 'smart' && String(validEpisodeBgm).toLowerCase().includes('selective_clean_bgm.wav'),
-        url: validEpisodeBgm,
+      setCleanBgAudio((prev) => {
+        if (
+          prev &&
+          prev.videoPath === videoRefName &&
+          prev.seriesId === seriesId &&
+          prev.episodeId === episodeId &&
+          prev.separationPreset === effectivePreset &&
+          (!inferredPropMode || prev.cleanBgmMode === inferredPropMode) &&
+          validEpisodeBgmBase &&
+          stripUrlQueryAndOrigin(prev.url) === validEpisodeBgmBase
+        ) {
+          return prev;
+        }
+        return {
+          videoPath: videoRefName,
+          seriesId,
+          episodeId,
+          separationPreset: effectivePreset,
+          cleanBgmMode: inferredPropMode,
+          selectiveApplied: inferredPropMode === 'smart' && String(validEpisodeBgm).toLowerCase().includes('selective_clean_bgm.wav'),
+          url: validEpisodeBgm,
+        };
       });
     } else {
       setCleanBgAudio(null);
+    }
+
+    const dedupeKey = `${seriesId || ''}::${episodeId || ''}::${effectivePreset}::${inferredPropMode || ''}::${validEpisodeBgmBase}`;
+    if (
+      validEpisodeBgmBase &&
+      lastSepReadyRef.current.key === dedupeKey &&
+      Date.now() - lastSepReadyRef.current.at < 2500
+    ) {
+      return undefined;
     }
 
     const controller = new AbortController();
@@ -1199,17 +1225,33 @@ export function usePlayerAudioSync({
               nextUrl
             );
           }
-          setCleanBgAudio({
-            videoPath: videoRefName,
-            seriesId,
-            episodeId,
-            separationPreset: statusPreset,
-            cleanBgmMode: statusMode,
-            selectiveApplied: Boolean(data.selectiveApplied),
-            hasPureFullStem: data.hasPureFullStem,
-            isLegacyStem: Boolean(data.isLegacyStem),
-            legacyStemWarning: data.legacyStemWarning || null,
-            url: nextUrl,
+          setCleanBgAudio((prev) => {
+            if (
+              prev &&
+              prev.videoPath === videoRefName &&
+              prev.seriesId === seriesId &&
+              prev.episodeId === episodeId &&
+              prev.separationPreset === statusPreset &&
+              prev.cleanBgmMode === statusMode &&
+              Boolean(prev.selectiveApplied) === Boolean(data.selectiveApplied) &&
+              Boolean(prev.isLegacyStem) === Boolean(data.isLegacyStem) &&
+              statusBase &&
+              stripUrlQueryAndOrigin(prev.url) === statusBase
+            ) {
+              return prev;
+            }
+            return {
+              videoPath: videoRefName,
+              seriesId,
+              episodeId,
+              separationPreset: statusPreset,
+              cleanBgmMode: statusMode,
+              selectiveApplied: Boolean(data.selectiveApplied),
+              hasPureFullStem: data.hasPureFullStem,
+              isLegacyStem: Boolean(data.isLegacyStem),
+              legacyStemWarning: data.legacyStemWarning || null,
+              url: nextUrl,
+            };
           });
         } else {
           setCleanBgMakeupGain(1);
@@ -1249,11 +1291,16 @@ export function usePlayerAudioSync({
           `[VideoPlayerPreview] 🎧 Instant event received clean BGM (${detail.separationPreset || separationPreset || 'turbo'}/${eventMode}):`,
           bustedUrl
         );
+        const resolvedPreset = detail.separationPreset || separationPreset || 'turbo';
+        lastSepReadyRef.current = {
+          key: `${seriesId || ''}::${episodeId || ''}::${resolvedPreset}::${eventMode}::${stripUrlQueryAndOrigin(bustedUrl)}`,
+          at: Date.now(),
+        };
         setCleanBgAudio({
           videoPath: videoRefName,
           seriesId,
           episodeId,
-          separationPreset: detail.separationPreset || separationPreset || 'turbo',
+          separationPreset: resolvedPreset,
           cleanBgmMode: eventMode,
           selectiveApplied: Boolean(detail.selectiveApplied ?? (eventMode === 'smart' && bustedUrl.toLowerCase().includes('selective_clean_bgm.wav'))),
           hasPureFullStem: detail.hasPureFullStem,
@@ -1432,15 +1479,25 @@ export function usePlayerAudioSync({
     };
 
     const v = videoRef?.current;
+    const isVideoPlayingNow = Boolean(isPlayingRef.current || (v && !v.paused));
     const onVideoReady = () => {
+      if (!v || (v.paused && v.readyState >= 2)) startFetch();
+    };
+    const onVideoPauseOrSeek = () => {
       if (!v || v.readyState >= 2) startFetch();
     };
-    if (!v || v.readyState >= 2) {
+    if (isVideoPlayingNow && v) {
+      // Defer full-file master narration blob download while video is actively playing to avoid competing for I/O & main thread
+      v.addEventListener('pause', onVideoPauseOrSeek, { once: true });
+      v.addEventListener('seeked', onVideoPauseOrSeek, { once: true });
+    } else if (!v || v.readyState >= 2) {
       startFetch();
     } else {
       v.addEventListener('loadeddata', onVideoReady, { once: true });
       v.addEventListener('canplay', onVideoReady, { once: true });
-      fallbackTimer = setTimeout(startFetch, 2000);
+      fallbackTimer = setTimeout(() => {
+        if (!isPlayingRef.current && (!v || v.paused)) startFetch();
+      }, 2000);
     }
 
     return () => {
@@ -1449,6 +1506,8 @@ export function usePlayerAudioSync({
       if (v) {
         v.removeEventListener('loadeddata', onVideoReady);
         v.removeEventListener('canplay', onVideoReady);
+        v.removeEventListener('pause', onVideoPauseOrSeek);
+        v.removeEventListener('seeked', onVideoPauseOrSeek);
       }
       if (blobUrl) URL.revokeObjectURL(blobUrl);
     };
@@ -2654,8 +2713,8 @@ export function usePlayerAudioSync({
       duckingVolumeOverride !== undefined &&
       Number.isFinite(Number(duckingVolumeOverride))
       ? Number(duckingVolumeOverride)
-      : (voiceSettings.duckingVolume !== undefined ? Number(voiceSettings.duckingVolume) : 0.15);
-    const khmerVal = normalizeKhmerVolume(voiceSettings?.khmerVolume);
+      : getCanonicalBgVolume(voiceSettings, 0.15);
+    const khmerVal = normalizeKhmerVolume(voiceSettings?.khmerVolume, 1.3);
 
     const isSpeaking = speakingIntervals.length === 0 || findIntervalAtTime(speakingIntervals, t);
     const isNonSpeechAudioWindow = nonSpeechIntervals.length > 0 && findIntervalAtTime(nonSpeechIntervals, t);

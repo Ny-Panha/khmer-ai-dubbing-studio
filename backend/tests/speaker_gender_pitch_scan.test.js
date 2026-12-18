@@ -14,7 +14,6 @@ const {
   analyzeSegmentPitchPcm,
   isSegmentManualGender,
   applyPitchScanResultToSegment,
-  scanEpisodeSpeakerGender,
 } = require("../services/speakerGenderScanService");
 const { registerSpeakerGenderScanRoutes } = require("../routes/audio/speakerGenderScanRoutes");
 const { persistEpisodeTimelineOperation } = require("../services/episode/episodeTimelineOps");

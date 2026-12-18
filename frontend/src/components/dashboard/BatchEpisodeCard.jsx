@@ -55,6 +55,7 @@ function BatchEpisodeCard({
   pipelineMode = 'standard',
   onPipelineModeChange = null,
   separationPreset = null,
+  cleanBgmMode = null,
   runnerStates,
   runnerLiveStats,
   runnerStopStep,
@@ -217,7 +218,8 @@ function BatchEpisodeCard({
     };
   }, [isAudioReady, mirrorSeriesId, ep?.id, effectiveMirrorStatus?.ready, effectiveMirrorStatus?.total]);
   const hasAnyVoiceForAutoFit = Boolean(isAudioReady || checkEpisodeHasAnyVoiceAudio(ep));
-  const isDemucsReady = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset);
+  const effectiveCleanBgmMode = separationPreset === 'fight_sfx' ? 'full' : (cleanBgmMode || null);
+  const isDemucsReady = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset, effectiveCleanBgmMode);
   const isAutoFitted = Boolean(hasAnyVoiceForAutoFit && checkEpisodeHasAutoFitReady(ep));
   const isAudioOutdated = Boolean(ep.audioOutdated && !isAudioReady);
   const isCompactDone = Boolean(checkEpisodeHasCompactReady(ep));

@@ -19,7 +19,7 @@ const {
   setTransientJobApiKey,
   clearTransientJobApiKey,
 } = require("../services/pipeline/jobWorker");
-const { getMediaDuration, pauseJobRenderProcess, cancelJobRenderProcess } = require("../services/ffmpegService");
+const { getMediaDuration, getVideoMetadata, pauseJobRenderProcess, cancelJobRenderProcess } = require("../services/ffmpegService");
 const {
   getSeriesMetadata,
   readSeriesManifestAsync,
@@ -243,6 +243,8 @@ router.post("/generate", async (req, res) => {
       modelName,
       translationProvider = "auto",
       ocrMode = null,
+      ocrRegion = null,
+      ocrZone = null,
       chunkSizeSec = 300,
       overlapSec = 2,
     } = req.body;
@@ -381,7 +383,10 @@ router.post("/generate", async (req, res) => {
     }
     const keyToUse = availableKeys.length > 0 ? availableKeys.join(",") : null;
 
-    const durSec = await getMediaDuration(resolvedVideoPath).catch(() => 0);
+    const probedMeta = await getVideoMetadata(resolvedVideoPath).catch(() => null);
+    const durSec = probedMeta?.durationSec > 0
+      ? probedMeta.durationSec
+      : await getMediaDuration(resolvedVideoPath).catch(() => 0);
 
     ensurePipelineWorkerRegistered(productionJobQueue);
 
@@ -442,8 +447,24 @@ router.post("/generate", async (req, res) => {
     if (seriesGlossary?.seriesSpeakerMap && typeof seriesGlossary.seriesSpeakerMap === "object") {
       Object.assign(mergedSeriesSpeakerMap, seriesGlossary.seriesSpeakerMap);
     }
+    const baseDiskGlossary = (seriesMeta?.glossary && typeof seriesMeta.glossary === "object")
+      ? seriesMeta.glossary
+      : {};
+    const reqGlossary = (seriesGlossary && typeof seriesGlossary === "object")
+      ? seriesGlossary
+      : {};
     const hydratedSeriesGlossary = {
-      ...(seriesGlossary && typeof seriesGlossary === "object" ? seriesGlossary : {}),
+      ...baseDiskGlossary,
+      ...reqGlossary,
+      characters: Array.isArray(reqGlossary.characters) && reqGlossary.characters.length > 0
+        ? reqGlossary.characters
+        : (Array.isArray(baseDiskGlossary.characters) ? baseDiskGlossary.characters : []),
+      terms: Array.isArray(reqGlossary.terms) && reqGlossary.terms.length > 0
+        ? reqGlossary.terms
+        : (Array.isArray(baseDiskGlossary.terms) ? baseDiskGlossary.terms : []),
+      relationships: Array.isArray(reqGlossary.relationships)
+        ? reqGlossary.relationships
+        : (Array.isArray(baseDiskGlossary.relationships) ? baseDiskGlossary.relationships : []),
       seriesSpeakerMap: mergedSeriesSpeakerMap,
     };
 
@@ -459,6 +480,7 @@ router.post("/generate", async (req, res) => {
         mode,
         generationMode,
         ocrOnly: isOcrOnly,
+        ...(probedMeta && probedMeta.durationSec > 0 ? { mediaMetadata: probedMeta } : {}),
         translationProvider,
         modelName: modelName || process.env.GEMINI_MODEL || null,
         customPrompt,
@@ -466,6 +488,7 @@ router.post("/generate", async (req, res) => {
         seriesGlossary: hydratedSeriesGlossary,
         genre,
         ocrMode,
+        ocrRegion: ocrRegion || ocrZone || null,
         force: isForce,
         forceRegen: Boolean(isForce || req.body.forceRegen === true || req.body.forceRegen === 'true'),
         fillMissing: isFillMissing,

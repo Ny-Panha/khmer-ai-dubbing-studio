@@ -504,3 +504,76 @@ test('runAutoSplitPartsSequential: renders episodes in parallel within each Part
     }
   }
 });
+
+test('runAutoSplitPartsSequential: rejects zero-byte merged output and preserves temp cleanup', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd_autosplit_zerobyte_'));
+  const exportsDir = path.join(tmpDir, 'exports');
+  fs.mkdirSync(exportsDir, { recursive: true });
+
+  try {
+    const plan = {
+      eligible: [
+        { episodeId: 'ep_1', episodeNumber: 1, title: 'EP1', durationSec: 90, inputVideoPath: path.join(tmpDir, '1.mp4') },
+      ],
+      skipped: [],
+    };
+    const job = {
+      jobId: 'batch_zerobyte_test',
+      seriesId: 'zerobyte_drama',
+      mode: 'auto_split',
+      status: 'running',
+      progress: 1,
+      stage: '',
+      parts: [],
+      outputs: [],
+      skippedEpisodes: [],
+    };
+
+    const controller = new AbortController();
+    const pendingTempPaths = new Set();
+
+    await assert.rejects(
+      () =>
+        runAutoSplitPartsSequential({
+          job,
+          plan,
+          seriesTitle: 'ZeroByte Drama',
+          cleanSeries: 'zerobyte_drama',
+          exportsDir,
+          maxDurationSec: 120,
+          batchForcedAspectRatio: '16:9',
+          mergeTargetDimensions: { width: 1920, height: 1080 },
+          verticalStyle: 'pad',
+          applyAdToMerged: false,
+          rawVideoAd: null,
+          targetDownloadsDir: null,
+          explicitDownloadsCopy: false,
+          renderEpisodeSlot: async () => {
+            const outPath = path.join(tmpDir, 'rendered_ep_1.mp4');
+            fs.writeFileSync(outPath, 'non-empty-ep-1');
+            return outPath;
+          },
+          mergeVideosConcatFn: async ({ outputVideoPath }) => {
+            // Simulate silent ffmpeg failure leaving a 0-byte temp file
+            fs.writeFileSync(outputVideoPath, Buffer.alloc(0));
+            return { success: true, mergedCount: 1, fastCopy: true, renderTimeSeconds: 0.1 };
+          },
+          getMediaDurationFn: async () => 90,
+          signal: controller.signal,
+          pendingTempPaths,
+        }),
+      /empty \(0 bytes\)/i
+    );
+
+    assert.equal(job.parts[0].status, 'failed');
+    assert.equal(pendingTempPaths.size, 0, 'tempMergePath must be cleaned from pendingTempPaths');
+    assert.equal(fs.existsSync(path.join(exportsDir, 'ZeroByte_Drama_Part1_EP1.mp4')), false, 'must not promote 0-byte temp output');
+    assert.equal(fs.existsSync(path.join(exportsDir, '.tmp_batch_zerobyte_test_part1.mp4')), false, 'must remove 0-byte temp file');
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch (_cleanupErr) {
+      // Ignore temp cleanup error
+    }
+  }
+});

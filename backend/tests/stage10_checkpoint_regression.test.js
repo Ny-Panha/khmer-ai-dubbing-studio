@@ -119,3 +119,20 @@ test('checkpoint artifact containment rejects sibling paths sharing the base pre
     fs.rmSync(siblingDir, { recursive: true, force: true });
   }
 });
+
+test('Stage 10 rejects renderVideo=true when input videoPath is missing on disk', async () => {
+  const episodeDir = makeTempDir('stage10-missing-video-');
+  try {
+    const res = await previewAndExport({
+      episodeDir,
+      segments: [{ segmentId: 'seg_1', startTime: 0, endTime: 1, translatedText: 'សួស្តី' }],
+      videoPath: path.join(episodeDir, 'does_not_exist.mp4'),
+      exportOptions: { renderVideo: true },
+    });
+    assert.equal(res.outputVideoPath, null);
+    assert.equal(res.validationResult.valid, false);
+    assert.equal(res.validationResult.reason, 'INPUT_VIDEO_MISSING');
+  } finally {
+    fs.rmSync(episodeDir, { recursive: true, force: true });
+  }
+});

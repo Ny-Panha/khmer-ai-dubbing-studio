@@ -60,6 +60,7 @@ async function persistImmediateBatchSegments(dirCtx, updatedSegments, hasAnyFail
         targetEp.scriptData.updatedAt = Date.now();
         targetEp.audioGenerated = !hasAnyFailures && updatedSegments.some((s) => s.audioGenerated && !s._failed);
         targetEp.audioOutdated = hasAnyFailures;
+        targetEp.isAudioOutdated = hasAnyFailures;
         targetEp.hasAudio = updatedSegments.some((s) => s.audioPath && fs.existsSync(s.audioPath));
         invalidateEpisodeRenderCache(targetEp);
         console.log(`[TTS] Immediately persisted ${targetEp.scriptData.segments.length} segments with audio to series.json for episode ${cleanEpisode}`);
@@ -270,8 +271,11 @@ async function syncBatchMasterNarration(params) {
 
 function hasMissingOrErrorAudioState(s) {
   if (s.audioOutdated || s.ttsStatus === "outdated" || s.ttsStatus === "error") return true;
-  if (s.status === "tts_error" || s.error || s._failed) return true;
-  return !s.audioPath || !fs.existsSync(s.audioPath);
+  if (!s.audioPath || !fs.existsSync(s.audioPath)) return true;
+  const statusLower = String(s.ttsStatus || s.status || "").trim().toLowerCase();
+  const isExplicitlyReady = (statusLower === "ready" || statusLower === "audio_ready") && s.audioGenerated !== false && s.audioFileMissing !== true;
+  if (s.status === "tts_error" || (!isExplicitlyReady && (s.error || s._failed))) return true;
+  return false;
 }
 
 function isSpokenSegmentUnhealthy(s) {
@@ -311,7 +315,9 @@ function applyFinalBatchMetadataToEpisode(targetEp, updatedSegments, fullAudioPa
   if (narrationSynced && currentMasterSig) targetEp.masterAudioSignature = currentMasterSig;
   const hasRemainingOutdated = Array.isArray(targetEp.scriptData?.segments) &&
     targetEp.scriptData.segments.some(isSpokenSegmentUnhealthy);
-  targetEp.audioOutdated = Boolean(hasRemainingOutdated || hasAnyFailures);
+  const nextAudioOutdated = Boolean(hasRemainingOutdated || hasAnyFailures);
+  targetEp.audioOutdated = nextAudioOutdated;
+  targetEp.isAudioOutdated = nextAudioOutdated;
 
   // Guard double invalidation when already invalidated immediately after segment persistence
   if (targetEp.renderedVideo !== null) {

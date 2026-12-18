@@ -1,6 +1,11 @@
 const fs = require("fs");
 const { MAX_NATURAL_SPEED } = require("../../utils/autoFitPlacement");
-const { readSeriesManifestAsync, readEpisodeMetadataAsync } = require("../../services/episodeService");
+const {
+  readSeriesManifestAsync,
+  readEpisodeMetadataAsync,
+  updateEpisodeMetadataAsync,
+  withSeriesMetadataLock,
+} = require("../../services/episodeService");
 const {
   autoFitProgressMap,
   autoFitAbortMap,
@@ -23,7 +28,7 @@ const {
 async function persistAutoFitRuntimeState(seriesId, episodeId, state) {
   if (!seriesId || !episodeId) return;
   try {
-    await updateEpisodeMetadataAsync(seriesId, episodeId, (latestEp) => {
+    await withSeriesMetadataLock(seriesId, () => updateEpisodeMetadataAsync(seriesId, episodeId, (latestEp) => {
       latestEp.autoFitRuntime = {
         status: state.status,
         progress: Number(state.progress) || 0,
@@ -34,7 +39,7 @@ async function persistAutoFitRuntimeState(seriesId, episodeId, state) {
         updatedAt: Date.now(),
       };
       return true;
-    }, { skipDiskHydration: true, skipNormalize: true });
+    }, { skipDiskHydration: true, skipNormalize: true }));
   } catch (error) {
     console.warn(`[Auto-Fit Speed] Could not persist runtime state: ${error.message}`);
   }
@@ -122,7 +127,7 @@ async function initAutoFitProgressState(progressKey, seriesId, episodeId, ep, to
   publishAutoFitProgress(seriesId, episodeId, autoFitProgressMap.get(progressKey));
 }
 
-function finalizeAutoFitSuccessResponse(params) {
+async function finalizeAutoFitSuccessResponse(params) {
   const { progressKey, seriesId, episodeId, ep, segments, updatedSegments, placementRes, syncedFullAudioUrl, cappedMaxSpeed } = params;
   const finalLogs = autoFitProgressMap.get(progressKey)?.logs || [];
   const realignSuffix = placementRes.realignedCount > 0 ? ` និងតម្រៀប ${placementRes.realignedCount} ឃ្លា` : "";
@@ -148,7 +153,7 @@ function finalizeAutoFitSuccessResponse(params) {
     message: successState.message,
     logs: finalLogs,
   });
-  void persistAutoFitRuntimeState(seriesId, episodeId, successState);
+  await persistAutoFitRuntimeState(seriesId, episodeId, successState);
   publishAutoFitProgress(seriesId, episodeId, autoFitProgressMap.get(progressKey));
 
   const noOverlapNote = placementRes.realignedCount > 0 ? ` និងតម្រៀប ${placementRes.realignedCount} ឃ្លាលើ VOICE 1` : "";
@@ -314,9 +319,9 @@ async function handleAutoFitSpeed(req, res) {
     }
 
     return res.json({
-      ...finalizeAutoFitSuccessResponse({
+      ...(await finalizeAutoFitSuccessResponse({
         progressKey, seriesId, episodeId, ep, segments, updatedSegments, placementRes, syncedFullAudioUrl, cappedMaxSpeed,
-      }),
+      })),
       masterSyncPending,
     });
   } catch (error) {

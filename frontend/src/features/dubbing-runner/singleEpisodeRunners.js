@@ -13,6 +13,7 @@ import {
   retranslateAllSegmentsApi,
 } from '../../services/api';
 import {
+  fetchInteractiveApi,
   fetchResilientGet,
   isTransientNetworkFetchError,
 } from '../../services/api/client';
@@ -24,12 +25,81 @@ import {
   getEpisodeBrokenSummary,
 } from '../../components/dashboard/geminiRouteHelpers';
 import { shouldSkipNonSpeechTts } from '../../utils/translationQuality';
-import { subscribeToStepProgress, waitForStepProgress } from '../../services/stepProgressStream';
+import {
+  subscribeToStepProgress,
+  waitForStepProgress,
+  subscribeToJobProgress,
+  getSharedJobsStreamState,
+} from '../../services/stepProgressStream';
 import {
   STEP_STATUS,
   normalizeDubbingOptions,
   createStepResult,
 } from './dubbingExecutionAdapter';
+
+const PROGRESS_UI_THROTTLE_MS = 350;
+
+function createThrottledProgressDispatcher(handler, intervalMs = PROGRESS_UI_THROTTLE_MS) {
+  let lastRunAt = 0;
+  let timer = null;
+  let pendingArg = null;
+  let hasPending = false;
+  let cancelled = false;
+
+  const invoke = (arg) => {
+    if (cancelled) return;
+    lastRunAt = Date.now();
+    handler(arg);
+  };
+
+  return {
+    push(arg, { immediate = false } = {}) {
+      if (cancelled) return;
+      if (immediate) {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        hasPending = false;
+        pendingArg = null;
+        invoke(arg);
+        return;
+      }
+      const elapsed = Date.now() - lastRunAt;
+      if (elapsed >= intervalMs) {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        hasPending = false;
+        pendingArg = null;
+        invoke(arg);
+        return;
+      }
+      pendingArg = arg;
+      hasPending = true;
+      if (timer === null) {
+        timer = setTimeout(() => {
+          timer = null;
+          if (cancelled || !hasPending) return;
+          const nextArg = pendingArg;
+          hasPending = false;
+          pendingArg = null;
+          invoke(nextArg);
+        }, Math.max(16, intervalMs - elapsed));
+      }
+    },
+    cancel() {
+      cancelled = true;
+      hasPending = false;
+      pendingArg = null;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
+}
 
 function createTimedAbortSignal(parentSignal, timeoutMs) {
   const controller = new AbortController();
@@ -95,12 +165,149 @@ async function hydrateSingleEpisodeIfNeeded(
   return ep;
 }
 
+const TERMINAL_TRANSLATE_STATUSES = new Set(['completed', 'review_needed', 'failed', 'cancelled']);
+
+async function cancelActiveTranslateJob(jobId, seriesId, episodeId) {
+  try {
+    const latestStatusRes = await getJobStatus(jobId, { seriesId, episodeId }).catch(() => null);
+    const latestStatus = latestStatusRes?.status || latestStatusRes?.job?.status;
+    const stillActiveOnBackend = !latestStatus || ['running', 'queued', 'processing', 'recovering'].includes(latestStatus);
+    if (stillActiveOnBackend) {
+      const cancelRes = await fetchInteractiveApi(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ seriesId, episodeId }),
+      });
+      if (!cancelRes.ok && cancelRes.status !== 409 && cancelRes.status !== 404) {
+        console.warn(`[DubbingRunner] Cancellation request for job ${jobId} returned HTTP ${cancelRes.status}`);
+      }
+    }
+  } catch (cancelErr) {
+    console.error(`[DubbingRunner] Error cancelling job ${jobId}:`, cancelErr.message);
+  }
+}
+
+function waitForTranslateJobCompletion({
+  jobId,
+  seriesId,
+  episodeId,
+  attachedExistingJob = false,
+  signal = null,
+  onSnapshot = null,
+}) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let lastSseEventAt = Date.now();
+    let fallbackTimer = null;
+    let watchdogTimer = null;
+    let pollInFlight = false;
+    let unsubscribe = () => {};
+
+    const cleanup = () => {
+      if (fallbackTimer) {
+        clearInterval(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (watchdogTimer) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
+      signal?.removeEventListener('abort', handleAbort);
+      try { unsubscribe(); } catch (_) {}
+    };
+
+    const finishResolve = (snapshot) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(snapshot);
+    };
+
+    const handleSnapshot = (raw) => {
+      if (settled || !raw) return;
+      const snapshot = raw.job && !raw.status ? raw.job : raw;
+      lastSseEventAt = Date.now();
+      try { onSnapshot?.(snapshot); } catch (_) {}
+      const status = snapshot.status;
+      if (TERMINAL_TRANSLATE_STATUSES.has(status)) {
+        finishResolve(snapshot);
+      }
+    };
+
+    const pollOnce = async () => {
+      if (settled || signal?.aborted || pollInFlight) return null;
+      pollInFlight = true;
+      const pollTimed = createTimedAbortSignal(signal, 12000);
+      try {
+        const st = await getJobStatus(jobId, { seriesId, episodeId, signal: pollTimed.signal }).catch(() => null);
+        if (st && !settled && !signal?.aborted) {
+          handleSnapshot(st);
+        }
+        return st;
+      } finally {
+        pollInFlight = false;
+        pollTimed.cleanup();
+      }
+    };
+
+    const handleAbort = async () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      await cancelActiveTranslateJob(jobId, seriesId, episodeId);
+      reject(new Error('Translation aborted by user'));
+    };
+
+    if (signal?.aborted) {
+      void handleAbort();
+      return;
+    }
+
+    signal?.addEventListener('abort', handleAbort, { once: true });
+
+    unsubscribe = subscribeToJobProgress({
+      jobId,
+      onProgress: (jobPayload) => handleSnapshot(jobPayload),
+      poll: () => getJobStatus(jobId, { seriesId, episodeId, signal }).catch(() => null),
+    });
+
+    if (attachedExistingJob || getSharedJobsStreamState() !== 'open') {
+      void pollOnce();
+    }
+
+    // Fast fallback poll ONLY while SSE stream is not open; idle watchdog recovers missed SSE events.
+    fallbackTimer = setInterval(() => {
+      if (settled || signal?.aborted) return;
+      if (getSharedJobsStreamState() !== 'open') {
+        void pollOnce();
+      }
+    }, 1000);
+
+    watchdogTimer = setInterval(() => {
+      if (settled || signal?.aborted) return;
+      if (Date.now() - lastSseEventAt >= 4000) {
+        void pollOnce();
+      }
+    }, 4000);
+  });
+}
+
 /**
  * 1. Translate a Single Episode (Awaits 100% completion before resolving)
  * Skips immediately if episode already has script and options.force is not set (NO repair, NO TTS here).
  */
 export async function runSingleTranslate(ep, options = {}, signal = null, ctx = {}) {
-  const { activeSeries, seriesId: originSeriesId, updateRunnerState, setRunnerLiveStats, markEpisodeActive, markEpisodeInactive, isBatchRun = false } = ctx;
+  const {
+    activeSeries,
+    seriesId: originSeriesId,
+    patchEpisode,
+    updateRunnerState,
+    setRunnerLiveStats,
+    markEpisodeActive,
+    markEpisodeInactive,
+    updateTrackedJob,
+    isBatchRun = false,
+  } = ctx;
   if (!ep) return createStepResult({ status: STEP_STATUS.FAILED, error: 'No episode provided' });
   const initialSeriesId = originSeriesId || ep?.seriesId || activeSeries?.id || 'drama_project';
   ep = await hydrateSingleEpisodeIfNeeded(ep, initialSeriesId, {
@@ -131,6 +338,7 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
 
   try {
     let jobRes;
+    let attachedExistingJob = false;
     try {
       jobRes = await startGenerationJob({
         videoId,
@@ -163,6 +371,7 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
       if (startErr.status === 409 && isTrackableJob) {
         console.log(`[Translate 📝] Job already active (#${existingJobId}) for EP${ep.episodeNumber || ep.id}. Attaching to existing job...`);
         jobRes = { jobId: existingJobId, status: 'running' };
+        attachedExistingJob = true;
       } else if (startErr.status === 409 && (startErr.data?.alreadyCompleted || startErr.data?.requireConfirmation)) {
         console.log(`[Translate 📝] Episode EP${ep.episodeNumber || ep.id} is already completed on backend (${startErr.data?.segmentsCount || 'verified'} segments). Skipping gracefully.`);
         return createStepResult({
@@ -180,6 +389,7 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
     if (!jobId) {
       throw new Error(jobRes?.error || 'Failed to start translation job');
     }
+    try { updateTrackedJob?.({ jobId, videoRef }); } catch (_) {}
 
   setRunnerLiveStats((prev) => ({
     ...prev,
@@ -226,7 +436,7 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
   // If user clicked Stop while startGenerationJob POST was in flight, cancel backend job immediately
   if (signal?.aborted) {
     try {
-      await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      await fetchInteractiveApi(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ seriesId, episodeId: ep.id }),
@@ -235,51 +445,12 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
     throw new Error('Translation aborted by user');
   }
 
-  // Poll until 100% completed on disk
+  // Listen on shared SSE stream (0ms completion detection) with automatic polling fallback
   let lastLoggedProgress = -1;
-  while (!signal?.aborted) {
-    await new Promise((resolve) => {
-      if (signal?.aborted) return resolve();
-      const timer = setTimeout(() => {
-        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-        resolve();
-      }, 1500);
-      const onAbort = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    });
-    if (signal?.aborted) {
-      try {
-        const latestStatusRes = await getJobStatus(jobId, { seriesId, episodeId: ep.id }).catch(() => null);
-        const latestStatus = latestStatusRes?.status || latestStatusRes?.job?.status;
-        const stillActiveOnBackend = !latestStatus || ['running', 'queued', 'processing', 'recovering'].includes(latestStatus);
-        if (stillActiveOnBackend) {
-          const cancelRes = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ seriesId, episodeId: ep.id }),
-          });
-          if (!cancelRes.ok && cancelRes.status !== 409 && cancelRes.status !== 404) {
-            console.warn(`[DubbingRunner] Cancellation request for job ${jobId} returned HTTP ${cancelRes.status}`);
-          }
-        }
-      } catch (cancelErr) {
-        console.error(`[DubbingRunner] Error cancelling job ${jobId}:`, cancelErr.message);
-      }
-      throw new Error('Translation aborted by user');
-    }
-    const pollTimed = createTimedAbortSignal(signal, 12000);
-    let st = null;
-    try {
-      st = await getJobStatus(jobId, { seriesId, episodeId: ep.id, signal: pollTimed.signal }).catch(() => null);
-    } finally {
-      pollTimed.cleanup();
-    }
+  const applySnapshot = (st) => {
     const curStatus = st?.status || st?.job?.status;
     const progress = Number(st?.progress || st?.job?.progress || 0);
-    const stageMsg = st?.stageMessage || st?.job?.stageMessage || '';
+    const stageMsg = st?.stageMessage || st?.job?.stageMessage || st?.message || '';
     const rawLogs = st?.logs || st?.job?.logs || [];
 
     updateRunnerState('translate', { progress, message: stageMsg });
@@ -318,83 +489,137 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
       lastLoggedProgress = progress;
       console.log(`[Translate 📝] EP${ep.episodeNumber || ep.id}: ${progress}% - ${stageMsg || 'កំពុងដំណើរការ...'}`);
     }
+  };
 
-    if (curStatus === 'completed') {
-      const fmRep = st?.finalResult?.fillMissingReport || st?.finalResult?.pipelineMeta?.fillMissingReport || null;
-      const doneMsg = norm.fillMissing
-        ? (fmRep
-          ? `🧩 បំពេញកន្លែងបាត់រួចរាល់ (+${fmRep.addedCount || 0} ឃ្លាថ្មី · រក្សាចាស់ ${fmRep.keptExistingCount || 0} · លុបស្ទួន ${fmRep.removedDuplicatesCount || 0})`
-          : '🧩 បំពេញកន្លែងបាត់រួចរាល់ 100%')
-        : (norm.ocrOnly ? '📄 ចាប់ Chinese .SRT រួចរាល់ 100%' : 'បកប្រែ Script រួចរាល់ 100%');
-      console.log(`[Translate 📝] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់!${norm.fillMissing && fmRep ? ` (+${fmRep.addedCount || 0}, -${fmRep.removedDuplicatesCount || 0} dup)` : ''}`);
-      setRunnerLiveStats((prev) => ({
-        ...prev,
-        translate: {
-          ...prev.translate,
-          [ep.id]: {
-            ...(prev.translate?.[ep.id] || {}),
-            percent: 100,
-            ocrOnly: Boolean(norm.ocrOnly),
-            fillMissing: Boolean(norm.fillMissing),
-            generationMode: norm.generationMode,
-            isDone: true,
-            stageMessage: doneMsg,
-            message: doneMsg,
-          },
-        },
-      }));
-      return createStepResult({ status: STEP_STATUS.COMPLETED, jobId, data: st });
-    }
-    if (curStatus === 'review_needed') {
-      const reviewMsg = stageMsg || st?.error || st?.job?.error || 'Translation / OCR requires review';
-      console.warn(`[Translate 📝] ⚠️ EP${ep.episodeNumber || ep.id} រក្សាទុករួច តែត្រូវការផ្ទៀងផ្ទាត់ (Review Needed):`, reviewMsg);
-      setRunnerLiveStats((prev) => ({
-        ...prev,
-        translate: {
-          ...prev.translate,
-          [ep.id]: {
-            ...(prev.translate?.[ep.id] || {}),
-            percent: 99,
-            isDone: true,
-            isFailed: false,
-            reviewNeeded: true,
-            stageMessage: `⚠️ ត្រូវការជួសជុល: ${reviewMsg}`,
-            message: `⚠️ ត្រូវការជួសជុល: ${reviewMsg}`,
-          },
-        },
-      }));
-      return createStepResult({
-        status: STEP_STATUS.REVIEW_NEEDED,
-        jobId,
-        data: st,
-        error: reviewMsg,
-      });
-    }
-    if (curStatus === 'failed') {
-      const rawErr = st?.error || st?.job?.error || stageMsg || 'Translation failed';
-      console.error(`[Translate 📝] ❌ EP${ep.episodeNumber || ep.id} បរាជ័យ:`, rawErr);
-      setRunnerLiveStats((prev) => ({
-        ...prev,
-        translate: {
-          ...prev.translate,
-          [ep.id]: {
-            ...(prev.translate?.[ep.id] || {}),
-            isFailed: true,
-            stageMessage: `បរាជ័យ: ${rawErr}`,
-            message: `បរាជ័យ: ${rawErr}`,
-          },
-        },
-      }));
-      return createStepResult({
-        status: STEP_STATUS.FAILED,
-        jobId,
-        error: rawErr,
-        success: false,
-      });
+  let st = await waitForTranslateJobCompletion({
+    jobId,
+    seriesId,
+    episodeId: ep.id,
+    attachedExistingJob,
+    signal,
+    onSnapshot: applySnapshot,
+  });
+
+  let curStatus = st?.status || st?.job?.status;
+  if ((curStatus === 'completed' || curStatus === 'review_needed') && !st?.finalResult) {
+    const detailTimed = createTimedAbortSignal(signal, 12000);
+    try {
+      const fullSt = await getJobStatus(jobId, { seriesId, episodeId: ep.id, signal: detailTimed.signal }).catch(() => null);
+      if (fullSt) {
+        st = fullSt;
+        curStatus = st?.status || st?.job?.status || curStatus;
+      }
+    } finally {
+      detailTimed.cleanup();
     }
   }
+  const stageMsg = st?.stageMessage || st?.job?.stageMessage || st?.message || '';
 
-  return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
+  const patchTranslateFinalResult = (finalResult, statusValue) => {
+    if (typeof patchEpisode !== 'function' || !Array.isArray(finalResult?.segments)) {
+      return false;
+    }
+    try {
+      const finalSegs = finalResult.segments;
+      const patchedEp = patchEpisode(ep.id, {
+        scriptData: {
+          ...finalResult,
+          hasScript: finalSegs.length > 0,
+          updatedAt: Date.now(),
+        },
+        ...(finalResult.speakerRegistry ? { speakerRegistry: finalResult.speakerRegistry } : {}),
+        hasScript: finalSegs.length > 0,
+        segmentCount: finalSegs.length,
+        generationMode: finalResult.generationMode || norm.generationMode,
+        ...(finalResult.step1Timing ? { step1Timing: finalResult.step1Timing } : {}),
+        ...(finalResult.ocrOnly !== undefined ? { ocrOnly: Boolean(finalResult.ocrOnly) } : {}),
+        status: statusValue,
+      }, { syncWorkspace: true });
+      return Boolean(patchedEp);
+    } catch (_) {
+      return false;
+    }
+  };
+
+  if (curStatus === 'completed') {
+    const fmRep = st?.finalResult?.fillMissingReport || st?.finalResult?.pipelineMeta?.fillMissingReport || null;
+    const doneMsg = norm.fillMissing
+      ? (fmRep
+        ? `🧩 បំពេញកន្លែងបាត់រួចរាល់ (+${fmRep.addedCount || 0} ឃ្លាថ្មី · រក្សាចាស់ ${fmRep.keptExistingCount || 0} · លុបស្ទួន ${fmRep.removedDuplicatesCount || 0})`
+        : '🧩 បំពេញកន្លែងបាត់រួចរាល់ 100%')
+      : (norm.ocrOnly ? '📄 ចាប់ Chinese .SRT រួចរាល់ 100%' : 'បកប្រែ Script រួចរាល់ 100%');
+    console.log(`[Translate 📝] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់!${norm.fillMissing && fmRep ? ` (+${fmRep.addedCount || 0}, -${fmRep.removedDuplicatesCount || 0} dup)` : ''}`);
+    setRunnerLiveStats((prev) => ({
+      ...prev,
+      translate: {
+        ...prev.translate,
+        [ep.id]: {
+          ...(prev.translate?.[ep.id] || {}),
+          percent: 100,
+          ocrOnly: Boolean(norm.ocrOnly),
+          fillMissing: Boolean(norm.fillMissing),
+          generationMode: norm.generationMode,
+          isDone: true,
+          stageMessage: doneMsg,
+          message: doneMsg,
+        },
+      },
+    }));
+
+    const patched = patchTranslateFinalResult(st?.finalResult, norm.ocrOnly ? 'ocr_ready' : 'translated');
+    return createStepResult({ status: STEP_STATUS.COMPLETED, jobId, data: st, patched });
+  }
+  if (curStatus === 'review_needed') {
+    const reviewMsg = stageMsg || st?.error || st?.job?.error || 'Translation / OCR requires review';
+    console.warn(`[Translate 📝] ⚠️ EP${ep.episodeNumber || ep.id} រក្សាទុករួច តែត្រូវការផ្ទៀងផ្ទាត់ (Review Needed):`, reviewMsg);
+    setRunnerLiveStats((prev) => ({
+      ...prev,
+      translate: {
+        ...prev.translate,
+        [ep.id]: {
+          ...(prev.translate?.[ep.id] || {}),
+          percent: 99,
+          isDone: true,
+          isFailed: false,
+          reviewNeeded: true,
+          stageMessage: `⚠️ ត្រូវការជួសជុល: ${reviewMsg}`,
+          message: `⚠️ ត្រូវការជួសជុល: ${reviewMsg}`,
+        },
+      },
+    }));
+    const patched = patchTranslateFinalResult(st?.finalResult, 'review_needed');
+    return createStepResult({
+      status: STEP_STATUS.REVIEW_NEEDED,
+      jobId,
+      data: st,
+      error: reviewMsg,
+      patched,
+    });
+  }
+  if (curStatus === 'failed') {
+    const rawErr = st?.error || st?.job?.error || stageMsg || 'Translation failed';
+    console.error(`[Translate 📝] ❌ EP${ep.episodeNumber || ep.id} បរាជ័យ:`, rawErr);
+    setRunnerLiveStats((prev) => ({
+      ...prev,
+      translate: {
+        ...prev.translate,
+        [ep.id]: {
+          ...(prev.translate?.[ep.id] || {}),
+          isFailed: true,
+          stageMessage: `បរាជ័យ: ${rawErr}`,
+          message: `បរាជ័យ: ${rawErr}`,
+        },
+      },
+    }));
+    return createStepResult({
+      status: STEP_STATUS.FAILED,
+      jobId,
+      error: rawErr,
+      success: false,
+    });
+  }
+
+  return createStepResult({ status: STEP_STATUS.CANCELLED, jobId, reason: curStatus || 'aborted', data: st });
 } finally {
   markEpisodeInactive(ep.id);
   if (!isBatchRun) {
@@ -537,7 +762,7 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
 
     if (signal?.aborted) {
       try {
-        await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        await fetchInteractiveApi(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ seriesId, episodeId: ep.id }),
@@ -566,7 +791,7 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
           const latestStatus = latestRes?.status || latestRes?.job?.status;
           const stillActiveOnBackend = !latestStatus || ['running', 'queued', 'processing', 'recovering'].includes(latestStatus);
           if (stillActiveOnBackend) {
-            const cancelRes = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+            const cancelRes = await fetchInteractiveApi(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ seriesId, episodeId: ep.id }),
@@ -784,8 +1009,18 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   }
 
   const hasUnresolvedSpokenSegments = segments.some((s) => {
-    if (shouldSkipNonSpeechTts(s)) return false;
-    const isSpoken = s && (s.isSpoken !== false) && Boolean(s.khmer || s.khmerText || s.khmerTranslatedText || s.text);
+    if (
+      !s ||
+      s.skipTts === true ||
+      s.skipTTS === true ||
+      s.ttsStatus === 'skipped_non_speech' ||
+      s.status === 'skipped_non_speech' ||
+      s.ttsStatus === 'empty_text' ||
+      shouldSkipNonSpeechTts(s)
+    ) {
+      return false;
+    }
+    const isSpoken = (s.isSpoken !== false) && Boolean(s.khmer || s.khmerText || s.khmerTranslatedText || s.text);
     if (!isSpoken) return false;
     const statusLower = String(s.ttsStatus || s.status || '').toLowerCase();
     return (
@@ -813,6 +1048,24 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   let pollTimer = null;
   try {
     if (norm.force) {
+      // Clear stale segment audioUrl refs in React state BEFORE deleting MP3 files on disk
+      // so Studio's SegmentAudioPool / usePlayerAudioSync never fires 404 requests for deleted files.
+      patchEpisode(ep.id, {
+        fullAudioUrl: null,
+        fullAudioPath: null,
+        isAudioReady: false,
+        audioReady: false,
+        scriptData: {
+          ...(ep.scriptData || {}),
+          segments: segments.map((s) => ({
+            ...s,
+            audioUrl: null,
+            audioPath: null,
+            audioGenerated: false,
+            ttsStatus: s?.skipTts ? s.ttsStatus : 'pending',
+          })),
+        },
+      });
       try {
         await resetEpisodeStateApi({ seriesId, episodeId: ep.id, resetType: 'voice' });
       } catch (rErr) {
@@ -848,6 +1101,52 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
 
   let lastReportedCurrent = 0;
   let lastReportedPct = 10;
+  const applyVoiceProgressUi = (pData) => {
+    if (!pData) return;
+    const cur = Math.max(lastReportedCurrent, pData.current || 0);
+    const tot = pData.total || segments.length;
+    const rawPct = pData.status === 'completed'
+      ? 100
+      : (pData.stage === 'syncing'
+      ? 96
+      : (tot > 0 ? Math.min(95, Math.max(10, Math.round((cur / tot) * 100))) : 15));
+    const pct = Math.max(lastReportedPct, rawPct);
+    lastReportedPct = pct;
+    const stageText = pData.stage === 'syncing'
+      ? `[EP${ep.episodeNumber || ep.id}] ផ្គុំ Master Narration (${pct}%)...`
+      : `[EP${ep.episodeNumber || ep.id}] សំយោគ ${cur}/${tot} ឃ្លា (${pct}%)...`;
+    updateRunnerState('voice', { progress: pct, message: stageText });
+    setRunnerLiveStats((prev) => {
+      const prevStats = prev.tts?.[ep.id] || { logs: [] };
+      const currentLogs = [...(prevStats.logs || [])];
+      if (cur > lastReportedCurrent) {
+        lastReportedCurrent = cur;
+        currentLogs.push({
+          time: new Date().toLocaleTimeString(),
+          progress: pct,
+          message: `🎙️ សំយោគសំឡេង: ${cur}/${tot} ឃ្លា (${pct}%)`,
+        });
+      }
+      return {
+        ...prev,
+        tts: {
+          ...prev.tts,
+          [ep.id]: {
+            current: cur,
+            total: tot,
+            percent: pct,
+            isDone: pData.status === 'completed',
+            isFailed: ['error', 'failed'].includes(pData.status),
+            message: pData.stage === 'syncing'
+              ? '🎧 FFmpeg Hierarchical Sync: កំពុងផ្គុំសំឡេងខ្មែរ Master Narration...'
+              : `កំពុងសំយោគ ${cur}/${tot} ឃ្លា (${pct}%)...`,
+            logs: currentLogs,
+          },
+        },
+      };
+    });
+  };
+  const throttledVoiceProgress = createThrottledProgressDispatcher(applyVoiceProgressUi);
   const pollTtsProgress = async () => {
     try {
       const pRes = await fetchResilientGet(
@@ -887,48 +1186,12 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
             });
           } catch (_) {}
         }
-        const cur = Math.max(lastReportedCurrent, pData.current || 0);
-        const tot = pData.total || segments.length;
-        const rawPct = pData.status === 'completed'
-          ? 100
-          : (pData.stage === 'syncing'
-          ? 96
-          : (tot > 0 ? Math.min(95, Math.max(10, Math.round((cur / tot) * 100))) : 15));
-        const pct = Math.max(lastReportedPct, rawPct);
-        lastReportedPct = pct;
-        const stageText = pData.stage === 'syncing'
-          ? `[EP${ep.episodeNumber || ep.id}] ផ្គុំ Master Narration (${pct}%)...`
-          : `[EP${ep.episodeNumber || ep.id}] សំយោគ ${cur}/${tot} ឃ្លា (${pct}%)...`;
-        updateRunnerState('voice', { progress: pct, message: stageText });
-        setRunnerLiveStats((prev) => {
-          const prevStats = prev.tts?.[ep.id] || { logs: [] };
-          const currentLogs = [...(prevStats.logs || [])];
-          if (cur > lastReportedCurrent) {
-            lastReportedCurrent = cur;
-            currentLogs.push({
-              time: new Date().toLocaleTimeString(),
-              progress: pct,
-              message: `🎙️ សំយោគសំឡេង: ${cur}/${tot} ឃ្លា (${pct}%)`,
-            });
-          }
-          return {
-            ...prev,
-            tts: {
-              ...prev.tts,
-              [ep.id]: {
-                current: cur,
-                total: tot,
-                percent: pct,
-                isDone: pData.status === 'completed',
-                isFailed: ['error', 'failed'].includes(pData.status),
-                message: pData.stage === 'syncing'
-                  ? '🎧 FFmpeg Hierarchical Sync: កំពុងផ្គុំសំឡេងខ្មែរ Master Narration...'
-                  : `កំពុងសំយោគ ${cur}/${tot} ឃ្លា (${pct}%)...`,
-                logs: currentLogs,
-              },
-            },
-          };
-        });
+        const isTerminalOrStageBoundary =
+          pData.status === 'completed' ||
+          pData.status === 'error' ||
+          pData.status === 'failed' ||
+          pData.stage === 'syncing';
+        throttledVoiceProgress.push(pData, { immediate: isTerminalOrStageBoundary });
       }
     },
   });
@@ -960,6 +1223,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
       signal,
     });
   } finally {
+    throttledVoiceProgress.cancel();
     if (pollTimer) pollTimer();
   }
 
@@ -1024,6 +1288,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
           : {}),
         audioGenerated: failedCount === 0,
         audioOutdated: failedCount > 0,
+        isAudioOutdated: failedCount > 0,
       }, { syncWorkspace: true });
     } catch (_) {}
   } else if (typeof refreshEpisode === 'function') {
@@ -1362,6 +1627,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     message: `[EP${ep.episodeNumber || ep.id}] កំពុងបិទសំឡេងចិន (${presetLabel})...`,
   });
 
+  let throttledDemucsProgress = null;
   try {
     setRunnerLiveStats((prev) => ({
       ...prev,
@@ -1413,7 +1679,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     }
     return scoped;
   };
-  const handleDemucsProgress = (prog) => {
+  const applyDemucsProgressUi = (prog) => {
     if (prog && prog.status !== 'idle') {
         const matches = doesProgressMatchSeparationJob(prog, {
           seriesId,
@@ -1492,6 +1758,17 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
           console.log(`[Clean BGM 🔇] EP${ep.episodeNumber || ep.id}: ${pct}% - ${prog.message || 'កំពុងបំបែកសំឡេង Demucs...'}`);
         }
     }
+  };
+  throttledDemucsProgress = createThrottledProgressDispatcher(applyDemucsProgressUi);
+  const handleDemucsProgress = (prog) => {
+    if (!prog || prog.status === 'idle') return;
+    const pct = Math.min(100, Math.max(0, Number(prog.progress || prog.percent || 0)));
+    const isTerminal =
+      prog.status === 'completed' ||
+      prog.status === 'error' ||
+      prog.status === 'failed' ||
+      Boolean(prog.isDone || prog.isFailed || pct >= 100);
+    throttledDemucsProgress.push(prog, { immediate: isTerminal });
   };
 
   const triggerSeparateAudioWithLiveProgress = async () => {
@@ -1982,6 +2259,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
 
     return createStepResult({ status: STEP_STATUS.COMPLETED, data: sepRes });
   } finally {
+    throttledDemucsProgress?.cancel();
     markEpisodeInactive(ep.id);
     if (!isBatchRun) {
       updateRunnerState('clean_bgm', (prev) => (prev.currentEpId === ep.id ? { ...prev, status: 'idle' } : prev));

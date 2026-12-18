@@ -51,6 +51,8 @@ const {
   isBottomDialogueOcrCue,
   scopeBottomOcrObservation,
   deduplicateFastOcrCues,
+  normalizeListenerVisualHint,
+  normalizeSceneRelationHint,
 } = require('./stage3VisionBatchRunner');
 const {
   classifyTextEvent,
@@ -137,6 +139,7 @@ async function extractChineseSubtitles({
   series = null,
   episode = null,
   ocrRegion = null,
+  ocrZone = null,
   videoWidth = null,
   videoHeight = null,
   blurRegion = null,
@@ -166,7 +169,8 @@ async function extractChineseSubtitles({
     roiYMax,
     roiXMin,
     roiXMax,
-    ocrRegion,
+    ocrRegion: ocrRegion || ocrZone,
+    ocrZone,
     videoWidth: effectiveVideoWidth,
     videoHeight: effectiveVideoHeight,
     blurRegion,
@@ -337,6 +341,7 @@ async function extractChineseSubtitles({
   const prepassStartTime = Date.now();
   try {
     checkAbort();
+    const roiCropFilter = buildFfmpegRoiCropFilter(resolvedOcrRoi);
     // 1. STEP 1: Change-driven sampling pre-pass (local FFmpeg pixel-diff, zero API calls)
     const { changePoints = [], cueStates = [], frameDiffs = [] } = await detectSubtitleChangePoints(
       videoPath,
@@ -345,7 +350,7 @@ async function extractChineseSubtitles({
       5.0,
       {
         signal,
-        roiCrop: buildFfmpegRoiCropFilter(resolvedOcrRoi),
+        roiCrop: roiCropFilter,
         minPeakDist: fastOcrActive ? 0.40 : 0.35,
         minCueDurationSec: fastOcrActive ? 0.35 : 0.35,
       }
@@ -367,6 +372,18 @@ async function extractChineseSubtitles({
       if (inRange.length === 0) return 999;
       return inRange.reduce(
         (max, d) => Math.max(max, typeof d?.subDiff === 'number' ? d.subDiff : (typeof d?.diff === 'number' ? d.diff : 0)),
+        0
+      );
+    }
+
+    function getMaxBrightChangeBetween(startT, endT) {
+      if (!Array.isArray(frameDiffs) || frameDiffs.length === 0) return 1;
+      const minT = Math.min(startT, endT);
+      const maxT = Math.max(startT, endT);
+      const inRange = frameDiffs.filter((d) => d && typeof d.timestampSec === 'number' && d.timestampSec >= minT && d.timestampSec <= maxT);
+      if (inRange.length === 0) return 1;
+      return inRange.reduce(
+        (max, d) => Math.max(max, typeof d?.brightChangeRatio === 'number' ? d.brightChangeRatio : 0),
         0
       );
     }
@@ -393,7 +410,7 @@ async function extractChineseSubtitles({
       return true;
     }
 
-    // (a) Change-point frames & dual-read frames (in fast_ocr mode, read midpoint + second sample for cues >= 1.2s to avoid 2x redundant OCR on static cues)
+    // (a) Change-point frames & dual-read frames (in fast_ocr mode, read midpoint; only add second sample for long cues >= 2.8s or when ROI pixel/bright diff indicates mid-cue change)
     const scheduleMidpointOnly = Boolean(fastOcrActive);
     if (scheduleMidpointOnly && cueStates.length > 0) {
       for (const cs of cueStates) {
@@ -403,8 +420,14 @@ async function extractChineseSubtitles({
 
         if (cs.duration >= 1.2) {
           const secondSec = Number((cs.startSec + cs.duration * 0.75).toFixed(2));
-          trySchedule(secondSec, `cue_${cs.cueIndex}_sampleB`, 0.20);
-          cueSamples.set(secondSec, cs);
+          const hasMidCueChange =
+            cs.duration >= 2.8 ||
+            getMaxSubtitleDiffBetween(midSec, secondSec) >= 2.5 ||
+            getMaxBrightChangeBetween(midSec, secondSec) >= 0.0020;
+          if (hasMidCueChange) {
+            trySchedule(secondSec, `cue_${cs.cueIndex}_sampleB`, 0.20);
+            cueSamples.set(secondSec, cs);
+          }
         }
       }
     } else if (cueStates.length > 0) {
@@ -443,6 +466,35 @@ async function extractChineseSubtitles({
 
       if (!isCovered && cueSamples.has(rounded)) {
         isCovered = true;
+      }
+
+      if (!isCovered && scheduleMidpointOnly && cueStates.length > 0 && frameDiffs.length > 0) {
+        const coveringCue = cueStates.find((cs) => cs.startSec <= rounded && rounded <= cs.endSec);
+        if (coveringCue) {
+          const cueMid = Number(((coveringCue.startSec + coveringCue.endSec) / 2).toFixed(2));
+          if (scheduled.has(cueMid)) {
+            const innerLo = Math.max(coveringCue.startSec + 0.15, Math.min(cueMid, rounded));
+            const innerHi = Math.min(coveringCue.endSec - 0.15, Math.max(cueMid, rounded));
+            if (innerHi <= innerLo) {
+              isCovered = true;
+            } else {
+              const interiorDiffs = frameDiffs.filter(
+                (d) => d && typeof d.timestampSec === 'number' && d.timestampSec >= innerLo && d.timestampSec <= innerHi
+              );
+              const maxInteriorSubDiff = interiorDiffs.reduce(
+                (m, d) => Math.max(m, typeof d?.subDiff === 'number' ? d.subDiff : 0),
+                0
+              );
+              const maxInteriorBright = interiorDiffs.reduce(
+                (m, d) => Math.max(m, typeof d?.brightChangeRatio === 'number' ? d.brightChangeRatio : 0),
+                0
+              );
+              if (maxInteriorSubDiff < 4.0 && maxInteriorBright < 0.0020) {
+                isCovered = true;
+              }
+            }
+          }
+        }
       }
 
       if (!isCovered) {
@@ -503,14 +555,14 @@ async function extractChineseSubtitles({
     const extractStartTime = Date.now();
     if (timesToExtract.length > 0) {
       try {
-        extractedFrames = await extractFramesAtTimestamps(videoPath, timesToExtract, tempDir, { signal });
+        extractedFrames = await extractFramesAtTimestamps(videoPath, timesToExtract, tempDir, { signal, cropFilter: roiCropFilter });
       } catch (extractErr) {
         if (extractErr?.name === 'AbortError' || signal?.aborted) {
           throw extractErr?.name === 'AbortError' ? extractErr : createAbortError('Stage 3 OCR aborted');
         }
         console.warn('[Stage 3 Extract Subtitles] Timestamp extraction error, attempting streaming fallback:', extractErr.message);
         const fps = Math.min(2.0, Math.max(0.8, parseFloat((1 / effectiveStep).toFixed(2))));
-        extractedFrames = await extractFramesStreaming(videoPath, safeStartSec, durationSec, fps, tempDir, { signal });
+        extractedFrames = await extractFramesStreaming(videoPath, safeStartSec, durationSec, fps, tempDir, { signal, cropFilter: roiCropFilter });
       }
     } else {
       console.log(`[Stage 3 OCR] ⚡ All candidate frames already verified in checkpoint (${completedMap.size} frames). Skipping FFmpeg frame extraction.`);
@@ -584,14 +636,17 @@ async function extractChineseSubtitles({
           }
 
           try {
+            const allFramesPreCropped = pendingForLocalOcr.length > 0 && pendingForLocalOcr.every((f) => f.alreadyCropped === true);
             const ocrRun = await runLocalChineseOcr({
               frames: pendingForLocalOcr,
-              options: {
-                roiYMin: resolvedOcrRoi.roiYMin,
-                roiYMax: resolvedOcrRoi.roiYMax,
-                roiXMin: resolvedOcrRoi.roiXMin,
-                roiXMax: resolvedOcrRoi.roiXMax,
-              },
+              options: allFramesPreCropped
+                ? { roiYMin: 0, roiYMax: 1, roiXMin: 0, roiXMax: 1 }
+                : {
+                    roiYMin: resolvedOcrRoi.roiYMin,
+                    roiYMax: resolvedOcrRoi.roiYMax,
+                    roiXMin: resolvedOcrRoi.roiXMin,
+                    roiXMax: resolvedOcrRoi.roiXMax,
+                  },
               onBatchComplete: (rows) => {
                 for (const row of rows) {
                   if (row.ocrStatus !== 'failed') localReads.set(row.timestampSec, row);
@@ -682,6 +737,8 @@ async function extractChineseSubtitles({
                     visualGender: 'unknown',
                     speakerGender: 'UNKNOWN',
                     speakerVisualHint: '',
+                    listenerVisualHint: null,
+                    sceneRelationHint: null,
                     deliveryType: 'dialogue',
                     genderConfidence: 0.5,
                     ocrStatus: 'verified_empty',
@@ -707,6 +764,8 @@ async function extractChineseSubtitles({
                     visualGender: 'unknown',
                     speakerGender: 'UNKNOWN',
                     speakerVisualHint: '',
+                    listenerVisualHint: null,
+                    sceneRelationHint: null,
                     deliveryType: 'dialogue',
                     genderConfidence: 0.5,
                     ocrStatus: 'verified_empty',
@@ -761,6 +820,8 @@ async function extractChineseSubtitles({
                     visualGender: 'unknown',
                     speakerGender: 'UNKNOWN',
                     speakerVisualHint: '',
+                    listenerVisualHint: null,
+                    sceneRelationHint: null,
                     deliveryType: resolvedDelivA,
                     genderConfidence: 0.5,
                     ocrStatus: 'verified_text',
@@ -789,6 +850,8 @@ async function extractChineseSubtitles({
                     visualGender: 'unknown',
                     speakerGender: 'UNKNOWN',
                     speakerVisualHint: '',
+                    listenerVisualHint: null,
+                    sceneRelationHint: null,
                     deliveryType: resolvedDelivA,
                     genderConfidence: 0.5,
                     ocrStatus: 'verified_text',
@@ -854,6 +917,8 @@ async function extractChineseSubtitles({
                 visualGender: 'unknown',
                 speakerGender: 'UNKNOWN',
                 speakerVisualHint: '',
+                listenerVisualHint: null,
+                sceneRelationHint: null,
                 deliveryType: effLocDelivery,
                 genderConfidence: 0.5,
                 ocrStatus: 'verified_text',
@@ -895,6 +960,8 @@ async function extractChineseSubtitles({
                   visualGender: 'unknown',
                   speakerGender: 'UNKNOWN',
                   speakerVisualHint: '',
+                  listenerVisualHint: null,
+                  sceneRelationHint: null,
                   deliveryType: 'dialogue',
                   genderConfidence: 0.5,
                   ocrStatus: 'verified_empty',
@@ -975,6 +1042,8 @@ async function extractChineseSubtitles({
           visualGender: 'unknown',
           speakerGender: 'UNKNOWN',
           speakerVisualHint: '',
+          listenerVisualHint: null,
+          sceneRelationHint: null,
           deliveryType: 'dialogue',
           genderConfidence: 0.5,
           ocrStatus: isValidDialogue ? 'verified_local' : 'verified_empty',
@@ -1206,6 +1275,8 @@ async function extractChineseSubtitles({
               visualGender: 'unknown',
               speakerGender: 'UNKNOWN',
               speakerVisualHint: '',
+              listenerVisualHint: null,
+              sceneRelationHint: null,
               deliveryType: 'dialogue',
               genderConfidence: 0.5,
               ocrStatus: 'failed',
@@ -1267,6 +1338,8 @@ async function extractChineseSubtitles({
           visualGender: 'unknown',
           speakerGender: 'UNKNOWN',
           speakerVisualHint: '',
+          listenerVisualHint: null,
+          sceneRelationHint: null,
           deliveryType: 'dialogue',
           genderConfidence: 0.5,
           ocrStatus: hasHanzi ? 'verified_local_fallback' : 'verified_empty',
@@ -1297,6 +1370,8 @@ async function extractChineseSubtitles({
           visualGender: 'unknown',
           speakerGender: 'UNKNOWN',
           speakerVisualHint: '',
+          listenerVisualHint: null,
+          sceneRelationHint: null,
           deliveryType: 'dialogue',
           genderConfidence: 0.5,
           ocrStatus: 'missing',
@@ -1350,6 +1425,8 @@ async function extractChineseSubtitles({
             uncertainOcr: Boolean(obs1.uncertainOcr),
             visualGender: obs1.visualGender || obs1.speakerGender || 'unknown',
             speakerVisualHint: obs1.speakerVisualHint || '',
+            listenerVisualHint: normalizeListenerVisualHint(obs1.listenerVisualHint),
+            sceneRelationHint: normalizeSceneRelationHint(obs1.sceneRelationHint),
             deliveryType: obs1.deliveryType || 'dialogue',
             genderVotes: { [obs1.visualGender || obs1.speakerGender || 'unknown']: 1 },
           });
@@ -1367,6 +1444,8 @@ async function extractChineseSubtitles({
             uncertainOcr: Boolean(obs2.uncertainOcr),
             visualGender: obs2.visualGender || obs2.speakerGender || 'unknown',
             speakerVisualHint: obs2.speakerVisualHint || '',
+            listenerVisualHint: normalizeListenerVisualHint(obs2.listenerVisualHint),
+            sceneRelationHint: normalizeSceneRelationHint(obs2.sceneRelationHint),
             deliveryType: obs2.deliveryType || 'dialogue',
             genderVotes: { [obs2.visualGender || obs2.speakerGender || 'unknown']: 1 },
           });
@@ -1385,6 +1464,8 @@ async function extractChineseSubtitles({
               uncertainOcr: Boolean(obs.uncertainOcr),
               visualGender: obs.visualGender || obs.speakerGender || 'unknown',
               speakerVisualHint: obs.speakerVisualHint || '',
+              listenerVisualHint: normalizeListenerVisualHint(obs.listenerVisualHint),
+              sceneRelationHint: normalizeSceneRelationHint(obs.sceneRelationHint),
               deliveryType: obs.deliveryType || 'dialogue',
               genderVotes: {
                 [obs.visualGender || obs.speakerGender || 'unknown']: 1,
@@ -1415,6 +1496,10 @@ async function extractChineseSubtitles({
           const gB = obsB.visualGender || obsB.speakerGender || 'unknown';
           const resolvedVisualGender = gA === gB ? gA : (gA !== 'unknown' ? gA : gB);
           const resolvedVisualHint = obsA.speakerVisualHint || obsB.speakerVisualHint || '';
+          const resolvedListenerHint = normalizeListenerVisualHint(obsA.listenerVisualHint)
+            || normalizeListenerVisualHint(obsB.listenerVisualHint);
+          const resolvedSceneRelationHint = normalizeSceneRelationHint(obsA.sceneRelationHint)
+            || normalizeSceneRelationHint(obsB.sceneRelationHint);
           const resolvedDelivery = (obsA.deliveryType && obsA.deliveryType !== 'dialogue')
             ? obsA.deliveryType
             : (obsB.deliveryType || 'dialogue');
@@ -1430,6 +1515,8 @@ async function extractChineseSubtitles({
             uncertainOcr: false,
             visualGender: resolvedVisualGender,
             speakerVisualHint: resolvedVisualHint,
+            listenerVisualHint: resolvedListenerHint,
+            sceneRelationHint: resolvedSceneRelationHint,
             deliveryType: resolvedDelivery,
             genderVotes: {
               [gA]: 1,
@@ -1489,6 +1576,8 @@ async function extractChineseSubtitles({
             uncertainOcr: !obsA.isSharp,
             visualGender: gA,
             speakerVisualHint: obsA.speakerVisualHint || '',
+            listenerVisualHint: normalizeListenerVisualHint(obsA.listenerVisualHint),
+            sceneRelationHint: normalizeSceneRelationHint(obsA.sceneRelationHint),
             deliveryType: obsA.deliveryType || 'dialogue',
             genderVotes: { [gA]: 1 },
           });
@@ -1508,6 +1597,8 @@ async function extractChineseSubtitles({
             uncertainOcr: !obsB.isSharp,
             visualGender: gB,
             speakerVisualHint: obsB.speakerVisualHint || '',
+            listenerVisualHint: normalizeListenerVisualHint(obsB.listenerVisualHint),
+            sceneRelationHint: normalizeSceneRelationHint(obsB.sceneRelationHint),
             deliveryType: obsB.deliveryType || 'dialogue',
             genderVotes: { [gB]: 1 },
           });
@@ -1539,6 +1630,8 @@ async function extractChineseSubtitles({
             uncertainOcr: false,
             visualGender: gA,
             speakerVisualHint: obsA.speakerVisualHint || '',
+            listenerVisualHint: normalizeListenerVisualHint(obsA.listenerVisualHint),
+            sceneRelationHint: normalizeSceneRelationHint(obsA.sceneRelationHint),
             deliveryType: obsA.deliveryType || 'dialogue',
             genderVotes: { [gA]: 1 },
           });
@@ -1570,6 +1663,8 @@ async function extractChineseSubtitles({
             uncertainOcr: false,
             visualGender: gB,
             speakerVisualHint: obsB.speakerVisualHint || '',
+            listenerVisualHint: normalizeListenerVisualHint(obsB.listenerVisualHint),
+            sceneRelationHint: normalizeSceneRelationHint(obsB.sceneRelationHint),
             deliveryType: obsB.deliveryType || 'dialogue',
             genderVotes: { [gB]: 1 },
           });
@@ -1593,7 +1688,7 @@ async function extractChineseSubtitles({
         const tieExtractStart = Date.now();
         let tieFrames = [];
         try {
-          if (tieTimes.length) tieFrames = await extractFramesAtTimestamps(videoPath, tieTimes, tempDir, { signal });
+          if (tieTimes.length) tieFrames = await extractFramesAtTimestamps(videoPath, tieTimes, tempDir, { signal, cropFilter: roiCropFilter });
         } catch (tieErr) {
           if (tieErr?.name === 'AbortError' || signal?.aborted) {
             throw tieErr?.name === 'AbortError' ? tieErr : createAbortError('Stage 3 OCR aborted');
@@ -1686,12 +1781,20 @@ async function extractChineseSubtitles({
           if (resolvedText) {
             const votes = { male: 0, female: 0, unknown: 0 };
             let resolvedVisualHint = '';
+            let resolvedListenerHint = null;
+            let resolvedSceneRelationHint = null;
             let resolvedDelivery = 'dialogue';
             [obsA, obsB, obsTie].forEach((o) => {
               if (!o) return;
               const g = o.visualGender || o.speakerGender;
               if (g) votes[g] = (votes[g] || 0) + 1;
               if (!resolvedVisualHint && o.speakerVisualHint) resolvedVisualHint = o.speakerVisualHint;
+              if (!resolvedListenerHint && o.listenerVisualHint) {
+                resolvedListenerHint = normalizeListenerVisualHint(o.listenerVisualHint);
+              }
+              if (!resolvedSceneRelationHint && o.sceneRelationHint) {
+                resolvedSceneRelationHint = normalizeSceneRelationHint(o.sceneRelationHint);
+              }
               if (resolvedDelivery === 'dialogue' && o.deliveryType && o.deliveryType !== 'dialogue') {
                 resolvedDelivery = o.deliveryType;
               }
@@ -1712,6 +1815,8 @@ async function extractChineseSubtitles({
               uncertainOcr,
               visualGender: resolvedVisualGender,
               speakerVisualHint: resolvedVisualHint,
+              listenerVisualHint: resolvedListenerHint,
+              sceneRelationHint: resolvedSceneRelationHint,
               deliveryType: resolvedDelivery,
               genderVotes: votes,
             });
@@ -1923,6 +2028,8 @@ async function extractChineseSubtitles({
           uncertainOcr: !obs.isSharp,
           visualGender: isIntroductionCategory(obsCat) ? 'unknown' : (obs.visualGender || 'unknown'),
           speakerVisualHint: obs.speakerVisualHint || '',
+          listenerVisualHint: normalizeListenerVisualHint(obs.listenerVisualHint),
+          sceneRelationHint: normalizeSceneRelationHint(obs.sceneRelationHint),
           deliveryType: isIntroductionCategory(obsCat) ? 'narration' : (obs.deliveryType || 'dialogue'),
           ocrEngine: obs.ocrEngine || 'gemini-vision',
           genderVotes: { [obs.visualGender || 'unknown']: 1 },
@@ -1974,6 +2081,12 @@ async function extractChineseSubtitles({
         }
         if (!prev.speakerVisualHint && cue.speakerVisualHint) {
           prev.speakerVisualHint = cue.speakerVisualHint;
+        }
+        if (!prev.listenerVisualHint && cue.listenerVisualHint) {
+          prev.listenerVisualHint = normalizeListenerVisualHint(cue.listenerVisualHint);
+        }
+        if (!prev.sceneRelationHint && cue.sceneRelationHint) {
+          prev.sceneRelationHint = normalizeSceneRelationHint(cue.sceneRelationHint);
         }
         if ((!prev.deliveryType || prev.deliveryType === 'dialogue') && cue.deliveryType && cue.deliveryType !== 'dialogue') {
           prev.deliveryType = cue.deliveryType;
@@ -2035,6 +2148,8 @@ async function extractChineseSubtitles({
           source: 'visual_ocr',
           visualGender: obsGender || 'unknown',
           speakerVisualHint: obs.speakerVisualHint || '',
+          listenerVisualHint: normalizeListenerVisualHint(obs.listenerVisualHint),
+          sceneRelationHint: normalizeSceneRelationHint(obs.sceneRelationHint),
           deliveryType: obs.deliveryType || 'dialogue',
           genderVotes,
         };
@@ -2053,6 +2168,12 @@ async function extractChineseSubtitles({
           }
           if (!currentSegment.speakerVisualHint && obs.speakerVisualHint) {
             currentSegment.speakerVisualHint = obs.speakerVisualHint;
+          }
+          if (!currentSegment.listenerVisualHint && obs.listenerVisualHint) {
+            currentSegment.listenerVisualHint = normalizeListenerVisualHint(obs.listenerVisualHint);
+          }
+          if (!currentSegment.sceneRelationHint && obs.sceneRelationHint) {
+            currentSegment.sceneRelationHint = normalizeSceneRelationHint(obs.sceneRelationHint);
           }
           if (currentSegment.deliveryType === 'dialogue' && obs.deliveryType && obs.deliveryType !== 'dialogue') {
             currentSegment.deliveryType = obs.deliveryType;
@@ -2089,6 +2210,8 @@ async function extractChineseSubtitles({
             source: 'visual_ocr',
             visualGender: obsGender || 'unknown',
             speakerVisualHint: obs.speakerVisualHint || '',
+            listenerVisualHint: normalizeListenerVisualHint(obs.listenerVisualHint),
+            sceneRelationHint: normalizeSceneRelationHint(obs.sceneRelationHint),
             deliveryType: obs.deliveryType || 'dialogue',
             genderVotes,
           };
@@ -2162,6 +2285,8 @@ async function extractChineseSubtitles({
       textRegion: s.textRegion || '',
       visualGender: isIntro ? 'unknown' : (effectiveGenderData.visualGender || s.visualGender || 'unknown'),
       speakerVisualHint: s.speakerVisualHint || '',
+      listenerVisualHint: isIntro ? null : normalizeListenerVisualHint(s.listenerVisualHint),
+      sceneRelationHint: isIntro ? null : normalizeSceneRelationHint(s.sceneRelationHint),
       deliveryType: isIntro ? 'narration' : (s.deliveryType || 'dialogue'),
       ocrConfidence: s.ocrConfidence || 'high',
       reviewNeeded: Boolean(s.reviewNeeded),

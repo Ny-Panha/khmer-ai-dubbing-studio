@@ -1,5 +1,5 @@
 import { fetchJobStatusApi } from '../../../services/api';
-import { fetchResilientGet } from '../../../services/api/client';
+import { fetchInteractiveApi, fetchResilientGet } from '../../../services/api/client';
 import { waitForStepProgress } from '../../../services/stepProgressStream';
 import { hasEpisodeVideo, checkEpisodeHasScript } from '../geminiRouteHelpers';
 import { firstTruthy } from './geminiRouteBatchHelpers';
@@ -81,7 +81,7 @@ export async function resolveEpisodeSegmentsForTts(targetSeriesId, ep, serverEp)
 export function buildTtsProgressPollFn(targetSeriesId, episodeId, totalExpectedSegs) {
   return async () => {
     try {
-      const pRes = await fetch(`/api/tts/progress?seriesId=${targetSeriesId}&episodeId=${episodeId}&total=${totalExpectedSegs}`);
+      const pRes = await fetchResilientGet(`/api/tts/progress?seriesId=${targetSeriesId}&episodeId=${episodeId}&total=${totalExpectedSegs}`);
       const data = await pRes.json();
       const isDone = data.isDone || data.stage === 'completed';
       const status = isDone ? 'completed' : (data.stage === 'error' ? 'error' : (data.isRunning ? 'running' : 'idle'));
@@ -100,7 +100,7 @@ export function buildDemucsProgressPollFn(videoRef, targetSeriesId, episodeId) {
   return async () => {
     try {
       const url = `/api/audio/separation-progress?videoPath=${encodeURIComponent(videoRef)}&seriesId=${encodeURIComponent(targetSeriesId)}&episodeId=${encodeURIComponent(episodeId)}`;
-      const dpRes = await fetch(url);
+      const dpRes = await fetchResilientGet(url);
       if (!dpRes.ok) return null;
       return await dpRes.json();
     } catch (err) {
@@ -220,7 +220,7 @@ export function resolveEpisodeVideoRef(ep, fallback = '') {
 
 export async function postDemucsSeparateRequest({ videoRef, targetSeriesId, episodeId, separationPreset, cleanBgmMode = 'smart', force, cancellationRef }) {
   try {
-    const res = await fetch('/api/audio/separate', {
+    const res = await fetchInteractiveApi('/api/audio/separate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -248,7 +248,7 @@ export async function postDemucsSeparateRequest({ videoRef, targetSeriesId, epis
 }
 
 async function checkFinalSeparationStatus({ videoRef, targetSeriesId, episodeId, separationPreset = null, cleanBgmMode = null }) {
-  const stRes = await fetch('/api/audio/separation-status', {
+  const stRes = await fetchInteractiveApi('/api/audio/separation-status', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({

@@ -12,7 +12,7 @@ const KHMER_DIGIT_MAP = {
   '៥': '5', '៦': '6', '៧': '7', '៨': '8', '៩': '9',
 };
 const LEADING_GENDER_TAG_REGEX =
-  /^\s*[\[\u3010]\s*(តួស្រី|ស្រី|female|woman|girl|f|女|តួប្រុស|ប្រុស|male|man|boy|m|男|mixed|ប្រុស\s*\/\s*ស្រី|ស្រី\s*\/\s*ប្រុស|ចម្រុះ|unknown|មិនច្បាស់)\s*(?:([0-9\u17E0-\u17E9]+))?\s*[\]\u3011]\s*(?:[:：៖\-–—]\s*)?/i;
+  /^\s*[[\u3010]\s*(តួស្រី|ស្រី|female|woman|girl|f|女|តួប្រុស|ប្រុស|male|man|boy|m|男|mixed|ប្រុស\s*\/\s*ស្រី|ស្រី\s*\/\s*ប្រុស|ចម្រុះ|unknown|មិនច្បាស់)\s*(?:([0-9\u17E0-\u17E9]+))?\s*[\]\u3011]\s*(?:[:：៖\-–—]\s*)?/i;
 
 const FEMALE_TAG_TOKENS = new Set(['តួស្រី', 'ស្រី', 'female', 'woman', 'girl', 'f', '女']);
 const MALE_TAG_TOKENS = new Set(['តួប្រុស', 'ប្រុស', 'male', 'man', 'boy', 'm', '男']);

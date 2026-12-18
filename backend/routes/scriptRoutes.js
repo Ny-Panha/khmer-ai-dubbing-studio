@@ -3,7 +3,7 @@ const { validateKhmerAcknowledgment } = require("../utils/translationQuality");
 const fs = require("fs");
 const path = require("path");
 const { isSegmentSkipTts, getSegmentKhmerText } = require("../models/segmentModel");
-const { uploadsDir, getFileSha256, resolveMediaFile, ensureProjectDirs, sanitizeProjectName, sanitizeEpisodeId } = require("../utils/pathUtils");
+const { uploadsDir, getFileSha256, resolveMediaFile, sanitizeProjectName, sanitizeEpisodeId } = require("../utils/pathUtils");
 const {
   extractAllGeminiKeys,
   createSmartGenAIClient,
@@ -87,6 +87,8 @@ router.post("/generate-script", async (req, res) => {
       jobId,
       ocrMode = null,
       ocrOnly = false,
+      ocrRegion = null,
+      ocrZone = null,
       force = false,
       forceRegen = false,
       confirmed = false,
@@ -137,6 +139,15 @@ router.post("/generate-script", async (req, res) => {
           .map((t) => `${t.term}${t.khmerTerm ? ` -> "${t.khmerTerm}"` : ""}`)
           .join(", ");
         glossaryParts.push(`ពាក្យបច្ចេកទេស/ឋានៈ (Key Terms): ${termsList}`);
+      }
+      if (Array.isArray(seriesGlossary.relationships) && seriesGlossary.relationships.length > 0) {
+        const relList = seriesGlossary.relationships
+          .filter((r) => r && (r.from || r.to))
+          .map((r) => `${r.from || "?"} -> ${r.to || "?"} (${r.relationshipType || "relation"}: ${r.selfKh || ""}/${r.otherKh || ""})`)
+          .join("; ");
+        if (relList) {
+          glossaryParts.push(`ទំនាក់ទំនង & សព្វនាម (Relationships & Pronouns): ${relList}`);
+        }
       }
       if (glossaryParts.length > 0) {
         const glossaryNote = `[SERIES GLOSSARY CONSISTENCY (ភាពស៊ីសង្វាក់គ្នានៃឈ្មោះតួអង្គរវាងភាគ)]:\n${glossaryParts.join("\n")}\nសូមរក្សាឈ្មោះតួអង្គ និងពាក្យខាងលើឲ្យស្របតាមភាគមុនជានិច្ច តែត្រូវបកប្រែឈុតឆាក និងការសន្ទនាជាក់ស្តែងនៃភាគនេះ!`;
@@ -248,6 +259,7 @@ router.post("/generate-script", async (req, res) => {
           jobId: directJobId,
           ocrMode,
           ocrOnly: isOcrOnly,
+          ocrRegion: ocrRegion || ocrZone || null,
           signal: directController.signal,
           force: isForce,
           forceRegen: isForce,
@@ -309,7 +321,7 @@ router.post("/generate-script", async (req, res) => {
 
 function formatRetranslateRouteError(err) {
   const rawMsg = String(err?.message || err || "Failed to retranslate dialogue")
-    .replace(/key=[a-zA-Z0-9_\-]+/gi, "key=[REDACTED]");
+    .replace(/key=[a-zA-Z0-9_-]+/gi, "key=[REDACTED]");
   const lowerMsg = rawMsg.toLowerCase();
   const status = err?.status || err?.statusCode;
 
@@ -418,15 +430,57 @@ router.post("/dubbing/retranslate-segment", async (req, res) => {
   }
 });
 
+function buildPronounTranslationContext(seriesMeta, targetEp = null, overrideOptions = {}) {
+  const baseGlossary = (seriesMeta?.glossary && typeof seriesMeta.glossary === "object")
+    ? seriesMeta.glossary
+    : {};
+  const optGlossary = (overrideOptions?.seriesGlossary && typeof overrideOptions.seriesGlossary === "object")
+    ? overrideOptions.seriesGlossary
+    : {};
+  const mergedRelationships = Array.isArray(optGlossary.relationships)
+    ? optGlossary.relationships
+    : (Array.isArray(baseGlossary.relationships) ? baseGlossary.relationships : []);
+  const seriesSpeakerMap = {
+    ...(seriesMeta?.seriesSpeakerMap && typeof seriesMeta.seriesSpeakerMap === "object" ? seriesMeta.seriesSpeakerMap : {}),
+    ...(targetEp?.scriptData?.seriesSpeakerMap && typeof targetEp.scriptData.seriesSpeakerMap === "object" ? targetEp.scriptData.seriesSpeakerMap : {}),
+    ...(optGlossary.seriesSpeakerMap && typeof optGlossary.seriesSpeakerMap === "object" ? optGlossary.seriesSpeakerMap : {}),
+  };
+  const seriesGlossary = {
+    ...baseGlossary,
+    ...optGlossary,
+    relationships: mergedRelationships,
+    seriesSpeakerMap,
+  };
+  const castRegistry = overrideOptions?.castRegistry
+    || targetEp?.scriptData?.castRegistry
+    || targetEp?.scriptData?.speakerRegistry
+    || targetEp?.speakerRegistry
+    || (Object.keys(seriesSpeakerMap).length > 0 ? seriesSpeakerMap : null);
+  return { seriesGlossary, castRegistry, relationships: mergedRelationships };
+}
+
 router.post("/dubbing/retranslate-all", async (req, res) => {
   try {
-    const { segments = [], seriesId, episodeId, options = {} } = req.body || {};
+    const { segments: rawSegments, seriesId, episodeId, options = {} } = req.body || {};
+    const seriesMeta = seriesId ? getSeriesMetadata(seriesId, { forceDisk: true }) : null;
+    const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(episodeId)) || null;
+    const segments = (Array.isArray(rawSegments) && rawSegments.length > 0)
+      ? rawSegments
+      : (Array.isArray(targetEp?.scriptData?.segments) && targetEp.scriptData.segments.length > 0
+        ? targetEp.scriptData.segments
+        : (Array.isArray(targetEp?.scriptSegments) && targetEp.scriptSegments.length > 0
+          ? targetEp.scriptSegments
+          : (Array.isArray(targetEp?.segments) ? targetEp.segments : [])));
     if (!Array.isArray(segments) || segments.length === 0) {
       return res.status(400).json({ success: false, error: "Segments array is required" });
     }
+    const pronounCtx = buildPronounTranslationContext(seriesMeta, targetEp, options);
     const targetOptions = {
       style: options.style || "compact",
       ...options,
+      seriesGlossary: pronounCtx.seriesGlossary,
+      relationships: pronounCtx.relationships,
+      ...(pronounCtx.castRegistry ? { castRegistry: pronounCtx.castRegistry } : {}),
     };
     const updated = await retranslateBatchDialogues(segments, req.body?.apiKey, targetOptions);
 
@@ -465,20 +519,27 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
       }
     }
 
+    const readSegKhmer = (seg) => getSegmentKhmerText(seg) || String(seg?.text || "").trim();
+    const scannedCount = segments.length;
     const changedCount = segments.reduce((count, segment, index) => {
-      const oldText = getSegmentKhmerText(segment);
-      const newText = getSegmentKhmerText(updated[index]);
+      const oldText = readSegKhmer(segment);
+      const newText = readSegKhmer(updated[index]);
       return count + (normalizePolishText(oldText) === normalizePolishText(newText) ? 0 : 1);
     }, 0);
     const totalSegments = updated.length;
-    const preservedCount = totalSegments - changedCount;
+    const unchangedCount = scannedCount - changedCount;
+    const preservedCount = unchangedCount;
     const preservedReadyCount = segments.reduce((count, segment, index) => {
-      const unchanged = normalizePolishText(getSegmentKhmerText(segment)) === normalizePolishText(getSegmentKhmerText(updated[index]));
+      const unchanged = normalizePolishText(readSegKhmer(segment)) === normalizePolishText(readSegKhmer(updated[index]));
       return count + (unchanged && segment.ttsStatus === "ready" ? 1 : 0);
     }, 0);
 
     // If seriesId and episodeId provided, atomically update series.json and episode sidecars
-    let persistedAudioOutdated = updated.some((s) => Boolean(s?.audioOutdated || s?.ttsStatus === "outdated"));
+    const computeSpokenOutdated = (segList) => (segList || []).some((seg) => {
+      if (!seg || isSegmentSkipTts(seg) || seg.ttsStatus === "empty_text") return false;
+      return Boolean(readSegKhmer(seg) && (seg.audioOutdated || seg.ttsStatus === "outdated"));
+    });
+    let persistedAudioOutdated = computeSpokenOutdated(updated);
     if (seriesId && episodeId) {
       const persisted = await withSeriesMetadataLock(seriesId, () =>
         updateSeriesMetadata(seriesId, (freshSeries) => {
@@ -490,109 +551,114 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
             (targetOptions.smartReview ? (s.originalKhmerText || getSegmentKhmerText(s)) : "")
           ).trim();
           const textOf = s => String(s?.khmerTranslatedText || s?.khmerText || s?.khmer || "");
-          const segmentMap = new Map();
-          updated.filter((s) => sourceText(s) && (!targetOptions.smartReview || (!s.userAdded && !isSegmentSkipTts(s)))).forEach((s) => segmentMap.set(String(s.id ?? s.index), s));
-          const inputById = new Map(segments.map(s => [String(s.id ?? s.index), s]));
           const freshSegments = freshTargetEp.scriptData.segments || [];
-          if (targetOptions.smartReview) {
-            for (const input of segments) {
-              const id = String(input.id ?? input.index);
+
+          const segmentMap = new Map();
+            updated.filter((s) => sourceText(s) && (!targetOptions.smartReview || (!s.userAdded && !isSegmentSkipTts(s)))).forEach((s) => segmentMap.set(String(s.id ?? s.index), s));
+            const inputById = new Map(segments.map(s => [String(s.id ?? s.index), s]));
+            if (targetOptions.smartReview) {
+              for (const input of segments) {
+                const id = String(input.id ?? input.index);
+                const matches = freshSegments.filter((s) => String(s.id ?? s.index) === id);
+                const current = matches[0];
+                if (matches.length !== 1 ||
+                  String(current.sourceCueId ?? "") !== String(input.sourceCueId ?? "") ||
+                  current.startSec !== input.startSec ||
+                  current.endSec !== input.endSec ||
+                  sourceText(current) !== sourceText(input) ||
+                  normalizePolishText(textOf(current)) !== normalizePolishText(textOf(input))) {
+                  throw new Error(`Compact persistence failed: stale or missing cue ${id}`);
+                }
+              }
+            }
+            for (const [id, match] of segmentMap) {
               const matches = freshSegments.filter((s) => String(s.id ?? s.index) === id);
               const current = matches[0];
-              if (matches.length !== 1 ||
-                String(current.sourceCueId ?? "") !== String(input.sourceCueId ?? "") ||
-                current.startSec !== input.startSec ||
-                current.endSec !== input.endSec ||
-                sourceText(current) !== sourceText(input) ||
-                normalizePolishText(textOf(current)) !== normalizePolishText(textOf(input))) {
+              const input = inputById.get(id);
+              if (matches.length !== 1 || String(current.sourceCueId ?? "") !== String(match.sourceCueId ?? "") || current.startSec !== match.startSec || current.endSec !== match.endSec || sourceText(current) !== sourceText(match) || (targetOptions.smartReview && normalizePolishText(textOf(current)) !== normalizePolishText(textOf(input)))) {
                 throw new Error(`Compact persistence failed: stale or missing cue ${id}`);
               }
             }
-          }
-          for (const [id, match] of segmentMap) {
-            const matches = freshSegments.filter((s) => String(s.id ?? s.index) === id);
-            const current = matches[0];
-            const input = inputById.get(id);
-            if (matches.length !== 1 || String(current.sourceCueId ?? "") !== String(match.sourceCueId ?? "") || current.startSec !== match.startSec || current.endSec !== match.endSec || sourceText(current) !== sourceText(match) || (targetOptions.smartReview && normalizePolishText(textOf(current)) !== normalizePolishText(textOf(input)))) {
-              throw new Error(`Compact persistence failed: stale or missing cue ${id}`);
-            }
-          }
 
-          freshTargetEp.scriptData.segments = (freshTargetEp.scriptData.segments || []).map((orig) => {
-            const match = segmentMap.get(String(orig.id ?? orig.index));
-            if (!match) return orig;
-            const hasOrigAudioRef = Boolean(orig.audioPath || orig.audioUrl || orig.audioFile);
-            if (targetOptions.smartReview) {
-              return applySurgicalPolishToSegment(orig, match);
-            }
-            const preservedOriginalKhmer = orig.originalKhmerText
-              || orig.khmerTranslatedText
-              || orig.khmerText
-              || orig.khmer
-              || "";
-            return {
-              ...orig,
-              ...(preservedOriginalKhmer ? { originalKhmerText: preservedOriginalKhmer } : {}),
-              khmerTranslatedText: match.khmerTranslatedText,
-              khmerText: match.khmerText,
-              khmer: match.khmer,
-              translationStyle: match.translationStyle || targetOptions.style,
-              textStatus: match.textStatus || "retranslated",
-              audioOutdated: true,
-              audioGenerated: false,
-              ...(hasOrigAudioRef ? { ttsStatus: "outdated" } : {}),
-              // Preserve original identifiers and timestamps strictly
-              id: orig.id,
-              ...(orig.sourceCueId ? { sourceCueId: orig.sourceCueId } : {}),
-              startSec: orig.startSec,
-              endSec: orig.endSec,
-              ...(orig.startTime !== undefined ? { startTime: orig.startTime } : {}),
-              ...(orig.endTime !== undefined ? { endTime: orig.endTime } : {}),
-            };
-          });
-          if (targetOptions.style === 'compact') {
-            const allCompacted = freshTargetEp.scriptData.segments.every((seg) => {
-              const hasSource = Boolean(String(seg.originalChineseText || seg.chineseText || seg.originalText || seg.spokenAudioText || '').trim());
+            freshTargetEp.scriptData.segments = (freshTargetEp.scriptData.segments || []).map((orig) => {
+              const match = segmentMap.get(String(orig.id ?? orig.index));
+              if (!match) return orig;
+              const hasOrigAudioRef = Boolean(orig.audioPath || orig.audioUrl || orig.audioFile);
               if (targetOptions.smartReview) {
-                const text = String(seg.textKh || seg.khmerTranslatedText || seg.khmerText || seg.khmer || "");
-                const validationSource = /[\u3400-\u9fff]/u.test(sourceText(seg)) ? sourceText(seg) : "";
-                return !sourceText(seg) || seg.userAdded || (seg.compactReviewVersion === "v11_surgical_polish" && seg.compactReviewedSource === sourceText(seg) && seg.compactReviewedText === normalizePolishText(text) && Boolean(text.trim()) && validateKhmerAcknowledgment(text, validationSource, seg).valid);
+                return applySurgicalPolishToSegment(orig, match);
               }
-              return !hasSource || seg.translationStyle === 'compact';
+              const preservedOriginalKhmer = orig.originalKhmerText
+                || orig.khmerTranslatedText
+                || orig.khmerText
+                || orig.khmer
+                || "";
+              return {
+                ...orig,
+                ...(preservedOriginalKhmer ? { originalKhmerText: preservedOriginalKhmer } : {}),
+                khmerTranslatedText: match.khmerTranslatedText,
+                khmerText: match.khmerText,
+                khmer: match.khmer,
+                ...(match.addressee !== undefined ? { addressee: match.addressee } : {}),
+                ...(match.addresseeId !== undefined ? { addresseeId: match.addresseeId } : {}),
+                ...(match.relationshipType !== undefined ? { relationshipType: match.relationshipType } : {}),
+                ...(match.pronounPair !== undefined ? { pronounPair: match.pronounPair } : {}),
+                translationStyle: match.translationStyle || targetOptions.style,
+                textStatus: match.textStatus || "retranslated",
+                audioOutdated: true,
+                audioGenerated: false,
+                ...(hasOrigAudioRef ? { ttsStatus: "outdated" } : {}),
+                // Preserve original identifiers and timestamps strictly
+                id: orig.id,
+                ...(orig.sourceCueId ? { sourceCueId: orig.sourceCueId } : {}),
+                startSec: orig.startSec,
+                endSec: orig.endSec,
+                ...(orig.startTime !== undefined ? { startTime: orig.startTime } : {}),
+                ...(orig.endTime !== undefined ? { endTime: orig.endTime } : {}),
+              };
             });
-            if (allCompacted) {
-              freshTargetEp.scriptData.autoCompacted = true;
-            } else if (targetOptions.smartReview) {
-              freshTargetEp.scriptData.autoCompacted = false;
+            if (targetOptions.style === 'compact') {
+              const allCompacted = freshTargetEp.scriptData.segments.every((seg) => {
+                const hasSource = Boolean(String(seg.originalChineseText || seg.chineseText || seg.originalText || seg.spokenAudioText || '').trim());
+                if (targetOptions.smartReview) {
+                  const text = String(seg.textKh || seg.khmerTranslatedText || seg.khmerText || seg.khmer || "");
+                  const validationSource = /[\u3400-\u9fff]/u.test(sourceText(seg)) ? sourceText(seg) : "";
+                  return !sourceText(seg) || seg.userAdded || (seg.compactReviewVersion === "v11_surgical_polish" && seg.compactReviewedSource === sourceText(seg) && seg.compactReviewedText === normalizePolishText(text) && Boolean(text.trim()) && validateKhmerAcknowledgment(text, validationSource, seg).valid);
+                }
+                return !hasSource || seg.translationStyle === 'compact';
+              });
+              if (allCompacted) {
+                freshTargetEp.scriptData.autoCompacted = true;
+              } else if (targetOptions.smartReview) {
+                freshTargetEp.scriptData.autoCompacted = false;
+              }
             }
-          }
-          const anySpokenOutdated = freshTargetEp.scriptData.segments.some((seg) => {
-            if (!seg || isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') return false;
-            return Boolean(getSegmentKhmerText(seg) && (seg.audioOutdated || seg.ttsStatus === 'outdated'));
-          });
-          persistedAudioOutdated = Boolean(anySpokenOutdated || freshTargetEp.audioOutdated);
-          if (anySpokenOutdated) {
-            freshTargetEp.audioOutdated = true;
-            freshTargetEp.isAudioOutdated = true;
-            freshTargetEp.fullAudioUrl = null;
-            freshTargetEp.fullAudioPath = null;
-            const anySpokenStillFresh = freshTargetEp.scriptData.segments.some((seg) => {
+            const anySpokenOutdated = freshTargetEp.scriptData.segments.some((seg) => {
               if (!seg || isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') return false;
-              const hasAudio = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile);
-              return hasAudio && !seg.audioOutdated && seg.ttsStatus !== 'outdated';
+              return Boolean(getSegmentKhmerText(seg) && (seg.audioOutdated || seg.ttsStatus === 'outdated'));
             });
-            if (!anySpokenStillFresh) {
-              freshTargetEp.audioGenerated = false;
-              freshTargetEp.hasAudio = false;
+            persistedAudioOutdated = Boolean(anySpokenOutdated || freshTargetEp.audioOutdated);
+            if (anySpokenOutdated) {
+              freshTargetEp.audioOutdated = true;
+              freshTargetEp.isAudioOutdated = true;
+              freshTargetEp.fullAudioUrl = null;
+              freshTargetEp.fullAudioPath = null;
+              const anySpokenStillFresh = freshTargetEp.scriptData.segments.some((seg) => {
+                if (!seg || isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') return false;
+                const hasAudio = Boolean(seg.audioUrl || seg.audioPath || seg.audioFile);
+                return hasAudio && !seg.audioOutdated && seg.ttsStatus !== 'outdated';
+              });
+              if (!anySpokenStillFresh) {
+                freshTargetEp.audioGenerated = false;
+                freshTargetEp.hasAudio = false;
+              }
             }
-          }
-          if (Array.isArray(freshTargetEp.scriptSegments)) {
-            freshTargetEp.scriptSegments = freshTargetEp.scriptData.segments;
-          }
-          freshTargetEp.scriptData.updatedAt = Date.now();
-          return true;
-        })
-      );
+            if (Array.isArray(freshTargetEp.scriptSegments)) {
+              freshTargetEp.scriptSegments = freshTargetEp.scriptData.segments;
+            }
+            freshTargetEp.scriptData.updatedAt = Date.now();
+            return true;
+          })
+        );
       if (!persisted) throw new Error("Compact persistence failed: series not found");
     }
 
@@ -601,7 +667,9 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
       segments: updated,
       count: updated.length,
       totalSegments,
+      scannedCount,
       changedCount,
+      unchangedCount,
       preservedCount,
       preservedReadyCount,
       audioOutdated: persistedAudioOutdated,
@@ -630,10 +698,9 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
             freshTargetEp.scriptData.segments = (freshTargetEp.scriptData.segments || []).map((orig) => {
               const match = segmentMap.get(String(orig.id ?? orig.index ?? ""));
               if (!match) return orig;
+              const oldKhmer = getSegmentKhmerText(orig) || String(orig.text || "").trim();
               const preservedOriginalKhmer = orig.originalKhmerText
-                || orig.khmerTranslatedText
-                || orig.khmerText
-                || orig.khmer
+                || oldKhmer
                 || "";
               savedCount++;
               const hasOrigAudioRef = Boolean(orig.audioPath || orig.audioUrl || orig.audioFile);
@@ -643,6 +710,10 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
                 khmerTranslatedText: match.khmerTranslatedText,
                 khmerText: match.khmerText,
                 khmer: match.khmer,
+                ...(match.addressee !== undefined ? { addressee: match.addressee } : {}),
+                ...(match.addresseeId !== undefined ? { addresseeId: match.addresseeId } : {}),
+                ...(match.relationshipType !== undefined ? { relationshipType: match.relationshipType } : {}),
+                ...(match.pronounPair !== undefined ? { pronounPair: match.pronounPair } : {}),
                 translationStyle: match.translationStyle || options.style || "compact",
                 textStatus: match.textStatus || "retranslated",
                 audioOutdated: true,
@@ -810,9 +881,13 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
 
     if (shouldTranslate && (keyToUse || hasOpenAIForImport)) {
       try {
+        const importPronounCtx = buildPronounTranslationContext(seriesMeta, targetEp);
         const translatedList = await retranslateBatchDialogues(dedupedCues, keyToUse, {
           narratorGender: defaultGender,
           translationProvider,
+          seriesGlossary: importPronounCtx.seriesGlossary,
+          relationships: importPronounCtx.relationships,
+          ...(importPronounCtx.castRegistry ? { castRegistry: importPronounCtx.castRegistry } : {}),
         });
         finalizedSegments = translatedList.map((seg) => {
           const kmText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
@@ -1306,6 +1381,7 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
               maleCount: applied.maleCount,
               lowConfidenceCount: applied.lowConfidenceCount,
               mixedCount: applied.mixedCount,
+              pronounHintCount: applied.segments.filter((s) => Boolean(s.addressee || s.relationshipType || s.pronounPair)).length,
             },
             updatedAt,
           };
@@ -1366,6 +1442,7 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
         maleCount: totalMale,
         lowConfidenceCount: totalLowConfidence,
         mixedCount: totalMixed,
+        pronounHintCount: parsedCsv.summary?.pronounHintCount || 0,
       },
       results,
       warnings: parsedCsv.warnings,
@@ -1745,6 +1822,9 @@ router.post(["/dubbing/rescan-characters", "/rescan-characters"], async (req, re
         freshSeries.glossary = {
           ...(freshSeries.glossary || {}),
           characters: mergedChars,
+          relationships: Array.isArray(freshSeries.glossary?.relationships)
+            ? freshSeries.glossary.relationships
+            : [],
         };
         return true;
       })
@@ -1947,6 +2027,7 @@ router.post("/scripts/translate-ocr-episode", async (req, res) => {
     const effDurationSec = Number(targetEp.duration || targetEp.video?.duration || 0) ||
       Math.max(...existingSegments.map((s) => Number(s.endSec || 0)), 0);
 
+    const translatePronounCtx = buildPronounTranslationContext(seriesMeta, targetEp);
     const scriptResult = await generateModeSpecificScript({
       mode: GENERATION_MODES.MODE_A_DIALOGUE,
       generationMode: GENERATION_MODES.FAST_OCR,
@@ -1956,10 +2037,8 @@ router.post("/scripts/translate-ocr-episode", async (req, res) => {
       modelName: resolvedModel,
       userDirection: customPrompt || targetEp.scriptData?.customPrompt || seriesMeta.customPrompt || "",
       narratorGender: effNarratorGender,
-      seriesGlossary: {
-        ...(seriesMeta.glossary || {}),
-        seriesSpeakerMap: seriesMeta.seriesSpeakerMap || targetEp.scriptData?.seriesSpeakerMap || {},
-      },
+      seriesGlossary: translatePronounCtx.seriesGlossary,
+      ...(translatePronounCtx.castRegistry ? { castRegistry: translatePronounCtx.castRegistry } : {}),
       seriesId,
       episodeId,
       genre: effGenre,

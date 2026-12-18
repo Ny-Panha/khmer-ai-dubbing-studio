@@ -7,6 +7,7 @@ import {
   killBatchRenderApi,
 } from '../services/api';
 import { resolveDefaultAspectRatio, inferRenderedAspectRatio, sanitizeAspectRatio } from '../utils/projectStorage';
+import { getCanonicalBgVolume, getCanonicalKhmerVolume } from '../utils/canonicalSchemas';
 import { collectCompletedAutoDownloadParts } from '../utils/autoSplitExportUtils';
 import {
   buildLogoExportPayload,
@@ -418,6 +419,8 @@ export function useVideoRender({
 
     try {
       const activeSettings = getLatestVoiceSettings();
+      const selectedBgVolume = getCanonicalBgVolume(activeSettings, 0.15);
+      const selectedKhmerVolume = getCanonicalKhmerVolume(activeSettings, 1.3);
       const exportSettings = {
         aspectRatio: sanitizeAspectRatio(activeSettings?.aspectRatio),
         verticalStyle: activeSettings?.verticalStyle || 'pad',
@@ -426,8 +429,9 @@ export function useVideoRender({
         subtitleSize: activeSettings?.subtitleSize || 'medium',
         subtitleStyle: activeSettings?.subtitleStyle || 'banner',
         subtitleOptions: activeSettings?.subtitleOptions || {},
-        duckingVolume: activeSettings?.duckingVolume ?? 0.40,
-        khmerVolume: activeSettings?.khmerVolume ?? 1.3,
+        bgVolume: selectedBgVolume,
+        duckingVolume: selectedBgVolume,
+        khmerVolume: selectedKhmerVolume,
         enableDemucs: false,
         fightSfxOnly: Boolean(!activeSettings?.youtubeSafeAudio && activeSettings?.fightSfxOnly),
         enableCustomBgm: Boolean(activeSettings?.enableCustomBgm && (activeSettings?.customBgmPath || activeSettings?.customBgmUrl)),
@@ -661,8 +665,9 @@ export function useVideoRender({
         segments: scriptData?.segments || [],
         videoClips: videoClips || [],
         fullAudioPath,
-        duckingVolume: activeSettings.duckingVolume,
-        khmerVolume: activeSettings.khmerVolume,
+        bgVolume: getCanonicalBgVolume(activeSettings, 0.15),
+        duckingVolume: getCanonicalBgVolume(activeSettings, 0.15),
+        khmerVolume: getCanonicalKhmerVolume(activeSettings, 1.3),
         enableDemucs: false,
         separationPreset: effectiveFightSfxOnly ? 'fight_sfx' : activeSepPreset,
         cleanBgmMode: activeCleanBgmMode,

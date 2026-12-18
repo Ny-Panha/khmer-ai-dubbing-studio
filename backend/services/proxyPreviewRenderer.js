@@ -168,7 +168,7 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
   }
   await fs.promises.writeFile(path.join(dir, 'parts.txt'), parts.join('\n'));
   const args = ['-f', 'concat', '-i', path.join(dir, 'parts.txt')];
-  const inferredProxyCleanBgmMode = Boolean(
+  const inferredProxyCleanBgmMode = (
     effectiveStem && !isCustomBgm && String(effectiveStem).toLowerCase().includes('selective_clean_bgm.wav')
   )
     ? 'smart'

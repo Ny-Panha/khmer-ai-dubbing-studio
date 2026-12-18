@@ -8,6 +8,7 @@ import {
   ChevronLeft, ChevronRight, Zap
 } from 'lucide-react';
 import { verifiedDialogueGender, shouldSkipNonSpeechTts, getNonSpeechLabel } from '../../utils/translationQuality';
+import { getSegmentPronounBadgeInfo } from '../../utils/pronounUtils';
 import { retranslateSegmentApi } from '../../services/api';
 import {
   CLIP_SPEED_MIN,
@@ -609,6 +610,7 @@ export default function ClipInspectorPanel({
   const detectedGender = rawGender.includes('fem') ? 'female' : (rawGender.includes('male') ? 'male' : 'unknown');
 
   const segVoiceId = selectedSegment.voiceOverride || selectedSegment.khmerVoiceId || selectedSegment.voiceId || selectedSegment.voice || '';
+  const pronounBadge = getSegmentPronounBadgeInfo(selectedSegment);
   const isThought = selectedSegment.deliveryType === 'inner_thought';
   const isPisethActive = segVoiceId.includes('Piseth') || (!segVoiceId.includes('Sreymom') && detectedGender !== 'female');
   const isSreymomActive = segVoiceId.includes('Sreymom') || (!segVoiceId.includes('Piseth') && detectedGender === 'female');
@@ -727,11 +729,31 @@ export default function ClipInspectorPanel({
         <div style={{ height: 1, background: 'var(--border-subtle)' }} />
 
         {/* Khmer Translation Header */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-          <label style={{ fontSize: '12px', color: 'var(--text-secondary)', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <span style={{ fontFamily: 'var(--font-mono)', background: 'rgba(56, 189, 248, 0.14)', border: '1px solid rgba(56, 189, 248, 0.3)', color: 'var(--primary-accent)', padding: '1px 5px', borderRadius: 'var(--radius-xs)', fontSize: '10.5px', fontWeight: 700 }}>KH</span>
-            <span>អត្ថបទខ្មែរ</span>
-          </label>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+            <label style={{ fontSize: '12px', color: 'var(--text-secondary)', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <span style={{ fontFamily: 'var(--font-mono)', background: 'rgba(56, 189, 248, 0.14)', border: '1px solid rgba(56, 189, 248, 0.3)', color: 'var(--primary-accent)', padding: '1px 5px', borderRadius: 'var(--radius-xs)', fontSize: '10.5px', fontWeight: 700 }}>KH</span>
+              <span>អត្ថបទខ្មែរ</span>
+            </label>
+            {pronounBadge && (
+              <span
+                data-testid="inspector-pronoun-pill"
+                title={pronounBadge.tooltip}
+                style={{
+                  fontSize: '10.5px',
+                  padding: '1px 6px',
+                  borderRadius: 'var(--radius-xs)',
+                  background: 'rgba(139, 92, 246, 0.14)',
+                  border: '1px solid rgba(167, 139, 250, 0.32)',
+                  color: '#DDD6FE',
+                  fontWeight: 600,
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {pronounBadge.label}
+              </span>
+            )}
+          </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             {isGenerating && (
               <span style={{
@@ -1022,7 +1044,7 @@ export default function ClipInspectorPanel({
             type="button"
             onClick={() => {
               if (!isThought) return; // Same-mode fast no-op
-              onToggleDeliveryType && onToggleDeliveryType(selectedSegment.id || selectedSegmentIndex, 'out_loud', true, selectedSegmentIndex);
+              onToggleDeliveryType?.(selectedSegment.id || selectedSegmentIndex, 'out_loud', true, selectedSegmentIndex);
             }}
             disabled={isGenerating || isNonSpeech}
             style={{
@@ -1049,7 +1071,7 @@ export default function ClipInspectorPanel({
             type="button"
             onClick={() => {
               if (isThought) return; // Same-mode fast no-op
-              onToggleDeliveryType && onToggleDeliveryType(selectedSegment.id || selectedSegmentIndex, 'inner_thought', true, selectedSegmentIndex);
+              onToggleDeliveryType?.(selectedSegment.id || selectedSegmentIndex, 'inner_thought', true, selectedSegmentIndex);
             }}
             disabled={isGenerating || isNonSpeech}
             style={{

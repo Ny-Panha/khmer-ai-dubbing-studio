@@ -266,6 +266,8 @@ function applyProvenanceHitToSegment(seg, provenanceHit, sid, expectedVoice, ctx
   seg.status = 'audio_ready';
   seg.audioGenerated = true;
   seg.audioOutdated = false;
+  seg._failed = false;
+  seg.error = null;
   delete seg.audioFileMissing;
 
   if (meta.voiceId) seg.actualVoiceId = meta.actualVoiceId || meta.voiceId;
@@ -448,6 +450,8 @@ function relinkSingleSegment(seg, ctx, cleanSeries, episodeId, epAudioDir, allow
   seg.ttsStatus = 'ready';
   seg.audioGenerated = true;
   seg.audioOutdated = false;
+  seg._failed = false;
+  seg.error = null;
   seg.actualVoiceId = expectedVoice || seg.actualVoiceId;
   delete seg.audioFileMissing;
   return true;
@@ -535,6 +539,14 @@ function clearCompletedVoiceSwitchState(segments) {
     }
     if (seg.voiceSwitchNextRetryAt != null) {
       seg.voiceSwitchNextRetryAt = null;
+      mutated = true;
+    }
+    if (seg._failed === true) {
+      seg._failed = false;
+      mutated = true;
+    }
+    if (seg.error) {
+      seg.error = null;
       mutated = true;
     }
   }

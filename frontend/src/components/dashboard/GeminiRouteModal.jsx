@@ -1,13 +1,22 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import StudioConfirmDialog from '../common/StudioConfirmDialog';
+import { useSharedJobQueue } from '../../context/jobQueueStore';
+import { getActiveSeriesTranslateJobs } from './geminiRouteHelpers';
+import { EMPTY_EPISODES, firstTruthy } from './gemini-route/geminiRouteBatchHelpers';
+import {
+  useSeriesScopedBatchState,
+  useBatchOriginRefs,
+} from './gemini-route/useSeriesScopedBatchState';
+import { useBatchQueueSync } from './gemini-route/useBatchQueueSync';
 import { useGeminiRouteController } from './gemini-route/useGeminiRouteController';
 import BatchModalHeader, { BatchModalFooter } from './gemini-route/BatchModalHeader';
 import BatchControlSidebar from './gemini-route/BatchControlSidebar';
 import BatchQueueSection from './gemini-route/BatchQueueSection';
 
-export default function GeminiRouteModal(props) {
+const EMPTY_JOBS = [];
+
+function GeminiRouteModalBody(props) {
   const {
-    isOpen,
     onClose,
     onOpenQuotaModal,
     onOpenExportStudio,
@@ -35,14 +44,13 @@ export default function GeminiRouteModal(props) {
     translateRepair,
     ttsRunner,
     demucsPipeline,
+    genderScan,
     keysHealth,
     quotaNowMs,
     poolTotalKeys,
     handleOpenQuotaConsole,
     quotaProps,
   } = useGeminiRouteController(props);
-
-  if (!isOpen) return null;
 
   return (
     <div data-testid="gemini-route-modal" className="studio-route-stage">
@@ -92,6 +100,7 @@ export default function GeminiRouteModal(props) {
             translateRepair={translateRepair}
             ttsRunner={ttsRunner}
             demucsPipeline={demucsPipeline}
+            genderScan={genderScan}
             openStudioDialog={openStudioDialog}
             onSwitchEpisode={onSwitchEpisode}
             onTabChange={onTabChange}
@@ -117,5 +126,67 @@ export default function GeminiRouteModal(props) {
         onCancel={() => closeStudioDialog(false)}
       />
     </div>
+  );
+}
+
+export default function GeminiRouteModal(props) {
+  const {
+    isOpen,
+    onClose,
+    activeSeries,
+    seriesId,
+    onRefreshSeries,
+    onRefreshEpisode,
+  } = props;
+
+  const episodes = activeSeries && Array.isArray(activeSeries.episodes) ? activeSeries.episodes : EMPTY_EPISODES;
+  const currentSeriesId = firstTruthy(activeSeries && activeSeries.id, seriesId);
+  const seriesBucketKey = currentSeriesId ? String(currentSeriesId) : '__default__';
+
+  const [batchFields, batchSetters] = useSeriesScopedBatchState(seriesBucketKey);
+  const { refs, refreshSeriesIfOriginActive, refreshEpisodeIfOriginActive } = useBatchOriginRefs({
+    currentSeriesId,
+    onRefreshSeries,
+    onRefreshEpisode,
+  });
+
+  const sharedQueue = useSharedJobQueue();
+  const activeJobs = sharedQueue.jobs || EMPTY_JOBS;
+  const isJobsLoading = Boolean(sharedQueue.isLoading);
+  const hasActiveTranslateQueue = useMemo(
+    () => getActiveSeriesTranslateJobs(activeJobs, currentSeriesId).length > 0,
+    [activeJobs, currentSeriesId]
+  );
+
+  const { quotaNowMs } = useBatchQueueSync({
+    isOpen,
+    onClose,
+    episodes,
+    currentSeriesId,
+    activeJobs,
+    isJobsLoading,
+    hasActiveTranslateQueue,
+    batchFields,
+    batchSetters,
+    refs,
+    onRefreshSeries,
+    onRefreshEpisode,
+    refreshSeriesIfOriginActive,
+    refreshEpisodeIfOriginActive,
+  });
+
+  if (!isOpen) return null;
+
+  return (
+    <GeminiRouteModalBody
+      {...props}
+      batchFields={batchFields}
+      batchSetters={batchSetters}
+      refs={refs}
+      refreshSeriesIfOriginActive={refreshSeriesIfOriginActive}
+      refreshEpisodeIfOriginActive={refreshEpisodeIfOriginActive}
+      activeJobs={activeJobs}
+      quotaNowMs={quotaNowMs}
+    />
   );
 }

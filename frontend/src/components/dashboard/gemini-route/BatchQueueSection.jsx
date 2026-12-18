@@ -21,6 +21,7 @@ export default function BatchQueueSection({
   translateRepair,
   ttsRunner,
   demucsPipeline,
+  genderScan,
   openStudioDialog,
   onSwitchEpisode,
   onTabChange,
@@ -332,6 +333,7 @@ export default function BatchQueueSection({
         onSelectStageView={handleToggleSidebarStageView}
         onExitStageFocus={handleExitStageFocus}
         openStudioDialog={openStudioDialog}
+        genderScan={genderScan}
       />
 
       {activeSeriesRepairJobs.length > 0 && (
@@ -404,6 +406,7 @@ export default function BatchQueueSection({
                 pipelineMode={pipelineMode}
                 onPipelineModeChange={setPipelineMode}
                 separationPreset={separationPreset}
+                cleanBgmMode={cleanBgmMode}
                 runnerStates={runnerStates}
                 runnerLiveStats={runnerLiveStats}
                 runnerStopStep={runnerStopStep}

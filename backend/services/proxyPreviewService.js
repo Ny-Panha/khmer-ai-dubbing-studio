@@ -12,6 +12,7 @@ const latest = new Map();
 let busy = false;
 
 function location(seriesId, episodeId) {
+  // oxlint-disable-next-line no-control-regex
   if ([seriesId, episodeId].some(id => !id || id.startsWith('.') || /[\\/:%\x00-\x1f]/.test(id))) throw new Error('Invalid episode ID');
   const dir = path.join(uploadsDir, 'projects', seriesId, 'episodes', episodeId);
   if (!isSafeUploadPath(dir) || !fs.existsSync(dir)) throw new Error('Episode directory missing');

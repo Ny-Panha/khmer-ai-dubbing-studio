@@ -1346,7 +1346,7 @@ function ExportSettingsPanel({
                       setVideoAdAppliedMsg(res?.applied ? '✅ បានបញ្ចូល Ads លើ Timeline' : (res?.reason || 'Already applied'));
                       setTimeout(() => setVideoAdAppliedMsg(null), 2500);
                     } else if (applyTo === 'folder' && typeof onApplyVideoEditSettings === 'function') {
-                      await onApplyVideoEditSettings();
+                      await onApplyVideoEditSettings({ scope: 'folder', settings });
                       setVideoAdAppliedMsg('✅ បានរក្សាទុក Ads Settings សម្រាប់ Folder ទាំងមូល');
                       setTimeout(() => setVideoAdAppliedMsg(null), 2500);
                     } else {
@@ -2061,7 +2061,7 @@ function ExportSettingsPanel({
                   if (!onApplyVideoEditSettings) return;
                   setApplyStatus('applying');
                   try {
-                    await onApplyVideoEditSettings(videoEditScope);
+                    await onApplyVideoEditSettings({ scope: videoEditScope, settings });
                     setApplyStatus('done');
                     setTimeout(() => setApplyStatus(null), 2000);
                   } catch (_) {

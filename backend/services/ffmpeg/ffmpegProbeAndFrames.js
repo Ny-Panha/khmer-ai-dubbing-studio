@@ -407,6 +407,10 @@ async function extractFramesAtTimestamps(inputVideoPath, timestampsSec = [], out
 
   const safeInputPath = getSafeCliPath(inputVideoPath);
   const signal = options?.signal || null;
+  const cropFilter = typeof options?.cropFilter === "string" && options.cropFilter.trim()
+    ? options.cropFilter.trim()
+    : null;
+  const minJpegBytes = cropFilter ? 200 : 400;
 
   // Internal single-frame direct seek helper (MUST NOT re-acquire ffmpegHeavySemaphore)
   const extractSingleDirect = (safeSec) => {
@@ -423,7 +427,7 @@ async function extractFramesAtTimestamps(inputVideoPath, timestampsSec = [], out
         "-i", safeInputPath,
         "-an", "-sn",
         "-threads", "2",
-        "-vf", "scale=-2:360",
+        "-vf", cropFilter ? `scale=-2:360,${cropFilter}` : "scale=-2:360",
         "-vframes", "1",
         "-q:v", "3",
         outPath,
@@ -448,8 +452,8 @@ async function extractFramesAtTimestamps(inputVideoPath, timestampsSec = [], out
         if (signal?.aborted) {
           return reject(createAbortError("Frame extraction aborted"));
         }
-        if (code === 0 && fs.existsSync(outPath) && fs.statSync(outPath).size > 400) {
-          resolve({ timestampSec: safeSec, filePath: outPath });
+        if (code === 0 && fs.existsSync(outPath) && fs.statSync(outPath).size > minJpegBytes) {
+          resolve({ timestampSec: safeSec, filePath: outPath, ...(cropFilter ? { alreadyCropped: true } : {}) });
         } else {
           resolve(null);
         }
@@ -481,7 +485,9 @@ async function extractFramesAtTimestamps(inputVideoPath, timestampsSec = [], out
       const thresh = (t - 0.02).toFixed(3);
       return `(isnan(prev_selected_t)+lte(prev_selected_t,${thresh}))*gte(t,${thresh})`;
     });
-    const filterGraph = `select='${terms.join("+")}',showinfo,scale=-2:360`;
+    const filterGraph = cropFilter
+      ? `select='${terms.join("+")}',showinfo,scale=-2:360,${cropFilter}`
+      : `select='${terms.join("+")}',showinfo,scale=-2:360`;
 
     const prefix = `selw_${winIndex}_${Date.now()}_`;
     const outPattern = path.join(outputDir, `${prefix}%05d.jpg`);
@@ -573,11 +579,11 @@ async function extractFramesAtTimestamps(inputVideoPath, timestampsSec = [], out
               bestIdx = i;
             }
           }
-          if (bestIdx >= 0 && bestDiff <= 0.20 && fs.existsSync(producedFiles[bestIdx]) && fs.statSync(producedFiles[bestIdx]).size > 400) {
+          if (bestIdx >= 0 && bestDiff <= 0.20 && fs.existsSync(producedFiles[bestIdx]) && fs.statSync(producedFiles[bestIdx]).size > minJpegBytes) {
             const destName = `frame_${targetT.toFixed(2).replace(".", "_")}.jpg`;
             const destPath = path.join(outputDir, destName);
             fs.copyFileSync(producedFiles[bestIdx], destPath);
-            matchedResults.set(targetT, { timestampSec: targetT, filePath: destPath });
+            matchedResults.set(targetT, { timestampSec: targetT, filePath: destPath, ...(cropFilter ? { alreadyCropped: true } : {}) });
           } else {
             missedTimes.push(targetT);
           }
@@ -663,6 +669,9 @@ async function extractFramesAtTimestamps(inputVideoPath, timestampsSec = [], out
  */
 function extractFramesStreaming(inputVideoPath, startSec = 0, durationSec = 0, fps = 1.4, outputDir = null, options = {}) {
   const signal = options?.signal || null;
+  const cropFilter = typeof options?.cropFilter === 'string' && options.cropFilter.trim()
+    ? options.cropFilter.trim()
+    : null;
   return ffmpegHeavySemaphore.run(() => new Promise((resolve, reject) => {
     if (signal?.aborted) {
       return reject(createAbortError("Streaming frame extraction aborted"));
@@ -692,7 +701,7 @@ function extractFramesStreaming(inputVideoPath, startSec = 0, durationSec = 0, f
       '-i', safeInputPath,
       '-an', '-sn',
       '-threads', '2',
-      '-vf', `fps=${fps},scale=-2:360`,
+      '-vf', cropFilter ? `fps=${fps},scale=-2:360,${cropFilter}` : `fps=${fps},scale=-2:360`,
       '-q:v', '3',
       outPattern
     );
@@ -734,6 +743,7 @@ function extractFramesStreaming(inputVideoPath, startSec = 0, durationSec = 0, f
             index: idx + 1,
             timestampSec: t,
             filePath: path.join(outputDir, file),
+            ...(cropFilter ? { alreadyCropped: true } : {}),
           };
         });
         resolve(results);

@@ -266,6 +266,13 @@ function buildLoudBgmFusedSegment(vSeg, match) {
     ...(vSeg.manualCharacterOverridden ? { manualCharacterOverridden: true } : {}),
     ...(vSeg.voiceOverride ? { voiceOverride: vSeg.voiceOverride } : {}),
     ...(vSeg.voiceAssignmentSource === 'manual' ? { voiceAssignmentSource: 'manual' } : {}),
+    ...(vSeg.speakerVisualHint ? { speakerVisualHint: vSeg.speakerVisualHint } : {}),
+    ...(vSeg.listenerVisualHint ? { listenerVisualHint: vSeg.listenerVisualHint } : {}),
+    ...(vSeg.sceneRelationHint ? { sceneRelationHint: vSeg.sceneRelationHint } : {}),
+    ...(vSeg.addressee ? { addressee: vSeg.addressee } : {}),
+    ...(vSeg.addresseeId ? { addresseeId: vSeg.addresseeId } : {}),
+    ...(vSeg.relationshipType ? { relationshipType: vSeg.relationshipType } : {}),
+    ...(vSeg.pronounPair ? { pronounPair: vSeg.pronounPair } : {}),
     voiceGender: aSeg.audioGender || aSeg.acousticGender || vSeg.voiceGender || 'unknown',
     genderConfidence: typeof aSeg.acousticConfidence === 'number' ? aSeg.acousticConfidence : null,
     pitchHz: aSeg.acousticF0 || aSeg.pitchHz || null,
@@ -414,6 +421,13 @@ async function reconcileTimelineEvidence({
         ...(vSeg.manualCharacterOverridden ? { manualCharacterOverridden: true } : {}),
         ...(vSeg.voiceOverride ? { voiceOverride: vSeg.voiceOverride } : {}),
         ...(vSeg.voiceAssignmentSource === 'manual' ? { voiceAssignmentSource: 'manual' } : {}),
+        ...(vSeg.speakerVisualHint ? { speakerVisualHint: vSeg.speakerVisualHint } : {}),
+        ...(vSeg.listenerVisualHint ? { listenerVisualHint: vSeg.listenerVisualHint } : {}),
+        ...(vSeg.sceneRelationHint ? { sceneRelationHint: vSeg.sceneRelationHint } : {}),
+        ...(vSeg.addressee ? { addressee: vSeg.addressee } : {}),
+        ...(vSeg.addresseeId ? { addresseeId: vSeg.addresseeId } : {}),
+        ...(vSeg.relationshipType ? { relationshipType: vSeg.relationshipType } : {}),
+        ...(vSeg.pronounPair ? { pronounPair: vSeg.pronounPair } : {}),
         voiceGender: aSeg.audioGender || aSeg.acousticGender || 'unknown',
         genderConfidence: typeof aSeg.acousticConfidence === 'number' ? aSeg.acousticConfidence : null,
         pitchHz: aSeg.acousticF0 || null,
@@ -517,6 +531,9 @@ async function reconcileTimelineEvidence({
           speakerName: NARRATOR_SPEAKER_LABEL,
           speakerId: NARRATOR_SPEAKER_ID,
           characterId: NARRATOR_SPEAKER_ID,
+          ...(vSeg.speakerVisualHint ? { speakerVisualHint: vSeg.speakerVisualHint } : {}),
+          ...(vSeg.listenerVisualHint ? { listenerVisualHint: vSeg.listenerVisualHint } : {}),
+          ...(vSeg.sceneRelationHint ? { sceneRelationHint: vSeg.sceneRelationHint } : {}),
           voiceGender: matchingNarrationSeg.audioGender || matchingNarrationSeg.acousticGender || 'unknown',
           genderConfidence: typeof matchingNarrationSeg.acousticConfidence === 'number' ? matchingNarrationSeg.acousticConfidence : null,
           pitchHz: matchingNarrationSeg.acousticF0 || null,
@@ -569,6 +586,9 @@ async function reconcileTimelineEvidence({
         speakerName: NARRATOR_SPEAKER_LABEL,
         speakerId: NARRATOR_SPEAKER_ID,
         characterId: NARRATOR_SPEAKER_ID,
+        ...(vSeg.speakerVisualHint ? { speakerVisualHint: vSeg.speakerVisualHint } : {}),
+        ...(vSeg.listenerVisualHint ? { listenerVisualHint: vSeg.listenerVisualHint } : {}),
+        ...(vSeg.sceneRelationHint ? { sceneRelationHint: vSeg.sceneRelationHint } : {}),
         voiceGender: 'unknown',
         genderConfidence: null,
         evidenceSource: 'visual_ocr',
@@ -672,6 +692,13 @@ async function reconcileTimelineEvidence({
         ...(vSeg.manualCharacterOverridden ? { manualCharacterOverridden: true } : {}),
         ...(vSeg.voiceOverride ? { voiceOverride: vSeg.voiceOverride } : {}),
         ...(vSeg.voiceAssignmentSource === 'manual' ? { voiceAssignmentSource: 'manual' } : {}),
+        ...(vSeg.speakerVisualHint ? { speakerVisualHint: vSeg.speakerVisualHint } : {}),
+        ...(vSeg.listenerVisualHint ? { listenerVisualHint: vSeg.listenerVisualHint } : {}),
+        ...(vSeg.sceneRelationHint ? { sceneRelationHint: vSeg.sceneRelationHint } : {}),
+        ...(vSeg.addressee ? { addressee: vSeg.addressee } : {}),
+        ...(vSeg.addresseeId ? { addresseeId: vSeg.addresseeId } : {}),
+        ...(vSeg.relationshipType ? { relationshipType: vSeg.relationshipType } : {}),
+        ...(vSeg.pronounPair ? { pronounPair: vSeg.pronounPair } : {}),
         voiceGender: matchedAudio.audioGender || matchedAudio.acousticGender || 'unknown',
         genderConfidence: typeof matchedAudio.acousticConfidence === 'number' ? matchedAudio.acousticConfidence : null,
         pitchHz: matchedAudio.acousticF0 || null,
@@ -742,6 +769,13 @@ async function reconcileTimelineEvidence({
       ...(vSeg.manualCharacterOverridden ? { manualCharacterOverridden: true } : {}),
       ...(vSeg.voiceOverride ? { voiceOverride: vSeg.voiceOverride } : {}),
       ...(vSeg.voiceAssignmentSource === 'manual' ? { voiceAssignmentSource: 'manual' } : {}),
+      ...(vSeg.speakerVisualHint ? { speakerVisualHint: vSeg.speakerVisualHint } : {}),
+      ...(vSeg.listenerVisualHint ? { listenerVisualHint: vSeg.listenerVisualHint } : {}),
+      ...(vSeg.sceneRelationHint ? { sceneRelationHint: vSeg.sceneRelationHint } : {}),
+      ...(vSeg.addressee ? { addressee: vSeg.addressee } : {}),
+      ...(vSeg.addresseeId ? { addresseeId: vSeg.addresseeId } : {}),
+      ...(vSeg.relationshipType ? { relationshipType: vSeg.relationshipType } : {}),
+      ...(vSeg.pronounPair ? { pronounPair: vSeg.pronounPair } : {}),
       voiceGender: vSeg.voiceGender || 'unknown',
       genderConfidence: null,
       evidenceSource: 'visual_ocr',
@@ -1032,6 +1066,13 @@ async function reconcileTimelineEvidence({
       prev.ocrSubtitleText = ocrText;
       prev.originalChineseText = resolution.resolvedText;
       prev.resolutionSource = resolution.resolutionSource;
+      if (!prev.speakerVisualHint && seg.speakerVisualHint) prev.speakerVisualHint = seg.speakerVisualHint;
+      if (!prev.listenerVisualHint && seg.listenerVisualHint) prev.listenerVisualHint = seg.listenerVisualHint;
+      if (!prev.sceneRelationHint && seg.sceneRelationHint) prev.sceneRelationHint = seg.sceneRelationHint;
+      if (!prev.addressee && seg.addressee) prev.addressee = seg.addressee;
+      if (!prev.addresseeId && seg.addresseeId) prev.addresseeId = seg.addresseeId;
+      if (!prev.relationshipType && seg.relationshipType) prev.relationshipType = seg.relationshipType;
+      if (!prev.pronounPair && seg.pronounPair) prev.pronounPair = seg.pronounPair;
       if (resolution.isConflict) {
         prev.reviewNeeded = true;
         prev.conflictDetected = true;

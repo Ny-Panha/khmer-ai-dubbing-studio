@@ -218,7 +218,8 @@ function computeEpisodeSegmentAudioState(ep = {}, segments = null) {
     const hasAudioRef = Boolean(firstTruthy(seg.audioUrl, seg.audioPath, seg.audioFile));
     const statusLower = String(seg.ttsStatus || seg.status || '').trim().toLowerCase();
     const isOutdated = seg.audioOutdated === true || statusLower === 'outdated';
-    const isFailed = FAILED_TTS_STATUSES.has(statusLower) || seg.audioFileMissing === true || seg._failed === true;
+    const isExplicitlyReady = hasAudioRef && !isOutdated && seg.audioFileMissing !== true && (statusLower === 'ready' || statusLower === 'audio_ready') && seg.audioGenerated !== false;
+    const isFailed = FAILED_TTS_STATUSES.has(statusLower) || seg.audioFileMissing === true || (seg._failed === true && !isExplicitlyReady);
     if (isOutdated) outdatedSegmentCount += 1;
     if (hasAudioRef && !isOutdated && !isFailed) {
       voiceReadyCount += 1;
@@ -453,11 +454,32 @@ function mapSlimCharacter(c) {
   };
 }
 
+function mapSlimRelationship(r) {
+  if (!r || typeof r !== 'object') return null;
+  const from = String(r.from || '').trim();
+  const to = String(r.to || '').trim();
+  if (!from && !to) return null;
+  return {
+    ...(r.id ? { id: r.id } : {}),
+    from,
+    to,
+    relationshipType: String(r.relationshipType || '').trim(),
+    selfKh: String(r.selfKh || '').trim(),
+    otherKh: String(r.otherKh || '').trim(),
+    ...(r.reverseSelfKh ? { reverseSelfKh: String(r.reverseSelfKh).trim() } : {}),
+    ...(r.reverseOtherKh ? { reverseOtherKh: String(r.reverseOtherKh).trim() } : {}),
+    ...(r.notes ? { notes: String(r.notes).trim() } : {}),
+  };
+}
+
 function buildSeriesSummary(series, options = {}) {
   if (!series || typeof series !== 'object') return null;
   const includeGlossary = options.includeGlossary !== false;
   const slimChars = includeGlossary && Array.isArray(series.glossary?.characters)
     ? series.glossary.characters.slice(0, 60).map(mapSlimCharacter)
+    : [];
+  const slimRelationships = includeGlossary && Array.isArray(series.glossary?.relationships)
+    ? series.glossary.relationships.slice(0, 120).map(mapSlimRelationship).filter(Boolean)
     : [];
   const speakerCount = series.seriesSpeakerMap
     ? Object.keys(series.seriesSpeakerMap).length
@@ -471,7 +493,7 @@ function buildSeriesSummary(series, options = {}) {
     ...(series.detectedGenre ? { detectedGenre: series.detectedGenre } : {}),
     ...(series.videoEditSettings ? { videoEditSettings: series.videoEditSettings } : {}),
     ...(series.ocrRegion ? { ocrRegion: series.ocrRegion } : {}),
-    glossary: { characters: slimChars, terms: [] },
+    glossary: { characters: slimChars, terms: [], relationships: slimRelationships },
     seriesSpeakerMapCount: speakerCount,
     isSummary: true,
     episodes: Array.isArray(series.episodes) ? series.episodes.map(buildEpisodeSummary).filter(Boolean) : [],

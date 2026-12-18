@@ -316,10 +316,13 @@ test('Rule 3 (Honest Hints): fast_ocr sends acousticGenderHint="unknown" & acous
   });
 
   const fastOcrPrompt = capturedPrompts[0];
-  assert.ok(fastOcrPrompt.includes('"acousticGenderHint": "unknown"'), 'Fast OCR prompt must pass acousticGenderHint="unknown"');
-  assert.ok(fastOcrPrompt.includes('"detectedGender": "unknown"'), 'Fast OCR prompt must pass detectedGender="unknown"');
-  assert.ok(fastOcrPrompt.includes('"acousticPitchHz": null'), 'Fast OCR prompt must pass acousticPitchHz=null');
-  assert.ok(!fastOcrPrompt.includes('"acousticGenderHint": "male"'), 'Fast OCR must never pass fabricated Stage 3 default as acousticGenderHint');
+  const fastPayloadMatch = fastOcrPrompt.match(/INPUT SEGMENTS TO TRANSLATE \(Batch 1\):\n([^\n]+)\n\nReturn JSON ONLY/);
+  assert.ok(fastPayloadMatch, 'Fast OCR prompt must include compact segments payload');
+  const fastItem = JSON.parse(fastPayloadMatch[1])[0];
+  assert.equal(fastItem.acousticGenderHint, undefined, 'Fast OCR omits unknown acousticGenderHint bloat');
+  assert.equal(fastItem.detectedGender, undefined, 'Fast OCR omits unknown detectedGender bloat');
+  assert.equal(fastItem.acousticPitchHz, undefined, 'Fast OCR omits null acousticPitchHz bloat');
+  assert.ok(!fastOcrPrompt.includes('"acousticGenderHint":"male"'), 'Fast OCR must never pass fabricated Stage 3 default as acousticGenderHint');
 
   // Standard Mode: real ASR hints pass through unchanged
   await generateModeSpecificScript({
@@ -343,8 +346,11 @@ test('Rule 3 (Honest Hints): fast_ocr sends acousticGenderHint="unknown" & acous
   });
 
   const stdPrompt = capturedPrompts[1];
-  assert.ok(stdPrompt.includes('"acousticGenderHint": "female"'), 'Standard mode must preserve real ASR gender hint');
-  assert.ok(stdPrompt.includes('"acousticPitchHz": 215'), 'Standard mode must preserve real ASR pitchHz');
+  const stdPayloadMatch = stdPrompt.match(/INPUT SEGMENTS TO TRANSLATE \(Batch 1\):\n([^\n]+)\n\nReturn JSON ONLY/);
+  assert.ok(stdPayloadMatch, 'Standard prompt must include compact segments payload');
+  const stdItem = JSON.parse(stdPayloadMatch[1])[0];
+  assert.equal(stdItem.acousticGenderHint, 'female', 'Standard mode must preserve real ASR gender hint');
+  assert.equal(stdItem.acousticPitchHz, 215, 'Standard mode must preserve real ASR pitchHz');
   assert.ok(stdPrompt.includes('acousticPitchHz >= 170Hz'), 'Standard mode keeps acoustic pitch prompt rule');
 });
 

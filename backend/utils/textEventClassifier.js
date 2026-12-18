@@ -447,22 +447,6 @@ function areContinuousIntroductionEvents(segA = {}, segB = {}, { maxGapSec = 0.7
 }
 
 /**
- * Check whether every Hanzi character of the shorter string appears in exact left-to-right
- * order inside the longer string (catches partial fade-in OCR reads like '内口' inside '内城庄园门口'
- * without matching distinct sibling names like '内城广场' vs '内城大殿').
- */
-function isOrderedHanziSubsequence(shortText = '', longText = '') {
-  const s = extractNormalizedHanzi(shortText);
-  const l = extractNormalizedHanzi(longText);
-  if (!s || !l || s.length < 2 || s.length > l.length) return false;
-  let si = 0;
-  for (let li = 0; li < l.length && si < s.length; li++) {
-    if (l[li] === s[si]) si++;
-  }
-  return si === s.length;
-}
-
-/**
  * Score candidate observation/cue text quality so consolidation always keeps the cleanest,
  * most complete, sharp OCR read rather than a blurry fade-in variant or 1-char tail fragment.
  */

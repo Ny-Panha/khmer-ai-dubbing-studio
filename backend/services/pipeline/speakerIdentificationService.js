@@ -74,7 +74,7 @@ function normalizeCharacterAliasKey(name = '') {
   if (slug) return slug.replace(/_/g, '');
   return raw
     .toLowerCase()
-    .replace(/[\s\u200b\u200c\u200d._-]+/g, '');
+    .replace(/(?:[\s._-]|\u200b|\u200c|\u200d)+/g, '');
 }
 
 function normalizeGenderToken(raw) {
@@ -2204,7 +2204,10 @@ async function rescanEpisodeOrSeriesCharacters({
   const normScope = String(scope || 'episode').toLowerCase() === 'series' ? 'series' : 'episode';
 
   const targetEpisodes = normScope === 'series'
-    ? allEpisodes.filter((e) => Array.isArray(e?.scriptData?.segments || e?.scriptSegments) && (e?.scriptData?.segments || e?.scriptSegments).length > 0)
+    ? allEpisodes.filter((e) => {
+        const segs = e?.scriptData?.segments || e?.scriptSegments;
+        return Array.isArray(segs) && segs.length > 0;
+      })
     : allEpisodes.filter((e) => String(e?.id) === String(episodeId));
 
   if (targetEpisodes.length === 0) {

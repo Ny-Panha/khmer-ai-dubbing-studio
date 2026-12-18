@@ -144,6 +144,7 @@ function createPipelineWorkerHandler(queue = productionJobQueue, deps = {}) {
       forceFreshScan,
       ocrMode: cfg.ocrMode || job.ocrMode || null,
       ocrOnly: isOcrOnly,
+      ocrRegion: cfg.ocrRegion || cfg.ocrZone || job.ocrRegion || job.ocrZone || null,
       signal: abortSignal,
     });
 

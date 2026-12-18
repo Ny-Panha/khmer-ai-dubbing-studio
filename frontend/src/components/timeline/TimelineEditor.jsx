@@ -490,9 +490,21 @@ function TimelineEditor({
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
   useEffect(() => {
-    if (typeof window !== 'undefined') window.__timelineIsPlaying = isPlaying;
+    if (typeof window !== 'undefined') {
+      const wasPlaying = Boolean(window.__timelineIsPlaying);
+      window.__timelineIsPlaying = isPlaying;
+      if (wasPlaying && !isPlaying) {
+        window.dispatchEvent(new Event('timeline-playback-paused'));
+      }
+    }
     return () => {
-      if (typeof window !== 'undefined') window.__timelineIsPlaying = false;
+      if (typeof window !== 'undefined') {
+        const wasPlaying = Boolean(window.__timelineIsPlaying);
+        window.__timelineIsPlaying = false;
+        if (wasPlaying) {
+          window.dispatchEvent(new Event('timeline-playback-paused'));
+        }
+      }
     };
   }, [isPlaying]);
   const onSeekRef = useRef(onSeek);

@@ -415,11 +415,24 @@ function VideoPlayerPreview({
   const currentVideoSrc = (deferredVideoSrcRef.current && isActivelyPlaying) ? prevVideoSrcRef.current : targetVideoSrc;
   const shouldRenderExternalAudio = !renderedVideo || (renderedVideo?.isProxyPreview && !isFreshProxy);
   const customBgmActive = Boolean(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl);
-  const externalBgAudioSrc = resolveMediaUrl(shouldRenderExternalAudio
+  const targetExternalBgAudioSrc = resolveMediaUrl(shouldRenderExternalAudio
     ? (customBgmActive
       ? voiceSettings.customBgmUrl
       : (!voiceSettings?.youtubeSafeAudio ? cleanBgAudioUrl : null))
     : null);
+  const prevBgAudioSrcRef = useRef(targetExternalBgAudioSrc);
+  const deferredBgAudioSrcRef = useRef(null);
+  if (!episodeChanged && isActivelyPlaying && !isExplicitModeSwitch && prevBgAudioSrcRef.current !== targetExternalBgAudioSrc) {
+    deferredBgAudioSrcRef.current = targetExternalBgAudioSrc;
+  } else if (episodeChanged || !isActivelyPlaying || isExplicitModeSwitch) {
+    deferredBgAudioSrcRef.current = null;
+  }
+  const externalBgAudioSrc = (deferredBgAudioSrcRef.current !== null && isActivelyPlaying)
+    ? prevBgAudioSrcRef.current
+    : targetExternalBgAudioSrc;
+  useLayoutEffect(() => {
+    prevBgAudioSrcRef.current = externalBgAudioSrc;
+  }, [externalBgAudioSrc]);
 
   const resolvedNextEpisodeVideoUrl = resolveMediaUrl(nextEpisodeVideoUrl);
   const selectedThumbnailPosterUrl = resolveMediaUrl(selectedVideo?.thumbnailUrl);
@@ -1660,9 +1673,12 @@ function VideoPlayerPreview({
                 const ytColorGrade = Boolean(isPreviewingUnbakedVisual && voiceSettings?.enableColorGrade);
                 const ytSafeAudio = Boolean(isPreviewingRawSource && voiceSettings?.youtubeSafeAudio);
                 const isClipMutedNow = isPreviewingRawSource && isVideoClipMutedAtTime(videoClips, effectiveTimelineTime);
+                const bgLevel = Number(
+                  voiceSettings?.bgVolume ?? voiceSettings?.duckingVolume ?? 0.15
+                );
                 const shouldMuteVideoEl = Boolean(
                   !isPlayingAdClip && isPreviewingRawSource && (
-                    voiceSettings.duckingVolume === 0 ||
+                    (Number.isFinite(bgLevel) && bgLevel <= 0.005) ||
                     ytSafeAudio ||
                     Boolean(externalBgAudioSrc) ||
                     isVideoTrackMuted ||

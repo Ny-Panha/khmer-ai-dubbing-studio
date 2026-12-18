@@ -4,6 +4,7 @@ const path = require("path");
 const { spawn } = require("child_process");
 const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
 const { registerProcess } = require("../utils/processRegistry");
+const { applyBelowNormalPriority } = require("../utils/workerProcessUtils");
 const { parseTimeToSec } = require("./ffmpegService");
 
 const FFMPEG_PATH = ffmpegInstaller.path;
@@ -26,6 +27,8 @@ const SCAN_DEFAULTS = Object.freeze({
   relativeRmsGate: 0.12,
   minVoicedFrames: 3,
   minVoicedRatio: 0.05,
+  highConfMaleMaxHz: 155,
+  highConfFemaleMinHz: 180,
   maleMaxHz: 160,
   femaleMinHz: 175,
   distanceScaleHz: 35,
@@ -381,8 +384,122 @@ function resolveSegmentTimeRange(segment) {
   return { startSec, endSec };
 }
 
+function normalizeBinaryGender(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (v === "male" || v === "m" || v === "boy" || v === "man" || v === "ប្រុស") return "male";
+  if (v === "female" || v === "f" || v === "girl" || v === "woman" || v === "ស្រី") return "female";
+  return null;
+}
+
+function inferGenderFromVoiceId(voiceId) {
+  if (!voiceId || typeof voiceId !== "string") return null;
+  const v = voiceId.trim().toLowerCase();
+  if (v.includes("piseth") || v === "male") return "male";
+  if (v.includes("sreymom") || v === "female") return "female";
+  return null;
+}
+
+function inferGenderFromSpeakerLabel(label) {
+  if (!label || typeof label !== "string") return null;
+  const raw = label.trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  const hasFemale =
+    raw.includes("ស្រី") ||
+    raw.includes("នាង") ||
+    raw.includes("女") ||
+    /\b(female|woman|girl|lady|mother|mom|sister|aunt|wife|queen|princess)\b/i.test(lower);
+  const hasMale =
+    raw.includes("ប្រុស") ||
+    raw.includes("លោក") ||
+    raw.includes("男") ||
+    /\b(male|man|boy|father|dad|brother|uncle|husband|king|prince)\b/i.test(lower);
+  if (hasFemale && !hasMale) return "female";
+  if (hasMale && !hasFemale) return "male";
+  return null;
+}
+
+function inferGenderFromPronounPair(segment) {
+  const candidates = [
+    segment?.pronounPair,
+    segment?.selfPronoun,
+    segment?.pronoun,
+    segment?.pronounHint,
+  ];
+  const classifyToken = (token) => {
+    if (!token || typeof token !== "string") return null;
+    const text = token.trim();
+    if (!text) return null;
+    const hasFemale = text.includes("អូន") || text.includes("នាង") || text.includes("ខ្ញុំស្រី");
+    const hasMale = text.includes("បង") || text.includes("លោក") || text.includes("ខ្ញុំប្រុស");
+    if (hasFemale && !hasMale) return "female";
+    if (hasMale && !hasFemale) return "male";
+    return null;
+  };
+  for (const raw of candidates) {
+    if (!raw) continue;
+    if (typeof raw === "object") {
+      const selfPart = raw.self ?? raw.speaker ?? raw.first ?? raw.from ?? null;
+      const fromSelf = classifyToken(typeof selfPart === "string" ? selfPart : "");
+      if (fromSelf) return fromSelf;
+      continue;
+    }
+    const str = String(raw).trim();
+    if (!str) continue;
+    // For pairs like "អូន/បង" or "បង -> អូន", the first token represents the speaker's self-pronoun
+    const parts = str.split(/\s*(?:->|=>|\/|,|\||-)\s*/).filter(Boolean);
+    if (parts.length >= 2) {
+      const firstHit = classifyToken(parts[0]);
+      if (firstHit) return firstHit;
+    }
+    const directHit = classifyToken(str);
+    if (directHit) return directHit;
+  }
+  return null;
+}
+
+/**
+ * Deterministic Visual/Context tie-breaker for ambiguous pitch (155-180 Hz)
+ * or low-confidence/unvoiced frames.
+ * Priority: visualGender > segment gender > existing voice > speaker hint (ស្រី/ប្រុស) > pronounPair (អូន/បង).
+ */
+function resolveSegmentContextGenderHint(segment) {
+  if (!segment || typeof segment !== "object") return null;
+
+  const visual = normalizeBinaryGender(segment.visualGender);
+  if (visual) return { gender: visual, source: "visualGender" };
+
+  const existingGender =
+    normalizeBinaryGender(segment.gender) ||
+    normalizeBinaryGender(segment.voiceGender) ||
+    normalizeBinaryGender(segment.speakerGender);
+  if (existingGender) return { gender: existingGender, source: "segmentGender" };
+
+  const voiceGender =
+    inferGenderFromVoiceId(segment.voiceId) ||
+    inferGenderFromVoiceId(segment.khmerVoiceId) ||
+    inferGenderFromVoiceId(segment.voice);
+  if (voiceGender) return { gender: voiceGender, source: "voice" };
+
+  const speakerGender =
+    inferGenderFromSpeakerLabel(segment.speaker) ||
+    inferGenderFromSpeakerLabel(segment.speakerName) ||
+    inferGenderFromSpeakerLabel(segment.character) ||
+    inferGenderFromSpeakerLabel(segment.speakerLabel);
+  if (speakerGender) return { gender: speakerGender, source: "speaker" };
+
+  const pronounGender = inferGenderFromPronounPair(segment);
+  if (pronounGender) return { gender: pronounGender, source: "pronounPair" };
+
+  return null;
+}
+
 /**
  * Apply pitch-scan analysis result to one segment without ever overwriting manual segments.
+ * Hybrid Audio + Visual/Context rule:
+ * - High-confidence pitch (< 155 Hz => male, > 180 Hz => female with sufficient voiced frames) trusts Audio 100%.
+ * - Ambiguous band (155-180 Hz) or low-confidence/unvoiced frames use deterministic visual/context tie-breaker.
  */
 function applyPitchScanResultToSegment(segment, analysis) {
   if (isSegmentManualGender(segment)) {
@@ -390,6 +507,7 @@ function applyPitchScanResultToSegment(segment, analysis) {
       segment: { ...segment, genderSource: "manual" },
       skippedManual: true,
       voiceChanged: false,
+      tieBreakerUsed: false,
     };
   }
 
@@ -398,15 +516,27 @@ function applyPitchScanResultToSegment(segment, analysis) {
   );
   const currentVoiceId = segment.voiceId || segment.khmerVoiceId || segment.voice || "";
 
-  if (analysis.gender === "male" || analysis.gender === "female") {
-    const targetVoiceId = VOICE_BY_GENDER[analysis.gender];
+  const hz = analysis?.medianHz;
+  const hasSufficientVoiced =
+    hz !== null &&
+    hz !== undefined &&
+    Number.isFinite(Number(hz)) &&
+    Number(hz) > 0 &&
+    (Number(analysis?.voicedFrames) || 0) >= SCAN_DEFAULTS.minVoicedFrames &&
+    (Number(analysis?.voicedRatio) || 0) >= SCAN_DEFAULTS.minVoicedRatio;
+
+  const isHighConfidenceAudio =
+    hasSufficientVoiced &&
+    ((analysis.gender === "male" && Number(hz) < SCAN_DEFAULTS.highConfMaleMaxHz) ||
+      (analysis.gender === "female" && Number(hz) > SCAN_DEFAULTS.highConfFemaleMinHz));
+
+  const buildResolvedSegment = (resolvedGender, { tieBreakerSource = null } = {}) => {
+    const targetVoiceId = VOICE_BY_GENDER[resolvedGender];
     const voiceChanged = currentVoiceId !== targetVoiceId;
     const audioOutdatedPatch = voiceChanged
       ? {
-          audioOutdated: hasGeneratedAudio || Boolean(segment.audioOutdated),
-          ttsStatus: hasGeneratedAudio || segment.ttsStatus === "ready"
-            ? "outdated"
-            : (segment.ttsStatus || "pending"),
+          audioOutdated: true,
+          ttsStatus: "outdated",
           ...(hasGeneratedAudio ? { audioGenerated: false } : {}),
         }
       : {};
@@ -414,28 +544,30 @@ function applyPitchScanResultToSegment(segment, analysis) {
     return {
       skippedManual: false,
       voiceChanged,
+      tieBreakerUsed: Boolean(tieBreakerSource),
       segment: {
         ...segment,
-        gender: analysis.gender,
+        gender: resolvedGender,
         medianHz: analysis.medianHz,
         confidence: analysis.confidence,
         genderSource: "auto",
         voicedRatio: analysis.voicedRatio,
         voicedFrames: analysis.voicedFrames,
-        voiceGender: analysis.gender,
-        speakerGender: analysis.gender.toUpperCase(),
+        voiceGender: resolvedGender,
+        speakerGender: resolvedGender.toUpperCase(),
         voiceId: targetVoiceId,
         khmerVoiceId: targetVoiceId,
         voice: targetVoiceId,
-        voiceAssignmentSource: "pitch_scan",
-        genderDetectionSource: "pitch_scan",
+        voiceAssignmentSource: tieBreakerSource ? "hybrid_context_tiebreak" : "pitch_scan",
+        genderDetectionSource: tieBreakerSource ? "hybrid_context_tiebreak" : "pitch_scan",
+        ...(tieBreakerSource ? { hybridTieBreakerSource: tieBreakerSource } : {}),
         genderConfidence: analysis.confidence,
         acousticF0: analysis.medianHz !== null ? Math.round(analysis.medianHz) : 0,
         pitchHz: analysis.medianHz !== null ? Math.round(analysis.medianHz) : 0,
-        acousticGender: analysis.gender,
-        audioGender: analysis.gender,
+        acousticGender: analysis.gender === "male" || analysis.gender === "female" ? analysis.gender : "unknown",
+        audioGender: analysis.gender === "male" || analysis.gender === "female" ? analysis.gender : "unknown",
         acousticConfidence: analysis.confidence,
-        acousticAmbiguous: false,
+        acousticAmbiguous: Boolean(tieBreakerSource),
         unverifiedSpeaker: false,
         speakerReviewNeeded: false,
         speakerStatus: "verified",
@@ -444,12 +576,27 @@ function applyPitchScanResultToSegment(segment, analysis) {
         ...audioOutdatedPatch,
       },
     };
+  };
+
+  if (isHighConfidenceAudio) {
+    return buildResolvedSegment(analysis.gender);
   }
 
-  // Uncertain (160-175 Hz or silent/unvoiced): never silently guess!
+  // Ambiguous band (155-180 Hz) or low-confidence/unvoiced: prefer deterministic visual/context tie-breaker
+  const contextHint = resolveSegmentContextGenderHint(segment);
+  if (contextHint) {
+    return buildResolvedSegment(contextHint.gender, { tieBreakerSource: contextHint.source });
+  }
+
+  if (analysis.gender === "male" || analysis.gender === "female") {
+    return buildResolvedSegment(analysis.gender);
+  }
+
+  // Uncertain (160-175 Hz or silent/unvoiced) with no context hint: never silently guess!
   return {
     skippedManual: false,
     voiceChanged: false,
+    tieBreakerUsed: false,
     segment: {
       ...segment,
       gender: "uncertain",
@@ -507,6 +654,7 @@ function extractOriginalAudioPcm(mediaPath, pcmPath, { sampleRate = SCAN_DEFAULT
       windowsHide: true,
       stdio: ["ignore", "ignore", "pipe"],
     });
+    applyBelowNormalPriority(child);
     registerProcess(child, { type: "ffmpeg", label: "speaker-gender-scan-pcm" });
 
     child.stderr.on("data", (chunk) => {
@@ -565,6 +713,7 @@ async function scanEpisodeSpeakerGender({
   onProgress = null,
   signal = null,
   sampleRate = SCAN_DEFAULTS.sampleRate,
+  audioSource = "original_video",
 } = {}) {
   if (!Array.isArray(segments)) {
     throw new TypeError("segments must be an array");
@@ -572,6 +721,7 @@ async function scanEpisodeSpeakerGender({
   const total = segments.length;
   if (total === 0) {
     return {
+      audioSource,
       segments: [],
       summary: {
         total: 0,
@@ -581,6 +731,9 @@ async function scanEpisodeSpeakerGender({
         uncertainCount: 0,
         skippedManualCount: 0,
         changedVoiceCount: 0,
+        changedCount: 0,
+        unchangedCount: 0,
+        audioSource,
         cancelled: false,
       },
     };
@@ -601,7 +754,10 @@ async function scanEpisodeSpeakerGender({
       current: 0,
       total,
       percent: 5,
-      message: "កំពុងអានសំឡេងដើម (Extracting original audio)...",
+      audioSource,
+      message: audioSource === "vocals_stem"
+        ? "កំពុងអានសំឡេង vocals.wav (Step 4 Demucs)..."
+        : "កំពុងអានសំឡេងដើម (Extracting original audio)...",
     });
 
     await extractOriginalAudioPcm(mediaPath, pcmPath, { sampleRate, signal });
@@ -664,8 +820,9 @@ async function scanEpisodeSpeakerGender({
         updatedSegments.push(applied.segment);
         scanned += 1;
         if (applied.voiceChanged) changedVoiceCount += 1;
-        if (analysis.gender === "male") maleCount += 1;
-        else if (analysis.gender === "female") femaleCount += 1;
+        const resolvedGender = String(applied.segment.gender || "").toLowerCase();
+        if (resolvedGender === "male") maleCount += 1;
+        else if (resolvedGender === "female") femaleCount += 1;
         else uncertainCount += 1;
       }
 
@@ -694,6 +851,7 @@ async function scanEpisodeSpeakerGender({
     });
 
     return {
+      audioSource,
       segments: updatedSegments,
       summary: {
         total,
@@ -703,6 +861,9 @@ async function scanEpisodeSpeakerGender({
         uncertainCount,
         skippedManualCount,
         changedVoiceCount,
+        changedCount: changedVoiceCount,
+        unchangedCount: Math.max(0, scanned - changedVoiceCount),
+        audioSource,
         cancelled: false,
       },
     };
@@ -725,6 +886,7 @@ module.exports = {
   analyzeSegmentPitchPcm,
   isSegmentManualGender,
   resolveSegmentTimeRange,
+  resolveSegmentContextGenderHint,
   applyPitchScanResultToSegment,
   extractOriginalAudioPcm,
   scanEpisodeSpeakerGender,

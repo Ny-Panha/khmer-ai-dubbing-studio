@@ -1,4 +1,4 @@
-# Khmer AI Dubbing Studio — Agent State
+# Khmer AI Dubbing Studio - Agent State
 
 ## Test Hygiene & Real-Data Rule
 
@@ -6,27 +6,144 @@
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
 ## Last Session
-- **Tool:** Claude Code
-- **Timestamp:** 2026-12-16 (UTC+7)
+- **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-18 14:50 (UTC+7)
 - **Branch:** `fix/studio-audit-fable`
-- **Active Environment:** No new server or external service started by this session.
+- **Summary:** Completed full-stack DragonDub AI Studio upgrades and synced project documentation:
+  - **Smooth Playback & 6-Socket Split:** Eliminated live preview audio/video stalls via HTTP streaming 6-socket split, Web Audio zero-gap sync, and next-episode preload.
+  - **100% Local-Only Cleanup:** Removed legacy Cloud GPU / Cloud Demucs, Cloud TTS, and `Fix សព្វនាម 我` code paths; standardized Clean BGM on Local OpenVINO GPU (`UVR-MDX-NET-Voc_FT.onnx`) / Demucs (Smart & Full modes) and Voice AI on Local Edge-TTS + Voice Bank Mirror.
+  - **Character Memory & 2D Relationship/Pronoun Matrix (`ទំនាក់ទំនង & សព្វនាម`):** Added interactive 2-way speaker-to-listener pronoun matrix (`RelationshipPronounMatrix.jsx`) with quick presets and CSV Gender/Pronoun import.
+  - **`Scan boy/girl` Upgrade:** Upgraded both Batch Studio and Studio Editor `Scan boy/girl` with auto `vocals.wav` extraction + Hybrid F0 pitch/context detection and Uncertain (`160–175 Hz`) filter.
+  - **OCR-Zone-Only Fast Step 1:** Wired user-drawn OCR Zone into fast Stage 3 subtitle extraction for faster, cleaner Step 1 `Script Fast` runs.
+  - **README.md Refresh:** Updated `README.md` to accurately reflect all current pages (`Home`, `Download`, `SRT AI`, `Studio`, `Batch`, `Export`, `Jobs`, `Keys`), 4-Step Pipeline, Local-only AI stack, API endpoints, shortcuts, and verification commands.
+- **Active Environment:** Local Studio Backend (`http://localhost:5000`), Frontend Vite Dev Server (`http://localhost:5175`), 100% Local OpenVINO GPU Clean BGM & Local Edge-TTS.
+- **Next Steps:** Review `git diff` across the branch, run `npm run check:all` before committing, and verify any remaining manual Studio smoke checks.
+
+### Previous Entry (2026-12-18 08:27)
+- **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-18 08:27 (UTC+7)
+- **Branch:** `fix/studio-audit-fable`
+- **Summary:** Diagnosed Kaggle T4 worker queue (`Internet off` turned ON; Kaggle `GPU T4 x2` free queue at ~467–473, `GPU P100` removed from Kaggle options) and created a standalone universal Colab/Kaggle All-in-One GPU worker notebook without modifying any existing Kaggle worker files:
+  - Created `cloud_gpu_workers/colab_clean_bgm_worker/Colab_T4_Clean_BGM_Worker.ipynb` (`43,339` bytes, `nbformat 4.5`, Colab `T4` GPU metadata, auto-detects `/kaggle/working` vs `/content/dragondub_worker`, embeds exact `kaggle_clean_bgm_worker/server.py`, daemon stdout drain for `cloudflared` tunnel).
+  - Verified all code cells + embedded `server.py` via Python `ast.parse` and confirmed `cloud_gpu_workers/kaggle_clean_bgm_worker/` is 100% untouched.
+- **Active Environment:** Google Colab All-in-One GPU Worker (`Tesla T4`, `14.56 GB VRAM`, `demucs` + `voxcpm2` + `voxpocket`) is LIVE at `https://skin-courage-possess-anne.trycloudflare.com` (Colab tab open in Brave Debug-Profile port `9222`), and Studio backend `cloud_demucs_config.json` is updated with the live URL + token. Note: Local ISP DNS (`fe80::1`) currently resolves `*.trycloudflare.com` to `36.37.242.94` (timeout) instead of real Cloudflare IP `104.16.231.132`; switching Windows DNS to `1.1.1.1` / `8.8.8.8` fixes direct connectivity.
+- **Next Steps:** Set Windows Wi-Fi/Ethernet DNS to `1.1.1.1` / `8.8.8.8` (or enable Cloudflare WARP) so Studio connects directly to `https://skin-courage-possess-anne.trycloudflare.com`, then refresh Studio (`F5`) and test Clean BGM / Khmer TTS.
+
+### Previous Entry (2026-12-17 22:54)
+- **Tool:** Antigravity IDE (`/swarm`, Round 2 live-log forensics & clean fix)
+- **Timestamp:** 2026-12-17 22:54 (UTC+7)
+- **Branch:** `fix/studio-audit-fable`
+- **Summary:** Audited real post-restart runs (`ep_8`–`ep_23` of `醉醒见红本，三十天约定第四季`, `22:07–22:38`) using project agent specs (`.agents/agents/*.md`) and fixed 4 root causes that caused `review_needed` stalls, Vision OCR 400 split loops, CPU thrashing, and 75s Stage 6 timeout cascades:
+  - **Stage 3 Vision OCR (`backend/services/pipeline/stages/stage3VisionBatchRunner.js`):** Removed `thinkingConfig: { thinkingBudget: 0 }` from Gemini Vision OCR calls (Google returned generic `400 INVALID_ARGUMENT` without `"thinking"`, breaking 100% of Vision OCR calls across `ep_8`–`ep_23` into 17–34 split retries, 0 tokens, and `review_needed`).
+  - **Local OCR Worker Pool (`backend/services/ocr/localChineseOcrService.js`):** Switched `< 120` frames (60s–90s videos) to `1` warm RapidOCR worker (`Math.max(2, Math.floor(cpus / 3))` threads, capped `1..4`) and capped `>= 120` frames at `2` warm workers, eliminating 2×3-worker CPU thrashing across concurrent episodes while keeping `.unref()` + clean exit hooks intact.
+  - **Stage 6 Translation (`backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`, `stage6PromptAndConsistency.js`):** Hardened `isThinkingConfigUnsupportedError` to fall back and cache on ANY `400` / `INVALID_ARGUMENT` when `thinkingConfig` was sent; added `FAST_OCR_MAX_STRONG_FALLBACKS = 2` and `STAGE6_FAST_OCR_STRONG_TIMEOUT_CAP_MS = 10000` across main, retry, and single-line rescue loops so `fast_ocr` never burns 45–75s timing out across 5 strong models (`ep_8` trap).
+  - **Frontend SSE & Card Sync (`frontend/src/services/stepProgressStream.js`, `frontend/src/features/dubbing-runner/singleEpisodeRunners.js`):** Added `'review_needed'` to `TERMINAL_STATUSES` and patched `review_needed` final results in-place via `patchTranslateFinalResult` so cards update immediately without extra refresh lag.
+  - **Tests (`backend/tests/stage3_ocr_performance_and_deduplication.test.js`, `stage6_fast_ocr_timeout_and_quota_cascade.test.js`):** Added/updated regression tests for Vision omitting `thinkingConfig`, generic `400` Stage 6 fallback/caching, and `fast_ocr` strong-model fallback/timeout caps.
+- **Verification:** `npm run check:all`: backend lint (`1.88s`), frontend lint (`3.16s`), Vite build (`5.05s`), backend syntax (`6/6`), Python workers (`5/5`) ALL PASS; core offline tests `205/208` (3 failures in `demucs_worker_stability_and_watchdog.test.js` only due to live `cloud_demucs_config.json`, isolated `6/6` PASS); targeted Step 1 / OCR / Stage 6 / frontend suites `134/134` + `61/61` PASS (`fast_ocr_mode.test.js` 12/13, 1 pre-existing at L489); `git diff --check` PASS; zero leftover folders in `backend/uploads/projects/`.
+- **Active Environment:** Backend (`PID 30668`, started `22:07:38`) needs restart to load Round 2 fixes; Vite dev server (`PID 9888`, port `5175`) running.
+- **Next Steps:** Restart backend (`node server.js` in `backend/`), refresh Studio (`F5`), and test `Script Fast` on EP24+ (or re-run an unresolved episode) to confirm clean `completed` status and fast per-episode runtime.
+
+### Previous Entry (2026-12-17 22:07)
+- **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-17 22:07 (UTC+7)
+- **Branch:** `fix/studio-audit-fable`
+- **Summary:** Diagnosed Step 1 (`Script Fast` / `fast_ocr`) ~56.1s runtime on 60–85s videos using real EP1–EP7 job telemetry and implemented end-to-end speed optimizations across Stage 3 OCR, Stage 6 Gemini Translation, Backend Queue, and Frontend Batch Runner:
+  - **Stage 3 / Local OCR & Vision (`backend/services/ocr/localChineseOcrService.js`, `backend/workers/local_chinese_ocr_worker.py`, `backend/services/pipeline/stages/stage3_extractChineseSubtitles.js`, `stage3VisionBatchRunner.js`):** Added server-scoped warm RapidOCR worker pool (`90s` idle timeout, `.unref()`, `beforeExit`/`exit` cleanup), raised `--check` availability TTL (`60s -> 10m`) with `det_limit_side_len=320`, fixed 6-worker OpenMP/MKL thread oversubscription (`buildOcrWorkerEnv`, capped auto workers at 3), replaced exact-byte `np.array_equal` ROI check with codec-noise-tolerant `is_same_subtitle_roi`, skipped redundant `fast_ocr` static-cue `sampleB`/interior `baseline_*` frames, parallelized `cropBottomOcrJpeg` via `visionCropSemaphore` (concurrency 6), and enabled `thinkingConfig: { thinkingBudget: 0 }` with automatic 400 fallback.
+  - **Stage 6 / Pipeline & Queue (`backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`, `stage6PromptAndConsistency.js`, `backend/routes/jobRoutes.js`, `backend/services/pipeline/dubbingPipeline.js`, `productionJobQueue.js`):** Enabled `thinkingBudget: 0` (with 400 fallback), added cross-episode winning Fast Lite model cache (`lastSuccessfulStage6FastModel`), prioritized `degradedLite` ahead of slow `readyStrong` models in `fast_ocr`, skipped cross-model cascade backoff sleep, trimmed unused null/acoustic/visual fields & pretty-printing from `fast_ocr` prompt payloads, reused `jobRoutes.js` `getVideoMetadata` in Stage 2 (eliminating duplicate FFprobe), raised `DEFAULT_MAX_CONCURRENCY` (`2 -> 3`), and added debounced `.unref()` job progress disk flushes (`300ms` / `1500ms` cap).
+  - **Frontend Batch Runner (`frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js`, `DubbingRunnerContext.jsx`, `singleEpisodeRunners.js`):** Enabled concurrent `translate` batch execution (`resolveEpisodeConcurrency` `1 -> 2` with per-episode `episodeJobIds` stop/kill tracking) and switched `runSingleTranslate` completion detection to `/api/jobs/stream` SSE (`subscribeToJobProgress`) with in-place episode patching.
+  - **Tests (`backend/tests/stage3_ocr_performance_and_deduplication.test.js`, `stage6_fast_ocr_timeout_and_quota_cascade.test.js`, `fast_ocr_mode.test.js`):** Added regression tests for warm pool reuse, thread caps, ROI dedup, static-cue frame reduction, `thinkingBudget: 0`, winning-model cache, and compact trimmed Stage 6 payloads.
+- **Verification:** `npm run check:all`: backend lint, frontend lint, Vite build (`4.11s`), backend syntax (`6/6`), Python workers (`5/5`) ALL PASS; core offline tests `203/206` (3 failures in `demucs_worker_stability_and_watchdog.test.js` due to live `cloud_demucs_config.json`, isolated `6/6` PASS); targeted Step 1 / OCR / Stage 6 / frontend suites `205/206` PASS (1 pre-existing failure in `fast_ocr_mode.test.js:489`); `git diff --check` PASS; zero leftover folders in `backend/uploads/projects/`.
+- **Active Environment:** Frontend Vite dev server on `http://localhost:5175`; Studio backend needs restart to load updated pipeline/OCR code.
+- **Next Steps:** Restart backend (`node server.js` in `backend/`) and refresh Studio (`F5`), then run `Script Fast` on a queued episode (e.g. EP8+) to observe the reduced per-episode & concurrent batch times.
+
+### Previous Entry (2026-12-17 20:56)
+- **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-17 20:56 (UTC+7)
+- **Branch:** `fix/studio-audit-fable`
+- **Summary:** Connected Kaggle All-in-One Cloud GPU Worker (`https://kits-governor-belfast-distributed.trycloudflare.com`, `Tesla T4`) and hardened Cloud TTS + Cast Voice Switch against `503`/`504` timeouts:
+  - `backend/services/cloudTtsService.js`: Increased `DEFAULT_TIMEOUT_MS` from `45000` to `180000` (prevents `VoxCPM2` cold-load / post-Demucs reload timeouts) and replaced FIFO queue with a 2-lane serialized priority queue (`interactive` ahead of `batch`, preserving `maxInFlight === 1` and abort cleanup).
+  - `backend/services/ttsService.js`: Forwarded `interactive` priority flag (for non-batch or `voiceSwitch` requests) to `cloudTtsService.synthesizeWithCloudTts`.
+  - `frontend/src/services/api/audioApi.js`: Forwarded explicit `interactive: false` in `generateSingleSegmentAudio` payload and extended retry loop to handle `502`/`503`/`504` honoring `Retry-After` headers.
+  - `frontend/src/hooks/audio-dubbing/useSpeakerVoiceActions.js`: Set `interactive: false`, `voiceSwitch: true`, `timeoutMs: 120000`, `maxAttempts: 4` on `CastVoiceSwitch` queue so multi-segment speaker switching avoids `edgeQueue` 7s `TTS_BUSY` (`503`) and `504` timeouts.
+  - `backend/tests/cloud_tts_worker.test.js`: Added regression test `4b` verifying interactive Cloud TTS requests preempt queued batch requests while preserving `maxInFlight === 1`.
+- **Verification:** `cloud_tts_worker.test.js` PASS; `single_segment_instant_regen.test.js` PASS (8/8); `npm run check:all`: lint/build/syntax PASS, core tests 202/205 (3 in `demucs_worker_stability_and_watchdog.test.js` failed only because live `cloud_demucs_config.json` is enabled; isolated with `CLOUD_DEMUCS_CONFIG_PATH` passed **6/6**); `git diff --check` PASS.
+- **Active Environment:** Frontend Vite dev server on `http://localhost:5175`; Kaggle Cloud GPU Worker (`VoxCPM2` + `Demucs`) live at `https://kits-governor-belfast-distributed.trycloudflare.com`.
+- **Next Steps:** Restart backend (`node server.js` in `backend/`) and refresh Studio (`F5`) so the updated Cloud TTS timeout, priority queue, and retry changes are active.
+
+### Previous Entry (2026-12-17 19:02) — Swarm Codebase Audit & Cleanup
+- **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-17 19:02 (UTC+7)
+- **Branch:** `fix/studio-audit-fable`
+- **Summary:** Ran full-codebase Swarm audit & syntax cleanup across `frontend/` and `backend/` (0 files deleted — import/reference checks confirmed all pages, routes, and modules are actively wired or tested):
+  - **Backend runtime/syntax fixes:** Fixed missing `updateEpisodeMetadataAsync`/`withSeriesMetadataLock` imports in `backend/routes/audio/audioSpeedAndAutoFitRoutes.js`, undefined `step1Timing` `ReferenceError` in `backend/services/pipeline/pipelineTailRunner.js`, duplicate `isOrderedHanziSubsequence` in `backend/utils/textEventClassifier.js`, and unsafe optional chaining + character class in `backend/services/pipeline/speakerIdentificationService.js`; cleaned unused imports/casts/regex escapes across 17 additional backend files.
+  - **Frontend syntax/dead-code cleanup (10 files):** Removed unused `CLOSE_*_STYLE`, `RECAP_PRESETS`, `getSegmentRelativePlaybackRateForSegment`, `isLocalPlaceholderEp`, redundant `Boolean(...)`, `no-misleading-character-class`, unnecessary regex escapes, and `fn && fn(...)` expressions across `BatchModalHeader.jsx`, `MediaLibrary.jsx`, `VoiceSettings.jsx`, `useSeriesManager.js`, `EpisodesTab.jsx`, `ClipInspectorPanel.jsx`, `geminiRouteHelpers.js`, `speakerUtils.js`, `chatgptSrtBridge.js`, and `translationQuality.js`.
+- **Verification:** `npm run lint` PASS (0 errors; warnings reduced frontend `1241 -> 1224`, backend `1274 -> 1239`), `npm run build` PASS (`2116` modules, `636ms`), `npm run check:all` PASS (`205/205` core tests, `9.21s`), modified non-core suites PASS (`19/19`), `git diff --check` PASS, zero leftover scratch/test artifacts.
+- **Active Environment:** Frontend Vite dev server on `http://localhost:5175` (PID 9888).
+- **Next Steps:** Review `git diff` before committing; restart backend if serving older in-memory code.
+
+### Previous Entry (2026-12-17 15:43) — Audio Mix & Preview-to-Download Parity
+- **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-17 15:43 (UTC+7)
+- **Branch:** `fix/studio-audit-fable`
+- **Summary:** Fixed `លាយសំឡេង (Audio Mix)` UI, sticky cross-episode/cross-page persistence, and preview-to-download parity:
+  - `frontend/src/components/voice/AudioDuckingPanel.jsx`: Standardized quick preset labels to uniform `%` (`0% (បិទ)`, `15% (ស្តង់ដារ)`, `25% (វាយគ្នា)`) with crisp `11px` styling, aligned fallback & Reset button to canonical defaults (`15% / 130%`), and synced both `bgVolume` and `duckingVolume` on slider/preset changes.
+  - `frontend/src/components/voice/VoiceSettings.jsx` & `frontend/src/App.jsx`: Kept `bgVolume` and `duckingVolume` synchronized on every Audio Mix update, and aligned live Mix test fallback to canonical `15%` BGM / `130%` Khmer voice.
+  - `frontend/src/utils/projectStorage.js`: Added `bgVolume` to `STICKY_CUSTOMIZE_SETTING_KEYS` and unified sticky `bgVolume`/`duckingVolume` resolution in `resolveStickyVoiceSettings` so changing Audio Mix on one episode applies cleanly across all episodes/pages.
+  - `frontend/src/components/player/usePlayerAudioSync.js` & `frontend/src/components/player/VideoPlayerPreview.jsx`: Read canonical `getCanonicalBgVolume` and `khmerVolume` fallback `1.3` during live playback preview.
+  - `frontend/src/hooks/useVideoRender.js`, `backend/services/batchExportService.js`, `backend/services/ffmpegService.js`: Removed stale per-episode BGM overrides and `exactBgVolume: true` from UI single/batch renders so single render and `Download All Videos` apply the active Audio Mix uniformly across all selected episodes and match live preview (`1.4x` / `smart` gap policy); fixed `clampBatchBgVolume`/`normalizeBatchBgVolume` `Number(null) -> 0` coercion and `khmerVolume === 0` fallback bug.
+  - `backend/tests/phase2b_canonical_schemas.test.js`: Added regression test for sticky `bgVolume`/`duckingVolume`/`khmerVolume` across episode switching and uniform batch export volume.
+- **Verification:** `npm run check:all` passed (backend/frontend lint, Vite build, syntax checks, 205/205 core tests); `selective_clean_bgm.test.js` (7/7), `scoped_export_burn_subtitles.test.js` (5/5), `inspector_smooth_sliders.test.js` (3/3), `batch_export_and_merge.test.js` passed; `demucs_worker_defaults.test.js` 8/9 passed (pre-existing `proxyPreviewService` `enableDemucs:false` failure).
+- **Active Environment:** Studio backend on `127.0.0.1:5000` (restart backend if still running old `batchExportService.js` / `ffmpegService.js` in memory).
+
+### Previous Entry (2026-12-17) — Set batch-export BGM default to 15%
+- Changed frontend and backend canonical/default voice settings from `0.40` to `0.15` for BGM/ducking volume.
+- Added regression assertions that missing BGM settings normalize to `0.15` in frontend and backend schemas.
+- Batch export continues to resolve one effective BGM value for the job and forwards identical `bgVolume`, `duckingVolume`, and `exactBgVolume: true` to every selected episode.
+- Hardened batch export so invalid explicit BGM values fall back to `0.15` instead of passing `NaN` to FFmpeg.
+- Verification passed: `npm run check:all` with 204 core tests and 0 failures; `git diff --check` passed.
+- Manual verification of one downloaded EP8 file and a full multi-episode download remains pending.
+
+### 2026-12-17 12:32 — Fixed downloaded-video BGM volume consistency
+- Batch and single video exports now read the selected canonical BGM setting and send it as both `bgVolume` and `duckingVolume`.
+- Export requests set `exactBgVolume: true`, so a selected `15%` BGM remains `15%` during speech and non-speech sections instead of receiving the legacy `1.4x` gap boost.
+- Added cache signature coverage so old batch renders are not reused after this audio behavior changes.
+- Canonical `audioMix.khmerVolume` is now used by single and batch render payloads when present.
+- Added a regression assertion in `backend/tests/selective_clean_bgm.test.js` for exact `15%` export volume while preserving legacy full-mode behavior when the flag is absent.
+- Verification passed: `npm run check:all` with backend/frontend lint, frontend Vite build, backend/Python syntax checks, and 204 core tests with 0 failures. Focused audio/API tests and `git diff --check` also passed.
 
 ## Summary
-- Added the requested user history switch in `telegram_vip_bot/client/src/components/UserGuestView.jsx`: default `Topup` and second tab `ថែមថ្ងៃ`; topup records remain separate and unchanged, while only `type: admin_grant` records show days, date, admin, caption, and expiry transition. Empty state is `មិនទាន់មាន admin ថែមថ្ងៃទេ`.
-- Extended `telegram_vip_bot/db.js` day-history records with normalized `admin_grant` fields (`type`, `admin`, `added_at`, `caption`, `old_expiry`, `new_expiry`) while retaining legacy fields for compatibility.
-- Updated `telegram_vip_bot/expiry.js` so admin add-days records persist normalized grant metadata. Existing authenticated `/api/webapp/me` scoping remains enforced through `getDayHistoryByUser(tgUser.id)`.
-- Verification: `node --test telegram_vip_bot/webapp.test.js` passed **13/13**; syntax checks passed for `db.js`, `expiry.js`, and `webappServer.js`; `git diff --check` passed.
-- No commit, push, merge, server start, screenshot, or deletion was performed. Existing worktree changes were preserved.
+- Continued the autonomous audit without reverting pre-existing worktree changes. Confirmed the previously identified P0 frontend fixes are present, including `selectedSegmentId` wiring, safe rendered-preview invalidation ref access, complete single-episode render payload fields, abort signal forwarding, and `ocrOnly` forwarding. Confirmed scoped export and `burnSubtitles` persistence fixes with targeted split-storage, scoped-export, media-stream, and voice-switch tests.
+- `npm run check:all` passed with 204 core tests and 0 failures on the final rerun.
+- `npm --prefix telegram_vip_bot run build:ui` passed with 4,576 modules transformed and 389.09 kB JavaScript output.
+- `npm --prefix telegram_vip_bot test` passed 41/41 on the final rerun.
+- Focused regression batch passed 46/46, including Cloud GPU workers, media range/304 checks, split-storage persistence, scoped export inheritance, and Telegram auth/payment/expiry flows.
+- `git diff --check` passed after removing an extra EOF blank line.
+- Local Chrome smoke check loaded Studio at `http://127.0.0.1:5173/` with HTTP 200 and no console errors observed before the temporary server was stopped. Mobile Mini App preview at `http://127.0.0.1:3050/` loaded the authenticated Admin Console using temporary preview DB isolation, with no 4xx/5xx responses observed before shutdown. Playwright MCP remained unavailable because its shared browser profile was locked.
+- Full `npm test` remains failing with 1,324 pass, 131 fail, and 6 skipped. The failures are distributed across legacy/static-contract, quota/network-dependent, timeline/playback, and older acceptance suites. They were not treated as confirmed regressions because the official core gate and focused regression groups pass. Telegram production `webappServer.js` was not started because preview mode is the safe local verification path. Existing PID 21852 was not stopped because ownership was not established by this session.
 
 ## Active Environment
-- No new dev server or external runtime was started by this session.
-- Branch remains `fix/studio-audit-fable`.
+- **Studio backend:** Existing listener `127.0.0.1:5000`, PID 21852, ownership not established by this session.
+- **Studio frontend:** Temporary Vite listener on `127.0.0.1:5173` was stopped after the browser smoke check.
+- **Telegram preview:** Temporary listener on `127.0.0.1:3050` was stopped after mobile smoke testing.
 
 ## Next Steps
-- Build/restart the Telegram Mini App and verify visually in a normal Telegram user session; capture the requested screenshot if browser/Telegram access is available.
-- Review the combined working-tree diff before any commit.
+- Restart the backend if it is serving an older process, refresh the Studio, set BGM to `15%`, then use `Download All Videos` and verify one exported file before running the full batch.
+- Resolve the Playwright MCP shared-browser lock if a screenshot, console timeline, or deeper interaction trace is required.
+- Review the combined working-tree diff before any commit. The worktree still contains pre-existing modifications and untracked artifacts from earlier work.
 - Do not merge to `main`; only push `fix/studio-audit-fable` if explicitly proceeding with the original delivery request.
 
+### 2026-12-17 — Stopped Kaggle Cloud GPU worker
+- **Kaggle notebook:** `Kaggle_T4_Clean_BGM_Worker`, Version #2 with GPU T4 x2 was stopped from the Active Events menu.
+- **Kaggle status:** Version #2 is `Cancelled`; Active Events shows `0 Active Events`.
+- **Cloudflare tunnel:** The previous worker URL now returns HTTP `530`, confirming the worker is offline.
+- **Backend config:** Cloud Demucs config was set to `enabled=false` and `fallbackToLocal=true`. The stored URL/token remain available for a later manual restart, but the app will use local fallback now.
+
+## Active Environment
+- Existing local Studio services remain unchanged.
+- Kaggle Cloud GPU worker is stopped and offline.
+
+## Next Steps
+- Re-enable Cloud Demucs only after starting a new Kaggle worker and verifying its health endpoint.
 ### Previous Colab/TTS Notes (2026-12-16)
 - Colab GPU attachment was blocked by usage limits; do not retry GPU or run the benchmark on CPU in that task.
 - Existing protected checkpoint and dataset notes remain below for reference.

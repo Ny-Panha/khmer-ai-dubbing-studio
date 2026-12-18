@@ -554,6 +554,42 @@ test('Mini App API enforces auth, Admin vs non-Admin 403, stats/members filter, 
   }
 });
 
+test('health returns 503 when database health read fails', async () => {
+  const brokenDb = { readDB: () => { throw new Error('db unavailable'); } };
+  const srv = await startTestServer({ db: brokenDb });
+  try {
+    const response = await fetch(`${srv.baseUrl}/health`);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).ok, false);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Mini App returns complete user payment history and rejects invalid payment transitions', async () => {
+  const ctx = makeTempDb();
+  const nowDate = new Date('2026-12-09T12:00:00Z');
+  for (let i = 0; i < 13; i++) {
+    ctx.db.savePendingPayment({ id: `history_${i}`, userId: String(REGULAR_USER.id), planId: '1m', fileUniqueId: `history_slip_${i}` });
+  }
+  ctx.db.updatePayment('history_0', { status: 'rejected' });
+  const srv = await startTestServer({ db: ctx.db, nowDate });
+  const initData = signTelegramInitData({ auth_date: Math.floor(nowDate.getTime() / 1000) - 10, user: REGULAR_USER }, TEST_BOT_TOKEN);
+  try {
+    const me = await fetch(`${srv.baseUrl}/api/webapp/me`, { headers: { 'X-Telegram-Init-Data': initData } });
+    assert.equal(me.status, 200);
+    assert.equal((await me.json()).myPayments.length, 13);
+
+    const reject = await fetch(`${srv.baseUrl}/api/webapp/admin/payments/reject`, {
+      method: 'POST', headers: { 'X-Telegram-Init-Data': signTelegramInitData({ auth_date: Math.floor(nowDate.getTime() / 1000) - 10, user: ADMIN_USER }, TEST_BOT_TOKEN), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paymentId: 'history_0' })
+    });
+    assert.equal(reject.status, 409);
+  } finally {
+    await srv.close();
+    ctx.cleanup();
+  }
+});
 test('Mini App new features: payment approval/rejection, revenue stats, broadcast, bulk days, invite link, plan selection, and zero-emoji UI', async () => {
   const ctx = makeTempDb();
   const nowDate = new Date('2026-12-09T12:00:00Z');
@@ -1316,6 +1352,76 @@ test('User /api/webapp/me exposes myDayHistory for admin add-days, bulk add, red
     });
     assert.equal(purgeRes.status, 200);
     assert.equal(ctx.db.getDayHistoryByUser(REGULAR_USER.id).length, 0);
+  } finally {
+    await srv.close();
+    ctx.cleanup();
+  }
+});
+
+test('Concurrent payment approval grants VIP only once and update-note logs admin activity', async () => {
+  const ctx = makeTempDb();
+  const nowDate = new Date('2026-12-10T10:00:00Z');
+  const nowSec = Math.floor(nowDate.getTime() / 1000);
+  let createLinkCount = 0;
+
+  const mockBot = {
+    unbanChatMember: async () => {},
+    createChatInviteLink: async () => {
+      createLinkCount++;
+      await new Promise(r => setTimeout(r, 40));
+      return { invite_link: `https://t.me/+Concurrent_${createLinkCount}` };
+    },
+    sendMessage: async () => ({}),
+    editMessageCaption: async () => ({})
+  };
+
+  ctx.db.savePendingPayment({
+    id: 'pay_race_1',
+    userId: String(REGULAR_USER.id),
+    name: 'Race Tester',
+    username: 'racetester',
+    planId: '1m',
+    planTitle: '1 Month',
+    planDays: 30,
+    planPriceUsd: '1.00',
+    transactionId: 'TRXRACE1',
+    fileUniqueId: 'uniq_race_1'
+  });
+
+  const srv = await startTestServer({ db: ctx.db, bot: mockBot, nowDate });
+  const adminInitData = signTelegramInitData({ auth_date: nowSec - 10, user: ADMIN_USER }, TEST_BOT_TOKEN);
+
+  try {
+    // Fire two simultaneous approve calls for the same paymentId
+    const [r1, r2] = await Promise.all([
+      fetch(`${srv.baseUrl}/api/webapp/admin/payments/approve`, {
+        method: 'POST',
+        headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paymentId: 'pay_race_1' })
+      }),
+      fetch(`${srv.baseUrl}/api/webapp/admin/payments/approve`, {
+        method: 'POST',
+        headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paymentId: 'pay_race_1' })
+      })
+    ]);
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 409]);
+    assert.equal(createLinkCount, 1, 'Second concurrent approve must be rejected before creating invite link');
+
+    const user = ctx.db.getUser(REGULAR_USER.id);
+    const grantedDays = Math.round((new Date(user.expiresAt).getTime() - nowDate.getTime()) / 86400000);
+    assert.equal(grantedDays, 30, 'Must grant exactly 30 days, never 60 days from double approve');
+
+    // Update note records admin activity
+    const noteRes = await fetch(`${srv.baseUrl}/api/webapp/admin/vip/update-note`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': adminInitData, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: String(REGULAR_USER.id), note: 'Verified note' })
+    });
+    assert.equal(noteRes.status, 200);
+    const logs = ctx.db.getActivityLogs(10);
+    assert.ok(logs.some(l => l.type === 'update_member' && l.targetUserId === String(REGULAR_USER.id)));
   } finally {
     await srv.close();
     ctx.cleanup();

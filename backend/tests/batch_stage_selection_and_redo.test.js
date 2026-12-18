@@ -534,4 +534,155 @@ test('5. Batch Studio UI components wire unified 5-tab toolbar, selection button
   assert.match(focusBar, /data-testid="top-btn-script-fast"/);
   assert.doesNotMatch(focusBar, /top-btn-rescan-gender-batch/);
   assert.doesNotMatch(focusBar, /top-btn-stop-rescan-gender/);
+
+  // Stage tab switch checks target stage's lock (not the old running stage's lock)
+  assert.match(queueView, /const isNextStageSelectionLocked = getIsActiveStageSelectionLocked\(transition\.cardStageView, stageLockState\);/);
+  assert.match(queueView, /if \(!isNextStageSelectionLocked && transition\.selectedIds\)/);
+
+  // Batch runners sort queues numerically before execution
+  assert.match(runnerCtx, /queue = sortEpisodesNumerically\(queue\);/);
+  const demucsRunner = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'useBatchDemucsRunner.js'), 'utf8');
+  assert.match(demucsRunner, /sortEpisodesNumerically\(episodesToProcess\.filter\(\(ep\) => hasEpisodeVideo\(ep\)\)\)/);
+});
+
+test('6. Switching from Step 2 Voice (80 pending EP71..150) to Step 4 Clean BGM (118 pending EP33..150) selects all 118 unfinished EPs in numeric order', async () => {
+  const mod = await import(HELPER_URL);
+  const ctx = { separationPreset: 'turbo' };
+
+  // Build 150 episodes in scrambled/lexicographical order to also verify numeric sorting
+  const ordered = buildEpisodeSeries(150, (i) => ({
+    hasScript: true,
+    hasAudio: i < 70,          // EP1..EP70 done -> EP71..EP150 (80) pending Voice
+    hasDemucsTurbo: i < 32,    // EP1..EP32 done -> EP33..EP150 (118) pending Clean BGM
+  }));
+  const scrambled = [...ordered].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+
+  // Step 2 selection was EP71..EP150 (80 episodes)
+  const ttsTodoSelection = mod.computeSelectionForStageMode(scrambled, 'tts', 'todo', ctx);
+  assert.equal(ttsTodoSelection.size, 80);
+
+  // Case A: Exact match with Step 2 todoIds when previousStatusFilter is 'all' (after tab-switch reset)
+  const switchToDemucs = mod.buildStageTabSwitchTransition({
+    episodes: scrambled,
+    currentStageKey: 'tts',
+    targetStageKey: 'demucs',
+    previousStatusFilter: 'all',
+    currentSelectedIds: ttsTodoSelection,
+    ctx,
+  });
+  assert.equal(switchToDemucs.cardStageView, 'demucs');
+  assert.ok(switchToDemucs.selectedIds, 'Switching from Step 2 pending selection to Step 4 must recompute selection for Step 4');
+  assert.equal(switchToDemucs.selectedIds.size, 118, 'Must select all 118 unfinished Clean BGM episodes');
+  assert.equal(switchToDemucs.selectedIds.has('ep_33'), true, 'EP33 must be selected (not skipped)');
+  assert.equal(switchToDemucs.selectedIds.has('ep_62'), true, 'EP62 must be selected (not skipped)');
+  assert.equal(switchToDemucs.selectedIds.has('ep_32'), false, 'Completed EP32 stays unchecked');
+
+  // Case B: Even if EP71 & EP72 finished Voice while Step 2 was running (78 todo remain, 80 still selected),
+  // switching to Step 4 still recognizes Step 2's pending selection and refreshes to all 118 Clean BGM pending EPs!
+  const afterTwoFinished = scrambled.map((ep) =>
+    (ep.episodeNumber === 71 || ep.episodeNumber === 72)
+      ? makeEpisode(ep.episodeNumber, { hasScript: true, hasAudio: true, hasDemucsTurbo: false })
+      : ep
+  );
+  const switchAfterProgress = mod.buildStageTabSwitchTransition({
+    episodes: afterTwoFinished,
+    currentStageKey: 'tts',
+    targetStageKey: 'demucs',
+    previousStatusFilter: 'all',
+    currentSelectedIds: ttsTodoSelection,
+    ctx,
+  });
+  assert.ok(switchAfterProgress.selectedIds);
+  assert.equal(switchAfterProgress.selectedIds.size, 118);
+  assert.equal(switchAfterProgress.selectedIds.has('ep_33'), true);
+
+  // Action targets are strictly numerically sorted starting at EP33 (never jumping to EP72 or EP100 first)
+  const plan = mod.resolveStageActionTargets({
+    episodes: scrambled,
+    stageKey: 'demucs',
+    selectedEpIds: switchToDemucs.selectedIds,
+    ctx,
+  });
+  assert.equal(plan.runPendingTargets.length, 118);
+  assert.deepEqual(
+    plan.runPendingTargets.slice(0, 5).map((ep) => ep.episodeNumber),
+    [33, 34, 35, 36, 37],
+    'Clean BGM queue must start at lowest unfinished episode in strict numeric order'
+  );
+  assert.equal(plan.runPendingTargets[plan.runPendingTargets.length - 1].episodeNumber, 150);
+});
+
+test('7. Summary episodes (no bgmAudioUrl/separationArtifacts) with cleanBgmMode="smart" agree 100% across sidebar, focus bar, and Run 1-by-1 (52 done / 98 todo)', async () => {
+  const mod = await import(HELPER_URL);
+  const helpersMod = await import(
+    pathToFileURL(path.join(FRONTEND_SRC, 'components', 'dashboard', 'geminiRouteHelpers.js')).href
+  );
+
+  // Build 150 lightweight summary episodes matching buildEpisodeSummary() output on disk
+  const summaryEpisodes = Array.from({ length: 150 }, (_, idx) => {
+    const num = idx + 1;
+    const isDone = idx < 52;
+    return {
+      id: `ep_${num}`,
+      episodeNumber: num,
+      title: `ភាគទី ${num}`,
+      hasVideo: true,
+      isSummary: true,
+      summaryStats: { n: 20, tb: 0, vb: 0, b: 0, av: 1, ar: 1, af: 1 },
+      isDemucsDone: isDone,
+      hasDemucs: isDone,
+      ...(isDone
+        ? {
+            separationPreset: 'turbo',
+            cleanBgmMode: 'smart',
+            separationPresetsReady: ['turbo'],
+          }
+        : {
+            separationPresetsReady: [],
+          }),
+    };
+  });
+
+  const smartCtx = { separationPreset: 'turbo', cleanBgmMode: 'smart' };
+  const fullCtx = { separationPreset: 'turbo', cleanBgmMode: 'full' };
+
+  // Smart mode: sidebar, focus bar, and individual card checks all report 52 done / 98 pending
+  const sidebarSmart = mod.computeBatchSidebarStats(summaryEpisodes, smartCtx);
+  const focusSmart = mod.computeUnifiedStageSummary(summaryEpisodes, 'demucs', smartCtx);
+  assert.equal(sidebarSmart.cleanBgmCount, 52, 'Sidebar 4. Clean BGM must show 52/150');
+  assert.equal(focusSmart.done, 52, 'Focus bar បានធ្វើ must show 52');
+  assert.equal(focusSmart.todo, 98, 'Focus bar មិនទាន់ធ្វើ must show 98');
+  assert.equal(
+    helpersMod.checkEpisodeHasDemucsReady(summaryEpisodes[0], null, null, 'turbo', 'smart'),
+    true,
+    'EP1 summary card must be done in smart mode'
+  );
+  assert.equal(
+    helpersMod.checkEpisodeHasDemucsReady(summaryEpisodes[52], null, null, 'turbo', 'smart'),
+    false,
+    'EP53 summary card must be pending in smart mode'
+  );
+
+  // Run 1-by-1 selects ONLY the 98 unfinished episodes in strict numeric order (EP53..EP150)
+  const todoSelection = mod.computeSelectionForStageMode(summaryEpisodes, 'demucs', 'todo', smartCtx);
+  assert.equal(todoSelection.size, 98);
+  const plan = mod.resolveStageActionTargets({
+    episodes: summaryEpisodes,
+    stageKey: 'demucs',
+    selectedEpIds: todoSelection,
+    ctx: smartCtx,
+  });
+  assert.equal(plan.runPendingTargets.length, 98);
+  assert.deepEqual(
+    plan.runPendingTargets.slice(0, 4).map((ep) => ep.episodeNumber),
+    [53, 54, 55, 56]
+  );
+  assert.equal(plan.runPendingTargets[plan.runPendingTargets.length - 1].episodeNumber, 150);
+
+  // Full mode isolation on summary episodes: 52 smart-only episodes are NOT marked done in full mode
+  const sidebarFull = mod.computeBatchSidebarStats(summaryEpisodes, fullCtx);
+  const focusFull = mod.computeUnifiedStageSummary(summaryEpisodes, 'demucs', fullCtx);
+  assert.equal(sidebarFull.cleanBgmCount, 0);
+  assert.equal(focusFull.done, 0);
+  assert.equal(focusFull.todo, 150);
 });

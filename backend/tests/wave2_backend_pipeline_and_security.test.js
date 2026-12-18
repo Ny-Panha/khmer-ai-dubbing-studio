@@ -96,7 +96,7 @@ test('Wave 2: generateKhmerAssSubtitleFile clamps marqueeSpeed DoS and strips AS
     });
     const content = fs.readFileSync(outAss, 'utf8');
     const marqueeCount = (content.match(/AntiTheftMarquee,,0,0,0,,/g) || []).length;
-    assert.ok(marqueeCount <= 2000 && marqueeCount <= 1210, `Expected clamped marquee events, got ${marqueeCount}`);
+    assert.ok(marqueeCount > 0 && marqueeCount <= 1210, `Expected clamped marquee events, got ${marqueeCount}`);
     assert.equal(content.includes('\nStyle: Evil'), false, 'fontName must not inject new ASS lines');
     assert.equal(content.includes('\nDialogue: 0,injected'), false, 'speakerName must not inject new ASS lines');
   } finally {

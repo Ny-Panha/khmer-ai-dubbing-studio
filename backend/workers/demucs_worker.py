@@ -233,6 +233,7 @@ def prepare_timeline_aligned_input_wav(audio_path, temp_work_dir, sample_rate=44
     aligned_wav = os.path.join(temp_work_dir, f"{base_name}.wav")
     cmd = [
         ffmpeg_bin, "-y", "-v", "error",
+        "-threads", "2",
         "-i", audio_path,
         "-map", "0:a:0", "-vn",
         "-af", "aresample=async=1:first_pts=0",
@@ -436,6 +437,12 @@ def try_enable_openvino_gpu_mdx(separator, requested_device="auto", env=None):
         infer_req = compiled.create_infer_request()
         compile_sec = round(time.time() - t_compile_start, 2)
 
+        raw_yield_ms = env_map.get("DRAGONDUB_OPENVINO_GPU_YIELD_MS", "0") if hasattr(env_map, "get") else "0"
+        try:
+            gpu_yield_sec = max(0.0, min(0.05, float(raw_yield_ms) / 1000.0))
+        except Exception:
+            gpu_yield_sec = 0.0
+
         fallback_active = [False]
 
         def ov_model_run(spek):
@@ -457,6 +464,9 @@ def try_enable_openvino_gpu_mdx(separator, requested_device="auto", env=None):
                     out = list(res.values())[0][:cur_batch].copy()
                 else:
                     return orig_model_run(spek)
+
+                if gpu_yield_sec > 0:
+                    time.sleep(gpu_yield_sec)
 
                 if not np.isfinite(out).all():
                     fallback_active[0] = True
@@ -508,7 +518,7 @@ def separate_vocals_stems(backend="demucs", **kwargs):
     emit_stage_stderr("extracting source audio for separation...")
     extract = subprocess.run(
         [
-            ffmpeg_bin, "-y", "-v", "error", "-i", input_audio, "-map", "0:a:0",
+            ffmpeg_bin, "-y", "-v", "error", "-threads", "2", "-i", input_audio, "-map", "0:a:0",
             "-vn", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", separator_input,
         ],
         stdout=subprocess.PIPE,
@@ -547,7 +557,36 @@ def separate_vocals_stems(backend="demucs", **kwargs):
         normalization_threshold=1.0,
         mdx_params={"hop_length": 1024, "segment_size": 256, "overlap": 0.15, "batch_size": 1, "enable_denoise": False},
     )
-    separator.load_model(model_filename=model_filename)
+    # Cap ONNX Runtime CPU threads to usable cores (cpu_count - 2, min 2) so CPU fallback
+    # never thrashes P-cores/E-cores or starves browser video decoding & Express.
+    _ort_mod = None
+    _orig_ort_session = None
+    try:
+        _ort_mod = importlib.import_module("onnxruntime")
+        _orig_ort_session = getattr(_ort_mod, "InferenceSession", None)
+        if callable(_orig_ort_session):
+            _ort_intra_threads = max(2, compute_usable_cpu_cores())
+
+            def _capped_ort_session(path_or_bytes, sess_options=None, *s_args, **s_kwargs):
+                opts = sess_options if sess_options is not None else _ort_mod.SessionOptions()
+                try:
+                    if not getattr(opts, "intra_op_num_threads", 0):
+                        opts.intra_op_num_threads = _ort_intra_threads
+                    if not getattr(opts, "inter_op_num_threads", 0):
+                        opts.inter_op_num_threads = 1
+                except Exception:
+                    pass
+                return _orig_ort_session(path_or_bytes, sess_options=opts, *s_args, **s_kwargs)
+
+            _ort_mod.InferenceSession = _capped_ort_session
+    except Exception:
+        _ort_mod = None
+        _orig_ort_session = None
+    try:
+        separator.load_model(model_filename=model_filename)
+    finally:
+        if _ort_mod is not None and _orig_ort_session is not None:
+            _ort_mod.InferenceSession = _orig_ort_session
     ov_info = try_enable_openvino_gpu_mdx(separator, requested_device=requested_device)
     if ov_info:
         if isinstance(accel_info_out, dict):

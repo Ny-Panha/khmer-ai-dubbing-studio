@@ -15,7 +15,7 @@ import {
   fetchJobsListApi,
 } from '../../services/api';
 import { subscribeToJobProgress, subscribeToStepProgress } from '../../services/stepProgressStream';
-import { useOptionalSharedJobQueue } from '../../context/jobQueueStore';
+import { getLatestJobQueueSnapshot } from '../../context/jobQueueStore';
 import {
   findRepeatedJunkKhmerSet,
   isSegmentTextBroken,
@@ -28,6 +28,7 @@ import {
   isSegmentGenderUncertain,
   resolveSegmentGenderBadgeState,
 } from '../../utils/speakerGenderUtils';
+import { getSegmentPronounBadgeInfo } from '../../utils/pronounUtils';
 import SpeakerGenderScanBar from './SpeakerGenderScanBar';
 
 function DebouncedScriptTextarea({ value, onChange, onBlur, placeholder, className, style, rows = 2 }) {
@@ -166,6 +167,7 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
 
   const voiceMeta = resolveVoiceMeta(seg);
   const badge = resolveSegmentGenderBadgeState(seg);
+  const pronounBadge = getSegmentPronounBadgeInfo(seg);
   const isFemaleVoice = badge.gender === 'female';
   const isUncertainVoice = badge.isUncertain;
   const speakerDisplayName = cleanKhmerText(seg.speakerName || seg.speaker || '');
@@ -307,6 +309,31 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
               />
             )}
           </button>
+
+          {/* Subtle Addressee & Pronoun Pair Pill (when present on segment) */}
+          {pronounBadge && (
+            <span
+              data-testid="segment-pronoun-pill"
+              title={pronounBadge.tooltip}
+              style={{
+                fontSize: '10.5px',
+                padding: '1px 6px',
+                borderRadius: 'var(--radius-xs)',
+                background: 'rgba(139, 92, 246, 0.12)',
+                border: '1px solid rgba(167, 139, 250, 0.3)',
+                color: '#DDD6FE',
+                fontWeight: 600,
+                display: 'inline-flex',
+                alignItems: 'center',
+                maxWidth: '100%',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {pronounBadge.label}
+            </span>
+          )}
 
           {/* 1-Click Male / Female quick pick for Uncertain (160-175 Hz) segments */}
           {isUncertainVoice && onToggleSegmentGender && (
@@ -568,6 +595,7 @@ function ScriptReviewTab({
   seriesId = null,
   episodeId = null,
   apiKey = null,
+  seriesGlossary = null,
   onRefreshSeries = null,
   onApplyGenderScanSegments = null,
   onToggleSegmentGender = null,
@@ -602,12 +630,8 @@ function ScriptReviewTab({
     [episodeId, scriptData]
   );
 
-  const sharedJobQueue = useOptionalSharedJobQueue();
-  const sharedJobsRef = React.useRef(sharedJobQueue);
-  sharedJobsRef.current = sharedJobQueue;
-
   // Reset status banner & filter mode when switching episodes, then auto-reattach any active repair job
-  // P1-FE-4: Read active jobs from shared SSE JobQueueContext in 0ms instead of firing GET /api/jobs on every switch.
+  // P1-FE-4: Read active jobs from shared SSE snapshot without subscribing ScriptReviewTab to every job_update re-render.
   React.useEffect(() => {
     setFilterMode('all');
     setRepairStatusBanner(null);
@@ -624,7 +648,7 @@ function ScriptReviewTab({
         ['running', 'queued', 'recovering'].includes(j.status)
     );
 
-    const ctx = sharedJobsRef.current;
+    const ctx = getLatestJobQueueSnapshot();
     if (ctx && !ctx.isLoading) {
       const activeRepair = findActiveRepair(ctx.jobs);
       if (activeRepair && (activeRepair.jobId || activeRepair.id)) {

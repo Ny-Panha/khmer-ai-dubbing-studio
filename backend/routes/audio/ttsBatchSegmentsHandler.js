@@ -61,10 +61,15 @@ function mapFastPathSegment(s, audioDir, uploadsRoot, rawBodyVoiceId) {
       audioFile: s.audioFile || path.basename(verifiedPath),
       audioUrl: s.audioUrl || `/uploads/${relSeg}`,
       ttsStatus: "ready",
+      error: null,
+      _failed: false,
       audioSignature: sig,
     };
   }
-  return { ...s, audioSignature: s.audioSignature || sig };
+  const clearStaleFail = s.ttsStatus === "ready" && (s._failed === true || Boolean(s.error))
+    ? { error: null, _failed: false }
+    : {};
+  return { ...s, ...clearStaleFail, audioSignature: s.audioSignature || sig };
 }
 
 async function persistFastPathFlagsIfNeeded(dirCtx, relAudioUrl, fullAudioPath) {
@@ -75,9 +80,10 @@ async function persistFastPathFlagsIfNeeded(dirCtx, relAudioUrl, fullAudioPath) 
     await withSeriesMetadataLock(cleanSeries, async () => {
       if (!fs.existsSync(metaPath)) return;
       await updateEpisodeMetadataAsync(cleanSeries, cleanEpisode, (targetEp) => {
-        if (!targetEp || (targetEp.audioGenerated && targetEp.fullAudioUrl && !targetEp.audioOutdated)) return false;
+        if (!targetEp || (targetEp.audioGenerated && targetEp.fullAudioUrl && !targetEp.audioOutdated && !targetEp.isAudioOutdated)) return false;
         targetEp.audioGenerated = true;
         targetEp.audioOutdated = false;
+        targetEp.isAudioOutdated = false;
         targetEp.fullAudioUrl = relAudioUrl;
         targetEp.fullAudioPath = fullAudioPath;
         targetEp.hasAudio = true;
@@ -128,7 +134,7 @@ async function tryFastPathCompletedBatch(params) {
   const { cleanSeries, cleanEpisode, isEpisode } = dirCtx;
   if (forceRegen) return null;
 
-  const hasDirtyNonSpeech = segments.some((s) => shouldSkipNonSpeechTts(s) && (s.ttsStatus !== "skipped_non_speech" || firstTruthy(s.audioPath, s.audioUrl, s.audioFile)));
+  const hasDirtyNonSpeech = segments.some((s) => shouldSkipNonSpeechTts(s) && (s.ttsStatus !== "skipped_non_speech" || firstTruthy(s.audioPath, s.audioUrl, s.audioFile) || s.audioOutdated === true));
   if (hasDirtyNonSpeech || segments.some((s) => doesSegmentNeedTts(s, audioDir, batchSpeedInfo, batchExplicitCustom))) return null;
   if (!fs.existsSync(fullAudioPath) || fs.statSync(fullAudioPath).size <= 1000) return null;
 

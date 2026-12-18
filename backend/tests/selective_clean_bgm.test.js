@@ -347,6 +347,16 @@ test("5. Bug 1: Smart selective mode plays 100% original outside speech in Previ
   assert.equal(exportFull15.effectiveBgDuck, 0.15);
   assert.equal(exportFull15.effectiveBgNormal, 0.21);
 
+  // Download/export mode can request the slider value exactly in speech and gaps.
+  const exportExactFull15 = resolveAudioMixPolicy({
+    bgVolume: 0.15,
+    cleanBgmMode: "full",
+    isSeparatedStem: true,
+    exactBgVolume: true,
+  });
+  assert.equal(exportExactFull15.effectiveBgDuck, 0.15);
+  assert.equal(exportExactFull15.effectiveBgNormal, 0.15);
+
   // Smart mode does not double-mix vocals or flip <video> on non-speech windows
   const smartNonSpeech = computeLiveVideoAudioPlan({
     time: 25.5, duckVal: 0.4, isSpeaking: false, hasSpeakingIntervals: true,

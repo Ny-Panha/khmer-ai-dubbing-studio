@@ -18,6 +18,10 @@ const {
   toSpacedAsciiPinyin,
   hasChineseCharacters,
 } = require('./pinyinSpeakerUtils');
+const {
+  normalizeRelationships,
+  lookupRelationshipPronounPair,
+} = require('../models/speakerRegistry');
 
 const EXPLICIT_FILLER_KHMERS = Object.freeze([
   'សូមរង់ចាំ',
@@ -77,6 +81,81 @@ const ENGLISH_BRAND_AND_PINYIN_NAME_RULES = `ENGLISH BRAND/TECH TERMS & HANYU PI
 - SERIES GLOSSARY PINYIN LOCK: Always keep the EXACT same Pinyin spelling for every character across ALL episodes per SERIES GLOSSARY (never drift e.g. Lin Feng -> Lin Fong).
 - STRICT PROHIBITIONS RETAINED: Still strictly FORBID general English sentences, English verbs/slang mixed into Khmer (e.g., 没加 -> អត់ទាន់បានបន្ថែមគ្នាទេ, NEVER write "add", "ok", "check", "save", "share"), non-whitelist foreign/cartoon names or hotel/place/social words (like Usagi, Tom, Jerry, Spike, Colton, Grand, Hilton, Modal, Moments), Chinese characters (\\u4E00-\\u9FFF), Thai/Lao/Greek/Vietnamese script, and Romanized Khmer (e.g. soursdey, Koman, bong, oun) inside khmerText.`;
 
+const KHMER_PRONOUN_RELATIONSHIP_MATRIX = Object.freeze({
+  couple: Object.freeze({
+    tier: 1,
+    labelKh: 'សង្សារ / ប្ដីប្រពន្ធ (Couple / Lovers / Married)',
+    femaleToMale: Object.freeze({ self: 'អូន', other: 'បង' }),
+    maleToFemale: Object.freeze({ self: 'បង', other: 'អូន' }),
+    defaultPair: Object.freeze({ self: 'អូន / បង', other: 'បង / អូន' }),
+  }),
+  parent_child: Object.freeze({
+    tier: 2,
+    labelKh: 'កូន ↔ ប៉ា/ម៉ាក់ (Parent-Child)',
+    childToFather: Object.freeze({ self: 'កូន', other: 'ប៉ា' }),
+    childToMother: Object.freeze({ self: 'កូន', other: 'ម៉ាក់' }),
+    fatherToChild: Object.freeze({ self: 'ប៉ា', other: 'កូន' }),
+    motherToChild: Object.freeze({ self: 'ម៉ាក់', other: 'កូន' }),
+    defaultPair: Object.freeze({ self: 'កូន', other: 'ប៉ា / ម៉ាក់' }),
+  }),
+  grandparent_grandchild: Object.freeze({
+    tier: 3,
+    labelKh: 'ចៅ ↔ លោកតា/លោកយាយ (Grandparent-Grandchild)',
+    grandchildToGrandpa: Object.freeze({ self: 'ចៅ', other: 'លោកតា' }),
+    grandchildToGrandma: Object.freeze({ self: 'ចៅ', other: 'លោកយាយ' }),
+    grandpaToGrandchild: Object.freeze({ self: 'តា', other: 'ចៅ' }),
+    grandmaToGrandchild: Object.freeze({ self: 'យាយ', other: 'ចៅ' }),
+    defaultPair: Object.freeze({ self: 'ចៅ', other: 'លោកតា / លោកយាយ' }),
+  }),
+  sibling: Object.freeze({
+    tier: 4,
+    labelKh: 'បង ↔ ប្អូន / រៀមច្បង (Sibling / Senior-Junior)',
+    youngerToOlderMale: Object.freeze({ self: 'អូន', other: 'បងប្រុស' }),
+    youngerToOlderFemale: Object.freeze({ self: 'អូន', other: 'បងស្រី' }),
+    olderToYounger: Object.freeze({ self: 'បង', other: 'អូន / ប្អូន' }),
+    defaultPair: Object.freeze({ self: 'អូន', other: 'បងប្រុស / បងស្រី' }),
+  }),
+  boss_staff: Object.freeze({
+    tier: 5,
+    labelKh: 'ការងារ / គោរព / មនុស្សចាស់ (Workplace / Respect / Elder)',
+    subordinateToBoss: Object.freeze({ self: 'ខ្ញុំ', other: 'លោកប្រធាន' }),
+    respectfulToUncle: Object.freeze({ self: 'ខ្ញុំ', other: 'ពូ' }),
+    respectfulToAunt: Object.freeze({ self: 'ខ្ញុំ', other: 'មីង' }),
+    defaultPair: Object.freeze({ self: 'ខ្ញុំ', other: 'លោក / អ្នកនាង' }),
+  }),
+  friend: Object.freeze({
+    tier: 5,
+    labelKh: 'មិត្តភក្តិ / ស្មើភាព (Friend / Peer)',
+    defaultPair: Object.freeze({ self: 'ខ្ញុំ / គ្នា', other: 'ឯង / អ្នក' }),
+  }),
+  enemy: Object.freeze({
+    tier: 6,
+    labelKh: 'សត្រូវ / ឈ្លោះគ្នា / គំរោះគំរើយ (Hostile / Rude / Enemy)',
+    defaultPair: Object.freeze({ self: 'អញ / ខ្ញុំ', other: 'ឯង / ហ្អែង' }),
+  }),
+  stranger: Object.freeze({
+    tier: 5,
+    labelKh: 'អ្នកដទៃ / សាធារណៈ (Stranger / Public Fallback)',
+    defaultPair: Object.freeze({ self: 'ខ្ញុំ', other: 'អ្នក / លោក / អ្នកនាង' }),
+  }),
+  self_monologue: Object.freeze({
+    tier: 7,
+    labelKh: 'និយាយក្នុងចិត្ត (Inner Thought / Self-Monologue)',
+    defaultPair: Object.freeze({ self: 'ខ្ញុំ / អញ', other: '' }),
+  }),
+});
+
+const KHMER_PRONOUN_MATRIX_RULES = `SPEAKER → ADDRESSEE KHMER PRONOUN MATRIX (6-TIER MANDATORY RULE — NEVER COLLAPSE "我" TO GENERIC "ខ្ញុំ" WHEN RELATIONSHIP IS KNOWN):
+Before translating "我 / 你" in any line, determine WHO is speaking to WHOM (addressee + relationshipType) from: (1) locked CSV/Series Relationship Matrix, (2) visual listenerVisualHint/sceneRelationHint, and (3) Chinese kinship/vocative cues in the current scene.
+- Tier 1 — Couple / Lovers / Married ("couple"): ប្រុស→ស្រី = "បង / អូន", ស្រី→ប្រុស = "អូន / បង" (e.g., wife to husband "我知道了" ➜ "អូនដឹងហើយបង" ឬ "អូនដឹងហើយ", NEVER cold "ខ្ញុំដឹងហើយ").
+- Tier 2 — Parent ↔ Child ("parent_child"): កូន→ប៉ា/ម៉ាក់ = "កូន / ប៉ា-ម៉ាក់", ប៉ា/ម៉ាក់→កូន = "ប៉ា-ម៉ាក់ / កូន" (e.g., child to dad "我知道了" ➜ "កូនដឹងហើយប៉ា" ឬ "កូនដឹងហើយ").
+- Tier 3 — Grandparent ↔ Grandchild ("grandparent_grandchild"): ចៅ→លោកតា/លោកយាយ = "ចៅ / លោកតា-លោកយាយ", តា/យាយ→ចៅ = "តា-យាយ / ចៅ" (e.g., granddaughter to grandpa "我知道了" ➜ "ចៅដឹងហើយលោកតា" ឬ "ចៅដឹងហើយ").
+- Tier 4 — Sibling / Senior-Junior ("sibling"): ប្អូន→បង = "អូន-ប្អូន / បងប្រុស-បងស្រី", បង→ប្អូន = "បង / អូន-ប្អូន".
+- Tier 5 — Workplace / Respect / Elder / Public ("boss_staff" | "friend" | "stranger"): កូនចៅ→មេ/មនុស្សចាស់ = "ខ្ញុំ / លោកប្រធាន-លោក-អ្នកនាង-ពូ-មីង"; មិត្តភក្តិ = "ខ្ញុំ-គ្នា / ឯង-អ្នក"; សាធារណៈ = "ខ្ញុំ / អ្នក".
+- Tier 6 — Hostile / Rude / Enemy ("enemy"): ឈ្លោះគ្នាខ្លាំង/ជេរ/សត្រូវ = "អញ-ខ្ញុំ / ឯង-ហ្អែង" (use natural emotional heat; avoid polite "ខ្ញុំ/អ្នក" in bitter fights).
+- Inner Thought ("self_monologue"): និយាយក្នុងចិត្តម្នាក់ឯង = "ខ្ញុំ" (or "អញ" when angry/defiant).
+- Respect any segment-locked pronounPair / addressee / relationshipType verbatim when provided in input.`;
+
 const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS & NATURAL DUBBING RULES:
 - Understand the original audio emotion, speaker tone, character relationship, and surrounding dialogue before translating.
 - Choose EXACTLY ONE final, natural, concise Khmer line per sourceCueId (balancing natural spoken dialogue, lip-sync pacing, and emotional delivery — never output multiple alternatives).
@@ -90,7 +169,7 @@ const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS & NATUR
   * 喂 / 嗯好 / 哎好 / 好啊 / 是啊 -> translate naturally into spoken Khmer (NEVER skip)
   * 哇，好漂亮 / 哈哈哈你真有趣 -> translate the spoken dialogue naturally into Khmer (NEVER skip)
 - Do not leave untranslated general English sentences, Chinese Hanzi, Thai/Lao script, or Romanized Khmer in spoken Khmer dialogue (ONLY whitelisted English Brand/Tech terms like WeChat/TikTok/WiFi/VIP/CEO/App/Live/QR/Facebook/YouTube/Telegram and capitalized Spaced Hanyu Pinyin character names like Lin Feng / Zhang Jingjing are allowed).
-- ROMANTIC / COUPLE PRONOUN RULE (សព្វនាមសង្សារ/ប្ដីប្រពន្ធ/មនុស្សស្រឡាញ់គ្នា): When two characters are lovers, dating, engaged, married, or speaking affectionately as a romantic couple in Chinese (我/你), ALWAYS use natural Khmer "បង / អូន" (male ➜ female: self="បង", partner="អូន"; female ➜ male: self="អូន", partner="បង"). NEVER use generic/cold "ខ្ញុំ / អ្នក" between lovers unless the scene is an explicit breakup, cold estrangement, or bitter fight (e.g. female to boyfriend "我哪说什么了你怕啥" ➜ "អូននិយាយអីទៅ? បងខ្លាចស្អីគេ?").
+- ROMANTIC / COUPLE & 6-TIER CONTEXT PRONOUN RULE (សព្វនាមតាមទំនាក់ទំនង ៦ កម្រិត): Match Speaker→Addressee pronouns to the real relationship in every scene — Couple/Lovers ("បង / អូន": male ➜ female self="បង", partner="អូន"; female ➜ male self="អូន", partner="បង"; e.g. female to boyfriend "我哪说什么了你怕啥" ➜ "អូននិយាយអីទៅ? បងខ្លាចស្អីគេ?"), Parent-Child ("កូន / ប៉ា-ម៉ាក់"), Grandparent-Grandchild ("ចៅ / លោកតា-លោកយាយ"), Sibling ("អូន / បងប្រុស-បងស្រី"), Workplace/Respect ("ខ្ញុំ / លោកប្រធាន-លោក-អ្នកនាង-ពូ-មីង"), Hostile/Enemy ("អញ-ខ្ញុំ / ឯង-ហ្អែង"), Inner Thought ("ខ្ញុំ"). NEVER default "我 / 你" to generic/cold "ខ្ញុំ / អ្នក" when a closer or more specific relationship applies.
 - Preserve strict 1:1 sourceCueId mapping, character identity, and assigned voice; match original cue duration closely.`;
 
 const EXPRESSIVE_CHINESE_VOCALIZATION_REGEX =
@@ -141,7 +220,7 @@ function getNonSpeechLabel(source = '') {
   const raw = String(source || '').normalize('NFKC').trim();
   if (!raw) return '';
   const bracketed = /^(?:\[.*\]|\(.*\)|【.*】)$/su.test(raw);
-  const inner = raw.replace(/[\]】)]\s*[\[【(]/gu, ' ').replace(/[\[\]【】()]/gu, '');
+  const inner = raw.replace(/[\]】)]\s*[[【(]/gu, ' ').replace(/[[\]【】()]/gu, '');
   const compact = value => value.replace(/[\s，。！？、,.!?…~～\-—：:；;]+/gu, '');
   const classify = value => {
     const s = compact(value);
@@ -189,7 +268,7 @@ function isExpressiveVocalizationSource(text = '') {
 function isPureDescriptiveSoundLabel(khmerText = '') {
   const norm = String(khmerText || '')
     .normalize('NFC')
-    .replace(/^[\[\(（【]+|[\]\)）】]+$/g, '')
+    .replace(/^[[(（【]+|[\])）】]+$/g, '')
     .replace(/[\s.…។!?,:;~'"«»\-–—]+$/gu, '')
     .trim();
   if (!norm) return false;
@@ -199,11 +278,12 @@ function isPureDescriptiveSoundLabel(khmerText = '') {
 const EXPLICIT_FILLER_SET = new Set(EXPLICIT_FILLER_KHMERS);
 const EXPLICIT_FILLER_REGEX = /^សូមរង់(?:ចា(?:ំ)?)?[\s.…។!?,:;~'"«»()\-–—]*$/u;
 const CHINESE_HANZI_REGEX = /[\u3400-\u4dbf\u4e00-\u9fa5]/;
+// oxlint-disable-next-line no-misleading-character-class
 const FOREIGN_SCRIPT_LEAK_REGEX = /[\u3400-\u4dbf\u4e00-\u9fff\u0370-\u03FF\u1F00-\u1FFF\u0590-\u06FF\u0900-\u0DFF\u0E00-\u0EFF\u1000-\u109F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF\u1E00-\u1EFF]/;
 const KHMER_LETTER_REGEX = /[\u1780-\u17B3]/;
 const KHMER_LETTER_GLOBAL_REGEX = /[\u1780-\u17B3]/g;
 const ANY_DIGIT_REGEX = /[0-9\u17E0-\u17E9\uFF10-\uFF19]/;
-const NUMERIC_AND_PUNCT_ONLY_REGEX = /^[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,!?;:\-–—…%$€¥£+*/=()\[\]{}"'«»។៕៖ៗ៘~～、，。！？：；]+$/u;
+const NUMERIC_AND_PUNCT_ONLY_REGEX = /^[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,!?;:\-–—…%$€¥£+*/=()[\]{}"'«»។៕៖ៗ៘~～、，。！？：；]+$/u;
 const MALFORMED_NUMERIC_FRAGMENT_REGEX = /^\s*[,،.]+\s*[0-9\u17E0-\u17E9\uFF10-\uFF19]+|^[\s!?;:។៕]+[\s0-9\u17E0-\u17E9\uFF10-\uFF19.,]+[\s!?;:។៕]+$/u;
 const LATIN_WORD_REGEX = /[A-Za-z\u00C0-\u024F0-9]+(?:-[A-Za-z\u00C0-\u024F0-9]+)*/g;
 
@@ -404,7 +484,7 @@ function verifiedDialogueGender(segment = {}) {
 
 // Only inspect standalone acknowledgments, not sentences quoting these words.
 function validateKhmerAcknowledgment(khmerText = '', sourceText = '', speaker = {}) {
-  const km = String(khmerText || '').normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF។៕!?？！，,.\u2026៖:;\/|]+/gu, '');
+  const km = String(khmerText || '').normalize('NFC').replace(/[\s\u200B-\u200D\uFEFF។៕!?？！，,.\u2026៖:;/|]+/gu, '');
   const cn = String(sourceText || '').replace(/[\s，。！？、,.!?…~～]/gu, '');
   const male = 'បាទ', female = 'ចាស';
   const femaleAlt = 'ចា៎ស';
@@ -651,6 +731,7 @@ function isNonChineseAsrHallucination(seg) {
 function isSegmentTextBroken(seg, repeatedJunkSet = null) {
   if (shouldSkipNonSpeechTts(seg)) return false;
   if (!seg || typeof seg !== 'object') return true;
+  if (seg.ttsStatus === 'skipped_non_speech' || seg.status === 'skipped_non_speech') return false;
   const km = getSegmentKhmerText(seg);
   const cn = getSegmentChineseText(seg);
   if (!validateKhmerTranslationQuality(km, cn, seg).valid) return true;
@@ -665,6 +746,15 @@ function isSegmentTextBroken(seg, repeatedJunkSet = null) {
 function isSegmentVoiceBroken(seg, { repeatedJunkSet = null, audioExistsOnDisk = null } = {}) {
   if (shouldSkipNonSpeechTts(seg)) return false;
   if (!seg || typeof seg !== 'object') return false;
+  if (
+    seg.skipTts === true ||
+    seg.skipTTS === true ||
+    seg.ttsStatus === 'skipped_non_speech' ||
+    seg.status === 'skipped_non_speech' ||
+    seg.ttsStatus === 'empty_text'
+  ) {
+    return false;
+  }
   if (isSegmentTextBroken(seg, repeatedJunkSet)) return false;
 
   const hasAudioRef = Boolean(seg.audioUrl || seg.audioFile || seg.audioPath);
@@ -787,7 +877,7 @@ function scanSeriesBrokenSegments(episodes = [], { checkAudioFileFn = null } = {
 // Shared policy for every Chinese-to-Khmer dubbing translation path.
 // Bump the revision when translation semantics change. Targeted known-error guards
 // revalidate V5 cache entries on read without invalidating unrelated valid cues.
-const KHMER_TRANSLATION_POLICY_VERSION = 'v14_brand_english_pinyin_names';
+const KHMER_TRANSLATION_POLICY_VERSION = 'v15_context_scene_pronoun_matrix';
 const KHMER_SEMANTIC_FIDELITY_RULES = `OCR TYPO AUTO-CORRECTION & COMPACT SPOKEN KHMER (mandatory; single-pass internal healing + tightening):
 - OCR AUTO-HEAL BEFORE TRANSLATING: Before translating any cue, inspect the Chinese text for likely OCR character misreads (visually or phonetically similar characters) using surrounding context (prevContext, nextContext, surroundingAudioContext). Mentally correct the misread Chinese first, then translate the true intended meaning into Khmer (e.g. "哦不我是望說" is OCR error for "哦不我是想说" -> "អត់ទេ ខ្ញុំចង់ថា..."; "20方" -> "20万"; "生目" -> "生日"). Never translate garbled OCR typos literally.
 - SHORT SPOKEN SUBTEXT (ខ្លីចំអត្ថន័យ): Translate the speaker's true communicative intent into short, natural spoken Khmer (typically 4–8 Khmer words for ordinary short dialogue lines). NEVER translate Chinese word-for-word literally or write stiff, verbose sentences (e.g. "你太物质了" -> "អ្នកឱ្យតម្លៃលុយពេកហើយ។", NEVER literal "អ្នកសម្ភារៈពេកហើយ").
@@ -841,6 +931,701 @@ function isSuspiciouslyShortKhmerTranslation(source = '', khmer = '') {
   return false;
 }
 
+function formatSecCompact(sec) {
+  const safe = Math.max(0, Number(sec) || 0);
+  const mins = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function getNormalizedCueGender(seg = {}) {
+  const g = String(seg.voiceGender || seg.gender || seg.speakerGender || seg.visualGender || '').trim().toLowerCase();
+  if (g === 'female' || g === 'f') return 'female';
+  if (g === 'male' || g === 'm') return 'male';
+  return 'unknown';
+}
+
+function getNormalizedCueSpeakerKey(seg = {}) {
+  const sid = String(seg.speakerId || '').trim().toLowerCase();
+  const name = String(seg.speakerName || seg.speaker || '').trim().toLowerCase();
+  if (sid && !/^spk_(?:1|default|ocr_\d+|\d+)$/i.test(sid)) return sid;
+  if (name && name !== 'តួអង្គ' && name !== 'speaker' && name !== 'unknown') return name;
+  const g = getNormalizedCueGender(seg);
+  return g !== 'unknown' ? `gender_${g}` : '';
+}
+
+function flipRelationshipForReply(anchor, replySeg = {}) {
+  if (!anchor || !anchor.relationshipType) return null;
+  const rel = anchor.relationshipType;
+  const replyGender = getNormalizedCueGender(replySeg);
+  const anchorPair = anchor.pronounPair;
+
+  if (rel === 'self_monologue') return null;
+
+  if (rel === 'couple') {
+    if (replyGender === 'male') {
+      return {
+        relationshipType: 'couple',
+        addressee: anchor.speaker || 'ប្រពន្ធ',
+        pronounPair: { self: 'បង', other: 'អូន' },
+      };
+    }
+    if (replyGender === 'female') {
+      return {
+        relationshipType: 'couple',
+        addressee: anchor.speaker || 'ប្ដី',
+        pronounPair: { self: 'អូន', other: 'បង' },
+      };
+    }
+    if (anchorPair?.self && anchorPair?.other) {
+      return {
+        relationshipType: 'couple',
+        addressee: anchor.speaker || null,
+        pronounPair: { self: anchorPair.other, other: anchorPair.self },
+      };
+    }
+  }
+
+  if (rel === 'grandparent_grandchild') {
+    if (anchorPair?.self === 'ចៅ') {
+      const elderSelf = replyGender === 'female' || /យាយ/.test(anchorPair?.other || '') ? 'យាយ' : 'តា';
+      return {
+        relationshipType: 'grandparent_grandchild',
+        addressee: anchor.speaker || 'ចៅ',
+        pronounPair: { self: elderSelf, other: 'ចៅ' },
+      };
+    }
+    if (anchorPair?.other === 'ចៅ') {
+      const elderOther = anchorPair?.self === 'យាយ' ? 'លោកយាយ' : 'លោកតា';
+      return {
+        relationshipType: 'grandparent_grandchild',
+        addressee: anchor.speaker || elderOther,
+        pronounPair: { self: 'ចៅ', other: elderOther },
+      };
+    }
+  }
+
+  if (rel === 'parent_child') {
+    if (anchorPair?.self === 'កូន') {
+      const parentSelf = replyGender === 'female' || /ម៉ាក់/.test(anchorPair?.other || '') ? 'ម៉ាក់' : 'ប៉ា';
+      return {
+        relationshipType: 'parent_child',
+        addressee: anchor.speaker || 'កូន',
+        pronounPair: { self: parentSelf, other: 'កូន' },
+      };
+    }
+    if (anchorPair?.other === 'កូន') {
+      const parentOther = anchorPair?.self === 'ម៉ាក់' ? 'ម៉ាក់' : 'ប៉ា';
+      return {
+        relationshipType: 'parent_child',
+        addressee: anchor.speaker || parentOther,
+        pronounPair: { self: 'កូន', other: parentOther },
+      };
+    }
+  }
+
+  if (rel === 'sibling') {
+    if (anchorPair?.self === 'អូន' || anchorPair?.self === 'ប្អូន') {
+      return {
+        relationshipType: 'sibling',
+        addressee: anchor.speaker || 'ប្អូន',
+        pronounPair: { self: 'បង', other: 'អូន' },
+      };
+    }
+    if (anchorPair?.self === 'បង') {
+      const olderOther = replyGender === 'female' ? 'បងស្រី' : 'បងប្រុស';
+      return {
+        relationshipType: 'sibling',
+        addressee: anchor.speaker || olderOther,
+        pronounPair: { self: 'អូន', other: olderOther },
+      };
+    }
+  }
+
+  if (rel === 'boss_staff') {
+    if (anchorPair?.other && /លោកប្រធាន|លោក|ពូ|មីង/.test(anchorPair.other)) {
+      return {
+        relationshipType: 'boss_staff',
+        addressee: anchor.speaker || 'អ្នក',
+        pronounPair: { self: 'ខ្ញុំ', other: 'អ្នក / ឯង' },
+      };
+    }
+    return {
+      relationshipType: 'boss_staff',
+      addressee: anchor.speaker || 'លោកប្រធាន',
+      pronounPair: { self: 'ខ្ញុំ', other: 'លោកប្រធាន' },
+    };
+  }
+
+  if (rel === 'enemy') {
+    return {
+      relationshipType: 'enemy',
+      addressee: anchor.speaker || 'ឯង',
+      pronounPair: { self: 'អញ', other: 'ឯង' },
+    };
+  }
+
+  if (rel === 'friend') {
+    return {
+      relationshipType: 'friend',
+      addressee: anchor.speaker || 'ឯង',
+      pronounPair: { self: 'ខ្ញុំ', other: 'ឯង' },
+    };
+  }
+
+  return null;
+}
+
+function detectExplicitCueRelationshipSignal(seg = {}) {
+  const cn = getSegmentChineseText(seg);
+  const gender = getNormalizedCueGender(seg);
+  const listenerHint = String(seg.listenerVisualHint || '').trim();
+  const sceneHint = String(seg.sceneRelationHint || '').trim().toLowerCase();
+
+  // 1. Inner thought / self-monologue
+  if (
+    seg.deliveryType === 'inner_thought' ||
+    sceneHint === 'alone' ||
+    /\b(?:alone|inner\s*thought|monologue|to\s*self|nobody)\b/i.test(listenerHint)
+  ) {
+    return {
+      addressee: 'ខ្លួនឯង',
+      relationshipType: 'self_monologue',
+      pronounPair: { self: 'ខ្ញុំ', other: '' },
+      source: 'inner_thought',
+      isSceneAnchor: false,
+    };
+  }
+
+  // 2. Explicit Chinese kinship / vocative / hostile anchors
+  if (cn) {
+    // Couple vocatives
+    if (/(?:老公|夫君|相公|亲爱的老公)/.test(cn)) {
+      return {
+        addressee: 'ប្ដី',
+        relationshipType: 'couple',
+        pronounPair: { self: 'អូន', other: 'បង' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:老婆|媳妇|娘子|爱妃|亲爱的老婆)/.test(cn)) {
+      return {
+        addressee: 'ប្រពន្ធ',
+        relationshipType: 'couple',
+        pronounPair: { self: 'បង', other: 'អូន' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:亲爱的|宝贝|达令)/.test(cn)) {
+      return {
+        addressee: gender === 'female' ? 'បង' : 'អូន',
+        relationshipType: 'couple',
+        pronounPair: gender === 'female' ? { self: 'អូន', other: 'បង' } : { self: 'បង', other: 'អូន' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+
+    // Grandparent ↔ Grandchild
+    if (/(?:爷爷|外公|祖父|老太爷)/.test(cn)) {
+      return {
+        addressee: 'លោកតា',
+        relationshipType: 'grandparent_grandchild',
+        pronounPair: { self: 'ចៅ', other: 'លោកតា' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:奶奶|外婆|祖母|老太太)/.test(cn)) {
+      return {
+        addressee: 'លោកយាយ',
+        relationshipType: 'grandparent_grandchild',
+        pronounPair: { self: 'ចៅ', other: 'លោកយាយ' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:乖孙|孙女|孙子|外孙)/.test(cn)) {
+      return {
+        addressee: 'ចៅ',
+        relationshipType: 'grandparent_grandchild',
+        pronounPair: { self: gender === 'female' ? 'យាយ' : 'តា', other: 'ចៅ' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+
+    // Parent ↔ Child
+    if (/(?:爸爸|老爸|爹地|父亲|^[爸爹][，,！!？?]?|[，,！!？?][爸爹][，,！!？?]?)/.test(cn)) {
+      return {
+        addressee: 'ប៉ា',
+        relationshipType: 'parent_child',
+        pronounPair: { self: 'កូន', other: 'ប៉ា' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:妈妈|老妈|妈咪|母亲|^[妈娘][，,！!？?]?|[，,！!？?][妈娘][，,！!？?]?)/.test(cn)) {
+      return {
+        addressee: 'ម៉ាក់',
+        relationshipType: 'parent_child',
+        pronounPair: { self: 'កូន', other: 'ម៉ាក់' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:乖女儿|乖儿子|傻孩子|好儿子|好女儿)/.test(cn)) {
+      return {
+        addressee: 'កូន',
+        relationshipType: 'parent_child',
+        pronounPair: { self: gender === 'female' ? 'ម៉ាក់' : 'ប៉ា', other: 'កូន' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+
+    // Sibling / Senior-Junior
+    if (/(?:哥哥|大哥|二哥|师兄)/.test(cn)) {
+      return {
+        addressee: 'បងប្រុស',
+        relationshipType: 'sibling',
+        pronounPair: { self: 'អូន', other: 'បងប្រុស' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:姐姐|大姐|师姐)/.test(cn)) {
+      return {
+        addressee: 'បងស្រី',
+        relationshipType: 'sibling',
+        pronounPair: { self: 'អូន', other: 'បងស្រី' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:妹妹|小妹|弟弟|小弟|师妹|师弟)/.test(cn)) {
+      return {
+        addressee: 'ប្អូន',
+        relationshipType: 'sibling',
+        pronounPair: { self: 'បង', other: 'អូន' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+
+    // Boss / Workplace / Elder respect
+    if (/(?:老板|总裁|董事长|经理|主管|领导|大人)/.test(cn)) {
+      return {
+        addressee: 'លោកប្រធាន',
+        relationshipType: 'boss_staff',
+        pronounPair: { self: 'ខ្ញុំ', other: 'លោកប្រធាន' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:叔叔|伯伯|大叔)/.test(cn)) {
+      return {
+        addressee: 'ពូ',
+        relationshipType: 'boss_staff',
+        pronounPair: { self: 'ខ្ញុំ', other: 'ពូ' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:阿姨|大妈|婶婶|伯母)/.test(cn)) {
+      return {
+        addressee: 'មីង',
+        relationshipType: 'boss_staff',
+        pronounPair: { self: 'ខ្ញុំ', other: 'មីង' },
+        source: 'chinese_vocative',
+        isSceneAnchor: true,
+      };
+    }
+
+    // Hostile / Rude / Enemy
+    if (/(?:滚出去|滚开|给我滚|混蛋|闭嘴|找死|废物|贱人|王八蛋|去死|狗东西|臭小子|宰了你|杀了你|敢动我)/.test(cn)) {
+      return {
+        addressee: null,
+        relationshipType: 'enemy',
+        pronounPair: { self: 'អញ', other: 'ឯង' },
+        source: 'chinese_hostile',
+        isSceneAnchor: true,
+      };
+    }
+  }
+
+  // 3. Stage 3 Visual Hints (listenerVisualHint / sceneRelationHint)
+  if (listenerHint) {
+    if (/(?:grandpa|grandfather|elderly\s*man|old\s*man|លោកតា)/i.test(listenerHint)) {
+      return {
+        addressee: 'លោកតា',
+        relationshipType: 'grandparent_grandchild',
+        pronounPair: { self: 'ចៅ', other: 'លោកតា' },
+        source: 'visual_hint',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:grandma|grandmother|elderly\s*woman|old\s*woman|លោកយាយ)/i.test(listenerHint)) {
+      return {
+        addressee: 'លោកយាយ',
+        relationshipType: 'grandparent_grandchild',
+        pronounPair: { self: 'ចៅ', other: 'លោកយាយ' },
+        source: 'visual_hint',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:father|dad|ប៉ា|ឪពុក)/i.test(listenerHint)) {
+      return {
+        addressee: 'ប៉ា',
+        relationshipType: 'parent_child',
+        pronounPair: { self: 'កូន', other: 'ប៉ា' },
+        source: 'visual_hint',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:mother|mom|ម៉ាក់|ម្ដាយ)/i.test(listenerHint)) {
+      return {
+        addressee: 'ម៉ាក់',
+        relationshipType: 'parent_child',
+        pronounPair: { self: 'កូន', other: 'ម៉ាក់' },
+        source: 'visual_hint',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:boss|ceo|manager|director|office|crowd|លោកប្រធាន)/i.test(listenerHint)) {
+      return {
+        addressee: 'លោកប្រធាន',
+        relationshipType: 'boss_staff',
+        pronounPair: { self: 'ខ្ញុំ', other: 'លោកប្រធាន' },
+        source: 'visual_hint',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:husband|boyfriend|lover|fianc[eé]|ប្ដី)/i.test(listenerHint) && gender === 'female') {
+      return {
+        addressee: 'ប្ដី',
+        relationshipType: 'couple',
+        pronounPair: { self: 'អូន', other: 'បង' },
+        source: 'visual_hint',
+        isSceneAnchor: true,
+      };
+    }
+    if (/(?:wife|girlfriend|lover|fianc[eé]e|ប្រពន្ធ)/i.test(listenerHint) && gender === 'male') {
+      return {
+        addressee: 'ប្រពន្ធ',
+        relationshipType: 'couple',
+        pronounPair: { self: 'បង', other: 'អូន' },
+        source: 'visual_hint',
+        isSceneAnchor: true,
+      };
+    }
+  }
+
+  if (sceneHint === 'couple') {
+    return {
+      addressee: gender === 'female' ? 'បង' : (gender === 'male' ? 'អូន' : null),
+      relationshipType: 'couple',
+      pronounPair: gender === 'female' ? { self: 'អូន', other: 'បង' } : (gender === 'male' ? { self: 'បង', other: 'អូន' } : { self: 'អូន / បង', other: 'បង / អូន' }),
+      source: 'scene_hint',
+      isSceneAnchor: true,
+    };
+  }
+  if (sceneHint === 'family_elder') {
+    return {
+      addressee: 'មនុស្សចាស់ក្នុងគ្រួសារ',
+      relationshipType: 'parent_child',
+      pronounPair: { self: 'កូន', other: 'ប៉ា / ម៉ាក់' },
+      source: 'scene_hint',
+      isSceneAnchor: true,
+    };
+  }
+  if (sceneHint === 'workplace') {
+    return {
+      addressee: 'លោក / អ្នកនាង',
+      relationshipType: 'boss_staff',
+      pronounPair: { self: 'ខ្ញុំ', other: 'លោក / អ្នកនាង' },
+      source: 'scene_hint',
+      isSceneAnchor: true,
+    };
+  }
+  if (sceneHint === 'hostile') {
+    return {
+      addressee: null,
+      relationshipType: 'enemy',
+      pronounPair: { self: 'អញ', other: 'ឯង' },
+      source: 'scene_hint',
+      isSceneAnchor: true,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Fast deterministic Episode Scene & Kinship Relationship Pre-Pass.
+ * Runs before Stage 6 batching and before retranslateBatchDialogues so every batch
+ * receives locked Series Relationships + scene-propagated Speaker→Addressee pronoun pairs.
+ */
+function inferEpisodeRelationshipContext(segments = [], { seriesGlossary = {}, castRegistry = [] } = {}) {
+  const inputSegs = Array.isArray(segments) ? segments : [];
+  const lockedSeriesRelationships = normalizeRelationships(seriesGlossary?.relationships || []);
+  const enrichedSegments = inputSegs.map((s) => ({ ...s }));
+  const cueAnchors = new Array(enrichedSegments.length).fill(null);
+
+  // Pass 1: Extract explicit locked / glossary / vocative / visual anchors per cue
+  for (let i = 0; i < enrichedSegments.length; i++) {
+    const seg = enrichedSegments[i];
+    const speakerName = String(seg.speakerName || seg.speaker || '').trim();
+    const existingAddressee = seg.addressee ? String(seg.addressee).trim() : null;
+    const existingRelType = seg.relationshipType ? String(seg.relationshipType).trim() : null;
+    const existingPair = (seg.pronounPair && typeof seg.pronounPair === 'object' && (seg.pronounPair.self || seg.pronounPair.other))
+      ? { self: String(seg.pronounPair.self || '').trim(), other: String(seg.pronounPair.other || '').trim() }
+      : null;
+
+    // Priority 1: CSV / User-locked segment fields
+    if (existingPair || existingRelType || existingAddressee) {
+      let resolvedRelType = existingRelType;
+      let resolvedPair = existingPair;
+      // Enrich missing pronounPair/relationshipType from Series Glossary if speaker + addressee match
+      if (speakerName && existingAddressee && lockedSeriesRelationships.length > 0) {
+        const hit = lookupRelationshipPronounPair(lockedSeriesRelationships, speakerName, existingAddressee);
+        if (hit) {
+          if (!resolvedRelType && hit.relationshipType) resolvedRelType = hit.relationshipType;
+          if (!resolvedPair && hit.pronounPair) resolvedPair = hit.pronounPair;
+        }
+      }
+      if (resolvedRelType) seg.relationshipType = resolvedRelType;
+      if (resolvedPair) seg.pronounPair = resolvedPair;
+      if (existingAddressee) seg.addressee = existingAddressee;
+      cueAnchors[i] = {
+        idx: i,
+        speaker: speakerName,
+        speakerKey: getNormalizedCueSpeakerKey(seg),
+        addressee: seg.addressee || null,
+        relationshipType: seg.relationshipType || null,
+        pronounPair: seg.pronounPair || null,
+        locked: true,
+        isSceneAnchor: seg.relationshipType !== 'self_monologue',
+      };
+      continue;
+    }
+
+    // Priority 2: Explicit Chinese kinship/vocative or Stage 3 visual hint
+    const detected = detectExplicitCueRelationshipSignal(seg);
+    if (detected) {
+      let finalRelType = detected.relationshipType;
+      let finalPair = detected.pronounPair;
+      const finalAddressee = detected.addressee;
+
+      if (speakerName && finalAddressee && lockedSeriesRelationships.length > 0) {
+        const hit = lookupRelationshipPronounPair(lockedSeriesRelationships, speakerName, finalAddressee);
+        if (hit) {
+          if (hit.relationshipType) finalRelType = hit.relationshipType;
+          if (hit.pronounPair) finalPair = hit.pronounPair;
+        }
+      }
+
+      if (finalAddressee) seg.addressee = finalAddressee;
+      if (finalRelType) seg.relationshipType = finalRelType;
+      if (finalPair) seg.pronounPair = finalPair;
+      cueAnchors[i] = {
+        idx: i,
+        speaker: speakerName,
+        speakerKey: getNormalizedCueSpeakerKey(seg),
+        addressee: seg.addressee || null,
+        relationshipType: seg.relationshipType || null,
+        pronounPair: seg.pronounPair || null,
+        locked: false,
+        isSceneAnchor: detected.isSceneAnchor,
+      };
+      continue;
+    }
+
+    // Priority 3: Check if Series Glossary has a unique directed relationship for this named speaker
+    // with the immediately adjacent speaker in the conversation
+    if (speakerName && lockedSeriesRelationships.length > 0) {
+      const neighbor = enrichedSegments[i - 1] || enrichedSegments[i + 1];
+      const neighborName = neighbor ? String(neighbor.speakerName || neighbor.speaker || '').trim() : '';
+      if (neighborName && neighborName !== speakerName) {
+        const hit = lookupRelationshipPronounPair(lockedSeriesRelationships, speakerName, neighborName);
+        if (hit) {
+          seg.addressee = neighborName;
+          seg.relationshipType = hit.relationshipType;
+          if (hit.pronounPair) seg.pronounPair = hit.pronounPair;
+          cueAnchors[i] = {
+            idx: i,
+            speaker: speakerName,
+            speakerKey: getNormalizedCueSpeakerKey(seg),
+            addressee: neighborName,
+            relationshipType: hit.relationshipType,
+            pronounPair: hit.pronounPair || null,
+            locked: true,
+            isSceneAnchor: true,
+          };
+        }
+      }
+    }
+  }
+
+  // Pass 2: Segment episode into scenes (time gap > 6s OR explicit sceneRelationHint/relationship shift)
+  const scenes = [];
+  let currentScene = null;
+  for (let i = 0; i < enrichedSegments.length; i++) {
+    const seg = enrichedSegments[i];
+    const prev = i > 0 ? enrichedSegments[i - 1] : null;
+    const prevEnd = prev ? Number(prev.endSec ?? prev.startSec ?? 0) : 0;
+    const curStart = Number(seg.startSec ?? 0);
+    const timeGap = prev ? curStart - prevEnd : 0;
+    const prevAnchor = i > 0 ? cueAnchors[i - 1] : null;
+    const curAnchor = cueAnchors[i];
+
+    const hasExplicitSceneBreak =
+      !currentScene ||
+      timeGap > 6.0 ||
+      (curAnchor?.isSceneAnchor &&
+        currentScene.dominantRelationship &&
+        curAnchor.relationshipType &&
+        curAnchor.relationshipType !== currentScene.dominantRelationship &&
+        (!prevAnchor || prevAnchor.relationshipType !== curAnchor.relationshipType));
+
+    if (hasExplicitSceneBreak) {
+      currentScene = {
+        sceneIndex: scenes.length + 1,
+        startIdx: i,
+        endIdx: i,
+        startSec: curStart,
+        endSec: Number(seg.endSec ?? curStart),
+        dominantRelationship: curAnchor?.isSceneAnchor ? curAnchor.relationshipType : null,
+        anchors: [],
+      };
+      scenes.push(currentScene);
+    } else {
+      currentScene.endIdx = i;
+      currentScene.endSec = Math.max(currentScene.endSec, Number(seg.endSec ?? curStart));
+    }
+
+    if (curAnchor?.isSceneAnchor) {
+      currentScene.anchors.push(curAnchor);
+      if (!currentScene.dominantRelationship && curAnchor.relationshipType) {
+        currentScene.dominantRelationship = curAnchor.relationshipType;
+      }
+    }
+  }
+
+  // Pass 3: Propagate scene-level (addressee, relationshipType, pronounPair) to un-anchored cues in the same scene
+  for (const scene of scenes) {
+    if (!scene.anchors || scene.anchors.length === 0) continue;
+
+    for (let i = scene.startIdx; i <= scene.endIdx; i++) {
+      if (cueAnchors[i]) continue; // Never overwrite explicit/locked anchor
+      const seg = enrichedSegments[i];
+      if (shouldSkipNonSpeechTts(seg)) continue;
+
+      // Find nearest anchor within the same scene (prefer preceding anchor on ties)
+      let nearest = null;
+      let bestDist = Infinity;
+      for (const anc of scene.anchors) {
+        const dist = Math.abs(anc.idx - i);
+        if (dist < bestDist || (dist === bestDist && anc.idx < i)) {
+          bestDist = dist;
+          nearest = anc;
+        }
+      }
+      if (!nearest || bestDist > 12) continue;
+
+      const curSpkKey = getNormalizedCueSpeakerKey(seg);
+      const isSameSpeaker = Boolean(curSpkKey && nearest.speakerKey && curSpkKey === nearest.speakerKey);
+      if (isSameSpeaker) {
+        if (nearest.addressee && !seg.addressee) seg.addressee = nearest.addressee;
+        if (nearest.relationshipType && !seg.relationshipType) seg.relationshipType = nearest.relationshipType;
+        if (nearest.pronounPair && !seg.pronounPair) seg.pronounPair = { ...nearest.pronounPair };
+      } else {
+        const flipped = flipRelationshipForReply(nearest, seg);
+        if (flipped) {
+          if (flipped.addressee && !seg.addressee) seg.addressee = flipped.addressee;
+          if (flipped.relationshipType && !seg.relationshipType) seg.relationshipType = flipped.relationshipType;
+          if (flipped.pronounPair && !seg.pronounPair) seg.pronounPair = { ...flipped.pronounPair };
+        }
+      }
+    }
+  }
+
+  // Pass 4: Build compact Episode Relationship Matrix & Prompt Summary
+  const episodeRelationshipMap = new Map();
+  for (const rel of lockedSeriesRelationships) {
+    episodeRelationshipMap.set(`${rel.from} -> ${rel.to}`, {
+      from: rel.from,
+      to: rel.to,
+      relationshipType: rel.relationshipType,
+      selfKh: rel.selfKh,
+      otherKh: rel.otherKh,
+      ...(rel.reverseSelfKh ? { reverseSelfKh: rel.reverseSelfKh } : {}),
+      ...(rel.reverseOtherKh ? { reverseOtherKh: rel.reverseOtherKh } : {}),
+      source: 'series_glossary',
+    });
+  }
+
+  const sceneSummaries = [];
+  for (const scene of scenes) {
+    const primary = scene.anchors[0] || null;
+    if (!primary || !primary.relationshipType) continue;
+    const pairText = primary.pronounPair
+      ? `${primary.pronounPair.self || '?'}/${primary.pronounPair.other || '?'}`
+      : '';
+    const spkLabel = primary.speaker || 'តួអង្គ';
+    const addrLabel = primary.addressee || 'ដៃគូសន្ទនា';
+    sceneSummaries.push(
+      `Scene ${scene.sceneIndex} (${formatSecCompact(scene.startSec)}-${formatSecCompact(scene.endSec)}, cues #${scene.startIdx + 1}-#${scene.endIdx + 1}): ${primary.relationshipType} | ${spkLabel} → ${addrLabel}${pairText ? ` (${pairText})` : ''}`
+    );
+    const epKey = `${spkLabel} -> ${addrLabel}`;
+    if (!episodeRelationshipMap.has(epKey)) {
+      episodeRelationshipMap.set(epKey, {
+        from: spkLabel,
+        to: addrLabel,
+        relationshipType: primary.relationshipType,
+        selfKh: primary.pronounPair?.self || '',
+        otherKh: primary.pronounPair?.other || '',
+        source: 'episode_inferred',
+      });
+    }
+  }
+
+  const promptLines = [];
+  if (lockedSeriesRelationships.length > 0) {
+    promptLines.push('[SERIES RELATIONSHIP & PRONOUN LOCKS (MANDATORY ACROSS ALL SCENES)]:');
+    for (const rel of lockedSeriesRelationships.slice(0, 25)) {
+      const rev = (rel.reverseSelfKh || rel.reverseOtherKh)
+        ? ` | reverse: ${rel.reverseSelfKh || '?'}/${rel.reverseOtherKh || '?'}`
+        : '';
+      promptLines.push(`- ${rel.from} → ${rel.to} [${rel.relationshipType}]: self="${rel.selfKh || ''}", other="${rel.otherKh || ''}"${rev}`);
+    }
+  }
+  if (sceneSummaries.length > 0) {
+    promptLines.push('[EPISODE SCENE RELATIONSHIP MATRIX (LOCKED PER SCENE — SWITCH PRONOUNS WHEN SCENE/ADDRESSEE CHANGES)]:');
+    for (const line of sceneSummaries.slice(0, 20)) {
+      promptLines.push(`- ${line}`);
+    }
+  }
+  if (Array.isArray(castRegistry) && castRegistry.length > 0) {
+    const castSummary = castRegistry
+      .slice(0, 15)
+      .map((c) => `${c.speakerLabelKh || c.speaker || c.speakerId}(${c.voiceGender || c.gender || 'unknown'})`)
+      .join(', ');
+    if (castSummary) {
+      promptLines.push(`[CAST REGISTRY]: ${castSummary}`);
+    }
+  }
+
+  return {
+    enrichedSegments,
+    episodeRelationships: Array.from(episodeRelationshipMap.values()),
+    scenes,
+    promptSummary: promptLines.join('\n'),
+  };
+}
+
 module.exports = {
   getNonSpeechLabel,
   shouldSkipNonSpeechTts,
@@ -858,6 +1643,9 @@ module.exports = {
   isValidPureAllowedLatinCue,
   KHMER_TRANSLATION_POLICY_VERSION,
   KHMER_SEMANTIC_FIDELITY_RULES,
+  KHMER_PRONOUN_RELATIONSHIP_MATRIX,
+  KHMER_PRONOUN_MATRIX_RULES,
+  inferEpisodeRelationshipContext,
   EXPLICIT_FILLER_KHMERS,
   EXPRESSIVE_KHMER_DUBBING_RULES,
   isExpressiveVocalizationSource,

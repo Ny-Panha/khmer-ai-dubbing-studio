@@ -49,6 +49,116 @@ const OCR_ENGINE_MODES = Object.freeze({
   GEMINI_ONLY: 'gemini_only',
 });
 
+const RELATIONSHIP_TYPES = Object.freeze([
+  'couple',
+  'parent_child',
+  'grandparent_grandchild',
+  'sibling',
+  'boss_staff',
+  'friend',
+  'enemy',
+  'stranger',
+  'self_monologue',
+]);
+
+const SCENE_RELATION_HINTS = Object.freeze([
+  'couple',
+  'family_elder',
+  'workplace',
+  'hostile',
+  'casual',
+  'alone',
+]);
+
+const RELATIONSHIP_TYPE_ALIASES = Object.freeze({
+  couple: 'couple',
+  lovers: 'couple',
+  lover: 'couple',
+  romantic: 'couple',
+  romance: 'couple',
+  spouse: 'couple',
+  married: 'couple',
+  husband_wife: 'couple',
+  parent_child: 'parent_child',
+  parent: 'parent_child',
+  child: 'parent_child',
+  family: 'parent_child',
+  grandparent_grandchild: 'grandparent_grandchild',
+  grandparent: 'grandparent_grandchild',
+  grandchild: 'grandparent_grandchild',
+  elder_grandchild: 'grandparent_grandchild',
+  sibling: 'sibling',
+  siblings: 'sibling',
+  brother_sister: 'sibling',
+  senior_junior: 'sibling',
+  boss_staff: 'boss_staff',
+  workplace: 'boss_staff',
+  boss: 'boss_staff',
+  colleague: 'boss_staff',
+  superior_subordinate: 'boss_staff',
+  respect: 'boss_staff',
+  friend: 'friend',
+  friends: 'friend',
+  peer: 'friend',
+  casual: 'friend',
+  enemy: 'enemy',
+  hostile: 'enemy',
+  rival: 'enemy',
+  fight: 'enemy',
+  rude: 'enemy',
+  stranger: 'stranger',
+  public: 'stranger',
+  unknown: 'stranger',
+  self_monologue: 'self_monologue',
+  monologue: 'self_monologue',
+  inner_thought: 'self_monologue',
+  alone: 'self_monologue',
+});
+
+function normalizeRelationshipType(rawValue) {
+  if (!rawValue) return null;
+  const key = String(rawValue).trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (!key) return null;
+  return RELATIONSHIP_TYPE_ALIASES[key] || (RELATIONSHIP_TYPES.includes(key) ? key : null);
+}
+
+function normalizePronounPair(rawPair) {
+  if (!rawPair) return null;
+  if (typeof rawPair === 'string') {
+    const clean = rawPair.trim();
+    if (!clean) return null;
+    const parts = clean.split(/\s*[/|→➜-]\s*/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      return { self: parts[0], other: parts[1] };
+    }
+    if (parts.length === 1) {
+      return { self: parts[0], other: '' };
+    }
+    return null;
+  }
+  if (typeof rawPair === 'object') {
+    const self = String(rawPair.self ?? rawPair.selfKh ?? rawPair.selfPronoun ?? '').trim();
+    const other = String(rawPair.other ?? rawPair.otherKh ?? rawPair.addressPronoun ?? '').trim();
+    if (!self && !other) return null;
+    return { self, other };
+  }
+  return null;
+}
+
+function normalizeSceneRelationHint(rawHint) {
+  if (!rawHint) return null;
+  const key = String(rawHint).trim().toLowerCase().replace(/[\s/-]+/g, '_');
+  if (!key) return null;
+  if (SCENE_RELATION_HINTS.includes(key)) return key;
+  if (key.includes('couple') || key.includes('intimate') || key.includes('romantic')) return 'couple';
+  if (key.includes('elder') || key.includes('family') || key.includes('grandpa') || key.includes('parent')) return 'family_elder';
+  if (key.includes('work') || key.includes('office') || key.includes('boss') || key.includes('formal')) return 'workplace';
+  if (key.includes('hostile') || key.includes('argu') || key.includes('fight') || key.includes('enemy')) return 'hostile';
+  if (key.includes('alone') || key.includes('monologue') || key.includes('thought')) return 'alone';
+  if (key.includes('casual') || key.includes('friend')) return 'casual';
+  return null;
+}
+
 function resolveOcrEngineMode({ ocrMode, ocrEngineMode, enableLocalOcr, env = process.env } = {}) {
   const raw = String(ocrMode || ocrEngineMode || env?.OCR_ENGINE_MODE || '').trim().toLowerCase();
   if (
@@ -167,6 +277,12 @@ function createCanonicalSegment(raw = {}, index = 0, defaultMode = GENERATION_MO
     ...(raw.hasMultipleSpeakers !== undefined ? { hasMultipleSpeakers: Boolean(raw.hasMultipleSpeakers) } : {}),
     ...(raw.csvConfidenceLevel ? { csvConfidenceLevel: raw.csvConfidenceLevel } : {}),
     ...(typeof raw.medianF0Hz === 'number' ? { medianF0Hz: raw.medianF0Hz } : {}),
+    addresseeId: raw.addresseeId ? String(raw.addresseeId).trim() : null,
+    addressee: raw.addressee ? String(raw.addressee).trim() : null,
+    relationshipType: normalizeRelationshipType(raw.relationshipType ?? raw.relationship ?? null),
+    pronounPair: normalizePronounPair(raw.pronounPair ?? null),
+    listenerVisualHint: raw.listenerVisualHint ? String(raw.listenerVisualHint).trim() : null,
+    sceneRelationHint: normalizeSceneRelationHint(raw.sceneRelationHint ?? null),
     voiceProvider: raw.voiceProvider || 'edge-tts',
     audioFile: raw.audioFile || null,
     audioUrl: raw.audioUrl || null,
@@ -417,6 +533,11 @@ module.exports = {
   PIPELINE_STATUS,
   GENERATION_MODES,
   OCR_ENGINE_MODES,
+  RELATIONSHIP_TYPES,
+  SCENE_RELATION_HINTS,
+  normalizeRelationshipType,
+  normalizePronounPair,
+  normalizeSceneRelationHint,
   resolveOcrEngineMode,
   validateStrictSourceCueMapping,
   formatSecondsToTimecode,

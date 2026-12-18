@@ -27,7 +27,7 @@ function isResolvedMediaMatchingRequestScope(reqRelPath, resolvedPath) {
 const { uploadsDir, safeDecodeURI, isSafeUploadPath, resolveMediaFileAsync, sanitizeProjectName, sanitizeEpisodeId } = require("../utils/pathUtils");
 
 const router = express.Router();
-const VIDEO_CHUNK_SIZE = 2 * 1024 * 1024;
+const VIDEO_CHUNK_SIZE = 4 * 1024 * 1024;
 const WAV_CHUNK_SIZE = 1 * 1024 * 1024;
 
 function isImmutableSegmentAudio(filePath) {

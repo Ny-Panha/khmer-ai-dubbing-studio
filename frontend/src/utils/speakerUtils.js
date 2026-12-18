@@ -135,7 +135,8 @@ export function getSpeakerId(speakerName = '') {
 function normalizeSpeakerLookupKey(name = '') {
   return stripPinyinDiacritics(name)
     .toLowerCase()
-    .replace(/[\s\u200b\u200c\u200d._-]+/g, '');
+    .replace(/[\s._-]+/g, '')
+    .replace(/[\u200b\u200c\u200d]+/g, '');
 }
 
 const GENERIC_ROLE_SPEAKER_NAME_PATTERNS = [

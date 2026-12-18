@@ -13,6 +13,8 @@ import {
   Loader2,
   Check,
 } from 'lucide-react';
+import { getCanonicalBgVolume, getCanonicalKhmerVolume } from '../../utils/canonicalSchemas';
+import { DEFAULT_VOICE_SETTINGS } from '../../utils/projectStorage';
 import SmoothRangeSlider from '../common/SmoothRangeSlider';
 
 function formatBgmDuration(sec) {
@@ -38,8 +40,8 @@ function AudioDuckingPanel({
   const [bgmUploadError, setBgmUploadError] = useState(null);
   const bgmInputRef = useRef(null);
 
-  const committedDucking = settings?.duckingVolume !== undefined ? settings.duckingVolume : 0.15;
-  const committedKhmer = settings?.khmerVolume !== undefined ? settings.khmerVolume : 1.0;
+  const committedDucking = getCanonicalBgVolume(settings, DEFAULT_VOICE_SETTINGS.bgVolume);
+  const committedKhmer = getCanonicalKhmerVolume(settings, DEFAULT_VOICE_SETTINGS.khmerVolume);
   const duckingVal = draftDucking !== null ? draftDucking : committedDucking;
   const khmerVal = draftKhmer !== null ? draftKhmer : committedKhmer;
 
@@ -144,7 +146,11 @@ function AudioDuckingPanel({
               onClick={() => {
                 setDraftDucking(null);
                 setDraftKhmer(null);
-                onSettingChange({ duckingVolume: 0.15, khmerVolume: 1.0 });
+                onSettingChange({
+                  bgVolume: DEFAULT_VOICE_SETTINGS.bgVolume,
+                  duckingVolume: DEFAULT_VOICE_SETTINGS.duckingVolume,
+                  khmerVolume: DEFAULT_VOICE_SETTINGS.khmerVolume,
+                });
               }}
               className="btn-secondary"
               style={{
@@ -153,10 +159,10 @@ function AudioDuckingPanel({
                 fontSize: '11.5px',
                 color: 'var(--primary-accent)',
               }}
-              title="កំណត់កម្រិតសំឡេងស្តង់ដារ៖ ភ្លេង 15% / សំឡេងខ្មែរ 100%"
+              title="កំណត់កម្រិតសំឡេងស្តង់ដារ៖ ភ្លេង 15% / សំឡេងខ្មែរ 130%"
             >
               <RotateCcw size={11} />
-              <span>Reset (15% / 100%)</span>
+              <span>Reset (15% / 130%)</span>
             </button>
           </div>
 
@@ -385,17 +391,17 @@ function AudioDuckingPanel({
               value={committedDucking}
               previewKey="duckingVolume"
               onDraftChange={setDraftDucking}
-              onCommit={(val) => onSettingChange('duckingVolume', val)}
+              onCommit={(val) => onSettingChange({ bgVolume: val, duckingVolume: val })}
               className="capcut-slider"
               data-testid="slider-ducking-volume"
               title="សារ៉េកម្រិតសំឡេងដើម / BGM (0% - 200%)"
             />
-            {/* Quick Volume Presets (0% | 0.15 | 0.25) */}
-            <div style={{ display: 'flex', gap: 5, marginTop: 6 }}>
+            {/* Quick Volume Presets (0% | 15% | 25%) */}
+            <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
               {[
                 { label: '0% (បិទ)', value: 0 },
-                { label: '0.15 (ស្តង់ដារ)', value: 0.15 },
-                { label: '0.25 (វាយគ្នា)', value: 0.25 },
+                { label: '15% (ស្តង់ដារ)', value: 0.15 },
+                { label: '25% (វាយគ្នា)', value: 0.25 },
               ].map((preset) => {
                 const isSelected = Math.abs(committedDucking - preset.value) < 0.01;
                 return (
@@ -403,13 +409,16 @@ function AudioDuckingPanel({
                     key={preset.label}
                     type="button"
                     data-testid={`btn-bgm-preset-${preset.value}`}
-                    onClick={() => onSettingChange('duckingVolume', preset.value)}
+                    onClick={() => onSettingChange({ bgVolume: preset.value, duckingVolume: preset.value })}
                     style={{
                       flex: 1,
-                      padding: '3px 6px',
-                      borderRadius: 4,
-                      fontSize: '10px',
-                      fontWeight: 700,
+                      minWidth: 0,
+                      padding: '4px 6px',
+                      borderRadius: 5,
+                      fontSize: '11px',
+                      lineHeight: 1.25,
+                      fontWeight: 600,
+                      whiteSpace: 'nowrap',
                       cursor: 'pointer',
                       background: isSelected ? 'rgba(56, 189, 248, 0.2)' : 'rgba(255,255,255,0.03)',
                       border: `1px solid ${isSelected ? 'rgba(56, 189, 248, 0.55)' : 'var(--border-subtle)'}`,

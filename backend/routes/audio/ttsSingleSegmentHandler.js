@@ -47,12 +47,14 @@ function mergeUpdatedSingleSegment(existingSeg, updatedSegment, resolvedVoiceMet
   const mergedDeliveryVariants = (existingSeg?.deliveryVariants || updatedSegment?.deliveryVariants)
     ? { ...(existingSeg?.deliveryVariants || {}), ...(updatedSegment?.deliveryVariants || {}) }
     : undefined;
+  const isReadySegment = updatedSegment?.ttsStatus === "ready" && !updatedSegment?.voiceMismatch;
   return {
     ...(existingSeg || {}),
     ...updatedSegment,
     ...resolvedVoiceMeta,
     ...(mergedVoiceVariants ? { voiceAudioVariants: mergedVoiceVariants } : {}),
     ...(mergedDeliveryVariants ? { deliveryVariants: mergedDeliveryVariants } : {}),
+    ...(isReadySegment ? { error: null, _failed: false } : {}),
     audioOutdated: false,
     textStatus: "ready",
     audioOffset: updatedSegment.audioOffset ?? existingSeg?.audioOffset ?? 0,

@@ -1,7 +1,7 @@
 const path = require('path');
 const {
   stripLogoSettingsFromObject,
-  normalizeVideoEditSettings,
+  normalizeScopedVideoEditSettings,
 } = require('../globalLogoSettingsService');
 const {
   getUploadsDir,
@@ -88,11 +88,23 @@ async function resolveMergedRenderedAndSettings(incEp, diskEp, projectsDir) {
     .filter((render) => render && (!renderInvalidatedAt || Number(render.renderedAt) > renderInvalidatedAt))
     .sort((a, b) => (Number(b.renderedAt) || 0) - (Number(a.renderedAt) || 0))[0] || null;
 
-  const voiceSettings = stripLogoSettingsFromObject(
-    incEp.voiceSettings !== undefined ? incEp.voiceSettings : diskEp.voiceSettings
-  );
+  const rawVoiceSource = incEp.voiceSettings !== undefined ? incEp.voiceSettings : diskEp.voiceSettings;
+  let voiceSettings = stripLogoSettingsFromObject(rawVoiceSource);
+  if (voiceSettings && typeof voiceSettings === 'object' && !Array.isArray(voiceSettings)) {
+    const hasFlatVoiceKeys = Object.keys(voiceSettings).some(
+      (k) => k !== 'audioMix' && k !== 'ttsDefaults' && k !== 'exportVideo' && k !== 'cleanBgm'
+    );
+    if (hasFlatVoiceKeys) {
+      const cleaned = { ...voiceSettings };
+      delete cleaned.audioMix;
+      delete cleaned.ttsDefaults;
+      delete cleaned.exportVideo;
+      delete cleaned.cleanBgm;
+      voiceSettings = cleaned;
+    }
+  }
   if (incomingCutoff < diskCutoff && voiceSettings && diskEp.voiceSettings) {
-    for (const key of ['subtitleSize', 'subtitleStyle', 'subtitleColor']) {
+    for (const key of ['burnSubtitles', 'subtitleSize', 'subtitleStyle', 'subtitleColor']) {
       if (Object.hasOwn(diskEp.voiceSettings, key)) voiceSettings[key] = diskEp.voiceSettings[key];
       else delete voiceSettings[key];
     }
@@ -103,7 +115,7 @@ async function resolveMergedRenderedAndSettings(incEp, diskEp, projectsDir) {
     diskEp.videoEditSettings
   );
   if (resolvedVideoEditSettings && diskVeAt > incVeAt && voiceSettings && typeof voiceSettings === 'object') {
-    Object.assign(voiceSettings, normalizeVideoEditSettings(resolvedVideoEditSettings));
+    Object.assign(voiceSettings, normalizeScopedVideoEditSettings(resolvedVideoEditSettings));
   }
   return { resolvedRenderedVideo, renderInvalidatedAt, voiceSettings, resolvedVideoEditSettings };
 }
@@ -344,10 +356,27 @@ async function syncSeriesMetadataSafely(seriesId, incomingSeries, options = {}) 
       ? (incomingWithId.ocrRegion || null)
       : (diskSeries?.ocrRegion || null);
 
+    const resolvedGlossary = (incomingWithId.glossary && typeof incomingWithId.glossary === 'object')
+      ? {
+          ...(diskSeries?.glossary && typeof diskSeries.glossary === 'object' ? diskSeries.glossary : {}),
+          ...incomingWithId.glossary,
+          ...(Object.prototype.hasOwnProperty.call(incomingWithId.glossary, 'relationships')
+            ? {
+                relationships: Array.isArray(incomingWithId.glossary.relationships)
+                  ? incomingWithId.glossary.relationships
+                  : [],
+              }
+            : (Array.isArray(diskSeries?.glossary?.relationships)
+                ? { relationships: diskSeries.glossary.relationships }
+                : {})),
+        }
+      : diskSeries?.glossary;
+
     const mergedSeries = {
       ...diskSeries,
       ...incomingWithId,
       id: cleanSeries,
+      ...(resolvedGlossary ? { glossary: resolvedGlossary } : {}),
       genre: incomingWithId.genre || diskSeries?.genre,
       detectedGenre: incomingWithId.detectedGenre || diskSeries?.detectedGenre,
       ...(resolvedSeriesVe ? { videoEditSettings: resolvedSeriesVe } : {}),

@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  X, Play, Plus, Square, RotateCcw, Wrench, FileText, Mic, Zap, VolumeX, Sparkles, Layers, CheckSquare, Square as EmptySquare,
+  X, Play, Plus, Square, RotateCcw, Wrench, FileText, Mic, Zap, VolumeX, Sparkles, Layers, CheckSquare, Square as EmptySquare, Loader2,
 } from 'lucide-react';
 import { useDubbingFeature } from '../../features/dubbing-runner/useDubbingFeature';
 import {
@@ -187,13 +187,14 @@ export default function BatchStageFocusBar({
   onSelectStageView,
   onExitStageFocus,
   openStudioDialog = null,
+  genderScan = null,
 }) {
   const activeDemucsPreset = separationPreset || 'turbo';
   const activeCleanBgmMode = activeDemucsPreset === 'fight_sfx'
     ? 'full'
     : (cleanBgmMode || setupOptions?.cleanBgmMode || 'smart');
   const normalizedStage = normalizeBatchStageKey(cardStageView);
-  const feature = useDubbingFeature(episodes, null, { separationPreset: activeDemucsPreset }) || {};
+  const feature = useDubbingFeature(episodes, null, { separationPreset: activeDemucsPreset, cleanBgmMode: activeCleanBgmMode }) || {};
   const {
     runnerStates = {},
     runSequentialStep = () => {},
@@ -251,6 +252,15 @@ export default function BatchStageFocusBar({
   const isVoiceRunning = runnerStates?.voice?.status === 'running';
   const isAutoFitRunning = runnerStates?.autofit?.status === 'running';
   const isCleanBgmRunning = runnerStates?.clean_bgm?.status === 'running';
+  const isScanningGender = Boolean(genderScan?.isScanningGender);
+  const genderScanProgress = genderScan?.genderScanProgress || null;
+  const scriptedScopeCount = React.useMemo(() => {
+    const scope = actionTargets.hasSelection ? actionTargets.selectedEpisodes : episodes;
+    return scope.filter((ep) => checkEpisodeHasScript(ep)).length;
+  }, [actionTargets.hasSelection, actionTargets.selectedEpisodes, episodes]);
+  const showGenderScanControl = Boolean(
+    genderScan && (isScanningGender || normalizedStage === 'tts' || normalizedStage === 'translate' || normalizedStage === 'all')
+  );
 
   const triggerSequentialWithDialogFallback = async (stepKey, targetEps, opts) => {
     const res = await runSequentialStep(stepKey, targetEps, opts).catch((err) => ({
@@ -1000,46 +1010,48 @@ export default function BatchStageFocusBar({
             )}
 
             {normalizedStage === 'tts' && (
-              isVoiceRunning ? (
-                <button
-                  type="button"
-                  data-testid="top-btn-stop-tts"
-                  onClick={() => stopStep('voice')}
-                  style={STOP_BTN_STYLE}
-                >
-                  <Square size={10} fill="currentColor" />
-                  <span>Stop</span>
-                </button>
-              ) : (
-                <>
+              <>
+                {isVoiceRunning ? (
                   <button
                     type="button"
-                    data-testid="top-btn-run-tts"
-                    onClick={handleRunTtsPending}
-                    style={{
-                      ...ACTION_BTN_STYLE,
-                      background: 'rgba(244, 114, 182, 0.16)',
-                      border: '1px solid rgba(244, 114, 182, 0.42)',
-                      color: '#F9A8D4',
-                    }}
-                    title={`${todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បង្កើតសំឡេង AI ភាគដែលមិនទាន់មាន (1-by-1)'} — ${runPendingCountTitle}`}
+                    data-testid="top-btn-stop-tts"
+                    onClick={() => stopStep('voice')}
+                    style={STOP_BTN_STYLE}
                   >
-                    <Play size={10} fill="currentColor" />
-                    <span>{runPendingLabel}</span>
+                    <Square size={10} fill="currentColor" />
+                    <span>Stop</span>
                   </button>
-                  <button
-                    type="button"
-                    data-testid="top-btn-revoice"
-                    disabled={redoDisabled}
-                    onClick={handleRedoTts}
-                    style={buildRedoButtonStyle(redoDisabled)}
-                    title={redoDisabled ? redoDisabledTitle : `បង្កើតសំឡេង AI ឡើងវិញ (Force) លើ ${redoCount} ភាគដែលបានជ្រើស`}
-                  >
-                    <RotateCcw size={10} />
-                    <span>{redoLabel}</span>
-                  </button>
-                </>
-              )
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="top-btn-run-tts"
+                      onClick={handleRunTtsPending}
+                      style={{
+                        ...ACTION_BTN_STYLE,
+                        background: 'rgba(244, 114, 182, 0.16)',
+                        border: '1px solid rgba(244, 114, 182, 0.42)',
+                        color: '#F9A8D4',
+                      }}
+                      title={`${todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បង្កើតសំឡេង AI ភាគដែលមិនទាន់មាន (1-by-1)'} — ${runPendingCountTitle}`}
+                    >
+                      <Play size={10} fill="currentColor" />
+                      <span>{runPendingLabel}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="top-btn-revoice"
+                      disabled={redoDisabled}
+                      onClick={handleRedoTts}
+                      style={buildRedoButtonStyle(redoDisabled)}
+                      title={redoDisabled ? redoDisabledTitle : `បង្កើតសំឡេង AI ឡើងវិញ (Force) លើ ${redoCount} ភាគដែលបានជ្រើស`}
+                    >
+                      <RotateCcw size={10} />
+                      <span>{redoLabel}</span>
+                    </button>
+                  </>
+                )}
+              </>
             )}
 
             {normalizedStage === 'autofit' && (
@@ -1240,6 +1252,75 @@ export default function BatchStageFocusBar({
                   </>
                 )}
               </>
+            )}
+
+            {showGenderScanControl && (
+              isScanningGender ? (
+                <div
+                  data-testid="batch-gender-scan-progress"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                >
+                  <span
+                    style={{
+                      ...ACTION_BTN_STYLE,
+                      cursor: 'default',
+                      background: 'rgba(56, 189, 248, 0.16)',
+                      border: '1px solid rgba(56, 189, 248, 0.48)',
+                      color: '#BAE6FD',
+                      fontFamily: 'var(--font-mono)',
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                    title="កំពុងស្កេនសំឡេងប្រុស/ស្រីតាមភាគ (Auto vocals.wav + Hybrid)"
+                  >
+                    <Loader2 size={11} className="animate-spin" color="#38BDF8" />
+                    <span>
+                      Scan boy/girl: EP {genderScanProgress?.completed || 0}/{genderScanProgress?.total || 0} · ដូរ {genderScanProgress?.totalChanged || 0} ឃ្លា
+                      {genderScanProgress?.lastAudioSource === 'vocals_stem' ? ' (🎙️ vocals)' : ''}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="top-btn-stop-gender-scan"
+                    onClick={() => genderScan?.handleStopBatchGenderScan?.()}
+                    style={STOP_BTN_STYLE}
+                    title="ឈប់ Scan boy/girl"
+                  >
+                    <Square size={10} fill="currentColor" />
+                    <span>Stop</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="top-btn-scan-gender"
+                  disabled={isBatchExecutionActive || scriptedScopeCount === 0}
+                  onClick={() => genderScan?.handleStartBatchGenderScan?.()}
+                  style={{
+                    ...ACTION_BTN_STYLE,
+                    background: isBatchExecutionActive || scriptedScopeCount === 0
+                      ? 'var(--bg-secondary-panel)'
+                      : 'linear-gradient(135deg, rgba(56, 189, 248, 0.22) 0%, rgba(14, 165, 233, 0.20) 100%)',
+                    border: isBatchExecutionActive || scriptedScopeCount === 0
+                      ? '1px solid var(--border-subtle)'
+                      : '1px solid rgba(56, 189, 248, 0.55)',
+                    color: isBatchExecutionActive || scriptedScopeCount === 0
+                      ? 'var(--text-dim)'
+                      : '#E0F2FE',
+                    cursor: isBatchExecutionActive || scriptedScopeCount === 0 ? 'not-allowed' : 'pointer',
+                    opacity: isBatchExecutionActive || scriptedScopeCount === 0 ? 0.5 : 1,
+                  }}
+                  title={
+                    scriptedScopeCount === 0
+                      ? 'មិនទាន់មានភាគដែលមាន Script ខ្មែរសម្រាប់ Scan boy/girl ទេ'
+                      : `🎙️ Scan boy/girl ស្វ័យប្រវត្តិ (${scriptedScopeCount} ភាគ · ប្រើ vocals.wav បើមាន) — ឃ្លាដែលដូរភេទនឹង Mark ជា Outdated ដើម្បីចុច Step 2 សំឡេង AI ធ្វើតែឃ្លាដែលដូរ`
+                  }
+                >
+                  <Mic size={11} color="#38BDF8" />
+                  <span>
+                    {scriptedScopeCount > 0 ? `🎙️ Scan boy/girl (${scriptedScopeCount})` : '🎙️ Scan boy/girl'}
+                  </span>
+                </button>
+              )
             )}
           </div>
         </div>

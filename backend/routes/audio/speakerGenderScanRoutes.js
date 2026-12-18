@@ -19,8 +19,11 @@ const {
   scanEpisodeSpeakerGender,
   isSegmentManualGender,
 } = require("../../services/speakerGenderScanService");
+const { findAnyCachedSeparationDir } = require("../../services/audioSeparationService");
 
 const VIDEO_EXT_RE = /\.(mp4|mkv|mov|webm|avi|m4v|ts|m4a|mp3|wav|aac|flac|ogg)$/i;
+const VOCALS_STEM_FILENAMES = ["vocals.wav", "vocals.mp3"];
+const MIN_READABLE_VOCALS_BYTES = 44;
 
 function getActiveScanKey(cleanSeries, cleanEpisode) {
   return `${cleanSeries}:${cleanEpisode}`;
@@ -112,6 +115,170 @@ function resolveEpisodeOriginalMediaPath({
   return null;
 }
 
+function isReadableVocalsFile(candidate, allowedRoots) {
+  if (!candidate || typeof candidate !== "string") return false;
+  if (!isPathInsideAllowedRoots(candidate, allowedRoots)) return false;
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile() || stat.size < MIN_READABLE_VOCALS_BYTES) return false;
+    fs.accessSync(candidate, fs.constants.R_OK);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function findVocalsInDir(dirPath, allowedRoots) {
+  if (!dirPath || typeof dirPath !== "string") return null;
+  for (const fname of VOCALS_STEM_FILENAMES) {
+    const candidate = path.join(dirPath, fname);
+    if (isReadableVocalsFile(candidate, allowedRoots)) {
+      return path.resolve(candidate);
+    }
+  }
+  return null;
+}
+
+function resolveEpisodeVocalsStemPath({
+  episode,
+  cleanSeries,
+  cleanEpisode,
+  originalMediaPath = null,
+  projectsDir = null,
+}) {
+  const effectiveProjectsDir = projectsDir || path.join(uploadsDir, "projects");
+  const allowedRoots = [uploadsDir, effectiveProjectsDir];
+
+  // 1. Direct vocals stem refs on episode root
+  const directVocalsRefs = [
+    episode?.vocalsPath,
+    episode?.vocalsUrl,
+    episode?.vocalsAudioUrl,
+  ];
+  for (const ref of directVocalsRefs) {
+    const resolved = resolveCandidateMediaPath(ref, allowedRoots);
+    if (resolved && isReadableVocalsFile(resolved, allowedRoots)) {
+      return resolved;
+    }
+  }
+
+  // 2. Step 4 separationArtifacts (prefer active separationPreset, then studio, turbo, fight_sfx, others)
+  const artifacts = episode?.separationArtifacts && typeof episode.separationArtifacts === "object"
+    ? episode.separationArtifacts
+    : null;
+  if (artifacts) {
+    const preferredOrder = [];
+    if (episode?.separationPreset) preferredOrder.push(episode.separationPreset);
+    for (const p of ["studio", "turbo", "fight_sfx", "ffmpeg_fast"]) {
+      if (!preferredOrder.includes(p)) preferredOrder.push(p);
+    }
+    for (const k of Object.keys(artifacts)) {
+      if (!preferredOrder.includes(k)) preferredOrder.push(k);
+    }
+
+    for (const key of preferredOrder) {
+      const art = artifacts[key];
+      if (!art || typeof art !== "object") continue;
+      for (const directRef of [art.vocalsPath, art.vocalsUrl]) {
+        const resolved = resolveCandidateMediaPath(directRef, allowedRoots);
+        if (resolved && isReadableVocalsFile(resolved, allowedRoots)) {
+          return resolved;
+        }
+      }
+      for (const bgmRef of [art.cleanBgmPath, art.bgmAudioUrl]) {
+        const resolvedBgm = resolveCandidateMediaPath(bgmRef, allowedRoots);
+        if (resolvedBgm) {
+          const sibling = findVocalsInDir(path.dirname(resolvedBgm), allowedRoots);
+          if (sibling) return sibling;
+        }
+      }
+    }
+  }
+
+  // 3. Episode-level cleanBgmPath / bgmAudioUrl sibling vocals stem
+  for (const bgmRef of [episode?.cleanBgmPath, episode?.bgmAudioUrl]) {
+    const resolvedBgm = resolveCandidateMediaPath(bgmRef, allowedRoots);
+    if (resolvedBgm) {
+      const sibling = findVocalsInDir(path.dirname(resolvedBgm), allowedRoots);
+      if (sibling) return sibling;
+    }
+  }
+
+  // 4. Episode local directories (epDir / epDir/audio / epDir/separation)
+  const epDir = path.join(effectiveProjectsDir, cleanSeries, "episodes", cleanEpisode);
+  for (const subDir of [epDir, path.join(epDir, "audio"), path.join(epDir, "separation")]) {
+    const found = findVocalsInDir(subDir, allowedRoots);
+    if (found) return found;
+  }
+
+  // 5. Demucs separation cache lookup based on original media file
+  if (originalMediaPath && fs.existsSync(originalMediaPath)) {
+    const presetsToCheck = [];
+    if (episode?.separationPreset) presetsToCheck.push(episode.separationPreset);
+    for (const p of ["studio", "turbo", "fight_sfx"]) {
+      if (!presetsToCheck.includes(p)) presetsToCheck.push(p);
+    }
+    for (const preset of presetsToCheck) {
+      try {
+        const cached = findAnyCachedSeparationDir(originalMediaPath, preset, { seriesId: cleanSeries });
+        if (cached?.cacheDir) {
+          const found = findVocalsInDir(cached.cacheDir, allowedRoots);
+          if (found) return found;
+        }
+      } catch (_) {}
+    }
+  }
+
+  return null;
+}
+
+function resolveEpisodeScanMediaSource({
+  episode,
+  cleanSeries,
+  cleanEpisode,
+  requestedVideoPath = null,
+  requestedVideoUrl = null,
+  projectsDir = null,
+}) {
+  const originalMediaPath = resolveEpisodeOriginalMediaPath({
+    episode,
+    cleanSeries,
+    cleanEpisode,
+    requestedVideoPath: requestedVideoPath || requestedVideoUrl,
+    projectsDir,
+  });
+
+  const vocalsStemPath = resolveEpisodeVocalsStemPath({
+    episode,
+    cleanSeries,
+    cleanEpisode,
+    originalMediaPath,
+    projectsDir,
+  });
+
+  if (vocalsStemPath) {
+    return {
+      mediaPath: vocalsStemPath,
+      audioSource: "vocals_stem",
+      originalMediaPath,
+    };
+  }
+
+  if (originalMediaPath) {
+    return {
+      mediaPath: originalMediaPath,
+      audioSource: "original_video",
+      originalMediaPath,
+    };
+  }
+
+  return {
+    mediaPath: null,
+    audioSource: null,
+    originalMediaPath: null,
+  };
+}
+
 function buildSegmentLookupKey(seg, idx) {
   if (seg?._uid) return `u:${seg._uid}`;
   if (seg?.id !== undefined && seg?.id !== null && String(seg.id) !== "") return `i:${seg.id}`;
@@ -119,7 +286,7 @@ function buildSegmentLookupKey(seg, idx) {
   return `idx:${idx}`;
 }
 
-function mergeScannedSegmentsSafely(freshDiskSegments, scannedSegments) {
+function mergeScannedSegmentsSafely(freshDiskSegments, scannedSegments, { audioSource = "original_video" } = {}) {
   const scannedByKey = new Map();
   scannedSegments.forEach((seg, idx) => {
     if (!seg) return;
@@ -150,15 +317,32 @@ function mergeScannedSegmentsSafely(freshDiskSegments, scannedSegments) {
       return diskSeg;
     }
 
+    const isResolvedGender = scanned.gender === "male" || scanned.gender === "female";
     const prevVoice = diskSeg.voiceId || diskSeg.khmerVoiceId || diskSeg.voice || "";
-    const nextVoice = scanned.voiceId || scanned.khmerVoiceId || scanned.voice || "";
-    if (prevVoice !== nextVoice && (scanned.gender === "male" || scanned.gender === "female")) {
+    const nextVoice = isResolvedGender ? (scanned.voiceId || scanned.khmerVoiceId || scanned.voice || "") : "";
+    const voiceActuallyChanged = Boolean(isResolvedGender && nextVoice && prevVoice !== nextVoice);
+
+    if (voiceActuallyChanged) {
       changedVoiceCount += 1;
     }
 
     if (scanned.gender === "male") maleCount += 1;
     else if (scanned.gender === "female") femaleCount += 1;
     else uncertainCount += 1;
+
+    const hasGeneratedAudio = Boolean(
+      diskSeg.audioUrl || diskSeg.audioPath || diskSeg.audioFile || diskSeg.audioGenerated
+    );
+
+    // Smart Diff: ONLY segments whose voice ACTUALLY changed get updated & marked audioOutdated/ttsStatus="outdated".
+    // Unchanged segments keep their existing audioUrl, ttsStatus, audioOutdated, and audioGenerated untouched!
+    const smartDiffAudioPatch = voiceActuallyChanged
+      ? {
+          audioOutdated: true,
+          ttsStatus: "outdated",
+          ...(hasGeneratedAudio ? { audioGenerated: false } : {}),
+        }
+      : {};
 
     // Preserve any fresh text edits made on disk while applying the pitch scan fields cleanly
     return {
@@ -171,15 +355,16 @@ function mergeScannedSegmentsSafely(freshDiskSegments, scannedSegments) {
       voicedFrames: scanned.voicedFrames,
       voiceGender: scanned.voiceGender,
       speakerGender: scanned.speakerGender,
-      ...(scanned.gender === "male" || scanned.gender === "female"
+      ...(isResolvedGender
         ? {
-            voiceId: scanned.voiceId,
-            khmerVoiceId: scanned.khmerVoiceId,
-            voice: scanned.voice,
+            voiceId: nextVoice,
+            khmerVoiceId: nextVoice,
+            voice: nextVoice,
           }
         : {}),
       voiceAssignmentSource: scanned.voiceAssignmentSource,
       genderDetectionSource: scanned.genderDetectionSource,
+      ...(scanned.hybridTieBreakerSource ? { hybridTieBreakerSource: scanned.hybridTieBreakerSource } : {}),
       genderConfidence: scanned.genderConfidence,
       acousticF0: scanned.acousticF0,
       pitchHz: scanned.pitchHz,
@@ -192,11 +377,11 @@ function mergeScannedSegmentsSafely(freshDiskSegments, scannedSegments) {
       speakerStatus: scanned.speakerStatus,
       isFallback: scanned.isFallback,
       userOverridden: false,
-      ...(scanned.audioOutdated !== undefined ? { audioOutdated: scanned.audioOutdated } : {}),
-      ...(scanned.ttsStatus !== undefined ? { ttsStatus: scanned.ttsStatus } : {}),
-      ...(scanned.audioGenerated !== undefined ? { audioGenerated: scanned.audioGenerated } : {}),
+      ...smartDiffAudioPatch,
     };
   });
+
+  const unchangedCount = Math.max(0, merged.length - changedVoiceCount);
 
   return {
     segments: merged,
@@ -208,6 +393,9 @@ function mergeScannedSegmentsSafely(freshDiskSegments, scannedSegments) {
       uncertainCount,
       skippedManualCount,
       changedVoiceCount,
+      changedCount: changedVoiceCount,
+      unchangedCount,
+      audioSource,
       cancelled: false,
     },
   };
@@ -221,7 +409,13 @@ function createSpeakerGenderScanHandlers({
 
   async function handleStartScan(req, res) {
     const body = req.body && typeof req.body === "object" ? req.body : {};
-    const { seriesId, episodeId, videoPath = null } = body;
+    const {
+      seriesId,
+      episodeId,
+      videoPath = null,
+      videoUrl = null,
+      segments: requestedSegments = null,
+    } = body;
 
     if (!seriesId || !episodeId) {
       return res.status(400).json({
@@ -257,7 +451,10 @@ function createSpeakerGenderScanHandlers({
       });
     }
 
-    const segments = Array.isArray(episode?.scriptData?.segments) ? episode.scriptData.segments : [];
+    const diskSegments = Array.isArray(episode?.scriptData?.segments) ? episode.scriptData.segments : [];
+    const segments = Array.isArray(requestedSegments) && requestedSegments.length > 0
+      ? requestedSegments
+      : diskSegments;
     if (segments.length === 0) {
       return res.status(400).json({
         success: false,
@@ -265,13 +462,16 @@ function createSpeakerGenderScanHandlers({
       });
     }
 
-    const mediaPath = resolveEpisodeOriginalMediaPath({
+    const mediaSource = resolveEpisodeScanMediaSource({
       episode,
       cleanSeries,
       cleanEpisode,
       requestedVideoPath: videoPath,
+      requestedVideoUrl: videoUrl,
       projectsDir,
     });
+    const mediaPath = mediaSource.mediaPath;
+    const audioSource = mediaSource.audioSource || "original_video";
     if (!mediaPath) {
       return res.status(404).json({
         success: false,
@@ -319,6 +519,7 @@ function createSpeakerGenderScanHandlers({
     try {
       const result = await scannerFn({
         mediaPath,
+        audioSource,
         segments,
         signal: controller.signal,
         onProgress: (prog) => {
@@ -344,9 +545,11 @@ function createSpeakerGenderScanHandlers({
           cancelled: true,
           seriesId: cleanSeries,
           episodeId: cleanEpisode,
+          audioSource,
           summary: result?.summary || {
             total: segments.length,
             scanned: state.current,
+            audioSource,
             cancelled: true,
           },
         });
@@ -355,6 +558,7 @@ function createSpeakerGenderScanHandlers({
       let persistedSegments = result.segments;
       let persistedSummary = result.summary;
       let persistedUpdatedAt = Date.now();
+      let persistedEpisodeAudioOutdated = Boolean(episode.audioOutdated);
 
       const lockOpts = projectsDir ? { projectsDir } : {};
       await withSeriesMetadataLock(cleanSeries, async () => {
@@ -363,7 +567,7 @@ function createSpeakerGenderScanHandlers({
           cleanEpisode,
           (freshEp) => {
             if (!freshEp?.scriptData || !Array.isArray(freshEp.scriptData.segments)) return false;
-            const merged = mergeScannedSegmentsSafely(freshEp.scriptData.segments, result.segments);
+            const merged = mergeScannedSegmentsSafely(freshEp.scriptData.segments, result.segments, { audioSource });
             persistedSegments = merged.segments;
             persistedSummary = merged.summary;
 
@@ -373,8 +577,15 @@ function createSpeakerGenderScanHandlers({
             freshEp.scriptData.updatedAt = nextUpdatedAt;
             freshEp.lastModified = Math.max(nextUpdatedAt, Number(freshEp.lastModified || 0) + 1);
 
+            const episodeHadGeneratedAudio = Boolean(
+              freshEp.audioGenerated ||
+              freshEp.fullAudioUrl ||
+              freshEp.fullAudioPath ||
+              persistedSegments.some((s) => Boolean(s?.audioUrl || s?.audioPath || s?.audioFile || s?.audioGenerated))
+            );
+
             if (merged.summary.changedVoiceCount > 0) {
-              if (freshEp.audioGenerated || freshEp.fullAudioUrl || freshEp.fullAudioPath) {
+              if (episodeHadGeneratedAudio) {
                 freshEp.audioOutdated = true;
                 freshEp.isAudioOutdated = true;
                 freshEp.fullAudioUrl = null;
@@ -391,6 +602,7 @@ function createSpeakerGenderScanHandlers({
                 );
               }
             }
+            persistedEpisodeAudioOutdated = Boolean(freshEp.audioOutdated);
             return true;
           },
           { ...lockOpts, skipDiskHydration: true, skipNormalize: true }
@@ -398,6 +610,10 @@ function createSpeakerGenderScanHandlers({
       }, lockOpts);
 
       invalidateSeriesListCache(cleanSeries, projectsDir || undefined);
+
+      const scannedCount = persistedSummary.scanned ?? persistedSegments.length;
+      const changedCount = persistedSummary.changedVoiceCount ?? 0;
+      const unchangedCount = persistedSummary.unchangedCount ?? Math.max(0, scannedCount - changedCount);
 
       publish({
         status: "completed",
@@ -413,6 +629,14 @@ function createSpeakerGenderScanHandlers({
         cancelled: false,
         seriesId: cleanSeries,
         episodeId: cleanEpisode,
+        audioSource,
+        scannedCount,
+        maleCount: persistedSummary.maleCount ?? 0,
+        femaleCount: persistedSummary.femaleCount ?? 0,
+        uncertainCount: persistedSummary.uncertainCount ?? 0,
+        changedCount,
+        unchangedCount,
+        audioOutdated: persistedEpisodeAudioOutdated,
         segments: persistedSegments,
         summary: persistedSummary,
         updatedAt: persistedUpdatedAt,
@@ -549,6 +773,10 @@ function registerSpeakerGenderScanRoutes(router, options = {}) {
   router.post("/audio/speaker-gender-scan", handlers.handleStartScan);
   router.get("/audio/speaker-gender-scan/progress", handlers.handleGetProgress);
   router.post("/audio/speaker-gender-scan/stop", handlers.handleStopScan);
+  // Canonical alias for Batch & Studio callers
+  router.post("/audio/scan-speaker-gender", handlers.handleStartScan);
+  router.get("/audio/scan-speaker-gender/progress", handlers.handleGetProgress);
+  router.post("/audio/scan-speaker-gender/stop", handlers.handleStopScan);
   return handlers;
 }
 
@@ -556,5 +784,7 @@ module.exports = {
   registerSpeakerGenderScanRoutes,
   createSpeakerGenderScanHandlers,
   resolveEpisodeOriginalMediaPath,
+  resolveEpisodeVocalsStemPath,
+  resolveEpisodeScanMediaSource,
   mergeScannedSegmentsSafely,
 };

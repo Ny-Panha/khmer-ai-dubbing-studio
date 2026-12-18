@@ -25,7 +25,7 @@ const ACTIVE_STATUSES = new Set([
   JOB_STATUS.RECOVERING,
 ]);
 
-const DEFAULT_MAX_CONCURRENCY = 2;
+const DEFAULT_MAX_CONCURRENCY = 3;
 const MAX_CONFIGURABLE_CONCURRENCY = 4;
 
 /**
@@ -146,6 +146,8 @@ class ProductionJobQueue {
     this.activeEpisodeLocks = new Map();
     this.activeExecutions = new Set();
     this.retryTimers = new Map();
+    this.pendingFlushTimers = new Map();
+    this.lastFlushAt = new Map();
     this.workerHandler = null;
     this.baseUploadsDir = options.baseUploadsDir || CANONICAL_UPLOADS_DIR;
     
@@ -582,6 +584,36 @@ class ProductionJobQueue {
     return null;
   }
 
+  _flushJobToDiskSync(job) {
+    if (!job || !job.jobId) return;
+    const prevTimer = this.pendingFlushTimers?.get(job.jobId);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      this.pendingFlushTimers.delete(job.jobId);
+    }
+    try {
+      const filePath = getJobFilePath(job.seriesId, job.episodeId, job.jobId, this.baseUploadsDir);
+      atomicWriteJson(filePath, job);
+      if (this.lastFlushAt) this.lastFlushAt.set(job.jobId, Date.now());
+    } catch (err) {
+      console.warn(`[ProductionJobQueue] Failed to flush atomic update for ${job.jobId}:`, err.message);
+    }
+  }
+
+  _scheduleJobFlush(job, delayMs = 300) {
+    if (!job || !job.jobId) return;
+    if (this.pendingFlushTimers?.has(job.jobId)) return;
+    const timer = setTimeout(() => {
+      this.pendingFlushTimers?.delete(job.jobId);
+      const current = this.inMemoryJobs.get(job.jobId);
+      if (current) {
+        this._flushJobToDiskSync(current);
+      }
+    }, delayMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.pendingFlushTimers?.set(job.jobId, timer);
+  }
+
   /**
    * Updates job fields in memory and writes atomically to disk.
    */
@@ -662,12 +694,18 @@ class ProductionJobQueue {
       }
     }
 
-    // Write to disk atomically
-    try {
-      const filePath = getJobFilePath(job.seriesId, job.episodeId, jobId, this.baseUploadsDir);
-      atomicWriteJson(filePath, job);
-    } catch (err) {
-      console.warn(`[ProductionJobQueue] Failed to flush atomic update for ${jobId}:`, err.message);
+    const isProgressOnlyUpdate =
+      previousStatus === targetStatus &&
+      targetStatus === JOB_STATUS.RUNNING &&
+      !Object.prototype.hasOwnProperty.call(cleanUpdates, 'finalResult') &&
+      !Object.prototype.hasOwnProperty.call(cleanUpdates, 'error') &&
+      !Object.prototype.hasOwnProperty.call(cleanUpdates, 'retryPolicy') &&
+      !Object.prototype.hasOwnProperty.call(cleanUpdates, 'chunks');
+
+    if (isProgressOnlyUpdate && (Date.now() - (this.lastFlushAt?.get(jobId) || 0)) < 1500) {
+      this._scheduleJobFlush(job, 300);
+    } else {
+      this._flushJobToDiskSync(job);
     }
 
     this.events.emit('job_change', { action: 'update', job });
@@ -1282,6 +1320,15 @@ class ProductionJobQueue {
         try { clearTimeout(t); } catch (_) {}
       }
       this.retryTimers.clear();
+    }
+    if (this.pendingFlushTimers) {
+      for (const t of this.pendingFlushTimers.values()) {
+        try { clearTimeout(t); } catch (_) {}
+      }
+      this.pendingFlushTimers.clear();
+    }
+    if (this.lastFlushAt) {
+      this.lastFlushAt.clear();
     }
     this.workerHandler = null;
     this.maxConcurrency = DEFAULT_MAX_CONCURRENCY;

@@ -539,7 +539,7 @@ function getReferralStatsForUser(userId) {
 }
 
 function isBlockingStatus(status) {
-  return status === 'pending' || status === 'approved';
+  return status === 'pending' || status === 'approving' || status === 'approved';
 }
 
 function findDuplicateTransaction({ transactionId = null, imageHash = null, fileUniqueId = null } = {}) {
@@ -693,6 +693,36 @@ function updatePayment(id, updates = {}) {
   return db.payments[paymentId];
 }
 
+function claimPendingPayment(id, { targetStatus = 'approving', ...updates } = {}) {
+  const paymentId = String(id || '').trim();
+  if (!paymentId) {
+    return { ok: false, reason: 'invalid_payment_id', payment: null };
+  }
+  const existing = getPayment(paymentId);
+  if (!existing) {
+    return { ok: false, reason: 'not_found', payment: null };
+  }
+  if (existing.status === 'approved') {
+    return { ok: false, reason: 'already_approved', payment: existing };
+  }
+  if (existing.status === 'approving') {
+    return { ok: false, reason: 'already_processing', payment: existing };
+  }
+  if (existing.status !== 'pending') {
+    return { ok: false, reason: 'invalid_payment_state', payment: existing };
+  }
+  const updated = updatePayment(paymentId, { ...updates, status: targetStatus });
+  return { ok: Boolean(updated), reason: updated ? null : 'not_found', payment: updated };
+}
+
+function releasePendingPaymentClaim(id) {
+  const paymentId = String(id || '').trim();
+  if (!paymentId) return null;
+  const existing = getPayment(paymentId);
+  if (!existing || existing.status !== 'approving') return existing || null;
+  return updatePayment(paymentId, { status: 'pending' });
+}
+
 function recordVerifiedTransaction({ paymentId, userId, transactionId = null, imageHash = null, fileUniqueId = null, provider = 'manual' } = {}) {
   const db = readDB();
   const normTrx = normalizeTransactionId(transactionId);
@@ -752,7 +782,7 @@ function isSlipUsed(fileUniqueId) {
 function hasPendingPayment(userId) {
   const db = readDB();
   const payments = Object.values(db.payments);
-  return payments.some(p => String(p.userId) === String(userId) && p.status === 'pending');
+  return payments.some(p => String(p.userId) === String(userId) && (p.status === 'pending' || p.status === 'approving'));
 }
 
 function getSelectedPlan(userId) {
@@ -1005,6 +1035,8 @@ module.exports = {
   savePendingPayment,
   getPayment,
   updatePayment,
+  claimPendingPayment,
+  releasePendingPaymentClaim,
   recordVerifiedTransaction,
   isSlipUsed,
   hasPendingPayment,

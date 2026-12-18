@@ -1,4 +1,3 @@
-const fs = require('fs');
 const { createSmartGenAIClient, extractAllGeminiKeys } = require('../geminiKeyManager');
 const { DUBBING_CASCADE_MODELS, isUsableDubbingModel } = require('../geminiModelCatalog');
 const { geminiQuotaTracker } = require('../geminiQuotaTracker');
@@ -17,7 +16,7 @@ const {
   reconcileTimelineEvidence,
 } = require('./stages/stage5_reconcileTimelineEvidence');
 const { runChunkedDubbingPipeline } = require('./chunkOrchestrator');
-const { updateJob } = require('./jobManager');
+const { updateJob, getJob } = require('./jobManager');
 const { isNonChineseAsrHallucination } = require('../../utils/translationQuality');
 const {
   saveVerifiedChineseSrtCheckpoint,
@@ -76,7 +75,10 @@ async function runDubbingPipeline({
   forceFreshScan = undefined,
   ocrMode = null,
   ocrOnly = false,
+  ocrRegion = null,
+  ocrZone = null,
   translationProvider = 'auto',
+  mediaAnalysis: prefetchedMediaAnalysis = null,
   signal = null,
   onProgress = null,
 }) {
@@ -143,11 +145,35 @@ async function runDubbingPipeline({
 
   checkAbort();
 
-  // Stage 2: Analyze Source Media
-  report('analyzeSourceMedia', 20, 'កំពុងវិភាគ Duration, Resolution និងកម្រិតសំឡេងដើម (FFprobe)...');
-  const mediaAnalysis = await analyzeSourceMedia({
-    videoPath: ingestResult.videoPath,
-  });
+  // Stage 2: Analyze Source Media (reuse prefetched FFprobe metadata from jobRoutes when valid)
+  const jobMeta = (!prefetchedMediaAnalysis && jobId)
+    ? getJob(jobId, seriesId, episodeId)?.config?.mediaMetadata
+    : null;
+  const cachedProbe = prefetchedMediaAnalysis || jobMeta || null;
+  let mediaAnalysis;
+  if (cachedProbe && Number(cachedProbe.durationSec) > 0 && Number(cachedProbe.width) > 0 && Number(cachedProbe.height) > 0) {
+    const w = parseInt(cachedProbe.width, 10) || 1920;
+    const h = parseInt(cachedProbe.height, 10) || 1080;
+    mediaAnalysis = {
+      videoPath: ingestResult.videoPath,
+      durationSec: parseFloat(Number(cachedProbe.durationSec).toFixed(2)),
+      fps: parseFloat(cachedProbe.fps) || 30,
+      width: w,
+      height: h,
+      aspectRatio: w >= h ? `${(w / h).toFixed(2)}:1` : `1:${(h / w).toFixed(2)}`,
+      hasAudio: cachedProbe.hasAudio !== false,
+      audioSampleRate: cachedProbe.audioSampleRate || 44100,
+      audioChannels: cachedProbe.audioChannels || 2,
+      analyzedAt: Date.now(),
+      reusedPrefetch: true,
+    };
+    report('analyzeSourceMedia', 20, `ប្រើប្រាស់ទិន្នន័យ FFprobe ពី Job (${mediaAnalysis.durationSec}s, ${w}x${h})...`);
+  } else {
+    report('analyzeSourceMedia', 20, 'កំពុងវិភាគ Duration, Resolution និងកម្រិតសំឡេងដើម (FFprobe)...');
+    mediaAnalysis = await analyzeSourceMedia({
+      videoPath: ingestResult.videoPath,
+    });
+  }
   const durationSec = mediaAnalysis.durationSec;
 
   checkAbort();
@@ -185,6 +211,7 @@ async function runDubbingPipeline({
       forceFreshScan: shouldForceScan,
       ocrMode,
       ocrOnly: isOcrOnly,
+      ocrRegion: ocrRegion || ocrZone || null,
       translationProvider,
       videoWidth: mediaAnalysis?.width || null,
       videoHeight: mediaAnalysis?.height || null,
@@ -218,6 +245,7 @@ async function runDubbingPipeline({
     generationMode: isOcrOnly ? 'ocr_only' : effectivePipelineMode,
     ocrMode: resolvedOcrMode,
     ocrOnly: isOcrOnly,
+    ocrRegion: ocrRegion || ocrZone || null,
     seriesId: ingestResult.seriesId,
     episodeId: ingestResult.episodeId,
     videoWidth: mediaAnalysis?.width || null,

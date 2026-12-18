@@ -19,6 +19,8 @@ export const VOICE_MAX_EPISODE_CONCURRENCY = 6;
 export const VOICE_CONCURRENCY_STORAGE_KEY = 'dragondub_voice_episode_concurrency';
 export const VOICE_RATE_LIMIT_PAUSE_MS = 30000;
 export const AUTOFIT_BATCH_EPISODE_CONCURRENCY = 3;
+export const TRANSLATE_BATCH_EPISODE_CONCURRENCY = 2;
+export const TRANSLATE_MAX_EPISODE_CONCURRENCY = 4;
 
 export function normalizeVoiceConcurrencyOption(value) {
   const parsed = Number(value);
@@ -55,6 +57,15 @@ export function writePersistedVoiceConcurrency(value, storage = null) {
 
 export function resolveEpisodeConcurrency(stepType, options = {}) {
   const requested = options?.episodeConcurrency;
+  if (stepType === 'translate') {
+    if (requested === undefined || requested === null || requested === '') {
+      return TRANSLATE_BATCH_EPISODE_CONCURRENCY;
+    }
+    const parsed = Number(requested);
+    return Number.isFinite(parsed)
+      ? Math.max(1, Math.min(TRANSLATE_MAX_EPISODE_CONCURRENCY, Math.floor(parsed)))
+      : TRANSLATE_BATCH_EPISODE_CONCURRENCY;
+  }
   if (stepType === 'autofit') {
     if (requested === undefined || requested === null || requested === '') {
       return AUTOFIT_BATCH_EPISODE_CONCURRENCY;

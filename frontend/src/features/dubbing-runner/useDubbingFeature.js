@@ -22,6 +22,7 @@ const DEFAULT_RUNNER_STATES = {
  */
 export function useDubbingFeature(episodes = [], activeSeries = null, options = null) {
   const separationPreset = options?.separationPreset || null;
+  const cleanBgmMode = options?.cleanBgmMode || null;
   const context = useDubbingRunnerContext();
   const safeContext = context || {};
   const warnMissingProvider = (fnName) => () => {
@@ -36,8 +37,8 @@ export function useDubbingFeature(episodes = [], activeSeries = null, options = 
 
   const stats = useMemo(() => {
     const epList = Array.isArray(episodes) ? episodes : (activeSeries?.episodes || []);
-    return computeBatchSidebarStats(epList, { separationPreset });
-  }, [episodes, activeSeries?.episodes, separationPreset]);
+    return computeBatchSidebarStats(epList, { separationPreset, cleanBgmMode });
+  }, [episodes, activeSeries?.episodes, separationPreset, cleanBgmMode]);
 
   const {
     runnerStates = DEFAULT_RUNNER_STATES,

@@ -1,19 +1,16 @@
 import { useCallback } from 'react';
 import { useGeminiQuotaMonitor } from '../../../hooks/useGeminiQuotaMonitor';
-import { useSharedJobQueue } from '../../../context/jobQueueStore';
 import { EMPTY_EPISODES, firstTruthy } from './geminiRouteBatchHelpers';
 import {
-  useSeriesScopedBatchState,
   useStudioConfirmDialog,
   useBatchSetupPreferences,
-  useBatchOriginRefs,
 } from './useSeriesScopedBatchState';
 import { useEpisodeQueueView } from './useEpisodeQueueView';
-import { useBatchQueueSync } from './useBatchQueueSync';
 import { useBatchTranslateAndRepair } from './useBatchTranslateAndRepair';
 import { useBatchTtsRunner } from './useBatchTtsRunner';
 import { useBatchDemucsRunner } from './useBatchDemucsRunner';
 import { useBatchPipelineActions } from './useBatchPipelineActions';
+import { useBatchGenderScan } from './useBatchGenderScan';
 
 const EMPTY_VOICE_SETTINGS = {};
 const EMPTY_JOBS = [];
@@ -33,30 +30,25 @@ export function useGeminiRouteController(props) {
     activeEpisode,
     seriesId,
     episodeId,
-    onRefreshSeries,
     onPatchEpisode,
-    onRefreshEpisode,
     apiKey,
     voiceSettings,
     currentAspectRatio,
+    batchFields,
+    batchSetters,
+    refs,
+    refreshSeriesIfOriginActive,
+    refreshEpisodeIfOriginActive,
+    activeJobs = EMPTY_JOBS,
+    quotaNowMs,
   } = props;
 
   const episodes = activeSeries && Array.isArray(activeSeries.episodes) ? activeSeries.episodes : EMPTY_EPISODES;
   const currentSeriesId = firstTruthy(activeSeries && activeSeries.id, seriesId);
-  const seriesBucketKey = currentSeriesId ? String(currentSeriesId) : '__default__';
 
-  const [batchFields, batchSetters] = useSeriesScopedBatchState(seriesBucketKey);
   const { confirmDialog, openStudioDialog, closeStudioDialog } = useStudioConfirmDialog(isOpen);
   const setup = useBatchSetupPreferences({ isOpen, activeSeries, activeEpisode });
-  const { refs, refreshSeriesIfOriginActive, refreshEpisodeIfOriginActive } = useBatchOriginRefs({
-    currentSeriesId,
-    onRefreshSeries,
-    onRefreshEpisode,
-  });
 
-  const sharedQueue = useSharedJobQueue();
-  const activeJobs = sharedQueue.jobs || EMPTY_JOBS;
-  const isJobsLoading = Boolean(sharedQueue.isLoading);
   const { keysHealth, isUpdatingQuotaSettings, handleSelectPreferredModel } = useGeminiQuotaMonitor({
     enabled: Boolean(isOpen),
     initialProbe: 'stats',
@@ -80,25 +72,9 @@ export function useGeminiRouteController(props) {
     activeJobs,
     batchFields,
     separationPreset: setup.separationPreset,
+    cleanBgmMode: setup.cleanBgmMode,
     currentAspectRatio,
     voiceSettings: voiceSettings || EMPTY_VOICE_SETTINGS,
-  });
-
-  const { quotaNowMs } = useBatchQueueSync({
-    isOpen,
-    onClose,
-    episodes,
-    currentSeriesId,
-    activeJobs,
-    isJobsLoading,
-    hasActiveTranslateQueue: queueView.hasActiveTranslateQueue,
-    batchFields,
-    batchSetters,
-    refs,
-    onRefreshSeries,
-    onRefreshEpisode,
-    refreshSeriesIfOriginActive,
-    refreshEpisodeIfOriginActive,
   });
 
   const translateRepair = useBatchTranslateAndRepair({
@@ -156,6 +132,18 @@ export function useGeminiRouteController(props) {
     handleBatchDemucsSeparation: demucsRunner.handleBatchDemucsSeparation,
   });
 
+  const poolTotalKeys = resolvePoolTotalKeys(keysHealth);
+
+  const genderScan = useBatchGenderScan({
+    episodes,
+    activeSeries,
+    currentSeriesId,
+    selectedTargetEpisodes: queueView.selectedTargetEpisodes,
+    batchSetters,
+    onPatchEpisode,
+    refreshSeriesIfOriginActive,
+  });
+
   return {
     episodes,
     currentSeriesId,
@@ -169,9 +157,10 @@ export function useGeminiRouteController(props) {
     translateRepair,
     ttsRunner,
     demucsPipeline: { ...demucsRunner, ...pipelineActions },
+    genderScan,
     keysHealth,
     quotaNowMs,
-    poolTotalKeys: resolvePoolTotalKeys(keysHealth),
+    poolTotalKeys,
     handleOpenQuotaConsole,
     quotaProps: {
       keysHealth,

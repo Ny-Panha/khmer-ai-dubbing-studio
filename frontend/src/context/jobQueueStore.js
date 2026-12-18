@@ -16,6 +16,16 @@ export function useSharedJobQueue() {
   return ctx;
 }
 
+const JOB_QUEUE_SNAPSHOT_SYMBOL = Symbol.for('dragondub.JobQueueSnapshot');
+
+export function setLatestJobQueueSnapshot(snapshot) {
+  globalThis[JOB_QUEUE_SNAPSHOT_SYMBOL] = snapshot || null;
+}
+
+export function getLatestJobQueueSnapshot() {
+  return globalThis[JOB_QUEUE_SNAPSHOT_SYMBOL] || null;
+}
+
 export function useOptionalSharedJobQueue() {
   return useContext(JobQueueContext);
 }

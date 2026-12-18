@@ -235,7 +235,7 @@ test("VoiceBank canonicalizes rate/pitch keys and falls back to +0Hz on pitch mi
     VOICE_BANK_MIRROR_CONCURRENCY,
     getEpisodeVoiceBankMirrorStatus,
   } = require("../services/ttsService");
-  assert.equal(VOICE_BANK_MIRROR_CONCURRENCY, 4);
+  assert.equal(VOICE_BANK_MIRROR_CONCURRENCY, 2);
   assert.equal(
     computePhraseKey("សុំទោស", "km-KH-SreymomNeural", "default", "default"),
     computePhraseKey("សុំទោស", "km-KH-SreymomNeural", "+0%", "+0Hz")

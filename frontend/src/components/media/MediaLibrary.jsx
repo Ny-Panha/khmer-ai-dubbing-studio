@@ -13,23 +13,6 @@ import ScriptReviewTab from './ScriptReviewTab';
 import EpisodesTab from './EpisodesTab';
 import './MediaLibrary.css';
 
-const RECAP_PRESETS = [
-  {
-    id: 'story_recap',
-    title: 'សម្រាយសាច់រឿងកុន (Story Narration / Recap)',
-    sub: 'និទានដំណើររឿងរស់រវើក ចរិតតួអង្គ & បែប TikTok / Reels (ពេញមួយរឿង 100+ ឃ្លា)',
-    icon: Sparkles,
-    prompt: 'សម្រាយសាច់រឿងវីដេអូនេះជាភាសាខ្មែរបែបកុនរស់រវើក មានការពិពណ៌នាសាច់រឿង ចរិតតួអង្គ ឈុតឆាកទាក់ទាញ និងភាពរំភើបជក់ចិត្ត (បែប TikTok / Reels) ពេញមួយវីដេអូតាំងពីដើមដល់ចប់។',
-  },
-  {
-    id: 'fast_recap',
-    title: 'សង្ខេបដំណើររឿងរហ័ស (Fast-Paced Action Recap)',
-    sub: 'សង្ខេបព្រឹត្តិការណ៍សំខាន់ៗលឿនៗ ខ្លីខ្លឹម មិនទុកពេលទំនេរយូរ (បែប TikTok វីដេអូខ្លី)',
-    icon: Film,
-    prompt: 'សង្ខេបដំណើររឿងវីដេអូនេះជាភាសាខ្មែររហ័សខ្លីខ្លឹម ផ្តោតលើចំណុចសំខាន់ៗនៃសាច់រឿង និងឈុតឆាកក្តៅគគុកដោយគ្មានចន្លោះស្ងាត់យូរឡើយ។',
-  },
-];
-
 const EMPTY_SEGMENTS = Object.freeze([]);
 
 function MediaLibrary({
@@ -73,6 +56,7 @@ function MediaLibrary({
   seriesId = null,
   episodeId = null,
   seriesGlossary = null,
+  onSaveGlossaryRelationships = null,
   onSwitchSeries = null,
   onSwitchEpisode = null,
   onCreateEpisode = null,
@@ -463,6 +447,7 @@ function MediaLibrary({
           seriesId={seriesId}
           episodeId={episodeId}
           seriesGlossary={seriesGlossary}
+          onSaveGlossaryRelationships={onSaveGlossaryRelationships}
           onSwitchSeries={onSwitchSeries}
           onSwitchEpisode={onSwitchEpisode}
           onCreateEpisode={onCreateEpisode}
@@ -507,7 +492,6 @@ function MediaLibrary({
           setDubbingMode={setDubbingMode}
           recapStyle={recapStyle}
           setRecapStyle={setRecapStyle}
-          RECAP_PRESETS={RECAP_PRESETS}
           promptInput={promptInput}
           setPromptInput={setPromptInput}
           handleTriggerScript={handleTriggerScript}
@@ -537,6 +521,7 @@ function MediaLibrary({
           seriesId={seriesId}
           episodeId={episodeId}
           apiKey={apiKey}
+          seriesGlossary={seriesGlossary}
           onRefreshSeries={onRefreshSeries}
           onApplyGenderScanSegments={onApplyGenderScanSegments}
           onToggleSegmentGender={onToggleSegmentGender}

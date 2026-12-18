@@ -70,7 +70,7 @@ function clampInt(value, min, max, fallback) {
 
 function sanitizeQuotaErrorMsg(msg) {
   return String(msg || '')
-    .replace(/key=[a-zA-Z0-9_\-]+/gi, 'key=[REDACTED]')
+    .replace(/key=[a-zA-Z0-9_-]+/gi, 'key=[REDACTED]')
     .replace(/You exceeded your current quota, please check your plan and billing details\.?\s*/gi, '')
     .replace(/For more information on this error, head to:\s*https?:\/\/\S+\s*/gi, '')
     .replace(/To monitor your current usage, head to:\s*https?:\/\/\S+\s*/gi, '')

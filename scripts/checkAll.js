@@ -54,6 +54,7 @@ const CORE_TEST_FILES = [
   'backend/tests/batch_stage_selection_and_redo.test.js',
   'backend/tests/fill_missing_script_merge_and_dedup.test.js',
   'backend/tests/cross_series_audio_isolation.test.js',
+  'backend/tests/scoped_export_burn_subtitles.test.js',
   'frontend/src/utils/audioSyncUtils.test.js',
   'frontend/src/utils/segmentAudioPool.test.js',
   'frontend/src/utils/videoPreloadUtils.test.js',

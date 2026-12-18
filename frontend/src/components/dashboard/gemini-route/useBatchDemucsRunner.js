@@ -1,5 +1,7 @@
 import { subscribeToStepProgress } from '../../../services/stepProgressStream';
+import { fetchInteractiveApi } from '../../../services/api/client';
 import { hasEpisodeVideo, checkEpisodeHasDemucsReady } from '../geminiRouteHelpers';
+import { sortEpisodesNumerically } from '../../../features/gemini-route/utils/batchStageSelection';
 import { firstTruthy } from './geminiRouteBatchHelpers';
 import {
   hydrateModalEpisodeIfSummary,
@@ -70,7 +72,7 @@ export function useBatchDemucsRunner({
       }
       const hydratedKillEp = await hydrateModalEpisodeIfSummary(targetSeriesId, activeEp, { needVideo: true });
       const videoRef = resolveEpisodeVideoRef(hydratedKillEp, activeEp.id);
-      const response = await fetch('/api/audio/separate-kill', {
+      const response = await fetchInteractiveApi('/api/audio/separate-kill', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ videoPath: videoRef, jobId: videoRef, seriesId: targetSeriesId, episodeId: activeEp.id }),
@@ -256,10 +258,13 @@ export function useBatchDemucsRunner({
   };
 
   const resolveDemucsTargetList = async (episodesOverride, force) => {
+    const effectiveCleanBgmMode = separationPreset === 'fight_sfx' ? 'full' : (cleanBgmMode || null);
     const hasOverride = Array.isArray(episodesOverride) && episodesOverride.length > 0;
     let targetEpisodes = hasOverride ? episodesOverride : episodes.filter((ep) => selectedEpIds.has(ep.id));
     if (targetEpisodes.length === 0) {
-      const unDemucs = episodes.filter((ep) => !checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats));
+      const unDemucs = episodes.filter(
+        (ep) => !checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset, effectiveCleanBgmMode)
+      );
       targetEpisodes = unDemucs.length > 0 ? unDemucs : episodes;
       if (targetEpisodes.length > 0) setSelectedEpIds(new Set(targetEpisodes.map((e) => e.id)));
     }
@@ -270,7 +275,9 @@ export function useBatchDemucsRunner({
 
     const episodesToProcess = force
       ? targetEpisodes
-      : targetEpisodes.filter((ep) => !checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats));
+      : targetEpisodes.filter(
+          (ep) => !checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset, effectiveCleanBgmMode)
+        );
     if (episodesToProcess.length === 0) {
       setBatchError(null);
       setBatchInfo(null);
@@ -286,7 +293,7 @@ export function useBatchDemucsRunner({
       return null;
     }
 
-    const episodesWithVideo = episodesToProcess.filter((ep) => hasEpisodeVideo(ep));
+    const episodesWithVideo = sortEpisodesNumerically(episodesToProcess.filter((ep) => hasEpisodeVideo(ep)));
     if (episodesWithVideo.length === 0) {
       await openStudioDialog({
         showCancel: false,

@@ -123,6 +123,8 @@ test('Phase 2B: VoiceSettings normalizes flat legacy keys into 4 canonical group
   };
 
   for (const [label, api] of [['backend', { normalizeVoiceSettings, toCanonicalVoiceSettings, getCanonicalBgVolume, getCanonicalKhmerVolume }], ['frontend', fe]]) {
+    assert.equal(api.getCanonicalBgVolume({}), 0.15, `${label}: missing bgVolume defaults to 15%`);
+    assert.equal(api.normalizeVoiceSettings({}).audioMix.bgVolume, 0.15, `${label}: normalized missing bgVolume defaults to 15%`);
     assert.equal(api.getCanonicalBgVolume({ bgDuckVolume: 0.22 }), 0.22, `${label}: bgDuckVolume fallback`);
     assert.equal(api.getCanonicalBgVolume({ duckingVolume: 0.35 }), 0.35, `${label}: duckingVolume fallback`);
     assert.equal(api.getCanonicalBgVolume({ audioMix: { bgVolume: 0.28 }, duckingVolume: 0.9 }), 0.28, `${label}: audioMix.bgVolume priority`);
@@ -264,4 +266,25 @@ test('Phase 2B: Legacy series.json read/write round-trip through episodeService 
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
+});
+
+test('Audio Mix: sticky voice settings keep bgVolume/duckingVolume synced across episodes and batch export uses one volume', async () => {
+  const storageUrl = pathToFileURL(path.join(__dirname, '../../frontend/src/utils/projectStorage.js')).href;
+  const { resolveStickyVoiceSettings, STICKY_CUSTOMIZE_SETTING_KEYS } = await import(storageUrl);
+  assert.ok(STICKY_CUSTOMIZE_SETTING_KEYS.includes('bgVolume'), 'bgVolume must be sticky across episode switches');
+  assert.ok(STICKY_CUSTOMIZE_SETTING_KEYS.includes('duckingVolume'), 'duckingVolume must be sticky across episode switches');
+  assert.ok(STICKY_CUSTOMIZE_SETTING_KEYS.includes('khmerVolume'), 'khmerVolume must be sticky across episode switches');
+
+  const switched = resolveStickyVoiceSettings({
+    prevSettings: { bgVolume: 0.4, duckingVolume: 0.4, khmerVolume: 1.0 },
+    savedGlobalSettings: { duckingVolume: 0.15, khmerVolume: 1.5 },
+    episodeVoiceSettings: { bgVolume: 0.4, duckingVolume: 0.4, khmerVolume: 1.0 },
+  });
+  assert.equal(switched.bgVolume, 0.15);
+  assert.equal(switched.duckingVolume, 0.15);
+  assert.equal(switched.khmerVolume, 1.5);
+
+  const { resolveExplicitBatchEpisodeBgVolume } = require('../services/batchExportService');
+  assert.equal(resolveExplicitBatchEpisodeBgVolume(null, 0.15), 0.15, 'Batch export uses batch bgVolume even when episodes have stale settings');
+  assert.equal(resolveExplicitBatchEpisodeBgVolume({ bgVolume: 0.25 }, 0.15), 0.25, 'Explicit API episode override still applies when provided');
 });

@@ -8,6 +8,7 @@ import { splitVideoEpisodesApi, importFullSrtSplitApi } from '../../services/api
 import { formatTimecode } from '../../utils/timestampUtils';
 import { isCorruptedOrMojibakeTitle } from '../../utils/projectStorage';
 import { DubbingStepButton } from '../../features/dubbing-runner';
+import RelationshipPronounMatrix from './RelationshipPronounMatrix';
 
 function formatEpisodeDisplayTitle(title, episodeNumber) {
   if (!title) return `ភាគទី ${episodeNumber} (EP${episodeNumber})`;
@@ -25,6 +26,7 @@ export default function EpisodesTab({
   seriesId = null,
   episodeId = null,
   seriesGlossary = null,
+  onSaveGlossaryRelationships = null,
   onSwitchSeries = null,
   onSwitchEpisode,
   onCreateEpisode,
@@ -265,6 +267,9 @@ export default function EpisodesTab({
 
   const episodes = activeSeries?.episodes || [];
   const glossaryChars = seriesGlossary?.characters || activeSeries?.glossary?.characters || [];
+  const glossaryRelationships = Array.isArray(seriesGlossary?.relationships)
+    ? seriesGlossary.relationships
+    : (Array.isArray(activeSeries?.glossary?.relationships) ? activeSeries.glossary.relationships : []);
 
   const handleStartRenameEpisode = (ep) => {
     setEditingTitleId(ep.id);
@@ -462,9 +467,10 @@ export default function EpisodesTab({
         )}
       </div>
 
-      {/* 2. Series Glossary & Character Consistency (Requirement 5) */}
-      {glossaryChars.length > 0 && (
+      {/* 2. Character Memory (ក្ដីចងចាំតួអង្គ) & Relationship / Pronoun Matrix */}
+      {activeSeries && (
         <div
+          data-testid="character-memory-card"
           style={{
             background: 'var(--bg-secondary-panel)',
             border: '1px solid var(--border-subtle)',
@@ -474,6 +480,7 @@ export default function EpisodesTab({
         >
           <button
             type="button"
+            data-testid="btn-toggle-character-memory"
             onClick={() => setIsGlossaryExpanded((prev) => !prev)}
             style={{
               width: '100%',
@@ -486,52 +493,62 @@ export default function EpisodesTab({
               cursor: 'pointer',
               color: 'var(--primary-accent)',
             }}
-            title="បង្ហាញ ឬលាក់បញ្ជីតួអង្គក្នុងរឿង"
+            title="បង្ហាញ ឬលាក់ ក្ដីចងចាំតួអង្គ និង ទំនាក់ទំនង & សព្វនាម"
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
               <BookOpen size={13} color="var(--primary-accent)" />
-              <span style={{ fontSize: '0.72rem', fontWeight: 700, letterSpacing: '0.02em' }}>
-                តួអង្គក្នុងរឿង ({glossaryChars.length})
+              <span style={{ fontSize: '0.72rem', fontWeight: 700, letterSpacing: '0.02em', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                ក្ដីចងចាំតួអង្គ ({glossaryChars.length}) · សព្វនាម ({glossaryRelationships.length})
               </span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: '0.68rem', color: 'var(--text-dim)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: '0.68rem', color: 'var(--text-dim)', flexShrink: 0 }}>
               <span>{isGlossaryExpanded ? 'បង្រួម' : 'មើល'}</span>
               {isGlossaryExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             </div>
           </button>
 
           {isGlossaryExpanded && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--border-subtle)' }}>
-              {glossaryChars.map((ch, idx) => (
-                <span
-                  key={ch.name || idx}
-                  style={{
-                    fontSize: '0.68rem',
-                    padding: '2px 7px',
-                    borderRadius: 4,
-                    background: 'var(--bg-elevated-panel)',
-                    border: '1px solid var(--border-subtle)',
-                    color: 'var(--text-primary)',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 4,
-                  }}
-                >
-                  <strong>{ch.name}</strong>
-                  {ch.khmerName && ch.khmerName !== ch.name && (
-                    <span style={{ color: 'var(--primary-accent)' }}>→ {ch.khmerName}</span>
-                  )}
-                  {(() => {
-                    const g = String(ch.gender || '').toLowerCase();
-                    const isFemale = g === 'female' || (ch.voiceId && ch.voiceId.includes('Sreymom')) || (ch.name && /ស្រី|នាង|យាយ|ម៉ែ|កញ្ញា|ជំទាវ/i.test(ch.name));
-                    return (
-                      <span style={{ fontSize: '0.62rem', color: isFemale ? '#f472b6' : '#60a5fa' }}>
-                        ({isFemale ? 'ស្រី' : 'ប្រុស'})
-                      </span>
-                    );
-                  })()}
-                </span>
-              ))}
+            <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--border-subtle)' }}>
+              {glossaryChars.length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {glossaryChars.map((ch, idx) => (
+                    <span
+                      key={ch.name || idx}
+                      style={{
+                        fontSize: '0.68rem',
+                        padding: '2px 7px',
+                        borderRadius: 4,
+                        background: 'var(--bg-elevated-panel)',
+                        border: '1px solid var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                      }}
+                    >
+                      <strong>{ch.name}</strong>
+                      {ch.khmerName && ch.khmerName !== ch.name && (
+                        <span style={{ color: 'var(--primary-accent)' }}>→ {ch.khmerName}</span>
+                      )}
+                      {(() => {
+                        const g = String(ch.gender || '').toLowerCase();
+                        const isFemale = g === 'female' || (ch.voiceId && ch.voiceId.includes('Sreymom')) || (ch.name && /ស្រី|នាង|យាយ|ម៉ែ|កញ្ញា|ជំទាវ/i.test(ch.name));
+                        return (
+                          <span style={{ fontSize: '0.62rem', color: isFemale ? '#f472b6' : '#60a5fa' }}>
+                            ({isFemale ? 'ស្រី' : 'ប្រុស'})
+                          </span>
+                        );
+                      })()}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <RelationshipPronounMatrix
+                relationships={glossaryRelationships}
+                characters={glossaryChars}
+                onSaveRelationships={onSaveGlossaryRelationships}
+              />
             </div>
           )}
         </div>
@@ -811,7 +828,7 @@ export default function EpisodesTab({
                   onClick={(e) => {
                     e.stopPropagation();
                     if (window.confirm(`តើអ្នកប្រាកដជាចង់លុប ${ep.title} នេះមែនទេ?`)) {
-                      onDeleteEpisode && onDeleteEpisode(ep.id);
+                      onDeleteEpisode?.(ep.id);
                     }
                   }}
                   className="btn-danger-ghost"

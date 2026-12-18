@@ -815,3 +815,62 @@ test('downloadTelegramPhotoBuffer falls back to Node IPv4 http and bot.getFileSt
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('claimPendingPayment atomic state guard, Bakong amount validation, and partial kick handling', async () => {
+  const { verifyBakongPaidAmount } = require('./paymentVerification');
+  const { kickAndUnbanExpiredUser } = require('./expiry');
+  const ctx = makeTempDb();
+  try {
+    const { db } = ctx;
+    db.savePendingPayment({
+      id: 'pay_claim_1',
+      userId: '5001',
+      planId: '3m',
+      planDays: 90,
+      planPriceUsd: '2.50',
+      transactionId: 'TRXCLAIM1'
+    });
+
+    const firstClaim = db.claimPendingPayment('pay_claim_1', { targetStatus: 'approving', approvedBy: 'admin1' });
+    assert.equal(firstClaim.ok, true);
+    assert.equal(firstClaim.payment.status, 'approving');
+
+    // Concurrent second claim or reject while approving must fail
+    const secondClaim = db.claimPendingPayment('pay_claim_1', { targetStatus: 'approving' });
+    assert.equal(secondClaim.ok, false);
+    assert.equal(secondClaim.reason, 'already_processing');
+    assert.equal(db.findDuplicateTransaction({ transactionId: 'TRXCLAIM1' }).duplicate, true);
+
+    // Release returns status to pending; rejecting after approval is blocked
+    db.releasePendingPaymentClaim('pay_claim_1');
+    assert.equal(db.getPayment('pay_claim_1').status, 'pending');
+    db.updatePayment('pay_claim_1', { status: 'approved' });
+    const rejectApproved = db.claimPendingPayment('pay_claim_1', { targetStatus: 'rejected' });
+    assert.equal(rejectApproved.ok, false);
+    assert.equal(rejectApproved.reason, 'already_approved');
+
+    // Bakong amount/currency guard
+    assert.equal(verifyBakongPaidAmount({ paidAmount: 2.5, paidCurrency: 'USD', expectedUsd: '2.50' }).valid, true);
+    assert.equal(verifyBakongPaidAmount({ paidAmount: 1.0, paidCurrency: 'USD', expectedUsd: '2.50' }).valid, false);
+    assert.equal(verifyBakongPaidAmount({ paidAmount: 10000, paidCurrency: 'KHR', expectedUsd: '2.50' }).valid, true);
+    assert.equal(verifyBakongPaidAmount({ paidAmount: 4000, paidCurrency: 'KHR', expectedUsd: '2.50' }).valid, false);
+
+    // Partial kick failure (ban succeeds, unban throws) still reports kicked: true
+    const partialKick = await kickAndUnbanExpiredUser({
+      vipChannelId: '-100123',
+      userId: '5001',
+      unbanDelayMs: 0,
+      sleep: async () => {},
+      logger: { log: () => {}, warn: () => {} },
+      bot: {
+        banChatMember: async () => {},
+        unbanChatMember: async () => { throw new Error('unban timeout'); }
+      }
+    });
+    assert.equal(partialKick.kicked, true);
+    assert.equal(partialKick.unbanned, false);
+    assert.match(partialKick.error, /unban timeout/);
+  } finally {
+    ctx.cleanup();
+  }
+});

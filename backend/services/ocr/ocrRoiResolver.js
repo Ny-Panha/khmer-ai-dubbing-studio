@@ -135,7 +135,7 @@ function resolveUnitAxisBounds(raw, minKeys, maxKeys, sizeKeys, minSpan) {
 }
 
 function normalizeCustomOcrRegion(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.enabled !== true) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.enabled === false) {
     return null;
   }
   const yBounds = resolveUnitAxisBounds(raw, ['ymin', 'yMin', 'roiYMin', 'top', 'y'], ['ymax', 'yMax', 'roiYMax', 'bottom'], ['height', 'h'], 0.02);
@@ -307,7 +307,7 @@ function buildFfmpegRoiCropFilter(roi) {
 function findFirstCustomOcrRegion(containers) {
   for (const container of containers) {
     if (!container || typeof container !== 'object') continue;
-    const custom = normalizeCustomOcrRegion(container.ocrRegion);
+    const custom = normalizeCustomOcrRegion(container.ocrRegion || container.ocrZone);
     if (custom) return custom;
   }
   return null;

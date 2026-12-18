@@ -49,6 +49,39 @@ export const STAGE_TO_RUNNER_STEP = Object.freeze({
 export const VALID_STATUS_FILTERS = new Set(['all', 'todo', 'done', 'ocr_ready']);
 
 /**
+ * Extract a stable numeric sort key for an episode so queues and selections always
+ * progress strictly in numerical order (EP1, EP2, ..., EP10, ..., EP32, ..., EP150).
+ */
+export function getEpisodeSortNumber(ep, fallbackIndex = Number.MAX_SAFE_INTEGER) {
+  if (!ep) return fallbackIndex;
+  const direct = Number(ep.episodeNumber);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+  const fromId = String(ep.id || '').match(/(\d+)/);
+  if (fromId) {
+    const parsed = Number(fromId[1]);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const fromTitle = String(ep.displayTitle || ep.title || '').match(/(\d+)/);
+  if (fromTitle) {
+    const parsed = Number(fromTitle[1]);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallbackIndex;
+}
+
+/**
+ * Return a new array of episodes sorted numerically (stable on ties).
+ */
+export function sortEpisodesNumerically(episodes = []) {
+  const list = Array.isArray(episodes) ? episodes : [];
+  if (list.length <= 1) return list.slice();
+  return list
+    .map((ep, idx) => ({ ep, idx, num: getEpisodeSortNumber(ep, Number.MAX_SAFE_INTEGER) }))
+    .sort((a, b) => (a.num !== b.num ? a.num - b.num : a.idx - b.idx))
+    .map((entry) => entry.ep);
+}
+
+/**
  * Normalize any tab/step alias ('script' -> 'translate', 'voice' -> 'tts', 'bgm' -> 'demucs', etc.)
  * into the canonical Batch Studio cardStageView key.
  */
@@ -155,7 +188,7 @@ export function partitionTranslateFallbackTargets(episodes = []) {
  * Compute uniform counts and ordered ID lists across ALL 5 tabs (including 'all'!).
  */
 export function computeUnifiedStageSummary(episodes = [], stageKey = 'all', ctx = {}) {
-  const safeEpisodes = Array.isArray(episodes) ? episodes : [];
+  const safeEpisodes = sortEpisodesNumerically(episodes);
   const stage = normalizeBatchStageKey(stageKey);
   const allIds = [];
   const doneIds = [];
@@ -243,7 +276,7 @@ export function filterUnifiedVisibleEpisodes(
   episodes = [],
   { stageKey = 'all', statusFilter = 'all', episodeFilterMode = 'all', ctx = {} } = {}
 ) {
-  const safeEpisodes = Array.isArray(episodes) ? episodes : [];
+  const safeEpisodes = sortEpisodesNumerically(episodes);
   const stage = normalizeBatchStageKey(stageKey);
   const normalizedFilter = normalizeStageStatusFilter(statusFilter, stage);
   const allEntries = safeEpisodes.map((ep, origIdx) => ({ ep, origIdx }));
@@ -309,16 +342,32 @@ export function buildStageFilterTransition({
   };
 }
 
-function countValidSelectedIds(episodes, currentSelectedIds) {
+function getValidSelectedIdSet(episodes, currentSelectedIds) {
   const safeSelected = currentSelectedIds instanceof Set
     ? currentSelectedIds
     : new Set(currentSelectedIds || []);
   const validEpIdSet = new Set((Array.isArray(episodes) ? episodes : []).map((ep) => ep?.id).filter(Boolean));
-  let count = 0;
+  const result = new Set();
   for (const id of safeSelected) {
-    if (validEpIdSet.has(id)) count += 1;
+    if (validEpIdSet.has(id)) result.add(id);
   }
-  return count;
+  return result;
+}
+
+function setsHaveSameIds(idSet, idList) {
+  if (!Array.isArray(idList) || idSet.size !== idList.length) return false;
+  for (const id of idList) {
+    if (!idSet.has(id)) return false;
+  }
+  return true;
+}
+
+function isSupersetOfNonEmptyIds(idSet, idList) {
+  if (!Array.isArray(idList) || idList.length === 0 || idSet.size < idList.length) return false;
+  for (const id of idList) {
+    if (!idSet.has(id)) return false;
+  }
+  return true;
 }
 
 function resolveNextStageOnTabClick(currentStageKey, targetStageKey, toggleToAllOnSameStage) {
@@ -330,24 +379,40 @@ function resolveNextStageOnTabClick(currentStageKey, targetStageKey, toggleToAll
 
 /**
  * Compute next state when switching between any of the 5 left-sidebar tabs.
- * Preserves an intentional manual non-empty selection when coming from 'all' filter,
- * and avoids landing on 0/N stuck state when switching away from a previous tab's 'todo'/'done' filter
- * (or when nothing was selected yet): selects pending if any exist, otherwise selects all episodes
- * so Redo is immediately accessible on 100%-done tabs like 4. Clean BGM (57/57).
+ * Preserves an intentional manual non-empty subset selection when coming from 'all' filter,
+ * while refreshing selection to the target stage's pending episodes (or all episodes when 100% done)
+ * whenever the previous selection was empty, came from a non-'all' filter, or matched the previous
+ * stage's own bucket selection (e.g. switching from Step 2 Voice's 80 pending EPs to Step 4 Clean BGM's
+ * 118 pending EPs must NOT keep Step 2's subset and skip earlier unfinished Clean BGM episodes).
  */
 export function buildStageTabSwitchTransition(params = {}) {
   const episodes = params.episodes || [];
+  const curStage = normalizeBatchStageKey(params.currentStageKey);
   const nextStage = resolveNextStageOnTabClick(
     params.currentStageKey,
     params.targetStageKey,
     params.toggleToAllOnSameStage !== false
   );
   const previousStatusFilter = params.previousStatusFilter || 'all';
-  const validSelectedCount = countValidSelectedIds(episodes, params.currentSelectedIds);
+  const ctx = params.ctx || {};
+  const validSelectedSet = getValidSelectedIdSet(episodes, params.currentSelectedIds);
+  const validSelectedCount = validSelectedSet.size;
+
+  let matchesPreviousStageBucket = false;
+  if (curStage !== nextStage && validSelectedCount > 0) {
+    const prevSummary = computeUnifiedStageSummary(episodes, curStage, ctx);
+    matchesPreviousStageBucket = Boolean(
+      setsHaveSameIds(validSelectedSet, prevSummary.allIds) ||
+      setsHaveSameIds(validSelectedSet, prevSummary.todoIds) ||
+      setsHaveSameIds(validSelectedSet, prevSummary.doneIds) ||
+      setsHaveSameIds(validSelectedSet, prevSummary.ocrReadyIds) ||
+      isSupersetOfNonEmptyIds(validSelectedSet, prevSummary.todoIds)
+    );
+  }
 
   let nextSelectedIds = null;
-  if (previousStatusFilter !== 'all' || validSelectedCount === 0) {
-    const nextSummary = computeUnifiedStageSummary(episodes, nextStage, params.ctx || {});
+  if (previousStatusFilter !== 'all' || validSelectedCount === 0 || matchesPreviousStageBucket) {
+    const nextSummary = computeUnifiedStageSummary(episodes, nextStage, ctx);
     nextSelectedIds = nextSummary.todoIds.length > 0
       ? new Set(nextSummary.todoIds)
       : new Set(nextSummary.allIds);
@@ -401,7 +466,7 @@ function partitionEpisodesByBucket(episodes, stage, ctx) {
  * 3. When 0 episodes are selected, `canRedo` is false and `redoTargets` is `[]` (no silent fallback to all episodes).
  */
 export function resolveStageActionTargets(params = {}) {
-  const safeEpisodes = Array.isArray(params.episodes) ? params.episodes : [];
+  const safeEpisodes = sortEpisodesNumerically(params.episodes);
   const stage = normalizeBatchStageKey(params.stageKey);
   const ctx = params.ctx || {};
   const selectedSet = params.selectedEpIds instanceof Set

@@ -5,7 +5,10 @@ const {
   stripLogoSettingsFromObject,
   VIDEO_EDIT_SETTING_KEYS,
   normalizeVideoEditSettings,
+  normalizeScopedVideoEditSettings,
+  extractScopedExportSettings,
   areVideoEditSettingsEqual,
+  areScopedVideoEditSettingsEqual,
   readGlobalVideoEditSettings,
   writeGlobalVideoEditSettings,
 } = require('../globalLogoSettingsService');
@@ -65,16 +68,23 @@ function getInheritedVideoEditSettings(seriesId, episodeId = null, options = {})
   const { record: epVe, updatedAt: epAt } = extractDatedSettings(findEpisodeById(series, episodeId)?.videoEditSettings);
 
   if (epVe?.scope === 'episode' && epAt >= folderAt && epAt >= globalAt) {
-    return normalizeVideoEditSettings(epVe);
+    const lowerBase = folderVe && folderAt >= globalAt
+      ? normalizeScopedVideoEditSettings(folderVe, globalVe)
+      : normalizeScopedVideoEditSettings(globalVe);
+    return normalizeScopedVideoEditSettings(epVe, lowerBase);
   }
-  if (folderVe && folderAt >= globalAt) return normalizeVideoEditSettings(folderVe);
-  return normalizeVideoEditSettings(globalVe || epVe);
+  if (folderVe && folderAt >= globalAt) {
+    return normalizeScopedVideoEditSettings(folderVe, globalVe);
+  }
+  return normalizeScopedVideoEditSettings(globalVe || epVe);
 }
 
 function resolvePreviousVideoEdit(ep) {
-  if (ep.videoEditSettings) return normalizeVideoEditSettings(ep.videoEditSettings);
-  if (ep.voiceSettings) return normalizeVideoEditSettings(ep.voiceSettings);
-  return normalizeVideoEditSettings(null);
+  if (ep.videoEditSettings) {
+    return normalizeScopedVideoEditSettings(ep.videoEditSettings, ep.voiceSettings);
+  }
+  if (ep.voiceSettings) return normalizeScopedVideoEditSettings(ep.voiceSettings);
+  return normalizeScopedVideoEditSettings(null);
 }
 
 function invalidateRenderForVideoEdit(ep, updatedAt) {
@@ -92,21 +102,37 @@ function invalidateRenderForVideoEdit(ep, updatedAt) {
 
 function applyVideoEditPatchToEpisode(ep, normalizedEdit, scopeName, updatedAt) {
   if (!ep || typeof ep !== 'object') return false;
-  const changed = !areVideoEditSettingsEqual(resolvePreviousVideoEdit(ep), normalizedEdit);
+  const prevEffective = resolvePreviousVideoEdit(ep);
+  const existingEpExport = extractScopedExportSettings(ep.videoEditSettings || ep.voiceSettings);
+  const incomingExport = extractScopedExportSettings(normalizedEdit);
+  const mergedEdit = {
+    ...normalizeVideoEditSettings(normalizedEdit),
+    ...existingEpExport,
+    ...incomingExport,
+  };
+  const changed = !areScopedVideoEditSettingsEqual(prevEffective, mergedEdit);
 
-  ep.videoEditSettings = { ...normalizedEdit, updatedAt, scope: scopeName };
+  ep.videoEditSettings = { ...mergedEdit, updatedAt, scope: scopeName };
   const baseVoice = ep.voiceSettings && typeof ep.voiceSettings === 'object' && !Array.isArray(ep.voiceSettings)
     ? { ...ep.voiceSettings }
     : {};
   const nextVoice = stripLogoSettingsFromObject(baseVoice);
+  // Clear derived nested groups so normalizeEpisodeForStorage rebuilds them from updated flat keys
+  delete nextVoice.audioMix;
+  delete nextVoice.ttsDefaults;
+  delete nextVoice.exportVideo;
+  delete nextVoice.cleanBgm;
   for (const key of VIDEO_EDIT_SETTING_KEYS) {
-    nextVoice[key] = normalizedEdit[key];
+    nextVoice[key] = mergedEdit[key];
+  }
+  for (const [key, val] of Object.entries({ ...existingEpExport, ...incomingExport })) {
+    nextVoice[key] = val;
   }
   ep.voiceSettings = nextVoice;
 
   const rvMismatch = Boolean(
     ep.renderedVideo &&
-    (!ep.renderedVideo.youtubeTransform || !areVideoEditSettingsEqual(ep.renderedVideo.youtubeTransform, normalizedEdit))
+    (!ep.renderedVideo.youtubeTransform || !areVideoEditSettingsEqual(ep.renderedVideo.youtubeTransform, mergedEdit))
   );
   if (changed || rvMismatch) {
     invalidateRenderForVideoEdit(ep, updatedAt);
@@ -192,10 +218,11 @@ async function applyScopedVideoEditSettings(seriesId, episodeId, settings, optio
     : (['episode', 'folder', 'global'].includes(rawScope) ? rawScope : 'folder');
   const projectsDir = options.projectsDir || getProjectsDir();
   const updatedAt = Math.max(Date.now(), Number(options.updatedAt) || 0);
-  const normalizedEdit = normalizeVideoEditSettings(settings);
-  const scopedRecord = { ...normalizedEdit, updatedAt };
 
   if (scope === 'global') {
+    const existingGlobal = readGlobalVideoEditSettings(options.videoEditStoragePath)?.settings;
+    const normalizedEdit = normalizeScopedVideoEditSettings(settings, existingGlobal);
+    const scopedRecord = { ...normalizedEdit, updatedAt };
     return applyGlobalVideoEditSettings(seriesId, normalizedEdit, scopedRecord, updatedAt, options, projectsDir);
   }
 
@@ -205,12 +232,16 @@ async function applyScopedVideoEditSettings(seriesId, episodeId, settings, optio
 
   const cleanSeries = sanitizeProjectName(seriesId);
   let updatedEpisodeCount = 0;
+  let appliedNormalizedEdit = null;
 
   const savedSeries = await withSeriesMetadataLock(cleanSeries, async () => {
     const freshSeries = await readSeriesManifestAsync(cleanSeries, { projectsDir });
     if (!freshSeries) return false;
 
     if (scope === 'folder') {
+      const normalizedEdit = normalizeScopedVideoEditSettings(settings, freshSeries.videoEditSettings);
+      appliedNormalizedEdit = normalizedEdit;
+      const scopedRecord = { ...normalizedEdit, updatedAt };
       freshSeries.episodes = await Promise.all(
         (freshSeries.episodes || []).map((ep) =>
           readEpisodeFromManifestAsync(cleanSeries, ep, { projectsDir, skipDiskHydration: true, skipNormalize: true })
@@ -229,6 +260,11 @@ async function applyScopedVideoEditSettings(seriesId, episodeId, settings, optio
       skipNormalize: true,
     });
     if (!targetEp) return false;
+    const normalizedEdit = normalizeScopedVideoEditSettings(
+      settings,
+      targetEp.videoEditSettings || targetEp.voiceSettings
+    );
+    appliedNormalizedEdit = normalizedEdit;
     if (applyVideoEditPatchToEpisode(targetEp, normalizedEdit, 'episode', updatedAt)) {
       updatedEpisodeCount++;
     }
@@ -246,7 +282,7 @@ async function applyScopedVideoEditSettings(seriesId, episodeId, settings, optio
   return {
     success: true,
     scope,
-    settings: normalizedEdit,
+    settings: appliedNormalizedEdit,
     updatedAt,
     updatedSeriesIds: [cleanSeries],
     updatedEpisodeCount,

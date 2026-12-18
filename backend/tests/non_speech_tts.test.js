@@ -106,3 +106,116 @@ test('sound-only translation and smart compact review never call Gemini', async 
     assert.equal(result[0].audioOutdated, true);
   }
 });
+
+test('skipTts/skipped_non_speech cues and recovered segments with stale _failed count as DONE (0 missing) in backend and frontend', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const { buildEpisodeSummary, computeEpisodeSegmentAudioState } = require('../services/episode/episodeSummary');
+  const { isSpokenSegment } = require('../routes/audio/audioHelpers');
+
+  const ep = {
+    id: 'ep_66',
+    episodeNumber: 66,
+    scriptData: {
+      segments: [
+        {
+          id: 7,
+          originalChineseText: '我从来没有这样的想法',
+          khmerText: 'អូនមិនដែលគិតបែបនេះទេ។',
+          ttsStatus: 'ready',
+          status: 'audio_ready',
+          audioGenerated: true,
+          audioOutdated: false,
+          audioUrl: '/uploads/projects/p/episodes/ep_66/audio/seg_7.mp3',
+          audioPath: '/tmp/seg_7.mp3',
+          error: 'Audio generation failed to produce valid audio file for segment #7',
+          _failed: true,
+        },
+        {
+          id: 26,
+          originalChineseText: '切',
+          khmerText: 'សំឡេងឧទាន',
+          skipTts: true,
+          ttsStatus: 'skipped_non_speech',
+          status: 'skipped_non_speech',
+          audioUrl: null,
+          audioOutdated: false,
+        },
+        {
+          id: 27,
+          originalChineseText: '片头标题字幕很长的一段文字',
+          khmerText: 'ចំណងជើងបើកឆាក',
+          skipTts: true,
+          ttsStatus: 'skipped_non_speech',
+          status: 'skipped_non_speech',
+          audioUrl: null,
+          audioOutdated: false,
+        },
+      ],
+    },
+  };
+
+  // Backend checks
+  assert.equal(isSpokenSegment(ep.scriptData.segments[1]), false);
+  assert.equal(isSpokenSegment(ep.scriptData.segments[2]), false);
+  const broken = scanEpisodeBrokenSegments(ep);
+  assert.equal(broken.textBrokenCount, 0);
+  assert.equal(broken.voiceBrokenCount, 0);
+  assert.equal(broken.totalBrokenCount, 0);
+
+  const audioState = computeEpisodeSegmentAudioState(ep, ep.scriptData.segments);
+  assert.equal(audioState.totalSpokenCount, 1);
+  assert.equal(audioState.voiceReadyCount, 1);
+  assert.equal(audioState.missingAudioCount, 0);
+  assert.equal(audioState.allSpokenReady, true);
+
+  const summary = buildEpisodeSummary(ep);
+  assert.equal(summary.summaryStats.ar, 1);
+  assert.equal(summary.summaryStats.vm, 0);
+  assert.equal(summary.summaryStats.vb, 0);
+
+  // Frontend parity checks
+  const helperSrc = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/components/dashboard/geminiRouteHelpers.js'), 'utf8');
+  const startReady = helperSrc.indexOf('export function checkEpisodeHasAudioReady(');
+  const endReady = helperSrc.indexOf('export function resolveEpisodeBgmForPreset(', startReady);
+  const startMissing = helperSrc.indexOf('export function getEpisodeMissingAudioCount(');
+  const endMissing = helperSrc.indexOf('export function checkEpisodeHasDemucsReady(', startMissing);
+  const feHelpers = vm.runInNewContext(
+    helperSrc.slice(startReady, endReady).replace('export function', 'function') + '\n' +
+    helperSrc.slice(startMissing, endMissing).replace('export function', 'function') + '\n' +
+    '({ checkEpisodeHasAudioReady, getEpisodeMissingAudioCount });',
+    {
+      shouldSkipNonSpeechTts,
+      scanEpisodeBrokenSegments,
+      getStoredEpisodeSegments: e => e.scriptData?.segments || [],
+      isSummaryEpisode: () => false,
+      readStatVal: () => 0,
+    }
+  );
+  assert.equal(feHelpers.checkEpisodeHasAudioReady(ep), true);
+  assert.equal(feHelpers.getEpisodeMissingAudioCount(ep), 0);
+
+  // Genuinely failed segment must still count as missing
+  const failedEp = {
+    id: 'ep_99',
+    scriptData: {
+      segments: [
+        {
+          id: 1,
+          originalChineseText: '你好',
+          khmerText: 'សួស្តី',
+          ttsStatus: 'error',
+          status: 'tts_error',
+          audioGenerated: false,
+          audioUrl: null,
+          _failed: true,
+        },
+      ],
+    },
+  };
+  assert.equal(buildEpisodeSummary(failedEp).summaryStats.ar, 0);
+  assert.equal(buildEpisodeSummary(failedEp).summaryStats.vm, 1);
+  assert.equal(feHelpers.checkEpisodeHasAudioReady(failedEp), false);
+  assert.equal(feHelpers.getEpisodeMissingAudioCount(failedEp), 1);
+});

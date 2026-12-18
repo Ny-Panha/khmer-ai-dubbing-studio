@@ -55,6 +55,7 @@ export default function AdminMembersTab({
 
   const [addModalMember, setAddModalMember] = useState(null);
   const [addDays, setAddDays] = useState(30);
+  const [addReason, setAddReason] = useState('');
   const [addNote, setAddNote] = useState('');
   const [addNotify, setAddNotify] = useState(true);
   const [submittingAdd, setSubmittingAdd] = useState(false);
@@ -62,6 +63,7 @@ export default function AdminMembersTab({
   const [removeMember, setRemoveMember] = useState(null);
   const [removeMode, setRemoveMode] = useState('revoke');
   const [reduceDays, setReduceDays] = useState(7);
+  const [reduceReason, setReduceReason] = useState('');
   const [kickFromGroup, setKickFromGroup] = useState(false);
   const [removeNotify, setRemoveNotify] = useState(false);
   const [submittingRemove, setSubmittingRemove] = useState(false);
@@ -132,6 +134,7 @@ export default function AdminMembersTab({
         body: JSON.stringify({
           target: addModalMember.userId,
           days: Number(addDays),
+          reason: addReason.trim(),
           note: addNote.trim(),
           notifyUser: addNotify
         })
@@ -159,6 +162,7 @@ export default function AdminMembersTab({
           userId: removeMember.userId,
           mode: removeMode,
           days: removeMode === 'reduce' ? Number(reduceDays) : undefined,
+          reason: removeMode === 'reduce' ? reduceReason.trim() : undefined,
           removePayments: removeMode === 'purge',
           kickFromGroup,
           notifyUser: removeNotify
@@ -447,6 +451,7 @@ export default function AdminMembersTab({
                 setDetailMember(null);
                 setAddModalMember(m);
                 setAddDays(30);
+                setAddReason('');
                 setAddNote(m.note || '');
                 setAddNotify(true);
               }}
@@ -465,6 +470,7 @@ export default function AdminMembersTab({
                   setDetailMember(null);
                   setAddModalMember(m);
                   setAddDays(7);
+                  setAddReason('');
                   setAddNote(m.note || '');
                   setAddNotify(true);
                 }}
@@ -524,6 +530,7 @@ export default function AdminMembersTab({
                   setRemoveMember(m);
                   setRemoveMode('revoke');
                   setReduceDays(7);
+                  setReduceReason('');
                   setKickFromGroup(false);
                   setRemoveNotify(false);
                 }}
@@ -578,6 +585,36 @@ export default function AdminMembersTab({
                 onChange={(e) => setAddDays(e.target.value)}
                 className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] outline-none focus:border-[#E5B84B]"
               />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">មូលហេតុបន្ថែមថ្ងៃ (បង្ហាញក្នុងប្រវត្តិភ្ញៀវ)</label>
+              <input
+                type="text"
+                maxLength={240}
+                value={addReason}
+                onChange={(e) => setAddReason(e.target.value)}
+                placeholder="ឧ. កាដូពិសេស ឬ សំណងថ្ងៃប្រព័ន្ធ"
+                className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] placeholder-zinc-600 outline-none focus:border-[#E5B84B]"
+              />
+              <div className="no-scrollbar mt-1.5 flex flex-nowrap gap-1.5 overflow-x-auto pb-0.5">
+                {['កាដូពិសេស', 'ទិញផ្ទាល់ជាមួយ Admin', 'សំណងថ្ងៃប្រព័ន្ធ'].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => {
+                      haptic('light');
+                      setAddReason(preset);
+                    }}
+                    className={`shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+                      addReason === preset
+                        ? 'border-[#E5B84B]/50 bg-[#E5B84B]/15 text-[#E5B84B]'
+                        : 'border-white/[0.08] bg-[#0B0B0D] text-zinc-400'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
             </div>
             <div>
               <label className="mb-1 block text-xs text-zinc-400">កំណត់ចំណាំ (Optional)</label>
@@ -666,16 +703,29 @@ export default function AdminMembersTab({
               </button>
             </div>
             {removeMode === 'reduce' && (
-              <div>
-                <label className="mb-1 block text-xs text-zinc-400">ចំនួនថ្ងៃត្រូវដក</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={3650}
-                  value={reduceDays}
-                  onChange={(e) => setReduceDays(e.target.value)}
-                  className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] outline-none"
-                />
+              <div className="space-y-2.5">
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-400">ចំនួនថ្ងៃត្រូវដក</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={3650}
+                    value={reduceDays}
+                    onChange={(e) => setReduceDays(e.target.value)}
+                    className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-400">មូលហេតុដកថ្ងៃ (Optional)</label>
+                  <input
+                    type="text"
+                    maxLength={240}
+                    value={reduceReason}
+                    onChange={(e) => setReduceReason(e.target.value)}
+                    placeholder="ឧ. កែតម្រូវចំនួនថ្ងៃខុស"
+                    className="w-full rounded-xl border border-white/[0.08] bg-[#0B0B0D] px-3.5 py-2.5 text-sm text-[#F4F4F5] placeholder-zinc-600 outline-none"
+                  />
+                </div>
               </div>
             )}
             {removeMode === 'purge' && (

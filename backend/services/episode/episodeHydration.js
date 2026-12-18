@@ -207,8 +207,7 @@ function syncScriptSegmentCounts(ep) {
   return true;
 }
 
-function hasOutdatedEpisodeAudio(ep) {
-  if (ep.audioOutdated || ep.isAudioOutdated) return true;
+function hasOutdatedSegmentAudio(ep) {
   const segments = ep.scriptData?.segments;
   if (!Array.isArray(segments)) return false;
   return segments.some((s) => {
@@ -216,6 +215,11 @@ function hasOutdatedEpisodeAudio(ep) {
     const txt = getSegmentKhmerText(s) || String(s.text || '').trim();
     return Boolean(txt && (s.audioOutdated || s.ttsStatus === 'outdated'));
   });
+}
+
+function hasOutdatedEpisodeAudio(ep) {
+  if (ep.audioOutdated || ep.isAudioOutdated) return true;
+  return hasOutdatedSegmentAudio(ep);
 }
 
 function needsDryInnerThoughtEffect(seg) {
@@ -231,8 +235,8 @@ function normalizeEpisodeAudioRef(ref) {
   return ref.split(/[?#]/)[0].replace(/\\/g, '/').trim().toLowerCase();
 }
 
-function isDiskMasterNarrationStaleForEpisode(ep, narrationPath) {
-  if (hasOutdatedEpisodeAudio(ep)) return true;
+function isDiskMasterNarrationStaleForEpisode(ep, narrationPath, segAudioState = null) {
+  if (hasOutdatedSegmentAudio(ep)) return true;
   const rawSegments = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
   const activeSegments = rawSegments.filter((s) => (
     s
@@ -240,7 +244,7 @@ function isDiskMasterNarrationStaleForEpisode(ep, narrationPath) {
     && !isSegmentMuted(s)
     && (s.audioPath || s.audioFile || s.audioUrl)
   ));
-  if (activeSegments.length === 0) return false;
+  if (activeSegments.length === 0) return hasOutdatedEpisodeAudio(ep);
 
   const sigPath = `${narrationPath}.sig`;
   const recordedSig = fs.existsSync(sigPath) ? fs.readFileSync(sigPath, 'utf8').trim() : null;
@@ -254,6 +258,16 @@ function isDiskMasterNarrationStaleForEpisode(ep, narrationPath) {
     epSig && (epSig === expectedActiveSig || epSig === expectedAllSig)
   );
 
+  if (hasOutdatedEpisodeAudio(ep)) {
+    const canHealStaleEpisodeFlag = Boolean(
+      segAudioState?.allSpokenReady &&
+      !segAudioState.hasAudioOutdated &&
+      sigMatches &&
+      (!epSig || epSigMatches) &&
+      (!activeSegments.some(needsDryInnerThoughtEffect) || sigMatches)
+    );
+    return !canHealStaleEpisodeFlag;
+  }
   if (recordedSig && !sigMatches) return true;
   if (epSig && !epSigMatches) return true;
   if (ep.masterAudioSignature === null && !sigMatches) return true;
@@ -266,8 +280,10 @@ function hydrateMasterNarrationAudio(ep, cleanSeries, seriesDir) {
   const narrationFilename = `${ep.id}_narration_khmer.mp3`;
   const narrationPath = path.join(seriesDir, 'episodes', ep.id, 'audio', narrationFilename);
   const relAudioUrl = `/uploads/projects/${cleanSeries}/episodes/${ep.id}/audio/${narrationFilename}`;
+  const segments = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
+  const segAudioState = segments.length > 0 ? computeEpisodeSegmentAudioState(ep, segments) : null;
   const hasNarrationFile = fs.existsSync(narrationPath) && fs.statSync(narrationPath).size > 0;
-  const masterStale = hasNarrationFile ? isDiskMasterNarrationStaleForEpisode(ep, narrationPath) : false;
+  const masterStale = hasNarrationFile ? isDiskMasterNarrationStaleForEpisode(ep, narrationPath, segAudioState) : false;
 
   const normFullUrl = normalizeEpisodeAudioRef(ep.fullAudioUrl);
   const normFullPath = normalizeEpisodeAudioRef(ep.fullAudioPath);
@@ -277,9 +293,6 @@ function hydrateMasterNarrationAudio(ep, cleanSeries, seriesDir) {
     (normFullPath && normFullPath === normNarrationPath) ||
     (normFullUrl && normFullUrl === normRelUrl)
   );
-
-  const segments = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
-  const segAudioState = segments.length > 0 ? computeEpisodeSegmentAudioState(ep, segments) : null;
 
   if (!hasNarrationFile && (pointsToOwnNarration || hasOutdatedEpisodeAudio(ep) || Boolean(ep.fullAudioPath)) && (ep.fullAudioUrl || ep.fullAudioPath)) {
     ep.fullAudioUrl = null;
@@ -302,6 +315,11 @@ function hydrateMasterNarrationAudio(ep, cleanSeries, seriesDir) {
       if (!ep.audioGenerated || !ep.hasAudio) {
         ep.audioGenerated = true;
         ep.hasAudio = true;
+        mutated = true;
+      }
+      if (hasNarrationFile && !masterStale && (ep.audioOutdated || ep.isAudioOutdated)) {
+        ep.audioOutdated = false;
+        ep.isAudioOutdated = false;
         mutated = true;
       }
       if (ep.status === 'translated' || ep.status === 'uploaded') {

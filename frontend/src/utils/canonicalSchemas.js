@@ -53,7 +53,7 @@ import { parseTimeToSeconds } from './timestampUtils.js';
 
 export const DEFAULT_CANONICAL_VOICE_SETTINGS = Object.freeze({
   audioMix: Object.freeze({
-    bgVolume: 0.40,
+    bgVolume: 0.15,
     khmerVolume: 1.3,
     enableCustomBgm: false,
     customBgmUrl: null,
@@ -275,7 +275,7 @@ export function normalizeSegmentSpeed(rawSpeed, seg = null) {
 /**
  * Canonical background/ducking volume getter (`bgVolume` <- `audioMix.bgVolume` | `bgVolume` | `duckingVolume` | `bgDuckVolume`).
  * @param {Object|null|undefined} settings
- * @param {number} [fallback=0.40]
+ * @param {number} [fallback=0.15]
  * @returns {number}
  */
 export function getCanonicalBgVolume(settings, fallback = DEFAULT_CANONICAL_VOICE_SETTINGS.audioMix.bgVolume) {

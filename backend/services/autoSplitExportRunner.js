@@ -272,6 +272,11 @@ async function mergeSingleAutoSplitPart({
       },
     });
 
+    const mergedStat = await fs.promises.stat(tempMergePath);
+    if (!mergedStat.isFile() || mergedStat.size <= 0) {
+      throw new Error(`Merged video output for Part ${partState.partIndex} is empty (0 bytes)`);
+    }
+
     try {
       await fs.promises.rename(tempMergePath, partOutputPath);
     } catch (_renameErr) {

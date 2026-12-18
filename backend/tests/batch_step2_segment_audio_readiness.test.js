@@ -418,3 +418,77 @@ test('Left sidebar (computeBatchSidebarStats) and top filter bar (computeUnified
   const seriesRoutesSrc = fs.readFileSync(path.resolve(__dirname, '../routes/seriesRoutes.js'), 'utf8');
   assert.match(seriesRoutesSrc, /\^_\?tmp_/);
 });
+
+test('Hydration heals stale episode-level isAudioOutdated=true and preserves matching master narration MP3 + .sig', () => {
+  const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'step2-hydrate-master-sig-'));
+  const seriesId = 'test_step2_sig';
+  const seriesDir = path.join(projectsDir, seriesId);
+  const epAudioDir = path.join(seriesDir, 'episodes', 'ep_32', 'audio');
+  fs.mkdirSync(epAudioDir, { recursive: true });
+  const seg1Path = path.join(epAudioDir, 'seg_1.mp3');
+  const seg2Path = path.join(epAudioDir, 'seg_2.mp3');
+  fs.writeFileSync(seg1Path, Buffer.from('ID3fake1'));
+  fs.writeFileSync(seg2Path, Buffer.from('ID3fake2'));
+
+  const { computeMasterAudioSignature } = require('../services/ttsService');
+  const segments = [
+    makeSpokenSeg(1, { audioPath: seg1Path, audioUrl: `/uploads/projects/${seriesId}/episodes/ep_32/audio/seg_1.mp3`, audioFile: 'seg_1.mp3' }),
+    makeSpokenSeg(2, { audioPath: seg2Path, audioUrl: `/uploads/projects/${seriesId}/episodes/ep_32/audio/seg_2.mp3`, audioFile: 'seg_2.mp3' }),
+  ];
+  const masterPath = path.join(epAudioDir, 'ep_32_narration_khmer.mp3');
+  fs.writeFileSync(masterPath, Buffer.alloc(1500, 1));
+  fs.writeFileSync(`${masterPath}.sig`, computeMasterAudioSignature(segments), 'utf8');
+
+  try {
+    const ep = {
+      id: 'ep_32',
+      episodeNumber: 32,
+      status: 'voicing',
+      audioGenerated: true,
+      hasAudio: true,
+      audioOutdated: false,
+      isAudioOutdated: true,
+      fullAudioUrl: null,
+      fullAudioPath: null,
+      masterAudioSignature: null,
+      scriptData: {
+        hasScript: true,
+        totalSegments: 2,
+        segments,
+      },
+    };
+
+    const mutated = applySafeDiskHydration(ep, seriesId, seriesDir, projectsDir);
+    assert.equal(mutated, true);
+    assert.equal(ep.audioOutdated, false);
+    assert.equal(ep.isAudioOutdated, false);
+    assert.equal(ep.fullAudioUrl, `/uploads/projects/${seriesId}/episodes/ep_32/audio/ep_32_narration_khmer.mp3`);
+    assert.equal(ep.fullAudioPath, masterPath);
+
+    // Mismatched .sig with isAudioOutdated=true MUST still stay rejected
+    fs.writeFileSync(`${masterPath}.sig`, 'stale_wrong_sig', 'utf8');
+    ep.isAudioOutdated = true;
+    ep.fullAudioUrl = `/uploads/projects/${seriesId}/episodes/ep_32/audio/ep_32_narration_khmer.mp3`;
+    ep.fullAudioPath = masterPath;
+    const mutatedMismatch = applySafeDiskHydration(ep, seriesId, seriesDir, projectsDir);
+    assert.equal(mutatedMismatch, true);
+    assert.equal(ep.fullAudioUrl, null);
+  } finally {
+    fs.rmSync(projectsDir, { recursive: true, force: true });
+  }
+});
+
+test('Batch TTS persistence clears both audioOutdated and isAudioOutdated on clean completion', () => {
+  const persistenceSrc = fs.readFileSync(
+    path.resolve(__dirname, '../routes/audio/ttsBatchPersistence.js'),
+    'utf8'
+  );
+  assert.match(persistenceSrc, /targetEp\.audioOutdated\s*=\s*hasAnyFailures;\s*\r?\n\s*targetEp\.isAudioOutdated\s*=\s*hasAnyFailures;/);
+  assert.match(persistenceSrc, /targetEp\.audioOutdated\s*=\s*nextAudioOutdated;\s*\r?\n\s*targetEp\.isAudioOutdated\s*=\s*nextAudioOutdated;/);
+
+  const singleRunnerSrc = fs.readFileSync(
+    path.resolve(__dirname, '../../frontend/src/features/dubbing-runner/singleEpisodeRunners.js'),
+    'utf8'
+  );
+  assert.match(singleRunnerSrc, /audioOutdated:\s*failedCount\s*>\s*0,\s*\r?\n\s*isAudioOutdated:\s*failedCount\s*>\s*0,/);
+});

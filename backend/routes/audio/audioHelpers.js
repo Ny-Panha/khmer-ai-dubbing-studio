@@ -124,7 +124,16 @@ function getRawSegmentText(seg) {
 
 function isSpokenSegment(seg) {
   if (!seg || typeof seg !== "object") return false;
-  if (shouldSkipNonSpeechTts(seg) || seg.ttsStatus === "empty_text") return false;
+  if (
+    seg.skipTts === true ||
+    seg.skipTTS === true ||
+    seg.ttsStatus === "skipped_non_speech" ||
+    seg.status === "skipped_non_speech" ||
+    shouldSkipNonSpeechTts(seg) ||
+    seg.ttsStatus === "empty_text"
+  ) {
+    return false;
+  }
   const raw = getRawSegmentText(seg);
   return Boolean(typeof raw === "string" && raw.trim() && cleanTextForTts(raw) && !isPlaceholderOrEmptyTtsText(raw));
 }

@@ -141,7 +141,11 @@ import {
   isRenderedYoutubeTransformMismatch,
   sanitizeAspectRatio,
   VIDEO_EDIT_SETTING_KEYS,
-  normalizeVideoEditSettings,
+  SCOPED_EXPORT_SETTING_KEYS,
+  extractVideoEditSettings,
+  extractScopedExportSettings,
+  normalizeScopedVideoEditSettings,
+  stripDerivedVoiceSettingGroups,
   loadPreferredVideoEditScope,
   savePreferredVideoEditScope,
   loadGlobalVideoEditSettingsRecord,
@@ -225,6 +229,7 @@ const VISUAL_SETTING_DEFAULTS = {
   antiTheftHeight: null,
   antiTheftBgStyle: 'dark',
   antiTheftBlur: 18,
+  bgVolume: 0.15,
   duckingVolume: 0.15,
   khmerVolume: 1.3,
   enableDemucs: true,
@@ -536,8 +541,8 @@ export default function App() {
           const folderAt = Number(curSeries?.videoEditSettings?.updatedAt || 0);
           const epAt = curEp?.videoEditSettings?.scope === 'episode' ? Number(curEp?.videoEditSettings?.updatedAt || 0) : 0;
           if (serverVe.updatedAt > Math.max(folderAt, epAt)) {
-            const norm = normalizeVideoEditSettings(serverVe.settings);
-            setVoiceSettings((prev) => ({ ...(prev || {}), ...norm }));
+            const norm = normalizeScopedVideoEditSettings(serverVe.settings);
+            setVoiceSettings((prev) => stripDerivedVoiceSettingGroups({ ...(prev || {}), ...norm }));
           }
         }
       }
@@ -1074,8 +1079,17 @@ export default function App() {
     }
 
     const nonCustomizeSettings = normalizedSettings && typeof normalizedSettings === 'object'
-      ? stripCustomizeSettings(normalizedSettings)
+      ? stripDerivedVoiceSettingGroups(stripCustomizeSettings(normalizedSettings))
       : normalizedSettings;
+    if (nonCustomizeSettings && typeof nonCustomizeSettings === 'object') {
+      const hasDuck = Object.prototype.hasOwnProperty.call(nonCustomizeSettings, 'duckingVolume');
+      const hasBg = Object.prototype.hasOwnProperty.call(nonCustomizeSettings, 'bgVolume');
+      if (hasDuck && !hasBg) {
+        nonCustomizeSettings.bgVolume = nonCustomizeSettings.duckingVolume;
+      } else if (hasBg && !hasDuck) {
+        nonCustomizeSettings.duckingVolume = nonCustomizeSettings.bgVolume;
+      }
+    }
 
     const hasNonCustomizeChange = Boolean(
       nonCustomizeSettings &&
@@ -1096,14 +1110,21 @@ export default function App() {
         (key) => readNormalizedSettingVal(prevSettings, key) !== readNormalizedSettingVal(nonCustomizeSettings, key)
       )
     );
-    const otherRenderChanged = Boolean(
+    const scopedExportChanged = Boolean(
+      nonCustomizeSettings &&
+      typeof nonCustomizeSettings === 'object' &&
+      SCOPED_EXPORT_SETTING_KEYS.some(
+        (key) => (prevSettings?.[key] ?? VISUAL_SETTING_DEFAULTS[key]) !== (nonCustomizeSettings?.[key] ?? VISUAL_SETTING_DEFAULTS[key])
+      )
+    );
+    const nonScopedOtherRenderChanged = Boolean(
       nonCustomizeSettings &&
       typeof nonCustomizeSettings === 'object' &&
       RENDER_INVALIDATING_SETTING_KEYS
-        .filter((key) => !VIDEO_EDIT_SETTING_KEYS.includes(key))
+        .filter((key) => !VIDEO_EDIT_SETTING_KEYS.includes(key) && !SCOPED_EXPORT_SETTING_KEYS.includes(key))
         .some((key) => readNormalizedSettingVal(prevSettings, key) !== readNormalizedSettingVal(nonCustomizeSettings, key))
     );
-    const clearedRenderedForEdit = hasNonCustomizeRenderChange || customizeChanged;
+    const clearedRenderedForEdit = hasNonCustomizeRenderChange || scopedExportChanged || customizeChanged;
     const hasSubtitleVisualChange = Boolean(
       nonCustomizeSettings &&
       typeof nonCustomizeSettings === 'object' &&
@@ -1118,10 +1139,18 @@ export default function App() {
       audioRef.current.handleUpdateVoiceSettings?.(nonCustomizeSettings);
     }
 
-    if (videoEditChanged) {
+    const didScopedApply = videoEditChanged || scopedExportChanged;
+    if (didScopedApply) {
+      const scopedPayload = {
+        ...extractVideoEditSettings(nonCustomizeSettings),
+        ...(scopedExportChanged ? extractScopedExportSettings(nonCustomizeSettings) : {}),
+      };
+      if (scopedExportChanged && scopedPayload.burnSubtitles === undefined) {
+        scopedPayload.burnSubtitles = nonCustomizeSettings?.burnSubtitles !== false;
+      }
       seriesRef.current.applyVideoEditSettingsToScope?.({
         scope: videoEditScopeRef.current || 'folder',
-        settings: nonCustomizeSettings,
+        settings: scopedPayload,
         syncServer: true,
       });
     }
@@ -1134,7 +1163,7 @@ export default function App() {
       if (renderRef.current.setRenderedVideo) {
         renderRef.current.setRenderedVideo(null);
       }
-      if (!videoEditChanged || otherRenderChanged || customizeChanged || ratioChanged) {
+      if (!didScopedApply || nonScopedOtherRenderChanged || customizeChanged || ratioChanged) {
         const patch = { renderedVideo: null, renderInvalidatedAt: Date.now() };
         if (hasNonCustomizeChange || ratioChanged) patch.voiceSettings = nonCustomizeSettings;
         if (sId && eId) {
@@ -1164,7 +1193,7 @@ export default function App() {
   const handleAspectRatioChange = useCallback((nextRatio) => {
     const sanitizedRatio = sanitizeAspectRatio(nextRatio);
     if (!sanitizedRatio) return;
-    const updated = { ...(voiceSettingsRef.current || {}), aspectRatio: sanitizedRatio };
+    const updated = stripDerivedVoiceSettingGroups({ ...(voiceSettingsRef.current || {}), aspectRatio: sanitizedRatio });
     voiceSettingsRef.current = updated;
     setVoiceSettings(updated);
     saveVoiceSettings(updated);
@@ -1330,12 +1359,21 @@ export default function App() {
     [voiceSettings, globalLogoSettings]
   );
 
-  const handleApplyVideoEditScope = useCallback(async ({ scope = null, settings = null } = {}) => {
+  const handleApplyVideoEditScope = useCallback(async (arg = {}) => {
+    const { scope = null, settings = null } =
+      typeof arg === 'string' ? { scope: arg } : (arg && typeof arg === 'object' ? arg : {});
     const targetScope = scope || videoEditScopeRef.current || 'folder';
     const targetSettings = settings || voiceSettingsRef.current || EMPTY_OBJECT;
+    const scopedPayload = {
+      ...extractVideoEditSettings(targetSettings),
+      ...extractScopedExportSettings(targetSettings),
+    };
+    if (scopedPayload.burnSubtitles === undefined) {
+      scopedPayload.burnSubtitles = targetSettings?.burnSubtitles !== false;
+    }
     return await seriesRef.current.applyVideoEditSettingsToScope?.({
       scope: targetScope,
-      settings: targetSettings,
+      settings: scopedPayload,
       syncServer: true,
     });
   }, []);
@@ -1598,6 +1636,7 @@ export default function App() {
                   seriesId={series.seriesId}
                   episodeId={series.episodeId}
                   seriesGlossary={series.seriesGlossary}
+                  onSaveGlossaryRelationships={series.updateSeriesGlossaryRelationships}
                   onSwitchSeries={series.handleSwitchSeries}
                   onSwitchEpisode={handleSwitchEpisode}
                   onCreateEpisode={handleCreateEpisode}

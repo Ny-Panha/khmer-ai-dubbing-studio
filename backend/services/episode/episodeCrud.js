@@ -6,7 +6,7 @@ const {
   createEpisode,
 } = require('../../models/episodeModel');
 const {
-  normalizeVideoEditSettings,
+  normalizeScopedVideoEditSettings,
   readGlobalVideoEditSettings,
 } = require('../globalLogoSettingsService');
 const {
@@ -42,7 +42,7 @@ function applyInheritedVideoEditToNewEpisode(newEp, cleanSeries, series, options
   );
   if (!inheritedVe || !hasDefaultSource) return;
 
-  const normalizedVe = normalizeVideoEditSettings(inheritedVe);
+  const normalizedVe = normalizeScopedVideoEditSettings(inheritedVe);
   const inheritedStamp = Number(series?.videoEditSettings?.updatedAt || Date.now());
   newEp.videoEditSettings = {
     ...normalizedVe,

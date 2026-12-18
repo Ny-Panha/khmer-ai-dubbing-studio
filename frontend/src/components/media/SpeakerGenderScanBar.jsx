@@ -127,15 +127,39 @@ export default function SpeakerGenderScanBar({
         return;
       }
 
+      const s = res?.summary || {};
+      const audioSource = res?.audioSource || s.audioSource || null;
+      const maleCount = res?.maleCount ?? s.maleCount ?? 0;
+      const femaleCount = res?.femaleCount ?? s.femaleCount ?? 0;
+      const uncertainCount = res?.uncertainCount ?? s.uncertainCount ?? 0;
+      const skippedManualCount = res?.skippedManualCount ?? s.skippedManualCount ?? 0;
+      const changedCount = Number(res?.changedCount ?? s.changedCount ?? 0);
+
       if (Array.isArray(res?.segments) && typeof onApplyScannedSegments === 'function') {
-        onApplyScannedSegments(res.segments, res.updatedAt || Date.now(), res.summary || null);
+        onApplyScannedSegments(res.segments, res.updatedAt || Date.now(), {
+          ...s,
+          audioSource,
+          changedCount,
+          audioOutdated: Boolean(res?.audioOutdated),
+        });
       }
 
-      const s = res?.summary || {};
+      const sourceLabel = audioSource === 'vocals_stem'
+        ? '🎙️ vocals.wav'
+        : (audioSource === 'original_video' ? '🎬 សំឡេងដើម' : null);
+      const summaryParts = [
+        sourceLabel,
+        `ដូរ ${changedCount} ឃ្លា`,
+        `ប្រុស ${maleCount}`,
+        `ស្រី ${femaleCount}`,
+        `សង្ស័យ ${uncertainCount}`,
+        skippedManualCount > 0 ? `រក្សា Manual ${skippedManualCount}` : null,
+      ].filter(Boolean);
+
       setBanner({
         type: 'success',
-        summary: s,
-        text: `ប្រុស ${s.maleCount ?? 0} · ស្រី ${s.femaleCount ?? 0} · សង្ស័យ ${s.uncertainCount ?? 0}${s.skippedManualCount > 0 ? ` · រក្សា Manual ${s.skippedManualCount}` : ''}`,
+        summary: { ...s, audioSource, changedCount },
+        text: summaryParts.join(' · '),
       });
     } catch (err) {
       if (scopeRef.current !== activeScope) return;
@@ -218,7 +242,7 @@ export default function SpeakerGenderScanBar({
               cursor: canScan ? 'pointer' : 'not-allowed',
               whiteSpace: 'nowrap',
             }}
-            title="វាស់ Pitch (Hz) សំឡេងដើមតាមឃ្លានីមួយៗ (<160Hz ប្រុស • >175Hz ស្រី • 160–175Hz សង្ស័យ) — មិនជាន់ឃ្លា Manual ឡើយ"
+            title="វាស់ Pitch (Hz) តាមឃ្លានីមួយៗ (ស្វ័យប្រវត្តិប្រើ vocals.wav បើមាន · Hybrid Audio/Context) — មិនជាន់ឃ្លា Manual ឡើយ"
           >
             {isScanning ? <Loader2 size={12} className="animate-spin" /> : <Activity size={12} />}
             <span>{isScanning ? 'Scanning...' : 'Scan boy/girl'}</span>

@@ -108,7 +108,7 @@ export default function DubbingStepCardsBar({
     ? 'full'
     : (cleanBgmMode || setupOptions?.cleanBgmMode || localCleanBgmMode);
 
-  const feature = useDubbingFeature(episodes, null, { separationPreset: activeSepPreset }) || {};
+  const feature = useDubbingFeature(episodes, null, { separationPreset: activeSepPreset, cleanBgmMode: activeCleanBgmMode }) || {};
   const {
     runnerStates = {},
     runSequentialStep = () => {},
@@ -528,7 +528,7 @@ export default function DubbingStepCardsBar({
               resolvedGenderCsvInputRef.current?.click();
             }
           }}
-          title="Upload File .CSV ភេទ/សំឡេង (cue, start, end, gender, voice, confidence, khmer_text) — ចាប់សំឡេង ស្រីមុំ/ពិសិដ្ឋ ស្វ័យប្រវត្តិគ្រប់ភាគ"
+          title="Upload File .CSV ភេទ/សំឡេង (cue, start, end, gender, voice, confidence, khmer_text) — Optional: addressee, relationship, pronoun (ឧ. អូន/បង, ចៅ/លោកតា) • CSV ចាស់នៅប្រើបានធម្មតា"
           style={{
             position: 'relative',
             padding: navOnly ? '8px 11px 10px' : '9px 12px 11px',
@@ -606,13 +606,21 @@ export default function DubbingStepCardsBar({
             </button>
           </div>
 
-          {genderCsvAppliedCount > 0 && (genderCueTotals.female > 0 || genderCueTotals.male > 0) && (
+          {genderCsvAppliedCount > 0 && (genderCueTotals.female > 0 || genderCueTotals.male > 0) ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '10.5px', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
               <span style={{ color: '#F9A8D4' }}>👩 {genderCueTotals.female}</span>
               <span style={{ color: '#93C5FD' }}>👨 {genderCueTotals.male}</span>
               {genderCueTotals.low > 0 && (
                 <span style={{ color: '#FCD34D' }}>⚠️ Low {genderCueTotals.low}</span>
               )}
+            </div>
+          ) : (
+            <div
+              data-testid="gender-csv-optional-columns-hint"
+              style={{ fontSize: '10px', color: 'var(--text-dim)', lineHeight: 1.3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+              title="Optional columns: addressee, relationship, pronoun (ឧ. អូន/បង, ចៅ/លោកតា) — CSV ចាស់នៅប្រើបានធម្មតា"
+            >
+              Optional: addressee, relationship, pronoun (អូន/បង, ចៅ/លោកតា)
             </div>
           )}
 

@@ -210,7 +210,9 @@ async function previewAndExport({
 
   // 2. Video Rendering if requested
   let outputVideoPath = null;
-  let validationResult = { valid: true };
+  let validationResult = exportOptions.renderVideo
+    ? { valid: false, reason: 'INPUT_VIDEO_MISSING' }
+    : { valid: true };
 
   if (exportOptions.renderVideo && videoPath && fs.existsSync(videoPath)) {
     if (signal?.aborted) {
@@ -246,7 +248,7 @@ async function previewAndExport({
     outputVideoPath = renderRes.outputVideoPath;
 
     // Validate rendered video with FFprobe and basic media-contract checks
-    validationResult = await validateRenderedOutput(outputVideoPath);
+    validationResult = await validateRenderedOutput(outputVideoPath, { requireAudio: true });
   }
 
   // 3. Persist Stage 10 Checkpoint if Job ID provided
@@ -291,4 +293,5 @@ async function previewAndExport({
 module.exports = {
   previewAndExport,
   buildExportReadinessReport,
+  validateRenderedOutput,
 };

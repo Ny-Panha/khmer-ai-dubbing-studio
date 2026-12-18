@@ -16,6 +16,7 @@ const path = require("path");
 const crypto = require("crypto");
 const { spawn, execSync } = require("child_process");
 const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
+const { applyBelowNormalPriority } = require("../utils/workerProcessUtils");
 const {
   getSegmentChineseText,
   getSegmentKhmerText,
@@ -495,6 +496,7 @@ function spawnPcmDecoder(ffmpegBin, inputPath, { sampleRate, channels }) {
     [
       "-hide_banner",
       "-loglevel", "error",
+      "-threads", "2",
       "-i", inputPath,
       "-vn",
       "-ac", String(channels),
@@ -504,6 +506,7 @@ function spawnPcmDecoder(ffmpegBin, inputPath, { sampleRate, channels }) {
     ],
     { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }
   );
+  applyBelowNormalPriority(proc);
   let stderr = "";
   proc.stderr.on("data", (d) => {
     if (stderr.length < 4096) stderr += d.toString("utf8");
@@ -756,17 +759,30 @@ async function synthesizeSelectiveCleanBgm({
   const origReader = createBufferedByteReader(origDecoder.proc.stdout);
   const nvReader = createBufferedByteReader(nvDecoder.proc.stdout);
 
-  let outFd = null;
+  let outHandle = null;
   let totalFramesWritten = 0;
 
   try {
-    fs.mkdirSync(path.dirname(resolvedOutPath), { recursive: true });
-    outFd = fs.openSync(tmpWavPath, "w");
+    await fs.promises.mkdir(path.dirname(resolvedOutPath), { recursive: true });
+    outHandle = await fs.promises.open(tmpWavPath, "w");
     const placeholderHeader = buildWavHeaderBuffer({ dataByteLength: 0, sampleRate, channels });
-    fs.writeSync(outFd, placeholderHeader, 0, placeholderHeader.length, 0);
+    await outHandle.write(placeholderHeader, 0, placeholderHeader.length, 0);
 
     const mixOutBuf = Buffer.allocUnsafe(chunkBytes);
+    const writeBatchBytes = Math.max(chunkBytes * 4, 1024 * 1024);
+    const writeBatchBuf = Buffer.allocUnsafe(writeBatchBytes);
+    let writeBatchLen = 0;
     let rangeCursor = 0;
+    let writeOffset = placeholderHeader.length;
+
+    const flushWriteBatch = async () => {
+      if (writeBatchLen <= 0) return;
+      await outHandle.write(writeBatchBuf, 0, writeBatchLen, writeOffset);
+      writeOffset += writeBatchLen;
+      writeBatchLen = 0;
+      // Yield once per 1 MB flush so /uploads/* video Range streams never stall behind PCM mixing
+      await new Promise((resolve) => setImmediate(resolve));
+    };
 
     while (true) {
       const [origRaw, nvRaw] = await Promise.all([
@@ -797,9 +813,21 @@ async function synthesizeSelectiveCleanBgm({
         rangeCursor,
       });
 
-      fs.writeSync(outFd, mixOutBuf, 0, alignedBytes);
+      if (alignedBytes > writeBatchBytes) {
+        await flushWriteBatch();
+        await outHandle.write(mixOutBuf, 0, alignedBytes, writeOffset);
+        writeOffset += alignedBytes;
+      } else {
+        if (writeBatchLen + alignedBytes > writeBatchBytes) {
+          await flushWriteBatch();
+        }
+        mixOutBuf.copy(writeBatchBuf, writeBatchLen, 0, alignedBytes);
+        writeBatchLen += alignedBytes;
+      }
       totalFramesWritten += nvFrames;
     }
+
+    await flushWriteBatch();
 
     // Terminate original decoder cleanly if it still has trailing frames beyond nv length
     if (!origDecoder.proc.killed) {
@@ -817,9 +845,9 @@ async function synthesizeSelectiveCleanBgm({
 
     const dataByteLength = totalFramesWritten * bytesPerFrame;
     const finalHeader = buildWavHeaderBuffer({ dataByteLength, sampleRate, channels });
-    fs.writeSync(outFd, finalHeader, 0, finalHeader.length, 0);
-    fs.closeSync(outFd);
-    outFd = null;
+    await outHandle.write(finalHeader, 0, finalHeader.length, 0);
+    await outHandle.close();
+    outHandle = null;
 
     await replaceOutputWavSafely(tmpWavPath, resolvedOutPath);
 
@@ -848,7 +876,7 @@ async function synthesizeSelectiveCleanBgm({
       updatedAt: Date.now(),
     };
     try {
-      fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), "utf8");
+      await fs.promises.writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8");
     } catch {
       // Non-fatal metadata cache write failure
     }
@@ -869,8 +897,8 @@ async function synthesizeSelectiveCleanBgm({
       processingTimeSec,
     };
   } catch (err) {
-    if (outFd !== null) {
-      try { fs.closeSync(outFd); } catch { /* ignore */ }
+    if (outHandle !== null) {
+      try { await outHandle.close(); } catch { /* ignore */ }
     }
     try { if (fs.existsSync(tmpWavPath)) fs.unlinkSync(tmpWavPath); } catch { /* ignore */ }
     if (!origDecoder.proc.killed) {

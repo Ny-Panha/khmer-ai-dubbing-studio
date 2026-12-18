@@ -3,7 +3,7 @@
  * DragonDub AI Studio - Frontend Services
  */
 
-import { parseResponseJson, fetchResilientGet } from './client.js';
+import { parseResponseJson, fetchResilientGet, fetchInteractiveApi } from './client.js';
 
 /**
  * Generate Khmer Storytelling Script using Gemini AI

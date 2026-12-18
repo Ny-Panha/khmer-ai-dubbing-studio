@@ -30,8 +30,22 @@ const {
   detectSpeakerGender,
   getDefaultVoiceForGender,
 } = require("../models/speakerRegistry");
+const { isSegmentSkipTts, getSegmentKhmerText } = require("../models/segmentModel");
 const { parseTimeToSec } = require("../models/timestampUtils");
-const { EXPRESSIVE_KHMER_DUBBING_RULES, KHMER_SEMANTIC_FIDELITY_RULES, validateKhmerTranslationQuality, verifiedDialogueGender, getNonSpeechLabel, shouldSkipNonSpeechTts } = require("../utils/translationQuality");
+const {
+  EXPRESSIVE_KHMER_DUBBING_RULES,
+  KHMER_SEMANTIC_FIDELITY_RULES,
+  KHMER_PRONOUN_MATRIX_RULES,
+  inferEpisodeRelationshipContext,
+  validateKhmerTranslationQuality,
+  verifiedDialogueGender,
+  getNonSpeechLabel,
+  shouldSkipNonSpeechTts,
+} = require("../utils/translationQuality");
+const {
+  normalizeRelationshipType,
+  normalizePronounPair,
+} = require("./pipeline/pipelineTypes");
 
 const KHMER_DUBBING_BASE_SYSTEM_PROMPT = `
 អ្នកគឺជាអ្នកដឹកនាំការបញ្ចូលសំឡេងកុន អ្នកជំនាញបកប្រែភាសាចិន-ខ្មែរ អ្នកវិភាគវីដេអូ និងជាអ្នកសម្រាយរឿងកុនខ្មែរអាជីព។
@@ -56,7 +70,9 @@ const systemPrompt = `
    - ប្រសិនបើអ្នកនិយាយជាមនុស្សប្រុស ត្រូវដាក់ឈ្មោះថា "តួប្រុស"។
    - ប្រសិនបើអ្នកនិយាយជាមនុស្សស្រី ត្រូវដាក់ឈ្មោះថា "តួស្រី"។
    - ហាមដាក់ឈ្មោះមិនច្បាស់លាស់ (ឧ. "មនុស្សម្នាក់", "សំឡេងអនាមិក")។
-5. ${EXPRESSIVE_KHMER_DUBBING_RULES}
+5. សព្វនាមតាមអ្នកនិយាយ→អ្នកស្តាប់ (SPEAKER → ADDRESSEE KHMER PRONOUNS):
+   - មុនបកប្រែ "我 / 你" ត្រូវពិនិត្យថាអ្នកនិយាយកំពុងនិយាយជាមួយអ្នកណា (ប្ដី/ប្រពន្ធ/សង្សារ = "បង/អូន", កូន→ប៉ា/ម៉ាក់ = "កូន/ប៉ា-ម៉ាក់", ចៅ→លោកតា/លោកយាយ = "ចៅ/លោកតា-លោកយាយ", ប្អូន→បង = "អូន/បងប្រុស-បងស្រី", ការងារ/គោរព = "ខ្ញុំ/លោក-អ្នកនាង-ពូ-មីង", ឈ្លោះគ្នា/សត្រូវ = "អញ-ខ្ញុំ/ឯង-ហ្អែង", និយាយក្នុងចិត្ត = "ខ្ញុំ")។ ហាមបក "我" ជា "ខ្ញុំ" ទាំងអស់ពេលទំនាក់ទំនងច្បាស់លាស់!
+6. ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${KHMER_SEMANTIC_FIDELITY_RULES}
 
 ត្រូវផ្តល់លទ្ធផលជាទម្រង់ JSON Array សុទ្ធសាធ:
@@ -219,7 +235,7 @@ async function generateContentWithModelFallback(
     } catch (err) {
       lastErr = err;
       const safeMsg = String(err?.message || err || "")
-        .replace(/key=[a-zA-Z0-9_\-]+/gi, "key=[REDACTED]")
+        .replace(/key=[a-zA-Z0-9_-]+/gi, "key=[REDACTED]")
         .slice(0, 180);
 
       if (!isModelFallbackEligibleError(err)) {
@@ -633,6 +649,7 @@ function safeParseOrRepairJson(raw) {
   } catch (_) {}
 
   try {
+    // oxlint-disable-next-line no-control-regex
     const sanitized = text.replace(/[\x00-\x1F\x7F-\x9F]/g, (c) => {
       if (c === "\n" || c === "\r" || c === "\t") return c;
       return "\\u" + ("0000" + c.charCodeAt(0).toString(16)).slice(-4);
@@ -1776,13 +1793,55 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
   const resolvedFallbackModels = resolvedTextAi.fallbackModels;
 
   const BATCH_SIZE = Number.isInteger(options.batchSize) && options.batchSize > 0 ? options.batchSize : 25;
-  const updatedSegments = segments.map((s) => ({ ...s }));
+  const effectiveSeriesGlossary = {
+    ...(options.seriesGlossary && typeof options.seriesGlossary === "object" ? options.seriesGlossary : {}),
+    ...(Array.isArray(options.relationships) && options.relationships.length > 0
+      ? {
+          relationships: [
+            ...(Array.isArray(options.seriesGlossary?.relationships) ? options.seriesGlossary.relationships : []),
+            ...options.relationships,
+          ],
+        }
+      : {}),
+  };
+  const effectiveCastRegistry = Array.isArray(options.castRegistry) ? options.castRegistry : [];
+  const episodeRelCtx = inferEpisodeRelationshipContext(segments, {
+    seriesGlossary: effectiveSeriesGlossary,
+    castRegistry: effectiveCastRegistry,
+  });
+  const enrichedSourceSegments = episodeRelCtx.enrichedSegments;
+  const updatedSegments = enrichedSourceSegments.map((s) => ({ ...s }));
   const translationStyle = options.style || options.translationStyle || 'compact';
   const isCompact = translationStyle === 'compact';
   const completedIds = new Set();
 
-  for (let i = 0; i < segments.length; i += BATCH_SIZE) {
-    const batch = segments.slice(i, i + BATCH_SIZE);
+  let glossaryCharacterBlock = "";
+  if (Array.isArray(effectiveSeriesGlossary.characters) && effectiveSeriesGlossary.characters.length > 0) {
+    const charNames = effectiveSeriesGlossary.characters
+      .slice(0, 30)
+      .map((c) => {
+        const cn = String(c?.chineseName || c?.chineseAlias || "").trim();
+        const py = String(c?.pinyinName || c?.name || c?.speakerName || "").trim();
+        if (!py) return null;
+        return cn ? `${cn} -> "${py}"` : `"${py}"`;
+      })
+      .filter(Boolean);
+    if (charNames.length > 0) {
+      glossaryCharacterBlock += `\n[SERIES CHARACTER GLOSSARY]: ${charNames.join(", ")}`;
+    }
+  }
+  if (Array.isArray(effectiveSeriesGlossary.terms) && effectiveSeriesGlossary.terms.length > 0) {
+    const terms = effectiveSeriesGlossary.terms
+      .slice(0, 30)
+      .map((t) => `${t.term || t.key}${t.khmer ? ` -> "${t.khmer}"` : ""}`)
+      .filter(Boolean);
+    if (terms.length > 0) {
+      glossaryCharacterBlock += `\n[SERIES TERMS GLOSSARY]: ${terms.join(", ")}`;
+    }
+  }
+
+  for (let i = 0; i < enrichedSourceSegments.length; i += BATCH_SIZE) {
+    const batch = enrichedSourceSegments.slice(i, i + BATCH_SIZE);
     batch.forEach((s, idx) => {
       if (!shouldSkipNonSpeechTts(s)) return;
       const text = getNonSpeechLabel(smartSource(s));
@@ -1793,8 +1852,26 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
     const inputLines = batch.map((s, idx) => {
       if (shouldSkipNonSpeechTts(s)) return null;
       const globalIdx = i + idx;
-      const prevSeg = globalIdx > 0 ? segments[globalIdx - 1] : null;
-      const nextSeg = globalIdx + 1 < segments.length ? segments[globalIdx + 1] : null;
+      const prevSeg = globalIdx > 0 ? enrichedSourceSegments[globalIdx - 1] : null;
+      const nextSeg = globalIdx + 1 < enrichedSourceSegments.length ? enrichedSourceSegments[globalIdx + 1] : null;
+      const prevWindow = enrichedSourceSegments
+        .slice(Math.max(0, globalIdx - 5), globalIdx)
+        .map((p, wIdx) => {
+          const txt = String(p.originalChineseText || p.chineseText || p.originalText || p.spokenAudioText || '').trim();
+          if (!txt) return null;
+          const spk = p.speaker || p.speakerName || 'តួអង្គ';
+          return `[#${Math.max(0, globalIdx - 5) + wIdx + 1} ${spk}] ${txt}`;
+        })
+        .filter(Boolean);
+      const nextWindow = enrichedSourceSegments
+        .slice(globalIdx + 1, Math.min(enrichedSourceSegments.length, globalIdx + 6))
+        .map((n, wIdx) => {
+          const txt = String(n.originalChineseText || n.chineseText || n.originalText || n.spokenAudioText || '').trim();
+          if (!txt) return null;
+          const spk = n.speaker || n.speakerName || 'តួអង្គ';
+          return `[#${globalIdx + 2 + wIdx} ${spk}] ${txt}`;
+        })
+        .filter(Boolean);
       const rawDur = typeof s.duration === 'number' && s.duration > 0
         ? s.duration
         : parseFloat(Math.max(0.6, (s.endSec || 0) - (s.startSec || 0)).toFixed(2));
@@ -1817,9 +1894,17 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
         existingKhmer: s.khmerTranslatedText || s.khmerText || s.khmer || "",
         speaker: s.speaker || s.speakerName || "តួអង្គ",
         verifiedSpeakerGender: verifiedDialogueGender(s) || 'unknown',
+        ...(s.addresseeId ? { addresseeId: s.addresseeId } : {}),
+        ...(s.addressee ? { addressee: s.addressee } : {}),
+        ...(s.relationshipType ? { relationshipType: s.relationshipType } : {}),
+        ...(s.pronounPair ? { pronounPair: s.pronounPair } : {}),
+        ...(s.listenerVisualHint ? { listenerVisualHint: s.listenerVisualHint } : {}),
+        ...(s.sceneRelationHint ? { sceneRelationHint: s.sceneRelationHint } : {}),
         durationSec: parseFloat(effectiveDur.toFixed(2)),
         ...(prevChinese ? { prevDialogueContextOnly: prevChinese } : {}),
         ...(nextChinese ? { nextDialogueContextOnly: nextChinese } : {}),
+        ...(prevWindow.length > 0 ? { prevContextWindow: prevWindow } : {}),
+        ...(nextWindow.length > 0 ? { nextContextWindow: nextWindow } : {}),
       };
     }).filter(item => Boolean(item?.sourceChinese.trim()));
 
@@ -1827,18 +1912,24 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
     ai ||= resolvedTextAi.ai;
 
     const batchPrompt = `${isCompact ? COMPACT_DUBBING_PROMPT_HEADER : `You are an expert Chinese-to-Khmer movie dubbing and subtitle translator. Translate the following Chinese dialogue into natural spoken Khmer.\n\n${EXPRESSIVE_KHMER_DUBBING_RULES}`}
+${glossaryCharacterBlock}
+${episodeRelCtx.promptSummary ? `\n${episodeRelCtx.promptSummary}\n` : ""}
+${KHMER_PRONOUN_MATRIX_RULES}
 
 ${KHMER_SEMANTIC_FIDELITY_RULES}
 
-## Input Cues (Context fields are for reference only — never merge neighboring dialogue into a cue)
+## Input Cues (Context fields prevContextWindow/nextContextWindow/prevDialogueContextOnly/nextDialogueContextOnly are for reference only — never merge neighboring dialogue into a cue)
 ${JSON.stringify(inputLines, null, 2)}
 
 ## Required JSON Output Format
-Return a JSON Array with the exact same ${inputLines.length} items, preserving each "id" and "sourceCueId" (if present) 1:1 in the same order:
+Return a JSON Array with the exact same ${inputLines.length} items, preserving each "id" and "sourceCueId" (if present) 1:1 in the same order. Respect any per-cue "addressee", "relationshipType", and "pronounPair" when choosing Khmer pronouns:
 [
   {
     "id": 1,
     "sourceCueId": "cue_1",
+    "addressee": "លោកតា",
+    "relationshipType": "grandparent_grandchild",
+    "pronounPair": { "self": "ចៅ", "other": "លោកតា" },
     "khmerText": "អត្ថបទខ្មែរ"
   }
 ]`;
@@ -1963,12 +2054,25 @@ Return ONLY a JSON Array with the exact same ${rescueLines.length} item(s), pres
         validatedById = validMap;
       }
 
+      const parsedMetaById = new Map();
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && item.id !== undefined && item.id !== null) {
+            parsedMetaById.set(String(item.id), item);
+          }
+        }
+      }
+
       for (const inputItem of inputLines) {
         const idKey = String(inputItem.id);
         const cleanKhmer = validatedById.get(idKey);
         const matchIdx = updatedSegments.findIndex((s) => String(s.id) === idKey);
         if (matchIdx !== -1 && cleanKhmer) {
           const prevSeg = updatedSegments[matchIdx];
+          const aiMeta = parsedMetaById.get(idKey) || {};
+          const resolvedAddressee = prevSeg.addressee || (aiMeta.addressee ? String(aiMeta.addressee).trim() : null);
+          const resolvedRelType = prevSeg.relationshipType || normalizeRelationshipType(aiMeta.relationshipType ?? aiMeta.relationship ?? null);
+          const resolvedPronounPair = prevSeg.pronounPair || normalizePronounPair(aiMeta.pronounPair ?? null);
           const preservedOriginalKhmer = prevSeg.originalKhmerText
             || prevSeg.khmerTranslatedText
             || prevSeg.khmerText
@@ -1977,6 +2081,9 @@ Return ONLY a JSON Array with the exact same ${rescueLines.length} item(s), pres
           updatedSegments[matchIdx] = {
             ...prevSeg,
             ...(preservedOriginalKhmer ? { originalKhmerText: preservedOriginalKhmer } : {}),
+            ...(resolvedAddressee ? { addressee: resolvedAddressee } : {}),
+            ...(resolvedRelType ? { relationshipType: resolvedRelType } : {}),
+            ...(resolvedPronounPair ? { pronounPair: resolvedPronounPair } : {}),
             khmerTranslatedText: cleanKhmer,
             khmerText: cleanKhmer,
             khmer: cleanKhmer,

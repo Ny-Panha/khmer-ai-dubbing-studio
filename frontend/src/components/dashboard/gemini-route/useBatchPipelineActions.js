@@ -6,6 +6,7 @@ import {
   isTranslateQueueEnqueueBanner,
 } from '../geminiRouteHelpers';
 import { resolveKillTranslateTarget } from './geminiRouteApiHelpers';
+import { sortEpisodesNumerically } from '../../../features/gemini-route/utils/batchStageSelection';
 
 export function useBatchPipelineActions({
   episodes,
@@ -95,6 +96,7 @@ export function useBatchPipelineActions({
       setBatchInfo('មិនទាន់មានភាគសម្រាប់ដំណើរការទេ');
       return;
     }
+    targetEpisodes = sortEpisodesNumerically(targetEpisodes);
 
     const unscripted = targetEpisodes.filter((ep) => !checkEpisodeHasScript(ep));
     const brokenTarget = targetEpisodes.filter(
