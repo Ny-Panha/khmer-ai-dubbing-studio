@@ -345,6 +345,75 @@ function BatchEpisodeCard({
     return { isRunnerCompact: running, isCurrentCompactRunnerEp: current, isCompactQueued: idx >= 0, compactQueueIdx: idx };
   }, [runnerStates?.compact?.status, runnerStates?.compact?.currentEpId, runnerStates?.compact?.queuedEpIds, ep.id]);
 
+  const storedFitPctText = React.useMemo(() => {
+    const storedSegs = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
+    let measuredFitCount = 0;
+    let fittedSegCount = 0;
+    for (const seg of storedSegs) {
+      const sStart = Number(seg?.startSec);
+      const sEnd = Number(seg?.endSec);
+      const slotDur = (Number.isFinite(sStart) && Number.isFinite(sEnd) && sEnd > sStart)
+        ? (sEnd - sStart)
+        : Number(seg?.slotDuration || seg?.availableSlotDuration || seg?.duration || 0);
+      const audioDur = Number(
+        seg?.audioDurationSec
+        ?? seg?.finalAudioDuration
+        ?? seg?.audioDuration
+        ?? ((Number.isFinite(Number(seg?.audioStartSec)) && Number.isFinite(Number(seg?.audioEndSec)))
+          ? (Number(seg.audioEndSec) - Number(seg.audioStartSec))
+          : 0)
+      );
+      if (slotDur > 0 && audioDur > 0) {
+        measuredFitCount++;
+        const fitsSlotOrRipple = (audioDur - slotDur) < 0.10 || (isAutoFitted && !seg?.audioOverrun && (seg?.trackRow ?? 0) === 0);
+        if (fitsSlotOrRipple && !seg?.audioTrimmed) {
+          fittedSegCount++;
+        }
+      }
+    }
+    return measuredFitCount > 0
+      ? `${((fittedSegCount / measuredFitCount) * 100).toFixed(1)}%`
+      : null;
+  }, [ep.scriptData?.segments, isAutoFitted]);
+
+  const demucsQueueInfo = React.useMemo(() => {
+    const cleanBgmRunning = runnerStates?.clean_bgm?.status === 'running';
+    const all3Running = runnerStates?.all3?.status === 'running';
+    const currentRunnerEp = (cleanBgmRunning && runnerStates?.clean_bgm?.currentEpId === ep.id) ||
+      (all3Running && runnerStates?.all3?.currentEpId === ep.id);
+    const currentRunning = (isSeparatingBatchDemucs && activeDemucsEpisodeId === ep.id) || currentRunnerEp;
+    const localWaitingIds = isSeparatingBatchDemucs
+      ? Array.from(activeDemucsEpisodeIds).filter((id) => id !== activeDemucsEpisodeId)
+      : [];
+    const cleanBgmQueue = cleanBgmRunning && Array.isArray(runnerStates?.clean_bgm?.queuedEpIds)
+      ? runnerStates.clean_bgm.queuedEpIds
+      : [];
+    const cleanBgmCurIdx = cleanBgmQueue.indexOf(runnerStates?.clean_bgm?.currentEpId);
+    const runnerCleanBgmWaitingIds = cleanBgmRunning
+      ? (cleanBgmCurIdx >= 0
+        ? cleanBgmQueue.slice(cleanBgmCurIdx + 1)
+        : cleanBgmQueue.filter((id) => id !== runnerStates?.clean_bgm?.currentEpId))
+      : [];
+    const all3Queue = all3Running && Array.isArray(runnerStates?.all3?.queuedEpIds)
+      ? runnerStates.all3.queuedEpIds
+      : [];
+    const all3CurIdx = all3Queue.indexOf(runnerStates?.all3?.currentEpId);
+    const runnerAll3WaitingIds = all3Running
+      ? (all3CurIdx >= 0
+        ? all3Queue.slice(all3CurIdx + 1)
+        : all3Queue.filter((id) => id !== runnerStates?.all3?.currentEpId))
+      : [];
+    const activeDemucsWaitingIds = localWaitingIds.length > 0
+      ? localWaitingIds
+      : (runnerCleanBgmWaitingIds.length > 0 ? runnerCleanBgmWaitingIds : runnerAll3WaitingIds);
+    const demucsQueueIdx = !currentRunning ? activeDemucsWaitingIds.indexOf(ep.id) : -1;
+    return {
+      isDemucsQueued: demucsQueueIdx >= 0,
+      demucsQueuePos: demucsQueueIdx + 1,
+      demucsQueueTotal: activeDemucsWaitingIds.length,
+    };
+  }, [isSeparatingBatchDemucs, activeDemucsEpisodeIds, activeDemucsEpisodeId, runnerStates?.clean_bgm, runnerStates?.all3, ep.id]);
+
   const showStage1 = cardStageView === 'all' || cardStageView === 'translate';
   const showStageCompact = cardStageView === 'compact' || isCurrentCompactRunnerEp || isCompactQueued || (cardStageView === 'all' && isCompactDone);
   const showStage2 = cardStageView === 'all' || cardStageView === 'tts';
@@ -1169,39 +1238,6 @@ function BatchEpisodeCard({
             }
           };
 
-          const { storedFitPctText } = React.useMemo(() => {
-            const storedSegs = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
-            let measuredFitCount = 0;
-            let fittedSegCount = 0;
-            for (const seg of storedSegs) {
-              const sStart = Number(seg?.startSec);
-              const sEnd = Number(seg?.endSec);
-              const slotDur = (Number.isFinite(sStart) && Number.isFinite(sEnd) && sEnd > sStart)
-                ? (sEnd - sStart)
-                : Number(seg?.slotDuration || seg?.availableSlotDuration || seg?.duration || 0);
-              const audioDur = Number(
-                seg?.audioDurationSec
-                ?? seg?.finalAudioDuration
-                ?? seg?.audioDuration
-                ?? ((Number.isFinite(Number(seg?.audioStartSec)) && Number.isFinite(Number(seg?.audioEndSec)))
-                  ? (Number(seg.audioEndSec) - Number(seg.audioStartSec))
-                  : 0)
-              );
-              if (slotDur > 0 && audioDur > 0) {
-                measuredFitCount++;
-                const fitsSlotOrRipple = (audioDur - slotDur) < 0.10 || (isAutoFitted && !seg?.audioOverrun && (seg?.trackRow ?? 0) === 0);
-                if (fitsSlotOrRipple && !seg?.audioTrimmed) {
-                  fittedSegCount++;
-                }
-              }
-            }
-            return {
-              storedFitPctText: measuredFitCount > 0
-                ? `${((fittedSegCount / measuredFitCount) * 100).toFixed(1)}%`
-                : null,
-            };
-          }, [ep.scriptData?.segments, isAutoFitted]);
-
           return (
             <div style={{ borderBottom: showStage4 ? '1px solid var(--border-subtle)' : 'none' }}>
               {isCurrentAutoFitRunnerEp ? (
@@ -1280,44 +1316,7 @@ function BatchEpisodeCard({
 
           const isCurrentRunning = (isSeparatingBatchDemucs && activeDemucsEpisodeId === ep.id) || isCurrentDemucsRunnerEp;
 
-          const {
-            isDemucsQueued,
-            demucsQueuePos,
-            demucsQueueTotal,
-          } = React.useMemo(() => {
-            const localWaitingIds = isSeparatingBatchDemucs
-              ? Array.from(activeDemucsEpisodeIds).filter((id) => id !== activeDemucsEpisodeId)
-              : [];
-            const cleanBgmQueue = isRunnerCleanBgm && Array.isArray(runnerStates?.clean_bgm?.queuedEpIds)
-              ? runnerStates.clean_bgm.queuedEpIds
-              : [];
-            const cleanBgmCurIdx = cleanBgmQueue.indexOf(runnerStates?.clean_bgm?.currentEpId);
-            const runnerCleanBgmWaitingIds = isRunnerCleanBgm
-              ? (cleanBgmCurIdx >= 0
-                ? cleanBgmQueue.slice(cleanBgmCurIdx + 1)
-                : cleanBgmQueue.filter((id) => id !== runnerStates?.clean_bgm?.currentEpId))
-              : [];
-            const all3Queue = isRunnerAll3 && Array.isArray(runnerStates?.all3?.queuedEpIds)
-              ? runnerStates.all3.queuedEpIds
-              : [];
-            const all3CurIdx = all3Queue.indexOf(runnerStates?.all3?.currentEpId);
-            const runnerAll3WaitingIds = isRunnerAll3
-              ? (all3CurIdx >= 0
-                ? all3Queue.slice(all3CurIdx + 1)
-                : all3Queue.filter((id) => id !== runnerStates?.all3?.currentEpId))
-              : [];
-
-            const activeDemucsWaitingIds = localWaitingIds.length > 0
-              ? localWaitingIds
-              : (runnerCleanBgmWaitingIds.length > 0 ? runnerCleanBgmWaitingIds : runnerAll3WaitingIds);
-            const demucsQueueIdx = !isCurrentRunning ? activeDemucsWaitingIds.indexOf(ep.id) : -1;
-            const queued = demucsQueueIdx >= 0;
-            return {
-              isDemucsQueued: queued,
-              demucsQueuePos: demucsQueueIdx + 1,
-              demucsQueueTotal: activeDemucsWaitingIds.length,
-            };
-          }, [isSeparatingBatchDemucs, activeDemucsEpisodeIds, activeDemucsEpisodeId, isRunnerCleanBgm, runnerStates?.clean_bgm, isRunnerAll3, runnerStates?.all3, ep.id, isCurrentRunning]);
+          const { isDemucsQueued, demucsQueuePos, demucsQueueTotal } = demucsQueueInfo;
 
           const effectiveLiveStats = demucsLiveStats[ep.id] || runnerLiveStats?.demucs?.[ep.id] || (isCurrentRunning ? {
             percent: runnerStates?.clean_bgm?.progress || 5,
