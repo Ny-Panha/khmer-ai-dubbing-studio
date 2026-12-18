@@ -7,7 +7,7 @@ const {
   computeSegmentAudioSignature,
 } = require("../../services/ttsService");
 const { validateKhmerAcknowledgment, getSegmentChineseText } = require("../../utils/translationQuality");
-const { resolveInnerThoughtEffectConfig } = require("../../models/segmentModel");
+const { resolveInnerThoughtEffectConfig, reconcileSegmentTextAliasesFromPrev } = require("../../models/segmentModel");
 const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
 const {
   singleFlightInteractiveTts,
@@ -48,7 +48,7 @@ function mergeUpdatedSingleSegment(existingSeg, updatedSegment, resolvedVoiceMet
     ? { ...(existingSeg?.deliveryVariants || {}), ...(updatedSegment?.deliveryVariants || {}) }
     : undefined;
   const isReadySegment = updatedSegment?.ttsStatus === "ready" && !updatedSegment?.voiceMismatch;
-  return {
+  const merged = {
     ...(existingSeg || {}),
     ...updatedSegment,
     ...resolvedVoiceMeta,
@@ -63,6 +63,7 @@ function mergeUpdatedSingleSegment(existingSeg, updatedSegment, resolvedVoiceMet
     audioTrimStartSec: updatedSegment.audioTrimStartSec ?? existingSeg?.audioTrimStartSec,
     audioTrimEndSec: updatedSegment.audioTrimEndSec ?? existingSeg?.audioTrimEndSec,
   };
+  return existingSeg ? reconcileSegmentTextAliasesFromPrev(merged, existingSeg) : merged;
 }
 
 function invalidateStaleMasterNarration(targetEp, dirCtx) {
@@ -172,6 +173,7 @@ function buildSingleSynthesisOptions(reqBody, params) {
     speed: speedInfo.provided ? requestedSpeedRaw : undefined,
     userCustomSpeed: hasExplicitUserSpeed,
     forceVoice: isManual,
+    honorResolvedVoice: true,
     voiceId: targetVoice,
     deliveryType: delivery.deliveryType,
     audioEffect: delivery.audioEffect,

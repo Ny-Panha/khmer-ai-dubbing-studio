@@ -770,4 +770,92 @@ describe("Single-Segment Instant Regen: Decoupled Master Sync, Single Lock & Fro
       fs.rmSync(seriesDir, { recursive: true, force: true });
     }
   });
+
+  it("9. Non-manual single-segment regen honors resolved targetVoice even when pitch_scan gender differs (prevents 502 VOICE_MISMATCH)", async () => {
+    const { handleSingleSegmentTts } = require("../routes/audio/ttsSingleSegmentHandler");
+    const ttsServiceSrc = fs.readFileSync(path.join(REPO_ROOT, "backend/services/ttsService.js"), "utf8");
+    assert.ok(
+      ttsServiceSrc.includes("if ((options.forceVoice || options.honorResolvedVoice) && options.voiceId)"),
+      "ttsService must honor options.honorResolvedVoice so single-segment text edits never 502 VOICE_MISMATCH"
+    );
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dd_voice_honor_"));
+    let capturedOpts = null;
+    try {
+      const fakeAudio = path.join(tmpDir, "seg_1.mp3");
+      fs.writeFileSync(fakeAudio, Buffer.from("fake-mp3"));
+      const req = {
+        body: {
+          voiceId: "km-KH-SreymomNeural",
+          forceVoice: false,
+          skipPeerDiskScan: true,
+        },
+        aborted: false,
+        once: () => {},
+        removeListener: () => {},
+      };
+      const res = {
+        statusCode: 200,
+        body: null,
+        writableEnded: false,
+        destroyed: false,
+        once: () => {},
+        removeListener: () => {},
+        status(code) { this.statusCode = code; return this; },
+        json(payload) { this.body = payload; this.writableEnded = true; return this; },
+      };
+
+      await handleSingleSegmentTts(req, res, {
+        segment: {
+          id: 1,
+          khmerText: "សួស្តីអ្នកទាំងអស់គ្នា",
+          gender: "male",
+          voiceGender: "male",
+          voiceAssignmentSource: "pitch_scan",
+          voiceId: "km-KH-SreymomNeural",
+        },
+        rawBodyVoiceId: "km-KH-SreymomNeural",
+        rawBodySpeed: undefined,
+        rawBodyRate: undefined,
+        rawBodyUserCustomSpeed: false,
+        hasBodySpeed: false,
+        hasBodyRate: false,
+        autoStretch: true,
+        maxSpeed: 1.35,
+        forceRegen: false,
+        dirCtx: {
+          audioDir: tmpDir,
+          cleanName: "",
+          cleanSeries: "",
+          cleanEpisode: "",
+          isEpisode: false,
+        },
+        generateSingleSegmentAudio: async (seg, _dir, opts) => {
+          capturedOpts = opts;
+          return {
+            ...seg,
+            voiceId: opts.voiceId,
+            khmerVoiceId: opts.voiceId,
+            actualVoiceId: opts.voiceId,
+            audioPath: fakeAudio,
+            audioFile: "seg_1.mp3",
+            audioUrl: "/uploads/seg_1.mp3",
+            audioDurationSec: 1.5,
+            ttsStatus: "ready",
+            _provenanceVerified: true,
+          };
+        },
+      });
+
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body?.success, true);
+      assert.equal(capturedOpts?.forceVoice, false);
+      assert.equal(capturedOpts?.honorResolvedVoice, true);
+      assert.equal(capturedOpts?.voiceId, "km-KH-SreymomNeural");
+      assert.equal(res.body?.segment?.actualVoiceId, "km-KH-SreymomNeural");
+      assert.equal(res.body?.segment?.voiceAssignmentSource, "pitch_scan");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

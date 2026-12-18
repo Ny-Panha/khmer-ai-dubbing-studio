@@ -9,6 +9,7 @@ import {
   resolveSegmentIndex,
   replaceCacheBuster,
   persistSegmentPatchReliably,
+  safePersistTimelineUpdate,
 } from './audioDubbingHelpers';
 import { saveTimelineOperationToLocalStorage } from '../../utils/projectStorage';
 import {
@@ -19,6 +20,7 @@ import {
 } from './segmentTextHelpers';
 import { resolveAutoFitVoiceSwitchWindow } from './voiceSwitchHelpers';
 import { resolveVoiceSwitchSynthesisSettings, preserveFittedClipSlotBounds } from './voiceSwitchMetadata.js';
+import { isGrandparentSpeakerLabel } from '../../utils/pronounUtils';
 
 function pickBestTranslatedKhmerText(res) {
   if (!res || !Array.isArray(res.options) || res.options.length === 0) return '';
@@ -34,6 +36,8 @@ function buildOptimisticTextPatch(newText, autoRegen) {
     khmer: newText,
     khmerText: newText,
     khmerTranslatedText: newText,
+    textKh: newText,
+    manualTextOverride: true,
     audioOutdated: true,
     textStatus: autoRegen ? 'generating' : 'text_updated',
   };
@@ -138,7 +142,9 @@ export function useSegmentTextAndSplit({
         return null;
       }
 
-      const currentItem = (scriptData?.segments && currentScript.segments[segIdx]) || targetSeg;
+      const liveSegments = scriptDataRef.current?.segments || scriptData?.segments || [];
+      const liveIdx = resolveSegmentIndex(liveSegments, segIdOrIndex, targetIndex);
+      const currentItem = (liveIdx !== -1 ? liveSegments[liveIdx] : currentScript.segments[segIdx]) || targetSeg;
       const rawMerged = buildTextRegenMergedSegment({
         targetSeg,
         currentItem,
@@ -149,6 +155,15 @@ export function useSegmentTextAndSplit({
         activeSpeed,
       });
       const merged = preserveFittedClipSlotBounds(rawMerged, fitWindow, wasAutoFitted);
+      const syncedAt = Math.max(Date.now(), Number(scriptDataRef.current?.updatedAt || 0) + 1);
+      const allUpdatedSegments = liveSegments.map((s, i) =>
+        (liveIdx !== -1 ? i === liveIdx : (s.id === segIdOrIndex || i === segIdx || String(s.id) === String(segIdOrIndex)))
+          ? { ...s, ...merged }
+          : s
+      );
+      if (scriptDataRef.current?.segments) {
+        scriptDataRef.current = { ...scriptDataRef.current, segments: allUpdatedSegments, updatedAt: syncedAt };
+      }
 
       setScriptData((prev) => {
         if (!prev?.segments) return prev;
@@ -156,16 +171,13 @@ export function useSegmentTextAndSplit({
         if (idx === -1) return prev;
         const nextSegs = [...prev.segments];
         nextSegs[idx] = { ...nextSegs[idx], ...merged };
-        return { ...prev, segments: nextSegs, updatedAt: Date.now() };
+        return { ...prev, segments: nextSegs, updatedAt: syncedAt };
       });
       setAudioGenerated(true);
       invalidateRendered();
 
-      const allUpdatedSegments = (scriptData?.segments || []).map((s, i) =>
-        s.id === segIdOrIndex || i === segIdx || String(s.id) === String(segIdOrIndex) ? merged : s
-      );
       if (seriesId && episodeId) {
-        const syncedAt = Date.now();
+        const targetEpId = episodeId;
         saveTimelineOperationToLocalStorage(seriesId, episodeId, {
           segments: allUpdatedSegments,
           updatedAt: syncedAt,
@@ -176,7 +188,7 @@ export function useSegmentTextAndSplit({
             seriesId,
             episodeId,
             seg: merged,
-            segIdx,
+            segIdx: liveIdx !== -1 ? liveIdx : segIdx,
             patch: {
               speed: merged.speed,
               appliedSpeed: merged.appliedSpeed,
@@ -196,6 +208,7 @@ export function useSegmentTextAndSplit({
             contextLabel: 'TextRegen:AutoFit',
             setScriptData,
             scriptDataRef,
+            isScopeCurrent: () => activeTtsEpisodeRef.current === targetEpId,
           });
         }
       }
@@ -217,10 +230,11 @@ export function useSegmentTextAndSplit({
     }
   };
 
-  const commitOptimisticTextEdit = (currentScript, segIdx, segIdOrIndex, targetIndex, updatedSeg, textPatch) => {
+  const commitOptimisticTextEdit = (currentScript, segIdx, segIdOrIndex, targetIndex, updatedSeg, textPatch, syncedAt) => {
     scriptDataRef.current = {
       ...currentScript,
       segments: currentScript.segments.map((s, i) => (i === segIdx ? updatedSeg : s)),
+      updatedAt: syncedAt,
     };
     setScriptData((prev) => {
       if (!prev?.segments) return prev;
@@ -228,7 +242,7 @@ export function useSegmentTextAndSplit({
       if (idx === -1) return prev;
       const nextSegs = [...prev.segments];
       nextSegs[idx] = { ...nextSegs[idx], ...textPatch };
-      return { ...prev, segments: nextSegs, updatedAt: Date.now() };
+      return { ...prev, segments: nextSegs, updatedAt: syncedAt };
     });
     invalidateRendered();
   };
@@ -247,7 +261,29 @@ export function useSegmentTextAndSplit({
     const { segKey, currentSeq } = bumpTextSeq(segmentRegenSeqRef.current, targetSeg, segIdx);
     const textPatch = buildOptimisticTextPatch(newText, autoRegen);
     const updatedSeg = { ...targetSeg, ...textPatch };
-    commitOptimisticTextEdit(currentScript, segIdx, segIdOrIndex, targetIndex, updatedSeg, textPatch);
+    const targetEpisodeId = episodeId;
+    const syncedAt = Math.max(Date.now(), Number(currentScript.updatedAt || 0) + 1);
+    commitOptimisticTextEdit(currentScript, segIdx, segIdOrIndex, targetIndex, updatedSeg, textPatch, syncedAt);
+    if (seriesId && targetEpisodeId) {
+      const nextSegments = currentScript.segments.map((s, i) => (i === segIdx ? updatedSeg : s));
+      saveTimelineOperationToLocalStorage(seriesId, targetEpisodeId, {
+        segments: nextSegments,
+        updatedAt: syncedAt,
+        invalidateMaster: false,
+      });
+      persistSegmentPatchReliably({
+        seriesId,
+        episodeId: targetEpisodeId,
+        seg: updatedSeg,
+        segIdx,
+        patch: textPatch,
+        updatedAt: syncedAt,
+        contextLabel: 'SegmentTextEdit',
+        setScriptData,
+        scriptDataRef,
+        isScopeCurrent: () => activeTtsEpisodeRef.current === targetEpisodeId,
+      });
+    }
     if (!autoRegen || !cleanText) return updatedSeg;
 
     return runTextAutoRegen({
@@ -273,8 +309,16 @@ export function useSegmentTextAndSplit({
     newSegments.splice(segIdx, 1, seg1, seg2);
     const reindexed = newSegments.map((sItem, idx) => ({ ...sItem, id: idx + 1, segmentId: idx + 1 }));
 
-    setScriptData((prev) => (prev ? { ...prev, segments: reindexed, updatedAt: Date.now() } : prev));
+    const splitAt = Math.max(Date.now(), Number(scriptDataRef.current?.updatedAt || scriptData?.updatedAt || 0) + 1);
+    if (scriptDataRef.current) {
+      scriptDataRef.current = { ...scriptDataRef.current, segments: reindexed, updatedAt: splitAt };
+    }
+    setScriptData((prev) => (prev ? { ...prev, segments: reindexed, updatedAt: splitAt } : prev));
     invalidateRendered();
+    if (seriesId && episodeId) {
+      saveTimelineOperationToLocalStorage(seriesId, episodeId, { segments: reindexed, updatedAt: splitAt, invalidateMaster: true });
+      safePersistTimelineUpdate(seriesId, episodeId, reindexed, 'SplitSegment', { updatedAt: splitAt });
+    }
     if (setSelectedSegmentId) setSelectedSegmentId(uid2);
 
     const fallbackVoice = targetSeg.speakerGender === 'FEMALE' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural';
@@ -292,7 +336,15 @@ export function useSegmentTextAndSplit({
       if (res1) finalSegments[segIdx] = { ...finalSegments[segIdx], ...res1, audioOutdated: false };
       if (res2) finalSegments[segIdx + 1] = { ...finalSegments[segIdx + 1], ...res2, audioOutdated: false };
 
-      setScriptData((prev) => (prev ? { ...prev, segments: finalSegments, updatedAt: Date.now() } : prev));
+      const finalAt = Math.max(Date.now(), splitAt + 1);
+      if (scriptDataRef.current) {
+        scriptDataRef.current = { ...scriptDataRef.current, segments: finalSegments, updatedAt: finalAt };
+      }
+      setScriptData((prev) => (prev ? { ...prev, segments: finalSegments, updatedAt: finalAt } : prev));
+      if (seriesId && episodeId) {
+        saveTimelineOperationToLocalStorage(seriesId, episodeId, { segments: finalSegments, updatedAt: finalAt, invalidateMaster: true });
+        safePersistTimelineUpdate(seriesId, episodeId, finalSegments, 'SplitSegment:Tts', { updatedAt: finalAt });
+      }
       setAudioGenerated(true);
       const stillOutdated = finalSegments.some((segment) => segment.audioOutdated);
       setAudioOutdated(true);
@@ -328,8 +380,9 @@ export function useSegmentTextAndSplit({
 
     try {
       console.log(`[Translate Segment] Retranslating segment #${segLabel} ("${textToTranslate}")...`);
+      const safeSpeaker = isGrandparentSpeakerLabel(targetSeg.speaker) ? undefined : targetSeg.speaker;
       const res = await retranslateSegmentApi(textToTranslate, {
-        speaker: targetSeg.speaker,
+        speaker: safeSpeaker,
         gender: firstTruthy(targetSeg.voiceGender, targetSeg.speakerGender, targetSeg.gender),
         durationSec: resolveTranslateDurationSec(targetSeg),
       });
@@ -339,15 +392,52 @@ export function useSegmentTextAndSplit({
       if (!bestText) return null;
 
       const updated = buildTranslatedSegment(targetSeg, bestText);
-      const nextScriptUpdatedAt = Date.now();
+      const nextScriptUpdatedAt = Math.max(Date.now(), Number(scriptDataRef.current?.updatedAt || scriptData?.updatedAt || 0) + 1);
+      const liveSegs = scriptDataRef.current?.segments || scriptData?.segments || [];
+      const liveIdx = resolveSegmentIndex(liveSegs, segIdOrIndex, targetIndex, true);
+      const nextSegments = liveIdx !== -1
+        ? liveSegs.map((seg, i) => (i === liveIdx ? buildTranslatedSegment(seg, bestText) : seg))
+        : liveSegs;
+      if (scriptDataRef.current?.segments && liveIdx !== -1) {
+        scriptDataRef.current = { ...scriptDataRef.current, segments: nextSegments, updatedAt: nextScriptUpdatedAt };
+      }
       setScriptData((prev) => {
         if (!prev?.segments) return prev;
-        const liveIdx = resolveSegmentIndex(prev.segments, segIdOrIndex, targetIndex, true);
-        if (liveIdx === -1) return prev;
+        const idx = resolveSegmentIndex(prev.segments, segIdOrIndex, targetIndex, true);
+        if (idx === -1) return prev;
         const nextSegs = [...prev.segments];
-        nextSegs[liveIdx] = buildTranslatedSegment(prev.segments[liveIdx], bestText);
+        nextSegs[idx] = buildTranslatedSegment(prev.segments[idx], bestText);
         return { ...prev, segments: nextSegs, updatedAt: nextScriptUpdatedAt };
       });
+      if (seriesId && targetEpisodeId && liveIdx !== -1) {
+        saveTimelineOperationToLocalStorage(seriesId, targetEpisodeId, {
+          segments: nextSegments,
+          updatedAt: nextScriptUpdatedAt,
+          invalidateMaster: false,
+        });
+        persistSegmentPatchReliably({
+          seriesId,
+          episodeId: targetEpisodeId,
+          seg: nextSegments[liveIdx],
+          segIdx: liveIdx,
+          patch: {
+            khmer: bestText,
+            khmerText: bestText,
+            khmerTranslatedText: bestText,
+            textKh: bestText,
+            manualTextOverride: true,
+            audioOutdated: true,
+            textStatus: 'text_updated',
+            reviewNeeded: false,
+            ttsStatus: 'pending',
+          },
+          updatedAt: nextScriptUpdatedAt,
+          contextLabel: 'TranslateSingleSegment',
+          setScriptData,
+          scriptDataRef,
+          isScopeCurrent: () => activeTtsEpisodeRef.current === targetEpisodeId,
+        });
+      }
       setAudioOutdated(true);
       invalidateRendered(targetEpisodeId);
       return updated;

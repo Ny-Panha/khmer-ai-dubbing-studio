@@ -218,4 +218,23 @@ test('skipTts/skipped_non_speech cues and recovered segments with stale _failed 
   assert.equal(buildEpisodeSummary(failedEp).summaryStats.vm, 1);
   assert.equal(feHelpers.checkEpisodeHasAudioReady(failedEp), false);
   assert.equal(feHelpers.getEpisodeMissingAudioCount(failedEp), 1);
+
+  // Standalone scoff cue '切' with empty_text must be skipped as non-speech (never stuck at 0 missing)
+  // while real dialogue containing '切' must NOT be skipped.
+  assert.equal(shouldSkipNonSpeechTts({ chineseText: '切', khmerText: '' }), true);
+  assert.equal(shouldSkipNonSpeechTts({ chineseText: '一切都好', khmerText: '' }), false);
+  assert.equal(shouldSkipNonSpeechTts({ chineseText: '切菜', khmerText: '' }), false);
+  const scoffEp = {
+    id: 'ep_66',
+    scriptData: {
+      segments: [
+        { id: 1, chineseText: '你好', khmerText: 'សួស្តី', audioUrl: '/uploads/ep_66/1.mp3', ttsStatus: 'ready', audioGenerated: true },
+        { id: 26, chineseText: '切', khmerText: '', skipTts: true, ttsStatus: 'empty_text', audioOutdated: true, audioUrl: null },
+      ],
+    },
+  };
+  assert.equal(scanEpisodeBrokenSegments(scoffEp).totalBrokenCount, 0);
+  assert.equal(buildEpisodeSummary(scoffEp).summaryStats.ar, 1);
+  assert.equal(feHelpers.checkEpisodeHasAudioReady(scoffEp), true);
+  assert.equal(feHelpers.getEpisodeMissingAudioCount(scoffEp), 0);
 });

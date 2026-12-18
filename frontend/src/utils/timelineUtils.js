@@ -5,6 +5,7 @@ import {
   getSegmentTimelineDuration,
 } from './timestampUtils.js';
 import { isGapClip, resolveVoiceSegmentBounds } from './timelineOps.js';
+import { stripBlockedGrandparentPronounMeta } from './pronounUtils.js';
 export { doesClipMatchSegment } from './timelineOps.js';
 
 /**
@@ -754,15 +755,16 @@ export function sanitizeScriptData(scriptData) {
     .filter((seg) => seg && typeof seg === 'object')
     .map((seg, idx) => {
       const cn = (seg.chineseText || seg.originalChineseText || seg.originalText || seg.original || seg.chinese || '').trim();
+      const cleanSeg = stripBlockedGrandparentPronounMeta(seg);
       return {
-        ...seg,
-        id: seg.id ?? seg.segmentId ?? idx + 1,
-        segmentId: seg.segmentId ?? seg.id ?? idx + 1,
+        ...cleanSeg,
+        id: cleanSeg.id ?? cleanSeg.segmentId ?? idx + 1,
+        segmentId: cleanSeg.segmentId ?? cleanSeg.id ?? idx + 1,
         chineseText: cn,
         originalChineseText: cn,
         originalText: cn,
         original: cn,
-        _uid: seg._uid || `seg_${idx + 1}_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
+        _uid: cleanSeg._uid || `seg_${idx + 1}_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
       };
     });
   return {

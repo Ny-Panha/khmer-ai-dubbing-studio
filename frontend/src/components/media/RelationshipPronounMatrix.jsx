@@ -297,7 +297,7 @@ export default function RelationshipPronounMatrix({
       ) : (
         !isFormOpen && (
           <div style={{ fontSize: '0.69rem', color: 'var(--text-dim)', lineHeight: 1.45 }}>
-            កំណត់គូតួអង្គ (ឧ. តួស្រី → លោកតា : ចៅ/លោកតា) ដើម្បីឱ្យ AI ប្រើសព្វនាមខ្មែរត្រូវតាមឈុត។
+            កំណត់គូតួអង្គ (ឧ. តួស្រី → តួប្រុស : អូន/បង ឬ កូន → ម៉ាក់/ប៉ា) ដើម្បីឱ្យ AI ប្រើសព្វនាមខ្មែរត្រូវតាមឈុត។
           </div>
         )
       )}
@@ -384,7 +384,7 @@ export default function RelationshipPronounMatrix({
               list={characterSuggestions.length > 0 ? datalistId : undefined}
               value={form.to}
               onChange={(e) => setForm((p) => ({ ...p, to: e.target.value }))}
-              placeholder="អ្នកស្ដាប់ (ឧ. លោកតា)"
+              placeholder="អ្នកស្ដាប់ (ឧ. តួប្រុស)"
               className="capcut-input"
               style={{ fontSize: '0.72rem', padding: '4px 7px' }}
             />
@@ -415,7 +415,7 @@ export default function RelationshipPronounMatrix({
               type="text"
               value={form.selfKh}
               onChange={(e) => setForm((p) => ({ ...p, selfKh: e.target.value }))}
-              placeholder="ហៅខ្លួនឯង (ឧ. ចៅ)"
+              placeholder="ហៅខ្លួនឯង (ឧ. អូន)"
               className="capcut-input"
               style={{ fontSize: '0.72rem', padding: '4px 7px' }}
             />
@@ -423,7 +423,7 @@ export default function RelationshipPronounMatrix({
               type="text"
               value={form.otherKh}
               onChange={(e) => setForm((p) => ({ ...p, otherKh: e.target.value }))}
-              placeholder="ហៅអ្នកស្ដាប់ (ឧ. លោកតា)"
+              placeholder="ហៅអ្នកស្ដាប់ (ឧ. បង)"
               className="capcut-input"
               style={{ fontSize: '0.72rem', padding: '4px 7px' }}
             />
@@ -454,7 +454,7 @@ export default function RelationshipPronounMatrix({
                   type="text"
                   value={form.reverseSelfKh}
                   onChange={(e) => setForm((p) => ({ ...p, reverseSelfKh: e.target.value }))}
-                  placeholder="ត្រឡប់: ហៅខ្លួន (ឧ. តា)"
+                  placeholder="ត្រឡប់: ហៅខ្លួន (ឧ. បង)"
                   className="capcut-input"
                   style={{ fontSize: '0.70rem', padding: '4px 7px' }}
                 />
@@ -462,7 +462,7 @@ export default function RelationshipPronounMatrix({
                   type="text"
                   value={form.reverseOtherKh}
                   onChange={(e) => setForm((p) => ({ ...p, reverseOtherKh: e.target.value }))}
-                  placeholder="ត្រឡប់: ហៅអ្នកស្ដាប់ (ឧ. ចៅ)"
+                  placeholder="ត្រឡប់: ហៅអ្នកស្ដាប់ (ឧ. អូន)"
                   className="capcut-input"
                   style={{ fontSize: '0.70rem', padding: '4px 7px' }}
                 />

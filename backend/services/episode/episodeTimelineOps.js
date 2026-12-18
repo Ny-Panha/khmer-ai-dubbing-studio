@@ -1,5 +1,9 @@
 const { getSegmentIdentityKeys, getVideoClipIdentity } = require('../../models/episodeModel');
 const {
+  syncSegmentTextAliasesOnPatch,
+  reconcileSegmentTextAliasesFromPrev,
+} = require('../../models/segmentModel');
+const {
   getProjectsDir,
   sanitizeProjectName,
   sanitizeEpisodeId,
@@ -164,13 +168,42 @@ function invalidateEpisodeMasterFields(episode, { markOutdated = false } = {}) {
   }
 }
 
+function buildSegmentLookupByIdentity(segments) {
+  const byKey = new Map();
+  if (!Array.isArray(segments)) return byKey;
+  segments.forEach((seg, idx) => {
+    if (!seg || typeof seg !== 'object') return;
+    if (seg._uid) byKey.set(`u:${seg._uid}`, seg);
+    if (seg.id !== undefined && seg.id !== null) byKey.set(`i:${seg.id}`, seg);
+    if (seg.segmentId !== undefined && seg.segmentId !== null) byKey.set(`s:${seg.segmentId}`, seg);
+    byKey.set(`idx:${idx}`, seg);
+  });
+  return byKey;
+}
+
+function reconcileIncomingSegmentsTextAliases(segments, existingSegs) {
+  if (!Array.isArray(segments) || segments.length === 0 || !Array.isArray(existingSegs) || existingSegs.length === 0) {
+    return segments;
+  }
+  const prevByKey = buildSegmentLookupByIdentity(existingSegs);
+  return segments.map((seg, idx) => {
+    if (!seg || typeof seg !== 'object') return seg;
+    const prev = (seg._uid && prevByKey.get(`u:${seg._uid}`))
+      || (seg.id !== undefined && seg.id !== null && prevByKey.get(`i:${seg.id}`))
+      || (seg.segmentId !== undefined && seg.segmentId !== null && prevByKey.get(`s:${seg.segmentId}`))
+      || prevByKey.get(`idx:${idx}`);
+    return prev ? reconcileSegmentTextAliasesFromPrev(seg, prev) : seg;
+  });
+}
+
 function applyUpdateSegmentsOp(episode, segments, nextTrackTimestamp) {
   const updatedAt = nextTrackTimestamp(episode.scriptData?.updatedAt);
   const existingSegs = Array.isArray(episode.scriptData?.segments) ? episode.scriptData.segments : [];
-  const { deliveryChanged, voiceOrMuteChanged } = classifySegmentAudioChanges(existingSegs, segments);
+  const alignedSegments = reconcileIncomingSegmentsTextAliases(segments, existingSegs);
+  const { deliveryChanged, voiceOrMuteChanged } = classifySegmentAudioChanges(existingSegs, alignedSegments);
   const safeSegments = existingSegs.length > 0
-    ? preserveSegmentAudioFromDisk(segments, existingSegs)
-    : segments;
+    ? preserveSegmentAudioFromDisk(alignedSegments, existingSegs)
+    : alignedSegments;
   episode.scriptData = {
     ...(episode.scriptData || {}),
     segments: safeSegments,
@@ -259,7 +292,7 @@ function applyPatchSegmentOp(episode, { segmentId, segmentUid, segmentIndex, pat
     return { updatedAt };
   }
   const prevSeg = existingSegs[idx] || {};
-  const nextSeg = { ...prevSeg, ...patch };
+  const nextSeg = syncSegmentTextAliasesOnPatch(prevSeg, patch, { ...prevSeg, ...patch });
   const { deliveryChanged, voiceOrMuteChanged } = classifySegmentAudioChanges([prevSeg], [nextSeg]);
   existingSegs[idx] = nextSeg;
   episode.scriptData = {

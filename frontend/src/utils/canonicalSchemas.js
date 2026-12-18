@@ -5,6 +5,7 @@
  */
 
 import { parseTimeToSeconds } from './timestampUtils.js';
+import { isBlockedGrandparentPronounMeta } from './pronounUtils.js';
 
 /**
  * @typedef {Object} CanonicalSegment
@@ -202,9 +203,9 @@ function firstNonEmptyText(...values) {
 export function getSegmentChineseText(seg) {
   if (!seg || typeof seg !== 'object') return '';
   return firstNonEmptyText(
-    seg.textZh,
     seg.originalChineseText,
     seg.chineseText,
+    seg.textZh,
     seg.originalText,
     seg.original,
     seg.sourceText
@@ -213,16 +214,18 @@ export function getSegmentChineseText(seg) {
 
 /**
  * Unified translated Khmer text getter across canonical `textKh` and legacy aliases.
+ * Prioritizes actively edited `khmerText`/`khmerTranslatedText`/`khmer` over `textKh` so
+ * a stale `textKh` from an older save can never revert newer user edits.
  * @param {Object|null|undefined} seg
  * @returns {string}
  */
 export function getSegmentKhmerText(seg) {
   if (!seg || typeof seg !== 'object') return '';
   return firstNonEmptyText(
-    seg.textKh,
     seg.khmerText,
     seg.khmerTranslatedText,
     seg.khmer,
+    seg.textKh,
     seg.khmer_dialogue
   );
 }
@@ -397,6 +400,11 @@ export function normalizeSegment(raw = {}, index = 0, options = {}) {
 
   delete normalized.isMuted;
   delete normalized.skipTTS;
+  if (isBlockedGrandparentPronounMeta(normalized)) {
+    delete normalized.addressee;
+    delete normalized.relationshipType;
+    delete normalized.pronounPair;
+  }
   return normalized;
 }
 

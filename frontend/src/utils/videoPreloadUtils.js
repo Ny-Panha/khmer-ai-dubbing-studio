@@ -23,7 +23,18 @@ export function resolveEpisodeRawVideoUrl(episode) {
   return null;
 }
 
-export function resolveNextEpisodeVideoSource({ episodes = [], currentEpisodeId = null } = {}) {
+export function episodeHasVideo(episode) {
+  if (!episode || typeof episode !== 'object') return false;
+  if (episode.hasVideo) return true;
+  if (resolveEpisodeRawVideoUrl(episode)) return true;
+  if (episode.sourceVideoPath || episode.video?.videoPath) return true;
+  if (episode.video && typeof episode.video === 'object' && Object.keys(episode.video).length > 0) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveNextAutoPlayEpisode({ episodes = [], currentEpisodeId = null } = {}) {
   if (!Array.isArray(episodes) || episodes.length < 2 || currentEpisodeId === null || currentEpisodeId === undefined) {
     return null;
   }
@@ -31,7 +42,11 @@ export function resolveNextEpisodeVideoSource({ episodes = [], currentEpisodeId 
   if (curIdx < 0 || curIdx + 1 >= episodes.length) return null;
 
   const remaining = episodes.slice(curIdx + 1);
-  const nextEp = remaining.find((ep) => Boolean(resolveEpisodeRawVideoUrl(ep))) || remaining[0];
+  return remaining.find((ep) => episodeHasVideo(ep)) || remaining[0] || null;
+}
+
+export function resolveNextEpisodeVideoSource({ episodes = [], currentEpisodeId = null } = {}) {
+  const nextEp = resolveNextAutoPlayEpisode({ episodes, currentEpisodeId });
   if (!nextEp?.id) return null;
 
   const rawVideoUrl = resolveEpisodeRawVideoUrl(nextEp);

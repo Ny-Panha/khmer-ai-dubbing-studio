@@ -28,39 +28,46 @@ import {
   isSegmentGenderUncertain,
   resolveSegmentGenderBadgeState,
 } from '../../utils/speakerGenderUtils';
-import { getSegmentPronounBadgeInfo } from '../../utils/pronounUtils';
+import { isGrandparentSpeakerLabel } from '../../utils/pronounUtils';
 import SpeakerGenderScanBar from './SpeakerGenderScanBar';
 
 function DebouncedScriptTextarea({ value, onChange, onBlur, placeholder, className, style, rows = 2 }) {
   const [localVal, setLocalVal] = React.useState(value || '');
   const timerRef = React.useRef(null);
   const committedRef = React.useRef(value || '');
+  const latestValRef = React.useRef(value || '');
+  const onChangeRef = React.useRef(onChange);
+  onChangeRef.current = onChange;
 
   React.useEffect(() => {
     if (value !== committedRef.current) {
       setLocalVal(value || '');
+      latestValRef.current = value || '';
       committedRef.current = value || '';
     }
   }, [value]);
+
+  const commit = React.useCallback((val) => {
+    if (val === committedRef.current) return;
+    committedRef.current = val;
+    onChangeRef.current?.(val);
+  }, []);
 
   React.useEffect(() => () => {
     if (timerRef.current) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
+      commit(latestValRef.current);
     }
-  }, []);
-
-  const commit = (val) => {
-    if (val === committedRef.current) return;
-    committedRef.current = val;
-    onChange(val);
-  };
+  }, [commit]);
 
   const handleChange = (e) => {
     const next = e.target.value;
     setLocalVal(next);
+    latestValRef.current = next;
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => {
+      timerRef.current = null;
       commit(next);
     }, 350);
   };
@@ -70,6 +77,7 @@ function DebouncedScriptTextarea({ value, onChange, onBlur, placeholder, classNa
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    latestValRef.current = e.target.value;
     commit(e.target.value);
     if (onBlur) onBlur(e);
   };
@@ -142,8 +150,9 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
         const segDurationSec = Number(seg.duration) > 0
           ? Number(seg.duration)
           : (rawEnd > rawStart ? Number((rawEnd - rawStart).toFixed(2)) : undefined);
+        const safeSpeaker = isGrandparentSpeakerLabel(seg.speaker) ? undefined : seg.speaker;
         const res = await retranslateSegmentApi(textToTranslate, {
-          speaker: seg.speaker,
+          speaker: safeSpeaker,
           gender: seg.voiceGender || seg.speakerGender || seg.gender,
           durationSec: segDurationSec,
         });
@@ -167,7 +176,6 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
 
   const voiceMeta = resolveVoiceMeta(seg);
   const badge = resolveSegmentGenderBadgeState(seg);
-  const pronounBadge = getSegmentPronounBadgeInfo(seg);
   const isFemaleVoice = badge.gender === 'female';
   const isUncertainVoice = badge.isUncertain;
   const speakerDisplayName = cleanKhmerText(seg.speakerName || seg.speaker || '');
@@ -309,31 +317,6 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
               />
             )}
           </button>
-
-          {/* Subtle Addressee & Pronoun Pair Pill (when present on segment) */}
-          {pronounBadge && (
-            <span
-              data-testid="segment-pronoun-pill"
-              title={pronounBadge.tooltip}
-              style={{
-                fontSize: '10.5px',
-                padding: '1px 6px',
-                borderRadius: 'var(--radius-xs)',
-                background: 'rgba(139, 92, 246, 0.12)',
-                border: '1px solid rgba(167, 139, 250, 0.3)',
-                color: '#DDD6FE',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                maxWidth: '100%',
-                whiteSpace: 'nowrap',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-              }}
-            >
-              {pronounBadge.label}
-            </span>
-          )}
 
           {/* 1-Click Male / Female quick pick for Uncertain (160-175 Hz) segments */}
           {isUncertainVoice && onToggleSegmentGender && (

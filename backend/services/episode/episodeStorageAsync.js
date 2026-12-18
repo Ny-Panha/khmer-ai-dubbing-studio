@@ -25,6 +25,9 @@ const {
   compactRedundantEpisodeScriptCopies,
 } = require('./episodeJsonStore');
 const { applySafeDiskHydration } = require('./episodeHydration');
+const {
+  stripAutoRelationshipMetadataFromSegments,
+} = require('../../utils/translationQuality');
 
 let seriesListCacheModule = null;
 function notifySeriesListCacheInvalidated(seriesId, projectsDir) {
@@ -73,10 +76,18 @@ async function readSeriesManifestAsync(seriesId, options = {}) {
   return manifest;
 }
 
-async function persistHydratedEpisodeBestEffort(loaded, dataPath) {
+async function persistHydratedEpisodeBestEffort(loaded, dataPath, preReadStat = null, lockKey = null) {
   try {
+    if (lockKey && seriesCreationLocks.has(lockKey)) return;
+    if (preReadStat) {
+      const currentStat = await fsp.stat(dataPath);
+      if (currentStat.mtimeMs !== preReadStat.mtimeMs || currentStat.size !== preReadStat.size) {
+        return;
+      }
+    }
     const epData = extractEpisodeData(loaded);
     if (Object.keys(epData).length > 0) {
+      if (lockKey && seriesCreationLocks.has(lockKey)) return;
       await atomicWriteJsonAsync(dataPath, epData);
     }
   } catch (_err) {
@@ -92,6 +103,12 @@ async function readEpisodeFromManifestAsync(seriesId, episode, options = {}) {
   const dataPath = getEpisodeDataPath(seriesDir, episode.id);
   let loaded = episode;
   let hadDataFile = false;
+  let preReadStat = null;
+  try {
+    preReadStat = await fsp.stat(dataPath);
+  } catch (_err) {
+    preReadStat = null;
+  }
   const loadedData = await readJsonFileWithRetryAsync(dataPath);
   if (loadedData) {
     await recordSidecarCacheFromDiskAsync(dataPath, loadedData.raw);
@@ -100,10 +117,15 @@ async function readEpisodeFromManifestAsync(seriesId, episode, options = {}) {
   }
 
   const shouldSkipDiskHydration = options.skipDiskHydration === true || options.skipHydration === true;
+  const lockKey = getSeriesLockKey(cleanSeries, projectsDir);
+  let strippedAutoRelationships = false;
+  if (hadDataFile && Array.isArray(loaded?.scriptData?.segments)) {
+    strippedAutoRelationships = stripAutoRelationshipMetadataFromSegments(loaded.scriptData.segments);
+  }
   if (hadDataFile && !shouldSkipDiskHydration) {
-    const mutated = applySafeDiskHydration(loaded, cleanSeries, seriesDir, projectsDir);
-    if (mutated && !seriesCreationLocks.has(getSeriesLockKey(cleanSeries, projectsDir))) {
-      await persistHydratedEpisodeBestEffort(loaded, dataPath);
+    const mutated = applySafeDiskHydration(loaded, cleanSeries, seriesDir, projectsDir) || strippedAutoRelationships;
+    if (mutated && !seriesCreationLocks.has(lockKey)) {
+      await persistHydratedEpisodeBestEffort(loaded, dataPath, preReadStat, lockKey);
     }
   }
   if (hadDataFile && options.skipNormalize !== true) {
@@ -124,7 +146,10 @@ async function readSeriesMetadataAsync(seriesId, options = {}) {
     if (err.code !== 'ENOENT') throw err;
   }
   const episodes = await Promise.all(
-    (manifest.episodes || []).map((ep) => readEpisodeFromManifestAsync(seriesId, ep, options))
+    (manifest.episodes || []).map((ep) => readEpisodeFromManifestAsync(seriesId, ep, {
+      ...options,
+      seriesGlossary: manifest.glossary,
+    }))
   );
   return { ...manifest, ...seriesData, episodes };
 }
@@ -135,7 +160,10 @@ async function readEpisodeMetadataAsync(seriesId, episodeId, options = {}) {
   const episode = (manifest.episodes || []).find(
     (ep) => sanitizeEpisodeId(ep.id) === sanitizeEpisodeId(episodeId)
   );
-  return readEpisodeFromManifestAsync(seriesId, episode, options);
+  return readEpisodeFromManifestAsync(seriesId, episode, {
+    ...options,
+    seriesGlossary: manifest.glossary,
+  });
 }
 
 async function mergeAndWriteEpisodeDataAsync(episodePath, episodeData) {

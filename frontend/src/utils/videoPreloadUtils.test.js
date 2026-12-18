@@ -8,7 +8,9 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 import {
+  episodeHasVideo,
   resolveEpisodeRawVideoUrl,
+  resolveNextAutoPlayEpisode,
   resolveNextEpisodeVideoSource,
   shouldPreloadNextEpisodeVideo,
   NextEpisodeVideoPreloader,
@@ -33,6 +35,29 @@ test('resolveNextEpisodeVideoSource resolves upcoming episode video and skips em
     thumbnailUrl: null,
   });
   assert.equal(resolveNextEpisodeVideoSource({ episodes, currentEpisodeId: 'ep_3' }), null);
+});
+
+test('auto-next and preloader never skip unhydrated summary episodes (ep_3..ep_50) to jump to hydrated ep_51', () => {
+  const episodes = [
+    { id: 'ep_1', hasVideo: true, isSummary: true, video: null },
+    { id: 'ep_2', hasVideo: true, video: { videoUrl: '/uploads/projects/s1/episodes/ep_2/ep_2_source.mp4' } },
+    { id: 'ep_3', hasVideo: true, isSummary: true, video: null },
+    { id: 'ep_4', hasVideo: true, isSummary: true, video: {} },
+    { id: 'ep_51', hasVideo: true, video: { videoUrl: '/uploads/projects/s1/episodes/ep_51/ep_51_source.mp4' } },
+  ];
+
+  assert.equal(episodeHasVideo(episodes[2]), true);
+  assert.equal(episodeHasVideo(episodes[3]), true);
+  assert.equal(episodeHasVideo({ id: 'ep_empty', hasVideo: false, video: null }), false);
+  assert.equal(episodeHasVideo({ id: 'ep_empty_obj', video: {} }), false);
+
+  // Auto-next from ep_2 must advance to ep_3, never skip summary episodes to ep_51
+  const nextAuto = resolveNextAutoPlayEpisode({ episodes, currentEpisodeId: 'ep_2' });
+  assert.equal(nextAuto?.id, 'ep_3');
+
+  // Preloader must stop at ep_3 (returning null since ep_3 URL isn't hydrated yet) instead of preloading ep_51
+  const nextPreload = resolveNextEpisodeVideoSource({ episodes, currentEpisodeId: 'ep_2' });
+  assert.equal(nextPreload, null);
 });
 
 test('shouldPreloadNextEpisodeVideo gates on current readyState >= 2 and last-12s window while playing', () => {
@@ -169,7 +194,7 @@ test('Backend mediaStream serves HTTP 206 Partial Content for head, open-ended, 
   const testDir = path.join(uploadsDir, testSubdirName);
   const testMp4 = path.join(testDir, 'sample.mp4');
   fs.mkdirSync(testDir, { recursive: true });
-  const payload = Buffer.alloc(3 * 1024 * 1024, 0x41);
+  const payload = Buffer.alloc(5 * 1024 * 1024, 0x41);
   // Write distinct tail bytes to confirm suffix-range accuracy
   Buffer.from('MOOV_TAIL_OK').copy(payload, payload.length - 12);
   fs.writeFileSync(testMp4, payload);
@@ -190,10 +215,10 @@ test('Backend mediaStream serves HTTP 206 Partial Content for head, open-ended, 
     assert.equal(resHead.headers.get('cache-control'), 'no-store');
     await resHead.body?.cancel();
 
-    // 2. Open-ended range -> 206 capped at 2MB VIDEO_CHUNK_SIZE
+    // 2. Open-ended range -> 206 capped at 4MB VIDEO_CHUNK_SIZE
     const resOpen = await fetch(baseUrl, { headers: { Range: 'bytes=0-' } });
     assert.equal(resOpen.status, 206);
-    assert.equal(resOpen.headers.get('content-range'), `bytes 0-${2 * 1024 * 1024 - 1}/${payload.length}`);
+    assert.equal(resOpen.headers.get('content-range'), `bytes 0-${4 * 1024 * 1024 - 1}/${payload.length}`);
     await resOpen.body?.cancel();
 
     // 3. Suffix range (moov-at-end probe) -> 206 last 12 bytes
@@ -216,6 +241,7 @@ test('Backend mediaStream serves HTTP 206 Partial Content for head, open-ended, 
     assert.equal(resAfterAbort.status, 206);
     await resAfterAbort.arrayBuffer();
   } finally {
+    server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(testDir, { recursive: true, force: true });
   }
@@ -237,4 +263,6 @@ test('VideoPlayerPreview.jsx wires preload="auto", playsInline, poster, readySta
   assert.ok(playerSrc.includes('video.readyState >= 2'));
   assert.ok(playerSrc.includes('NextEpisodeVideoPreloader'));
   assert.ok(appSrc.includes('nextEpisodeVideoUrl={nextEpisodeVideoInfo?.rawVideoUrl || null}'));
+  assert.ok(appSrc.includes('resolveNextAutoPlayEpisode({ episodes: eps, currentEpisodeId: curEpId })'));
+  assert.ok(appSrc.includes('eps.filter((ep) => episodeHasVideo(ep))'));
 });

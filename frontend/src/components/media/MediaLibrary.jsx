@@ -195,6 +195,8 @@ function MediaLibrary({
       item.audioOutdated = true;
       item.khmer = value;
       item.khmerText = value;
+      item.khmerTranslatedText = value;
+      item.textKh = value;
       if (onUpdateSegmentText) {
         onUpdateSegmentText(item.id || index, value, false, index);
         return;

@@ -41,6 +41,8 @@ const {
   verifiedDialogueGender,
   getNonSpeechLabel,
   shouldSkipNonSpeechTts,
+  isGrandparentPronounMeta,
+  hasLockedGrandparentRelationship,
 } = require("../utils/translationQuality");
 const {
   normalizeRelationshipType,
@@ -71,7 +73,7 @@ const systemPrompt = `
    - ប្រសិនបើអ្នកនិយាយជាមនុស្សស្រី ត្រូវដាក់ឈ្មោះថា "តួស្រី"។
    - ហាមដាក់ឈ្មោះមិនច្បាស់លាស់ (ឧ. "មនុស្សម្នាក់", "សំឡេងអនាមិក")។
 5. សព្វនាមតាមអ្នកនិយាយ→អ្នកស្តាប់ (SPEAKER → ADDRESSEE KHMER PRONOUNS):
-   - មុនបកប្រែ "我 / 你" ត្រូវពិនិត្យថាអ្នកនិយាយកំពុងនិយាយជាមួយអ្នកណា (ប្ដី/ប្រពន្ធ/សង្សារ = "បង/អូន", កូន→ប៉ា/ម៉ាក់ = "កូន/ប៉ា-ម៉ាក់", ចៅ→លោកតា/លោកយាយ = "ចៅ/លោកតា-លោកយាយ", ប្អូន→បង = "អូន/បងប្រុស-បងស្រី", ការងារ/គោរព = "ខ្ញុំ/លោក-អ្នកនាង-ពូ-មីង", ឈ្លោះគ្នា/សត្រូវ = "អញ-ខ្ញុំ/ឯង-ហ្អែង", និយាយក្នុងចិត្ត = "ខ្ញុំ")។ ហាមបក "我" ជា "ខ្ញុំ" ទាំងអស់ពេលទំនាក់ទំនងច្បាស់លាស់!
+   - មុនបកប្រែ "我 / 你" ត្រូវពិនិត្យថាអ្នកនិយាយកំពុងនិយាយជាមួយអ្នកណា (ប្ដី/ប្រពន្ធ/សង្សារ ឬ បងប្អូន = "បង/អូន", កូន→ប៉ា/ម៉ាក់ = "កូន/ប៉ា-ម៉ាក់", ប៉ា/ម៉ាក់→កូន = "ប៉ា-ម៉ាក់/កូន", ទូទៅ = "ខ្ញុំ/អ្នក", និយាយក្នុងចិត្ត = "ខ្ញុំ")។ ហាមប្រើ "ចៅ / លោកតា / លោកយាយ" ដោយស្វ័យប្រវត្តិ!
 6. ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${KHMER_SEMANTIC_FIDELITY_RULES}
 
@@ -1927,9 +1929,9 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
   {
     "id": 1,
     "sourceCueId": "cue_1",
-    "addressee": "លោកតា",
-    "relationshipType": "grandparent_grandchild",
-    "pronounPair": { "self": "ចៅ", "other": "លោកតា" },
+    "addressee": "បង",
+    "relationshipType": "couple",
+    "pronounPair": { "self": "អូន", "other": "បង" },
     "khmerText": "អត្ថបទខ្មែរ"
   }
 ]`;
@@ -2069,10 +2071,6 @@ Return ONLY a JSON Array with the exact same ${rescueLines.length} item(s), pres
         const matchIdx = updatedSegments.findIndex((s) => String(s.id) === idKey);
         if (matchIdx !== -1 && cleanKhmer) {
           const prevSeg = updatedSegments[matchIdx];
-          const aiMeta = parsedMetaById.get(idKey) || {};
-          const resolvedAddressee = prevSeg.addressee || (aiMeta.addressee ? String(aiMeta.addressee).trim() : null);
-          const resolvedRelType = prevSeg.relationshipType || normalizeRelationshipType(aiMeta.relationshipType ?? aiMeta.relationship ?? null);
-          const resolvedPronounPair = prevSeg.pronounPair || normalizePronounPair(aiMeta.pronounPair ?? null);
           const preservedOriginalKhmer = prevSeg.originalKhmerText
             || prevSeg.khmerTranslatedText
             || prevSeg.khmerText
@@ -2081,9 +2079,7 @@ Return ONLY a JSON Array with the exact same ${rescueLines.length} item(s), pres
           updatedSegments[matchIdx] = {
             ...prevSeg,
             ...(preservedOriginalKhmer ? { originalKhmerText: preservedOriginalKhmer } : {}),
-            ...(resolvedAddressee ? { addressee: resolvedAddressee } : {}),
-            ...(resolvedRelType ? { relationshipType: resolvedRelType } : {}),
-            ...(resolvedPronounPair ? { pronounPair: resolvedPronounPair } : {}),
+            textKh: cleanKhmer,
             khmerTranslatedText: cleanKhmer,
             khmerText: cleanKhmer,
             khmer: cleanKhmer,

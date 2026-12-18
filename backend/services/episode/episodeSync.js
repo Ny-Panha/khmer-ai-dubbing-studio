@@ -1,4 +1,5 @@
 const path = require('path');
+const { reconcileSegmentTextAliasesFromPrev } = require('../../models/segmentModel');
 const {
   stripLogoSettingsFromObject,
   normalizeScopedVideoEditSettings,
@@ -24,6 +25,7 @@ const {
 } = require('./episodeStorageAsync');
 
 function shouldPreferDiskScriptData(incEp, incSegs, diskSegs, incUpdatedAt, diskUpdatedAt) {
+  if (incEp?.isSummary === true && diskSegs.length > 0) return true;
   if (incUpdatedAt < diskUpdatedAt) return true;
   if (incEp?.scriptData?.explicitClear || diskSegs.length === 0) return false;
   if (incUpdatedAt > 0 && incUpdatedAt === diskUpdatedAt) return true;
@@ -56,9 +58,25 @@ function resolveMergedScriptData(incEp, diskEp, incUpdatedAt, diskUpdatedAt) {
   }
 
   if (shouldPreserveDiskSegmentAudio(resolvedScriptData, incEp, diskSegs)) {
+    const diskByKey = new Map();
+    diskSegs.forEach((seg, idx) => {
+      if (!seg || typeof seg !== 'object') return;
+      if (seg._uid) diskByKey.set(`u:${seg._uid}`, seg);
+      if (seg.id !== undefined && seg.id !== null) diskByKey.set(`i:${seg.id}`, seg);
+      if (seg.segmentId !== undefined && seg.segmentId !== null) diskByKey.set(`s:${seg.segmentId}`, seg);
+      diskByKey.set(`idx:${idx}`, seg);
+    });
+    const alignedSegments = resolvedScriptData.segments.map((seg, idx) => {
+      if (!seg || typeof seg !== 'object') return seg;
+      const diskSeg = (seg._uid && diskByKey.get(`u:${seg._uid}`))
+        || (seg.id !== undefined && seg.id !== null && diskByKey.get(`i:${seg.id}`))
+        || (seg.segmentId !== undefined && seg.segmentId !== null && diskByKey.get(`s:${seg.segmentId}`))
+        || diskByKey.get(`idx:${idx}`);
+      return diskSeg ? reconcileSegmentTextAliasesFromPrev(seg, diskSeg) : seg;
+    });
     resolvedScriptData = {
       ...resolvedScriptData,
-      segments: preserveSegmentAudioFromDisk(resolvedScriptData.segments, diskSegs),
+      segments: preserveSegmentAudioFromDisk(alignedSegments, diskSegs),
     };
   }
   return { resolvedScriptData, resolvedStatus };

@@ -226,10 +226,18 @@ function mergeServerSummarySeriesList(prevList, incomingList) {
         const missingLocalBgm = Boolean(
           (srvEp.isDemucsDone || srvEp.hasDemucs) && !prevEp.bgmAudioUrl
         );
-        if (sameFlags && !missingLocalClips && !missingLocalVideo && !missingLocalBgm && srvClipsAt <= prevClipsAt && srvMod <= prevMod && srvScriptAt <= prevScriptAt && srvSegs === prevSegs) {
+        const localScriptStrictlyNewer = prevSegs > 0 && prevScriptAt > srvScriptAt;
+        if (
+          !missingLocalClips &&
+          !missingLocalVideo &&
+          !missingLocalBgm &&
+          srvClipsAt <= prevClipsAt &&
+          srvScriptAt <= prevScriptAt &&
+          (localScriptStrictlyNewer || (sameFlags && srvMod <= prevMod && srvSegs === prevSegs))
+        ) {
           return {
             ...prevEp,
-            status: srvEp.status || prevEp.status,
+            status: localScriptStrictlyNewer ? prevEp.status : (srvEp.status || prevEp.status),
             title: srvEp.title || prevEp.title,
             displayTitle: srvEp.displayTitle || prevEp.displayTitle,
             separationPreset: srvEp.separationPreset || prevEp.separationPreset,
@@ -1086,7 +1094,14 @@ export function useSeriesManager({
           ? {
               ...s,
               episodes: (s.episodes || []).map((ep) =>
-                ep.id === previous ? { ...ep, ...snapshot, lastModified: switchedAt } : ep
+                ep.id === previous
+                  ? {
+                      ...ep,
+                      ...snapshot,
+                      ...(Array.isArray(snapshot.scriptData?.segments) ? { isSummary: false } : {}),
+                      lastModified: switchedAt,
+                    }
+                  : ep
               ),
             }
           : s
@@ -1137,6 +1152,14 @@ export function useSeriesManager({
         );
         const serverVeAt = Number(ep?.videoEditSettings?.updatedAt || 0);
         let mergedEpFromServer = ep;
+        if (!serverHasNewerScript && cachedSegCount > 0 && cachedScriptAt > serverScriptAt && cachedSegCount >= serverSegCount) {
+          mergedEpFromServer = {
+            ...mergedEpFromServer,
+            scriptData: cached.scriptData,
+            audioOutdated: cached.audioOutdated,
+            isAudioOutdated: cached.isAudioOutdated,
+          };
+        }
         if (localVeAt > serverVeAt) {
           const localResolvedVe = resolveEffectiveVideoEditSettings({ episode: localEpNow || cached, series: localSeriesNow || series });
           mergedEpFromServer = {
@@ -1814,29 +1837,49 @@ export function useSeriesManager({
     const sId = targetSeriesId || activeSeriesIdRef.current;
     if (!sId || !targetEpisodeId) return null;
 
+    const preserveServerTimestamps = Boolean(options?.preserveServerTimestamps);
     const minScriptUpdatedAt = Math.max(Date.now(), Number(latestScriptDataRef.current?.updatedAt || 0) + 1);
     const buildPatchedEpisode = (ep) => {
       const nextPatch = typeof patchOrUpdater === 'function' ? patchOrUpdater(ep) : patchOrUpdater;
       if (!nextPatch || typeof nextPatch !== 'object') return null;
 
       const hasFullPatchScriptSegs = Array.isArray(nextPatch.scriptData?.segments);
-      const mergedScriptData = nextPatch.scriptData !== undefined
-        ? (nextPatch.scriptData && typeof nextPatch.scriptData === 'object'
-            ? {
-                ...(ep.scriptData || {}),
-                ...nextPatch.scriptData,
-                updatedAt: hasFullPatchScriptSegs
-                  ? Math.max(Number(nextPatch.scriptData.updatedAt || 0), minScriptUpdatedAt)
-                  : (nextPatch.scriptData.updatedAt || Date.now()),
-              }
-            : nextPatch.scriptData)
-        : ep.scriptData;
+      const prevSegs = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
+      const incomingSegs = hasFullPatchScriptSegs ? nextPatch.scriptData.segments : [];
+      const prevScriptAt = Number(ep.scriptData?.updatedAt || 0);
+      const incomingScriptAt = Number(nextPatch.scriptData?.updatedAt || 0);
+      const prevAudioCount = prevSegs.filter((s) => Boolean(s?.audioUrl || s?.audioFile || s?.audioPath)).length;
+      const incomingAudioCount = incomingSegs.filter((s) => Boolean(s?.audioUrl || s?.audioFile || s?.audioPath)).length;
+      const keepNewerLocalScript = Boolean(
+        preserveServerTimestamps &&
+        prevSegs.length > 0 &&
+        prevScriptAt > incomingScriptAt &&
+        incomingAudioCount <= prevAudioCount
+      );
+      const mergedScriptData = keepNewerLocalScript
+        ? ep.scriptData
+        : (nextPatch.scriptData !== undefined
+            ? (nextPatch.scriptData && typeof nextPatch.scriptData === 'object'
+                ? {
+                    ...(ep.scriptData || {}),
+                    ...nextPatch.scriptData,
+                    updatedAt: preserveServerTimestamps
+                      ? (Number(nextPatch.scriptData.updatedAt || 0) || Number(ep.scriptData?.updatedAt || 0))
+                      : (hasFullPatchScriptSegs
+                          ? Math.max(Number(nextPatch.scriptData.updatedAt || 0), minScriptUpdatedAt)
+                          : (nextPatch.scriptData.updatedAt || Date.now())),
+                  }
+                : nextPatch.scriptData)
+            : ep.scriptData);
 
       const merged = {
         ...ep,
         ...nextPatch,
         scriptData: mergedScriptData,
-        lastModified: Math.max(Number(ep.lastModified || 0), Number(nextPatch.lastModified || 0), Date.now()),
+        ...(keepNewerLocalScript ? { audioOutdated: ep.audioOutdated, isAudioOutdated: ep.isAudioOutdated } : {}),
+        lastModified: preserveServerTimestamps
+          ? Math.max(Number(ep.lastModified || 0), Number(nextPatch.lastModified || 0))
+          : Math.max(Number(ep.lastModified || 0), Number(nextPatch.lastModified || 0), Date.now()),
       };
 
       if (hasFullPatchScriptSegs || Array.isArray(merged.scriptData?.segments)) {
@@ -1914,7 +1957,7 @@ export function useSeriesManager({
     try {
       const serverEp = await fetchEpisode(sId, epId, options?.signal, 'high', null);
       if (!serverEp) return null;
-      return patchEpisodeInSeries(sId, epId, { ...serverEp, isSummary: false }, options);
+      return patchEpisodeInSeries(sId, epId, { ...serverEp, isSummary: false }, { ...options, preserveServerTimestamps: true });
     } catch (err) {
       if (err?.name === 'AbortError' || options?.signal?.aborted) return null;
       console.warn('[useSeriesManager] refreshEpisodeFromServer error:', err?.message || err);

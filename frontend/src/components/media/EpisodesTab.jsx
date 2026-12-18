@@ -8,7 +8,6 @@ import { splitVideoEpisodesApi, importFullSrtSplitApi } from '../../services/api
 import { formatTimecode } from '../../utils/timestampUtils';
 import { isCorruptedOrMojibakeTitle } from '../../utils/projectStorage';
 import { DubbingStepButton } from '../../features/dubbing-runner';
-import RelationshipPronounMatrix from './RelationshipPronounMatrix';
 
 function formatEpisodeDisplayTitle(title, episodeNumber) {
   if (!title) return `ភាគទី ${episodeNumber} (EP${episodeNumber})`;
@@ -467,8 +466,8 @@ export default function EpisodesTab({
         )}
       </div>
 
-      {/* 2. Character Memory (ក្ដីចងចាំតួអង្គ) & Relationship / Pronoun Matrix */}
-      {activeSeries && (
+      {/* 2. Character Memory (ក្ដីចងចាំតួអង្គ) */}
+      {activeSeries && glossaryChars.length > 0 && (
         <div
           data-testid="character-memory-card"
           style={{
@@ -493,12 +492,12 @@ export default function EpisodesTab({
               cursor: 'pointer',
               color: 'var(--primary-accent)',
             }}
-            title="បង្ហាញ ឬលាក់ ក្ដីចងចាំតួអង្គ និង ទំនាក់ទំនង & សព្វនាម"
+            title="បង្ហាញ ឬលាក់ ក្ដីចងចាំតួអង្គ"
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
               <BookOpen size={13} color="var(--primary-accent)" />
               <span style={{ fontSize: '0.72rem', fontWeight: 700, letterSpacing: '0.02em', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                ក្ដីចងចាំតួអង្គ ({glossaryChars.length}) · សព្វនាម ({glossaryRelationships.length})
+                ក្ដីចងចាំតួអង្គ ({glossaryChars.length})
               </span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: '0.68rem', color: 'var(--text-dim)', flexShrink: 0 }}>
@@ -543,12 +542,6 @@ export default function EpisodesTab({
                   ))}
                 </div>
               )}
-
-              <RelationshipPronounMatrix
-                relationships={glossaryRelationships}
-                characters={glossaryChars}
-                onSaveRelationships={onSaveGlossaryRelationships}
-              />
             </div>
           )}
         </div>

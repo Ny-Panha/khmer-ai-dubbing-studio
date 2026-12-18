@@ -18,7 +18,8 @@ import ExportSettingsPanel from './ExportSettingsPanel';
 import { resolveEpisodeBgmForPreset } from '../dashboard/geminiRouteHelpers';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
 import { getCanonicalBgVolume, getCanonicalKhmerVolume } from '../../utils/canonicalSchemas';
-import { stripDerivedVoiceSettingGroups } from '../../utils/projectStorage';
+import { stripDerivedVoiceSettingGroups, saveTimelineOperationToLocalStorage } from '../../utils/projectStorage';
+import { persistSegmentPatchReliably } from '../../hooks/audio-dubbing/audioDubbingHelpers';
 import { DubbingStepButton } from '../../features/dubbing-runner';
 import './VoiceSettings.css';
 
@@ -535,6 +536,7 @@ export default function VoiceSettings({
         khmer: newText,
         khmerText: newText,
         khmerTranslatedText: newText,
+        textKh: newText,
         audioOutdated: true,
       };
       onUpdateScript({
@@ -585,22 +587,43 @@ export default function VoiceSettings({
     const targetSeg = scriptData.segments[segIdx];
     if (!targetSeg) return;
 
+    const chinesePatch = {
+      originalChineseText: newChineseText,
+      chineseText: newChineseText,
+      originalText: newChineseText,
+      original: newChineseText,
+      chinese: newChineseText,
+      textZh: newChineseText,
+    };
+    const updated = [...scriptData.segments];
+    updated[segIdx] = {
+      ...updated[segIdx],
+      ...chinesePatch,
+    };
     if (onUpdateScript) {
-      const updated = [...scriptData.segments];
-      updated[segIdx] = {
-        ...updated[segIdx],
-        originalChineseText: newChineseText,
-        chineseText: newChineseText,
-        originalText: newChineseText,
-        original: newChineseText,
-        chinese: newChineseText,
-      };
       onUpdateScript({
         ...scriptData,
         segments: updated,
       });
     }
-  }, [scriptData, onUpdateScript]);
+    if (seriesId && episodeId) {
+      const syncedAt = Math.max(Date.now(), Number(scriptData?.updatedAt || 0) + 1);
+      saveTimelineOperationToLocalStorage(seriesId, episodeId, {
+        segments: updated,
+        updatedAt: syncedAt,
+        invalidateMaster: false,
+      });
+      persistSegmentPatchReliably({
+        seriesId,
+        episodeId,
+        seg: updated[segIdx],
+        segIdx,
+        patch: chinesePatch,
+        updatedAt: syncedAt,
+        contextLabel: 'SegmentChineseEdit',
+      });
+    }
+  }, [scriptData, onUpdateScript, seriesId, episodeId]);
 
   const handleClipVoiceChange = useCallback(async (segIdOrIndex, newVoiceId, targetIndex = null, autoRegen = true) => {
     if (onUpdateSegmentVoice) {

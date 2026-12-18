@@ -7,6 +7,7 @@ const {
 const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, getSegmentChineseText } = require("../../utils/translationQuality");
 const { createSynchronizedNarrationAudio, parseTimeToSec } = require("../../services/ffmpegService");
 const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
+const { getSegmentKhmerText } = require("../../models/segmentModel");
 const {
   getUploadsDir,
   activeBatchStages,
@@ -39,6 +40,31 @@ function buildSyncSegmentStartSec(seg, idx) {
   return parseTimeToSec(seg.start, idx * 4);
 }
 
+function mergeBatchSegmentPreservingConcurrentTextEdit(diskSeg, freshSeg) {
+  if (!freshSeg) return diskSeg;
+  if (!diskSeg || typeof diskSeg !== "object") return freshSeg;
+  const diskKhmer = String(getSegmentKhmerText(diskSeg) || diskSeg.text || "").trim();
+  const freshKhmer = String(getSegmentKhmerText(freshSeg) || freshSeg.text || "").trim();
+  if (diskKhmer && freshKhmer && diskKhmer !== freshKhmer) {
+    return {
+      ...diskSeg,
+      ...freshSeg,
+      textKh: diskSeg.textKh ?? diskKhmer,
+      khmerText: diskSeg.khmerText ?? diskKhmer,
+      khmerTranslatedText: diskSeg.khmerTranslatedText ?? diskKhmer,
+      khmer: diskSeg.khmer ?? diskKhmer,
+      ...(diskSeg.manualTextOverride !== undefined ? { manualTextOverride: diskSeg.manualTextOverride } : {}),
+      ...(diskSeg.originalChineseText !== undefined ? { originalChineseText: diskSeg.originalChineseText } : {}),
+      ...(diskSeg.chineseText !== undefined ? { chineseText: diskSeg.chineseText } : {}),
+      ...(diskSeg.textZh !== undefined ? { textZh: diskSeg.textZh } : {}),
+      audioOutdated: true,
+      audioGenerated: false,
+      ttsStatus: "outdated",
+    };
+  }
+  return { ...diskSeg, ...freshSeg };
+}
+
 async function persistImmediateBatchSegments(dirCtx, updatedSegments, hasAnyFailures) {
   const { cleanSeries, cleanEpisode, isEpisode } = dirCtx;
   if (!isEpisode || !cleanSeries || !cleanEpisode) return;
@@ -49,18 +75,26 @@ async function persistImmediateBatchSegments(dirCtx, updatedSegments, hasAnyFail
       await updateEpisodeMetadataAsync(cleanSeries, cleanEpisode, (targetEp) => {
         if (!targetEp) return false;
         if (!targetEp.scriptData) targetEp.scriptData = {};
-        if (Array.isArray(targetEp.scriptData.segments) && targetEp.scriptData.segments.length > updatedSegments.length) {
-          const updatedMap = new Map(updatedSegments.map((s) => [String(s.id ?? s.index), s]));
-          targetEp.scriptData.segments = targetEp.scriptData.segments.map((s) => updatedMap.get(String(s.id ?? s.index)) || s);
+        if (Array.isArray(targetEp.scriptData.segments) && targetEp.scriptData.segments.length > 0) {
+          const updatedMap = new Map(updatedSegments.map((s) => [String(s?.id ?? s?.segmentId ?? s?.index), s]));
+          const diskIds = new Set(targetEp.scriptData.segments.map((s) => String(s?.id ?? s?.segmentId ?? s?.index)));
+          const mergedExisting = targetEp.scriptData.segments.map((s) =>
+            mergeBatchSegmentPreservingConcurrentTextEdit(s, updatedMap.get(String(s?.id ?? s?.segmentId ?? s?.index)))
+          );
+          const extraIncoming = updatedSegments.filter((s) => !diskIds.has(String(s?.id ?? s?.segmentId ?? s?.index)));
+          targetEp.scriptData.segments = extraIncoming.length > 0 ? [...mergedExisting, ...extraIncoming] : mergedExisting;
         } else {
           targetEp.scriptData.segments = updatedSegments;
         }
         targetEp.scriptData.hasScript = targetEp.scriptData.segments.length > 0;
         targetEp.scriptData.totalSegments = targetEp.scriptData.segments.length;
-        targetEp.scriptData.updatedAt = Date.now();
-        targetEp.audioGenerated = !hasAnyFailures && updatedSegments.some((s) => s.audioGenerated && !s._failed);
-        targetEp.audioOutdated = hasAnyFailures;
-        targetEp.isAudioOutdated = hasAnyFailures;
+        targetEp.scriptData.updatedAt = Math.max(Date.now(), Number(targetEp.scriptData.updatedAt || 0) + 1);
+        const anyConcurrentOutdated = targetEp.scriptData.segments.some(
+          (s) => s && (s.audioOutdated === true || s.ttsStatus === "outdated")
+        );
+        targetEp.audioGenerated = !hasAnyFailures && !anyConcurrentOutdated && updatedSegments.some((s) => s.audioGenerated && !s._failed);
+        targetEp.audioOutdated = Boolean(hasAnyFailures || anyConcurrentOutdated);
+        targetEp.isAudioOutdated = Boolean(hasAnyFailures || anyConcurrentOutdated);
         targetEp.hasAudio = updatedSegments.some((s) => s.audioPath && fs.existsSync(s.audioPath));
         invalidateEpisodeRenderCache(targetEp);
         console.log(`[TTS] Immediately persisted ${targetEp.scriptData.segments.length} segments with audio to series.json for episode ${cleanEpisode}`);
@@ -289,7 +323,7 @@ function mergeUpdatedSegmentsIntoEpisode(targetEp, updatedSegments) {
   const segMap = new Map(updatedSegments.map((s) => [segKey(s), s]));
   targetEp.scriptData.segments = targetEp.scriptData.segments.map((s) => {
     const fresh = segMap.get(segKey(s));
-    return fresh ? { ...s, ...fresh } : s;
+    return fresh ? mergeBatchSegmentPreservingConcurrentTextEdit(s, fresh) : s;
   });
 }
 
@@ -350,6 +384,7 @@ async function persistFinalBatchAudioStatus(dirCtx, updatedSegments, fullAudioPa
 module.exports = {
   readRecordedMasterSignature,
   buildSyncSegmentStartSec,
+  mergeBatchSegmentPreservingConcurrentTextEdit,
   persistImmediateBatchSegments,
   syncBatchMasterNarration,
   scheduleBackgroundBatchMasterNarration,

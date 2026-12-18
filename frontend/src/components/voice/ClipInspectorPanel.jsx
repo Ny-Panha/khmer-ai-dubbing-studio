@@ -8,7 +8,7 @@ import {
   ChevronLeft, ChevronRight, Zap
 } from 'lucide-react';
 import { verifiedDialogueGender, shouldSkipNonSpeechTts, getNonSpeechLabel } from '../../utils/translationQuality';
-import { getSegmentPronounBadgeInfo } from '../../utils/pronounUtils';
+import { isGrandparentSpeakerLabel } from '../../utils/pronounUtils';
 import { retranslateSegmentApi } from '../../services/api';
 import {
   CLIP_SPEED_MIN,
@@ -59,11 +59,14 @@ export default function ClipInspectorPanel({
 }) {
   const [copiedChinese, setCopiedChinese] = useState(false);
   const [cooldownNow, setCooldownNow] = useState(Date.now);
-  const currentSegKey = selectedSegment ? String(selectedSegment.id ?? selectedSegmentIndex) : '';
-  const pendingVoiceSwitch = currentSegKey
+  const currentSegKey = selectedSegment ? String(selectedSegment._uid ?? selectedSegment.id ?? selectedSegmentIndex) : '';
+  const voiceSwitchKey = selectedSegment ? String(selectedSegment.id ?? selectedSegmentIndex) : '';
+  const pendingVoiceSwitch = voiceSwitchKey
     ? (pendingVoiceSwitches instanceof Map
-      ? (pendingVoiceSwitches.get(currentSegKey) || null)
-      : (pendingVoiceSwitches && typeof pendingVoiceSwitches === 'object' ? (pendingVoiceSwitches[currentSegKey] || null) : null))
+      ? (pendingVoiceSwitches.get(voiceSwitchKey) || pendingVoiceSwitches.get(currentSegKey) || null)
+      : (pendingVoiceSwitches && typeof pendingVoiceSwitches === 'object'
+        ? (pendingVoiceSwitches[voiceSwitchKey] || pendingVoiceSwitches[currentSegKey] || null)
+        : null))
     : null;
   const totalPendingVoiceSwitches = pendingVoiceSwitches instanceof Map
     ? pendingVoiceSwitches.size
@@ -107,23 +110,34 @@ export default function ClipInspectorPanel({
   onSegmentTextChangeRef.current = onSegmentTextChange;
   const selectedSegmentIndexRef = React.useRef(selectedSegmentIndex);
   selectedSegmentIndexRef.current = selectedSegmentIndex;
+  const pendingKhmerEditRef = React.useRef(null);
+  const pendingChineseEditRef = React.useRef(null);
 
-  // Flush any pending debounce commit immediately to prevent data loss on unmount or segment switch
+  // Flush any pending debounce commit immediately to prevent data loss on unmount or segment switch.
+  // Always uses the captured index & callback from when the user typed (never the newly selected segment/episode).
   const flushPendingCommit = React.useCallback(() => {
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
-      if (localKhmerTextRef.current !== lastCommittedTextRef.current && onSegmentTextChangeRef.current) {
-        lastCommittedTextRef.current = localKhmerTextRef.current;
-        onSegmentTextChangeRef.current(selectedSegmentIndexRef.current, localKhmerTextRef.current);
+    }
+    const pendingKhmer = pendingKhmerEditRef.current;
+    if (pendingKhmer) {
+      pendingKhmerEditRef.current = null;
+      if (pendingKhmer.text !== lastCommittedTextRef.current && pendingKhmer.onChange) {
+        lastCommittedTextRef.current = pendingKhmer.text;
+        pendingKhmer.onChange(pendingKhmer.index, pendingKhmer.text);
       }
     }
     if (chineseDebounceTimerRef.current) {
       clearTimeout(chineseDebounceTimerRef.current);
       chineseDebounceTimerRef.current = null;
-      if (localChineseTextRef.current !== lastCommittedChineseRef.current && onSegmentChineseChangeRef.current) {
-        lastCommittedChineseRef.current = localChineseTextRef.current;
-        onSegmentChineseChangeRef.current(selectedSegmentIndexRef.current, localChineseTextRef.current);
+    }
+    const pendingChinese = pendingChineseEditRef.current;
+    if (pendingChinese) {
+      pendingChineseEditRef.current = null;
+      if (pendingChinese.text !== lastCommittedChineseRef.current && pendingChinese.onChange) {
+        lastCommittedChineseRef.current = pendingChinese.text;
+        pendingChinese.onChange(pendingChinese.index, pendingChinese.text);
       }
     }
   }, []);
@@ -308,32 +322,37 @@ export default function ClipInspectorPanel({
   const isError = !isGenerating && !isVoiceUpdated && (regenStatus === 'error' || (selectedSegment.textStatus === 'error' && !selectedSegment.audioUrl));
   const isTextUpdated = !isGenerating && !isVoiceSwitching && !isVoiceUpdated && !isError && (regenStatus === 'text_updated' || selectedSegment.audioOutdated || selectedSegment.textStatus === 'text_updated');
 
-  const commitTextChange = (textToCommit) => {
+  const commitTextChange = (textToCommit, targetIndex = selectedSegmentIndex, changeCb = onSegmentTextChange) => {
+    pendingKhmerEditRef.current = null;
     if (textToCommit === lastCommittedTextRef.current) return;
     lastCommittedTextRef.current = textToCommit;
-    if (selectedSegment) {
+    if (selectedSegment && targetIndex === selectedSegmentIndex) {
       delete selectedSegment.regenError;
       if (selectedSegment.textStatus === 'error') {
         selectedSegment.textStatus = 'text_updated';
       }
     }
-    if (onSegmentTextChange) {
-      onSegmentTextChange(selectedSegmentIndex, textToCommit);
+    if (changeCb) {
+      changeCb(targetIndex, textToCommit);
     }
   };
 
   const handleChineseTextChange = (e) => {
     const val = e.target.value;
+    const capturedIndex = selectedSegmentIndexRef.current;
+    const capturedCb = onSegmentChineseChangeRef.current;
     setLocalChineseText(val);
     localChineseTextRef.current = val;
+    pendingChineseEditRef.current = { index: capturedIndex, text: val, onChange: capturedCb };
     if (chineseDebounceTimerRef.current) {
       clearTimeout(chineseDebounceTimerRef.current);
     }
     chineseDebounceTimerRef.current = setTimeout(() => {
       chineseDebounceTimerRef.current = null;
+      pendingChineseEditRef.current = null;
       lastCommittedChineseRef.current = val;
-      if (onSegmentChineseChangeRef.current) {
-        onSegmentChineseChangeRef.current(selectedSegmentIndexRef.current, val);
+      if (capturedCb) {
+        capturedCb(capturedIndex, val);
       }
     }, 350);
   };
@@ -343,6 +362,7 @@ export default function ClipInspectorPanel({
       clearTimeout(chineseDebounceTimerRef.current);
       chineseDebounceTimerRef.current = null;
     }
+    pendingChineseEditRef.current = null;
     const val = e.target.value;
     if (val !== lastCommittedChineseRef.current && onSegmentChineseChangeRef.current) {
       lastCommittedChineseRef.current = val;
@@ -352,12 +372,17 @@ export default function ClipInspectorPanel({
 
   const handleKhmerTextChange = (e) => {
     const val = e.target.value;
+    const capturedIndex = selectedSegmentIndexRef.current;
+    const capturedCb = onSegmentTextChangeRef.current;
     setLocalKhmerText(val);
+    localKhmerTextRef.current = val;
+    pendingKhmerEditRef.current = { index: capturedIndex, text: val, onChange: capturedCb };
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
     }
     debounceTimerRef.current = setTimeout(() => {
-      commitTextChange(val);
+      debounceTimerRef.current = null;
+      commitTextChange(val, capturedIndex, capturedCb);
     }, 350);
   };
 
@@ -446,8 +471,9 @@ export default function ClipInspectorPanel({
         ? Number(selectedSegment.duration)
         : (rawEnd > rawStart ? Number((rawEnd - rawStart).toFixed(2)) : undefined);
 
+      const safeSpeaker = isGrandparentSpeakerLabel(selectedSegment?.speaker) ? undefined : selectedSegment?.speaker;
       const res = await retranslateSegmentApi(textToTranslate, {
-        speaker: selectedSegment?.speaker,
+        speaker: safeSpeaker,
         verifiedSpeakerGender: verifiedDialogueGender(selectedSegment) || 'unknown',
         previousTranslation,
         context: surroundingContext,
@@ -503,8 +529,9 @@ export default function ClipInspectorPanel({
           ? Number(selectedSegment.duration)
           : (rawEnd > rawStart ? Number((rawEnd - rawStart).toFixed(2)) : undefined);
         const previousTranslation = (localKhmerText || selectedSegment?.khmerText || selectedSegment?.khmerTranslatedText || selectedSegment?.khmer || '').trim();
+        const safeSpeaker = isGrandparentSpeakerLabel(selectedSegment?.speaker) ? undefined : selectedSegment?.speaker;
         const res = await retranslateSegmentApi(textToTranslate, {
-          speaker: selectedSegment?.speaker,
+          speaker: safeSpeaker,
           verifiedSpeakerGender: verifiedDialogueGender(selectedSegment) || 'unknown',
           previousTranslation,
           context: getChineseDialogueContext(),
@@ -535,6 +562,7 @@ export default function ClipInspectorPanel({
           selectedSegment.khmer = bestText;
           selectedSegment.khmerText = bestText;
           selectedSegment.khmerTranslatedText = bestText;
+          selectedSegment.textKh = bestText;
           selectedSegment.audioOutdated = true;
           selectedSegment.textStatus = 'text_updated';
           selectedSegment.reviewNeeded = false;
@@ -610,7 +638,6 @@ export default function ClipInspectorPanel({
   const detectedGender = rawGender.includes('fem') ? 'female' : (rawGender.includes('male') ? 'male' : 'unknown');
 
   const segVoiceId = selectedSegment.voiceOverride || selectedSegment.khmerVoiceId || selectedSegment.voiceId || selectedSegment.voice || '';
-  const pronounBadge = getSegmentPronounBadgeInfo(selectedSegment);
   const isThought = selectedSegment.deliveryType === 'inner_thought';
   const isPisethActive = segVoiceId.includes('Piseth') || (!segVoiceId.includes('Sreymom') && detectedGender !== 'female');
   const isSreymomActive = segVoiceId.includes('Sreymom') || (!segVoiceId.includes('Piseth') && detectedGender === 'female');
@@ -735,24 +762,6 @@ export default function ClipInspectorPanel({
               <span style={{ fontFamily: 'var(--font-mono)', background: 'rgba(56, 189, 248, 0.14)', border: '1px solid rgba(56, 189, 248, 0.3)', color: 'var(--primary-accent)', padding: '1px 5px', borderRadius: 'var(--radius-xs)', fontSize: '10.5px', fontWeight: 700 }}>KH</span>
               <span>អត្ថបទខ្មែរ</span>
             </label>
-            {pronounBadge && (
-              <span
-                data-testid="inspector-pronoun-pill"
-                title={pronounBadge.tooltip}
-                style={{
-                  fontSize: '10.5px',
-                  padding: '1px 6px',
-                  borderRadius: 'var(--radius-xs)',
-                  background: 'rgba(139, 92, 246, 0.14)',
-                  border: '1px solid rgba(167, 139, 250, 0.32)',
-                  color: '#DDD6FE',
-                  fontWeight: 600,
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {pronounBadge.label}
-              </span>
-            )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             {isGenerating && (

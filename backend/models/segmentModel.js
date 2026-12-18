@@ -106,27 +106,29 @@ function firstNonEmptyText(...values) {
 function getSegmentChineseText(seg) {
   if (!seg || typeof seg !== 'object') return '';
   return firstNonEmptyText(
-    seg.textZh,
     seg.originalChineseText,
     seg.chineseText,
     seg.originalText,
     seg.original,
+    seg.textZh,
     seg.sourceText
   );
 }
 
 /**
- * Unified translated Khmer text getter across canonical (`textKh`) and legacy aliases.
+ * Unified translated Khmer text getter across live edited aliases and canonical `textKh`.
+ * Prefers `khmerText`/`khmerTranslatedText`/`khmer` over `textKh` so legacy writers or
+ * already-diverged disk records with stale `textKh` never revert user edits.
  * @param {Object|null|undefined} seg
  * @returns {string}
  */
 function getSegmentKhmerText(seg) {
   if (!seg || typeof seg !== 'object') return '';
   return firstNonEmptyText(
-    seg.textKh,
     seg.khmerText,
     seg.khmerTranslatedText,
     seg.khmer,
+    seg.textKh,
     seg.khmer_dialogue
   );
 }
@@ -314,17 +316,23 @@ function normalizeSegmentForStorage(raw) {
   if (raw.endSec === undefined && (raw.endSeconds !== undefined || raw.endTime !== undefined)) {
     ensureCopy().endSec = parseFloat(getSegmentEndSec(raw, 0).toFixed(3));
   }
-  if (raw.textZh === undefined && (
+  const hasChineseSourceAlias =
     raw.originalChineseText !== undefined || raw.chineseText !== undefined ||
-    raw.originalText !== undefined || raw.original !== undefined || raw.sourceText !== undefined
-  )) {
-    ensureCopy().textZh = getSegmentChineseText(raw);
+    raw.originalText !== undefined || raw.original !== undefined || raw.sourceText !== undefined;
+  if (hasChineseSourceAlias) {
+    const resolvedZh = getSegmentChineseText(raw);
+    if (raw.textZh === undefined || (resolvedZh && raw.textZh !== resolvedZh)) {
+      ensureCopy().textZh = resolvedZh;
+    }
   }
-  if (raw.textKh === undefined && (
+  const hasKhmerSourceAlias =
     raw.khmerTranslatedText !== undefined || raw.khmerText !== undefined ||
-    raw.khmer_dialogue !== undefined || (raw.khmer !== undefined && (raw.original !== undefined || raw.originalChineseText !== undefined || raw.chineseText !== undefined || raw.startSec !== undefined || raw.startTime !== undefined || raw.startSeconds !== undefined))
-  )) {
-    ensureCopy().textKh = getSegmentKhmerText(raw);
+    raw.khmer_dialogue !== undefined || (raw.khmer !== undefined && (raw.original !== undefined || raw.originalChineseText !== undefined || raw.chineseText !== undefined || raw.startSec !== undefined || raw.startTime !== undefined || raw.startSeconds !== undefined));
+  if (hasKhmerSourceAlias) {
+    const resolvedKh = getSegmentKhmerText(raw);
+    if (raw.textKh === undefined || (resolvedKh && raw.textKh !== resolvedKh)) {
+      ensureCopy().textKh = resolvedKh;
+    }
   }
   if (raw.isMuted !== undefined) {
     const c = ensureCopy();
@@ -691,6 +699,88 @@ function resolveInnerThoughtEffectConfig(rawConfig = null) {
   };
 }
 
+const KHMER_TEXT_ALIAS_KEYS = ['khmerText', 'khmerTranslatedText', 'khmer', 'textKh'];
+const CHINESE_TEXT_ALIAS_KEYS = ['originalChineseText', 'chineseText', 'originalText', 'original', 'textZh'];
+
+function resolveEditedAliasValue(source, prevSeg, keys) {
+  const presentKeys = keys.filter((k) => Object.prototype.hasOwnProperty.call(source, k) && source[k] !== undefined);
+  if (presentKeys.length === 0) return { hasValue: false, value: undefined };
+
+  if (prevSeg && typeof prevSeg === 'object') {
+    for (const k of presentKeys) {
+      if (String(source[k] ?? '') !== String(prevSeg[k] ?? '')) {
+        return { hasValue: true, value: source[k] };
+      }
+    }
+  }
+  return { hasValue: true, value: source[presentKeys[0]] };
+}
+
+/**
+ * Aligns Khmer and Chinese text alias fields when applying a partial patch onto a segment,
+ * preventing stale `textKh`/`textZh` from shadowing edited `khmerText`/`chineseText` (or vice versa).
+ */
+function syncSegmentTextAliasesOnPatch(prevSeg, patch, nextSeg) {
+  if (!patch || typeof patch !== 'object' || !nextSeg || typeof nextSeg !== 'object') return nextSeg;
+
+  const kh = resolveEditedAliasValue(patch, prevSeg, KHMER_TEXT_ALIAS_KEYS);
+  if (kh.hasValue) {
+    nextSeg.textKh = kh.value;
+    nextSeg.khmerText = kh.value;
+    nextSeg.khmerTranslatedText = kh.value;
+    nextSeg.khmer = kh.value;
+  }
+
+  const zh = resolveEditedAliasValue(patch, prevSeg, CHINESE_TEXT_ALIAS_KEYS);
+  if (zh.hasValue) {
+    nextSeg.textZh = zh.value;
+    nextSeg.originalChineseText = zh.value;
+    nextSeg.chineseText = zh.value;
+    nextSeg.originalText = zh.value;
+    nextSeg.original = zh.value;
+  }
+
+  return nextSeg;
+}
+
+/**
+ * Reconciles Khmer/Chinese text aliases on a full incoming segment against its prior disk copy.
+ * If an editor updated `khmer`/`khmerText`/`khmerTranslatedText` while leaving `textKh` equal to
+ * the prior disk value (or vice versa), all alias keys are aligned to the newly edited value.
+ */
+function reconcileSegmentTextAliasesFromPrev(nextSeg, prevSeg = null) {
+  if (!nextSeg || typeof nextSeg !== 'object') return nextSeg;
+  let copy = null;
+  const ensureCopy = () => {
+    if (!copy) copy = { ...nextSeg };
+    return copy;
+  };
+
+  const alignKeyGroup = (keys, canonicalKey) => {
+    const presentKeys = keys.filter((k) => Object.prototype.hasOwnProperty.call(nextSeg, k) && nextSeg[k] !== undefined);
+    if (presentKeys.length < 2) return;
+    const firstVal = nextSeg[presentKeys[0]];
+    const hasDisagreement = presentKeys.some((k) => nextSeg[k] !== firstVal);
+    if (!hasDisagreement) return;
+    const resolved = resolveEditedAliasValue(nextSeg, prevSeg, keys);
+    if (!resolved.hasValue) return;
+    const c = ensureCopy();
+    for (const k of presentKeys) {
+      c[k] = resolved.value;
+    }
+    if (Object.prototype.hasOwnProperty.call(nextSeg, canonicalKey)) {
+      c[canonicalKey] = resolved.value;
+    }
+  };
+
+  if (prevSeg && typeof prevSeg === 'object') {
+    alignKeyGroup(KHMER_TEXT_ALIAS_KEYS, 'textKh');
+    alignKeyGroup(CHINESE_TEXT_ALIAS_KEYS, 'textZh');
+  }
+
+  return copy || nextSeg;
+}
+
 module.exports = {
   SCHEMA_VERSION,
   LEGACY_INNER_THOUGHT_EFFECT_CONFIG,
@@ -707,6 +797,8 @@ module.exports = {
   getSegmentEndSec,
   getSegmentChineseText,
   getSegmentKhmerText,
+  syncSegmentTextAliasesOnPatch,
+  reconcileSegmentTextAliasesFromPrev,
   normalizeSegmentGender,
   normalizeSegmentSpeed,
   normalizeSegment,

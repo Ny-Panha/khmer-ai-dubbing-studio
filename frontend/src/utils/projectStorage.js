@@ -1,6 +1,7 @@
 import { SCHEMA_VERSION } from './timestampUtils.js';
 import { mergeSegmentSpeedAudioResult, isAudioUrlForEpisodeScope } from './audioSyncUtils.js';
 import { isNonRecurringSpeakerRole } from './speakerUtils.js';
+import { isBlockedGrandparentPronounMeta } from './pronounUtils.js';
 import { syncSeriesApi, deleteEpisodeApi, persistTimelineOperationApi } from '../services/api.js';
 import { stripLogoSettings } from './logoSettingsStorage.js';
 import {
@@ -993,6 +994,12 @@ export function sanitizeAndHealSeriesList(list) {
           if (seg.rawAudioPath && !isAudioUrlForEpisodeScope(seg.rawAudioPath, s.id, epId)) {
             seg.rawAudioPath = null;
             seg.rawAudioFile = null;
+            hasChanges = true;
+          }
+          if (isBlockedGrandparentPronounMeta(seg)) {
+            delete seg.addressee;
+            delete seg.relationshipType;
+            delete seg.pronounPair;
             hasChanges = true;
           }
         }

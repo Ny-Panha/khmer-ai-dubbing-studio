@@ -18,7 +18,6 @@
 export const RELATIONSHIP_TYPES = [
   { value: 'couple', labelKh: 'ប្ដី-ប្រពន្ធ / សង្សារ', shortKh: 'គូស្នេហ៍' },
   { value: 'parent_child', labelKh: 'កូន-ប៉ាម៉ាក់', shortKh: 'កូន-ប៉ាម៉ាក់' },
-  { value: 'grandparent_grandchild', labelKh: 'ចៅ-លោកតា/យាយ', shortKh: 'ចៅ-តាយាយ' },
   { value: 'sibling', labelKh: 'បង-ប្អូន', shortKh: 'បង-ប្អូន' },
   { value: 'boss_staff', labelKh: 'មេ-កូនចៅ', shortKh: 'មេ-កូនចៅ' },
   { value: 'friend', labelKh: 'មិត្តភក្ដិ', shortKh: 'មិត្តភក្ដិ' },
@@ -27,10 +26,44 @@ export const RELATIONSHIP_TYPES = [
   { value: 'self_monologue', labelKh: 'និយាយក្នុងចិត្ត', shortKh: 'ក្នុងចិត្ត' },
 ];
 
+const LEGACY_RELATIONSHIP_TYPES = new Set(['grandparent_grandchild']);
+
+const GRANDPARENT_ADDRESS_RE = /(?:លោកយាយ|លោកតា|(?<!កូន)ចៅ(?!ហ្វាយ))/;
+
+export function isGrandparentSpeakerLabel(value) {
+  const s = String(value || '').trim();
+  if (!s) return false;
+  return /^(?:លោកយាយ|លោកតា|យាយ|តា)$/.test(s);
+}
+
+export function isBlockedGrandparentPronounMeta(seg) {
+  if (!seg || typeof seg !== 'object') return false;
+  const relType = String(seg.relationshipType || '').trim();
+  if (relType === 'grandparent_grandchild') return true;
+  const addressee = String(seg.addressee || '').trim();
+  const pair = seg.pronounPair && typeof seg.pronounPair === 'object' ? seg.pronounPair : null;
+  const selfP = String(pair?.self || '').trim();
+  const otherP = String(pair?.other || '').trim();
+  return (
+    GRANDPARENT_ADDRESS_RE.test(addressee) ||
+    GRANDPARENT_ADDRESS_RE.test(selfP) ||
+    GRANDPARENT_ADDRESS_RE.test(otherP)
+  );
+}
+
+export function stripBlockedGrandparentPronounMeta(seg) {
+  if (!seg || typeof seg !== 'object' || !isBlockedGrandparentPronounMeta(seg)) return seg;
+  const next = { ...seg };
+  delete next.addressee;
+  delete next.relationshipType;
+  delete next.pronounPair;
+  return next;
+}
+
 export const RELATIONSHIP_QUICK_PRESETS = [
   {
     key: 'couple',
-    label: 'ប្ដី-ប្រពន្ធ/សង្សារ',
+    label: 'ប្ដី-ប្រពន្ធ/សង្សារ (បង-អូន)',
     relationshipType: 'couple',
     selfKh: 'អូន',
     otherKh: 'បង',
@@ -38,49 +71,31 @@ export const RELATIONSHIP_QUICK_PRESETS = [
     reverseOtherKh: 'អូន',
   },
   {
-    key: 'parent_child',
-    label: 'កូន-ប៉ាម៉ាក់',
+    key: 'parent_child_mom',
+    label: 'កូន ↔ ម៉ាក់',
     relationshipType: 'parent_child',
     selfKh: 'កូន',
-    otherKh: 'ប៉ា-ម៉ាក់',
-    reverseSelfKh: 'ប៉ា-ម៉ាក់',
+    otherKh: 'ម៉ាក់',
+    reverseSelfKh: 'ម៉ាក់',
     reverseOtherKh: 'កូន',
   },
   {
-    key: 'grandparent_grandchild',
-    label: 'ចៅ-លោកតា/យាយ',
-    relationshipType: 'grandparent_grandchild',
-    selfKh: 'ចៅ',
-    otherKh: 'លោកតា',
-    reverseSelfKh: 'តា',
-    reverseOtherKh: 'ចៅ',
+    key: 'parent_child_dad',
+    label: 'កូន ↔ ប៉ា',
+    relationshipType: 'parent_child',
+    selfKh: 'កូន',
+    otherKh: 'ប៉ា',
+    reverseSelfKh: 'ប៉ា',
+    reverseOtherKh: 'កូន',
   },
   {
     key: 'sibling',
-    label: 'បង-ប្អូន',
+    label: 'បង-ប្អូន (បង-អូន)',
     relationshipType: 'sibling',
     selfKh: 'អូន',
     otherKh: 'បង',
     reverseSelfKh: 'បង',
     reverseOtherKh: 'អូន',
-  },
-  {
-    key: 'boss_staff',
-    label: 'មេ-កូនចៅ',
-    relationshipType: 'boss_staff',
-    selfKh: 'ខ្ញុំ',
-    otherKh: 'លោកប្រធាន',
-    reverseSelfKh: 'ខ្ញុំ',
-    reverseOtherKh: 'អ្នក',
-  },
-  {
-    key: 'enemy',
-    label: 'សត្រូវ/ឈ្លោះ',
-    relationshipType: 'enemy',
-    selfKh: 'អញ',
-    otherKh: 'ឯង',
-    reverseSelfKh: 'អញ',
-    reverseOtherKh: 'ឯង',
   },
 ];
 
@@ -104,7 +119,7 @@ export function normalizeRelationshipEntry(raw) {
   const otherKh = String(raw.otherKh || '').trim();
   if (!from || !to) return null;
 
-  const validTypes = new Set(RELATIONSHIP_TYPES.map((t) => t.value));
+  const validTypes = new Set([...RELATIONSHIP_TYPES.map((t) => t.value), ...LEGACY_RELATIONSHIP_TYPES]);
   const rawType = String(raw.relationshipType || '').trim();
   const relationshipType = validTypes.has(rawType) ? rawType : 'stranger';
 
@@ -127,36 +142,9 @@ export function normalizeRelationshipEntry(raw) {
 }
 
 /**
- * Build a concise, non-intrusive display pill for a segment's addressee & pronounPair.
- * Returns null if the segment has neither addressee nor pronounPair.
+ * Pronoun/relationship badge pills are permanently disabled in Studio UI.
+ * Always returns null so no `→ ... · ...` pill renders on segments.
  */
-export function getSegmentPronounBadgeInfo(seg) {
-  if (!seg || typeof seg !== 'object') return null;
-  const addressee = String(seg.addressee || '').trim();
-  const relType = String(seg.relationshipType || '').trim();
-  const pair = seg.pronounPair && typeof seg.pronounPair === 'object' ? seg.pronounPair : null;
-  const selfP = String(pair?.self || '').trim();
-  const otherP = String(pair?.other || '').trim();
-  const pairText = selfP && otherP ? `${selfP}/${otherP}` : (selfP || otherP || '');
-
-  if (!addressee && !pairText) return null;
-
-  const parts = [];
-  if (addressee) parts.push(`→ ${addressee}`);
-  if (pairText) parts.push(pairText);
-  const label = parts.join(' · ');
-
-  const relLabel = relType ? getRelationshipTypeLabel(relType) : '';
-  const tooltipParts = [];
-  if (addressee) tooltipParts.push(`និយាយទៅកាន់: ${addressee}`);
-  if (pairText) tooltipParts.push(`សព្វនាម: ${pairText}`);
-  if (relLabel) tooltipParts.push(`ទំនាក់ទំនង: ${relLabel} (${relType})`);
-
-  return {
-    label,
-    tooltip: tooltipParts.join(' • '),
-    addressee,
-    pairText,
-    relationshipType: relType,
-  };
+export function getSegmentPronounBadgeInfo() {
+  return null;
 }

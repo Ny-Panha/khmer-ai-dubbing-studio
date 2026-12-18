@@ -214,6 +214,7 @@ export function buildSingleRegenMergedSegment({
     khmer: textToUse,
     khmerText: textToUse,
     khmerTranslatedText: textToUse,
+    textKh: textToUse,
     audioUrl: cacheBustedUrl,
     audioStartSec: effAudioStart,
     audioEndSec: effAudioEnd,

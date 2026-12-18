@@ -19,7 +19,7 @@ function firstParsed(values) {
 
 function readKhmerText(segment) {
   return String(
-    segment?.textKh ?? segment?.khmerText ?? segment?.khmerTranslatedText ?? segment?.khmer ?? ''
+    segment?.khmerText ?? segment?.khmerTranslatedText ?? segment?.khmer ?? segment?.textKh ?? ''
   ).trim();
 }
 

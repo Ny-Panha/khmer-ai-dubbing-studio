@@ -9,7 +9,11 @@ import MediaLibrary from './components/media/MediaLibrary';
 import VideoPlayerPreview from './components/player/VideoPlayerPreview';
 import VoiceSettings from './components/voice/VoiceSettings';
 import { resolveEpisodeBgmForPreset } from './components/dashboard/geminiRouteHelpers';
-import { resolveNextEpisodeVideoSource } from './utils/videoPreloadUtils';
+import {
+  episodeHasVideo,
+  resolveNextAutoPlayEpisode,
+  resolveNextEpisodeVideoSource,
+} from './utils/videoPreloadUtils';
 
 // P1-FE-4: Route & heavy modal code-splitting so initial Studio boot stays lean (< 600 kB main chunk)
 const HomeDashboard = lazy(() => import('./components/layout/HomeDashboard'));
@@ -440,11 +444,7 @@ export default function App() {
     const activeSer = seriesRef.current?.activeSeries;
     const curEpId = seriesRef.current?.episodeId;
     const eps = Array.isArray(activeSer?.episodes) ? activeSer.episodes : [];
-    const curIdx = eps.findIndex((e) => e && String(e.id) === String(curEpId));
-    if (curIdx < 0 || curIdx + 1 >= eps.length) return;
-    const nextEp =
-      eps.slice(curIdx + 1).find((e) => e && (e.video || e.videoFile || e.sourceVideoPath)) ||
-      eps[curIdx + 1];
+    const nextEp = resolveNextAutoPlayEpisode({ episodes: eps, currentEpisodeId: curEpId });
     if (!nextEp?.id) return;
     playbackRef.current?.armAutoPlayNextEpisode?.();
     seriesRef.current?.handleSwitchEpisode?.(nextEp.id);
@@ -985,7 +985,7 @@ export default function App() {
           invalidateMaster: voiceChanged,
         });
       } catch (_) {}
-      seriesRef.current?.patchEpisodeInSeries?.(eId, {
+      seriesRef.current?.patchEpisodeInSeries?.(sId, eId, {
         scriptData: nextScriptObj,
         ...(voiceChanged && audioRef.current?.audioGenerated ? { audioOutdated: true, isAudioOutdated: true } : {}),
         lastModified: nextUpdatedAt,
@@ -1030,7 +1030,7 @@ export default function App() {
           invalidateMaster: voiceChanged,
         });
       } catch (_) {}
-      seriesRef.current?.patchEpisodeInSeries?.(eId, {
+      seriesRef.current?.patchEpisodeInSeries?.(sId, eId, {
         scriptData: nextScriptObj,
         ...(voiceChanged ? { audioOutdated: true, isAudioOutdated: true } : {}),
         lastModified: nextUpdatedAt,
@@ -1297,9 +1297,7 @@ export default function App() {
   // Persist Export Studio episode selections while app remains open
   useEffect(() => {
     const eps = Array.isArray(series.activeSeries?.episodes) ? series.activeSeries.episodes : [];
-    const withVideo = eps.filter((ep) =>
-      Boolean(ep?.sourceVideoPath || ep?.video?.videoPath || ep?.video?.videoId || ep?.videoFile || ep?.video?.videoUrl)
-    );
+    const withVideo = eps.filter((ep) => episodeHasVideo(ep));
     const validIds = new Set(withVideo.map((e) => String(e.id)));
     if (validIds.size === 0) {
       setExportStudioSelectedEpIds((prev) => (prev.length === 0 ? prev : []));

@@ -28,6 +28,8 @@ const {
   inferEpisodeRelationshipContext,
   ENGLISH_BRAND_AND_PINYIN_NAME_RULES,
   KHMER_TRANSLATION_POLICY_VERSION,
+  isGrandparentPronounMeta,
+  hasLockedGrandparentRelationship,
   isSuspiciouslyShortKhmerTranslation,
   validateKhmerTranslationQuality,
   findDisallowedLatinWords,
@@ -717,6 +719,7 @@ async function generateModeSpecificScript({
           fs.unlinkSync(episodeCheckpointPath);
         } else if (!isForce && useTranslationCache && fs.existsSync(episodeCheckpointPath)) {
           const epCkpt = JSON.parse(fs.readFileSync(episodeCheckpointPath, 'utf8'));
+          const allowGrandparent = hasLockedGrandparentRelationship(seriesGlossary);
           if (epCkpt && epCkpt.policyVersion === KHMER_TRANSLATION_POLICY_VERSION && epCkpt.entries && typeof epCkpt.entries === 'object') {
             let epResumedCount = 0;
             dialogueList.forEach((s, idx) => {
@@ -724,16 +727,15 @@ async function generateModeSpecificScript({
               const segCn = s.originalChineseText || s.chineseText || s.originalText || '';
               if (s.khmerTranslatedText && !isPlaceholderTranslationText(s.khmerTranslatedText, segCn, s)) return;
               const entry = epCkpt.entries[getCueIdentityKey(s, idx)];
+              if (!allowGrandparent && entry && isGrandparentPronounMeta(entry)) return;
               if (entry && entry.khmerText && !isPlaceholderTranslationText(entry.khmerText, segCn, s) && !isSuspiciouslyShortKhmerTranslation(segCn, entry.khmerText)) {
+                s.textKh = entry.khmerText;
                 s.khmerTranslatedText = entry.khmerText;
                 s.khmerText = entry.khmerText;
                 s.khmer = entry.khmerText;
                 const hasStep1State = Boolean(s.speakerStatus === 'verified' || s.speakerStatus === 'review_needed' || s.speakerVerified || s.voiceAssignmentSource === 'multimodal_verified' || s.voiceAssignmentSource === 'series_glossary');
                 if (!hasStep1State && entry.speaker && (!s.speaker || s.speaker === 'តួអង្គ')) s.speaker = entry.speaker;
                 if (!hasStep1State && entry.voiceGender && (!s.voiceGender || s.voiceGender === 'unknown')) s.voiceGender = entry.voiceGender;
-                if (!s.addressee && entry.addressee) s.addressee = entry.addressee;
-                if (!s.relationshipType && entry.relationshipType) s.relationshipType = entry.relationshipType;
-                if (!s.pronounPair && entry.pronounPair) s.pronounPair = entry.pronounPair;
                 s.translationStatus = 'translated';
                 s.isTranslationCached = true;
                 epResumedCount++;
@@ -818,14 +820,16 @@ async function generateModeSpecificScript({
             durationSec: segDur,
             maxKhmerChars: segBudget.maxKhmerChars,
           });
+          const allowGrandparentCache = hasLockedGrandparentRelationship(seriesGlossary);
+          if (cached && !allowGrandparentCache && isGrandparentPronounMeta(cached)) {
+            continue;
+          }
           if (cached && cached.khmerText && !isPlaceholderTranslationText(cached.khmerText, targetChinese, s)) {
+            s.textKh = cached.khmerText;
             s.khmerTranslatedText = cached.khmerText;
             const hasStep1State = Boolean(s.speakerStatus === 'verified' || s.speakerStatus === 'review_needed' || s.speakerVerified || s.voiceAssignmentSource === 'multimodal_verified' || s.voiceAssignmentSource === 'series_glossary');
             if (!hasStep1State && cached.speaker && (!s.speaker || s.speaker === 'តួអង្គ')) s.speaker = cached.speaker;
             if (!hasStep1State && cached.voiceGender && (!s.voiceGender || s.voiceGender === 'unknown')) s.voiceGender = cached.voiceGender;
-            if (!s.addressee && cached.addressee) s.addressee = cached.addressee;
-            if (!s.relationshipType && cached.relationshipType) s.relationshipType = cached.relationshipType;
-            if (!s.pronounPair && cached.pronounPair) s.pronounPair = cached.pronounPair;
             s.translationStatus = 'translated';
             s.isTranslationCached = true;
             cachedHitsCount++;
@@ -1108,13 +1112,12 @@ ${userDirection ? `User Custom Direction: ${userDirection}` : ''}
 - RULE 1 — រក្សាពាក្យកម្រិត និងបរិមាណ (KEEP DEGREE WORDS): ហាមដាច់ខាតកាត់ពាក្យកម្រិត/បរិមាណចោលដើម្បីឱ្យចុះ "maxKhmerWords"! ពាក្យកម្រិតដូចជា 一点/有点 (បន្តិច / ល្មមៗ / គ្រាន់បើបន្តិច), 很/非常 (ខ្លាំង / ណាស់ / មែនទែន), 更 (កាន់តែ), 太 (ពេក), 只/才 (ត្រឹមតែ / ទើបតែ) ត្រូវតែរក្សាទុកក្នុងអត្ថបទខ្មែរជានិច្ច។ បើប្រយោគលើសចំនួនពាក្យ ត្រូវបង្រួមពាក្យអូសបន្លាយកន្លែងផ្សេងជំនួស ហាមកាត់ពាក្យកម្រិតចោលឡើយ! (ឧ. "好一点的人" ➜ "មនុស្សគ្រាន់បើបន្តិច" ឬ "មនុស្សល្មមៗ" — ហាមកាត់ "បន្តិច/ល្មមៗ" ចោល!)
 - RULE 2 — បញ្ជាក់ប្រធានឱ្យច្បាស់ (EXPLICIT SUBJECT): ពេលការលុបប្រធាន (Subject) ចោលធ្វើឱ្យវិលន័យ ឬច្រឡំថា «អ្នកណា» ជាអ្នកធ្វើអំពើ (ឧ. 舍不得 = បក្ស/គេ/ពួកគេ «មិនដាច់ចិត្តចំណាយ/លះបង់» នរណាម្នាក់ — ហាមបក 舍不得 ថា «មិនស្ដាយ» ព្រោះវាផ្ទុយន័យទាំងស្រុង!) ប្រយោគខ្មែរត្រូវតែបញ្ចេញឈ្មោះប្រធានឱ្យច្បាស់តាមបរិបទ (គេ / បក្ស / ពួកគេ / គាត់ / ខ្ញុំ / ឯង...)។ (ឧ. "连好一点的都舍不得" ➜ "សូម្បីរបស់ល្អបន្តិច ក៏គេមិនដាច់ចិត្តចំណាយដែរ" — ហាមសរសេរ "ក៏មិនស្ដាយ"!)
 - RULE 3 — សំណួរភាសាខ្មែរធម្មជាតិ (NATURAL KHMER QUESTIONS — ONE MARKER ONLY): សំណួរបញ្ច្រាសចិន (难道...吗 / 难道...不是... / 不是...吗) ត្រូវបកជាភាសាខ្មែរនិយាយធម្មជាតិដោយ**រក្សាពាក្យបដិសេធ "មិនមែន" (不是)** និងប្រើពាក្យសួរខ្មែរ**តែមួយគត់** (ដូចជា "...ទេឬ?" ឬ "...មែនទេ?") — ហាមដាច់ខាតលុប "មិនមែន" ចោល, ហាមដាក់ពាក្យសួរជាន់គ្នា ២ ដង (ដូច "ឬមួយ..." នៅខាងដើម ហើយបូក "...ទេឬក៏អ្វី?" / "...ឬក៏អ្វី?" / "...ទេឬ?" នៅខាងចុង), និងហាមចម្លងរចនាសម្ព័ន្ធប្រយោគចិនពាក្យតាមពាក្យ! (ឧ. "难道你不是来找我的" ➜ ត្រូវបក "ឯងមិនមែនមករកខ្ញុំទេឬ?" ឬ "ឯងមិនមែនមករកខ្ញុំមែនទេ?" — ហាមដាច់ខាត "ឬមួយឯងមិនមែនមករកខ្ញុំទេឬក៏អ្វី?" ឬកាត់ "មិនមែន" ចោល!)
-- RULE 4 — សព្វនាមតាមទំនាក់ទំនង ៦ កម្រិត (6-TIER SPEAKER → ADDRESSEE PRONOUN MATRIX): មុនបកប្រែ "我/你" ត្រូវកំណត់ "addressee" + "relationshipType" + "pronounPair" ជាមុនសិន៖
+- RULE 4 — សព្វនាមតាមទំនាក់ទំនង (បង/អូន & ម៉ាក់/ប៉ា-កូន): មុនបកប្រែ "我/你" ត្រូវកំណត់ "addressee" + "relationshipType" + "pronounPair" ជាមុនសិន៖
   * Couple ("couple"): បើតួអង្គ ២ នាក់ជាសង្សារ ប្ដីប្រពន្ធ គូដណ្ដឹង ឬកំពុងស្រឡាញ់គ្នា ត្រូវបកជា **"បង / អូន"** ជានិច្ច (ប្រុសទៅស្រី: ខ្លួនឯង="បង", ស្រី="អូន"; ស្រីទៅប្រុស: ខ្លួនឯង="អូន", ប្រុស="បង") — ហាមប្រើ "ខ្ញុំ / អ្នក" រវាងគូស្នេហ៍ លើកលែងតែឈុតបែកគ្នា ឬឈ្លោះគ្នាធ្ងន់ធ្ងរ (ឧ. ស្រីនិយាយទៅសង្សារប្រុស "我哪说什么了你怕啥" ➜ "អូននិយាយអីទៅ? បងខ្លាចស្អីគេ?")។
   * Parent-Child ("parent_child"): កូន→ប៉ា/ម៉ាក់ = **"កូន / ប៉ា-ម៉ាក់"**; ប៉ា/ម៉ាក់→កូន = **"ប៉ា-ម៉ាក់ / កូន"**។
-  * Grandparent-Grandchild ("grandparent_grandchild"): ចៅ→លោកតា/លោកយាយ = **"ចៅ / លោកតា-លោកយាយ"**; តា/យាយ→ចៅ = **"តា-យាយ / ចៅ"**។
-  * Sibling ("sibling"): ប្អូន→បង = **"អូន / បងប្រុស-បងស្រី"**; បង→ប្អូន = **"បង / អូន-ប្អូន"**។
-  * Workplace/Respect ("boss_staff" / "friend" / "stranger"): **"ខ្ញុំ / លោកប្រធាន-លោក-អ្នកនាង-ពូ-មីង"**។
-  * Hostile/Enemy ("enemy"): **"អញ-ខ្ញុំ / ឯង-ហ្អែង"**; Inner Thought ("self_monologue"): **"ខ្ញុំ"**។
+  * Sibling ("sibling"): ប្អូន→បង = **"អូន / បង"**; បង→ប្អូន = **"បង / អូន"**។
+  * General / Default ("stranger" / "friend"): **"ខ្ញុំ / អ្នក"**; Inner Thought ("self_monologue"): **"ខ្ញុំ"**។
+  * ហាមប្រើសព្វនាម **"ចៅ / លោកតា / លោកយាយ"** ដោយស្វ័យប្រវត្តិ (លុះត្រាតែអ្នកប្រើបានកំណត់ច្បាស់ក្នុង Series Relationship Matrix)។
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 
 SURROUNDING NARRATIVE CONTEXT:
@@ -1257,6 +1260,7 @@ Return JSON ONLY matching this schema:
               parsed,
               isFastOcrMode,
               rejectedByGlobalIdx,
+              allowGrandparent: hasLockedGrandparentRelationship(seriesGlossary),
             });
 
             if (appliedCount === 0 && pendingSlice.length > 0) {
@@ -1665,7 +1669,10 @@ Return JSON ONLY matching this schema:
               if (wasOnlyShort && (!candKhmer || isSuspiciouslyShortKhmerTranslation(srcCn, candKhmer))) {
                 continue;
               }
-              const ok = applyTranslatedSegmentResult(targetSeg, t, payloadItem.maxKhmerWords, globalIdx, { isFastOcrMode });
+              const ok = applyTranslatedSegmentResult(targetSeg, t, payloadItem.maxKhmerWords, globalIdx, {
+                isFastOcrMode,
+                allowGrandparent: hasLockedGrandparentRelationship(seriesGlossary),
+              });
               if (ok) {
                 rejectedByGlobalIdx.delete(globalIdx);
                 clearRescuedSegmentFailureState(targetSeg);
@@ -1889,7 +1896,10 @@ Return ONE JSON object ONLY:
                   console.warn(`[Stage 6 Mode A] Single-line rescue #${payloadItem.index} rejected on '${candidateModel}' (${preQuality.code || 'INVALID'}) — retrying with explicit correction.`);
                   continue;
                 }
-                const ok = applyTranslatedSegmentResult(targetSeg, candidate, payloadItem.maxKhmerWords, globalIdx, { isFastOcrMode });
+                const ok = applyTranslatedSegmentResult(targetSeg, candidate, payloadItem.maxKhmerWords, globalIdx, {
+                  isFastOcrMode,
+                  allowGrandparent: hasLockedGrandparentRelationship(seriesGlossary),
+                });
                 if (ok) {
                   clearRescuedSegmentFailureState(targetSeg);
                   if (canUseCache) {

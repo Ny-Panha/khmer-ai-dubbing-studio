@@ -133,21 +133,20 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
     assert.equal(updatedCouple.reverseSelfKh, 'បង');
   });
 
-  it('3. inferEpisodeRelationshipContext propagates scene anchors, flips replies, respects visual hints and CSV locks', () => {
+  it('3. inferEpisodeRelationshipContext focuses auto-inference on Mom/Dad and Bong/Oun, ignores third-person mentions & auto-grandparent, and preserves CSV locks', () => {
     assert.ok(KHMER_PRONOUN_RELATIONSHIP_MATRIX.couple);
-    assert.ok(KHMER_PRONOUN_RELATIONSHIP_MATRIX.grandparent_grandchild);
+    assert.ok(KHMER_PRONOUN_RELATIONSHIP_MATRIX.parent_child);
     assert.ok(KHMER_PRONOUN_MATRIX_RULES.includes('អូន / បង'));
-    assert.ok(KHMER_PRONOUN_MATRIX_RULES.includes('ចៅ / លោកតា'));
     assert.ok(KHMER_PRONOUN_MATRIX_RULES.includes('កូន / ប៉ា'));
-    assert.ok(KHMER_PRONOUN_MATRIX_RULES.includes('អញ-ខ្ញុំ / ឯង-ហ្អែង'));
-    assert.equal(KHMER_TRANSLATION_POLICY_VERSION, 'v15_context_scene_pronoun_matrix');
+    assert.ok(KHMER_PRONOUN_MATRIX_RULES.includes('NEVER auto-assign "ចៅ / លោកតា / លោកយាយ"'));
+    assert.equal(KHMER_TRANSLATION_POLICY_VERSION, 'v16_no_auto_grandparent_pronouns');
 
     const cues = [
       // Scene 1: Couple
       { id: 1, startSec: 0, endSec: 2, speaker: 'Su Mei', voiceGender: 'female', originalChineseText: '老公，你今天怎么这么晚回来？' },
       { id: 2, startSec: 2.2, endSec: 4, speaker: 'Lin Feng', voiceGender: 'male', originalChineseText: '我知道了，公司有点事' },
       { id: 3, startSec: 4.2, endSec: 6, speaker: 'Su Mei', voiceGender: 'female', originalChineseText: '我给你热饭去' },
-      // Scene 2 (10s gap): Visual hint -> Grandpa
+      // Scene 2 (10s gap): Visual hint -> Mom (parent_child)
       {
         id: 4,
         startSec: 16,
@@ -155,7 +154,7 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
         speaker: 'Su Mei',
         voiceGender: 'female',
         originalChineseText: '我知道了',
-        listenerVisualHint: 'elderly man (grandpa)',
+        listenerVisualHint: 'mother (mom)',
         sceneRelationHint: 'family_elder',
       },
       // Inner thought should NOT overwrite scene or leak
@@ -180,6 +179,36 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
         relationshipType: 'boss_staff',
         pronounPair: { self: 'ខ្ញុំ', other: 'លោកប្រធាន' },
       },
+      // Scene 3 (10s gap): Third-person mention of Grandma or Mom must NOT auto-assign ចៅ/លោកយាយ or ប៉ា/ម៉ាក់
+      {
+        id: 7,
+        startSec: 33,
+        endSec: 35,
+        speaker: 'Wei Wei',
+        voiceGender: 'female',
+        originalChineseText: '今晚去奶奶那边吃饭',
+        listenerVisualHint: 'elderly woman (grandma)',
+      },
+      {
+        id: 8,
+        startSec: 35.5,
+        endSec: 37.5,
+        speaker: 'Lin Feng',
+        voiceGender: 'male',
+        originalChineseText: '到时候我会如实跟妈妈说的',
+      },
+      // Stale grandparent_grandchild from deleted relationship must be stripped when not locked in seriesGlossary
+      {
+        id: 9,
+        startSec: 38,
+        endSec: 40,
+        speaker: 'Wei Wei',
+        voiceGender: 'female',
+        originalChineseText: '薇薇你要干嘛',
+        addressee: 'លោកយាយ',
+        relationshipType: 'grandparent_grandchild',
+        pronounPair: { self: 'ចៅ', other: 'លោកយាយ' },
+      },
     ];
 
     const ctx = inferEpisodeRelationshipContext(cues, {
@@ -191,28 +220,27 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
     });
 
     const out = ctx.enrichedSegments;
-    // Cue 1: explicit 老公
-    assert.equal(out[0].relationshipType, 'couple');
-    assert.deepEqual(out[0].pronounPair, { self: 'អូន', other: 'បង' });
-    // Cue 2: male reply flipped automatically
-    assert.equal(out[1].relationshipType, 'couple');
-    assert.deepEqual(out[1].pronounPair, { self: 'បង', other: 'អូន' });
-    // Cue 3: same female speaker inherits couple
-    assert.equal(out[2].relationshipType, 'couple');
-    assert.deepEqual(out[2].pronounPair, { self: 'អូន', other: 'បង' });
-    // Cue 4: new scene with grandpa visual hint
-    assert.equal(out[3].relationshipType, 'grandparent_grandchild');
-    assert.equal(out[3].addressee, 'លោកតា');
-    assert.deepEqual(out[3].pronounPair, { self: 'ចៅ', other: 'លោកតា' });
-    // Cue 5: inner thought
-    assert.equal(out[4].relationshipType, 'self_monologue');
-    // Cue 6: CSV lock preserved
+    // Auto-tagging disabled: cues 1–5, 7–8 do NOT get auto-stamped with relationshipType/addressee/pronounPair
+    assert.equal(out[0].relationshipType, undefined);
+    assert.equal(out[0].pronounPair, undefined);
+    assert.equal(out[1].relationshipType, undefined);
+    assert.equal(out[2].relationshipType, undefined);
+    assert.equal(out[3].relationshipType, undefined);
+    assert.equal(out[4].relationshipType, undefined);
+    // Cue 6: explicit CSV lock preserved
     assert.equal(out[5].addressee, 'លោកប្រធាន');
     assert.equal(out[5].relationshipType, 'boss_staff');
     assert.deepEqual(out[5].pronounPair, { self: 'ខ្ញុំ', other: 'លោកប្រធាន' });
+    // Cue 7 & 8: third-person mentions & grandma visual hint do NOT auto-assign anything
+    assert.equal(out[6].relationshipType, undefined);
+    assert.equal(out[6].pronounPair, undefined);
+    assert.equal(out[7].relationshipType, undefined);
+    // Cue 9: stale grandparent_grandchild stripped when not locked in seriesGlossary
+    assert.equal(out[8].relationshipType, undefined);
+    assert.equal(out[8].addressee, undefined);
+    assert.equal(out[8].pronounPair, undefined);
 
     assert.ok(ctx.promptSummary.includes('[SERIES RELATIONSHIP & PRONOUN LOCKS'));
-    assert.ok(ctx.promptSummary.includes('[EPISODE SCENE RELATIONSHIP MATRIX'));
   });
 
   it('4. getTranslationCacheKey prevents collisions for identical Chinese across different addressees/relationships', () => {
@@ -318,13 +346,13 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
 
     assert.equal(res.scriptSegments.length, 2);
     assert.ok(capturedPrompt.includes('SPEAKER → ADDRESSEE KHMER PRONOUN MATRIX'));
-    assert.ok(capturedPrompt.includes('[EPISODE SCENE RELATIONSHIP MATRIX'));
     assert.ok(capturedPrompt.includes('elderly man (grandpa)'));
-    assert.equal(res.scriptSegments[0].relationshipType, 'couple');
-    assert.deepEqual(res.scriptSegments[0].pronounPair, { self: 'អូន', other: 'បង' });
-    assert.equal(res.scriptSegments[1].addressee, 'លោកតា');
-    assert.equal(res.scriptSegments[1].relationshipType, 'grandparent_grandchild');
-    assert.deepEqual(res.scriptSegments[1].pronounPair, { self: 'ចៅ', other: 'លោកតា' });
+    // AI-emitted addressee/relationshipType/pronounPair are NOT written onto unlocked segments
+    assert.equal(res.scriptSegments[0].relationshipType, null);
+    assert.equal(res.scriptSegments[0].pronounPair, null);
+    assert.equal(res.scriptSegments[1].addressee, null);
+    assert.equal(res.scriptSegments[1].relationshipType, null);
+    assert.equal(res.scriptSegments[1].pronounPair, null);
 
     // Backward compatibility: applyTranslatedSegmentResult works when AI omits relationship fields
     const targetSeg = { id: 9, originalChineseText: '你好', speaker: 'តួប្រុស', voiceGender: 'male' };
@@ -336,7 +364,7 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
   it('6. geminiService.retranslateBatchDialogues uses 5-line sliding window + glossary relationships, and FAST_EXECUTION_SYSTEM_PROMPT includes pronoun rules', async () => {
     assert.ok(FAST_EXECUTION_SYSTEM_PROMPT.includes('SPEAKER → ADDRESSEE KHMER PRONOUNS'));
     assert.ok(FAST_EXECUTION_SYSTEM_PROMPT.includes('បង/អូន'));
-    assert.ok(FAST_EXECUTION_SYSTEM_PROMPT.includes('ចៅ/លោកតា'));
+    assert.ok(FAST_EXECUTION_SYSTEM_PROMPT.includes('កូន/ប៉ា-ម៉ាក់'));
 
     let capturedPrompt = '';
     const mockAiClient = {
@@ -345,12 +373,12 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
           capturedPrompt = Array.isArray(contents) ? contents.join('\n') : String(contents || '');
           return {
             text: JSON.stringify([
-              { id: 1, khmerText: 'លោកតា ចៅមកដល់ហើយ។' },
-              { id: 2, khmerText: 'ល្អណាស់ចៅ។' },
-              { id: 3, khmerText: 'លោកតាពិសាបាយហើយឬនៅ?' },
-              { id: 4, khmerText: 'តាហូបរួចហើយ។' },
-              { id: 5, khmerText: 'ចៅយកថ្នាំមកជូន។' },
-              { id: 6, khmerText: 'ចៅដឹងហើយលោកតា។' },
+              { id: 1, khmerText: 'ប៉ា កូនមកដល់ហើយ។' },
+              { id: 2, khmerText: 'ល្អណាស់កូន។' },
+              { id: 3, khmerText: 'ប៉ាពិសាបាយហើយឬនៅ?' },
+              { id: 4, khmerText: 'ប៉ាហូបរួចហើយ។' },
+              { id: 5, khmerText: 'កូនយកថ្នាំមកជូន។' },
+              { id: 6, khmerText: 'កូនដឹងហើយប៉ា។' },
             ]),
           };
         },
@@ -358,10 +386,10 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
     };
 
     const segs = [
-      { id: 1, startSec: 0, endSec: 2, speaker: 'Su Mei', voiceGender: 'female', originalChineseText: '爷爷，我来了' },
-      { id: 2, startSec: 2, endSec: 4, speaker: 'លោកតា', voiceGender: 'male', originalChineseText: '好孩子' },
+      { id: 1, startSec: 0, endSec: 2, speaker: 'Su Mei', voiceGender: 'female', originalChineseText: '爸爸，我来了' },
+      { id: 2, startSec: 2, endSec: 4, speaker: 'ប៉ា', voiceGender: 'male', originalChineseText: '好孩子' },
       { id: 3, startSec: 4, endSec: 6, speaker: 'Su Mei', voiceGender: 'female', originalChineseText: '您吃饭了吗' },
-      { id: 4, startSec: 6, endSec: 8, speaker: 'លោកតា', voiceGender: 'male', originalChineseText: '吃过了' },
+      { id: 4, startSec: 6, endSec: 8, speaker: 'ប៉ា', voiceGender: 'male', originalChineseText: '吃过了' },
       { id: 5, startSec: 8, endSec: 10, speaker: 'Su Mei', voiceGender: 'female', originalChineseText: '我带药来了' },
       { id: 6, startSec: 10, endSec: 12, speaker: 'Su Mei', voiceGender: 'female', originalChineseText: '我知道了' },
     ];
@@ -370,7 +398,7 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
       aiClient: mockAiClient,
       seriesGlossary: {
         relationships: [
-          { from: 'Su Mei', to: 'លោកតា', relationshipType: 'grandparent_grandchild', selfKh: 'ចៅ', otherKh: 'លោកតា' },
+          { from: 'Su Mei', to: 'ប៉ា', relationshipType: 'parent_child', selfKh: 'កូន', otherKh: 'ប៉ា', reverseSelfKh: 'ប៉ា', reverseOtherKh: 'កូន' },
         ],
       },
       castRegistry: [{ speakerId: 'spk_su_mei', speakerLabelKh: 'Su Mei', voiceGender: 'female' }],
@@ -378,10 +406,11 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
 
     assert.equal(updated.length, 6);
     assert.ok(capturedPrompt.includes('prevContextWindow'), 'Must include 5-line sliding window');
-    assert.ok(capturedPrompt.includes('[#1 Su Mei] 爷爷，我来了'), 'Cue #6 must see 5 lines back to Cue #1');
+    assert.ok(capturedPrompt.includes('[#1 Su Mei] 爸爸，我来了'), 'Cue #6 must see 5 lines back to Cue #1');
     assert.ok(capturedPrompt.includes('[SERIES RELATIONSHIP & PRONOUN LOCKS'));
-    assert.equal(updated[5].relationshipType, 'grandparent_grandchild');
-    assert.deepEqual(updated[5].pronounPair, { self: 'ចៅ', other: 'លោកតា' });
-    assert.equal(updated[5].khmerText, 'ចៅដឹងហើយលោកតា។');
+    assert.equal(updated[5].relationshipType, undefined);
+    assert.equal(updated[5].pronounPair, undefined);
+    assert.equal(updated[5].khmerText, 'កូនដឹងហើយប៉ា។');
+    assert.equal(updated[5].textKh, 'កូនដឹងហើយប៉ា។');
   });
 });

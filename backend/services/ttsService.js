@@ -2156,7 +2156,7 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
 
   const segGender = knownSegGender || "unknown";
   let rawAssignedVoice;
-  if (options.forceVoice && options.voiceId) {
+  if ((options.forceVoice || options.honorResolvedVoice) && options.voiceId) {
     rawAssignedVoice = options.voiceId;
   } else if (isExplicitSegmentManual) {
     const manualGenderVoice = knownSegGender === "female"

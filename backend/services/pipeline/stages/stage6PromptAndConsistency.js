@@ -14,6 +14,7 @@ const { geminiQuotaTracker } = require('../../geminiQuotaTracker');
 const { isOpenAIModel } = require('../../openaiClientService');
 const {
   KHMER_TRANSLATION_POLICY_VERSION,
+  isGrandparentPronounMeta,
   shouldSkipNonSpeechTts,
   isSuspiciouslyShortKhmerTranslation,
   validateKhmerTranslationQuality,
@@ -735,7 +736,7 @@ function hasManualSpeakerOrVoiceOverride(seg) {
   );
 }
 
-function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOcrMode = false, castRegistry = [], forceRetranslate = false } = {}) {
+function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOcrMode = false, castRegistry = [], forceRetranslate = false, allowGrandparent = false } = {}) {
   if (!targetSeg || !t) return false;
 
   const targetChinese = String(targetSeg.originalChineseText || targetSeg.chineseText || targetSeg.originalText || '').trim();
@@ -747,15 +748,8 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
     ? condensed
     : (!isPlaceholderTranslationText(usableTranslated, targetChinese, targetSeg) ? usableTranslated : '');
 
-  // Preserve/emit addressee, relationshipType, and pronounPair (never overwrite already-locked values)
-  const incomingAddresseeId = t.addresseeId ? String(t.addresseeId).trim() : null;
-  const incomingAddressee = t.addressee ? cleanKhmerSpokenText(String(t.addressee)) : null;
-  const incomingRelType = normalizeRelationshipType(t.relationshipType ?? t.relationship ?? null);
-  const incomingPronounPair = normalizePronounPair(t.pronounPair ?? null);
-  if (!targetSeg.addresseeId && incomingAddresseeId) targetSeg.addresseeId = incomingAddresseeId;
-  if (!targetSeg.addressee && incomingAddressee) targetSeg.addressee = incomingAddressee;
-  if (!targetSeg.relationshipType && incomingRelType) targetSeg.relationshipType = incomingRelType;
-  if (!targetSeg.pronounPair && incomingPronounPair) targetSeg.pronounPair = incomingPronounPair;
+  // Do NOT write AI-emitted addressee, relationshipType, or pronounPair onto segments;
+  // only preserve any pre-existing explicit CSV lock already on targetSeg.
 
   if (hasManualSpeakerOrVoiceOverride(targetSeg)) {
     // Manual speaker/character/voice override keeps speaker/gender/voice untouched,
@@ -763,6 +757,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
     const textLocked = hasManualTextOverride(targetSeg) && !forceRetranslate;
     if (!textLocked || isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese, targetSeg)) {
       if (finalTranslated) {
+        targetSeg.textKh = finalTranslated;
         targetSeg.khmerTranslatedText = finalTranslated;
         targetSeg.khmerText = finalTranslated;
         targetSeg.khmer = finalTranslated;
@@ -776,6 +771,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
     return !isPlaceholderTranslationText(targetSeg.khmerTranslatedText, targetChinese, targetSeg);
   }
 
+  targetSeg.textKh = finalTranslated;
   targetSeg.khmerTranslatedText = finalTranslated;
   targetSeg.khmerText = finalTranslated;
   targetSeg.khmer = finalTranslated;
@@ -1727,6 +1723,7 @@ function applyBatchTranslations({
   parsed,
   isFastOcrMode,
   rejectedByGlobalIdx = null,
+  allowGrandparent = false,
 }) {
   const translations = extractSegmentsFromParsedResponse(parsed);
   const castRegistry = Array.isArray(parsed?.castRegistry) ? parsed.castRegistry : [];
@@ -1752,7 +1749,11 @@ function applyBatchTranslations({
     if (!targetSeg) continue;
     if (t) {
       const maxWords = dialoguePayload[i]?.maxKhmerWords || 10;
-      const ok = applyTranslatedSegmentResult(targetSeg, t, maxWords, gIdx, { isFastOcrMode, castRegistry });
+      const ok = applyTranslatedSegmentResult(targetSeg, t, maxWords, gIdx, {
+        isFastOcrMode,
+        castRegistry,
+        allowGrandparent,
+      });
       if (ok) {
         if (rejectedByGlobalIdx instanceof Map) rejectedByGlobalIdx.delete(gIdx);
         appliedCount++;

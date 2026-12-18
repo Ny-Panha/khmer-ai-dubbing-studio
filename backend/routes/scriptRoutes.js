@@ -595,6 +595,7 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
               return {
                 ...orig,
                 ...(preservedOriginalKhmer ? { originalKhmerText: preservedOriginalKhmer } : {}),
+                textKh: match.textKh || match.khmerTranslatedText || match.khmerText || match.khmer,
                 khmerTranslatedText: match.khmerTranslatedText,
                 khmerText: match.khmerText,
                 khmer: match.khmer,
@@ -620,7 +621,7 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
               const allCompacted = freshTargetEp.scriptData.segments.every((seg) => {
                 const hasSource = Boolean(String(seg.originalChineseText || seg.chineseText || seg.originalText || seg.spokenAudioText || '').trim());
                 if (targetOptions.smartReview) {
-                  const text = String(seg.textKh || seg.khmerTranslatedText || seg.khmerText || seg.khmer || "");
+                  const text = String(seg.khmerText || seg.khmerTranslatedText || seg.khmer || seg.textKh || "");
                   const validationSource = /[\u3400-\u9fff]/u.test(sourceText(seg)) ? sourceText(seg) : "";
                   return !sourceText(seg) || seg.userAdded || (seg.compactReviewVersion === "v11_surgical_polish" && seg.compactReviewedSource === sourceText(seg) && seg.compactReviewedText === normalizePolishText(text) && Boolean(text.trim()) && validateKhmerAcknowledgment(text, validationSource, seg).valid);
                 }
@@ -707,6 +708,7 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
               return {
                 ...orig,
                 ...(preservedOriginalKhmer ? { originalKhmerText: preservedOriginalKhmer } : {}),
+                textKh: match.textKh || match.khmerTranslatedText || match.khmerText || match.khmer,
                 khmerTranslatedText: match.khmerTranslatedText,
                 khmerText: match.khmerText,
                 khmer: match.khmer,

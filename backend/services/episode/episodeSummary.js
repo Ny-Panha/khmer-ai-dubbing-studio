@@ -62,10 +62,10 @@ function getSourceText(seg) {
       seg.original,
       seg.spokenAudioText,
       seg.originalKhmerText,
-      seg.textKh,
-      seg.khmerTranslatedText,
       seg.khmerText,
+      seg.khmerTranslatedText,
       seg.khmer,
+      seg.textKh,
       ''
     )
   ).trim();
@@ -76,7 +76,7 @@ function computeCompactReadiness(segments) {
   if (translatable.length === 0) return false;
   return translatable.every((s) => {
     const source = getSourceText(s);
-    const text = String(firstTruthy(s.textKh, s.khmerTranslatedText, s.khmerText, s.khmer, ''));
+    const text = String(firstTruthy(s.khmerText, s.khmerTranslatedText, s.khmer, s.textKh, ''));
     const validationSource = /[\u3400-\u9fff]/u.test(source) ? source : '';
     return (
       s.compactReviewVersion === 'v11_surgical_polish' &&

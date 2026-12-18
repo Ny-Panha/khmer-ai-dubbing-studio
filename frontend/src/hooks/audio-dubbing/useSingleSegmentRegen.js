@@ -164,24 +164,48 @@ export function useSingleSegmentRegen({
     };
   }, [regenScope]);
 
-  const persistEditedDraftBeforeTts = (currentScript, targetSeg, textToUse, matchesSegment) => {
+  const persistEditedDraftBeforeTts = (currentScript, targetSeg, segIdx, textToUse, matchesSegment, isCurrent) => {
+    const editedAt = Math.max(Date.now(), Number(currentScript?.updatedAt || 0) + 1);
     const editedPatch = {
       khmer: textToUse,
       khmerText: textToUse,
       khmerTranslatedText: textToUse,
+      textKh: textToUse,
+      manualTextOverride: true,
       audioOutdated: true,
       textStatus: 'text_updated',
       regenError: null,
     };
+    const nextSegments = currentScript.segments.map((s, i) => (matchesSegment(s, i) ? { ...targetSeg, ...editedPatch } : s));
     scriptDataRef.current = {
       ...currentScript,
-      segments: currentScript.segments.map((s, i) => (matchesSegment(s, i) ? { ...targetSeg, ...editedPatch } : s)),
+      segments: nextSegments,
+      updatedAt: editedAt,
     };
     setScriptData((prev) =>
       prev?.segments
-        ? { ...prev, segments: prev.segments.map((s, i) => (matchesSegment(s, i) ? { ...s, ...editedPatch } : s)), updatedAt: Date.now() }
+        ? { ...prev, segments: prev.segments.map((s, i) => (matchesSegment(s, i) ? { ...s, ...editedPatch } : s)), updatedAt: editedAt }
         : prev
     );
+    if (seriesId && episodeId) {
+      saveTimelineOperationToLocalStorage(seriesId, episodeId, {
+        segments: nextSegments,
+        updatedAt: editedAt,
+        invalidateMaster: false,
+      });
+      persistSegmentPatchReliably({
+        seriesId,
+        episodeId,
+        seg: { ...targetSeg, ...editedPatch },
+        segIdx,
+        patch: editedPatch,
+        updatedAt: editedAt,
+        contextLabel: 'SingleRegen:DraftText',
+        setScriptData,
+        scriptDataRef,
+        isScopeCurrent: isCurrent,
+      });
+    }
     setAudioOutdated(true);
     invalidateRendered();
   };
@@ -233,10 +257,10 @@ export function useSingleSegmentRegen({
       segmentRegenAbortRef,
     });
 
-    const targetSeg = { ...baseSeg, khmer: textToUse, khmerText: textToUse, khmerTranslatedText: textToUse };
+    const targetSeg = { ...baseSeg, khmer: textToUse, khmerText: textToUse, khmerTranslatedText: textToUse, textKh: textToUse };
     const beforeText = readSegmentDraftText(baseSeg);
     if (beforeText !== textToUse) {
-      persistEditedDraftBeforeTts(currentScript, targetSeg, textToUse, matchesSegment);
+      persistEditedDraftBeforeTts(currentScript, targetSeg, segIdx, textToUse, matchesSegment, isCurrent);
     }
 
     const targetVoiceId = resolveSegmentVoiceId(targetSeg);
@@ -391,6 +415,7 @@ export function useSingleSegmentRegen({
           contextLabel: 'SingleRegen:AutoFit',
           setScriptData,
           scriptDataRef,
+          isScopeCurrent: isCurrent,
         });
       }
     }

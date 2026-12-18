@@ -1046,10 +1046,16 @@ function BatchEpisodeCard({
                           </span>
                         )}
                       </div>
-                      <div style={{ fontSize: '11px', color: isAudioOutdated ? '#FBBF24' : 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <div style={{ fontSize: '11px', color: (isAudioOutdated || (!isAudioReady && hasScript && missingAudioCount === 0)) ? '#FBBF24' : 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {isAudioReady
                           ? (isAudioOutdated ? 'សំឡេងចាស់ — គួរបង្កើតវិញ' : `រួចរាល់ (${segmentCount || '100%'} ឃ្លា)`)
-                          : (hasScript ? `នៅខ្វះ ${missingAudioCount} ឃ្លា` : 'រង់ចាំ Script ជាមុនសិន')}
+                          : (hasScript
+                            ? (missingAudioCount > 0
+                              ? `នៅខ្វះ ${missingAudioCount} ឃ្លា`
+                              : (epBrokenScan.textBrokenCount > 0
+                                ? `ខូចអត្ថបទ ${epBrokenScan.textBrokenCount} ឃ្លា — ជួសជុលជំហាន ១ សិន`
+                                : 'ត្រូវសម្អាតសំឡេងមិនមែនពាក្យ'))
+                            : 'រង់ចាំ Script ជាមុនសិន')}
                       </div>
                     </div>
                   </div>

@@ -6,6 +6,38 @@
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
 ## Last Session
+- **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-18 19:48 (UTC+7)
+- **Summary:** Completed full removal of all purple pronoun/relationship pills (`→ ... · ...`), Relationship Matrix UI, and automatic per-segment relationship tagging (plus EP 1–4 text-edit persistence & 502 `VOICE_MISMATCH` fixes):
+  1. **Frontend UI & Pill Removal (`ClipInspectorPanel.jsx`, `ScriptReviewTab.jsx`, `EpisodesTab.jsx`, `pronounUtils.js`):** Removed all `pronounBadge` / `inspector-pronoun-pill` / `segment-pronoun-pill` rendering, removed `<RelationshipPronounMatrix />` from `EpisodesTab.jsx`, and made `getSegmentPronounBadgeInfo()` always return `null`.
+  2. **Backend Auto-Tagging Removal (`translationQuality.js`, `stage6PromptAndConsistency.js`, `stage6_generateModeSpecificScript.js`, `geminiService.js`, `episodeStorageAsync.js`, `episodeStorage.js`):** Disabled `detectExplicitCueRelationshipSignal()` (returns `null`) and Pass 3 scene propagation, stopped Stage 6 / cache / `retranslateBatchDialogues` from writing AI-emitted `addressee`/`addresseeId`/`relationshipType`/`pronounPair` onto segments, and stripped stale auto-relationship tags on load for all existing episodes (`EP 1–150`) via `stripAutoRelationshipMetadataFromSegments()` while keeping natural Khmer prompt rules (`បង/អូន`, `ម៉ាក់/ប៉ា-កូន`, `ខ្ញុំ/អ្នក`; never auto `ចៅ/លោកតា/លោកយាយ`).
+  3. **Earlier Session Fixes Included:** EP 1–4 text-edit persistence (`textKh` sync, TOCTOU & batch-TTS guards, stale server hydration guard, debounce flush) and single-segment 502 `VOICE_MISMATCH` (`honorResolvedVoice: true`).
+  - **Verification:** **56/56** backend tests PASS across 8 suites, `npm --prefix frontend run build` PASS (`742ms`), `git diff --check` PASS, zero leftover test projects.
+- **Active Environment:** Local Studio Backend (`http://localhost:5000` — restart backend to load all fixes), Frontend Vite Dev Server (`http://localhost:5175`).
+- **Next Steps:** Restart backend (`node server.js` in `backend/`) and press `F5` in Studio — all purple pronoun pills and auto-relationship tags are completely gone.
+
+### Previous Entry (2026-12-18 19:03)
+- **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-18 19:03 (UTC+7)
+- **Summary:** Fixed Studio jumping/rendering `EP 51` when watching `EP 2`:
+  - **Root Cause:** Compacted summary episodes (`ep_3..ep_50`) in `seriesList` had `{ isSummary: true, hasVideo: true, video: null }`, while `ep_51` was hydrated in memory. `handleEpisodePlaybackEnded` (`frontend/src/App.jsx`) and `resolveNextEpisodeVideoSource` (`frontend/src/utils/videoPreloadUtils.js`) checked `video`/`videoFile`/`sourceVideoPath` without `hasVideo`, skipping `ep_3..ep_50` and jumping straight to `ep_51`.
+  - **Fix (`frontend/src/utils/videoPreloadUtils.js`, `frontend/src/App.jsx`):** Added `episodeHasVideo()` and `resolveNextAutoPlayEpisode()`, wired `handleEpisodePlaybackEnded`, `resolveNextEpisodeVideoSource`, and Export Studio `withVideo` filter to honor `hasVideo: true` so `ep_2` advances to `ep_3` (never skipping to `ep_51`).
+  - **Verification (`frontend/src/utils/videoPreloadUtils.test.js`):** Added regression test covering `ep_2` → `ep_3` (not `ep_51`) + `App.jsx` wiring assertions; 5/5 targeted tests PASS, `npm --prefix frontend run build` PASS (`765ms`), `git diff --check` PASS.
+- **Active Environment:** Local Studio Backend (`http://localhost:5000`), Frontend Vite Dev Server (`http://localhost:5175`).
+- **Next Steps:** Refresh Studio (`F5`) — auto-next and preloader will advance `EP 2 → EP 3` cleanly.
+
+### Previous Entry (2026-12-18 18:50)
+- **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-18 18:50 (UTC+7)
+- **Summary:** Fixed Episode Queue Step 2 (`2. សំឡេង AI`) showing `មិនទាន់` + `នៅខ្វះ 0 ឃ្លា` on episodes like `EP66` and `EP77`:
+  - **Root Cause:** Both `EP66` (#26) and `EP77` (#21) had a standalone Chinese scoff cue `"切"` (`khmerText: ""`, `skipTts: true`, `ttsStatus: "empty_text"`). Because `"切"` wasn't in `NON_SPEECH_RULES` (`សំឡេងឧទាន`), `isSegmentTextBroken` flagged `textBrokenCount = 1` → `checkEpisodeHasAudioReady` / `computeSummaryStats` returned `false` (`ar: 0`), while `getEpisodeMissingAudioCount` returned `0`.
+  - **Non-Speech Parity Fix (`backend/utils/translationQuality.js`, `frontend/src/utils/translationQuality.js`):** Added standalone `切` to `EXPRESSIVE_CHINESE_VOCALIZATION_REGEX` and `NON_SPEECH_RULES` (`សំឡេងឧទាន`) so whole-cue `"切"` is skipped cleanly (while real dialogue like `"一切都好"` / `"切菜"` is untouched).
+  - **UI Clarity Fix (`frontend/src/components/dashboard/BatchEpisodeCard.jsx`):** Replaced misleading `នៅខ្វះ 0 ឃ្លា` when `!isAudioReady && missingAudioCount === 0` with an actionable amber reason (`ខូចអត្ថបទ N ឃ្លា — ជួសជុលជំហាន ១ សិន` or `ត្រូវសម្អាតសំឡេងមិនមែនពាក្យ`).
+  - **Verification:** `non_speech_tts.test.js` (7/7 PASS including new regression test), `batch_step2_segment_audio_readiness.test.js` (7/7 PASS), real `ep_66`/`ep_77` verified `ar: 1` / `ready: true`, `npm --prefix frontend run build` (PASS, 649ms), `git diff --check` (PASS).
+- **Active Environment:** Local Studio Backend (`http://localhost:5000` — restart backend to reload `backend/utils/translationQuality.js`), Frontend Vite Dev Server (`http://localhost:5175`).
+- **Next Steps:** Restart backend and refresh Studio (`F5`) so `EP66` and `EP77` immediately turn `បានធ្វើ` (`150/150`).
+
+### Previous Entry (2026-12-18 18:45)
 - **Tool:** Antigravity IDE
 - **Timestamp:** 2026-12-18 18:45 (UTC+7)
 - **Branch:** `feat/drama-request` (branched from `main`, NOT merged to `main`)

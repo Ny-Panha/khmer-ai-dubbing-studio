@@ -24,6 +24,9 @@ const {
   compactRedundantEpisodeScriptCopies,
 } = require('./episodeJsonStore');
 const { applySafeDiskHydration } = require('./episodeHydration');
+const {
+  stripAutoRelationshipMetadataFromSegments,
+} = require('../../utils/translationQuality');
 const asyncStorage = require('./episodeStorageAsync');
 
 function sortEpisodeDirEntries(epBaseDir) {
@@ -57,6 +60,9 @@ function hydrateSidecarsSync(sanitized, seriesDir) {
       recordSidecarCacheFromDiskSync(epDataPath, rawEpisodeData);
       const episodeData = JSON.parse(rawEpisodeData);
       Object.assign(ep, episodeData, { isSummary: false });
+      if (Array.isArray(ep?.scriptData?.segments)) {
+        stripAutoRelationshipMetadataFromSegments(ep.scriptData.segments);
+      }
       Object.assign(ep, normalizeEpisodeForStorage(ep));
     } catch (err) {
       if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err;
