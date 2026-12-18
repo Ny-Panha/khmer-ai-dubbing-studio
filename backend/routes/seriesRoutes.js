@@ -5,6 +5,7 @@ const zlib = require("zlib");
 const { promisify } = require("util");
 const gzipAsync = promisify(zlib.gzip);
 const { uploadsDir, sanitizeProjectName, sanitizeEpisodeId, isSafeUploadPathAsync } = require("../utils/pathUtils");
+const { prioritizeEpisodeVoiceBankMirrors } = require("../services/ttsService");
 const {
   getSeriesCacheStampAsync,
   readSeriesMetadataAsync,
@@ -596,6 +597,19 @@ router.get("/:seriesId/episodes/:episodeId", async (req, res) => {
 
     const episode = await readEpisodeMetadataAsync(req.params.seriesId, req.params.episodeId);
     if (!episode) return res.status(404).json({ success: false, error: "Episode not found" });
+
+    // Prioritize this open episode's opposite-voice cues to the front of the Voice Bank Mirror queue
+    // so switching Male <-> Female in Studio becomes instant instead of waiting behind batch backlog.
+    const openEpSegments = episode?.scriptData?.segments || episode?.scriptSegments || [];
+    if (openEpSegments.length > 0 && req.query.prioritizeMirror !== "false") {
+      setImmediate(() => {
+        try {
+          prioritizeEpisodeVoiceBankMirrors(openEpSegments);
+        } catch (_err) {
+          // Non-fatal background prioritization
+        }
+      });
+    }
 
     // Recompute stat ETag only if hydration modified episode-data.json on disk
     const postEpDataStamp = await safeStatStamp(path.join(epDir, "episode-data.json"));

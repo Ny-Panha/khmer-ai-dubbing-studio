@@ -244,14 +244,12 @@ function writeSharedTrimmedTtsCache({
   }
 }
 
-const VOICE_BANK_MIRROR_CONCURRENCY = 2;
-const VOICE_BANK_MIRROR_MAX_DEFER_MS = 3000;
+const VOICE_BANK_MIRROR_CONCURRENCY = 4;
 const PENDING_MIRRORS_FILENAME = ".pending-mirrors.json";
 const pendingVoiceBankMirrors = new Map();
 const voiceBankMirrorQueue = [];
 let voiceBankMirrorActiveCount = 0;
 let voiceBankMirrorWakeTimer = null;
-let voiceBankMirrorDeferredSince = 0;
 let activeInteractiveSegmentRequests = 0;
 const pendingMirrorPersistTimers = new Map();
 
@@ -411,32 +409,23 @@ function scheduleVoiceBankMirrorDrain(delayMs = 0) {
 
 function drainVoiceBankMirrorQueue() {
   if (!voiceBankMirrorQueue.length) {
-    voiceBankMirrorDeferredSince = 0;
     return;
   }
   // Never steal Edge TTS provider slots while Step 2 batch episodes are actively generating.
   // Mirroring automatically resumes as soon as all active batch jobs finish or stop.
   if (activeTtsJobs.size > 0) {
-    voiceBankMirrorDeferredSince = 0;
     scheduleVoiceBankMirrorDrain(1000);
     return;
   }
+  // Pause background mirroring 100% while user is doing an interactive single-clip voice switch in Studio
+  // so interactive voice switches get full Edge-TTS priority and never compete with queued mirrors.
   const interactiveBusy = activeInteractiveSegmentRequests > 0 || edgeQueue.hasInteractiveWork();
-  let effectiveLimit = VOICE_BANK_MIRROR_CONCURRENCY;
   if (interactiveBusy) {
-    if (!voiceBankMirrorDeferredSince) voiceBankMirrorDeferredSince = Date.now();
-    const deferredMs = Date.now() - voiceBankMirrorDeferredSince;
-    if (deferredMs < VOICE_BANK_MIRROR_MAX_DEFER_MS) {
-      scheduleVoiceBankMirrorDrain(250);
-      return;
-    }
-    // Anti-starvation: allow 1 mirror worker through while interactive work stays continuous
-    effectiveLimit = 1;
-  } else {
-    voiceBankMirrorDeferredSince = 0;
+    scheduleVoiceBankMirrorDrain(250);
+    return;
   }
 
-  while (voiceBankMirrorActiveCount < effectiveLimit && voiceBankMirrorQueue.length > 0) {
+  while (voiceBankMirrorActiveCount < VOICE_BANK_MIRROR_CONCURRENCY && voiceBankMirrorQueue.length > 0) {
     const job = voiceBankMirrorQueue.shift();
     voiceBankMirrorActiveCount += 1;
     synthesizeVoiceBankMirror(job).then(job.resolve, job.reject).finally(() => {
@@ -477,10 +466,113 @@ function queueVoiceBankMirror(text, voiceId, pitch = CANONICAL_VOICE_BANK_PITCH,
     promise,
   };
   pendingVoiceBankMirrors.set(mirrorKey, job);
-  voiceBankMirrorQueue.push(job);
+  if (options.front === true) {
+    voiceBankMirrorQueue.unshift(job);
+  } else {
+    voiceBankMirrorQueue.push(job);
+  }
   schedulePersistPendingMirrors(options);
   setImmediate(drainVoiceBankMirrorQueue);
   return promise;
+}
+
+/**
+ * Promotes an episode's unmirrored opposite-voice cues to the front of `voiceBankMirrorQueue`
+ * (and optionally enqueues any missing ones) so the episode currently open in Studio Editor
+ * finishes mirroring first instead of waiting behind thousands of queued batch mirrors.
+ */
+function prioritizeEpisodeVoiceBankMirrors(segments = [], { bankDir = null, enqueueMissing = true } = {}) {
+  const safeSegments = Array.isArray(segments) ? segments : [];
+  if (!safeSegments.length) return { promoted: 0, enqueued: 0, alreadyCached: 0, total: 0 };
+  if (!bankDir && !isVoiceBankAutoMirrorEnabled()) {
+    return { promoted: 0, enqueued: 0, alreadyCached: 0, total: 0 };
+  }
+
+  const bankOptions = bankDir ? { bankDir } : {};
+  const seenKeys = new Set();
+  const orderedTargetKeys = [];
+  const missingSpecs = [];
+  let alreadyCached = 0;
+
+  for (const seg of safeSegments) {
+    if (!seg || shouldSkipNonSpeechTts(seg)) continue;
+    if (!shouldAutoMirrorSegment(seg)) continue;
+    const rawText = String(seg.khmerText || seg.khmerTranslatedText || seg.khmer || seg.textKh || seg.text || "").trim();
+    if (!rawText) continue;
+    const textToSpeak = cleanTextForTts(rawText);
+    if (!textToSpeak || isPlaceholderOrEmptyTtsText(textToSpeak)) continue;
+    const voiceId = seg.voiceOverride || seg.voiceId || seg.khmerVoiceId || seg.voice || "km-KH-PisethNeural";
+    const oppositeVoice = getOppositeVoiceId(voiceId);
+    if (!oppositeVoice) continue;
+    const canonicalPitch = normalizeVoiceBankPitch(seg.voicePitch || seg.pitch || CANONICAL_VOICE_BANK_PITCH);
+    const mirrorKey = `${computeSharedTrimmedCacheHash(textToSpeak, oppositeVoice, canonicalPitch, CANONICAL_VOICE_BANK_RATE)}`;
+    if (seenKeys.has(mirrorKey)) continue;
+    seenKeys.add(mirrorKey);
+
+    const hit =
+      hasCachedPhraseSync(textToSpeak, oppositeVoice, CANONICAL_VOICE_BANK_RATE, canonicalPitch, bankOptions) ||
+      (canonicalPitch !== CANONICAL_VOICE_BANK_PITCH &&
+        hasCachedPhraseSync(textToSpeak, oppositeVoice, CANONICAL_VOICE_BANK_RATE, CANONICAL_VOICE_BANK_PITCH, bankOptions));
+    if (hit) {
+      alreadyCached += 1;
+      continue;
+    }
+
+    orderedTargetKeys.push(mirrorKey);
+    if (enqueueMissing && !pendingVoiceBankMirrors.has(mirrorKey)) {
+      missingSpecs.push({ textToSpeak, voiceId, canonicalPitch, mirrorKey });
+    }
+  }
+
+  let promoted = 0;
+  if (orderedTargetKeys.length > 0 && voiceBankMirrorQueue.length > 1) {
+    const keySet = new Set(orderedTargetKeys);
+    const byKey = new Map();
+    const remaining = [];
+    for (const job of voiceBankMirrorQueue) {
+      if (keySet.has(job.mirrorKey) && !byKey.has(job.mirrorKey)) {
+        byKey.set(job.mirrorKey, job);
+      } else {
+        remaining.push(job);
+      }
+    }
+    const frontJobs = [];
+    for (const k of orderedTargetKeys) {
+      const matched = byKey.get(k);
+      if (matched) frontJobs.push(matched);
+    }
+    if (frontJobs.length > 0) {
+      voiceBankMirrorQueue.length = 0;
+      voiceBankMirrorQueue.push(...frontJobs, ...remaining);
+      promoted = frontJobs.length;
+    }
+  }
+
+  let enqueued = 0;
+  for (let i = missingSpecs.length - 1; i >= 0; i -= 1) {
+    const spec = missingSpecs[i];
+    if (pendingVoiceBankMirrors.has(spec.mirrorKey)) continue;
+    enqueued += 1;
+    queueVoiceBankMirror(spec.textToSpeak, spec.voiceId, spec.canonicalPitch, {
+      ...(bankDir ? { voiceBankDir: bankDir } : {}),
+      front: true,
+    }).catch((err) => {
+      const opp = getOppositeVoiceId(spec.voiceId);
+      console.warn(`[VoiceBank] prioritized mirror failed (${opp}): ${err.message}`);
+    });
+  }
+
+  if (promoted > 0) {
+    schedulePersistPendingMirrors(bankDir ? { voiceBankDir: bankDir } : {});
+    setImmediate(drainVoiceBankMirrorQueue);
+  }
+
+  return {
+    promoted,
+    enqueued,
+    alreadyCached,
+    total: seenKeys.size,
+  };
 }
 
 function isVoiceBankAutoMirrorEnabled(env = process.env) {
@@ -2310,9 +2402,16 @@ function isCachedOutputSlotCompatible(meta, {
     }
   }
 
+  const isManualSingleRegen = Boolean(
+    options.forceRegen === true &&
+    options.batch !== true &&
+    options.voiceSwitch !== true
+  );
+
   if (
     !usedCache &&
     !localCacheInvalidated &&
+    !isManualSingleRegen &&
     (!hasVerifiedNatural1x || options.forceRegen === true) &&
     options.bypassPhraseCache !== true &&
     (voiceId === "km-KH-PisethNeural" || voiceId === "km-KH-SreymomNeural")
@@ -2534,6 +2633,7 @@ function isCachedOutputSlotCompatible(meta, {
                 rate: "+0%",
                 pitch: pitchStr,
                 baseDurationSec: natThoughtDur,
+                overwrite: isManualSingleRegen,
                 ...(allowAutoMirror ? {} : { skipAutoMirror: true }),
                 ...(options.voiceBankDir ? { bankDir: options.voiceBankDir } : {}),
               });
@@ -2783,6 +2883,7 @@ function isCachedOutputSlotCompatible(meta, {
                 rate: "+0%",
                 pitch: pitchStr,
                 baseDurationSec: natOutDur,
+                overwrite: isManualSingleRegen,
                 ...(allowAutoMirror ? {} : { skipAutoMirror: true }),
                 ...(options.voiceBankDir ? { bankDir: options.voiceBankDir } : {}),
               });
@@ -4003,6 +4104,7 @@ module.exports = {
   VOICE_BANK_MIRROR_CONCURRENCY,
   shouldAutoMirrorSegment,
   queueVoiceBankMirror,
+  prioritizeEpisodeVoiceBankMirrors,
   resumePersistedVoiceBankMirrors,
   getEpisodeVoiceBankMirrorStatus,
   getVoiceBankMirrorQueueStats,

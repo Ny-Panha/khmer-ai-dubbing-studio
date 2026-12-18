@@ -81,3 +81,29 @@ test("startup sync is skipped in tests and coalesces to one background run", asy
     ["mirror", options.bankDir],
   ]);
 });
+
+test("VoiceBank mirror runs 4x when idle, pauses 100% during interactive voice switches, and prioritizes open episodes", async () => {
+  const {
+    VOICE_BANK_MIRROR_CONCURRENCY,
+    prioritizeEpisodeVoiceBankMirrors,
+  } = require("../services/ttsService");
+  assert.equal(VOICE_BANK_MIRROR_CONCURRENCY, 4);
+  assert.equal(typeof prioritizeEpisodeVoiceBankMirrors, "function");
+
+  // In test env without explicit bankDir, auto-mirror prioritization is safely a no-op
+  const res = prioritizeEpisodeVoiceBankMirrors([
+    { id: 1, khmerText: "សួស្តី", voiceId: "km-KH-SreymomNeural" },
+  ]);
+  assert.equal(res.promoted, 0);
+  assert.equal(res.enqueued, 0);
+
+  // Verify 100% interactive pause + seriesRoutes/ttsGenerateRoutes wiring
+  const ttsSrc = await fs.readFile(path.resolve(__dirname, "..", "services", "ttsService.js"), "utf8");
+  assert.match(ttsSrc, /if\s*\(interactiveBusy\)\s*\{\s*scheduleVoiceBankMirrorDrain\(250\);\s*return;\s*\}/);
+
+  const seriesRoutesSrc = await fs.readFile(path.resolve(__dirname, "..", "routes", "seriesRoutes.js"), "utf8");
+  assert.match(seriesRoutesSrc, /prioritizeEpisodeVoiceBankMirrors\(openEpSegments\)/);
+
+  const ttsRoutesSrc = await fs.readFile(path.resolve(__dirname, "..", "routes", "audio", "ttsGenerateRoutes.js"), "utf8");
+  assert.match(ttsRoutesSrc, /router\.post\("\/tts\/mirror-prioritize"/);
+});

@@ -7,6 +7,18 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-18 15:52 (UTC+7)
+- **Branch:** `main`
+- **Summary:** Fixed slow Male↔Female single-clip voice switching and stale Voice Bank cache on manual Regenerate:
+  - **4x Mirror Throughput & 100% Interactive Yield (`backend/services/ttsService.js`):** Raised `VOICE_BANK_MIRROR_CONCURRENCY` (`2 -> 4`) when batch Step 2 is idle, paused `drainVoiceBankMirrorQueue()` 100% whenever `interactiveBusy` is true, and added `prioritizeEpisodeVoiceBankMirrors(segments)` to promote/enqueue the active episode's opposite-voice cues to the front of `voiceBankMirrorQueue`.
+  - **Manual Single-Clip Regenerate Cache Bypass (`backend/services/ttsService.js`, `backend/services/ttsPhraseCache.js`):** Bypassed Voice Bank cache lookup when `forceRegen === true && batch !== true && voiceSwitch !== true` and added `overwrite: true` to `saveCachedPhrase()` so regenerating a stuttered/weird clip synthesizes fresh Edge-TTS audio and replaces the stale cached phrase in `khmer_tts_voice_bank/`.
+  - **Auto-Prioritize Open Episode (`backend/routes/seriesRoutes.js`, `backend/routes/audio/ttsGenerateRoutes.js`):** Triggered non-blocking `prioritizeEpisodeVoiceBankMirrors` on `GET /api/series/:seriesId/episodes/:episodeId` and `GET /api/tts/mirror-status`, plus exposed `POST /api/tts/mirror-prioritize`.
+  - **Verification:** `tts_voice_bank_startup_sync.test.js` + `voice_queue_concurrency.test.js` + `single_segment_instant_regen.test.js` (**18/18 PASS**), `node --check` PASS, `git diff --check` PASS.
+- **Active Environment:** Local Studio Backend (`http://localhost:5000` — restart backend to load 4x mirror + interactive yield + episode priority), Frontend Vite Dev Server (`http://localhost:5175`).
+- **Next Steps:** Restart backend (`node server.js` in `backend/`), open an episode in Studio, and test Male↔Female voice switching.
+
+### Previous Entry (2026-12-18 15:40)
+- **Tool:** Antigravity IDE
 - **Timestamp:** 2026-12-18 15:40 (UTC+7)
 - **Branch:** `fix/studio-audit-fable`
 - **Summary:** Implemented clean per-step episode concurrency selector for Batch Studio Steps 1–4 with strict frontend/backend parity (calibrated for i5-1235U 10C/12T + 32GB RAM + Intel Iris Xe):

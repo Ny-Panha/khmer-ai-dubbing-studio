@@ -12,6 +12,7 @@ const {
   getTtsJobProgress,
   getEpisodeVoiceBankMirrorStatus,
   getVoiceBankMirrorQueueStats,
+  prioritizeEpisodeVoiceBankMirrors,
   setBatchEpisodeConcurrencyTarget,
   cancelTtsJob,
   generateVoicePreview,
@@ -319,6 +320,13 @@ async function handleTtsMirrorStatus(req, res) {
     const cleanEpisode = sanitizeEpisodeId(episodeId);
     const ep = await readEpisodeMetadataAsync(cleanSeries, cleanEpisode, { skipDiskHydration: true });
     const segments = ep?.scriptData?.segments || ep?.scriptSegments || [];
+    if (req.query.prioritize !== "false" && segments.length > 0) {
+      try {
+        prioritizeEpisodeVoiceBankMirrors(segments);
+      } catch (_err) {
+        // Non-fatal prioritization guard
+      }
+    }
     const status = getEpisodeVoiceBankMirrorStatus(segments);
     return res.json({
       success: true,
@@ -346,6 +354,23 @@ function registerTtsGenerateRoutes(router) {
 
   router.get("/tts/progress", handleTtsProgress);
   router.get("/tts/mirror-status", handleTtsMirrorStatus);
+  router.post("/tts/mirror-prioritize", async (req, res) => {
+    try {
+      const seriesId = req.body?.seriesId || req.query?.seriesId;
+      const episodeId = req.body?.episodeId || req.query?.episodeId;
+      if (!seriesId || !episodeId) {
+        return res.status(400).json({ success: false, error: "seriesId and episodeId are required" });
+      }
+      const cleanSeries = sanitizeProjectName(seriesId);
+      const cleanEpisode = sanitizeEpisodeId(episodeId);
+      const ep = await readEpisodeMetadataAsync(cleanSeries, cleanEpisode, { skipDiskHydration: true });
+      const segments = ep?.scriptData?.segments || ep?.scriptSegments || [];
+      const result = prioritizeEpisodeVoiceBankMirrors(segments);
+      return res.json({ success: true, seriesId: cleanSeries, episodeId: cleanEpisode, ...result });
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
   router.post("/tts/concurrency", (req, res) => {
     const requested = Number(req.body?.episodeConcurrency);
     if (!Number.isFinite(requested) || requested < 1) {

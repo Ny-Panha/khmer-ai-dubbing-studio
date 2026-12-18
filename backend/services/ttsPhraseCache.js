@@ -162,6 +162,7 @@ async function saveCachedPhrase({
   pitch,
   baseDurationSec,
   skipAutoMirror = false,
+  overwrite = false,
   bankDir: requestedBankDir,
 } = {}) {
   if (!sourcePath) throw new Error("Voice Bank source audio path is required");
@@ -176,11 +177,13 @@ async function saveCachedPhrase({
   if (inFlight) await inFlight;
 
   const writePromise = (async () => {
-    try {
-      const current = await fs.promises.stat(paths.audioPath);
-      if (current.isFile() && current.size >= 1024) return paths.audioPath;
-    } catch (error) {
-      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+    if (!overwrite) {
+      try {
+        const current = await fs.promises.stat(paths.audioPath);
+        if (current.isFile() && current.size >= 1024) return paths.audioPath;
+      } catch (error) {
+        if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      }
     }
 
     await fs.promises.mkdir(path.dirname(paths.audioPath), { recursive: true });
