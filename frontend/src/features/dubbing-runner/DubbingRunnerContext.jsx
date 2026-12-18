@@ -13,10 +13,11 @@ import {
 } from '../../components/dashboard/geminiRouteHelpers';
 import {
   STEP_STATUS,
+  STEP_CONCURRENCY_CONFIG,
   VOICE_MAX_EPISODE_CONCURRENCY,
   VOICE_RATE_LIMIT_PAUSE_MS,
-  readPersistedVoiceConcurrency,
-  writePersistedVoiceConcurrency,
+  readAllPersistedStepConcurrencies,
+  writePersistedStepConcurrency,
   normalizeDubbingOptions,
   createStepResult,
   isTransientRunnerError,
@@ -123,7 +124,10 @@ export function DubbingRunnerProvider({
 
   // { [seriesId]: { [stepType]: runnerState } }
   const [runnerStatesBySeries, setRunnerStatesBySeries] = useState({});
-  const [voiceConcurrency, setVoiceConcurrencyState] = useState(() => readPersistedVoiceConcurrency());
+  const [stepConcurrencies, setStepConcurrenciesState] = useState(() => readAllPersistedStepConcurrencies());
+  const stepConcurrenciesRef = useRef(stepConcurrencies);
+  stepConcurrenciesRef.current = stepConcurrencies;
+  const voiceConcurrency = stepConcurrencies.voice;
   const voiceConcurrencyRef = useRef(voiceConcurrency);
   voiceConcurrencyRef.current = voiceConcurrency;
   // { [seriesId]: { translate: { [epId]: stats }, compact: {}, demucs: {}, tts: {}, autofit: {} } }
@@ -144,20 +148,36 @@ export function DubbingRunnerProvider({
     jobTokenRegistryRef.current.set(`${seriesId}::${keyType}::${epId}`, token);
   }, []);
 
-  const setVoiceConcurrency = useCallback((nextVal) => {
-    const normalized = writePersistedVoiceConcurrency(nextVal);
-    voiceConcurrencyRef.current = normalized;
-    setVoiceConcurrencyState(normalized);
+  const setStepConcurrency = useCallback((stepType, nextVal) => {
+    const normalized = writePersistedStepConcurrency(stepType, nextVal);
+    stepConcurrenciesRef.current = {
+      ...stepConcurrenciesRef.current,
+      [stepType]: normalized,
+    };
+    if (stepType === 'voice') {
+      voiceConcurrencyRef.current = normalized;
+    }
+    setStepConcurrenciesState((prev) => (
+      prev[stepType] === normalized ? prev : { ...prev, [stepType]: normalized }
+    ));
+
     let hasRunningVoice = false;
     for (const entry of jobRegistryRef.current.values()) {
-      if ((entry?.stepType === 'voice' || entry?.stepType === 'autofit') && typeof entry.onConcurrencyChange === 'function') {
-        if (entry.stepType === 'voice') hasRunningVoice = true;
+      if (entry?.stepType === stepType && typeof entry.onConcurrencyChange === 'function') {
+        if (stepType === 'voice') hasRunningVoice = true;
         try {
           entry.onConcurrencyChange(normalized);
         } catch (_) {}
       }
     }
-    if (hasRunningVoice && typeof fetch === 'function') {
+    if (stepType === 'translate' && typeof fetch === 'function') {
+      fetchInteractiveApi('/api/jobs/concurrency', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ maxConcurrency: normalized }),
+      }).catch(() => {});
+    }
+    if (stepType === 'voice' && hasRunningVoice && typeof fetch === 'function') {
       fetchInteractiveApi('/api/tts/concurrency', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -166,6 +186,10 @@ export function DubbingRunnerProvider({
     }
     return normalized;
   }, []);
+
+  const setVoiceConcurrency = useCallback((nextVal) => {
+    return setStepConcurrency('voice', nextVal);
+  }, [setStepConcurrency]);
 
   /* ------------------------------------------------------------------ */
   /* Scoped writers                                                      */
@@ -1064,11 +1088,24 @@ export function DubbingRunnerProvider({
 
       if (usesWorkers) {
         let consecutiveBackendDown = 0;
+        const hasExplicitConcurrency =
+          options?.episodeConcurrency !== undefined &&
+          options?.episodeConcurrency !== null &&
+          options?.episodeConcurrency !== '';
+        const stepPersistedConcurrency = stepConcurrenciesRef.current?.[stepType];
         const effectivePoolOptions =
-          (stepType === 'voice' && (options?.episodeConcurrency === undefined || options?.episodeConcurrency === null || options?.episodeConcurrency === ''))
-            ? { ...options, episodeConcurrency: voiceConcurrencyRef.current }
+          !hasExplicitConcurrency && stepPersistedConcurrency !== undefined
+            ? { ...options, episodeConcurrency: stepPersistedConcurrency }
             : options;
         const initialConcurrency = resolveEpisodeConcurrency(stepType, effectivePoolOptions);
+        const stepMaxConcurrency = STEP_CONCURRENCY_CONFIG[stepType]?.max || VOICE_MAX_EPISODE_CONCURRENCY;
+        if (stepType === 'translate' && typeof fetch === 'function') {
+          fetchInteractiveApi('/api/jobs/concurrency', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ maxConcurrency: initialConcurrency }),
+          }).catch(() => {});
+        }
         const sleepWithAbort = (ms) => new Promise((resolve) => {
           if (controller.signal.aborted) { resolve(false); return; }
           const onAbort = () => { clearTimeout(timer); resolve(false); };
@@ -1097,7 +1134,7 @@ export function DubbingRunnerProvider({
           items: queue,
           initialConcurrency,
           minConcurrency: 1,
-          maxConcurrency: VOICE_MAX_EPISODE_CONCURRENCY,
+          maxConcurrency: stepMaxConcurrency,
           signal: controller.signal,
           onDispatchPauseChange: (pausedUntil) => {
             if (stepType === 'voice') {
@@ -1889,6 +1926,8 @@ export function DubbingRunnerProvider({
     runSingleEpisodeAll3,
     runSequentialStep,
     stopStep,
+    stepConcurrencies,
+    setStepConcurrency,
     voiceConcurrency,
     setVoiceConcurrency,
   }), [
@@ -1896,7 +1935,7 @@ export function DubbingRunnerProvider({
     runnerStatesBySeries, runnerLiveStatsBySeries, runningRunnerJobs, activeSeriesId,
     runSingleTranslate, runSingleAutoCompact, runSingleTextRepair, runSingleVoice,
     runSingleCleanBgm, runSingleAutoFitSpeed, runSingleEpisodeAll3, runSequentialStep, stopStep,
-    voiceConcurrency, setVoiceConcurrency,
+    stepConcurrencies, setStepConcurrency, voiceConcurrency, setVoiceConcurrency,
   ]);
 
   return (

@@ -2,8 +2,9 @@ import React, { useEffect, useState } from 'react';
 import { Loader2, PauseCircle } from 'lucide-react';
 import BatchEpisodeCard from '../BatchEpisodeCard';
 import BatchStageFocusBar from '../BatchStageFocusBar';
+import BatchConcurrencySelector from './BatchConcurrencySelector';
 import {
-  VOICE_CONCURRENCY_OPTIONS,
+  DEFAULT_STEP_CONCURRENCIES,
   VOICE_BATCH_EPISODE_CONCURRENCY,
 } from '../../../features/dubbing-runner/dubbingExecutionAdapter';
 import { KEY_THEMES } from './geminiRouteBatchHelpers';
@@ -64,6 +65,8 @@ export default function BatchQueueSection({
     runnerStopStep,
     runSingleAutoFitSpeed,
     runSingleAutoCompact,
+    stepConcurrencies = DEFAULT_STEP_CONCURRENCIES,
+    setStepConcurrency = null,
     voiceConcurrency = VOICE_BATCH_EPISODE_CONCURRENCY,
     setVoiceConcurrency = null,
     queueColRef,
@@ -80,6 +83,22 @@ export default function BatchQueueSection({
 
   const runningRepairCount = activeSeriesRepairJobs.filter((j) => j.status === 'running').length;
   const queuedRepairCount = activeSeriesRepairJobs.filter((j) => j.status === 'queued').length;
+
+  const effectiveStepConcurrencies = {
+    translate: Number(stepConcurrencies?.translate) || DEFAULT_STEP_CONCURRENCIES.translate,
+    voice: Number(stepConcurrencies?.voice ?? voiceConcurrency) || VOICE_BATCH_EPISODE_CONCURRENCY,
+    autofit: Number(stepConcurrencies?.autofit) || DEFAULT_STEP_CONCURRENCIES.autofit,
+    clean_bgm: 1,
+  };
+  const handleSelectStepConcurrency = (stepType, nextVal) => {
+    if (typeof setStepConcurrency === 'function') {
+      return setStepConcurrency(stepType, nextVal);
+    }
+    if (stepType === 'voice' && typeof setVoiceConcurrency === 'function') {
+      return setVoiceConcurrency(nextVal);
+    }
+    return nextVal;
+  };
 
   const voiceRunnerState = runnerStates?.voice || null;
   const isVoiceQueueRunning = voiceRunnerState?.status === 'running';
@@ -166,7 +185,7 @@ export default function BatchQueueSection({
                 fontSize: 'var(--text-2xs)',
                 fontWeight: 700,
               }}
-              title={`កំពុងបង្កើតសំឡេង AI ស្របគ្នា ${voiceActiveCount} ភាគ ក្នុងចំណោម ${voiceTotalCount} ភាគ (Limit: ${voiceConcurrency})`}
+              title={`កំពុងបង្កើតសំឡេង AI ស្របគ្នា ${voiceActiveCount} ភាគ ក្នុងចំណោម ${voiceTotalCount} ភាគ (Limit: ${effectiveStepConcurrencies.voice})`}
             >
               <Loader2 size={11} className="animate-spin" color="#F472B6" />
               <span>Voice · Running {voiceActiveCount}/{voiceTotalCount}</span>
@@ -189,7 +208,7 @@ export default function BatchQueueSection({
                 fontSize: 'var(--text-2xs)',
                 fontWeight: 700,
               }}
-              title={`កំពុង Auto-Fit Speed ស្របគ្នា ${autofitActiveCount} ភាគ ក្នុងចំណោម ${autofitTotalCount} ភាគ (Limit: ${voiceConcurrency})`}
+              title={`កំពុង Auto-Fit Speed ស្របគ្នា ${autofitActiveCount} ភាគ ក្នុងចំណោម ${autofitTotalCount} ភាគ (Limit: ${effectiveStepConcurrencies.autofit})`}
             >
               <Loader2 size={11} className="animate-spin" color="#FBBF24" />
               <span>Auto-Fit · Running {autofitActiveCount}/{autofitTotalCount}</span>
@@ -255,55 +274,11 @@ export default function BatchQueueSection({
           )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <div
-            data-testid="voice-concurrency-selector"
-            role="group"
-            aria-label="Episode queue concurrency (Voice & Auto-Fit)"
-            title="ចំនួនភាគដំណើរការស្របគ្នា (2. សំឡេង AI & 3. Auto-Fit Speed) — ប្តូរភ្លាមបានពេលកំពុងរត់"
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 4,
-              padding: '2px 6px',
-              borderRadius: 'var(--radius-xs)',
-              background: 'var(--bg-secondary-panel)',
-              border: '1px solid var(--border-subtle)',
-            }}
-          >
-            <span style={{ fontSize: 'var(--text-sm)', lineHeight: 1.5, fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-              ស្របគ្នា:
-            </span>
-            {VOICE_CONCURRENCY_OPTIONS.map((countOption) => {
-              const isSelected = Number(voiceConcurrency) === countOption;
-              return (
-                <button
-                  key={countOption}
-                  type="button"
-                  data-testid={`voice-concurrency-btn-${countOption}`}
-                  aria-pressed={isSelected}
-                  onClick={() => setVoiceConcurrency?.(countOption)}
-                  style={{
-                    minWidth: 28,
-                    height: 26,
-                    padding: '0 7px',
-                    borderRadius: 'var(--radius-xs)',
-                    fontSize: '12px',
-                    fontFamily: 'var(--font-mono)',
-                    fontVariantNumeric: 'tabular-nums',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    background: isSelected ? 'var(--bg-active-card)' : 'transparent',
-                    border: isSelected ? '1px solid var(--primary-accent)' : '1px solid transparent',
-                    color: isSelected ? 'var(--primary-accent)' : 'var(--text-secondary)',
-                    transition: 'var(--transition-fast)',
-                  }}
-                  title={`ដំណើរការ 2. សំឡេង AI & 3. Auto-Fit Speed ស្របគ្នា ${countOption} ភាគម្ដង`}
-                >
-                  {countOption}
-                </button>
-              );
-            })}
-          </div>
+          <BatchConcurrencySelector
+            cardStageView={cardStageView}
+            stepConcurrencies={effectiveStepConcurrencies}
+            onSelectStepConcurrency={handleSelectStepConcurrency}
+          />
           <span style={{ fontSize: 'var(--text-sm)', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
             {overallStagePercent}% Ready
           </span>

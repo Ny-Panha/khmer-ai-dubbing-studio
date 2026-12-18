@@ -47,7 +47,7 @@ khmer_tts_voice_bank/
 *.mp3
 *.wav
 SRT-KHMER/*.km.srt
-/banner/GeneralsManorComedyGems_Banner.jpg
+banner/
 /image.png
 
 # Logs
