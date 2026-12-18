@@ -6,6 +6,19 @@
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
 ## Last Session
+- **Tool:** Rayu (`/verify-and-finish`)
+- **Timestamp:** 2026-12-18 21:23 (UTC+7)
+- **Branch:** `fix/rayu-stage6-spoken-khmer-dubbing-rules` (committed `be6c35b`, pushed to `origin/fix/rayu-stage6-spoken-khmer-dubbing-rules`)
+- **Summary:** Verified Antigravity's Stage 6 spoken-Khmer dubbing rules port and confirmed all gates green. No code changes were needed; only updated this STATE.md entry.
+  - **Verification:**
+    - `node --test backend/tests/stage6_khmer_translation_quality_rules.test.js backend/tests/stage6_fast_ocr_timeout_and_quota_cascade.test.js` — **14/14 PASS**.
+    - `npm run check:all` — **212/212 PASS** (backend lint, frontend lint, frontend Vite build, backend syntax, Python workers, core offline tests).
+    - `git diff --check` — **PASS**.
+  - **What was already done by Antigravity:** `computeStage6HardMaxKhmerChars`, `STAGE6_SPOKEN_KHMER_DUBBING_RULES``..._COMPACT`, integration into Mode A prompts for both `fast_ocr` and `standard`, regression tests 4 & 5, branch `fix/rayu-stage6-spoken-khmer-dubbing-rules` committed as `be6c35b`.
+  - **Finished by Rayu:** Verified tests/build, pushed branch, updated STATE.md.
+  - **Remains:** Merge `fix/rayu-stage6-spoken-khmer-dubbing-rules` into `main` when ready (explicit user action; not merged per instructions).
+
+### Previous Entry (2026-12-18 21:06)
 - **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-18 21:06 (UTC+7)
 - **Branch:** `main` (uncommitted working tree on top of `ebaef78`)
