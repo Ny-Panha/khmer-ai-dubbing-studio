@@ -6,6 +6,7 @@ import {
   Copy,
   CreditCard,
   Crown,
+  FilmSlate,
   GearSix,
   House,
   LockSimple,
@@ -20,6 +21,7 @@ import {
 import AdminHomeTab from './components/AdminHomeTab';
 import AdminMembersTab from './components/AdminMembersTab';
 import AdminPaymentsTab from './components/AdminPaymentsTab';
+import AdminRequestsTab from './components/AdminRequestsTab';
 import AdminManageTab from './components/AdminManageTab';
 import AddVipSheet from './components/AddVipSheet';
 import UserGuestView from './components/UserGuestView';
@@ -85,6 +87,15 @@ export default function App() {
   const [payments, setPayments] = useState([]);
   const [pendingPayments, setPendingPayments] = useState([]);
   const [paymentCounts, setPaymentCounts] = useState({ pending: 0, approved: 0, rejected: 0 });
+  const [requestFilter, setRequestFilter] = useState('pending');
+  const [dramaRequests, setDramaRequests] = useState([]);
+  const [dramaRequestCounts, setDramaRequestCounts] = useState({
+    all: 0,
+    pending: 0,
+    approved: 0,
+    done: 0,
+    rejected: 0
+  });
   const [logs, setLogs] = useState([]);
 
   // Shared Sheets
@@ -190,14 +201,23 @@ export default function App() {
     [initData, paymentFilter]
   );
 
+  const loadDramaRequests = useCallback(
+    async (rf = requestFilter) => {
+      const reqRes = await apiFetch(initData, `/api/webapp/admin/requests?status=${encodeURIComponent(rf)}`);
+      setDramaRequests(reqRes.requests || []);
+      if (reqRes.counts) setDramaRequestCounts(reqRes.counts);
+    },
+    [initData, requestFilter]
+  );
+
   const loadLogs = useCallback(async () => {
     const logRes = await apiFetch(initData, '/api/webapp/admin/logs?limit=50');
     setLogs(logRes.logs || []);
   }, [initData]);
 
   const refreshAllAdmin = useCallback(async () => {
-    await Promise.all([refreshMe(), loadMembers(), loadAllMembers(), loadPayments(), loadLogs()]);
-  }, [refreshMe, loadMembers, loadAllMembers, loadPayments, loadLogs]);
+    await Promise.all([refreshMe(), loadMembers(), loadAllMembers(), loadPayments(), loadDramaRequests(), loadLogs()]);
+  }, [refreshMe, loadMembers, loadAllMembers, loadPayments, loadDramaRequests, loadLogs]);
 
   const bootstrap = useCallback(async () => {
     setLoading(true);
@@ -212,9 +232,10 @@ export default function App() {
       setMe(meData);
       if (meData.isAdmin) {
         setMode('admin');
-        const [memRes, payRes, logRes] = await Promise.all([
+        const [memRes, payRes, reqRes, logRes] = await Promise.all([
           apiFetch(initData, '/api/webapp/admin/members?filter=all&search='),
           apiFetch(initData, '/api/webapp/admin/payments?status=pending'),
+          apiFetch(initData, '/api/webapp/admin/requests?status=pending'),
           apiFetch(initData, '/api/webapp/admin/logs?limit=50')
         ]);
         setMembers(memRes.members || []);
@@ -223,6 +244,8 @@ export default function App() {
         setPayments(payRes.payments || []);
         setPendingPayments(payRes.payments || []);
         if (payRes.counts) setPaymentCounts(payRes.counts);
+        setDramaRequests(reqRes.requests || []);
+        if (reqRes.counts) setDramaRequestCounts(reqRes.counts);
         setLogs(logRes.logs || []);
       } else {
         setMode('user');
@@ -250,6 +273,11 @@ export default function App() {
     if (!me?.isAdmin || mode !== 'admin' || adminTab !== 'payments') return;
     loadPayments(paymentFilter).catch((err) => showToast(err.message, 'alert'));
   }, [me?.isAdmin, mode, adminTab, paymentFilter, loadPayments, showToast]);
+
+  useEffect(() => {
+    if (!me?.isAdmin || mode !== 'admin' || adminTab !== 'requests') return;
+    loadDramaRequests(requestFilter).catch((err) => showToast(err.message, 'alert'));
+  }, [me?.isAdmin, mode, adminTab, requestFilter, loadDramaRequests, showToast]);
 
   // Load receipt photo blob when inspecting payment
   useEffect(() => {
@@ -455,6 +483,7 @@ export default function App() {
 
   const fullName = me ? `${me.user.first_name || ''} ${me.user.last_name || ''}`.trim() || `User ${me.user.id}` : '';
   const pendingCount = Number(paymentCounts?.pending || stats?.pendingPaymentsCount || 0);
+  const pendingRequestsCount = Number(dramaRequestCounts?.pending || stats?.pendingDramaRequestsCount || 0);
   const ToastIcon = toast ? TOAST_ICONS[toast.icon] || CheckCircle : CheckCircle;
   const isAdminView = Boolean(me?.isAdmin && mode === 'admin');
 
@@ -616,6 +645,17 @@ export default function App() {
                   onShowToast={showToast}
                 />
               )}
+              {adminTab === 'requests' && (
+                <AdminRequestsTab
+                  initData={initData}
+                  requests={dramaRequests}
+                  counts={dramaRequestCounts}
+                  filter={requestFilter}
+                  onFilterChange={setRequestFilter}
+                  onRefreshRequests={() => loadDramaRequests(requestFilter)}
+                  onShowToast={showToast}
+                />
+              )}
               {adminTab === 'manage' && (
                 <AdminManageTab
                   initData={initData}
@@ -646,12 +686,13 @@ export default function App() {
             className="fixed inset-x-0 bottom-0 z-40 border-t border-white/[0.07] bg-[#0B0B0D]/94 px-2 pt-2 backdrop-blur-lg"
             style={{ paddingBottom: 'calc(8px + var(--safe-bottom))' }}
           >
-            <div className={`mx-auto grid max-w-[540px] gap-1 ${isAdminView ? 'grid-cols-4' : 'grid-cols-3'}`}>
+            <div className={`mx-auto grid max-w-[540px] gap-1 ${isAdminView ? 'grid-cols-5' : 'grid-cols-4'}`}>
               {isAdminView ? (
                 [
                   { id: 'home', label: 'ទំព័រដើម', icon: House, badge: 0 },
                   { id: 'members', label: 'សមាជិក', icon: Users, badge: 0 },
                   { id: 'payments', label: 'វិក្កយបត្រ', icon: Receipt, badge: pendingCount },
+                  { id: 'requests', label: 'សំណើរឿង', icon: FilmSlate, badge: pendingRequestsCount },
                   { id: 'manage', label: 'កំណត់', icon: GearSix, badge: 0 }
                 ].map((item) => {
                   const IconComp = item.icon;
@@ -669,14 +710,14 @@ export default function App() {
                       }`}
                     >
                       <span className="relative">
-                        <IconComp size={22} weight={active ? 'fill' : 'regular'} />
+                        <IconComp size={21} weight={active ? 'fill' : 'regular'} />
                         {item.badge > 0 && (
                           <span className="absolute -right-2.5 -top-1 grid h-4 min-w-[16px] place-items-center rounded-full bg-rose-500 px-1 text-[9.5px] font-bold text-white">
                             {item.badge > 99 ? '99+' : item.badge}
                           </span>
                         )}
                       </span>
-                      <span className="text-[11px] font-medium">{item.label}</span>
+                      <span className="truncate text-[10.5px] font-medium">{item.label}</span>
                     </button>
                   );
                 })
@@ -684,6 +725,7 @@ export default function App() {
                 [
                   { id: 'pass', label: 'កាត VIP', icon: CreditCard },
                   { id: 'plans', label: 'ទិញ VIP', icon: QrCode },
+                  { id: 'request', label: 'សុំរឿង', icon: FilmSlate },
                   { id: 'library', label: 'ប្រវត្តិ', icon: Receipt }
                 ].map((item) => {
                   const IconComp = item.icon;

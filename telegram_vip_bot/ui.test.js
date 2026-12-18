@@ -273,6 +273,29 @@ test('classifyCallbackAction isolates user actions from Admin-only approve/rejec
   assert.equal(classifyCallbackAction('add_days_all_confirm:0').scope, 'unknown');
   assert.equal(classifyCallbackAction('add_days_all_confirm:abc').scope, 'unknown');
   assert.equal(classifyCallbackAction('add_days_confirm:abc:15').scope, 'unknown');
+  assert.deepEqual(classifyCallbackAction('dr_status:req_12345_abcd:approved'), {
+    scope: 'admin',
+    action: 'drama_request_status',
+    requestId: 'req_12345_abcd',
+    status: 'approved'
+  });
+  assert.deepEqual(classifyCallbackAction('dr_status:req_12345_abcd:done'), {
+    scope: 'admin',
+    action: 'drama_request_status',
+    requestId: 'req_12345_abcd',
+    status: 'done'
+  });
+  assert.deepEqual(classifyCallbackAction('dr_status:req_12345_abcd:rejected'), {
+    scope: 'admin',
+    action: 'drama_request_status',
+    requestId: 'req_12345_abcd',
+    status: 'rejected'
+  });
+  assert.equal(classifyCallbackAction('dr_status:req_12345_abcd:unknown_state').scope, 'unknown');
+  assert.deepEqual(classifyCallbackAction('cancel_drama_request'), {
+    scope: 'user',
+    action: 'cancel_drama_request'
+  });
   assert.equal(normalizeAccountNumber(' 007  830\t386 '), '007830386');
 
   const card = buildAdminExpiryAlertCard({
@@ -303,7 +326,7 @@ test('all 3 KHQR asset images (1$, 2.5$, 4.5$) exist and share compact near-squa
 });
 
 test('persistent admin & customer reply keyboards and scoped menu commands match spec', () => {
-  assert.deepEqual(DEFAULT_MENU_COMMANDS.map(c => c.command), ['start', 'status']);
+  assert.deepEqual(DEFAULT_MENU_COMMANDS.map(c => c.command), ['start', 'status', 'request']);
   assert.deepEqual(ADMIN_MENU_COMMANDS.map(c => c.command), [
     'admin',
     'members',

@@ -7,6 +7,7 @@ import {
   ChatCircleDots,
   Copy,
   Crown,
+  FilmSlate,
   Gift,
   MonitorPlay,
   QrCode,
@@ -26,6 +27,7 @@ import {
   stripEmojiPrefix,
   tg
 } from '../utils/telegram';
+import UserRequestsTab from './UserRequestsTab';
 
 function fileToCompressedDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -386,8 +388,26 @@ export default function UserGuestView({
             </div>
           )}
 
-          {/* Grouped Secondary Actions (Referral + Contact Admin) */}
+          {/* Grouped Secondary Actions (Request Drama + Referral + Contact Admin) */}
           <div className="divide-y divide-white/[0.06] overflow-hidden rounded-2xl border border-white/[0.07] bg-[#161618]">
+            <button
+              type="button"
+              onClick={() => {
+                haptic('light');
+                onSwitchUserTab('request');
+              }}
+              className="flex min-h-[68px] w-full items-center gap-3 px-4 py-2.5 text-left active:bg-white/[0.04]"
+            >
+              <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-[#E5B84B]/15 bg-[#E5B84B]/[0.08]">
+                <FilmSlate size={19} weight="duotone" className="text-[#E5B84B]" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm font-medium text-[#F4F4F5]">សុំរឿង / Request Drama</span>
+                <span className="mt-0.5 block text-xs text-zinc-400">ស្នើសុំរឿងដែលអ្នកចង់ទស្សនា និងតាមដានស្ថានភាព</span>
+              </span>
+              <ArrowRight size={16} className="shrink-0 text-zinc-500" />
+            </button>
+
             <button
               type="button"
               onClick={async () => {
@@ -590,7 +610,12 @@ export default function UserGuestView({
         </div>
       )}
 
-      {/* ==================== TAB 3: TOPUP & ADMIN-GRANTED DAYS HISTORY ==================== */}
+      {/* ==================== TAB 3: DRAMA REQUESTS ==================== */}
+      {userTab === 'request' && (
+        <UserRequestsTab initData={initData} onShowToast={onShowToast} />
+      )}
+
+      {/* ==================== TAB 4: TOPUP & ADMIN-GRANTED DAYS HISTORY ==================== */}
       {userTab === 'library' && (() => {
         const myPayments = Array.isArray(me?.myPayments) ? me.myPayments : [];
         const myDayHistory = (Array.isArray(me?.myDayHistory) ? me.myDayHistory : [])

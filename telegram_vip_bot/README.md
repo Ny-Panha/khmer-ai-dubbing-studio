@@ -74,14 +74,23 @@ Use [render.yaml](render.yaml) or create a **Web Service** on Render Dashboard:
 
 ---
 
-## 4. Security Notes
+## 4. Drama Request Feature (`/request` + Mini App)
+
+- **User Side:** Submit drama requests via `/request` in Telegram or the **"សុំរឿង / Request Drama"** tab in the Mini App (title required, optional TikTok/Facebook/YouTube URL, optional note up to 500 chars) and track own request statuses (`កំពុងរង់ចាំ`, `អនុម័ត`, `រួចរាល់`, `បដិសេធ`).
+- **Rate Limits & Validation:** Max 3 pending requests per user, 1 submit per minute, duplicate pending title check, URL validation, and strict HTML escaping in Telegram messages.
+- **Admin Side:** Receives instant Telegram notifications with inline buttons (`[✅ អនុម័ត]`, `[🎬 រួចរាល់]`, `[❌ បដិសេធ]`) and manages all requests from the Mini App **"សំណើរឿង"** tab (filter by status, update status with user Telegram notification, delete).
+- **Endpoints:** `POST /api/webapp/requests`, `GET /api/webapp/requests/me`, `GET /api/webapp/admin/requests`, `POST /api/webapp/admin/requests/:id/status`, `DELETE /api/webapp/admin/requests/:id`.
+
+---
+
+## 5. Security Notes
 
 - Every `/api/webapp/*` request validates Telegram's `X-Telegram-Init-Data` header using **HMAC-SHA256 (`WebAppData`)** with `BOT_TOKEN` and checks `auth_date` freshness.
 - Admin endpoints (`/api/webapp/admin/*`) strictly verify `user.id` against `ADMIN_CHAT_ID` / `ADMIN_ID` / `ADMIN_IDS` from `.env` and return `403` for non-admin users.
 
 ---
 
-## 4. Run Tests
+## 6. Run Tests
 
 ```bash
 cd telegram_vip_bot

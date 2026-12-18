@@ -18,6 +18,7 @@ function createEmptyDB() {
     activityLogs: [],
     dayHistory: [],
     catalog: [],
+    dramaRequests: [],
     settings: {
       referralBonusDays: 3,
       announcementBanner: ''
@@ -46,6 +47,7 @@ function normalizeDBShape(data) {
   if (!Array.isArray(safe.activityLogs)) safe.activityLogs = [];
   if (!Array.isArray(safe.dayHistory)) safe.dayHistory = [];
   if (!Array.isArray(safe.catalog)) safe.catalog = [];
+  if (!Array.isArray(safe.dramaRequests)) safe.dramaRequests = [];
   if (!safe.settings || typeof safe.settings !== 'object') {
     safe.settings = { referralBonusDays: 3, announcementBanner: '' };
   }
@@ -454,6 +456,225 @@ function deleteCatalogItem(id) {
   return true;
 }
 
+const DRAMA_REQUEST_STATUS_SET = new Set(['pending', 'approved', 'done', 'rejected']);
+const MAX_PENDING_REQUESTS_PER_USER = 3;
+const DRAMA_REQUEST_COOLDOWN_MS = 60 * 1000;
+const MAX_DRAMA_TITLE_LENGTH = 200;
+const MAX_DRAMA_LINK_LENGTH = 500;
+const MAX_DRAMA_NOTE_LENGTH = 500;
+
+function normalizeDramaTitleForCompare(title) {
+  return String(title || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function validateDramaRequestUrl(rawLink) {
+  const clean = String(rawLink || '').trim();
+  if (!clean) return { ok: true, value: '' };
+  if (clean.length > MAX_DRAMA_LINK_LENGTH) {
+    return {
+      ok: false,
+      error: 'invalid_link',
+      message: 'លីងវែងពេក (អតិបរមា 500 តួអក្សរ)'
+    };
+  }
+  let parsed;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return {
+      ok: false,
+      error: 'invalid_link',
+      message: 'លីងមិនត្រឹមត្រូវទេ សូមបញ្ចូល URL ដែលចាប់ផ្តើមដោយ https:// ឬ http://'
+    };
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname || !parsed.hostname.includes('.')) {
+    return {
+      ok: false,
+      error: 'invalid_link',
+      message: 'លីងមិនត្រឹមត្រូវទេ សូមបញ្ចូល URL ដែលចាប់ផ្តើមដោយ https:// ឬ http://'
+    };
+  }
+  return { ok: true, value: parsed.toString() };
+}
+
+function createDramaRequest({
+  userId,
+  name = '',
+  username = '',
+  title = '',
+  link = '',
+  note = '',
+  now = new Date()
+} = {}) {
+  const uid = String(userId || '').trim();
+  if (!uid) {
+    return { ok: false, statusCode: 400, error: 'invalid_user', message: 'ព័ត៌មានគណនីមិនត្រឹមត្រូវ' };
+  }
+
+  const cleanTitle = String(title || '').trim().replace(/\s+/g, ' ');
+  if (!cleanTitle) {
+    return { ok: false, statusCode: 400, error: 'empty_title', message: 'សូមបញ្ចូលចំណងជើងរឿងជាមុន' };
+  }
+  if (cleanTitle.length > MAX_DRAMA_TITLE_LENGTH) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'title_too_long',
+      message: `ចំណងជើងរឿងវែងពេក (អតិបរមា ${MAX_DRAMA_TITLE_LENGTH} តួអក្សរ)`
+    };
+  }
+
+  const linkCheck = validateDramaRequestUrl(link);
+  if (!linkCheck.ok) {
+    return { ok: false, statusCode: 400, error: linkCheck.error, message: linkCheck.message };
+  }
+
+  const cleanNote = typeof note === 'string' ? note.trim() : '';
+  if (cleanNote.length > MAX_DRAMA_NOTE_LENGTH) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'note_too_long',
+      message: `កំណត់ចំណាំវែងពេក (អតិបរមា ${MAX_DRAMA_NOTE_LENGTH} តួអក្សរ)`
+    };
+  }
+
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowMs = Number.isFinite(nowDate.getTime()) ? nowDate.getTime() : Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const db = readDB();
+  const userRequests = (db.dramaRequests || []).filter(r => r && String(r.userId) === uid);
+
+  // Duplicate pending title + user check (checked before cooldown so exact duplicates get a clear duplicate message)
+  const pendingUserRequests = userRequests.filter(r => r.status === 'pending');
+  const normTitle = normalizeDramaTitleForCompare(cleanTitle);
+  const hasDuplicatePending = pendingUserRequests.some(
+    r => normalizeDramaTitleForCompare(r.title) === normTitle
+  );
+  if (hasDuplicatePending) {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: 'duplicate_pending_request',
+      message: 'អ្នកបានសុំរឿងនេះរួចហើយ ហើយកំពុងស្ថិតក្នុងការរង់ចាំពិនិត្យ។'
+    };
+  }
+
+  // Max 3 pending requests per user
+  if (pendingUserRequests.length >= MAX_PENDING_REQUESTS_PER_USER) {
+    return {
+      ok: false,
+      statusCode: 429,
+      error: 'max_pending_requests',
+      message: `អ្នកមានសំណើរឿងកំពុងរង់ចាំគ្រប់ ${MAX_PENDING_REQUESTS_PER_USER} រឿងហើយ សូមរង់ចាំ Admin ពិនិត្យសិន។`
+    };
+  }
+
+  // 1 submit per minute rate limit
+  let latestMs = -Infinity;
+  for (const req of userRequests) {
+    const ts = new Date(req.createdAt || 0).getTime();
+    if (Number.isFinite(ts) && ts > latestMs) {
+      latestMs = ts;
+    }
+  }
+  if (Number.isFinite(latestMs) && nowMs - latestMs < DRAMA_REQUEST_COOLDOWN_MS) {
+    const waitSec = Math.max(1, Math.ceil((DRAMA_REQUEST_COOLDOWN_MS - (nowMs - latestMs)) / 1000));
+    return {
+      ok: false,
+      statusCode: 429,
+      error: 'rate_limit_cooldown',
+      message: `អ្នកទើបតែផ្ញើសំណើរឿងរួច សូមរង់ចាំ ${waitSec} វិនាទីទៀតមុននឹងផ្ញើសំណើថ្មី។`
+    };
+  }
+
+  const cleanUsername = String(username || '').trim().replace(/^@+/, '').slice(0, 64);
+  const cleanName = String(name || '').trim().slice(0, 120) || (cleanUsername ? `@${cleanUsername}` : `User ${uid}`);
+
+  const record = {
+    id: `req_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+    userId: uid,
+    name: cleanName,
+    username: cleanUsername,
+    title: cleanTitle,
+    link: linkCheck.value,
+    note: cleanNote,
+    status: 'pending',
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+
+  db.dramaRequests.push(record);
+  writeDB(db);
+  return { ok: true, statusCode: 201, request: record };
+}
+
+function getAllDramaRequests({ status = 'all' } = {}) {
+  const db = readDB();
+  const cleanStatus = String(status || 'all').trim().toLowerCase();
+  return (db.dramaRequests || [])
+    .filter(item => {
+      if (!item || typeof item !== 'object') return false;
+      if (cleanStatus === 'all') return true;
+      return String(item.status || '').toLowerCase() === cleanStatus;
+    })
+    .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+}
+
+function getDramaRequestsByUser(userId) {
+  const uid = String(userId || '').trim();
+  if (!uid) return [];
+  return getAllDramaRequests({ status: 'all' }).filter(item => String(item.userId) === uid);
+}
+
+function getDramaRequestById(id) {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return null;
+  const db = readDB();
+  return (db.dramaRequests || []).find(item => item && String(item.id) === cleanId) || null;
+}
+
+function updateDramaRequestStatus(id, status, { reviewedBy = null, reviewedByName = '', now = new Date() } = {}) {
+  const cleanId = String(id || '').trim();
+  const cleanStatus = String(status || '').trim().toLowerCase();
+  if (!cleanId) {
+    return { ok: false, error: 'invalid_request_id', request: null };
+  }
+  if (!DRAMA_REQUEST_STATUS_SET.has(cleanStatus)) {
+    return { ok: false, error: 'invalid_status', request: null };
+  }
+  const db = readDB();
+  const idx = (db.dramaRequests || []).findIndex(item => item && String(item.id) === cleanId);
+  if (idx === -1) {
+    return { ok: false, error: 'not_found', request: null };
+  }
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowIso = Number.isFinite(nowDate.getTime()) ? nowDate.toISOString() : new Date().toISOString();
+  const existing = db.dramaRequests[idx];
+  const updated = {
+    ...existing,
+    status: cleanStatus,
+    updatedAt: nowIso,
+    ...(reviewedBy ? { reviewedBy: String(reviewedBy) } : {}),
+    ...(reviewedByName ? { reviewedByName: String(reviewedByName).slice(0, 120) } : {})
+  };
+  db.dramaRequests[idx] = updated;
+  writeDB(db);
+  return { ok: true, error: null, previousStatus: existing.status, request: updated };
+}
+
+function deleteDramaRequest(id) {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return false;
+  const db = readDB();
+  const before = (db.dramaRequests || []).length;
+  db.dramaRequests = (db.dramaRequests || []).filter(item => item && String(item.id) !== cleanId);
+  if (db.dramaRequests.length === before) return false;
+  writeDB(db);
+  return true;
+}
+
 function getSettings() {
   const db = readDB();
   return { ...(db.settings || {}) };
@@ -848,6 +1069,9 @@ function getDbStats() {
   const approvedPayments = payments.filter(p => p.status === 'approved').length;
   const rejectedPayments = payments.filter(p => p.status === 'rejected').length;
 
+  const dramaRequests = Array.isArray(db.dramaRequests) ? db.dramaRequests : [];
+  const pendingDramaRequests = dramaRequests.filter(r => r && r.status === 'pending').length;
+
   return {
     dbPath,
     configuredDbPath: customPath,
@@ -861,6 +1085,8 @@ function getDbStats() {
     pendingPayments,
     approvedPayments,
     rejectedPayments,
+    dramaRequestsTotal: dramaRequests.length,
+    pendingDramaRequests,
     usedTransactionIds: Object.keys(db.usedTransactions.byTransactionId).length,
     usedImageHashes: Object.keys(db.usedTransactions.byImageHash).length,
     usedSlips: Object.keys(db.usedSlips).length,
@@ -1024,6 +1250,13 @@ module.exports = {
   getCatalog,
   addCatalogItem,
   deleteCatalogItem,
+  validateDramaRequestUrl,
+  createDramaRequest,
+  getAllDramaRequests,
+  getDramaRequestsByUser,
+  getDramaRequestById,
+  updateDramaRequestStatus,
+  deleteDramaRequest,
   getSettings,
   updateSettings,
   recordReferral,

@@ -24,7 +24,8 @@ const CUSTOMER_KEYBOARD_BUTTONS = {
 
 const DEFAULT_MENU_COMMANDS = [
   { command: 'start', description: '🎬 មើលកញ្ចប់ & បង់ប្រាក់ VIP' },
-  { command: 'status', description: '📊 ពិនិត្យស្ថានភាព VIP របស់ខ្ញុំ' }
+  { command: 'status', description: '📊 ពិនិត្យស្ថានភាព VIP របស់ខ្ញុំ' },
+  { command: 'request', description: '📝 សុំរឿងថ្មី / Request Drama' }
 ];
 
 const ADMIN_MENU_COMMANDS = [
@@ -501,6 +502,20 @@ function classifyCallbackAction(data) {
   if (raw === 'add_days_all_cancel' || raw === 'add_days_cancel') {
     return { scope: 'admin', action: 'add_days_cancel' };
   }
+  if (raw === 'cancel_drama_request') {
+    return { scope: 'user', action: 'cancel_drama_request' };
+  }
+  if (action === 'dr_status' && targetUserId && paymentId) {
+    const cleanStatus = String(paymentId).trim().toLowerCase();
+    if (DRAMA_REQUEST_STATUS_LABELS[cleanStatus]) {
+      return {
+        scope: 'admin',
+        action: 'drama_request_status',
+        requestId: targetUserId,
+        status: cleanStatus
+      };
+    }
+  }
   return { scope: 'unknown', action: '' };
 }
 
@@ -842,6 +857,88 @@ function buildAddDaysConfirmView({ mode = 'user', user = null, days = 15, active
   };
 }
 
+const DRAMA_REQUEST_STATUS_LABELS = {
+  pending: 'កំពុងរង់ចាំ',
+  approved: 'អនុម័ត',
+  done: 'រួចរាល់',
+  rejected: 'បដិសេធ'
+};
+
+const DRAMA_REQUEST_STATUS_EMOJI = {
+  pending: '⏳',
+  approved: '✅',
+  done: '🎬',
+  rejected: '❌'
+};
+
+function getDramaRequestStatusLabel(status) {
+  const key = String(status || 'pending').trim().toLowerCase();
+  return DRAMA_REQUEST_STATUS_LABELS[key] || DRAMA_REQUEST_STATUS_LABELS.pending;
+}
+
+function buildAdminDramaRequestKeyboard(requestId) {
+  const cleanId = String(requestId || '').trim();
+  return {
+    inline_keyboard: [
+      [
+        { text: '✅ អនុម័ត', callback_data: `dr_status:${cleanId}:approved` },
+        { text: '🎬 រួចរាល់', callback_data: `dr_status:${cleanId}:done` },
+        { text: '❌ បដិសេធ', callback_data: `dr_status:${cleanId}:rejected` }
+      ]
+    ]
+  };
+}
+
+function buildAdminDramaRequestCard(request = {}) {
+  const displayName = escapeHTML(request.name || `User ${request.userId || ''}`);
+  const usernameText = request.username
+    ? `@${escapeHTML(String(request.username).replace(/^@+/, ''))}`
+    : 'គ្មាន';
+  const userIdText = escapeHTML(String(request.userId || ''));
+  const titleText = escapeHTML(request.title || '');
+  const linkLine = request.link ? `\n🔗 លីង៖ ${escapeHTML(request.link)}` : '';
+  const noteLine = request.note ? `\n📝 កំណត់ចំណាំ៖ ${escapeHTML(request.note)}` : '';
+  const statusKey = String(request.status || 'pending').toLowerCase();
+  const statusEmoji = DRAMA_REQUEST_STATUS_EMOJI[statusKey] || '⏳';
+  const statusLabel = getDramaRequestStatusLabel(statusKey);
+  const timeLine = request.createdAt ? `\n📅 ម៉ោង៖ <b>${escapeHTML(formatDate(request.createdAt))}</b>` : '';
+
+  const text =
+    `🎬 <b>សំណើសុំរឿងថ្មី!</b>\n\n` +
+    `<blockquote>👤 អ្នកសុំ៖ <b>${displayName}</b> (${usernameText})\n` +
+    `🆔 User ID៖ <code>${userIdText}</code>\n` +
+    `📺 ចំណងជើង៖ <b>${titleText}</b>${linkLine}${noteLine}${timeLine}\n` +
+    `${statusEmoji} ស្ថានភាព៖ <b>${escapeHTML(statusLabel)}</b></blockquote>`;
+
+  return {
+    text,
+    reply_markup: buildAdminDramaRequestKeyboard(request.id)
+  };
+}
+
+function buildUserDramaRequestStatusMessage(request = {}) {
+  const statusKey = String(request.status || 'pending').toLowerCase();
+  const statusEmoji = DRAMA_REQUEST_STATUS_EMOJI[statusKey] || '⏳';
+  const statusLabel = getDramaRequestStatusLabel(statusKey);
+  const titleText = escapeHTML(request.title || '');
+
+  let detailLine = 'សំណើរឿងរបស់អ្នកត្រូវបានធ្វើបច្ចុប្បន្នភាព។';
+  if (statusKey === 'approved') {
+    detailLine = 'Admin បានអនុម័តសំណើរឿងរបស់អ្នកហើយ យើងនឹងរៀបចំបង្ហោះជូនក្នុងពេលឆាប់ៗនេះ!';
+  } else if (statusKey === 'done') {
+    detailLine = 'រឿងដែលអ្នកបានសុំបានរួចរាល់ហើយ! សូមចូលទស្សនាក្នុងក្រុម VIP 🎬';
+  } else if (statusKey === 'rejected') {
+    detailLine = 'សុំអភ័យទោស សំណើរឿងនេះមិនត្រូវបានអនុម័តទេ។ អ្នកអាចសាកសុំរឿងផ្សេងទៀតបាន!';
+  }
+
+  return (
+    `${statusEmoji} <b>បច្ចុប្បន្នភាពសំណើសុំរឿង</b>\n\n` +
+    `<blockquote>📺 រឿង៖ <b>${titleText}</b>\n` +
+    `📌 ស្ថានភាព៖ <b>${escapeHTML(statusLabel)}</b></blockquote>\n\n` +
+    `${detailLine}`
+  );
+}
+
 module.exports = {
   DEFAULT_PLAN_ID,
   DUPLICATE_RECEIPT_MESSAGE,
@@ -879,5 +976,10 @@ module.exports = {
   buildAddDaysPickerView,
   buildAddDaysPromptView,
   buildAddDaysConfirmView,
+  DRAMA_REQUEST_STATUS_LABELS,
+  getDramaRequestStatusLabel,
+  buildAdminDramaRequestKeyboard,
+  buildAdminDramaRequestCard,
+  buildUserDramaRequestStatusMessage,
   classifyCallbackAction
 };

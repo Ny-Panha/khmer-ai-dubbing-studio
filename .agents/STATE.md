@@ -7,6 +7,19 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-18 18:45 (UTC+7)
+- **Branch:** `feat/drama-request` (branched from `main`, NOT merged to `main`)
+- **Summary:** Added Drama Request feature to `telegram_vip_bot/` (Telegram bot + Mini App):
+  - **Persistence (`telegram_vip_bot/db.js`):** Added backup-safe `dramaRequests` collection in `db.json` (`normalizeDBShape`, `createEmptyDB`, `getDbStats`) with `createDramaRequest`, `getAllDramaRequests`, `getDramaRequestsByUser`, `getDramaRequestById`, `updateDramaRequestStatus`, `deleteDramaRequest`, URL validation, note <=500 chars check, duplicate pending rejection, max 3 pending per user, and 1/min rate limit.
+  - **Bot & Templates (`telegram_vip_bot/ui.js`, `telegram_vip_bot/bot.js`):** Added `/request` command (inline args + interactive prompt), HTML-escaped admin notification cards with `[✅ អនុម័ត] [🎬 រួចរាល់] [❌ បដិសេធ]` inline buttons (`dr_status:<id>:<status>`), callback handler updating status & notifying requester in Telegram, and `/request` in `DEFAULT_MENU_COMMANDS`.
+  - **Mini App API (`telegram_vip_bot/webappServer.js`):** Added `POST /api/webapp/requests`, `GET /api/webapp/requests/me`, `GET /api/webapp/admin/requests`, `POST /api/webapp/admin/requests/:id/status`, `DELETE /api/webapp/admin/requests/:id` with strict Telegram `initData` HMAC + Admin allowlist (non-admin 403) and Telegram notifications.
+  - **Mini App UI (`telegram_vip_bot/client/src/` → rebuilt `telegram_vip_bot/webapp/`):** Added `UserRequestsTab.jsx` ("សុំរឿង / Request Drama" form + own requests list), `AdminRequestsTab.jsx` ("សំណើរឿង" admin tab with status filter, status update, delete), and wired into `App.jsx` & `UserGuestView.jsx` (zero-emoji Phosphor Icons, mobile-first Khmer UI).
+  - **Verification:** `npm test` in `telegram_vip_bot/` (**42/42 PASS** across `ui.test.js`, `verification_and_expiry.test.js`, `webapp.test.js`), `npm run build:ui` (**PASS**, 4,578 modules), `node --check` (**PASS**), `git diff --check` (**PASS**).
+- **Active Environment:** Branch `feat/drama-request` pushed to `origin` (production `main` untouched).
+- **Next Steps:** Preview locally with `npm --prefix telegram_vip_bot run preview` or test `/request` in a staging bot, then open a PR to merge `feat/drama-request` into `main` when ready to deploy on Render.
+
+### Previous Entry (2026-12-18 15:52)
+- **Tool:** Antigravity IDE
 - **Timestamp:** 2026-12-18 15:52 (UTC+7)
 - **Branch:** `main`
 - **Summary:** Fixed slow Male↔Female single-clip voice switching and stale Voice Bank cache on manual Regenerate:

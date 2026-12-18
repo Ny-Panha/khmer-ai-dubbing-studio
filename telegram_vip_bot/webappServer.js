@@ -15,6 +15,9 @@ const {
   buildRenewVipKeyboard,
   buildContactAdminKeyboard,
   buildAdminApprovalKeyboard,
+  buildAdminDramaRequestCard,
+  buildUserDramaRequestStatusMessage,
+  getDramaRequestStatusLabel,
   formatDate,
   escapeHTML
 } = require('./ui');
@@ -481,7 +484,8 @@ function computeAdminStats(users = [], dbStats = {}, nowDate = new Date(), payme
     rejectedPaymentsCount: revenue ? revenue.rejectedCount : Number(dbStats?.rejectedPayments || 0),
     revenueTotalUsd: revenue ? revenue.totalUsd : 0,
     revenueMonthUsd: revenue ? revenue.monthUsd : 0,
-    revenueTodayUsd: revenue ? revenue.todayUsd : 0
+    revenueTodayUsd: revenue ? revenue.todayUsd : 0,
+    pendingDramaRequestsCount: Number(dbStats?.pendingDramaRequests || 0)
   };
 }
 
@@ -808,6 +812,99 @@ async function postWelcomeToVipGroup(bot, vipChannelId, text, logger = console) 
   }
 }
 
+function sanitizeDramaRequestForApi(item) {
+  if (!item || typeof item !== 'object') return null;
+  return {
+    id: String(item.id || ''),
+    userId: String(item.userId || ''),
+    name: item.name || `User ${item.userId || ''}`,
+    username: item.username ? String(item.username).replace(/^@+/, '') : '',
+    title: String(item.title || ''),
+    link: String(item.link || ''),
+    note: String(item.note || ''),
+    status: String(item.status || 'pending').toLowerCase(),
+    statusLabel: getDramaRequestStatusLabel(item.status),
+    createdAt: item.createdAt || null,
+    updatedAt: item.updatedAt || null
+  };
+}
+
+function computeDramaRequestCounts(requests = []) {
+  const counts = { all: 0, pending: 0, approved: 0, done: 0, rejected: 0 };
+  for (const item of requests) {
+    if (!item || typeof item !== 'object') continue;
+    counts.all += 1;
+    const status = String(item.status || 'pending').toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(counts, status)) {
+      counts[status] += 1;
+    }
+  }
+  return counts;
+}
+
+function resolveAdminNotifyChatIds({ adminChatId = '', adminIdSet = new Set() } = {}) {
+  const recipients = new Set();
+  if (adminChatId && /^-?\d+$/.test(String(adminChatId).trim())) {
+    recipients.add(String(adminChatId).trim());
+  }
+  if (adminIdSet && typeof adminIdSet[Symbol.iterator] === 'function') {
+    for (const id of adminIdSet) {
+      const clean = String(id || '').trim();
+      if (/^-?\d+$/.test(clean)) {
+        recipients.add(clean);
+      }
+    }
+  }
+  return [...recipients];
+}
+
+async function notifyAdminsNewDramaRequest({
+  bot,
+  adminChatId = '',
+  adminIdSet = new Set(),
+  request,
+  logger = console
+} = {}) {
+  if (!bot || typeof bot.sendMessage !== 'function' || !request) {
+    return { notifiedCount: 0, recipients: [] };
+  }
+  const recipients = resolveAdminNotifyChatIds({ adminChatId, adminIdSet });
+  if (recipients.length === 0) {
+    return { notifiedCount: 0, recipients: [] };
+  }
+  const card = buildAdminDramaRequestCard(request);
+  let notifiedCount = 0;
+  for (const chatId of recipients) {
+    try {
+      await bot.sendMessage(chatId, card.text, {
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: card.reply_markup
+      });
+      notifiedCount += 1;
+    } catch (err) {
+      logger.warn(`[DramaRequest] Failed to notify admin ${chatId}: ${err.message}`);
+    }
+  }
+  return { notifiedCount, recipients };
+}
+
+async function notifyUserDramaRequestStatus({ bot, request, logger = console } = {}) {
+  if (!bot || typeof bot.sendMessage !== 'function' || !request?.userId) {
+    return false;
+  }
+  try {
+    await bot.sendMessage(request.userId, buildUserDramaRequestStatusMessage(request), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true
+    });
+    return true;
+  } catch (err) {
+    logger.warn(`[DramaRequest] Failed to notify user ${request.userId}: ${err.message}`);
+    return false;
+  }
+}
+
 function createWebAppServer({
   db,
   bot = null,
@@ -1081,6 +1178,56 @@ function createWebAppServer({
         if (method === 'GET' && pathname === '/api/webapp/catalog') {
           const items = typeof db.getCatalog === 'function' ? db.getCatalog() : [];
           return sendJson(res, 200, { ok: true, items });
+        }
+
+        // 1d-2. POST /api/webapp/requests (Submit Drama Request)
+        if (method === 'POST' && pathname === '/api/webapp/requests') {
+          const body = await readJsonBody(req);
+          if (typeof db.createDramaRequest !== 'function') {
+            return sendJson(res, 500, { ok: false, error: 'not_supported', message: 'Database មិនគាំទ្រសំណើរឿងទេ' });
+          }
+          const fullName = `${tgUser.first_name || ''} ${tgUser.last_name || ''}`.trim() || `User ${tgUser.id}`;
+          const created = db.createDramaRequest({
+            userId: tgUser.id,
+            name: fullName,
+            username: tgUser.username || '',
+            title: body.title,
+            link: body.link,
+            note: body.note,
+            now: nowDate
+          });
+          if (!created.ok) {
+            return sendJson(res, created.statusCode || 400, {
+              ok: false,
+              error: created.error,
+              message: created.message
+            });
+          }
+
+          const notifyRes = await notifyAdminsNewDramaRequest({
+            bot,
+            adminChatId,
+            adminIdSet,
+            request: created.request,
+            logger
+          });
+
+          return sendJson(res, 201, {
+            ok: true,
+            request: sanitizeDramaRequestForApi(created.request),
+            adminNotifiedCount: notifyRes.notifiedCount
+          });
+        }
+
+        // 1d-3. GET /api/webapp/requests/me (Current User's Own Drama Requests)
+        if (method === 'GET' && pathname === '/api/webapp/requests/me') {
+          const requests = typeof db.getDramaRequestsByUser === 'function'
+            ? db.getDramaRequestsByUser(tgUser.id).map(sanitizeDramaRequestForApi)
+            : [];
+          return sendJson(res, 200, {
+            ok: true,
+            requests
+          });
         }
 
         // 1e. GET /api/webapp/khqr/:planId
@@ -2238,6 +2385,87 @@ function createWebAppServer({
               plans: getPlans(nextEffective)
             });
           }
+
+          // 18. GET /api/webapp/admin/requests
+          if (method === 'GET' && pathname === '/api/webapp/admin/requests') {
+            const statusFilter = String(urlObj.searchParams.get('status') || 'all').trim().toLowerCase();
+            const allRequests = typeof db.getAllDramaRequests === 'function'
+              ? db.getAllDramaRequests({ status: 'all' })
+              : [];
+            const counts = computeDramaRequestCounts(allRequests);
+            const filtered = statusFilter === 'all'
+              ? allRequests
+              : allRequests.filter(item => String(item.status || '').toLowerCase() === statusFilter);
+            return sendJson(res, 200, {
+              ok: true,
+              status: statusFilter,
+              counts,
+              requests: filtered.map(sanitizeDramaRequestForApi)
+            });
+          }
+
+          // 19. POST /api/webapp/admin/requests/:id/status
+          const statusMatch = pathname.match(/^\/api\/webapp\/admin\/requests\/([^/]+)\/status$/);
+          if (method === 'POST' && statusMatch) {
+            const requestId = decodeURIComponent(statusMatch[1]).trim();
+            const body = await readJsonBody(req);
+            const nextStatus = String(body.status || '').trim().toLowerCase();
+            if (typeof db.updateDramaRequestStatus !== 'function') {
+              return sendJson(res, 500, { ok: false, error: 'not_supported' });
+            }
+            const resUpdate = db.updateDramaRequestStatus(requestId, nextStatus, {
+              reviewedBy: tgUser.id,
+              reviewedByName: actorName,
+              now: nowDate
+            });
+            if (!resUpdate.ok) {
+              if (resUpdate.error === 'not_found') {
+                return sendJson(res, 404, { ok: false, error: 'request_not_found', message: 'រកមិនឃើញសំណើរឿងនេះទេ' });
+              }
+              return sendJson(res, 400, { ok: false, error: resUpdate.error || 'invalid_status', message: 'ស្ថានភាពមិនត្រឹមត្រូវទេ' });
+            }
+
+            const notified = await notifyUserDramaRequestStatus({
+              bot,
+              request: resUpdate.request,
+              logger
+            });
+
+            logAdminActivity(db, {
+              type: 'drama_request_status',
+              actorId: tgUser.id,
+              actorName,
+              targetUserId: resUpdate.request.userId,
+              targetName: resUpdate.request.name,
+              summary: `ប្តូរស្ថានភាពសំណើរឿង "${resUpdate.request.title}" → ${getDramaRequestStatusLabel(resUpdate.request.status)}`
+            });
+
+            return sendJson(res, 200, {
+              ok: true,
+              request: sanitizeDramaRequestForApi(resUpdate.request),
+              notified
+            });
+          }
+
+          // 20. DELETE /api/webapp/admin/requests/:id
+          const deleteMatch = pathname.match(/^\/api\/webapp\/admin\/requests\/([^/]+)$/);
+          if (method === 'DELETE' && deleteMatch) {
+            const requestId = decodeURIComponent(deleteMatch[1]).trim();
+            const existing = typeof db.getDramaRequestById === 'function' ? db.getDramaRequestById(requestId) : null;
+            const deleted = typeof db.deleteDramaRequest === 'function' ? db.deleteDramaRequest(requestId) : false;
+            if (!deleted) {
+              return sendJson(res, 404, { ok: false, error: 'request_not_found', message: 'រកមិនឃើញសំណើរឿងនេះទេ' });
+            }
+            logAdminActivity(db, {
+              type: 'drama_request_delete',
+              actorId: tgUser.id,
+              actorName,
+              targetUserId: existing?.userId || null,
+              targetName: existing?.name || '',
+              summary: `លុបសំណើរឿង "${existing?.title || requestId}"`
+            });
+            return sendJson(res, 200, { ok: true, deletedId: requestId });
+          }
         }
 
         return sendJson(res, 404, { ok: false, error: 'not_found' });
@@ -2280,5 +2508,7 @@ module.exports = {
   computeFilteredRevenue,
   computeAdminStats,
   filterAndSortMembers,
+  notifyAdminsNewDramaRequest,
+  notifyUserDramaRequestStatus,
   createWebAppServer
 };

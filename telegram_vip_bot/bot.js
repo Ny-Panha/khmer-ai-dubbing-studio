@@ -35,6 +35,8 @@ const {
   buildAddDaysPickerView,
   buildAddDaysPromptView,
   buildAddDaysConfirmView,
+  buildAdminDramaRequestCard,
+  getDramaRequestStatusLabel,
   classifyCallbackAction
 } = require('./ui');
 const {
@@ -42,6 +44,8 @@ const {
   resolveWebAppPort,
   resolveWebAppUrlFromEnv,
   parseAdminIdSet,
+  notifyAdminsNewDramaRequest,
+  notifyUserDramaRequestStatus,
   createWebAppServer
 } = require('./webappServer');
 const {
@@ -129,7 +133,9 @@ const UI_CONFIG = {
 const qrFileIdCache = new Map();
 const activeBakongPollers = new Map();
 const pendingAdminAddDays = new Map();
+const pendingDramaRequestSessions = new Map();
 const ADD_DAYS_SESSION_TTL_MS = 10 * 60 * 1000;
+const DRAMA_REQUEST_SESSION_TTL_MS = 10 * 60 * 1000;
 let isExpirySweepRunning = false;
 
 function isAdminActor(from) {
@@ -884,6 +890,118 @@ bot.onText(/\/status/, async (msg) => {
 });
 
 // -------------------------------------------------------------
+// 3b. /request command (Drama Request)
+// -------------------------------------------------------------
+function parseDramaRequestInput(rawText) {
+  const cleaned = String(rawText || '').trim();
+  if (!cleaned) return { title: '', link: '', note: '' };
+
+  if (cleaned.includes('|')) {
+    const parts = cleaned.split('|').map(p => p.trim());
+    return {
+      title: parts[0] || '',
+      link: parts[1] || '',
+      note: parts.slice(2).join(' | ').trim()
+    };
+  }
+
+  const lines = cleaned.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (lines.length === 1) {
+    return { title: lines[0], link: '', note: '' };
+  }
+
+  const title = lines[0];
+  let link = '';
+  const noteLines = [];
+  for (let i = 1; i < lines.length; i++) {
+    if (!link && /^https?:\/\/\S+$/i.test(lines[i])) {
+      link = lines[i];
+    } else {
+      noteLines.push(lines[i]);
+    }
+  }
+  return { title, link, note: noteLines.join('\n') };
+}
+
+async function submitDramaRequestFromBot(msg, rawInput) {
+  const chatId = msg.chat.id;
+  const userId = msg.from.id;
+  const fullName = `${msg.from.first_name || ''} ${msg.from.last_name || ''}`.trim() || `User ${userId}`;
+  const { title, link, note } = parseDramaRequestInput(rawInput);
+
+  const created = db.createDramaRequest({
+    userId,
+    name: fullName,
+    username: msg.from.username || '',
+    title,
+    link,
+    note
+  });
+
+  if (!created.ok) {
+    await bot.sendMessage(chatId, `⚠️ <b>${escapeHTML(created.message)}</b>`, { parse_mode: 'HTML' });
+    return;
+  }
+
+  await notifyAdminsNewDramaRequest({
+    bot,
+    adminChatId: ADMIN_CHAT_ID,
+    adminIdSet: ADMIN_ID_SET,
+    request: created.request,
+    logger: console
+  });
+
+  const linkLine = created.request.link ? `\n🔗 លីង៖ ${escapeHTML(created.request.link)}` : '';
+  const noteLine = created.request.note ? `\n📝 កំណត់ចំណាំ៖ ${escapeHTML(created.request.note)}` : '';
+  await bot.sendMessage(
+    chatId,
+    `✅ <b>បានផ្ញើសំណើសុំរឿងរួចរាល់!</b>\n\n` +
+    `<blockquote>📺 ចំណងជើង៖ <b>${escapeHTML(created.request.title)}</b>${linkLine}${noteLine}\n` +
+    `⏳ ស្ថានភាព៖ <b>${escapeHTML(getDramaRequestStatusLabel(created.request.status))}</b></blockquote>\n\n` +
+    `Admin នឹងពិនិត្យសំណើរបស់អ្នក ហើយ Bot នឹងផ្ញើសារប្រាប់ភ្លាមៗពេលមានការផ្លាស់ប្តូរ!`,
+    { parse_mode: 'HTML', disable_web_page_preview: true }
+  );
+}
+
+bot.onText(/^\/request(?:@\w+)?(?:\s+([\s\S]+))?$/i, async (msg, match) => {
+  if (msg.chat.type !== 'private') return;
+  const chatId = msg.chat.id;
+  const userId = String(msg.from.id);
+  const inlineArgs = match?.[1] ? String(match[1]).trim() : '';
+
+  try {
+    if (inlineArgs) {
+      pendingDramaRequestSessions.delete(userId);
+      await submitDramaRequestFromBot(msg, inlineArgs);
+      return;
+    }
+
+    pendingDramaRequestSessions.set(userId, { createdAt: Date.now() });
+    const inlineRows = [];
+    if (WEBAPP_URL) {
+      inlineRows.push([{ text: '📱 សុំរឿងតាម Mini App', web_app: { url: WEBAPP_URL } }]);
+    }
+    inlineRows.push([{ text: '❌ បោះបង់', callback_data: 'cancel_drama_request' }]);
+
+    await bot.sendMessage(
+      chatId,
+      `🎬 <b>សុំរឿងថ្មី / Request Drama</b>\n\n` +
+      `សូមផ្ញើ <b>ឈ្មោះរឿង</b> មក Chat នេះឥឡូវនេះ (អាចភ្ជាប់លីង TikTok/Facebook/YouTube និងកំណត់ចំណាំផងដែរ)៖\n\n` +
+      `<blockquote>ឧទាហរណ៍ ១៖ <code>ស្នេហាឆ្លងភព</code>\n` +
+      `ឧទាហរណ៍ ២៖ <code>ស្នេហាឆ្លងភព | https://vt.tiktok.com/... | សុំភាគពេញ</code></blockquote>\n\n` +
+      `ឬចុចប៊ូតុង Mini App ខាងក្រោមដើម្បីបំពេញទម្រង់ងាយស្រួល 👇`,
+      {
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: inlineRows }
+      }
+    );
+  } catch (err) {
+    console.error('Error in /request:', err.message);
+  }
+});
+
+// -------------------------------------------------------------
 // 4. Handle Payment Slip (Photo or Image Document upload from User)
 // -------------------------------------------------------------
 bot.on('photo', async (msg) => {
@@ -933,6 +1051,17 @@ bot.on('callback_query', async (query) => {
           : '🔄 កំពុងផ្ញើ KHQR ម្តងទៀត...';
         await bot.answerCallbackQuery(query.id, { text: ackText });
         await sendPaymentCard(chatId, selectedPlanId);
+      } else if (parsed.action === 'cancel_drama_request') {
+        pendingDramaRequestSessions.delete(String(query.from.id));
+        await bot.answerCallbackQuery(query.id, { text: '❌ បានបោះបង់ការសុំរឿង' });
+        if (query.message?.message_id) {
+          await bot.editMessageText('❌ <b>បានបោះបង់ការសុំរឿង។</b>', {
+            chat_id: query.message.chat.id,
+            message_id: query.message.message_id,
+            parse_mode: 'HTML',
+            reply_markup: { inline_keyboard: [] }
+          }).catch(() => {});
+        }
       }
     } catch (err) {
       console.error(`Error handling user callback ${parsed.action}:`, err.message);
@@ -1292,6 +1421,48 @@ bot.on('callback_query', async (query) => {
         parse_mode: 'HTML',
         reply_markup: { inline_keyboard: [] }
       }).catch(() => {});
+    }
+  } else if (action === 'drama_request_status') {
+    try {
+      const actorName = `${query.from?.first_name || ''} ${query.from?.last_name || ''}`.trim() || query.from?.username || 'Admin';
+      const updated = db.updateDramaRequestStatus(parsed.requestId, parsed.status, {
+        reviewedBy: query.from?.id,
+        reviewedByName: actorName
+      });
+      if (!updated.ok) {
+        await bot.answerCallbackQuery(query.id, {
+          text: updated.error === 'not_found' ? '⚠️ រកមិនឃើញសំណើរឿងនេះទេ!' : '⚠️ ស្ថានភាពមិនត្រឹមត្រូវ!',
+          show_alert: true
+        });
+        return;
+      }
+
+      const notified = await notifyUserDramaRequestStatus({
+        bot,
+        request: updated.request,
+        logger: console
+      });
+
+      const statusLabel = getDramaRequestStatusLabel(updated.request.status);
+      await bot.answerCallbackQuery(query.id, {
+        text: notified
+          ? `✅ បានប្តូរទៅ "${statusLabel}" និងជូនដំណឹងដល់អ្នកសុំរួចរាល់!`
+          : `✅ បានប្តូរទៅ "${statusLabel}" រួចរាល់!`
+      });
+
+      if (query.message?.message_id) {
+        const card = buildAdminDramaRequestCard(updated.request);
+        await bot.editMessageText(card.text, {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+          reply_markup: card.reply_markup
+        }).catch(() => {});
+      }
+    } catch (err) {
+      console.error('Error in drama_request_status callback:', err.message);
+      bot.answerCallbackQuery(query.id, { text: `❌ Error: ${err.message}`, show_alert: true }).catch(() => {});
     }
   }
 });
@@ -1756,12 +1927,14 @@ bot.on('message', async (msg) => {
 
   try {
     if (text === CUSTOMER_KEYBOARD_BUTTONS.BUY_RENEW) {
+      pendingDramaRequestSessions.delete(String(userId));
       const selectedPlanId = db.getSelectedPlan(userId) || DEFAULT_PLAN_ID;
       await sendPaymentCard(chatId, selectedPlanId);
       return;
     }
 
     if (text === CUSTOMER_KEYBOARD_BUTTONS.MY_STATUS) {
+      pendingDramaRequestSessions.delete(String(userId));
       await sendVipStatus(chatId, userId, msg.from.first_name || '');
       return;
     }
@@ -1848,6 +2021,17 @@ bot.on('message', async (msg) => {
           reply_markup: confirmView.reply_markup
         });
       }
+      return;
+    }
+
+    // Handle typed drama request when user is in interactive /request flow
+    if (pendingDramaRequestSessions.has(String(userId))) {
+      const reqSession = pendingDramaRequestSessions.get(String(userId));
+      pendingDramaRequestSessions.delete(String(userId));
+      if (!reqSession || (Date.now() - reqSession.createdAt) > DRAMA_REQUEST_SESSION_TTL_MS) {
+        return;
+      }
+      await submitDramaRequestFromBot(msg, text);
     }
   } catch (err) {
     console.error('Error handling reply keyboard button:', err.message);

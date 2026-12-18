@@ -235,13 +235,13 @@ Standalone Companion Bot (**Dragon Town VIP Bot**) សម្រាប់គ្�
 - **Single-Use Invite Links & Stacked Renewals:** បង្កើត Invite Link ប្រើបានតែម្នាក់/ម្តងដោយស្វ័យប្រវត្តិ, បូកបន្ថែមថ្ងៃបន្តគ្នាពេលបន្តកញ្ចប់ (Stacked Subscription) និងប្រព័ន្ធ Referral Bonus Days។
 - **Automated Expiry & Group Sync:** `node-cron` ពិនិត្យសមាជិកផុតកំណត់ជារៀងរាល់ថ្ងៃ, ផ្ញើសារជូនដំណឹង, Kick & Unban ពីក្រុម VIP និងផ្តល់ប៊ូតុងសកម្មភាពដល់ Admin។
 - **Mobile-First Telegram Mini App:**
-  - **Admin Mode (4 Tabs):** `Home` (KPI Stats & Quick Actions), `Members` (Search, Filter, Add/Edit Days, Delete), `Payments` (Approve/Reject Receipts with Photo Preview), `Manage` (Broadcast, Catalog CRUD, CSV Export, DB Backup)
-  - **User / Guest Mode (3 Tabs):** `Pass` (VIP Status & Expiry), `Plans` (Select Plan, KHQR & In-App Receipt Upload), `Library` (VIP Drama Catalog)
+  - **Admin Mode (5 Tabs):** `Home` (KPI Stats & Quick Actions), `Members` (Search, Filter, Add/Edit Days, Delete), `Payments` (Approve/Reject Receipts with Photo Preview), `សំណើរឿង` (Drama Requests: Filter by Status, Approve/Done/Reject with User Notification, Delete), `Manage` (Broadcast, Catalog CRUD, CSV Export, DB Backup)
+  - **User / Guest Mode (4 Tabs):** `Pass` (VIP Status & Expiry), `Plans` (Select Plan, KHQR & In-App Receipt Upload), `សុំរឿង` (Request Drama Form + Own Request Status Tracking), `Library` (Topup & Admin-Granted Days History)
 
 ### Bot Commands
 | Role | Command | Description |
 |---|---|---|
-| **User** | `/start`, `/status`, `/myid` (`/getid`, `/id`), `/webapp` | មើលកញ្ចប់ & បង់ប្រាក់ VIP, ពិនិត្យស្ថានភាព VIP, មើល Telegram ID និងបើក VIP Mini App |
+| **User** | `/start`, `/status`, `/request`, `/myid` (`/getid`, `/id`), `/webapp` | មើលកញ្ចប់ & បង់ប្រាក់ VIP, ពិនិត្យស្ថានភាព VIP, សុំរឿងថ្មី (`/request`), មើល Telegram ID និងបើក VIP Mini App |
 | **Admin** | `/admin`, `/members [page]`, `/stats`, `/invite` (`/link`) | បើកផ្ទាំង Admin, មើលបញ្ជីសមាជិក, ស្ថិតិ VIP និងបង្កើត Single-Use Invite Link |
 | **Admin** | `/add_days`, `/add_days_all` | បន្ថែមថ្ងៃ VIP ឱ្យសមាជិកម្នាក់ ឬសមាជិកសកម្មទាំងអស់ |
 | **Admin** | `/db_stats`, `/backup_db`, `/restore_db`, `/check_permissions`, `/test_expire` | ពិនិត្យ Disk/DB, Backup & Restore `db.json`, ឆែកសិទ្ធិ Bot ក្នុងក្រុម និងតេស្ត Expiry |
@@ -270,14 +270,14 @@ npm test
 |---|---|
 | `bot.js` | Telegram Bot Entrypoint, Command Handlers, Callback Queries, Bakong Polling & Cron Scheduler |
 | `webappServer.js` | HTTP API Server (`/api/webapp/*`, `/api/webapp/admin/*`, `/health`), Telegram HMAC-SHA256 Auth & Static Mini App Hosting |
-| `db.js` | JSON Database Layer (`data/db.json`): Users, Payments, Bakong Sessions, Day History, Activity Logs, Catalog, Referrals & Settings |
+| `db.js` | JSON Database Layer (`data/db.json`): Users, Payments, Drama Requests (`dramaRequests`), Bakong Sessions, Day History, Activity Logs, Catalog, Referrals & Settings |
 | `paymentVerification.js` | Dynamic Bakong KHQR Builder (TLV/CRC16), MD5 Payment Check, Amount Verification, SHA-256 Receipt Hashing & Gemini OCR Transaction ID Extractor |
 | `expiry.js` | Daily Expiry Sweep, Kick & Unban Engine, Group Permission Check, Bonus Days (`add_days` / `add_days_all`) & Admin Expiry Actions |
 | `ui.js` | Telegram HTML Templates, Inline/Reply Keyboards, Menu Commands, Plan Pricing & Stacked Subscription Math |
 | `legacyVipSeed.js` | One-Time Legacy VIP Member Seeding Helper |
 | `previewLocalWebApp.js` | Local Safe Preview Server (copies `data/db.json` to temp file before launching Mini App on Port `3055`) |
 | `client/src/App.jsx`, `main.jsx`, `index.css`, `utils/telegram.js` | React 18 Mini App Shell, Admin/User Mode Switching, Telegram WebApp SDK Bridge & Protected API Fetch |
-| `client/src/components/` (`AdminHomeTab.jsx`, `AdminMembersTab.jsx`, `AdminPaymentsTab.jsx`, `AdminManageTab.jsx`, `AddVipSheet.jsx`, `UserGuestView.jsx`, `BottomSheet.jsx`) | Mini App Screens: Admin KPI/Members/Payments/Manage Tabs, Add VIP Sheet, Customer Guest/VIP View & Bottom Sheets |
+| `client/src/components/` (`AdminHomeTab.jsx`, `AdminMembersTab.jsx`, `AdminPaymentsTab.jsx`, `AdminRequestsTab.jsx`, `AdminManageTab.jsx`, `AddVipSheet.jsx`, `UserGuestView.jsx`, `UserRequestsTab.jsx`, `BottomSheet.jsx`) | Mini App Screens: Admin KPI/Members/Payments/Drama Requests/Manage Tabs, Add VIP Sheet, Customer Guest/VIP View, Drama Request Form & Bottom Sheets |
 | `webapp/` | Production Vite Build Output Served Directly by `webappServer.js` |
 | `assets/1$.png`, `2.5$.png`, `4.5$.png` | Static KHQR Payment QR Code Images for Each VIP Tier |
 | `data/db.json` | Local JSON Database Storage |

@@ -864,8 +864,10 @@ test('Mini App new features: payment approval/rejection, revenue stats, broadcas
       path.join(__dirname, 'client', 'src', 'components', 'AdminHomeTab.jsx'),
       path.join(__dirname, 'client', 'src', 'components', 'AdminMembersTab.jsx'),
       path.join(__dirname, 'client', 'src', 'components', 'AdminPaymentsTab.jsx'),
+      path.join(__dirname, 'client', 'src', 'components', 'AdminRequestsTab.jsx'),
       path.join(__dirname, 'client', 'src', 'components', 'AdminManageTab.jsx'),
-      path.join(__dirname, 'client', 'src', 'components', 'UserGuestView.jsx')
+      path.join(__dirname, 'client', 'src', 'components', 'UserGuestView.jsx'),
+      path.join(__dirname, 'client', 'src', 'components', 'UserRequestsTab.jsx')
     ];
     const emojiRe = /\p{Emoji_Presentation}/u;
     for (const filePath of clientFiles) {
@@ -1422,6 +1424,228 @@ test('Concurrent payment approval grants VIP only once and update-note logs admi
     assert.equal(noteRes.status, 200);
     const logs = ctx.db.getActivityLogs(10);
     assert.ok(logs.some(l => l.type === 'update_member' && l.targetUserId === String(REGULAR_USER.id)));
+  } finally {
+    await srv.close();
+    ctx.cleanup();
+  }
+});
+
+test('Drama Request API: submit ok, validation, HTML escaping, rate limits, duplicate pending, user isolation, non-admin 403, and admin status notify + delete', async () => {
+  const ctx = makeTempDb();
+  let currentMs = new Date('2026-12-18T10:00:00Z').getTime();
+  const sentMessages = [];
+  const mockBot = {
+    sendMessage: async (chatId, text, opts) => {
+      sentMessages.push({ chatId: String(chatId), text, opts });
+      return { message_id: sentMessages.length };
+    }
+  };
+
+  const srv = await startTestServer({
+    db: ctx.db,
+    bot: mockBot,
+    nowProvider: () => new Date(currentMs)
+  });
+
+  const SECOND_USER = { id: 300003, first_name: 'Sophy', username: 'sophy_kh' };
+  const makeInit = (user) => signTelegramInitData({
+    auth_date: Math.floor(currentMs / 1000) - 5,
+    user
+  }, TEST_BOT_TOKEN);
+
+  try {
+    // 1. Empty title rejected
+    const emptyRes = await fetch(`${srv.baseUrl}/api/webapp/requests`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '   ', link: '', note: '' })
+    });
+    assert.equal(emptyRes.status, 400);
+    const emptyJson = await emptyRes.json();
+    assert.equal(emptyJson.error, 'empty_title');
+
+    // 1b. Invalid link rejected & >500 note rejected
+    const badLinkRes = await fetch(`${srv.baseUrl}/api/webapp/requests`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Valid Title', link: 'javascript:alert(1)' })
+    });
+    assert.equal(badLinkRes.status, 400);
+    assert.equal((await badLinkRes.json()).error, 'invalid_link');
+
+    const longNoteRes = await fetch(`${srv.baseUrl}/api/webapp/requests`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Valid Title', note: 'a'.repeat(501) })
+    });
+    assert.equal(longNoteRes.status, 400);
+    assert.equal((await longNoteRes.json()).error, 'note_too_long');
+
+    // 2. Submit OK + admin notified with inline buttons & HTML escaped
+    const submit1 = await fetch(`${srv.baseUrl}/api/webapp/requests`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Love <script>alert(1)</script> Drama',
+        link: 'https://www.tiktok.com/@demo/video/12345',
+        note: 'សុំភាគពេញ <b>VIP</b>'
+      })
+    });
+    assert.equal(submit1.status, 201);
+    const submit1Json = await submit1.json();
+    assert.equal(submit1Json.ok, true);
+    assert.equal(submit1Json.request.status, 'pending');
+    assert.equal(submit1Json.request.userId, String(REGULAR_USER.id));
+    assert.equal(submit1Json.adminNotifiedCount, 1);
+
+    const adminMsg = sentMessages.find(m => m.chatId === String(ADMIN_USER.id));
+    assert.ok(adminMsg, 'Admin must receive notification for new drama request');
+    assert.equal(adminMsg.text.includes('<script>'), false, 'HTML tags in title must be escaped');
+    assert.ok(adminMsg.text.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+    assert.ok(adminMsg.text.includes('&lt;b&gt;VIP&lt;/b&gt;'));
+    const inlineRow = adminMsg.opts?.reply_markup?.inline_keyboard?.[0] || [];
+    assert.deepEqual(
+      inlineRow.map(b => b.callback_data),
+      [
+        `dr_status:${submit1Json.request.id}:approved`,
+        `dr_status:${submit1Json.request.id}:done`,
+        `dr_status:${submit1Json.request.id}:rejected`
+      ]
+    );
+    for (const btn of inlineRow) {
+      assert.ok(Buffer.byteLength(btn.callback_data, 'utf8') <= 64);
+    }
+
+    // 3. Duplicate pending rejected (same title + user while pending)
+    const dupRes = await fetch(`${srv.baseUrl}/api/webapp/requests`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '  love <script>alert(1)</script> drama  ' })
+    });
+    assert.equal(dupRes.status, 409);
+    assert.equal((await dupRes.json()).error, 'duplicate_pending_request');
+
+    // 4. Rate limit: 1 submit/minute cooldown
+    currentMs += 10 * 1000; // +10s (< 60s)
+    const cooldownRes = await fetch(`${srv.baseUrl}/api/webapp/requests`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Drama Two' })
+    });
+    assert.equal(cooldownRes.status, 429);
+    assert.equal((await cooldownRes.json()).error, 'rate_limit_cooldown');
+
+    // Advance > 60s -> submit #2 and #3 succeed; #4 hits max 3 pending limit
+    currentMs += 65 * 1000;
+    const submit2 = await fetch(`${srv.baseUrl}/api/webapp/requests`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Drama Two', link: 'https://youtu.be/abc123' })
+    });
+    assert.equal(submit2.status, 201);
+
+    currentMs += 65 * 1000;
+    const submit3 = await fetch(`${srv.baseUrl}/api/webapp/requests`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Drama Three', link: 'https://fb.watch/xyz999/' })
+    });
+    assert.equal(submit3.status, 201);
+
+    currentMs += 65 * 1000;
+    const maxPendingRes = await fetch(`${srv.baseUrl}/api/webapp/requests`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Drama Four' })
+    });
+    assert.equal(maxPendingRes.status, 429);
+    assert.equal((await maxPendingRes.json()).error, 'max_pending_requests');
+
+    // 5. User sees only own requests
+    const otherSubmit = await fetch(`${srv.baseUrl}/api/webapp/requests`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(SECOND_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Other User Drama' })
+    });
+    assert.equal(otherSubmit.status, 201);
+
+    const user1Me = await fetch(`${srv.baseUrl}/api/webapp/requests/me`, {
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER) }
+    });
+    assert.equal(user1Me.status, 200);
+    const user1MeJson = await user1Me.json();
+    assert.equal(user1MeJson.requests.length, 3);
+    assert.ok(user1MeJson.requests.every(r => r.userId === String(REGULAR_USER.id)));
+
+    const user2Me = await fetch(`${srv.baseUrl}/api/webapp/requests/me`, {
+      headers: { 'X-Telegram-Init-Data': makeInit(SECOND_USER) }
+    });
+    const user2MeJson = await user2Me.json();
+    assert.equal(user2MeJson.requests.length, 1);
+    assert.equal(user2MeJson.requests[0].title, 'Other User Drama');
+
+    // 6. Non-admin gets 403 on all admin request endpoints
+    const nonAdminList = await fetch(`${srv.baseUrl}/api/webapp/admin/requests`, {
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER) }
+    });
+    assert.equal(nonAdminList.status, 403);
+
+    const nonAdminStatus = await fetch(`${srv.baseUrl}/api/webapp/admin/requests/${submit1Json.request.id}/status`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'approved' })
+    });
+    assert.equal(nonAdminStatus.status, 403);
+
+    const nonAdminDelete = await fetch(`${srv.baseUrl}/api/webapp/admin/requests/${submit1Json.request.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Telegram-Init-Data': makeInit(REGULAR_USER) }
+    });
+    assert.equal(nonAdminDelete.status, 403);
+
+    // 7. Admin lists all, updates status -> notifies user (mock bot), filters by status, and deletes
+    const adminListRes = await fetch(`${srv.baseUrl}/api/webapp/admin/requests?status=all`, {
+      headers: { 'X-Telegram-Init-Data': makeInit(ADMIN_USER) }
+    });
+    assert.equal(adminListRes.status, 200);
+    const adminListJson = await adminListRes.json();
+    assert.equal(adminListJson.counts.all, 4);
+    assert.equal(adminListJson.counts.pending, 4);
+
+    const beforeMsgCount = sentMessages.length;
+    const statusUpdateRes = await fetch(`${srv.baseUrl}/api/webapp/admin/requests/${submit1Json.request.id}/status`, {
+      method: 'POST',
+      headers: { 'X-Telegram-Init-Data': makeInit(ADMIN_USER), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'done' })
+    });
+    assert.equal(statusUpdateRes.status, 200);
+    const statusUpdateJson = await statusUpdateRes.json();
+    assert.equal(statusUpdateJson.request.status, 'done');
+    assert.equal(statusUpdateJson.notified, true);
+
+    const userNotice = sentMessages.slice(beforeMsgCount).find(m => m.chatId === String(REGULAR_USER.id));
+    assert.ok(userNotice, 'Requesting user must be notified on admin status change');
+    assert.ok(userNotice.text.includes('រួចរាល់'));
+    assert.equal(userNotice.text.includes('<script>'), false);
+
+    const doneFilterRes = await fetch(`${srv.baseUrl}/api/webapp/admin/requests?status=done`, {
+      headers: { 'X-Telegram-Init-Data': makeInit(ADMIN_USER) }
+    });
+    const doneFilterJson = await doneFilterRes.json();
+    assert.equal(doneFilterJson.requests.length, 1);
+    assert.equal(doneFilterJson.requests[0].id, submit1Json.request.id);
+
+    const delRes = await fetch(`${srv.baseUrl}/api/webapp/admin/requests/${submit1Json.request.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Telegram-Init-Data': makeInit(ADMIN_USER) }
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal((await delRes.json()).deletedId, submit1Json.request.id);
+
+    const afterDelList = await fetch(`${srv.baseUrl}/api/webapp/admin/requests?status=all`, {
+      headers: { 'X-Telegram-Init-Data': makeInit(ADMIN_USER) }
+    });
+    assert.equal((await afterDelList.json()).counts.all, 3);
   } finally {
     await srv.close();
     ctx.cleanup();
