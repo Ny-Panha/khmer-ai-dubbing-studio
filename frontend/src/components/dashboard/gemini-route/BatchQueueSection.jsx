@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useCallback } from 'react';
 import { Loader2, PauseCircle } from 'lucide-react';
-import BatchEpisodeCard from '../BatchEpisodeCard';
+import BatchEpisodeCardVirtualItem from '../BatchEpisodeCardVirtualItem';
 import BatchStageFocusBar from '../BatchStageFocusBar';
 import BatchConcurrencySelector from './BatchConcurrencySelector';
 import {
@@ -134,6 +134,21 @@ export default function BatchQueueSection({
   const rateLimitPauseRemainingSec = voiceRateLimitPausedUntil > pauseNowMs
     ? Math.max(1, Math.ceil((voiceRateLimitPausedUntil - pauseNowMs) / 1000))
     : 0;
+
+  const handleImportEpisodeSrt = useCallback(
+    (file, targetEp) => translateRepair.handleImportBatchSubtitleFile(file, 'auto', targetEp),
+    [translateRepair.handleImportBatchSubtitleFile]
+  );
+  const handleRefreshEpisode = useCallback(
+    (seriesId, epId) => {
+      if (typeof onRefreshEpisode === 'function') {
+        onRefreshEpisode(seriesId, epId);
+      } else if (typeof onRefreshSeries === 'function') {
+        onRefreshSeries();
+      }
+    },
+    [onRefreshEpisode, onRefreshSeries]
+  );
 
   return (
     <section className="batch-studio-queue-col" ref={queueColRef}>
@@ -366,15 +381,15 @@ export default function BatchQueueSection({
             }}
           >
             {visibleEpisodeEntries.map(({ ep, origIdx }) => (
-              <BatchEpisodeCard
+              <BatchEpisodeCardVirtualItem
                 key={ep.id}
                 ep={ep}
                 idx={origIdx}
+                isSelected={selectedEpIds.has(ep.id)}
+                activeJob={jobsByEpisodeId.get(ep.id)}
                 keyThemes={KEY_THEMES}
                 activeSeries={activeSeries}
-                selectedEpIds={selectedEpIds}
                 toggleSelect={toggleSelect}
-                jobsByEpisodeId={jobsByEpisodeId}
                 poolTotalKeys={poolTotalKeys}
                 keyThemeCount={keyThemeCount}
                 cardStageView={cardStageView}
@@ -412,14 +427,14 @@ export default function BatchQueueSection({
                 handleBatchGenerateTTS={ttsRunner.handleBatchGenerateTTS}
                 handleBatchDemucsSeparation={demucsPipeline.handleBatchDemucsSeparation}
                 openStudioDialog={openStudioDialog}
-                onImportEpisodeSrt={(file, targetEp) => translateRepair.handleImportBatchSubtitleFile(file, 'auto', targetEp)}
+                onImportEpisodeSrt={handleImportEpisodeSrt}
                 onTranslateOcrEpisode={translateRepair.handleTranslateOcrEpisode}
                 translatingOcrEpId={translateRepair.translatingOcrEpId}
                 isImportingSubtitles={translateRepair.isImportingSubtitles}
                 onSwitchEpisode={onSwitchEpisode}
                 onTabChange={onTabChange}
                 onRefreshSeries={onRefreshSeries}
-                onRefreshEpisode={onRefreshEpisode ? () => onRefreshEpisode(currentSeriesId, ep.id) : onRefreshSeries}
+                onRefreshEpisode={handleRefreshEpisode}
                 onClose={onClose}
               />
             ))}

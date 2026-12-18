@@ -1,4 +1,5 @@
 import React from 'react';
+import { usePageVisibility } from '../../hooks/usePerformanceVisibility';
 import {
   CheckCircle2, Check, Clock, ArrowRight, Loader2, RefreshCw, RotateCcw,
   AlertTriangle, Zap, Circle, Wrench, Volume2, Sparkles, Download, Upload, FileText,
@@ -44,9 +45,13 @@ const ROW_ACTION_BTN = {
 function BatchEpisodeCard({
   ep,
   idx,
+  isSelected: isSelectedProp,
+  activeJob: activeJobProp,
+  isVisible = true,
   keyThemes: KEY_THEMES,
   activeSeries = null,
-  selectedEpIds,
+  // Keep selectedEpIds for backward compatibility, but prefer isSelected prop.
+  selectedEpIds = null,
   toggleSelect,
   jobsByEpisodeId,
   poolTotalKeys,
@@ -96,10 +101,12 @@ function BatchEpisodeCard({
   onRefreshEpisode = null,
   onClose,
 }) {
-  const activeJob = jobsByEpisodeId.get(ep.id);
+  const pageVisible = usePageVisibility();
+  // Prefer explicitly passed activeJob; fall back to legacy map lookup.
+  const activeJob = activeJobProp ?? (jobsByEpisodeId?.get ? jobsByEpisodeId.get(ep.id) : null);
   const hasScript = checkEpisodeHasScript(ep);
   const hasVideo = hasEpisodeVideo(ep);
-  const isSelected = selectedEpIds.has(ep.id);
+  const isSelected = isSelectedProp ?? (selectedEpIds ? selectedEpIds.has(ep.id) : false);
   const isRunnerRepairActive = runnerStates?.repair?.status === 'running' && runnerStates?.repair?.currentEpId === ep.id;
   const isRunnerRepairQueued = runnerStates?.repair?.status === 'running' &&
     runnerStates?.repair?.queuedEpIds?.includes(ep.id) && !isRunnerRepairActive;
@@ -188,7 +195,7 @@ function BatchEpisodeCard({
   const mirrorSeriesId = activeSeries?.id || activeJob?.seriesId || ep?.seriesId || null;
 
   React.useEffect(() => {
-    if (!isAudioReady || !mirrorSeriesId || !ep?.id) return undefined;
+    if (!isVisible || !pageVisible || !isAudioReady || !mirrorSeriesId || !ep?.id) return undefined;
     if (effectiveMirrorStatus?.ready && effectiveMirrorStatus.total > 0) return undefined;
     let cancelled = false;
     let timer = null;
@@ -216,7 +223,7 @@ function BatchEpisodeCard({
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [isAudioReady, mirrorSeriesId, ep?.id, effectiveMirrorStatus?.ready, effectiveMirrorStatus?.total]);
+  }, [isVisible, pageVisible, isAudioReady, mirrorSeriesId, ep?.id, effectiveMirrorStatus?.ready, effectiveMirrorStatus?.total]);
   const hasAnyVoiceForAutoFit = Boolean(isAudioReady || checkEpisodeHasAnyVoiceAudio(ep));
   const effectiveCleanBgmMode = separationPreset === 'fight_sfx' ? 'full' : (cleanBgmMode || null);
   const isDemucsReady = checkEpisodeHasDemucsReady(ep, completedDemucsEpIds, demucsLiveStats, separationPreset, effectiveCleanBgmMode);
@@ -249,48 +256,57 @@ function BatchEpisodeCard({
               ? isDemucsReady
               : isFullyDone;
 
-  const borderColor = isRunning
-    ? 'var(--primary-accent)'
-    : isFailed
-      ? 'rgba(239, 68, 68, 0.55)'
-      : segmentsMissingAfterJob
-        ? 'rgba(245, 158, 11, 0.5)'
-        : isSelected
-          ? 'var(--primary-accent)'
-          : isCompactStageMode
-            ? (isFocusedStageDone ? 'rgba(16, 185, 129, 0.45)' : 'var(--border-subtle)')
-            : isFullyDone
-              ? 'rgba(16, 185, 129, 0.32)'
-              : 'var(--border-subtle)';
+  const borderColor = React.useMemo(() => (
+    isRunning
+      ? 'var(--primary-accent)'
+      : isFailed
+        ? 'rgba(239, 68, 68, 0.55)'
+        : segmentsMissingAfterJob
+          ? 'rgba(245, 158, 11, 0.5)'
+          : isSelected
+            ? 'var(--primary-accent)'
+            : isCompactStageMode
+              ? (isFocusedStageDone ? 'rgba(16, 185, 129, 0.45)' : 'var(--border-subtle)')
+              : isFullyDone
+                ? 'rgba(16, 185, 129, 0.32)'
+                : 'var(--border-subtle)'
+  ), [isRunning, isFailed, segmentsMissingAfterJob, isSelected, isCompactStageMode, isFocusedStageDone, isFullyDone]);
 
-  const cleanTitle = (ep.title || `ភាគទី ${epNum}`)
-    .trim()
-    .replace(/^ភាគទី\s*(\d+)\s*:\s*(?=ភាគទី\s*\1\b)/i, '');
-  const isOcrOnlyPending = isEpisodeOcrOnlyPending(ep);
+  const cleanTitle = React.useMemo(() => (
+    (ep.title || `ភាគទី ${epNum}`)
+      .trim()
+      .replace(/^ភាគទី\s*(\d+)\s*:\s*(?=ភាគទី\s*\1\b)/i, '')
+  ), [ep.title, epNum]);
+  const isOcrOnlyPending = React.useMemo(() => isEpisodeOcrOnlyPending(ep), [ep]);
   const isOcrOnlyModeSelected = pipelineMode === 'ocr_only';
-  const isGptApiTranslated = Boolean(
-    !isOcrOnlyPending &&
-    hasScript &&
-    epBrokenScan.textBrokenCount === 0 &&
-    (ep.scriptData?.translationSource === 'openai_gpt' || ep.scriptData?.source === 'openai_gpt' || ep.scriptData?.translationProvider === 'openai')
-  );
-  const isChatGptTranslated = Boolean(
-    !isOcrOnlyPending &&
-    hasScript &&
-    epBrokenScan.textBrokenCount === 0 &&
-    (ep.scriptData?.translationSource === 'chatgpt_srt_bridge' || ep.scriptData?.source === 'chatgpt_srt_bridge')
-  );
-  const isImportedKhmer = Boolean(
-    !isOcrOnlyPending &&
-    hasScript &&
-    epBrokenScan.textBrokenCount === 0 &&
-    ep.scriptData?.source?.startsWith('imported_')
-  );
-  const isFastOcr = !isOcrOnlyPending && (ep.scriptData?.generationMode === 'fast_ocr' || ep.scriptData?.source?.startsWith('imported_'));
+  const { isGptApiTranslated, isChatGptTranslated, isImportedKhmer, isFastOcr } = React.useMemo(() => {
+    const pending = isEpisodeOcrOnlyPending(ep);
+    return {
+      isGptApiTranslated: Boolean(
+        !pending &&
+        hasScript &&
+        epBrokenScan.textBrokenCount === 0 &&
+        (ep.scriptData?.translationSource === 'openai_gpt' || ep.scriptData?.source === 'openai_gpt' || ep.scriptData?.translationProvider === 'openai')
+      ),
+      isChatGptTranslated: Boolean(
+        !pending &&
+        hasScript &&
+        epBrokenScan.textBrokenCount === 0 &&
+        (ep.scriptData?.translationSource === 'chatgpt_srt_bridge' || ep.scriptData?.source === 'chatgpt_srt_bridge')
+      ),
+      isImportedKhmer: Boolean(
+        !pending &&
+        hasScript &&
+        epBrokenScan.textBrokenCount === 0 &&
+        ep.scriptData?.source?.startsWith('imported_')
+      ),
+      isFastOcr: !pending && (ep.scriptData?.generationMode === 'fast_ocr' || ep.scriptData?.source?.startsWith('imported_')),
+    };
+  }, [ep, hasScript, epBrokenScan.textBrokenCount]);
 
   const importInputRef = React.useRef(null);
 
-  const handleDownloadEpisodeSrt = (e) => {
+  const handleDownloadEpisodeSrt = React.useCallback((e) => {
     e.stopPropagation();
     const segs = ep?.scriptData?.segments || [];
     if (!segs.length) return;
@@ -306,21 +322,28 @@ function BatchEpisodeCard({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  };
+  }, [ep?.scriptData?.segments, epNum]);
 
-  const isRunnerCompact = runnerStates?.compact?.status === 'running';
-  const isCurrentCompactRunnerEp = isRunnerCompact && runnerStates?.compact?.currentEpId === ep.id;
-  const compactQueue = isRunnerCompact && Array.isArray(runnerStates?.compact?.queuedEpIds)
-    ? runnerStates.compact.queuedEpIds
-    : [];
-  const compactCurIdx = compactQueue.indexOf(runnerStates?.compact?.currentEpId);
-  const compactWaitingIds = isRunnerCompact
-    ? (compactCurIdx >= 0
-      ? compactQueue.slice(compactCurIdx + 1)
-      : compactQueue.filter((id) => id !== runnerStates?.compact?.currentEpId))
-    : [];
-  const compactQueueIdx = !isCurrentCompactRunnerEp ? compactWaitingIds.indexOf(ep.id) : -1;
-  const isCompactQueued = compactQueueIdx >= 0;
+  const {
+    isRunnerCompact,
+    isCurrentCompactRunnerEp,
+    isCompactQueued,
+    compactQueueIdx,
+  } = React.useMemo(() => {
+    const running = runnerStates?.compact?.status === 'running';
+    const current = running && runnerStates?.compact?.currentEpId === ep.id;
+    const queue = running && Array.isArray(runnerStates?.compact?.queuedEpIds)
+      ? runnerStates.compact.queuedEpIds
+      : [];
+    const curIdx = queue.indexOf(runnerStates?.compact?.currentEpId);
+    const waiting = running
+      ? (curIdx >= 0
+        ? queue.slice(curIdx + 1)
+        : queue.filter((id) => id !== runnerStates?.compact?.currentEpId))
+      : [];
+    const idx = !current ? waiting.indexOf(ep.id) : -1;
+    return { isRunnerCompact: running, isCurrentCompactRunnerEp: current, isCompactQueued: idx >= 0, compactQueueIdx: idx };
+  }, [runnerStates?.compact?.status, runnerStates?.compact?.currentEpId, runnerStates?.compact?.queuedEpIds, ep.id]);
 
   const showStage1 = cardStageView === 'all' || cardStageView === 'translate';
   const showStageCompact = cardStageView === 'compact' || isCurrentCompactRunnerEp || isCompactQueued || (cardStageView === 'all' && isCompactDone);
@@ -655,8 +678,12 @@ function BatchEpisodeCard({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (typeof onRefreshEpisode === 'function') onRefreshEpisode();
-                      else onRefreshSeries();
+                      if (typeof onRefreshEpisode === 'function') {
+                        const seriesId = activeSeries?.id || activeJob?.seriesId || ep?.seriesId || null;
+                        onRefreshEpisode(seriesId, ep.id);
+                      } else {
+                        onRefreshSeries();
+                      }
                     }}
                     style={{
                       ...ROW_ACTION_BTN,
@@ -1142,34 +1169,38 @@ function BatchEpisodeCard({
             }
           };
 
-          const storedSegs = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
-          let measuredFitCount = 0;
-          let fittedSegCount = 0;
-          for (const seg of storedSegs) {
-            const sStart = Number(seg?.startSec);
-            const sEnd = Number(seg?.endSec);
-            const slotDur = (Number.isFinite(sStart) && Number.isFinite(sEnd) && sEnd > sStart)
-              ? (sEnd - sStart)
-              : Number(seg?.slotDuration || seg?.availableSlotDuration || seg?.duration || 0);
-            const audioDur = Number(
-              seg?.audioDurationSec
-              ?? seg?.finalAudioDuration
-              ?? seg?.audioDuration
-              ?? ((Number.isFinite(Number(seg?.audioStartSec)) && Number.isFinite(Number(seg?.audioEndSec)))
-                ? (Number(seg.audioEndSec) - Number(seg.audioStartSec))
-                : 0)
-            );
-            if (slotDur > 0 && audioDur > 0) {
-              measuredFitCount++;
-              const fitsSlotOrRipple = (audioDur - slotDur) < 0.10 || (isAutoFitted && !seg?.audioOverrun && (seg?.trackRow ?? 0) === 0);
-              if (fitsSlotOrRipple && !seg?.audioTrimmed) {
-                fittedSegCount++;
+          const { storedFitPctText } = React.useMemo(() => {
+            const storedSegs = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments : [];
+            let measuredFitCount = 0;
+            let fittedSegCount = 0;
+            for (const seg of storedSegs) {
+              const sStart = Number(seg?.startSec);
+              const sEnd = Number(seg?.endSec);
+              const slotDur = (Number.isFinite(sStart) && Number.isFinite(sEnd) && sEnd > sStart)
+                ? (sEnd - sStart)
+                : Number(seg?.slotDuration || seg?.availableSlotDuration || seg?.duration || 0);
+              const audioDur = Number(
+                seg?.audioDurationSec
+                ?? seg?.finalAudioDuration
+                ?? seg?.audioDuration
+                ?? ((Number.isFinite(Number(seg?.audioStartSec)) && Number.isFinite(Number(seg?.audioEndSec)))
+                  ? (Number(seg.audioEndSec) - Number(seg.audioStartSec))
+                  : 0)
+              );
+              if (slotDur > 0 && audioDur > 0) {
+                measuredFitCount++;
+                const fitsSlotOrRipple = (audioDur - slotDur) < 0.10 || (isAutoFitted && !seg?.audioOverrun && (seg?.trackRow ?? 0) === 0);
+                if (fitsSlotOrRipple && !seg?.audioTrimmed) {
+                  fittedSegCount++;
+                }
               }
             }
-          }
-          const storedFitPctText = measuredFitCount > 0
-            ? `${((fittedSegCount / measuredFitCount) * 100).toFixed(1)}%`
-            : null;
+            return {
+              storedFitPctText: measuredFitCount > 0
+                ? `${((fittedSegCount / measuredFitCount) * 100).toFixed(1)}%`
+                : null,
+            };
+          }, [ep.scriptData?.segments, isAutoFitted]);
 
           return (
             <div style={{ borderBottom: showStage4 ? '1px solid var(--border-subtle)' : 'none' }}>
@@ -1249,35 +1280,44 @@ function BatchEpisodeCard({
 
           const isCurrentRunning = (isSeparatingBatchDemucs && activeDemucsEpisodeId === ep.id) || isCurrentDemucsRunnerEp;
 
-          const localWaitingIds = isSeparatingBatchDemucs
-            ? Array.from(activeDemucsEpisodeIds).filter((id) => id !== activeDemucsEpisodeId)
-            : [];
-          const cleanBgmQueue = isRunnerCleanBgm && Array.isArray(runnerStates?.clean_bgm?.queuedEpIds)
-            ? runnerStates.clean_bgm.queuedEpIds
-            : [];
-          const cleanBgmCurIdx = cleanBgmQueue.indexOf(runnerStates?.clean_bgm?.currentEpId);
-          const runnerCleanBgmWaitingIds = isRunnerCleanBgm
-            ? (cleanBgmCurIdx >= 0
-              ? cleanBgmQueue.slice(cleanBgmCurIdx + 1)
-              : cleanBgmQueue.filter((id) => id !== runnerStates?.clean_bgm?.currentEpId))
-            : [];
-          const all3Queue = isRunnerAll3 && Array.isArray(runnerStates?.all3?.queuedEpIds)
-            ? runnerStates.all3.queuedEpIds
-            : [];
-          const all3CurIdx = all3Queue.indexOf(runnerStates?.all3?.currentEpId);
-          const runnerAll3WaitingIds = isRunnerAll3
-            ? (all3CurIdx >= 0
-              ? all3Queue.slice(all3CurIdx + 1)
-              : all3Queue.filter((id) => id !== runnerStates?.all3?.currentEpId))
-            : [];
+          const {
+            isDemucsQueued,
+            demucsQueuePos,
+            demucsQueueTotal,
+          } = React.useMemo(() => {
+            const localWaitingIds = isSeparatingBatchDemucs
+              ? Array.from(activeDemucsEpisodeIds).filter((id) => id !== activeDemucsEpisodeId)
+              : [];
+            const cleanBgmQueue = isRunnerCleanBgm && Array.isArray(runnerStates?.clean_bgm?.queuedEpIds)
+              ? runnerStates.clean_bgm.queuedEpIds
+              : [];
+            const cleanBgmCurIdx = cleanBgmQueue.indexOf(runnerStates?.clean_bgm?.currentEpId);
+            const runnerCleanBgmWaitingIds = isRunnerCleanBgm
+              ? (cleanBgmCurIdx >= 0
+                ? cleanBgmQueue.slice(cleanBgmCurIdx + 1)
+                : cleanBgmQueue.filter((id) => id !== runnerStates?.clean_bgm?.currentEpId))
+              : [];
+            const all3Queue = isRunnerAll3 && Array.isArray(runnerStates?.all3?.queuedEpIds)
+              ? runnerStates.all3.queuedEpIds
+              : [];
+            const all3CurIdx = all3Queue.indexOf(runnerStates?.all3?.currentEpId);
+            const runnerAll3WaitingIds = isRunnerAll3
+              ? (all3CurIdx >= 0
+                ? all3Queue.slice(all3CurIdx + 1)
+                : all3Queue.filter((id) => id !== runnerStates?.all3?.currentEpId))
+              : [];
 
-          const activeDemucsWaitingIds = localWaitingIds.length > 0
-            ? localWaitingIds
-            : (runnerCleanBgmWaitingIds.length > 0 ? runnerCleanBgmWaitingIds : runnerAll3WaitingIds);
-          const demucsQueueIdx = !isCurrentRunning ? activeDemucsWaitingIds.indexOf(ep.id) : -1;
-          const isDemucsQueued = demucsQueueIdx >= 0;
-          const demucsQueuePos = demucsQueueIdx + 1;
-          const demucsQueueTotal = activeDemucsWaitingIds.length;
+            const activeDemucsWaitingIds = localWaitingIds.length > 0
+              ? localWaitingIds
+              : (runnerCleanBgmWaitingIds.length > 0 ? runnerCleanBgmWaitingIds : runnerAll3WaitingIds);
+            const demucsQueueIdx = !isCurrentRunning ? activeDemucsWaitingIds.indexOf(ep.id) : -1;
+            const queued = demucsQueueIdx >= 0;
+            return {
+              isDemucsQueued: queued,
+              demucsQueuePos: demucsQueueIdx + 1,
+              demucsQueueTotal: activeDemucsWaitingIds.length,
+            };
+          }, [isSeparatingBatchDemucs, activeDemucsEpisodeIds, activeDemucsEpisodeId, isRunnerCleanBgm, runnerStates?.clean_bgm, isRunnerAll3, runnerStates?.all3, ep.id, isCurrentRunning]);
 
           const effectiveLiveStats = demucsLiveStats[ep.id] || runnerLiveStats?.demucs?.[ep.id] || (isCurrentRunning ? {
             percent: runnerStates?.clean_bgm?.progress || 5,
@@ -1537,7 +1577,9 @@ function BatchEpisodeCard({
                     onClick={(e) => e.stopPropagation()}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
-                      if (file) onImportEpisodeSrt(file, ep);
+                      if (file && typeof onImportEpisodeSrt === 'function') {
+                        onImportEpisodeSrt(file, ep);
+                      }
                       e.target.value = '';
                     }}
                   />
