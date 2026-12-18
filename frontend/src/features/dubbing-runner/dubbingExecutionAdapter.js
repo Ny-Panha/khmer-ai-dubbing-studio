@@ -13,41 +13,119 @@ export const STEP_STATUS = {
   REVIEW_NEEDED: 'review_needed',
 };
 
-export const VOICE_CONCURRENCY_OPTIONS = [2, 3, 4, 6];
+export const TRANSLATE_CONCURRENCY_OPTIONS = [1, 2];
+export const TRANSLATE_BATCH_EPISODE_CONCURRENCY = 1;
+export const TRANSLATE_MAX_EPISODE_CONCURRENCY = 2;
+export const TRANSLATE_CONCURRENCY_STORAGE_KEY = 'dragondub_translate_episode_concurrency';
+
+export const VOICE_CONCURRENCY_OPTIONS = [1, 2, 3, 4, 5, 6];
 export const VOICE_BATCH_EPISODE_CONCURRENCY = 3;
 export const VOICE_MAX_EPISODE_CONCURRENCY = 6;
 export const VOICE_CONCURRENCY_STORAGE_KEY = 'dragondub_voice_episode_concurrency';
 export const VOICE_RATE_LIMIT_PAUSE_MS = 30000;
-export const AUTOFIT_BATCH_EPISODE_CONCURRENCY = 3;
-export const TRANSLATE_BATCH_EPISODE_CONCURRENCY = 2;
-export const TRANSLATE_MAX_EPISODE_CONCURRENCY = 4;
 
-export function normalizeVoiceConcurrencyOption(value) {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return VOICE_BATCH_EPISODE_CONCURRENCY;
-  const rounded = Math.floor(parsed);
-  if (VOICE_CONCURRENCY_OPTIONS.includes(rounded)) return rounded;
-  return VOICE_BATCH_EPISODE_CONCURRENCY;
+export const AUTOFIT_CONCURRENCY_OPTIONS = [1, 2, 3, 4, 5, 6];
+export const AUTOFIT_BATCH_EPISODE_CONCURRENCY = 3;
+export const AUTOFIT_MAX_EPISODE_CONCURRENCY = 6;
+export const AUTOFIT_CONCURRENCY_STORAGE_KEY = 'dragondub_autofit_episode_concurrency';
+
+export const CLEAN_BGM_CONCURRENCY_OPTIONS = [1];
+export const CLEAN_BGM_BATCH_EPISODE_CONCURRENCY = 1;
+export const CLEAN_BGM_MAX_EPISODE_CONCURRENCY = 1;
+export const CLEAN_BGM_CONCURRENCY_STORAGE_KEY = 'dragondub_clean_bgm_episode_concurrency';
+
+export const STEP_CONCURRENCY_CONFIG = Object.freeze({
+  translate: Object.freeze({
+    stepType: 'translate',
+    label: '1. Script ខ្មែរ',
+    shortLabel: 'Script',
+    options: TRANSLATE_CONCURRENCY_OPTIONS,
+    defaultValue: TRANSLATE_BATCH_EPISODE_CONCURRENCY,
+    min: 1,
+    max: TRANSLATE_MAX_EPISODE_CONCURRENCY,
+    locked: false,
+    storageKey: TRANSLATE_CONCURRENCY_STORAGE_KEY,
+  }),
+  voice: Object.freeze({
+    stepType: 'voice',
+    label: '2. សំឡេង AI',
+    shortLabel: 'Voice',
+    options: VOICE_CONCURRENCY_OPTIONS,
+    defaultValue: VOICE_BATCH_EPISODE_CONCURRENCY,
+    min: 1,
+    max: VOICE_MAX_EPISODE_CONCURRENCY,
+    locked: false,
+    storageKey: VOICE_CONCURRENCY_STORAGE_KEY,
+  }),
+  autofit: Object.freeze({
+    stepType: 'autofit',
+    label: '3. Auto-Fit',
+    shortLabel: 'Auto-Fit',
+    options: AUTOFIT_CONCURRENCY_OPTIONS,
+    defaultValue: AUTOFIT_BATCH_EPISODE_CONCURRENCY,
+    min: 1,
+    max: AUTOFIT_MAX_EPISODE_CONCURRENCY,
+    locked: false,
+    storageKey: AUTOFIT_CONCURRENCY_STORAGE_KEY,
+  }),
+  clean_bgm: Object.freeze({
+    stepType: 'clean_bgm',
+    label: '4. Clean BGM',
+    shortLabel: 'Clean BGM',
+    options: CLEAN_BGM_CONCURRENCY_OPTIONS,
+    defaultValue: CLEAN_BGM_BATCH_EPISODE_CONCURRENCY,
+    min: 1,
+    max: CLEAN_BGM_MAX_EPISODE_CONCURRENCY,
+    locked: true,
+    storageKey: CLEAN_BGM_CONCURRENCY_STORAGE_KEY,
+  }),
+});
+
+export const DEFAULT_STEP_CONCURRENCIES = Object.freeze({
+  translate: TRANSLATE_BATCH_EPISODE_CONCURRENCY,
+  voice: VOICE_BATCH_EPISODE_CONCURRENCY,
+  autofit: AUTOFIT_BATCH_EPISODE_CONCURRENCY,
+  clean_bgm: CLEAN_BGM_BATCH_EPISODE_CONCURRENCY,
+});
+
+export function getStepConcurrencyConfig(stepType) {
+  return STEP_CONCURRENCY_CONFIG[stepType] || null;
 }
 
-export function readPersistedVoiceConcurrency(storage = null) {
+export function normalizeStepConcurrencyOption(stepType, value) {
+  const cfg = getStepConcurrencyConfig(stepType);
+  if (!cfg) return 1;
+  if (cfg.locked) return cfg.defaultValue;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return cfg.defaultValue;
+  const rounded = Math.floor(parsed);
+  if (cfg.options.includes(rounded)) return rounded;
+  return cfg.defaultValue;
+}
+
+export function readPersistedStepConcurrency(stepType, storage = null) {
+  const cfg = getStepConcurrencyConfig(stepType);
+  if (!cfg) return 1;
+  if (cfg.locked) return cfg.defaultValue;
   try {
     const store = storage || (typeof window !== 'undefined' ? window.localStorage : null);
-    if (!store || typeof store.getItem !== 'function') return VOICE_BATCH_EPISODE_CONCURRENCY;
-    const raw = store.getItem(VOICE_CONCURRENCY_STORAGE_KEY);
-    if (raw === null || raw === undefined || raw === '') return VOICE_BATCH_EPISODE_CONCURRENCY;
-    return normalizeVoiceConcurrencyOption(raw);
+    if (!store || typeof store.getItem !== 'function') return cfg.defaultValue;
+    const raw = store.getItem(cfg.storageKey);
+    if (raw === null || raw === undefined || raw === '') return cfg.defaultValue;
+    return normalizeStepConcurrencyOption(stepType, raw);
   } catch (_) {
-    return VOICE_BATCH_EPISODE_CONCURRENCY;
+    return cfg.defaultValue;
   }
 }
 
-export function writePersistedVoiceConcurrency(value, storage = null) {
-  const normalized = normalizeVoiceConcurrencyOption(value);
+export function writePersistedStepConcurrency(stepType, value, storage = null) {
+  const cfg = getStepConcurrencyConfig(stepType);
+  const normalized = normalizeStepConcurrencyOption(stepType, value);
+  if (!cfg || cfg.locked) return normalized;
   try {
     const store = storage || (typeof window !== 'undefined' ? window.localStorage : null);
     if (store && typeof store.setItem === 'function') {
-      store.setItem(VOICE_CONCURRENCY_STORAGE_KEY, String(normalized));
+      store.setItem(cfg.storageKey, String(normalized));
     }
   } catch (_) {
     // Ignore storage errors (private browsing / quota exceeded)
@@ -55,36 +133,39 @@ export function writePersistedVoiceConcurrency(value, storage = null) {
   return normalized;
 }
 
+export function readAllPersistedStepConcurrencies(storage = null) {
+  return {
+    translate: readPersistedStepConcurrency('translate', storage),
+    voice: readPersistedStepConcurrency('voice', storage),
+    autofit: readPersistedStepConcurrency('autofit', storage),
+    clean_bgm: readPersistedStepConcurrency('clean_bgm', storage),
+  };
+}
+
+export function normalizeVoiceConcurrencyOption(value) {
+  return normalizeStepConcurrencyOption('voice', value);
+}
+
+export function readPersistedVoiceConcurrency(storage = null) {
+  return readPersistedStepConcurrency('voice', storage);
+}
+
+export function writePersistedVoiceConcurrency(value, storage = null) {
+  return writePersistedStepConcurrency('voice', value, storage);
+}
+
 export function resolveEpisodeConcurrency(stepType, options = {}) {
+  const cfg = getStepConcurrencyConfig(stepType);
+  if (!cfg) return 1;
+  if (cfg.locked) return cfg.defaultValue;
   const requested = options?.episodeConcurrency;
-  if (stepType === 'translate') {
-    if (requested === undefined || requested === null || requested === '') {
-      return TRANSLATE_BATCH_EPISODE_CONCURRENCY;
-    }
-    const parsed = Number(requested);
-    return Number.isFinite(parsed)
-      ? Math.max(1, Math.min(TRANSLATE_MAX_EPISODE_CONCURRENCY, Math.floor(parsed)))
-      : TRANSLATE_BATCH_EPISODE_CONCURRENCY;
+  if (requested === undefined || requested === null || requested === '') {
+    return cfg.defaultValue;
   }
-  if (stepType === 'autofit') {
-    if (requested === undefined || requested === null || requested === '') {
-      return AUTOFIT_BATCH_EPISODE_CONCURRENCY;
-    }
-    const parsed = Number(requested);
-    return Number.isFinite(parsed)
-      ? Math.max(1, Math.min(VOICE_MAX_EPISODE_CONCURRENCY, Math.floor(parsed)))
-      : AUTOFIT_BATCH_EPISODE_CONCURRENCY;
-  }
-  if (stepType === 'voice') {
-    if (requested === undefined || requested === null || requested === '') {
-      return VOICE_BATCH_EPISODE_CONCURRENCY;
-    }
-    const parsed = Number(requested);
-    return Number.isFinite(parsed)
-      ? Math.max(1, Math.min(VOICE_MAX_EPISODE_CONCURRENCY, Math.floor(parsed)))
-      : VOICE_BATCH_EPISODE_CONCURRENCY;
-  }
-  return 1;
+  const parsed = Number(requested);
+  return Number.isFinite(parsed)
+    ? Math.max(cfg.min, Math.min(cfg.max, Math.floor(parsed)))
+    : cfg.defaultValue;
 }
 
 /**

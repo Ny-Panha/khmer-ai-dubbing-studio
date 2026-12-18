@@ -44,21 +44,36 @@ function makeFakeClock() {
   };
 }
 
-test('Voice concurrency config defaults to 3, supports 2/3/4/6, and persists to localStorage', async () => {
+test('Per-step concurrency config defaults & options (Step 1: 1/[1,2], Step 2: 3/[1..6], Step 3: 3/[1..6], Step 4: 1/[1]) and localStorage persistence', async () => {
   const adapter = await import(
     pathToFileURL(path.resolve(FRONTEND_SRC, 'features', 'dubbing-runner', 'dubbingExecutionAdapter.js')).href
   );
   const {
+    TRANSLATE_CONCURRENCY_OPTIONS,
+    TRANSLATE_BATCH_EPISODE_CONCURRENCY,
     VOICE_CONCURRENCY_OPTIONS,
     VOICE_BATCH_EPISODE_CONCURRENCY,
     VOICE_CONCURRENCY_STORAGE_KEY,
+    AUTOFIT_CONCURRENCY_OPTIONS,
+    AUTOFIT_BATCH_EPISODE_CONCURRENCY,
+    CLEAN_BGM_CONCURRENCY_OPTIONS,
+    CLEAN_BGM_BATCH_EPISODE_CONCURRENCY,
     readPersistedVoiceConcurrency,
     writePersistedVoiceConcurrency,
+    readPersistedStepConcurrency,
+    writePersistedStepConcurrency,
+    readAllPersistedStepConcurrencies,
     resolveEpisodeConcurrency,
   } = adapter;
 
-  assert.deepEqual(VOICE_CONCURRENCY_OPTIONS, [2, 3, 4, 6]);
+  assert.deepEqual(TRANSLATE_CONCURRENCY_OPTIONS, [1, 2]);
+  assert.equal(TRANSLATE_BATCH_EPISODE_CONCURRENCY, 1);
+  assert.deepEqual(VOICE_CONCURRENCY_OPTIONS, [1, 2, 3, 4, 5, 6]);
   assert.equal(VOICE_BATCH_EPISODE_CONCURRENCY, 3);
+  assert.deepEqual(AUTOFIT_CONCURRENCY_OPTIONS, [1, 2, 3, 4, 5, 6]);
+  assert.equal(AUTOFIT_BATCH_EPISODE_CONCURRENCY, 3);
+  assert.deepEqual(CLEAN_BGM_CONCURRENCY_OPTIONS, [1]);
+  assert.equal(CLEAN_BGM_BATCH_EPISODE_CONCURRENCY, 1);
 
   const backing = new Map();
   const mockStorage = {
@@ -66,21 +81,49 @@ test('Voice concurrency config defaults to 3, supports 2/3/4/6, and persists to 
     setItem: (k, v) => backing.set(k, String(v)),
   };
 
-  assert.equal(readPersistedVoiceConcurrency(mockStorage), 3);
-  assert.equal(writePersistedVoiceConcurrency(4, mockStorage), 4);
-  assert.equal(backing.get(VOICE_CONCURRENCY_STORAGE_KEY), '4');
-  assert.equal(readPersistedVoiceConcurrency(mockStorage), 4);
+  assert.deepEqual(readAllPersistedStepConcurrencies(mockStorage), {
+    translate: 1,
+    voice: 3,
+    autofit: 3,
+    clean_bgm: 1,
+  });
 
+  // Step 1: translate 1 -> 2, rejects 3
+  assert.equal(writePersistedStepConcurrency('translate', 2, mockStorage), 2);
+  assert.equal(readPersistedStepConcurrency('translate', mockStorage), 2);
+  assert.equal(writePersistedStepConcurrency('translate', 3, mockStorage), 1);
+
+  // Step 2: voice supports 1..6 via legacy + per-step APIs
+  assert.equal(readPersistedVoiceConcurrency(mockStorage), 3);
+  assert.equal(writePersistedVoiceConcurrency(5, mockStorage), 5);
+  assert.equal(backing.get(VOICE_CONCURRENCY_STORAGE_KEY), '5');
+  assert.equal(readPersistedVoiceConcurrency(mockStorage), 5);
   assert.equal(writePersistedVoiceConcurrency(6, mockStorage), 6);
   assert.equal(readPersistedVoiceConcurrency(mockStorage), 6);
 
-  // Invalid stored value falls back cleanly to 3
+  // Step 3: autofit supports 1..6 independently of voice
+  assert.equal(writePersistedStepConcurrency('autofit', 4, mockStorage), 4);
+  assert.equal(readPersistedStepConcurrency('autofit', mockStorage), 4);
+  assert.equal(readPersistedStepConcurrency('voice', mockStorage), 6);
+
+  // Step 4: clean_bgm is strictly locked to 1
+  assert.equal(writePersistedStepConcurrency('clean_bgm', 4, mockStorage), 1);
+  assert.equal(readPersistedStepConcurrency('clean_bgm', mockStorage), 1);
+
+  // Invalid stored value falls back cleanly to default
   backing.set(VOICE_CONCURRENCY_STORAGE_KEY, '99');
   assert.equal(readPersistedVoiceConcurrency(mockStorage), 3);
 
+  assert.equal(resolveEpisodeConcurrency('translate'), 1);
+  assert.equal(resolveEpisodeConcurrency('translate', { episodeConcurrency: 2 }), 2);
+  assert.equal(resolveEpisodeConcurrency('translate', { episodeConcurrency: 6 }), 2);
   assert.equal(resolveEpisodeConcurrency('voice'), 3);
-  assert.equal(resolveEpisodeConcurrency('voice', { episodeConcurrency: 4 }), 4);
+  assert.equal(resolveEpisodeConcurrency('voice', { episodeConcurrency: 1 }), 1);
+  assert.equal(resolveEpisodeConcurrency('voice', { episodeConcurrency: 5 }), 5);
   assert.equal(resolveEpisodeConcurrency('voice', { episodeConcurrency: 6 }), 6);
+  assert.equal(resolveEpisodeConcurrency('autofit'), 3);
+  assert.equal(resolveEpisodeConcurrency('autofit', { episodeConcurrency: 5 }), 5);
+  assert.equal(resolveEpisodeConcurrency('clean_bgm', { episodeConcurrency: 6 }), 1);
 });
 
 test('Dynamic episode pool starts 4 concurrently, scales up live, scales down without killing running episodes, and handles Stop', async () => {
@@ -279,19 +322,33 @@ test('Backend generateBatchSegmentsAudio retries failed cues with backoff on 429
   }
 });
 
-test('Episode Queue header wires concurrency selector (2/3/4/6) and live Running active/total badge', () => {
+test('Episode Queue header wires per-step concurrency selector (Steps 1-4) and live Running active/total badges', () => {
   const queueSection = fs.readFileSync(
     path.resolve(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'BatchQueueSection.jsx'),
     'utf-8'
   );
-  assert.match(queueSection, /data-testid="voice-concurrency-selector"/);
-  assert.match(queueSection, /VOICE_CONCURRENCY_OPTIONS\.map/);
-  assert.match(queueSection, /data-testid=\{`voice-concurrency-btn-\$\{countOption\}`\}/);
+  const selectorSrc = fs.readFileSync(
+    path.resolve(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'BatchConcurrencySelector.jsx'),
+    'utf-8'
+  );
+  assert.match(queueSection, /<BatchConcurrencySelector/);
+  assert.match(selectorSrc, /data-testid="voice-concurrency-selector"/);
+  assert.match(selectorSrc, /data-testid="step-concurrency-popover"/);
+  assert.match(selectorSrc, /voice-concurrency-btn-\$\{countOption\}/);
+  assert.match(selectorSrc, /step-concurrency-btn-\$\{stepType\}-\$\{countOption\}/);
   assert.match(queueSection, /data-testid="voice-queue-running-badge"/);
   assert.match(queueSection, /Running \{voiceActiveCount\}\/\{voiceTotalCount\}/);
   assert.match(queueSection, /data-testid="autofit-queue-running-badge"/);
   assert.match(queueSection, /Running \{autofitActiveCount\}\/\{autofitTotalCount\}/);
   assert.match(queueSection, /data-testid="voice-queue-rate-limit-pause-badge"/);
+
+  // Backend jobRoutes exposes /api/jobs/concurrency for Step 1 live sync
+  const jobRoutesSrc = fs.readFileSync(
+    path.resolve(__dirname, '..', 'routes', 'jobRoutes.js'),
+    'utf-8'
+  );
+  assert.match(jobRoutesSrc, /router\.post\("\/concurrency"/);
+  assert.match(jobRoutesSrc, /productionJobQueue\.setMaxConcurrency/);
 });
 
 test('Backend edgeQueue scales dynamically (2->3, 3->4, 4->5, 6->6), respects 429 throttle, and defers VoiceBank mirror during active batch TTS', async () => {

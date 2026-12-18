@@ -1186,6 +1186,35 @@ function executeJobCancellation({ jobId, episodeId, seriesId, all = false }) {
   };
 }
 
+router.get("/concurrency", (req, res) => {
+  try {
+    return res.json({
+      success: true,
+      maxConcurrency: productionJobQueue.getMaxConcurrency(),
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post("/concurrency", (req, res) => {
+  try {
+    const requested = req.body?.maxConcurrency ?? req.body?.episodeConcurrency ?? req.body?.concurrency;
+    const parsed = Number(requested);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      return res.status(400).json({ success: false, error: "Invalid maxConcurrency (must be >= 1)" });
+    }
+    const effective = productionJobQueue.setMaxConcurrency(parsed);
+    return res.json({
+      success: true,
+      maxConcurrency: effective,
+    });
+  } catch (err) {
+    console.error("[Job Concurrency] Error:", err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 router.post("/cancel", (req, res) => {
   try {
     const outcome = executeJobCancellation(req.body || {});

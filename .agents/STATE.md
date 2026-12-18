@@ -6,6 +6,18 @@
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
 ## Last Session
+- **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-18 15:40 (UTC+7)
+- **Branch:** `fix/studio-audit-fable`
+- **Summary:** Implemented clean per-step episode concurrency selector for Batch Studio Steps 1–4 with strict frontend/backend parity (calibrated for i5-1235U 10C/12T + 32GB RAM + Intel Iris Xe):
+  - **Per-Step Config & Persistence (`frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js`):** Added `STEP_CONCURRENCY_CONFIG` and per-step `localStorage` persistence: Step 1 `translate` default `1` (`[1, 2]`), Step 2 `voice` default `3` (`[1, 2, 3, 4, 5, 6]`), Step 3 `autofit` default `3` (`[1, 2, 3, 4, 5, 6]`), Step 4 `clean_bgm` locked `1` (`[1]`, GPU safe).
+  - **Strict Runner & Backend Sync (`DubbingRunnerContext.jsx`, `useDubbingFeature.js`, `useEpisodeQueueView.js`, `useBatchTranslateAndRepair.js`, `backend/routes/jobRoutes.js`):** Added `GET/POST /api/jobs/concurrency` calling `productionJobQueue.setMaxConcurrency(n)` so Step 1 runs strictly 1 or 2 live; fixed Auto-Fit bug where `DubbingRunnerContext` previously ignored the selected concurrency on initial start; preserved live `/api/tts/concurrency` scaling for Step 2.
+  - **Clean UI (`BatchConcurrencySelector.jsx`, `BatchQueueSection.jsx`):** Shows the active step's exact buttons inline when focused on a stage, plus a `1-4` dropdown popover to view/adjust all 4 steps cleanly at once.
+  - **Verification:** `backend/tests/voice_queue_concurrency.test.js` (7/7 PASS), `backend/tests/job_queue_and_shutdown.test.js` PASS, `node --check backend/routes/jobRoutes.js` PASS, `frontend` Vite build (`1.88s`) & oxlint (`0 errors`) PASS, `git diff --check` PASS.
+- **Active Environment:** Local Studio Backend (`http://localhost:5000` — restart backend to activate `/api/jobs/concurrency`), Frontend Vite Dev Server (`http://localhost:5175`).
+- **Next Steps:** Restart backend (`node server.js` in `backend/`) and refresh Studio (`F5`) to test the new Step 1–4 concurrency selector live.
+
+### Previous Entry (2026-12-18 14:50)
 - **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-18 14:50 (UTC+7)
 - **Branch:** `fix/studio-audit-fable`

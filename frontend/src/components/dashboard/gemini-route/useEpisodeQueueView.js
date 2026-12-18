@@ -71,6 +71,8 @@ export function useEpisodeQueueView({
     stopStep: runnerStopStep,
     runSingleAutoFitSpeed,
     runSingleAutoCompact,
+    stepConcurrencies,
+    setStepConcurrency,
     voiceConcurrency,
     setVoiceConcurrency,
   } = useDubbingFeature(episodes);
@@ -437,6 +439,8 @@ export function useEpisodeQueueView({
     runnerStopStep,
     runSingleAutoFitSpeed,
     runSingleAutoCompact,
+    stepConcurrencies,
+    setStepConcurrency,
     voiceConcurrency,
     setVoiceConcurrency,
     jobsByEpisodeId,

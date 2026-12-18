@@ -147,6 +147,7 @@ export function useBatchTranslateAndRepair({
     selectedEpIds,
     setSelectedEpIds,
     selectedTargetEpisodes,
+    stepConcurrencies,
   } = queueView;
   const { isStartingBatch } = batchFields;
   const {
@@ -229,6 +230,14 @@ export function useBatchTranslateAndRepair({
       }
 
       const batchTargetSeriesId = currentSeriesId || 'drama_project';
+      const translateConcurrency = Number(stepConcurrencies?.translate) || 1;
+      if (typeof fetch === 'function') {
+        await fetch('/api/jobs/concurrency', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ maxConcurrency: translateConcurrency }),
+        }).catch(() => {});
+      }
       const results = await Promise.allSettled(
         episodesToProcess.map(async (rawEp) => {
           const ep = await hydrateModalEpisodeIfSummary(batchTargetSeriesId, rawEp, { needVideo: true });
