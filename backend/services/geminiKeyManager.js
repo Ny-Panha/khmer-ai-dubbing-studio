@@ -500,12 +500,14 @@ function createSmartGenAIClient(initialKeyInput = null) {
         skipErr.code = 'QUOTA_EXHAUSTED_COOLDOWN';
         skipErr.skippedByCooldown = true;
         skipErr.allKeysDailyExhausted = selection.allDailyExhausted;
+        skipErr.minCooldownSec = selection.minCooldownSec;
+        skipErr.retryAfterSec = selection.minCooldownSec;
         console.warn(`[GeminiKeyPool] ⚡ Skipping '${modelName}' at 0ms: all ${pool.getKeyCount()} key(s) in ${reasonKind} cooldown (${selection.minCooldownSec}s left).`);
         throw skipErr;
       }
 
       if (!currentKey) break;
-      const pacingDelay = geminiQuotaTracker.getRecommendedPacingDelayMs(currentKey);
+      const pacingDelay = geminiQuotaTracker.getRecommendedPacingDelayMs(currentKey, Date.now(), modelName);
       if (pacingDelay > 0) {
         await sleepWithAbort(pacingDelay, signal);
       }
@@ -576,8 +578,14 @@ function createSmartGenAIClient(initialKeyInput = null) {
           if (pool.getKeyCount() > 1) {
             quotaAttempts++;
             if (quotaAttempts >= pool.getKeyCount()) {
-              if (modelName && geminiQuotaTracker.getModelAvailabilityTier(modelName, pool.keys).tier === 'daily_exhausted') {
+              const tierInfo = modelName ? geminiQuotaTracker.getModelAvailabilityTier(modelName, pool.keys) : null;
+              if (tierInfo?.tier === 'daily_exhausted') {
                 err.allKeysDailyExhausted = true;
+              }
+              const cdSec = tierInfo?.cooldownSec || rateDetails?.retryAfterSec || 0;
+              if (cdSec > 0) {
+                err.minCooldownSec = cdSec;
+                err.retryAfterSec = cdSec;
               }
               throw err;
             }
@@ -585,8 +593,14 @@ function createSmartGenAIClient(initialKeyInput = null) {
             const nextAvail = selectReadyKeyIfAvailable(modelName, triedKeys);
             if (!nextAvail.foundReady) {
               // No remaining untried non-cooldown key for this model -> cascade to next model at 0ms
-              if (nextAvail.allDailyExhausted || (modelName && geminiQuotaTracker.getModelAvailabilityTier(modelName, pool.keys).tier === 'daily_exhausted')) {
+              const tierInfo = modelName ? geminiQuotaTracker.getModelAvailabilityTier(modelName, pool.keys) : null;
+              if (nextAvail.allDailyExhausted || tierInfo?.tier === 'daily_exhausted') {
                 err.allKeysDailyExhausted = true;
+              }
+              const cdSec = nextAvail.minCooldownSec || tierInfo?.cooldownSec || rateDetails?.retryAfterSec || 0;
+              if (cdSec > 0) {
+                err.minCooldownSec = cdSec;
+                err.retryAfterSec = cdSec;
               }
               throw err;
             }
@@ -595,6 +609,10 @@ function createSmartGenAIClient(initialKeyInput = null) {
             await sleepWithAbort(backoffMs, signal);
             continue;
           } else {
+            if (rateDetails?.retryAfterSec) {
+              err.minCooldownSec = rateDetails.retryAfterSec;
+              err.retryAfterSec = rateDetails.retryAfterSec;
+            }
             if (rateDetails?.isDaily) {
               err.allKeysDailyExhausted = true;
               throw err;

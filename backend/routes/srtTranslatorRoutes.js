@@ -137,7 +137,7 @@ router.post('/start', (req, res) => {
     if (!primarySrtContent.trim()) {
       return res.status(400).json({
         success: false,
-        error: 'សូម Upload ឬ ជ្រើសរើស File .srt ចិនជាមុនសិន!',
+        error: 'សូម Upload ឬ ជ្រើសរើស File .srt ជាមុនសិន!',
       });
     }
 
@@ -151,6 +151,7 @@ router.post('/start', (req, res) => {
       apiKey: body.apiKey || null,
       customDirection: body.customDirection || '',
       chunkSize: body.chunkSize || 55,
+      sourceLanguage: body.sourceLanguage || 'auto',
     });
     donePromise?.catch((bgErr) => {
       console.error('[SrtTranslatorRoute] Background job error:', bgErr?.message || bgErr);

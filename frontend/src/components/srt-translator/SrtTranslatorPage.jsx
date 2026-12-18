@@ -82,6 +82,7 @@ export default function SrtTranslatorPage({
   const [selectedLocalPath, setSelectedLocalPath] = useState(() => getInitialQueryFileParam());
 
   // Translation options
+  const [sourceLanguage, setSourceLanguage] = useState('auto');
   const [provider, setProvider] = useState('auto');
   const [outputFileName, setOutputFileName] = useState('');
   const [customDirection, setCustomDirection] = useState('');
@@ -222,7 +223,7 @@ export default function SrtTranslatorPage({
     setSplitNotice(null);
 
     if (sourceTab === 'upload' && !primarySrtContent.trim()) {
-      setFormError('សូម Upload File .srt ចិនជាមុនសិន!');
+      setFormError('សូម Upload File .srt ជាមុនសិន!');
       return;
     }
     if (sourceTab === 'downloaded' && !selectedLocalPath) {
@@ -233,6 +234,7 @@ export default function SrtTranslatorPage({
     setIsSubmitting(true);
     try {
       const payload = {
+        sourceLanguage,
         provider,
         outputFileName: outputFileName.trim(),
         customDirection: customDirection.trim(),
@@ -319,6 +321,7 @@ export default function SrtTranslatorPage({
   const downloadedSrts = Array.isArray(statusData?.downloadedSrts) ? statusData.downloadedSrts : [];
   const generatedFiles = Array.isArray(statusData?.generatedFiles) ? statusData.generatedFiles : [];
   const isRunning = activeJob?.status === 'running';
+  const isPausedQuota = activeJob?.status === 'paused_quota';
   const stageCode = activeJob?.stageCode || 'idle';
   const epCount = activeSeries?.episodes?.length || 0;
 
@@ -360,7 +363,7 @@ export default function SrtTranslatorPage({
           <form className="srt-panel srt-form-panel" onSubmit={handleStartTranslation}>
             <div className="srt-field">
               <div className="srt-label-row">
-                <span className="srt-label"><FileText size={14} /> 1. ជ្រើសរើស File Subtitle ចិន (.srt)</span>
+                <span className="srt-label"><FileText size={14} /> 1. ជ្រើសរើស File Subtitle (.srt — zh-Hans / zh-Hant / English)</span>
                 <div className="srt-seg-group">
                   <button
                     type="button"
@@ -414,7 +417,7 @@ export default function SrtTranslatorPage({
                   >
                     <Upload size={20} className="srt-accent-cyan" />
                     <span className="srt-dropzone-name">
-                      {primaryFileName || 'ចុច ឬ អូស File .srt ចិនដាក់ទីនេះ (zh-Hans / zh-Hant)'}
+                      {primaryFileName || 'ចុច ឬ អូស File .srt ដាក់ទីនេះ (zh-Hans / zh-Hant / English)'}
                     </span>
                     {primaryStats && (
                       <span className="srt-dropzone-meta">
@@ -442,7 +445,7 @@ export default function SrtTranslatorPage({
                 </select>
               )}
 
-              {/* Optional Secondary zh-Hant comparison file */}
+              {/* Optional Secondary comparison file */}
               <div className="srt-secondary-row">
                 <input
                   ref={secondaryInputRef}
@@ -458,7 +461,7 @@ export default function SrtTranslatorPage({
                 <span>
                   {secondaryFileName
                     ? `✓ ផ្ទៀងផ្ទាត់បន្ថែម: ${secondaryFileName}`
-                    : 'ស្រេចចិត្ត: បន្ថែម zh-Hant.srt ដើម្បីកែ ASR Homophone កាន់តែច្បាស់'}
+                    : 'ស្រេចចិត្ត: File .srt ទី២ (ភាសាដូចគ្នា — ឧ. zh-Hant ឬ same-language comparison)'}
                 </span>
                 <div style={{ display: 'flex', gap: 6 }}>
                   {secondaryFileName && (
@@ -478,6 +481,30 @@ export default function SrtTranslatorPage({
                   >
                     + ជ្រើស .srt ទី២
                   </button>
+                </div>
+              </div>
+            </div>
+
+            {/* 1.5 Source Language Selector */}
+            <div className="srt-field">
+              <div className="srt-label-row">
+                <span className="srt-label"><Languages size={14} /> ភាសាដើមនៃ File .srt (Source Language)</span>
+                <div className="srt-seg-group" data-testid="srt-source-language-selector">
+                  {[
+                    { id: 'auto', label: 'Auto (ស្គាល់ស្វ័យប្រវត្តិ)' },
+                    { id: 'zh', label: 'Chinese' },
+                    { id: 'en', label: 'English' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`srt-seg-btn ${sourceLanguage === opt.id ? 'active' : ''}`}
+                      onClick={() => setSourceLanguage(opt.id)}
+                      disabled={isRunning}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
                 </div>
               </div>
             </div>
@@ -531,7 +558,7 @@ export default function SrtTranslatorPage({
                 className="srt-textarea"
                 value={customDirection}
                 onChange={(e) => setCustomDirection(e.target.value)}
-                placeholder="ឧ. កំប្លែងលេងសើចឌឺដងគ្នាខ្លាំង ប្រើ អញ/ហ្អែង ពេលជេរគ្នា..."
+                placeholder="ឧ. កំប្លែងលេងសើចឌឺដងគ្នា ថាឱ្យបែបឈ្លាសវៃ ប្រើ យើង/ឯង មិនជេរគ្រោតគ្រាត..."
                 disabled={isRunning}
               />
             </div>
@@ -602,11 +629,23 @@ export default function SrtTranslatorPage({
               <h2 className="srt-section-title">
                 <Terminal size={15} /> ស្ថានភាព &amp; ការវិភាគសាច់រឿង AI
               </h2>
-              {activeJob?.usedModel && (
-                <span className="srt-status-pill is-ok">
-                  {activeJob.usedProvider}/{activeJob.usedModel}
-                </span>
-              )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                {activeJob?.sourceLanguage && (
+                  <span className="srt-status-pill" data-testid="srt-source-language-badge">
+                    🌐 {activeJob.sourceLanguage === 'en' ? 'English' : (activeJob.sourceLanguage === 'mixed' ? 'Mixed' : 'Chinese')}
+                  </span>
+                )}
+                {isPausedQuota && (
+                  <span className="srt-status-pill is-warn" data-testid="srt-status-paused-quota-pill">
+                    ⏸ ផ្អាក Quota ថ្ងៃនេះ
+                  </span>
+                )}
+                {activeJob?.usedModel && (
+                  <span className="srt-status-pill is-ok">
+                    {activeJob.usedProvider}/{activeJob.usedModel}
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* 3-Stage Progress Card */}
@@ -637,8 +676,32 @@ export default function SrtTranslatorPage({
               </div>
             </div>
 
+            {/* Daily Quota Paused Callout */}
+            {isPausedQuota && (
+              <div className="srt-quota-paused-box" data-testid="srt-paused-quota-banner" role="status">
+                <div className="srt-label-row">
+                  <span className="srt-label" style={{ color: '#fde68a' }}>
+                    <AlertTriangle size={15} /> ផ្អាកដោយសារអស់ Quota ប្រចាំថ្ងៃ (Checkpoint ត្រូវបានរក្សាទុក)
+                  </span>
+                  <button
+                    type="button"
+                    className="srt-btn-amber"
+                    onClick={() => handleResumeJob(activeJob.id)}
+                  >
+                    <Play size={13} /> បន្តពីឃ្លា {activeJob.completedCues}/{activeJob.totalCues}
+                  </button>
+                </div>
+                <span className="srt-sub-hint">
+                  {activeJob.error || 'គ្រប់ Model និងគ្រប់ Key អស់ Quota ប្រចាំថ្ងៃហើយ — អ្នកអាចចុច "បន្ត" ពេល Quota ត្រឡប់មកវិញ ឬប្តូរ Provider/Key ថ្មី។'}
+                </span>
+              </div>
+            )}
+
             {/* Live Story Analysis Card */}
-            <SrtStoryProfileCard profile={activeJob?.storyProfile} />
+            <SrtStoryProfileCard
+              profile={activeJob?.storyProfile}
+              sourceLanguage={activeJob?.sourceLanguage || 'zh'}
+            />
 
             {/* Verification Gate & 1-Click Delivery */}
             {activeJob?.status === 'completed' && activeJob.outputFileName && (
@@ -742,7 +805,10 @@ export default function SrtTranslatorPage({
                       <div key={j.id} className="srt-library-row">
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div className="srt-library-name">{j.sourceFileName}</div>
-                          <div className="srt-library-meta">{j.completedCues}/{j.totalCues} ឃ្លា ({j.progress}%)</div>
+                          <div className="srt-library-meta">
+                            {j.completedCues}/{j.totalCues} ឃ្លា ({j.progress}%)
+                            {j.status === 'paused_quota' ? ' • ⏸ ផ្អាក Quota ថ្ងៃនេះ' : ''}
+                          </div>
                         </div>
                         <button
                           type="button"

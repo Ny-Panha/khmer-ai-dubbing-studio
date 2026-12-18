@@ -14,22 +14,29 @@ const { v4: uuidv4 } = require('uuid');
 const { uploadsDir } = require('../../utils/pathUtils');
 const {
   selectBestSourceSrt,
+  detectSourceLanguage,
+  normalizeSourceLanguageOverride,
   sanitizeKhmerCueForTts,
   verifyTranslatedCues,
   buildKhmerSrtText,
 } = require('./srtQualityVerifier');
 const {
-  CORE_DUBBING_SYSTEM_INSTRUCTION,
+  getDubbingSystemInstruction,
   buildStoryProfilePrompt,
   buildChunkTranslatePrompt,
   buildRepairCuesPrompt,
 } = require('./srtSkillPromptBuilder');
-const { callAiJsonWithCascade, sleepWithAbort } = require('./srtTranslatorAiCaller');
+const {
+  QUOTA_DAILY_EXHAUSTED_CODE,
+  callAiJsonWithCascade,
+  sleepWithAbort,
+} = require('./srtTranslatorAiCaller');
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const DEFAULT_SRT_KHMER_DIR = path.join(REPO_ROOT, 'SRT-KHMER');
 const DEFAULT_JOBS_DIR = path.join(uploadsDir, 'srt_jobs');
 const MAX_JOB_LOGS = 250;
+const MAX_CHUNK_REQUEUES = 3;
 
 const activeJobs = new Map();
 const jobAbortControllers = new Map();
@@ -85,6 +92,7 @@ function buildPublicJobSnapshot(job) {
     sourceFileName: job.sourceFileName,
     outputFileName: job.outputFileName,
     outputRelativePath: job.outputFileName ? `SRT-KHMER/${job.outputFileName}` : null,
+    sourceLanguage: job.sourceLanguage || 'zh',
     provider: job.provider,
     usedProvider: job.usedProvider || null,
     usedModel: job.usedModel || null,
@@ -96,9 +104,9 @@ function buildPublicJobSnapshot(job) {
     storyProfile: job.storyProfile || null,
     verificationReport: job.verificationReport || null,
     canResume: Boolean(
-      (job.status === 'cancelled' || job.status === 'failed') &&
+      (job.status === 'cancelled' || job.status === 'failed' || job.status === 'paused_quota') &&
       job.totalCues > 0 &&
-      job.completedCues < job.totalCues
+      (job.completedCues < job.totalCues || job.status === 'paused_quota')
     ),
     error: job.error || null,
     createdAt: job.createdAt,
@@ -120,6 +128,48 @@ function normalizeStoryProfile(raw, fallbackSlug) {
   const slug = String(obj.storySlugEn || fallbackSlug || 'KhmerDrama')
     .replace(/[^A-Za-z0-9_-]/g, '')
     .slice(0, 48) || 'KhmerDrama';
+  const castVoiceSheet = Array.isArray(obj.castVoiceSheet)
+    ? obj.castVoiceSheet.slice(0, 20).map((c) => {
+        const item = c && typeof c === 'object' ? c : {};
+        const sourceName = String(item.sourceName || item.zhName || item.name || '').trim();
+        const displayName = String(item.displayName || item.pinyinName || sourceName).trim();
+        return {
+          ...item,
+          sourceName,
+          displayName,
+          zhName: String(item.zhName || sourceName).trim(),
+          pinyinName: String(item.pinyinName || displayName).trim(),
+        };
+      })
+    : [];
+  const lockedGlossary = Array.isArray(obj.lockedGlossary)
+    ? obj.lockedGlossary.slice(0, 35).map((g) => {
+        const item = g && typeof g === 'object' ? g : {};
+        const source = String(item.source || item.zh || item.en || '').trim();
+        return {
+          ...item,
+          source,
+          zh: String(item.zh || source).trim(),
+          km: String(item.km || '').trim(),
+        };
+      })
+    : [];
+  const rawVariants = Array.isArray(obj.asrHomophones) && obj.asrHomophones.length > 0
+    ? obj.asrHomophones
+    : (Array.isArray(obj.nameVariants) ? obj.nameVariants : []);
+  const asrHomophones = rawVariants.slice(0, 25).map((h) => {
+    const item = h && typeof h === 'object' ? h : {};
+    const wrongSource = String(item.wrongSource || item.wrongZh || '').trim();
+    const correctSource = String(item.correctSource || item.correctZh || '').trim();
+    return {
+      ...item,
+      wrongSource,
+      correctSource,
+      wrongZh: String(item.wrongZh || wrongSource).trim(),
+      correctZh: String(item.correctZh || correctSource).trim(),
+      km: String(item.km || correctSource).trim(),
+    };
+  });
   return {
     storySlugEn: slug,
     storyTitleKm: String(obj.storyTitleKm || slug).trim(),
@@ -127,9 +177,10 @@ function normalizeStoryProfile(raw, fallbackSlug) {
     secondaryGenre: String(obj.secondaryGenre || '').trim(),
     summaryKm: String(obj.summaryKm || '').trim(),
     actingStyleNotes: String(obj.actingStyleNotes || '').trim(),
-    castVoiceSheet: Array.isArray(obj.castVoiceSheet) ? obj.castVoiceSheet.slice(0, 20) : [],
-    lockedGlossary: Array.isArray(obj.lockedGlossary) ? obj.lockedGlossary.slice(0, 35) : [],
-    asrHomophones: Array.isArray(obj.asrHomophones) ? obj.asrHomophones.slice(0, 25) : [],
+    castVoiceSheet,
+    lockedGlossary,
+    asrHomophones,
+    nameVariants: asrHomophones,
   };
 }
 
@@ -150,14 +201,16 @@ async function translateBatchWithSubSplit({
   signal,
   callOptions,
 }) {
+  const sourceLanguage = job.sourceLanguage || 'zh';
+  const systemInstruction = getDubbingSystemInstruction(sourceLanguage);
   const firstIdx = batchItems[0].index;
   const lastIdx = batchItems[batchItems.length - 1].index;
   const prevContext = srcCues
     .slice(Math.max(0, firstIdx - 7), firstIdx - 1)
-    .map((c) => ({ index: c.index, zh: c.text, km: kmByIndex[String(c.index)] || '' }));
+    .map((c) => ({ index: c.index, srcText: c.text, km: kmByIndex[String(c.index)] || '' }));
   const nextContext = srcCues
     .slice(lastIdx, Math.min(srcCues.length, lastIdx + 6))
-    .map((c) => ({ index: c.index, zh: c.text }));
+    .map((c) => ({ index: c.index, srcText: c.text }));
 
   const prompt = buildChunkTranslatePrompt({
     storyProfile: job.storyProfile,
@@ -165,11 +218,12 @@ async function translateBatchWithSubSplit({
     prevContext,
     nextContext,
     items: batchItems,
+    sourceLanguage,
   });
 
   const aiRes = await callAiJsonWithCascade({
     prompt,
-    systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+    systemInstruction,
     ...callOptions,
     temperature: 0.45,
     abortSignal: signal,
@@ -204,10 +258,11 @@ async function translateBatchWithSubSplit({
         prevContext,
         nextContext,
         items: subSlice,
+        sourceLanguage,
       });
       const retryRes = await callAiJsonWithCascade({
         prompt: retryPrompt,
-        systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+        systemInstruction,
         ...callOptions,
         temperature: 0.35,
         abortSignal: signal,
@@ -224,7 +279,12 @@ async function translateBatchWithSubSplit({
 }
 
 async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions, jobDir }) {
-  let report = verifyTranslatedCues(srcCues, kmByIndex);
+  const sourceLanguage = job.sourceLanguage || 'zh';
+  const systemInstruction = getDubbingSystemInstruction(sourceLanguage);
+  let report = verifyTranslatedCues(srcCues, kmByIndex, {
+    sourceLanguage,
+    storyProfile: job.storyProfile,
+  });
 
   for (let round = 1; round <= 2 && !report.passed && report.failedCueIndices.length > 0; round++) {
     job.stageCode = 'repairing';
@@ -248,15 +308,15 @@ async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions,
         const src = srcCues[idx - 1];
         const reasons = [...(errByCue.get(idx) || [])];
         if (repeatedSet.has(idx)) {
-          reasons.push('REPEATED_JUNK_KHMER: Vary this short phrase uniquely to match the exact Chinese nuance');
+          reasons.push('REPEATED_JUNK_KHMER: Vary this short phrase uniquely to match the exact source nuance');
         }
         if (reasons.length === 0) reasons.push('Ensure clean natural spoken Khmer');
         return {
           index: idx,
           durationSec: src?.durationSec || 1.5,
-          prevZh: srcCues[idx - 2]?.text || '',
-          zh: src?.text || '',
-          nextZh: srcCues[idx]?.text || '',
+          prevSrc: srcCues[idx - 2]?.text || '',
+          srcText: src?.text || '',
+          nextSrc: srcCues[idx]?.text || '',
           oldKm: kmByIndex[String(idx)] || '',
           reasons,
         };
@@ -266,10 +326,11 @@ async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions,
         storyProfile: job.storyProfile,
         customDirection: job.customDirection,
         repairItems,
+        sourceLanguage,
       });
       const res = await callAiJsonWithCascade({
         prompt,
-        systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+        systemInstruction,
         ...callOptions,
         temperature: 0.35,
         abortSignal: signal,
@@ -290,7 +351,10 @@ async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions,
       });
     }
 
-    report = verifyTranslatedCues(srcCues, kmByIndex);
+    report = verifyTranslatedCues(srcCues, kmByIndex, {
+      sourceLanguage,
+      storyProfile: job.storyProfile,
+    });
   }
 
   return report;
@@ -320,14 +384,16 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
       appendJobLog(job, `🧠 [Stage 1] វិភាគសាច់រឿងទាំងមូល (${srcCues.length} ឃ្លា)...`);
       persistState();
 
+      const sourceLanguage = job.sourceLanguage || 'zh';
       const profilePrompt = buildStoryProfilePrompt({
         fileName: job.sourceFileName,
         cues: srcCues,
         customDirection: job.customDirection,
+        sourceLanguage,
       });
       const profileRes = await callAiJsonWithCascade({
         prompt: profilePrompt,
-        systemInstruction: CORE_DUBBING_SYSTEM_INSTRUCTION,
+        systemInstruction: getDubbingSystemInstruction(sourceLanguage),
         ...callOptions,
         temperature: 0.3,
         abortSignal: signal,
@@ -341,9 +407,10 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
         job.outputFileName = sanitizeOutputFileName(job.storyProfile.storySlugEn, 'KhmerDrama');
       }
       job.progress = 12;
+      const variantLabel = sourceLanguage === 'en' ? 'Variants' : 'Homophones';
       appendJobLog(
         job,
-        `✅ ស្គាល់សាច់រឿងហើយ: [${job.storyProfile.primaryGenre}] ${job.storyProfile.storyTitleKm} • តួអង្គ ${job.storyProfile.castVoiceSheet.length} • Glossary ${job.storyProfile.lockedGlossary.length} • Homophones ${job.storyProfile.asrHomophones.length}`
+        `✅ ស្គាល់សាច់រឿងហើយ: [${job.storyProfile.primaryGenre}] ${job.storyProfile.storyTitleKm} • តួអង្គ ${job.storyProfile.castVoiceSheet.length} • Glossary ${job.storyProfile.lockedGlossary.length} • ${variantLabel} ${job.storyProfile.asrHomophones.length}`
       );
       persistState();
     } else {
@@ -360,8 +427,8 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
         return {
           index: c.index,
           durationSec: c.durationSec,
-          zh: c.text,
-          altZh: alt && alt !== c.text ? alt : null,
+          srcText: c.text,
+          altSrcText: alt && alt !== c.text ? alt : null,
         };
       });
       chunks.push(slice);
@@ -381,38 +448,82 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
     job.completedChunks = alreadyDoneChunks;
     job.completedCues = Object.keys(kmByIndex).filter((k) => Boolean(kmByIndex[k])).length;
 
-    const concurrency = callOptions.mockClient ? 1 : (srcCues.length > 300 ? 3 : 2);
-    let cursor = 0;
+    const concurrency = Number.isFinite(Number(callOptions.concurrency)) && Number(callOptions.concurrency) >= 1
+      ? Math.floor(Number(callOptions.concurrency))
+      : (callOptions.mockClient ? 1 : (srcCues.length > 300 ? 3 : 2));
+    const queue = pendingChunks.map((c) => ({ ...c, retries: 0 }));
+    let inFlight = 0;
+    const permanentlyFailed = [];
+    let fatalErr = null;
+
     const worker = async (workerIdx) => {
-      if (workerIdx > 0 && !callOptions.mockClient) {
+      if (workerIdx > 0 && !callOptions.mockClient && !callOptions.mockPlan) {
         await sleepWithAbort(350 * workerIdx, signal);
       }
-      while (cursor < pendingChunks.length) {
+      while (!fatalErr) {
         if (signal.aborted) {
           const abortErr = new Error('Translation job cancelled');
           abortErr.name = 'AbortError';
-          throw abortErr;
+          fatalErr = abortErr;
+          break;
         }
-        const task = pendingChunks[cursor++];
+        if (queue.length === 0) {
+          if (inFlight === 0) break;
+          await sleepWithAbort(50, signal);
+          continue;
+        }
+        const task = queue.shift();
+        inFlight++;
         const rangeLabel = `${task.items[0].index}-${task.items[task.items.length - 1].index}`;
-        job.stage = `2/3 កំពុងបកប្រែ Chunk ${job.completedChunks + 1}/${job.totalChunks} (ឃ្លា ${job.completedCues}/${job.totalCues})...`;
+        try {
+          job.stage = `2/3 កំពុងបកប្រែ Chunk ${job.completedChunks + 1}/${job.totalChunks} (ឃ្លា ${job.completedCues}/${job.totalCues})...`;
 
-        await translateBatchWithSubSplit({
-          job,
-          batchItems: task.items,
-          srcCues,
-          kmByIndex,
-          signal,
-          callOptions,
-        });
+          await translateBatchWithSubSplit({
+            job,
+            batchItems: task.items,
+            srcCues,
+            kmByIndex,
+            signal,
+            callOptions,
+          });
 
-        job.completedChunks++;
-        job.completedCues = Object.keys(kmByIndex).filter((k) => Boolean(kmByIndex[k])).length;
-        const pct = 12 + Math.round((job.completedCues / Math.max(1, job.totalCues)) * 74);
-        job.progress = Math.min(86, pct);
-        job.stage = `2/3 បកប្រែបាន ${job.completedCues}/${job.totalCues} ឃ្លា (${job.completedChunks}/${job.totalChunks} chunks)`;
-        appendJobLog(job, `✓ Chunk ${task.chunkNum}/${job.totalChunks} (ឃ្លា ${rangeLabel}) រួចរាល់ [${job.usedProvider}/${job.usedModel}]`);
-        persistState();
+          job.completedChunks++;
+          job.completedCues = Object.keys(kmByIndex).filter((k) => Boolean(kmByIndex[k])).length;
+          const pct = 12 + Math.round((job.completedCues / Math.max(1, job.totalCues)) * 74);
+          job.progress = Math.min(86, pct);
+          job.stage = `2/3 បកប្រែបាន ${job.completedCues}/${job.totalCues} ឃ្លា (${job.completedChunks}/${job.totalChunks} chunks)`;
+          appendJobLog(job, `✓ Chunk ${task.chunkNum}/${job.totalChunks} (ឃ្លា ${rangeLabel}) រួចរាល់ [${job.usedProvider}/${job.usedModel}]`);
+          persistState();
+        } catch (err) {
+          if (signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+            fatalErr = err;
+            break;
+          }
+          if (err?.code === QUOTA_DAILY_EXHAUSTED_CODE) {
+            fatalErr = err;
+            break;
+          }
+          const nextRetry = (task.retries || 0) + 1;
+          if (nextRetry <= MAX_CHUNK_REQUEUES) {
+            appendJobLog(
+              job,
+              `🔁 Chunk ${task.chunkNum}/${job.totalChunks} (ឃ្លា ${rangeLabel}) បរាជ័យ — ដាក់ចូលជួរសាកម្តងទៀត (${nextRetry}/${MAX_CHUNK_REQUEUES}): ${String(err?.message || err).slice(0, 100)}`
+            );
+            queue.push({ ...task, retries: nextRetry });
+          } else {
+            appendJobLog(
+              job,
+              `❌ Chunk ${task.chunkNum}/${job.totalChunks} (ឃ្លា ${rangeLabel}) បរាជ័យក្រោយសាក ${MAX_CHUNK_REQUEUES} ដង: ${String(err?.message || err).slice(0, 110)}`
+            );
+            permanentlyFailed.push({
+              chunkNum: task.chunkNum,
+              rangeLabel,
+              error: String(err?.message || err),
+            });
+          }
+        } finally {
+          inFlight--;
+        }
       }
     };
 
@@ -428,6 +539,15 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
       }
       await Promise.allSettled(stage2Workers);
       throw stage2Err;
+    }
+
+    if (fatalErr) {
+      throw fatalErr;
+    }
+    if (permanentlyFailed.length > 0) {
+      permanentlyFailed.sort((a, b) => a.chunkNum - b.chunkNum);
+      const missingRanges = permanentlyFailed.map((f) => `Chunk ${f.chunkNum} (${f.rangeLabel})`).join(', ');
+      throw new Error(`បកប្រែមិនពេញលេញ — នៅខ្វះ ${permanentlyFailed.length} chunk(s): ${missingRanges}`);
     }
 
     // ── STAGE 3: Full Studio Quality Gate + Auto-Repair ──
@@ -477,13 +597,26 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
     persistState();
   } catch (err) {
     const cancelled = Boolean(signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR');
-    job.status = cancelled ? 'cancelled' : 'failed';
-    job.stageCode = cancelled ? 'cancelled' : 'failed';
-    job.error = cancelled ? null : (err?.message || 'SRT translation failed');
-    job.stage = cancelled
-      ? `🛑 បានបញ្ឈប់នៅ ${job.completedCues}/${job.totalCues} ឃ្លា (អាចចុច បន្ត បាន)`
-      : `❌ បរាជ័យ: ${job.error}`;
-    appendJobLog(job, cancelled ? '🛑 បានបញ្ឈប់ដោយអ្នកប្រើប្រាស់ — រក្សាទុក Checkpoint រួចរាល់!' : `❌ Error: ${job.error}`);
+    const pausedQuota = !cancelled && err?.code === QUOTA_DAILY_EXHAUSTED_CODE;
+    if (cancelled) {
+      job.status = 'cancelled';
+      job.stageCode = 'cancelled';
+      job.error = null;
+      job.stage = `🛑 បានបញ្ឈប់នៅ ${job.completedCues}/${job.totalCues} ឃ្លា (អាចចុច បន្ត បាន)`;
+      appendJobLog(job, '🛑 បានបញ្ឈប់ដោយអ្នកប្រើប្រាស់ — រក្សាទុក Checkpoint រួចរាល់!');
+    } else if (pausedQuota) {
+      job.status = 'paused_quota';
+      job.stageCode = 'paused_quota';
+      job.error = err?.message || 'អស់ Quota ប្រចាំថ្ងៃ (Daily RPD) គ្រប់ Model';
+      job.stage = `⏸ ផ្អាកដោយសារអស់ Quota ប្រចាំថ្ងៃ (${job.completedCues}/${job.totalCues} ឃ្លា — អាចចុច បន្ត នៅពេល Quota ត្រឡប់មកវិញ)`;
+      appendJobLog(job, `⏸ អស់ Quota ប្រចាំថ្ងៃគ្រប់ Model — ផ្អាកនៅ ${job.completedCues}/${job.totalCues} ឃ្លា និងរក្សាទុក Checkpoint រួចរាល់!`);
+    } else {
+      job.status = 'failed';
+      job.stageCode = 'failed';
+      job.error = err?.message || 'SRT translation failed';
+      job.stage = `❌ បរាជ័យ: ${job.error}`;
+      appendJobLog(job, `❌ Error: ${job.error}`);
+    }
     try {
       persistState();
     } catch (persistErr) {
@@ -505,6 +638,7 @@ function hydrateJobsFromDisk(jobsDir = DEFAULT_JOBS_DIR) {
       try {
         const cp = JSON.parse(fs.readFileSync(cpPath, 'utf8'));
         if (!cp?.id) continue;
+        if (!cp.sourceLanguage) cp.sourceLanguage = 'zh';
         // If server restarted while job was running, mark cleanly as cancelled (resumable!)
         if (cp.status === 'running') {
           cp.status = 'cancelled';
@@ -528,11 +662,15 @@ function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
     apiKey = null,
     customDirection = '',
     chunkSize = 55,
+    sourceLanguage = 'auto',
   } = params;
 
   const jobsDir = runtimeOpts.jobsDir || DEFAULT_JOBS_DIR;
   const outputDir = runtimeOpts.outputDir || DEFAULT_SRT_KHMER_DIR;
   const mockClient = runtimeOpts.mockClient || null;
+  const mockPlan = runtimeOpts.mockPlan || null;
+  const quotaWaitConfig = runtimeOpts.quotaWaitConfig || null;
+  const concurrency = runtimeOpts.concurrency ?? null;
 
   const selection = selectBestSourceSrt(primarySrtContent, secondarySrtContent);
   if (!selection.base || selection.base.totalCues === 0) {
@@ -542,6 +680,13 @@ function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
   }
 
   const safeChunkSize = Math.max(20, Math.min(100, Number(chunkSize) || 55));
+  const langOverride = normalizeSourceLanguageOverride(sourceLanguage);
+  const resolvedSourceLanguage = langOverride === 'auto'
+    ? detectSourceLanguage(selection.base.cues, primaryFileName)
+    : langOverride;
+  const langDisplay = resolvedSourceLanguage === 'en'
+    ? 'English'
+    : (resolvedSourceLanguage === 'mixed' ? 'Mixed (ZH/EN)' : 'Chinese');
   const jobId = `srt_${Date.now()}_${uuidv4().slice(0, 8)}`;
   const explicitOutputName = Boolean(String(outputFileName || '').trim());
   const resolvedOutName = sanitizeOutputFileName(outputFileName || primaryFileName, 'KhmerDrama');
@@ -553,6 +698,7 @@ function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
     stage: 'កំពុងរៀបចំឯកសារ .srt...',
     progress: 1,
     sourceFileName: path.basename(String(primaryFileName || 'subtitle.srt')),
+    sourceLanguage: resolvedSourceLanguage,
     outputFileName: resolvedOutName,
     explicitOutputName,
     provider: String(provider || 'auto').toLowerCase(),
@@ -573,7 +719,7 @@ function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
     logs: [
       {
         ts: Date.now(),
-        text: `📄 ផ្ទុក .srt ជោគជ័យ: ${selection.base.totalCues} ឃ្លា (${selection.comparisonNote})`,
+        text: `📄 ផ្ទុក .srt ជោគជ័យ: ${selection.base.totalCues} ឃ្លា • ភាសាដើម: ${langDisplay} (${selection.comparisonNote})`,
       },
     ],
   };
@@ -598,7 +744,15 @@ function startSrtTranslationJob(params = {}, runtimeOpts = {}) {
     kmByIndex,
     jobDir,
     outputDir,
-    callOptions: { provider: job.provider, modelName, apiKey, mockClient },
+    callOptions: {
+      provider: job.provider,
+      modelName,
+      apiKey,
+      mockClient,
+      mockPlan,
+      quotaWaitConfig,
+      concurrency,
+    },
   });
 
   return {
@@ -611,6 +765,9 @@ function resumeSrtTranslationJob(jobId, overrides = {}, runtimeOpts = {}) {
   const jobsDir = runtimeOpts.jobsDir || DEFAULT_JOBS_DIR;
   const outputDir = runtimeOpts.outputDir || DEFAULT_SRT_KHMER_DIR;
   const mockClient = runtimeOpts.mockClient || null;
+  const mockPlan = runtimeOpts.mockPlan || null;
+  const quotaWaitConfig = runtimeOpts.quotaWaitConfig || null;
+  const concurrency = runtimeOpts.concurrency ?? null;
 
   const cleanJobId = String(jobId || '').trim();
   if (!/^srt_[A-Za-z0-9_-]+$/.test(cleanJobId)) {
@@ -649,6 +806,8 @@ function resumeSrtTranslationJob(jobId, overrides = {}, runtimeOpts = {}) {
     ...cp,
     id: cleanJobId,
     outputFileName: sanitizeOutputFileName(cp.outputFileName || cp.sourceFileName, 'KhmerDrama'),
+    sourceLanguage: cp.sourceLanguage || 'zh',
+    storyProfile: cp.storyProfile ? normalizeStoryProfile(cp.storyProfile, cp.sourceFileName) : null,
     status: 'running',
     stageCode: 'resuming',
     stage: `♻️ កំពុងបន្តបកប្រែពីឃ្លា ${Object.keys(kmByIndex).length}/${cp.totalCues}...`,
@@ -671,6 +830,9 @@ function resumeSrtTranslationJob(jobId, overrides = {}, runtimeOpts = {}) {
       modelName: overrides.modelName || null,
       apiKey: overrides.apiKey || null,
       mockClient,
+      mockPlan,
+      quotaWaitConfig,
+      concurrency,
     },
   });
 

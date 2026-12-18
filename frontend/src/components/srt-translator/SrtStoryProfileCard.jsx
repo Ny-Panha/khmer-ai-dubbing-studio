@@ -9,15 +9,19 @@ const GENRE_LABELS = {
   school_comedy: 'សាលារៀន / កំប្លែង',
   romance: 'ស្នេហា / ប្ដីប្រពន្ធ',
   horror_thriller: 'ភ័យរន្ធត់ / ស៊ើបអង្កេត',
+  modern_drama: 'សម័យទំនើប / ដ្រាម៉ា',
 };
 
-export default function SrtStoryProfileCard({ profile }) {
+export default function SrtStoryProfileCard({ profile, sourceLanguage = 'zh' }) {
   const [expanded, setExpanded] = useState(true);
   if (!profile) return null;
 
+  const isEnglish = sourceLanguage === 'en';
   const cast = Array.isArray(profile.castVoiceSheet) ? profile.castVoiceSheet : [];
   const glossary = Array.isArray(profile.lockedGlossary) ? profile.lockedGlossary : [];
-  const homophones = Array.isArray(profile.asrHomophones) ? profile.asrHomophones : [];
+  const homophones = Array.isArray(profile.asrHomophones) && profile.asrHomophones.length > 0
+    ? profile.asrHomophones
+    : (Array.isArray(profile.nameVariants) ? profile.nameVariants : []);
   const genreLabel = GENRE_LABELS[profile.primaryGenre] || profile.primaryGenre || 'Drama';
 
   return (
@@ -56,15 +60,28 @@ export default function SrtStoryProfileCard({ profile }) {
                 <Users size={12} /> តួអង្គ &amp; ភេទ ({cast.length})
               </div>
               <div className="srt-chip-list">
-                {cast.slice(0, 12).map((c, idx) => (
-                  <span
-                    key={`${c.zhName}-${idx}`}
-                    className={`srt-cast-chip is-${c.gender === 'female' ? 'female' : 'male'}`}
-                    title={`${c.role || ''} — ${c.pronounRule || c.tone || ''}`}
-                  >
-                    {c.zhName} ➜ <strong>{c.pinyinName}</strong> ({c.gender === 'female' ? 'ស្រី' : 'ប្រុស'})
-                  </span>
-                ))}
+                {cast.slice(0, 12).map((c, idx) => {
+                  const srcName = c.sourceName || c.zhName || '';
+                  const dispName = c.displayName || c.pinyinName || srcName;
+                  const showArrow = !isEnglish && srcName && dispName && srcName !== dispName;
+                  return (
+                    <span
+                      key={`${srcName || dispName}-${idx}`}
+                      className={`srt-cast-chip is-${c.gender === 'female' ? 'female' : 'male'}`}
+                      title={`${c.role || ''} — ${c.pronounRule || c.tone || ''}`}
+                    >
+                      {showArrow ? (
+                        <>
+                          {srcName} ➜ <strong>{dispName}</strong> ({c.gender === 'female' ? 'ស្រី' : 'ប្រុស'})
+                        </>
+                      ) : (
+                        <>
+                          <strong>{dispName || srcName}</strong> ({c.gender === 'female' ? 'ស្រី' : 'ប្រុស'})
+                        </>
+                      )}
+                    </span>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -72,14 +89,17 @@ export default function SrtStoryProfileCard({ profile }) {
           {glossary.length > 0 && (
             <div className="srt-chip-section">
               <div className="srt-chip-heading">
-                <Tag size={12} /> Locked Glossary ({glossary.length})
+                <Tag size={12} /> {isEnglish ? 'Locked Glossary (EN ➜ KM)' : 'Locked Glossary'} ({glossary.length})
               </div>
               <div className="srt-chip-list">
-                {glossary.slice(0, 14).map((g, idx) => (
-                  <span key={`${g.zh}-${idx}`} className="srt-glossary-chip">
-                    {g.zh} ➜ {g.km}
-                  </span>
-                ))}
+                {glossary.slice(0, 14).map((g, idx) => {
+                  const srcTerm = g.source || g.zh || '';
+                  return (
+                    <span key={`${srcTerm}-${idx}`} className="srt-glossary-chip">
+                      {srcTerm} ➜ {g.km}
+                    </span>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -87,14 +107,18 @@ export default function SrtStoryProfileCard({ profile }) {
           {homophones.length > 0 && (
             <div className="srt-chip-section">
               <div className="srt-chip-heading">
-                <Wrench size={12} /> កែ ASR Homophones ({homophones.length})
+                <Wrench size={12} /> {isEnglish ? 'ឈ្មោះ / អក្ខរាវិរុទ្ធផ្សេងៗ' : 'កែ ASR Homophones'} ({homophones.length})
               </div>
               <div className="srt-chip-list">
-                {homophones.slice(0, 10).map((h, idx) => (
-                  <span key={`${h.wrongZh}-${idx}`} className="srt-homophone-chip">
-                    {h.wrongZh} ➜ {h.km}
-                  </span>
-                ))}
+                {homophones.slice(0, 10).map((h, idx) => {
+                  const wrong = h.wrongSource || h.wrongZh || '';
+                  const target = h.km || h.correctSource || h.correctZh || '';
+                  return (
+                    <span key={`${wrong}-${idx}`} className="srt-homophone-chip">
+                      {wrong} ➜ {target}
+                    </span>
+                  );
+                })}
               </div>
             </div>
           )}
