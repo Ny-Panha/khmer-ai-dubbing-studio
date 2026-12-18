@@ -30,6 +30,7 @@ const {
   parseStrictJsonResponse,
   callAiJsonWithCascade,
   resetAiCallerState,
+  getAiCallerStateSnapshot,
 } = require('../services/srtTranslator/srtTranslatorAiCaller');
 const { GeminiQuotaTracker } = require('../services/geminiQuotaTracker');
 
@@ -80,7 +81,7 @@ test('sanitizeKhmerCueForTts cleans Pinyin diacritics, Edge TTS rank A, symbols,
   );
 });
 
-test('quality-gate failure is terminal failed and does not write an output SRT', async () => {
+test('quality-gate failure writes output SRT with completed_with_warnings and canResume=true', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srt_quality_gate_'));
   const jobsDir = path.join(tmpRoot, 'jobs');
   const outputDir = path.join(tmpRoot, 'output');
@@ -106,11 +107,15 @@ test('quality-gate failure is terminal failed and does not write an output SRT',
     }, { jobsDir, outputDir, mockClient });
     await donePromise;
     const finalJob = getSrtTranslationJob(job.id, jobsDir);
-    assert.equal(finalJob.status, 'failed');
-    assert.equal(finalJob.stageCode, 'failed');
-    assert.ok(finalJob.progress < 100);
+    assert.equal(finalJob.status, 'completed_with_warnings');
+    assert.equal(finalJob.stageCode, 'completed_with_warnings');
+    assert.equal(finalJob.progress, 100);
     assert.equal(finalJob.verificationReport.passed, false);
-    assert.equal(fs.existsSync(path.join(outputDir, finalJob.outputFileName)), false);
+    assert.equal(finalJob.qualityGateFailed, true);
+    assert.equal(finalJob.canResume, true);
+    assert.deepEqual(finalJob.remainingErrorCues, [1, 2, 3, 4]);
+    assert.deepEqual(finalJob.verificationReport.failedCueIndices, [1, 2, 3, 4]);
+    assert.equal(fs.existsSync(path.join(outputDir, finalJob.outputFileName)), true);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -349,7 +354,7 @@ function buildCleanTranslationsFromPrompt(promptText) {
   let m;
   while ((m = re.exec(String(promptText || ''))) !== null) {
     const idx = m[1];
-    translations[idx] = `ឃ្លាសាកល្បងទី ${idx} និយាយធម្មតា!`;
+    translations[idx] = `ឃ្លាសាកទី ${idx}!`;
   }
   return translations;
 }
@@ -1266,4 +1271,414 @@ test('Q-3) Resumed checkpoint with old conflicting actingStyleNotes cannot overr
     resetAiCallerState();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('B-1) Duration budget (max6ch + HARD MAX) and LIP_SYNC_LONG verifier error', () => {
+  const chunkPrompt = buildChunkTranslatePrompt({
+    storyProfile: { storyTitleKm: 'តេស្ត', primaryGenre: 'modern_drama' },
+    items: [
+      { index: 1, durationSec: 0.4, srcText: '当面戴绿帽子的吗' },
+      { index: 2, durationSec: 2.0, srcText: '你别在这里胡说八道了' },
+    ],
+    sourceLanguage: 'zh',
+  });
+  assert.match(chunkPrompt, /1\|0\.40s\|max6ch\|当面戴绿帽子的吗/);
+  assert.match(chunkPrompt, /2\|2\.00s\|max26ch\|/);
+  assert.match(chunkPrompt, /maxKhmerChars is a HARD MAX/);
+
+  const cues = [
+    { index: 1, start: '00:00:00,000', end: '00:00:00,400', durationSec: 0.4, text: '当面戴绿帽子的吗' },
+    { index: 2, start: '00:00:00,500', end: '00:00:02,500', durationSec: 2.0, text: '你别在这里胡说八道了' },
+  ];
+  const badRes = verifyTranslatedCues(cues, {
+    1: 'នេះគឺជាឃ្លាវែងពេកសម្រាប់ស្លុតសូន្យចុចបួនវិនាទី', // > 20 chars in 0.4s -> LIP_SYNC_LONG error
+    2: 'កុំមកនិយាយផ្តេសផ្តាសនៅទីនេះទៀត!',
+  });
+  assert.equal(badRes.passed, false);
+  assert.ok(badRes.errors.some((e) => e.cue === 1 && e.code === 'LIP_SYNC_LONG'));
+  assert.deepEqual(badRes.failedCueIndices, [1]);
+  assert.equal(badRes.warnings.some((w) => w.cue === 1 && w.code === 'LIP_SYNC_LONG'), false);
+
+  const okRes = verifyTranslatedCues(cues, {
+    1: 'គេក្បត់មុខ?', // 11 chars <= 20
+    2: 'អ្នកកុំមកនិយាយផ្តេសផ្តាសនៅទីនេះទៀតណា!', // <= 57.6 chars in 2.0s
+  });
+  assert.equal(okRes.passed, true);
+  assert.deepEqual(okRes.failedCueIndices, []);
+});
+
+test('B-2/B-3/B-4/B-5) Prompts enforce pronoun direction, no invented pronouns, 14-item idiom glossary, split-sentence rule, and neighbor KM in repair prompt', () => {
+  const sysZh = getDubbingSystemInstruction('zh');
+  const sysEn = getDubbingSystemInstruction('en');
+  const chunkZh = buildChunkTranslatePrompt({
+    storyProfile: { storyTitleKm: 'តេស្ត', primaryGenre: 'modern_drama' },
+    items: [{ index: 1, durationSec: 1.4, srcText: '你的未婚夫都不在乎' }],
+    sourceLanguage: 'zh',
+  });
+  const chunkEn = buildChunkTranslatePrompt({
+    storyProfile: { storyTitleKm: 'Test', primaryGenre: 'modern_drama' },
+    items: [{ index: 1, durationSec: 1.4, srcText: 'Does your fiance not care?' }],
+    sourceLanguage: 'en',
+  });
+
+  // B-2: Pronoun direction + bad/good example
+  for (const txt of [sysZh, sysEn, chunkZh, chunkEn]) {
+    assert.match(txt, /PRONOUN DIRECTION/);
+    assert.match(txt, /ឲ្យខ្ញុំស្រឡាញ់បងមែន\?/);
+  }
+  assert.match(sysZh, /我 = the SPEAKER, 你 = the LISTENER/);
+  assert.match(sysEn, /"I" = the SPEAKER, "you" = the LISTENER/);
+
+  // B-3: No invented បង/អូន/ឯង unless cast sheet locks the pair
+  for (const txt of [sysZh, sysEn, chunkZh, chunkEn]) {
+    assert.match(txt, /NEVER invent .*បង\/អូន\/ឯង/);
+    assert.match(txt, /ខ្ញុំ\/អ្នក\/គាត់\/នាង/);
+  }
+  assert.equal(sysZh.includes('ALWAYS use បង / អូន'), false);
+  assert.equal(sysEn.includes('ALWAYS use បង / អូន'), false);
+  assert.match(sysZh, /only when the cast sheet locks that pair/i);
+
+  // B-4: All 14 idioms in ZH system + chunk reminder
+  const idioms14 = [
+    '戴绿帽子=ត្រូវគេក្បត់',
+    '普信=ជឿជាក់ខ្លួនឯងពេក',
+    '厚颜无耻=មុខក្រាស់',
+    '脑子有毛病=ឆ្កួត',
+    '吃醋=ប្រចណ្ឌ',
+    '心疼=អាណិតឈឺចិត្តជំនួស',
+    '撒娇=ធ្វើឫកគួរឲ្យស្រឡាញ់',
+    '傲娇=រឹងមាត់ទន់ចិត្ត',
+    '绿茶=ស្រីពុតត្បុត',
+    '渣男=ប្រុសក្បត់ចិត្ត',
+    '白莲花=ស្រីធ្វើខ្លួនស្អាតស្អំ',
+    '打脸=ធ្វើឲ្យខ្មាស់មុខ',
+    '逆袭=ត្រឡប់ឈ្នះវិញ',
+    '宠妻=តាមចិត្តប្រពន្ធខ្លាំង',
+  ];
+  for (const entry of idioms14) {
+    assert.ok(sysZh.includes(entry), `sysZh missing idiom ${entry}`);
+    assert.ok(chunkZh.includes(entry), `chunkZh missing idiom ${entry}`);
+  }
+
+  // B-5: Split-sentence rule + repair prompt neighbor KM & durations
+  for (const txt of [sysZh, sysEn, chunkZh, chunkEn]) {
+    assert.match(txt, /1\.4s.*0\.4s/);
+    assert.match(txt, /សូម្បីគូដណ្តឹងនាង \+ គេក្បត់មុខក៏មិនខ្វល់\?/);
+  }
+  const repairPrompt = buildRepairCuesPrompt({
+    storyProfile: { storyTitleKm: 'តេស្ត', primaryGenre: 'modern_drama' },
+    repairItems: [
+      {
+        index: 2,
+        durationSec: 0.4,
+        prevSrc: '你的未婚夫都不在乎',
+        prevKm: 'សូម្បីគូដណ្តឹងនាង',
+        prevDurationSec: 1.4,
+        srcText: '当面戴绿帽子的吗',
+        nextSrc: '快走吧',
+        nextKm: 'ទៅឲ្យលឿនទៅ',
+        nextDurationSec: 1.0,
+        oldKm: 'ដាក់មួកបៃតងនៅមុខគេមែនទេនាងអ្ហា',
+        reasons: ['LIP_SYNC_LONG'],
+      },
+    ],
+    sourceLanguage: 'zh',
+  });
+  assert.match(repairPrompt, /Cue #2 \(0\.40s, HARD MAX 6 Khmer chars\)/);
+  assert.match(repairPrompt, /Prev \(1\.40s\): 你的未婚夫都不在乎/);
+  assert.match(repairPrompt, /Prev KM \(1\.40s\): សូម្បីគូដណ្តឹងនាង/);
+  assert.match(repairPrompt, /Next \(1\.00s\): 快走吧/);
+  assert.match(repairPrompt, /Next KM \(1\.00s\): ទៅឲ្យលឿនទៅ/);
+  assert.match(repairPrompt, /redistribute Khmer words proportional to the cue durations/);
+
+  // Backwards compatibility when optional neighbor KM/duration fields are omitted
+  const legacyRepairPrompt = buildRepairCuesPrompt({
+    storyProfile: { storyTitleKm: 'តេស្ត', primaryGenre: 'modern_drama' },
+    repairItems: [{ index: 1, durationSec: 1.5, srcText: '你好', oldKm: 'hello', reasons: ['DISALLOWED_LATIN'] }],
+    sourceLanguage: 'zh',
+  });
+  assert.match(legacyRepairPrompt, /Cue #1 \(1\.50s, HARD MAX 20 Khmer chars\)/);
+  assert.equal(legacyRepairPrompt.includes('Prev KM'), false);
+});
+
+test('B-6) completed_with_warnings writes .km.srt with remainingErrorCues and resume jumps straight to repair', async () => {
+  resetAiCallerState();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srt-cww-resume-'));
+  const jobsDir = path.join(tmpRoot, 'jobs');
+  const outputDir = path.join(tmpRoot, 'SRT-KHMER');
+
+  try {
+    const firstRunClient = {
+      models: {
+        async generateContent({ contents }) {
+          const text = String(contents || '');
+          if (text.includes('castVoiceSheet')) {
+            return {
+              text: JSON.stringify({
+                storySlugEn: 'WarnResumeDemo',
+                storyTitleKm: 'តេស្ត Resume',
+                primaryGenre: 'modern_drama',
+                summaryKm: 'តេស្ត',
+                actingStyleNotes: 'ធម្មជាតិ',
+                castVoiceSheet: [],
+                lockedGlossary: [],
+                asrHomophones: [],
+              }),
+            };
+          }
+          if (text.includes('REPAIR ONLY THE LISTED CUES')) {
+            // Still fails cue 2 during initial run
+            return { text: JSON.stringify({ translations: { '2': 'bad english leak' } }) };
+          }
+          return {
+            text: JSON.stringify({
+              translations: {
+                '1': 'នាងបើកភ្នែកតែម្ខាងធ្វើអី?',
+                '2': 'bad english leak',
+                '3': 'បើកភ្នែកម្ខាងទៀតមក!',
+                '4': 'លោកស្រី នាងឌឺខ្ញុំហើយ!',
+              },
+            }),
+          };
+        },
+      },
+    };
+
+    const { job, donePromise } = startSrtTranslationJob(
+      {
+        primarySrtContent: SAMPLE_ZH_SRT,
+        primaryFileName: 'warn_resume.zh.srt',
+        provider: 'auto',
+      },
+      { jobsDir, outputDir, mockClient: firstRunClient }
+    );
+    await donePromise;
+
+    const warnJob = getSrtTranslationJob(job.id, jobsDir);
+    assert.equal(warnJob.status, 'completed_with_warnings');
+    assert.equal(warnJob.canResume, true);
+    assert.equal(warnJob.qualityGateFailed, true);
+    assert.deepEqual(warnJob.remainingErrorCues, [2]);
+    assert.deepEqual(warnJob.verificationReport.failedCueIndices, [2]);
+    const outPath = path.join(outputDir, warnJob.outputFileName);
+    assert.equal(fs.existsSync(outPath), true);
+
+    // Resume: must NOT re-run Stage 1 or Stage 2; must jump straight to Stage 3 repair with Prev KM / Next KM
+    const resumePrompts = [];
+    const repairOnlyClient = {
+      models: {
+        async generateContent({ contents }) {
+          const text = String(contents || '');
+          resumePrompts.push(text);
+          assert.equal(text.includes('castVoiceSheet'), false, 'Resume must not re-run Stage 1');
+          assert.equal(text.includes('TRANSLATE EVERY SINGLE CUE BELOW'), false, 'Resume must skip Stage 2 when all cues exist');
+          assert.match(text, /Prev KM/);
+          assert.match(text, /Next KM/);
+          return { text: JSON.stringify({ translations: { '2': 'ឌឺខ្ញុំមែនហ្អេ?!' } }) };
+        },
+      },
+    };
+
+    const resumed = resumeSrtTranslationJob(job.id, {}, { jobsDir, outputDir, mockClient: repairOnlyClient });
+    await resumed.donePromise;
+
+    assert.equal(resumePrompts.length, 1);
+    const fixedJob = getSrtTranslationJob(job.id, jobsDir);
+    assert.equal(fixedJob.status, 'completed');
+    assert.equal(fixedJob.qualityGateFailed, false);
+    assert.deepEqual(fixedJob.remainingErrorCues, []);
+    assert.equal(fixedJob.canResume, false);
+    assert.equal(fixedJob.verificationReport.passed, true);
+    const finalSrt = fs.readFileSync(outPath, 'utf8');
+    assert.match(finalSrt, /ឌឺខ្ញុំមែនហ្អេ\?!/);
+  } finally {
+    resetAiCallerState();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('B-7a) English title leak (General NOT whitelisted from glossary km) and profile scrubbing', async () => {
+  // Real translationQuality.js + verifyTranslatedCues check
+  const cues = [
+    { index: 1, start: '00:00:00,000', end: '00:00:02,000', durationSec: 2.0, text: '将军来了' },
+    { index: 2, start: '00:00:02,100', end: '00:00:04,100', durationSec: 2.0, text: '去樊楼吃饭' },
+  ];
+  const storyProfile = {
+    lockedGlossary: [
+      { zh: '将军', km: 'General' },
+      { zh: '樊楼', km: 'ហាង Fanlou' },
+    ],
+  };
+
+  const leaked = verifyTranslatedCues(
+    cues,
+    { 1: 'General មកដល់ហើយ!', 2: 'ទៅញ៉ាំបាយនៅ ហាង Fanlou។' },
+    { storyProfile, sourceLanguage: 'zh' }
+  );
+  assert.equal(leaked.passed, false);
+  assert.ok(leaked.errors.some((e) => e.cue === 1 && e.code === 'DISALLOWED_LATIN'));
+  assert.deepEqual(leaked.failedCueIndices, [1]);
+
+  const clean = verifyTranslatedCues(
+    cues,
+    { 1: 'លោកមេទ័ពមកដល់ហើយ!', 2: 'ទៅញ៉ាំបាយនៅ ហាង Fanlou។' },
+    { storyProfile, sourceLanguage: 'zh' }
+  );
+  assert.equal(clean.passed, true);
+
+  // Profile scrubbing on fresh Stage 1 output
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srt-scrub-profile-'));
+  const jobsDir = path.join(tmpRoot, 'jobs');
+  const outputDir = path.join(tmpRoot, 'SRT-KHMER');
+  try {
+    const mockClient = {
+      models: {
+        async generateContent({ contents }) {
+          const text = String(contents || '');
+          if (text.includes('castVoiceSheet')) {
+            return {
+              text: JSON.stringify({
+                storySlugEn: 'ScrubTest',
+                storyTitleKm: 'តេស្ត',
+                primaryGenre: 'historical',
+                summaryKm: 'តេស្ត',
+                actingStyleNotes: "Use harsh pronouns and vulgar swearing, អញ/អ្ហែង ចុយ, General's daughter",
+                castVoiceSheet: [
+                  {
+                    zhName: '杜英蓉',
+                    pinyinName: 'Du Yingrong',
+                    gender: 'female',
+                    role: "General's daughter",
+                    tone: 'Sharp, no vulgar swearing',
+                    pronounRule: 'Uses អញ and អ្ហែង with bullies',
+                  },
+                ],
+                lockedGlossary: [],
+                asrHomophones: [],
+              }),
+            };
+          }
+          return {
+            text: JSON.stringify({
+              translations: {
+                '1': 'Du Yingrong បើកភ្នែកធ្វើអី?',
+                '2': 'ឌឺខ្ញុំមែនហ្អេ?!',
+                '3': 'បើកភ្នែកម្ខាងទៀតមក!',
+                '4': 'លោកស្រី នាងឌឺខ្ញុំហើយ!',
+              },
+            }),
+          };
+        },
+      },
+    };
+    const { job, donePromise } = startSrtTranslationJob(
+      { primarySrtContent: SAMPLE_ZH_SRT, primaryFileName: 'scrub.zh.srt', provider: 'auto' },
+      { jobsDir, outputDir, mockClient }
+    );
+    await donePromise;
+    const done = getSrtTranslationJob(job.id, jobsDir);
+    const notes = done.storyProfile.actingStyleNotes;
+    const cast0 = done.storyProfile.castVoiceSheet[0];
+    assert.equal(/អញ|អ្ហែង|ចុយ|vulgar swearing|harsh pronouns|\bGeneral\b|\bdaughter\b/i.test(notes), false, `Unscrubbed notes: ${notes}`);
+    assert.match(notes, /neutral pronouns/);
+    assert.match(notes, /viewer-friendly tone/);
+    assert.match(notes, /មេទ័ព/);
+    assert.match(notes, /កូនស្រី/);
+    assert.equal(/\bGeneral\b|\bdaughter\b/i.test(cast0.role), false, `Unscrubbed role: ${cast0.role}`);
+    assert.match(cast0.role, /មេទ័ព/);
+    assert.match(cast0.role, /កូនស្រី/);
+    assert.equal(/អញ|អ្ហែង/.test(cast0.pronounRule), false, `Unscrubbed pronounRule: ${cast0.pronounRule}`);
+    assert.match(cast0.pronounRule, /ខ្ញុំ/);
+    assert.match(cast0.pronounRule, /អ្នក/);
+  } finally {
+    resetAiCallerState();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('B-7b) 503/504/ETIMEDOUT/JSON-body error detection (1 attempt per model) and 900s non-daily cooldown cap', async () => {
+  const errorFactories = [
+    () => Object.assign(new Error('Service unavailable'), { code: 503 }),
+    () => {
+      const cause = Object.assign(new Error('Gateway timeout'), { status: 504 });
+      return Object.assign(new Error('Upstream failed'), { cause });
+    },
+    () => new Error('{"error":{"code":503,"message":"Model overloaded"}}'),
+    () => Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+    () => new Error('{"error":{"code":429,"message":"Rate limited"}}'),
+  ];
+
+  for (const makeErr of errorFactories) {
+    resetAiCallerState();
+    const callsByModel = { 'model-fail': 0, 'model-ok': 0 };
+    const client = {
+      models: {
+        async generateContent({ model }) {
+          callsByModel[model] = (callsByModel[model] || 0) + 1;
+          if (model === 'model-fail') throw makeErr();
+          return { text: JSON.stringify({ ok: true }) };
+        },
+      },
+    };
+    const res = await callAiJsonWithCascade({
+      prompt: 'test',
+      mockPlan: [{ provider: 'gemini', client, models: ['model-fail', 'model-ok'] }],
+    });
+    assert.equal(res.model, 'model-ok');
+    assert.equal(callsByModel['model-fail'], 1, 'Failing model must get exactly 1 attempt before cooldown');
+    assert.equal(callsByModel['model-ok'], 1);
+    const snap = getAiCallerStateSnapshot();
+    const cooled = snap.modelCooldowns['gemini:model-fail'];
+    assert.ok(cooled && cooled.until > Date.now(), 'Failing model must be recorded in modelCooldowns');
+  }
+
+  // Cooldown cap: non-daily retryAfterSec=7200 capped at 900s
+  resetAiCallerState();
+  const capClient = {
+    models: {
+      async generateContent({ model }) {
+        if (model === 'model-capped') {
+          const err = new Error('429 Too Many Requests');
+          err.status = 429;
+          err.retryAfterSec = 7200;
+          throw err;
+        }
+        return { text: JSON.stringify({ ok: true }) };
+      },
+    },
+  };
+  await callAiJsonWithCascade({
+    prompt: 'test',
+    mockPlan: [{ provider: 'gemini', client: capClient, models: ['model-capped', 'model-ok'] }],
+  });
+  const capEntry = getAiCallerStateSnapshot().modelCooldowns['gemini:model-capped'];
+  assert.ok(capEntry, 'Expected cooldown entry for model-capped');
+  assert.equal(capEntry.retryAfterSec, 900);
+  assert.equal(capEntry.isDaily, false);
+
+  // Daily-exhausted cooldown is NOT capped at 900s
+  resetAiCallerState();
+  const dailyClient = {
+    models: {
+      async generateContent({ model }) {
+        if (model === 'model-daily') {
+          const err = new Error('429 Daily RPD exhausted');
+          err.status = 429;
+          err.allKeysDailyExhausted = true;
+          err.retryAfterSec = 7200;
+          throw err;
+        }
+        return { text: JSON.stringify({ ok: true }) };
+      },
+    },
+  };
+  await callAiJsonWithCascade({
+    prompt: 'test',
+    mockPlan: [{ provider: 'gemini', client: dailyClient, models: ['model-daily', 'model-ok'] }],
+  });
+  const dailyEntry = getAiCallerStateSnapshot().modelCooldowns['gemini:model-daily'];
+  assert.ok(dailyEntry, 'Expected cooldown entry for model-daily');
+  assert.ok(dailyEntry.retryAfterSec > 900 && dailyEntry.retryAfterSec >= 3600, `Expected daily cooldown > 900s, got ${dailyEntry.retryAfterSec}`);
+  assert.equal(dailyEntry.isDaily, true);
+  resetAiCallerState();
 });

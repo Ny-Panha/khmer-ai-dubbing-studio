@@ -169,26 +169,59 @@ function isAbortError(err, signal) {
   return Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR');
 }
 
+function collectErrorSignals(err) {
+  const statuses = [];
+  const codes = [];
+  const names = [];
+  const messages = [];
+  let cur = err;
+  for (let depth = 0; cur && depth < 5; depth++) {
+    const status = Number(cur?.status || cur?.statusCode || 0);
+    if (status) statuses.push(status);
+    if (cur?.code !== undefined && cur?.code !== null && cur?.code !== '') codes.push(cur.code);
+    if (cur?.name) names.push(String(cur.name));
+    if (cur?.message) messages.push(String(cur.message));
+    cur = cur?.cause;
+  }
+  const message = messages.join(' | ');
+  // JSON error bodies often carry the code only inside the message: {"code":503}
+  const jsonCodeMatch = message.match(/"code"\s*:\s*(429|503|504)\b/);
+  if (jsonCodeMatch) statuses.push(Number(jsonCodeMatch[1]));
+  for (const code of codes) {
+    const numeric = Number(code);
+    if (numeric === 429 || numeric === 503 || numeric === 504) statuses.push(numeric);
+  }
+  return { statuses, codes: codes.map((c) => String(c)), names, message: message.toLowerCase() };
+}
+
 function isRateLimitOrQuotaStatus(err) {
   if (!err) return false;
-  const status = Number(err?.status || err?.statusCode || 0);
   if (
-    status === 429 ||
     err?.code === 'QUOTA_EXHAUSTED_COOLDOWN' ||
     err?.skippedByCooldown === true ||
     err?.allKeysDailyExhausted === true
   ) {
     return true;
   }
-  const msg = String(err?.message || '').toLowerCase();
-  return /429|resource_exhausted|quota|rate limit|too many requests/.test(msg);
+  const sig = collectErrorSignals(err);
+  if (sig.statuses.includes(429)) return true;
+  return /\b429\b|resource_exhausted|quota|rate limit|too many requests/.test(sig.message);
 }
 
 function isOverloadOrTimeoutStatus(err) {
   if (!err) return false;
-  const status = Number(err?.status || err?.statusCode || 0);
-  if (status === 503 || status === 504) return true;
-  return isModelOverloadOrUnavailable(err);
+  const sig = collectErrorSignals(err);
+  if (sig.statuses.includes(503) || sig.statuses.includes(504)) return true;
+  if (sig.codes.some((c) => /^(ETIMEDOUT|ESOCKETTIMEDOUT|ECONNABORTED|DEADLINE_EXCEEDED|UNAVAILABLE)$/i.test(c))) return true;
+  if (sig.names.some((n) => /^(TimeoutError|DeadlineExceededError)$/i.test(n))) return true;
+  if (/\b503\b|\b504\b|etimedout|timed out|timeout|deadline|high demand|unavailable|overloaded|gateway timeout|service unavailable/.test(sig.message)) {
+    return true;
+  }
+  try {
+    return Boolean(isModelOverloadOrUnavailable(err));
+  } catch (_) {
+    return false;
+  }
 }
 
 function isCooldownFailure(err) {
@@ -197,20 +230,23 @@ function isCooldownFailure(err) {
 
 function isSecondAttemptAllowed(err) {
   if (!err || isCooldownFailure(err)) return false;
-  const status = Number(err?.status || err?.statusCode || 0);
-  if (status === 500 || status === 502) return true;
+  const sig = collectErrorSignals(err);
+  if (sig.statuses.includes(500) || sig.statuses.includes(502)) return true;
   const msg = String(err?.message || '').toLowerCase();
   return /not valid json|empty response|econnreset|fetch failed|socket hang up|network/.test(msg);
 }
 
+const MAX_NON_DAILY_COOLDOWN_SEC = 900;
+
 function extractCooldownSec(err) {
-  const fromRetryAfter = Number(err?.retryAfterSec);
+  const cap = (sec) => (err?.allKeysDailyExhausted ? Math.ceil(sec) : Math.min(MAX_NON_DAILY_COOLDOWN_SEC, Math.ceil(sec)));
+  const fromRetryAfter = Number(err?.retryAfterSec ?? err?.cause?.retryAfterSec);
   if (Number.isFinite(fromRetryAfter) && fromRetryAfter > 0) {
-    return Math.ceil(fromRetryAfter);
+    return cap(fromRetryAfter);
   }
-  const fromMinCooldown = Number(err?.minCooldownSec);
+  const fromMinCooldown = Number(err?.minCooldownSec ?? err?.cause?.minCooldownSec);
   if (Number.isFinite(fromMinCooldown) && fromMinCooldown > 0) {
-    return Math.ceil(fromMinCooldown);
+    return cap(fromMinCooldown);
   }
   return isOverloadOrTimeoutStatus(err) ? DEFAULT_OVERLOAD_COOLDOWN_SEC : DEFAULT_RPM_COOLDOWN_SEC;
 }

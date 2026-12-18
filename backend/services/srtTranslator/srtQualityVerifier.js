@@ -32,7 +32,8 @@ const ENGLISH_COMMON_NON_NAME_WORDS = new Set([
   'all', 'one', 'two', 'three', 'four', 'five', 'some', 'many', 'much', 'more', 'most', 'very', 'every', 'each', 'both', 'few',
   'get', 'got', 'go', 'going', 'gone', 'know', 'think', 'want', 'need', 'take', 'make', 'see', 'say', 'said', 'tell', 'told',
   'man', 'men', 'woman', 'women', 'boy', 'girl', 'kid', 'kids', 'people', 'person', 'time', 'day', 'night', 'today', 'tomorrow', 'yesterday', 'tonight',
-  'sir', 'madam', 'ma', 'mr', 'mrs', 'ms', 'miss', 'dr', 'doctor', 'professor', 'captain', 'detective', 'officer', 'agent', 'chief', 'king', 'queen', 'prince', 'princess', 'lord', 'lady',
+  'sir', 'madam', 'ma', 'mr', 'mrs', 'ms', 'miss', 'mister', 'dr', 'doctor', 'professor', 'captain', 'detective', 'officer', 'agent', 'chief', 'king', 'queen', 'prince', 'princess', 'lord', 'lady',
+  'general', 'master', 'president', 'chairman', 'young', 'elder', 'duke', 'emperor', 'empress', 'minister', 'secretary', 'manager', 'director', 'boss', 'madame', 'dame', 'sire', 'majesty', 'highness',
   'god', 'oh', 'ah', 'uh', 'um', 'hmm', 'whoa', 'wow', 'yeah', 'yep', 'nope', 'huh',
 ]);
 const THAI_LAO_RE = /[\u0E00-\u0E7F\u0E80-\u0EFF]/u;
@@ -228,8 +229,16 @@ function extractAllowedNamesFromProfile(storyProfile = null) {
   }
   for (const g of Array.isArray(storyProfile.lockedGlossary) ? storyProfile.lockedGlossary : []) {
     if (!g) continue;
-    for (const v of [g.source, g.zh, g.km]) {
+    for (const v of [g.source, g.zh]) {
       if (v && typeof v === 'string') names.push(v);
+    }
+    // Glossary km is Khmer text; never whitelist it as allowed Latin when it
+    // contains a common English / title word (e.g. km="General") — that would
+    // let an English title leak into Khmer cues without being flagged.
+    if (g.km && typeof g.km === 'string') {
+      const latinTokens = g.km.match(/[A-Za-z]{2,}/g) || [];
+      const hasCommonWord = latinTokens.some((tok) => ENGLISH_COMMON_NON_NAME_WORDS.has(tok.toLowerCase()));
+      if (!hasCommonWord) names.push(g.km);
     }
   }
   return names;
@@ -286,6 +295,19 @@ function checkSingleCueErrors(text, srcText, expectedNum, verifyContext = {}) {
   return errs;
 }
 
+function checkLipSyncOverflowError(text, durationSec, expectedNum) {
+  if (!text || !Number.isFinite(durationSec) || durationSec <= 0) return null;
+  const hardLimit = Math.max(20, durationSec * 16 * 1.8);
+  if (text.length > hardLimit) {
+    return {
+      cue: expectedNum,
+      code: 'LIP_SYNC_LONG',
+      detail: `${text.length} chars in ${durationSec.toFixed(2)}s exceeds hard limit ~${Math.floor(hardLimit)} chars — shorten to fit cue duration`,
+    };
+  }
+  return null;
+}
+
 function checkSingleCueWarnings(text, durationSec, expectedNum) {
   const warns = [];
   if (!text) return warns;
@@ -295,7 +317,7 @@ function checkSingleCueWarnings(text, durationSec, expectedNum) {
   if (Number.isFinite(durationSec) && durationSec > 0) {
     const safeDur = Math.max(0.4, Math.min(4.5, durationSec));
     const budgetChars = Math.min(82, Math.max(8, Math.round(safeDur * 16)));
-    if (text.length > Math.max(budgetChars + 14, 82)) {
+    if (text.length > Math.max(budgetChars + 14, 82) && !checkLipSyncOverflowError(text, durationSec, expectedNum)) {
       warns.push({
         cue: expectedNum,
         code: 'LIP_SYNC_LONG',
@@ -329,6 +351,11 @@ function verifyTranslatedCues(srcCues = [], kmByIndex = {}, options = {}) {
     const cueErrs = checkSingleCueErrors(text, src.text || '', expectedNum, verifyContext);
     if (cueErrs.length > 0) {
       errors.push(...cueErrs);
+      failedCueIndices.add(expectedNum);
+    }
+    const lipSyncErr = checkLipSyncOverflowError(text, src.durationSec, expectedNum);
+    if (lipSyncErr && String(src.text || '').trim()) {
+      errors.push(lipSyncErr);
       failedCueIndices.add(expectedNum);
     }
     const cueWarns = checkSingleCueWarnings(text, src.durationSec, expectedNum);

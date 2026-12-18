@@ -104,10 +104,17 @@ function buildPublicJobSnapshot(job) {
     storyProfile: job.storyProfile || null,
     verificationReport: job.verificationReport || null,
     canResume: Boolean(
-      (job.status === 'cancelled' || job.status === 'failed' || job.status === 'paused_quota') &&
       job.totalCues > 0 &&
-      (job.completedCues < job.totalCues || job.status === 'paused_quota')
+      (
+        job.status === 'completed_with_warnings' ||
+        (
+          (job.status === 'cancelled' || job.status === 'failed' || job.status === 'paused_quota') &&
+          (job.completedCues < job.totalCues || job.status === 'paused_quota' || job.qualityGateFailed === true)
+        )
+      )
     ),
+    qualityGateFailed: Boolean(job.qualityGateFailed),
+    remainingErrorCues: Array.isArray(job.remainingErrorCues) ? [...job.remainingErrorCues] : [],
     error: job.error || null,
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
@@ -123,7 +130,73 @@ function extractTranslationMap(parsed) {
   return parsed;
 }
 
-function normalizeStoryProfile(raw, fallbackSlug) {
+const HARSH_PRONOUN_REPLACEMENTS = [
+  [/អ្ហែង/g, 'អ្នក'],
+  [/ហែង/g, 'អ្នក'],
+  [/ង៉ែង/g, 'អ្នក'],
+  [/អញ/g, 'ខ្ញុំ'],
+];
+const VULGAR_TOKENS = ['ចុយ', 'ក្តួយ', 'ក្ត', 'ក្ដ', 'មីក្ត', 'អាក្ត', 'សំផឹង'];
+const ENGLISH_TITLE_REPLACEMENTS = [
+  [/\bYoung Master\b/gi, 'លោកប្រុស'],
+  [/\bTransmigrated\b/gi, 'ឆ្លងភព'],
+  [/\bProtagonist\b/gi, 'តួឯក'],
+  [/\bGeneral\b/gi, 'មេទ័ព'],
+  [/\bPresident\b/gi, 'លោកប្រធាន'],
+  [/\bChairman\b/gi, 'លោកប្រធាន'],
+  [/\bMaster\b/gi, 'លោកប្រុស'],
+  [/\bMiss\b/gi, 'អ្នកនាង'],
+  [/\bMadam\b/gi, 'លោកស្រី'],
+  [/\bLady\b/gi, 'លោកស្រី'],
+  [/\bLord\b/gi, 'លោក'],
+  [/\bPrince\b/gi, 'ព្រះអង្គម្ចាស់'],
+  [/\bPrincess\b/gi, 'ព្រះនាង'],
+  [/\bKing\b/gi, 'ព្រះមហាក្សត្រ'],
+  [/\bQueen\b/gi, 'ព្រះមហាក្សត្រី'],
+  [/\bDuke\b/gi, 'លោកអភិជន'],
+  [/\bElder\b/gi, 'ចាស់ទុំ'],
+  [/\bMister\b/gi, 'លោក'],
+  [/\bMrs\.?\b/gi, 'លោកស្រី'],
+  [/\bMr\.?\b/gi, 'លោក'],
+  [/\bDoctor\b/gi, 'គ្រូពេទ្យ'],
+  [/\bTeacher\b/gi, 'គ្រូ'],
+  [/\bProfessor\b/gi, 'សាស្ត្រាចារ្យ'],
+  [/\bCaptain\b/gi, 'ប្រធានក្រុម'],
+  [/\bDetective\b/gi, 'អធិការ'],
+  [/\bOfficer\b/gi, 'មន្ត្រី'],
+  [/\bChief\b/gi, 'ប្រធាន'],
+  [/\bdaughter\b/gi, 'កូនស្រី'],
+  [/\bson\b/gi, 'កូនប្រុស'],
+  [/\bwife\b/gi, 'ប្រពន្ធ'],
+  [/\bhusband\b/gi, 'ប្តី'],
+  [/\bmother\b/gi, 'ម៉ាក់'],
+  [/\bfather\b/gi, 'ប៉ា'],
+  [/\bsister\b/gi, 'បងស្រី'],
+  [/\bbrother\b/gi, 'បងប្រុស'],
+];
+
+function scrubProfileNoteText(rawText, sourceLanguage = 'zh') {
+  let out = String(rawText || '');
+  if (!out) return out;
+  for (const [re, replacement] of HARSH_PRONOUN_REPLACEMENTS) {
+    out = out.replace(re, replacement);
+  }
+  for (const token of VULGAR_TOKENS) {
+    out = out.split(token).join('');
+  }
+  out = out
+    .replace(/vulgar swearing/gi, 'viewer-friendly tone')
+    .replace(/harsh pronouns/gi, 'neutral pronouns');
+  if (sourceLanguage !== 'en') {
+    out = out.replace(/([A-Za-z])'s\b/g, '$1');
+    for (const [re, replacement] of ENGLISH_TITLE_REPLACEMENTS) {
+      out = out.replace(re, replacement);
+    }
+  }
+  return out.replace(/\s{2,}/g, ' ').trim();
+}
+
+function normalizeStoryProfile(raw, fallbackSlug, sourceLanguage = 'zh') {
   const obj = raw && typeof raw === 'object' ? raw : {};
   const slug = String(obj.storySlugEn || fallbackSlug || 'KhmerDrama')
     .replace(/[^A-Za-z0-9_-]/g, '')
@@ -139,6 +212,9 @@ function normalizeStoryProfile(raw, fallbackSlug) {
           displayName,
           zhName: String(item.zhName || sourceName).trim(),
           pinyinName: String(item.pinyinName || displayName).trim(),
+          role: scrubProfileNoteText(item.role, sourceLanguage),
+          tone: scrubProfileNoteText(item.tone, sourceLanguage),
+          pronounRule: scrubProfileNoteText(item.pronounRule, sourceLanguage),
         };
       })
     : [];
@@ -176,7 +252,7 @@ function normalizeStoryProfile(raw, fallbackSlug) {
     primaryGenre: String(obj.primaryGenre || 'drama').trim(),
     secondaryGenre: String(obj.secondaryGenre || '').trim(),
     summaryKm: String(obj.summaryKm || '').trim(),
-    actingStyleNotes: String(obj.actingStyleNotes || '').trim(),
+    actingStyleNotes: scrubProfileNoteText(obj.actingStyleNotes, sourceLanguage),
     castVoiceSheet,
     lockedGlossary,
     asrHomophones,
@@ -315,8 +391,12 @@ async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions,
           index: idx,
           durationSec: src?.durationSec || 1.5,
           prevSrc: srcCues[idx - 2]?.text || '',
+          prevKm: kmByIndex[String(idx - 1)] || '',
+          prevDurationSec: srcCues[idx - 2]?.durationSec || null,
           srcText: src?.text || '',
           nextSrc: srcCues[idx]?.text || '',
+          nextKm: kmByIndex[String(idx + 1)] || '',
+          nextDurationSec: srcCues[idx]?.durationSec || null,
           oldKm: kmByIndex[String(idx)] || '',
           reasons,
         };
@@ -402,7 +482,7 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
 
       job.usedProvider = profileRes.provider;
       job.usedModel = profileRes.model;
-      job.storyProfile = normalizeStoryProfile(profileRes.data, job.sourceFileName);
+      job.storyProfile = normalizeStoryProfile(profileRes.data, job.sourceFileName, job.sourceLanguage || 'zh');
       if (!job.explicitOutputName && job.storyProfile.storySlugEn) {
         job.outputFileName = sanitizeOutputFileName(job.storyProfile.storySlugEn, 'KhmerDrama');
       }
@@ -573,16 +653,17 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
       cleanCues: report.cleanCues,
       errorCount: report.errorCount,
       warningCount: report.warningCount,
+      failedCueIndices: report.failedCueIndices,
       sampleErrors: report.errors.slice(0, 15),
       sampleWarnings: report.warnings.slice(0, 15),
     };
-
+    job.qualityGateFailed = !report.passed;
+    job.remainingErrorCues = report.passed ? [] : [...report.failedCueIndices];
     if (!report.passed) {
-      const qualityError = new Error(
-        `SRT quality verification failed: ${report.errorCount} errors across ${report.totalCues} cues`
+      appendJobLog(
+        job,
+        `⚠️ Quality gate នៅសល់ ${report.errorCount} errors (${report.failedCueIndices.length} ឃ្លា: ${report.failedCueIndices.slice(0, 20).join(', ')}) — នៅតែរក្សាទុក file .km.srt ហើយអាចចុច បន្ត ដើម្បី repair តែឃ្លាដែលនៅសល់`
       );
-      qualityError.code = 'SRT_QUALITY_GATE_FAILED';
-      throw qualityError;
     }
 
     // ── STAGE 4: Write Clean UTF-8 (No BOM) LF .km.srt to SRT-KHMER/ ──
@@ -593,8 +674,8 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
     fs.writeFileSync(tmpOut, srtContent, { encoding: 'utf8' });
     fs.renameSync(tmpOut, outPath);
 
-    job.status = 'completed';
-    job.stageCode = 'completed';
+    job.status = report.passed ? 'completed' : 'completed_with_warnings';
+    job.stageCode = job.status;
     job.progress = 100;
     job.completedCues = srcCues.length;
     job.stage = report.passed
@@ -817,7 +898,7 @@ function resumeSrtTranslationJob(jobId, overrides = {}, runtimeOpts = {}) {
     id: cleanJobId,
     outputFileName: sanitizeOutputFileName(cp.outputFileName || cp.sourceFileName, 'KhmerDrama'),
     sourceLanguage: cp.sourceLanguage || 'zh',
-    storyProfile: cp.storyProfile ? normalizeStoryProfile(cp.storyProfile, cp.sourceFileName) : null,
+    storyProfile: cp.storyProfile ? normalizeStoryProfile(cp.storyProfile, cp.sourceFileName, cp.sourceLanguage || 'zh') : null,
     status: 'running',
     stageCode: 'resuming',
     stage: `♻️ កំពុងបន្តបកប្រែពីឃ្លា ${Object.keys(kmByIndex).length}/${cp.totalCues}...`,
