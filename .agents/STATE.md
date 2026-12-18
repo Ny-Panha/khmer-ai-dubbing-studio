@@ -6,6 +6,15 @@
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
 ## Last Session
+- **Tool:** RayuCode CLI
+- **Timestamp:** 2026-12-18 22:20 (UTC+7)
+- **Branch:** fix/rayu-batch-queue-performance (pushed, NOT merged to main)
+- **Summary:** Batch queue performance (150 EP) fix: viewport-gated card mounting (BatchEpisodeCardVirtualItem + usePerformanceVisibility), idle/hidden mirror polling gated by visibility, React.memo + useMemo/useCallback in BatchEpisodeCard, stable callbacks in BatchQueueSection. Follow-up commit d432ff0 hoisted two conditional useMemo hooks (storedFitPctText, demucsQueueInfo) out of showStage3/showStage4 IIFEs (Rules of Hooks violation in 2f0bcfa).
+- **Verification:** check:all PASS (core offline tests 212 pass / 0 fail), frontend Vite build PASS. NOT measured: before/after DOM nodes, re-renders per click, long tasks (no browser profiling done). Manual UI flows NOT TESTED.
+- **Active Environment:** none started by this session.
+- **Next Steps:** Profile Batch page with 150 EPs in React DevTools/Performance; manually test select/deselect/all, filters, Script Full/Fast, Export Studio, open EP in Studio; then decide on merge.
+
+### Previous Entry (2026-12-18 19:48)
 - **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-18 19:48 (UTC+7)
 - **Summary:** Completed full removal of all purple pronoun/relationship pills (`→ ... · ...`), Relationship Matrix UI, and automatic per-segment relationship tagging (plus EP 1–4 text-edit persistence & 502 `VOICE_MISMATCH` fixes):
