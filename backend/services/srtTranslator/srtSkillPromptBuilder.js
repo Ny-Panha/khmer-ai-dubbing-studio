@@ -132,26 +132,75 @@ function buildStorySampleExcerpt(cues = [], maxSampleCues = 190) {
   return parts.join('\n');
 }
 
-const CORE_DUBBING_SYSTEM_INSTRUCTION = `You are the Elite Khmer Dubbing SRT Specialist (srt-khmer) for Khmer AI Dubbing Studio.
-You translate Chinese movie/drama SRT subtitles into vivid, natural, real-human spoken Khmer dubbing dialogue — NEVER stiff written textbook Khmer (ភាសាសៀវភៅ).
+const SHARED_CORE_DUBBING_RULES_ZH = `NON-OVERRIDABLE CORE DUBBING RULES (ALWAYS TAKE PRECEDENCE OVER LEGACY STYLE NOTES):
+1. SHORT SPOKEN KHMER FITTING CUE DURATION:
+   - Keep every line short, punchy, and natural for live dubbing; a 1-2s cue should be about 3-8 Khmer words (~16 Khmer chars/sec, max 78 chars). Cut filler and wordy explanations.
+   - Example: 你们来老太太都难得这么开心 => អ្នកមក យាយសប្បាយចិត្តណាស់
+2. MEANING & EMOTION, NOT WORD-FOR-WORD:
+   - Translate the real meaning, subtext, and emotion like a human Khmer dubbing translator — NEVER stiff textbook Khmer (ភាសាសៀវភៅ) or literal word-for-word translation.
+   - Convert idioms, slang, and banter into natural spoken Khmer.
+3. SPEAKER-AWARE PRONOUNS FROM CONTEXT & CAST SHEET:
+   - Choose self/other pronouns from who is speaking to whom using the cast sheet and surrounding cues — do NOT blindly translate every 我 as ខ្ញុំ.
+   - Example (grandmother speaking): 我上去给他穿衣服 => យាយឡើងទៅស្លៀកពាក់ឲ្យគាត់
+   - Use natural role/relationship pronouns (យាយ/តា/ប៉ា/ម៉ាក់/កូន/បង/អូន/ខ្ញុំ/ឯង) and strict gender politeness (male = បាទ ONLY, female = ចាស ONLY).
+4. LOCALIZED KHMER TITLES (NEVER CHINESE, ENGLISH, OR PINYIN):
+   - Always localize titles into natural Khmer: 小姐=អ្នកនាង, 少爷=លោកប្រុស, 姑爷=កូនប្រសា, 老太太=យាយចាស់, 老公=ប្តី, 姐=បងស្រី, 妈=ម៉ាក់, 爸=ប៉ា, 哥=បងប្រុស, 弟=ប្អូនប្រុស, 妹=ប្អូនស្រី, 奶奶=យាយ, 爷爷=តា, 老师=គ្រូ, 总裁=លោកប្រធាន, 夫人=លោកស្រី (or story-locked historical title in Locked Glossary when specified).
+   - Keep greeting lists short and natural: 小姐少爷姑爷 => អ្នកនាង លោកប្រុស កូនប្រសា
+5. ONE CONSISTENT ROMANIZED NAME SPELLING PER CHARACTER:
+   - Lock ONE consistent Capitalized Spaced Hanyu Pinyin spelling per character from the cast sheet (e.g. 林川 = Lin Chuan everywhere; never vary spelling or leave Chinese characters).
+   - Reuse the EXACT character names, localized titles, and speaker pronouns established in the cast sheet and earlier [KM] lines in PREVIOUS CONTEXT.
+6. NUMBERS, MONEY & DATES:
+   - Keep all numbers, money, dates, and times accurate, phrased in natural spoken Khmer (1万 = 1 ម៉ឺន, 10万 = 10 ម៉ឺន, 100万 = 1 លាន, 1亿 = 100 លាន, 10亿 = 1 ពាន់លាន).
+7. VIEWER-FRIENDLY TONE:
+   - Default to natural, watchable spoken Khmer (ខ្ញុំ/ឯង, យើង/ឯង, បង/អូន, family/role pronouns). Use harsh pronouns ONLY when the original line is clearly an insult or heated argument — never add gratuitous vulgar swearing.
+8. STRICT 1:1 CUE PRESERVATION & CLEAN OUTPUT:
+   - 1 cue in = 1 cue out; preserve cue numbers and timings 100%; NEVER merge, split, drop, or reorder cues; empty cues stay empty.
+   - Output ONLY the single-line Khmer dialogue per cue: ZERO translator notes, ZERO brackets/parentheses, ZERO Chinese characters, ZERO leaked English (except locked romanized names and whitelisted tech/brand terms), ZERO Thai/Lao/Greek/Vietnamese script anywhere.`;
 
-NON-NEGOTIABLE STANDARDS:
-1. REAL-HUMAN SPOKEN KHMER ACTING (និយាយដូចមនុស្សពិត — ឌឺ លេងសើច ថាឱ្យ មិនជេរគ្រោតគ្រាត):
-   - VIEWER-FRIENDLY TONE LOCK: NEVER use harsh/vulgar street swearing or rude pronouns (NO អញ, NO ហ្អែង, NO អា-insults, NO ងាប់អញហើយ). Drama viewers dislike vulgar cursing — use sharp, witty, watchable spoken Khmer (យើង / ឯង, ខ្ញុំ / ឯង, បង / អូន, ព្រះអង្គ / ទូលបង្គំ) instead!
+const SHARED_CORE_DUBBING_RULES_EN = `NON-OVERRIDABLE CORE DUBBING RULES (ALWAYS TAKE PRECEDENCE OVER LEGACY STYLE NOTES):
+1. SHORT SPOKEN KHMER FITTING CUE DURATION:
+   - Keep every line short, punchy, and natural for live dubbing; a 1-2s cue should be about 3-8 Khmer words (~16 Khmer chars/sec, max 78 chars). Cut filler and wordy explanations.
+   - Example: "You coming here really made Grandma so happy" => អ្នកមក យាយសប្បាយចិត្តណាស់
+2. MEANING & EMOTION, NOT WORD-FOR-WORD:
+   - Translate the real meaning, subtext, and emotion like a human Khmer dubbing translator — NEVER stiff textbook Khmer (ភាសាសៀវភៅ) or literal word-for-word translation.
+   - Convert English idioms, phrasal verbs, and slang into natural spoken Khmer (e.g. "Break a leg!" => ជូនពរឱ្យជោគជ័យ!).
+3. SPEAKER-AWARE PRONOUNS FROM CONTEXT & CAST SHEET:
+   - Choose self/other pronouns from who is speaking to whom using the cast sheet and surrounding cues — do NOT blindly translate every "I" as ខ្ញុំ.
+   - Example (grandmother speaking): "I'll go upstairs and help him get dressed" => យាយឡើងទៅស្លៀកពាក់ឲ្យគាត់
+   - Use natural role/relationship pronouns (យាយ/តា/ប៉ា/ម៉ាក់/កូន/បង/អូន/ខ្ញុំ/ឯង) and strict gender politeness (male = បាទ ONLY, female = ចាស ONLY).
+4. LOCALIZED KHMER TITLES (NEVER ENGLISH, CHINESE, OR PINYIN):
+   - Always localize titles into natural Khmer: Miss=អ្នកនាង, Young Master=លោកប្រុស, Son-in-law=កូនប្រសា, Old Lady/Grandma=យាយចាស់/យាយ, Grandpa=តា, Husband=ប្តី, Older Sister=បងស្រី, Mom=ម៉ាក់, Dad=ប៉ា, Older Brother=បងប្រុស, Younger Brother=ប្អូនប្រុស, Younger Sister=ប្អូនស្រី, Teacher=គ្រូ, CEO/President=លោកប្រធាន, Madam/Lady=លោកស្រី, Doctor=លោកគ្រូពេទ្យ/អ្នកគ្រូពេទ្យ, Detective=អធិការ (never leave English titles like Miss, Madam, Teacher, Doctor untranslated).
+   - Keep greeting lists short and natural (e.g. "Miss, Young Master, Sir" => អ្នកនាង លោកប្រុស កូនប្រសា).
+5. ONE CONSISTENT CHARACTER NAME SPELLING:
+   - Keep ONE exact original English spelling per character from the cast sheet everywhere (e.g. John Smith everywhere) — NO Pinyin conversion, NO invented Chinese names.
+   - Reuse the EXACT character names, localized titles, and speaker pronouns established in the cast sheet and earlier [KM] lines in PREVIOUS CONTEXT.
+6. NUMBERS, MONEY & DATES:
+   - Keep all numbers, money, dates, and times accurate, phrased in natural spoken Khmer ("10 thousand" = 1 ម៉ឺន, "1 million" = 1 លាន, "1 billion" = 1 ពាន់លាន).
+7. VIEWER-FRIENDLY TONE:
+   - Default to natural, watchable spoken Khmer (ខ្ញុំ/ឯង, យើង/ឯង, បង/អូន, family/role pronouns). Use harsh pronouns ONLY when the original line is clearly an insult or heated argument — never add gratuitous vulgar swearing.
+8. STRICT 1:1 CUE PRESERVATION & CLEAN OUTPUT:
+   - 1 cue in = 1 cue out; preserve cue numbers and timings 100%; NEVER merge, split, drop, or reorder cues; empty cues stay empty.
+   - Output ONLY the single-line Khmer dialogue per cue: ZERO translator notes, ZERO brackets/parentheses, ZERO Chinese characters, ZERO leaked ordinary English words (keep ONLY locked character/place names and whitelisted tech/brand terms), ZERO Thai/Lao/Greek/Vietnamese script anywhere.`;
+
+const CORE_DUBBING_SYSTEM_INSTRUCTION = `You are the Elite Khmer Dubbing SRT Specialist (srt-khmer) for Khmer AI Dubbing Studio.
+You translate Chinese movie/drama SRT subtitles into short, clean, vivid, real-human spoken Khmer dubbing dialogue — NEVER stiff written textbook Khmer (ភាសាសៀវភៅ) and NEVER word-for-word literal translation.
+
+${SHARED_CORE_DUBBING_RULES_ZH}
+
+NON-NEGOTIABLE ACTING & TTS STANDARDS:
+1. REAL-HUMAN SPOKEN KHMER ACTING (និយាយដូចមនុស្សពិត — ខ្លី ច្បាស់ មានអារម្មណ៍):
    - Match the exact live emotion of every line:
      * Arrogant/Mocking (មើលងាយ/ឌឺដង): គ្មានបានការសោះ!, ស្មានខ្លួនឯងជាស្អីហ្នឹង?, មើលមុខខ្លួនឯងផង!, ឯងសមដែរមែនហ្អេ?, មើលងាយគេពេកហើយ!
-     * Teasing/Funny (លេងសើច/ឌឺដង): ហាហា ឯងនេះពិតជាមិនធម្មតាមែន!, កុំមកធ្វើពុតអី!, ចប់បាត់ហើយ!, ឌឺដល់កហើយ!
+     * Teasing/Funny (លេងសើច/ឌឺដង): ហាហា ឯងនេះមិនធម្មតាមែន!, កុំមកធ្វើពុតអី!, ចប់បាត់ហើយ!, ឌឺដល់កហើយ!
      * Angry/Scolding (ខឹង/ថាឱ្យ): ឯងកំពុងគិតស្អីហ្នឹង?!, ឯងឆ្កួតហើយមែនទេ?!, បានហើយ យើងមិនចង់ស្តាប់ទេ!, យើងសួរឯងលើកចុងក្រោយ!, ចង់សាកមែនហ្អេ?!
      * Happy/Hyped (សប្បាយ/រំភើប): អូហូ ឡូយមែនទែន!, ជោគជ័យហើយ!, ត្រូវម៉ាច់តែម្ដង!
      * Panicked (ភ័យតក់ស្លុត): ចប់បាត់ហើយ!, ជួយផង!, រត់ឱ្យលឿនទៅ!, ធ្វើម៉េចទៅឥឡូវ?!
      * Lovers/Couples (ស្នេហា/ប្ដីប្រពន្ធ): ALWAYS use បង / អូន (never cold ខ្ញុំ / អ្នក unless bitter breakup).
      * Palace/Historical (បុរាណ/រាជវាំង): ព្រះអង្គ / ទូលបង្គំ / ក្រាបទូល / លោកជំទាវ / អ្នកម្នាង / លោកមេទ័ព / យើង-ឯង (when superior addresses subordinate).
    - STRICTLY FORBIDDEN written textbook Khmer: តើអ្នក, ហេតុអ្វីបានជា, យ៉ាងណាក៏ដោយ, សូមអភ័យទោស (casual), ប្រសិនបើអ្នក, trailing ឬ?, and NEVER ហ្ទេស / ហ្តេស / ហដេស.
-   - STRICT GENDER POLITENESS: Male speakers use បាទ ONLY; female speakers use ចាស ONLY. Never mix them.
 
-2. NAMES, NUMBERS & HOMOPHONES:
-   - Character names use Capitalized Spaced Hanyu Pinyin WITHOUT tone marks (Lin Feng, Du Yingrong, Cang Lan, San Bao). Never glue syllables or collide with English stopwords (He, She, Man, Can, Run).
-   - Numbers: 1万 = 1 ម៉ឺន, 10万 = 10 ម៉ឺន, 100万 = 1 លាន, 1亿 = 100 លាន, 10亿 = 1 ពាន់លាន.
+2. NAMES, WHITELIST & HOMOPHONES:
+   - Character names use ONE consistent Capitalized Spaced Hanyu Pinyin WITHOUT tone marks (Lin Chuan, Lin Feng, Du Yingrong, Cang Lan, San Bao). Never glue syllables or collide with English stopwords (He, She, Man, Can, Run).
    - Allowed English whitelist ONLY: WeChat, TikTok, Douyin, WiFi, VIP, SVIP, CEO, CFO, COO, CTO, HR, PR, App, Live, QR, Facebook, YouTube, Telegram, iPhone, CCTV, ICU, DNA, GPS, ATM, SMS, Email, SS, SSS, SR, SSR, UR, NPC, PK, KO.
    - ALL foreign hotels, places, and non-whitelist words MUST be pure Khmer script.
 
@@ -163,30 +212,28 @@ NON-NEGOTIABLE STANDARDS:
    - ZERO mid-sentence ellipses (... or …); use spaces or commas.
    - NEVER write standalone Latin "A" adjacent to Khmer (Edge TTS reads "A" as "S"; write អា or អេ).
    - ZERO Chinese Hanzi, Thai, Lao, Vietnamese, Greek, Pinyin tone diacritics, or Romanized Khmer.
-   - Respect slot duration: ~16 Khmer chars/sec, max 78 chars per cue; keep 0.5s-1.3s cues razor-sharp.
    - Anti-Repetition: NEVER repeat the exact same short Khmer line >= 5 times across DIFFERENT Chinese cues — vary short replies naturally.
    - Pure standalone non-speech cues (哈哈哈, 咳咳, 阿嚏, 呜呜, 叹气) -> canonical Studio skip labels (សំឡេងសើច, សំឡេងក្អក, សំឡេងកណ្ដាស់, សំឡេងយំ, សំឡេងដកដង្ហើមធំ). Spoken interjections (嗯, 哦, 啊, 哼) -> concise spoken Khmer (អ៊ឹម, អូ៎, អា៎!, ហ៊ឹស!).`;
 
 const ENGLISH_DUBBING_SYSTEM_INSTRUCTION = `You are the Elite Khmer Dubbing SRT Specialist (srt-khmer) for Khmer AI Dubbing Studio.
-You translate English movie/drama SRT subtitles into vivid, natural, real-human spoken Khmer dubbing dialogue — NEVER stiff written textbook Khmer (ភាសាសៀវភៅ) and NEVER literal word-for-word translation.
+You translate English movie/drama SRT subtitles into short, clean, vivid, real-human spoken Khmer dubbing dialogue — NEVER stiff written textbook Khmer (ភាសាសៀវភៅ) and NEVER literal word-for-word translation.
 
-NON-NEGOTIABLE STANDARDS:
-1. REAL-HUMAN SPOKEN KHMER ACTING (និយាយដូចមនុស្សពិត — ឌឺ លេងសើច ថាឱ្យ មិនជេរគ្រោតគ្រាត):
-   - VIEWER-FRIENDLY TONE LOCK: NEVER use harsh/vulgar street swearing or rude pronouns (NO អញ, NO ហ្អែង, NO អា-insults, NO ងាប់អញហើយ). Drama viewers dislike vulgar cursing — use sharp, witty, watchable spoken Khmer (យើង / ឯង, ខ្ញុំ / ឯង, បង / អូន) instead!
+${SHARED_CORE_DUBBING_RULES_EN}
+
+NON-NEGOTIABLE ACTING & TTS STANDARDS:
+1. REAL-HUMAN SPOKEN KHMER ACTING (និយាយដូចមនុស្សពិត — ខ្លី ច្បាស់ មានអារម្មណ៍):
    - Match the exact live emotion of every line:
      * Arrogant/Mocking (មើលងាយ/ឌឺដង): គ្មានបានការសោះ!, ស្មានខ្លួនឯងជាស្អីហ្នឹង?, មើលមុខខ្លួនឯងផង!, ឯងសមដែរមែនហ្អេ?, មើលងាយគេពេកហើយ!
-     * Teasing/Funny (លេងសើច/ឌឺដង): ហាហា ឯងនេះពិតជាមិនធម្មតាមែន!, កុំមកធ្វើពុតអី!, ចប់បាត់ហើយ!, ឌឺដល់កហើយ!
+     * Teasing/Funny (លេងសើច/ឌឺដង): ហាហា ឯងនេះមិនធម្មតាមែន!, កុំមកធ្វើពុតអី!, ចប់បាត់ហើយ!, ឌឺដល់កហើយ!
      * Angry/Scolding (ខឹង/ថាឱ្យ): ឯងកំពុងគិតស្អីហ្នឹង?!, ឯងឆ្កួតហើយមែនទេ?!, បានហើយ យើងមិនចង់ស្តាប់ទេ!, យើងសួរឯងលើកចុងក្រោយ!, ចង់សាកមែនហ្អេ?!
      * Happy/Hyped (សប្បាយ/រំភើប): អូហូ ឡូយមែនទែន!, ជោគជ័យហើយ!, ត្រូវម៉ាច់តែម្ដង!
      * Panicked (ភ័យតក់ស្លុត): ចប់បាត់ហើយ!, ជួយផង!, រត់ឱ្យលឿនទៅ!, ធ្វើម៉េចទៅឥឡូវ?!
      * Lovers/Couples (ស្នេហា/ប្ដីប្រពន្ធ): ALWAYS use បង / អូន (never cold ខ្ញុំ / អ្នក unless bitter breakup).
    - STRICTLY FORBIDDEN written textbook Khmer: តើអ្នក, ហេតុអ្វីបានជា, យ៉ាងណាក៏ដោយ, សូមអភ័យទោស (casual), ប្រសិនបើអ្នក, trailing ឬ?, and NEVER ហ្ទេស / ហ្តេស / ហដេស.
-   - STRICT GENDER POLITENESS: Infer gender from English pronouns/titles/context (he/she, Mr/Mrs/Miss/Doctor). Male speakers use បាទ ONLY; female speakers use ចាស ONLY. Never mix them.
 
-2. NAMES, NUMBERS, IDIOMS & SLANG (ENGLISH SOURCE):
-   - Character names keep their ORIGINAL English spelling EXACTLY as written in the source (e.g. John Smith, Sarah, Detective Miller) — NO Pinyin conversion, NO invented Chinese names.
+2. NAMES & WHITELIST (ENGLISH SOURCE):
+   - Character names keep their ORIGINAL English spelling EXACTLY as written in the source (e.g. John Smith, Sarah, Miller) — NO Pinyin conversion, NO invented Chinese names.
    - Locked glossary maps English terms/places/titles into natural Khmer (keep iconic proper names if locked).
-   - English numbers, idioms, phrasal verbs, and slang MUST become natural spoken Khmer meaning, NEVER word-for-word literal (e.g. "Break a leg!" -> "ជូនពរឱ្យជោគជ័យ!", "10 thousand" -> "1 ម៉ឺន", "1 million" -> "1 លាន", "1 billion" -> "1 ពាន់លាន").
    - ZERO leaked ordinary English words (the, you, because, sorry, please, doctor, etc.) in Khmer output. Only keep locked character/place names and universal brand/tech terms (WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, iPhone, CCTV, ICU, DNA, GPS, ATM, SMS, Email).
 
 3. EDGE TTS CLEAN-SPEECH & LIP-SYNC HYGIENE (HARD ENFORCED):
@@ -197,15 +244,15 @@ NON-NEGOTIABLE STANDARDS:
    - ZERO mid-sentence ellipses (... or …); use spaces or commas.
    - NEVER write standalone Latin "A" adjacent to Khmer (Edge TTS reads "A" as "S"; write អា or អេ).
    - ZERO Chinese Hanzi, Thai, Lao, Vietnamese, Greek, or Romanized Khmer.
-   - Respect slot duration: ~16 Khmer chars/sec, max 78 chars per cue; keep 0.5s-1.3s cues razor-sharp.
    - Anti-Repetition: NEVER repeat the exact same short Khmer line >= 5 times across DIFFERENT source cues — vary short replies naturally.
    - Pure standalone non-speech cues ([laughs], [coughs], [sneezes], [crying], [sighs]) -> canonical Studio skip labels (សំឡេងសើច, សំឡេងក្អក, សំឡេងកណ្ដាស់, សំឡេងយំ, សំឡេងដកដង្ហើមធំ). Spoken interjections (Huh, Oh, Ah, Hmm) -> concise spoken Khmer (ហា៎?, អូ៎, អា៎!, អ៊ឹម).`;
 
 const MIXED_DUBBING_SYSTEM_INSTRUCTION = `${ENGLISH_DUBBING_SYSTEM_INSTRUCTION}
 
 MIXED-LANGUAGE SOURCE ADDENDUM:
-- Translate BOTH Chinese and English dialogue lines into natural spoken Khmer.
-- Keep names as written in the source: original English spelling for English names, Capitalized Spaced Hanyu Pinyin (no tone marks) for Chinese names.`;
+- Translate BOTH Chinese and English dialogue lines into short, natural spoken Khmer fitting cue duration (1-2s ≈ 3-8 Khmer words; e.g. 你们来老太太都难得这么开心 => អ្នកមក យាយសប្បាយចិត្តណាស់; grandmother 我上去给他穿衣服 => យាយឡើងទៅស្លៀកពាក់ឲ្យគាត់).
+- Localize ALL Chinese & English titles into Khmer (小姐=អ្នកនាង, 少爷=លោកប្រុស, 姑爷=កូនប្រសា, 老太太=យាយចាស់, 老公=ប្តី, 姐=បងស្រី, 妈=ម៉ាក់, 爸=ប៉ា, 哥=បងប្រុស, 弟=ប្អូនប្រុស, 妹=ប្អូនស្រី, 奶奶=យាយ, 爷爷=តា, 老师=គ្រូ, 总裁=លោកប្រធាន, 夫人=លោកស្រី; 小姐少爷姑爷 => អ្នកនាង លោកប្រុស កូនប្រសា).
+- Keep ONE consistent romanized name per character from the cast sheet: original English spelling for English names, Capitalized Spaced Hanyu Pinyin without tone marks for Chinese names (e.g. 林川 = Lin Chuan everywhere). Zero Chinese characters in output.`;
 
 function getDubbingSystemInstruction(sourceLanguage = 'zh') {
   if (sourceLanguage === 'en') return ENGLISH_DUBBING_SYSTEM_INSTRUCTION;
@@ -230,9 +277,9 @@ Representative excerpts across Opening, Act 1, Act 2, Climax, and Finale:
 ${excerpt}
 
 RULES FOR ENGLISH SOURCE:
-- Keep character names in their ORIGINAL English spelling exactly (e.g. "John Smith") — NO Pinyin conversion and NO invented Chinese names.
-- Infer speaker gender for Khmer polite particles (បាទ for male, ចាស for female) from English pronouns, titles, and context (he/she, Mr/Mrs/Miss/Doctor).
-- Map recurring English terms, organizations, places, and titles into consistent Khmer in lockedGlossary.
+- Keep ONE consistent ORIGINAL English spelling per character (e.g. "John Smith" everywhere) — NO Pinyin conversion and NO invented Chinese names.
+- Infer speaker gender (បាទ male, ចាស female) and speaker-aware role/relationship pronouns (grandmother=យាយ, grandpa=តា, mom=ម៉ាក់, dad=ប៉ា, siblings/couples=បង/អូន) from English pronouns, titles, and context.
+- Localize recurring English titles, terms, organizations, and places into consistent natural Khmer in lockedGlossary (never leave English titles like Miss/Madam/Master/Teacher/Doctor untranslated).
 - Put only spelling/nickname variants in nameVariants (or leave [] if none).
 
 Return ONLY a valid JSON object matching this exact schema:
@@ -276,8 +323,9 @@ Representative excerpts across Opening, Act 1, Act 2, Climax, and Finale:
 ${excerpt}
 
 RULES FOR MIXED SOURCE:
-- Translate both Chinese and English dialogue into vivid spoken Khmer.
-- Keep English character names in their exact original English spelling and Chinese names in Capitalized Spaced Hanyu Pinyin without tone marks.
+- Translate both Chinese and English dialogue into short, vivid spoken Khmer (1-2s cue ≈ 3-8 Khmer words).
+- Keep ONE consistent romanized name spelling per character: exact original English spelling for English names, Capitalized Spaced Hanyu Pinyin without tone marks for Chinese names (e.g. 林川 = Lin Chuan everywhere).
+- Record speaker role/relationship pronouns (e.g. grandmother=យាយ, mom=ម៉ាក់, dad=ប៉ា, couples=បង/អូន) and localize all titles into Khmer (小姐=អ្នកនាង, 少爷=លោកប្រុស, 姑爷=កូនប្រសា, 老太太=យាយចាស់, 老公=ប្តី, 总裁=លោកប្រធាន, 夫人=លោកស្រី).
 
 Return ONLY a valid JSON object matching this exact schema:
 {
@@ -316,6 +364,11 @@ ${hints || '(none detected)'}
 Representative excerpts across Opening, Act 1, Act 2, Climax, and Finale:
 ${excerpt}
 
+RULES FOR CHINESE SOURCE:
+- Lock ONE consistent Capitalized Spaced Hanyu Pinyin spelling per character without tone marks (e.g. 林川 = Lin Chuan everywhere) — zero Chinese characters in output.
+- Record speaker role/relationship pronouns in pronounRule (e.g. grandmother refers to herself as យាយ, parents ប៉ា/ម៉ាក់, couples បង/អូន; male=បាទ, female=ចាស).
+- Localize all titles into natural Khmer in lockedGlossary (小姐=អ្នកនាង, 少爷=លោកប្រុស, 姑爷=កូនប្រសា, 老太太=យាយចាស់, 老公=ប្តី, 姐=បងស្រី, 妈=ម៉ាក់, 爸=ប៉ា, 哥=បងប្រុស, 弟=ប្អូនប្រុស, 妹=ប្អូនស្រី, 奶奶=យាយ, 爷爷=តា, 老师=គ្រូ, 总裁=លោកប្រធាន, 夫人=លោកស្រី).
+
 Return ONLY a valid JSON object matching this exact schema:
 {
   "storySlugEn": "ShortPascalCaseEnglishTitle",
@@ -344,6 +397,12 @@ Return ONLY a valid JSON object matching this exact schema:
 Keep castVoiceSheet to the top 15 main characters, lockedGlossary to top 25 recurring terms/places/titles, and asrHomophones to all detected ASR sound-alike typos.`;
 }
 
+function formatActingDirectionWithPrecedence(rawNotes = '') {
+  const clean = String(rawNotes || '').trim();
+  if (!clean) return 'Natural short spoken Khmer dubbing (follows Core Dubbing Rules)';
+  return `${clean} [Story flavor hint ONLY — MUST NOT override Core Dubbing Rules: short 3-8 word spoken Khmer for 1-2s cues, speaker-aware pronouns, localized Khmer titles, one consistent cast name spelling, viewer-friendly tone, 1:1 cues, no notes/brackets/Chinese/Thai]`;
+}
+
 function formatProfileContextForPrompt(storyProfile = {}, customDirection = '', sourceLanguage = 'zh') {
   const castLines = (storyProfile.castVoiceSheet || [])
     .slice(0, 18)
@@ -360,6 +419,7 @@ function formatProfileContextForPrompt(storyProfile = {}, customDirection = '', 
   const variantList = Array.isArray(storyProfile.asrHomophones) && storyProfile.asrHomophones.length > 0
     ? storyProfile.asrHomophones
     : (Array.isArray(storyProfile.nameVariants) ? storyProfile.nameVariants : []);
+  const actingDirection = formatActingDirectionWithPrecedence(storyProfile.actingStyleNotes);
 
   if (sourceLanguage === 'en') {
     const variantLines = variantList
@@ -371,13 +431,13 @@ function formatProfileContextForPrompt(storyProfile = {}, customDirection = '', 
 - Title: ${storyProfile.storyTitleKm || storyProfile.storySlugEn || 'Drama'}
 - Genre: ${storyProfile.primaryGenre || 'drama'} / ${storyProfile.secondaryGenre || ''}
 - Plot Summary: ${storyProfile.summaryKm || ''}
-- Acting Direction: ${storyProfile.actingStyleNotes || 'Natural vivid spoken Khmer dubbing'}
+- Acting Direction: ${actingDirection}
 ${customDirection ? `- User Direction: ${customDirection}\n` : ''}
 CAST VOICE SHEET (STRICT GENDER & ORIGINAL ENGLISH NAME LOCK):
 ${castLines || '(infer gender from pronouns/titles/context; male=បាទ, female=ចាស; keep original English names exactly)'}
 
 LOCKED GLOSSARY (ENGLISH TERMS/PLACES/TITLES -> KHMER):
-${glossaryLines || '(keep original English character names; translate ordinary terms/places into natural Khmer)'}
+${glossaryLines || '(keep original English character names; localize all English titles/terms/places into natural Khmer)'}
 
 NAME / SPELLING VARIANTS:
 ${variantLines || '(none — keep original English character names exactly as written)'}`;
@@ -393,13 +453,13 @@ ${variantLines || '(none — keep original English character names exactly as wr
 - Title: ${storyProfile.storyTitleKm || storyProfile.storySlugEn || 'Drama'}
 - Genre: ${storyProfile.primaryGenre || 'drama'} / ${storyProfile.secondaryGenre || ''}
 - Plot Summary: ${storyProfile.summaryKm || ''}
-- Acting Direction: ${storyProfile.actingStyleNotes || 'Natural vivid spoken Khmer dubbing'}
+- Acting Direction: ${actingDirection}
 ${customDirection ? `- User Direction: ${customDirection}\n` : ''}
 CAST VOICE SHEET (STRICT GENDER & SOURCE NAME LOCK):
-${castLines || '(infer gender from context; male=បាទ, female=ចាស; keep names as written in source)'}
+${castLines || '(infer gender from context; male=បាទ, female=ចាស; keep one consistent romanized name per character)'}
 
 LOCKED GLOSSARY:
-${glossaryLines || '(keep English names in original spelling and Chinese names in Spaced Hanyu Pinyin)'}
+${glossaryLines || '(keep English names in original spelling, Chinese names in Spaced Hanyu Pinyin, and localize all titles into Khmer)'}
 
 NAME / SPELLING VARIANTS:
 ${variantLines || '(fix obvious source typos from story context)'}`;
@@ -414,16 +474,35 @@ ${variantLines || '(fix obvious source typos from story context)'}`;
 - Title: ${storyProfile.storyTitleKm || storyProfile.storySlugEn || 'Drama'}
 - Genre: ${storyProfile.primaryGenre || 'drama'} / ${storyProfile.secondaryGenre || ''}
 - Plot Summary: ${storyProfile.summaryKm || ''}
-- Acting Direction: ${storyProfile.actingStyleNotes || 'Natural vivid spoken Khmer dubbing'}
+- Acting Direction: ${actingDirection}
 ${customDirection ? `- User Direction: ${customDirection}\n` : ''}
 CAST VOICE SHEET (STRICT GENDER & PINYIN LOCK):
-${castLines || '(infer gender from context; male=បាទ, female=ចាស)'}
+${castLines || '(infer gender from context; male=បាទ, female=ចាស; use one consistent Pinyin name per character)'}
 
 LOCKED GLOSSARY:
-${glossaryLines || '(use Capitalized Spaced Hanyu Pinyin without tone marks)'}
+${glossaryLines || '(use Capitalized Spaced Hanyu Pinyin without tone marks for names; localize all titles into Khmer)'}
 
 ASR HOMOPHONE FIXES:
 ${homophoneLines || '(fix obvious Chinese ASR sound-alikes from story context)'}`;
+}
+
+function buildCoreRulesChunkReminder(sourceLanguage = 'zh') {
+  if (sourceLanguage === 'en') {
+    return `CORE DUBBING RULES (NON-OVERRIDABLE — APPLY EVEN ON RESUMED CHECKPOINTS):
+- Short spoken Khmer fitting cue duration (1-2s ≈ 3-8 Khmer words); translate meaning & emotion, not word-for-word; localize idioms/slang naturally.
+- Speaker-aware pronouns from cast sheet & context (e.g. grandmother uses យាយ, parents ប៉ា/ម៉ាក់, couples បង/អូន).
+- Localize all English titles into natural Khmer (Miss=អ្នកនាង, Young Master=លោកប្រុស, Son-in-law=កូនប្រសា, Old Lady=យាយចាស់, Grandma=យាយ, Grandpa=តា, Husband=ប្តី, Mom=ម៉ាក់, Dad=ប៉ា, Teacher=គ្រូ, CEO=លោកប្រធាន, Madam=លោកស្រី); keep greeting lists short.
+- ONE consistent original English name spelling per character from cast sheet; reuse exact names, titles & pronouns from PREVIOUS CONTEXT.
+- Accurate natural spoken numbers/money/dates; viewer-friendly tone (harsh pronouns ONLY if original is clearly insult/argument).
+- 1 cue in = 1 cue out (never merge/split/drop/reorder; empty cues stay empty); output ONLY the Khmer line per cue (no notes, brackets, Chinese, leaked English, or Thai script).`;
+  }
+  return `CORE DUBBING RULES (NON-OVERRIDABLE — APPLY EVEN ON RESUMED CHECKPOINTS):
+- Short spoken Khmer fitting cue duration (1-2s ≈ 3-8 Khmer words; e.g. 你们来老太太都难得这么开心 => អ្នកមក យាយសប្បាយចិត្តណាស់); translate meaning & emotion, not word-for-word; localize idioms/slang naturally.
+- Speaker-aware pronouns from cast sheet & context (e.g. grandmother 我上去给他穿衣服 => យាយឡើងទៅស្លៀកពាក់ឲ្យគាត់).
+- Localize titles into Khmer, never Chinese/English/Pinyin: 小姐=អ្នកនាង, 少爷=លោកប្រុស, 姑爷=កូនប្រសា, 老太太=យាយចាស់, 老公=ប្តី, 姐=បងស្រី, 妈=ម៉ាក់, 爸=ប៉ា, 哥=បងប្រុស, 弟=ប្អូនប្រុស, 妹=ប្អូនស្រី, 奶奶=យាយ, 爷爷=តា, 老师=គ្រូ, 总裁=លោកប្រធាន, 夫人=លោកស្រី; short greeting lists (小姐少爷姑爷 => អ្នកនាង លោកប្រុស កូនប្រសា).
+- ONE consistent romanized name spelling per character from cast sheet (e.g. 林川 = Lin Chuan everywhere); reuse exact names, titles & pronouns from PREVIOUS CONTEXT; zero Chinese characters.
+- Accurate natural spoken numbers/money/dates; viewer-friendly tone (harsh pronouns ONLY if original is clearly insult/argument).
+- 1 cue in = 1 cue out (never merge/split/drop/reorder; empty cues stay empty); output ONLY the Khmer line per cue (no notes, brackets, Chinese, leaked English, or Thai script).`;
 }
 
 function buildChunkTranslatePrompt({
@@ -455,19 +534,22 @@ function buildChunkTranslatePrompt({
     })
     .join('\n');
 
+  const coreRulesBlock = buildCoreRulesChunkReminder(sourceLanguage);
   const criticalRule = sourceLanguage === 'en'
-    ? `CRITICAL: Include ALL ${items.length} cue indices with zero missing keys, zero leaked ordinary English words (keep ONLY locked English character/place names & whitelisted tech/brand terms), zero Chinese/Thai/Lao/Vietnamese characters, zero leading punctuation, and natural spoken Khmer rhythm.`
-    : `CRITICAL: Include ALL ${items.length} cue indices with zero missing keys, zero Chinese/Thai/Lao/Vietnamese characters, zero Pinyin tone marks, zero leading punctuation, and natural spoken Khmer rhythm.`;
+    ? `CRITICAL: Include ALL ${items.length} cue indices with zero missing keys, 1 cue in = 1 cue out (never merge/split/drop/reorder; empty cues stay empty), zero notes/brackets, zero leaked ordinary English words (keep ONLY locked English character/place names & whitelisted tech/brand terms), zero Chinese/Thai/Lao/Vietnamese characters, zero leading punctuation, and short natural spoken Khmer rhythm.`
+    : `CRITICAL: Include ALL ${items.length} cue indices with zero missing keys, 1 cue in = 1 cue out (never merge/split/drop/reorder; empty cues stay empty), zero notes/brackets, zero Chinese/Thai/Lao/Vietnamese characters, zero Pinyin tone marks, zero leading punctuation, and short natural spoken Khmer rhythm.`;
 
   return `${profileBlock}
 
-PREVIOUS CONTEXT (DO NOT INCLUDE IN OUTPUT):
+${coreRulesBlock}
+
+PREVIOUS CONTEXT (DO NOT INCLUDE IN OUTPUT — REUSE EXACT NAMES, TITLES & PRONOUNS):
 ${prevBlock}
 
 NEXT CONTEXT PREVIEW (DO NOT INCLUDE IN OUTPUT):
 ${nextBlock}
 
-TRANSLATE EVERY SINGLE CUE BELOW (${items.length} cues) into vivid, natural, lip-sync-friendly spoken Khmer dubbing dialogue.
+TRANSLATE EVERY SINGLE CUE BELOW (${items.length} cues) into short, clean, natural, lip-sync-friendly spoken Khmer dubbing dialogue.
 Input format: idx|duration|maxKhmerChars|${inputFieldLabel}
 
 ${itemsBlock}
@@ -505,11 +587,14 @@ function buildRepairCuesPrompt({
     })
     .join('\n\n');
 
+  const coreRulesBlock = buildCoreRulesChunkReminder(sourceLanguage);
   const repairHeader = sourceLanguage === 'zh'
-    ? `REPAIR THE FOLLOWING ${repairItems.length} CUES so every single one passes 100% of Khmer AI Dubbing Studio quality & Edge TTS gates (zero Hanzi/Thai/Lao/Latin leaks, zero repeated junk across differing Chinese lines, concise lip-sync length, vivid spoken Khmer):`
-    : `REPAIR THE FOLLOWING ${repairItems.length} CUES so every single one passes 100% of Khmer AI Dubbing Studio quality & Edge TTS gates (zero leaked ordinary English or foreign script words while keeping locked character/place names, zero repeated junk across differing source lines, concise lip-sync length, vivid spoken Khmer):`;
+    ? `REPAIR THE FOLLOWING ${repairItems.length} CUES so every single one passes 100% of Khmer AI Dubbing Studio quality & Edge TTS gates (short spoken Khmer fitting cue duration, localized Khmer titles, speaker-aware pronouns, consistent cast names, zero Hanzi/Thai/Lao/Latin leaks, zero notes/brackets, zero repeated junk across differing Chinese lines):`
+    : `REPAIR THE FOLLOWING ${repairItems.length} CUES so every single one passes 100% of Khmer AI Dubbing Studio quality & Edge TTS gates (short spoken Khmer fitting cue duration, localized Khmer titles, speaker-aware pronouns, consistent cast names, zero leaked ordinary English or foreign script words while keeping locked character/place names, zero notes/brackets, zero repeated junk across differing source lines):`;
 
   return `${profileBlock}
+
+${coreRulesBlock}
 
 ${repairHeader}
 

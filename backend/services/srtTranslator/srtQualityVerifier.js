@@ -248,6 +248,11 @@ function extractCapitalizedSourceNames(srcText = '') {
 
 function checkSingleCueErrors(text, srcText, expectedNum, verifyContext = {}) {
   const errs = [];
+  const srcEmpty = !String(srcText || '').trim();
+  if (srcEmpty) {
+    if (!text) return [];
+    return [{ cue: expectedNum, code: 'NON_EMPTY_FOR_EMPTY_SOURCE', detail: `Empty source cue must stay empty, got "${text}"` }];
+  }
   if (!text) return [{ cue: expectedNum, code: 'EMPTY_CUE', detail: 'Empty Khmer cue text' }];
   if (text.includes('\n')) errs.push({ cue: expectedNum, code: 'MULTI_LINE_CUE', detail: text });
   if (HANZI_RE.test(text)) errs.push({ cue: expectedNum, code: 'HANZI_LEAK', detail: text });
@@ -330,12 +335,14 @@ function verifyTranslatedCues(srcCues = [], kmByIndex = {}, options = {}) {
     if (cueWarns.length > 0) {
       warnings.push(...cueWarns);
     }
-    pseudoSegments.push({
-      index: expectedNum,
-      text,
-      khmerText: text,
-      chineseText: src.text || '',
-    });
+    if (String(src.text || '').trim()) {
+      pseudoSegments.push({
+        index: expectedNum,
+        text,
+        khmerText: text,
+        chineseText: src.text || '',
+      });
+    }
   }
 
   const repeatedSet = typeof findRepeatedJunkKhmerSet === 'function'

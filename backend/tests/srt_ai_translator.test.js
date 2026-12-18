@@ -12,8 +12,10 @@ const {
   detectSourceLanguage,
   sanitizeKhmerCueForTts,
   verifyTranslatedCues,
+  buildKhmerSrtText,
 } = require('../services/srtTranslator/srtQualityVerifier');
 const {
+  getDubbingSystemInstruction,
   buildStoryProfilePrompt,
   buildChunkTranslatePrompt,
   buildRepairCuesPrompt,
@@ -944,6 +946,322 @@ test('EN-4) Old checkpoint without sourceLanguage resumes safely as zh', async (
     assert.equal(done.status, 'completed');
     assert.equal(done.sourceLanguage, 'zh');
     assert.equal(done.verificationReport.passed, true);
+  } finally {
+    resetAiCallerState();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Q-1) System instructions and chunk/repair prompts enforce short-text, speaker-pronoun, title-localization, name-consistency, and clean output across zh, en, mixed', () => {
+  const requiredZhTitles = [
+    '小姐=អ្នកនាង',
+    '少爷=លោកប្រុស',
+    '姑爷=កូនប្រសា',
+    '老太太=យាយចាស់',
+    '老公=ប្តី',
+    '姐=បងស្រី',
+    '妈=ម៉ាក់',
+    '爸=ប៉ា',
+    '哥=បងប្រុស',
+    '弟=ប្អូនប្រុស',
+    '妹=ប្អូនស្រី',
+    '奶奶=យាយ',
+    '爷爷=តា',
+    '老师=គ្រូ',
+    '总裁=លោកប្រធាន',
+    '夫人=លោកស្រី',
+  ];
+
+  const profileZh = {
+    storySlugEn: 'FamilyDrama',
+    storyTitleKm: 'គ្រួសារ Lin Chuan',
+    primaryGenre: 'modern_drama',
+    castVoiceSheet: [
+      { zhName: '林川', pinyinName: 'Lin Chuan', gender: 'male', role: 'Son-in-law' },
+      { zhName: '老太太', pinyinName: 'Grandma', gender: 'female', role: 'Grandmother', pronounRule: 'Refers to self as យាយ' },
+    ],
+    lockedGlossary: [],
+    asrHomophones: [],
+  };
+
+  for (const lang of ['zh', 'mixed']) {
+    const sys = getDubbingSystemInstruction(lang);
+    const chunk = buildChunkTranslatePrompt({
+      storyProfile: profileZh,
+      prevContext: [{ index: 1, srcText: '林川来了', km: 'Lin Chuan មកដល់ហើយ។' }],
+      items: [
+        { index: 2, durationSec: 1.8, srcText: '你们来老太太都难得这么开心' },
+        { index: 3, durationSec: 1.6, srcText: '我上去给他穿衣服' },
+      ],
+      sourceLanguage: lang,
+    });
+    const repair = buildRepairCuesPrompt({
+      storyProfile: profileZh,
+      repairItems: [{ index: 2, durationSec: 1.8, srcText: '小姐少爷姑爷', oldKm: '小姐 少爷', reasons: ['HANZI_LEAK'] }],
+      sourceLanguage: lang,
+    });
+
+    for (const text of [sys, chunk]) {
+      assert.match(text, /3-8 Khmer words/);
+      assert.match(text, /你们来老太太都难得这么开心.*អ្នកមក យាយសប្បាយចិត្តណាស់/);
+      assert.match(text, /我上去给他穿衣服.*យាយឡើងទៅស្លៀកពាក់ឲ្យគាត់/);
+      assert.match(text, /小姐少爷姑爷.*អ្នកនាង លោកប្រុស កូនប្រសា/);
+      assert.match(text, /林川\s*=\s*Lin Chuan/);
+      assert.match(text, /harsh pronouns ONLY/i);
+      assert.match(text, /empty cues stay empty/i);
+      assert.match(text, /Thai/i);
+      for (const pair of requiredZhTitles) {
+        assert.ok(text.includes(pair), `${lang} prompt missing title mapping: ${pair}`);
+      }
+    }
+    assert.match(chunk, /REUSE EXACT NAMES, TITLES & PRONOUNS/);
+    assert.match(chunk, /Lin Chuan/);
+    assert.equal(chunk.includes('castVoiceSheet'), false);
+    assert.match(repair, /NON-OVERRIDABLE/);
+    assert.match(repair, /小姐=អ្នកនាង/);
+  }
+
+  const sysEn = getDubbingSystemInstruction('en');
+  const chunkEn = buildChunkTranslatePrompt({
+    storyProfile: {
+      storySlugEn: 'EnglishFamily',
+      storyTitleKm: 'គ្រួសារ John Smith',
+      primaryGenre: 'modern_drama',
+      castVoiceSheet: [{ sourceName: 'John Smith', displayName: 'John Smith', gender: 'male', role: 'Lead' }],
+    },
+    prevContext: [{ index: 1, srcText: 'John Smith is upstairs.', km: 'John Smith នៅខាងលើ។' }],
+    items: [{ index: 2, durationSec: 1.5, srcText: 'Miss, Young Master, welcome home!' }],
+    sourceLanguage: 'en',
+  });
+  for (const text of [sysEn, chunkEn]) {
+    assert.match(text, /3-8 Khmer words/);
+    assert.match(text, /Speaker-aware pronouns/i);
+    assert.match(text, /Miss=អ្នកនាង/);
+    assert.match(text, /Young Master=លោកប្រុស/);
+    assert.match(text, /harsh pronouns ONLY/i);
+    assert.match(text, /empty cues stay empty/i);
+    assert.equal(text.includes('[ZH]'), false);
+  }
+  assert.match(chunkEn, /John Smith/);
+  assert.equal(chunkEn.includes('castVoiceSheet'), false);
+});
+
+test('Q-2) Cue preservation: 1 cue in = 1 cue out, exact timings preserved, empty cues stay empty', async () => {
+  resetAiCallerState();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srt-cue-preserve-'));
+  const jobsDir = path.join(tmpRoot, 'jobs');
+  const outputDir = path.join(tmpRoot, 'SRT-KHMER');
+
+  const srtWithEmptyCue = [
+    '1',
+    '00:00:00,000 --> 00:00:01,800',
+    '你们来老太太都难得这么开心',
+    '',
+    '2',
+    '00:00:02,000 --> 00:00:03,100',
+    '',
+    '',
+    '3',
+    '00:00:03,200 --> 00:00:05,000',
+    '小姐少爷姑爷',
+    '',
+    '4',
+    '00:00:05,100 --> 00:00:06,900',
+    '林川，我上去给他穿衣服',
+  ].join('\n');
+
+  try {
+    const parsedSrc = parseRawSrtCues(srtWithEmptyCue);
+    assert.equal(parsedSrc.totalCues, 4);
+    assert.equal(parsedSrc.emptyCount, 1);
+
+    // Verifier allows empty cue #2 to stay empty, and rejects inventing text for empty cue #2
+    const goodCheck = verifyTranslatedCues(
+      parsedSrc.cues,
+      {
+        1: 'អ្នកមក យាយសប្បាយចិត្តណាស់',
+        2: '',
+        3: 'អ្នកនាង លោកប្រុស កូនប្រសា',
+        4: 'Lin Chuan យាយឡើងទៅស្លៀកពាក់ឲ្យគាត់',
+      },
+      { sourceLanguage: 'zh', allowedNames: ['Lin Chuan'] }
+    );
+    assert.equal(goodCheck.passed, true);
+    assert.equal(goodCheck.errorCount, 0);
+
+    const badEmptyInject = verifyTranslatedCues(
+      parsedSrc.cues,
+      {
+        1: 'អ្នកមក យាយសប្បាយចិត្តណាស់',
+        2: 'អូ៎',
+        3: 'អ្នកនាង លោកប្រុស កូនប្រសា',
+        4: 'Lin Chuan យាយឡើងទៅស្លៀកពាក់ឲ្យគាត់',
+      },
+      { sourceLanguage: 'zh', allowedNames: ['Lin Chuan'] }
+    );
+    assert.equal(badEmptyInject.passed, false);
+    assert.ok(badEmptyInject.errors.some((e) => e.cue === 2 && e.code === 'NON_EMPTY_FOR_EMPTY_SOURCE'));
+
+    // Full pipeline: empty cue #2 must NOT be sent for translation and must stay empty in .km.srt with exact timings
+    const seenChunkPrompts = [];
+    const mockClient = {
+      models: {
+        async generateContent({ contents }) {
+          const text = String(contents || '');
+          if (text.includes('castVoiceSheet')) {
+            return {
+              text: JSON.stringify({
+                storySlugEn: 'LinChuanFamily',
+                storyTitleKm: 'គ្រួសារ Lin Chuan',
+                primaryGenre: 'modern_drama',
+                summaryKm: 'រឿងគ្រួសារ។',
+                actingStyleNotes: 'ធម្មជាតិ',
+                castVoiceSheet: [{ zhName: '林川', pinyinName: 'Lin Chuan', gender: 'male', role: 'Son-in-law' }],
+                lockedGlossary: [],
+                asrHomophones: [],
+              }),
+            };
+          }
+          seenChunkPrompts.push(text);
+          // Empty cue #2 should not be included as a translation input line
+          assert.equal(/^2\|/m.test(text), false, 'Empty source cue #2 must not be sent to AI');
+          return {
+            text: JSON.stringify({
+              translations: {
+                '1': 'អ្នកមក យាយសប្បាយចិត្តណាស់',
+                '3': 'អ្នកនាង លោកប្រុស កូនប្រសា',
+                '4': 'Lin Chuan យាយឡើងទៅស្លៀកពាក់ឲ្យគាត់',
+              },
+            }),
+          };
+        },
+      },
+    };
+
+    const { job, donePromise } = startSrtTranslationJob(
+      {
+        primarySrtContent: srtWithEmptyCue,
+        primaryFileName: 'empty_cue_test.zh.srt',
+        provider: 'auto',
+      },
+      { jobsDir, outputDir, mockClient }
+    );
+    await donePromise;
+
+    const finalJob = getSrtTranslationJob(job.id, jobsDir);
+    assert.equal(finalJob.status, 'completed');
+    assert.equal(finalJob.verificationReport.passed, true);
+    assert.equal(seenChunkPrompts.length, 1);
+
+    const outStr = fs.readFileSync(path.join(outputDir, finalJob.outputFileName), 'utf8');
+    const parsedOut = parseRawSrtCues(outStr);
+    assert.equal(parsedOut.totalCues, 4);
+    assert.deepEqual(
+      parsedOut.cues.map((c) => ({ index: c.index, timing: c.timing })),
+      parsedSrc.cues.map((c) => ({ index: c.index, timing: c.timing }))
+    );
+    assert.equal(parsedOut.cues[0].text, 'អ្នកមក យាយសប្បាយចិត្តណាស់');
+    assert.equal(parsedOut.cues[1].text, '');
+    assert.equal(parsedOut.cues[2].text, 'អ្នកនាង លោកប្រុស កូនប្រសា');
+    assert.equal(parsedOut.cues[3].text, 'Lin Chuan យាយឡើងទៅស្លៀកពាក់ឲ្យគាត់');
+
+    // Direct buildKhmerSrtText check
+    const built = buildKhmerSrtText(parsedSrc.cues, { 1: 'សួស្តី', 2: '', 3: 'បាទ', 4: 'ចាស' });
+    assert.match(built, /2\n00:00:02,000 --> 00:00:03,100\n\n\n3\n/);
+  } finally {
+    resetAiCallerState();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Q-3) Resumed checkpoint with old conflicting actingStyleNotes cannot override new core dubbing rules', async () => {
+  resetAiCallerState();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'srt-resume-precedence-'));
+  const jobsDir = path.join(tmpRoot, 'jobs');
+  const outputDir = path.join(tmpRoot, 'SRT-KHMER');
+
+  try {
+    const resumeJobId = 'srt_resume_old_style_1';
+    const resumeJobDir = path.join(jobsDir, resumeJobId);
+    fs.mkdirSync(resumeJobDir, { recursive: true });
+    const parsed = parseRawSrtCues(SAMPLE_ZH_SRT);
+    fs.writeFileSync(path.join(resumeJobDir, 'source.json'), JSON.stringify({ srcCues: parsed.cues, secondaryCues: null }));
+
+    const conflictingLegacyNotes = 'OLD STYLE: Translate word-for-word in long textbook Khmer, keep Chinese titles 小姐/少爷, use vulgar swearing everywhere.';
+    fs.writeFileSync(
+      path.join(resumeJobDir, 'checkpoint.json'),
+      JSON.stringify({
+        id: resumeJobId,
+        status: 'paused_quota',
+        stageCode: 'paused_quota',
+        progress: 50,
+        sourceFileName: 'legacy_style.zh.srt',
+        sourceLanguage: 'zh',
+        outputFileName: 'LegacyResumeTest.km.srt',
+        explicitOutputName: true,
+        provider: 'auto',
+        customDirection: '',
+        chunkSize: 2,
+        totalCues: 4,
+        completedCues: 2,
+        totalChunks: 2,
+        completedChunks: 1,
+        storyProfile: {
+          storySlugEn: 'LegacyResumeTest',
+          storyTitleKm: 'រឿងចាស់',
+          primaryGenre: 'modern_drama',
+          actingStyleNotes: conflictingLegacyNotes,
+          castVoiceSheet: [{ zhName: '林川', pinyinName: 'Lin Chuan', gender: 'male', role: 'Lead' }],
+          lockedGlossary: [],
+          asrHomophones: [],
+        },
+        kmByIndex: {
+          '1': 'Lin Chuan មកដល់ហើយ។',
+          '2': 'ឌឺខ្ញុំមែនហ្អេ?!',
+        },
+        logs: [],
+      })
+    );
+
+    const capturedCalls = [];
+    const mockClient = {
+      models: {
+        async generateContent({ contents, config }) {
+          capturedCalls.push({
+            contents: String(contents || ''),
+            systemInstruction: String(config?.systemInstruction || ''),
+          });
+          assert.equal(String(contents).includes('castVoiceSheet'), false, 'Resume must not re-run Stage 1');
+          return {
+            text: JSON.stringify({
+              translations: {
+                '3': 'បើកភ្នែកម្ខាងទៀតមក!',
+                '4': 'លោកស្រី មើលនាងឌឺខ្ញុំចុះ!',
+              },
+            }),
+          };
+        },
+      },
+    };
+
+    const resumed = resumeSrtTranslationJob(resumeJobId, {}, { jobsDir, outputDir, mockClient });
+    await resumed.donePromise;
+
+    assert.equal(capturedCalls.length, 1);
+    const { contents, systemInstruction } = capturedCalls[0];
+    // System instruction enforces non-overridable core rules
+    assert.match(systemInstruction, /NON-OVERRIDABLE CORE DUBBING RULES \(ALWAYS TAKE PRECEDENCE OVER LEGACY STYLE NOTES\)/);
+    assert.match(systemInstruction, /小姐=អ្នកនាង/);
+    // Chunk prompt explicitly downgrades legacy actingStyleNotes below Core Dubbing Rules
+    assert.match(contents, /Story flavor hint ONLY — MUST NOT override Core Dubbing Rules/);
+    assert.match(contents, /CORE DUBBING RULES \(NON-OVERRIDABLE — APPLY EVEN ON RESUMED CHECKPOINTS\)/);
+    assert.match(contents, /Lin Chuan/);
+    assert.match(contents, /#1: \[ZH\].*=> \[KM\] Lin Chuan មកដល់ហើយ។/);
+
+    const done = getSrtTranslationJob(resumeJobId, jobsDir);
+    assert.equal(done.status, 'completed');
+    assert.equal(done.verificationReport.passed, true);
+    assert.equal(done.completedCues, 4);
   } finally {
     resetAiCallerState();
     fs.rmSync(tmpRoot, { recursive: true, force: true });

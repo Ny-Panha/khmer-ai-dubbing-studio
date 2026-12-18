@@ -435,18 +435,28 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
     }
     job.totalChunks = chunks.length;
 
+    for (const c of srcCues) {
+      if (!String(c.text || '').trim()) {
+        kmByIndex[String(c.index)] = '';
+      }
+    }
+
     const pendingChunks = [];
     let alreadyDoneChunks = 0;
     for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
-      const missingInChunk = chunks[cIdx].filter((it) => !kmByIndex[String(it.index)]);
+      const missingInChunk = chunks[cIdx].filter(
+        (it) => Boolean(String(it.srcText || '').trim()) && !kmByIndex[String(it.index)]
+      );
       if (missingInChunk.length === 0) {
         alreadyDoneChunks++;
       } else {
         pendingChunks.push({ chunkNum: cIdx + 1, items: missingInChunk });
       }
     }
+    const countCompletedCues = () =>
+      srcCues.filter((c) => !String(c.text || '').trim() || Boolean(kmByIndex[String(c.index)])).length;
     job.completedChunks = alreadyDoneChunks;
-    job.completedCues = Object.keys(kmByIndex).filter((k) => Boolean(kmByIndex[k])).length;
+    job.completedCues = countCompletedCues();
 
     const concurrency = Number.isFinite(Number(callOptions.concurrency)) && Number(callOptions.concurrency) >= 1
       ? Math.floor(Number(callOptions.concurrency))
@@ -488,7 +498,7 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
           });
 
           job.completedChunks++;
-          job.completedCues = Object.keys(kmByIndex).filter((k) => Boolean(kmByIndex[k])).length;
+          job.completedCues = countCompletedCues();
           const pct = 12 + Math.round((job.completedCues / Math.max(1, job.totalCues)) * 74);
           job.progress = Math.min(86, pct);
           job.stage = `2/3 បកប្រែបាន ${job.completedCues}/${job.totalCues} ឃ្លា (${job.completedChunks}/${job.totalChunks} chunks)`;
