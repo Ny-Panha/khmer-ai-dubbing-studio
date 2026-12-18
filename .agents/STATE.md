@@ -7,6 +7,40 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-18 21:06 (UTC+7)
+- **Branch:** `main` (uncommitted working tree on top of `ebaef78`)
+- **Summary:** Ported all Step 1 spoken-Khmer dubbing rules into **Batch Studio Step 1 Stage 6** (`fast_ocr` + standard modes) so `Script Fast` uses the upgraded rules when re-translating EP 12–150:
+  - **Stage 6 Prompt & Consistency (`backend/services/pipeline/stages/stage6PromptAndConsistency.js`, `stage6_generateModeSpecificScript.js`):** Added `computeStage6HardMaxKhmerChars(durationSec)` (`Math.min(78, Math.max(6, Math.round(safeDur * 13)))`, 0.4s → `max 6ch`), `STAGE6_SPOKEN_KHMER_DUBBING_RULES`, and `STAGE6_SPOKEN_KHMER_DUBBING_RULES_COMPACT` (with strict `我`=speaker/`你`=listener pronoun direction, default `ខ្ញុំ/អ្នក/គាត់/នាង` without invented `បង/អូន/ឯង` or auto-relationship/`ចៅ/លោកតា/លោកយាយ` tags, all 16 localized titles + short greeting lists, all 14 idioms, split-sentence proportional distribution, natural numbers/money/dates, viewer-friendly tone, and Khmer-only output), while preserving `fast_ocr` payload trimming, timeouts, model cascade, and 1:1 cue preservation.
+  - **Tests (`backend/tests/stage6_khmer_translation_quality_rules.test.js`):** Added regression tests 4 & 5 covering `computeStage6HardMaxKhmerChars`, all rules, and `fast_ocr`/`standard` runtime prompt injection.
+  - **Verification:** `node --test backend/tests/stage6_khmer_translation_quality_rules.test.js backend/tests/stage6_fast_ocr_timeout_and_quota_cascade.test.js` (**14/14 PASS**), `npm run check:all` (**212/212 PASS**), `git diff --check` (**PASS**).
+- **Active Environment:** Local Studio Backend (`http://localhost:5000` — **restart backend** to load updated Stage 6 rules), Frontend Vite Dev Server (`http://localhost:5175`), uncommitted Stage 6 edits on `main`.
+- **Next Steps:** Restart backend (`node server.js` in `backend/`), open Batch Studio → `⚡ Script Fast` → `1. Script ខ្មែរ` → select EP 12–150 → click `ធ្វើឡើងវិញ (139)`. Commit & push Stage 6 changes to `main` when ready.
+
+### Previous Entry (2026-12-18 20:28)
+- **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-18 20:28 (UTC+7)
+- **Branch:** `main` (uncommitted working tree on top of `0d3f377`)
+- **Summary:** Integrated all 4 drop-in SRT translator fixes from `banner/` into `backend/services/srtTranslator/` (`srtQualityVerifier.js`, `srtSkillPromptBuilder.js`, `srtTranslatorAiCaller.js`, `srtTranslatorEngine.js`) and added unit tests in `backend/tests/srt_ai_translator.test.js` (`B-1` through `B-7b`):
+  - **7 Fixes Verified Against Real Repo & `translationQuality.js`:** Duration budget (`max6ch` for 0.4s + `LIP_SYNC_LONG` error), pronoun direction (`我`/`你` never swap), no invented `បង/អូន/ឯង` without cast sheet lock, 14-item idiom glossary, split-sentence duration split + neighbor KM/duration in repair prompt, `completed_with_warnings` always writing `.km.srt` with `canResume=true` (resume jumps straight to repair), English title leak (`General` flagged as `DISALLOWED_LATIN`), profile scrubbing, robust 429/503/504/ETIMEDOUT detection, and 900s non-daily cooldown cap.
+  - **Verification:** `node --test backend/tests/srt_ai_translator.test.js` (**23/23 PASS**), `npm run check:all` (**212/212 PASS**), `git diff --check` (**PASS**). `banner/` left untouched.
+  - **UI Note for Future Frontend Fix:** `frontend/src/components/srt-translator/SrtTranslatorPage.jsx:707` currently gates the inline Download/Auto-Split box on `activeJob?.status === 'completed'` only (file still appears in library and Resume button works, but inline box won't render for `completed_with_warnings` until updated).
+- **Active Environment:** Local Studio Backend (`http://localhost:5000` — restart backend to load updated SRT translator), Frontend Vite Dev Server (`http://localhost:5175`), uncommitted changes on `main`.
+- **Next Steps:** Decide whether to also update `SrtTranslatorPage.jsx` for `completed_with_warnings` inline box, then commit (and push if ready) and restart backend.
+
+### Previous Entry (2026-12-18 20:15)
+- **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-18 20:15 (UTC+7)
+- **Branch:** `main` (HEAD `0d3f377fd89661c4f740846b6e89aa2b15ea029e`, fast-forward merged from `feature/step1-script-ocr-asr`, pushed `origin/feature/step1-script-ocr-asr`)
+- **Summary:** Completed 4-step branch cleanup, merge, and Step 1 SRT Translator Khmer dubbing quality upgrade:
+  1. **Step 1 (`fix/studio-persistence-and-pronouns` → commit `9e0957c`):** Confirmed via commit `ef10eca3` that `VIDEO_CHUNK_SIZE` was intentionally bumped from `2MB` to `4MB` in both `backend/middleware/mediaStream.js:30` and `backend/tests/media_stream_segment_cache.test.js:15`; updated stale test fixture in `frontend/src/utils/videoPreloadUtils.test.js` (5MB fixture asserting 4MB cap `bytes 0-4194303/5242880`). `npm run check:all` passed **212/212**.
+  2. **Step 2 (`feature/step1-script-ocr-asr`):** Fast-forward merged `fix/studio-persistence-and-pronouns` (`7b777ab..9e0957c`, 0 conflicts). `npm run check:all` passed **212/212**.
+  3. **Step 3 (Step 1 SRT Translator Quality → commit `0d3f377`):** Upgraded `srtSkillPromptBuilder.js`, `srtQualityVerifier.js`, `srtTranslatorEngine.js`, and `backend/tests/srt_ai_translator.test.js` with all 9 spoken-Khmer dubbing rules (short duration-fitted lines, meaning/emotion, speaker-aware pronouns, 16 localized titles + short greetings, single consistent romanized name + previous-context reuse, natural spoken numbers/money/dates, viewer-friendly tone, Khmer-only output), 1:1 cue & empty-cue preservation, and non-overridable core rules across `zh`/`en`/`mixed` and resumed checkpoints. Verified `node --test backend/tests/srt_ai_translator.test.js` (**18/18 PASS**) and `npm run check:all` (**212/212 PASS**).
+  4. **Step 4:** Pushed `feature/step1-script-ocr-asr` to `origin` (`7b777ab..0d3f377`) and fast-forward merged into local `main` (`8ba498d..0d3f377`, 0 conflicts).
+- **Active Environment:** Local Studio Backend (`http://localhost:5000` — restart backend to load updated SRT translator), Frontend Vite Dev Server (`http://localhost:5175`), local `main` at `0d3f377` (not pushed to `origin/main`).
+- **Next Steps:** Restart backend (`node server.js` in `backend/`) to test the upgraded Step 1 SRT Translator live; run `git push origin main` when ready to publish `main`.
+
+### Previous Entry (2026-12-18 19:48)
+- **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-18 19:48 (UTC+7)
 - **Summary:** Completed full removal of all purple pronoun/relationship pills (`→ ... · ...`), Relationship Matrix UI, and automatic per-segment relationship tagging (plus EP 1–4 text-edit persistence & 502 `VOICE_MISMATCH` fixes):
   1. **Frontend UI & Pill Removal (`ClipInspectorPanel.jsx`, `ScriptReviewTab.jsx`, `EpisodesTab.jsx`, `pronounUtils.js`):** Removed all `pronounBadge` / `inspector-pronoun-pill` / `segment-pronoun-pill` rendering, removed `<RelationshipPronounMatrix />` from `EpisodesTab.jsx`, and made `getSegmentPronounBadgeInfo()` always return `null`.

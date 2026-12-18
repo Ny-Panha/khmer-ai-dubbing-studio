@@ -1790,6 +1790,30 @@ function computeKhmerSlotBudget(durationSec = 1.5) {
   };
 }
 
+/**
+ * Hard-max spoken-Khmer dubbing char budget synced with srtSkillPromptBuilder (commit ebaef78):
+ * ~13 Khmer chars/sec, min 6 (0.4s cue), max 78 chars.
+ */
+function computeStage6HardMaxKhmerChars(durationSec = 1.5) {
+  const safeDur = Math.max(0.4, Number(durationSec) || 1.5);
+  return Math.min(78, Math.max(6, Math.round(safeDur * 13)));
+}
+
+/**
+ * Compact, token-efficient spoken-Khmer dubbing rules (synced with srtSkillPromptBuilder commit ebaef78)
+ * applied to both Fast OCR and Standard Stage 6 Mode A prompts.
+ */
+const STAGE6_SPOKEN_KHMER_DUBBING_RULES = `SPOKEN-KHMER DUBBING RULES (NON-OVERRIDABLE — APPLY TO BOTH FAST OCR & STANDARD MODES):
+- DURATION HARD MAX: Keep every line short, punchy spoken Khmer fitting cue duration (~13 Khmer chars/sec: maxKhmerChars = Math.min(78, Math.max(6, Math.round(durationSec * 13))), 1-2s ≈ 3-8 words, 0.4s max 6 chars). Each cue's maxKhmerChars is a HARD MAX — cut filler/wordiness first, never meaning.
+- PRONOUN DIRECTION (NEVER SWAP): 我 = អ្នកនិយាយ (SPEAKER), 你 = អ្នកស្តាប់ (LISTENER). BAD: 我会喜欢你 => បងនឹងស្រឡាញ់អូនមែនទេ? GOOD (girl speaking to a man): ឲ្យខ្ញុំស្រឡាញ់បងមែន?
+- NO INVENTED បង/អូន/ឯង: Use បង/អូន/ឯង ONLY when context or locked cast/relationship sheet proves that pair; default to natural ខ្ញុំ/អ្នក/គាត់/នាង (never auto-emit relationship tags or ចៅ/លោកតា/លោកយាយ unless explicitly locked).
+- 16 LOCALIZED TITLES (NEVER CHINESE/ENGLISH/PINYIN): 小姐=អ្នកនាង, 少爷=លោកប្រុស, 姑爷=កូនប្រសា, 老太太=យាយចាស់, 老公=ប្តី, 姐=បងស្រី, 妈=ម៉ាក់, 爸=ប៉ា, 哥=បងប្រុស, 弟=ប្អូនប្រុស, 妹=ប្អូនស្រី, 奶奶=យាយ, 爷爷=តា, 老师=គ្រូ, 总裁=លោកប្រធាន, 夫人=លោកស្រី. Keep greeting lists short: 小姐少爷姑爷 => អ្នកនាង លោកប្រុស កូនប្រសា.
+- IDIOM GLOSSARY (MEANING, NEVER LITERAL): 戴绿帽子=ត្រូវគេក្បត់, 普信=ជឿជាក់ខ្លួនឯងពេក, 厚颜无耻=មុខក្រាស់, 脑子有毛病=ឆ្កួត, 吃醋=ប្រចណ្ឌ, 心疼=អាណិតឈឺចិត្តជំនួស, 撒娇=ធ្វើឫកគួរឲ្យស្រឡាញ់, 傲娇=រឹងមាត់ទន់ចិត្ត, 绿茶=ស្រីពុតត្បុត, 渣男=ប្រុសក្បត់ចិត្ត, 白莲花=ស្រីធ្វើខ្លួនស្អាតស្អំ, 打脸=ធ្វើឲ្យខ្មាស់មុខ, 逆袭=ត្រឡប់ឈ្នះវិញ, 宠妻=តាមចិត្តប្រពន្ធខ្លាំង.
+- SPLIT SENTENCES ACROSS CUES: Consecutive cues of one sentence keep ONE speaker and ONE pronoun set (never flip speaker mid-sentence) and split Khmer proportional to cue durations within each cue's HARD MAX (e.g. 你的未婚夫都不在乎 1.4s + 当面戴绿帽子的吗 0.4s => សូម្បីគូដណ្តឹងនាង + គេក្បត់មុខក៏មិនខ្វល់?).
+- NAMES, NUMBERS, TONE & CLEAN OUTPUT: Lock ONE consistent Capitalized Spaced Hanyu Pinyin name per character; phrase numbers/money/dates in natural spoken Khmer (1万=1 ម៉ឺន, 10万=10 ម៉ឺន, 100万=1 លាន, 1亿=100 លាន, 10亿=1 ពាន់លាន); keep a viewer-friendly tone (harsh pronouns ONLY on clear insults/arguments, no gratuitous vulgarity); output Khmer-only single-line dialogue (ZERO notes, brackets/parentheses, Chinese, English titles, or Thai).`;
+
+const STAGE6_SPOKEN_KHMER_DUBBING_RULES_COMPACT = `SPOKEN-KHMER DUBBING CORE: maxKhmerChars is a HARD MAX (1-2s ≈ 3-8 words, 0.4s max 6 chars); NEVER swap 我(speaker)/你(listener) (e.g. 我会喜欢你 => ឲ្យខ្ញុំស្រឡាញ់បងមែន?); default ខ្ញុំ/អ្នក/គាត់/នាង (no invented បង/អូន/ឯង or ចៅ/លោកតា/លោកយាយ); localize titles (小姐=អ្នកនាង, 少爷=លោកប្រុស, 姑爷=កូនប្រសា, 老太太=យាយចាស់, 老公=ប្តី, 总裁=លោកប្រធាន, 夫人=លោកស្រី); idioms=meaning (戴绿帽子=ត្រូវគេក្បត់, 普信=ជឿជាក់ខ្លួនឯងពេក, 绿茶=ស្រីពុតត្បុត, 渣男=ប្រុសក្បត់ចិត្ត, 打脸=ធ្វើឲ្យខ្មាស់មុខ); split sentences keep ONE speaker/pronoun set; Khmer-only output (no notes/brackets/Chinese/English titles/Thai).`;
+
 function buildRetrySegmentPayload(dialogueList, globalIdx) {
   const s = dialogueList[globalIdx];
   const prevSeg = globalIdx > 0 ? dialogueList[globalIdx - 1] : null;
@@ -1814,7 +1838,7 @@ function buildRetrySegmentPayload(dialogueList, globalIdx) {
     ...(nextChinese ? { nextContext: nextChinese } : {}),
     durationSec: budget.durationSec,
     maxKhmerWords: budget.maxKhmerWords,
-    maxKhmerChars: budget.maxKhmerChars,
+    maxKhmerChars: computeStage6HardMaxKhmerChars(budget.durationSec),
     speaker: s.speaker || 'តួអង្គ',
     detectedGender: s.voiceGender || 'unknown',
     ...(s.addresseeId ? { addresseeId: s.addresseeId } : {}),
@@ -1960,6 +1984,9 @@ module.exports = {
   resolveBatchTranslationMatches,
   applyBatchTranslations,
   computeKhmerSlotBudget,
+  computeStage6HardMaxKhmerChars,
+  STAGE6_SPOKEN_KHMER_DUBBING_RULES,
+  STAGE6_SPOKEN_KHMER_DUBBING_RULES_COMPACT,
   buildRetrySegmentPayload,
   clearRescuedSegmentFailureState,
   extractSingleLineRescueCandidate,
