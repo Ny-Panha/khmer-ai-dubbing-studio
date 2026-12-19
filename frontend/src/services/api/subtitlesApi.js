@@ -198,7 +198,7 @@ export async function applyBridgeScriptApi({
   return await parseResponseJson(res, 'Failed to apply ChatGPT Bridge script');
 }
 
-export function parseContentDispositionFilename(headerValue, fallbackName = 'all_episodes_srt.zip') {
+export function parseContentDispositionFilename(headerValue, fallbackName = 'all_episodes_srt.km.srt') {
   const header = String(headerValue || '');
   const utf8Match = header.match(/filename\*\s*=\s*UTF-8''([^;\s]+)/i);
   if (utf8Match && utf8Match[1]) {
@@ -214,7 +214,7 @@ export function parseContentDispositionFilename(headerValue, fallbackName = 'all
 }
 
 /**
- * Download all selected episodes' Khmer SRT files as a single streamed ZIP archive.
+ * Download all selected episodes' Khmer SRT merged into ONE continuous `.km.srt` file.
  */
 export async function downloadAllEpisodesSrtApi({
   seriesId,
@@ -237,15 +237,16 @@ export async function downloadAllEpisodesSrtApi({
   });
 
   if (!res.ok) {
-    await parseResponseJson(res, 'Failed to download SRT ZIP');
+    await parseResponseJson(res, 'Failed to download merged SRT');
   }
 
   const fileName = parseContentDispositionFilename(
     res.headers.get('Content-Disposition'),
-    projectName ? `${projectName}_all_srt.zip` : 'all_episodes_srt.zip'
+    projectName ? `${projectName}_all_srt.km.srt` : 'all_episodes_srt.km.srt'
   );
   const includedCount = Number(res.headers.get('X-SRT-Included-Count') || 0);
   const skippedCount = Number(res.headers.get('X-SRT-Skipped-Count') || 0);
+  const totalCues = Number(res.headers.get('X-SRT-Total-Cues') || 0);
   let skippedEpisodes = [];
   const rawSkipped = res.headers.get('X-SRT-Skipped-Episodes');
   if (rawSkipped) {
@@ -278,6 +279,7 @@ export async function downloadAllEpisodesSrtApi({
     fileName,
     includedCount,
     skippedCount,
+    totalCues,
     skippedEpisodes,
     sizeBytes: blob.size,
   };

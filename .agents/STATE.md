@@ -7,6 +7,17 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-19 09:54 (UTC+7)
+- **Branch:** `fix/batch-download-all-srt` (branched from `main` at `ebaef78`, LOCAL commits only — NOT pushed, NOT merged to `main`)
+- **Summary:** Updated **"ទាញយក SRT ទាំងអស់ (Download All SRT)"** to download ONE merged continuous Khmer `.km.srt` file (instead of `.zip`) per Nha's request:
+  1. **Backend Merged `.km.srt` Stream (`backend/utils/episodeSrtExport.js`, `backend/routes/seriesSrtExportRoutes.js`, `backend/server.js`; removed unused `backend/utils/zipStreamWriter.js`):** `POST /api/series/:seriesId/download-all-srt` now streams one UTF-8 BOM `.km.srt` (`<project>_all_srt.km.srt` or `all_episodes_srt.km.srt`) containing all selected ready episodes sorted `EP001..EPN` with sequential cue indices `1..Total` and cumulative video-duration timestamp offsets (`resolveEpisodeDurationSec`), zero temp files, zero Gemini calls, plus `X-SRT-Total-Cues` and skipped EP headers. Single-EP selection remains byte-identical to `GET /api/series/:seriesId/episodes/:episodeId/srt`.
+  2. **Frontend (`frontend/src/services/api/subtitlesApi.js`, `frontend/src/components/dashboard/gemini-route/BatchQueueSection.jsx`):** Updated fallback filename to `.km.srt`, read `X-SRT-Total-Cues`, and updated button tooltip/loading/error copy from ZIP to `.srt`.
+  3. **Verification:** `backend/tests/batch_download_all_srt.test.js` **4/4 PASS** (`900ms`), `npm run check:all` **ALL GATES PASSED** (`9.40s`, **212/212** core tests, lint 0 errors, Vite build PASS), read-only real-project smoke test on `醉醒见红本，三十天约定第四季` (`521ms`, 150/150 EPs, `4,153` cues, `476 KB` `.km.srt`).
+- **Active Environment:** Local branch `fix/batch-download-all-srt` (restart backend `node server.js` to load merged `.km.srt` endpoint; refresh Studio `F5`).
+- **Next Steps:** Restart backend (`node server.js` in `backend/`), refresh Studio (`F5`), and click `ទាញយក SRT ទាំងអស់ (Download All SRT) (150)` to download the single merged `.km.srt` file.
+
+### Previous Entry (2026-12-19 09:45)
+- **Tool:** Antigravity IDE
 - **Timestamp:** 2026-12-19 09:45 (UTC+7)
 - **Branch:** `fix/batch-download-all-srt` (branched from `main` at `ebaef78`, LOCAL commit only — NOT pushed, NOT merged to `main`)
 - **Summary:** Added 1-click **"ទាញយក SRT ទាំងអស់ (Download All SRT)"** streaming ZIP export to Batch Episode Queue:

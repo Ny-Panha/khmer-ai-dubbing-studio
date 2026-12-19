@@ -173,7 +173,7 @@ export default function BatchQueueSection({
       });
       setSrtDownloadReport(result);
     } catch (err) {
-      setSrtDownloadError(err?.message || 'មិនអាចទាញយក ZIP SRT បានទេ');
+      setSrtDownloadError(err?.message || 'មិនអាចទាញយក file .SRT បានទេ');
     } finally {
       setIsDownloadingAllSrt(false);
     }
@@ -337,7 +337,7 @@ export default function BatchQueueSection({
             title={
               selectedSrtReadyCount === 0
                 ? 'គ្មានភាគដែលបានជ្រើសមាន Khmer SRT រួចរាល់ទេ (0 selected episodes have SRT ready)'
-                : `ទាញយក Khmer SRT ទាំងអស់ជា file .zip (${selectedSrtReadyCount}/${selectedTargetEpisodes.length} selected ready)`
+                : `ទាញយក Khmer SRT ទាំងអស់បូកជា file .srt តែមួយ (${selectedSrtReadyCount}/${selectedTargetEpisodes.length} selected ready)`
             }
             style={{
               height: 28,
@@ -366,7 +366,7 @@ export default function BatchQueueSection({
               : <Download size={12} />}
             <span>
               {isDownloadingAllSrt
-                ? `កំពុងរៀបចំ ZIP... (${selectedSrtReadyCount})`
+                ? `កំពុងរៀបចំ SRT... (${selectedSrtReadyCount})`
                 : `ទាញយក SRT ទាំងអស់ (Download All SRT) (${selectedSrtReadyCount})`}
             </span>
           </button>
@@ -496,7 +496,7 @@ export default function BatchQueueSection({
             gap: 10,
           }}
         >
-          <span>{`ទាញយក SRT ZIP បរាជ័យ៖ ${srtDownloadError}`}</span>
+          <span>{`ទាញយក SRT បរាជ័យ៖ ${srtDownloadError}`}</span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             <button
               type="button"

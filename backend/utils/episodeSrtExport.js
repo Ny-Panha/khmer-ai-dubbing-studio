@@ -115,8 +115,10 @@ function hasEpisodeKhmerSrtReady(ep) {
 /**
  * Serialize episode segments into exact SRT text matching frontend `cuesToSrtString`.
  */
-function buildEpisodeSrtText(segments = [], { lang = 'km' } = {}) {
+function buildEpisodeSrtText(segments = [], { lang = 'km', startCueIndex = 1, offsetSec = 0 } = {}) {
   if (!Array.isArray(segments) || segments.length === 0) return '';
+  const safeOffset = Number.isFinite(Number(offsetSec)) ? Math.max(0, Number(offsetSec)) : 0;
+  const baseIdx = Number.isInteger(startCueIndex) && startCueIndex > 0 ? startCueIndex : 1;
   return segments
     .map((seg, idx) => {
       const startSec = Number.isFinite(Number(seg?.startSec))
@@ -126,10 +128,10 @@ function buildEpisodeSrtText(segments = [], { lang = 'km' } = {}) {
         ? Number(seg.endSec)
         : (parseSrtTimecodeToSeconds(String(seg?.end || '')) || (startSec + 2.0));
       const endSec = rawEnd > startSec ? rawEnd : parseFloat((startSec + 1.5).toFixed(3));
-      const startTc = formatSecondsToSrtTimecode(startSec);
-      const endTc = formatSecondsToSrtTimecode(endSec);
+      const startTc = formatSecondsToSrtTimecode(startSec + safeOffset);
+      const endTc = formatSecondsToSrtTimecode(endSec + safeOffset);
       const lineText = String(getSegmentCueText(seg, lang) || '').trim();
-      return `${idx + 1}\n${startTc} --> ${endTc}\n${lineText}`;
+      return `${baseIdx + idx}\n${startTc} --> ${endTc}\n${lineText}`;
     })
     .join('\n\n');
 }
@@ -141,6 +143,41 @@ function buildEpisodeSrtBuffer(segments = [], options = {}) {
   const srtText = buildEpisodeSrtText(segments, options);
   if (!srtText) return null;
   return Buffer.from('\uFEFF' + srtText, 'utf8');
+}
+
+/**
+ * Resolve an episode's duration in seconds for cumulative full-movie SRT timestamp shifting.
+ * Prefers actual video duration metadata so merged SRT stays locked with FFmpeg merged video,
+ * falling back to the last segment's endSec when video metadata is unavailable.
+ */
+function resolveEpisodeDurationSec(ep, segments = null) {
+  const candidates = [
+    ep?.duration,
+    ep?.metadata?.durationSec,
+    ep?.metadata?.duration,
+    ep?.video?.durationSec,
+    ep?.video?.duration,
+    ep?.sourceEndSec,
+  ];
+  for (const val of candidates) {
+    const num = Number(val);
+    if (Number.isFinite(num) && num > 0) {
+      return num;
+    }
+  }
+  const segs = Array.isArray(segments) ? segments : getEpisodeStoredSegments(ep);
+  let maxEnd = 0;
+  for (const seg of segs) {
+    const startSec = Number.isFinite(Number(seg?.startSec))
+      ? Number(seg.startSec)
+      : (parseSrtTimecodeToSeconds(String(seg?.start || '0')) || 0);
+    const rawEnd = Number.isFinite(Number(seg?.endSec))
+      ? Number(seg.endSec)
+      : (parseSrtTimecodeToSeconds(String(seg?.end || '')) || (startSec + 2.0));
+    const endSec = rawEnd > startSec ? rawEnd : startSec + 1.5;
+    if (endSec > maxEnd) maxEnd = endSec;
+  }
+  return maxEnd;
 }
 
 function resolveEpisodeNumber(ep, fallbackIndex = 0) {
@@ -160,7 +197,7 @@ function formatEpisodeSrtFileName(epNumber, { lang = 'km', padWidth = 3 } = {}) 
   return lang === 'source' ? `EP${padded}.zh.srt` : `EP${padded}.km.srt`;
 }
 
-function buildAllSrtZipFileName(projectName = '') {
+function buildAllSrtFileName(projectName = '') {
   const raw = String(projectName || '').trim();
   const sanitized = raw
     .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
@@ -171,24 +208,24 @@ function buildAllSrtZipFileName(projectName = '') {
 
   if (!sanitized) {
     return {
-      utf8FileName: 'all_episodes_srt.zip',
-      asciiFileName: 'all_episodes_srt.zip',
+      utf8FileName: 'all_episodes_srt.km.srt',
+      asciiFileName: 'all_episodes_srt.km.srt',
     };
   }
 
-  const utf8FileName = `${sanitized}_all_srt.zip`;
+  const utf8FileName = `${sanitized}_all_srt.km.srt`;
   const asciiBase = sanitized
     .replace(/[^\x20-\x7e]/g, '')
     .replace(/[^A-Za-z0-9._-]/g, '_')
     .replace(/_+/g, '_')
     .replace(/^[._-]+|[._-]+$/g, '');
-  const asciiFileName = asciiBase ? `${asciiBase}_all_srt.zip` : 'all_episodes_srt.zip';
+  const asciiFileName = asciiBase ? `${asciiBase}_all_srt.km.srt` : 'all_episodes_srt.km.srt';
 
   return { utf8FileName, asciiFileName };
 }
 
 function buildContentDispositionHeader(utf8FileName, asciiFileName) {
-  const safeAscii = String(asciiFileName || 'download.zip').replace(/["\\\r\n]/g, '_');
+  const safeAscii = String(asciiFileName || 'all_episodes_srt.km.srt').replace(/["\\\r\n]/g, '_');
   const encodedUtf8 = encodeURIComponent(utf8FileName || safeAscii)
     .replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
   return `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodedUtf8}`;
@@ -202,8 +239,9 @@ module.exports = {
   hasEpisodeKhmerSrtReady,
   buildEpisodeSrtText,
   buildEpisodeSrtBuffer,
+  resolveEpisodeDurationSec,
   resolveEpisodeNumber,
   formatEpisodeSrtFileName,
-  buildAllSrtZipFileName,
+  buildAllSrtFileName,
   buildContentDispositionHeader,
 };

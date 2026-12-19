@@ -1,14 +1,14 @@
 'use strict';
 
 /**
- * Series Episode SRT Download & Batch Streaming ZIP Export Routes
+ * Series Episode SRT Download & Batch Merged .km.srt Stream Export Routes
  * Mounted under `/api/series` in `routes/seriesRoutes.js`.
  *
  * Security & Containment:
  * - Same local-studio access model and strict path containment as `routes/seriesRoutes.js`
  *   and `routes/srtTranslatorRoutes.js` (`sanitizeProjectName`, `sanitizeEpisodeId`,
  *   `isSafeUploadPathAsync`).
- * - Strictly read-only: ZERO disk writes, ZERO temp zip files, ZERO Gemini/AI calls.
+ * - Strictly read-only: ZERO disk writes, ZERO temp files, ZERO Gemini/AI calls.
  */
 
 const fs = require('node:fs');
@@ -25,13 +25,14 @@ const {
 const {
   getEpisodeStoredSegments,
   hasEpisodeKhmerSrtReady,
+  buildEpisodeSrtText,
   buildEpisodeSrtBuffer,
+  resolveEpisodeDurationSec,
   resolveEpisodeNumber,
   formatEpisodeSrtFileName,
-  buildAllSrtZipFileName,
+  buildAllSrtFileName,
   buildContentDispositionHeader,
 } = require('../utils/episodeSrtExport');
-const { createZipStreamer } = require('../utils/zipStreamWriter');
 
 const READ_CONCURRENCY = 12;
 
@@ -131,7 +132,8 @@ function registerSeriesSrtExportRoutes(router, options = {}) {
     }
   });
 
-  // Batch streaming ZIP download of selected episodes' Khmer SRTs.
+  // Batch download of selected episodes merged into ONE continuous Khmer `.km.srt` file
+  // (sorted EP001..EPN, sequential cue numbers 1..Total, cumulative episode timestamp offsets).
   router.post('/:seriesId/download-all-srt', async (req, res) => {
     let clientDisconnected = false;
     const onClose = () => {
@@ -215,26 +217,22 @@ function registerSeriesSrtExportRoutes(router, options = {}) {
           return { skipped: true, epNum: item.epNum };
         }
         const segments = getEpisodeStoredSegments(fullEp);
-        const srtBuf = buildEpisodeSrtBuffer(segments, { lang: 'km' });
-        if (!srtBuf) {
+        if (!Array.isArray(segments) || segments.length === 0) {
           return { skipped: true, epNum: item.epNum };
         }
         return {
           skipped: false,
           epNum: item.epNum,
           epId: item.ep.id,
-          srtBuf,
+          segments,
+          durationSec: resolveEpisodeDurationSec(fullEp, segments),
         };
       });
 
       if (clientDisconnected) return undefined;
 
-      const padWidth = Math.max(
-        3,
-        ...matched.map((item) => String(item.epNum).length)
-      );
-      const usedNames = new Set();
       const readyEntries = [];
+      let totalCues = 0;
 
       for (const result of loadedResults) {
         if (!result) continue;
@@ -242,16 +240,8 @@ function registerSeriesSrtExportRoutes(router, options = {}) {
           skippedEpisodes.push(result.epNum);
           continue;
         }
-        let fileName = formatEpisodeSrtFileName(result.epNum, { lang: 'km', padWidth });
-        if (usedNames.has(fileName)) {
-          fileName = `EP${String(result.epNum).padStart(padWidth, '0')}_${sanitizeEpisodeId(result.epId)}.km.srt`;
-        }
-        usedNames.add(fileName);
-        readyEntries.push({
-          epNum: result.epNum,
-          fileName,
-          srtBuf: result.srtBuf,
-        });
+        readyEntries.push(result);
+        totalCues += result.segments.length;
       }
 
       skippedEpisodes.sort((a, b) => {
@@ -274,25 +264,40 @@ function registerSeriesSrtExportRoutes(router, options = {}) {
       const rawProjectName = typeof req.body?.projectName === 'string' && req.body.projectName.trim()
         ? req.body.projectName.trim()
         : (manifest.title || manifest.name || '');
-      const { utf8FileName, asciiFileName } = buildAllSrtZipFileName(rawProjectName);
+      const { utf8FileName, asciiFileName } = buildAllSrtFileName(rawProjectName);
       const skippedHeaderList = skippedEpisodes.slice(0, 500);
 
-      res.set('Content-Type', 'application/zip');
+      res.set('Content-Type', 'text/plain; charset=utf-8');
       res.set('Content-Disposition', buildContentDispositionHeader(utf8FileName, asciiFileName));
       res.set('Cache-Control', 'no-store');
       res.set('X-SRT-Included-Count', String(readyEntries.length));
       res.set('X-SRT-Skipped-Count', String(skippedEpisodes.length));
+      res.set('X-SRT-Total-Cues', String(totalCues));
       res.set('X-SRT-Skipped-Episodes', encodeURIComponent(JSON.stringify(skippedHeaderList)));
       if (typeof res.flushHeaders === 'function') {
         res.flushHeaders();
       }
 
-      const zip = createZipStreamer(res);
-      for (const entry of readyEntries) {
+      // Stream UTF-8 BOM + each episode's SRT block directly to HTTP response (zero temp files)
+      res.write('\uFEFF', 'utf8');
+      let cueIndex = 1;
+      let offsetSec = 0;
+      for (let i = 0; i < readyEntries.length; i++) {
         if (clientDisconnected || res.destroyed) return undefined;
-        await zip.addEntry(entry.fileName, entry.srtBuf);
+        const entry = readyEntries[i];
+        const blockText = buildEpisodeSrtText(entry.segments, {
+          lang: 'km',
+          startCueIndex: cueIndex,
+          offsetSec,
+        });
+        if (i > 0) {
+          res.write('\n\n', 'utf8');
+        }
+        res.write(blockText, 'utf8');
+        cueIndex += entry.segments.length;
+        offsetSec += entry.durationSec;
       }
-      await zip.finalize();
+      res.end();
       return undefined;
     } catch (err) {
       if (!res.headersSent) {

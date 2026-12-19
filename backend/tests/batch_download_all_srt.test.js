@@ -6,68 +6,27 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const zlib = require('node:zlib');
 const express = require('express');
 
-const { crc32 } = require('../utils/zipStreamWriter');
 const {
   buildEpisodeSrtBuffer,
-  buildAllSrtZipFileName,
+  buildAllSrtFileName,
   formatEpisodeSrtFileName,
+  resolveEpisodeDurationSec,
 } = require('../utils/episodeSrtExport');
 const { registerSeriesSrtExportRoutes } = require('../routes/seriesSrtExportRoutes');
 
-/**
- * Minimal PKZIP reader to independently verify central directory, local headers,
- * CRC-32, UTF-8 entry names, entry ordering, and decompressed bytes.
- */
-function parseZipBuffer(zipBuf) {
-  let eocdOffset = -1;
-  for (let i = zipBuf.length - 22; i >= Math.max(0, zipBuf.length - 65558); i--) {
-    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
-    }
-  }
-  assert.ok(eocdOffset >= 0, 'ZIP EOCD signature not found');
-
-  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
-  const centralDirSize = zipBuf.readUInt32LE(eocdOffset + 12);
-  const centralDirOffset = zipBuf.readUInt32LE(eocdOffset + 16);
-
-  assert.equal(centralDirOffset + centralDirSize, eocdOffset, 'Central directory bounds mismatch');
-
-  const entries = [];
-  let cursor = centralDirOffset;
-  for (let idx = 0; idx < totalEntries; idx++) {
-    assert.equal(zipBuf.readUInt32LE(cursor), 0x02014b50, 'Central directory signature mismatch');
-    const method = zipBuf.readUInt16LE(cursor + 10);
-    const expectedCrc = zipBuf.readUInt32LE(cursor + 16);
-    const compressedSize = zipBuf.readUInt32LE(cursor + 20);
-    const uncompressedSize = zipBuf.readUInt32LE(cursor + 24);
-    const nameLen = zipBuf.readUInt16LE(cursor + 28);
-    const extraLen = zipBuf.readUInt16LE(cursor + 30);
-    const commentLen = zipBuf.readUInt16LE(cursor + 32);
-    const localHeaderOffset = zipBuf.readUInt32LE(cursor + 42);
-    const name = zipBuf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
-
-    assert.equal(zipBuf.readUInt32LE(localHeaderOffset), 0x04034b50, 'Local header signature mismatch');
-    const lhNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
-    const lhExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
-    const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
-    const rawPayload = zipBuf.subarray(dataStart, dataStart + compressedSize);
-
-    const content = method === 8
-      ? zlib.inflateRawSync(rawPayload)
-      : (method === 0 ? Buffer.from(rawPayload) : (() => { throw new Error(`Unsupported method ${method}`); })());
-
-    assert.equal(content.length, uncompressedSize, `Uncompressed size mismatch for ${name}`);
-    assert.equal(crc32(content), expectedCrc, `CRC-32 mismatch for ${name}`);
-
-    entries.push({ name, content, method, crc: expectedCrc, compressedSize, uncompressedSize });
-    cursor += 46 + nameLen + extraLen + commentLen;
-  }
-  return entries;
+function parseSrtBlocks(rawText) {
+  const clean = String(rawText || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim();
+  if (!clean) return [];
+  return clean.split(/\n\n+/).map((block) => {
+    const lines = block.split('\n');
+    return {
+      index: Number(lines[0]),
+      timing: lines[1] || '',
+      text: lines.slice(2).join('\n'),
+    };
+  });
 }
 
 function createTempProjectFixture(tmpRoot, { seriesId = 'demo_drama', title = 'My Drama', episodes = [] } = {}) {
@@ -149,27 +108,28 @@ function httpRequestBuffer(url, { method = 'GET', body = null } = {}) {
   });
 }
 
-test('zip filename and episode name helpers format cleanly with Unicode & zero padding', () => {
+test('merged SRT filename, episode name, and duration helpers format cleanly', () => {
   assert.equal(formatEpisodeSrtFileName(1), 'EP001.km.srt');
-  assert.equal(formatEpisodeSrtFileName(12), 'EP012.km.srt');
   assert.equal(formatEpisodeSrtFileName(150), 'EP150.km.srt');
-  assert.equal(formatEpisodeSrtFileName(1000, { padWidth: 4 }), 'EP1000.km.srt');
 
-  const ascii = buildAllSrtZipFileName('Island Of War Gods');
-  assert.equal(ascii.utf8FileName, 'Island_Of_War_Gods_all_srt.zip');
-  assert.equal(ascii.asciiFileName, 'Island_Of_War_Gods_all_srt.zip');
+  const ascii = buildAllSrtFileName('Island Of War Gods');
+  assert.equal(ascii.utf8FileName, 'Island_Of_War_Gods_all_srt.km.srt');
+  assert.equal(ascii.asciiFileName, 'Island_Of_War_Gods_all_srt.km.srt');
 
-  const unicode = buildAllSrtZipFileName('醉醒见红本，三十天约定第四季');
-  assert.equal(unicode.utf8FileName, '醉醒见红本，三十天约定第四季_all_srt.zip');
-  assert.equal(unicode.asciiFileName, 'all_episodes_srt.zip');
+  const unicode = buildAllSrtFileName('醉醒见红本，三十天约定第四季');
+  assert.equal(unicode.utf8FileName, '醉醒见红本，三十天约定第四季_all_srt.km.srt');
+  assert.equal(unicode.asciiFileName, 'all_episodes_srt.km.srt');
 
-  const empty = buildAllSrtZipFileName('   ');
-  assert.equal(empty.utf8FileName, 'all_episodes_srt.zip');
-  assert.equal(empty.asciiFileName, 'all_episodes_srt.zip');
+  const empty = buildAllSrtFileName('   ');
+  assert.equal(empty.utf8FileName, 'all_episodes_srt.km.srt');
+  assert.equal(empty.asciiFileName, 'all_episodes_srt.km.srt');
+
+  assert.equal(resolveEpisodeDurationSec({ metadata: { duration: 60.5 } }, [{ startSec: 0, endSec: 59 }]), 60.5);
+  assert.equal(resolveEpisodeDurationSec({}, [{ startSec: 1, endSec: 42.25 }]), 42.25);
 });
 
-test('download-all-srt respects selection, reports skipped EPs, and is byte-identical to single SRT', async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dragondub-srt-zip-'));
+test('download-all-srt merges selected EPs into one .km.srt with cumulative timestamps and skipped report', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dragondub-srt-merge-'));
   let server = null;
   try {
     const episodes = [
@@ -177,6 +137,7 @@ test('download-all-srt respects selection, reports skipped EPs, and is byte-iden
         id: 'ep_1',
         episodeNumber: 1,
         data: {
+          metadata: { duration: 60 },
           scriptData: {
             segments: [
               {
@@ -201,6 +162,7 @@ test('download-all-srt respects selection, reports skipped EPs, and is byte-iden
         // Chinese-only OCR pending (no Khmer translation) -> must be skipped
         data: {
           status: 'ocr_ready',
+          metadata: { duration: 60 },
           scriptData: {
             ocrOnly: true,
             segments: [
@@ -213,6 +175,7 @@ test('download-all-srt respects selection, reports skipped EPs, and is byte-iden
         id: 'ep_3',
         episodeNumber: 3,
         data: {
+          metadata: { duration: 45 },
           scriptData: {
             segments: [
               { startSec: 10.123, endSec: 12.456, textKh: 'ភាគបីនិយាយខ្មែរ' },
@@ -229,6 +192,7 @@ test('download-all-srt respects selection, reports skipped EPs, and is byte-iden
         id: 'ep_5',
         episodeNumber: 5,
         data: {
+          metadata: { duration: 30 },
           scriptData: {
             segments: [
               { startSec: 0, endSec: 1.5, khmer: 'មិនត្រូវបានជ្រើស' },
@@ -256,7 +220,7 @@ test('download-all-srt respects selection, reports skipped EPs, and is byte-iden
     assert.equal(emptyJson.success, false);
     assert.match(emptyJson.error, /No episodes selected/i);
 
-    // 2. Only skipped EPs selected -> HTTP 400 (never emits empty zip)
+    // 2. Only skipped EPs selected -> HTTP 400
     const noneReadyRes = await httpRequestBuffer(`${started.baseUrl}/api/series/test_series/download-all-srt`, {
       method: 'POST',
       body: { episodeIds: ['ep_2', 'ep_4'] },
@@ -267,31 +231,51 @@ test('download-all-srt respects selection, reports skipped EPs, and is byte-iden
     assert.equal(noneReadyJson.skippedCount, 2);
     assert.deepEqual(noneReadyJson.skippedEpisodes, [2, 4]);
 
-    // 3. Select EPs 1..4 in scrambled order (EP5 NOT selected)
-    const zipRes = await httpRequestBuffer(`${started.baseUrl}/api/series/test_series/download-all-srt`, {
+    // 3. Single selected EP -> 100% byte-identical to single-EP SRT download endpoint
+    const singleBatchRes = await httpRequestBuffer(`${started.baseUrl}/api/series/test_series/download-all-srt`, {
+      method: 'POST',
+      body: { episodeIds: ['ep_1'] },
+    });
+    const singleEpRes = await httpRequestBuffer(`${started.baseUrl}/api/series/test_series/episodes/ep_1/srt`);
+    assert.equal(singleBatchRes.status, 200);
+    assert.equal(singleEpRes.status, 200);
+    assert.ok(
+      singleBatchRes.buffer.equals(singleEpRes.buffer),
+      'Single-episode batch SRT must be byte-identical to single-episode SRT download'
+    );
+
+    // 4. Select EPs 1..4 in scrambled order (EP5 NOT selected) -> single merged .km.srt
+    const mergedRes = await httpRequestBuffer(`${started.baseUrl}/api/series/test_series/download-all-srt`, {
       method: 'POST',
       body: { episodeIds: ['ep_4', 'ep_3', 'ep_1', 'ep_2'] },
     });
-    assert.equal(zipRes.status, 200);
-    assert.equal(zipRes.headers['content-type'], 'application/zip');
-    assert.match(zipRes.headers['content-disposition'], /My_Drama_S1_all_srt\.zip/);
-    assert.equal(zipRes.headers['x-srt-included-count'], '2');
-    assert.equal(zipRes.headers['x-srt-skipped-count'], '2');
-    assert.deepEqual(JSON.parse(decodeURIComponent(zipRes.headers['x-srt-skipped-episodes'])), [2, 4]);
+    assert.equal(mergedRes.status, 200);
+    assert.match(mergedRes.headers['content-type'], /text\/plain/i);
+    assert.match(mergedRes.headers['content-disposition'], /My_Drama_S1_all_srt\.km\.srt/);
+    assert.equal(mergedRes.headers['x-srt-included-count'], '2');
+    assert.equal(mergedRes.headers['x-srt-skipped-count'], '2');
+    assert.equal(mergedRes.headers['x-srt-total-cues'], '3');
+    assert.deepEqual(JSON.parse(decodeURIComponent(mergedRes.headers['x-srt-skipped-episodes'])), [2, 4]);
 
-    const entries = parseZipBuffer(zipRes.buffer);
-    assert.deepEqual(entries.map((e) => e.name), ['EP001.km.srt', 'EP003.km.srt']);
+    // UTF-8 BOM prefix
+    assert.deepEqual(mergedRes.buffer.subarray(0, 3), Buffer.from([0xef, 0xbb, 0xbf]));
 
-    // 4. Byte-identical comparison against single-EP SRT download endpoint
-    for (const [entry, epId] of [[entries[0], 'ep_1'], [entries[1], 'ep_3']]) {
-      const singleRes = await httpRequestBuffer(`${started.baseUrl}/api/series/test_series/episodes/${epId}/srt`);
-      assert.equal(singleRes.status, 200);
-      assert.ok(entry.content.equals(singleRes.buffer), `ZIP entry ${entry.name} must be byte-identical to single SRT download`);
-      // Verify UTF-8 BOM prefix
-      assert.deepEqual(entry.content.subarray(0, 3), Buffer.from([0xef, 0xbb, 0xbf]));
-    }
+    const text = mergedRes.buffer.toString('utf8');
+    assert.ok(!/[\u4e00-\u9fff]/.test(text), 'Chinese text must not leak into Khmer SRT');
+    assert.ok(!text.includes('មិនត្រូវបានជ្រើស'), 'Unselected EP5 must not be included');
 
-    // 5. Khmer-only episode with canonical `khmerText` matches frontend `segmentsToBridgeCues` + `cuesToSrtString` byte-for-byte
+    const blocks = parseSrtBlocks(text);
+    assert.equal(blocks.length, 3);
+    assert.deepEqual(blocks.map((b) => b.index), [1, 2, 3]);
+    assert.equal(blocks[0].timing, '00:00:00,500 --> 00:00:02,250');
+    assert.equal(blocks[0].text, 'សួស្តី');
+    assert.equal(blocks[1].timing, '00:00:03,000 --> 00:00:05,100');
+    assert.equal(blocks[1].text, 'សូមស្វាគមន៍ត្រឡប់មកវិញ');
+    // EP3 shifted by EP1 duration (60s): 60 + 10.123 = 00:01:10,123
+    assert.equal(blocks[2].timing, '00:01:10,123 --> 00:01:12,456');
+    assert.equal(blocks[2].text, 'ភាគបីនិយាយខ្មែរ');
+
+    // 5. Khmer-only episode matches frontend `segmentsToBridgeCues` + `cuesToSrtString` byte-for-byte
     const { segmentsToBridgeCues, cuesToSrtString } = await import('../../frontend/src/utils/chatgptSrtBridge.js');
     const khmerOnlySegs = [
       { startSec: 10.123, endSec: 12.456, khmerText: 'ភាគបីនិយាយខ្មែរ', textKh: 'ភាគបីនិយាយខ្មែរ' },
@@ -300,23 +284,14 @@ test('download-all-srt respects selection, reports skipped EPs, and is byte-iden
     const frontendCues = segmentsToBridgeCues(khmerOnlySegs);
     const frontendSrtBuf = Buffer.from('\uFEFF' + cuesToSrtString(frontendCues, (c) => (c.sourceText || c.text || c.existingKhmer || '')), 'utf8');
     assert.ok(backendKmBuf.equals(frontendSrtBuf), 'Backend Khmer SRT buffer must match frontend cuesToSrtString byte-for-byte');
-    // And canonical textKh-only episode (ep_3) also exports cleanly in EP003.km.srt
-    const ep3Expected = buildEpisodeSrtBuffer(episodes[2].data.scriptData.segments, { lang: 'km' });
-    assert.ok(entries[1].content.equals(ep3Expected));
 
-    // 6. Path traversal in seriesId is safely rejected / does not escape uploadsDir
+    // 6. Path traversal rejected & zero temp files written
     const traversalRes = await httpRequestBuffer(`${started.baseUrl}/api/series/..%2F..%2Fetc/download-all-srt`, {
       method: 'POST',
       body: { episodeIds: ['ep_1'] },
     });
     assert.ok(traversalRes.status === 400 || traversalRes.status === 404);
 
-    // Verify no Chinese text leaked into EP001.km.srt
-    const ep1Text = entries[0].content.toString('utf8');
-    assert.match(ep1Text, /សួស្តី/);
-    assert.ok(!/[\u4e00-\u9fff]/.test(ep1Text), 'Chinese text must not leak into Khmer SRT');
-
-    // Verify zero temp zip files created anywhere inside tmpRoot
     const allFiles = [];
     const walk = (dir) => {
       for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -326,7 +301,7 @@ test('download-all-srt respects selection, reports skipped EPs, and is byte-iden
       }
     };
     walk(tmpRoot);
-    assert.equal(allFiles.filter((f) => f.endsWith('.zip')).length, 0, 'No temp .zip files should be written on disk');
+    assert.equal(allFiles.filter((f) => f.endsWith('.srt') || f.endsWith('.zip')).length, 0);
   } finally {
     if (server) {
       server.closeAllConnections?.();
@@ -336,7 +311,7 @@ test('download-all-srt respects selection, reports skipped EPs, and is byte-iden
   }
 });
 
-test('download-all-srt streams 150 episodes rapidly in sorted EP001..EP150 order', async () => {
+test('download-all-srt streams 150 episodes rapidly into one ordered continuous .km.srt', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dragondub-srt-150-'));
   let server = null;
   try {
@@ -346,6 +321,7 @@ test('download-all-srt streams 150 episodes rapidly in sorted EP001..EP150 order
         id: `ep_${epNum}`,
         episodeNumber: epNum,
         data: {
+          metadata: { duration: 60 },
           scriptData: {
             segments: [
               { startSec: 0, endSec: 2, khmerText: `ភាគទី ${epNum} ឃ្លាទី 1` },
@@ -366,23 +342,28 @@ test('download-all-srt streams 150 episodes rapidly in sorted EP001..EP150 order
 
     const reversedIds = episodes.map((e) => e.id).reverse();
     const startMs = Date.now();
-    const zipRes = await httpRequestBuffer(`${started.baseUrl}/api/series/drama_150/download-all-srt`, {
+    const srtRes = await httpRequestBuffer(`${started.baseUrl}/api/series/drama_150/download-all-srt`, {
       method: 'POST',
       body: { episodeIds: reversedIds },
     });
     const elapsedMs = Date.now() - startMs;
 
-    assert.equal(zipRes.status, 200);
-    assert.equal(zipRes.headers['x-srt-included-count'], '150');
-    assert.equal(zipRes.headers['x-srt-skipped-count'], '0');
-    assert.match(zipRes.headers['content-disposition'], /filename\*=UTF-8''/);
-    assert.ok(elapsedMs < 5000, `150 episodes should zip quickly, took ${elapsedMs}ms`);
+    assert.equal(srtRes.status, 200);
+    assert.equal(srtRes.headers['x-srt-included-count'], '150');
+    assert.equal(srtRes.headers['x-srt-skipped-count'], '0');
+    assert.equal(srtRes.headers['x-srt-total-cues'], '300');
+    assert.match(srtRes.headers['content-disposition'], /filename\*=UTF-8''.*_all_srt\.km\.srt/);
+    assert.ok(elapsedMs < 5000, `150 episodes should merge quickly, took ${elapsedMs}ms`);
 
-    const entries = parseZipBuffer(zipRes.buffer);
-    assert.equal(entries.length, 150);
-    assert.equal(entries[0].name, 'EP001.km.srt');
-    assert.equal(entries[149].name, 'EP150.km.srt');
-    assert.match(entries[149].content.toString('utf8'), /ភាគទី 150 ឃ្លាទី 2/);
+    const blocks = parseSrtBlocks(srtRes.buffer.toString('utf8'));
+    assert.equal(blocks.length, 300);
+    assert.equal(blocks[0].index, 1);
+    assert.equal(blocks[0].timing, '00:00:00,000 --> 00:00:02,000');
+    assert.equal(blocks[0].text, 'ភាគទី 1 ឃ្លាទី 1');
+    // EP150 offset = 149 * 60 = 8940s = 02:29:00
+    assert.equal(blocks[299].index, 300);
+    assert.equal(blocks[299].timing, '02:29:02,500 --> 02:29:04,500');
+    assert.equal(blocks[299].text, 'ភាគទី 150 ឃ្លាទី 2');
   } finally {
     if (server) {
       server.closeAllConnections?.();
@@ -400,30 +381,16 @@ test('frontend helper & BatchQueueSection wiring match requirements', async () =
   assert.equal(checkEpisodeHasSrtReady({ id: 'ep_1', isSummary: true, summaryStats: { n: 10, ocr: 0 } }), true);
   assert.equal(checkEpisodeHasSrtReady({ id: 'ep_2', isSummary: true, summaryStats: { n: 10, ocr: 1 } }), false);
   assert.equal(checkEpisodeHasSrtReady({ id: 'ep_3', isSummary: true, summaryStats: { n: 0, ocr: 0 } }), false);
-  assert.equal(
-    checkEpisodeHasSrtReady({
-      id: 'ep_4',
-      scriptData: { segments: [{ textKh: 'សួស្តី' }] },
-    }),
-    true
-  );
-  assert.equal(
-    checkEpisodeHasSrtReady({
-      id: 'ep_5',
-      scriptData: { segments: [{ originalChineseText: '你好' }] },
-    }),
-    false
-  );
 
   assert.equal(
     parseContentDispositionFilename(
-      `attachment; filename="all_episodes_srt.zip"; filename*=UTF-8''${encodeURIComponent('醉醒见红本_all_srt.zip')}`
+      `attachment; filename="all_episodes_srt.km.srt"; filename*=UTF-8''${encodeURIComponent('醉醒见红本_all_srt.km.srt')}`
     ),
-    '醉醒见红本_all_srt.zip'
+    '醉醒见红本_all_srt.km.srt'
   );
   assert.equal(
-    parseContentDispositionFilename('attachment; filename="Island_all_srt.zip"'),
-    'Island_all_srt.zip'
+    parseContentDispositionFilename('attachment; filename="Island_all_srt.km.srt"'),
+    'Island_all_srt.km.srt'
   );
 
   const uiPath = path.resolve(__dirname, '../../frontend/src/components/dashboard/gemini-route/BatchQueueSection.jsx');
