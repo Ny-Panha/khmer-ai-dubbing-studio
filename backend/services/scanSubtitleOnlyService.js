@@ -16,7 +16,9 @@ const { generateChunkPlan, stitchAndDeduplicateSegments } = require('./pipeline/
 const { isNonChineseAsrHallucination } = require('../utils/translationQuality');
 const {
   UTF8_BOM, SCAN_ONLY_SRT_FILENAME, normalizeScanPipelineMode, resolveEpisodeNumber,
-  formatEpisodeSrtFileName, formatSrtTimestamp, normalizeScanCues, buildChineseSrtContent,
+  formatEpisodeSrtFileName, formatSrtTimestamp, normalizeScanCues,
+  parseChineseSrtContent, buildChineseSrtContent, resolveEpisodeDurationSec,
+  buildMergedChineseSrt,
 } = require('../utils/scanSrtFormatter');
 const {
   getUploadsDir, getProjectsDir, sanitizeProjectName, sanitizeEpisodeId,
@@ -328,6 +330,29 @@ async function readSrtFileWithBom(srtPath) {
   }
 }
 
+async function extractEpisodeChineseCues(seriesDir, cleanEpisode, episode) {
+  const diskContent = await readSrtFileWithBom(getScanOnlySrtPath(seriesDir, cleanEpisode));
+  if (diskContent !== null) {
+    const parsed = parseChineseSrtContent(diskContent);
+    if (parsed.length > 0) {
+      return { cues: parsed, contentBuffer: Buffer.from(diskContent, 'utf8'), source: 'scan_only_file' };
+    }
+  }
+  if (episode.scanOnlySrt?.status === 'ready' && Array.isArray(episode.scanOnlySrt.cues)) {
+    const cues = normalizeScanCues(episode.scanOnlySrt.cues);
+    if (cues.length > 0) {
+      return { cues, contentBuffer: Buffer.from(buildChineseSrtContent(cues), 'utf8'), source: 'scan_only_meta' };
+    }
+  }
+  if (Array.isArray(episode.scriptData?.segments) && episode.scriptData.segments.length > 0) {
+    const cues = normalizeScanCues(episode.scriptData.segments, { fromScriptSegments: true });
+    if (cues.length > 0) {
+      return { cues, contentBuffer: Buffer.from(buildChineseSrtContent(cues), 'utf8'), source: 'script_chinese' };
+    }
+  }
+  return null;
+}
+
 async function readEpisodeScanSrtFile({ seriesId, episodeId, padWidth = 3, projectsDir = null }) {
   if (isTraversalIdentifier(seriesId) || isTraversalIdentifier(episodeId)) {
     throw createHttpError(400, 'Invalid seriesId or episodeId');
@@ -335,39 +360,22 @@ async function readEpisodeScanSrtFile({ seriesId, episodeId, padWidth = 3, proje
   const cleanSeries = sanitizeProjectName(seriesId);
   const cleanEpisode = sanitizeEpisodeId(episodeId);
   const resolvedProjectsDir = projectsDir || getProjectsDir();
-  const seriesDir = path.join(resolvedProjectsDir, cleanSeries);
-
   const episode = await readEpisodeMetadataAsync(cleanSeries, cleanEpisode, {
-    projectsDir: resolvedProjectsDir,
-    skipDiskHydration: true,
+    projectsDir: resolvedProjectsDir, skipDiskHydration: true,
   });
   if (!episode) return null;
 
+  const extracted = await extractEpisodeChineseCues(path.join(resolvedProjectsDir, cleanSeries), cleanEpisode, episode);
+  if (!extracted) return null;
+
   const episodeNumber = resolveEpisodeNumber(episode, 1);
-  const fileName = formatEpisodeSrtFileName(episodeNumber, padWidth);
-  const diskContent = await readSrtFileWithBom(getScanOnlySrtPath(seriesDir, cleanEpisode));
-  if (diskContent !== null) {
-    const fallbackCount = Array.isArray(episode.scanOnlySrt?.cues) ? episode.scanOnlySrt.cues.length : 0;
-    return {
-      episodeId: cleanEpisode,
-      episodeNumber,
-      fileName,
-      contentBuffer: Buffer.from(diskContent, 'utf8'),
-      cueCount: Number(episode.scanOnlySrt?.cueCount ?? fallbackCount),
-    };
-  }
-
-  if (episode.scanOnlySrt?.status === 'ready' && Array.isArray(episode.scanOnlySrt.cues)) {
-    return {
-      episodeId: cleanEpisode,
-      episodeNumber,
-      fileName,
-      contentBuffer: Buffer.from(buildChineseSrtContent(episode.scanOnlySrt.cues), 'utf8'),
-      cueCount: episode.scanOnlySrt.cues.length,
-    };
-  }
-
-  return null;
+  return {
+    episodeId: cleanEpisode, episodeNumber,
+    fileName: formatEpisodeSrtFileName(episodeNumber, padWidth),
+    cues: extracted.cues, cueCount: extracted.cues.length,
+    durationSec: resolveEpisodeDurationSec(episode, extracted.cues),
+    contentBuffer: extracted.contentBuffer, source: extracted.source,
+  };
 }
 
 function collectUniqueEpisodeIds(episodeIds) {
@@ -416,17 +424,20 @@ async function resolveBatchScanSrtEntries({ seriesId, episodeIds = [], projectsD
 
   for (const item of candidates) {
     const fileInfo = await readEpisodeScanSrtFile({
-      seriesId: cleanSeries,
-      episodeId: item.cleanId,
-      padWidth,
-      projectsDir: resolvedProjectsDir,
+      seriesId: cleanSeries, episodeId: item.cleanId, padWidth, projectsDir: resolvedProjectsDir,
     });
     if (fileInfo) included.push(fileInfo);
     else skipped.push(item.episodeNumber);
   }
 
   skipped.sort((a, b) => a - b);
-  return { seriesTitle: firstTruthy(manifest.title, cleanSeries), included, skipped, padWidth };
+  const merged = buildMergedChineseSrt(included);
+  return {
+    seriesTitle: firstTruthy(manifest.title, cleanSeries),
+    included, skipped, padWidth,
+    totalCues: merged.totalCues,
+    mergedSrtBuffer: Buffer.from(merged.content, 'utf8'),
+  };
 }
 
 module.exports = {

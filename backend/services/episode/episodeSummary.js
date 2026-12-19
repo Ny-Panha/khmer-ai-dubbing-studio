@@ -7,6 +7,7 @@ const {
   validateKhmerAcknowledgment,
 } = require('../../utils/translationQuality');
 const { detectSpeakerGender } = require('../../models/speakerRegistry');
+const { extractChineseOnlyFromScriptSegment } = require('../../utils/scanSrtFormatter');
 const { EPISODE_MANIFEST_KEYS, firstTruthy, getUploadsDir } = require('./episodeLocking');
 
 function getSegmentStartTime(seg) {
@@ -308,6 +309,7 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
   const { maleCueCount, femaleCueCount } = countSegmentGenders(segments);
   const isOcrPending = isEpisodeOcrOnly(ep) && segmentCount > 0 && brokenScan.textBrokenCount > 0;
   const scanSummary = buildScanOnlySrtSummary(ep);
+  const hasZhSrt = (Boolean(scanSummary?.ready) || segments.some((s) => Boolean(extractChineseOnlyFromScriptSegment(s)))) ? 1 : 0;
 
   return {
     n: segmentCount,
@@ -327,6 +329,7 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
     gc: (ep.scriptData?.genderCsvAppliedAt || segments.some((s) => s?.voiceAssignmentSource === 'csv_gender_import')) ? 1 : 0,
     scanSrtReady: Boolean(scanSummary?.ready),
     scanSrtCueCount: scanSummary ? Number(scanSummary.cueCount || 0) : 0,
+    hasZhSrt,
   };
 }
 
@@ -395,6 +398,7 @@ function buildCachedSummaryPassthrough(ep) {
     scanSrtCueCount: scanOnlySrtSummary
       ? Number(scanOnlySrtSummary.cueCount || 0)
       : Number(ep.summaryStats?.scanSrtCueCount || 0),
+    hasZhSrt: (scanOnlySrtSummary?.ready || Number(ep.summaryStats?.hasZhSrt || 0) > 0) ? 1 : 0,
   };
   return {
     ...ep,

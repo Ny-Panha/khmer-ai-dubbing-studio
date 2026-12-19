@@ -202,7 +202,7 @@ export async function applyBridgeScriptApi({
  * Parse a download filename from an HTTP Content-Disposition header.
  * Supports RFC 5987 (`filename*=UTF-8''...`) and quoted/unquoted `filename=...`.
  */
-export function parseContentDispositionFilename(contentDisposition, fallbackName = 'scan-subtitles.zip') {
+export function parseContentDispositionFilename(contentDisposition, fallbackName = 'all_episodes_zh.srt') {
   if (!contentDisposition || typeof contentDisposition !== 'string') {
     return fallbackName;
   }
@@ -294,9 +294,9 @@ export async function downloadEpisodeScanSrtApi({
 }
 
 /**
- * Download a streaming ZIP archive of selected episodes' Scan Subtitle Only `.zh.srt` files.
+ * Download ONE merged Chinese-only `.zh.srt` file across all selected episodes.
  */
-export async function downloadAllScanSrtZipApi({
+export async function downloadAllChineseSrtApi({
   seriesId,
   episodeIds = [],
   projectName = '',
@@ -314,13 +314,15 @@ export async function downloadAllScanSrtZipApi({
     }
   );
   if (!res.ok) {
-    await parseResponseJson(res, 'Failed to download Scan SRT ZIP');
+    await parseResponseJson(res, 'Failed to download Chinese SRT');
   }
   notifyBackendOnline();
-  const fallbackZip = `${String(projectName || seriesId || 'scan_srt').replace(/[^\w.-]+/g, '_')}_scan_srt.zip`;
-  const fileName = parseContentDispositionFilename(res.headers.get('Content-Disposition'), fallbackZip);
+  const safeProject = String(projectName || '').replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '');
+  const fallbackName = safeProject ? `${safeProject}_all_zh.srt` : 'all_episodes_zh.srt';
+  const fileName = parseContentDispositionFilename(res.headers.get('Content-Disposition'), fallbackName);
   const includedCount = Number(res.headers.get('X-SRT-Included-Count') || 0);
   const skippedCount = Number(res.headers.get('X-SRT-Skipped-Count') || 0);
+  const totalCues = Number(res.headers.get('X-SRT-Total-Cues') || 0);
   let skippedEpisodes = [];
   const skippedRaw = res.headers.get('X-SRT-Skipped-Episodes');
   if (skippedRaw) {
@@ -338,8 +340,11 @@ export async function downloadAllScanSrtZipApi({
     fileName,
     includedCount,
     skippedCount,
+    totalCues,
     skippedEpisodes,
     size: blob.size,
   };
 }
+
+export const downloadAllScanSrtZipApi = downloadAllChineseSrtApi;
 

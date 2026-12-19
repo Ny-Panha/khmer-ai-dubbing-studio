@@ -84,6 +84,7 @@ app.use(cors({
     "Content-Disposition",
     "X-SRT-Included-Count",
     "X-SRT-Skipped-Count",
+    "X-SRT-Total-Cues",
     "X-SRT-Skipped-Episodes",
   ],
   maxAge: 86400,

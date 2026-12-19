@@ -7,6 +7,20 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-19 10:18 (UTC+7)
+- **Branch:** `fix/batch-scan-subtitle-only` (LOCAL commits only — NOT pushed, NOT merged to `main`)
+- **Summary:** Updated Batch Download SRT on `fix/batch-scan-subtitle-only` to download **ONE merged Chinese-only `.zh.srt` file** (NOT `.zip`, ZERO Khmer characters) for BOTH newly scanned (`Scan Only`) episodes AND existing scripted episodes with Chinese source text:
+  1. **Backend (`backend/utils/scanSrtFormatter.js`, `backend/services/scanSubtitleOnlyService.js`, `backend/routes/seriesScanSrtRoutes.js`, `backend/server.js`, `backend/services/episode/episodeSummary.js`):**
+     - `POST /api/series/:seriesId/download-scan-srt` streams ONE UTF-8 BOM `.zh.srt` (`<project>_all_zh.srt` / `all_episodes_zh.srt`), sequential cue indices `1..Total`, cumulative episode video-duration offsets, preferring `scanOnlySrt` / `scan-only.zh.srt` and falling back to Chinese source fields in `scriptData.segments` (`originalChineseText`, etc.) while rejecting any Khmer text.
+     - Exposes `X-SRT-Total-Cues` in CORS `exposedHeaders` and `summaryStats.hasZhSrt` (`1`/`0`) in `episodeSummary.js`.
+  2. **Frontend (`frontend/src/components/dashboard/geminiRouteHelpers.js`, `frontend/src/services/api/subtitlesApi.js`, `frontend/src/features/gemini-route/hooks/useBatchScanSubtitleOnly.js`, `frontend/src/components/dashboard/BatchStageFocusBar.jsx`, `frontend/src/components/dashboard/gemini-route/BatchQueueSection.jsx`):**
+     - Placed green button **`ទាញយក SRT ចិនទាំងអស់ (Download Chinese SRT) (N)`** in the Episode Queue top-right header toolbar (visible without scrolling in all views, shows `(150)` immediately for existing scripted dramas), removed `(ZIP)` wording, and kept `ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only)` + Stop + per-card badge/download.
+  3. **Verification (`backend/tests/batch_scan_subtitle_only.test.js`):** **6/6 PASS** (`1.10s`), `npm run check:all` **ALL GATES PASSED** (`9.35s`, **212/212** core tests, lint 0 errors, Vite build PASS), `git diff --check` PASS.
+- **Active Environment:** Local branch `fix/batch-scan-subtitle-only` (restart backend `node server.js` + refresh Studio `F5`).
+- **Next Steps:** Restart backend (`node server.js`), press `F5` in Studio, and click **`ទាញយក SRT ចិនទាំងអស់ (Download Chinese SRT) (150)`** in the top-right header to download ONE merged Chinese `.zh.srt` file.
+
+### Previous Entry (2026-12-19 10:06)
+- **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-19 10:06 (UTC+7)
 - **Branch:** `fix/batch-scan-subtitle-only` (branched from `main` at `ebaef78`, LOCAL commit only — NOT pushed, NOT merged to `main`)
 - **Summary:** Added **"ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only)"** mode to Batch Episode Queue (extracts Chinese subtitles + timing with ZERO translation calls and exports `EP001.zh.srt..` via per-card download or streamed ZIP):

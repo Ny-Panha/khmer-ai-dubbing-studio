@@ -832,3 +832,37 @@ export function getEpisodeScanOnlyInfo(ep, liveScanEntry = null) {
 export function hasEpisodeScanOnlySrt(ep, liveScanEntry = null) {
   return Boolean(getEpisodeScanOnlyInfo(ep, liveScanEntry).ready);
 }
+
+const CJK_CHAR_RE = /[\u3400-\u9fff]/u;
+
+/**
+ * Returns true when an episode can contribute Chinese-only subtitle cues to the
+ * merged `.zh.srt` download — either via Scan Subtitle Only (`scanOnlySrt`) or
+ * existing Chinese source text stored in `scriptData.segments` (or summary stats).
+ */
+export function hasEpisodeChineseSrtReady(ep, liveScanEntry = null) {
+  if (hasEpisodeScanOnlySrt(ep, liveScanEntry)) return true;
+  if (!ep || typeof ep !== 'object') return false;
+
+  const stats = ep.summaryStats && typeof ep.summaryStats === 'object' ? ep.summaryStats : null;
+  if (stats && stats.hasZhSrt !== undefined) {
+    return Number(stats.hasZhSrt) > 0;
+  }
+  if (isSummaryEpisode(ep)) {
+    return checkEpisodeHasScript(ep);
+  }
+
+  const segments = getStoredEpisodeSegments(ep);
+  if (segments.length === 0) return false;
+  return segments.some((seg) => {
+    if (!seg || typeof seg !== 'object') return false;
+    const raw =
+      seg.originalChineseText ||
+      seg.chineseText ||
+      seg.textZh ||
+      seg.originalText ||
+      seg.original ||
+      '';
+    return CJK_CHAR_RE.test(String(raw));
+  });
+}

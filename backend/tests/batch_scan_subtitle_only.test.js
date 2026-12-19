@@ -5,7 +5,6 @@ const fsp = fs.promises;
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const zlib = require('node:zlib');
 const { pathToFileURL } = require('node:url');
 const express = require('express');
 
@@ -21,7 +20,6 @@ const {
   readEpisodeScanSrtFile,
   resolveBatchScanSrtEntries,
 } = require('../services/scanSubtitleOnlyService');
-const { computeCrc32 } = require('../utils/zipStreamWriter');
 const { getProjectsDir } = require('../services/episode/episodeLocking');
 const {
   saveSeriesMetadataAsync,
@@ -34,77 +32,6 @@ const seriesScanSrtRoutes = require('../routes/seriesScanSrtRoutes');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const KHMER_CHAR_REGEX = /[\u1780-\u17FF]/;
-
-/**
- * Minimal PKZIP 2.0 parser to verify streamed ZIP archives byte-for-byte
- * (signature, CRC-32, DEFLATE/STORE inflation, UTF-8 filenames, entry order).
- */
-function parseZipBuffer(buf) {
-  assert.ok(Buffer.isBuffer(buf) && buf.length >= 22, 'ZIP buffer too small');
-  let eocdOffset = -1;
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
-    }
-  }
-  assert.ok(eocdOffset >= 0, 'EOCD signature not found');
-
-  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
-  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
-  const entries = [];
-  let cursor = cdOffset;
-
-  for (let i = 0; i < totalEntries; i++) {
-    assert.equal(buf.readUInt32LE(cursor), 0x02014b50, `Invalid central directory signature at entry ${i}`);
-    const flags = buf.readUInt16LE(cursor + 8);
-    const method = buf.readUInt16LE(cursor + 10);
-    const crc32 = buf.readUInt32LE(cursor + 16);
-    const compressedSize = buf.readUInt32LE(cursor + 20);
-    const uncompressedSize = buf.readUInt32LE(cursor + 24);
-    const nameLen = buf.readUInt16LE(cursor + 28);
-    const extraLen = buf.readUInt16LE(cursor + 30);
-    const commentLen = buf.readUInt16LE(cursor + 32);
-    const localHeaderOffset = buf.readUInt32LE(cursor + 42);
-    const fileName = buf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8');
-    cursor += 46 + nameLen + extraLen + commentLen;
-
-    assert.equal(buf.readUInt32LE(localHeaderOffset), 0x04034b50, `Invalid local header for ${fileName}`);
-    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
-    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
-    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
-    const rawPayload = buf.subarray(dataStart, dataStart + compressedSize);
-
-    let data;
-    if (method === 0) {
-      data = Buffer.from(rawPayload);
-    } else if (method === 8) {
-      data = zlib.inflateRawSync(rawPayload);
-    } else {
-      assert.fail(`Unsupported ZIP compression method ${method} for ${fileName}`);
-    }
-
-    assert.equal(data.length, uncompressedSize, `Uncompressed size mismatch for ${fileName}`);
-    assert.equal(computeCrc32(data), crc32, `CRC-32 mismatch for ${fileName}`);
-    entries.push({ fileName, flags, method, crc32, data, text: data.toString('utf8') });
-  }
-
-  return entries;
-}
-
-function findFilesRecursive(dir, predicate) {
-  const found = [];
-  if (!fs.existsSync(dir)) return found;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      found.push(...findFilesRecursive(fullPath, predicate));
-    } else if (predicate(fullPath, entry.name)) {
-      found.push(fullPath);
-    }
-  }
-  return found;
-}
 
 async function createDummyVideoFile(targetPath) {
   await fsp.mkdir(path.dirname(targetPath), { recursive: true });
@@ -428,6 +355,7 @@ describe('Batch Scan Subtitle Only (.zh.srt) — Isolated Verification Suite', (
       const {
         scanSrtReady: _sr,
         scanSrtCueCount: _sc,
+        hasZhSrt: _hz,
         ...protectedSummaryStats
       } = summaryStats || {};
       return { ...rest, summaryStats: protectedSummaryStats };
@@ -539,7 +467,7 @@ describe('Batch Scan Subtitle Only (.zh.srt) — Isolated Verification Suite', (
     assert.ok(!KHMER_CHAR_REGEX.test(srtContent));
   });
 
-  it('4. Streaming ZIP route & single SRT route: sorted EP001..EP150, selected only, skipped report, 400 on empty, zero temp .zip on disk', async () => {
+  it('4. Merged Chinese-only .zh.srt route & single SRT route: cumulative offsets, scriptData Chinese fallback, ZERO Khmer, 400 on empty', async () => {
     // Route uses getProjectsDir() which is already isolated inside os.tmpdir() by pathUtils.js under node --test
     const routeProjectsDir = getProjectsDir();
     assert.ok(
@@ -547,24 +475,44 @@ describe('Batch Scan Subtitle Only (.zh.srt) — Isolated Verification Suite', (
       'Route projectsDir must be strictly inside os.tmpdir()'
     );
 
-    const seriesId = `scan_zip_route_${Date.now()}`;
+    const seriesId = `scan_merged_zh_route_${Date.now()}`;
     const seriesDir = path.join(routeProjectsDir, seriesId);
 
-    // Create a full 150-episode series so ep_12 has episodeNumber=12 and ep_150 has episodeNumber=150
+    // Create a full 150-episode series so ep_12=12, ep_50=50, ep_150=150
     const epDefs = Array.from({ length: 150 }, (_, idx) => {
       const n = idx + 1;
       return { id: `ep_${n}`, episodeNumber: n, title: `EP ${n}` };
     });
 
-    for (const targetNum of [1, 2, 3, 12, 150]) {
+    for (const targetNum of [1, 2, 3, 12, 50, 150]) {
       epDefs[targetNum - 1].sourceVideoPath = await createDummyVideoFile(
         path.join(seriesDir, 'episodes', `ep_${targetNum}`, 'video', 'source.mp4')
       );
     }
 
+    // ep_12: Khmer-only scriptData (NO Chinese source text) -> must be skipped & hasZhSrt=0
+    epDefs[11].duration = 80;
+    epDefs[11].scriptData = {
+      segments: [{ id: 1, startSec: 1.0, endSec: 3.0, text: 'នេះជាអក្សរខ្មែរតែប៉ុណ្ណោះ' }],
+    };
+
+    // ep_50: Already-scripted episode with BOTH Khmer text AND originalChineseText -> fallback extracts ONLY Chinese!
+    epDefs[49].duration = 120;
+    epDefs[49].scriptData = {
+      segments: [
+        {
+          id: 1,
+          startSec: 1.0,
+          endSec: 3.0,
+          text: 'សួស្តីភាគ៥០ មិនត្រូវបង្ហាញទេ',
+          originalChineseText: '第五十集原有中文字幕',
+        },
+      ],
+    };
+
     await saveSeriesMetadataAsync({ id: seriesId, title: 'My Drama 150', episodes: epDefs });
 
-    // Scan ep_1, ep_2, ep_150 (leave ep_3 and ep_12 unscanned)
+    // Scan ep_1, ep_2, ep_150 (leave ep_3 empty, ep_12 Khmer-only, ep_50 scriptData-fallback)
     const cueMap = {
       ep_1: [{ startSec: 0.5, endSec: 2.0, text: '第一集对白' }],
       ep_2: [{ startSec: 1.0, endSec: 2.5, text: '第二集不该被打包' }],
@@ -585,16 +533,30 @@ describe('Batch Scan Subtitle Only (.zh.srt) — Isolated Verification Suite', (
       });
     }
 
-    // 4a. Single EP GET /scan-srt -> 404 for unscanned EP 3
-    const missingRes = await httpRequest(routeBaseUrl, 'GET', `/api/series/${seriesId}/episodes/ep_3/scan-srt`);
-    assert.equal(missingRes.status, 404);
+    // Verify summaryStats.hasZhSrt in ?summary=1 manifest
+    const manifest = await readSeriesManifestAsync(seriesId);
+    assert.equal(manifest.episodes.find((e) => e.id === 'ep_1').summaryStats?.hasZhSrt, 1);
+    assert.equal(manifest.episodes.find((e) => e.id === 'ep_50').summaryStats?.hasZhSrt, 1);
+    assert.equal(manifest.episodes.find((e) => e.id === 'ep_12').summaryStats?.hasZhSrt, 0);
+    assert.equal(manifest.episodes.find((e) => e.id === 'ep_3').summaryStats?.hasZhSrt, 0);
 
-    // 4b. Single EP GET /scan-srt -> 200 with UTF-8 BOM & attachment filename for EP 1
+    // 4a. Single EP GET /scan-srt -> 404 for unscanned empty EP 3 AND Khmer-only EP 12
+    assert.equal((await httpRequest(routeBaseUrl, 'GET', `/api/series/${seriesId}/episodes/ep_3/scan-srt`)).status, 404);
+    assert.equal((await httpRequest(routeBaseUrl, 'GET', `/api/series/${seriesId}/episodes/ep_12/scan-srt`)).status, 404);
+
+    // 4b. Single EP GET /scan-srt -> 200 for scanned EP 1 AND scriptData-fallback EP 50 (Chinese-only!)
     const singleRes = await httpRequest(routeBaseUrl, 'GET', `/api/series/${seriesId}/episodes/ep_1/scan-srt`);
     assert.equal(singleRes.status, 200);
-    assert.equal(singleRes.headers['content-disposition'], 'attachment; filename="EP001.zh.srt"');
+    assert.ok(singleRes.headers['content-disposition'].includes('filename="EP001.zh.srt"'));
     assert.ok(singleRes.text.startsWith(UTF8_BOM));
     assert.ok(singleRes.text.includes('第一集对白'));
+
+    const fallbackSingleRes = await httpRequest(routeBaseUrl, 'GET', `/api/series/${seriesId}/episodes/ep_50/scan-srt`);
+    assert.equal(fallbackSingleRes.status, 200);
+    assert.ok(fallbackSingleRes.headers['content-disposition'].includes('filename="EP050.zh.srt"'));
+    assert.ok(fallbackSingleRes.text.startsWith(UTF8_BOM));
+    assert.ok(fallbackSingleRes.text.includes('第五十集原有中文字幕'));
+    assert.ok(!KHMER_CHAR_REGEX.test(fallbackSingleRes.text), 'Fallback single SRT must contain ZERO Khmer');
 
     // 4c. POST /download-scan-srt with 0 selected -> HTTP 400
     const emptySelRes = await httpRequest(routeBaseUrl, 'POST', `/api/series/${seriesId}/download-scan-srt`, {
@@ -603,7 +565,7 @@ describe('Batch Scan Subtitle Only (.zh.srt) — Isolated Verification Suite', (
     assert.equal(emptySelRes.status, 400);
     assert.equal(emptySelRes.json?.success, false);
 
-    // 4d. POST /download-scan-srt with selected episodes that have 0 ready -> HTTP 400
+    // 4d. POST /download-scan-srt with selected episodes having 0 Chinese cues -> HTTP 400
     const zeroReadyRes = await httpRequest(routeBaseUrl, 'POST', `/api/series/${seriesId}/download-scan-srt`, {
       episodeIds: ['ep_3', 'ep_12'],
     });
@@ -611,45 +573,44 @@ describe('Batch Scan Subtitle Only (.zh.srt) — Isolated Verification Suite', (
     assert.equal(zeroReadyRes.json?.skippedCount, 2);
     assert.deepEqual(zeroReadyRes.json?.skippedEpisodes, [3, 12]);
 
-    // 4e. POST /download-scan-srt with unsorted selected list [ep_150, ep_12, ep_1, ep_3]
-    const zipRes = await httpRequest(routeBaseUrl, 'POST', `/api/series/${seriesId}/download-scan-srt`, {
-      episodeIds: ['ep_150', 'ep_12', 'ep_1', 'ep_3'],
+    // 4e. POST /download-scan-srt streams ONE merged UTF-8 BOM Chinese-only .zh.srt with cumulative offsets
+    const mergedRes = await httpRequest(routeBaseUrl, 'POST', `/api/series/${seriesId}/download-scan-srt`, {
+      episodeIds: ['ep_150', 'ep_12', 'ep_50', 'ep_1', 'ep_3'],
       projectName: 'My Drama 150',
     });
-    assert.equal(zipRes.status, 200);
-    assert.equal(zipRes.headers['content-type'], 'application/zip');
-    assert.equal(zipRes.headers['content-disposition'], 'attachment; filename="My_Drama_150_scan_srt.zip"');
-    assert.equal(zipRes.headers['x-srt-included-count'], '2');
-    assert.equal(zipRes.headers['x-srt-skipped-count'], '2');
-    const skippedParsed = JSON.parse(decodeURIComponent(zipRes.headers['x-srt-skipped-episodes']));
+    assert.equal(mergedRes.status, 200);
+    assert.ok((mergedRes.headers['content-type'] || '').startsWith('text/plain'));
+    assert.ok(mergedRes.headers['content-disposition'].includes('filename="My_Drama_150_all_zh.srt"'));
+    assert.ok(mergedRes.headers['content-disposition'].includes("filename*=UTF-8''My_Drama_150_all_zh.srt"));
+    assert.equal(mergedRes.headers['x-srt-included-count'], '3');
+    assert.equal(mergedRes.headers['x-srt-skipped-count'], '2');
+    assert.equal(mergedRes.headers['x-srt-total-cues'], '3');
+    const skippedParsed = JSON.parse(decodeURIComponent(mergedRes.headers['x-srt-skipped-episodes']));
     assert.deepEqual(skippedParsed, [3, 12]);
 
-    const zipEntries = parseZipBuffer(zipRes.buffer);
-    assert.deepEqual(
-      zipEntries.map((e) => e.fileName),
-      ['EP001.zh.srt', 'EP150.zh.srt'],
-      'ZIP must include ONLY selected ready episodes, sorted and zero-padded'
-    );
-    assert.ok(zipEntries[0].text.startsWith(UTF8_BOM) && zipEntries[0].text.includes('第一集对白'));
-    assert.ok(zipEntries[1].text.startsWith(UTF8_BOM) && zipEntries[1].text.includes('第一百五十集大结局'));
-    assert.ok(!KHMER_CHAR_REGEX.test(zipEntries[0].text + zipEntries[1].text));
+    assert.ok(mergedRes.text.startsWith(UTF8_BOM), 'Merged .zh.srt must start with UTF-8 BOM');
+    assert.ok(!KHMER_CHAR_REGEX.test(mergedRes.text), 'Merged .zh.srt must contain ZERO Khmer characters');
+    assert.ok(!mergedRes.text.includes('第二集不该被打包'), 'Unselected EP 2 must NOT be in merged .zh.srt');
 
-    // 4f. Zero temp .zip files created anywhere on disk inside seriesDir or routeProjectsDir
-    const leftoverZips = findFilesRecursive(routeProjectsDir, (_full, name) => /\.zip$/i.test(name));
-    assert.deepEqual(leftoverZips, [], 'Streaming ZIP must leave ZERO temp .zip files on disk');
+    const expectedMerged =
+      UTF8_BOM +
+      '1\n00:00:00,500 --> 00:00:02,000\n第一集对白\n\n' +
+      '2\n00:01:31,000 --> 00:01:33,000\n第五十集原有中文字幕\n\n' +
+      '3\n00:03:40,000 --> 00:03:42,500\n第一百五十集大结局\n';
+    assert.equal(mergedRes.text, expectedMerged);
 
-    // 4g. Verify CORS exposedHeaders in backend/server.js exposes all required ZIP report headers
+    // 4f. Verify CORS exposedHeaders in backend/server.js exposes all required headers including X-SRT-Total-Cues
     const serverSrc = await fsp.readFile(path.join(REPO_ROOT, 'backend', 'server.js'), 'utf8');
     for (const hdr of [
       'Content-Disposition',
       'X-SRT-Included-Count',
       'X-SRT-Skipped-Count',
+      'X-SRT-Total-Cues',
       'X-SRT-Skipped-Episodes',
     ]) {
       assert.ok(serverSrc.includes(hdr), `backend/server.js CORS exposedHeaders must include ${hdr}`);
     }
 
-    // Also verify resolveBatchScanSrtEntries scales padding to 4+ digits for >= 1000 episodes
     assert.equal(formatEpisodeSrtFileName(1, 3), 'EP001.zh.srt');
     assert.equal(formatEpisodeSrtFileName(150, 3), 'EP150.zh.srt');
     assert.equal(formatEpisodeSrtFileName(12, 4), 'EP0012.zh.srt');
@@ -657,12 +618,12 @@ describe('Batch Scan Subtitle Only (.zh.srt) — Isolated Verification Suite', (
     assert.equal(normalizeScanCues([{ startSec: 1, endSec: 2, text: '测试' }]).length, 1);
     assert.ok(buildChineseSrtContent([{ startSec: 0, endSec: 1, text: '测试' }]).startsWith(UTF8_BOM));
 
-    // Verify resolveBatchScanSrtEntries directly with isolated projectsDir
     const resolvedBatch = await resolveBatchScanSrtEntries({
       seriesId,
       episodeIds: ['ep_150', 'ep_1'],
     });
     assert.deepEqual(resolvedBatch.included.map((i) => i.fileName), ['EP001.zh.srt', 'EP150.zh.srt']);
+    assert.equal(resolvedBatch.totalCues, 2);
   });
 
   it('5. Cancel mid-batch keeps already-finished episodes scan files intact and does not write partial file', async () => {
@@ -748,9 +709,29 @@ describe('Batch Scan Subtitle Only (.zh.srt) — Isolated Verification Suite', (
     const helpersUrl = pathToFileURL(
       path.join(REPO_ROOT, 'frontend', 'src', 'components', 'dashboard', 'geminiRouteHelpers.js')
     ).href;
-    const { getEpisodeScanOnlyInfo, hasEpisodeScanOnlySrt } = await import(helpersUrl);
+    const {
+      getEpisodeScanOnlyInfo,
+      hasEpisodeScanOnlySrt,
+      hasEpisodeChineseSrtReady,
+    } = await import(helpersUrl);
 
     assert.equal(hasEpisodeScanOnlySrt({ id: 'ep_1' }), false);
+    assert.equal(hasEpisodeChineseSrtReady({ id: 'ep_1' }), false);
+    assert.equal(hasEpisodeChineseSrtReady({ id: 'ep_2', summaryStats: { hasZhSrt: 1 } }), true);
+    assert.equal(
+      hasEpisodeChineseSrtReady({
+        id: 'ep_3',
+        scriptData: { segments: [{ text: 'ខ្មែរ', originalChineseText: '你好' }] },
+      }),
+      true
+    );
+    assert.equal(
+      hasEpisodeChineseSrtReady({
+        id: 'ep_4',
+        scriptData: { segments: [{ text: 'ខ្មែរតែប៉ុណ្ណោះ' }] },
+      }),
+      false
+    );
     assert.deepEqual(
       getEpisodeScanOnlyInfo({
         id: 'ep_1',
@@ -779,18 +760,18 @@ describe('Batch Scan Subtitle Only (.zh.srt) — Isolated Verification Suite', (
       fsp.readFile(path.join(REPO_ROOT, 'frontend', 'src', 'services', 'api', 'subtitlesApi.js'), 'utf8'),
     ]);
 
-    // BatchStageFocusBar: Scan Only button, progress, Stop button, Download All Scan SRT ZIP button
+    // BatchStageFocusBar: Scan Only button, progress, Stop button, no (ZIP) label
     assert.ok(focusBarSrc.includes('ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only)'));
     assert.ok(focusBarSrc.includes('top-btn-scan-subtitle-only'));
     assert.ok(focusBarSrc.includes('batch-scan-subtitle-only-progress'));
     assert.ok(focusBarSrc.includes('top-btn-stop-scan-subtitle-only'));
-    assert.ok(focusBarSrc.includes('ទាញយក Scan SRT (ZIP)'));
+    assert.ok(!focusBarSrc.includes('(ZIP)'), 'BatchStageFocusBar must not show (ZIP) wording');
     assert.ok(focusBarSrc.includes('Script Full') && focusBarSrc.includes('Script Fast'));
 
-    // BatchQueueSection: ZIP report banner + skipped EPs + Retry error banner + per-card props
-    assert.ok(queueSectionSrc.includes('scan-srt-zip-report-banner'));
-    assert.ok(queueSectionSrc.includes('scan-srt-zip-error-banner'));
-    assert.ok(queueSectionSrc.includes('btn-retry-download-scan-srt-zip'));
+    // BatchQueueSection: prominent green Download Chinese SRT button + report banner + Retry error banner
+    assert.ok(queueSectionSrc.includes('top-btn-download-all-chinese-srt'));
+    assert.ok(queueSectionSrc.includes('ទាញយក SRT ចិនទាំងអស់ (Download Chinese SRT)'));
+    assert.ok(!queueSectionSrc.includes('(ZIP)'), 'BatchQueueSection must not show (ZIP) wording');
     assert.ok(queueSectionSrc.includes('scanOnlyInfo='));
     assert.ok(queueSectionSrc.includes('onDownloadScanSrt='));
 
@@ -801,17 +782,19 @@ describe('Batch Scan Subtitle Only (.zh.srt) — Isolated Verification Suite', (
     assert.ok(cardSrc.includes('ZH SRT ·'));
     assert.ok(cardSrc.includes('scanOnlyError'));
 
-    // Hook: AbortController, per-EP error capture & continue, refresh callbacks
+    // Hook: AbortController, per-EP error capture & continue, hasEpisodeChineseSrtReady, downloadAllChineseSrtApi
     assert.ok(hookSrc.includes('new AbortController()'));
     assert.ok(hookSrc.includes('errorsByEpId'));
     assert.ok(hookSrc.includes('completedByEpId'));
+    assert.ok(hookSrc.includes('hasEpisodeChineseSrtReady'));
     assert.ok(hookSrc.includes('scanEpisodeSubtitleOnlyApi'));
-    assert.ok(hookSrc.includes('downloadAllScanSrtZipApi'));
+    assert.ok(hookSrc.includes('downloadAllChineseSrtApi'));
 
-    // API client: all 3 endpoints + Content-Disposition parser
+    // API client: all 3 endpoints + X-SRT-Total-Cues + X-SRT-Skipped-Episodes
     assert.ok(apiSrc.includes('/scan-subtitle-only'));
     assert.ok(apiSrc.includes('/scan-srt'));
     assert.ok(apiSrc.includes('/download-scan-srt'));
+    assert.ok(apiSrc.includes('X-SRT-Total-Cues'));
     assert.ok(apiSrc.includes('X-SRT-Skipped-Episodes'));
   });
 });

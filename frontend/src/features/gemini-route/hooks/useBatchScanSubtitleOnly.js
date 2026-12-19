@@ -2,9 +2,12 @@ import { useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import {
   scanEpisodeSubtitleOnlyApi,
   downloadEpisodeScanSrtApi,
-  downloadAllScanSrtZipApi,
+  downloadAllChineseSrtApi,
 } from '../../../services/api/subtitlesApi';
-import { getEpisodeScanOnlyInfo } from '../../../components/dashboard/geminiRouteHelpers';
+import {
+  getEpisodeScanOnlyInfo,
+  hasEpisodeChineseSrtReady,
+} from '../../../components/dashboard/geminiRouteHelpers';
 import { sortEpisodesNumerically } from '../utils/batchStageSelection';
 
 function formatEpisodeFileName(ep, fallbackIdx = 0) {
@@ -33,9 +36,9 @@ export function useBatchScanSubtitleOnly({
   const [errorsByEpId, setErrorsByEpId] = useState({});
   const [wasCancelled, setWasCancelled] = useState(false);
 
-  const [isDownloadingZip, setIsDownloadingZip] = useState(false);
-  const [zipReport, setZipReport] = useState(null);
-  const [zipError, setZipError] = useState(null);
+  const [isDownloadingAll, setIsDownloadingAll] = useState(false);
+  const [downloadReport, setDownloadReport] = useState(null);
+  const [downloadError, setDownloadError] = useState(null);
   const [downloadingEpId, setDownloadingEpId] = useState(null);
 
   const abortControllerRef = useRef(null);
@@ -64,8 +67,8 @@ export function useBatchScanSubtitleOnly({
       setCompletedByEpId({});
       setErrorsByEpId({});
       setWasCancelled(false);
-      setZipReport(null);
-      setZipError(null);
+      setDownloadReport(null);
+      setDownloadError(null);
       setDownloadingEpId(null);
     }
   }, [currentSeriesId]);
@@ -76,8 +79,8 @@ export function useBatchScanSubtitleOnly({
     try { abortControllerRef.current?.abort(); } catch (_) {}
   }, []);
 
-  const dismissZipReport = useCallback(() => setZipReport(null), []);
-  const dismissZipError = useCallback(() => setZipError(null), []);
+  const dismissDownloadReport = useCallback(() => setDownloadReport(null), []);
+  const dismissDownloadError = useCallback(() => setDownloadError(null), []);
   const clearEpisodeError = useCallback((epId) => {
     setErrorsByEpId((prev) => {
       if (!prev || !(epId in prev)) return prev;
@@ -110,8 +113,8 @@ export function useBatchScanSubtitleOnly({
     setTotalCount(targets.length);
     setCurrentEpId(targets[0]?.id || null);
     setCurrentEpNumber(targets[0]?.episodeNumber ?? 1);
-    setZipReport(null);
-    setZipError(null);
+    setDownloadReport(null);
+    setDownloadError(null);
 
     let nextIndex = 0;
     let processed = 0;
@@ -234,8 +237,8 @@ export function useBatchScanSubtitleOnly({
     }
   }, [currentSeriesId, activeSeries, completedByEpId]);
 
-  const downloadAllScanSrtZip = useCallback(async (explicitTargets = null) => {
-    if (isDownloadingZip) return;
+  const downloadAllChineseSrt = useCallback(async (explicitTargets = null) => {
+    if (isDownloadingAll) return;
     const rawTargets = Array.isArray(explicitTargets) ? explicitTargets : selectedTargetEpisodes;
     const targets = sortEpisodesNumerically(rawTargets || []);
     const episodeIds = targets.map((ep) => ep.id).filter(Boolean);
@@ -244,34 +247,35 @@ export function useBatchScanSubtitleOnly({
     const originSeriesId = currentSeriesId || activeSeries?.id || 'drama_project';
     const projectName = activeSeries?.title || activeSeries?.name || '';
 
-    setIsDownloadingZip(true);
-    setZipError(null);
-    setZipReport(null);
+    setIsDownloadingAll(true);
+    setDownloadError(null);
+    setDownloadReport(null);
     try {
-      const res = await downloadAllScanSrtZipApi({
+      const res = await downloadAllChineseSrtApi({
         seriesId: originSeriesId,
         episodeIds,
         projectName,
       });
-      setZipReport({
+      setDownloadReport({
         fileName: res.fileName,
         includedCount: res.includedCount,
         skippedCount: res.skippedCount,
+        totalCues: Number(res.totalCues) || 0,
         skippedEpisodes: Array.isArray(res.skippedEpisodes) ? res.skippedEpisodes : [],
       });
     } catch (err) {
-      setZipError(err?.message || 'មិនអាចទាញយក Scan SRT (ZIP) បានទេ');
+      setDownloadError(err?.message || 'មិនអាចទាញយក SRT ចិនទាំងអស់បានទេ');
     } finally {
-      setIsDownloadingZip(false);
+      setIsDownloadingAll(false);
     }
-  }, [isDownloadingZip, selectedTargetEpisodes, currentSeriesId, activeSeries]);
+  }, [isDownloadingAll, selectedTargetEpisodes, currentSeriesId, activeSeries]);
 
   const selectedCount = Array.isArray(selectedTargetEpisodes) ? selectedTargetEpisodes.length : 0;
 
-  const selectedReadyCount = useMemo(() => {
+  const readySelectedCount = useMemo(() => {
     if (!Array.isArray(selectedTargetEpisodes) || selectedTargetEpisodes.length === 0) return 0;
     return selectedTargetEpisodes.reduce(
-      (count, ep) => count + (getEpisodeScanOnlyInfo(ep, completedByEpId[ep.id]).ready ? 1 : 0),
+      (count, ep) => count + (hasEpisodeChineseSrtReady(ep, completedByEpId[ep.id]) ? 1 : 0),
       0
     );
   }, [selectedTargetEpisodes, completedByEpId]);
@@ -279,7 +283,7 @@ export function useBatchScanSubtitleOnly({
   const totalReadyCount = useMemo(() => {
     if (!Array.isArray(episodes) || episodes.length === 0) return 0;
     return episodes.reduce(
-      (count, ep) => count + (getEpisodeScanOnlyInfo(ep, completedByEpId[ep.id]).ready ? 1 : 0),
+      (count, ep) => count + (hasEpisodeChineseSrtReady(ep, completedByEpId[ep.id]) ? 1 : 0),
       0
     );
   }, [episodes, completedByEpId]);
@@ -293,19 +297,27 @@ export function useBatchScanSubtitleOnly({
     completedByEpId,
     errorsByEpId,
     wasCancelled,
-    isDownloadingZip,
-    zipReport,
-    zipError,
+    isDownloadingAll,
+    downloadReport,
+    downloadError,
+    // Backward-compatible aliases
+    isDownloadingZip: isDownloadingAll,
+    zipReport: downloadReport,
+    zipError: downloadError,
     downloadingEpId,
     selectedCount,
-    selectedReadyCount,
+    readySelectedCount,
+    selectedReadyCount: readySelectedCount,
     totalReadyCount,
     startScan,
     stopScan,
     downloadEpisodeScanSrt,
-    downloadAllScanSrtZip,
-    dismissZipReport,
-    dismissZipError,
+    downloadAllChineseSrt,
+    downloadAllScanSrtZip: downloadAllChineseSrt,
+    dismissDownloadReport,
+    dismissDownloadError,
+    dismissZipReport: dismissDownloadReport,
+    dismissZipError: dismissDownloadError,
     clearEpisodeError,
   };
 }

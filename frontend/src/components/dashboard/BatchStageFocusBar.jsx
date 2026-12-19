@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  X, Play, Plus, Square, RotateCcw, Wrench, FileText, Mic, Zap, VolumeX, Sparkles, Layers, CheckSquare, Square as EmptySquare, Loader2, Download,
+  X, Play, Plus, Square, RotateCcw, Wrench, FileText, Mic, Zap, VolumeX, Sparkles, Layers, CheckSquare, Square as EmptySquare, Loader2,
 } from 'lucide-react';
 import { useDubbingFeature } from '../../features/dubbing-runner/useDubbingFeature';
 import {
@@ -265,8 +265,6 @@ export default function BatchStageFocusBar({
 
   const isScanOnlyRunning = Boolean(scanSubtitleOnly?.isScanning);
   const scanOnlySelectedCount = Number(scanSubtitleOnly?.selectedCount ?? actionTargets.selectedCount ?? 0);
-  const scanOnlyReadyCount = Number(scanSubtitleOnly?.selectedReadyCount ?? 0);
-  const isDownloadingScanZip = Boolean(scanSubtitleOnly?.isDownloadingZip);
   const scanOnlyCurrentEpLabel = scanSubtitleOnly?.currentEpNumber
     ? `EP${String(scanSubtitleOnly.currentEpNumber).padStart(3, '0')}`
     : '';
@@ -274,101 +272,67 @@ export default function BatchStageFocusBar({
   const renderScanSubtitleOnlyControls = () => {
     if (!scanSubtitleOnly) return null;
     const scanDisabled = scanOnlySelectedCount === 0 || isScanOnlyRunning;
-    const zipDisabled = scanOnlyReadyCount === 0 || isDownloadingScanZip;
-    return (
-      <>
-        {isScanOnlyRunning ? (
-          <div
-            data-testid="batch-scan-subtitle-only-progress"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-          >
-            <span
-              style={{
-                ...ACTION_BTN_STYLE,
-                cursor: 'default',
-                background: 'rgba(20, 184, 166, 0.18)',
-                border: '1px solid rgba(45, 212, 191, 0.5)',
-                color: '#99F6E4',
-                fontFamily: 'var(--font-mono)',
-                fontVariantNumeric: 'tabular-nums',
-              }}
-              title="កំពុងស្កេន Subtitle ចិនតែប៉ុណ្ណោះ (មិនប្រើ Translate API ទេ)"
-            >
-              <Loader2 size={11} className="animate-spin" color="#2DD4BF" />
-              <span>
-                Scan Only: {scanSubtitleOnly.doneCount || 0}/{scanSubtitleOnly.totalCount || 0}
-                {scanOnlyCurrentEpLabel ? ` · ${scanOnlyCurrentEpLabel}` : ''}
-              </span>
-            </span>
-            <button
-              type="button"
-              data-testid="top-btn-stop-scan-subtitle-only"
-              onClick={() => scanSubtitleOnly.stopScan?.()}
-              style={STOP_BTN_STYLE}
-              title="បញ្ឈប់ការស្កេន Subtitle (ភាគដែលស្កេនរួចត្រូវរក្សាទុកដដែល)"
-            >
-              <Square size={10} fill="currentColor" />
-              <span>បញ្ឈប់ (Stop)</span>
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            data-testid="top-btn-scan-subtitle-only"
-            disabled={scanDisabled}
-            onClick={() => scanSubtitleOnly.startScan?.()}
-            style={{
-              ...ACTION_BTN_STYLE,
-              background: scanDisabled ? 'var(--bg-secondary-panel)' : 'rgba(20, 184, 166, 0.18)',
-              border: scanDisabled ? '1px solid var(--border-subtle)' : '1px solid rgba(45, 212, 191, 0.55)',
-              color: scanDisabled ? 'var(--text-dim)' : '#99F6E4',
-              cursor: scanDisabled ? 'not-allowed' : 'pointer',
-              opacity: scanDisabled ? 0.5 : 1,
-            }}
-            title={
-              scanOnlySelectedCount === 0
-                ? 'សូមជ្រើសរើសភាគយ៉ាងតិច ១ ជាមុនសិន ដើម្បីស្កេន Subtitle តែប៉ុណ្ណោះ'
-                : `ស្កេនយក Subtitle ចិន (.zh.srt) តែប៉ុណ្ណោះលើ ${scanOnlySelectedCount} ភាគដែលបានជ្រើស (មិនបកប្រែខ្មែរ / 0 Gemini Translation API / មិនប៉ះ Script ខ្មែរដែលមានស្រាប់)`
-            }
-          >
-            <FileText size={10} color={scanDisabled ? 'var(--text-dim)' : '#2DD4BF'} />
-            <span>
-              {scanOnlySelectedCount > 0
-                ? `ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only) (${scanOnlySelectedCount})`
-                : 'ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only)'}
-            </span>
-          </button>
-        )}
-
-        <button
-          type="button"
-          data-testid="top-btn-download-all-scan-srt"
-          disabled={zipDisabled}
-          onClick={() => scanSubtitleOnly.downloadAllScanSrtZip?.()}
+    return isScanOnlyRunning ? (
+      <div
+        data-testid="batch-scan-subtitle-only-progress"
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+      >
+        <span
           style={{
             ...ACTION_BTN_STYLE,
-            background: zipDisabled ? 'var(--bg-secondary-panel)' : 'rgba(14, 165, 233, 0.16)',
-            border: zipDisabled ? '1px solid var(--border-subtle)' : '1px solid rgba(56, 189, 248, 0.5)',
-            color: zipDisabled ? 'var(--text-dim)' : '#BAE6FD',
-            cursor: zipDisabled ? 'not-allowed' : 'pointer',
-            opacity: zipDisabled ? 0.5 : 1,
+            cursor: 'default',
+            background: 'rgba(20, 184, 166, 0.18)',
+            border: '1px solid rgba(45, 212, 191, 0.5)',
+            color: '#99F6E4',
+            fontFamily: 'var(--font-mono)',
+            fontVariantNumeric: 'tabular-nums',
           }}
-          title={
-            scanOnlyReadyCount === 0
-              ? 'មិនទាន់មានភាគដែលបានជ្រើសណាមាន Scan Only .zh.srt រួចរាល់ទេ'
-              : `ទាញយក File .zh.srt ទាំងអស់ជា ZIP (${scanOnlyReadyCount} ភាគដែលបានជ្រើសរួចរាល់)`
-          }
+          title="កំពុងស្កេន Subtitle ចិនតែប៉ុណ្ណោះ (មិនប្រើ Translate API ទេ)"
         >
-          {isDownloadingScanZip ? <Loader2 size={10} className="animate-spin" /> : <Download size={10} />}
+          <Loader2 size={11} className="animate-spin" color="#2DD4BF" />
           <span>
-            {isDownloadingScanZip
-              ? 'កំពុងបង្កើត ZIP...'
-              : (scanOnlyReadyCount > 0
-                ? `ទាញយក Scan SRT (ZIP) (${scanOnlyReadyCount})`
-                : 'ទាញយក Scan SRT (ZIP)')}
+            Scan Only: {scanSubtitleOnly.doneCount || 0}/{scanSubtitleOnly.totalCount || 0}
+            {scanOnlyCurrentEpLabel ? ` · ${scanOnlyCurrentEpLabel}` : ''}
           </span>
+        </span>
+        <button
+          type="button"
+          data-testid="top-btn-stop-scan-subtitle-only"
+          onClick={() => scanSubtitleOnly.stopScan?.()}
+          style={STOP_BTN_STYLE}
+          title="បញ្ឈប់ការស្កេន Subtitle (ភាគដែលស្កេនរួចត្រូវរក្សាទុកដដែល)"
+        >
+          <Square size={10} fill="currentColor" />
+          <span>បញ្ឈប់ (Stop)</span>
         </button>
-      </>
+      </div>
+    ) : (
+      <button
+        type="button"
+        data-testid="top-btn-scan-subtitle-only"
+        disabled={scanDisabled}
+        onClick={() => scanSubtitleOnly.startScan?.()}
+        style={{
+          ...ACTION_BTN_STYLE,
+          background: scanDisabled ? 'var(--bg-secondary-panel)' : 'rgba(20, 184, 166, 0.18)',
+          border: scanDisabled ? '1px solid var(--border-subtle)' : '1px solid rgba(45, 212, 191, 0.55)',
+          color: scanDisabled ? 'var(--text-dim)' : '#99F6E4',
+          cursor: scanDisabled ? 'not-allowed' : 'pointer',
+          opacity: scanDisabled ? 0.5 : 1,
+        }}
+        title={
+          scanOnlySelectedCount === 0
+            ? 'សូមជ្រើសរើសភាគយ៉ាងតិច ១ ជាមុនសិន ដើម្បីស្កេន Subtitle តែប៉ុណ្ណោះ'
+            : `ស្កេនយក Subtitle ចិន (.zh.srt) តែប៉ុណ្ណោះលើ ${scanOnlySelectedCount} ភាគដែលបានជ្រើស (មិនបកប្រែខ្មែរ / 0 Gemini Translation API / មិនប៉ះ Script ខ្មែរដែលមានស្រាប់)`
+        }
+      >
+        <FileText size={10} color={scanDisabled ? 'var(--text-dim)' : '#2DD4BF'} />
+        <span>
+          {scanOnlySelectedCount > 0
+            ? `ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only) (${scanOnlySelectedCount})`
+            : 'ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only)'}
+        </span>
+      </button>
     );
   };
 
