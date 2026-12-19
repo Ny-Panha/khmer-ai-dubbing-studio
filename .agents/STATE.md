@@ -7,6 +7,24 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-19 10:06 (UTC+7)
+- **Branch:** `fix/batch-scan-subtitle-only` (branched from `main` at `ebaef78`, LOCAL commit only — NOT pushed, NOT merged to `main`)
+- **Summary:** Added **"ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only)"** mode to Batch Episode Queue (extracts Chinese subtitles + timing with ZERO translation calls and exports `EP001.zh.srt..` via per-card download or streamed ZIP):
+  1. **Backend Scan-Only Pipeline & Streaming ZIP (`backend/utils/zipStreamWriter.js`, `backend/utils/scanSrtFormatter.js`, `backend/services/scanSubtitleOnlyService.js`, `backend/routes/seriesScanSrtRoutes.js`, `backend/routes/seriesRoutes.js`, `backend/server.js`, `backend/services/episode/{episodeLocking,episodeSummary,episodeSync}.js`):**
+     - Runs existing source OCR/ASR extraction (`fast_ocr`: Stage 3 + dedup; `standard`: Stage 3 + Stage 4 + Stage 5 + chunking) with **ZERO translation calls** (Stage 6/7 never invoked, no Gemini translation, no Khmer text, no cast sheet).
+     - Stores results separately in `episode.scanOnlySrt` + `episodes/<epId>/scan-only.zh.srt` (UTF-8 BOM) and exposes `scanOnlySrtSummary` + `summaryStats.scanSrtReady`/`scanSrtCueCount` on `?summary=1`, leaving existing Khmer `scriptData` and Step 1–4 status 100% untouched.
+     - Added `POST /api/series/:seriesId/episodes/:episodeId/scan-subtitle-only` (with clean abort), `GET /api/series/:seriesId/episodes/:episodeId/scan-srt`, and `POST /api/series/:seriesId/download-scan-srt` (zero-temp-file streaming PKZIP 2.0 with sorted zero-padded `EP001.zh.srt..`, `<project>_scan_srt.zip`, and `X-SRT-Included-Count` / `X-SRT-Skipped-Count` / `X-SRT-Skipped-Episodes` CORS-exposed headers).
+  2. **Frontend Batch Queue UI (`frontend/src/features/gemini-route/hooks/useBatchScanSubtitleOnly.js`, `frontend/src/services/api/subtitlesApi.js`, `frontend/src/components/dashboard/{geminiRouteHelpers.js,BatchStageFocusBar.jsx,BatchEpisodeCard.jsx,GeminiRouteModal.jsx}`, `frontend/src/components/dashboard/gemini-route/{BatchQueueSection.jsx,useGeminiRouteController.js}`):**
+     - Added `ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only) (N)` button near Script Full / Script Fast, live progress (`done/total · EPxxx`) + `Stop` cancel button keeping finished files, `ទាញយក Scan SRT (ZIP) (N)` button with included/skipped report & Retry error banner, and per-card `ZH SRT · N ឃ្លា` badge + `.zh.srt` download + per-card error row. Existing Script Full/Fast & Step 2–4 untouched.
+  3. **Verification (`backend/tests/batch_scan_subtitle_only.test.js`):**
+     - `node --test backend/tests/batch_scan_subtitle_only.test.js`: **6/6 PASS** (`1.07s`, isolated in `os.tmpdir()`).
+     - `npm run check:all`: **ALL GATES PASSED** (`9.17s`, backend/frontend lint 0 errors, Vite build PASS, syntax checks PASS, **212/212** core offline tests PASS).
+     - `git diff --check`: PASS; `telegram_vip_bot/` untouched.
+- **Active Environment:** Local branch `fix/batch-scan-subtitle-only` (restart backend `node server.js` to load new scan-only routes; refresh Studio `F5`).
+- **Next Steps:** Restart backend (`node server.js`), refresh Studio (`F5`), select EP1–3 → click `ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only)` → click `ទាញយក Scan SRT (ZIP)` and verify `EP001.zh.srt..EP003.zh.srt`.
+
+### Previous Entry (2026-12-18 19:48)
+- **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-18 19:48 (UTC+7)
 - **Summary:** Completed full removal of all purple pronoun/relationship pills (`→ ... · ...`), Relationship Matrix UI, and automatic per-segment relationship tagging (plus EP 1–4 text-edit persistence & 502 `VOICE_MISMATCH` fixes):
   1. **Frontend UI & Pill Removal (`ClipInspectorPanel.jsx`, `ScriptReviewTab.jsx`, `EpisodesTab.jsx`, `pronounUtils.js`):** Removed all `pronounBadge` / `inspector-pronoun-pill` / `segment-pronoun-pill` rendering, removed `<RelationshipPronounMatrix />` from `EpisodesTab.jsx`, and made `getSegmentPronounBadgeInfo()` always return `null`.

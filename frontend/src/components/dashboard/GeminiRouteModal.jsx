@@ -45,6 +45,7 @@ function GeminiRouteModalBody(props) {
     ttsRunner,
     demucsPipeline,
     genderScan,
+    scanSubtitleOnly,
     keysHealth,
     quotaNowMs,
     poolTotalKeys,
@@ -101,6 +102,7 @@ function GeminiRouteModalBody(props) {
             ttsRunner={ttsRunner}
             demucsPipeline={demucsPipeline}
             genderScan={genderScan}
+            scanSubtitleOnly={scanSubtitleOnly}
             openStudioDialog={openStudioDialog}
             onSwitchEpisode={onSwitchEpisode}
             onTabChange={onTabChange}

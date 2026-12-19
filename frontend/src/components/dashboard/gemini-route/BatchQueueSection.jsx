@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Loader2, PauseCircle } from 'lucide-react';
+import { Loader2, PauseCircle, CheckCircle2, AlertCircle, RotateCcw, X } from 'lucide-react';
 import BatchEpisodeCard from '../BatchEpisodeCard';
 import BatchStageFocusBar from '../BatchStageFocusBar';
 import BatchConcurrencySelector from './BatchConcurrencySelector';
+import { getEpisodeScanOnlyInfo } from '../geminiRouteHelpers';
 import {
   DEFAULT_STEP_CONCURRENCIES,
   VOICE_BATCH_EPISODE_CONCURRENCY,
@@ -23,6 +24,7 @@ export default function BatchQueueSection({
   ttsRunner,
   demucsPipeline,
   genderScan,
+  scanSubtitleOnly = null,
   openStudioDialog,
   onSwitchEpisode,
   onTabChange,
@@ -309,6 +311,7 @@ export default function BatchQueueSection({
         onExitStageFocus={handleExitStageFocus}
         openStudioDialog={openStudioDialog}
         genderScan={genderScan}
+        scanSubtitleOnly={scanSubtitleOnly}
       />
 
       {activeSeriesRepairJobs.length > 0 && (
@@ -342,6 +345,104 @@ export default function BatchQueueSection({
       <DismissibleNotificationBanner variant="info" message={batchFields.batchInfo} onDismiss={() => batchSetters.setBatchInfo(null)} />
       <DismissibleNotificationBanner variant="success" message={batchFields.batchSuccess} onDismiss={() => batchSetters.setBatchSuccess(null)} />
       <DismissibleNotificationBanner variant="error" message={batchFields.batchError} onDismiss={() => batchSetters.setBatchError(null)} />
+
+      {scanSubtitleOnly?.zipReport && (
+        <div
+          role="status"
+          data-testid="scan-srt-zip-report-banner"
+          style={{
+            marginBottom: 12,
+            padding: '9px 14px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'rgba(20, 184, 166, 0.14)',
+            border: '1px solid rgba(45, 212, 191, 0.42)',
+            color: '#99F6E4',
+            fontSize: 'var(--text-sm)',
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+            <CheckCircle2 size={15} color="#2DD4BF" />
+            <span>
+              ទាញយក {scanSubtitleOnly.zipReport.fileName || 'Scan SRT ZIP'} រួចរាល់៖ included {scanSubtitleOnly.zipReport.includedCount}, skipped {scanSubtitleOnly.zipReport.skippedCount}
+              {scanSubtitleOnly.zipReport.skippedCount > 0 && Array.isArray(scanSubtitleOnly.zipReport.skippedEpisodes) && scanSubtitleOnly.zipReport.skippedEpisodes.length > 0
+                ? ` (រំលង EP: ${scanSubtitleOnly.zipReport.skippedEpisodes.map((n) => `EP${String(n).padStart(3, '0')}`).join(', ')})`
+                : ''}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => scanSubtitleOnly.dismissZipReport?.()}
+            style={{ background: 'none', border: 'none', color: '#99F6E4', cursor: 'pointer', padding: 2 }}
+            title="បិទ"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {scanSubtitleOnly?.zipError && (
+        <div
+          role="alert"
+          data-testid="scan-srt-zip-error-banner"
+          style={{
+            marginBottom: 12,
+            padding: '9px 14px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'rgba(239, 68, 68, 0.14)',
+            border: '1px solid rgba(239, 68, 68, 0.35)',
+            color: '#FCA5A5',
+            fontSize: 'var(--text-sm)',
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+            <AlertCircle size={15} />
+            <span>{scanSubtitleOnly.zipError}</span>
+          </span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              data-testid="btn-retry-download-scan-srt-zip"
+              disabled={Boolean(scanSubtitleOnly.isDownloadingZip)}
+              onClick={() => scanSubtitleOnly.downloadAllScanSrtZip?.()}
+              style={{
+                height: 24,
+                padding: '0 8px',
+                borderRadius: 5,
+                background: 'rgba(239, 68, 68, 0.2)',
+                border: '1px solid rgba(248, 113, 113, 0.5)',
+                color: '#FECACA',
+                fontSize: '11px',
+                fontWeight: 700,
+                cursor: scanSubtitleOnly.isDownloadingZip ? 'not-allowed' : 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+              }}
+            >
+              <RotateCcw size={11} />
+              <span>Retry</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => scanSubtitleOnly.dismissZipError?.()}
+              style={{ background: 'none', border: 'none', color: '#FCA5A5', cursor: 'pointer', padding: 2 }}
+              title="បិទ"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+      )}
 
       <div>
         {episodes.length === 0 || visibleEpisodeEntries.length === 0 ? (
@@ -416,6 +517,11 @@ export default function BatchQueueSection({
                 onTranslateOcrEpisode={translateRepair.handleTranslateOcrEpisode}
                 translatingOcrEpId={translateRepair.translatingOcrEpId}
                 isImportingSubtitles={translateRepair.isImportingSubtitles}
+                scanOnlyInfo={getEpisodeScanOnlyInfo(ep, scanSubtitleOnly?.completedByEpId?.[ep.id])}
+                isScanOnlyActive={Boolean(scanSubtitleOnly?.isScanning && scanSubtitleOnly?.currentEpId === ep.id)}
+                scanOnlyError={scanSubtitleOnly?.errorsByEpId?.[ep.id] || null}
+                isDownloadingScanSrt={Boolean(scanSubtitleOnly?.downloadingEpId === ep.id)}
+                onDownloadScanSrt={scanSubtitleOnly?.downloadEpisodeScanSrt || null}
                 onSwitchEpisode={onSwitchEpisode}
                 onTabChange={onTabChange}
                 onRefreshSeries={onRefreshSeries}

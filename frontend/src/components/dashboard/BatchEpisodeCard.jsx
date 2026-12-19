@@ -17,6 +17,7 @@ import {
   getEpisodeMissingAudioCount,
   getEpisodeGenderCounts,
   getEpisodeBrokenSummary,
+  getEpisodeScanOnlyInfo,
   isEpisodeOcrOnlyPending,
   isJobCompletedSegmentsMissing,
 } from './geminiRouteHelpers';
@@ -90,6 +91,11 @@ function BatchEpisodeCard({
   onTranslateOcrEpisode = null,
   translatingOcrEpId = null,
   isImportingSubtitles = false,
+  scanOnlyInfo = null,
+  isScanOnlyActive = false,
+  scanOnlyError = null,
+  isDownloadingScanSrt = false,
+  onDownloadScanSrt = null,
   onSwitchEpisode,
   onTabChange,
   onRefreshSeries,
@@ -180,6 +186,7 @@ function BatchEpisodeCard({
     activeJob?.finalResult?.pipelineMeta?.step1Timing ||
     null;
   const epBrokenScan = getEpisodeBrokenSummary(ep);
+  const resolvedScanOnlyInfo = scanOnlyInfo || getEpisodeScanOnlyInfo(ep);
   const isFullyDone = isEpisodeFullyDone(ep);
   const isAudioReady = checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats);
   const initialMirrorStatus = ep.summaryStats?.mirrorStatus || ep.mirrorStatus || null;
@@ -584,6 +591,119 @@ function BatchEpisodeCard({
         </div>
         )}
       </div>
+
+      {/* ── Scan Subtitle Only (.zh.srt) Compact Status / Download / Error Strip ── */}
+      {(isScanOnlyActive || resolvedScanOnlyInfo?.ready || scanOnlyError) && (
+        <div
+          data-testid={`ep-scan-only-strip-${ep.id}`}
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4,
+            padding: '5px 8px',
+            borderRadius: 'var(--radius-xs)',
+            background: scanOnlyError
+              ? 'rgba(239, 68, 68, 0.10)'
+              : isScanOnlyActive
+                ? 'rgba(20, 184, 166, 0.14)'
+                : 'rgba(20, 184, 166, 0.08)',
+            border: `1px solid ${scanOnlyError
+              ? 'rgba(239, 68, 68, 0.35)'
+              : 'rgba(45, 212, 191, 0.35)'}`,
+          }}
+        >
+          {(isScanOnlyActive || resolvedScanOnlyInfo?.ready) && (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              {isScanOnlyActive ? (
+                <span
+                  data-testid={`ep-scan-only-scanning-${ep.id}`}
+                  style={{
+                    fontSize: '11px',
+                    fontWeight: 700,
+                    color: '#5EEAD4',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                  }}
+                >
+                  <Loader2 size={11} className="animate-spin" color="#2DD4BF" />
+                  <span>កំពុងស្កេន Subtitle ចិន...</span>
+                </span>
+              ) : (
+                <span
+                  data-testid={`ep-scan-only-badge-${ep.id}`}
+                  style={{
+                    fontSize: '10.5px',
+                    fontWeight: 700,
+                    fontFamily: 'var(--font-mono)',
+                    color: '#5EEAD4',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                  }}
+                  title={resolvedScanOnlyInfo.fileName || 'Scan Only Chinese SRT'}
+                >
+                  <FileText size={10} color="#2DD4BF" />
+                  <span>ZH SRT · {resolvedScanOnlyInfo.cueCount} ឃ្លា</span>
+                </span>
+              )}
+
+              {!isScanOnlyActive && resolvedScanOnlyInfo?.ready && typeof onDownloadScanSrt === 'function' && (
+                <button
+                  type="button"
+                  data-testid={`btn-ep-download-scan-srt-${ep.id}`}
+                  disabled={isDownloadingScanSrt}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDownloadScanSrt(ep);
+                  }}
+                  title={`ទាញយក ${resolvedScanOnlyInfo.fileName || `EP${String(epNum).padStart(3, '0')}.zh.srt`}`}
+                  style={{
+                    height: 22,
+                    padding: '0 7px',
+                    borderRadius: 5,
+                    background: 'rgba(20, 184, 166, 0.2)',
+                    border: '1px solid rgba(45, 212, 191, 0.5)',
+                    color: '#99F6E4',
+                    fontSize: '10.5px',
+                    fontWeight: 700,
+                    cursor: isDownloadingScanSrt ? 'not-allowed' : 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 3,
+                    whiteSpace: 'nowrap',
+                    flexShrink: 0,
+                  }}
+                >
+                  {isDownloadingScanSrt ? <Loader2 size={10} className="animate-spin" /> : <Download size={10} />}
+                  <span>.zh.srt</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {scanOnlyError && (
+            <div
+              data-testid={`ep-scan-only-error-${ep.id}`}
+              title={scanOnlyError}
+              style={{
+                fontSize: '10.5px',
+                fontWeight: 600,
+                color: '#FCA5A5',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 5,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <AlertTriangle size={11} color="#F87171" style={{ flexShrink: 0 }} />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{scanOnlyError}</span>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ── Unified 4-Step Pipeline List (Single Bordered Container + Hairline Dividers) ── */}
       <div style={{

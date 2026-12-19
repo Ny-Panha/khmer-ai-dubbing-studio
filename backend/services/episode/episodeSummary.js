@@ -267,6 +267,35 @@ function hasNonSpeechCleanupPending(segments, ep, segAudioState = null) {
   });
 }
 
+function buildScanOnlySrtSummary(ep) {
+  const full = ep?.scanOnlySrt;
+  if (full && typeof full === 'object' && full.status === 'ready') {
+    const cueCount = Number.isFinite(Number(full.cueCount))
+      ? Number(full.cueCount)
+      : (Array.isArray(full.cues) ? full.cues.length : 0);
+    return {
+      ready: true,
+      cueCount,
+      durationSec: Number(full.durationSec || 0),
+      scannedAt: Number(full.scannedAt || 0),
+      ...(full.fileName ? { fileName: full.fileName } : {}),
+      ...(full.mode ? { mode: full.mode } : {}),
+    };
+  }
+  const existing = ep?.scanOnlySrtSummary;
+  if (existing && typeof existing === 'object' && existing.ready === true) {
+    return {
+      ready: true,
+      cueCount: Number(existing.cueCount || 0),
+      durationSec: Number(existing.durationSec || 0),
+      scannedAt: Number(existing.scannedAt || 0),
+      ...(existing.fileName ? { fileName: existing.fileName } : {}),
+      ...(existing.mode ? { mode: existing.mode } : {}),
+    };
+  }
+  return null;
+}
+
 function computeSummaryStats(ep, segments, precomputedAudioState = null) {
   const segmentCount = segments.length;
   const brokenScan = scanEpisodeBrokenSegments(ep);
@@ -278,6 +307,7 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
     segAudioState.allSpokenReady;
   const { maleCueCount, femaleCueCount } = countSegmentGenders(segments);
   const isOcrPending = isEpisodeOcrOnly(ep) && segmentCount > 0 && brokenScan.textBrokenCount > 0;
+  const scanSummary = buildScanOnlySrtSummary(ep);
 
   return {
     n: segmentCount,
@@ -295,6 +325,8 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
     mc: maleCueCount,
     fc: femaleCueCount,
     gc: (ep.scriptData?.genderCsvAppliedAt || segments.some((s) => s?.voiceAssignmentSource === 'csv_gender_import')) ? 1 : 0,
+    scanSrtReady: Boolean(scanSummary?.ready),
+    scanSrtCueCount: scanSummary ? Number(scanSummary.cueCount || 0) : 0,
   };
 }
 
@@ -356,9 +388,20 @@ function buildCachedSummaryPassthrough(ep) {
     }
     : null;
   const demucsCleared = ep.isDemucsDone === false && ep.hasDemucs === false;
+  const scanOnlySrtSummary = buildScanOnlySrtSummary(ep);
+  const summaryStats = {
+    ...ep.summaryStats,
+    scanSrtReady: Boolean(scanOnlySrtSummary?.ready || ep.summaryStats?.scanSrtReady),
+    scanSrtCueCount: scanOnlySrtSummary
+      ? Number(scanOnlySrtSummary.cueCount || 0)
+      : Number(ep.summaryStats?.scanSrtCueCount || 0),
+  };
   return {
     ...ep,
     ...(demucsCleared ? { separationPresetsReady: [] } : {}),
+    ...(scanOnlySrtSummary ? { scanOnlySrtSummary } : {}),
+    summaryStats,
+    scanOnlySrt: undefined,
     speakerRegistry: undefined,
     videoClips: undefined,
     scriptData: scriptMeta,
@@ -389,6 +432,8 @@ function buildEpisodeSummary(ep) {
     } catch (_) {}
   }
 
+  const scanOnlySrtSummary = buildScanOnlySrtSummary(ep);
+
   return {
     id: ep.id,
     episodeNumber: ep.episodeNumber,
@@ -397,6 +442,7 @@ function buildEpisodeSummary(ep) {
     hasVideo: Boolean(slimVideo),
     video: slimVideo,
     ...buildOptionalEpisodeFlags(ep, separationPresetsReady, slimRv, segAudioState, summaryStats),
+    ...(scanOnlySrtSummary ? { scanOnlySrtSummary } : {}),
     isSummary: true,
     summaryStats,
     scriptData: ep.scriptData

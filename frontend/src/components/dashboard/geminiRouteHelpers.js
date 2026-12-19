@@ -743,3 +743,92 @@ export function getActiveSeriesTranslateJobs(activeJobs = [], currentSeriesId = 
 export function isTranslateQueueEnqueueBanner(message = '') {
   return typeof message === 'string' && /បានដាក់បញ្ចូល\s+(?:Re-)?Translate/.test(message);
 }
+
+/**
+ * Resolves Scan Subtitle Only (.zh.srt) readiness & metadata from:
+ * 1) Live session state (`liveScanEntry` from `useBatchScanSubtitleOnly`)
+ * 2) Full episode payload (`ep.scanOnlySrt`)
+ * 3) Summary episode payload (`ep.scanOnlySrtSummary` or `ep.summaryStats.scanSrtReady` / `scanSrtCueCount`)
+ */
+export function getEpisodeScanOnlyInfo(ep, liveScanEntry = null) {
+  const pickPositiveNum = (...vals) => {
+    for (const v of vals) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return 0;
+  };
+  const pickNullableNum = (...vals) => {
+    for (const v of vals) {
+      if (v === null || v === undefined || v === '') continue;
+      const n = Number(v);
+      if (Number.isFinite(n)) return n;
+    }
+    return null;
+  };
+
+  if (liveScanEntry && typeof liveScanEntry === 'object') {
+    const liveReady = Boolean(
+      liveScanEntry.status === 'ready' ||
+      liveScanEntry.ready === true ||
+      Number(liveScanEntry.cueCount) > 0 ||
+      liveScanEntry.fileName
+    );
+    if (liveReady) {
+      return {
+        ready: true,
+        cueCount: pickPositiveNum(liveScanEntry.cueCount, liveScanEntry.cuesCount),
+        durationSec: pickNullableNum(liveScanEntry.durationSec),
+        scannedAt: liveScanEntry.scannedAt || null,
+        fileName: liveScanEntry.fileName || null,
+        mode: liveScanEntry.mode || null,
+      };
+    }
+  }
+
+  if (!ep || typeof ep !== 'object') {
+    return { ready: false, cueCount: 0, durationSec: null, scannedAt: null, fileName: null, mode: null };
+  }
+
+  const direct = ep.scanOnlySrt && typeof ep.scanOnlySrt === 'object' ? ep.scanOnlySrt : null;
+  if (direct && (direct.status === 'ready' || direct.ready === true || Number(direct.cueCount) > 0 || direct.fileName)) {
+    return {
+      ready: true,
+      cueCount: pickPositiveNum(direct.cueCount, direct.cuesCount),
+      durationSec: pickNullableNum(direct.durationSec),
+      scannedAt: direct.scannedAt || null,
+      fileName: direct.fileName || null,
+      mode: direct.mode || null,
+    };
+  }
+
+  const summaryObj = ep.scanOnlySrtSummary && typeof ep.scanOnlySrtSummary === 'object' ? ep.scanOnlySrtSummary : null;
+  if (summaryObj && (summaryObj.status === 'ready' || summaryObj.ready === true || Number(summaryObj.cueCount) > 0 || summaryObj.fileName)) {
+    return {
+      ready: true,
+      cueCount: pickPositiveNum(summaryObj.cueCount, summaryObj.cuesCount),
+      durationSec: pickNullableNum(summaryObj.durationSec),
+      scannedAt: summaryObj.scannedAt || null,
+      fileName: summaryObj.fileName || null,
+      mode: summaryObj.mode || null,
+    };
+  }
+
+  const stats = ep.summaryStats && typeof ep.summaryStats === 'object' ? ep.summaryStats : null;
+  if (stats && (Boolean(stats.scanSrtReady) || Number(stats.scanSrtCueCount) > 0)) {
+    return {
+      ready: true,
+      cueCount: pickPositiveNum(stats.scanSrtCueCount),
+      durationSec: pickNullableNum(stats.scanSrtDurationSec),
+      scannedAt: stats.scanSrtScannedAt || null,
+      fileName: stats.scanSrtFileName || null,
+      mode: stats.scanSrtMode || null,
+    };
+  }
+
+  return { ready: false, cueCount: 0, durationSec: null, scannedAt: null, fileName: null, mode: null };
+}
+
+export function hasEpisodeScanOnlySrt(ep, liveScanEntry = null) {
+  return Boolean(getEpisodeScanOnlyInfo(ep, liveScanEntry).ready);
+}

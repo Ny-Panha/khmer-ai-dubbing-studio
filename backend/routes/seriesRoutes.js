@@ -32,6 +32,7 @@ const { createHash, randomBytes } = require("node:crypto");
 const proxyPreview = require("../services/proxyPreviewService");
 const sourceProxy = require("../services/sourceProxyService");
 const { getSeriesListSummaryCached, invalidateSeriesListCache } = require("../services/seriesListCache");
+const seriesScanSrtRoutes = require("./seriesScanSrtRoutes");
 
 async function pathExistsAsync(targetPath) {
   try {
@@ -815,6 +816,8 @@ router.post("/:seriesId/sync", async (req, res) => {
     res.status(500).json({ success: false, error: err.message });
   }
 });
+
+router.use("/", seriesScanSrtRoutes);
 
 module.exports = router;
 
