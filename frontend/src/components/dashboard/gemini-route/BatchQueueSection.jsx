@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Loader2, PauseCircle } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Download, Loader2, PauseCircle, RefreshCw, X } from 'lucide-react';
 import BatchEpisodeCard from '../BatchEpisodeCard';
 import BatchStageFocusBar from '../BatchStageFocusBar';
 import BatchConcurrencySelector from './BatchConcurrencySelector';
@@ -7,6 +7,8 @@ import {
   DEFAULT_STEP_CONCURRENCIES,
   VOICE_BATCH_EPISODE_CONCURRENCY,
 } from '../../../features/dubbing-runner/dubbingExecutionAdapter';
+import { checkEpisodeHasSrtReady } from '../geminiRouteHelpers';
+import { downloadAllEpisodesSrtApi } from '../../../services/api/subtitlesApi';
 import { KEY_THEMES } from './geminiRouteBatchHelpers';
 import { DismissibleNotificationBanner, QueueEmptyState } from './BatchQueueBanners';
 
@@ -134,6 +136,59 @@ export default function BatchQueueSection({
   const rateLimitPauseRemainingSec = voiceRateLimitPausedUntil > pauseNowMs
     ? Math.max(1, Math.ceil((voiceRateLimitPausedUntil - pauseNowMs) / 1000))
     : 0;
+
+  const [isDownloadingAllSrt, setIsDownloadingAllSrt] = useState(false);
+  const [srtDownloadReport, setSrtDownloadReport] = useState(null);
+  const [srtDownloadError, setSrtDownloadError] = useState(null);
+
+  useEffect(() => {
+    setSrtDownloadReport(null);
+    setSrtDownloadError(null);
+  }, [currentSeriesId]);
+
+  const selectedSrtReadyCount = useMemo(
+    () => (Array.isArray(selectedTargetEpisodes)
+      ? selectedTargetEpisodes.filter((ep) => checkEpisodeHasSrtReady(ep)).length
+      : 0),
+    [selectedTargetEpisodes]
+  );
+
+  const canDownloadAllSrt = Boolean(
+    currentSeriesId && selectedSrtReadyCount > 0 && !isDownloadingAllSrt
+  );
+
+  const handleDownloadAllSrt = async () => {
+    if (!canDownloadAllSrt) return;
+    const episodeIds = selectedTargetEpisodes.map((ep) => ep.id).filter(Boolean);
+    if (episodeIds.length === 0) return;
+
+    setIsDownloadingAllSrt(true);
+    setSrtDownloadError(null);
+    setSrtDownloadReport(null);
+    try {
+      const result = await downloadAllEpisodesSrtApi({
+        seriesId: currentSeriesId,
+        episodeIds,
+        projectName: activeSeries?.title || activeSeries?.name || '',
+      });
+      setSrtDownloadReport(result);
+    } catch (err) {
+      setSrtDownloadError(err?.message || 'មិនអាចទាញយក ZIP SRT បានទេ');
+    } finally {
+      setIsDownloadingAllSrt(false);
+    }
+  };
+
+  const formatSkippedEpLabel = (raw) => {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return `EP${String(raw).padStart(3, '0')}`;
+    }
+    const str = String(raw ?? '').trim();
+    if (/^\d+$/.test(str)) {
+      return `EP${str.padStart(3, '0')}`;
+    }
+    return str || 'Unknown';
+  };
 
   return (
     <section className="batch-studio-queue-col" ref={queueColRef}>
@@ -274,6 +329,47 @@ export default function BatchQueueSection({
           )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            data-testid="btn-download-all-srt"
+            disabled={!canDownloadAllSrt}
+            onClick={handleDownloadAllSrt}
+            title={
+              selectedSrtReadyCount === 0
+                ? 'គ្មានភាគដែលបានជ្រើសមាន Khmer SRT រួចរាល់ទេ (0 selected episodes have SRT ready)'
+                : `ទាញយក Khmer SRT ទាំងអស់ជា file .zip (${selectedSrtReadyCount}/${selectedTargetEpisodes.length} selected ready)`
+            }
+            style={{
+              height: 28,
+              padding: '0 10px',
+              borderRadius: 'var(--radius-xs)',
+              background: canDownloadAllSrt
+                ? 'rgba(16, 185, 129, 0.16)'
+                : 'var(--bg-secondary-panel)',
+              border: canDownloadAllSrt
+                ? '1px solid rgba(52, 211, 153, 0.45)'
+                : '1px solid var(--border-subtle)',
+              color: canDownloadAllSrt ? '#6EE7B7' : 'var(--text-dim)',
+              fontSize: 'var(--text-2xs)',
+              fontWeight: 700,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              whiteSpace: 'nowrap',
+              cursor: canDownloadAllSrt ? 'pointer' : 'not-allowed',
+              opacity: isDownloadingAllSrt ? 0.85 : (canDownloadAllSrt ? 1 : 0.55),
+              transition: 'var(--transition-fast)',
+            }}
+          >
+            {isDownloadingAllSrt
+              ? <Loader2 size={12} className="animate-spin" />
+              : <Download size={12} />}
+            <span>
+              {isDownloadingAllSrt
+                ? `កំពុងរៀបចំ ZIP... (${selectedSrtReadyCount})`
+                : `ទាញយក SRT ទាំងអស់ (Download All SRT) (${selectedSrtReadyCount})`}
+            </span>
+          </button>
           <BatchConcurrencySelector
             cardStageView={cardStageView}
             stepConcurrencies={effectiveStepConcurrencies}
@@ -342,6 +438,100 @@ export default function BatchQueueSection({
       <DismissibleNotificationBanner variant="info" message={batchFields.batchInfo} onDismiss={() => batchSetters.setBatchInfo(null)} />
       <DismissibleNotificationBanner variant="success" message={batchFields.batchSuccess} onDismiss={() => batchSetters.setBatchSuccess(null)} />
       <DismissibleNotificationBanner variant="error" message={batchFields.batchError} onDismiss={() => batchSetters.setBatchError(null)} />
+
+      {srtDownloadReport && (
+        <div
+          role="status"
+          data-testid="download-all-srt-report"
+          style={{
+            marginBottom: 12,
+            padding: '8px 12px',
+            borderRadius: 'var(--radius-sm)',
+            background: srtDownloadReport.skippedCount > 0 ? 'rgba(245, 158, 11, 0.12)' : 'rgba(16, 185, 129, 0.12)',
+            border: srtDownloadReport.skippedCount > 0 ? '1px solid rgba(245, 158, 11, 0.4)' : '1px solid rgba(52, 211, 153, 0.35)',
+            color: srtDownloadReport.skippedCount > 0 ? '#FDE68A' : '#6EE7B7',
+            fontSize: 'var(--text-2xs)',
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <span>
+            {`✅ ${srtDownloadReport.fileName} — បានរួមបញ្ចូល ${srtDownloadReport.includedCount} ភាគ, រំលង ${srtDownloadReport.skippedCount} ភាគ`}
+            {srtDownloadReport.skippedCount > 0 && Array.isArray(srtDownloadReport.skippedEpisodes) && srtDownloadReport.skippedEpisodes.length > 0 && (
+              <span style={{ opacity: 0.92 }}>
+                {` (${srtDownloadReport.skippedEpisodes.slice(0, 20).map(formatSkippedEpLabel).join(', ')}${srtDownloadReport.skippedEpisodes.length > 20 ? `, +${srtDownloadReport.skippedEpisodes.length - 20} more` : ''})`}
+              </span>
+            )}
+          </span>
+          <button
+            type="button"
+            aria-label="Dismiss SRT download report"
+            onClick={() => setSrtDownloadReport(null)}
+            style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 2, flexShrink: 0 }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {srtDownloadError && (
+        <div
+          role="alert"
+          data-testid="download-all-srt-error"
+          style={{
+            marginBottom: 12,
+            padding: '8px 12px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'rgba(239, 68, 68, 0.14)',
+            border: '1px solid rgba(239, 68, 68, 0.4)',
+            color: '#FCA5A5',
+            fontSize: 'var(--text-2xs)',
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <span>{`ទាញយក SRT ZIP បរាជ័យ៖ ${srtDownloadError}`}</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              data-testid="btn-retry-download-all-srt"
+              disabled={!canDownloadAllSrt}
+              onClick={handleDownloadAllSrt}
+              style={{
+                height: 24,
+                padding: '0 8px',
+                borderRadius: 'var(--radius-xs)',
+                background: 'rgba(239, 68, 68, 0.22)',
+                border: '1px solid rgba(248, 113, 113, 0.5)',
+                color: '#FECACA',
+                fontSize: 'var(--text-2xs)',
+                fontWeight: 700,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                cursor: canDownloadAllSrt ? 'pointer' : 'not-allowed',
+              }}
+            >
+              <RefreshCw size={11} />
+              <span>Retry</span>
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss SRT download error"
+              onClick={() => setSrtDownloadError(null)}
+              style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 2 }}
+            >
+              <X size={13} />
+            </button>
+          </span>
+        </div>
+      )}
 
       <div>
         {episodes.length === 0 || visibleEpisodeEntries.length === 0 ? (

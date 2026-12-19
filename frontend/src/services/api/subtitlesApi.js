@@ -3,7 +3,7 @@
  * DragonDub AI Studio - Frontend Services
  */
 
-import { parseResponseJson, notifyBackendOffline, notifyBackendOnline } from './client.js';
+import { parseResponseJson, notifyBackendOffline, notifyBackendOnline, fetchInteractiveApi } from './client.js';
 
 const inFlightSyncControllers = new Map();
 
@@ -196,5 +196,90 @@ export async function applyBridgeScriptApi({
     }),
   });
   return await parseResponseJson(res, 'Failed to apply ChatGPT Bridge script');
+}
+
+export function parseContentDispositionFilename(headerValue, fallbackName = 'all_episodes_srt.zip') {
+  const header = String(headerValue || '');
+  const utf8Match = header.match(/filename\*\s*=\s*UTF-8''([^;\s]+)/i);
+  if (utf8Match && utf8Match[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].replace(/^["']|["']$/g, ''));
+    } catch (_) {
+      // fall through to ASCII filename
+    }
+  }
+  const asciiMatch = header.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i);
+  const raw = asciiMatch ? (asciiMatch[1] || asciiMatch[2] || '').trim() : '';
+  return raw || fallbackName;
+}
+
+/**
+ * Download all selected episodes' Khmer SRT files as a single streamed ZIP archive.
+ */
+export async function downloadAllEpisodesSrtApi({
+  seriesId,
+  episodeIds,
+  projectName = '',
+  signal,
+}) {
+  if (!seriesId) {
+    throw new Error('Series ID is required');
+  }
+  if (!Array.isArray(episodeIds) || episodeIds.length === 0) {
+    throw new Error('សូមជ្រើសរើសយ៉ាងតិច 1 ភាគ (No episodes selected)');
+  }
+
+  const res = await fetchInteractiveApi(`/api/series/${encodeURIComponent(seriesId)}/download-all-srt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ episodeIds, projectName }),
+    signal,
+  });
+
+  if (!res.ok) {
+    await parseResponseJson(res, 'Failed to download SRT ZIP');
+  }
+
+  const fileName = parseContentDispositionFilename(
+    res.headers.get('Content-Disposition'),
+    projectName ? `${projectName}_all_srt.zip` : 'all_episodes_srt.zip'
+  );
+  const includedCount = Number(res.headers.get('X-SRT-Included-Count') || 0);
+  const skippedCount = Number(res.headers.get('X-SRT-Skipped-Count') || 0);
+  let skippedEpisodes = [];
+  const rawSkipped = res.headers.get('X-SRT-Skipped-Episodes');
+  if (rawSkipped) {
+    try {
+      const parsed = JSON.parse(decodeURIComponent(rawSkipped));
+      if (Array.isArray(parsed)) skippedEpisodes = parsed;
+    } catch (_) {
+      skippedEpisodes = [];
+    }
+  }
+
+  const blob = await res.blob();
+  notifyBackendOnline();
+
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => {
+      try { URL.revokeObjectURL(url); } catch (_) {}
+    }, 5000);
+  }
+
+  return {
+    fileName,
+    includedCount,
+    skippedCount,
+    skippedEpisodes,
+    sizeBytes: blob.size,
+  };
 }
 

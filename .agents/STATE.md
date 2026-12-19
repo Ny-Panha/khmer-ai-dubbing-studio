@@ -6,6 +6,18 @@
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
 ## Last Session
+- **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-19 09:45 (UTC+7)
+- **Branch:** `fix/batch-download-all-srt` (branched from `main` at `ebaef78`, LOCAL commit only — NOT pushed, NOT merged to `main`)
+- **Summary:** Added 1-click **"ទាញយក SRT ទាំងអស់ (Download All SRT)"** streaming ZIP export to Batch Episode Queue:
+  1. **Backend Zero-Dep Streaming ZIP (`backend/utils/zipStreamWriter.js`, `backend/utils/episodeSrtExport.js`, `backend/routes/seriesSrtExportRoutes.js`, `backend/routes/seriesRoutes.js`, `backend/server.js`):** Added `POST /api/series/:seriesId/download-all-srt` (streams PKZIP 2.0 directly to HTTP response with zero temp `.zip` files on disk, zero Gemini calls, bounded concurrent read `12`, sorted `EP001.km.srt..EP150.km.srt`, RFC 5987 Unicode zip filename `<project>_all_srt.zip` / `all_episodes_srt.zip`, skipped EP headers) and `GET /api/series/:seriesId/episodes/:episodeId/srt` (byte-identical shared serializer with UTF-8 BOM `\uFEFF`, `?lang=km|source`). Exposed `Content-Disposition`, `X-SRT-Included-Count`, `X-SRT-Skipped-Count`, and `X-SRT-Skipped-Episodes` in CORS `exposedHeaders`.
+  2. **Frontend Batch Queue Button & Report (`frontend/src/services/api/subtitlesApi.js`, `frontend/src/components/dashboard/geminiRouteHelpers.js`, `frontend/src/components/dashboard/gemini-route/BatchQueueSection.jsx`):** Added `downloadAllEpisodesSrtApi`, `parseContentDispositionFilename`, `checkEpisodeHasSrtReady`, header toolbar button `ទាញយក SRT ទាំងអស់ (Download All SRT) (N)` (disabled when 0 selected ready, loading spinner while zipping), dismissible report banner (`Included X, Skipped Y` + skipped EP numbers), and error alert banner with 1-click `Retry`. Existing per-card `SRT`, `Import`, and `Studio` buttons left untouched.
+  3. **Tests (`backend/tests/batch_download_all_srt.test.js`):** 4/4 PASS (zero-padded sorted entries, skipped EPs report, byte-identical vs single SRT & frontend `cuesToSrtString`, 0 selected / 0 ready HTTP 400, path traversal rejection, 150-EP streaming ZIP performance `474ms`, zero temp `.zip` files, frontend helper & UI wiring). Also read-only smoke-tested on real `IslandOfWarGods` (`243ms`, 118 included / 1 skipped) and `醉醒见红本，三十天约定第四季` (`534ms`, 150/150 included).
+  - **Verification:** `npm run check:all` PASS (`9.80s`, backend/frontend lint 0 errors, Vite build PASS, syntax checks PASS, **212/212** core offline tests PASS), `batch_download_all_srt.test.js` **4/4 PASS**, `git diff --check` PASS.
+- **Active Environment:** Local branch `fix/batch-download-all-srt` (restart backend `node server.js` to load new endpoints; refresh Studio `F5`).
+- **Next Steps:** Restart backend and manually test selecting 150 EPs → click `ទាញយក SRT ទាំងអស់ (Download All SRT) (150)` → unzip and confirm `EP001.km.srt..EP150.km.srt`.
+
+### Previous Entry (2026-12-18 19:48)
 - **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-18 19:48 (UTC+7)
 - **Summary:** Completed full removal of all purple pronoun/relationship pills (`→ ... · ...`), Relationship Matrix UI, and automatic per-segment relationship tagging (plus EP 1–4 text-edit persistence & 502 `VOICE_MISMATCH` fixes):
