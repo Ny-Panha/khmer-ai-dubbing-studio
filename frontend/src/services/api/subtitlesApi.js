@@ -71,6 +71,7 @@ export async function importSubtitlesApi({
   skipTranslation = false,
   subtitleLanguage = 'auto',
   translationProvider = 'auto',
+  genderCsvContent = null,
 }) {
   const res = await fetch('/api/dubbing/import-subtitles', {
     method: 'POST',
@@ -88,6 +89,7 @@ export async function importSubtitlesApi({
       skipTranslation,
       subtitleLanguage,
       translationProvider,
+      ...(genderCsvContent ? { genderCsvContent } : {}),
     }),
   });
   return await parseResponseJson(res, 'Failed to import subtitles');
@@ -103,6 +105,7 @@ export async function importFullSrtSplitApi({
   defaultGender = 'male',
   importMode = 'auto',
   subtitleLanguage = 'auto',
+  genderCsvContent = null,
 }) {
   const res = await fetch('/api/dubbing/import-full-srt-split', {
     method: 'POST',
@@ -114,6 +117,7 @@ export async function importFullSrtSplitApi({
       defaultGender,
       importMode,
       subtitleLanguage,
+      ...(genderCsvContent ? { genderCsvContent } : {}),
     }),
   });
   return await parseResponseJson(res, 'Failed to split and import full SRT');
@@ -129,6 +133,7 @@ export async function importGenderCsvApi({
   episodeIds = null,
   defaultGender = 'male',
   autoExpandFullCsv = true,
+  srtContent = null,
 }) {
   const res = await fetch('/api/dubbing/import-gender-csv', {
     method: 'POST',
@@ -139,6 +144,7 @@ export async function importGenderCsvApi({
       episodeIds,
       defaultGender,
       autoExpandFullCsv,
+      ...(srtContent ? { srtContent } : {}),
     }),
   });
   return await parseResponseJson(res, 'Failed to import gender CSV');

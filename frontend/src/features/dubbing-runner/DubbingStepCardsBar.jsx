@@ -13,6 +13,7 @@ import {
   getEpisodeTranslateBucket,
   isEpisodeOcrOnlyPending,
 } from '../../components/dashboard/geminiRouteHelpers';
+import { summarizeUnmatchedReasons } from '../../utils/subtitleImportReplace';
 
 const STEP_BTN_BASE = {
   minHeight: 28,
@@ -607,9 +608,14 @@ export default function DubbingStepCardsBar({
           </div>
 
           {genderCsvAppliedCount > 0 && (genderCueTotals.female > 0 || genderCueTotals.male > 0) ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '10.5px', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, fontSize: '10.5px', color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}>
               <span style={{ color: '#F9A8D4' }}>👩 {genderCueTotals.female}</span>
               <span style={{ color: '#93C5FD' }}>👨 {genderCueTotals.male}</span>
+              {Number(genderCsvSummary?.replacedClips || 0) > 0 && (
+                <span data-testid="gender-csv-replaced-count" style={{ color: '#34D399' }}>
+                  ✏️ {genderCsvSummary.replacedClips}
+                </span>
+              )}
               {genderCueTotals.low > 0 && (
                 <span style={{ color: '#FCD34D' }}>⚠️ Low {genderCueTotals.low}</span>
               )}
@@ -621,6 +627,32 @@ export default function DubbingStepCardsBar({
               title="Optional columns: addressee, relationship, pronoun (ឧ. អូន/បង, ចៅ/លោកតា) — CSV ចាស់នៅប្រើបានធម្មតា"
             >
               Optional: addressee, relationship, pronoun (អូន/បង, ចៅ/លោកតា)
+            </div>
+          )}
+
+          {genderCsvSummary && Number(genderCsvSummary.unmatchedEpisodesCount || 0) > 0 && (
+            <div
+              data-testid="gender-csv-unmatched-report"
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                marginTop: 2,
+                padding: '4px 6px',
+                borderRadius: 5,
+                background: 'rgba(245, 158, 11, 0.12)',
+                border: '1px solid rgba(245, 158, 11, 0.35)',
+                color: '#FDE68A',
+                fontSize: '10px',
+                lineHeight: 1.35,
+              }}
+            >
+              <div style={{ fontWeight: 700 }}>
+                ⚠️ មិនត្រូវគ្នា {genderCsvSummary.unmatchedEpisodesCount}/{genderCsvSummary.totalEpisodes || stats.total} ភាគ:
+              </div>
+              {summarizeUnmatchedReasons(genderCsvSummary.unmatchedEpisodes || []).slice(0, 3).map((grp, idx) => (
+                <div key={idx} style={{ color: '#FEF3C7', wordBreak: 'break-word' }}>
+                  • {grp.count} ភាគ ({grp.sampleLabels.join(', ')}{grp.count > grp.sampleLabels.length ? ', ...' : ''}): {grp.reason}
+                </div>
+              ))}
             </div>
           )}
 

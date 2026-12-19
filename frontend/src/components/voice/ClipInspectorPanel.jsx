@@ -1,4 +1,5 @@
 import { cleanKhmerText } from '../../utils/khmerTextSplitter';
+import { resolveCanonicalKhmerText } from '../../utils/subtitleImportReplace';
 import React, { useState } from 'react';
 import SmoothRangeSlider from '../common/SmoothRangeSlider';
 import {
@@ -86,7 +87,9 @@ export default function ClipInspectorPanel({
   const retranslateCacheRef = React.useRef({});
 
   const originalChinese = selectedSegment?.originalChineseText || selectedSegment?.chineseText || selectedSegment?.originalText || selectedSegment?.original || selectedSegment?.chinese || '';
-  const khmerText = selectedSegment?.khmerTranslatedText || selectedSegment?.khmer || selectedSegment?.khmerText || '';
+  const khmerText = resolveCanonicalKhmerText(selectedSegment);
+  const scriptImportAt = Number(scriptData?.lastImportAt || 0);
+  const prevScriptImportAtRef = React.useRef(scriptImportAt);
 
   // Local Chinese state with debouncing for direct editing
   const [localChineseText, setLocalChineseText] = useState(originalChinese);
@@ -170,10 +173,21 @@ export default function ClipInspectorPanel({
   }, [flushPendingCommit]);
 
   React.useEffect(() => {
-    // Only sync if the prop actually changed from an external source and user is not actively typing
-    if (selectedSegment && khmerText !== prevPropKhmerTextRef.current) {
+    const isExplicitImportReplacement = scriptImportAt > 0 && scriptImportAt !== prevScriptImportAtRef.current;
+    if (isExplicitImportReplacement) {
+      prevScriptImportAtRef.current = scriptImportAt;
+    }
+
+    // Sync immediately on explicit import replacement (cancelling any stale pending debounce),
+    // or when the prop changed from an external source and user is not actively typing.
+    if (selectedSegment && (isExplicitImportReplacement || khmerText !== prevPropKhmerTextRef.current)) {
       prevPropKhmerTextRef.current = khmerText;
-      if (!debounceTimerRef.current && localKhmerTextRef.current === lastCommittedTextRef.current) {
+      if (isExplicitImportReplacement || (!debounceTimerRef.current && localKhmerTextRef.current === lastCommittedTextRef.current)) {
+        if (debounceTimerRef.current) {
+          clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        pendingKhmerEditRef.current = null;
         setLocalKhmerText(khmerText);
         localKhmerTextRef.current = khmerText;
         lastCommittedTextRef.current = khmerText;
@@ -187,7 +201,7 @@ export default function ClipInspectorPanel({
         lastCommittedChineseRef.current = originalChinese;
       }
     }
-  }, [khmerText, originalChinese, currentSegKey]);
+  }, [khmerText, originalChinese, currentSegKey, scriptImportAt]);
 
   // Find corresponding video clip for this segment
   const associatedClip = React.useMemo(() => {

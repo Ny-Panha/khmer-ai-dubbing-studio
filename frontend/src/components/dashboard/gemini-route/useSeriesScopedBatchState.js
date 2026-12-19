@@ -282,11 +282,11 @@ export function useBatchOriginRefs({ currentSeriesId, onRefreshSeries, onRefresh
   );
 
   const refreshSeriesIfOriginActive = useCallback(
-    async (originSeriesId) => {
+    async (originSeriesId, options = null) => {
       if (typeof onRefreshSeries !== 'function') return;
       if (String(originSeriesId || '') !== String(activeSeriesIdRef.current || '')) return;
       try {
-        await onRefreshSeries();
+        await (options ? onRefreshSeries(options) : onRefreshSeries());
       } catch (err) {
         console.warn('[GeminiRoute] Series refresh notice:', err?.message || err);
       }
@@ -295,11 +295,11 @@ export function useBatchOriginRefs({ currentSeriesId, onRefreshSeries, onRefresh
   );
 
   const refreshEpisodeIfOriginActive = useCallback(
-    async (originSeriesId, targetEpId) => {
+    async (originSeriesId, targetEpId, options = null) => {
       if (String(originSeriesId || '') !== String(activeSeriesIdRef.current || '')) return;
       if (typeof onRefreshEpisode === 'function' && targetEpId) {
         try {
-          await onRefreshEpisode(originSeriesId, targetEpId);
+          await (options ? onRefreshEpisode(originSeriesId, targetEpId, options) : onRefreshEpisode(originSeriesId, targetEpId));
           return;
         } catch (err) {
           console.warn('[GeminiRoute] Episode refresh notice:', err?.message || err);
@@ -307,7 +307,7 @@ export function useBatchOriginRefs({ currentSeriesId, onRefreshSeries, onRefresh
       }
       if (typeof onRefreshSeries === 'function') {
         try {
-          await onRefreshSeries();
+          await (options ? onRefreshSeries(options) : onRefreshSeries());
         } catch (err) {
           console.warn('[GeminiRoute] Fallback series refresh notice:', err?.message || err);
         }

@@ -6,7 +6,7 @@
  * auto-splitting across multi-episode ranges, and in-place voice/gender patching.
  */
 
-const { parseSrtTimestamp, isKhmerText, extractLeadingGenderTag } = require('./subtitleParser');
+const { parseSrtTimestamp, formatSrtTimestamp, isKhmerText, extractLeadingGenderTag } = require('./subtitleParser');
 const { createCanonicalSegment, GENERATION_MODES } = require('../services/pipeline/pipelineTypes');
 const { deduplicateFastOcrCues } = require('../services/pipeline/stages/stage3VisionBatchRunner');
 
@@ -524,10 +524,118 @@ function isMultiEpisodeGenderCsv(parsedCsv, singleEpisodeDurationSec = 300) {
   return Number(parsedCsv.maxEndSec || 0) > thresholdSec;
 }
 
+function extractEpisodeNumberFromPart(partValue = '') {
+  const raw = String(partValue || '').trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+
+  // Explicit 0-based "part00" / "part_00"
+  const partMatch = lower.match(/^part[\s_-]*0*(\d+)$/);
+  if (partMatch) {
+    return { num: parseInt(partMatch[1], 10), isPartPrefix: true, rawLower: lower };
+  }
+  // Explicit "ep01", "ep_58", "episode 58", "ភាគ58", or bare number "58"
+  const epMatch = lower.match(/^(?:ep|episode|ភាគ|第)?[\s_-]*0*(\d+)(?:集)?$/);
+  if (epMatch) {
+    return { num: parseInt(epMatch[1], 10), isPartPrefix: false, rawLower: lower };
+  }
+  // Trailing episode number like "series_ep_58" or "movie_EP58"
+  const trailingEpMatch = lower.match(/(?:^|[\s_-])(?:ep|episode)[\s_-]*0*(\d+)$/);
+  if (trailingEpMatch) {
+    return { num: parseInt(trailingEpMatch[1], 10), isPartPrefix: false, rawLower: lower };
+  }
+  return null;
+}
+
+function buildRangeLookup(episodeRanges = []) {
+  const byId = new Map();
+  const byNum = new Map();
+  for (const range of episodeRanges) {
+    if (!range) continue;
+    const idKey = String(range.episodeId || '').trim().toLowerCase();
+    if (idKey) byId.set(idKey, range);
+    const num = Number(range.episodeNumber);
+    if (Number.isFinite(num) && num >= 0) {
+      byNum.set(num, range);
+    }
+  }
+  return { byId, byNum };
+}
+
+function resolveRangeForPart(partValue, lookup, hasZeroBasedPart) {
+  const raw = String(partValue || '').trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (lookup.byId.has(lower)) return lookup.byId.get(lower);
+
+  const parsed = extractEpisodeNumberFromPart(raw);
+  if (!parsed) return null;
+  const adjustedNum = (parsed.isPartPrefix && hasZeroBasedPart && !lookup.byNum.has(0))
+    ? parsed.num + 1
+    : parsed.num;
+  if (lookup.byNum.has(adjustedNum)) return lookup.byNum.get(adjustedNum);
+  const epIdCandidate = `ep_${adjustedNum}`;
+  if (lookup.byId.has(epIdCandidate)) return lookup.byId.get(epIdCandidate);
+  return null;
+}
+
+function shouldUsePartBasedSplitting(cues = [], episodeRanges = []) {
+  const cuesWithPart = cues.filter((c) => Boolean(c && c.part));
+  if (cuesWithPart.length === 0) return false;
+
+  const lookup = buildRangeLookup(episodeRanges);
+  const hasZeroBasedPart = cuesWithPart.some((c) => {
+    const p = extractEpisodeNumberFromPart(c.part);
+    return Boolean(p && p.isPartPrefix && p.num === 0);
+  });
+
+  // Group cues by matched episode range in appearance order
+  const partStats = new Map();
+  let matchedCueCount = 0;
+  for (const cue of cuesWithPart) {
+    const range = resolveRangeForPart(cue.part, lookup, hasZeroBasedPart);
+    if (!range) continue;
+    matchedCueCount += 1;
+    const key = String(range.episodeId);
+    const prev = partStats.get(key) || {
+      range,
+      minStart: Infinity,
+      maxEnd: -Infinity,
+      count: 0,
+    };
+    if (cue.startSec < prev.minStart) prev.minStart = cue.startSec;
+    if (cue.endSec > prev.maxEnd) prev.maxEnd = cue.endSec;
+    prev.count += 1;
+    partStats.set(key, prev);
+  }
+
+  if (matchedCueCount === 0) return false;
+
+  // Detect whether timestamps are episode-local (reset per part or near 0 for later episodes)
+  let prevMaxEnd = -Infinity;
+  let hasTimestampReset = false;
+  let hasLocalLaterEpisode = false;
+  for (const stat of partStats.values()) {
+    if (prevMaxEnd > 10 && stat.minStart < prevMaxEnd - 5) {
+      hasTimestampReset = true;
+    }
+    const rStart = Number(stat.range.startSec) || 0;
+    const rDur = Math.max(1, Number(stat.range.durationSec) || ((Number(stat.range.endSec) || 300) - rStart));
+    if (rStart > 10 && stat.minStart < rStart - 5 && stat.maxEnd <= rDur + 15) {
+      hasLocalLaterEpisode = true;
+    }
+    if (stat.maxEnd > prevMaxEnd) prevMaxEnd = stat.maxEnd;
+  }
+
+  return hasTimestampReset || hasLocalLaterEpisode;
+}
+
 /**
- * Split full-movie CSV cues across per-episode [startSec, endSec] ranges and shift timestamps to 00:00:00.
- * If only 1 episode is targeted and the CSV timestamps already fit within that single episode's duration,
- * apply cues directly in episode-local time (0..epDur) so single-episode CSVs also work cleanly.
+ * Split full-movie or per-episode CSV cues across episode ranges.
+ * - Supports per-episode `part`/`episode` routing when timestamps are episode-local (00:00:00 per part).
+ * - Supports continuous full-movie timeline splitting across [startSec, endSec] ranges with shift to 00:00:00.
+ * - Supports single-episode local mode when targeting 1 episode with local timestamps.
+ * - Annotates empty slices with `unmatchedReasonCode` and `unmatchedReason` for honest reporting.
  */
 function splitCsvCuesAcrossEpisodes(cues = [], episodeRanges = []) {
   if (!Array.isArray(cues) || cues.length === 0 || !Array.isArray(episodeRanges) || episodeRanges.length === 0) {
@@ -535,15 +643,92 @@ function splitCsvCuesAcrossEpisodes(cues = [], episodeRanges = []) {
   }
 
   const maxCueEnd = cues.reduce((m, c) => Math.max(m, Number(c.endSec) || 0), 0);
+  const minCueStart = cues.reduce((m, c) => Math.min(m, Number(c.startSec) || 0), Infinity);
+
+  if (shouldUsePartBasedSplitting(cues, episodeRanges)) {
+    const lookup = buildRangeLookup(episodeRanges);
+    const hasZeroBasedPart = cues.some((c) => {
+      const p = extractEpisodeNumberFromPart(c.part);
+      return Boolean(p && p.isPartPrefix && p.num === 0);
+    });
+    const cuesByEpId = new Map();
+    for (const cue of cues) {
+      const range = resolveRangeForPart(cue.part, lookup, hasZeroBasedPart);
+      if (!range) continue;
+      const key = String(range.episodeId);
+      if (!cuesByEpId.has(key)) cuesByEpId.set(key, []);
+      cuesByEpId.get(key).push(cue);
+    }
+
+    return episodeRanges.map((range) => {
+      const epDur = Math.max(1, Number(range.durationSec) || ((Number(range.endSec) || 300) - (Number(range.startSec) || 0)));
+      const matched = (cuesByEpId.get(String(range.episodeId)) || []).map((cue) => {
+        const relStart = parseFloat(Math.max(0, cue.startSec).toFixed(3));
+        const relEnd = parseFloat(Math.max(relStart + 0.1, Math.min(epDur + 15, cue.endSec)).toFixed(3));
+        return {
+          ...cue,
+          startSec: relStart,
+          endSec: relEnd,
+        };
+      });
+
+      const epLabel = range.episodeNumber ? `EP${range.episodeNumber}` : String(range.episodeId);
+      return {
+        episodeId: range.episodeId,
+        episodeNumber: range.episodeNumber,
+        startSec: Number((Number(range.startSec) || 0).toFixed(3)),
+        endSec: Number((Number(range.endSec) || epDur).toFixed(3)),
+        durationSec: Number(epDur.toFixed(3)),
+        cueCount: matched.length,
+        cues: matched,
+        splitMode: 'by_part',
+        ...(matched.length === 0
+          ? {
+              unmatchedReasonCode: 'no_matching_part',
+              unmatchedReason: `No CSV rows matched ${epLabel} (part/episode column had no entries for ${epLabel}).`,
+            }
+          : {}),
+      };
+    });
+  }
+
+  const firstRangeStart = Number(episodeRanges[0].startSec || 0);
+  const totalSelectedDuration = episodeRanges.reduce((sum, r) => {
+    const dur = Math.max(1, Number(r.durationSec) || ((Number(r.endSec) || 300) - (Number(r.startSec) || 0)));
+    return sum + dur;
+  }, 0);
+
   const singleLocalMode =
     episodeRanges.length === 1 &&
-    Number(episodeRanges[0].startSec || 0) > 10 &&
+    firstRangeStart > 10 &&
     maxCueEnd <= (Number(episodeRanges[0].durationSec) || 300) + 15;
 
+  // When a subset starting after EP1 (e.g. EP58..EP150) is targeted with a continuous CSV
+  // starting near 00:00:00 whose total span fits the selected episodes, rebase the selected
+  // ranges sequentially from 00:00:00 so 00:00:00 maps to the first selected episode (EP58).
+  const subsetLocalMode =
+    !singleLocalMode &&
+    episodeRanges.length > 1 &&
+    firstRangeStart > 10 &&
+    minCueStart < Math.min(30, firstRangeStart - 10) &&
+    maxCueEnd <= totalSelectedDuration + 30;
+
+  let rebasedCursor = 0;
   return episodeRanges.map((range) => {
-    const rangeStart = singleLocalMode ? 0 : (Number(range.startSec) || 0);
     const epDur = Math.max(1, Number(range.durationSec) || ((Number(range.endSec) || 300) - (Number(range.startSec) || 0)));
-    const rangeEnd = singleLocalMode ? epDur + 15 : (Number(range.endSec) > rangeStart ? Number(range.endSec) : rangeStart + epDur);
+    let rangeStart;
+    let rangeEnd;
+    if (singleLocalMode) {
+      rangeStart = 0;
+      rangeEnd = epDur + 15;
+    } else if (subsetLocalMode) {
+      rangeStart = rebasedCursor;
+      rangeEnd = rebasedCursor + epDur;
+      rebasedCursor = rangeEnd;
+    } else {
+      rangeStart = Number(range.startSec) || 0;
+      rangeEnd = Number(range.endSec) > rangeStart ? Number(range.endSec) : rangeStart + epDur;
+    }
 
     const epCues = [];
     for (const cue of cues) {
@@ -561,14 +746,32 @@ function splitCsvCuesAcrossEpisodes(cues = [], episodeRanges = []) {
       });
     }
 
+    let unmatchedReasonCode = null;
+    let unmatchedReason = null;
+    if (epCues.length === 0) {
+      const rangeLabel = `${formatSrtTimestamp(rangeStart)}–${formatSrtTimestamp(rangeEnd)}`;
+      if (maxCueEnd < rangeStart) {
+        unmatchedReasonCode = 'csv_ended_before_episode';
+        unmatchedReason = `CSV timeline ends at ${formatSrtTimestamp(maxCueEnd)}, before episode range ${rangeLabel}.`;
+      } else if (minCueStart > rangeEnd) {
+        unmatchedReasonCode = 'csv_starts_after_episode';
+        unmatchedReason = `CSV timeline starts at ${formatSrtTimestamp(minCueStart)}, after episode range ${rangeLabel}.`;
+      } else {
+        unmatchedReasonCode = 'no_cues_in_time_range';
+        unmatchedReason = `No CSV cues fall within episode time range ${rangeLabel}.`;
+      }
+    }
+
     return {
       episodeId: range.episodeId,
       episodeNumber: range.episodeNumber,
-      startSec: Number((Number(range.startSec) || 0).toFixed(3)),
-      endSec: Number((Number(range.endSec) || epDur).toFixed(3)),
+      startSec: Number(rangeStart.toFixed(3)),
+      endSec: Number(rangeEnd.toFixed(3)),
       durationSec: Number(epDur.toFixed(3)),
       cueCount: epCues.length,
       cues: epCues,
+      splitMode: singleLocalMode ? 'single_local' : (subsetLocalMode ? 'subset_local' : 'timeline'),
+      ...(unmatchedReasonCode ? { unmatchedReasonCode, unmatchedReason } : {}),
     };
   });
 }
@@ -613,11 +816,49 @@ function buildSegmentPatchFromCsvCue(cue, defaultGender = 'male') {
   };
 }
 
+function normalizeZhForCueMatch(raw = '') {
+  return String(raw || '')
+    .trim()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .toLowerCase();
+}
+
 function findBestMatchingCsvCue(seg, sliceCues, usedIndices) {
-  const segStart = Number(seg.startSec ?? seg.sourceStartSec ?? 0);
-  const segEnd = Number(seg.endSec ?? seg.sourceEndSec ?? (segStart + 1.5));
+  const hasSourceBounds =
+    Number.isFinite(Number(seg.sourceStartSec)) &&
+    Number.isFinite(Number(seg.sourceEndSec)) &&
+    Number(seg.sourceEndSec) > Number(seg.sourceStartSec);
+  const segStart = hasSourceBounds ? Number(seg.sourceStartSec) : Number(seg.startSec ?? 0);
+  const segEnd = hasSourceBounds ? Number(seg.sourceEndSec) : Number(seg.endSec ?? (segStart + 1.5));
   const segDur = Math.max(0.1, segEnd - segStart);
   const segMid = (segStart + segEnd) / 2;
+
+  const segZhNorm = normalizeZhForCueMatch(
+    seg.originalChineseText || seg.chineseText || seg.textZh || seg.originalText || ''
+  );
+
+  // Pass 1: If both segment and CSV/SRT cue carry Chinese source text, prefer exact normalized Chinese match
+  // within a generous local window (±12s) so auto-fit or slight split drift never causes an off-by-one cue mismatch.
+  if (segZhNorm) {
+    let bestZhIdx = -1;
+    let bestZhScore = -Infinity;
+    for (let i = 0; i < sliceCues.length; i++) {
+      const cue = sliceCues[i];
+      const cueZhNorm = normalizeZhForCueMatch(
+        cue.chineseText || cue.originalChineseText || cue.textZh || ''
+      );
+      if (!cueZhNorm || cueZhNorm !== segZhNorm) continue;
+      const startDiff = Math.abs(segStart - Number(cue.startSec || 0));
+      if (startDiff > 12) continue;
+      const unusedBonus = usedIndices.has(i) ? -5 : 2;
+      const score = 100 - startDiff + unusedBonus;
+      if (score > bestZhScore) {
+        bestZhScore = score;
+        bestZhIdx = i;
+      }
+    }
+    if (bestZhIdx !== -1) return bestZhIdx;
+  }
 
   let bestIdx = -1;
   let bestScore = -Infinity;
@@ -642,10 +883,65 @@ function findBestMatchingCsvCue(seg, sliceCues, usedIndices) {
   return bestIdx;
 }
 
+function getExistingSegmentKhmerText(seg) {
+  if (!seg || typeof seg !== 'object') return '';
+  return String(
+    seg.khmerText || seg.khmerTranslatedText || seg.khmer || seg.textKh || seg.khmer_dialogue || ''
+  ).trim();
+}
+
+function buildAudioInvalidationPatch(seg, { voiceChanged = false } = {}) {
+  const hadAudio = Boolean(
+    seg && (seg.audioUrl || seg.audioPath || seg.audioFile || seg.audioGenerated)
+  );
+  return {
+    audioOutdated: true,
+    audioGenerated: false,
+    ttsStatus: hadAudio ? 'outdated' : (seg?.ttsStatus || 'pending'),
+    status: 'translated',
+    audioUrl: null,
+    audioPath: null,
+    audioFile: null,
+    audioFileName: null,
+    rawAudioPath: null,
+    rawAudioFile: null,
+    textHash: null,
+    audioSignature: null,
+    voiceAudioVariants: null,
+    deliveryVariants: null,
+    ...(voiceChanged ? { userOverridden: false, voiceOverride: null } : {}),
+  };
+}
+
+function applyKhmerTextReplacement(seg, nextKhmer) {
+  const cleaned = String(nextKhmer || '').trim();
+  const next = {
+    ...seg,
+    // Clear and overwrite ALL Khmer text fields so old text cannot survive
+    khmerTranslatedText: cleaned,
+    khmerText: cleaned,
+    khmer: cleaned,
+    textKh: cleaned,
+    khmer_dialogue: cleaned,
+    manualTextOverride: false,
+    translationStatus: 'translated',
+    status: seg?.audioUrl && !seg?.audioOutdated ? seg.status : 'translated',
+  };
+  delete next.originalKhmerText;
+  delete next.compactReviewedText;
+  delete next.compactReviewedSource;
+  delete next.compactReviewVersion;
+  return next;
+}
+
 /**
  * Apply a sliced CSV cue array to an episode:
- * - If existing segments match (>= 50% matched by timestamp), updates gender/voice/confidence in-place
- *   (preserving segment IDs, manual text edits, and unchanged audio!).
+ * - Explicit upload/import REPLACES Khmer text when CSV includes `khmer_text` (clearing all Khmer aliases first).
+ * - Applies boy/girl gender + voice from CSV in the same pass.
+ * - Invalidates old generated voice ONLY for clips whose Khmer text OR voice actually changed;
+ *   unchanged clips keep their existing voice.
+ * - If existing segments match (>= 50% matched by timestamp), updates matched clips in-place
+ *   (preserving segment IDs, Chinese source text, and unchanged voices).
  * - Otherwise (empty episode or non-matching script) when CSV includes text, creates canonical Khmer segments.
  */
 function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], defaultGender = 'male') {
@@ -663,7 +959,9 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
     const minRequired = Math.max(1, Math.ceil(existingSegments.length * 0.5));
 
     if (matchedCount >= minRequired || !csvHasText) {
+      let textReplacedCount = 0;
       let voiceChangedCount = 0;
+      let audioInvalidatedCount = 0;
       let femaleCount = 0;
       let maleCount = 0;
       let lowConfidenceCount = 0;
@@ -684,36 +982,30 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
         const voiceChanged = Boolean(prevVoice && prevVoice !== patch.voiceId);
         if (voiceChanged) voiceChangedCount += 1;
 
-        const existingKh = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || seg.textKh || '').trim();
-        const textPatch = (!existingKh && cue.text)
-          ? {
-              khmerTranslatedText: cue.text,
-              khmerText: cue.text,
-              khmer: cue.text,
-              textKh: cue.text,
-              translationStatus: 'translated',
-              status: 'translated',
-            }
-          : {};
+        const existingKh = getExistingSegmentKhmerText(seg);
+        const nextKh = String(cue.text || '').trim();
+        const textChanged = Boolean(nextKh && existingKh !== nextKh);
+        if (textChanged) textReplacedCount += 1;
 
-        const audioInvalidation = voiceChanged
-          ? {
-              audioOutdated: true,
-              audioGenerated: false,
-              ttsStatus: seg.audioUrl || seg.audioPath ? 'outdated' : (seg.ttsStatus || 'pending'),
-              audioUrl: null,
-              audioPath: null,
-              audioFile: null,
-              userOverridden: false,
-              voiceOverride: null,
-            }
-          : {};
+        let working = nextKh ? applyKhmerTextReplacement(seg, nextKh) : { ...seg };
+
+        const shouldInvalidateAudio = Boolean(textChanged || voiceChanged);
+        if (shouldInvalidateAudio) {
+          audioInvalidatedCount += 1;
+          working = {
+            ...working,
+            ...patch,
+            ...buildAudioInvalidationPatch(seg, { voiceChanged }),
+          };
+        } else {
+          working = {
+            ...working,
+            ...patch,
+          };
+        }
 
         return {
-          ...seg,
-          ...textPatch,
-          ...patch,
-          ...audioInvalidation,
+          ...working,
           reviewNeeded: patch.unverifiedSpeaker ? true : Boolean(seg.reviewNeeded),
         };
       });
@@ -722,7 +1014,10 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
         mode: 'matched_existing',
         segments: updatedSegments,
         matchedCount,
+        replacedCount: textReplacedCount,
+        textReplacedCount,
         voiceChangedCount,
+        audioInvalidatedCount,
         femaleCount,
         maleCount,
         lowConfidenceCount,
@@ -749,6 +1044,7 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
                 khmerText: text,
                 khmer: text,
                 textKh: text,
+                khmer_dialogue: text,
                 originalChineseText: cue.chineseText || text,
                 chineseText: cue.chineseText || text,
                 text,
@@ -772,11 +1068,16 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
     });
 
   const deduped = deduplicateFastOcrCues(rawCanonical, defaultGender).map((seg) => {
-    const kmText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || seg.textKh || '').trim();
+    const kmText = getExistingSegmentKhmerText(seg);
     return {
       ...seg,
-      ...(kmText ? { khmerTranslatedText: kmText, khmerText: kmText, khmer: kmText, textKh: kmText } : {}),
+      ...(kmText ? { khmerTranslatedText: kmText, khmerText: kmText, khmer: kmText, textKh: kmText, khmer_dialogue: kmText } : {}),
+      manualTextOverride: false,
       audioOutdated: true,
+      audioGenerated: false,
+      audioUrl: null,
+      audioPath: null,
+      audioFile: null,
     };
   });
 
@@ -789,11 +1090,136 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
     mode: 'imported_full',
     segments: deduped,
     matchedCount: deduped.length,
+    replacedCount: deduped.length,
+    textReplacedCount: deduped.length,
     voiceChangedCount: deduped.length,
+    audioInvalidatedCount: deduped.length,
     femaleCount,
     maleCount,
     lowConfidenceCount,
     mixedCount,
+  };
+}
+
+/**
+ * Apply uploaded Khmer SRT segments onto an episode's existing segments (explicit REPLACE):
+ * - If existing segments match by timestamp (>= 50%), replaces ALL Khmer text fields in-place
+ *   while preserving original Chinese text and segment IDs.
+ * - Invalidates old voice ONLY for clips whose Khmer text or explicit SRT gender tag changed;
+ *   clips whose text and voice did NOT change keep their existing voice.
+ * - Otherwise replaces the full segments list cleanly with all Khmer aliases aligned.
+ */
+function applySrtSegmentsToExisting(existingSegments = [], incomingSegments = [], { isKhmerDirect = true } = {}) {
+  const hasExisting = Array.isArray(existingSegments) && existingSegments.length > 0;
+  const incomingList = Array.isArray(incomingSegments) ? incomingSegments : [];
+
+  if (hasExisting && isKhmerDirect && incomingList.length > 0) {
+    const usedIndices = new Set();
+    const matches = existingSegments.map((seg) => {
+      const idx = findBestMatchingCsvCue(seg, incomingList, usedIndices);
+      if (idx !== -1) usedIndices.add(idx);
+      return idx;
+    });
+    const matchedCount = matches.filter((idx) => idx !== -1).length;
+    const minRequired = Math.max(1, Math.ceil(existingSegments.length * 0.5));
+
+    if (matchedCount >= minRequired) {
+      let textReplacedCount = 0;
+      let voiceChangedCount = 0;
+      let audioInvalidatedCount = 0;
+
+      const updatedSegments = existingSegments.map((seg, idx) => {
+        const matchIdx = matches[idx];
+        if (matchIdx === -1) return { ...seg };
+        const incoming = incomingList[matchIdx];
+        const existingKh = getExistingSegmentKhmerText(seg);
+        const nextKh = getExistingSegmentKhmerText(incoming) || String(incoming.text || '').trim();
+        const textChanged = Boolean(nextKh && existingKh !== nextKh);
+        if (textChanged) textReplacedCount += 1;
+
+        const hasSrtGenderTag = incoming.voiceAssignmentSource === 'srt_gender_tag' &&
+          (incoming.voiceGender === 'female' || incoming.voiceGender === 'male');
+        const tagVoicePatch = hasSrtGenderTag
+          ? {
+              voiceGender: incoming.voiceGender,
+              gender: incoming.gender || incoming.voiceGender,
+              speakerGender: incoming.speakerGender || incoming.voiceGender.toUpperCase(),
+              voiceId: incoming.voiceId || incoming.khmerVoiceId,
+              khmerVoiceId: incoming.khmerVoiceId || incoming.voiceId,
+              voice: incoming.voice || incoming.voiceId || incoming.khmerVoiceId,
+              speaker: incoming.speaker || seg.speaker,
+              speakerName: incoming.speakerName || incoming.speaker || seg.speakerName,
+              speakerId: incoming.speakerId || seg.speakerId,
+              voiceAssignmentSource: 'srt_gender_tag',
+              speakerSource: 'srt_gender_tag',
+              speakerStatus: 'verified',
+              speakerVerified: true,
+              unverifiedSpeaker: false,
+            }
+          : {};
+
+        const prevVoice = String(seg.voiceId || seg.khmerVoiceId || seg.voice || '').trim();
+        const nextVoice = tagVoicePatch.voiceId ? String(tagVoicePatch.voiceId).trim() : prevVoice;
+        const voiceChanged = Boolean(hasSrtGenderTag && prevVoice && nextVoice && prevVoice !== nextVoice);
+        if (voiceChanged) voiceChangedCount += 1;
+
+        let working = nextKh ? applyKhmerTextReplacement(seg, nextKh) : { ...seg };
+        working = { ...working, ...tagVoicePatch };
+
+        const shouldInvalidateAudio = Boolean(textChanged || voiceChanged);
+        if (shouldInvalidateAudio) {
+          audioInvalidatedCount += 1;
+          working = {
+            ...working,
+            ...buildAudioInvalidationPatch(seg, { voiceChanged }),
+          };
+        }
+
+        return working;
+      });
+
+      return {
+        mode: 'matched_existing',
+        segments: updatedSegments,
+        matchedCount,
+        replacedCount: textReplacedCount,
+        textReplacedCount,
+        voiceChangedCount,
+        audioInvalidatedCount,
+      };
+    }
+  }
+
+  // Full replacement (empty episode or non-matching timeline)
+  const replacedSegments = incomingList.map((seg) => {
+    const kmText = isKhmerDirect
+      ? (getExistingSegmentKhmerText(seg) || String(seg.originalChineseText || seg.chineseText || seg.text || '').trim())
+      : getExistingSegmentKhmerText(seg);
+    const next = isKhmerDirect && kmText
+      ? applyKhmerTextReplacement(seg, kmText)
+      : { ...seg };
+    return {
+      ...next,
+      audioOutdated: true,
+      audioGenerated: false,
+      audioUrl: null,
+      audioPath: null,
+      audioFile: null,
+      textHash: null,
+      audioSignature: null,
+      voiceAudioVariants: null,
+      deliveryVariants: null,
+    };
+  });
+
+  return {
+    mode: 'imported_full',
+    segments: replacedSegments,
+    matchedCount: replacedSegments.length,
+    replacedCount: replacedSegments.length,
+    textReplacedCount: replacedSegments.length,
+    voiceChangedCount: 0,
+    audioInvalidatedCount: replacedSegments.length,
   };
 }
 
@@ -806,4 +1232,6 @@ module.exports = {
   isMultiEpisodeGenderCsv,
   splitCsvCuesAcrossEpisodes,
   applyGenderCsvSliceToSegments,
+  applySrtSegmentsToExisting,
+  extractEpisodeNumberFromPart,
 };

@@ -328,13 +328,16 @@ test('splitCsvCuesAcrossEpisodes + applyGenderCsvSliceToSegments updates existin
   assert.equal(ep1Applied.mode, 'matched_existing');
   assert.equal(ep1Applied.matchedCount, 2);
   assert.equal(ep1Applied.voiceChangedCount, 1);
-  // Cue 1 switched male -> female (Sreymom), preserved manual edited Khmer text, invalidated old Piseth audio
+  // Cue 1 switched male -> female (Sreymom), explicitly replaced old Khmer text from CSV, invalidated old Piseth audio
   assert.equal(ep1Applied.segments[0].voiceId, 'km-KH-SreymomNeural');
   assert.equal(ep1Applied.segments[0].speaker, 'តួស្រី');
-  assert.equal(ep1Applied.segments[0].khmerText, 'ទុករឿងផ្លូវអូនតាមមួយឡែកសិន (កែដៃ)');
+  assert.equal(ep1Applied.segments[0].khmerText, 'ទុករឿងផ្លូវអូនតាមមួយឡែកសិន');
+  assert.equal(ep1Applied.segments[0].textKh, 'ទុករឿងផ្លូវអូនតាមមួយឡែកសិន');
   assert.equal(ep1Applied.segments[0].audioUrl, null);
   assert.equal(ep1Applied.segments[0].unverifiedSpeaker, false);
-  // Cue 2 stayed male (Piseth) so existing audioUrl kept, AND flagged low confidence for review
+  assert.equal(ep1Applied.replacedCount, 1);
+  assert.equal(ep1Applied.audioInvalidatedCount, 1);
+  // Cue 2 stayed male (Piseth) AND Khmer text did not change -> existing audioUrl kept, AND flagged low confidence for review
   assert.equal(ep1Applied.segments[1].voiceId, 'km-KH-PisethNeural');
   assert.equal(ep1Applied.segments[1].audioUrl, '/old2.mp3');
   assert.equal(ep1Applied.segments[1].csvConfidenceLevel, 'low');

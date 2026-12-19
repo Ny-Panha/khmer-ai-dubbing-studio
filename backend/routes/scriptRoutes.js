@@ -44,6 +44,7 @@ const {
   isMultiEpisodeGenderCsv,
   splitCsvCuesAcrossEpisodes,
   applyGenderCsvSliceToSegments,
+  applySrtSegmentsToExisting,
 } = require("../utils/csvSubtitleParser");
 const { getVideoMetadata } = require("../services/ffmpegService");
 const { deduplicateFastOcrCues } = require("../services/pipeline/stages/stage3_extractChineseSubtitles");
@@ -764,10 +765,60 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
 
 router.formatRetranslateRouteError = formatRetranslateRouteError;
 
+async function buildEpisodeRangesForSeries(sortedAll = [], seriesId = "series_default") {
+  const allRanges = [];
+  let sequentialCursor = 0;
+  for (const ep of sortedAll) {
+    let epDur = Number(ep.duration || ep.video?.durationSec || ep.metadata?.durationSec || 0);
+    if (!(epDur > 0)) {
+      const videoRef = ep.sourceVideoPath || ep.video?.videoPath || ep.videoFile || ep.video?.videoUrl;
+      const resolved = videoRef ? resolveMediaFile(videoRef, { seriesId, episodeId: ep.id }) : null;
+      if (resolved && fs.existsSync(resolved)) {
+        try {
+          const meta = await getVideoMetadata(resolved);
+          if (meta?.duration > 0) epDur = meta.duration;
+        } catch (_) {}
+      }
+    }
+    if (!(epDur > 0) && Array.isArray(ep.scriptData?.segments) && ep.scriptData.segments.length > 0) {
+      const maxSegEnd = ep.scriptData.segments.reduce(
+        (m, s) => Math.max(m, Number(s?.endSec ?? s?.sourceEndSec ?? 0) || 0),
+        0
+      );
+      if (maxSegEnd > 0) epDur = maxSegEnd;
+    }
+    if (!(epDur > 0)) epDur = 300;
+
+    const hasExactBounds =
+      Number.isFinite(Number(ep.sourceStartSec)) &&
+      Number.isFinite(Number(ep.sourceEndSec)) &&
+      Number(ep.sourceEndSec) > Number(ep.sourceStartSec);
+
+    const startSec = hasExactBounds ? Number(ep.sourceStartSec) : sequentialCursor;
+    const endSec = hasExactBounds ? Number(ep.sourceEndSec) : sequentialCursor + epDur;
+    sequentialCursor = endSec;
+
+    allRanges.push({
+      episodeId: ep.id,
+      episodeNumber: ep.episodeNumber,
+      title: ep.title || (ep.episodeNumber ? `EP${ep.episodeNumber}` : String(ep.id)),
+      startSec,
+      endSec,
+      durationSec: hasExactBounds ? endSec - startSec : epDur,
+    });
+  }
+  return allRanges;
+}
+
+function buildStrictUpdatedAt(prevTs = 0) {
+  return Math.max(Date.now(), Number(prevTs || 0) + 1);
+}
+
 /**
  * STEP 4: Subtitle Import endpoint (.srt / .json)
  * Parses external subtitles, validates line by line, deduplicates via deduplicateFastOcrCues,
- * translates to Khmer, and attaches to the target episode.
+ * translates to Khmer (or replaces directly for Khmer SRT), optionally applies boy/girl CSV in the same upload,
+ * invalidates voice ONLY for clips whose text or voice changed, and persists immediately.
  */
 router.post("/dubbing/import-subtitles", async (req, res) => {
   try {
@@ -784,6 +835,7 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
       skipTranslation = false,
       subtitleLanguage = "auto",
       translationProvider = "auto",
+      genderCsvContent = null,
     } = req.body;
 
     if (!fileContent || typeof fileContent !== "string" || !fileContent.trim()) {
@@ -811,8 +863,21 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
       });
     }
 
+    // Optional boy/girl CSV parsed upfront if supplied in the same upload
+    let parsedGenderCsv = null;
+    if (typeof genderCsvContent === "string" && genderCsvContent.trim()) {
+      parsedGenderCsv = parseGenderCsvContent(genderCsvContent);
+      if (!parsedGenderCsv.success || parsedGenderCsv.cues.length === 0) {
+        return res.status(400).json({
+          success: false,
+          validationErrors: parsedGenderCsv.warnings || ["Invalid gender CSV content."],
+          error: parsedGenderCsv.warnings?.[0] || "ការអាន File CSV ភេទ/សំឡេង បរាជ័យ!",
+        });
+      }
+    }
+
     // 2. Re-Translate Safety Check if Episode already has segments
-    const seriesMeta = getSeriesMetadata(seriesId);
+    const seriesMeta = getSeriesMetadata(seriesId, { forceDisk: true });
     const targetEp = (seriesMeta?.episodes || []).find((e) => String(e.id) === String(episodeId));
     if (targetEp?.scriptData?.segments?.length > 0) {
       const isConfirmed = force === true || force === "true" || confirmed === true || confirmed === "true";
@@ -899,6 +964,8 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
                 khmerTranslatedText: kmText,
                 khmerText: kmText,
                 khmer: kmText,
+                textKh: kmText,
+                khmer_dialogue: kmText,
                 translationStatus: 'translated',
                 status: 'translated',
                 audioOutdated: true,
@@ -917,6 +984,8 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
                   khmerTranslatedText: kmText,
                   khmerText: kmText,
                   khmer: kmText,
+                  textKh: kmText,
+                  khmer_dialogue: kmText,
                   translationStatus: 'translated',
                   status: 'translated',
                   audioOutdated: true,
@@ -929,7 +998,6 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
     } else if (shouldTranslate && !keyToUse && !hasOpenAIForImport) {
       importWarnings.push("មិនមាន Gemini ឬ OpenAI API Key — បាន Import អត្ថបទដើមដោយមិនទាន់បកប្រែ។");
     } else if (isKhmerDirect) {
-      // Ensure all segments have translated status and proper Khmer text fields
       finalizedSegments = dedupedCues.map((seg) => {
         const kmText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || seg.originalChineseText || seg.chineseText || seg.text || '').trim();
         return {
@@ -938,61 +1006,164 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
           khmerText: kmText,
           khmer: kmText,
           textKh: kmText,
+          khmer_dialogue: kmText,
           translationStatus: 'translated',
           status: 'translated',
-          audioOutdated: true,
         };
       });
     }
 
-    const genderTagSummary = parseResult.genderTagSummary || { totalTagged: 0, femaleCount: 0, maleCount: 0, mixedCount: 0 };
-    const genderBadge = genderTagSummary.totalTagged > 0
-      ? ` · 👩 ${genderTagSummary.femaleCount} / 👨 ${genderTagSummary.maleCount}`
-      : '';
+    // Pre-compute episode range if genderCsvContent is also provided in the same upload
+    let singleEpCsvCues = null;
+    if (parsedGenderCsv && seriesMeta?.episodes?.length) {
+      const sortedAll = [...seriesMeta.episodes].sort(
+        (a, b) => (Number(a.episodeNumber) || 0) - (Number(b.episodeNumber) || 0)
+      );
+      const allRanges = await buildEpisodeRangesForSeries(sortedAll, seriesId);
+      const epRange = allRanges.filter((r) => String(r.episodeId) === String(episodeId));
+      if (epRange.length > 0) {
+        const csvSlices = splitCsvCuesAcrossEpisodes(parsedGenderCsv.cues, epRange);
+        if (csvSlices[0]?.cueCount > 0) {
+          singleEpCsvCues = csvSlices[0].cues;
+        }
+      }
+    }
 
-    // 5. Persist to Episode & series.json under per-series mutex (re-reading latest disk state after async translation)
-    const updatedAt = Date.now();
+    const genderTagSummary = parseResult.genderTagSummary || { totalTagged: 0, femaleCount: 0, maleCount: 0, mixedCount: 0 };
+
+    // 5. Persist to Episode & series.json under per-series mutex (explicit REPLACE + selective voice invalidation)
+    let updatedAt = buildStrictUpdatedAt(targetEp?.scriptData?.updatedAt || targetEp?.lastModified || 0);
     let persisted = false;
+    let appliedMode = 'imported_full';
+    let matchedCount = finalizedSegments.length;
+    let replacedCount = finalizedSegments.length;
+    let voiceChangedCount = 0;
+    let audioInvalidatedCount = finalizedSegments.length;
+    let appliedGenderCsvSummary = null;
+    let persistedSegments = finalizedSegments;
+    let epNumber = targetEp?.episodeNumber ?? null;
+
     await withSeriesMetadataLock(seriesId, () =>
       updateSeriesMetadata(seriesId, (freshSeries) => {
         const freshTargetEp = (freshSeries?.episodes || []).find((e) => String(e.id) === String(episodeId));
         if (!freshTargetEp) return false;
+        epNumber = freshTargetEp.episodeNumber ?? epNumber;
+        updatedAt = buildStrictUpdatedAt(Math.max(freshTargetEp.scriptData?.updatedAt || 0, freshTargetEp.lastModified || 0));
+
+        const existingSegments = Array.isArray(freshTargetEp.scriptData?.segments) ? freshTargetEp.scriptData.segments : [];
+        const srtApplied = applySrtSegmentsToExisting(existingSegments, finalizedSegments, {
+          isKhmerDirect: isKhmerDirect || shouldTranslate,
+        });
+
+        let nextSegments = srtApplied.segments;
+        appliedMode = srtApplied.mode;
+        matchedCount = srtApplied.matchedCount;
+        replacedCount = srtApplied.replacedCount;
+        voiceChangedCount = srtApplied.voiceChangedCount;
+        audioInvalidatedCount = srtApplied.audioInvalidatedCount;
+
+        // If gender CSV was uploaded together with SRT, apply boy/girl + voice in the same upload
+        // (preserving the SRT Khmer text we just applied while updating gender/voice & invalidating changed voices)
+        if (Array.isArray(singleEpCsvCues) && singleEpCsvCues.length > 0) {
+          const voiceOnlyCues = singleEpCsvCues.map((c) => ({ ...c, text: '' }));
+          const csvApplied = applyGenderCsvSliceToSegments(nextSegments, voiceOnlyCues, defaultGender);
+          nextSegments = csvApplied.segments;
+          voiceChangedCount += csvApplied.voiceChangedCount;
+          audioInvalidatedCount = Math.max(
+            srtApplied.audioInvalidatedCount,
+            nextSegments.filter((s, i) => s.audioOutdated === true && existingSegments[i]?.audioOutdated !== true).length
+          );
+          appliedGenderCsvSummary = {
+            matchedCount: csvApplied.matchedCount,
+            femaleCount: csvApplied.femaleCount,
+            maleCount: csvApplied.maleCount,
+            lowConfidenceCount: csvApplied.lowConfidenceCount,
+            mixedCount: csvApplied.mixedCount,
+          };
+        }
+
+        persistedSegments = nextSegments;
+        const hasAnyRemainingAudio = nextSegments.some((s) => Boolean(s && !s.audioOutdated && (s.audioUrl || s.audioPath || s.audioFile)));
+        const anyAudioInvalidated = appliedMode === 'imported_full' || audioInvalidatedCount > 0 || voiceChangedCount > 0 || replacedCount > 0;
+
         freshTargetEp.scriptData = {
+          ...(appliedMode === 'matched_existing' ? (freshTargetEp.scriptData || {}) : {}),
           mode: GENERATION_MODES.FAST_OCR,
           generationMode: 'fast_ocr',
+          ocrOnly: false,
           source: isKhmerDirect ? 'imported_khmer_subtitles' : 'imported_subtitles',
           subtitleLanguage: isKhmerDirect ? 'khmer' : (subtitleLanguage || 'auto'),
           importMode,
-          segments: finalizedSegments,
-          hasScript: finalizedSegments.length > 0,
-          totalSegments: finalizedSegments.length,
+          segments: nextSegments,
+          hasScript: nextSegments.length > 0,
+          totalSegments: nextSegments.length,
+          ...(appliedGenderCsvSummary ? { genderCsvAppliedAt: updatedAt, genderCsvSummary: appliedGenderCsvSummary } : {}),
+          lastImportAt: updatedAt,
           updatedAt,
         };
         freshTargetEp.generationMode = 'fast_ocr';
-        freshTargetEp.status = 'translated';
-        freshTargetEp.audioGenerated = false;
-        freshTargetEp.hasAudio = false;
-        freshTargetEp.audioOutdated = true;
-        freshTargetEp.fullAudioUrl = null;
-        freshTargetEp.fullAudioPath = null;
+        if (anyAudioInvalidated) {
+          freshTargetEp.status = hasAnyRemainingAudio ? (freshTargetEp.status || 'translated') : 'translated';
+          freshTargetEp.audioGenerated = hasAnyRemainingAudio ? Boolean(freshTargetEp.audioGenerated) : false;
+          freshTargetEp.hasAudio = hasAnyRemainingAudio;
+          freshTargetEp.audioOutdated = true;
+          freshTargetEp.fullAudioUrl = null;
+          freshTargetEp.fullAudioPath = null;
+        } else if (!freshTargetEp.status || freshTargetEp.status === 'uploaded' || freshTargetEp.status === 'ocr_ready') {
+          freshTargetEp.status = 'translated';
+        }
         freshTargetEp.lastModified = updatedAt;
         persisted = true;
         return true;
       })
     );
 
+    const genderBadge = genderTagSummary.totalTagged > 0
+      ? ` · 👩 ${genderTagSummary.femaleCount} / 👨 ${genderTagSummary.maleCount}`
+      : (appliedGenderCsvSummary
+          ? ` · 👩 ${appliedGenderCsvSummary.femaleCount} / 👨 ${appliedGenderCsvSummary.maleCount}`
+          : '');
+
+    const epResult = {
+      episodeId,
+      episodeNumber: epNumber,
+      mode: appliedMode,
+      matchedCount,
+      replacedCount,
+      voiceChangedCount,
+      audioInvalidatedCount,
+      segmentCount: persistedSegments.length,
+      ...(appliedGenderCsvSummary || {}),
+    };
+
     return res.json({
       success: true,
       message: isKhmerDirect
-        ? `Import Subtitle ខ្មែរជោគជ័យ! (${finalizedSegments.length} ឃ្លា${genderBadge} - រួចរាល់សម្រាប់ Edge TTS ដោយមិនប្រើ Gemini API)`
-        : `Import Subtitle ជោគជ័យ! (${finalizedSegments.length} ឃ្លា${genderBadge})`,
-      count: finalizedSegments.length,
-      segments: finalizedSegments,
+        ? `Import Subtitle ខ្មែរជោគជ័យ! (${persistedSegments.length} ឃ្លា · ជំនួសអត្ថបទ ${replacedCount} ឃ្លា${genderBadge})`
+        : `Import Subtitle ជោគជ័យ! (${persistedSegments.length} ឃ្លា · ជំនួសអត្ថបទ ${replacedCount} ឃ្លា${genderBadge})`,
+      count: persistedSegments.length,
+      segments: persistedSegments,
+      totalEpisodes: 1,
+      updatedCount: persisted ? 1 : 0,
+      matchedEpisodesCount: persisted ? 1 : 0,
+      unmatchedCount: persisted ? 0 : 1,
+      unmatchedEpisodes: persisted
+        ? []
+        : [{ episodeId, episodeNumber: epNumber, title: String(episodeId), reasonCode: 'episode_not_found', reason: `Episode ${episodeId} not found in series ${seriesId}.` }],
+      matchedCount,
+      replacedCount,
+      totalReplacedClips: replacedCount,
+      voiceChangedCount,
+      totalVoiceChanged: voiceChangedCount,
+      audioInvalidatedCount,
+      results: persisted ? [epResult] : [],
       genderTagSummary,
+      ...(appliedGenderCsvSummary ? { genderCsvSummary: appliedGenderCsvSummary } : {}),
       isKhmerDirect: Boolean(isKhmerDirect),
       geminiCallsCount,
       persisted,
       updatedAt,
+      lastImportAt: updatedAt,
       validationErrors: importWarnings,
       warnings: importWarnings,
     });
@@ -1010,7 +1181,9 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
  * Full-Movie SRT Auto-Split & Multi-Episode Import
  * Splits a single full-length .srt across all (or selected) episodes in a series
  * using saved keyframe bounds (sourceStartSec/sourceEndSec) or probed durations,
- * shifts timestamps to 00:00:00 per episode, and persists scripts into every episode.
+ * shifts timestamps to 00:00:00 per episode, explicitly replaces Khmer text,
+ * optionally applies boy/girl CSV in the same upload, invalidates voice only for changed clips,
+ * and returns honest matched/replaced counts + unmatchedEpisodes with reasons.
  */
 router.post("/dubbing/import-full-srt-split", async (req, res) => {
   try {
@@ -1021,6 +1194,7 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
       defaultGender = "male",
       importMode = "auto",
       subtitleLanguage = "auto",
+      genderCsvContent = null,
     } = req.body || {};
 
     if (!fileContent || typeof fileContent !== "string" || !fileContent.trim()) {
@@ -1028,6 +1202,18 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
         success: false,
         error: "សូមជ្រើសរើស File Full .SRT ដែលមានទិន្នន័យត្រឹមត្រូវ!",
       });
+    }
+
+    let parsedGenderCsv = null;
+    if (typeof genderCsvContent === "string" && genderCsvContent.trim()) {
+      parsedGenderCsv = parseGenderCsvContent(genderCsvContent);
+      if (!parsedGenderCsv.success || parsedGenderCsv.cues.length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: parsedGenderCsv.warnings?.[0] || "ការអាន File CSV ភេទ/សំឡេង បរាជ័យ!",
+          validationErrors: parsedGenderCsv.warnings || [],
+        });
+      }
     }
 
     const seriesMeta = getSeriesMetadata(seriesId, { forceDisk: true });
@@ -1055,42 +1241,7 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
       });
     }
 
-    // Build exact [startSec, endSec] range across ALL sorted episodes first so subset imports
-    // preserve true movie timeline offsets even when sourceStartSec/sourceEndSec are absent.
-    const allRanges = [];
-    let sequentialCursor = 0;
-    for (const ep of sortedAll) {
-      let epDur = Number(ep.duration || ep.video?.durationSec || ep.metadata?.durationSec || 0);
-      if (!(epDur > 0)) {
-        const videoRef = ep.sourceVideoPath || ep.video?.videoPath || ep.videoFile || ep.video?.videoUrl;
-        const resolved = videoRef ? resolveMediaFile(videoRef, { seriesId, episodeId: ep.id }) : null;
-        if (resolved && fs.existsSync(resolved)) {
-          try {
-            const meta = await getVideoMetadata(resolved);
-            if (meta?.duration > 0) epDur = meta.duration;
-          } catch (_) {}
-        }
-      }
-      if (!(epDur > 0)) epDur = 300;
-
-      const hasExactBounds =
-        Number.isFinite(Number(ep.sourceStartSec)) &&
-        Number.isFinite(Number(ep.sourceEndSec)) &&
-        Number(ep.sourceEndSec) > Number(ep.sourceStartSec);
-
-      const startSec = hasExactBounds ? Number(ep.sourceStartSec) : sequentialCursor;
-      const endSec = hasExactBounds ? Number(ep.sourceEndSec) : sequentialCursor + epDur;
-      sequentialCursor = endSec;
-
-      allRanges.push({
-        episodeId: ep.id,
-        episodeNumber: ep.episodeNumber,
-        startSec,
-        endSec,
-        durationSec: hasExactBounds ? endSec - startSec : epDur,
-      });
-    }
-
+    const allRanges = await buildEpisodeRangesForSeries(sortedAll, seriesId);
     const ranges = idFilterSet
       ? allRanges.filter((r) => idFilterSet.has(String(r.episodeId)))
       : allRanges;
@@ -1104,6 +1255,14 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
       });
     }
 
+    const csvSliceByEpId = new Map();
+    if (parsedGenderCsv) {
+      const csvSlices = splitCsvCuesAcrossEpisodes(parsedGenderCsv.cues, ranges);
+      for (const s of csvSlices) {
+        if (s.cueCount > 0) csvSliceByEpId.set(String(s.episodeId), s);
+      }
+    }
+
     const isKhmerDirect =
       importMode === "khmer_direct" ||
       subtitleLanguage === "khmer" ||
@@ -1111,15 +1270,30 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
     const effectiveSliceImportMode = isKhmerDirect ? "khmer_direct" : "import_only";
 
     const sliceByEpId = new Map();
+    const unmatchedByEpId = new Map();
     const totalGenderTagSummary = { totalTagged: 0, femaleCount: 0, maleCount: 0, mixedCount: 0 };
     for (const slice of splitResult.slices) {
-      if (!slice.srtContent || slice.cueCount === 0) continue;
+      if (!slice.srtContent || slice.cueCount === 0) {
+        unmatchedByEpId.set(String(slice.episodeId), {
+          episodeId: slice.episodeId,
+          episodeNumber: slice.episodeNumber ?? null,
+          reasonCode: "no_cues_in_time_range",
+          reason: `No SRT cues fall within episode time range ${slice.startSec}s–${slice.endSec}s.`,
+        });
+        continue;
+      }
       const parsedSlice = parseSrtContent(slice.srtContent, GENERATION_MODES.FAST_OCR, {
         importMode: effectiveSliceImportMode,
         subtitleLanguage: isKhmerDirect ? "khmer" : "chinese",
         skipTranslation: true,
       });
       if (!parsedSlice.success || !Array.isArray(parsedSlice.segments) || parsedSlice.segments.length === 0) {
+        unmatchedByEpId.set(String(slice.episodeId), {
+          episodeId: slice.episodeId,
+          episodeNumber: slice.episodeNumber ?? null,
+          reasonCode: "parse_empty_slice",
+          reason: parsedSlice.warnings?.[0] || "SRT slice produced 0 valid subtitle segments.",
+        });
         continue;
       }
       if (parsedSlice.genderTagSummary) {
@@ -1138,9 +1312,9 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
               khmerText: kmText,
               khmer: kmText,
               textKh: kmText,
+              khmer_dialogue: kmText,
               translationStatus: "translated",
               status: "translated",
-              audioOutdated: true,
             };
           })
         : deduped;
@@ -1150,11 +1324,24 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
           ...slice,
           segments: finalSegments,
         });
+      } else {
+        unmatchedByEpId.set(String(slice.episodeId), {
+          episodeId: slice.episodeId,
+          episodeNumber: slice.episodeNumber ?? null,
+          reasonCode: "dedup_empty_slice",
+          reason: "All SRT cues in this episode were dropped during deduplication.",
+        });
       }
     }
 
-    const updatedAt = Date.now();
+    const updatedAt = buildStrictUpdatedAt(
+      Math.max(0, ...targetEpisodes.map((e) => Math.max(e.scriptData?.updatedAt || 0, e.lastModified || 0)))
+    );
     const results = [];
+    let totalReplacedClips = 0;
+    let totalVoiceChanged = 0;
+    let totalAudioInvalidated = 0;
+
     await withSeriesMetadataLock(seriesId, () =>
       updateSeriesMetadata(seriesId, (freshSeries) => {
         if (!freshSeries || !Array.isArray(freshSeries.episodes)) return false;
@@ -1162,46 +1349,110 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
         for (const freshEp of freshSeries.episodes) {
           const entry = sliceByEpId.get(String(freshEp.id));
           if (!entry) continue;
+
+          const existingSegments = Array.isArray(freshEp.scriptData?.segments) ? freshEp.scriptData.segments : [];
+          const srtApplied = applySrtSegmentsToExisting(existingSegments, entry.segments, { isKhmerDirect });
+          let nextSegments = srtApplied.segments;
+          let epVoiceChanged = srtApplied.voiceChangedCount;
+          let epAudioInvalidated = srtApplied.audioInvalidatedCount;
+          let epCsvSummary = null;
+
+          const csvSlice = csvSliceByEpId.get(String(freshEp.id));
+          if (csvSlice && csvSlice.cueCount > 0) {
+            const voiceOnlyCues = csvSlice.cues.map((c) => ({ ...c, text: "" }));
+            const csvApplied = applyGenderCsvSliceToSegments(nextSegments, voiceOnlyCues, defaultGender);
+            nextSegments = csvApplied.segments;
+            epVoiceChanged += csvApplied.voiceChangedCount;
+            epAudioInvalidated = Math.max(
+              srtApplied.audioInvalidatedCount,
+              nextSegments.filter((s, i) => s.audioOutdated === true && existingSegments[i]?.audioOutdated !== true).length
+            );
+            epCsvSummary = {
+              matchedCount: csvApplied.matchedCount,
+              femaleCount: csvApplied.femaleCount,
+              maleCount: csvApplied.maleCount,
+              lowConfidenceCount: csvApplied.lowConfidenceCount,
+              mixedCount: csvApplied.mixedCount,
+            };
+          }
+
+          const hasAnyRemainingAudio = nextSegments.some((s) => Boolean(s && !s.audioOutdated && (s.audioUrl || s.audioPath || s.audioFile)));
+          const anyAudioInvalidated = srtApplied.mode === "imported_full" || epAudioInvalidated > 0 || epVoiceChanged > 0 || srtApplied.replacedCount > 0;
+
           freshEp.scriptData = {
+            ...(srtApplied.mode === "matched_existing" ? (freshEp.scriptData || {}) : {}),
             mode: GENERATION_MODES.FAST_OCR,
             generationMode: "fast_ocr",
+            ocrOnly: false,
             source: isKhmerDirect ? "imported_khmer_subtitles" : "imported_subtitles",
             subtitleLanguage: isKhmerDirect ? "khmer" : "chinese",
             importMode: effectiveSliceImportMode,
-            segments: entry.segments,
+            segments: nextSegments,
             hasScript: true,
-            totalSegments: entry.segments.length,
+            totalSegments: nextSegments.length,
+            ...(epCsvSummary ? { genderCsvAppliedAt: updatedAt, genderCsvSummary: epCsvSummary } : {}),
+            lastImportAt: updatedAt,
             updatedAt,
           };
           freshEp.generationMode = "fast_ocr";
-          freshEp.status = isKhmerDirect ? "translated" : "imported";
-          freshEp.audioGenerated = false;
-          freshEp.hasAudio = false;
-          freshEp.audioOutdated = true;
-          freshEp.fullAudioUrl = null;
-          freshEp.fullAudioPath = null;
+          if (anyAudioInvalidated) {
+            freshEp.status = isKhmerDirect ? (hasAnyRemainingAudio ? (freshEp.status || "translated") : "translated") : "imported";
+            freshEp.audioGenerated = hasAnyRemainingAudio ? Boolean(freshEp.audioGenerated) : false;
+            freshEp.hasAudio = hasAnyRemainingAudio;
+            freshEp.audioOutdated = true;
+            freshEp.fullAudioUrl = null;
+            freshEp.fullAudioPath = null;
+          } else if (!freshEp.status || freshEp.status === "uploaded" || freshEp.status === "ocr_ready") {
+            freshEp.status = isKhmerDirect ? "translated" : "imported";
+          }
           freshEp.lastModified = updatedAt;
           touched = true;
+
+          totalReplacedClips += srtApplied.replacedCount;
+          totalVoiceChanged += epVoiceChanged;
+          totalAudioInvalidated += epAudioInvalidated;
+
           results.push({
             episodeId: freshEp.id,
             episodeNumber: freshEp.episodeNumber,
+            mode: srtApplied.mode,
             startSec: entry.startSec,
             endSec: entry.endSec,
-            segmentCount: entry.segments.length,
+            matchedCount: srtApplied.matchedCount,
+            replacedCount: srtApplied.replacedCount,
+            voiceChangedCount: epVoiceChanged,
+            audioInvalidatedCount: epAudioInvalidated,
+            segmentCount: nextSegments.length,
+            ...(epCsvSummary || {}),
           });
         }
         return touched;
       })
     );
 
+    const updatedIds = new Set(results.map((r) => String(r.episodeId)));
+    const unmatchedEpisodes = targetEpisodes
+      .filter((ep) => !updatedIds.has(String(ep.id)))
+      .map((ep) => {
+        const info = unmatchedByEpId.get(String(ep.id));
+        return {
+          episodeId: ep.id,
+          episodeNumber: ep.episodeNumber ?? null,
+          title: ep.title || (ep.episodeNumber ? `EP${ep.episodeNumber}` : String(ep.id)),
+          reasonCode: info?.reasonCode || "no_cues_in_time_range",
+          reason: info?.reason || `No SRT cues matched ${ep.title || ep.id}.`,
+        };
+      });
+
     const updatedCount = results.length;
-    const skippedCount = targetEpisodes.length - updatedCount;
+    const skippedCount = unmatchedEpisodes.length;
     const splitGenderBadge = totalGenderTagSummary.totalTagged > 0
       ? ` · 👩 ${totalGenderTagSummary.femaleCount} / 👨 ${totalGenderTagSummary.maleCount}`
       : "";
+    const unmatchedSuffix = skippedCount > 0 ? ` · មិនផ្គូផ្គង ${skippedCount} ភាគ` : "";
     const msg = isKhmerDirect
-      ? `កាត់ & Import Full Khmer .SRT ចូល ${updatedCount}/${targetEpisodes.length} ភាគជោគជ័យ${splitGenderBadge} (⚡ 0 Gemini API · រួចរាល់សម្រាប់ TTS)!`
-      : `កាត់ & Import Full .SRT ចូល ${updatedCount}/${targetEpisodes.length} ភាគជោគជ័យ${splitGenderBadge} (រួចរាល់សម្រាប់បកប្រែខ្មែរ)!`;
+      ? `កាត់ & Import Full Khmer .SRT ចូល ${updatedCount}/${targetEpisodes.length} ភាគ (ជំនួស ${totalReplacedClips} ឃ្លា${splitGenderBadge}${unmatchedSuffix})`
+      : `កាត់ & Import Full .SRT ចូល ${updatedCount}/${targetEpisodes.length} ភាគ (ជំនួស ${totalReplacedClips} ឃ្លា${splitGenderBadge}${unmatchedSuffix})`;
 
     return res.json({
       success: true,
@@ -1209,10 +1460,21 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
       totalCues: splitResult.totalCues,
       totalEpisodes: targetEpisodes.length,
       updatedCount,
+      matchedEpisodesCount: updatedCount,
       skippedCount,
+      unmatchedCount: skippedCount,
+      unmatchedEpisodes,
+      replacedCount: totalReplacedClips,
+      totalReplacedClips,
+      voiceChangedCount: totalVoiceChanged,
+      totalVoiceChanged,
+      audioInvalidatedCount: totalAudioInvalidated,
       isKhmerDirect,
       genderTagSummary: totalGenderTagSummary,
       results,
+      updatedAt,
+      lastImportAt: updatedAt,
+      warnings: splitResult.warnings || [],
     });
   } catch (err) {
     console.error("[API] /api/dubbing/import-full-srt-split error:", err);
@@ -1226,8 +1488,11 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
 /**
  * Gender / Voice CSV Import & Auto-Split Across Series Episodes
  * Supports clean CSV files (cue, part, start, end, gender, voice, median_f0_hz, voiced_frames, confidence, khmer_text).
- * - If episodes already have scripts, matches cues by timestamp and updates gender/voice/speaker/confidence in-place.
- * - If episodes have no script yet and CSV includes khmer_text, creates canonical Khmer segments (0 Gemini API).
+ * - Explicit upload/import REPLACES Khmer text when CSV includes `khmer_text` (or optional `srtContent` is provided).
+ * - Applies boy/girl gender + voice in the same upload.
+ * - Invalidates old generated voice ONLY for clips whose Khmer text OR voice changed; unchanged clips keep their voice.
+ * - Supports per-episode `part` matching (local timestamps) AND full-movie continuous timeline splitting.
+ * - Returns honest matched/replaced counts + `unmatchedEpisodes` list with exact reasons.
  */
 router.post("/dubbing/import-gender-csv", async (req, res) => {
   try {
@@ -1237,6 +1502,7 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
       episodeIds = null,
       defaultGender = "male",
       autoExpandFullCsv = false,
+      srtContent = null,
     } = req.body || {};
 
     if (!fileContent || typeof fileContent !== "string" || !fileContent.trim()) {
@@ -1280,41 +1546,7 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
       });
     }
 
-    // Build exact [startSec, endSec] range across ALL sorted episodes first so subset imports
-    // preserve true movie timeline offsets even when sourceStartSec/sourceEndSec are absent.
-    const allRanges = [];
-    let sequentialCursor = 0;
-    for (const ep of sortedAll) {
-      let epDur = Number(ep.duration || ep.video?.durationSec || ep.metadata?.durationSec || 0);
-      if (!(epDur > 0)) {
-        const videoRef = ep.sourceVideoPath || ep.video?.videoPath || ep.videoFile || ep.video?.videoUrl;
-        const resolved = videoRef ? resolveMediaFile(videoRef, { seriesId, episodeId: ep.id }) : null;
-        if (resolved && fs.existsSync(resolved)) {
-          try {
-            const meta = await getVideoMetadata(resolved);
-            if (meta?.duration > 0) epDur = meta.duration;
-          } catch (_) {}
-        }
-      }
-      if (!(epDur > 0)) epDur = 300;
-
-      const hasExactBounds =
-        Number.isFinite(Number(ep.sourceStartSec)) &&
-        Number.isFinite(Number(ep.sourceEndSec)) &&
-        Number(ep.sourceEndSec) > Number(ep.sourceStartSec);
-
-      const startSec = hasExactBounds ? Number(ep.sourceStartSec) : sequentialCursor;
-      const endSec = hasExactBounds ? Number(ep.sourceEndSec) : sequentialCursor + epDur;
-      sequentialCursor = endSec;
-
-      allRanges.push({
-        episodeId: ep.id,
-        episodeNumber: ep.episodeNumber,
-        startSec,
-        endSec,
-        durationSec: hasExactBounds ? endSec - startSec : epDur,
-      });
-    }
+    const allRanges = await buildEpisodeRangesForSeries(sortedAll, seriesId);
 
     let effectiveTargetEpisodes = targetEpisodes;
     let ranges = idFilterSet
@@ -1336,18 +1568,60 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
       }
     }
 
-    const slices = splitCsvCuesAcrossEpisodes(parsedCsv.cues, ranges);
-    const sliceByEpId = new Map();
-    for (const slice of slices) {
-      if (slice.cueCount > 0) {
-        sliceByEpId.set(String(slice.episodeId), slice);
+    // Optional SRT content supplied alongside CSV: split/parse per episode so SRT Khmer text + CSV voice apply together
+    const srtSegmentsByEpId = new Map();
+    if (typeof srtContent === "string" && srtContent.trim()) {
+      if (ranges.length === 1) {
+        const parsedSingleSrt = parseSrtContent(srtContent, GENERATION_MODES.FAST_OCR, {
+          importMode: "khmer_direct",
+          subtitleLanguage: "khmer",
+          skipTranslation: true,
+        });
+        if (parsedSingleSrt.success && parsedSingleSrt.segments.length > 0) {
+          srtSegmentsByEpId.set(String(ranges[0].episodeId), deduplicateFastOcrCues(parsedSingleSrt.segments, defaultGender));
+        }
+      } else {
+        const splitSrt = splitSrtContentAcrossEpisodes(srtContent, ranges);
+        if (splitSrt.success) {
+          for (const s of splitSrt.slices) {
+            if (!s.srtContent || s.cueCount === 0) continue;
+            const parsedSlice = parseSrtContent(s.srtContent, GENERATION_MODES.FAST_OCR, {
+              importMode: "khmer_direct",
+              subtitleLanguage: "khmer",
+              skipTranslation: true,
+            });
+            if (parsedSlice.success && parsedSlice.segments.length > 0) {
+              srtSegmentsByEpId.set(String(s.episodeId), deduplicateFastOcrCues(parsedSlice.segments, defaultGender));
+            }
+          }
+        }
       }
     }
 
-    const updatedAt = Date.now();
+    const slices = splitCsvCuesAcrossEpisodes(parsedCsv.cues, ranges);
+    const sliceByEpId = new Map();
+    const unmatchedByEpId = new Map();
+    for (const slice of slices) {
+      if (slice.cueCount > 0) {
+        sliceByEpId.set(String(slice.episodeId), slice);
+      } else {
+        unmatchedByEpId.set(String(slice.episodeId), {
+          episodeId: slice.episodeId,
+          episodeNumber: slice.episodeNumber ?? null,
+          reasonCode: slice.unmatchedReasonCode || "no_cues_in_time_range",
+          reason: slice.unmatchedReason || `No CSV cues matched episode ${slice.episodeId}.`,
+        });
+      }
+    }
+
+    const updatedAt = buildStrictUpdatedAt(
+      Math.max(0, ...effectiveTargetEpisodes.map((e) => Math.max(e.scriptData?.updatedAt || 0, e.lastModified || 0)))
+    );
     const results = [];
     let totalMatchedCues = 0;
+    let totalReplacedClips = 0;
     let totalVoiceChanged = 0;
+    let totalAudioInvalidated = 0;
     let totalFemale = 0;
     let totalMale = 0;
     let totalLowConfidence = 0;
@@ -1358,18 +1632,58 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
         if (!freshSeries || !Array.isArray(freshSeries.episodes)) return false;
         let touched = false;
         for (const freshEp of freshSeries.episodes) {
-          const slice = sliceByEpId.get(String(freshEp.id));
+          const epKey = String(freshEp.id);
+          const slice = sliceByEpId.get(epKey);
           if (!slice) continue;
 
-          const existingSegments = Array.isArray(freshEp.scriptData?.segments) ? freshEp.scriptData.segments : [];
-          const applied = applyGenderCsvSliceToSegments(existingSegments, slice.cues, defaultGender);
-          if (!Array.isArray(applied.segments) || applied.segments.length === 0) continue;
+          let workingSegments = Array.isArray(freshEp.scriptData?.segments) ? freshEp.scriptData.segments : [];
+          let srtReplacedCount = 0;
+          let srtAudioInvalidated = 0;
 
+          // If SRT content was provided in the same upload, replace Khmer text from SRT first
+          const epSrtSegs = srtSegmentsByEpId.get(epKey);
+          if (Array.isArray(epSrtSegs) && epSrtSegs.length > 0) {
+            const srtApplied = applySrtSegmentsToExisting(workingSegments, epSrtSegs, { isKhmerDirect: true });
+            workingSegments = srtApplied.segments;
+            srtReplacedCount = srtApplied.replacedCount;
+            srtAudioInvalidated = srtApplied.audioInvalidatedCount;
+          }
+
+          // When SRT already supplied Khmer text for this episode, let CSV apply voice/gender without clobbering SRT text
+          const effectiveCsvCues = (Array.isArray(epSrtSegs) && epSrtSegs.length > 0)
+            ? slice.cues.map((c) => ({ ...c, text: "" }))
+            : slice.cues;
+
+          const applied = applyGenderCsvSliceToSegments(workingSegments, effectiveCsvCues, defaultGender);
+          if (!Array.isArray(applied.segments) || applied.segments.length === 0) {
+            unmatchedByEpId.set(epKey, {
+              episodeId: freshEp.id,
+              episodeNumber: freshEp.episodeNumber ?? null,
+              reasonCode: "no_existing_script_and_no_text",
+              reason: "Episode has no existing script and CSV has no khmer_text column to create segments.",
+            });
+            continue;
+          }
+          if (applied.mode === "matched_existing" && applied.matchedCount === 0 && srtReplacedCount === 0) {
+            unmatchedByEpId.set(epKey, {
+              episodeId: freshEp.id,
+              episodeNumber: freshEp.episodeNumber ?? null,
+              reasonCode: "no_matching_timestamps",
+              reason: `CSV had ${slice.cueCount} row(s) in range, but none matched this episode's segment timestamps.`,
+            });
+            continue;
+          }
+
+          const epReplacedCount = srtReplacedCount + (applied.replacedCount || 0);
+          const epAudioInvalidated = Math.max(srtAudioInvalidated, applied.audioInvalidatedCount || 0);
           const isFullImport = applied.mode === "imported_full";
+          const hasAnyRemainingAudio = applied.segments.some((s) => Boolean(s && !s.audioOutdated && (s.audioUrl || s.audioPath || s.audioFile)));
+
           freshEp.scriptData = {
             ...(freshEp.scriptData || {}),
             mode: freshEp.scriptData?.mode || GENERATION_MODES.FAST_OCR,
             generationMode: freshEp.scriptData?.generationMode || "fast_ocr",
+            ocrOnly: false,
             source: isFullImport
               ? (parsedCsv.hasKhmerText ? "imported_khmer_subtitles" : "imported_subtitles")
               : (freshEp.scriptData?.source || "imported_khmer_subtitles"),
@@ -1377,8 +1691,11 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
             hasScript: true,
             totalSegments: applied.segments.length,
             genderCsvAppliedAt: updatedAt,
+            lastImportAt: updatedAt,
             genderCsvSummary: {
               matchedCount: applied.matchedCount,
+              replacedCount: epReplacedCount,
+              audioInvalidatedCount: epAudioInvalidated,
               femaleCount: applied.femaleCount,
               maleCount: applied.maleCount,
               lowConfidenceCount: applied.lowConfidenceCount,
@@ -1396,16 +1713,22 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
             freshEp.audioOutdated = true;
             freshEp.fullAudioUrl = null;
             freshEp.fullAudioPath = null;
-          } else if (applied.voiceChangedCount > 0) {
+          } else if (applied.voiceChangedCount > 0 || epReplacedCount > 0 || epAudioInvalidated > 0) {
             freshEp.audioOutdated = true;
             freshEp.fullAudioUrl = null;
             freshEp.fullAudioPath = null;
+            if (!hasAnyRemainingAudio) {
+              freshEp.audioGenerated = false;
+              freshEp.hasAudio = false;
+            }
           }
           freshEp.lastModified = updatedAt;
 
           touched = true;
           totalMatchedCues += applied.matchedCount;
+          totalReplacedClips += epReplacedCount;
           totalVoiceChanged += applied.voiceChangedCount;
+          totalAudioInvalidated += epAudioInvalidated;
           totalFemale += applied.femaleCount;
           totalMale += applied.maleCount;
           totalLowConfidence += applied.lowConfidenceCount;
@@ -1416,7 +1739,9 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
             episodeNumber: freshEp.episodeNumber,
             mode: applied.mode,
             matchedCount: applied.matchedCount,
+            replacedCount: epReplacedCount,
             voiceChangedCount: applied.voiceChangedCount,
+            audioInvalidatedCount: epAudioInvalidated,
             segmentCount: applied.segments.length,
             femaleCount: applied.femaleCount,
             maleCount: applied.maleCount,
@@ -1427,9 +1752,26 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
       })
     );
 
+    const updatedIds = new Set(results.map((r) => String(r.episodeId)));
+    const unmatchedEpisodes = effectiveTargetEpisodes
+      .filter((ep) => !updatedIds.has(String(ep.id)))
+      .map((ep) => {
+        const info = unmatchedByEpId.get(String(ep.id));
+        return {
+          episodeId: ep.id,
+          episodeNumber: ep.episodeNumber ?? null,
+          title: ep.title || (ep.episodeNumber ? `EP${ep.episodeNumber}` : String(ep.id)),
+          reasonCode: info?.reasonCode || "no_cues_in_time_range",
+          reason: info?.reason || `No CSV rows matched ${ep.title || ep.id}.`,
+        };
+      });
+
     const updatedCount = results.length;
+    const unmatchedCount = unmatchedEpisodes.length;
     const lowBadge = totalLowConfidence > 0 ? ` · ⚠️ Low ${totalLowConfidence}` : "";
-    const msg = `Import CSV ភេទ/សំឡេង ជោគជ័យ ${updatedCount}/${effectiveTargetEpisodes.length} ភាគ (👩 ${totalFemale} · 👨 ${totalMale}${lowBadge})!`;
+    const replacedBadge = totalReplacedClips > 0 ? ` · ជំនួសអត្ថបទ ${totalReplacedClips} ឃ្លា` : "";
+    const unmatchedBadge = unmatchedCount > 0 ? ` · មិនផ្គូផ្គង ${unmatchedCount} ភាគ` : "";
+    const msg = `Import CSV ភេទ/សំឡេង ជោគជ័យ ${updatedCount}/${effectiveTargetEpisodes.length} ភាគ (👩 ${totalFemale} · 👨 ${totalMale}${replacedBadge}${lowBadge}${unmatchedBadge})!`;
 
     return res.json({
       success: true,
@@ -1437,8 +1779,15 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
       totalCsvRows: parsedCsv.cues.length,
       totalEpisodes: effectiveTargetEpisodes.length,
       updatedCount,
+      matchedEpisodesCount: updatedCount,
+      unmatchedCount,
+      unmatchedEpisodes,
       totalMatchedCues,
+      replacedCount: totalReplacedClips,
+      totalReplacedClips,
       totalVoiceChanged,
+      voiceChangedCount: totalVoiceChanged,
+      audioInvalidatedCount: totalAudioInvalidated,
       genderCsvSummary: {
         femaleCount: totalFemale,
         maleCount: totalMale,
@@ -1447,6 +1796,8 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
         pronounHintCount: parsedCsv.summary?.pronounHintCount || 0,
       },
       results,
+      updatedAt,
+      lastImportAt: updatedAt,
       warnings: parsedCsv.warnings,
     });
   } catch (err) {

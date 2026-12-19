@@ -7,6 +7,40 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-19 13:54 (UTC+7)
+- **Branch:** `fix/batch-scan-subtitle-only` (local uncommitted edits — ONLY SRT/CSV upload-replace bug + cue alignment + subset CSV selection)
+- **Summary:** Fixed SRT/CSV upload-replace bug, silent `24/150` batch CSV partial match, selective voice invalidation, subset `Upload .CSV` selection (`EP58–150` starts at `EP58` without touching `EP1–57`), and auto-imported all 93 real episodes (`EP58–EP150`) from `C:\Users\nhastar\Downloads\all_zh_v6_EP058-150_srt_csv` into `醉醒见红本，三十天约定第四季`:
+  1. **Subset `Upload .CSV` Selection (`frontend/src/utils/subtitleImportReplace.js`, `frontend/src/components/dashboard/gemini-route/useBatchSubtitleImport.js`, `backend/utils/csvSubtitleParser.js`):**
+     - `resolveGenderCsvImportTarget(episodes, selectedEpIds)` always passes `{ episodeIds: selectedList, autoExpandFullCsv: false }` when a strict subset (e.g. `EP58–150`) is checked.
+     - `splitCsvCuesAcrossEpisodes` supports `subsetLocalMode` rebasing so continuous multi-episode CSVs starting at `00:00:00` (without `part` column) start mapping at the first selected episode (`EP58`) and never touch unselected `EP1–57`.
+  2. **Real EP58–EP150 Auto-Import (`backend/uploads/projects/醉醒见红本，三十天约定第四季`):**
+     - Imported **93 / 93** episodes (`ep_58`–`ep_150`, `unmatchedEpisodes: []`), **2,496 / 2,496** clips matched (100%), **1,406 female (`km-KH-SreymomNeural`) / 1,090 male (`km-KH-PisethNeural`)** applied from CSV, changed clips' old voice invalidated (`audioOutdated: true, audioUrl: null`), and persisted to `episode-data.json` + `series.json` (`gc=1` on all 93/93).
+     - Spot-checked on disk: EP58 seg 32 (`"没事啊都是学长的心意"`) = `"មិនអីទេ ជាទឹកចិត្តសិស្សច្បង"` (`female`, old `"ភាពទឹកចិត្តរបស់សិស្សច្បង"` completely gone), plus EP100 & EP150 verified.
+  2. **Backend (`backend/utils/csvSubtitleParser.js`, `backend/routes/scriptRoutes.js`, `backend/tests/srt_csv_upload_replace.test.js`, `backend/tests/full_srt_auto_split.test.js`):**
+     - Replaced `(!existingKh && cue.text)` guard so explicit SRT/CSV upload clears and replaces ALL Khmer aliases (`khmerText`, `khmerTranslatedText`, `khmer`, `textKh`, `khmer_dialogue`) and stale `compactReviewedText`/`originalKhmerText`, bumps `updatedAt`/`lastImportAt`/`lastModified`, and supports atomic combined SRT+CSV upload.
+     - Updated `findBestMatchingCsvCue` to prefer immutable `sourceStartSec`/`sourceEndSec` and exact normalized `chineseText` match so auto-fitted segments never match off-by-one.
+     - Added selective voice invalidation (`audioOutdated: true`, `audioGenerated: false`, cleared `audioUrl`/`audioPath`/hashes) ONLY for clips whose Khmer text or voice changed; unchanged clips keep their voice.
+     - Fixed silent `24/150` partial match by supporting per-episode `part` routing alongside continuous timeline splitting + max-segment-end duration fallback before `300s`, and returning honest `updatedCount`/`matchedEpisodesCount`, `replacedCount`/`totalReplacedClips`, `audioInvalidatedCount`, `unmatchedCount`, and `unmatchedEpisodes` (`{ episodeId, episodeNumber, title, reasonCode, reason }`).
+  3. **Frontend (`frontend/src/utils/subtitleImportReplace.js`, `frontend/src/utils/subtitleImportReplace.test.js`, `frontend/src/utils/timelineUtils.js`, `frontend/src/utils/projectStorage.js`, `frontend/src/hooks/useSeriesManager.js`, `frontend/src/services/api/subtitlesApi.js`, `frontend/src/components/dashboard/gemini-route/{useSeriesScopedBatchState,useBatchSubtitleImport,BatchControlSidebar}.*`, `frontend/src/components/dashboard/BatchScriptSetupPanel.jsx`, `frontend/src/features/dubbing-runner/DubbingStepCardsBar.jsx`, `frontend/src/components/media/{EpisodesTab,ScriptReviewTab}.jsx`, `frontend/src/components/voice/ClipInspectorPanel.jsx`):**
+     - Added `cancelPendingSeriesSync()` and forced server-truth refresh (`forceServerTruth`/`lastImportAt`) so pending debounced saves/caches cannot overwrite newly uploaded Khmer text in the Khmer box or after reload.
+     - Surfaced honest matched/replaced counts and unmatched episode reasons in Batch & Studio UI.
+  4. **Verification:** `backend/tests/srt_csv_upload_replace.test.js` (**3/3 PASS**), `frontend/src/utils/subtitleImportReplace.test.js` (**4/4 PASS**), `npm run check:all` (**ALL GATES PASSED in 8.78s**, **212/212** core tests, lint 0 errors, Vite build PASS), live EP58 Playwright + API verification passed.
+- **Active Environment:** Local Studio Backend (`http://localhost:5000` — restart backend `node server.js` to reload updated `series.json`/`episode-data.json` and routes), Frontend Vite Dev Server (`http://localhost:5175` — refresh `F5`).
+- **Next Steps:** Restart backend (`node server.js`), press `F5` in Studio — EP58–EP150 are already imported and ready for Step 2 voice regeneration on changed clips.
+
+### Previous Entry (2026-12-19 10:56)
+- **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-19 10:56 (UTC+7)
+- **Branch:** `fix/batch-scan-subtitle-only` (workspace code untouched — synced global RayuCode config in `C:\Users\nhastar\.rayu\`)
+- **Summary:** Synced RayuCode (`~/.rayu/`) to match Antigravity's rules, engineering workflow, skills, and MCP servers:
+  1. **Rules & Workflow (`~/.rayu/RAYU.md`, `~/.rayu/AGENTS.md`, `~/.rayu/rules/nha_profile.md`, `~/.rayurules`):** Added Antigravity-grade engineering workflow (Sync Memory first/last, Skill/Agent discovery, root-cause & minimal surgical edits, zero `.rayu_scratch/` leftover rule, evidence-based verification before PASS, PowerShell 5.1 safety).
+  2. **Skills (`~/.rayu/skills/`):** Synced 13 skills (`ffmpeg-skill`, `figcraft-fast`, `qa-pipeline`, `untangle-codebase`, `animated-component-libraries`, `frontend-design`, `impeccable`, `karpathy-guidelines`, `motion-framer`, `srt-khmer`, `superpowers`, `taste-skill`, `ui-ux-pro-max`) — verified `13/13` with `SKILL.md`.
+  3. **MCP Servers (`~/.rayu/mcp.json`, backup at `~/.rayu/backups/mcp.json.bak`):** Added `chrome-devtools-brave`, `figcraft`, `canva-connect`, `render`, `runpod`, `context7` alongside existing `node_repl`, `Roblox_Studio`, `github` (9 total, valid UTF-8 JSON verified).
+- **Active Environment:** Local branch `fix/batch-scan-subtitle-only` (unchanged); restart RayuCode CLI/session to load updated rules, skills, and MCP servers.
+- **Next Steps:** Restart `rayu` in terminal to load the new config; optionally clean up untracked `.rayu_scratch/` in repo root when ready.
+
+### Previous Entry (2026-12-19 10:18)
+- **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-19 10:18 (UTC+7)
 - **Branch:** `fix/batch-scan-subtitle-only` (LOCAL commits only — NOT pushed, NOT merged to `main`)
 - **Summary:** Updated Batch Download SRT on `fix/batch-scan-subtitle-only` to download **ONE merged Chinese-only `.zh.srt` file** (NOT `.zip`, ZERO Khmer characters) for BOTH newly scanned (`Scan Only`) episodes AND existing scripted episodes with Chinese source text:
