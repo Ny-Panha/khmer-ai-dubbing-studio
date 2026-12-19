@@ -790,7 +790,12 @@ class GeminiQuotaTracker {
     };
   }
 
-  prioritizeAvailableModels(candidateModels = [], keysList = [], now = Date.now()) {
+  /**
+   * Orders models by live availability. Default: ready Flash-Lite first (high quota).
+   * `{ liteLast: true }` (Step 1 translation): ready strong Flash first, ready Flash-Lite after
+   * them, with an optional ready `pinnedModel` kept at the very front.
+   */
+  prioritizeAvailableModels(candidateModels = [], keysList = [], now = Date.now(), { liteLast = false, pinnedModel = null } = {}) {
     const cleanList = Array.isArray(candidateModels) ? candidateModels : [];
     if (!Array.isArray(keysList) || keysList.length === 0 || cleanList.length <= 1) {
       return cleanList;
@@ -826,10 +831,12 @@ class GeminiQuotaTracker {
     }
     // High-Quota Flash-Lite models (15 RPM, 500 RPD) should always take precedence over heavy Flash models
     const isLiteModel = (id) => String(id).includes('flash-lite');
-    const sortedReady = [
-      ...ready.filter(isLiteModel),
-      ...ready.filter((id) => !isLiteModel(id)),
-    ];
+    let sortedReady = liteLast
+      ? [...ready.filter((id) => !isLiteModel(id)), ...ready.filter(isLiteModel)]
+      : [...ready.filter(isLiteModel), ...ready.filter((id) => !isLiteModel(id))];
+    if (liteLast && pinnedModel && sortedReady.includes(pinnedModel)) {
+      sortedReady = [pinnedModel, ...sortedReady.filter((id) => id !== pinnedModel)];
+    }
     return [...sortedReady, ...busyOrDegraded, ...exhaustedOrRetired];
   }
 

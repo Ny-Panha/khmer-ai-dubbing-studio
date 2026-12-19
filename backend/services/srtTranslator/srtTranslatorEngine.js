@@ -28,6 +28,7 @@ const {
 } = require('./srtSkillPromptBuilder');
 const {
   QUOTA_DAILY_EXHAUSTED_CODE,
+  STEP1_TRANSLATION_TASK,
   callAiJsonWithCascade,
   sleepWithAbort,
 } = require('./srtTranslatorAiCaller');
@@ -301,6 +302,7 @@ async function translateBatchWithSubSplit({
     prompt,
     systemInstruction,
     ...callOptions,
+    task: STEP1_TRANSLATION_TASK,
     temperature: 0.45,
     abortSignal: signal,
     onLog: (msg) => appendJobLog(job, msg),
@@ -308,6 +310,7 @@ async function translateBatchWithSubSplit({
 
   job.usedProvider = aiRes.provider;
   job.usedModel = aiRes.model;
+  const usedModels = new Set([`${aiRes.provider}/${aiRes.model}`]);
 
   const rawMap = extractTranslationMap(aiRes.data);
   const missing = [];
@@ -340,10 +343,12 @@ async function translateBatchWithSubSplit({
         prompt: retryPrompt,
         systemInstruction,
         ...callOptions,
+        task: STEP1_TRANSLATION_TASK,
         temperature: 0.35,
         abortSignal: signal,
         onLog: (msg) => appendJobLog(job, msg),
       });
+      usedModels.add(`${retryRes.provider}/${retryRes.model}`);
       const retryMap = extractTranslationMap(retryRes.data);
       for (const item of subSlice) {
         const key = String(item.index);
@@ -352,6 +357,8 @@ async function translateBatchWithSubSplit({
       }
     }
   }
+
+  return { provider: aiRes.provider, model: aiRes.model, usedModels: [...usedModels] };
 }
 
 async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions, jobDir }) {
@@ -412,10 +419,12 @@ async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions,
         prompt,
         systemInstruction,
         ...callOptions,
+        task: STEP1_TRANSLATION_TASK,
         temperature: 0.35,
         abortSignal: signal,
         onLog: (msg) => appendJobLog(job, msg),
       });
+      appendJobLog(job, `🔧 Auto-Repair batch (ឃ្លា ${idSlice[0]}-${idSlice[idSlice.length - 1]}) [${res.provider}/${res.model}]`);
       const fixedMap = extractTranslationMap(res.data);
       for (const item of repairItems) {
         const key = String(item.index);
@@ -568,7 +577,7 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
         try {
           job.stage = `2/3 កំពុងបកប្រែ Chunk ${job.completedChunks + 1}/${job.totalChunks} (ឃ្លា ${job.completedCues}/${job.totalCues})...`;
 
-          await translateBatchWithSubSplit({
+          const chunkRes = await translateBatchWithSubSplit({
             job,
             batchItems: task.items,
             srcCues,
@@ -582,7 +591,7 @@ async function runJobPipeline(job, { srcCues, secondaryCues, kmByIndex, jobDir, 
           const pct = 12 + Math.round((job.completedCues / Math.max(1, job.totalCues)) * 74);
           job.progress = Math.min(86, pct);
           job.stage = `2/3 បកប្រែបាន ${job.completedCues}/${job.totalCues} ឃ្លា (${job.completedChunks}/${job.totalChunks} chunks)`;
-          appendJobLog(job, `✓ Chunk ${task.chunkNum}/${job.totalChunks} (ឃ្លា ${rangeLabel}) រួចរាល់ [${job.usedProvider}/${job.usedModel}]`);
+          appendJobLog(job, `✓ Chunk ${task.chunkNum}/${job.totalChunks} (ឃ្លា ${rangeLabel}) រួចរាល់ [${(chunkRes?.usedModels || [`${job.usedProvider}/${job.usedModel}`]).join(', ')}]`);
           persistState();
         } catch (err) {
           if (signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {

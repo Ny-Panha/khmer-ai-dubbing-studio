@@ -15,7 +15,9 @@ const {
 const {
   DUBBING_CASCADE_MODELS,
   isUsableDubbingModel,
+  orderStep1TranslationModels,
 } = require("./geminiModelCatalog");
+const { SOURCE_NAME_WINS_RULE } = require("../utils/sourceNameRule");
 const { geminiQuotaTracker } = require("./geminiQuotaTracker");
 const {
   resolveTranslationProvider,
@@ -182,7 +184,7 @@ async function generateContentWithModelFallback(
   ai,
   primaryModel,
   buildPayload,
-  { models = DEFAULT_MODELS, logTag = "Gemini", timeoutMs = 25000 } = {}
+  { models = DEFAULT_MODELS, logTag = "Gemini", timeoutMs = 25000, liteLast = false } = {}
 ) {
   let orderedModels = [];
   const seen = new Set();
@@ -195,6 +197,14 @@ async function generateContentWithModelFallback(
   }
   if (!ai?.isOpenAI && models === DEFAULT_MODELS) {
     orderedModels = geminiQuotaTracker.prioritizeAvailableModels(orderedModels, extractAllGeminiKeys());
+  } else if (!ai?.isOpenAI && liteLast) {
+    // Step 1 translation: ready strong Flash first, ready Flash-Lite only after them (fallback).
+    orderedModels = geminiQuotaTracker.prioritizeAvailableModels(
+      orderedModels,
+      extractAllGeminiKeys(),
+      Date.now(),
+      { liteLast: true, pinnedModel: primaryModel }
+    );
   }
 
   let lastErr = null;
@@ -1791,8 +1801,17 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
 
   const resolvedTextAi = resolveTextAiClientAndModels(customApiKey, options);
   let ai = options.aiClient || null;
-  const modelToUse = resolvedTextAi.modelToUse;
-  const resolvedFallbackModels = resolvedTextAi.fallbackModels;
+  let modelToUse = resolvedTextAi.modelToUse;
+  let resolvedFallbackModels = resolvedTextAi.fallbackModels;
+  // Step 1 translation (Gemini, no explicit fallback list): strong Flash first, Flash-Lite LAST as
+  // fallback only. The explicit request model or the UI "Use First" pin (preferredModel) goes first.
+  const isStep1GeminiDefault = resolvedTextAi.providerUsed !== 'openai' && !options.fallbackModels;
+  if (isStep1GeminiDefault) {
+    const reqModel = String(options.modelName || '').trim();
+    const pin = isUsableDubbingModel(reqModel) ? reqModel : geminiQuotaTracker.getPreferredPrimaryModel(null);
+    resolvedFallbackModels = orderStep1TranslationModels(pin);
+    modelToUse = resolvedFallbackModels[0];
+  }
 
   const BATCH_SIZE = Number.isInteger(options.batchSize) && options.batchSize > 0 ? options.batchSize : 25;
   const effectiveSeriesGlossary = {
@@ -1916,6 +1935,8 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
     const batchPrompt = `${isCompact ? COMPACT_DUBBING_PROMPT_HEADER : `You are an expert Chinese-to-Khmer movie dubbing and subtitle translator. Translate the following Chinese dialogue into natural spoken Khmer.\n\n${EXPRESSIVE_KHMER_DUBBING_RULES}`}
 ${glossaryCharacterBlock}
 ${episodeRelCtx.promptSummary ? `\n${episodeRelCtx.promptSummary}\n` : ""}
+${SOURCE_NAME_WINS_RULE}
+
 ${KHMER_PRONOUN_MATRIX_RULES}
 
 ${KHMER_SEMANTIC_FIDELITY_RULES}
@@ -1937,7 +1958,7 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
 ]`;
 
     try {
-      const { response: res } = await generateContentWithModelFallback(
+      const { response: res, modelUsed } = await generateContentWithModelFallback(
         ai,
         modelToUse,
         () => ({
@@ -1952,8 +1973,10 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
           models: resolvedFallbackModels,
           logTag: "retranslateBatchDialogues",
           timeoutMs: options.timeoutMs ?? 45000,
+          liteLast: isStep1GeminiDefault,
         }
       );
+      console.log(`[Step1 Translate] batch ${Math.floor(i / BATCH_SIZE) + 1} translated by model: ${modelUsed}`);
 
       const rawText = typeof res?.text === "function" ? res.text() : (res?.text || "");
       const parsed = safeParseOrRepairJson(rawText);
@@ -2014,6 +2037,7 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
 
 ## STRICT CORRECTION REQUIRED
 Your previous translation failed a quality check (empty, placeholder, incorrect idiom, malformed numeric fragment, or forbidden script). Re-translate from the original source, preserving all meaning in natural compact spoken Khmer.
+${SOURCE_NAME_WINS_RULE}
 You MUST rewrite EVERY cue below in natural Khmer script (Unicode U+1780–U+17FF + punctuation/digits), allowing ONLY whitelisted English Brand/Tech terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) and capitalized Spaced Hanyu Pinyin character names (e.g. Lin Feng, Zhang Jingjing).
 - Translate honorifics/titles into Khmer (e.g. 林总 -> លោកប្រធាន Lin, 地下停车场 -> ចំណតឡានក្រោមដី).
 - ZERO Chinese characters, ZERO Thai/Lao characters, ZERO general English sentences, ZERO Romanized Khmer (e.g. soursdey, Koman).
@@ -2044,6 +2068,7 @@ Return ONLY a JSON Array with the exact same ${rescueLines.length} item(s), pres
             models: resolvedFallbackModels,
             logTag: "retranslateBatchDialogues:khmerRescue",
             timeoutMs: options.timeoutMs ?? 45000,
+            liteLast: isStep1GeminiDefault,
           }
         );
 
