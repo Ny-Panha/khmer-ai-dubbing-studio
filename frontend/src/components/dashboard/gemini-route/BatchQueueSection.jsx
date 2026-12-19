@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Loader2, PauseCircle } from 'lucide-react';
+import { Loader2, PauseCircle, CheckCircle2, AlertCircle, RotateCcw, X, Download } from 'lucide-react';
 import BatchEpisodeCard from '../BatchEpisodeCard';
 import BatchStageFocusBar from '../BatchStageFocusBar';
 import BatchConcurrencySelector from './BatchConcurrencySelector';
+import { getEpisodeScanOnlyInfo } from '../geminiRouteHelpers';
 import {
   DEFAULT_STEP_CONCURRENCIES,
   VOICE_BATCH_EPISODE_CONCURRENCY,
@@ -23,6 +24,7 @@ export default function BatchQueueSection({
   ttsRunner,
   demucsPipeline,
   genderScan,
+  scanSubtitleOnly = null,
   openStudioDialog,
   onSwitchEpisode,
   onTabChange,
@@ -274,6 +276,54 @@ export default function BatchQueueSection({
           )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          {scanSubtitleOnly && (() => {
+            const readyCount = Number(scanSubtitleOnly.readySelectedCount ?? scanSubtitleOnly.selectedReadyCount ?? 0);
+            const isDownloadingAll = Boolean(scanSubtitleOnly.isDownloadingAll ?? scanSubtitleOnly.isDownloadingZip);
+            const downloadDisabled = readyCount === 0 || isDownloadingAll;
+            return (
+              <button
+                type="button"
+                data-testid="top-btn-download-all-chinese-srt"
+                disabled={downloadDisabled}
+                onClick={() => (scanSubtitleOnly.downloadAllChineseSrt || scanSubtitleOnly.downloadAllScanSrtZip)?.()}
+                style={{
+                  height: 28,
+                  padding: '0 11px',
+                  borderRadius: 'var(--radius-xs)',
+                  background: downloadDisabled
+                    ? 'var(--bg-secondary-panel)'
+                    : 'linear-gradient(135deg, rgba(16, 185, 129, 0.28) 0%, rgba(5, 150, 105, 0.26) 100%)',
+                  border: downloadDisabled
+                    ? '1px solid var(--border-subtle)'
+                    : '1px solid rgba(52, 211, 153, 0.65)',
+                  color: downloadDisabled ? 'var(--text-dim)' : '#6EE7B7',
+                  fontSize: '11.5px',
+                  fontWeight: 700,
+                  cursor: downloadDisabled ? 'not-allowed' : 'pointer',
+                  opacity: downloadDisabled ? 0.5 : 1,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  whiteSpace: 'nowrap',
+                  transition: 'var(--transition-fast)',
+                }}
+                title={
+                  readyCount === 0
+                    ? 'មិនទាន់មានភាគដែលបានជ្រើសណាមាន Subtitle ចិន (.zh.srt) រួចរាល់ទេ'
+                    : `ទាញយក File Subtitle ចិនតែមួយ (.zh.srt) រួមបញ្ចូល ${readyCount} ភាគដែលបានជ្រើស (តែភាសាចិនប៉ុណ្ណោះ គ្មានភាសាខ្មែរ)`
+                }
+              >
+                {isDownloadingAll ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                <span>
+                  {isDownloadingAll
+                    ? 'កំពុងបង្កើត .zh.srt...'
+                    : (readyCount > 0
+                      ? `ទាញយក SRT ចិនទាំងអស់ (Download Chinese SRT) (${readyCount})`
+                      : 'ទាញយក SRT ចិនទាំងអស់ (Download Chinese SRT)')}
+                </span>
+              </button>
+            );
+          })()}
           <BatchConcurrencySelector
             cardStageView={cardStageView}
             stepConcurrencies={effectiveStepConcurrencies}
@@ -309,6 +359,7 @@ export default function BatchQueueSection({
         onExitStageFocus={handleExitStageFocus}
         openStudioDialog={openStudioDialog}
         genderScan={genderScan}
+        scanSubtitleOnly={scanSubtitleOnly}
       />
 
       {activeSeriesRepairJobs.length > 0 && (
@@ -342,6 +393,112 @@ export default function BatchQueueSection({
       <DismissibleNotificationBanner variant="info" message={batchFields.batchInfo} onDismiss={() => batchSetters.setBatchInfo(null)} />
       <DismissibleNotificationBanner variant="success" message={batchFields.batchSuccess} onDismiss={() => batchSetters.setBatchSuccess(null)} />
       <DismissibleNotificationBanner variant="error" message={batchFields.batchError} onDismiss={() => batchSetters.setBatchError(null)} />
+
+      {(scanSubtitleOnly?.downloadReport || scanSubtitleOnly?.zipReport) && (() => {
+        const report = scanSubtitleOnly.downloadReport || scanSubtitleOnly.zipReport;
+        return (
+          <div
+            role="status"
+            data-testid="scan-srt-download-report-banner"
+            style={{
+              marginBottom: 12,
+              padding: '9px 14px',
+              borderRadius: 'var(--radius-sm)',
+              background: 'rgba(16, 185, 129, 0.14)',
+              border: '1px solid rgba(52, 211, 153, 0.45)',
+              color: '#6EE7B7',
+              fontSize: 'var(--text-sm)',
+              fontWeight: 600,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+              <CheckCircle2 size={15} color="#34D399" />
+              <span>
+                ទាញយក {report.fileName || 'all_episodes_zh.srt'} រួចរាល់៖ រួមបញ្ចូល {report.includedCount} ភាគ, រំលង {report.skippedCount} ភាគ
+                {report.totalCues > 0 ? ` · ${report.totalCues} ឃ្លា` : ''}
+                {report.skippedCount > 0 && Array.isArray(report.skippedEpisodes) && report.skippedEpisodes.length > 0
+                  ? ` (រំលង EP: ${report.skippedEpisodes.map((n) => `EP${String(n).padStart(3, '0')}`).join(', ')})`
+                  : ''}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => (scanSubtitleOnly.dismissDownloadReport || scanSubtitleOnly.dismissZipReport)?.()}
+              style={{ background: 'none', border: 'none', color: '#6EE7B7', cursor: 'pointer', padding: 2 }}
+              title="បិទ"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        );
+      })()}
+
+      {(scanSubtitleOnly?.downloadError || scanSubtitleOnly?.zipError) && (() => {
+        const errMsg = scanSubtitleOnly.downloadError || scanSubtitleOnly.zipError;
+        const isDownloadingAll = Boolean(scanSubtitleOnly.isDownloadingAll ?? scanSubtitleOnly.isDownloadingZip);
+        return (
+          <div
+            role="alert"
+            data-testid="scan-srt-download-error-banner"
+            style={{
+              marginBottom: 12,
+              padding: '9px 14px',
+              borderRadius: 'var(--radius-sm)',
+              background: 'rgba(239, 68, 68, 0.14)',
+              border: '1px solid rgba(239, 68, 68, 0.35)',
+              color: '#FCA5A5',
+              fontSize: 'var(--text-sm)',
+              fontWeight: 600,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+              <AlertCircle size={15} />
+              <span>{errMsg}</span>
+            </span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                data-testid="btn-retry-download-chinese-srt"
+                disabled={isDownloadingAll}
+                onClick={() => (scanSubtitleOnly.downloadAllChineseSrt || scanSubtitleOnly.downloadAllScanSrtZip)?.()}
+                style={{
+                  height: 24,
+                  padding: '0 8px',
+                  borderRadius: 5,
+                  background: 'rgba(239, 68, 68, 0.2)',
+                  border: '1px solid rgba(248, 113, 113, 0.5)',
+                  color: '#FECACA',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  cursor: isDownloadingAll ? 'not-allowed' : 'pointer',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                }}
+              >
+                <RotateCcw size={11} />
+                <span>Retry</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => (scanSubtitleOnly.dismissDownloadError || scanSubtitleOnly.dismissZipError)?.()}
+                style={{ background: 'none', border: 'none', color: '#FCA5A5', cursor: 'pointer', padding: 2 }}
+                title="បិទ"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        );
+      })()}
 
       <div>
         {episodes.length === 0 || visibleEpisodeEntries.length === 0 ? (
@@ -416,6 +573,11 @@ export default function BatchQueueSection({
                 onTranslateOcrEpisode={translateRepair.handleTranslateOcrEpisode}
                 translatingOcrEpId={translateRepair.translatingOcrEpId}
                 isImportingSubtitles={translateRepair.isImportingSubtitles}
+                scanOnlyInfo={getEpisodeScanOnlyInfo(ep, scanSubtitleOnly?.completedByEpId?.[ep.id])}
+                isScanOnlyActive={Boolean(scanSubtitleOnly?.isScanning && scanSubtitleOnly?.currentEpId === ep.id)}
+                scanOnlyError={scanSubtitleOnly?.errorsByEpId?.[ep.id] || null}
+                isDownloadingScanSrt={Boolean(scanSubtitleOnly?.downloadingEpId === ep.id)}
+                onDownloadScanSrt={scanSubtitleOnly?.downloadEpisodeScanSrt || null}
                 onSwitchEpisode={onSwitchEpisode}
                 onTabChange={onTabChange}
                 onRefreshSeries={onRefreshSeries}

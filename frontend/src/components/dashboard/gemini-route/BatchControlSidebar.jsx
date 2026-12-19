@@ -117,6 +117,7 @@ export default function BatchControlSidebar({
         isImportingSubtitles={translateRepair.isImportingSubtitles}
         importSuccess={translateRepair.importSuccess}
         importErrors={translateRepair.importErrors}
+        subtitleImportReport={translateRepair.subtitleImportReport}
         handleImportBatchSubtitleFile={translateRepair.handleImportBatchSubtitleFile}
         handleImportFullSrtSplit={translateRepair.handleImportFullSrtSplit}
       />

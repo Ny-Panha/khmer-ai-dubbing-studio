@@ -6,6 +6,7 @@ import {
 } from './timestampUtils.js';
 import { isGapClip, resolveVoiceSegmentBounds } from './timelineOps.js';
 import { stripBlockedGrandparentPronounMeta } from './pronounUtils.js';
+import { resolveCanonicalKhmerText } from './subtitleImportReplace.js';
 export { doesClipMatchSegment } from './timelineOps.js';
 
 /**
@@ -755,7 +756,14 @@ export function sanitizeScriptData(scriptData) {
     .filter((seg) => seg && typeof seg === 'object')
     .map((seg, idx) => {
       const cn = (seg.chineseText || seg.originalChineseText || seg.originalText || seg.original || seg.chinese || '').trim();
+      const km = resolveCanonicalKhmerText(seg);
       const cleanSeg = stripBlockedGrandparentPronounMeta(seg);
+      const hasAnyKhmerField =
+        cleanSeg.khmer !== undefined ||
+        cleanSeg.khmerText !== undefined ||
+        cleanSeg.khmerTranslatedText !== undefined ||
+        cleanSeg.textKh !== undefined ||
+        cleanSeg.khmer_dialogue !== undefined;
       return {
         ...cleanSeg,
         id: cleanSeg.id ?? cleanSeg.segmentId ?? idx + 1,
@@ -764,6 +772,12 @@ export function sanitizeScriptData(scriptData) {
         originalChineseText: cn,
         originalText: cn,
         original: cn,
+        ...(hasAnyKhmerField ? {
+          khmer: km,
+          khmerText: km,
+          khmerTranslatedText: km,
+          textKh: km,
+        } : {}),
         _uid: cleanSeg._uid || `seg_${idx + 1}_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
       };
     });

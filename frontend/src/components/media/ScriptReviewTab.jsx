@@ -8,6 +8,7 @@ import {
 import { parseTimeToSeconds } from '../../utils/timestampUtils';
 import { formatMinSec } from '../../utils/timestampUtils';
 import { cleanKhmerText } from '../../utils/khmerTextSplitter';
+import { resolveCanonicalKhmerText } from '../../utils/subtitleImportReplace';
 import {
   retranslateSegmentApi,
   startRepairBrokenJobApi,
@@ -41,6 +42,10 @@ function DebouncedScriptTextarea({ value, onChange, onBlur, placeholder, classNa
 
   React.useEffect(() => {
     if (value !== committedRef.current) {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
       setLocalVal(value || '');
       latestValRef.current = value || '';
       committedRef.current = value || '';
@@ -543,7 +548,7 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
       {/* Khmer Translation Textarea */}
       <DebouncedScriptTextarea
         rows={2}
-        value={seg.khmerTranslatedText || seg.khmer || seg.khmerText || ''}
+        value={resolveCanonicalKhmerText(seg)}
         onChange={(val) => handleSegmentChange(idx, 'khmer', val)}
         onBlur={(e) => handleSegmentBlur && handleSegmentBlur(idx, e.target.value)}
         placeholder="វាយអត្ថបទបកប្រែភាសាខ្មែរ..."

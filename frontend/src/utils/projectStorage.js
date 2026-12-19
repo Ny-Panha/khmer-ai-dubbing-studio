@@ -1982,6 +1982,103 @@ export function syncSeriesToBackend(series, changedEpisode = null) {
   }, 300);
 }
 
+/**
+ * Cancel any queued debounced backend `/sync` writes and sessionStorage/localStorage pending
+ * timeline recovery entries for a series (or specific episodes) so an explicit server-side
+ * SRT/CSV import replacement can never be overwritten by a stale debounced auto-save.
+ */
+export function cancelPendingSeriesSync(seriesId, episodeIds = null) {
+  if (!seriesId) return;
+  const sid = String(seriesId);
+  const targetEpSet = Array.isArray(episodeIds) && episodeIds.length > 0
+    ? new Set(episodeIds.map((id) => String(id)))
+    : null;
+
+  const entry = pendingSeriesSyncState.get(sid);
+  if (entry) {
+    if (!targetEpSet) {
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      for (const saved of entry.changedEpisodes.values()) {
+        if (saved?.key) {
+          try { sessionStorage.removeItem(saved.key); } catch (_) {}
+        }
+      }
+      entry.changedEpisodes.clear();
+      entry.latestSeries = null;
+      if (!entry.inFlight) {
+        pendingSeriesSyncState.delete(sid);
+      }
+    } else {
+      for (const [epId, saved] of Array.from(entry.changedEpisodes.entries())) {
+        if (targetEpSet.has(String(epId))) {
+          if (saved?.key) {
+            try { sessionStorage.removeItem(saved.key); } catch (_) {}
+          }
+          entry.changedEpisodes.delete(epId);
+        }
+      }
+      if (entry.latestSeries && Array.isArray(entry.latestSeries.episodes)) {
+        entry.latestSeries = {
+          ...entry.latestSeries,
+          episodes: entry.latestSeries.episodes.filter((ep) => !targetEpSet.has(String(ep?.id ?? ''))),
+        };
+        if (entry.latestSeries.episodes.length === 0) {
+          if (entry.timer) {
+            clearTimeout(entry.timer);
+            entry.timer = null;
+          }
+          entry.latestSeries = null;
+          if (!entry.inFlight) {
+            pendingSeriesSyncState.delete(sid);
+          }
+        }
+      }
+    }
+  }
+
+  // Also purge any sessionStorage pending episode sync keys for this series/episode scope
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const key = sessionStorage.key(i);
+        if (!key || !key.startsWith(pendingEpisodePrefix)) continue;
+        try {
+          const parsedKey = JSON.parse(key.slice(pendingEpisodePrefix.length));
+          if (Array.isArray(parsedKey) && String(parsedKey[0]) === sid) {
+            if (!targetEpSet || targetEpSet.has(String(parsedKey[1] ?? ''))) {
+              sessionStorage.removeItem(key);
+            }
+          }
+        } catch (_) {}
+      }
+    }
+  } catch (_) {}
+
+  // Also clear pending local timeline writes for the affected episode(s)
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const pendingRaw = localStorage.getItem(PENDING_TIMELINE_WRITES_KEY);
+      if (pendingRaw) {
+        const pending = JSON.parse(pendingRaw);
+        let changed = false;
+        for (const [k, rec] of Object.entries(pending)) {
+          if (String(rec?.seriesId || '') !== sid) continue;
+          if (!targetEpSet || targetEpSet.has(String(rec?.episodeId || ''))) {
+            delete pending[k];
+            changed = true;
+          }
+        }
+        if (changed) {
+          localStorage.setItem(PENDING_TIMELINE_WRITES_KEY, JSON.stringify(pending));
+        }
+      }
+    }
+  } catch (_) {}
+}
+
 function getLocalSegmentIdentityKeys(segment) {
   if (!segment || typeof segment !== 'object') return [];
   const keys = [];

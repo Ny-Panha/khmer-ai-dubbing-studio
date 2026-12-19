@@ -283,6 +283,12 @@ async function mergeSingleEpisodeForSync(incEp, diskEp, projectsDir, seriesId = 
   );
   const timelineFields = resolveMergedTimelineFields(incEp, diskEp);
 
+  const incScanAt = Number(incEp?.scanOnlySrt?.scannedAt || 0);
+  const diskScanAt = Number(diskEp?.scanOnlySrt?.scannedAt || 0);
+  const resolvedScanOnlySrt = (incEp?.scanOnlySrt && !incEp.isSummary && incScanAt >= diskScanAt)
+    ? incEp.scanOnlySrt
+    : (diskEp?.scanOnlySrt || incEp?.scanOnlySrt || undefined);
+
   const merged = {
     ...diskEp,
     ...incEp,
@@ -290,6 +296,7 @@ async function mergeSingleEpisodeForSync(incEp, diskEp, projectsDir, seriesId = 
     ...timelineFields,
     ...audioAndStatus,
     scriptData: resolvedScriptData,
+    ...(resolvedScanOnlySrt ? { scanOnlySrt: resolvedScanOnlySrt } : {}),
     generationMode: incEp.generationMode || diskEp.generationMode,
     bgmAudioUrl: resolveEpisodeAudioField(incEp.bgmAudioUrl, diskEp.bgmAudioUrl, diskEp.id, false, seriesId),
     cleanBgmPath: resolveEpisodeAudioField(incEp.cleanBgmPath, diskEp.cleanBgmPath, diskEp.id, false, seriesId),

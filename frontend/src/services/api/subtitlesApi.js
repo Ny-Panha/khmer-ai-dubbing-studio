@@ -71,6 +71,7 @@ export async function importSubtitlesApi({
   skipTranslation = false,
   subtitleLanguage = 'auto',
   translationProvider = 'auto',
+  genderCsvContent = null,
 }) {
   const res = await fetch('/api/dubbing/import-subtitles', {
     method: 'POST',
@@ -88,6 +89,7 @@ export async function importSubtitlesApi({
       skipTranslation,
       subtitleLanguage,
       translationProvider,
+      ...(genderCsvContent ? { genderCsvContent } : {}),
     }),
   });
   return await parseResponseJson(res, 'Failed to import subtitles');
@@ -103,6 +105,7 @@ export async function importFullSrtSplitApi({
   defaultGender = 'male',
   importMode = 'auto',
   subtitleLanguage = 'auto',
+  genderCsvContent = null,
 }) {
   const res = await fetch('/api/dubbing/import-full-srt-split', {
     method: 'POST',
@@ -114,6 +117,7 @@ export async function importFullSrtSplitApi({
       defaultGender,
       importMode,
       subtitleLanguage,
+      ...(genderCsvContent ? { genderCsvContent } : {}),
     }),
   });
   return await parseResponseJson(res, 'Failed to split and import full SRT');
@@ -129,6 +133,7 @@ export async function importGenderCsvApi({
   episodeIds = null,
   defaultGender = 'male',
   autoExpandFullCsv = true,
+  srtContent = null,
 }) {
   const res = await fetch('/api/dubbing/import-gender-csv', {
     method: 'POST',
@@ -139,6 +144,7 @@ export async function importGenderCsvApi({
       episodeIds,
       defaultGender,
       autoExpandFullCsv,
+      ...(srtContent ? { srtContent } : {}),
     }),
   });
   return await parseResponseJson(res, 'Failed to import gender CSV');
@@ -197,4 +203,154 @@ export async function applyBridgeScriptApi({
   });
   return await parseResponseJson(res, 'Failed to apply ChatGPT Bridge script');
 }
+
+/**
+ * Parse a download filename from an HTTP Content-Disposition header.
+ * Supports RFC 5987 (`filename*=UTF-8''...`) and quoted/unquoted `filename=...`.
+ */
+export function parseContentDispositionFilename(contentDisposition, fallbackName = 'all_episodes_zh.srt') {
+  if (!contentDisposition || typeof contentDisposition !== 'string') {
+    return fallbackName;
+  }
+  const utf8Match = contentDisposition.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+  if (utf8Match && utf8Match[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ''));
+      const clean = decoded.replace(/[/\\]+/g, '_').trim();
+      if (clean) return clean;
+    } catch (_) {
+      // fall through to standard filename=
+    }
+  }
+  const stdMatch = contentDisposition.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\r\n]+)/i);
+  const raw = (stdMatch && (stdMatch[1] || stdMatch[2])) || '';
+  const clean = raw.trim().replace(/^["']|["']$/g, '').replace(/[/\\]+/g, '_').trim();
+  return clean || fallbackName;
+}
+
+function triggerBrowserBlobDownload(blob, fileName) {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => {
+    try { URL.revokeObjectURL(url); } catch (_) {}
+  }, 1500);
+}
+
+/**
+ * Scan Subtitle Only (Chinese OCR/SRT extraction with ZERO translation API calls).
+ */
+export async function scanEpisodeSubtitleOnlyApi({
+  seriesId,
+  episodeId,
+  pipelineMode = 'fast_ocr',
+  ocrZone = null,
+  signal,
+} = {}) {
+  const payload = { pipelineMode };
+  if (ocrZone) payload.ocrZone = ocrZone;
+  const res = await fetch(
+    `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/scan-subtitle-only`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  return await parseResponseJson(res, 'Failed to scan episode subtitles');
+}
+
+/**
+ * Download a single episode's Scan Subtitle Only Chinese SRT (`EP001.zh.srt`).
+ */
+export async function downloadEpisodeScanSrtApi({
+  seriesId,
+  episodeId,
+  fallbackFileName = 'episode.zh.srt',
+  signal,
+} = {}) {
+  const res = await fetch(
+    `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(episodeId)}/scan-srt`,
+    {
+      method: 'GET',
+      cache: 'no-store',
+      signal,
+    }
+  );
+  if (!res.ok) {
+    await parseResponseJson(res, 'Failed to download scanned SRT');
+  }
+  notifyBackendOnline();
+  const fileName = parseContentDispositionFilename(res.headers.get('Content-Disposition'), fallbackFileName);
+  const blob = await res.blob();
+  triggerBrowserBlobDownload(blob, fileName);
+  return {
+    success: true,
+    fileName,
+    size: blob.size,
+  };
+}
+
+/**
+ * Download ONE merged Chinese-only `.zh.srt` file across all selected episodes.
+ */
+export async function downloadAllChineseSrtApi({
+  seriesId,
+  episodeIds = [],
+  projectName = '',
+  signal,
+} = {}) {
+  const payload = { episodeIds };
+  if (projectName) payload.projectName = projectName;
+  const res = await fetch(
+    `/api/series/${encodeURIComponent(seriesId)}/download-scan-srt`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) {
+    await parseResponseJson(res, 'Failed to download Chinese SRT');
+  }
+  notifyBackendOnline();
+  const safeProject = String(projectName || '').replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '');
+  const fallbackName = safeProject ? `${safeProject}_all_zh.srt` : 'all_episodes_zh.srt';
+  const fileName = parseContentDispositionFilename(res.headers.get('Content-Disposition'), fallbackName);
+  const includedCount = Number(res.headers.get('X-SRT-Included-Count') || 0);
+  const skippedCount = Number(res.headers.get('X-SRT-Skipped-Count') || 0);
+  const totalCues = Number(res.headers.get('X-SRT-Total-Cues') || 0);
+  let skippedEpisodes = [];
+  const skippedRaw = res.headers.get('X-SRT-Skipped-Episodes');
+  if (skippedRaw) {
+    try {
+      const parsed = JSON.parse(decodeURIComponent(skippedRaw));
+      if (Array.isArray(parsed)) skippedEpisodes = parsed;
+    } catch (_) {
+      skippedEpisodes = [];
+    }
+  }
+  const blob = await res.blob();
+  triggerBrowserBlobDownload(blob, fileName);
+  return {
+    success: true,
+    fileName,
+    includedCount,
+    skippedCount,
+    totalCues,
+    skippedEpisodes,
+    size: blob.size,
+  };
+}
+
+export const downloadAllScanSrtZipApi = downloadAllChineseSrtApi;
 

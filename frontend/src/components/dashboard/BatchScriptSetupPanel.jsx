@@ -7,6 +7,7 @@ import {
   GENRE_OPTIONS,
   SMART_PROMPT_CHIPS,
 } from '../../utils/dramaGenrePresets';
+import { summarizeUnmatchedReasons } from '../../utils/subtitleImportReplace';
 
 function BatchScriptSetupPanel({
   dramaGenre,
@@ -39,6 +40,7 @@ function BatchScriptSetupPanel({
   isImportingSubtitles,
   importSuccess,
   importErrors,
+  subtitleImportReport = null,
   handleImportBatchSubtitleFile,
   handleImportFullSrtSplit,
 }) {
@@ -437,9 +439,34 @@ function BatchScriptSetupPanel({
               </>
             )}
             {importSuccess && (
-              <span style={{ color: '#34D399', fontSize: '0.68rem', fontWeight: 700 }}>
+              <span data-testid="batch-subtitle-import-success" style={{ color: '#34D399', fontSize: '0.68rem', fontWeight: 700 }}>
                 ✓ {importSuccess}
               </span>
+            )}
+            {subtitleImportReport && subtitleImportReport.unmatchedEpisodesCount > 0 && (
+              <div
+                data-testid="batch-subtitle-unmatched-summary"
+                style={{
+                  width: '100%',
+                  marginTop: 4,
+                  padding: '5px 8px',
+                  borderRadius: 6,
+                  background: 'rgba(245, 158, 11, 0.12)',
+                  border: '1px solid rgba(245, 158, 11, 0.35)',
+                  color: '#FDE68A',
+                  fontSize: '0.66rem',
+                  lineHeight: 1.4,
+                }}
+              >
+                <div style={{ fontWeight: 700 }}>
+                  ⚠️ មិនត្រូវគ្នា {subtitleImportReport.unmatchedEpisodesCount}/{subtitleImportReport.totalEpisodes} ភាគ:
+                </div>
+                {summarizeUnmatchedReasons(subtitleImportReport.unmatchedEpisodes).slice(0, 3).map((grp, idx) => (
+                  <div key={idx} style={{ color: '#FEF3C7' }}>
+                    • {grp.count} ភាគ ({grp.sampleLabels.join(', ')}{grp.count > grp.sampleLabels.length ? ', ...' : ''}): {grp.reason}
+                  </div>
+                ))}
+              </div>
             )}
             {importErrors.length > 0 && (
               <span style={{ color: '#F87171', fontSize: '0.68rem', fontWeight: 700 }}>

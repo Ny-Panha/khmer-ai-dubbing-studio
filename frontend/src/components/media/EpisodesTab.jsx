@@ -5,6 +5,8 @@ import {
   ChevronDown, ChevronRight, FileText
 } from 'lucide-react';
 import { splitVideoEpisodesApi, importFullSrtSplitApi } from '../../services/api';
+import { cancelPendingSeriesSync } from '../../utils/projectStorage';
+import { normalizeImportReportSummary, buildHonestImportBannerMessage } from '../../utils/subtitleImportReplace';
 import { formatTimecode } from '../../utils/timestampUtils';
 import { isCorruptedOrMojibakeTitle } from '../../utils/projectStorage';
 import { DubbingStepButton } from '../../features/dubbing-runner';
@@ -246,12 +248,17 @@ export default function EpisodesTab({
         seriesId: targetSeriesId,
         importMode: 'auto',
       });
+      cancelPendingSeriesSync(targetSeriesId);
       if (typeof onRefreshSeries === 'function') {
         try { await onRefreshSeries({ force: true }); } catch (refreshErr) { console.warn('[EpisodesTab] refresh after full SRT split failed:', refreshErr); }
       }
+      const report = normalizeImportReportSummary(res, (activeSeries?.episodes || []).length);
+      const noticeText = report.unmatchedEpisodesCount > 0
+        ? buildHonestImportBannerMessage(report, 'full_srt')
+        : (res?.message || buildHonestImportBannerMessage(report, 'full_srt'));
       setSplitNotice({
         type: 'success',
-        text: `✅ ${res?.message || `កាត់ & Import Full .SRT ចូល ${res?.updatedCount || 0} ភាគជោគជ័យ!`}`,
+        text: `✅ ${noticeText}`,
       });
     } catch (err) {
       console.error('[EpisodesTab] Full SRT split failed:', err);

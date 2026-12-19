@@ -78,7 +78,15 @@ app.use(cors({
     }
     return callback(null, false);
   },
-  exposedHeaders: ["ETag", "Retry-After"],
+  exposedHeaders: [
+    "ETag",
+    "Retry-After",
+    "Content-Disposition",
+    "X-SRT-Included-Count",
+    "X-SRT-Skipped-Count",
+    "X-SRT-Total-Cues",
+    "X-SRT-Skipped-Episodes",
+  ],
   maxAge: 86400,
 }));
 const HIGH_PAYLOAD_ROUTE_PREFIXES = [

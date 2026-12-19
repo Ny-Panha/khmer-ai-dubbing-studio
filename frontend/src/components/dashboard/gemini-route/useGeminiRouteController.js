@@ -11,6 +11,7 @@ import { useBatchTtsRunner } from './useBatchTtsRunner';
 import { useBatchDemucsRunner } from './useBatchDemucsRunner';
 import { useBatchPipelineActions } from './useBatchPipelineActions';
 import { useBatchGenderScan } from './useBatchGenderScan';
+import { useBatchScanSubtitleOnly } from '../../../features/gemini-route/hooks/useBatchScanSubtitleOnly';
 
 const EMPTY_VOICE_SETTINGS = {};
 const EMPTY_JOBS = [];
@@ -144,6 +145,16 @@ export function useGeminiRouteController(props) {
     refreshSeriesIfOriginActive,
   });
 
+  const scanSubtitleOnly = useBatchScanSubtitleOnly({
+    episodes,
+    activeSeries,
+    currentSeriesId,
+    selectedTargetEpisodes: queueView.selectedTargetEpisodes,
+    pipelineMode: setup.pipelineMode === 'standard' ? 'standard' : 'fast_ocr',
+    onRefreshEpisode: refreshEpisodeIfOriginActive,
+    onRefreshSeries: refreshSeriesIfOriginActive,
+  });
+
   return {
     episodes,
     currentSeriesId,
@@ -158,6 +169,7 @@ export function useGeminiRouteController(props) {
     ttsRunner,
     demucsPipeline: { ...demucsRunner, ...pipelineActions },
     genderScan,
+    scanSubtitleOnly,
     keysHealth,
     quotaNowMs,
     poolTotalKeys,
