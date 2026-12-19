@@ -441,6 +441,9 @@ async function generateSegmentTTS({
       if (shouldSkipNonSpeechTts(seg)) {
         results[idx] = markNonSpeechSkipped(seg);
         skippedNonSpeechCount++;
+        if (typeof onSegmentCompleted === 'function') {
+          onSegmentCompleted(results[idx], idx, reusedCount + generatedCount + skippedNonSpeechCount);
+        }
         continue;
       }
       const rawKhmer = cleanKhmerDialogueText(String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || ''));
@@ -600,7 +603,7 @@ async function generateSegmentTTS({
           results[idx] = seg;
 
           if (typeof onSegmentCompleted === 'function') {
-            onSegmentCompleted(seg, idx, reusedCount + generatedCount);
+            onSegmentCompleted(seg, idx, reusedCount + generatedCount + skippedNonSpeechCount);
           }
           continue;
         }
@@ -668,7 +671,7 @@ async function generateSegmentTTS({
           }
 
           if (typeof onSegmentCompleted === 'function') {
-            onSegmentCompleted(seg, idx, reusedCount + generatedCount);
+            onSegmentCompleted(seg, idx, reusedCount + generatedCount + skippedNonSpeechCount);
           }
           continue;
         }
@@ -736,7 +739,7 @@ async function generateSegmentTTS({
               }
 
               if (typeof onSegmentCompleted === 'function') {
-                onSegmentCompleted(seg, idx, reusedCount + generatedCount);
+                onSegmentCompleted(seg, idx, reusedCount + generatedCount + skippedNonSpeechCount);
               }
               continue;
             }
@@ -851,7 +854,7 @@ async function generateSegmentTTS({
         }
 
         if (typeof onSegmentCompleted === 'function') {
-          onSegmentCompleted(seg, idx, reusedCount + generatedCount);
+          onSegmentCompleted(seg, idx, reusedCount + generatedCount + skippedNonSpeechCount);
         }
       } catch (ttsErr) {
         failedCount++;

@@ -24,6 +24,7 @@ import { isBlockedGrandparentPronounMeta } from './pronounUtils.js';
  * @property {string|null} audioPath
  * @property {boolean} muted
  * @property {boolean} skipTts
+ * @property {boolean} keepOriginal
  * @property {boolean} audioOutdated
  * @property {number} trackRow
  */
@@ -156,6 +157,7 @@ export function isSegmentSkipTts(seg) {
     seg && (
       seg.skipTts === true ||
       seg.skipTTS === true ||
+      seg.keepOriginal === true ||
       seg.ttsStatus === 'skipped_non_speech' ||
       seg.status === 'skipped_non_speech'
     )
@@ -344,6 +346,7 @@ export function normalizeSegment(raw = {}, index = 0, options = {}) {
   const audioUrl = raw.audioUrl || (raw.audioFile && !String(raw.audioFile).includes(':\\') ? `/uploads/${String(raw.audioFile).replace(/^[/\\]?uploads[/\\]?/i, '')}` : null);
   const muted = isSegmentMuted(raw);
   const skipTts = isSegmentSkipTts(raw);
+  const keepOriginal = raw.keepOriginal === true;
   const audioOutdated = Boolean(raw.audioOutdated || raw.ttsStatus === 'outdated');
   const trackRow = (typeof raw.trackRow === 'number' && Number.isFinite(raw.trackRow) && raw.trackRow >= 0)
     ? Math.floor(raw.trackRow)
@@ -366,6 +369,7 @@ export function normalizeSegment(raw = {}, index = 0, options = {}) {
       audioPath,
       muted,
       skipTts,
+      keepOriginal,
       audioOutdated,
       trackRow,
     };
@@ -388,6 +392,7 @@ export function normalizeSegment(raw = {}, index = 0, options = {}) {
     audioPath,
     muted,
     skipTts,
+    keepOriginal,
     audioOutdated,
     trackRow,
     khmerText: textKh,
@@ -409,7 +414,7 @@ export function normalizeSegment(raw = {}, index = 0, options = {}) {
 }
 
 /**
- * Strict 17-field canonical Segment projection.
+ * Strict canonical Segment projection.
  * @param {Object} raw
  * @param {number} [index=0]
  * @returns {CanonicalSegment}

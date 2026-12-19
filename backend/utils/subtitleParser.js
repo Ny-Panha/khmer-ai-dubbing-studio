@@ -5,6 +5,7 @@
  */
 
 const { createCanonicalSegment, parseTimeToSeconds, GENERATION_MODES } = require('../services/pipeline/pipelineTypes');
+const { getNonSpeechLabel } = require('./translationQuality');
 
 const KHMER_UNICODE_REGEX = /[\u1780-\u17FF]/;
 const KHMER_DIGIT_MAP = {
@@ -265,6 +266,8 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
 
     const tagInfo = extractLeadingGenderTag(rawJoinedText);
     const text = tagInfo.text;
+    const keepOriginal = Boolean(getNonSpeechLabel(text));
+    const cueStatus = keepOriginal ? 'skipped_non_speech' : null;
 
     if (!text) {
       warnings.push(`Block ${bIdx + 1} skipped: text line is empty.`);
@@ -288,17 +291,18 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
       rawSegments.push({
         startSec,
         endSec,
-        khmerTranslatedText: text,
-        khmerText: text,
-        khmer: text,
-        textKh: text,
+        khmerTranslatedText: keepOriginal ? '' : text,
+        khmerText: keepOriginal ? '' : text,
+        khmer: keepOriginal ? '' : text,
+        textKh: keepOriginal ? '' : text,
         originalChineseText: text, // Fallback
         chineseText: text,
         text,
         source: 'external_srt',
-        translationStatus: 'translated',
-        status: 'translated',
+        translationStatus: cueStatus || 'translated',
+        status: cueStatus || 'translated',
         detectedLanguage: 'km',
+        ...(keepOriginal ? { skipTts: true, keepOriginal: true, ttsStatus: cueStatus } : {}),
         ...genderFields,
       });
     } else {
@@ -309,9 +313,10 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
         chineseText: text,
         text,
         source: 'external_srt',
-        translationStatus: skipTranslation || importMode === 'import_only' ? 'imported' : 'review_needed',
-        status: skipTranslation || importMode === 'import_only' ? 'imported' : 'needs_translation',
+        translationStatus: cueStatus || (skipTranslation || importMode === 'import_only' ? 'imported' : 'review_needed'),
+        status: cueStatus || (skipTranslation || importMode === 'import_only' ? 'imported' : 'needs_translation'),
         detectedLanguage: 'zh',
+        ...(keepOriginal ? { skipTts: true, keepOriginal: true, ttsStatus: cueStatus } : {}),
         ...genderFields,
       });
     }

@@ -50,10 +50,10 @@
 
 | Step | ឈ្មោះជំហាន | ម៉ាស៊ីន / បច្ចេកវិទ្យា | ព័ត៌មានលម្អិត |
 |---|---|---|---|
-| **Step 1** | **1. Script ខ្មែរ** (`Full` / `Fast` / `SRT`) | Local RapidOCR + SenseVoice ASR + Gemini Pool / OpenAI GPT | គាំទ្រ **Full** (ASR + OCR + Vision), **Fast** (`fast_ocr` លឿនជាមួយ **OCR-Zone-Only fast Stage 3** កាត់តំបន់អក្សរតាម OCR Zone ដែលអ្នកគូស), **SRT Import**, **Auto Compact (`✨ ខ្លីចំអត្ថន័យ`)**, និង Repair Broken Lines |
-| **Step 2** | **2. សំឡេង AI** | 100% Local Edge-TTS (`km-KH-PisethNeural` / `km-KH-SreymomNeural`) | បង្កើតសំឡេងប្រុស/ស្រីស្វ័យប្រវត្តិលើម៉ាស៊ីនផ្ទាល់, Speaker Registry, **Voice Bank Mirror** (Shared Phrase Cache), និង **`Scan boy/girl`** (វិភាគ Pitch F0 លើ `vocals.wav` + Hybrid Context) |
+| **Step 1** | **1. Script ខ្មែរ** (`Full` / `Fast` / `SRT`) | Local RapidOCR + SenseVoice ASR + Gemini Pool / OpenAI GPT | គាំទ្រ **Full** (ASR + OCR + Vision), **Fast** (`fast_ocr` លឿនជាមួយ **OCR-Zone-Only fast Stage 3** កាត់តំបន់អក្សរតាម OCR Zone ដែលអ្នកគូស), **SRT Import**, **Auto Compact (`✨ ខ្លីចំអត្ថន័យ`)**, និង Repair Broken Lines។ សំឡេងឧទាន/សើច/យំ/ក្អកដាច់ដោយឡែករក្សាសំឡេងដើម ដោយមិនបក ឬបង្កើតអត្ថបទខ្មែរ |
+| **Step 2** | **2. សំឡេង AI** | 100% Local Edge-TTS (`km-KH-PisethNeural` / `km-KH-SreymomNeural`) | បង្កើតសំឡេងប្រុស/ស្រីស្វ័យប្រវត្តិលើម៉ាស៊ីនផ្ទាល់, Speaker Registry, **Voice Bank Mirror** (Shared Phrase Cache), និង **`Scan boy/girl`** (វិភាគ Pitch F0 លើ `vocals.wav` + Hybrid Context)។ Cues ដែលសម្គាល់ជា **សំឡេងដើម** រំលង TTS/Voice Bank និងរាប់ជាសម្រេចភ្លាមៗ |
 | **Step 3** | **3. Auto-Fit Speed** | FFmpeg `atempo` + Zero-Overlap Scheduler | រៀបចំសំឡេងកុំឱ្យជាន់គ្នា (Left-gap borrow + Right-nudge + Auto-Stretch រហូតដល់ `2.0x`) និងផ្គុំ Master Narration (`ep_X_narration_khmer.mp3`) |
-| **Step 4** | **4. Clean BGM** (`Smart` / `Full`) | 100% Local **OpenVINO GPU** (`UVR-MDX-NET-Voc_FT.onnx`) / `Demucs` / `FFmpeg Fast` / `Fight SFX` | **Smart Mode** (`selective_clean_bgm.wav`): រក្សាភ្លេង & SFX ដើម 100% ត្រង់ចន្លោះគ្មានការនិយាយ ហើយលុបសំឡេងចិនតែត្រង់ឃ្លានិយាយ។ **Full Mode** (`no_vocals_full.wav`): បំបែកសំឡេងចិនចេញពេញមួយភាគ។ Auto-activate លើ Live Preview, Proxy និង Export |
+| **Step 4** | **4. Clean BGM** (`Smart` / `Full`) | 100% Local **OpenVINO GPU** (`UVR-MDX-NET-Voc_FT.onnx`) / `Demucs` / `FFmpeg Fast` / `Fight SFX` | **Smart Mode** (`selective_clean_bgm.wav`): រក្សាភ្លេង, SFX និងចន្លោះសំឡេងដើម 100% (រួមទាំង cues សំឡេងឧទាន/សើច/យំ/ក្អក) ហើយប្រើ `no_vocals` តែក្នុងចន្លោះសន្ទនា។ **Full Mode** (`no_vocals_full.wav`): បំបែកសំឡេងចិនចេញពេញមួយភាគ។ Auto-activate លើ Live Preview, Proxy និង Export |
 
 ---
 

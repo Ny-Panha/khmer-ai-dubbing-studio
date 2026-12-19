@@ -6,6 +6,22 @@
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
 ## Last Session
+- **Tool:** Copilot SDK in VS Code
+- **Timestamp:** 2026-12-19 23:45 (UTC+7)
+- **Branch:** `fix/rayu-keep-interjections`
+- **Summary:** Preserved universal vocal-only cues as original audio across Steps 1, 2, and Smart Step 4:
+  - Step 1 recognizes standalone universal interjections and vocalizations, keeps `skipTts` / `keepOriginal`, leaves Khmer text empty, excludes these cues from translation calls, and shows the `សំឡេងដើម` badge. SRT/CSV import applies the same behavior.
+  - Step 2 skips TTS and Voice Bank for these cues; Step 9 progress counts them as immediately complete.
+  - Smart Clean BGM excludes them from speech intervals and now copies original audio unchanged if there are no speech intervals. Full mode is unchanged.
+- **Manual acceptance checklist (requires an episode containing these source cues; not run):**
+  1. Import/run Step 1 with `Whoa`, `Ah`, `Ooo`, `Hmm`, laughter, and normal dialogue; confirm sound cues show `សំឡេងដើម`, have no Khmer text, and normal dialogue remains translatable.
+  2. Run Step 2; confirm sound cues count complete without Edge-TTS calls or Voice Bank entries, while normal dialogue generates Khmer voice.
+  3. Run Smart Step 4; listen at each sound cue in preview and export and confirm original vocal is clear; confirm normal dialogue is cleaned and dubbed.
+  4. Repeat Step 4 in Full mode and confirm its behavior is unchanged.
+- **Automated verification:** `npm run check:all` **PASS** (6 gates, 213/213 core tests); standalone `npm run build` **PASS**; focused interjection/Smart BGM/TTS/schema suites **30/30 PASS**; expressive translation suite **5/5 PASS**; `git diff --check` **PASS**.
+- **Acceptance status:** **PARTIAL** — automated checks pass, but the episode-based preview/export listening checklist above still needs a manual real-episode run.
+- **Active Environment:** Local branch `fix/rayu-keep-interjections`; no files under `telegram_vip_bot/` changed.
+
 - **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-19 13:54 (UTC+7)
 - **Branch:** `fix/batch-scan-subtitle-only` (local uncommitted edits — ONLY SRT/CSV upload-replace bug + cue alignment + subset CSV selection)

@@ -31,8 +31,8 @@ export function isPureNonSpeechSegment(segment) {
   if (!segment || typeof segment !== 'object') return false;
   if (segment.muted === true || segment.isMuted === true) return false;
   if (segment.isGap || segment.kind === 'gap' || segment.type === 'gap') return false;
-  if (hasGeneratedAudio(segment)) return false;
   if (
+    segment.keepOriginal === true ||
     segment.skipTts === true ||
     segment.skipTTS === true ||
     segment.ttsStatus === 'skipped_non_speech' ||
@@ -40,6 +40,7 @@ export function isPureNonSpeechSegment(segment) {
   ) {
     return true;
   }
+  if (hasGeneratedAudio(segment)) return false;
   return Boolean(shouldSkipNonSpeechTts(segment) || isPureDescriptiveSoundLabel(readKhmerText(segment)));
 }
 

@@ -1199,13 +1199,12 @@ async function retranslateSingleDialogue(chineseText, customApiKey = null, conte
     throw new Error("អត្ថបទចិនមិនអាចទទេបានឡើយ (Chinese text cannot be empty)");
   }
 
-  const soundLabel = getNonSpeechLabel(cleanChinese);
-  if (soundLabel) {
+  if (getNonSpeechLabel(cleanChinese)) {
     return {
       chinese: cleanChinese,
-      options: ['classical', 'compact', 'dramatic'].map(style => ({ style, label: 'រំលង TTS', text: soundLabel })),
+      options: ['classical', 'compact', 'dramatic'].map(style => ({ style, label: 'សំឡេងដើម', text: '' })),
       note: 'សំឡេងមិនមែនពាក្យនិយាយ — មិនបង្កើតសំឡេង AI',
-      skipTts: true, skipTTS: true, modelUsed: 'local_non_speech',
+      skipTts: true, skipTTS: true, keepOriginal: true, modelUsed: 'local_non_speech',
     };
   }
   const { ai, modelToUse, fallbackModels } = resolveTextAiClientAndModels(customApiKey, context);
@@ -1658,12 +1657,15 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
     const s = result[i];
     const source = smartReviewSource(s);
     if (shouldSkipNonSpeechTts(s)) {
-      const label = getNonSpeechLabel(smartChineseSource(s) || s.spokenAudioText || smartText(s));
       result[i] = {
         ...s,
-        ...(label ? { textKh: label, khmerTranslatedText: label, khmerText: label, khmer: label } : {}),
+        textKh: '',
+        khmerTranslatedText: '',
+        khmerText: '',
+        khmer: '',
         skipTts: true,
         skipTTS: true,
+        keepOriginal: true,
         translationStyle: 'compact',
         audioOutdated: Boolean(s.audioPath || s.audioUrl || s.audioFile || s.audioOutdated),
       };
@@ -1846,9 +1848,18 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
     const batch = enrichedSourceSegments.slice(i, i + BATCH_SIZE);
     batch.forEach((s, idx) => {
       if (!shouldSkipNonSpeechTts(s)) return;
-      const text = getNonSpeechLabel(smartSource(s));
-      updatedSegments[i + idx] = { ...s, textKh: text, khmerTranslatedText: text, khmerText: text, khmer: text,
-        skipTts: true, skipTTS: true, translationStyle, audioOutdated: Boolean(s.audioPath || s.audioUrl || s.audioFile || s.audioOutdated) };
+      updatedSegments[i + idx] = {
+        ...s,
+        textKh: '',
+        khmerTranslatedText: '',
+        khmerText: '',
+        khmer: '',
+        skipTts: true,
+        skipTTS: true,
+        keepOriginal: true,
+        translationStyle,
+        audioOutdated: Boolean(s.audioPath || s.audioUrl || s.audioFile || s.audioOutdated),
+      };
       completedIds.add(String(s.id));
     });
     const inputLines = batch.map((s, idx) => {

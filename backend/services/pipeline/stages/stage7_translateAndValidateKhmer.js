@@ -5,7 +5,6 @@ const {
   containsChineseHanzi,
   containsForeignScriptLeak,
   isExpressiveVocalizationSource,
-  getNonSpeechLabel,
   getSegmentChineseText,
   shouldSkipNonSpeechTts,
   isPureDescriptiveSoundLabel,
@@ -53,12 +52,15 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
       }
     }
     const origChinese = getSegmentChineseText(seg);
+    const keepOriginalCue = shouldSkipNonSpeechTts(seg);
     let khmerText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
-    if (shouldSkipNonSpeechTts(seg)) {
-      khmerText = getNonSpeechLabel(origChinese || seg.spokenAudioText);
+    if (keepOriginalCue) {
+      khmerText = '';
       seg.skipTts = true;
-      // Do not mark legacy synthesized sound effects as already cleaned.
-      if (!(seg.audioPath || seg.audioUrl || seg.audioFile)) seg.ttsStatus = 'skipped_non_speech';
+      seg.keepOriginal = true;
+      seg.ttsStatus = 'skipped_non_speech';
+      seg.translationStatus = 'skipped_non_speech';
+      seg.reviewNeeded = false;
     }
     const hadThaiOrLaoBeforeClean = /[\u0E00-\u0EFF]/.test(khmerText);
 
@@ -109,7 +111,9 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
     seg.khmerText = khmerText;
     seg.khmer = khmerText;
 
-    if (!khmerText) {
+    if (keepOriginalCue) {
+      translatedCount++;
+    } else if (!khmerText) {
       missingTranslationCount++;
       missingCueIds.push(seg.sourceCueId || seg.segmentId || idx + 1);
       seg.translationStatus = 'review_needed';

@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
+const { generateSegmentTTS } = require('../services/pipeline/stages/stage9_generateSegmentTTS');
 
 const {
   generateSegmentFingerprint,
@@ -16,6 +17,34 @@ function getTtsAudioCacheKey(text, voiceId, durationSec) {
     .update(`${text.trim()}_${voiceId}_${(durationSec || 0).toFixed(1)}`)
     .digest('hex');
 }
+
+test('Stage 9 counts keepOriginal cues complete without generating voice', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tts-original-cue-'));
+  let generationCalls = 0;
+  const completed = [];
+  try {
+    const result = await generateSegmentTTS({
+      segments: [{ id: 'whoa', originalChineseText: 'Whoa!', khmerText: '', startSec: 1, endSec: 2 }],
+      audioDir: tmpDir,
+      cacheDirOverride: tmpDir,
+      concurrency: 1,
+      generateSingleFn: async () => {
+        generationCalls += 1;
+        throw new Error('keepOriginal cue must not reach TTS');
+      },
+      onSegmentCompleted: (segment, index, doneCount) => completed.push({ segment, index, doneCount }),
+    });
+
+    assert.equal(generationCalls, 0);
+    assert.equal(result.ttsReport.status, 'completed');
+    assert.equal(result.ttsReport.skippedNonSpeechCount, 1);
+    assert.equal(result.segmentsWithAudio[0].keepOriginal, true);
+    assert.equal(result.segmentsWithAudio[0].khmerText, '');
+    assert.deepEqual(completed.map(({ index, doneCount }) => ({ index, doneCount })), [{ index: 0, doneCount: 1 }]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test('Test 1: Duration mismatch reproduction and ledger reuse consistency', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tts_test_ledger_'));

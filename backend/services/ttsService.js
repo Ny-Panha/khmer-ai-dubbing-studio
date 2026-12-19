@@ -32,7 +32,7 @@ const {
 const { parseTimeToSec } = require("../models/timestampUtils");
 const { resolveInnerThoughtEffectConfig } = require("../models/segmentModel");
 const { detectSpeakerGender, reconcileCharacterVoices } = require("../models/speakerRegistry");
-const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, alignAcknowledgmentGenderToSegment, getSegmentChineseText, getNonSpeechLabel } = require("../utils/translationQuality");
+const { shouldSkipNonSpeechTts, validateKhmerAcknowledgment, alignAcknowledgmentGenderToSegment, getSegmentChineseText } = require("../utils/translationQuality");
 const { extractLeadingGenderTag } = require("../utils/subtitleParser");
 const { stripPinyinDiacritics } = require("../utils/pinyinSpeakerUtils");
 const { emitStepProgress } = require("../utils/stepProgressEvents");
@@ -40,8 +40,39 @@ const { parseMp3DurationFast } = require("../utils/mp3Duration");
 const { uploadsDir: GLOBAL_UPLOADS_DIR } = require("../utils/pathUtils");
 
 function markNonSpeechSkipped(segment) {
-  const label = getNonSpeechLabel(getSegmentChineseText(segment) || segment.spokenAudioText);
-  return { ...segment, ...(label ? { textKh: label, khmerTranslatedText: label, khmerText: label, khmer: label, translationStatus: "translated" } : {}), skipTts: true, skipTTS: true, ttsStatus: "skipped_non_speech", status: "skipped_non_speech", audioUrl: null, audioPath: null, audioFile: null, audioFileName: null, rawAudioPath: null, rawAudioFile: null, previousAudioUrl: null, previousAudioPath: null, previousAudioFile: null, actualVoiceId: null, rawVoiceId: null, audioSignature: null, audioGenerated: false, audioOutdated: false, audioFileMissing: false, audioDuration: 0, audioDurationSec: 0, error: null, _failed: false, _wasNewlySynthesized: false };
+  return {
+    ...segment,
+    textKh: '',
+    khmerTranslatedText: '',
+    khmerText: '',
+    khmer: '',
+    skipTts: true,
+    skipTTS: true,
+    keepOriginal: true,
+    translationStatus: 'skipped_non_speech',
+    ttsStatus: 'skipped_non_speech',
+    status: 'skipped_non_speech',
+    audioUrl: null,
+    audioPath: null,
+    audioFile: null,
+    audioFileName: null,
+    rawAudioPath: null,
+    rawAudioFile: null,
+    previousAudioUrl: null,
+    previousAudioPath: null,
+    previousAudioFile: null,
+    actualVoiceId: null,
+    rawVoiceId: null,
+    audioSignature: null,
+    audioGenerated: false,
+    audioOutdated: false,
+    audioFileMissing: false,
+    audioDuration: 0,
+    audioDurationSec: 0,
+    error: null,
+    _failed: false,
+    _wasNewlySynthesized: false,
+  };
 }
 
 /**

@@ -105,6 +105,7 @@ function extractSelectiveDialogueIntervals(segments = []) {
   for (const seg of segments) {
     if (!seg || typeof seg !== "object") continue;
     if (seg.muted === true || seg.isMuted === true) continue;
+    if (seg.keepOriginal === true) continue;
     if (seg.skipTts === true || seg.skipTTS === true) continue;
     const statusLower = String(seg.ttsStatus || seg.status || "").trim().toLowerCase();
     if (statusLower === "skipped_non_speech" || statusLower === "empty_text") continue;
@@ -651,6 +652,44 @@ async function replaceOutputWavSafely(tmpPath, destPath) {
   throw lastErr;
 }
 
+async function extractOriginalAudioToWav(originalAudioPath, noVocalsPath, outputPath) {
+  const { sampleRate, channels } = readWavHeaderInfo(noVocalsPath);
+  const tmpPath = path.join(
+    path.dirname(outputPath),
+    `.tmp_original_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.wav`
+  );
+  const ffmpegBin = resolveFfmpegBinary();
+  const proc = spawn(ffmpegBin, [
+    "-y",
+    "-i", originalAudioPath,
+    "-map", "0:a:0",
+    "-vn",
+    "-ar", String(sampleRate),
+    "-ac", String(channels),
+    "-c:a", "pcm_s16le",
+    "-f", "wav",
+    tmpPath,
+  ], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+
+  let stderr = "";
+  proc.stderr.on("data", (chunk) => {
+    stderr += chunk.toString();
+    if (stderr.length > 16000) stderr = stderr.slice(-16000);
+  });
+  const exitCode = await new Promise((resolve, reject) => {
+    proc.once("error", reject);
+    proc.once("close", resolve);
+  });
+
+  if (exitCode !== 0 || !fs.existsSync(tmpPath) || fs.statSync(tmpPath).size <= 44) {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch { /* preserve extraction failure */ }
+    throw new Error(`FFmpeg failed extracting original audio for Smart Clean BGM (code ${exitCode}): ${stderr}`);
+  }
+
+  await replaceOutputWavSafely(tmpPath, outputPath);
+  return { sampleRate, channels };
+}
+
 /**
  * Synthesize `selective_clean_bgm.wav` from original video audio + cached Demucs `no_vocals.wav`.
  *
@@ -686,18 +725,64 @@ async function synthesizeSelectiveCleanBgm({
     mergeGapMs,
   });
 
-  // If no spoken CSV/script intervals exist yet, safely fall back to full Demucs stem
+  // With no dialogue intervals, Smart mode must retain the entire original mix.
   if (mergedIntervals.length === 0) {
+    fs.mkdirSync(path.dirname(resolvedOutPath), { recursive: true });
+    const origStat = fs.statSync(originalAudioPath);
+    const nvStat = fs.statSync(noVocalsPath);
+    const sourceStemFile = path.basename(noVocalsPath);
+    const sourceStemKind = sourceStemFile === FULL_NO_VOCALS_FILENAME ? "no_vocals_full" : "legacy_no_vocals";
+    const intervalsHash = computeSelectiveIntervalsHash([], {
+      padBeforeMs,
+      padAfterMs,
+      mergeGapMs,
+      crossfadeMs,
+    });
+    const { sampleRate, channels } = await extractOriginalAudioToWav(
+      originalAudioPath,
+      noVocalsPath,
+      resolvedOutPath
+    );
+    const totalSeconds = Number(
+      ((fs.statSync(resolvedOutPath).size - 44) / (sampleRate * channels * 2)).toFixed(2)
+    );
+    try {
+      await fs.promises.writeFile(metaPath, JSON.stringify({
+        version: SELECTIVE_CLEAN_BGM_VERSION,
+        mode: "smart",
+        sourceStemKind,
+        sourceStemFile,
+        intervalsHash,
+        intervalCount: 0,
+        spokenSeconds: 0,
+        totalSeconds,
+        padBeforeMs,
+        padAfterMs,
+        mergeGapMs,
+        crossfadeMs,
+        sampleRate,
+        channels,
+        sourceMtimeMs: Math.floor(origStat.mtimeMs),
+        noVocalsMtimeMs: Math.floor(nvStat.mtimeMs),
+        updatedAt: Date.now(),
+      }, null, 2), "utf8");
+    } catch {
+      // Metadata is only used to verify cached Smart output.
+    }
     return {
-      outputPath: noVocalsPath,
-      metaPath: null,
-      mode: "full",
-      selectiveApplied: false,
-      fallbackToFull: true,
-      isCached: true,
+      outputPath: resolvedOutPath,
+      metaPath,
+      mode: "smart",
+      selectiveApplied: true,
+      fallbackToFull: false,
+      isCached: false,
+      sourceStemKind,
+      sourceStemFile,
       intervalCount: 0,
       spokenSeconds: 0,
-      processingTimeSec: 0,
+      totalSeconds,
+      intervalsHash,
+      processingTimeSec: Math.round((Date.now() - startedAt) / 1000),
     };
   }
 

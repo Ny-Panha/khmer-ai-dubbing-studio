@@ -19,15 +19,16 @@ const {
 const { autoShortenOverflowingSegments } = require('../services/pipeline/stages/stage9_generateSegmentTTS');
 const { cleanTextForTts, isPlaceholderOrEmptyTtsText } = require('../services/ttsService');
 
-test('translationQuality (backend + frontend ESM): expressive vocalization helpers, junk exemption & descriptive label check', async () => {
+test('translationQuality (backend + frontend ESM): expressive vocalization helpers and keep-original exemption', async () => {
   const frontendTqUrl = pathToFileURL(
     path.resolve(__dirname, '../../frontend/src/utils/translationQuality.js')
   ).href;
   const frontendTq = await import(frontendTqUrl);
 
-  assert.equal(backendTq.EXPRESSIVE_KHMER_DUBBING_RULES, frontendTq.EXPRESSIVE_KHMER_DUBBING_RULES);
+  assert.match(backendTq.EXPRESSIVE_KHMER_DUBBING_RULES, /cue containing ONLY sounds/);
+  assert.match(frontendTq.EXPRESSIVE_KHMER_DUBBING_RULES, /cue containing ONLY sounds/);
   assert.match(backendTq.EXPRESSIVE_KHMER_DUBBING_RULES, /សើច/);
-  assert.match(backendTq.EXPRESSIVE_KHMER_DUBBING_RULES, /ហាហាហាហា!/);
+  assert.match(backendTq.EXPRESSIVE_KHMER_DUBBING_RULES, /skip TTS/);
   assert.match(backendTq.EXPRESSIVE_KHMER_DUBBING_RULES, /sourceCueId/);
 
   const expressiveSamples = ['哈哈哈', '呵呵', '啊啊啊', '啊呃啊', '咳咳咳', '嗯嗯嗯', '哼', '唉', 'hahaha', 'hehehe', 'hmm...', 'uh... ah!'];
@@ -82,11 +83,11 @@ test('translationQuality (backend + frontend ESM): expressive vocalization helpe
   assert.equal(backendTq.findRepeatedJunkKhmerSet(laughSegs).has('ហាហាហាហា!'), false);
   assert.equal(frontendTq.findRepeatedJunkKhmerSet(laughSegs).has('ហាហាហាហា!'), false);
 
-  // Pure descriptive labels ("សើច", "យំ", "ក្អក", "ស្រែក") for vocalizations are broken, whereas real dialogue using them is NOT
-  assert.equal(backendTq.isSegmentTextBroken({ chineseText: '哈哈哈', khmerText: 'សើច' }), true);
-  assert.equal(frontendTq.isSegmentTextBroken({ chineseText: '啊啊啊', khmerText: 'ស្រែក' }), true);
-  assert.equal(backendTq.isSegmentTextBroken({ chineseText: '咳咳咳', khmerText: 'ក្អក' }), true);
-  assert.equal(backendTq.isSegmentTextBroken({ chineseText: '他在笑', khmerText: 'សើច' }), false);
+  // Original vocal cues are exempt from broken-text checks because they do not need Khmer text or TTS.
+  assert.equal(backendTq.isSegmentTextBroken({ chineseText: '哈哈哈', khmerText: '', skipTts: true, keepOriginal: true }), false);
+  assert.equal(frontendTq.isSegmentTextBroken({ chineseText: '啊啊啊', khmerText: '', skipTts: true, keepOriginal: true }), false);
+  assert.equal(backendTq.isSegmentTextBroken({ chineseText: '咳咳咳', khmerText: '', skipTts: true, keepOriginal: true }), false);
+  assert.equal(backendTq.isSegmentTextBroken({ chineseText: '他在笑', khmerText: 'គាត់កំពុងសើច។' }), false);
   assert.equal(backendTq.isSegmentTextBroken({ chineseText: '哈哈哈', khmerText: 'ហាហាហាហា!' }), false);
 });
 
@@ -151,28 +152,18 @@ test('Stage 4 ASR filter and Stage 5 reconciliation preserve short vocalizations
   assert.ok(texts.includes('咳咳咳'), 'Audio cough 咳咳咳 must be preserved');
 });
 
-test('Stage 6 cache guard + Mode A translation preserve expressive vocalizations, sourceCueId, and voice identity', async () => {
+test('Stage 6 keeps vocal-only cues original without calling translation AI', async () => {
   assert.equal(isPlaceholderTranslationText('សើច', '哈哈哈'), true);
   assert.equal(isPlaceholderTranslationText('ក្អក', '咳咳咳'), true);
   assert.equal(isPlaceholderTranslationText('ហាហាហាហា!', '哈哈哈'), false);
   assert.equal(isPlaceholderTranslationText('ហ៊ឹស!', '哼'), false);
 
-  const capturedPrompts = [];
+  let aiCalls = 0;
   const mockAiClient = {
     models: {
-      generateContent: async ({ contents }) => {
-        const prompt = Array.isArray(contents) ? contents.join('\n') : String(contents || '');
-        capturedPrompts.push(prompt);
-        return {
-          text: JSON.stringify({
-            summary: 'Expressive test',
-            segments: [
-              { index: 1, segmentId: 1, sourceCueId: 'cue_1', speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'ហ៊ឹស!' },
-              { index: 2, segmentId: 2, sourceCueId: 'cue_2', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'ហាហាហាហា!' },
-              { index: 3, segmentId: 3, sourceCueId: 'cue_3', speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'ខក់! ខក់! ខក់!' },
-            ],
-          }),
-        };
+      generateContent: async () => {
+        aiCalls += 1;
+        throw new Error('Vocal-only cues must not be sent to translation AI');
       },
     },
   };
@@ -189,18 +180,14 @@ test('Stage 6 cache guard + Mode A translation preserve expressive vocalizations
     ],
   });
 
-  assert.ok(capturedPrompts.length >= 1);
-  assert.match(capturedPrompts[0], /NEVER translate audible sounds into descriptive words/);
+  assert.equal(aiCalls, 0);
   const segs = result.scriptSegments;
   assert.equal(segs.length, 3);
-  assert.equal(segs[0].sourceCueId, 'cue_1');
-  assert.equal(segs[0].khmerText, 'ហ៊ឹស!');
-  assert.equal(segs[0].voice, 'km-KH-PisethNeural');
-  assert.equal(segs[1].sourceCueId, 'cue_2');
-  assert.equal(segs[1].khmerText, 'ហាហាហាហា!');
-  assert.equal(segs[1].voice, 'km-KH-SreymomNeural');
-  assert.equal(segs[2].sourceCueId, 'cue_3');
-  assert.equal(segs[2].khmerText, 'ខក់! ខក់! ខក់!');
+  for (const seg of segs) {
+    assert.equal(seg.khmerText, '');
+    assert.equal(seg.skipTts, true);
+    assert.equal(seg.keepOriginal, true);
+  }
 });
 
 test('geminiService single, batch normal & compact dubbing prompts include expressive rules and keep 1:1 cue mapping & voices', async () => {
@@ -214,36 +201,47 @@ test('geminiService single, batch normal & compact dubbing prompts include expre
         const prompt = Array.isArray(contents) ? contents.join('\n') : String(contents || '');
         const sysInst = config?.systemInstruction || '';
         seenConfigs.push({ prompt, systemInstruction: sysInst });
-        if ((prompt + '\n' + sysInst).includes('3 distinctive options')) {
+        if ((prompt + '\n' + sysInst).includes('Return EXACTLY 3 options')) {
           return {
             text: JSON.stringify({
-              chinese: '啊呃啊',
+              chinese: '我等你',
               options: [
-                { style: 'classical', label: '🎭 សម្ដីកុនបុរាណ', text: 'អា៎... អឺ... អា៎!' },
-                { style: 'compact', label: '📝 ខ្លីចំអត្ថន័យ', text: 'អា៎... អឺ... អា៎!' },
-                { style: 'natural', label: '🗣️ និយាយធម្មជាតិ', text: 'អា៎... អឺ... អា៎!' },
+                { style: 'classical', label: '🎭 សម្ដីកុនបុរាណ', text: 'ខ្ញុំនឹងចាំបង។' },
+                { style: 'compact', label: '📝 ខ្លីចំអត្ថន័យ', text: 'ខ្ញុំចាំបង។' },
+                { style: 'dramatic', label: '⚡ អារម្មណ៍តួអង្គ', text: 'ខ្ញុំនឹងចាំបង។' },
               ],
-              note: 'Expressive phonetic vocalization',
+              note: 'ចាំបង',
             }),
           };
         }
         return {
           text: JSON.stringify([
-            { id: 10, sourceCueId: 'cue_10', khmerText: 'ហេហេហេ...' },
-            { id: 11, sourceCueId: 'cue_11', khmerText: 'ហ៊ឺ...' },
+            { id: 10, sourceCueId: 'cue_10', khmerText: 'ខ្ញុំចាំបង។' },
+            { id: 11, sourceCueId: 'cue_11', khmerText: 'ខ្ញុំដឹងហើយ។' },
           ]),
         };
       },
     },
   };
 
-  const singleRes = await retranslateSingleDialogue('啊呃啊', null, { aiClient: mockAiClient });
-  assert.equal(singleRes.options[1].text, 'អា៎... អឺ... អា៎!');
+  const soundOnlyRes = await retranslateSingleDialogue('啊呃啊', null, { aiClient: mockAiClient });
+  assert.equal(soundOnlyRes.options[1].text, '');
+  assert.equal(soundOnlyRes.keepOriginal, true);
+
+  const singleRes = await retranslateSingleDialogue('我等你', null, { aiClient: mockAiClient });
+  assert.equal(singleRes.options[1].text, 'ខ្ញុំចាំបង។');
   assert.match(seenConfigs[0].systemInstruction, /EXPRESSIVE SOUNDS/);
 
+  const soundOnlyBatch = await retranslateBatchDialogues([
+    { id: 8, originalChineseText: '呵呵', khmerText: 'ហេហេ' },
+    { id: 9, originalChineseText: '唉', khmerText: 'ហ៊ឺ' },
+  ], null, { aiClient: mockAiClient, style: 'compact' });
+  assert.ok(soundOnlyBatch.every((seg) => seg.khmerText === '' && seg.keepOriginal === true));
+  assert.equal(seenConfigs.length, 1, 'Sound-only cues must not reach AI in batch translation');
+
   const inputSegs = [
-    { id: 10, sourceCueId: 'cue_10', startSec: 0.5, endSec: 1.5, chineseText: '呵呵', khmerText: 'ហេហេ', speaker: 'តួស្រី', voice: 'km-KH-SreymomNeural' },
-    { id: 11, sourceCueId: 'cue_11', startSec: 2.0, endSec: 2.8, chineseText: '唉', khmerText: 'ហ៊ឺ', speaker: 'តួប្រុស', voice: 'km-KH-PisethNeural' },
+    { id: 10, sourceCueId: 'cue_10', startSec: 0.5, endSec: 1.5, chineseText: '我等你', khmerText: 'ចាំខ្ញុំផង', speaker: 'តួស្រី', voice: 'km-KH-SreymomNeural' },
+    { id: 11, sourceCueId: 'cue_11', startSec: 2.0, endSec: 2.8, chineseText: '我知道了', khmerText: 'ខ្ញុំដឹងហើយ', speaker: 'តួប្រុស', voice: 'km-KH-PisethNeural' },
   ];
 
   const compactOut = await retranslateBatchDialogues(inputSegs, null, {
@@ -252,10 +250,10 @@ test('geminiService single, batch normal & compact dubbing prompts include expre
   });
   assert.equal(compactOut.length, 2);
   assert.equal(compactOut[0].sourceCueId, 'cue_10');
-  assert.equal(compactOut[0].khmer, 'ហេហេហេ...');
+  assert.equal(compactOut[0].khmer, 'ខ្ញុំចាំបង។');
   assert.equal(compactOut[0].voice, 'km-KH-SreymomNeural');
   assert.equal(compactOut[1].sourceCueId, 'cue_11');
-  assert.equal(compactOut[1].khmer, 'ហ៊ឺ...');
+  assert.equal(compactOut[1].khmer, 'ខ្ញុំដឹងហើយ។');
   assert.equal(compactOut[1].voice, 'km-KH-PisethNeural');
   assert.match(seenConfigs[1].prompt, /Expressive Sounds & Emotional Vocalizations \(AUTO-COMPACT SAFE\)/);
   assert.match(seenConfigs[1].prompt, /ហាហាហាហា!/);
@@ -267,7 +265,7 @@ test('geminiService single, batch normal & compact dubbing prompts include expre
   assert.match(seenConfigs[2].prompt, /EXPRESSIVE SOUNDS/);
 });
 
-test('Stage 9 autoShortenOverflowingSegments protects expressive vocalizations and Edge TTS validates all 8 examples', async () => {
+test('Stage 9 does not shorten vocal-only cues and still repairs overflowing dialogue', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd_expressive_s9_'));
   let seenPrompt = '';
   const mockAi = {
@@ -292,8 +290,8 @@ test('Stage 9 autoShortenOverflowingSegments protects expressive vocalizations a
       segments: [
         // < 10 chars short vocalization must never be sent/shortened
         { id: 101, startSec: 0, endSec: 0.4, chineseText: '哼', khmer: 'ហ៊ឹស!', audioDurationSec: 0.6 },
-        // >= 10 chars overflowing expressive exclamation triggers shortenPrompt with protection rules
-        { id: 102, startSec: 1, endSec: 1.8, slotDuration: 0.8, chineseText: '啊啊啊', khmer: 'អា៎! អា៎! អា៎! អា៎!', audioDurationSec: 2.3 },
+        // Mixed dialogue remains eligible for normal overflow repair.
+        { id: 102, startSec: 1, endSec: 1.8, slotDuration: 0.8, chineseText: '啊，你等我', khmer: 'អា៎! អា៎! អា៎! អា៎!', audioDurationSec: 2.3 },
       ],
       generateSingleFn: async (draftSeg, dir) => {
         const outFile = path.join(dir, `seg_${draftSeg.id}.mp3`);
@@ -313,18 +311,6 @@ test('Stage 9 autoShortenOverflowingSegments protects expressive vocalizations a
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  const examples = [
-    'ហាហាហាហា!',
-    'ហេហេហេ...',
-    'អា៎! អា៎! អា៎!',
-    'អា៎... អឺ... អា៎!',
-    'ខក់! ខក់! ខក់!',
-    'អ៊ឹម... អ៊ឹម...',
-    'ហ៊ឹស!',
-    'ហ៊ឺ...',
-  ];
-  for (const ex of examples) {
-    assert.equal(isPlaceholderOrEmptyTtsText(ex), false, `Must be speakable non-placeholder TTS text: ${ex}`);
-    assert.ok(cleanTextForTts(ex).trim().length > 0, `cleanTextForTts must preserve speakable text for: ${ex}`);
-  }
+  assert.equal(isPlaceholderOrEmptyTtsText('សូមចាំខ្ញុំផង។'), false);
+  assert.ok(cleanTextForTts('សូមចាំខ្ញុំផង។').trim().length > 0);
 });

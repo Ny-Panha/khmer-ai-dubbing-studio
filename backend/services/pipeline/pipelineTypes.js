@@ -291,6 +291,8 @@ function createCanonicalSegment(raw = {}, index = 0, defaultMode = GENERATION_MO
     audioStartSec: raw.audioStartSec !== undefined ? Number(raw.audioStartSec) : parseFloat(startSec.toFixed(2)),
     audioEndSec: raw.audioEndSec !== undefined ? Number(raw.audioEndSec) : parseFloat(endSec.toFixed(2)),
     audioOutdated: Boolean(raw.audioOutdated),
+    skipTts: Boolean(raw.skipTts || raw.skipTTS),
+    keepOriginal: raw.keepOriginal === true,
     translationStatus: raw.translationStatus || (khmerTranslatedText ? 'translated' : (originalChineseText ? 'review_needed' : 'pending')),
     ttsStatus: raw.ttsStatus || (raw.audioFile ? 'ready' : 'pending'),
     reviewNeeded: Boolean(isMicroDuration || raw.reviewNeeded || raw.uncertainOcr || raw.uncertainTiming),

@@ -377,7 +377,7 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
 
           {/* Essential Status Indicator Only (Broken / Generating / Outdated / Ready Dot) */}
           {isNonSpeech ? (
-            <span style={{fontSize: '11px', color: 'var(--text-muted)'}} title="សំឡេងដើម មិនបង្កើត TTS">រំលង TTS</span>
+            <span style={{fontSize: '11px', color: 'var(--text-muted)'}} title="សំឡេងដើម មិនបកប្រែ និងមិនបង្កើត TTS">សំឡេងដើម</span>
           ) : seg.textStatus === 'generating' ? (
             <Loader2 size={11} className="animate-spin" color="var(--primary-accent)" />
           ) : isTextEmpty ? (

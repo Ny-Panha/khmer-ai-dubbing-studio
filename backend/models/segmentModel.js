@@ -35,7 +35,8 @@ const { hasChineseCharacters } = require('../utils/pinyinSpeakerUtils');
  * @property {string|null} audioUrl - Web-served `/uploads/...` URL for segment audio
  * @property {string|null} audioPath - Local/relative storage path for segment audio
  * @property {boolean} muted - Whether segment voice audio is muted
- * @property {boolean} skipTts - Whether segment is non-speech and should skip TTS
+ * @property {boolean} skipTts - Whether segment should skip TTS
+ * @property {boolean} keepOriginal - Whether original source audio must be retained for this cue
  * @property {boolean} audioOutdated - Whether segment audio needs regeneration
  * @property {number} trackRow - Timeline voice lane row index (0-based)
  */
@@ -59,6 +60,7 @@ function isSegmentSkipTts(seg) {
     seg && (
       seg.skipTts === true ||
       seg.skipTTS === true ||
+      seg.keepOriginal === true ||
       seg.ttsStatus === 'skipped_non_speech' ||
       seg.status === 'skipped_non_speech'
     )
@@ -235,6 +237,7 @@ function normalizeSegment(raw = {}, index = 0, options = {}) {
   const audioUrl = raw.audioUrl || (raw.audioFile && !String(raw.audioFile).includes(':\\') ? `/uploads/${String(raw.audioFile).replace(/^[/\\]?uploads[/\\]?/i, '')}` : null);
   const muted = isSegmentMuted(raw);
   const skipTts = isSegmentSkipTts(raw);
+  const keepOriginal = raw.keepOriginal === true;
   const audioOutdated = Boolean(raw.audioOutdated || raw.ttsStatus === 'outdated');
   const trackRow = (typeof raw.trackRow === 'number' && Number.isFinite(raw.trackRow) && raw.trackRow >= 0)
     ? Math.floor(raw.trackRow)
@@ -257,6 +260,7 @@ function normalizeSegment(raw = {}, index = 0, options = {}) {
       audioPath,
       muted,
       skipTts,
+      keepOriginal,
       audioOutdated,
       trackRow,
     };
@@ -279,6 +283,7 @@ function normalizeSegment(raw = {}, index = 0, options = {}) {
     audioPath,
     muted,
     skipTts,
+    keepOriginal,
     audioOutdated,
     trackRow,
     // Keep legacy mirrors aligned during migration so zero existing consumers break
@@ -360,7 +365,7 @@ function normalizeSegmentForStorage(raw) {
 }
 
 /**
- * Returns a strict 17-field canonical Segment projection.
+ * Returns a strict canonical Segment projection.
  * @param {Object} raw
  * @param {number} [index=0]
  * @returns {CanonicalSegment}

@@ -51,6 +51,7 @@ test('Phase 2B: Legacy Segment aliases normalize to canonical fields without dat
     audioFile: 'projects/my_drama/episodes/ep_1/audio/seg_42.mp3',
     isMuted: true,
     skipTTS: true,
+    keepOriginal: true,
     trackRow: 1,
     sourceCueId: 'cue_42',
     deliveryType: 'inner_thought',
@@ -81,6 +82,7 @@ test('Phase 2B: Legacy Segment aliases normalize to canonical fields without dat
     assert.equal(norm.audioUrl, '/uploads/projects/my_drama/episodes/ep_1/audio/seg_42.mp3', `${label}: audioUrl`);
     assert.equal(norm.muted, true, `${label}: muted`);
     assert.equal(norm.skipTts, true, `${label}: skipTts`);
+    assert.equal(norm.keepOriginal, true, `${label}: keepOriginal`);
     assert.equal(norm.trackRow, 1, `${label}: trackRow`);
     // Drifted legacy boolean keys removed
     assert.equal('isMuted' in norm, false, `${label}: isMuted stripped`);
@@ -90,11 +92,11 @@ test('Phase 2B: Legacy Segment aliases normalize to canonical fields without dat
     assert.equal(norm.deliveryType, 'inner_thought', `${label}: preserves deliveryType`);
     assert.equal(norm.userShifted, true, `${label}: preserves userShifted`);
 
-    // Strict 17-field canonical projection
+    // Strict canonical projection
     const strict = api.toCanonicalSegment(legacySeg, 0);
     assert.deepEqual(Object.keys(strict).sort(), [
       'audioOutdated', 'audioPath', 'audioUrl', 'baseAudioDurationSec',
-      'endSec', 'finalAudioDuration', 'gender', 'id', 'muted', 'skipTts',
+      'endSec', 'finalAudioDuration', 'gender', 'id', 'keepOriginal', 'muted', 'skipTts',
       'speaker', 'speed', 'startSec', 'textKh', 'textZh', 'trackRow', 'voiceId',
     ], `${label}: strict canonical keys`);
   }

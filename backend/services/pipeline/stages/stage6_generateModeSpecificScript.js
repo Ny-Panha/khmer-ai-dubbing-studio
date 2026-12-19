@@ -19,9 +19,7 @@ const {
   resolveOpenAICascadeModels,
 } = require('../../openaiClientService');
 const {
-  getNonSpeechLabel,
   shouldSkipNonSpeechTts,
-  getSegmentChineseText,
   EXPRESSIVE_KHMER_DUBBING_RULES,
   KHMER_SEMANTIC_FIDELITY_RULES,
   KHMER_PRONOUN_MATRIX_RULES,
@@ -784,9 +782,17 @@ async function generateModeSpecificScript({
     // Resolve sound-only cues locally before cache lookup and every model batch.
     for (const s of dialogueList) {
       if (hasManualTextOverride(s) || !shouldSkipNonSpeechTts(s)) continue;
-      const label = getNonSpeechLabel(getSegmentChineseText(s) || s.spokenAudioText);
-      Object.assign(s, { textKh: label, khmerTranslatedText: label, khmerText: label, khmer: label,
-        translationStatus: 'translated', skipTts: true });
+      Object.assign(s, {
+        textKh: '',
+        khmerTranslatedText: '',
+        khmerText: '',
+        khmer: '',
+        skipTts: true,
+        keepOriginal: true,
+        translationStatus: 'skipped_non_speech',
+        ttsStatus: 'skipped_non_speech',
+        reviewNeeded: false,
+      });
     }
 
     // Smart Translation Cache: reuse verified translations for unchanged Chinese dialogue
