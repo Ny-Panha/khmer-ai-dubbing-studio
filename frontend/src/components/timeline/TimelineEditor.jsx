@@ -1249,9 +1249,9 @@ function TimelineEditor({
           const curRow = latestSegmentRows[dragState.index] ?? (latestSegments?.[dragState.index]?.trackRow || 0);
           const bounds = cachedVoiceLaneBoundsRef.current || measureVoiceLaneBounds(curRow);
 
-          // Clamp drag ghost / preview strictly inside the voice lanes area (NEVER enters VIDEO track)
-          const clamped = clampVoiceDragY({
-            deltaY,
+          // Lock voice clip horizontal drags strictly to the clip's own voice lane (no accidental lane jumps or bypasses)
+          clampVoiceDragY({
+            deltaY: 0,
             curRow,
             voiceRowCount: bounds.laneCount,
             laneHeight: bounds.laneHeight,
@@ -1259,29 +1259,12 @@ function TimelineEditor({
             lastLaneTop: bounds.lastLaneTop,
             originLaneTop: bounds.originLaneTop,
           });
-          effectiveCurrentY = clamped.clampedY;
-          voiceMinY = clamped.minDeltaY;
-          voiceMaxY = clamped.maxDeltaY;
+          effectiveCurrentY = 0;
+          voiceMinY = 0;
+          voiceMaxY = 0;
 
-          const pointerVoiceRow = targetLane?.dataset?.trackType === 'voice'
-            ? parseInt(targetLane.dataset.trackRow, 10)
-            : null;
-
-          resolvedVoiceTargetRow = resolveVoiceDropRow({
-            pointerLaneType: targetLane?.dataset?.trackType || null,
-            pointerLaneRow: Number.isFinite(pointerVoiceRow) ? pointerVoiceRow : null,
-            pointerClientY: e.clientY,
-            firstLaneTop: bounds.firstLaneTop,
-            lastLaneBottom: bounds.lastLaneBottom,
-            deltaY: effectiveCurrentY,
-            curRow,
-            voiceRowCount: bounds.laneCount,
-            laneHeight: bounds.laneHeight,
-          });
-
-          if (resolvedVoiceTargetRow !== curRow) {
-            hasVisitedOtherVoiceLane = true;
-          }
+          resolvedVoiceTargetRow = curRow;
+          hasVisitedOtherVoiceLane = false;
 
           // Snap targets for VOICE clips are VOICE clips ONLY — NEVER video clip boundaries
           const voicePos = computeVoiceDragPosition({
@@ -1290,7 +1273,7 @@ function TimelineEditor({
             proposedStart: newStart,
             draggedIndex: dragState.index,
             curRow,
-            targetRow: resolvedVoiceTargetRow,
+            targetRow: curRow,
             scriptSegments: latestSegments,
             segmentRows: latestSegmentRows,
             getSegEffectiveRange,
@@ -1300,7 +1283,7 @@ function TimelineEditor({
             currentLiveTime: currentTimeRef.current || 0,
             deltaX: rawDeltaX,
             hasMovedHorizontally,
-            bypassedViaOtherLane: hasVisitedOtherVoiceLane,
+            bypassedViaOtherLane: false,
           });
           newStart = voicePos.newStart;
           newEnd = voicePos.newEnd;
@@ -1455,7 +1438,7 @@ function TimelineEditor({
             }
           }
         }
-        const newStart = Math.min(dragState.origEnd - 0.4, Math.max(minAllowedStart, dragState.origStart + deltaSec));
+        const newStart = Math.max(minAllowedStart, Math.min(dragState.origEnd - 0.2, dragState.origStart + deltaSec));
         dragStateRef.current = { ...dragState, hasMoved: true, currentStart: newStart };
         setDragState(dragStateRef.current);
       } else if (dragState.mode === 'trim-right') {
@@ -1477,7 +1460,7 @@ function TimelineEditor({
             }
           }
         }
-        let newEnd = Math.max(dragState.origStart + 0.4, dragState.origEnd + deltaSec);
+        let newEnd = Math.max(dragState.origStart + 0.2, dragState.origEnd + deltaSec);
         if (maxAllowedEnd !== Infinity && newEnd > maxAllowedEnd) {
           newEnd = maxAllowedEnd;
         }
@@ -1613,14 +1596,15 @@ function TimelineEditor({
             let finalTargetRow = curSegRow;
 
             if (activeDrag.itemType === 'audio') {
+              // Lock voice clip drop strictly to its own voice lane
               const bounds = measureVoiceLaneBounds(curSegRow);
               finalTargetRow = resolveVoiceDropRow({
-                pointerLaneType: isVoiceDropTargetAllowed(targetType) ? targetType : null,
-                pointerLaneRow: isVoiceDropTargetAllowed(targetType) ? targetRow : null,
-                pointerClientY: typeof e?.clientY === 'number' ? e.clientY : null,
+                pointerLaneType: 'voice',
+                pointerLaneRow: curSegRow,
+                pointerClientY: null,
                 firstLaneTop: bounds.firstLaneTop,
                 lastLaneBottom: bounds.lastLaneBottom,
-                deltaY: liveDeltaY,
+                deltaY: 0,
                 curRow: curSegRow,
                 voiceRowCount: bounds.laneCount,
                 laneHeight: bounds.laneHeight,
@@ -1671,7 +1655,7 @@ function TimelineEditor({
                   currentLiveTime: currentTimeRef.current || 0,
                   deltaX: finalDeltaX,
                   hasMovedHorizontally: dropHasMovedHorizontally,
-                  bypassedViaOtherLane: Boolean(activeDrag.hasVisitedOtherVoiceLane),
+                  bypassedViaOtherLane: false,
                 });
                 resolvedDropStart = dropPos.newStart;
               }
@@ -1729,6 +1713,7 @@ function TimelineEditor({
                 clipId: segKey,
                 edge: isLeft ? 'left' : 'right',
                 newTime: isLeft ? activeDrag.currentStart : activeDrag.currentEnd,
+                segmentRows: activeDrag.itemType === 'audio' ? latestDropSegmentRows : null,
               });
 
               if (opResult.applied) {

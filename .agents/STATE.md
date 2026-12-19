@@ -6,6 +6,18 @@
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
 ## Last Session
+- **Tool:** Antigravity IDE (`/swarm` — `@fixer`)
+- **Timestamp:** 2026-12-19 20:30 (UTC+7)
+- **Branch:** `fix/rayu-timeline-drag-space` (clean worktree `E:\khmer_ai_dubbing_studio_drag`)
+- **Summary:** Fixed Studio timeline voice-clip dragging so clips stay locked to their own voice lane, clamp strictly between neighbors on the same lane without overlap or accidental lane bypass, clamp trim handles on both `mousemove` and `mouseup`/`trimClip`, and eliminate false `isOverrun` warnings when placed flush edge-to-edge:
+  1. **`frontend/src/components/timeline/TimelineEditor.jsx`:** Locked voice-clip move drags strictly to `curRow` (`effectiveCurrentY = 0`, `voiceMinY = 0`, `voiceMaxY = 0`, `hasVisitedOtherVoiceLane = false`, `bypassedViaOtherLane = false`), prevented cross-lane drift from bypassing same-lane neighbor bounds during horizontal drags, aligned `trim-left`/`trim-right` `mousemove` min duration (`0.2s`) with `trimClip`, and passed `segmentRows` to `trimClipOp` on drop.
+  2. **`frontend/src/utils/timelineOps.js`:** Added same-lane neighbor clamping (`minAllowedStart` / `maxAllowedEnd`) inside `trimClip` (respecting `segmentRows` when provided) so both `mousemove` and `mouseup`/`trimClip` prevent overlap without shifting neighbors.
+  3. **`frontend/src/components/timeline/TimelineTracksCanvas.jsx`:** Tightened `isOverrun` check from `rawEnd > nextSegStart - 0.04` to `rawEnd > nextSegStart + 0.002` so flush edge-to-edge clips after dragging show no false `⚠️` warning while genuine overlaps (e.g. from import) still warn.
+  4. **Verification:** 60/60 targeted timeline & `audioSyncUtils` tests PASS, `timeline_autofit_track1_ghost_wall_and_drop.test.js` & `auto_align_autofit_track1_gap_clamp.test.js` PASS, 5/5 inline trim/clamp/gap assertions PASS, `npm run lint:frontend` **0 errors**, `npm run build` **PASS (918ms)**.
+- **Active Environment:** Clean worktree `E:\khmer_ai_dubbing_studio_drag` on branch `fix/rayu-timeline-drag-space` (main repo uncommitted backend edits untouched).
+- **Next Steps:** Wait for verifier review before merging/pushing.
+
+### Previous Entry (2026-12-19 13:54)
 - **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-19 13:54 (UTC+7)
 - **Branch:** `fix/batch-scan-subtitle-only` (local uncommitted edits — ONLY SRT/CSV upload-replace bug + cue alignment + subset CSV selection)

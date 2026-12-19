@@ -589,7 +589,7 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
 
   const overSec = hasAudio ? parseFloat((realAudioDuration - slotDur).toFixed(2)) : 0;
   const isOverrun = hasAudio
-    ? (nextSegStart !== null ? rawEnd > nextSegStart - 0.04 : false)
+    ? (nextSegStart !== null ? rawEnd > nextSegStart + 0.002 : false)
     : Boolean(seg.audioOverrun);
   const isOver = isOverrun || (hasAudio && (overSec >= 0.15 || Boolean(seg.audioTrimmed && overSec > 0.05)));
   const overrunMarker = isOverrun ? ' ⚠️' : '';

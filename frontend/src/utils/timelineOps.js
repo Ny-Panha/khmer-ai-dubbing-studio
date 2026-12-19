@@ -733,7 +733,7 @@ export function splitSegment(state, { segKey, splitTime }) {
 //  trimClip — Trim a video clip or segment start or end
 // ═══════════════════════════════════════════════════════════════════
 
-export function trimClip(state, { clipId, edge, newTime, maxSourceDuration = Infinity }) {
+export function trimClip(state, { clipId, edge, newTime, maxSourceDuration = Infinity, segmentRows = null }) {
   const { videoClips, segments } = state;
   if (clipId === null || clipId === undefined || clipId === '') {
     return noop(state, 'Missing clipId');
@@ -815,11 +815,44 @@ export function trimClip(state, { clipId, edge, newTime, maxSourceDuration = Inf
 
   if (segIndex !== -1) {
     const seg = segments[segIndex];
+    const resolvedSegmentRows = Array.isArray(segmentRows) ? segmentRows : null;
+    const curRow = (resolvedSegmentRows && typeof resolvedSegmentRows[segIndex] === 'number')
+      ? Math.max(0, resolvedSegmentRows[segIndex])
+      : (typeof seg.trackRow === 'number' ? Math.max(0, seg.trackRow) : 0);
+    const hasAnyAudioRef = segments.some((s) => Boolean(
+      s && (
+        (typeof s.audioUrl === 'string' && s.audioUrl.trim()) ||
+        (typeof s.audioPath === 'string' && s.audioPath.trim()) ||
+        (typeof s.audioFile === 'string' && s.audioFile.trim())
+      )
+    ));
+    const curBounds = resolveVoiceSegmentBounds(seg, segIndex);
+    let minAllowedStart = 0;
+    let maxAllowedEnd = Infinity;
+    if (isVoiceCollisionSegmentForMove(seg, hasAnyAudioRef)) {
+      for (let i = 0; i < segments.length; i++) {
+        if (i === segIndex) continue;
+        const other = segments[i];
+        if (!isVoiceCollisionSegmentForMove(other, hasAnyAudioRef)) continue;
+        const otherRow = (resolvedSegmentRows && typeof resolvedSegmentRows[i] === 'number')
+          ? Math.max(0, resolvedSegmentRows[i])
+          : (typeof other.trackRow === 'number' ? Math.max(0, other.trackRow) : 0);
+        if (otherRow !== curRow) continue;
+        const otherBounds = resolveVoiceSegmentBounds(other, i);
+        if (otherBounds.end <= curBounds.start + 0.05 && otherBounds.end > minAllowedStart) {
+          minAllowedStart = otherBounds.end;
+        }
+        if (otherBounds.start >= curBounds.end - 0.05 && otherBounds.start < maxAllowedEnd) {
+          maxAllowedEnd = otherBounds.start;
+        }
+      }
+    }
+
     if (isStart) {
-      const proposedStart = Math.max(0, r2(newTime));
       const currentEnd = typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec)
         ? seg.audioEndSec
-        : (typeof seg.endSec === 'number' ? seg.endSec : proposedStart + 0.5);
+        : (typeof seg.endSec === 'number' ? seg.endSec : Math.max(0, r2(newTime)) + 0.5);
+      const proposedStart = Math.max(minAllowedStart, Math.max(0, r2(newTime)));
       if (proposedStart > currentEnd - MIN_CLIP_DURATION) {
         return noop(state, 'Trim would make segment too short');
       }
@@ -845,7 +878,9 @@ export function trimClip(state, { clipId, edge, newTime, maxSourceDuration = Inf
       const currentStart = typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec)
         ? seg.audioStartSec
         : (typeof seg.startSec === 'number' ? seg.startSec : 0);
-      const proposedEnd = r2(newTime);
+      const proposedEnd = maxAllowedEnd !== Infinity
+        ? Math.min(maxAllowedEnd, r2(newTime))
+        : r2(newTime);
       if (proposedEnd < currentStart + MIN_CLIP_DURATION) {
         return noop(state, 'Trim would make segment too short');
       }
