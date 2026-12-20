@@ -96,7 +96,7 @@ test('Correct Khmer translation, large numbers, names, incomplete clauses, expre
     { id: 1, cue: 'c1', zh: CLIP7_ZH, km: CLIP7_GOOD_KH },
     { id: 2, cue: 'c2', zh: '預估47分鐘', km: 'ប៉ាន់ស្មានថាសល់ពេលសែសិបប្រាំពីរនាទី' },
     { id: 3, cue: 'c3', zh: '林凡', km: 'លីន ហ្វាន' },
-    { id: 4, cue: 'c4', zh: '我不是', km: 'ខ្ញុំមិនមែន...' },
+    { id: 4, cue: 'c4', zh: '我不是', km: 'ខ្ញុំមិនមែនទេ' },
     { id: 5, cue: 'c5', zh: '哈哈哈', km: 'ហាហាហា!' },
     { id: 6, cue: 'c6', zh: '哼', km: 'ហ៊ឹស!' },
     { id: 7, cue: 'c7', zh: '這', km: 'នេះ' },

@@ -579,6 +579,7 @@ function resolveOriginalSegmentIndex(segments, seg, fallbackIdx = 0) {
 
 function ScriptReviewTab({
   scriptData,
+  activeEpisode = null,
   selectedVideo = null,
   seriesId = null,
   episodeId = null,
@@ -592,6 +593,7 @@ function ScriptReviewTab({
   filteredSegments = [],
   selectedSegmentId,
   onSelectSegment,
+  onSeek = null,
   handleSegmentChange,
   handleSegmentBlur,
   handlePlayLine,
@@ -609,6 +611,11 @@ function ScriptReviewTab({
   const [repairStatusBanner, setRepairStatusBanner] = React.useState(null);
 
   const totalSegments = scriptData?.segments || [];
+  const scanOnlyCues = React.useMemo(() => {
+    const cues = activeEpisode?.scanOnlySrt?.cues;
+    return Array.isArray(cues) ? cues : [];
+  }, [activeEpisode?.scanOnlySrt?.cues]);
+  const hasScanOnlyPreview = totalSegments.length === 0 && scanOnlyCues.length > 0;
   const repeatedJunkSet = React.useMemo(
     () => findRepeatedJunkKhmerSet(totalSegments),
     [totalSegments]
@@ -1307,6 +1314,152 @@ function ScriptReviewTab({
             {filterMode === 'uncertain'
               ? '✅ គ្មានឃ្លាសង្ស័យ (160–175 Hz) នៅសល់ទេ!'
               : `គ្មានឃ្លា${filterMode === 'female' ? 'សំឡេងស្រី' : (filterMode === 'male' ? 'សំឡេងប្រុស' : 'ភេទមិនស្គាល់')}ទេ`}
+          </div>
+        ) : hasScanOnlyPreview ? (
+          <div
+            data-testid="scan-only-zh-preview"
+            style={{
+              border: '1px solid rgba(45, 212, 191, 0.35)',
+              borderRadius: 'var(--radius-sm)',
+              background: 'rgba(15, 23, 42, 0.55)',
+              overflow: 'hidden',
+            }}
+          >
+            <div
+              style={{
+                padding: '9px 12px',
+                background: 'rgba(20, 184, 166, 0.14)',
+                borderBottom: '1px solid rgba(45, 212, 191, 0.25)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 6,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                <Subtitles size={14} color="#2DD4BF" style={{ flexShrink: 0 }} />
+                <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#99F6E4' }}>
+                  ZH SRT Preview · {scanOnlyCues.length} ឃ្លា — មិនទាន់បកប្រែខ្មែរ
+                </span>
+              </div>
+              {activeEpisode?.scanOnlySrt?.fileName && (
+                <span
+                  style={{
+                    fontSize: '0.68rem',
+                    fontFamily: 'var(--font-mono)',
+                    color: '#5EEAD4',
+                    padding: '1px 6px',
+                    borderRadius: 4,
+                    background: 'rgba(20, 184, 166, 0.18)',
+                    border: '1px solid rgba(45, 212, 191, 0.35)',
+                  }}
+                >
+                  {activeEpisode.scanOnlySrt.fileName}
+                </span>
+              )}
+            </div>
+            <div
+              style={{
+                padding: '6px 12px',
+                fontSize: '0.7rem',
+                color: '#94A3B8',
+                borderBottom: '1px solid rgba(45, 212, 191, 0.12)',
+                background: 'rgba(2, 6, 23, 0.35)',
+              }}
+            >
+              Read-only preview from Scan Only (.zh.srt) — មិនទាន់រាប់ចូលជា Script ខ្មែរទេ
+            </div>
+            <div
+              style={{
+                maxHeight: 420,
+                overflowY: 'auto',
+                display: 'flex',
+                flexDirection: 'column',
+              }}
+            >
+              {scanOnlyCues.map((cue, cueIdx) => {
+                const startSec = Number(cue?.startSec ?? cue?.start ?? 0);
+                const endSec = Number(cue?.endSec ?? cue?.end ?? 0);
+                const tsLabel = `${formatMinSec(startSec)} -> ${formatMinSec(endSec)}`;
+                const cnText = String(cue?.originalChineseText || cue?.text || '');
+                const canSeek = typeof onSeek === 'function';
+                return (
+                  <div
+                    key={`${cue?.id ?? cueIdx}-${startSec}`}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 10,
+                      padding: '7px 12px',
+                      borderBottom: cueIdx < scanOnlyCues.length - 1 ? '1px solid rgba(45, 212, 191, 0.10)' : 'none',
+                      fontSize: '0.78rem',
+                    }}
+                  >
+                    <span
+                      style={{
+                        fontFamily: 'var(--font-mono)',
+                        fontSize: '0.68rem',
+                        fontWeight: 700,
+                        color: '#5EEAD4',
+                        minWidth: 28,
+                        flexShrink: 0,
+                        paddingTop: 2,
+                      }}
+                    >
+                      #{cue?.id ?? cueIdx + 1}
+                    </span>
+                    {canSeek ? (
+                      <button
+                        type="button"
+                        onClick={() => onSeek(startSec)}
+                        style={{
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: '0.68rem',
+                          color: '#99F6E4',
+                          background: 'rgba(20, 184, 166, 0.12)',
+                          border: '1px solid rgba(45, 212, 191, 0.25)',
+                          borderRadius: 4,
+                          padding: '1px 6px',
+                          cursor: 'pointer',
+                          whiteSpace: 'nowrap',
+                          flexShrink: 0,
+                        }}
+                        title={`Seek to ${formatMinSec(startSec)}`}
+                      >
+                        {tsLabel}
+                      </button>
+                    ) : (
+                      <span
+                        style={{
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: '0.68rem',
+                          color: '#94A3B8',
+                          whiteSpace: 'nowrap',
+                          flexShrink: 0,
+                          paddingTop: 2,
+                        }}
+                      >
+                        {tsLabel}
+                      </span>
+                    )}
+                    <span
+                      style={{
+                        color: '#E2E8F0',
+                        lineHeight: 1.45,
+                        userSelect: 'text',
+                        wordBreak: 'break-word',
+                        overflowWrap: 'anywhere',
+                        minWidth: 0,
+                        flex: 1,
+                      }}
+                    >
+                      {cnText}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         ) : (
           <div style={{ textAlign: 'center', padding: '30px 15px', color: 'var(--text-muted)', border: '1px dashed var(--border-subtle)', borderRadius: 'var(--radius-sm)' }}>

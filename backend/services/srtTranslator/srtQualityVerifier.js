@@ -11,6 +11,11 @@ const {
   findDisallowedLatinWords,
   findRepeatedJunkKhmerSet,
 } = require('../../utils/translationQuality');
+const {
+  computeHardKhmerCharBudget,
+  detectBookishKhmerIssues,
+  formatBookishRepairFeedback,
+} = require('../../utils/dubbingPromptRules');
 
 const TIMESTAMP_RE = /^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s+-->\s+(\d{2}):(\d{2}):(\d{2})[,.](\d{3})$/;
 const HANZI_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
@@ -292,6 +297,18 @@ function checkSingleCueErrors(text, srcText, expectedNum, verifyContext = {}) {
   if (Array.isArray(badLatin) && badLatin.length > 0) {
     errs.push({ cue: expectedNum, code: 'DISALLOWED_LATIN', detail: `[${badLatin.join(', ')}] in "${text}"` });
   }
+  const bookish = detectBookishKhmerIssues(text, {
+    genre: verifyContext.genre || '',
+    isRecap: false,
+    durationSec: verifyContext.durationSec,
+  });
+  for (const issue of bookish.hard) {
+    errs.push({
+      cue: expectedNum,
+      code: 'BOOKISH_KHMER',
+      detail: formatBookishRepairFeedback([issue]),
+    });
+  }
   return errs;
 }
 
@@ -308,16 +325,24 @@ function checkLipSyncOverflowError(text, durationSec, expectedNum) {
   return null;
 }
 
-function checkSingleCueWarnings(text, durationSec, expectedNum) {
+function checkSingleCueWarnings(text, durationSec, expectedNum, verifyContext = {}) {
   const warns = [];
   if (!text) return warns;
-  if (BOOKISH_KHMER_RE.test(text)) warns.push({ cue: expectedNum, code: 'BOOKISH_KHMER', detail: text });
-  if (MID_ELLIPSIS_RE.test(text)) warns.push({ cue: expectedNum, code: 'MID_ELLIPSIS_PAUSE', detail: text });
-  if (FORMAL_FINAL_OR_Q_RE.test(text)) warns.push({ cue: expectedNum, code: 'FORMAL_FINAL_OR_Q', detail: text });
+  const bookish = detectBookishKhmerIssues(text, {
+    genre: verifyContext.genre || '',
+    isRecap: false,
+    durationSec,
+  });
+  for (const issue of bookish.context) {
+    warns.push({
+      cue: expectedNum,
+      code: 'BOOKISH_KHMER_CONTEXT',
+      detail: formatBookishRepairFeedback([issue]),
+    });
+  }
   if (Number.isFinite(durationSec) && durationSec > 0) {
-    const safeDur = Math.max(0.4, Math.min(4.5, durationSec));
-    const budgetChars = Math.min(82, Math.max(8, Math.round(safeDur * 16)));
-    if (text.length > Math.max(budgetChars + 14, 82) && !checkLipSyncOverflowError(text, durationSec, expectedNum)) {
+    const budgetChars = computeHardKhmerCharBudget(durationSec);
+    if (text.length > Math.max(budgetChars + 16, 48) && !checkLipSyncOverflowError(text, durationSec, expectedNum)) {
       warns.push({
         cue: expectedNum,
         code: 'LIP_SYNC_LONG',
@@ -337,18 +362,19 @@ function verifyTranslatedCues(srcCues = [], kmByIndex = {}, options = {}) {
   const failedCueIndices = new Set();
   const pseudoSegments = [];
   const sourceLanguage = options.sourceLanguage || 'zh';
+  const genre = options.genre || options.storyProfile?.primaryGenre || '';
   const allowedNames = [
     ...(Array.isArray(options.allowedNames) ? options.allowedNames : []),
     ...extractAllowedNamesFromProfile(options.storyProfile),
   ];
-  const verifyContext = { sourceLanguage, allowedNames };
+  const verifyContext = { sourceLanguage, allowedNames, genre };
 
   for (let i = 0; i < srcCues.length; i++) {
     const src = srcCues[i];
     const expectedNum = src.index || i + 1;
     const text = String(kmByIndex[expectedNum] ?? kmByIndex[String(expectedNum)] ?? '').trim();
 
-    const cueErrs = checkSingleCueErrors(text, src.text || '', expectedNum, verifyContext);
+    const cueErrs = checkSingleCueErrors(text, src.text || '', expectedNum, { ...verifyContext, durationSec: src.durationSec });
     if (cueErrs.length > 0) {
       errors.push(...cueErrs);
       failedCueIndices.add(expectedNum);
@@ -358,7 +384,7 @@ function verifyTranslatedCues(srcCues = [], kmByIndex = {}, options = {}) {
       errors.push(lipSyncErr);
       failedCueIndices.add(expectedNum);
     }
-    const cueWarns = checkSingleCueWarnings(text, src.durationSec, expectedNum);
+    const cueWarns = checkSingleCueWarnings(text, src.durationSec, expectedNum, verifyContext);
     if (cueWarns.length > 0) {
       warnings.push(...cueWarns);
     }

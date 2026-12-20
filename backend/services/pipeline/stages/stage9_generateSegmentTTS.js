@@ -133,11 +133,12 @@ async function autoShortenOverflowingSegments({
   }));
 
   const shortenPrompt = `អ្នកគឺជាអ្នកកែសម្រួល Script Dubbing កុនភាគខ្មែរអាជីព។ ឃ្លាខាងក្រោមមានសំឡេងអានខ្មែរវែងហួសប្រវែង slot វីដេអូ (overflow) ធ្វើឱ្យសំឡេងជាន់ឃ្លាបន្ទាប់។
-សូមសម្រួលឃ្លាខ្មែរឱ្យខ្លីតែបើអាចរក្សាអត្ថន័យពេញលេញនៃអត្ថបទចិនដើមបាន។ បើមិនអាចកាត់បន្ថយដោយមិនបាត់ន័យ សូមផ្តល់ currentKhmer ដដែល។
+សូមសម្រួលឃ្លាខ្មែរឱ្យខ្លីបែបភាសានិយាយពិតៗ (live spoken Khmer — hard target: ~13 Khmer chars/sec, min 6, max 78) តែបើអាចរក្សាអត្ថន័យពេញលេញនៃអត្ថបទចិនដើមបាន។ បើមិនអាចកាត់បន្ថយដោយមិនបាត់ន័យ សូមផ្តល់ currentKhmer ដដែល។
 ${KHMER_SEMANTIC_FIDELITY_RULES}
 
 ច្បាប់តឹងរ៉ឹង៖
 - ហាមមានតួអក្សរចិន (汉字) ឬតួអក្សរថៃ នៅក្នុង "khmerText" ដាច់ខាត (100% Khmer Script Only)!
+- ZERO BOOKISH KHMER: ហាមប្រើភាសាសៀវភៅ (គឺ...តើ, តើអ្នក, ហេតុអ្វីបានជា, យ៉ាងណាក៏ដោយ, ប្រសិនបើ, ត្រូវបាន, ភាព+..., ...ឡើយ), ហាម trailing ឬ?, ហាម ellipsis (.../…), ហាម ។ កណ្តាលឃ្លា។ ប្រើសំណួរនិយាយតែមួយគត់ (ទេ?, អត់?, មែនអត់?, មែនទេ?, ហ្អេ?)។
 - កុំបង្ខំកាត់បន្ថយប្រវែង។ ប្រសិនបើការកាត់បន្ថយបាត់ន័យ សូមរក្សា currentKhmer ដដែល។
 - រក្សា index និង segmentId ដូច Input ទាំងអស់។
 - EXPRESSIVE SOUNDS PROTECTION: Preserve meaningful spoken interjections, hesitation and emotion. Omit non-speech cough, sneeze, breath or pure laughter imitations from mixed spoken dialogue; never synthesize standalone non-speech cues.

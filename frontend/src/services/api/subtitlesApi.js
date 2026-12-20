@@ -354,3 +354,58 @@ export async function downloadAllChineseSrtApi({
 
 export const downloadAllScanSrtZipApi = downloadAllChineseSrtApi;
 
+/**
+ * Download ONE merged Chinese-only `.csv` file (muse.ai boy/girl workflow schema)
+ * across all specified episodes:
+ *   cue,episode,start,end,boy_girl,voice,confidence,pitch_hz,khmer_text,chinese_text
+ */
+export async function downloadAllChineseCsvApi({
+  seriesId,
+  episodeIds = [],
+  projectName = '',
+  signal,
+} = {}) {
+  const payload = { episodeIds };
+  if (projectName) payload.projectName = projectName;
+  const res = await fetch(
+    `/api/series/${encodeURIComponent(seriesId)}/download-scan-csv`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) {
+    await parseResponseJson(res, 'Failed to download Chinese CSV');
+  }
+  notifyBackendOnline();
+  const safeProject = String(projectName || '').replace(/[^\w.-]+/g, '_').replace(/^_+|_+$/g, '');
+  const fallbackName = safeProject ? `${safeProject}_zh_boy_girl.csv` : 'all_episodes_zh_boy_girl.csv';
+  const fileName = parseContentDispositionFilename(res.headers.get('Content-Disposition'), fallbackName);
+  const includedCount = Number(res.headers.get('X-CSV-Included-Count') || 0);
+  const skippedCount = Number(res.headers.get('X-CSV-Skipped-Count') || 0);
+  const totalCues = Number(res.headers.get('X-CSV-Total-Cues') || 0);
+  let skippedEpisodes = [];
+  const skippedRaw = res.headers.get('X-CSV-Skipped-Episodes');
+  if (skippedRaw) {
+    try {
+      const parsed = JSON.parse(decodeURIComponent(skippedRaw));
+      if (Array.isArray(parsed)) skippedEpisodes = parsed;
+    } catch (_) {
+      skippedEpisodes = [];
+    }
+  }
+  const blob = await res.blob();
+  triggerBrowserBlobDownload(blob, fileName);
+  return {
+    success: true,
+    fileName,
+    includedCount,
+    skippedCount,
+    totalCues,
+    skippedEpisodes,
+    size: blob.size,
+  };
+}
+

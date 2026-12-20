@@ -5,6 +5,7 @@ const {
   scanEpisodeSubtitleOnly,
   readEpisodeScanSrtFile,
   resolveBatchScanSrtEntries,
+  resolveBatchScanCsvEntries,
 } = require('../services/scanSubtitleOnlyService');
 
 const router = express.Router();
@@ -21,6 +22,21 @@ function buildMergedChineseSrtNames(rawProjectName) {
   const utf8Name = `${cleaned}_all_zh.srt`;
   const asciiStem = cleaned.replace(/[^\x20-\x7E]/g, '').replace(/^_+|_+$/g, '');
   const asciiName = asciiStem ? `${asciiStem}_all_zh.srt` : 'all_episodes_zh.srt';
+  return { asciiName, utf8Name };
+}
+
+function buildMergedChineseCsvNames(rawProjectName) {
+  const raw = typeof rawProjectName === 'string' ? rawProjectName.trim() : '';
+  if (!raw) {
+    return { asciiName: 'all_episodes_zh_boy_girl.csv', utf8Name: 'all_episodes_zh_boy_girl.csv' };
+  }
+  const cleaned = sanitizeProjectName(raw);
+  if (!cleaned || cleaned === 'drama_project') {
+    return { asciiName: 'all_episodes_zh_boy_girl.csv', utf8Name: 'all_episodes_zh_boy_girl.csv' };
+  }
+  const utf8Name = `${cleaned}_zh_boy_girl.csv`;
+  const asciiStem = cleaned.replace(/[^\x20-\x7E]/g, '').replace(/^_+|_+$/g, '');
+  const asciiName = asciiStem ? `${asciiStem}_zh_boy_girl.csv` : 'all_episodes_zh_boy_girl.csv';
   return { asciiName, utf8Name };
 }
 
@@ -160,6 +176,60 @@ router.post('/:seriesId/download-scan-srt', async (req, res) => {
       return res.status(resolveHttpErrorStatus(err)).json({
         success: false,
         error: err?.message || 'Failed to build merged Chinese SRT',
+      });
+    }
+    if (!res.writableEnded) {
+      res.destroy(err);
+    }
+  }
+});
+
+/**
+ * POST /api/series/:seriesId/download-scan-csv
+ * Streams ONE UTF-8 BOM CSV file (`cue,episode,start,end,boy_girl,voice,confidence,pitch_hz,khmer_text,chinese_text`)
+ * with per-episode local timestamps, gender metadata when available, and khmer_text left empty for muse.ai.
+ */
+router.post('/:seriesId/download-scan-csv', async (req, res) => {
+  try {
+    const { seriesId } = req.params;
+    const { episodeIds, projectName } = req.body || {};
+
+    if (!Array.isArray(episodeIds) || episodeIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No episodes selected. Please select at least one episode.',
+      });
+    }
+
+    const { included, skipped, totalCues, mergedCsvBuffer } = await resolveBatchScanCsvEntries({
+      seriesId,
+      episodeIds,
+    });
+
+    if (included.length === 0 || totalCues === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No Chinese subtitle cues are ready for the selected episodes.',
+        skippedCount: skipped.length,
+        skippedEpisodes: skipped,
+      });
+    }
+
+    const { asciiName, utf8Name } = buildMergedChineseCsvNames(projectName);
+    res.set('Content-Type', 'text/csv; charset=utf-8');
+    res.set('Content-Disposition', buildContentDisposition(asciiName, utf8Name));
+    res.set('Cache-Control', 'no-store');
+    res.set('X-CSV-Included-Count', String(included.length));
+    res.set('X-CSV-Skipped-Count', String(skipped.length));
+    res.set('X-CSV-Total-Cues', String(totalCues));
+    res.set('X-CSV-Skipped-Episodes', encodeURIComponent(JSON.stringify(skipped)));
+
+    return res.send(mergedCsvBuffer);
+  } catch (err) {
+    if (!res.headersSent) {
+      return res.status(resolveHttpErrorStatus(err)).json({
+        success: false,
+        error: err?.message || 'Failed to build merged Chinese CSV',
       });
     }
     if (!res.writableEnded) {

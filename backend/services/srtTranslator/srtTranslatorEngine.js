@@ -295,6 +295,7 @@ async function translateBatchWithSubSplit({
     nextContext,
     items: batchItems,
     sourceLanguage,
+    includeSystemPrompt: false,
   });
 
   const aiRes = await callAiJsonWithCascade({
@@ -335,6 +336,7 @@ async function translateBatchWithSubSplit({
         nextContext,
         items: subSlice,
         sourceLanguage,
+        includeSystemPrompt: false,
       });
       const retryRes = await callAiJsonWithCascade({
         prompt: retryPrompt,
@@ -360,6 +362,7 @@ async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions,
   let report = verifyTranslatedCues(srcCues, kmByIndex, {
     sourceLanguage,
     storyProfile: job.storyProfile,
+    genre: job.storyProfile?.primaryGenre || '',
   });
 
   for (let round = 1; round <= 2 && !report.passed && report.failedCueIndices.length > 0; round++) {
@@ -407,6 +410,7 @@ async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions,
         customDirection: job.customDirection,
         repairItems,
         sourceLanguage,
+        includeSystemPrompt: false,
       });
       const res = await callAiJsonWithCascade({
         prompt,
@@ -434,6 +438,7 @@ async function runAutoRepairPass({ job, srcCues, kmByIndex, signal, callOptions,
     report = verifyTranslatedCues(srcCues, kmByIndex, {
       sourceLanguage,
       storyProfile: job.storyProfile,
+      genre: job.storyProfile?.primaryGenre || '',
     });
   }
 

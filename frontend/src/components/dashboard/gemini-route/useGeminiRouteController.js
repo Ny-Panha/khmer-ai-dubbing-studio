@@ -151,6 +151,7 @@ export function useGeminiRouteController(props) {
     currentSeriesId,
     selectedTargetEpisodes: queueView.selectedTargetEpisodes,
     pipelineMode: setup.pipelineMode === 'standard' ? 'standard' : 'fast_ocr',
+    concurrency: queueView.stepConcurrencies?.translate ?? 2,
     onRefreshEpisode: refreshEpisodeIfOriginActive,
     onRefreshSeries: refreshSeriesIfOriginActive,
   });

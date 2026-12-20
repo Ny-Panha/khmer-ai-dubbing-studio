@@ -617,7 +617,7 @@ test('Non-Chinese SenseVoice ASR hallucinations are auto-dropped at Stage 4, Sti
 
   assert.deepEqual(
     sampleSegments.map((s) => backendTq.isNonChineseAsrHallucination(s)),
-    [true, true, false, false, false]
+    [true, false, false, false, false]
   );
   assert.deepEqual(
     sampleSegments.map((s) => frontendTq.isNonChineseAsrHallucination(s)),
@@ -625,20 +625,21 @@ test('Non-Chinese SenseVoice ASR hallucinations are auto-dropped at Stage 4, Sti
     'Backend & frontend isNonChineseAsrHallucination must have 100% parity'
   );
 
-  // Stage 4 filter keeps Chinese ASR speech and drops English/punctuation hallucinations
+  // Stage 4 keeps real short answer words while dropping unrelated English/punctuation hallucinations.
   const stage4Filtered = filterValidChineseAsrSegments([
     { startSec: 1, endSec: 2, text: 'The.', chineseText: 'The.' },
     { startSec: 3, endSec: 4, spokenAudioText: '你好，快过来！', text: '你好，快过来！' },
     { startSec: 5, endSec: 6, text: 'Yeah.' },
   ]);
-  assert.equal(stage4Filtered.length, 1);
+  assert.equal(stage4Filtered.length, 2);
   assert.equal(stage4Filtered[0].text, '你好，快过来！');
+  assert.equal(stage4Filtered[1].text, 'Yeah.');
 
   // ChunkOrchestrator stitcher filters cached/stitched audio_asr hallucinations while preserving visual_ocr
   const stitched = stitchAndDeduplicateSegments(sampleSegments);
   assert.deepEqual(
     stitched.map((s) => s.originalChineseText),
-    ['E=MC²', '好 OK!', 'Okay']
+    ['Yeah.', 'E=MC²', '好 OK!', 'Okay']
   );
 });
 
@@ -697,8 +698,8 @@ test('runRepairBrokenSegmentsJob: auto-drops non-Chinese audio_asr hallucination
               startSec: 4,
               endSec: 6,
               evidenceSource: 'sense_voice_local',
-              spokenAudioText: 'Yeah.',
-              chineseText: 'Yeah.',
+              spokenAudioText: 'Clearly.',
+              chineseText: 'Clearly.',
               khmerText: '។',
               audioUrl: null,
             },

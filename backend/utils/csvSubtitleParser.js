@@ -7,7 +7,7 @@
  */
 
 const { parseSrtTimestamp, formatSrtTimestamp, isKhmerText, extractLeadingGenderTag } = require('./subtitleParser');
-const { getNonSpeechLabel } = require('./translationQuality');
+const { getNonSpeechLabel, isShortEnglishDialogueCue } = require('./translationQuality');
 const { createCanonicalSegment, GENERATION_MODES } = require('../services/pipeline/pipelineTypes');
 const { deduplicateFastOcrCues } = require('../services/pipeline/stages/stage3VisionBatchRunner');
 
@@ -365,7 +365,7 @@ function parseGenderCsvContent(csvText = '') {
     part: findColumnIndex(headers, ['part', 'ep_5min', 'episode', 'ep', 'ep_id', 'episode_id', 'ep_label', 'episode_number', 'ep_num']),
     start: findColumnIndex(headers, ['start', 'start_time', 'start_sec', 'startsec', 'from']),
     end: findColumnIndex(headers, ['end', 'end_time', 'end_sec', 'endsec', 'to']),
-    gender: findColumnIndex(headers, ['gender', 'voice_gender', 'speaker_gender', 'sex']),
+    gender: findColumnIndex(headers, ['gender', 'boy_girl', 'gender_label', 'voice_gender', 'speaker_gender', 'sex']),
     voice: findColumnIndex(headers, ['voice', 'voice_id', 'khmer_voice_id', 'tts_voice']),
     confidence: findColumnIndex(headers, ['confidence', 'gender_confidence', 'conf']),
     medianF0: findColumnIndex(headers, ['median_f0_hz', 'f0_hz', 'pitch_hz', 'median_f0']),
@@ -900,7 +900,9 @@ function buildAudioInvalidationPatch(seg, { voiceChanged = false } = {}) {
   return {
     audioOutdated: true,
     audioGenerated: false,
-    ttsStatus: hadAudio ? 'outdated' : (seg?.ttsStatus || 'pending'),
+    ttsStatus: hadAudio
+      ? 'outdated'
+      : (seg?.ttsStatus === 'skipped_non_speech' ? 'pending' : (seg?.ttsStatus || 'pending')),
     status: 'translated',
     audioUrl: null,
     audioPath: null,
@@ -913,6 +915,26 @@ function buildAudioInvalidationPatch(seg, { voiceChanged = false } = {}) {
     voiceAudioVariants: null,
     deliveryVariants: null,
     ...(voiceChanged ? { userOverridden: false, voiceOverride: null } : {}),
+  };
+}
+
+function clearStaleNonSpeechStateForDialogue(seg, sourceText) {
+  if (!isShortEnglishDialogueCue(sourceText)) return seg;
+  const hasKhmerText = Boolean(String(
+    seg?.khmerTranslatedText || seg?.khmerText || seg?.khmer || seg?.textKh || ''
+  ).trim());
+  return {
+    ...seg,
+    skipTts: false,
+    skipTTS: false,
+    keepOriginal: false,
+    ...(seg.ttsStatus === 'skipped_non_speech' ? { ttsStatus: 'pending' } : {}),
+    ...(seg.translationStatus === 'skipped_non_speech'
+      ? { translationStatus: hasKhmerText ? 'translated' : 'review_needed' }
+      : {}),
+    ...(seg.status === 'skipped_non_speech'
+      ? { status: hasKhmerText ? 'translated' : 'review_needed' }
+      : {}),
   };
 }
 
@@ -986,7 +1008,9 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
         if (voiceChanged) voiceChangedCount += 1;
 
         const existingKh = getExistingSegmentKhmerText(seg);
-        const keepOriginal = cue.keepOriginal === true || cue.skipTts === true;
+        const sourceText = cue.chineseText || cue.originalChineseText || cue.text;
+        const shortEnglishDialogueCue = isShortEnglishDialogueCue(sourceText);
+        const keepOriginal = !shortEnglishDialogueCue && (cue.keepOriginal === true || cue.skipTts === true);
         const nextKh = keepOriginal ? '' : String(cue.text || '').trim();
         const textChanged = Boolean(nextKh && existingKh !== nextKh);
         if (textChanged) textReplacedCount += 1;
@@ -1006,6 +1030,9 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
               status: 'skipped_non_speech',
             }
           : (nextKh ? applyKhmerTextReplacement(seg, nextKh) : { ...seg });
+        if (!keepOriginal) {
+          working = clearStaleNonSpeechStateForDialogue(working, sourceText);
+        }
 
         const shouldInvalidateAudio = Boolean(textChanged || voiceChanged || keepOriginal);
         if (shouldInvalidateAudio) {
@@ -1019,6 +1046,18 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
           working = {
             ...working,
             ...patch,
+          };
+        }
+
+        const nextZh = String(cue.chineseText || '').trim();
+        if (nextZh) {
+          working = {
+            ...working,
+            originalChineseText: nextZh,
+            chineseText: nextZh,
+            originalText: nextZh,
+            original: nextZh,
+            textZh: nextZh,
           };
         }
 
@@ -1051,7 +1090,9 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
     .map((cue, idx) => {
       const patch = buildSegmentPatchFromCsvCue(cue, defaultGender);
       const text = cue.text || cue.chineseText;
-      const keepOriginal = cue.keepOriginal === true || cue.skipTts === true;
+      const sourceText = cue.chineseText || cue.originalChineseText || text;
+      const shortEnglishDialogueCue = isShortEnglishDialogueCue(sourceText);
+      const keepOriginal = !shortEnglishDialogueCue && (cue.keepOriginal === true || cue.skipTts === true);
       const isKm = !keepOriginal && (isKhmerText(text) || sliceHasKhmer);
       return createCanonicalSegment(
         {
@@ -1165,7 +1206,11 @@ function applySrtSegmentsToExisting(existingSegments = [], incomingSegments = []
         if (matchIdx === -1) return { ...seg };
         const incoming = incomingList[matchIdx];
         const existingKh = getExistingSegmentKhmerText(seg);
-        const keepOriginal = incoming.keepOriginal === true || incoming.skipTts === true;
+        const sourceText = incoming.originalChineseText || incoming.chineseText ||
+          seg.originalChineseText || seg.chineseText || '';
+        const shortEnglishDialogueCue = isShortEnglishDialogueCue(sourceText);
+        const keepOriginal = !shortEnglishDialogueCue &&
+          (incoming.keepOriginal === true || incoming.skipTts === true);
         const nextKh = keepOriginal ? '' : (getExistingSegmentKhmerText(incoming) || String(incoming.text || '').trim());
         const textChanged = Boolean(nextKh && existingKh !== nextKh);
         if (textChanged) textReplacedCount += 1;
@@ -1211,6 +1256,9 @@ function applySrtSegmentsToExisting(existingSegments = [], incomingSegments = []
               status: 'skipped_non_speech',
             }
           : (nextKh ? applyKhmerTextReplacement(seg, nextKh) : { ...seg });
+        if (!keepOriginal) {
+          working = clearStaleNonSpeechStateForDialogue(working, sourceText);
+        }
         working = { ...working, ...tagVoicePatch };
 
         const shouldInvalidateAudio = Boolean(textChanged || voiceChanged || keepOriginal);

@@ -283,12 +283,12 @@ function isSelectiveCacheUpToDate(cacheDir, inputVideoPath, stemPath, speechInte
   if ((meta.sourceStemKind || "legacy_no_vocals") !== expectedStemKind) return false;
   try {
     const merged = mergeAndPadSelectiveIntervals(speechIntervals);
+    if (merged.length === 0) return false;
     const expectedHash = computeSelectiveIntervalsHash(merged);
     const origMtime = Math.floor(fs.statSync(inputVideoPath).mtimeMs);
     const stemMtime = Math.floor(fs.statSync(stemPath).mtimeMs);
     return (
       meta.intervalsHash === expectedHash &&
-      meta.intervalCount === merged.length &&
       meta.sourceMtimeMs === origMtime &&
       meta.noVocalsMtimeMs === stemMtime &&
       fs.statSync(selectivePath).size > 44
@@ -325,6 +325,23 @@ async function applyCleanBgmModePostProcess({
       spokenSeconds: 0,
       remixTimeSec: 0,
       cacheBust: stemInfo.hasPureFullStem && effectiveStemPath !== baseNoVocalsPath,
+    };
+  }
+
+  if (!Array.isArray(speechIntervals) || speechIntervals.length === 0) {
+    return {
+      finalPath: effectiveStemPath,
+      cleanBgmMode: "full",
+      selectiveApplied: false,
+      fallbackToFull: true,
+      hasPureFullStem: stemInfo.hasPureFullStem,
+      isLegacyStem: !stemInfo.hasPureFullStem,
+      sourceStemKind: stemInfo.stemKind,
+      legacyStemWarning: !stemInfo.hasPureFullStem ? (stemInfo.warning || LEGACY_SUBTITLE_HYBRID_STEM_WARNING) : null,
+      intervalCount: 0,
+      spokenSeconds: 0,
+      remixTimeSec: 0,
+      cacheBust: false,
     };
   }
 

@@ -46,6 +46,12 @@ const {
   normalizeGenre,
 } = require('../../../utils/dramaGenreUtils');
 const {
+  DRAMA_DUBBING_SYSTEM_PROMPT,
+  computeHardKhmerCharBudget,
+  detectBookishKhmerIssues,
+  formatBookishRepairFeedback,
+} = require('../../../utils/dubbingPromptRules');
+const {
   getTranslationCacheKey,
   getCachedTranslation,
   setCachedTranslation,
@@ -460,7 +466,13 @@ function buildSingleLineRescueFeedback(qualityRes = null, candidateKhmer = '', s
     return (
       `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED because it contained ZERO Khmer letters. ` +
       `Because the Chinese source includes a dialogue word/particle (such as 呢, 吧, 吗, 我, 你) alongside a name, you MUST include at least one natural spoken Khmer word ` +
-      `(e.g., "呢夜辰" ➜ "នែ! Ye Chen" or "ចុះ Ye Chen?", "林峰吧" ➜ "គឺ Lin Feng មែនទេ?") — NEVER output Latin-only without Khmer letters.`
+      `(e.g., "呢夜辰" ➜ "នែ! Ye Chen" or "ចុះ Ye Chen?", "林峰吧" ➜ "Lin Feng មែនទេ?") — NEVER output Latin-only without Khmer letters.`
+    );
+  }
+  if (code === 'BOOKISH_KHMER') {
+    return (
+      `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED because it used stiff/bookish written Khmer (${reason}). ` +
+      `Rewrite it into short, live spoken Cambodian dubbing Khmer (zero គឺ...តើ, zero តើអ្នក, zero trailing ឬ?, zero ellipsis .../…, zero mid-dialogue ។, zero textbook connectors).`
     );
   }
   return (
@@ -923,7 +935,7 @@ async function generateModeSpecificScript({
           : null;
         const effectiveDur = Math.min(rawDur, slotUntilNext, reliableSpeechDur || rawDur, 4.5);
 
-        // កំហិតពាក្យ និងតួអក្សរខ្មែរសមស្របនឹងល្បឿនអានពិតរបស់ Edge TTS Khmer (~16 តួអក្សរ/វិនាទី)
+        // កំហិតពាក្យ និងតួអក្សរខ្មែរសមស្របនឹងល្បឿនអានពិតរបស់ Edge TTS Khmer (~13 តួអក្សរ/វិនាទី, min 6, max 78)
         const slotBudget = computeKhmerSlotBudget(effectiveDur);
         const maxWords = slotBudget.maxKhmerWords;
         const maxChars = slotBudget.maxKhmerChars;
@@ -974,6 +986,7 @@ async function generateModeSpecificScript({
           durationSec: slotBudget.durationSec,
           maxKhmerWords: maxWords,
           maxKhmerChars: maxChars,
+          hardMaxKhmerChars: computeHardKhmerCharBudget(slotBudget.durationSec),
           sourceChineseToTranslate: targetToTranslate,
           ...(shortContext?.prevContext ? { prevContext: shortContext.prevContext } : {}),
           ...(shortContext?.nextContext ? { nextContext: shortContext.nextContext } : {}),
@@ -1026,13 +1039,15 @@ async function generateModeSpecificScript({
       const genreGlossarySection = '';
 
       const modeAPrompt = `
+${DRAMA_DUBBING_SYSTEM_PROMPT}
+
 អ្នកគឺជាអ្នកបកប្រែ និងសម្រួលសាច់រឿងចិនទៅជាភាសាខ្មែរសម្រាប់ DragonDub AI (Master Theatrical Drama Dubbing Translator & Script Director).
 MODE A - FAITHFUL DIALOGUE TRANSLATION (ការបកប្រែពាក្យសន្ទនាតាមបន្ទាត់អក្សរចិនដើម ១០០% Line-by-Line Chinese Dialogue).
 
 0. MANDATORY OCR TYPO AUTO-CORRECTION (កែអក្សរចិន OCR ចាប់ខុសដោយស្វ័យប្រវត្តិមុនបកប្រែ — TOP PRIORITY):
 - មុននឹងបកប្រែឃ្លានីមួយៗ ត្រូវពិនិត្យមើលអក្សរចិនក្នុង "sourceChineseToTranslate" ដែលទំនងជា Stage 3 OCR ចាប់ច្រឡំរូបរាង ឬសំឡេង ដោយផ្អែកលើបរិបទប្រយោគមុខ-ក្រោយ (prevContext, nextContext, surroundingAudioContext, [Previous Lines], [Upcoming Lines Preview])។
 - កែអក្សរចិនខុសទាំងនោះក្នុងចិត្តឱ្យត្រូវជាមុនសិន រួចបកប្រែតាម **អត្ថន័យពិតត្រឹមត្រូវ** ជាភាសាខ្មែរ (ហាមដាច់ខាតបកប្រែត្រង់ៗតាមអក្សរ OCR ខុសដែលធ្វើឱ្យបាត់ន័យ ឬឆ្គង)៖
-  * ឧទាហរណ៍ OCR ខុសរូបរាង៖ "哦不我是望說" ➜ OCR ចាប់ 想 ច្រឡំជា 望 (ពាក្យពិតគឺ "哦不我是想说") ➜ បកប្រែថា "អត់ទេ ខ្ញុំចង់ថា..."
+  * ឧទាហរណ៍ OCR ខុសរូបរាង៖ "哦不我是望說" ➜ OCR ចាប់ 想 ច្រឡំជា 望 (ពាក្យពិតគឺ "哦不我是想说") ➜ បកប្រែថា "អត់ទេ ខ្ញុំចង់ថា"
   * ឧទាហរណ៍ OCR ខុសតួអក្សរ៖ "20方" ➜ "20万", "生目" ➜ "生日", "憨了什么坏" ➜ "憋了什么坏"។
 
 1. MANDATORY PRE-TRANSLATION CAST REGISTRY & GENRE LOCKING:
@@ -1048,14 +1063,14 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 2. MANDATORY DUBBING TRANSLATION STYLE: 📝 ខ្លីចំអត្ថន័យ (COMPACT & PUNCHY SUBTITLE STYLE — SHORT & NATURAL SPOKEN KHMER):
 - ត្រូវបកប្រែតាមបែប **ខ្លីចំអត្ថន័យ (Short Spoken Subtext)**៖ បកយកតែខ្លឹមសារពិតដែលតួអង្គចង់និយាយ ជាភាសាខ្មែរនិយាយធម្មជាតិខ្លីៗ ច្បាស់ ស្តាប់យល់ភ្លាម (សម្រាប់ឃ្លាសន្ទនាធម្មតា ព្យាយាមឱ្យនៅត្រឹម ៤–៨ ពាក្យខ្មែរ ក្នុងការបកប្រែលើកដំបូងតែម្តង / single-pass internal tightening)។
 - ហាមដាច់ខាតបកត្រង់ពាក្យចិនមួយទល់មួយ (Word-for-Word Literal Chinese) ឬសរសេរវែងអន្លាយ! មុននឹងបញ្ចេញ JSON សម្រាប់ឃ្លានីមួយៗ ត្រូវកាត់ពាក្យអូសបន្លាយ/ពាក្យតភ្ជាប់ឥតប្រយោជន៍ចេញ (ឧ. "និងត្រូវ...", "ថែមទាំង...របាយការណ៍...", "ដែលមាន...") ហើយផ្ទៀងផ្ទាត់ឡើងវិញថាអត្ថន័យដើមមិនបាត់បង់ឡើយ៖
-  * "你太物质了" ➜ "អ្នកឱ្យតម្លៃលុយពេកហើយ។" (ហាមបកត្រង់ពាក្យចិនថា "អ្នកសម្ភារៈពេកហើយ"!)
-  * "哦不我是望說" (OCR typo for 哦不我是想说) ➜ "អត់ទេ ខ្ញុំចង់ថា..."
-  * "另外每人300字检讨" ➜ "ម្នាក់ៗសរសេរសារភាពកំហុស ៣០០ អក្សរទៀត។"
-  * "全市公开通报" ➜ "ប្រកាសជាសាធារណៈទូទាំងក្រុង។"
-  * "預估47分鐘" ➜ "ប៉ាន់ស្មានថាសល់ ៤៧ នាទី។"
+  * "你太物质了" ➜ "អ្នកឱ្យតម្លៃលុយពេកហើយ" (ហាមបកត្រង់ពាក្យចិនថា "អ្នកសម្ភារៈពេកហើយ"!)
+  * "哦不我是望說" (OCR typo for 哦不我是想说) ➜ "អត់ទេ ខ្ញុំចង់ថា"
+  * "另外每人300字检讨" ➜ "ម្នាក់ៗសរសេរសារភាពកំហុស ៣០០ អក្សរទៀត"
+  * "全市公开通报" ➜ "ប្រកាសជាសាធារណៈទូទាំងក្រុង"
+  * "預估47分鐘" ➜ "ប៉ាន់ស្មានថាសល់ ៤៧ នាទី"
   * "每种50分" ➜ "មួយប្រភេទ ៥០ពិន្ទុ" (ហាមបកវែង "ប្រភេទនីមួយៗបាន ៥០ពិន្ទុ")
   * "全是合体大佬" ➜ "សុទ្ធតែកំពូលអ្នកក្បាច់គុន!"
-- maxKhmerWords និង maxKhmerChars ជាគោលដៅសម្រាប់ TTS (SOFT TARGETS)។ ព្យាយាមបកប្រែឱ្យខ្លីស្អាតសមនឹងរយៈពេលឃ្លា (ដើម្បីឱ្យ TTS អានទាន់នៅល្បឿន <= 1.18x មិនបែកសំឡេង); អនុញ្ញាតឱ្យលើសគោលដៅតែពេលគ្មានពាក្យខ្លីជាងនេះដែលអាចរក្សាន័យពេញលេញបាន។
+- hardMaxKhmerChars = 13 Khmer chars/sec (min 6, max 78) — កាត់ពាក្យអូសបន្លាយដំបូង ហាមកាត់ន័យដើម; maxKhmerWords និង maxKhmerChars ជាគោលដៅសម្រាប់ TTS (SOFT TARGETS)។ ព្យាយាមបកប្រែឱ្យខ្លីស្អាតសមនឹងរយៈពេលឃ្លា (ដើម្បីឱ្យ TTS អានទាន់នៅល្បឿន <= 1.18x មិនបែកសំឡេង); អនុញ្ញាតឱ្យលើសគោលដៅតែពេលគ្មានពាក្យខ្លីជាងនេះដែលអាចរក្សាន័យពេញលេញបាន។
 
 3. GENRE-SPECIFIC KHMER VOCABULARY & LIP-SYNC PACING RULE (<= 5.5 syllables/sec):
 - រឿងបុរាណ / រាជវាំង / គុណនិយម (ancient)៖ ប្រើរាជស័ព្ទ និងពាក្យគុណនិយមខ្មែរពិតប្រាកដ (ព្រះអង្គ, ព្រះនាង, ទូលបង្គំ, ខ្ញុំម្ចាស់, ម្ចាស់បង, សិស្សប្អូន, គ្រូពេទ្យទេព, បក្ស, ថាមពលធាតុ)។
@@ -1096,8 +1111,8 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
   * Signal 1 (Visual Evidence): ពិនិត្យ "visualGender" និង "speakerVisualHint" ពីការស្កេនមុខ សក់ និងសម្លៀកបំពាក់តួអង្គក្នុងវីដេអូ។
   * Signal 2 (Conversational Turn-Taking A -> B -> A -> B): បើឃ្លាទី N ហៅឈ្មោះ ឬងារបុរស ("皇上 / 师兄 / 总裁 / 老公 / ព្រះអង្គ / ម្ចាស់បង / លោកប្រធាន") នោះអ្នកនិយាយឃ្លាទី N ច្រើនតែជាស្ត្រី (female) ឬកូនចៅ ហើយឃ្លាឆ្លើយតបបន្ទាប់ N+1 គឺជាបុរស (male) ឆ្លើយតប! ផ្ទុយទៅវិញ បើឃ្លាទី N ហៅស្ត្រី ("皇后 / 师妹 / 夫人 / 小姐 / 老婆 / ព្រះមហេសី / សិស្សប្អូនស្រី / អ្នកនាង") ឃ្លាទី N ច្រើនតែជាបុរស (male) និយាយ ហើយឃ្លាបន្ទាប់ N+1 គឺជាស្ត្រី (female) ឆ្លើយតប! ហាមដាច់ខាតឃើញពាក្យហៅងារបុរសក្នុងប្រយោគ ហើយដាក់អ្នកនិយាយជាប្រុស!
   * Signal 3 (Pronoun & Kinship Context):
-    - ស្ត្រីហៅខ្លួនឯងថា៖ 臣妾, 奴婢, 本宫, 本妃, ខ្ញុំម្ចាស់, នាងខ្ញុំ, អូន ➜ gender: "female" (Sreymom)។
-    - បុរសហៅខ្លួនឯងថា៖ 朕, 本王, 本尊, 本座, 微臣, ទូលបង្គំ, យើងខ្ញុំព្រះករុណា, បង, ខ្ញុំបាទ ➜ gender: "male" (Piseth)។
+    - ស្ត្រីហៅខ្លួនឯងថា៖ 臣妾, 奴婢, 本宫, 本妃, ខ្ញុំម្ចាស់, នាងខ្ញុំ (ancient/formal detection only), អូន ➜ gender: "female" (Sreymom)។
+    - បុរសហៅខ្លួនឯងថា៖ 朕, 本王, 本尊, 本座, 微臣, ទូលបង្គំ, យើងខ្ញុំព្រះករុណា, បង, ខ្ញុំបាទ (ancient/formal detection only — NEVER output in modern dialogue) ➜ gender: "male" (Piseth)។
 - ពិនិត្យ VOICE_PITCH (cueVoicePitchTag / acousticPitchHz) & VISUAL_FACE (cueVisualFaceTag):
   • បើ acousticPitchHz >= 170Hz (ឬ cueVoicePitchTag គឺ FEMALE) ឬ visualGender គឺ female: អ្នកត្រូវតែកំណត់ "gender": "female", "voiceGender": "female", និង "speaker": "ស្រី" (ឬ "តួឯកស្រី" / ឈ្មោះតួស្រី)។
   • បើ acousticPitchHz <= 155Hz (ឬ cueVoicePitchTag គឺ MALE) ឬ visualGender គឺ male: អ្នកត្រូវតែកំណត់ "gender": "male", "voiceGender": "male", និង "speaker": "ប្រុស" (ឬ "តួឯកប្រុស" / ឈ្មោះតួប្រុស)។
@@ -1117,7 +1132,7 @@ ${userDirection ? `User Custom Direction: ${userDirection}` : ''}
 9. ច្បាប់រក្សាពាក្យកម្រិត ប្រធានច្បាស់ និងភាសាខ្មែរធម្មជាតិ (ANTI-TRANSLATIONESE — MANDATORY QUALITY RULES):
 - RULE 1 — រក្សាពាក្យកម្រិត និងបរិមាណ (KEEP DEGREE WORDS): ហាមដាច់ខាតកាត់ពាក្យកម្រិត/បរិមាណចោលដើម្បីឱ្យចុះ "maxKhmerWords"! ពាក្យកម្រិតដូចជា 一点/有点 (បន្តិច / ល្មមៗ / គ្រាន់បើបន្តិច), 很/非常 (ខ្លាំង / ណាស់ / មែនទែន), 更 (កាន់តែ), 太 (ពេក), 只/才 (ត្រឹមតែ / ទើបតែ) ត្រូវតែរក្សាទុកក្នុងអត្ថបទខ្មែរជានិច្ច។ បើប្រយោគលើសចំនួនពាក្យ ត្រូវបង្រួមពាក្យអូសបន្លាយកន្លែងផ្សេងជំនួស ហាមកាត់ពាក្យកម្រិតចោលឡើយ! (ឧ. "好一点的人" ➜ "មនុស្សគ្រាន់បើបន្តិច" ឬ "មនុស្សល្មមៗ" — ហាមកាត់ "បន្តិច/ល្មមៗ" ចោល!)
 - RULE 2 — បញ្ជាក់ប្រធានឱ្យច្បាស់ (EXPLICIT SUBJECT): ពេលការលុបប្រធាន (Subject) ចោលធ្វើឱ្យវិលន័យ ឬច្រឡំថា «អ្នកណា» ជាអ្នកធ្វើអំពើ (ឧ. 舍不得 = បក្ស/គេ/ពួកគេ «មិនដាច់ចិត្តចំណាយ/លះបង់» នរណាម្នាក់ — ហាមបក 舍不得 ថា «មិនស្ដាយ» ព្រោះវាផ្ទុយន័យទាំងស្រុង!) ប្រយោគខ្មែរត្រូវតែបញ្ចេញឈ្មោះប្រធានឱ្យច្បាស់តាមបរិបទ (គេ / បក្ស / ពួកគេ / គាត់ / ខ្ញុំ / ឯង...)។ (ឧ. "连好一点的都舍不得" ➜ "សូម្បីរបស់ល្អបន្តិច ក៏គេមិនដាច់ចិត្តចំណាយដែរ" — ហាមសរសេរ "ក៏មិនស្ដាយ"!)
-- RULE 3 — សំណួរភាសាខ្មែរធម្មជាតិ (NATURAL KHMER QUESTIONS — ONE MARKER ONLY): សំណួរបញ្ច្រាសចិន (难道...吗 / 难道...不是... / 不是...吗) ត្រូវបកជាភាសាខ្មែរនិយាយធម្មជាតិដោយ**រក្សាពាក្យបដិសេធ "មិនមែន" (不是)** និងប្រើពាក្យសួរខ្មែរ**តែមួយគត់** (ដូចជា "...ទេឬ?" ឬ "...មែនទេ?") — ហាមដាច់ខាតលុប "មិនមែន" ចោល, ហាមដាក់ពាក្យសួរជាន់គ្នា ២ ដង (ដូច "ឬមួយ..." នៅខាងដើម ហើយបូក "...ទេឬក៏អ្វី?" / "...ឬក៏អ្វី?" / "...ទេឬ?" នៅខាងចុង), និងហាមចម្លងរចនាសម្ព័ន្ធប្រយោគចិនពាក្យតាមពាក្យ! (ឧ. "难道你不是来找我的" ➜ ត្រូវបក "ឯងមិនមែនមករកខ្ញុំទេឬ?" ឬ "ឯងមិនមែនមករកខ្ញុំមែនទេ?" — ហាមដាច់ខាត "ឬមួយឯងមិនមែនមករកខ្ញុំទេឬក៏អ្វី?" ឬកាត់ "មិនមែន" ចោល!)
+- RULE 3 — សំណួរភាសាខ្មែរធម្មជាតិ (NATURAL KHMER QUESTIONS — ONE MARKER ONLY): សំណួរបញ្ច្រាសចិន (难道...吗 / 难道...不是... / 不是...吗) ត្រូវបកជាភាសាខ្មែរនិយាយធម្មជាតិដោយ**រក្សាពាក្យបដិសេធ "មិនមែន" (不是)** និងប្រើពាក្យសួរខ្មែរ**តែមួយគត់** (ដូចជា "...ទេ?" ឬ "...អត់?" ឬ "...មែនអត់?" ឬ "...មែនទេ?" — ហាមប្រើ trailing ឬ?) — ហាមដាច់ខាតលុប "មិនមែន" ចោល, ហាមដាក់ពាក្យសួរជាន់គ្នា ២ ដង (ដូច "ឬមួយ..." នៅខាងដើម ហើយបូក "...ឬក៏អ្វី?" នៅខាងចុង), និងហាមចម្លងរចនាសម្ព័ន្ធប្រយោគចិនពាក្យតាមពាក្យ! (ឧ. "难道你不是来找我的" ➜ ត្រូវបក "ឯងមិនមែនមករកខ្ញុំទេ?" ឬ "ឯងមិនមែនមករកខ្ញុំមែនទេ?" — ហាមដាច់ខាត "ឬមួយឯងមិនមែនមករកខ្ញុំឬក៏អ្វី?" ឬកាត់ "មិនមែន" ចោល!)
 - RULE 4 — សព្វនាមតាមទំនាក់ទំនង (បង/អូន & ម៉ាក់/ប៉ា-កូន): មុនបកប្រែ "我/你" ត្រូវកំណត់ "addressee" + "relationshipType" + "pronounPair" ជាមុនសិន៖
   * Couple ("couple"): បើតួអង្គ ២ នាក់ជាសង្សារ ប្ដីប្រពន្ធ គូដណ្ដឹង ឬកំពុងស្រឡាញ់គ្នា ត្រូវបកជា **"បង / អូន"** ជានិច្ច (ប្រុសទៅស្រី: ខ្លួនឯង="បង", ស្រី="អូន"; ស្រីទៅប្រុស: ខ្លួនឯង="អូន", ប្រុស="បង") — ហាមប្រើ "ខ្ញុំ / អ្នក" រវាងគូស្នេហ៍ លើកលែងតែឈុតបែកគ្នា ឬឈ្លោះគ្នាធ្ងន់ធ្ងរ (ឧ. ស្រីនិយាយទៅសង្សារប្រុស "我哪说什么了你怕啥" ➜ "អូននិយាយអីទៅ? បងខ្លាចស្អីគេ?")។
   * Parent-Child ("parent_child"): កូន→ប៉ា/ម៉ាក់ = **"កូន / ប៉ា-ម៉ាក់"**; ប៉ា/ម៉ាក់→កូន = **"ប៉ា-ម៉ាក់ / កូន"**។
@@ -1494,20 +1509,42 @@ Return JSON ONLY matching this schema:
       }
     }
 
-    // Bounded Auto-Retry for isolated omitted/broken or severely truncated lines (never touches already healthy segments)
+    // Bounded Auto-Retry for isolated omitted/broken, severely truncated, or Tier-A bookish lines (never touches already healthy segments)
     const needsStage6AutoRetry = (seg) => {
       if (!seg || hasManualTextOverride(seg) || shouldSkipNonSpeechTts(seg)) return false;
       const srcCn = String(seg.originalChineseText || seg.chineseText || seg.originalText || '').trim();
       if (!srcCn) return false;
-      return (
+      if (
         isPlaceholderTranslationText(seg.khmerTranslatedText, srcCn, seg) ||
         isSuspiciouslyShortKhmerTranslation(srcCn, seg.khmerTranslatedText)
-      );
+      ) {
+        return true;
+      }
+      const bookish = detectBookishKhmerIssues(seg.khmerTranslatedText, {
+        genre: effectiveGenre,
+        isRecap: false,
+        durationSec: seg.duration,
+      });
+      return bookish.totalHard > 0;
     };
     const missingRetryIndices = [];
     for (let idx = 0; idx < dialogueList.length; idx++) {
       const s = dialogueList[idx];
       if (needsStage6AutoRetry(s)) {
+        const srcCn = String(s.originalChineseText || s.chineseText || s.originalText || '').trim();
+        if (s.khmerTranslatedText && !isPlaceholderTranslationText(s.khmerTranslatedText, srcCn, s) && !rejectedByGlobalIdx.has(idx)) {
+          const bookish = detectBookishKhmerIssues(s.khmerTranslatedText, {
+            genre: effectiveGenre,
+            isRecap: false,
+            durationSec: s.duration,
+          });
+          if (bookish.totalHard > 0) {
+            rejectedByGlobalIdx.set(idx, {
+              quality: { valid: false, code: 'BOOKISH_KHMER', reason: formatBookishRepairFeedback(bookish) },
+              candidateKhmer: s.khmerTranslatedText,
+            });
+          }
+        }
         missingRetryIndices.push(idx);
       }
     }
@@ -1599,16 +1636,17 @@ Return JSON ONLY matching this schema:
             return fb ? { ...baseItem, previousAttemptRejectedBecause: fb } : baseItem;
           });
           const retryGlossaryPrompt = buildStage6SeriesGlossaryPrompt(seriesGlossary);
-          const retryPrompt = `
-អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ ឃ្លាខាងក្រោមត្រូវបានរំលង ឬមានអត្ថបទមិនគ្រប់លក្ខណៈពីជំហានមុន — សូមបកប្រែឃ្លានីមួយៗឡើងវិញបែប 📝 ខ្លីចំអត្ថន័យ (Short & Natural Spoken Khmer) ឱ្យបានពេញលេញជាភាសាខ្មែរធម្មជាតិ ១០០%។${retryGlossaryPrompt}
+          const retryPrompt = `${DRAMA_DUBBING_SYSTEM_PROMPT}
+
+អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ ឃ្លាខាងក្រោមត្រូវបានរំលង ឬមានអត្ថបទមិនគ្រប់លក្ខណៈ/ភាសាសៀវភៅពីជំហានមុន — សូមបកប្រែឃ្លានីមួយៗឡើងវិញបែប 📝 ខ្លីចំអត្ថន័យ (Short & Natural Live Spoken Khmer) ឱ្យបានពេញលេញជាភាសាខ្មែរធម្មជាតិ ១០០%។${retryGlossaryPrompt}
 
 ច្បាប់តឹងរ៉ឹង៖
 - OCR TYPO AUTO-CORRECTION: មុនបកប្រែ ត្រូវពិនិត្យអក្សរចិនដែល OCR ចាប់ខុសរូបរាង/សំឡេង (ឧ. 哦不我是望說 ➜ 哦不我是想说) ដោយផ្អែកលើ prevContext/nextContext រួចបកប្រែតាមន័យពិតត្រឹមត្រូវ។
-- ខ្លីចំអត្ថន័យ (Short Spoken Subtext): បកយកតែខ្លឹមសារពិតដែលតួអង្គនិយាយ ជាភាសាខ្មែរខ្លីៗធម្មជាតិ (ឧ. 你太物质了 ➜ អ្នកឱ្យតម្លៃលុយពេកហើយ។) ហាមបកត្រង់ពាក្យចិនមួយៗ ឬសរសេរវែងអន្លាយ។
+- ខ្លីចំអត្ថន័យ (Short Spoken Subtext): បកយកតែខ្លឹមសារពិតដែលតួអង្គនិយាយ ជាភាសាខ្មែរខ្លីៗធម្មជាតិ (hard budget: 13 Khmer chars/sec, min 6, max 78; ឧ. 你太物质了 ➜ អ្នកឱ្យតម្លៃលុយពេកហើយ) ហាមបកត្រង់ពាក្យចិនមួយៗ ឬសរសេរវែងអន្លាយ។
 - 1 Segment = 1 Translation ដោយប្រើ "index" និង "segmentId" ដូចក្នុង Input ដដែល (រួមទាំងឃ្លា OCR ខ្លីៗ ឈ្មោះជំនាញ/ទិដ្ឋភាព ឬឃ្លាជេរ/កំហឹងក្នុងសាច់រឿង ហាមរំលងដាច់ខាត)។
 - ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ, មានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា "។", "!", "?") ឬប្រើពាក្យជំនួស ("សន្ទនា", "សូមរង់ចាំ", "...")!
-- ហាមមានតួអក្សរចិន តួអក្សរថៃ ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer នៅក្នុង "khmerText" ដាច់ខាត (អនុញ្ញាតតែពាក្យ Brand/Tech ក្នុង whitelist ដូចជា WeChat/TikTok/WiFi/VIP/CEO/App/Live/QR និងឈ្មោះតួអង្គជា Spaced Hanyu Pinyin ដូចជា Lin Feng / Zhang Jingjing / Can Can — ចំណែកពាក្យបរទេសក្រៅ whitelist ដូច 科尔顿/莫代尔/朋友圈 ត្រូវសរសេរជាខ្មែរសុទ្ធ ហាមដាក់ Colton/Modal/Moments ជាអក្សរឡាតាំង! បើមាន "previousAttemptRejectedBecause" សូមកែតាមការណែនាំនោះ ១០០%)។
-- រក្សាពាក្យកម្រិត (一点/有点 ➜ បន្តិច/ល្មមៗ, 很/非常 ➜ ខ្លាំង/ណាស់, 更 ➜ កាន់តែ) ហាមកាត់ចោលដើម្បីឱ្យចុះ maxKhmerWords; បញ្ជាក់ប្រធាន (គេ/បក្ស/គាត់/ខ្ញុំ/ឯង) ឱ្យច្បាស់បើការកាត់ប្រធានធ្វើឱ្យវិលន័យ (ដូច 舍不得 = គេមិនដាច់ចិត្តចំណាយ/លះបង់); សំណួរបញ្ច្រាសចិន (难道/不是...吗) ប្រើសញ្ញាសំណួរខ្មែរតែមួយគត់ (ទេឬ? / មែនទេ?) ហាមដាក់ "ឬមួយ..." ជាន់ជាមួយ "...ឬក៏អ្វី?"!
+- ហាមមានតួអក្សរចិន តួអក្សរថៃ ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer នៅក្នុង "khmerText" ដាច់ខាត (អនុញ្ញាតតែពាក្យ Brand/Tech ក្នុង whitelist ដូចជា WeChat/TikTok/WiFi/VIP/CEO/App/Live/QR និងឈ្មោះតួអង្គជា Spaced Hanyu Pinyin ដូចជា Lin Feng / Xiao Chuan / Zhang Jingjing / Can Can — ចំណែកពាក្យបរទេសក្រៅ whitelist ដូច 科尔顿/莫代尔/朋友圈 ត្រូវសរសេរជាខ្មែរសុទ្ធ ហាមដាក់ Colton/Modal/Moments ជាអក្សរឡាតាំង! បើមាន "previousAttemptRejectedBecause" សូមកែតាមការណែនាំនោះ ១០០%)។
+- រក្សាពាក្យកម្រិត (一点/有点 ➜ បន្តិច/ល្មមៗ, 很/非常 ➜ ខ្លាំង/ណាស់, 更 ➜ កាន់តែ) ហាមកាត់ចោលដើម្បីឱ្យចុះ maxKhmerWords; បញ្ជាក់ប្រធាន (គេ/បក្ស/គាត់/ខ្ញុំ/ឯង) ឱ្យច្បាស់បើការកាត់ប្រធានធ្វើឱ្យវិលន័យ (ដូច 舍不得 = គេមិនដាច់ចិត្តចំណាយ/លះបង់); សំណួរបញ្ច្រាសចិន (难道/不是...吗) ប្រើសញ្ញាសំណួរខ្មែរនិយាយតែមួយគត់ (ទេ? / អត់? / មែនអត់? / មែនទេ?) ហាមដាក់ "ឬមួយ..." ជាន់ជាមួយ "...ឬក៏អ្វី?" និងហាម trailing ឬ? / ellipsis .../… / mid-dialogue ។!
 - ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 
@@ -1671,8 +1709,17 @@ Return JSON ONLY matching this schema:
                 !isPlaceholderTranslationText(prevKhmer, srcCn, targetSeg) &&
                 isSuspiciouslyShortKhmerTranslation(srcCn, prevKhmer)
               );
+              const prevBookish = prevKhmer ? detectBookishKhmerIssues(prevKhmer, { genre: effectiveGenre, isRecap: false, durationSec: targetSeg.duration }) : { totalHard: 0 };
               const candKhmer = cleanKhmerDialogueText(t.khmerText || t.khmerTranslatedText || t.khmer || t.khmer_dialogue || '');
+              const candBookish = candKhmer ? detectBookishKhmerIssues(candKhmer, { genre: effectiveGenre, isRecap: false, durationSec: targetSeg.duration }) : { totalHard: 0 };
               if (wasOnlyShort && (!candKhmer || isSuspiciouslyShortKhmerTranslation(srcCn, candKhmer))) {
+                continue;
+              }
+              if (prevBookish.totalHard > 0 && candBookish.totalHard > 0) {
+                rejectedByGlobalIdx.set(globalIdx, {
+                  quality: { valid: false, code: 'BOOKISH_KHMER', reason: formatBookishRepairFeedback(candBookish) },
+                  candidateKhmer: candKhmer,
+                });
                 continue;
               }
               const ok = applyTranslatedSegmentResult(targetSeg, t, payloadItem.maxKhmerWords, globalIdx, {
@@ -1774,11 +1821,12 @@ Return JSON ONLY matching this schema:
 
           const payloadItem = buildRetrySegmentPayload(dialogueList, globalIdx);
           const singleGlossaryPrompt = buildStage6SeriesGlossaryPrompt(seriesGlossary);
-          const singlePrompt = `
-អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ នេះជាការបកប្រែឃ្លាសន្ទនារឿងភាគសម្រាប់ Dubbing បែប 📝 ខ្លីចំអត្ថន័យ (Short & Natural Spoken Khmer) — ទោះបីជាឃ្លាកំហឹង/ជេរប្រមាថក្នុងសាច់រឿង ពាក្យ OCR ខ្លីៗ (ឧ. ឈ្មោះទីតាំង/ជំនាញ/មុំមើល) ឬឃ្លាមិនទាន់ចប់ន័យ ក៏ត្រូវបកប្រែជាភាសាខ្មែរធម្មជាតិ ១០០% ហាមរំលង ឬទុកទទេជាដាច់ខាត។${singleGlossaryPrompt}
+          const singlePrompt = `${DRAMA_DUBBING_SYSTEM_PROMPT}
+
+អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ នេះជាការបកប្រែឃ្លាសន្ទនារឿងភាគសម្រាប់ Dubbing បែប 📝 ខ្លីចំអត្ថន័យ (Short & Natural Live Spoken Khmer) — ទោះបីជាឃ្លាកំហឹង/ជេរប្រមាថក្នុងសាច់រឿង ពាក្យ OCR ខ្លីៗ (ឧ. ឈ្មោះទីតាំង/ជំនាញ/មុំមើល) ឬឃ្លាមិនទាន់ចប់ន័យ ក៏ត្រូវបកប្រែជាភាសាខ្មែរធម្មជាតិ ១០០% ហាមរំលង ឬទុកទទេជាដាច់ខាត។${singleGlossaryPrompt}
 - OCR TYPO AUTO-CORRECTION: មុនបកប្រែ ត្រូវពិនិត្យអក្សរចិនដែល OCR ចាប់ខុសរូបរាង/សំឡេង (ឧ. 哦不我是望說 ➜ 哦不我是想说) ដោយផ្អែកលើ prevContext/nextContext រួចបកប្រែតាមន័យពិតត្រឹមត្រូវ។
-- ខ្លីចំអត្ថន័យ: បកយកតែខ្លឹមសារពិតជាភាសាខ្មែរខ្លីៗធម្មជាតិ (ឧ. 你太物质了 ➜ អ្នកឱ្យតម្លៃលុយពេកហើយ។) ហាមបកត្រង់ពាក្យចិនមួយៗ ឬសរសេរវែងអន្លាយ។
-ច្បាប់គុណភាព៖ រក្សាពាក្យកម្រិត (一点/有点 ➜ បន្តិច/ល្មមៗ, 很/非常 ➜ ខ្លាំង/ណាស់, 更 ➜ កាន់តែ) ហាមកាត់ចោល; ដាក់ប្រធានច្បាស់ (គេ/បក្ស/គាត់/ខ្ញុំ/ឯង) បើបាត់ប្រធានធ្វើឱ្យវិលន័យ (ដូច 舍不得 = គេមិនដាច់ចិត្តចំណាយ/លះបង់); សំណួរបញ្ច្រាសចិន (难道/不是...吗) ប្រើពាក្យសួរខ្មែរតែមួយគត់ (ទេឬ? / មែនទេ?) ហាមដាក់ "ឬមួយ..." ជាន់ជាមួយ "...ឬក៏អ្វី?"!
+- ខ្លីចំអត្ថន័យ: បកយកតែខ្លឹមសារពិតជាភាសាខ្មែរខ្លីៗធម្មជាតិ (hard budget: 13 Khmer chars/sec, min 6, max 78; ឧ. 你太物质了 ➜ អ្នកឱ្យតម្លៃលុយពេកហើយ) ហាមបកត្រង់ពាក្យចិនមួយៗ ឬសរសេរវែងអន្លាយ។
+ច្បាប់គុណភាព៖ រក្សាពាក្យកម្រិត (一点/有点 ➜ បន្តិច/ល្មមៗ, 很/非常 ➜ ខ្លាំង/ណាស់, 更 ➜ កាន់តែ) ហាមកាត់ចោល; ដាក់ប្រធានច្បាស់ (គេ/បក្ស/គាត់/ខ្ញុំ/ឯង) បើបាត់ប្រធានធ្វើឱ្យវិលន័យ (ដូច 舍不得 = គេមិនដាច់ចិត្តចំណាយ/លះបង់); សំណួរបញ្ច្រាសចិន (难道/不是...吗) ប្រើពាក្យសួរខ្មែរនិយាយតែមួយគត់ (ទេ? / អត់? / មែនអត់? / មែនទេ?) ហាមដាក់ "ឬមួយ..." ជាន់ជាមួយ "...ឬក៏អ្វី?" និងហាម trailing ឬ? / ellipsis .../… / mid-dialogue ។!
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 
 ${KHMER_SEMANTIC_FIDELITY_RULES}
@@ -1837,7 +1885,9 @@ Return ONE JSON object ONLY (no array, no extra commentary):
                 rescueAttemptIdx > 0 &&
                 (lastRejectCode === 'FOREIGN_LATIN_LEAK' || lastRejectCode === 'NO_KHMER_LETTERS_FOR_DIALOGUE');
               const effectiveSinglePrompt = escalatePureKhmer
-                ? `RECOVER SINGLE MISSING KHMER LINE (#${payloadItem.index}) — STRICT PURE KHMER SCRIPT ONLY (ZERO A-Z LATIN LETTERS ALLOWED):
+                ? `${DRAMA_DUBBING_SYSTEM_PROMPT}
+
+RECOVER SINGLE MISSING KHMER LINE (#${payloadItem.index}) — STRICT PURE KHMER SCRIPT ONLY (ZERO A-Z LATIN LETTERS ALLOWED):
 - sourceChineseToTranslate: ${JSON.stringify(payloadItem.sourceChineseToTranslate)}
 ${payloadItem.prevContext ? `- prevContext: ${JSON.stringify(payloadItem.prevContext)}` : ''}
 ${payloadItem.nextContext ? `- nextContext: ${JSON.stringify(payloadItem.nextContext)}` : ''}
@@ -2092,7 +2142,10 @@ Return ONE JSON object ONLY:
       .map((s) => `[${formatSecondsToTimecode(s.startSec)}]: ${s.originalChineseText}`)
       .join('\n');
 
-    const modeBPrompt = `
+    const modeBPrompt = `${DRAMA_DUBBING_SYSTEM_PROMPT}
+
+(MODE B RECAP NOTE: Keep engaging Khmer storytelling narration connectors like «ពេលនោះឯង», «រំពេចនោះ», «ស្រាប់តែ», «បន្ទាប់មក» — they are intentionally allowed for Mode B cinematic recap voice!)
+
 You are a master Khmer video storytelling recap narrator (អ្នកសម្រាយរឿងបែបកុនភាគខ្មែរ).
 MODE B - CINEMATIC DRAMA RECAP (សម្រាយសាច់រឿងកុនរស់រវើក).
 Keep narrator/speaker labels in the "speaker" metadata only; never prepend a role or speaker tag to spoken "khmerText".
@@ -2108,13 +2161,13 @@ ${userDirection ? `Special Instructions: ${userDirection}` : ''}
 
 RULES:
 1. Divide the video duration into natural narrative segments (each 6.0s - 14.0s).
-2. "khmerText": Cinematic, theatrical Khmer narration with engaging hooks.
+2. "khmerText": Cinematic, theatrical Khmer narration with engaging hooks (zero ellipsis .../…).
 3. Keep segments non-overlapping, in chronological order spanning the video duration.
 4. "speaker": "អ្នកសម្រាយរឿង"
 5. Absolutely forbid Thai characters or loanwords.
 6. KEEP DEGREE WORDS: Never drop degree/quantity modifiers from Chinese context (一点/有点 -> បន្តិច/ល្មមៗ, 很/非常 -> ខ្លាំង/ណាស់, 更 -> កាន់តែ). Compress filler elsewhere instead of dropping degree words.
-7. EXPLICIT SUBJECT: Always name the subject clearly (គេ/បក្ស/គាត់/តួឯក...) whenever omitting the subject would flip or blur WHO performs the action (e.g. 舍不得 = the sect/they unwilling to part with someone).
-8. NATURAL KHMER QUESTIONS: Render rhetorical questions (难道...吗 / 不是...吗) in natural spoken Khmer with ONE question marker only (ទេឬ? / មែនទេ?) — never stack "ឬមួយ..." at the start with "...ឬក៏អ្វី?" at the end, and never copy Chinese sentence skeletons word-for-word.
+7. EXPLICIT SUBJECT: Always name the subject clearly (គេ/បក្ស/គាត់/តួឯក) whenever omitting the subject would flip or blur WHO performs the action (e.g. 舍不得 = the sect/they unwilling to part with someone).
+8. NATURAL KHMER QUESTIONS: Render rhetorical questions (难道...吗 / 不是...吗) in natural spoken Khmer with ONE question marker only (ទេ? / មែនអត់? / មែនទេ?) — never stack "ឬមួយ..." at the start with "...ឬក៏អ្វី?" at the end, never trailing ឬ?, and never copy Chinese sentence skeletons word-for-word.
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 
 Return JSON ONLY:
@@ -2124,7 +2177,7 @@ Return JSON ONLY:
     {
       "startSec": 0.5,
       "endSec": 8.0,
-      "khmerText": "ស្វាគមន៍មកកាន់ការសម្រាយរឿង..."
+      "khmerText": "ស្វាគមន៍មកកាន់ការសម្រាយរឿង"
     }
   ]
 }

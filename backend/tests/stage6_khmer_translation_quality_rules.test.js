@@ -16,7 +16,7 @@ describe('Stage 6 Khmer Translation Quality Rules (Anti-Translationese)', () => 
     assert.ok(stage6Source.includes('RULE 2 — បញ្ជាក់ប្រធានឱ្យច្បាស់'), 'Mode A must define RULE 2 for explicit subject');
     assert.ok(stage6Source.includes('舍不得'), 'RULE 2 must include 舍不得 subject disambiguation');
     assert.ok(stage6Source.includes('RULE 3 — សំណួរភាសាខ្មែរធម្មជាតិ'), 'Mode A must define RULE 3 for natural Khmer questions');
-    assert.ok(stage6Source.includes('难道...吗') && stage6Source.includes('ទេឬ?') && stage6Source.includes('មែនទេ?'), 'RULE 3 must enforce single Khmer question marker');
+    assert.ok(stage6Source.includes('难道...吗') && stage6Source.includes('ទេ?') && stage6Source.includes('មែនទេ?'), 'RULE 3 must enforce single spoken Khmer question marker');
     assert.ok(stage6Source.includes('ឬមួយ...') && stage6Source.includes('ឬក៏អ្វី?'), 'RULE 3 must explicitly forbid stacking ឬមួយ with ឬក៏អ្វី?');
 
     // Existing rules preserved intact
@@ -49,7 +49,7 @@ describe('Stage 6 Khmer Translation Quality Rules (Anti-Translationese)', () => 
               castRegistry: [],
               segments: [
                 { index: 1, speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'សូម្បីតែមនុស្សមានទេពកោសល្យល្មមៗ ក៏បក្សមិនដាច់ចិត្តលះបង់ដែរ' },
-                { index: 2, speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'ពួកគេមិនមែនមករកខ្ញុំទេឬ?' },
+                { index: 2, speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'ពួកគេមិនមែនមករកខ្ញុំទេ?' },
               ],
             }),
           };

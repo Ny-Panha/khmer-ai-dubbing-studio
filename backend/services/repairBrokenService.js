@@ -16,6 +16,12 @@ const {
   KHMER_SEMANTIC_FIDELITY_RULES,
 } = require('../utils/translationQuality');
 const {
+  DRAMA_DUBBING_SYSTEM_PROMPT,
+  computeHardKhmerCharBudget,
+  detectBookishKhmerIssues,
+  formatBookishRepairFeedback,
+} = require('../utils/dubbingPromptRules');
+const {
   toSpacedAsciiPinyin,
   hasChineseCharacters,
 } = require('../utils/pinyinSpeakerUtils');
@@ -316,16 +322,18 @@ function buildBatchTranslationPrompt(inputLines, glossaryPrompt = '') {
 - ឈ្មោះបរទេស/គំនូរជីវចល/ជប៉ុន/អឺរ៉ុប/សត្វចិញ្ចឹមក្រៅ whitelist (ដូច Usagi, Tom, Jerry, Spike, Colton, Modal) មិនមែនជា Pinyin ចិនទេ ➜ សរសេរតាមសំឡេងជាអក្សរខ្មែរសុទ្ធ ១០០% (ឧ. 乌萨奇 ➜ អ៊ូសាហ្គី, 汤姆 ➜ ថម, 杰瑞 ➜ ជេរី, 斯帕克 ➜ ស្ប៉ៃក៍) — ហាមបំបែកជា "U sa gi" ឬប្ដូរជា "Spark" ដាច់ខាត!\n`
     : '';
 
-  return `អ្នកគឺជាអ្នកដឹកនាំការបញ្ចូលសំឡេង និងជាអ្នកជំនាញបកប្រែកុនភាគចិន-ខ្មែរអាជីព។
-សូមបកប្រែប្រយោគចិនទាំងអស់ខាងក្រោមនេះជាភាសាខ្មែរសម្រាប់បញ្ចូលសំឡេងកុនភាគ (Cinema Drama Spoken Khmer) ឱ្យបានត្រឹមត្រូវន័យដើម ១០០% (ហាមបកខុសចំនួនលេខ, ហាមច្រឡំអត្ថន័យ) ស្របតាមបរិបទជាក់ស្តែងនៃសាច់រឿង។${glossaryPrompt}
+  return `${DRAMA_DUBBING_SYSTEM_PROMPT}
+
+អ្នកគឺជាអ្នកដឹកនាំការបញ្ចូលសំឡេង និងជាអ្នកជំនាញបកប្រែកុនភាគចិន-ខ្មែរអាជីព។
+សូមបកប្រែប្រយោគចិនទាំងអស់ខាងក្រោមនេះជាភាសាខ្មែរសម្រាប់បញ្ចូលសំឡេងកុនភាគ (Live Spoken Cambodian Drama Khmer — zero bookish phrasing) ឱ្យបានត្រឹមត្រូវន័យដើម ១០០% (ហាមបកខុសចំនួនលេខ, ហាមច្រឡំអត្ថន័យ) ស្របតាមបរិបទជាក់ស្តែងនៃសាច់រឿង។${glossaryPrompt}
 
 ច្បាប់តឹងរ៉ឹង៖
 1. 1 Segment = 1 Translation: ឃ្លានីមួយៗត្រូវបកប្រែដាច់ដោយឡែកពីគ្នា ស្របតាម "sourceChineseToTranslate" របស់វា។
 2. "prevContext" / "nextContext" (បើមាន) គឺសម្រាប់តែជាបរិបទជួយយល់ន័យឱ្យកាន់តែច្បាស់ប៉ុណ្ណោះ។ ហាមដាច់ខាតកុំយកបរិបទមកបកប្រែជំនួស "sourceChineseToTranslate"!
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${KHMER_SEMANTIC_FIDELITY_RULES}
-3. "maxKhmerWords" គឺជាគោលដៅណែនាំទន់ (SOFT TARGET) ប៉ុណ្ណោះ — ត្រូវបកប្រែអត្ថន័យដើមឱ្យពេញលេញ និងត្រឹមត្រូវជាមុន ហាមកាត់ន័យ ឬទុកតែលេខ/សញ្ញាវណ្ណយុត្តិឡើយ។
-4. ហាមដាច់ខាតកុំប្រើពាក្យបំពេញទទេដូចជា "សន្ទនា", "សូមរង់ចាំ", "សូមរង់..." ឬ "..." ឱ្យសោះ!
+3. "hardMaxKhmerChars" = 13 Khmer chars/sec (min 6, max 78) — កាត់ពាក្យអូសបន្លាយដំបូង ហាមកាត់ន័យដើម។ "maxKhmerWords" គឺជាគោលដៅណែនាំទន់ (SOFT TARGET) ប៉ុណ្ណោះ — ត្រូវបកប្រែអត្ថន័យដើមឱ្យពេញលេញ និងត្រឹមត្រូវជាមុន ហាមកាត់ន័យ ឬទុកតែលេខ/សញ្ញាវណ្ណយុត្តិឡើយ។
+4. ហាមដាច់ខាតកុំប្រើពាក្យបំពេញទទេដូចជា "សន្ទនា", "សូមរង់ចាំ", "សូមរង់" ឬ "..." ឬ ellipsis (…)! ហាម trailing ឬ? ហាម ។ កណ្តាលឃ្លា!
 5. ហាមដាច់ខាតកុំបកប្រែចេញអត្ថបទខ្មែរដូចគ្នាលើបន្ទាត់ដែលប្រយោគចិនខុសគ្នា!
 6. ហាមមានតួអក្សរចិន (\u4E00-\u9FFF), តួអក្សរថៃ/ឡាវ/វៀតណាម, ប្រយោគអង់គ្លេសទូទៅ, កិរិយាស័ព្ទអង់គ្លេស (add/ok/check/save), ឈ្មោះបរទេស/គំនូរជីវចលជាអក្សរឡាតាំង (Usagi/Tom/Jerry/Spike) ឬ Romanized Khmer (soursdey) នៅក្នុង "khmerText" ដាច់ខាត! អនុញ្ញាតអក្សរឡាតាំងតែ **ពាក្យ Brand/Tech ក្នុង whitelist** (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, BMW, Rolls-Royce, Land Rover, Range Rover) និង **ឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin** (Lin Feng, Su Mei, Zhang Jingjing) ប៉ុណ្ណោះ។ ពាក្យ/ឈ្មោះបរទេសក្រៅ whitelist (ដូច Hacker, Boss, System, Usagi, Tom, Jerry, Spike, Colton, Modal) ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ (ឧ. 黑客 ➜ "ហេកឃើ", 乌萨奇 ➜ "អ៊ូសាហ្គី", 汤姆 ➜ "ថម", 杰瑞 ➜ "ជេរី", 斯帕克 ➜ "ស្ប៉ៃក៍")។ បើមាន "rejectionReason" សូមកែឱ្យផុតពីមូលហេតុនោះ ១០០%។
 7. ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ មានតែលេខ មានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា ",០០០", "៤៧", "! 47 !", "។", "!", "?") ឬមានតែអក្សរឡាតាំងសុទ្ធពេលឃ្លាចិនមានពាក្យសន្ទនា/ពាក្យឧទានដូច 呢/吧/吗/我/你 ឬជាឈ្មោះបរទេស/គំនូរជីវចល (ឧ. "乌萨奇" ➜ "អ៊ូសាហ្គី?", "汤姆" ➜ "ថម?")! បើឃ្លាខ្លីមានពាក្យឧទាន ឬពាក្យសន្ទនាភ្ជាប់ឈ្មោះតួអង្គចិន (ឧ. "呢夜辰", "夜辰呢", "林峰吧") ត្រូវបញ្ចូលពាក្យខ្មែរផង (ឧ. "នែ! Ye Chen", "ចុះ Ye Chen?", "គឺ Lin Feng មែនទេ?") — ហាមទុកតែ "Ye Chen" ដោយគ្មានអក្សរខ្មែរឡើយ។ គ្រប់ id ទាំងអស់ត្រូវតែមានពាក្យខ្មែរពិតប្រាកដដែលអាចអានជាសំឡេងបាន ១០០%។
@@ -350,9 +358,11 @@ function buildSingleLineRepairPrompt(line, glossaryPrompt = '') {
         forbiddenLatinWords: line.forbiddenLatinWords,
       })
     : '';
-  return `អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ នេះជាការបកប្រែឃ្លាសន្ទនារឿងភាគសម្រាប់ Dubbing — ទោះបីជាឃ្លាកំហឹង/ជេរប្រមាថក្នុងរឿង ពាក្យ OCR ខ្លីៗ ឬឃ្លាមិនទាន់ចប់ន័យ ក៏ត្រូវបកប្រែជាភាសាខ្មែរធម្មជាតិ ១០០% ហាមរំលង ឬទុកទទេជាដាច់ខាត។${glossaryPrompt}
-- រក្សាពាក្យ Brand/Tech ក្នុង whitelist ជា English (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, BMW, Rolls-Royce, Land Rover, Range Rover) និងឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin (Lin Feng, Zhang Jingjing) ដោយបកតែគោរមងារជាខ្មែរ (លោកប្រធាន Lin, បងប្រុស Lin Feng) — ហាមអក្សរចិន ថៃ ឡាវ វៀតណាម, ពាក្យ/កិរិយាស័ព្ទអង់គ្លេសទូទៅ (add/ok/check/save), ឈ្មោះបរទេស/គំនូរជីវចល/ជប៉ុនក្រៅ whitelist (Usagi/Tom/Jerry/Spike/Colton/Modal ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ "អ៊ូសាហ្គី", "ថម", "ជេរី", "ស្ប៉ៃក៍", "កូលតុន", "ម៉ូដាល់" ហាមបំបែកជា "U sa gi") ឬ Romanized Khmer!
-- ឧទាហរណ៍៖ "都滚蛋吧" -> "នាំគ្នាចេញទៅឱ្យអស់ទៅ!" | "对 之前一直没加" -> "មែនហើយ មុននេះអត់ទាន់បានបន្ថែមគ្នាទេ។" | "我想要乌萨奇" -> "ខ្ញុំចង់បានអ៊ូសាហ្គី។" | "这就是杰瑞" -> "នេះគឺជេរី។" | "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង។"
+  return `${DRAMA_DUBBING_SYSTEM_PROMPT}
+
+អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ នេះជាការបកប្រែឃ្លាសន្ទនារឿងភាគសម្រាប់ Dubbing — ទោះបីជាឃ្លាកំហឹង/ជេរប្រមាថក្នុងរឿង ពាក្យ OCR ខ្លីៗ ឬឃ្លាមិនទាន់ចប់ន័យ ក៏ត្រូវបកប្រែជាភាសាខ្មែរនិយាយធម្មជាតិ ១០០% (hard budget: 13 Khmer chars/sec, min 6, max 78; zero bookish Khmer) ហាមរំលង ឬទុកទទេជាដាច់ខាត។${glossaryPrompt}
+- រក្សាពាក្យ Brand/Tech ក្នុង whitelist ជា English (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram, BMW, Rolls-Royce, Land Rover, Range Rover) និងឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin (Lin Feng, Xiao Chuan, Zhang Jingjing) ដោយបកតែគោរមងារជាខ្មែរ (លោកប្រធាន Lin, បងប្រុស Lin Feng) — ហាមអក្សរចិន ថៃ ឡាវ វៀតណាម, ពាក្យ/កិរិយាស័ព្ទអង់គ្លេសទូទៅ (add/ok/check/save), ឈ្មោះបរទេស/គំនូរជីវចល/ជប៉ុនក្រៅ whitelist (Usagi/Tom/Jerry/Spike/Colton/Modal ត្រូវសរសេរជាអក្សរខ្មែរសុទ្ធ "អ៊ូសាហ្គី", "ថម", "ជេរី", "ស្ប៉ៃក៍", "កូលតុន", "ម៉ូដាល់" ហាមបំបែកជា "U sa gi") ឬ Romanized Khmer!
+- ឧទាហរណ៍៖ "都滚蛋吧" -> "នាំគ្នាចេញទៅឱ្យអស់ទៅ!" | "对 之前一直没加" -> "មែនហើយ មុននេះអត់ទាន់បានបន្ថែមគ្នាទេ" | "我想要乌萨奇" -> "ខ្ញុំចង់បានអ៊ូសាហ្គី" | "这就是杰瑞" -> "នេះជាជេរី" | "你加一下我的微信" -> "បន្ថែម WeChat ខ្ញុំផង"
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${KHMER_SEMANTIC_FIDELITY_RULES}
 
@@ -378,7 +388,9 @@ function buildStrictPureKhmerRepairPrompt(line) {
   const banned = Array.isArray(line.forbiddenLatinWords) && line.forbiddenLatinWords.length > 0
     ? line.forbiddenLatinWords
     : extractForbiddenLatinWords(line.rejectionReason, line.previousRejectedText, line.sourceChineseToTranslate);
-  return `STRICT PURE KHMER REPAIR (FINAL RESCUE — ZERO LATIN A-Z LETTERS ALLOWED):
+  return `${DRAMA_DUBBING_SYSTEM_PROMPT}
+
+STRICT PURE KHMER REPAIR (FINAL RESCUE — ZERO LATIN A-Z LETTERS ALLOWED):
 បកប្រែឃ្លាចិនខាងក្រោមជាអក្សរខ្មែរសុទ្ធ ១០០% ដោយហាមមានអក្សរឡាតាំង A-Z ឬ a-z សូម្បីតែ ១ តួអក្សរក្នុង "khmerText" ដាច់ខាត!
 - បើឃ្លាដើមមានពាក្យអង់គ្លេស/កិរិយាស័ព្ទ (ឧ. 没加 -> "អត់ទាន់បានបន្ថែមគ្នាទេ", ហាម "add") ត្រូវបកជាខ្មែរធម្មជាតិ។
 - បើឃ្លាដើមមានឈ្មោះបរទេស/គំនូរជីវចល/ជប៉ុន/អឺរ៉ុប/សត្វចិញ្ចឹម/សណ្ឋាគារ/ក្រណាត់ ត្រូវសរសេរតាមសំឡេងជាអក្សរខ្មែរសុទ្ធ (ឧ. 乌萨奇 ➜ អ៊ូសាហ្គី, 汤姆 ➜ ថម, 杰瑞 ➜ ជេរី, 斯帕克 ➜ ស្ប៉ៃក៍, 科尔顿大饭店 ➜ សណ្ឋាគារកូលតុន, 莫代尔 ➜ ក្រណាត់ម៉ូដាល់)។
@@ -999,6 +1011,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
           ...(verifiedGender ? { speakerGender: verifiedGender } : {}),
           durationSec: parseFloat(effectiveDur.toFixed(2)),
           maxKhmerWords: maxWords,
+          hardMaxKhmerChars: computeHardKhmerCharBudget(effectiveDur),
         });
       }
 
@@ -1033,7 +1046,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
             () => ({
               contents: [prompt],
               config: {
-                systemInstruction: KHMER_DUBBING_BASE_SYSTEM_PROMPT,
+                systemInstruction: "You are a professional Chinese-to-Khmer drama dubbing translator. Follow ALL rules and the JSON schema provided in the prompt strictly. Return valid JSON only.",
                 temperature: 0.25,
                 responseMimeType: 'application/json',
               },
@@ -1108,9 +1121,16 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
             khmer: cleanKhmer,
           };
 
-          // Re-verify with the junk detector: still-junk stays broken and is logged with exact rejection reason
-          if (isSegmentTextBroken(candidateSeg)) {
-            const qRes = validateKhmerTranslationQuality(cleanKhmer, origChinese, candidateSeg);
+          // Re-verify with the junk detector + bookish check: still-junk or Tier-A bookish stays rejected with exact reason
+          const repairedBookish = detectBookishKhmerIssues(cleanKhmer, {
+            genre: targetEp?.genre || seriesMeta?.genre || '',
+            isRecap: false,
+            durationSec: line.durationSec,
+          });
+          if (isSegmentTextBroken(candidateSeg) || repairedBookish.totalHard > 0) {
+            const qRes = isSegmentTextBroken(candidateSeg)
+              ? validateKhmerTranslationQuality(cleanKhmer, origChinese, candidateSeg)
+              : { valid: false, code: 'BOOKISH_KHMER', reason: formatBookishRepairFeedback(repairedBookish) };
             const reasonText = qRes?.reason || qRes?.code || 'TEXT_BROKEN';
             const fullReason = `${qRes?.code || 'TEXT_BROKEN'}: ${reasonText}`;
             const segKey = String(line.id);
@@ -1194,7 +1214,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
                   () => ({
                     contents: [retryPrompt],
                     config: {
-                      systemInstruction: KHMER_DUBBING_BASE_SYSTEM_PROMPT,
+                      systemInstruction: "You are a professional Chinese-to-Khmer drama dubbing translator. Follow ALL rules and the JSON schema provided in the prompt strictly. Return valid JSON only.",
                       temperature: 0.3,
                       responseMimeType: 'application/json',
                     },
@@ -1264,7 +1284,7 @@ async function runRepairBrokenSegmentsJob(job, deps = {}) {
                       : buildSingleLineRepairPrompt(attemptLine, repairGlossaryPrompt);
                     const singleSystemInstruction = useStrictPureKhmer
                       ? STRICT_PURE_KHMER_REPAIR_SYSTEM_PROMPT
-                      : KHMER_DUBBING_BASE_SYSTEM_PROMPT;
+                      : "You are a professional Chinese-to-Khmer drama dubbing translator. Follow ALL rules and the JSON schema provided in the prompt strictly. Return valid JSON only.";
                     const { response: singleRes } = await generateContentWithModelFallback(
                       aiClient,
                       primaryModel,

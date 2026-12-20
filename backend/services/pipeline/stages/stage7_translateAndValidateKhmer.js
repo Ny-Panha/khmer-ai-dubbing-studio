@@ -5,6 +5,7 @@ const {
   containsChineseHanzi,
   containsForeignScriptLeak,
   isExpressiveVocalizationSource,
+  isShortEnglishDialogueCue,
   getSegmentChineseText,
   shouldSkipNonSpeechTts,
   isPureDescriptiveSoundLabel,
@@ -12,6 +13,10 @@ const {
 } = require('../../../utils/translationQuality');
 const { validateStrictSourceCueMapping } = require('../pipelineTypes');
 const { cleanKhmerDialogueText } = require('./stage6PromptAndConsistency');
+const {
+  detectBookishKhmerIssues,
+  formatBookishRepairFeedback,
+} = require('../../../utils/dubbingPromptRules');
 const {
   classifyTextEvent,
   isIntroductionCategory,
@@ -29,13 +34,14 @@ const {
  * @param {string} [params.mode='dialogue']
  * @returns {Promise<{ validatedSegments: Array, validationReport: object }>}
  */
-async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = null, mode = 'dialogue' }) {
+async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = null, mode = 'dialogue', genre = '' }) {
   const validatedSegments = [];
   let reviewNeededCount = 0;
   let translatedCount = 0;
   let missingTranslationCount = 0;
 
   const semanticReviewCueIds = [];
+  const bookishReviewCueIds = [];
   const missingCueIds = [];
   const invalidTimingCueIds = [];
   const seenCueIds = new Set();
@@ -52,8 +58,19 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
       }
     }
     const origChinese = getSegmentChineseText(seg);
-    const keepOriginalCue = shouldSkipNonSpeechTts(seg);
     let khmerText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
+    const shortEnglishDialogueCue = isShortEnglishDialogueCue(origChinese);
+    const keepOriginalCue = !shortEnglishDialogueCue && shouldSkipNonSpeechTts(seg);
+    if (shortEnglishDialogueCue) {
+      seg.skipTts = false;
+      seg.skipTTS = false;
+      seg.keepOriginal = false;
+      if (seg.ttsStatus === 'skipped_non_speech') seg.ttsStatus = 'pending';
+      if (seg.status === 'skipped_non_speech') seg.status = khmerText ? 'translated' : 'review_needed';
+      if (seg.translationStatus === 'skipped_non_speech') {
+        seg.translationStatus = khmerText ? 'translated' : 'review_needed';
+      }
+    }
     if (keepOriginalCue) {
       khmerText = '';
       seg.skipTts = true;
@@ -97,6 +114,15 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
     );
     const hasAnyKhmerLetter = /[\u1780-\u17B3]/.test(khmerText);
     const qualityCheck = validateKhmerTranslationQuality(khmerText, origChinese, seg);
+    const isRecapMode = mode === 'recap' || mode === 'cinematic_recap';
+    const isManualText = Boolean(seg.manualTextOverridden || seg.translationSource === 'manual' || seg.userOverridden);
+    const bookishIssues = (!keepOriginalCue && !isRecapMode && !isManualText && khmerText)
+      ? detectBookishKhmerIssues(khmerText, {
+          genre: seg.genre || genre,
+          isRecap: false,
+          durationSec: seg.duration,
+        })
+      : { hard: [], context: [], totalHard: 0, totalContext: 0, total: 0, needsRepair: false };
     if (isPlaceholderKhmer || isPunctuationOnlyKhmer || (hasChineseLeak && !hasAnyKhmerLetter)) {
       khmerText = '';
     }
@@ -152,6 +178,17 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
       seg.reviewNeeded = true;
       errors.push(
         `អត្ថបទបកប្រែមិនត្រឹមត្រូវ "${khmerText}" (${qualityCheck.code || 'INVALID_TRANSLATION'} — ត្រូវបកប្រែជាភាសាខ្មែរពេញលេញឡើងវិញ)`
+      );
+    } else if (bookishIssues.totalHard > 0) {
+      const cueRef = seg.sourceCueId || seg.segmentId || idx + 1;
+      bookishReviewCueIds.push(cueRef);
+      missingCueIds.push(cueRef);
+      seg.translationWarning = seg.translationWarning || 'BOOKISH_KHMER';
+      seg.translationStatus = 'review_needed';
+      seg.reviewNeeded = true;
+      translatedCount++;
+      errors.push(
+        `[BOOKISH_KHMER] ឃ្លាបែបភាសាសៀវភៅ "${khmerText}" — ${formatBookishRepairFeedback(bookishIssues)}`
       );
     } else {
       translatedCount++;
@@ -269,6 +306,8 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
       reviewNeededCount,
       semanticReviewCueIds,
       semanticReviewCount: semanticReviewCueIds.length,
+      bookishReviewCueIds,
+      bookishReviewCount: bookishReviewCueIds.length,
       mode,
     },
   };

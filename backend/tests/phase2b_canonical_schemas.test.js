@@ -108,6 +108,29 @@ test('Phase 2B: Legacy Segment aliases normalize to canonical fields without dat
   assert.equal(normalizeSegmentSpeed(1.36), 1.36);
 });
 
+test('Phase 2B: short English answers override stale skipped-vocalization metadata', async () => {
+  const fe = await loadFrontendSchemas();
+  const staleAnswer = {
+    originalChineseText: 'Yeah.',
+    khmerText: 'បាទ',
+    skipTTS: true,
+    keepOriginal: true,
+    ttsStatus: 'skipped_non_speech',
+    translationStatus: 'skipped_non_speech',
+    status: 'skipped_non_speech',
+  };
+
+  for (const [label, api] of [['backend', { normalizeSegment, isSegmentSkipTts }], ['frontend', fe]]) {
+    const normalized = api.normalizeSegment(staleAnswer, 0);
+    assert.equal(api.isSegmentSkipTts(staleAnswer), false, `${label}: answer remains voice-eligible`);
+    assert.equal(normalized.skipTts, false, `${label}: skipTts cleared`);
+    assert.equal(normalized.keepOriginal, false, `${label}: keepOriginal cleared`);
+    assert.equal(normalized.ttsStatus, 'pending', `${label}: TTS returns to pending`);
+    assert.equal(normalized.translationStatus, 'translated', `${label}: translation status restored`);
+    assert.equal(normalized.status, 'translated', `${label}: segment status restored`);
+  }
+});
+
 test('Phase 2B: VoiceSettings normalizes flat legacy keys into 4 canonical groups with unified bgVolume/khmerVolume', async () => {
   const fe = await loadFrontendSchemas();
 

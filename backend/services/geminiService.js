@@ -33,6 +33,13 @@ const {
 const { isSegmentSkipTts, getSegmentKhmerText } = require("../models/segmentModel");
 const { parseTimeToSec } = require("../models/timestampUtils");
 const {
+  DRAMA_DUBBING_SYSTEM_PROMPT,
+  SPOKEN_KHMER_OPTIONS_INSTRUCTION,
+  computeHardKhmerCharBudget,
+  detectBookishKhmerIssues,
+  formatBookishRepairFeedback,
+} = require("../utils/dubbingPromptRules");
+const {
   EXPRESSIVE_KHMER_DUBBING_RULES,
   KHMER_SEMANTIC_FIDELITY_RULES,
   KHMER_PRONOUN_MATRIX_RULES,
@@ -49,9 +56,11 @@ const {
   normalizePronounPair,
 } = require("./pipeline/pipelineTypes");
 
-const KHMER_DUBBING_BASE_SYSTEM_PROMPT = `
+const KHMER_DUBBING_BASE_SYSTEM_PROMPT = `${DRAMA_DUBBING_SYSTEM_PROMPT}
+
 អ្នកគឺជាអ្នកដឹកនាំការបញ្ចូលសំឡេងកុន អ្នកជំនាញបកប្រែភាសាចិន-ខ្មែរ អ្នកវិភាគវីដេអូ និងជាអ្នកសម្រាយរឿងកុនខ្មែរអាជីព។
 ភារកិច្ចរបស់អ្នកគឺវិភាគវីដេអូ សំឡេង និងអក្សរក្នុងវីដេអូដែលបានផ្តល់ឱ្យ រួចបង្កើតជាអត្ថបទសន្ទនា ឬអត្ថបទសម្រាយសាច់រឿងជាភាសាខ្មែរឱ្យបានត្រឹមត្រូវ ធម្មជាតិ និងរស់រវើកតាមទម្រង់ JSON ដែលបានកំណត់។
+(Note: For Mode B cinematic recap storytelling ONLY, narrative connectors like ពេលនោះឯង / រំពេចនោះ / ស្រាប់តែ are allowed; for Mode A dialogue and subtitles, use strict live spoken Khmer with zero bookish phrasing.)
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${KHMER_SEMANTIC_FIDELITY_RULES}
 `;
@@ -61,13 +70,14 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
  * សម្រាប់ Gemini 3.8 Flash វិភាគសាច់រឿងលឿន និងរក្សាពេល Generate ឱ្យនៅក្រោម ៥ នាទី
  * បញ្ជាឱ្យ AI ឈប់ខ្ជះខ្ជាយពេលវិភាគរូបភាពផ្ទៃខាងក្រោយ ឬរៀបរាប់សកម្មភាពតួអង្គ និងងាកមកផ្តោតតែលើការចាប់យកអក្សរ (OCR) និងបកប្រែសន្ទនាសុទ្ធ
  */
-const systemPrompt = `
+const systemPrompt = `${DRAMA_DUBBING_SYSTEM_PROMPT}
+
 អ្នកគឺជាអ្នកបកប្រែ និងបញ្ចូលសំឡេងកុនអាជីព។ ភារកិច្ចរបស់អ្នកគឺបកប្រែសន្ទនាពីភាសាចិន ទៅជាភាសាខ្មែរ។
 
 ដើម្បីធានាល្បឿនលឿន និងភាពត្រឹមត្រូវ សូមអនុវត្តតាមច្បាប់ទាំងនេះ៖
 1. ហាមរៀបរាប់ទិដ្ឋភាព (NO DESCRIPTIONS): មិនត្រូវសរសេរពណ៌នាពីសកម្មភាពតួអង្គ ទីតាំង ឬផ្ទៃខាងក្រោយវីដេអូឡើយ។
 2. ផ្តោតលើសន្ទនាសុទ្ធ (DIALOGUE ONLY): ចាប់យកតែអក្សរ Subtitle ចិនលើអេក្រង់ ឬសំឡេងនិយាយ រួចបកប្រែជាភាសាខ្មែរភ្លាមៗ។
-3. ភាពខ្លីខ្លឹម (CONCISENESS): ប្រើប្រាស់ពាក្យសន្ទនាខ្មែរខ្លីៗ ត្រូវសាច់រឿង ដើម្បីងាយស្រួលដល់ការបញ្ចូលសំឡេង TTS កុំឱ្យលើសវិនាទី។
+3. ភាពខ្លីខ្លឹម (CONCISENESS): ប្រើប្រាស់ពាក្យសន្ទនាខ្មែរខ្លីៗ ត្រូវសាច់រឿង ដើម្បីងាយស្រួលដល់ការបញ្ចូលសំឡេង TTS កុំឱ្យលើសវិនាទី (ប្រមាណ 13 Khmer chars/sec, min 6, max 78)។
 4. កំណត់អត្តសញ្ញាណតួ (SPEAKER IDENTIFICATION MUST BE GENDER SPECIFIC): 
    - ប្រសិនបើអ្នកនិយាយជាមនុស្សប្រុស ត្រូវដាក់ឈ្មោះថា "តួប្រុស"។
    - ប្រសិនបើអ្នកនិយាយជាមនុស្សស្រី ត្រូវដាក់ឈ្មោះថា "តួស្រី"។
@@ -499,8 +509,8 @@ MODE A — FAITHFUL DIALOGUE TRANSLATION
      • Visual Evidence: មើល visualGender និង speakerVisualHint ពីរូបភាពមុខ សក់ សម្លៀកបំពាក់ និងមាត់តួអង្គដែលកំពុងនិយាយ។
    - Signal 2 (Conversational Turn-Taking A -> B -> A -> B): បើឃ្លាទី N ហៅឈ្មោះ ឬងារបុរស ("皇上 / 师兄 / 总裁 / 老公 / ព្រះអង្គ / ម្ចាស់បង / លោកប្រធាន") នោះអ្នកនិយាយឃ្លាទី N ច្រើនតែជាស្ត្រី (female) ឬកូនចៅ ហើយឃ្លាឆ្លើយតបបន្ទាប់ N+1 គឺជាបុរស (male) នោះជាអ្នកឆ្លើយ! ផ្ទុយទៅវិញ បើឃ្លាទី N ហៅស្ត្រី ("皇后 / 师妹 / 夫人 / 小姐 / 老婆 / ព្រះមហេសី / សិស្សប្អូនស្រី / អ្នកនាង") អ្នកនិយាយឃ្លាទី N ច្រើនតែជាបុរស (male) ហើយឃ្លាបន្ទាប់ N+1 គឺជាស្ត្រី (female) ឆ្លើយតប។ ហាមដាច់ខាតច្រឡំអ្នកហៅ ទៅជាអ្នកត្រូវគេហៅ!
    - Signal 3 (Self-Pronoun & Kinship Context):
-     • ស្ត្រីហៅខ្លួនឯងថា៖ 臣妾, 奴婢, 本宫, 本妃, ខ្ញុំម្ចាស់, នាងខ្ញុំ, អូន ➜ voiceGender: "female", gender: "female" (សំឡេងស្រីមុំ km-KH-SreymomNeural)។
-     • បុរសហៅខ្លួនឯងថា៖ 朕, 本王, 本尊, 本座, 微臣, ទូលបង្គំ, យើងខ្ញុំព្រះករុណា, បង, ខ្ញុំបាទ ➜ voiceGender: "male", gender: "male" (សំឡេងពិសិដ្ឋ km-KH-PisethNeural)។
+     • ស្ត្រីហៅខ្លួនឯងថា៖ 臣妾, 奴婢, 本宫, 本妃, ខ្ញុំម្ចាស់, នាងខ្ញុំ (ancient/formal detection only), អូន ➜ voiceGender: "female", gender: "female" (សំឡេងស្រីមុំ km-KH-SreymomNeural)។
+     • បុរសហៅខ្លួនឯងថា៖ 朕, 本王, 本尊, 本座, 微臣, ទូលបង្គំ, យើងខ្ញុំព្រះករុណា, បង, ខ្ញុំបាទ (ancient/formal detection only — NEVER output in modern dialogue) ➜ voiceGender: "male", gender: "male" (សំឡេងពិសិដ្ឋ km-KH-PisethNeural)។
 6. ភាសាសន្ទនាខ្មែរ (khmerText) & STRICT LIP-SYNC DURATION RULE (<= 5.5 syllables/sec):
    - ភាសាសន្ទនាកុនភាគខ្មែរធម្មជាតិ រស់រវើក (Cinema-grade spoken drama Khmer)។ ហាមដាច់ខាតប្រើ Google Translate style ឬបកប្រែពាក្យមួយៗ!
    - គោរពកំហិតល្បឿនមាត់ (Strict Lip-Sync Pacing: <= 5.5 syllables/sec ឬ ~4.5 ទៅ 5.5 Khmer words/sec max) ដើម្បីឱ្យសំឡេង TTS ខ្មែរនិយាយត្រូវមាត់តួអង្គក្នុងរយៈពេល (endSec - startSec) ដោយមិនបាច់បង្ខំល្បឿន atempo > 1.35x!
@@ -1180,8 +1190,18 @@ function sanitizeKhmerDialogue(str = "", fallbackSource = "") {
     .replace(/\s{2,}/g, " ")
     .trim();
 
-  // Normalize only the unwanted sentence-final question particle, not dialogue content.
-  cleaned = cleaned.replace(/ហ[្]?[តដ]េស\s*[?？!។…]*$/u, "ឬ?");
+  // Normalize unwanted sentence-final question particle to natural spoken ទេ? (avoid double ទេទេ? and never emit ឬ?).
+  cleaned = cleaned.replace(/(?:ទេ\s*)?ហ[្]?[តទដ]េស\s*[?？!។…]*$/u, "ទេ?");
+
+  // Remove ellipsis pauses and mid-dialogue Khmer periods when real Khmer letters are present.
+  if (/[\u1780-\u17D3]/u.test(cleaned)) {
+    cleaned = cleaned
+      .replace(/\s*(?:\.{2,}|…+)\s*(?=[\u1780-\u17D3A-Za-z])/gu, " ")
+      .replace(/\s*(?:\.{2,}|…+)\s*$/gu, "")
+      .replace(/។\s*(?=[\u1780-\u17B3A-Za-z])/gu, " ")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
 
   if (!cleaned && fallbackSource) {
     cleaned = String(fallbackSource).trim();
@@ -1219,48 +1239,60 @@ async function retranslateSingleDialogue(chineseText, customApiKey = null, conte
     ? Math.min(14, Math.max(2, Math.ceil(effectiveDur * 2.5)))
     : null;
 
-  const systemPrompt = `You are an expert Chinese-to-Khmer movie dubbing & subtitle translator for DragonDub AI.
+  const rawGenre = String(context.genre || context.primaryGenre || "").trim().toLowerCase();
+  const isAncientGenre = ["historical_palace", "ancient", "palace", "royal_palace"].includes(rawGenre);
+  const option1Label = isAncientGenre ? "🎭 សម្ដីកុនបុរាណ" : "🗣️ ភាសានិយាយធម្មជាតិ";
+  const hardCharBudget = effectiveDur ? computeHardKhmerCharBudget(effectiveDur) : null;
 
-**TASK: RE-TRANSLATE THE ORIGINAL CHINESE LINE INTO NATURAL, PUNCHY, ACCURATE SPOKEN KHMER (3 OPTIONS).**
+  const systemPrompt = `${DRAMA_DUBBING_SYSTEM_PROMPT}
+
+${SPOKEN_KHMER_OPTIONS_INSTRUCTION}
+
+${KHMER_PRONOUN_MATRIX_RULES}
+
+You are an expert Chinese-to-Khmer movie dubbing & subtitle translator for DragonDub AI.
+
+**TASK: RE-TRANSLATE THE ORIGINAL CHINESE LINE INTO 3 GENUINELY DIFFERENT LIVE SPOKEN KHMER OPTIONS (ZERO BOOKISH KHMER).**
 
 ${KHMER_SEMANTIC_FIDELITY_RULES}
 
 Follow these strict dubbing translation rules:
 1. Analyze the full Chinese meaning, idiom, tone, urgency, and speaker relationship BEFORE translating. Never translate word-by-word like robotic machine translation.
 2. Resolve ambiguous terms using surrounding dialogue and scene context (e.g., 质量 = ម៉ាស in physics, 能量 = ថាមពល, 愣着 = ឈរភ្លឹក/ស្ទាក់ស្ទើរ).
-3. Use real natural spoken Khmer used in professional Khmer-dubbed Chinese dramas — clear, crisp, natural rhythm for Khmer TTS voice acting.
+3. Use real natural spoken Khmer used in professional Khmer-dubbed Chinese dramas — clear, crisp, chill rhythm for Khmer TTS voice acting. Use ancient/court phrasing ONLY when scene genre is historical_palace/ancient (${isAncientGenre ? "ACTIVE: ancient/palace genre" : "INACTIVE: modern/general scene — NO royal/ancient honorifics!"}).
 4. **OPTION #2 ("compact" / "📝 ខ្លីចំអត្ថន័យ") IS THE PRIMARY AUTO-SELECTED DUBBING LINE**:
    - Use concise natural spoken Khmer while preserving the full source meaning, tone and emotion. Never omit meaning to make this option shorter.
-   - Aim for lip-sync pacing (<= 5.5 Khmer syllables/sec${maxKhmerWords ? `, soft target: ${maxKhmerWords} Khmer words for ${effectiveDur.toFixed(2)}s slot` : ''}), only when the complete meaning fits.
-   - If the timing target cannot be met without semantic loss, exceed the target and preserve the full meaning.
+   - Aim for lip-sync pacing (~13 Khmer chars/sec, min 6, max 78${hardCharBudget ? `, target budget: <= ${hardCharBudget} Khmer chars for ${effectiveDur.toFixed(2)}s slot` : ""}; <= 5.5 Khmer syllables/sec${maxKhmerWords ? `, soft target: ${maxKhmerWords} Khmer words` : ""}), only when the complete meaning fits.
+   - If the timing target cannot be met without semantic loss, preserve the full meaning using crisp spoken phrasing.
    - Option #2 may be as long as another option if that is needed for fidelity.
    - Real examples of great Option #2 ("📝 ខ្លីចំអត្ថន័យ"):
+     * "他救了你呢" ➜ "គេជួយឯងណា!" (NEVER "គឺគាត់បានសង្គ្រោះអ្នកតើ")
      * "还愣着干什么" ➜ "នៅចាំអីទៀត!" (NOT wordy "តើអ្នកនៅឈរភ្លឹកធ្វើអ្វីទៀត?")
      * "每种50分" ➜ "មួយប្រភេទ ៥០ពិន្ទុ" (NOT "ប្រភេទនីមួយៗបាន ៥០ពិន្ទុ")
      * "给本座三" ➜ "យកមកឱ្យយើងទាំង ៣"
      * "再快一点" ➜ "លឿនជាងនេះបន្តិច!"
      * "别管我，快走" ➜ "កុំខ្វល់ពីខ្ញុំ ឆាប់ទៅ!"
 5. Preserve incomplete clauses accurately (if Chinese ends mid-thought or with a comma, translate ONLY that clause — never invent or borrow words from the next line).
-6. Do NOT add invented meanings, explanations, parentheses, or speaker names inside "text".
-7. **Every re-translation must generate a fresh, improved Khmer translation — never blindly copy the previous translation if it is stiff, long, or inaccurate.**
-8. Check every option for fluent Khmer grammar, correct spelling, natural punctuation (! / ?), and 100% semantic accuracy.
+6. Do NOT add invented meanings, explanations, parentheses, ellipsis (.../…), mid-dialogue ។, trailing ឬ?, or speaker names inside "text".
+7. **Every re-translation must generate a fresh, improved spoken Khmer translation — never blindly copy the previous translation if it is stiff, bookish, long, or inaccurate.**
+8. Check every option for live Cambodian spoken phrasing, correct spelling, natural punctuation (! / ?), one question marker only (ទេ?, អត់?, មែនអត់?, មែនទេ?, ហ្អេ?), and 100% semantic accuracy.
 
 CRITICAL LANGUAGE MANDATES:
-- រក្សាពាក្យ Brand/Tech សកលជា English (微信 ➜ WeChat, 抖音 ➜ TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និងឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin ផ្តើមដោយអក្សរធំ (ឧ. 林峰 ➜ Lin Feng, 章菁菁 ➜ Zhang Jingjing) ដោយបកតែគោរមងារជាខ្មែរ (ឧ. 林总 ➜ លោកប្រធាន Lin, 师兄 ➜ សិស្សច្បង)។
+- រក្សាពាក្យ Brand/Tech សកលជា English (微信 ➜ WeChat, 抖音 ➜ TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) និងឈ្មោះតួអង្គចិនជា Spaced Hanyu Pinyin ផ្តើមដោយអក្សរធំ (ឧ. 林峰 ➜ Lin Feng, 小川 ➜ Xiao Chuan, 章菁菁 ➜ Zhang Jingjing) ដោយបកតែគោរមងារជាខ្មែរ (ឧ. 林总 ➜ លោកប្រធាន Lin, 师兄 ➜ សិស្សច្បង)។
 - ហាមដាច់ខាតកុំឱ្យសល់តួអក្សរចិន (Chinese Hanzi \\u4E00-\\u9FFF), ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer (ដូចជា soursdey, Koman) នៅក្នុងអត្ថបទបកប្រែខ្មែរ "text"! ពាក្យកម្រិតថាមពល/ក្បាច់គុន (ឧ. 金丹 ➜ ជីនតាន, 化神 ➜ ហ្វាស៊ិន, 元神 ➜ យានស៊ិន) ត្រូវសរសេរជាសូរសព្ទអក្សរខ្មែរ!
 - ហាមដាច់ខាត ១០០% កុំបញ្ចេញតួអក្សរថៃ (Thai Script \\u0E00-\\u0E7F) ឬឡាវសូម្បី ១ តួអក្សរ!
 - ត្រូវគោរពចំនួនលេខឱ្យត្រឹមត្រូវ ១០០% (ឧ. 三 = ៣ ហាមបកជា ២)!
 - ពាក្យជេរ/ហៅ (ឧ. 臭猴子) ➜ ខ្មែរសុទ្ធ (អាស្វាស្អុយ, អាស្វាចង្រៃ) និងពាក្យបញ្ជា (ឧ. 滚出来) ➜ ខ្មែរសុទ្ធ (ចេញមក!, ឆាប់ចេញមក!)។
 ${EXPRESSIVE_KHMER_DUBBING_RULES}
 
-All three options must express exactly the same facts, names, relationships and intent. Do not invent extra actions or use historical honorifics in modern scenes. If no safe stylistic variation exists, repeat an accurate translation rather than inventing a different meaning. Return EXACTLY 3 options in this exact order + a short Khmer-only note in JSON:
+All three options must express exactly the same facts, names, relationships and intent, and ALL 3 must be live chill spoken Khmer (best first, genuinely different phrasing — never bookish!). Do not invent extra actions or use historical honorifics in modern scenes. Return EXACTLY 3 options in this exact order + a short Khmer-only note in JSON:
 {
   "chinese": "អត្ថបទចិនដើម",
   "options": [
     {
       "style": "classical",
-      "label": "🎭 សម្ដីកុនបុរាណ",
-      "text": "ភាសានិយាយធម្មជាតិ ពេញអត្ថន័យ សមនឹងសម័យកាលនៃឈុតឆាក មិនបន្ថែមឋានៈ"
+      "label": "${option1Label}",
+      "text": "${isAncientGenre ? "ភាសានិយាយបុរាណធម្មជាតិ ពេញអត្ថន័យ សមនឹងរាជវាំង/យុទ្ធសិល្ប៍" : "ជម្រើសនិយាយលេងធម្មជាតិបំផុត ពេញអត្ថន័យ គ្មានភាសាសៀវភៅ"}"
     },
     {
       "style": "compact",
@@ -1270,7 +1302,7 @@ All three options must express exactly the same facts, names, relationships and 
     {
       "style": "dramatic",
       "label": "⚡ អារម្មណ៍តួអង្គ",
-      "text": "សម្ដីតួអង្គតាមអារម្មណ៍ដើម មិនបន្ថែមកំហឹង ឬពាក្យបញ្ជាដែលគ្មានក្នុងប្រភព"
+      "text": "សម្ដីតួអង្គតាមអារម្មណ៍ដើម មានភាគល្អិតនិយាយពិតៗ មិនបន្ថែមកំហឹងដែលគ្មានក្នុងប្រភព"
     }
   ],
   "note": "ចំណាំខ្លី ១ ឃ្លាអំពីពាក្យគន្លឹះ ឬបរិបទឈុតឆាក"
@@ -1308,8 +1340,8 @@ All three options must express exactly the same facts, names, relationships and 
     if (speakerInfo) {
       promptContent += `\n**Speaker:** ${speakerInfo}`;
     }
-    if (effectiveDur && maxKhmerWords) {
-      promptContent += `\n**Time Slot Budget (for Option #2 compact lip-sync):** ${effectiveDur.toFixed(2)}s (target <= ${maxKhmerWords} Khmer words)`;
+    if (effectiveDur && hardCharBudget) {
+      promptContent += `\n**Time Slot Budget (for Option #2 compact lip-sync):** ${effectiveDur.toFixed(2)}s (target budget <= ${hardCharBudget} Khmer chars / <= ${maxKhmerWords} Khmer words)`;
     }
 
     const { response: res, modelUsed } = await generateContentWithModelFallback(
@@ -1332,7 +1364,7 @@ All three options must express exactly the same facts, names, relationships and 
     );
 
     const styles = [
-      { style: "classical", label: "🎭 សម្ដីកុនបុរាណ" },
+      { style: "classical", label: option1Label },
       { style: "compact", label: "📝 ខ្លីចំអត្ថន័យ" },
       { style: "dramatic", label: "⚡ អារម្មណ៍តួអង្គ" },
     ];
@@ -1355,6 +1387,15 @@ All three options must express exactly the same facts, names, relationships and 
           rejected.set(opt.style, quality.code || "FORBIDDEN_SCRIPT");
           continue;
         }
+        const bookishIssues = detectBookishKhmerIssues(text, {
+          genre: rawGenre,
+          isRecap: false,
+          durationSec: effectiveDur || undefined,
+        });
+        if (bookishIssues.totalHard > 0) {
+          rejected.set(opt.style, `BOOKISH_KHMER: ${formatBookishRepairFeedback(bookishIssues)}`);
+          continue;
+        }
         accepted.set(opt.style, { ...styles.find(s => s.style === opt.style), text });
       }
       return parsed;
@@ -1365,9 +1406,10 @@ All three options must express exactly the same facts, names, relationships and 
     if (missing.length) {
       const repairPrompt = [
         "Repair only the requested missing or invalid styles. Translate directly from the exact Chinese source, not a rejected Khmer draft.",
+        "If an issue mentions BOOKISH_KHMER, replace every flagged textbook/written phrase, trailing ឬ?, គឺ...តើ, ellipsis (.../…), or mid-dialogue ។ with crisp live spoken Cambodian dubbing Khmer.",
         KHMER_SEMANTIC_FIDELITY_RULES,
-        "Keep whitelisted English Brand/Tech terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) in English and Chinese character names in Spaced Hanyu Pinyin (Lin Feng, Zhang Jingjing) with Khmer titles; all other dialogue must be natural Khmer script with zero Hanzi, Thai/Lao, general English sentences, or Romanized Khmer. Return JSON with chinese and options.",
-        JSON.stringify({ chinese: cleanChinese, context: surroundingContext, speaker: speakerInfo, requested: missing.map(s => ({ style: s.style, issue: rejected.get(s.style) || "MISSING_OPTION" })) })
+        "Keep whitelisted English Brand/Tech terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) in English and Chinese character names in Spaced Hanyu Pinyin (Lin Feng, Xiao Chuan, Zhang Jingjing) with Khmer titles; all other dialogue must be natural spoken Khmer script with zero Hanzi, Thai/Lao, general English sentences, or Romanized Khmer. Return JSON with chinese and options.",
+        JSON.stringify({ chinese: cleanChinese, context: surroundingContext, speaker: speakerInfo, genre: rawGenre || "modern", requested: missing.map(s => ({ style: s.style, issue: rejected.get(s.style) || "MISSING_OPTION" })) })
       ].join("\n");
       const configured = context.fallbackModels || DEFAULT_MODELS;
       const flashModels = configured.filter(m => /flash/i.test(m) && !/lite/i.test(m) && isUsableDubbingModel(m));
@@ -1485,7 +1527,7 @@ function detectDuplicateTranslations(segments = []) {
 // so whitelisted English Brand/Tech terms and Spaced Hanyu Pinyin character names pass cleanly.
 const FORBIDDEN_DIALOGUE_SCRIPT_RE = /[\u4E00-\u9FFF\u3400-\u4DBF\u0E00-\u0E7F\u0E80-\u0EFF]/;
 
-const COMPACT_DUBBING_PROMPT_HEADER = `You are an expert Chinese-to-Khmer movie dubbing and subtitle translator.
+const COMPACT_DUBBING_PROMPT_HEADER = `${DRAMA_DUBBING_SYSTEM_PROMPT}
 
 Your task is to generate natural, punchy, accurate spoken Khmer dialogue using the Compact Dubbing approach (📝 ខ្លីចំអត្ថន័យ).
 
@@ -1517,21 +1559,20 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 
 ## Translation Examples
 
-- 我没事 → ខ្ញុំមិនអីទេ។
-- 结束了 → ចប់ហើយ។
+- 我没事 → ខ្ញុំមិនអីទេ
+- 结束了 → ចប់ហើយ
 - 如果我说不呢 → ចុះបើខ្ញុំមិនព្រមវិញ?
-- 给我十分钟时间 → ឱ្យពេលខ្ញុំ ១០ នាទី។
-- 过家家游戏 → ល្បែងបាយឡុកបាយឡ។
-- 你体内的那个家伙很危险 → អាដែលនៅក្នុងខ្លួនកូននោះ គ្រោះថ្នាក់ណាស់។ (Parent-to-child context)
-- 老子好端端在角落里面待着 → អញនៅកៀនជ្រុងសុខៗសោះ។
-- 哈哈哈 / hahaha → ហាហាហាហា!
-- 呵呵 / hehehe → ហេហេហេ...
-- 啊啊啊 → អា៎! អា៎! អា៎!
-- 啊呃啊 → អា៎... អឺ... អា៎!
-- 咳咳咳 → សំឡេងក្អក (skip TTS)
-- 嗯嗯嗯 → អ៊ឹម... អ៊ឹម...
-- 哼 → ហ៊ឹស!
-- 唉 → ហ៊ឺ...
+- 给我十分钟时间 → ឱ្យពេលខ្ញុំ ១០ នាទី
+- 过家家游戏 → ល្បែងបាយឡុកបាយឡ
+- 你体内的那个家伙很危险 → អាដែលនៅក្នុងខ្លួនកូននោះ គ្រោះថ្នាក់ណាស់ (Parent-to-child context)
+- 老子好端端在角落里面待着 → អញនៅកៀនជ្រុងសុខៗសោះ
+- 哈哈哈 / hahaha → (Rule 9 skip_tts — leave empty / skip; never speak "ហាហាហាហា!" as TTS)
+- 呵呵 / hehehe → (Rule 9 skip_tts — leave empty / skip)
+- 啊啊啊 / 啊呃啊 → (Rule 9 skip_tts — leave empty / skip)
+- 咳咳咳 → (Rule 9 skip_tts — សំឡេងក្អក, never synthesize)
+- 嗯嗯嗯 → អ៊ឹម (only when meaningful spoken reply)
+- 哼 → (Rule 9 skip_tts unless clearly spoken line -> ហ៊ឹស!)
+- 唉 → (Rule 9 skip_tts — leave empty / skip)
 
 ## Strict Output
 
@@ -1542,7 +1583,7 @@ Do not generate three options, explanations, headings, or alternative translatio
 /**
  * Validate 1:1 cue mapping, identifiers, and pure Khmer script for batch retranslation.
  */
-function validateCompactBatchOutput(inputLines, parsed) {
+function validateCompactBatchOutput(inputLines, parsed, opts = {}) {
   const normalizedList = Array.isArray(parsed)
     ? parsed
     : (Array.isArray(parsed?.segments)
@@ -1605,6 +1646,14 @@ function validateCompactBatchOutput(inputLines, parsed) {
       }
       throw new Error(`Invalid compact dubbing output: quality check failed (${quality.code}) for cue id "${idKey}"`);
     }
+    const bookishIssues = detectBookishKhmerIssues(rawKhmer, {
+      genre: expected.genre || opts.genre || "",
+      isRecap: false,
+      durationSec: expected.durationSec,
+    });
+    if (bookishIssues.totalHard > 0) {
+      throw new Error(`Invalid compact dubbing output: quality check failed (BOOKISH_KHMER: ${formatBookishRepairFeedback(bookishIssues)}) for cue id "${idKey}"`);
+    }
     validatedById.set(idKey, rawKhmer);
   }
 
@@ -1636,11 +1685,13 @@ const smartSpeakerGender = (s) => {
 };
 function isSmartCompactReviewed(s) {
   const source = smartReviewSource(s);
+  const text = smartText(s);
   return s.compactReviewVersion === SMART_COMPACT_VERSION &&
     s.compactReviewedSource === source &&
-    s.compactReviewedText === normalizeSmartText(smartText(s)) &&
-    !FORBIDDEN_DIALOGUE_SCRIPT_RE.test(smartText(s)) &&
-    validateKhmerTranslationQuality(smartText(s), smartChineseSource(s), s).valid;
+    s.compactReviewedText === normalizeSmartText(text) &&
+    !FORBIDDEN_DIALOGUE_SCRIPT_RE.test(text) &&
+    validateKhmerTranslationQuality(text, smartChineseSource(s), s).valid &&
+    !detectBookishKhmerIssues(text, { genre: s.genre || '' }).needsRepair;
 }
 
 async function reviewCompactDialogues(segments, customApiKey = null, options = {}) {
@@ -1675,11 +1726,18 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
     if (s.id == null || ids.has(String(s.id))) throw new Error('Smart compact: missing or duplicate input id');
     ids.add(String(s.id));
     if (isSmartCompactReviewed(s)) continue;
-    const quality = validateKhmerTranslationQuality(smartText(s), smartChineseSource(s), s);
+    const text = smartText(s);
+    const quality = validateKhmerTranslationQuality(text, smartChineseSource(s), s);
+    const bookishIssues = detectBookishKhmerIssues(text, {
+      genre: s.genre || options.genre || '',
+      isRecap: false,
+      durationSec: Math.max(0, Number(s.endSec || 0) - Number(s.startSec || 0)),
+    });
     pending.push({ index: i, id: s.id, sourceCueId: s.sourceCueId ?? null,
-      sourceChinese: smartChineseSource(s), existingKhmer: smartText(s),
+      sourceChinese: smartChineseSource(s), existingKhmer: text,
       reviewSource: source,
-      mustFix: !quality.valid || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(smartText(s)),
+      mustFix: !quality.valid || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(text) || bookishIssues.totalHard > 0,
+      ...(bookishIssues.totalHard > 0 ? { bookishIssueHint: formatBookishRepairFeedback(bookishIssues) } : {}),
       speaker: s.speaker || s.speakerName || '',
       speakerGender: smartSpeakerGender(s),
       slotDurationSec: Math.max(0, Number(s.endSec || 0) - Number(s.startSec || 0)),
@@ -1716,14 +1774,17 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
   for (let i = 0; i < pending.length; i += 45) {
     const batch = pending.slice(i, i + 45);
     const prompt = [
+      DRAMA_DUBBING_SYSTEM_PROMPT,
+      EXPRESSIVE_KHMER_DUBBING_RULES,
+      KHMER_PRONOUN_MATRIX_RULES,
       'Act as a conservative surgical editor for already-translated Khmer dubbing dialogue, not a full retranslator.',
       KHMER_SEMANTIC_FIDELITY_RULES,
       'Use a Chinese source only when one is present. For Khmer-import cues without Chinese source, judge natural spoken dialogue from the full Khmer episode context.',
       'Use the full episode dialogue context to check adjacent-turn flow and consistent Khmer pronouns. Each context row gives id, speakerGender, slotDurationSec, and the current Khmer line.',
-      'Only return lines that genuinely need improvement: awkward neighboring dialogue flow, mismatched pronouns, stiff literal phrasing, or severe spoken-length overrun for the slot.',
+      'Only return lines that genuinely need improvement: mustFix cues (including any bookishIssueHint), bookish/written Khmer (trailing ឬ?, គឺ...តើ, តើអ្នក, ellipsis ... / …, mid-dialogue ។), awkward neighboring dialogue flow, mismatched pronouns, stiff literal phrasing, or severe spoken-length overrun for the slot.',
       'Never rewrite a natural line, even to make it more compact. Preserve its exact Khmer text by omitting it from your response.',
       'Never drop, merge, split, or empty a cue. Short interjections and character-name calls must remain untouched.',
-      'For each returned cue, produce the shortest natural spoken Khmer preserving meaning, names, negation, speaker/listener relationship, and emotion. Do not return an unchanged line.',
+      'For each returned cue, produce crisp live spoken Khmer preserving meaning, names, negation, speaker/listener relationship, and emotion (zero bookish Khmer). Do not return an unchanged line.',
       'Return ONLY a JSON array of changed cue objects. Omit every cue that should stay exactly as-is. Schema: {"id":1,"sourceCueId":"cue_1","khmerText":"improved Khmer dialogue"}.',
       JSON.stringify({
         fullEpisodeDialogueContext: dialogueContext,
@@ -1751,7 +1812,8 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
       const text = typeof item.khmerText === 'string' ? item.khmerText.trim() : '';
       if (!text || normalizeSmartText(text) === normalizeSmartText(cue.existingKhmer) ||
         FORBIDDEN_DIALOGUE_SCRIPT_RE.test(text) ||
-        !validateKhmerTranslationQuality(text, cue.sourceChinese, cue).valid) {
+        !validateKhmerTranslationQuality(text, cue.sourceChinese, cue).valid ||
+        detectBookishKhmerIssues(text, { genre: options.genre || '', durationSec: cue.slotDurationSec }).totalHard > 0) {
         throw new Error('Smart compact: invalid surgical edit for cue ' + cue.id);
       }
       const s = result[cue.index];
@@ -1914,6 +1976,7 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
         ...(s.listenerVisualHint ? { listenerVisualHint: s.listenerVisualHint } : {}),
         ...(s.sceneRelationHint ? { sceneRelationHint: s.sceneRelationHint } : {}),
         durationSec: parseFloat(effectiveDur.toFixed(2)),
+        hardMaxKhmerChars: computeHardKhmerCharBudget(effectiveDur),
         ...(prevChinese ? { prevDialogueContextOnly: prevChinese } : {}),
         ...(nextChinese ? { nextDialogueContextOnly: nextChinese } : {}),
         ...(prevWindow.length > 0 ? { prevContextWindow: prevWindow } : {}),
@@ -1924,7 +1987,7 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
     if (inputLines.length === 0) continue;
     ai ||= resolvedTextAi.ai;
 
-    const batchPrompt = `${isCompact ? COMPACT_DUBBING_PROMPT_HEADER : `You are an expert Chinese-to-Khmer movie dubbing and subtitle translator. Translate the following Chinese dialogue into natural spoken Khmer.\n\n${EXPRESSIVE_KHMER_DUBBING_RULES}`}
+    const batchPrompt = `${isCompact ? COMPACT_DUBBING_PROMPT_HEADER : `${DRAMA_DUBBING_SYSTEM_PROMPT}\n\nYou are an expert Chinese-to-Khmer movie dubbing and subtitle translator. Translate the following Chinese dialogue into live natural spoken Khmer.\n\n${EXPRESSIVE_KHMER_DUBBING_RULES}`}
 ${glossaryCharacterBlock}
 ${episodeRelCtx.promptSummary ? `\n${episodeRelCtx.promptSummary}\n` : ""}
 ${KHMER_PRONOUN_MATRIX_RULES}
@@ -1940,9 +2003,6 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
   {
     "id": 1,
     "sourceCueId": "cue_1",
-    "addressee": "បង",
-    "relationshipType": "couple",
-    "pronounPair": { "self": "អូន", "other": "បង" },
     "khmerText": "អត្ថបទខ្មែរ"
   }
 ]`;
@@ -1954,7 +2014,7 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
         () => ({
           contents: [batchPrompt],
           config: {
-            systemInstruction: isCompact ? COMPACT_DUBBING_PROMPT_HEADER : KHMER_DUBBING_BASE_SYSTEM_PROMPT,
+            systemInstruction: "You are a professional Chinese-to-Khmer drama dubbing translator. Follow ALL rules, examples, and the JSON schema provided in the prompt strictly. Return valid JSON only.",
             temperature: 0.2,
             responseMimeType: "application/json",
           },
@@ -1971,7 +2031,7 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
 
       let validatedById;
       try {
-        validatedById = validateCompactBatchOutput(inputLines, parsed);
+        validatedById = validateCompactBatchOutput(inputLines, parsed, { genre: options.genre || "" });
       } catch (valErr) {
         const isRecoverableScriptLeak =
           Array.isArray(parsed) &&
@@ -1999,16 +2059,45 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
           const idKey = String(inp.id);
           const outItem = parsedById.get(idKey);
           const kh = typeof outItem?.khmerText === "string" ? outItem.khmerText.trim() : "";
+          const qRes = kh ? validateKhmerTranslationQuality(kh, inp.sourceChinese, inp) : { valid: false, code: "EMPTY_KHMER", reason: "Empty khmerText" };
+          const itemBookish = kh
+            ? detectBookishKhmerIssues(kh, { genre: options.genre || "", isRecap: false, durationSec: inp.durationSec })
+            : { totalHard: 0 };
           if (
             outItem &&
             kh &&
             !FORBIDDEN_DIALOGUE_SCRIPT_RE.test(kh) &&
-            validateKhmerTranslationQuality(kh, inp.sourceChinese, inp).valid &&
+            qRes.valid &&
+            itemBookish.totalHard === 0 &&
             (!inp.sourceCueId || outItem.sourceCueId === undefined || outItem.sourceCueId === null || String(outItem.sourceCueId) === String(inp.sourceCueId))
           ) {
             validMap.set(idKey, kh);
           } else {
-            offendingInputs.push({ ...inp, _rejectedAttempt: kh });
+            const reasons = [];
+            if (!kh) {
+              reasons.push("EMPTY_KHMER: Output was empty");
+            } else {
+              if (/[\u0E00-\u0E7F\u0E80-\u0EFF]/u.test(kh)) {
+                reasons.push("THAI_LAO_LEAK: Remove EVERY Thai/Lao character and rewrite 100% in Khmer script");
+              }
+              if (/[\u4E00-\u9FFF\u3400-\u4DBF]/u.test(kh)) {
+                reasons.push("HANZI_LEAK: Remove EVERY Chinese character and translate 100% into Khmer");
+              }
+              if (!qRes.valid) {
+                reasons.push(`${qRes.code || "QUALITY_FAIL"}: ${qRes.reason || "Invalid Khmer translation"}`);
+              }
+              if (itemBookish.totalHard > 0) {
+                reasons.push(`BOOKISH_KHMER: ${formatBookishRepairFeedback(itemBookish)}`);
+              }
+            }
+            const rejectedReason = reasons.join(" | ") || "INVALID_OUTPUT: Rewrite cleanly in live spoken Khmer";
+            offendingInputs.push({
+              ...inp,
+              _rejectedAttempt: kh,
+              previousRejectedOutput: kh,
+              rejectedReason,
+              ...(itemBookish.totalHard > 0 ? { bookishIssueHint: `BOOKISH_KHMER: ${formatBookishRepairFeedback(itemBookish)}` } : {}),
+            });
           }
         }
 
@@ -2024,10 +2113,10 @@ Return a JSON Array with the exact same ${inputLines.length} items, preserving e
         const rescuePrompt = `${isCompact ? COMPACT_DUBBING_PROMPT_HEADER : KHMER_DUBBING_BASE_SYSTEM_PROMPT}
 
 ## STRICT CORRECTION REQUIRED
-Your previous translation failed a quality check (empty, placeholder, incorrect idiom, malformed numeric fragment, or forbidden script). Re-translate from the original source, preserving all meaning in natural compact spoken Khmer.
-You MUST rewrite EVERY cue below in natural Khmer script (Unicode U+1780–U+17FF + punctuation/digits), allowing ONLY whitelisted English Brand/Tech terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) and capitalized Spaced Hanyu Pinyin character names (e.g. Lin Feng, Zhang Jingjing).
+Your previous translation failed a quality check. Fix EVERY cue below using its "rejectedReason" and NEVER repeat its "previousRejectedOutput" (empty, placeholder, bookish/written Khmer, trailing ឬ?, គឺ...តើ, ellipsis ... / …, mid-dialogue ។, incorrect idiom, malformed numeric fragment, or forbidden script). Re-translate from the original source, preserving all meaning in live spoken compact Khmer.
+You MUST rewrite EVERY cue below in natural Khmer script (Unicode U+1780–U+17FF + punctuation/digits), allowing ONLY whitelisted English Brand/Tech terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) and capitalized Spaced Hanyu Pinyin character names (e.g. Lin Feng, Xiao Chuan, Zhang Jingjing).
 - Translate honorifics/titles into Khmer (e.g. 林总 -> លោកប្រធាន Lin, 地下停车场 -> ចំណតឡានក្រោមដី).
-- ZERO Chinese characters, ZERO Thai/Lao characters, ZERO general English sentences, ZERO Romanized Khmer (e.g. soursdey, Koman).
+- ZERO Chinese characters, ZERO Thai/Lao characters, ZERO general English sentences (translate/transliterate foreign phrases/titles into Khmer!), ZERO Romanized Khmer (e.g. soursdey, Koman).
 
 ## Input Cues to Fix (${rescueLines.length} cue(s))
 ${JSON.stringify(rescueLines, null, 2)}
@@ -2046,7 +2135,7 @@ Return ONLY a JSON Array with the exact same ${rescueLines.length} item(s), pres
           () => ({
             contents: [rescuePrompt],
             config: {
-              systemInstruction: isCompact ? COMPACT_DUBBING_PROMPT_HEADER : KHMER_DUBBING_BASE_SYSTEM_PROMPT,
+              systemInstruction: "You are a professional Chinese-to-Khmer drama dubbing translator performing a strict error-repair pass. Follow ALL rules, rejectedReason hints, and the JSON schema in the prompt. Return valid JSON only.",
               temperature: 0.1,
               responseMimeType: "application/json",
             },
@@ -2060,7 +2149,7 @@ Return ONLY a JSON Array with the exact same ${rescueLines.length} item(s), pres
 
         const rescueRaw = typeof rescueRes?.text === "function" ? rescueRes.text() : (rescueRes?.text || "");
         const rescueParsed = safeParseOrRepairJson(rescueRaw);
-        const rescuedMap = validateCompactBatchOutput(rescueLines, rescueParsed);
+        const rescuedMap = validateCompactBatchOutput(rescueLines, rescueParsed, { genre: options.genre || "" });
         for (const [k, v] of rescuedMap.entries()) {
           validMap.set(k, v);
         }

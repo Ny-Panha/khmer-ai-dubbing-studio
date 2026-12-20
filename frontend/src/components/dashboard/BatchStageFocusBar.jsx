@@ -265,13 +265,36 @@ export default function BatchStageFocusBar({
 
   const isScanOnlyRunning = Boolean(scanSubtitleOnly?.isScanning);
   const scanOnlySelectedCount = Number(scanSubtitleOnly?.selectedCount ?? actionTargets.selectedCount ?? 0);
-  const scanOnlyCurrentEpLabel = scanSubtitleOnly?.currentEpNumber
-    ? `EP${String(scanSubtitleOnly.currentEpNumber).padStart(3, '0')}`
-    : '';
+  const scanOnlyPendingCount = scanSubtitleOnly?.pendingCount != null
+    ? Math.max(0, Number(scanSubtitleOnly.pendingCount))
+    : scanOnlySelectedCount;
+  const scanOnlySkippedCount = Number(scanSubtitleOnly?.skippedCount ?? 0);
+  const scanOnlyActiveIds = Array.isArray(scanSubtitleOnly?.activeEpIds)
+    ? scanSubtitleOnly.activeEpIds
+    : [];
+  const scanOnlyCurrentEpLabel = (() => {
+    if (scanOnlyActiveIds.length > 0) {
+      const epById = new Map(episodes.map((ep) => [ep.id, ep]));
+      const labels = scanOnlyActiveIds.map((id) => {
+        const ep = epById.get(id);
+        if (ep?.episodeNumber != null) {
+          return `EP${String(ep.episodeNumber).padStart(3, '0')}`;
+        }
+        return String(id);
+      });
+      if (labels.length <= 2) return labels.join(', ');
+      return `${labels[0]}, ${labels[1]} (+${labels.length - 2})`;
+    }
+    return scanSubtitleOnly?.currentEpNumber
+      ? `EP${String(scanSubtitleOnly.currentEpNumber).padStart(3, '0')}`
+      : '';
+  })();
+
+  const isOcrOnlyModeSelected = effectiveSetupOptions.pipelineMode === 'ocr_only';
 
   const renderScanSubtitleOnlyControls = () => {
     if (!scanSubtitleOnly) return null;
-    const scanDisabled = scanOnlySelectedCount === 0 || isScanOnlyRunning;
+    const scanDisabled = scanOnlyPendingCount === 0 || isScanOnlyRunning;
     return isScanOnlyRunning ? (
       <div
         data-testid="batch-scan-subtitle-only-progress"
@@ -310,26 +333,40 @@ export default function BatchStageFocusBar({
       <button
         type="button"
         data-testid="top-btn-scan-subtitle-only"
+        data-last-used={isOcrOnlyModeSelected ? 'true' : 'false'}
         disabled={scanDisabled}
         onClick={() => scanSubtitleOnly.startScan?.()}
         style={{
           ...ACTION_BTN_STYLE,
-          background: scanDisabled ? 'var(--bg-secondary-panel)' : 'rgba(20, 184, 166, 0.18)',
-          border: scanDisabled ? '1px solid var(--border-subtle)' : '1px solid rgba(45, 212, 191, 0.55)',
-          color: scanDisabled ? 'var(--text-dim)' : '#99F6E4',
+          background: scanDisabled
+            ? 'var(--bg-secondary-panel)'
+            : isOcrOnlyModeSelected
+              ? 'rgba(20, 184, 166, 0.30)'
+              : 'rgba(20, 184, 166, 0.18)',
+          border: scanDisabled
+            ? '1px solid var(--border-subtle)'
+            : isOcrOnlyModeSelected
+              ? '1.5px solid rgba(45, 212, 191, 0.9)'
+              : '1px solid rgba(45, 212, 191, 0.55)',
+          color: scanDisabled ? 'var(--text-dim)' : (isOcrOnlyModeSelected ? '#CCFBF1' : '#99F6E4'),
+          boxShadow: !scanDisabled && isOcrOnlyModeSelected ? '0 0 0 1px rgba(45, 212, 191, 0.28)' : 'none',
           cursor: scanDisabled ? 'not-allowed' : 'pointer',
           opacity: scanDisabled ? 0.5 : 1,
         }}
         title={
           scanOnlySelectedCount === 0
             ? 'សូមជ្រើសរើសភាគយ៉ាងតិច ១ ជាមុនសិន ដើម្បីស្កេន Subtitle តែប៉ុណ្ណោះ'
-            : `ស្កេនយក Subtitle ចិន (.zh.srt) តែប៉ុណ្ណោះលើ ${scanOnlySelectedCount} ភាគដែលបានជ្រើស (មិនបកប្រែខ្មែរ / 0 Gemini Translation API / មិនប៉ះ Script ខ្មែរដែលមានស្រាប់)`
+            : scanOnlyPendingCount === 0
+              ? `ភាគទាំង ${scanOnlySelectedCount} ដែលបានជ្រើសមាន Subtitle ចិន (.zh.srt) រួចរាល់អស់ហើយ — មិនចាំបាច់ស្កេនឡើងវិញទេ`
+              : scanOnlySkippedCount > 0
+                ? `ស្កេនយក Subtitle ចិន (.zh.srt) លើ ${scanOnlyPendingCount} ភាគដែលមិនទាន់មាន (រំលង ${scanOnlySkippedCount} ភាគដែលមាន .zh.srt រួចហើយ / 0 Gemini Translation API)`
+                : `ស្កេនយក Subtitle ចិន (.zh.srt) តែប៉ុណ្ណោះលើ ${scanOnlyPendingCount} ភាគដែលបានជ្រើស (មិនបកប្រែខ្មែរ / 0 Gemini Translation API / មិនប៉ះ Script ខ្មែរដែលមានស្រាប់)`
         }
       >
         <FileText size={10} color={scanDisabled ? 'var(--text-dim)' : '#2DD4BF'} />
         <span>
-          {scanOnlySelectedCount > 0
-            ? `ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only) (${scanOnlySelectedCount})`
+          {scanOnlyPendingCount > 0
+            ? `ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only) (${scanOnlyPendingCount})`
             : 'ស្កេន Subtitle តែប៉ុណ្ណោះ (Scan Only)'}
         </span>
       </button>
@@ -955,8 +992,9 @@ export default function BatchStageFocusBar({
                       border: effectiveSetupOptions.pipelineMode === 'standard' ? '1.5px solid rgba(192, 132, 252, 0.85)' : '1px solid rgba(168, 85, 247, 0.35)',
                       color: effectiveSetupOptions.pipelineMode === 'standard' ? '#F3E8FF' : '#C4B5FD',
                       boxShadow: effectiveSetupOptions.pipelineMode === 'standard' ? '0 0 0 1px rgba(192, 132, 252, 0.25)' : 'none',
+                      opacity: isOcrOnlyModeSelected ? 0.72 : 1,
                     }}
-                    title={`Script Full: 1) OCR Subtitle 2) ASR 3) Speaker ID 4) Acoustic → បកប្រែខ្មែរ — ${runPendingCountTitle}`}
+                    title={`Script Full: 1) OCR Subtitle 2) ASR 3) Speaker ID 4) Acoustic → បកប្រែខ្មែរ — ${runPendingCountTitle}${isOcrOnlyModeSelected ? ' (Override .SRT Only — នឹងបកប្រែខ្មែរ)' : ''}`}
                   >
                     <Layers size={10} />
                     <span>{runPendingCount > 0 ? `Script Full (${runPendingCount})` : 'Script Full'}</span>
@@ -972,8 +1010,9 @@ export default function BatchStageFocusBar({
                       border: effectiveSetupOptions.pipelineMode === 'fast_ocr' ? '1.5px solid rgba(250, 204, 21, 0.85)' : '1px solid rgba(234, 179, 8, 0.35)',
                       color: effectiveSetupOptions.pipelineMode === 'fast_ocr' ? '#FEF9C3' : '#FDE047',
                       boxShadow: effectiveSetupOptions.pipelineMode === 'fast_ocr' ? '0 0 0 1px rgba(250, 204, 21, 0.25)' : 'none',
+                      opacity: isOcrOnlyModeSelected ? 0.72 : 1,
                     }}
-                    title={`Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ — ${runPendingCountTitle}`}
+                    title={`Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ — ${runPendingCountTitle}${isOcrOnlyModeSelected ? ' (Override .SRT Only — នឹងបកប្រែខ្មែរ)' : ''}`}
                   >
                     <Zap size={10} />
                     <span>{runPendingCount > 0 ? `Script Fast (${runPendingCount})` : 'Script Fast'}</span>

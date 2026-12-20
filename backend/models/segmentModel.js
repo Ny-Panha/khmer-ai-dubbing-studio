@@ -16,6 +16,7 @@ const {
   getDefaultVoiceForGender,
 } = require('./speakerRegistry');
 const { hasChineseCharacters } = require('../utils/pinyinSpeakerUtils');
+const { isShortEnglishDialogueCue } = require('../utils/translationQuality');
 
 /**
  * Canonical Segment Data Schema (Single Source of Truth — Phase 2B)
@@ -56,6 +57,11 @@ function isSegmentMuted(seg) {
  * @returns {boolean}
  */
 function isSegmentSkipTts(seg) {
+  const source = String(
+    seg?.chineseText || seg?.originalChineseText || seg?.textZh ||
+    seg?.originalText || seg?.original || seg?.chinese || ''
+  ).trim();
+  if (isShortEnglishDialogueCue(source)) return false;
   return Boolean(
     seg && (
       seg.skipTts === true ||
@@ -237,7 +243,17 @@ function normalizeSegment(raw = {}, index = 0, options = {}) {
   const audioUrl = raw.audioUrl || (raw.audioFile && !String(raw.audioFile).includes(':\\') ? `/uploads/${String(raw.audioFile).replace(/^[/\\]?uploads[/\\]?/i, '')}` : null);
   const muted = isSegmentMuted(raw);
   const skipTts = isSegmentSkipTts(raw);
-  const keepOriginal = raw.keepOriginal === true;
+  const shortEnglishDialogueCue = isShortEnglishDialogueCue(textZh);
+  const keepOriginal = !shortEnglishDialogueCue && raw.keepOriginal === true;
+  const ttsStatus = shortEnglishDialogueCue && raw.ttsStatus === 'skipped_non_speech'
+    ? 'pending'
+    : raw.ttsStatus;
+  const translationStatus = shortEnglishDialogueCue && raw.translationStatus === 'skipped_non_speech'
+    ? (textKh ? 'translated' : 'review_needed')
+    : raw.translationStatus;
+  const status = shortEnglishDialogueCue && raw.status === 'skipped_non_speech'
+    ? (textKh ? 'translated' : 'review_needed')
+    : raw.status;
   const audioOutdated = Boolean(raw.audioOutdated || raw.ttsStatus === 'outdated');
   const trackRow = (typeof raw.trackRow === 'number' && Number.isFinite(raw.trackRow) && raw.trackRow >= 0)
     ? Math.floor(raw.trackRow)
@@ -261,6 +277,9 @@ function normalizeSegment(raw = {}, index = 0, options = {}) {
       muted,
       skipTts,
       keepOriginal,
+      ...(ttsStatus !== undefined ? { ttsStatus } : {}),
+      ...(translationStatus !== undefined ? { translationStatus } : {}),
+      ...(status !== undefined ? { status } : {}),
       audioOutdated,
       trackRow,
     };
@@ -284,6 +303,9 @@ function normalizeSegment(raw = {}, index = 0, options = {}) {
     muted,
     skipTts,
     keepOriginal,
+    ...(ttsStatus !== undefined ? { ttsStatus } : {}),
+    ...(translationStatus !== undefined ? { translationStatus } : {}),
+    ...(status !== undefined ? { status } : {}),
     audioOutdated,
     trackRow,
     // Keep legacy mirrors aligned during migration so zero existing consumers break

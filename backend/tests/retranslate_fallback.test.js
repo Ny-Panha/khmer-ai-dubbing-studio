@@ -565,7 +565,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     const { sanitizeKhmerDialogue } = require('../services/geminiService');
     for (const bad of ['បងមិនអីទេហ្ដេស?', 'បងមិនអីទេហ្តេស?']) {
       assert.equal(validateKhmerTranslationQuality(bad, '你没事吧').code, 'UNNATURAL_QUESTION_ENDING');
-      assert.equal(sanitizeKhmerDialogue(bad, '你没事吧'), 'បងមិនអីទេឬ?');
+      assert.equal(sanitizeKhmerDialogue(bad, '你没事吧'), 'បងមិនអីទេ?');
     }
     assert.equal(validateKhmerTranslationQuality('បងមិនអីទេមែនទេ?', '你没事吧').valid, true);
     assert.equal(sanitizeKhmerDialogue('បងមិនអីទេមែនទេ?', '你没事吧'), 'បងមិនអីទេមែនទេ?');
@@ -574,7 +574,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
   await t.test('17. Surgical polish reviews 106 cues in 45/45/16 batches and returns only edits', async () => {
     const cues = Array.from({ length: 106 }, (_, i) => ({
       id: i + 1, sourceCueId: 'cue_' + (i + 1),
-      originalChineseText: '你没事吧', khmer: i === 7 ? 'បងមិនអីទេហ្ដេស?' : 'មិនអីទេឬ?',
+      originalChineseText: '你没事吧', khmer: i === 7 ? 'បងមិនអីទេហ្ដេស?' : 'មិនអីទេ?',
       speakerGender: i % 2 === 0 ? 'FEMALE' : 'MALE',
       startSec: i * 3, endSec: i * 3 + 2, audioOutdated: false, audioPath: 'audio/' + i + '.mp3',
     }));
@@ -587,7 +587,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
       capturedContext = input.fullEpisodeDialogueContext;
       sizes.push(input.cuesToReview.length);
       return { text: JSON.stringify(input.cuesToReview.filter(s => s.mustFix)
-        .map(s => ({ id: s.id, sourceCueId: s.sourceCueId, khmerText: 'មិនអីទេឬ?' }))) };
+        .map(s => ({ id: s.id, sourceCueId: s.sourceCueId, khmerText: 'មិនអីទេ?' }))) };
     } } };
     const options = { aiClient, smartReview: true, fallbackModels: ['gemini-3.5-flash-lite', 'gemini-3.5-flash'], timeoutMs: 2000 };
     const output = await retranslateBatchDialogues(cues, null, options);
@@ -603,7 +603,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     assert.deepEqual(output.map(s => [s.id, s.sourceCueId, s.startSec, s.endSec, s.audioPath]), cues.map(s => [s.id, s.sourceCueId, s.startSec, s.endSec, s.audioPath]));
     assert.equal(output.filter(s => s.compactReviewDecision === 'fixed').length, 1);
     assert.equal(output.filter(s => s.audioOutdated).length, 1);
-    assert.equal(output[7].khmer, 'មិនអីទេឬ?');
+    assert.equal(output[7].khmer, 'មិនអីទេ?');
     assert.equal(output[0].khmer, cues[0].khmer);
     await retranslateBatchDialogues(output, null, options);
     assert.deepEqual(sizes, [45, 45, 16], 'Already-reviewed unchanged cues must use zero requests');
@@ -614,7 +614,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
 
   await t.test('18. Surgical polish rejects omitted required fixes and invalid edit output', async () => {
     const cues = [{ id: 1, sourceCueId: 'a', originalChineseText: '你没事吧', khmer: 'មិនអីទេហ្ដេស?' }];
-    for (const response of [[], [{ id: 1, sourceCueId: 'a', khmerText: '' }], [{ id: 1, sourceCueId: 'wrong', khmerText: 'មិនអីទេឬ?' }]]) {
+    for (const response of [[], [{ id: 1, sourceCueId: 'a', khmerText: '' }], [{ id: 1, sourceCueId: 'wrong', khmerText: 'មិនអីទេ?' }]]) {
       const aiClient = { models: { generateContent: async () => ({ text: JSON.stringify(response) }) } };
       await assert.rejects(() => retranslateBatchDialogues(cues, null, { aiClient, smartReview: true, fallbackModels: ['gemini-3.5-flash'], timeoutMs: 2000 }), /Smart compact/);
     }
@@ -661,14 +661,14 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     const original = {
       id: 1,
       originalChineseText: '你没事吧',
-      khmerText: 'មិនអីទេឬ?',
+      khmerText: 'មិនអីទេ?',
       ...readyMetadata,
     };
     const natural = applySurgicalPolishToSegment(original, {
       ...original,
       compactReviewVersion: 'v11_surgical_polish',
       compactReviewedSource: '你没事吧',
-      compactReviewedText: 'មិនអីទេឬ?',
+      compactReviewedText: 'មិនអីទេ?',
     });
     assert.deepEqual(
       Object.fromEntries(Object.keys(readyMetadata).map(key => [key, natural[key]])),

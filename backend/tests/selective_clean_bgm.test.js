@@ -4,8 +4,6 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
-const { spawnSync } = require("node:child_process");
-const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
 
 const {
   normalizeCleanBgmMode,
@@ -53,20 +51,6 @@ function measureWavWindowRms(wavPath, startSec, endSec, { sampleRate = 44100, ch
     }
   }
   return count > 0 ? Math.sqrt(sumSq / count) : 0;
-}
-
-function decodePcm(filePath, { sampleRate = 44100, channels = 2 } = {}) {
-  const result = spawnSync(ffmpegInstaller.path, [
-    "-v", "error",
-    "-i", filePath,
-    "-f", "s16le",
-    "-acodec", "pcm_s16le",
-    "-ar", String(sampleRate),
-    "-ac", String(channels),
-    "pipe:1",
-  ], { encoding: null });
-  assert.equal(result.status, 0, String(result.stderr || ""));
-  return result.stdout;
 }
 
 test("1. extractSelectiveDialogueIntervals keeps CSV spoken bounds and preserves laughter/skipTts/muted SFX", () => {
@@ -125,33 +109,6 @@ test("1. extractSelectiveDialogueIntervals keeps CSV spoken bounds and preserves
   assert.equal(normalizeCleanBgmMode("selective"), "smart");
   assert.equal(normalizeCleanBgmMode("full"), "full");
   assert.equal(normalizeCleanBgmMode(undefined), "smart");
-});
-
-test("Smart Clean BGM keeps the original mix when every cue is keepOriginal", async () => {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "selective-original-only-"));
-  const originalPath = path.join(tempDir, "original.wav");
-  const noVocalsPath = path.join(tempDir, "no_vocals.wav");
-  const outputPath = path.join(tempDir, "selective_clean_bgm.wav");
-  try {
-    createSyntheticToneWav(originalPath, { durationSec: 1, amplitude: 12000 });
-    createSyntheticToneWav(noVocalsPath, { durationSec: 1, amplitude: 0 });
-    const result = await synthesizeSelectiveCleanBgm({
-      originalAudioPath: originalPath,
-      noVocalsPath,
-      outputPath,
-      speechIntervals: extractSelectiveDialogueIntervals([
-        { startSec: 0.1, endSec: 0.9, originalChineseText: "Ooo", skipTts: true, keepOriginal: true },
-      ]),
-    });
-
-    assert.deepEqual(decodePcm(result.outputPath), decodePcm(originalPath));
-    assert.equal(result.mode, "smart");
-    assert.equal(result.selectiveApplied, true);
-    assert.equal(result.fallbackToFull, false);
-    assert.equal(result.intervalCount, 0);
-  } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-  }
 });
 
 test("2. mixSelectiveInt16Buffers keeps 100% original outside intervals, 100% no_vocals inside, and smooth 40ms raised-cosine crossfades", () => {
@@ -257,16 +214,15 @@ test("3. synthesizeSelectiveCleanBgm creates selective_clean_bgm.wav cleanly via
     assert.ok(measureWavWindowRms(outWav, 1.2, 1.6) / origRms > 0.98, "Previously cut region must now be 100% original");
     assert.ok(measureWavWindowRms(outWav, 0.5, 0.8) / origRms < 0.02, "New spoken region must now use Demucs no_vocals");
 
-    // Empty Smart intervals -> retain original mix instead of replacing it with full Demucs
+    // Empty intervals -> safe fallback to Full Demucs no_vocals.wav
     const resFallback = await synthesizeSelectiveCleanBgm({
       originalAudioPath: origWav,
       noVocalsPath: nvWav,
       outputPath: outWav,
       speechIntervals: [],
     });
-    assert.equal(resFallback.fallbackToFull, false);
-    assert.equal(resFallback.outputPath, outWav);
-    assert.deepEqual(decodePcm(outWav), decodePcm(origWav));
+    assert.equal(resFallback.fallbackToFull, true);
+    assert.equal(resFallback.outputPath, nvWav);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

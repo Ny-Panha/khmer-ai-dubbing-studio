@@ -325,7 +325,7 @@ function BatchScriptSetupPanel({
                 gap: 6,
                 transition: 'all 0.15s ease',
               }}
-              title="រត់ 10-Step ចាប់ Subtitle ចិន + សំឡេង SenseVoice ASR + Reconcile + តួអង្គ/ភេទ រួច Save ជា .SRT (រំលង Gemini បកប្រែខ្មែរ — Download ឬ Import .SRT)"
+              title="រំលង Gemini បកប្រែខ្មែរ (Download ឬ Import .SRT)៖ ប៊ូតុង Scan Only (Top Bar) រត់ OCR Only លឿន (skip Translate & skip ASR · 0 Gemini API); ប៊ូតុង ចាប់ .SRT លើភាគនីមួយៗ រត់ OCR + ASR + Reconcile (skip Translate)"
             >
               <FileText size={12} />
               <span>Subtitle ចិន (.SRT Only)</span>

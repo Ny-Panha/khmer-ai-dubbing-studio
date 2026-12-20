@@ -15,6 +15,7 @@ const { isOpenAIModel } = require('../../openaiClientService');
 const {
   KHMER_TRANSLATION_POLICY_VERSION,
   isGrandparentPronounMeta,
+  isShortEnglishDialogueCue,
   shouldSkipNonSpeechTts,
   isSuspiciouslyShortKhmerTranslation,
   validateKhmerTranslationQuality,
@@ -25,6 +26,7 @@ const {
   NARRATOR_SPEAKER_LABEL,
   NARRATOR_SPEAKER_ID,
 } = require('../../../utils/textEventClassifier');
+const { computeHardKhmerCharBudget } = require('../../../utils/dubbingPromptRules');
 
 // Smart Segment-Level Translation Cache (Persists verified Chinese -> Khmer segment translations)
 function getTranslationCacheDir() {
@@ -505,6 +507,7 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
   const rawKhmer = String(raw.khmerTranslatedText || raw.khmerText || raw.khmer || '').trim();
   const cleanedKhmer = cleanKhmerDialogueText(rawKhmer);
   const khmerText = isPlaceholderTranslationText(cleanedKhmer, origChinese) ? '' : cleanedKhmer;
+  const shortEnglishDialogueCue = isShortEnglishDialogueCue(origChinese);
   const startSec = Math.max(0, typeof raw.startSec === 'number' ? raw.startSec : 0);
   const endSec = typeof raw.endSec === 'number' ? raw.endSec : startSec + 2.0;
   const dur = parseFloat(Math.max(0.6, endSec - startSec).toFixed(2));
@@ -686,12 +689,14 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
     deliveryReviewNeeded: Boolean(raw.deliveryReviewNeeded || raw.deliveryType === 'unknown'),
     audioEffect: raw.audioEffect || (raw.deliveryType === 'inner_thought' ? 'inner_thought_reverb' : 'none'),
     effectConfig: raw.effectConfig || null,
-    skipTts: Boolean(raw.skipTts || raw.skipTTS),
-    keepOriginal: raw.keepOriginal === true,
+    skipTts: !shortEnglishDialogueCue && Boolean(raw.skipTts || raw.skipTTS),
+    keepOriginal: !shortEnglishDialogueCue && raw.keepOriginal === true,
     rawAudioPath: raw.rawAudioPath || null,
     rawAudioFile: raw.rawAudioFile || null,
     translationWarning: raw.translationWarning || null,
-    translationStatus: raw.translationStatus || (khmerText ? 'translated' : 'review_needed'),
+    translationStatus: shortEnglishDialogueCue && raw.translationStatus === 'skipped_non_speech'
+      ? (khmerText ? 'translated' : 'review_needed')
+      : (raw.translationStatus || (khmerText ? 'translated' : 'review_needed')),
     validationWarnings: Array.isArray(raw.validationWarnings) ? [...raw.validationWarnings] : [],
     validationErrors: Array.isArray(raw.validationErrors) ? [...raw.validationErrors] : [],
     speechStartSec: typeof raw.speechStartSec === 'number' ? raw.speechStartSec : null,
@@ -700,7 +705,7 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
     uncertainOcr: Boolean(raw.uncertainOcr || raw.ocrConfidence === 'low'),
     ocrConfidence: raw.ocrConfidence || 'high',
     ocrDisagreement: Boolean(raw.ocrDisagreement),
-    reviewNeeded: Boolean(raw.reviewNeeded || raw.speakerReviewNeeded || raw.uncertainOcr || raw.ocrDisagreement || (!khmerText && !raw.keepOriginal) || raw.translationWarning === 'POTENTIAL_DUPLICATE_TRANSLATION'),
+    reviewNeeded: Boolean(raw.reviewNeeded || raw.speakerReviewNeeded || raw.uncertainOcr || raw.ocrDisagreement || (!khmerText && (!raw.keepOriginal || shortEnglishDialogueCue)) || raw.translationWarning === 'POTENTIAL_DUPLICATE_TRANSLATION'),
     uncertainTiming: Boolean(raw.uncertainTiming),
     audioGenerated: false,
     audioOutdated: true,
@@ -1105,27 +1110,19 @@ function enforceEpisodeCharacterConsistency(segments = [], { defaultGender = 'ma
     let winnerGender;
     if (isSystemChar) {
       winnerGender = 'female';
+    } else if (kwGender === 'FEMALE') {
+      // Explicit female role/kinship (e.g. grandmother/mother/wife) wins over noisy single-cue pitch (127-144Hz)
+      winnerGender = 'female';
+    } else if (kwGender === 'MALE') {
+      // Explicit male role/kinship (e.g. husband/father) wins over neighbor pitch bleed (246-361Hz)
+      winnerGender = 'male';
     } else if (entry.femaleVotes > entry.maleVotes) {
-      if (kwGender === 'MALE' && !updated[entry.indices[0]]?.pitchHz) {
-        winnerGender = 'male';
-      } else {
-        winnerGender = 'female';
-      }
+      winnerGender = 'female';
     } else if (entry.maleVotes > entry.femaleVotes) {
-      if (kwGender === 'FEMALE' && !updated[entry.indices[0]]?.pitchHz) {
-        winnerGender = 'female';
-      } else {
-        winnerGender = 'male';
-      }
+      winnerGender = 'male';
     } else {
-      if (kwGender === 'FEMALE') {
-        winnerGender = 'female';
-      } else if (kwGender === 'MALE') {
-        winnerGender = 'male';
-      } else {
-        const firstG = String(updated[entry.indices[0]]?.voiceGender || '').toLowerCase();
-        winnerGender = (firstG === 'female' || firstG === 'male') ? firstG : 'unknown';
-      }
+      const firstG = String(updated[entry.indices[0]]?.voiceGender || '').toLowerCase();
+      winnerGender = (firstG === 'female' || firstG === 'male') ? firstG : 'unknown';
     }
 
     const vMeta = deriveVoiceFromGender(winnerGender);
@@ -1778,13 +1775,13 @@ function applyBatchTranslations({
 
 /**
  * Compute realistic Khmer dubbing word & character budget from available slot duration.
- * Real Edge Neural Khmer TTS speaks ~14-15 chars/sec at 1.0x and ~19-20 chars/sec at comfortable <=1.35x speed.
- * Because Khmer does not put spaces between words, maxKhmerChars prevents overflowing tight slots (0.6s-1.5s).
+ * Aligns hard maxKhmerChars with DRAMA_DUBBING_SYSTEM_PROMPT Rule 5:
+ * ~13 Khmer chars/sec, clamped to [6, 78].
  */
 function computeKhmerSlotBudget(durationSec = 1.5) {
   const safeDur = Math.max(0.4, Math.min(4.5, Number(durationSec) || 1.5));
   const maxKhmerWords = Math.min(14, Math.max(2, Math.ceil(safeDur * 2.5)));
-  const maxKhmerChars = Math.min(82, Math.max(8, Math.round(safeDur * 16)));
+  const maxKhmerChars = computeHardKhmerCharBudget(safeDur);
   return {
     durationSec: parseFloat(safeDur.toFixed(2)),
     maxKhmerWords,

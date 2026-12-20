@@ -519,6 +519,7 @@ function MediaLibrary({
       {activeTab === 'subtitles' && (
         <ScriptReviewTab
           scriptData={scriptData}
+          activeEpisode={activeEpisode}
           selectedVideo={selectedVideo}
           seriesId={seriesId}
           episodeId={episodeId}

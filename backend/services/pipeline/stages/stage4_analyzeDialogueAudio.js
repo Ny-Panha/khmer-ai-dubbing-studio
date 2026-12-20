@@ -12,7 +12,10 @@ const {
 } = require('../../audioClassifierService');
 const { senseVoiceSemaphore, createAbortError } = require('../../../utils/asyncSemaphore');
 const { resolvePythonBinary } = require('../../audioSeparationService');
-const { isExpressiveVocalizationSource } = require('../../../utils/translationQuality');
+const {
+  isExpressiveVocalizationSource,
+  isShortEnglishDialogueCue,
+} = require('../../../utils/translationQuality');
 
 function sleepOrAbortStage4(ms, signal) {
   if (!signal) {
@@ -173,7 +176,7 @@ function filterValidChineseAsrSegments(segments = []) {
   if (!Array.isArray(segments)) return [];
   return segments.filter((s) => {
     const txt = s?.spokenChineseText || s?.spokenAudioText || s?.chineseText || s?.text || '';
-    return containsChineseCharacters(txt) || isExpressiveVocalizationSource(txt);
+    return containsChineseCharacters(txt) || isExpressiveVocalizationSource(txt) || isShortEnglishDialogueCue(txt);
   });
 }
 

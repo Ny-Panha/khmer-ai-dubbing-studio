@@ -193,9 +193,14 @@ export default function ClipInspectorPanel({
         lastCommittedTextRef.current = khmerText;
       }
     }
-    if (selectedSegment && originalChinese !== prevPropChineseTextRef.current) {
+    if (selectedSegment && (isExplicitImportReplacement || originalChinese !== prevPropChineseTextRef.current)) {
       prevPropChineseTextRef.current = originalChinese;
-      if (!chineseDebounceTimerRef.current && localChineseTextRef.current === lastCommittedChineseRef.current) {
+      if (isExplicitImportReplacement || (!chineseDebounceTimerRef.current && localChineseTextRef.current === lastCommittedChineseRef.current)) {
+        if (chineseDebounceTimerRef.current) {
+          clearTimeout(chineseDebounceTimerRef.current);
+          chineseDebounceTimerRef.current = null;
+        }
+        pendingChineseEditRef.current = null;
         setLocalChineseText(originalChinese);
         localChineseTextRef.current = originalChinese;
         lastCommittedChineseRef.current = originalChinese;

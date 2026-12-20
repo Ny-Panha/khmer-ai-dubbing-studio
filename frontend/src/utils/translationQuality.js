@@ -130,11 +130,11 @@ export const ENGLISH_BRAND_AND_PINYIN_NAME_RULES = `ENGLISH BRAND/TECH TERMS & H
 export const EXPRESSIVE_KHMER_DUBBING_RULES = `EXPRESSIVE SOUNDS, INTERJECTIONS & NATURAL DUBBING RULES:
 - Understand the original audio emotion, speaker tone, character relationship, and surrounding dialogue before translating.
 - Choose EXACTLY ONE final, natural, concise Khmer line per sourceCueId (balancing natural spoken dialogue, lip-sync pacing, and emotional delivery — never output multiple alternatives).
-- Translate spoken dialogue and meaningful replies into natural Khmer. For a cue containing ONLY sounds or universal interjections/exclamations anyone understands directly from the original actor's voice (laughter like 哈哈/哈哈哈/呵呵/嘿嘿/嘻嘻, universal exclamations like 哇/哇哦/哦/喔/噢/哈/啊/呀/哎/哎呀/哎呦/唉/嗯/哼/呃/咦/诶/嘘/啧/嘶/wow/ohh/orr/haa/huh, coughs, sneezes, breathing, crying, yawning, groaning, or explicit environmental sound labels), use the local non-speech category (សំឡេងសើច, សំឡេងឧទាន, សំឡេងក្អក, etc.), never phonetic imitation or spoken narration; these cues skip TTS so the original actor's real voice is preserved. Do NOT skip genuine spoken replies or words such as 喂, 是, 好, 行, 嗯好, 哎好, 好啊, 是啊, or mixed cues like 咳咳，我没事 / 哇，好漂亮 / 哈哈哈你真有趣 — for mixed cues, translate the actual spoken dialogue cleanly and preserve negation and every spoken fact.
+- Translate spoken dialogue and meaningful replies into natural Khmer. For a cue containing ONLY sounds or universal interjections/exclamations anyone understands directly from the original actor's voice (laughter like 哈哈/哈哈哈/呵呵/嘿嘿/嘻嘻/Hah/Haha/Ha/Heh/Hoho/hahaha and any laugh spelling, universal exclamations like 哇/哇哦/哦/喔/噢/哈/啊/呀/哎/哎呀/哎呦/唉/嗯/哼/呃/咦/诶/嘘/啧/嘶/wow/ohh/orr/haa/huh, coughs, sneezes, breathing, crying, yawning, groaning, or explicit environmental sound labels), use the local non-speech category (សំឡេងសើច, សំឡេងឧទាន, សំឡេងក្អក, etc.), never phonetic imitation or spoken narration; these cues skip TTS (skipTts=true, keepOriginal=true, Step 4 Smart original 100%) so the original actor's real voice is preserved. Do NOT skip genuine spoken replies or words such as 喂, 是, 好, 行, 嗯好, 哎好, 好啊, 是啊, or mixed cues like 咳咳，我没事 / 哇，好漂亮 / 哈哈哈你真有趣 — for mixed cues, translate the actual spoken dialogue cleanly and preserve negation and every spoken fact.
 - Preserve meaningful spoken repetitions, hesitation, and emotional intensity in real dialogue. Do not imitate standalone non-speech effects.
 - Use descriptive sound labels only for standalone non-speech or universal interjection cues, never for actual spoken dialogue.
 - Context-aware examples:
-  * 哈哈 / 哈哈哈 / 呵呵 / 嘿嘿 / 嘻嘻 -> សំឡេងសើច (laughter; skip TTS & keep original voice)
+  * 哈哈 / 哈哈哈 / 呵呵 / 嘿嘿 / 嘻嘻 / Hah / Haha / Ha / Heh / Hoho / hahaha -> សំឡេងសើច (laughter; skipTts=true, keepOriginal=true, keep original voice 100%)
   * 哇 / 哇哦 / 哦 / 喔 / 哈？ / 啊 / 嗯 / 哼 / 呃 / 咦 / 嘘 / 哎呀 / 哎呦 -> សំឡេងឧទាន (universal interjection; skip TTS & keep original voice)
   * 咳咳咳 -> សំឡេងក្អក (non-speech; skip TTS)
   * 喂 / 嗯好 / 哎好 / 好啊 / 是啊 -> translate naturally into spoken Khmer (NEVER skip)
@@ -309,7 +309,7 @@ export function isValidPureAllowedLatinCue(khmerText = '', sourceText = '', spea
 const EXPRESSIVE_CHINESE_VOCALIZATION_REGEX =
   /^(?:[\s啊哦喔噢嗯哈呵呀哇哎咦诶欸哼咳嘘噓嘿嘻嘎呜唉呃唔呐嘛嗨哟呦喂嗷嘶哧咻嗚啧嘖呸切]+|[\s呢]{2,})[啊哦喔噢嗯哈呵呀哇哎咦诶欸哼咳嘘噓嘿嘻嘎呜唉呃唔呐嘛嗨哟呦喂嗷嘶哧咻嗚啧嘖呸切呢\s!！?？.。…~～、，,\-—]*$/u;
 const EXPRESSIVE_LATIN_VOCALIZATION_REGEX =
-  /^(?:(?:ha){2,}|(?:he){2,}|(?:hi){2,}|(?:ho){2,}|w+o+w+|wh?o+a+h*|h+u+h+|h+m+p+h+|h+m+|u+m+|u+h+|a+h+|e+h+|o+h+|o+r{2,}|o+o+h+|h+a+|s+h{2,}|p+f{2,}t*|t+s+k+|ahem+|a+r+g+h+|o+u+c+h+|u+g+h+|o+o+f+|s+i+g+h+|a+i+y+[ao]+|haha+|hehe+)(?:[\s,!?.…~\-—]+(?:(?:ha){2,}|(?:he){2,}|(?:hi){2,}|(?:ho){2,}|w+o+w+|wh?o+a+h*|h+u+h+|h+m+p+h+|h+m+|u+m+|u+h+|a+h+|e+h+|o+h+|o+r{2,}|o+o+h+|h+a+|e+r+|s+h{2,}|p+f{2,}t*|t+s+k+|ahem+|a+r+g+h+|o+u+c+h+|u+g+h+|o+o+f+|s+i+g+h+|a+i+y+[ao]+|haha+|hehe+))*[\s!?.…~\-—]*$|^(?:uh|ah|oh|eh|hm|um)+[\s,!?.…~\-—]+(?:uh|ah|oh|eh|hm|um)+[\s!?.…~\-—]*$/i;
+  /^(?:(?:ha){2,}h*|(?:he){2,}h*|(?:hi){2,}|(?:ho){2,}h*|w+o+w+|wh?o+a+h*|h+u+h+|h+m+p+h+|h+m+|u+m+|u+h+|a+h+|e+h+|o+h+|o+r{2,}|o+o+h+|h+a+h*|h+e+h+|h+o+h+|s+h{2,}|p+f{2,}t*|t+s+k+|ahem+|a+r+g+h+|o+u+c+h+|u+g+h+|o+o+f+|s+i+g+h+|a+i+y+[ao]+|haha+|hehe+)(?:[\s,!?.…~\-—]+(?:(?:ha){2,}h*|(?:he){2,}h*|(?:hi){2,}|(?:ho){2,}h*|w+o+w+|wh?o+a+h*|h+u+h+|h+m+p+h+|h+m+|u+m+|u+h+|a+h+|e+h+|o+h+|o+r{2,}|o+o+h+|h+a+h*|h+e+h+|h+o+h+|e+r+|s+h{2,}|p+f{2,}t*|t+s+k+|ahem+|a+r+g+h+|o+u+c+h+|u+g+h+|o+o+f+|s+i+g+h+|a+i+y+[ao]+|haha+|hehe+))*[\s!?.…~\-—]*$|^(?:uh|ah|oh|eh|hm|um)+[\s,!?.…~\-—]+(?:uh|ah|oh|eh|hm|um)+[\s!?.…~\-—]*$/i;
 const DESCRIPTIVE_SOUND_LABELS = new Set([
   'សើច',
   'សំឡេងសើច',
@@ -330,7 +330,7 @@ const NON_SPEECH_RULES = [
   ['សំឡេងក្អក', /^(?:[嗯呃唔啊哦哎欸诶]*(?:咳+|咳嗽(?:声|聲)?|清嗓(?:子)?(?:声|聲)?|干咳|乾咳|轻咳|輕咳|咳嗽声|咳嗽聲)[嗯呃唔]*(?:咳+)?|cough(?:ing|s)?|ahem|សំឡេងក្អក)$/iu],
   ['សំឡេងកណ្ដាស់', /^(?:[嗯呃]*(?:打)?[喷噴]嚏(?:声|聲)?|阿嚏+|啊嚏+|sneeze|sneezing|សំឡេងកណ្ដាស់)$/iu],
   ['សំឡេងដកដង្ហើម', /^(?:喘息(?:声|聲)?|喘气声|喘氣聲|呼吸声|呼吸聲|倒吸一口凉气|倒吸一口涼氣|breathing|សំឡេងដកដង្ហើម)$/iu],
-  ['សំឡេងសើច', /^(?:哈{2,}|呵{2,}|嘿{2,}|嘻{2,}|嘎{2,}|噗[嗤哧]|噗哈+|笑声|笑聲|大笑声|大笑聲|轻笑声|輕笑聲|laughter|laughing|laughs|(?:ha){2,}|(?:he){2,}|(?:hi){2,}|(?:ho){2,}|haha+|hehe+|សំឡេងសើច)$/iu],
+  ['សំឡេងសើច', /^(?:哈{2,}|呵{2,}|嘿{2,}|嘻{2,}|嘎{2,}|噗[嗤哧]|噗哈+|笑声|笑聲|大笑声|大笑聲|轻笑声|輕笑聲|laughter|laughing|laughs|(?:ha){2,}h*|(?:he){2,}h*|(?:hi){2,}|(?:ho){2,}h*|h+a+h*|h+e+h+|h+o+h+|haha+|hehe+|សំឡេងសើច)$/iu],
   ['សំឡេងយំ', /^(?:哭声|哭聲|抽泣(?:声|聲)?|啜泣(?:声|聲)?|呜咽(?:声|聲)?|嗚咽(?:声|聲)?|[呜嗚]{2,}|cry|crying|sobbing|weeping|សំឡេងយំ)$/iu],
   ['សំឡេងដកដង្ហើមធំ', /^(?:叹气声|嘆氣聲|叹息声|嘆息聲|sigh|sighing|សំឡេងដកដង្ហើមធំ)$/iu],
   ['សំឡេងស្រូបសំបោរ', /^(?:吸鼻涕(?:声|聲)?|吸鼻子(?:声|聲)?|抽鼻子(?:声|聲)?|擤鼻涕(?:声|聲)?|sniffing|សំឡេងស្រូបសំបោរ)$/iu],
@@ -338,7 +338,7 @@ const NON_SPEECH_RULES = [
   ['សំឡេងថ្ងូរ', /^(?:呻吟声|呻吟聲|groaning|សំឡេងថ្ងូរ)$/iu],
   ['សំឡេងពោះរូស', /^(?:(?:咕[噜嚕])+|肚子(?:咕[噜嚕]|叫|响|響)(?:声|聲)?|胃(?:咕[噜嚕]|叫)(?:声|聲)?|stomach\s*(?:growl(?:ing)?|rumbl(?:e|ing))|សំឡេងពោះ(?:រូស|កូរ|រ៉ូស))$/iu],
   ['សំឡេងបរិយាកាស', /^(?:敲门声|敲門聲|门铃声|門鈴聲|电话铃声|電話鈴聲|脚步声|腳步聲|掌声|掌聲|鼓掌声|鼓掌聲|犬吠声|犬吠聲|狗叫声|狗叫聲|雷声|雷聲|雨声|雨聲|风声|風聲|爆炸声|爆炸聲|枪声|槍聲|玻璃碎裂声|玻璃碎裂聲|背景音乐|背景音樂|音效|打嗝(?:声|聲)?|打呼[噜嚕]?(?:声|聲)?|呼[噜嚕](?:声|聲)?|鼾(?:声|聲)|咽口水(?:声|聲)?|吞咽(?:声|聲)?|吞嚥(?:声|聲)?|心跳(?:声|聲)|扑通(?:扑通)?|撲通(?:撲通)?|咔[嚓擦]|哗啦(?:哗啦)?|嘩啦(?:嘩啦)?|叮咚|叮[铃鈴]|哐当|哐當|咣当|嘎吱|吱呀|巴掌(?:声|聲)|耳光(?:声|聲)|马蹄(?:声|聲)|馬蹄(?:声|聲)|水流(?:声|聲)|钟声|鐘聲|铃声|鈴聲|手机响|手機響|砰+|啪+|咚+|唰+|嗖+|咻+|សំឡេងបរិយាកាស)$/iu],
-  ['សំឡេងឧទាន', /^(?:[哇哦喔噢嗷哈啊呀哎唉哟呦嗯哼呃咦诶欸唔嘿嘘噓啧嘖嘶呸切]+|w+o+w+|wh?o+a+h*|o+h+|o+r{2,}|o{3,}|o+o+h+|h+a+|a+h+|h+u+h+|h+m+|u+h+|u+m+|e+h+|h+m+p+h+|y+e+a+h+|s+h{2,}|t+s+k+|p+f{2,}t*|o+u+c+h+|a+r+g+h+|u+g+h+|o+o+f+|s+i+g+h+|a+i+y+[ao]+|gasp(?:ing)?|scream(?:ing)?|សំឡេងឧទាន)$/iu],
+  ['សំឡេងឧទាន', /^(?:[哇哦喔噢嗷哈啊呀哎唉哟呦嗯哼呃咦诶欸唔嘿嘘噓啧嘖嘶呸切]+|w+o+w+|wh?o+a+h*|o+h+|o+r{2,}|o{3,}|o+o+h+|h+a+|a+h+|h+u+h+|h+m+|u+h+|u+m+|e+h+|h+m+p+h+|s+h{2,}|t+s+k+|p+f{2,}t*|o+u+c+h+|a+r+g+h+|u+g+h+|o+o+f+|s+i+g+h+|a+i+y+[ao]+|gasp(?:ing)?|scream(?:ing)?|សំឡេងឧទាន)$/iu],
 ];
 const BRACKETED_SOUND_RULES = [
   ['សំឡេងដកដង្ហើមធំ', /^(?:叹气|嘆氣|叹息|嘆息)$/u],
@@ -379,16 +379,29 @@ export function getNonSpeechLabel(source = '') {
   return '';
 }
 
+const SHORT_ENGLISH_DIALOGUE_CUES = new Set([
+  'yeah', 'yep', 'yup', 'yes', 'no', 'nope', 'okay', 'ok', 'sure', 'right', 'alright', 'all right',
+]);
+
+export function isShortEnglishDialogueCue(text = '') {
+  const normalized = String(text || '')
+    .normalize('NFKC')
+    .trim()
+    .toLowerCase()
+    .replace(/^[^a-z]+|[^a-z]+$/g, '')
+    .replace(/\s+/g, ' ');
+  return SHORT_ENGLISH_DIALOGUE_CUES.has(normalized);
+}
+
 export function shouldSkipNonSpeechTts(seg = {}) {
   if (!seg || typeof seg !== 'object' || seg.userAdded || seg.manualTextOverridden || seg.translationSource === 'manual') return false;
-  if (seg.keepOriginal === true) return true;
   const source = getSegmentChineseText(seg) || String(seg.spokenAudioText || '').trim();
+  if (isShortEnglishDialogueCue(source)) return true;
+  if (seg.keepOriginal === true) return true;
   if (getNonSpeechLabel(source)) return true;
+  if (source) return false;
   const km = getSegmentKhmerText(seg);
-  if (km && getNonSpeechLabel(km) && (!source || (!/[我你他她它们們这這那什什么麼怎谁誰吗嗎]/u.test(source) && source.length <= 8))) {
-    return true;
-  }
-  return false;
+  return Boolean(km && getNonSpeechLabel(km));
 }
 
 export function isExpressiveVocalizationSource(text = '') {
@@ -681,6 +694,7 @@ export function isNonChineseAsrHallucination(seg) {
     String(seg.spokenAudioText || seg.spokenChineseText || '').trim();
   if (!sourceText) return false;
   if (isExpressiveVocalizationSource(sourceText)) return false;
+  if (isShortEnglishDialogueCue(sourceText)) return false;
 
   return !containsChineseHanzi(sourceText);
 }

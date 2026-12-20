@@ -142,7 +142,7 @@ test('1. Fast OCR Stage 6 skips daily-exhausted & recent-503/504 strong models a
               detectedGenre: 'modern',
               segments: [
                 { index: 1, speaker: 'តួប្រុស 1', gender: 'male', khmerText: 'សួស្តីអ្នកទាំងអស់គ្នា។' },
-                { index: 2, speaker: 'តួប្រុស 1', gender: 'male', khmerText: 'តើយើងទៅណាឥឡូវ?' },
+                { index: 2, speaker: 'តួប្រុស 1', gender: 'male', khmerText: 'យើងទៅណាឥឡូវ?' },
               ],
             }),
           };
@@ -447,7 +447,7 @@ test('4. Stage 6 aborts hung model requests on deadline, records 504 telemetry, 
               detectedGenre: 'modern',
               segments: [
                 { index: 1, speaker: 'តួប្រុស 1', gender: 'male', khmerText: 'សួស្តីអ្នកទាំងអស់គ្នា។' },
-                { index: 2, speaker: 'តួប្រុស 1', gender: 'male', khmerText: 'តើយើងទៅណាឥឡូវ?' },
+                { index: 2, speaker: 'តួប្រុស 1', gender: 'male', khmerText: 'យើងទៅណាឥឡូវ?' },
                 { index: 3, speaker: 'តួប្រុស 1', gender: 'male', khmerText: 'ប្រញាប់ឡើងកុំយឺត!' },
               ],
             }),

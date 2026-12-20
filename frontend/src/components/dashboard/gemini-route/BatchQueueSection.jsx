@@ -277,51 +277,92 @@ export default function BatchQueueSection({
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           {scanSubtitleOnly && (() => {
-            const readyCount = Number(scanSubtitleOnly.readySelectedCount ?? scanSubtitleOnly.selectedReadyCount ?? 0);
+            const readyCount = Number(scanSubtitleOnly.totalReadyCount ?? scanSubtitleOnly.readySelectedCount ?? 0);
             const isDownloadingAll = Boolean(scanSubtitleOnly.isDownloadingAll ?? scanSubtitleOnly.isDownloadingZip);
             const downloadDisabled = readyCount === 0 || isDownloadingAll;
+            const isDownloadingCsv = Boolean(scanSubtitleOnly.isDownloadingCsv);
+            const downloadCsvDisabled = readyCount === 0 || isDownloadingCsv;
             return (
-              <button
-                type="button"
-                data-testid="top-btn-download-all-chinese-srt"
-                disabled={downloadDisabled}
-                onClick={() => (scanSubtitleOnly.downloadAllChineseSrt || scanSubtitleOnly.downloadAllScanSrtZip)?.()}
-                style={{
-                  height: 28,
-                  padding: '0 11px',
-                  borderRadius: 'var(--radius-xs)',
-                  background: downloadDisabled
-                    ? 'var(--bg-secondary-panel)'
-                    : 'linear-gradient(135deg, rgba(16, 185, 129, 0.28) 0%, rgba(5, 150, 105, 0.26) 100%)',
-                  border: downloadDisabled
-                    ? '1px solid var(--border-subtle)'
-                    : '1px solid rgba(52, 211, 153, 0.65)',
-                  color: downloadDisabled ? 'var(--text-dim)' : '#6EE7B7',
-                  fontSize: '11.5px',
-                  fontWeight: 700,
-                  cursor: downloadDisabled ? 'not-allowed' : 'pointer',
-                  opacity: downloadDisabled ? 0.5 : 1,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  whiteSpace: 'nowrap',
-                  transition: 'var(--transition-fast)',
-                }}
-                title={
-                  readyCount === 0
-                    ? 'មិនទាន់មានភាគដែលបានជ្រើសណាមាន Subtitle ចិន (.zh.srt) រួចរាល់ទេ'
-                    : `ទាញយក File Subtitle ចិនតែមួយ (.zh.srt) រួមបញ្ចូល ${readyCount} ភាគដែលបានជ្រើស (តែភាសាចិនប៉ុណ្ណោះ គ្មានភាសាខ្មែរ)`
-                }
-              >
-                {isDownloadingAll ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
-                <span>
-                  {isDownloadingAll
-                    ? 'កំពុងបង្កើត .zh.srt...'
-                    : (readyCount > 0
-                      ? `ទាញយក SRT ចិនទាំងអស់ (Download Chinese SRT) (${readyCount})`
-                      : 'ទាញយក SRT ចិនទាំងអស់ (Download Chinese SRT)')}
-                </span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  data-testid="top-btn-download-all-chinese-srt"
+                  disabled={downloadDisabled}
+                  onClick={() => (scanSubtitleOnly.downloadAllChineseSrt || scanSubtitleOnly.downloadAllScanSrtZip)?.(episodes)}
+                  style={{
+                    height: 28,
+                    padding: '0 11px',
+                    borderRadius: 'var(--radius-xs)',
+                    background: downloadDisabled
+                      ? 'var(--bg-secondary-panel)'
+                      : 'linear-gradient(135deg, rgba(16, 185, 129, 0.28) 0%, rgba(5, 150, 105, 0.26) 100%)',
+                    border: downloadDisabled
+                      ? '1px solid var(--border-subtle)'
+                      : '1px solid rgba(52, 211, 153, 0.65)',
+                    color: downloadDisabled ? 'var(--text-dim)' : '#6EE7B7',
+                    fontSize: '11.5px',
+                    fontWeight: 700,
+                    cursor: downloadDisabled ? 'not-allowed' : 'pointer',
+                    opacity: downloadDisabled ? 0.5 : 1,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    whiteSpace: 'nowrap',
+                    transition: 'var(--transition-fast)',
+                  }}
+                  title={
+                    readyCount === 0
+                      ? 'មិនទាន់មានភាគណាមួយក្នុង Series ដែលមាន Subtitle ចិន (.zh.srt) រួចរាល់ទេ'
+                      : `ទាញយក File Subtitle ចិនតែមួយ (.zh.srt) រួមបញ្ចូលគ្រប់ ${readyCount} ភាគដែលរួចរាល់ក្នុង Series (ទាំង Script Full/Fast & Scan Only · តែភាសាចិនប៉ុណ្ណោះ គ្មានភាសាខ្មែរ)`
+                  }
+                >
+                  {isDownloadingAll ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                  <span>
+                    {isDownloadingAll
+                      ? 'កំពុងបង្កើត .zh.srt...'
+                      : (readyCount > 0
+                        ? `ទាញយក SRT ចិនទាំងអស់ (Download Chinese SRT) (${readyCount})`
+                        : 'ទាញយក SRT ចិនទាំងអស់ (Download Chinese SRT)')}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="top-btn-download-all-chinese-csv"
+                  disabled={downloadCsvDisabled}
+                  onClick={() => scanSubtitleOnly.downloadAllChineseCsv?.(episodes)}
+                  style={{
+                    height: 28,
+                    padding: '0 10px',
+                    borderRadius: 'var(--radius-xs)',
+                    background: downloadCsvDisabled
+                      ? 'var(--bg-secondary-panel)'
+                      : 'linear-gradient(135deg, rgba(20, 184, 166, 0.28) 0%, rgba(13, 148, 136, 0.24) 100%)',
+                    border: downloadCsvDisabled
+                      ? '1px solid var(--border-subtle)'
+                      : '1px solid rgba(45, 212, 191, 0.65)',
+                    color: downloadCsvDisabled ? 'var(--text-dim)' : '#5EEAD4',
+                    fontSize: '11.5px',
+                    fontWeight: 700,
+                    cursor: downloadCsvDisabled ? 'not-allowed' : 'pointer',
+                    opacity: downloadCsvDisabled ? 0.5 : 1,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    whiteSpace: 'nowrap',
+                    transition: 'var(--transition-fast)',
+                  }}
+                  title="ទាញយក CSV ចិនទាំងអស់ (boy_girl, voice, khmer_text ទទេ សម្រាប់ឱ្យ muse.ai បកប្រែ)"
+                >
+                  {isDownloadingCsv ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
+                  <span>
+                    {isDownloadingCsv
+                      ? 'កំពុងបង្កើត .csv...'
+                      : (readyCount > 0
+                        ? `CSV ចិន (${readyCount})`
+                        : 'CSV ចិន')}
+                  </span>
+                </button>
+              </>
             );
           })()}
           <BatchConcurrencySelector
@@ -468,7 +509,7 @@ export default function BatchQueueSection({
                 type="button"
                 data-testid="btn-retry-download-chinese-srt"
                 disabled={isDownloadingAll}
-                onClick={() => (scanSubtitleOnly.downloadAllChineseSrt || scanSubtitleOnly.downloadAllScanSrtZip)?.()}
+                onClick={() => (scanSubtitleOnly.downloadAllChineseSrt || scanSubtitleOnly.downloadAllScanSrtZip)?.(episodes)}
                 style={{
                   height: 24,
                   padding: '0 8px',
@@ -574,7 +615,15 @@ export default function BatchQueueSection({
                 translatingOcrEpId={translateRepair.translatingOcrEpId}
                 isImportingSubtitles={translateRepair.isImportingSubtitles}
                 scanOnlyInfo={getEpisodeScanOnlyInfo(ep, scanSubtitleOnly?.completedByEpId?.[ep.id])}
-                isScanOnlyActive={Boolean(scanSubtitleOnly?.isScanning && scanSubtitleOnly?.currentEpId === ep.id)}
+                isScanOnlyActive={Boolean(
+                  scanSubtitleOnly?.isScanning && (
+                    Array.isArray(scanSubtitleOnly?.activeEpIds)
+                      ? scanSubtitleOnly.activeEpIds.includes(ep.id)
+                      : scanSubtitleOnly?.currentEpId === ep.id
+                  )
+                )}
+                scanOnlyLogs={scanSubtitleOnly?.logsByEpId?.[ep.id] || []}
+                scanOnlyStage={scanSubtitleOnly?.stageByEpId?.[ep.id] || null}
                 scanOnlyError={scanSubtitleOnly?.errorsByEpId?.[ep.id] || null}
                 isDownloadingScanSrt={Boolean(scanSubtitleOnly?.downloadingEpId === ep.id)}
                 onDownloadScanSrt={scanSubtitleOnly?.downloadEpisodeScanSrt || null}

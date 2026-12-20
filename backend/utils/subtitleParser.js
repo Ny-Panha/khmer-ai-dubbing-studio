@@ -295,8 +295,8 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
         khmerText: keepOriginal ? '' : text,
         khmer: keepOriginal ? '' : text,
         textKh: keepOriginal ? '' : text,
-        originalChineseText: text, // Fallback
-        chineseText: text,
+        originalChineseText: hasKhmerChars ? '' : text,
+        chineseText: hasKhmerChars ? '' : text,
         text,
         source: 'external_srt',
         translationStatus: cueStatus || 'translated',

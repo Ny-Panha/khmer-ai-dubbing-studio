@@ -513,3 +513,109 @@ test('Subset episodeIds (ep_58, ep_59) with autoExpandFullCsv=false and multi-ep
     fs.rmSync(seriesDir, { recursive: true, force: true });
   }
 });
+
+test('CSV boy_girl header parses gender without voice column and matched_existing backfills CN only when chinese_text is non-empty', async () => {
+  const { server, baseUrl } = await startTestServer();
+  const seriesId = `test_boy_girl_cn_backfill_${Date.now()}`;
+  const seriesDir = path.join(uploadsDir, 'projects', seriesId);
+
+  try {
+    // 1. Unit check: boy_girl header without voice column succeeds and resolves male/female
+    const csvNoVoice = [
+      'cue,episode,start,end,boy_girl,khmer_text,chinese_text',
+      '1,1,"00:00:00,400","00:00:02,200",girl,"សូមអរគុណ","感谢各位世家的慷慨赞助"',
+      '2,1,"00:00:02,500","00:00:04,000",boy,"បាទ អរគុណ",""',
+    ].join('\n');
+    const parsed = parseGenderCsvContent(csvNoVoice);
+    assert.equal(parsed.success, true);
+    assert.equal(parsed.cues.length, 2);
+    assert.equal(parsed.cues[0].gender, 'female');
+    assert.equal(parsed.cues[0].chineseText, '感谢各位世家的慷慨赞助');
+    assert.equal(parsed.cues[1].gender, 'male');
+    assert.equal(parsed.cues[1].chineseText, '');
+
+    // 2. HTTP check: matched_existing backfills blank/stale CN and preserves existing CN when CSV chinese_text is empty
+    saveSeriesMetadata({
+      id: seriesId,
+      title: 'Boy Girl & CN Backfill Test',
+      createdAt: Date.now() - 10000,
+      episodes: [
+        {
+          id: 'ep_1',
+          episodeNumber: 1,
+          title: 'EP1',
+          duration: 10,
+          status: 'translated',
+          scriptData: {
+            mode: 'fast_ocr',
+            hasScript: true,
+            totalSegments: 2,
+            updatedAt: 1000,
+            segments: [
+              {
+                id: 1,
+                segmentId: 1,
+                startSec: 0.4,
+                endSec: 2.2,
+                chineseText: '',
+                originalChineseText: '',
+                originalText: '',
+                original: '',
+                textZh: '',
+                khmerText: 'អត្ថបទចាស់ 1',
+                textKh: 'អត្ថបទចាស់ 1',
+                voiceGender: 'male',
+                voiceId: 'km-KH-PisethNeural',
+              },
+              {
+                id: 2,
+                segmentId: 2,
+                startSec: 2.5,
+                endSec: 4.0,
+                chineseText: '保留原有中文',
+                originalChineseText: '保留原有中文',
+                originalText: '保留原有中文',
+                original: '保留原有中文',
+                textZh: '保留原有中文',
+                khmerText: 'អត្ថបទចាស់ 2',
+                textKh: 'អត្ថបទចាស់ 2',
+                voiceGender: 'female',
+                voiceId: 'km-KH-SreymomNeural',
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    const { status, data } = await postJson(baseUrl, '/api/dubbing/import-gender-csv', {
+      seriesId,
+      episodeIds: ['ep_1'],
+      fileContent: csvNoVoice,
+    });
+    assert.equal(status, 200);
+    assert.equal(data.success, true);
+
+    const reloaded = getSeriesMetadata(seriesId, { forceDisk: true });
+    const [seg1, seg2] = reloaded.episodes[0].scriptData.segments;
+
+    // Seg 1: girl -> Sreymom, CN backfilled across all 5 aliases
+    assert.equal(seg1.voiceGender, 'female');
+    assert.equal(seg1.voiceId, 'km-KH-SreymomNeural');
+    assert.equal(seg1.originalChineseText, '感谢各位世家的慷慨赞助');
+    assert.equal(seg1.chineseText, '感谢各位世家的慷慨赞助');
+    assert.equal(seg1.originalText, '感谢各位世家的慷慨赞助');
+    assert.equal(seg1.original, '感谢各位世家的慷慨赞助');
+    assert.equal(seg1.textZh, '感谢各位世家的慷慨赞助');
+
+    // Seg 2: boy -> Piseth, existing CN preserved because CSV chinese_text is empty
+    assert.equal(seg2.voiceGender, 'male');
+    assert.equal(seg2.voiceId, 'km-KH-PisethNeural');
+    assert.equal(seg2.originalChineseText, '保留原有中文');
+    assert.equal(seg2.chineseText, '保留原有中文');
+    assert.equal(seg2.textZh, '保留原有中文');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(seriesDir, { recursive: true, force: true });
+  }
+});

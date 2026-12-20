@@ -7,6 +7,32 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-21 03:36 (UTC+7)
+- **Branch:** `fix/timeline-preview-voice-after-cut` (no merge to `main`)
+- **Summary:** Researched exhaustive bookish/textbook vs live spoken Cambodian dubbing Khmer (scanned 8,920 real segments read-only, 0 Thai/Lao/Hanzi leaks) and unified the AI translation prompt + active bookish-Khmer repair triggers (`SPOKEN_KHMER_PROMPT_VERSION = 'v17_spoken_khmer_dubbing_lexicon'`):
+  1. **Canonical Rules & Lexicon (`backend/utils/dubbingPromptRules.js`, `backend/tests/drama_dubbing_ten_hard_rules.test.js`):** Expanded `DRAMA_DUBBING_SYSTEM_PROMPT` (22,202 chars; all 29+ locked assertions intact, `DUBBING_IDIOM_MAP` 9 + `DUBBING_TITLE_MAP` 4 preserved) and added `SPOKEN_KHMER_OPTIONS_INSTRUCTION`, `EXTENDED_DUBBING_TITLE_MAP` (157), `EXTENDED_DUBBING_IDIOM_MAP` (107), `SPOKEN_KHMER_REPLACEMENTS` (199), `SPOKEN_KHMER_PARTICLES` (15 emotion groups, allowed/banned Q endings, gender-locked answers), `BOOKISH_KHMER_HARD_RULES` (26 Tier-A repair triggers incl. `LIST_ETC` FP fix + 35-consonant sweep & `BAD_HTES` `ទ` fix), `BOOKISH_KHMER_CONTEXT_RULES` (21 Tier-B rules w/ allowlists), `detectBookishKhmerIssues()`, `countBookishHits()`, and `formatBookishRepairFeedback()`.
+  2. **Prompt & Repair Wiring (AI translation prompt/verifier files ONLY):** `backend/services/geminiService.js` (deduplicated 1x prompt, `retranslateSingleDialogue` 3 chill spoken options + dynamic Option #1 label, `reviewCompactDialogues`, `retranslateBatchDialogues` + rescue with `previousRejectedOutput`/`rejectedReason`, `sanitizeKhmerDialogue` `ហ្ទេស->ទេ?`), `stage6PromptAndConsistency.js`, `stage6_generateModeSpecificScript.js` (incl. `:469` `គឺ Lin Feng` fix), `stage7_translateAndValidateKhmer.js`, `stage9_generateSegmentTTS.js` (3 prompt lines only), `srtSkillPromptBuilder.js`, `srtQualityVerifier.js`, `srtTranslatorEngine.js`, `repairBrokenService.js`. Updated tests: `retranslate_fallback.test.js`, `stage6_khmer_translation_quality_rules.test.js`, `stage6_fast_ocr_timeout_and_quota_cascade.test.js`, `step1_translation_validation_regression.test.js`, `srt_ai_translator.test.js`.
+  3. **Untouched:** OCR/ASR, TTS synthesis, timeline, Clean BGM, export, `telegram_vip_bot/`, frontend UI, `backend/utils/translationQuality.js`, and `backend/uploads/projects/` (read-only verified).
+- **Verification:**
+  - `npm run check:all`: **PASS (6/6 gates; 215/215 core offline tests)**
+  - `git diff --check`: **PASS**; 0 Thai/Lao/Hanzi leaks in added Khmer values/maps; `backend/uploads/projects/` untouched.
+  - **Live 22 User Regression Lines (27 cues, `retranslateBatchDialogues` compact):** **PASS (27/27 OK; `0` hard, `0` context hits)**.
+  - **Live `ep_52 #2` (`他救了你呢`) 3 AI Options:** **PASS (3/3 OK; `0` hard, `0` context hits; Opt 2 = `គេជួយឯងណា!`)**.
+  - **Live Full Real Episode `RiBenGaoXiao/ep_132` (25 segs):** **PASS (25/25 OK; BEFORE 7 hard + 3 ctx = 10 -> AFTER 0 hard + 0 ctx = 0)**.
+  - **Known pre-existing issues (untouched):** `backend/utils/translationQuality.js` dirty `isShortEnglishDialogueCue` marks `Yeah`/`Yes`/`No`/`Okay` `skipTts=true` (`non_speech_tts`, `expressive_vocalization_translation:201`, `step1_translation_validation_regression:128`); `repair_scope_and_text_only:370`; `ai_detection_and_dubbing_prompt_fix` (4 pre-existing fails); FE note `ScriptReviewTab.jsx:165` auto-applies `options[0]` (now chill spoken Khmer too).
+- **Active Environment:** Restart backend (`node server.js`) + refresh Studio (`Ctrl+F5`) to load the updated translation prompt & verifier.
+- **Next Steps:** Manual Studio check — open `他救了你呢`, click AI options, verify all 3 options sound chill & natural; optionally address the pre-existing `translationQuality.js` `Yeah`/`Yes`/`No`/`Okay` skip flag in a separate focused fix.
+
+### Previous Entry (2026-12-21 03:12)
+- **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-21 03:12 (UTC+7)
+- **Branch:** `fix/timeline-preview-voice-after-cut`
+- **Summary:** Removed worktree `E:/khmer_ai_dubbing_studio_drag` and deleted 4 `fix/rayu-*` branches from both local and `origin` (`fix/rayu-batch-queue-performance` `36845a1`, `fix/rayu-keep-interjections` `da4a4b0`, `fix/rayu-stage6-spoken-khmer-dubbing-rules` `5b1a880`, `fix/rayu-timeline-drag-space` `f284ff2`). Ran `git fetch --prune` and verified none remain locally or remotely.
+- **Active Environment:** Local branch `fix/timeline-preview-voice-after-cut` (`33b243f`); remaining worktrees: `E:/khmer_ai_dubbing_studio` and detached Codex worktree `C:/Users/nhastar/.codex/worktrees/b90e/khmer_ai_dubbing_studio`.
+- **Next Steps:** Continue work on `fix/timeline-preview-voice-after-cut` (note: previous uncommitted edits and live Studio manual check remain pending).
+
+### Previous Entry (2026-12-20 12:57)
+- **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-20 12:57 (UTC+7)
 - **Branch:** `fix/timeline-preview-voice-after-cut`
 - **Summary:** Fixed the `#10 -> #11 -> #12` timeline silence & overlap regression (proven on real `RiBenGaoXiao/ep_2` #12 where a regenerated `1.36s` standalone MP3 retained stale `audioOffset: 1.11` & `audioFileDurationSec: 3.007`, skipping the first 82% of #12 in both Timeline Play and Backend Export):

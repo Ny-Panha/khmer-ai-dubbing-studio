@@ -353,7 +353,7 @@ async function extractEpisodeChineseCues(seriesDir, cleanEpisode, episode) {
   return null;
 }
 
-async function readEpisodeScanSrtFile({ seriesId, episodeId, padWidth = 3, projectsDir = null }) {
+async function readEpisodeScanSrtFile({ seriesId, episodeId, padWidth = 3, projectsDir = null, includeScriptSegments = false }) {
   if (isTraversalIdentifier(seriesId) || isTraversalIdentifier(episodeId)) {
     throw createHttpError(400, 'Invalid seriesId or episodeId');
   }
@@ -375,6 +375,9 @@ async function readEpisodeScanSrtFile({ seriesId, episodeId, padWidth = 3, proje
     cues: extracted.cues, cueCount: extracted.cues.length,
     durationSec: resolveEpisodeDurationSec(episode, extracted.cues),
     contentBuffer: extracted.contentBuffer, source: extracted.source,
+    ...(includeScriptSegments
+      ? { scriptSegments: Array.isArray(episode.scriptData?.segments) ? episode.scriptData.segments : [] }
+      : {}),
   };
 }
 
@@ -440,9 +443,211 @@ async function resolveBatchScanSrtEntries({ seriesId, episodeIds = [], projectsD
   };
 }
 
+function escapeCsvCell(value) {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function resolveSegmentGenderMeta(seg) {
+  if (!seg || typeof seg !== 'object') {
+    return { boyGirl: '', voice: '', confidence: '', pitchHz: '' };
+  }
+  const rawGender = String(
+    seg.voiceGender || seg.gender || seg.speakerGender || seg.characterGender || ''
+  ).trim().toLowerCase();
+  const rawVoice = String(seg.voiceId || seg.khmerVoiceId || seg.voice || '').trim().toLowerCase();
+
+  let boyGirl = '';
+  let voice = '';
+  if (['female', 'girl', 'f', 'woman'].includes(rawGender) || rawVoice.includes('sreymom')) {
+    boyGirl = 'girl';
+    voice = 'Sreymom';
+  } else if (['male', 'boy', 'm', 'man'].includes(rawGender) || rawVoice.includes('piseth')) {
+    boyGirl = 'boy';
+    voice = 'Piseth';
+  }
+
+  let confidence = '';
+  const confCandidate = seg.genderConfidence ?? seg.confidence;
+  if (typeof confCandidate === 'string') {
+    const lower = confCandidate.trim().toLowerCase();
+    if (['high', 'medium', 'low'].includes(lower)) confidence = lower;
+    else {
+      const parsed = Number(lower);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        confidence = parsed >= 0.8 ? 'high' : (parsed >= 0.5 ? 'medium' : 'low');
+      }
+    }
+  } else if (typeof confCandidate === 'number' && Number.isFinite(confCandidate) && confCandidate > 0) {
+    confidence = confCandidate >= 0.8 ? 'high' : (confCandidate >= 0.5 ? 'medium' : 'low');
+  }
+
+  let pitchHz = '';
+  const pitchCandidates = [
+    seg.medianF0Hz,
+    seg.f0Hz,
+    seg.pitchHz,
+    seg.acousticPitchHz,
+    seg.median_f0_hz,
+    seg.acoustic?.medianF0Hz,
+    seg.acoustic?.f0Hz,
+  ];
+  for (const val of pitchCandidates) {
+    const num = Number(val);
+    if (Number.isFinite(num) && num > 0) {
+      pitchHz = num.toFixed(1);
+      break;
+    }
+  }
+
+  return { boyGirl, voice, confidence, pitchHz };
+}
+
+function findMatchingScriptSegment(cue, idx, segments, usedIndices) {
+  if (!Array.isArray(segments) || segments.length === 0) return null;
+  const cStart = Number(cue?.startSec) || 0;
+  const cEnd = Math.max(cStart + 0.1, Number(cue?.endSec) || cStart + 0.1);
+  const cMid = (cStart + cEnd) / 2;
+
+  // 1. Direct index match if timestamps closely agree
+  if (idx >= 0 && idx < segments.length && !usedIndices.has(idx)) {
+    const candidate = segments[idx];
+    const sStart = Number(candidate?.startSec) || 0;
+    if (Math.abs(sStart - cStart) <= 1.0) {
+      usedIndices.add(idx);
+      return candidate;
+    }
+  }
+
+  // 2. Best overlap / closest midpoint within 1.5s
+  let bestIdx = -1;
+  let bestOverlap = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < segments.length; i++) {
+    if (usedIndices.has(i)) continue;
+    const seg = segments[i];
+    if (!seg) continue;
+    const sStart = Number(seg.startSec) || 0;
+    const sEnd = Math.max(sStart + 0.1, Number(seg.endSec) || sStart + 0.1);
+    const overlap = Math.max(0, Math.min(cEnd, sEnd) - Math.max(cStart, sStart));
+    const dist = Math.abs(((sStart + sEnd) / 2) - cMid);
+    if (overlap > bestOverlap || (overlap === 0 && bestOverlap === 0 && dist < bestDist && dist <= 1.5)) {
+      bestOverlap = overlap;
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+
+  if (bestIdx !== -1) {
+    usedIndices.add(bestIdx);
+    return segments[bestIdx];
+  }
+  return null;
+}
+
+function buildMergedChineseBoyGirlCsv(includedEntries = []) {
+  const lines = ['cue,episode,start,end,boy_girl,voice,chinese_text'];
+  let cueCounter = 0;
+
+  for (const entry of includedEntries) {
+    const epNum = entry.episodeNumber;
+    const cues = Array.isArray(entry.cues) ? entry.cues : [];
+    const segments = Array.isArray(entry.scriptSegments) ? entry.scriptSegments : [];
+    const usedIndices = new Set();
+
+    for (let i = 0; i < cues.length; i++) {
+      const cue = cues[i];
+      cueCounter += 1;
+      const startSec = Math.max(0, Number(cue?.startSec) || 0);
+      const endSec = Math.max(startSec + 0.1, Number(cue?.endSec) || startSec + 0.1);
+      const startStr = formatSrtTimestamp(startSec);
+      const endStr = formatSrtTimestamp(endSec);
+      const matchedSeg = segments.length > 0
+        ? findMatchingScriptSegment(cue, i, segments, usedIndices)
+        : null;
+      const meta = resolveSegmentGenderMeta(matchedSeg);
+      const chineseText = String(cue?.originalChineseText || cue?.text || '')
+        .replace(/\r?\n/g, ' ')
+        .trim();
+
+      lines.push([
+        cueCounter,
+        epNum,
+        startStr,
+        endStr,
+        meta.boyGirl,
+        meta.voice,
+        chineseText,
+      ].map(escapeCsvCell).join(','));
+    }
+  }
+
+  return {
+    content: UTF8_BOM + lines.join('\r\n') + '\r\n',
+    totalCues: cueCounter,
+  };
+}
+
+async function resolveBatchScanCsvEntries({ seriesId, episodeIds = [], projectsDir = null }) {
+  if (isTraversalIdentifier(seriesId)) {
+    throw createHttpError(400, 'Invalid seriesId');
+  }
+  const cleanSeries = sanitizeProjectName(seriesId);
+  const resolvedProjectsDir = projectsDir || getProjectsDir();
+  const manifest = await readSeriesManifestAsync(cleanSeries, { projectsDir: resolvedProjectsDir });
+  if (!manifest) {
+    throw createHttpError(404, `Series "${cleanSeries}" not found`);
+  }
+
+  const manifestById = new Map(
+    (manifest.episodes || []).filter((ep) => ep?.id).map((ep) => [sanitizeEpisodeId(ep.id), ep])
+  );
+  const candidates = collectUniqueEpisodeIds(episodeIds).map((cleanId, idx) => {
+    const ep = manifestById.get(cleanId) || { id: cleanId };
+    return { cleanId, ep, episodeNumber: resolveEpisodeNumber(ep, idx + 1) };
+  });
+
+  candidates.sort((a, b) => (
+    a.episodeNumber !== b.episodeNumber
+      ? a.episodeNumber - b.episodeNumber
+      : a.cleanId.localeCompare(b.cleanId, undefined, { numeric: true })
+  ));
+
+  const maxEpNum = candidates.reduce((max, c) => Math.max(max, c.episodeNumber), 1);
+  const padWidth = Math.max(3, String(maxEpNum).length);
+  const included = [];
+  const skipped = [];
+
+  for (const item of candidates) {
+    const fileInfo = await readEpisodeScanSrtFile({
+      seriesId: cleanSeries,
+      episodeId: item.cleanId,
+      padWidth,
+      projectsDir: resolvedProjectsDir,
+      includeScriptSegments: true,
+    });
+    if (fileInfo) included.push(fileInfo);
+    else skipped.push(item.episodeNumber);
+  }
+
+  skipped.sort((a, b) => a - b);
+  const merged = buildMergedChineseBoyGirlCsv(included);
+  return {
+    seriesTitle: firstTruthy(manifest.title, cleanSeries),
+    included, skipped, padWidth,
+    totalCues: merged.totalCues,
+    mergedCsvBuffer: Buffer.from(merged.content, 'utf8'),
+  };
+}
+
 module.exports = {
   UTF8_BOM, SCAN_ONLY_SRT_FILENAME, normalizeScanPipelineMode, resolveEpisodeNumber,
   formatEpisodeSrtFileName, formatSrtTimestamp, normalizeScanCues, buildChineseSrtContent,
-  resolveEpisodeVideoPath, getScanOnlySrtPath, extractChineseCuesOnly,
-  scanEpisodeSubtitleOnly, readEpisodeScanSrtFile, resolveBatchScanSrtEntries,
+  buildMergedChineseBoyGirlCsv, resolveEpisodeVideoPath, getScanOnlySrtPath,
+  extractChineseCuesOnly, scanEpisodeSubtitleOnly, readEpisodeScanSrtFile,
+  resolveBatchScanSrtEntries, resolveBatchScanCsvEntries,
 };

@@ -2,6 +2,7 @@ import React from 'react';
 import {
   CheckCircle2, Check, Clock, ArrowRight, Loader2, RefreshCw, RotateCcw,
   AlertTriangle, Zap, Circle, Wrench, Volume2, Sparkles, Download, Upload, FileText,
+  ChevronDown, ChevronUp, Terminal,
 } from 'lucide-react';
 import { segmentsToBridgeCues, cuesToSrtString } from '../../utils/chatgptSrtBridge';
 import { formatTimecode } from '../../utils/timestampUtils';
@@ -93,6 +94,8 @@ function BatchEpisodeCard({
   isImportingSubtitles = false,
   scanOnlyInfo = null,
   isScanOnlyActive = false,
+  scanOnlyLogs = [],
+  scanOnlyStage = null,
   scanOnlyError = null,
   isDownloadingScanSrt = false,
   onDownloadScanSrt = null,
@@ -187,6 +190,39 @@ function BatchEpisodeCard({
     null;
   const epBrokenScan = getEpisodeBrokenSummary(ep);
   const resolvedScanOnlyInfo = scanOnlyInfo || getEpisodeScanOnlyInfo(ep);
+  const showScanProgressAndLogs = Boolean(
+    isScanOnlyActive || (scanOnlyError && !resolvedScanOnlyInfo?.ready)
+  );
+  const safeScanOnlyLogs = Array.isArray(scanOnlyLogs) ? scanOnlyLogs : [];
+  const [scanLogsOpen, setScanLogsOpen] = React.useState(true);
+  const scanLogsContainerRef = React.useRef(null);
+
+  React.useEffect(() => {
+    if (isScanOnlyActive || (scanOnlyError && !resolvedScanOnlyInfo?.ready)) {
+      setScanLogsOpen(true);
+    }
+  }, [isScanOnlyActive, scanOnlyError, resolvedScanOnlyInfo?.ready]);
+
+  React.useEffect(() => {
+    if (scanLogsOpen && isScanOnlyActive && scanLogsContainerRef.current) {
+      scanLogsContainerRef.current.scrollTop = scanLogsContainerRef.current.scrollHeight;
+    }
+  }, [safeScanOnlyLogs.length, scanLogsOpen, isScanOnlyActive]);
+
+  const scanPctNum = Number(scanOnlyStage?.percent);
+  const hasScanPct = Number.isFinite(scanPctNum);
+  const clampedScanPct = hasScanPct ? Math.max(4, Math.min(100, Math.round(scanPctNum))) : 0;
+
+  const formatScanLogTime = (ts) => {
+    if (!ts) return '';
+    try {
+      const d = new Date(ts);
+      if (Number.isNaN(d.getTime())) return '';
+      return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    } catch {
+      return '';
+    }
+  };
   const isFullyDone = isEpisodeFullyDone(ep);
   const isAudioReady = checkEpisodeHasAudioReady(ep, completedTtsEpIds, ttsLiveStats);
   const initialMirrorStatus = ep.summaryStats?.mirrorStatus || ep.mirrorStatus || null;
@@ -599,8 +635,8 @@ function BatchEpisodeCard({
           style={{
             display: 'flex',
             flexDirection: 'column',
-            gap: 4,
-            padding: '5px 8px',
+            gap: 5,
+            padding: '6px 8px',
             borderRadius: 'var(--radius-xs)',
             background: scanOnlyError
               ? 'rgba(239, 68, 68, 0.10)'
@@ -610,10 +646,12 @@ function BatchEpisodeCard({
             border: `1px solid ${scanOnlyError
               ? 'rgba(239, 68, 68, 0.35)'
               : 'rgba(45, 212, 191, 0.35)'}`,
+            minWidth: 0,
+            overflow: 'hidden',
           }}
         >
           {(isScanOnlyActive || resolvedScanOnlyInfo?.ready) && (
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, minWidth: 0 }}>
               {isScanOnlyActive ? (
                 <span
                   data-testid={`ep-scan-only-scanning-${ep.id}`}
@@ -624,10 +662,18 @@ function BatchEpisodeCard({
                     display: 'inline-flex',
                     alignItems: 'center',
                     gap: 5,
+                    minWidth: 0,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
                   }}
                 >
-                  <Loader2 size={11} className="animate-spin" color="#2DD4BF" />
-                  <span>កំពុងស្កេន Subtitle ចិន...</span>
+                  <Loader2 size={11} className="animate-spin" color="#2DD4BF" style={{ flexShrink: 0 }} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {scanOnlyStage?.stage
+                      ? `កំពុងស្កេន · ${scanOnlyStage.stage}`
+                      : 'កំពុងស្កេន Subtitle ចិន...'}
+                  </span>
                 </span>
               ) : (
                 <span
@@ -648,7 +694,21 @@ function BatchEpisodeCard({
                 </span>
               )}
 
-              {!isScanOnlyActive && resolvedScanOnlyInfo?.ready && typeof onDownloadScanSrt === 'function' && (
+              {isScanOnlyActive && hasScanPct ? (
+                <span
+                  data-testid={`ep-scan-only-percent-${ep.id}`}
+                  style={{
+                    fontSize: '10px',
+                    fontWeight: 700,
+                    fontFamily: 'var(--font-mono)',
+                    fontVariantNumeric: 'tabular-nums',
+                    color: '#99F6E4',
+                    flexShrink: 0,
+                  }}
+                >
+                  {clampedScanPct}%
+                </span>
+              ) : !isScanOnlyActive && resolvedScanOnlyInfo?.ready && typeof onDownloadScanSrt === 'function' ? (
                 <button
                   type="button"
                   data-testid={`btn-ep-download-scan-srt-${ep.id}`}
@@ -678,7 +738,35 @@ function BatchEpisodeCard({
                   {isDownloadingScanSrt ? <Loader2 size={10} className="animate-spin" /> : <Download size={10} />}
                   <span>.zh.srt</span>
                 </button>
-              )}
+              ) : null}
+            </div>
+          )}
+
+          {showScanProgressAndLogs && (
+            <div
+              data-testid={`ep-scan-only-progress-track-${ep.id}`}
+              style={{
+                width: '100%',
+                height: 4,
+                borderRadius: 999,
+                background: 'rgba(15, 23, 42, 0.72)',
+                overflow: 'hidden',
+              }}
+            >
+              <div
+                style={{
+                  height: '100%',
+                  width: scanOnlyError && !isScanOnlyActive
+                    ? '100%'
+                    : `${hasScanPct ? clampedScanPct : 35}%`,
+                  borderRadius: 999,
+                  background: scanOnlyError && !isScanOnlyActive
+                    ? 'rgba(239, 68, 68, 0.75)'
+                    : 'linear-gradient(90deg, #0D9488 0%, #2DD4BF 100%)',
+                  transition: 'width 0.35s ease',
+                  opacity: isScanOnlyActive && !hasScanPct ? 0.75 : 1,
+                }}
+              />
             </div>
           )}
 
@@ -691,15 +779,119 @@ function BatchEpisodeCard({
                 fontWeight: 600,
                 color: '#FCA5A5',
                 display: 'flex',
-                alignItems: 'center',
+                alignItems: 'flex-start',
                 gap: 5,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
+                minWidth: 0,
               }}
             >
-              <AlertTriangle size={11} color="#F87171" style={{ flexShrink: 0 }} />
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{scanOnlyError}</span>
+              <AlertTriangle size={11} color="#F87171" style={{ flexShrink: 0, marginTop: 2 }} />
+              <span style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>{scanOnlyError}</span>
+            </div>
+          )}
+
+          {showScanProgressAndLogs && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+              <button
+                type="button"
+                data-testid={`btn-ep-scan-only-logs-toggle-${ep.id}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setScanLogsOpen((prev) => !prev);
+                }}
+                style={{
+                  width: '100%',
+                  padding: '2px 6px',
+                  borderRadius: 4,
+                  background: scanOnlyError && !isScanOnlyActive
+                    ? 'rgba(127, 29, 29, 0.35)'
+                    : 'rgba(15, 23, 42, 0.65)',
+                  border: `1px solid ${scanOnlyError && !isScanOnlyActive
+                    ? 'rgba(248, 113, 113, 0.28)'
+                    : 'rgba(45, 212, 191, 0.25)'}`,
+                  color: scanOnlyError && !isScanOnlyActive ? '#FECACA' : '#99F6E4',
+                  fontSize: '9.5px',
+                  fontWeight: 700,
+                  fontFamily: 'var(--font-mono)',
+                  letterSpacing: '0.04em',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 6,
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <Terminal size={10} />
+                  <span>LIVE CONSOLE LOGS</span>
+                  {safeScanOnlyLogs.length > 0 && (
+                    <span style={{ opacity: 0.72 }}>({safeScanOnlyLogs.length})</span>
+                  )}
+                </span>
+                {scanLogsOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+              </button>
+
+              {scanLogsOpen && (
+                <div
+                  ref={scanLogsContainerRef}
+                  data-testid={`ep-scan-only-logs-${ep.id}`}
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    maxHeight: 112,
+                    overflowY: 'auto',
+                    padding: '5px 7px',
+                    borderRadius: 4,
+                    background: 'rgba(2, 6, 23, 0.78)',
+                    border: `1px solid ${scanOnlyError && !isScanOnlyActive
+                      ? 'rgba(248, 113, 113, 0.22)'
+                      : 'rgba(45, 212, 191, 0.2)'}`,
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: '10px',
+                    lineHeight: 1.45,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
+                    minWidth: 0,
+                  }}
+                >
+                  {safeScanOnlyLogs.length === 0 ? (
+                    <div style={{ color: '#64748B', fontStyle: 'italic' }}>
+                      {isScanOnlyActive ? 'Waiting for console output...' : 'No console logs recorded.'}
+                    </div>
+                  ) : (
+                    safeScanOnlyLogs.map((entry, logIdx) => {
+                      const level = entry?.level || 'info';
+                      const msgColor = level === 'err'
+                        ? '#FCA5A5'
+                        : level === 'ok'
+                          ? '#5EEAD4'
+                          : '#CBD5E1';
+                      const tsLabel = formatScanLogTime(entry?.time);
+                      return (
+                        <div
+                          key={`${entry?.time || logIdx}-${logIdx}`}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: 5,
+                            minWidth: 0,
+                            wordBreak: 'break-word',
+                            overflowWrap: 'anywhere',
+                          }}
+                        >
+                          {tsLabel && (
+                            <span style={{ color: '#64748B', flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                              [{tsLabel}]
+                            </span>
+                          )}
+                          <span style={{ color: msgColor, minWidth: 0 }}>
+                            {String(entry?.message ?? '')}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

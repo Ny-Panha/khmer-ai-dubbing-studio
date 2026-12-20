@@ -7,13 +7,14 @@ const { parseGenderCsvContent, applyGenderCsvSliceToSegments, applySrtSegmentsTo
 const { translateAndValidateKhmer } = require('../services/pipeline/stages/stage7_translateAndValidateKhmer');
 
 test('standalone non-speech & universal interjections skip; real dialogue and mixed cues remain eligible', () => {
-  for (const source of ['咳咳咳', '咳，咳！', '【咳嗽声】', '阿嚏', '呼吸声', '哈哈哈', '嘿嘿', '呵呵', '嘻嘻', '哇！', '哇哦', '哦', '喔', '哈？', '啊！', '嗯', '哼', '呃', '咦？', '嘘', '哎呀', '哎呦', 'wow', 'Whoa', 'Ah', 'Oh', 'Ooo', 'Hmm', 'Huh', 'Wow', 'Yeah', 'laughter', 'crying', 'sigh', 'gasp', 'scream', 'cough', 'ohh', 'orr', 'haa?', 'huh?']) {
+  for (const source of ['咳咳咳', '咳，咳！', '【咳嗽声】', '阿嚏', '呼吸声', '哈哈哈', '嘿嘿', '呵呵', '嘻嘻', '哇！', '哇哦', '哦', '喔', '哈？', '啊！', '嗯', '哼', '呃', '咦？', '嘘', '哎呀', '哎呦', 'wow', 'Whoa', 'Ah', 'Oh', 'Ooo', 'Hmm', 'Huh', 'Wow', 'laughter', 'crying', 'sigh', 'gasp', 'scream', 'cough', 'ohh', 'orr', 'haa?', 'huh?']) {
     assert.equal(shouldSkipNonSpeechTts({ originalChineseText: source }), true, source);
     assert.equal(validateKhmerTranslationQuality(getNonSpeechLabel(source), source).valid, true);
   }
-  for (const source of ['你怎么咳嗽了', '咳咳，你没事吧', '喂', '是', '好', '嗯好', '哎好', '好啊', '哇，好漂亮', '啊，你怎么来了', '我很好', 'Whoa, are you okay?', 'Yeah, I agree', 'or', 'a', 'no', 'yes']) {
+  for (const source of ['你怎么咳嗽了', '咳咳，你没事吧', '喂', '是', '好', '嗯好', '哎好', '好啊', '哇，好漂亮', '啊，你怎么来了', '我很好', 'Whoa, are you okay?', 'Yeah', 'Yeah, I agree', 'yep', 'yes', 'no', 'okay', 'or', 'a']) {
     assert.equal(shouldSkipNonSpeechTts({ originalChineseText: source }), false, source);
   }
+  assert.equal(shouldSkipNonSpeechTts({ originalChineseText: 'Yeah.', keepOriginal: true, ttsStatus: 'skipped_non_speech' }), false);
   assert.equal(shouldSkipNonSpeechTts({ originalChineseText: '咳咳', manualTextOverridden: true }), false);
   assert.equal(shouldSkipNonSpeechTts({ originalChineseText: '哇', manualTextOverridden: true }), false);
 });
@@ -143,6 +144,14 @@ test('Step 1 SRT/CSV imports and validation keep vocal-only cues original with n
   assert.equal(importedCsv.segments[0].skipTts, true);
   assert.equal(importedCsv.segments[0].khmerText, '');
 
+  const populatedVocalCsv = parseGenderCsvContent([
+    'start,end,gender,khmer_text,chinese_text',
+    '00:00:01,00:00:02,male,សំឡេងឧទាន,Whoa!',
+  ].join('\n'));
+  assert.equal(populatedVocalCsv.cues[0].skipTts, true);
+  assert.equal(populatedVocalCsv.cues[0].keepOriginal, true);
+  assert.equal(populatedVocalCsv.cues[0].text, '');
+
   const existingSrtCue = {
     id: 'existing',
     startSec: 1,
@@ -155,6 +164,32 @@ test('Step 1 SRT/CSV imports and validation keep vocal-only cues original with n
   assert.equal(importedSrt.segments[0].keepOriginal, true);
   assert.equal(importedSrt.segments[0].skipTts, true);
   assert.equal(importedSrt.segments[0].khmerText, '');
+});
+
+test('CSV import clears stale non-speech flags from short English dialogue answers', () => {
+  const existing = [{
+    id: 'yeah',
+    startSec: 1,
+    endSec: 2,
+    originalChineseText: 'Yeah.',
+    khmerTranslatedText: '',
+    skipTts: true,
+    keepOriginal: true,
+    ttsStatus: 'skipped_non_speech',
+    translationStatus: 'skipped_non_speech',
+    status: 'skipped_non_speech',
+  }];
+  const parsed = parseGenderCsvContent([
+    'start,end,gender,khmer_text,chinese_text',
+    '00:00:01,00:00:02,male,បាទ,Yeah.',
+  ].join('\n'));
+  const result = applyGenderCsvSliceToSegments(existing, parsed.cues, 'male');
+  const yeah = result.segments[0];
+  assert.equal(yeah.skipTts, false);
+  assert.equal(yeah.keepOriginal, false);
+  assert.notEqual(yeah.ttsStatus, 'skipped_non_speech');
+  assert.notEqual(yeah.translationStatus, 'skipped_non_speech');
+  assert.equal(yeah.khmerText, 'បាទ');
 });
 
 test('Step 1 validator treats interjection-only cues as complete without Khmer or AI translation', async () => {
@@ -174,6 +209,28 @@ test('Step 1 validator treats interjection-only cues as complete without Khmer o
   assert.equal(cue.keepOriginal, true);
   assert.equal(cue.reviewNeeded, false);
   assert.equal(result.validationReport.missingTranslationCount, 0);
+});
+
+test('Step 1 validator clears stale vocalization state for a translated short answer', async () => {
+  const result = await translateAndValidateKhmer({
+    scriptSegments: [{
+      id: 1,
+      sourceCueId: 'yeah',
+      originalChineseText: 'Yeah.',
+      khmerTranslatedText: 'បាទ។',
+      skipTts: true,
+      keepOriginal: true,
+      ttsStatus: 'skipped_non_speech',
+      translationStatus: 'skipped_non_speech',
+      status: 'skipped_non_speech',
+    }],
+  });
+  const yeah = result.validatedSegments[0];
+  assert.equal(yeah.skipTts, false);
+  assert.equal(yeah.keepOriginal, false);
+  assert.equal(yeah.ttsStatus, 'pending');
+  assert.equal(yeah.translationStatus, 'translated');
+  assert.equal(yeah.khmerText, 'បាទ។');
 });
 
 test('skipTts/skipped_non_speech cues and recovered segments with stale _failed count as DONE (0 missing) in backend and frontend', () => {

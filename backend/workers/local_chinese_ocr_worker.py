@@ -113,13 +113,16 @@ CORNER_ID_WATERMARK_RE = re.compile(r"^[\u4e00-\u9fa5A-Za-z_-]{1,8}\d{3,}$")
 LICENSE_PLATE_RE = re.compile(
     r"^[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领军海空]?[A-Za-z][·•.\-\s]?[A-Za-z0-9]{4,7}$"
 )
-PURE_LATIN_ALNUM_PROP_RE = re.compile(r"^[A-Za-z0-9·•.\-_/:+#@\s]+$")
+PURE_LATIN_ALNUM_PROP_RE = re.compile(r"^[A-Za-z0-9·•.\-_/:+#@!?,;'\u2019\"\s]+$")
+JAPANESE_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
 
 
 def is_corner_watermark_item(it: dict) -> bool:
-    """Reject platform watermarks, end/time cards, license plates, pure-numeric/Latin props, and extreme-corner artifacts."""
+    """Reject platform watermarks, end/time cards, license plates, Japanese kana lines, pure-numeric/Latin props, and extreme-corner artifacts."""
     txt = it.get("text", "")
     if not txt:
+        return True
+    if JAPANESE_KANA_RE.search(txt):
         return True
     if WATERMARK_TEXT_RE.search(txt) or STANDALONE_CREDIT_WATERMARK_RE.match(txt.strip()) or NON_SUBTITLE_CARD_RE.match(txt.strip()):
         return True

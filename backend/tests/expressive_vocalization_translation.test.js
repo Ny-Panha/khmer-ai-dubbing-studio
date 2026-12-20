@@ -37,7 +37,7 @@ test('translationQuality (backend + frontend ESM): expressive vocalization helpe
     assert.equal(frontendTq.isExpressiveVocalizationSource(sample), true, `Frontend parity for: ${sample}`);
   }
 
-  const hallucinationSamples = ['The.', 'Yeah.', 'Okay', 'Thank you for watching'];
+  const hallucinationSamples = ['The.', 'Thank you for watching'];
   for (const sample of hallucinationSamples) {
     assert.equal(backendTq.isExpressiveVocalizationSource(sample), false, `Expected non-vocalization: ${sample}`);
     assert.equal(frontendTq.isExpressiveVocalizationSource(sample), false);
@@ -71,6 +71,14 @@ test('translationQuality (backend + frontend ESM): expressive vocalization helpe
     }),
     true
   );
+  for (const answer of ['Yeah.', 'Okay', 'Yes', 'No']) {
+    assert.equal(backendTq.isNonChineseAsrHallucination({
+      evidenceSource: 'audio_asr',
+      spokenAudioText: answer,
+      originalChineseText: answer,
+      ocrSubtitleText: '',
+    }), false, `${answer} is short dialogue, not an ASR hallucination`);
+  }
 
   // Repeated expressive laughter across slightly varied source strings must NOT be flagged as broken junk
   const laughSegs = [
@@ -100,7 +108,7 @@ test('Stage 4 ASR filter and Stage 5 reconciliation preserve short vocalizations
   ]);
   assert.deepEqual(
     stage4.map((s) => s.text),
-    ['hahaha', '哼']
+    ['hahaha', '哼', 'Yeah.']
   );
 
   const { reconciledSegments } = await reconcileTimelineEvidence({
@@ -188,6 +196,45 @@ test('Stage 6 keeps vocal-only cues original without calling translation AI', as
     assert.equal(seg.skipTts, true);
     assert.equal(seg.keepOriginal, true);
   }
+});
+
+test('Stage 6 translates short answer words instead of treating them as vocalizations', async () => {
+  let aiCalls = 0;
+  const result = await generateModeSpecificScript({
+    mode: 'dialogue',
+    durationSec: 2,
+    aiClient: {
+      models: {
+        generateContent: async () => {
+          aiCalls += 1;
+          return {
+            text: JSON.stringify({
+              segments: [{ index: 1, khmerText: 'មែនហើយ។' }],
+            }),
+          };
+        },
+      },
+    },
+    seriesId: 'test_short_answer_translation',
+    reconciledSegments: [{
+      id: 1,
+      index: 1,
+      sourceCueId: 'cue_yeah',
+      startSec: 0.2,
+      endSec: 1.1,
+      originalChineseText: 'Yeah.',
+      skipTts: true,
+      keepOriginal: true,
+      ttsStatus: 'skipped_non_speech',
+      translationStatus: 'skipped_non_speech',
+    }],
+  });
+
+  assert.ok(aiCalls > 0, 'Short real dialogue must be sent to translation AI');
+  assert.equal(result.scriptSegments.length, 1);
+  assert.equal(result.scriptSegments[0].skipTts, false);
+  assert.equal(result.scriptSegments[0].keepOriginal, false);
+  assert.equal(result.scriptSegments[0].khmerText, 'មែនហើយ។');
 });
 
 test('geminiService single, batch normal & compact dubbing prompts include expressive rules and keep 1:1 cue mapping & voices', async () => {
