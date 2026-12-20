@@ -25,6 +25,7 @@ const {
   applyScopedVideoEditSettings,
 } = require("../services/episodeService");
 const { normalizeCustomOcrRegion } = require("../services/ocr/ocrRoiResolver");
+const { registerSeriesSrtExportRoutes } = require("./seriesSrtExportRoutes");
 
 const router = express.Router();
 const waveformPeaksLocks = new Map();
@@ -33,6 +34,8 @@ const proxyPreview = require("../services/proxyPreviewService");
 const sourceProxy = require("../services/sourceProxyService");
 const { getSeriesListSummaryCached, invalidateSeriesListCache } = require("../services/seriesListCache");
 const seriesScanSrtRoutes = require("./seriesScanSrtRoutes");
+
+registerSeriesSrtExportRoutes(router);
 
 async function pathExistsAsync(targetPath) {
   try {

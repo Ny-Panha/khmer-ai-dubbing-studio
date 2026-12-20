@@ -49,6 +49,21 @@ export function checkEpisodeHasScript(ep) {
   return getStoredEpisodeSegments(ep).length > 0;
 }
 
+export function checkEpisodeHasSrtReady(ep) {
+  if (!ep || !checkEpisodeHasScript(ep)) return false;
+  if (isEpisodeOcrOnlyPending(ep)) return false;
+  if (isSummaryEpisode(ep)) return true;
+  const segments = getStoredEpisodeSegments(ep);
+  return segments.some((seg) => {
+    if (!seg || typeof seg !== 'object') return false;
+    const km = String(
+      seg.khmerText || seg.khmerTranslatedText || seg.khmer || seg.textKh || seg.khmer_dialogue || ''
+    ).trim();
+    if (!km) return false;
+    return /[\u1780-\u17FF]/.test(km) || !/[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/.test(km);
+  });
+}
+
 export function getEpisodeGenderCounts(ep) {
   if (isSummaryEpisode(ep)) {
     const maleCueCount = readStatVal(ep.summaryStats, 'mc', 'maleCueCount');

@@ -3,7 +3,7 @@
  * DragonDub AI Studio - Frontend Services
  */
 
-import { parseResponseJson, notifyBackendOffline, notifyBackendOnline } from './client.js';
+import { parseResponseJson, notifyBackendOffline, notifyBackendOnline, fetchInteractiveApi } from './client.js';
 
 const inFlightSyncControllers = new Map();
 
@@ -236,12 +236,13 @@ function triggerBrowserBlobDownload(blob, fileName) {
   const a = document.createElement('a');
   a.href = url;
   a.download = fileName;
+  a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   setTimeout(() => {
     try { URL.revokeObjectURL(url); } catch (_) {}
-  }, 1500);
+  }, 5000);
 }
 
 /**
@@ -353,6 +354,65 @@ export async function downloadAllChineseSrtApi({
 }
 
 export const downloadAllScanSrtZipApi = downloadAllChineseSrtApi;
+
+/**
+ * Download all selected episodes' Khmer SRT merged into ONE continuous `.km.srt` file.
+ */
+export async function downloadAllEpisodesSrtApi({
+  seriesId,
+  episodeIds,
+  projectName = '',
+  signal,
+}) {
+  if (!seriesId) {
+    throw new Error('Series ID is required');
+  }
+  if (!Array.isArray(episodeIds) || episodeIds.length === 0) {
+    throw new Error('សូមជ្រើសរើសយ៉ាងតិច 1 ភាគ (No episodes selected)');
+  }
+
+  const res = await fetchInteractiveApi(`/api/series/${encodeURIComponent(seriesId)}/download-all-srt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ episodeIds, projectName }),
+    signal,
+  });
+
+  if (!res.ok) {
+    await parseResponseJson(res, 'Failed to download merged SRT');
+  }
+
+  const fileName = parseContentDispositionFilename(
+    res.headers.get('Content-Disposition'),
+    projectName ? `${projectName}_all_srt.km.srt` : 'all_episodes_srt.km.srt'
+  );
+  const includedCount = Number(res.headers.get('X-SRT-Included-Count') || 0);
+  const skippedCount = Number(res.headers.get('X-SRT-Skipped-Count') || 0);
+  const totalCues = Number(res.headers.get('X-SRT-Total-Cues') || 0);
+  let skippedEpisodes = [];
+  const rawSkipped = res.headers.get('X-SRT-Skipped-Episodes');
+  if (rawSkipped) {
+    try {
+      const parsed = JSON.parse(decodeURIComponent(rawSkipped));
+      if (Array.isArray(parsed)) skippedEpisodes = parsed;
+    } catch (_) {
+      skippedEpisodes = [];
+    }
+  }
+
+  const blob = await res.blob();
+  notifyBackendOnline();
+  triggerBrowserBlobDownload(blob, fileName);
+
+  return {
+    fileName,
+    includedCount,
+    skippedCount,
+    totalCues,
+    skippedEpisodes,
+    sizeBytes: blob.size,
+  };
+}
 
 /**
  * Download ONE merged Chinese-only `.csv` file (muse.ai boy/girl workflow schema)
