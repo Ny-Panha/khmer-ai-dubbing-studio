@@ -15,6 +15,7 @@ const {
   DRAMA_DUBBING_SYSTEM_PROMPT,
   computeHardKhmerCharBudget,
 } = require('../../utils/dubbingPromptRules');
+const { SOURCE_NAME_WINS_RULE } = require('../../utils/sourceNameRule');
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
 const SKILL_MD_PATH = path.join(REPO_ROOT, '.agent', 'skills', 'srt-khmer', 'SKILL.md');
@@ -204,6 +205,8 @@ You translate Chinese movie/drama SRT subtitles into short, clean, vivid, real-h
 
 ${SHARED_CORE_DUBBING_RULES_ZH}
 
+${SOURCE_NAME_WINS_RULE}
+
 NON-NEGOTIABLE ACTING & TTS STANDARDS:
 1. REAL-HUMAN SPOKEN KHMER ACTING (និយាយដូចមនុស្សពិត — ខ្លី ច្បាស់ មានអារម្មណ៍):
    - Match the exact live emotion of every line:
@@ -241,6 +244,8 @@ You translate English movie/drama SRT subtitles into short, clean, vivid, real-h
 
 ${SHARED_CORE_DUBBING_RULES_EN}
 
+${SOURCE_NAME_WINS_RULE}
+
 NON-NEGOTIABLE ACTING & TTS STANDARDS:
 1. REAL-HUMAN SPOKEN KHMER ACTING (និយាយដូចមនុស្សពិត — ខ្លី ច្បាស់ មានអារម្មណ៍):
    - Match the exact live emotion of every line:
@@ -273,7 +278,8 @@ const MIXED_DUBBING_SYSTEM_INSTRUCTION = `${ENGLISH_DUBBING_SYSTEM_INSTRUCTION}
 MIXED-LANGUAGE SOURCE ADDENDUM:
 - Translate BOTH Chinese and English dialogue lines into short, natural spoken Khmer fitting cue duration (1-2s ≈ 3-8 Khmer words; e.g. 你们来老太太都难得这么开心 => អ្នកមក យាយសប្បាយចិត្តណាស់; grandmother 我上去给他穿衣服 => យាយឡើងទៅស្លៀកពាក់ឲ្យគាត់).
 - Localize ALL Chinese & English titles into Khmer (小姐=អ្នកនាង, 少爷=លោកប្រុស, 姑爷=កូនប្រសា, 阿姨=មីង, 老太太=យាយចាស់, 老公=ប្តី, 姐=បងស្រី, 妈=ម៉ាក់, 爸=ប៉ា, 哥=បងប្រុស, 弟=ប្អូនប្រុស, 妹=ប្អូនស្រី, 奶奶=យាយ, 爷爷=តា, 老师=គ្រូ, 总裁=លោកប្រធាន, 夫人=លោកស្រី; 小姐少爷姑爷 => អ្នកនាង លោកប្រុស កូនប្រសា).
-- Keep ONE consistent romanized name per character from the cast sheet: original English spelling for English names, Capitalized Spaced Hanyu Pinyin without tone marks for Chinese names (e.g. 林川 = Lin Chuan everywhere). Zero Chinese characters in output.`;
+- Keep ONE consistent romanized name per character from the cast sheet: original English spelling for English names, Capitalized Spaced Hanyu Pinyin without tone marks for Chinese names (e.g. 林川 = Lin Chuan everywhere). Zero Chinese characters in output.
+- For both Chinese and English cues the name written in the source cue wins over the cast sheet (小川 => Xiao Chuan even if the cast sheet lists Lin Chuan); never swap one character's name for another.`;
 
 function getDubbingSystemInstruction(sourceLanguage = 'zh') {
   if (sourceLanguage === 'en') return ENGLISH_DUBBING_SYSTEM_INSTRUCTION;
@@ -516,6 +522,7 @@ function buildCoreRulesChunkReminder(sourceLanguage = 'zh') {
 - Split sentence across cues = ONE speaker, ONE pronoun set; distribute Khmer proportional to cue durations, each cue within its HARD MAX chars (e.g. 你的未婚夫都不在乎 1.4s + 当面戴绿帽子的吗 0.4s => សូម្បីគូដណ្តឹងនាង + គេក្បត់មុខក៏មិនខ្វល់?).
 - Localize all English titles into natural Khmer (Miss=អ្នកនាង, Young Master=លោកប្រុស, Son-in-law=កូនប្រសា, Auntie=មីង, Old Lady=យាយចាស់, Grandma=យាយ, Grandpa=តា, Husband=ប្តី, Mom=ម៉ាក់, Dad=ប៉ា, Teacher=គ្រូ, CEO=លោកប្រធាន, Madam=លោកស្រី); keep greeting lists short.
 - ONE consistent original English name spelling per character from cast sheet; reuse exact names, titles & pronouns from PREVIOUS CONTEXT.
+- ${SOURCE_NAME_WINS_RULE.replace(/\n/g, '\n  ')}
 - Accurate natural spoken numbers/money/dates; viewer-friendly tone (harsh pronouns ONLY if original is clearly insult/argument).
 - 1 cue in = 1 cue out (never merge/split/drop/reorder; empty cues stay empty); output ONLY the Khmer line per cue (no notes, brackets, Chinese, leaked English, or Thai script).`;
   }
@@ -526,6 +533,7 @@ function buildCoreRulesChunkReminder(sourceLanguage = 'zh') {
 - Split sentence across cues = ONE speaker, ONE pronoun set; distribute Khmer proportional to cue durations, each cue within its HARD MAX chars (e.g. 你的未婚夫都不在乎 1.4s + 当面戴绿帽子的吗 0.4s => សូម្បីគូដណ្តឹងនាង + គេក្បត់មុខក៏មិនខ្វល់?).
 - Localize titles into Khmer, never Chinese/English/Pinyin: 小姐=អ្នកនាង, 少爷=លោកប្រុស, 姑爷=កូនប្រសា, 阿姨=មីង, 老太太=យាយចាស់, 老公=ប្តី, 姐=បងស្រី, 妈=ម៉ាក់, 爸=ប៉ា, 哥=បងប្រុស, 弟=ប្អូនប្រុស, 妹=ប្អូនស្រី, 奶奶=យាយ, 爷爷=តា, 老师=គ្រូ, 总裁=លោកប្រធាន, 夫人=លោកស្រី; short greeting lists (小姐少爷姑爷 => អ្នកនាង លោកប្រុស កូនប្រសា).
 - ONE consistent romanized name spelling per character from cast sheet (e.g. 林川 = Lin Chuan everywhere); reuse exact names, titles & pronouns from PREVIOUS CONTEXT; zero Chinese characters.
+- ${SOURCE_NAME_WINS_RULE.replace(/\n/g, '\n  ')}
 - Accurate natural spoken numbers/money/dates; viewer-friendly tone (harsh pronouns ONLY if original is clearly insult/argument).
 - 1 cue in = 1 cue out (never merge/split/drop/reorder; empty cues stay empty); output ONLY the Khmer line per cue (no notes, brackets, Chinese, leaked English, or Thai script).`;
 }

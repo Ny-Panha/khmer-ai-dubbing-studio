@@ -271,6 +271,26 @@ function isFlashLiteModel(modelId) {
 // Stage 6 Translation-Locked Cascade: strictly strong full Flash models only (ZERO flash-lite fallback)
 const TRANSLATION_CASCADE_MODELS = DUBBING_CASCADE_MODELS.filter((id) => !isFlashLiteModel(id));
 
+// Step 1 (Khmer script translation + repair) order: strong Flash models first in catalog order
+// (gemini-3.5-flash leads), Flash-Lite models LAST as fallback only when Flash models are in
+// cooldown / 429 / 503 / quota-exhausted. Other tasks (OCR/ASR, cast sheet, Stage 6) keep their own orders.
+const STEP1_TRANSLATION_CASCADE_MODELS = [
+  ...TRANSLATION_CASCADE_MODELS,
+  ...DUBBING_CASCADE_MODELS.filter((id) => isFlashLiteModel(id)),
+];
+
+/**
+ * Step 1 translation model order. A usable pinned/explicit model ("Use First") goes first;
+ * otherwise the default Flash-first / Lite-last order is returned.
+ */
+function orderStep1TranslationModels(preferredModel = null) {
+  const pref = String(preferredModel || '').trim();
+  if (pref && pref !== 'auto' && STEP1_TRANSLATION_CASCADE_MODELS.includes(pref)) {
+    return [pref, ...STEP1_TRANSLATION_CASCADE_MODELS.filter((id) => id !== pref)];
+  }
+  return [...STEP1_TRANSLATION_CASCADE_MODELS];
+}
+
 // Stage 3 Vision OCR keeps gemini-3.8-flash immediately after 3.5-flash-lite for proven OCR accuracy + compatibility
 const VISION_CASCADE_MODELS = [
   'gemini-3.5-flash-lite',
@@ -309,6 +329,8 @@ module.exports = {
   GEMINI_MODEL_CATALOG,
   DUBBING_CASCADE_MODELS,
   TRANSLATION_CASCADE_MODELS,
+  STEP1_TRANSLATION_CASCADE_MODELS,
+  orderStep1TranslationModels,
   VISION_CASCADE_MODELS,
   getModelCatalogEntry,
   isUsableDubbingModel,

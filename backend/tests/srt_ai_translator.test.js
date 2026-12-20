@@ -33,6 +33,20 @@ const {
   getAiCallerStateSnapshot,
 } = require('../services/srtTranslator/srtTranslatorAiCaller');
 const { GeminiQuotaTracker } = require('../services/geminiQuotaTracker');
+const { geminiQuotaTracker } = require('../services/geminiQuotaTracker');
+const {
+  DUBBING_CASCADE_MODELS,
+  TRANSLATION_CASCADE_MODELS,
+  VISION_CASCADE_MODELS,
+  STEP1_TRANSLATION_CASCADE_MODELS,
+  orderStep1TranslationModels,
+  isFlashLiteModel,
+} = require('../services/geminiModelCatalog');
+const {
+  STEP1_TRANSLATION_TASK,
+  resolveGeminiModelsForTask,
+} = require('../services/srtTranslator/srtTranslatorAiCaller');
+const { retranslateBatchDialogues } = require('../services/geminiService');
 
 const SAMPLE_ZH_SRT = [
   '1',
@@ -1681,4 +1695,261 @@ test('B-7b) 503/504/ETIMEDOUT/JSON-body error detection (1 attempt per model) an
   assert.ok(dailyEntry.retryAfterSec > 900 && dailyEntry.retryAfterSec >= 3600, `Expected daily cooldown > 900s, got ${dailyEntry.retryAfterSec}`);
   assert.equal(dailyEntry.isDaily, true);
   resetAiCallerState();
+});
+
+test('Step 1 model order is Flash-first / Lite-last; other tasks keep their order', () => {
+  const lite = STEP1_TRANSLATION_CASCADE_MODELS.filter(isFlashLiteModel);
+  const flash = STEP1_TRANSLATION_CASCADE_MODELS.filter((m) => !isFlashLiteModel(m));
+  assert.equal(STEP1_TRANSLATION_CASCADE_MODELS[0], 'gemini-3.5-flash', 'gemini-3.5-flash must lead Step 1');
+  assert.deepEqual(flash, TRANSLATION_CASCADE_MODELS, 'strong Flash models keep their existing catalog order');
+  assert.deepEqual(lite, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest']);
+  assert.deepEqual(
+    STEP1_TRANSLATION_CASCADE_MODELS.slice(-lite.length),
+    lite,
+    'every Flash-Lite model must sit after all strong Flash models'
+  );
+  assert.equal(STEP1_TRANSLATION_CASCADE_MODELS.length, DUBBING_CASCADE_MODELS.length);
+
+  // Other tasks unchanged: default dubbing cascade (OCR/ASR etc.) still starts with Lite, vision keeps its order,
+  // translation-only list (cast sheet / story profile) still has zero Lite models.
+  assert.equal(DUBBING_CASCADE_MODELS[0], 'gemini-3.5-flash-lite');
+  assert.deepEqual(VISION_CASCADE_MODELS.slice(0, 2), ['gemini-3.5-flash-lite', 'gemini-3.8-flash']);
+  assert.equal(TRANSLATION_CASCADE_MODELS.some(isFlashLiteModel), false);
+
+  // "Use First" pin goes first, everything else keeps Flash-first / Lite-last
+  const pinned = orderStep1TranslationModels('gemini-3.7-flash');
+  assert.equal(pinned[0], 'gemini-3.7-flash');
+  assert.deepEqual(pinned.slice(1), STEP1_TRANSLATION_CASCADE_MODELS.filter((m) => m !== 'gemini-3.7-flash'));
+  assert.deepEqual(orderStep1TranslationModels('auto'), STEP1_TRANSLATION_CASCADE_MODELS);
+  assert.deepEqual(orderStep1TranslationModels('not-a-model'), STEP1_TRANSLATION_CASCADE_MODELS);
+});
+
+test('resolveGeminiModelsForTask: Step 1 is Flash-first with Lite last, other tasks have no Lite', () => {
+  const prevPref = geminiQuotaTracker.settings.preferredModel;
+  geminiQuotaTracker.settings.preferredModel = 'auto';
+  try {
+    const step1 = resolveGeminiModelsForTask(STEP1_TRANSLATION_TASK, null);
+    assert.equal(step1[0], 'gemini-3.5-flash');
+    assert.deepEqual(step1, STEP1_TRANSLATION_CASCADE_MODELS);
+
+    const other = resolveGeminiModelsForTask(null, null);
+    assert.deepEqual(other, TRANSLATION_CASCADE_MODELS, 'non-Step-1 tasks keep the existing strong-Flash-only list');
+    assert.equal(other.some(isFlashLiteModel), false);
+
+    // UI "Use First" pin (tracker preferredModel) is honored for Step 1 only
+    geminiQuotaTracker.settings.preferredModel = 'gemini-3.6-flash';
+    assert.equal(resolveGeminiModelsForTask(STEP1_TRANSLATION_TASK, null)[0], 'gemini-3.6-flash');
+    assert.equal(resolveGeminiModelsForTask(null, null)[0], 'gemini-3.5-flash');
+    // explicit request model wins over the UI pin
+    assert.equal(resolveGeminiModelsForTask(STEP1_TRANSLATION_TASK, 'gemini-3.8-flash')[0], 'gemini-3.8-flash');
+  } finally {
+    geminiQuotaTracker.settings.preferredModel = prevPref;
+  }
+});
+
+test('Step 1 cascade: Flash serves first, Lite engages only when Flash models are in 429 cooldown', async () => {
+  resetAiCallerState();
+  const calls = [];
+  const healthy = {
+    models: {
+      async generateContent({ model }) {
+        calls.push(model);
+        return { text: JSON.stringify({ translations: { 1: 'ok' } }) };
+      },
+    },
+  };
+  const okRes = await callAiJsonWithCascade({
+    prompt: 'test',
+    task: STEP1_TRANSLATION_TASK,
+    mockPlan: [{ provider: 'gemini', client: healthy, models: [...STEP1_TRANSLATION_CASCADE_MODELS] }],
+  });
+  assert.equal(okRes.model, 'gemini-3.5-flash');
+  assert.deepEqual(calls, ['gemini-3.5-flash'], 'Lite models must never run while Flash is healthy');
+
+  resetAiCallerState();
+  const flashDownCalls = [];
+  const flashDown = {
+    models: {
+      async generateContent({ model }) {
+        flashDownCalls.push(model);
+        if (!isFlashLiteModel(model)) {
+          const err = new Error('429 RESOURCE_EXHAUSTED');
+          err.status = 429;
+          throw err;
+        }
+        return { text: JSON.stringify({ translations: { 1: 'ok' } }) };
+      },
+    },
+  };
+  const fallbackRes = await callAiJsonWithCascade({
+    prompt: 'test',
+    task: STEP1_TRANSLATION_TASK,
+    mockPlan: [{ provider: 'gemini', client: flashDown, models: [...STEP1_TRANSLATION_CASCADE_MODELS] }],
+  });
+  assert.equal(fallbackRes.model, 'gemini-3.5-flash-lite', 'Lite fallback must engage when every Flash model is 429');
+  const firstLiteIdx = flashDownCalls.findIndex(isFlashLiteModel);
+  assert.ok(firstLiteIdx > 0);
+  assert.equal(flashDownCalls.slice(0, firstLiteIdx).every((m) => !isFlashLiteModel(m)), true, 'all Flash models tried before the first Lite');
+  assert.deepEqual(flashDownCalls.slice(0, firstLiteIdx), TRANSLATION_CASCADE_MODELS);
+  const snap = getAiCallerStateSnapshot();
+  assert.ok(snap.modelCooldowns['gemini:gemini-3.5-flash'], 'Flash 429 is recorded in the shared cooldown map');
+  resetAiCallerState();
+});
+
+test('GeminiQuotaTracker.prioritizeAvailableModels liteLast promotes Lite only after strong Flash; default stays Lite-first', () => {
+  const k1 = 'AIzaSyStep1LiteLast_1111';
+  const k2 = 'AIzaSyStep1LiteLast_2222';
+  const t0 = Date.UTC(2026, 10, 10, 12, 0, 0);
+  const tracker = new GeminiQuotaTracker({ persistEnabled: false, now: t0 });
+  const list = [...STEP1_TRANSLATION_CASCADE_MODELS];
+
+  assert.deepEqual(
+    tracker.prioritizeAvailableModels(list, [k1, k2], t0, { liteLast: true }),
+    list,
+    'all ready: Flash first, Lite last'
+  );
+  const defaultOrder = tracker.prioritizeAvailableModels(list, [k1, k2], t0);
+  assert.equal(isFlashLiteModel(defaultOrder[0]), true, 'default behavior for other tasks is unchanged (Lite first)');
+
+  const pinned = tracker.prioritizeAvailableModels(list, [k1, k2], t0, { liteLast: true, pinnedModel: 'gemini-3.7-flash' });
+  assert.equal(pinned[0], 'gemini-3.7-flash');
+  assert.equal(isFlashLiteModel(pinned[pinned.length - 1]), true);
+
+  // Exhaust every strong Flash model on both keys: ready Lite models must move ahead of exhausted Flash.
+  for (const model of TRANSLATION_CASCADE_MODELS) {
+    for (const k of [k1, k2]) {
+      tracker.recordRateLimit(
+        k,
+        { status: 429, message: 'Quota exceeded for GenerateRequestsPerDayPerProjectPerModel-FreeTier' },
+        { model, now: t0 }
+      );
+    }
+  }
+  const exhausted = tracker.prioritizeAvailableModels(list, [k1, k2], t0 + 1000, { liteLast: true });
+  assert.deepEqual(
+    exhausted.slice(0, 3).sort(),
+    ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest'],
+    'Lite fallback engages when all Flash models are quota-exhausted'
+  );
+  assert.deepEqual(exhausted.slice(3).sort(), [...TRANSLATION_CASCADE_MODELS].sort());
+});
+
+test('retranslateBatchDialogues (batch Step 1) tries gemini-3.5-flash first and only falls to Lite after all Flash fail', async () => {
+  const prevPrioritize = geminiQuotaTracker.prioritizeAvailableModels;
+  const prevPref = geminiQuotaTracker.settings.preferredModel;
+  geminiQuotaTracker.prioritizeAvailableModels = (candidates) => candidates;
+  geminiQuotaTracker.settings.preferredModel = 'auto';
+  const cue = () => [{ id: 1, originalChineseText: '你和小川那么好', startSec: 0, endSec: 2 }];
+  const okText = JSON.stringify([{ id: 1, khmerText: 'អ្នកជាមួយ Xiao Chuan ល្អនឹងគ្នាណាស់' }]);
+  try {
+    const healthyModels = [];
+    const healthyClient = {
+      models: {
+        generateContent: async ({ model }) => {
+          healthyModels.push(model);
+          return { text: okText };
+        },
+      },
+    };
+    const updated = await retranslateBatchDialogues(cue(), null, { aiClient: healthyClient, timeoutMs: 2000 });
+    assert.deepEqual(healthyModels, ['gemini-3.5-flash'], 'first call must go to gemini-3.5-flash, never Lite');
+    assert.equal(updated[0].khmerText, 'អ្នកជាមួយ Xiao Chuan ល្អនឹងគ្នាណាស់');
+
+    const downModels = [];
+    const downClient = {
+      models: {
+        generateContent: async ({ model }) => {
+          downModels.push(model);
+          if (!isFlashLiteModel(model)) {
+            const err = new Error('models/' + model + ' not found');
+            err.status = 404;
+            throw err;
+          }
+          return { text: okText };
+        },
+      },
+    };
+    await retranslateBatchDialogues(cue(), null, { aiClient: downClient, timeoutMs: 2000 });
+    assert.deepEqual(downModels.slice(0, TRANSLATION_CASCADE_MODELS.length), TRANSLATION_CASCADE_MODELS);
+    assert.equal(downModels[TRANSLATION_CASCADE_MODELS.length], 'gemini-3.5-flash-lite', 'Lite engages only after every Flash model failed');
+    assert.equal(downModels.length, TRANSLATION_CASCADE_MODELS.length + 1);
+  } finally {
+    geminiQuotaTracker.prioritizeAvailableModels = prevPrioritize;
+    geminiQuotaTracker.settings.preferredModel = prevPref;
+  }
+});
+
+test('Step 1 prompts carry the SOURCE NAME WINS rule and the 小川 regression example (zh/en/mixed/chunk/repair)', () => {
+  for (const lang of ['zh', 'en', 'mixed']) {
+    const sys = getDubbingSystemInstruction(lang);
+    assert.match(sys, /SOURCE NAME WINS OVER CAST SHEET/, `${lang} system prompt`);
+    assert.match(sys, /name written in the source cue is the truth/i);
+    assert.match(sys, /NEVER substitute a different character's name/);
+    assert.ok(sys.includes('你和小川那么好'), `${lang} regression source line`);
+    assert.ok(sys.includes('អ្នកជាមួយ Xiao Chuan ល្អនឹងគ្នាណាស់'), `${lang} regression output`);
+    assert.ok(sys.includes('អូនជាមួយ Lin Chuan'), `${lang} must show the BAD example`);
+    assert.match(sys, /romanize it consistently and keep that exact spelling/);
+  }
+  const profile = { castVoiceSheet: [{ sourceName: '林川', displayName: 'Lin Chuan', gender: 'male' }] };
+  for (const lang of ['zh', 'en']) {
+    const chunk = buildChunkTranslatePrompt({
+      storyProfile: profile,
+      items: [{ index: 1, durationSec: 1.5, srcText: '你和小川那么好' }],
+      sourceLanguage: lang,
+    });
+    assert.match(chunk, /SOURCE NAME WINS OVER CAST SHEET/, `${lang} chunk prompt`);
+    assert.ok(chunk.includes('Xiao Chuan'));
+    const repair = buildRepairCuesPrompt({
+      storyProfile: profile,
+      repairItems: [{ index: 1, durationSec: 1.5, srcText: '你和小川那么好', oldKm: 'អូនជាមួយ Lin Chuan', reasons: ['CAST_NAME_MISMATCH'] }],
+      sourceLanguage: lang,
+    });
+    assert.match(repair, /SOURCE NAME WINS OVER CAST SHEET/, `${lang} repair prompt`);
+    assert.ok(repair.includes('Xiao Chuan'));
+  }
+});
+
+test('verifyTranslatedCues flags a different cast name (小川 source + Lin Chuan output) and passes Xiao Chuan', () => {
+  const storyProfile = {
+    castVoiceSheet: [
+      { sourceName: '林川', displayName: 'Lin Chuan', zhName: '林川', pinyinName: 'Lin Chuan', gender: 'male' },
+      { sourceName: '小川', displayName: 'Xiao Chuan', zhName: '小川', pinyinName: 'Xiao Chuan', gender: 'male' },
+    ],
+    lockedGlossary: [],
+  };
+  const srcCues = [{ index: 1, text: '你和小川那么好', durationSec: 2.0, timing: '00:00:00,000 --> 00:00:02,000' }];
+
+  const bad = verifyTranslatedCues(srcCues, { 1: 'អូនជាមួយ Lin Chuan ល្អនឹងគ្នាខ្លាំងណាស់' }, { sourceLanguage: 'zh', storyProfile });
+  assert.equal(bad.passed, false);
+  const mismatch = bad.errors.find((e) => e.code === 'CAST_NAME_MISMATCH');
+  assert.ok(mismatch, 'CAST_NAME_MISMATCH error expected');
+  assert.equal(mismatch.cue, 1);
+  assert.match(mismatch.detail, /Xiao Chuan/);
+  assert.match(mismatch.detail, /Lin Chuan/);
+  assert.deepEqual(bad.failedCueIndices, [1], 'flagged cue is queued for auto-repair');
+
+  const good = verifyTranslatedCues(srcCues, { 1: 'អ្នកជាមួយ Xiao Chuan ល្អនឹងគ្នាណាស់' }, { sourceLanguage: 'zh', storyProfile });
+  assert.equal(good.errors.some((e) => e.code === 'CAST_NAME_MISMATCH'), false);
+  assert.equal(good.passed, true, JSON.stringify(good.errors));
+
+  // Conservative: 林川 in source + Lin Chuan in output is correct
+  const lin = verifyTranslatedCues(
+    [{ index: 1, text: '林川你来了', durationSec: 2.0, timing: '00:00:00,000 --> 00:00:02,000' }],
+    { 1: 'Lin Chuan អ្នកមកហើយ' },
+    { sourceLanguage: 'zh', storyProfile }
+  );
+  assert.equal(lin.errors.some((e) => e.code === 'CAST_NAME_MISMATCH'), false);
+
+  // Conservative: source has no cast name => never flagged, even if output uses another cast name
+  const noName = verifyTranslatedCues(
+    [{ index: 1, text: '你来了', durationSec: 2.0, timing: '00:00:00,000 --> 00:00:02,000' }],
+    { 1: 'Lin Chuan អ្នកមកហើយ' },
+    { sourceLanguage: 'zh', storyProfile }
+  );
+  assert.equal(noName.errors.some((e) => e.code === 'CAST_NAME_MISMATCH'), false);
+
+  // Conservative: source name 小川 is NOT in the cast list => no flag (only both-in-cast-list mismatches are flagged)
+  const onlyLin = { castVoiceSheet: [{ sourceName: '林川', displayName: 'Lin Chuan', zhName: '林川', pinyinName: 'Lin Chuan' }] };
+  const notInCast = verifyTranslatedCues(srcCues, { 1: 'អ្នកជាមួយ Lin Chuan ល្អនឹងគ្នាណាស់' }, { sourceLanguage: 'zh', storyProfile: onlyLin });
+  assert.equal(notInCast.errors.some((e) => e.code === 'CAST_NAME_MISMATCH'), false);
 });

@@ -18,7 +18,10 @@ const {
   createSmartGenAIClient,
   isModelOverloadOrUnavailable,
 } = require('../geminiKeyManager');
-const { TRANSLATION_CASCADE_MODELS } = require('../geminiModelCatalog');
+const { TRANSLATION_CASCADE_MODELS, STEP1_TRANSLATION_CASCADE_MODELS, isFlashLiteModel } = require('../geminiModelCatalog');
+const { geminiQuotaTracker } = require('../geminiQuotaTracker');
+
+const STEP1_TRANSLATION_TASK = 'step1_translation';
 
 const QUOTA_DAILY_EXHAUSTED_CODE = 'QUOTA_DAILY_EXHAUSTED';
 const DEFAULT_MAX_QUOTA_WAIT_ROUNDS = 12;
@@ -121,7 +124,31 @@ function parseStrictJsonResponse(rawText = '') {
   }
 }
 
-function buildProviderPlan({ provider = 'auto', modelName = null, apiKey = null }) {
+/**
+ * Gemini model list for a task. Step 1 translation/repair ('step1_translation'): strong Flash first,
+ * Flash-Lite LAST as fallback only. A requested model or the UI "Use First" pin (tracker
+ * preferredModel) goes first. Every other task (e.g. story profile / cast sheet) keeps the
+ * strong-Flash-only list with no Lite fallback.
+ */
+function resolveGeminiModelsForTask(task, requestedModel = null) {
+  const requested = String(requestedModel || '').trim();
+  const hasRequested = Boolean(requested) && requested !== 'auto' && !/^gpt-|^o[134]/i.test(requested);
+  if (task !== STEP1_TRANSLATION_TASK) {
+    return hasRequested
+      ? [requested, ...TRANSLATION_CASCADE_MODELS.filter((m) => m !== requested)]
+      : [...TRANSLATION_CASCADE_MODELS];
+  }
+  let pinned = hasRequested ? requested : null;
+  if (!pinned) {
+    const uiPin = String(geminiQuotaTracker.getSettings?.()?.preferredModel || '').trim();
+    if (uiPin && uiPin !== 'auto' && STEP1_TRANSLATION_CASCADE_MODELS.includes(uiPin)) pinned = uiPin;
+  }
+  return pinned
+    ? [pinned, ...STEP1_TRANSLATION_CASCADE_MODELS.filter((m) => m !== pinned)]
+    : [...STEP1_TRANSLATION_CASCADE_MODELS];
+}
+
+function buildProviderPlan({ provider = 'auto', modelName = null, apiKey = null, task = null }) {
   const norm = String(provider || 'auto').trim().toLowerCase();
   const openaiKeys = extractAllOpenAIKeys(norm === 'openai' ? apiKey : null);
   const geminiKeys = extractAllGeminiKeys(norm === 'gemini' ? apiKey : null);
@@ -137,10 +164,7 @@ function buildProviderPlan({ provider = 'auto', modelName = null, apiKey = null 
   };
   const pushGemini = () => {
     if (geminiKeys.length === 0) return;
-    const requested = String(modelName || '').trim();
-    const models = requested && requested !== 'auto' && !/^gpt-|^o[134]/i.test(requested)
-      ? [requested, ...TRANSLATION_CASCADE_MODELS.filter((m) => m !== requested)]
-      : [...TRANSLATION_CASCADE_MODELS];
+    const models = resolveGeminiModelsForTask(task, modelName);
     plan.push({
       provider: 'gemini',
       client: createSmartGenAIClient(norm === 'gemini' ? apiKey : null),
@@ -251,10 +275,12 @@ function extractCooldownSec(err) {
   return isOverloadOrTimeoutStatus(err) ? DEFAULT_OVERLOAD_COOLDOWN_SEC : DEFAULT_RPM_COOLDOWN_SEC;
 }
 
-function orderModelsWithMemory(provider, models) {
+function orderModelsWithMemory(provider, models, { demoteLiteMemory = false } = {}) {
   const list = Array.isArray(models) ? [...models] : [];
   const lastGood = lastGoodModelByProvider.get(provider);
-  if (lastGood && list.includes(lastGood)) {
+  // Step 1: a Flash-Lite model that served as fallback must not stay sticky above strong Flash models.
+  const skipLitePromotion = demoteLiteMemory && isFlashLiteModel(lastGood) && list.some((m) => !isFlashLiteModel(m));
+  if (lastGood && !skipLitePromotion && list.includes(lastGood)) {
     return [lastGood, ...list.filter((m) => m !== lastGood)];
   }
   return list;
@@ -386,6 +412,7 @@ async function callAiJsonWithCascade({
   mockClient = null,
   mockPlan = null,
   quotaWaitConfig = null,
+  task = null,
 }) {
   if (mockClient && !mockPlan) {
     const response = await mockClient.models.generateContent({
@@ -404,7 +431,7 @@ async function callAiJsonWithCascade({
 
   const plan = Array.isArray(mockPlan) && mockPlan.length > 0
     ? mockPlan
-    : buildProviderPlan({ provider, modelName, apiKey });
+    : buildProviderPlan({ provider, modelName, apiKey, task });
   if (plan.length === 0) {
     const err = new Error('មិនមាន Gemini ឬ OpenAI API Key ទេ — សូមដាក់ GEMINI_API_KEY ឬ OPENAI_API_KEY ក្នុង backend/.env');
     err.status = 400;
@@ -445,7 +472,9 @@ async function callAiJsonWithCascade({
     let earliestRecoverableUntil = Infinity;
 
     for (const entry of plan) {
-      const orderedModels = orderModelsWithMemory(entry.provider, entry.models);
+      const orderedModels = orderModelsWithMemory(entry.provider, entry.models, {
+        demoteLiteMemory: task === STEP1_TRANSLATION_TASK,
+      });
       for (const model of orderedModels) {
         totalModelsInPlan++;
         const modelKey = `${entry.provider}:${model}`;
@@ -553,6 +582,8 @@ async function callAiJsonWithCascade({
 
 module.exports = {
   QUOTA_DAILY_EXHAUSTED_CODE,
+  STEP1_TRANSLATION_TASK,
+  resolveGeminiModelsForTask,
   getProviderAvailability,
   parseStrictJsonResponse,
   callAiJsonWithCascade,

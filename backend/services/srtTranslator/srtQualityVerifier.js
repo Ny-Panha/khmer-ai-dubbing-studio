@@ -249,6 +249,77 @@ function extractAllowedNamesFromProfile(storyProfile = null) {
   return names;
 }
 
+/**
+ * Builds a cast-name index from the story profile cast sheet: Chinese (Hanzi) source names and
+ * the Latin romanizations that belong to each character. Only entries that carry BOTH a Hanzi
+ * name (>= 2 chars) and a usable Latin name take part in the deterministic mismatch check.
+ */
+function buildCastNameIndex(storyProfile = null) {
+  const entries = [];
+  const sheet = Array.isArray(storyProfile?.castVoiceSheet) ? storyProfile.castVoiceSheet : [];
+  for (const c of sheet) {
+    if (!c || typeof c !== 'object') continue;
+    const hanziNames = new Set();
+    const latinNames = new Map();
+    for (const v of [c.sourceName, c.zhName]) {
+      const s = String(v || '').trim();
+      if (s && HANZI_RE.test(s) && (s.match(HANZI_GLOBAL_RE) || []).length >= 2) hanziNames.add(s);
+    }
+    for (const v of [c.displayName, c.pinyinName]) {
+      const s = String(v || '').replace(/\s+/g, ' ').trim();
+      if (!s || HANZI_RE.test(s) || !/^[A-Za-z][A-Za-z' -]*$/.test(s)) continue;
+      if (s.replace(/[^A-Za-z]/g, '').length < 3) continue;
+      if (!s.includes(' ') && ENGLISH_COMMON_NON_NAME_WORDS.has(s.toLowerCase())) continue;
+      latinNames.set(s.toLowerCase(), s);
+    }
+    if (hanziNames.size > 0 && latinNames.size > 0) {
+      entries.push({ hanziNames: [...hanziNames], latinNames: [...latinNames.values()] });
+    }
+  }
+  return entries;
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function textHasLatinName(text, name) {
+  const pattern = escapeRegExp(name).replace(/ /g, '\\s+');
+  return new RegExp(`(?<![A-Za-z])${pattern}(?![A-Za-z])`, 'i').test(text);
+}
+
+/**
+ * Deterministic, conservative check: the source cue names cast character A in Chinese, but the
+ * Khmer output uses the Latin name of a DIFFERENT cast character B (whose Chinese name is not in
+ * the source cue) and never uses A's own name. Returns an error object or null.
+ */
+function findCastNameMismatch(castIndex, srcText, khmerText, expectedNum) {
+  if (!Array.isArray(castIndex) || castIndex.length < 2) return null;
+  const src = String(srcText || '');
+  const km = String(khmerText || '');
+  if (!src || !km || !HANZI_RE.test(src) || !/[A-Za-z]/.test(km)) return null;
+
+  const inSource = castIndex.filter((e) => e.hanziNames.some((h) => src.includes(h)));
+  if (inSource.length === 0) return null;
+
+  for (const wanted of inSource) {
+    if (wanted.latinNames.some((n) => textHasLatinName(km, n))) continue;
+    for (const other of castIndex) {
+      if (other === wanted || inSource.includes(other)) continue;
+      const sameName = other.latinNames.some((n) => wanted.latinNames.some((w) => w.toLowerCase() === n.toLowerCase()));
+      if (sameName) continue;
+      const used = other.latinNames.find((n) => textHasLatinName(km, n));
+      if (!used) continue;
+      return {
+        cue: expectedNum,
+        code: 'CAST_NAME_MISMATCH',
+        detail: `Source names ${wanted.hanziNames.find((h) => src.includes(h))} => "${wanted.latinNames[0]}" but output uses a different character's name "${used}". The name written in the source cue wins: romanize it as "${wanted.latinNames[0]}" and never substitute another cast name.`,
+      };
+    }
+  }
+  return null;
+}
+
 function extractCapitalizedSourceNames(srcText = '') {
   const names = [];
   const matches = String(srcText || '').match(/\b[A-Z][a-z]{1,20}\b/g) || [];
@@ -368,6 +439,7 @@ function verifyTranslatedCues(srcCues = [], kmByIndex = {}, options = {}) {
     ...extractAllowedNamesFromProfile(options.storyProfile),
   ];
   const verifyContext = { sourceLanguage, allowedNames, genre };
+  const castIndex = buildCastNameIndex(options.storyProfile);
 
   for (let i = 0; i < srcCues.length; i++) {
     const src = srcCues[i];
@@ -375,6 +447,8 @@ function verifyTranslatedCues(srcCues = [], kmByIndex = {}, options = {}) {
     const text = String(kmByIndex[expectedNum] ?? kmByIndex[String(expectedNum)] ?? '').trim();
 
     const cueErrs = checkSingleCueErrors(text, src.text || '', expectedNum, { ...verifyContext, durationSec: src.durationSec });
+    const castMismatch = findCastNameMismatch(castIndex, src.text || '', text, expectedNum);
+    if (castMismatch) cueErrs.push(castMismatch);
     if (cueErrs.length > 0) {
       errors.push(...cueErrs);
       failedCueIndices.add(expectedNum);
@@ -458,6 +532,8 @@ module.exports = {
   detectSourceLanguage,
   normalizeSourceLanguageOverride,
   extractAllowedNamesFromProfile,
+  buildCastNameIndex,
+  findCastNameMismatch,
   sanitizeKhmerCueForTts,
   verifyTranslatedCues,
   buildKhmerSrtText,
