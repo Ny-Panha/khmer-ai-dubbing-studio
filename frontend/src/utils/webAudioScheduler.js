@@ -1416,12 +1416,16 @@ export class WebAudioScheduler {
       sourceNode.connect(gainNode);
       const effectChain = this.routeSegmentGainNode(gainNode, ctx, useRealtimeReverb, effectConfig);
 
+      const safeBaseOffset = (Number.isFinite(audioBuffer.duration) && audioBuffer.duration > 0.2 && baseOffset >= audioBuffer.duration)
+        ? 0
+        : Math.max(0, Number.isFinite(baseOffset) ? baseOffset : 0);
+
       const timeDelta = segStart - timelineNow;
       if (timeDelta > 0) {
         const startAtCtx = ctx.currentTime + (timeDelta / effectiveRate);
-        const durationLimit = Math.min(audioBuffer.duration - baseOffset, (playbackEnd - segStart) * segmentRate);
+        const durationLimit = Math.min(audioBuffer.duration - safeBaseOffset, (playbackEnd - segStart) * segmentRate);
         if (durationLimit > 0.02) {
-          sourceNode.start(startAtCtx, baseOffset, durationLimit);
+          sourceNode.start(startAtCtx, safeBaseOffset, durationLimit);
           this.scheduledNodes.set(segKey, {
             sourceNode,
             gainNode,
@@ -1443,7 +1447,7 @@ export class WebAudioScheduler {
         }
       } else {
         const elapsedSec = timelineNow - segStart;
-        const playOffset = baseOffset + elapsedSec * segmentRate;
+        const playOffset = safeBaseOffset + elapsedSec * segmentRate;
         const remainingSec = Math.min(audioBuffer.duration - playOffset, (playbackEnd - timelineNow) * segmentRate);
         if (playOffset < audioBuffer.duration && remainingSec > 0.02) {
           sourceNode.start(ctx.currentTime, playOffset, remainingSec);
@@ -1582,8 +1586,18 @@ export class WebAudioScheduler {
         const useRealtimeReverb = shouldApplyRealtimeInnerThoughtReverb(seg, sUrl);
         const effectSignature = buildSegmentEffectSignature(seg, sUrl);
         const cachedEntry = sUrl ? this.lruCache.get(sUrl) : null;
-        const leadSkipSec = (cachedEntry && rawOffset === 0 && !seg.userTrimmed) ? (cachedEntry.leadSkipSec || 0) : 0;
-        const baseOffset = rawOffset + leadSkipSec;
+        const offsetGuardDur = (cachedEntry?.buffer && Number.isFinite(cachedEntry.buffer.duration) && cachedEntry.buffer.duration > 0.2)
+          ? cachedEntry.buffer.duration
+          : ((typeof seg.audioFileDurationSec === 'number' && Number.isFinite(seg.audioFileDurationSec) && seg.audioFileDurationSec > 0.2)
+            ? seg.audioFileDurationSec
+            : ((typeof seg.originalAudioDuration === 'number' && Number.isFinite(seg.originalAudioDuration) && seg.originalAudioDuration > 0.2)
+              ? seg.originalAudioDuration
+              : ((typeof seg.rawAudioDur === 'number' && Number.isFinite(seg.rawAudioDur) && seg.rawAudioDur > 0.2)
+                ? seg.rawAudioDur
+                : (sTrimmed && rawOffset > 0 ? (rawOffset + rawDur * segmentRate) : rawDur * segmentRate))));
+        const guardedOffset = (offsetGuardDur > 0 && rawOffset >= offsetGuardDur) ? 0 : Math.max(0, rawOffset);
+        const leadSkipSec = (cachedEntry && guardedOffset === 0 && !seg.userTrimmed) ? (cachedEntry.leadSkipSec || 0) : 0;
+        const baseOffset = guardedOffset + leadSkipSec;
         const nextSpokenSegStart = nextSpokenStartMap.get(seg) ?? null;
 
         const {

@@ -492,4 +492,153 @@ test('usePlayerAudioSync.js wires isolated pool, Blob cache pump, and cleanup li
   assert.ok(hookSrc.includes('hasSegmentAudioReachedEnd'));
   assert.ok(hookSrc.includes('initiateSegmentAudioPlay'));
   assert.ok(hookSrc.includes('segmentBlobCacheRef.current?.destroy()'));
+  assert.ok(hookSrc.includes('previousUrlStillReferenced'));
+  assert.ok(hookSrc.includes('isSegmentPlaybackWindowActive(liveTlNow, segStart, effectiveSegEnd, 0.06)'));
+  assert.ok(hookSrc.includes('const pastClipHead = (expectedOffset - baseStartOffset) > 0.15'));
+  assert.ok(hookSrc.includes('Math.abs((audio.currentTime || 0) - expectedOffset) <= 0.25'));
+  assert.ok(hookSrc.includes('setNarrationAudioSource({ key: narrationSourceKey, src: mediaUrl })'));
+
+  const clipOpsPath = path.resolve(__dirname, '../hooks/useClipOperations.js');
+  const clipOpsSrc = fs.readFileSync(clipOpsPath, 'utf8');
+  const splitStart = clipOpsSrc.indexOf('const handleSplitClip');
+  const splitEnd = clipOpsSrc.indexOf('const handleAutoSplitVideo');
+  const splitBlock = clipOpsSrc.slice(splitStart, splitEnd);
+  assert.ok(splitBlock.includes('suppressNextBackendSync'));
+  assert.ok(splitBlock.includes('saveTimelineOperationToLocalStorage'));
+  assert.ok(splitBlock.includes('recordPendingTimelinePersist'));
+  assert.ok(splitBlock.includes('flushPendingPersist'));
+});
+
+test('hasSegmentAudioReachedEnd uses elapsed time inside clip (not raw audioOffset) to avoid premature EOF/limit kill on split right-half', () => {
+  const eofPooledAudio = {
+    ended: true,
+    seeking: false,
+    readyState: 4,
+    duration: 3.4,
+    currentTime: 3.4,
+    error: null,
+  };
+
+  // Split right-half starting at audioOffset = 2.0s, elapsed = 0s -> expectedOffset = 2.0s
+  // Must NOT be prematurely killed even when pooled <audio> is still sitting at EOF from prior play.
+  const atClipHead = hasSegmentAudioReachedEnd({
+    audio: eofPooledAudio,
+    expectedOffset: 2.0,
+    baseStartOffset: 2.0,
+    segAudioEndLimit: 3.4,
+    timelineNow: 28.6,
+    effectiveSegEnd: 30.0,
+    boundEnd: 30.0,
+    awaitingInitialSeek: false,
+  });
+  assert.deepEqual(atClipHead, { ended: false, reason: null });
+
+  // Once elapsed inside clip exceeds 0.15s (expectedOffset = 2.2s, baseStartOffset = 2.0s),
+  // hitting segAudioEndLimit or EOF properly ends playback.
+  const atSegmentLimit = hasSegmentAudioReachedEnd({
+    audio: {
+      ended: false,
+      seeking: false,
+      readyState: 4,
+      duration: 3.4,
+      currentTime: 3.39,
+      error: null,
+    },
+    expectedOffset: 2.2,
+    baseStartOffset: 2.0,
+    segAudioEndLimit: 3.4,
+    timelineNow: 28.8,
+    effectiveSegEnd: 30.0,
+    boundEnd: 30.0,
+    awaitingInitialSeek: false,
+  });
+  assert.deepEqual(atSegmentLimit, { ended: true, reason: 'segment_limit' });
+
+  const atAudioEof = hasSegmentAudioReachedEnd({
+    audio: eofPooledAudio,
+    expectedOffset: 2.2,
+    baseStartOffset: 2.0,
+    segAudioEndLimit: null,
+    timelineNow: 28.8,
+    effectiveSegEnd: 30.0,
+    boundEnd: null,
+    awaitingInitialSeek: false,
+  });
+  assert.deepEqual(atAudioEof, { ended: true, reason: 'audio_eof' });
+});
+
+test('WebAudioScheduler preserves valid split right-half offset and guards overshot offset against real buffer duration', async () => {
+  const { ctx, startedNodes } = createMockWebAudioContext({ initialTime: 20.0 });
+  const scheduler = new WebAudioScheduler();
+  scheduler.ctx = ctx;
+  scheduler.masterGain = ctx.createGain();
+  scheduler.masterGain.connect(ctx.destination);
+  scheduler.isSupported = () => true;
+
+  const buffer34 = {
+    duration: 3.4,
+    numberOfChannels: 1,
+    sampleRate: 44100,
+    getChannelData: () => new Float32Array(4410),
+  };
+  scheduler.lruCache.set('/uploads/split_clip.mp3', buffer34, 0);
+
+  // Case 1: Valid uneven right-half split (audioOffset 2.0 > slice dur 1.4, buffer duration 3.4)
+  scheduler.syncAtTimelineTime({
+    timelineNow: 28.6,
+    playbackRate: 1.0,
+    khmerVolume: 1.0,
+    isKhmerMuted: false,
+    segments: [
+      {
+        id: 12,
+        _uid: 'split_right',
+        audioUrl: '/uploads/split_clip.mp3',
+        audioStartSec: 28.6,
+        audioEndSec: 30.0,
+        audioDurationSec: 1.4,
+        finalAudioDuration: 1.4,
+        audioFileDurationSec: 3.4,
+        audioOffset: 2.0,
+        audioTrimmed: true,
+        userTrimmed: true,
+        audioGenerated: true,
+      },
+    ],
+  });
+
+  assert.equal(startedNodes.length, 1, 'Valid split right-half must schedule');
+  assert.ok(Math.abs(startedNodes[0].offset - 2.0) < 0.02, `Expected offset ~2.0s, got ${startedNodes[0].offset}`);
+  assert.ok(Math.abs(startedNodes[0].duration - 1.4) < 0.05, `Expected duration ~1.4s, got ${startedNodes[0].duration}`);
+
+  // Case 2: Overshot/stale audioOffset >= buffer.duration (4.2 >= 3.4) resets to 0 instead of silently skipping
+  scheduler.stopAll();
+  const beforeOvershot = startedNodes.length;
+  scheduler.syncAtTimelineTime({
+    timelineNow: 30.0,
+    playbackRate: 1.0,
+    khmerVolume: 1.0,
+    isKhmerMuted: false,
+    segments: [
+      {
+        id: 13,
+        _uid: 'overshot_clip',
+        audioUrl: '/uploads/split_clip.mp3',
+        audioStartSec: 30.0,
+        audioEndSec: 31.2,
+        audioDurationSec: 1.2,
+        finalAudioDuration: 1.2,
+        audioFileDurationSec: 3.4,
+        audioOffset: 4.2,
+        audioTrimmed: true,
+        userTrimmed: true,
+        audioGenerated: true,
+      },
+    ],
+  });
+
+  assert.equal(startedNodes.length, beforeOvershot + 1, 'Overshot offset must fall back to 0 and still schedule');
+  assert.ok(Math.abs(startedNodes[beforeOvershot].offset - 0) < 0.02, `Expected guarded offset 0s, got ${startedNodes[beforeOvershot].offset}`);
+
+  scheduler.destroy();
 });

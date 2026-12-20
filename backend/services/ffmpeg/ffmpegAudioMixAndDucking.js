@@ -938,10 +938,33 @@ function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.40, bgNormalVolume
   }
 
   const rawIntervals = segments.map((seg) => {
-    const startSec = Number(seg.startSeconds ?? seg.startSec ?? seg.audioStartSec ?? parseTimeToSec(seg.start, 0));
-    const duration = Number(
-      seg.audioDuration ?? seg.duration ?? seg.audioDurationSec ?? (seg.endSeconds ? seg.endSeconds - startSec : 2.5)
-    );
+    const startSec = resolveSegmentStartSec(seg, 0);
+    const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
+    let duration = null;
+    if (
+      isTrimmed &&
+      typeof seg.audioEndSec === "number" &&
+      Number.isFinite(seg.audioEndSec) &&
+      typeof seg.audioStartSec === "number" &&
+      Number.isFinite(seg.audioStartSec) &&
+      seg.audioEndSec > seg.audioStartSec
+    ) {
+      duration = Math.max(0.1, roundSec3(seg.audioEndSec - seg.audioStartSec));
+    } else {
+      const candidate = Number(
+        seg.finalAudioDuration ??
+          seg.audioDurationSec ??
+          seg.audioDuration ??
+          seg.duration ??
+          (typeof seg.audioEndSec === "number" && seg.audioEndSec > startSec
+            ? seg.audioEndSec - startSec
+            : undefined) ??
+          (typeof seg.endSeconds === "number" && seg.endSeconds > startSec
+            ? seg.endSeconds - startSec
+            : 2.5)
+      );
+      duration = Number.isFinite(candidate) && candidate > 0 ? candidate : 2.5;
+    }
     return {
       start: Math.max(0, startSec - 0.1),
       end: startSec + duration + 0.1,
@@ -1518,7 +1541,12 @@ function buildSegmentMixFilterChain(seg, nextOverlap = null, startMs = 0, prevOv
   const dur = (boundDur !== null && (!rawDur || rawDur > boundDur))
     ? boundDur
     : rawDur;
-  const audioOffset = (dur && rawOffset >= dur) ? 0 : Math.max(0, rawOffset);
+  const sourceFileDur = (Number.isFinite(Number(seg._probedFileDur)) && Number(seg._probedFileDur) > 0.05)
+    ? Number(seg._probedFileDur)
+    : ((Number.isFinite(Number(seg.audioFileDurationSec)) && Number(seg.audioFileDurationSec) > 0.05)
+      ? Number(seg.audioFileDurationSec)
+      : null);
+  const audioOffset = (sourceFileDur !== null && rawOffset >= sourceFileDur) ? 0 : Math.max(0, rawOffset);
   const delayMs = Number.isFinite(Number(startMs)) ? Math.max(0, Math.round(Number(startMs))) : 0;
 
   const filters = [];
@@ -1665,22 +1693,29 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
       const startMs = Number.isFinite(secVal) ? Math.max(0, Math.round(secVal * 1000)) : 0;
       const seg0 = validSegs[0];
       const rawOffset = Number.isFinite(seg0.audioOffset) ? seg0.audioOffset : 0;
+      const isTrimmed0 = Boolean(seg0.audioTrimmed || seg0.userTrimmed);
       let dur = Number.isFinite(seg0.audioDurationSec) && seg0.audioDurationSec > 0
         ? seg0.audioDurationSec
         : (Number.isFinite(seg0.durSec) && seg0.durSec > 0 ? seg0.durSec : null);
-      if (seg0.audioTrimmed && typeof seg0.audioEndSec === "number" && typeof seg0.audioStartSec === "number" && seg0.audioEndSec > seg0.audioStartSec) {
+      if (isTrimmed0 && typeof seg0.audioEndSec === "number" && typeof seg0.audioStartSec === "number" && seg0.audioEndSec > seg0.audioStartSec) {
         dur = Math.max(0.1, parseFloat((seg0.audioEndSec - seg0.audioStartSec).toFixed(3)));
       }
       const relSpeed0 = resolveSegmentRelativeAtempoFactor(seg0);
       const boundEnd0 = resolveSegmentTimelineEndBoundSec(seg0, secVal);
       const boundDur0 = boundEnd0 !== null ? roundSec3(Math.max(0.05, boundEnd0 - secVal)) : null;
       let probedNaturalDur0 = resolveSegmentUnclampedDurationSec(seg0);
-      if (boundDur0 !== null && !seg0.audioTrimmed && validSegs[0].audioPath) {
+      let realFileDur0 = (Number.isFinite(Number(seg0.audioFileDurationSec)) && Number(seg0.audioFileDurationSec) > 0.05)
+        ? Number(seg0.audioFileDurationSec)
+        : null;
+      if (((boundDur0 !== null && !isTrimmed0) || rawOffset > 0) && validSegs[0].audioPath) {
         try {
-          const realFileDur0 = await getFastAudioDuration(validSegs[0].audioPath);
-          if (Number.isFinite(realFileDur0) && realFileDur0 > 0.05) {
-            const effOff0 = (rawOffset >= realFileDur0) ? 0 : Math.max(0, rawOffset);
-            probedNaturalDur0 = roundSec3(Math.max(0.05, (realFileDur0 - effOff0) / relSpeed0));
+          const probedDur0 = await getFastAudioDuration(validSegs[0].audioPath);
+          if (Number.isFinite(probedDur0) && probedDur0 > 0.05) {
+            realFileDur0 = probedDur0;
+            if (!isTrimmed0) {
+              const effOff0 = (rawOffset >= probedDur0) ? 0 : Math.max(0, rawOffset);
+              probedNaturalDur0 = roundSec3(Math.max(0.05, (probedDur0 - effOff0) / relSpeed0));
+            }
           }
         } catch (_) {}
       }
@@ -1692,7 +1727,7 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
       if (boundDur0 !== null && (!dur || dur > boundDur0)) {
         dur = boundDur0;
       }
-      const audioOffset = (dur && rawOffset >= dur) ? 0 : Math.max(0, rawOffset);
+      const audioOffset = (realFileDur0 !== null && rawOffset >= realFileDur0) ? 0 : Math.max(0, rawOffset);
       const filters = [TTS_AUDIO_NORMALIZE_FILTER, KHMER_VOICE_LEVELING_FILTER];
       if (dur > 0 && (seg0.audioTrimmed || seg0.userTrimmed || audioOffset > 0 || isImplicitEndClamped0)) {
         const sourceDur0 = Math.abs(relSpeed0 - 1.0) > 0.005 ? roundSec3(dur * relSpeed0) : dur;
@@ -1782,7 +1817,7 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
         const secVal = seg.startSec;
         const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
         let dur = null;
-        if (seg.audioTrimmed && typeof seg.audioEndSec === "number" && typeof seg.audioStartSec === "number" && seg.audioEndSec > seg.audioStartSec) {
+        if (isTrimmed && typeof seg.audioEndSec === "number" && typeof seg.audioStartSec === "number" && seg.audioEndSec > seg.audioStartSec) {
           dur = Math.max(0.1, parseFloat((seg.audioEndSec - seg.audioStartSec).toFixed(3)));
         } else if (typeof seg.finalAudioDuration === "number" && Number.isFinite(seg.finalAudioDuration) && seg.finalAudioDuration > 0) {
           dur = seg.finalAudioDuration;
@@ -1817,7 +1852,13 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
       const probeIndices = new Set();
       for (let i = 0; i < byStart.length; i++) {
         const cur = byStart[i];
-        if (cur.item._isTrimmed) continue;
+        if (cur.item._isTrimmed) {
+          const rawOff = Number(cur.item.audioOffset);
+          if (Number.isFinite(rawOff) && rawOff > 0) {
+            probeIndices.add(cur.idx);
+          }
+          continue;
+        }
         if (!cur.item._hasMetaDur || cur.item._boundEnd !== null) {
           probeIndices.add(cur.idx);
         }
@@ -1841,12 +1882,15 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
           try {
             const probed = await getFastAudioDuration(livePath);
             if (Number.isFinite(probed) && probed > 0.05) {
-              const rawOffset = typeof item.audioOffset === "number" && !isNaN(item.audioOffset) ? item.audioOffset : 0;
-              const effectiveOffset = rawOffset >= probed ? 0 : Math.max(0, rawOffset);
-              const relSpeed = resolveSegmentRelativeAtempoFactor(item);
-              const probedPlayable = roundSec3(Math.max(0.05, (probed - effectiveOffset) / relSpeed));
-              item._naturalAudioDur = probedPlayable;
-              item.durSec = probedPlayable;
+              item._probedFileDur = probed;
+              if (!item._isTrimmed) {
+                const rawOffset = typeof item.audioOffset === "number" && !isNaN(item.audioOffset) ? item.audioOffset : 0;
+                const effectiveOffset = rawOffset >= probed ? 0 : Math.max(0, rawOffset);
+                const relSpeed = resolveSegmentRelativeAtempoFactor(item);
+                const probedPlayable = roundSec3(Math.max(0.05, (probed - effectiveOffset) / relSpeed));
+                item._naturalAudioDur = probedPlayable;
+                item.durSec = probedPlayable;
+              }
             }
           } catch (_) {}
         }));

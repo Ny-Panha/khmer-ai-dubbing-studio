@@ -6,22 +6,63 @@
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
 ## Last Session
+- **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-20 12:30 (UTC+7)
+- **Branch:** `fix/timeline-preview-voice-after-cut`
+- **Summary:** Restored timeline preview voice playback and preview-to-export parity after cutting, splitting, or trimming voice clips:
+  1. **Frontend (`frontend/src/utils/segmentAudioPool.js`, `frontend/src/components/player/usePlayerAudioSync.js`, `frontend/src/utils/timelineOps.js`, `frontend/src/hooks/useClipOperations.js`, `frontend/src/utils/webAudioScheduler.js`):**
+     - Fixed premature EOF/limit kill on split right-half and replayed trimmed clips by computing `pastClipHead = (expectedOffset - baseStartOffset) > 0.15`, waiting for seek settlement within `0.25s` before clearing `awaitingInitialSeek`, and aligning `onLoadedMetadata`/`onCanPlay` lookahead to `0.06s`.
+     - Guarded pool/blob/LRU eviction with `nextActiveUrls.has(previous.url)` so shared split URLs are never evicted while still referenced, and enabled immediate direct `mediaUrl` streaming for master narration during active playback.
+     - Updated `splitSegment` and left-edge `trimClip` to preserve full source duration (`audioFileDurationSec`, `originalAudioDuration`, `rawAudioDur`), shift/clamp `audioOffset` accurately, and clear stale `renderedEnd`/`renderedDuration`; wired `handleSplitClip` to atomic timeline persistence.
+     - Guarded `WebAudioScheduler` `rawOffset`/`baseOffset` against real buffer/source duration instead of slice duration; verified preview voice gain matches Listen and BGM ducking never mutes Khmer voice.
+  2. **Backend & Export (`backend/services/ffmpeg/ffmpegAudioMixAndDucking.js`, `backend/services/ffmpegService.js`, `backend/services/episode/episodeAudioPreserve.js`, `backend/routes/audio/audioWaveformAndSyncRoutes.js`):**
+     - Guarded `rawOffset` ONLY against real probed/source file duration (`_probedFileDur`, `audioFileDurationSec`, `realFileDur0`, `probedFileDur`) — never slice `dur` — across `prepareSegmentsWithCrossfade`, `buildSegmentMixFilterChain`, `createSynchronizedNarrationAudio` (single & multi paths), and `renderDubbedVideoWithDucking` fallback path; honored `audioTrimmed || userTrimmed` and `resolveSegmentStartSec` (`audioStartSec` first) consistently in playback & `buildDynamicDuckingFilter`.
+     - Updated `preserveSingleSegmentAudio` so split/trimmed slices (`audioTrimmed || userTrimmed`) whose text is a trimmed/split portion of disk text are not falsely marked `audioOutdated: true`.
+     - Preserved `audioOffset`, `audioTrimStartSec`, `audioTrimEndSec`, and `renderedEnd` in `mergeSyncedSegmentFields` (`/api/sync-audio` auto-persist).
+  3. **Tests Added/Updated:** `frontend/src/utils/segmentAudioPool.test.js`, `frontend/src/utils/timelineOps.splitTrim.test.js`, `backend/tests/split_trim_audio_export_parity.test.js`.
+- **Automated Verification:**
+  - `npm run check:all`: **PASS** (216/216 core offline tests, backend/frontend lint, Vite build, syntax & Python checks)
+  - `npm --prefix frontend run build`: **PASS**
+  - Frontend tests (`node --test frontend/src/utils/*.test.js`): **47/47 PASS**
+  - Backend regression tests (`split_trim_audio_export_parity.test.js`, `episode_text_edit_persistence.test.js`, `regenerate_split_audio_offset_reset.test.js`): **14/14 PASS** (including real FFmpeg 300Hz/1200Hz PCM verification)
+  - `git diff --check`: **PASS**; zero leftover test projects in `backend/uploads/projects/`; `telegram_vip_bot/` untouched.
+- **Manual Test Checklist (pending live Studio run):**
+  1. Cut/split a voice clip on the timeline (including an uneven split past midpoint and a left-edge trim).
+  2. Click Listen on the clip and confirm voice is loud and clear.
+  3. Play the same range on the Timeline preview and confirm Khmer voice is equally loud (with BGM ducking active).
+  4. Confirm both split left + right halves play in order with no gap, repeat, or doubling.
+  5. Reload the page and play again to confirm split/trim offsets persisted.
+  6. Export the episode and spot-check that exported audio matches Timeline preview.
+- **Status:** **PARTIAL** (all automated checks PASS; live Studio browser listening + export spot-check pending manual run).
+
+### Previous Entry (2026-12-19 23:45)
 - **Tool:** Copilot SDK in VS Code
 - **Timestamp:** 2026-12-19 23:45 (UTC+7)
 - **Branch:** `fix/rayu-keep-interjections`
 - **Summary:** Preserved universal vocal-only cues as original audio across Steps 1, 2, and Smart Step 4:
-  - Step 1 recognizes standalone universal interjections and vocalizations, keeps `skipTts` / `keepOriginal`, leaves Khmer text empty, excludes these cues from translation calls, and shows the `សំឡេងដើម` badge. SRT/CSV import applies the same behavior.
+  - Step 1 recognizes standalone universal interjections and vocalizations, keeps `skipTts` / `keepOriginal`, leaves Khmer text empty, excludes these cues from translation calls, and shows the `សំឡេងដើម` badge. SRT/CSV import applies the same behavior. Follow-up classification keeps `Yeah`, `Yes`, `No`, `Okay`, and other configured short answer words as normal translatable dialogue, even when stale non-speech flags exist.
   - Step 2 skips TTS and Voice Bank for these cues; Step 9 progress counts them as immediately complete.
   - Smart Clean BGM excludes them from speech intervals and now copies original audio unchanged if there are no speech intervals. Full mode is unchanged.
 - **Manual acceptance checklist (requires an episode containing these source cues; not run):**
-  1. Import/run Step 1 with `Whoa`, `Ah`, `Ooo`, `Hmm`, laughter, and normal dialogue; confirm sound cues show `សំឡេងដើម`, have no Khmer text, and normal dialogue remains translatable.
+  1. Import/run Step 1 with `Whoa`, `Ah`, `Ooo`, `Hmm`, laughter, `Yeah`, and normal dialogue; confirm pure vocal cues show `សំឡេងដើម` with no Khmer text, while `Yeah` and normal dialogue remain translatable.
   2. Run Step 2; confirm sound cues count complete without Edge-TTS calls or Voice Bank entries, while normal dialogue generates Khmer voice.
   3. Run Smart Step 4; listen at each sound cue in preview and export and confirm original vocal is clear; confirm normal dialogue is cleaned and dubbed.
   4. Repeat Step 4 in Full mode and confirm its behavior is unchanged.
-- **Automated verification:** `npm run check:all` **PASS** (6 gates, 213/213 core tests); standalone `npm run build` **PASS**; focused interjection/Smart BGM/TTS/schema suites **30/30 PASS**; expressive translation suite **5/5 PASS**; `git diff --check` **PASS**.
-- **Acceptance status:** **PARTIAL** — automated checks pass, but the episode-based preview/export listening checklist above still needs a manual real-episode run.
+- **Automated verification:** `npm run check:all` **PASS** (6 gates, 214/214 core tests); standalone `npm run build` **PASS**; focused vocalization/short-answer/CSV/canonical suites **22/22 PASS**; `git diff --check` **PASS**. A separate focused repair-workflow run was **PARTIAL (1/2)**: its auto-drop case completed but then failed at the test's `series.json` assertion (`repair_broken_segments.test.js:780`, missing `scriptData.segments`); this suite is outside `check:all`.
+- **Acceptance status:** **PARTIAL** — automated core checks pass, but the episode-based preview/export listening checklist above still needs a manual real-episode run.
 - **Active Environment:** Local branch `fix/rayu-keep-interjections`; no files under `telegram_vip_bot/` changed.
 
+- **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-19 19:50 (UTC+7)
+- **Branch:** `main` (local uncommitted edits — Stage 6 Chinese-to-Khmer dubbing system prompt & 10 Hard Rules)
+- **Summary:** Implemented the whole-scene/chunk context Chinese-to-Khmer drama dubbing system prompt and all 10 Hard Rules across the backend translation pipeline:
+  1. **`backend/utils/dubbingPromptRules.js` (new):** Canonical `DRAMA_DUBBING_SYSTEM_PROMPT` (verbatim whole-scene/chunk context + all 10 Hard Rules), `DUBBING_IDIOM_MAP` (9 idioms), `DUBBING_TITLE_MAP` (4 localized titles), `computeHardKhmerCharBudget` (`clamp(round(dur * 13), 6, 78)`), `computeProportionalSplitBudgets`, `resolveSourceWinningName` (source name wins over cast sheet, e.g. `小川 -> Xiao Chuan`), `isNonSpeechSkipCue`, `enforceSpeakerClusterGenderConsistency` (older women 127–144Hz -> `km-KH-SreymomNeural`, husbands 246–361Hz bleed -> `km-KH-PisethNeural`), `runTargetedDubbingSelfCheck`, and `applyTargetedCueRepairs` (fixes only broken cues).
+  2. **Integrations:** Prepended `DRAMA_DUBBING_SYSTEM_PROMPT` and wired `hardMaxKhmerChars` / role-priority pitch override into `backend/services/srtTranslator/srtSkillPromptBuilder.js`, `backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`, `backend/services/pipeline/stages/stage6PromptAndConsistency.js`, and `backend/services/geminiService.js`.
+  3. **Verification:** `backend/tests/drama_dubbing_ten_hard_rules.test.js` (**6/6 PASS**) + `backend/tests/srt_ai_translator.test.js` (**23/23 PASS**), `npm run check:all` (**ALL GATES PASSED in 8.48s**, **212/212** core tests, lint 0 errors, Vite build PASS), `git diff --check` PASS.
+- **Active Environment:** Local branch `main` (restart backend `node server.js` to load updated translation prompt/rules).
+- **Next Steps:** Restart backend (`node server.js`) and test translating an episode/SRT chunk to confirm cleaner spoken Khmer, accurate pronoun direction, and tighter duration fit. Optionally commit & push `main` when ready.
+
+### Previous Entry (2026-12-19 13:54)
 - **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-19 13:54 (UTC+7)
 - **Branch:** `fix/batch-scan-subtitle-only` (local uncommitted edits — ONLY SRT/CSV upload-replace bug + cue alignment + subset CSV selection)

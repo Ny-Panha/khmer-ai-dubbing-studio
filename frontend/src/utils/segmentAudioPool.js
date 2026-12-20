@@ -382,6 +382,7 @@ export function shouldSeekAudioOnLoadedMetadata({ audio, liveExpectedSec = 0 } =
 export function hasSegmentAudioReachedEnd({
   audio,
   expectedOffset = 0,
+  baseStartOffset = 0,
   segAudioEndLimit = null,
   timelineNow = 0,
   effectiveSegEnd = null,
@@ -397,7 +398,8 @@ export function hasSegmentAudioReachedEnd({
     return { ended: false, reason: null };
   }
 
-  const pastClipHead = expectedOffset > 0.15;
+  const safeBaseOffset = Number.isFinite(baseStartOffset) && baseStartOffset > 0 ? baseStartOffset : 0;
+  const pastClipHead = (expectedOffset - safeBaseOffset) > 0.15;
   if (segAudioEndLimit && pastClipHead && audio.currentTime >= segAudioEndLimit - 0.02) {
     return { ended: true, reason: 'segment_limit' };
   }

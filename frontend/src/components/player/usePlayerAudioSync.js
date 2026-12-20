@@ -675,6 +675,11 @@ export function usePlayerAudioSync({
       });
     }
 
+    const nextActiveUrls = new Set();
+    for (const current of nextSources.values()) {
+      if (current?.url) nextActiveUrls.add(current.url);
+    }
+
     const previousSources = segmentAudioSourcesRef.current;
     const changedEntries = [];
     for (const [key, previous] of previousSources) {
@@ -685,13 +690,14 @@ export function usePlayerAudioSync({
     const shouldPreloadChangedTargets = isSameEpisodeScope && changedEntries.length <= 4;
 
     for (const [key, previous, current] of changedEntries) {
+      const previousUrlStillReferenced = Boolean(previous.url && nextActiveUrls.has(previous.url));
       webAudioSchedulerRef.current?.hotSwapSegmentAudio({
         segmentId: key,
-        oldAudioUrl: previous.url,
+        oldAudioUrl: previousUrlStillReferenced ? null : previous.url,
         ...(shouldPreloadChangedTargets && current?.url ? { newAudioUrl: current.url, keepIfAlreadyLoaded: true } : {}),
       });
 
-      if (previous.url) {
+      if (previous.url && !previousUrlStillReferenced) {
         segmentBlobCacheRef.current?.invalidateUrl(previous.url);
         for (const poolKey of Object.keys(segmentAudioPoolRef.current)) {
           if (poolKey === previous.url || poolKey.startsWith(`${previous.url}::slot::`)) {
@@ -703,14 +709,11 @@ export function usePlayerAudioSync({
         }
         leadingSilenceCacheRef.current.delete(previous.url);
         failedSegmentAudioUrlsRef.current.delete(previous.url);
-      }
-      const leadingSilenceController = previous.url && leadingSilenceInflightRef.current.get(previous.url);
-      if (leadingSilenceController) {
-        leadingSilenceController.abort();
-        leadingSilenceInflightRef.current.delete(previous.url);
-      }
-      if (previous.url) {
-        leadingSilenceCacheRef.current.delete(previous.url);
+        const leadingSilenceController = leadingSilenceInflightRef.current.get(previous.url);
+        if (leadingSilenceController) {
+          leadingSilenceController.abort();
+          leadingSilenceInflightRef.current.delete(previous.url);
+        }
         leadingSilenceFailureRef.current.delete(previous.url);
       }
 
@@ -1487,7 +1490,9 @@ export function usePlayerAudioSync({
       if (!v || v.readyState >= 2) startFetch();
     };
     if (isVideoPlayingNow && v) {
-      // Defer full-file master narration blob download while video is actively playing to avoid competing for I/O & main thread
+      // Immediately stream direct mediaUrl during active playback so master narration never drops silent,
+      // then upgrade to blob cache once playback pauses or seeks.
+      setNarrationAudioSource({ key: narrationSourceKey, src: mediaUrl });
       v.addEventListener('pause', onVideoPauseOrSeek, { once: true });
       v.addEventListener('seeked', onVideoPauseOrSeek, { once: true });
     } else if (!v || v.readyState >= 2) {
@@ -1496,7 +1501,12 @@ export function usePlayerAudioSync({
       v.addEventListener('loadeddata', onVideoReady, { once: true });
       v.addEventListener('canplay', onVideoReady, { once: true });
       fallbackTimer = setTimeout(() => {
-        if (!isPlayingRef.current && (!v || v.paused)) startFetch();
+        if (started || controller.signal.aborted) return;
+        if (!isPlayingRef.current && (!v || v.paused)) {
+          startFetch();
+        } else {
+          setNarrationAudioSource({ key: narrationSourceKey, src: mediaUrl });
+        }
       }, 2000);
     }
 
@@ -1650,6 +1660,7 @@ export function usePlayerAudioSync({
         segStart,
         effectiveSegEnd,
         segAudioOffset,
+        baseStartOffset,
         expectedOffset,
         segAudioEndLimit,
         inRange,
@@ -1728,7 +1739,7 @@ export function usePlayerAudioSync({
                 const curItem = activeSegmentAudiosRef.current[segKey];
                 if (!curItem || curItem.url !== rawUrl || curItem.audio !== audio || curItem.hasEnded) return;
                 const liveTlNow = getLiveTimelineTime();
-                if (!isSegmentPlaybackWindowActive(liveTlNow, segStart, effectiveSegEnd)) return;
+                if (!isSegmentPlaybackWindowActive(liveTlNow, segStart, effectiveSegEnd, 0.06)) return;
                 const freshSkip = (segAudioOffset === 0 && !seg.userTrimmed)
                   ? (leadingSilenceCacheRef.current.get(rawUrl) ?? 0)
                   : 0;
@@ -1739,10 +1750,13 @@ export function usePlayerAudioSync({
                   return;
                 }
                 const maxPos = Number.isFinite(audio.duration) && audio.duration > 0 ? Math.max(0, audio.duration - 0.02) : liveExpected;
+                const targetPos = Math.max(0, Math.min(liveExpected, maxPos));
                 try {
-                  audio.currentTime = Math.max(0, Math.min(liveExpected, maxPos));
+                  audio.currentTime = targetPos;
                 } catch (_) {}
-                curItem.awaitingInitialSeek = false;
+                if (!audio.seeking && Math.abs((audio.currentTime || 0) - targetPos) <= 0.25) {
+                  curItem.awaitingInitialSeek = false;
+                }
                 curItem.lastSeekPerf = performance.now();
               };
               audio.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
@@ -1754,7 +1768,7 @@ export function usePlayerAudioSync({
                 return;
               }
               const liveTlNow = getLiveTimelineTime();
-              if (!isSegmentPlaybackWindowActive(liveTlNow, segStart, effectiveSegEnd)) {
+              if (!isSegmentPlaybackWindowActive(liveTlNow, segStart, effectiveSegEnd, 0.06)) {
                 curItem.cleanupReadinessListeners?.();
                 curItem.cleanupReadinessListeners = null;
                 return;
@@ -1976,7 +1990,7 @@ export function usePlayerAudioSync({
             activeItem.awaitingInitialSeek &&
             !audio.seeking &&
             audio.readyState >= 1 &&
-            (expectedOffset > 0.12 || (audio.currentTime || 0) <= 0.12)
+            Math.abs((audio.currentTime || 0) - expectedOffset) <= 0.25
           ) {
             activeItem.awaitingInitialSeek = false;
           }
@@ -1984,10 +1998,11 @@ export function usePlayerAudioSync({
             audio.readyState >= 2 &&
             audio.networkState !== 2 &&
             (performance.now() - activeItem.stalledAtPerf) >= 2500;
-          const pastClipHead = expectedOffset > 0.15;
+          const pastClipHead = (expectedOffset - baseStartOffset) > 0.15;
           const endCheck = hasSegmentAudioReachedEnd({
             audio,
             expectedOffset,
+            baseStartOffset,
             segAudioEndLimit: activeItem.segAudioEndLimit,
             timelineNow: now,
             effectiveSegEnd,

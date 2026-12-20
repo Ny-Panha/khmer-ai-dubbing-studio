@@ -543,21 +543,25 @@ async function renderDubbedVideoWithDucking(options = {}) {
       const fallbackNextSpokenStarts = buildNextSpokenSegmentStartByIndex(
         validSegments.map((seg) => ({
           ...seg,
-          startSec: Number(seg.startSeconds ?? seg.startSec ?? seg.audioStartSec ?? 0),
+          startSec: resolveSegmentStartSec(seg, 0),
         }))
       );
       const preparedFallbackSegs = await Promise.all(validSegments.map(async (seg, segIdx) => {
-        const segStart = Number(seg.startSeconds ?? seg.startSec ?? seg.audioStartSec ?? 0);
+        const segStart = resolveSegmentStartSec(seg, 0);
         const speedFactor = resolveSegmentRelativeAtempoFactor(seg);
         let segDur = Number(seg.finalAudioDuration || seg.audioDurationSec || seg.duration || 2.5);
         let trimDur = null;
         let isEndClamped = false;
         const rawOffset0 = typeof seg.audioOffset === "number" && !isNaN(seg.audioOffset) ? seg.audioOffset : 0;
         let probedPlayableDur = null;
-        if (seg.audioTrimmed && typeof seg.audioEndSec === "number" && typeof seg.audioStartSec === "number" && seg.audioEndSec > seg.audioStartSec) {
+        let probedFileDur = (Number.isFinite(Number(seg.audioFileDurationSec)) && Number(seg.audioFileDurationSec) > 0.05)
+          ? Number(seg.audioFileDurationSec)
+          : null;
+        const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
+        if (isTrimmed && typeof seg.audioEndSec === "number" && typeof seg.audioStartSec === "number" && seg.audioEndSec > seg.audioStartSec) {
           trimDur = Math.max(0.1, parseFloat((seg.audioEndSec - seg.audioStartSec).toFixed(3)));
           segDur = trimDur;
-        } else if ((seg.audioTrimmed || seg.userTrimmed) && typeof seg.audioDurationSec === "number" && seg.audioDurationSec > 0) {
+        } else if (isTrimmed && typeof seg.audioDurationSec === "number" && seg.audioDurationSec > 0) {
           trimDur = seg.audioDurationSec;
           segDur = trimDur;
         }
@@ -565,6 +569,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
           try {
             const probed = await getMediaDuration(seg.audioPath);
             if (Number.isFinite(probed) && probed > 0.05) {
+              probedFileDur = probed;
               const effOff = rawOffset0 >= probed ? 0 : Math.max(0, rawOffset0);
               probedPlayableDur = Math.max(0.05, parseFloat(((probed - effOff) / speedFactor).toFixed(3)));
               if (!trimDur) {
@@ -593,7 +598,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
           }
         }
         const rawOffset = rawOffset0;
-        const audioOffset = (trimDur && rawOffset >= (trimDur * speedFactor)) ? 0 : Math.max(0, rawOffset);
+        const audioOffset = (probedFileDur !== null && rawOffset >= probedFileDur) ? 0 : Math.max(0, rawOffset);
         return { seg, segStart, segDur, trimDur, audioOffset, speedFactor, isEndClamped };
       }));
 

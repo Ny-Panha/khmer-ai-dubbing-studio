@@ -130,6 +130,21 @@ function getPrimaryAudioPointer(seg) {
   return typeof ref === 'string' ? ref.split('?')[0] : '';
 }
 
+function normalizeTextForSplitCompare(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim();
+}
+
+function isTrimmedSplitPortionOfText(incText, diskText) {
+  const normInc = normalizeTextForSplitCompare(incText);
+  const normDisk = normalizeTextForSplitCompare(diskText);
+  if (!normInc || !normDisk) return false;
+  if (normInc.length >= normDisk.length) return false;
+  if (normDisk.includes(normInc)) return true;
+  const compactInc = normInc.replace(/\s+/g, '');
+  const compactDisk = normDisk.replace(/\s+/g, '');
+  return Boolean(compactInc && compactDisk && compactInc.length < compactDisk.length && compactDisk.includes(compactInc));
+}
+
 function preserveSingleSegmentAudio(incSeg, diskByKey) {
   if (!incSeg || typeof incSeg !== 'object' || isSegmentSkipTts(incSeg)) return incSeg;
 
@@ -141,7 +156,11 @@ function preserveSingleSegmentAudio(incSeg, diskByKey) {
 
   if (hasAnyAudioPointer(incSeg)) {
     const sameAudioRef = getPrimaryAudioPointer(incSeg) === getPrimaryAudioPointer(diskSeg);
-    if (sameAudioRef && incText && diskText && incText !== diskText && !incSeg.audioOutdated) {
+    const isTrimmedSplitSlice = Boolean(
+      (incSeg.audioTrimmed || incSeg.userTrimmed) &&
+      isTrimmedSplitPortionOfText(incText, diskText)
+    );
+    if (sameAudioRef && incText && diskText && incText !== diskText && !incSeg.audioOutdated && !isTrimmedSplitSlice) {
       return {
         ...incSeg,
         audioOutdated: true,

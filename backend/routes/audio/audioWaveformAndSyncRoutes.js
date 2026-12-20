@@ -35,7 +35,13 @@ async function resolveSingleSyncableSegment(seg, idx, scope = {}) {
   const foundAudioPath = await resolveMediaFileAsync(mediaRef, { seriesId, episodeId });
   if (!foundAudioPath || !isAudioRefForEpisode(foundAudioPath, episodeId, seriesId)) return null;
   try {
-    if (!(await fs.promises.stat(foundAudioPath)).isFile()) return null;
+    const audioStat = await fs.promises.stat(foundAudioPath);
+    if (!audioStat.isFile() || audioStat.size < 512) {
+      if (audioStat.isFile() && audioStat.size < 512) {
+        console.warn(`[Sync Audio] Skipping empty/corrupt audio file (${audioStat.size} bytes): ${foundAudioPath}`);
+      }
+      return null;
+    }
   } catch (err) {
     if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
     throw err;
@@ -122,6 +128,10 @@ function mergeSyncedSegmentFields(existing, updated) {
     audioDurationSec: pickNumberField(updated.audioDurationSec, existing.audioDurationSec),
     audioDuration: pickNumberField(updated.audioDuration, existing.audioDuration),
     finalAudioDuration: pickNumberField(updated.finalAudioDuration, existing.finalAudioDuration),
+    audioOffset: pickNumberField(updated.audioOffset, existing.audioOffset),
+    audioTrimStartSec: pickNumberField(updated.audioTrimStartSec, existing.audioTrimStartSec),
+    audioTrimEndSec: pickNumberField(updated.audioTrimEndSec, existing.audioTrimEndSec),
+    renderedEnd: pickNumberField(updated.renderedEnd, existing.renderedEnd),
     speed: pickDefinedField(updated.speed, existing.speed),
     appliedSpeed: pickNumberField(updated.appliedSpeed, existing.appliedSpeed),
     audioFileSpeed: pickNumberField(updated.audioFileSpeed, existing.audioFileSpeed),
@@ -427,4 +437,5 @@ function registerAudioWaveformAndSyncRoutes(router) {
 
 module.exports = {
   registerAudioWaveformAndSyncRoutes,
+  mergeSyncedSegmentFields,
 };

@@ -513,6 +513,31 @@ export function splitClip(state, { splitTime, activeClipId, totalDuration, clipD
 //  Includes Khmer/Chinese/English text splitting logic.
 // ═══════════════════════════════════════════════════════════════════
 
+function resolveSourceAudioDurationSec(seg, fallbackTimelineDur = 0, relSpeed = 1) {
+  if (!seg || typeof seg !== 'object') return null;
+  const candidates = [
+    seg.audioFileDurationSec,
+    seg.originalAudioDuration,
+    seg.rawAudioDur,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return val;
+    }
+  }
+  const safeRate = Number.isFinite(relSpeed) && relSpeed > 0 ? relSpeed : 1;
+  const fallbackDur = Number.isFinite(fallbackTimelineDur) && fallbackTimelineDur > 0
+    ? fallbackTimelineDur
+    : getSegmentAudioDuration(seg, 0);
+  if (Number.isFinite(fallbackDur) && fallbackDur > 0) {
+    const origOffset = typeof seg.audioOffset === 'number' && Number.isFinite(seg.audioOffset) && seg.audioOffset > 0
+      ? seg.audioOffset
+      : 0;
+    return r3(origOffset + (fallbackDur * safeRate));
+  }
+  return null;
+}
+
 export function splitSegment(state, { segKey, splitTime }) {
   const { videoClips, segments } = state;
   if (!Array.isArray(segments) || segments.length === 0) {
@@ -617,11 +642,25 @@ export function splitSegment(state, { segKey, splitTime }) {
   const dur1 = r2(roundedSplit - effectiveStart);
   const dur2 = r2(effectiveEnd - roundedSplit);
   const hasAudio = Boolean(targetSeg.audioGenerated || targetSeg.audioFile || targetSeg.audioUrl);
-  const origOffset = typeof targetSeg.audioOffset === 'number' && !isNaN(targetSeg.audioOffset) ? targetSeg.audioOffset : 0;
+  const origOffset = typeof targetSeg.audioOffset === 'number' && !isNaN(targetSeg.audioOffset) ? Math.max(0, targetSeg.audioOffset) : 0;
   const sourceOffsetRate = Math.min(4, Math.max(
     0.5,
     getSegmentRelativePlaybackRateForSegment(targetSeg)
   ));
+  const sourceAudioDur = resolveSourceAudioDurationSec(targetSeg, dur, sourceOffsetRate);
+  const preservedFileDur = (typeof targetSeg.audioFileDurationSec === 'number' && Number.isFinite(targetSeg.audioFileDurationSec) && targetSeg.audioFileDurationSec > 0)
+    ? targetSeg.audioFileDurationSec
+    : sourceAudioDur;
+  const preservedOrigDur = (typeof targetSeg.originalAudioDuration === 'number' && Number.isFinite(targetSeg.originalAudioDuration) && targetSeg.originalAudioDuration > 0)
+    ? targetSeg.originalAudioDuration
+    : sourceAudioDur;
+  const preservedRawDur = (typeof targetSeg.rawAudioDur === 'number' && Number.isFinite(targetSeg.rawAudioDur) && targetSeg.rawAudioDur > 0)
+    ? targetSeg.rawAudioDur
+    : sourceAudioDur;
+  const rawSeg2Offset = r3(origOffset + (dur1 * sourceOffsetRate));
+  const seg2AudioOffset = (Number.isFinite(sourceAudioDur) && sourceAudioDur > 0)
+    ? r3(Math.max(0, Math.min(rawSeg2Offset, Math.max(0, sourceAudioDur - 0.05))))
+    : Math.max(0, rawSeg2Offset);
 
   const uid1 = targetSeg._uid ? `${targetSeg._uid}_a` : `seg_${Date.now()}_a_${Math.random().toString(36).substr(2, 4)}`;
   const uid2 = `seg_${Date.now()}_b_${Math.random().toString(36).substr(2, 4)}`;
@@ -641,8 +680,9 @@ export function splitSegment(state, { segKey, splitTime }) {
     audioDurationSec: dur1,
     finalAudioDuration: dur1,
     audioDuration: dur1,
-    originalAudioDuration: dur1,
-    rawAudioDur: dur1,
+    ...(Number.isFinite(preservedFileDur) && preservedFileDur > 0 ? { audioFileDurationSec: preservedFileDur } : {}),
+    ...(Number.isFinite(preservedOrigDur) && preservedOrigDur > 0 ? { originalAudioDuration: preservedOrigDur } : {}),
+    ...(Number.isFinite(preservedRawDur) && preservedRawDur > 0 ? { rawAudioDur: preservedRawDur } : {}),
     audioTrimmed: true,
     userTrimmed: true,
     khmer: part1,
@@ -666,6 +706,8 @@ export function splitSegment(state, { segKey, splitTime }) {
     ttsStatus: targetSeg.ttsStatus || (hasAudio ? 'ready' : 'pending'),
     userShifted: true,
   };
+  delete seg1.renderedEnd;
+  delete seg1.renderedDuration;
 
   const seg2 = {
     ...targetSeg,
@@ -679,12 +721,13 @@ export function splitSegment(state, { segKey, splitTime }) {
     audioEnd: formatMinSec(effectiveEnd),
     audioStartSec: roundedSplit,
     audioEndSec: effectiveEnd,
-    audioOffset: r2(origOffset + (dur1 * sourceOffsetRate)),
+    audioOffset: seg2AudioOffset,
     audioDurationSec: dur2,
     finalAudioDuration: dur2,
     audioDuration: dur2,
-    originalAudioDuration: dur2,
-    rawAudioDur: dur2,
+    ...(Number.isFinite(preservedFileDur) && preservedFileDur > 0 ? { audioFileDurationSec: preservedFileDur } : {}),
+    ...(Number.isFinite(preservedOrigDur) && preservedOrigDur > 0 ? { originalAudioDuration: preservedOrigDur } : {}),
+    ...(Number.isFinite(preservedRawDur) && preservedRawDur > 0 ? { rawAudioDur: preservedRawDur } : {}),
     audioTrimmed: true,
     userTrimmed: true,
     khmer: part2,
@@ -708,6 +751,8 @@ export function splitSegment(state, { segKey, splitTime }) {
     ttsStatus: targetSeg.ttsStatus || (hasAudio ? 'ready' : 'pending'),
     userShifted: true,
   };
+  delete seg2.renderedEnd;
+  delete seg2.renderedDuration;
 
   const nextSegments = [...segments];
   nextSegments.splice(targetIndex, 1, seg1, seg2);
@@ -816,6 +861,11 @@ export function trimClip(state, { clipId, edge, newTime, maxSourceDuration = Inf
   if (segIndex !== -1) {
     const seg = segments[segIndex];
     if (isStart) {
+      const currentStart = typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec)
+        ? seg.audioStartSec
+        : (typeof seg.startSec === 'number' && !isNaN(seg.startSec)
+          ? seg.startSec
+          : parseTimeToSeconds(seg.audioStart ?? seg.start, 0));
       const proposedStart = Math.max(0, r2(newTime));
       const currentEnd = typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec)
         ? seg.audioEndSec
@@ -824,21 +874,40 @@ export function trimClip(state, { clipId, edge, newTime, maxSourceDuration = Inf
         return noop(state, 'Trim would make segment too short');
       }
 
+      const relSpeed = Math.min(4, Math.max(0.5, getSegmentRelativePlaybackRateForSegment(seg)));
+      const origOffset = typeof seg.audioOffset === 'number' && Number.isFinite(seg.audioOffset) ? Math.max(0, seg.audioOffset) : 0;
+      const currentDur = Math.max(0, currentEnd - currentStart);
+      const sourceAudioDur = resolveSourceAudioDurationSec(seg, currentDur, relSpeed);
+      const deltaSec = proposedStart - currentStart;
+      let nextAudioOffset = Math.max(0, r3(origOffset + (deltaSec * relSpeed)));
+      if (Number.isFinite(sourceAudioDur) && sourceAudioDur > 0) {
+        nextAudioOffset = Math.min(nextAudioOffset, Math.max(0, r3(sourceAudioDur - 0.05)));
+      }
+
       const nextSegments = [...segments];
       const newDur = r2(currentEnd - proposedStart);
-      nextSegments[segIndex] = {
+      const updatedSeg = {
         ...seg,
         startSec: proposedStart,
         audioStartSec: proposedStart,
+        audioOffset: nextAudioOffset,
         duration: newDur,
         audioDurationSec: newDur,
         finalAudioDuration: newDur,
+        ...(Number.isFinite(sourceAudioDur) && sourceAudioDur > 0 ? {
+          audioFileDurationSec: (typeof seg.audioFileDurationSec === 'number' && seg.audioFileDurationSec > 0) ? seg.audioFileDurationSec : sourceAudioDur,
+          originalAudioDuration: (typeof seg.originalAudioDuration === 'number' && seg.originalAudioDuration > 0) ? seg.originalAudioDuration : sourceAudioDur,
+          rawAudioDur: (typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0) ? seg.rawAudioDur : sourceAudioDur,
+        } : {}),
         start: formatMinSec(proposedStart),
         startTime: formatMinSec(proposedStart),
         audioStart: formatMinSec(proposedStart),
         audioTrimmed: true,
         userTrimmed: true,
       };
+      delete updatedSeg.renderedEnd;
+      delete updatedSeg.renderedDuration;
+      nextSegments[segIndex] = updatedSeg;
       const promoted = promoteNonCollidingVoiceClips(nextSegments);
       return ok({ videoClips: deepClone(videoClips), segments: promoted.segments });
     } else {
@@ -852,7 +921,7 @@ export function trimClip(state, { clipId, edge, newTime, maxSourceDuration = Inf
 
       const nextSegments = [...segments];
       const newDur = r2(proposedEnd - currentStart);
-      nextSegments[segIndex] = {
+      const updatedSeg = {
         ...seg,
         endSec: proposedEnd,
         audioEndSec: proposedEnd,
@@ -865,6 +934,9 @@ export function trimClip(state, { clipId, edge, newTime, maxSourceDuration = Inf
         audioTrimmed: true,
         userTrimmed: true,
       };
+      delete updatedSeg.renderedEnd;
+      delete updatedSeg.renderedDuration;
+      nextSegments[segIndex] = updatedSeg;
       const promoted = promoteNonCollidingVoiceClips(nextSegments);
       return ok({ videoClips: deepClone(videoClips), segments: promoted.segments });
     }

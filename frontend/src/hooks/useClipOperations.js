@@ -337,15 +337,49 @@ export function useClipOperations({
         pushUndoSnapshot(currentClips, segments);
         invalidateRendered();
         const audioEditVersion = markAudioOutdated();
-        setScriptData((prev) => (prev ? { ...prev, segments: segOpResult.state.segments, updatedAt: Date.now() } : null));
+        const nextUpdatedAt = Math.max(Date.now(), Number(scriptData?.updatedAt || 0) + 1);
+        const nextSegments = segOpResult.state.segments;
+        setScriptData((prev) => (prev ? { ...prev, segments: nextSegments, updatedAt: nextUpdatedAt } : null));
         if (setSelectedSegmentId && segOpResult.newSegmentId) {
           setSelectedSegmentId(segOpResult.newSegmentId);
+        }
+
+        if (seriesId && episodeId && Array.isArray(nextSegments)) {
+          suppressNextBackendSync(5000, `${seriesId}:${episodeId}`);
+          setTimeout(() => {
+            saveTimelineOperationToLocalStorage({
+              seriesId,
+              episodeId,
+              operation: 'update_segments',
+              segments: nextSegments,
+            });
+            recordPendingTimelinePersist({
+              seriesId,
+              episodeId,
+              operation: 'update_segments',
+              segments: nextSegments,
+              updatedAt: nextUpdatedAt,
+            });
+          }, 0);
+
+          pendingPersistRef.current = {
+            seriesId,
+            episodeId,
+            operation: 'update_segments',
+            segments: nextSegments,
+            updatedAt: nextUpdatedAt,
+          };
+
+          if (persistTimeoutRef.current) clearTimeout(persistTimeoutRef.current);
+          persistTimeoutRef.current = setTimeout(() => {
+            flushPendingPersist();
+          }, 600);
         }
 
         // Re-sync timeline narration audio
         if (audioGenerated && syncTimelineAudioApi) {
           if (syncAudioTimeoutRef?.current) clearTimeout(syncAudioTimeoutRef.current);
-          syncTimelineAudioApi(segOpResult.state.segments, getProjectName(), getVideoId(), episodeId, seriesId).then((res) => {
+          syncTimelineAudioApi(nextSegments, getProjectName(), getVideoId(), episodeId, seriesId).then((res) => {
             markMasterAudioSynced(res, audioEditVersion);
           }).catch((err) => console.warn('Audio sync after segment split error:', err.message));
         }
