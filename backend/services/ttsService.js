@@ -3359,9 +3359,26 @@ function isCachedOutputSlotCompatible(meta, {
     }
   }
 
-  const preservedOffset = preserveTrimFields ? Number(segment.audioOffset || 0) : 0;
-  const preservedTrimmed = preserveTrimFields && Boolean(segment.audioTrimmed || segment.userTrimmed);
-  const preservedEndSec = (preservedTrimmed && typeof segment.audioEndSec === "number" && Number.isFinite(segment.audioEndSec))
+  // A fresh/standalone MP3 synthesized or loaded for this segment's own text always starts at 0.0s of its own file.
+  // Never inherit a stale split/left-trim audioOffset or stale parent audioFileDurationSec onto a standalone file.
+  const preservedOffset = 0;
+  const requestedRightTrimDur = (
+    preserveTrimFields &&
+    Boolean(segment.audioTrimmed || segment.userTrimmed) &&
+    Number(segment.audioOffset || 0) <= 0.001 &&
+    typeof segment.audioEndSec === "number" &&
+    Number.isFinite(segment.audioEndSec) &&
+    segment.audioEndSec > preservedShiftedStart + 0.05
+  )
+    ? parseFloat((segment.audioEndSec - preservedShiftedStart).toFixed(3))
+    : null;
+  const hasExplicitShorterRightTrim = Boolean(
+    options.preserveRightTrim === true &&
+    requestedRightTrimDur !== null &&
+    requestedRightTrimDur < finalDuration - 0.02
+  );
+  const preservedTrimmed = hasExplicitShorterRightTrim;
+  const preservedEndSec = hasExplicitShorterRightTrim
     ? segment.audioEndSec
     : parseFloat((preservedShiftedStart + finalDuration).toFixed(2));
 
@@ -3416,6 +3433,7 @@ function isCachedOutputSlotCompatible(meta, {
     finalAudioDuration: finalDuration,
     audioDuration: finalDuration,
     audioDurationSec: finalDuration,
+    audioFileDurationSec: finalDuration,
     audioStartSec: preservedShiftedStart,
     audioEndSec: preservedEndSec,
     speed: resolvedSpeedValue,
@@ -3430,8 +3448,8 @@ function isCachedOutputSlotCompatible(meta, {
     audioOffset: preservedOffset,
     audioTrimmed: preservedTrimmed,
     userTrimmed: preservedTrimmed,
-    ...(preserveTrimFields && segment.audioTrimStartSec !== undefined ? { audioTrimStartSec: segment.audioTrimStartSec } : {}),
-    ...(preserveTrimFields && segment.audioTrimEndSec !== undefined ? { audioTrimEndSec: segment.audioTrimEndSec } : {}),
+    audioTrimStartSec: undefined,
+    audioTrimEndSec: undefined,
     userShifted: preserveTrimFields ? Boolean(segment.userShifted) : false,
     safetyMarginSec: parseFloat((availableSlotDuration - finalDuration).toFixed(3)),
     overlapPreventionStatus: (availableSlotDuration - finalDuration) >= 0.080 ? "SAFE" : ((availableSlotDuration - finalDuration) >= 0 ? "MARGIN_WARNING" : "COLLISION"),

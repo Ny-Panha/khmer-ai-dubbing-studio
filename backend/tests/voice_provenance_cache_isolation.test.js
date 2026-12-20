@@ -186,7 +186,7 @@ test("2. Invalidate contaminated legacy cache files without valid v2 provenance 
   }
 });
 
-test("3. Preserve speed, effects, trimming, and timeline position across voice switches + never contaminate cache on speed/effect change", async () => {
+test("3. Preserve speed, effects, and timeline position across voice switches while resetting stale split audioOffset/trim on standalone MP3 + never contaminate cache", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "voice_prov_preserve_"));
   try {
     const segBase = {
@@ -204,6 +204,7 @@ test("3. Preserve speed, effects, trimming, and timeline position across voice s
       audioStartSec: 120.4,
       audioEndSec: 122.1,
       audioOffset: 0.35,
+      audioFileDurationSec: 3.007,
       audioTrimmed: true,
       userTrimmed: true,
       audioTrimStartSec: 0.35,
@@ -222,17 +223,20 @@ test("3. Preserve speed, effects, trimming, and timeline position across voice s
     const femaleRes = await generateSingleSegmentAudio(
       { ...maleRes, voiceId: "km-KH-SreymomNeural" },
       tmpDir,
-      { episodeId: "ep_8", forceRegen: false, forceVoice: true, voiceId: "km-KH-SreymomNeural" }
+      { episodeId: "ep_8", forceRegen: false, forceVoice: true, voiceSwitch: true, preserveTrim: true, voiceId: "km-KH-SreymomNeural" }
     );
 
     assert.equal(femaleRes.actualVoiceId, "km-KH-SreymomNeural");
     assert.equal(femaleRes.appliedSpeed, 1.25);
     assert.equal(femaleRes.deliveryType, "inner_thought");
-    assert.equal(femaleRes.audioOffset, 0.35);
-    assert.equal(femaleRes.audioTrimmed, true);
-    assert.equal(femaleRes.userTrimmed, true);
-    assert.equal(femaleRes.audioStartSec, 120.4);
-    assert.equal(femaleRes.audioEndSec, 122.1);
+    assert.equal(femaleRes.audioOffset, 0, "Newly synthesized standalone MP3 must reset stale audioOffset to 0");
+    assert.equal(femaleRes.audioTrimmed, false, "Stale split audioTrimmed must reset to false on standalone MP3");
+    assert.equal(femaleRes.userTrimmed, false, "Stale split userTrimmed must reset to false on standalone MP3");
+    assert.equal(femaleRes.audioTrimStartSec, undefined, "Stale audioTrimStartSec must be cleared");
+    assert.equal(femaleRes.audioTrimEndSec, undefined, "Stale audioTrimEndSec must be cleared");
+    assert.equal(femaleRes.audioFileDurationSec, femaleRes.finalAudioDuration, "audioFileDurationSec must match newly synthesized MP3 duration");
+    assert.equal(femaleRes.audioStartSec, 120.4, "Timeline start position must stay preserved across voice switch");
+    assert.equal(femaleRes.audioEndSec, parseFloat((120.4 + femaleRes.finalAudioDuration).toFixed(2)));
     assert.equal(femaleRes.userShifted, true);
     assert.equal(femaleRes.voiceAudioVariants["km-KH-PisethNeural"]?.provenanceVerified, true);
     assert.equal(femaleRes.voiceAudioVariants["km-KH-SreymomNeural"]?.provenanceVerified, true);

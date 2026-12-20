@@ -495,38 +495,37 @@ export function usePlayerAudioSync({
   }, []);
 
   const syncPooledSegmentInnerThoughtEffect = useCallback((audio, seg, rawUrl, { targetVolume = 1.0, muted = false } = {}) => {
-    if (!audio || typeof window === 'undefined') return;
+    if (!audio || typeof window === 'undefined') return false;
     const enableReverb = shouldApplyRealtimeInnerThoughtReverb(seg, rawUrl);
+    const needsBoost = !muted && Number(targetVolume) > 1.001;
     const hasWrapped = htmlSegmentEffectMapRef.current.has(audio);
-    if (!enableReverb && !hasWrapped) return;
+    if (!enableReverb && !needsBoost && !hasWrapped) return false;
     // Never capture & re-wire an HTMLAudioElement via createMediaElementSource mid-utterance
     // if AudioContext was still suspended after the first 80ms of playback (avoids audio drop).
     if (!hasWrapped && !audio.paused && audio.currentTime > 0.08 && htmlSegmentEffectCtxRef.current?.state !== 'running') {
-      return;
+      return false;
     }
 
     let ctx = htmlSegmentEffectCtxRef.current;
     if (!ctx || ctx.state === 'closed') {
       try {
         ctx = getSharedAudioContext();
-        if (!ctx) return;
+        if (!ctx) return false;
         htmlSegmentEffectCtxRef.current = ctx;
       } catch (_err) {
-        return;
+        return false;
       }
     }
 
-    const applyRouting = () => {
-      syncMediaElementInnerThoughtEffect(audio, {
-        ctx,
-        stateMap: htmlSegmentEffectMapRef.current,
-        enableReverb,
-        effectConfig: seg?.effectConfig || null,
-        targetVolume,
-        muted,
-        onlyWhenRunning: true,
-      });
-    };
+    const applyRouting = () => syncMediaElementInnerThoughtEffect(audio, {
+      ctx,
+      stateMap: htmlSegmentEffectMapRef.current,
+      enableReverb,
+      effectConfig: seg?.effectConfig || null,
+      targetVolume,
+      muted,
+      onlyWhenRunning: true,
+    });
 
     if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
       ctx.resume()
@@ -538,7 +537,7 @@ export function usePlayerAudioSync({
         .catch(() => {});
     }
 
-    applyRouting();
+    return applyRouting();
   }, []);
 
   const stopAllSegmentAudios = useCallback(() => {
@@ -1546,7 +1545,7 @@ export function usePlayerAudioSync({
     const currentRate = v?.playbackRate || 1.0;
     const khmerVal = normalizeKhmerVolume(vs?.khmerVolume);
     const isKhmerMuted = Boolean(isAdAtTl || voiceTrackMuted || khmerVal <= 0.001);
-    const targetVol = isKhmerMuted ? 0 : Math.min(1.0, Math.max(0, khmerVal));
+    const targetGain = isKhmerMuted ? 0 : Math.max(0, khmerVal);
 
     const allSegments = liveSegments || [];
     const useHtmlFallbackForAll = enginePlan.useWebAudio && allowFallbackFromWebAudio && fallbackSegmentKeys === null;
@@ -1676,7 +1675,8 @@ export function usePlayerAudioSync({
       const tailFadeScale = (syncTarget.isEndClamped && now >= (effectiveSegEnd - 0.025) && now < effectiveSegEnd)
         ? Math.max(0, Math.min(1, (effectiveSegEnd - now) / 0.025))
         : 1;
-      const effectiveVol = isKhmerMuted ? 0 : parseFloat((targetVol * tailFadeScale).toFixed(4));
+      const effectiveGain = isKhmerMuted ? 0 : parseFloat((targetGain * tailFadeScale).toFixed(4));
+      const effectiveVol = Math.min(1.0, effectiveGain);
       const playbackSignature = `${segStart}|${effectiveSegEnd}|${segAudioOffset}|${segAudioEndLimit ?? ''}|${targetPlaybackRate}`;
 
       if (inRange) {
@@ -1695,12 +1695,14 @@ export function usePlayerAudioSync({
               segmentAudioPoolRef.current,
               activeSegmentAudiosRef.current
             );
-            audio.muted = isKhmerMuted;
-            audio.volume = effectiveVol;
-            syncPooledSegmentInnerThoughtEffect(audio, seg, rawUrl, {
-              targetVolume: effectiveVol,
+            const routedViaWebAudio = syncPooledSegmentInnerThoughtEffect(audio, seg, rawUrl, {
+              targetVolume: effectiveGain,
               muted: isKhmerMuted,
             });
+            if (!routedViaWebAudio) {
+              audio.muted = isKhmerMuted;
+              audio.volume = effectiveVol;
+            }
             if ('preservesPitch' in audio) audio.preservesPitch = true;
             if ('mozPreservesPitch' in audio) audio.mozPreservesPitch = true;
             if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
@@ -1784,8 +1786,8 @@ export function usePlayerAudioSync({
                   activeSegmentAudios: activeSegmentAudiosRef.current,
                   expectedOffset: expected,
                   getAudioOpts: () => ({
-                    muted: curItem.isMuted,
-                    volume: curItem.targetVolume,
+                    muted: htmlSegmentEffectMapRef.current.has(audio) ? false : curItem.isMuted,
+                    volume: htmlSegmentEffectMapRef.current.has(audio) ? 1.0 : curItem.targetVolume,
                     playbackRate: curItem.targetPlaybackRate,
                   }),
                   startPlayFn: startSegmentAudioAtOffset,
@@ -1910,8 +1912,8 @@ export function usePlayerAudioSync({
                 activeSegmentAudios: activeSegmentAudiosRef.current,
                 expectedOffset,
                 getAudioOpts: () => ({
-                  muted: newItem.isMuted,
-                  volume: newItem.targetVolume,
+                  muted: htmlSegmentEffectMapRef.current.has(audio) ? false : newItem.isMuted,
+                  volume: htmlSegmentEffectMapRef.current.has(audio) ? 1.0 : newItem.targetVolume,
                   playbackRate: newItem.targetPlaybackRate,
                 }),
                 startPlayFn: startSegmentAudioAtOffset,
@@ -1928,20 +1930,18 @@ export function usePlayerAudioSync({
           activeItem.segAudioEndLimit = segAudioEndLimit;
           activeItem.targetVolume = effectiveVol;
           activeItem.isMuted = isKhmerMuted;
-          if (htmlSegmentEffectMapRef.current.has(audio)) {
-            syncPooledSegmentInnerThoughtEffect(audio, seg, rawUrl, {
-              targetVolume: effectiveVol,
-              muted: isKhmerMuted,
-            });
-          } else {
+          const needsWebAudioRoute = htmlSegmentEffectMapRef.current.has(audio)
+            || (!isKhmerMuted && effectiveGain > 1.001)
+            || shouldApplyRealtimeInnerThoughtReverb(seg, rawUrl);
+          const routedViaWebAudio = needsWebAudioRoute
+            ? syncPooledSegmentInnerThoughtEffect(audio, seg, rawUrl, {
+                targetVolume: effectiveGain,
+                muted: isKhmerMuted,
+              })
+            : false;
+          if (!routedViaWebAudio) {
             if (audio.muted !== isKhmerMuted) audio.muted = isKhmerMuted;
             if (Math.abs(audio.volume - effectiveVol) > 0.002) audio.volume = effectiveVol;
-            if (shouldApplyRealtimeInnerThoughtReverb(seg, rawUrl)) {
-              syncPooledSegmentInnerThoughtEffect(audio, seg, rawUrl, {
-                targetVolume: effectiveVol,
-                muted: isKhmerMuted,
-              });
-            }
           }
           if ('preservesPitch' in audio && !audio.preservesPitch) audio.preservesPitch = true;
           // Only reset playbackRate when nominal target rate actually changed; avoid clobbering
@@ -2180,11 +2180,11 @@ export function usePlayerAudioSync({
       if (nowPerf - lastSyncPerf >= 32) {
         lastSyncPerf = nowPerf;
         const v = videoRef?.current;
-        if (!v || v.paused || v.seeking || v.readyState < 3) {
+        if (!v || v.paused || v.seeking || v.readyState < 2) {
           animId = requestAnimationFrame(syncLoop);
           return;
         }
-        // Video is actively playing with readyState >= 3 and not seeking; clear any stale buffering latch
+        // Video is actively playing with readyState >= 2 and not seeking; clear any stale buffering latch
         if (videoBufferingRef.current) {
           videoBufferingRef.current = false;
         }
@@ -2334,7 +2334,7 @@ export function usePlayerAudioSync({
     }
 
     const v = videoRef?.current;
-    const canAdvance = Boolean(isPlaying && v && !v.paused && !v.seeking && v.readyState >= 3 && !videoBufferingRef.current);
+    const canAdvance = Boolean(isPlaying && v && !v.paused && !v.seeking && v.readyState >= 2 && !videoBufferingRef.current);
     const isLoopBgm = Boolean(voiceSettings?.enableCustomBgm && voiceSettings?.customBgmUrl);
     const hasExtBg = isLoopBgm || Boolean(cleanBgAudioUrl && effectiveDemucsEnabled);
     if (canAdvance) {
@@ -2408,7 +2408,7 @@ export function usePlayerAudioSync({
     };
 
     const handleSync = () => {
-      if (v.paused || v.seeking || v.readyState < 3) return;
+      if (v.paused || v.seeking || v.readyState < 2) return;
       if (videoBufferingRef.current) {
         videoBufferingRef.current = false;
       }
@@ -2472,8 +2472,9 @@ export function usePlayerAudioSync({
       if (typeof window !== 'undefined') {
         const segList = segAudioConfigRef.current.scriptData?.segments || [];
         const hasDryThought = Array.isArray(segList) && segList.some((s) => shouldApplyRealtimeInnerThoughtReverb(s));
+        const needsKhmerBoost = normalizeKhmerVolume(segAudioConfigRef.current.voiceSettings?.khmerVolume) > 1.001;
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (hasDryThought && AudioCtx && (!htmlSegmentEffectCtxRef.current || htmlSegmentEffectCtxRef.current.state === 'closed')) {
+        if ((hasDryThought || needsKhmerBoost) && AudioCtx && (!htmlSegmentEffectCtxRef.current || htmlSegmentEffectCtxRef.current.state === 'closed')) {
           try {
             htmlSegmentEffectCtxRef.current = getSharedAudioContext();
           } catch (_err) {}
@@ -2489,8 +2490,8 @@ export function usePlayerAudioSync({
           ctx.resume().catch(() => {});
         }
       }
-      // Defer speech until video has enough data to advance its clock.
-      if (v.seeking || v.readyState < 3) {
+      // Defer speech until video has enough data to advance its clock (readyState >= 2 matches BGM).
+      if (v.seeking || v.readyState < 2) {
         if (!v.paused) videoBufferingRef.current = true;
         return;
       }
@@ -2574,7 +2575,7 @@ export function usePlayerAudioSync({
     };
 
     const handleSeeked = () => {
-      if (!v.paused && !v.seeking && v.readyState >= 3 && videoBufferingRef.current) {
+      if (!v.paused && !v.seeking && v.readyState >= 2 && videoBufferingRef.current) {
         videoBufferingRef.current = false;
       }
       const { voiceSettings: vs, cleanBgAudioUrl: bgUrl, isAudioBaked: ab } = segAudioConfigRef.current;
@@ -2589,7 +2590,7 @@ export function usePlayerAudioSync({
       const bg = cleanBgAudioRef.current;
       const isLoopBgm = Boolean(vs?.enableCustomBgm && vs?.customBgmUrl);
       const hasExtBg = isLoopBgm || Boolean(bgUrl);
-      if (bg && !ab && hasExtBg && !v.paused && v.readyState >= 3 && !videoBufferingRef.current) {
+      if (bg && !ab && hasExtBg && !v.paused && v.readyState >= 2 && !videoBufferingRef.current) {
         if (bg.readyState >= 1 && !bg.seeking && Number.isFinite(v.currentTime)) {
           const targetBgT = (isLoopBgm && Number.isFinite(bg.duration) && bg.duration > 0)
             ? (v.currentTime % bg.duration)
@@ -2605,7 +2606,7 @@ export function usePlayerAudioSync({
         const tlNow = seekedTlNow;
         preloadSegmentsAroundTime(tlNow, { forcePlaying: !v.paused, priority: true });
         if (v.paused) prewarmSegmentAudioAtTime(tlNow);
-        if (!v.paused && v.readyState >= 3 && !videoBufferingRef.current) {
+        if (!v.paused && v.readyState >= 2 && !videoBufferingRef.current) {
           syncWebAudioWithFallback({
             timelineNow: tlNow,
             playbackRate: v.playbackRate || 1.0,

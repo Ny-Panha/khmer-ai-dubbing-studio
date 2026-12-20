@@ -48,8 +48,13 @@ export function resolvePreservedStartSec(targetSeg) {
 
 export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant, existingVariants, newVoiceId) {
   const hitDur = cachedVariant.audioDurationSec || targetSeg.audioDurationSec || 2.5;
+  const committedDur = firstTruthy(
+    cachedVariant.audioFileDurationSec,
+    cachedVariant.finalAudioDuration,
+    cachedVariant.audioDurationSec,
+    hitDur
+  ) || hitDur;
   const preservedAudioStartSec = resolvePreservedStartSec(targetSeg);
-  const preservedTrimmed = Boolean(targetSeg.audioTrimmed || targetSeg.userTrimmed);
   const hasCachedBounds = cachedVariant.audioEndSec !== undefined &&
     cachedVariant.audioEndSec !== null &&
     cachedVariant.audioStartSec !== undefined &&
@@ -57,11 +62,9 @@ export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant,
   const hasMatchingCachedBounds = hasCachedBounds &&
     Math.abs(Number(cachedVariant.audioStartSec) - preservedAudioStartSec) < 0.02 &&
     Number(cachedVariant.audioEndSec) > preservedAudioStartSec;
-  const audioEndSec = preservedTrimmed && typeof targetSeg.audioEndSec === 'number'
-    ? targetSeg.audioEndSec
-    : (hasMatchingCachedBounds
-      ? Number(cachedVariant.audioEndSec)
-      : parseFloat((preservedAudioStartSec + hitDur).toFixed(2)));
+  const audioEndSec = hasMatchingCachedBounds
+    ? Number(cachedVariant.audioEndSec)
+    : parseFloat((preservedAudioStartSec + hitDur).toFixed(2));
   const freshInstantAudioUrl = addCacheBuster(cachedVariant.audioUrl) || cachedVariant.audioUrl;
   const nextAudioFile = cachedVariant.audioFile || targetSeg.audioFile;
   return {
@@ -80,6 +83,9 @@ export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant,
     audioDurationSec: hitDur,
     audioDuration: hitDur,
     finalAudioDuration: cachedVariant.finalAudioDuration ?? hitDur,
+    audioFileDurationSec: committedDur,
+    originalAudioDuration: committedDur,
+    rawAudioDur: committedDur,
     speed: cachedVariant.speed ?? assignedFields.speed ?? targetSeg.speed,
     appliedSpeed: cachedVariant.appliedSpeed ?? targetSeg.appliedSpeed,
     audioFileSpeed: cachedVariant.audioFileSpeed ?? cachedVariant.appliedSpeed ?? targetSeg.audioFileSpeed,
@@ -88,11 +94,13 @@ export function buildInstantHitSegment(targetSeg, assignedFields, cachedVariant,
     autoStretched: cachedVariant.autoStretched ?? targetSeg.autoStretched,
     audioStartSec: preservedAudioStartSec,
     audioEndSec,
-    audioOffset: targetSeg.audioOffset || 0,
-    audioTrimmed: preservedTrimmed,
-    userTrimmed: preservedTrimmed,
-    audioTrimStartSec: targetSeg.audioTrimStartSec,
-    audioTrimEndSec: targetSeg.audioTrimEndSec,
+    audioOffset: 0,
+    audioTrimmed: false,
+    userTrimmed: false,
+    audioTrimStartSec: undefined,
+    audioTrimEndSec: undefined,
+    renderedEnd: undefined,
+    renderedDuration: undefined,
     userShifted: Boolean(targetSeg.userShifted),
     trackRow: targetSeg.trackRow,
     trackId: targetSeg.trackId,
@@ -180,7 +188,13 @@ export function buildCommittedVoiceSeg({
       provenanceVerified: true,
     }),
   };
-  const preservedTrimmed = Boolean(targetSeg.audioTrimmed || targetSeg.userTrimmed);
+  const committedFileDur = firstTruthy(
+    regenerated.audioFileDurationSec,
+    regenerated.finalAudioDuration,
+    regenerated.audioDurationSec,
+    regenerated.audioDuration,
+    committedDur
+  ) || committedDur;
   return {
     ...regenerated,
     ...assignedFields,
@@ -196,12 +210,17 @@ export function buildCommittedVoiceSeg({
     audioDurationSec: committedDur,
     audioDuration: committedDur,
     finalAudioDuration: regenerated.finalAudioDuration ?? committedDur,
+    audioFileDurationSec: committedFileDur,
+    originalAudioDuration: committedFileDur,
+    rawAudioDur: committedFileDur,
     ...committedMetadata,
-    audioOffset: targetSeg.audioOffset || 0,
-    audioTrimmed: preservedTrimmed,
-    userTrimmed: preservedTrimmed,
-    audioTrimStartSec: targetSeg.audioTrimStartSec,
-    audioTrimEndSec: targetSeg.audioTrimEndSec,
+    audioOffset: 0,
+    audioTrimmed: false,
+    userTrimmed: false,
+    audioTrimStartSec: undefined,
+    audioTrimEndSec: undefined,
+    renderedEnd: undefined,
+    renderedDuration: undefined,
     userShifted: Boolean(targetSeg.userShifted),
     trackRow: targetSeg.trackRow,
     trackId: targetSeg.trackId,

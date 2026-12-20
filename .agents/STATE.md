@@ -7,6 +7,33 @@
 
 ## Last Session
 - **Tool:** Antigravity IDE (`/swarm`)
+- **Timestamp:** 2026-12-20 12:57 (UTC+7)
+- **Branch:** `fix/timeline-preview-voice-after-cut`
+- **Summary:** Fixed the `#10 -> #11 -> #12` timeline silence & overlap regression (proven on real `RiBenGaoXiao/ep_2` #12 where a regenerated `1.36s` standalone MP3 retained stale `audioOffset: 1.11` & `audioFileDurationSec: 3.007`, skipping the first 82% of #12 in both Timeline Play and Backend Export):
+  1. **Frontend (`frontend/src/hooks/audio-dubbing/singleClipVoiceHelpers.js`, `voiceSwitchMetadata.js`, `useSingleClipVoiceSwitch.js`, `useSingleSegmentRegen.js`, `useSpeakerVoiceActions.js`, `speakerVoiceHelpers.js`, `ttsBatchHelpers.js`, `frontend/src/utils/audioSyncUtils.js`, `webAudioScheduler.js`, `frontend/src/components/player/usePlayerAudioSync.js`):**
+     - Reset `audioOffset: 0`, updated `audioFileDurationSec`/`originalAudioDuration`/`rawAudioDur`, and cleared stale split `audioTrimmed`/`userTrimmed`/`audioTrimStartSec`/`audioTrimEndSec` on newly synthesized/switched standalone MP3s while preserving `audioStartSec` and updating `audioEndSec`.
+     - Added `isStaleParentAudioFileMetadata(seg, realLoadedAudioDur)` self-heal (`recordedFileDur > realDur + 0.25` -> `audioOffset = 0` and use `realLoadedAudioDur`) in timeline preview and WebAudioScheduler while preserving legitimate un-regenerated splits/left-trims.
+     - Aligned `resolveSegmentAudioUrl` (scope-checks only the selected candidate URL so stale sibling `rawAudioPath`/`audioPath` never rejects a valid `audioUrl`), enabled speech sync at `readyState >= 2` (matching BGM), and routed HTMLAudio `khmerVolume > 1.001` through Web Audio GainNode + limiter only when `ctx.state === 'running'` (falling back to native `audio.volume = Math.min(1, effectiveGain)` when suspended so Khmer voice never mutes).
+  2. **Backend & Export (`backend/services/ttsService.js`, `backend/routes/audio/ttsSingleSegmentHandler.js`, `backend/services/ffmpeg/ffmpegAudioMixAndDucking.js`, `backend/services/ffmpegService.js`):**
+     - Reset `audioOffset: 0`, cleared `audioTrimStartSec`/`audioTrimEndSec`, set `audioFileDurationSec: finalDuration`, and cleared stale split `audioTrimmed`/`userTrimmed` on newly synthesized/loaded standalone MP3s while preserving `audioStartSec` and updating `audioEndSec`.
+     - Added `isStaleReplacedAudioFileMetadata` & `resolveEffectiveSegmentAudioOffset` self-heal (`audioFileDurationSec > realProbedFileDur + 0.25` -> `audioOffset = 0` + clamp slice duration to probed playable duration) across `buildSegmentMixFilterChain`, `createSynchronizedNarrationAudio` (single & multi-segment), and `renderDubbedVideoWithDucking` fallback path while 100% preserving `audioOffset` on legitimate splits/trims.
+  3. **Tests Added/Updated:** `frontend/src/utils/ep2SilenceOverlapRegression.test.js` (6 tests), `backend/tests/stale_offset_and_overlap_export_parity.test.js` (4 tests, including real FFmpeg PCM verification of `#10 -> #11 -> #12` overlap & stale-offset self-heal), `backend/tests/voice_provenance_cache_isolation.test.js` (updated test #3).
+- **Automated Verification:**
+  - `npm run check:all`: **PASS** (216/216 core offline tests, backend/frontend lint 0 errors, Vite build, syntax & Python checks)
+  - `npm --prefix frontend run build`: **PASS** (`✓ 2120 modules transformed`)
+  - Frontend tests (`node --test frontend/src/utils/*.test.js`): **53/53 PASS**
+  - Backend regression tests (`stale_offset_and_overlap_export_parity.test.js`, `voice_provenance_cache_isolation.test.js`, `split_trim_audio_export_parity.test.js`, `regenerate_split_audio_offset_reset.test.js`): **18/18 PASS** (including real FFmpeg PCM check)
+  - `git diff --check`: **PASS**; zero leftover test projects in `backend/uploads/projects/`; `telegram_vip_bot/` untouched.
+- **Manual Test Checklist (pending live Studio run):**
+  1. Click `Listen` on `#10`, `#11`, `#12` and confirm all 3 are loud and clear.
+  2. Click `Timeline Play` over the same `#10 -> #11 -> #12` range and confirm all 3 Khmer lines play loudly in order with `#11`/`#12` overlap warning preserved and no silence/skip/doubling.
+  3. Cut a clip on the timeline and `Timeline Play` again to confirm both halves play cleanly.
+  4. Reload the page and `Timeline Play` again to confirm offsets/durations persisted.
+  5. Export the episode and spot-check that exported audio matches `Timeline Play`.
+- **Status:** **PARTIAL** (all automated checks PASS; live Studio browser listening & export spot-check pending manual run).
+
+### Previous Entry (2026-12-20 12:30)
+- **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-20 12:30 (UTC+7)
 - **Branch:** `fix/timeline-preview-voice-after-cut`
 - **Summary:** Restored timeline preview voice playback and preview-to-export parity after cutting, splitting, or trimming voice clips:

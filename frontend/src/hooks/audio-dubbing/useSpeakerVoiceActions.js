@@ -197,7 +197,7 @@ export function useSpeakerVoiceActions({
             voiceId: newVoiceId,
             forceVoice: true,
             forceRegen: false,
-            preserveTrim: true,
+            preserveTrim: false,
             interactive: false,
             voiceSwitch: true,
             timeoutMs: 120000,

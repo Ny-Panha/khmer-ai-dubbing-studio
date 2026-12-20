@@ -6,6 +6,7 @@ import {
   resolveSegmentTimelineEndBound,
   buildNextSpokenSegmentStartMap,
   isSegmentVoiceSwitching,
+  isStaleParentAudioFileMetadata,
 } from './audioSyncUtils.js';
 import { isSegmentMuted } from './canonicalSchemas.js';
 import {
@@ -192,9 +193,11 @@ export function syncMediaElementInnerThoughtEffect(el, {
 } = {}) {
   if (!el || !stateMap) return false;
   let state = stateMap.get(el);
+  const nextGain = muted ? 0 : Math.max(0, Math.min(3.0, Number(targetVolume) || 0));
+  const needsBoost = !muted && nextGain > 1.001;
 
   if (!state) {
-    if (!enableReverb) return false;
+    if (!enableReverb && !needsBoost) return false;
     if (!ctx || ctx.state === 'closed' || typeof ctx.createMediaElementSource !== 'function') return false;
     if (onlyWhenRunning && ctx.state !== 'running') return false;
     try {
@@ -205,6 +208,7 @@ export function syncMediaElementInnerThoughtEffect(el, {
         ctx,
         sourceNode,
         routeGain,
+        limiter: null,
         effectChain: null,
         effectKey: null,
         connectedDirect: false,
@@ -217,7 +221,6 @@ export function syncMediaElementInnerThoughtEffect(el, {
 
   if (!state.ctx || state.ctx.state === 'closed') return false;
   const activeCtx = state.ctx;
-  const nextGain = muted ? 0 : Math.max(0, Math.min(2.0, Number(targetVolume) || 0));
   try {
     if (typeof state.routeGain.gain.setValueAtTime === 'function') {
       state.routeGain.gain.setValueAtTime(nextGain, activeCtx.currentTime || 0);
@@ -237,6 +240,10 @@ export function syncMediaElementInnerThoughtEffect(el, {
   }
 
   try { state.routeGain.disconnect(); } catch (_err) { }
+  if (state.limiter) {
+    try { state.limiter.disconnect(); } catch (_err) { }
+    state.limiter = null;
+  }
   if (state.effectChain) {
     state.effectChain.disconnect();
     state.effectChain = null;
@@ -253,6 +260,23 @@ export function syncMediaElementInnerThoughtEffect(el, {
     }
   }
 
+  if (typeof activeCtx.createDynamicsCompressor === 'function') {
+    try {
+      const limiter = activeCtx.createDynamicsCompressor();
+      limiter.threshold.value = -1.0;
+      limiter.knee.value = 6.0;
+      limiter.ratio.value = 20.0;
+      limiter.attack.value = 0.003;
+      limiter.release.value = 0.05;
+      state.routeGain.connect(limiter);
+      limiter.connect(activeCtx.destination);
+      state.limiter = limiter;
+      state.connectedDirect = true;
+      state.effectKey = 'clean';
+      return true;
+    } catch (_err) { }
+  }
+
   state.routeGain.connect(activeCtx.destination);
   state.connectedDirect = true;
   state.effectKey = 'clean';
@@ -265,6 +289,7 @@ export function disconnectMediaElementInnerThoughtEffect(el, stateMap) {
   if (!state) return;
   try { state.sourceNode?.disconnect(); } catch (_err) { }
   try { state.routeGain?.disconnect(); } catch (_err) { }
+  try { state.limiter?.disconnect(); } catch (_err) { }
   try { state.effectChain?.disconnect(); } catch (_err) { }
   stateMap.delete(el);
 }
@@ -1586,8 +1611,13 @@ export class WebAudioScheduler {
         const useRealtimeReverb = shouldApplyRealtimeInnerThoughtReverb(seg, sUrl);
         const effectSignature = buildSegmentEffectSignature(seg, sUrl);
         const cachedEntry = sUrl ? this.lruCache.get(sUrl) : null;
-        const offsetGuardDur = (cachedEntry?.buffer && Number.isFinite(cachedEntry.buffer.duration) && cachedEntry.buffer.duration > 0.2)
+        const realBufferDur = (cachedEntry?.buffer && Number.isFinite(cachedEntry.buffer.duration) && cachedEntry.buffer.duration > 0.2)
           ? cachedEntry.buffer.duration
+          : null;
+        const hasStaleParentFileMeta = isStaleParentAudioFileMetadata(seg, realBufferDur);
+        const effectiveTrimmed = sTrimmed && !hasStaleParentFileMeta;
+        const offsetGuardDur = realBufferDur !== null
+          ? realBufferDur
           : ((typeof seg.audioFileDurationSec === 'number' && Number.isFinite(seg.audioFileDurationSec) && seg.audioFileDurationSec > 0.2)
             ? seg.audioFileDurationSec
             : ((typeof seg.originalAudioDuration === 'number' && Number.isFinite(seg.originalAudioDuration) && seg.originalAudioDuration > 0.2)
@@ -1595,8 +1625,10 @@ export class WebAudioScheduler {
               : ((typeof seg.rawAudioDur === 'number' && Number.isFinite(seg.rawAudioDur) && seg.rawAudioDur > 0.2)
                 ? seg.rawAudioDur
                 : (sTrimmed && rawOffset > 0 ? (rawOffset + rawDur * segmentRate) : rawDur * segmentRate))));
-        const guardedOffset = (offsetGuardDur > 0 && rawOffset >= offsetGuardDur) ? 0 : Math.max(0, rawOffset);
-        const leadSkipSec = (cachedEntry && guardedOffset === 0 && !seg.userTrimmed) ? (cachedEntry.leadSkipSec || 0) : 0;
+        const guardedOffset = (hasStaleParentFileMeta || (offsetGuardDur > 0 && rawOffset >= offsetGuardDur))
+          ? 0
+          : Math.max(0, rawOffset);
+        const leadSkipSec = (!hasStaleParentFileMeta && cachedEntry && guardedOffset === 0 && !seg.userTrimmed) ? (cachedEntry.leadSkipSec || 0) : 0;
         const baseOffset = guardedOffset + leadSkipSec;
         const nextSpokenSegStart = nextSpokenStartMap.get(seg) ?? null;
 
@@ -1608,14 +1640,14 @@ export class WebAudioScheduler {
         } = resolveScheduledClipWindow({
           seg,
           sStart,
-          sTrimmed,
+          sTrimmed: effectiveTrimmed,
           baseOffset,
           rawDur,
           segmentRate,
           buffer: cachedEntry?.buffer || null,
           nextSpokenSegStart,
         });
-        const playbackSignature = `${rawOffset}|${sTrimmed ? 1 : 0}|${Number.isFinite(seg.audioEndSec) ? seg.audioEndSec : ''}|${boundEnd ?? ''}|${rawDur}|${segmentRate}|${seg.speed ?? ''}|${seg.audioFileSpeed ?? ''}|${seg.appliedSpeed ?? ''}|${seg.speedPending ? 1 : 0}`;
+        const playbackSignature = `${guardedOffset}|${effectiveTrimmed ? 1 : 0}|${Number.isFinite(seg.audioEndSec) ? seg.audioEndSec : ''}|${boundEnd ?? ''}|${rawDur}|${segmentRate}|${seg.speed ?? ''}|${seg.audioFileSpeed ?? ''}|${seg.appliedSpeed ?? ''}|${seg.speedPending ? 1 : 0}`;
 
         activeKeyMap.set(key, { segStart: sStart, segEnd: sEnd, url: sUrl, playbackSignature });
         segMetaByIdx.set(idx, {

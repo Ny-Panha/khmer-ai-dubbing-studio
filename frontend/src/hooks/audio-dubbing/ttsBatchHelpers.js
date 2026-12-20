@@ -1,4 +1,4 @@
-import { detectSpeakerGender } from '../../utils/speakerUtils';
+import { detectSpeakerGender } from '../../utils/speakerUtils.js';
 import {
   firstTruthy,
   firstFiniteNumber,
@@ -6,7 +6,7 @@ import {
   buildVoiceVariantEntry,
   addCacheBuster,
   isCustomClipSpeed,
-} from './audioDubbingHelpers';
+} from './audioDubbingHelpers.js';
 
 const ZERO_GEMINI_SOURCES = new Set(['chatgpt_srt_bridge', 'imported_khmer_subtitles', 'khmer_direct']);
 const FEMALE_TOKENS = new Set(['FEMALE', 'GIRL', 'WOMAN']);
@@ -123,9 +123,30 @@ export function mergeBatchResultIntoSegment(seg, updated, activeVoiceId) {
       audioEffect
     );
   }
+  const hasFreshBatchAudio = Boolean(updated.audioUrl || updated.audioFile || updated.audioPath);
+  const batchFileDur = firstTruthy(
+    updated.audioFileDurationSec,
+    updated.finalAudioDuration,
+    updated.audioDurationSec,
+    updated.audioDuration
+  );
   return {
     ...seg,
     ...updated,
+    ...(hasFreshBatchAudio ? {
+      audioOffset: 0,
+      audioTrimmed: false,
+      userTrimmed: false,
+      audioTrimStartSec: undefined,
+      audioTrimEndSec: undefined,
+      renderedEnd: undefined,
+      renderedDuration: undefined,
+      ...(Number.isFinite(Number(batchFileDur)) && Number(batchFileDur) > 0 ? {
+        audioFileDurationSec: Number(batchFileDur),
+        originalAudioDuration: Number(batchFileDur),
+        rawAudioDur: Number(batchFileDur),
+      } : {}),
+    } : {}),
     voiceAudioVariants: updatedVariants,
   };
 }
@@ -205,12 +226,26 @@ export function buildSingleRegenMergedSegment({
     audioEffect,
     textToUse,
   });
+  const committedFileDur = firstTruthy(
+    updatedSeg.audioFileDurationSec,
+    updatedSeg.finalAudioDuration,
+    updatedSeg.audioDurationSec,
+    updatedSeg.audioDuration,
+    effAudioDur
+  ) || effAudioDur;
   const merged = {
     ...currentItem,
     ...updatedSeg,
-    audioOffset: updatedSeg.audioOffset ?? currentItem.audioOffset ?? 0,
-    audioTrimmed: updatedSeg.audioTrimmed ?? currentItem.audioTrimmed ?? false,
-    userTrimmed: updatedSeg.userTrimmed ?? currentItem.userTrimmed ?? false,
+    audioOffset: 0,
+    audioTrimmed: false,
+    userTrimmed: false,
+    audioTrimStartSec: undefined,
+    audioTrimEndSec: undefined,
+    renderedEnd: undefined,
+    renderedDuration: undefined,
+    audioFileDurationSec: committedFileDur,
+    originalAudioDuration: committedFileDur,
+    rawAudioDur: committedFileDur,
     khmer: textToUse,
     khmerText: textToUse,
     khmerTranslatedText: textToUse,

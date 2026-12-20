@@ -47,11 +47,9 @@ export function resolveCommittedVoiceAudioMetadata({
     regenerated.audioStartSec !== null &&
     Number.isFinite(Number(regenerated.audioStartSec)) &&
     Math.abs(Number(regenerated.audioStartSec) - committedAudioStartSec) > 0.005;
-  const audioEndSec = (targetSeg.audioTrimmed || targetSeg.userTrimmed) && typeof targetSeg.audioEndSec === 'number'
-    ? targetSeg.audioEndSec
-    : (hasRegeneratedEnd && !regeneratedStartDiffers
-      ? Number(regenerated.audioEndSec)
-      : parseFloat((committedAudioStartSec + committedDurationSec).toFixed(2)));
+  const audioEndSec = hasRegeneratedEnd && !regeneratedStartDiffers
+    ? Number(regenerated.audioEndSec)
+    : parseFloat((committedAudioStartSec + committedDurationSec).toFixed(2));
 
   return {
     speed,

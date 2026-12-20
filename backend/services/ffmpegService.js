@@ -72,6 +72,8 @@ const {
   resolveSegmentStartSec,
   computeAdaptiveCrossfadeDuration,
   computeOverlapCrossfadePlan,
+  isStaleReplacedAudioFileMetadata,
+  resolveEffectiveSegmentAudioOffset,
   buildSegmentMixFilterChain,
   createSynchronizedNarrationAudio,
 } = require("./ffmpeg/ffmpegAudioMixAndDucking");
@@ -554,9 +556,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
         let isEndClamped = false;
         const rawOffset0 = typeof seg.audioOffset === "number" && !isNaN(seg.audioOffset) ? seg.audioOffset : 0;
         let probedPlayableDur = null;
-        let probedFileDur = (Number.isFinite(Number(seg.audioFileDurationSec)) && Number(seg.audioFileDurationSec) > 0.05)
-          ? Number(seg.audioFileDurationSec)
-          : null;
+        let probedFileDur = null;
         const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
         if (isTrimmed && typeof seg.audioEndSec === "number" && typeof seg.audioStartSec === "number" && seg.audioEndSec > seg.audioStartSec) {
           trimDur = Math.max(0.1, parseFloat((seg.audioEndSec - seg.audioStartSec).toFixed(3)));
@@ -570,9 +570,13 @@ async function renderDubbedVideoWithDucking(options = {}) {
             const probed = await getMediaDuration(seg.audioPath);
             if (Number.isFinite(probed) && probed > 0.05) {
               probedFileDur = probed;
-              const effOff = rawOffset0 >= probed ? 0 : Math.max(0, rawOffset0);
+              const staleMeta = isStaleReplacedAudioFileMetadata(seg, probed);
+              const effOff = resolveEffectiveSegmentAudioOffset(seg, probed);
               probedPlayableDur = Math.max(0.05, parseFloat(((probed - effOff) / speedFactor).toFixed(3)));
               if (!trimDur) {
+                segDur = probedPlayableDur;
+              } else if (staleMeta && trimDur > probedPlayableDur) {
+                trimDur = probedPlayableDur;
                 segDur = probedPlayableDur;
               }
             }
@@ -597,8 +601,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
             segDur = boundDur;
           }
         }
-        const rawOffset = rawOffset0;
-        const audioOffset = (probedFileDur !== null && rawOffset >= probedFileDur) ? 0 : Math.max(0, rawOffset);
+        const audioOffset = resolveEffectiveSegmentAudioOffset(seg, probedFileDur);
         return { seg, segStart, segDur, trimDur, audioOffset, speedFactor, isEndClamped };
       }));
 
@@ -2077,6 +2080,8 @@ module.exports = {
   resolveSegmentStartSec,
   computeAdaptiveCrossfadeDuration,
   computeOverlapCrossfadePlan,
+  isStaleReplacedAudioFileMetadata,
+  resolveEffectiveSegmentAudioOffset,
   buildSegmentMixFilterChain,
   generateSrtFile,
   createSynchronizedNarrationAudio,

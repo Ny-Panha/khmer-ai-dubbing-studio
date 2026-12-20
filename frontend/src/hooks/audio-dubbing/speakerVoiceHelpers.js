@@ -3,7 +3,7 @@ import {
   resolveEffectiveDelivery,
   buildVoiceVariantEntry,
   addCacheBuster,
-} from './audioDubbingHelpers';
+} from './audioDubbingHelpers.js';
 
 export function buildSpeakerCommittedSeg(seg, res, { newVoiceId, returnedSpeakerVoice, activeSpeed, appearance }) {
   const cacheBustedUrl = addCacheBuster(res?.audioUrl);
@@ -30,12 +30,46 @@ export function buildSpeakerCommittedSeg(seg, res, { newVoiceId, returnedSpeaker
       provenanceVerified: true,
     });
   }
+  const hasFreshStandaloneAudio = Boolean(res?.audioUrl || res?.audioFile || res?.audioPath);
+  const committedDur = firstTruthy(
+    res?.finalAudioDuration,
+    res?.audioDurationSec,
+    res?.audioDuration,
+    seg.audioDurationSec
+  );
+  const committedFileDur = firstTruthy(res?.audioFileDurationSec, committedDur);
+  const preservedStart = typeof seg.audioStartSec === 'number' && !Number.isNaN(seg.audioStartSec)
+    ? seg.audioStartSec
+    : (typeof seg.startSec === 'number' && !Number.isNaN(seg.startSec) ? seg.startSec : 0);
+  const nextAudioEndSec = hasFreshStandaloneAudio
+    ? (typeof res?.audioEndSec === 'number' && !Number.isNaN(res.audioEndSec)
+      ? res.audioEndSec
+      : (Number.isFinite(Number(committedDur)) && Number(committedDur) > 0
+        ? parseFloat((preservedStart + Number(committedDur)).toFixed(2))
+        : seg.audioEndSec))
+    : (res?.audioEndSec ?? seg.audioEndSec);
   return {
     ...seg,
     ...(res || {}),
     audioUrl: cacheBustedUrl || seg.audioUrl,
     audioFileName: res?.audioFileName || res?.audioFile || seg.audioFile || null,
     audioFileMissing: false,
+    ...(hasFreshStandaloneAudio ? {
+      audioStartSec: preservedStart,
+      audioEndSec: nextAudioEndSec,
+      audioOffset: 0,
+      audioTrimmed: false,
+      userTrimmed: false,
+      audioTrimStartSec: undefined,
+      audioTrimEndSec: undefined,
+      renderedEnd: undefined,
+      renderedDuration: undefined,
+      ...(Number.isFinite(Number(committedFileDur)) && Number(committedFileDur) > 0 ? {
+        audioFileDurationSec: Number(committedFileDur),
+        originalAudioDuration: Number(committedFileDur),
+        rawAudioDur: Number(committedFileDur),
+      } : {}),
+    } : {}),
     voiceId: newVoiceId,
     khmerVoiceId: newVoiceId,
     voice: newVoiceId,

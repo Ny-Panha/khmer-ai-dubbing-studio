@@ -40,6 +40,25 @@ function mergeVerifiedVoiceVariants(existingVariants, updatedVariants) {
 
 function mergeUpdatedSingleSegment(existingSeg, updatedSegment, resolvedVoiceMeta) {
   const preservedTrimmed = Boolean(updatedSegment.audioTrimmed || updatedSegment.userTrimmed);
+  const resolvedAudioFileDurationSec = (
+    typeof updatedSegment.audioFileDurationSec === "number" &&
+    Number.isFinite(updatedSegment.audioFileDurationSec) &&
+    updatedSegment.audioFileDurationSec > 0
+  )
+    ? updatedSegment.audioFileDurationSec
+    : (
+      typeof updatedSegment.finalAudioDuration === "number" &&
+      Number.isFinite(updatedSegment.finalAudioDuration) &&
+      updatedSegment.finalAudioDuration > 0
+        ? updatedSegment.finalAudioDuration
+        : (
+          typeof updatedSegment.audioDurationSec === "number" &&
+          Number.isFinite(updatedSegment.audioDurationSec) &&
+          updatedSegment.audioDurationSec > 0
+            ? updatedSegment.audioDurationSec
+            : existingSeg?.audioFileDurationSec
+        )
+    );
   const mergedVoiceVariants = mergeVerifiedVoiceVariants(
     existingSeg?.voiceAudioVariants,
     updatedSegment?.voiceAudioVariants
@@ -57,11 +76,12 @@ function mergeUpdatedSingleSegment(existingSeg, updatedSegment, resolvedVoiceMet
     ...(isReadySegment ? { error: null, _failed: false } : {}),
     audioOutdated: false,
     textStatus: "ready",
-    audioOffset: updatedSegment.audioOffset ?? existingSeg?.audioOffset ?? 0,
+    audioOffset: Number.isFinite(Number(updatedSegment.audioOffset)) ? Number(updatedSegment.audioOffset) : 0,
+    ...(resolvedAudioFileDurationSec ? { audioFileDurationSec: resolvedAudioFileDurationSec } : {}),
     audioTrimmed: preservedTrimmed,
     userTrimmed: preservedTrimmed,
-    audioTrimStartSec: updatedSegment.audioTrimStartSec ?? existingSeg?.audioTrimStartSec,
-    audioTrimEndSec: updatedSegment.audioTrimEndSec ?? existingSeg?.audioTrimEndSec,
+    audioTrimStartSec: updatedSegment.audioTrimStartSec ?? undefined,
+    audioTrimEndSec: updatedSegment.audioTrimEndSec ?? undefined,
   };
   return existingSeg ? reconcileSegmentTextAliasesFromPrev(merged, existingSeg) : merged;
 }
@@ -344,4 +364,5 @@ async function handleSingleSegmentTts(req, res, ctx) {
 
 module.exports = {
   handleSingleSegmentTts,
+  mergeUpdatedSingleSegment,
 };

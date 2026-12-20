@@ -129,13 +129,6 @@ export function resolveSegmentAudioUrl(segment, seriesId = null, episodeId = nul
     .filter((value) => typeof value === 'string' && value.trim());
   if (candidates.length === 0) return null;
 
-  // Reject immediately if any explicit URL/path on the segment belongs to a different series or episode
-  for (const explicit of [segment?.audioUrl, segment?.audioPath, segment?.rawAudioPath]) {
-    if (typeof explicit === 'string' && explicit.trim() && !isAudioUrlForEpisodeScope(explicit, seriesId, episodeId)) {
-      return null;
-    }
-  }
-
   const variantRef = getCurrentVoiceVariantAudioRef(segment, candidates[0]);
   const ref = variantRef || selectVoiceMatchingAudioRef(segment, candidates);
   if (!ref) return null;
@@ -746,6 +739,16 @@ export function buildNextSpokenSegmentStartMap(segments = []) {
   return nextMap;
 }
 
+export function isStaleParentAudioFileMetadata(seg, realLoadedAudioDur) {
+  if (!seg || typeof seg !== 'object') return false;
+  const loadedDur = Number(realLoadedAudioDur);
+  if (!Number.isFinite(loadedDur) || loadedDur <= 0.2) return false;
+  const recordedFileDur = [seg.audioFileDurationSec, seg.originalAudioDuration, seg.rawAudioDur]
+    .map((val) => Number(val))
+    .find((val) => Number.isFinite(val) && val > 0.2);
+  return Number.isFinite(recordedFileDur) && recordedFileDur > (loadedDur + 0.25);
+}
+
 export function computeSegmentAudioSyncTarget({
   seg,
   now,
@@ -770,8 +773,10 @@ export function computeSegmentAudioSyncTarget({
         : 2.5));
 
   const safePlaybackRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
-  const trueAudioDuration = (Number.isFinite(audioDuration) && audioDuration > 0.2)
-    ? audioDuration
+  const realLoadedAudioDur = (Number.isFinite(audioDuration) && audioDuration > 0.2) ? audioDuration : null;
+  const hasStaleParentFileMeta = isStaleParentAudioFileMetadata(seg, realLoadedAudioDur);
+  const trueAudioDuration = realLoadedAudioDur !== null
+    ? realLoadedAudioDur
     : ((typeof seg.audioFileDurationSec === 'number' && seg.audioFileDurationSec > 0)
       ? seg.audioFileDurationSec
       : ((typeof seg.originalAudioDuration === 'number' && seg.originalAudioDuration > 0)
@@ -779,16 +784,21 @@ export function computeSegmentAudioSyncTarget({
         : ((typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0) ? seg.rawAudioDur : segDur * safePlaybackRate)));
 
   const rawOffset = (typeof seg.audioOffset === 'number' && !isNaN(seg.audioOffset)) ? seg.audioOffset : 0;
-  const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
+  const rawTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
+  const isTrimmed = rawTrimmed && !hasStaleParentFileMeta;
   // Compare offset against real media file duration when loaded; when unloaded on a trimmed split slice,
   // avoid misclassifying valid right-slice offsets (where audioOffset >= slice duration) as stale.
-  const offsetGuardDur = (Number.isFinite(audioDuration) && audioDuration > 0.2)
-    ? audioDuration
-    : (isTrimmed && rawOffset > 0 ? (rawOffset + segDur) : segDur);
-  const segAudioOffset = (offsetGuardDur > 0 && rawOffset >= offsetGuardDur) ? 0 : Math.max(0, rawOffset);
+  // If recorded parent file duration exceeds the actual loaded file duration by >0.25s, the clip's MP3
+  // was replaced by a shorter standalone file while parent split offset/duration stayed stale -> self-heal to 0.
+  const offsetGuardDur = realLoadedAudioDur !== null
+    ? realLoadedAudioDur
+    : (rawTrimmed && rawOffset > 0 ? (rawOffset + segDur) : segDur);
+  const segAudioOffset = (hasStaleParentFileMeta || (offsetGuardDur > 0 && rawOffset >= offsetGuardDur))
+    ? 0
+    : Math.max(0, rawOffset);
 
   const safeDetectedSkip = (Number.isFinite(detectedLeadSkipSec) && detectedLeadSkipSec > 0) ? detectedLeadSkipSec : 0;
-  const autoLeadTrim = (segAudioOffset === 0 && !seg.userTrimmed && safeDetectedSkip > 0)
+  const autoLeadTrim = (!hasStaleParentFileMeta && segAudioOffset === 0 && !seg.userTrimmed && safeDetectedSkip > 0)
     ? safeDetectedSkip
     : 0;
 
