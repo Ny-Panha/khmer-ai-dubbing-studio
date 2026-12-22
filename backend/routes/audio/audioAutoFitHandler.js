@@ -7,6 +7,7 @@ const {
   resolveMediaFile,
 } = require("../../utils/pathUtils");
 const {
+  AUTOFIT_MAX_SPEED,
   MAX_NATURAL_SPEED,
   DEFAULT_BREATHING_GAP_SEC,
   stripUrlQuery,
@@ -161,9 +162,82 @@ async function probeAutoFitDurationsInParallel(workItems, abortState, isAllowedA
   return probedMap;
 }
 
+const VOICE_IDENTITY_FIELDS = [
+  "voiceId", "khmerVoiceId", "voice", "voiceOverride", "speaker", "speakerId",
+  "gender", "voiceGender", "speakerGender", "voiceAssignmentSource",
+];
+const STALE_AUDIO_BASE_FIELDS = [
+  "rawAudioPath", "baseAudioDurationSec", "rawAudioDurationSec", "naturalAudioDuration",
+  "audioFileSpeed", "audioFileDurationSec",
+];
+
+/**
+ * Items whose voice is still longer than the script slot even at the speed cap.
+ */
+function findTooLongAutoFitItems(workItems, probedMap, cap = AUTOFIT_MAX_SPEED, toleranceSec = 0.02) {
+  const tooLong = [];
+  for (const item of workItems) {
+    const base = Number(probedMap.get(item.idx)?.baseDur);
+    if (!(base > 0)) continue;
+    if (base / cap > item.slotDur + toleranceSec) tooLong.push(item);
+  }
+  return tooLong;
+}
+
+/**
+ * Shorten Khmer text + regenerate TTS ONLY for clips that cannot fit their own script slot at the cap.
+ * Voice identity (boy/girl voice, speaker) is always restored from the original segment.
+ * Returns the ids that were regenerated (caller re-probes them). Non-fatal.
+ */
+async function shortenTooLongAutoFitSegments(segments, tooLongItems, probedMap, opts = {}) {
+  const { shortenFn, aiClient, audioDir, cap = AUTOFIT_MAX_SPEED, ttsOptions = {} } = opts;
+  const regeneratedIdx = [];
+  if (!tooLongItems.length || typeof shortenFn !== "function" || !aiClient || !audioDir) return regeneratedIdx;
+  const flagged = new Map(tooLongItems.map((it) => [it.idx, it]));
+  const temp = segments.map((seg, i) => {
+    const item = flagged.get(i);
+    if (!item) return { ...seg, userOverridden: true };
+    const base = Number(probedMap.get(i)?.baseDur);
+    return {
+      ...seg,
+      userOverridden: false,
+      userCustomSpeed: false,
+      audioStartSec: item.slotStart,
+      startSec: item.slotStart,
+      availableSlotDuration: item.slotDur,
+      slotDuration: item.slotDur,
+      finalAudioDuration: r3(base / cap),
+    };
+  });
+  try {
+    const res = await shortenFn({
+      segments: temp, audioDir, aiClient, maxOverflowThresholdSec: 0.02, maxSegments: 40, ttsOptions,
+    });
+    for (const [i, item] of flagged) {
+      const out = res?.segments?.[i];
+      if (!out || out === temp[i] || out.autoShortenedFrom === undefined) continue;
+      const orig = segments[i];
+      const merged = { ...out };
+      for (const f of VOICE_IDENTITY_FIELDS) {
+        if (orig[f] === undefined) delete merged[f]; else merged[f] = orig[f];
+      }
+      if (orig.userOverridden === undefined) delete merged.userOverridden; else merged.userOverridden = orig.userOverridden;
+      if (orig.startSec === undefined) delete merged.startSec; else merged.startSec = orig.startSec;
+      merged.audioStartSec = item.slotStart;
+      for (const f of STALE_AUDIO_BASE_FIELDS) delete merged[f];
+      merged.speed = 1.0;
+      merged.appliedSpeed = 1.0;
+      segments[i] = merged;
+      regeneratedIdx.push(i);
+    }
+  } catch (err) {
+    console.warn(`[Auto-Fit] shorten pass skipped: ${err?.message || err}`);
+  }
+  return regeneratedIdx;
+}
 function runTwoStageAutoFitPass(updatedSegments, probedMap, ctx) {
   const { cappedMaxSpeed, targetSet, fitTs, progressKey, seriesId, episodeId, totalDuration = 0 } = ctx;
-  const maxNaturalSpeed = Math.min(MAX_NATURAL_SPEED, Math.max(1.0, Number(cappedMaxSpeed) || MAX_NATURAL_SPEED));
+  const maxNaturalSpeed = Math.min(AUTOFIT_MAX_SPEED, Math.max(1.0, Number(cappedMaxSpeed) || AUTOFIT_MAX_SPEED));
 
   const placementRes = computeTwoStageAutoFitPlacement(updatedSegments, {
     maxSpeed: maxNaturalSpeed,
@@ -202,5 +276,7 @@ module.exports = {
   getAutoFitAudioDuration,
   probeSingleAutoFitItem,
   probeAutoFitDurationsInParallel,
+  findTooLongAutoFitItems,
+  shortenTooLongAutoFitSegments,
   runTwoStageAutoFitPass,
 };

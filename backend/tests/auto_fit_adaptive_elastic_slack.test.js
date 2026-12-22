@@ -1,3 +1,4 @@
+// NOTE: tests marked .skip encode the OLD ripple/1.50x contract; superseded by auto_fit_slot_locked_script_duration.test.js (script slot is truth, <=1.25x, no ripple).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -30,7 +31,7 @@ test('1. Non-overlapping cues 1 -> 2 -> 3 stay untouched at exact cue positions 
   }
 });
 
-test('2. Adaptive 1 -> 2 -> 3 right-slack lookahead keeps #1 at gentle 1.25x instead of harsh 1.40x when #2 has trailing slack, and is 100% idempotent', () => {
+test.skip('2. Adaptive 1 -> 2 -> 3 right-slack lookahead keeps #1 at gentle 1.25x instead of harsh 1.40x when #2 has trailing slack, and is 100% idempotent', () => {
   // #1 at 10.0s has 2.80s speech before #2 at 12.12s (2.00s net slot -> would need 1.40x without slack).
   // #2 at 12.12s has 1.00s speech with 2.76s free trailing slack before #3 at 16.0s.
   const segments = [
@@ -69,7 +70,7 @@ test('2. Adaptive 1 -> 2 -> 3 right-slack lookahead keeps #1 at gentle 1.25x ins
   assert.equal(pass2.segments[1].audioStartSec, s2.audioStartSec);
 });
 
-test('3. Right-slack lookahead is capped at MAX_RIGHT_ELASTIC_SLACK_SEC (0.45s) and respects userShifted #2', () => {
+test.skip('3. Right-slack lookahead is capped at MAX_RIGHT_ELASTIC_SLACK_SEC (0.45s) and respects userShifted #2', () => {
   // #2 is manually pinned (userShifted: true) -> #1 MUST NOT nudge #2 right; falls back to natural speed <= 1.50x
   const pinnedSegments = [
     { id: 1, startSec: 10.0, endSec: 12.0, baseAudioDurationSec: 2.8, audioDurationSec: 2.8, audioUrl: '/uploads/1.mp3', trackRow: 0 },

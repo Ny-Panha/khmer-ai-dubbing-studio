@@ -1,5 +1,8 @@
 const fs = require("fs");
-const { MAX_NATURAL_SPEED } = require("../../utils/autoFitPlacement");
+const { AUTOFIT_MAX_SPEED: MAX_NATURAL_SPEED } = require("../../utils/autoFitPlacement");
+const { getGeminiClient } = require("../../services/geminiService");
+const { autoShortenOverflowingSegments } = require("../../services/pipeline/stages/stage9_generateSegmentTTS");
+const { ensureProjectDirs } = require("../../utils/pathUtils");
 const {
   readSeriesManifestAsync,
   readEpisodeMetadataAsync,
@@ -16,6 +19,8 @@ const {
   createAllowedAutoFitAudioPathChecker,
   buildAutoFitWorkItems,
   probeAutoFitDurationsInParallel,
+  findTooLongAutoFitItems,
+  shortenTooLongAutoFitSegments,
   runTwoStageAutoFitPass,
 } = require("./audioAutoFitHandler");
 const {
@@ -291,7 +296,27 @@ async function handleAutoFitSpeed(req, res) {
         : res.status(499).json({ success: false, cancelled: true, error: "Cancelled by user" });
     }
 
-    const placementRes = runTwoStageAutoFitPass([...segments], probedMap, {
+    const fitSegments = [...segments];
+    const tooLongItems = findTooLongAutoFitItems(workItems, probedMap, cappedMaxSpeed);
+    if (tooLongItems.length > 0) {
+      let aiClient = null;
+      try { aiClient = getGeminiClient(); } catch (_e) { aiClient = null; }
+      const paths = ensureProjectDirs(seriesId, resolvedEpisodeId, seriesId);
+      const regenerated = await shortenTooLongAutoFitSegments(fitSegments, tooLongItems, probedMap, {
+        shortenFn: autoShortenOverflowingSegments,
+        aiClient,
+        audioDir: paths?.audioDir,
+        cap: cappedMaxSpeed,
+        ttsOptions: { seriesId, episodeId: resolvedEpisodeId, autoShortenTimeoutMs: 20000 },
+      });
+      if (regenerated.length > 0) {
+        const redo = buildAutoFitWorkItems(fitSegments, new Set(regenerated.map((i) => String(fitSegments[i].id ?? i))), isAllowedAutoFitAudioPath, mediaScope);
+        const reProbed = await probeAutoFitDurationsInParallel(redo, abortState, isAllowedAutoFitAudioPath, mediaScope);
+        for (const [k, v] of reProbed) probedMap.set(k, v);
+      }
+    }
+
+    const placementRes = runTwoStageAutoFitPass(fitSegments, probedMap, {
       cappedMaxSpeed,
       targetSet,
       fitTs,

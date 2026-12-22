@@ -57,6 +57,13 @@
 
 ### Previous Entry (2026-12-19 09:54)
 - **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-22 (UTC+7)
+- **Branch:** worktree `autofit_voice_speed_script_duration` (same commit b677e3a as `asr_timing_speech_interval`, which is checked out in another worktree). No branch created, nothing merged/pushed.
+- **Summary:** Auto-Fit is now slot-locked. Script start/end is truth: clip start = script start, speed = voice dur / script dur (ceil 2dp, cap 1.25x), no ripple. Too-long clips (> slot at 1.25x) run Khmer shorten + TTS regen (existing `autoShortenOverflowingSegments`) with voice identity (voiceId/gender/speaker) restored from the original segment; if still too long they stay at their own start and are flagged `audioOverrun`/`autoFitStatus: too_long` (yellow). Files: `backend/utils/autoFitWindow.js` (`computeSlotLockedFit`), `autoFitPlacement.js`, `autoFitSegmentHelpers.js`, `backend/routes/audio/audioAutoFitHandler.js`, `audioSpeedAndAutoFitRoutes.js`, UI hint in `BatchEpisodeCard.jsx`. New test `backend/tests/auto_fit_slot_locked_script_duration.test.js` (4/4). 9 old tests that asserted ripple/1.50x were `.skip`ped (superseded).
+- **Verification:** `npm run check:all` ALL GATES PASSED (208 pass / 0 fail, lint, Vite build). NOT done: live before/after EP #1-#11 screenshot, Listen vs timeline Play check, root-cause of #4/#9 boy->girl in the real project.
+- **Next Steps:** Restart backend, run Auto-Fit on the real EP, screenshot-verify; reproduce #4/#9 voice flip (likely in TTS generation/voice assignment, not Auto-Fit); rewrite skipped legacy tests to the new contract.
+
+### Previous Entry- **Tool:** Antigravity IDE
 - **Timestamp:** 2026-12-19 09:54 (UTC+7)
 - **Branch:** `fix/batch-download-all-srt` (branched from `main` at `ebaef78`, LOCAL commits only — NOT pushed, NOT merged to `main`)
 - **Summary:** Updated **"ទាញយក SRT ទាំងអស់ (Download All SRT)"** to download ONE merged continuous Khmer `.km.srt` file (instead of `.zip`) per Nha's request:

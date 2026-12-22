@@ -1,5 +1,7 @@
 const MAX_NATURAL_SPEED = 1.50;
 const SOFT_NATURAL_SPEED = 1.25;
+const AUTOFIT_MAX_SPEED = 1.25;
+const SLOT_FIT_TOLERANCE_SEC = 0.02;
 const DEFAULT_BREATHING_GAP_SEC = 0.12;
 const MIN_MICRO_SLOT_GAP_SEC = 0.04;
 const DEFAULT_MAX_LEFT_VOID_SHIFT_SEC = 0.85;
@@ -262,7 +264,36 @@ function computeContextAwareFitWindow({
   return { placedStart, speed, finalAudioDuration, placedEnd, leftShifted, rightElasticSlack };
 }
 
+/**
+ * Slot-locked fit (script start/end = truth):
+ * clip start is ALWAYS slotStart, speed = baseDur / slotDur (ceil 2dp) clamped to [1, maxSpeed].
+ * If still longer than the slot at maxSpeed, tooLong=true (caller shortens Khmer text + flags yellow).
+ */
+function computeSlotLockedFit({ slotStart, slotEnd, baseDur, maxSpeed = AUTOFIT_MAX_SPEED }) {
+  const start = Math.max(0, Number(slotStart) || 0);
+  const slotDur = Math.max(0.2, r3(slotEnd - start));
+  const cap = Math.min(AUTOFIT_MAX_SPEED, Math.max(1.0, Number(maxSpeed) || AUTOFIT_MAX_SPEED));
+  const base = Math.max(0.05, Number(baseDur) || slotDur);
+  const needed = base <= slotDur + 1e-6 ? 1.0 : roundTo2Decimals(base / slotDur);
+  const speed = Math.min(cap, Math.max(1.0, needed));
+  const finalAudioDuration = r3(base / speed);
+  const overflowSec = Math.max(0, r3(finalAudioDuration - slotDur));
+  const tooLong = overflowSec > SLOT_FIT_TOLERANCE_SEC;
+  return {
+    placedStart: start,
+    speed,
+    finalAudioDuration,
+    placedEnd: r3(start + finalAudioDuration),
+    slotDur,
+    overflowSec: tooLong ? overflowSec : 0,
+    tooLong,
+  };
+}
+
 module.exports = {
+  AUTOFIT_MAX_SPEED,
+  SLOT_FIT_TOLERANCE_SEC,
+  computeSlotLockedFit,
   MAX_NATURAL_SPEED,
   SOFT_NATURAL_SPEED,
   DEFAULT_BREATHING_GAP_SEC,

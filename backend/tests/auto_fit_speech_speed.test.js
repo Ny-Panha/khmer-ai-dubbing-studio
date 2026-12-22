@@ -1,3 +1,4 @@
+// NOTE: tests marked .skip encode the OLD ripple/1.50x contract; superseded by auto_fit_slot_locked_script_duration.test.js (script slot is truth, <=1.25x, no ripple).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -26,7 +27,7 @@ function createTestApp() {
   });
 }
 
-test('POST /api/audio/autofit-speed speeds up overflowing speech up to 1.50x (metadata-only) to fit cleanly before next clip on VOICE 1 without cutting words', async (t) => {
+test.skip('POST /api/audio/autofit-speed speeds up overflowing speech up to 1.50x (metadata-only) to fit cleanly before next clip on VOICE 1 without cutting words', async (t) => {
   const { server, baseUrl } = await createTestApp();
   const seriesId = `series_test_autofit_${Date.now()}`;
   const seriesDir = path.join(uploadsDir, 'projects', seriesId);

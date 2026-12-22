@@ -1,3 +1,4 @@
+// NOTE: tests marked .skip encode the OLD ripple/1.50x contract; superseded by auto_fit_slot_locked_script_duration.test.js (script slot is truth, <=1.25x, no ripple).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -224,7 +225,7 @@ test('4. autoStretchTtsAudio with compactInternalSilence shrinks mid-sentence de
   }
 });
 
-test('5. E2E POST /api/audio/autofit-speed fits overflowing #35 cleanly before #36 on VOICE 1 (v3 metadata-only + ripple)', async (t) => {
+test.skip('5. E2E POST /api/audio/autofit-speed fits overflowing #35 cleanly before #36 on VOICE 1 (v3 metadata-only + ripple)', async (t) => {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
   app.use('/api', audioRoutes);
@@ -345,7 +346,7 @@ test('5. E2E POST /api/audio/autofit-speed fits overflowing #35 cleanly before #
   assert.equal(ep.scriptData.segments[2].trackRow, 0);
 });
 
-test('6. E2E POST /api/audio/autofit-speed enforces v3_natural_ripple (max 1.50x + Smart Ripple on VOICE 1, 0 overlaps, 0 overruns)', async (t) => {
+test.skip('6. E2E POST /api/audio/autofit-speed enforces v3_natural_ripple (max 1.50x + Smart Ripple on VOICE 1, 0 overlaps, 0 overruns)', async (t) => {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
   app.use('/api', audioRoutes);

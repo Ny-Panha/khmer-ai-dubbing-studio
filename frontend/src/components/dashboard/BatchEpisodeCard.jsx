@@ -1519,7 +1519,7 @@ function BatchEpisodeCard({
                       <div style={{ fontSize: '11px', color: 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {isAutoFitted
                           ? (storedFitPctText ? `Fit ស្មើ VOICE 1 (${storedFitPctText})` : 'តម្រៀប VOICE 1 រួចរាល់')
-                          : (hasAnyVoiceForAutoFit ? 'ពន្លឿនឃ្លាលើស + តម្រៀប VOICE 1 (ដល់ 1.50x)' : 'រង់ចាំសំឡេង AI ជាមុនសិន')}
+                          : (hasAnyVoiceForAutoFit ? 'ពន្លឿនឃ្លាលើស + តម្រៀប VOICE 1 (ដល់ 1.25x)' : 'រង់ចាំសំឡេង AI ជាមុនសិន')}
                       </div>
                     </div>
                   </div>

@@ -13,6 +13,8 @@ const {
   computeStage1Speed,
   resolveRightElasticSlack,
   computeContextAwareFitWindow,
+  computeSlotLockedFit,
+  AUTOFIT_MAX_SPEED,
 } = require("./autoFitWindow");
 const {
   stripUrlQuery,
@@ -202,50 +204,15 @@ function capturePreviousSegmentSnap(seg, cur) {
   };
 }
 
-function resolveNextFitContext(out, spoken, k, ctx) {
-  if (k + 1 >= spoken.length) {
-    return { nextBoundaryStart: null, nextTrailingSlack: 0 };
-  }
-  const nextEntry = spoken[k + 1];
-  const nextSeg = out[nextEntry.origIdx];
-  const nextIsTargeted = !ctx.targetSet || ctx.targetSet.has(String(nextSeg.id ?? nextEntry.origIdx));
-  if (!nextIsTargeted) {
-    return { nextBoundaryStart: resolveUntargetedStart(nextSeg, nextEntry), nextTrailingSlack: 0 };
-  }
-
-  let nextTrailingSlack = 0;
-  if (!ctx.targetSet && !nextSeg.userShifted) {
-    const nextTiming = resolveFitAudioTiming(nextSeg, nextEntry.slotDur, ctx.probedMap?.get(nextEntry.origIdx));
-    const nextEndAt1x = nextEntry.slotStart + nextTiming.baseDur;
-    let nextLimit = null;
-    if (k + 2 < spoken.length) {
-      const nextNextStart = spoken[k + 2].slotStart;
-      const gapAfterNext = resolveEffectiveBreathingGap(nextNextStart - nextEntry.slotStart, ctx.gapSec);
-      nextLimit = nextNextStart - gapAfterNext;
-    } else if (ctx.totalDuration > nextEntry.slotStart + 0.35) {
-      nextLimit = ctx.totalDuration;
-    }
-    if (nextLimit !== null && nextLimit > nextEndAt1x + 0.05) {
-      nextTrailingSlack = r3(nextLimit - nextEndAt1x);
-    }
-  }
-  return { nextBoundaryStart: nextEntry.slotStart, nextTrailingSlack };
-}
-
-function fitSingleTwoStageSegment(seg, cur, nextCtx, prevPlacedEnd, ctx) {
+function fitSingleTwoStageSegment(seg, cur, ctx) {
   const prevSnap = capturePreviousSegmentSnap(seg, cur);
   const timing = resolveFitAudioTiming(seg, cur.slotDur, ctx.probedMap?.get(cur.origIdx));
-  const fittedWindow = computeContextAwareFitWindow({
+  // Script start/end is the truth: start is locked to slotStart, speed = voice dur / script dur (<= 1.25x).
+  const fittedWindow = computeSlotLockedFit({
     slotStart: cur.slotStart,
+    slotEnd: cur.slotEnd,
     baseDur: timing.baseDur,
-    prevPlacedEnd,
-    nextBoundaryStart: nextCtx.nextBoundaryStart,
-    nextTrailingSlack: nextCtx.nextTrailingSlack,
-    totalDuration: ctx.totalDuration,
-    gapSec: ctx.gapSec,
-    effectiveMaxSpeed: ctx.effectiveMaxSpeed,
-    isTargetedMode: Boolean(ctx.targetSet),
-    maxLeftShiftSec: ctx.maxLeftShiftSec,
+    maxSpeed: ctx.effectiveMaxSpeed,
   });
   const nextFit = {
     ...timing,
@@ -253,23 +220,25 @@ function fitSingleTwoStageSegment(seg, cur, nextCtx, prevPlacedEnd, ctx) {
     finalAudioDuration: fittedWindow.finalAudioDuration,
     placedStart: fittedWindow.placedStart,
     placedEnd: fittedWindow.placedEnd,
+    tooLong: fittedWindow.tooLong,
+    overflowSec: fittedWindow.overflowSec,
     fitTs: ctx.fitTs,
   };
   applyFittedSegmentMetadata(seg, nextFit);
   return {
     placedEnd: fittedWindow.placedEnd,
-    leftShifted: fittedWindow.leftShifted,
+    leftShifted: false,
+    tooLong: fittedWindow.tooLong,
     delta: buildTwoStageStatsDelta(seg, prevSnap, nextFit, cur.slotStart),
   };
 }
-
 function normalizeTwoStageOptions(options = {}) {
   const rawMax = Number(options.maxSpeed);
   const rawGap = Number(options.minGapSec);
   const rawTotalDur = Number(options.totalDuration);
   const rawMaxLeft = Number(options.maxLeftShiftSec);
   return {
-    effectiveMaxSpeed: Math.min(MAX_NATURAL_SPEED, Math.max(1.0, rawMax || MAX_NATURAL_SPEED)),
+    effectiveMaxSpeed: Math.min(AUTOFIT_MAX_SPEED, Math.max(1.0, rawMax || AUTOFIT_MAX_SPEED)),
     gapSec: Number.isFinite(rawGap) && rawGap >= 0 ? rawGap : DEFAULT_BREATHING_GAP_SEC,
     totalDuration: Number.isFinite(rawTotalDur) && rawTotalDur > 0 ? rawTotalDur : 0,
     maxLeftShiftSec: Number.isFinite(rawMaxLeft) && rawMaxLeft >= 0 ? rawMaxLeft : null,
@@ -317,7 +286,9 @@ function computeTwoStageAutoFitPlacement(segments = [], options = {}) {
     promotedToTrack1Count: 0,
     clearedFlagCount: 0,
     changedCount: 0,
+    tooLongCount: 0,
   };
+  const tooLongIndices = [];
   const stepLogs = [];
   let prevPlacedEnd = null;
 
@@ -330,10 +301,9 @@ function computeTwoStageAutoFitPlacement(segments = [], options = {}) {
       prevPlacedEnd = prevPlacedEnd === null ? existingEnd : Math.max(prevPlacedEnd, existingEnd);
       continue;
     }
-    const nextCtx = resolveNextFitContext(out, spoken, k, ctx);
-    const fitted = fitSingleTwoStageSegment(seg, cur, nextCtx, prevPlacedEnd, ctx);
+    const fitted = fitSingleTwoStageSegment(seg, cur, ctx);
     prevPlacedEnd = fitted.placedEnd;
-    if (fitted.leftShifted) stats.leftShiftedCount++;
+    if (fitted.tooLong) { stats.tooLongCount++; tooLongIndices.push(cur.origIdx); }
     accumulateTwoStageStats(stats, stepLogs, fitted.delta);
   }
 
@@ -349,6 +319,7 @@ function computeTwoStageAutoFitPlacement(segments = [], options = {}) {
     segments: out,
     ...stats,
     promotedIndices: promoted.promotedIndices,
+    tooLongIndices,
     rightNudgedCount: stats.rippledCount,
     resolvedOverlapsCount: stats.speedAdjustedCount + stats.realignedCount,
     remainingOverlapsCount: countRemainingSpokenOverlaps(out, spoken),
@@ -402,6 +373,7 @@ function resolveAutoFitNoOverlapPlacement(segments = [], opts = {}) {
 }
 
 module.exports = {
+  AUTOFIT_MAX_SPEED,
   MAX_NATURAL_SPEED,
   SOFT_NATURAL_SPEED,
   DEFAULT_BREATHING_GAP_SEC,
