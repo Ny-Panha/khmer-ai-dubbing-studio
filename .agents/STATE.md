@@ -6,7 +6,23 @@
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
 ## Last Session
-- **Tool:** Antigravity IDE (`/swarm`)
+- **Tool:** Antigravity IDE
+- **Timestamp:** 2026-12-22 21:25 (UTC+7)
+- **Branch:** `main` (pushed to `origin/main`; backup branch `backup/main-pre-merge-20261222` kept at `b677e3a`; `telegram_vip_bot/` untouched)
+- **Merged Commits on `main` (above `b677e3a`):**
+  1. `80e6b15` — `fix(playback): timeline preview playback, Khmer voice scheduler, media stream 416 and Step 4 speech-interval edits (previously uncommitted on main)`
+  2. `6e14a40` (`autofit_voice_speed_script_duration`) — `fix(autofit): slot-locked Auto-Fit (script start/end truth, speed cap 1.25x, shorten+regen too-long, voice identity preserved)`
+  3. `7f8ff0d` — `Merge branch 'autofit_voice_speed_script_duration'`
+  *(Note: `asr_timing_speech_interval` worktree was clean at `b677e3a` with 0 commits ahead; Step 4 speech-interval work was already in `80e6b15`. Unrequested worktrees `auto_boy_girl_step1` and `fix_series_sync_404` were left untouched.)*
+- **Verification:**
+  - `npm run check:all` on `main`: **PASS** (6/6 gates in 15.44s — Backend lint, Frontend lint, Frontend Vite build, Backend syntax, Python workers, Core offline tests **212/212 PASS, 0 fail**).
+  - `npm --prefix frontend run build`: **PASS** (1.98s).
+  - Feature suites (`auto_fit_slot_locked_script_duration.test.js`, `selective_clean_bgm.test.js`, `speechIntervals.test.js`): **20/20 PASS, 0 fail**.
+  - Live Studio (`http://localhost:5175` + restarted backend on port `5000`): **PARTIAL** — Studio opens cleanly (`Online`, 0 fatal errors), `SS2/ep_6` (`36` segments) Step 3 Auto-Fit ran (`200 OK`, `? Auto-Fit ???????`), every voice clip `#1..#23+` stays locked to its script start (no slot shifting), boy/girl voices preserved (`???? 30`, `????? 6`), screenshot verified. Clips longer than very short slots at `1.25x` cap still stagger to `A2/A3` with `??` badges; Step 4 Demucs Clean BGM was not triggered live on `ep_6` (verified offline via unit tests).
+- **Active Environment:** `main` synced with `origin/main`; Backend running on `http://localhost:5000` (main); Frontend Vite dev running on `http://localhost:5175`.
+- **Next Steps:** Run Step 4 Clean BGM live on `SS2/ep_6` when ready, and decide whether to merge remaining uncommitted work in `auto_boy_girl_step1` / `fix_series_sync_404`.
+
+### Previous Entry- **Tool:** Antigravity IDE (`/swarm`)
 - **Timestamp:** 2026-12-21 16:52 (UTC+7)
 - **Branch:** `main` (uncommitted, NOT merged/pushed, no branch created; existing Step 4 Clean BGM edits preserved, `telegram_vip_bot/` untouched)
 - **Summary:** Fixed Studio timeline preview playback jumping backward/replaying scenes, video frame freezes while playhead kept moving, replay-from-end playhead pin, and Khmer voice playback order/audibility/parity:
