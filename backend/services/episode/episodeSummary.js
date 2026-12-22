@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { summarizeScriptReview } = require('../pipeline/scriptReview');
 const path = require('path');
 const { isSegmentMuted, isSegmentSkipTts, getSegmentKhmerText } = require('../../models/segmentModel');
 const {
@@ -313,6 +314,7 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
 
   return {
     n: segmentCount,
+    reviewSummary: summarizeScriptReview(segments),
     tb: brokenScan.textBrokenCount || 0,
     vb: brokenScan.voiceBrokenCount || 0,
     b: brokenScan.totalBrokenCount || 0,

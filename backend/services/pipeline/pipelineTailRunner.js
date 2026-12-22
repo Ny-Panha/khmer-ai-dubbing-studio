@@ -8,6 +8,7 @@ const {
 } = require('./pipelineTypes');
 const { saveVerifiedChineseSrt } = require('./stages/stage3_extractChineseSubtitles');
 const { restoreScriptCorrections, applyFastVoiceEvidence } = require('./fastScriptVoice');
+const { scriptCompletionDetails } = require('./scriptReview');
 const { enrichCuesWithAcousticPitch } = require('./stages/stage4_analyzeDialogueAudio');
 const { generateModeSpecificScript } = require('./stages/stage6_generateModeSpecificScript');
 const { translateAndValidateKhmer } = require('./stages/stage7_translateAndValidateKhmer');
@@ -739,6 +740,7 @@ async function finalizeStages6To10AndPersist({
   const resultPayload = {
     success: isPipelineComplete,
     status: pipelineFinalStatus,
+    ...scriptCompletionDetails(pipelineFinalStatus, finalizedSegments),
     mode: scriptResult.mode,
     generationMode: mode,
     step1Timing,
@@ -828,7 +830,7 @@ async function finalizeStages6To10AndPersist({
       progress: isPipelineComplete ? 100 : 99,
       currentStage: pipelineFinalStatus,
       stageMessage: isPipelineComplete
-        ? completeMsg
+        ? (resultPayload.completedWithReview ? `${resultPayload.message} • ${completeMsg}` : completeMsg)
         : `Review needed: ${coverageReport.missingTranslationsCount || 0} missing/untranslated cue(s), ${coverageReport.ocrUnresolvedFramesCount || 0} unresolved OCR frame(s).`,
       finalResult: resultPayload,
     });

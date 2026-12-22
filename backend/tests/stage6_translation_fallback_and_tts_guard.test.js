@@ -771,3 +771,47 @@ test('503 recovery splits 17 missing cues into smaller requests and clears faile
     assert.notEqual(seg.translationWarning, 'TRANSLATION_FAILED');
   }
 });
+
+test('Focused fallback: Standard retires missing models and reaches the seventh strong model before Lite', async () => {
+  const attempts = [];
+  const last = 'gemini-flash-latest';
+  const result = await generateModeSpecificScript({
+    mode: GENERATION_MODES.MODE_A_DIALOGUE, generationMode: 'standard',
+    reconciledSegments: buildMockChineseSegments(1), durationSec: 10,
+    modelName: STAGE6_CASCADE_MODELS[0], retryDelayMs: 0,
+    aiClient: { models: { generateContent: async ({ model }) => {
+      attempts.push(model);
+      if (model !== last) throw Object.assign(new Error('404 NOT_FOUND: model not found'), { status: 404 });
+      return { text: JSON.stringify({ segments: [
+        { index: 1, speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'ខ្ញុំដឹងហើយ។' },
+      ] }) };
+    } } },
+  });
+  assert.equal(attempts.length, 7);
+  assert.deepEqual(attempts, [...STAGE6_CASCADE_MODELS]);
+  assert.equal(attempts.at(-1), last);
+  assert.equal(result.scriptSegments[0].khmerTranslatedText, 'ខ្ញុំដឹងហើយ។');
+  assert.equal(result.translationReport.untranslatedCount, 0);
+});
+
+test('Focused fallback: Script Fast survives Lite 404 and 503, then translates on strong Flash', async () => {
+  const attempts = [];
+  const result = await generateModeSpecificScript({
+    mode: GENERATION_MODES.MODE_A_DIALOGUE, generationMode: GENERATION_MODES.FAST_OCR,
+    reconciledSegments: buildMockChineseSegments(1), durationSec: 10,
+    modelName: 'gemini-3.5-flash-lite', retryDelayMs: 0,
+    aiClient: { models: { generateContent: async ({ model }) => {
+      attempts.push(model);
+      if (model === 'gemini-3.5-flash-lite') throw Object.assign(new Error('404 model not found'), { status: 404 });
+      if (model.includes('lite')) throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+      return { text: JSON.stringify({ segments: [
+        { index: 1, speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'ខ្ញុំយល់ហើយ។' },
+      ] }) };
+    } } },
+  });
+  assert.deepEqual(attempts, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite',
+    'gemini-flash-lite-latest', 'gemini-3.5-flash']);
+  assert.equal(result.scriptSegments[0].khmerTranslatedText, 'ខ្ញុំយល់ហើយ។');
+  assert.equal(result.scriptSegments[0].translationStatus, 'translated');
+  assert.equal(result.translationReport.untranslatedCount, 0);
+});

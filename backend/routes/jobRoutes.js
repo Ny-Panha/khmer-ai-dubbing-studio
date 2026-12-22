@@ -51,6 +51,7 @@ function serializeFinalResultSummary(finalResult) {
   return {
     success: finalResult.success,
     status: finalResult.status,
+    ...(finalResult.completedWithReview ? { completedWithReview: true, reviewSummary: finalResult.reviewSummary } : {}),
     episodeId: finalResult.episodeId,
     mode: finalResult.mode,
     generationMode: finalResult.generationMode,
