@@ -38,17 +38,42 @@ test('Corrected hydrated flags take precedence over stale summary data', () => {
   assert.deepEqual(scriptReview({ segments: [{ speakerReviewNeeded: true }] }), { count: 1, timing: 0, speaker: 1 });
 });
 
-test('Batch episode card renders advisory for Script and Voice and clears it after correction', async () => {
+async function loadCardRenderer() {
   const cardFile = fileURLToPath(new URL('../../components/dashboard/BatchEpisodeCard.jsx', import.meta.url));
   const { module: { default: Card } } = await runnerImport(cardFile, { configFile: false });
-  const render = (cardStageView, segment, status = 'completed') => renderToStaticMarkup(React.createElement(Card, {
+  return (cardStageView, segment, status = 'completed', overrides = {}) => renderToStaticMarkup(React.createElement(Card, {
     ep: { id: 'fixture', episodeNumber: 42, hasVideo: true, status: 'translated', hasAudio: true,
       summaryStats: { reviewSummary: summary }, scriptData: { segments: [segment], hasScript: true } },
     idx: 0, keyThemes: { 1: {} }, keyThemeCount: 1, poolTotalKeys: 1, cardStageView,
     selectedEpIds: new Set(), jobsByEpisodeId: new Map([['fixture', { status }]]),
     isEpisodeFullyDone: () => false, runnerStates: {}, runnerLiveStats: {},
-    completedTtsEpIds: new Set(), completedDemucsEpIds: new Set(), ttsLiveStats: {}, demucsLiveStats: {},
+    completedTtsEpIds: new Set(), completedDemucsEpIds: new Set(), ttsLiveStats: {}, demucsLiveStats: {}, ...overrides,
   }));
+}
+
+test('Script Fast distinguishes terminal review and stale job progress from a new run', async () => {
+  const render = await loadCardRenderer();
+  const clean = { ...cue, uncertainTiming: false, speakerReviewNeeded: false };
+  for (const stage of ['translate', 'all']) {
+    const html = render(stage, clean, 'review_needed');
+    assert.match(html, /Review needed/);
+    assert.doesNotMatch(html, /Completed with Review/);
+  }
+  assert.match(render('translate', clean, undefined, {
+    jobsByEpisodeId: new Map(),
+    ep: { id: 'fixture', status: 'voicing', scriptData: { status: 'review_needed', segments: [clean] } },
+  }), /Review needed/);
+  const running = render('translate', clean, undefined, {
+    jobsByEpisodeId: new Map([['fixture', { status: 'review_needed', progress: 99 }]]),
+    runnerStates: { translate: { status: 'running', currentEpId: 'fixture' } },
+    runnerLiveStats: { translate: { fixture: { isDone: false, jobId: 'new', percent: 35 } } },
+  });
+  assert.match(running, /35%/);
+  assert.doesNotMatch(running, /Review needed/);
+});
+
+test('Batch episode card renders advisory for Script and Voice and clears it after correction', async () => {
+  const render = await loadCardRenderer();
   for (const stage of ['translate', 'tts']) {
     assert.match(render(stage, cue), /Completed with Review/);
     assert.doesNotMatch(render(stage, { ...cue, uncertainTiming: false, speakerReviewNeeded: false }), /Completed with Review/);

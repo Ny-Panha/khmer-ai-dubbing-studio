@@ -388,6 +388,7 @@ function buildSlimVideo(ep) {
 function buildCachedSummaryPassthrough(ep) {
   const scriptMeta = ep.scriptData
     ? {
+      ...(ep.scriptData.status ? { status: ep.scriptData.status } : {}),
       totalSegments: Number(ep.scriptData.totalSegments || ep.summaryStats.n || 0),
       updatedAt: Number(ep.scriptData.updatedAt || 0),
     }
@@ -453,6 +454,7 @@ function buildEpisodeSummary(ep) {
     summaryStats,
     scriptData: ep.scriptData
       ? {
+          ...(ep.scriptData.status ? { status: ep.scriptData.status } : {}),
           totalSegments: segments.length,
           updatedAt: ep.scriptData.updatedAt || 0,
           ...(ep.scriptData.generationMode ? { generationMode: ep.scriptData.generationMode } : {}),

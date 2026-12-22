@@ -146,6 +146,10 @@ function BatchEpisodeCard({
   );
   const epNum = ep.episodeNumber || idx + 1;
   const repairLiveEntry = runnerLiveStats?.repair?.[ep.id] || null;
+  const translateLive = runnerLiveStats?.translate?.[ep.id];
+  // The job list can still contain the previous terminal result when a new run starts.
+  const freshTranslate = isRunnerTranslateActive && translateLive?.isDone === false &&
+    ['completed', 'review_needed'].includes(activeJob?.status);
   const effectiveActiveJob = isActiveRepairJob
     ? {
         ...(repairLiveEntry || {}),
@@ -163,7 +167,7 @@ function BatchEpisodeCard({
             ? activeJob.logs
             : (Array.isArray(repairLiveEntry?.logs) ? repairLiveEntry.logs : []),
       }
-    : (activeJob || runnerLiveStats?.translate?.[ep.id] || (isRunnerTranslateActive ? {
+    : ((freshTranslate ? translateLive : activeJob) || translateLive || (isRunnerTranslateActive ? {
         jobId: `runner-${ep.id}`,
         episodeId: ep.id,
         status: 'running',
@@ -280,9 +284,12 @@ function BatchEpisodeCard({
     (isDemucsReady ? 1 : 0);
 
   const isCompactStageMode = cardStageView !== 'all';
+  const scriptStatus = activeJob?.status ?? ep.scriptData?.status ?? ep.status;
+  const needsReview = scriptStatus === 'review_needed' && hasScript && !isRunning && !isQueued &&
+    !isFailed && !isCancelled && !epBrokenScan.textBrokenCount && !isEpisodeOcrOnlyPending(ep);
   const isFocusedStageDone =
     cardStageView === 'translate'
-      ? Boolean(hasScript && epBrokenScan.textBrokenCount === 0)
+      ? Boolean(hasScript && !needsReview && epBrokenScan.textBrokenCount === 0)
       : cardStageView === 'compact'
         ? isCompactDone
         : cardStageView === 'tts'
@@ -313,10 +320,13 @@ function BatchEpisodeCard({
   const isOcrOnlyPending = isEpisodeOcrOnlyPending(ep);
   const review = React.useMemo(() => scriptReview(ep.scriptData, ep.summaryStats?.reviewSummary),
     [ep.scriptData, ep.summaryStats]);
-  const showReview = review && hasScript && !isOcrOnlyPending && !epBrokenScan.textBrokenCount &&
+  const showReview = needsReview || (review && hasScript && !isOcrOnlyPending && !epBrokenScan.textBrokenCount &&
     !isRunning && !isQueued && !isFailed && !isCancelled &&
-    !['review_needed', 'failed', 'partial', 'cancelled'].includes(activeJob?.status ?? ep.status);
-  const focusedReview = showReview && isFocusedStageDone && ['translate', 'tts'].includes(cardStageView);
+    !['review_needed', 'failed', 'partial', 'cancelled'].includes(scriptStatus));
+  const reviewTitle = needsReview ? activeJob?.stageMessage || 'Script review needed' : review && reviewMessage(review);
+  const reviewLabel = needsReview ? 'Review needed' : review && `Completed with Review (${review.count})`;
+  const reviewDetail = needsReview ? 'Review needed' : review && `Review · ${review.count} ឃ្លា`;
+  const focusedReview = needsReview ? cardStageView === 'translate' : showReview && isFocusedStageDone && ['translate', 'tts'].includes(cardStageView);
   const isOcrOnlyModeSelected = pipelineMode === 'ocr_only';
   const isGptApiTranslated = Boolean(
     !isOcrOnlyPending &&
@@ -456,9 +466,9 @@ function BatchEpisodeCard({
           </div>
 
           {focusedReview ? (
-            <span data-testid={`ep-stage-status-${ep.id}`} title={reviewMessage(review)}
+            <span data-testid={`ep-stage-status-${ep.id}`} title={reviewTitle}
               style={{ color: '#FBBF24', fontSize: 11, fontWeight: 700 }}>
-              ⚠ Completed with Review ({review.count})
+              ⚠ {reviewLabel}
             </span>
           ) : isCompactStageMode ? (
             <span
@@ -591,8 +601,8 @@ function BatchEpisodeCard({
             </span>
           ) : null}
           {showReview && (
-            <span title={reviewMessage(review)} style={{ color: '#FBBF24', fontSize: 11 }}>
-              ⚠ Completed with Review ({review.count})
+            <span title={reviewTitle} style={{ color: '#FBBF24', fontSize: 11 }}>
+              ⚠ {reviewLabel}
             </span>
           )}
           {isFastOcr && (
@@ -929,6 +939,7 @@ function BatchEpisodeCard({
             {(isRunning || isFailed || isCancelled) ? (
               <div style={{ padding: 6 }}>
                 <EpisodeTranslateProgressCard
+                  key={effectiveActiveJob?.jobId || ep.id}
                   activeJob={effectiveActiveJob}
                   assignedKeyNum={assignedKeyNum}
                   episodeNumber={epNum}
@@ -1026,7 +1037,7 @@ function BatchEpisodeCard({
                       {isOcrOnlyPending || (!hasScript && isOcrOnlyModeSelected) ? '1. Subtitle ចិន (.SRT)' : '1. បកប្រែ Script'}
                     </div>
                     <div style={{ fontSize: '11px', color: isOcrOnlyPending ? '#6EE7B7' : (epBrokenScan.textBrokenCount > 0 ? '#FCA5A5' : (isChatGptTranslated ? '#22D3EE' : 'var(--text-dim)')), whiteSpace: 'nowrap' }}>
-                      {showReview ? <span title={reviewMessage(review)}>Review · {review.count} ឃ្លា</span> : hasScript
+                      {showReview ? <span title={reviewTitle}>{reviewDetail}</span> : hasScript
                         ? (isOcrOnlyPending
                           ? `SRT ចិន (${segmentCount} ឃ្លា) • រង់ចាំប្រែ`
                           : (epBrokenScan.textBrokenCount > 0
@@ -1379,7 +1390,7 @@ function BatchEpisodeCard({
                       </div>
                       <div style={{ fontSize: '11px', color: (isAudioOutdated || (!isAudioReady && hasScript && missingAudioCount === 0)) ? '#FBBF24' : 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {isAudioReady
-                          ? (isAudioOutdated ? 'សំឡេងចាស់ — គួរបង្កើតវិញ' : showReview ? `Review · ${review.count} ឃ្លា` : `រួចរាល់ (${segmentCount || '100%'} ឃ្លា)`)
+                          ? (isAudioOutdated ? 'សំឡេងចាស់ — គួរបង្កើតវិញ' : showReview ? reviewDetail : `រួចរាល់ (${segmentCount || '100%'} ឃ្លា)`)
                           : (hasScript
                             ? (missingAudioCount > 0
                               ? `នៅខ្វះ ${missingAudioCount} ឃ្លា`

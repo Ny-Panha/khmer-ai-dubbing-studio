@@ -5,6 +5,11 @@
 - **Zero Leftover Test Projects:** Tests MUST isolate temporary series/episode writes inside `os.tmpdir()` (or pass a temporary `projectsDir`) instead of `backend/uploads/projects/`. Any live test that writes a temporary folder or file MUST remove it in a `try/finally` block before exiting.
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
+## Last Session — Codex CLI 2026-12-23 06:27 UTC+7
+- Summary — SS2 EP6 read-only audit, job 1797957554887_ee37750a review_needed at 99, no ASR. Fixed Step 1 speaker progress regression, stale progress precedence, review card and summary status, and kept non-speech coverage. New focused tests passed 3 backend + 1 frontend.
+- Active Environment — No services started or changed. No episode processed.
+- Next Steps — Live UI/runtime version and transient missing voice count unverified. Preserve existing edits. Steps 2–4, push and deployment deferred.
+
 ## Last Session — Codex CLI 2026-12-22 23:34 UTC+7
 - Summary — Step 1 73fe78d adds optional completedWithReview and summary counts to completed results plus two fallback tests. Step 2 8189fb8 adds Script and Voice card and batch notices. Integrated locally only. Nine focused new tests passed across separate invocations including mocked fallback, API and synthetic UI rendering. No real episodes processed or earlier suites rerun.
 - Active Environment — No services started or restarted. Prior session recorded ports 5000 and 5175. No push or deployment.

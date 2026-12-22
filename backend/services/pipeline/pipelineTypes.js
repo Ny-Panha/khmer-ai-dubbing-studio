@@ -306,6 +306,10 @@ function createCanonicalSegment(raw = {}, index = 0, defaultMode = GENERATION_MO
   };
 }
 
+function isKeptNonSpeech(seg) {
+  return seg?.translationStatus === 'skipped_non_speech' && seg.keepOriginal === true && seg.skipTts === true;
+}
+
 function validateStrictSourceCueMapping(sourceCues = [], outputSegments = []) {
   const srcList = Array.isArray(sourceCues) ? sourceCues : [];
   const outList = Array.isArray(outputSegments) ? outputSegments : [];
@@ -342,7 +346,7 @@ function validateStrictSourceCueMapping(sourceCues = [], outputSegments = []) {
       missingChineseCueIds.push(refId);
     }
     const isKhmerInvalid = Boolean(
-      cn && (
+      cn && !isKeptNonSpeech(seg) && (
         seg.translationStatus === 'review_needed' ||
         !validateKhmerTranslationQuality(kh, cn).valid
       )
@@ -427,19 +431,21 @@ function computePipelineCompletenessReport({
   const strictMapping = hasSourceCues ? validateStrictSourceCueMapping(sourceCues, segs) : null;
 
   const extractedChineseCuesCount = segs.filter((s) => Boolean(String(s?.originalChineseText || s?.chineseText || '').trim())).length;
-  const translatedKhmerCuesCount = segs.filter((s) => Boolean(String(s?.khmerTranslatedText || s?.khmerText || '').trim()) && s?.translationStatus !== 'review_needed').length;
+  const keptCount = segs.filter(isKeptNonSpeech).length;
+  const translatedKhmerCuesCount = segs.filter((s) => !isKeptNonSpeech(s) && Boolean(String(s?.khmerTranslatedText || s?.khmerText || '').trim()) && s?.translationStatus !== 'review_needed').length;
   const effectiveSourceCount = hasSourceCues
     ? sourceCues.length
     : (verifiedSourceCuesCount > 0 ? verifiedSourceCuesCount : segs.length);
   const missingSubtitlesCount = hasSourceCues
     ? Math.max(0, strictMapping.missingSourceCueIds.length, strictMapping.missingChineseCueIds.length, effectiveSourceCount - extractedChineseCuesCount)
     : Math.max(0, effectiveSourceCount - extractedChineseCuesCount);
+  const requiredTranslations = Math.max(0, effectiveSourceCount - keptCount);
   const missingTranslationsCount = hasSourceCues
-    ? Math.max(0, strictMapping.invalidTranslationCueIds.length, strictMapping.missingSourceCueIds.length, effectiveSourceCount - translatedKhmerCuesCount)
-    : Math.max(0, effectiveSourceCount - translatedKhmerCuesCount);
-  const translationCompletenessPct = effectiveSourceCount > 0
-    ? parseFloat(((Math.min(translatedKhmerCuesCount, effectiveSourceCount) / effectiveSourceCount) * 100).toFixed(2))
-    : 0;
+    ? Math.max(0, strictMapping.invalidTranslationCueIds.length, strictMapping.missingSourceCueIds.length, requiredTranslations - translatedKhmerCuesCount)
+    : Math.max(0, requiredTranslations - translatedKhmerCuesCount);
+  const translationCompletenessPct = requiredTranslations > 0
+    ? parseFloat(((Math.min(translatedKhmerCuesCount, requiredTranslations) / requiredTranslations) * 100).toFixed(2))
+    : effectiveSourceCount > 0 ? 100 : 0;
   const ocrFrameCompletenessPct = ocrTotalFrames > 0
     ? parseFloat(((ocrVerifiedFrames / ocrTotalFrames) * 100).toFixed(2))
     : (ocrUnresolvedFrames === 0 ? 100 : 0);

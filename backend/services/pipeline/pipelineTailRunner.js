@@ -831,7 +831,7 @@ async function finalizeStages6To10AndPersist({
       currentStage: pipelineFinalStatus,
       stageMessage: isPipelineComplete
         ? (resultPayload.completedWithReview ? `${resultPayload.message} • ${completeMsg}` : completeMsg)
-        : `Review needed: ${coverageReport.missingTranslationsCount || 0} missing/untranslated cue(s), ${coverageReport.ocrUnresolvedFramesCount || 0} unresolved OCR frame(s).`,
+        : `Review needed: ${coverageReport.missingTranslationsCount || 0} missing or flagged translation(s), ${coverageReport.ocrUnresolvedFramesCount || 0} unresolved OCR frame(s).`,
       finalResult: resultPayload,
     });
   }

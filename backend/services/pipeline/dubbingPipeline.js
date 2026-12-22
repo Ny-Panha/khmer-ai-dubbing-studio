@@ -298,7 +298,7 @@ async function runDubbingPipeline({
       castRegistry: seriesGlossary?.characters || [],
       narratorGender,
       signal,
-      onSpeakerLog: (msg) => report('analyzeDialogueAudio', 54, `[SpeakerID] ${msg}`),
+      onSpeakerLog: (msg) => report('reconcileTimelineEvidence', 65, `[SpeakerID] ${msg}`),
       logContext: 'Pipeline',
     });
     inputSegmentsForScript = spkEnrich.cues;

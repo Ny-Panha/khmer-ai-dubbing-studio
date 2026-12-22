@@ -526,7 +526,15 @@ test('Script Fast honors explicit Flash Lite and applies final gender and derive
   assert.equal(stage6Res.scriptSegments[0].voice, 'km-KH-SreymomNeural');
 });
 
-test('Fast OCR continues beyond 65% without an unbound fs reference', async () => {
+test('Fast OCR continues beyond 65% without an unbound fs reference', () => simulateFastOcr());
+
+test('Script Fast speaker logs preserve reconciliation progress', async () => {
+  const events = await simulateFastOcr(true);
+  assert.ok(events.some(e => e.message.includes('[SpeakerID] fixture')));
+  assert.ok(events.every((e, i) => !i || e.percent >= events[i - 1].percent));
+});
+
+async function simulateFastOcr(logSpeaker = false) {
   const Module = require('node:module');
   const vm = require('node:vm');
   const pipelinePath = path.resolve(__dirname, '../services/pipeline/dubbingPipeline.js');
@@ -568,7 +576,10 @@ test('Fast OCR continues beyond 65% without an unbound fs reference', async () =
     }],
     [pipelineRequire.resolve('./pipelineTailRunner'), {
       saveVerifiedChineseSrtCheckpoint: () => 'verified.srt',
-      enrichAndIdentifySpeakers: async ({ cues }) => ({ cues, speakerIdentificationCalls: 0 }),
+      enrichAndIdentifySpeakers: async ({ cues, onSpeakerLog }) => {
+        if (logSpeaker) onSpeakerLog('fixture');
+        return { cues, speakerIdentificationCalls: 0 };
+      },
       finalizeOcrOnlySrtPipeline: async () => ({ success: true }),
       finalizeStages6To10AndPersist: async (args) => {
         finalizerArgs = args;
@@ -588,7 +599,7 @@ test('Fast OCR continues beyond 65% without an unbound fs reference', async () =
     const result = await runDubbingPipeline({
       videoPath,
       mode: GENERATION_MODES.FAST_OCR,
-      onProgress: (stage, percent) => progress.push({ stage, percent }),
+      onProgress: (stage, percent, message) => progress.push({ stage, percent, message }),
     });
 
     assert.equal(result.reachedFinalizer, true);
@@ -596,7 +607,34 @@ test('Fast OCR continues beyond 65% without an unbound fs reference', async () =
     assert.equal(finalizerArgs.reconciledSegments[0].chineseText, '你好');
     assert.equal(finalizerArgs.reconciledSegments[0].startSec, 1.15);
     assert.equal(finalizerArgs.reconciledSegments[0].endSec, 1.88);
+    return progress;
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
+}
+
+test('Script Fast kept non-speech stays mapped without masking missing dialogue or OCR', () => {
+  const { computePipelineCompletenessReport } = require('../services/pipeline/pipelineTypes');
+  const kept = { sourceCueId: 'a', chineseText: '啊', skipTts: true, keepOriginal: true, translationStatus: 'skipped_non_speech' };
+  const report = (finalizedSegments, ocrUnresolvedFrames = 0) =>
+    computePipelineCompletenessReport({ sourceCues: [kept], finalizedSegments, ocrUnresolvedFrames });
+  const ok = report([kept]);
+  assert.equal(ok.oneToOneMappingValid, true);
+  assert.equal(ok.translatedKhmerCuesCount, 0);
+  assert.equal(ok.missingTranslationsCount, 0);
+  assert.equal(ok.translationCompletenessPct, 100);
+  for (const rows of [[], [kept, kept]]) assert.equal(report(rows).oneToOneMappingValid, false);
+  assert.equal(report([kept], 3).oneToOneMappingValid, false);
+  for (const change of [{ keepOriginal: false }, { translationStatus: 'pending' },
+    { translationStatus: 'review_needed', khmerText: 'សួស្តី' }]) {
+    assert.deepEqual(report([{ ...kept, ...change }]).invalidTranslationCueIds, ['a']);
+  }
+});
+
+test('Script Fast review status survives both summary paths', () => {
+  const { buildEpisodeSummary } = require('../services/episode/episodeSummary');
+  const ep = { id: 'fixture', status: 'voicing', scriptData: { status: 'review_needed', segments: [{ id: 1 }] } };
+  const summary = buildEpisodeSummary(ep);
+  assert.equal(summary.scriptData.status, 'review_needed');
+  assert.equal(buildEpisodeSummary(summary).scriptData.status, 'review_needed');
 });
