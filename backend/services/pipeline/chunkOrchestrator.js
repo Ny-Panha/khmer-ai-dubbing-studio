@@ -13,6 +13,7 @@ const {
 const { isCrossChunkOriginPair, OCR_SCOPE_VERSION, isBottomDialogueOcrCue } = require('./stages/stage3VisionBatchRunner');
 const { resolveSubtitleOcrRoi, formatOcrRoiCacheTag } = require('../ocr/ocrRoiResolver');
 const { getSeriesMetadata } = require('../episode/episodeStorage');
+const { alignSubtitleSpeech } = require('./subtitleSpeechTiming');
 const { analyzeDialogueAudio } = require('./stages/stage4_analyzeDialogueAudio');
 const {
   reconcileTimelineEvidence,
@@ -344,6 +345,7 @@ async function runChunkedDubbingPipeline({
           cachedChunk.seriesId === effectiveSeriesId &&
           cachedChunk.episodeId === effectiveEpisodeId &&
           cachedChunk.videoSignature === videoSignature &&
+          (effectiveChunkMode !== GENERATION_MODES.FAST_OCR || cachedChunk.speechTimingVersion === 1) &&
           cachedChunk.ocrScopeVersion === OCR_SCOPE_VERSION &&
           cachedChunk.ocrRoiTag === chunkOcrRoiTag &&
           cachedChunk.characterRecognitionVersion === CHARACTER_RECOGNITION_VERSION &&
@@ -472,13 +474,18 @@ async function runChunkedDubbingPipeline({
 
         const ocrCuesCount = Array.isArray(ocrResult?.visualSegments) ? ocrResult.visualSegments.length : 0;
         const chunkHasUnresolvedOcr = hasUnresolvedOcr;
-        // Script Fast is subtitle-only + Acoustic + Speaker ID (NO ASR).
-        if (effectiveChunkMode === GENERATION_MODES.FAST_OCR) {
-          chunkSegments = deduplicateFastOcrCues(ocrResult.visualSegments || [], narratorGender);
-          visualOnlyCount = chunkSegments.length;
-          fusedCount = 0;
-
-          // Step 1B: Enrich Script Fast cues with Acoustic F0 Pitch & Speaker ID (NO ASR)
+        if (isFastOcr) {
+          const started = Date.now();
+          const analysis = await analyzeDialogueAudio({
+            videoPath, durationSec: chunk.durationSec, startOffsetSec: chunk.startSec,
+            aiClient, modelName: effectiveModelName, force: shouldForceScan, signal,
+          });
+          chunkAsrDurationMs = Date.now() - started;
+          checkAbort();
+          const cues = deduplicateFastOcrCues(ocrResult.visualSegments || [], narratorGender);
+          chunkSegments = alignSubtitleSpeech(cues, analysis.audioSegments);
+          fusedCount = chunkSegments.filter(c => c.timingSource === 'asr').length;
+          visualOnlyCount = chunkSegments.length - fusedCount;
           const spkEnrich = await enrichAndIdentifySpeakers({
             cues: chunkSegments,
             videoPath,
@@ -602,6 +609,7 @@ async function runChunkedDubbingPipeline({
             endSec: chunk.endSec,
             seriesId: effectiveSeriesId,
             episodeId: effectiveEpisodeId,
+            speechTimingVersion: 1,
             ocrScopeVersion: OCR_SCOPE_VERSION,
             ocrRoiTag: chunkOcrRoiTag,
             characterRecognitionVersion: CHARACTER_RECOGNITION_VERSION,

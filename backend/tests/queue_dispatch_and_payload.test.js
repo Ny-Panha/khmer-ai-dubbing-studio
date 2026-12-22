@@ -172,7 +172,7 @@ test('POST /api/jobs/generate routes through queue, strips plaintext apiKey on d
 
   // Synthetic video file in allowed uploads tree so resolveMediaFile finds it cleanly
   const tempMediaName = `test_q_route_${Date.now()}.mp4`;
-  const tempMediaPath = path.resolve(__dirname, '../uploads', tempMediaName);
+  const tempMediaPath = path.join(require('../utils/pathUtils').uploadsDir, tempMediaName);
   fs.writeFileSync(tempMediaPath, Buffer.alloc(16 * 1024, 0));
 
   const app = express();
@@ -219,11 +219,15 @@ test('POST /api/jobs/generate routes through queue, strips plaintext apiKey on d
         seriesId: 'series_route_test',
         episodeId: `ep_${i}`,
         apiKey: 'AIzaSyTEST_SECRET_KEY_1234567890',
-        mode: 'fast_ocr',
+        pipelineMode: 'fast_ocr',
+        generationMode: 'fast_ocr',
+        dubbingMode: 'dialogue',
+        ocrOnly: false,
       });
       assert.equal(res.status, 200, `Expected 200 for ep_${i}, got ${res.status}: ${JSON.stringify(res.data)}`);
       assert.equal(res.data.success, true);
       createdIds.push(res.data.jobId);
+      assert.equal(res.data.job.mode, 'fast_ocr');
       assert.equal(res.data.job?.config?.apiKey, undefined, 'Response job config must not leak apiKey');
     }
 

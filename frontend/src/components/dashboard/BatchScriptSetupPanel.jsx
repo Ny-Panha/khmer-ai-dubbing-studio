@@ -70,7 +70,7 @@ function BatchScriptSetupPanel({
         : (translationProvider === 'gemini'
           ? '✨ Gemini'
           : (healthAiStatus?.openaiConfigured ? `⚡ Auto (GPT: ${healthAiStatus?.openaiModel || 'gpt-4o-mini'})` : '⚡ Auto'));
-      const summaryLine = `${pipelineMode === 'ocr_only' ? '📄 Subtitle ចិន (.SRT Only · មិនបកប្រែ)' : (pipelineMode === 'fast_ocr' ? '⚡ Script Fast (គ្មាន ASR)' : '🎯 Script Full (OCR+ASR+Spk+Acoustic)')} • ${providerLabel} • ${dubbingMode === 'dialogue' ? 'Mode A: សន្ទនាតួអង្គ' : 'Mode B: សម្រាយរឿង'} • ${selectedGenreObj.label} • ${directionSummary}`;
+      const summaryLine = `${pipelineMode === 'ocr_only' ? '📄 Subtitle ចិន (.SRT Only · មិនបកប្រែ)' : (pipelineMode === 'fast_ocr' ? '⚡ Script Fast (OCR + ASR timing)' : '🎯 Script Full (OCR+ASR+Spk+Acoustic)')} • ${providerLabel} • ${dubbingMode === 'dialogue' ? 'Mode A: សន្ទនាតួអង្គ' : 'Mode B: សម្រាយរឿង'} • ${selectedGenreObj.label} • ${directionSummary}`;
       const modeAccent = pipelineMode === 'ocr_only' ? '#34D399' : (pipelineMode === 'fast_ocr' ? '#FACC15' : '#C084FC');
       return (
         <div style={{ display: 'flex', flexDirection: 'column' }}>
@@ -161,7 +161,7 @@ function BatchScriptSetupPanel({
               type="button"
               data-testid="quick-pipeline-fast-ocr"
               onClick={() => setPipelineMode('fast_ocr')}
-              title="Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ"
+              title="Script Fast: OCR Subtitle + ASR timing + Voice pitch → បកប្រែខ្មែរ"
               style={{
                 minHeight: 30,
                 padding: '5px 8px',
@@ -288,7 +288,7 @@ function BatchScriptSetupPanel({
                 gap: 6,
                 transition: 'all 0.15s ease',
               }}
-              title="Script Fast: OCR + Speaker ID + Acoustic (គ្មាន ASR)"
+              title="Script Fast: OCR + ASR timing + Voice pitch"
             >
               <Zap size={12} />
               <span>Script Fast</span>
@@ -303,7 +303,7 @@ function BatchScriptSetupPanel({
                   background: pipelineMode === 'fast_ocr' ? 'rgba(234, 179, 8, 0.2)' : 'rgba(255, 255, 255, 0.06)',
                 }}
               >
-                OCR + Speaker ID + Acoustic (គ្មាន ASR)
+                OCR + ASR timing + Voice pitch
               </span>
               {pipelineMode === 'fast_ocr' && <Check size={11} />}
             </button>

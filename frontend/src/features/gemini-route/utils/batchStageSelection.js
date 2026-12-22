@@ -623,3 +623,12 @@ export function buildStageRedoConfirmDialog(plan, opts = {}) {
     cancelLabel: 'បោះបង់',
   };
 }
+
+// Keep repairs separate so a mixed selection never regenerates valid dialogue.
+export async function runPendingScriptGroups(unscripted, broken, options, run) {
+  if (unscripted.length) {
+    const result = await run('translate', unscripted, options);
+    if (!result?.completed || options.generationMode !== 'fast_ocr') return result;
+  }
+  if (broken.length && !options.ocrOnly) return run('repair', broken, options);
+}

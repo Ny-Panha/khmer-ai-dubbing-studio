@@ -1023,7 +1023,7 @@ function BatchEpisodeCard({
                           ? (isOcrOnlyModeSelected
                             ? 'មិនទាន់មាន .SRT'
                             : (pipelineMode === 'fast_ocr'
-                              ? 'Script Fast (គ្មាន ASR) • មិនទាន់មាន Script'
+                              ? 'Script Fast (OCR + ASR timing) • មិនទាន់មាន Script'
                               : 'Script Full (OCR+ASR+Spk+Acoustic)'))
                           : 'មិនទាន់មានវីដេអូ')}
                     </div>
@@ -1087,7 +1087,7 @@ function BatchEpisodeCard({
                             onPipelineModeChange?.('fast_ocr');
                             executeBatchTranslateEnqueue([ep], { force: false, pipelineModeOverride: 'fast_ocr' });
                           }}
-                          title="Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ"
+                          title="Script Fast: OCR Subtitle + ASR timing + Voice pitch → បកប្រែខ្មែរ"
                           style={{
                             ...ROW_ACTION_BTN,
                             background: !hasVideo

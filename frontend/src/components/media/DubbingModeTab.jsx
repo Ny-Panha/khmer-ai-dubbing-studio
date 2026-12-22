@@ -977,7 +977,7 @@ export default function DubbingModeTab({
                     border: generationMode === 'fast_ocr' ? '1px solid rgba(234, 179, 8, 0.35)' : '1px solid rgba(255, 255, 255, 0.08)',
                   }}
                 >
-                  OCR + Speaker ID + Acoustic (គ្មាន ASR)
+                  OCR + ASR timing + Voice pitch
                 </div>
               </button>
 
@@ -1677,7 +1677,7 @@ export default function DubbingModeTab({
                 justifyContent: 'center',
                 gap: 6,
               }}
-              title="Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ"
+              title="Script Fast: OCR Subtitle + ASR timing + Voice pitch → បកប្រែខ្មែរ"
             >
               <Zap size={14} />
               <span>Script Fast</span>

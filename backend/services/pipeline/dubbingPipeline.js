@@ -11,6 +11,7 @@ const {
   extractChineseSubtitles,
   deduplicateFastOcrCues,
 } = require('./stages/stage3_extractChineseSubtitles');
+const { alignSubtitleSpeech } = require('./subtitleSpeechTiming');
 const { analyzeDialogueAudio } = require('./stages/stage4_analyzeDialogueAudio');
 const {
   reconcileTimelineEvidence,
@@ -270,27 +271,19 @@ async function runDubbingPipeline({
   let reconciliation = null;
   const detectedCuesCount = Array.isArray(ocrResult?.visualSegments) ? ocrResult.visualSegments.length : 0;
 
-  if (effectivePipelineMode === GENERATION_MODES.FAST_OCR) {
-    // ==========================================
-    // ⚡ SCRIPT FAST: OCR -> Acoustic Pitch + Speaker ID -> Stage 6 Translate (NO ASR)
-    // ==========================================
-    console.log(`[Pipeline] ⚡ Script Fast activated: Skipping Stage 4 (ASR) & Stage 5 (Reconciliation) for Episode ${ingestResult.episodeId}`);
-    report('analyzeDialogueAudio', 50, '⚡ Script Fast: រំលង Stage 4 ASR (NO ASR)');
-    report('reconcileTimelineEvidence', 65, '⚡ Script Fast: រំលង Stage 5 Reconcile (Skipped)');
-
-    if (jobId) {
-      updateJob(jobId, {
-        stages: {
-          analyzeDialogueAudio: 'skipped',
-          reconcileTimelineEvidence: 'skipped',
-        },
-      });
-    }
-
-    inputSegmentsForScript = deduplicateFastOcrCues(ocrResult.visualSegments || [], narratorGender);
+  if (isFastOcr) {
+    report('analyzeDialogueAudio', 50, 'ASR speech timing + OCR subtitles');
+    const started = Date.now();
+    const analysis = await analyzeDialogueAudio({
+      videoPath: ingestResult.videoPath, durationSec, aiClient, modelName: chosenModel,
+      startOffsetSec: 0, force: shouldForceScan, signal,
+    });
+    pipelineStageDurations.asrMs = Date.now() - started;
+    const ocrCues = deduplicateFastOcrCues(ocrResult.visualSegments || [], narratorGender);
+    inputSegmentsForScript = alignSubtitleSpeech(ocrCues, analysis.audioSegments);
     const storedSegmentsCount = inputSegmentsForScript.length;
-
-    // Step 1B: Enrich Script Fast cues with Acoustic F0 Pitch & Speaker ID (NO ASR)
+    const matched = inputSegmentsForScript.filter(c => c.timingSource === 'asr').length;
+    report('reconcileTimelineEvidence', 65, `ASR timing: ${matched}/${storedSegmentsCount} OCR cues`);
     const spkEnrich = await enrichAndIdentifySpeakers({
       cues: inputSegmentsForScript,
       videoPath: ingestResult?.videoPath,

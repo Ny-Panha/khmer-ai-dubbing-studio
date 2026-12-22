@@ -16,6 +16,7 @@ import {
   resolveStageActionTargets,
   buildStageRedoConfirmDialog,
   partitionTranslateFallbackTargets,
+  runPendingScriptGroups,
 } from '../../features/gemini-route/utils/batchStageSelection';
 
 export const STAGE_FOCUS_META = {
@@ -417,7 +418,7 @@ export default function BatchStageFocusBar({
   const doneCount = Number(stageSummary.done ?? 0) || 0;
   const todoCount = Number(stageSummary.todo ?? 0) || 0;
   const runPendingCount = normalizedStage === 'translate'
-    ? (actionTargets.runUnscriptedTargets.length || actionTargets.runBrokenTextTargets.length)
+    ? (actionTargets.runUnscriptedTargets.length + actionTargets.runBrokenTextTargets.length)
     : actionTargets.runPendingTargets.length;
   const runPendingLabel = runPendingCount > 0 ? `Run 1-by-1 (${runPendingCount})` : 'Run 1-by-1';
   const runPendingCountTitle =
@@ -483,6 +484,7 @@ export default function BatchStageFocusBar({
       ...effectiveSetupOptions,
       pipelineMode: resolvedMode,
       generationMode: resolvedMode,
+      ocrOnly: resolvedMode === 'ocr_only',
     };
     const unscripted = actionTargets.runUnscriptedTargets;
     const broken = actionTargets.runBrokenTextTargets;
@@ -512,21 +514,13 @@ export default function BatchStageFocusBar({
         });
         if (confirmed && hasUnfinished) {
           const { unscripted: fallbackUnscripted, brokenText } = partitionTranslateFallbackTargets(unfinishedSeries);
-          if (fallbackUnscripted.length > 0) {
-            triggerSequentialWithDialogFallback('translate', fallbackUnscripted, runOpts);
-          } else if (brokenText.length > 0) {
-            triggerSequentialWithDialogFallback('repair', brokenText, runOpts);
-          }
+          await runPendingScriptGroups(fallbackUnscripted, brokenText, runOpts, triggerSequentialWithDialogFallback);
         }
       }
       return;
     }
 
-    if (unscripted.length > 0) {
-      triggerSequentialWithDialogFallback('translate', unscripted, runOpts);
-    } else if (broken.length > 0) {
-      triggerSequentialWithDialogFallback('repair', broken, runOpts);
-    }
+    await runPendingScriptGroups(unscripted, broken, runOpts, triggerSequentialWithDialogFallback);
   };
 
   const handleRedoTranslate = async () => {
@@ -1012,7 +1006,7 @@ export default function BatchStageFocusBar({
                       boxShadow: effectiveSetupOptions.pipelineMode === 'fast_ocr' ? '0 0 0 1px rgba(250, 204, 21, 0.25)' : 'none',
                       opacity: isOcrOnlyModeSelected ? 0.72 : 1,
                     }}
-                    title={`Script Fast: 1) OCR Subtitle 2) Speaker ID 3) Acoustic (គ្មាន ASR) → បកប្រែខ្មែរ — ${runPendingCountTitle}${isOcrOnlyModeSelected ? ' (Override .SRT Only — នឹងបកប្រែខ្មែរ)' : ''}`}
+                    title={`Script Fast: OCR Subtitle + ASR timing + Voice pitch → បកប្រែខ្មែរ — ${runPendingCountTitle}${isOcrOnlyModeSelected ? ' (Override .SRT Only — នឹងបកប្រែខ្មែរ)' : ''}`}
                   >
                     <Zap size={10} />
                     <span>{runPendingCount > 0 ? `Script Fast (${runPendingCount})` : 'Script Fast'}</span>

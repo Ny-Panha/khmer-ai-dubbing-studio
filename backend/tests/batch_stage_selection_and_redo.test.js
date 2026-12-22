@@ -454,7 +454,8 @@ test('5. Batch Studio UI components wire unified 5-tab toolbar, selection button
   // Shared helper imported by both focus bar and queue view hook
   assert.match(focusBar, /batchStageSelection/);
   assert.match(focusBar, /partitionTranslateFallbackTargets\(unfinishedSeries\)/);
-  assert.match(focusBar, /triggerSequentialWithDialogFallback\('repair', brokenText, runOpts\)/);
+  assert.match(focusBar, /handleRunTranslatePending\('fast_ocr'\)/);
+  assert.match(focusBar, /runPendingScriptGroups\(fallbackUnscripted, brokenText, runOpts, triggerSequentialWithDialogFallback\)/);
   assert.match(queueView, /batchStageSelection/);
 
   // Uniform 3-way filters + explicit selection actions + Redo buttons for ALL 5 tabs
@@ -685,4 +686,26 @@ test('7. Summary episodes (no bgmAudioUrl/separationArtifacts) with cleanBgmMode
   assert.equal(sidebarFull.cleanBgmCount, 0);
   assert.equal(focusFull.done, 0);
   assert.equal(focusFull.todo, 150);
+});
+
+test('Script Fast processes selected fresh and broken episodes, respects cancellation', async () => {
+  const { resolveStageActionTargets, runPendingScriptGroups } = await import(HELPER_URL);
+  const { normalizeDubbingOptions } = await import(pathToFileURL(
+    path.join(FRONTEND_SRC, 'features/dubbing-runner/dubbingExecutionAdapter.js')).href);
+  const episodes = [makeEpisode(1), makeEpisode(2, { hasScript: true, textBroken: true }),
+    makeEpisode(3), makeEpisode(4, { hasScript: true })];
+  const targets = resolveStageActionTargets({ episodes, stageKey: 'translate',
+    selectedEpIds: new Set(['ep_1', 'ep_2', 'ep_4']) });
+  const options = { generationMode: 'fast_ocr', pipelineMode: 'fast_ocr', ocrOnly: false };
+  const calls = [];
+  const dispatch = completed => runPendingScriptGroups(targets.runUnscriptedTargets,
+    targets.runBrokenTextTargets, options, async (step, eps, opts) => {
+      calls.push([step, eps.map(e => e.id), normalizeDubbingOptions(eps[0], step, opts).generationMode]);
+      return { completed, cancelled: !completed };
+    });
+  await dispatch(true);
+  assert.deepEqual(calls, [['translate', ['ep_1'], 'fast_ocr'], ['repair', ['ep_2'], 'fast_ocr']]);
+  calls.length = 0;
+  await dispatch(false);
+  assert.equal(calls.length, 1);
 });
