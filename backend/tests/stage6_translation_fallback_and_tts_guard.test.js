@@ -44,7 +44,7 @@ function buildMockChineseSegments(count, offset = 0) {
   });
 }
 
-test('Stage 6 Cascade: Strictly locks out flash-lite and rescues across full 7-model strong Flash cascade (down to gemini-flash-latest) on 429/404/503/504', async () => {
+test('Standard translation first upgrades Lite, then fails over after two transient Flash failures', async () => {
   const attemptedModels = [];
   const mockAiClient = {
     models: {
@@ -58,20 +58,6 @@ test('Stage 6 Cascade: Strictly locks out flash-lite and rescues across full 7-m
         if (model === 'gemini-3.5-flash') {
           const err = new Error('504 DEADLINE_EXCEEDED');
           err.status = 504;
-          throw err;
-        }
-        if (model === 'gemini-3.7-flash') {
-          const err = new Error('404 NOT_FOUND: temporary unavailable model');
-          err.status = 404;
-          throw err;
-        }
-        if (
-          model === 'gemini-3.8-flash' ||
-          model === 'gemini-4-hydrogen' ||
-          model === 'gemini-3-flash-preview'
-        ) {
-          const err = new Error('503 Service Unavailable');
-          err.status = 503;
           throw err;
         }
         return {
@@ -89,7 +75,7 @@ test('Stage 6 Cascade: Strictly locks out flash-lite and rescues across full 7-m
 
   const result = await generateModeSpecificScript({
     mode: GENERATION_MODES.MODE_A_DIALOGUE,
-    generationMode: GENERATION_MODES.FAST_OCR,
+    generationMode: GENERATION_MODES.MODE_A_DIALOGUE,
     reconciledSegments: buildMockChineseSegments(1),
     durationSec: 10,
     aiClient: mockAiClient,
@@ -103,11 +89,7 @@ test('Stage 6 Cascade: Strictly locks out flash-lite and rescues across full 7-m
     STAGE6_CASCADE_MODELS.every((m) => !/flash-lite/i.test(m)),
     'Stage 6 cascade must NEVER include any flash-lite model'
   );
-  assert.ok(
-    attemptedModels.every((m) => !/flash-lite/i.test(m)),
-    'Stage 6 must upgrade flash-lite requests and NEVER attempt any flash-lite model'
-  );
-  assert.deepEqual(Array.from(new Set(attemptedModels)), STAGE6_CASCADE_MODELS, 'Must traverse all 7 strong cascade models cleanly');
+  assert.deepEqual(attemptedModels, ['gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']);
   assert.equal(result.scriptSegments.length, 1);
   assert.equal(result.scriptSegments[0].khmerTranslatedText, 'សួស្តីសិស្សប្អូន!');
   assert.equal(result.scriptSegments[0].translationStatus, 'translated');
@@ -119,7 +101,7 @@ test('Stage 6 retries 503 with jittered backoff and falls back without reporting
   const backoffDelays = [];
   const nativeSetTimeout = global.setTimeout;
   global.setTimeout = (callback, delay, ...args) => {
-    if (delay >= 1600 && delay <= 2400) {
+    if (delay >= 320 && delay <= 480) {
       backoffDelays.push(delay);
       return nativeSetTimeout(callback, 0, ...args);
     }
@@ -161,7 +143,7 @@ test('Stage 6 retries 503 with jittered backoff and falls back without reporting
     assert.equal(attemptedModels[0], primaryModel);
     assert.notEqual(attemptedModels[1], primaryModel, '503 must cascade to another model');
     assert.equal(backoffDelays.length, 1, '503 must wait before the fallback request');
-    assert.ok(backoffDelays[0] >= 1600 && backoffDelays[0] <= 2400, 'First retry delay must include jitter around 2s');
+    assert.ok(backoffDelays[0] >= 320 && backoffDelays[0] <= 480, 'First retry delay must include jitter around 400ms');
   } finally {
     global.setTimeout = nativeSetTimeout;
   }

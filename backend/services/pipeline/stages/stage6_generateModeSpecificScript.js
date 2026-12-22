@@ -554,7 +554,7 @@ async function generateModeSpecificScript({
   if (preferFastLite) {
     console.log(`[Stage 6] ⚡ Script Fast: using fast high-quota '${resolvedInitialModel}' first (skipping 20-RPD Flash cooldown waits).`);
   } else if (!isOpenAIClient && isFlashLiteModel(candidateInitialModel)) {
-    console.log(`[Stage 6] 🔒 Upgraded weak model '${candidateInitialModel}' ➜ '${resolvedInitialModel}' (flash-lite is blocked for Stage 6 translation).`);
+    console.log(`[Stage 6] 🔒 Upgraded weak model '${candidateInitialModel}' ➜ '${resolvedInitialModel}' (standard translation starts with Flash).`);
   }
   const poolKeys = Array.isArray(aiClient?.pool?.keys) ? aiClient.pool.keys : [];
   let effectiveInitialModel = resolvedInitialModel;
