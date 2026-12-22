@@ -2194,10 +2194,10 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
       ? "km-KH-SreymomNeural"
       : (knownSegGender === "male" ? "km-KH-PisethNeural" : null);
     rawAssignedVoice = segment.voiceOverride || manualGenderVoice || segment.khmerVoiceId || segment.voiceId || segment.voice || registryVoice || options.voiceId;
-  } else if (isPitchScanGender && (knownSegGender === "female" || knownSegGender === "male")) {
-    rawAssignedVoice = knownSegGender === "female" ? "km-KH-SreymomNeural" : "km-KH-PisethNeural";
   } else if (regIsManual && registryVoice) {
     rawAssignedVoice = registryVoice;
+  } else if (isPitchScanGender && (knownSegGender === "female" || knownSegGender === "male")) {
+    rawAssignedVoice = knownSegGender === "female" ? "km-KH-SreymomNeural" : "km-KH-PisethNeural";
   } else if (segment.characterVoiceLocked || segment.characterVoiceConflict) {
     // A stale name-keyed speakerMap must not override the identity-scoped decision.
     rawAssignedVoice = segment.khmerVoiceId || segment.voiceId || segment.voice || registryVoice || options.voiceId;

@@ -836,6 +836,7 @@ function ScriptReviewTab({
       if (
         seg?.reviewNeeded ||
         seg?.speakerReviewNeeded ||
+        seg?.uncertainTiming ||
         seg?.uncertainOcr ||
         seg?.ocrDisagreement ||
         seg?.translationStatus === 'review_needed' ||
@@ -887,6 +888,7 @@ function ScriptReviewTab({
           Boolean(
             seg?.reviewNeeded ||
             seg?.speakerReviewNeeded ||
+            seg?.uncertainTiming ||
             seg?.uncertainOcr ||
             seg?.ocrDisagreement ||
             seg?.translationStatus === 'review_needed' ||

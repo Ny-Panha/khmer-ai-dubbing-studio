@@ -488,15 +488,17 @@ async function generateSegmentTTS({
         )) || null;
       const registryVoice = regEntry?.voiceId || regEntry?.khmerVoiceId || null;
       const regIsManual = Boolean(regEntry?.userOverridden) || regEntry?.voiceAssignmentSource === 'manual';
-      const segHasManual = Boolean(seg.userOverridden || seg.voiceAssignmentSource === 'manual' || seg.voiceOverride);
+      const segHasManual = Boolean(seg.userOverridden || seg.manualCharacterOverridden || seg.genderSource === 'manual' || seg.voiceAssignmentSource === 'manual' || seg.voiceOverride);
 
-      const rawSegGender = String(regEntry?.voiceGender || seg.voiceGender || seg.speakerGender || '').trim().toLowerCase();
+      const preferCue = segHasManual || (!regIsManual && seg.voiceAssignmentSource === 'pitch_scan');
+      const rawSegGender = String((preferCue && seg.voiceGender) || regEntry?.voiceGender || seg.voiceGender || seg.speakerGender || '').trim().toLowerCase();
       let knownSegGender = (rawSegGender === 'female' || rawSegGender === 'f' || rawSegGender === 'girl')
         ? 'female'
         : ((rawSegGender === 'male' || rawSegGender === 'm' || rawSegGender === 'boy') ? 'male' : '');
       const hasVerifiedStep1 = Boolean(
         seg.speakerStatus === 'verified' ||
         seg.speakerVerified === true ||
+        seg.voiceAssignmentSource === 'pitch_scan' ||
         seg.voiceAssignmentSource === 'srt_gender_tag' ||
         seg.voiceAssignmentSource === 'csv_gender_import' ||
         seg.voiceAssignmentSource === 'multimodal_verified' ||

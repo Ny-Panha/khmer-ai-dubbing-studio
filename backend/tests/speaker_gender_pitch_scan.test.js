@@ -465,7 +465,20 @@ test("6. Frontend UI & helpers: never auto-runs, exposes Scan boy/girl + Stop + 
   assert.match(scriptReviewSrc, /uncertain-segments-callout/);
 });
 
-test("7. Script Fast skips visual SpeakerID & auto pitch scan (0 Gemini calls; user clicks Scan boy/girl instead)", async () => {
+test("7. Script Fast scans the last chunk of two-hour audio without visual calls", async (t) => {
+  const { generateChunkPlan } = require("../services/pipeline/chunkOrchestrator");
+  const { applyFastVoiceEvidence } = require("../services/pipeline/fastScriptVoice");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dragondub-long-pitch-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const wav = path.join(dir, "voices.wav");
+  buildCombinedTestWav(wav);
+  const media = path.join(dir, "long.flac");
+  const encode = spawnSync(FFMPEG_BIN, [
+    "-v", "error", "-f", "lavfi", "-t", "7192.8", "-i", "anullsrc=r=16000:cl=mono",
+    "-i", wav, "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1", "-c:a", "flac", media,
+  ], { windowsHide: true });
+  assert.equal(encode.status, 0, String(encode.stderr));
+  const last = generateChunkPlan(7200).at(-1);
   const { enrichAndIdentifySpeakers } = require("../services/pipeline/pipelineTailRunner");
   const { GENERATION_MODES } = require("../services/pipeline/pipelineTypes");
 
@@ -482,10 +495,11 @@ test("7. Script Fast skips visual SpeakerID & auto pitch scan (0 Gemini calls; u
   const logs = [];
   const res = await enrichAndIdentifySpeakers({
     cues: [
-      { id: 1, startSec: 0, endSec: 2.0, chineseText: "你好" },
-      { id: 2, startSec: 2.5, endSec: 4.5, chineseText: "你是谁" },
+      { id: 1, startSec: 7193, endSec: 7195, chineseText: "你好" },
+      { id: 2, startSec: 7195.4, endSec: 7197.4, chineseText: "你是谁" },
+      { id: 3, startSec: 7198, endSec: 7199.8, chineseText: "再见" },
     ],
-    videoPath: __filename,
+    videoPath: media, startOffsetSec: last.startSec, durationSec: last.durationSec,
     aiClient: mockClient,
     mode: GENERATION_MODES.FAST_OCR,
     effectiveMode: GENERATION_MODES.FAST_OCR,
@@ -495,10 +509,11 @@ test("7. Script Fast skips visual SpeakerID & auto pitch scan (0 Gemini calls; u
   assert.equal(geminiCalls, 0, "Script Fast must make 0 Gemini visual SpeakerID calls");
   assert.equal(res.speakerIdentificationCalls, 0);
   assert.equal(res.speakerIdMs, 0);
-  assert.equal(res.acousticMs, 0);
-  assert.equal(res.cues.length, 2);
-  assert.equal(res.speakerIdentificationStats?.skipped, true);
-  assert.ok(logs.some((m) => m.includes("Scan boy/girl")));
+  const [male, female, uncertain] = res.cues.map(applyFastVoiceEvidence);
+  assert.equal(male.voiceId, "km-KH-PisethNeural");
+  assert.equal(female.voiceId, "km-KH-SreymomNeural");
+  assert.equal(uncertain.speakerReviewNeeded, true);
+  assert.ok(logs.some(m => m.includes("pitch")));
 });
 
 test("8. Script Fast Stage 6 uses gemini-3.5-flash-lite first (no 20-RPD Flash cooldown stall)", async () => {

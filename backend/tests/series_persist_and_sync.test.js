@@ -1242,3 +1242,23 @@ test('frontend projectStorage deleteSeriesFromList removes target series and res
     delete global.localStorage;
   }
 });
+
+test('Fast Script rechecks matched manual edits from disk at commit time', async t => {
+  const projectsDir = makeTempProjectsDir();
+  t.after(() => fs.rmSync(projectsDir, { recursive: true, force: true }));
+  const seriesId = 'series_voice_lock';
+  seedSeriesWithEpisodes(projectsDir, seriesId, ['ep_1']);
+  const save = segment => persistEpisodeScriptData({
+    seriesId, episodeId: 'ep_1', generationMode: 'fast_ocr', projectsDir,
+    scriptData: { step1Timing: { mode: 'fast' }, segments: [segment] },
+  });
+  const cue = { ...makeSegments(1)[0], sourceCueId: 'same', chineseText: '快走' };
+  await save({ ...cue, genderSource: 'manual', voiceId: 'km-KH-SreymomNeural',
+    manualTextOverridden: true, khmerText: 'ទៅលឿនឡើង' });
+  await save({ ...cue, startSec: 0.2, voiceId: 'km-KH-PisethNeural' });
+  const disk = JSON.parse(fs.readFileSync(path.join(projectsDir, seriesId, 'episodes', 'ep_1', 'episode-data.json')));
+  const [stored] = disk.scriptData.segments;
+  assert.equal(stored.voiceId, 'km-KH-SreymomNeural');
+  assert.equal(stored.khmerText, 'ទៅលឿនឡើង');
+  assert.equal(stored.startSec, 0.2);
+});

@@ -7,6 +7,7 @@ const {
   buildOcrOnlySegments,
 } = require('./pipelineTypes');
 const { saveVerifiedChineseSrt } = require('./stages/stage3_extractChineseSubtitles');
+const { restoreScriptCorrections, applyFastVoiceEvidence } = require('./fastScriptVoice');
 const { enrichCuesWithAcousticPitch } = require('./stages/stage4_analyzeDialogueAudio');
 const { generateModeSpecificScript } = require('./stages/stage6_generateModeSpecificScript');
 const { translateAndValidateKhmer } = require('./stages/stage7_translateAndValidateKhmer');
@@ -223,33 +224,19 @@ async function enrichAndIdentifySpeakers({
     };
   }
 
-  // Script Fast skips slow Gemini Vision face/mouth SpeakerID (22-78s, 3-8 API calls)
-  // and never auto-runs gender scan — users trigger the dedicated "Scan boy/girl" F0 button instead.
-  if (effectiveMode === GENERATION_MODES.FAST_OCR && !enableVisualSpeakerId) {
-    console.log(`[${logContext}] ⚡ Script Fast: skipped visual SpeakerID & auto pitch scan (0 Gemini calls; use 'Scan boy/girl' button when needed).`);
-    if (typeof onSpeakerLog === 'function') {
-      try {
-        onSpeakerLog('⚡ រំលង SpeakerID មើលមុខ/មាត់ (ប្រើប៊ូតុង Scan boy/girl វាស់ Hz ជំនួស)');
-      } catch (_) {}
-    }
-    return {
-      cues: updatedCues,
-      speakerIdentificationCalls: 0,
-      speakerIdentificationStats: { skipped: true, reason: 'fast_ocr_use_pitch_scan_button' },
-      runningSeriesSpeakerMap: nextSeriesSpeakerMap,
-      acousticMs: 0,
-      speakerIdMs: 0,
-      f0DurationMs: 0,
-    };
+  const pitchOnly = effectiveMode === GENERATION_MODES.FAST_OCR && !enableVisualSpeakerId;
+  if (pitchOnly) {
+    updatedCues = cues.map(cue => ({ ...cue }));
+    speakerIdentificationStats = { visualSkipped: true, method: 'pitch_scan' };
+    onSpeakerLog?.('Script Fast: scanning voice pitch');
   }
-
   try {
     const pitchStart = Date.now();
     const pitchOpts = durationSec > 0 ? { startOffsetSec, durationSec, signal } : { signal };
     await enrichCuesWithAcousticPitch(videoPath, updatedCues, pitchOpts);
     acousticMs = Date.now() - pitchStart;
 
-    if (effectiveMode !== GENERATION_MODES.MODE_B_RECAP) {
+    if (!pitchOnly && effectiveMode !== GENERATION_MODES.MODE_B_RECAP) {
       const spkStart = Date.now();
       const spkRes = await identifySpeakersForCues({
         cues: updatedCues,
@@ -506,6 +493,13 @@ async function finalizeStages6To10AndPersist({
     console.log(`[${logContext}] 🤖 Stage 6 Auto-Translation routed to OpenAI GPT (${stage6ModelName})`);
   }
 
+  const fast = mode === GENERATION_MODES.FAST_OCR;
+  const previous = fast ? await loadExistingEpisodeSegments(
+    ingestResult?.seriesId || jobSeriesId || seriesId,
+    ingestResult?.episodeId || jobEpisodeId || episodeId, existingSegmentsOverride
+  ) : [];
+  if (fast) reconciledSegments = restoreScriptCorrections(reconciledSegments, previous);
+
   const stage6Start = Date.now();
   const stage6ProgressCeiling = Math.max(stage6Progress, 84);
   const scriptResult = await generateModeSpecificScript({
@@ -566,12 +560,18 @@ async function finalizeStages6To10AndPersist({
   let finalizedSegments = timingRes.timedSegments;
 
   // Canonical Speaker Registry Sync on freshly scanned segments (before merging, so existing segments stay untouched)
+  if (fast) finalizedSegments = restoreScriptCorrections(finalizedSegments, previous);
   const syncResult = syncSegmentsWithSpeakerRegistry(finalizedSegments, {
     seriesSpeakerMap: mergedSpeakerMap,
   });
   finalizedSegments = syncResult.segments || finalizedSegments;
-  let speakerRegistry = syncResult.speakerRegistry || {};
-  let speakers = syncResult.speakers || [];
+  if (fast) {
+    finalizedSegments = finalizedSegments.map(applyFastVoiceEvidence);
+    report('validateSubtitleTiming', 93, 'Voice review: ' +
+      finalizedSegments.filter(c => c.speakerReviewNeeded).length + ' / ' + finalizedSegments.length);
+  }
+  let speakerRegistry = fast ? buildSpeakerRegistry(finalizedSegments) : syncResult.speakerRegistry || {};
+  let speakers = fast ? Object.values(speakerRegistry) : syncResult.speakers || [];
 
   const isFillMissing = Boolean(fillMissing);
   const isAutoDeduplicate = autoDeduplicate !== undefined ? Boolean(autoDeduplicate) : isFillMissing;

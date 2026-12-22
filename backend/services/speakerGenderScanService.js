@@ -359,6 +359,7 @@ function analyzeSegmentPitchPcm(pcmData, sampleRate, startSec, endSec, opts = {}
 function isSegmentManualGender(segment) {
   if (!segment || typeof segment !== "object") return false;
   return Boolean(
+    segment.manualCharacterOverridden === true ||
     segment.genderSource === "manual" ||
     segment.userOverridden === true ||
     segment.voiceAssignmentSource === "manual" ||

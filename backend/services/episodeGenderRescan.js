@@ -120,6 +120,8 @@ function applyAcousticGenderToSegments(segments = [], acousticCues = segments) {
 function isManualVoiceOverride(segment) {
   return Boolean(
     segment && (
+      segment.manualCharacterOverridden === true ||
+      segment.genderSource === "manual" ||
       segment.userOverridden === true ||
       segment.voiceAssignmentSource === "manual" ||
       Boolean(segment.voiceOverride)

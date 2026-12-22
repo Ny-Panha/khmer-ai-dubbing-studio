@@ -12,6 +12,7 @@ export const VOICE_ID_BY_GENDER = Object.freeze({
 export function isSegmentGenderManual(seg) {
   if (!seg || typeof seg !== 'object') return false;
   return Boolean(
+    seg.manualCharacterOverridden === true ||
     seg.genderSource === 'manual' ||
     seg.userOverridden === true ||
     seg.voiceAssignmentSource === 'manual' ||
@@ -27,7 +28,7 @@ export function isSegmentGenderUncertain(seg) {
   if (!seg || typeof seg !== 'object') return false;
   if (isSegmentGenderManual(seg)) return false;
   const g = String(seg.gender || seg.voiceGender || '').trim().toLowerCase();
-  if (g === 'uncertain') return true;
+  if (g === 'uncertain' || seg.speakerReviewNeeded === true) return true;
   if (seg.genderSource === 'auto' && seg.acousticAmbiguous === true && g !== 'male' && g !== 'female') {
     return true;
   }

@@ -515,7 +515,7 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
   const cleanSpk = cleanKhmerSpokenText(raw.speaker || raw.speakerName) || (mode === 'recap' ? 'អ្នកសម្រាយរឿង' : 'តួអង្គ');
 
   const isOcrOnly = raw.speakerSource === 'ocr_only';
-  const isUserOverridden = Boolean(raw.userOverridden);
+  const isUserOverridden = Boolean(raw.userOverridden || raw.manualCharacterOverridden || raw.genderSource === 'manual' || raw.voiceOverride || raw.voiceAssignmentSource === 'manual');
   const isGenericSpeaker = cleanSpk === 'តួអង្គ' || cleanSpk.toLowerCase() === 'speaker';
   const hasLockedStep1 = Boolean(
     raw.speakerStatus === 'verified' ||
@@ -662,6 +662,8 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
     ...(raw.voiceOverride ? { voiceOverride: raw.voiceOverride } : {}),
     ...(typeof raw.pitchHz === 'number' ? { pitchHz: raw.pitchHz } : {}),
     ...(typeof raw.pitchIqr === 'number' ? { pitchIqr: raw.pitchIqr } : {}),
+    ...(raw.visualGender ? { visualGender: raw.visualGender } : {}),
+    ...(raw.acousticAmbiguous !== undefined ? { acousticAmbiguous: Boolean(raw.acousticAmbiguous) } : {}),
     ...(raw.acousticGender ? { acousticGender: raw.acousticGender } : {}),
     ...(typeof raw.acousticConfidence === 'number' ? { acousticConfidence: raw.acousticConfidence } : {}),
     ...(raw.acousticClusterId ? { acousticClusterId: raw.acousticClusterId } : {}),

@@ -372,7 +372,7 @@ async function persistEpisodeScriptData({
   const { cleanSeries, cleanEpisode } = validatePersistIdentifiers({
     seriesId, episodeId, expectedSeriesId, expectedEpisodeId, jobId,
   });
-  const incomingSegments = Array.isArray(scriptData?.segments)
+  let incomingSegments = Array.isArray(scriptData?.segments)
     ? scriptData.segments
     : (Array.isArray(scriptData?.script) ? scriptData.script : []);
 
@@ -417,6 +417,12 @@ async function persistEpisodeScriptData({
     }
 
     const targetEp = await readEpisodeFromManifestAsync(cleanSeries, targetManifestEp, { projectsDir });
+    // Recheck edits made while a long Script Fast job was running, under the metadata lock.
+    if (generationMode === 'fast_ocr' && scriptData?.step1Timing && !fillMissingMergeInfo &&
+        Array.isArray(targetEp.scriptData?.segments)) {
+      const { restoreScriptCorrections } = require('../pipeline/fastScriptVoice');
+      incomingSegments = restoreScriptCorrections(incomingSegments, targetEp.scriptData.segments);
+    }
     const epAudioDir = path.join(seriesDir, 'episodes', targetEp.id, 'audio');
     let hasPriorDiskAudio = false;
     try {
