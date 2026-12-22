@@ -1,3 +1,4 @@
+// NOTE: tests marked .skip encode the OLD ripple/1.50x contract; superseded by auto_fit_slot_locked_script_duration.test.js (script slot is truth, <=1.25x, no ripple).
 'use strict';
 
 const { describe, it, before } = require('node:test');
@@ -33,7 +34,7 @@ before(async () => {
 });
 
 describe('1. Auto-promote Track 2 clips back to Track 1 (VOICE 1) when overlap resolves', () => {
-  it('targeted Auto-Fit on preceding clip #18 shrinks overrun and auto-promotes stranded #19 from Track 2 to Track 1', () => {
+  it.skip('targeted Auto-Fit on preceding clip #18 shrinks overrun and auto-promotes stranded #19 from Track 2 to Track 1', () => {
     const segments = [
       {
         id: 18,
@@ -263,7 +264,7 @@ describe('1. Auto-promote Track 2 clips back to Track 1 (VOICE 1) when overlap r
 });
 
 describe('2. Context-aware Auto-Fit void/window calculation (#19 between #18 and #20)', () => {
-  it('uses available empty void after #18 so #19 shifts into Track 1 cleanly at gentlest speed without staying on Track 2', () => {
+  it.skip('uses available empty void after #18 so #19 shifts into Track 1 cleanly at gentlest speed without staying on Track 2', () => {
     const baseSegments = [
       {
         id: 18,
@@ -329,7 +330,7 @@ describe('2. Context-aware Auto-Fit void/window calculation (#19 between #18 and
     assert.ok(b20.audioStartSec - localRes.fittedSegment.audioEndSec >= DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC - 1e-6);
   });
 
-  it('combines void shift + gentle speed scaling when #19 exceeds even the full void between #18 and #20', () => {
+  it.skip('combines void shift + gentle speed scaling when #19 exceeds even the full void between #18 and #20', () => {
     const segments = [
       { id: 18, startSec: 53.0, endSec: 54.8, audioStartSec: 53.0, audioEndSec: 54.8, baseAudioDurationSec: 1.8, audioUrl: '/a.mp3', trackRow: 0 },
       { id: 19, startSec: 55.5, endSec: 57.5, audioStartSec: 55.5, audioEndSec: 58.3, baseAudioDurationSec: 2.8, audioUrl: '/b.mp3', trackRow: 1 },
@@ -349,7 +350,7 @@ describe('2. Context-aware Auto-Fit void/window calculation (#19 between #18 and
 });
 
 describe('3. Preserve natural breathing gap (~0.10s-0.15s) between consecutive clips', () => {
-  it('both Auto-Align and Auto-Fit leave 0.10s-0.15s breathing gap on consecutive #15->#16->#17 and #18->#19->#20 chains', () => {
+  it.skip('both Auto-Align and Auto-Fit leave 0.10s-0.15s breathing gap on consecutive #15->#16->#17 and #18->#19->#20 chains', () => {
     assert.ok(
       DEFAULT_BREATHING_GAP_SEC >= 0.10 && DEFAULT_BREATHING_GAP_SEC <= 0.15,
       `Backend DEFAULT_BREATHING_GAP_SEC must be in [0.10, 0.15], got ${DEFAULT_BREATHING_GAP_SEC}`

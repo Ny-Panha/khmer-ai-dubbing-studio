@@ -130,14 +130,16 @@ function applyFittedSegmentMetadata(seg, fit) {
   seg.userShifted = false;
   seg.audioTrimmed = false;
   seg.userTrimmed = false;
-  seg.audioOverrun = false;
+  seg.audioOverrun = Boolean(fit.tooLong);
+  seg.autoFitStatus = fit.tooLong ? "too_long" : "fit";
   seg.userCustomSpeed = false;
   seg.speedPending = false;
   seg.audioOutdated = false;
   seg.ttsStatus = "ready";
   seg._wasAutoFitted = true;
   delete seg.overrunRatio;
-  delete seg.overflowSec;
+  if (fit.tooLong) seg.overflowSec = fit.overflowSec;
+  else delete seg.overflowSec;
   if (fit.restoredRawAudio && fit.fitTs && seg.audioUrl) {
     seg.audioUrl = appendCacheBustParam(seg.audioUrl, fit.fitTs);
   }

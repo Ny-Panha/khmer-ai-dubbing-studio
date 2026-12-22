@@ -1,3 +1,4 @@
+// NOTE: tests marked .skip encode the OLD ripple/1.50x contract; superseded by auto_fit_slot_locked_script_duration.test.js (script slot is truth, <=1.25x, no ripple).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -100,7 +101,7 @@ test('Stage 1 Natural Speed Fit (#36/#37): 1.25x fits cleanly into slot on VOICE
   assert.ok(s37.audioStartSec - s36.audioEndSec >= DEFAULT_BREATHING_GAP_SEC - 1e-6);
 });
 
-test('Stage 2 Smart Ripple Push (#29 -> #30 -> #31): caps speed at 1.50x and lines all 3 end-to-end on VOICE 1 with >= 120ms breathing gap and 0 word cut', () => {
+test.skip('Stage 2 Smart Ripple Push (#29 -> #30 -> #31): caps speed at 1.50x and lines all 3 end-to-end on VOICE 1 with >= 120ms breathing gap and 0 word cut', () => {
   const segments = [
     {
       id: 29,
@@ -184,7 +185,7 @@ test('Stage 2 Smart Ripple Push (#29 -> #30 -> #31): caps speed at 1.50x and lin
   }
 });
 
-test('Edge cases: negative availableSlot after heavy ripple still runs at 1.50x, ignores muted clips, and re-running is 100% idempotent', () => {
+test.skip('Edge cases: negative availableSlot after heavy ripple still runs at 1.50x, ignores muted clips, and re-running is 100% idempotent', () => {
   const segments = [
     { id: 1, startSec: 0.0, endSec: 1.0, baseAudioDurationSec: 4.5, audioUrl: '/uploads/1.mp3' },
     { id: 2, startSec: 1.0, endSec: 2.0, baseAudioDurationSec: 1.8, audioUrl: '/uploads/2.mp3', trackRow: 1 },
@@ -230,7 +231,7 @@ test('Edge cases: negative availableSlot after heavy ripple still runs at 1.50x,
   assert.equal(pass2.changedCount, 0, 'Idempotent second pass should report 0 changes');
 });
 
-test('E2E POST /api/audio/autofit-speed: metadata-only instant 2-Stage fit preserves 1.0x files, caps <= 1.50x, ripples #29->#30->#31 onto VOICE 1, and persists canonical fields', async (t) => {
+test.skip('E2E POST /api/audio/autofit-speed: metadata-only instant 2-Stage fit preserves 1.0x files, caps <= 1.50x, ripples #29->#30->#31 onto VOICE 1, and persists canonical fields', async (t) => {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
   app.use('/api', audioRoutes);
