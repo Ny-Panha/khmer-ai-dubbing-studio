@@ -128,6 +128,7 @@ export class NextEpisodeVideoPreloader {
 
     this.posters = new Map(); // resolvedUrl -> dataUrl (LRU)
     this.warmed = new Set(); // resolvedUrl (FIFO/LRU bounded)
+    this.attemptedPosters = new Set(); // prevent infinite retry loops if poster capture fails
     this.activeUrl = null;
     this.activeController = null;
     this.activeProbeCleanup = null;
@@ -168,10 +169,23 @@ export class NextEpisodeVideoPreloader {
     }
   }
 
+  _markPosterAttempted(resolvedUrl) {
+    if (this.attemptedPosters.has(resolvedUrl)) {
+      this.attemptedPosters.delete(resolvedUrl);
+    }
+    this.attemptedPosters.add(resolvedUrl);
+    while (this.attemptedPosters.size > this.maxWarmed) {
+      const oldest = this.attemptedPosters.values().next().value;
+      if (oldest === undefined) break;
+      this.attemptedPosters.delete(oldest);
+    }
+  }
+
   _captureDetachedFirstFrame(resolvedUrl, gen) {
-    if (!this.createVideoElFn || this.destroyed || this.generation !== gen || this.posters.has(resolvedUrl)) {
+    if (!this.createVideoElFn || this.destroyed || this.generation !== gen || this.posters.has(resolvedUrl) || this.attemptedPosters.has(resolvedUrl)) {
       return;
     }
+    this._markPosterAttempted(resolvedUrl);
     const probeVideo = this.createVideoElFn();
     if (!probeVideo) return;
 
@@ -227,7 +241,7 @@ export class NextEpisodeVideoPreloader {
 
   warm(resolvedUrl, { capturePoster = true } = {}) {
     if (this.destroyed || !resolvedUrl || typeof resolvedUrl !== 'string') return null;
-    if (this.warmed.has(resolvedUrl) && (!capturePoster || this.posters.has(resolvedUrl))) {
+    if (this.warmed.has(resolvedUrl) && (!capturePoster || this.posters.has(resolvedUrl) || this.attemptedPosters.has(resolvedUrl))) {
       return Promise.resolve(true);
     }
     if (this.activeUrl === resolvedUrl && this.activeController) {
@@ -264,7 +278,7 @@ export class NextEpisodeVideoPreloader {
         }
         if (this.destroyed || this.generation !== gen) return false;
         this._markWarmed(resolvedUrl);
-        if (capturePoster && !this.posters.has(resolvedUrl)) {
+        if (capturePoster && !this.posters.has(resolvedUrl) && !this.attemptedPosters.has(resolvedUrl)) {
           this._captureDetachedFirstFrame(resolvedUrl, gen);
         }
         return true;
@@ -300,5 +314,6 @@ export class NextEpisodeVideoPreloader {
     this.abort();
     this.posters.clear();
     this.warmed.clear();
+    this.attemptedPosters.clear();
   }
 }

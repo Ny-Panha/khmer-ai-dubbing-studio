@@ -1270,7 +1270,7 @@ export default function BatchStageFocusBar({
                       {
                         id: 'full',
                         label: '🔇 កាត់ទាំងអស់ (Full)',
-                        title: 'កាត់សំឡេងច្រៀង និងសំឡេងនិយាយចេញទាំងអស់ពេញវីដេអូ (Demucs Full)',
+                        title: 'លុបសំឡេងដើមទាំងអស់ រួមទាំងសំឡេងសើច យំ ដកដង្ហើម និង SFX (Demucs Full)',
                         activeBg: 'rgba(148, 163, 184, 0.22)',
                         activeBorder: 'rgba(148, 163, 184, 0.55)',
                         activeColor: '#E2E8F0',
@@ -1304,6 +1304,25 @@ export default function BatchStageFocusBar({
                         </button>
                       );
                     })}
+                  </div>
+                )}
+                {activeDemucsPreset !== 'fight_sfx' && activeCleanBgmMode === 'full' && (
+                  <div
+                    role="status"
+                    data-testid="clean-bgm-full-warning"
+                    style={{
+                      flexBasis: '100%',
+                      fontSize: '10.5px',
+                      fontWeight: 600,
+                      color: '#FDE68A',
+                      background: 'rgba(245, 158, 11, 0.16)',
+                      border: '1px solid rgba(245, 158, 11, 0.4)',
+                      borderRadius: 6,
+                      padding: '3px 8px',
+                      lineHeight: 1.35,
+                    }}
+                  >
+                    ⚠️ Full mode លុបសំឡេងសើច/យំ/SFX ដើមចេញ — ចង់រក្សាសំឡេងសើចដើម សូមប្រើ Smart mode (default)
                   </div>
                 )}
                 {activeDemucsPreset !== 'fight_sfx' && activeCleanBgmMode === 'smart' && episodes.some((ep) => {

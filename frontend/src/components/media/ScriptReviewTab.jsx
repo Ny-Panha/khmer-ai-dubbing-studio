@@ -30,6 +30,10 @@ import {
   resolveSegmentGenderBadgeState,
 } from '../../utils/speakerGenderUtils';
 import { isGrandparentSpeakerLabel } from '../../utils/pronounUtils';
+import {
+  resolveSegmentAudioUrl,
+  getSegmentRelativePlaybackRateForSegment,
+} from '../../utils/audioSyncUtils';
 import SpeakerGenderScanBar from './SpeakerGenderScanBar';
 
 function DebouncedScriptTextarea({ value, onChange, onBlur, placeholder, className, style, rows = 2 }) {
@@ -106,6 +110,8 @@ function DebouncedScriptTextarea({ value, onChange, onBlur, placeholder, classNa
 const CaptionItemCard = React.memo(function CaptionItemCard({
   seg,
   idx,
+  seriesId = null,
+  episodeId = null,
   repeatedJunkSet = null,
   isSelected,
   isPlaying,
@@ -458,12 +464,19 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
             </button>
           )}
 
-          {seg.audioUrl && (
+          {(() => {
+            const playAudioUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId) || seg.audioUrl || null;
+            if (!playAudioUrl) return null;
+            return (
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                handlePlayLine(seg.audioUrl, seg.id || idx);
+                handlePlayLine(
+                  playAudioUrl,
+                  seg.id ?? idx,
+                  getSegmentRelativePlaybackRateForSegment(seg)
+                );
               }}
               className="icon-action-btn"
               style={{ width: 24, height: 24, color: isPlaying ? '#10B981' : 'var(--text-secondary)' }}
@@ -471,7 +484,8 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
             >
               {isPlaying ? <Pause size={12} /> : <Play size={12} fill="currentColor" />}
             </button>
-          )}
+            );
+          })()}
 
           {isTextEmpty && (
             <button
@@ -1264,7 +1278,7 @@ function ScriptReviewTab({
                   (seg.id !== undefined && seg.id !== null ? String(selectedSegmentId) === String(seg.id) : Number(selectedSegmentId) === targetIdx)
                 )
               );
-              const isPlaying = Boolean(playingSegmentId === (seg.id || targetIdx));
+              const isPlaying = Boolean(playingSegmentId === (seg.id ?? targetIdx));
 
               return (
                 <div
@@ -1282,6 +1296,8 @@ function ScriptReviewTab({
                   <CaptionItemCard
                     seg={seg}
                     idx={targetIdx}
+                    seriesId={seriesId}
+                    episodeId={episodeId}
                     repeatedJunkSet={repeatedJunkSet}
                     isSelected={isSelected}
                     isPlaying={isPlaying}

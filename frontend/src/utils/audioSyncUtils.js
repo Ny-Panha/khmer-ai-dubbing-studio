@@ -48,7 +48,15 @@ function safeDecodeScopeUrl(val) {
 }
 
 function normalizeScopeToken(val) {
-  return safeDecodeScopeUrl(String(val || '')).trim().replace(/[<>:"/\\|?*]/g, '_');
+  return safeDecodeScopeUrl(String(val || ''))
+    .trim()
+    .replace(/\p{Extended_Pictographic}/gu, '')
+    .replace(/[\uD800-\uDFFF]/g, '')
+    .replace(/[/\\?%*:|"<>~#&!$;^{}`\s]+/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[._]+|[._]+$/g, '')
+    .toLowerCase();
 }
 
 export function isAudioUrlForEpisodeScope(url, seriesId = null, episodeId = null) {
@@ -85,7 +93,7 @@ function getGeneratedVoiceId(audioRef) {
 }
 
 function selectVoiceMatchingAudioRef(segment, candidates) {
-  const expectedVoiceId = [segment?.voiceId, segment?.khmerVoiceId, segment?.voice]
+  const expectedVoiceId = [segment?.voiceOverride, segment?.voiceId, segment?.khmerVoiceId, segment?.voice]
     .find((value) => typeof value === 'string' && /^km-KH-[A-Za-z0-9]+Neural$/i.test(value.trim()));
   const firstVoiceId = getGeneratedVoiceId(candidates[0]);
   if (!expectedVoiceId || !firstVoiceId || firstVoiceId === expectedVoiceId.toLowerCase()) {
@@ -532,10 +540,44 @@ function isSegmentUsableForPlayback(segment) {
   return Boolean(isSegmentVoiceSwitching(segment) || (!segment.audioOutdated && segment.ttsStatus !== 'outdated'));
 }
 
+function extractValidStartSec(val) {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'number') {
+    return Number.isFinite(val) && val >= 0 ? val : null;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    const parsed = parseTimeToSeconds(trimmed, Number.NaN);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+
+/**
+ * Canonical segment start timestamp resolver (matches backend resolveSegmentStartSec).
+ * Handles numeric seconds and legacy string timecodes across audioStartSec, startSec,
+ * startSeconds, audioStart, and start.
+ */
+export function resolveSegmentStartSeconds(seg, fallback = 0) {
+  if (!seg || typeof seg !== 'object') return fallback;
+  const candidates = [
+    seg.audioStartSec,
+    seg.startSec,
+    seg.startSeconds,
+    seg.audioStart,
+    seg.start,
+  ];
+  for (const val of candidates) {
+    const parsed = extractValidStartSec(val);
+    if (parsed !== null) return parsed;
+  }
+  return fallback;
+}
+
 function getActiveAudioSegmentWindow(segment, timelineNow, lookaheadSec) {
   if (!isSegmentUsableForPlayback(segment)) return null;
-  const startCandidate = segment.audioStartSec ?? segment.startSec;
-  const start = Number.isFinite(startCandidate) ? startCandidate : 0;
+  const start = resolveSegmentStartSeconds(segment, 0);
   const duration = Number(segment.finalAudioDuration || segment.audioDurationSec || segment.audioDuration || 2.5);
   const end = Number.isFinite(segment.audioEndSec) && segment.audioEndSec > start
     ? segment.audioEndSec
@@ -716,11 +758,7 @@ export function buildNextSpokenSegmentStartMap(segments = []) {
   for (let idx = 0; idx < segments.length; idx++) {
     const seg = segments[idx];
     if (!seg || isSegmentMuted(seg) || isSegmentSkipTts(seg) || seg.ttsStatus === 'empty_text') continue;
-    const startSec = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-      ? seg.audioStartSec
-      : (typeof seg.startSec === 'number' && !isNaN(seg.startSec)
-        ? seg.startSec
-        : parseTimeToSeconds(seg.audioStart ?? seg.start, idx * 4));
+    const startSec = resolveSegmentStartSeconds(seg, idx * 4);
     if (!Number.isFinite(startSec)) continue;
     const trackRow = typeof seg.trackRow === 'number' && Number.isFinite(seg.trackRow) ? seg.trackRow : 0;
     entries.push({ idx, seg, startSec, trackRow });
@@ -758,11 +796,7 @@ export function computeSegmentAudioSyncTarget({
   playbackRate = 1,
   nextSpokenSegStart = null,
 }) {
-  const segStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-    ? seg.audioStartSec
-    : (typeof seg.startSec === 'number' && !isNaN(seg.startSec)
-      ? seg.startSec
-      : parseTimeToSeconds(seg.audioStart ?? seg.start, 0));
+  const segStart = resolveSegmentStartSeconds(seg, 0);
 
   const segDur = (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
     ? seg.finalAudioDuration
@@ -933,6 +967,7 @@ export function computeLiveVideoAudioPlan({
   isVideoTrackMuted = false,
   isNonSpeechAudioWindow = false,
   cleanBgmMode = 'full',
+  exactBgVolume = false,
 } = {}) {
   const safeDuck = Number.isFinite(Number(duckVal)) ? Math.max(0, Number(duckVal)) : 0.15;
   const normalizedCleanBgmMode = String(cleanBgmMode || 'full').trim().toLowerCase() === 'smart'

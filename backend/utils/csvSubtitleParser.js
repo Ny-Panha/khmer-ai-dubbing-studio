@@ -7,7 +7,11 @@
  */
 
 const { parseSrtTimestamp, formatSrtTimestamp, isKhmerText, extractLeadingGenderTag } = require('./subtitleParser');
-const { getNonSpeechLabel, isShortEnglishDialogueCue } = require('./translationQuality');
+const {
+  getNonSpeechLabel,
+  isShortEnglishDialogueCue,
+  detectMixedVocalizationCue,
+} = require('./translationQuality');
 const { createCanonicalSegment, GENERATION_MODES } = require('../services/pipeline/pipelineTypes');
 const { deduplicateFastOcrCues } = require('../services/pipeline/stages/stage3VisionBatchRunner');
 
@@ -378,6 +382,7 @@ function parseGenderCsvContent(csvText = '') {
     pronoun: findColumnIndex(headers, ['pronoun', 'pronouns', 'pronoun_pair', 'សព្វនាម']),
     selfPronoun: findColumnIndex(headers, ['self_pronoun', 'self_pronoun_kh', 'self_kh', 'សព្វនាមខ្លួន']),
     addressPronoun: findColumnIndex(headers, ['address_pronoun', 'other_pronoun', 'address_pronoun_kh', 'other_kh', 'សព្វនាមដៃគូ']),
+    skipTts: findColumnIndex(headers, ['skip_tts', 'skiptts', 'keep_original', 'keeporiginal', 'non_speech']),
   };
 
   if (colIdx.start === -1 || (colIdx.gender === -1 && colIdx.voice === -1)) {
@@ -393,7 +398,18 @@ function parseGenderCsvContent(csvText = '') {
   }
 
   const cues = [];
-  const summary = { total: 0, femaleCount: 0, maleCount: 0, mixedCount: 0, lowConfidenceCount: 0, pronounHintCount: 0 };
+  const summary = {
+    total: 0,
+    femaleCount: 0,
+    maleCount: 0,
+    mixedCount: 0,
+    lowConfidenceCount: 0,
+    pronounHintCount: 0,
+    keepOriginalCount: 0,
+    keepOriginalAutoMarkedCount: 0,
+    mixedCueCount: 0,
+  };
+  const mixedCueIds = [];
   const distinctParts = new Set();
   let hasKhmerText = false;
   let hasAnyText = false;
@@ -420,7 +436,16 @@ function parseGenderCsvContent(csvText = '') {
     const tagFromText = extractLeadingGenderTag(rawKhText);
     const cleanText = tagFromText.text;
     const rawZhText = readCell(colIdx.chineseText);
-    const keepOriginal = Boolean(getNonSpeechLabel(rawZhText || cleanText));
+    const nonSpeechSource = rawZhText || cleanText;
+    const shortEnglishDialogueCue = isShortEnglishDialogueCue(nonSpeechSource);
+    const rawSkipVal = readCell(colIdx.skipTts).toLowerCase();
+    const explicitSkipMark = ['1', 'true', 'yes', 'y', 'skip', 'keep_original', 'keep', 'skipped_non_speech', 'non_speech'].includes(rawSkipVal);
+    const nonSpeechLabel = shortEnglishDialogueCue ? '' : getNonSpeechLabel(nonSpeechSource);
+    const keepOriginalAutoMarked = !shortEnglishDialogueCue && !explicitSkipMark && Boolean(nonSpeechLabel);
+    const keepOriginal = !shortEnglishDialogueCue && (explicitSkipMark || Boolean(nonSpeechLabel));
+    const mixedInfo = (!keepOriginal && !shortEnglishDialogueCue)
+      ? detectMixedVocalizationCue(nonSpeechSource)
+      : { isMixed: false };
 
     let { gender, isMixed, voiceId } = resolveCsvGenderAndVoice(
       readCell(colIdx.gender),
@@ -456,6 +481,14 @@ function parseGenderCsvContent(csvText = '') {
     if (isMixed) summary.mixedCount += 1;
     if (conf.level === 'low') summary.lowConfidenceCount += 1;
     if (addressee || relationshipType || pronounPair) summary.pronounHintCount += 1;
+    if (keepOriginal) {
+      summary.keepOriginalCount += 1;
+      if (keepOriginalAutoMarked) summary.keepOriginalAutoMarkedCount += 1;
+    }
+    if (mixedInfo.isMixed) {
+      summary.mixedCueCount += 1;
+      mixedCueIds.push(cueNumber);
+    }
     if (cleanText) {
       hasAnyText = true;
       if (isKhmerText(cleanText)) hasKhmerText = true;
@@ -484,7 +517,15 @@ function parseGenderCsvContent(csvText = '') {
       pronounPair,
       text: keepOriginal ? '' : cleanText,
       chineseText: rawZhText || (keepOriginal ? cleanText : ''),
-      ...(keepOriginal ? { skipTts: true, keepOriginal: true, ttsStatus: 'skipped_non_speech' } : {}),
+      ...(keepOriginal ? {
+        skipTts: true,
+        keepOriginal: true,
+        ttsStatus: 'skipped_non_speech',
+        ...(nonSpeechLabel ? { nonSpeechLabel } : {}),
+        ...(keepOriginalAutoMarked ? { keepOriginalAutoMarked: true } : {}),
+      } : {}),
+      ...(shortEnglishDialogueCue ? { skipTts: false, keepOriginal: false } : {}),
+      ...(mixedInfo.isMixed ? { isMixedVocalization: true } : {}),
     });
   }
 
@@ -507,6 +548,10 @@ function parseGenderCsvContent(csvText = '') {
     hasAnyText,
     maxEndSec,
     distinctPartCount: distinctParts.size,
+    keepOriginalCount: summary.keepOriginalCount,
+    keepOriginalAutoMarkedCount: summary.keepOriginalAutoMarkedCount,
+    mixedCueCount: summary.mixedCueCount,
+    mixedCueIds,
     summary,
     warnings,
   };
@@ -991,6 +1036,10 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
       let maleCount = 0;
       let lowConfidenceCount = 0;
       let mixedCount = 0;
+      let keepOriginalCount = 0;
+      let keepOriginalAutoMarkedCount = 0;
+      let mixedCueCount = 0;
+      const mixedCueIds = [];
 
       const updatedSegments = existingSegments.map((seg, idx) => {
         const matchIdx = matches[idx];
@@ -1008,9 +1057,22 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
         if (voiceChanged) voiceChangedCount += 1;
 
         const existingKh = getExistingSegmentKhmerText(seg);
-        const sourceText = cue.chineseText || cue.originalChineseText || cue.text;
+        const sourceText = cue.chineseText || cue.originalChineseText ||
+          seg.originalChineseText || seg.chineseText || cue.text || '';
         const shortEnglishDialogueCue = isShortEnglishDialogueCue(sourceText);
-        const keepOriginal = !shortEnglishDialogueCue && (cue.keepOriginal === true || cue.skipTts === true);
+        const nonSpeechLabel = shortEnglishDialogueCue ? '' : getNonSpeechLabel(sourceText);
+        const explicitSkip = cue.keepOriginal === true || cue.skipTts === true;
+        const keepOriginalAutoMarked = !shortEnglishDialogueCue && (
+          (!explicitSkip && Boolean(nonSpeechLabel)) || cue.keepOriginalAutoMarked === true
+        );
+        const keepOriginal = !shortEnglishDialogueCue && (explicitSkip || Boolean(nonSpeechLabel));
+        if (keepOriginal) {
+          keepOriginalCount += 1;
+          if (keepOriginalAutoMarked) keepOriginalAutoMarkedCount += 1;
+        } else if (!shortEnglishDialogueCue && detectMixedVocalizationCue(sourceText).isMixed) {
+          mixedCueCount += 1;
+          mixedCueIds.push(seg.id ?? seg.segmentId ?? cue.cueNumber ?? (idx + 1));
+        }
         const nextKh = keepOriginal ? '' : String(cue.text || '').trim();
         const textChanged = Boolean(nextKh && existingKh !== nextKh);
         if (textChanged) textReplacedCount += 1;
@@ -1025,6 +1087,8 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
               khmer_dialogue: '',
               skipTts: true,
               keepOriginal: true,
+              ...(nonSpeechLabel ? { nonSpeechLabel } : {}),
+              ...(keepOriginalAutoMarked ? { keepOriginalAutoMarked: true } : {}),
               translationStatus: 'skipped_non_speech',
               ttsStatus: 'skipped_non_speech',
               status: 'skipped_non_speech',
@@ -1041,6 +1105,15 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
             ...working,
             ...patch,
             ...buildAudioInvalidationPatch(seg, { voiceChanged }),
+            ...(keepOriginal ? {
+              skipTts: true,
+              keepOriginal: true,
+              ...(nonSpeechLabel ? { nonSpeechLabel } : {}),
+              ...(keepOriginalAutoMarked ? { keepOriginalAutoMarked: true } : {}),
+              translationStatus: 'skipped_non_speech',
+              ttsStatus: 'skipped_non_speech',
+              status: 'skipped_non_speech',
+            } : {}),
           };
         } else {
           working = {
@@ -1079,6 +1152,10 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
         maleCount,
         lowConfidenceCount,
         mixedCount,
+        keepOriginalCount,
+        keepOriginalAutoMarkedCount,
+        mixedCueCount,
+        mixedCueIds,
       };
     }
   }
@@ -1092,9 +1169,14 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
       const text = cue.text || cue.chineseText;
       const sourceText = cue.chineseText || cue.originalChineseText || text;
       const shortEnglishDialogueCue = isShortEnglishDialogueCue(sourceText);
-      const keepOriginal = !shortEnglishDialogueCue && (cue.keepOriginal === true || cue.skipTts === true);
+      const nonSpeechLabel = shortEnglishDialogueCue ? '' : getNonSpeechLabel(sourceText);
+      const explicitSkip = cue.keepOriginal === true || cue.skipTts === true;
+      const keepOriginalAutoMarked = !shortEnglishDialogueCue && (
+        (!explicitSkip && Boolean(nonSpeechLabel)) || cue.keepOriginalAutoMarked === true
+      );
+      const keepOriginal = !shortEnglishDialogueCue && (explicitSkip || Boolean(nonSpeechLabel));
       const isKm = !keepOriginal && (isKhmerText(text) || sliceHasKhmer);
-      return createCanonicalSegment(
+      const canonical = createCanonicalSegment(
         {
           startSec: cue.startSec,
           endSec: cue.endSec,
@@ -1112,8 +1194,8 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
                 status: 'translated',
               }
             : {
-                originalChineseText: text,
-                chineseText: text,
+                originalChineseText: sourceText,
+                chineseText: sourceText,
                 text,
                 translationStatus: 'imported',
                 status: 'imported',
@@ -1122,16 +1204,32 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
           ...(keepOriginal ? {
             skipTts: true,
             keepOriginal: true,
+            ...(nonSpeechLabel ? { nonSpeechLabel } : {}),
+            ...(keepOriginalAutoMarked ? { keepOriginalAutoMarked: true } : {}),
             ttsStatus: 'skipped_non_speech',
             translationStatus: 'skipped_non_speech',
             status: 'skipped_non_speech',
           } : {}),
+          ...(shortEnglishDialogueCue ? { skipTts: false, keepOriginal: false } : {}),
           ...patch,
           reviewNeeded: patch.unverifiedSpeaker,
         },
         idx,
         GENERATION_MODES.FAST_OCR
       );
+      return {
+        ...canonical,
+        ...(keepOriginal ? {
+          skipTts: true,
+          keepOriginal: true,
+          ...(nonSpeechLabel ? { nonSpeechLabel } : {}),
+          ...(keepOriginalAutoMarked ? { keepOriginalAutoMarked: true } : {}),
+          ttsStatus: 'skipped_non_speech',
+          translationStatus: 'skipped_non_speech',
+          status: 'skipped_non_speech',
+        } : {}),
+        ...(shortEnglishDialogueCue ? { skipTts: false, keepOriginal: false } : {}),
+      };
     });
 
   const deduped = deduplicateFastOcrCues(rawCanonical, defaultGender).map((seg) => {
@@ -1144,6 +1242,9 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
         khmer: '',
         textKh: '',
         khmer_dialogue: '',
+        ttsStatus: 'skipped_non_speech',
+        translationStatus: 'skipped_non_speech',
+        status: 'skipped_non_speech',
       } : (kmText ? { khmerTranslatedText: kmText, khmerText: kmText, khmer: kmText, textKh: kmText, khmer_dialogue: kmText } : {})),
       manualTextOverride: false,
       audioOutdated: true,
@@ -1158,6 +1259,18 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
   const maleCount = deduped.length - femaleCount;
   const lowConfidenceCount = deduped.filter((s) => s.csvConfidenceLevel === 'low').length;
   const mixedCount = deduped.filter((s) => s.hasMultipleSpeakers).length;
+  const keepOriginalCount = deduped.filter((s) => s.keepOriginal === true).length;
+  const keepOriginalAutoMarkedCount = deduped.filter((s) => s.keepOriginal === true && s.keepOriginalAutoMarked === true).length;
+  const mixedCueIds = [];
+  for (let i = 0; i < deduped.length; i++) {
+    const s = deduped[i];
+    if (s.keepOriginal === true) continue;
+    const src = s.originalChineseText || s.chineseText || s.text || '';
+    if (!isShortEnglishDialogueCue(src) && detectMixedVocalizationCue(src).isMixed) {
+      mixedCueIds.push(s.id ?? s.segmentId ?? (i + 1));
+    }
+  }
+  const mixedCueCount = mixedCueIds.length;
 
   return {
     mode: 'imported_full',
@@ -1171,6 +1284,10 @@ function applyGenderCsvSliceToSegments(existingSegments = [], sliceCues = [], de
     maleCount,
     lowConfidenceCount,
     mixedCount,
+    keepOriginalCount,
+    keepOriginalAutoMarkedCount,
+    mixedCueCount,
+    mixedCueIds,
   };
 }
 
@@ -1200,6 +1317,10 @@ function applySrtSegmentsToExisting(existingSegments = [], incomingSegments = []
       let textReplacedCount = 0;
       let voiceChangedCount = 0;
       let audioInvalidatedCount = 0;
+      let keepOriginalCount = 0;
+      let keepOriginalAutoMarkedCount = 0;
+      let mixedCueCount = 0;
+      const mixedCueIds = [];
 
       const updatedSegments = existingSegments.map((seg, idx) => {
         const matchIdx = matches[idx];
@@ -1207,10 +1328,21 @@ function applySrtSegmentsToExisting(existingSegments = [], incomingSegments = []
         const incoming = incomingList[matchIdx];
         const existingKh = getExistingSegmentKhmerText(seg);
         const sourceText = incoming.originalChineseText || incoming.chineseText ||
-          seg.originalChineseText || seg.chineseText || '';
+          seg.originalChineseText || seg.chineseText || incoming.text || '';
         const shortEnglishDialogueCue = isShortEnglishDialogueCue(sourceText);
-        const keepOriginal = !shortEnglishDialogueCue &&
-          (incoming.keepOriginal === true || incoming.skipTts === true);
+        const nonSpeechLabel = shortEnglishDialogueCue ? '' : getNonSpeechLabel(sourceText);
+        const explicitSkip = incoming.keepOriginal === true || incoming.skipTts === true;
+        const keepOriginalAutoMarked = !shortEnglishDialogueCue && (
+          (!explicitSkip && Boolean(nonSpeechLabel)) || incoming.keepOriginalAutoMarked === true
+        );
+        const keepOriginal = !shortEnglishDialogueCue && (explicitSkip || Boolean(nonSpeechLabel));
+        if (keepOriginal) {
+          keepOriginalCount += 1;
+          if (keepOriginalAutoMarked) keepOriginalAutoMarkedCount += 1;
+        } else if (!shortEnglishDialogueCue && detectMixedVocalizationCue(sourceText).isMixed) {
+          mixedCueCount += 1;
+          mixedCueIds.push(seg.id ?? seg.segmentId ?? (idx + 1));
+        }
         const nextKh = keepOriginal ? '' : (getExistingSegmentKhmerText(incoming) || String(incoming.text || '').trim());
         const textChanged = Boolean(nextKh && existingKh !== nextKh);
         if (textChanged) textReplacedCount += 1;
@@ -1251,6 +1383,8 @@ function applySrtSegmentsToExisting(existingSegments = [], incomingSegments = []
               khmer_dialogue: '',
               skipTts: true,
               keepOriginal: true,
+              ...(nonSpeechLabel ? { nonSpeechLabel } : {}),
+              ...(keepOriginalAutoMarked ? { keepOriginalAutoMarked: true } : {}),
               translationStatus: 'skipped_non_speech',
               ttsStatus: 'skipped_non_speech',
               status: 'skipped_non_speech',
@@ -1267,6 +1401,15 @@ function applySrtSegmentsToExisting(existingSegments = [], incomingSegments = []
           working = {
             ...working,
             ...buildAudioInvalidationPatch(seg, { voiceChanged }),
+            ...(keepOriginal ? {
+              skipTts: true,
+              keepOriginal: true,
+              ...(nonSpeechLabel ? { nonSpeechLabel } : {}),
+              ...(keepOriginalAutoMarked ? { keepOriginalAutoMarked: true } : {}),
+              translationStatus: 'skipped_non_speech',
+              ttsStatus: 'skipped_non_speech',
+              status: 'skipped_non_speech',
+            } : {}),
           };
         }
 
@@ -1281,18 +1424,60 @@ function applySrtSegmentsToExisting(existingSegments = [], incomingSegments = []
         textReplacedCount,
         voiceChangedCount,
         audioInvalidatedCount,
+        keepOriginalCount,
+        keepOriginalAutoMarkedCount,
+        mixedCueCount,
+        mixedCueIds,
       };
     }
   }
 
   // Full replacement (empty episode or non-matching timeline)
-  const replacedSegments = incomingList.map((seg) => {
-    const kmText = isKhmerDirect
-      ? (getExistingSegmentKhmerText(seg) || String(seg.originalChineseText || seg.chineseText || seg.text || '').trim())
-      : getExistingSegmentKhmerText(seg);
-    const next = isKhmerDirect && kmText
-      ? applyKhmerTextReplacement(seg, kmText)
-      : { ...seg };
+  let keepOriginalCount = 0;
+  let keepOriginalAutoMarkedCount = 0;
+  let mixedCueCount = 0;
+  const mixedCueIds = [];
+  const replacedSegments = incomingList.map((seg, idx) => {
+    const sourceText = seg.originalChineseText || seg.chineseText || seg.text || '';
+    const shortEnglishDialogueCue = isShortEnglishDialogueCue(sourceText);
+    const nonSpeechLabel = shortEnglishDialogueCue ? '' : getNonSpeechLabel(sourceText);
+    const explicitSkip = seg.keepOriginal === true || seg.skipTts === true;
+    const keepOriginalAutoMarked = !shortEnglishDialogueCue && (
+      (!explicitSkip && Boolean(nonSpeechLabel)) || seg.keepOriginalAutoMarked === true
+    );
+    const keepOriginal = !shortEnglishDialogueCue && (explicitSkip || Boolean(nonSpeechLabel));
+    if (keepOriginal) {
+      keepOriginalCount += 1;
+      if (keepOriginalAutoMarked) keepOriginalAutoMarkedCount += 1;
+    } else if (!shortEnglishDialogueCue && detectMixedVocalizationCue(sourceText).isMixed) {
+      mixedCueCount += 1;
+      mixedCueIds.push(seg.id ?? seg.segmentId ?? (idx + 1));
+    }
+    const kmText = keepOriginal
+      ? ''
+      : (isKhmerDirect
+          ? (getExistingSegmentKhmerText(seg) || String(seg.originalChineseText || seg.chineseText || seg.text || '').trim())
+          : getExistingSegmentKhmerText(seg));
+    let next = keepOriginal
+      ? {
+          ...seg,
+          khmerTranslatedText: '',
+          khmerText: '',
+          khmer: '',
+          textKh: '',
+          khmer_dialogue: '',
+          skipTts: true,
+          keepOriginal: true,
+          ...(nonSpeechLabel ? { nonSpeechLabel } : {}),
+          ...(keepOriginalAutoMarked ? { keepOriginalAutoMarked: true } : {}),
+          translationStatus: 'skipped_non_speech',
+          ttsStatus: 'skipped_non_speech',
+          status: 'skipped_non_speech',
+        }
+      : (isKhmerDirect && kmText ? applyKhmerTextReplacement(seg, kmText) : { ...seg });
+    if (!keepOriginal) {
+      next = clearStaleNonSpeechStateForDialogue(next, sourceText);
+    }
     return {
       ...next,
       audioOutdated: true,
@@ -1315,6 +1500,10 @@ function applySrtSegmentsToExisting(existingSegments = [], incomingSegments = []
     textReplacedCount: replacedSegments.length,
     voiceChangedCount: 0,
     audioInvalidatedCount: replacedSegments.length,
+    keepOriginalCount,
+    keepOriginalAutoMarkedCount,
+    mixedCueCount,
+    mixedCueIds,
   };
 }
 

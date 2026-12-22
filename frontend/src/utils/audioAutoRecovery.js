@@ -145,6 +145,11 @@ export function createAudioRecoveryManager({
   const handleError = async (audioUrl, audioElement = null) => {
     if (!audioUrl) return;
 
+    // Reset retry counter when switching to a different audio URL
+    if (lastFailedUrl !== null && lastFailedUrl !== audioUrl) {
+      attempts = 0;
+    }
+
     // Prevent concurrent check for same URL
     if (isChecking && lastFailedUrl === audioUrl) {
       return;
@@ -165,6 +170,16 @@ export function createAudioRecoveryManager({
     lastFailedUrl = audioUrl;
 
     abortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+
+    const isElementStillBound = (el) => {
+      if (!el || typeof el.load !== 'function') return false;
+      const boundSrc = typeof el.getAttribute === 'function' ? el.getAttribute('src') : el.src;
+      if (!boundSrc) return false;
+      if (boundSrc === audioUrl || boundSrc.startsWith('blob:')) return true;
+      const cleanBound = String(boundSrc).split('?')[0];
+      const cleanTarget = String(audioUrl).split('?')[0];
+      return cleanBound.endsWith(cleanTarget) || cleanTarget.endsWith(cleanBound);
+    };
 
     try {
       const { status, error } = await checkFn(audioUrl, abortController?.signal);
@@ -205,7 +220,7 @@ export function createAudioRecoveryManager({
 
       timerId = setTimeout(() => {
         timerId = null;
-        if (audioElement && typeof audioElement.load === 'function') {
+        if (isElementStillBound(audioElement)) {
           try {
             audioElement.load();
           } catch (_) {}
@@ -225,7 +240,7 @@ export function createAudioRecoveryManager({
       const delayMs = attempts * 1000;
       timerId = setTimeout(() => {
         timerId = null;
-        if (audioElement && typeof audioElement.load === 'function') {
+        if (isElementStillBound(audioElement)) {
           try {
             audioElement.load();
           } catch (_) {}

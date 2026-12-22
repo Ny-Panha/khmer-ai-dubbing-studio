@@ -341,11 +341,15 @@ const NON_SPEECH_RULES = [
   ['សំឡេងឧទាន', /^(?:[哇哦喔噢嗷哈啊呀哎唉哟呦嗯哼呃咦诶欸唔嘿嘘噓啧嘖嘶呸切]+|w+o+w+|wh?o+a+h*|o+h+|o+r{2,}|o{3,}|o+o+h+|h+a+|a+h+|h+u+h+|h+m+|u+h+|u+m+|e+h+|h+m+p+h+|s+h{2,}|t+s+k+|p+f{2,}t*|o+u+c+h+|a+r+g+h+|u+g+h+|o+o+f+|s+i+g+h+|a+i+y+[ao]+|gasp(?:ing)?|scream(?:ing)?|សំឡេងឧទាន)$/iu],
 ];
 const BRACKETED_SOUND_RULES = [
-  ['សំឡេងដកដង្ហើមធំ', /^(?:叹气|嘆氣|叹息|嘆息)$/u],
-  ['សំឡេងដកដង្ហើម', /^(?:喘气|喘氣|深呼吸|呼吸|喘息)$/u],
-  ['សំឡេងសើច', /^(?:笑|大笑|轻笑|輕笑|冷笑|苦笑)$/u],
-  ['សំឡេងយំ', /^(?:哭|哭泣|哭笑|大哭)$/u],
-  ['សំឡេងថ្ងូរ', /^(?:呻吟|痛苦呻吟)$/u],
+  ['សំឡេងដកដង្ហើមធំ', /^(?:叹气|嘆氣|叹息|嘆息|sighs?)$/iu],
+  ['សំឡេងដកដង្ហើម', /^(?:喘气|喘氣|深呼吸|呼吸|喘息|pant(?:s|ing)?)$/iu],
+  ['សំឡេងសើច', /^(?:笑|大笑|轻笑|輕笑|冷笑|苦笑|laughs?|chuckl(?:e|es|ing)|giggl(?:e|es|ing))$/iu],
+  ['សំឡេងយំ', /^(?:哭|哭泣|哭笑|大哭|sobs?|weeps?|cries)$/iu],
+  ['សំឡេងឧទាន', /^(?:gasps?|screams?)$/iu],
+  ['សំឡេងថ្ងូរ', /^(?:呻吟|痛苦呻吟|groans?)$/iu],
+  ['សំឡេងស្ងាប', /^(?:yawns?)$/iu],
+  ['សំឡេងស្រូបសំបោរ', /^(?:sniffs?)$/iu],
+  ['សំឡេងកណ្ដាស់', /^(?:sneezes?)$/iu],
   ['សំឡេងពោះរូស', /^(?:(?:咕[噜嚕])+|肚子叫|肚子响|肚子響|肚子咕[噜嚕])$/u],
   ['សំឡេងបរិយាកាស', /^(?:敲门|敲門|门铃|門鈴|电话铃响|電話鈴響|鼓掌|狗叫|雷鸣|雷鳴|音乐|音樂|玻璃碎裂|沉默|安静|安靜|打嗝|打呼[噜嚕]?|咽口水|吞咽|吞嚥|心跳)$/u],
 ];
@@ -396,12 +400,201 @@ export function isShortEnglishDialogueCue(text = '') {
 export function shouldSkipNonSpeechTts(seg = {}) {
   if (!seg || typeof seg !== 'object' || seg.userAdded || seg.manualTextOverridden || seg.translationSource === 'manual') return false;
   const source = getSegmentChineseText(seg) || String(seg.spokenAudioText || '').trim();
-  if (isShortEnglishDialogueCue(source)) return true;
+  if (isShortEnglishDialogueCue(source)) return false;
   if (seg.keepOriginal === true) return true;
   if (getNonSpeechLabel(source)) return true;
   if (source) return false;
   const km = getSegmentKhmerText(seg);
   return Boolean(km && getNonSpeechLabel(km));
+}
+
+const MIXED_BRACKET_SOUND_BODY =
+  '(?:[\\p{L}\\p{M}\\p{N}]{1,12}的)?(?:笑声|笑聲|大笑声|大笑聲|轻笑声|輕笑聲|冷笑|苦笑|大笑|轻笑|輕笑|笑|哭声|哭聲|大哭|哭泣|哭|叹气声|嘆氣聲|叹息声|嘆息聲|叹气|嘆氣|叹息|嘆息|咳嗽声|咳嗽聲|咳嗽|轻咳|輕咳|干咳|乾咳|咳+|喘气声|喘氣聲|喘气|喘氣|喘息|深呼吸|吸鼻涕|打哈欠|打呵欠|呻吟|喷嚏|噴嚏|阿嚏|啊嚏|咽口水|抽泣|啜泣|呜咽|嗚咽|laughs?|laughing|laughter|chuckl(?:e|es|ing)|giggl(?:e|es|ing)|snick(?:er|ers|ering)|sigh(?:s|ing)?|cr(?:y|ies|ying)|sobs?|sobbing|weep(?:s|ing)?|gasp(?:s|ing)?|cough(?:s|ing)?|ahem|pant(?:s|ing)?|groan(?:s|ing)?|scream(?:s|ing)?|yawn(?:s|ing)?|sniff(?:s|ing)?|sneez(?:e|es|ing))';
+
+const MIXED_VOCAL_TOKEN_REGEX = new RegExp(
+  `(?:【\\s*${MIXED_BRACKET_SOUND_BODY}\\s*】|（\\s*${MIXED_BRACKET_SOUND_BODY}\\s*）|\\(\\s*${MIXED_BRACKET_SOUND_BODY}\\s*\\)|\\[\\s*${MIXED_BRACKET_SOUND_BODY}\\s*\\]|哈{2,}|呵{2,}|嘿{2,}|嘻{2,}|嘎{2,}|噗[嗤哧]|噗哈+|[呜嗚]{2,}|咳{2,}|哼{2,}|\\b(?:a+(?:ha){2,}h*|(?:ha){2,}h*|(?:he){2,}h*|(?:hi){2,}h*|(?:ho){2,}h*)\\b)`,
+  'giu'
+);
+const MIXED_LEADING_SINGLE_HENG_REGEX = /^([\s，。！？、,.!?…~～\-—：:；;]*)(哼)(?=[\s，。！？、,.!?…~～\-—：:；;]+)/u;
+const MIXED_TRAILING_SINGLE_HENG_REGEX = /([\s，。！？、,.!?…~～\-—：:；;]+)(哼)([\s，。！？、,.!?…~～\-—：:；;]*)$/u;
+const MIXED_TRIM_PUNCT_REGEX = /^[\s，。！？、,.!?…~～\-—：:；;]+|[\s，。！？、,.!?…~～\-—：:；;]+$/gu;
+const MIXED_HAS_CONTENT_REGEX = /[\p{L}\p{N}]/u;
+
+function resolveMixedCueSourceText(segOrText) {
+  if (typeof segOrText === 'string') return segOrText;
+  if (!segOrText || typeof segOrText !== 'object') return '';
+  return String(
+    segOrText.originalChineseText ||
+      segOrText.chineseText ||
+      segOrText.sourceText ||
+      segOrText.source ||
+      segOrText.text ||
+      ''
+  );
+}
+
+function countMixedVocalUnits(text = '') {
+  const clean = String(text || '').trim();
+  if (!clean) return 1;
+  if (/^[[(（【].*[\])）】]$/su.test(clean)) return 2;
+  const hanziCount = (clean.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
+  if (hanziCount > 0) return Math.min(6, Math.max(1, hanziCount));
+  const latinLetters = clean.replace(/[^A-Za-z]/g, '').length;
+  if (latinLetters > 0) return Math.min(6, Math.max(2, Math.round(latinLetters / 2)));
+  return 2;
+}
+
+function countMixedDialogueUnits(text = '') {
+  const clean = String(text || '').trim();
+  if (!clean) return 0;
+  const cjkAndKhmer = (clean.match(/[\u3400-\u4DBF\u4E00-\u9FFF\u1780-\u17FF]/g) || []).length;
+  const latinWords = (clean.match(/[A-Za-z0-9]+/g) || []).length;
+  const units = cjkAndKhmer + latinWords * 2;
+  return units > 0 ? units : 1;
+}
+
+export function detectMixedVocalizationCue(segOrText = '') {
+  const empty = { isMixed: false, kind: null, vocalPart: '', dialoguePart: '', tokens: [] };
+  const raw = resolveMixedCueSourceText(segOrText).normalize('NFKC').trim();
+  if (!raw) return empty;
+  if (isShortEnglishDialogueCue(raw)) return empty;
+  if (getNonSpeechLabel(raw)) return empty;
+  if (isExpressiveVocalizationSource(raw)) return empty;
+
+  const matches = [];
+  MIXED_VOCAL_TOKEN_REGEX.lastIndex = 0;
+  let m;
+  while ((m = MIXED_VOCAL_TOKEN_REGEX.exec(raw)) !== null) {
+    matches.push({ start: m.index, end: m.index + m[0].length, text: m[0] });
+  }
+
+  const overlapsExisting = (start, end) =>
+    matches.some((existing) => start < existing.end && end > existing.start);
+
+  const leadHeng = raw.match(MIXED_LEADING_SINGLE_HENG_REGEX);
+  if (leadHeng) {
+    const start = leadHeng[1].length;
+    const end = start + leadHeng[2].length;
+    if (!overlapsExisting(start, end)) {
+      matches.push({ start, end, text: leadHeng[2] });
+    }
+  }
+
+  const trailHeng = raw.match(MIXED_TRAILING_SINGLE_HENG_REGEX);
+  if (trailHeng) {
+    const end = raw.length - trailHeng[3].length;
+    const start = end - trailHeng[2].length;
+    if (!overlapsExisting(start, end)) {
+      matches.push({ start, end, text: trailHeng[2] });
+    }
+  }
+
+  if (matches.length === 0) return empty;
+  matches.sort((a, b) => a.start - b.start);
+
+  const tokens = matches.map((hit) => hit.text);
+  const firstStart = matches[0].start;
+  const lastEnd = matches[matches.length - 1].end;
+  const beforeFirst = raw.slice(0, firstStart).replace(MIXED_TRIM_PUNCT_REGEX, '');
+  const afterLast = raw.slice(lastEnd).replace(MIXED_TRIM_PUNCT_REGEX, '');
+  const allContiguous = matches.every((hit, idx) =>
+    idx === 0 || !raw.slice(matches[idx - 1].end, hit.start).replace(MIXED_TRIM_PUNCT_REGEX, '')
+  );
+
+  let kind = 'embedded';
+  let vocalPart = tokens.join(' ');
+  let dialoguePart = '';
+  if (allContiguous && !beforeFirst && afterLast) {
+    kind = 'leading';
+    vocalPart = raw.slice(firstStart, lastEnd).trim();
+    dialoguePart = raw
+      .slice(lastEnd)
+      .replace(/^[\s，。！？、,.!?…~～\-—：:；;]+/u, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  } else if (allContiguous && beforeFirst && !afterLast) {
+    kind = 'trailing';
+    vocalPart = raw.slice(firstStart, lastEnd).trim();
+    dialoguePart = raw
+      .slice(0, firstStart)
+      .replace(/[\s，、,;：:~～\-—]+$/u, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  } else {
+    let dialogueRaw = '';
+    let cursor = 0;
+    for (const hit of matches) {
+      dialogueRaw += raw.slice(cursor, hit.start);
+      if (cursor > 0 && hit.start > cursor) dialogueRaw += ' ';
+      cursor = hit.end;
+    }
+    dialogueRaw += raw.slice(cursor);
+    dialoguePart = dialogueRaw
+      .replace(/^[\s，、,;：:~～\-—]+|[\s，、,;：:~～\-—]+$/gu, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  if (!dialoguePart || !MIXED_HAS_CONTENT_REGEX.test(dialoguePart)) return empty;
+  if (getNonSpeechLabel(dialoguePart)) return empty;
+
+  return {
+    isMixed: true,
+    kind,
+    vocalPart,
+    dialoguePart,
+    tokens,
+  };
+}
+
+export function splitMixedVocalizationCue(text = '', startSec = 0, endSec = 0, opts = {}) {
+  const detection = detectMixedVocalizationCue(text);
+  if (!detection.isMixed) {
+    return { split: false, reason: 'not_mixed', isMixed: false };
+  }
+  if (detection.kind === 'embedded') {
+    return { split: false, reason: 'embedded_not_splittable', isMixed: true };
+  }
+  const start = Number(startSec);
+  const end = Number(endSec);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+    return { split: false, reason: 'invalid_duration', isMixed: true };
+  }
+
+  const minSpanSec = Number.isFinite(Number(opts.minSpanSec)) ? Number(opts.minSpanSec) : 0.35;
+  const totalDur = end - start;
+  const vocalUnits = countMixedVocalUnits(detection.vocalPart);
+  const dialogueUnits = countMixedDialogueUnits(detection.dialoguePart);
+  const totalUnits = vocalUnits + dialogueUnits;
+  const vocalRatio = totalUnits > 0
+    ? Math.min(0.55, Math.max(0.15, vocalUnits / totalUnits))
+    : 0.25;
+  const vocalDur = Number((totalDur * vocalRatio).toFixed(3));
+  const dialogueDur = Number((totalDur - vocalDur).toFixed(3));
+
+  if (vocalDur < minSpanSec || dialogueDur < minSpanSec) {
+    return { split: false, reason: 'span_too_short', isMixed: true };
+  }
+
+  if (detection.kind === 'leading') {
+    const splitPoint = Number((start + vocalDur).toFixed(3));
+    return {
+      split: true,
+      kind: 'leading',
+      vocalSpan: { startSec: start, endSec: splitPoint, text: detection.vocalPart },
+      dialogueSpan: { startSec: splitPoint, endSec: end, text: detection.dialoguePart },
+      tokens: detection.tokens,
+    };
+  }
+
+  const splitPoint = Number((end - vocalDur).toFixed(3));
+  return {
+    split: true,
+    kind: 'trailing',
+    vocalSpan: { startSec: splitPoint, endSec: end, text: detection.vocalPart },
+    dialogueSpan: { startSec: start, endSec: splitPoint, text: detection.dialoguePart },
+    tokens: detection.tokens,
+  };
 }
 
 export function isExpressiveVocalizationSource(text = '') {
@@ -614,6 +807,7 @@ export function getSegmentChineseText(seg) {
   return String(
     seg.chineseText ||
       seg.originalChineseText ||
+      seg.textZh ||
       seg.originalText ||
       seg.original ||
       seg.chinese ||

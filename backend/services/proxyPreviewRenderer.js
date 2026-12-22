@@ -9,6 +9,12 @@ const {
 } = require('./ffmpegService');
 const { isAdClip, resolveAdMediaPath } = require('./ffmpeg/ffmpegVideoAdsHelper');
 const { ensureCachedStemSfxRescued } = require('./audioSeparationService');
+const { isPureNonSpeechSegment } = require('../utils/nonSpeechVocalsOverlay');
+const {
+  SELECTIVE_CLEAN_BGM_FILENAME,
+  isPureNonSpeechForBgm,
+  extractProtectedNonSpeechIntervals,
+} = require('./selectiveCleanBgmService');
 
 // Sample the same first-covering-clip rule as timeline scrubbing. A clip named
 // Gap contains actual source footage. Only uncovered timeline space is black.
@@ -57,10 +63,13 @@ function planRanges(clips, sourceDuration) {
     const clipStart = Math.round(Math.max(0, Number(c.start) || 0) * 1e6) / 1e6;
     const clipEnd = Math.round(Math.max(clipStart, Number(c.end) || clipStart) * 1e6) / 1e6;
     if (clipStart > cursor) appendRange(cursor, clipStart, null);
-    const source = c.sourceStart ?? c.start;
+    const effectiveStart = Math.max(cursor, clipStart);
+    if (clipEnd <= effectiveStart) continue;
+    const trimDelta = effectiveStart - clipStart;
+    const source = (c.sourceStart ?? c.start) + trimDelta;
     const available = Math.min(c.sourceEnd ?? sourceDuration, sourceDuration) - source;
-    const end = Math.min(clipEnd, clipStart + Math.max(0, available));
-    if (end > clipStart) appendRange(clipStart, end, source);
+    const end = Math.min(clipEnd, effectiveStart + Math.max(0, available));
+    if (end > effectiveStart) appendRange(effectiveStart, end, source);
     if (end < clipEnd) appendRange(end, clipEnd, null);
     cursor = Math.max(cursor, clipEnd);
   }
@@ -169,7 +178,7 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
   await fs.promises.writeFile(path.join(dir, 'parts.txt'), parts.join('\n'));
   const args = ['-f', 'concat', '-i', path.join(dir, 'parts.txt')];
   const inferredProxyCleanBgmMode = (
-    effectiveStem && !isCustomBgm && String(effectiveStem).toLowerCase().includes('selective_clean_bgm.wav')
+    effectiveStem && !isCustomBgm && path.basename(String(effectiveStem)).toLowerCase() === SELECTIVE_CLEAN_BGM_FILENAME
   )
     ? 'smart'
     : 'full';
@@ -196,10 +205,30 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
   const fightFilter = (mixPolicy.effectiveFightSfxOnly && level > 0.005)
     ? `${buildFightSfxAudioFilter()},`
     : '';
-  const duckSegments = voices.map(v => ({ startSeconds: resolveSegmentStartSec(v), audioDuration: v.audioDurationSec ?? v.duration }));
+  const protectedSource = Array.isArray(input.segments) && input.segments.length > 0 ? input.segments : voices;
+  const { protectedIntervals } = extractProtectedNonSpeechIntervals(protectedSource);
+  const duckSegments = (Array.isArray(voices) ? voices : [])
+    .filter(v => v && !isPureNonSpeechSegment(v) && !isPureNonSpeechForBgm(v))
+    .map(v => {
+      const startSeconds = resolveSegmentStartSec(v);
+      const explicitAudioEnd = Number(v.audioEndSec);
+      const hasValidAudioEnd = Number.isFinite(explicitAudioEnd) && explicitAudioEnd > startSeconds;
+      const fallbackDur = v.finalAudioDuration ?? v.audioDurationSec ?? v.audioDuration ?? v.duration ??
+        (hasValidAudioEnd ? Number((explicitAudioEnd - startSeconds).toFixed(3)) : undefined);
+      return {
+        ...v,
+        startSeconds,
+        ...(hasValidAudioEnd ? { audioEndSec: explicitAudioEnd } : {}),
+        ...(v.finalAudioDuration !== undefined ? { finalAudioDuration: v.finalAudioDuration } : {}),
+        ...(fallbackDur !== undefined ? { audioDuration: fallbackDur } : {}),
+      };
+    });
   const bg = (youtubeSafeAudio || level <= 0.005)
     ? 'volume=0.0'
-    : `${fightFilter}${buildDynamicDuckingFilter(duckSegments, duck, normal, mixPolicy.effectiveMutedClips)}`;
+    : `${fightFilter}${buildDynamicDuckingFilter(duckSegments, duck, normal, mixPolicy.effectiveMutedClips, {
+      cleanBgmMode: mixPolicy.cleanBgmMode,
+      protectedIntervals,
+    })}`;
   let graph = '[0:a]' + bg + '[out]';
   if (voices.length) {
     if (typeof onProgress === 'function') {

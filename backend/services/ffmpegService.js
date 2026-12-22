@@ -14,6 +14,13 @@ const {
 const { getCanonicalBgVolume, getCanonicalKhmerVolume } = require("../models/episodeModel");
 const audioSeparationService = require("./audioSeparationService");
 const {
+  SELECTIVE_CLEAN_BGM_FILENAME,
+  isPureNonSpeechForBgm,
+  extractProtectedNonSpeechIntervals,
+  inspectCachedFullStem,
+  synthesizeSelectiveCleanBgm,
+} = require("./selectiveCleanBgmService");
+const {
   isAdClip,
   applyPlacementAdToTimeline,
   buildStoryAndAdAssemblyPlan,
@@ -275,6 +282,29 @@ async function renderDubbedVideoWithDucking(options = {}) {
           throw new Error("Demucs separation completed but no_vocals.wav was not found.");
         }
         separatedBgAudioPath = sepRes.noVocalsPath;
+        const requestedAutoMode = String(options.cleanBgmMode || "").trim().toLowerCase();
+        if (!fightSfxOnly && effectiveSepPreset !== "fight_sfx" && requestedAutoMode === "smart" && Array.isArray(segments) && segments.length > 0) {
+          const stemInfo = inspectCachedFullStem(path.dirname(sepRes.noVocalsPath), sepRes.noVocalsPath);
+          if (stemInfo.hasPureFullStem) {
+            const extracted = extractProtectedNonSpeechIntervals(segments);
+            if (extracted.dialogueSegmentsInfo.length > 0 || extracted.protectedIntervals.length > 0) {
+              const selectiveRes = await synthesizeSelectiveCleanBgm({
+                originalAudioPath: inputVideoPath,
+                noVocalsPath: stemInfo.pureFullStemPath,
+                outputPath: path.join(path.dirname(stemInfo.pureFullStemPath), SELECTIVE_CLEAN_BGM_FILENAME),
+                speechIntervals: extracted.dialogueSegmentsInfo,
+                protectedIntervals: extracted.protectedIntervals,
+                mixedCueCount: extracted.mixedCueCount,
+                mixedSplitCount: extracted.mixedSplitCount,
+                mixedUnSplitCount: extracted.mixedUnSplitCount,
+              });
+              if (selectiveRes?.outputPath && fs.existsSync(selectiveRes.outputPath)) {
+                separatedBgAudioPath = selectiveRes.outputPath;
+                console.log(`[FFmpegService] 🎯 Auto-synthesized Smart selective Clean BGM (${selectiveRes.intervalCount} speech, ${selectiveRes.protectedIntervalCount || 0} protected): ${separatedBgAudioPath}`);
+              }
+            }
+          }
+        }
         console.log(`[FFmpegService] ✅ Demucs separation ready: ${separatedBgAudioPath} (cached: ${Boolean(sepRes.isCached)})`);
       } catch (demucsErr) {
         console.error(`[FFmpegService] ❌ Demucs vocal separation failed:`, demucsErr);
@@ -385,7 +415,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
       const isSeparatedStem = Boolean(!youtubeSafeAudio && !hasCustomBgm && separatedBgAudioPath && fs.existsSync(separatedBgAudioPath));
       const inferredStemIsSelective = Boolean(
         isSeparatedStem &&
-        String(separatedBgAudioPath || "").toLowerCase().includes("selective_clean_bgm.wav")
+        path.basename(String(separatedBgAudioPath || "")).toLowerCase() === SELECTIVE_CLEAN_BGM_FILENAME
       );
       const requestedCleanBgmMode = String(options.cleanBgmMode || "").trim().toLowerCase();
       const effectiveCleanBgmMode = (fightSfxOnly || String(options.separationPreset || "").toLowerCase() === "fight_sfx")
@@ -409,12 +439,17 @@ async function renderDubbedVideoWithDucking(options = {}) {
       const effectiveBgDuck = mixPolicy.effectiveBgDuck;
       const effectiveBgNormal = mixPolicy.effectiveBgNormal;
       const effectiveFightSfxOnly = mixPolicy.effectiveFightSfxOnly;
-      const spokenSegmentsForDucking = validSegments.filter((seg) => !isPureNonSpeechSegment(seg));
+      const { protectedIntervals: allProtectedIntervals } = extractProtectedNonSpeechIntervals(segments);
+      const spokenSegmentsForDucking = validSegments.filter((seg) => !isPureNonSpeechSegment(seg) && !isPureNonSpeechForBgm(seg));
+      const duckFilterOpts = {
+        cleanBgmMode: mixPolicy.cleanBgmMode,
+        protectedIntervals: allProtectedIntervals,
+      };
       const buildBgGainFilter = (duckVol = effectiveBgDuck, normalVol = effectiveBgNormal, clipsForMute = mixPolicy.effectiveMutedClips) => (
         safeBgVol <= 0.005
           ? "volume=0.0"
           : ((spokenSegmentsForDucking.length > 0 && soundMode === "ducking")
-              ? buildDynamicDuckingFilter(spokenSegmentsForDucking, duckVol, normalVol, clipsForMute)
+              ? buildDynamicDuckingFilter(spokenSegmentsForDucking, duckVol, normalVol, clipsForMute, duckFilterOpts)
               : `volume=${(mixPolicy.isSelectiveSmart ? normalVol : duckVol).toFixed(3)}`)
       );
 
@@ -512,7 +547,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
         const rawBgNormal = exactBgVolume
           ? bgVolume
           : (bgVolume <= 0.05 ? bgVolume : Math.min(2.0, Number((bgVolume * 1.4).toFixed(3))));
-        const duckFilter = buildDynamicDuckingFilter(spokenSegmentsForDucking, bgVolume, rawBgNormal, validClips);
+        const duckFilter = buildDynamicDuckingFilter(spokenSegmentsForDucking, bgVolume, rawBgNormal, validClips, duckFilterOpts);
         if (soundMode === "replace" || bgVolume <= 0.01 || youtubeSafeAudio) {
           if (youtubeSafeAudio) {
             console.log(`[FFmpegService] 🛡️ YouTube Safe Audio active: muting original drama OST completely (volume=0.0)`);
@@ -671,7 +706,15 @@ async function renderDubbedVideoWithDucking(options = {}) {
         const effectiveBgNormal = exactBgVolume
           ? bgVolume
           : (bgVolume <= 0.05 ? bgVolume : Math.min(2.0, Number((bgVolume * 1.4).toFixed(3))));
-        const duckFilter = buildDynamicDuckingFilter(validSegments, bgVolume, effectiveBgNormal);
+        const { protectedIntervals: fallbackProtectedIntervals } = extractProtectedNonSpeechIntervals(segments);
+        const fallbackSpokenSegments = validSegments.filter((seg) => !isPureNonSpeechSegment(seg) && !isPureNonSpeechForBgm(seg));
+        const duckFilter = buildDynamicDuckingFilter(
+          fallbackSpokenSegments,
+          bgVolume,
+          effectiveBgNormal,
+          [],
+          { cleanBgmMode: options.cleanBgmMode || "full", protectedIntervals: fallbackProtectedIntervals }
+        );
         const preFilter = fightSfxOnly
           ? `${buildFightSfxAudioFilter()},`
           : `${TTS_AUDIO_NORMALIZE_FILTER},`;

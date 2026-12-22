@@ -8,6 +8,11 @@ const { parseMp3DurationFast } = require("../../utils/mp3Duration");
 const { parseTimeToSec, toSrtTime } = require("../../models/timestampUtils");
 const { isSegmentMuted, resolveInnerThoughtEffectConfig } = require("../../models/segmentModel");
 const {
+  isPureNonSpeechForBgm,
+  extractProtectedNonSpeechIntervals,
+  mergeAndPadSelectiveIntervals,
+} = require("../selectiveCleanBgmService");
+const {
   FFMPEG_PATH,
   ffmpeg,
   getSafeCliPath,
@@ -755,8 +760,26 @@ function mergeTimeIntervals(rawIntervals, mergeGap = 0.3) {
   return merged;
 }
 
-function resolveSpeechIntervals(segments = [], paddingSeconds = 0.12, mergeGapSeconds = 0.25) {
+function resolveSpeechIntervals(segments = [], paddingSeconds = 0.12, mergeGapSeconds = 0.25, options = {}) {
   if (!Array.isArray(segments)) return [];
+  const opts = (options && typeof options === "object") ? options : {};
+  const padBefore = Number.isFinite(Number(opts.padBeforeSeconds))
+    ? Math.max(0, Number(opts.padBeforeSeconds))
+    : Math.max(0, Number(paddingSeconds) || 0);
+  const padAfter = Number.isFinite(Number(opts.padAfterSeconds))
+    ? Math.max(0, Number(opts.padAfterSeconds))
+    : Math.max(0, Number(paddingSeconds) || 0);
+  const safeMergeGap = Number.isFinite(Number(opts.mergeGapSeconds))
+    ? Math.max(0, Number(opts.mergeGapSeconds))
+    : Math.max(0, Number(mergeGapSeconds) || 0);
+  const protectNonSpeech = opts.protectNonSpeech !== false;
+  const autoProtected = protectNonSpeech
+    ? extractProtectedNonSpeechIntervals(segments).protectedIntervals
+    : [];
+  const protectedIntervals = [
+    ...(Array.isArray(opts.protectedIntervals) ? opts.protectedIntervals : []),
+    ...autoProtected,
+  ];
   const rawIntervals = [];
 
   const finiteTime = (values) => {
@@ -776,6 +799,7 @@ function resolveSpeechIntervals(segments = [], paddingSeconds = 0.12, mergeGapSe
 
   for (const segment of segments) {
     if (!segment || segment.isGap || segment.kind === "gap" || segment.type === "gap") continue;
+    if (protectNonSpeech && isPureNonSpeechForBgm(segment)) continue;
     const start = finiteTime([
       segment.audioStartSec,
       segment.startSeconds,
@@ -797,13 +821,16 @@ function resolveSpeechIntervals(segments = [], paddingSeconds = 0.12, mergeGapSe
               : (duration !== null && duration > 0 ? start + duration : null)));
     if (!Number.isFinite(end) || end <= start) continue;
 
-    rawIntervals.push({
-      start: Math.max(0, start - paddingSeconds),
-      end: end + paddingSeconds,
-    });
+    rawIntervals.push({ start: Math.max(0, start), end });
   }
 
-  return mergeTimeIntervals(rawIntervals, mergeGapSeconds);
+  return mergeAndPadSelectiveIntervals(rawIntervals, {
+    padBeforeMs: padBefore * 1000,
+    padAfterMs: padAfter * 1000,
+    mergeGapMs: safeMergeGap * 1000,
+    crossfadeMs: 0,
+    protectedIntervals,
+  });
 }
 
 function buildSpeechActivityExpression(intervals, fadeSeconds = 0.1) {
@@ -909,8 +936,21 @@ function buildVoiceGatedBackgroundFilters({
 }
 
 
-function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.40, bgNormalVolume = 1.0, videoClips = []) {
+function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.40, bgNormalVolume = 1.0, videoClips = [], options = {}) {
   const MAX_TERMS_PER_VOLUME_EXPR = 35;
+  const opts = (options && typeof options === "object") ? options : {};
+  const isSmart = String(opts.cleanBgmMode || "").trim().toLowerCase() === "smart";
+  const padBeforeSec = Number.isFinite(Number(opts.padBeforeSeconds))
+    ? Math.max(0, Number(opts.padBeforeSeconds))
+    : (isSmart ? 0.04 : 0.1);
+  const padAfterSec = Number.isFinite(Number(opts.padAfterSeconds))
+    ? Math.max(0, Number(opts.padAfterSeconds))
+    : (isSmart ? 0.06 : 0.1);
+  const mergeGapSec = Number.isFinite(Number(opts.mergeGapSeconds))
+    ? Math.max(0, Number(opts.mergeGapSeconds))
+    : (isSmart ? 0.12 : 0.3);
+  const protectNonSpeech = opts.protectNonSpeech !== false;
+
   const mutedClipWindows = (Array.isArray(videoClips) ? videoClips : [])
     .filter((c) => c.isMuted)
     .map((c) => {
@@ -920,8 +960,7 @@ function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.40, bgNormalVolume
     });
 
   const hasMutedClips = mutedClipWindows.length > 0;
-
-  if (!segments || segments.length === 0) {
+  const buildUnDuckedFilter = () => {
     if (hasMutedClips) {
       if (mutedClipWindows.length <= MAX_TERMS_PER_VOLUME_EXPR) {
         const mutedCondition = mutedClipWindows.join("+");
@@ -935,9 +974,27 @@ function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.40, bgNormalVolume
       return filters.join(",");
     }
     return `volume=${bgNormalVolume.toFixed(2)}`;
+  };
+
+  if (!segments || segments.length === 0) {
+    return buildUnDuckedFilter();
   }
 
-  const rawIntervals = segments.map((seg) => {
+  const autoProtected = protectNonSpeech
+    ? extractProtectedNonSpeechIntervals(segments).protectedIntervals
+    : [];
+  const protectedIntervals = [
+    ...(Array.isArray(opts.protectedIntervals) ? opts.protectedIntervals : []),
+    ...autoProtected,
+  ];
+  const spokenSegments = protectNonSpeech
+    ? segments.filter((seg) => seg && !isPureNonSpeechForBgm(seg))
+    : segments;
+  if (spokenSegments.length === 0) {
+    return buildUnDuckedFilter();
+  }
+
+  const rawIntervals = spokenSegments.map((seg) => {
     const startSec = resolveSegmentStartSec(seg, 0);
     const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
     let duration = null;
@@ -951,28 +1008,45 @@ function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.40, bgNormalVolume
     ) {
       duration = Math.max(0.1, roundSec3(seg.audioEndSec - seg.audioStartSec));
     } else {
-      const candidate = Number(
-        seg.finalAudioDuration ??
-          seg.audioDurationSec ??
-          seg.audioDuration ??
-          seg.duration ??
-          (typeof seg.audioEndSec === "number" && seg.audioEndSec > startSec
-            ? seg.audioEndSec - startSec
-            : undefined) ??
-          (typeof seg.endSeconds === "number" && seg.endSeconds > startSec
-            ? seg.endSeconds - startSec
-            : 2.5)
+      // First POSITIVE finite duration wins: segmentModel defaults `finalAudioDuration: 0`,
+      // which `??` would pick and then fall back to a 2.5s window that ducks adjacent laugh/SFX gaps.
+      const candidate = resolveFirstPositiveDuration(
+        seg.finalAudioDuration,
+        seg.audioDurationSec,
+        seg.audioDuration,
+        seg.duration,
+        typeof seg.audioEndSec === "number" && seg.audioEndSec > startSec
+          ? seg.audioEndSec - startSec
+          : undefined,
+        typeof seg.endSeconds === "number" && seg.endSeconds > startSec
+          ? seg.endSeconds - startSec
+          : undefined
       );
-      duration = Number.isFinite(candidate) && candidate > 0 ? candidate : 2.5;
+      duration = candidate > 0 ? candidate : 2.5;
     }
     return {
-      start: Math.max(0, startSec - 0.1),
-      end: startSec + duration + 0.1,
+      start: Math.max(0, startSec),
+      end: startSec + duration,
     };
   });
 
-  const mergedIntervals = mergeTimeIntervals(rawIntervals, 0.3);
-  const timeWindows = mergedIntervals.map((iv) => `between(t,${iv.start.toFixed(2)},${iv.end.toFixed(2)})`);
+  const hasProtected = protectedIntervals.length > 0;
+  const mergedIntervals = mergeAndPadSelectiveIntervals(rawIntervals, {
+    padBeforeMs: padBeforeSec * 1000,
+    padAfterMs: padAfterSec * 1000,
+    mergeGapMs: mergeGapSec * 1000,
+    // 25ms protected frame guard (> 23.22ms 1024-sample PCM frame at 44.1kHz) prevents FFmpeg
+    // `volume=...:eval=frame` boundary frames from ducking adjacent zero-gap protected laugh cues.
+    crossfadeMs: hasProtected ? 50 : 0,
+    protectedIntervals,
+  });
+  if (mergedIntervals.length === 0) {
+    return buildUnDuckedFilter();
+  }
+  const timePrecision = hasProtected ? 3 : 2;
+  const timeWindows = mergedIntervals.map(
+    (iv) => `between(t,${iv.start.toFixed(timePrecision)},${iv.end.toFixed(timePrecision)})`
+  );
 
   // Fast single-filter path when expression fits comfortably inside FFmpeg eval parser stack
   if (timeWindows.length <= MAX_TERMS_PER_VOLUME_EXPR && mutedClipWindows.length <= MAX_TERMS_PER_VOLUME_EXPR) {
@@ -1022,6 +1096,19 @@ function buildFightSfxAudioFilter() {
  * original Chinese video track (`[0:a]`), NEVER separated Demucs BGM/SFX tracks.
  * Explicit user background mute (`bgVolume <= 0.005`, `youtubeSafeAudio`, or non-dialogue clip mute) is preserved.
  */
+/**
+ * Returns the first finite candidate > 0, or 0 when none qualifies.
+ * Used instead of `??` so a stored `finalAudioDuration: 0` never masks a real duration.
+ */
+function resolveFirstPositiveDuration(...candidates) {
+  for (const value of candidates) {
+    if (value === null || value === undefined || value === "") continue;
+    const num = Number(value);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return 0;
+}
+
 function resolveAudioMixPolicy({
   bgVolume = 0.40,
   khmerVolume = 1.3,
@@ -1030,6 +1117,9 @@ function resolveAudioMixPolicy({
   separationPreset = "turbo",
   cleanBgmMode = "full",
   isSeparatedStem = false,
+  // True only when the BGM stem is genuinely `selective_clean_bgm.wav` (original audio outside
+  // Chinese speech). Defaults to true for back-compat; callers pass false for no_vocals*.wav.
+  isSelectiveStem = true,
   isCustomBgm = false,
   exactBgVolume = false,
   videoClips = [],
@@ -1049,6 +1139,7 @@ function resolveAudioMixPolicy({
   const isSelectiveSmart = Boolean(
     normalizedCleanBgmMode === "smart" &&
     isSeparatedStem &&
+    isSelectiveStem !== false &&
     !isCustomBgm &&
     !youtubeSafeAudio &&
     !effectiveFightSfxOnly
@@ -1056,13 +1147,16 @@ function resolveAudioMixPolicy({
   const effectiveBgDuck = safeBgVol <= 0.005
     ? 0
     : safeBgVol;
-  const effectiveBgNormal = safeBgVol <= 0.005
-    ? 0
-    : (exactBgVolume
-        ? safeBgVol
-        : (isSelectiveSmart
-        ? Math.min(2.0, Number(Math.max(1.0, safeBgVol).toFixed(3)))
-        : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3)))));
+  // LOCKED Smart rule: outside Chinese speech the selective stem IS the original audio, so its gain
+  // is ALWAYS max(1.0, slider) — never overridden by `exactBgVolume` and never muted by a 0% slider
+  // (0% mutes only the speech windows via effectiveBgDuck). Full mode keeps its previous behavior.
+  const effectiveBgNormal = isSelectiveSmart
+    ? Math.min(2.0, Number(Math.max(1.0, safeBgVol).toFixed(3)))
+    : (safeBgVol <= 0.005
+        ? 0
+        : (exactBgVolume
+            ? safeBgVol
+            : Math.min(2.0, Number((safeBgVol <= 0.05 ? safeBgVol : safeBgVol * 1.4).toFixed(3)))));
   const rawKhmer = Number(khmerVolume);
   const safeKhmerVol = Number.isFinite(rawKhmer) ? Math.max(0, Math.min(3.0, rawKhmer)) : 1.3;
   const clipsArr = Array.isArray(videoClips) ? videoClips : [];
@@ -2341,6 +2435,7 @@ module.exports = {
   buildVoiceGatedBackgroundFilters,
   buildFightSfxAudioFilter,
   resolveAudioMixPolicy,
+  resolveFirstPositiveDuration,
   resolveSegmentRelativeAtempoFactor,
   measureQuietStemMakeupFilter,
   extractAudio,

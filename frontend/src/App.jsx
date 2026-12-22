@@ -650,6 +650,14 @@ export default function App() {
   const srcH = Number(media.videoMetadata?.height || media.selectedVideo?.height || series.activeEpisode?.metadata?.height || series.activeEpisode?.video?.height) || 0;
   const currentAspectRatio = sanitizeAspectRatio(voiceSettings?.aspectRatio) || resolveDefaultAspectRatio(srcW, srcH) || '16:9';
 
+  const studioSettings = useMemo(
+    () => ({
+      ...(voiceSettings || EMPTY_OBJECT),
+      ...(globalLogoSettings || DEFAULT_GLOBAL_CUSTOMIZE_SETTINGS),
+    }),
+    [voiceSettings, globalLogoSettings]
+  );
+
   const prevRawRendered = renderRef.current.renderedVideo || null;
   const [previewChoice, setPreviewChoice] = useState(null);
   const [mutedTracks, setMutedTracks] = useState({ video: false, voice: false, subs: false, cleanBgm: false });
@@ -686,7 +694,7 @@ export default function App() {
   }), [proxySettings, desiredStudioPreset, resolvedStudioCleanBgmMode]);
   const playbackEffectiveRenderedVideo = (
     isRenderedRatioMismatch(prevRawRendered, currentAspectRatio, { width: srcW, height: srcH }) ||
-    isRenderedYoutubeTransformMismatch(prevRawRendered, voiceSettings)
+    isRenderedYoutubeTransformMismatch(prevRawRendered, studioSettings)
   )
     ? null
     : prevRawRendered;
@@ -1214,8 +1222,18 @@ export default function App() {
   const handleUpdateSegmentVoice = useCallback((...args) => audioRef.current.handleUpdateSegmentVoice?.(...args), []);
 
   // Playback callbacks
+  const playPauseOverrideRef = useRef(null);
+  const handleRegisterPlayPauseHandler = useCallback((fn) => {
+    playPauseOverrideRef.current = typeof fn === 'function' ? fn : null;
+  }, []);
   const handleSeek = useCallback((...args) => playbackRef.current.handleSeek?.(...args), []);
   const handlePlayPause = useCallback((...args) => playbackRef.current.handlePlayPause?.(...args), []);
+  const handleShortcutPlayPause = useCallback((...args) => {
+    if (typeof playPauseOverrideRef.current === 'function') {
+      return playPauseOverrideRef.current(...args);
+    }
+    return playbackRef.current.handlePlayPause?.(...args);
+  }, []);
   const handleTimeUpdate = useCallback((...args) => playbackRef.current.handleTimeUpdate?.(...args), []);
   const handleLoadedMetadata = useCallback((...args) => playbackRef.current.handleLoadedMetadata?.(...args), []);
   const handleVideoEnded = useCallback((...args) => playbackRef.current.handleVideoEnded?.(...args), []);
@@ -1349,14 +1367,6 @@ export default function App() {
     }
   }, []);
 
-  const studioSettings = useMemo(
-    () => ({
-      ...(voiceSettings || EMPTY_OBJECT),
-      ...(globalLogoSettings || DEFAULT_GLOBAL_CUSTOMIZE_SETTINGS),
-    }),
-    [voiceSettings, globalLogoSettings]
-  );
-
   const handleApplyVideoEditScope = useCallback(async (arg = {}) => {
     const { scope = null, settings = null } =
       typeof arg === 'string' ? { scope: arg } : (arg && typeof arg === 'object' ? arg : {});
@@ -1385,7 +1395,7 @@ export default function App() {
 
   useShortcuts({
     isModalOpen: isAnyModalOpen || showShortcutsModal || isHomeRoute || isDownloadRoute || isSrtTranslatorRoute,
-    onPlayPause: handlePlayPause,
+    onPlayPause: handleShortcutPlayPause,
     onSeek: handleSeek,
     currentTime: playback.currentTime,
     playheadTimeRef: playback.playheadTimeRef,
@@ -1681,6 +1691,11 @@ export default function App() {
                   currentTime={playback.currentTime}
                   playheadTimeRef={playback.playheadTimeRef}
                   subscribePlayhead={playback.subscribePlayhead}
+                  seekEpochRef={playback.seekEpochRef}
+                  isVideoStalledRef={playback.isVideoStalledRef}
+                  beginSourceSwitch={playback.beginSourceSwitch}
+                  endSourceSwitch={playback.endSourceSwitch}
+                  onRegisterPlayPauseHandler={handleRegisterPlayPauseHandler}
                   duration={playback.duration}
                   isPlaying={playback.isPlaying}
                   onPlayPause={handlePlayPause}
@@ -1825,6 +1840,8 @@ export default function App() {
                 currentTime={playback.currentTime}
                 playheadTimeRef={playback.playheadTimeRef}
                 subscribePlayhead={playback.subscribePlayhead}
+                seekEpochRef={playback.seekEpochRef}
+                isVideoStalledRef={playback.isVideoStalledRef}
                 duration={playback.duration}
                 isPlaying={playback.isPlaying}
                 onSeek={handleSeek}

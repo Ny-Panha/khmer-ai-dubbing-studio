@@ -1631,6 +1631,7 @@ function TimelineTracksCanvas({
     onSelectSegment,
     onSelectClip,
     onSeek,
+    isPlaying,
     videoClips,
     scriptSegments,
   };
@@ -1652,7 +1653,9 @@ function TimelineTracksCanvas({
       const matchClip = h.videoClips?.find((c) => !isGapClip(c) && doesClipMatchSegment(c, seg, segmentNumber));
       h.onSelectClip(matchClip ? matchClip.id : null);
     }
-    h.onSeek(startSec);
+    if (!h.isPlaying && h.onSeek) {
+      h.onSeek(startSec);
+    }
   }, []);
 
   const onSubMouseDown = React.useCallback((e, seg, idx, mode) => {
@@ -1672,7 +1675,9 @@ function TimelineTracksCanvas({
       const matchClip = h.videoClips?.find((c) => !isGapClip(c) && doesClipMatchSegment(c, seg, segmentNumber));
       h.onSelectClip(matchClip ? matchClip.id : null);
     }
-    h.onSeek(startSec);
+    if (!h.isPlaying && h.onSeek) {
+      h.onSeek(startSec);
+    }
   }, []);
 
   const onVideoMouseDown = React.useCallback((e, clip, idx, mode) => {

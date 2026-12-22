@@ -15,6 +15,7 @@ import {
   shouldPreloadNextEpisodeVideo,
   captureVideoFrameDataUrl,
 } from '../../utils/videoPreloadUtils';
+import { recordSrcSwitch, updateStudioPlaybackDebug } from '../../utils/playbackEngineUtils';
 
 import { PlayerBottomBar } from './PlayerControls';
 import LiveSubtitleOverlay from './LiveSubtitleOverlay';
@@ -65,6 +66,11 @@ function VideoPlayerPreview({
   currentTime,
   playheadTimeRef = null,
   subscribePlayhead = null,
+  seekEpochRef = null,
+  isVideoStalledRef = null,
+  beginSourceSwitch = null,
+  endSourceSwitch = null,
+  onRegisterPlayPauseHandler = null,
   duration,
   isPlaying = false,
   onPlayPause,
@@ -108,6 +114,8 @@ function VideoPlayerPreview({
   const containerRef = useRef(null);
   const canvasContainerRef = useRef(null);
   const videoRecoveryRef = useRef(null);
+  const stallIndicatorTimerRef = useRef(null);
+  const lastPreloadCheckMsRef = useRef(0);
   const nextEpisodePreloaderRef = useRef(null);
   const getNextEpisodePreloader = useCallback(() => {
     if (!nextEpisodePreloaderRef.current || nextEpisodePreloaderRef.current.destroyed) {
@@ -225,6 +233,8 @@ function VideoPlayerPreview({
     currentTime,
     playheadTimeRef,
     subscribePlayhead,
+    seekEpochRef,
+    isVideoStalledRef,
     isPlaying,
     audioGenerated,
     audioOutdated,
@@ -440,7 +450,11 @@ function VideoPlayerPreview({
   const maybePreloadNextEpisode = useCallback((liveTime = currentTimeRef.current) => {
     if (!resolvedNextEpisodeVideoUrl || resolvedNextEpisodeVideoUrl === currentVideoSrc) return;
     const video = videoRef?.current;
-    if (!video) return;
+    if (!video || isVideoStalledRef?.current) return;
+    const isPlayingNow = Boolean(isPlaying || !video.paused);
+    // While playing, require healthy forward buffer (readyState >= 3) and skip detached <video> poster decode
+    // so HTTP/1.1 localhost sockets stay dedicated to the active player stream.
+    if (isPlayingNow && video.readyState < 3) return;
     const dur = Number.isFinite(duration) && duration > 0 ? duration : (video.duration || 0);
     const shouldWarm = shouldPreloadNextEpisodeVideo({
       nextVideoUrl: resolvedNextEpisodeVideoUrl,
@@ -448,21 +462,57 @@ function VideoPlayerPreview({
       currentVideoReadyState: video.readyState,
       currentTime: Number.isFinite(liveTime) ? liveTime : (video.currentTime || 0),
       duration: dur,
-      isPlaying: Boolean(isPlaying || !video.paused),
+      isPlaying: isPlayingNow,
       isVideoSeeking: Boolean(video.seeking),
-      isVideoBuffering: Boolean(isRecoveringVideo),
+      isVideoBuffering: Boolean(isRecoveringVideo || isVideoStalledRef?.current),
     });
     if (shouldWarm) {
-      getNextEpisodePreloader().warm(resolvedNextEpisodeVideoUrl, { capturePoster: true });
+      getNextEpisodePreloader().warm(resolvedNextEpisodeVideoUrl, { capturePoster: !isPlayingNow });
     }
-  }, [resolvedNextEpisodeVideoUrl, currentVideoSrc, videoRef, duration, isPlaying, isRecoveringVideo, getNextEpisodePreloader, currentTimeRef]);
+  }, [resolvedNextEpisodeVideoUrl, currentVideoSrc, videoRef, duration, isPlaying, isRecoveringVideo, isVideoStalledRef, getNextEpisodePreloader, currentTimeRef]);
 
   useLayoutEffect(() => {
     const video = videoRef?.current;
     if (!video) return;
     const prevSrc = video.getAttribute('src');
+    const isSameEpisodeSource = prevEpisodeSourceKeyRef.current === episodeSourceKey;
+    const pendingRecovery = videoRecoveryRef.current;
+    const hadPendingRecoveryForSwap = Boolean(pendingRecovery && pendingRecovery.src !== currentVideoSrc);
     if (currentVideoSrc) {
       if (prevSrc !== currentVideoSrc) {
+        const wasPlayingBeforeSwap = Boolean(
+          isPlayingRef.current ||
+          !video.paused ||
+          (isSameEpisodeSource && hadPendingRecoveryForSwap)
+        );
+        if (isSameEpisodeSource && prevSrc) {
+          const livePlayhead = Number(playheadTimeRef?.current);
+          const liveVideoT = Number(video.currentTime);
+          const t = Number.isFinite(livePlayhead)
+            ? livePlayhead
+            : (Number.isFinite(currentTimeRef.current)
+                ? currentTimeRef.current
+                : (Number.isFinite(liveVideoT) ? liveVideoT : 0));
+          if (Number.isFinite(t) && t >= 0) {
+            pendingSrcSwitchSeekRef.current = {
+              timelineTime: t,
+              applied: false,
+              mediaTarget: t,
+              wasPlaying: wasPlayingBeforeSwap,
+              setAt: performance.now(),
+            };
+          }
+        } else if (!isSameEpisodeSource) {
+          pendingSrcSwitchSeekRef.current = null;
+        }
+        recordSrcSwitch({
+          prevSrc: prevSrc || null,
+          nextSrc: currentVideoSrc,
+          timelineTime: pendingSrcSwitchSeekRef.current?.timelineTime ?? 0,
+          wasPlaying: wasPlayingBeforeSwap,
+          sameEpisode: isSameEpisodeSource,
+        });
+        updateStudioPlaybackDebug({ currentSrc: currentVideoSrc });
         nextEpisodePreloaderRef.current?.abort();
         const cachedPoster =
           nextEpisodePreloaderRef.current?.getPoster(currentVideoSrc) ||
@@ -470,21 +520,28 @@ function VideoPlayerPreview({
           captureVideoFrameDataUrl(video);
         setTransitionPosterUrl(cachedPoster || null);
         if (prevSrc) {
+          beginSourceSwitch?.();
           releaseAudioForVideoSourceChange();
           video.pause();
         }
         video.setAttribute('src', currentVideoSrc);
         video.load();
+        if (prevSrc) {
+          endSourceSwitch?.();
+        }
       }
     } else if (prevSrc) {
       nextEpisodePreloaderRef.current?.abort();
       setTransitionPosterUrl(null);
+      pendingSrcSwitchSeekRef.current = null;
+      beginSourceSwitch?.();
       releaseAudioForVideoSourceChange();
       video.pause();
       video.removeAttribute('src');
       video.load();
+      endSourceSwitch?.();
     }
-  }, [currentVideoSrc, selectedThumbnailPosterUrl, videoRef, releaseAudioForVideoSourceChange]);
+  }, [currentVideoSrc, episodeSourceKey, selectedThumbnailPosterUrl, videoRef, releaseAudioForVideoSourceChange, playheadTimeRef, currentTimeRef, isPlayingRef, beginSourceSwitch, endSourceSwitch]);
 
   useLayoutEffect(() => {
     return () => {
@@ -584,11 +641,12 @@ function VideoPlayerPreview({
     }
     if (prevVideoSrcRef.current && prevVideoSrcRef.current !== currentVideoSrc) {
       const wasPlaying = Boolean(
+        pendingSrcSwitchSeekRef.current?.wasPlaying ||
         isPlayingRef.current ||
         (videoRef?.current && !videoRef.current.paused) ||
         (isSameEpisodeSource && hadPendingRecoveryForSwap)
       );
-      if (isSameEpisodeSource) {
+      if (isSameEpisodeSource && !pendingSrcSwitchSeekRef.current) {
         const livePlayhead = Number(playheadTimeRef?.current);
         const t = Number.isFinite(livePlayhead) ? livePlayhead : Number(currentTimeRef.current);
         if (Number.isFinite(t) && t >= 0) {
@@ -611,6 +669,10 @@ function VideoPlayerPreview({
   useEffect(() => () => {
     videoRecoveryRef.current?.cleanup();
     videoRecoveryRef.current = null;
+    if (stallIndicatorTimerRef.current !== null) {
+      clearTimeout(stallIndicatorTimerRef.current);
+      stallIndicatorTimerRef.current = null;
+    }
   }, []);
 
   const maybePreloadNextEpisodeRef = useRef(maybePreloadNextEpisode);
@@ -652,11 +714,40 @@ function VideoPlayerPreview({
     maybePreloadNextEpisodeRef.current?.(currentTimeRef.current);
     if (typeof subscribePlayhead !== 'function') return undefined;
     return subscribePlayhead((liveTime) => {
+      const nowMs = performance.now();
+      if (nowMs - lastPreloadCheckMsRef.current < 500) return;
+      lastPreloadCheckMsRef.current = nowMs;
       maybePreloadNextEpisodeRef.current?.(liveTime);
     });
   }, [subscribePlayhead, resolvedNextEpisodeVideoUrl, currentVideoSrc, isPlaying, currentTimeRef]);
 
+  const clearStallIndicatorTimer = useCallback(() => {
+    if (stallIndicatorTimerRef.current !== null) {
+      clearTimeout(stallIndicatorTimerRef.current);
+      stallIndicatorTimerRef.current = null;
+    }
+  }, []);
+
+  const handleVideoStallOrWaiting = useCallback(() => {
+    const video = videoRef?.current;
+    if (!video || video.paused || video.ended) return;
+    if (stallIndicatorTimerRef.current !== null) return;
+    stallIndicatorTimerRef.current = setTimeout(() => {
+      stallIndicatorTimerRef.current = null;
+      const vNow = videoRef?.current;
+      if (vNow && !vNow.paused && !vNow.ended && vNow.readyState < 3) {
+        setIsRecoveringVideo(true);
+      }
+    }, 1200);
+  }, [videoRef]);
+
+  const handleVideoMediaError = useCallback(() => {
+    clearStallIndicatorTimer();
+    setIsRecoveringVideo(false);
+  }, [clearStallIndicatorTimer]);
+
   const handleVideoReady = useCallback((e) => {
+    clearStallIndicatorTimer();
     const video = e?.currentTarget || videoRef?.current;
     if (video?.readyState >= 2) {
       setIsRecoveringVideo(false);
@@ -670,21 +761,11 @@ function VideoPlayerPreview({
       maybePreloadNextEpisode(currentTimeRef.current);
     }
     syncLiveDuckingAtTime(currentTimeRef.current);
-  }, [videoRef, currentVideoSrc, getNextEpisodePreloader, maybePreloadNextEpisode, syncLiveDuckingAtTime, currentTimeRef]);
+  }, [clearStallIndicatorTimer, videoRef, currentVideoSrc, getNextEpisodePreloader, maybePreloadNextEpisode, syncLiveDuckingAtTime, currentTimeRef]);
 
   const handleInternalLoadedMetadata = (e) => {
-    if (onLoadedMetadata) onLoadedMetadata(e);
-    syncLiveDuckingAtTime(currentTimeRef.current);
     const v = e.target;
-    if (v?.readyState >= 2) setIsRecoveringVideo(false);
-    if (v && v.videoWidth && v.videoHeight) {
-      const r = v.videoWidth / v.videoHeight;
-      setVideoMeta({
-        width: v.videoWidth,
-        height: v.videoHeight,
-        ratio: r,
-      });
-    }
+    let didApplyPendingSwapSeek = false;
     if (v && pendingSrcSwitchSeekRef.current && !pendingSrcSwitchSeekRef.current.applied) {
       const restoreTlTime = pendingSrcSwitchSeekRef.current.timelineTime;
       const shouldResumePlay = Boolean(pendingSrcSwitchSeekRef.current.wasPlaying);
@@ -702,6 +783,7 @@ function VideoPlayerPreview({
       if (Number.isFinite(clampedTarget) && clampedTarget >= 0) {
         pendingSrcSwitchSeekRef.current.applied = true;
         pendingSrcSwitchSeekRef.current.mediaTarget = clampedTarget;
+        didApplyPendingSwapSeek = true;
         if (Math.abs((v.currentTime || 0) - clampedTarget) > 0.03) {
           v.currentTime = clampedTarget;
         } else {
@@ -714,15 +796,40 @@ function VideoPlayerPreview({
         v.play().catch(() => {});
       }
     }
+    if (didApplyPendingSwapSeek) beginSourceSwitch?.();
+    try {
+      if (onLoadedMetadata) onLoadedMetadata(e);
+    } finally {
+      if (didApplyPendingSwapSeek) endSourceSwitch?.();
+    }
+    syncLiveDuckingAtTime(currentTimeRef.current);
+    if (v?.readyState >= 2) {
+      clearStallIndicatorTimer();
+      setIsRecoveringVideo(false);
+    }
+    if (v && v.videoWidth && v.videoHeight) {
+      const r = v.videoWidth / v.videoHeight;
+      setVideoMeta({
+        width: v.videoWidth,
+        height: v.videoHeight,
+        ratio: r,
+      });
+    }
   };
 
   const handleInternalTimeUpdate = useCallback((e) => {
     const pending = pendingSrcSwitchSeekRef.current;
     if (pending) {
       const v = e?.target || videoRef?.current;
+      const elapsed = performance.now() - (pending.setAt || 0);
       const isClose = v && Math.abs((v.currentTime || 0) - pending.mediaTarget) <= 0.15;
-      const isStale = (performance.now() - (pending.setAt || 0)) > 600;
+      const isStale = pending.applied
+        ? elapsed > 1200
+        : Boolean(v && v.readyState >= 1 && elapsed > 3500);
       if (!pending.applied && !isClose && !isStale) {
+        return;
+      }
+      if (pending.applied && !isClose && !isStale && v?.seeking) {
         return;
       }
       pendingSrcSwitchSeekRef.current = null;
@@ -1416,6 +1523,14 @@ function VideoPlayerPreview({
     }
   }, [unlockAudioContext, onPlayPause, videoRef, currentVideoSrc]);
 
+  useEffect(() => {
+    if (typeof onRegisterPlayPauseHandler !== 'function') return undefined;
+    onRegisterPlayPauseHandler(handlePlayPauseWithAudioUnlock);
+    return () => {
+      onRegisterPlayPauseHandler(null);
+    };
+  }, [onRegisterPlayPauseHandler, handlePlayPauseWithAudioUnlock]);
+
   const handleVideoClick = useCallback((e) => {
     if (hasDraggedRef.current) {
       hasDraggedRef.current = false;
@@ -1713,6 +1828,9 @@ function VideoPlayerPreview({
                     onLoadedData={handleVideoReady}
                     onCanPlay={handleVideoReady}
                     onPlaying={handleVideoReady}
+                    onWaiting={handleVideoStallOrWaiting}
+                    onStalled={handleVideoStallOrWaiting}
+                    onError={handleVideoMediaError}
                     onLoadedMetadata={handleInternalLoadedMetadata}
                     onMouseDown={handleVideoMouseDown}
                     onClick={handleVideoClick}

@@ -17,6 +17,30 @@ import {
 } from '../utils/logoSettingsStorage';
 
 /**
+ * Resolve Clean BGM mode for single-episode render without forcing stale 'full' over selective_clean_bgm.wav
+ * or overriding backend disk auto-detection when episode metadata is incomplete.
+ */
+export function resolveRenderCleanBgmMode({
+  activeEpisode = null,
+  activeSepPreset = 'turbo',
+  effectiveFightSfxOnly = false,
+} = {}) {
+  if (effectiveFightSfxOnly) return 'full';
+  const activePresetArtifact = activeEpisode?.separationArtifacts?.[activeSepPreset] || null;
+  const activeBgmRef = String(
+    activePresetArtifact?.bgmAudioUrl ||
+      activePresetArtifact?.cleanBgmPath ||
+      activeEpisode?.bgmAudioUrl ||
+      activeEpisode?.cleanBgmPath ||
+      ''
+  ).toLowerCase();
+  if (activeBgmRef.includes('selective_clean_bgm.wav')) {
+    return 'smart';
+  }
+  return activePresetArtifact?.cleanBgmMode || activeEpisode?.cleanBgmMode || null;
+}
+
+/**
  * Custom hook to manage single-episode and multi-episode batch/merged video export
  */
 export function useVideoRender({
@@ -647,15 +671,11 @@ export function useVideoRender({
         !activeSettings.youtubeSafeAudio &&
         (activeSettings.fightSfxOnly || activeSepPreset === 'fight_sfx')
       );
-      const activePresetArtifact = activeEpisode?.separationArtifacts?.[activeSepPreset] || null;
-      const inferredRenderCleanBgmMode = String(
-        activePresetArtifact?.bgmAudioUrl || activePresetArtifact?.cleanBgmPath || activeEpisode?.bgmAudioUrl || activeEpisode?.cleanBgmPath || ''
-      ).toLowerCase().includes('selective_clean_bgm.wav')
-        ? 'smart'
-        : 'full';
-      const activeCleanBgmMode = effectiveFightSfxOnly
-        ? 'full'
-        : (activePresetArtifact?.cleanBgmMode || activeEpisode?.cleanBgmMode || inferredRenderCleanBgmMode);
+      const activeCleanBgmMode = resolveRenderCleanBgmMode({
+        activeEpisode,
+        activeSepPreset,
+        effectiveFightSfxOnly,
+      });
       const result = await renderVideoApi({
         videoId: selectedVideo.videoId,
         projectName: dramaName,

@@ -1,8 +1,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { shouldSkipNonSpeechTts, getNonSpeechLabel, scanEpisodeBrokenSegments, validateKhmerTranslationQuality } = require('../utils/translationQuality');
+const {
+  shouldSkipNonSpeechTts,
+  getNonSpeechLabel,
+  detectMixedVocalizationCue,
+  splitMixedVocalizationCue,
+  scanEpisodeBrokenSegments,
+  validateKhmerTranslationQuality,
+} = require('../utils/translationQuality');
 const { generateBatchSegmentsAudio, generateSingleSegmentAudio } = require('../services/ttsService');
-const { parseSrtContent } = require('../utils/subtitleParser');
+const { parseSrtContent, parseJsonContent } = require('../utils/subtitleParser');
 const { parseGenderCsvContent, applyGenderCsvSliceToSegments, applySrtSegmentsToExisting } = require('../utils/csvSubtitleParser');
 const { translateAndValidateKhmer } = require('../services/pipeline/stages/stage7_translateAndValidateKhmer');
 
@@ -363,4 +370,222 @@ test('skipTts/skipped_non_speech cues and recovered segments with stale _failed 
   assert.equal(buildEpisodeSummary(scoffEp).summaryStats.ar, 1);
   assert.equal(feHelpers.checkEpisodeHasAudioReady(scoffEp), true);
   assert.equal(feHelpers.getEpisodeMissingAudioCount(scoffEp), 0);
+});
+
+test('BE/FE parity: Yeah/Yes/No/Okay remain real dialogue and mixed-cue detector/splitter behave identically', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  const frontSource = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/utils/translationQuality.js'), 'utf8');
+  const front = vm.runInNewContext(
+    frontSource.replace(/^export /gm, '') +
+      '\n({getNonSpeechLabel, shouldSkipNonSpeechTts, detectMixedVocalizationCue, splitMixedVocalizationCue});'
+  );
+  const plain = (val) => JSON.parse(JSON.stringify(val));
+
+  for (const cue of ['[laugh]', '(laugh)', '[sigh]', '[chuckle]', '(sobs)', '(gasps)']) {
+    const beLabel = getNonSpeechLabel(cue);
+    assert.ok(beLabel, `Expected non-speech label for ${cue}`);
+    assert.equal(front.getNonSpeechLabel(cue), beLabel, `FE parity label for ${cue}`);
+    assert.equal(shouldSkipNonSpeechTts({ originalChineseText: cue }), true, cue);
+    assert.equal(front.shouldSkipNonSpeechTts({ originalChineseText: cue }), true, cue);
+    assert.equal(detectMixedVocalizationCue(cue).isMixed, false, cue);
+    assert.equal(front.detectMixedVocalizationCue(cue).isMixed, false, cue);
+  }
+
+  for (const word of ['Yeah', 'Yeah.', 'Yes', 'No', 'Okay', 'Ok', 'Yep', 'Yup', 'Nope', 'Sure', 'Right', 'Alright', 'All right']) {
+    const stale = {
+      originalChineseText: word,
+      keepOriginal: true,
+      skipTts: true,
+      ttsStatus: 'skipped_non_speech',
+    };
+    assert.equal(shouldSkipNonSpeechTts(stale), false, `BE should keep ${word}`);
+    assert.equal(front.shouldSkipNonSpeechTts(stale), false, `FE should keep ${word}`);
+    assert.equal(detectMixedVocalizationCue(word).isMixed, false, `BE mixed false for ${word}`);
+    assert.equal(front.detectMixedVocalizationCue(word).isMixed, false, `FE mixed false for ${word}`);
+  }
+
+  const mixedCases = [
+    ['嘿嘿果然失忆的傻子最诚实', 'leading', '嘿嘿', '果然失忆的傻子最诚实'],
+    ['我就是想起一些好笑的事了嘿嘿嘿', 'trailing', '嘿嘿嘿', '我就是想起一些好笑的事了'],
+    ['哈哈哈哈这小白脸竟然想学做山匪', 'leading', '哈哈哈哈', '这小白脸竟然想学做山匪'],
+    ['咳咳，我没事', 'leading', '咳咳', '我没事'],
+    ['[laugh] Wait what?', 'leading', '[laugh]', 'Wait what?'],
+    ['He is lying hahaha', 'trailing', 'hahaha', 'He is lying'],
+    ['哈哈哈我不', 'leading', '哈哈哈', '我不'],
+    ['哼，别过来', 'leading', '哼', '别过来'],
+    ['你管我，哼！', 'trailing', '哼', '你管我'],
+    ['【笑声】你别跑', 'leading', '【笑声】', '你别跑'],
+    ['(laughs) Stop it', 'leading', '(laughs)', 'Stop it'],
+    ['Wait [laugh] really?', 'embedded', '[laugh]', 'Wait really?'],
+  ];
+  for (const [text, kind, vocalPart, dialoguePart] of mixedCases) {
+    const be = detectMixedVocalizationCue(text);
+    const fe = plain(front.detectMixedVocalizationCue(text));
+    assert.deepEqual(fe, be, `BE/FE detect mismatch for ${text}`);
+    assert.equal(be.isMixed, true, text);
+    assert.equal(be.kind, kind, text);
+    assert.equal(be.vocalPart, vocalPart, text);
+    assert.equal(be.dialoguePart, dialoguePart, text);
+  }
+
+  for (const nonMixed of ['哈尔滨很冷', '啊这真的吗', '嘿，你去哪', '哈哈哈', '嘿嘿嘿', '咳咳', 'Aha, I see', 'He went home', '你好']) {
+    const be = detectMixedVocalizationCue(nonMixed);
+    const fe = plain(front.detectMixedVocalizationCue(nonMixed));
+    assert.deepEqual(fe, be, `BE/FE non-mixed mismatch for ${nonMixed}`);
+    assert.equal(be.isMixed, false, nonMixed);
+  }
+
+  const splitLeadBe = splitMixedVocalizationCue('嘿嘿果然失忆的傻子最诚实', 45.0, 48.2);
+  const splitLeadFe = plain(front.splitMixedVocalizationCue('嘿嘿果然失忆的傻子最诚实', 45.0, 48.2));
+  assert.deepEqual(splitLeadFe, splitLeadBe);
+  assert.equal(splitLeadBe.split, true);
+  assert.equal(splitLeadBe.kind, 'leading');
+  assert.equal(splitLeadBe.vocalSpan.startSec, 45.0);
+  assert.equal(splitLeadBe.vocalSpan.endSec, splitLeadBe.dialogueSpan.startSec);
+  assert.equal(splitLeadBe.dialogueSpan.endSec, 48.2);
+  assert.ok(splitLeadBe.vocalSpan.endSec - splitLeadBe.vocalSpan.startSec >= 0.35);
+
+  const splitTrailBe = splitMixedVocalizationCue('我就是想起一些好笑的事了嘿嘿嘿', 60.4, 64.2);
+  const splitTrailFe = plain(front.splitMixedVocalizationCue('我就是想起一些好笑的事了嘿嘿嘿', 60.4, 64.2));
+  assert.deepEqual(splitTrailFe, splitTrailBe);
+  assert.equal(splitTrailBe.split, true);
+  assert.equal(splitTrailBe.kind, 'trailing');
+  assert.equal(splitTrailBe.dialogueSpan.endSec, splitTrailBe.vocalSpan.startSec);
+  assert.equal(splitTrailBe.vocalSpan.endSec, 64.2);
+
+  const splitTooShort = splitMixedVocalizationCue('哈哈哈哈这小白脸竟然想学做山匪', 0.0, 1.0);
+  assert.equal(splitTooShort.split, false);
+  assert.equal(splitTooShort.isMixed, true);
+  assert.equal(splitTooShort.reason, 'span_too_short');
+
+  const splitEmbedded = splitMixedVocalizationCue('Wait [laugh] really?', 1.0, 4.0);
+  assert.equal(splitEmbedded.split, false);
+  assert.equal(splitEmbedded.isMixed, true);
+  assert.equal(splitEmbedded.reason, 'embedded_not_splittable');
+
+  const splitNotMixed = splitMixedVocalizationCue('你好', 1.0, 3.0);
+  assert.equal(splitNotMixed.split, false);
+  assert.equal(splitNotMixed.isMixed, false);
+});
+
+test('CSV, SRT, and JSON imports auto-mark pure interjections with Khmer filled, keep Yeah/Yes/No/Okay spoken, and report mixedCueCount', () => {
+  const csvText = [
+    'start,end,gender,khmer_text,chinese_text,skip_tts',
+    '00:00:01,00:00:02,male,ហាហាហា,哈哈,',
+    '00:00:02,00:00:03,female,ហ៊ឺម,Hmm,',
+    '00:00:02.5,00:00:03,male,សើច,[laugh],',
+    '00:00:03,00:00:04,male,បរិយាកាស,自定义音效,true',
+    '00:00:04,00:00:05,male,បាទ,Yeah,',
+    '00:00:05,00:00:06,female,ចាស,Yes,',
+    '00:00:06,00:00:07,male,ទេ,No,',
+    '00:00:07,00:00:08,female,អូខេ,Okay,',
+    '00:00:08,00:00:10,male,ហាហា ឯងល្ងង់មែន,哈哈，你真笨,',
+    '00:00:10,00:00:12,female,ចាំបន្តិច,[laugh] Wait what?,',
+  ].join('\n');
+
+  const parsedCsv = parseGenderCsvContent(csvText);
+  assert.equal(parsedCsv.success, true);
+  assert.equal(parsedCsv.keepOriginalCount, 4);
+  assert.equal(parsedCsv.keepOriginalAutoMarkedCount, 3);
+  assert.equal(parsedCsv.mixedCueCount, 2);
+  assert.equal(parsedCsv.cues[0].keepOriginal, true);
+  assert.equal(parsedCsv.cues[0].skipTts, true);
+  assert.equal(parsedCsv.cues[0].ttsStatus, 'skipped_non_speech');
+  assert.equal(parsedCsv.cues[0].nonSpeechLabel, 'សំឡេងសើច');
+  assert.equal(parsedCsv.cues[1].keepOriginal, true);
+  assert.equal(parsedCsv.cues[1].nonSpeechLabel, 'សំឡេងឧទាន');
+  assert.equal(parsedCsv.cues[2].keepOriginal, true);
+  assert.equal(parsedCsv.cues[2].keepOriginalAutoMarked, true);
+  assert.equal(parsedCsv.cues[2].nonSpeechLabel, 'សំឡេងសើច');
+  assert.equal(parsedCsv.cues[3].keepOriginal, true);
+  assert.equal(parsedCsv.cues[3].keepOriginalAutoMarked, undefined);
+  for (const idx of [4, 5, 6, 7]) {
+    assert.equal(parsedCsv.cues[idx].keepOriginal, false);
+    assert.equal(parsedCsv.cues[idx].skipTts, false);
+  }
+
+  const importedCsv = applyGenderCsvSliceToSegments([], parsedCsv.cues, 'male');
+  assert.equal(importedCsv.keepOriginalCount, 4);
+  assert.equal(importedCsv.keepOriginalAutoMarkedCount, 3);
+  assert.equal(importedCsv.mixedCueCount, 2);
+  assert.equal(importedCsv.segments[0].ttsStatus, 'skipped_non_speech');
+  assert.equal(importedCsv.segments[4].keepOriginal, false);
+  assert.equal(importedCsv.segments[4].skipTts, false);
+
+  // Direct matched_existing with manual cue objects lacking skip flags must still auto-mark interjections
+  const existingSegs = [
+    { id: 1, startSec: 1, endSec: 2, originalChineseText: '嘿嘿', khmerText: 'ហ៊ឹហ៊ឹ', audioUrl: '/old1.mp3' },
+    { id: 2, startSec: 2, endSec: 3, originalChineseText: 'Okay', khmerText: 'អូខេ', keepOriginal: true, skipTts: true, ttsStatus: 'skipped_non_speech' },
+    { id: 3, startSec: 3, endSec: 5, originalChineseText: '咳咳，我没事', khmerText: 'ខក់ៗ ខ្ញុំមិនអីទេ' },
+  ];
+  const matchedCsv = applyGenderCsvSliceToSegments(existingSegs, [
+    { startSec: 1, endSec: 2, gender: 'male', text: 'ហ៊ឹហ៊ឹ', chineseText: '' },
+    { startSec: 2, endSec: 3, gender: 'female', text: 'អូខេ', chineseText: 'Okay' },
+    { startSec: 3, endSec: 5, gender: 'male', text: 'ខក់ៗ ខ្ញុំមិនអីទេ', chineseText: '咳咳，我没事' },
+  ], 'male');
+  assert.equal(matchedCsv.mode, 'matched_existing');
+  assert.equal(matchedCsv.keepOriginalCount, 1);
+  assert.equal(matchedCsv.keepOriginalAutoMarkedCount, 1);
+  assert.equal(matchedCsv.mixedCueCount, 1);
+  assert.equal(matchedCsv.segments[0].keepOriginal, true);
+  assert.equal(matchedCsv.segments[0].skipTts, true);
+  assert.equal(matchedCsv.segments[0].ttsStatus, 'skipped_non_speech');
+  assert.equal(matchedCsv.segments[0].nonSpeechLabel, 'សំឡេងសើច');
+  assert.equal(matchedCsv.segments[1].keepOriginal, false);
+  assert.equal(matchedCsv.segments[1].skipTts, false);
+  assert.notEqual(matchedCsv.segments[1].ttsStatus, 'skipped_non_speech');
+
+  // SRT matched_existing without skip flags auto-marks pure interjection & counts mixed cue
+  const srtMatched = applySrtSegmentsToExisting(existingSegs, [
+    { startSec: 1, endSec: 2, khmerText: 'ហ៊ឹហ៊ឹ' },
+    { startSec: 2, endSec: 3, khmerText: 'អូខេ', originalChineseText: 'Okay', keepOriginal: true, skipTts: true },
+    { startSec: 3, endSec: 5, khmerText: 'ខ្ញុំមិនអីទេ', originalChineseText: '咳咳，我没事' },
+  ]);
+  assert.equal(srtMatched.keepOriginalCount, 1);
+  assert.equal(srtMatched.keepOriginalAutoMarkedCount, 1);
+  assert.equal(srtMatched.mixedCueCount, 1);
+  assert.equal(srtMatched.segments[0].ttsStatus, 'skipped_non_speech');
+  assert.equal(srtMatched.segments[1].keepOriginal, false);
+
+  // SRT full import counts mixed + keepOriginal
+  const parsedSrt = parseSrtContent([
+    '1',
+    '00:00:01,000 --> 00:00:02,000',
+    '哈哈哈',
+    '',
+    '2',
+    '00:00:02,500 --> 00:00:04,500',
+    'He is lying hahaha',
+  ].join('\n'));
+  assert.equal(parsedSrt.keepOriginalCount, 1);
+  assert.equal(parsedSrt.keepOriginalAutoMarkedCount, 1);
+  assert.equal(parsedSrt.mixedCueCount, 1);
+  const srtFull = applySrtSegmentsToExisting([], parsedSrt.segments);
+  assert.equal(srtFull.mode, 'imported_full');
+  assert.equal(srtFull.keepOriginalCount, 1);
+  assert.equal(srtFull.keepOriginalAutoMarkedCount, 1);
+  assert.equal(srtFull.mixedCueCount, 1);
+
+  // JSON import auto-marks pure interjections even with Khmer filled & no skip mark, clears Yeah stale skip, counts mixed cues
+  const parsedJson = parseJsonContent([
+    { startSec: 1, endSec: 2, chineseText: '啊', khmerText: 'អា!' },
+    { startSec: 2, endSec: 3, chineseText: 'Yeah.', khmerText: 'បាទ', keepOriginal: true, skipTts: true, ttsStatus: 'skipped_non_speech' },
+    { startSec: 3, endSec: 5, chineseText: '咳咳，我没事', khmerText: 'ខ្ញុំមិនអីទេ' },
+    { startSec: 5, endSec: 7, chineseText: 'He is lying hahaha', khmerText: 'គាត់កុហក' },
+    { startSec: 7, endSec: 8, chineseText: '自定义', khmerText: '', keepOriginal: true },
+  ]);
+  assert.equal(parsedJson.success, true);
+  assert.equal(parsedJson.keepOriginalCount, 2);
+  assert.equal(parsedJson.keepOriginalAutoMarkedCount, 1);
+  assert.equal(parsedJson.mixedCueCount, 2);
+  assert.equal(parsedJson.segments[0].keepOriginal, true);
+  assert.equal(parsedJson.segments[0].skipTts, true);
+  assert.equal(parsedJson.segments[0].ttsStatus, 'skipped_non_speech');
+  assert.equal(parsedJson.segments[0].khmerText, '');
+  assert.equal(parsedJson.segments[1].keepOriginal, false);
+  assert.equal(parsedJson.segments[1].skipTts, false);
+  assert.notEqual(parsedJson.segments[1].ttsStatus, 'skipped_non_speech');
+  assert.equal(parsedJson.segments[1].khmerText, 'បាទ');
 });

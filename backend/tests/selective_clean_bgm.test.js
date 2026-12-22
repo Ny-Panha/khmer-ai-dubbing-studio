@@ -7,6 +7,8 @@ const { pathToFileURL } = require("node:url");
 
 const {
   normalizeCleanBgmMode,
+  isPureNonSpeechForBgm,
+  extractProtectedNonSpeechIntervals,
   extractSelectiveDialogueIntervals,
   mergeAndPadSelectiveIntervals,
   compileSelectiveFrameRanges,
@@ -14,9 +16,20 @@ const {
   buildWavHeaderBuffer,
   inspectCachedFullStem,
   resolveFullNoVocalsStemPath,
+  isSelectiveCacheUpToDate,
   synthesizeSelectiveCleanBgm,
 } = require("../services/selectiveCleanBgmService");
-const { resolveAudioMixPolicy } = require("../services/ffmpeg/ffmpegAudioMixAndDucking");
+const {
+  resolveAudioMixPolicy,
+  resolveSpeechIntervals,
+  buildDynamicDuckingFilter,
+} = require("../services/ffmpeg/ffmpegAudioMixAndDucking");
+const {
+  getEpisodeSubtitleSpeechIntervals,
+  getEpisodeSelectiveIntervalData,
+} = require("../routes/audio/audioSeparationHelpers");
+const { uploadsDir } = require("../utils/pathUtils");
+const translationQuality = require("../utils/translationQuality");
 
 const ROOT_DIR = path.resolve(__dirname, "../..");
 
@@ -423,4 +436,250 @@ test("7. Bug 4: Legacy cache without no_vocals_full.wav is flagged honestly and 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("8. isPureNonSpeechForBgm honors explicit keepOriginal/skipTts even on userAdded segments while keeping Yeah/Yes/No/Okay spoken", () => {
+  assert.equal(isPureNonSpeechForBgm({ textZh: "Yeah", textKh: "បាទ" }), false);
+  assert.equal(isPureNonSpeechForBgm({ textZh: "Yes", textKh: "បាទ" }), false);
+  assert.equal(isPureNonSpeechForBgm({ textZh: "No", textKh: "ទេ" }), false);
+  assert.equal(isPureNonSpeechForBgm({ textZh: "Okay", textKh: "អូខេ" }), false);
+  assert.equal(isPureNonSpeechForBgm({ textZh: "Yeah", textKh: "បាទ", keepOriginal: true }), true);
+  assert.equal(isPureNonSpeechForBgm({ textZh: "你好", textKh: "សួស្តី", keepOriginal: true, userAdded: true }), true);
+  assert.equal(isPureNonSpeechForBgm({ textZh: "你好", textKh: "សួស្តី", skipTTS: true, manualTextOverridden: true }), true);
+  assert.equal(isPureNonSpeechForBgm({ textZh: "嗯", ttsStatus: "skipped_non_speech" }), true);
+  assert.equal(isPureNonSpeechForBgm({ textZh: "哈哈哈哈", textKh: "សំឡេងសើច", userAdded: true }), true);
+  assert.equal(isPureNonSpeechForBgm({ textZh: "你好世界", textKh: "សួស្តីពិភពលោក" }), false);
+});
+
+test("9. Zero-gap adjacent laughs and narrow laugh-between-speech stay 100% bit-exact original (0 sample loss)", async () => {
+  // ep_4 #14: speech [40.0..43.6], laugh [43.6..45.0], speech [45.0..48.0]
+  // plus narrow laugh [60.0..60.08] (80ms < mergeGapMs=120ms) between speech [58.0..60.0] and [60.08..62.0]
+  const protectedIntervals = [
+    { start: 43.6, end: 45.0 },
+    { start: 60.0, end: 60.08 },
+    { start: 71.4, end: 72.4 },
+  ];
+  const merged = mergeAndPadSelectiveIntervals(
+    [
+      { start: 40.0, end: 43.6 },
+      { start: 45.0, end: 48.0 },
+      { start: 58.0, end: 60.0 },
+      { start: 60.08, end: 62.0 },
+      { start: 69.0, end: 71.4 },
+      { start: 72.4, end: 75.0 },
+    ],
+    {
+      padBeforeMs: 40,
+      padAfterMs: 60,
+      mergeGapMs: 120,
+      crossfadeMs: 40,
+      protectedIntervals,
+    }
+  );
+  // Must stay 6 separate speech intervals — never bridged across any laugh!
+  assert.equal(merged.length, 6, `Expected 6 unbridged intervals, got ${JSON.stringify(merged)}`);
+  assert.ok(merged[0].end <= 43.58 + 1e-6, `Speech 1 must stop halfFade before 43.6s, got ${merged[0].end}`);
+  assert.ok(merged[1].start >= 45.02 - 1e-6, `Speech 2 must start halfFade after 45.0s, got ${merged[1].start}`);
+  assert.ok(merged[2].end <= 59.98 + 1e-6, `Speech 3 must stop halfFade before 60.0s, got ${merged[2].end}`);
+  assert.ok(merged[3].start >= 60.10 - 1e-6, `Speech 4 must start halfFade after 60.08s, got ${merged[3].start}`);
+  assert.ok(merged[4].end <= 71.38 + 1e-6, `Speech 5 must stop halfFade before 71.4s, got ${merged[4].end}`);
+  assert.ok(merged[5].start >= 72.42 - 1e-6, `Speech 6 must start halfFade after 72.4s, got ${merged[5].start}`);
+
+  // Also verify 3-arg signature (rawIntervals, totalDurationSec, opts)
+  const merged3Arg = mergeAndPadSelectiveIntervals(
+    [{ start: 0.2, end: 1.0 }, { start: 1.8, end: 5.0 }],
+    3.0,
+    { padBeforeMs: 40, padAfterMs: 60, mergeGapMs: 120, crossfadeMs: 40, protectedIntervals: [{ start: 1.0, end: 1.8 }] }
+  );
+  assert.equal(merged3Arg.length, 2);
+  assert.ok(merged3Arg[0].end <= 0.98 + 1e-6);
+  assert.ok(merged3Arg[1].start >= 1.82 - 1e-6);
+  assert.equal(merged3Arg[1].end, 3.0);
+
+  // Sample-exact buffer verification at 44100 Hz with odd 41ms crossfade
+  const sampleRate = 44100;
+  const channels = 2;
+  const totalFrames = sampleRate * 4;
+  const bytesPerFrame = channels * 2;
+  const origBuf = Buffer.alloc(totalFrames * bytesPerFrame);
+  const nvBuf = Buffer.alloc(totalFrames * bytesPerFrame);
+  const outBuf = Buffer.alloc(totalFrames * bytesPerFrame);
+  for (let f = 0; f < totalFrames; f += 1) {
+    const o = Math.round(18000 * Math.sin((2 * Math.PI * 523 * f) / sampleRate));
+    for (let ch = 0; ch < channels; ch += 1) {
+      origBuf.writeInt16LE(o, (f * channels + ch) * 2);
+      nvBuf.writeInt16LE(0, (f * channels + ch) * 2);
+    }
+  }
+  const prot = [{ start: 1.0, end: 1.8 }];
+  const adjMerged = mergeAndPadSelectiveIntervals(
+    [{ start: 0.2, end: 1.0 }, { start: 1.8, end: 2.8 }],
+    { padBeforeMs: 40, padAfterMs: 60, mergeGapMs: 120, crossfadeMs: 41, protectedIntervals: prot }
+  );
+  const compiled = compileSelectiveFrameRanges(adjMerged, { sampleRate, crossfadeMs: 41, protectedIntervals: prot });
+  mixSelectiveInt16Buffers(origBuf, nvBuf, outBuf, {
+    frameOffset: 0, frameCount: totalFrames, channels, compiledRanges: compiled, rangeCursor: 0,
+  });
+  let diffSamples = 0;
+  const pStartFrame = Math.floor(1.0 * sampleRate);
+  const pEndFrame = Math.ceil(1.8 * sampleRate);
+  for (let f = pStartFrame; f < pEndFrame; f += 1) {
+    for (let ch = 0; ch < channels; ch += 1) {
+      const off = (f * channels + ch) * 2;
+      if (outBuf.readInt16LE(off) !== origBuf.readInt16LE(off)) diffSamples += 1;
+    }
+  }
+  assert.equal(diffSamples, 0, "Protected zero-gap laugh window must have 0 altered samples");
+
+  // Full WAV synthesis verification
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kads_laugh_protect_"));
+  try {
+    const origWav = path.join(tmpDir, "original.wav");
+    const nvWav = path.join(tmpDir, "no_vocals_full.wav");
+    const outWav = path.join(tmpDir, "selective_clean_bgm.wav");
+    createSyntheticToneWav(origWav, { durationSec: 3.0, amplitude: 16000, freqHz: 440 });
+    createSyntheticToneWav(nvWav, { durationSec: 3.0, amplitude: 0, freqHz: 440 });
+
+    const res = await synthesizeSelectiveCleanBgm({
+      originalAudioPath: origWav,
+      noVocalsPath: nvWav,
+      outputPath: outWav,
+      speechIntervals: [{ start: 0.2, end: 1.0 }, { start: 1.8, end: 2.6 }],
+      protectedIntervals: [{ start: 1.0, end: 1.8 }],
+    });
+    assert.equal(res.mode, "smart");
+    assert.equal(res.selectiveApplied, true);
+    assert.equal(res.protectedIntervalCount, 1);
+    assert.equal(res.protectedDurationSec, 0.8);
+
+    const origBytes = fs.readFileSync(origWav);
+    const outBytes = fs.readFileSync(outWav);
+    const byteStart = 44 + Math.floor(1.0 * 44100) * 4;
+    const byteEnd = 44 + Math.ceil(1.8 * 44100) * 4;
+    assert.equal(outBytes.subarray(byteStart, byteEnd).equals(origBytes.subarray(byteStart, byteEnd)), true, "Synthesized WAV laugh bytes must be bit-identical to original");
+    assert.equal(isSelectiveCacheUpToDate(tmpDir, origWav, nvWav, [{ start: 0.2, end: 1.0 }, { start: 1.8, end: 2.6 }], { protectedIntervals: [{ start: 1.0, end: 1.8 }] }), true);
+    assert.equal(isSelectiveCacheUpToDate(tmpDir, origWav, nvWav, [{ start: 0.2, end: 1.0 }, { start: 1.8, end: 2.6 }], { protectedIntervals: [] }), false);
+
+    // All-laugh episode keeps 100% original audio (does NOT fall back to Full no_vocals.wav!)
+    const allLaughOut = path.join(tmpDir, "all_laugh.wav");
+    const allLaughRes = await synthesizeSelectiveCleanBgm({
+      originalAudioPath: origWav,
+      noVocalsPath: nvWav,
+      outputPath: allLaughOut,
+      speechIntervals: [],
+      protectedIntervals: [{ start: 0.5, end: 2.0 }],
+    });
+    assert.equal(allLaughRes.mode, "smart");
+    assert.equal(allLaughRes.fallbackToFull, false);
+    assert.equal(allLaughRes.selectiveApplied, true);
+    assert.ok(measureWavWindowRms(allLaughOut, 0.5, 2.0) / measureWavWindowRms(origWav, 0.5, 2.0) > 0.999);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("10. Mixed-cue partial laugh protection splits leading/trailing laughs without mutating caller segments", () => {
+  assert.equal(typeof translationQuality.detectMixedVocalizationCue, "function");
+  assert.equal(typeof translationQuality.splitMixedVocalizationCue, "function");
+  const inputSegs = [
+    { id: 1, sourceStartSec: 10.0, sourceEndSec: 13.0, textZh: "哈哈哈哈这小白脸竟然想学做山匪", textKh: "តួឯកនេះចង់រៀនធ្វើចោរភ្នំមែនទេ" },
+    { id: 2, sourceStartSec: 15.0, sourceEndSec: 18.0, textZh: "我就是想起一些好笑的事了嘿嘿嘿", textKh: "ខ្ញុំនឹកឃើញរឿងកំប្លែងខ្លះ" },
+    { id: 3, sourceStartSec: 20.0, sourceEndSec: 21.0, textZh: "咳咳，我没事", textKh: "ខ្ញុំអត់អីទេ" },
+    { id: 4, sourceStartSec: 25.0, sourceEndSec: 26.5, textZh: "哈哈哈哈", textKh: "សំឡេងសើច" },
+  ];
+  const snapshot = JSON.stringify(inputSegs);
+  const extracted = extractProtectedNonSpeechIntervals(inputSegs);
+  assert.equal(JSON.stringify(inputSegs), snapshot, "extractProtectedNonSpeechIntervals must never mutate caller segments");
+  assert.equal(extracted.mixedCueCount, 3);
+  assert.equal(extracted.mixedSplitCount + extracted.mixedUnSplitCount, 3);
+  assert.ok(extracted.mixedSplitCount >= 2, `Expected at least 2 splittable mixed cues, got ${JSON.stringify(extracted)}`);
+  // Pure laugh cue #4 (25.0..26.5) MUST be protected
+  assert.ok(extracted.protectedIntervals.some((iv) => iv.start === 25.0 && iv.end === 26.5));
+  // Leading laugh cue #1 must have a protected span starting at 10.0 and dialogue starting after it
+  assert.ok(extracted.protectedIntervals.some((iv) => iv.start === 10.0 && iv.end > 10.3));
+  const seg1Diag = extracted.dialogueSegmentsInfo.find((d) => d.mixed && d.split && d.kind === "leading");
+  assert.ok(seg1Diag && seg1Diag.start > 10.3 && seg1Diag.end === 13.0);
+  // Trailing laugh cue #2 must leave zero phantom ducking sliver after its protected tail
+  const duckFromMixed = buildDynamicDuckingFilter([inputSegs[1]], 0.15, 1.0, [], { cleanBgmMode: "smart" });
+  const tailMatches = duckFromMixed.match(/between\(t,[^)]+\)/g) || [];
+  assert.equal(tailMatches.length, 1, `Expected single dialogue duck window without trailing phantom sliver, got ${duckFromMixed}`);
+});
+
+test("11. Preview/Proxy/Export parity: ducking, stale subtitleIntervals bypass, and selective filename inference", async () => {
+  const mixedSegs = [
+    { id: 1, startSeconds: 40.0, endSeconds: 43.6, textZh: "你好", textKh: "សួស្តី" },
+    { id: 2, startSeconds: 43.6, endSeconds: 45.0, textZh: "哈哈哈哈", textKh: "សំឡេងសើច" },
+    { id: 3, startSeconds: 45.0, endSeconds: 48.0, textZh: "走吧", textKh: "តោះទៅ" },
+  ];
+  const speechOnly = resolveSpeechIntervals(mixedSegs, 0.12, 0.25);
+  assert.equal(speechOnly.length, 2, "resolveSpeechIntervals must never bridge across pure laugh cue");
+  assert.ok(speechOnly[0].end <= 43.6);
+  assert.ok(speechOnly[1].start >= 45.0);
+
+  // Exact parity between Frontend Smart buildSpeakingIntervals and Backend Smart resolveSpeechIntervals / buildDynamicDuckingFilter
+  const speechIntervalsUrl = pathToFileURL(path.join(ROOT_DIR, "frontend/src/utils/speechIntervals.js")).href;
+  const { buildSpeakingIntervals } = await import(speechIntervalsUrl);
+  const feSmartIntervals = buildSpeakingIntervals(mixedSegs, {
+    padBeforeSeconds: 0.04,
+    padAfterSeconds: 0.06,
+    mergeGapSeconds: 0.12,
+    protectNonSpeech: true,
+    preferSourceTiming: true,
+  });
+  const beSmartIntervals = resolveSpeechIntervals(mixedSegs, 0.04, 0.12, {
+    padBeforeSeconds: 0.04,
+    padAfterSeconds: 0.06,
+    mergeGapSeconds: 0.12,
+  });
+  assert.deepEqual(beSmartIntervals, feSmartIntervals, "BE and FE Smart speaking intervals must match identically");
+
+  const duckExpr = buildDynamicDuckingFilter(mixedSegs, 0.15, 1.0, [], { cleanBgmMode: "smart" });
+  // 25ms protected PCM frame guard (> 23.22ms 1024-sample frame at 44.1kHz) + 1ms precision
+  assert.ok(duckExpr.includes("between(t,39.960,43.575)"), `Unexpected duck start/end in ${duckExpr}`);
+  assert.ok(duckExpr.includes("between(t,45.025,48.060)"), `Unexpected duck resume in ${duckExpr}`);
+  // Millisecond protected boundary (e.g. mixed-cue vocalSpan ending at 45.533) must NOT round down to 45.53
+  const msDuckExpr = buildDynamicDuckingFilter(
+    [{ id: 15, startSeconds: 45.0, endSeconds: 48.2, textZh: "嘿嘿果然失忆的傻子最诚实", textKh: "មនុស្សភ្លេចភ្លាំងស្មោះត្រង់មែន" }],
+    0.15,
+    1.0,
+    [],
+    { cleanBgmMode: "smart", protectedIntervals: [{ start: 45.0, end: 45.533 }] }
+  );
+  assert.ok(msDuckExpr.includes("between(t,45.558,48.260)"), `Expected 1ms-exact guarded window 45.558..48.260, got ${msDuckExpr}`);
+
+  // Route helper ignores stale subtitleIntervals when scriptData.segments exists
+  const testSeriesId = `selective_stale_test_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const testSeriesDir = path.join(uploadsDir, "projects", testSeriesId);
+  try {
+    const epDir = path.join(testSeriesDir, "episodes", "ep_1");
+    fs.mkdirSync(epDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(epDir, "episode-data.json"),
+      JSON.stringify({
+        id: "ep_1",
+        subtitleIntervals: [{ start: 40.0, end: 48.0 }], // STALE — covers the laugh!
+        scriptData: { segments: mixedSegs },
+      })
+    );
+    const intervals = getEpisodeSubtitleSpeechIntervals(testSeriesId, "ep_1");
+    const data = getEpisodeSelectiveIntervalData(testSeriesId, "ep_1");
+    assert.equal(intervals.length, 2);
+    assert.deepEqual(data.protectedIntervals, [{ start: 43.6, end: 45.0 }]);
+  } finally {
+    fs.rmSync(testSeriesDir, { recursive: true, force: true });
+  }
+
+  // Static wiring checks on proxy, ffmpegService, batchExport, videoRoutes, and routes
+  const proxySrc = fs.readFileSync(path.join(ROOT_DIR, "backend/services/proxyPreviewRenderer.js"), "utf8");
+  const ffmpegSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/services/ffmpegService.js"), "utf8");
+  const batchSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/services/batchExportService.js"), "utf8");
+  const videoSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/routes/videoRoutes.js"), "utf8");
+  const sepRoutesSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/routes/audio/audioSeparationRoutes.js"), "utf8");
+
+  assert.ok(proxySrc.includes("isPureNonSpeechSegment") && proxySrc.includes("extractProtectedNonSpeechIntervals"));
+  assert.ok(proxySrc.includes("audioEndSec") && proxySrc.includes("finalAudioDuration"));
+  assert.ok(ffmpegSrc.includes("fallbackSpokenSegments") && ffmpegSrc.includes("synthesizeSelectiveCleanBgm"));
+  assert.ok(batchSrc.includes("path.basename(String(epPlan.separatedBgAudioPath || '')).toLowerCase() === 'selective_clean_bgm.wav'"));
+  assert.ok(videoSrc.includes('path.basename(String(resolvedEpBgmPath || "")).toLowerCase() === "selective_clean_bgm.wav"'));
+  assert.ok(sepRoutesSrc.includes("smartNeedsSynthesis") && sepRoutesSrc.includes("mixedCueCount"));
 });

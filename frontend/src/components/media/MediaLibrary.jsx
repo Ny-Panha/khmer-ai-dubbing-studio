@@ -6,6 +6,8 @@ import { deleteSegment as deleteSegmentOp } from '../../utils/timelineOps';
 import { filterScriptSegments } from '../../utils/scriptSearchUtils';
 import { shouldApplyRealtimeInnerThoughtReverb } from '../../utils/voiceCacheUtils';
 import { createInnerThoughtEffectChain } from '../../utils/webAudioScheduler';
+import { resolveMediaUrl } from '../../utils/mediaUrls';
+import { getSegmentRelativePlaybackRateForSegment } from '../../utils/audioSyncUtils';
 
 import MediaUploadTab from './MediaUploadTab';
 import DubbingModeTab from './DubbingModeTab';
@@ -291,7 +293,7 @@ function MediaLibrary({
     }
   }, [onDeleteSegment, videoClips, scriptData, onUpdateSegments, onUpdateScript]);
 
-  const handlePlayLine = useCallback((url, segId) => {
+  const handlePlayLine = useCallback((url, segId, playbackRate = null) => {
     if (!url) return;
     if (playingSegmentId === segId && audioRef.current && !audioRef.current.paused) {
       audioRef.current.pause();
@@ -304,15 +306,24 @@ function MediaLibrary({
       audioRef.current.pause();
       audioRef.current.removeAttribute('src');
     }
-    const a = new Audio(url);
-    a.crossOrigin = 'anonymous';
-    audioRef.current = a;
-    setPlayingSegmentId(segId);
-
+    const resolvedUrl = resolveMediaUrl(url);
     const matchedSeg = Array.isArray(scriptData?.segments)
       ? scriptData.segments.find((s) => String(s?.id) === String(segId) || String(s?._uid) === String(segId) || s?.audioUrl === url)
       : null;
-    if (shouldApplyRealtimeInnerThoughtReverb(matchedSeg, url) && typeof window !== 'undefined') {
+    const effectiveRate = Number.isFinite(Number(playbackRate)) && Number(playbackRate) > 0
+      ? Number(playbackRate)
+      : (matchedSeg ? getSegmentRelativePlaybackRateForSegment(matchedSeg) : 1.0);
+    const a = new Audio();
+    a.crossOrigin = 'anonymous';
+    if ('preservesPitch' in a) a.preservesPitch = true;
+    if ('mozPreservesPitch' in a) a.mozPreservesPitch = true;
+    if ('webkitPreservesPitch' in a) a.webkitPreservesPitch = true;
+    a.playbackRate = Math.min(4.0, Math.max(0.25, effectiveRate));
+    a.src = resolvedUrl;
+    audioRef.current = a;
+    setPlayingSegmentId(segId);
+
+    if (shouldApplyRealtimeInnerThoughtReverb(matchedSeg, resolvedUrl) && typeof window !== 'undefined') {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (AudioCtx) {
         try {

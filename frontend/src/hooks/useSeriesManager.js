@@ -869,7 +869,16 @@ export function useSeriesManager({
                   });
                 }
                 if (fullEp) {
-                  applyEpisodeToWorkspace(fullEp, targetSeries.id);
+                  const isPlayingSameEp = Boolean(
+                    typeof window !== 'undefined' &&
+                    window.__timelineIsPlaying &&
+                    String(targetEp.id) === String(activeEpisodeIdRef.current)
+                  );
+                  applyEpisodeToWorkspace(
+                    fullEp,
+                    targetSeries.id,
+                    isPlayingSameEp ? { preservePlaybackContext: true, preserveTab: true } : {}
+                  );
                 }
               }
             } catch (_) {}
@@ -923,7 +932,16 @@ export function useSeriesManager({
             } catch (_) {}
 
             if (targetEp && !targetEp.isSummary && Array.isArray(targetEp.scriptData?.segments)) {
-              applyEpisodeToWorkspace(targetEp, targetSeries?.id);
+              const isPlayingSameEp = Boolean(
+                typeof window !== 'undefined' &&
+                window.__timelineIsPlaying &&
+                String(targetEp.id) === String(activeEpisodeIdRef.current)
+              );
+              applyEpisodeToWorkspace(
+                targetEp,
+                targetSeries?.id,
+                isPlayingSameEp ? { preservePlaybackContext: true, preserveTab: true } : {}
+              );
             }
 
             // Hydrate active series glossary + ONLY the single active Studio episode on startup
@@ -958,9 +976,27 @@ export function useSeriesManager({
                   });
                 }
                 if (fullEp) {
-                  applyEpisodeToWorkspace(fullEp, targetSeries.id);
+                  const isPlayingSameEp = Boolean(
+                    typeof window !== 'undefined' &&
+                    window.__timelineIsPlaying &&
+                    String(targetEp.id) === String(activeEpisodeIdRef.current)
+                  );
+                  applyEpisodeToWorkspace(
+                    fullEp,
+                    targetSeries.id,
+                    isPlayingSameEp ? { preservePlaybackContext: true, preserveTab: true } : {}
+                  );
                 } else if (!targetEp.isSummary) {
-                  applyEpisodeToWorkspace(targetEp, targetSeries.id);
+                  const isPlayingSameEp = Boolean(
+                    typeof window !== 'undefined' &&
+                    window.__timelineIsPlaying &&
+                    String(targetEp.id) === String(activeEpisodeIdRef.current)
+                  );
+                  applyEpisodeToWorkspace(
+                    targetEp,
+                    targetSeries.id,
+                    isPlayingSameEp ? { preservePlaybackContext: true, preserveTab: true } : {}
+                  );
                 }
               } catch (_) {}
             }
@@ -1190,7 +1226,16 @@ export function useSeriesManager({
           return;
         }
         const full = readWorkspace(series, target, mergedEpFromServer);
-        applyEpisodeToWorkspace(mergedEpFromServer, series.id, { preserveTab: true, prepared: full });
+        const isPlayingSameEp = Boolean(
+          typeof window !== 'undefined' &&
+          window.__timelineIsPlaying &&
+          String(mergedEpFromServer.id) === String(activeEpisodeIdRef.current)
+        );
+        applyEpisodeToWorkspace(mergedEpFromServer, series.id, {
+          preserveTab: true,
+          prepared: full,
+          ...(isPlayingSameEp ? { preservePlaybackContext: true } : {}),
+        });
         setSeriesList((list) => list.map((s) => s.id === series.id ? {
           ...s, episodes: s.episodes.map((item) => item === target ? mergedEpFromServer : item),
         } : s));
@@ -1835,10 +1880,10 @@ export function useSeriesManager({
       ))
     ) {
       const isSameActiveEpisodeInPlace = Boolean(
-        !videoChanged &&
         prevActiveEp &&
         String(prevActiveEp.id) === String(currentActiveEp.id) &&
-        String(currentActiveEp.id) === String(activeEpisodeIdRef.current)
+        String(currentActiveEp.id) === String(activeEpisodeIdRef.current) &&
+        (!videoChanged || Boolean(typeof window !== 'undefined' && window.__timelineIsPlaying))
       );
       if (isSameActiveEpisodeInPlace) {
         applyEpisodeToWorkspace(currentActiveEp, null, {
@@ -1848,7 +1893,16 @@ export function useSeriesManager({
           renderedVideoChanged: serverRvUrl !== prevRvUrl,
         });
       } else {
-        applyEpisodeToWorkspace(currentActiveEp);
+        const isPlayingSameEp = Boolean(
+          typeof window !== 'undefined' &&
+          window.__timelineIsPlaying &&
+          String(currentActiveEp.id) === String(activeEpisodeIdRef.current)
+        );
+        applyEpisodeToWorkspace(
+          currentActiveEp,
+          null,
+          isPlayingSameEp ? { preservePlaybackContext: true, preserveTab: true } : {}
+        );
       }
     }
   }, [applyEpisodeToWorkspace]);

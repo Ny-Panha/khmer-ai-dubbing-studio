@@ -30,16 +30,26 @@ export function useSourceProxy({ seriesId, episodeId, videoUrl, active = true, v
     const controller = new AbortController();
     let timer;
     let firstCheck = true;
+    let pendingWhilePlaying = null;
+    let deferredCheckImmediate = null;
+
+    const commitValue = (value) => {
+      readyCache.delete(key);
+      if (value.status === 'ready') {
+        value.progress = 100;
+        readyCache.set(key, value);
+        if (readyCache.size > 12) readyCache.delete(readyCache.keys().next().value);
+      }
+      setResult({ key, value });
+    };
+
     const check = async (immediate = false) => {
       try {
-        // Allow initial read-only cache check (immediate=false) immediately so episode switches
-        // use already-cached 480p proxies right away instead of stalling on raw 1080p source.
-        // Never submit or poll a source transcode while the video decoder is active.
-        if (immediate || !firstCheck) {
-          if (window.__timelineIsPlaying || (videoRef?.current && !videoRef.current.paused)) {
-            timer = setTimeout(() => check(immediate), 5000);
-            return;
-          }
+        // Never submit, poll, or hot-swap a source proxy while the video decoder is actively playing.
+        if (window.__timelineIsPlaying || (videoRef?.current && !videoRef.current.paused)) {
+          deferredCheckImmediate = Boolean(deferredCheckImmediate || immediate);
+          timer = setTimeout(() => check(immediate), 5000);
+          return;
         }
         const query = new URLSearchParams({ videoUrl });
         if (immediate) query.set('immediate', 'true');
@@ -49,27 +59,63 @@ export function useSourceProxy({ seriesId, episodeId, videoUrl, active = true, v
         if (controller.signal.aborted) return;
 
         const value = { ...idle, ...data, elapsedSeconds: data.renderSeconds || data.elapsedSeconds || 0 };
-        readyCache.delete(key);
         if (data.status === 'ready') {
           value.progress = 100;
-          readyCache.set(key, value);
-          if (readyCache.size > 12) readyCache.delete(readyCache.keys().next().value);
-        } else if (data.status === 'missing' || (firstCheck && data.status === 'error')) {
+        }
+
+        // If playback started while this fetch was in-flight, defer applying the new proxy URL until paused
+        // so active playback never mid-session hot-swaps <video src>.
+        const isPlayingOnResolve = Boolean(window.__timelineIsPlaying || (videoRef?.current && !videoRef.current.paused));
+        if (isPlayingOnResolve) {
+          pendingWhilePlaying = value;
+          if (data.status === 'missing' || data.status === 'queued' || data.status === 'transcoding' || (firstCheck && data.status === 'error')) {
+            deferredCheckImmediate = data.status === 'missing' || (firstCheck && data.status === 'error');
+          }
+          firstCheck = false;
+          return;
+        }
+
+        if (data.status === 'missing' || (firstCheck && data.status === 'error')) {
           // Don't start an encode while playing, or for episodes the user only passed through.
           timer = setTimeout(() => check(!window.__timelineIsPlaying), window.__timelineIsPlaying ? 5000 : 800);
         } else if (data.status === 'queued' || data.status === 'transcoding') {
           timer = setTimeout(() => check(), window.__timelineIsPlaying ? 5000 : 1000);
         }
         firstCheck = false;
-        setResult({ key, value });
+        commitValue(value);
       } catch (err) {
-        if (!controller.signal.aborted) setResult({ key, value: { ...idle, status: 'error', error: err.message } });
+        if (!controller.signal.aborted && !(window.__timelineIsPlaying || (videoRef?.current && !videoRef.current.paused))) {
+          setResult({ key, value: { ...idle, status: 'error', error: err.message } });
+        }
       }
     };
+
+    const onPlaybackPaused = () => {
+      if (controller.signal.aborted) return;
+      if (pendingWhilePlaying) {
+        const flushed = pendingWhilePlaying;
+        pendingWhilePlaying = null;
+        commitValue(flushed);
+        if (flushed.status === 'ready') return;
+      }
+      if (deferredCheckImmediate !== null) {
+        const imm = deferredCheckImmediate;
+        deferredCheckImmediate = null;
+        clearTimeout(timer);
+        timer = setTimeout(() => check(imm), 200);
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('timeline-playback-paused', onPlaybackPaused);
+    }
+
     void check(false);
     return () => {
       controller.abort();
       clearTimeout(timer);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('timeline-playback-paused', onPlaybackPaused);
+      }
     };
   }, [key, seriesId, episodeId, videoUrl, videoRef]);
 

@@ -57,6 +57,8 @@ export default function ClipInspectorPanel({
   videoClips = [],
   onToggleDeliveryType = null,
   onSegmentChineseChange = null,
+  seriesId = null,
+  episodeId = null,
 }) {
   const [copiedChinese, setCopiedChinese] = useState(false);
   const [cooldownNow, setCooldownNow] = useState(Date.now);
@@ -1485,7 +1487,7 @@ export default function ClipInspectorPanel({
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
           {(() => {
-            const clipPlayAudioUrl = selectedSegment.audioUrl || resolveSegmentAudioUrl(selectedSegment);
+            const clipPlayAudioUrl = resolveSegmentAudioUrl(selectedSegment, seriesId, episodeId) || selectedSegment.audioUrl || null;
             return (
           <button
             type="button"

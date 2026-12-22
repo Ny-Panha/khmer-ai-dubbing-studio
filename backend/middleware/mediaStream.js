@@ -48,7 +48,7 @@ function getMediaCacheControl(filePath, isStreamedMedia) {
 
 router.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Headers", "Range");
+  res.setHeader("Access-Control-Allow-Headers", "Range, If-None-Match, If-Modified-Since, Cache-Control, Pragma");
   res.setHeader("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length");
   if (req.method === "OPTIONS") {
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
@@ -219,6 +219,12 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
   }
 
   if (isNaN(start) || start >= fileSize || start < 0) {
+    // Video range requests past EOF (e.g. Chromium seeking near file tail) MUST receive 416
+    // rather than a full 200 restart from byte 0, which resets Chromium's video decoder to 0s.
+    if (isVideo && !isNaN(start) && (start >= fileSize || start < 0)) {
+      res.setHeader("Content-Range", `bytes */${fileSize}`);
+      return res.status(416).end();
+    }
     res.writeHead(200, {
       ...baseHeaders,
       "Content-Length": fileSize,

@@ -6,12 +6,11 @@ const audioSeparationService = require("../../services/audioSeparationService");
 const {
   SELECTIVE_CLEAN_BGM_FILENAME,
   SELECTIVE_CLEAN_BGM_META_FILENAME,
-  SELECTIVE_CLEAN_BGM_VERSION,
   LEGACY_SUBTITLE_HYBRID_STEM_WARNING,
   normalizeCleanBgmMode,
-  mergeAndPadSelectiveIntervals,
-  computeSelectiveIntervalsHash,
+  normalizeProtectedIntervals,
   readSelectiveMeta,
+  isSelectiveCacheUpToDate,
   inspectCachedFullStem,
   synthesizeSelectiveCleanBgm,
 } = require("../../services/selectiveCleanBgmService");
@@ -19,6 +18,7 @@ const { getUploadsDir, configureLongRunningSocket, firstTruthy } = require("./au
 const {
   parseSubtitleIntervalTime,
   normalizeSubtitleSpeechIntervals,
+  getEpisodeSelectiveIntervalData,
   getEpisodeSubtitleSpeechIntervals,
   getEpisodeCleanBgmMode,
   searchSeriesVideoFallback,
@@ -105,21 +105,40 @@ async function handleSeparationStatus(req, res) {
     const selectiveMeta = hasSelectiveArtifact
       ? readSelectiveMeta(path.join(found.cacheDir, SELECTIVE_CLEAN_BGM_META_FILENAME))
       : null;
-    let speechIntervals = [];
+    let intervalBundle = {
+      speechIntervals: [],
+      protectedIntervals: [],
+      mixedCueCount: 0,
+      mixedSplitCount: 0,
+      mixedUnSplitCount: 0,
+    };
     try {
-      speechIntervals = resolveRequestSpeechIntervals(req.body, videoScope.seriesId, videoScope.episodeId).speechIntervals;
+      intervalBundle = resolveRequestSpeechIntervals(req.body, videoScope.seriesId, videoScope.episodeId);
     } catch (_intervalError) {
-      speechIntervals = [];
+      intervalBundle = {
+        speechIntervals: [],
+        protectedIntervals: [],
+        mixedCueCount: 0,
+        mixedSplitCount: 0,
+        mixedUnSplitCount: 0,
+      };
     }
+    const speechIntervals = intervalBundle.speechIntervals || [];
+    const protectedIntervals = intervalBundle.protectedIntervals || [];
     const selectiveStemPath = stemInfo.hasPureFullStem ? stemInfo.pureFullStemPath : baseNoVocalsPath;
     const hasSelectiveBgm = hasSelectiveArtifact && stemInfo.hasPureFullStem && isSelectiveCacheUpToDate(
       found.cacheDir,
       inputVideoPath,
       selectiveStemPath,
-      speechIntervals
+      speechIntervals,
+      {
+        protectedIntervals,
+        mixedCueCount: intervalBundle.mixedCueCount || 0,
+      }
     );
+    const smartNeedsSynthesis = Boolean(desiredMode === "smart" && stemInfo.hasPureFullStem && !hasSelectiveBgm);
 
-    let activeBgmPath = baseNoVocalsPath;
+    let activeBgmPath = stemInfo.hasPureFullStem ? stemInfo.pureFullStemPath : baseNoVocalsPath;
     let activeMode = "full";
     let selectiveApplied = false;
     if (desiredMode === "smart" && hasSelectiveBgm) {
@@ -164,6 +183,11 @@ async function handleSeparationStatus(req, res) {
       cleanBgmMode: activeMode,
       selectiveApplied,
       hasSelectiveBgm,
+      smartNeedsSynthesis,
+      protectedIntervalCount: Number(hasSelectiveBgm ? (selectiveMeta?.protectedIntervalCount ?? protectedIntervals.length) : protectedIntervals.length),
+      mixedCueCount: Number(hasSelectiveBgm ? (selectiveMeta?.mixedCueCount ?? intervalBundle.mixedCueCount) : intervalBundle.mixedCueCount),
+      mixedSplitCount: Number(hasSelectiveBgm ? (selectiveMeta?.mixedSplitCount ?? intervalBundle.mixedSplitCount) : intervalBundle.mixedSplitCount),
+      mixedUnSplitCount: Number(hasSelectiveBgm ? (selectiveMeta?.mixedUnSplitCount ?? intervalBundle.mixedUnSplitCount) : intervalBundle.mixedUnSplitCount),
       hasPureFullStem: stemInfo.hasPureFullStem,
       isLegacyStem,
       needsDemucsRerun: isLegacyStem,
@@ -209,11 +233,32 @@ function startKeepAliveStream(res) {
 }
 
 function resolveRequestSpeechIntervals(reqBody, pSeriesId, pEpisodeId) {
+  const episodeData = getEpisodeSelectiveIntervalData(pSeriesId, pEpisodeId);
   const requestIntervals = reqBody?.speechIntervals ?? reqBody?.subtitleIntervals ?? reqBody?.intervals;
+  const requestProtected = reqBody?.protectedIntervals;
+  const hasExplicitProtected = requestProtected !== undefined;
+  const protectedIntervals = hasExplicitProtected
+    ? normalizeProtectedIntervals(normalizeSubtitleSpeechIntervals(requestProtected))
+    : (episodeData.protectedIntervals || []);
+
   if (requestIntervals !== undefined) {
-    return { ok: true, speechIntervals: normalizeSubtitleSpeechIntervals(requestIntervals) };
+    return {
+      ok: true,
+      speechIntervals: normalizeSubtitleSpeechIntervals(requestIntervals),
+      protectedIntervals,
+      mixedCueCount: episodeData.mixedCueCount || 0,
+      mixedSplitCount: episodeData.mixedSplitCount || 0,
+      mixedUnSplitCount: episodeData.mixedUnSplitCount || 0,
+    };
   }
-  return { ok: true, speechIntervals: getEpisodeSubtitleSpeechIntervals(pSeriesId, pEpisodeId) };
+  return {
+    ok: true,
+    speechIntervals: episodeData.speechIntervals,
+    protectedIntervals,
+    mixedCueCount: episodeData.mixedCueCount || 0,
+    mixedSplitCount: episodeData.mixedSplitCount || 0,
+    mixedUnSplitCount: episodeData.mixedUnSplitCount || 0,
+  };
 }
 
 function isBusySeparationError(err) {
@@ -273,37 +318,16 @@ function formatUploadMediaUrl(filePath, { cacheBust = false } = {}) {
   return cacheBust ? `/uploads/${relPath}?t=${Date.now()}` : `/uploads/${relPath}`;
 }
 
-function isSelectiveCacheUpToDate(cacheDir, inputVideoPath, stemPath, speechIntervals) {
-  const selectivePath = path.join(cacheDir, SELECTIVE_CLEAN_BGM_FILENAME);
-  const metaPath = path.join(cacheDir, SELECTIVE_CLEAN_BGM_META_FILENAME);
-  if (!fs.existsSync(selectivePath)) return false;
-  const meta = readSelectiveMeta(metaPath);
-  if (!meta || meta.version !== SELECTIVE_CLEAN_BGM_VERSION) return false;
-  const expectedStemKind = path.basename(stemPath) === "no_vocals_full.wav" ? "no_vocals_full" : "legacy_no_vocals";
-  if ((meta.sourceStemKind || "legacy_no_vocals") !== expectedStemKind) return false;
-  try {
-    const merged = mergeAndPadSelectiveIntervals(speechIntervals);
-    if (merged.length === 0) return false;
-    const expectedHash = computeSelectiveIntervalsHash(merged);
-    const origMtime = Math.floor(fs.statSync(inputVideoPath).mtimeMs);
-    const stemMtime = Math.floor(fs.statSync(stemPath).mtimeMs);
-    return (
-      meta.intervalsHash === expectedHash &&
-      meta.sourceMtimeMs === origMtime &&
-      meta.noVocalsMtimeMs === stemMtime &&
-      fs.statSync(selectivePath).size > 44
-    );
-  } catch {
-    return false;
-  }
-}
-
 async function applyCleanBgmModePostProcess({
   inputVideoPath,
   sepRes,
   resolvedPreset,
   requestedMode,
   speechIntervals,
+  protectedIntervals = [],
+  mixedCueCount = 0,
+  mixedSplitCount = 0,
+  mixedUnSplitCount = 0,
   forceRemix = false,
 }) {
   const baseNoVocalsPath = sepRes.noVocalsPath;
@@ -323,12 +347,19 @@ async function applyCleanBgmModePostProcess({
       legacyStemWarning: isLegacyFull ? (stemInfo.warning || LEGACY_SUBTITLE_HYBRID_STEM_WARNING) : null,
       intervalCount: 0,
       spokenSeconds: 0,
+      protectedIntervalCount: 0,
+      protectedDurationSec: 0,
+      mixedCueCount: Number(mixedCueCount || 0),
+      mixedSplitCount: Number(mixedSplitCount || 0),
+      mixedUnSplitCount: Number(mixedUnSplitCount || 0),
       remixTimeSec: 0,
       cacheBust: stemInfo.hasPureFullStem && effectiveStemPath !== baseNoVocalsPath,
     };
   }
 
-  if (!Array.isArray(speechIntervals) || speechIntervals.length === 0) {
+  const hasSpeech = Array.isArray(speechIntervals) && speechIntervals.length > 0;
+  const hasProtected = Array.isArray(protectedIntervals) && protectedIntervals.length > 0;
+  if (!hasSpeech && !hasProtected) {
     return {
       finalPath: effectiveStemPath,
       cleanBgmMode: "full",
@@ -340,6 +371,11 @@ async function applyCleanBgmModePostProcess({
       legacyStemWarning: !stemInfo.hasPureFullStem ? (stemInfo.warning || LEGACY_SUBTITLE_HYBRID_STEM_WARNING) : null,
       intervalCount: 0,
       spokenSeconds: 0,
+      protectedIntervalCount: 0,
+      protectedDurationSec: 0,
+      mixedCueCount: Number(mixedCueCount || 0),
+      mixedSplitCount: Number(mixedSplitCount || 0),
+      mixedUnSplitCount: Number(mixedUnSplitCount || 0),
       remixTimeSec: 0,
       cacheBust: false,
     };
@@ -349,7 +385,11 @@ async function applyCleanBgmModePostProcess({
     originalAudioPath: inputVideoPath,
     noVocalsPath: effectiveStemPath,
     outputPath: path.join(cacheDir, SELECTIVE_CLEAN_BGM_FILENAME),
-    speechIntervals,
+    speechIntervals: hasSpeech ? speechIntervals : [],
+    protectedIntervals: hasProtected ? protectedIntervals : [],
+    mixedCueCount,
+    mixedSplitCount,
+    mixedUnSplitCount,
     force: Boolean(forceRemix),
   });
 
@@ -364,6 +404,11 @@ async function applyCleanBgmModePostProcess({
     legacyStemWarning: !stemInfo.hasPureFullStem ? (stemInfo.warning || LEGACY_SUBTITLE_HYBRID_STEM_WARNING) : null,
     intervalCount: selectiveRes.intervalCount || 0,
     spokenSeconds: selectiveRes.spokenSeconds || 0,
+    protectedIntervalCount: selectiveRes.protectedIntervalCount || 0,
+    protectedDurationSec: selectiveRes.protectedDurationSec || 0,
+    mixedCueCount: selectiveRes.mixedCueCount || 0,
+    mixedSplitCount: selectiveRes.mixedSplitCount || 0,
+    mixedUnSplitCount: selectiveRes.mixedUnSplitCount || 0,
     remixTimeSec: selectiveRes.processingTimeSec || 0,
     cacheBust: Boolean(selectiveRes.selectiveApplied),
   };
@@ -392,6 +437,11 @@ function resolveSeparationSuccessPayload(sepRes, resolvedPreset, noVocalsUrl, fa
     legacyStemWarning: extra.legacyStemWarning || null,
     intervalCount: extra.intervalCount || 0,
     spokenSeconds: extra.spokenSeconds || 0,
+    protectedIntervalCount: extra.protectedIntervalCount || 0,
+    protectedDurationSec: extra.protectedDurationSec || 0,
+    mixedCueCount: extra.mixedCueCount || 0,
+    mixedSplitCount: extra.mixedSplitCount || 0,
+    mixedUnSplitCount: extra.mixedUnSplitCount || 0,
   };
 }
 
@@ -432,12 +482,19 @@ async function handleSeparateAudio(req, res) {
       ? "full"
       : normalizeCleanBgmMode(rawCleanBgmMode, "smart");
 
-    let speechIntervals;
+    let intervalBundle;
     try {
-      speechIntervals = resolveRequestSpeechIntervals(req.body, pSeriesId, pEpisodeId).speechIntervals;
+      intervalBundle = resolveRequestSpeechIntervals(req.body, pSeriesId, pEpisodeId);
     } catch (intervalError) {
       return res.status(400).json({ success: false, error: intervalError.message });
     }
+    const {
+      speechIntervals,
+      protectedIntervals,
+      mixedCueCount,
+      mixedSplitCount,
+      mixedUnSplitCount,
+    } = intervalBundle;
 
     // Fast 1-2s selective/full remix path when Demucs stems are already cached on disk.
     // STRICT GUARD: When Smart mode is requested and only legacy `no_vocals.wav` exists (no `no_vocals_full.wav`),
@@ -456,6 +513,8 @@ async function handleSeparateAudio(req, res) {
         const stemInfo = inspectCachedFullStem(cachedCandidate.cacheDir);
         const persistedMode = getEpisodeCleanBgmMode(pSeriesId, pEpisodeId, separationPreset);
         const hasIntervals = Array.isArray(speechIntervals) && speechIntervals.length > 0;
+        const hasProtected = Array.isArray(protectedIntervals) && protectedIntervals.length > 0;
+        const hasAnySelectiveIntervals = hasIntervals || hasProtected;
 
         if (requestedMode === "smart" && !stemInfo.hasPureFullStem) {
           legacyStemRerunTriggered = true;
@@ -473,7 +532,13 @@ async function handleSeparateAudio(req, res) {
                 !force ||
                 remixOnly ||
                 persistedMode !== "smart" ||
-                (hasIntervals && !isSelectiveCacheUpToDate(cachedCandidate.cacheDir, inputVideoPath, stemPath, speechIntervals))
+                (hasAnySelectiveIntervals && !isSelectiveCacheUpToDate(
+                  cachedCandidate.cacheDir,
+                  inputVideoPath,
+                  stemPath,
+                  speechIntervals || [],
+                  { protectedIntervals, mixedCueCount }
+                ))
               )) ||
               (requestedMode === "full" && (
                 !force ||
@@ -503,6 +568,10 @@ async function handleSeparateAudio(req, res) {
               resolvedPreset: fakeSepRes.separationPreset,
               requestedMode,
               speechIntervals,
+              protectedIntervals,
+              mixedCueCount,
+              mixedSplitCount,
+              mixedUnSplitCount,
               forceRemix: Boolean(force || remixOnly),
             });
             const finalUrl = formatUploadMediaUrl(post.finalPath, { cacheBust: true });
@@ -547,6 +616,10 @@ async function handleSeparateAudio(req, res) {
       resolvedPreset,
       requestedMode,
       speechIntervals,
+      protectedIntervals,
+      mixedCueCount,
+      mixedSplitCount,
+      mixedUnSplitCount,
       forceRemix: Boolean(force || legacyStemRerunTriggered),
     });
     const noVocalsUrl = formatUploadMediaUrl(post.finalPath, { cacheBust: true });

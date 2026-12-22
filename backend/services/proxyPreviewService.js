@@ -278,13 +278,27 @@ function request(seriesId, episodeId, snapshot) {
         (c.sourceStart != null && !(Number.isFinite(c.sourceStart) && c.sourceStart >= 0)))) throw new Error('Invalid proxy timeline');
   // Filter degenerate zero-duration boundary clips (e.g. start === end === videoDuration) instead of failing with HTTP 400
   const clips = rawClips.filter(c => c.end > c.start);
-  const audible = v => !isSegmentMuted(v) && (v.audioPath || v.audioUrl || v.audioFile);
+  const audible = v => !isSegmentMuted(v) && (v.audioUrl || v.audioPath || v.audioFile || v.rawAudioPath || v.rawAudioFile);
   const voices = [];
   for (const v of segments.filter(audible)) {
-    try {
-      const p = mediaPath(v.audioPath || v.audioUrl || path.join(dir, 'audio', path.basename(v.audioFile || '')));
-      if (p) voices.push({ ...v, audioPath: p });
-    } catch { /* skip individual missing audio cleanly without aborting proxy */ }
+    const candidates = [
+      v.audioUrl,
+      v.audioPath,
+      v.audioFile ? path.join(dir, 'audio', path.basename(v.audioFile)) : null,
+      v.rawAudioPath,
+      v.rawAudioFile ? path.join(dir, 'audio', path.basename(v.rawAudioFile)) : null,
+    ].filter(Boolean);
+    let resolvedVoicePath = null;
+    for (const cand of candidates) {
+      try {
+        const p = mediaPath(cand);
+        if (p) {
+          resolvedVoicePath = p;
+          break;
+        }
+      } catch { /* try next candidate */ }
+    }
+    if (resolvedVoicePath) voices.push({ ...v, audioPath: resolvedVoicePath });
   }
   const silentSegments = segments.filter(v => !audible(v));
   const effectiveCleanBgmMode = effectiveFightSfxOnly

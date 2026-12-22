@@ -53,6 +53,8 @@ function TimelineEditor({
   currentTime = 0,
   playheadTimeRef = null,
   subscribePlayhead = null,
+  seekEpochRef = null,
+  isVideoStalledRef = null,
   duration = 0,
   isPlaying = false,
   onSeek,
@@ -889,6 +891,7 @@ function TimelineEditor({
 
   const rafActiveClipIdxRef = useRef(0);
   const rafLastMappedTimeRef = useRef(0);
+  const lastSeenSeekEpochRef = useRef(seekEpochRef?.current ?? 0);
 
   // Duration follows the timeline (R7): ruler length, header duration, and player total equal the end of the last video clip after edits
   const totalDuration = React.useMemo(() => {
@@ -1092,7 +1095,7 @@ function TimelineEditor({
     if (onSelectSegment) onSelectSegment(subKey);
     if (onSelectClip) onSelectClip(null);
 
-    if (mode === 'move' && onSeek) {
+    if (mode === 'move' && onSeek && !isPlaying) {
       manualFocusLockRef.current = {
         segKey: subKey,
         targetTime: startSec,
@@ -1165,7 +1168,7 @@ function TimelineEditor({
       }
     }
 
-    if (mode === 'move' && onSeek && typeof clip.start === 'number') {
+    if (mode === 'move' && onSeek && !isPlaying && typeof clip.start === 'number') {
       onSeek(clip.start);
     }
 
@@ -2028,10 +2031,14 @@ function TimelineEditor({
     let cachedMaxScroll = initContainer ? Math.max(0, (initContainer.scrollWidth || 0) - cachedClientWidth) : 0;
     let lastKnownScrollLeft = initContainer ? Math.round(initContainer.scrollLeft || 0) : 0;
     let geomRefreshCounter = 0;
-    // Reset monotonic clamp if user seeked backward before resuming play
-    const curTl = Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : 0;
-    if (curTl < (rafLastMappedTimeRef.current || 0) - 0.05) {
-      rafLastMappedTimeRef.current = curTl;
+    // Reset monotonic clamp if user seeked backward or replayed from start (even while paused before Play)
+    const startEpoch = seekEpochRef?.current ?? 0;
+    const curTl = Number.isFinite(playheadTimeRef?.current)
+      ? playheadTimeRef.current
+      : (Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : 0);
+    if (startEpoch !== lastSeenSeekEpochRef.current || curTl < (rafLastMappedTimeRef.current || 0) - 0.05) {
+      lastSeenSeekEpochRef.current = startEpoch;
+      rafLastMappedTimeRef.current = Math.max(0, curTl);
       rafActiveClipIdxRef.current = 0;
     }
 
@@ -2044,10 +2051,23 @@ function TimelineEditor({
           lastPerfTime = nowPerf;
           const srcNow = Number.isFinite(v.currentTime) ? v.currentTime : 0;
 
+          // Explicit seek / replay-from-0 epoch reset: immediately unlock monotonic clamp
+          const curEpoch = seekEpochRef?.current ?? 0;
+          if (curEpoch !== lastSeenSeekEpochRef.current) {
+            lastSeenSeekEpochRef.current = curEpoch;
+            const targetTl = Number.isFinite(playheadTimeRef?.current)
+              ? playheadTimeRef.current
+              : (Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : srcNow);
+            rafLastMappedTimeRef.current = Math.max(0, targetTl);
+            rafActiveClipIdxRef.current = 0;
+            smoothSrcTime = srcNow;
+          }
+
           // Smooth phase-locked wall-clock interpolation while video is actively decoding;
           // Deadzone avoids 24fps/30fps sawtooth pull-back between video frame decodes,
-          // while resetting cleanly on pause, seek, or sustained buffer underrun.
-          if (v.paused || v.seeking || v.readyState < 2) {
+          // while pausing extrapolation on pause, seek, buffer underrun (readyState < 3), or active stall.
+          const isStalledNow = Boolean(isVideoStalledRef?.current);
+          if (v.paused || v.seeking || v.readyState < 3 || isStalledNow) {
             smoothSrcTime = srcNow;
           } else {
             const rate = v.playbackRate || 1;
@@ -2069,7 +2089,13 @@ function TimelineEditor({
           const currentPps = ppsRef.current || pps || 45;
           const currentClips = videoClipsRef.current || videoClips || [];
           let tlTime = smoothSrcTime;
-          if (!playingProxy && currentClips && currentClips.length > 0) {
+          if (v.seeking && Number.isFinite(playheadTimeRef?.current)) {
+            tlTime = playheadTimeRef.current;
+            rafLastMappedTimeRef.current = tlTime;
+          } else if (isStalledNow && Number.isFinite(rafLastMappedTimeRef.current) && rafLastMappedTimeRef.current > 0) {
+            // Hold playhead position while video frame is stalled/recovering instead of drifting ahead
+            tlTime = rafLastMappedTimeRef.current;
+          } else if (!playingProxy && currentClips && currentClips.length > 0) {
             let currentClipIdx = rafActiveClipIdxRef.current;
             if (currentClipIdx < 0 || currentClipIdx >= currentClips.length) {
               currentClipIdx = 0;
@@ -2180,7 +2206,7 @@ function TimelineEditor({
 
     animId = requestAnimationFrame(updatePlayheadAndScroll);
     return () => cancelAnimationFrame(animId);
-  }, [isPlaying, playingProxy, autoCenter, pps, isScrubbing, dragState]);
+  }, [isPlaying, playingProxy, autoCenter, pps, isScrubbing, dragState, seekEpochRef, isVideoStalledRef, playheadTimeRef]);
 
   // --- Unified Per-Episode Timeline View State (Playhead, Scroll, Zoom) ---
   const episodeViewKey = buildEpisodeViewKey(seriesId, episodeId);

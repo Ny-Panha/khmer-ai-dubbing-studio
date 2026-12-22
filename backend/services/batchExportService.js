@@ -1028,7 +1028,9 @@ async function runBatchExportWorker({
           separatedBgAudioPath: hasPreSeparatedBgm ? epPlan.separatedBgAudioPath : null,
           fightSfxOnly: epPlan.hasVoice && !youtubeSafeAudio ? Boolean(fightSfxOnly || targetPreset === 'fight_sfx') : false,
           separationPreset: targetPreset,
-          cleanBgmMode: hasPreSeparatedBgm ? (epPlan.separatedBgCleanBgmMode || 'full') : 'full',
+          cleanBgmMode: hasPreSeparatedBgm
+            ? (epPlan.separatedBgCleanBgmMode || (path.basename(String(epPlan.separatedBgAudioPath || '')).toLowerCase() === 'selective_clean_bgm.wav' ? 'smart' : 'full'))
+            : 'full',
           bgVolume: episodeBgVolume,
           khmerVolume: effectiveKhmerVolume,
           exactBgVolume,

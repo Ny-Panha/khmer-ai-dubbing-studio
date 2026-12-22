@@ -2,6 +2,7 @@ import {
   findLeadingSilenceFromChannels,
   normalizeKhmerVolume,
   resolveSegmentAudioUrl,
+  resolveSegmentStartSeconds,
   getSegmentRelativePlaybackRateForSegment,
   resolveSegmentTimelineEndBound,
   buildNextSpokenSegmentStartMap,
@@ -787,6 +788,7 @@ export class AudioBufferLRUCache {
     this.controller = new AbortController();
     this.inflight.clear();
     this.loadTokens.clear();
+    this.activeLoads.clear();
     this.failedAt.clear();
   }
 
@@ -875,9 +877,7 @@ function retireCompletedNodeItem(item) {
 }
 
 function getSegmentWindowBounds(seg) {
-  const start = (typeof seg?.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-    ? seg.audioStartSec
-    : (typeof seg?.startSec === 'number' && !isNaN(seg.startSec) ? seg.startSec : 0);
+  const start = resolveSegmentStartSeconds(seg, 0);
   const rawDur = (typeof seg?.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
     ? seg.finalAudioDuration
     : ((typeof seg?.audioDurationSec === 'number' && seg.audioDurationSec > 0)
@@ -927,6 +927,8 @@ export class WebAudioScheduler {
     this.masterGain = null;
     this.lruCache = new AudioBufferLRUCache(maxCachedBuffers, { maxConcurrent: maxConcurrentDecodes });
     this.scheduledNodes = new Map(); // segKey -> { sourceNode, gainNode, segStart, segEnd, startedAtCtx, url }
+    this.completedKeys = new Set(); // segKeys finished during current forward playback session
+    this.lastSeekEpoch = null;
     this.pendingAutoScheduleKeys = new Set();
     this.lastVideoTime = 0;
     this.lastPlaybackRate = 1.0;
@@ -1142,12 +1144,16 @@ export class WebAudioScheduler {
     const targetKeys = new Set();
     if (segmentUid !== null && segmentUid !== undefined) targetKeys.add(String(segmentUid));
     if (segmentId !== null && segmentId !== undefined) targetKeys.add(String(segmentId));
+    for (const tk of targetKeys) {
+      this.completedKeys.delete(tk);
+    }
 
     for (const [key, item] of Array.from(this.scheduledNodes.entries())) {
       const itemBase = normalizeMediaPathBase(item?.url);
       if (targetKeys.has(key) || (resolvedOldUrl && item?.url === resolvedOldUrl) || (oldBase && itemBase === oldBase)) {
         stopScheduledNodeItem(item);
         this.scheduledNodes.delete(key);
+        this.completedKeys.delete(key);
       }
     }
 
@@ -1176,11 +1182,18 @@ export class WebAudioScheduler {
     this.idlePrewarmCancel = null;
   }
 
-  stopAll() {
+  resetCompletedSegments() {
+    this.completedKeys.clear();
+  }
+
+  stopAll({ preserveCompleted = false } = {}) {
     this.isPlaybackActive = false;
     this.lastSyncArgs = null;
     this.pendingAutoScheduleKeys.clear();
     this.htmlAudioOnlyKeys.clear();
+    if (!preserveCompleted) {
+      this.completedKeys.clear();
+    }
     this.cancelIdlePrewarm();
     for (const item of this.scheduledNodes.values()) {
       stopScheduledNodeItem(item);
@@ -1525,9 +1538,16 @@ export class WebAudioScheduler {
     lookaheadSec = 2.2,
     getLiveTimelineNow = null,
     nextSpokenStartMap: providedNextSpokenStartMap = null,
+    seekEpoch = null,
+    onSegmentScheduled = null,
   } = {}) {
     const ctx = this.ensureContext();
     if (!ctx) return;
+
+    if (seekEpoch !== null && seekEpoch !== undefined && this.lastSeekEpoch !== seekEpoch) {
+      this.lastSeekEpoch = seekEpoch;
+      this.completedKeys.clear();
+    }
 
     const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const effectiveRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1.0;
@@ -1548,6 +1568,8 @@ export class WebAudioScheduler {
       lookaheadSec,
       getLiveTimelineNow,
       nextSpokenStartMap: providedNextSpokenStartMap,
+      seekEpoch,
+      onSegmentScheduled,
     };
 
     const htmlAudioOnlyKeySet = new Set(htmlAudioOnlyKeys);
@@ -1596,9 +1618,7 @@ export class WebAudioScheduler {
         const seg = segments[idx];
         if (isSegmentMuted(seg) || isSegmentAudioOutdated(seg)) continue;
         const key = String(seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx));
-        const sStart = (typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-          ? seg.audioStartSec
-          : (typeof seg.startSec === 'number' && !isNaN(seg.startSec) ? seg.startSec : 0);
+        const sStart = resolveSegmentStartSeconds(seg, 0);
         const sUrl = resolveSegmentAudioUrl(seg, seriesId, episodeId);
         const segmentRate = getSegmentRelativePlaybackRateForSegment(seg);
         const rawDur = (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
@@ -1696,9 +1716,13 @@ export class WebAudioScheduler {
         activeSeg.playbackSignature !== item.playbackSignature ||
         activeSeg.url !== item.url
       );
-      const isPastOrSeeked = timelineNow > (item.segEnd + 0.15) || timelineNow < (item.segStart - (effectiveLookahead + 0.5));
+      const isPast = timelineNow > (item.segEnd + 0.15);
+      const isSeekedBefore = timelineNow < (item.segStart - (effectiveLookahead + 0.5));
 
-      if (isDeletedOrMuted || isMovedOrModified || isPastOrSeeked) {
+      if (isDeletedOrMuted || isMovedOrModified || isPast || isSeekedBefore) {
+        if (isPast) {
+          this.completedKeys.add(key);
+        }
         stopScheduledNodeItem(item);
         this.scheduledNodes.delete(key);
       }
@@ -1780,7 +1804,13 @@ export class WebAudioScheduler {
         if (this.scheduledNodes.has(segKey)) {
           retireCompletedNodeItem(this.scheduledNodes.get(segKey));
           this.scheduledNodes.delete(segKey);
+          this.completedKeys.add(segKey);
         }
+        continue;
+      }
+
+      // Never re-trigger a segment that already completed in this forward play session
+      if (this.completedKeys.has(segKey) && !this.scheduledNodes.has(segKey)) {
         continue;
       }
 
@@ -1803,15 +1833,19 @@ export class WebAudioScheduler {
           decodePromise.then((entry) => {
             this.pendingAutoScheduleKeys.delete(segKey);
             if (!entry?.buffer || !this.isPlaybackActive || this.ctx !== ctx || ctx.state !== 'running' || this.htmlAudioOnlyKeys.has(segKey)) return;
-            if (this.scheduledNodes.has(segKey)) return;
+            if (this.scheduledNodes.has(segKey) || this.completedKeys.has(segKey)) return;
 
             const liveNow = this.estimateLiveTimelineNow();
-            const decodedLeadSkip = (rawOffset === 0 && !seg.userTrimmed) ? (entry.leadSkipSec || 0) : 0;
-            const decodedBaseOffset = rawOffset + decodedLeadSkip;
+            const staleMetaAsync = isStaleParentAudioFileMetadata(seg, entry.buffer.duration);
+            const safeRawOffset = (staleMetaAsync || (Number.isFinite(entry.buffer.duration) && entry.buffer.duration > 0.2 && rawOffset >= entry.buffer.duration))
+              ? 0
+              : Math.max(0, rawOffset);
+            const decodedLeadSkip = (!staleMetaAsync && safeRawOffset === 0 && !seg.userTrimmed) ? (entry.leadSkipSec || 0) : 0;
+            const decodedBaseOffset = safeRawOffset + decodedLeadSkip;
             const decodedWin = resolveScheduledClipWindow({
               seg,
               sStart: segStart,
-              sTrimmed,
+              sTrimmed: sTrimmed && !staleMetaAsync,
               baseOffset: decodedBaseOffset,
               rawDur: effectiveSegEnd - segStart,
               segmentRate,
@@ -1836,7 +1870,7 @@ export class WebAudioScheduler {
             if (liveNow >= (segStart - 0.1) && liveNow < (hardCappedEnd - 0.05)) {
               const liveUseReverb = shouldApplyRealtimeInnerThoughtReverb(seg, rawUrl);
               const liveEffectSig = buildSegmentEffectSignature(seg, rawUrl);
-              this.scheduleDecodedSegmentNode({
+              const didSchedule = this.scheduleDecodedSegmentNode({
                 ctx,
                 audioBuffer: entry.buffer,
                 segKey,
@@ -1859,6 +1893,9 @@ export class WebAudioScheduler {
                 segId: seg.id ?? null,
                 segUid: seg._uid ?? null,
               });
+              if (didSchedule && typeof onSegmentScheduled === 'function') {
+                onSegmentScheduled({ segKey, segId: seg.id ?? segKey, segStart, timelineNow: liveNow, url: rawUrl });
+              }
             }
           });
         }
@@ -1921,7 +1958,8 @@ export class WebAudioScheduler {
       }
 
       // Schedule new BufferSourceNode with sample-accurate GainNode crossfade automation
-      this.scheduleDecodedSegmentNode({
+      const wasAlreadyScheduled = this.scheduledNodes.has(segKey);
+      const scheduledNow = this.scheduleDecodedSegmentNode({
         ctx,
         audioBuffer,
         segKey,
@@ -1944,6 +1982,9 @@ export class WebAudioScheduler {
         segId: seg.id ?? null,
         segUid: seg._uid ?? null,
       });
+      if (scheduledNow && !wasAlreadyScheduled && typeof onSegmentScheduled === 'function') {
+        onSegmentScheduled({ segKey, segId: seg.id ?? segKey, segStart, timelineNow, url: rawUrl });
+      }
     }
 
     // Keep the bounded upcoming window decoded without exceeding the shared decode limit.

@@ -1039,6 +1039,10 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
     let replacedCount = finalizedSegments.length;
     let voiceChangedCount = 0;
     let audioInvalidatedCount = finalizedSegments.length;
+    let keepOriginalCount = 0;
+    let keepOriginalAutoMarkedCount = 0;
+    let mixedCueCount = 0;
+    let mixedCueIds = [];
     let appliedGenderCsvSummary = null;
     let persistedSegments = finalizedSegments;
     let epNumber = targetEp?.episodeNumber ?? null;
@@ -1061,6 +1065,8 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
         replacedCount = srtApplied.replacedCount;
         voiceChangedCount = srtApplied.voiceChangedCount;
         audioInvalidatedCount = srtApplied.audioInvalidatedCount;
+        mixedCueCount = srtApplied.mixedCueCount || 0;
+        mixedCueIds = Array.isArray(srtApplied.mixedCueIds) ? srtApplied.mixedCueIds : [];
 
         // If gender CSV was uploaded together with SRT, apply boy/girl + voice in the same upload
         // (preserving the SRT Khmer text we just applied while updating gender/voice & invalidating changed voices)
@@ -1079,9 +1085,18 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
             maleCount: csvApplied.maleCount,
             lowConfidenceCount: csvApplied.lowConfidenceCount,
             mixedCount: csvApplied.mixedCount,
+            keepOriginalCount: csvApplied.keepOriginalCount || 0,
+            keepOriginalAutoMarkedCount: csvApplied.keepOriginalAutoMarkedCount || 0,
+            mixedCueCount: csvApplied.mixedCueCount || 0,
           };
+          if ((csvApplied.mixedCueCount || 0) > mixedCueCount) {
+            mixedCueCount = csvApplied.mixedCueCount;
+            mixedCueIds = Array.isArray(csvApplied.mixedCueIds) ? csvApplied.mixedCueIds : mixedCueIds;
+          }
         }
 
+        keepOriginalCount = nextSegments.filter((s) => s && s.keepOriginal === true).length;
+        keepOriginalAutoMarkedCount = nextSegments.filter((s) => s && s.keepOriginal === true && s.keepOriginalAutoMarked === true).length;
         persistedSegments = nextSegments;
         const hasAnyRemainingAudio = nextSegments.some((s) => Boolean(s && !s.audioOutdated && (s.audioUrl || s.audioPath || s.audioFile)));
         const anyAudioInvalidated = appliedMode === 'imported_full' || audioInvalidatedCount > 0 || voiceChangedCount > 0 || replacedCount > 0;
@@ -1134,6 +1149,10 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
       audioInvalidatedCount,
       segmentCount: persistedSegments.length,
       ...(appliedGenderCsvSummary || {}),
+      keepOriginalCount,
+      keepOriginalAutoMarkedCount,
+      mixedCueCount,
+      mixedCueIds,
     };
 
     return res.json({
@@ -1156,6 +1175,10 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
       voiceChangedCount,
       totalVoiceChanged: voiceChangedCount,
       audioInvalidatedCount,
+      keepOriginalCount,
+      keepOriginalAutoMarkedCount,
+      mixedCueCount,
+      mixedCueIds,
       results: persisted ? [epResult] : [],
       genderTagSummary,
       ...(appliedGenderCsvSummary ? { genderCsvSummary: appliedGenderCsvSummary } : {}),
@@ -1341,6 +1364,9 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
     let totalReplacedClips = 0;
     let totalVoiceChanged = 0;
     let totalAudioInvalidated = 0;
+    let totalKeepOriginalCount = 0;
+    let totalKeepOriginalAutoMarkedCount = 0;
+    let totalMixedCueCount = 0;
 
     await withSeriesMetadataLock(seriesId, () =>
       updateSeriesMetadata(seriesId, (freshSeries) => {
@@ -1373,8 +1399,15 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
               maleCount: csvApplied.maleCount,
               lowConfidenceCount: csvApplied.lowConfidenceCount,
               mixedCount: csvApplied.mixedCount,
+              keepOriginalCount: csvApplied.keepOriginalCount || 0,
+              keepOriginalAutoMarkedCount: csvApplied.keepOriginalAutoMarkedCount || 0,
+              mixedCueCount: csvApplied.mixedCueCount || 0,
             };
           }
+
+          const epKeepOriginalCount = nextSegments.filter((s) => s && s.keepOriginal === true).length;
+          const epKeepOriginalAutoMarkedCount = nextSegments.filter((s) => s && s.keepOriginal === true && s.keepOriginalAutoMarked === true).length;
+          const epMixedCueCount = Math.max(srtApplied.mixedCueCount || 0, epCsvSummary?.mixedCueCount || 0);
 
           const hasAnyRemainingAudio = nextSegments.some((s) => Boolean(s && !s.audioOutdated && (s.audioUrl || s.audioPath || s.audioFile)));
           const anyAudioInvalidated = srtApplied.mode === "imported_full" || epAudioInvalidated > 0 || epVoiceChanged > 0 || srtApplied.replacedCount > 0;
@@ -1411,6 +1444,9 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
           totalReplacedClips += srtApplied.replacedCount;
           totalVoiceChanged += epVoiceChanged;
           totalAudioInvalidated += epAudioInvalidated;
+          totalKeepOriginalCount += epKeepOriginalCount;
+          totalKeepOriginalAutoMarkedCount += epKeepOriginalAutoMarkedCount;
+          totalMixedCueCount += epMixedCueCount;
 
           results.push({
             episodeId: freshEp.id,
@@ -1424,6 +1460,9 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
             audioInvalidatedCount: epAudioInvalidated,
             segmentCount: nextSegments.length,
             ...(epCsvSummary || {}),
+            keepOriginalCount: epKeepOriginalCount,
+            keepOriginalAutoMarkedCount: epKeepOriginalAutoMarkedCount,
+            mixedCueCount: epMixedCueCount,
           });
         }
         return touched;
@@ -1469,6 +1508,9 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
       voiceChangedCount: totalVoiceChanged,
       totalVoiceChanged,
       audioInvalidatedCount: totalAudioInvalidated,
+      keepOriginalCount: totalKeepOriginalCount,
+      keepOriginalAutoMarkedCount: totalKeepOriginalAutoMarkedCount,
+      mixedCueCount: totalMixedCueCount,
       isKhmerDirect,
       genderTagSummary: totalGenderTagSummary,
       results,
@@ -1626,6 +1668,9 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
     let totalMale = 0;
     let totalLowConfidence = 0;
     let totalMixed = 0;
+    let totalKeepOriginalCount = 0;
+    let totalKeepOriginalAutoMarkedCount = 0;
+    let totalMixedCueCount = 0;
 
     await withSeriesMetadataLock(seriesId, () =>
       updateSeriesMetadata(seriesId, (freshSeries) => {
@@ -1639,6 +1684,7 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
           let workingSegments = Array.isArray(freshEp.scriptData?.segments) ? freshEp.scriptData.segments : [];
           let srtReplacedCount = 0;
           let srtAudioInvalidated = 0;
+          let srtMixedCueCount = 0;
 
           // If SRT content was provided in the same upload, replace Khmer text from SRT first
           const epSrtSegs = srtSegmentsByEpId.get(epKey);
@@ -1647,6 +1693,7 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
             workingSegments = srtApplied.segments;
             srtReplacedCount = srtApplied.replacedCount;
             srtAudioInvalidated = srtApplied.audioInvalidatedCount;
+            srtMixedCueCount = srtApplied.mixedCueCount || 0;
           }
 
           // When SRT already supplied Khmer text for this episode, let CSV apply voice/gender without clobbering SRT text
@@ -1676,6 +1723,11 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
 
           const epReplacedCount = srtReplacedCount + (applied.replacedCount || 0);
           const epAudioInvalidated = Math.max(srtAudioInvalidated, applied.audioInvalidatedCount || 0);
+          const epKeepOriginalCount = applied.segments.filter((s) => s && s.keepOriginal === true).length;
+          const epKeepOriginalAutoMarkedCount = applied.segments.filter((s) => s && s.keepOriginal === true && s.keepOriginalAutoMarked === true).length;
+          const epMixedCueCount = (Array.isArray(epSrtSegs) && epSrtSegs.length > 0)
+            ? srtMixedCueCount
+            : (applied.mixedCueCount || 0);
           const isFullImport = applied.mode === "imported_full";
           const hasAnyRemainingAudio = applied.segments.some((s) => Boolean(s && !s.audioOutdated && (s.audioUrl || s.audioPath || s.audioFile)));
 
@@ -1700,6 +1752,9 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
               maleCount: applied.maleCount,
               lowConfidenceCount: applied.lowConfidenceCount,
               mixedCount: applied.mixedCount,
+              keepOriginalCount: epKeepOriginalCount,
+              keepOriginalAutoMarkedCount: epKeepOriginalAutoMarkedCount,
+              mixedCueCount: epMixedCueCount,
               pronounHintCount: applied.segments.filter((s) => Boolean(s.addressee || s.relationshipType || s.pronounPair)).length,
             },
             updatedAt,
@@ -1733,6 +1788,9 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
           totalMale += applied.maleCount;
           totalLowConfidence += applied.lowConfidenceCount;
           totalMixed += applied.mixedCount;
+          totalKeepOriginalCount += epKeepOriginalCount;
+          totalKeepOriginalAutoMarkedCount += epKeepOriginalAutoMarkedCount;
+          totalMixedCueCount += epMixedCueCount;
 
           results.push({
             episodeId: freshEp.id,
@@ -1746,6 +1804,9 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
             femaleCount: applied.femaleCount,
             maleCount: applied.maleCount,
             lowConfidenceCount: applied.lowConfidenceCount,
+            keepOriginalCount: epKeepOriginalCount,
+            keepOriginalAutoMarkedCount: epKeepOriginalAutoMarkedCount,
+            mixedCueCount: epMixedCueCount,
           });
         }
         return touched;
@@ -1788,11 +1849,17 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
       totalVoiceChanged,
       voiceChangedCount: totalVoiceChanged,
       audioInvalidatedCount: totalAudioInvalidated,
+      keepOriginalCount: totalKeepOriginalCount,
+      keepOriginalAutoMarkedCount: totalKeepOriginalAutoMarkedCount,
+      mixedCueCount: totalMixedCueCount,
       genderCsvSummary: {
         femaleCount: totalFemale,
         maleCount: totalMale,
         lowConfidenceCount: totalLowConfidence,
         mixedCount: totalMixed,
+        keepOriginalCount: totalKeepOriginalCount,
+        keepOriginalAutoMarkedCount: totalKeepOriginalAutoMarkedCount,
+        mixedCueCount: totalMixedCueCount,
         pronounHintCount: parsedCsv.summary?.pronounHintCount || 0,
       },
       results,

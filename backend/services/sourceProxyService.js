@@ -238,6 +238,7 @@ async function transcode(job) {
     '-i', sourcePath,
     '-vf', "scale='if(gte(iw,ih),-2,480)':'if(gte(iw,ih),480,-2)'",
     '-c:v', 'libx264',
+    '-pix_fmt', 'yuv420p',
     '-threads:v', '2',
     '-preset', 'veryfast',
     '-crf', '27',

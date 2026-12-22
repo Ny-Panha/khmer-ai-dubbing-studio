@@ -52,7 +52,7 @@ export class SegmentAudioBlobCache {
     this.inflight = new Map(); // rawUrl -> { promise, controller }
     this.failedAt = new Map(); // rawUrl -> timestamp
     this.desiredQueue = []; // Array<{ url: string, priority: boolean }>
-    this.lastQueueConfig = { maxConcurrent: 1, onReady: null };
+    this.lastQueueConfig = { maxConcurrent: 1, strictConcurrency: false, onReady: null };
     this.abortGeneration = 0;
     this.destroyed = false;
   }
@@ -100,7 +100,7 @@ export class SegmentAudioBlobCache {
     }
   }
 
-  prefetch(rawUrl, { priority = false, maxConcurrent = 1 } = {}) {
+  prefetch(rawUrl, { priority = false, maxConcurrent = 1, strictConcurrency = false } = {}) {
     if (this.destroyed || !isPrefetchableMediaUrl(rawUrl)) return null;
     if (!this.fetchFn || !this.createObjectURLFn) return null;
 
@@ -117,7 +117,7 @@ export class SegmentAudioBlobCache {
     }
 
     const cap = Math.max(1, Number(maxConcurrent) || 1);
-    const limit = priority ? cap + 1 : cap;
+    const limit = priority && !strictConcurrency ? cap + 1 : cap;
     if (this.inflight.size >= limit) {
       return null;
     }
@@ -188,7 +188,7 @@ export class SegmentAudioBlobCache {
 
   _pumpQueue() {
     if (this.destroyed || this.desiredQueue.length === 0) return 0;
-    const { maxConcurrent = 1, onReady = null } = this.lastQueueConfig;
+    const { maxConcurrent = 1, strictConcurrency = false, onReady = null } = this.lastQueueConfig;
     const startGen = this.abortGeneration;
     let started = 0;
 
@@ -197,13 +197,13 @@ export class SegmentAudioBlobCache {
       const { url, priority, attempted } = item;
       if (attempted || this.entries.has(url) || this.inflight.has(url)) continue;
 
-      const limit = priority ? maxConcurrent + 1 : maxConcurrent;
+      const limit = priority && !strictConcurrency ? maxConcurrent + 1 : maxConcurrent;
       if (this.inflight.size >= limit) {
-        if (!priority) break;
+        if (!priority || strictConcurrency) break;
         continue;
       }
 
-      const promise = this.prefetch(url, { priority, maxConcurrent });
+      const promise = this.prefetch(url, { priority, maxConcurrent, strictConcurrency });
       if (!promise) continue;
       item.attempted = true;
       started += 1;
@@ -226,7 +226,7 @@ export class SegmentAudioBlobCache {
     return started;
   }
 
-  enqueueLookahead(urls = [], { maxConcurrent = 1, priorityCount = 1, onReady = null } = {}) {
+  enqueueLookahead(urls = [], { maxConcurrent = 1, priorityCount = 1, strictConcurrency = false, onReady = null } = {}) {
     if (this.destroyed || !Array.isArray(urls)) return 0;
     const seen = new Set();
     const queue = [];
@@ -240,6 +240,7 @@ export class SegmentAudioBlobCache {
     this.desiredQueue = queue;
     this.lastQueueConfig = {
       maxConcurrent: Math.max(1, Number(maxConcurrent) || 1),
+      strictConcurrency: Boolean(strictConcurrency),
       onReady,
     };
     return this._pumpQueue();
@@ -388,6 +389,7 @@ export function hasSegmentAudioReachedEnd({
   effectiveSegEnd = null,
   boundEnd = null,
   awaitingInitialSeek = false,
+  hasStartedPlayback = false,
 } = {}) {
   if (boundEnd !== null && effectiveSegEnd !== null && timelineNow >= effectiveSegEnd + 0.02) {
     return { ended: true, reason: 'timeline_bound' };
@@ -404,8 +406,9 @@ export function hasSegmentAudioReachedEnd({
     return { ended: true, reason: 'segment_limit' };
   }
   if (
-    pastClipHead &&
-    (audio.ended || (audio.duration > 0 && audio.currentTime >= audio.duration - 0.04))
+    (hasStartedPlayback && audio.ended) ||
+    (pastClipHead &&
+      (audio.ended || (audio.duration > 0 && audio.currentTime >= audio.duration - 0.04)))
   ) {
     return { ended: true, reason: 'audio_eof' };
   }

@@ -6,6 +6,10 @@ export const PROXY_AUDIO_FIELDS = [
   'rawAudioDurationSec', 'naturalAudioDuration', 'finalAudioDuration', 'duration', 'audioOffset',
   'audioTrimmed', 'userTrimmed', 'speed', 'appliedSpeed', 'audioFileSpeed', 'isMuted', 'muted',
   'trackRow', 'khmerText', 'deliveryType', 'audioEffect', 'effectConfig',
+  'skipTts', 'skipTTS', 'keepOriginal', 'ttsStatus', 'status',
+  'chineseText', 'originalChineseText', 'textZh', 'originalText', 'original', 'chinese', 'spokenAudioText',
+  'sourceStartSec', 'sourceEndSec', 'userAdded', 'manualTextOverridden', 'translationSource',
+  'isGap', 'kind', 'type',
 ];
 
 export const PROXY_EDIT_DEBOUNCE_MS = 2000;

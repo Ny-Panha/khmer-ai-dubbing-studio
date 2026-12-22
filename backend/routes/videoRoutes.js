@@ -193,14 +193,29 @@ router.post("/render-video", async (req, res) => {
     const effectiveBgVolume = bgVolume !== null ? Number(bgVolume) : Number(duckingVolume);
     const effectiveKhmerVolume = Number(khmerVolume) || 1.3;
 
-    // Map segments with resolved audio paths (strictly episode-scoped when rendering an episode)
+    // Map segments with resolved audio paths (strictly episode-scoped when rendering an episode).
+    // Prefer audioUrl first (matching Studio Timeline Play & Listen resolver), falling through
+    // to audioPath / audioFile / rawAudioPath / rawAudioFile if an earlier candidate is stale.
+    const scopeHint = isEpisode ? { seriesId: cleanSeries, episodeId: cleanEpisode } : undefined;
     const preparedSegments = segments.map((seg) => {
-      const audioCandidate = seg.audioPath || seg.audioFile || (seg.audioUrl ? path.basename(seg.audioUrl) : null);
-      let resolvedAudio = audioCandidate
-        ? resolveMediaFile(audioCandidate, isEpisode ? { seriesId: cleanSeries, episodeId: cleanEpisode } : undefined)
-        : null;
-      if (resolvedAudio && isEpisode && !isSafeUploadPath(resolvedAudio, audioDir)) {
-        resolvedAudio = null;
+      const rawCandidates = [
+        seg.audioUrl,
+        seg.audioPath,
+        seg.audioFile,
+        seg.rawAudioPath,
+        seg.rawAudioFile,
+      ].filter(Boolean);
+      let resolvedAudio = null;
+      for (const cand of rawCandidates) {
+        const cleanCand = typeof cand === "string" ? cand.split("?")[0] : cand;
+        let hit = resolveMediaFile(cleanCand, scopeHint);
+        if (!hit && typeof cleanCand === "string" && (cleanCand.includes("/") || cleanCand.includes("\\"))) {
+          hit = resolveMediaFile(path.basename(cleanCand), scopeHint);
+        }
+        if (hit && fs.existsSync(hit) && (!isEpisode || isSafeUploadPath(hit, audioDir))) {
+          resolvedAudio = hit;
+          break;
+        }
       }
       return {
         ...seg,
@@ -498,7 +513,8 @@ router.post("/render-video", async (req, res) => {
       !effectiveYoutubeTransform.youtubeSafeAudio && (hasPreSeparatedBgm || enableDemucs)
     );
     const inferredExportCleanBgmMode = (
-      hasPreSeparatedBgm && String(resolvedEpBgmPath || "").toLowerCase().includes("selective_clean_bgm.wav")
+      hasPreSeparatedBgm &&
+      path.basename(String(resolvedEpBgmPath || "")).toLowerCase() === "selective_clean_bgm.wav"
     )
       ? "smart"
       : "full";

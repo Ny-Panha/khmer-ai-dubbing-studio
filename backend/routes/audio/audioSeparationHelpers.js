@@ -7,6 +7,8 @@ const {
 } = require("../../utils/pathUtils");
 const {
   extractSelectiveDialogueIntervals,
+  extractProtectedNonSpeechIntervals,
+  normalizeProtectedIntervals,
   normalizeCleanBgmMode,
 } = require("../../services/selectiveCleanBgmService");
 const { parseTimeToSec } = require("../../services/ffmpegService");
@@ -99,7 +101,7 @@ function getEpisodeCleanBgmMode(seriesId, episodeId, separationPreset = null) {
   }
 }
 
-function getEpisodeSubtitleSpeechIntervals(seriesId, episodeId) {
+function loadEpisodeRecord(seriesId, episodeId) {
   if (!seriesId || !episodeId) return null;
   const cleanSeries = sanitizeProjectName(seriesId);
   const cleanEpisode = sanitizeEpisodeId(episodeId);
@@ -119,19 +121,60 @@ function getEpisodeSubtitleSpeechIntervals(seriesId, episodeId) {
         const seriesManifest = JSON.parse(fs.readFileSync(seriesMetaPath, "utf8"));
         episode = (seriesManifest?.episodes || []).find(
           (item) => sanitizeEpisodeId(item.id) === cleanEpisode || String(item.id) === String(episodeId)
-        );
+        ) || null;
       }
     } catch (_err) {
       episode = null;
     }
   }
-  const savedIntervals = episode?.subtitleIntervals || episode?.scriptData?.subtitleIntervals;
-  if (Array.isArray(savedIntervals)) return normalizeSubtitleSpeechIntervals(savedIntervals);
+  return episode;
+}
 
+function getEpisodeSelectiveIntervalData(seriesId, episodeId) {
+  const empty = {
+    hasSegments: false,
+    speechIntervals: null,
+    protectedIntervals: [],
+    mixedCueCount: 0,
+    mixedSplitCount: 0,
+    mixedUnSplitCount: 0,
+  };
+  const episode = loadEpisodeRecord(seriesId, episodeId);
+  if (!episode) return empty;
+
+  // ALWAYS derive intervals from scriptData.segments when present so stale precomputed
+  // episode.subtitleIntervals cannot bypass non-speech / keepOriginal / mixed-cue filtering.
   const segments = episode?.scriptData?.segments;
-  if (!Array.isArray(segments)) return null;
-  const intervals = segments.map(extractIntervalFromSegment).filter(Boolean);
-  return intervals.length > 0 ? normalizeSubtitleSpeechIntervals(intervals) : null;
+  if (Array.isArray(segments)) {
+    const extracted = extractProtectedNonSpeechIntervals(segments);
+    const speechIntervals = extracted.dialogueSegmentsInfo.length > 0
+      ? normalizeSubtitleSpeechIntervals(extracted.dialogueSegmentsInfo)
+      : [];
+    return {
+      hasSegments: true,
+      speechIntervals,
+      protectedIntervals: normalizeProtectedIntervals(extracted.protectedIntervals),
+      mixedCueCount: extracted.mixedCueCount || 0,
+      mixedSplitCount: extracted.mixedSplitCount || 0,
+      mixedUnSplitCount: extracted.mixedUnSplitCount || 0,
+    };
+  }
+
+  const savedIntervals = episode?.subtitleIntervals || episode?.scriptData?.subtitleIntervals;
+  if (Array.isArray(savedIntervals)) {
+    return {
+      ...empty,
+      speechIntervals: normalizeSubtitleSpeechIntervals(savedIntervals),
+    };
+  }
+  return empty;
+}
+
+function getEpisodeSubtitleSpeechIntervals(seriesId, episodeId) {
+  const data = getEpisodeSelectiveIntervalData(seriesId, episodeId);
+  if (data.speechIntervals === null) return null;
+  if (data.hasSegments && data.speechIntervals.length === 0) return [];
+  return data.speechIntervals;
 }
 
 function episodeMatchesVideoRef(ep, rawVideoRef, episodeId = null) {
@@ -201,6 +244,21 @@ async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, no
   const intervalCount = Number.isFinite(Number(extra.intervalCount ?? sepRes?.intervalCount))
     ? Number(extra.intervalCount ?? sepRes?.intervalCount)
     : null;
+  const protectedIntervalCount = Number.isFinite(Number(extra.protectedIntervalCount ?? sepRes?.protectedIntervalCount))
+    ? Number(extra.protectedIntervalCount ?? sepRes?.protectedIntervalCount)
+    : null;
+  const protectedDurationSec = Number.isFinite(Number(extra.protectedDurationSec ?? sepRes?.protectedDurationSec))
+    ? Number(extra.protectedDurationSec ?? sepRes?.protectedDurationSec)
+    : null;
+  const mixedCueCount = Number.isFinite(Number(extra.mixedCueCount ?? sepRes?.mixedCueCount))
+    ? Number(extra.mixedCueCount ?? sepRes?.mixedCueCount)
+    : null;
+  const mixedSplitCount = Number.isFinite(Number(extra.mixedSplitCount ?? sepRes?.mixedSplitCount))
+    ? Number(extra.mixedSplitCount ?? sepRes?.mixedSplitCount)
+    : null;
+  const mixedUnSplitCount = Number.isFinite(Number(extra.mixedUnSplitCount ?? sepRes?.mixedUnSplitCount))
+    ? Number(extra.mixedUnSplitCount ?? sepRes?.mixedUnSplitCount)
+    : null;
   const hasPureFullStem = extra.hasPureFullStem !== undefined
     ? Boolean(extra.hasPureFullStem)
     : (sepRes?.hasPureFullStem !== undefined ? Boolean(sepRes.hasPureFullStem) : undefined);
@@ -228,6 +286,11 @@ async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, no
         ...(isLegacyStem !== undefined ? { isLegacyStem } : {}),
         ...(legacyStemWarning ? { legacyStemWarning } : {}),
         ...(intervalCount !== null ? { selectiveIntervalCount: intervalCount } : {}),
+        ...(protectedIntervalCount !== null ? { protectedIntervalCount } : {}),
+        ...(protectedDurationSec !== null ? { protectedDurationSec } : {}),
+        ...(mixedCueCount !== null ? { mixedCueCount } : {}),
+        ...(mixedSplitCount !== null ? { mixedSplitCount } : {}),
+        ...(mixedUnSplitCount !== null ? { mixedUnSplitCount } : {}),
         updatedAt: Date.now(),
       };
       targetEp.bgmAudioUrl = noVocalsUrl;
@@ -252,6 +315,7 @@ async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, no
 module.exports = {
   parseSubtitleIntervalTime,
   normalizeSubtitleSpeechIntervals,
+  getEpisodeSelectiveIntervalData,
   getEpisodeSubtitleSpeechIntervals,
   getEpisodeCleanBgmMode,
   searchSeriesVideoFallback,

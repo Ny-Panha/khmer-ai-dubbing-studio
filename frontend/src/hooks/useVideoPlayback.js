@@ -2,6 +2,14 @@ import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { mapTimelineToSourceTime, mapSourceToTimelineTime, resolveForwardPlaybackTransition } from '../utils/timelineUtils';
 import { isAdClip } from '../utils/timelineOps';
 import { getSharedAudioContext } from '../utils/webAudioScheduler';
+import {
+  classifyVideoStall,
+  computeForwardRecoveryTarget,
+  isRealEpisodeEnd,
+  recordMonotonicViolation,
+  recordStallRecovery,
+  updateStudioPlaybackDebug,
+} from '../utils/playbackEngineUtils';
 
 // Buffering is a normal media state, not a reason to move the playhead.
 // Only retry an explicitly pending seek after a prolonged lack of progress.
@@ -21,10 +29,31 @@ export function useVideoPlayback({
   selectedVideo,
   episodeKey = null,
   onEpisodeEnded = null,
+  onInternalSeek = null,
 }) {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const [isPlaying, setIsPlaying] = useState(false);
+  const [isPlaying, setIsPlayingState] = useState(false);
+  const isPlayingRef = useRef(false);
+  isPlayingRef.current = isPlaying;
+  const videoClipsRef = useRef(videoClips);
+  videoClipsRef.current = videoClips;
+  const renderedVideoRef = useRef(renderedVideo);
+  renderedVideoRef.current = renderedVideo;
+  const durationRef = useRef(duration);
+  durationRef.current = duration;
+  const isInternalSrcSwapRef = useRef(false);
+  const uncommittedSeekTimeRef = useRef(null);
+  const seekEpochRef = useRef(0);
+  const isVideoStalledRef = useRef(false);
+  const decodedFramesRef = useRef(0);
+  const lastStallEventReasonRef = useRef(null);
+  const beginSourceSwitch = useCallback(() => {
+    isInternalSrcSwapRef.current = true;
+  }, []);
+  const endSourceSwitch = useCallback(() => {
+    isInternalSrcSwapRef.current = false;
+  }, []);
   const [playbackRate, setPlaybackRateState] = useState(() => {
     try {
       const saved = Number(localStorage.getItem('kads_player_playback_rate'));
@@ -61,6 +90,28 @@ export function useVideoPlayback({
   if (!isPlaying && Number.isFinite(currentTime)) {
     lastMappedTimelineTimeRef.current = currentTime;
   }
+  if (!isPlaying && Number.isFinite(uncommittedSeekTimeRef.current)) {
+    currentTimeRef.current = uncommittedSeekTimeRef.current;
+    lastMappedTimelineTimeRef.current = uncommittedSeekTimeRef.current;
+  }
+  const setIsPlaying = useCallback((nextVal) => {
+    const resolved = typeof nextVal === 'function' ? nextVal(isPlayingRef.current) : Boolean(nextVal);
+    if (!resolved && isPlayingRef.current && !isInternalSrcSwapRef.current) {
+      isVideoStalledRef.current = false;
+      const liveT = Number.isFinite(uncommittedSeekTimeRef.current)
+        ? uncommittedSeekTimeRef.current
+        : currentTimeRef.current;
+      if (Number.isFinite(liveT)) {
+        setCurrentTime(parseFloat(liveT.toFixed(2)));
+      }
+    }
+    isPlayingRef.current = resolved;
+    setIsPlayingState(resolved);
+    updateStudioPlaybackDebug({
+      isPlaying: resolved,
+      isVideoStalled: resolved ? isVideoStalledRef.current : false,
+    });
+  }, []);
   const hasSeekedRef = useRef(false);
   const intendedPlayingRef = useRef(false);
   const pendingSeekTargetRef = useRef(null);
@@ -77,6 +128,8 @@ export function useVideoPlayback({
   const endDispatchedForKeyRef = useRef(null);
   const onEpisodeEndedRef = useRef(onEpisodeEnded);
   onEpisodeEndedRef.current = onEpisodeEnded;
+  const onInternalSeekRef = useRef(onInternalSeek);
+  onInternalSeekRef.current = onInternalSeek;
 
   const armAutoPlayNextEpisode = useCallback(() => {
     pendingAutoPlayEpisodeRef.current = true;
@@ -92,7 +145,13 @@ export function useVideoPlayback({
     hasSeekedRef.current = false;
     pendingSeekTargetRef.current = null;
     nextSeekTargetRef.current = null;
+    uncommittedSeekTimeRef.current = null;
     isSeekInFlightRef.current = false;
+    isInternalSrcSwapRef.current = false;
+    isVideoStalledRef.current = false;
+    lastStallEventReasonRef.current = null;
+    decodedFramesRef.current = 0;
+    seekEpochRef.current += 1;
     lastMappedTimelineTimeRef.current = 0;
     activeClipIdxRef.current = 0;
     stallRecoveryCountRef.current = 0;
@@ -102,7 +161,14 @@ export function useVideoPlayback({
     if (v && !v.paused) {
       try { v.pause(); } catch (_) {}
     }
-    setIsPlaying(false);
+    isPlayingRef.current = false;
+    setIsPlayingState(false);
+    updateStudioPlaybackDebug({
+      isPlaying: false,
+      isVideoStalled: false,
+      seekEpoch: seekEpochRef.current,
+      decodedFrames: 0,
+    });
     if (pendingAutoPlayEpisodeRef.current) {
       currentTimeRef.current = 0;
       setCurrentTime(0);
@@ -152,7 +218,11 @@ export function useVideoPlayback({
           }
           currentTimeRef.current = 0;
           lastMappedTimelineTimeRef.current = 0;
+          uncommittedSeekTimeRef.current = null;
+          isVideoStalledRef.current = false;
+          seekEpochRef.current += 1;
           setCurrentTime(0);
+          onInternalSeekRef.current?.(0, seekEpochRef.current);
           if (Math.abs((v.currentTime || 0) - startSrc) > 0.08) {
             hasSeekedRef.current = true;
             try { v.currentTime = startSrc; } catch (_) {}
@@ -182,7 +252,7 @@ export function useVideoPlayback({
           // If a per-episode playhead time was restored while paused before metadata loaded,
           // cue the <video> frame directly to that restored timestamp without auto-playing.
           const desiredTlTime = Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : 0;
-          if (!isPlaying && desiredTlTime > 0.05) {
+          if (!isPlaying && !isInternalSrcSwapRef.current && desiredTlTime > 0.05) {
             let targetSrc = Math.min(dur, desiredTlTime);
             if (!renderedVideo && Array.isArray(videoClips) && videoClips.length > 0) {
               const mapping = mapTimelineToSourceTime(desiredTlTime, videoClips);
@@ -221,7 +291,14 @@ export function useVideoPlayback({
                 },
               ];
             }
-            if (prevClips.length === 1 && (!prevClips[0].end || prevClips[0].end <= 0.1 || Math.abs(prevClips[0].end - dur) > 1.0)) {
+            if (
+              prevClips.length === 1 &&
+              !prevClips[0].userTrimmed &&
+              !prevClips[0].audioTrimmed &&
+              !prevClips[0].isGap &&
+              prevClips[0].name !== 'Gap' &&
+              (!prevClips[0].end || prevClips[0].end <= 0.1 || Math.abs(prevClips[0].end - dur) > 1.0)
+            ) {
               return [
                 { 
                   ...prevClips[0],
@@ -276,8 +353,17 @@ export function useVideoPlayback({
       return;
     }
 
-    // Check if HTML5 video has reached the physical end of file
-    if (v.ended || (realDur > 0 && currentMediaTime >= realDur - 0.15)) {
+    // Check if HTML5 video has reached the physical end of file (guard against premature ended events)
+    const reachedRealEnd = Boolean(
+      (v.ended && isRealEpisodeEnd({
+        currentTime: currentMediaTime,
+        duration: realDur,
+        timelineTime: currentTimeRef.current,
+        timelineDuration,
+      })) ||
+      (realDur > 0 && currentMediaTime >= realDur - 0.15)
+    );
+    if (reachedRealEnd) {
       finishPlaybackAtEnd(duration > 0 ? duration : realDur);
       return;
     }
@@ -369,6 +455,16 @@ export function useVideoPlayback({
       // Monotonic guarantee: While isPlaying and user has not seeked, mapped timeline time must never decrease
       if (isPlaying && !hasSeekedRef.current && lastMappedTimelineTimeRef.current !== null && Number.isFinite(lastMappedTimelineTimeRef.current)) {
         if (tlTime < lastMappedTimelineTimeRef.current) {
+          if (lastMappedTimelineTimeRef.current - tlTime > 0.05) {
+            recordMonotonicViolation({
+              prevTime: lastMappedTimelineTimeRef.current,
+              nextTime: tlTime,
+              deltaSec: Number((tlTime - lastMappedTimelineTimeRef.current).toFixed(4)),
+              source: 'useVideoPlayback.handleTimeUpdate',
+              videoCurrentTime: srcNow,
+              seekEpoch: seekEpochRef.current,
+            });
+          }
           tlTime = lastMappedTimelineTimeRef.current;
         }
       }
@@ -422,6 +518,7 @@ export function useVideoPlayback({
               lastTransitionSeekMsRef.current = seekNowMs;
               activeClipIdxRef.current = trans.nextClipIdx >= 0 ? trans.nextClipIdx : nextClipIdx;
               hasSeekedRef.current = true;
+              nextSeekTargetRef.current = null;
               pendingSeekTargetRef.current = nextSrcStart;
               pendingSeekStartedMsRef.current = seekNowMs;
               v.currentTime = nextSrcStart;
@@ -457,7 +554,7 @@ export function useVideoPlayback({
       }
     }
 
-    if (v.paused && isPlaying && !v.seeking) {
+    if (v.paused && isPlaying && !v.seeking && !isInternalSrcSwapRef.current) {
       intendedPlayingRef.current = false;
       setIsPlaying(false);
     }
@@ -477,6 +574,11 @@ export function useVideoPlayback({
 
     const onVideoFrame = (now, metadata) => {
       if (!isActive) return;
+      if (typeof metadata?.presentedFrames === 'number' && Number.isFinite(metadata.presentedFrames)) {
+        decodedFramesRef.current = Math.max(decodedFramesRef.current, metadata.presentedFrames);
+      } else {
+        decodedFramesRef.current += 1;
+      }
       handleTimeUpdateRef.current?.(metadata?.mediaTime);
       if (v && typeof v.requestVideoFrameCallback === 'function') {
         frameCallbackId = v.requestVideoFrameCallback(onVideoFrame);
@@ -526,14 +628,49 @@ export function useVideoPlayback({
   }, [videoClips, isPlaying]);
 
   // A normal buffer underrun must be allowed to refill without a new seek.
-  // A genuinely hung explicit seek gets one retry at the same target.
+  // A genuinely hung explicit seek gets one retry at the same target; sustained stalls or
+  // decoded-frame freezes get at most one forward-safe recovery per stall episode.
   useEffect(() => {
-    if (renderedVideo?.isProxyPreview) return undefined;
     const v = videoRef?.current;
     if (!v) return undefined;
 
+    const readDecodedFrames = () => {
+      try {
+        if (typeof v.getVideoPlaybackQuality === 'function') {
+          const q = v.getVideoPlaybackQuality();
+          if (q && typeof q.totalVideoFrames === 'number' && Number.isFinite(q.totalVideoFrames) && q.totalVideoFrames > 0) {
+            return q.totalVideoFrames;
+          }
+        }
+      } catch (_) {}
+      return decodedFramesRef.current > 0 ? decodedFramesRef.current : null;
+    };
+
     let lastHealthyTime = Number.isFinite(v.currentTime) ? v.currentTime : 0;
     let stuckSinceMs = performance.now();
+    let lastDecodedFrames = readDecodedFrames();
+    let lastFrameProgressMs = stuckSinceMs;
+    let timeAtLastDecodedFrame = lastHealthyTime;
+    let activeStallRecoveryAttempts = 0;
+
+    const onWaiting = () => {
+      if (!v.paused && !v.ended) {
+        lastStallEventReasonRef.current = 'waiting';
+      }
+    };
+    const onStalled = () => {
+      if (!v.paused && !v.ended) {
+        lastStallEventReasonRef.current = 'stalled';
+      }
+    };
+    const onMediaError = () => {
+      lastStallEventReasonRef.current = 'error';
+    };
+    const onPlaying = () => {
+      lastStallEventReasonRef.current = null;
+      isVideoStalledRef.current = false;
+      updateStudioPlaybackDebug({ isVideoStalled: false });
+    };
 
     const onClearSeek = () => {
       if (v.seeking) return;
@@ -543,18 +680,23 @@ export function useVideoPlayback({
       stuckSinceMs = performance.now();
       stallRecoveryCountRef.current = 0;
       pausedRecoveryCountRef.current = 0;
-      if (intendedPlayingRef.current && v.paused && !v.ended) {
+      if (intendedPlayingRef.current && v.paused && !v.ended && !isInternalSrcSwapRef.current) {
         v.play().then(() => setIsPlaying(true)).catch(() => {});
       }
     };
 
     v.addEventListener('seeked', onClearSeek);
     v.addEventListener('canplay', onClearSeek);
+    v.addEventListener('waiting', onWaiting);
+    v.addEventListener('stalled', onStalled);
+    v.addEventListener('error', onMediaError);
+    v.addEventListener('playing', onPlaying);
 
     const timer = window.setInterval(() => {
-      if (v.ended) return;
+      if (v.ended || isInternalSrcSwapRef.current) return;
       const curT = Number.isFinite(v.currentTime) ? v.currentTime : 0;
       const nowMs = performance.now();
+      const framesNow = readDecodedFrames();
 
       // When paused: video is stationary.
       // Do NEVER mutate v.currentTime via watchdog timers while paused,
@@ -563,10 +705,21 @@ export function useVideoPlayback({
       if (v.paused) {
         lastHealthyTime = curT;
         stuckSinceMs = nowMs;
+        lastDecodedFrames = framesNow;
+        lastFrameProgressMs = nowMs;
+        timeAtLastDecodedFrame = curT;
         stallRecoveryCountRef.current = 0;
         pausedSeekingSinceMsRef.current = 0;
         pausedRecoveryCountRef.current = 0;
+        activeStallRecoveryAttempts = 0;
+        isVideoStalledRef.current = false;
         return;
+      }
+
+      if (framesNow !== null && (lastDecodedFrames === null || framesNow > lastDecodedFrames)) {
+        lastDecodedFrames = framesNow;
+        lastFrameProgressMs = nowMs;
+        timeAtLastDecodedFrame = curT;
       }
 
       // Only reset stall counters when playback actually advances while readyState >= 3 and not seeking
@@ -576,15 +729,41 @@ export function useVideoPlayback({
         stallRecoveryCountRef.current = 0;
         pausedRecoveryCountRef.current = 0;
         pendingSeekTargetRef.current = null;
-        return;
+        const framesStillProgressing = framesNow === null || lastDecodedFrames === null || (nowMs - lastFrameProgressMs) < 1500;
+        if (framesStillProgressing) {
+          activeStallRecoveryAttempts = 0;
+          lastStallEventReasonRef.current = null;
+          isVideoStalledRef.current = false;
+        }
       }
 
-      if (shouldRecoverHungSeek(v, pendingSeekTargetRef.current, nowMs - stuckSinceMs, stallRecoveryCountRef.current)) {
+      const pendingSeekElapsedMs = pendingSeekStartedMsRef.current > 0
+        ? (nowMs - pendingSeekStartedMsRef.current)
+        : (nowMs - stuckSinceMs);
+
+      if (shouldRecoverHungSeek(v, pendingSeekTargetRef.current, pendingSeekElapsedMs, stallRecoveryCountRef.current)) {
         stallRecoveryCountRef.current += 1;
         stuckSinceMs = nowMs;
         const maxDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : (duration || curT + 1);
         const unfreezeTarget = Math.max(0, Math.min(maxDur, pendingSeekTargetRef.current));
+        console.warn('[VideoStallRecovery]', {
+          reason: 'hung-seek',
+          fromTime: Number(curT.toFixed(3)),
+          targetTime: Number(unfreezeTarget.toFixed(3)),
+          elapsedMs: Math.round(pendingSeekElapsedMs),
+          readyState: v.readyState,
+        });
+        recordStallRecovery({
+          reason: 'hung-seek',
+          fromTime: Number(curT.toFixed(3)),
+          targetTime: Number(unfreezeTarget.toFixed(3)),
+          elapsedMs: Math.round(pendingSeekElapsedMs),
+          readyState: v.readyState,
+          decodedFrames: framesNow ?? 0,
+          attempt: stallRecoveryCountRef.current,
+        });
         hasSeekedRef.current = true;
+        nextSeekTargetRef.current = null;
         pendingSeekTargetRef.current = unfreezeTarget;
         pendingSeekStartedMsRef.current = nowMs;
         try {
@@ -598,6 +777,109 @@ export function useVideoPlayback({
             }).catch(() => {});
           }
         } catch (_) {}
+        return;
+      }
+
+      const stuckElapsedMs = nowMs - stuckSinceMs;
+      // Normal range buffering must never be aborted before >= 3500ms
+      const stallRecoverMs = stuckElapsedMs >= 3500 ? 3500 : 3500;
+      const stallResult = classifyVideoStall({
+        isPlaying: true,
+        paused: v.paused,
+        ended: v.ended,
+        seeking: v.seeking,
+        hasError: Boolean(v.error),
+        readyState: v.readyState,
+        currentTime: curT,
+        lastHealthyTime,
+        stuckElapsedMs,
+        decodedFrames: framesNow,
+        lastDecodedFrames,
+        lastFrameProgressMs,
+        timeAtLastDecodedFrame,
+        nowMs,
+        lastStallEventReason: lastStallEventReasonRef.current,
+        attempts: activeStallRecoveryAttempts,
+        stallRecoverMs,
+      });
+
+      isVideoStalledRef.current = stallResult.isStalled;
+      updateStudioPlaybackDebug({
+        isVideoStalled: stallResult.isStalled,
+        decodedFrames: framesNow ?? 0,
+        readyState: v.readyState,
+        videoCurrentTime: Number(curT.toFixed(3)),
+      });
+
+      if (stallResult.shouldRecover) {
+        const maxDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : (durationRef.current || curT + 1);
+        let mappedPlayheadSrc = curT;
+        const liveTl = Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : curT;
+        const curClips = videoClipsRef.current;
+        if (!renderedVideoRef.current && Array.isArray(curClips) && curClips.length > 0) {
+          const m = mapTimelineToSourceTime(liveTl, curClips);
+          if (m.inClip && Number.isFinite(m.sourceTime)) {
+            mappedPlayheadSrc = m.sourceTime;
+          }
+        } else {
+          mappedPlayheadSrc = liveTl;
+        }
+        const recoveryTarget = computeForwardRecoveryTarget({
+          currentTime: curT,
+          playheadTime: mappedPlayheadSrc,
+          lastHealthyTime,
+          duration: maxDur,
+          nudgeSec: 0.05,
+        });
+        if (recoveryTarget !== null) {
+          activeStallRecoveryAttempts += 1;
+          stallRecoveryCountRef.current += 1;
+          stuckSinceMs = nowMs;
+          lastFrameProgressMs = nowMs;
+          timeAtLastDecodedFrame = recoveryTarget;
+          console.warn('[VideoStallRecovery]', {
+            reason: stallResult.reason,
+            fromTime: Number(curT.toFixed(3)),
+            targetTime: recoveryTarget,
+            stuckElapsedMs: Math.round(stuckElapsedMs),
+            readyState: v.readyState,
+            decodedFrames: framesNow ?? 0,
+          });
+          recordStallRecovery({
+            reason: stallResult.reason,
+            fromTime: Number(curT.toFixed(3)),
+            targetTime: recoveryTarget,
+            stuckElapsedMs: Math.round(stuckElapsedMs),
+            readyState: v.readyState,
+            decodedFrames: framesNow ?? 0,
+            attempt: activeStallRecoveryAttempts,
+          });
+          nextSeekTargetRef.current = null;
+          hasSeekedRef.current = true;
+          pendingSeekTargetRef.current = recoveryTarget;
+          pendingSeekStartedMsRef.current = nowMs;
+          if (v.error) {
+            const onReloadMeta = () => {
+              v.removeEventListener('loadedmetadata', onReloadMeta);
+              try { v.currentTime = recoveryTarget; } catch (_) {}
+              if (intendedPlayingRef.current) {
+                try { v.play().catch(() => {}); } catch (_) {}
+              }
+            };
+            v.addEventListener('loadedmetadata', onReloadMeta, { once: true });
+            try { v.load(); } catch (_) {}
+          } else {
+            try { v.currentTime = recoveryTarget; } catch (_) {}
+            try {
+              const p = v.play();
+              if (p && typeof p.then === 'function') {
+                p.then(() => {
+                  if (intendedPlayingRef.current) setIsPlaying(true);
+                }).catch(() => {});
+              }
+            } catch (_) {}
+          }
+        }
       }
     }, 250);
 
@@ -605,8 +887,12 @@ export function useVideoPlayback({
       window.clearInterval(timer);
       v.removeEventListener('seeked', onClearSeek);
       v.removeEventListener('canplay', onClearSeek);
+      v.removeEventListener('waiting', onWaiting);
+      v.removeEventListener('stalled', onStalled);
+      v.removeEventListener('error', onMediaError);
+      v.removeEventListener('playing', onPlaying);
     };
-  }, [isPlaying, playRequestTick, duration, videoRef, renderedVideo?.isProxyPreview]);
+  }, [isPlaying, playRequestTick, duration, videoRef, setIsPlaying]);
 
   // Bi-directional synchronization between native HTML5 <video> events and React state
   useEffect(() => {
@@ -614,18 +900,27 @@ export function useVideoPlayback({
     if (!v) return undefined;
 
     const onNativePlay = () => {
+      nextSeekTargetRef.current = null;
+      isSeekInFlightRef.current = false;
+      uncommittedSeekTimeRef.current = null;
+      isVideoStalledRef.current = false;
+      lastStallEventReasonRef.current = null;
       intendedPlayingRef.current = true;
       setIsPlaying(true);
     };
 
     const onNativePause = () => {
-      if (v.seeking) return;
+      if (v.seeking || isInternalSrcSwapRef.current) return;
       intendedPlayingRef.current = false;
-      setIsPlaying(false);
+      nextSeekTargetRef.current = null;
+      isSeekInFlightRef.current = false;
+      uncommittedSeekTimeRef.current = null;
+      isVideoStalledRef.current = false;
       const rawNow = Number.isFinite(v.currentTime) ? v.currentTime : currentTimeRef.current;
       let exactTl = rawNow;
-      if (!renderedVideo && Array.isArray(videoClips) && videoClips.length > 0) {
-        const mapped = mapSourceToTimelineTime(rawNow, videoClips, activeClipIdxRef.current);
+      const latestClips = videoClipsRef.current;
+      if (!renderedVideoRef.current && Array.isArray(latestClips) && latestClips.length > 0) {
+        const mapped = mapSourceToTimelineTime(rawNow, latestClips, activeClipIdxRef.current);
         if (typeof mapped === 'number' && Number.isFinite(mapped)) {
           exactTl = Math.max(lastMappedTimelineTimeRef.current || 0, mapped);
         }
@@ -636,6 +931,7 @@ export function useVideoPlayback({
         lastMappedTimelineTimeRef.current = rounded;
         setCurrentTime(rounded);
       }
+      setIsPlaying(false);
     };
 
     let drainSeekRafId = null;
@@ -687,22 +983,34 @@ export function useVideoPlayback({
       v.removeEventListener('pause', onNativePause);
       v.removeEventListener('seeked', drainNextSeek);
     };
-  }, [videoRef, selectedVideo?.videoUrl, renderedVideo, episodeKey, playRequestTick]);
+  }, [videoRef, selectedVideo?.videoUrl, renderedVideo, episodeKey, playRequestTick, setIsPlaying]);
 
   const handleSeek = useCallback((time, options = {}) => {
     const { skipStateCommit = false } = options || {};
     hasSeekedRef.current = true;
+    seekEpochRef.current += 1;
     stallRecoveryCountRef.current = 0;
+    isVideoStalledRef.current = false;
+    lastStallEventReasonRef.current = null;
     activeClipIdxRef.current = 0;
     const rawTime = typeof time === 'number' && Number.isFinite(time) ? time : 0;
     const realDur = videoRef?.current?.duration || 0;
     const totalDur = timelineDuration > 0 ? timelineDuration : (duration > 0 ? duration : realDur);
     const clampedTime = Math.max(0, totalDur > 0 ? Math.min(totalDur, rawTime) : rawTime);
     if (!skipStateCommit) {
+      uncommittedSeekTimeRef.current = null;
       setCurrentTime(clampedTime);
+    } else {
+      uncommittedSeekTimeRef.current = clampedTime;
     }
     currentTimeRef.current = clampedTime;
     lastMappedTimelineTimeRef.current = clampedTime;
+    onInternalSeekRef.current?.(clampedTime, seekEpochRef.current);
+    updateStudioPlaybackDebug({
+      playheadTime: Number(clampedTime.toFixed(3)),
+      seekEpoch: seekEpochRef.current,
+      isVideoStalled: false,
+    });
 
     if (videoRef?.current) {
       let targetTime = clampedTime;
@@ -782,11 +1090,17 @@ export function useVideoPlayback({
       // Play target priority:
       // 1. If a seek target is already queued in nextSeekTargetRef, play from it.
       // 2. Otherwise, map the current timeline currentTime to video source time.
+      if (Number.isFinite(uncommittedSeekTimeRef.current)) {
+        currentTimeRef.current = uncommittedSeekTimeRef.current;
+        uncommittedSeekTimeRef.current = null;
+      }
       const curTimeVal = Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : 0;
       let playTarget = null;
       if (nextSeekTargetRef.current !== null) {
         playTarget = nextSeekTargetRef.current;
         nextSeekTargetRef.current = null;
+      } else if (renderedVideo) {
+        playTarget = curTimeVal;
       } else if (!renderedVideo && videoClips && videoClips.length > 0) {
         const safeNow = curTimeVal;
         const mapping = mapTimelineToSourceTime(safeNow, videoClips);
@@ -809,16 +1123,19 @@ export function useVideoPlayback({
       );
 
       if (v.ended || (totalDur > 0 && curTimeVal >= totalDur - 0.2)) {
+        endDispatchedForKeyRef.current = null;
         handleSeek(0);
-      } else if (!alreadySeekingToTarget && playTarget !== null && (isHungExistingSeek || Math.abs((v.currentTime || 0) - playTarget) > 0.04)) {
-        hasSeekedRef.current = true;
-        const nudgeTarget = isHungExistingSeek ? Math.min(totalDur || playTarget + 1, playTarget + 0.005) : playTarget;
-        pendingSeekTargetRef.current = nudgeTarget;
-        pendingSeekStartedMsRef.current = performance.now();
-        isSeekInFlightRef.current = true;
-        try { v.currentTime = nudgeTarget; } catch (_) {}
+      } else {
+        if (!alreadySeekingToTarget && playTarget !== null && (isHungExistingSeek || Math.abs((v.currentTime || 0) - playTarget) > 0.12)) {
+          hasSeekedRef.current = true;
+          const nudgeTarget = isHungExistingSeek ? Math.min(totalDur || playTarget + 1, playTarget + 0.005) : playTarget;
+          pendingSeekTargetRef.current = nudgeTarget;
+          pendingSeekStartedMsRef.current = performance.now();
+          isSeekInFlightRef.current = true;
+          try { v.currentTime = nudgeTarget; } catch (_) {}
+        }
+        lastMappedTimelineTimeRef.current = curTimeVal;
       }
-      lastMappedTimelineTimeRef.current = curTimeVal;
       if (!v.src && !v.currentSrc) {
         intendedPlayingRef.current = false;
         return;
@@ -873,8 +1190,11 @@ export function useVideoPlayback({
     } else {
       intendedPlayingRef.current = false;
       pendingSeekTargetRef.current = null;
+      nextSeekTargetRef.current = null;
+      isSeekInFlightRef.current = false;
+      uncommittedSeekTimeRef.current = null;
+      isVideoStalledRef.current = false;
       v.pause();
-      setIsPlaying(false);
       // Sync exact timeline position immediately on pause so resuming Play never forces a stale backward seek
       const rawNow = Number.isFinite(v.currentTime) ? v.currentTime : currentTimeRef.current;
       let exactTl = rawNow;
@@ -890,22 +1210,32 @@ export function useVideoPlayback({
         lastMappedTimelineTimeRef.current = rounded;
         setCurrentTime(rounded);
       }
+      setIsPlaying(false);
     }
-  }, [duration, timelineDuration, renderedVideo, videoClips, handleSeek, videoRef]);
+  }, [duration, timelineDuration, renderedVideo, videoClips, handleSeek, videoRef, setIsPlaying]);
 
   const finishPlaybackAtEnd = useCallback((endTlTime = null) => {
     intendedPlayingRef.current = false;
     pendingSeekTargetRef.current = null;
+    nextSeekTargetRef.current = null;
+    isSeekInFlightRef.current = false;
+    uncommittedSeekTimeRef.current = null;
+    isVideoStalledRef.current = false;
     const v = videoRef?.current;
     if (v && !v.paused) {
       try { v.pause(); } catch (_) {}
     }
-    setIsPlaying(false);
-    if (typeof endTlTime === 'number' && Number.isFinite(endTlTime)) {
-      setCurrentTime(endTlTime);
-      currentTimeRef.current = endTlTime;
-      lastMappedTimelineTimeRef.current = endTlTime;
+    const resolvedEnd = (typeof endTlTime === 'number' && Number.isFinite(endTlTime))
+      ? endTlTime
+      : (timelineDuration > 0
+          ? timelineDuration
+          : (duration > 0 ? duration : (Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : 0)));
+    if (Number.isFinite(resolvedEnd)) {
+      currentTimeRef.current = resolvedEnd;
+      lastMappedTimelineTimeRef.current = resolvedEnd;
+      setCurrentTime(resolvedEnd);
     }
+    setIsPlaying(false);
     const curKey = episodeKey || '__single__';
     if (endDispatchedForKeyRef.current !== curKey) {
       endDispatchedForKeyRef.current = curKey;
@@ -913,15 +1243,57 @@ export function useVideoPlayback({
         onEpisodeEndedRef.current();
       }
     }
-  }, [episodeKey, videoRef]);
+  }, [episodeKey, videoRef, timelineDuration, duration, setIsPlaying]);
 
   const handleVideoEnded = useCallback(() => {
-    finishPlaybackAtEnd();
-  }, [finishPlaybackAtEnd]);
+    const v = videoRef?.current;
+    const realDur = Number.isFinite(v?.duration) && v.duration > 0 ? v.duration : (durationRef.current || 0);
+    const curSrc = Number.isFinite(v?.currentTime) ? v.currentTime : 0;
+    const realEnd = isRealEpisodeEnd({
+      currentTime: curSrc,
+      duration: realDur,
+      timelineTime: currentTimeRef.current,
+      timelineDuration,
+    });
+    if (!realEnd && v && intendedPlayingRef.current) {
+      const debugState = updateStudioPlaybackDebug({});
+      debugState.prematureEndedCount = (debugState.prematureEndedCount || 0) + 1;
+      const target = computeForwardRecoveryTarget({
+        currentTime: curSrc,
+        playheadTime: curSrc,
+        lastHealthyTime: curSrc,
+        duration: realDur,
+        nudgeSec: 0.08,
+      });
+      console.warn('[VideoStallRecovery]', {
+        reason: 'premature-ended',
+        fromTime: Number(curSrc.toFixed(3)),
+        targetTime: target,
+        duration: realDur,
+      });
+      recordStallRecovery({
+        reason: 'premature-ended',
+        fromTime: Number(curSrc.toFixed(3)),
+        targetTime: target,
+        duration: realDur,
+      });
+      if (target !== null) {
+        hasSeekedRef.current = true;
+        nextSeekTargetRef.current = null;
+        pendingSeekTargetRef.current = target;
+        pendingSeekStartedMsRef.current = performance.now();
+        try { v.currentTime = target; } catch (_) {}
+        try { v.play().catch(() => {}); } catch (_) {}
+      }
+      return;
+    }
+    finishPlaybackAtEnd(timelineDuration > 0 ? timelineDuration : (realDur > 0 ? realDur : null));
+  }, [finishPlaybackAtEnd, timelineDuration, videoRef]);
 
   return {
     currentTime,
     setCurrentTime,
+    currentTimeRef,
     duration: timelineDuration,
     rawDuration: duration,
     setDuration,
@@ -929,6 +1301,12 @@ export function useVideoPlayback({
     setIsPlaying,
     playbackRate,
     setPlaybackRate,
+    seekEpochRef,
+    isVideoStalledRef,
+    pendingSeekTargetRef,
+    decodedFramesRef,
+    beginSourceSwitch,
+    endSourceSwitch,
     handleLoadedMetadata,
     handleTimeUpdate,
     handleSeek,
