@@ -5,6 +5,26 @@
 - **Zero Leftover Test Projects:** Tests MUST isolate temporary series/episode writes inside `os.tmpdir()` (or pass a temporary `projectsDir`) instead of `backend/uploads/projects/`. Any live test that writes a temporary folder or file MUST remove it in a `try/finally` block before exiting.
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
+## Last Session — Codex CLI 2026-12-23 06:56 UTC+7
+- Summary — Script Fast token timing, guarded OCR substitution, manual edit matching, and provisional pitch context. Nine focused tests pass. Isolated EP6 local worker probe with temporary cache and mocked translation/persistence replay gave 19 full, 11 partial, 7 OCR, zero overlaps, 29 timing or voice review flags. No new job or episode writes.
+- Active Environment — localhost:5000 started before these edits. No services changed.
+- Next Steps — Restart backend before live verification. Real Gemini response and generalization to other speakers remain unverified. Steps 2–4 and push deferred.
+
+## Last Session — Codex CLI 2026-12-23 06:45 UTC+7
+- Summary — Authorized SS2 EP6 Script Fast only, job_1797982999044_cd636dbe completed with review. ASR 10.3s, 13 partial / 24 OCR, pitch 0.7s, 17 voice flags. Backup E:/DragonDub-backups/SS2-ep6-1797982990513.
+- Active Environment — localhost:5000 queue idle.
+- Next Steps — Review timing, OCR #2 and suspected voice mismatches #23–24,26,32–37. No Steps 2–4 or push.
+
+## Last Session — Codex CLI 2026-12-23 06:41 UTC+7
+- Summary — User restarted backend after Step 1 changes. Verified startup imports for ASR and pitch, no media execution.
+- Active Environment — localhost:5000 PID 27860 started 06:40:59, 66 jobs, none running or queued.
+- Next Steps — Actual audio processing remains unverified. No EP6 rerun or push.
+
+## Last Session — Codex CLI 2026-12-23 06:40 UTC+7
+- Summary — Step 1 runtime audit. Stale server predates 02edeac and 68a21e4. Fresh isolated worker loads ASR and pitch, Python imports available. EP6 missing counts before/job/current 0/35/0. File timestamps support possible transient 3 ready. No episode runs.
+- Active Environment — localhost:5000 PID 13648 still old, queue idle. Automatic approval blocked restart.
+- Next Steps — Restart idle backend before using Script Fast. No push. Actual audio and transient UI state unverified.
+
 ## Last Session — Codex CLI 2026-12-23 06:27 UTC+7
 - Summary — SS2 EP6 read-only audit, job 1797957554887_ee37750a review_needed at 99, no ASR. Fixed Step 1 speaker progress regression, stale progress precedence, review card and summary status, and kept non-speech coverage. New focused tests passed 3 backend + 1 frontend.
 - Active Environment — No services started or changed. No episode processed.

@@ -526,7 +526,7 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
   );
   const isStep1ReviewNeeded = Boolean(raw.speakerStatus === 'review_needed' || raw.speakerReviewNeeded === true);
 
-  const hasFemalePitch = typeof raw.pitchHz === 'number' && raw.pitchHz >= 175;
+  const hasFemalePitch = !raw.pitchContext && typeof raw.pitchHz === 'number' && raw.pitchHz >= 175;
   const hasMalePitch = typeof raw.pitchHz === 'number' && raw.pitchHz > 0 && raw.pitchHz <= 152;
 
   let resolvedGender = String(raw.voiceGender || '').toLowerCase();
@@ -663,6 +663,7 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
     ...(raw.voiceOverride ? { voiceOverride: raw.voiceOverride } : {}),
     ...(typeof raw.pitchHz === 'number' ? { pitchHz: raw.pitchHz } : {}),
     ...(typeof raw.pitchIqr === 'number' ? { pitchIqr: raw.pitchIqr } : {}),
+    ...(raw.pitchContext ? { pitchContext: raw.pitchContext } : {}),
     ...(raw.visualGender ? { visualGender: raw.visualGender } : {}),
     ...(raw.acousticAmbiguous !== undefined ? { acousticAmbiguous: Boolean(raw.acousticAmbiguous) } : {}),
     ...(raw.acousticGender ? { acousticGender: raw.acousticGender } : {}),
@@ -709,6 +710,7 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
     ocrConfidence: raw.ocrConfidence || 'high',
     ocrDisagreement: Boolean(raw.ocrDisagreement),
     reviewNeeded: Boolean(raw.reviewNeeded || raw.speakerReviewNeeded || raw.uncertainOcr || raw.ocrDisagreement || (!khmerText && (!raw.keepOriginal || shortEnglishDialogueCue)) || raw.translationWarning === 'POTENTIAL_DUPLICATE_TRANSLATION'),
+    ...(raw.ocrOriginalText ? { ocrOriginalText: raw.ocrOriginalText, ocrDisagreement: true } : {}),
     ...(raw.timingSource ? { timingSource: raw.timingSource, ocrStartSec: raw.ocrStartSec, ocrEndSec: raw.ocrEndSec } : {}),
     uncertainTiming: Boolean(raw.uncertainTiming),
     audioGenerated: false,

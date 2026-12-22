@@ -958,7 +958,8 @@ async function generateModeSpecificScript({
           : null;
 
         const hasRealAcousticPitch = Boolean((s.pitchHz && s.pitchHz > 0) || (s.acousticF0 && s.acousticF0 > 0));
-        const pitchVal = s.pitchHz || s.acousticF0 || null;
+        const pitchVal = isFastOcrMode && (s.pitchContext || s.acousticAmbiguous || s.bgmSuspected)
+          ? null : s.pitchHz || s.acousticF0 || null;
         const resolvedAcousticGender = s.acousticGender || (pitchVal ? (pitchVal >= 170 ? 'female' : (pitchVal <= 155 ? 'male' : 'unknown')) : 'unknown');
         const pitchConf = typeof s.acousticConfidence === 'number' ? s.acousticConfidence : (pitchVal ? 0.80 : 0.0);
         const cueVoicePitchTag = pitchVal
@@ -1013,6 +1014,8 @@ async function generateModeSpecificScript({
           } : {}),
           ...(resolvedDetectedGender !== 'unknown' ? { detectedGender: resolvedDetectedGender } : {}),
           ...((hasRealAcousticPitch || (!isFastOcrMode && resolvedAcousticHint !== 'unknown')) ? { acousticGenderHint: resolvedAcousticHint } : {}),
+          ...(s.pitchContext?.startsWith('raised_') ? { pitchNote: 'Raised voice, pitch unreliable. Use dialogue and speaker continuity.' } : {}),
+          ...(s.pitchContext === 'high_continuation' ? { pitchNote: 'Possible continuation of higher voice, verify from dialogue.' } : {}),
           ...(pitchVal ? {
             acousticPitchHz: Math.round(pitchVal),
             acousticConfidence: pitchConf,

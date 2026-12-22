@@ -60,6 +60,7 @@ function runSenseVoiceWorker({
   startOffsetSec = 0,
   numThreads = 2,
   vadThreads = 1,
+  tokenTiming = false,
   signal = null,
 }) {
   return new Promise((resolve, reject) => {
@@ -76,6 +77,7 @@ function runSenseVoiceWorker({
       '--start_offset', String(startOffsetSec),
       '--num_threads', String(numThreads),
       '--vad_threads', String(vadThreads),
+      ...(tokenTiming ? ['--token_times'] : []),
     ];
 
     const child = spawn(pythonExe, args, {
@@ -274,6 +276,7 @@ async function analyzeDialogueAudio({
   modelName = 'gemini-3.5-flash-lite',
   startOffsetSec = 0,
   force = false,
+  tokenTiming = false,
   signal = null,
 }) {
   const checkAbort = () => {
@@ -288,7 +291,8 @@ async function analyzeDialogueAudio({
     throw new Error(`[Stage 4 Analyze Audio] Video file not found: ${videoPath}`);
   }
 
-  const cachePath = getAudioCachePath(videoPath, startOffsetSec, durationSec, modelName);
+  const cachePath = getAudioCachePath(videoPath, startOffsetSec, durationSec,
+    tokenTiming ? modelName + '_tokens_v1' : modelName);
   if (force && cachePath && fs.existsSync(cachePath)) {
     try { fs.unlinkSync(cachePath); } catch (_) {}
   }
@@ -355,6 +359,7 @@ async function analyzeDialogueAudio({
             startOffsetSec,
             numThreads: 2,
             vadThreads: 1,
+            tokenTiming,
             signal,
           }),
           { signal }
@@ -882,6 +887,11 @@ async function enrichCuesWithAcousticPitch(audioFilePath, cues = [], options = {
       }
 
       const cuePcm = pcmData.subarray(startSample, endSample);
+      if (options.measureLevel) {
+        let energy = 0;
+        for (const sample of cuePcm) energy += sample * sample;
+        cue.levelDb = 10 * Math.log10(Math.max(1, energy / cuePcm.length) / 32768 ** 2);
+      }
       const feat = computeAcousticCueFeatures(cuePcm, 16000);
       if (feat && feat.f0 > 0) {
         cue.acousticF0 = feat.f0;

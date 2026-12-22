@@ -37,6 +37,7 @@ def parse_args():
     parser.add_argument("--max_speech", type=float, default=6.5, help="VAD max single segment duration in seconds")
     parser.add_argument("--num_threads", type=int, default=2, help="Recognizer ONNX thread count (1-4)")
     parser.add_argument("--vad_threads", type=int, default=1, help="VAD ONNX thread count (1-2)")
+    parser.add_argument("--token_times", action="store_true")
     return parser.parse_args()
 
 
@@ -197,6 +198,13 @@ def main():
                                 "sourceEndSec": global_end,
                                 "spokenChineseText": clean_text,
                                 "rawSenseVoiceText": raw_result,
+                                # SenseVoice offsets belong to this VAD span, not the whole chunk.
+                                **({"tokenTimes": [
+                                    [token, round(global_start + offset, 2)]
+                                    for token, offset in zip(getattr(stream.result, "tokens", []),
+                                                             getattr(stream.result, "timestamps", []))
+                                    if 0 <= offset < duration
+                                ]} if args.token_times else {}),
                                 "emotion": emotion,
                                 "audioEvents": events,
                                 "isBgm": bool(events and "bgm" in events),

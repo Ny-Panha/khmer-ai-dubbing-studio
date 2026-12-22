@@ -478,7 +478,7 @@ async function runChunkedDubbingPipeline({
           const started = Date.now();
           const analysis = await analyzeDialogueAudio({
             videoPath, durationSec: chunk.durationSec, startOffsetSec: chunk.startSec,
-            aiClient, modelName: effectiveModelName, force: shouldForceScan, signal,
+            aiClient, modelName: effectiveModelName, force: shouldForceScan, tokenTiming: true, signal,
           });
           chunkAsrDurationMs = Date.now() - started;
           checkAbort();

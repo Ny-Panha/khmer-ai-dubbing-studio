@@ -1,6 +1,65 @@
 const { formatSecondsToTimecode } = require('./pipelineTypes');
 const { isBottomDialogueOcrCue, stripDecorativeSubtitleNoise } = require('./stages/stage3VisionBatchRunner');
 
+const round = n => Math.round(n * 100) / 100;
+
+// Only replace a rare glyph in otherwise matching Mandarin, never arbitrary
+// homophones. GB2312 level one covers the common simplified characters.
+let commonHan;
+function isCommon(ch) {
+  if (!commonHan) {
+    const bytes = [];
+    for (let row = 0xb0; row <= 0xd7; row++) {
+      for (let col = 0xa1; col <= 0xfe; col++) bytes.push(row, col);
+    }
+    commonHan = new Set(new TextDecoder('gbk').decode(Uint8Array.from(bytes)));
+  }
+  return commonHan.has(ch);
+}
+
+function tokenMatch(cue, span) {
+  const text = cue.chineseText;
+  if (!/^[\u4e00-\u9fff]{3,80}$/.test(text) || !Array.isArray(span.tokenTimes) ||
+      span.isPureBgm || span.isSinging || cue.manualTextOverridden) return null;
+  if (span.tokenTimes.some(t => !Array.isArray(t) || typeof t[0] !== 'string' ||
+      !/^[\u4e00-\u9fff\p{P}\s]$/u.test(t[0]))) return null;
+  const tokens = span.tokenTimes.filter(t => /^[\u4e00-\u9fff]$/.test(t[0]));
+  if (tokens.some(([, t], i) => !Number.isFinite(t) || t < span.startSec || t >= span.endSec ||
+      (i && t < tokens[i - 1][1]))) return null;
+  const matches = [];
+  for (let i = 0; i + text.length <= tokens.length; i++) {
+    const start = tokens[i][1];
+    if (Math.abs(start - cue.startSec) > 0.75) continue;
+    const endIndex = i + text.length;
+    const last = tokens[endIndex - 1][1];
+    // Cap the last syllable at the next onset, VAD end, or a short tail before a pause.
+    const end = Math.min(tokens[endIndex]?.[1] ?? span.endSec, last + 0.32);
+    if (end - start < 0.15 || Math.abs(end - cue.endSec) > 0.75 ||
+        start >= cue.endSec || end <= cue.startSec) continue;
+    const chars = tokens.slice(i, endIndex).map(t => t[0]);
+    const k = chars.findIndex((ch, j) => ch !== text[j]);
+    if (k >= 0 && (text.length < 9 || k < 3 || k >= text.length - 3 ||
+        chars.slice(k + 1).join('') !== text.slice(k + 1))) continue;
+    const correction = k >= 0 && !isCommon(text[k]) && isCommon(chars[k]) && !cue.translationSource &&
+      !cue.userOverridden && !cue.manualCharacterOverridden;
+    matches.push({ span, start: round(start), end: round(end), corrected: correction ? chars.join('') : null });
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function timed(cue, start, end, source) {
+  const duration = round(end - start);
+  return {
+    ...cue, timingSource: source, uncertainTiming: source !== 'asr',
+    ocrStartSec: cue.startSec, ocrEndSec: cue.endSec,
+    startSec: start, endSec: end, sourceStartSec: start, sourceEndSec: end,
+    speechStartSec: start, speechEndSec: end, duration, speechDuration: duration,
+    availableSlotDuration: duration, slotDuration: duration,
+    start: formatSecondsToTimecode(start), startTime: formatSecondsToTimecode(start),
+    end: formatSecondsToTimecode(end), endTime: formatSecondsToTimecode(end),
+  };
+}
+
 // Stage 4 returns absolute episode seconds even on later chunks. Match only
 // unambiguous speech windows. Never synthesize a subtitle from ASR text.
 function alignSubtitleSpeech(cues, audio = []) {
@@ -11,7 +70,8 @@ function alignSubtitleSpeech(cues, audio = []) {
   const speech = audio.filter(a => Number.isFinite(a?.startSec) && a.startSec >= 0 &&
     Number.isFinite(a.endSec) && a.endSec > a.startSec).sort((a, b) => a.startSec - b.startSec);
   let cursor = 0;
-  return subtitles.map((cue, i) => {
+  const matches = [];
+  const aligned = subtitles.map((cue, i) => {
     const fallback = { ...cue, uncertainTiming: true, timingSource: 'ocr' };
     while (cursor < speech.length && speech[cursor].endSec <= cue.startSec) cursor++;
     const hits = [];
@@ -24,6 +84,7 @@ function alignSubtitleSpeech(cues, audio = []) {
       if (overlap >= (shared ? Math.min(0.35, halfWindow) : halfWindow)) hits.push(a);
     }
     if (hits.length !== 1) return fallback;
+    matches[i] = tokenMatch(cue, hits[0]);
     const { startSec, endSec } = hits[0];
     // One ASR span often covers several subtitles. Anchor its outer edges
     // independently, keeping the screen cuts inside the span for review.
@@ -36,17 +97,41 @@ function alignSubtitleSpeech(cues, audio = []) {
     const end = matchEnd ? Math.min(endSec, nextStart) : cue.endSec;
     const duration = +(end - start).toFixed(2);
     if (duration < 0.1) return fallback;
-    return {
-      ...cue, timingSource: matchStart && matchEnd ? 'asr' : 'asr_partial',
-      uncertainTiming: !matchStart || !matchEnd,
-      ocrStartSec: cue.startSec, ocrEndSec: cue.endSec,
-      startSec: start, endSec: end, sourceStartSec: start, sourceEndSec: end,
-      speechStartSec: start, speechEndSec: end, duration, speechDuration: duration,
-      availableSlotDuration: duration, slotDuration: duration,
-      start: formatSecondsToTimecode(start), startTime: formatSecondsToTimecode(start),
-      end: formatSecondsToTimecode(end), endTime: formatSecondsToTimecode(end),
-    };
+    const result = timed(cue, start, end, matchStart && matchEnd ? 'asr' : 'asr_partial');
+    if (!hits[0].isBgm && !hits[0].hasMultipleSpeakers) result.asrSpanStart = startSec;
+    return result;
   });
+
+  // Apply shared cuts together. If neighbours disagree, leave the OCR boundary
+  // on that side and keep the review flag.
+  const results = aligned.map((fallback, i) => {
+    const match = matches[i];
+    if (!match) return fallback;
+    const cue = subtitles[i];
+    const left = matches[i - 1]?.end ?? aligned[i - 1]?.endSec ?? 0;
+    const right = matches[i + 1]?.start ?? aligned[i + 1]?.startSec ?? Infinity;
+    const start = match.start >= left ? match.start : cue.startSec;
+    const end = match.end <= right ? match.end : cue.endSec;
+    if (end - start < 0.1) return fallback;
+    const result = timed(cue, start, end, start === match.start && end === match.end ? 'asr' : 'asr_partial');
+    if (!match.span.isBgm && !match.span.hasMultipleSpeakers) result.asrSpanStart = match.span.startSec;
+    if (match.corrected) Object.assign(result, {
+      ocrOriginalText: cue.chineseText, ocrDisagreement: true, chineseText: match.corrected, originalChineseText: match.corrected,
+      textZh: match.corrected, ocrSubtitleText: match.corrected,
+    });
+    return result;
+  });
+  // A rejected neighbour can return to its original window. Roll back any
+  // resulting collision to the original cut, never trim across another cue.
+  for (let i = 1; i < results.length; i++) {
+    const prev = results[i - 1], curr = results[i];
+    if (prev.endSec <= curr.startSec || subtitles[i - 1].endSec > subtitles[i].startSec) continue;
+    for (const j of [i - 1, i]) {
+      results[j] = { ...subtitles[j], uncertainTiming: true, timingSource: 'ocr' };
+    }
+    if (i > 1 && results[i - 2].endSec > results[i - 1].startSec) i -= 2;
+  }
+  return results;
 }
 
 module.exports = { alignSubtitleSpeech };

@@ -276,14 +276,15 @@ async function runDubbingPipeline({
     const started = Date.now();
     const analysis = await analyzeDialogueAudio({
       videoPath: ingestResult.videoPath, durationSec, aiClient, modelName: chosenModel,
-      startOffsetSec: 0, force: shouldForceScan, signal,
+      startOffsetSec: 0, force: shouldForceScan, tokenTiming: true, signal,
     });
     pipelineStageDurations.asrMs = Date.now() - started;
     const ocrCues = deduplicateFastOcrCues(ocrResult.visualSegments || [], narratorGender);
     inputSegmentsForScript = alignSubtitleSpeech(ocrCues, analysis.audioSegments);
     const storedSegmentsCount = inputSegmentsForScript.length;
     const matched = inputSegmentsForScript.filter(c => c.timingSource === 'asr').length;
-    report('reconcileTimelineEvidence', 65, `ASR timing: ${matched}/${storedSegmentsCount} OCR cues`);
+    const partial = inputSegmentsForScript.filter(c => c.timingSource === 'asr_partial').length;
+    report('reconcileTimelineEvidence', 65, `ASR timing: ${matched}/${storedSegmentsCount} full, ${partial} partial, ${storedSegmentsCount - matched - partial} OCR`);
     const spkEnrich = await enrichAndIdentifySpeakers({
       cues: inputSegmentsForScript,
       videoPath: ingestResult?.videoPath,

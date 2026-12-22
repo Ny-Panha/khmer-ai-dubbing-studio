@@ -7,7 +7,7 @@ const {
   buildOcrOnlySegments,
 } = require('./pipelineTypes');
 const { saveVerifiedChineseSrt } = require('./stages/stage3_extractChineseSubtitles');
-const { restoreScriptCorrections, applyFastVoiceEvidence } = require('./fastScriptVoice');
+const { restoreScriptCorrections, applyFastVoiceEvidence, contextualizePitch } = require('./fastScriptVoice');
 const { scriptCompletionDetails } = require('./scriptReview');
 const { enrichCuesWithAcousticPitch } = require('./stages/stage4_analyzeDialogueAudio');
 const { generateModeSpecificScript } = require('./stages/stage6_generateModeSpecificScript');
@@ -234,7 +234,9 @@ async function enrichAndIdentifySpeakers({
   try {
     const pitchStart = Date.now();
     const pitchOpts = durationSec > 0 ? { startOffsetSec, durationSec, signal } : { signal };
+    if (pitchOnly) pitchOpts.measureLevel = true;
     await enrichCuesWithAcousticPitch(videoPath, updatedCues, pitchOpts);
+    if (pitchOnly) contextualizePitch(updatedCues);
     acousticMs = Date.now() - pitchStart;
 
     if (!pitchOnly && effectiveMode !== GENERATION_MODES.MODE_B_RECAP) {
