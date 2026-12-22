@@ -39,3 +39,22 @@ test('shared speech or missing ASR keeps distinct subtitles and flags uncertain 
   }
   assert.equal(cues[0].uncertainTiming, undefined);
 });
+
+test('coarse ASR uses only measured outer edges across three separate subtitles', async () => {
+  const cues = ['等一下', '你说什么', '我知道'].map((chineseText, i) => ({
+    chineseText, startSec: 7194 + i, endSec: 7195 + i, sourceCueId: String(i),
+  }));
+  const aligned = alignSubtitleSpeech(cues, [
+    { startSec: 7194.23, endSec: 7196.42, spokenChineseText: '额外的字' },
+  ]);
+  const { validateSubtitleTiming } = require('../services/pipeline/stages/stage8_validateSubtitleTiming');
+  const { timedSegments } = await validateSubtitleTiming({
+    segments: aligned.map((s, i) => createCanonicalSegment({ ...s, khmerText: 'ចាំបន្តិចសិន' }, i)),
+    sourceCues: aligned, durationSec: 7200,
+  });
+  assert.deepEqual(timedSegments.map(s => [s.startSec, s.endSec, s.timingSource]), [
+    [7194.23, 7195, 'asr_partial'], [7195, 7196, 'ocr'], [7196, 7196.42, 'asr_partial'],
+  ]);
+  assert.ok(timedSegments.every(s => s.uncertainTiming));
+  assert.deepEqual(timedSegments.map(s => s.chineseText), cues.map(c => c.chineseText));
+});

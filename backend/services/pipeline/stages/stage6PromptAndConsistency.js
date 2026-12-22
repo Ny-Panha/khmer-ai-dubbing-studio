@@ -510,7 +510,8 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
   const shortEnglishDialogueCue = isShortEnglishDialogueCue(origChinese);
   const startSec = Math.max(0, typeof raw.startSec === 'number' ? raw.startSec : 0);
   const endSec = typeof raw.endSec === 'number' ? raw.endSec : startSec + 2.0;
-  const dur = parseFloat(Math.max(raw.timingSource === 'asr' ? 0.1 : 0.6, endSec - startSec).toFixed(2));
+  const measured = raw.timingSource === 'asr' || raw.timingSource === 'asr_partial';
+  const dur = parseFloat(Math.max(measured ? 0.1 : 0.6, endSec - startSec).toFixed(2));
   const evidenceSrc = raw.evidenceSource || raw.evidenceType || (mode === 'recap' ? 'cinematic_recap' : 'audio_asr');
   const cleanSpk = cleanKhmerSpokenText(raw.speaker || raw.speakerName) || (mode === 'recap' ? 'អ្នកសម្រាយរឿង' : 'តួអង្គ');
 

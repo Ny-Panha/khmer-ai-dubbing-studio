@@ -345,7 +345,7 @@ async function runChunkedDubbingPipeline({
           cachedChunk.seriesId === effectiveSeriesId &&
           cachedChunk.episodeId === effectiveEpisodeId &&
           cachedChunk.videoSignature === videoSignature &&
-          (effectiveChunkMode !== GENERATION_MODES.FAST_OCR || cachedChunk.speechTimingVersion === 1) &&
+          (effectiveChunkMode !== GENERATION_MODES.FAST_OCR || cachedChunk.speechTimingVersion === 2) &&
           cachedChunk.ocrScopeVersion === OCR_SCOPE_VERSION &&
           cachedChunk.ocrRoiTag === chunkOcrRoiTag &&
           cachedChunk.characterRecognitionVersion === CHARACTER_RECOGNITION_VERSION &&
@@ -609,7 +609,7 @@ async function runChunkedDubbingPipeline({
             endSec: chunk.endSec,
             seriesId: effectiveSeriesId,
             episodeId: effectiveEpisodeId,
-            speechTimingVersion: 1,
+            speechTimingVersion: 2,
             ocrScopeVersion: OCR_SCOPE_VERSION,
             ocrRoiTag: chunkOcrRoiTag,
             characterRecognitionVersion: CHARACTER_RECOGNITION_VERSION,

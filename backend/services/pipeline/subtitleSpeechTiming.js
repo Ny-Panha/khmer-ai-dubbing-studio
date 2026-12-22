@@ -18,19 +18,27 @@ function alignSubtitleSpeech(cues, audio = []) {
     for (let j = cursor; j < speech.length && speech[j].startSec < cue.endSec; j++) {
       const a = speech[j];
       const overlap = Math.min(a.endSec, cue.endSec) - Math.max(a.startSec, cue.startSec);
-      if (overlap >= 0.5 * Math.min(a.endSec - a.startSec, cue.endSec - cue.startSec)) hits.push(a);
+      const halfWindow = 0.5 * Math.min(a.endSec - a.startSec, cue.endSec - cue.startSec);
+      const shared = a.startSec < (subtitles[i - 1]?.endSec ?? 0) - 0.12 ||
+        a.endSec > (subtitles[i + 1]?.startSec ?? Infinity) + 0.12;
+      if (overlap >= (shared ? Math.min(0.35, halfWindow) : halfWindow)) hits.push(a);
     }
     if (hits.length !== 1) return fallback;
     const { startSec, endSec } = hits[0];
-    if (startSec < (subtitles[i - 1]?.endSec ?? 0) - 0.12 ||
-        endSec > (subtitles[i + 1]?.startSec ?? Infinity) + 0.12 ||
-        Math.abs(startSec - cue.startSec) > 0.75 || Math.abs(endSec - cue.endSec) > 0.75) return fallback;
-    const start = Math.max(startSec, subtitles[i - 1]?.endSec ?? 0);
-    const end = Math.min(endSec, subtitles[i + 1]?.startSec ?? Infinity);
+    // One ASR span often covers several subtitles. Anchor its outer edges
+    // independently, keeping the screen cuts inside the span for review.
+    const previousEnd = subtitles[i - 1]?.endSec ?? 0;
+    const nextStart = subtitles[i + 1]?.startSec ?? Infinity;
+    const matchStart = startSec >= previousEnd - 0.12 && Math.abs(startSec - cue.startSec) <= 0.75;
+    const matchEnd = endSec <= nextStart + 0.12 && Math.abs(endSec - cue.endSec) <= 0.75;
+    if (!matchStart && !matchEnd) return fallback;
+    const start = matchStart ? Math.max(startSec, previousEnd) : cue.startSec;
+    const end = matchEnd ? Math.min(endSec, nextStart) : cue.endSec;
     const duration = +(end - start).toFixed(2);
     if (duration < 0.1) return fallback;
     return {
-      ...cue, timingSource: 'asr', uncertainTiming: false,
+      ...cue, timingSource: matchStart && matchEnd ? 'asr' : 'asr_partial',
+      uncertainTiming: !matchStart || !matchEnd,
       ocrStartSec: cue.startSec, ocrEndSec: cue.endSec,
       startSec: start, endSec: end, sourceStartSec: start, sourceEndSec: end,
       speechStartSec: start, speechEndSec: end, duration, speechDuration: duration,
