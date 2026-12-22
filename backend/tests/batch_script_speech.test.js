@@ -4,7 +4,7 @@ const { alignSubtitleSpeech } = require('../services/pipeline/subtitleSpeechTimi
 const { deduplicateFastOcrCues } = require('../services/pipeline/stages/stage3VisionBatchRunner');
 const { createCanonicalSegment } = require('../services/pipeline/stages/stage6_generateModeSpecificScript');
 
-test('late chunk uses absolute speech boundaries and only cleaned OCR for translation', () => {
+test('late chunk uses absolute speech boundaries and only cleaned OCR for translation', async () => {
   const cues = deduplicateFastOcrCues([
     { startSec: 3600, endSec: 3601, originalChineseText: '♪你好吗♫', sourceCueId: 'late' },
     { startSec: 3602, endSec: 3603, originalChineseText: '广告', position: 'top' },
@@ -22,6 +22,11 @@ test('late chunk uses absolute speech boundaries and only cleaned OCR for transl
   assert.equal(result.endSec, 3600.58);
   assert.equal(result.ocrStartSec, 3600);
   assert.equal(result.duration, 0.36);
+  const { validateSubtitleTiming } = require('../services/pipeline/stages/stage8_validateSubtitleTiming');
+  const { timedSegments } = await validateSubtitleTiming({
+    segments: [{ ...result, khmerTranslatedText: 'សុខសប្បាយទេ' }], sourceCues: aligned, durationSec: 7200,
+  });
+  assert.equal(timedSegments[0].endSec, 3600.58);
 });
 
 test('shared speech or missing ASR keeps distinct subtitles and flags uncertain timing', () => {
