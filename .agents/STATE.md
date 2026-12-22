@@ -5,6 +5,11 @@
 - **Zero Leftover Test Projects:** Tests MUST isolate temporary series/episode writes inside `os.tmpdir()` (or pass a temporary `projectsDir`) instead of `backend/uploads/projects/`. Any live test that writes a temporary folder or file MUST remove it in a `try/finally` block before exiting.
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
+## Last Session — Codex CLI 2026-12-22 23:34 UTC+7
+- Summary — Step 1 73fe78d adds optional completedWithReview and summary counts to completed results plus two fallback tests. Step 2 8189fb8 adds Script and Voice card and batch notices. Integrated locally only. Nine focused new tests passed across separate invocations including mocked fallback, API and synthetic UI rendering. No real episodes processed or earlier suites rerun.
+- Active Environment — No services started or restarted. Prior session recorded ports 5000 and 5175. No push or deployment.
+- Next Steps — Live UI and full regression verification remain pending. Steps 3 and 4 deferred. Push only on user request.
+
 ## Last Session — Codex CLI 2026-12-22 23:22 UTC+7
 - Summary — Local main fast-forwarded to 95caf86, including Step 1 5759ce9 and Step 2 68a21e4. Script Fast uses OCR text, ASR windows and per-chunk pitch. Mixed selections run fresh jobs then repair. Matched manual voice/text edits are retained. No saved episode rewrite or push.
 - Tests — 98/101 passed together. Three pre-existing model/backoff expectations corrected and both affected suites passed 27/27. New shared-speech boundary test passed separately. Synthetic two-hour audio tail passed. Off-center OCR test failed once then passed. Frontend lint emitted warnings.
