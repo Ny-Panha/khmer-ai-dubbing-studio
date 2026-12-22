@@ -763,3 +763,29 @@ test('Stage 6 Mode A tolerant matching + cascade + single-line rescue leaves ZER
   }
 });
 
+
+test('503 recovery splits 17 missing cues into smaller requests and clears failed flags', async () => {
+  const sizes = [];
+  const result = await generateModeSpecificScript({
+    mode: GENERATION_MODES.MODE_A_DIALOGUE,
+    generationMode: GENERATION_MODES.FAST_OCR,
+    reconciledSegments: buildMockChineseSegments(17),
+    durationSec: 60, batchSize: 25, retryDelayMs: 0,
+    modelName: STAGE6_CASCADE_MODELS[0],
+    aiClient: { models: { generateContent: async ({ contents }) => {
+      const match = String(contents[0]).match(/RECOVER MISSING OR BROKEN KHMER DIALOGUE SEGMENTS .*:\s*(\[.*\])/);
+      const cues = match && JSON.parse(match[1]);
+      if (!cues || cues.length > 8) throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+      sizes.push(cues.length);
+      return { text: JSON.stringify({ segments: cues.map(({ index, segmentId }) => ({
+        index, segmentId, speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'ខ្ញុំដឹងហើយ។',
+      })) }) };
+    } } },
+  });
+  assert.deepEqual(sizes, [8, 8, 1]);
+  assert.equal(result.scriptSegments.length, 17);
+  for (const seg of result.scriptSegments) {
+    assert.ok(seg.khmerTranslatedText);
+    assert.notEqual(seg.translationWarning, 'TRANSLATION_FAILED');
+  }
+});

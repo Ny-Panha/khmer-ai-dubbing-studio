@@ -1558,7 +1558,7 @@ Return JSON ONLY matching this schema:
         : effectiveRecoveryBudgetMs;
       const stage6RecoveryBudgetMs = Math.min(effectiveRecoveryBudgetMs, failedBatchRecoveryBudgetMs);
       const getRemainingRecoveryMs = () => stage6RecoveryBudgetMs - (Date.now() - recoveryStartedAt);
-      const RETRY_BATCH_SIZE = 25;
+      const RETRY_BATCH_SIZE = batchFailures.some(failure => failure.lastError?.isUnavailable) ? 8 : 25;
       const targetRetryIndices = missingRetryIndices;
       const MAX_MISSING_RETRY_ROUNDS = targetRetryIndices.length <= 3 ? 2 : 3;
       let rescuedCount = 0;
