@@ -5,6 +5,13 @@
 - **Zero Leftover Test Projects:** Tests MUST isolate temporary series/episode writes inside `os.tmpdir()` (or pass a temporary `projectsDir`) instead of `backend/uploads/projects/`. Any live test that writes a temporary folder or file MUST remove it in a `try/finally` block before exiting.
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
+## Last Session — Codex CLI 2026-12-22 23:22 UTC+7
+- Summary — Local main fast-forwarded to 95caf86, including Step 1 5759ce9 and Step 2 68a21e4. Script Fast uses OCR text, ASR windows and per-chunk pitch. Mixed selections run fresh jobs then repair. Matched manual voice/text edits are retained. No saved episode rewrite or push.
+- Tests — 98/101 passed together. Three pre-existing model/backoff expectations corrected and both affected suites passed 27/27. New shared-speech boundary test passed separately. Synthetic two-hour audio tail passed. Off-center OCR test failed once then passed. Frontend lint emitted warnings.
+- Sample — EP6 local ASR returned 7 spans for 35 spoken cues, zero complete matches before partial-edge support. Pitch-only 18 female, 17 review. No ground truth. No rerun after boundary change.
+- Active Environment — ports 5000 and 5175 listening. Services not restarted. No installs or deployment.
+- Next Steps — Push pending user instruction. Real-world validation of the partial boundary logic, case-specific extra text and speaker accuracy still pending. Step 3 aae3be1 isolated. Step 4 unchanged.
+
 ## Last Session
 - **Tool:** Antigravity IDE
 - **Timestamp:** 2026-12-22 21:25 (UTC+7)
