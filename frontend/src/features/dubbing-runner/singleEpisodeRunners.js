@@ -1,3 +1,4 @@
+import { completedReviewFields, reviewMessage } from './scriptReview.js';
 import {
   startGenerationJob,
   getJobStatus,
@@ -543,12 +544,16 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
 
   if (curStatus === 'completed') {
     const fmRep = st?.finalResult?.fillMissingReport || st?.finalResult?.pipelineMeta?.fillMissingReport || null;
+    const advisory = completedReviewFields(st.finalResult ?? st.job?.finalResult);
     const doneMsg = norm.fillMissing
       ? (fmRep
         ? `🧩 បំពេញកន្លែងបាត់រួចរាល់ (+${fmRep.addedCount || 0} ឃ្លាថ្មី · រក្សាចាស់ ${fmRep.keptExistingCount || 0} · លុបស្ទួន ${fmRep.removedDuplicatesCount || 0})`
         : '🧩 បំពេញកន្លែងបាត់រួចរាល់ 100%')
       : (norm.ocrOnly ? '📄 ចាប់ Chinese .SRT រួចរាល់ 100%' : 'បកប្រែ Script រួចរាល់ 100%');
     console.log(`[Translate 📝] ✅ EP${ep.episodeNumber || ep.id}: 100% រួចរាល់!${norm.fillMissing && fmRep ? ` (+${fmRep.addedCount || 0}, -${fmRep.removedDuplicatesCount || 0} dup)` : ''}`);
+    const completionMessage = advisory.completedWithReview
+      ? reviewMessage(advisory.reviewSummary) + (norm.fillMissing ? ' • ' + doneMsg : '')
+      : doneMsg;
     setRunnerLiveStats((prev) => ({
       ...prev,
       translate: {
@@ -560,14 +565,15 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
           fillMissing: Boolean(norm.fillMissing),
           generationMode: norm.generationMode,
           isDone: true,
-          stageMessage: doneMsg,
-          message: doneMsg,
+          reviewSummary: advisory.reviewSummary ?? null,
+          stageMessage: completionMessage,
+          message: completionMessage,
         },
       },
     }));
 
     const patched = patchTranslateFinalResult(st?.finalResult, norm.ocrOnly ? 'ocr_ready' : 'translated');
-    return createStepResult({ status: STEP_STATUS.COMPLETED, jobId, data: st, patched });
+    return createStepResult({ status: STEP_STATUS.COMPLETED, jobId, data: st, patched, ...advisory });
   }
   if (curStatus === 'review_needed') {
     const reviewMsg = stageMsg || st?.error || st?.job?.error || 'Translation / OCR requires review';
@@ -892,6 +898,7 @@ export async function runSingleTextRepair(ep, options = {}, signal = null, ctx =
           jobId,
           count: fixedCount,
           data: statusRes,
+          ...completedReviewFields(statusRes.finalResult?.segments ? statusRes.finalResult : ep.scriptData),
         });
       }
 
@@ -1341,6 +1348,8 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     });
   }
 
+  const advisory = completedReviewFields({ segments: finalSegments });
+  const reviewText = advisory.completedWithReview ? reviewMessage(advisory.reviewSummary) : '';
   setRunnerLiveStats((prev) => ({
     ...prev,
     tts: {
@@ -1350,13 +1359,14 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
         percent: 100,
         isDone: true,
         isFailed: false,
-        message: '✅ សំឡេងខ្មែរ AI រួចរាល់ 100%!',
+        reviewSummary: advisory.reviewSummary ?? null,
+        message: reviewText || '✅ សំឡេងខ្មែរ AI រួចរាល់ 100%!',
         logs: [
           ...(prev.tts[ep.id]?.logs || []),
           {
             time: new Date().toLocaleTimeString(),
             progress: 100,
-            message: `✅ បង្កើតសំឡេង ${segments.length} ឃ្លារួចរាល់ 100%!`,
+            message: reviewText || `✅ បង្កើតសំឡេង ${segments.length} ឃ្លារួចរាល់ 100%!`,
           },
         ],
       },
@@ -1365,7 +1375,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
 
   console.log(`[Voice 🎙️] ✅ EP${ep.episodeNumber || ep.id}: 100% បង្កើតសំឡេងរួចរាល់!`);
 
-    return createStepResult({ status: STEP_STATUS.COMPLETED, data: ttsRes, count: segments.length });
+    return createStepResult({ status: STEP_STATUS.COMPLETED, data: ttsRes, count: segments.length, ...advisory });
   } finally {
     if (pollTimer) pollTimer();
     markEpisodeInactive(ep.id);

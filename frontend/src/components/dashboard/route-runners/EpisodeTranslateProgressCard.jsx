@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { reviewMessage, scriptReview } from '../../../features/dubbing-runner/scriptReview.js';
 import { Terminal, ChevronDown, ChevronUp, AlertCircle, CheckCircle2, Clock, Loader2, RotateCcw, Wrench } from 'lucide-react';
 import StudioConfirmDialog from '../../common/StudioConfirmDialog';
 
@@ -98,6 +99,8 @@ export default function EpisodeTranslateProgressCard({
   );
 
   const rawMessage = activeJob?.stageMessage || activeJob?.message || '';
+  const review = activeJob?.status === 'completed' || (!activeJob?.status && activeJob?.isDone)
+    ? scriptReview(activeJob.finalResult, activeJob.reviewSummary) : null;
   const isOcrOnlyJob = !isRepairJob && Boolean(
     activeJob?.ocrOnly ||
     activeJob?.config?.ocrOnly ||
@@ -310,7 +313,7 @@ export default function EpisodeTranslateProgressCard({
                     : (effectiveFailed
                       ? (isOcrOnlyJob ? '⚠️ 1. ចាប់ .SRT បរាជ័យ (OCR Error)' : '⚠️ 1. Translate Script បរាជ័យ (Stage Error)')
                       : (isDone
-                        ? (isOcrOnlyJob ? '🎉 📄 1. ចាប់ Subtitle ចិន (.SRT) រួចរាល់ 100%' : '🎉 📝 1. Translate Script ជោគជ័យ 100%')
+                        ? (review ? reviewMessage(review) : isOcrOnlyJob ? '🎉 📄 1. ចាប់ Subtitle ចិន (.SRT) រួចរាល់ 100%' : '🎉 📝 1. Translate Script ជោគជ័យ 100%')
                         : (isQueued
                           ? (isOcrOnlyJob ? '⏳ 📄 1. ចាប់ Subtitle ចិន (.SRT Queue)' : `⏳ 📝 1. Translate Script (រង់ចាំ Route Key #${assignedKeyNum})`)
                           : (isOcrOnlyJob ? '📄 1. កំពុងចាប់ Subtitle ចិន (.SRT)...' : '📝 1. កំពុងវិភាគ & បកប្រែ...')))))

@@ -1,4 +1,5 @@
 import React from 'react';
+import { scriptReview, reviewMessage } from '../../features/dubbing-runner/scriptReview.js';
 import {
   CheckCircle2, Check, Clock, ArrowRight, Loader2, RefreshCw, RotateCcw,
   AlertTriangle, Zap, Circle, Wrench, Volume2, Sparkles, Download, Upload, FileText,
@@ -310,6 +311,12 @@ function BatchEpisodeCard({
     .trim()
     .replace(/^ភាគទី\s*(\d+)\s*:\s*(?=ភាគទី\s*\1\b)/i, '');
   const isOcrOnlyPending = isEpisodeOcrOnlyPending(ep);
+  const review = React.useMemo(() => scriptReview(ep.scriptData, ep.summaryStats?.reviewSummary),
+    [ep.scriptData, ep.summaryStats]);
+  const showReview = review && hasScript && !isOcrOnlyPending && !epBrokenScan.textBrokenCount &&
+    !isRunning && !isQueued && !isFailed && !isCancelled &&
+    !['review_needed', 'failed', 'partial', 'cancelled'].includes(activeJob?.status ?? ep.status);
+  const focusedReview = showReview && isFocusedStageDone && ['translate', 'tts'].includes(cardStageView);
   const isOcrOnlyModeSelected = pipelineMode === 'ocr_only';
   const isGptApiTranslated = Boolean(
     !isOcrOnlyPending &&
@@ -448,7 +455,12 @@ function BatchEpisodeCard({
             </h2>
           </div>
 
-          {isCompactStageMode ? (
+          {focusedReview ? (
+            <span data-testid={`ep-stage-status-${ep.id}`} title={reviewMessage(review)}
+              style={{ color: '#FBBF24', fontSize: 11, fontWeight: 700 }}>
+              ⚠ Completed with Review ({review.count})
+            </span>
+          ) : isCompactStageMode ? (
             <span
               data-testid={`ep-stage-status-${ep.id}`}
               style={{
@@ -578,6 +590,11 @@ function BatchEpisodeCard({
               ខូច {epBrokenScan.textBrokenCount} ឃ្លា
             </span>
           ) : null}
+          {showReview && (
+            <span title={reviewMessage(review)} style={{ color: '#FBBF24', fontSize: 11 }}>
+              ⚠ Completed with Review ({review.count})
+            </span>
+          )}
           {isFastOcr && (
             <span style={{
               fontSize: '10.5px',
@@ -993,7 +1010,9 @@ function BatchEpisodeCard({
                 flexWrap: 'wrap',
               }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: '110px', flex: '1 1 110px' }}>
-                  {hasScript && epBrokenScan.textBrokenCount === 0 ? (
+                  {showReview ? (
+                    <AlertTriangle size={14} color="#FBBF24" />
+                  ) : hasScript && epBrokenScan.textBrokenCount === 0 ? (
                     <CheckCircle2 size={14} color="#34D399" style={{ flexShrink: 0 }} />
                   ) : isOcrOnlyPending ? (
                     <FileText size={14} color="#34D399" style={{ flexShrink: 0 }} />
@@ -1007,7 +1026,7 @@ function BatchEpisodeCard({
                       {isOcrOnlyPending || (!hasScript && isOcrOnlyModeSelected) ? '1. Subtitle ចិន (.SRT)' : '1. បកប្រែ Script'}
                     </div>
                     <div style={{ fontSize: '11px', color: isOcrOnlyPending ? '#6EE7B7' : (epBrokenScan.textBrokenCount > 0 ? '#FCA5A5' : (isChatGptTranslated ? '#22D3EE' : 'var(--text-dim)')), whiteSpace: 'nowrap' }}>
-                      {hasScript
+                      {showReview ? <span title={reviewMessage(review)}>Review · {review.count} ឃ្លា</span> : hasScript
                         ? (isOcrOnlyPending
                           ? `SRT ចិន (${segmentCount} ឃ្លា) • រង់ចាំប្រែ`
                           : (epBrokenScan.textBrokenCount > 0
@@ -1360,7 +1379,7 @@ function BatchEpisodeCard({
                       </div>
                       <div style={{ fontSize: '11px', color: (isAudioOutdated || (!isAudioReady && hasScript && missingAudioCount === 0)) ? '#FBBF24' : 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {isAudioReady
-                          ? (isAudioOutdated ? 'សំឡេងចាស់ — គួរបង្កើតវិញ' : `រួចរាល់ (${segmentCount || '100%'} ឃ្លា)`)
+                          ? (isAudioOutdated ? 'សំឡេងចាស់ — គួរបង្កើតវិញ' : showReview ? `Review · ${review.count} ឃ្លា` : `រួចរាល់ (${segmentCount || '100%'} ឃ្លា)`)
                           : (hasScript
                             ? (missingAudioCount > 0
                               ? `នៅខ្វះ ${missingAudioCount} ឃ្លា`

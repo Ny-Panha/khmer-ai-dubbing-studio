@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useRef, useCallback, useMemo } from 'react';
 import { killSeparationApi } from '../../services/api';
+import { batchReviewMessage } from './scriptReview.js';
 import { fetchInteractiveApi, fetchResilientGet } from '../../services/api/client';
 import {
   checkEpisodeHasScript,
@@ -996,6 +997,7 @@ export function DubbingRunnerProvider({
     const completedEpIds = [];
     const failedEpIds = [];
     const reviewEpIds = [];
+    const completedWithReviewEpIds = [];
     const activeEpIds = new Set();
 
     // One abort controller + immutable origin payload per (series, step) running job.
@@ -1044,6 +1046,7 @@ export function DubbingRunnerProvider({
       completedEpIds: [],
       failedEpIds: [],
       reviewEpIds: [],
+      completedWithReviewEpIds: [],
       rateLimitPausedUntil: 0,
       force: Boolean(options.force),
       fillMissing: isFillMissingRun,
@@ -1296,6 +1299,7 @@ export function DubbingRunnerProvider({
                 throw new Error(stepResult?.error?.message || stepResult?.error || `Episode ${stepType} step failed`);
               } else if (!completedEpIds.includes(currentEp.id)) {
                 completedEpIds.push(currentEp.id);
+                if (stepResult?.completedWithReview) completedWithReviewEpIds.push(currentEp.id);
               }
               if (continuation !== 'abort' && activeEpIds.delete(currentEp.id)) {
                 markEpisodeInactiveForSeries(targetSeriesId, currentEp.id);
@@ -1537,6 +1541,7 @@ export function DubbingRunnerProvider({
 
         if (!completedEpIds.includes(currentEp.id)) {
           completedEpIds.push(currentEp.id);
+          if (stepResult?.completedWithReview) completedWithReviewEpIds.push(currentEp.id);
         }
         activeEpIds.delete(currentEp.id);
         markEpisodeInactiveForSeries(targetSeriesId, currentEp.id);
@@ -1583,12 +1588,14 @@ export function DubbingRunnerProvider({
         failedEpIds: [...failedEpIds],
         reviewEpIds: [...reviewEpIds],
         progress: 100,
-        message: finalSummaryMsg,
+        completedWithReviewEpIds,
+        message: batchReviewMessage(finalSummaryMsg, completedWithReviewEpIds, queue),
       });
 
       return createStepResult({
         status: STEP_STATUS.COMPLETED,
         count: queue.length,
+        ...(completedWithReviewEpIds.length ? { completedWithReviewEpIds } : {}),
         ...(reviewEpIds.length > 0 ? { reviewCount: reviewEpIds.length } : {}),
         ...(failedEpIds.length > 0 ? { failedCount: failedEpIds.length } : {}),
       });

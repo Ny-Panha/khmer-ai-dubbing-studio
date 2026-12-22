@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { reviewMessage, scriptReview } from '../../../features/dubbing-runner/scriptReview.js';
 import { Terminal, ChevronDown, ChevronUp, CheckCircle2, Loader2, AlertCircle } from 'lucide-react';
 import StudioConfirmDialog from '../../common/StudioConfirmDialog';
 import { subscribeToStepProgress } from '../../../services/stepProgressStream';
@@ -115,6 +116,8 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
 
   const isDone = Boolean(currentLive?.isDone || smoothProgress >= 100);
   const isFailed = Boolean(currentLive?.isFailed);
+  const review = isDone && !isFailed && !['cancelled', 'partial', 'review_needed'].includes(currentLive?.status)
+    ? scriptReview(ep?.scriptData, currentLive?.reviewSummary ?? ep?.summaryStats?.reviewSummary) : null;
   const logs = Array.isArray(currentLive?.logs) ? currentLive.logs : [];
 
   useEffect(() => {
@@ -167,7 +170,7 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
               textOverflow: 'ellipsis',
               letterSpacing: '-0.01em',
             }}>
-              {isFailed ? '⚠️ បរាជ័យក្នុងការបង្កើតសំឡេង' : (isDone ? '🎉 🎙️ 2. AI Translate Voice រួចរាល់ ១០០%' : '🎙️ 2. AI កំពុងបង្កើតសំឡេងខ្មែរ (Edge-TTS)...')}
+              {isFailed ? '⚠️ បរាជ័យក្នុងការបង្កើតសំឡេង' : review ? reviewMessage(review) : (isDone ? '🎉 🎙️ 2. AI Translate Voice រួចរាល់ ១០០%' : '🎙️ 2. AI កំពុងបង្កើតសំឡេងខ្មែរ (Edge-TTS)...')}
             </div>
             <div style={{
               fontSize: '0.68rem',
