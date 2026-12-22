@@ -486,7 +486,7 @@ test('Rule 2 (Consistency Pass + generic + userOverridden): Whole-episode majori
   assert.equal(finalSegs[21].voice, 'km-KH-PisethNeural');
 });
 
-test('Stage 6 Fast OCR upgrades weak models and applies final gender & derived voiceId', async () => {
+test('Script Fast honors explicit Flash Lite and applies final gender and derived voiceId', async () => {
   const calledModels = [];
   const mockAiClient = {
     models: {
@@ -518,7 +518,7 @@ test('Stage 6 Fast OCR upgrades weak models and applies final gender & derived v
     narratorGender: 'male',
   });
 
-  assert.deepEqual(calledModels, ['gemini-3.5-flash']);
+  assert.deepEqual(calledModels, ['gemini-3.5-flash-lite']);
   assert.equal(stage6Res.scriptSegments[0].speaker, 'អ្នកនាងលី');
   assert.equal(stage6Res.scriptSegments[0].voiceGender, 'female');
   assert.equal(stage6Res.scriptSegments[0].voiceId, 'km-KH-SreymomNeural');
@@ -554,7 +554,9 @@ test('Fast OCR continues beyond 65% without an unbound fs reference', async () =
       }),
       deduplicateFastOcrCues: (cues) => cues,
     }],
-    [pipelineRequire.resolve('./stages/stage4_analyzeDialogueAudio'), { analyzeDialogueAudio: async () => ({ audioSegments: [] }) }],
+    [pipelineRequire.resolve('./stages/stage4_analyzeDialogueAudio'), { analyzeDialogueAudio: async () => ({
+      audioSegments: [{ startSec: 1.15, endSec: 1.88, spokenChineseText: '你好多余' }],
+    }) }],
     [pipelineRequire.resolve('./stages/stage5_reconcileTimelineEvidence'), {
       reconcileTimelineEvidence: async () => ({ reconciledSegments: [], reconciliationMeta: {} }),
       corroborateOcrCuesWithAsr: (cues) => ({ cues }),
@@ -592,6 +594,8 @@ test('Fast OCR continues beyond 65% without an unbound fs reference', async () =
     assert.equal(result.reachedFinalizer, true);
     assert.ok(progress.some(({ stage, percent }) => stage === 'reconcileTimelineEvidence' && percent === 65));
     assert.equal(finalizerArgs.reconciledSegments[0].chineseText, '你好');
+    assert.equal(finalizerArgs.reconciledSegments[0].startSec, 1.15);
+    assert.equal(finalizerArgs.reconciledSegments[0].endSec, 1.88);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
