@@ -162,7 +162,7 @@ async function validateSubtitleTiming({ segments = [], sourceCues = null, durati
     const dynamicMinDur = availableSlot > 0.35 ? Math.min(availableSlot, readingTime) : Math.max(0.20, availableSlot);
 
     // A short measured utterance is valid even when the translation needs longer to read.
-    if (raw.timingSource !== 'asr' && rawDur < dynamicMinDur) {
+    if (raw.timingSource !== 'asr' && raw.timingSource !== 'asr_partial' && rawDur < dynamicMinDur) {
       microDurationsCorrected++;
       endSec = parseFloat((startSec + dynamicMinDur).toFixed(2));
       uncertainTiming = true;
