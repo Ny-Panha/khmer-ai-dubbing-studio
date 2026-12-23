@@ -117,6 +117,37 @@ def parse_emotion_and_text(raw_text):
     return clean, emotion, events_lower, is_pure_bgm, has_speech, is_singing
 
 
+def voiced_ends(audio, rate, tokens, offset, span_end):
+    """Extend a held vowel only while adjacent 40 ms frames remain periodic."""
+    ends = {}
+    onsets = [t for token, t in tokens if re.fullmatch(r"[\u4e00-\u9fff]", token)]
+    for start, next_start in zip(onsets, onsets[1:] + [span_end]):
+        if next_start - start <= 0.32:
+            continue
+        last_lag = None
+        for ms in range(240, 581, 20):
+            end = round(start + (ms + 40) / 1000, 2)
+            if end > next_start:
+                break
+            pos = round((start - offset + ms / 1000) * rate)
+            frame = audio[pos:pos + round(rate * 0.04)]
+            if len(frame) != round(rate * 0.04):
+                break
+            frame = frame - frame.mean()
+            energy = np.dot(frame, frame)
+            if energy < len(frame) * 0.01 ** 2:
+                break
+            corr = np.correlate(frame, frame, 'full')[len(frame) - 1:]
+            lo = round(rate / 400)
+            lag = lo + int(np.argmax(corr[lo:round(rate / 85)]))
+            if lag == lo or corr[lag] < 0.5 * energy or (last_lag and abs(lag / last_lag - 1) > 0.15):
+                break
+            last_lag = lag
+            if ms + 40 > 320:
+                ends[f"{start:.2f}".rstrip("0").rstrip(".") or "0"] = end
+    return ends
+
+
 def leading_evidence(audio, sample_rate, start, stop, previous_end, recognizer, tokens, offset):
     """Check for a clipped opening or a short repeated syllable missed by VAD."""
     if not tokens:
@@ -239,7 +270,8 @@ def main():
                                                              getattr(result, "timestamps", []))
                                          if 0 <= t < duration]
                                 prior = round((segments[-1]["endSec"] - args.start_offset) * sample_rate) if segments else 0
-                                timing = {"tokenTimes": times, **leading_evidence(
+                                timing = {"tokenTimes": times, "voicedEnds": voiced_ends(
+                                    audio, sample_rate, times, args.start_offset, global_end), **leading_evidence(
                                     audio, sample_rate, seg.start, seg.start + len(seg.samples),
                                     prior, recognizer, times, args.start_offset)}
                             segments.append({

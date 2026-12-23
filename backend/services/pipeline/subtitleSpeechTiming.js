@@ -1,3 +1,4 @@
+const { pinyin } = require('pinyin-pro');
 const { formatSecondsToTimecode } = require('./pipelineTypes');
 const { isBottomDialogueOcrCue, stripDecorativeSubtitleNoise } = require('./stages/stage3VisionBatchRunner');
 
@@ -17,7 +18,23 @@ function isCommon(ch) {
   return commonHan.has(ch);
 }
 
-function tokenMatch(cue, span) {
+// Timing-only fallback when ASR transcribes homophone(s) in place of OCR text
+// (e.g. 休沐/修木, 妈/马). Never rewrites the subtitle characters.
+function isHomophoneTimingMatch(text, chars) {
+  if (text.length < 5 || chars.length !== text.length) return false;
+  const diffs = [];
+  for (let j = 0; j < text.length; j++) {
+    if (chars[j] !== text[j]) diffs.push(j);
+  }
+  if (!diffs.length || (text.length - diffs.length) / text.length < 0.6) return false;
+  const adjacentPair = diffs.length === 2 && diffs[1] === diffs[0] + 1;
+  if (diffs.length > 1 && !adjacentPair) return false;
+  const srcPy = pinyin(text, { toneType: 'none', type: 'array' });
+  const tokPy = pinyin(chars.join(''), { toneType: 'none', type: 'array' });
+  return diffs.every(j => Boolean(srcPy[j]) && srcPy[j] === tokPy[j]);
+}
+
+function tokenMatch(cue, span, exactOnly = false) {
   const text = cue.chineseText;
   if (!/^[\u4e00-\u9fff]{3,80}$/.test(text) || !Array.isArray(span.tokenTimes) ||
       span.isPureBgm || span.isSinging || cue.manualTextOverridden) return null;
@@ -26,13 +43,14 @@ function tokenMatch(cue, span) {
   const tokens = span.tokenTimes.filter(t => /^[\u4e00-\u9fff]$/.test(t[0]));
   if (tokens.some(([, t], i) => !Number.isFinite(t) || t < span.startSec || t >= span.endSec ||
       (i && t < tokens[i - 1][1]))) return null;
+  const rawStart = Number.isFinite(cue.ocrStartSec) ? cue.ocrStartSec : cue.startSec;
   // Use the extra onset only when the subtitle corroborates the repeat.
   const repeat = span.leadingRepeat;
   if (tokens.length && Array.isArray(repeat) && text.startsWith(repeat[0] + repeat[0]) &&
       repeat[0] === tokens[0][0] && Number.isFinite(repeat[1]) && repeat[1] >= 0 &&
       repeat[1] < span.startSec && span.startSec - repeat[1] <= 0.75 &&
-      Math.abs(cue.startSec - repeat[1]) <= 0.3) tokens.unshift(repeat);
-  if (cue.startSec === 0 && Number.isFinite(span.openingOnset) && span.openingOnset >= 0 &&
+      Math.abs(rawStart - repeat[1]) <= 0.3) tokens.unshift(repeat);
+  if (rawStart <= 0.25 && Number.isFinite(span.openingOnset) && span.openingOnset >= 0 &&
       tokens[0]?.[1] <= 0.3 && span.openingOnset < tokens[0][1]) {
     tokens[0] = [tokens[0][0], span.openingOnset];
   }
@@ -43,20 +61,35 @@ function tokenMatch(cue, span) {
     const endIndex = i + text.length;
     const last = tokens[endIndex - 1][1];
     // Cap the last syllable at the next onset, VAD end, or a short tail before a pause.
-    const end = Math.min(tokens[endIndex]?.[1] ?? span.endSec, last + 0.32);
+    const measured = span.voicedEnds?.[last];
+    const tail = Number.isFinite(measured) && measured > last + 0.32 && measured <= last + 0.62
+      ? measured : last + 0.32;
+    const end = Math.min(tokens[endIndex]?.[1] ?? span.endSec, span.endSec, tail);
     if (end - start < 0.15 || Math.abs(end - cue.endSec) > 0.75 ||
         start >= cue.endSec || end <= cue.startSec) continue;
     const chars = tokens.slice(i, endIndex).map(t => t[0]);
     const k = chars.findIndex((ch, j) => ch !== text[j]);
+    if (exactOnly && k >= 0) continue;
     // Common spoken particles are interchangeable only for matching time.
     // Keep the actual subtitle spelling for translation.
     const particle = k > 0 && text.length >= 6 && /[啊呀]/.test(text[k]) && /[啊呀]/.test(chars[k]) &&
       chars.slice(k + 1).join('') === text.slice(k + 1);
-    if (k >= 0 && !particle && (text.length < 9 || k < 3 || k >= text.length - 3 ||
-        chars.slice(k + 1).join('') !== text.slice(k + 1))) continue;
-    const correction = k >= 0 && !particle && !isCommon(text[k]) && isCommon(chars[k]) && !cue.translationSource &&
+    const rareGlyphMatch = k >= 0 && !particle && text.length >= 9 && k >= 3 && k < text.length - 3 &&
+      chars.slice(k + 1).join('') === text.slice(k + 1);
+    const homophoneMatch = k >= 0 && !particle && !rareGlyphMatch && isHomophoneTimingMatch(text, chars);
+    if (k >= 0 && !particle && !rareGlyphMatch && !homophoneMatch) continue;
+    const correction = rareGlyphMatch && !isCommon(text[k]) && isCommon(chars[k]) && !cue.translationSource &&
       !cue.userOverridden && !cue.manualCharacterOverridden;
     matches.push({ span, start: round(start), end: round(end), corrected: correction ? chars.join('') : null });
+  }
+  // ASR may collapse an internal reduplicated verb. Never drop OCR text
+  // or accept another mismatch on this second pass.
+  if (!exactOnly && !matches.length && text.length >= 8) {
+    const pairs = [...text.matchAll(/(.)\1/gu)];
+    if (pairs.length === 1 && pairs[0].index >= 2 && pairs[0].index <= text.length - 4) {
+      const k = pairs[0].index;
+      return tokenMatch({ ...cue, chineseText: text.slice(0, k) + text.slice(k + 1) }, span, true);
+    }
   }
   return matches.length === 1 ? matches[0] : null;
 }
@@ -65,7 +98,8 @@ function timed(cue, start, end, source) {
   const duration = round(end - start);
   return {
     ...cue, timingSource: source, uncertainTiming: source !== 'asr',
-    ocrStartSec: cue.startSec, ocrEndSec: cue.endSec,
+    ocrStartSec: Number.isFinite(cue.ocrStartSec) ? cue.ocrStartSec : cue.startSec,
+    ocrEndSec: Number.isFinite(cue.ocrEndSec) ? cue.ocrEndSec : cue.endSec,
     startSec: start, endSec: end, sourceStartSec: start, sourceEndSec: end,
     speechStartSec: start, speechEndSec: end, duration, speechDuration: duration,
     availableSlotDuration: duration, slotDuration: duration,

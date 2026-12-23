@@ -169,6 +169,8 @@ function saveVerifiedChineseSrtCheckpoint(episodeDir, segments = []) {
           sourceCueId: c.sourceCueId || null,
           startSec: c.startSec,
           endSec: c.endSec,
+          ocrStartSec: Number.isFinite(c.ocrStartSec) ? c.ocrStartSec : c.startSec,
+          ocrEndSec: Number.isFinite(c.ocrEndSec) ? c.ocrEndSec : c.endSec,
           originalChineseText: c.originalChineseText || c.chineseText || c.textZh || '',
         })),
       }, null, 2),

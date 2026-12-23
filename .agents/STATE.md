@@ -5,6 +5,16 @@
 - **Zero Leftover Test Projects:** Tests MUST isolate temporary series/episode writes inside `os.tmpdir()` (or pass a temporary `projectsDir`) instead of `backend/uploads/projects/`. Any live test that writes a temporary folder or file MUST remove it in a `try/finally` block before exiting.
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
+## Last Session — Antigravity IDE 2026-12-23 07:34 UTC+7
+- Summary — Resumed uncommitted Codex Step 1 edits (voiced_ends, reduplicated verb collapse, possible_joint_reply badge, spokenKhmer rules). Fixed voiced_ends start=0.0 key, preserved ocrStartSec/ocrEndSec in verified_chinese_cues.json, widened openingOnset guard for legacy reruns (<=0.25s), added timing-only toneless pinyin homophone match (休沐/修木, 妈/马 -> unblocks #33), and added spokenKhmer guards for 憋着坏/កំហក and 主动送上门/កន្លែងស្លាប់. Live SS2 EP6 only job_1797985943505_a78bcae6 completed in 51.5s: 26 full / 7 partial / 4 OCR, review 24/37 (Timing 11, Voice 19). #1 0.14-2.19s, #26 31.01-32.42s, #27 male, #28 female, #31 possible_joint_reply, #22/#30/#33 fixed. Remaining honest flags on real mismatches/shouts/wide-IQR; Gemini 3.1 fallback still had #7 ប្រច័ណ្ឌ, #2 ឈឺចិត្ត, trailing ASCII periods. Focused Step 1 tests 45/45, Python voiced_ends OK, check:all PASS (213/213 core, lint/build/syntax OK). Backup E:/DragonDub-backups/SS2-ep6-1797985903817.
+- Active Environment — localhost:5000 running restarted backend daemon (task-116), queue idle; localhost:5175 Vite PID 6380. No Steps 2-4 run. No push executed. 4 pre-existing 12/22 Auto-Fit modified files left unstaged/untouched.
+- Next Steps — Review ahead commits (16 on main, 0 telegram_vip_bot/ changes) and confirm push. Optionally address Gemini fallback #7/#2 wording and trailing ASCII periods. Steps 2-4 deferred.
+
+## Last Session — Codex CLI 2026-12-23 07:13 UTC+7
+- Summary — Live EP6 only job_1797984730935_e56137ed completed with review in 57s. 22 full, 9 partial, 6 OCR. 25 timing/voice flags. #27 male #28 female. Backup E:/DragonDub-backups/SS2-ep6-1797984722942.
+- Active Environment — localhost:5000 PID 10196, queue idle.
+- Next Steps — Check #26 tail and #31 voice, Gemini wording especially #2,7,22,27,30,33. No Steps 2–4 or push.
+
 ## Last Session — Codex CLI 2026-12-23 07:10 UTC+7
 - Summary — Step 1 opening/repeated syllable recovery, consistent FFmpeg pitch clock, adjacent voice evidence, spoken Khmer prompt and guarded retry. New tests 6/6. Isolated EP6 audio + mocked translation replay, 22 full / 9 partial / 6 OCR, 25 timing or voice reviews. No episode writes.
 - Active Environment — localhost:5000 PID 15448 predates changes. 68 jobs, queue idle.
@@ -57,15 +67,15 @@
 - **Timestamp:** 2026-12-22 21:25 (UTC+7)
 - **Branch:** `main` (pushed to `origin/main`; backup branch `backup/main-pre-merge-20261222` kept at `b677e3a`; `telegram_vip_bot/` untouched)
 - **Merged Commits on `main` (above `b677e3a`):**
-  1. `80e6b15` � `fix(playback): timeline preview playback, Khmer voice scheduler, media stream 416 and Step 4 speech-interval edits (previously uncommitted on main)`
-  2. `6e14a40` (`autofit_voice_speed_script_duration`) � `fix(autofit): slot-locked Auto-Fit (script start/end truth, speed cap 1.25x, shorten+regen too-long, voice identity preserved)`
-  3. `7f8ff0d` � `Merge branch 'autofit_voice_speed_script_duration'`
+  1. `80e6b15` � `fix(playback): timeline preview playback, Khmer voice scheduler, media stream 416 and Step 4 speech-interval edits (previously uncommitted on main)`
+  2. `6e14a40` (`autofit_voice_speed_script_duration`) � `fix(autofit): slot-locked Auto-Fit (script start/end truth, speed cap 1.25x, shorten+regen too-long, voice identity preserved)`
+  3. `7f8ff0d` � `Merge branch 'autofit_voice_speed_script_duration'`
   *(Note: `asr_timing_speech_interval` worktree was clean at `b677e3a` with 0 commits ahead; Step 4 speech-interval work was already in `80e6b15`. Unrequested worktrees `auto_boy_girl_step1` and `fix_series_sync_404` were left untouched.)*
 - **Verification:**
-  - `npm run check:all` on `main`: **PASS** (6/6 gates in 15.44s � Backend lint, Frontend lint, Frontend Vite build, Backend syntax, Python workers, Core offline tests **212/212 PASS, 0 fail**).
+  - `npm run check:all` on `main`: **PASS** (6/6 gates in 15.44s � Backend lint, Frontend lint, Frontend Vite build, Backend syntax, Python workers, Core offline tests **212/212 PASS, 0 fail**).
   - `npm --prefix frontend run build`: **PASS** (1.98s).
   - Feature suites (`auto_fit_slot_locked_script_duration.test.js`, `selective_clean_bgm.test.js`, `speechIntervals.test.js`): **20/20 PASS, 0 fail**.
-  - Live Studio (`http://localhost:5175` + restarted backend on port `5000`): **PARTIAL** � Studio opens cleanly (`Online`, 0 fatal errors), `SS2/ep_6` (`36` segments) Step 3 Auto-Fit ran (`200 OK`, `? Auto-Fit ???????`), every voice clip `#1..#23+` stays locked to its script start (no slot shifting), boy/girl voices preserved (`???? 30`, `????? 6`), screenshot verified. Clips longer than very short slots at `1.25x` cap still stagger to `A2/A3` with `??` badges; Step 4 Demucs Clean BGM was not triggered live on `ep_6` (verified offline via unit tests).
+  - Live Studio (`http://localhost:5175` + restarted backend on port `5000`): **PARTIAL** � Studio opens cleanly (`Online`, 0 fatal errors), `SS2/ep_6` (`36` segments) Step 3 Auto-Fit ran (`200 OK`, `? Auto-Fit ???????`), every voice clip `#1..#23+` stays locked to its script start (no slot shifting), boy/girl voices preserved (`???? 30`, `????? 6`), screenshot verified. Clips longer than very short slots at `1.25x` cap still stagger to `A2/A3` with `??` badges; Step 4 Demucs Clean BGM was not triggered live on `ep_6` (verified offline via unit tests).
 - **Active Environment:** `main` synced with `origin/main`; Backend running on `http://localhost:5000` (main); Frontend Vite dev running on `http://localhost:5175`.
 - **Next Steps:** Run Step 4 Clean BGM live on `SS2/ep_6` when ready, and decide whether to merge remaining uncommitted work in `auto_boy_girl_step1` / `fix_series_sync_404`.
 

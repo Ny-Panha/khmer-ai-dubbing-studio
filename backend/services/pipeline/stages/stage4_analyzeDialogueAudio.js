@@ -292,7 +292,7 @@ async function analyzeDialogueAudio({
   }
 
   const cachePath = getAudioCachePath(videoPath, startOffsetSec, durationSec,
-    tokenTiming ? modelName + '_tokens_v2' : modelName);
+    tokenTiming ? modelName + '_tokens_v3' : modelName);
   if (force && cachePath && fs.existsSync(cachePath)) {
     try { fs.unlinkSync(cachePath); } catch (_) {}
   }

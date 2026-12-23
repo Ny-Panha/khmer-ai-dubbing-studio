@@ -1017,6 +1017,7 @@ async function generateModeSpecificScript({
           ...(resolvedDetectedGender !== 'unknown' ? { detectedGender: resolvedDetectedGender } : {}),
           ...((hasRealAcousticPitch || (!isFastOcrMode && resolvedAcousticHint !== 'unknown')) ? { acousticGenderHint: resolvedAcousticHint } : {}),
           ...(s.pitchContext?.startsWith('raised_') ? { pitchNote: 'Raised voice, pitch unreliable. Use dialogue and speaker continuity.' } : {}),
+          ...(s.pitchContext === 'possible_joint_reply' ? { pitchNote: 'Possible joint reply. Do not infer a single speaker from the pronoun or pitch.' } : {}),
           ...(s.pitchContext === 'high_continuation' ? { pitchNote: 'Possible continuation of higher voice, verify from dialogue.' } : {}),
           ...(pitchVal ? {
             acousticPitchHz: Math.round(pitchVal),
@@ -1096,7 +1097,7 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 - រក្សាអក្ខរាវិរុទ្ធ Pinyin របស់តួអង្គនីមួយៗឱ្យដូចគ្នាបេះបិទគ្រប់ភាគតាម [SERIES CHARACTER GLOSSARY] (ឧ. ភាគ ១ សរសេរ Lin Feng ភាគ ២ ត្រូវតែ Lin Feng ដដែល ហាមដូរទៅ Lin Fong)!
 - កុំយកវចនានុក្រមរបស់ Series មួយទៅប្រើលើ Series ផ្សេងដោយស្វ័យប្រវត្តិ។
 
-${isFastOcrMode ? 'អានមួយឃ្លាម្តងដូចជាកំពុងនិយាយទៅកាន់អ្នកនៅមុខ។ រក្សាអ្នកធ្វើ សកម្មភាព កម្មបទ និងពាក្យបដិសេធក្នុងឃ្លាដើម។ កុំខ្ចីសកម្មភាពពីឃ្លាជាប់គ្នា។ ប្រើពាក្យសាមញ្ញដូចជា «គេចេះតែថាខ្ញុំលួច» សម្រាប់ 非说我偷 និង «មករកដល់កន្លែងដោយខ្លួនឯង» សម្រាប់ 主动送上门 តាមបរិបទ។ ពិនិត្យស្រៈជាន់គ្នាមុនឆ្លើយ។' : ''}
+${isFastOcrMode ? 'អានមួយឃ្លាម្តងដូចជាកំពុងនិយាយទៅកាន់អ្នកនៅមុខ។ រក្សាអ្នកធ្វើ សកម្មភាព កម្មបទ និងពាក្យបដិសេធក្នុងឃ្លាដើម។ កុំខ្ចីសកម្មភាពពីឃ្លាជាប់គ្នា។ ប្រើពាក្យសាមញ្ញដូចជា «គេចេះតែថាខ្ញុំលួច» សម្រាប់ 非说我偷 និង «មករកដល់កន្លែងដោយខ្លួនឯង» សម្រាប់ 主动送上门 តាមបរិបទ។ រក្សាឈ្មោះម្ហូប (火锅 ស៊ុបឆ្នាំងក្ដៅ) និងកម្មបទក្នុងសំណួរ 谁…谁的…។ 专门 មិនមែន «បម្រុង» ទេ។ ពិនិត្យស្រៈជាន់គ្នាមុនឆ្លើយ។' : ''}
 
 5. បកប្រែសម្រាប់សំឡេង DUBBING & កំហិតពាក្យតាម DURATIONS (ADVISORY WORD BUDGET FOR TTS):
 - ប្រើភាសាខ្មែរដែលមនុស្សនិយាយពិតៗ។ បកប្រែឱ្យខ្លី ចំខ្លឹមសារ រក្សាអត្ថន័យ អារម្មណ៍ និងទំនាក់ទំនងរបស់តួអង្គ។

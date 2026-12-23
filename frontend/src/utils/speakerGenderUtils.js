@@ -86,8 +86,9 @@ export function resolveSegmentGenderBadgeState(seg) {
   let label = voiceMeta.label;
   let shortLabel = voiceMeta.label;
   if (gender === 'uncertain') {
-    label = 'សង្ស័យ ?';
-    shortLabel = 'សង្ស័យ';
+    const possibleJoint = seg?.pitchContext === 'possible_joint_reply';
+    label = possibleJoint ? 'អាចនិយាយរួមគ្នា' : 'សង្ស័យ ?';
+    shortLabel = possibleJoint ? 'រួមគ្នា?' : 'សង្ស័យ';
   } else if (gender === 'female') {
     label = 'ស្រី · ស្រីមុំ';
     shortLabel = 'ស្រី';

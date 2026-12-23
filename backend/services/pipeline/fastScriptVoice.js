@@ -93,6 +93,18 @@ function contextualizePitch(cues) {
       anchor = lower = null;
       continue;
     }
+    // A short deictic answer can be a joint shout. Mixed pitch alone
+    // cannot identify either speaker, so keep a provisional voice.
+    const previous = cues[index - 1];
+    if (previous && cue.startSec >= previous.endSec && cue.startSec - previous.endSec <= 0.45 &&
+        cue.endSec - cue.startSec <= 1 && cue.acousticAmbiguous && cue.voicedRatio < 0.5 &&
+        cue.pitchP25 <= 155 && cue.pitchP75 >= 185 &&
+        /(?:你俩|你倆|你们两|你們兩|你两|你們倆).*[谁誰]/u.test(sourceText(previous)) &&
+        /^[他她你我][啊呀!！。]*$/u.test(sourceText(cue))) {
+      cue.pitchContext = 'possible_joint_reply';
+      anchor = lower = null;
+      continue;
+    }
     const loud = levels.length >= 6 && cue.levelDb >= typical + 2;
     if (pairs.has(cue) || (loud && cue.pitchHz >= 180 && cue.pitchHz <= 230 && cue.acousticGender === 'female')) {
       cue.acousticGender = 'unknown';
@@ -152,7 +164,7 @@ function pitchVoice(gender) {
 function applyFastVoiceEvidence(cue) {
   if (isVoiceLocked(cue)) return cue;
   const gender = cue.acousticGender;
-  const reliable = ['male', 'female'].includes(gender) && cue.acousticConfidence >= 0.7 &&
+  const reliable = cue.pitchContext !== 'possible_joint_reply' && ['male', 'female'].includes(gender) && cue.acousticConfidence >= 0.7 &&
     !cue.bgmSuspected && !cue.acousticAmbiguous && !cue.hasMultipleSpeakers;
   const conflict = ['male', 'female'].includes(cue.visualGender) && cue.visualGender !== gender;
   if (!reliable || conflict) {
