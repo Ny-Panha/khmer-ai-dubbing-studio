@@ -1824,3 +1824,8 @@ Next Steps — Align source timing across gain paths, keep fades inside speech a
 Summary — Zero Smart padding/merge, inward 40ms fades, v3 cache regenerated for Turbo and Studio. Source intervals drive per-sample FFmpeg gains, proxy and scheduled Web Audio. EP6 preview/export interval comparison 24/24. Studio PCM16 gap 2.19–2.23 RMS 60.579 identical, skipTts 29–30.08 RMS 5517.640 identical, speech 0.30–2 RMS 289.845 matches stem vs original 3843.825. FFmpeg gain at 15% preserved gap and interjection samples. check:all 214 passed, focused 17 passed, proxy 7 passed with temp projects directory initialized. See ep6-fixed-rms.txt, ep6-export.log, ep6-step4-final-check.log in .agents.
 Active Environment — localhost:5175, localhost:5000 PID 8356 still pre-fix. Verified using fresh Node processes. No Git branch change or push.
 Next Steps — Restart backend when idle, verify live browser audio. Actual renderDubbedVideoWithDucking blocked by Step 3 past_slot and overlap guard. Fix those cues and retest final MP4. No guard bypass.
+
+### Last Session — CLI 2026-12-23T17:12:19.3009329+07:00
+Summary — Fast-forwarded main from 5ed61af to 47d9ec2 with Step 3 placement, pitch-scan removal, Auto-Fit, Smart gap fixes and EP6 evidence. npm run check:all passed all gates (214 core tests). Push target origin/main on Ny-Panha/khmer-ai-dubbing-studio. Verify published tip using git ls-remote origin refs/heads/main.
+Active Environment — backend localhost:5000, frontend localhost:5175. No restart during merge.
+Next Steps — Resolve EP6 Step 3 slot/overlap failures before final MP4 verification and test live Smart preview after backend restart.
