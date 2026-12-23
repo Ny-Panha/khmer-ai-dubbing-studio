@@ -543,6 +543,7 @@ async function finalizeStages6To10AndPersist({
   const stage7Start = Date.now();
   const validationRes = await translateAndValidateKhmer({
     scriptSegments: scriptResult.scriptSegments,
+    fastOcr: fast,
     sourceCues: mode === GENERATION_MODES.MODE_B_RECAP ? null : reconciledSegments,
     mode: scriptResult.mode,
   });

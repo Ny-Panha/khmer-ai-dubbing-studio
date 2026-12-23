@@ -117,6 +117,47 @@ def parse_emotion_and_text(raw_text):
     return clean, emotion, events_lower, is_pure_bgm, has_speech, is_singing
 
 
+def leading_evidence(audio, sample_rate, start, stop, previous_end, recognizer, tokens, offset):
+    """Check for a clipped opening or a short repeated syllable missed by VAD."""
+    if not tokens:
+        return {}
+    lo = max(previous_end, start - int(0.75 * sample_rate))
+    width = sample_rate // 50
+    count = (start - lo) // width
+    if count < 3:
+        return {}
+    frames = audio[lo:lo + count * width].reshape(count, width)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    if lo == 0 and offset == 0 and start <= 0.25 * sample_rate:
+        opening = audio[:int(0.32 * sample_rate)]
+        blocks = opening[:len(opening) // width * width].reshape(-1, width)
+        voiced = np.sqrt(np.mean(blocks ** 2, axis=1)) > 0.02
+        hits = np.flatnonzero(voiced[:-2] & voiced[1:-1] & voiced[2:])
+        if len(hits):
+            return {"openingOnset": round(int(hits[0]) * width / sample_rate, 2)}
+    # Require at least two active frames followed by a pause before VAD.
+    active = rms > max(0.015, np.median(rms) * 3)
+    pairs = np.flatnonzero(active[:-1] & active[1:])
+    if not len(pairs) or pairs[-1] >= count - 6:
+        return {}
+    prefix = [ch for ch, _ in tokens if re.fullmatch(r"[\u4e00-\u9fff]", ch)][:3]
+    if len(prefix) != 3 or prefix[0] == prefix[1]:
+        return {}
+    check = recognizer.create_stream()
+    check.accept_waveform(sample_rate, np.asarray(audio[lo:min(stop, start + 2 * sample_rate)], dtype=np.float32))
+    recognizer.decode_stream(check)
+    decoded = [(ch, t) for ch, t in zip(check.result.tokens, check.result.timestamps)
+               if re.fullmatch(r"[\u4e00-\u9fff]", ch)]
+    if [ch for ch, _ in decoded[:4]] != [prefix[0], *prefix]:
+        return {}
+    onset = lo + int(pairs[-1]) * width
+    while onset > lo and active[(onset - lo) // width - 1]:
+        onset -= width
+    if abs(decoded[0][1] - (onset - lo) / sample_rate) > 0.2:
+        return {}
+    return {"leadingRepeat": [prefix[0], round(offset + onset / sample_rate, 2)]}
+
+
 def main():
     args = parse_args()
     temp_cleanup = None
@@ -190,6 +231,17 @@ def main():
                         if clean_text and re.search(r"[\u4e00-\u9fa5a-zA-Z0-9]", clean_text):
                             global_start = round(args.start_offset + start_rel, 2)
                             global_end = round(global_start + duration, 2)
+                            timing = {}
+                            if args.token_times:
+                                result = stream.result
+                                times = [[token, round(global_start + t, 2)]
+                                         for token, t in zip(getattr(result, "tokens", []),
+                                                             getattr(result, "timestamps", []))
+                                         if 0 <= t < duration]
+                                prior = round((segments[-1]["endSec"] - args.start_offset) * sample_rate) if segments else 0
+                                timing = {"tokenTimes": times, **leading_evidence(
+                                    audio, sample_rate, seg.start, seg.start + len(seg.samples),
+                                    prior, recognizer, times, args.start_offset)}
                             segments.append({
                                 "startSec": global_start,
                                 "endSec": global_end,
@@ -198,13 +250,7 @@ def main():
                                 "sourceEndSec": global_end,
                                 "spokenChineseText": clean_text,
                                 "rawSenseVoiceText": raw_result,
-                                # SenseVoice offsets belong to this VAD span, not the whole chunk.
-                                **({"tokenTimes": [
-                                    [token, round(global_start + offset, 2)]
-                                    for token, offset in zip(getattr(stream.result, "tokens", []),
-                                                             getattr(stream.result, "timestamps", []))
-                                    if 0 <= offset < duration
-                                ]} if args.token_times else {}),
+                                **timing,
                                 "emotion": emotion,
                                 "audioEvents": events,
                                 "isBgm": bool(events and "bgm" in events),

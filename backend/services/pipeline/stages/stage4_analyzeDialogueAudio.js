@@ -292,7 +292,7 @@ async function analyzeDialogueAudio({
   }
 
   const cachePath = getAudioCachePath(videoPath, startOffsetSec, durationSec,
-    tokenTiming ? modelName + '_tokens_v1' : modelName);
+    tokenTiming ? modelName + '_tokens_v2' : modelName);
   if (force && cachePath && fs.existsSync(cachePath)) {
     try { fs.unlinkSync(cachePath); } catch (_) {}
   }
@@ -804,7 +804,10 @@ async function enrichCuesWithAcousticPitch(audioFilePath, cues = [], options = {
 
   try {
     const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
-    const ffmpegBin = ffmpegInstaller.path;
+    // Match the decoder used by extractAudio. Different builds can disagree
+    // about AAC priming and MP4 edit lists, shifting pitch across a cue cut.
+    const ffmpegBin = options.measureLevel
+      ? require('../../ffmpeg/ffmpegProbeAndFrames').FFMPEG_PATH : ffmpegInstaller.path;
 
     const ffmpegArgs = ['-y', '-threads', '2'];
     if (startOffsetSec > 0) {

@@ -26,6 +26,16 @@ function tokenMatch(cue, span) {
   const tokens = span.tokenTimes.filter(t => /^[\u4e00-\u9fff]$/.test(t[0]));
   if (tokens.some(([, t], i) => !Number.isFinite(t) || t < span.startSec || t >= span.endSec ||
       (i && t < tokens[i - 1][1]))) return null;
+  // Use the extra onset only when the subtitle corroborates the repeat.
+  const repeat = span.leadingRepeat;
+  if (tokens.length && Array.isArray(repeat) && text.startsWith(repeat[0] + repeat[0]) &&
+      repeat[0] === tokens[0][0] && Number.isFinite(repeat[1]) && repeat[1] >= 0 &&
+      repeat[1] < span.startSec && span.startSec - repeat[1] <= 0.75 &&
+      Math.abs(cue.startSec - repeat[1]) <= 0.3) tokens.unshift(repeat);
+  if (cue.startSec === 0 && Number.isFinite(span.openingOnset) && span.openingOnset >= 0 &&
+      tokens[0]?.[1] <= 0.3 && span.openingOnset < tokens[0][1]) {
+    tokens[0] = [tokens[0][0], span.openingOnset];
+  }
   const matches = [];
   for (let i = 0; i + text.length <= tokens.length; i++) {
     const start = tokens[i][1];
@@ -38,9 +48,13 @@ function tokenMatch(cue, span) {
         start >= cue.endSec || end <= cue.startSec) continue;
     const chars = tokens.slice(i, endIndex).map(t => t[0]);
     const k = chars.findIndex((ch, j) => ch !== text[j]);
-    if (k >= 0 && (text.length < 9 || k < 3 || k >= text.length - 3 ||
+    // Common spoken particles are interchangeable only for matching time.
+    // Keep the actual subtitle spelling for translation.
+    const particle = k > 0 && text.length >= 6 && /[啊呀]/.test(text[k]) && /[啊呀]/.test(chars[k]) &&
+      chars.slice(k + 1).join('') === text.slice(k + 1);
+    if (k >= 0 && !particle && (text.length < 9 || k < 3 || k >= text.length - 3 ||
         chars.slice(k + 1).join('') !== text.slice(k + 1))) continue;
-    const correction = k >= 0 && !isCommon(text[k]) && isCommon(chars[k]) && !cue.translationSource &&
+    const correction = k >= 0 && !particle && !isCommon(text[k]) && isCommon(chars[k]) && !cue.translationSource &&
       !cue.userOverridden && !cue.manualCharacterOverridden;
     matches.push({ span, start: round(start), end: round(end), corrected: correction ? chars.join('') : null });
   }

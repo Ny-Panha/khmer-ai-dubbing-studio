@@ -1,3 +1,4 @@
+const { spokenKhmerIssue } = require('../spokenKhmer');
 const {
   stripPunctuationForSpeech,
   isSuspiciouslyShortKhmerTranslation,
@@ -34,7 +35,7 @@ const {
  * @param {string} [params.mode='dialogue']
  * @returns {Promise<{ validatedSegments: Array, validationReport: object }>}
  */
-async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = null, mode = 'dialogue', genre = '' }) {
+async function translateAndValidateKhmer({ fastOcr = false, scriptSegments = [], sourceCues = null, mode = 'dialogue', genre = '' }) {
   const validatedSegments = [];
   let reviewNeededCount = 0;
   let translatedCount = 0;
@@ -113,7 +114,9 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
       isPureDescriptiveSoundLabel(khmerText)
     );
     const hasAnyKhmerLetter = /[\u1780-\u17B3]/.test(khmerText);
-    const qualityCheck = validateKhmerTranslationQuality(khmerText, origChinese, seg);
+    const issue = fastOcr && !keepOriginalCue && !seg.manualTextOverridden && seg.translationSource !== 'manual' &&
+      !seg.userOverridden && spokenKhmerIssue(origChinese, khmerText);
+    const qualityCheck = issue || validateKhmerTranslationQuality(khmerText, origChinese, seg);
     const isRecapMode = mode === 'recap' || mode === 'cinematic_recap';
     const isManualText = Boolean(seg.manualTextOverridden || seg.translationSource === 'manual' || seg.userOverridden);
     const bookishIssues = (!keepOriginalCue && !isRecapMode && !isManualText && khmerText)
@@ -172,6 +175,7 @@ async function translateAndValidateKhmer({ scriptSegments = [], sourceCues = nul
       seg.reviewNeeded = true;
       errors.push(`ប្រើពាក្យពណ៌នា "${khmerText}" ជំនួសសំឡេងពិត "${origChinese}" (ត្រូវបកប្រែជាសំឡេងខ្មែរធម្មជាតិសម្រាប់ TTS)`);
     } else if (!qualityCheck.valid) {
+      if (issue) errors.push(issue.reason);
       missingTranslationCount++;
       missingCueIds.push(seg.sourceCueId || seg.segmentId || idx + 1);
       seg.translationStatus = 'review_needed';

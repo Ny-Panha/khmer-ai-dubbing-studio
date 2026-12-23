@@ -437,6 +437,8 @@ function buildStage6SeriesGlossaryPrompt(seriesGlossary = {}) {
   return out;
 }
 
+const { spokenKhmerIssue } = require('../spokenKhmer');
+
 function buildSingleLineRescueFeedback(qualityRes = null, candidateKhmer = '', sourceChinese = '', speaker = {}) {
   if (!qualityRes || qualityRes.valid) return '';
   const code = String(qualityRes.code || 'VALIDATION_FAILED');
@@ -1094,6 +1096,8 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 - រក្សាអក្ខរាវិរុទ្ធ Pinyin របស់តួអង្គនីមួយៗឱ្យដូចគ្នាបេះបិទគ្រប់ភាគតាម [SERIES CHARACTER GLOSSARY] (ឧ. ភាគ ១ សរសេរ Lin Feng ភាគ ២ ត្រូវតែ Lin Feng ដដែល ហាមដូរទៅ Lin Fong)!
 - កុំយកវចនានុក្រមរបស់ Series មួយទៅប្រើលើ Series ផ្សេងដោយស្វ័យប្រវត្តិ។
 
+${isFastOcrMode ? 'អានមួយឃ្លាម្តងដូចជាកំពុងនិយាយទៅកាន់អ្នកនៅមុខ។ រក្សាអ្នកធ្វើ សកម្មភាព កម្មបទ និងពាក្យបដិសេធក្នុងឃ្លាដើម។ កុំខ្ចីសកម្មភាពពីឃ្លាជាប់គ្នា។ ប្រើពាក្យសាមញ្ញដូចជា «គេចេះតែថាខ្ញុំលួច» សម្រាប់ 非说我偷 និង «មករកដល់កន្លែងដោយខ្លួនឯង» សម្រាប់ 主动送上门 តាមបរិបទ។ ពិនិត្យស្រៈជាន់គ្នាមុនឆ្លើយ។' : ''}
+
 5. បកប្រែសម្រាប់សំឡេង DUBBING & កំហិតពាក្យតាម DURATIONS (ADVISORY WORD BUDGET FOR TTS):
 - ប្រើភាសាខ្មែរដែលមនុស្សនិយាយពិតៗ។ បកប្រែឱ្យខ្លី ចំខ្លឹមសារ រក្សាអត្ថន័យ អារម្មណ៍ និងទំនាក់ទំនងរបស់តួអង្គ។
 - ប្រើ maxKhmerWords ជាគោលដៅ មិនមែនជាកំហិតដាច់ខាត។ ហាមលុបព័ត៌មានសំខាន់ដើម្បីឱ្យសំឡេងខ្លី។
@@ -1513,6 +1517,7 @@ Return JSON ONLY matching this schema:
     }
 
     // Bounded Auto-Retry for isolated omitted/broken, severely truncated, or Tier-A bookish lines (never touches already healthy segments)
+    const spokenIssue = (src, kh) => isFastOcrMode && spokenKhmerIssue(src, kh);
     const needsStage6AutoRetry = (seg) => {
       if (!seg || hasManualTextOverride(seg) || shouldSkipNonSpeechTts(seg)) return false;
       const srcCn = String(seg.originalChineseText || seg.chineseText || seg.originalText || '').trim();
@@ -1528,7 +1533,7 @@ Return JSON ONLY matching this schema:
         isRecap: false,
         durationSec: seg.duration,
       });
-      return bookish.totalHard > 0;
+      return bookish.totalHard > 0 || Boolean(spokenIssue(srcCn, seg.khmerTranslatedText));
     };
     const missingRetryIndices = [];
     for (let idx = 0; idx < dialogueList.length; idx++) {
@@ -1541,7 +1546,10 @@ Return JSON ONLY matching this schema:
             isRecap: false,
             durationSec: s.duration,
           });
-          if (bookish.totalHard > 0) {
+          const issue = spokenIssue(srcCn, s.khmerTranslatedText);
+          if (issue) {
+            rejectedByGlobalIdx.set(idx, { quality: issue, candidateKhmer: s.khmerTranslatedText });
+          } else if (bookish.totalHard > 0) {
             rejectedByGlobalIdx.set(idx, {
               quality: { valid: false, code: 'BOOKISH_KHMER', reason: formatBookishRepairFeedback(bookish) },
               candidateKhmer: s.khmerTranslatedText,
@@ -1715,6 +1723,11 @@ Return JSON ONLY matching this schema:
               const prevBookish = prevKhmer ? detectBookishKhmerIssues(prevKhmer, { genre: effectiveGenre, isRecap: false, durationSec: targetSeg.duration }) : { totalHard: 0 };
               const candKhmer = cleanKhmerDialogueText(t.khmerText || t.khmerTranslatedText || t.khmer || t.khmer_dialogue || '');
               const candBookish = candKhmer ? detectBookishKhmerIssues(candKhmer, { genre: effectiveGenre, isRecap: false, durationSec: targetSeg.duration }) : { totalHard: 0 };
+              const issue = spokenIssue(srcCn, candKhmer);
+              if (issue) {
+                rejectedByGlobalIdx.set(globalIdx, { quality: issue, candidateKhmer: candKhmer });
+                continue;
+              }
               if (wasOnlyShort && (!candKhmer || isSuspiciouslyShortKhmerTranslation(srcCn, candKhmer))) {
                 continue;
               }
@@ -1947,7 +1960,7 @@ Return ONE JSON object ONLY:
                   continue;
                 }
                 const preQuality = candKh
-                  ? validateKhmerTranslationQuality(candKh, srcCn, targetSeg)
+                  ? spokenIssue(srcCn, candKh) || validateKhmerTranslationQuality(candKh, srcCn, targetSeg)
                   : { valid: false, code: 'EMPTY_TRANSLATION', reason: 'Empty Khmer translation' };
                 if (!preQuality.valid) {
                   lastRejectCode = preQuality.code || 'INVALID';

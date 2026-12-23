@@ -66,14 +66,35 @@ function contextualizePitch(cues) {
     .map(c => c.pitchHz).sort((a, b) => a - b);
   const medianPitch = pitches[Math.floor(pitches.length / 2)];
   let anchor = null;
+  // Check both sides of a shout. The quieter line can precede or follow it.
+  // Never propagate a tentative assignment through a chain of weak cues.
+  const eligible = c => c && !isVoiceLocked(c) && !c.hasMultipleSpeakers &&
+    !['male', 'female'].includes(c.visualGender) && c.asrSpanStart != null;
+  const pairs = new Set();
+  for (let i = 1; i < cues.length && pitches.length >= 12; i++) {
+    const a = cues[i - 1], b = cues[i];
+    if (!eligible(a) || !eligible(b) || a.asrSpanStart !== b.asrSpanStart ||
+        b.startSec < a.endSec || b.startSec - a.endSec > 0.5) continue;
+    const [steady, shout] = a.acousticGender === 'unknown' ? [b, a] : [a, b];
+    if (steady.acousticGender !== 'female' || steady.bgmSuspected || steady.acousticAmbiguous ||
+        !(steady.pitchHz >= 180 && steady.pitchHz <= medianPitch * 0.82 &&
+          steady.pitchP75 <= medianPitch * 0.9 && steady.voicedRatio >= 0.55 &&
+          steady.endSec - steady.startSec >= 0.6 && steady.levelDb >= typical) ||
+        !(shout.acousticGender === 'unknown' && shout.levelDb >= typical + 2 &&
+          shout.voicedRatio >= 0.65 && shout.pitchIqr >= 72 && shout.pitchHz <= 225 &&
+          Math.abs(shout.pitchHz - steady.pitchHz) <= 35 &&
+          Math.abs(shout.pitchP25 - steady.pitchP25) <= 30)) continue;
+    pairs.add(steady);
+    pairs.add(shout);
+  }
   let lower = null;
-  for (const cue of cues) {
+  for (const [index, cue] of cues.entries()) {
     if (isVoiceLocked(cue) || cue.hasMultipleSpeakers || ['male', 'female'].includes(cue.visualGender)) {
       anchor = lower = null;
       continue;
     }
     const loud = levels.length >= 6 && cue.levelDb >= typical + 2;
-    if (loud && cue.pitchHz >= 180 && cue.pitchHz <= 230 && cue.acousticGender === 'female') {
+    if (pairs.has(cue) || (loud && cue.pitchHz >= 180 && cue.pitchHz <= 230 && cue.acousticGender === 'female')) {
       cue.acousticGender = 'unknown';
       cue.acousticAmbiguous = true;
       cue.acousticConfidence = Math.min(0.5, cue.acousticConfidence || 0);
@@ -82,7 +103,7 @@ function contextualizePitch(cues) {
       const lowerRegister = pitches.length >= 12 && cue.voicedRatio >= 0.55 &&
         cue.pitchHz <= medianPitch * 0.82 && cue.pitchP75 <= medianPitch * 0.9 &&
         !cue.bgmSuspected && cue.endSec - cue.startSec >= 0.6;
-      cue.pitchContext = lowerRegister ? 'raised_lower' : 'raised_voice';
+      cue.pitchContext = pairs.has(cue) || lowerRegister ? 'raised_lower' : 'raised_voice';
       if (cue.voiceGender === 'female') cue.voiceGender = 'unknown';
       if (cue.audioGender === 'female') cue.audioGender = 'unknown';
     }
@@ -100,8 +121,16 @@ function contextualizePitch(cues) {
       anchor = null;
       continue;
     }
+    const next = cues[index + 1];
+    const nextSupportsHigh = eligible(next) && next.asrSpanStart === cue.asrSpanStart &&
+      next.timingSource === 'asr' && next.startSec >= cue.endSec && next.startSec - cue.endSec <= 0.2 &&
+      next.acousticGender === 'female' && next.acousticConfidence >= 0.7 && !next.bgmSuspected &&
+      next.voicedRatio >= 0.55 && next.pitchP25 >= 200 && Math.abs(next.pitchHz - cue.pitchHz) <= 25;
     if (cue.acousticGender === 'female' && cue.acousticConfidence >= 0.7 && !cue.bgmSuspected) {
       anchor = cue;
+    } else if (nextSupportsHigh && cue.acousticGender === 'unknown' && cue.pitchIqr >= 72) {
+      cue.pitchContext = 'high_continuation';
+      anchor = null;
     } else if (anchor && cue.acousticGender === 'unknown' && cue.pitchIqr >= 72 &&
         anchor.asrSpanStart === cue.asrSpanStart && cue.endSec - anchor.startSec <= 4 &&
         cue.startSec >= anchor.endSec && cue.startSec - anchor.endSec <= 0.3) {

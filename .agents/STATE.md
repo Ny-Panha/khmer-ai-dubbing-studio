@@ -5,6 +5,16 @@
 - **Zero Leftover Test Projects:** Tests MUST isolate temporary series/episode writes inside `os.tmpdir()` (or pass a temporary `projectsDir`) instead of `backend/uploads/projects/`. Any live test that writes a temporary folder or file MUST remove it in a `try/finally` block before exiting.
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
+## Last Session — Codex CLI 2026-12-23 07:10 UTC+7
+- Summary — Step 1 opening/repeated syllable recovery, consistent FFmpeg pitch clock, adjacent voice evidence, spoken Khmer prompt and guarded retry. New tests 6/6. Isolated EP6 audio + mocked translation replay, 22 full / 9 partial / 6 OCR, 25 timing or voice reviews. No episode writes.
+- Active Environment — localhost:5000 PID 15448 predates changes. 68 jobs, queue idle.
+- Next Steps — Restart before live validation. New Gemini wording and real long-video performance unverified. No Steps 2–4 or push.
+
+## Last Session — Codex CLI 2026-12-23 07:01 UTC+7
+- Summary — Live SS2 EP6 only job_1797983955552_01534391 completed with review. 19 full, 11 partial, 7 OCR. Saved 37 cues, 29 review. Backup E:/DragonDub-backups/SS2-ep6-1797983947393.
+- Active Environment — localhost:5000 PID 15448 queue idle.
+- Next Steps — Review #27/28 swapped voices, early speech at #1 and #26, and Khmer wording. Steps 2–4 and push deferred.
+
 ## Last Session — Codex CLI 2026-12-23 06:56 UTC+7
 - Summary — Script Fast token timing, guarded OCR substitution, manual edit matching, and provisional pitch context. Nine focused tests pass. Isolated EP6 local worker probe with temporary cache and mocked translation/persistence replay gave 19 full, 11 partial, 7 OCR, zero overlaps, 29 timing or voice review flags. No new job or episode writes.
 - Active Environment — localhost:5000 started before these edits. No services changed.
